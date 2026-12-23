@@ -53,6 +53,7 @@ namespace parallel_scan
       OID m_class_oid;
       RECDES m_recdes;
       LOG_LSA m_ref_lsa;
+      PAGE_PTR m_ref_pgptr;
       regu_variable_list_node *m_rest_regu_list;
       HEAP_CACHE_ATTRINFO *m_rest_attr_cache;
       VAL_LIST *m_val_list;

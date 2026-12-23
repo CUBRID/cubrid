@@ -90,6 +90,7 @@
 #define UNIQUE_SAVEPOINT_GRANT_USER "gRANTuSER"
 #define UNIQUE_SAVEPOINT_REVOKE_USER "rEVOKEuSER"
 #define UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM "uPDATEhISTOGRAM"
+#define UNIQUE_SAVEPOINT_CHANGE_INHERITANCE "cHANGEiNHERITANCE"
 
 #define QUERY_MAX_SIZE	1024 * 1024
 #define MAX_FILTER_PREDICATE_STRING_LENGTH (1073741823)
@@ -295,6 +296,8 @@ static int drop_class_name (const char *name, bool is_cascade_constraints);
 static int check_procedure_grantable (MOP proc_mop);
 
 static int do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter);
+static int do_check_kept_residual_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_NODE * attribute);
+static void do_drop_att_default (SM_ATTRIBUTE * att);
 static int lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count);
 static int lob_collect_attr_dirs (MOP class_mop, LOB_ATTR_DIR ** dirs, int *dir_count);
 static int lob_collect_attr_dirs_of_class (MOP class_mop, DB_OBJLIST ** visited, LOB_ATTR_DIR ** dirs, int *dir_count,
@@ -367,9 +370,11 @@ static int get_att_order_from_def (PT_NODE * attribute, bool * ord_first, const 
 
 static int check_default_on_update_clause (PARSER_CONTEXT * parser, PT_NODE * attribute);
 
+static int get_att_default_from_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default,
+					      PT_TYPE_ENUM desired_type, PT_NODE * data_type, const char *classname,
+					      DB_VALUE * default_value);
 static int get_att_default_from_def (PARSER_CONTEXT * parser, PT_NODE * attribute, DB_VALUE ** default_value,
 				     const char *classname);
-static int do_check_kept_default_expr (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_NODE * attribute);
 
 static int do_update_new_notnull_cols_without_default (PARSER_CONTEXT * parser, PT_NODE * alter, MOP class_mop);
 
@@ -384,6 +389,24 @@ static const char *get_hard_default_for_type (PT_TYPE_ENUM type);
 
 static int do_run_upgrade_instances_domain (PARSER_CONTEXT * parser, OID * p_class_oid, int att_id, bool check_only);
 static int do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_id);
+static bool do_adds_instance_attribute (PT_NODE * attr_def_list);
+static int do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, DB_OBJLIST ** checked);
+static int do_check_force_inline_rows_fit (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * smclass);
+
+/* the smallest record size (sm_min_record_size) of a class, saved before a DDL that can widen it without rewriting its
+ * rows */
+typedef struct do_min_record_size DO_MIN_RECORD_SIZE;
+struct do_min_record_size
+{
+  DO_MIN_RECORD_SIZE *next;
+  MOP class_mop;
+  INT64 size;
+};
+
+static bool do_alter_may_widen_instance_attributes (const PT_NODE * alter);
+static int do_save_min_record_sizes (MOP class_mop, DO_MIN_RECORD_SIZE ** sizes);
+static int do_check_force_inline_rows_of_widened_classes (PARSER_CONTEXT * parser, DO_MIN_RECORD_SIZE * sizes);
+static void do_free_min_record_sizes (DO_MIN_RECORD_SIZE * sizes);
 
 static int do_drop_att_constraints (MOP class_mop, SM_CONSTRAINT_INFO * constr_info_list);
 
@@ -483,7 +506,9 @@ static int check_ha_repl_constraints_in_subclass_list (const char *superclass_na
 static int check_ha_repl_constraints_in_subclass_tree (const char *superclass_name, DB_OBJECT * subclass_obj,
 						       DB_OBJLIST * classes_to_drop);
 
-int ib_thread_count = 0;
+/* n of the running CREATE INDEX or ALTER INDEX ... REBUILD, 0 if none: WITH ONLINE PARALLEL n and PARALLEL n */
+static CUB_THREAD_LOCAL int ib_Online_thread_count = 0;
+static CUB_THREAD_LOCAL int ib_Offline_thread_count = 0;
 
 /*
  * Function Group :
@@ -524,8 +549,6 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
   PT_NODE *data_type, *data_default, *path;
   PT_NODE *slist;
   PT_TYPE_ENUM pt_desired_type;
-  PT_NODE *temp_val, *def_val, *initial_def_val = NULL;
-
 #if 0
   HFID *hfid;
 #endif
@@ -543,6 +566,8 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
   PT_NODE *super_node = NULL;
   MOP super_class;
   DB_DEFAULT_EXPR default_expr;
+  DO_MIN_RECORD_SIZE *min_sizes = NULL;
+  const char *widen_savepoint = UNIQUE_SAVEPOINT_CHANGE_INHERITANCE;
 
   entity_name = alter->info.alter.entity_name->info.name.original;
   if (entity_name == NULL)
@@ -691,6 +716,28 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 		dbt_abort_class (ctemplate);
 		tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
 		return error;
+	      }
+
+	    /* ADD COLUMN does not rewrite rows; the new column takes its space in a row the next time the row is
+	     * written. A row with a STORAGE FORCE_INLINE value cannot shrink by moving that value to OOS, so reject the
+	     * ALTER if such a row would no longer fit in a page; otherwise every later UPDATE of that row, and loading
+	     * its unloaded data, would fail. The other DDLs that widen a class without rewriting its rows (ADD or DROP
+	     * SUPERCLASS, INHERIT, DROP or RENAME of an inherited column, DROP of a superclass) run the same check
+	     * through do_check_force_inline_rows_of_widened_classes (). */
+	    if (do_adds_instance_attribute (alter->info.alter.alter_clause.attr_mthd.attr_def_list))
+	      {
+		DB_OBJLIST *checked = NULL;
+
+		error = do_check_force_inline_rows_fit_in_hierarchy (parser, vclass, &checked);
+		ml_free (checked);
+		if (error != NO_ERROR)
+		  {
+		    if (error != ER_LK_UNILATERALLY_ABORTED)
+		      {
+			tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
+		      }
+		    return error;
+		  }
 	      }
 
 	    ctemplate = dbt_edit_class (vclass);
@@ -1101,122 +1148,39 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      break;
 	    }
 
-	  def_val = d->info.data_default.default_value;
-	  if (d->info.data_default.default_expr_type == DB_DEFAULT_NONE)
+	  /* the DDL-time value, coerced to the attribute type the way ADD / CHANGE / MODIFY coerce theirs */
+	  error = get_att_default_from_data_default (parser, d, pt_desired_type, data_type, NULL, &src_val);
+	  if (error != NO_ERROR)
 	    {
-	      initial_def_val = parser_copy_tree (parser, def_val);
-	      if (initial_def_val == NULL)
-		{
-		  error = ER_FAILED;
-		  break;
-		}
-	      error = pt_coerce_value_for_default_value (parser, def_val, def_val, pt_desired_type, data_type,
-							 d->info.data_default.default_expr_type, true);
-	      if (error != NO_ERROR)
-		{
-		  if (pt_has_error (parser))
-		    {
-		      /* forget previous one to set the better error */
-		      pt_reset_error (parser);
-		    }
-
-		  if (error == ER_IT_DATA_OVERFLOW)
-		    {
-		      PT_ERRORmf2 (parser, def_val, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO,
-				   pt_short_print (parser, initial_def_val), pt_short_print (parser, data_type));
-		    }
-		  else
-		    {
-		      PT_ERRORmf2 (parser, def_val, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-				   pt_short_print (parser, initial_def_val), pt_short_print (parser, data_type));
-		    }
-
-		  parser_free_tree (parser, data_type);
-		  break;
-		}
-
-	      pt_evaluate_tree (parser, d->info.data_default.default_value, &src_val, 1);
-
-	      /* Fix CUBRIDSUS-8035. FOR Primary Key situation, we will throw another ERROR in function
-	       * dbt_change_default, so I excluded it from here. */
-	      if (DB_IS_NULL (&src_val) && (def_attr->flags & SM_ATTFLAG_NON_NULL)
-		  && !(def_attr->flags & SM_ATTFLAG_PRIMARY_KEY))
-		{
-		  db_value_clear (&src_val);
-		  parser_free_tree (parser, data_type);
-		  ERROR1 (error, ER_CANNOT_HAVE_NOTNULL_DEFAULT_NULL, attr_name);
-		  break;
-		}
-
-	      if (n->info.name.meta_class == PT_META_ATTR)
-		{
-		  error = dbt_change_default (ctemplate, attr_name, 1, &src_val);
-		}
-	      else
-		{
-		  error = dbt_change_default (ctemplate, attr_name, 0, &src_val);
-		}
+	      parser_free_tree (parser, data_type);
+	      break;
 	    }
-	  else
+
+	  /* the DDL-time value of an expression DEFAULT is a snapshot, not the DEFAULT, so its NULL is left to
+	   * the rows.  A PRIMARY KEY column is refused by smt_set_attribute_default below (CUBRIDSUS-8035). */
+	  if (DB_IS_NULL (&src_val) && !PT_HAS_DEFAULT_EXPR (d) && (def_attr->flags & SM_ATTFLAG_NON_NULL)
+	      && !(def_attr->flags & SM_ATTFLAG_PRIMARY_KEY))
 	    {
-	      def_val = pt_semantic_type (parser, def_val, NULL);
-	      if (pt_has_error (parser) || def_val == NULL)
-		{
-		  parser_free_tree (parser, data_type);
-		  pt_report_to_ersys (parser, PT_SEMANTIC);
-		  error = er_errid ();
-		  break;
-		}
-
-	      pt_evaluate_tree_having_serial (parser, def_val, &src_val, 1);
-	      if (pt_has_error (parser))
-		{
-		  parser_free_tree (parser, data_type);
-		  pt_report_to_ersys (parser, PT_SEMANTIC);
-		  error = er_errid ();
-		  break;
-		}
-
-	      temp_val = pt_dbval_to_value (parser, &src_val);
-	      if (temp_val == NULL)
-		{
-		  parser_free_tree (parser, data_type);
-		  db_value_clear (&src_val);
-		  pt_report_to_ersys (parser, PT_SEMANTIC);
-		  error = er_errid ();
-		  break;
-		}
-
-	      error = pt_coerce_value_for_default_value (parser, temp_val, temp_val, pt_desired_type, data_type,
-							 d->info.data_default.default_expr_type, true);
 	      db_value_clear (&src_val);
-	      temp_val->info.value.db_value_is_in_workspace = 0;
-	      parser_free_node (parser, temp_val);
-	      if (error != NO_ERROR)
-		{
-		  if (pt_has_error (parser))
-		    {
-		      /* forget previous one to set the better error */
-		      pt_reset_error (parser);
-		    }
-
-		  if (error == ER_IT_DATA_OVERFLOW)
-		    {
-		      PT_ERRORmf2 (parser, def_val, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO,
-				   pt_short_print (parser, def_val), pt_short_print (parser, data_type));
-		    }
-		  else
-		    {
-		      PT_ERRORmf2 (parser, def_val, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-				   pt_short_print (parser, def_val), pt_short_print (parser, data_type));
-		    }
-		  parser_free_tree (parser, data_type);
-		  break;
-		}
-
-	      pt_get_default_expression_from_data_default_node (parser, d, &default_expr);
-	      smt_set_attribute_default (ctemplate, attr_name, 0, &src_val, &default_expr);
+	      parser_free_tree (parser, data_type);
+	      ERROR1 (error, ER_CANNOT_HAVE_NOTNULL_DEFAULT_NULL, attr_name);
+	      break;
 	    }
+
+	  /* the Stored DEFAULT Forms, as CREATE / MODIFY / CHANGE derive them: a residual keeps its expression
+	   * (Compact DEFAULT Tree) while src_val stays the DDL-time snapshot stored as the value */
+	  error = do_build_default_expr (parser, d, &default_expr);
+	  if (error != NO_ERROR)
+	    {
+	      parser_free_tree (parser, data_type);
+	      break;
+	    }
+
+	  error = smt_set_attribute_default (ctemplate, attr_name,
+					     (n->info.name.meta_class == PT_META_ATTR) ? 1 : 0, &src_val,
+					     &default_expr);
+
+	  do_free_default_expr_streams (&default_expr);
 	  if (pt_has_error (parser))
 	    {
 	      pt_report_to_ersys (parser, PT_SEMANTIC);
@@ -1411,11 +1375,6 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
       return error;
     }
 
-  if (initial_def_val != NULL)
-    {
-      parser_free_tree (parser, initial_def_val);
-    }
-
   /* Process resolution list if appropriate */
   if (error == NO_ERROR)
     {
@@ -1450,6 +1409,32 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	}
     }
 
+  if (!partition_savepoint && do_alter_may_widen_instance_attributes (alter))
+    {
+      /* the class, or a class under it, may resolve an inherited attribute to a wider one; save the smallest record
+       * size of each before the change, so only the classes that grow are scanned after it. ADD with an INHERIT
+       * resolution installed its new columns already, under its own savepoint; roll back to that one, so a rejected
+       * ALTER leaves no new column either. */
+      if (alter_code == PT_ADD_ATTR_MTHD)
+	{
+	  widen_savepoint = UNIQUE_SAVEPOINT_ADD_ATTR_MTHD;
+	}
+      else
+	{
+	  error = tran_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_INHERITANCE);
+	}
+      if (error == NO_ERROR)
+	{
+	  error = do_save_min_record_sizes (vclass, &min_sizes);
+	}
+      if (error != NO_ERROR)
+	{
+	  do_free_min_record_sizes (min_sizes);
+	  dbt_abort_class (ctemplate);
+	  return error;
+	}
+    }
+
   if (drop_lob_attr)
     {
       /* The dropped columns also leave the subclasses and the partitions, each of which has its own LOB directories.
@@ -1458,6 +1443,7 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
       if (error != NO_ERROR)
 	{
 	  dbt_abort_class (ctemplate);
+	  do_free_min_record_sizes (min_sizes);
 	  if (partition_savepoint)
 	    {
 	      goto alter_partition_fail;
@@ -1475,11 +1461,28 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
       error = er_errid ();
       free_and_init (lob_dirs);
       dbt_abort_class (ctemplate);
+      do_free_min_record_sizes (min_sizes);
       if (partition_savepoint)
 	{
 	  goto alter_partition_fail;
 	}
       return error;
+    }
+
+  if (min_sizes != NULL)
+    {
+      /* as for ADD COLUMN, the rows of a widened class are not rewritten */
+      error = do_check_force_inline_rows_of_widened_classes (parser, min_sizes);
+      do_free_min_record_sizes (min_sizes);
+      if (error != NO_ERROR)
+	{
+	  free_and_init (lob_dirs);
+	  if (error != ER_LK_UNILATERALLY_ABORTED)
+	    {
+	      tran_abort_upto_system_savepoint (widen_savepoint);
+	    }
+	  return error;
+	}
     }
 
   if (lob_dir_count > 0)
@@ -3199,6 +3202,8 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *entity_spec_list, *entity_spec;
   PT_NODE *entity;
   PT_NODE *entity_list;
+  DB_OBJECT *class_mop;
+  DO_MIN_RECORD_SIZE *min_sizes = NULL;
   DB_OBJLIST *subclasses_affected_by_drop = NULL;
   DB_OBJLIST *classes_to_drop = NULL;
   DB_OBJECT *class_obj = NULL;
@@ -3250,7 +3255,29 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
+  /* a subclass that resolved a name conflict in favor of a dropped class may now inherit a wider attribute, without
+   * its rows being rewritten. Save the smallest record size of every class under the dropped ones before any of
+   * them is dropped, and check them after all are dropped, so a class dropped by the same statement is not checked. */
   entity_spec_list = statement->info.drop.spec_list;
+  for (entity_spec = entity_spec_list; entity_spec != NULL; entity_spec = entity_spec->next)
+    {
+      entity_list = entity_spec->info.spec.flat_entity_list;
+      for (entity = entity_list; entity != NULL; entity = entity->next)
+	{
+	  class_mop = db_find_class (entity->info.name.original);
+	  if (class_mop == NULL)
+	    {
+	      /* drop_class_name () reports it */
+	      continue;
+	    }
+	  error = do_save_min_record_sizes (class_mop, &min_sizes);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+	}
+    }
+
   for (entity_spec = entity_spec_list; entity_spec != NULL; entity_spec = entity_spec->next)
     {
       entity_list = entity_spec->info.spec.flat_entity_list;
@@ -3280,10 +3307,18 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
+  error = do_check_force_inline_rows_of_widened_classes (parser, min_sizes);
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  do_free_min_record_sizes (min_sizes);
   ml_free (classes_to_drop);
   return error;
 
 error_exit:
+  do_free_min_record_sizes (min_sizes);
   if (subclasses_affected_by_drop != NULL)
     {
       ml_free (subclasses_affected_by_drop);
@@ -3957,13 +3992,20 @@ do_create_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   index_name = statement->info.index.index_name ? statement->info.index.index_name->info.name.original : NULL;
 
+  /* every index load sends its count (ib_get_thread_count ()): clear it once this statement has built its indexes */
   if (statement->info.index.index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
     {
-      ib_thread_count = statement->info.index.ib_threads;
+      ib_Online_thread_count = statement->info.index.ib_threads;
+    }
+  else
+    {
+      ib_Offline_thread_count = statement->info.index.ib_threads;
     }
 
   error = create_or_drop_index_helper (parser, index_name, statement->info.index.reverse, statement->info.index.unique,
 				       &statement->info.index, obj, DO_INDEX_CREATE);
+  ib_Online_thread_count = 0;
+  ib_Offline_thread_count = 0;
   if (error != NO_ERROR)
     {
       return error;
@@ -4412,9 +4454,12 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
       goto error_exit;
     }
 
+  /* cleared once this statement has built its index, as in do_create_index () */
+  ib_Offline_thread_count = statement->info.index.ib_threads;
   error =
     sm_add_constraint (obj, original_ctype, index_name, (const char **) attnames, asc_desc, attrs_prefix_length, false,
 		       p_pred_index_info, func_index_info, comment_str, saved_index_status, &saved_created_time);
+  ib_Offline_thread_count = 0;
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -8789,6 +8834,144 @@ do_resolve_oos_storage_flag (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_N
 }
 
 /*
+ * do_build_default_expr () - the Stored DEFAULT Forms of a DEFAULT (of an attribute, or of a stored procedure
+ *	parameter) from its PT_DATA_DEFAULT node:
+ *	the source text of an expression DEFAULT and, for a residual (STABLE or VOLATILE), the Compact DEFAULT
+ *	Tree, which an INSERT compiles into its XASL or evaluates locally
+ *   return: Error code
+ *   parser(in): Parser context
+ *   data_default(in): PT_DATA_DEFAULT node (may be NULL)
+ *   dest(out): DB_DEFAULT_EXPR receiving the text and the streams; the caller releases the streams with
+ *		do_free_default_expr_streams
+ */
+int
+do_build_default_expr (PARSER_CONTEXT * parser, PT_NODE * data_default, DB_DEFAULT_EXPR * dest)
+{
+  PT_NODE *residual_expr;
+  char *stream;
+  int stream_size;
+  int error;
+
+  classobj_initialize_default_expr (dest);
+  if (data_default == NULL)
+    {
+      return NO_ERROR;
+    }
+  assert (data_default->node_type == PT_DATA_DEFAULT);
+  dest->default_expr_text = data_default->info.data_default.expr_text;
+
+  if (!PT_IS_RESIDUAL_DEFAULT (data_default))
+    {
+      return NO_ERROR;
+    }
+
+  residual_expr = data_default->info.data_default.default_value;
+
+  error = pt_compact_default_tree_to_stream (parser, residual_expr, &stream, &stream_size);
+  if (error != NO_ERROR)
+    {
+      /* release the partial result: no caller error path owns it yet */
+      do_free_default_expr_streams (dest);
+      return error;
+    }
+  dest->default_expr_tree_stream = stream;
+  dest->default_expr_tree_stream_size = stream_size;
+
+  /* an INSERT compiles the stored tree as it is; refuse here a DEFAULT it could not compile */
+  error = pt_check_default_expr_compile (parser, stream, stream_size);
+  if (error != NO_ERROR)
+    {
+      do_free_default_expr_streams (dest);
+      return error;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_free_default_expr_streams () - release the streams do_build_default_expr derived into dest
+ *   return: none
+ *   dest(in/out): DB_DEFAULT_EXPR whose streams are released and nulled
+ */
+void
+do_free_default_expr_streams (DB_DEFAULT_EXPR * dest)
+{
+  free_and_init (dest->default_expr_tree_stream);
+  dest->default_expr_tree_stream_size = 0;
+}
+
+/*
+ * do_check_kept_residual_default () - check the residual DEFAULT an attribute keeps through MODIFY / CHANGE
+ *	without a DEFAULT clause against its new type, the way CREATE checks a DEFAULT it is given
+ *   return: error code
+ *   parser(in): parser context
+ *   att(in): the attribute as it is before the change
+ *   attribute(in): its PT_ATTR_DEF, of the new type
+ */
+static int
+do_check_kept_residual_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_NODE * attribute)
+{
+  PT_NODE *expr, *data_default;
+  PT_VOLATILITY volatility;
+  DB_VALUE value;
+  int error;
+
+  if (!DB_IS_RESIDUAL_DEFAULT_EXPR (&att->default_value.default_expr))
+    {
+      return NO_ERROR;
+    }
+
+  expr = pt_cdt_registry_tree_copy (parser, att, attribute, &volatility);
+  if (expr == NULL)
+    {
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      return er_errid ();
+    }
+
+  /* the restored tree has no source position: report its errors at the column */
+  expr->buffer_pos = attribute->buffer_pos;
+  expr->line_number = attribute->line_number;
+  expr->column_number = attribute->column_number;
+
+  data_default = pt_make_data_default_expr_node (parser, expr);
+  if (data_default == NULL)
+    {
+      parser_free_tree (parser, expr);
+      PT_ERRORm (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      return er_errid ();
+    }
+  data_default->info.data_default.expr_text =
+    pt_append_string (parser, NULL, att->default_value.default_expr.default_expr_text);
+  data_default->info.data_default.expr_volatility = volatility;
+
+  /* the check only: the attribute keeps its stored DEFAULT and DDL-time value */
+  db_make_null (&value);
+  error = get_att_default_from_data_default (parser, data_default, attribute->type_enum, attribute->data_type, NULL,
+					     &value);
+  pr_clear_value (&value);
+  parser_free_tree (parser, data_default);
+
+  return error;
+}
+
+/*
+ * do_drop_att_default () - drop the DEFAULT of an attribute in a class template
+ *   att(in/out): the attribute
+ */
+static void
+do_drop_att_default (SM_ATTRIBUTE * att)
+{
+  pr_clear_value (&att->default_value.value);
+  classobj_clear_default_expr (&att->default_value.default_expr);
+
+  if (att->properties != NULL)
+    {
+      classobj_drop_prop (att->properties, "default_expr");
+    }
+}
+
+/*
  * do_add_attribute() - Adds an attribute to a class object
  *   return: Error code
  *   parser(in): Parser context
@@ -8854,31 +9037,58 @@ do_add_attribute (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * attri
 
   if (default_value && DB_IS_NULL (default_value))
     {
-      /* don't allow a default value of NULL for NOT NULL constrained columns */
-      if (attribute->info.attr_def.constrain_not_null)
+      if (PT_HAS_DEFAULT_EXPR (attribute->info.attr_def.data_default))
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CANNOT_HAVE_NOTNULL_DEFAULT_NULL, 1, attr_name);
-	  error = ER_CANNOT_HAVE_NOTNULL_DEFAULT_NULL;
-	  goto error_exit;
-	}
-
-      /* don't allow a default value of NULL in new PK constraint */
-      for (cnstr = constraints; cnstr != NULL; cnstr = cnstr->next)
-	{
-	  if (cnstr->info.constraint.type == PT_CONSTRAIN_PRIMARY_KEY)
+	  /* the DDL-time value of an expression DEFAULT is a snapshot, not the DEFAULT, so its NULL is left to
+	   * the rows.  The rows already in the class supply nothing of their own: everything but a VOLATILE
+	   * residual fills them instantly with the one value they share, so it is checked once, for all. */
+	  if (attribute->info.attr_def.constrain_not_null
+	      && !PT_IS_VOLATILE_RESIDUAL_DEFAULT (attribute->info.attr_def.data_default) && ctemplate->op != NULL
+	      && db_is_class (ctemplate->op) > 0)
 	    {
-	      break;
+	      int has_instance = db_class_has_instance (ctemplate->op);
+
+	      if (has_instance < 0)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  goto error_exit;
+		}
+	      if (has_instance > 0)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_ATTR_NOT_NULL, 1, attr_name);
+		  error = ER_SM_ATTR_NOT_NULL;
+		  goto error_exit;
+		}
 	    }
 	}
-      if (cnstr != NULL)
+      else
 	{
-	  for (pk_attr = cnstr->info.constraint.un.primary_key.attrs; pk_attr != NULL; pk_attr = pk_attr->next)
+	  /* don't allow a default value of NULL for NOT NULL constrained columns */
+	  if (attribute->info.attr_def.constrain_not_null)
 	    {
-	      if (intl_identifier_casecmp (pk_attr->info.name.original, attr_name) == 0)
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CANNOT_HAVE_NOTNULL_DEFAULT_NULL, 1, attr_name);
+	      error = ER_CANNOT_HAVE_NOTNULL_DEFAULT_NULL;
+	      goto error_exit;
+	    }
+
+	  /* don't allow a default value of NULL in new PK constraint */
+	  for (cnstr = constraints; cnstr != NULL; cnstr = cnstr->next)
+	    {
+	      if (cnstr->info.constraint.type == PT_CONSTRAIN_PRIMARY_KEY)
 		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CANNOT_HAVE_PK_DEFAULT_NULL, 1, attr_name);
-		  error = ER_CANNOT_HAVE_PK_DEFAULT_NULL;
-		  goto error_exit;
+		  break;
+		}
+	    }
+	  if (cnstr != NULL)
+	    {
+	      for (pk_attr = cnstr->info.constraint.un.primary_key.attrs; pk_attr != NULL; pk_attr = pk_attr->next)
+		{
+		  if (intl_identifier_casecmp (pk_attr->info.name.original, attr_name) == 0)
+		    {
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CANNOT_HAVE_PK_DEFAULT_NULL, 1, attr_name);
+		      error = ER_CANNOT_HAVE_PK_DEFAULT_NULL;
+		      goto error_exit;
+		    }
 		}
 	    }
 	}
@@ -8920,11 +9130,20 @@ do_add_attribute (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * attri
     }
 
   on_update_expr = attribute->info.attr_def.on_update;
-  pt_get_default_expression_from_data_default_node (parser, attribute->info.attr_def.data_default, &default_expr);
   default_value = &stack_value;
+
+  /* a residual DEFAULT (STABLE or VOLATILE) keeps its expression, which an INSERT evaluates once per statement
+   * or once per row */
+  error = do_build_default_expr (parser, attribute->info.attr_def.data_default, &default_expr);
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
+    }
 
   error = smt_add_attribute_w_dflt_w_order (ctemplate, attr_name, NULL, attr_db_domain, default_value, name_space,
 					    add_first, add_after_attr, &default_expr, &on_update_expr, NULL);
+
+  do_free_default_expr_streams (&default_expr);
 
   db_value_clear (&stack_value);
 
@@ -9147,14 +9366,14 @@ do_take_view_attribute_default (PARSER_CONTEXT * parser, MOP view, const char *a
       return error;
     }
 
-  if ((*default_expr)->default_expr_type == DB_DEFAULT_NONE && DB_IS_NULL (default_value))
+  if (!DB_IS_RESIDUAL_DEFAULT_EXPR (*default_expr) && DB_IS_NULL (default_value))
     {
       att = mq_fetch_default_attribute (parser, view, view_att, &is_view_attr, casts, &n_casts);
       if (att != NULL)
 	{
 	  *default_expr = &att->default_value.default_expr;
 	  error = pr_clone_value (&att->default_value.value, default_value);
-	  if ((*default_expr)->default_expr_type != DB_DEFAULT_NONE || DB_IS_NULL (default_value))
+	  if (DB_IS_RESIDUAL_DEFAULT_EXPR (*default_expr) || DB_IS_NULL (default_value))
 	    {
 	      n_casts = 0;
 	    }
@@ -9172,7 +9391,7 @@ do_take_view_attribute_default (PARSER_CONTEXT * parser, MOP view, const char *a
 	      error = pr_clone_value (&converted, default_value);
 	      pr_clear_value (&converted);
 	    }
-	  if (error == NO_ERROR && (*default_expr)->default_expr_type != DB_DEFAULT_NONE)
+	  if (error == NO_ERROR && DB_IS_RESIDUAL_DEFAULT_EXPR (*default_expr))
 	    {
 	      error = do_check_taken_default (parser, att, domain, false);
 	    }
@@ -9244,7 +9463,7 @@ do_check_taken_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, TP_DO
     }
   else
     {
-      error = do_check_kept_default_expr (parser, att, attribute);
+      error = do_check_kept_residual_default (parser, att, attribute);
     }
   if (error != NO_ERROR && pt_has_error (parser))
     {
@@ -13237,6 +13456,7 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
   DB_VALUE *new_default = NULL;
   DB_VALUE *default_value = &stack_value;
   SM_ATTRIBUTE *found_att = NULL;
+  SM_ATTRIBUTE *old_att = NULL;
   int error = NO_ERROR;
   bool change_first = false;
   const char *change_after_attr = NULL;
@@ -13253,6 +13473,8 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
   assert (attribute->node_type == PT_ATTR_DEF);
 
   db_make_null (&stack_value);
+  /* the exit path releases the streams, also on an error before they are built */
+  classobj_initialize_default_expr (&new_default_expr);
 
   attr_name = get_attr_name (attribute);
 
@@ -13334,8 +13556,6 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
       && !is_att_prop_set (attr_chg_prop->p[P_TYPE], ATT_CHG_PROPERTY_UNCHANGED)
       && (attribute->info.attr_def.data_default == NULL || attribute->info.attr_def.on_update == DB_DEFAULT_NONE))
     {
-      SM_ATTRIBUTE *old_att = NULL;
-
       error = smt_find_attribute (ctemplate, attr_name, 0, &old_att);
       if (error != NO_ERROR)
 	{
@@ -13345,7 +13565,7 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
       if (attribute->info.attr_def.data_default == NULL
 	  && !is_att_prop_set (attr_chg_prop->p[P_DEFAULT_VALUE], ATT_CHG_PROPERTY_LOST))
 	{
-	  error = do_check_kept_default_expr (parser, old_att, attribute);
+	  error = do_check_kept_residual_default (parser, old_att, attribute);
 	  if (error != NO_ERROR)
 	    {
 	      goto exit;
@@ -13363,7 +13583,29 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
 	}
     }
 
-  pt_get_default_expression_from_data_default_node (parser, attribute->info.attr_def.data_default, &new_default_expr);
+  /* an AUTO_INCREMENT drops the DEFAULT (below), unchecked: a residual DEFAULT goes before the change, so its
+   * DDL-time value is not fitted to the new type */
+  if (attr_chg_prop->name_space == ID_ATTRIBUTE
+      && is_att_prop_set (attr_chg_prop->p[P_DEFAULT_VALUE], ATT_CHG_PROPERTY_LOST))
+    {
+      error = smt_find_attribute (ctemplate, attr_name, 0, &old_att);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+      if (DB_IS_RESIDUAL_DEFAULT_EXPR (&old_att->default_value.default_expr))
+	{
+	  do_drop_att_default (old_att);
+	}
+    }
+
+  /* a residual DEFAULT (STABLE or VOLATILE) keeps its expression through MODIFY / CHANGE, so it keeps being
+   * evaluated per statement or per row instead of freezing to the DDL-time snapshot */
+  error = do_build_default_expr (parser, attribute->info.attr_def.data_default, &new_default_expr);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
 
   attr_db_domain = pt_node_to_db_domain (parser, attribute, ctemplate->name);
   if (attr_db_domain == NULL)
@@ -13450,13 +13692,7 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
   /* DEFAULT value */
   if (is_att_prop_set (attr_chg_prop->p[P_DEFAULT_VALUE], ATT_CHG_PROPERTY_LOST))
     {
-      pr_clear_value (&(found_att->default_value.value));
-      classobj_initialize_default_expr (&found_att->default_value.default_expr);
-
-      if (found_att->properties != NULL)
-	{
-	  classobj_drop_prop (found_att->properties, "default_expr");
-	}
+      do_drop_att_default (found_att);
     }
 
   /* on update expression */
@@ -13690,6 +13926,7 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
   assert (attr_chg_prop->name_space == ID_ATTRIBUTE);
 
 exit:
+  do_free_default_expr_streams (&new_default_expr);
   db_value_clear (&stack_value);
   return error;
 }
@@ -13828,7 +14065,7 @@ build_attr_change_map (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * 
       attr_chg_properties->p[P_DEFAULT_VALUE] |= ATT_CHG_PROPERTY_PRESENT_NEW;
     }
   if (!DB_IS_NULL (&(att->default_value.original_value)) || !DB_IS_NULL (&(att->default_value.value))
-      || att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE)
+      || DB_HAS_DEFAULT_EXPR (&att->default_value.default_expr))
     {
       attr_chg_properties->p[P_DEFAULT_VALUE] |= ATT_CHG_PROPERTY_PRESENT_OLD;
     }
@@ -13879,7 +14116,7 @@ build_attr_change_map (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * 
   else if (attr_def->info.attr_def.auto_increment != NULL)
     {
       if ((!DB_IS_NULL (&(att->default_value.original_value)) || !DB_IS_NULL (&(att->default_value.value))
-	   || att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE))
+	   || DB_HAS_DEFAULT_EXPR (&att->default_value.default_expr)))
 	{
 	  attr_chg_properties->p[P_DEFAULT_VALUE] |= ATT_CHG_PROPERTY_LOST;
 	}
@@ -15729,9 +15966,7 @@ check_default_on_update_clause (PARSER_CONTEXT * parser, PT_NODE * attribute)
 	}
       else
 	{
-	  error =
-	    pt_coerce_value_for_default_value (parser, temp_ptval, temp_ptval, desired_type, attribute->data_type,
-					       on_update_expr_type, true);
+	  error = pt_coerce_value_w_precision (parser, temp_ptval, temp_ptval, desired_type, attribute->data_type);
 	}
     }
 
@@ -15780,43 +16015,39 @@ check_default_on_update_clause (PARSER_CONTEXT * parser, PT_NODE * attribute)
 }
 
 /*
- * get_att_default_from_def() - Retrieves the default value property from the
- *				attribute definition node
- *
+ * get_att_default_from_data_default () - the DDL-time DEFAULT value of an attribute from its PT_DATA_DEFAULT
+ *	node, coerced to the attribute type.  A literal is coerced as written.  An expression must have a type
+ *	that casts to the attribute type.  A residual (STABLE or VOLATILE) is evaluated once and its result
+ *	coerced, so an incompatible expression is rejected here rather than at the first INSERT; INSERTs
+ *	re-evaluate the stored residual.  The value of a STABLE residual is the snapshot that rows predating the
+ *	DEFAULT read back; a VOLATILE residual has no DDL-time value and leaves it NULL.  Shared by CREATE TABLE,
+ *	ALTER ADD / CHANGE / MODIFY and ALTER ... SET DEFAULT.
  *  return : NO_ERROR, if success; error code otherwise
  *  parser(in): parser context
- *  attribute(in): attribute definition node (PT_ATTR_DEF)
- *  default_value(in/out): default value; this must be initially passed as
- *			   pointer to an allocated DB_VALUE; it is returned
- *			   as NULL if a DEFAULT is not specified for the
- *			   attribute, otherwise the DEFAULT value is returned
- *			   (the initially passed value is used for storage)
+ *  data_default(in): PT_DATA_DEFAULT node of the attribute
+ *  desired_type(in): type of the attribute
+ *  data_type(in): PT_DATA_TYPE list of the attribute, or NULL
  *  classname(in): If part of create class statement, this argument will be
  *		   the name of the class. We want to avoid fetching it since
  *		   it doesn't exist yet.
- *
+ *  default_value(out): the DEFAULT value
  */
 static int
-get_att_default_from_def (PARSER_CONTEXT * parser, PT_NODE * attribute, DB_VALUE ** default_value,
-			  const char *classname)
+get_att_default_from_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default, PT_TYPE_ENUM desired_type,
+				   PT_NODE * data_type, const char *classname, DB_VALUE * default_value)
 {
   int error = NO_ERROR;
   PT_NODE *def_val = NULL, *initial_def_val = NULL;
-  DB_DEFAULT_EXPR_TYPE def_expr_type;
-  PT_TYPE_ENUM desired_type = attribute->type_enum;
   bool has_self_ref = false;
+  bool is_residual;
+  PT_TYPE_ENUM expr_type;
   const char *data_type_print;
+  const char *def_val_print;
 
-  assert (attribute->node_type == PT_ATTR_DEF);
+  assert (data_default != NULL && data_default->node_type == PT_DATA_DEFAULT);
 
-  if (attribute->info.attr_def.data_default == NULL)
-    {
-      *default_value = NULL;
-      return NO_ERROR;
-    }
-
-  def_expr_type = attribute->info.attr_def.data_default->info.data_default.default_expr_type;
-  def_val = attribute->info.attr_def.data_default->info.data_default.default_value;
+  is_residual = PT_IS_RESIDUAL_DEFAULT (data_default);
+  def_val = data_default->info.data_default.default_value;
   def_val = pt_semantic_check (parser, def_val);
   if (pt_has_error (parser) || def_val == NULL)
     {
@@ -15825,11 +16056,11 @@ get_att_default_from_def (PARSER_CONTEXT * parser, PT_NODE * attribute, DB_VALUE
       goto exit;
     }
 
-  if (classname != NULL && attribute->data_type != NULL)
+  if (classname != NULL && data_type != NULL)
     {
       PT_NODE *dt = NULL;
 
-      for (dt = attribute->data_type; dt != NULL; dt = dt->next)
+      for (dt = data_type; dt != NULL; dt = dt->next)
 	{
 	  if (dt->info.data_type.entity != NULL && dt->info.data_type.entity->node_type == PT_NAME
 	      && pt_user_specified_name_compare (dt->info.data_type.entity->info.name.original, classname) == 0)
@@ -15867,16 +16098,16 @@ get_att_default_from_def (PARSER_CONTEXT * parser, PT_NODE * attribute, DB_VALUE
 	}
       /* Desired type either PT_TYPE_OBJECT or collection type. */
 
-      /* We allow default value if: 1. Not a default expression. 2. Value is NULL or value is empty set and collection
-       * type is expected. */
+      /* We allow default value if: 1. It is a value, not an expression. 2. Value is NULL or value is empty set and
+       * collection type is expected. */
       value = &def_val->info.value.db_value;
-      if (def_expr_type == DB_DEFAULT_NONE
+      if (def_val->node_type == PT_VALUE
 	  && (db_value_is_null (value)
 	      || (desired_type != PT_TYPE_OBJECT && TP_IS_SET_TYPE (value->domain.general_info.type)
 		  && value->data.set->set->size == 0)))
 	{
 	  /* We can accept the default value. */
-	  pt_evaluate_tree (parser, def_val, *default_value, 1);
+	  pt_evaluate_tree (parser, def_val, default_value, 1);
 	}
       else
 	{
@@ -15898,31 +16129,48 @@ get_att_default_from_def (PARSER_CONTEXT * parser, PT_NODE * attribute, DB_VALUE
     }
   else
     {
-      /* try to coerce the default value into the attribute type */
-      if (def_expr_type == DB_DEFAULT_NONE)
+      /* an expression DEFAULT is checked by its type first: its DDL-time value is a single evaluation, and a
+       * NULL result coerces to any type, which would let a DATE expression into an INT column here only to
+       * fail as DEFAULT (col) later.  The type is the one recorded before folding (a folded NULL has none);
+       * a copy of a stored DEFAULT arrives without it and is typed as it stands. */
+      expr_type = data_default->info.data_default.expr_type;
+      if (expr_type == PT_TYPE_NONE)
 	{
-	  error = pt_coerce_value_for_default_value (parser, def_val, def_val, desired_type, attribute->data_type,
-						     def_expr_type, true);
+	  expr_type = def_val->type_enum;
+	}
+      if (PT_HAS_DEFAULT_EXPR (data_default) && !pt_is_cast_valid (expr_type, desired_type))
+	{
+	  error = ER_IT_INCOMPATIBLE_DATATYPE;
+	  goto exit_on_coerce_error;
+	}
+
+      /* try to coerce the default value into the attribute type */
+      if (!is_residual)
+	{
+	  /* a session variable keeps only a number or a string (SET casts anything else to a string), so its value
+	   * is left to smt_set_attribute_default, which fits it to the column as by CAST, as earlier versions did:
+	   * a string becomes a JSON or BIT value there.  Stored as that value, it unloads as one */
+	  if (!data_default->info.data_default.is_session_variable)
+	    {
+	      error = pt_coerce_value_for_default_value (parser, def_val, def_val, desired_type, data_type, true);
+	    }
 	  if (error != NO_ERROR)
 	    {
 	      goto exit_on_coerce_error;
 	    }
+	  pt_evaluate_tree (parser, def_val, default_value, 1);
 	}
       else
 	{
+	  /* a residual (STABLE or VOLATILE): evaluate it once at DDL time and coerce the result to the
+	   * attribute type, so an incompatible result is rejected here rather than at the first INSERT.  A
+	   * STABLE result becomes the DDL-time value (what unbound pre-existing rows read back).  A VOLATILE
+	   * residual has no DDL-time value -- one value cannot stand for a per-row evaluation -- so its result
+	   * is discarded and the value stays NULL. */
 	  DB_VALUE src;
 	  PT_NODE *temp_val;
 
 	  db_make_null (&src);
-
-	  def_val = pt_semantic_type (parser, def_val, NULL);
-	  if (pt_has_error (parser) || def_val == NULL)
-	    {
-	      pt_report_to_ersys (parser, PT_SEMANTIC);
-	      error = er_errid ();
-	      goto exit;
-	    }
-
 
 	  pt_evaluate_tree_having_serial (parser, def_val, &src, 1);
 	  if (pt_has_error (parser))
@@ -15941,9 +16189,12 @@ get_att_default_from_def (PARSER_CONTEXT * parser, PT_NODE * attribute, DB_VALUE
 	      goto exit;
 	    }
 
-	  error = pt_coerce_value_for_default_value (parser, temp_val, temp_val, desired_type, attribute->data_type,
-						     def_expr_type, true);
+	  error = pt_coerce_value_for_default_value (parser, temp_val, temp_val, desired_type, data_type, true);
 	  db_value_clear (&src);
+	  if (error == NO_ERROR && !PT_IS_VOLATILE_RESIDUAL_DEFAULT (data_default))
+	    {
+	      pt_evaluate_tree (parser, temp_val, default_value, 1);
+	    }
 	  temp_val->info.value.db_value_is_in_workspace = 0;
 	  parser_free_node (parser, temp_val);
 
@@ -15951,15 +16202,6 @@ get_att_default_from_def (PARSER_CONTEXT * parser, PT_NODE * attribute, DB_VALUE
 	    {
 	      goto exit_on_coerce_error;
 	    }
-	}
-
-      if (def_expr_type == DB_DEFAULT_NONE)
-	{
-	  pt_evaluate_tree (parser, def_val, *default_value, 1);
-	}
-      else
-	{
-	  *default_value = NULL;
 	}
 
       if (pt_has_error (parser))
@@ -15984,24 +16226,27 @@ exit_on_coerce_error:
       pt_reset_error (parser);
     }
 
-  if (attribute->data_type != NULL)
+  if (data_type != NULL)
     {
-      data_type_print = pt_short_print (parser, attribute->data_type);
+      data_type_print = pt_short_print (parser, data_type);
     }
   else
     {
       data_type_print = pt_show_type_enum ((PT_TYPE_ENUM) desired_type);
     }
 
+  /* name the expression as written: what it folded to may be a bare NULL */
+  def_val_print = (PT_HAS_DEFAULT_EXPR (data_default) ? data_default->info.data_default.expr_text
+		   : pt_short_print (parser, initial_def_val));
   if (error == ER_IT_DATA_OVERFLOW)
     {
-      PT_ERRORmf2 (parser, def_val, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO,
-		   pt_short_print (parser, initial_def_val), data_type_print);
+      PT_ERRORmf2 (parser, def_val, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO, def_val_print,
+		   data_type_print);
     }
   else
     {
-      PT_ERRORmf2 (parser, def_val, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-		   pt_short_print (parser, initial_def_val), data_type_print);
+      PT_ERRORmf2 (parser, def_val, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, def_val_print,
+		   data_type_print);
     }
 
   if (initial_def_val != NULL)
@@ -16012,61 +16257,39 @@ exit_on_coerce_error:
   return error;
 }
 
-
 /*
- * do_check_kept_default_expr () - check the default expression an attribute keeps through MODIFY / CHANGE
- *	without a DEFAULT clause against its new type, the way CREATE checks a DEFAULT it is given
- *   return: error code
- *   parser(in): parser context
- *   att(in): the attribute as it is before the change
- *   attribute(in): its PT_ATTR_DEF, of the new type and without a DEFAULT clause
+ * get_att_default_from_def() - Retrieves the default value property from the
+ *				attribute definition node (get_att_default_from_data_default)
+ *
+ *  return : NO_ERROR, if success; error code otherwise
+ *  parser(in): parser context
+ *  attribute(in): attribute definition node (PT_ATTR_DEF)
+ *  default_value(in/out): default value; this must be initially passed as
+ *			   pointer to an allocated DB_VALUE; it is returned
+ *			   as NULL if a DEFAULT is not specified for the
+ *			   attribute, otherwise the DEFAULT value is returned
+ *			   (the initially passed value is used for storage)
+ *  classname(in): If part of create class statement, this argument will be
+ *		   the name of the class. We want to avoid fetching it since
+ *		   it doesn't exist yet.
+ *
  */
 static int
-do_check_kept_default_expr (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_NODE * attribute)
+get_att_default_from_def (PARSER_CONTEXT * parser, PT_NODE * attribute, DB_VALUE ** default_value,
+			  const char *classname)
 {
-  PT_NODE *expr, *data_default;
-  DB_VALUE value;
-  DB_VALUE *value_p = &value;
-  int error;
+  assert (attribute->node_type == PT_ATTR_DEF);
 
-  assert (attribute->info.attr_def.data_default == NULL);
-
-  if (att->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE)
+  if (attribute->info.attr_def.data_default == NULL)
     {
+      *default_value = NULL;
       return NO_ERROR;
     }
 
-  expr = pt_make_default_value_tree_from_default_expr (parser, &att->default_value.default_expr);
-  if (expr == NULL)
-    {
-      PT_ERRORm (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-      pt_report_to_ersys (parser, PT_SEMANTIC);
-      return er_errid ();
-    }
-
-  /* the rebuilt tree has no source position: report its errors at the column */
-  expr->buffer_pos = attribute->buffer_pos;
-  expr->line_number = attribute->line_number;
-  expr->column_number = attribute->column_number;
-
-  data_default = pt_make_data_default_expr_node (parser, expr);
-  if (data_default == NULL)
-    {
-      parser_free_tree (parser, expr);
-      PT_ERRORm (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-      pt_report_to_ersys (parser, PT_SEMANTIC);
-      return er_errid ();
-    }
-
-  /* the check only: the attribute keeps its stored default expression */
-  db_make_null (&value);
-  attribute->info.attr_def.data_default = data_default;
-  error = get_att_default_from_def (parser, attribute, &value_p, NULL);
-  attribute->info.attr_def.data_default = NULL;
-  pr_clear_value (&value);
-
-  return error;
+  return get_att_default_from_data_default (parser, attribute->info.attr_def.data_default, attribute->type_enum,
+					    attribute->data_type, classname, *default_value);
 }
+
 
 /*
  * get_hard_default_for_type() - Get a hard-coded default value for the given
@@ -16311,12 +16534,23 @@ do_run_update_query_for_new_default_expression_fields (PARSER_CONTEXT * parser, 
   for (attr = attr_list; attr != NULL; attr = attr->next)
     {
       const char *sep = first ? "" : ", ";
-      char *data_default;
+      const char *data_default;
 
-      data_default = parser_print_tree (parser, attr->info.attr_def.data_default->info.data_default.default_value);
-      if (data_default == NULL)
+      if (PT_IS_VOLATILE_RESIDUAL_DEFAULT (attr->info.attr_def.data_default))
 	{
-	  continue;
+	  /* VOLATILE residual: reference the column's own DEFAULT (Default
+	   * Reference) so the residual is rehydrated with do_not_fold and
+	   * evaluated once per row, giving every pre-existing row a distinct
+	   * value instead of one frozen snapshot */
+	  data_default = "DEFAULT";
+	}
+      else
+	{
+	  data_default = parser_print_tree (parser, attr->info.attr_def.data_default->info.data_default.default_value);
+	  if (data_default == NULL)
+	    {
+	      continue;
+	    }
 	}
 
       n = snprintf (q, remaining, "%s[%s] = %s", sep, attr->info.attr_def.attr_name->info.name.original, data_default);
@@ -16524,7 +16758,6 @@ do_update_new_cols_with_default_expression (PARSER_CONTEXT * parser, PT_NODE * a
   PT_NODE *attr = NULL;
   PT_NODE *save = NULL;
   PT_NODE *copy = NULL;
-  DB_DEFAULT_EXPR default_expr;
   int has_instance = 0;
   bool is_instance_checked = false;
 
@@ -16547,10 +16780,11 @@ do_update_new_cols_with_default_expression (PARSER_CONTEXT * parser, PT_NODE * a
 	  continue;
 	}
 
-      pt_get_default_expression_from_data_default_node (parser, pt_data_default, &default_expr);
-      if (default_expr.default_expr_type == DB_DEFAULT_NONE)
+      if (!PT_IS_VOLATILE_RESIDUAL_DEFAULT (pt_data_default))
 	{
-	  /* don't have default expression */
+	  /* effective volatility <= STABLE (constant, Expression-Derived Literal or STABLE residual): existing
+	   * rows are filled instantly via the frozen original_value -- no table rewrite.  A VOLATILE residual
+	   * falls through to the eager rewrite below, since one frozen value cannot express "once per row". */
 	  continue;
 	}
 
@@ -16642,6 +16876,259 @@ do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_
     }
 
   return error;
+}
+
+/*
+ * do_adds_instance_attribute() - check whether an attribute definition list adds an instance attribute
+ *   return: true if any definition is neither a class nor a shared attribute
+ *   attr_def_list(in): attribute definitions of ALTER ... ADD
+ */
+static bool
+do_adds_instance_attribute (PT_NODE * attr_def_list)
+{
+  PT_NODE *def;
+
+  for (def = attr_def_list; def != NULL; def = def->next)
+    {
+      if (def->node_type == PT_ATTR_DEF && def->info.attr_def.attr_type != PT_META_ATTR
+	  && def->info.attr_def.attr_type != PT_SHARED)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * do_check_force_inline_rows_fit_in_hierarchy() - check that every row of a class, and of every class under it,
+ *						    that has a STORAGE FORCE_INLINE column still fits under the
+ *						    latest schema, without rewriting any row
+ *   return: Error code
+ *   parser(in): Parser context
+ *   class_mop(in): the class
+ *   checked(in/out): classes already visited; a class reached through more than one superclass is checked once.
+ *		      The caller frees it with ml_free ().
+ *
+ *  Note: ADD COLUMN calls this. The other DDLs that widen a class without rewriting its rows scan only the classes
+ *	  that grow (do_check_force_inline_rows_of_widened_classes). See do_check_force_inline_rows_fit for which
+ *	  classes are scanned.
+ */
+static int
+do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, DB_OBJLIST ** checked)
+{
+  SM_CLASS *smclass = NULL;
+  DB_OBJLIST *user;
+  int error = NO_ERROR;
+  int added = 0;
+  int au_save;
+
+  error = ml_add (checked, class_mop, &added);
+  if (error != NO_ERROR || !added)
+    {
+      return error;
+    }
+
+  AU_SAVE_AND_DISABLE (au_save);
+  error = au_fetch_class_by_classmop (class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+  AU_RESTORE (au_save);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  error = do_check_force_inline_rows_fit (parser, class_mop, smclass);
+
+  for (user = smclass->users; user != NULL && error == NO_ERROR; user = user->next)
+    {
+      error = do_check_force_inline_rows_fit_in_hierarchy (parser, user->op, checked);
+    }
+
+  return error;
+}
+
+/*
+ * do_check_force_inline_rows_fit() - check that every row of one class that has a STORAGE FORCE_INLINE column still
+ *				       fits under the latest schema, without rewriting any row
+ *   return: Error code; ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE for a row that no longer fits
+ *   parser(in): Parser context
+ *   class_mop(in): the class
+ *   smclass(in): the class, fetched
+ *
+ *  Note: Only a class with a FORCE_INLINE column is scanned, because such a value can never move to OOS and so
+ *	  a large one is the usual cause of a row that cannot grow. A row of another class can also be left unable
+ *	  to grow: variable-length values of OR_OOS_INLINE_SIZE bytes or less, and OOS stubs, also stay in the row.
+ *	  Such rows are not looked for, to keep such a DDL on a class without FORCE_INLINE from reading every row.
+ *	  The fixed-length part is checked against the limit when the schema changes (check_min_record_size).
+ */
+static int
+do_check_force_inline_rows_fit (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * smclass)
+{
+  SM_ATTRIBUTE *att;
+  HFID *hfid;
+
+  hfid = sm_ch_heap ((MOBJ) smclass);
+  if (smclass->class_type != SM_CLASS_CT || hfid == NULL || HFID_IS_NULL (hfid))
+    {
+      return NO_ERROR;
+    }
+
+  for (att = smclass->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (att->flags & SM_ATTFLAG_OOS_FORCE_INLINE)
+	{
+	  /* the check lays out the whole row with the latest representation; the attribute id is not used */
+	  return do_run_upgrade_instances_domain (parser, ws_oid (class_mop), att->id, true);
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_alter_may_widen_instance_attributes() - check whether an ALTER clause can widen the instance attributes of the
+ *					      class, or of a class under it, without rewriting their rows
+ *   return: true if it can
+ *   alter(in): the ALTER clause
+ *
+ *  Note: ADD SUPERCLASS adds inherited attributes. DROP SUPERCLASS, INHERIT (a resolution, alone or attached to
+ *	  another clause), and DROP or RENAME of an attribute that a class under this one inherits through a
+ *	  resolution can make that class resolve the name to a wider attribute of another superclass. ADD COLUMN runs
+ *	  its own check for its new columns, but an INHERIT attached to it is installed after that check, so ADD with a
+ *	  resolution is checked here too. CHANGE/MODIFY rewrites the rows (do_check_rows_fit_in_hierarchy).
+ */
+static bool
+do_alter_may_widen_instance_attributes (const PT_NODE * alter)
+{
+  switch (alter->info.alter.code)
+    {
+    case PT_ADD_SUPCLASS:
+    case PT_DROP_SUPCLASS:
+    case PT_RENAME_RESOLUTION:
+    case PT_DROP_ATTR_MTHD:
+    case PT_RENAME_ATTR_MTHD:
+      return true;
+
+    case PT_ADD_ATTR_MTHD:
+      /* ADD COLUMN checks its new columns itself, before an attached INHERIT is installed */
+      return alter->info.alter.super.resolution_list != NULL;
+
+    case PT_DROP_RESOLUTION:
+      return false;
+
+    default:
+      return alter->info.alter.super.resolution_list != NULL;
+    }
+}
+
+/*
+ * do_save_min_record_sizes() - save the smallest record size of a class and of every class under it
+ *   return: Error code
+ *   class_mop(in): the class
+ *   sizes(in/out): the saved sizes; a class already in it is not added again. The caller frees it with
+ *		    do_free_min_record_sizes (), also on an error.
+ *
+ *  Note: The sizes are taken from the installed classes, so call this before the DDL installs the new ones and pass
+ *	  the result to do_check_force_inline_rows_of_widened_classes () after it.
+ */
+static int
+do_save_min_record_sizes (MOP class_mop, DO_MIN_RECORD_SIZE ** sizes)
+{
+  SM_CLASS *smclass = NULL;
+  DO_MIN_RECORD_SIZE *entry;
+  DB_OBJLIST *user;
+  int error = NO_ERROR;
+  int au_save;
+
+  for (entry = *sizes; entry != NULL; entry = entry->next)
+    {
+      if (entry->class_mop == class_mop)
+	{
+	  return NO_ERROR;
+	}
+    }
+
+  AU_SAVE_AND_DISABLE (au_save);
+  error = au_fetch_class_by_classmop (class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+  AU_RESTORE (au_save);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  entry = (DO_MIN_RECORD_SIZE *) malloc (sizeof (DO_MIN_RECORD_SIZE));
+  if (entry == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DO_MIN_RECORD_SIZE));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  entry->class_mop = class_mop;
+  entry->size = sm_min_record_size (smclass->attributes);
+  entry->next = *sizes;
+  *sizes = entry;
+
+  for (user = smclass->users; user != NULL && error == NO_ERROR; user = user->next)
+    {
+      error = do_save_min_record_sizes (user->op, sizes);
+    }
+
+  return error;
+}
+
+/*
+ * do_check_force_inline_rows_of_widened_classes() - do_check_force_inline_rows_fit for every class whose smallest
+ *						      record size grew since do_save_min_record_sizes ()
+ *   return: Error code; ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE for a row that no longer fits
+ *   parser(in): Parser context
+ *   sizes(in): the sizes saved before the DDL
+ *
+ *  Note: A DDL that only re-resolves or adds inherited attributes does not rewrite the rows of the classes it
+ *	  widens, as ADD COLUMN does not. A class whose smallest record does not grow is not scanned, nor is a class
+ *	  the DDL dropped.
+ */
+static int
+do_check_force_inline_rows_of_widened_classes (PARSER_CONTEXT * parser, DO_MIN_RECORD_SIZE * sizes)
+{
+  SM_CLASS *smclass;
+  DO_MIN_RECORD_SIZE *entry;
+  int error = NO_ERROR;
+  int au_save;
+
+  for (entry = sizes; entry != NULL && error == NO_ERROR; entry = entry->next)
+    {
+      if (WS_IS_DELETED (entry->class_mop))
+	{
+	  continue;
+	}
+
+      smclass = NULL;
+      AU_SAVE_AND_DISABLE (au_save);
+      error = au_fetch_class_by_classmop (entry->class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+      AU_RESTORE (au_save);
+      if (error == NO_ERROR && sm_min_record_size (smclass->attributes) > entry->size)
+	{
+	  error = do_check_force_inline_rows_fit (parser, entry->class_mop, smclass);
+	}
+    }
+
+  return error;
+}
+
+/*
+ * do_free_min_record_sizes() - free the sizes saved by do_save_min_record_sizes ()
+ *   return: none
+ *   sizes(in): the sizes, may be NULL
+ */
+static void
+do_free_min_record_sizes (DO_MIN_RECORD_SIZE * sizes)
+{
+  DO_MIN_RECORD_SIZE *next;
+
+  for (; sizes != NULL; sizes = next)
+    {
+      next = sizes->next;
+      free (sizes);
+    }
 }
 
 /*
@@ -16807,8 +17294,9 @@ check_change_attribute (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE *
   /* ptr_def is either NULL or pointing to address of def_value */
   assert (ptr_def == NULL || ptr_def == &def_value);
 
-  if (ptr_def && DB_IS_NULL (ptr_def)
-      && attribute->info.attr_def.data_default->info.data_default.default_expr_type == DB_DEFAULT_NONE)
+  /* the DDL-time value of an expression DEFAULT is a snapshot, not the DEFAULT: a row is checked against its
+   * constraints when it supplies its own value, and a CHANGE fills no row from the snapshot */
+  if (ptr_def && DB_IS_NULL (ptr_def) && !PT_HAS_DEFAULT_EXPR (attribute->info.attr_def.data_default))
     {
       for (cnstr = constraints; cnstr != NULL; cnstr = cnstr->next)
 	{
@@ -18590,8 +19078,13 @@ error_exit:
   goto end;
 }
 
+/*
+ * ib_get_thread_count () - the threads or workers the running statement asks for in an index load of this kind
+ *   return: PARALLEL n, 0 when the statement gave none or gave it for the other kind
+ *   is_online(in): true for an online index load
+ */
 int
-ib_get_thread_count ()
+ib_get_thread_count (bool is_online)
 {
-  return ib_thread_count;
+  return is_online ? ib_Online_thread_count : ib_Offline_thread_count;
 }

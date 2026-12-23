@@ -1814,7 +1814,7 @@
 
 #define ER_LDR_CORRUPTED_BINARY_RECORD              -1403
 
-#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404
+#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404	/* not used */
 
 #define ER_SP_TCL_DDL_IN_QUERY                      -1405
 #define ER_SP_TCL_DDL_IN_TRIGGER                    -1406
@@ -1842,7 +1842,7 @@
 #define ER_LOG_RESTORE_INCOMPLETE                   -1423
 #define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
 #define ER_VACUUM_OOS_RECLAIM_DEFERRED              -1425
-#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426
+#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426	/* not used */
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
 
@@ -1875,8 +1875,11 @@
 #define ER_LOG_2PC_FORGOTTEN                        -1451
 #define ER_LOG_2PC_BRANCH_IN_USE                    -1452
 #define ER_LOG_2PC_FORGET_AMBIGUOUS                 -1453
+#define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1454
 
-#define ER_LAST_ERROR                               -1454
+#define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1455
+
+#define ER_LAST_ERROR                               -1456
 
 /*
  * CAUTION!
