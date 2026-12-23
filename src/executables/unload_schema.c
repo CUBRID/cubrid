@@ -254,6 +254,7 @@ static void emit_partition_info (extract_context & ctxt, print_output & output_c
 static int emit_stored_procedure_pre (extract_context & ctxt, print_output & output_ctx);
 static int emit_stored_procedure_post (extract_context & ctxt, print_output & output_ctx);
 static int emit_stored_procedure_args (print_output & output_ctx, int arg_cnt, DB_SET * arg_set);
+static bool is_sp_arg_default_expression (const char *default_str);
 static int emit_stored_procedure_code (extract_context & ctxt, print_output & output_ctx, const char *code_name,
 				       const char *owner_name, DB_VALUE * comment);
 
@@ -4380,7 +4381,7 @@ static int
 emit_stored_procedure_args (print_output & output_ctx, int arg_cnt, DB_SET * arg_set)
 {
   MOP arg;
-  DB_VALUE arg_val, arg_name_val, arg_mode_val, arg_type_val, arg_comment_val;
+  DB_VALUE arg_val, arg_name_val, arg_mode_val, arg_type_val, arg_comment_val, arg_optional_val, arg_default_val;
   int arg_mode, arg_type, i, save;
   int err;
   int err_count = 0;
@@ -4401,7 +4402,9 @@ emit_stored_procedure_args (print_output & output_ctx, int arg_cnt, DB_SET * arg
       if ((err = db_get (arg, SP_ARG_ATTR_ARG_NAME, &arg_name_val)) != NO_ERROR
 	  || (err = db_get (arg, SP_ARG_ATTR_MODE, &arg_mode_val)) != NO_ERROR
 	  || (err = db_get (arg, SP_ARG_ATTR_DATA_TYPE, &arg_type_val)) != NO_ERROR
-	  || (err = db_get (arg, SP_ARG_ATTR_COMMENT, &arg_comment_val)) != NO_ERROR)
+	  || (err = db_get (arg, SP_ARG_ATTR_COMMENT, &arg_comment_val)) != NO_ERROR
+	  || (err = db_get (arg, SP_ARG_ATTR_IS_OPTIONAL, &arg_optional_val)) != NO_ERROR
+	  || (err = db_get (arg, SP_ARG_ATTR_DEFAULT_VALUE, &arg_default_val)) != NO_ERROR)
 	{
 	  err_count++;
 	  continue;
@@ -4423,6 +4426,24 @@ emit_stored_procedure_args (print_output & output_ctx, int arg_cnt, DB_SET * arg
 	  output_ctx ("%s", db_get_type_name ((DB_TYPE) arg_type));
 	}
 
+      /* default_value is a string: NULL for DEFAULT NULL, a default expression name, or a constant converted to a string */
+      if (!DB_IS_NULL (&arg_optional_val) && db_get_int (&arg_optional_val) == 1)
+	{
+	  output_ctx (" DEFAULT ");
+	  if (DB_IS_NULL (&arg_default_val))
+	    {
+	      output_ctx ("NULL");
+	    }
+	  else if (is_sp_arg_default_expression (db_get_string (&arg_default_val)))
+	    {
+	      output_ctx ("%s", db_get_string (&arg_default_val));
+	    }
+	  else
+	    {
+	      desc_value_print (output_ctx, &arg_default_val);
+	    }
+	}
+
       if (!DB_IS_NULL (&arg_comment_val))
 	{
 	  output_ctx (" COMMENT ");
@@ -4434,11 +4455,69 @@ emit_stored_procedure_args (print_output & output_ctx, int arg_cnt, DB_SET * arg
 	  output_ctx (", ");
 	}
 
+      pr_clear_value (&arg_default_val);
       pr_clear_value (&arg_val);
     }
 
   AU_RESTORE (save);
   return err_count;
+}
+
+/*
+ * is_sp_arg_default_expression - check whether a stored default value of a stored procedure argument is
+ *                                a default expression such as SYS_DATETIME or TO_CHAR(SYS_DATE, 'YYYY')
+ *    return: true if the whole string is a default expression, false if it is a constant
+ *    default_str(in): default_value of _db_stored_procedure_args
+ *
+ * Note: jsp_default_value_string () stores a default expression in this form. Only an exact match is an
+ *       expression: a constant such as 'USERX' is printed as a string literal, so that it is stored again as it is.
+ */
+static bool
+is_sp_arg_default_expression (const char *default_str)
+{
+  const char *expr_str = default_str;
+  const char *to_char_prefix = "TO_CHAR(";
+  bool is_to_char = false;
+
+  if (default_str == NULL)
+    {
+      return false;
+    }
+
+  if (strncmp (default_str, to_char_prefix, strlen (to_char_prefix)) == 0)
+    {
+      is_to_char = true;
+      expr_str += strlen (to_char_prefix);
+    }
+
+  for (int type = DB_DEFAULT_NONE + 1; type <= DB_DEFAULT_UUIDV7; type++)
+    {
+      const char *name = db_default_expression_string ((DB_DEFAULT_EXPR_TYPE) type);
+      if (name == NULL || strncmp (expr_str, name, strlen (name)) != 0)
+	{
+	  continue;
+	}
+
+      const char *rest = expr_str + strlen (name);
+      if (!is_to_char)
+	{
+	  if (*rest == '\0')
+	    {
+	      return true;
+	    }
+	  continue;
+	}
+
+      /* TO_CHAR(<expr>) or TO_CHAR(<expr>, '<format>') */
+      size_t rest_len = strlen (rest);
+      if (strcmp (rest, ")") == 0
+	  || (rest_len >= strlen (", '')") && strncmp (rest, ", '", 3) == 0 && strcmp (rest + rest_len - 2, "')") == 0))
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }
 
 /*
