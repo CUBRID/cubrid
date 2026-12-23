@@ -1273,7 +1273,7 @@ btree_load_filter_pred_function_info (THREAD_ENTRY * thread_p, SORT_ARGS * sort_
 
   if (func_index_info_p && func_index_info_p->expr_stream && func_index_info_p->expr_stream_size > 0)
     {
-      if (stx_map_stream_to_func_pred (thread_p, &func_index_info_p->expr, func_index_info_p->expr_stream,
+      if (stx_map_stream_to_func_pred (thread_p, &func_index_info_p->expr, false, func_index_info_p->expr_stream,
 				       func_index_info_p->expr_stream_size, func_unpack_info_p) != NO_ERROR)
 	{
 	  return ER_FAILED;
@@ -1479,7 +1479,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       func_index_info.col_id = func_col_id;
       func_index_info.attr_index_start = func_attr_index_start;
       func_index_info.expr = NULL;
-      if (stx_map_stream_to_func_pred (thread_p, &func_index_info.expr, func_pred_stream,
+      if (stx_map_stream_to_func_pred (thread_p, &func_index_info.expr, false, func_pred_stream,
 				       func_pred_stream_size, &func_unpack_info))
 	{
 	  goto error;
@@ -7585,7 +7585,7 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
 	  func_index_info.col_id = func_col_id;
 	  func_index_info.attr_index_start = func_attr_index_start;
 	  func_index_info.expr = NULL;
-	  if (stx_map_stream_to_func_pred (thread_p, &func_index_info.expr, func_pred_stream,
+	  if (stx_map_stream_to_func_pred (thread_p, &func_index_info.expr, false, func_pred_stream,
 					   func_pred_stream_size, &func_unpack_info))
 	    {
 	      goto error;

@@ -30,6 +30,8 @@
 #include "heap_file.h"
 #include "thread_compat.hpp"
 
+#include <atomic>
+
 // forward definition
 struct access_spec_node;
 struct xasl_node;
@@ -67,6 +69,8 @@ struct scancache_list
 /* range or list partitions ordered by their values (partition.c) */
 typedef struct partition_lookup PARTITION_LOOKUP;
 
+typedef struct partition_pred PARTITION_PRED;
+
 typedef struct pruning_context PRUNING_CONTEXT;
 struct pruning_context
 {
@@ -85,6 +89,11 @@ struct pruning_context
 
   xasl_unpack_info *fp_cache_context;	/* unpacking info */
   func_pred *partition_pred;	/* partition predicate */
+  struct partition_cache_entry *cache_entry;	/* the partition cache entry this context was read from, or NULL */
+  PARTITION_PRED *pooled_pred;	/* partition_pred was taken from pred_slots and goes back to them, or NULL */
+  /* *INDENT-OFF* */
+  std::atomic<PARTITION_PRED *> *pred_slots;	/* the slots of cache_entry for this thread */
+  /* *INDENT-ON* */
   int attr_position;		/* attribute position in index key */
   ATTR_ID attr_id;		/* id of the attribute which defines the partitions */
   HEAP_CACHE_ATTRINFO attr_info;	/* attribute info cache for the partition expression */
@@ -110,6 +119,8 @@ extern void partition_init_pruning_context (PRUNING_CONTEXT * pinfo);
 
 extern int partition_load_pruning_context (THREAD_ENTRY * thread_p, const OID * class_oid, int pruning_type,
 					   PRUNING_CONTEXT * pinfo);
+extern int partition_load_pruning_context_of_locked_class (THREAD_ENTRY * thread_p, const OID * class_oid,
+							   int pruning_type, PRUNING_CONTEXT * pinfo);
 
 extern void partition_clear_pruning_context (PRUNING_CONTEXT * pinfo);
 
