@@ -212,6 +212,8 @@ static PT_NODE *pt_in_list_eq_rule_elements (const PT_NODE * expr, const PT_NODE
 static bool pt_string_constant_to_number (PARSER_CONTEXT * parser, PT_NODE * value, PT_TYPE_ENUM column_type,
 					  DB_VALUE * number, bool * is_exact);
 static int pt_string_constant_to_numeric_value (PARSER_CONTEXT * parser, PT_NODE * value, PT_TYPE_ENUM column_type);
+static bool pt_string_constants_fit (PARSER_CONTEXT * parser, const std::vector < PT_NODE * >&strings,
+				     PT_TYPE_ENUM type);
 static int pt_number_column_constants_type (PARSER_CONTEXT * parser, PT_OP_TYPE op, PT_TYPE_ENUM column_type,
 					    PT_NODE * value1, PT_NODE * value2, bool is_list, PT_TYPE_ENUM * eq_type);
 static bool pt_is_range_comp_op (const PT_OP_TYPE op);
@@ -5804,6 +5806,40 @@ pt_string_constant_to_numeric_value (PARSER_CONTEXT * parser, PT_NODE * value, P
 }
 
 /*
+ * pt_string_constants_fit () - whether every string constant can be coerced to a type
+ *  return	: false when one overflows the type or cannot be read as it
+ *  parser(in)	: the parser context
+ *  strings(in)	: the string constants
+ *  type(in)	: the type
+ */
+static bool
+pt_string_constants_fit (PARSER_CONTEXT * parser, const std::vector < PT_NODE * >&strings, PT_TYPE_ENUM type)
+{
+  TP_DOMAIN *domain = tp_domain_resolve_default (pt_type_enum_to_db (type));
+
+  for (size_t i = 0; i < strings.size (); i++)
+    {
+      DB_VALUE *str_value = pt_value_to_db (parser, strings[i]);
+      DB_VALUE cast_value;
+      bool fits;
+
+      if (str_value == NULL)
+	{
+	  return false;
+	}
+      db_make_null (&cast_value);
+      fits = tp_value_cast (str_value, &cast_value, domain, false) == DOMAIN_COMPATIBLE;
+      pr_clear_value (&cast_value);
+      if (!fits)
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
  * pt_number_column_constants_type () - the type that the constants take when they are compared with a number column
  *  return	: NO_ERROR, or an error when a constant could not be made a NUMERIC value
  *  parser(in)	: the parser context
@@ -5819,7 +5855,9 @@ pt_string_constant_to_numeric_value (PARSER_CONTEXT * parser, PT_NODE * value, P
  *   constant becomes a NUMERIC value, and the column is compared with it as it is, so the column value is not
  *   rounded. The NUMERIC parser rounds a string of more than DB_MAX_NUMERIC_PRECISION digits. A string the parser
  *   cannot read ('abc', '1e1', '') keeps the rule before: DOUBLE, but the column type for = and IN.
- * A string constant compared with FLOAT or DOUBLE takes the column type.
+ * A string constant compared with FLOAT or DOUBLE takes the column type when every string constant fits it.
+ * A list whose string constants do not fit the column type ('1e40' with FLOAT or INTEGER) is typed as before the rule:
+ *   eq_type is PT_TYPE_NONE. A single constant that does not fit keeps the rule before.
  */
 static int
 pt_number_column_constants_type (PARSER_CONTEXT * parser, PT_OP_TYPE op, PT_TYPE_ENUM column_type, PT_NODE * value1,
@@ -5848,7 +5886,14 @@ pt_number_column_constants_type (PARSER_CONTEXT * parser, PT_OP_TYPE op, PT_TYPE
 
   if (column_type == PT_TYPE_FLOAT || column_type == PT_TYPE_DOUBLE)
     {
-      *eq_type = column_type;
+      if (pt_string_constants_fit (parser, strings, column_type))
+	{
+	  *eq_type = column_type;
+	}
+      else if (is_list)
+	{
+	  *eq_type = PT_TYPE_NONE;
+	}
       return NO_ERROR;
     }
   if (column_type != PT_TYPE_SMALLINT && column_type != PT_TYPE_INTEGER && column_type != PT_TYPE_BIGINT)
@@ -5864,6 +5909,10 @@ pt_number_column_constants_type (PARSER_CONTEXT * parser, PT_OP_TYPE op, PT_TYPE
       if (!pt_string_constant_to_number (parser, strings[i], column_type, &number, &is_exact))
 	{
 	  /* the whole group keeps the rule before */
+	  if (is_list && *eq_type == column_type && !pt_string_constants_fit (parser, strings, column_type))
+	    {
+	      *eq_type = PT_TYPE_NONE;
+	    }
 	  return NO_ERROR;
 	}
       all_exact &= is_exact;
@@ -6033,20 +6082,26 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 	}
 
       PT_NODE *eq_rule_elems = pt_in_list_eq_rule_elements (expr, arg1, arg2);
+      PT_TYPE_ENUM elem_type = arg1_type;
 
-      if (eq_rule_elems != NULL)
+      /* an element compares with the left side as left = element does (pt_coerce_expr_arguments ()): it takes the
+       * left side's type unless the two compare as they are, and the left side keeps its type (below). A string
+       * element meets a number column (except NUMERIC) as pt_number_column_constants_type () decides */
+      if (eq_rule_elems != NULL && PT_IS_NUMERIC_TYPE (arg1_type) && arg1_type != PT_TYPE_NUMERIC)
 	{
-	  PT_TYPE_ENUM elem_type = arg1_type;
-
-	  /* an element compares with the left side as left = element does (pt_coerce_expr_arguments ()): it takes the
-	   * left side's type unless the two compare as they are, and the left side keeps its type (below). A string
-	   * element meets a number column (except NUMERIC) as pt_number_column_constants_type () decides */
-	  if (PT_IS_NUMERIC_TYPE (arg1_type) && arg1_type != PT_TYPE_NUMERIC
-	      && pt_number_column_constants_type (parser, op, arg1_type, eq_rule_elems, NULL, true,
-						  &elem_type) != NO_ERROR)
+	  if (pt_number_column_constants_type (parser, op, arg1_type, eq_rule_elems, NULL, true, &elem_type)
+	      != NO_ERROR)
 	    {
 	      return NULL;
 	    }
+	  if (elem_type == PT_TYPE_NONE)
+	    {
+	      eq_rule_elems = NULL;
+	    }
+	}
+
+      if (eq_rule_elems != NULL)
+	{
 	  for (PT_NODE * elem = eq_rule_elems; elem != NULL; elem = elem->next)
 	    {
 	      if (elem->node_type == PT_HOST_VAR)
