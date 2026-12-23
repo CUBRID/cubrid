@@ -13339,6 +13339,7 @@ file_dump_file_list (FILE * outfp, bool invalid_only)
 
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
+  memset (reply, 0, OR_ALIGNED_BUF_SIZE (a_reply));
 
   (void) or_pack_int (request, (int) invalid_only);
 
