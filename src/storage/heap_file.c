@@ -12210,6 +12210,28 @@ heap_get_class_name_alloc_if_diff (THREAD_ENTRY * thread_p, const OID * class_oi
 }
 
 /*
+ * heap_attrvalue_init () - initialize a value of an attribute cache, which has not been read, set or whatever
+ *   value(out): the value, in memory just allocated
+ *   attrid(in): attribute identifier, or -1 to take it from the class representation
+ *
+ * Note: every field that is read before it is set must be set here: the memory is not cleared.
+ */
+static void
+heap_attrvalue_init (HEAP_ATTRVALUE * value, ATTR_ID attrid)
+{
+  value->attrid = attrid;
+  value->state = HEAP_UNINIT_ATTRVALUE;
+  value->do_increment = 0;
+  value->last_attrepr = NULL;
+  value->read_attrepr = NULL;
+  value->rd_attrepr = NULL;	/* decoding plan resolved on the first record */
+  value->written_only = false;
+  value->lazy_always_eager = false;
+  value->oos_buf = NULL;
+  value->oos_buf_cap = 0;
+}
+
+/*
  * heap_attrinfo_start () - Initialize an attribute information structure
  *   return: NO_ERROR
  *   class_oid(in): The class identifier of the instances where values
@@ -12360,24 +12382,7 @@ heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int request
 
   for (i = 0; i < attr_info->num_values; i++)
     {
-      value = &attr_info->values[i];
-      if (getall == true)
-	{
-	  value->attrid = -1;
-	}
-      else
-	{
-	  value->attrid = *attrids++;
-	}
-      value->state = HEAP_UNINIT_ATTRVALUE;
-      value->do_increment = 0;
-      value->last_attrepr = NULL;
-      value->read_attrepr = NULL;
-      value->written_only = false;
-      value->lazy_always_eager = false;
-      value->rd_attrepr = NULL;	/* decoding plan resolved on the first record */
-      value->oos_buf = NULL;
-      value->oos_buf_cap = 0;
+      heap_attrvalue_init (&attr_info->values[i], getall ? -1 : *attrids++);
     }
 
   /*
@@ -18790,15 +18795,7 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
        */
       for (i = 0; i < attr_info->num_values; i++)
 	{
-	  value = &attr_info->values[i];
-	  value->attrid = set_attrids[i];
-	  value->state = HEAP_UNINIT_ATTRVALUE;
-	  value->last_attrepr = NULL;
-	  value->read_attrepr = NULL;
-	  value->lazy_always_eager = false;
-	  value->rd_attrepr = NULL;	/* decoding plan resolved on the first record, as in heap_attrinfo_start () */
-	  value->oos_buf = NULL;
-	  value->oos_buf_cap = 0;
+	  heap_attrvalue_init (&attr_info->values[i], set_attrids[i]);
 	}
 
       /*
