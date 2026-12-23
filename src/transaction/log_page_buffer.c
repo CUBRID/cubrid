@@ -11816,8 +11816,13 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
 	  goto error;
 	}
 
+      /*
+       * Offline volume rename deletes log archives and flushes/syncs each volume header directly below, matching
+       * disk_set_link () with logchange = false. Logging RVDK_CHANGE_CREATION here would also trip the temporary-LSA
+       * logging assert on permanent volumes with DB_TEMPORARY_DATA_PURPOSE.
+       */
       error_code =
-	disk_set_creation (thread_p, volid, to_volname, &log_Gl.hdr.db_creation, &log_Gl.hdr.chkpt_lsa, true,
+	disk_set_creation (thread_p, volid, to_volname, &log_Gl.hdr.db_creation, &log_Gl.hdr.chkpt_lsa, false,
 			   DISK_DONT_FLUSH);
       if (error_code != NO_ERROR)
 	{
