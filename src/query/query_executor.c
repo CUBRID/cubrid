@@ -24456,6 +24456,27 @@ qexec_execute_remote_merge_source (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
 }
 
 /*
+ * qexec_set_insert_value () - put a value of a VALUES row in the value list that the constraint predicate reads
+ *   return: true on success, false on failure
+ *   dest(in/out): value of the list, which may hold the one of the row before
+ *   src(in): the value, which the caller keeps until the row is inserted
+ *
+ * Note: the record is made from src itself, so a string is not copied for the predicate: dest points to it.
+ */
+static bool
+qexec_set_insert_value (DB_VALUE * dest, const DB_VALUE * src)
+{
+  const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (src);
+
+  if (dest == src || !TP_IS_CHAR_BIT_TYPE (type))
+    {
+      return qdata_copy_db_value (dest, src);
+    }
+  (void) pr_clear_value (dest);
+  return pr_type_from_id (type)->setval (dest, src, false) == NO_ERROR;
+}
+
+/*
  * qexec_execute_insert () -
  *   return: NO_ERROR or ER_code
  *   xasl(in)   : XASL Tree block
@@ -24991,7 +25012,7 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
-	      if (!qdata_copy_db_value (vallist->val, valp))
+	      if (!qexec_set_insert_value (vallist->val, valp))
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
