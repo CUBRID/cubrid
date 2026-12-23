@@ -3961,7 +3961,9 @@ qo_is_transitive_equality (PT_NODE * pt_expr)
   PT_NODE *lhs = pt_expr->info.expr.arg1;
   PT_NODE *rhs = pt_eq_right_part (pt_expr);
 
-  if (PT_IS_DISCRETE_NUMBER_TYPE (lhs->type_enum) && PT_IS_DISCRETE_NUMBER_TYPE (rhs->type_enum))
+  /* an integer converts to NUMERIC without loss, and NUMERIC values compare exactly */
+  if ((PT_IS_DISCRETE_NUMBER_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_NUMERIC)
+      && (PT_IS_DISCRETE_NUMBER_TYPE (rhs->type_enum) || rhs->type_enum == PT_TYPE_NUMERIC))
     {
       return true;
     }
