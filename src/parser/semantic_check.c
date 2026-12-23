@@ -11439,6 +11439,23 @@ not_permitted:
 }
 
 /*
+ * pt_semi_anti_do_not_fold_pre () - walk helper: set the do_not_fold flag of each expression of an ON condition
+ *      that is not a constant, and mark the ones it sets with semi_anti_do_not_fold.
+ */
+static PT_NODE *
+pt_semi_anti_do_not_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if ((node->node_type == PT_EXPR || node->node_type == PT_FUNCTION) && !node->flag.do_not_fold
+      && !pt_is_const_expr_node (node))
+    {
+      node->flag.do_not_fold = 1;
+      node->flag.semi_anti_do_not_fold = 1;
+    }
+
+  return node;
+}
+
+/*
  * pt_check_semi_anti_join () - enforce v1 SEMI/ANTI JOIN semantic rules:
  *      (1) the ON predicate must reference the outer (left) side;
  *      (2) inner columns may not be referenced outside the join's own ON predicate.
@@ -11552,6 +11569,14 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	    continue;
 	  }
       }
+
+      /* a create/alter view and a trigger store the query printed after the semantic check, and each use checks (1) on
+       * that text again: keep the ON condition as written (CBRD-28792). a trigger also runs that query, so
+       * pt_compile_trigger_stmt () clears the flags after printing it */
+      if (stmt->flag.do_not_replace_orderby || parser->flag.is_parsing_trigger)
+	{
+	  (void) parser_walk_tree (parser, spec->info.spec.on_cond, pt_semi_anti_do_not_fold_pre, NULL, NULL, NULL);
+	}
 
       /* (2) inner cols allowed only in this join's own ON; scan the statement's clauses, sibling ON and derived tables.
        * both forms stop scanning the inner early -- ANTI survives only when it fetched nothing at all, and
@@ -12087,6 +12112,10 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  break;
 	}
 
+      /* WITH INCREMENT FOR of an operand sets the flag after the grammar did it for INCR () */
+      node->flag.is_click_counter |= (node->info.query.q.union_.arg1->flag.is_click_counter
+				      | node->info.query.q.union_.arg2->flag.is_click_counter);
+
       fold_as = pt_check_union_is_foldable (parser, node);
       if (fold_as != STATEMENT_SET_FOLD_NOTHING)
 	{
@@ -12228,12 +12257,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 				   NULL, NULL);
 	}
 
-      /* check the order by */
-      if (pt_check_order_by (parser, node) != NO_ERROR)
-	{
-	  break;		/* error */
-	}
-
+      /* check the CONNECT BY before the ORDER BY: for a single-tuple aggregate with LIMIT, pt_check_order_by () moves
+       * the hierarchical clauses into a derived table (mq_rewrite_aggregate_as_derived ()), which this check would
+       * then no longer see */
       if (node->info.query.q.select.connect_by)
 	{
 	  bool has_level_greater, has_level_lesser;
@@ -12259,6 +12285,12 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 		  node->info.query.q.select.check_cycles = CONNECT_BY_CYCLES_IGNORE;
 		}
 	    }
+	}
+
+      /* check the order by */
+      if (pt_check_order_by (parser, node) != NO_ERROR)
+	{
+	  break;		/* error */
 	}
 
       entity = node->info.query.q.select.from;
@@ -14730,6 +14762,11 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 
     case PT_TRUNCATE:
       pt_check_truncate (parser, node);
+      if (parser->flag.is_parsing_static_sql && !pt_has_error (parser))
+	{
+	  /* the text of a static SQL is kept as written (see pt_collect_static_sql_edits ()) */
+	  pt_collect_static_sql_edits (parser, node);
+	}
       break;
 
     case PT_KILL_STMT:

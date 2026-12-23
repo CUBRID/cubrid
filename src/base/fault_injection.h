@@ -84,10 +84,6 @@ typedef enum
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
   FI_TEST_BTREE_MANAGER_PAGE_DEALLOC_FAIL = 300001,
-  FI_TEST_BTREE_LOAD_NO_LOGGING_HOLD = 300002,	/* hold a registered no-logging index build before it writes pages */
-  FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD = 300003,	/* leave a page of a no-logging index build dirty, and
-								 * hold the write of it that a checkpoint starts before
-								 * the gate of the build */
   FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL = 300004,	/* fail the first key insert of each online index load task */
   FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD = 300005,	/* (FI_INSERTED only) hold an online index build before it
 							 * promotes its class lock, until another transaction writes
@@ -130,11 +126,17 @@ typedef enum
 							 * master has run. If the log header caches a block, it first
 							 * appends empty records until the block goes to the block
 							 * buffer */
+  FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL = 800002,	/* vacuum fails to log the OOS reclaim intent of a removed row as
+							 * out of memory, once per thread entry */
 
   /* HEAP MANAGER */
   FI_TEST_HEAP_PREV_VERSION_WALK_HOLD = 900000,	/* hold a version walk under a non-transaction snapshot */
-  FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD = 900001,	/* let go of the thread's heap pages, hold, and fix them again when
-							 * the read of a record fetches an old representation */
+  FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD = 900001,	/* a representation the cache misses: the class record's
+							 * ordered fix finds its page busy, lets go of the thread's
+							 * heap pages, holds and fixes them again */
+  FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE = 900002,	/* as 900001, and the buffer replaces the pages let go
+							 * meanwhile: they come back in other frames, their LSAs
+							 * unchanged */
 
   /* OOS */
   FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT = 1000000,	/* the OOS reclaimer's fix of a chain head for its delete fails as

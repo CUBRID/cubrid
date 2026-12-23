@@ -2612,18 +2612,20 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
       const char *optmsg1 = "'--thread-count' option is ignored.";
       const char *optmsg2 = "'--data-format' option is ignored.";
       const char *optmsg3 = "'--thread-count' and '--data-format' options are ignored.";
-      const char *optmsg = NULL;
+      const char *optmsg = NULL;	/* NULL: no option the user gave is ignored, so no warning */
       bool done = false;
+      /* -t not given is not an option the user gave */
+      bool threads_given = (nthreads > 0 && !g_thread_count_auto);
 
-      if (nthreads > 0 && data_format != OBJECT_FORMAT_TEXT)
+      if (threads_given && data_format != OBJECT_FORMAT_TEXT)
 	{
 	  optmsg = optmsg3;
 	}
-      else if (nthreads > 0)
+      else if (threads_given)
 	{
 	  optmsg = optmsg1;
 	}
-      else
+      else if (data_format != OBJECT_FORMAT_TEXT)
 	{
 	  optmsg = optmsg2;
 	}
@@ -2636,8 +2638,11 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 	    {
 	    case DB_TYPE_OID:
 	    case DB_TYPE_OBJECT:
-	      fprintf (stderr, "warning: %s%s%s has %s type.\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)),
-		       db_get_type_name (db_type));
+	      if (optmsg != NULL)
+		{
+		  fprintf (stderr, "warning: %s%s%s has %s type.\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)),
+			   db_get_type_name (db_type));
+		}
 	      nthreads = 0;
 	      data_format = OBJECT_FORMAT_TEXT;
 	      done = true;
@@ -2648,8 +2653,11 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 	      /* Internal LOB unload materializes OOS data into the sidecar file.  Keep it single-threaded so
 	       * standalone page-buffer access and client/server requests both run through the utility thread.
 	       * A binary section has no form for an internal LOB value either. */
-	      fprintf (stderr, "warning: %s%s%s has %s type.\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)),
-		       db_get_type_name (db_type));
+	      if (optmsg != NULL)
+		{
+		  fprintf (stderr, "warning: %s%s%s has %s type.\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)),
+			   db_get_type_name (db_type));
+		}
 	      nthreads = 0;
 	      data_format = OBJECT_FORMAT_TEXT;
 	      done = true;
@@ -2660,12 +2668,12 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 	    case DB_TYPE_SEQUENCE:
 	      if (check_include_object_domain (class_ptr->attributes[i].domain, &db_type_in))
 		{
-		  if (db_type_in == DB_TYPE_NULL)
+		  if (optmsg != NULL && db_type_in == DB_TYPE_NULL)
 		    {
 		      fprintf (stderr, "warning: %s%s%s has %s type of no element type.\n",
 			       PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)), db_get_type_name (db_type));
 		    }
-		  else
+		  else if (optmsg != NULL)
 		    {
 		      fprintf (stderr, "warning: %s%s%s has %s type with %s type.\n",
 			       PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)), db_get_type_name (db_type),
@@ -2683,8 +2691,12 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 
 	  if (done)
 	    {
-	      fprintf (stderr, "So for class %s%s%s, %s\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)), optmsg);
-	      fflush (stderr);
+	      if (optmsg != NULL)
+		{
+		  fprintf (stderr, "So for class %s%s%s, %s\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)),
+			   optmsg);
+		  fflush (stderr);
+		}
 	      break;
 	    }
 	}

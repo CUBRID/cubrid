@@ -432,6 +432,8 @@ db_init_prepare_info (DB_PREPARE_INFO * info)
   info->host_var_format_classes = NULL;
   info->auto_param_count = 0;
   info->recompile = 0;
+  /* filled only for a SELECT (do_process_prepare_statement ()); any other statement packs it as is */
+  info->do_cache = 0;
   info->oids_included = 0;
   info->is_click_counter = 0;
   info->is_method_on_target = 0;
@@ -1245,6 +1247,7 @@ db_init_query_result (DB_QUERY_RESULT * r, DB_RESULT_TYPE r_type)
 	r->res.s.query_id = -1;
 	r->res.s.stmt_id = -1;
 	r->res.s.stmt_type = (CUBRID_STMT_TYPE) 0;
+	r->res.s.query_ends_with_tran = false;
 	CACHE_TIME_RESET (&r->res.s.cache_time);
       }
       break;
@@ -1439,6 +1442,11 @@ db_clear_client_query_result (int notify_server, bool end_holdable)
 	{
 	  /* if end_holdable is false, only end queries that are not holdable */
 	  db_query_end_internal (*qres_ptr, notify_server);
+	}
+      else if ((*qres_ptr)->type == T_SELECT && (*qres_ptr)->res.s.query_ends_with_tran)
+	{
+	  /* the result stays, but its query has ended and the id may go to a later query */
+	  (*qres_ptr)->res.s.query_id = NULL_QUERY_ID;
 	}
     }
 }
@@ -2020,34 +2028,51 @@ db_query_format_class_name (DB_QUERY_TYPE * query_type)
 }
 
 /*
- * db_query_format_is_non_null() - This function returns the nullability of
- *    current type list node.
- * return : nullability of current type list node
- * query_type(in): Pointer to the current type list node
+ * db_query_format_attribute () - the attribute that the current type list node is selected from
+ *   return: attribute, NULL if none
+ *   query_type(in): Pointer to the current type list node
+ *
+ * Behavior:
+ *   - NULL if the node is not an attribute of a class (an expression), or query_type is NULL
+ *
+ * Reason:
+ *   - the attribute is found by the attribute name of the node, not by the column name, which is the alias when the
+ *     column has one
+ *   - callers read several properties after one lookup
  */
-int
-db_query_format_is_non_null (DB_QUERY_TYPE * query_type)
+DB_ATTRIBUTE *
+db_query_format_attribute (DB_QUERY_TYPE * query_type)
 {
   SM_DOMAIN *src_domain = NULL;
-  DB_ATTRIBUTE *attr = NULL;
 
-  CHECK_1ARG_RETURN_EXPR (query_type, ER_OBJ_INVALID_ARGUMENT);
+  CHECK_1ARG_NULL (query_type);
 
   src_domain = db_query_format_src_domain (query_type);
   if (src_domain && src_domain->class_mop && query_type->attr_name)
     {
-      attr = db_get_attribute (src_domain->class_mop, query_type->attr_name);
-      if (attr)
-	{
-	  return db_attribute_is_non_null (attr);
-	}
+      return db_get_attribute (src_domain->class_mop, query_type->attr_name);
     }
 
-  /*
-   * query_type is not an attribute.
-   * It may be an expression and will be treated as nullable.
-   */
-  return 0;
+  return NULL;
+}
+
+/*
+ * db_query_format_is_non_null () - whether the current type list node has the NOT NULL constraint
+ *   return: non-zero if it has, 0 if not, ER_OBJ_INVALID_ARGUMENT if query_type is NULL
+ *   query_type(in): Pointer to the current type list node
+ *
+ * Behavior:
+ *   - 0 for a node that is not an attribute
+ *
+ * Method:
+ *   - db_attribute_is_non_null of the attribute that db_query_format_attribute returns; NULL counts as nullable
+ */
+int
+db_query_format_is_non_null (DB_QUERY_TYPE * query_type)
+{
+  CHECK_1ARG_RETURN_EXPR (query_type, ER_OBJ_INVALID_ARGUMENT);
+
+  return db_attribute_is_non_null (db_query_format_attribute (query_type));
 }
 
 /*

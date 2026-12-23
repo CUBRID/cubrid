@@ -568,6 +568,11 @@ extern "C"
   extern int db_is_updatable_attribute (DB_OBJECT * obj, const char *attr_name);
   extern int db_check_single_query (DB_SESSION * session);
   extern int db_check_driver_multiple_statements (DB_SESSION * session);
+  extern int db_compile_before_execution (DB_SESSION * session);
+  extern bool db_is_untyped_column_type (DB_TYPE type);
+  extern int db_get_column_signature (DB_SESSION * session, int stmt_id, const char *untyped, int num_untyped,
+				      UINT64 * signature);
+  extern bool db_has_different_columns (const DB_SESSION * session);
 /* query pre-processing functions */
   extern int db_get_query_format (const char *CSQL_query, DB_QUERY_TYPE ** type_list, DB_QUERY_ERROR * query_error);
   extern DB_QUERY_TYPE *db_query_format_next (DB_QUERY_TYPE * query_type);

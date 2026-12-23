@@ -347,6 +347,7 @@ dblink_2pc_recovery_callback (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg
   /* Build participant info from row data */
   memset (&participant, 0, sizeof (participant));
   participant.conn_handle = row_data->bqual;
+  participant.global_tran_oid = row_data->oid;
   snprintf (participant.conn_url, sizeof (participant.conn_url), "%s", row_data->conn_url);
   snprintf (participant.user_name, sizeof (participant.user_name), "%s", row_data->user_name);
   snprintf (participant.password, sizeof (participant.password), "%s", row_data->password);
@@ -475,7 +476,8 @@ dblink_2pc_daemon_execute (cubthread::entry & thread_ref)
 						TRAN_LOCK_INFINITE_WAIT, TRAN_READ_COMMITTED);
       if (tran_index != NULL_TRAN_INDEX)
 	{
-	  int del_error = dblink_global_tran_delete_row (thread_p, e.gtrid, e.participant.conn_handle);
+	  int del_error = dblink_global_tran_delete_row (thread_p, &e.participant.global_tran_oid, e.gtrid,
+							 e.participant.conn_handle);
 	  if (del_error == NO_ERROR)
 	    {
 	      xtran_server_commit (thread_p, false);
@@ -702,6 +704,9 @@ dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p)
  *       ended by hand. The decision being delivered right now is not taken. A row without a queue entry (one whose
  *       retry could not be queued again) is deleted all the same, so that the next restart does not replay it.
  *       When the delete fails, the entry goes back on the queue.
+ *       (gtrid, bqual) may name more than one transaction (dblink_global_tran_delete_row ()): the entry taken is the
+ *       first one queued, and its own row is deleted. A row without an entry is deleted only when no other live row
+ *       has the pair (ER_LOG_2PC_FORGET_AMBIGUOUS otherwise).
  *       The delete is a sub-transaction of the request that commits by itself, as the entry it pairs with leaves
  *       the queue for good here: the client that asked for it may end its transaction either way, or disconnect.
  */
@@ -763,7 +768,11 @@ dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
 
   log_sysop_start (thread_p);
   logtb_get_new_subtransaction_mvccid (thread_p, &tdes->mvccinfo);
-  error = dblink_global_tran_delete_row_ex (thread_p, gtrid, bqual, &row_not_found);
+  /* the row of the entry taken, by its OID: another transaction may have a row with the same (gtrid, bqual)
+   * (dblink_global_tran_delete_row ()). Without an entry, the only live row of the pair */
+  error =
+    dblink_global_tran_delete_row_ex (thread_p, in_queue ? &removed.participant.global_tran_oid : NULL, gtrid, bqual,
+				      &row_not_found);
   if (error == NO_ERROR)
     {
       log_sysop_commit (thread_p);
