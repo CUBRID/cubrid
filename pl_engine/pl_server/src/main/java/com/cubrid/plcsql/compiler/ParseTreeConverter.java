@@ -127,7 +127,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         }
         unitName = name;
 
-        if (specContext.authid_spec() != null && specContext.authid_spec().authid_caller() != null) {
+        if (specContext.authid_spec() != null
+                && specContext.authid_spec().authid_caller() != null) {
             throw new SemanticError(
                     Misc.getLineColumnOf(specContext.authid_spec()), // s448
                     "invoker's rights (AUTHID CALLER or AUTHID CURRENT_USER) are not supported yet");
@@ -1543,7 +1544,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
             return cursor;
         } else {
             // TODO
-            throw new SemanticError(Misc.getLineColumnOf(ctx), "not implemented yet");
+            throw new SemanticError(
+                    Misc.getLineColumnOf(ctx), "using package cursors - not implemented yet");
         }
     }
 
@@ -1922,7 +1924,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         if (ctx.qualSingle == null) {
 
             // TODO: consider owner.pkg.var case
-            throw new SemanticError(Misc.getLineColumnOf(ctx), "not implemented yet");
+            throw new SemanticError(
+                    Misc.getLineColumnOf(ctx), "using package variables - not implemented yet");
         } else {
 
             String fieldName = Misc.getNormalizedText(ctx.name);
@@ -1978,7 +1981,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         if (ctx.qualSingle == null) {
 
             // TODO: consider owner.pkg.var and owner.pkg.const cases
-            throw new SemanticError(Misc.getLineColumnOf(ctx), "not implemented yet");
+            throw new SemanticError(
+                    Misc.getLineColumnOf(ctx), "using package variables - not implemented yet");
         } else {
 
             String fieldName = Misc.getNormalizedText(ctx.name);
@@ -2032,22 +2036,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
     private ExName visitQualifiedException(Qualified_idContext ctx) {
         // TODO
-        throw new SemanticError(Misc.getLineColumnOf(ctx), "not implemented yet");
-    }
-
-    private AstNode visitQualifiedCursor(Qualified_idContext ctx) {
-        // TODO
-        throw new SemanticError(Misc.getLineColumnOf(ctx), "not implemented yet");
-    }
-
-    private AstNode visitQualifiedColumnOrVar(Qualified_idContext ctx) {
-        // TODO
-        throw new SemanticError(Misc.getLineColumnOf(ctx), "not implemented yet");
-    }
-
-    private AstNode visitQualifiedRow(Qualified_idContext ctx) {
-        // TODO
-        throw new SemanticError(Misc.getLineColumnOf(ctx), "not implemented yet");
+        throw new SemanticError(
+                Misc.getLineColumnOf(ctx), "using package exceptions - not implemented yet");
     }
 
     @Override
@@ -3856,9 +3846,12 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                             "PARALLEL_ENABLE is specified more than once");
                 }
 
-                // Invoker's rights are not supported yet, as the server refuses them to a standalone
-                // routine (ER_SP_INVOKERS_RIGHTS_NOT_SUPPORTED): a direct call of a package routine runs
-                // with the rights of its owner, while a call in SQL would run with those of the caller.
+                // Invoker's rights are not supported yet, as the server refuses them to a
+                // standalone
+                // routine (ER_SP_INVOKERS_RIGHTS_NOT_SUPPORTED): a direct call of a package routine
+                // runs
+                // with the rights of its owner, while a call in SQL would run with those of the
+                // caller.
                 if (topLevelStmt != CREATE_SP
                         && !ctx.routine_header().authid_spec().isEmpty()
                         && ctx.routine_header().authid_spec(0).authid_caller() != null) {

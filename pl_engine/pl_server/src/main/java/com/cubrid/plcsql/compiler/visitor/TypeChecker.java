@@ -1469,7 +1469,7 @@ public class TypeChecker extends AstVisitor<Type> {
                                 Misc.getLineColumnOf(dp.ctx), // s243
                                 "type "
                                         + dp.typeSpec.type.plcName
-                                        + " cannot be used as a paramter type of stored procedures");
+                                        + " cannot be used as a parameter type of stored procedures");
                 }
             }
         }
