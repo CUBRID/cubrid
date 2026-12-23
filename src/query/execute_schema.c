@@ -5188,6 +5188,7 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
 	{
 	  free_and_init (ndv_info.attr_ndv);
 	}
+      stats_free_partition_ndv (&ndv_info);
       if (error != NO_ERROR)
 	{
 	  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
