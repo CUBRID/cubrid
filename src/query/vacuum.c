@@ -64,6 +64,7 @@
 #include "tde.h"
 #include "util_func.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -361,7 +362,7 @@ struct vacuum_data
 {
   public:
     VFID vacuum_data_file;	/* Vacuum data file VFID. */
-    LOG_PAGEID keep_from_log_pageid;	/* Smallest LOG_PAGEID that vacuum may still need for its jobs. */
+    std::atomic<LOG_PAGEID> keep_from_log_pageid;	/* Smallest LOG_PAGEID that vacuum may still need for its jobs. */
 
     MVCCID oldest_unvacuumed_mvccid;	/* Global oldest MVCCID not vacuumed (yet). */
 
@@ -1175,7 +1176,231 @@ vacuum_wakeup_master_daemon (void)
 #endif /* SERVER_MODE */
   return NO_ERROR;
 }
+
+void
+bridge_vacuum_set_keep_from_log_pageid (LOG_PAGEID pageid)
+{
+  /* *INDENT-OFF* */
+  vacuum_Data.keep_from_log_pageid.store (pageid, std::memory_order_release);
+  /* *INDENT-ON* */
+}
+
+LOG_PAGEID
+bridge_vacuum_get_keep_from_log_pageid (void)
+{
+  /* *INDENT-OFF* */
+  return vacuum_Data.keep_from_log_pageid.load (std::memory_order_acquire);
+  /* *INDENT-ON* */
+}
 #endif /* CUBRID_UNIT_TEST_ENABLED */
+
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+/* *INDENT-OFF* */
+enum backup_keep_race_state
+{
+  BACKUP_KEEP_RACE_IDLE = 0,
+  BACKUP_KEEP_RACE_VACUUM_WAITING,
+  BACKUP_KEEP_RACE_BACKUP_FLUSHED,
+  BACKUP_KEEP_RACE_VACUUM_DONE
+};
+
+static std::mutex backup_keep_race_mutex;
+static std::condition_variable backup_keep_race_cv;
+static backup_keep_race_state backup_keep_race_status = BACKUP_KEEP_RACE_IDLE;
+
+static VACUUM_LOG_BLOCKID
+vacuum_fi_next_unvacuumed_blockid (const VACUUM_DATA_PAGE * first_page,
+				   const std::vector<VACUUM_LOG_BLOCKID> & newly_vac)
+{
+  for (INT16 idx = first_page->index_unvacuumed; idx < first_page->index_free; idx++)
+    {
+      const VACUUM_DATA_ENTRY &entry = first_page->data[idx];
+      if (!entry.is_vacuumed ()
+	  && std::find (newly_vac.begin (), newly_vac.end (), entry.get_blockid ()) == newly_vac.end ())
+	{
+	  return entry.get_blockid ();
+	}
+    }
+
+  if (VPID_ISNULL (&first_page->next_page) || first_page->index_free <= 0)
+    {
+      return vacuum_Data.get_last_blockid () + 1;
+    }
+
+  return first_page->data[first_page->index_free - 1].get_blockid () + 1;
+}
+
+static bool
+vacuum_fi_batch_crosses_archive (THREAD_ENTRY * thread_p, const VACUUM_LOG_BLOCKID * finished_blocks,
+				 int n_finished_blocks, LOG_PAGEID & cur_keep_out, LOG_PAGEID & next_keep_out)
+{
+  LOG_PAGEID cur_keep = vacuum_Data.keep_from_log_pageid.load (std::memory_order_acquire);
+  if (cur_keep == NULL_PAGEID || !logpb_is_page_in_archive (cur_keep))
+    {
+      return false;
+    }
+
+  int cur_arv = logpb_get_archive_num_for_pageid (thread_p, cur_keep);
+  VACUUM_DATA_PAGE *first_page = vacuum_Data.first_page;
+  if (cur_arv < 0 || first_page == NULL || first_page->index_unvacuumed < 0)
+    {
+      return false;
+    }
+
+  std::vector<VACUUM_LOG_BLOCKID> newly_vac;
+  newly_vac.reserve (n_finished_blocks);
+  for (int i = 0; i < n_finished_blocks; i++)
+    {
+      if (VACUUM_BLOCK_STATUS_IS_VACUUMED (finished_blocks[i]))
+	{
+	  newly_vac.push_back (VACUUM_BLOCKID_WITHOUT_FLAGS (finished_blocks[i]));
+	}
+    }
+  if (newly_vac.empty ())
+    {
+      return false;
+    }
+
+  VACUUM_LOG_BLOCKID next_bid = vacuum_fi_next_unvacuumed_blockid (first_page, newly_vac);
+  LOG_PAGEID next_keep = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (next_bid);
+  if (logpb_is_page_in_archive (next_keep) && logpb_get_archive_num_for_pageid (thread_p, next_keep) <= cur_arv)
+    {
+      return false;
+    }
+
+  cur_keep_out = cur_keep;
+  next_keep_out = next_keep;
+  return true;
+}
+
+static bool
+vacuum_fi_backup_keep_race_before_mark_finished (THREAD_ENTRY * thread_p,
+						 const VACUUM_LOG_BLOCKID * finished_blocks,
+						 int n_finished_blocks)
+{
+  if (!FI_INSERTED (FI_TEST_LOG_MANAGER_BACKUP_VACUUM_KEEP_RACE))
+    {
+      return false;
+    }
+
+  LOG_PAGEID cur_keep = NULL_PAGEID;
+  LOG_PAGEID next_keep = NULL_PAGEID;
+  if (!vacuum_fi_batch_crosses_archive (thread_p, finished_blocks, n_finished_blocks, cur_keep, next_keep))
+    {
+      return false;
+    }
+
+  std::unique_lock<std::mutex> lock (backup_keep_race_mutex);
+  if (backup_keep_race_status != BACKUP_KEEP_RACE_IDLE)
+    {
+      return false;
+    }
+
+  backup_keep_race_status = BACKUP_KEEP_RACE_VACUUM_WAITING;
+  _er_log_debug (ARG_FILE_LINE,
+		 "FI_TEST_LOG_MANAGER_BACKUP_VACUUM_KEEP_RACE: vacuum waiting for backup flush "
+		 "(cur_keep=%lld, next_keep=%lld)",
+		 (long long int) cur_keep, (long long int) next_keep);
+  backup_keep_race_cv.notify_all ();
+
+  const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (30);
+  while (backup_keep_race_status == BACKUP_KEEP_RACE_VACUUM_WAITING)
+    {
+      if (!FI_INSERTED (FI_TEST_LOG_MANAGER_BACKUP_VACUUM_KEEP_RACE)
+	  || vacuum_Data.shutdown_sequence.is_shutdown_requested ()
+	  || std::chrono::steady_clock::now () >= deadline)
+	{
+	  backup_keep_race_status = BACKUP_KEEP_RACE_IDLE;
+	  backup_keep_race_cv.notify_all ();
+	  return false;
+	}
+      backup_keep_race_cv.wait_for (lock, std::chrono::milliseconds (50));
+    }
+
+  if (backup_keep_race_status != BACKUP_KEEP_RACE_BACKUP_FLUSHED)
+    {
+      backup_keep_race_status = BACKUP_KEEP_RACE_IDLE;
+      backup_keep_race_cv.notify_all ();
+      return false;
+    }
+
+  return true;
+}
+
+static void
+vacuum_fi_backup_keep_race_notify_done (void)
+{
+  std::lock_guard<std::mutex> lock (backup_keep_race_mutex);
+  if (backup_keep_race_status == BACKUP_KEEP_RACE_BACKUP_FLUSHED)
+    {
+      backup_keep_race_status = BACKUP_KEEP_RACE_VACUUM_DONE;
+      backup_keep_race_cv.notify_all ();
+    }
+}
+
+struct backup_keep_race_guard
+{
+  bool active;
+  explicit backup_keep_race_guard (bool joined) : active (joined) {}
+  ~backup_keep_race_guard ()
+  {
+    if (active)
+      {
+	vacuum_fi_backup_keep_race_notify_done ();
+      }
+  }
+};
+
+void
+vacuum_fi_backup_keep_race_after_flush (void)
+{
+  if (!FI_INSERTED (FI_TEST_LOG_MANAGER_BACKUP_VACUUM_KEEP_RACE))
+    {
+      return;
+    }
+
+  std::unique_lock<std::mutex> lock (backup_keep_race_mutex);
+  const auto wait_vacuum_deadline = std::chrono::steady_clock::now () + std::chrono::seconds (15);
+  while (backup_keep_race_status == BACKUP_KEEP_RACE_IDLE)
+    {
+      if (!FI_INSERTED (FI_TEST_LOG_MANAGER_BACKUP_VACUUM_KEEP_RACE)
+	  || vacuum_Data.shutdown_sequence.is_shutdown_requested ()
+	  || std::chrono::steady_clock::now () >= wait_vacuum_deadline)
+	{
+	  return;
+	}
+      backup_keep_race_cv.wait_for (lock, std::chrono::milliseconds (50));
+    }
+
+  if (backup_keep_race_status != BACKUP_KEEP_RACE_VACUUM_WAITING)
+    {
+      return;
+    }
+
+  backup_keep_race_status = BACKUP_KEEP_RACE_BACKUP_FLUSHED;
+  backup_keep_race_cv.notify_all ();
+
+  const auto wait_done_deadline = std::chrono::steady_clock::now () + std::chrono::seconds (15);
+  while (backup_keep_race_status == BACKUP_KEEP_RACE_BACKUP_FLUSHED)
+    {
+      if (!FI_INSERTED (FI_TEST_LOG_MANAGER_BACKUP_VACUUM_KEEP_RACE)
+	  || vacuum_Data.shutdown_sequence.is_shutdown_requested ()
+	  || std::chrono::steady_clock::now () >= wait_done_deadline)
+	{
+	  break;
+	}
+      backup_keep_race_cv.wait_for (lock, std::chrono::milliseconds (50));
+    }
+
+  _er_log_debug (ARG_FILE_LINE,
+		 "FI_TEST_LOG_MANAGER_BACKUP_VACUUM_KEEP_RACE: backup resumed after vacuum update (keep=%lld)",
+		 (long long int) vacuum_Data.keep_from_log_pageid.load (std::memory_order_acquire));
+
+  backup_keep_race_status = BACKUP_KEEP_RACE_IDLE;
+  backup_keep_race_cv.notify_all ();
+}
+/* *INDENT-ON* */
+#endif /* !NDEBUG && SERVER_MODE */
 
 /*
  * xvacuum_dump - Dump the contents of vacuum
@@ -5239,6 +5464,13 @@ vacuum_data_mark_finished (THREAD_ENTRY * thread_p, vacuum_retry_schedule * retr
   /* Sort consumed blocks. */
   qsort (finished_blocks, n_finished_blocks, sizeof (VACUUM_LOG_BLOCKID), vacuum_compare_blockids);
 
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+  /* *INDENT-OFF* */
+  backup_keep_race_guard fi_race_guard (
+    vacuum_fi_backup_keep_race_before_mark_finished (thread_p, finished_blocks, n_finished_blocks));
+  /* *INDENT-ON* */
+#endif /* !NDEBUG && SERVER_MODE */
+
   /* Mark finished blocks in vacuum data. */
 
   /* Loop to mark all finished blocks in all affected pages. */
@@ -5908,11 +6140,6 @@ vacuum_consume_buffer_log_blocks (THREAD_ENTRY * thread_p)
 	}
     }
 
-  if (was_vacuum_data_empty)
-    {
-      vacuum_update_keep_from_log_pageid (thread_p);
-    }
-
   assert (data_page == vacuum_Data.last_page);
   if (save_page_free_data < page_free_data)
     {
@@ -5936,6 +6163,11 @@ vacuum_consume_buffer_log_blocks (THREAD_ENTRY * thread_p)
 	  assert (false);
 	  log_sysop_commit (thread_p);
 	}
+    }
+
+  if (was_vacuum_data_empty)
+    {
+      vacuum_update_keep_from_log_pageid (thread_p);
     }
 
   VACUUM_VERIFY_VACUUM_DATA (thread_p);
@@ -6733,7 +6965,9 @@ vacuum_min_log_pageid_to_keep (THREAD_ENTRY * thread_p)
       return NULL_PAGEID;
     }
 #endif /* defined (SA_MODE) */
-  return vacuum_Data.keep_from_log_pageid;
+  /* *INDENT-OFF* */
+  return vacuum_Data.keep_from_log_pageid.load (std::memory_order_acquire);
+  /* *INDENT-ON* */
 }
 
 /*
@@ -6788,18 +7022,23 @@ vacuum_update_keep_from_log_pageid (THREAD_ENTRY * thread_p)
    * If vacuum data is not empty, then we need to preserve the log starting with the first page of first unvacuumed
    * block.
    */
+  LOG_PAGEID new_keep;
+
   if (vacuum_is_empty ())
     {
       // keep starting with next after last_blockid ()
-      vacuum_Data.keep_from_log_pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.get_last_blockid () + 1);
+      new_keep = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.get_last_blockid () + 1);
     }
   else
     {
-      vacuum_Data.keep_from_log_pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.get_first_blockid ());
+      new_keep = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.get_first_blockid ());
     }
 
-  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA,
-		 "Update keep_from_log_pageid to %lld ", (long long int) vacuum_Data.keep_from_log_pageid);
+  /* *INDENT-OFF* */
+  vacuum_Data.keep_from_log_pageid.store (new_keep, std::memory_order_release);
+  /* *INDENT-ON* */
+
+  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA, "Update keep_from_log_pageid to %lld ", (long long int) new_keep);
 
   if (!vacuum_Data.is_archive_removal_safe)
     {

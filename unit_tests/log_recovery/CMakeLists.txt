@@ -17,6 +17,7 @@
 
 set (TEST_LOG_RECOVERY_SOURCES
   test_no_logging_index_judgment.cpp
+  test_backup_vacuum_keep.cpp
   )
 
 add_executable(test_log_recovery
@@ -25,6 +26,7 @@ add_executable(test_log_recovery
 
 target_compile_definitions(test_log_recovery PRIVATE
   SA_MODE
+  CATCH_CONFIG_NO_POSIX_SIGNALS
   ${COMMON_DEFS}
   )
 

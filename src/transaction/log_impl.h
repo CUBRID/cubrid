@@ -1188,6 +1188,7 @@ extern int logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char 
 			 FILEIO_BACKUP_LEVEL backup_level, bool delete_unneeded_logarchives,
 			 const char *backup_verbose_file_path, int num_threads, FILEIO_ZIP_METHOD zip_method,
 			 FILEIO_ZIP_LEVEL zip_level, int skip_activelog, int sleep_msecs, bool separate_keys);
+extern int logpb_backup_resolve_vacuum_first_arv (int first_arv_needed, int min_arv_required_for_vacuum);
 extern void logpb_create_backup_read_worker_pool (size_t thread_count);
 extern void logpb_push_backup_read_task (cubthread::entry_task * task);
 extern void logpb_destroy_backup_read_worker_pool ();
