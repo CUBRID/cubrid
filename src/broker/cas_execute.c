@@ -3302,7 +3302,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
   DB_OBJECT *ins_obj_p;
   T_BROKER_VERSION client_version = req_info->client_version;
   int retried_query_num = 0;
-  void **remap_argv = NULL;	/* rewritten bind vector (query replace); freed after make_bind_value */
+  void **remap_argv = NULL;	/* rewritten bind vector (query replace); freed at the end, as argv may point to it */
   int failed_rows = 0;		/* rows that errored in this batch */
   int qr_rep_err = 0;		/* representative error: the first failed row's */
   int input_stride;		/* bind values consumed per row */
@@ -3429,8 +3429,8 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	}
     }
 
+  /* value_list now owns the bind values, but argv may be remap_argv: the bind check of each row reads its types */
   err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL, true);
-  FREE_MEM (remap_argv);	/* value_list now owns the bind values */
   if (err_code < 0)
     {
       goto execute_array_error;
@@ -3725,6 +3725,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	}
       FREE_MEM (value_list);
     }
+  FREE_MEM (remap_argv);
 
 return_success:
   if (DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V5))
@@ -3759,6 +3760,7 @@ execute_array_error:
 	}
       FREE_MEM (value_list);
     }
+  FREE_MEM (remap_argv);
   return err_code;
 }
 
