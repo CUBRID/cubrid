@@ -90,6 +90,11 @@ extern TZ_REGION *session_get_session_tz_region (THREAD_ENTRY * thread_p);
 extern int session_get_number_of_holdable_cursors (void);
 extern int session_get_private_lru_idx (const void *session_p);
 extern rtmem_query_account_t *session_get_or_create_rtmem_account (THREAD_ENTRY * thread_p);
+#if defined (SERVER_MODE)
+extern int64_t session_note_rtmem_use (THREAD_ENTRY * thread_p, int64_t statement_bytes, int64_t * former_max);
+extern void session_set_rtmem_limit_hit (THREAD_ENTRY * thread_p);
+extern bool session_is_rtmem_limit_hit (THREAD_ENTRY * thread_p);
+#endif
 extern int session_set_tran_auto_commit (THREAD_ENTRY * thread_p, bool auto_commit);
 
 extern int session_set_load_session (THREAD_ENTRY * thread_p, load_session * load_session_p);
@@ -113,6 +118,7 @@ extern stream_handle_table *session_sa_stream_handles (void);
 
 extern int session_get_pl_session (THREAD_ENTRY * thread_p, REFPTR (PL_SESSION, pl_session_ref_ptr));
 extern bool session_is_pl_session_running (THREAD_ENTRY * thread_p);
+extern void session_end_pl_call_for_rtmem_limit (THREAD_ENTRY * thread_p, size_t bytes);
 extern bool session_is_pl_callback (THREAD_ENTRY * thread_p);
 extern void session_clear_pl_session_interrupt (THREAD_ENTRY * thread_p);
 

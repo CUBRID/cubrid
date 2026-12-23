@@ -1611,7 +1611,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1454 Cannot define class %1$s because its fixed-length columns alone make every record at least %2$d bytes, which exceeds the maximum record size (%3$d bytes). A record must fit in one page, and fixed-length columns take their full size even when NULL and cannot move to out-of-row storage (OOS). Reduce the size or number of fixed-length columns.
 
-1455 Last Error
+1455 The limit of the memory that statements use (runtime_memory_limit) is %1$zu bytes. The page buffer (data_buffer_size), the log buffer (log_buffer_size) and the plan cache (max_plan_cache_entries) leave %2$zu of %3$zu bytes of memory for them. A statement that exceeds a small limit ends with an error, and a limit above what is left can exhaust the memory: lower those parameters, or set runtime_memory_limit.
+
+1456 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

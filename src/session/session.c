@@ -175,6 +175,8 @@ struct session_state
   internal_lob_upload_store *internal_lob_upload_store_p;
   internal_lob_issued_locators *internal_lob_issued_p;	/* filled by a CAS that lets the client go */
   rtmem_query_account_t *rtmem_account;	/* lazily allocated for session variables and holdable temp files */
+  int64_t rtmem_max_bytes;	/* the most runtime memory the session has held, its statement and its own together */
+  bool rtmem_limit_hit;		/* a statement of the session was ended for the runtime memory limit */
   bool force_destroy;		/* set when killed by runtime memory hard limit for immediate teardown */
 
   // *INDENT-OFF*
@@ -385,6 +387,8 @@ session_state_init (void *st)
   session_p->stream_user = NULL;
   session_p->internal_lob_issued_p = NULL;
   session_p->rtmem_account = NULL;
+  session_p->rtmem_max_bytes = 0;
+  session_p->rtmem_limit_hit = false;
   session_p->force_destroy = false;
   /* the entry's table, if an earlier session made one, was closed when that session ended */
   if (session_p->stream_handles_p != NULL)
@@ -683,6 +687,57 @@ session_free_prepared_statement (PREPARED_STATEMENT * stmt_p)
 
 // *INDENT-OFF*
 #if defined (SERVER_MODE)
+static SESSION_STATE *
+session_of_request (THREAD_ENTRY * thread_p)
+{
+  return (thread_p != NULL && thread_p->conn_entry != NULL) ? thread_p->conn_entry->session_p : NULL;
+}
+
+/*
+ * session_note_rtmem_use () - keep the most runtime memory the session of the request has held
+ *   return: what it holds now: the statement and what the session keeps itself
+ *   statement_bytes(in): what the statement holds
+ *   former_max(out): the most it had held before
+ *
+ * Note: Parallel workers of the statement may come at once. The value only tells how long to sleep near the limit, so one
+ *       of two updates may be lost.
+ */
+int64_t
+session_note_rtmem_use (THREAD_ENTRY * thread_p, int64_t statement_bytes, int64_t * former_max)
+{
+  SESSION_STATE *state_p = session_of_request (thread_p);
+  if (state_p == NULL)
+    {
+      *former_max = 0;
+      return statement_bytes;
+    }
+  rtmem_query_account_t *acc = __atomic_load_n (&state_p->rtmem_account, __ATOMIC_ACQUIRE);
+  int64_t now = statement_bytes + (int64_t) rtmem_account_get_used_bytes (acc);
+  *former_max = __atomic_load_n (&state_p->rtmem_max_bytes, __ATOMIC_RELAXED);
+  if (now > *former_max)
+    {
+      __atomic_store_n (&state_p->rtmem_max_bytes, now, __ATOMIC_RELAXED);
+    }
+  return now;
+}
+
+void
+session_set_rtmem_limit_hit (THREAD_ENTRY * thread_p)
+{
+  SESSION_STATE *state_p = session_of_request (thread_p);
+  if (state_p != NULL)
+    {
+      __atomic_store_n (&state_p->rtmem_limit_hit, true, __ATOMIC_RELAXED);
+    }
+}
+
+bool
+session_is_rtmem_limit_hit (THREAD_ENTRY * thread_p)
+{
+  SESSION_STATE *state_p = session_of_request (thread_p);
+  return state_p != NULL && __atomic_load_n (&state_p->rtmem_limit_hit, __ATOMIC_RELAXED);
+}
+
 static bool
 session_is_tran_eligible_for_rtmem_limit (int tran_index, uint32_t session_id)
 {
@@ -1679,7 +1734,7 @@ db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, rtmem_q
   if (alloc_bytes > MAX (replaced_bytes, SESSION_VARIABLE_UNCHECKED_BYTES) && rtmem_session_account_is_chosen (acc))
     {
       free_and_init (dest);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, alloc_bytes);
+      rtmem_set_limit_error (ARG_FILE_LINE, alloc_bytes);
       return NULL;
     }
   str = (char *) malloc (alloc_bytes);
@@ -4335,6 +4390,20 @@ session_is_pl_session_running (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * session_end_pl_call_for_rtmem_limit () - a statement inside a PL call was ended for the runtime memory limit: the whole call
+ *   ends, or a handler in the routine would catch the error and go on taking memory. The session goes on.
+ *   bytes(in): for the message
+ */
+void
+session_end_pl_call_for_rtmem_limit (THREAD_ENTRY * thread_p, size_t bytes)
+{
+  if (session_is_pl_callback (thread_p))
+    {
+      session_get_session_state (thread_p)->pl_session_p->set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY, std::to_string (bytes));
+    }
+}
+
+/*
  * session_is_pl_callback () - whether the request of thread_p is a PL callback: the SQL of a PL call that another
  *   request of the session waits for
  */
@@ -4371,8 +4440,17 @@ session_get_pl_session (THREAD_ENTRY * thread_p, REFPTR (PL_SESSION, pl_session_
 	{
 	  // TODO: should this be an error?
 	  pl_session_ref_ptr = nullptr;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-	  error = ER_INTERRUPTED;
+	  if (state_p->pl_session_p->get_interrupt_id () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* the call ends for the runtime memory limit, and its statement says so */
+	      state_p->pl_session_p->set_local_error_for_interrupt ();
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	      error = ER_INTERRUPTED;
+	    }
 	}
 
       pl_session_ref_ptr = state_p->pl_session_p;

@@ -1262,7 +1262,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 exit_on_error:
   if (existing_list_id == NULL)
     {
-      free (list_id_p);
+      free_and_init (list_id_p);
     }
   else
     {

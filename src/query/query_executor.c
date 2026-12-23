@@ -135,8 +135,8 @@ qexec_must_fail (THREAD_ENTRY * thread_p)
     }
   if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      rtmem_account_get_abort_bytes (rtmem_heap_get_account (thread_p->private_heap_id)));
+      rtmem_set_limit_error (ARG_FILE_LINE,
+			     rtmem_account_get_abort_bytes (rtmem_heap_get_account (thread_p->private_heap_id)));
     }
   return true;
 }
@@ -5887,7 +5887,13 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 					       new_value->first_tuple.size, &groupby_list->type_list);
 	}
       *output_tuple = false;
-      mht_put (context->hash_table, (void *) new_key, (void *) new_value);
+      if (mht_put (context->hash_table, (void *) new_key, (void *) new_value) == NULL)
+	{
+	  qdata_free_agg_hkey (thread_p, new_key);
+	  qdata_free_agg_hvalue (thread_p, new_value);
+	  ASSERT_ERROR_AND_SET (rc);
+	  return rc;
+	}
       context->tuple_count++;
       context->group_count++;
       context->hash_size += qdata_get_agg_hkey_size (new_key);
@@ -5960,7 +5966,13 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
 
       /* add to hash table */
-      mht_put (context->hash_table, (void *) new_key, (void *) new_value);
+      if (mht_put (context->hash_table, (void *) new_key, (void *) new_value) == NULL)
+	{
+	  qdata_free_agg_hkey (thread_p, new_key);
+	  qdata_free_agg_hvalue (thread_p, new_value);
+	  ASSERT_ERROR_AND_SET (rc);
+	  return rc;
+	}
 
       /* count new group and tuple; we're not aggregating the tuple just yet but the count is used for statistic
        * computations */

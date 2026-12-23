@@ -89,8 +89,15 @@ static wm_bound_line g_wm_bound = { 256ULL * 1024ULL * 1024ULL, 0, 0 };
 static uint64_t g_wm_sleeps = 0;
 static uint64_t g_wm_slept_msecs = 0;
 
+/*
+ * workmem_detect_available_ram () - the memory for statements: what the shared buffers and the plan cache leave
+ *   return: at least WORKMEM_MIN_AVAIL_RAM
+ *   total(out): the RAM, or the limit of the container
+ *   left(out): what is left indeed, 0 when the buffers alone take it all
+ *   is_reduced(out): whether less is left than the floor, or the plan cache may take more than half of it
+ */
 static size_t
-workmem_detect_available_ram (void)
+workmem_detect_available_ram (size_t * total, size_t * left, bool * is_reduced)
 {
   uint64_t host_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 #if !defined (WINDOWS)
@@ -125,17 +132,10 @@ workmem_detect_available_ram (void)
    * most half: the maximum assumes entries far larger than most plans, and a large max_plan_cache_entries must not leave
    * the queries without memory. */
   uint64_t plan_cache_bytes = (uint64_t) xcache_get_max_memory_size ();
-  if (plan_cache_bytes > avail / 2U)
-    {
-      if (er_is_initialized ())
-	{
-	  _er_log_debug (ARG_FILE_LINE,
-			 "WARNING: the plan cache may grow to %llu bytes (max_plan_cache_entries), more than half of the "
-			 "memory left beside the page and log buffers (%llu bytes); only half is set aside for it\n",
-			 (unsigned long long) plan_cache_bytes, (unsigned long long) avail);
-	}
-      plan_cache_bytes = avail / 2U;
-    }
+  *total = (size_t) eff_bytes;
+  *left = (eff_bytes > shared_bytes + plan_cache_bytes) ? (size_t) (eff_bytes - shared_bytes - plan_cache_bytes) : 0U;
+  *is_reduced = *left < WORKMEM_MIN_AVAIL_RAM || plan_cache_bytes > avail / 2U;
+  plan_cache_bytes = MIN (plan_cache_bytes, avail / 2U);
   return (size_t) MAX (avail - plan_cache_bytes, WORKMEM_MIN_AVAIL_RAM);
 }
 
@@ -209,7 +209,9 @@ workmem_on_pressure (void)
 void
 workmem_refresh_config (void)
 {
-  size_t avail = workmem_detect_available_ram ();
+  size_t total, left;
+  bool is_reduced;
+  size_t avail = workmem_detect_available_ram (&total, &left, &is_reduced);
   UINT64 cfg_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
   UINT64 cfg_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
   int cfg_policy = prm_get_integer_value (PRM_ID_WORK_MEMORY_POLICY);
@@ -252,12 +254,13 @@ workmem_refresh_config (void)
   else
     {
       limit = (size_t) cfg_limit;
-      if (limit > avail && er_is_initialized ())
-	{
-	  _er_log_debug (ARG_FILE_LINE,
-			 "WARNING: runtime_memory_limit (%zu bytes) is larger than the memory left beside the page and log "
-			 "buffers and the plan cache (%zu bytes)\n", limit, avail);
-	}
+    }
+
+  if (((limit_is_auto && is_reduced) || (!limit_is_auto && limit > avail)) && er_is_initialized ())
+    {
+      er_stack_push ();
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_RUNTIME_MEMORY_LIMIT_NOT_FIT, 3, limit, left, total);
+      er_stack_pop ();
     }
 
   rtmem_set_limit_bytes (limit, workmem_on_pressure);
@@ -299,14 +302,15 @@ workmem_get_policy (void)
 
 /* The bytes the work areas may reserve in all.
  * MANUAL gives the configured size while the hard limit has room for it, then what is left, so that the operator spills
- * instead of taking the server over the limit. 1/8 of the limit is left for memory that cannot spill. */
+ * instead of taking the server over the limit. 1/4 of the limit is left for memory that cannot spill, the floors of the areas
+ * too: from there on threads give back what they have free (RTMEM_GIVE_BACK_FROM), and are slowed a little later. */
 static inline size_t
 workmem_get_reservable_bytes (void)
 {
   if (workmem_get_policy () == WORKMEM_POLICY_MANUAL)
     {
       size_t limit = rtmem_get_limit_bytes ();
-      return limit - limit / 8U;
+      return limit - limit / 4U;
     }
   return __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
 }
@@ -314,20 +318,23 @@ workmem_get_reservable_bytes (void)
 /*
  * workmem_reserve () - lock-free pre-reservation against granted_bytes, so that concurrent areas cannot overshoot the target
  *   return: the bytes reserved: most_bytes, or what is left, but at least least_bytes
+ *
+ * Note: An area that ends its growth moves what it holds from the reservations to the untunable memory, in this order of
+ *       workmem_area_finish_growth (): counted there first. Read the other way round, it is never missing in both.
  */
 static size_t
-workmem_reserve (size_t least_bytes, size_t most_bytes, size_t target, int64_t untunable)
+workmem_reserve (size_t least_bytes, size_t most_bytes, size_t target)
 {
   size_t taken;
-  int64_t prev = __atomic_load_n (&g_wm_grant.granted_bytes, __ATOMIC_RELAXED);
+  int64_t prev = __atomic_load_n (&g_wm_grant.granted_bytes, __ATOMIC_ACQUIRE);
   do
     {
-      int64_t committed = untunable + prev;
+      int64_t committed = workmem_get_non_workarea_untunable_bytes () + prev;
       size_t avail = (committed >= 0 && target > (size_t) committed) ? (target - (size_t) committed) : 0;
       taken = MIN (most_bytes, MAX (avail, least_bytes));
     }
   while (!__atomic_compare_exchange_n (&g_wm_grant.granted_bytes, &prev, prev + (int64_t) taken,
-				       1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+				       1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
   return taken;
 }
 
@@ -389,15 +396,16 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, bool reserve_a
   size_t grant = b;
   if (reserve_all)
     {
-      grant = workmem_reserve (floor_bytes, b, target, untunable);
+      grant = workmem_reserve (floor_bytes, b, target);
       area->reserved_bytes = grant;
     }
   else
     {
-      int64_t committed = untunable + __atomic_load_n (&g_wm_grant.granted_bytes, __ATOMIC_RELAXED);
+      int64_t granted = __atomic_load_n (&g_wm_grant.granted_bytes, __ATOMIC_ACQUIRE);	/* first, as in workmem_reserve () */
+      int64_t committed = workmem_get_non_workarea_untunable_bytes () + granted;
       size_t avail = (committed >= 0 && target > (size_t) committed) ? (target - (size_t) committed) : 0;
       grant = MIN (b, MAX (avail, floor_bytes));
-      area->reserved_bytes = workmem_reserve (floor_bytes, MIN (grant, WORKMEM_MIN_RESERVE_STEP), target, untunable);
+      area->reserved_bytes = workmem_reserve (floor_bytes, MIN (grant, WORKMEM_MIN_RESERVE_STEP), target);
     }
 
   workmem_maybe_recompute_bound (n_new, untunable, false);
@@ -460,9 +468,8 @@ workmem_area_check_grant (workmem_area_t * area, size_t want_bytes)
       /* a quarter ahead, so that a growing area comes here a few times only */
       size_t ahead = MAX (want_bytes / 4U, WORKMEM_MIN_RESERVE_STEP);
       size_t goal = (want_bytes < cur && ahead < cur - want_bytes) ? want_bytes + ahead : cur;
-      size_t taken = workmem_reserve (0, goal - reserved, workmem_get_reservable_bytes (),
-				      workmem_get_non_workarea_untunable_bytes ());
-      if (!__atomic_compare_exchange_n (&area->reserved_bytes, &reserved, reserved + taken, 0, __ATOMIC_ACQ_REL,
+      size_t taken = workmem_reserve (0, goal - reserved, workmem_get_reservable_bytes ());
+      if (!__atomic_compare_exchange_n (&area->reserved_bytes, &reserved, reserved + taken, 0, __ATOMIC_SEQ_CST,
 					__ATOMIC_RELAXED))
 	{
 	  /* another lane was faster */
@@ -474,12 +481,15 @@ workmem_area_check_grant (workmem_area_t * area, size_t want_bytes)
 	  /* nothing is left: the operator spills. Read again: another lane may have been given more since. */
 	  size_t left = MAX (__atomic_load_n (&area->reserved_bytes, __ATOMIC_ACQUIRE), area->floor_bytes);
 	  while (cur > left
-		 && !__atomic_compare_exchange_n (&area->grant_bytes, &cur, left, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+		 && !__atomic_compare_exchange_n (&area->grant_bytes, &cur, left, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
 	    {
 	      ;
 	    }
-	  return MIN (cur, left);
+	  cur = MIN (cur, left);
 	}
+      /* One lane may lower the grant while another reserves: each looks at the other's value after it has written its own,
+       * so that no reservation stays above the grant. */
+      (void) workmem_area_lower_grant (area, __atomic_load_n (&area->grant_bytes, __ATOMIC_SEQ_CST));
       break;
     }
   return cur;
@@ -502,7 +512,7 @@ workmem_area_finish_growth (workmem_area_t * area)
   size_t used = __atomic_load_n (&area->reported_used_bytes, __ATOMIC_ACQUIRE);
   if (area->backed_by_heap)
     {
-      __atomic_fetch_sub (&g_wm_grant.heap_backed_used_bytes, (int64_t) used, __ATOMIC_RELAXED);
+      __atomic_fetch_sub (&g_wm_grant.heap_backed_used_bytes, (int64_t) used, __ATOMIC_RELEASE);
       used = 0;
     }
   if (!area->counted)
@@ -553,7 +563,7 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
 	  rtmem_account_tunable_delta (delta);
 	  if (delta > 0
 	      || (delta < 0
-		  && (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)))
+		  && (rtmem_is_under_pressure ())))
 	    {
 	      rtmem_check_growth ((delta > 0) ? area->account : NULL, (delta > 0) ? (size_t) delta : 0);
 	    }
@@ -609,7 +619,7 @@ workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
       rtmem_account_tunable_delta (actual_delta);
       if (actual_delta > 0
 	  || (actual_delta < 0
-	      && (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)))
+	      && (rtmem_is_under_pressure ())))
 	{
 	  rtmem_check_growth ((actual_delta > 0) ? area->account : NULL,
 			      (actual_delta > 0) ? (size_t) actual_delta : 0);
@@ -676,7 +686,7 @@ workmem_area_release (workmem_area_t * area)
   area->fixed_grant = false;
   area->registered = false;
   rtmem_account_unref (old_account);
-  if (rtmem_is_under_pressure () || __atomic_load_n (&g_rtmem_pending_aborts, __ATOMIC_RELAXED) != 0)
+  if (rtmem_is_under_pressure ())
     {
       rtmem_check_pressure_hook ();
     }
@@ -714,7 +724,7 @@ workmem_buf_alloc (workmem_area_t * area, size_t size)
   if (area != NULL && area->registered && rtmem_must_refuse (area->account))
     {
       workmem_buf_free (area, ptr, size);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+      rtmem_set_limit_error (ARG_FILE_LINE, size);
       return NULL;
     }
   return ptr;
@@ -747,37 +757,49 @@ workmem_buf_free (workmem_area_t * area, void *ptr, size_t size)
  * workmem_pay_growth_debt () - sleep for the memory the thread took while the server was near its limit
  *
  * Called where a query holds no critical section and no mutex. If it holds a page another thread may wait for, the debt
- * stays for the next place. The sleep is cut into short pieces, so that an interrupt or a kill ends it at once; it ends too
- * when the memory of the server is no longer near the limit.
+ * stays for the next place. Up to 100 ms are slept at once; of more only 100 ms, and of over a second a second: the rest
+ * waits for the next place, unless the server is no longer near its limit. The sleep is cut into short pieces, so that an
+ * interrupt or a kill ends it at once.
  */
 void
 workmem_pay_growth_debt (THREAD_ENTRY * thread_p)
 {
-  if (thread_p->growth_debt_msecs < WORKMEM_MIN_SLEEP_MSECS || !pgbuf_has_only_own_new_pages (thread_p))
+  int units = thread_p->growth_debt_usecs / (WORKMEM_MIN_SLEEP_MSECS * 1000);
+  if ((units == 0 && !thread_p->growth_waits_scan) || !pgbuf_has_only_own_new_pages (thread_p))
     {
       return;
     }
   assert (!thread_p->get_csect_tracker ().is_any_entered ());
 
-  int msecs = thread_p->growth_debt_msecs;
-  thread_p->growth_debt_msecs = 0;
   if (!thread_p->check_interrupt || !logtb_is_current_active (thread_p))
     {
+      thread_p->growth_debt_usecs = 0;
+      thread_p->growth_waits_scan = false;
       return;
     }
-  uint32_t session_id = (thread_p->conn_entry != NULL) ? thread_p->conn_entry->session_id : DB_EMPTY_SESSION;
-  int left = msecs;
-  bool dummy;
-  while (left > 0 && rtmem_is_growth_slowed (thread_p->tran_index, session_id)
-	 && !logtb_is_interrupted_tran (thread_p, false, &dummy, thread_p->tran_index))
+  units = (units <= 10) ? units : (units <= 100) ? 10 : 100;
+  thread_p->growth_debt_usecs -= units * WORKMEM_MIN_SLEEP_MSECS * 1000;
+  bool is_watched = thread_p->growth_waits_scan;
+  thread_p->growth_waits_scan = false;
+  if (is_watched)
     {
-      thread_sleep (WORKMEM_MIN_SLEEP_MSECS);
-      left -= WORKMEM_MIN_SLEEP_MSECS;
+      units = 100;		/* a second: the next scan has come by then */
     }
-  if (left < msecs)
+  int slept = 0;
+  while (slept < units && !logtb_is_stop_requested (thread_p))
+    {
+      if (!is_watched && !rtmem_is_growth_slowed ())
+	{
+	  thread_p->growth_debt_usecs = 0;
+	  break;
+	}
+      thread_sleep (WORKMEM_MIN_SLEEP_MSECS);
+      slept++;
+    }
+  if (slept > 0)
     {
       __atomic_fetch_add (&g_wm_sleeps, 1, __ATOMIC_RELAXED);
-      __atomic_fetch_add (&g_wm_slept_msecs, (uint64_t) (msecs - left), __ATOMIC_RELAXED);
+      __atomic_fetch_add (&g_wm_slept_msecs, (uint64_t) slept * WORKMEM_MIN_SLEEP_MSECS, __ATOMIC_RELAXED);
     }
 }
 #endif

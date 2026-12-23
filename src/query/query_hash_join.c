@@ -1519,7 +1519,6 @@ hjoin_spill_store_flush_slot (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, H
 
   if (flushed_tuples > 0)
     {
-      WORKMEM_PAY_GROWTH_DEBT (thread_p);
       err = hjoin_spill_store_ensure_tfile (thread_p, st);
       if (err == NO_ERROR)
 	{
@@ -4738,6 +4737,8 @@ hjoin_build_lane_push_batch (hjoin_build_lane * lane, HJOIN_EXCH_BATCH * batch)
 static int
 hjoin_build_lane_drain_inbox (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane, bool blocking)
 {
+  /* not where a partition is written: the other workers of the lane wait for its lock then */
+  WORKMEM_PAY_GROWTH_DEBT (thread_p);
 /* *INDENT-OFF* */
   std::unique_lock<std::mutex> owner_lk (lane->owner_mu, std::defer_lock);
   if (blocking)
@@ -6284,6 +6285,7 @@ static int
 hjoin_probe_exch_drain_lane (THREAD_ENTRY * thread_p, hjoin_probe_exch * exch, hjoin_probe_exch_lane * lane,
 			     bool blocking, bool capture_err_msg)
 {
+  WORKMEM_PAY_GROWTH_DEBT (thread_p);	/* as hjoin_build_lane_drain_inbox () */
 /* *INDENT-OFF* */
   std::unique_lock<std::mutex> owner_lk (lane->owner_mu, std::defer_lock);
   if (blocking)
@@ -10441,10 +10443,14 @@ hjoin_p2_repartition_store_from_data (THREAD_ENTRY * thread_p, const hjoin_part_
 
   while (err == NO_ERROR && (s = hjoin_part_scan_next (thread_p, &sc, &rec)) == S_SUCCESS)
     {
-      if ((cnt++ & 255ULL) == 0 && hjoin_check_interrupted (thread_p))
+      if ((cnt++ & 255ULL) == 0)
 	{
-	  err = ER_INTERRUPTED;
-	  break;
+	  if (hjoin_check_interrupted (thread_p))
+	    {
+	      err = ER_INTERRUPTED;
+	      break;
+	    }
+	  WORKMEM_PAY_GROWTH_DEBT (thread_p);
 	}
       UINT32 h32 = rec->hash32;
       UINT32 tsz = hjoin_rec_tuple_size (rec);

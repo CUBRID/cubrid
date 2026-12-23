@@ -78,8 +78,10 @@ typedef struct rtmem_query_account
   struct rtmem_query_account *next;
   uint32_t tran_tag;		/* atomic: high 12b gen, low 20b (tran_index + 1, 0 = detached) */
   uint32_t session_id;		/* owning SESSION_ID, or 0 if none/SA */
-  uint32_t abort_since_sec;	/* monotonic sec when Stage 2 first marked this account (under bucket locks) */
-  uint32_t flags;		/* atomic: low 5b RTMEM_ACC_FLAG_*, high 27b aborted KiB */
+  uint32_t abort_since_sec;	/* atomic: monotonic sec when it was first marked; written under its bucket lock */
+  uint32_t flags;		/* atomic: low 5b RTMEM_ACC_FLAG_*, high 27b KiB: what its session held when it was
+				 * chosen; while abort_since_sec is 0, what it held itself when the scan began to watch
+				 * its growth (0: not watched) */
 } rtmem_query_account_t;
 
 /* Compatibility alias so operator headers need not rename the account pointer type. */
@@ -162,8 +164,9 @@ extern bool rtmem_is_under_pressure (void);
 extern void rtmem_check_pressure_hook (void);
 extern void rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc);
 extern void rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes);
-extern bool rtmem_is_growth_slowed (int tran_index, uint32_t session_id);
+extern bool rtmem_is_growth_slowed (void);
 extern bool rtmem_must_refuse (rtmem_query_account_t * acc);
+extern void rtmem_set_limit_error (const char *file, int line, size_t bytes);
 extern void rtmem_periodic_check (void);
 
 /* Bytes the allocator holds by use (memory monitor) */

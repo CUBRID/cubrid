@@ -491,7 +491,12 @@ locator_initialize (THREAD_ENTRY * thread_p)
 
       assert (locator_is_exist_class_name_entry (thread_p, entry));
 
-      (void) mht_put (locator_Mht_classnames, entry->e_name, entry);
+      if (mht_put (locator_Mht_classnames, entry->e_name, entry) == NULL)
+	{
+	  free_and_init (entry->e_name);
+	  free_and_init (entry);
+	  goto error;
+	}
     }
 
   /* End the scan cursor */
@@ -784,7 +789,13 @@ start:
 
       assert (locator_is_exist_class_name_entry (thread_p, entry) == false);
 
-      (void) mht_put (locator_Mht_classnames, entry->e_name, entry);
+      if (mht_put (locator_Mht_classnames, entry->e_name, entry) == NULL)
+	{
+	  free_and_init (entry->e_name);
+	  free_and_init (entry);
+	  csect_exit (thread_p, CSECT_LOCATOR_SR_CLASSNAME_TABLE);
+	  return LC_CLASSNAME_ERROR;
+	}
 
       locator_incr_num_transient_classnames (entry->e_tran_index);
     }

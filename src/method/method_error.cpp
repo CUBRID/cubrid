@@ -19,6 +19,9 @@
 #include "method_error.hpp"
 
 #include "error_manager.h"
+#if !defined (CS_MODE)
+#include "runtime_memory.h"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -40,9 +43,20 @@ namespace cubmethod
       /* 1 arg */
       case ER_SP_CANNOT_CONNECT_PL_SERVER:
       case ER_SP_NETWORK_ERROR:
-      case ER_OUT_OF_VIRTUAL_MEMORY:
       case ER_SP_EXECUTE_ERROR:
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err_id, 1, err_msg.c_str ());
+	break;
+      case ER_OUT_OF_VIRTUAL_MEMORY:
+	/* a client has the error of the server already; an interrupt of the session has the bytes only */
+	if (er_errid () != err_id)
+	  {
+	    const size_t bytes = (size_t) strtoull (err_msg.c_str (), NULL, 10);
+#if defined (CS_MODE)
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err_id, 1, bytes);
+#else
+	    rtmem_set_limit_error (ARG_FILE_LINE, bytes);
+#endif
+	  }
 	break;
       default:
 	/* do nothing */

@@ -3520,6 +3520,24 @@ logtb_is_interrupted_tran (THREAD_ENTRY * thread_p, bool clear, bool * continue_
 }
 
 /*
+ * logtb_is_stop_requested () - whether the statement of the thread is to stop: interrupted, over its time, or chosen for
+ *				runtime_memory_limit
+ *
+ * Note: Only a look, for a thread that sleeps and then goes on to a check that ends the statement. After
+ *	 logtb_is_interrupted_tran () the statement counts as one that ends, but the limit may no longer ask for it when that
+ *	 check comes, and it goes on.
+ */
+bool
+logtb_is_stop_requested (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  INT64 now;
+
+  return tdes != NULL && (tdes->interrupt || logtb_is_query_deadline_passed (tdes, &now)
+			  || rtmem_account_is_aborted (rtmem_heap_get_account (thread_p->private_heap_id)));
+}
+
+/*
  * xlogtb_set_suppress_repl_on_transaction - set or unset suppress_replication flag
  *                                           on transaction descriptor
  *

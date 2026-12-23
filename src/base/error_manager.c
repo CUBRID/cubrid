@@ -394,7 +394,7 @@ static bool er_call_stack_dump_needed (int severity, int err_id);
 static void er_log_call_stack (const char *entry_name, FILE * log_fh, long log_pos);
 static void er_notify_event_on_error (int err_id);
 static int er_set_internal (int severity, const char *file_name, const int line_no, int err_id, int num_args,
-			    bool include_os_error, FILE * fp, va_list * ap_ptr);
+			    const char *reason, FILE * fp, va_list * ap_ptr);
 static void er_log (int err_id);
 static void er_stop_on_error (void);
 
@@ -1314,7 +1314,7 @@ er_set (int severity, const char *file_name, const int line_no, int err_id, int 
   va_list ap;
 
   va_start (ap, num_args);
-  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, false, NULL, &ap);
+  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, NULL, NULL, &ap);
   va_end (ap);
 }
 
@@ -1342,7 +1342,7 @@ er_set_with_file (int severity, const char *file_name, const int line_no, int er
   va_list ap;
 
   va_start (ap, num_args);
-  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, false, fp, &ap);
+  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, NULL, fp, &ap);
   va_end (ap);
 }
 
@@ -1370,8 +1370,31 @@ er_set_with_oserror (int severity, const char *file_name, const int line_no, int
 {
   va_list ap;
 
+  /* before anything resets errno */
+  char reason[256] = "";
+  if (errno != 0)
+    {
+      snprintf (reason, sizeof (reason), "... %s", strerror (errno));
+    }
+
   va_start (ap, num_args);
-  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, true, NULL, &ap);
+  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, reason, NULL, &ap);
+  va_end (ap);
+}
+
+/*
+ * er_set_with_reason () - set an error whose message goes on with a reason, as er_set_with_oserror () adds that of the OS
+ *   reason(in): appended as it is. It is not from the message catalog: names and numbers, such as the parameter whose value
+ *		 was exceeded
+ */
+void
+er_set_with_reason (int severity, const char *file_name, const int line_no, int err_id, const char *reason, int num_args,
+		    ...)
+{
+  va_list ap;
+
+  va_start (ap, num_args);
+  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, reason, NULL, &ap);
   va_end (ap);
 }
 
@@ -1500,10 +1523,9 @@ er_log_call_stack (const char *entry_name, FILE * log_fh, long log_pos)
  */
 static int
 er_set_internal (int severity, const char *file_name, const int line_no, int err_id, int num_args,
-		 bool include_os_error, FILE * fp, va_list * ap_ptr)
+		 const char *reason, FILE * fp, va_list * ap_ptr)
 {
   va_list ap;
-  const char *os_error;
   std::size_t new_size;
   ER_FMT *er_fmt = NULL;
   int ret_val = NO_ERROR;
@@ -1536,12 +1558,6 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
   // *INDENT-OFF*
   context &tl_context = context::get_thread_local_context ();
   // *INDENT-ON*
-
-  /*
-   * Get the UNIX error message if needed. We need to get this as soon
-   * as possible to avoid resetting the error.
-   */
-  os_error = (include_os_error && errno != 0) ? strerror (errno) : NULL;
 
   memcpy (&ap, ap_ptr, sizeof (ap));
 
@@ -1588,10 +1604,9 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
 
   new_size = er_estimate_size (er_fmt, ap_ptr);
 
-  /* Do we need to copy the OS error message? */
-  if (os_error)
+  if (reason != NULL)
     {
-      new_size += 4 + strlen (os_error);
+      new_size += strlen (reason);
     }
 
   /* Do any necessary allocation for the buffer. */
@@ -1603,10 +1618,10 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
       ret_val = ER_FAILED;
       goto end;
     }
-  if (os_error != NULL)
+  if (reason != NULL)
     {
       size_t len = strlen (crt_error.msg_area);
-      snprintf (crt_error.msg_area + len, crt_error.msg_area_size - len, "... %s", os_error);
+      snprintf (crt_error.msg_area + len, crt_error.msg_area_size - len, "%s", reason);
     }
 
   /* Call the logging function if any */

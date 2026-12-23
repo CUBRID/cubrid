@@ -6651,6 +6651,15 @@ null_list:
 		}
 
 	      aligned_page_buf = (char *) malloc (page_size);
+	      if (aligned_page_buf == NULL)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) page_size);
+		  qmgr_free_old_page_and_init (thread_p, page_ptr, list_id->tfile_vfid);
+		  page_size = 0;
+		  QFILE_FREE_AND_INIT_LIST_ID (list_id);
+
+		  goto null_list;
+		}
 	      memcpy (aligned_page_buf, page_ptr, page_size);
 	      qmgr_free_old_page_and_init (thread_p, page_ptr, list_id->tfile_vfid);
 	      page_ptr = aligned_page_buf;
@@ -7273,7 +7282,17 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 
 	  /* to free page_ptr early */
 	  aligned_page_buf = (char *) malloc (page_size);
-	  memcpy (aligned_page_buf, page_ptr, page_size);
+	  if (aligned_page_buf != NULL)
+	    {
+	      memcpy (aligned_page_buf, page_ptr, page_size);
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) page_size);
+	      (void) return_error_to_client (thread_p, rid);
+	      page_size = 0;
+	      listid_length = 0;
+	    }
 	  qmgr_free_old_page_and_init (thread_p, page_ptr, q_result->tfile_vfid);
 	}
       else

@@ -2053,10 +2053,10 @@ mht_put_internal (MHT_TABLE * ht, const void *key, void *data, MHT_PUT_OPT opt)
    */
   if (ht->nentries > ht->rehash_at && ht->ncollisions > (ht->nentries * 0.05))
     {
-      if (mht_rehash (ht) < 0)
-	{
-	  return NULL;
-	}
+      /* the entry is in: without memory for more buckets the table goes on with the ones it has */
+      er_stack_push ();
+      (void) mht_rehash (ht);
+      er_stack_pop ();
     }
 
   return (opt & MHT_OPT_INSERT_IF_NOT_EXISTS) ? data : key;
@@ -2234,7 +2234,9 @@ mht_put2_internal (MHT_TABLE * ht, const void *key, void *data, MHT_PUT_OPT opt)
   /* rehash if almost all entries of hash table are used and there are at least 5% of collisions */
   if (ht->nentries > ht->rehash_at && ht->ncollisions > (ht->nentries * 0.05))
     {
-      mht_rehash (ht);
+      er_stack_push ();
+      (void) mht_rehash (ht);
+      er_stack_pop ();
     }
 
   return key;
