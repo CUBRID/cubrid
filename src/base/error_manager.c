@@ -534,12 +534,17 @@ er_event_close (bool wait_child)
     {
       fclose (er_Event_pipe);
     }
-#else /* WINDOWS */
-  (void) wait_child;
-  (void) process_close_write_pipe (er_Event_pipe, er_Event_pid);
-  er_Event_pid = -1;
-#endif /* WINDOWS */
   er_Event_pipe = NULL;
+#else /* WINDOWS */
+  FILE *event_pipe = er_Event_pipe;
+  int event_pid = er_Event_pid;
+
+  (void) wait_child;
+  /* first, so that no other thread writes to the closed stream while this one waits for the handler */
+  er_Event_pipe = NULL;
+  er_Event_pid = -1;
+  (void) process_close_write_pipe (event_pipe, event_pid);
+#endif /* WINDOWS */
 }
 
 /*
