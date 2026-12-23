@@ -29,6 +29,7 @@ namespace cubmem
     using private_vector = std::vector<T, private_allocator<T>>;
     constexpr size_t align_size = 16;
     constexpr size_t allocate_node_unit = 256;
+    constexpr size_t first_node_count = 8;	// a user that needs a few nodes only pays for a few
     template <typename T, bool is_private>
     class allocator
     {
@@ -69,7 +70,8 @@ namespace cubmem
 	void expand();
 
       private:
-	std::vector<std::unique_ptr<block<T>>> m_blocks;
+	std::vector<std::unique_ptr<node<T>[]>> m_blocks;	// each as large as all those before it
+	size_t m_node_count;
 	node<T> *m_free_head;
     };
     template <typename T>
@@ -91,6 +93,7 @@ namespace cubmem
     template <typename T>
     allocator<T, false>::allocator()
       : m_blocks ()
+      , m_node_count (0)
       , m_free_head (nullptr)
     {
     }
@@ -105,46 +108,19 @@ namespace cubmem
     template <typename T>
     void allocator<T, false>::expand()
     {
-      size_t old_size = m_blocks.size(), new_size = 0;
-      if (old_size == 0)
-	{
-	  new_size = 1;
-	}
-      else
-	{
-	  new_size = old_size * 2;
-	}
-      size_t blocks_to_add = new_size - old_size;
-      m_blocks.reserve (new_size);
-      node<T> *prev_node = nullptr;
-      node<T> *new_free_head = nullptr;
-      for (size_t i = 0; i < blocks_to_add; i++)
-	{
-	  m_blocks.push_back (std::make_unique<block<T>>());
-	  for (node<T> &node : m_blocks.back()->nodes)
-	    {
-	      if (new_free_head == nullptr)
-		{
-		  new_free_head = &node;
-		}
-	      if (prev_node == nullptr)
-		{
-		  prev_node = &node;
-		}
-	      else
-		{
-		  prev_node->m_next = &node;
-		  prev_node = &node;
-		}
-	    }
-	}
-      /* last one */
-      if (prev_node != nullptr)
-	{
-	  prev_node->m_next = nullptr;
-	}
+      const size_t count = (m_node_count == 0) ? first_node_count : m_node_count;
+
       assert (m_free_head == nullptr);
-      m_free_head = new_free_head;
+      // not make_unique (), which would fill the nodes with zeros
+      m_blocks.push_back (std::unique_ptr<node<T>[]> (new node<T>[count]));
+      node<T> *nodes = m_blocks.back ().get ();
+      for (size_t i = 0; i + 1 < count; i++)
+	{
+	  nodes[i].m_next = &nodes[i + 1];
+	}
+      nodes[count - 1].m_next = nullptr;
+      m_node_count += count;
+      m_free_head = nodes;
     }
 
     template <typename T>
