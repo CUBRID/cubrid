@@ -41,8 +41,15 @@ public class DeclParamIn extends DeclParam {
         return hasDefault;
     }
 
-    private final boolean hasDefault;
+    private boolean hasDefault;
     public Expr defaultVal; // a routine parameter gets it when the routine declaration is visited
+
+    // a parameter of a routine in a package body that omits the default value of the parameter in
+    // the package specification takes it
+    public void inheritDefault(DeclParamIn spec) {
+        hasDefault = true;
+        defaultVal = spec.defaultVal;
+    }
 
     @Override
     public <R> R accept(AstVisitor<R> visitor) {

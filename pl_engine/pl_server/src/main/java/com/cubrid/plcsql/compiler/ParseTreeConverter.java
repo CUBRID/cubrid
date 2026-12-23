@@ -1797,8 +1797,10 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                     visitParameter_list(ctx.routine_header().parameter_list());
             for (int i = 0; i < paramList.nodes.size(); i++) {
                 DeclParam dp = paramList.nodes.get(i);
-                if (dp instanceof DeclParamIn) {
-                    // the declaration made in the previsit is the one used
+                if (dp.hasDefault()) {
+                    // the declaration made in the previsit is the one used. Without a default
+                    // value here, it keeps the one inherited from the package specification, if
+                    // any (see DeclRoutine.givesBodyOf)
                     ((DeclParamIn) ret.paramList.nodes.get(i)).defaultVal =
                             ((DeclParamIn) dp).defaultVal;
                 }

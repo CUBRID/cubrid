@@ -44,7 +44,6 @@ import java.util.Set;
 import java.util.Stack;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.tree.ParseTree;
-import org.antlr.v4.runtime.tree.TerminalNode;
 
 public abstract class DeclRoutine extends Decl {
 
@@ -152,7 +151,7 @@ public abstract class DeclRoutine extends Decl {
     public StmtLoop.LoopOptimizables loopOptimizables;
     public final boolean isPublic;
     public final NodeList<DeclParam> paramList;
-    public final int directive;
+    public int directive; // a body declaration takes it from the specification: see givesBodyOf
     public final TypeSpec retTypeSpec;
     public NodeList<Decl> decls;
     public Body body;
@@ -287,40 +286,74 @@ public abstract class DeclRoutine extends Decl {
         return ((PlcParser.Routine_declContext) ctx).body() != null;
     }
 
-    // the normalized text of the routine header without the comments of the parameters, which,
-    // like the comment of the routine, need not match between the specification and the body
-    private String getHeaderText() {
-        return normalizeHeader(((PlcParser.Routine_declContext) ctx).routine_header());
+    private PlcParser.Routine_headerContext getHeaderCtx() {
+        return ((PlcParser.Routine_declContext) ctx).routine_header();
     }
 
-    private static String normalizeHeader(ParseTree t) {
-
-        if (t instanceof TerminalNode) {
-            return Misc.getNormalizedText(t);
+    private static ParseTree getTypeSpecCtx(DeclParam dp) {
+        if (dp.ctx instanceof PlcParser.Parameter_inContext) {
+            return ((PlcParser.Parameter_inContext) dp.ctx).type_spec();
+        } else {
+            return ((PlcParser.Parameter_outContext) dp.ctx).type_spec();
         }
+    }
 
-        TerminalNode comment = null;
-        TerminalNode commentStr = null;
-        if (t instanceof PlcParser.Parameter_inContext) {
-            comment = ((PlcParser.Parameter_inContext) t).COMMENT();
-            commentStr = ((PlcParser.Parameter_inContext) t).CHAR_STRING();
-        } else if (t instanceof PlcParser.Parameter_outContext) {
-            comment = ((PlcParser.Parameter_outContext) t).COMMENT();
-            commentStr = ((PlcParser.Parameter_outContext) t).CHAR_STRING();
+    private static String getDefaultText(DeclParam dp) {
+        return Misc.getNormalizedText(
+                ((PlcParser.Parameter_inContext) dp.ctx).default_value_part().expression());
+    }
+
+    // whether the header of this routine in the package body matches that of spec in the package
+    // specification. As in Oracle, the parameter names, modes and types and the return type must be
+    // the same, while the IN mode may be implicit, IN OUT and INOUT are the same, and := and DEFAULT
+    // are the same. The default values, AUTHID, DETERMINISTIC and PARALLEL_ENABLE may be given only
+    // in the specification, and the body takes them from it (see givesBodyOf), but if the body gives
+    // them, they must mean the same as in the specification (AUTHID OWNER and AUTHID DEFINER are the
+    // same, as are AUTHID CALLER and AUTHID CURRENT_USER). Comments of the routine and of its
+    // parameters need not match.
+    private boolean headerMatches(DeclRoutine spec) {
+
+        if (paramList.nodes.size() != spec.paramList.nodes.size()) {
+            return false;
         }
-
-        StringBuilder sbuf = new StringBuilder();
-        for (int i = 0; i < t.getChildCount(); i++) {
-            ParseTree child = t.getChild(i);
-            if (child == comment || child == commentStr) {
-                continue;
+        for (int i = 0; i < paramList.nodes.size(); i++) {
+            DeclParam bp = paramList.nodes.get(i);
+            DeclParam sp = spec.paramList.nodes.get(i);
+            if (!bp.name.equals(sp.name)
+                    || bp.getMode() != sp.getMode()
+                    || !Misc.getNormalizedText(getTypeSpecCtx(bp))
+                            .equals(Misc.getNormalizedText(getTypeSpecCtx(sp)))) {
+                return false;
             }
-            if (sbuf.length() > 0) {
-                sbuf.append(' ');
+            if (bp.hasDefault()
+                    && (!sp.hasDefault() || !getDefaultText(bp).equals(getDefaultText(sp)))) {
+                return false;
             }
-            sbuf.append(normalizeHeader(child));
         }
-        return sbuf.toString();
+
+        PlcParser.Routine_headerContext b = this.getHeaderCtx();
+        PlcParser.Routine_headerContext s = spec.getHeaderCtx();
+        if (b.type_spec() != null
+                && !Misc.getNormalizedText(b.type_spec())
+                        .equals(Misc.getNormalizedText(s.type_spec()))) {
+            return false;
+        }
+        if (!b.authid_spec().isEmpty()
+                && (directive & DIRECTIVE_AUTHID_CALLER)
+                        != (spec.directive & DIRECTIVE_AUTHID_CALLER)) {
+            return false;
+        }
+        if (!b.deterministic_spec().isEmpty()
+                && (directive & DIRECTIVE_DETERMINISTIC)
+                        != (spec.directive & DIRECTIVE_DETERMINISTIC)) {
+            return false;
+        }
+        if (!b.parallel_enable_spec().isEmpty()
+                && (spec.directive & DIRECTIVE_PARALLEL_ENABLE) == 0) {
+            return false;
+        }
+
+        return true;
     }
 
     @Override
@@ -337,12 +370,25 @@ public abstract class DeclRoutine extends Decl {
             return false;
         }
 
-        if (!this.getHeaderText().equals(other.getHeaderText())) {
+        if (!this.headerMatches(other)) {
             throw new SemanticError(
                     Misc.getLineColumnOf(this.ctx), // s114
                     String.format(
                             "the header of %s %s in the package body does not match that in the package specification",
                             kind(), name));
+        }
+
+        // The body declaration replaces the specification item in the symbol table, so it takes
+        // what it may leave to the specification. The default values of the specification are
+        // constants (see jsp_eval_pkg_sp_arg_defaults () in jsp_cl.cpp), so they are the same in
+        // the body.
+        directive = other.directive;
+        for (int i = 0; i < paramList.nodes.size(); i++) {
+            DeclParam bp = paramList.nodes.get(i);
+            DeclParam sp = other.paramList.nodes.get(i);
+            if (!bp.hasDefault() && sp.hasDefault()) {
+                ((DeclParamIn) bp).inheritDefault((DeclParamIn) sp);
+            }
         }
 
         return true;
