@@ -1116,13 +1116,8 @@ db_json_unquote (const JSON_DOC &doc, char *&result_str)
   else
     {
       result_str = db_private_strdup (NULL, doc.GetString ());
-
-      if (result_str == nullptr)
-	{
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
     }
-  return NO_ERROR;
+  return (result_str != nullptr) ? NO_ERROR : ER_OUT_OF_VIRTUAL_MEMORY;
 }
 
 static unsigned int
@@ -1994,7 +1989,12 @@ db_json_search_func (const JSON_DOC &doc, const DB_VALUE *pattern, const DB_VALU
 
   char *quoted_str;
   size_t quoted_sz;
-  db_string_escape_str (raw_json_string.c_str (), raw_json_string.length (), &quoted_str, &quoted_sz);
+  int escape_error = db_string_escape_str (raw_json_string.c_str (), raw_json_string.length (), &quoted_str,
+		     &quoted_sz);
+  if (escape_error != NO_ERROR)
+    {
+      return escape_error;
+    }
   raw_json_string = quoted_str;
   db_private_free (NULL, quoted_str);
 
@@ -2794,6 +2794,11 @@ db_json_er_set_path_does_not_exist (const char *file_name, const int line_no, co
   char *raw_json_body = db_json_get_raw_json_body_from_document (doc);
   cubmem::private_unique_ptr<char> unique_ptr (raw_json_body, NULL);
 
+  if (raw_json_body == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
   er_set (ER_ERROR_SEVERITY, file_name, line_no, ER_JSON_PATH_DOES_NOT_EXIST, 2,
 	  path.dump_json_path ().c_str (), raw_json_body);
 
@@ -2952,7 +2957,7 @@ db_json_get_all_paths_func (const JSON_DOC &doc, JSON_DOC *&result_json)
  * result_str (in)         : a string that contains the json in a pretty format
  *                           NOTE: Memory for the result_str is obtained with db_private_strdup and needs to be freed
  */
-void
+int
 db_json_pretty_func (const JSON_DOC &doc, char *&result_str)
 {
   assert (result_str == nullptr);
@@ -2962,6 +2967,7 @@ db_json_pretty_func (const JSON_DOC &doc, char *&result_str)
   doc.Accept (json_pretty_writer);
 
   result_str = db_private_strdup (NULL, json_pretty_writer.ToString ().c_str ());
+  return (result_str != nullptr) ? NO_ERROR : ER_OUT_OF_VIRTUAL_MEMORY;
 }
 
 std::string
@@ -3365,6 +3371,10 @@ db_value_to_json_value (const DB_VALUE &db_val, JSON_DOC_STORE &json_doc)
       TP_DOMAIN_STATUS status = tp_value_cast (&db_val, &dest, &tp_Json_domain, false);
       if (status != DOMAIN_COMPATIBLE)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_INVALID_DATA_TYPE, 0);
 	  return ER_QSTR_INVALID_DATA_TYPE;
 	}
@@ -3389,6 +3399,10 @@ db_value_to_json_key (const DB_VALUE &db_val, std::string &key_str)
       TP_DOMAIN_STATUS status = tp_value_cast (&db_val, &cnv_to_str, &tp_String_domain, false);
       if (status != DOMAIN_COMPATIBLE)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_INVALID_DATA_TYPE, 0);
 	  return ER_QSTR_INVALID_DATA_TYPE;
 	}

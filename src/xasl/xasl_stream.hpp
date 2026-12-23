@@ -159,17 +159,13 @@ stx_restore (THREAD_ENTRY *thread_p, char *&ptr, T *&target)
       target = (T *) stx_alloc_struct (thread_p, (int) sizeof (T));
       if (target == NULL)
 	{
-	  assert (false);
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
 	  return;
 	}
-      if (stx_mark_struct_visited (thread_p, bufptr, target) != NO_ERROR)
+      if (stx_mark_struct_visited (thread_p, bufptr, target) != NO_ERROR
+	  || stx_build (thread_p, bufptr, *target) == NULL)
 	{
-	  assert (false);
-	  return;
-	}
-      if (stx_build (thread_p, bufptr, *target) == NULL)
-	{
-	  assert (false);
+	  target = NULL;
 	}
     }
 #else // CS_MODE

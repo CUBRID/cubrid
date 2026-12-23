@@ -3415,30 +3415,34 @@ hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * 
   return err;
 }
 
-/* Current workarea grant: global_bound may have dropped since hjoin_build_start(). */
+/* Current workarea grant for a join about to hold want_bytes: global_bound may have dropped since hjoin_build_start(). */
 static UINT64
-hjoin_cur_limit (HJOIN_BUILD_STATE * bs)
+hjoin_cur_limit (HJOIN_BUILD_STATE * bs, UINT64 want_bytes)
 {
   if (bs->mem_limit == 0 || !bs->wm_area.registered)
     {
       return bs->mem_limit;
     }
-  size_t g = workmem_area_check_grant (&bs->wm_area);
+  size_t g = workmem_area_check_grant (&bs->wm_area, (size_t) want_bytes);
   return (g > 0 && (UINT64) g < bs->mem_limit) ? (UINT64) g : bs->mem_limit;
 }
+
+/* a build lane tells the work area what it holds each time it grew by this much */
+#define HJOIN_WM_REPORT_BYTES (64ULL * 1024ULL)
 
 static inline void
 hjoin_lane_check_wm_grant (HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane)
 {
-  if ((lane->retain_rows & 255ULL) == 0 && bs->wm_area.registered)
+  if (lane->retain_bytes - lane->wm_reported_bytes >= HJOIN_WM_REPORT_BYTES && bs->wm_area.registered)
     {
-      if (lane->retain_bytes != lane->wm_reported_bytes)
-	{
-	  int64_t delta = (int64_t) lane->retain_bytes - (int64_t) lane->wm_reported_bytes;
-	  lane->wm_reported_bytes = lane->retain_bytes;
-	  workmem_area_add_used_concurrent (&bs->wm_area, delta);
-	}
-      size_t cur_grant = workmem_area_check_grant (&bs->wm_area);
+      int64_t delta = (int64_t) lane->retain_bytes - (int64_t) lane->wm_reported_bytes;
+      lane->wm_reported_bytes = lane->retain_bytes;
+      workmem_area_add_used_concurrent (&bs->wm_area, delta);
+
+      /* with the hash table, which is made at the end: a slot and a collision node for each row at most */
+      size_t used = __atomic_load_n (&bs->wm_area.reported_used_bytes, __ATOMIC_RELAXED);
+      size_t cur_grant =
+	workmem_area_check_grant (&bs->wm_area, used + lane->retain_rows * 16ULL * (size_t) MAX (bs->num_lanes, 1));
       if (cur_grant > 0 && (UINT64) cur_grant < bs->mem_limit)
 	{
 	  UINT64 lane_lim = (UINT64) cur_grant / (UINT64) MAX (bs->num_lanes, 1);
@@ -3618,7 +3622,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
     {
       size_t floor_b = MIN ((size_t) bs->mem_limit, (size_t) (256 * 1024));
       workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-      bs->mem_limit = (UINT64) workmem_area_acquire (&bs->wm_area, true, floor_b, (size_t) bs->mem_limit, acc);
+      bs->mem_limit = (UINT64) workmem_area_acquire (&bs->wm_area, true, false, floor_b, (size_t) bs->mem_limit, acc);
     }
   int est_pages = 0;
   UINT64 est_build_keys = 0;
@@ -4229,7 +4233,7 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
     sizeof (HJOIN_HT) + nb * sizeof (uintptr_t) + (total_retain_rows / 4ULL) * sizeof (HJOIN_COLL_NODE);
 
   /* Case 1: Pure Retain Fast-Path (0 spills, 0 partition slot overhead, 0 tuple copy). */
-  UINT64 cur_lim = hjoin_cur_limit (bs);
+  UINT64 cur_lim = hjoin_cur_limit (bs, (UINT64) total_retain_bytes + (UINT64) est_ht_bytes);
   if (!any_spilled && (cur_lim == 0 || (UINT64) total_retain_bytes + (UINT64) est_ht_bytes <= cur_lim))
     {
       if (bs->num_lanes == 1 && bs->lanes[0].dedup_ht != NULL)
@@ -4586,6 +4590,11 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
       size_t actual_bytes =
 	(size_t) st->resident_bytes + (size_t) ((bs->s2_bloom != NULL) ? bs->s2_bloom->total_bytes : 0);
       (void) workmem_area_set_used (&bs->wm_area, actual_bytes);
+      if (!bs->spilled)
+	{
+	  /* a spilled join needs its memory again for the probe rows and the partitions */
+	  workmem_area_finish_growth (&bs->wm_area);
+	}
     }
   st->spilled_rows = bs->spilled_rows;
   st->spilled_parts = bs->spilled_parts;
@@ -8755,7 +8764,7 @@ private:
 	  }
 
 	const hjoin_p2_part & part = parts[idx];
-	UINT64 cur_lim = hjoin_cur_limit (bs);
+	UINT64 cur_lim = hjoin_cur_limit (bs, bs->mem_limit);
 	UINT64 part_budget = (cur_lim > 0) ? (cur_lim / (UINT64) MAX (m_ctx->num_workers, 1)) : 0ULL;
 
 	if (part.build_part.total_tuples == 0)
@@ -9464,7 +9473,11 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
       thread_p->m_px_orig_thread_entry = thread_p;
     }
 
-  ctx->pre_exec_info.capture_precomp_vals (root_xasl);
+  if (ctx->pre_exec_info.capture_precomp_vals (root_xasl) != NO_ERROR)
+    {
+      hjoin_p2_px_destroy (thread_p, ctx);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   if (xasl_state != nullptr && xasl_state->xasl != nullptr)
     {
       ctx->pre_exec_info.capture_cte_lists (xasl_state->xasl);
@@ -10304,7 +10317,7 @@ hjoin_p2_exec_chunked (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
       HJOIN_HT *ht_p = NULL;
       bool track_matched = (part.reversed && ps->join_type != JOIN_INNER);
       err = hjoin_p2_load_ht_chunk (thread_p, bs->qctx, &inner_scan, &lookahead, &inner_eof, rem_tuples,
-				    hjoin_cur_limit (bs), track_matched, &ht_p);
+				    hjoin_cur_limit (bs, bs->mem_limit), track_matched, &ht_p);
       if (err != NO_ERROR)
 	{
 	  break;
@@ -10466,7 +10479,7 @@ hjoin_p2_repartition_and_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, 
   int f2 = 0;
   int bps2 = 1;
   size_t max_slots2 = 0;
-  hjoin_compute_fanout_and_bps (hjoin_cur_limit (bs), eff_build->total_bytes, 1, &f2, &bps2, &max_slots2);
+  hjoin_compute_fanout_and_bps (hjoin_cur_limit (bs, bs->mem_limit), eff_build->total_bytes, 1, &f2, &bps2, &max_slots2);
 
   HJOIN_SPILL_STORE d2_build;
   HJOIN_SPILL_STORE d2_probe;
@@ -11761,7 +11774,10 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
       thread_p->m_px_orig_thread_entry = thread_p;
     }
 
-  exch->pre_exec_info.capture_precomp_vals (exch->root_xasl);
+  if (exch->pre_exec_info.capture_precomp_vals (exch->root_xasl) != NO_ERROR)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   if (xasl_state != nullptr && xasl_state->xasl != nullptr)
     {
       exch->pre_exec_info.capture_cte_lists (xasl_state->xasl);

@@ -9450,7 +9450,11 @@ xts_debug_check (const T &t, char *pack_start, const char *pack_end)
   //     check original data is same as resulted data after pack/unpack
   //
 
-  stx_init_xasl_unpack_info (NULL, xts_Stream_buffer, xts_Stream_size);
+  if (stx_init_xasl_unpack_info (NULL, xts_Stream_buffer, xts_Stream_size) != NO_ERROR)
+    {
+      return;
+    }
+  get_xasl_unpack_info_ptr (NULL)->track_allocated_bufers = 1;
 
   // check sizeof is correct
   std::size_t buf_size = pack_end - pack_start;
@@ -9475,7 +9479,7 @@ xts_debug_check (const T &t, char *pack_start, const char *pack_end)
   xts_debug_clear (unpack_t);
 
   xasl_unpack_info* unpack_info = get_xasl_unpack_info_ptr (NULL);
-  db_private_free_and_init (NULL, unpack_info);
+  free_xasl_unpack_info (NULL, unpack_info);
   set_xasl_unpack_info_ptr (NULL, NULL);
 #endif // DEBUG
 }

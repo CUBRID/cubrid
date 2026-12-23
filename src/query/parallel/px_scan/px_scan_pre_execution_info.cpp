@@ -329,7 +329,7 @@ namespace parallel_scan
   /* snapshot each executed uncorrelated subquery (precomp_owner_regu set, status == XASL_SUCCESS) in aptr lists of
    * head and any enclosing block linked via precomp_parent (compile-time link for split subplans such as
    * HASHBUILD_PROC or MERGELIST_PROC inputs); main thread, before workers; idempotent. */
-  void pre_execution_info::capture_precomp_vals (xasl_node *head)
+  int pre_execution_info::capture_precomp_vals (xasl_node *head)
   {
     for (xasl_node *blk = head; blk != NULL; blk = blk->precomp_parent)
       {
@@ -357,12 +357,17 @@ namespace parallel_scan
 		if (m_precomp_vals.find (subq->header.id) == m_precomp_vals.end ())
 		  {
 		    DB_VALUE v;
-		    pr_clone_value (subq->single_tuple->valp->val, &v);
+		    int error = pr_clone_value (subq->single_tuple->valp->val, &v);
+		    if (error != NO_ERROR)
+		      {
+			return error;
+		      }
 		    m_precomp_vals.emplace (subq->header.id, v);
 		  }
 	      }
 	  }
       }
+    return NO_ERROR;
   }
 
   int pre_execution_info::inject_precomp_into_clone (xasl_node *clone_block,
@@ -454,7 +459,11 @@ namespace parallel_scan
 		  {
 		    pr_clear_value (regu->value.dbvalptr);
 		  }
-		pr_clone_value (map_val, slot);
+		int error = pr_clone_value (map_val, slot);
+		if (error != NO_ERROR)
+		  {
+		    return error;
+		  }
 		regu->value.dbvalptr = slot;
 		REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
 		clone_subq->status = XASL_SUCCESS;

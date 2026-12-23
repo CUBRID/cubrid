@@ -79,7 +79,7 @@ typedef struct rtmem_query_account
   uint32_t tran_tag;		/* atomic: high 12b gen, low 20b (tran_index + 1, 0 = detached) */
   uint32_t session_id;		/* owning SESSION_ID, or 0 if none/SA */
   uint32_t abort_since_sec;	/* monotonic sec when Stage 2 first marked this account (under bucket locks) */
-  uint32_t flags;		/* atomic: low 4b RTMEM_ACC_FLAG_*, high 28b aborted KiB */
+  uint32_t flags;		/* atomic: low 5b RTMEM_ACC_FLAG_*, high 27b aborted KiB */
 } rtmem_query_account_t;
 
 /* Compatibility alias so operator headers need not rename the account pointer type. */

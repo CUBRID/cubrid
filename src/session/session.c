@@ -71,6 +71,7 @@
 
 #include <openssl/crypto.h>
 
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1650,6 +1651,11 @@ db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, rtmem_q
       db_make_null (&conv);
       if (tp_value_cast (src, &conv, &domain, false) != DOMAIN_COMPATIBLE)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      free_and_init (dest);
+	      return NULL;
+	    }
 	  db_make_null (dest);
 	  return dest;
 	}
@@ -2473,13 +2479,15 @@ session_define_variable (THREAD_ENTRY * thread_p, DB_VALUE * name, DB_VALUE * va
       return ER_FAILED;
     }
 
-  err = session_add_variable (thread_p, state_p, name, value);
+  /* the result first: when it cannot be made, the variable keeps its value */
+  err = pr_clone_value (value, result);
   if (err == NO_ERROR)
     {
-      pr_clone_value (value, result);
+      err = session_add_variable (thread_p, state_p, name, value);
     }
-  else
+  if (err != NO_ERROR)
     {
+      pr_clear_value (result);
       db_make_null (result);
     }
 
@@ -2517,7 +2525,10 @@ session_get_variable (THREAD_ENTRY * thread_p, const DB_VALUE * name, DB_VALUE *
 
       if (intl_identifier_casecmp (var->name, name_str) == 0)
 	{
-	  pr_clone_value (var->value, result);
+	  if (pr_clone_value (var->value, result) != NO_ERROR)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	  break;
 	}
       var = var->next;
@@ -3434,6 +3445,7 @@ session_get_trace_stats (THREAD_ENTRY * thread_p, DB_VALUE * result)
   if (trace_str != NULL)
     {
       db_make_string (&temp_result, trace_str);
+      cubmem::no_refusal scope (strlen (trace_str) + 1);
       pr_clone_value (&temp_result, result);
       free_and_init (trace_str);
     }

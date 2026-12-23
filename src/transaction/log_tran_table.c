@@ -4621,6 +4621,7 @@ logtb_tran_load_global_stats_func (THREAD_ENTRY * thread_p, void *data, void *ar
   classrepr = heap_classrepr_get (thread_p, &entry->class_oid, NULL, NULL_REPRID, &classrepr_cacheindex);
   if (classrepr == NULL)
     {
+      ASSERT_ERROR_AND_SET (error_code);
       goto cleanup;
     }
 

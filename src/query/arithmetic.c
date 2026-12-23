@@ -5718,7 +5718,11 @@ db_evaluate_json_pretty (DB_VALUE * result, DB_VALUE * const *arg, int const num
       ASSERT_ERROR ();
       return error_code;
     }
-  db_json_pretty_func (*source_doc.get_immutable (), str);
+  error_code = db_json_pretty_func (*source_doc.get_immutable (), str);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
   error_code = db_make_string (result, str);
   if (error_code != NO_ERROR)
@@ -6833,28 +6837,28 @@ db_least_or_greatest_by (DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE_COMPARE_RESU
 
   if (cmp_result == DB_EQ)
     {
-      pr_clone_value (arg1, result);
+      error_code = pr_clone_value (arg1, result);
     }
   else if (cmp_result == DB_GT)
     {
       if (least)
 	{
-	  pr_clone_value (arg2, result);
+	  error_code = pr_clone_value (arg2, result);
 	}
       else
 	{
-	  pr_clone_value (arg1, result);
+	  error_code = pr_clone_value (arg1, result);
 	}
     }
   else if (cmp_result == DB_LT)
     {
       if (least)
 	{
-	  pr_clone_value (arg1, result);
+	  error_code = pr_clone_value (arg1, result);
 	}
       else
 	{
-	  pr_clone_value (arg2, result);
+	  error_code = pr_clone_value (arg2, result);
 	}
     }
   else if (cmp_result == DB_UNK && can_compare == false)

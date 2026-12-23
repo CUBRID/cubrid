@@ -47,9 +47,12 @@ typedef struct workmem_area
   bool counted;			/* true if acquire incremented active_workareas / granted_bytes */
   bool backed_by_heap;		/* true if operator allocates from db_private_alloc / query_ctx (already in untunable) */
   bool fixed_grant;		/* true if grant backs a non-shrinkable buffer (e.g. sort internal_memory) */
+  bool growing;			/* false after workmem_area_finish_growth () */
   size_t floor_bytes;
   size_t op_max_bytes;
-  size_t grant_bytes;		/* atomic: updated via CAS so shared workareas can check concurrently */
+  size_t grant_bytes;		/* atomic: the most the operator may hold; updated via CAS so shared workareas can check
+				 * concurrently */
+  size_t reserved_bytes;	/* atomic: its part of granted_bytes, at most grant_bytes */
   size_t used_bytes;		/* exact operator-reported used bytes */
   size_t reported_used_bytes;	/* atomic: last byte count flushed to global/account atomics */
   rtmem_query_account_t *account;
@@ -63,11 +66,15 @@ extern workmem_policy_t workmem_get_policy (void);
 
 /* Workarea budget API for tunable operators.
  * Set backed_by_heap=true for operators allocating through db_private_alloc/query_ctx so
- * their bytes are not double-counted into both untunable and tunable global totals. */
-extern size_t workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
+ * their bytes are not double-counted into both untunable and tunable global totals.
+ * Set reserve_all=true for an operator that takes all it is granted at once; the others reserve as they grow. */
+extern size_t workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, bool reserve_all,
 				    size_t floor_bytes, size_t op_max_bytes, rtmem_query_account_t * account);
-/* Pull-check global_bound; shrinks area->grant_bytes if global_bound dropped and returns new grant. */
-extern size_t workmem_area_check_grant (workmem_area_t * area);
+/* What the operator may hold now, asked before it holds want_bytes in all: less than before when global_bound dropped or
+ * when no more can be reserved. */
+extern size_t workmem_area_check_grant (workmem_area_t * area, size_t want_bytes);
+/* The operator will not grow again (a hash table that is built): it keeps what it holds and gives back the rest. */
+extern void workmem_area_finish_growth (workmem_area_t * area);
 /* Report actual tunable usage change (batched at 4 KiB to global/account atomics); returns true if within grant. */
 extern bool workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes);
 extern bool workmem_area_add_used (workmem_area_t * area, int64_t delta_bytes);

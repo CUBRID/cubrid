@@ -3632,6 +3632,8 @@ catcls_get_or_value_from_class_record (THREAD_ENTRY * thread_p, RECDES * record_
 {
   OR_VALUE *value_p = NULL;
   OR_BUF *buf_p, repr_buffer;
+  /* what is read is in the record already, and a value left out would be missing from the catalog */
+  cubmem::no_refusal scope (SIZE_MAX);
 
   value_p = catcls_allocate_or_value (1);
   if (value_p == NULL)
@@ -3668,6 +3670,8 @@ catcls_get_or_value_from_record (THREAD_ENTRY * thread_p, RECDES * record_p, OID
   OR_BUF *buf_p, repr_buffer;
   REPR_ID repr_id;
   DISK_REPR *repr_p = NULL;
+  /* what is read is in the record already, and a value left out would be missing from the catalog */
+  cubmem::no_refusal scope (SIZE_MAX);
 
   if (catalog_get_last_representation_id (thread_p, class_oid_p, &repr_id) != NO_ERROR)
     {

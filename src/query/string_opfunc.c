@@ -1142,11 +1142,11 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 	{
 	  if (DB_IS_NULL (string1) && QSTR_IS_ANY_CHAR_OR_BIT (string_type2))
 	    {
-	      pr_clone_value ((DB_VALUE *) string2, result);
+	      error_status = pr_clone_value ((DB_VALUE *) string2, result);
 	    }
 	  else if (DB_IS_NULL (string2) && QSTR_IS_ANY_CHAR_OR_BIT (string_type1))
 	    {
-	      pr_clone_value ((DB_VALUE *) string1, result);
+	      error_status = pr_clone_value ((DB_VALUE *) string1, result);
 	    }
 	  else
 	    {
@@ -1178,11 +1178,11 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 
       if (check_empty_string && DB_IS_NULL (string1) && QSTR_IS_ANY_CHAR_OR_BIT (string_type2))
 	{
-	  pr_clone_value ((DB_VALUE *) string2, result);
+	  error_status = pr_clone_value ((DB_VALUE *) string2, result);
 	}
       else if (check_empty_string && DB_IS_NULL (string2) && QSTR_IS_ANY_CHAR_OR_BIT (string_type1))
 	{
-	  pr_clone_value ((DB_VALUE *) string1, result);
+	  error_status = pr_clone_value ((DB_VALUE *) string1, result);
 	}
       else
 	{
@@ -2306,6 +2306,14 @@ db_string_escape_char (char c)
     }
 }
 
+/* Whether a function that failed answers NULL (return_null_on_function_errors); not when memory was refused, which must
+ * end the statement. */
+static bool
+qstr_is_null_on_error (void)
+{
+  return er_errid () != ER_OUT_OF_VIRTUAL_MEMORY && prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS);
+}
+
 int
 db_string_escape_str (const char *src_str, size_t src_size, char **res_string, size_t * dest_size)
 {
@@ -2315,6 +2323,7 @@ db_string_escape_str (const char *src_str, size_t src_size, char **res_string, s
   // *INDENT-OFF*
   std::vector<size_t> special_idx;
   // *INDENT-ON*
+  *res_string = NULL;
   for (size_t i = 0; i < src_size; ++i)
     {
       unsigned char uc = (unsigned char) src_str[i];
@@ -2817,7 +2826,7 @@ db_string_substring_index (DB_VALUE * src_string, DB_VALUE * delim_string, const
 	  /* return the entire source string */
 
 	  error_status = pr_clone_value ((DB_VALUE *) src_string, result);
-	  if (src_type == DB_TYPE_CHAR)
+	  if (error_status == NO_ERROR && src_type == DB_TYPE_CHAR)
 	    {
 	      /* convert CHARACTER(N) to CHARACTER VARYING(N), keeping any compressed image */
 	      qstr_retype_char_to_varchar (result, DB_VALUE_PRECISION (result), db_get_string_size (result), src_cs,
@@ -3062,7 +3071,7 @@ db_string_aes_encrypt (DB_VALUE const *src, DB_VALUE const *key, DB_VALUE * resu
 
 error:
   db_make_null (result);
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -3137,7 +3146,7 @@ db_string_aes_decrypt (DB_VALUE const *src, DB_VALUE const *key, DB_VALUE * resu
 
 error:
   db_make_null (result);
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -5904,7 +5913,11 @@ exit_copy:
     error_status = NO_ERROR;
 
     const DB_VALUE *src = args[0];
-    pr_clone_value ((DB_VALUE *) src, result);
+    error_status = pr_clone_value ((DB_VALUE *) src, result);
+    if (error_status != NO_ERROR)
+      {
+	goto exit;
+      }
     DB_TYPE src_type = DB_VALUE_DOMAIN_TYPE (src);
     if (src_type == DB_TYPE_CHAR)
       {
@@ -5919,7 +5932,7 @@ exit:
   if (error_status != NO_ERROR)
     {
       db_make_null (result);
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (qstr_is_null_on_error ())
 	{
 	  /* we must not return an error code */
 	  er_clear ();
@@ -6136,7 +6149,7 @@ exit:
   if (error_status != NO_ERROR)
     {
       db_make_null (result);
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (qstr_is_null_on_error ())
 	{
 	  /* we must not return an error code */
 	  er_clear ();
@@ -24860,7 +24873,7 @@ db_from_unixtime (const DB_VALUE * src_value, const DB_VALUE * format, const DB_
 
 error:
   db_make_null (result);
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -28673,7 +28686,7 @@ error:
     {
       db_make_null (result);
     }
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -29366,7 +29379,7 @@ error:
     {
       db_make_null (result);
     }
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       if (er_errid () != NO_ERROR)
 	{
@@ -29715,7 +29728,7 @@ error:
     }
   db_make_null (result_numbered_ip);
 
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -30183,7 +30196,7 @@ db_string_to_base64 (DB_VALUE const *src, DB_VALUE * result)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
     }
 
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       db_make_null (result);
       er_clear ();		/* forget previous error */
@@ -30300,7 +30313,7 @@ db_string_from_base64 (DB_VALUE const *src, DB_VALUE * result)
 
 error_handling:
 
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       db_make_null (result);
       er_clear ();		/* forget previous error */

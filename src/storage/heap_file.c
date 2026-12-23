@@ -12344,6 +12344,8 @@ heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int request
 	(HEAP_ATTRVALUE *) db_private_alloc (thread_p, requested_num_attrs * sizeof (*(attr_info->values)));
       if (attr_info->values == NULL)
 	{
+	  /* heap_attrinfo_end () does nothing while num_values is -1 */
+	  heap_classrepr_free_and_init (attr_info->last_classrepr, &attr_info->last_cacheindex);
 	  goto exit_on_error;
 	}
     }
@@ -15346,7 +15348,7 @@ cleanup:
     }
   if (error != NO_ERROR && partitions != NULL)
     {
-      db_private_free (thread_p, partitions);
+      heap_clear_partition_info (thread_p, partitions, *parts_count);
       *parts = NULL;
       *parts_count = 0;
     }
@@ -19430,6 +19432,7 @@ heap_attrinfo_generate_key (THREAD_ENTRY * thread_p, int n_atts, int *att_ids, i
 	  recdes = heap_attrinfo_recache_record (thread_p, or_rep_id (recdes), attr_info, recdes);
 	  if (recdes == NULL)
 	    {
+	      (void) pr_clear_value (db_valuep);
 	      return NULL;
 	    }
 	}
@@ -19452,6 +19455,7 @@ heap_attrinfo_generate_key (THREAD_ENTRY * thread_p, int n_atts, int *att_ids, i
 	  midxkey.buf = (char *) db_private_alloc (thread_p, midxkey_size);
 	  if (midxkey.buf == NULL)
 	    {
+	      pr_clear_value (db_valuep);	/* the function index result may be in it */
 	      return NULL;
 	    }
 	}
@@ -19505,8 +19509,12 @@ heap_attrinfo_generate_key (THREAD_ENTRY * thread_p, int n_atts, int *att_ids, i
 	  if (*atts_prefix_length != -1 && QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (ret_valp)))
 	    {
 	      /* prefix index */
-	      pr_clone_value (ret_valp, db_valuep);
-	      db_string_truncate (db_valuep, *atts_prefix_length);
+	      if (pr_clone_value (ret_valp, db_valuep) != NO_ERROR
+		  || db_string_truncate (db_valuep, *atts_prefix_length) != NO_ERROR)
+		{
+		  pr_clear_value (db_valuep);
+		  return NULL;
+		}
 	      ret_valp = db_valuep;
 	    }
 	}
@@ -19637,6 +19645,7 @@ heap_attrvalue_get_key (THREAD_ENTRY * thread_p, int btid_index, HEAP_CACHE_ATTR
 	  midxkey.buf = (char *) db_private_alloc (thread_p, midxkey_size);
 	  if (midxkey.buf == NULL)
 	    {
+	      pr_clear_value (db_value);	/* the function index result may be in it */
 	      return NULL;
 	    }
 	}
@@ -19698,8 +19707,12 @@ heap_attrvalue_get_key (THREAD_ENTRY * thread_p, int btid_index, HEAP_CACHE_ATTR
 	{
 	  if (QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (ret_val)))
 	    {
-	      pr_clone_value (ret_val, db_value);
-	      db_string_truncate (db_value, index->attrs_prefix_length[0]);
+	      if (pr_clone_value (ret_val, db_value) != NO_ERROR
+		  || db_string_truncate (db_value, index->attrs_prefix_length[0]) != NO_ERROR)
+		{
+		  pr_clear_value (db_value);
+		  return NULL;
+		}
 	      ret_val = db_value;
 	    }
 	}
@@ -28295,6 +28308,11 @@ heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scanca
 	      error = tp_domain_status_er_set (status, ARG_FILE_LINE, &(value->dbvalue), dest_dom);
 	    }
 	}
+      if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the value can be converted: it must not become the default value */
+	  goto exit;
+	}
       if (error != NO_ERROR)
 	{
 	  bool set_default_value = false;
@@ -28651,7 +28669,7 @@ heap_eval_function_index (THREAD_ENTRY * thread_p, FUNCTION_INDEX_INFO * func_in
 	  db_value_domain_init (res, TP_DOMAIN_TYPE (func_pred->func_regu->domain),
 				func_pred->func_regu->domain->precision, func_pred->func_regu->domain->scale);
 	}
-      pr_clone_value (res, result);
+      error = pr_clone_value (res, result);
     }
 
   if (fi_domain != NULL)
@@ -38742,6 +38760,8 @@ heap_log_postpone_heap_append_pages (THREAD_ENTRY * thread_p, const HFID * hfid,
   size_t array_size = heap_pages_array.size ();
   int log_data_size = (DB_ALIGN (DB_ALIGN (OR_HFID_SIZE, PTR_ALIGNMENT) + OR_OID_SIZE, PTR_ALIGNMENT) + OR_INT_SIZE
 		       + array_size * DISK_VPID_ALIGNED_SIZE);
+  // the pages are filled already, and without this record they would never be in the heap
+  cubmem::no_refusal scope (log_data_size + MAX_ALIGNMENT);
   char *log_data = (char *) db_private_alloc (NULL, log_data_size + MAX_ALIGNMENT);
   LOG_DATA_ADDR log_addr = LOG_DATA_ADDR_INITIALIZER;
   size_t offset = 0;

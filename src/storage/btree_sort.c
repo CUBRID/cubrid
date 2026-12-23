@@ -1120,7 +1120,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
     size_t floor_bytes = (size_t) min_buffers * (size_t) DB_PAGESIZE;
     size_t ceiling_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
     workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-    size_t grant_bytes = workmem_area_acquire (&sort_param->wm_area, false, floor_bytes, ceiling_bytes, acc);
+    size_t grant_bytes = workmem_area_acquire (&sort_param->wm_area, false, true, floor_bytes, ceiling_bytes, acc);
     int granted_buffers = (int) (grant_bytes / (size_t) DB_PAGESIZE);
     if (granted_buffers < min_buffers)
       {

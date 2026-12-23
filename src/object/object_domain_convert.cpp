@@ -2640,9 +2640,10 @@ tp_value_convert_vobj_to_vobj (const DB_VALUE *src, DB_VALUE *target, const TP_D
      * as success.
      */
     status = DOMAIN_COMPATIBLE;
-    {
-      pr_clone_value ((DB_VALUE *) src, target);
-    }
+    if (pr_clone_value ((DB_VALUE *) src, target) != NO_ERROR)
+      {
+	status = DOMAIN_ERROR;
+      }
   }
 
   return status;
@@ -3693,6 +3694,10 @@ tp_value_convert_json_to_varchar (const DB_VALUE *src, DB_VALUE *target, const T
     int len;
 
     json_str = db_json_get_raw_json_body_from_document (db_get_json_document (src));
+    if (json_str == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     len = strlen (json_str);
 
     if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE && db_value_precision (target) < len)
@@ -4481,6 +4486,10 @@ tp_value_convert_json_to_char (const DB_VALUE *src, DB_VALUE *target, const TP_D
     int len;
 
     json_str = db_json_get_raw_json_body_from_document (db_get_json_document (src));
+    if (json_str == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     len = strlen (json_str);
 
     if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE && db_value_precision (target) < len)
@@ -6765,13 +6774,14 @@ tp_value_convert_json_validate (const DB_VALUE *src, DB_VALUE *target, const TP_
     {
       return DOMAIN_ERROR;
     }
-  if (src != target)
+  if (src != target && pr_clone_value (src, target) != NO_ERROR)
     {
-      pr_clone_value (src, target);
+      return DOMAIN_ERROR;
     }
   return DOMAIN_COMPATIBLE;
 }
 
+/* false: src is not a scalar, or (ER_OUT_OF_VIRTUAL_MEMORY is set) its string could not be copied */
 bool
 tp_json_unwrap_scalar (const DB_VALUE *src, bool bool_as_string, DB_VALUE *scalar)
 {
@@ -6805,7 +6815,7 @@ tp_json_unwrap_scalar (const DB_VALUE *src, bool bool_as_string, DB_VALUE *scala
 	}
       break;
     case DB_JSON_STRING:
-      db_make_string_copy (scalar, db_json_get_string_from_document (src_doc));
+      use_replacement = (db_make_string_copy (scalar, db_json_get_string_from_document (src_doc)) == NO_ERROR);
       break;
     default:
       use_replacement = false;

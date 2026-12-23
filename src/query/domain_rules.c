@@ -24,6 +24,7 @@
 #include "db_function.hpp"
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "language_support.h"
 #include "memory_alloc.h"
 #include "memory_hash.h"
@@ -1915,6 +1916,14 @@ domain_compare_conversion_failed (const DOMAIN_COMPARE * compare, bool first_con
     {
       type[compare->first] = (DB_TYPE) compare->converted_first;
     }
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      if (can_compare != NULL)
+	{
+	  *can_compare = false;
+	}
+      return DB_UNK;
+    }
   if (can_compare != NULL)
     {
       *can_compare = false;
@@ -1936,6 +1945,8 @@ domain_compare_converted (const DOMAIN_COMPARE * compare, const DB_VALUE * value
   DB_VALUE converted[2], codeset_value;
   int used = 0;			/* bit i: converted[i] holds a value, bit 2: codeset_value */
   DB_VALUE_COMPARE_RESULT result;
+  /* a caller that does not ask whether the values compare takes the answer for an order */
+  cubmem::no_refusal scope ((can_compare == NULL) ? SIZE_MAX : 0);
 
   for (int k = 0; k < 2; k++)
     {
@@ -1963,6 +1974,10 @@ domain_compare_converted (const DOMAIN_COMPARE * compare, const DB_VALUE * value
 				      compare->collation);
       if (db_char_string_coerce (text, &codeset_value, &data_status) != NO_ERROR)
 	{
+	  if (can_compare != NULL && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      *can_compare = false;
+	    }
 	  result = DB_UNK;
 	  goto end;
 	}
@@ -3689,9 +3704,14 @@ domain_compare_by_type_pair (const DB_VALUE * value1, const DB_VALUE * value2, i
       /* an object side: tp_value_compare_with_error, which meets OIDs on the server */
       return tp_value_compare_with_error (value1, value2, do_coercion, total_order, can_compare);
     }
+  /* a caller that does not ask whether the values compare takes the answer for an order, or for "not equal" */
+  cubmem::no_refusal scope ((can_compare == NULL) ? SIZE_MAX : 0);
   const DB_VALUE_COMPARE_RESULT result = domain_compare_values (compare, value1, value2, total_order, can_compare);
 #if !defined (NDEBUG)
+  if (can_compare == NULL || *can_compare || er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
   {
+    /* only one of the two could be refused */
+    cubmem::no_refusal check_scope (SIZE_MAX);
     /* debug cross-check (optdebug): tp_value_compare_with_error on the same values gives the table's result,
      * comparability and error */
     const bool comparable = can_compare != NULL ? *can_compare : true;

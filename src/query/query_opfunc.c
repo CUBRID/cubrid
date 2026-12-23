@@ -6507,6 +6507,10 @@ qdata_evaluate_sys_connect_by_path (THREAD_ENTRY * thread_p, void *xasl_p, regu_
 	  for (i = 0, valp = xptr->val_list->valp; valp && i < xptr->val_list->val_cnt; i++, valp = valp->next)
 	    {
 	      save_values[i] = db_value_copy (valp->val);
+	      if (save_values[i] == NULL && valp->val != NULL)
+		{
+		  goto error;
+		}
 	    }
 	}
     }
@@ -6714,6 +6718,7 @@ qdata_evaluate_sys_connect_by_path (THREAD_ENTRY * thread_p, void *xasl_p, regu_
 error:
   qfile_close_scan (thread_p, &s_id);
 
+error2:
   if (save_values)
     {
       for (i = 0; i < xptr->val_list->val_cnt; i++)
@@ -6726,10 +6731,10 @@ error:
       db_private_free_and_init (thread_p, save_values);
     }
 
-error2:
   if (result_path)
     {
       db_private_free_and_init (thread_p, result_path);
+      db_make_null (result_p);	/* it may name the path */
       result_p->need_clear = false;
     }
 
@@ -7694,6 +7699,10 @@ qdata_convert_operands_to_value_and_call (THREAD_ENTRY * thread_p, FUNCTION_TYPE
     }
 
   args = (DB_VALUE **) db_private_alloc (thread_p, sizeof (DB_VALUE *) * no_args);
+  if (args == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   operand = function_p->operand;
   while (operand != NULL)

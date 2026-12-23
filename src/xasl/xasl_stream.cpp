@@ -91,7 +91,7 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
 
   head_offset = sizeof (XASL_UNPACK_INFO);
   head_offset = xasl_stream_make_align (head_offset);
-  int body_size = xasl_stream_size * UNPACK_SCALE;
+  int body_size = (int) MIN ((size_t) xasl_stream_size * UNPACK_SCALE, UNPACK_BUFFER_MAX);
 #if defined (SERVER_MODE)
   if (stx_get_arena (thread_p) != NULL)
     {
@@ -99,10 +99,11 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
     }
 #endif /* SERVER_MODE */
   body_offset = xasl_stream_make_align (body_size);
-  unpack_info = (XASL_UNPACK_INFO *) db_private_alloc (thread_p, head_offset + body_offset);
+  unpack_info = (XASL_UNPACK_INFO *) db_private_alloc (thread_p, (size_t) head_offset + body_offset);
   set_xasl_unpack_info_ptr (thread_p, unpack_info);
   if (unpack_info == NULL)
     {
+      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
     }
   unpack_info->packed_xasl = xasl_stream;
@@ -265,7 +266,7 @@ stx_alloc_struct (THREAD_ENTRY *thread_p, int size)
       /* need to alloc */
       int p_size;
 
-      p_size = MAX (size, xasl_unpack_info->packed_size);
+      p_size = MAX (size, MIN (xasl_unpack_info->packed_size, (int) UNPACK_BUFFER_MAX));
       p_size = xasl_stream_make_align (p_size);	/* alignment */
       ptr = (char *) db_private_alloc (thread_p, p_size);
       if (ptr == NULL)
@@ -417,6 +418,10 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::column &jtc)
   jtc.m_function = (json_table_column_function) temp_int;
 
   stx_restore (thread_p, ptr, jtc.m_output_value_pointer);
+  if (jtc.m_output_value_pointer == NULL && stx_get_xasl_errcode (thread_p) != NO_ERROR)
+    {
+      return NULL;
+    }
 
   if (jtc.m_function == JSON_TABLE_ORDINALITY)
     {
@@ -438,6 +443,10 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::column &jtc)
     }
 
   ptr = stx_unpack (thread_p, ptr, jtc.m_on_error);
+  if (ptr == NULL)
+    {
+      return NULL;
+    }
   ptr = stx_unpack (thread_p, ptr, jtc.m_on_empty);
 
   return ptr;
@@ -458,10 +467,19 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::node &jtn)
     {
       jtn.m_output_columns =
 	      (json_table_column *) stx_alloc_struct (thread_p, (int) (sizeof (json_table_column) * jtn.m_output_columns_size));
+      if (jtn.m_output_columns == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
       for (size_t i = 0; i < jtn.m_output_columns_size; ++i)
 	{
 	  jtn.m_output_columns[i].init ();
 	  ptr = stx_build (thread_p, ptr, jtn.m_output_columns[i]);
+	  if (ptr == NULL)
+	    {
+	      return NULL;
+	    }
 	}
     }
 
@@ -471,10 +489,19 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::node &jtn)
     {
       jtn.m_nested_nodes =
 	      (json_table_node *) stx_alloc_struct (thread_p, (int) (sizeof (json_table_node) * jtn.m_nested_nodes_size));
+      if (jtn.m_nested_nodes == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
       for (size_t i = 0; i < jtn.m_nested_nodes_size; ++i)
 	{
 	  jtn.m_nested_nodes[i].init ();
 	  ptr = stx_build (thread_p, ptr, jtn.m_nested_nodes[i]);
+	  if (ptr == NULL)
+	    {
+	      return NULL;
+	    }
 	}
     }
 
@@ -497,9 +524,17 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::spec_node &js
   json_table_spec.m_node_count = (size_t) (node_count);
 
   stx_restore (thread_p, ptr, json_table_spec.m_json_reguvar);
+  if (json_table_spec.m_json_reguvar == NULL && stx_get_xasl_errcode (thread_p) != NO_ERROR)
+    {
+      return NULL;
+    }
 
   stx_alloc (thread_p, json_table_spec.m_root_node);
-  assert (json_table_spec.m_root_node != NULL);
+  if (json_table_spec.m_root_node == NULL)
+    {
+      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+      return NULL;
+    }
 
   json_table_spec.m_root_node->init ();
   ptr = stx_build (thread_p, ptr, *json_table_spec.m_root_node);
@@ -524,6 +559,11 @@ stx_unpack (THREAD_ENTRY *thread_p, char *ptr, json_table_column_behavior &behav
   if (behavior.m_behavior == JSON_TABLE_DEFAULT_VALUE)
     {
       behavior.m_default_value = (DB_VALUE *) stx_alloc_struct (thread_p, sizeof (DB_VALUE));
+      if (behavior.m_default_value == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
       ptr = stx_build (thread_p, ptr, *behavior.m_default_value);
     }
 

@@ -4685,7 +4685,7 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 
   if (num_found <= 0)
     {
-      return error_code;
+      return num_found;		/* no index, or an error code */
     }
 
   /* when the UPDATE SETs the primary key, pk_root_oid is the class a foreign key names for it (a partition's root) */
@@ -5854,8 +5854,20 @@ locator_scan_fk_key (THREAD_ENTRY * thread_p, OR_FOREIGN_KEY * fkref, DB_VALUE *
       (void) heap_scancache_quick_start (&isid.scan_cache);
     }
   scan_init_index_scan (&isid, oid_list, &rs->snapshot);
-  pr_clone_value (key, &range.key1);
-  pr_clone_value (key, &range.key2);
+  db_make_null (&range.key2);
+  error_code = pr_clone_value (key, &range.key1);
+  if (error_code == NO_ERROR)
+    {
+      error_code = pr_clone_value (key, &range.key2);
+    }
+  if (error_code != NO_ERROR)
+    {
+      /* a NULL bound would be an open range: every child of the index */
+      pr_clear_value (&range.key1);
+      pr_clear_value (&range.key2);
+      (void) heap_scancache_end (thread_p, &isid.scan_cache);
+      return error_code;
+    }
   if (DB_VALUE_TYPE (key) == DB_TYPE_MIDXKEY)
     {
       range.key1.data.midxkey.domain = NULL;
@@ -6719,7 +6731,10 @@ locator_check_primary_key_delete (THREAD_ENTRY * thread_p, OR_INDEX * index, DB_
 			}
 		      else if (error_code != NO_ERROR)
 			{
-			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_CANT_DELETE_INSTANCE, 1, fkref->fkname);
+			  if (error_code != ER_OUT_OF_VIRTUAL_MEMORY)
+			    {
+			      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_CANT_DELETE_INSTANCE, 1, fkref->fkname);
+			    }
 			  goto error1;
 			}
 		    }
@@ -10223,8 +10238,13 @@ locator_repl_prepare_force (THREAD_ENTRY * thread_p, LC_COPYAREA_ONEOBJ * obj, R
 
   if (LC_IS_FLUSH_INSERT (obj->operation) == false)
     {
-      if (xbtree_find_unique (thread_p, rkey_btid, scan_op_type, key_value, &obj->class_oid, &obj->oid, true) !=
-	  BTREE_KEY_FOUND)
+      BTREE_SEARCH found = xbtree_find_unique (thread_p, rkey_btid, scan_op_type, key_value, &obj->class_oid,
+					       &obj->oid, true);
+      if (found == BTREE_ERROR_OCCURRED && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      if (found != BTREE_KEY_FOUND)
 	{
 	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_OBJECT_NOT_FOUND, 0);
 	  return ER_OBJ_OBJECT_NOT_FOUND;
@@ -10583,6 +10603,10 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
       if (error_code == NO_ERROR)
 	{
 	  if (or_unpack_mem_value ((char *) key_bytes, &key_value) == NULL)
+	    {
+	      error_code = er_errid ();
+	    }
+	  if (error_code != NO_ERROR && error_code != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
 		      "Invalid replication key value in data log.");
@@ -12281,7 +12305,7 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
 	{
 	  error_code =
 	    locator_eval_filter_predicate (thread_p, &index->btid, or_pred, class_oid, &inst_oid, 1, &recdes, &ev_res);
-	  if (error_code == ER_FAILED)
+	  if (error_code != NO_ERROR)
 	    {
 	      goto error;
 	    }
@@ -13058,7 +13082,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	  error_code =
 	    locator_eval_filter_predicate (thread_p, &index->btid, index->filter_predicate, class_oid, inst_oids, 2,
 					   recs, ev_results);
-	  if (error_code == ER_FAILED)
+	  if (error_code != NO_ERROR)
 	    {
 	      goto error;
 	    }
@@ -13391,7 +13415,11 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	{
 	  repl_old_key = pr_make_ext_value ();
 	  free_old_key = (repl_old_key != NULL);
-	  pr_clone_value (old_key, repl_old_key);
+	  error_code = pr_clone_value (old_key, repl_old_key);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto error;
+	    }
 	}
 
       if (new_key == &new_dbvalue)
@@ -17353,6 +17381,7 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
   assert (tdes != NULL);
 
   PGBUF_INIT_WATCHER (&old_page_watcher, PGBUF_ORDERED_RANK_UNDEFINED, PGBUF_ORDERED_NULL_HFID);
+  scan_cache.page_watcher.pgptr = NULL;	/* read at exit, also when the scan was not started */
 
   error = heap_get_class_hfid (thread_p, class_oid, &class_hfid, NULL);
   if (error != NO_ERROR)

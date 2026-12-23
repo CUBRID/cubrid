@@ -37,6 +37,7 @@
 #include "error_manager.h"
 #include "file_io.h"
 #include "log_lsa.hpp"
+#include "memory_private_allocator.hpp"
 
 #include "compressor.hpp"
 #include "object_primitive.h"
@@ -109,6 +110,9 @@ classobj_get_prop (DB_SEQ * properties, const char *name, DB_VALUE * pvalue)
 
   error = NO_ERROR;
   found = 0;
+
+  /* 0 says that there is no such property */
+  cubmem::no_refusal scope (SIZE_MAX);
 
   if (properties == NULL || name == NULL || pvalue == NULL)
     {
@@ -4468,6 +4472,7 @@ or_get_set (OR_BUF * buf, TP_DOMAIN * domain)
   char *offset_ptr, *bound_ptr;
   char *set_start;
   int has_domain, bound_bits, offset_table, element_tags;
+  int error;
   TP_DOMAIN *set_domain;
 
   set_start = buf->ptr;
@@ -4602,11 +4607,17 @@ or_get_set (OR_BUF * buf, TP_DOMAIN * domain)
 	       */
 	      if (element_tags)
 		{
-		  or_get_value (buf, &value, NULL, element_size, true);
+		  error = or_get_value (buf, &value, NULL, element_size, true);
 		}
 	      else
 		{
-		  or_get_value (buf, &value, element_domain, element_size, true);
+		  error = or_get_value (buf, &value, element_domain, element_size, true);
+		}
+	      if (error != NO_ERROR)
+		{
+		  pr_clear_value (&value);
+		  setobj_free (set);
+		  return NULL;
 		}
 	    }
 
@@ -4617,10 +4628,16 @@ or_get_set (OR_BUF * buf, TP_DOMAIN * domain)
 	   * This function should only be used in construction of internal
 	   * setobj structure from temporary DB_VALUE's.
 	   */
-	  if (setobj_put_value (set, i, &value) != NO_ERROR)
+	  error = setobj_put_value (set, i, &value);
+	  if (error != NO_ERROR)
 	    {
 	      /* if value not added to set, clear it */
 	      pr_clear_value (&value);
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  setobj_free (set);
+		  return NULL;
+		}
 	    }
 	}
     }
@@ -4773,6 +4790,8 @@ or_disk_set_size (OR_BUF * buf, TP_DOMAIN * set_domain, DB_TYPE * set_type)
 	    }
 	  else
 	    {
+	      /* a set inside is unpacked to skip it, and the size cannot be told when that fails */
+	      cubmem::no_refusal scope (SIZE_MAX);
 	      /* skip a packed value, pass the domain only if the values are not already tagged.  The NULL db_value
 	       * tells the routine to skip the value rather than actually unpack it into a db_value container. */
 	      if (element_tags)
@@ -5081,16 +5100,20 @@ or_get_value (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int expected, 
 	{
 	  if (value)
 	    {
-	      domain->type->data_readval (buf, value, domain, expected, copy, NULL, 0);
+	      rc = domain->type->data_readval (buf, value, domain, expected, copy, NULL, 0);
 	    }
 	  else
 	    {
 	      /* the NULL value, will cause readval to skip the value */
-	      domain->type->data_readval (buf, NULL, domain, expected, false, NULL, 0);
+	      rc = domain->type->data_readval (buf, NULL, domain, expected, false, NULL, 0);
 	    }
 
 	  if (rc != NO_ERROR)
 	    {
+	      if (expected > 0)
+		{
+		  buf->ptr = start + expected;	/* the next field */
+		}
 	      return rc;
 	    }
 	}
@@ -5247,6 +5270,8 @@ or_unpack_value (const char *buf, DB_VALUE * value)
 
   buf = PTR_ALIGN (buf, MAX_ALIGNMENT);
   or_init (&orbuf, CONST_CAST (char *, buf) /* it is for read */ , 0);
+  /* the callers read what follows from the returned pointer: the value must be read whole */
+  cubmem::no_refusal scope (SIZE_MAX);
   or_get_value (&orbuf, value, NULL, -1, true);
 
   return orbuf.ptr;
@@ -6469,10 +6494,14 @@ or_get_json_schema (OR_BUF * buf, REFPTR (char, schema))
   else
     {
       schema = db_private_strdup (NULL, db_get_string (&schema_value));
+      if (schema == NULL)
+	{
+	  rc = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
 
   pr_clear_value (&schema_value);
-  return NO_ERROR;
+  return rc;
 }
 
 int

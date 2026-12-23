@@ -1221,7 +1221,7 @@ fetch_peek_arith (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_descr *
       /* fetch both lhs and rhs value */
       if (fetch_peek_dbval (thread_p, arithptr->leftptr, vd, NULL, obj_oid, tplrec, &peek_left) != NO_ERROR)
 	{
-	  if (is_argument_wrapped_with_cast_op (arithptr->leftptr))
+	  if (is_argument_wrapped_with_cast_op (arithptr->leftptr) && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      /* cast might have failed: set ER_DATE_CONVERSION */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DATE_CONVERSION, 0);
@@ -1230,7 +1230,7 @@ fetch_peek_arith (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_descr *
 	}
       if (fetch_peek_dbval (thread_p, arithptr->rightptr, vd, NULL, obj_oid, tplrec, &peek_right) != NO_ERROR)
 	{
-	  if (is_argument_wrapped_with_cast_op (arithptr->rightptr))
+	  if (is_argument_wrapped_with_cast_op (arithptr->rightptr) && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      /* cast might have failed: set ER_DATE_CONVERSION */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DATE_CONVERSION, 0);
@@ -1243,7 +1243,7 @@ fetch_peek_arith (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_descr *
     case T_NEW_TIME:
       if (fetch_peek_dbval (thread_p, arithptr->leftptr, vd, NULL, obj_oid, tplrec, &peek_left) != NO_ERROR)
 	{
-	  if (is_argument_wrapped_with_cast_op (arithptr->leftptr))
+	  if (is_argument_wrapped_with_cast_op (arithptr->leftptr) && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      /* cast might have failed: set ER_TIME_CONVERSION */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TIME_CONVERSION, 0);
@@ -1252,7 +1252,7 @@ fetch_peek_arith (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_descr *
 	}
       if (fetch_peek_dbval (thread_p, arithptr->rightptr, vd, NULL, obj_oid, tplrec, &peek_right) != NO_ERROR)
 	{
-	  if (is_argument_wrapped_with_cast_op (arithptr->rightptr))
+	  if (is_argument_wrapped_with_cast_op (arithptr->rightptr) && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      /* cast might have failed: set ER_TIME_CONVERSION */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TIME_CONVERSION, 0);
@@ -1261,7 +1261,7 @@ fetch_peek_arith (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_descr *
 	}
       if (fetch_peek_dbval (thread_p, arithptr->thirdptr, vd, NULL, obj_oid, tplrec, &peek_third) != NO_ERROR)
 	{
-	  if (is_argument_wrapped_with_cast_op (arithptr->thirdptr))
+	  if (is_argument_wrapped_with_cast_op (arithptr->thirdptr) && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      /* cast might have failed: set ER_TIME_CONVERSION */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TIME_CONVERSION, 0);
@@ -1387,7 +1387,7 @@ fetch_peek_arith (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_descr *
       /* fetch rhs value */
       if (fetch_peek_dbval (thread_p, arithptr->rightptr, vd, NULL, obj_oid, tplrec, &peek_right) != NO_ERROR)
 	{
-	  if (is_argument_wrapped_with_cast_op (arithptr->rightptr))
+	  if (is_argument_wrapped_with_cast_op (arithptr->rightptr) && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      /* cast might have failed: set ER_DATE_CONVERSION */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DATE_CONVERSION, 0);
@@ -1404,7 +1404,7 @@ fetch_peek_arith (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_descr *
       /* fetch rhs value */
       if (fetch_peek_dbval (thread_p, arithptr->rightptr, vd, NULL, obj_oid, tplrec, &peek_right) != NO_ERROR)
 	{
-	  if (is_argument_wrapped_with_cast_op (arithptr->rightptr))
+	  if (is_argument_wrapped_with_cast_op (arithptr->rightptr) && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      /* if cast failed, set ER_TIME_CONVERSION */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TIME_CONVERSION, 0);
@@ -1636,6 +1636,11 @@ fetch_convert_regu_value (const REGU_VARIABLE * regu_var, DB_VALUE ** peek_dbval
   const TP_DOMAIN_STATUS status = tp_value_convert (regu_var->conv, regu_var->domain, *peek_dbval, converted);
   if (status != DOMAIN_COMPATIBLE)
     {
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  pr_clear_value (converted);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
       if (!(regu_var->conv_mode & (REGU_CONV_NULL_ON_FUNCTION_ERRORS | REGU_CONV_INVALID_DATATYPE)))
 	{
 	  /* an assignment's failure, as fetch_cast_operand's caller reports it */
@@ -1816,7 +1821,12 @@ fetch_peek_dbval_slow (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_de
       xasl = regu_var->xasl;
       if (xasl && XASL_IS_FLAGED (xasl, XASL_USES_SQ_CACHE) && !(SQ_CACHE_HT (xasl) && !SQ_CACHE_ENABLED (xasl)))
 	{
-	  if (!sq_get (thread_p, SQ_CACHE_KEY_STRUCT (xasl), xasl, regu_var))
+	  bool is_found;
+	  if (sq_get (thread_p, SQ_CACHE_KEY_STRUCT (xasl), xasl, regu_var, &is_found) != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+	  if (!is_found)
 	    {
 	      /* execute linked query */
 	      EXECUTE_REGU_VARIABLE_XASL (thread_p, regu_var, vd);
@@ -1917,16 +1927,22 @@ fetch_peek_dbval_slow (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_de
 	if (error != NO_ERROR || er_errid () != NO_ERROR)
 	  {
 	    /* the stack can be null when the executor refused to start (interrupt, expired session) */
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1,
+	    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+	        er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1,
 		    executor.get_stack ()? executor.get_stack ()->get_error_message ().c_str () : "");
+	      }
 	    goto exit_on_error;
 	  }
 
 	error = executor.execute (*regu_var->value.sp_ptr->value);
 	if (error != NO_ERROR || er_errid () != NO_ERROR)
 	  {
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1,
+	    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+	        er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1,
 		    executor.get_stack ()? executor.get_stack ()->get_error_message ().c_str () : "");
+	      }
 	    goto exit_on_error;
 	  }
 

@@ -52,6 +52,7 @@
 #define WORKMEM_MIN_AVAIL_RAM       ((size_t) 64U * 1024U * 1024U)	/* 64 MiB safe container floor */
 #define WORKMEM_MIN_TARGET_BYTES    ((size_t) 32U * 1024U * 1024U)	/* 32 MiB minimum target */
 #define WORKMEM_SET_USED_BATCH      ((int64_t) 4096)	/* flush delta to global/account atomics per 4 KiB */
+#define WORKMEM_MIN_RESERVE_STEP	((size_t) 256U * 1024U)
 #define WORKMEM_BOUND_UNTUN_DRIFT   ((int64_t) 1U * 1024U * 1024U)	/* recompute bound on 1 MiB untunable drift */
 
 /* Read-mostly configuration (packed into one 64B cache line) */
@@ -296,8 +297,50 @@ workmem_get_policy (void)
   return (workmem_policy_t) __atomic_load_n (&g_wm_cfg.policy, __ATOMIC_RELAXED);
 }
 
+/* The bytes the work areas may reserve in all.
+ * MANUAL gives the configured size while the hard limit has room for it, then what is left, so that the operator spills
+ * instead of taking the server over the limit. 1/8 of the limit is left for memory that cannot spill. */
+static inline size_t
+workmem_get_reservable_bytes (void)
+{
+  if (workmem_get_policy () == WORKMEM_POLICY_MANUAL)
+    {
+      size_t limit = rtmem_get_limit_bytes ();
+      return limit - limit / 8U;
+    }
+  return __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
+}
+
+/*
+ * workmem_reserve () - lock-free pre-reservation against granted_bytes, so that concurrent areas cannot overshoot the target
+ *   return: the bytes reserved: most_bytes, or what is left, but at least least_bytes
+ */
+static size_t
+workmem_reserve (size_t least_bytes, size_t most_bytes, size_t target, int64_t untunable)
+{
+  size_t taken;
+  int64_t prev = __atomic_load_n (&g_wm_grant.granted_bytes, __ATOMIC_RELAXED);
+  do
+    {
+      int64_t committed = untunable + prev;
+      size_t avail = (committed >= 0 && target > (size_t) committed) ? (target - (size_t) committed) : 0;
+      taken = MIN (most_bytes, MAX (avail, least_bytes));
+    }
+  while (!__atomic_compare_exchange_n (&g_wm_grant.granted_bytes, &prev, prev + (int64_t) taken,
+				       1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+  return taken;
+}
+
+static inline void
+workmem_unreserve (size_t bytes)
+{
+  int64_t prev = __atomic_fetch_sub (&g_wm_grant.granted_bytes, (int64_t) bytes, __ATOMIC_ACQ_REL);
+  assert (prev >= (int64_t) bytes);
+  (void) prev;
+}
+
 size_t
-workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
+workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, bool reserve_all,
 		      size_t floor_bytes, size_t op_max_bytes, rtmem_query_account_t * account)
 {
   if (area == NULL)
@@ -320,16 +363,10 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
   rtmem_account_ref (account);
   area->account = account;
   area->registered = true;
+  area->growing = true;
 
-  /* MANUAL gives the configured size while the hard limit has room for it, then what is left, so that the operator spills
-   * instead of taking the server over the limit. 1/8 of the limit is left for memory that cannot spill. */
   bool manual = (workmem_get_policy () == WORKMEM_POLICY_MANUAL);
-  size_t target = __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
-  if (manual)
-    {
-      size_t limit = rtmem_get_limit_bytes ();
-      target = limit - limit / 8U;
-    }
+  size_t target = workmem_get_reservable_bytes ();
   if (!__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE) || target == 0)
     {
       __atomic_store_n (&area->grant_bytes, op_max_bytes, __ATOMIC_RELEASE);
@@ -349,17 +386,19 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
       b = op_max_bytes;
     }
 
-  /* Lock-free pre-reservation against granted_bytes so concurrent acquires cannot overshoot target. */
-  size_t grant = 0;
-  int64_t prev = __atomic_load_n (&g_wm_grant.granted_bytes, __ATOMIC_RELAXED);
-  do
+  size_t grant = b;
+  if (reserve_all)
     {
-      int64_t committed = untunable + prev;
-      size_t avail = (committed >= 0 && target > (size_t) committed) ? (target - (size_t) committed) : 0;
-      grant = (avail >= b) ? b : ((avail > floor_bytes) ? avail : floor_bytes);
+      grant = workmem_reserve (floor_bytes, b, target, untunable);
+      area->reserved_bytes = grant;
     }
-  while (!__atomic_compare_exchange_n (&g_wm_grant.granted_bytes, &prev, prev + (int64_t) grant,
-				       1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+  else
+    {
+      int64_t committed = untunable + __atomic_load_n (&g_wm_grant.granted_bytes, __ATOMIC_RELAXED);
+      size_t avail = (committed >= 0 && target > (size_t) committed) ? (target - (size_t) committed) : 0;
+      grant = MIN (b, MAX (avail, floor_bytes));
+      area->reserved_bytes = workmem_reserve (floor_bytes, MIN (grant, WORKMEM_MIN_RESERVE_STEP), target, untunable);
+    }
 
   workmem_maybe_recompute_bound (n_new, untunable, false);
 
@@ -368,45 +407,117 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap,
   return grant;
 }
 
+/*
+ * workmem_area_lower_grant () - give a shared work area less, if it has more; its reservation goes down with it
+ *
+ * Note: CAS, so that concurrent lanes sharing a workarea subtract a difference from granted_bytes once.
+ */
+static size_t
+workmem_area_lower_grant (workmem_area_t * area, size_t new_grant)
+{
+  size_t cur = __atomic_load_n (&area->grant_bytes, __ATOMIC_RELAXED);
+  while (cur > new_grant
+	 && !__atomic_compare_exchange_n (&area->grant_bytes, &cur, new_grant, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    {
+      ;
+    }
+  size_t reserved = __atomic_load_n (&area->reserved_bytes, __ATOMIC_RELAXED);
+  while (reserved > new_grant)
+    {
+      if (__atomic_compare_exchange_n (&area->reserved_bytes, &reserved, new_grant, 1, __ATOMIC_ACQ_REL,
+				       __ATOMIC_RELAXED))
+	{
+	  workmem_unreserve (reserved - new_grant);
+	  break;
+	}
+    }
+  return MIN (cur, new_grant);
+}
+
 size_t
-workmem_area_check_grant (workmem_area_t * area)
+workmem_area_check_grant (workmem_area_t * area, size_t want_bytes)
 {
   if (area == NULL || !area->registered)
     {
       return 0;
     }
   size_t cur = __atomic_load_n (&area->grant_bytes, __ATOMIC_RELAXED);
-  if (!area->counted || area->fixed_grant || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE)
-      || workmem_get_policy () == WORKMEM_POLICY_MANUAL)
+  if (!area->counted || area->fixed_grant || !area->growing || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE))
     {
       return cur;
     }
 
-  size_t b = __atomic_load_n (&g_wm_bound.global_bound, __ATOMIC_RELAXED);
-  if (__builtin_expect (cur <= b, 1))
+  size_t b = (workmem_get_policy () == WORKMEM_POLICY_MANUAL) ? SIZE_MAX
+    : __atomic_load_n (&g_wm_bound.global_bound, __ATOMIC_RELAXED);
+  if (__builtin_expect (cur > b, 0))
     {
-      return cur;
+      cur = workmem_area_lower_grant (area, MAX (b, area->floor_bytes));
     }
 
-  /* CAS grant_bytes so concurrent lanes sharing a workarea subtract release_delta from granted_bytes once. */
-  for (;;)
+  size_t reserved = __atomic_load_n (&area->reserved_bytes, __ATOMIC_RELAXED);
+  while (__builtin_expect (reserved < cur && want_bytes > reserved, 0))
     {
-      size_t new_grant = (b < area->floor_bytes) ? area->floor_bytes : b;
-      if (new_grant > area->op_max_bytes)
+      /* a quarter ahead, so that a growing area comes here a few times only */
+      size_t ahead = MAX (want_bytes / 4U, WORKMEM_MIN_RESERVE_STEP);
+      size_t goal = (want_bytes < cur && ahead < cur - want_bytes) ? want_bytes + ahead : cur;
+      size_t taken = workmem_reserve (0, goal - reserved, workmem_get_reservable_bytes (),
+				      workmem_get_non_workarea_untunable_bytes ());
+      if (!__atomic_compare_exchange_n (&area->reserved_bytes, &reserved, reserved + taken, 0, __ATOMIC_ACQ_REL,
+					__ATOMIC_RELAXED))
 	{
-	  new_grant = area->op_max_bytes;
+	  /* another lane was faster */
+	  workmem_unreserve (taken);
+	  continue;
 	}
-      if (new_grant >= cur)
+      if (reserved + taken < want_bytes && reserved + taken < goal)
 	{
-	  return cur;
+	  /* nothing is left: the operator spills. Read again: another lane may have been given more since. */
+	  size_t left = MAX (__atomic_load_n (&area->reserved_bytes, __ATOMIC_ACQUIRE), area->floor_bytes);
+	  while (cur > left
+		 && !__atomic_compare_exchange_n (&area->grant_bytes, &cur, left, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+	    {
+	      ;
+	    }
+	  return MIN (cur, left);
 	}
-      if (__atomic_compare_exchange_n (&area->grant_bytes, &cur, new_grant, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-	{
-	  size_t release_delta = cur - new_grant;
-	  __atomic_fetch_sub (&g_wm_grant.granted_bytes, (int64_t) release_delta, __ATOMIC_ACQ_REL);
-	  return new_grant;
-	}
+      break;
     }
+  return cur;
+}
+
+/*
+ * workmem_area_finish_growth () - the operator will not grow again: what it holds is all it needs until it is released
+ *
+ * Note: Not with other lanes at work on the area. What it holds on a runtime heap is counted there from now on, as any
+ *       memory that cannot spill; the rest stays reserved. It no longer has a share of the target.
+ */
+void
+workmem_area_finish_growth (workmem_area_t * area)
+{
+  if (area == NULL || !area->registered || !area->growing)
+    {
+      return;
+    }
+  area->growing = false;
+  size_t used = __atomic_load_n (&area->reported_used_bytes, __ATOMIC_ACQUIRE);
+  if (area->backed_by_heap)
+    {
+      __atomic_fetch_sub (&g_wm_grant.heap_backed_used_bytes, (int64_t) used, __ATOMIC_RELAXED);
+      used = 0;
+    }
+  if (!area->counted)
+    {
+      return;
+    }
+  size_t reserved = __atomic_load_n (&area->reserved_bytes, __ATOMIC_ACQUIRE);
+  if (reserved > used)
+    {
+      __atomic_store_n (&area->reserved_bytes, used, __ATOMIC_RELEASE);
+      workmem_unreserve (reserved - used);
+    }
+  int64_t n_after = __atomic_fetch_sub (&g_wm_grant.active_workareas, 1, __ATOMIC_RELAXED) - 1;
+  assert (n_after >= 0);
+  workmem_maybe_recompute_bound (n_after, workmem_get_non_workarea_untunable_bytes (), false);
 }
 
 bool
@@ -426,6 +537,10 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
       __atomic_store_n (&area->reported_used_bytes, new_used_bytes, __ATOMIC_RELAXED);
       if (area->backed_by_heap)
 	{
+	  if (!area->growing)
+	    {
+	      return true;	/* counted by its heap only */
+	    }
 	  int64_t prev_hb = __atomic_fetch_add (&g_wm_grant.heap_backed_used_bytes, delta, __ATOMIC_RELAXED);
 	  if (((uint64_t) prev_hb >> 17) != ((uint64_t) (prev_hb + delta) >> 17))
 	    {
@@ -443,7 +558,7 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
 	      rtmem_check_growth ((delta > 0) ? area->account : NULL, (delta > 0) ? (size_t) delta : 0);
 	    }
 	}
-      cur_grant = workmem_area_check_grant (area);
+      cur_grant = workmem_area_check_grant (area, new_used_bytes);
     }
   return (new_used_bytes <= cur_grant);
 }
@@ -478,6 +593,10 @@ workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
     }
   if (area->backed_by_heap)
     {
+      if (!area->growing)
+	{
+	  return;		/* counted by its heap only */
+	}
       int64_t prev_hb = __atomic_fetch_add (&g_wm_grant.heap_backed_used_bytes, actual_delta, __ATOMIC_RELAXED);
       if (((uint64_t) prev_hb >> 17) != ((uint64_t) (prev_hb + actual_delta) >> 17))
 	{
@@ -526,7 +645,10 @@ workmem_area_release (workmem_area_t * area)
       int64_t sub = -((int64_t) rep);
       if (area->backed_by_heap)
 	{
-	  __atomic_fetch_add (&g_wm_grant.heap_backed_used_bytes, sub, __ATOMIC_RELAXED);
+	  if (area->growing)
+	    {
+	      __atomic_fetch_add (&g_wm_grant.heap_backed_used_bytes, sub, __ATOMIC_RELAXED);
+	    }
 	}
       else
 	{
@@ -539,14 +661,15 @@ workmem_area_release (workmem_area_t * area)
 
   if (area->counted)
     {
-      size_t final_grant = __atomic_load_n (&area->grant_bytes, __ATOMIC_ACQUIRE);
-      int64_t n_after = __atomic_fetch_sub (&g_wm_grant.active_workareas, 1, __ATOMIC_RELAXED) - 1;
-      __atomic_fetch_sub (&g_wm_grant.granted_bytes, (int64_t) final_grant, __ATOMIC_ACQ_REL);
+      int64_t n_after = __atomic_fetch_sub (&g_wm_grant.active_workareas, area->growing ? 1 : 0, __ATOMIC_RELAXED)
+	- (area->growing ? 1 : 0);
+      workmem_unreserve (__atomic_load_n (&area->reserved_bytes, __ATOMIC_ACQUIRE));
       workmem_maybe_recompute_bound ((n_after > 0) ? n_after : 0, workmem_get_non_workarea_untunable_bytes (), false);
     }
 
   rtmem_query_account_t *old_account = area->account;
   __atomic_store_n (&area->grant_bytes, 0, __ATOMIC_RELEASE);
+  __atomic_store_n (&area->reserved_bytes, 0, __ATOMIC_RELEASE);
   area->account = NULL;
   area->counted = false;
   area->backed_by_heap = false;

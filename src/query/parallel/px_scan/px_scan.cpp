@@ -1810,6 +1810,10 @@ namespace parallel_scan
 	}
       if (init_err != NO_ERROR)
 	{
+	  if constexpr (ST == SCAN_TYPE::INDEX)
+	    {
+	      m_input_handler->cleanup_keys (m_thread_p);
+	    }
 	  m_input_handler->~input_handler_t ();
 	  db_private_free_and_init (m_thread_p, m_input_handler);
 	  return ER_FAILED;
@@ -1929,7 +1933,10 @@ namespace parallel_scan
 	 * instead of re-executing per worker. Every gather mode needs it, the row-by-row XASL_SNAPSHOT included: its
 	 * workers evaluate the scan predicate too, and a worker that finds no value re-executes the subquery
 	 * (CBRD-27588: NEXT_VALUE ran once per worker). */
-	m_pre_execution_info.capture_precomp_vals (m_xasl);
+	if (m_pre_execution_info.capture_precomp_vals (m_xasl) != NO_ERROR)
+	  {
+	    return S_ERROR;
+	  }
 	/* the CTEs the statement ran before this scan, whose results a subquery a worker runs again reads instead of
 	 * its clone's never-run copies (task::bind_cte_lists ()) */
 	if (m_orig_vd->xasl_state->xasl != nullptr)
@@ -2211,7 +2218,11 @@ namespace parallel_scan
 	m_worker_manager = nullptr;
       }
     err_code = merge_stats();
-    m_result_handler->read_finalize (m_thread_p);
+    if (m_result_handler != nullptr)
+      {
+	/* it is not there when reset () failed before open () made it again */
+	m_result_handler->read_finalize (m_thread_p);
+      }
     return err_code;
   }
 

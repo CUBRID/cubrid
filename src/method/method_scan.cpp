@@ -84,6 +84,12 @@ namespace cubscan
 	      m_arg_dom_vector = (TP_DOMAIN **) db_private_alloc (thread_p, sizeof (TP_DOMAIN *) * arg_count);
 	    }
 
+	  if (!m_arg_vector || !m_arg_dom_vector)
+	    {
+	      m_arg_count = 0;
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+
 	  for (int i = 0; i < arg_count; i++)
 	    {
 	      db_make_null (&m_arg_vector [i]);
@@ -203,13 +209,20 @@ namespace cubscan
 	      db_make_null (dbval_p);
 
 	      DB_VALUE &result = m_method_group->get_return_value (i);
-	      db_value_clone (&result, dbval_p);
+	      if (error == NO_ERROR)
+		{
+		  error = db_value_clone (&result, dbval_p);
+		}
 
 	      m_dbval_list[i].val = dbval_p;
 	      db_value_clear (&result);
 	    }
 
-	  error = m_method_group->reset (false);
+	  int reset_error = m_method_group->reset (false);
+	  if (error == NO_ERROR)
+	    {
+	      error = reset_error;
+	    }
 	  if (error != NO_ERROR)
 	    {
 	      scan_code = S_ERROR;
@@ -224,7 +237,7 @@ namespace cubscan
 //	      session->set_local_error_for_interrupt ();
 //	    }
 //	  else
-	  if (error !=
+	  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY && error !=
 	      ER_SM_INVALID_METHOD_ENV) /* FIXME: error possibly occured in builtin method, It should be handled at CAS */
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, m_method_group->get_error_msg ().c_str ());

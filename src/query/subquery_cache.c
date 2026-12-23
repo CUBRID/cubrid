@@ -52,7 +52,7 @@
 
 /* Static functions for sq_cache hash table. */
 
-static void sq_unpack_val (SQ_VAL * val, REGU_VARIABLE * retp);
+static int sq_unpack_val (SQ_VAL * val, REGU_VARIABLE * retp);
 
 static unsigned int sq_hash_func (const void *key, unsigned int ht_size);
 static int sq_cmp_func (const void *key1, const void *key2);
@@ -72,6 +72,7 @@ struct sq_entry
 
 /*
  * sq_unpack_val () - Unpacks the value from a SQ_VAL structure into a REGU_VARIABLE.
+ *   return: NO_ERROR, or the error of a value that could not be copied
  *   v(in): The SQ_VAL structure containing the value to be unpacked.
  *   retp(out): The REGU_VARIABLE to store the unpacked value.
  *
@@ -79,7 +80,7 @@ struct sq_entry
  * it in the provided REGU_VARIABLE. The function handles different types appropriately, such as copying
  * DB_VALUE or cloning a LIST_ID.
  */
-void
+int
 sq_unpack_val (SQ_VAL * v, REGU_VARIABLE * retp)
 {
   switch (v->type)
@@ -88,11 +89,15 @@ sq_unpack_val (SQ_VAL * v, REGU_VARIABLE * retp)
       if (retp->value.dbvalptr)
 	{
 	  pr_clear_value (retp->value.dbvalptr);
-	  db_value_clone (v->val.dbvalptr, retp->value.dbvalptr);
+	  return db_value_clone (v->val.dbvalptr, retp->value.dbvalptr);
 	}
       else
 	{
 	  retp->value.dbvalptr = db_value_copy (v->val.dbvalptr);
+	  if (retp->value.dbvalptr == NULL)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
       break;
 
@@ -104,6 +109,7 @@ sq_unpack_val (SQ_VAL * v, REGU_VARIABLE * retp)
       /* Never happens */
       break;
     }
+  return NO_ERROR;
 }
 
 /*
@@ -227,7 +233,7 @@ sq_cache_initialize (XASL_NODE * xasl)
     }
 
   /* The keys and the values are on the private heap, counted there. The area counts the hash table, which malloc gives. */
-  grant_bytes = workmem_area_acquire (&xasl->sq_cache->wm_area, false, 0, (size_t) max_subquery_cache_size, acc);
+  grant_bytes = workmem_area_acquire (&xasl->sq_cache->wm_area, false, false, 0, (size_t) max_subquery_cache_size, acc);
   sq_hm_entries = (int) (grant_bytes / SQ_CACHE_EXPECTED_ENTRY_SIZE);
   if (sq_hm_entries < 1)
     {
@@ -334,13 +340,14 @@ sq_put (THREAD_ENTRY * thread_p, XASL_NODE * xasl, REGU_VARIABLE * regu_var)
 
   if (sq_cache->wm_area.registered)
     {
-      SQ_CACHE_SIZE_MAX (xasl) = (UINT64) workmem_area_check_grant (&sq_cache->wm_area);
+      SQ_CACHE_SIZE_MAX (xasl) = (UINT64) workmem_area_check_grant (&sq_cache->wm_area, sq_cache->table_size);
     }
 
   if (SQ_CACHE_SIZE_MAX (xasl) < SQ_CACHE_SIZE (xasl) + new_entry_size)
     {
       (void) sq_clear_entry (&entry->key, &entry->val, NULL);
       SQ_CACHE_ENABLED (xasl) = false;
+      workmem_area_finish_growth (&sq_cache->wm_area);
       return NO_ERROR;
     }
 
@@ -361,18 +368,21 @@ sq_put (THREAD_ENTRY * thread_p, XASL_NODE * xasl, REGU_VARIABLE * regu_var)
 
 /*
  * sq_get () - Retrieves a value from the cache for a given XASL node.
- *   return: True if a cached value is found and retrieved, False otherwise.
+ *   return: NO_ERROR, or the error of a value that could not be copied
  *   xasl(in): The XASL node for which a cached value is being retrieved.
  *   regu_var(in/out): The regu variable where the retrieved value will be stored.
+ *   is_found(out): True if a cached value is found and retrieved, False otherwise.
  *
  * This function attempts to retrieve a value from the cache for a given XASL node. It generates a key based on the XASL node's
  * structure and looks up the cache for a matching value. If a cached value is found, it is unpacked into the specified regu
- * variable, and the function returns True. Otherwise, the function updates cache miss counters and returns False.
+ * variable, and is_found is True. Otherwise, the function updates cache miss counters and is_found is False.
  */
-bool
-sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE * regu_var)
+int
+sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE * regu_var, bool * is_found)
 {
   SQ_VAL *ret;
+
+  *is_found = false;
 
   if (SQ_CACHE_HT (xasl))
     {
@@ -386,7 +396,7 @@ sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
 	  if (SQ_CACHE_HIT (xasl) / SQ_CACHE_MISS (xasl) < SQ_CACHE_MIN_HIT_RATIO)
 	    {
 	      SQ_CACHE_ENABLED (xasl) = false;
-	      return false;
+	      return NO_ERROR;
 	    }
 	}
     }
@@ -396,23 +406,28 @@ sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
       if (sq_cache_initialize (xasl) == ER_FAILED)
 	{
 	  XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
-	  return false;
+	  return NO_ERROR;
 	}
       SQ_CACHE_MISS (xasl)++;
-      return false;
+      return NO_ERROR;
     }
 
   ret = (SQ_VAL *) mht_get (SQ_CACHE_HT (xasl), key);
   if (ret == NULL)
     {
       SQ_CACHE_MISS (xasl)++;
-      return false;
+      return NO_ERROR;
     }
 
-  sq_unpack_val (ret, regu_var);
+  int error = sq_unpack_val (ret, regu_var);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   SQ_CACHE_HIT (xasl)++;
-  return true;
+  *is_found = true;
+  return NO_ERROR;
 }
 
 /*

@@ -511,6 +511,7 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 		  {
 		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, supplement_length);
 		    error = ER_OUT_OF_VIRTUAL_MEMORY;
+		    free_and_init (supp_recdes.data);
 		    goto exit;
 		  }
 		else
@@ -1080,6 +1081,7 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, supplement_length);
 		  error = ER_OUT_OF_VIRTUAL_MEMORY;
+		  free_and_init (supp_recdes.data);
 		  goto error;
 		}
 	      else
@@ -1302,6 +1304,9 @@ error:
     {
       db_private_free_and_init (thread_p, log_info_entry);
     }
+
+  /* the entries made before the error; the caller packs none of them */
+  flashback_free_loginfo_queue (thread_p, context);
 
   if (error == ER_FLASHBACK_SCHEMA_CHANGED)
     {

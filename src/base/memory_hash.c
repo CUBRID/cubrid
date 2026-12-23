@@ -55,6 +55,7 @@
 #include "intl_support.h"
 #include "language_support.h"
 #include "memory_alloc.h"
+#include "memory_private_allocator.hpp"
 #include "message_catalog.h"
 #include "misc_string.h"
 #include "numeric_opfunc.h"
@@ -593,7 +594,8 @@ mht_hash_json (const DB_VALUE * val)
   db_make_null (&scalar);
   if (db_json_doc_is_uncomparable (doc))
     {
-      /* the body text mr_cmpval_json () compares: '{"a": 1}' = '{"a":1}' */
+      /* the body text mr_cmpval_json () compares: '{"a": 1}' = '{"a":1}'. Without it the hash would be another one. */
+      cubmem::no_refusal scope (SIZE_MAX);
       (void) db_make_string (&scalar, db_json_get_json_body_from_document (*doc));
       scalar.need_clear = true;
       hash = mht_valhash64 (&scalar);
@@ -882,6 +884,7 @@ mht_valhash64 (const DB_VALUE * val)
 	DB_SET *set = db_get_set (val);
 	DB_VALUE element;
 
+	cubmem::no_refusal scope (SIZE_MAX);
 	db_make_null (&element);
 	if (set_size (set) == 3 && set_get_element (set, 2, &element) == NO_ERROR)
 	  {
@@ -901,6 +904,8 @@ mht_valhash64 (const DB_VALUE * val)
 	int prev_index = 0;
 	char *prev_ptr = NULL;
 
+	/* a compressed column is at most 255 times larger than in the key */
+	cubmem::no_refusal scope ((size_t) midxkey->size * 256);
 	for (int i = 0; i < midxkey->ncolumns; i++)
 	  {
 	    db_make_null (&element);
@@ -1088,6 +1093,7 @@ mht_compare_jsons_are_identical (const void *key1, const void *key2)
   assert (db_value_type (val1) == DB_TYPE_JSON && db_value_type (val2) == DB_TYPE_JSON);
 
   /* the body text, which one document always prints the same: '{"a": 1}' and '{"a":1}' are one key */
+  cubmem::no_refusal scope (SIZE_MAX);
   char *body1 = db_json_get_json_body_from_document (*db_get_json_document (val1));
   char *body2 = db_json_get_json_body_from_document (*db_get_json_document (val2));
   const int identical = (body1 != NULL && body2 != NULL && strcmp (body1, body2) == 0);

@@ -413,6 +413,12 @@ namespace parallel_scan
 	  {
 	    if (qexec_setup_topn_proc (thread_p, curr_xasl, vd) != NO_ERROR)
 	      {
+		if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		  {
+		    m_err_messages_p->move_top_error_message_to_this();
+		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		    return;
+		  }
 		/* clear stale error so subsequent worker handling reports its own. */
 		er_clear ();
 		assert (curr_xasl->topn_items == nullptr);

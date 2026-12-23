@@ -480,6 +480,21 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 			{
 			  lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
 
+			  if (object_processed < 0 && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+			    {
+			      /* the request must stop, not go on with the next object */
+			      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+			      for (j = i + 1; j < mobjs->num_objs; j++)
+				{
+				  obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
+				  if (!is_decache_notice (obj))
+				    {
+				      lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
+				    }
+				}
+			      locator_free_copy_area (fetch_area);
+			      goto end;
+			    }
 			  if (object_processed < 0)
 			    {
 			      /* the object is not updated; clear the error, or the next objects fail on it */

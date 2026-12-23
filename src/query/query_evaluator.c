@@ -466,6 +466,10 @@ eval_value_rel_cmp (THREAD_ENTRY * thread_p, DB_VALUE * dbval1, DB_VALUE * dbval
     case R_SUPERSETEQ:
       /* do set comparison */
       result = tp_set_compare (dbval1, dbval2, 1, 0);
+      if (result == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  comparable = false;
+	}
       break;
 
     default:
@@ -1268,9 +1272,9 @@ eval_sub_multi_set_to_sort_list (THREAD_ENTRY * thread_p, DB_SET * set1, QFILE_L
 	  pr_clear_value (&elem_val);
 	  return V_FALSE;
 	}
+      pr_clear_value (&elem_val);
     }
 
-  pr_clear_value (&elem_val);
   return res;
 }
 
@@ -2235,7 +2239,13 @@ eval_pred (THREAD_ENTRY * thread_p, const PRED_EXPR * pr, val_descr * vd, OID * 
 		  if (xasl && XASL_IS_FLAGED (xasl, XASL_USES_SQ_CACHE)
 		      && !(SQ_CACHE_HT (xasl) && !SQ_CACHE_ENABLED (xasl)))
 		    {
-		      if (!sq_get (thread_p, SQ_CACHE_KEY_STRUCT (xasl), xasl, regu_var))
+		      bool is_found;
+		      if (sq_get (thread_p, SQ_CACHE_KEY_STRUCT (xasl), xasl, regu_var, &is_found) != NO_ERROR)
+			{
+			  result = V_ERROR;
+			  goto exit;
+			}
+		      if (!is_found)
 			{
 			  /* execute linked query */
 			  EXECUTE_REGU_VARIABLE_XASL (thread_p, regu_var, vd);

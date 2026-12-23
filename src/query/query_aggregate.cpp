@@ -50,6 +50,7 @@
 #include "perf_monitor.h"
 #include "thread_manager.hpp"
 
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1534,6 +1535,7 @@ qdata_agg_operand_prog_compile (cubthread::entry *thread_p, cubxasl::aggregate_l
     {
       n_aggs++;
     }
+  cubmem::no_refusal scope (sizeof (int) * n_aggs);	/* nothing to tell an error by */
   bases = (int *) db_private_alloc (thread_p, sizeof (int) * n_aggs);
   if (bases == NULL)
     {
@@ -1791,6 +1793,7 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 		  if (qdata_copy_to_accumulator (&agg_p->accumulator_domain, &stack_values[0], accumulator->value,
 						 false) != NO_ERROR)
 		    {
+		      qdata_clear_value_array (stack_values, n_values);
 		      return ER_FAILED;
 		    }
 		  agg_p->is_ended = true;
@@ -1807,6 +1810,7 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 		  if (qdata_copy_to_accumulator (&agg_p->accumulator_domain, &stack_values[0], accumulator->value,
 						 false) != NO_ERROR)
 		    {
+		      qdata_clear_value_array (stack_values, n_values);
 		      return ER_FAILED;
 		    }
 		  agg_p->is_ended = true;
@@ -1944,6 +1948,7 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 		{
 		  assert (er_errid () != NO_ERROR);
 
+		  qdata_clear_value_array (stack_values, n_values);
 		  return ER_FAILED;
 		}
 	    }
@@ -2329,7 +2334,7 @@ qdata_evaluate_aggregate_hierarchy (cubthread::entry *thread_p, cubxasl::aggrega
     }
   else
     {
-      pr_clone_value (&result, agg_p->accumulator.value);
+      error = pr_clone_value (&result, agg_p->accumulator.value);
     }
 
 cleanup:
@@ -2738,8 +2743,11 @@ qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 				{
 				  if (tmp_pr_type->setval (agg_p->accumulator.value, &dbval, true) != NO_ERROR)
 				    {
-				      assert (false);
-				      error = ER_FAILED;
+				      ASSERT_ERROR_AND_SET (error);
+				      (void) pr_clear_value (&dbval);
+				      qfile_close_scan (thread_p, &scan_id);
+				      qfile_close_list (thread_p, list_id_p);
+				      qfile_destroy_list (thread_p, list_id_p);
 				      goto exit;
 				    }
 				}
@@ -3932,6 +3940,13 @@ qdata_copy_agg_hkey (cubthread::entry *thread_p, aggregate_hash_key *key)
       for (i = 0; i < key->val_count; i++)
 	{
 	  new_key->values[i] = pr_copy_value (key->values[i]);
+	  if (new_key->values[i] == NULL)
+	    {
+	      new_key->val_count = i;
+	      new_key->free_values = true;
+	      qdata_free_agg_hkey (thread_p, new_key);
+	      return NULL;
+	    }
 	}
 
       new_key->free_values = true;
@@ -3943,12 +3958,12 @@ qdata_copy_agg_hkey (cubthread::entry *thread_p, aggregate_hash_key *key)
 
 /*
  * qdata_load_agg_hvalue_in_agg_list () - load hash value in aggregate list
- *   return: void
+ *   return: NO_ERROR, or with copy_vals the error of a value that could not be copied
  *   value(in): aggregate hash value
  *   agg_list(in): aggregate list
  *   copy_vals(in): true for deep copy of DB_VALUES, false for shallow copy
  */
-void
+int
 qdata_load_agg_hvalue_in_agg_list (aggregate_hash_value *value, cubxasl::aggregate_list_node *agg_list,
 				   bool copy_vals)
 {
@@ -3957,13 +3972,13 @@ qdata_load_agg_hvalue_in_agg_list (aggregate_hash_value *value, cubxasl::aggrega
   if (value == NULL)
     {
       assert (false);
-      return;
+      return ER_FAILED;
     }
 
   if (value->func_count != 0 && agg_list == NULL)
     {
       assert (false);
-      return;
+      return ER_FAILED;
     }
 
   while (agg_list != NULL)
@@ -3988,8 +4003,15 @@ qdata_load_agg_hvalue_in_agg_list (aggregate_hash_value *value, cubxasl::aggrega
 	      agg_list->accumulator.curr_cnt = value->accumulators[i].curr_cnt;
 
 	      /* copy */
-	      (void) pr_clone_value (value->accumulators[i].value, agg_list->accumulator.value);
-	      (void) pr_clone_value (value->accumulators[i].value2, agg_list->accumulator.value2);
+	      int error = pr_clone_value (value->accumulators[i].value, agg_list->accumulator.value);
+	      if (error == NO_ERROR)
+		{
+		  error = pr_clone_value (value->accumulators[i].value2, agg_list->accumulator.value2);
+		}
+	      if (error != NO_ERROR)
+		{
+		  return error;
+		}
 	    }
 	  else
 	    {
@@ -4027,6 +4049,8 @@ qdata_load_agg_hvalue_in_agg_list (aggregate_hash_value *value, cubxasl::aggrega
     }
 
   assert (i == value->func_count);
+
+  return NO_ERROR;
 }
 
 /*

@@ -5473,8 +5473,12 @@ catalog_get_cardinality (THREAD_ENTRY * thread_p, OID * class_oid, DISK_REPR * r
       disk_repr_p = catalog_get_representation (thread_p, class_oid, repr_id, &catalog_access_info);
       if (disk_repr_p == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Disk representation not found.");
-	  error = ER_UNEXPECTED;
+	  error = er_errid ();
+	  if (error != ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Disk representation not found.");
+	      error = ER_UNEXPECTED;
+	    }
 	  goto exit;
 	}
       catalog_end_access_with_dir_oid (thread_p, &catalog_access_info, NO_ERROR);

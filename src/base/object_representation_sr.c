@@ -30,6 +30,7 @@
 #include "config.h"
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "set_object.h"
@@ -1355,6 +1356,8 @@ or_get_domain_and_cache (char *ptr)
 {
   TP_DOMAIN *domain;
 
+  /* the representation would be cached without the domain */
+  cubmem::no_refusal scope (SIZE_MAX);
   domain = or_get_domain_internal (ptr);
   if (domain != NULL)
     {
@@ -2639,7 +2642,11 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	  db_make_null (&def_expr_op);
 	  db_make_null (&def_expr_format);
 
-	  or_get_value (&buf, &properties_val, tp_domain_resolve_default (DB_TYPE_SEQUENCE), properties_val_len, true);
+	  if (or_get_value (&buf, &properties_val, tp_domain_resolve_default (DB_TYPE_SEQUENCE), properties_val_len,
+			    true) != NO_ERROR)
+	    {
+	      goto error_cleanup;
+	    }
 	  att_props = db_get_set (&properties_val);
 
 	  if (att_props != NULL && classobj_get_prop (att_props, "default_expr", &def_expr) > 0)
@@ -2899,6 +2906,8 @@ or_get_current_representation (RECDES * record, int do_indexes)
       if (!OR_VAR_IS_NULL (record->data, ORC_PROPERTIES_INDEX))
 	{
 	  propptr = record->data + OR_VAR_OFFSET (record->data, ORC_PROPERTIES_INDEX);
+	  /* an index must not lose its filter or be left out: every session would use this representation */
+	  cubmem::no_refusal scope (SIZE_MAX);
 	  (void) or_unpack_setref (propptr, &props);
 	  or_install_btids (rep, props);
 	  db_set_free (props);
@@ -2916,29 +2925,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 
 error_cleanup:
 
-  if (rep->attributes)
-    {
-      for (i = 0; i < rep->n_attributes; i++)
-	{
-	  if (rep->attributes[i].name != NULL)
-	    {
-	      free_and_init (rep->attributes[i].name);
-	    }
-	}
-      free_and_init (rep->attributes);
-    }
-
-  if (rep->shared_attrs)
-    {
-      free_and_init (rep->shared_attrs);
-    }
-
-  if (rep->class_attrs)
-    {
-      free_and_init (rep->class_attrs);
-    }
-
-  free_and_init (rep);
+  or_free_classrep (rep);
 
   return NULL;
 }
@@ -3135,6 +3122,8 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
       if (!OR_VAR_IS_NULL (record->data, ORC_PROPERTIES_INDEX))
 	{
 	  propptr = record->data + OR_VAR_OFFSET (record->data, ORC_PROPERTIES_INDEX);
+	  /* an index must not lose its filter or be left out: every session would use this representation */
+	  cubmem::no_refusal scope (SIZE_MAX);
 	  (void) or_unpack_setref (propptr, &props);
 	  or_install_btids (rep, props);
 	  db_set_free (props);
@@ -3333,6 +3322,8 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
 	  if (!OR_VAR_IS_NULL (record->data, ORC_PROPERTIES_INDEX))
 	    {
 	      propptr = record->data + OR_VAR_OFFSET (record->data, ORC_PROPERTIES_INDEX);
+	      /* an index must not lose its filter or be left out: every session would use this representation */
+	      cubmem::no_refusal scope (SIZE_MAX);
 	      (void) or_unpack_setref (propptr, &props);
 	      or_install_btids (rep, props);
 	      db_set_free (props);

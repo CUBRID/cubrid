@@ -33,6 +33,7 @@
 #include "json_builder.h"
 
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "expr_batch.h"
 #include "heap_file.h"
 #include "ftab_set.hpp"
@@ -613,11 +614,19 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
        * steps: 1. clone first_midxkey_val to a temp variable so we have a DB_VALUE independent of last_key 2. clear
        * last_key (no longer holds important data) 3. clone temp variable to last_key (for later use) 4. clear tmp (we
        * no longer need it) */
-      pr_clone_value (&first_midxkey_val, &tmp);
+      ret = pr_clone_value (&first_midxkey_val, &tmp);
       pr_clear_value (last_key);
-      pr_clone_value (&tmp, last_key);
+      if (ret == NO_ERROR)
+	{
+	  ret = pr_clone_value (&tmp, last_key);
+	}
       pr_clear_value (&tmp);
       pr_clear_value (&first_midxkey_val);
+      if (ret != NO_ERROR)
+	{
+	  scan_restore_range_details (&scan_range_det, isidp);
+	  return S_ERROR;
+	}
     }
 
   /* use last_key in scan_range */
@@ -643,7 +652,11 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
 	      regu->type = TYPE_DBVAL;
 
 	      pr_clear_value (&regu->value.dbval);
-	      pr_clone_value (last_key, &regu->value.dbval);
+	      if (pr_clone_value (last_key, &regu->value.dbval) != NO_ERROR)
+		{
+		  scan_restore_range_details (&scan_range_det, isidp);
+		  return S_ERROR;
+		}
 	    }
 	}
 
@@ -659,7 +672,11 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
 	      regu->type = TYPE_DBVAL;
 
 	      pr_clear_value (&regu->value.dbval);
-	      pr_clone_value (last_key, &regu->value.dbval);
+	      if (pr_clone_value (last_key, &regu->value.dbval) != NO_ERROR)
+		{
+		  scan_restore_range_details (&scan_range_det, isidp);
+		  return S_ERROR;
+		}
 	    }
 	}
     }
@@ -1196,7 +1213,13 @@ scan_key_compare_column (DB_VALUE * val1, const DOMAIN_KEY_BOUND * bound1, DB_VA
       /* two search key bounds' values: the comparisons XASL generation decided for their columns' classes */
       assert (bound1 != NULL && bound2 != NULL && ranges != NULL);
       const DOMAIN_KEY_RANGES_PAIR pair = { ranges, {bound1->classes, bound2->classes} };
-      if (DB_VALUE_DOMAIN_TYPE (val1) == DB_TYPE_MIDXKEY)
+      const bool is_midxkey = (DB_VALUE_DOMAIN_TYPE (val1) == DB_TYPE_MIDXKEY);
+      /* the sorts of the keys take the answer for an order. A compressed column is at most 255 times larger than in
+       * the key; a single column takes memory only when it is converted. */
+      cubmem::no_refusal scope (is_midxkey
+				? ((size_t) db_get_midxkey (val1)->size + db_get_midxkey (val2)->size) * 256
+				: (DB_VALUE_DOMAIN_TYPE (val1) != DB_VALUE_DOMAIN_TYPE (val2)) ? SIZE_MAX : 0);
+      if (is_midxkey)
 	{
 	  rc =
 	    pr_midxkey_compare_resolved (db_get_midxkey (val1), db_get_midxkey (val2), 1, 1, num_index_term, NULL,
@@ -4009,14 +4032,21 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 	}
       /* alloc temp key */
       llsidp->hlsid.temp_key = qdata_alloc_hscan_key (thread_p, val_cnt, false);
+      if (llsidp->hlsid.temp_key == NULL)
+	{
+	  return S_ERROR;
+	}
       if (scan_start_scan (thread_p, scan_id) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
       if (scan_build_hash_list_scan (thread_p, scan_id) == S_ERROR)
 	{
+	  /* the scan holds a page of the list; a worker does not end a scan that did not open */
+	  scan_end_scan (thread_p, scan_id);
 	  return S_ERROR;
 	}
+      workmem_area_finish_growth (&llsidp->hlsid.wm_area);
 
 #if HASH_LIST_SCAN_DUMP_HASH_TABLE
       if (llsidp->hlsid.hash_list_scan_type != HASH_METH_HASH_FILE)
@@ -9772,6 +9802,7 @@ scan_next_method_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   /* clear */
   for (src_valp = vl.valp; src_valp; src_valp = src_valp->next)
     {
+      pr_clear_value (src_valp->val);
       db_private_free_and_init (thread_p, src_valp->val);
     }
 
@@ -12590,7 +12621,15 @@ check_hash_list_scan (THREAD_ENTRY * thread_p, LLIST_SCAN_ID * llsidp, int *val_
 
   {
     workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
-    size_t grant_bytes = workmem_area_acquire (&llsidp->hlsid.wm_area, true, 0, (size_t) mem_limit, acc);
+    const QFILE_LIST_ID *list_id = llsidp->list_id;
+    UINT64 want_bytes = mem_limit;
+    if (list_id != NULL && list_id->tuple_cnt > 0 && list_id->tuple_cnt <= INT_MAX)
+      {
+	/* the size of the table is known: no more than the largest of the methods takes */
+	want_bytes = MIN (want_bytes, (UINT64) mht_hls_slot_count ((int) list_id->tuple_cnt) * sizeof (MHT_HLS_SLOT)
+			  + qdata_hash_scan_heap_bytes (list_id, HASH_METH_IN_MEM));
+      }
+    size_t grant_bytes = workmem_area_acquire (&llsidp->hlsid.wm_area, true, true, 0, (size_t) want_bytes, acc);
     /* With grant_bytes == 0, qdata_hash_scan_method selects HASH_METH_HASH_FILE (no work memory needed). */
     method = qdata_hash_scan_method (llsidp->list_id, (UINT64) grant_bytes);
     if (method == HASH_METH_NOT_USE || method == HASH_METH_HASH_FILE)

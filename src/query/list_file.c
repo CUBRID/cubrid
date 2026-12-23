@@ -38,6 +38,7 @@
 #include "db_value_printer.hpp"
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "file_manager.h"
 #include "log_append.hpp"
 #include "object_primitive.h"
@@ -430,8 +431,11 @@ qfile_list_cache_cleanup (THREAD_ENTRY * thread_p)
       cleanup_pages = 1;
     }
 
+  /* the cache's own work, not memory of the statement */
+  HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
   bh =
     bh_create (thread_p, cleanup_count, sizeof (QFILE_CACHE_CLEANUP_CANDIDATE), qfile_compare_cleanup_candidates, NULL);
+  (void) db_change_private_heap (thread_p, save_heapid);
 
   if (bh == NULL)
     {
@@ -491,7 +495,9 @@ qfile_list_cache_cleanup (THREAD_ENTRY * thread_p)
 	}
     }
 
+  save_heapid = db_change_private_heap (thread_p, 0);
   bh_destroy (thread_p, bh);
+  (void) db_change_private_heap (thread_p, save_heapid);
 
   return NO_ERROR;
 }
@@ -2347,6 +2353,10 @@ qfile_advance_group (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * next_scan_p, 
 	  error_code = qfile_compare_tuple_helper (last_tuple_p, next_tuple_p, types, &cmp);
 	}
       while (error_code == NO_ERROR && cmp == 0);
+      if (error_code != NO_ERROR)
+	{
+	  status = S_ERROR;
+	}
       break;
 
     case S_AFTER:
@@ -3220,6 +3230,7 @@ qfile_reallocate_tuple (QFILE_TUPLE_RECORD * tuple_record_p, int tuple_size)
       if (tuple == NULL)
 	{
 	  db_private_free_and_init (NULL, tuple_record_p->tpl);
+	  tuple_record_p->size = 0;
 	}
     }
 
@@ -3741,6 +3752,8 @@ qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned ch
 	    }
 	}
 
+      /* the sort makes the key a second time and counts on the same length */
+      cubmem::no_refusal scope (decompressed_length + 1);
       string = (char *) db_private_alloc (NULL, decompressed_length + 1);
       if (string == NULL)
 	{
@@ -8843,7 +8856,8 @@ qfile_compare_with_interpolation_domain (const QFILE_COL_LAYOUT * c, const char 
 					 subkey->cmp_conv);
   if (status != DOMAIN_COMPATIBLE)
     {
-      error = ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
+      error = (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY) ? ER_OUT_OF_VIRTUAL_MEMORY
+	: ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
       goto end;
     }
 
@@ -8851,7 +8865,8 @@ qfile_compare_with_interpolation_domain (const QFILE_COL_LAYOUT * c, const char 
 					 subkey->cmp_conv);
   if (status != DOMAIN_COMPATIBLE)
     {
-      error = ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
+      error = (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY) ? ER_OUT_OF_VIRTUAL_MEMORY
+	: ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
       goto end;
     }
 

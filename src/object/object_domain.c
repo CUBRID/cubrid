@@ -71,6 +71,7 @@
 
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -6225,6 +6226,10 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 	  original_type = DB_VALUE_TYPE (&src_replacement);
 	  src = &src_replacement;
 	}
+      else if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  return DOMAIN_ERROR;
+	}
     }
   else if (original_type == DB_TYPE_MIDXKEY
 	   && (desired_type == DB_TYPE_CHAR || desired_type == DB_TYPE_VARCHAR || desired_type == DB_TYPE_CLOB))
@@ -6233,7 +6238,10 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 
       sb.clear ();
       db_sprint_value (src, sb);
-      db_make_string_copy (&src_replacement, sb.get_buffer ());
+      if (db_make_string_copy (&src_replacement, sb.get_buffer ()) != NO_ERROR)
+	{
+	  return DOMAIN_ERROR;
+	}
       sb.clear ();
 
       if (src == dest)
@@ -6257,7 +6265,10 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 	{
 	  if (src != dest)
 	    {
-	      pr_clone_value ((DB_VALUE *) src, dest);
+	      if (pr_clone_value ((DB_VALUE *) src, dest) != NO_ERROR)
+		{
+		  status = DOMAIN_ERROR;
+		}
 	      pr_clear_value (&src_replacement);
 	    }
 	  return status;
@@ -6394,7 +6405,7 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 		  tp_domain_add (&(p_tmp_desired_domain->setdomain), new_elem_dom);
 		}
 
-	      desired_domain = p_tmp_desired_domain;
+	      desired_domain = tp_domain_cache (p_tmp_desired_domain);
 	    }
 	  else
 	    {
@@ -6402,11 +6413,14 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 	      /* source value does not have collation, we leave it as it is */
 	      if (src != dest)
 		{
-		  pr_clone_value ((DB_VALUE *) src, dest);
+		  if (pr_clone_value ((DB_VALUE *) src, dest) != NO_ERROR)
+		    {
+		      status = DOMAIN_ERROR;
+		    }
 		}
 
 	      pr_clear_value (&src_replacement);
-	      return DOMAIN_COMPATIBLE;
+	      return status;
 	    }
 	  desired_type = TP_DOMAIN_TYPE (desired_domain);
 	}
@@ -6909,7 +6923,7 @@ tp_set_compare (const DB_VALUE * value1, const DB_VALUE * value2, int do_coercio
 		       * to reporting it.
 		       */
 		      pr_clear_value (&temp);
-		      return DB_NE;
+		      return (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY) ? DB_UNK : DB_NE;
 		    }
 		  else
 		    {
@@ -6929,7 +6943,7 @@ tp_set_compare (const DB_VALUE * value1, const DB_VALUE * value2, int do_coercio
 		       * to reporting it.
 		       */
 		      pr_clear_value (&temp);
-		      return DB_NE;
+		      return (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY) ? DB_UNK : DB_NE;
 		    }
 		  else
 		    {
@@ -7019,6 +7033,10 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
   DB_VALUE_COMPARE_RESULT result = DB_UNK;
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
   TP_COMPARE_COERCION coercion_kind;
+  /* a caller that does not ask whether the values compare takes the answer for an order; only values of two types are
+   * converted */
+  cubmem::no_refusal scope ((can_compare == NULL && value1 != NULL && value2 != NULL
+			     && DB_VALUE_DOMAIN_TYPE (value1) != DB_VALUE_DOMAIN_TYPE (value2)) ? SIZE_MAX : 0);
 
   coercion = 0;
   char_conv = 0;
@@ -7219,6 +7237,11 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 		       * to reporting it.
 		       */
 
+		      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+			{
+			  goto out_of_memory;
+			}
+
 		      // WARNING: forget any error for coercion.
 		      er_clear ();
 		    }
@@ -7264,6 +7287,11 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 		       * but Not Equal is as close as we can come
 		       * to reporting it.
 		       */
+
+		      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+			{
+			  goto out_of_memory;
+			}
 
 		      // WARNING: forget any error for coercion.
 		      er_clear ();
@@ -7355,6 +7383,10 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 		      if (error_status != NO_ERROR)
 			{
 			  pr_clear_value (&tmp_char_conv);
+			  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+			    {
+			      goto out_of_memory;
+			    }
 			  if (coercion)
 			    {
 			      pr_clear_value (&temp1);
@@ -7377,6 +7409,10 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 		      if (error_status != NO_ERROR)
 			{
 			  pr_clear_value (&tmp_char_conv);
+			  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+			    {
+			      goto out_of_memory;
+			    }
 			  if (coercion)
 			    {
 			      pr_clear_value (&temp1);
@@ -7438,6 +7474,19 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
     }
 
   return result;
+
+out_of_memory:
+  /* the values were not compared: there is no order to give */
+  if (coercion)
+    {
+      pr_clear_value (&temp1);
+      pr_clear_value (&temp2);
+    }
+  if (can_compare != NULL)
+    {
+      *can_compare = false;
+    }
+  return DB_UNK;
 }
 
 /*
@@ -7992,7 +8041,8 @@ tp_value_auto_cast_with_precision_check_converter (const DB_VALUE * src, DB_VALU
     {
       /* tp_value_auto_cast with the converter */
       dom_status = tp_value_cast_with_converter (src, dest, desired_domain, false, src_type, converter);
-      if (dom_status != DOMAIN_COMPATIBLE && prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (dom_status != DOMAIN_COMPATIBLE && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY
+	  && prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
 	{
 	  dom_status = DOMAIN_COMPATIBLE;
 	  pr_clear_value (dest);
@@ -8038,7 +8088,7 @@ tp_value_auto_cast_with_converter (const DB_VALUE * src, DB_VALUE * dest, const 
   status = tp_value_cast_with_converter (src, dest, desired_domain, false, src_type, converter);
   if (status != DOMAIN_COMPATIBLE)
     {
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS) == true)
+      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY && prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS) == true)
 	{
 	  status = DOMAIN_COMPATIBLE;
 	  pr_clear_value (dest);
@@ -8203,6 +8253,12 @@ tp_domain_status_er_set (TP_DOMAIN_STATUS status, const char *file_name, const i
 
   assert (src != NULL);
   assert (domain != NULL);
+
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      /* the value could be converted; some converters answer DOMAIN_INCOMPATIBLE for a copy they did not get */
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   /* prefer to change error code; hide internal errors from users view */
   if (status == DOMAIN_ERROR)

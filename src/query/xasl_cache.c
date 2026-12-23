@@ -353,7 +353,7 @@ static bool xcache_remove_query (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xca
 static void xcache_invalidate_entries (THREAD_ENTRY * thread_p,
 				       bool (*invalidate_check) (XASL_CACHE_ENTRY *, const void *), const void *arg);
 static INT32 xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry);
-static INT32 xcache_entry_get_clonesize (XASL_CACHE_ENTRY * xcache_entry);
+static INT64 xcache_entry_get_clonesize (XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_entry_add_mem_size (XASL_CACHE_ENTRY * xcache_entry, INT32 size);
 static void xcache_free_deleted_stream (XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_entry_sub_mem_size (XASL_CACHE_ENTRY * xcache_entry);
@@ -1471,7 +1471,8 @@ xcache_get_clone_size (XASL_CACHE_ENTRY * xcache_entry, const XASL_CLONE * xclon
 #if defined (SERVER_MODE)
   return (INT32) rtmem_arena_get_held_bytes (xclone->xasl_buf->clone_arena);
 #else /* !SERVER_MODE */
-  return sizeof (xasl_unpack_info) + sizeof (XASL_NODE) + UNPACK_SCALE * xcache_entry->stream.buffer_size;
+  return (INT32) MIN (sizeof (xasl_unpack_info) + sizeof (XASL_NODE)
+		      + (size_t) UNPACK_SCALE * xcache_entry->stream.buffer_size, INT_MAX);
 #endif /* !SERVER_MODE */
 }
 
@@ -2548,10 +2549,11 @@ xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry)
  * return	     : Size of the XASL cache entry.
  * xcache_entry (in) : XASL cache entry.
  */
-static INT32
+static INT64
 xcache_entry_get_clonesize (XASL_CACHE_ENTRY * xcache_entry)
 {
-  INT32 clone_size = sizeof (xasl_unpack_info) + sizeof (XASL_NODE) + UNPACK_SCALE * xcache_entry->stream.buffer_size;
+  INT64 clone_size = sizeof (xasl_unpack_info) + sizeof (XASL_NODE)
+    + (INT64) UNPACK_SCALE * xcache_entry->stream.buffer_size;
   if (xcache_entry->last_clone_size > 0)
     {
       clone_size = xcache_entry->last_clone_size;	/* the clones of an entry are alike */
@@ -3233,7 +3235,7 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
        * 2. Remove collected candidates from hash. Entries must be unfix and no flags must be set.
        */
 
-      int memory_deleted = 0;
+      INT64 memory_deleted = 0;
       /* TODO :: erase soft capacity */
       int cleanup_count = 0;
       cleanup_memory =
@@ -3274,9 +3276,11 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       else
 	{
 	  /* We need a larger binary heap. */
+	  HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
 	  bh =
 	    bh_create (thread_p, cleanup_count, sizeof (XCACHE_CLEANUP_CANDIDATE), xcache_compare_cleanup_candidates,
 		       NULL);
+	  (void) db_change_private_heap (thread_p, save_heapid);
 	  if (bh == NULL)
 	    {
 	      /* Not really expected */
@@ -3396,7 +3400,9 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       if (bh != xcache_Cleanup_bh)
 	{
 	  /* Destroy bh */
+	  HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
 	  bh_destroy (thread_p, bh);
+	  (void) db_change_private_heap (thread_p, save_heapid);
 	}
       else
 	{

@@ -1796,7 +1796,10 @@ expr_k_try_operand (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
 
   if (rc != NO_ERROR)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, step->aux, 0);
+      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, step->aux, 0);
+	}
       return ER_FAILED;
     }
   ctx->jump = step->jump_to;

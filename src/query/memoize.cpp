@@ -592,7 +592,7 @@ namespace memoize
     if (m_max_storage_size > 0)
       {
 	workmem_query_account_t *acc = (thread_p != nullptr) ? rtmem_heap_get_account (thread_p->private_heap_id) : nullptr;
-	m_max_storage_size = workmem_area_acquire (&m_wm_area, m_qctx != nullptr, 0, m_max_storage_size, acc);
+	m_max_storage_size = workmem_area_acquire (&m_wm_area, m_qctx != nullptr, false, 0, m_max_storage_size, acc);
 	if (m_max_storage_size == 0)
 	  {
 	    disabled = true;
@@ -934,7 +934,7 @@ namespace memoize
 
     if (m_wm_area.registered)
       {
-	m_max_storage_size = workmem_area_check_grant (&m_wm_area);
+	m_max_storage_size = workmem_area_check_grant (&m_wm_area, size);
 	(void) workmem_area_set_used (&m_wm_area, size);
       }
 
@@ -971,6 +971,7 @@ namespace memoize
       }
 
     insert_stopped = true;
+    workmem_area_finish_growth (&m_wm_area);
   }
 
   void storage::clear_values (DB_VALUE *values, int cnt)
@@ -1028,7 +1029,10 @@ namespace memoize
     for (QPROC_DB_VALUE_LIST it = m_val_list->valp; it!=nullptr; it=it->next, i++)
       {
 	pr_clear_value (it->val);
-	pr_clone_value (&r->values ()[i], it->val);
+	if (pr_clone_value (&r->values ()[i], it->val) != NO_ERROR)
+	  {
+	    return result_code::ERROR;
+	  }
       }
     return result_code::SUCCESS;
   }

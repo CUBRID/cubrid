@@ -36,6 +36,7 @@
 #include "dbtype.h"
 #include "domain_rules.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "fetch.h"
 #include "set_object.h"
 #include "query_aggregate.hpp"
@@ -243,8 +244,17 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
       return ER_QPROC_INVALID_XASLNODE;
     }
 
+  /* a tree that is half built cannot be cleared: the constants in it would be lost. They are not refused either. */
+  cubmem::no_refusal scope (SIZE_MAX);
+
   stx_set_xasl_errcode (thread_p, NO_ERROR);
-  stx_init_xasl_unpack_info (thread_p, xasl_stream, xasl_stream_size);
+  if (stx_init_xasl_unpack_info (thread_p, xasl_stream, xasl_stream_size) != NO_ERROR)
+    {
+#if defined (SERVER_MODE)
+      set_xasl_unpack_info_ptr (thread_p, unpack_info_p_orig);
+#endif /* SERVER_MODE */
+      return stx_get_xasl_errcode (thread_p);
+    }
   unpack_info_p = get_xasl_unpack_info_ptr (thread_p);
   unpack_info_p->use_xasl_clone = use_xasl_clone;
   unpack_info_p->track_allocated_bufers = 1;
@@ -353,7 +363,13 @@ stx_map_stream_to_filter_pred (THREAD_ENTRY * thread_p, pred_expr_with_context *
     }
 
   stx_set_xasl_errcode (thread_p, NO_ERROR);
-  stx_init_xasl_unpack_info (thread_p, pred_stream, pred_stream_size);
+  if (stx_init_xasl_unpack_info (thread_p, pred_stream, pred_stream_size) != NO_ERROR)
+    {
+#if defined (SERVER_MODE)
+      set_xasl_unpack_info_ptr (thread_p, unpack_info_p_orig);
+#endif /* SERVER_MODE */
+      return stx_get_xasl_errcode (thread_p);
+    }
   unpack_info_p = get_xasl_unpack_info_ptr (thread_p);
   unpack_info_p->use_xasl_clone = true;
   unpack_info_p->track_allocated_bufers = 1;
@@ -420,7 +436,13 @@ stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *x
     }
 
   stx_set_xasl_errcode (thread_p, NO_ERROR);
-  stx_init_xasl_unpack_info (thread_p, xasl_stream, xasl_stream_size);
+  if (stx_init_xasl_unpack_info (thread_p, xasl_stream, xasl_stream_size) != NO_ERROR)
+    {
+#if defined (SERVER_MODE)
+      set_xasl_unpack_info_ptr (thread_p, unpack_info_p_orig);
+#endif /* SERVER_MODE */
+      return stx_get_xasl_errcode (thread_p);
+    }
   unpack_info_p = get_xasl_unpack_info_ptr (thread_p);
   unpack_info_p->use_xasl_clone = false;
   unpack_info_p->track_allocated_bufers = 1;
@@ -2981,7 +3003,10 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->iscan_oid_order = (bool) tmp;
 
   xasl->query_alias = stx_restore_string (thread_p, ptr);
-  assert (xasl->query_alias != NULL);
+  if (xasl->query_alias == NULL)
+    {
+      return NULL;
+    }
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
@@ -3229,6 +3254,11 @@ stx_build_sq_cache (THREAD_ENTRY * thread_p, char *ptr, SQ_CACHE ** sq_cache_p)
       memset (new_sq_cache, 0, sizeof (SQ_CACHE));
 
       new_sq_cache->sq_key_struct = (SQ_KEY *) stx_alloc_struct (thread_p, sizeof (SQ_KEY));
+      if (new_sq_cache->sq_key_struct == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
       new_sq_cache->sq_key_struct->dbv_array =
 	stx_restore_db_value_array_extra (thread_p, &xasl_unpack_info->packed_xasl[offset], n_elements, n_elements);
       if (new_sq_cache->sq_key_struct->dbv_array == NULL)
@@ -3554,6 +3584,10 @@ stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NOD
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_hash_eligible);
   stx_build_list_proc->agg_hash_context =
     (AGGREGATE_HASH_CONTEXT *) stx_alloc_struct (thread_p, sizeof (*stx_build_list_proc->agg_hash_context));
+  if (stx_build_list_proc->agg_hash_context == NULL)
+    {
+      goto error;
+    }
   std::memset (stx_build_list_proc->agg_hash_context, 0, sizeof (*stx_build_list_proc->agg_hash_context));
 
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_first_tuple);

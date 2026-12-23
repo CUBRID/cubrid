@@ -36,6 +36,7 @@
 #include "db_value_printer.hpp"
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "set_object.h"
@@ -613,6 +614,10 @@ col_sort (COL * col)
 
   /* now each block is a sorted run. We can sort the rest be successively merging runs until we have one run left */
   error = col_successive_merge (col, top);
+  if (error != NO_ERROR)
+    {
+      col->sorted = 0;
+    }
 
   if (debug_level > 1)
     {
@@ -989,8 +994,13 @@ col_bsearch (COL * col, long lower, long upper, long *found, DB_VALUE * val, int
   while (lowblock < highblock)
     {
       midblock = (lowblock + highblock) / 2;
-      if (col_element_compare (val, &col->array[midblock][0], do_coerce, 1) < 0)
+      compare = col_element_compare (val, &col->array[midblock][0], do_coerce, 1);
+      if (compare < 0)
 	{
+	  if (compare == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      return ER_GENERIC_ERROR;
+	    }
 	  /* value is left of/lower than the middle block */
 	  highblock = midblock - 1;
 	}
@@ -2114,6 +2124,8 @@ set_tform_disk_set (DB_COLLECTION * ref, COL ** setptr)
 
   if (ref->disk_set)
     {
+      /* compares and hashes come here and cannot report a failure; compression makes a string at most 255 times smaller */
+      cubmem::no_refusal scope ((size_t) ref->disk_size * 256);
       or_init (&buf, ref->disk_set, 0);
       ref->set = or_get_set (&buf, ref->disk_domain);
       if (ref->set == NULL)
@@ -4153,7 +4165,10 @@ set_iterate (DB_COLLECTION * set)
   error = set_get_setobj (set, &it->set, 1);
   if (error != NO_ERROR || it->set == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
       free_iterator (it);
       return NULL;
     }
@@ -4754,7 +4769,11 @@ assign_set_value (COL * set, DB_VALUE * src, DB_VALUE * dest, bool implicit_coer
 	  status = tp_value_cast (&temp, dest, domain->setdomain, implicit_coercion);
 	  if (status != DOMAIN_COMPATIBLE)
 	    {
-	      /* handle all non-compatible states as a domain failure */
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      /* handle all other non-compatible states as a domain failure */
 	      error = ER_SET_DOMAIN_CONFLICT;
 	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
 	    }
@@ -5044,6 +5063,8 @@ setobj_ismember (COL * col, DB_VALUE * proposed_value, int check_null)
       if (status != DOMAIN_COMPATIBLE)
 	{
 	  value = &coerced_value;
+	  /* false says that it is no member */
+	  cubmem::no_refusal scope (SIZE_MAX);
 	  status = tp_value_coerce (proposed_value, value, domain->setdomain);
 	  if (status != DOMAIN_COMPATIBLE)
 	    {
@@ -5327,6 +5348,10 @@ setobj_difference (COL * set1, COL * set2, COL * result)
 	    case DB_UNK:	/* a NULL encountered (also unexpected results) */
 	    default:		/* NULL's are not equal to nulls. so {NULL} - {NULL} is = {NULL} ie, the first value
 				 * result SHOULD be added to the result. */
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
 	      /* At least one of these must be a collection with an embedded NULL, we need to increment to the next
 	       * pair of values, but must check again to see which index to increase for total ordering. */
 	      rc = col_element_compare (val1, val2, 1, 1);
@@ -5423,13 +5448,21 @@ setobj_union (COL * set1, COL * set2, COL * result)
 	      switch (rc)
 		{
 		case DB_UNK:	/* a NULL encountered (also unexpected results) */
+		  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      return ER_OUT_OF_VIRTUAL_MEMORY;
+		    }
+		  /* FALLTHRU */
 		default:	/* NULL's are not equal to nulls. so {NULL} + {NULL} is = {NULL, NULL} even with sets.
 				 * ie. both should be added to the result. */
 		case DB_EQ:	/* element appears in both sets */
 		  index1++;	/* both should be in result */
 		  index2++;
 		  error = setobj_add_element (result, val1);
-		  error = setobj_add_element (result, val2);
+		  if (!(error < NO_ERROR))
+		    {
+		      error = setobj_add_element (result, val2);
+		    }
 		  break;
 		case DB_GT:	/* element of second set not in first */
 		  index2++;	/* should be in result */
@@ -5520,6 +5553,10 @@ setobj_intersection (COL * set1, COL * set2, COL * result)
 	    case DB_UNK:	/* a NULL encountered (also unexpected results) */
 	    default:		/* NULL's are not equal to nulls. so {NULL} * {NULL} is = {} ie, the value should NOT
 				 * be added to the result. */
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
 	      /* At least one of these must be a collection with an embedded NULL, we need to increment to the next
 	       * pair of values, but must check again to see which side to increase for total ordering. */
 	      rc = col_element_compare (val1, val2, 1, 1);
@@ -5844,7 +5881,11 @@ setobj_put_element (COL * col, int index, DB_VALUE * value)
     }
 
   /* temp contains the new value, just blast it in */
-  col_put (col, index, &temp);
+  error = col_put (col, index, &temp);
+  if (error != NO_ERROR)
+    {
+      pr_clear_value (&temp);
+    }
 
   return (error);
 }
@@ -5883,7 +5924,11 @@ setobj_insert_element (COL * col, int index, DB_VALUE * value)
   if (error == NO_ERROR)
     {
       /* assign_set_value has done the necessary cloning */
-      col_insert (col, index, &temp);
+      error = col_insert (col, index, &temp);
+      if (error != NO_ERROR)
+	{
+	  pr_clear_value (&temp);
+	}
     }
 
   return (error);
@@ -6053,6 +6098,10 @@ setobj_coerce (COL * col, TP_DOMAIN * domain, bool implicit_coercion)
 	{
 	  /* assign_set_value has done the necessary cloning */
 	  error = col_put (new_, new_->size, &temp);
+	  if (error != NO_ERROR)
+	    {
+	      pr_clear_value (&temp);
+	    }
 	}
       if (error != NO_ERROR)
 	{
@@ -6071,7 +6120,11 @@ setobj_coerce (COL * col, TP_DOMAIN * domain, bool implicit_coercion)
       && (!col->sorted || (col->coltype != DB_TYPE_SET && col->coltype != DB_TYPE_MULTISET)))
     {
       new_->sorted = 0;
-      setobj_sort (new_);
+      if (setobj_sort (new_) != NO_ERROR)
+	{
+	  setobj_free (new_);
+	  return NULL;
+	}
     }
 
   if (new_->coltype == DB_TYPE_SET)

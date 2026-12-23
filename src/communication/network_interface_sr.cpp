@@ -8306,6 +8306,9 @@ slocator_assign_oid_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   if (oidset == NULL)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* the client waits for a reply after the error */
+      or_pack_int (request, ER_FAILED);
+      css_send_data_to_client (thread_p->conn_entry, rid, request, reqlen);
       return;
     }
 
@@ -10278,8 +10281,7 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   ptr = or_unpack_oid_array (ptr, n_classes, &class_oids);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_unpack_int (ptr, &space_to_process);
@@ -10327,36 +10329,31 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   ptr = or_unpack_int_array (ptr, n_classes, &total_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &failed_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &modified_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &big_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &ids_repr);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   success =
@@ -10373,14 +10370,7 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   reply = (char *) db_private_alloc (thread_p, reply_size);
   if (reply == NULL)
     {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      db_private_free_and_init (thread_p, class_oids);
-      db_private_free_and_init (thread_p, ids_repr);
-      db_private_free_and_init (thread_p, failed_objects);
-      db_private_free_and_init (thread_p, modified_objects);
-      db_private_free_and_init (thread_p, big_objects);
-      db_private_free_and_init (thread_p, total_objects);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_pack_int (reply, success);
@@ -10425,6 +10415,20 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   db_private_free_and_init (thread_p, total_objects);
 
   db_private_free_and_init (thread_p, reply);
+  return;
+
+out_of_memory:
+  /* the client waits for a reply after the error; it is shorter than the request */
+  (void) return_error_to_client (thread_p, rid);
+  or_pack_int (request, ER_OUT_OF_VIRTUAL_MEMORY);
+  css_send_data_to_client (thread_p->conn_entry, rid, request,
+			   OR_OID_SIZE * 2 + OR_INT_SIZE * (5 * n_classes + 1));
+  db_private_free_and_init (thread_p, class_oids);
+  db_private_free_and_init (thread_p, ids_repr);
+  db_private_free_and_init (thread_p, failed_objects);
+  db_private_free_and_init (thread_p, modified_objects);
+  db_private_free_and_init (thread_p, big_objects);
+  db_private_free_and_init (thread_p, total_objects);
 }
 
 /*
@@ -12954,7 +12958,7 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 
       if (error_code !=
 	  ER_SM_INVALID_METHOD_ENV	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
-	  && !is_interrupted)
+	  && error_code != ER_OUT_OF_VIRTUAL_MEMORY && !is_interrupted)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	}

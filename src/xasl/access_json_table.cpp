@@ -67,7 +67,7 @@ namespace cubxasl
 	  er_clear ();
 	  if (pr_clone_value (m_on_error.m_default_value, &value_out) != NO_ERROR)
 	    {
-	      assert (false);
+	      return er_errid ();
 	    }
 	  return NO_ERROR;
 
@@ -96,7 +96,7 @@ namespace cubxasl
 	  assert (m_on_empty.m_default_value != NULL);
 	  if (pr_clone_value (m_on_empty.m_default_value, &value_out) != NO_ERROR)
 	    {
-	      assert (false);
+	      return er_errid ();
 	    }
 	  return NO_ERROR;
 
@@ -157,6 +157,11 @@ namespace cubxasl
 
       status_cast = tp_value_cast_with_converter (m_output_value_pointer, m_output_value_pointer, m_domain, false,
 		    DB_TYPE_JSON, m_converter);
+      if (status_cast != TP_DOMAIN_STATUS::DOMAIN_COMPATIBLE && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* ON ERROR is for the value, not for the memory */
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
       if (status_cast != TP_DOMAIN_STATUS::DOMAIN_COMPATIBLE)
 	{
 	  error_code = trigger_on_error (input, status_cast, *m_output_value_pointer);

@@ -133,6 +133,8 @@ namespace cubpl
       {
 	arg_size = num_args;
 
+	/* the arguments that follow in the stream must be read from their place */
+	cubmem::no_refusal scope (num_args * sizeof (char *));
 	arg_mode = (int *) db_private_alloc (NULL, (num_args) * sizeof (int));
 	arg_type = (int *) db_private_alloc (NULL, (num_args) * sizeof (int));
 	arg_default_value_size = (int *) db_private_alloc (NULL, (num_args) * sizeof (int));
@@ -292,6 +294,7 @@ namespace cubpl
 	if (arg.arg_size > 0)
 	  {
 	    int cnt;
+	    cubmem::no_refusal scope (sizeof (int) * arg.arg_size);
 	    ext.method.arg_pos = (int *) db_private_alloc (NULL, sizeof (int) * arg.arg_size);
 	    deserializator.unpack_int_array (ext.method.arg_pos, cnt);
 	    assert (cnt == arg.arg_size);

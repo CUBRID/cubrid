@@ -58,7 +58,7 @@ namespace parallel_query_execute
      m_ran_after_workers (false),
      m_cleared_px_error_interrupt (false)
   {
-    assert (m_xasl_state != nullptr);
+    /* m_xasl_state is NULL when it could not be copied: make_parallel_query_executor_recursively () looks at it */
     m_stats = {{0, 0}, 0, 0, 0};
     m_join_context.set_wake_event (m_wake_event_p);
   }
@@ -83,7 +83,6 @@ namespace parallel_query_execute
      m_ran_after_workers (false),
      m_cleared_px_error_interrupt (false)
   {
-    assert (m_xasl_state != nullptr);
     m_stats = {{0, 0}, 0, 0, 0};
     m_join_context.set_wake_event (m_wake_event_p);
   }
