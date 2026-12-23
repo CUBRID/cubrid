@@ -4101,7 +4101,8 @@ locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
       return;
     }
 
-  ws_dirty (mop);
+  /* the changes of the object are not counted as flushed, so it keeps the trigger bit of its changes */
+  ws_dirty_keep_trigger_involved (mop);
 }
 
 /*

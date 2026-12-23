@@ -179,8 +179,8 @@ static QMGR_QUERY_ENTRY *qmgr_find_query_entry (QMGR_QUERY_ENTRY * query_list_p,
 static void qmgr_delete_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int trans_ind);
 static void qmgr_free_tran_entries (void);
 
+static bool qmgr_record_modified_classes (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_ENTRY * tran_entry_p);
 static void qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p);
-static bool qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index);
 static OID_BLOCK_LIST *qmgr_allocate_oid_block (THREAD_ENTRY * thread_p);
 static void qmgr_free_oid_block (THREAD_ENTRY * thread_p, OID_BLOCK_LIST * oid_block);
 static int qmgr_init_external_file_page (THREAD_ENTRY * thread_p, PAGE_PTR page, void *args);
@@ -1563,6 +1563,7 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   bool xasl_trace;
   bool is_xasl_pinned_reference;
   bool do_not_cache = false;
+  bool skip_pre_execution = false;
 
   static int qmgr_max_query_entry_per_tran = prm_get_integer_value (PRM_ID_QMGR_MAX_QUERY_PER_TRAN);
 
@@ -1716,6 +1717,16 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
       if (do_not_cache == false)
 	{
+	  if (logtb_find_current_isolation (thread_p) >= TRAN_REP_READ || (*flag_p & SUBQUERY_CACHE_PRE_EXECUTION))
+	    {
+	      /* CBRD-29020: the snapshot a repeatable read transaction keeps is the one its first statement takes, and a
+	       * hit does not run the query that would take it: take it before the lookup, which checks the entry
+	       * against it. Otherwise the transaction read the cached result, and its next statement a snapshot taken
+	       * after a commit to the classes of the query. The run of a cached subquery before its statement takes
+	       * the statement's snapshot (only its first request renews it) to see below whether it may store */
+	      (void) logtb_get_mvcc_snapshot (thread_p);
+	    }
+
 	  /* lookup the list cache with the parameter values (DB_VALUE array) */
 	  list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result,
 							      NULL);
@@ -1729,6 +1740,15 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 		  CACHE_TIME_MAKE (server_cache_time_p, &list_cache_entry_p->time_created);
 		}
 	    }
+	}
+
+      if ((*flag_p & SUBQUERY_CACHE_PRE_EXECUTION) && !cached_result
+	  && (do_not_cache || qfile_is_list_cache_store_refused (thread_p, xasl_cache_entry_p, &params)))
+	{
+	  /* CBRD-29020: the client runs this cached subquery only to store its result, and the result would not be
+	   * stored: the statement runs the subquery itself (qexec_execute_subquery_for_result_cache ()), so do not run
+	   * it twice. Answer with an empty result, which the client drops */
+	  skip_pre_execution = true;
 	}
     }
 
@@ -1818,6 +1838,31 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
       qmgr_mark_query_as_completed (query_p);
 
       goto end;			/* OK */
+    }
+
+  if (skip_pre_execution)
+    {
+      /* an empty result, as that of a statement that returns no rows (no page, no file) */
+      QFILE_LIST_ID empty_list_id;
+
+      memset (&empty_list_id, 0, sizeof (empty_list_id));
+      QFILE_CLEAR_LIST_ID (&empty_list_id);
+      query_p->list_id = qfile_clone_list_id (&empty_list_id, false, QFILE_PROHIBIT_DEPENDENT);
+      if (query_p->list_id == NULL)
+	{
+	  goto exit_on_error;
+	}
+      query_p->list_id->query_id = query_p->query_id;
+
+      list_id_p = qfile_clone_list_id (query_p->list_id, false, QFILE_PROHIBIT_DEPENDENT);
+      if (list_id_p == NULL)
+	{
+	  goto exit_on_error;
+	}
+
+      qmgr_mark_query_as_completed (query_p);
+
+      goto end;
     }
 
   /* If the result didn't come from the cache, build the execution plan (XASL tree) from the cached(stored) XASL
@@ -2240,8 +2285,8 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   query_p->query_status = QUERY_IN_PROGRESS;
   query_p->query_flag = *flag_p;
 
-  assert (!(*flag_p & RESULT_HOLDABLE));
-  query_p->is_holdable = false;
+  /* a holdable SELECT not run from the XASL cache (do_select_internal ()) */
+  query_p->is_holdable = (*flag_p & RESULT_HOLDABLE) ? true : false;
 
   /* add query entry to the query table */
   qmgr_add_query_entry (thread_p, query_p, tran_index);
@@ -2496,6 +2541,40 @@ xqmgr_dump_query_cache (THREAD_ENTRY * thread_p, FILE * out_fp)
  *       	       TRANSACTION COORDINATION ROUTINES
  */
 
+/*
+ * qmgr_record_modified_classes () - record in the list cache that the committing transaction changed its classes
+ *   return: true if the list cache has entries to invalidate
+ *   tran_index(in) : the transaction index
+ *   tran_entry_p(in) : the transaction entry
+ *
+ * Note: recorded also when the cache has no entries: a transaction whose snapshot is older than this commit must not
+ *       store its result afterwards (CBRD-29020).
+ */
+static bool
+qmgr_record_modified_classes (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_ENTRY * tran_entry_p)
+{
+  OID_BLOCK_LIST *oid_block_p;
+  LOG_TDES *tdes_p;
+  MVCCID mvccid = MVCCID_NULL;
+  bool has_entries = false;
+
+  tdes_p = LOG_FIND_TDES (tran_index);
+  if (tdes_p != NULL)
+    {
+      mvccid = tdes_p->mvccinfo.id;
+    }
+
+  for (oid_block_p = tran_entry_p->modified_classes_p; oid_block_p; oid_block_p = oid_block_p->next)
+    {
+      if (qfile_record_list_cache_changes (thread_p, mvccid, oid_block_p->oid_array, oid_block_p->last_oid_idx))
+	{
+	  has_entries = true;
+	}
+    }
+
+  return has_entries;
+}
+
 static void
 qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p)
 {
@@ -2517,7 +2596,14 @@ qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tr
     }
 }
 
-static bool
+/*
+ * qmgr_is_related_class_modified () - whether the transaction changed a class the query reads (its result in the
+ *				       cache does not have the changes)
+ *   return: true if it did
+ *   xasl_cache(in) : the XASL cache entry of the query
+ *   tran_index(in) : the transaction index
+ */
+bool
 qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index)
 {
   QMGR_TRAN_ENTRY *tran_entry_p;
@@ -2676,10 +2762,11 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
    * whoever is assigned the index next. */
   tran_entry_p->is_dblink_sink_aborted = false;
 
-  /* if the transaction is aborting, clear relative cache entries */
+  /* if the transaction is committing, clear relative cache entries */
   if (tran_entry_p->modified_classes_p)
     {
-      if (!is_abort && !QFILE_IS_LIST_CACHE_DISABLED && !qfile_has_no_cache_entries ())
+      if (!is_abort && !QFILE_IS_LIST_CACHE_DISABLED
+	  && qmgr_record_modified_classes (thread_p, tran_index, tran_entry_p))
 	{
 	  qmgr_clear_relative_cache_entries (thread_p, tran_entry_p);
 	}

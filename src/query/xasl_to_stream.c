@@ -62,6 +62,11 @@ struct xts_visited_ptr
 };
 
 /* linear byte stream to store the given XASL tree */
+#if !defined(NDEBUG)
+/* CBRD-29142: the byte that fills a debug stream buffer where nothing was written */
+#define XTS_STREAM_POISON 0xDB
+#endif /* !NDEBUG */
+
 static char *xts_Stream_buffer = NULL;	/* pointer to the stream */
 static int xts_Stream_size = 0;	/* # of bytes allocated */
 static int xts_Free_offset_in_stream = 0;
@@ -4058,9 +4063,8 @@ xts_process_ls_merge_info (char *ptr, const QFILE_LIST_MERGE_INFO * qfile_list_m
 static char *
 xts_save_upddel_class_info (char *ptr, const UPDDEL_CLASS_INFO * upd_cls)
 {
-  int offset = 0;
+  int offset = 0, lob_ids_offset;
   int i;
-  char *p;
 
   /* num_subclasses */
   ptr = or_pack_int (ptr, upd_cls->num_subclasses);
@@ -4109,13 +4113,12 @@ xts_save_upddel_class_info (char *ptr, const UPDDEL_CLASS_INFO * upd_cls)
   /* lobfile_attr_ids */
   if (upd_cls->lobfile_attr_ids)
     {
-      offset = xts_reserve_location_in_stream (upd_cls->num_subclasses * sizeof (int));
-      if (offset == ER_FAILED)
+      lob_ids_offset = xts_reserve_location_in_stream (upd_cls->num_subclasses * OR_INT_SIZE);
+      if (lob_ids_offset == ER_FAILED)
 	{
 	  return NULL;
 	}
-      ptr = or_pack_int (ptr, offset);
-      p = &xts_Stream_buffer[offset];
+      ptr = or_pack_int (ptr, lob_ids_offset);
       for (i = 0; i < upd_cls->num_subclasses; i++)
 	{
 	  offset = xts_save_int_array (upd_cls->lobfile_attr_ids[i], upd_cls->num_lobfile_attrs[i]);
@@ -4123,7 +4126,8 @@ xts_save_upddel_class_info (char *ptr, const UPDDEL_CLASS_INFO * upd_cls)
 	    {
 	      return NULL;
 	    }
-	  p = or_pack_int (p, offset);
+	  /* xts_save_int_array () may realloc xts_Stream_buffer; locate the slot from the buffer start each time */
+	  (void) or_pack_int (&xts_Stream_buffer[lob_ids_offset + i * OR_INT_SIZE], offset);
 	}
     }
   else
@@ -4741,12 +4745,25 @@ xts_process_insert_proc (char *ptr, const INSERT_PROC_NODE * insert_info)
     }
   ptr = or_pack_int (ptr, offset);
 
-  offset = xts_save_int_array (insert_info->default_types, insert_info->num_default_expr);
-  if (offset == ER_FAILED)
+  ptr = or_pack_int (ptr, insert_info->num_default_slots);
+
+  for (i = 0; i < insert_info->num_default_slots; i++)
     {
-      return NULL;
+      ptr = or_pack_int (ptr, insert_info->default_slots[i].att_index);
+      ptr = or_pack_int (ptr, (int) insert_info->default_slots[i].volatility);
+      offset = xts_save_regu_variable (insert_info->default_slots[i].expr);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
+      offset = xts_save_db_value (insert_info->default_slots[i].value);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
     }
-  ptr = or_pack_int (ptr, offset);
 
   return ptr;
 }
@@ -6499,6 +6516,8 @@ xts_process_sp_type (char *ptr, const SP_TYPE * sp)
     }
   ptr = or_pack_int (ptr, offset);
 
+  ptr = or_pack_int (ptr, sp->num_default_args);
+
   return ptr;
 }
 
@@ -7343,7 +7362,8 @@ xts_sizeof_insert_proc (const INSERT_PROC_NODE * insert_info)
 	   + OR_INT_SIZE	/* remote_num_odku_bound */
 	   + (insert_info->remote_num_odku * 2 * PTR_SIZE)	/* remote_odku_cols + remote_odku_exprs */
 	   + PTR_SIZE		/* att_domains */
-	   + PTR_SIZE);		/* default_types */
+	   + OR_INT_SIZE	/* num_default_slots */
+	   + (insert_info->num_default_slots * (OR_INT_SIZE + OR_INT_SIZE + PTR_SIZE + PTR_SIZE)));	/* default_slots */
 
   return size;
 }
@@ -8992,7 +9012,8 @@ xts_sizeof_sp_type (const SP_TYPE * sp)
 
   size += (PTR_SIZE		/* value */
 	   + PTR_SIZE		/* sig */
-	   + PTR_SIZE);		/* args */
+	   + PTR_SIZE		/* args */
+	   + OR_INT_SIZE);	/* num_default_args */
 
   return size;
 }
@@ -9344,7 +9365,32 @@ xts_reserve_location_in_stream (int size)
 	  grow = xts_Stream_size / 2;
 	}
 
+      int old_size = xts_Stream_size;
+
       xts_Stream_size += grow;
+
+#if !defined(NDEBUG)
+      /* CBRD-29142: in a debug build the buffer always moves when it grows. The old buffer is poisoned before it is
+       * freed and the bytes not used yet are poisoned, so a pointer kept into the buffer across a growth, or a
+       * location reserved and never written, gives the same wrong stream on every run instead of only when realloc ()
+       * happens to move the buffer. */
+      char *new_buffer = (char *) malloc (xts_Stream_size);
+      if (new_buffer == NULL)
+	{
+	  /* the old buffer is kept and freed by the caller */
+	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
+	  return ER_FAILED;
+	}
+      if (xts_Stream_buffer != NULL)
+	{
+	  memcpy (new_buffer, xts_Stream_buffer, xts_Free_offset_in_stream);
+	  memset (xts_Stream_buffer, XTS_STREAM_POISON, old_size);
+	  free_and_init (xts_Stream_buffer);
+	}
+      memset (new_buffer + xts_Free_offset_in_stream, XTS_STREAM_POISON, xts_Stream_size - xts_Free_offset_in_stream);
+      xts_Stream_buffer = new_buffer;
+#else /* NDEBUG */
+      (void) old_size;
 
       if (xts_Stream_buffer == NULL)
 	{
@@ -9360,6 +9406,7 @@ xts_reserve_location_in_stream (int size)
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return ER_FAILED;
 	}
+#endif /* NDEBUG */
     }
 
   /* clear the reserved bytes. A stream can be stored, as the stream of a partition expression is, and the bytes that
