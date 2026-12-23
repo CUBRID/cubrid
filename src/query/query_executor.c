@@ -9055,6 +9055,9 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
 	  // *INDENT-OFF*
 	  mgr->push_task (new parallel_query::callable_task (mgr, [px, wr, wi] (cubthread::entry & e)
 	    {
+	      /* on the account of the statement: its memory counts there, and a stop for the limit is seen */
+	      rtmem_worker_guard mem_guard (e.private_heap_id, rtmem_heap_get_account (px->leader->private_heap_id),
+					    nullptr, e.m_px_orig_thread_entry == NULL);
 	      qexec_gby_px_worker (&e, px, wr, wi);
 	    }));
 	  // *INDENT-ON*
