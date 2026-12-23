@@ -11558,6 +11558,7 @@ log_flush_execute (cubthread::entry & thread_ref)
 {
   unsigned long sync_count;
   bool synced;
+  bool has_pages_to_archive;
 
   if (!BO_IS_SERVER_RESTARTED () || !log_Flush_has_been_requested)
     {
@@ -11574,7 +11575,7 @@ log_flush_execute (cubthread::entry & thread_ref)
   LOG_CS_ENTER (&thread_ref);
   cublog::commit_batch.on_drain ();
   sync_count = log_Stat.total_sync_count;
-  logpb_flush_pages_direct (&thread_ref);
+  has_pages_to_archive = logpb_flush_pages_before_archiving (&thread_ref);
   /* read under LOG_CS: no other flush can sync in between */
   synced = log_Stat.total_sync_count != sync_count;
   LOG_CS_EXIT (&thread_ref);
@@ -11582,6 +11583,13 @@ log_flush_execute (cubthread::entry & thread_ref)
   log_Stat.gc_flush_count++;
 
   log_release_commit_waiters (synced);
+
+  if (has_pages_to_archive)
+    {
+      LOG_CS_ENTER (&thread_ref);
+      logpb_write_flushed_pages_to_archive (&thread_ref);
+      LOG_CS_EXIT (&thread_ref);
+    }
 }
 #endif /* SERVER_MODE */
 
