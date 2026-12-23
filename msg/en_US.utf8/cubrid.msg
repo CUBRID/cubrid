@@ -1781,6 +1781,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 140 FILL_FACTOR argument must be between %1$d and %2$d.
 141 Length of a sensitivity label name must be between 1 and %1$d bytes.
 142 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
+143 PARALLEL n is for an offline index build. Use WITH ONLINE PARALLEL n for an online one.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.
