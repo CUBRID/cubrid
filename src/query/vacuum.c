@@ -857,7 +857,7 @@ static void vacuum_data_load_first_and_last_page (THREAD_ENTRY * thread_p);
 static void vacuum_data_unload_first_and_last_page (THREAD_ENTRY * thread_p);
 
 static void vacuum_data_empty_update_last_blockid (THREAD_ENTRY * thread_p);
-static void vacuum_report_block_handoff_stopped (void);
+static void vacuum_report_block_handoff_stopped (int severity);
 
 #if defined (SA_MODE)
 static int vacuum_sa_run_job (THREAD_ENTRY * thread_p, const VACUUM_DATA_ENTRY & data_entry, bool is_partial,
@@ -1196,8 +1196,8 @@ xvacuum (THREAD_ENTRY * thread_p)
   if (vacuum_is_block_handoff_stopped ())
     {
       /* The log header stands for more than one block. Leave them to the next boot. */
-      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, sizeof (VACUUM_DATA_ENTRY));
+      error_code = ER_VACUUM_BLOCK_HANDOFF_STOPPED;
+      vacuum_report_block_handoff_stopped (ER_ERROR_SEVERITY);
       goto end;
     }
 
@@ -1272,17 +1272,18 @@ vacuum_is_block_handoff_stopped (void)
 }
 
 /*
- * vacuum_report_block_handoff_stopped () - Notify that vacuum takes no new log blocks until a restart.
+ * vacuum_report_block_handoff_stopped () - Report that vacuum takes no new log blocks until a restart.
  *
- * return : Void.
+ * return	 : Void.
+ * severity (in) : ER_NOTIFICATION_SEVERITY, or ER_ERROR_SEVERITY if the caller fails for this reason.
  *
  * NOTE: Must not be called while holding log_Gl.prior_info.prior_lsa_mutex, since er_set may allocate memory. A message
  *	 of less than ER_EMERGENCY_BUF_SIZE bytes needs no allocation if the thread has no error set.
  */
 static void
-vacuum_report_block_handoff_stopped (void)
+vacuum_report_block_handoff_stopped (int severity)
 {
-  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_VACUUM_BLOCK_HANDOFF_STOPPED, 1,
+  er_set (severity, ARG_FILE_LINE, ER_VACUUM_BLOCK_HANDOFF_STOPPED, 1,
 	  (long long int) vacuum_Handoff_stopped_blockid.load ());
 }
 
@@ -1763,7 +1764,7 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
   if (vacuum_is_block_handoff_stopped ())
     {
       /* one more notice before the server shuts down, since the vacuum master repeats it only at intervals */
-      vacuum_report_block_handoff_stopped ();
+      vacuum_report_block_handoff_stopped (ER_NOTIFICATION_SEVERITY);
     }
 
   /* Finalize vacuum data. */
@@ -3907,7 +3908,7 @@ vacuum_master_task::report_block_handoff ()
       if (now >= m_next_handoff_stopped_alert)
 	{
 	  m_next_handoff_stopped_alert = now + std::chrono::milliseconds (vacuum_Handoff_stopped_alert_interval_msec);
-	  vacuum_report_block_handoff_stopped ();
+	  vacuum_report_block_handoff_stopped (ER_NOTIFICATION_SEVERITY);
 	}
     }
 }
