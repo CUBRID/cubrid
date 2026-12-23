@@ -3933,6 +3933,16 @@ struct hjoin_ht0_build_ctx
 /* *INDENT-ON* */
 };
 
+/*
+ * hjoin_ht0_build_stopped () - is the statement aborted for its memory. The lanes read no row and call this per chunk;
+ *                              without it the table grows to its end over runtime_memory_limit.
+ */
+static inline bool
+hjoin_ht0_build_stopped (const hjoin_ht0_build_ctx * ctx)
+{
+  return rtmem_heap_is_aborted_fast (rtmem_qctx_to_heap_id (ctx->bs->qctx), false);
+}
+
 static void
 hjoin_ht0_build_run_lane (hjoin_ht0_build_ctx * ctx, int lane_id)
 {
@@ -3953,6 +3963,11 @@ hjoin_ht0_build_run_lane (hjoin_ht0_build_ctx * ctx, int lane_id)
 	{
 	  size_t off = 0;
 	  char *base = hjoin_chunk_data (c);
+	  if (hjoin_ht0_build_stopped (ctx))
+	    {
+	      err = ER_INTERRUPTED;
+	      break;
+	    }
 	  while (off < c->used)
 	    {
 	      HJOIN_REC_HDR *rec = (HJOIN_REC_HDR *) (base + off);
@@ -3983,6 +3998,11 @@ hjoin_ht0_build_run_lane (hjoin_ht0_build_ctx * ctx, int lane_id)
 	  HJOIN_PART *part = &lane->store.parts[lp];
 	  for (HJOIN_SLOT * s = part->mem_slots; s != NULL && err == NO_ERROR; s = s->next)
 	    {
+	      if (hjoin_ht0_build_stopped (ctx))
+		{
+		  err = ER_INTERRUPTED;
+		  break;
+		}
 	      for (int pi = 0; pi <= (int) s->cur_page && err == NO_ERROR; pi++)
 		{
 		  UINT32 used = s->page_used[pi];
