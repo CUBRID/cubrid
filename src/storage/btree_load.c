@@ -395,6 +395,7 @@ static int btree_get_value_from_leaf_slot (THREAD_ENTRY * thread_p, BTID_INT * b
 static int btree_index_sort (THREAD_ENTRY * thread_p, SORT_ARGS * sort_args, BTSORT_PUT_FUNC * out_func,
 			     void *out_args);
 static BTSORT_STATUS btree_sort_get_next (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg);
+static bool btree_sort_peeks_record (const SORT_ARGS * sort_args);
 static int list_add (BTREE_NODE ** list, VPID * pageid);
 static void list_remove_first (BTREE_NODE ** list);
 static void list_clear (BTREE_NODE * list);
@@ -4344,13 +4345,13 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
   UINT8 flags = 0;
   int mvcc_size = 0;
 
-  if (BTREE_IS_UNIQUE (sort_args->unique_pk))
+  /* a record of the top class leaves its class OID out (BTSORT_REC_HAS_CLASS_OID) */
+  oid_size = OR_OID_SIZE;
+  if (BTREE_IS_UNIQUE (sort_args->unique_pk)
+      && !OID_EQ (&sort_args->class_ids[cur_class], &sort_args->btid->topclass_oid))
     {
-      oid_size = 2 * OR_OID_SIZE;
-    }
-  else
-    {
-      oid_size = OR_OID_SIZE;
+      flags |= BTSORT_REC_HAS_CLASS_OID;
+      oid_size += OR_OID_SIZE;
     }
 
   /* only the MVCCIDs that carry information are stored (BTSORT_REC_HAS_INSID / _DELID) */
@@ -4366,7 +4367,7 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
     }
 
   record_size = (BTSORT_REC_HEADER_SIZE	/* header */
-		 + oid_size	/* OID, Class OID */
+		 + oid_size	/* OID and, when present, class OID */
 		 + mvcc_size	/* Insert and/or delete MVCCID, when present */
 		 + key_len	/* Key length */
 		 + (int) INT_ALIGNMENT /* Alignment */ );
@@ -4405,7 +4406,7 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
       return ER_FAILED;
     }
 
-  if (BTREE_IS_UNIQUE (sort_args->unique_pk))
+  if (flags & BTSORT_REC_HAS_CLASS_OID)
     {
       if (or_put_oid (&buf, &sort_args->class_ids[cur_class]) != NO_ERROR)
 	{
@@ -4496,14 +4497,21 @@ bt_load_get_buf_from_record (RECDES * recdes, LOAD_ARGS * load_args, S_PARAM_ST 
     }
 
   /* Instance level uniqueness checking */
-  if (BTREE_IS_UNIQUE (load_args->btid->unique_pk))
-    {				/* unique index */
+  if (flags & BTSORT_REC_HAS_CLASS_OID)
+    {
+      assert (BTREE_IS_UNIQUE (load_args->btid->unique_pk));
+
       /* extract class OID */
       ret = or_get_oid (&buf, &pparam->class_oid);
       if (ret != NO_ERROR)
 	{
 	  return ret;
 	}
+    }
+  else if (BTREE_IS_UNIQUE (load_args->btid->unique_pk))
+    {
+      /* a record of the top class does not store its class OID */
+      COPY_OID (&pparam->class_oid, &load_args->btid->topclass_oid);
     }
 
   /* Create MVCC header; an absent MVCCID means all-visible (insert) or null (delete) */
@@ -6121,6 +6129,22 @@ get_next_vpid (THREAD_ENTRY * thread_p, ftab_set & ftab, FILE_PARTIAL_SECTOR * f
   return S_ERROR;
 }
 
+/*
+ * btree_sort_peeks_record () - may the index build read a heap record in its page (PEEK)
+ *   return: true when the key alone reads it
+ *   sort_args(in):
+ *
+ * Note: a filter or an index function reads the record through an attribute cache of its own before the key does.
+ *	 Fetching an old representation for the first may let the heap page go (CBRD-29127), and the next would read
+ *	 the record where it was.
+ */
+static bool
+btree_sort_peeks_record (const SORT_ARGS * sort_args)
+{
+  return (sort_args->hfscan_cache.cache_last_fix_page && sort_args->filter == NULL
+	  && (sort_args->func_index_info == NULL || sort_args->func_index_info->expr == NULL));
+}
+
 BTSORT_STATUS
 btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg)
 {
@@ -6212,7 +6236,7 @@ btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, voi
 	  slot_iter_scan_result =
 	    heap_next_1page (thread_p, &sort_args->hfids[cur_class], &vpid, &sort_args->class_ids[cur_class],
 			     &sort_args->cur_oid, &sort_args->in_recdes, &sort_args->hfscan_cache,
-			     sort_args->hfscan_cache.cache_last_fix_page ? PEEK : COPY);
+			     btree_sort_peeks_record (sort_args) ? PEEK : COPY);
 	}
 
       switch (slot_iter_scan_result)
@@ -6527,7 +6551,7 @@ btree_sort_get_next (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg)
       scan_result =
 	heap_next (thread_p, &sort_args->hfids[cur_class], &sort_args->class_ids[cur_class], &sort_args->cur_oid,
 		   &sort_args->in_recdes, &sort_args->hfscan_cache,
-		   sort_args->hfscan_cache.cache_last_fix_page ? PEEK : COPY, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		   btree_sort_peeks_record (sort_args) ? PEEK : COPY, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 
       switch (scan_result)
 	{

@@ -1983,9 +1983,13 @@ struct view_cache_info
   int n_default_srcs;
   char **expressions;
   int number_of_attrs;
-  DB_AUTH authorization;
+  DB_AUTH authorization;	/* authorization of the view owner on every class the view reads */
+  DB_AUTH *column_authorization;	/* authorization for each view column, NULL when the view has no column mapping */
+  DB_AUTH executing_user_authorization;
+  DB_OBJECT *executing_user;
   NESTED_VIEW_VERSION_INFO *nested_views;
   bool has_reuse_oid_table;
+  bool compiled_without_auth;
 };
 
 struct parser_hint
@@ -2259,6 +2263,14 @@ struct pt_create_trigger_info
   PT_NODE *trigger_action;	/* PT_TRIGGER_ACTION */
   PT_MISC_TYPE action_time;	/* BEFORE, AFTER, DEFERRED */
   PT_NODE *comment;		/* PT_VALUE */
+  /* the text of the statement from text_base on, NULL when not known, and where the condition and the action
+   * are in the parse buffer: [start, end) */
+  const char *text;
+  int text_base;
+  int condition_text_start;
+  int condition_text_end;
+  int action_text_start;
+  int action_text_end;
 };
 
 /* CTE(Common Table Expression) INFO */
@@ -3173,6 +3185,8 @@ struct pt_select_info
 #define PT_SELECT_INFO_GBY_ORDER_FREE     0x100000	/* the order of the GROUP BY's groups cannot reach the
 							 * result: the query of a set predicate (IN, EXISTS, ...)
 							 * (CBRD-28181) */
+#define PT_SELECT_INFO_ORDERBY_BY_GROUPBY 0x200000	/* the ORDER BY the GROUP BY covers was dropped: the order of
+							 * the groups is the order it asked */
 
 #define PT_SELECT_INFO_IS_FLAGED(s, f)  \
           ((s)->info.query.q.select.flag & (f))
@@ -3439,7 +3453,8 @@ struct pt_merge_info
   PT_NODE *remote_stmt_as_written;
 #define PT_MERGE_INFO_HAS_UNIQUE  1	/* has unique constraints */
 #define PT_MERGE_INFO_SERVER_OP	  2	/* server side operation */
-#define PT_MERGE_INFO_INSERT_ONLY 4	/* merge condition always false */
+/* no row is updated: the merge condition, or the SELECT of the update part, is false at compile time */
+#define PT_MERGE_INFO_INSERT_ONLY 4
 /* name resolution filled in the INSERT column list the statement omits */
 #define PT_MERGE_INFO_INSERT_COLUMNS_FILLED 8
   short flags;			/* statement specific flags */
@@ -4195,6 +4210,8 @@ struct parser_node
 				 * checks read */
     unsigned auto_param_cast_arg:1;	/* a CAST of a literal whose literal qo_auto_parameterize () turns into a
 					 * host variable, as it does a bare literal */
+    unsigned semi_anti_do_not_fold:1;	/* CBRD-28792: do_not_fold is set by pt_check_semi_anti_join () to print the
+					 * ON condition as written, and a trigger clears both after printing it */
   } flag;
   PT_STATEMENT_INFO info;	/* depends on 'node_type' field */
 };
@@ -4306,6 +4323,7 @@ struct parser_context
   const char *original_buffer;	/* pointer to the original parse buffer */
   const char *buffer;		/* for parse buffer */
   FILE *file;			/* for parse file */
+  long file_base;		/* position in file where the buffer positions of the parser start */
   int stack_top;		/* parser stack top */
   int stack_size;		/* total number of slots in node_stack */
   PT_NODE **node_stack;		/* the parser stack */
@@ -4429,6 +4447,7 @@ struct parser_context
   int static_sql_edit_count;
   int static_sql_edit_status;	/* 0: not collected, 1: collected, -1: can not be expressed as text edits */
   PT_STATIC_SQL_HOST_VAR *static_sql_host_vars;	/* each PL/CSQL variable replaced with a host variable */
+  int static_sql_host_var_count;	/* the entries of static_sql_host_vars, at least host_var_count if it is not NULL */
   PT_STATIC_SQL_STAR *static_sql_stars;	/* column lists implied in the text */
   char *static_sql_untranslated_text;	/* the statement printed before view translation, if the compiled tree can not be */
   REMOTE_COLS *dblink_remote;	/* for dblink, remote column list */
@@ -4517,6 +4536,9 @@ struct parser_context
 					 * the classes the statement reads to its XASL header. A parser compiled
 					 * elsewhere, such as that of a trigger action, keeps it, which only adds
 					 * classes to an XASL that pushes no frame */
+    unsigned print_dblink_src_as_written:1;	/* print a remote table a statement reads as
+						 * <table>@<server>, not as the derived table it is rewritten
+						 * into: the text of a trigger, which is compiled again */
   } flag;
 };
 
@@ -4649,6 +4671,8 @@ typedef struct
   DBLINK_REMOTE_SINK_KIND sink_kind;	/* which remote DML sink (if any) this statement is routed to;
 					 * eligibility is decided/cleared in pt_convert_dblink_dml_query
 					 * (parser_support.c) per sink kind */
+  bool defer_remote_target;	/* leave a DML statement that changes a remote table as written: a trigger
+				 * action, which is rewritten when it runs */
 } SERVER_NAME_LIST;
 
 void pt_init_node (PT_NODE * node, PT_NODE_TYPE node_type);

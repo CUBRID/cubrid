@@ -58,6 +58,7 @@
 #include "replication_key.h"
 #include "oid.h"
 #include "oos_file.hpp"
+#include "internal_lob_unit.hpp"
 #include "db_value_printer.hpp"
 #include "db.h"
 #include "boot_cl.h"
@@ -386,6 +387,7 @@ struct la_info
   /* slave info */
   char *log_data;
   int apply_state;
+  int done_source_state;	/* source state when the slave server got the done it holds, or HA_SERVER_STATE_NA */
   int max_mem_size;
 
   /* master info */
@@ -567,6 +569,9 @@ static thread_local unsigned long la_Flush_uncounted_deletes = 0;
  * template: sl_write_insert_sql () / sl_write_update_sql () write them from the cached chunks. */
 /* *INDENT-OFF* */
 static thread_local std::vector<SL_LOB> la_sql_log_lobs;
+/* the stored and the plain bytes of the internal LOB unit decoded last (la_decode_sql_log_lob_unit) */
+static thread_local std::vector<char> la_sql_log_lob_stored;
+static thread_local std::vector<char> la_sql_log_lob_plain;
 /* *INDENT-ON* */
 
 static bool la_applier_need_shutdown = false;
@@ -825,7 +830,7 @@ static void la_skip_failed_item (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * it
 static void la_end_item_of_row (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LA_ITEM * item, LA_STATS * stats);
 static int la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att,
 					     DB_VALUE * value);
-static const char *la_read_sql_log_lob_chunk (const void **chunk, int *length);
+static const char *la_read_sql_log_lob_unit (const void **chunk, int *length);
 static int la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att);
 static int la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag, DB_OTMPL * def, DB_VALUE * key,
 			   int offset_size);
@@ -882,6 +887,8 @@ static bool la_coordinator_set_commit_dependency (LA_TASK * task);
 static int la_coordinator_process_commit (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_ptr);
 static bool la_is_done_state (int ha_server_state);
 static bool la_record_end_is_stale (void);
+static bool la_needs_recovering (const LOG_HEADER * log_hdr);
+static int la_notify_recovering (const LOG_HEADER * log_hdr);
 static int la_change_state (void);
 static int la_log_commit (bool update_commit_time);
 static int la_log_commit_in_background (bool update_commit_time);
@@ -895,7 +902,8 @@ static void la_init (const char *log_path, const int max_mem_size);
 
 static int la_check_duplicated (const char *logpath, const char *dbname, int *lockf_vdes, int *last_deleted_arv_num);
 static int la_lock_dbname (int *lockf_vdes, char *db_name, char *log_path);
-static int la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner);
+static int la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER * stale_hdr,
+			     bool * ended_stale);
 
 static void la_shutdown (void);
 
@@ -7161,12 +7169,121 @@ la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM
   return error;
 }
 
+/* where a read is in the cached chunks of a chain */
+typedef struct la_lob_cursor LA_LOB_CURSOR;
+struct la_lob_cursor
+{
+  const LA_OOS_CACHE_ENTRY *chunk;	/* NULL past the last chunk */
+  int used;			/* bytes of chunk already taken */
+};
+
 /*
- * la_read_sql_log_lob_chunk () - SL_LOB_READ_FUNC over a chain la_add_sql_log_lob () checked: the payload of
- *   *chunk, moving *chunk to the next chunk of the chain (NULL after the last one)
+ * la_lob_pull () - copy the next n payload bytes of a cached chain into dest, or pass over them when dest is NULL
+ *   return: false when the chain ends first
+ */
+static bool
+la_lob_pull (LA_LOB_CURSOR * cursor, char *dest, int n)
+{
+  while (n > 0)
+    {
+      int piece;
+
+      if (cursor->chunk == NULL)
+	{
+	  return false;
+	}
+      if (cursor->used == cursor->chunk->length)
+	{
+	  cursor->chunk = OID_ISNULL (&cursor->chunk->next_chunk_oid) ? NULL
+	    : la_lookup_oos_value (&cursor->chunk->next_chunk_oid);
+	  cursor->used = 0;
+	  continue;
+	}
+      piece = MIN (cursor->chunk->length - cursor->used, n);
+      if (dest != NULL)
+	{
+	  memcpy (dest, cursor->chunk->data + cursor->used, piece);
+	  dest += piece;
+	}
+      cursor->used += piece;
+      n -= piece;
+    }
+  return true;
+}
+
+/*
+ * la_decode_sql_log_lob_unit () - decode the unit (internal_lob_unit.hpp) that starts at *chunk into
+ *   la_sql_log_lob_plain, and move *chunk to the chunk the next unit starts at (NULL after the last unit)
+ *   return: NO_ERROR, or an error when the chunks do not hold a unit
+ *   max_plain(in): the most plain bytes the unit may hold
+ *   plain_length(out): the plain bytes it holds
+ *
+ * A unit takes whole chunks, its last one holding only what is left of it, so the next one always starts at a chunk
+ * and the position in the chain is a chunk alone.
+ */
+static int
+la_decode_sql_log_lob_unit (const LA_OOS_CACHE_ENTRY ** chunk, DB_BIGINT max_plain, int *plain_length)
+{
+  LA_LOB_CURSOR cursor = { *chunk, 0 };
+  char header_bytes[INTERNAL_LOB_UNIT_HEADER_SIZE];
+  internal_lob_unit_header header;
+
+  /* no unit is larger than its chunks, so a damaged header cannot ask for more memory than that */
+  max_plain = MIN (max_plain, (DB_BIGINT) INTERNAL_LOB_UNIT_CHUNKS * IO_MAX_PAGE_SIZE);
+  if (!la_lob_pull (&cursor, header_bytes, INTERNAL_LOB_UNIT_HEADER_SIZE)
+      || !internal_lob_unit_get_header (header_bytes, max_plain, header))
+    {
+      return ER_FAILED;
+    }
+
+  /* *INDENT-OFF* */
+  try
+    {
+      if (la_sql_log_lob_plain.size () < (size_t) header.plain_length)
+	{
+	  la_sql_log_lob_plain.resize ((size_t) header.plain_length);
+	}
+      if (header.compressed && la_sql_log_lob_stored.size () < (size_t) header.stored_length)
+	{
+	  la_sql_log_lob_stored.resize ((size_t) header.stored_length);
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) header.plain_length + (size_t) header.stored_length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
+
+  if (header.compressed)
+    {
+      if (!la_lob_pull (&cursor, la_sql_log_lob_stored.data (), header.stored_length)
+	  || internal_lob_unit_decode (header, la_sql_log_lob_stored.data (), la_sql_log_lob_plain.data ()) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+  else if (!la_lob_pull (&cursor, la_sql_log_lob_plain.data (), header.stored_length))
+    {
+      return ER_FAILED;
+    }
+  if (cursor.used != cursor.chunk->length)
+    {
+      return ER_FAILED;
+    }
+
+  *chunk = OID_ISNULL (&cursor.chunk->next_chunk_oid) ? NULL : la_lookup_oos_value (&cursor.chunk->next_chunk_oid);
+  *plain_length = header.plain_length;
+  return NO_ERROR;
+}
+
+/*
+ * la_read_sql_log_lob_unit () - SL_LOB_READ_FUNC over a chain la_add_sql_log_lob () checked: the plain bytes of the
+ *   unit that starts at *chunk, moving *chunk to the next unit (NULL after the last one)
  */
 static const char *
-la_read_sql_log_lob_chunk (const void **chunk, int *length)
+la_read_sql_log_lob_unit (const void **chunk, int *length)
 {
   const LA_OOS_CACHE_ENTRY *entry = (const LA_OOS_CACHE_ENTRY *) *chunk;
 
@@ -7174,10 +7291,15 @@ la_read_sql_log_lob_chunk (const void **chunk, int *length)
     {
       return NULL;
     }
-
-  *length = entry->length;
-  *chunk = OID_ISNULL (&entry->next_chunk_oid) ? NULL : la_lookup_oos_value (&entry->next_chunk_oid);
-  return entry->data;
+  if (la_decode_sql_log_lob_unit (&entry, DB_BIGINT_MAX, length) != NO_ERROR)
+    {
+      /* la_add_sql_log_lob () decoded every unit of the chain, and the cache has not changed since */
+      assert (false);
+      *chunk = NULL;
+      return NULL;
+    }
+  *chunk = entry;
+  return la_sql_log_lob_plain.data ();
 }
 
 /*
@@ -7190,10 +7312,12 @@ static int
 la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att)
 {
   LA_OOS_CACHE_ENTRY *entry, *chunk;
+  const LA_OOS_CACHE_ENTRY *unit;
   /* an internal LOB stub keeps its kind in the top bits of the length, and a BLOB's length in bits */
   int kind = OR_OOS_KIND_OF (oos_length);
   DB_BIGINT length = oos_length & OR_OOS_LENGTH_MASK;
   DB_BIGINT size, offset;
+  int plain_length;
   SL_LOB lob;
 
   assert (OR_OOS_IS_LOB_KIND (kind));
@@ -7217,17 +7341,17 @@ la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * a
       return ER_FAILED;
     }
 
-  /* an internal LOB chain holds the plain value, not a disk image, and a streamed chain is applied (and cached)
-   * chunk by chunk: check that the chain from the head holds the whole value */
+  /* an internal LOB chain holds the value's units (internal_lob_unit.hpp), not a disk image, and a streamed chain is
+   * applied (and cached) chunk by chunk: check that the units from the head decode to the whole value. Every unit
+   * holds at least a byte, so a chain that loops ends at the size. */
   size = (kind == OR_OOS_KIND_BLOB) ? (length + 7) / 8 : length;
   offset = 0;
-  chunk = entry;
-  while (chunk != NULL && (DB_BIGINT) chunk->length <= size - offset)
+  unit = entry;
+  while (unit != NULL && offset < size && la_decode_sql_log_lob_unit (&unit, size - offset, &plain_length) == NO_ERROR)
     {
-      offset += chunk->length;
-      chunk = OID_ISNULL (&chunk->next_chunk_oid) ? NULL : la_lookup_oos_value (&chunk->next_chunk_oid);
+      offset += plain_length;
     }
-  if (chunk != NULL || offset != size)
+  if (unit != NULL || offset != size)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
 	      "OOS cached value length mismatches inline length");
@@ -7240,7 +7364,7 @@ la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * a
   lob.codeset = TP_DOMAIN_CODESET (att->domain);
   lob.length = length;
   lob.head = entry;
-  lob.read = la_read_sql_log_lob_chunk;
+  lob.read = la_read_sql_log_lob_unit;
 
   /* *INDENT-OFF* */
   try
@@ -7270,6 +7394,43 @@ bridge_la_oos_cache_store (const OID * oid, const char *data, int length)
 {
   return la_cache_oos_value (oid, &oid_Null_oid, data, length);
 }
+
+int
+bridge_la_oos_cache_store_chunk (const OID * oid, const OID * next_chunk_oid, const char *data, int length)
+{
+  return la_cache_oos_value (oid, next_chunk_oid, data, length);
+}
+
+/* *INDENT-OFF* */
+/* the bytes the SQL log reads for an internal LOB column whose stub holds packed_length */
+int
+bridge_la_sql_log_lob_bytes (const OID *oid, DB_BIGINT packed_length, TP_DOMAIN *domain, std::vector<char> &bytes)
+{
+  SM_ATTRIBUTE att;
+  int error;
+
+  memset (&att, 0, sizeof (att));
+  att.header.name = "lob";
+  att.domain = domain;
+  att.type = domain->type;
+  la_sql_log_lobs.clear ();
+  error = la_add_sql_log_lob (oid, packed_length, &att);
+  if (error == NO_ERROR)
+    {
+      const SL_LOB &lob = la_sql_log_lobs[0];
+      const void *chunk = lob.head;
+      const char *data;
+      int length;
+
+      while ((data = lob.read (&chunk, &length)) != NULL)
+	{
+	  bytes.insert (bytes.end (), data, data + length);
+	}
+    }
+  la_sql_log_lobs.clear ();
+  return error;
+}
+/* *INDENT-ON* */
 
 int
 bridge_la_oos_cache_resolve (const OID * oid, int length, TP_DOMAIN * domain, DB_VALUE * value)
@@ -11818,6 +11979,86 @@ la_record_end_is_stale (void)
   return la_is_done_state (log_hdr->ha_server_state) && la_Info.final_lsa < log_hdr->eof_lsa;
 }
 
+/*
+ * la_needs_recovering() - check whether the done the slave server holds for this applier is stale
+ *   return: true if the source is active or to-be-standby, or log was copied after a done on a dead source
+ *   log_hdr(in): a copy of the copied log header, taken under the cache mutex
+ *
+ * Note: a done on a standby or maintenance source is left alone when its log grows, or the state would go back
+ *       and forth.
+ */
+static bool
+la_needs_recovering (const LOG_HEADER * log_hdr)
+{
+  if (la_Info.done_source_state == HA_SERVER_STATE_NA)
+    {
+      return false;
+    }
+
+  if (log_hdr->ha_server_state == HA_SERVER_STATE_ACTIVE || log_hdr->ha_server_state == HA_SERVER_STATE_TO_BE_STANDBY)
+    {
+      return true;
+    }
+
+  return la_Info.done_source_state == HA_SERVER_STATE_DEAD && la_Info.final_lsa < log_hdr->eof_lsa;
+}
+
+/*
+ * la_notify_recovering() - take back the done the slave server holds, before the applier applies again
+ *   return: NO_ERROR or the error of the notification
+ *   log_hdr(in): the header copy la_needs_recovering judged
+ *
+ * Note: when the local server is already active, a promotion may have passed on the done, so this is logged if the
+ *       done came from a dead source and the source is now active, to-be-standby or still dead. It is a hint, not
+ *       proof: it also shows after a normal promotion when the old source restarts, some of its log is copied, and
+ *       it dies again before this applier sees it as a standby. A source back as a standby or in maintenance is
+ *       taken as a failback or a restart and not logged, so a switchover that ends before the take-back is missed.
+ *       The server state is read after the notification, so a promotion that starts later waits instead.
+ */
+static int
+la_notify_recovering (const LOG_HEADER * log_hdr)
+{
+  int error;
+  char buffer[1024];
+  int done_source_state = la_Info.done_source_state;
+  int source_state = log_hdr->ha_server_state;
+
+  error = boot_notify_ha_log_applier_state (HA_LOG_APPLIER_STATE_RECOVERING);
+  if (error != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_LA_FAILED_TO_CHANGE_STATE, 2,
+	      css_ha_applier_state_string (HA_LOG_APPLIER_STATE_DONE),
+	      css_ha_applier_state_string (HA_LOG_APPLIER_STATE_RECOVERING));
+      return error;
+    }
+
+  snprintf (buffer, sizeof (buffer), "change log apply state from '%s' to '%s'. last committed LSA: %lld|%d",
+	    css_ha_applier_state_string (HA_LOG_APPLIER_STATE_DONE),
+	    css_ha_applier_state_string (HA_LOG_APPLIER_STATE_RECOVERING),
+	    (long long int) la_Info.committed_lsa.pageid, (int) la_Info.committed_lsa.offset);
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+
+  la_Info.apply_state = HA_LOG_APPLIER_STATE_RECOVERING;
+  la_Info.done_source_state = HA_SERVER_STATE_NA;
+  /* la_change_state must judge again at the record end, or a source that is dead again there gets no done */
+  la_Info.last_is_end_of_record = false;
+
+  if (done_source_state == HA_SERVER_STATE_DEAD
+      && (source_state == HA_SERVER_STATE_ACTIVE || source_state == HA_SERVER_STATE_TO_BE_STANDBY
+	  || source_state == HA_SERVER_STATE_DEAD) && css_ha_server_state () == HA_SERVER_STATE_ACTIVE)
+    {
+      snprintf (buffer, sizeof (buffer), "%s is active and this applier takes back the done it reported when %s was "
+		"dead: a promotion may not have waited for the log copied since (applied up to %lld|%d, copied up to "
+		"%lld|%d)", la_slave_db_name, la_peer_host, (long long int) la_Info.final_lsa.pageid,
+		(int) la_Info.final_lsa.offset, (long long int) log_hdr->eof_lsa.load ().pageid,
+		(int) log_hdr->eof_lsa.load ().offset);
+      /* not ER_WARNING_SEVERITY: a warning is not logged unless error_log_warning is set */
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+    }
+
+  return NO_ERROR;
+}
+
 static int
 la_change_state (void)
 {
@@ -11976,6 +12217,8 @@ la_change_state (void)
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 
 	  la_Info.apply_state = new_state;
+	  la_Info.done_source_state =
+	    (new_state == HA_LOG_APPLIER_STATE_DONE) ? la_Info.act_log.log_hdr->ha_server_state : HA_SERVER_STATE_NA;
 	}
       else
 	{
@@ -12414,11 +12657,25 @@ la_lock_dbname (int *lockf_vdes, char *db_name, char *log_path)
 }
 
 
+/*
+ * la_unlock_dbname() - release the dbname lock; with clear_owner, give an applier of another source 60 s to take it
+ *   return: NO_ERROR or ER_FAILED
+ *   stale_hdr(out): if not NULL, the 60 s ends once the done the slave server holds is stale (la_needs_recovering),
+ *                   and stale_hdr gets the copied log header that showed it
+ *   ended_stale(out): with stale_hdr, whether the wait ended that way
+ */
 static int
-la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
+la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER * stale_hdr, bool * ended_stale)
 {
   int error = NO_ERROR;
   int result;
+  UINT64 deadline_ns;
+  static LOG_PAGE *hdr_page = NULL;
+
+  if (ended_stale != NULL)
+    {
+      *ended_stale = false;
+    }
 
   if ((*lockf_vdes) == NULL_VOLDES)
     {
@@ -12433,9 +12690,41 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
 
   la_Info.is_role_changed = false;
 
-  if (clear_owner)
+  if (!clear_owner)
+    {
+      return error;
+    }
+
+  if (stale_hdr != NULL && hdr_page == NULL)
+    {
+      hdr_page = (LOG_PAGE *) malloc (la_Info.act_log.db_logpagesize);
+    }
+
+  if (stale_hdr == NULL || hdr_page == NULL)
     {
       LA_SLEEP (60, 0);
+      return error;
+    }
+
+  /* the header is read into a page of its own: the apply workers re-read the shared one in place */
+  deadline_ns = la_monotonic_now_ns () + 60 * 1000000000ULL;
+  while (la_monotonic_now_ns () < deadline_ns && la_applier_need_shutdown == false)
+    {
+      LA_SLEEP (1, 0);
+
+      if (la_log_io_read_with_max_retries (la_Info.act_log.path, la_Info.act_log.log_vdes, hdr_page, 0,
+					   la_Info.act_log.db_logpagesize, 10) != NO_ERROR)
+	{
+	  /* the main loop reads the header next and ends the applier if it cannot */
+	  break;
+	}
+
+      if (la_needs_recovering ((LOG_HEADER *) hdr_page->area))
+	{
+	  memcpy ((void *) stale_hdr, hdr_page->area, sizeof (LOG_HEADER));
+	  *ended_stale = true;
+	  break;
+	}
     }
 
   return error;
@@ -12468,6 +12757,7 @@ la_init (const char *log_path, const int max_mem_size)
   LSA_SET_NULL (&la_Info.last_committed_rep_lsa);
 
   la_Info.last_deleted_archive_num = -1;
+  la_Info.done_source_state = HA_SERVER_STATE_NA;
   la_Info.is_role_changed = false;
   la_Info.is_apply_info_updated = false;
   la_Marker_cleanup_pending = false;
@@ -12660,7 +12950,7 @@ la_shutdown (void)
       int error;
       bool clear_owner = false;
 
-      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner);
+      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL, NULL);
       if (error == NO_ERROR)
 	{
 	  la_Info.db_lockf_vdes = NULL_VOLDES;
@@ -13811,6 +14101,8 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
   struct timeval time_commit;
   int last_nxarv_num = 0;
   bool clear_owner;
+  bool ended_stale;
+  LOG_HEADER stale_hdr;
   int now = 0, last_eof_time = 0;
   LOG_LSA last_eof_lsa;
   int time_commit_interval;
@@ -14085,16 +14377,13 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      last_nxarv_num = la_Info.act_log.log_hdr->nxarv_num;
 	    }
 
-	  if (remove_arv_interval_in_secs == 0)
+	  /* remove all that can go when a new archive is copied and, with the interval not 0, every interval: the
+	   * applied position may release archives after the last one is copied */
+	  if (last_nxarv_num != la_Info.act_log.log_hdr->nxarv_num
+	      || (remove_arv_interval_in_secs > 0
+		  && time (NULL) - la_Info.last_time_archive_deleted > remove_arv_interval_in_secs))
 	    {
-	      if (last_nxarv_num != la_Info.act_log.log_hdr->nxarv_num)
-		{
-		  max_arv_count_to_delete = INT_MAX;
-		}
-	    }
-	  else if (time (NULL) - la_Info.last_time_archive_deleted > remove_arv_interval_in_secs)
-	    {
-	      max_arv_count_to_delete = 1;
+	      max_arv_count_to_delete = INT_MAX;
 	    }
 
 	  if (max_arv_count_to_delete > 0)
@@ -14128,7 +14417,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		      && la_coordinator_drain_complete ())
 		    {
 		      clear_owner = true;
-		      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner);
+		      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL, NULL);
 		      assert_release (error == NO_ERROR);
 		    }
 		}
@@ -14140,6 +14429,18 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      last_eof_lsa = final_log_hdr.eof_lsa;
 	    }
 
+	  /* a stale done is taken back before anything is applied */
+	  if (la_needs_recovering (&final_log_hdr))
+	    {
+	      error = la_notify_recovering (&final_log_hdr);
+	      if (error != NO_ERROR)
+		{
+		  la_coordinator_exit ("notify_recovering", error);
+		  la_applier_need_shutdown = true;
+		  break;
+		}
+	    }
+
 	  /* check log hdr's master state */
 	  if (la_Info.apply_state == HA_LOG_APPLIER_STATE_DONE
 	      && (final_log_hdr.ha_server_state != HA_SERVER_STATE_ACTIVE)
@@ -14147,8 +14448,21 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	    {
 	      /* if there's no replication log to be applied, we should release dbname lock */
 	      clear_owner = true;
-	      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner);
+	      error =
+		la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, &stale_hdr, &ended_stale);
 	      assert_release (error == NO_ERROR);
+
+	      /* take the done back on the header that showed it stale, before the apply info is saved */
+	      if (ended_stale)
+		{
+		  error = la_notify_recovering (&stale_hdr);
+		  if (error != NO_ERROR)
+		    {
+		      la_coordinator_exit ("notify_recovering", error);
+		      la_applier_need_shutdown = true;
+		      break;
+		    }
+		}
 
 	      if (final_log_hdr.ha_server_state != HA_SERVER_STATE_DEAD)
 		{
@@ -14178,7 +14492,10 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 
 	      la_Info.apply_state = HA_LOG_APPLIER_STATE_RECOVERING;
 
-	      LA_SLEEP (1, 0);
+	      if (!ended_stale)
+		{
+		  LA_SLEEP (1, 0);
+		}
 	      continue;
 	    }
 
@@ -14547,7 +14864,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      /* everything read is applied: no record time is left held */
 	      la_coordinator_show_applied_record_time ();
 	      clear_owner = true;
-	      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner);
+	      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL, NULL);
 	      assert_release (error == NO_ERROR);
 	    }
 

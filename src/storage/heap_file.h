@@ -183,6 +183,18 @@ struct heap_scancache
     int insert_hint_l1_pos;	/* position of insert_hint_vpid in the bestspace L1 arrays, -1 if unknown;
 				 * lets bestspace::update_freespace skip the sweep over all shards */
     HEAP_SCAN_READ_MODE read_mode;	/* HEAP_SCAN_READ_COPY or HEAP_SCAN_READ_LOCAL_CACHE */
+    /* Changing oos_storage keeps the existing repr_id, so callers must invalidate via reset_oos_prep ()
+     * on class update/delete/switch and keep scan_cache scoped to one request under schema locks. */
+    OID oos_prep_class_oid;	/* class OID whose OOS preparation gate is cached below */
+    REPR_ID oos_prep_repr_id;	/* cached current representation id of oos_prep_class_oid */
+    bool oos_prep_has_force_outline;	/* true if any variable attribute of oos_prep_class_oid uses FORCE_OUTLINE */
+
+    void reset_oos_prep ()
+    {
+      OID_SET_NULL (&oos_prep_class_oid);
+      oos_prep_repr_id = NULL_REPRID;
+      oos_prep_has_force_outline = false;
+    }
 
     void start_area ();
     void end_area ();
@@ -649,6 +661,8 @@ extern int heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, 
 extern void heap_attrinfo_end (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info);
 extern int heap_attrinfo_switch_class (THREAD_ENTRY * thread_p, const OID * class_oid, HEAP_CACHE_ATTRINFO * attr_info);
 extern int heap_attrinfo_clear_dbvalues (HEAP_CACHE_ATTRINFO * attr_info);
+extern void heap_attrinfo_bind_unset_to_null (HEAP_CACHE_ATTRINFO * attr_info);
+extern int heap_attrvalue_ensure_oos_buf (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value, int needed_size);
 /* *INDENT-OFF* */
 extern int heap_attrinfo_read_dbvalues (THREAD_ENTRY * thread_p, const OID * inst_oid, RECDES * recdes,
 					HEAP_CACHE_ATTRINFO * attr_info, const heap_pending_record *pending = nullptr);

@@ -45,7 +45,8 @@ struct xcache_related_object
 {
   OID oid;
   LOCK lock;
-  int tcard;
+  int tcard;			/* heap pages of the class when the plan was compiled; < 0 = not checked */
+  INT64 nrows;			/* ... and its rows */
 };
 
 enum xcache_cleanup_reason
