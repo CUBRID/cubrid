@@ -920,7 +920,7 @@ disk_unformat (THREAD_ENTRY * thread_p, const char *vol_fullname)
 
 /*
  * disk_set_creation () - Change database creation information of the given volume
- *   return: NO_ERROR
+ *   return: NO_ERROR or an error. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG is found before the header is changed.
  *   volid(in): Volume identifier
  *   new_vol_fullname(in): New volume label/name
  *   new_dbcreation(in): New database creation time
@@ -1059,7 +1059,7 @@ error:
 
 /*
  * disk_set_link () - Link the given permanent volume with the previous permanent volume
- *   return: NO_ERROR
+ *   return: NO_ERROR or an error. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG is found before the header is changed.
  *   volid(in): Volume identifier
  *   next_volid (in): next volume identifier
  *   next_volext_fullname(in): next volume label/name
@@ -1467,8 +1467,11 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
        * file to remove; the caller ignores the error, so finish the cleanup below */
       ASSERT_ERROR_AND_SET (ret);
     }
-  /* we need to remove from volume info file too... the only way is to recreate it. */
-  (void) logpb_recreate_volume_info (thread_p);
+  /* we need to remove from volume info file too... the only way is to recreate it. a failure here is logged, but it
+   * must not replace the error that caused the rollback. */
+  er_stack_push ();
+  (void) logpb_recreate_volume_info (thread_p, true);
+  er_stack_pop ();
   log_append_dboutside_redo (thread_p, RVLOG_OUTSIDE_LOGICAL_REDO_NOOP, 0, NULL);
 
   return ret;
@@ -1671,70 +1674,76 @@ disk_rv_dump_init_map (FILE * fp, int length_ignore, void *data)
 }
 
 /*
- * disk_rv_set_creation_time () - Recover the modification of change creation stuff
- *   return: error code (redo: the relocated name does not fit)
+ * disk_rv_undoredo_set_creation_time () - Recover the modification of change creation stuff
+ *   return: NO_ERROR or the error of setting the volume name (e.g. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
  *   rcv(in): Recovery structure
- *   is_undo(in): an undo must not stop the restart, so it falls back to the logged name and keeps no error
+ *
+ * Note: This is the redo function. The header is not changed when the volume name does not fit in the header page.
+ *       The error stops the restart recovery instead of leaving a header that has the new creation information
+ *       without the new name. The undo function is disk_rv_undo_set_creation_time.
  */
-static int
-disk_rv_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is_undo)
+int
+disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_CHANGE_CREATION *change;
   const char *vol_fullname;
   char relocated_label[PATH_MAX];
-  int ret = NO_ERROR;
+  int error_code = NO_ERROR;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
   change = (DISK_RECV_CHANGE_CREATION *) rcv->data;
 
+  /* restoredb -u keeps the volumes in the restored directory, not at the logged path */
   vol_fullname = log_recovery_relocate_volume_label (change->vol_fullname, relocated_label);
   if (vol_fullname == NULL)
     {
-      if (!is_undo)
-	{
-	  ASSERT_ERROR_AND_SET (ret);
-	  return ret;
-	}
-      er_clear ();
-      vol_fullname = change->vol_fullname;
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  /* set the name first; it fails without changing the header when the name does not fit */
+  error_code = disk_vhdr_set_vol_fullname (vhdr, vol_fullname);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
     }
 
   memcpy (&vhdr->db_creation, &change->db_creation, sizeof (change->db_creation));
   memcpy (&vhdr->chkpt_lsa, &change->chkpt_lsa, sizeof (change->chkpt_lsa));
-  /* a relocated name can be longer than the logged one and not fit in the header */
-  ret = disk_vhdr_set_vol_fullname (vhdr, vol_fullname);
-  if (ret != NO_ERROR && is_undo)
-    {
-      er_clear ();
-      ret = NO_ERROR;
-    }
 
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
-  return ret;
-}
-
-/*
- * disk_rv_redo_set_creation_time () - Redo the modification of change creation stuff
- *   return: error code
- *   rcv(in): Recovery structure
- */
-int
-disk_rv_redo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
-{
-  return disk_rv_set_creation_time (thread_p, rcv, false);
+  return NO_ERROR;
 }
 
 /*
  * disk_rv_undo_set_creation_time () - Undo the modification of change creation stuff
- *   return: NO_ERROR
+ *   return: NO_ERROR or an error other than ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG
  *   rcv(in): Recovery structure
+ *
+ * Note: The old volume name may not fit any more, because the next volume name can be changed without logging
+ *       after this change (renamedb calls disk_set_link without logging). The header is then left as it is and the
+ *       error is only logged, as an error of undo stops the restart recovery at the same log record on every
+ *       restart and asserts in debug builds (log_rollback_record).
  */
 int
 disk_rv_undo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
-  return disk_rv_set_creation_time (thread_p, rcv, true);
+  int error_code;
+
+  error_code = disk_rv_undoredo_set_creation_time (thread_p, rcv);
+  if (error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
+    {
+      /* the error is in the error log; the header is not changed, but the caller sets the LSA of this undo on the
+       * page, so the page must be dirty */
+      er_clear ();
+      pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
+      return NO_ERROR;
+    }
+
+  return error_code;
 }
 
 /*
@@ -1755,68 +1764,72 @@ disk_rv_dump_set_creation_time (FILE * fp, int length_ignore, void *data)
 }
 
 /*
- * disk_rv_link () - Recover the link of a volume extension
- *   return: error code (redo: the relocated name does not fit)
+ * disk_rv_undoredo_link () - Recover the link of a volume extension
+ *   return: NO_ERROR or the error of setting the next volume name (e.g. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
  *   rcv(in): Recovery structure
- *   is_undo(in): an undo must not stop the restart, so it falls back to the logged name and keeps no error
+ *
+ * Note: This is the redo function. The header is not changed when the next volume name does not fit in the header
+ *       page. The error stops the restart recovery instead of leaving a header that has the next volume id without
+ *       the next volume name. The undo function is disk_rv_undo_link.
  */
-static int
-disk_rv_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is_undo)
+int
+disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_LINK_PERM_VOLUME *link;
   const char *next_vol_fullname;
   char relocated_label[PATH_MAX];
-  int ret = NO_ERROR;
+  int error_code = NO_ERROR;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
   link = (DISK_RECV_LINK_PERM_VOLUME *) rcv->data;
 
+  /* restoredb -u keeps the volumes in the restored directory, not at the logged path */
   next_vol_fullname = log_recovery_relocate_volume_label (link->next_vol_fullname, relocated_label);
   if (next_vol_fullname == NULL)
     {
-      if (!is_undo)
-	{
-	  ASSERT_ERROR_AND_SET (ret);
-	  return ret;
-	}
-      er_clear ();
-      next_vol_fullname = link->next_vol_fullname;
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  /* set the name first; it fails without changing the header when the name does not fit */
+  error_code = disk_vhdr_set_next_vol_fullname (vhdr, next_vol_fullname);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
     }
 
   vhdr->next_volid = link->next_volid;
-  /* a relocated name can be longer than the logged one and not fit in the header */
-  ret = disk_vhdr_set_next_vol_fullname (vhdr, next_vol_fullname);
-  if (ret != NO_ERROR && is_undo)
-    {
-      er_clear ();
-      ret = NO_ERROR;
-    }
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
-  return ret;
-}
-
-/*
- * disk_rv_redo_link () - Redo the link of a volume extension
- *   return: error code
- *   rcv(in): Recovery structure
- */
-int
-disk_rv_redo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
-{
-  return disk_rv_link (thread_p, rcv, false);
+  return NO_ERROR;
 }
 
 /*
  * disk_rv_undo_link () - Undo the link of a volume extension
- *   return: NO_ERROR
+ *   return: NO_ERROR or an error other than ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG
  *   rcv(in): Recovery structure
+ *
+ * Note: The header is left as it is and the error is only logged when the old next volume name does not fit,
+ *       as in disk_rv_undo_set_creation_time.
  */
 int
 disk_rv_undo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
-  return disk_rv_link (thread_p, rcv, true);
+  int error_code;
+
+  error_code = disk_rv_undoredo_link (thread_p, rcv);
+  if (error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
+    {
+      /* the error is in the error log; the header is not changed, but the caller sets the LSA of this undo on the
+       * page, so the page must be dirty */
+      er_clear ();
+      pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
+      return NO_ERROR;
+    }
+
+  return error_code;
 }
 
 /*
@@ -4686,7 +4699,7 @@ disk_rv_reserve_sectors (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   disk_log ("disk_rv_reserve_sectors", "reserved %d sectors in " PGBUF_PAGE_STATE_MSG ("sector table page")
 	    "\n\tstab_unit = " BIT64_HEXA_PRINT_FORMAT "\n\trv_unit = " BIT64_HEXA_PRINT_FORMAT,
-	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), *stab_unit, rv_unit);
+	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), (unsigned long long) *stab_unit, (unsigned long long) rv_unit);
 
   csect_exit (thread_p, CSECT_DISK_CHECK);
   return NO_ERROR;
@@ -4811,7 +4824,7 @@ disk_rv_unreserve_sectors (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   disk_log ("disk_rv_unreserve_sectors", "unreserved %d sectors in " PGBUF_PAGE_STATE_MSG ("sector table page")
 	    "\n\tstab_unit = " BIT64_HEXA_PRINT_FORMAT "\n\trv_unit = " BIT64_HEXA_PRINT_FORMAT,
-	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), *stab_unit, rv_unit);
+	    nsect, PGBUF_PAGE_STATE_ARGS (rcv->pgptr), (unsigned long long) *stab_unit, (unsigned long long) rv_unit);
 
   csect_exit (thread_p, CSECT_DISK_CHECK);
   return NO_ERROR;
@@ -6221,7 +6234,7 @@ disk_vhdr_trim_vol_remarks (DISK_VOLUME_HEADER * vhdr, int remarks_length, int t
 
 /*
  * disk_vhdr_set_vol_fullname () -
- *   return: NO_ERROR
+ *   return: NO_ERROR or ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
  *   vhdr(in):
  *   vol_fullname(in):
  */
@@ -6274,7 +6287,7 @@ disk_vhdr_set_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *vol_fullname)
 
 /*
  * disk_vhdr_set_next_vol_fullname () -
- *   return: NO_ERROR
+ *   return: NO_ERROR or ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
  *   vhdr(in):
  *   next_vol_fullname(in):
  */

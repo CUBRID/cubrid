@@ -1338,7 +1338,9 @@ qo_null_eval_expr (PARSER_CONTEXT * parser, PT_NODE * expr, QO_NULL_TARGET * tar
     case PT_SYS_CONNECT_BY_PATH:
     case PT_PATH_EXPR_SET:
     case PT_OID_OF_DUPLICATE_KEY:
-      /* can be other than NULL on a NULL operand, or reads another row */
+    case PT_DISK_SIZE:
+      /* can be other than NULL on a NULL operand, or reads another row; DISK_SIZE (NULL) is 0
+       * (fetch_op_disk_size (), CBRD-28746) */
       return QO_NULL_EVAL_ANY;
 
     case PT_LIKE_ESCAPE:
@@ -1392,8 +1394,13 @@ qo_null_eval (PARSER_CONTEXT * parser, PT_NODE * node, QO_NULL_TARGET * target)
       return qo_null_target_matches (parser, node, target) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_ANY;
 
     case PT_DOT_:
-      /* a path from a NULL object, as qo_replace_spec_name_null () takes it */
-      return qo_null_target_matches (parser, node->info.dot.arg2, target) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_ANY;
+      /* a path from a NULL object, as qo_replace_spec_name_null () takes it, or from a NULL column of the target */
+      if (qo_null_target_matches (parser, node->info.dot.arg2, target)
+	  || qo_null_eval (parser, node->info.dot.arg1, target) == QO_NULL_EVAL_UNKNOWN)
+	{
+	  return QO_NULL_EVAL_UNKNOWN;
+	}
+      return QO_NULL_EVAL_ANY;
 
     case PT_VALUE:
       return (node->type_enum == PT_TYPE_NULL) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_NOT_NULL;
@@ -2711,8 +2718,9 @@ struct qo_attr_under_expr_info
 };
 
 /*
- * qo_find_attr_under_expr () - parser_walk_tree () pre function: is the attribute an operand of an expression that
- *				computes a value (not a comparison or a logical connective)?
+ * qo_find_attr_under_expr () - parser_walk_tree () pre function: is the attribute an operand of an expression
+ *				     that computes a value (not a comparison or a logical connective)? A path
+ *				     attribute (PT_DOT_) matches an operand of the same path (pt_check_path_eq ())
  */
 static PT_NODE *
 qo_find_attr_under_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -2736,7 +2744,12 @@ qo_find_attr_under_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
   opd[2] = node->info.expr.arg3;
   for (k = 0; k < 3; k++)
     {
-      if (opd[k] != NULL && opd[k]->node_type == PT_NAME && pt_name_equal (parser, opd[k], info->attr))
+      if (opd[k] == NULL || opd[k]->node_type != info->attr->node_type)
+	{
+	  continue;
+	}
+      if (opd[k]->node_type == PT_NAME ? pt_name_equal (parser, opd[k], info->attr)
+	  : pt_check_path_eq (parser, opd[k], info->attr) == 0)
 	{
 	  info->found = true;
 	  *continue_walk = PT_STOP_WALK;
@@ -2744,6 +2757,49 @@ qo_find_attr_under_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	}
     }
   return node;
+}
+
+/*
+ * qo_keeps_bind_type () - CBRD-28825: can 'attr = ?' put the host variable in place of attr in the other terms?
+ *   return: false for a host variable bound with another type than attr when an expression of the WHERE clause
+ *	     computes with attr
+ *   parser(in):
+ *   attr(in): the reduced attribute
+ *   val(in): the reduceable constant
+ *   where(in): the terms of the WHERE clause
+ *
+ * Note: the copy of the host variable reads the bind's own value and type (its position's domain), while an
+ *   expression around attr keeps the domain attr gave it (a unary minus of NUMERIC(12,6)): the scan predicate then
+ *   computes with a value of another type than it was compiled for. A CHAR attr is not at risk: its copies read
+ *   the column's CHAR(n) from a position of their own (qo_bind_copy_domain ()). Where attr is compared as it is
+ *   (n = ? and n alone in the other terms), the copy is compared by its own type and the reduction stays. Keeping
+ *   the term unreduced gives up the derived sargs only; the equality still filters attr. attr is a column (PT_NAME)
+ *   or a path to one (PT_DOT_, o.r.n), which the reduction substitutes in the same way.
+ */
+static bool
+qo_keeps_bind_type (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val, PT_NODE * where)
+{
+  QO_ATTR_UNDER_EXPR_INFO info;
+  TP_DOMAIN *domain;
+  DB_TYPE bind_type;
+
+  if (val->node_type != PT_HOST_VAR || (attr->node_type != PT_NAME && attr->node_type != PT_DOT_)
+      || attr->type_enum == PT_TYPE_CHAR)
+    {
+      return true;
+    }
+  domain = (val->info.host_var.var_type == PT_HOST_IN && val->info.host_var.index >= 0)
+    ? pt_host_var_position_domain (parser, val->info.host_var.index) : NULL;
+  bind_type = (domain != NULL) ? TP_DOMAIN_TYPE (domain) : pt_type_enum_to_db (val->type_enum);
+  if (bind_type == pt_type_enum_to_db (attr->type_enum))
+    {
+      return true;
+    }
+
+  info.attr = attr;
+  info.found = false;
+  (void) parser_walk_tree (parser, where, qo_find_attr_under_expr, &info, NULL, NULL);
+  return !info.found;
 }
 
 /*
@@ -2788,6 +2844,49 @@ qo_keeps_attr_type (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val, PT_N
   info.found = false;
   (void) parser_walk_tree (parser, where, qo_find_attr_under_expr, &info, NULL, NULL);
   return !info.found;
+}
+
+/*
+ * qo_const_fits_column () - can the reduction cast constant val to the domain of column
+ *   return: false if the cast fails, as for a NUMERIC constant beyond the precision of the column.
+ *           true if the cast succeeds or the reduction does not cast
+ *   parser(in):
+ *   column(in): the reduced column
+ *   val(in): constant the column is equal to
+ *
+ * Note: A term whose constant does not fit is left as it is, and the comparison finds no equal value.
+ *       The conditions are the same as those of the cast at the end of qo_reduce_equality_terms ().
+ */
+static bool
+qo_const_fits_column (PARSER_CONTEXT * parser, PT_NODE * column, PT_NODE * val)
+{
+  TP_DOMAIN *dom;
+  DB_VALUE *dbval, dbval_res;
+  TP_DOMAIN_STATUS status;
+
+  if (!PT_IS_PARAMETERIZED_TYPE (column->type_enum) || !PT_IS_CONST_NOT_HOSTVAR (val))
+    {
+      return true;
+    }
+
+  dom = pt_node_to_db_domain (parser, column, NULL);
+  dom = tp_domain_cache (dom);
+  if (dom->precision > DB_MAX_LITERAL_PRECISION)
+    {
+      return true;
+    }
+
+  dbval = pt_value_to_db (parser, val);
+  if (dbval == NULL)
+    {
+      return true;
+    }
+
+  db_make_null (&dbval_res);
+  status = tp_value_cast_force (dbval, &dbval_res, dom, false);
+  pr_clear_value (&dbval_res);
+
+  return status == DOMAIN_COMPATIBLE;
 }
 
 /*
@@ -2930,8 +3029,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		}
 	      if (qo_is_reduceable_const (arg2))
 		{
-		  if (!qo_is_exact_compare_const (parser, arg1, arg2)
-		      || !qo_keeps_attr_type (parser, arg1, arg2, *orgp))
+		  if (!qo_is_exact_compare_const (parser, arg1, arg2) || !qo_keeps_attr_type (parser, arg1, arg2, *orgp)
+		      || !qo_keeps_bind_type (parser, arg1, arg2, *orgp) || !qo_const_fits_column (parser, arg1, arg2))
 		    {
 		      continue;
 		    }
@@ -3406,6 +3505,40 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  arg2->info.host_var.bind_copy = true;
 	}
 
+      if (arg2->node_type == PT_HOST_VAR && arg2->info.host_var.pads_to == NULL && col == NULL
+	  && arg1->type_enum != PT_TYPE_MAYBE && arg1->type_enum != PT_TYPE_NONE
+	  && (parser->flag.is_generating_merge_xasl
+	      || (parser->host_var_derived_from != NULL && !parser->flag.host_var_derive_later)))
+	{
+	  /* CBRD-28603: the SELECT that XASL generation builds for MERGE reduces the ON equality into the UPDATE WHERE
+	   * only here, in a translation whose derived positions the execution does not fill, as a later translation
+	   * makes none. The copy would hand its context the value of its position - as the user bound it, or as the
+	   * comparison's rule cast converted it: substr (c, ?, 1) with NUMERIC 1 or '1' failed where the column it
+	   * stands for is INTEGER. The copy reads the value as the column's type, converted by the server, whatever
+	   * type each execution binds. A derived table's constant column (select ? k) is the bind itself and has no
+	   * type of its own to read it as: its copies stay as they are */
+	  if (!copy_arg2)
+	    {
+	      if ((temp = parser_copy_tree (parser, arg2)) == NULL)
+		{
+		  PT_ERRORm (parser, arg2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		  *wherep = save_where_next;
+		  continue;	/* give up */
+		}
+	      arg2 = temp;
+	      copy_arg2 = true;
+	    }
+	  temp = pt_wrap_with_cast_op (parser, arg2, arg1->type_enum, TP_FLOATING_PRECISION_VALUE, 0, arg1->data_type);
+	  if (temp == NULL)
+	    {
+	      PT_ERRORm (parser, arg2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      parser_free_tree (parser, arg2);
+	      *wherep = save_where_next;
+	      continue;		/* give up */
+	    }
+	  arg2 = temp;
+	}
+
       /* replace 'arg1' in '*wherep' with 'arg2' with location checking */
       temp = pt_get_end_path_node (arg1);
 
@@ -3698,6 +3831,33 @@ qo_reduce_equality_terms_post (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 }
 
 /*
+ * qo_retype_moved_minus () - give the minus that qo_converse_sarg_terms () moves from an attribute onto a constant
+ *				the type of that constant
+ *   return: void
+ *   parser(in):
+ *   minus(in/out): the PT_UNARY_MINUS node, now over the constant
+ *   constant(in): its new operand
+ *
+ * Note: the node was typed for -attr. Its type_enum is computed again later, but its data_type is not: a NUMERIC
+ *	 attribute left the precision and scale of a NUMERIC on the minus of an integer constant, constant folding copied
+ *	 that data_type onto the folded value, and the XASL took a NUMERIC domain for a BIGINT value (CBRD-28800).
+ */
+static void
+qo_retype_moved_minus (PARSER_CONTEXT * parser, PT_NODE * minus, PT_NODE * constant)
+{
+  minus->type_enum = constant->type_enum;
+  if (minus->data_type != NULL)
+    {
+      parser_free_tree (parser, minus->data_type);
+      minus->data_type = NULL;
+    }
+  if (constant->data_type != NULL)
+    {
+      minus->data_type = parser_copy_tree_list (parser, constant->data_type);
+    }
+}
+
+/*
  * qo_converse_sarg_terms () -
  *   return:
  *   parser(in):
@@ -3963,6 +4123,7 @@ qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where, bool in_tree)
 		      arg1->info.expr.arg1 = arg2;
 		      dnf_node->info.expr.arg2 = arg1;
 		    }
+		  qo_retype_moved_minus (parser, arg1, arg2);
 		}
 	      else if (op_type != 0 && arg2_arg1
 		       && ((pt_is_attr (arg2_arg1) || pt_is_function_index_expression (arg2_arg1))
@@ -3989,6 +4150,7 @@ qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where, bool in_tree)
 		      arg2->info.expr.arg1 = arg1;
 		      dnf_node->info.expr.arg1 = arg2;
 		    }
+		  qo_retype_moved_minus (parser, arg2, arg1);
 		}
 	      else
 		{
@@ -4455,7 +4617,7 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
   find_attr = (pt_is_attr (start->info.expr.arg2) || pt_is_function_index_expression (start->info.expr.arg2));
 
   arg_prior_start = start->info.expr.arg1;	/* original value */
-  if (arg_prior_start->info.expr.op == PT_PRIOR)
+  if (pt_is_expr_node (arg_prior_start) && arg_prior_start->info.expr.op == PT_PRIOR)
     {
       arg_prior_start = arg_prior_start->info.expr.arg1;
     }

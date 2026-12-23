@@ -221,6 +221,7 @@ static int parser_id = 1;
 
 static PARSER_NODE_BLOCK *parser_create_node_block (const PARSER_CONTEXT * parser);
 static void pt_free_node_pool (PARSER_CONTEXT * parser);
+static void pt_free_node (const PARSER_CONTEXT * parser, PT_NODE * node, bool free_spec);
 static PARSER_STRING_BLOCK *parser_create_string_block (PARSER_CONTEXT * parser, const int length);
 static void pt_free_one_string_block (PARSER_CONTEXT * parser, PARSER_STRING_BLOCK * block);
 static PARSER_STRING_BLOCK *pt_find_block_by_last_string (const PARSER_CONTEXT * parser, const char *old_string);
@@ -629,6 +630,13 @@ pt_append_bytes_for (PARSER_CONTEXT * parser, PARSER_VARCHAR * old_string, const
       return old_string;
     }
 
+  if (new_tail_length < 0 || old_string->length > DB_MAX_STRING_LENGTH - new_tail_length)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2, DB_MAX_STRING_LENGTH,
+	      DB_MAX_STRING_LENGTH);
+      return NULL;
+    }
+
   /* here, you know you have two non-NULL pointers */
   string = pt_find_block_by_last_string (parser, (char *) old_string);
 
@@ -717,9 +725,40 @@ parser_free_node_resources (PT_NODE * node)
  * This only makes this memory eligible for re-use
  * by the current parser. To return memory to virtual memory pool,
  * pt_free_nodes or parser_free_parser should be called.
+ * A PT_SPEC is kept (see parser_free_node_or_spec ()).
  */
 void
 parser_free_node (const PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  pt_free_node (parser, node, false);
+}
+
+/*
+ * parser_free_node_or_spec () - parser_free_node () that returns a PT_SPEC to the pool too
+ *   return:
+ *   parser(in):
+ *   node(in): a node no name refers to by the id of a spec any more
+ *
+ * Note :
+ * parser_free_node () keeps a PT_SPEC: a spec takes its own address as its id, and a name that still holds the id of
+ * a freed spec would find another spec that took the same memory. Free a PT_SPEC here only when no name outside what
+ * is freed holds its id, as in a copy of a statement made for one execution (CBRD-27976).
+ */
+void
+parser_free_node_or_spec (const PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  pt_free_node (parser, node, true);
+}
+
+/*
+ * pt_free_node () - Return this node to this parser's node memory pool
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   free_spec(in): a PT_SPEC is returned too; otherwise it is kept
+ */
+static void
+pt_free_node (const PARSER_CONTEXT * parser, PT_NODE * node, bool free_spec)
 {
   PARSER_NODE_POOL *pool = parser->node_pool;
 
@@ -731,7 +770,7 @@ parser_free_node (const PARSER_CONTEXT * parser, PT_NODE * node)
 
   assert_release (node->node_type != PT_LAST_NODE_NUMBER);
 
-  if (node->node_type == PT_SPEC)
+  if (node->node_type == PT_SPEC && !free_spec)
     {
       /* prevent same spec_id on a parser tree */
       return;
@@ -995,6 +1034,20 @@ parser_create_parser (void)
   parser_init_func_vectors ();
 #endif /* !SERVER_MODE */
 
+#if !defined (SERVER_MODE) && !defined (NDEBUG)
+  {
+    /* a debug build checks once that no operator or function is classified inconsistently */
+    static bool eval_prop_checked = false;
+
+    if (!eval_prop_checked)
+      {
+	eval_prop_checked = true;
+	assert (pt_eval_prop_self_check_ops () == 0);
+	assert (pt_eval_prop_self_check_funcs () == 0);
+      }
+  }
+#endif /* !SERVER_MODE && !NDEBUG */
+
 #if defined(SERVER_MODE)
   rv = pthread_mutex_lock (&parser_id_lock);
 #endif /* SERVER_MODE */
@@ -1069,6 +1122,9 @@ parser_free_parser (PARSER_CONTEXT * parser)
   /* free remote dblink cols */
   pt_free_dblink_remote_cols (parser);
 
+  /* give back the DB_VALUEs held by the rehydrated CDTs; the registry itself is parser memory */
+  pt_cdt_registry_free (parser);
+
   /* free the queries pt_to_false_subquery () folded and kept for printing, and the values of their nodes */
   if (parser->false_queries != NULL)
     {
@@ -1128,6 +1184,7 @@ parser_free_parser (PARSER_CONTEXT * parser)
     {
       free_and_init (parser->static_sql_host_vars);
     }
+  parser->static_sql_host_var_count = 0;
 
   /* INTO labels of a static SQL which have not been taken by the caller (e.g. on a compile error) */
   if (parser->external_into_label)

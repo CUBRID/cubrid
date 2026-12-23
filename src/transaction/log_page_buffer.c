@@ -280,33 +280,6 @@ typedef struct
   int item_count;
 } ARV_LOG_PAGE_INFO_TABLE;
 
-/* The log of the database that restoredb is about to write over, read before the log manager starts: the active log
- * through the descriptor that logpb_find_header_parameters () mounted, the archives one at a time. The fields of the
- * active log header that the scan uses are copied from its header page. */
-typedef struct logpb_restore_log_scan LOGPB_RESTORE_LOG_SCAN;
-struct logpb_restore_log_scan
-{
-  INT64 db_creation;		/* creation time of the database, in the active log header */
-  LOG_LSA eof_lsa;		/* the end of the log in the header; behind the log after a crash */
-  LOG_PAGEID fpageid;		/* logical page at physical page 1 of the active log */
-  LOG_PAGEID nxarv_pageid;	/* the first page that is not archived */
-  DKNPAGES npages;		/* pages of the active log, the header page apart */
-  int nxarv_num;		/* number of the next archive */
-  LOG_PAGE *page;		/* the page read last */
-  int arv_vdes;			/* the archive opened last, or NULL_VOLDES */
-  DKNPAGES arv_file_npages;	/* pages in the file of that archive */
-  LOG_ARV_HEADER arv_hdr;	/* the header of that archive */
-};
-
-/* a barrier postpone of a no-logging index build (RVBT_NO_LOGGING_INDEX_DURABLE) whose transaction has not ended yet in
- * the scanned log */
-typedef struct logpb_restore_barrier LOGPB_RESTORE_BARRIER;
-struct logpb_restore_barrier
-{
-  TRANID trid;
-  LOG_LSA lsa;
-};
-
 
 #define LOG_MAX_LOGINFO_LINE (PATH_MAX * 4)
 
@@ -350,6 +323,7 @@ static void logpb_archive_active_log (THREAD_ENTRY * thread_p);
 static int logpb_remove_archive_logs_internal (THREAD_ENTRY * thread_p, int first, int last, const char *info_reason);
 static void logpb_append_archives_removed_to_log_info (int first, int last, const char *info_reason);
 static int logpb_verify_length (const char *db_fullname, const char *log_path, const char *log_prefix);
+static bool logpb_write_volume_info_entry (FILE * volinfo_fp, VOLID volid, const char *vol_fullname);
 static int logpb_backup_for_volume (THREAD_ENTRY * thread_p, VOLID volid, LOG_LSA * chkpt_lsa,
 				    FILEIO_BACKUP_SESSION * session, bool only_updated);
 static int logpb_update_backup_volume_info (const char *bkupinfo_file_name);
@@ -378,13 +352,6 @@ static void logpb_dump_runtime (FILE * outfp);
 static void logpb_initialize_log_buffer (LOG_BUFFER * log_buffer_p, LOG_PAGE * log_pg);
 
 static int logpb_check_stop_at_time (FILEIO_BACKUP_SESSION * session, time_t stop_at, time_t backup_time);
-static bool logpb_restore_scan_open_archive (THREAD_ENTRY * thread_p, LOGPB_RESTORE_LOG_SCAN * scan, int arv_num);
-static bool logpb_restore_scan_fetch_page (THREAD_ENTRY * thread_p, LOGPB_RESTORE_LOG_SCAN * scan, LOG_PAGEID pageid);
-static bool logpb_restore_scan_read_body (THREAD_ENTRY * thread_p, LOGPB_RESTORE_LOG_SCAN * scan,
-					  const LOG_LSA * rec_lsa, void *body, size_t body_size);
-static int logpb_restore_check_no_logging_index (THREAD_ENTRY * thread_p, const char *db_fullname,
-						 const LOG_LSA * top_level_start_log_end_lsa, INT64 db_creation,
-						 time_t stopat);
 static void logpb_write_toflush_pages_to_archive (THREAD_ENTRY * thread_p);
 static int logpb_add_archive_page_info (THREAD_ENTRY * thread_p, int arv_num, LOG_PAGEID start_page,
 					LOG_PAGEID end_page);
@@ -960,7 +927,7 @@ logpb_locate_page (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, PAGE_FETCH_MODE f
     {
       assert (fetch_mode == OLD_PAGE);
       assert (log_bufptr->pageid == pageid);
-      logpb_log ("logpb_locate_page using log buffer entry for pageid = %lld", pageid);
+      logpb_log ("logpb_locate_page using log buffer entry for pageid = %lld", (long long int) pageid);
     }
 
   perfmon_inc_stat (thread_p, PSTAT_LOG_NUM_FETCHES);
@@ -1452,7 +1419,8 @@ logpb_initialize_header (THREAD_ENTRY * thread_p, LOG_HEADER * loghdr, const cha
     {
       loghdr->prefix_name[0] = '\0';
     }
-  loghdr->vacuum_last_blockid = 0;
+  /* vacuum has processed no block of a new log, not even block 0 */
+  loghdr->vacuum_last_blockid = VACUUM_NULL_LOG_BLOCKID;
   loghdr->is_restore_incomplete = 0;
 
   for (i = 0; i < FILEIO_BACKUP_UNDEFINED_LEVEL; i++)
@@ -2125,7 +2093,7 @@ logpb_read_page_from_file (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, LOG_CS_AC
 	  if (thread_p != NULL && thread_p->type == TT_VACUUM_MASTER)
 	    {
 	      vacuum_er_log_error (VACUUM_ER_LOG_MASTER | VACUUM_ER_LOG_ARCHIVES,
-				   "Failed to fetch page %lld from archives.", pageid);
+				   "Failed to fetch page %lld from archives.", (long long int) pageid);
 	    }
 #endif /* SERVER_MODE */
 	  goto error;
@@ -2164,7 +2132,7 @@ logpb_read_page_from_file (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, LOG_CS_AC
 		      if (thread_p != NULL && thread_p->type == TT_VACUUM_MASTER)
 			{
 			  vacuum_er_log_error (VACUUM_ER_LOG_MASTER | VACUUM_ER_LOG_ARCHIVES,
-					       "Failed to fetch page %lld from archives.", pageid);
+					       "Failed to fetch page %lld from archives.", (long long int) pageid);
 			}
 #endif /* SERVER_MODE */
 		      goto error;
@@ -2840,9 +2808,9 @@ logpb_next_append_page (THREAD_ENTRY * thread_p, LOG_SETDIRTY current_setdirty)
 
 #if defined(CUBRID_DEBUG)
   er_log_debug (ARG_FILE_LINE,
-		"log_next_append_page: new page id(%lld) total_append_page_count(%ld)"
-		" num_toflush(%d) use_append_page_sec(%f) need_flush(%d) commit_count(%ld)"
-		" total_commit_count(%ld)\n", (int) log_Stat.last_append_pageid, log_Stat.total_append_page_count,
+		"log_next_append_page: new page id(%lld) total_append_page_count(%lu)"
+		" num_toflush(%d) use_append_page_sec(%f) need_flush(%d) commit_count(%lu)"
+		" total_commit_count(%lu)\n", (long long) log_Stat.last_append_pageid, log_Stat.total_append_page_count,
 		flush_info->num_toflush, log_Stat.use_append_page_sec, need_flush,
 		log_Stat.last_commit_count_while_using_a_page, log_Stat.total_commit_count_while_using_a_page);
 #endif /* CUBRID_DEBUG */
@@ -3078,10 +3046,10 @@ logpb_append_next_record (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * node)
   log_Gl.append.appending_page_tde_encrypted = prior_is_tde_encrypted (node);
 
   logpb_log ("logpb_append_next_record: append a record\n"
-	     "log_Gl.hdr.append_lsa.offset = %d, total record size = %d, TDE-encryption = %d\n",
-	     log_Gl.hdr.append_lsa.load ().offset,
-	     sizeof (LOG_RECORD_HEADER) + node->data_header_length + node->ulength + node->rlength,
-	     log_Gl.append.appending_page_tde_encrypted);
+	     "log_Gl.hdr.append_lsa.offset = %d, total record size = %llu, TDE-encryption = %d\n",
+	     (int) log_Gl.hdr.append_lsa.load ().offset,
+	     (unsigned long long) (sizeof (LOG_RECORD_HEADER) + node->data_header_length + node->ulength
+				   + node->rlength), log_Gl.append.appending_page_tde_encrypted);
 
 
   log_Pb.append_lsa = log_Gl.hdr.append_lsa.load ();
@@ -3465,9 +3433,9 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   if (log_Gl.append.get_nxio_lsa ().pageid != logpb_get_page_id (flush_info->toflush[0]))
     {
       er_log_debug (ARG_FILE_LINE,
-		    "logpb_flush_all_append_pages: SYSTEM ERROR\n  NXIO_PAGE %d does not seem the same as next free"
-		    " append page %d to flush\n", log_Gl.append.get_nxio_lsa ().pageid,
-		    logpb_get_page_id (flush_info->toflush[0]));
+		    "logpb_flush_all_append_pages: SYSTEM ERROR\n  NXIO_PAGE %lld does not seem the same as next free"
+		    " append page %lld to flush\n", (long long) log_Gl.append.get_nxio_lsa ().pageid,
+		    (long long) logpb_get_page_id (flush_info->toflush[0]));
       goto error;
     }
 #endif /* CUBRID_DEBUG */
@@ -3689,7 +3657,8 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 	      /* found dirty */
 	      break;
 	    }
-	  logpb_log ("logpb_flush_all_append_pages: skip flushing not dirty page %lld.\n", bufptr->pageid);
+	  logpb_log ("logpb_flush_all_append_pages: skip flushing not dirty page %lld.\n",
+		     (long long int) bufptr->pageid);
 	}
       if (i == flush_info->num_toflush)
 	{
@@ -3972,12 +3941,12 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   log_Stat.total_commit_count_in_flush_pages += log_Stat.last_commit_count_in_flush_pages;
 
   er_log_debug (ARG_FILE_LINE,
-		"logpb_flush_all_append_pages: flush page(%ld / %d / %ld) avg flush count(%f), avg flush sec(%f)"
+		"logpb_flush_all_append_pages: flush page(%lu / %d / %d) avg flush count(%f), avg flush sec(%f)"
 		"commit count(%ld) avg commit count(%f)\n", log_Stat.last_flush_count_by_trans, dirty_page_count,
 		curr_flush_count,
 		(double) log_Stat.total_flush_count_by_trans / log_Stat.flushall_append_pages_call_count,
 		log_Stat.total_flush_sec_by_trans / log_Stat.flushall_append_pages_call_count, commit_count,
-		log_Stat.total_commit_count_in_flush_pages / log_Stat.flushall_append_pages_call_count);
+		(double) log_Stat.total_commit_count_in_flush_pages / log_Stat.flushall_append_pages_call_count);
 #endif /* CUBRID_DEBUG */
 
   pthread_mutex_unlock (&flush_info->flush_mutex);
@@ -4742,7 +4711,10 @@ logpb_create_log_info (const char *logname_info, const char *db_fullname)
 	  return;
 	}
 
+      /* No reader uses this entry. A failure to add it is logged but not kept, since the caller goes on */
+      er_stack_push ();
       (void) logpb_add_volume (db_fullname, LOG_DBLOG_INFO_VOLID, logname_info, DISK_UNKNOWN_PURPOSE);
+      er_stack_pop ();
     }
 }
 
@@ -4874,6 +4846,31 @@ logpb_find_volume_info_exist (void)
 }
 
 /*
+ * logpb_write_volume_info_entry - Write an entry to the volume information and close the file
+ *
+ * return: true if the entry is written; otherwise false, and errno is the one of the first failure
+ *
+ *   volinfo_fp(in): Volume information file; it is closed in any case
+ *   volid(in): Volume identifier of the entry
+ *   vol_fullname(in): Volume name of the entry
+ */
+static bool
+logpb_write_volume_info_entry (FILE * volinfo_fp, VOLID volid, const char *vol_fullname)
+{
+  int write_errno;
+
+  if (fprintf (volinfo_fp, "%4d %s\n", volid, vol_fullname) < 0 || fflush (volinfo_fp) != 0)
+    {
+      write_errno = errno;
+      (void) fclose (volinfo_fp);
+      errno = write_errno;
+      return false;
+    }
+
+  return fclose (volinfo_fp) == 0;
+}
+
+/*
  * logpb_create_volume_info - Create the volume information and add first volume
  *
  * return: NO_ERROR or error code
@@ -4903,8 +4900,8 @@ logpb_create_volume_info (const char *db_fullname)
   if (volinfo_fp == NULL)
     {
       /* Unable to create the database volume information */
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname, db_fullname,
-			   er_get_msglog_filename ());
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname,
+			   (db_fullname != NULL) ? db_fullname : log_Db_fullname, er_get_msglog_filename ());
       return ER_BO_CANNOT_CREATE_VOL;
     }
   /*
@@ -4912,10 +4909,14 @@ logpb_create_volume_info (const char *db_fullname)
    * the active log and the first volume of the database
    * in the volume information file
    */
-  fprintf (volinfo_fp, "%4d %s\n", LOG_DBVOLINFO_VOLID, volinfo_fullname);
-
-  fflush (volinfo_fp);
-  fclose (volinfo_fp);
+  if (!logpb_write_volume_info_entry (volinfo_fp, LOG_DBVOLINFO_VOLID, volinfo_fullname))
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname,
+			   (db_fullname != NULL) ? db_fullname : log_Db_fullname, er_get_msglog_filename ());
+      /* The file is truncated and its entry is not written: do not leave it */
+      (void) remove (volinfo_fullname);
+      return ER_BO_CANNOT_CREATE_VOL;
+    }
 
   return NO_ERROR;
 }
@@ -4925,10 +4926,16 @@ logpb_create_volume_info (const char *db_fullname)
  *
  * return: NO_ERROR if all OK, ER_ status otherwise
  *
+ *   keep_unopened(in): true to keep the file when it cannot be opened for writing. The undo of a volume add passes
+ *                      true: the file holds the list it had before the add, with at most one more entry for the
+ *                      volume being removed. The next restart detects that entry and recreates the file. A caller
+ *                      at restart passes false: it recreates the file because the list in it is wrong, so the file
+ *                      is removed.
+ *
  * NOTE: Recreate the database volume information from the internal information that is stored in each volume.
  */
 int
-logpb_recreate_volume_info (THREAD_ENTRY * thread_p)
+logpb_recreate_volume_info (THREAD_ENTRY * thread_p, bool keep_unopened)
 {
   VOLID volid = LOG_DBFIRST_VOLID;	/* Current volume identifier */
   VOLID next_volid = LOG_DBFIRST_VOLID;	/* Next volume identifier */
@@ -4938,6 +4945,11 @@ logpb_recreate_volume_info (THREAD_ENTRY * thread_p)
   error_code = logpb_create_volume_info (NULL);
   if (error_code != NO_ERROR)
     {
+      if (keep_unopened)
+	{
+	  /* The file is as it was, since it could not be opened, or it is already removed */
+	  return error_code;
+	}
       goto error;
     }
   if (logpb_add_volume (NULL, LOG_DBLOG_INFO_VOLID, log_Name_info, DISK_UNKNOWN_PURPOSE) != LOG_DBLOG_INFO_VOLID)
@@ -4983,6 +4995,9 @@ logpb_recreate_volume_info (THREAD_ENTRY * thread_p)
 
   /* ****** */
 error:
+  /* The list is partial, or wrong for a caller at restart. Remove the file, so that it is created again on restart:
+   * boot_find_rest_permanent_volumes () cannot tell a partial list from a complete one when the database has one volume,
+   * and it trusts a wrong list whose volumes it can mount. */
   (void) remove (log_Name_volinfo);
   return error_code;
 }
@@ -5019,23 +5034,55 @@ logpb_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volf
 	  volinfo_fullname = log_Name_volinfo;
 	}
 
+      /* Write information about this volume in the volume information file */
       volinfo_fp = fopen (volinfo_fullname, "a");
-      if (volinfo_fp != NULL)
+      if (volinfo_fp != NULL && logpb_write_volume_info_entry (volinfo_fp, new_volid, new_volfullname))
 	{
-	  /* Write information about this volume in the volume information file */
-	  fprintf (volinfo_fp, "%4d %s\n", new_volid, new_volfullname);
-	  fflush (volinfo_fp);
-	  fclose (volinfo_fp);
-
 	  return new_volid;
 	}
       else
 	{
+	  /* Unable to add the volume to the database volume information */
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname,
+			       (db_fullname != NULL) ? db_fullname : log_Db_fullname, er_get_msglog_filename ());
 	  return NULL_VOLID;
 	}
     }
 
   return new_volid;
+}
+
+/*
+ * logpb_try_add_volume - Add a new volume entry to the volume information, for a caller that goes on after a failure
+ *
+ * return: nothing
+ *
+ *   db_fullname(in): Full name of the database; NULL for the current one
+ *   new_volid(in): New volume identifier
+ *   new_volfullname(in): New volume name
+ *   new_volpurpose(in): Purpose of new volume
+ *   is_volinfo_written(in/out): Whether every entry so far is written. It becomes false at the first failure, and the
+ *                               entries after it are skipped.
+ *
+ * NOTE: The rename of a database and the recreation of its log cannot be undone half way, so a failure here does not stop
+ *       them. Its error is logged but not kept. The caller removes the file at its end if an entry is not written, so
+ *       that restart recreates it from the volume links.
+ */
+void
+logpb_try_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
+		      DISK_VOLPURPOSE new_volpurpose, bool * is_volinfo_written)
+{
+  if (!*is_volinfo_written)
+    {
+      return;
+    }
+
+  er_stack_push ();
+  if (logpb_add_volume (db_fullname, new_volid, new_volfullname, new_volpurpose) != new_volid)
+    {
+      *is_volinfo_written = false;
+    }
+  er_stack_pop ();
 }
 
 /*
@@ -6138,7 +6185,7 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 	}
     }
 
-  log_archive_er_log ("logpb_archive_active_log, arvhdr->fpageid = %lld\n", arvhdr->fpageid);
+  log_archive_er_log ("logpb_archive_active_log, arvhdr->fpageid = %lld\n", (long long int) arvhdr->fpageid);
 
   error_code = logpb_set_page_checksum (thread_p, malloc_arv_hdr_pgptr);
   if (error_code != NO_ERROR)
@@ -6336,8 +6383,8 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 	}
     }
 
-  log_archive_er_log ("logpb_archive_active_log end, arvhdr->fpageid = %lld, arvhdr->npages = %d\n", arvhdr->fpageid,
-		      arvhdr->npages);
+  log_archive_er_log ("logpb_archive_active_log end, arvhdr->fpageid = %lld, arvhdr->npages = %d\n",
+		      (long long int) arvhdr->fpageid, arvhdr->npages);
 
   free_and_init (malloc_arv_hdr_pgptr);
 
@@ -6465,8 +6512,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 
   if ((log_Gl.hdr.nxarv_num - (log_Gl.hdr.last_deleted_arv_num + 1)) > num_remove_arv_num)
     {
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_MAX_ARCHIVES_HAS_BEEN_EXCEEDED, 1, num_remove_arv_num);
-
       /* Remove the log archives at this point */
       first_arv_num_to_delete = log_Gl.hdr.last_deleted_arv_num + 1;
       last_arv_num_to_delete = log_Gl.hdr.nxarv_num - num_remove_arv_num;
@@ -6475,7 +6520,8 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	{
 	  last_arv_num_to_delete = MIN (last_arv_num_to_delete, log_Gl.hdr.last_arv_num_for_syscrashes);
 	}
-      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld", vacuum_first_pageid);
+      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld",
+		     (long long int) vacuum_first_pageid);
       if (vacuum_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (vacuum_first_pageid))
 	{
 	  min_arv_required_for_vacuum = logpb_get_archive_number (thread_p, vacuum_first_pageid);
@@ -6496,7 +6542,7 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	{
 	  cdc_first_pageid = cdc_min_log_pageid_to_keep ();
 
-	  _er_log_debug (ARG_FILE_LINE, "First log pageid in cdc data is %lld", cdc_first_pageid);
+	  _er_log_debug (ARG_FILE_LINE, "First log pageid in cdc data is %lld", (long long int) cdc_first_pageid);
 	  if (cdc_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (cdc_first_pageid))
 	    {
 	      min_arv_required_for_cdc = logpb_get_cdc_arv_num_for_pageid (thread_p, cdc_first_pageid);
@@ -6541,7 +6587,8 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	    {
 	      flashback_first_pageid = flashback_min_log_pageid_to_keep ();
 
-	      _er_log_debug (ARG_FILE_LINE, "First log pageid for flashback is %lld", flashback_first_pageid);
+	      _er_log_debug (ARG_FILE_LINE, "First log pageid for flashback is %lld",
+			     (long long int) flashback_first_pageid);
 
 	      if (flashback_first_pageid != NULL_LOG_PAGEID && logpb_is_page_in_archive (flashback_first_pageid))
 		{
@@ -6583,6 +6630,11 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
       last_arv_num_to_delete--;
       if (last_arv_num_to_delete >= first_arv_num_to_delete)
 	{
+	  /* only when archives go: the daemon also runs every remove_log_archive_interval_in_secs seconds, while a
+	   * protection may keep the archives over the limit for long */
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_MAX_ARCHIVES_HAS_BEEN_EXCEEDED, 1,
+		  num_remove_arv_num);
+
 	  log_Gl.hdr.last_deleted_arv_num = last_arv_num_to_delete;
 
 #if defined (SA_MODE)
@@ -6606,8 +6658,8 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	{
 	  /* this is too problematic not to log in server error log too! */
 	  _er_log_debug (ARG_FILE_LINE, "Purge archives starting with %d and up until %d; "
-			 "vacuum_first_pageid = %d, last_arv_num_for_syscrashes = %d",
-			 first_arv_num_to_delete, last_arv_num_to_delete, vacuum_first_pageid,
+			 "vacuum_first_pageid = %lld, last_arv_num_for_syscrashes = %d",
+			 first_arv_num_to_delete, last_arv_num_to_delete, (long long int) vacuum_first_pageid,
 			 log_Gl.hdr.last_arv_num_for_syscrashes);
 	}
 
@@ -6776,8 +6828,10 @@ logpb_remove_archive_logs (THREAD_ENTRY * thread_p, const char *info_reason)
 	      last_deleted_arv_num = MIN (last_deleted_arv_num, min_arv_required_for_flashback);
 
 	      _er_log_debug (ARG_FILE_LINE,
-			     "FLASHBACK : first log pageid is %d, first archive log number is %d, last_deleted_arv_num is %d",
-			     flashback_first_pageid, min_arv_required_for_flashback, last_deleted_arv_num);
+			     "FLASHBACK : first log pageid is %lld, first archive log number is %d, "
+			     "last_deleted_arv_num is %d",
+			     (long long int) flashback_first_pageid, min_arv_required_for_flashback,
+			     last_deleted_arv_num);
 	    }
 	}
     }
@@ -7485,11 +7539,13 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
   int flushed_page_cnt = 0, vdes;
   bool detailed_logging = prm_get_bool_value (PRM_ID_LOG_CHKPT_DETAILED);
   bool bestspace_busy = false;
+  bool log_cs_entered;		/* whether this function holds its own LOG_CS entry; the caller may hold one too */
   // *INDENT-OFF*
   log_system_tdes::map_func mapper;
   // *INDENT-ON*
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
 #if defined(SERVER_MODE)
   if (BO_IS_SERVER_RESTARTED () && log_Gl.run_nxchkpt_atpageid == NULL_PAGEID)
@@ -7552,6 +7608,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_EXIT (thread_p);
+  log_cs_entered = false;
 
   detailed_er_log ("logpb_checkpoint: call logtb_reflect_global_unique_stats_to_btree()\n");
   if (logtb_reflect_global_unique_stats_to_btree (thread_p) != NO_ERROR)
@@ -7586,6 +7643,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
     }
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
   if (LSA_ISNULL (&tmp_chkpt.redo_lsa))
     {
@@ -7817,6 +7875,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_EXIT (thread_p);
+  log_cs_entered = false;
 
   /*
    * Record the checkpoint address on every volume header
@@ -7854,6 +7913,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
   /*
    * If the log archives are not needed for any normal undos and redos,
@@ -7945,6 +8005,13 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 	    }
 
 	  logpb_flush_header (thread_p);	/* Yes, one more time, to get rid of archives */
+
+#if defined(SERVER_MODE)
+	  /* the archive removal daemon runs when a new archive is made, and also every
+	   * remove_log_archive_interval_in_secs seconds when that is not 0. wake it for the archives released here:
+	   * after the writes stop, no new archive may come to wake it. */
+	  log_wakeup_remove_log_archive_daemon ();
+#endif /* SERVER_MODE */
 	}
     }
 
@@ -7972,7 +8039,9 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   /* ******** */
 error_cannot_chkpt:
-  if (!LOG_CS_OWN_WRITE_MODE (thread_p))
+  /* do not check LOG_CS_OWN_WRITE_MODE (): it is also true when only the caller holds LOG_CS, as log_final () does, and
+   * the exit below would then release the entry of the caller */
+  if (!log_cs_entered)
     {
       LOG_CS_ENTER (thread_p);
     }
@@ -8173,108 +8242,6 @@ logpb_destroy_backup_read_worker_pool ()
   thread_get_manager ()->destroy_worker_pool (g_backup_read_worker_pool);
 }
 
-#if defined (SERVER_MODE)
-/*
- * A no-logging index build writes its pages without logging their contents, so a page that a backup copied before
- * the build flushed it cannot be repaired by any log record.  The two never overlap: a backup about to copy pages
- * waits until no such build is registered, and a build that starts while a backup waits or copies pages logs its
- * pages instead, so the backup waits only for the builds registered before it.  A build stays registered until its
- * pages are on disk and its barrier record is logged.
- */
-static pthread_mutex_t logpb_No_logging_index_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int logpb_No_logging_index_builds = 0;	/* registered no-logging index builds */
-static bool logpb_Backup_waits_for_builds = false;	/* an online backup waits for the registered builds */
-static bool logpb_Backup_copies_pages = false;	/* an online backup is copying pages */
-#endif /* SERVER_MODE */
-
-/*
- * logpb_no_logging_index_build_begin - Register a no-logging index build unless an online backup waits for the
- *					registered builds or copies pages
- *
- * return: true if the build may write its pages without logging them, false if it must log them
- *
- * NOTE: A registered build calls logpb_no_logging_index_build_end () once its barrier record is logged, or when it
- *	 ends without one.
- */
-bool
-logpb_no_logging_index_build_begin (void)
-{
-#if defined (SERVER_MODE)
-  bool is_registered;
-
-  pthread_mutex_lock (&logpb_No_logging_index_mutex);
-  is_registered = !logpb_Backup_waits_for_builds && !logpb_Backup_copies_pages;
-  if (is_registered)
-    {
-      logpb_No_logging_index_builds++;
-    }
-  pthread_mutex_unlock (&logpb_No_logging_index_mutex);
-
-  return is_registered;
-#else /* SERVER_MODE */
-  return false;
-#endif /* SERVER_MODE */
-}
-
-/*
- * logpb_no_logging_index_build_end - Release a registration of logpb_no_logging_index_build_begin ()
- *
- * return: nothing
- */
-void
-logpb_no_logging_index_build_end (void)
-{
-#if defined (SERVER_MODE)
-  pthread_mutex_lock (&logpb_No_logging_index_mutex);
-  assert (logpb_No_logging_index_builds > 0);
-  logpb_No_logging_index_builds--;
-  pthread_mutex_unlock (&logpb_No_logging_index_mutex);
-#endif /* SERVER_MODE */
-}
-
-#if defined (SERVER_MODE)
-/*
- * logpb_backup_try_begin_page_copy - Mark that an online backup copies pages, unless a no-logging index build is
- *				      registered
- *
- * return: true if marked, false if a build is registered (the backup waits and tries again)
- *
- * NOTE: While the backup waits, a new build logs its pages, so the registered builds only drain.
- */
-static bool
-logpb_backup_try_begin_page_copy (void)
-{
-  bool is_marked;
-
-  pthread_mutex_lock (&logpb_No_logging_index_mutex);
-  is_marked = (logpb_No_logging_index_builds == 0);
-  if (is_marked)
-    {
-      logpb_Backup_copies_pages = true;
-    }
-  logpb_Backup_waits_for_builds = !is_marked;
-  pthread_mutex_unlock (&logpb_No_logging_index_mutex);
-
-  return is_marked;
-}
-
-/*
- * logpb_backup_end_page_copy - Clear the marks of logpb_backup_try_begin_page_copy ()
- *
- * return: nothing
- *
- * NOTE: Also called when the backup ends while it waits for the registered builds.
- */
-static void
-logpb_backup_end_page_copy (void)
-{
-  pthread_mutex_lock (&logpb_No_logging_index_mutex);
-  logpb_Backup_waits_for_builds = false;
-  logpb_Backup_copies_pages = false;
-  pthread_mutex_unlock (&logpb_No_logging_index_mutex);
-}
-#endif /* SERVER_MODE */
-
 /*
  * logpb_set_backup_info_in_header - Record a backup in the log header
  *
@@ -8365,7 +8332,6 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   VOLID volid;			/* Current volume to backup */
   LOG_LSA bkup_start_lsa;	/* Start point of backup */
   LOG_LSA chkpt_lsa;		/* Checkpoint address where the backup process starts */
-  LOG_LSA bkup_start_log_end_lsa;	/* Log end when this backup starts copying pages; recorded in the backup header */
 #if defined(SERVER_MODE)
   LOG_PAGEID saved_run_nxchkpt_atpageid = NULL_PAGEID;
 #endif /* SERVER_MODE */
@@ -8390,7 +8356,6 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   int rv;
   time_t wait_checkpoint_begin_time;
   bool print_backupdb_waiting_reason = false;
-  bool print_no_logging_index_waiting = false;
 #endif /* SERVER_MODE */
   int error_code = NO_ERROR;
   FILEIO_BACKUP_HEADER *io_bkup_hdr_p;
@@ -8472,9 +8437,8 @@ loop:
 #endif /* SERVER_MODE */
 
   /*
-   * Step 3: (server only) wait until no checkpoint and no no-logging index build is running, leaving LOG_CS while it
-   * sleeps, and block checkpoints. Then, in both modes, read the checkpoint LSA and the log end where the page copy
-   * starts, and leave LOG_CS.
+   * Step 3: (server only) wait until no checkpoint is running, leaving LOG_CS while it sleeps, and block checkpoints.
+   * Then, in both modes, read the checkpoint LSA and leave LOG_CS.
    */
   // actually, it is not really necessary for SA but just for code consistency.
   LOG_CS_ENTER (thread_p);
@@ -8489,8 +8453,6 @@ loop:
 	{
 	  fprintf (session.verbose_fp, "[ Database backup will start after checkpointing is complete. ]\n\n");
 	  print_backupdb_waiting_reason = true;
-	  /* a checkpoint can start again while the backup waits for a no-logging index build below */
-	  wait_checkpoint_begin_time = time (NULL);
 	}
       /* wait until checkpoint process is finished */
 
@@ -8513,36 +8475,6 @@ loop:
 
       fprintf (session.verbose_fp, "[ Database backup has been suspended for %lld seconds due to checkpoint. ]\n\n",
 	       (long long int) (time (NULL) - wait_checkpoint_begin_time));
-      /* print it once: a wait for a no-logging index build below comes back through this point */
-      print_backupdb_waiting_reason = false;
-    }
-
-  /* copy no page while a no-logging index build is registered; from here on new builds log their pages */
-  if (logpb_backup_try_begin_page_copy () == false)
-    {
-      bool continue_check;
-
-      LOG_CS_EXIT (thread_p);
-      if (print_no_logging_index_waiting == false && session.verbose_fp != NULL)
-	{
-	  fprintf (session.verbose_fp,
-		   "[ Database backup will start after the no-logging index build is complete. ]\n\n");
-	  print_no_logging_index_waiting = true;
-	}
-
-      /* interrupt check */
-      if (logtb_get_check_interrupt (thread_p) == true)
-	{
-	  if (logtb_is_interrupted (thread_p, true, &continue_check) == true)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-	      error_code = ER_INTERRUPTED;
-	      goto error;
-	    }
-	}
-
-      thread_sleep (1000);	/* 1000 msec */
-      goto loop;
     }
 
   /* block checkpoint process */
@@ -8554,12 +8486,6 @@ loop:
   rv = pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
   LSA_COPY (&chkpt_lsa, &log_Gl.hdr.chkpt_lsa);
   pthread_mutex_unlock (&log_Gl.chkpt_lsa_lock);
-
-  /* Log end when this backup starts copying pages, read after logpb_backup_try_begin_page_copy (): every no-logging
-   * index build whose barrier record precedes it had flushed and synced its pages, and no build skips logging after
-   * it.  Media recovery compares a build's barrier against it.  LOG_CS -> prior_lsa_mutex is the order
-   * logpb_prior_lsa_append_all_list () already uses. */
-  log_get_prior_lsa (&bkup_start_log_end_lsa);
 
   LOG_CS_EXIT (thread_p);
 
@@ -8803,7 +8729,6 @@ loop:
    */
   assert (!skip_activelog);
   session.bkup.bkuphdr->skip_activelog = skip_activelog;
-  LSA_COPY (&session.bkup.bkuphdr->start_log_end_lsa, &bkup_start_log_end_lsa);
 
   if (fileio_start_backup (thread_p, log_Db_fullname, &log_Gl.hdr.db_creation, backup_level, &bkup_start_lsa,
 			   &chkpt_lsa, all_bkup_info, &session, zip_method, zip_level) == NULL)
@@ -8971,7 +8896,8 @@ loop:
   else
     {
       vacuum_first_pageid = vacuum_min_log_pageid_to_keep (thread_p);
-      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld\n", vacuum_first_pageid);
+      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld\n",
+		     (long long int) vacuum_first_pageid);
 
       if (vacuum_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (vacuum_first_pageid))
 	{
@@ -9166,7 +9092,6 @@ loop:
 #if defined(SERVER_MODE)
   LOG_CS_ENTER (thread_p);
   log_Gl.run_nxchkpt_atpageid = saved_run_nxchkpt_atpageid;
-  logpb_backup_end_page_copy ();
   log_Gl.backup_in_progress = false;
   log_Gl.backup_first_arv_num_needed = -1;
   LOG_CS_EXIT (thread_p);
@@ -9200,7 +9125,6 @@ error:
     {
       log_Gl.run_nxchkpt_atpageid = saved_run_nxchkpt_atpageid;
     }
-  logpb_backup_end_page_copy ();
   log_Gl.backup_in_progress = false;
   log_Gl.backup_first_arv_num_needed = -1;
   LOG_CS_EXIT (thread_p);
@@ -9353,529 +9277,6 @@ logpb_mark_restore_incomplete (THREAD_ENTRY * thread_p, int vdes, const char *vl
     }
 
   return NO_ERROR;
-}
-
-/*
- * logpb_restore_scan_open_archive () - open one archive of the log that restoredb is about to write over
- *
- * return: true if it is open and belongs to the same database
- * thread_p(in): thread entry
- * scan(in/out): the scan; the archive opened before is closed
- * arv_num(in): number of the archive
- */
-static bool
-logpb_restore_scan_open_archive (THREAD_ENTRY * thread_p, LOGPB_RESTORE_LOG_SCAN * scan, int arv_num)
-{
-  char arv_name[PATH_MAX];
-  char hdr_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
-  LOG_PAGE *hdr_pgptr = (LOG_PAGE *) PTR_ALIGN (hdr_pgbuf, MAX_ALIGNMENT);
-  LOG_ARV_HEADER *arv_hdr = (LOG_ARV_HEADER *) hdr_pgptr->area;
-
-  if (scan->arv_vdes != NULL_VOLDES)
-    {
-      fileio_close (scan->arv_vdes);
-      scan->arv_vdes = NULL_VOLDES;
-    }
-
-  if (arv_num < 0 || arv_num >= scan->nxarv_num)
-    {
-      return false;
-    }
-
-  fileio_make_log_archive_name (arv_name, log_Archive_path, log_Prefix, arv_num);
-  if (!fileio_is_volume_exist (arv_name))
-    {
-      return false;
-    }
-
-  scan->arv_vdes = fileio_open (arv_name, O_RDONLY, 0);
-  if (scan->arv_vdes == NULL_VOLDES)
-    {
-      return false;
-    }
-
-  /* a read past the end of the file sets a fatal error, which goes to the error log at once: the size first */
-  scan->arv_file_npages = fileio_get_number_of_volume_pages (scan->arv_vdes, LOG_PAGESIZE);
-  if (scan->arv_file_npages < 1 || fileio_read (thread_p, scan->arv_vdes, hdr_pgptr, 0, LOG_PAGESIZE) == NULL
-      || arv_hdr->arv_num != arv_num || difftime64 ((time_t) arv_hdr->db_creation, (time_t) scan->db_creation) != 0)
-    {
-      fileio_close (scan->arv_vdes);
-      scan->arv_vdes = NULL_VOLDES;
-      return false;
-    }
-
-  scan->arv_hdr = *arv_hdr;
-  return true;
-}
-
-/*
- * logpb_restore_scan_fetch_page () - read one page of the log that restoredb is about to write over
- *
- * return: true if the page is read; false if it cannot be read here: no archive holds it, the archive is shorter than
- *	   its header says, a read fails, the active log has no such page (anymore), its checksum is wrong, or it is
- *	   encrypted with TDE, whose keys are not loaded yet
- * thread_p(in): thread entry
- * scan(in/out): the scan; scan->page holds the page
- * pageid(in): logical page
- *
- * NOTE: Like media recovery before the server has restarted (logpb_read_page_from_file ()), a page before the next
- *	 archive page is read from its archive, not from the active log.
- */
-static bool
-logpb_restore_scan_fetch_page (THREAD_ENTRY * thread_p, LOGPB_RESTORE_LOG_SCAN * scan, LOG_PAGEID pageid)
-{
-  LOG_PHY_PAGEID phy_pageid;
-  bool is_corrupted = true;
-  int arv_num;
-
-  if (scan->page->hdr.logical_pageid == pageid && pageid != NULL_PAGEID)
-    {
-      return true;
-    }
-  scan->page->hdr.logical_pageid = NULL_PAGEID;
-
-  if (pageid < 0)
-    {
-      return false;
-    }
-
-  if (pageid >= scan->nxarv_pageid)
-    {
-      /* the active log: the same mapping as logpb_to_physical_pageid () */
-      LOG_PAGEID tmp_pageid = (pageid - scan->fpageid) % scan->npages;
-
-      if (tmp_pageid < 0)
-	{
-	  tmp_pageid += scan->npages;
-	}
-      phy_pageid = (LOG_PHY_PAGEID) (tmp_pageid + 1);
-      if (fileio_read (thread_p, log_Gl.append.vdes, scan->page, phy_pageid, LOG_PAGESIZE) == NULL)
-	{
-	  scan->page->hdr.logical_pageid = NULL_PAGEID;
-	  return false;
-	}
-    }
-  else
-    {
-      if (scan->arv_vdes == NULL_VOLDES || pageid < scan->arv_hdr.fpageid
-	  || pageid >= scan->arv_hdr.fpageid + scan->arv_hdr.npages)
-	{
-	  if (scan->arv_vdes != NULL_VOLDES && pageid >= scan->arv_hdr.fpageid + scan->arv_hdr.npages)
-	    {
-	      /* the scan goes forward: the next archive */
-	      arv_num = scan->arv_hdr.arv_num + 1;
-	      if (!logpb_restore_scan_open_archive (thread_p, scan, arv_num))
-		{
-		  return false;
-		}
-	    }
-	  else
-	    {
-	      /* the first archive page of the scan: search back from the last archive */
-	      for (arv_num = scan->nxarv_num - 1; arv_num >= 0; arv_num--)
-		{
-		  if (!logpb_restore_scan_open_archive (thread_p, scan, arv_num))
-		    {
-		      /* an archive after the one that holds the page may be missing: search on. When the one that holds
-		       * it is missing, the range check below fails */
-		      continue;
-		    }
-		  if (scan->arv_hdr.fpageid <= pageid)
-		    {
-		      break;
-		    }
-		}
-	    }
-
-	  if (scan->arv_vdes == NULL_VOLDES || pageid < scan->arv_hdr.fpageid
-	      || pageid >= scan->arv_hdr.fpageid + scan->arv_hdr.npages)
-	    {
-	      return false;
-	    }
-	}
-
-      phy_pageid = (LOG_PHY_PAGEID) (pageid - scan->arv_hdr.fpageid + 1);
-      if (phy_pageid >= scan->arv_file_npages
-	  || fileio_read (thread_p, scan->arv_vdes, scan->page, phy_pageid, LOG_PAGESIZE) == NULL)
-	{
-	  scan->page->hdr.logical_pageid = NULL_PAGEID;
-	  return false;
-	}
-    }
-
-  if (scan->page->hdr.logical_pageid != pageid || logpb_get_tde_algorithm (scan->page) != TDE_ALGORITHM_NONE
-      || logpb_page_check_corruption (thread_p, scan->page, &is_corrupted) != NO_ERROR || is_corrupted)
-    {
-      scan->page->hdr.logical_pageid = NULL_PAGEID;
-      return false;
-    }
-
-  return true;
-}
-
-/*
- * logpb_restore_scan_read_body () - copy the fixed part that follows a log record header, read as
- *   LOG_READ_ADD_ALIGN () and LOG_READ_ADVANCE_WHEN_DOESNT_FIT () read it
- *
- * return: true if read
- * thread_p(in): thread entry
- * scan(in/out): the scan
- * rec_lsa(in): LSA of the record
- * body(out): where to copy the fixed part
- * body_size(in): its size
- */
-static bool
-logpb_restore_scan_read_body (THREAD_ENTRY * thread_p, LOGPB_RESTORE_LOG_SCAN * scan, const LOG_LSA * rec_lsa,
-			      void *body, size_t body_size)
-{
-  LOG_LSA lsa = *rec_lsa;
-
-  lsa.offset = DB_ALIGN (lsa.offset + (int) sizeof (LOG_RECORD_HEADER), DOUBLE_ALIGNMENT);
-  while (lsa.offset >= (int) LOGAREA_SIZE)
-    {
-      lsa.pageid++;
-      lsa.offset = DB_ALIGN (lsa.offset - (int) LOGAREA_SIZE, DOUBLE_ALIGNMENT);
-    }
-  if (lsa.offset + (int) body_size >= (int) LOGAREA_SIZE)
-    {
-      lsa.pageid++;
-      lsa.offset = 0;
-    }
-
-  if (!logpb_restore_scan_fetch_page (thread_p, scan, lsa.pageid))
-    {
-      return false;
-    }
-
-  memcpy (body, scan->page->area + lsa.offset, body_size);
-  return true;
-}
-
-/*
- * logpb_restore_check_no_logging_index () - refuse, before restoredb writes any file over the database, a restore whose
- *   media recovery would replay past a no-logging index build that the restored backup does not hold
- *
- * return: NO_ERROR, or ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX
- * thread_p(in): thread entry
- * db_fullname(in): full name of the database
- * top_level_start_log_end_lsa(in): where the restored backup level with the highest number started copying pages
- * db_creation(in): creation time of the database in the header of its active log (logpb_find_header_parameters ()),
- *		    which fileio_start_restore () compared with the backup; 0 when that header could not be read
- * stopat(in): the time where media recovery stops: the time of -d, the backup end time of -d backuptime, or the
- *	       start of restoredb without -d; -1 when it is not known yet
- *
- * NOTE: Media recovery replays the log from the backup's checkpoint, and stops at the first commit or abort later than
- *   stopat (log_rv_analysis_commit_with_postpone (), log_rv_analysis_complete ()), or where it cannot read the log.
- *   It refuses a committed build when the barrier record is not covered by the backup
- *   (log_rv_no_logging_index_is_covered_by_backup ()): the replay runs the barrier postpone of the build, or redoes
- *   the marker that the postpone left, both after the commit record of the build. A barrier before
- *   top_level_start_log_end_lsa is covered, so the scan starts there and stops where media recovery stops. It refuses
- *   when a transaction that logged a barrier postpone reaches its commit record before that point. The replay does
- *   not run a postpone of a system operation that was rolled back, nor one before the first postpone that the commit
- *   runs, so those do not count.
- *   The scan goes from record to record as the analysis of media recovery does, also over a record that was not
- *   complete when its page was archived. Where it cannot judge, it returns without a refusal, and the replay still
- *   refuses at the build, after the files are written:
- *   - no active log in the log directory (a restore to another place, restoreslave), or an active log whose header
- *     cannot be read, which may be the log of another release;
- *   - a backup header without start_log_end_lsa;
- *   - a stop time that is not known before the files are written: -d backuptime of a backup on a device, whose end
- *     time is on its last page;
- *   - an archive that is not in the log directory. The replay may still read it: the restore puts the copy of the
- *     backup in its place, after the volumes. Without that copy it stops there (-p);
- *   - a page with a wrong checksum, an archive shorter than its header says, or a page encrypted with TDE, whose keys
- *     are loaded only after the restore.
- */
-static int
-logpb_restore_check_no_logging_index (THREAD_ENTRY * thread_p, const char *db_fullname,
-				      const LOG_LSA * top_level_start_log_end_lsa, INT64 db_creation, time_t stopat)
-{
-  char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
-  LOGPB_RESTORE_LOG_SCAN scan;
-  const LOG_HEADER *hdr;
-  LOGPB_RESTORE_BARRIER *barriers = NULL, *new_barriers;
-  DKNPAGES active_file_npages;
-  int num_barriers = 0, max_barriers = 0, i, j;
-  bool is_corrupted = true;
-  LOG_RECORD_HEADER rec;
-  LOG_LSA lsa, refused_lsa;
-  LOG_REC_REDO redo;
-  LOG_REC_SYSOP_END sysop_end;
-  LOG_REC_START_POSTPONE start_posp;
-  LOG_REC_DONETIME donetime;
-  INT64 at_time;
-  bool is_end = false;
-  int error_code = NO_ERROR;
-
-  LSA_SET_NULL (&refused_lsa);
-  LSA_SET_NULL (&lsa);
-
-  if (log_Gl.append.vdes == NULL_VOLDES || db_creation <= 0 || stopat == (time_t) (-1)
-      || top_level_start_log_end_lsa == NULL || LSA_ISNULL (top_level_start_log_end_lsa))
-    {
-      /* no active log, or one whose header could not be read; a stop time not known yet; or a backup header from
-       * before start_log_end_lsa */
-      return NO_ERROR;
-    }
-
-  /* what fails here is not an error of the restore; an error set before stays */
-  er_stack_push ();
-
-  scan.db_creation = 0;
-  LSA_SET_NULL (&scan.eof_lsa);
-  scan.fpageid = NULL_PAGEID;
-  scan.nxarv_pageid = NULL_PAGEID;
-  scan.npages = 0;
-  scan.nxarv_num = 0;
-  scan.page = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
-  scan.arv_vdes = NULL_VOLDES;
-  scan.arv_file_npages = 0;
-
-  /* a read past the end of the file sets a fatal error, which goes to the error log at once: the size first */
-  active_file_npages = fileio_get_number_of_volume_pages (log_Gl.append.vdes, LOG_PAGESIZE);
-  if (active_file_npages < 1
-      || fileio_read (thread_p, log_Gl.append.vdes, scan.page, LOGPB_PHYSICAL_HEADER_PAGE_ID, LOG_PAGESIZE) == NULL
-      || scan.page->hdr.logical_pageid != LOGPB_HEADER_PAGE_ID
-      || logpb_page_check_corruption (thread_p, scan.page, &is_corrupted) != NO_ERROR || is_corrupted)
-    {
-      goto end;
-    }
-  hdr = (const LOG_HEADER *) scan.page->area;
-  scan.db_creation = hdr->db_creation;
-  scan.eof_lsa = hdr->eof_lsa;
-  scan.fpageid = hdr->fpageid;
-  scan.nxarv_pageid = hdr->nxarv_pageid;
-  scan.npages = hdr->npages;
-  scan.nxarv_num = hdr->nxarv_num;
-  scan.page->hdr.logical_pageid = NULL_PAGEID;
-  if (difftime64 ((time_t) scan.db_creation, (time_t) db_creation) != 0 || scan.npages <= 0
-      || active_file_npages < scan.npages + 1)
-    {
-      /* not the header that logpb_find_header_parameters () read, or an active log shorter than its header says */
-      goto end;
-    }
-
-  lsa = *top_level_start_log_end_lsa;
-  while (!is_end)
-    {
-      if (lsa.offset != NULL_OFFSET && lsa.offset + (int) sizeof (LOG_RECORD_HEADER) >= (int) LOGAREA_SIZE)
-	{
-	  /* the start is the log end when the backup started; as the append does, a record header that does not fit
-	   * in the rest of the page starts the next page */
-	  lsa.pageid++;
-	  lsa.offset = 0;
-	}
-
-      if (!logpb_restore_scan_fetch_page (thread_p, &scan, lsa.pageid))
-	{
-	  break;
-	}
-
-      if (lsa.offset == NULL_OFFSET)
-	{
-	  /* a record that was not complete when its page was archived: the page tells where the next one starts */
-	  lsa.offset = scan.page->hdr.offset;
-	  if (lsa.offset == NULL_OFFSET)
-	    {
-	      if (lsa.pageid < scan.nxarv_pageid)
-		{
-		  lsa.pageid++;
-		  continue;
-		}
-	      break;
-	    }
-	}
-
-      if (lsa.offset < 0 || lsa.offset + (int) sizeof (LOG_RECORD_HEADER) >= (int) LOGAREA_SIZE)
-	{
-	  break;
-	}
-      memcpy (&rec, scan.page->area + lsa.offset, sizeof (rec));
-      if (rec.type <= LOG_SMALLER_LOGREC_TYPE || rec.type >= LOG_LARGER_LOGREC_TYPE)
-	{
-	  /* not a log record */
-	  break;
-	}
-
-      /* media recovery resets the log before a record that it takes as broken (log_is_page_of_record_broken ()): its
-       * forward address does not go forward, or goes past the end of the log in the header, which a crash leaves
-       * behind the log; or the last page of the record cannot be read */
-      if (!LSA_ISNULL (&rec.forw_lsa))
-	{
-	  if (LSA_GE (&lsa, &rec.forw_lsa) || (!LSA_ISNULL (&scan.eof_lsa) && LSA_GT (&rec.forw_lsa, &scan.eof_lsa)))
-	    {
-	      break;
-	    }
-	  if (rec.forw_lsa.pageid != lsa.pageid
-	      && (rec.forw_lsa.offset != 0 || rec.forw_lsa.pageid > lsa.pageid + 1)
-	      && !logpb_restore_scan_fetch_page (thread_p, &scan, rec.forw_lsa.pageid))
-	    {
-	      break;
-	    }
-	}
-
-      switch (rec.type)
-	{
-	case LOG_POSTPONE:
-	  if (!logpb_restore_scan_read_body (thread_p, &scan, &lsa, &redo, sizeof (redo)))
-	    {
-	      is_end = true;
-	      break;
-	    }
-	  if (redo.data.rcvindex == RVBT_NO_LOGGING_INDEX_DURABLE)
-	    {
-	      if (num_barriers == max_barriers)
-		{
-		  max_barriers = (max_barriers == 0) ? 8 : max_barriers * 2;
-		  new_barriers = (LOGPB_RESTORE_BARRIER *) realloc (barriers, max_barriers * sizeof (*barriers));
-		  if (new_barriers == NULL)
-		    {
-		      /* the replay still refuses at the build */
-		      is_end = true;
-		      break;
-		    }
-		  barriers = new_barriers;
-		}
-	      barriers[num_barriers].trid = rec.trid;
-	      barriers[num_barriers].lsa = lsa;
-	      num_barriers++;
-	    }
-	  break;
-
-	case LOG_SYSOP_END:
-	  if (!logpb_restore_scan_read_body (thread_p, &scan, &lsa, &sysop_end, sizeof (sysop_end)))
-	    {
-	      is_end = true;
-	      break;
-	    }
-	  if (sysop_end.type == LOG_SYSOP_END_ABORT)
-	    {
-	      /* the postpones logged in the rolled back system operation never run */
-	      for (i = 0, j = 0; i < num_barriers; i++)
-		{
-		  if (barriers[i].trid != rec.trid || LSA_LE (&barriers[i].lsa, &sysop_end.lastparent_lsa))
-		    {
-		      barriers[j++] = barriers[i];
-		    }
-		}
-	      num_barriers = j;
-	    }
-	  break;
-
-	case LOG_COMMIT_WITH_POSTPONE:
-	case LOG_COMMIT:
-	case LOG_ABORT:
-	  if (rec.type == LOG_COMMIT_WITH_POSTPONE)
-	    {
-	      if (!logpb_restore_scan_read_body (thread_p, &scan, &lsa, &start_posp, sizeof (start_posp)))
-		{
-		  is_end = true;
-		  break;
-		}
-	      at_time = start_posp.at_time;
-	    }
-	  else
-	    {
-	      if (!logpb_restore_scan_read_body (thread_p, &scan, &lsa, &donetime, sizeof (donetime)))
-		{
-		  is_end = true;
-		  break;
-		}
-	      at_time = donetime.at_time;
-	    }
-
-	  if (stopat != (time_t) (-1) && difftime (stopat, (time_t) at_time) < 0)
-	    {
-	      /* media recovery stops here */
-	      is_end = true;
-	      break;
-	    }
-
-	  for (i = 0, j = 0; i < num_barriers; i++)
-	    {
-	      if (barriers[i].trid != rec.trid)
-		{
-		  barriers[j++] = barriers[i];
-		}
-	      else if (rec.type == LOG_COMMIT_WITH_POSTPONE && LSA_GE (&barriers[i].lsa, &start_posp.posp_lsa)
-		       && !log_rv_no_logging_index_is_covered_by_backup (top_level_start_log_end_lsa, &barriers[i].lsa))
-		{
-		  /* the replay runs this postpone; it runs the postpones in log order, and refuses at the first */
-		  if (LSA_ISNULL (&refused_lsa))
-		    {
-		      LSA_COPY (&refused_lsa, &barriers[i].lsa);
-		    }
-		}
-	    }
-	  num_barriers = j;
-	  if (!LSA_ISNULL (&refused_lsa))
-	    {
-	      is_end = true;
-	    }
-	  break;
-
-	case LOG_END_OF_LOG:
-	  /* in an archive page it is not the end of the log: the log went on after the page was archived, as media
-	   * recovery takes it (log_rv_analysis_log_end ()) */
-	  if (lsa.pageid >= scan.nxarv_pageid)
-	    {
-	      is_end = true;
-	    }
-	  break;
-
-	default:
-	  break;
-	}
-
-      if (is_end)
-	{
-	  break;
-	}
-
-      /* the next record. In an archive page a null forward address is not the end of the log either: the record was
-       * not complete when its page was archived. Media recovery goes on at the next page (log_recovery_analysis ()),
-       * whose header tells where its first record starts */
-      if (LSA_ISNULL (&rec.forw_lsa))
-	{
-	  if (lsa.pageid < scan.nxarv_pageid)
-	    {
-	      lsa.pageid++;
-	      lsa.offset = NULL_OFFSET;
-	      continue;
-	    }
-	  break;
-	}
-      lsa = rec.forw_lsa;
-    }
-
-end:
-  if (scan.arv_vdes != NULL_VOLDES)
-    {
-      fileio_close (scan.arv_vdes);
-    }
-  if (barriers != NULL)
-    {
-      free_and_init (barriers);
-    }
-
-  /* a log that cannot be read is not an error here */
-  er_stack_pop ();
-
-  er_log_debug (ARG_FILE_LINE,
-		"logpb_restore_check_no_logging_index: scanned the log from %lld|%d to %lld|%d (stopat %lld)"
-		", refused at barrier %lld|%d\n", LSA_AS_ARGS (top_level_start_log_end_lsa), LSA_AS_ARGS (&lsa),
-		(long long) stopat, LSA_AS_ARGS (&refused_lsa));
-
-  if (!LSA_ISNULL (&refused_lsa))
-    {
-      char lsa_string[64];
-
-      snprintf (lsa_string, sizeof (lsa_string), "%lld|%d", LSA_AS_ARGS (&refused_lsa));
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX, 2, db_fullname, lsa_string);
-      error_code = ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX;
-    }
-
-  return error_code;
 }
 
 /*
@@ -10154,27 +9555,10 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
       fileio_add_volume_to_backup_info (session->bkup.vlabel, try_level, session->bkup.bkuphdr->unit_num,
 					FILEIO_SECOND_BACKUP_VOL_INFO);
 
-      /* hand where this level started copying pages to media recovery, which judges no-logging index builds */
-      log_recovery_set_restore_backup_level ((int) try_level, &session->bkup.bkuphdr->start_log_end_lsa);
       if (r_args->newvolpath)
 	{
 	  /* the volumes of the backup go to the directory of db_fullname; so do the volumes the log adds after it */
 	  log_recovery_set_volume_relocation (db_fullname);
-	}
-
-      if (first_time)
-	{
-	  /* the first level is the one with the highest number: judge the builds before any file is written over the
-	   * database, so that a refused restore leaves the database as it was */
-	  error_code = logpb_restore_check_no_logging_index (thread_p, db_fullname,
-							     &session->bkup.bkuphdr->start_log_end_lsa, db_creation,
-							     r_args->stopat);
-	  if (error_code != NO_ERROR)
-	    {
-	      LOG_CS_EXIT (thread_p);
-	      error_expected = true;
-	      goto error;
-	    }
 	}
 
       if (first_time)
@@ -11457,6 +10841,7 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
   struct stat vol_stat;
   char real_pathbuf[PATH_MAX];
   int error_code = NO_ERROR;
+  bool is_volinfo_written = true;
 
   if (toext_path != NULL && realpath ((char *) toext_path, real_pathbuf) != NULL)
     {
@@ -11639,11 +11024,10 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
   fileio_unformat (thread_p, log_Name_volinfo);
   fileio_unformat (thread_p, log_Name_info);
 
-  error_code = logpb_create_volume_info (to_db_fullname);
-  if (error_code != NO_ERROR)
-    {
-      goto error;
-    }
+  /* A failure to write the volume information does not stop the rename: see logpb_try_add_volume () */
+  er_stack_push ();
+  is_volinfo_written = (logpb_create_volume_info (to_db_fullname) == NO_ERROR);
+  er_stack_pop ();
 
   tde_make_keys_file_fullname (from_mk_path, boot_db_full_name (), false);
   tde_make_keys_file_fullname (to_mk_path, to_db_fullname, false);
@@ -11684,20 +11068,11 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
    * information
    */
   fileio_make_backup_volume_info_name (to_volname, to_logpath, to_prefix_logname);
-  if (logpb_add_volume (to_db_fullname, LOG_DBLOG_BKUPINFO_VOLID, to_volname, DISK_UNKNOWN_PURPOSE) !=
-      LOG_DBLOG_BKUPINFO_VOLID)
-    {
-      error_code = ER_FAILED;
-      goto error;
-    }
+  logpb_try_add_volume (to_db_fullname, LOG_DBLOG_BKUPINFO_VOLID, to_volname, DISK_UNKNOWN_PURPOSE,
+			&is_volinfo_written);
 
   fileio_make_log_active_name (to_volname, to_logpath, to_prefix_logname);
-  if (logpb_add_volume (to_db_fullname, LOG_DBLOG_ACTIVE_VOLID, to_volname, DISK_UNKNOWN_PURPOSE) !=
-      LOG_DBLOG_ACTIVE_VOLID)
-    {
-      error_code = ER_FAILED;
-      goto error;
-    }
+  logpb_try_add_volume (to_db_fullname, LOG_DBLOG_ACTIVE_VOLID, to_volname, DISK_UNKNOWN_PURPOSE, &is_volinfo_written);
 
   /*
    * Start the RENAMING all DATA VOLUMES
@@ -11787,11 +11162,7 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
 	}
 
       /* Write information about this volume in the volume information file */
-      if (logpb_add_volume (to_db_fullname, volid, to_volname, DB_PERMANENT_DATA_PURPOSE) != volid)
-	{
-	  error_code = ER_FAILED;
-	  goto error;
-	}
+      logpb_try_add_volume (to_db_fullname, volid, to_volname, DB_PERMANENT_DATA_PURPOSE, &is_volinfo_written);
     }
 
   if (fromfile_paths_fp != NULL)
@@ -11802,6 +11173,13 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
   if (alloc_extpath != NULL)
     {
       free_and_init (alloc_extpath);
+    }
+
+  if (!is_volinfo_written)
+    {
+      /* Remove the partial volume information, so that restart recreates it from the volume links */
+      fileio_make_volume_info_name (to_volname, to_db_fullname);
+      fileio_unformat (thread_p, to_volname);
     }
 
   /* Indicate the new names */
@@ -12693,12 +12071,13 @@ error:
       bg_arv_info->last_sync_pageid = NULL_PAGEID;
 
       er_log_debug (ARG_FILE_LINE,
-		    "background archiving error, hdr->start_page_id = %d, hdr->current_page_id = %d, error:%d\n",
-		    bg_arv_info->start_page_id, bg_arv_info->current_page_id, error_code);
+		    "background archiving error, hdr->start_page_id = %lld, hdr->current_page_id = %lld, error:%d\n",
+		    (long long int) bg_arv_info->start_page_id, (long long int) bg_arv_info->current_page_id,
+		    error_code);
     }
 
-  log_archive_er_log ("logpb_background_archiving end, hdr->start_page_id = %d, hdr->current_page_id = %d\n",
-		      bg_arv_info->start_page_id, bg_arv_info->current_page_id);
+  log_archive_er_log ("logpb_background_archiving end, hdr->start_page_id = %lld, hdr->current_page_id = %lld\n",
+		      (long long int) bg_arv_info->start_page_id, (long long int) bg_arv_info->current_page_id);
 
   return error_code;
 }
