@@ -105,6 +105,7 @@ struct global_tran_branch
   bool restored;		/* restored in doubt by a restart */
   int process_id;
   int format_id;		/* XID format id; meaningful only if gtrid is not empty */
+  char heuristic_decision;	/* 'C' or 'A' while cubrid killtran ends the branch, 0 otherwise */
   INT64 prepare_time;		/* msec; when it prepared, or was restored, in this server run; 0 if unknown */
   char *gtrid;			/* XID gtrid */
   char *bqual;			/* XID bqual */
@@ -140,6 +141,19 @@ struct global_tran_pending
   char *last_error_msg;
 };
 
+typedef struct global_tran_heuristic GLOBAL_TRAN_HEURISTIC;
+struct global_tran_heuristic
+{				/* a branch that cubrid killtran ended, until its coordinator's decision arrives */
+  int format_id;
+  char decision;		/* 'C' committed, 'A' rolled back */
+  int tran_index;		/* the transaction index the branch had */
+  int conflict_count;		/* opposite decisions of the coordinator refused so far */
+  INT64 decided_time;		/* msec */
+  INT64 last_conflict_time;	/* msec; 0 if none */
+  char *gtrid;
+  char *bqual;
+};
+
 typedef struct global_tran_info GLOBAL_TRAN_INFO;
 struct global_tran_info
 {
@@ -150,6 +164,8 @@ struct global_tran_info
   GLOBAL_TRAN_COORD *coords;
   int num_pending;
   GLOBAL_TRAN_PENDING *pending;
+  int num_heuristics;
+  GLOBAL_TRAN_HEURISTIC *heuristics;
   char *buffer;			/* the reply the strings above point into */
 };
 
@@ -194,7 +210,7 @@ extern int heap_create (HFID * hfid, const OID * class_oid, bool reuse_oid);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern int heap_destroy (const HFID * hfid);
 #endif
-extern int heap_destroy_newly_created (const HFID * hfid, const OID * class_oid, const bool force = false);
+extern int heap_destroy_newly_created (const HFID * hfid, const OID * class_oid);
 extern int heap_get_class_num_objects_pages (HFID * hfid, int approximation, int *nobjs, int *npages);
 extern int heap_has_instance (HFID * hfid, OID * class_oid, int has_visible_instance);
 extern int heap_reclaim_addresses (const HFID * hfid);
@@ -348,6 +364,8 @@ extern QFILE_LIST_ID *qmgr_prepare_and_execute_query (char *xasl_stream, int xas
 						      int dbval_cnt, DB_VALUE * dbval_ptr, QUERY_FLAG flag,
 						      int query_timeout);
 extern int qmgr_end_query (QUERY_ID query_id);
+extern void qmgr_hold_closed_queries (bool hold);
+extern bool qmgr_closed_queries_held (void);
 extern int qmgr_drop_all_query_plans (void);
 extern int qmgr_bind_variant (const BIND_VARIANT_REQUEST * req, BIND_VARIANT_REPLY * reply);
 extern int qmgr_drop_query_plans_by_sha1 (const char *sha1);
@@ -379,6 +397,8 @@ extern void logtb_free_trans_info (TRANS_INFO * info);
 extern TRANS_INFO *logtb_get_trans_info (bool include_query_exec_info);
 extern GLOBAL_TRAN_INFO *logtb_get_global_tran_info (void);
 extern void logtb_free_global_tran_info (GLOBAL_TRAN_INFO * info);
+extern int log_2pc_resolve (int op, int tran_index, const struct xid_t *xid, int gtrid, int bqual, int *new_tran_index);
+extern int log_2pc_check_heuristic (const struct xid_t *xid, bool commit);
 extern void logtb_dump_trantable (FILE * outfp);
 
 extern int btree_get_statistics (BTID * btid, BTREE_STATS * stat_info);
@@ -400,6 +420,9 @@ extern int boot_compact_classes (OID ** class_oids, int num_classes, int space_t
 				 int class_lock_timeout, bool delete_old_repr, OID * last_processed_class_oid,
 				 OID * last_processed_oid, int *total_objects, int *failed_objects,
 				 int *modified_objects, int *big_objects, int *ids_repr);
+#if defined (SA_MODE)
+extern int boot_compact_rewrite_instance (const HFID * hfid, OID * class_oid, OID * oid);
+#endif /* SA_MODE */
 
 extern int boot_heap_compact (OID * class_oid);
 

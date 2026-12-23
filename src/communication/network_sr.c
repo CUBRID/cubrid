@@ -64,6 +64,7 @@
 
 static void net_server_init (void);
 static int net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int size, char *buffer);
+static bool net_server_request_is_refused_when_prepared (THREAD_ENTRY * thread_p, int request);
 
 static struct net_request net_Requests[NET_SERVER_REQUEST_END];
 
@@ -383,6 +384,15 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_GLOBAL_TRAN];
   req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = slog_2pc_get_pack_global_tran_info;
+
+  /* DBA only: it ends a prepared branch, or drops a decision, outside the 2PC protocol */
+  req_p = &net_Requests[NET_SERVER_LOG_2PC_RESOLVE];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
+  req_p->processing_function = slog_2pc_resolve;
+
+  /* the CAS of any user delivers a decision of a coordinator; it changes nothing but the record of the decision */
+  req_p = &net_Requests[NET_SERVER_LOG_2PC_CHECK_HEURISTIC];
+  req_p->processing_function = slog_2pc_check_heuristic;
 
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_TRANTB];
   req_p->processing_function = slogtb_dump_trantable;
@@ -900,6 +910,47 @@ net_server_request_runs_alongside (int request)
 }
 
 /*
+ * net_server_request_is_refused_when_prepared () - whether a request may not run in the transaction of the connection
+ *   because the transaction is prepared to commit (PREPARE TO COMMIT, xa_prepare)
+ *   return: true to refuse it
+ *   thread_p(in): this thread handle
+ *   request(in): request constant
+ *
+ * Note: A prepared transaction has released its shared locks and logged what it holds for its decision; it only
+ *	 waits for the commit or rollback of its coordinator. A statement or a change run in it now is not covered by
+ *	 the prepare record (debug builds assert on it), and a rollback to a savepoint would undo part of what the
+ *	 coordinator was told is ready to commit. Refuse what runs statements or changes the database; reads of the
+ *	 schema and the other requests a client sends around the end of a transaction go on.
+ */
+static bool
+net_server_request_is_refused_when_prepared (THREAD_ENTRY * thread_p, int request)
+{
+  LOG_TDES *tdes;
+
+  switch (request)
+    {
+    case NET_SERVER_TM_SERVER_COMMIT:
+      /* the decision */
+      return false;
+    case NET_SERVER_QM_QUERY_EXECUTE:
+    case NET_SERVER_QM_QUERY_PREPARE_AND_EXECUTE:
+    case NET_SERVER_TM_SERVER_PARTIAL_ABORT:
+    case NET_SERVER_PL_CALL:
+      /* a routine runs statements, and a Java routine may act outside the database */
+      break;
+    default:
+      if (!(net_Requests[request].action_attribute & CHECK_DB_MODIFICATION))
+	{
+	  return false;
+	}
+      break;
+    }
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  return tdes != NULL && LOG_ISTRAN_2PC_PREPARE (tdes);
+}
+
+/*
  * net_server_request () - The main server request dispatch handler
  *   return: error status
  *   thrd(in): this thread handle
@@ -968,6 +1019,14 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
   if (lost_tran_index != NULL_TRAN_INDEX)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, lost_tran_index);
+      return_error_to_client (thread_p, rid);
+      css_send_abort_to_client (conn, rid);
+      goto end;
+    }
+
+  if (net_server_request_is_refused_when_prepared (thread_p, request))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_PREPARED_ONLY_END, 0);
       return_error_to_client (thread_p, rid);
       css_send_abort_to_client (conn, rid);
       goto end;

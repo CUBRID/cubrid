@@ -95,6 +95,7 @@
 
 /* Creation and deletion */
 extern MOP obj_create (MOP classop);
+extern MOP obj_create_without_defaults (MOP classop);
 extern MOP obj_create_by_name (const char *name);
 extern MOP obj_copy (MOP op);
 extern int obj_delete (MOP op);

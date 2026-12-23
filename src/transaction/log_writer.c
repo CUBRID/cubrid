@@ -50,6 +50,7 @@
 #include "crypt_opfunc.h"
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
 #include "tde.h"
+#include "tcp.h"
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
 #if defined(SERVER_MODE)
 #include "log_append.hpp"
@@ -1864,8 +1865,15 @@ logwr_load_tde (void)
   int err_msg = NO_ERROR;
 
   struct sockaddr_un clientaddr;
+  int error;
 
   fileio_make_ha_sock_name (sock_path, logwr_Gl.log_path, TDE_HA_SOCK_NAME);
+
+  error = css_check_unix_socket_path (sock_path);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   client_sockfd = socket (AF_UNIX, SOCK_STREAM, 0);
   if (client_sockfd == -1)
@@ -1876,7 +1884,7 @@ logwr_load_tde (void)
 
   bzero (&clientaddr, sizeof (clientaddr));
   clientaddr.sun_family = AF_UNIX;
-  strcpy (clientaddr.sun_path, sock_path);
+  strncpy_bufsize (clientaddr.sun_path, sock_path);
   client_len = sizeof (clientaddr);
 
   if (connect (client_sockfd, (struct sockaddr *) &clientaddr, client_len) < 0)
