@@ -163,7 +163,7 @@ extern void rtmem_set_pressure_mode (bool under_pressure);
 extern bool rtmem_is_under_pressure (void);
 extern void rtmem_check_pressure_hook (void);
 extern void rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc);
-extern void rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes);
+extern void rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes, size_t new_bytes);
 extern bool rtmem_is_growth_slowed (void);
 extern bool rtmem_must_refuse (rtmem_query_account_t * acc);
 extern void rtmem_set_limit_error (const char *file, int line, size_t bytes);

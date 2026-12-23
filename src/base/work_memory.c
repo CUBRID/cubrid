@@ -585,7 +585,7 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
 	      || (delta < 0
 		  && (rtmem_is_under_pressure ())))
 	    {
-	      rtmem_check_growth ((delta > 0) ? area->account : NULL, (delta > 0) ? (size_t) delta : 0);
+	      rtmem_check_growth ((delta > 0) ? area->account : NULL, (delta > 0) ? (size_t) delta : 0, 0);
 	    }
 	}
       cur_grant = workmem_area_check_grant (area, new_used_bytes);
@@ -642,7 +642,7 @@ workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
 	      && (rtmem_is_under_pressure ())))
 	{
 	  rtmem_check_growth ((actual_delta > 0) ? area->account : NULL,
-			      (actual_delta > 0) ? (size_t) actual_delta : 0);
+			      (actual_delta > 0) ? (size_t) actual_delta : 0, 0);
 	}
     }
 }
@@ -777,7 +777,7 @@ workmem_buf_free (workmem_area_t * area, void *ptr, size_t size)
  * workmem_pay_growth_debt () - sleep for the memory the thread took while the server was near its limit
  *
  * Called where a query holds no critical section and no mutex. If it holds a page another thread may wait for, the debt
- * stays for the next place. Up to 100 ms are slept at once; of more only 100 ms, and of over a second a second: the rest
+ * stays for the next place: memory is taken with a page held nearly always, and else no thread would be slowed. Up to 100 ms are slept at once; of more only 100 ms, and of over a second a second: the rest
  * waits for the next place, unless the server is no longer near its limit. The sleep is cut into short pieces, so that an
  * interrupt or a kill ends it at once.
  */

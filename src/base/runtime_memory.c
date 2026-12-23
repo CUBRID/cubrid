@@ -461,7 +461,7 @@ rtmem_check_growth_fast (rtmem_query_account_t * caller_acc, size_t grown_bytes)
 {
   if (__builtin_expect (__atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_RELAXED) != 0, 0))
     {
-      rtmem_check_growth (caller_acc, grown_bytes);
+      rtmem_check_growth (caller_acc, grown_bytes, grown_bytes);
     }
 }
 
@@ -2194,6 +2194,19 @@ rtmem_note_growth (rtmem_query_account_t * acc, size_t grown_bytes, int64_t tota
 #endif
 }
 
+/* The thread took memory that it had free itself: the server did not grow, and what the thread took before is not slept for. */
+static void
+rtmem_forget_growth (void)
+{
+#if defined (SERVER_MODE)
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  if (thread_p != NULL && thread_p->growth_debt_usecs != 0)
+    {
+      thread_p->growth_debt_usecs = 0;
+    }
+#endif
+}
+
 /* Whether the server is so near its limit that a thread is slowed when it grows. */
 bool
 rtmem_is_growth_slowed (void)
@@ -2316,14 +2329,15 @@ rtmem_must_refuse (rtmem_query_account_t * acc)
 void
 rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc)
 {
-  rtmem_check_growth (caller_acc, 0);
+  rtmem_check_growth (caller_acc, 0, 0);
 }
 
 /*
- * rtmem_check_growth () - look at the limit after caller_acc took grown_bytes of new memory (0: only look)
+ * rtmem_check_growth () - look at the limit after caller_acc took grown_bytes more (0: only look)
+ *   new_bytes(in): how much of it the thread did not have free itself; near the limit it sleeps for these
  */
 void
-rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes)
+rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes, size_t new_bytes)
 {
   size_t limit = (size_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
   if (__builtin_expect (limit == 0, 1))
@@ -2339,9 +2353,9 @@ rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes)
   int64_t freeable = (f > 0) ? f : 0;
   int64_t total = active + freeable;
 
-  if (grown_bytes > 0 && caller_acc != NULL)
+  if (new_bytes > 0 && caller_acc != NULL)
     {
-      rtmem_note_growth (caller_acc, grown_bytes, total, (int64_t) limit);
+      rtmem_note_growth (caller_acc, new_bytes, total, (int64_t) limit);
     }
 
   if (__builtin_expect (total <= (int64_t) limit, 1))
@@ -3222,6 +3236,15 @@ rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next
     {
       rtmem_add_workbuf ((int64_t) ext_bytes, stripe);
     }
+  if (reused_resident == need)
+    {
+      rtmem_forget_growth ();
+    }
+  else if (heap_kind == RTMEM_KIND_WORKBUF)
+    {
+      /* counted by its work area, which does not know what is new */
+      rtmem_check_growth_fast (cache_heap->account, (size_t) (need - reused_resident) << RTMEM_GRANULE_SHIFT);
+    }
   if (untunable_bytes_p != NULL)
     {
       *untunable_bytes_p += ext_bytes;
@@ -3566,6 +3589,10 @@ rtmem_workbuf_alloc (size_t size)
       return NULL;
     }
   rtmem_add_workbuf ((int64_t) map_sz, rtmem_heap_stripe (heap));
+  if (heap != NULL)
+    {
+      rtmem_check_growth_fast (heap->account, map_sz);
+    }
   return p;
 #else
   return malloc (size);
