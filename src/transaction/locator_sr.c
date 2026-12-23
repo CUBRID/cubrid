@@ -14557,7 +14557,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 {
   DISK_ISVALID isvalid = DISK_VALID, isallvalid = DISK_VALID;
   OID inst_oid, *p_inst_oid = &inst_oid;
-  RECDES peek = RECDES_INITIALIZER, *p_peek = &peek;
+  RECDES record = RECDES_INITIALIZER, *p_record = &record;
   SCAN_CODE scan;
   HEAP_SCANCACHE *scan_cache = NULL;
   BTREE_CHECKSCAN bt_checkscan;
@@ -14682,7 +14682,9 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
       inst_oid.pageid = NULL_PAGEID;
       inst_oid.slotid = NULL_SLOTID;
 
-      while ((scan = heap_next (thread_p, hfid, class_oid, &inst_oid, &peek, &scan_cache[j], PEEK,
+      /* the filter, the values and the key read the record in turn, and fetching an old representation for one may
+       * let the page go (CBRD-29127): a copy */
+      while ((scan = heap_next (thread_p, hfid, class_oid, &inst_oid, &record, &scan_cache[j], COPY,
 				HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
 	{
 	  num_heap_oids++;
@@ -14690,7 +14692,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 	  if (index->filter_predicate)
 	    {
 	      if (locator_eval_filter_predicate
-		  (thread_p, btid, index->filter_predicate, class_oid, &p_inst_oid, 1, &p_peek, &ev_res) != NO_ERROR)
+		  (thread_p, btid, index->filter_predicate, class_oid, &p_inst_oid, 1, &p_record, &ev_res) != NO_ERROR)
 		{
 		  goto error;
 		}
@@ -14701,10 +14703,10 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 	    }
 
 	  /* Make sure that the index entry exists */
-	  if ((heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &peek, &attr_info) != NO_ERROR)
+	  if ((heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &record, &attr_info) != NO_ERROR)
 	      ||
 	      ((key =
-		heap_attrvalue_get_key (thread_p, index_id, &attr_info, &peek, btid, &dbvalue, aligned_buf, NULL,
+		heap_attrvalue_get_key (thread_p, index_id, &attr_info, &record, btid, &dbvalue, aligned_buf, NULL,
 					NULL)) == NULL))
 	    {
 	      if (isallvalid != DISK_INVALID)
