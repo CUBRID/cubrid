@@ -1316,6 +1316,7 @@ btree_load_filter_pred_function_info (THREAD_ENTRY * thread_p, SORT_ARGS * sort_
  *   fk_refcls_oid(in):
  *   fk_refcls_pk_btid(in):
  *   fk_name(in):
+ *   parallelism(in): PARALLEL n of the statement, 0 when it gave none (see btsort_compute_parallel_degree ())
  *
  */
 BTID *
@@ -1323,7 +1324,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 		   int n_classes, int n_attrs, int *attr_ids, int *attrs_prefix_length, HFID * hfids, int unique_pk,
 		   int not_null_flag, OID * fk_refcls_oid, BTID * fk_refcls_pk_btid, const char *fk_name,
 		   char *pred_stream, int pred_stream_size, char *func_pred_stream, int func_pred_stream_size,
-		   int func_col_id, int func_attr_index_start, bool eligible_no_redo)
+		   int func_col_id, int func_attr_index_start, int parallelism, bool eligible_no_redo)
 {
   LOG_TDES *tdes = NULL;
   SORT_ARGS sort_args_info, *sort_args;
@@ -1494,6 +1495,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   sort_args->btid = &btid_int;
   sort_args->n_ovf_keys = 0;
   sort_args->sum_ovf_pages = 0;
+  sort_args->parallelism = parallelism;
   sort_args->fk_refcls_oid = fk_refcls_oid;
   sort_args->fk_refcls_pk_btid = fk_refcls_pk_btid;
   sort_args->fk_name = fk_name;
@@ -3148,7 +3150,8 @@ bt_load_allocate_span (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_ovf, 
   int error = bt_load_allocate_span_start (thread_p, vfid, is_ovf, npages, vpids_out);
   if (error == NO_ERROR)
     {
-      log_sysop_attach_to_outer (thread_p);
+      /* commit the allocation as the serial load does: the file is destroyed if the load is aborted */
+      log_sysop_commit (thread_p);
     }
   return error;
 }
@@ -3569,7 +3572,7 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	  continue;
 	}
 
-      /* Allocation raced with workers; abort before attach when the first error is already latched. */
+      /* Allocation raced with workers; abort before commit when the first error is already latched. */
       pthread_mutex_lock (&provider->mtx);
       if (provider->first_error != NO_ERROR)
 	{
@@ -3587,11 +3590,11 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	}
       pthread_mutex_unlock (&provider->mtx);
 
-      log_sysop_attach_to_outer (thread_p);
+      log_sysop_commit (thread_p);
 
-      /* Recheck after attach; an unpublished span remains ledgered for statement rollback accounting.  It is kept
-       * as the ready span without making the slot READY: the worker reads its span lists without the mutex, and
-       * reads the ready span only of a READY slot. */
+      /* Recheck after commit.  An unpublished span stays in the ledger like any allocated span, and the rollback of
+       * the failed build reclaims its pages with the file.  It is kept as the ready span without making the slot
+       * READY: the worker reads its span lists without the mutex, and reads the ready span only of a READY slot. */
       pthread_mutex_lock (&provider->mtx);
       bt_load_append_ledger_entry (provider, ledger_entry);
       assert (provider->slots[selected].ready_span == NULL);
