@@ -455,6 +455,7 @@ EXPORTS
     tran_was_latest_query_committed
     tran_was_latest_query_aborted
     utility_get_generic_message
+    util_print_usage
     util_make_ha_conf
     util_get_ha_mode_for_sa_utils
     util_get_second_and_ms_since_epoch

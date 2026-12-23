@@ -1971,6 +1971,8 @@ typedef struct _ha_config
 #define UTILITY_INIT_FUNC_NAME	        "utility_initialize"
 #define UTILITY_ADMIN_USAGE_FUNC_NAME   "util_admin_usage"
 #define UTILITY_ADMIN_VERSION_FUNC_NAME "util_admin_version"
+#define UTILITY_USAGE_FUNC_NAME         "util_print_usage"
+typedef void (*UTILITY_USAGE_FUNC) (int, const char *);
 typedef int (*UTILITY_INIT_FUNC) (void);
 
 /* extern functions */
@@ -1980,6 +1982,7 @@ extern "C"
 #endif
   extern int utility_initialize (void);
   extern const char *utility_get_generic_message (int message_index);
+  extern void util_print_usage (int utility_index, const char *argv0);
   extern int check_database_name (const char *name);
   extern int check_new_database_name (const char *name);
   extern int check_volume_name (const char *name);
@@ -2032,7 +2035,6 @@ extern "C"
     const char *command_name;
     char *argv0;
     char **argv;
-    bool valid_arg;
   } UTIL_FUNCTION_ARG;
   typedef int (*UTILITY_FUNCTION) (UTIL_FUNCTION_ARG *);
 
