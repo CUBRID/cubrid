@@ -664,7 +664,9 @@ process_close_from (unsigned int first, unsigned int limit)
 #endif
 
 #if defined(SYS_getdents64)
-  /* close_range is missing or blocked (old kernel, seccomp). list the descriptors the child really has. */
+  /* close_range is missing or blocked (old kernel, seccomp). list the descriptors the child really has. close first
+   * before that: open () needs a free descriptor below the limit of open files, and the caller may have used them all */
+  (void) close ((int) first);
   int dir_fd = open ("/proc/self/fd", O_RDONLY | O_DIRECTORY);
   if (dir_fd >= 0)
     {
