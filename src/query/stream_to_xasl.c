@@ -1459,7 +1459,7 @@ stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
 
   if (stx_build_pl_sig (thread_p, ptr, sig) == NULL)
     {
-      /* the unpack of this XASL stops here: nobody reads the visited entry, and nothing else owns sig */
+      /* nothing else owns sig; the error code left set makes the stream map give up the whole tree */
       delete sig;
       return NULL;
     }
@@ -1505,7 +1505,7 @@ stx_restore_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr)
 
   if (stx_build_pl_sig_array (thread_p, ptr, sig_array) == NULL)
     {
-      /* the unpack of this XASL stops here: nobody reads the visited entry, and nothing else owns sig_array */
+      /* nothing else owns sig_array; the error code left set makes the stream map give up the whole tree */
       delete sig_array;
       return NULL;
     }
