@@ -2059,7 +2059,7 @@ namespace cubthread
 
     const task_admission admission = task_ref.get_admission ();
     const bool is_at_worker_target = admission == task_admission::regular
-				       && get_active_regular_worker_count () >= get_target_regular_worker_count ();
+				     && get_active_regular_worker_count () >= get_target_regular_worker_count ();
     bool reserved_new_worker = false;
     worker_elastic *worker_p = get_or_make_available_worker (admission, worker_reservation_mode::stall_recovery,
 			       &reserved_new_worker);
