@@ -32,7 +32,9 @@ extern void hl_unregister_ostk_heap (UINTPTR heap_id);
 extern void *hl_ostk_alloc (UINTPTR heap_id, size_t sz);
 extern void hl_ostk_free (UINTPTR heap_id, void *ptr);
 
+#define LEA_HEAP_BASE_SIZE (64U*1024U)	/* what a lea heap starts with */
 extern UINTPTR hl_register_lea_heap (void);
+extern UINTPTR hl_register_lea_heap_in (void *area);
 extern void hl_unregister_lea_heap (UINTPTR heap_id);
 extern void *hl_lea_alloc (UINTPTR heap_id, size_t sz);
 extern void *hl_lea_realloc (UINTPTR heap_id, void *ptr, size_t sz);
