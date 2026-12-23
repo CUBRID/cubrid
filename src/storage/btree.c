@@ -10730,7 +10730,7 @@ btree_index_capacity_parallel (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CAPAC
   children = (VPID *) db_private_alloc (thread_p, sizeof (VPID) * key_cnt);
   if (children == NULL)
     {
-      /* db_private_alloc reports this itself via hl_lea_alloc, except under PRM_ID_USE_SYSTEM_MALLOC */
+      /* db_private_alloc reports this itself (rtmem_alloc ()) */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (VPID) * key_cnt);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       goto exit;

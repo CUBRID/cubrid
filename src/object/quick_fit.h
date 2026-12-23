@@ -18,7 +18,7 @@
 
 
 /*
- *      quick_fit.h: Definitions for the Qick Fit allocation system.
+ *      quick_fit.h: Definitions of the workspace heap
  */
 
 #ifndef _QUICK_FIT_H_

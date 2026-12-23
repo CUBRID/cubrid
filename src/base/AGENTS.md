@@ -11,6 +11,7 @@ For engine-wide coding style, memory/exception handling, and error-code conventi
 | File | Description |
 |------|-------------|
 | `memory_alloc.c/h` | Core allocation: `db_private_alloc`/`free`/`realloc`, `free_and_init` macro, obstack heap wrappers |
+| `runtime_memory.c/h` | Thread heaps, the workspace heap of a client, query contexts, arenas of cached plans, and the memory limit |
 | `area_alloc.c/h` | Slab-like allocator for fixed-size objects (parse tree nodes, set elements); lock-free bitmap per block |
 | `mem_block.hpp/cpp` | C++ RAII memory blocks (`cubmem` namespace): `extensible_block`, `stack_block`, pluggable `block_allocator` |
 | `memory_private_allocator.hpp/cpp` | STL-compatible `cubmem::private_allocator<T>` backed by per-thread private heap |
@@ -152,7 +153,7 @@ For engine-wide coding style, memory/exception handling, and error-code conventi
 - `memory_wrapper.hpp` → `memory_cwrapper.h` → allocators (`db_private_alloc`, `area_alloc`)
 - `memory_wrapper.hpp`: SERVER_MODE only, overrides global `new`/`delete`, **MUST be last include**
 - `memory_cwrapper.h`: SERVER_MODE only, overrides `malloc`/`free`, safe in headers
-- `db_private_alloc`: per-thread LEA heap (SERVER), `db_ws_alloc` workspace (CS), conditional (SA)
+- `db_private_alloc`: per-thread heap (SERVER), `db_ws_alloc` workspace (CS), conditional (SA). Both heaps are of `runtime_memory.c`; the client library compiles only that part of it
 - `area_alloc`: slab allocator for parse nodes, set elements
 
 ### Lock-Free Structure Layers

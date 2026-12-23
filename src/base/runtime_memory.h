@@ -17,9 +17,10 @@
  */
 
 /*
- * runtime_memory.h - Server runtime memory allocator (thread-local heaps,
+ * runtime_memory.h - Runtime memory allocator (thread-local heaps,
  *                    query-lifetime contexts, query accounts,
- *                    and two-stage hard-limit enforcement)
+ *                    and two-stage hard-limit enforcement).
+ *                    The client library has the heaps only.
  */
 
 #ifndef _RUNTIME_MEMORY_H_
@@ -125,6 +126,7 @@ rtmem_heap_id_to_qctx (UINTPTR heap_id)
 typedef struct rtmem_arena rtmem_arena_t;
 #define RTMEM_ARENA_MAX_POOL_BLOCK ((size_t) 500U * 1024U)	/* a larger one gets a mapping of its own */
 #define RTMEM_ARENA_HEAD_BYTES 192	/* at most, of its first extent */
+#if !defined (CS_MODE)
 extern void rtmem_set_pool_limit (size_t limit_bytes);
 extern size_t rtmem_get_pool_bytes (size_t * free_bytes);
 extern rtmem_arena_t *rtmem_arena_create (size_t expected_bytes);
@@ -133,6 +135,7 @@ extern void rtmem_arena_close (rtmem_arena_t * arena);
 extern void rtmem_arena_destroy (rtmem_arena_t * arena);
 extern size_t rtmem_arena_get_held_bytes (const rtmem_arena_t * arena);
 extern void *rtmem_arena_extend (rtmem_arena_t * arena, size_t size);
+#endif /* !CS_MODE */
 
 static inline bool
 rtmem_is_arena_heap_id (UINTPTR heap_id)
@@ -152,6 +155,7 @@ rtmem_heap_id_to_arena (UINTPTR heap_id)
   return rtmem_is_arena_heap_id (heap_id) ? (rtmem_arena_t *) (heap_id & ~RTMEM_ARENA_TAG_BITS) : NULL;
 }
 
+#if !defined (CS_MODE)
 /* Global configuration & hard-limit pressure control (configured by work_memory) */
 extern void rtmem_set_limit_bytes (size_t limit_bytes, rtmem_pressure_cb_t on_pressure_cb);
 extern size_t rtmem_get_limit_bytes (void);
@@ -227,19 +231,26 @@ rtmem_heap_is_aborted_fast (UINTPTR heap_id, bool is_told)
 extern void *rtmem_workbuf_alloc (size_t size);
 extern void rtmem_workbuf_free (void *ptr, size_t size);
 
-/* Thread-local runtime heap API (replaces hl_lea in memory_alloc.c) */
+extern void rtmem_heap_bind_account (UINTPTR heap_id, rtmem_query_account_t * account);
+extern rtmem_query_account_t *rtmem_heap_get_account (UINTPTR heap_id);
+#endif /* !CS_MODE */
+
+/* Thread-local runtime heap API: one thread uses a heap */
 extern UINTPTR rtmem_heap_create (void);
+#if !defined (SERVER_MODE)
+extern UINTPTR rtmem_heap_create_long_lived (void);
+#endif
 extern void rtmem_heap_clear (UINTPTR heap_id);
 extern void rtmem_heap_trim_idle (UINTPTR heap_id);
 extern void rtmem_heap_destroy (UINTPTR heap_id);
-extern void rtmem_heap_bind_account (UINTPTR heap_id, rtmem_query_account_t * account);
-extern rtmem_query_account_t *rtmem_heap_get_account (UINTPTR heap_id);
 
 /* Core allocation / reallocation / free entry points (work for both thread-local and query_ctx heap IDs) */
 extern void *rtmem_alloc (UINTPTR heap_id, size_t size);
 extern void *rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size);
 /* Returns true if ptr was freed from a thread-local heap (for optdebug rc_track), false otherwise. */
 extern bool rtmem_free (UINTPTR heap_id, void *ptr);
+
+#if !defined (CS_MODE)
 #if !defined (NDEBUG)
 extern bool rtmem_ptr_is_thread_local (UINTPTR heap_id, const void *ptr);
 #endif
@@ -311,5 +322,6 @@ private:
   bool m_clear_on_exit;
 };
 #endif /* __cplusplus */
+#endif /* !CS_MODE */
 
 #endif /* _RUNTIME_MEMORY_H_ */

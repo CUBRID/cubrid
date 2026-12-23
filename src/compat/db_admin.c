@@ -1182,7 +1182,7 @@ db_restart_sub (int sub_index)
     }
 
   /*
-   * A sub-client does not create its own workspace heap (ws_init (true)) and the lea heap of the main client is
+   * A sub-client does not create its own workspace heap (ws_init (true)) and that of the main client is
    * not thread-safe. Let the threads other than the heap owner use malloc/free instead (see db_ws_alloc ()).
    * It must be set before any workspace allocation in this thread.
    */
