@@ -4681,6 +4681,24 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 
   aligned_buf = PTR_ALIGN (buf, MAX_ALIGNMENT);
 
+  /* most classes have no foreign key: look before the attribute information of the indexes is made for this row */
+  classrepr = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &classrepr_cacheindex);
+  if (classrepr == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+  for (i = 0; i < classrepr->n_indexes && classrepr->indexes[i].type != BTREE_FOREIGN_KEY; i++)
+    {
+      ;
+    }
+  num_found = classrepr->n_indexes - i;
+  heap_classrepr_free_and_init (classrepr, &classrepr_cacheindex);
+  if (num_found == 0)
+    {
+      return NO_ERROR;
+    }
+
   num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &index_attrinfo, &idx_info);
 
   if (num_found <= 0)
