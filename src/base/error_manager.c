@@ -464,8 +464,10 @@ er_event (void)
 {
   int err_id, severity, nlevels, line_no;
   const char *file_name, *msg;
+  /* read once: er_event_close () of another thread sets it to NULL */
+  FILE *const event_pipe = er_Event_pipe;
 
-  if (er_Event_pipe == NULL || er_Event_started == false)
+  if (event_pipe == NULL || er_Event_started == false)
     {
       return;
     }
@@ -478,8 +480,8 @@ er_event (void)
 #endif /* not WINDOWS */
   if (_setjmp (er_Event_jmp_buf) == 0)
     {
-      fprintf (er_Event_pipe, "%d %s %s\n", err_id, ER_SEVERITY_STRING (severity), msg);
-      fflush (er_Event_pipe);
+      fprintf (event_pipe, "%d %s %s\n", err_id, ER_SEVERITY_STRING (severity), msg);
+      fflush (event_pipe);
     }
   else
     {

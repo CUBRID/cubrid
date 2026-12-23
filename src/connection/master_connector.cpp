@@ -1319,7 +1319,9 @@ namespace cubconn::master
   {
     if (!m_registered_once)
       {
-	/* ready: what the server prints from now on goes to its console log, not to the caller (CBRD-27443) */
+	/* ready: what the server prints from now on goes to its console log, not to the caller (CBRD-27443).
+	 * the master has accepted this server, so no other server of the database writes to the log: it can be moved. */
+	process_rotate_console (process_get_console_name ());
 	(void) process_redirect_console ();
 	m_registered_once = true;
       }
