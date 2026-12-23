@@ -5306,8 +5306,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_SERVER | PRM_HIDDEN),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.i = 2048}},
-   {false, {.i = 2048}},
+   {false, {.i = 256}},
+   {false, {.i = 256}},
    {false, {.i = INT_MAX}},
    {false, {.i = 0}},
    (char *) NULL,
@@ -5329,13 +5329,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_FOR_SESSION),
    PRM_KEYWORD,
    PRM_CLEAR_DYNAMIC_FLAG,
-#if !defined(NDEBUG)
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
-#else
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-#endif
    {false, {.i = INDEX_SORT_METHOD_COMPARE}}, {false, {.i = INDEX_SORT_METHOD_AUTO}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
