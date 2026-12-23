@@ -209,6 +209,7 @@ static PT_NODE *pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE
 						PT_NODE * arg3, EXPRESSION_SIGNATURE sig);
 static bool pt_list_takes_eq_rule (PT_OP_TYPE op, const PT_NODE * arg1);
 static PT_NODE *pt_in_list_eq_rule_elements (const PT_NODE * expr, const PT_NODE * arg1, PT_NODE * arg2);
+static bool pt_string_constant_read_number (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * number);
 static bool pt_string_constant_to_number (PARSER_CONTEXT * parser, PT_NODE * value, PT_TYPE_ENUM column_type,
 					  DB_VALUE * number, bool * is_exact);
 static int pt_string_constant_to_numeric_value (PARSER_CONTEXT * parser, PT_NODE * value, PT_TYPE_ENUM column_type);
@@ -5721,28 +5722,53 @@ pt_in_list_eq_rule_elements (const PT_NODE * expr, const PT_NODE * arg1, PT_NODE
 }
 
 /*
- * pt_string_constant_to_number () - read a string constant as the NUMERIC parser does (numeric_coerce_string_to_num ())
+ * pt_string_constant_read_number () - read a string constant as the NUMERIC parser (numeric_coerce_string_to_num ())
+ *  return	: false when the parser cannot read the string ('abc', '1e1', '')
+ *  parser(in)	: the parser context
+ *  value(in)	: the string constant
+ *  number(out)	: the NUMERIC value (the parser rounds a string of more than DB_MAX_NUMERIC_PRECISION digits)
+ */
+static bool
+pt_string_constant_read_number (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * number)
+{
+  DB_VALUE *str_value = pt_value_to_db (parser, value);
+  const char *str;
+
+  if (str_value == NULL || DB_IS_NULL (str_value) || (str = db_get_string (str_value)) == NULL)
+    {
+      return false;
+    }
+
+  return numeric_coerce_string_to_num_status (str, db_get_string_size (str_value),
+					      (INTL_CODESET) db_get_string_codeset (str_value), number) == NO_ERROR
+    && !DB_IS_NULL (number);
+}
+
+/*
+ * pt_string_constant_to_number () - read a string constant as the NUMERIC parser does
  *  return	: false when the parser cannot read the string
  *  parser(in)	: the parser context
  *  value(in)	: the string constant
  *  column_type(in): SMALLINT, INTEGER or BIGINT
- *  number(out)	: the NUMERIC value (the parser rounds a string of more than DB_MAX_NUMERIC_PRECISION digits)
+ *  number(out)	: the NUMERIC value (pt_string_constant_read_number ())
  *  is_exact(out): whether the string has no fractional part and the integer fits column_type
  */
 static bool
 pt_string_constant_to_number (PARSER_CONTEXT * parser, PT_NODE * value, PT_TYPE_ENUM column_type, DB_VALUE * number,
 			      bool * is_exact)
 {
-  DB_VALUE *str_value = pt_value_to_db (parser, value);
+  DB_VALUE *str_value;
   DB_VALUE column_value;
   const char *str;
   int str_len;
   bool after_point = false, has_fraction = false;
 
-  if (str_value == NULL || DB_IS_NULL (str_value) || (str = db_get_string (str_value)) == NULL)
+  if (!pt_string_constant_read_number (parser, value, number))
     {
       return false;
     }
+  str_value = pt_value_to_db (parser, value);
+  str = db_get_string (str_value);
   str_len = db_get_string_size (str_value);
 
   for (int i = 0; i < str_len; i++)
@@ -5755,12 +5781,6 @@ pt_string_constant_to_number (PARSER_CONTEXT * parser, PT_NODE * value, PT_TYPE_
 	{
 	  has_fraction = true;
 	}
-    }
-
-  if (numeric_coerce_string_to_num_status (str, str_len, (INTL_CODESET) db_get_string_codeset (str_value), number)
-      != NO_ERROR || DB_IS_NULL (number))
-    {
-      return false;
     }
 
   db_make_null (&column_value);
@@ -5854,10 +5874,11 @@ pt_string_constants_fit (PARSER_CONTEXT * parser, const std::vector < PT_NODE * 
  *   fits the column, the constants take the column type, and the index is used. When one does not, every string
  *   constant becomes a NUMERIC value, and the column is compared with it as it is, so the column value is not
  *   rounded. The NUMERIC parser rounds a string of more than DB_MAX_NUMERIC_PRECISION digits. A string the parser
- *   cannot read ('abc', '1e1', '') keeps the rule before: DOUBLE, but the column type for = and IN.
+ *   cannot read ('abc', '1e1', '') keeps the rule before: DOUBLE, but the column type for =. A list compared by =
+ *   (IN, = SOME, = ALL) that has such a string is typed as before the rule: eq_type is PT_TYPE_NONE.
  * A string constant compared with FLOAT or DOUBLE takes the column type when every string constant fits it.
- * A list whose string constants do not fit the column type ('1e40' with FLOAT or INTEGER) is typed as before the rule:
- *   eq_type is PT_TYPE_NONE. A single constant that does not fit keeps the rule before.
+ * A list whose string constants do not fit FLOAT or DOUBLE ('1e40' with FLOAT) is typed as before the rule. A single
+ *   constant that does not fit keeps the rule before.
  */
 static int
 pt_number_column_constants_type (PARSER_CONTEXT * parser, PT_OP_TYPE op, PT_TYPE_ENUM column_type, PT_NODE * value1,
@@ -5908,8 +5929,8 @@ pt_number_column_constants_type (PARSER_CONTEXT * parser, PT_OP_TYPE op, PT_TYPE
 
       if (!pt_string_constant_to_number (parser, strings[i], column_type, &number, &is_exact))
 	{
-	  /* the whole group keeps the rule before */
-	  if (is_list && *eq_type == column_type && !pt_string_constants_fit (parser, strings, column_type))
+	  /* the whole group keeps the rule before; a list compared by = keeps the typing before the rule */
+	  if (is_list && *eq_type == column_type)
 	    {
 	      *eq_type = PT_TYPE_NONE;
 	    }
@@ -6097,6 +6118,21 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 	  if (elem_type == PT_TYPE_NONE)
 	    {
 	      eq_rule_elems = NULL;
+	    }
+	}
+      else if (eq_rule_elems != NULL && arg1_type == PT_TYPE_NUMERIC)
+	{
+	  /* a string the NUMERIC parser cannot read ('1e1'): the list is typed as before the rule */
+	  for (PT_NODE * elem = eq_rule_elems; elem != NULL; elem = elem->next)
+	    {
+	      DB_VALUE number;
+
+	      if (elem->node_type == PT_VALUE && PT_IS_CHAR_STRING_TYPE (elem->type_enum)
+		  && !pt_string_constant_read_number (parser, elem, &number))
+		{
+		  eq_rule_elems = NULL;
+		  break;
+		}
 	    }
 	}
 
