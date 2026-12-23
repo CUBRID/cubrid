@@ -1039,6 +1039,10 @@ xvacuum (THREAD_ENTRY * thread_p)
       return NO_ERROR;
     }
 
+  /* Only the checks between log blocks and between log records may take an interrupt. A page fix that takes it fails
+   * vacuum in the middle of its work. */
+  bool save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
+
   /* Assign worker and allocate required resources. */
   vacuum_convert_thread_to_master (thread_p, save_type);
 
@@ -1075,6 +1079,9 @@ xvacuum (THREAD_ENTRY * thread_p)
     {
       if (logtb_is_interrupted (thread_p, true, &dummy_continue_check_interrupt))
 	{
+	  /* The unfinished blocks are kept for a later vacuum; do not report this one as complete. */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	  error_code = ER_INTERRUPTED;
 	  goto end;
 	}
 
@@ -1127,9 +1134,7 @@ xvacuum (THREAD_ENTRY * thread_p)
       log_Gl.hdr.does_block_need_vacuum = false;
 
       // can't be interrupted
-      bool save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
       error_code = vacuum_sa_run_job (thread_p, partial_entry, true, perf_tracker);
-      (void) logtb_set_check_interrupt (thread_p, save_check_interrupt);
       if (error_code != NO_ERROR)
 	{
 	  /* The saved LSA and MVCC bounds are unchanged; a later run must finish this partial block. */
@@ -1172,6 +1177,7 @@ end:
   PERF_UTIME_TRACKER_TIME (thread_p, &perf_tracker, PSTAT_VAC_MASTER);
 
   vacuum_restore_thread (thread_p, save_type);
+  (void) logtb_set_check_interrupt (thread_p, save_check_interrupt);
 
   return error_code;
 #endif /* SA_MODE */
@@ -3896,7 +3902,7 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	  goto end;
 	}
 #else	/* !SERVER_MODE */		   /* SA_MODE */
-      if (logtb_get_check_interrupt (thread_p) && logtb_is_interrupted (thread_p, true, &dummy_continue_check))
+      if (!sa_mode_partial_block && logtb_is_interrupted (thread_p, true, &dummy_continue_check))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	  error_code = ER_INTERRUPTED;
