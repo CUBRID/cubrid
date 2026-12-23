@@ -356,9 +356,9 @@ utility_check_class_name (const char *class_name)
     }
 
   dot = strchr (class_name, '.');
-  if (dot == NULL)
+  if (dot == NULL || strchr (dot + 1, '.') != NULL)
     {
-      /* owner name or class name is not specified */
+      /* owner name or class name is not specified, or there is more than one dot */
       PRINT_AND_LOG_ERR_MSG (msgcat_message
 			     (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_GENERIC,
 			      MSGCAT_UTIL_GENERIC_CLASSNAME_INVALID_FORMAT), class_name);
