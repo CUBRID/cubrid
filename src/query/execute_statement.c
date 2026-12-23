@@ -16410,8 +16410,8 @@ insert_local (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       /* savepoint from tran_savepoint() */
       (void) tran_internal_abort_upto_savepoint (savepoint_name, SYSTEM_SAVEPOINT, true);
-      /* Use a special version of rollback which will not clobber cached views. We can do this because we know insert
-       * can not have created any views. This is instead of the extern function: db_abort_to_savepoint(savepoint_name); */
+      /* Use a special version of rollback which keeps the cached tables that the transaction did not change. This is
+       * instead of the extern function: db_abort_to_savepoint(savepoint_name); */
     }
 
   return error < 0 ? error : row_count_total;
