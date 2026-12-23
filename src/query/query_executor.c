@@ -9466,8 +9466,10 @@ fold:
 	{
 	  /* the sort follows the merge here, so lists that fold little would pay for both, and a sampled estimate
 	   * falls far short on a list whose keys come back a few rows apart: the first table folded decides whether
-	   * the merge goes on.  A spill's partitions are the merge's already, and its estimate saw every row */
-	  job.min_fold = QEXEC_GBY_MERGE_MIN_FOLD;
+	   * the merge goes on.  A spill's partitions are the merge's already, and its estimate saw every row.  The
+	   * wider the rows, the lower the fold the merge pays off at (600: fitted to which of the two had the shorter
+	   * path, by instructions, with keys of 4 to 400 bytes) */
+	  job.min_fold = MIN ((double) QEXEC_GBY_MERGE_MIN_FOLD, 600 / row_bytes);
 	}
       /* the collapsed groups go to the sort's lists from the first partition on */
       rc = qexec_gby_merge_job_sort_lists (thread_p, &job);
