@@ -149,6 +149,7 @@ struct t_srv_handle
   int unexecuted_statements;	/* CBRD-27763: the statements of the text the last execute, execute_call or
 				 * execute_array refused, or ran only the first of (MULTI_STATEMENT_UNEXECUTED),
 				 * for the SQL log after its result line (ux_log_unexecuted_statements ()) */
+  bool statements_refused;	/* CBRD-27763: with unexecuted_statements: true if none of them ran */
   char qr_demote_pending;	/* 1 = ux_execute_array demoted the rule and the handle still has to
 				 * be swapped back to the original query; fn_execute_array applies it
 				 * after all logging so the logs describe the query that really ran */

@@ -3265,9 +3265,10 @@ db_push_values (DB_SESSION * session, int count, DB_VALUE * in_values)
       if (parser)
 	{
 	  pt_set_host_variables (parser, count, in_values);
-	  /* CBRD-27763: the driver binds a text of several statements before any of them compiles; an EXECUTE in a
-	   * text binds its own values later */
-	  if (session->dimension > 1 && session->stmt_ndx == 0
+	  /* CBRD-27763: the driver binds a text of several statements before any of them compiles, and values bound
+	   * again later take the place of those; an EXECUTE in a text without values of its own binds the prepared
+	   * statement's, which are not the text's */
+	  if (session->dimension > 1 && (session->stmt_ndx == 0 || session->text_values != NULL)
 	      && db_keep_text_values (session, count, in_values) != NO_ERROR)
 	    {
 	      return er_errid ();

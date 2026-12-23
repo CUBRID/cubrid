@@ -327,6 +327,7 @@ static void ux_note_executed (int stmt_type);
 static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values);
 static int check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_statements);
 static void log_skipped_statements (unsigned int seq_num, const char *func_name, int num_statements);
+static bool has_only_queries (DB_SESSION * session);
 static int check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag, bool may_refuse);
 static int compile_and_check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag);
 static int compile_original_with_values (T_SRV_HANDLE * srv_handle, int num_bind, DB_VALUE * value_list, int num_skip,
@@ -2600,9 +2601,10 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
   q_res_idx = 0;
   db_rewind_statement (session);
-  if (db_statement_count (session) > 1)
+  if (db_statement_count (session) > 1 && (!srv_handle->auto_commit_mode || !has_only_queries (session)))
     {
-      /* CBRD-27763: in auto-commit too, for the retry of CAS_ER_STMT_POOLING below */
+      /* CBRD-27763: in auto-commit too, for the retry of CAS_ER_STMT_POOLING below.  a text of queries only has
+       * nothing to undo there, and the savepoint would make its commit flush the log */
       static unsigned long long savepoint_count = 0;
 
       snprintf (savepoint, BROKER_PATH_MAX, "__MSS$%20lld__", savepoint_count++);
@@ -2707,12 +2709,13 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	    {
 	      /* CBRD-27763: the driver prepares and runs the whole text again after CAS_ER_STMT_POOLING, and the
 	       * auto-commit is not rolled back for it, so the statements that already ran are undone first.  if they
-	       * cannot be, the error is returned as it is. */
+	       * cannot be, the error is returned as it is.  without a savepoint, there must be nothing to undo: a query
+	       * may have changed data too (a click counter, a stored function). */
 	      if (is_first_stmt == TRUE)
 		{
 		  err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
 		}
-	      else if (is_savepoint && db_abort_to_savepoint (savepoint) == NO_ERROR)
+	      else if (is_savepoint ? db_abort_to_savepoint (savepoint) == NO_ERROR : !tran_has_updated ())
 		{
 		  is_savepoint = FALSE;
 		  err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
@@ -2954,7 +2957,7 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 {
   int err_code;
   DB_VALUE *value_list = NULL, *out_vals;
-  int num_bind;
+  int num_bind = 0;
   int i, j;
   int n;
   int stmt_id;
@@ -3265,10 +3268,8 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       /* a query of the batch runs only its first statement: ERROR refuses it here, before it compiles, and batch_error
        * reports the error set; IGNORE notes it once the query has run */
       num_statements = db_statement_count (session);
-      if (num_statements > 1 && shm_appl->multi_stmt_unexecuted != MULTI_STMT_UNEXECUTED_IGNORE)
+      if (num_statements > 1 && check_unexecuted_statements (NULL, query_index + 1, num_statements) != NO_ERROR)
 	{
-	  cas_log_write2 ("%s", "");
-	  (void) check_unexecuted_statements (NULL, query_index + 1, num_statements);
 	  goto batch_error;
 	}
 
@@ -12598,7 +12599,9 @@ report_abnormal_host_status (int err_code)
  *   batch_no(in): the query of execute_batch, from 1; 0 for the others
  *   num_statements(in): the statements of the text
  *
- *   note: the SQL log notes it after the line of the result (ux_log_unexecuted_statements ()), so that a line reading
+ *   note: broker_changer may change the parameter at any time, so an execution reads it here only, once, and the
+ *   handle keeps the decision (statements_refused).
+ *   the SQL log notes it after the line of the result (ux_log_unexecuted_statements ()), so that a line reading
  *   "execute" stays the line that starts or ends an execution for the SQL log tools (broker_log_top,
  *   broker_log_converter, ...).  a query of execute_batch has no result line: its error is logged here, and
  *   execute_batch notes the statements IGNORE skipped.
@@ -12609,6 +12612,7 @@ check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_st
   if (srv_handle != NULL)
     {
       srv_handle->unexecuted_statements = num_statements;
+      srv_handle->statements_refused = false;
     }
 
   if (shm_appl->multi_stmt_unexecuted == MULTI_STMT_UNEXECUTED_IGNORE)
@@ -12616,14 +12620,38 @@ check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_st
       return NO_ERROR;
     }
 
+  if (srv_handle != NULL)
+    {
+      srv_handle->statements_refused = true;
+    }
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_MULTIPLE_STATEMENT, 0);
   if (batch_no > 0)
     {
+      cas_log_write2 ("%s", "");	/* ends the line of the query */
       cas_log_write (0, false,
 		     "batch %d error:%d the text has %d statements, so none of them ran (MULTI_STATEMENT_UNEXECUTED=ERROR)",
 		     batch_no, ER_IT_MULTIPLE_STATEMENT, num_statements);
     }
   return ER_IT_MULTIPLE_STATEMENT;
+}
+
+/*
+ * has_only_queries () - CBRD-27763: whether every statement of the text is a query (SELECT or a set operation of them)
+ *
+ *   return: true if so
+ *   session(in): the session of the text; its statements need not be compiled
+ */
+static bool
+has_only_queries (DB_SESSION * session)
+{
+  for (int i = 0; i < db_statement_count (session); i++)
+    {
+      if (session->statements[i] == NULL || !PT_IS_QUERY_NODE_TYPE (session->statements[i]->node_type))
+	{
+	  return false;
+	}
+    }
+  return true;
 }
 
 /*
@@ -12668,7 +12696,7 @@ ux_log_unexecuted_statements (T_SRV_HANDLE * srv_handle, const char *func_name, 
   num_statements = srv_handle->unexecuted_statements;
   srv_handle->unexecuted_statements = 0;
 
-  if (shm_appl->multi_stmt_unexecuted != MULTI_STMT_UNEXECUTED_IGNORE)
+  if (srv_handle->statements_refused)
     {
       cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false,
 		     "error: %s: the text has %d statements, so none of them ran (MULTI_STATEMENT_UNEXECUTED=ERROR)",
