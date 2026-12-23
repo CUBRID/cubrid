@@ -1182,7 +1182,13 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
     }
   else
     {
-      pgbuf_flush (thread_p, addr.pgptr, FREE);
+      /* write the new link, and not an earlier version of the header that a background flush may be writing */
+      error_code = pgbuf_flush_and_wait (thread_p, addr.pgptr);
+      pgbuf_unfix (thread_p, addr.pgptr);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
     }
   addr.pgptr = NULL;
 
