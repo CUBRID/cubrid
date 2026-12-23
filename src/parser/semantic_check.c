@@ -12990,12 +12990,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 				   NULL, NULL);
 	}
 
-      /* check the order by */
-      if (pt_check_order_by (parser, node) != NO_ERROR)
-	{
-	  break;		/* error */
-	}
-
+      /* check the CONNECT BY before the ORDER BY: for a single-tuple aggregate with LIMIT, pt_check_order_by () moves
+       * the hierarchical clauses into a derived table (mq_rewrite_aggregate_as_derived ()), which this check would
+       * then no longer see */
       if (node->info.query.q.select.connect_by)
 	{
 	  bool has_level_greater, has_level_lesser;
@@ -13021,6 +13018,12 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 		  node->info.query.q.select.check_cycles = CONNECT_BY_CYCLES_IGNORE;
 		}
 	    }
+	}
+
+      /* check the order by */
+      if (pt_check_order_by (parser, node) != NO_ERROR)
+	{
+	  break;		/* error */
 	}
 
       entity = node->info.query.q.select.from;

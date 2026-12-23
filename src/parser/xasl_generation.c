@@ -9818,6 +9818,17 @@ pt_stored_procedure_to_regu (PARSER_CONTEXT * parser, PT_NODE * node)
 	  return NULL;
 	}
 
+      /* CBRD-29228: the signature comes from the function's definition now, the call's type (and the columns the
+       * client was told of) from the one the statement was compiled with. A statement calling a stored function
+       * is not cached, so a prepared one compiles its tree again on every execution and may meet the function
+       * created again with another return type: its value would come in the new type under the old domain.
+       * Refuse the tree, and the client prepares the statement text again */
+      if (pt_db_to_type_enum ((DB_TYPE) sp->sig->result_type) != node->type_enum)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+	  return NULL;
+	}
+
       /* the server evaluates the defaults, with its own statement clock */
       PT_NODE *default_next_node_list = jsp_get_default_expr_node_list (parser, *(sp->sig), NULL);
       if (default_next_node_list == NULL && pt_has_error (parser))
@@ -39154,7 +39165,9 @@ pt_check_analytic_limit_optimization (XASL_NODE * xasl, ANALYTIC_EVAL_TYPE * eva
       return NO_ERROR;
     }
 
-  if (eval_list == NULL)
+  /* the scan evaluates the first eval list only (qexec_analytic_eval_in_processing ()); the others are evaluated
+   * while they are sorted, which the limit optimization skips */
+  if (eval_list == NULL || eval_list->next != NULL)
     {
       return NO_ERROR;
     }

@@ -178,6 +178,12 @@ namespace hist
       {
 	nonmcv_distinct_ += bucket_approx_ndv (i);
       }
+    if (nb_ == 0 && nonmcv_ndv_raw_ > 0)
+      {
+	/* no bucket: the rows outside the MCVs are values too long to be sampled, and the header keeps their
+	 * distinct count */
+	nonmcv_distinct_ = nonmcv_ndv_raw_;
+      }
     mcv_total_freq_ = 0.0;
     for (std::uint32_t i = 0; i < nmcv_; i++)
       {
