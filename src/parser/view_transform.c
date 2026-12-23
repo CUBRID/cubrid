@@ -32,6 +32,7 @@
 #include "semantic_check.h"
 #include "optimizer.h"
 #include "execute_schema.h"
+#include "jsp_cl.h"
 
 #include "dbi.h"
 #include "object_accessor.h"
@@ -157,6 +158,14 @@ typedef struct mq_subquery_count
   int correlated;		/* those with a correlation level */
 } MQ_SUBQUERY_COUNT;
 
+typedef struct mq_cte_ref_info
+{
+  PT_NODE *cte;			/* CTE to look for */
+  PT_NODE *specs;		/* pointers to the specs referring to the CTE */
+  PT_NODE *referenced_attrs;	/* attributes of the CTE that are referenced */
+  bool is_removable;		/* cleared when the select list of the CTE cannot be removed */
+} MQ_CTE_REF_INFO;
+
 static unsigned int top_cycle = 0;
 static DB_OBJECT *cycle_buffer[MAX_CYCLE];
 
@@ -236,7 +245,11 @@ static PT_NODE *mq_bump_corr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void 
 static PT_NODE *mq_bump_corr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_union_bump_correlation (PARSER_CONTEXT * parser, PT_NODE * left, PT_NODE * right);
 static DB_AUTH mq_compute_authorization (DB_OBJECT * class_object);
-static DB_AUTH mq_compute_query_authorization (PT_NODE * statement);
+static DB_AUTH mq_get_column_authorization (PT_NODE * attrs, DB_AUTH * column_auth, DB_AUTH auth,
+					    const char *column_name, PT_NODE ** next_attr, int *next_position);
+static DB_AUTH mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * select_list,
+					      DB_AUTH * column_auth);
+static DB_AUTH mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB_AUTH * column_auth);
 static void mq_set_union_query (PARSER_CONTEXT * parser, PT_NODE * statement, PT_MISC_TYPE is_union);
 static PT_NODE *mq_flatten_union (PARSER_CONTEXT * parser, PT_NODE * statement);
 static PT_NODE *mq_rewrite_agg_names (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
@@ -316,7 +329,10 @@ static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE 
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
 static void mq_dblink_finish_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
 static void mq_dblink_drop_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo);
-static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
+static PT_NODE *mq_dblink_find_corr_key_term (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
+					      PT_DBLINK_INFO * dinfo);
+static void mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
+					   PT_DBLINK_INFO * dinfo);
 static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					   PT_DBLINK_INFO * dinfo);
 static PT_NODE *mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
@@ -349,7 +365,7 @@ static DB_ATTRIBUTE *mq_follow_selected_attribute (MQ_DEFAULT_LOOKUP * lookup, D
 						   DB_ATTRIBUTE * att, bool on_update, bool * is_view_attr,
 						   DB_ATTRIBUTE ** path, int *n_path);
 static PT_NODE *mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_NODE * attributes,
-					 DB_AUTH * authorization);
+					 VIEW_CACHE_INFO * view_cache);
 static void mq_invert_assign (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * &expr, PT_NODE * inverted);
 static void mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_NODE * attributes);
 static void mq_set_non_updatable_oid (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * virt_entity);
@@ -405,7 +421,8 @@ static PT_NODE *mq_translate_value (PARSER_CONTEXT * parser, PT_NODE * value);
 static void mq_push_dot_in_query (PARSER_CONTEXT * parser, PT_NODE * query, int i, PT_NODE * name);
 static PT_NODE *mq_clean_dot (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_fetch_subqueries_for_update_local (PARSER_CONTEXT * parser, PT_NODE * class_, PT_FETCH_AS fetch_as,
-						      DB_AUTH what_for, PARSER_CONTEXT ** qry_cache);
+						      DB_AUTH what_for, PT_NODE * assignments,
+						      PARSER_CONTEXT ** qry_cache);
 static PT_NODE *mq_fetch_select_for_real_class_update (PARSER_CONTEXT * parser, PT_NODE * vclass, PT_NODE * real_class,
 						       PT_FETCH_AS fetch_as, DB_AUTH what_for);
 static PT_NODE *mq_fetch_expression_for_real_class_update (PARSER_CONTEXT * parser, DB_OBJECT * vclass_obj,
@@ -435,10 +452,14 @@ static PT_NODE *mq_inline_view_lambda (PARSER_CONTEXT * parser, PT_NODE * statem
 
 static PT_NODE *mq_fix_derived_in_union (PARSER_CONTEXT * parser, PT_NODE * statement, UINTPTR spec_id);
 
-static PT_NODE *mq_fetch_subqueries (PARSER_CONTEXT * parser, PT_NODE * class_);
+static PT_NODE *mq_fetch_subqueries (PARSER_CONTEXT * parser, PT_NODE * class_, PARSER_CONTEXT ** qry_cache);
 
 static PT_NODE *mq_fetch_subqueries_for_update (PARSER_CONTEXT * parser, PT_NODE * class_, PT_FETCH_AS fetch_as,
-						DB_AUTH what_for);
+						DB_AUTH what_for, PT_NODE * assignments);
+static void mq_set_executing_user_authorization (DB_OBJECT * class_object, VIEW_CACHE_INFO * view_cache);
+static bool mq_check_view_authorization (PARSER_CONTEXT * parser, PT_NODE * class_, VIEW_CACHE_INFO * view_cache,
+					 DB_AUTH what_for, PT_NODE * assignments);
+static DB_AUTH mq_get_statement_auth (PT_NODE * statement, PT_NODE ** assignments);
 
 static PT_NODE *mq_rename_resolved (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * statement, const char *newname);
 
@@ -530,6 +551,10 @@ static PT_NODE *mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void
 static PT_NODE *mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static void mq_check_cte_inline_or_materialize (PARSER_CONTEXT * parser, PT_NODE * node);
+static PT_NODE *mq_check_removable_expr_for_cte (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
+						 int *continue_walk);
+static PT_NODE *mq_get_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static void mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * cte);
 /*
  * mq_is_outer_join_spec () - determine if a spec is outer joined in a spec list
  *  returns: boolean
@@ -772,6 +797,21 @@ static DB_AUTH
 mq_compute_authorization (DB_OBJECT * class_object)
 {
   DB_AUTH auth = (DB_AUTH) 0;
+  SM_CLASS *class_;
+  unsigned int privilege;
+
+  if (!Au_disable && au_fetch_class_force (class_object, &class_, AU_FETCH_READ) == NO_ERROR
+      && !(class_->flags & SM_CLASSFLAG_SYSTEM))
+    {
+      if (au_get_class_privilege (class_object, &privilege) == NO_ERROR)
+	{
+	  auth = (DB_AUTH) (privilege & (DB_AUTH_SELECT | DB_AUTH_INSERT | DB_AUTH_UPDATE | DB_AUTH_DELETE));
+	}
+      return auth;
+    }
+
+  /* a missing authorization is not an error of the statement */
+  er_stack_push ();
 
   if (db_check_authorization (class_object, DB_AUTH_SELECT) == NO_ERROR)
     {
@@ -790,20 +830,193 @@ mq_compute_authorization (DB_OBJECT * class_object)
       auth = (DB_AUTH) (auth + DB_AUTH_DELETE);
     }
 
+  er_stack_pop ();
+
+  return auth;
+}
+
+/*
+ * mq_get_column_authorization() - authorization on the class a column of a view or a derived table comes from
+ *   return: the column's authorization, or auth when the column has none
+ *   attrs(in): columns of the view or the derived table
+ *   column_auth(in): authorization of each of attrs, NULL if not computed
+ *   auth(in): authorization on every class the view or the derived table reads
+ *   column_name(in): name of a column
+ *   next_attr(in/out): the attribute to start the search from, NULL for the first. Set to the one after the
+ *                      column found, so that columns looked up in the order of attrs are found without a rescan.
+ *   next_position(in/out): the position of next_attr
+ */
+static DB_AUTH
+mq_get_column_authorization (PT_NODE * attrs, DB_AUTH * column_auth, DB_AUTH auth, const char *column_name,
+			     PT_NODE ** next_attr, int *next_position)
+{
+  PT_NODE *start, *attr;
+  int position;
+
+  if (column_auth == NULL || attrs == NULL || column_name == NULL)
+    {
+      return auth;
+    }
+
+  start = (*next_attr != NULL) ? *next_attr : attrs;
+  position = (*next_attr != NULL) ? *next_position : 0;
+  attr = start;
+  do
+    {
+      if (attr == NULL)
+	{
+	  attr = attrs;
+	  position = 0;
+	  if (attr == start)
+	    {
+	      break;
+	    }
+	}
+      if (!attr->flag.is_hidden_column && attr->info.name.meta_class != PT_OID_ATTR)
+	{
+	  if (intl_identifier_casecmp (attr->info.name.original, column_name) == 0)
+	    {
+	      *next_attr = attr->next;
+	      *next_position = position + 1;
+	      return column_auth[position];
+	    }
+	  position++;
+	}
+      attr = attr->next;
+    }
+  while (attr != start);
+
+  return auth;
+}
+
+/*
+ * mq_compute_spec_authorization() - authorization of the current user on what a FROM spec reads
+ *   return: authorization intersection of the classes the spec reads
+ *   parser(in):
+ *   spec(in):
+ *   select_list(in): select list of the query of the spec
+ *   column_auth(in/out): authorization of each select list column, NULL if not needed. The columns of the spec get
+ *                        the authorization on the class they come from.
+ */
+static DB_AUTH
+mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * select_list, DB_AUTH * column_auth)
+{
+  PT_NODE *flat;
+  PT_NODE *column;
+  PT_NODE *attr;
+  PT_NODE *query = NULL;
+  PARSER_CONTEXT *query_cache;
+  DB_AUTH *query_column_auth = NULL;
+  DB_AUTH auth = DB_AUTH_ALL;
+  DB_AUTH class_auth;
+  int i, position;
+
+  if (PT_SPEC_IS_ENTITY (spec))
+    {
+      for (flat = spec->info.spec.flat_entity_list; flat != NULL; flat = flat->next)
+	{
+	  class_auth = mq_compute_authorization (flat->info.name.db_object);
+	  query_cache = NULL;
+	  if (mq_translatable_class (parser, flat) && mq_fetch_subqueries (parser, flat, &query_cache) == NULL)
+	    {
+	      if (er_has_error () && !pt_has_error (parser))
+		{
+		  PT_ERROR (parser, flat, er_msg ());
+		}
+	      query_cache = NULL;
+	    }
+
+	  auth = (DB_AUTH) (auth & class_auth);
+	  if (query_cache != NULL)
+	    {
+	      auth = (DB_AUTH) (auth & query_cache->view_cache->authorization);
+	    }
+
+	  attr = NULL;
+	  position = 0;
+	  for (column = select_list, i = 0; column_auth != NULL && column != NULL && !column->flag.is_hidden_column;
+	       column = column->next, i++)
+	    {
+	      if (column->node_type == PT_NAME && column->info.name.spec_id == spec->info.spec.id)
+		{
+		  column_auth[i] = (DB_AUTH) (column_auth[i] & class_auth);
+		  if (query_cache != NULL)
+		    {
+		      column_auth[i] = (DB_AUTH) (column_auth[i] & mq_get_column_authorization
+						  (query_cache->view_cache->attrs,
+						   query_cache->view_cache->column_authorization,
+						   query_cache->view_cache->authorization, column->info.name.original,
+						   &attr, &position));
+		    }
+		}
+	    }
+	}
+      return auth;
+    }
+
+  if (PT_SPEC_IS_DERIVED (spec))
+    {
+      query = spec->info.spec.derived_table;
+    }
+  else if (PT_SPEC_IS_CTE (spec))
+    {
+      query = spec->info.spec.cte_pointer->info.pointer.node;
+      query = (query->info.cte.recursive_part == NULL) ? query->info.cte.non_recursive_part : NULL;
+    }
+
+  if (query == NULL || !PT_IS_QUERY (query))
+    {
+      auth = DB_AUTH_SELECT;
+    }
+  else
+    {
+      if (column_auth != NULL)
+	{
+	  assert (pt_length_of_list (spec->info.spec.as_attr_list)
+		  >= pt_length_of_select_list (pt_get_select_list (parser, query), EXCLUDE_HIDDEN_COLUMNS));
+	  query_column_auth =
+	    (DB_AUTH *) parser_alloc (parser, pt_length_of_list (spec->info.spec.as_attr_list) * sizeof (DB_AUTH));
+	}
+      auth = mq_compute_query_authorization (parser, query, query_column_auth);
+    }
+
+  attr = NULL;
+  position = 0;
+  for (column = select_list, i = 0; column_auth != NULL && column != NULL && !column->flag.is_hidden_column;
+       column = column->next, i++)
+    {
+      if (column->node_type == PT_NAME && column->info.name.spec_id == spec->info.spec.id)
+	{
+	  column_auth[i] = (DB_AUTH) (column_auth[i] & mq_get_column_authorization (spec->info.spec.as_attr_list,
+										    query_column_auth, auth,
+										    column->info.name.original,
+										    &attr, &position));
+	}
+    }
+
   return auth;
 }
 
 /*
  * mq_compute_query_authorization() -
  *   return: authorization intersection of a query
+ *   parser(in):
  *   statement(in):
+ *   column_auth(out): authorization of each select list column, NULL if not needed
  */
 static DB_AUTH
-mq_compute_query_authorization (PT_NODE * statement)
+mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB_AUTH * column_auth)
 {
   PT_NODE *spec;
-  PT_NODE *flat;
+  PT_NODE *column;
   DB_AUTH auth = (DB_AUTH) 0;
+  int i;
+
+  for (column = (column_auth != NULL) ? pt_get_select_list (parser, statement) : NULL, i = 0;
+       column != NULL && !column->flag.is_hidden_column; column = column->next, i++)
+    {
+      column_auth[i] = DB_AUTH_ALL;
+    }
 
   switch (statement->node_type)
     {
@@ -817,18 +1030,17 @@ mq_compute_query_authorization (PT_NODE * statement)
       else
 	{
 	  auth = DB_AUTH_ALL;
-	  /* select authorization is computed at semantic check */
-	  /* its moot to compute other authorization on entire join, since its non-updateable */
-	  for (flat = spec->info.spec.flat_entity_list; flat != NULL; flat = flat->next)
+	  for (; spec != NULL; spec = spec->next)
 	    {
-	      auth = (DB_AUTH) (auth & mq_compute_authorization (flat->info.name.db_object));
+	      auth = (DB_AUTH) (auth & mq_compute_spec_authorization (parser, spec, statement->info.query.q.select.list,
+								      column_auth));
 	    }
 	}
       break;
 
     case PT_UNION:
-      auth = mq_compute_query_authorization (statement->info.query.q.union_.arg1);
-      auth = (DB_AUTH) (auth & mq_compute_query_authorization (statement->info.query.q.union_.arg2));
+      auth = mq_compute_query_authorization (parser, statement->info.query.q.union_.arg1, NULL);
+      auth = (DB_AUTH) (auth & mq_compute_query_authorization (parser, statement->info.query.q.union_.arg2, NULL));
       break;
 
     case PT_DIFFERENCE:
@@ -843,6 +1055,18 @@ mq_compute_query_authorization (PT_NODE * statement)
       fprintf (stdout, "Illegal parse node type %d, in %s, at line %d. \n", statement->node_type, __FILE__, __LINE__);
 #endif /* CUBRID_DEBUG */
       break;
+    }
+
+  /* a column that is not a column of a FROM spec gets the authorization of the whole query */
+  for (column = (column_auth != NULL) ? pt_get_select_list (parser, statement) : NULL, i = 0;
+       column != NULL && !column->flag.is_hidden_column; column = column->next, i++)
+    {
+      spec = (column->node_type == PT_NAME && statement->node_type == PT_SELECT)
+	? pt_find_spec (parser, statement->info.query.q.select.from, column) : NULL;
+      if (spec == NULL || spec->info.spec.id != column->info.name.spec_id)
+	{
+	  column_auth[i] = auth;
+	}
     }
 
   return auth;
@@ -2426,6 +2650,7 @@ mq_is_numbering_column_read_in_subquery (PARSER_CONTEXT * parser, PT_NODE * subq
  *  - NOT SELECT node (UNION, DIFFERENCE, INTERSECTION)
  *  - is value query
  *  - has 'for update'
+ *  - has click counters
  *  - is correlated subquery
  *  - is CTE query
  *  - has NOT 'FROM'
@@ -2660,6 +2885,12 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
       /* not pushable */
       return NON_PUSHABLE;
     }
+  /* check for click counters, whose columns must stay even when the main query does not refer to them */
+  if (subquery->flag.is_click_counter)
+    {
+      /* not pushable */
+      return NON_PUSHABLE;
+    }
   /* check for correlated subquery */
   if (pt_is_correlated_subquery (subquery))
     {
@@ -2821,6 +3052,7 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
  *  - has distinct
  *  - has method
  *  - sub query's select list has define_vars ':='
+ *  - sub query has click counters
  */
 static PUSHABLE_TYPE
 mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery)
@@ -2869,6 +3101,13 @@ mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NOD
 
   /* check for CONNECT BY */
   if (mainquery->info.query.q.select.connect_by || subquery->info.query.q.select.connect_by)
+    {
+      /* not pushable */
+      return NON_PUSHABLE;
+    }
+
+  /* check for click counters, whose columns must stay even when the main query does not refer to them */
+  if (subquery->flag.is_click_counter)
     {
       /* not pushable */
       return NON_PUSHABLE;
@@ -3921,7 +4160,7 @@ mq_is_union_translation (PARSER_CONTEXT * parser, PT_NODE * spec)
 	  else
 	    {
 	      had_some_virtual_classes++;
-	      subquery = mq_fetch_subqueries (parser, entity);
+	      subquery = mq_fetch_subqueries (parser, entity, NULL);
 
 	      if (subquery == NULL && er_has_error ())
 		{
@@ -4227,8 +4466,24 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 
 		  if (check_click_counter_update_auth)
 		    {
+		      PT_NODE *click_counters = NULL;
+		      PT_NODE *col;
+
+		      for (col = pt_get_select_list (parser, tree); col != NULL; col = col->next)
+			{
+			  if (col->node_type == PT_EXPR
+			      && (col->info.expr.op == PT_INCR || col->info.expr.op == PT_DECR)
+			      && col->info.expr.arg1->node_type == PT_NAME
+			      && col->info.expr.arg1->info.name.spec_id == class_spec->info.spec.id)
+			    {
+			      click_counters = parser_append_node (parser_copy_tree (parser, col), click_counters);
+			    }
+			}
+
 		      /* the view must allow the UPDATE that the click counter does, and its query is fetched as for SELECT */
-		      (void) mq_fetch_subqueries_for_update (parser, entity, PT_PARTIAL_SELECT, DB_AUTH_UPDATE);
+		      (void) mq_fetch_subqueries_for_update (parser, entity, PT_PARTIAL_SELECT, DB_AUTH_UPDATE,
+							     click_counters);
+		      parser_free_tree (parser, click_counters);
 		      if (pt_has_error (parser))
 			{
 			  return NULL;
@@ -4237,11 +4492,15 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 
 		  if (!fetch_for_update)
 		    {
-		      subquery = mq_fetch_subqueries (parser, entity);
+		      subquery = mq_fetch_subqueries (parser, entity, NULL);
 		    }
 		  else
 		    {
-		      subquery = mq_fetch_subqueries_for_update (parser, entity, fetch_as, (DB_AUTH) what_for);
+		      PT_NODE *assignments;
+
+		      (void) mq_get_statement_auth (tree, &assignments);
+		      subquery =
+			mq_fetch_subqueries_for_update (parser, entity, fetch_as, (DB_AUTH) what_for, assignments);
 		    }
 
 		  if (subquery != NULL)
@@ -4366,7 +4625,9 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
       else
 	{
 	  /* Getting here means there were NO vclasses.  all classes involved are "real" classes, so don't rewrite this
-	   * tree. */
+	   * tree. CBRD-27976: the copies of the classes taken for the authorization check are not used */
+	  parser_free_tree (parser, real_classes);
+	  real_classes = NULL;
 	}
 
       /* free intermediate tree */
@@ -6877,30 +7138,76 @@ mq_dblink_drop_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
 }
 
 /*
- * mq_dblink_mark_pushed_corr_eq () - flag the correlated equality term(s) already shipped
+ * mq_dblink_find_corr_key_term () - the correlated equality on the key column
+ *   return: the first such term in the WHERE list, or NULL
+ *   A term must pass mq_dblink_is_corr_eq () and be on corr_key_col_names[0].
+ *   There is one key today, so that is the only name to match.
+ */
+static PT_NODE *
+mq_dblink_find_corr_key_term (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
+{
+  PT_NODE *term, *remote;
+  const char *col;
+  PT_NODE *from = statement->info.query.q.select.from;
+  UINTPTR dblink_sid = spec->info.spec.id;
+
+  if (dinfo->corr_key_count <= 0 || dinfo->corr_key_col_names[0] == NULL)
+    {
+      return NULL;
+    }
+
+  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
+	{
+	  col = mq_dblink_extract_col_name (parser, remote);
+	  if (col != NULL && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
+	    {
+	      return term;
+	    }
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * mq_dblink_mark_pushed_corr_eq () - flag the correlated equality term already shipped
  *   into conn_sql ("WHERE col = ?") in the enclosing SELECT's WHERE list.  The remote server
  *   filters the rows, so the term never runs locally: XASL generation excludes flagged terms
  *   from access_pred and the plan-dump printers hide them.  The term itself must STAY in the
  *   tree — the planner re-derives correlation by scanning the tree for outer references
  *   (get_local_subqueries), so a subquery whose only outer reference is unlinked is reset to
  *   uncorrelated, executes only once, and returns the first row's value for every outer row.
- *   Flags only the terms
- *   mq_dblink_is_corr_eq() accepts — the same predicate mq_detect_dblink_corr_eq() used to
- *   select the push — so constant filters, inner-only equalities, and or_next/on_cond terms
- *   are left untouched.
+ *   Only the term on the key column is flagged.  Another correlated equality can come in from
+ *   outside a derived table after the key was picked.  It stays local, and so does its flag
+ *   from an earlier rewrite.
+ *   Constant filters, inner-only equalities, and or_next/on_cond terms are left untouched.
  */
 static void
-mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
+mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
 {
-  PT_NODE *term;
+  PT_NODE *term, *key_term;
   PT_NODE *from = statement->info.query.q.select.from;
   UINTPTR dblink_sid = spec->info.spec.id;
 
+  key_term = mq_dblink_find_corr_key_term (parser, statement, spec, dinfo);
+
   for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
     {
-      if (mq_dblink_is_corr_eq (term, dblink_sid, from, NULL, NULL))
+      if (!mq_dblink_is_corr_eq (term, dblink_sid, from, NULL, NULL))
+	{
+	  continue;
+	}
+
+      /* No term on the key column: flag them all, so XASL generation still finds an outer value. */
+      if (key_term == NULL || term == key_term)
 	{
 	  PT_EXPR_INFO_SET_FLAG (term, PT_EXPR_INFO_DBLINK_PUSHED);
+	}
+      else
+	{
+	  PT_EXPR_INFO_CLEAR_FLAG (term, PT_EXPR_INFO_DBLINK_PUSHED);
 	}
     }
 }
@@ -6910,36 +7217,21 @@ mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
  *   mq_rewrite_dblink_as_subquery () picks the key before mq_rewrite runs.
  *   qo_reduce_equality_terms () may then put an outer constant into its equality.
  *   e.g. "r.id = l.id" with "l.id = 1" outside becomes "r.id = 1".
- *   A term must pass the test of mq_dblink_mark_pushed_corr_eq () and be on the key column.
- *   The mark itself does not check the column.
- *   There is one key today, so corr_key_col_names[0] is the only name to match.
+ *   The key stays when mq_dblink_find_corr_key_term () finds its term.
  *   A key without a name is dropped, the safe side.
  */
 static void
 mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
 {
-  PT_NODE *term, *remote;
-  const char *col;
-  PT_NODE *from = statement->info.query.q.select.from;
-  UINTPTR dblink_sid = spec->info.spec.id;
-
   /* "col = ?" already in rewritten cannot be taken back. */
   if (dinfo->corr_key_count <= 0 || dinfo->corr_sql_built)
     {
       return;
     }
 
-  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
+  if (mq_dblink_find_corr_key_term (parser, statement, spec, dinfo) != NULL)
     {
-      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
-	{
-	  col = mq_dblink_extract_col_name (parser, remote);
-	  if (col != NULL && dinfo->corr_key_col_names[0] != NULL
-	      && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
-	    {
-	      return;
-	    }
-	}
+      return;
     }
 
   mq_dblink_drop_corr_keys (parser, dinfo);
@@ -7220,7 +7512,7 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
   if (spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE && subquery != NULL
       && subquery->node_type == PT_DBLINK_TABLE && subquery->info.dblink_table.corr_sql_built)
     {
-      mq_dblink_mark_pushed_corr_eq (statement, spec);
+      mq_dblink_mark_pushed_corr_eq (parser, statement, spec, &subquery->info.dblink_table);
     }
 
   return push_cnt;
@@ -7689,6 +7981,7 @@ mq_rewrite_query_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
   /* move query id # */
   new_query->info.query.id = query->info.query.id;
   new_query->flag.recompile = query->flag.recompile;
+  new_query->flag.is_click_counter = query->flag.is_click_counter;
   query->info.query.id = 0;
 
   return new_query;
@@ -7733,6 +8026,7 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 {
   PT_NODE **with_clause = NULL;
   PT_NODE *cte_definition_list, *curr, *next;
+  int i;
 
   switch (node->node_type)
     {
@@ -7776,7 +8070,7 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
   curr = cte_definition_list;
   while (curr)
     {
-      if (curr->info.cte.recursive_part == NULL && !(curr->info.cte.is_materialized))
+      if (!(curr->info.cte.is_materialized))
 	{
 	  next = curr->next;
 	  cte_definition_list = pt_remove_from_list (parser, curr, cte_definition_list);
@@ -7789,6 +8083,18 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
   if (cte_definition_list != NULL)
     {
       (*with_clause)->info.with_clause.cte_definition_list = cte_definition_list;
+
+      /* remove unnecessary select list of the CTEs. A CTE is referenced by the CTEs after it, so the last one first. */
+      for (i = pt_length_of_list (cte_definition_list) - 1; i >= 0; i--)
+	{
+	  curr = pt_get_node_from_list (cte_definition_list, i);
+	  mq_remove_select_list_for_cte (parser, node, curr);
+	  if (!(curr->info.cte.is_materialized))
+	    {
+	      cte_definition_list = pt_remove_from_list (parser, curr, cte_definition_list);
+	      (*with_clause)->info.with_clause.cte_definition_list = cte_definition_list;
+	    }
+	}
     }
   else
     {
@@ -7817,15 +8123,9 @@ mq_check_cte_inline_or_materialize (PARSER_CONTEXT * parser, PT_NODE * node)
 
   for (cte = node->info.with_clause.cte_definition_list; cte; cte = cte->next)
     {
-      if (node->info.with_clause.recursive != 0)
+      if (node->info.with_clause.recursive != 0 || cte->info.cte.recursive_part != NULL)
 	{
-	  /* if WITH RECURSIVE clause is used, CTE is always materialized */
-	  cte->info.cte.is_materialized = true;
-	  continue;
-	}
-      else if (cte->info.cte.recursive_part != NULL)
-	{
-	  /* recursive CTE is always materialized when referenced at least once */
+	  /* CTE of WITH RECURSIVE clause or recursive CTE is always materialized when referenced at least once */
 	  cte->info.cte.is_materialized = (cte->info.cte.referenced_count >= 1);
 	  continue;
 	}
@@ -7859,7 +8159,8 @@ mq_check_cte_inline_or_materialize (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else
 	{
-	  cte->info.cte.is_materialized = true;
+	  /* materialize CTE if it is referenced at least once. */
+	  cte->info.cte.is_materialized = (cte->info.cte.referenced_count >= 1);
 	}
     }
 }
@@ -7895,6 +8196,12 @@ mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
 	  assert (node_pointer->node_type == PT_CTE);
 
+	  if (node_pointer == (PT_NODE *) arg)
+	    {
+	      /* a recursive CTE referring to itself */
+	      break;
+	    }
+
 	  // count the references of indirectly referenced cte to prevent them from being removed or rewritten as inline views.
 	  // cte with reference count less than 2 are rewritten as inline views or removed, so we need to count indirect references.
 	  // e.g.
@@ -7903,8 +8210,14 @@ mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  //   cte2 as (select c1, c2 from cte1)                       : directly = 1, indirectly = 0
 	  // select /*+ recompile */ c1, c2 from cte2;
 	  //
-	  (void) parser_walk_tree (parser, node_pointer->info.cte.non_recursive_part, mq_count_cte_references, NULL,
-				   pt_continue_walk, NULL);
+	  /* a recursive CTE is run once, so the CTEs it refers to are counted only when it is referenced first. */
+	  if (node_pointer->info.cte.recursive_part == NULL || node_pointer->info.cte.referenced_count == 0)
+	    {
+	      (void) parser_walk_tree (parser, node_pointer->info.cte.non_recursive_part, mq_count_cte_references,
+				       node_pointer, pt_continue_walk, NULL);
+	      (void) parser_walk_tree (parser, node_pointer->info.cte.recursive_part, mq_count_cte_references,
+				       node_pointer, pt_continue_walk, NULL);
+	    }
 
 	  node_pointer->info.cte.referenced_count++;
 	}
@@ -7944,6 +8257,62 @@ mq_has_click_counter (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
       break;
     default:
       break;
+    }
+
+  return node;
+}
+
+/*
+ * mq_check_removable_expr_for_cte () - check for expression that changes something other than the result when it
+ *                                      is evaluated, so it is evaluated even if no query reads its value
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(out): cleared if found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_check_removable_expr_for_cte (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *is_removable_expr = (bool *) arg;
+
+  switch (node->node_type)
+    {
+    case PT_EXPR:
+      switch (node->info.expr.op)
+	{
+	case PT_NEXT_VALUE:
+	case PT_DEFINE_VARIABLE:
+	case PT_SLEEP:
+	  *is_removable_expr = false;
+	  break;
+	default:
+	  break;
+	}
+      break;
+
+    case PT_METHOD_CALL:
+      /* method and non-deterministic stored function */
+      if (PT_IS_METHOD (node) || !jsp_is_sp_deterministic (parser, node))
+	{
+	  *is_removable_expr = false;
+	}
+      break;
+
+    case PT_FUNCTION:
+      if (node->info.function.function_type == F_BENCHMARK)
+	{
+	  *is_removable_expr = false;
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  if (!*is_removable_expr)
+    {
+      *continue_walk = PT_STOP_WALK;
     }
 
   return node;
@@ -8016,6 +8385,350 @@ mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *cont
     }
 
   return node;
+}
+
+/*
+ * mq_get_cte_references () - gets the specs referring to a CTE and the attributes of the CTE they reference
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): MQ_CTE_REF_INFO
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_get_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  MQ_CTE_REF_INFO *info = (MQ_CTE_REF_INFO *) arg;
+  PT_NODE *statement_spec = NULL, *spec, *cte, *pointer, *references, *attr, *cte_attr;
+
+  /* get statement spec */
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+      statement_spec = node->info.query.q.select.from;
+      break;
+
+    case PT_UPDATE:
+      statement_spec = node->info.update.spec;
+      break;
+
+    case PT_DELETE:
+      statement_spec = node->info.delete_.spec;
+      break;
+
+    case PT_CTE:
+      if (node == info->cte)
+	{
+	  /* skip the specs in the CTE itself */
+	  *continue_walk = PT_LIST_WALK;
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  for (spec = statement_spec; spec; spec = spec->next)
+    {
+      if (!PT_SPEC_IS_CTE (spec))
+	{
+	  continue;
+	}
+
+      cte = PT_SPEC_CTE_POINTER (spec);
+      CAST_POINTER_TO_NODE (cte);
+      if (cte != info->cte)
+	{
+	  continue;
+	}
+
+      /* check the referring query as the main query of mq_is_removable_select_list () */
+      if (!PT_IS_SELECT (node) || node->info.query.q.select.connect_by
+	  || PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_IS_MERGE_QUERY | PT_SELECT_INFO_IS_UPD_DEL_QUERY
+				       | PT_SELECT_INFO_COLS_SCHEMA | PT_SELECT_FULL_INFO_COLS_SCHEMA))
+	{
+	  info->is_removable = false;
+	  break;
+	}
+
+      pointer = pt_point (parser, spec);
+      if (pointer == NULL)
+	{
+	  info->is_removable = false;
+	  break;
+	}
+      info->specs = parser_append_node (pointer, info->specs);
+
+      references = mq_get_references (parser, node, spec);
+      for (attr = spec->info.spec.as_attr_list, cte_attr = cte->info.cte.as_attr_list; attr && cte_attr;
+	   attr = attr->next, cte_attr = cte_attr->next)
+	{
+	  if (mq_lookup_symbol (parser, references, attr) != NULL)
+	    {
+	      mq_insert_symbol (parser, &info->referenced_attrs, cte_attr);
+	    }
+	}
+      parser_free_tree (parser, references);
+
+      if (attr || cte_attr)
+	{
+	  info->is_removable = false;
+	  break;
+	}
+    }
+
+  if (!info->is_removable)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * mq_remove_select_list_for_cte () - remove unnecessary select list of a materialized CTE
+ *   return: none
+ *   parser(in): parser context
+ *   statement(in): statement that has the WITH clause
+ *   cte(in/out): CTE whose select list will be removed
+ *
+ * Note: A spec referring to the CTE reads the list of the CTE by the position of its attribute. So the select list,
+ *       the attributes of the CTE and the attributes of the specs are removed at the same position.
+ */
+static void
+mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * cte)
+{
+  MQ_CTE_REF_INFO info;
+  PT_NODE *non_recursive_part = cte->info.cte.non_recursive_part;
+  PT_NODE *recursive_part = cte->info.cte.recursive_part;
+  PT_NODE *cte_parts[2] = { non_recursive_part, recursive_part };
+  PT_NODE *sort_lists[2], *cte_part, *col, *attr, *sort, *expr, *pointer, *spec, *save_next;
+  PT_NODE *old_list = NULL;
+  bool is_removable_expr = true, has_analytic;
+  int i, j, pos, num_attrs;
+
+  /* static SQL does not remove the select list when compiled (see mq_is_removable_select_list ()) */
+  if (parser->flag.is_parsing_static_sql)
+    {
+      return;
+    }
+
+  info.cte = cte;
+  info.specs = NULL;
+  info.referenced_attrs = NULL;
+  info.is_removable = true;
+
+  (void) parser_walk_tree (parser, statement, mq_get_cte_references, &info, NULL, NULL);
+  if (info.is_removable && info.specs == NULL)
+    {
+      /* the select lists removed from the CTEs after it were the only ones referring to the CTE */
+      (void) parser_walk_tree (parser, non_recursive_part, mq_check_removable_expr_for_cte, &is_removable_expr, NULL,
+			       NULL);
+      (void) parser_walk_tree (parser, recursive_part, mq_check_removable_expr_for_cte, &is_removable_expr, NULL, NULL);
+      if (is_removable_expr)
+	{
+	  cte->info.cte.is_materialized = false;
+	  return;
+	}
+    }
+
+  /* the specs in the recursive part refer to the CTE itself */
+  (void) parser_walk_tree (parser, recursive_part, mq_get_cte_references, &info, NULL, NULL);
+
+  for (i = 0; i < 2 && cte_parts[i] != NULL && info.is_removable; i++)
+    {
+      cte_part = cte_parts[i];
+
+      /* check for select query */
+      if (!PT_IS_SELECT (cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* NO_MERGE and QUERY_CACHE hint check */
+      if (cte_part->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* check for value query */
+      if (PT_IS_VALUE_QUERY (cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* check for DISTINCT */
+      if (pt_is_distinct (cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* check for CONNECT BY */
+      if (cte_part->info.query.q.select.connect_by)
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* check for aggregate without GROUP BY. Without its aggregates, it is printed as a query that is not aggregate. */
+      if (cte_part->info.query.q.select.group_by == NULL && pt_has_aggregate (parser, cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* a sort key of an analytic function may be added as a hidden column, but only to one part */
+      if (recursive_part != NULL && pt_has_analytic (parser, cte_part))
+	{
+	  info.is_removable = false;
+	  break;
+	}
+
+      /* the select list is the columns of the attributes followed by the hidden columns */
+      for (col = cte_part->info.query.q.select.list, attr = cte->info.cte.as_attr_list; col && attr;
+	   col = col->next, attr = attr->next)
+	{
+	  if (col->flag.is_hidden_column)
+	    {
+	      break;
+	    }
+	}
+      while (col && col->flag.is_hidden_column)
+	{
+	  col = col->next;
+	}
+      if (col || attr)
+	{
+	  info.is_removable = false;
+	}
+    }
+
+  if (info.is_removable)
+    {
+      /* the columns ORDER BY and GROUP BY refer to by position are not removed */
+      for (i = 0; i < 2 && cte_parts[i] != NULL; i++)
+	{
+	  sort_lists[0] = cte_parts[i]->info.query.order_by;
+	  sort_lists[1] = cte_parts[i]->info.query.q.select.group_by;
+	  for (j = 0; j < 2; j++)
+	    {
+	      for (sort = sort_lists[j]; sort; sort = sort->next)
+		{
+		  attr = pt_get_node_from_list (cte->info.cte.as_attr_list, sort->info.sort_spec.pos_descr.pos_no - 1);
+		  if (attr != NULL)
+		    {
+		      mq_insert_symbol (parser, &info.referenced_attrs, attr);
+		    }
+		}
+	    }
+	}
+
+      /* the columns that have an expression which is not removable are not removed */
+      for (i = 0; i < 2 && cte_parts[i] != NULL; i++)
+	{
+	  for (col = cte_parts[i]->info.query.q.select.list, attr = cte->info.cte.as_attr_list; col && attr;
+	       col = col->next, attr = attr->next)
+	    {
+	      save_next = col->next;
+	      col->next = NULL;
+	      is_removable_expr = true;
+	      (void) parser_walk_tree (parser, col, mq_check_removable_expr_for_cte, &is_removable_expr, NULL, NULL);
+	      col->next = save_next;
+
+	      if (!is_removable_expr)
+		{
+		  mq_insert_symbol (parser, &info.referenced_attrs, attr);
+		}
+	    }
+	}
+
+      has_analytic = pt_has_analytic (parser, non_recursive_part);
+      num_attrs = pt_length_of_list (cte->info.cte.as_attr_list);
+
+      /* at least one column is left */
+      for (pos = num_attrs - 1; pos >= 0 && num_attrs > 1; pos--)
+	{
+	  attr = pt_get_node_from_list (cte->info.cte.as_attr_list, pos);
+	  if (mq_lookup_symbol (parser, info.referenced_attrs, attr) != NULL)
+	    {
+	      continue;
+	    }
+
+	  if (has_analytic && old_list == NULL)
+	    {
+	      old_list = parser_copy_tree_list (parser, non_recursive_part->info.query.q.select.list);
+	      if (old_list == NULL)
+		{
+		  break;
+		}
+	    }
+
+	  for (i = 0; i < 2 && cte_parts[i] != NULL; i++)
+	    {
+	      cte_part = cte_parts[i];
+	      col = pt_get_node_from_list (cte_part->info.query.q.select.list, pos);
+	      cte_part->info.query.q.select.list =
+		pt_remove_from_list (parser, col, cte_part->info.query.q.select.list);
+
+	      /* adjust ORDER BY and GROUP BY nodes */
+	      sort_lists[0] = cte_part->info.query.order_by;
+	      sort_lists[1] = cte_part->info.query.q.select.group_by;
+	      for (j = 0; j < 2; j++)
+		{
+		  for (sort = sort_lists[j]; sort; sort = sort->next)
+		    {
+		      if (sort->info.sort_spec.pos_descr.pos_no <= pos + 1)
+			{
+			  continue;
+			}
+
+		      sort->info.sort_spec.pos_descr.pos_no--;
+
+		      /* the expression of an ORDER BY node is the position */
+		      expr = sort->info.sort_spec.expr;
+		      if (j == 0 && expr != NULL && expr->node_type == PT_VALUE && expr->type_enum == PT_TYPE_INTEGER)
+			{
+			  expr->info.value.data_value.i--;
+			  db_make_int (&expr->info.value.db_value, expr->info.value.data_value.i);
+			}
+		    }
+		}
+	    }
+
+	  cte->info.cte.as_attr_list = pt_remove_from_list (parser, attr, cte->info.cte.as_attr_list);
+
+	  for (pointer = info.specs; pointer; pointer = pointer->next)
+	    {
+	      spec = pointer->info.pointer.node;
+	      attr = pt_get_node_from_list (spec->info.spec.as_attr_list, pos);
+	      spec->info.spec.as_attr_list = pt_remove_from_list (parser, attr, spec->info.spec.as_attr_list);
+	    }
+
+	  num_attrs--;
+	}
+
+      if (old_list != NULL)
+	{
+	  /* If analytic functions are removed from the select list, PT_SELECT_INFO_HAS_ANALYTIC should be cleared
+	   * (see mq_remove_select_list_for_inline_view ()). */
+	  PT_SELECT_INFO_CLEAR_FLAG (non_recursive_part, PT_SELECT_INFO_HAS_ANALYTIC);
+	  if (pt_has_analytic (parser, non_recursive_part))
+	    {
+	      PT_SELECT_INFO_SET_FLAG (non_recursive_part, PT_SELECT_INFO_HAS_ANALYTIC);
+	      (void) mq_update_analytic_pos (parser, non_recursive_part->info.query.q.select.list,
+					     non_recursive_part->info.query.q.select.list, old_list, false);
+	    }
+
+	  parser_free_tree (parser, old_list);
+	}
+    }
+
+  parser_free_tree (parser, info.specs);
+  parser_free_tree (parser, info.referenced_attrs);
 }
 
 /*
@@ -8534,22 +9247,11 @@ mq_translate_insert (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
   PT_SPEC_INFO *from_spec = NULL;
   bool viable;
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
-  int what_for = DB_AUTH_INSERT;
+  int what_for = mq_get_statement_auth (insert_statement, NULL);
   int is_class = 0;
 
   insert_statement->next = NULL;
   from = insert_statement->info.insert.spec;
-
-  if (insert_statement->info.insert.odku_assignments != NULL)
-    {
-      what_for = DB_AUTH_INSERT_UPDATE;
-    }
-
-  if (insert_statement->info.insert.do_replace)
-    {
-      assert (insert_statement->info.insert.odku_assignments == NULL);
-      what_for = DB_AUTH_REPLACE;
-    }
 
   insert_statement = mq_translate_tree (parser, insert_statement, from, NULL, what_for);
 
@@ -8862,7 +9564,7 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
 {
   PT_NODE *from, *flat, *using_spec, *entity;
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
-  DB_AUTH auth = DB_AUTH_NONE;
+  DB_AUTH auth = mq_get_statement_auth (merge_statement, NULL);
   DB_OBJECT *into_class = NULL;
 
   from = merge_statement->info.merge.into;
@@ -8876,19 +9578,6 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
        * (mq_rewrite_upd_del_top_level_specs ()); the view it was expanded from names it in the error below */
       into_class = from->info.spec.orig_view;
     }
-  if (merge_statement->info.merge.update.assignment)
-    {
-      /* flag spec for update/delete */
-      auth = (DB_AUTH) (auth | DB_AUTH_UPDATE);
-      if (merge_statement->info.merge.update.has_delete)
-	{
-	  auth = (DB_AUTH) (auth | DB_AUTH_DELETE);
-	}
-    }
-  if (merge_statement->info.merge.insert.value_clauses)
-    {
-      auth = (DB_AUTH) (auth | DB_AUTH_INSERT);
-    }
 
   using_spec = merge_statement->info.merge.using_clause;
   if (using_spec != NULL && !PT_SPEC_IS_DERIVED (using_spec))
@@ -8897,7 +9586,7 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
 	{
 	  if (mq_translatable_class (parser, entity))
 	    {
-	      mq_mark_sp_call (parser, mq_fetch_subqueries (parser, entity));
+	      mq_mark_sp_call (parser, mq_fetch_subqueries (parser, entity, NULL));
 	    }
 	}
     }
@@ -8993,7 +9682,7 @@ mq_push_paths_select (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * sp
 		    }
 		  else if (spec->info.spec.derived_table_type && db_is_vclass (flat->info.name.db_object) > 0)
 		    {
-		      subquery = mq_fetch_subqueries_for_update (parser, flat, PT_NORMAL_SELECT, DB_AUTH_SELECT);
+		      subquery = mq_fetch_subqueries_for_update (parser, flat, PT_NORMAL_SELECT, DB_AUTH_SELECT, NULL);
 		      if (!subquery || subquery->next || flat->next)
 			{
 			  /* this is non-updatable, or turns into a union, It must be rewritten to a derived path join. */
@@ -9687,14 +10376,176 @@ mq_check_using_index (PARSER_CONTEXT * parser, PT_NODE * using_index)
 
 
 /*
+ * mq_get_statement_auth() - the authorization a statement needs on the class it changes
+ *   return: authorization of INSERT, UPDATE, DELETE or a combination of them, SELECT for other statements
+ *   statement(in):
+ *   assignments(out): the assignments of the UPDATE part of the statement, or NULL when it has none
+ */
+static DB_AUTH
+mq_get_statement_auth (PT_NODE * statement, PT_NODE ** assignments)
+{
+  DB_AUTH what_for = DB_AUTH_SELECT;
+  PT_NODE *update_assignments = NULL;
+
+  switch (statement->node_type)
+    {
+    case PT_INSERT:
+      what_for = DB_AUTH_INSERT;
+      if (statement->info.insert.odku_assignments != NULL)
+	{
+	  what_for = DB_AUTH_INSERT_UPDATE;
+	  update_assignments = statement->info.insert.odku_assignments;
+	}
+      if (statement->info.insert.do_replace)
+	{
+	  assert (statement->info.insert.odku_assignments == NULL);
+	  what_for = DB_AUTH_REPLACE;
+	}
+      break;
+
+    case PT_UPDATE:
+      what_for = DB_AUTH_UPDATE;
+      update_assignments = statement->info.update.assignment;
+      break;
+
+    case PT_DELETE:
+      what_for = DB_AUTH_DELETE;
+      break;
+
+    case PT_MERGE:
+      what_for = DB_AUTH_NONE;
+      if (statement->info.merge.update.assignment != NULL)
+	{
+	  what_for = (DB_AUTH) (what_for | DB_AUTH_UPDATE);
+	  update_assignments = statement->info.merge.update.assignment;
+	  if (statement->info.merge.update.has_delete)
+	    {
+	      what_for = (DB_AUTH) (what_for | DB_AUTH_DELETE);
+	    }
+	}
+      if (statement->info.merge.insert.value_clauses != NULL)
+	{
+	  what_for = (DB_AUTH) (what_for | DB_AUTH_INSERT);
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  if (assignments != NULL)
+    {
+      *assignments = update_assignments;
+    }
+
+  return what_for;
+}
+
+/*
+ * mq_set_executing_user_authorization() - compute the authorization of the executing user on a view and keep it in
+ *                                         the view cache
+ *   return: none
+ *   class_object(in): the view
+ *   view_cache(in/out): the view's cache
+ */
+static void
+mq_set_executing_user_authorization (DB_OBJECT * class_object, VIEW_CACHE_INFO * view_cache)
+{
+  view_cache->executing_user_authorization = mq_compute_authorization (class_object);
+  view_cache->executing_user = db_get_user ();
+}
+
+/*
+ * mq_check_view_authorization() - check the authorization of the current user on a view and of the view owner on the
+ *                                 classes the view reads
+ *   return: true if both have every authorization of what_for
+ *   parser(in):
+ *   class_(in): the view
+ *   view_cache(in): the view's cache
+ *   what_for(in):
+ *   assignments(in): assignments of the statement that change the view, or NULL
+ */
+static bool
+mq_check_view_authorization (PARSER_CONTEXT * parser, PT_NODE * class_, VIEW_CACHE_INFO * view_cache,
+			     DB_AUTH what_for, PT_NODE * assignments)
+{
+  DB_AUTH executing_user_auth;
+  DB_AUTH owner_auth = view_cache->authorization;
+
+  if (Au_disable)
+    {
+      return true;
+    }
+
+  if (view_cache->executing_user == NULL || !ws_is_same_object (view_cache->executing_user, db_get_user ()))
+    {
+      mq_set_executing_user_authorization (class_->info.name.db_object, view_cache);
+    }
+  executing_user_auth = view_cache->executing_user_authorization;
+
+  if ((what_for & DB_AUTH_UPDATE) && assignments != NULL && view_cache->column_authorization != NULL)
+    {
+      PT_ASSIGNMENTS_HELPER ea;
+      PT_NODE *lhs;
+      PT_NODE *attr;
+      int position = 0;
+      DB_AUTH update_auth = DB_AUTH_UPDATE;
+      bool found = false;
+
+      pt_init_assignments_helper (parser, &ea, assignments);
+      while ((lhs = pt_get_next_assignment (&ea)) != NULL)
+	{
+	  if (lhs->node_type != PT_NAME || lhs->info.name.meta_class == PT_META_ATTR)
+	    {
+	      update_auth = (DB_AUTH) (update_auth & owner_auth);
+	    }
+	  else if (lhs->info.name.spec_id == class_->info.name.spec_id)
+	    {
+	      found = true;
+	    }
+	}
+
+      for (attr = view_cache->attrs; found && (update_auth & DB_AUTH_UPDATE) && attr != NULL; attr = attr->next)
+	{
+	  if (attr->flag.is_hidden_column || attr->info.name.meta_class == PT_OID_ATTR)
+	    {
+	      continue;
+	    }
+	  if (!(view_cache->column_authorization[position] & DB_AUTH_UPDATE))
+	    {
+	      pt_init_assignments_helper (parser, &ea, assignments);
+	      while ((lhs = pt_get_next_assignment (&ea)) != NULL)
+		{
+		  if (lhs->node_type == PT_NAME && lhs->info.name.spec_id == class_->info.name.spec_id
+		      && intl_identifier_casecmp (lhs->info.name.original, attr->info.name.original) == 0)
+		    {
+		      update_auth = (DB_AUTH) (update_auth & view_cache->column_authorization[position]);
+		      break;
+		    }
+		}
+	    }
+	  position++;
+	}
+
+      if (found)
+	{
+	  owner_auth = (DB_AUTH) ((owner_auth & ~DB_AUTH_UPDATE) | (update_auth & DB_AUTH_UPDATE));
+	}
+    }
+
+  return (executing_user_auth & what_for) == what_for && (owner_auth & what_for) == what_for;
+}
+
+/*
  * mq_fetch_subqueries() - ask the schema manager for the cached parser
  *            	           containing the compiled subqueries of the class
  *   return:
  *   parser(in):
  *   class(in):
+ *   qry_cache(out): the cache of the class, if not NULL
  */
 PT_NODE *
-mq_fetch_subqueries (PARSER_CONTEXT * parser, PT_NODE * class_)
+mq_fetch_subqueries (PARSER_CONTEXT * parser, PT_NODE * class_, PARSER_CONTEXT ** qry_cache)
 {
   PARSER_CONTEXT *query_cache;
   DB_OBJECT *class_object;
@@ -9705,10 +10556,14 @@ mq_fetch_subqueries (PARSER_CONTEXT * parser, PT_NODE * class_)
     }
 
   query_cache = sm_virtual_queries (parser, class_object);
+  if (qry_cache != NULL)
+    {
+      *qry_cache = query_cache;
+    }
 
   if (query_cache && query_cache->view_cache)
     {
-      if (!(query_cache->view_cache->authorization & DB_AUTH_SELECT))
+      if (!mq_check_view_authorization (parser, class_, query_cache->view_cache, DB_AUTH_SELECT, NULL))
 	{
 	  PT_ERRORmf (parser, class_, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_SEL_NOT_AUTHORIZED,
 		      db_get_class_name (class_->info.name.db_object));
@@ -10173,11 +11028,11 @@ mq_find_attribute_after (DB_OBJECT * class_object, DB_ATTRIBUTE * prev, const ch
  *   parser(in):
  *   class_object(in):
  *   attributes(in):
- *   authorization(in/out):
+ *   view_cache(in/out): the cache to get the authorization of the view owner, or NULL
  */
 static PT_NODE *
 mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_NODE * attributes,
-			 DB_AUTH * authorization)
+			 VIEW_CACHE_INFO * view_cache)
 {
   DB_QUERY_SPEC *db_query_spec;
   PT_NODE **result;
@@ -10188,6 +11043,7 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
   int cascaded_check;
   int local_check;
   bool spec_has_sp_call;
+  DB_AUTH *column_auth = NULL;
   bool is_first_spec = true;
 
   if (db_is_class (class_object))
@@ -10270,10 +11126,18 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 	    parser_copy_tree_list (parser, query_spec->info.query.q.select.where);
 	}
 
-      if (authorization)
+      if (view_cache != NULL)
 	{
-	  /* if authorizations requested, compute them */
-	  *authorization = (DB_AUTH) (*authorization & mq_compute_query_authorization (query_spec));
+	  if (statements == NULL && db_query_spec_next (db_query_spec) == NULL && query_spec->node_type == PT_SELECT)
+	    {
+	      column_auth =
+		(DB_AUTH *) parser_alloc (parser,
+					  pt_length_of_select_list (pt_get_select_list (parser, query_spec),
+								    EXCLUDE_HIDDEN_COLUMNS) * sizeof (DB_AUTH));
+	    }
+
+	  view_cache->authorization =
+	    (DB_AUTH) (view_cache->authorization & mq_compute_query_authorization (parser, query_spec, column_auth));
 	}
 
       /* rewrite the CTEs of the query spec as derived tables, as mq_translate_helper () does for the main query */
@@ -10310,7 +11174,11 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 
       local_query = pt_add_row_oid_name (parser, local_query);
 
-      mq_set_types (parser, local_query, attributes, class_object, cascaded_check);
+      if (mq_set_types (parser, local_query, attributes, class_object, cascaded_check) != NULL && column_auth != NULL
+	  && !(view_cache->authorization & DB_AUTH_UPDATE))
+	{
+	  view_cache->column_authorization = column_auth;
+	}
 
       /* Reset references to positions in query_spec_string for each node in this tree. These nodes will be used in
        * other contexts and these references are meaningless */
@@ -10598,16 +11466,11 @@ mq_virtual_queries (DB_OBJECT * class_object)
       return NULL;
     }
   symbols->nested_views = NULL;
-
-  if (!ws_is_same_object (owner, me))
-    {
-      symbols->authorization = mq_compute_authorization (class_object);
-    }
-  else
-    {
-      /* no authorization check */
-      symbols->authorization = DB_AUTH_ALL;
-    }
+  symbols->authorization = DB_AUTH_ALL;
+  symbols->column_authorization = NULL;
+  symbols->executing_user = NULL;
+  symbols->executing_user_authorization = DB_AUTH_NONE;
+  symbols->compiled_without_auth = Au_disable ? true : false;
 
   if (statements)
     {
@@ -10633,14 +11496,18 @@ mq_virtual_queries (DB_OBJECT * class_object)
 	  statements[0]->info.query.q.select.list = NULL;
 	  parser_free_tree (parser, statements[0]);
 
+	  if (!Au_disable)
+	    {
+	      mq_set_executing_user_authorization (class_object, symbols);
+	    }
+
 	  if (!ws_is_same_object (owner, me))
 	    {
 	      /* set user to owner to translate query specification. */
 	      AU_SET_USER (owner);
 	    }
 
-	  symbols->vquery_for_query =
-	    mq_translate_subqueries (parser, class_object, symbols->attrs, &symbols->authorization);
+	  symbols->vquery_for_query = mq_translate_subqueries (parser, class_object, symbols->attrs, symbols);
 
 	  /* no need to recheck authorizations */
 	  symbols->vquery_for_query_in_gdb = mq_translate_subqueries (parser, class_object, symbols->attrs, NULL);
@@ -10903,11 +11770,16 @@ mq_check_vclass_for_insert (PARSER_CONTEXT * parser, PT_NODE * query_spec)
  *   statement(in): statement
  *   arg(in):
  *   continue_walk(in):
+ *
+ * Note: An INSERT, or a MERGE with only an INSERT clause, cannot insert into a rewritten target, so one whose target
+ *       would need the rewrite is refused here. A MERGE with an UPDATE clause has its target rewritten as for UPDATE,
+ *       and mq_translate_merge () refuses it later if it has an INSERT clause too.
  */
 static PT_NODE *
 mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement, void *void_arg, int *continue_walk)
 {
   PT_NODE **spec = NULL;
+  bool merge_insert_only = false;
 
   if (statement == NULL)
     {
@@ -10938,6 +11810,11 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	      pt_mark_spec_list_for_delete (parser, statement);
 	    }
 	}
+      else if (statement->info.merge.insert.value_clauses)
+	{
+	  /* the target is not flagged for update, but it is still an insert target, as in INSERT below */
+	  merge_insert_only = true;
+	}
       break;
 
     case PT_INSERT:
@@ -10957,7 +11834,7 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
     {
       /* view definitions for select and for update might look different, so make sure to fetch the correct one */
       bool fetch_for_update = ((*spec)->info.spec.flag & PT_SPEC_FLAG_UPDATE)
-	|| ((*spec)->info.spec.flag & PT_SPEC_FLAG_DELETE) || (statement->node_type == PT_INSERT);
+	|| ((*spec)->info.spec.flag & PT_SPEC_FLAG_DELETE) || (statement->node_type == PT_INSERT) || merge_insert_only;
 
       if (fetch_for_update)
 	{
@@ -10970,6 +11847,8 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	  /* fetch entity list */
 	  PT_NODE *subquery = NULL;
 	  PT_NODE *entity = (*spec)->info.spec.flat_entity_list;
+	  PT_NODE *vclass_entity = NULL;
+	  PT_NODE *rewrite_entity = NULL;
 	  /* rewrite if multiple entities */
 	  bool multiple_entity = (entity != NULL && entity->next != NULL);
 	  bool rewrite = false, has_vclass = false;
@@ -10981,21 +11860,34 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	      if (mq_translatable_class (parser, entity))
 		{
 		  has_vclass = true;
+		  if (vclass_entity == NULL)
+		    {
+		      vclass_entity = entity;
+		    }
 
 		  /* fetch class even if we've decided to rewrite; we need the definition later on */
 		  if (!fetch_for_update)
 		    {
-		      subquery = mq_fetch_subqueries (parser, entity);
+		      subquery = mq_fetch_subqueries (parser, entity, NULL);
 		    }
 		  else
 		    {
-		      subquery = mq_fetch_subqueries_for_update (parser, entity, PT_PARTIAL_SELECT, DB_AUTH_SELECT);
+		      PT_NODE *assignments;
+		      DB_AUTH what_for = mq_get_statement_auth (statement, &assignments);
+
+		      subquery =
+			mq_fetch_subqueries_for_update (parser, entity, PT_PARTIAL_SELECT,
+							(DB_AUTH) (what_for | DB_AUTH_SELECT), assignments);
 		    }
 
 		  if (subquery != NULL && subquery->next != NULL)
 		    {
 		      /* rewrite if multiple queries in view spec */
 		      rewrite = true;
+		      if (rewrite_entity == NULL)
+			{
+			  rewrite_entity = entity;
+			}
 		    }
 		}
 
@@ -11022,6 +11914,24 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 		   * reason to handle return value */
 		  (void) mq_check_vclass_for_insert (parser, subquery);
 		}
+	    }
+
+	  if (merge_insert_only && rewrite)
+	    {
+	      /* The target of a MERGE with only an INSERT clause is a view of more than one query (UNION ALL, ALTER VIEW
+	       * ... ADD QUERY, or a view over such a view), so there is no single class to insert into. Kept as it is,
+	       * the view would be translated to its first query only: the ON condition would match against the rows of
+	       * that query alone and every row not matched would be inserted into its class. With an UPDATE clause the
+	       * target is rewritten as a derived table below: it is updated through it if there is no INSERT clause, and
+	       * mq_translate_merge () refuses the statement if there is one. The message is the one mq_translate_merge ()
+	       * gives, not the MULTIPLE_INSERT_TARGETS of INSERT, so that every MERGE with an INSERT clause into such a
+	       * view is refused with the same message. It names the view of more than one query, or the first view if the
+	       * rewrite comes from a spec of more than one class. */
+	      assert (vclass_entity != NULL);
+	      PT_NODE *named_entity = (rewrite_entity != NULL) ? rewrite_entity : vclass_entity;
+	      PT_ERRORmf (parser, *spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VCLASS_NOT_UPDATABLE,
+			  db_get_class_name (named_entity->info.name.db_object));
+	      return statement;
 	    }
 
 	  if (rewrite)
@@ -15904,11 +16814,12 @@ mq_derived_path (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * path)
  *   class(in):
  *   fetch_as(in):
  *   what_for(in):
+ *   assignments(in): assignments of the statement that change the view, or NULL
  *   qry_cache(out):
  */
 static PT_NODE *
 mq_fetch_subqueries_for_update_local (PARSER_CONTEXT * parser, PT_NODE * class_, PT_FETCH_AS fetch_as, DB_AUTH what_for,
-				      PARSER_CONTEXT ** qry_cache)
+				      PT_NODE * assignments, PARSER_CONTEXT ** qry_cache)
 {
   PARSER_CONTEXT *query_cache;
   DB_OBJECT *class_object;
@@ -15922,8 +16833,21 @@ mq_fetch_subqueries_for_update_local (PARSER_CONTEXT * parser, PT_NODE * class_,
 
   if (query_cache && query_cache->view_cache)
     {
-      if (!(query_cache->view_cache->authorization & what_for))
+      bool updatable = (query_cache->view_cache->vquery_for_update != NULL
+			|| (query_cache->view_cache->vquery_for_partial_update != NULL
+			    && fetch_as == PT_PARTIAL_SELECT));
+
+      if (!updatable)
 	{
+	  what_for = DB_AUTH_SELECT;
+	}
+      if (!mq_check_view_authorization (parser, class_, query_cache->view_cache, what_for, assignments))
+	{
+	  if (what_for != DB_AUTH_SELECT && (what_for & DB_AUTH_SELECT))
+	    {
+	      what_for = mq_check_view_authorization (parser, class_, query_cache->view_cache, DB_AUTH_SELECT, NULL)
+		? (DB_AUTH) (what_for & ~DB_AUTH_SELECT) : DB_AUTH_SELECT;
+	    }
 	  PT_ERRORmf2 (parser, class_, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON,
 		       get_authorization_name (what_for), db_get_class_name (class_->info.name.db_object));
 	  return NULL;
@@ -15933,8 +16857,7 @@ mq_fetch_subqueries_for_update_local (PARSER_CONTEXT * parser, PT_NODE * class_,
 	  mq_copy_view_error_msgs (parser, query_cache);
 	}
 
-      if (!query_cache->view_cache->vquery_for_update
-	  && (!query_cache->view_cache->vquery_for_partial_update || (fetch_as != PT_PARTIAL_SELECT)) && parser)
+      if (!updatable && parser)
 	{
 	  if (query_cache->view_cache->has_reuse_oid_table)
 	    {
@@ -15981,13 +16904,15 @@ mq_fetch_subqueries_for_update_local (PARSER_CONTEXT * parser, PT_NODE * class_,
  *   class(in):
  *   fetch_as(in):
  *   what_for(in):
+ *   assignments(in): assignments of the statement that change the view, or NULL
  */
 PT_NODE *
-mq_fetch_subqueries_for_update (PARSER_CONTEXT * parser, PT_NODE * class_, PT_FETCH_AS fetch_as, DB_AUTH what_for)
+mq_fetch_subqueries_for_update (PARSER_CONTEXT * parser, PT_NODE * class_, PT_FETCH_AS fetch_as, DB_AUTH what_for,
+				PT_NODE * assignments)
 {
   PARSER_CONTEXT *query_cache;
 
-  return mq_fetch_subqueries_for_update_local (parser, class_, fetch_as, what_for, &query_cache);
+  return mq_fetch_subqueries_for_update_local (parser, class_, fetch_as, what_for, assignments, &query_cache);
 }
 
 /*
@@ -16004,7 +16929,7 @@ static PT_NODE *
 mq_fetch_select_for_real_class_update (PARSER_CONTEXT * parser, PT_NODE * vclass, PT_NODE * real_class,
 				       PT_FETCH_AS fetch_as, DB_AUTH what_for)
 {
-  PT_NODE *select_statements = mq_fetch_subqueries_for_update (parser, vclass, fetch_as, what_for);
+  PT_NODE *select_statements = mq_fetch_subqueries_for_update (parser, vclass, fetch_as, what_for, NULL);
   PT_NODE *flat;
   DB_OBJECT *class_object = NULL;
   int error = NO_ERROR;
@@ -16241,7 +17166,7 @@ mq_is_updatable_local (DB_OBJECT * class_object, PT_FETCH_AS fetch_as)
   class_.info.name.original = NULL;
   class_.info.name.db_object = class_object;
 
-  subquery = mq_fetch_subqueries_for_update (parser, &class_, fetch_as, DB_AUTH_SELECT);
+  subquery = mq_fetch_subqueries_for_update (parser, &class_, fetch_as, DB_AUTH_SELECT, NULL);
   /* clean up memory */
   parser_free_parser (parser);
 
@@ -16471,6 +17396,7 @@ mq_get_attribute (DB_OBJECT * vclass_object, const char *attr_name, DB_OBJECT * 
     }
   else
     {
+      expr = parser_copy_tree (parser, expr);
       error = mq_evaluate_expression (parser, expr, virtual_value, real_instance, spec_id);
     }
 
@@ -16646,7 +17572,8 @@ mq_fetch_one_real_class_get_cache (DB_OBJECT * vclass_object, PARSER_CONTEXT ** 
   vclass.info.name.original = NULL;
   vclass.info.name.db_object = vclass_object;
 
-  subquery = mq_fetch_subqueries_for_update_local (parser, &vclass, PT_NORMAL_SELECT, DB_AUTH_SELECT, query_cache);
+  subquery =
+    mq_fetch_subqueries_for_update_local (parser, &vclass, PT_NORMAL_SELECT, DB_AUTH_SELECT, NULL, query_cache);
 
   if (subquery && subquery->info.query.q.select.from)
     {
@@ -17792,6 +18719,7 @@ mq_rewrite_order_dependent_query (PARSER_CONTEXT * parser, PT_NODE * select, int
   parent->info.query.scan_op_type = select->info.query.scan_op_type;
   parent->info.query.oids_included = select->info.query.oids_included;
   parent->type_enum = select->type_enum;
+  parent->flag.is_click_counter = select->flag.is_click_counter;
 
   /*
    * we now have the original SELECT (with both order dependent and order
