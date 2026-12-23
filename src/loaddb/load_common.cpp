@@ -343,6 +343,10 @@ namespace cubload
     deserializator.unpack_bool (repartitioning);
     size_t repartition_tables_size = 0;
     deserializator.unpack_bigint (repartition_tables_size);
+    if (!deserializator.check_count ((std::int64_t) repartition_tables_size, 1))
+      {
+	repartition_tables_size = 0;
+      }
     repartition_tables.resize (repartition_tables_size);
     for (size_t i = 0; i < repartition_tables_size; i++)
       {
@@ -350,6 +354,10 @@ namespace cubload
       }
     size_t repartition_partitions_size = 0;
     deserializator.unpack_bigint (repartition_partitions_size);
+    if (!deserializator.check_count ((std::int64_t) repartition_partitions_size, 1))
+      {
+	repartition_partitions_size = 0;
+      }
     repartition_partitions.resize (repartition_partitions_size);
     for (size_t i = 0; i < repartition_partitions_size; i++)
       {

@@ -3465,17 +3465,18 @@ stx_build_pl_sig (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_TYPE * sig)
 {
   int size, offset;
 
-  ptr = or_unpack_int (ptr, (int *) &size);
-  /* the size only bounds the unpacker: it is not checked against the end of the stream (CBRD-28511 3-14) */
-  if (size < 0)
+  /* the size is the end of the unpacker: check it against the end of the stream */
+  (void) or_unpack_int (ptr, &size);
+  if (!stx_check_stream_range (thread_p, ptr, size < 0 ? size : OR_INT_SIZE + (INT64) size))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
       return NULL;
     }
+  ptr += OR_INT_SIZE;
   packing_unpacker unpacker (ptr, size);
   unpacker.unpack_all (*sig);
   if (unpacker.has_error ())
     {
+      stx_set_xasl_errcode (thread_p, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE);
       return NULL;
     }
 
@@ -3488,17 +3489,18 @@ stx_build_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_ARRAY_T
 {
   int size, offset;
 
-  ptr = or_unpack_int (ptr, (int *) &size);
-  /* the size only bounds the unpacker: it is not checked against the end of the stream (CBRD-28511 3-14) */
-  if (size < 0)
+  /* the size is the end of the unpacker: check it against the end of the stream */
+  (void) or_unpack_int (ptr, &size);
+  if (!stx_check_stream_range (thread_p, ptr, size < 0 ? size : OR_INT_SIZE + (INT64) size))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
       return NULL;
     }
+  ptr += OR_INT_SIZE;
   packing_unpacker unpacker (ptr, size);
   unpacker.unpack_all (*sig_array);
   if (unpacker.has_error ())
     {
+      stx_set_xasl_errcode (thread_p, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE);
       return NULL;
     }
 

@@ -21,6 +21,7 @@
 
 #include "dbtype.h"
 #include "error_manager.h"
+#include "load_common.hpp"
 #include "mem_block.hpp"
 #include "method_struct_oid_info.hpp"
 #include "method_struct_query.hpp"
@@ -655,6 +656,30 @@ namespace test_packing
     }
 
     static int
+    case_load_args_repartition_count_huge ()
+    {
+      /* loaddb arguments end with the counts of two empty lists, the tables and the partitions to repartition: each
+       * count in turn says 2^40 with no name behind it */
+      for (int from_end = 1; from_end <= 2; from_end++)
+	{
+	  alignas (8) char raw[1024] = {0};
+	  cubload::load_args packed;
+	  cubpacking::packer pk (raw, sizeof (raw));
+	  packed.pack (pk);
+	  std::int64_t count = ((std::int64_t) 1) << 40;
+	  OR_PUT_INT64 (raw + (pk.get_curr_ptr () - raw) - from_end * OR_BIGINT_SIZE, &count);
+	  cubpacking::unpacker up (raw, pk.get_curr_ptr () - raw);
+	  cubload::load_args args;
+	  args.unpack (up);
+	  if (!up.has_error () || !args.repartition_tables.empty () || !args.repartition_partitions.empty ())
+	    {
+	      return 1;
+	    }
+	}
+      return 0;
+    }
+
+    static int
     case_vector_count_huge ()
     {
       /* a vector count of 2^40 with no elements behind it */
@@ -777,6 +802,8 @@ namespace test_packing
     failed += malformed::run_case ("pl_arg_count_huge", malformed::case_pl_arg_count_huge);
     failed += malformed::run_case ("pl_signature_array_count_negative",
 				   malformed::case_pl_signature_array_count_negative);
+    failed += malformed::run_case ("load_args_repartition_count_huge",
+				   malformed::case_load_args_repartition_count_huge);
     failed += malformed::run_case ("buffer_length_negative", malformed::case_buffer_length_negative);
     failed += malformed::run_case ("c_string_longer_than_buffer", malformed::case_c_string_longer_than_buffer);
     return failed == 0 ? NO_ERROR : ER_FAILED;
