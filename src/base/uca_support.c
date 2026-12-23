@@ -22,6 +22,10 @@
 #include <assert.h>
 
 #include <errno.h>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
 #include "utility.h"
 #include "environment_variable.h"
 #include "locale_support.h"
@@ -121,6 +125,17 @@ struct uca_weight_key_list
   int list_count;
 };
 
+/* *INDENT-OFF* */
+/* Number of keys of one weight_key_list entry for each value of the weights up to 'lvl' in the first 'num' CEs */
+typedef struct uca_ce_prefix_index UCA_CE_PREFIX_INDEX;
+struct uca_ce_prefix_index
+{
+  int num;
+  int lvl;
+  std::unordered_map<std::string, int> key_count;
+};
+/* *INDENT-ON* */
+
 struct uca_storage
 {
   /* single code-point CE */
@@ -159,6 +174,11 @@ static UCA_W *w_occurences[MAX_WEIGHT_LEVELS];
 
 static UCA_WEIGHT_KEY_LIST *weight_key_list;
 
+/* prefix indexes of the weight_key_list entries, by L1 weight. An index is built when it is searched for the first time */
+/* *INDENT-OFF* */
+static std::unordered_map<UCA_W, std::vector<UCA_CE_PREFIX_INDEX>> ce_prefix_indexes;
+/* *INDENT-ON* */
+
 static int logical_pos_cp[MAX_LOGICAL_POS];
 
 /* used for sorting */
@@ -180,7 +200,12 @@ static int set_next_value_for_coll_key (LOCALE_COLLATION * lc, const UCA_COLL_KE
 static int add_opt_coll_contraction (LOCALE_COLLATION * lc, const UCA_COLL_KEY * contr_key, const unsigned int wv,
 				     bool use_expansions);
 static int compare_ce_list (UCA_COLL_CE_LIST * ce_list1, UCA_COLL_CE_LIST * ce_list2, UCA_OPTIONS * uca_opt);
-static UCA_COLL_KEY *get_key_with_ce_sublist (UCA_COLL_CE_LIST * uca_item, const int lvl);
+/* *INDENT-OFF* */
+static std::string make_ce_prefix (const UCA_COLL_CE_LIST *ce_list, const int num, const int lvl);
+/* *INDENT-ON* */
+static void update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff);
+static void set_ce_list (UCA_COLL_CE_LIST * ce_list, const UCA_COLL_CE_LIST * new_ce_list);
+static bool has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl);
 static void make_coll_key (UCA_COLL_KEY * key, UCA_COLL_KEY_TYPE type, const int key_id);
 static int find_contr_id (const unsigned int *cp_array, const int cp_count, UCA_STORAGE * st);
 static int find_exp_id (const unsigned int *cp_array, const int cp_count, UCA_STORAGE * st);
@@ -701,6 +726,8 @@ destroy_uca_instance (void)
 	  w_occurences[i] = NULL;
 	}
     }
+
+  ce_prefix_indexes.clear ();
 
   if (weight_key_list != NULL)
     {
@@ -2215,7 +2242,7 @@ apply_tailoring_rule_identity (UCA_COLL_KEY * key, UCA_COLL_KEY * ref_key)
     }
 
   assert (ce_list_key != ce_list_ref_key);
-  memcpy (ce_list_key, ce_list_ref_key, sizeof (UCA_COLL_CE_LIST));
+  set_ce_list (ce_list_key, ce_list_ref_key);
 
 exit:
   return err_status;
@@ -2342,7 +2369,7 @@ apply_tailoring_rule_w_dir (TAILOR_DIR dir, UCA_COLL_KEY * anchor_key, UCA_COLL_
 	    }
 	}
 
-      if (get_key_with_ce_sublist (&new_ce, lvl) != NULL)
+      if (has_key_with_ce_sublist (&new_ce, lvl))
 	{
 	  /* If a collision occurs, go further into the collation element list */
 
@@ -2385,69 +2412,127 @@ apply_tailoring_rule_w_dir (TAILOR_DIR dir, UCA_COLL_KEY * anchor_key, UCA_COLL_
 	}
     }
 
-  memcpy (ce_list_key, &new_ce, sizeof (UCA_COLL_CE_LIST));
+  set_ce_list (ce_list_key, &new_ce);
 
 exit:
   return err_status;
 }
 
+/* *INDENT-OFF* */
 /*
- * get_key_with_ce_sublist - Tests if a collation key's collation element list
- *			     matches uca_item up to lvl(level) and
- *			     uca_item.num.
- * Returns  : collation key if found, or
- *	      NULL if no partial match was found.
+ * make_ce_prefix - Makes the search key of a prefix index
+ * Returns : the weights up to lvl(level) of the first num collation elements
+ * ce_list(in) : collation element list
+ * num(in) : number of collation elements
+ * lvl(in) : number of levels
+ */
+static std::string
+make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl)
+{
+  std::string prefix;
+  int ce_index, level_index;
+
+  for (ce_index = 0; ce_index < num; ce_index++)
+    {
+      for (level_index = 0; level_index < lvl; level_index++)
+	{
+	  UCA_W weight = GET_UCA_WEIGHT (ce_list, ce_index, level_index);
+
+	  prefix.append ((const char *) &weight, sizeof (weight));
+	}
+    }
+
+  return prefix;
+}
+
+/*
+ * update_ce_prefix_indexes - Adds a collation element list to the prefix
+ *			      indexes of its L1 weight, or removes it
+ * ce_list(in) : collation element list of a key
+ * diff(in) : 1 to add, -1 to remove
+ */
+static void
+update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff)
+{
+  auto entry = ce_prefix_indexes.find (GET_UCA_WEIGHT (ce_list, 0, 0));
+
+  if (entry == ce_prefix_indexes.end ())
+    {
+      return;
+    }
+
+  for (UCA_CE_PREFIX_INDEX &index : entry->second)
+    {
+      index.key_count[make_ce_prefix (ce_list, index.num, index.lvl)] += diff;
+    }
+}
+
+/*
+ * set_ce_list - Replaces the collation element list of a key which is in
+ *		 weight_key_list
+ * ce_list(in/out) : collation element list of the key
+ * new_ce_list(in) : new value
+ */
+static void
+set_ce_list (UCA_COLL_CE_LIST * ce_list, const UCA_COLL_CE_LIST * new_ce_list)
+{
+  update_ce_prefix_indexes (ce_list, -1);
+  memcpy (ce_list, new_ce_list, sizeof (UCA_COLL_CE_LIST));
+  update_ce_prefix_indexes (ce_list, 1);
+}
+
+/*
+ * has_key_with_ce_sublist - Tests if the collation element list of any
+ *			     collation key matches uca_item up to lvl(level)
+ *			     and uca_item.num.
+ * Returns  : true if a partial match was found
  * uca_item(in) : an object of type UCA_COLL_CE_LIST, containing the list of
  *		  collation elements to search for.
  * lvl(in) : the level up to which the matching should be done.
  */
-static UCA_COLL_KEY *
-get_key_with_ce_sublist (UCA_COLL_CE_LIST * uca_item, const int lvl)
+static bool
+has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
 {
   UCA_W weight_index;
-  int i, ce_index, level_index;
-  bool found;
+  UCA_CE_PREFIX_INDEX *index = NULL;
+  int i;
 
   assert (uca_item != NULL);
 
   weight_index = GET_UCA_WEIGHT (uca_item, 0, 0);
 
-  if (weight_key_list[weight_index].list_count == 0)
+  std::vector<UCA_CE_PREFIX_INDEX> &indexes = ce_prefix_indexes[weight_index];
+
+  for (UCA_CE_PREFIX_INDEX &candidate : indexes)
     {
-      return NULL;
+      if (candidate.num == uca_item->num && candidate.lvl == lvl)
+	{
+	  index = &candidate;
+	  break;
+	}
     }
 
-  for (i = 0; i < weight_key_list[weight_index].list_count; i++)
+  if (index == NULL)
     {
-      UCA_COLL_KEY *key = &(weight_key_list[weight_index].key_list[i]);
-      UCA_COLL_CE_LIST *ce_list = get_ce_list_from_coll_key (key);
+      indexes.push_back ({uca_item->num, lvl, {}});
+      index = &indexes.back ();
 
-      if (ce_list == NULL)
+      for (i = 0; i < weight_key_list[weight_index].list_count; i++)
 	{
-	  continue;
-	}
+	  UCA_COLL_CE_LIST *ce_list = get_ce_list_from_coll_key (&(weight_key_list[weight_index].key_list[i]));
 
-      found = true;
-      for (level_index = 0; level_index < lvl && found; level_index++)
-	{
-	  for (ce_index = 0; ce_index < uca_item->num; ce_index++)
+	  if (ce_list != NULL)
 	    {
-	      if (GET_UCA_WEIGHT (ce_list, ce_index, level_index) != GET_UCA_WEIGHT (uca_item, ce_index, level_index))
-		{
-		  found = false;
-		  break;
-		}
+	      index->key_count[make_ce_prefix (ce_list, index->num, lvl)]++;
 	    }
 	}
-
-      if (found)
-	{
-	  return key;
-	}
     }
 
-  return NULL;
+  auto found = index->key_count.find (make_ce_prefix (uca_item, index->num, lvl));
+
+  return found != index->key_count.end () && found->second > 0;
 }
+/* *INDENT-ON* */
 
 /*
  * make_coll_key - creates a collation key
@@ -3148,6 +3233,8 @@ add_uca_contr_or_exp (LOCALE_COLLATION * lc, UCA_STORAGE * storage, const unsign
       return -1;
     }
 
+  update_ce_prefix_indexes (&(uca_seq->ce), 1);
+
   w_occurences[0][GET_UCA_WEIGHT (&(uca_seq->ce), 0, 0)]++;
 
   return storage->count_contr - 1;
@@ -3283,6 +3370,7 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
   int max_num = 0;
   unsigned int *coll_key_list = NULL;
   int coll_key_list_cnt = 0;
+  unsigned int next_pos;
   bool use_level_4;
   UCA_OPTIONS uca_exp_next_opt = { TAILOR_PRIMARY, false, false, 0, true, CONTR_IGNORE, true,
     MATCH_CONTR_BOUND_FORBID
@@ -3391,14 +3479,19 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
   saved_uca_opt = uca_tailoring_options;
   uca_tailoring_options = &uca_exp_next_opt;
 
-  /* TODO : optimize this to speed up 'next' computing */
-  for (i = 0; i < coll_key_list_cnt - 1; i++)
+  /* 'next' item is the first element which has weight level 1 greater than current item. The list is sorted by weight
+   * level 1 first, so an item which is equal to its successor on that level has the same 'next' as the successor */
+  next_pos = coll_key_list[coll_key_list_cnt - 1];
+  for (i = coll_key_list_cnt - 2; i >= 0; i--)
     {
       UCA_COLL_KEY curr_key;
       UCA_COLL_KEY next_key;
       unsigned int curr_pos = coll_key_list[i];
-      unsigned int next_pos = 0;
-      int j;
+
+      if (uca_comp_func_coll_list_exp (&curr_pos, &coll_key_list[i + 1]) < 0)
+	{
+	  next_pos = coll_key_list[i + 1];
+	}
 
       if (INTL_IS_NEXT_CONTR (curr_pos))
 	{
@@ -3407,17 +3500,6 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
       else
 	{
 	  make_coll_key (&curr_key, COLL_KEY_TYPE_CP, curr_pos);
-	}
-
-      /* 'next' item is the first element which has weight level 1 greater then current item */
-      for (j = i + 1; j < coll_key_list_cnt; j++)
-	{
-	  next_pos = coll_key_list[j];
-
-	  if (uca_comp_func_coll_list_exp (&curr_pos, &next_pos) < 0)
-	    {
-	      break;
-	    }
 	}
 
       if (INTL_IS_NEXT_CONTR (next_pos))

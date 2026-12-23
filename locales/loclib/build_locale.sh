@@ -46,14 +46,26 @@ GCC32="gcc -m32"
 GCC64="gcc -m64"
 fi
 
+# compile_locale <compiler command>
+# With LOCALE_USE_INCBIN the assembler reads the numeric arrays from locale_array.bin, otherwise the compiler reads
+# them from locale_array.c, which is slower. The AIX assembler has no .incbin directive.
+compile_locale ()
+{
+  if [ "x$SYS" = "xLinux" ]; then
+    $1 $DBG_PARAM -Wall -fPIC -DLOCALE_USE_INCBIN -c locale.c 2> /dev/null && return
+    echo "Cannot include the binary arrays, compiling the arrays as C source"
+  fi
+  $1 $DBG_PARAM -Wall -fPIC -c locale.c
+}
+
 if [ "$1" = "64bit" ]
 then
-$GCC64 $DBG_PARAM -Wall -fPIC -c locale.c
+compile_locale "$GCC64"
 $GCC64 -shared -o libcubrid_$3.so locale.o
 else
 if [ "$1" = "32bit" ]
 then
-$GCC32 $DBG_PARAM -Wall -fPIC -c locale.c
+compile_locale "$GCC32"
 $GCC32 -shared -o libcubrid_$3.so locale.o
 else
 show_usage

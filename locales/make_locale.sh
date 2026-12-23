@@ -130,7 +130,7 @@ mv -f $CUBRID/locales/loclib/libcubrid_$SELECTED_LOCALE.so $CUBRID/lib/libcubrid
 echo "Done."
 
 echo "Removing locale C source file $CUBRID/locales/loclib/locale.c"
-rm -f $CUBRID/locales/loclib/locale.c
+rm -f $CUBRID/locales/loclib/locale.c $CUBRID/locales/loclib/locale_array.c $CUBRID/locales/loclib/locale_array.bin
 echo "Done."
 
 echo "The library for selected locale(s) has been created at $CUBRID/lib/libcubrid_$SELECTED_LOCALE.so"
