@@ -2710,7 +2710,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	      /* CBRD-27763: the driver prepares and runs the whole text again after CAS_ER_STMT_POOLING, and the
 	       * auto-commit is not rolled back for it, so the statements that already ran are undone first.  if they
 	       * cannot be, the error is returned as it is.  without a savepoint, there must be nothing to undo: a query
-	       * may have changed data too (a click counter, a stored function). */
+	       * may have changed data too (a click counter). */
 	      if (is_first_stmt == TRUE)
 		{
 		  err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
