@@ -53,7 +53,6 @@ namespace parallel_scan
       thread_local static ftab_set *m_tl_ftab_set;
       thread_local static size_t m_tl_pgoffset;
       thread_local static FILE_PARTIAL_SECTOR m_tl_ftab;
-      ftab_set m_ftab_set;
       std::vector<ftab_set> m_splited_ftab_set;
       std::atomic_int m_splited_ftab_set_idx;
       std::vector<FILE_PARTIAL_SECTOR> m_granules;
