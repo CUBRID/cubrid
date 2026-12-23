@@ -29466,7 +29466,7 @@ qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
 
   allowed = (xasl->spec_list != NULL && aptr->type == BUILDLIST_PROC && !QEXEC_IS_SUBQUERY_CACHE (aptr)
 	     && aptr->option != Q_DISTINCT && aptr->proc.buildlist.groupby_list == NULL
-	     && aptr->proc.buildlist.a_eval_list == NULL && !insert->sink.is_remote && insert->odku == NULL
+	     && aptr->proc.buildlist.a_eval_list == NULL && !insert->sink.is_remote
 	     && insert->att_domains != NULL && insert->value_types != NULL);
 
   for (valp = aptr->outptr_list->valptrp, pos = 0; valp != NULL; valp = valp->next, pos++)
@@ -29519,26 +29519,33 @@ qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
  *
  * The select lists an OID and a class OID per updated class, then per reevaluated class that is not updated, then the
  * values of the assignments without a constant in their order (qexec_execute_update ()). An UPDATE over a join groups
- * its rows and computes the values there: it is not marked.
+ * its rows by the target OID and computes that list in its group output (g_outptr_list).
  */
 static bool
 qexec_set_internal_lob_pending_update (XASL_NODE * xasl, bool has_delete)
 {
   UPDATE_PROC_NODE *update = &xasl->proc.update;
   XASL_NODE *aptr = xasl->aptr_list;
+  OUTPTR_LIST *out;
   REGU_VARIABLE_LIST valp;
   SORT_LIST *sort;
   bool allowed;
   bool stages_uploads = false;
   int first, pos, vpos, i, k;
 
-  if (aptr == NULL || aptr->outptr_list == NULL)
+  if (aptr == NULL || aptr->outptr_list == NULL || aptr->type != BUILDLIST_PROC)
     {
       return false;
     }
 
-  allowed = (aptr->type == BUILDLIST_PROC && !QEXEC_IS_SUBQUERY_CACHE (aptr) && aptr->option != Q_DISTINCT
-	     && aptr->proc.buildlist.groupby_list == NULL && aptr->proc.buildlist.a_eval_list == NULL);
+  /* an UPDATE over a join groups its rows by the target OID: the list it reads is the group output */
+  out = (aptr->proc.buildlist.groupby_list != NULL) ? aptr->proc.buildlist.g_outptr_list : aptr->outptr_list;
+  allowed = (out != NULL && !QEXEC_IS_SUBQUERY_CACHE (aptr) && aptr->option != Q_DISTINCT
+	     && aptr->proc.buildlist.a_eval_list == NULL);
+  if (out == NULL)
+    {
+      return false;
+    }
   /* a reevaluated class adds its own pair only when it is not one of the updated classes */
   first = 2 * update->num_classes + (has_delete ? 1 : 0);
   for (i = 0; i < update->num_reev_classes; i++)
@@ -29549,7 +29556,7 @@ qexec_set_internal_lob_pending_update (XASL_NODE * xasl, bool has_delete)
 	}
     }
 
-  for (valp = aptr->outptr_list->valptrp, pos = 0, vpos = 0; valp != NULL; valp = valp->next, pos++)
+  for (valp = out->valptrp, pos = 0, vpos = 0; valp != NULL; valp = valp->next, pos++)
     {
       REGU_VARIABLE *regu = &valp->value;
       const UPDATE_ASSIGNMENT *assign = NULL;
