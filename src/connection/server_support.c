@@ -82,6 +82,10 @@
 #include "xserver_interface.h"
 #include "utility.h"
 #include "vacuum.h"
+#include "heap_file.h"
+#ifdef CCI_XA
+#include "dblink_2pc_daemon.h"
+#endif /* CCI_XA */
 #if !defined(WINDOWS)
 #include "heartbeat.h"
 #endif
@@ -652,6 +656,9 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
 
   max_request_concurrency = prm_get_integer_value (PRM_ID_MAX_REQUEST_CONCURRENCY);
   max_request_worker = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
+  /* prm_tune_parameters () gives each core of the request worker pool at least one slot */
+  assert (max_request_concurrency >= cubthread::system_core_count ());
+  assert (max_request_worker >= max_request_concurrency);
 
   max_connection_workers = prm_get_integer_value (PRM_ID_CSS_MAX_CONNECTION_WORKER);
 
@@ -723,6 +730,15 @@ shutdown:
 
   // stop load sessions
   cubload::worker_manager_stop_all ();
+
+  /* Stop the daemons that log as a system worker or a user transaction. From the flush below until the log writers
+   * stop, nothing but the system transaction may log (the assert below), so that the log writers ship what was
+   * logged before they stop. A new daemon that logs stops here as well. The boot shutdown calls these again, and
+   * the calls then do nothing. */
+  heap_bestspace_daemon_destroy ();
+#ifdef CCI_XA
+  dblink_2pc_daemon_stop ();
+#endif /* CCI_XA */
 
   /* Write the serial cache blocks' unissued tails back while the log writer can still ship them:
    * nothing issues serial values past this point. */
@@ -2209,7 +2225,7 @@ css_set_thread_info (THREAD_ENTRY * thread_p, int client_id, int rid, int tran_i
   lock_reset_request_state (thread_p);
   thread_p->query_entry = NULL;
   thread_p->tran_next_wait = NULL;
-  thread_p->oos_oids.clear ();
+  thread_p->clear_oos_tracking ();
 
   thread_p->end_resource_tracks ();
   thread_clear_recursion_depth (thread_p);
@@ -2263,6 +2279,13 @@ css_get_current_conn_entry (void)
 void
 css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_options options)
 {
+  int tran_index = conn_ref.get_tran_index ();
+  if (options.admission == cubthread::task_admission::regular && tran_index != NULL_TRAN_INDEX
+      && lock_is_tran_waited_for (tran_index))
+    {
+      options.admission = cubthread::task_admission::lock_owner;
+    }
+
   // push the task
   //
   // note: cores are partitioned by connection index. this is particularly important in order to avoid having tasks
@@ -2795,19 +2818,27 @@ css_get_request_core (const THREAD_ENTRY &thread_ref)
 //                                              transaction waits to start, or -1
 //
 int
-css_get_queued_transaction_request_core (void)
+css_get_queued_transaction_request_core (int (*get_holder_waits) (int tran_index))
 {
   CSS_CONN_ENTRY *conn;
   int core = -1;
+  int most_waits = 0;
+  int waits;
   int r;
 
   START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
   for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
     {
-      if (conn->in_transaction && conn->has_pending_request ())
+      if (!conn->in_transaction || !conn->has_pending_request ())
+	{
+	  continue;
+	}
+      waits = get_holder_waits (conn->get_tran_index ());
+      /* prefer the transaction the most lock waits are behind, the first on a tie: its request may end them */
+      if (core < 0 || waits > most_waits)
 	{
 	  core = conn->idx % (int) css_Server_request_worker_pool->get_core_count ();
-	  break;
+	  most_waits = waits;
 	}
     }
   END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
@@ -2901,7 +2932,8 @@ css_set_max_concurrency_and_workers (std::size_t max_concurrency, std::size_t ma
 {
   if (css_Server_request_worker_pool)
     {
-      assert (max_concurrency > 0);
+      /* cubthread::tune_request_parameters () gives each core at least one slot */
+      assert (max_concurrency >= cubthread::system_core_count ());
       assert (max_worker >= max_concurrency);
 
       css_Server_request_worker_pool->adjust_runtime_parameter (max_concurrency, max_worker);
@@ -2952,6 +2984,6 @@ css_start_all_threads (void)
                 "\tstarting transaction workers: %s\n"
                 "\telapsed time: %lld microseconds",
                 start_workers ? "true" : "false",
-                std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
+                (long long) std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
 }
 // *INDENT-ON*

@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -78,11 +77,13 @@ heap_pending_record::heap_pending_record (heap_pending_record &&other) noexcept
   : m_record (std::move (other.m_record))
   , m_values (std::move (other.m_values))
   , m_reused_stubs_class (other.m_reused_stubs_class)
+  , m_internal_lob_class (other.m_internal_lob_class)
   , m_scratch_owner (other.m_scratch_owner)
   , m_payload_used (other.m_payload_used)
   , m_bytes (other.m_bytes)
   , m_state (other.m_state)
 {
+  m_reused_lob_attrs.swap (other.m_reused_lob_attrs);
   other.m_scratch_owner = nullptr;
   other.m_payload_used = 0;
   other.m_bytes = 0;

@@ -209,6 +209,48 @@ mvcctable::alloc_transaction_lowest_active ()
     }
 }
 
+// the smallest room for long transactions among the arrays reserve_long_transactions () grows; 0 before initialize ()
+size_t
+mvcctable::get_long_tran_capacity () const
+{
+  size_t capacity = m_current_trans_status.m_active_mvccs.get_long_tran_capacity ();
+
+  if (m_trans_status_history != NULL)
+    {
+      for (size_t idx = 0; idx < HISTORY_MAX_SIZE; idx++)
+	{
+	  capacity = std::min (capacity, m_trans_status_history[idx].m_active_mvccs.get_long_tran_capacity ());
+	}
+    }
+  return capacity;
+}
+
+int
+mvcctable::reserve_long_transactions (size_t count)
+{
+  int error_code;
+
+  // the long transaction arrays are sized from the transaction table; each transaction can hold one entry.
+  // A failure leaves some arrays larger than others, which is harmless.
+  error_code = m_current_trans_status.m_active_mvccs.reserve_long_transactions (count);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+  if (m_trans_status_history != NULL)
+    {
+      for (size_t idx = 0; idx < HISTORY_MAX_SIZE; idx++)
+	{
+	  error_code = m_trans_status_history[idx].m_active_mvccs.reserve_long_transactions (count);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	}
+    }
+  return NO_ERROR;
+}
+
 void
 mvcctable::finalize ()
 {
@@ -489,12 +531,6 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
   size_t next_index;
   mvcc_trans_status &next_status = next_trans_status_start (next_version, next_index);
 
-  // todo - until we activate count optimization (if ever), should we move this outside mutex?
-  if (committed && logtb_tran_update_all_global_unique_stats (thread_get_thread_entry_info ()) != NO_ERROR)
-    {
-      assert (false);
-    }
-
   // update current trans status
   m_current_trans_status.m_active_mvccs.set_inactive_mvccid (mvccid);
   m_current_trans_status.m_last_completed_mvccid = mvccid;
@@ -505,14 +541,8 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
 
   if (committed)
     {
-      /* be sure that transaction modifications can't be vacuumed up to LOG_COMMIT. Otherwise, the following
-       * scenario will corrupt the database:
-       * - transaction set its lowest_active_mvccid to MVCCID_NULL
-       * - VACUUM clean up transaction modifications
-       * - the system crash before LOG_COMMIT of current transaction
-       *
-       * It will be set to NULL after LOG_COMMIT
-       */
+      /* keep vacuum off the transaction modifications until LOG_COMMIT: the postpone actions still run on them.
+       * It will be set to NULL after LOG_COMMIT */
       MVCCID tran_lowest_active = oldest_active_get (m_transaction_lowest_visible_mvccids[tran_index], tran_index,
 				  oldest_active_event::COMPLETE_MVCC);
       if (tran_lowest_active == MVCCID_NULL || MVCC_ID_PRECEDES (tran_lowest_active, mvccid))
