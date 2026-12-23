@@ -10123,6 +10123,48 @@ error:
 }
 
 /*
+ * pr_peek_compressed_string () - make a value that writes a compressed VARCHAR or CHAR of a record again as it is
+ *   return: false if the string is not stored compressed; the value is not set then
+ *   disk(in): the string in the record, which must stay while the value is used
+ *   value(out): the value
+ *   domain(in): domain of the attribute
+ *
+ * Note: The value has the sizes and the compressed bytes, which is all that the length and write functions of the type
+ *	 look at. Its string buffer points to the compressed bytes too and must not be read: nothing is decompressed.
+ */
+bool
+pr_peek_compressed_string (char *disk, DB_VALUE * value, const struct tp_domain * domain)
+{
+  OR_BUF buf;
+  int compressed_size = 0, size = 0;
+  const DB_TYPE type = TP_DOMAIN_TYPE (domain);
+
+  assert (type == DB_TYPE_VARCHAR || type == DB_TYPE_CHAR);
+
+  or_init (&buf, disk, -1);
+  /* an internal LOB marker takes the place of the compressed size, and is negative */
+  if (or_get_varchar_compression_lengths (&buf, &compressed_size, &size) != NO_ERROR || compressed_size <= 0)
+    {
+      return false;
+    }
+
+  if (type == DB_TYPE_CHAR)
+    {
+      db_make_char (value, domain->precision, buf.ptr, size, TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
+      /* padded to its precision before it was compressed, as mr_readval_char_internal () sets it */
+      value->data.ch.medium.length = domain->precision;
+    }
+  else
+    {
+      db_make_varchar (value, domain->precision, buf.ptr, size, TP_DOMAIN_CODESET (domain),
+		       TP_DOMAIN_COLLATION (domain));
+    }
+  value->need_clear = false;
+  db_set_compressed_string (value, buf.ptr, compressed_size, false);
+  return true;
+}
+
+/*
  * pr_data_writeval_disk_size - returns the number of bytes that will be
  * written by the "writeval" type function for this value.
  *    return: byte size of disk representation

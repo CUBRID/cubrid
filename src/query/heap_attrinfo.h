@@ -35,8 +35,11 @@ typedef enum
   HEAP_WRITTEN_ATTRVALUE,
   HEAP_UNINIT_ATTRVALUE,
   HEAP_WRITTEN_LOBFILE_ATTRVALUE,
-  HEAP_LAZY_ATTRVALUE		/* deferred: no dbvalue yet; read on demand from attr_info->lazy_recdes
+  HEAP_LAZY_ATTRVALUE,		/* deferred: no dbvalue yet; read on demand from attr_info->lazy_recdes
 				 * by heap_attrvalue_peek_lazy () */
+  HEAP_PACKED_ATTRVALUE		/* a string peeked in its compressed form only, to be written as it is: dbvalue has no
+				 * readable characters (pr_peek_compressed_string ()). Only while a record is built
+				 * (heap_attrinfo_transform_to_disk_internal ()) */
 } HEAP_ATTRVALUE_STATE;
 
 typedef enum
