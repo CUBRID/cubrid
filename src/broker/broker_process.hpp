@@ -61,5 +61,6 @@ void broker_process_pump (void *owner, int milliseconds);
 #if !defined(WINDOWS)
 // Internal broker children retain only the dedicated service stdout/stderr.
 int broker_process_restart (const char *path, const char *name, const char *first, const char *second);
+void broker_process_perror (const char *prefix);
 #endif
 #endif

@@ -348,7 +348,7 @@ background_process_start (const char *path, const char *const args[], const char
       errno = ENAMETOOLONG;
       goto cleanup;
     }
-  if (!console_log::start (fds[1], log_path, marker, marker_size))
+  if (!console_log::start (fds[1], log_path, marker, marker_size, !reuse))
     {
       goto cleanup;
     }
@@ -484,7 +484,7 @@ background_process_wait (background_process &process, int milliseconds, backgrou
 		      emit = newline;
 		    }
 		}
-	      if (emit > 0 && !console_log::write_all (stream + 1, bytes, emit))
+	      if (emit > 0 && !console_log::write_stream (stream + 1, bytes, emit))
 		{
 		  process.output_error = errno;
 		}
@@ -502,7 +502,7 @@ background_process_wait (background_process &process, int milliseconds, backgrou
 		}
 	      if (output != nullptr && used > 0)
 		{
-		  if (!console_log::write_all (stream + 1, bytes, used))
+		  if (!console_log::write_stream (stream + 1, bytes, used))
 		    {
 		      process.output_error = errno;
 		    }

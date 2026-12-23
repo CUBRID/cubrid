@@ -628,7 +628,7 @@ admin_add_cmd (int master_shm_id, const char *broker)
   /* *INDENT-ON* */
   T_SHM_BROKER *shm_br;
   T_SHM_APPL_SERVER *shm_appl_server;
-  int i, br_index;
+  int i, br_index, res;
   int appl_shm_key = 0, as_index;
   char **env = NULL;
   int env_num;
@@ -702,11 +702,25 @@ admin_add_cmd (int master_shm_id, const char *broker)
 
   shm_appl_server->as_info[as_index].service_flag = SERVICE_ON;
 
+  res = group.finish (0);
+  if (res < 0)
+    {
+      /* Clear SERVICE_ON before killing so cas_monitor_worker cannot respawn
+       * the slot while as_inactivate waits for the process to exit. */
+      shm_appl_server->as_info[as_index].service_flag = SERVICE_OFF;
+      as_inactivate (&(shm_appl_server->as_info[as_index]), shm_br->br_info[br_index].name,
+		     shm_br->br_info[br_index].shard_flag);
+      shm_appl_server->as_info[as_index].pid = 0;
+      (shm_br->br_info[br_index].appl_server_num)--;
+      (shm_appl_server->num_appl_server)--;
+      strcpy (admin_err_msg, "Cannot add appl server\n");
+    }
+
   uw_shm_detach (shm_appl_server);
   uw_shm_detach (shm_br);
   free_env (env, env_num);
 
-  return group.finish (0);
+  return res;
 }
 
 int
@@ -717,8 +731,9 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
   /* *INDENT-ON* */
   T_SHM_BROKER *shm_br = NULL;
   T_SHM_APPL_SERVER *shm_appl = NULL;
-  int i, br_index, appl_shm_key;
+  int i, br_index, appl_shm_key, res;
   int pid;
+  bool mutex_locked = false;
   char **env = NULL;
   int env_num;
   char appl_server_shm_key_str[32];
@@ -794,6 +809,7 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
 
   /* mutex entry section */
   shm_appl->as_info[as_index].mutex_flag[SHM_MUTEX_ADMIN] = TRUE;
+  mutex_locked = true;
   shm_appl->as_info[as_index].mutex_turn = SHM_MUTEX_BROKER;
   while ((shm_appl->as_info[as_index].mutex_flag[SHM_MUTEX_BROKER] == TRUE)
 	 && (shm_appl->as_info[as_index].mutex_turn == SHM_MUTEX_BROKER))
@@ -843,11 +859,27 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
   snprintf (argv0, sizeof (argv0) - 1, "%s_%s_%d", shm_br->br_info[br_index].name, appl_name, as_index + 1);
   pid = group.start (appl_name, argv0, env, env_num, appl_server_shm_key_str, NULL, "cas");
   if (pid < 0)
-    perror ("execle");
+    {
+      broker_process_perror ("execle");
+      pid = 0;
+    }
 #endif
   if (ut_is_appl_server_ready (pid, &shm_appl->as_info[as_index].service_ready_flag, broker_process_pump, &group) ==
       false)
     {
+      snprintf_dots_truncate (admin_err_msg, ADMIN_ERR_MSG_SIZE, "Could not start the application server: %s\n",
+			      shm_appl->appl_server_name);
+      goto restart_error;
+    }
+
+  res = group.finish (0);
+  if (res < 0)
+    {
+      if (pid > 0)
+	{
+	  ut_kill_as_process (pid, shm_br->br_info[br_index].name, as_index, shm_appl->shard_flag);
+	}
+      shm_appl->as_info[as_index].pid = 0;
       snprintf_dots_truncate (admin_err_msg, ADMIN_ERR_MSG_SIZE, "Could not start the application server: %s\n",
 			      shm_appl->appl_server_name);
       goto restart_error;
@@ -873,16 +905,21 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
 
   /* mutex exit section */
   shm_appl->as_info[as_index].mutex_flag[SHM_MUTEX_ADMIN] = FALSE;
+  mutex_locked = false;
 
   uw_shm_detach (shm_appl);
   uw_shm_detach (shm_br);
   free_env (env, env_num);
 
-  return group.finish (0);
+  return 0;
 
 restart_error:
   if (shm_appl)
     {
+      if (mutex_locked)
+	{
+	  shm_appl->as_info[as_index].mutex_flag[SHM_MUTEX_ADMIN] = FALSE;
+	}
       uw_shm_detach (shm_appl);
     }
   if (shm_br)
@@ -3263,7 +3300,7 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br, 
 		  &exec_failed);
   if (pid < 0)
     {
-      perror (broker_exe_name);
+      broker_process_perror (broker_exe_name);
       if (!exec_failed)
 	{
 	  strcpy (admin_err_msg, "fork error");
@@ -3565,7 +3602,10 @@ as_activate (T_SHM_BROKER * shm_br, T_BROKER_INFO * br_info, T_SHM_APPL_SERVER *
     snprintf (process_name, sizeof (process_name) - 1, "%s_%s_%d", br_info->name, appl_name, as_index + 1);
   pid = group->start (appl_name, process_name, env, env_num, appl_server_shm_key_env_str, as_id_env_str, "cas");
   if (pid < 0)
-    perror (appl_name);
+    {
+      broker_process_perror (appl_name);
+      pid = 0;
+    }
 #endif
   if (br_info->shard_flag == OFF)
     {
@@ -3776,7 +3816,7 @@ proxy_activate_internal (int proxy_shm_id, T_SHM_APPL_SERVER * shm_as_p, T_SHM_P
 		  &exec_failed);
   if (pid < 0)
     {
-      perror (process_name);
+      broker_process_perror (process_name);
       if (!exec_failed)
 	{
 	  strcpy (admin_err_msg, "fork error");

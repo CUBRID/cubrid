@@ -998,7 +998,7 @@ receiver_thr_f (void *arg)
 
 	      for (i = 0; i < shm_br->br_info[br_index].appl_server_max_num; i++)
 		{
-		  if (shm_appl->as_info[i].service_flag == SERVICE_ON && shm_appl->as_info[i].pid == pid
+		  if (shm_appl->as_info[i].service_flag == SERVICE_ON && pid > 0 && shm_appl->as_info[i].pid == pid
 		      && shm_appl->as_info[i].uts_status == UTS_STATUS_BUSY)
 		    {
 		      /* Sender IP must always match the session owner's IP, regardless of which
@@ -2805,7 +2805,7 @@ find_idle_cas (void)
 	}
       if (shm_appl->as_info[i].uts_status == UTS_STATUS_IDLE
 #if !defined (WINDOWS)
-	  && kill (shm_appl->as_info[i].pid, 0) == 0
+	  && shm_appl->as_info[i].pid > 0 && kill (shm_appl->as_info[i].pid, 0) == 0
 #endif
 	)
 	{

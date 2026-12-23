@@ -86,7 +86,12 @@ namespace console_log
   inline bool lock (int fd)
   {
     // A stopped/crashed writer must not create a new indefinite service hang.
-    for (int attempt = 0; attempt < 100; ++attempt)
+    // Bounded backoff wait (5s) absorbs multi-CAS startup/rotation bursts.
+    constexpr long long timeout_ms = 5000;
+    struct timespec start;
+    clock_gettime (CLOCK_MONOTONIC, &start);
+    long backoff_ns = 1000000;
+    while (true)
       {
 	if (flock (fd, LOCK_EX | LOCK_NB) == 0)
 	  {
@@ -96,8 +101,19 @@ namespace console_log
 	  {
 	    return false;
 	  }
-	struct timespec delay = {0, 1000000};
+	struct timespec now;
+	clock_gettime (CLOCK_MONOTONIC, &now);
+	long long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000LL + (now.tv_nsec - start.tv_nsec) / 1000000LL;
+	if (elapsed_ms >= timeout_ms)
+	  {
+	    break;
+	  }
+	struct timespec delay = {0, backoff_ns};
 	nanosleep (&delay, nullptr);
+	if (backoff_ns < 10000000)
+	  {
+	    backoff_ns += 1000000;
+	  }
       }
     errno = EWOULDBLOCK;
     return false;
@@ -129,6 +145,43 @@ namespace console_log
 	size -= count;
       }
     return true;
+  }
+
+  inline bool write_stream (int fd, const char *buffer, size_t size)
+  {
+    // Caller streams (stdout/stderr) may close early (e.g. `| head -n 0`).
+    // Block and drain synchronous SIGPIPE/SIGXFSZ on this thread so callers can
+    // observe EPIPE/EFBIG and roll back cleanly instead of dying mid-startup.
+    sigset_t blocked, original, pending, drain;
+    sigemptyset (&blocked);
+    sigaddset (&blocked, SIGPIPE);
+    sigaddset (&blocked, SIGXFSZ);
+    int error = pthread_sigmask (SIG_BLOCK, &blocked, &original);
+    if (error != 0)
+      {
+	errno = error;
+	return false;
+      }
+    sigpending (&pending);
+    sigemptyset (&drain);
+    if (sigismember (&pending, SIGPIPE) != 1)
+      {
+	sigaddset (&drain, SIGPIPE);
+      }
+    if (sigismember (&pending, SIGXFSZ) != 1)
+      {
+	sigaddset (&drain, SIGXFSZ);
+      }
+    bool success = write_all (fd, buffer, size);
+    int saved = errno;
+    if (sigismember (&drain, SIGPIPE) == 1 || sigismember (&drain, SIGXFSZ) == 1)
+      {
+	struct timespec immediately = {0, 0};
+	while (sigtimedwait (&drain, nullptr, &immediately) >= 0 || errno == EINTR) {}
+      }
+    pthread_sigmask (SIG_SETMASK, &original, nullptr);
+    errno = saved;
+    return success;
   }
 
   inline void failure (int fd, const char *path, const char *operation, int error, bool locked)
@@ -332,7 +385,7 @@ namespace console_log
     errno = saved;
     return success;
   }
-  inline bool start (int lock_fd, const char *path, const char *marker, size_t size)
+  inline bool start (int lock_fd, const char *path, const char *marker, size_t size, bool run_initialize = true)
   {
     // Logging may exceed an inherited RLIMIT_FSIZE. Block only this thread's
     // synchronous SIGXFSZ while checking write/ftruncate errors; preserve the
@@ -349,7 +402,7 @@ namespace console_log
     sigpending (&pending);
     bool was_pending = sigismember (&pending, SIGXFSZ) == 1;
     int last_error = 0;
-    bool success = initialize (lock_fd, path) && append (lock_fd, path, marker, size, last_error);
+    bool success = (!run_initialize || initialize (lock_fd, path)) && append (lock_fd, path, marker, size, last_error);
     int saved = errno;
     if (!was_pending)
       {

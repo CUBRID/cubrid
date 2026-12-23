@@ -21,6 +21,7 @@
 #include "broker_process.hpp"
 #if !defined(WINDOWS)
 #include "background_process.hpp"
+#include "console_log.hpp"
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -266,7 +267,7 @@ broker_process_group::finish (int result)
       m_first = item->next;
       if (item->process.acknowledgement >= 0 && background_process_finish_start (item->process) != 0)
 	{
-	  perror ("broker console");
+	  broker_process_perror ("broker console");
 	  result = -1;
 	}
       int status;
@@ -291,5 +292,21 @@ int
 broker_process_restart (const char *path, const char *name, const char *first, const char *second)
 {
   return start_process (path, name, nullptr, 0, first, second, nullptr, nullptr, true);
+}
+
+void
+broker_process_perror (const char *prefix)
+{
+  int saved = errno;
+  char message[256];
+  int length = snprintf (message, sizeof (message), "%s: %s\n", prefix != nullptr ? prefix : "error",
+			 strerror (saved));
+  if (length > 0)
+    {
+      size_t count =
+	      static_cast<size_t> (length) < sizeof (message) ? static_cast<size_t> (length) : sizeof (message) - 1;
+      (void) console_log::write_stream (STDERR_FILENO, message, count);
+    }
+  errno = saved;
 }
 #endif
