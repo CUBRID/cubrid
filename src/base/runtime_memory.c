@@ -238,6 +238,7 @@ struct alignas (64) rtmem_qctx_shard
   rtmem_segment_t *segments_head;
   rtmem_extent_meta_t *extents_head;
   rtmem_extent_meta_t *large_head;
+  rtmem_extent_meta_t *empty_extent;	/* the last extent that became empty near the limit and was kept; it may be in use again */
   size_t next_seg_bytes;
   size_t next_extent_bytes;
   size_t mapped_bytes;
@@ -1150,7 +1151,8 @@ void
 rtmem_set_limit_error (const char *file, int line, size_t bytes)
 {
   char reason[128];
-  snprintf (reason, sizeof (reason), " The server exceeded runtime_memory_limit (%zu bytes).", rtmem_get_limit_bytes ());
+  snprintf (reason, sizeof (reason), " The server exceeded runtime_memory_limit (%zu bytes).",
+	    rtmem_get_limit_bytes ());
   er_set_with_reason (ER_ERROR_SEVERITY, file, line, ER_OUT_OF_VIRTUAL_MEMORY, reason, 1, bytes);
 }
 
@@ -1667,15 +1669,16 @@ rtmem_scan_total_index (uint8_t kind, uint64_t key)
 static inline bool
 rtmem_account_is_call (const rtmem_query_account_t * acc, uint64_t ref_and_bound)
 {
-  return (ref_and_bound >> 32) > 0ULL && (__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_SESSION) == 0U;
+  return (ref_and_bound >> 32) > 0ULL
+    && (__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_SESSION) == 0U;
 }
 
 /* Whether a statement knows that it ends, or was asked to and can. */
 static inline bool
 rtmem_account_is_ending (const rtmem_query_account_t * acc)
 {
-  return (__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & (RTMEM_ACC_FLAG_MUST_FAIL | RTMEM_ACC_FLAG_ABORTED_SEEN)) != 0U
-    || rtmem_account_is_aborted (acc);
+  return (__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & (RTMEM_ACC_FLAG_MUST_FAIL | RTMEM_ACC_FLAG_ABORTED_SEEN)) !=
+    0U || rtmem_account_is_aborted (acc);
 }
 
 static void
@@ -2334,7 +2337,8 @@ rtmem_account_request_end (rtmem_query_account_t * acc, int64_t session_bytes, i
   pthread_mutex_unlock (&bucket->lock);
   if (is_new && er_is_initialized ())
     {
-      _er_log_debug (ARG_FILE_LINE, "runtime memory hard limit exceeded (total=%lld, limit=%lld): aborting query, which "
+      _er_log_debug (ARG_FILE_LINE,
+		     "runtime memory hard limit exceeded (total=%lld, limit=%lld): aborting query, which "
 		     "asked for more (tran_index=%d, session_id=%u, session=%lld)\n", (long long) total,
 		     (long long) limit, rtmem_decode_tran (acc->tran_tag), acc->session_id, (long long) session_bytes);
     }
@@ -3599,6 +3603,7 @@ rtmem_give_back_before_growth (rtmem_heap_t * heap, rtmem_qctx_shard_t * shard, 
     {
       rtmem_collect_empty_extents (&shard->extents_head, &shard->fl, &shard->segments_head, &shard->freeable_bytes,
 				   &shard->mapped_bytes, shard->qctx->account, heap);
+      shard->empty_extent = NULL;
     }
   if (collect_heap)
     {
@@ -3729,7 +3734,8 @@ rtmem_free_large (rtmem_extent_meta_t * meta, rtmem_heap_t * heap, bool release)
     }
 #endif
   rtmem_return_extent (meta, (shard != NULL) ? &shard->large_head : &heap->large_head, seg_head, freeable_bytes_p,
-		       (shard != NULL) ? &shard->mapped_bytes : &heap->untunable_bytes, account, SIZE_MAX, release, heap);
+		       (shard != NULL) ? &shard->mapped_bytes : &heap->untunable_bytes, account, SIZE_MAX, release,
+		       heap);
   if (release)
     {
       rtmem_trim_segments (seg_head, freeable_bytes_p, 0, true, rtmem_heap_stripe (heap));
@@ -4252,6 +4258,43 @@ rtmem_account_alloc_and_init (rtmem_heap_t * cur_heap, int tran_index, uint32_t 
 }
 
 /*
+ * rtmem_shard_gives_empty_extent () - whether an extent of a query context that just became empty goes back at once
+ *
+ * Near the limit its thread may not grow again, and would keep it to the end of the query.  One stays, for a thread that
+ * frees and allocates in turn.
+ */
+static inline bool
+rtmem_shard_gives_empty_extent (rtmem_qctx_shard_t * shard, rtmem_extent_meta_t * meta)
+{
+  if (rtmem_under_pressure_fast ())
+    {
+      return true;
+    }
+  if (shard->mapped_bytes <= RTMEM_COLLECT_FROM_BYTES || !rtmem_is_near_limit (0))
+    {
+      return false;
+    }
+  if (shard->empty_extent != NULL && shard->empty_extent != meta && rtmem_extent_is_empty (shard->empty_extent))
+    {
+      return true;
+    }
+  shard->empty_extent = meta;
+  return false;
+}
+
+/* The thread that owns the shard returns an extent that just became empty. */
+static void
+rtmem_shard_return_empty_extent (rtmem_qctx_shard_t * shard, rtmem_extent_meta_t * meta)
+{
+  if (shard->empty_extent == meta)
+    {
+      shard->empty_extent = NULL;
+    }
+  rtmem_return_extent (meta, &shard->extents_head, &shard->segments_head, &shard->freeable_bytes, &shard->mapped_bytes,
+		       shard->qctx->account, RTMEM_RETAIN_CAP, true, NULL);
+}
+
+/*
  * rtmem_shard_drain_remote () - take in what other threads freed of a shard, on the thread that owns it
  *   release(in): the thread will not allocate from the shard: its large blocks go to the OS
  */
@@ -4285,10 +4328,9 @@ rtmem_shard_drain_remote (rtmem_qctx_shard_t * shard, bool release)
 	{
 	  rtmem_extent_meta_t *meta = rtmem_side_table_lookup (rlist);
 	  assert (meta != NULL && meta->qctx_shard == shard);
-	  if (release || rtmem_under_pressure_fast ())
+	  if (release || rtmem_shard_gives_empty_extent (shard, meta))
 	    {
-	      rtmem_return_extent (meta, &shard->extents_head, &shard->segments_head, &shard->freeable_bytes,
-				   &shard->mapped_bytes, qctx->account, RTMEM_RETAIN_CAP, true, NULL);
+	      rtmem_shard_return_empty_extent (shard, meta);
 	    }
 	  else
 	    {
@@ -4441,6 +4483,7 @@ rtmem_qctx_drop_warm_inline_shard (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_
   qctx->inline_shard_warm = 0;
   rtmem_qctx_shard_t *shard = &qctx->inline_shard;
   size_t stripe = rtmem_heap_stripe (cur_heap);
+  shard->empty_extent = NULL;
   if (shard->extents_head != NULL)
     {
       size_t ext_sz = shard->extents_head->size;
@@ -4548,6 +4591,7 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 	  rtmem_return_extent (shard->large_head, &shard->large_head, &shard->segments_head, &shard->freeable_bytes,
 			       &shard->mapped_bytes, qctx->account, SIZE_MAX, false, cur_heap);
 	}
+      shard->empty_extent = NULL;
       bool can_park = rtmem_heap_can_park_seg (cur_heap);
       if (can_park && shard->is_inline && cur_heap->spare_qctx == NULL && shard->large_head == NULL
 	  && shard->segments_head != NULL && shard->segments_head->next == NULL
@@ -6008,11 +6052,10 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
 	  if (__builtin_expect (ext_empty, 0))
 	    {
 	      /* The thread allocates from its last shard only: an empty extent of one it adopted would wait for the end. */
-	      if (rtmem_under_pressure_fast ()
+	      if (rtmem_shard_gives_empty_extent (shard, meta)
 		  || (cur_heap != NULL && cur_heap->last_qctx == qctx && cur_heap->last_shard != shard))
 		{
-		  rtmem_return_extent (meta, &shard->extents_head, &shard->segments_head, &shard->freeable_bytes,
-				       &shard->mapped_bytes, qctx->account, RTMEM_RETAIN_CAP, true, NULL);
+		  rtmem_shard_return_empty_extent (shard, meta);
 		}
 	      else
 		{
