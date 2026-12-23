@@ -502,7 +502,9 @@ static int check_ha_repl_constraints_in_subclass_list (const char *superclass_na
 static int check_ha_repl_constraints_in_subclass_tree (const char *superclass_name, DB_OBJECT * subclass_obj,
 						       DB_OBJLIST * classes_to_drop);
 
-int ib_thread_count = 0;
+/* n of the running CREATE INDEX or ALTER INDEX ... REBUILD, 0 if none: WITH ONLINE PARALLEL n and PARALLEL n */
+static CUB_THREAD_LOCAL int ib_Online_thread_count = 0;
+static CUB_THREAD_LOCAL int ib_Offline_thread_count = 0;
 
 /*
  * Function Group :
@@ -4076,13 +4078,20 @@ do_create_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   index_name = statement->info.index.index_name ? statement->info.index.index_name->info.name.original : NULL;
 
+  /* every index load sends its count (ib_get_thread_count ()): clear it once this statement has built its indexes */
   if (statement->info.index.index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
     {
-      ib_thread_count = statement->info.index.ib_threads;
+      ib_Online_thread_count = statement->info.index.ib_threads;
+    }
+  else
+    {
+      ib_Offline_thread_count = statement->info.index.ib_threads;
     }
 
   error = create_or_drop_index_helper (parser, index_name, statement->info.index.reverse, statement->info.index.unique,
 				       &statement->info.index, obj, DO_INDEX_CREATE);
+  ib_Online_thread_count = 0;
+  ib_Offline_thread_count = 0;
   if (error != NO_ERROR)
     {
       return error;
@@ -4531,9 +4540,12 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
       goto error_exit;
     }
 
+  /* cleared once this statement has built its index, as in do_create_index () */
+  ib_Offline_thread_count = statement->info.index.ib_threads;
   error =
     sm_add_constraint (obj, original_ctype, index_name, (const char **) attnames, asc_desc, attrs_prefix_length, false,
 		       p_pred_index_info, func_index_info, comment_str, saved_index_status, &saved_created_time);
+  ib_Offline_thread_count = 0;
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -18962,8 +18974,13 @@ error_exit:
   goto end;
 }
 
+/*
+ * ib_get_thread_count () - the threads or workers the running statement asks for in an index load of this kind
+ *   return: PARALLEL n, 0 when the statement gave none or gave it for the other kind
+ *   is_online(in): true for an online index load
+ */
 int
-ib_get_thread_count ()
+ib_get_thread_count (bool is_online)
 {
-  return ib_thread_count;
+  return is_online ? ib_Online_thread_count : ib_Offline_thread_count;
 }
