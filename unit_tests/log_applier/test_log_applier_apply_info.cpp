@@ -31,10 +31,12 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <thread>
 
 #include "../../src/transaction/log_applier.c"
+#include "log_applier_stat_internal.hpp"
 
 namespace
 {
@@ -53,6 +55,8 @@ namespace
     INT64 stored_pageid = NULL_PAGEID;	/* committed_lsa_pageid of the last commit that succeeded */
     INT64 stored_fail_counter = 0;	/* fail_counter of the last commit that succeeded */
     INT64 updated_fail_counter = 0;
+    INT64 updated_tasks = -1;	/* applied_task_count of a worker row written in the open transaction, or -1 */
+    INT64 stored_tasks = -1;	/* the same of the last commit that succeeded with one */
   };
 
   fake_server server;
@@ -100,6 +104,7 @@ namespace
       server.error = NO_ERROR;
       server.updated_pageid = server.stored_pageid = NULL_PAGEID;
       server.updated_fail_counter = server.stored_fail_counter = 0;
+      server.updated_tasks = server.stored_tasks = -1;
     }
     prm_set_integer_value (PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS, interval_msecs);
     la_init ("/test", 0);
@@ -150,6 +155,10 @@ db_execute_with_values (const char *, DB_QUERY_RESULT **result, DB_QUERY_ERROR *
       server.fail_updates--;
       return server.error;
     }
+  if (arg_count == 20)
+    {
+      server.updated_tasks = db_get_bigint (&vals[2]);
+    }
   if (arg_count == 22)
     {
       server.updated_pageid = db_get_bigint (&vals[0]);
@@ -179,6 +188,11 @@ db_commit_transaction (void)
   server.commits_done++;
   server.stored_pageid = server.updated_pageid;
   server.stored_fail_counter = server.updated_fail_counter;
+  if (server.updated_tasks != -1)
+    {
+      server.stored_tasks = server.updated_tasks;
+      server.updated_tasks = -1;
+    }
   return NO_ERROR;
 }
 
@@ -188,6 +202,7 @@ db_abort_transaction (void)
   std::lock_guard<std::mutex> lock (server.mutex);
 
   server.aborts++;
+  server.updated_tasks = -1;
   server.changed.notify_all ();
   return NO_ERROR;
 }
@@ -205,7 +220,13 @@ tran_reset_wait_times (int wait_in_msecs)
 }
 
 int
-la_stat_store (const LA_STAT_APPLIER *, LA_STAT_EXECUTE_FUNC)
+db_savepoint_transaction_internal (const char *)
+{
+  return NO_ERROR;
+}
+
+int
+db_abort_to_savepoint_internal (const char *)
 {
   return NO_ERROR;
 }
@@ -279,20 +300,27 @@ CATCH_TEST_CASE ("the thread stops on a commit that finds the server down", "[lo
 
 CATCH_TEST_CASE ("without the thread only the main loop's store does database work", "[log_applier_apply_info]")
 {
-  struct timeval last_check = { 0, 0 };
+  struct timeval last_check;
 
   reset (0);
+  gettimeofday (&last_check, NULL);
+  last_check.tv_sec -= 10;
   CATCH_REQUIRE (!la_Apply_info_thread_running);
 
   /* nothing to store yet */
   CATCH_CHECK (la_coordinator_store_requested_apply_info () == NO_ERROR);
   CATCH_CHECK (calls_made () == 0);
 
-  /* a retire, a server state record and the periodic commit only ask for the store */
-  CATCH_CHECK (retire_up_to (100) == NO_ERROR);
+  /* a server state record, the periodic commit and a retire each ask for the store, and only ask */
   CATCH_CHECK (la_log_commit_in_background (true) == NO_ERROR);
-  CATCH_CHECK (retire_up_to (200) == NO_ERROR);
+  CATCH_CHECK (la_Apply_info_store_requested);
+  la_Apply_info_store_requested = false;
+  set_applied_up_to (100);
   CATCH_CHECK (la_check_time_commit (&last_check, 0) == NO_ERROR);
+  CATCH_CHECK (la_Apply_info_store_requested);
+  la_Apply_info_store_requested = false;
+  CATCH_CHECK (retire_up_to (200) == NO_ERROR);
+  CATCH_CHECK (la_Apply_info_store_requested);
   CATCH_CHECK (calls_made () == 0);
 
   /* the next pass of the main loop stores the last of them, and only once */
@@ -366,4 +394,47 @@ CATCH_TEST_CASE ("a store the coordinator needs returns its commit error", "[log
 
   CATCH_CHECK (la_coordinator_commit_apply_info (false) == NO_ERROR);
   CATCH_CHECK (la_Info.stored_required_lsa.pageid == 50);
+}
+
+CATCH_TEST_CASE ("the statistics lost with a failed commit are stored again", "[log_applier_apply_info]")
+{
+  reset (0);
+  la_Info.worker_count = 1;
+  la_Apply_stat.enabled = true;
+  la_Apply_stat.workers[0].applied_task_count = 5;
+
+  /* a final store writes the statistics whatever their interval */
+  fail_next (0, 1, ER_LK_UNILATERALLY_ABORTED);
+  CATCH_CHECK (la_coordinator_commit_apply_info (true) == ER_LK_UNILATERALLY_ABORTED);
+  CATCH_CHECK (server.stored_tasks == -1);
+
+  /* the worker does nothing more, and the statistics interval has not passed */
+  CATCH_CHECK (la_coordinator_commit_apply_info (false) == NO_ERROR);
+  CATCH_CHECK (server.stored_tasks == 5);
+}
+
+/* la_delay_replica keeps the parameters of its first call, so only this case may call it */
+CATCH_TEST_CASE ("without the thread a store is tried again while a time bound holds the replica",
+		 "[log_applier_apply_info]")
+{
+  reset (0);
+  CATCH_REQUIRE (la_coordinator_initialize_resources () == NO_ERROR);
+  prm_set_integer_value (PRM_ID_HA_MODE, HA_MODE_REPLICA);
+  prm_set_string_value (PRM_ID_HA_REPLICA_TIME_BOUND, strdup ("2000-01-01 00:00:00"));
+
+  set_applied_up_to (100);
+  fail_next (1, 0, ER_LK_OBJECT_TIMEOUT_SIMPLE_MSG);
+  /* the hold ends only when the applier is told to stop: once the row is stored, or when it never is */
+  std::thread stop ([]
+  {
+    (void) wait_until ([] { return server.commits_done > 0; });
+    la_applier_need_shutdown = true;
+  });
+  CATCH_CHECK (la_delay_replica (time (NULL)) == ER_INTERRUPTED);
+  stop.join ();
+  CATCH_CHECK (server.aborts == 1);
+  CATCH_CHECK (server.stored_pageid == 100);
+
+  la_applier_need_shutdown = false;
+  prm_set_integer_value (PRM_ID_HA_MODE, HA_MODE_OFF);
 }

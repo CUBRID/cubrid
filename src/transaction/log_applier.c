@@ -1173,7 +1173,7 @@ la_coordinator_add_result_stats (const LA_RESULT * result)
  *
  * Note:
  *   Called where the coordinator waits for more to do: at the top of the main loop, which every wait for the log comes
- *   back to, and while a replica delay holds a transaction. The last progress is therefore stored also after the
+ *   back to, and while a replica delay or time bound holds a transaction. The last progress is therefore stored also after the
  *   master has gone idle. Tries at most once per ha_applylogdb_max_commit_interval_in_msecs, counted from the last try:
  *   storing on every retire makes each retire a commit on this server, and in a mutual HA pair the two appliers would
  *   feed each other empty transactions without end. A store that fails keeps the request for the next interval.
@@ -1835,7 +1835,7 @@ la_stop_apply_workers (void)
  * Note:
  *   Runs on the coordinator, for the stores it must see done before it goes on (see la_Apply_info_values) and for the
  *   ones requested while the thread does not run. A row that was not stored is stored again at the next interval: by
- *   the thread, as the publish here is newer than what it stored, or by the main loop.
+ *   the thread, as the publish here is newer than what it stored, or by la_coordinator_store_requested_apply_info.
  */
 static int
 la_coordinator_commit_apply_info (bool final_store)
@@ -1985,6 +1985,13 @@ la_apply_info_store (bool final_store, bool * stored)
 			     (unsigned long long) (la_monotonic_now_ns () - committed_ns) / 1000);
 
 	      return NO_ERROR;
+	    }
+
+	  if (do_stat_store)
+	    {
+	      /* the statistics are lost with the commit: the next store writes them again, whatever their interval */
+	      la_stat_store_rolled_back (&values.applier);
+	      last_stat_store_ns = 0;
 	    }
 	}
     }
@@ -15083,6 +15090,12 @@ la_delay_replica (time_t eot_time)
 	      /* This COMMIT is outside the bound; a signal must not let it fall through to submission. */
 	      while (!la_applier_need_shutdown)
 		{
+		  /* the store above may have failed, and the main loop does not run while this waits */
+		  error = la_coordinator_store_requested_apply_info ();
+		  if (error != NO_ERROR)
+		    {
+		      return error;
+		    }
 		  LA_SLEEP (0, 100 * 1000);
 		}
 	      return ER_INTERRUPTED;

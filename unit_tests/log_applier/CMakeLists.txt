@@ -149,6 +149,8 @@ add_executable(test_log_applier_apply_info
   ${APPLIER_DIR}/log_applier_task_queue.cpp
   ${APPLIER_DIR}/log_applier_result_queue.cpp
   ${APPLIER_DIR}/log_applier_wset_label.cpp
+  ${APPLIER_DIR}/log_applier_stat.cpp
+  ${APPLIER_DIR}/log_applier_stat_store.cpp
   )
 target_compile_definitions(test_log_applier_apply_info PRIVATE
   CS_MODE
