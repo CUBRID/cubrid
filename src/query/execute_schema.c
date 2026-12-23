@@ -90,6 +90,7 @@
 #define UNIQUE_SAVEPOINT_GRANT_USER "gRANTuSER"
 #define UNIQUE_SAVEPOINT_REVOKE_USER "rEVOKEuSER"
 #define UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM "uPDATEhISTOGRAM"
+#define UNIQUE_SAVEPOINT_CHANGE_INHERITANCE "cHANGEiNHERITANCE"
 
 #define QUERY_MAX_SIZE	1024 * 1024
 #define MAX_FILTER_PREDICATE_STRING_LENGTH (1073741823)
@@ -384,6 +385,24 @@ static const char *get_hard_default_for_type (PT_TYPE_ENUM type);
 
 static int do_run_upgrade_instances_domain (PARSER_CONTEXT * parser, OID * p_class_oid, int att_id, bool check_only);
 static int do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_id);
+static bool do_adds_instance_attribute (PT_NODE * attr_def_list);
+static int do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, DB_OBJLIST ** checked);
+static int do_check_force_inline_rows_fit (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * smclass);
+
+/* the smallest record size (sm_min_record_size) of a class, saved before a DDL that can widen it without rewriting its
+ * rows */
+typedef struct do_min_record_size DO_MIN_RECORD_SIZE;
+struct do_min_record_size
+{
+  DO_MIN_RECORD_SIZE *next;
+  MOP class_mop;
+  INT64 size;
+};
+
+static bool do_alter_may_widen_instance_attributes (const PT_NODE * alter);
+static int do_save_min_record_sizes (MOP class_mop, DO_MIN_RECORD_SIZE ** sizes);
+static int do_check_force_inline_rows_of_widened_classes (PARSER_CONTEXT * parser, DO_MIN_RECORD_SIZE * sizes);
+static void do_free_min_record_sizes (DO_MIN_RECORD_SIZE * sizes);
 
 static int do_drop_att_constraints (MOP class_mop, SM_CONSTRAINT_INFO * constr_info_list);
 
@@ -483,7 +502,9 @@ static int check_ha_repl_constraints_in_subclass_list (const char *superclass_na
 static int check_ha_repl_constraints_in_subclass_tree (const char *superclass_name, DB_OBJECT * subclass_obj,
 						       DB_OBJLIST * classes_to_drop);
 
-int ib_thread_count = 0;
+/* n of the running CREATE INDEX or ALTER INDEX ... REBUILD, 0 if none: WITH ONLINE PARALLEL n and PARALLEL n */
+static CUB_THREAD_LOCAL int ib_Online_thread_count = 0;
+static CUB_THREAD_LOCAL int ib_Offline_thread_count = 0;
 
 /*
  * Function Group :
@@ -543,6 +564,8 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
   PT_NODE *super_node = NULL;
   MOP super_class;
   DB_DEFAULT_EXPR default_expr;
+  DO_MIN_RECORD_SIZE *min_sizes = NULL;
+  const char *widen_savepoint = UNIQUE_SAVEPOINT_CHANGE_INHERITANCE;
 
   entity_name = alter->info.alter.entity_name->info.name.original;
   if (entity_name == NULL)
@@ -691,6 +714,28 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 		dbt_abort_class (ctemplate);
 		tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
 		return error;
+	      }
+
+	    /* ADD COLUMN does not rewrite rows; the new column takes its space in a row the next time the row is
+	     * written. A row with a STORAGE FORCE_INLINE value cannot shrink by moving that value to OOS, so reject the
+	     * ALTER if such a row would no longer fit in a page; otherwise every later UPDATE of that row, and loading
+	     * its unloaded data, would fail. The other DDLs that widen a class without rewriting its rows (ADD or DROP
+	     * SUPERCLASS, INHERIT, DROP or RENAME of an inherited column, DROP of a superclass) run the same check
+	     * through do_check_force_inline_rows_of_widened_classes (). */
+	    if (do_adds_instance_attribute (alter->info.alter.alter_clause.attr_mthd.attr_def_list))
+	      {
+		DB_OBJLIST *checked = NULL;
+
+		error = do_check_force_inline_rows_fit_in_hierarchy (parser, vclass, &checked);
+		ml_free (checked);
+		if (error != NO_ERROR)
+		  {
+		    if (error != ER_LK_UNILATERALLY_ABORTED)
+		      {
+			tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
+		      }
+		    return error;
+		  }
 	      }
 
 	    ctemplate = dbt_edit_class (vclass);
@@ -1450,6 +1495,32 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	}
     }
 
+  if (!partition_savepoint && do_alter_may_widen_instance_attributes (alter))
+    {
+      /* the class, or a class under it, may resolve an inherited attribute to a wider one; save the smallest record
+       * size of each before the change, so only the classes that grow are scanned after it. ADD with an INHERIT
+       * resolution installed its new columns already, under its own savepoint; roll back to that one, so a rejected
+       * ALTER leaves no new column either. */
+      if (alter_code == PT_ADD_ATTR_MTHD)
+	{
+	  widen_savepoint = UNIQUE_SAVEPOINT_ADD_ATTR_MTHD;
+	}
+      else
+	{
+	  error = tran_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_INHERITANCE);
+	}
+      if (error == NO_ERROR)
+	{
+	  error = do_save_min_record_sizes (vclass, &min_sizes);
+	}
+      if (error != NO_ERROR)
+	{
+	  do_free_min_record_sizes (min_sizes);
+	  dbt_abort_class (ctemplate);
+	  return error;
+	}
+    }
+
   if (drop_lob_attr)
     {
       /* The dropped columns also leave the subclasses and the partitions, each of which has its own LOB directories.
@@ -1458,6 +1529,7 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
       if (error != NO_ERROR)
 	{
 	  dbt_abort_class (ctemplate);
+	  do_free_min_record_sizes (min_sizes);
 	  if (partition_savepoint)
 	    {
 	      goto alter_partition_fail;
@@ -1475,11 +1547,28 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
       error = er_errid ();
       free_and_init (lob_dirs);
       dbt_abort_class (ctemplate);
+      do_free_min_record_sizes (min_sizes);
       if (partition_savepoint)
 	{
 	  goto alter_partition_fail;
 	}
       return error;
+    }
+
+  if (min_sizes != NULL)
+    {
+      /* as for ADD COLUMN, the rows of a widened class are not rewritten */
+      error = do_check_force_inline_rows_of_widened_classes (parser, min_sizes);
+      do_free_min_record_sizes (min_sizes);
+      if (error != NO_ERROR)
+	{
+	  free_and_init (lob_dirs);
+	  if (error != ER_LK_UNILATERALLY_ABORTED)
+	    {
+	      tran_abort_upto_system_savepoint (widen_savepoint);
+	    }
+	  return error;
+	}
     }
 
   if (lob_dir_count > 0)
@@ -3199,6 +3288,8 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *entity_spec_list, *entity_spec;
   PT_NODE *entity;
   PT_NODE *entity_list;
+  DB_OBJECT *class_mop;
+  DO_MIN_RECORD_SIZE *min_sizes = NULL;
   DB_OBJLIST *subclasses_affected_by_drop = NULL;
   DB_OBJLIST *classes_to_drop = NULL;
   DB_OBJECT *class_obj = NULL;
@@ -3250,7 +3341,29 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
+  /* a subclass that resolved a name conflict in favor of a dropped class may now inherit a wider attribute, without
+   * its rows being rewritten. Save the smallest record size of every class under the dropped ones before any of
+   * them is dropped, and check them after all are dropped, so a class dropped by the same statement is not checked. */
   entity_spec_list = statement->info.drop.spec_list;
+  for (entity_spec = entity_spec_list; entity_spec != NULL; entity_spec = entity_spec->next)
+    {
+      entity_list = entity_spec->info.spec.flat_entity_list;
+      for (entity = entity_list; entity != NULL; entity = entity->next)
+	{
+	  class_mop = db_find_class (entity->info.name.original);
+	  if (class_mop == NULL)
+	    {
+	      /* drop_class_name () reports it */
+	      continue;
+	    }
+	  error = do_save_min_record_sizes (class_mop, &min_sizes);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+	}
+    }
+
   for (entity_spec = entity_spec_list; entity_spec != NULL; entity_spec = entity_spec->next)
     {
       entity_list = entity_spec->info.spec.flat_entity_list;
@@ -3280,10 +3393,18 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
+  error = do_check_force_inline_rows_of_widened_classes (parser, min_sizes);
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  do_free_min_record_sizes (min_sizes);
   ml_free (classes_to_drop);
   return error;
 
 error_exit:
+  do_free_min_record_sizes (min_sizes);
   if (subclasses_affected_by_drop != NULL)
     {
       ml_free (subclasses_affected_by_drop);
@@ -3957,13 +4078,20 @@ do_create_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   index_name = statement->info.index.index_name ? statement->info.index.index_name->info.name.original : NULL;
 
+  /* every index load sends its count (ib_get_thread_count ()): clear it once this statement has built its indexes */
   if (statement->info.index.index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
     {
-      ib_thread_count = statement->info.index.ib_threads;
+      ib_Online_thread_count = statement->info.index.ib_threads;
+    }
+  else
+    {
+      ib_Offline_thread_count = statement->info.index.ib_threads;
     }
 
   error = create_or_drop_index_helper (parser, index_name, statement->info.index.reverse, statement->info.index.unique,
 				       &statement->info.index, obj, DO_INDEX_CREATE);
+  ib_Online_thread_count = 0;
+  ib_Offline_thread_count = 0;
   if (error != NO_ERROR)
     {
       return error;
@@ -4412,9 +4540,12 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
       goto error_exit;
     }
 
+  /* cleared once this statement has built its index, as in do_create_index () */
+  ib_Offline_thread_count = statement->info.index.ib_threads;
   error =
     sm_add_constraint (obj, original_ctype, index_name, (const char **) attnames, asc_desc, attrs_prefix_length, false,
 		       p_pred_index_info, func_index_info, comment_str, saved_index_status, &saved_created_time);
+  ib_Offline_thread_count = 0;
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -16645,6 +16776,259 @@ do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_
 }
 
 /*
+ * do_adds_instance_attribute() - check whether an attribute definition list adds an instance attribute
+ *   return: true if any definition is neither a class nor a shared attribute
+ *   attr_def_list(in): attribute definitions of ALTER ... ADD
+ */
+static bool
+do_adds_instance_attribute (PT_NODE * attr_def_list)
+{
+  PT_NODE *def;
+
+  for (def = attr_def_list; def != NULL; def = def->next)
+    {
+      if (def->node_type == PT_ATTR_DEF && def->info.attr_def.attr_type != PT_META_ATTR
+	  && def->info.attr_def.attr_type != PT_SHARED)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * do_check_force_inline_rows_fit_in_hierarchy() - check that every row of a class, and of every class under it,
+ *						    that has a STORAGE FORCE_INLINE column still fits under the
+ *						    latest schema, without rewriting any row
+ *   return: Error code
+ *   parser(in): Parser context
+ *   class_mop(in): the class
+ *   checked(in/out): classes already visited; a class reached through more than one superclass is checked once.
+ *		      The caller frees it with ml_free ().
+ *
+ *  Note: ADD COLUMN calls this. The other DDLs that widen a class without rewriting its rows scan only the classes
+ *	  that grow (do_check_force_inline_rows_of_widened_classes). See do_check_force_inline_rows_fit for which
+ *	  classes are scanned.
+ */
+static int
+do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, DB_OBJLIST ** checked)
+{
+  SM_CLASS *smclass = NULL;
+  DB_OBJLIST *user;
+  int error = NO_ERROR;
+  int added = 0;
+  int au_save;
+
+  error = ml_add (checked, class_mop, &added);
+  if (error != NO_ERROR || !added)
+    {
+      return error;
+    }
+
+  AU_SAVE_AND_DISABLE (au_save);
+  error = au_fetch_class_by_classmop (class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+  AU_RESTORE (au_save);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  error = do_check_force_inline_rows_fit (parser, class_mop, smclass);
+
+  for (user = smclass->users; user != NULL && error == NO_ERROR; user = user->next)
+    {
+      error = do_check_force_inline_rows_fit_in_hierarchy (parser, user->op, checked);
+    }
+
+  return error;
+}
+
+/*
+ * do_check_force_inline_rows_fit() - check that every row of one class that has a STORAGE FORCE_INLINE column still
+ *				       fits under the latest schema, without rewriting any row
+ *   return: Error code; ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE for a row that no longer fits
+ *   parser(in): Parser context
+ *   class_mop(in): the class
+ *   smclass(in): the class, fetched
+ *
+ *  Note: Only a class with a FORCE_INLINE column is scanned, because such a value can never move to OOS and so
+ *	  a large one is the usual cause of a row that cannot grow. A row of another class can also be left unable
+ *	  to grow: variable-length values of OR_OOS_INLINE_SIZE bytes or less, and OOS stubs, also stay in the row.
+ *	  Such rows are not looked for, to keep such a DDL on a class without FORCE_INLINE from reading every row.
+ *	  The fixed-length part is checked against the limit when the schema changes (check_min_record_size).
+ */
+static int
+do_check_force_inline_rows_fit (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * smclass)
+{
+  SM_ATTRIBUTE *att;
+  HFID *hfid;
+
+  hfid = sm_ch_heap ((MOBJ) smclass);
+  if (smclass->class_type != SM_CLASS_CT || hfid == NULL || HFID_IS_NULL (hfid))
+    {
+      return NO_ERROR;
+    }
+
+  for (att = smclass->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (att->flags & SM_ATTFLAG_OOS_FORCE_INLINE)
+	{
+	  /* the check lays out the whole row with the latest representation; the attribute id is not used */
+	  return do_run_upgrade_instances_domain (parser, ws_oid (class_mop), att->id, true);
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_alter_may_widen_instance_attributes() - check whether an ALTER clause can widen the instance attributes of the
+ *					      class, or of a class under it, without rewriting their rows
+ *   return: true if it can
+ *   alter(in): the ALTER clause
+ *
+ *  Note: ADD SUPERCLASS adds inherited attributes. DROP SUPERCLASS, INHERIT (a resolution, alone or attached to
+ *	  another clause), and DROP or RENAME of an attribute that a class under this one inherits through a
+ *	  resolution can make that class resolve the name to a wider attribute of another superclass. ADD COLUMN runs
+ *	  its own check for its new columns, but an INHERIT attached to it is installed after that check, so ADD with a
+ *	  resolution is checked here too. CHANGE/MODIFY rewrites the rows (do_check_rows_fit_in_hierarchy).
+ */
+static bool
+do_alter_may_widen_instance_attributes (const PT_NODE * alter)
+{
+  switch (alter->info.alter.code)
+    {
+    case PT_ADD_SUPCLASS:
+    case PT_DROP_SUPCLASS:
+    case PT_RENAME_RESOLUTION:
+    case PT_DROP_ATTR_MTHD:
+    case PT_RENAME_ATTR_MTHD:
+      return true;
+
+    case PT_ADD_ATTR_MTHD:
+      /* ADD COLUMN checks its new columns itself, before an attached INHERIT is installed */
+      return alter->info.alter.super.resolution_list != NULL;
+
+    case PT_DROP_RESOLUTION:
+      return false;
+
+    default:
+      return alter->info.alter.super.resolution_list != NULL;
+    }
+}
+
+/*
+ * do_save_min_record_sizes() - save the smallest record size of a class and of every class under it
+ *   return: Error code
+ *   class_mop(in): the class
+ *   sizes(in/out): the saved sizes; a class already in it is not added again. The caller frees it with
+ *		    do_free_min_record_sizes (), also on an error.
+ *
+ *  Note: The sizes are taken from the installed classes, so call this before the DDL installs the new ones and pass
+ *	  the result to do_check_force_inline_rows_of_widened_classes () after it.
+ */
+static int
+do_save_min_record_sizes (MOP class_mop, DO_MIN_RECORD_SIZE ** sizes)
+{
+  SM_CLASS *smclass = NULL;
+  DO_MIN_RECORD_SIZE *entry;
+  DB_OBJLIST *user;
+  int error = NO_ERROR;
+  int au_save;
+
+  for (entry = *sizes; entry != NULL; entry = entry->next)
+    {
+      if (entry->class_mop == class_mop)
+	{
+	  return NO_ERROR;
+	}
+    }
+
+  AU_SAVE_AND_DISABLE (au_save);
+  error = au_fetch_class_by_classmop (class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+  AU_RESTORE (au_save);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  entry = (DO_MIN_RECORD_SIZE *) malloc (sizeof (DO_MIN_RECORD_SIZE));
+  if (entry == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DO_MIN_RECORD_SIZE));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  entry->class_mop = class_mop;
+  entry->size = sm_min_record_size (smclass->attributes);
+  entry->next = *sizes;
+  *sizes = entry;
+
+  for (user = smclass->users; user != NULL && error == NO_ERROR; user = user->next)
+    {
+      error = do_save_min_record_sizes (user->op, sizes);
+    }
+
+  return error;
+}
+
+/*
+ * do_check_force_inline_rows_of_widened_classes() - do_check_force_inline_rows_fit for every class whose smallest
+ *						      record size grew since do_save_min_record_sizes ()
+ *   return: Error code; ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE for a row that no longer fits
+ *   parser(in): Parser context
+ *   sizes(in): the sizes saved before the DDL
+ *
+ *  Note: A DDL that only re-resolves or adds inherited attributes does not rewrite the rows of the classes it
+ *	  widens, as ADD COLUMN does not. A class whose smallest record does not grow is not scanned, nor is a class
+ *	  the DDL dropped.
+ */
+static int
+do_check_force_inline_rows_of_widened_classes (PARSER_CONTEXT * parser, DO_MIN_RECORD_SIZE * sizes)
+{
+  SM_CLASS *smclass;
+  DO_MIN_RECORD_SIZE *entry;
+  int error = NO_ERROR;
+  int au_save;
+
+  for (entry = sizes; entry != NULL && error == NO_ERROR; entry = entry->next)
+    {
+      if (WS_IS_DELETED (entry->class_mop))
+	{
+	  continue;
+	}
+
+      smclass = NULL;
+      AU_SAVE_AND_DISABLE (au_save);
+      error = au_fetch_class_by_classmop (entry->class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+      AU_RESTORE (au_save);
+      if (error == NO_ERROR && sm_min_record_size (smclass->attributes) > entry->size)
+	{
+	  error = do_check_force_inline_rows_fit (parser, entry->class_mop, smclass);
+	}
+    }
+
+  return error;
+}
+
+/*
+ * do_free_min_record_sizes() - free the sizes saved by do_save_min_record_sizes ()
+ *   return: none
+ *   sizes(in): the sizes, may be NULL
+ */
+static void
+do_free_min_record_sizes (DO_MIN_RECORD_SIZE * sizes)
+{
+  DO_MIN_RECORD_SIZE *next;
+
+  for (; sizes != NULL; sizes = next)
+    {
+      next = sizes->next;
+      free (sizes);
+    }
+}
+
+/*
  * do_run_upgrade_instances_domain() - proxy function for server function
  *				       'xlocator_upgrade_instances_domain'
  *
@@ -18590,8 +18974,13 @@ error_exit:
   goto end;
 }
 
+/*
+ * ib_get_thread_count () - the threads or workers the running statement asks for in an index load of this kind
+ *   return: PARALLEL n, 0 when the statement gave none or gave it for the other kind
+ *   is_online(in): true for an online index load
+ */
 int
-ib_get_thread_count ()
+ib_get_thread_count (bool is_online)
 {
-  return ib_thread_count;
+  return is_online ? ib_Online_thread_count : ib_Offline_thread_count;
 }

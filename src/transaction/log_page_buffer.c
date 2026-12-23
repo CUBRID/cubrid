@@ -350,6 +350,7 @@ static void logpb_archive_active_log (THREAD_ENTRY * thread_p);
 static int logpb_remove_archive_logs_internal (THREAD_ENTRY * thread_p, int first, int last, const char *info_reason);
 static void logpb_append_archives_removed_to_log_info (int first, int last, const char *info_reason);
 static int logpb_verify_length (const char *db_fullname, const char *log_path, const char *log_prefix);
+static bool logpb_write_volume_info_entry (FILE * volinfo_fp, VOLID volid, const char *vol_fullname);
 static int logpb_backup_for_volume (THREAD_ENTRY * thread_p, VOLID volid, LOG_LSA * chkpt_lsa,
 				    FILEIO_BACKUP_SESSION * session, bool only_updated);
 static int logpb_update_backup_volume_info (const char *bkupinfo_file_name);
@@ -1452,7 +1453,8 @@ logpb_initialize_header (THREAD_ENTRY * thread_p, LOG_HEADER * loghdr, const cha
     {
       loghdr->prefix_name[0] = '\0';
     }
-  loghdr->vacuum_last_blockid = 0;
+  /* vacuum has processed no block of a new log, not even block 0 */
+  loghdr->vacuum_last_blockid = VACUUM_NULL_LOG_BLOCKID;
   loghdr->is_restore_incomplete = 0;
 
   for (i = 0; i < FILEIO_BACKUP_UNDEFINED_LEVEL; i++)
@@ -4743,7 +4745,10 @@ logpb_create_log_info (const char *logname_info, const char *db_fullname)
 	  return;
 	}
 
+      /* No reader uses this entry. A failure to add it is logged but not kept, since the caller goes on */
+      er_stack_push ();
       (void) logpb_add_volume (db_fullname, LOG_DBLOG_INFO_VOLID, logname_info, DISK_UNKNOWN_PURPOSE);
+      er_stack_pop ();
     }
 }
 
@@ -4875,6 +4880,31 @@ logpb_find_volume_info_exist (void)
 }
 
 /*
+ * logpb_write_volume_info_entry - Write an entry to the volume information and close the file
+ *
+ * return: true if the entry is written; otherwise false, and errno is the one of the first failure
+ *
+ *   volinfo_fp(in): Volume information file; it is closed in any case
+ *   volid(in): Volume identifier of the entry
+ *   vol_fullname(in): Volume name of the entry
+ */
+static bool
+logpb_write_volume_info_entry (FILE * volinfo_fp, VOLID volid, const char *vol_fullname)
+{
+  int write_errno;
+
+  if (fprintf (volinfo_fp, "%4d %s\n", volid, vol_fullname) < 0 || fflush (volinfo_fp) != 0)
+    {
+      write_errno = errno;
+      (void) fclose (volinfo_fp);
+      errno = write_errno;
+      return false;
+    }
+
+  return fclose (volinfo_fp) == 0;
+}
+
+/*
  * logpb_create_volume_info - Create the volume information and add first volume
  *
  * return: NO_ERROR or error code
@@ -4904,8 +4934,8 @@ logpb_create_volume_info (const char *db_fullname)
   if (volinfo_fp == NULL)
     {
       /* Unable to create the database volume information */
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname, db_fullname,
-			   er_get_msglog_filename ());
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname,
+			   (db_fullname != NULL) ? db_fullname : log_Db_fullname, er_get_msglog_filename ());
       return ER_BO_CANNOT_CREATE_VOL;
     }
   /*
@@ -4913,10 +4943,14 @@ logpb_create_volume_info (const char *db_fullname)
    * the active log and the first volume of the database
    * in the volume information file
    */
-  fprintf (volinfo_fp, "%4d %s\n", LOG_DBVOLINFO_VOLID, volinfo_fullname);
-
-  fflush (volinfo_fp);
-  fclose (volinfo_fp);
+  if (!logpb_write_volume_info_entry (volinfo_fp, LOG_DBVOLINFO_VOLID, volinfo_fullname))
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname,
+			   (db_fullname != NULL) ? db_fullname : log_Db_fullname, er_get_msglog_filename ());
+      /* The file is truncated and its entry is not written: do not leave it */
+      (void) remove (volinfo_fullname);
+      return ER_BO_CANNOT_CREATE_VOL;
+    }
 
   return NO_ERROR;
 }
@@ -4926,10 +4960,16 @@ logpb_create_volume_info (const char *db_fullname)
  *
  * return: NO_ERROR if all OK, ER_ status otherwise
  *
+ *   keep_unopened(in): true to keep the file when it cannot be opened for writing. The undo of a volume add passes
+ *                      true: the file holds the list it had before the add, with at most one more entry for the
+ *                      volume being removed. The next restart detects that entry and recreates the file. A caller
+ *                      at restart passes false: it recreates the file because the list in it is wrong, so the file
+ *                      is removed.
+ *
  * NOTE: Recreate the database volume information from the internal information that is stored in each volume.
  */
 int
-logpb_recreate_volume_info (THREAD_ENTRY * thread_p)
+logpb_recreate_volume_info (THREAD_ENTRY * thread_p, bool keep_unopened)
 {
   VOLID volid = LOG_DBFIRST_VOLID;	/* Current volume identifier */
   VOLID next_volid = LOG_DBFIRST_VOLID;	/* Next volume identifier */
@@ -4939,6 +4979,11 @@ logpb_recreate_volume_info (THREAD_ENTRY * thread_p)
   error_code = logpb_create_volume_info (NULL);
   if (error_code != NO_ERROR)
     {
+      if (keep_unopened)
+	{
+	  /* The file is as it was, since it could not be opened, or it is already removed */
+	  return error_code;
+	}
       goto error;
     }
   if (logpb_add_volume (NULL, LOG_DBLOG_INFO_VOLID, log_Name_info, DISK_UNKNOWN_PURPOSE) != LOG_DBLOG_INFO_VOLID)
@@ -4984,6 +5029,9 @@ logpb_recreate_volume_info (THREAD_ENTRY * thread_p)
 
   /* ****** */
 error:
+  /* The list is partial, or wrong for a caller at restart. Remove the file, so that it is created again on restart:
+   * boot_find_rest_permanent_volumes () cannot tell a partial list from a complete one when the database has one volume,
+   * and it trusts a wrong list whose volumes it can mount. */
   (void) remove (log_Name_volinfo);
   return error_code;
 }
@@ -5020,23 +5068,55 @@ logpb_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volf
 	  volinfo_fullname = log_Name_volinfo;
 	}
 
+      /* Write information about this volume in the volume information file */
       volinfo_fp = fopen (volinfo_fullname, "a");
-      if (volinfo_fp != NULL)
+      if (volinfo_fp != NULL && logpb_write_volume_info_entry (volinfo_fp, new_volid, new_volfullname))
 	{
-	  /* Write information about this volume in the volume information file */
-	  fprintf (volinfo_fp, "%4d %s\n", new_volid, new_volfullname);
-	  fflush (volinfo_fp);
-	  fclose (volinfo_fp);
-
 	  return new_volid;
 	}
       else
 	{
+	  /* Unable to add the volume to the database volume information */
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname,
+			       (db_fullname != NULL) ? db_fullname : log_Db_fullname, er_get_msglog_filename ());
 	  return NULL_VOLID;
 	}
     }
 
   return new_volid;
+}
+
+/*
+ * logpb_try_add_volume - Add a new volume entry to the volume information, for a caller that goes on after a failure
+ *
+ * return: nothing
+ *
+ *   db_fullname(in): Full name of the database; NULL for the current one
+ *   new_volid(in): New volume identifier
+ *   new_volfullname(in): New volume name
+ *   new_volpurpose(in): Purpose of new volume
+ *   is_volinfo_written(in/out): Whether every entry so far is written. It becomes false at the first failure, and the
+ *                               entries after it are skipped.
+ *
+ * NOTE: The rename of a database and the recreation of its log cannot be undone half way, so a failure here does not stop
+ *       them. Its error is logged but not kept. The caller removes the file at its end if an entry is not written, so
+ *       that restart recreates it from the volume links.
+ */
+void
+logpb_try_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
+		      DISK_VOLPURPOSE new_volpurpose, bool * is_volinfo_written)
+{
+  if (!*is_volinfo_written)
+    {
+      return;
+    }
+
+  er_stack_push ();
+  if (logpb_add_volume (db_fullname, new_volid, new_volfullname, new_volpurpose) != new_volid)
+    {
+      *is_volinfo_written = false;
+    }
+  er_stack_pop ();
 }
 
 /*
@@ -6466,8 +6546,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 
   if ((log_Gl.hdr.nxarv_num - (log_Gl.hdr.last_deleted_arv_num + 1)) > num_remove_arv_num)
     {
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_MAX_ARCHIVES_HAS_BEEN_EXCEEDED, 1, num_remove_arv_num);
-
       /* Remove the log archives at this point */
       first_arv_num_to_delete = log_Gl.hdr.last_deleted_arv_num + 1;
       last_arv_num_to_delete = log_Gl.hdr.nxarv_num - num_remove_arv_num;
@@ -6586,6 +6664,11 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
       last_arv_num_to_delete--;
       if (last_arv_num_to_delete >= first_arv_num_to_delete)
 	{
+	  /* only when archives go: the daemon also runs every remove_log_archive_interval_in_secs seconds, while a
+	   * protection may keep the archives over the limit for long */
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_MAX_ARCHIVES_HAS_BEEN_EXCEEDED, 1,
+		  num_remove_arv_num);
+
 	  log_Gl.hdr.last_deleted_arv_num = last_arv_num_to_delete;
 
 #if defined (SA_MODE)
@@ -7490,11 +7573,13 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
   int flushed_page_cnt = 0, vdes;
   bool detailed_logging = prm_get_bool_value (PRM_ID_LOG_CHKPT_DETAILED);
   bool bestspace_busy = false;
+  bool log_cs_entered;		/* whether this function holds its own LOG_CS entry; the caller may hold one too */
   // *INDENT-OFF*
   log_system_tdes::map_func mapper;
   // *INDENT-ON*
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
 #if defined(SERVER_MODE)
   if (BO_IS_SERVER_RESTARTED () && log_Gl.run_nxchkpt_atpageid == NULL_PAGEID)
@@ -7557,6 +7642,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_EXIT (thread_p);
+  log_cs_entered = false;
 
   detailed_er_log ("logpb_checkpoint: call logtb_reflect_global_unique_stats_to_btree()\n");
   if (logtb_reflect_global_unique_stats_to_btree (thread_p) != NO_ERROR)
@@ -7591,6 +7677,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
     }
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
   if (LSA_ISNULL (&tmp_chkpt.redo_lsa))
     {
@@ -7822,6 +7909,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_EXIT (thread_p);
+  log_cs_entered = false;
 
   /*
    * Record the checkpoint address on every volume header
@@ -7859,6 +7947,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   LOG_CS_ENTER (thread_p);
+  log_cs_entered = true;
 
   /*
    * If the log archives are not needed for any normal undos and redos,
@@ -7950,6 +8039,13 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 	    }
 
 	  logpb_flush_header (thread_p);	/* Yes, one more time, to get rid of archives */
+
+#if defined(SERVER_MODE)
+	  /* the archive removal daemon runs when a new archive is made, and also every
+	   * remove_log_archive_interval_in_secs seconds when that is not 0. wake it for the archives released here:
+	   * after the writes stop, no new archive may come to wake it. */
+	  log_wakeup_remove_log_archive_daemon ();
+#endif /* SERVER_MODE */
 	}
     }
 
@@ -7977,7 +8073,9 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   /* ******** */
 error_cannot_chkpt:
-  if (!LOG_CS_OWN_WRITE_MODE (thread_p))
+  /* do not check LOG_CS_OWN_WRITE_MODE (): it is also true when only the caller holds LOG_CS, as log_final () does, and
+   * the exit below would then release the entry of the caller */
+  if (!log_cs_entered)
     {
       LOG_CS_ENTER (thread_p);
     }
@@ -11458,6 +11556,7 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
   struct stat vol_stat;
   char real_pathbuf[PATH_MAX];
   int error_code = NO_ERROR;
+  bool is_volinfo_written = true;
 
   if (toext_path != NULL && realpath ((char *) toext_path, real_pathbuf) != NULL)
     {
@@ -11640,11 +11739,10 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
   fileio_unformat (thread_p, log_Name_volinfo);
   fileio_unformat (thread_p, log_Name_info);
 
-  error_code = logpb_create_volume_info (to_db_fullname);
-  if (error_code != NO_ERROR)
-    {
-      goto error;
-    }
+  /* A failure to write the volume information does not stop the rename: see logpb_try_add_volume () */
+  er_stack_push ();
+  is_volinfo_written = (logpb_create_volume_info (to_db_fullname) == NO_ERROR);
+  er_stack_pop ();
 
   tde_make_keys_file_fullname (from_mk_path, boot_db_full_name (), false);
   tde_make_keys_file_fullname (to_mk_path, to_db_fullname, false);
@@ -11685,20 +11783,11 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
    * information
    */
   fileio_make_backup_volume_info_name (to_volname, to_logpath, to_prefix_logname);
-  if (logpb_add_volume (to_db_fullname, LOG_DBLOG_BKUPINFO_VOLID, to_volname, DISK_UNKNOWN_PURPOSE) !=
-      LOG_DBLOG_BKUPINFO_VOLID)
-    {
-      error_code = ER_FAILED;
-      goto error;
-    }
+  logpb_try_add_volume (to_db_fullname, LOG_DBLOG_BKUPINFO_VOLID, to_volname, DISK_UNKNOWN_PURPOSE,
+			&is_volinfo_written);
 
   fileio_make_log_active_name (to_volname, to_logpath, to_prefix_logname);
-  if (logpb_add_volume (to_db_fullname, LOG_DBLOG_ACTIVE_VOLID, to_volname, DISK_UNKNOWN_PURPOSE) !=
-      LOG_DBLOG_ACTIVE_VOLID)
-    {
-      error_code = ER_FAILED;
-      goto error;
-    }
+  logpb_try_add_volume (to_db_fullname, LOG_DBLOG_ACTIVE_VOLID, to_volname, DISK_UNKNOWN_PURPOSE, &is_volinfo_written);
 
   /*
    * Start the RENAMING all DATA VOLUMES
@@ -11788,11 +11877,7 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
 	}
 
       /* Write information about this volume in the volume information file */
-      if (logpb_add_volume (to_db_fullname, volid, to_volname, DB_PERMANENT_DATA_PURPOSE) != volid)
-	{
-	  error_code = ER_FAILED;
-	  goto error;
-	}
+      logpb_try_add_volume (to_db_fullname, volid, to_volname, DB_PERMANENT_DATA_PURPOSE, &is_volinfo_written);
     }
 
   if (fromfile_paths_fp != NULL)
@@ -11803,6 +11888,13 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
   if (alloc_extpath != NULL)
     {
       free_and_init (alloc_extpath);
+    }
+
+  if (!is_volinfo_written)
+    {
+      /* Remove the partial volume information, so that restart recreates it from the volume links */
+      fileio_make_volume_info_name (to_volname, to_db_fullname);
+      fileio_unformat (thread_p, to_volname);
     }
 
   /* Indicate the new names */

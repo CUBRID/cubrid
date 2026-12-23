@@ -499,7 +499,7 @@ struct oos_repl_lob_chain
    * because one value's chunks span several xlocator_repl_force () calls. */
   int attrid;			/* target attribute of the chain */
   INT64 total_data_length;	/* the chain's own length - tells one chain from the next */
-  int last_chunk_index;		/* chunk_index applied most recently; must count down by one */
+  int last_chunk_index;		/* chunk_index applied most recently; the next one must be lower */
   OID last_chunk_oid;		/* the OID this slave gave that chunk = the link the next one needs */
   LOG_LSA last_chunk_identity_stamp;	/* that chunk's identity stamp; the head's goes into the stub */
 };
@@ -560,6 +560,8 @@ struct log_tdes
 				 * prepared, or when restart restored it in doubt. 0 if it is not prepared. Shown by
 				 * tranlist --global. */
   bool prepare_restored;	/* The prepared state was restored from the log at restart (not prepared in this run) */
+  char heuristic_decision;	/* 'C' or 'A' while cubrid killtran --commit-prepared or --rollback-prepared ends this
+				 * prepared branch (log_2pc_heuristic_end ()), 0 otherwise. Shown by tranlist --global. */
   /* The prepared slot this transaction holds (LOG_2PC_PREPARED_SLOT_KIND) and the global transaction of the XID in
    * gtrinfo. log_2pc_prepare_global_tran () sets them under TR_TABLE_CS and compares those of other transactions:
    * gtrinfo cannot be read there, logtb_clear_tdes () frees it without TR_TABLE_CS. logtb_clear_tdes () clears them. */
@@ -1157,9 +1159,11 @@ extern void logpb_remove_append (LOG_TDES * tdes);
 extern void logpb_create_log_info (const char *logname_info, const char *db_fullname);
 extern bool logpb_find_volume_info_exist (void);
 extern int logpb_create_volume_info (const char *db_fullname);
-extern int logpb_recreate_volume_info (THREAD_ENTRY * thread_p);
+extern int logpb_recreate_volume_info (THREAD_ENTRY * thread_p, bool keep_unopened);
 extern VOLID logpb_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
 			       DISK_VOLPURPOSE new_volpurpose);
+extern void logpb_try_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
+				  DISK_VOLPURPOSE new_volpurpose, bool * is_volinfo_written);
 extern int logpb_scan_volume_info (THREAD_ENTRY * thread_p, const char *db_fullname, VOLID ignore_volid,
 				   VOLID start_volid, int (*fun) (THREAD_ENTRY * thread_p, VOLID xvolid,
 								  const char *vlabel, void *args), void *args);
@@ -1293,6 +1297,7 @@ extern TRAN_ISOLATION logtb_find_current_isolation (THREAD_ENTRY * thread_p);
 extern bool logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool set);
 extern bool logtb_set_suppress_repl_on_transaction (THREAD_ENTRY * thread_p, int tran_index, int set);
 extern bool logtb_is_interrupted (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking);
+extern bool logtb_is_query_deadline_passed (const LOG_TDES * tdes, INT64 * now);
 extern bool logtb_is_interrupted_tran (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking, int tran_index);
 extern bool logtb_is_active (THREAD_ENTRY * thread_p, TRANID trid);
 extern bool logtb_is_current_active (THREAD_ENTRY * thread_p);

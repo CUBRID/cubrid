@@ -1590,7 +1590,27 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 
 1444 Writeset 키 생성에 실패했습니다: %1$s.
 
-1445 마지막 에러
+1445 %1$s에 해당하는 prepared 트랜잭션 브랜치가 없습니다.
+
+1446 XID %2$s에 해당하는 prepared 트랜잭션 브랜치가 %1$d개입니다. 트랜잭션 인덱스(-i)로 브랜치를 지정하십시오.
+
+1447 DBA가 prepared 트랜잭션 브랜치 XID %2$s(트랜잭션 인덱스 %3$d)를 heuristic %1$s 하였습니다.
+
+1448 트랜잭션 브랜치 XID %2$s에 대한 %1$s 결정이 이 데이터베이스에서 내린 heuristic %3$s와 충돌합니다. 전역 트랜잭션의 데이터를 확인한 후 cubrid killtran --forget으로 heuristic 기록을 삭제하십시오.
+
+1449 %1$s에 해당하는 forget 대상이 없습니다.
+
+1450 GTRID %2$d, BQUAL %3$d에 대한 %1$s 결정을 지금 전달하고 있습니다. 다시 시도하십시오.
+
+1451 DBA의 요청으로 %1$s를 삭제하였습니다.
+
+1452 prepared 트랜잭션 브랜치 %1$s(트랜잭션 인덱스 %2$d)를 클라이언트가 사용하고 있습니다. 클라이언트의 연결이 끊어진 후 다시 시도하거나, cubrid killtran -i와 그 트랜잭션 인덱스로 연결을 끊으십시오.
+
+1453 전달되지 않은 결정 %1$d개가 %2$s와 일치하며, 그 가운데 큐에 있는 결정이 없습니다. 서버를 다시 시작해 recovery가 큐에 넣게 한 뒤 다시 forget하십시오.
+
+1454 고정 길이 컬럼만으로 모든 레코드가 최소 %2$d 바이트가 되어 최대 레코드 크기(%3$d 바이트)를 넘으므로 클래스 %1$s 를 정의할 수 없습니다. 레코드는 한 페이지에 들어가야 하며, 고정 길이 컬럼은 NULL이어도 전체 크기를 차지하고 out-of-row 저장소(OOS)로 옮길 수 없습니다. 고정 길이 컬럼의 크기나 개수를 줄이십시오.
+
+1455 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -1760,6 +1780,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 140 FILL_FACTOR 인자 값은 %1$d에서 %2$d까지 허용됩니다.
 141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
 142 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
+143 PARALLEL n은 오프라인 인덱스 빌드에만 쓸 수 있습니다. 온라인 인덱스에는 WITH ONLINE PARALLEL n을 사용하십시오.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다

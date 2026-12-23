@@ -90,7 +90,9 @@ extern "C"
   extern PT_NODE *parser_reinit_node (PT_NODE * node);
   extern void parser_free_node_resources (PT_NODE * node);
   extern void parser_free_node (const PARSER_CONTEXT * parser, PT_NODE * node);
+  extern void parser_free_node_or_spec (const PARSER_CONTEXT * parser, PT_NODE * node);
   extern void parser_free_tree (PARSER_CONTEXT * parser, PT_NODE * tree);
+  extern void parser_free_tree_with_specs (PARSER_CONTEXT * parser, PT_NODE * tree);
   extern void parser_free_subtrees (PARSER_CONTEXT * parser, PT_NODE * tree);
   extern void parser_clear_node (PARSER_CONTEXT * parser, PT_NODE * node);
 
@@ -272,7 +274,7 @@ extern "C"
   extern PT_NODE *pt_wrap_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE_ENUM new_type, int p, int s,
 					PT_NODE * desired_dt);
   extern PT_NODE *pt_wrap_collection_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE_ENUM set_type,
-						   PT_NODE * set_data, bool for_collation);
+						   PT_NODE * set_data, bool for_collation, bool from_members);
   extern int pt_wrap_select_list_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * query, PT_TYPE_ENUM new_type, int p,
 					       int s, PT_NODE * data_type, bool force_wrap);
 
@@ -356,6 +358,7 @@ extern "C"
 				     SEMANTIC_CHK_INFO * sc_info);
 
   extern PT_NODE *pt_resolve_names (PARSER_CONTEXT * parser, PT_NODE * statement, SEMANTIC_CHK_INFO * sc_info);
+  extern void pt_mark_translated_default_clock (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern PT_NODE *pt_resolve_cte_specs (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
 
   extern PT_NODE *pt_resolve_using_index (PARSER_CONTEXT * parser, PT_NODE * index, PT_NODE * from, bool * is_ignore);
@@ -599,7 +602,11 @@ extern "C"
   extern bool pt_is_orderby_for_upper_bound (PT_NODE * orderby_for);
   extern bool pt_has_orderby_for_with_predicate (PARSER_CONTEXT * parser, PT_NODE * node);
   extern void pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern char *pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char *buffer,
+					   int buffer_base, int start, int end, bool resolved);
+  extern bool pt_trigger_text_is_update_object (const char *text);
   extern void pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern int pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, const char *label);
   extern void pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind, int pos,
 					 PT_NODE * columns, bool qualify);
   extern bool pt_has_inst_or_orderby_num_in_where (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -667,6 +674,8 @@ extern "C"
 					   PT_NODE * grandparent);
   extern const char *pt_host_var_coerce_target (const PARSER_CONTEXT * parser, int index, DB_TYPE type,
 						const char *target, char *buf, int size);
+  extern void pt_host_var_coerce_error (PARSER_CONTEXT * parser, PT_NODE * node, TP_DOMAIN_STATUS status,
+					DB_TYPE target_type, int index, DB_TYPE value_type, const char *target);
   extern bool pt_cast_bind_copy_value (const DB_VALUE * source, DB_VALUE * dest, const TP_DOMAIN * domain);
   extern int pt_set_derived_host_variable (PARSER_CONTEXT * parser, int index, const DB_VALUE * source);
   extern void pt_set_agnostic_host_variable (const DB_VALUE * val, DB_VALUE * hv);

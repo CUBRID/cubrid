@@ -472,6 +472,8 @@ void _push_msg (int code, int line);
 void pop_msg (void);
 
 char *g_query_string;
+/* end of the IF that starts the condition of the CREATE TRIGGER being parsed */
+static int g_trigger_condition_text_start;
 int g_query_string_pos;
 int g_query_string_len;
 int g_original_buffer_len;
@@ -1139,6 +1141,8 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <c2> sensitivity_label_component
 %type <c2> class_name_with_server_name
 %type <number> opt_index_with_clause
+%type <number> opt_index_parallel
+%type <number> index_parallel_and_with
 %type <number> index_with_item_list
 
 /*}}}*/
@@ -2757,9 +2761,9 @@ create_stmt
 	  only_class_name				/* 10 */
 	  index_column_name_list			/* 11 */
 	  opt_where_clause				/* 12 */
-          opt_index_with_clause                         /* 13 */
+	  index_parallel_and_with			/* 13 */
 	  opt_invisible					/* 14 */
-	  opt_comment_spec				/* 15 */          
+	  opt_comment_spec				/* 15 */
 		{{
 			PT_NODE *node = parser_pop_hint_node ();
 			PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
@@ -2889,7 +2893,8 @@ create_stmt
 			    node->info.index.comment = $15;
 
                             int with_online_ret = $13;  // 0 for normal, 1 for online no parallel,
-                                                        // thread_count + 1 for parallel
+                                                        // thread_count + 1 for parallel,
+                                                        // -n for PARALLEL n of an offline build
                             bool is_online = with_online_ret > 0;
                             bool is_invisible = $14;
 
@@ -2900,6 +2905,7 @@ create_stmt
                                            MSGCAT_SYNTAX_INVALID_CREATE_INDEX);
                               }
                             node->info.index.index_status = SM_NORMAL_INDEX;
+                            node->info.index.ib_threads = is_online ? 0 : -with_online_ret;  /* PARALLEL n; 0 when not given */
                             if (is_invisible)
                               {
                                 /* Invisible index. */
@@ -2975,6 +2981,29 @@ create_stmt
 			    node->info.create_trigger.action_time = $13;
 			    node->info.create_trigger.trigger_action = $14;
 			    node->info.create_trigger.comment = $15;
+			    if ($10 != NULL)
+			      {
+				node->info.create_trigger.condition_text_start = g_trigger_condition_text_start;
+				node->info.create_trigger.condition_text_end = @10.buffer_pos;
+			      }
+			    node->info.create_trigger.action_text_start = @13.buffer_pos;
+			    node->info.create_trigger.action_text_end = @14.buffer_pos;
+			    if (this_parser->original_buffer != NULL)
+			      {
+				node->info.create_trigger.text = this_parser->original_buffer;
+				node->info.create_trigger.text_base = 0;
+			      }
+			    else if (this_parser->file != NULL)
+			      {
+				/* read from a file: the positions are those of the file */
+				int text_base = ($10 != NULL) ? g_trigger_condition_text_start : @13.buffer_pos;
+
+				if (text_base > 0 && @14.buffer_pos > text_base)
+				  {
+				    node->info.create_trigger.text = pt_read_input_file (text_base, @14.buffer_pos);
+				    node->info.create_trigger.text_base = text_base;
+				  }
+			      }
 			  }
 
 			$$ = node;
@@ -3968,12 +3997,14 @@ alter_stmt
 	  only_class_name				/* 9 */	  
 	  opt_comment_spec				/* 10 */
 	  REBUILD					/* 11 */
+	  opt_index_parallel				/* 12 */
 		{{
 		  PT_NODE *node = parser_pop_hint_node ();
 		  
                   if (node)
 		    {
 		      node->info.index.code = PT_REBUILD_INDEX;
+		      node->info.index.ib_threads = $12;	/* PARALLEL n; 0 when not given */
                       node->info.index.reverse = $4;
 		      node->info.index.unique = $5;
 		      node->info.index.index_name = $7;
@@ -5148,15 +5179,20 @@ stats_option
                 }}
         | unsigned_integer BUCKETS
                 {{
-                        int bcnt = $1->info.value.data_value.i;
+                        /* the count travels shifted left by 8 in an int (stats_option_list), which bounds it at
+                         * 0x7FFFFF. A literal past INTEGER is a BIGINT or a NUMERIC whose data_value.i is not its
+                         * value, and a count out of range is the user's mistake: both are errors, not a quietly
+                         * different number of buckets. */
+                        int bcnt = 0;
 
-                        if (bcnt < 1)
+                        if ($1->type_enum != PT_TYPE_INTEGER || $1->info.value.data_value.i < 1
+                            || $1->info.value.data_value.i > 0x7FFFFF)
                           {
-                            bcnt = 1;
+                            PT_ERRORf (this_parser, $1, "The number of BUCKETS must be between 1 and %d.", 0x7FFFFF);
                           }
-                        else if (bcnt > 0x7FFFFF)
+                        else
                           {
-                            bcnt = 0x7FFFFF;
+                            bcnt = $1->info.value.data_value.i;
                           }
                         $$ = (bcnt << 8);
                 }}
@@ -11521,6 +11557,7 @@ opt_if_trigger_condition
 	| IF trigger_condition
 		{{
 			$$ = $2;
+			g_trigger_condition_text_start = @1.buffer_pos;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
 	;
@@ -14908,6 +14945,19 @@ opt_orderby_clause
 						|| (pt_str_compare_print (n_expr_str, c_str) == 0
 						    && (is_col = true)))
 					      {
+						if (is_col && !is_alias && this_parser->flag.is_parsing_static_sql
+						    && stmt->node_type == PT_SELECT
+						    && stmt->info.query.all_distinct != PT_DISTINCT && n->node_type != PT_NAME
+						    && n->node_type != PT_DOT_)
+						  {
+						    /* a PL/CSQL variable in the expression is not known yet, and it must be replaced in the text of
+						     * the static SQL (see pt_collect_static_sql_edits ()): the expression is matched with the select
+						     * list after name resolution (see pt_check_order_by ()), which adds it as a hidden column if it
+						     * does not match. Not with DISTINCT or a set operation, where a hidden column is not allowed, nor
+						     * for a single name or a record field (a.b), which may be a PL/CSQL variable: replaced by the
+						     * position, the text edits fail to be verified and the tree is printed instead */
+						    continue;
+						  }
 						if (found_star)
 						  {
 						    temp = parser_copy_tree (this_parser, col);
@@ -15027,6 +15077,15 @@ limit_factor
                                 node->type_enum = PT_TYPE_NONE;
 
                                 PARSER_SAVE_ERR_CONTEXT (node, @$.buffer_pos)
+
+                                /* the text edits replace it with "?:N" (see pt_collect_static_sql_edits ()) */
+                                if (pt_record_static_sql_host_var (this_parser, node->info.host_var.index,
+                                                                   $1->buffer_pos, node->info.host_var.label)
+                                    != NO_ERROR)
+                                  {
+                                    PT_ERRORm (this_parser, node, MSGCAT_SET_PARSER_SEMANTIC,
+                                               MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+                                  }
                               }
 
                             parser_free_node(this_parser, $1);
@@ -20428,6 +20487,42 @@ index_with_item_list
           }
         ;
 
+/* PARALLEL n of CREATE INDEX and of ALTER INDEX ... REBUILD: the workers of an offline index build, 1 for a serial
+ * build. 0 when the clause is absent: the build then takes index_build_parallelism. The number is required, since
+ * a build is parallel without the clause too. */
+opt_index_parallel
+	: /* empty */
+	   {{
+		$$ = 0;
+	   }}
+	| PARALLEL unsigned_integer
+	   {{
+		/* as in opt_compact_fill_factor: anything but an int literal is out of range by definition */
+		int degree = ($2->type_enum == PT_TYPE_INTEGER) ? (int) $2->info.value.data_value.i : PRM_MAX_PARALLELISM + 1;
+		if (degree < 1 || degree > PRM_MAX_PARALLELISM)
+		  {
+		    pt_cat_error (this_parser, NULL, MSGCAT_SET_PARSER_SYNTAX, MSGCAT_SYNTAX_INVALID_PARALLEL_ARGUMENT, 1,
+				  PRM_MAX_PARALLELISM);
+		    degree = 0;
+		  }
+		$$ = degree;
+	   }}
+	;
+
+/* One symbol for the two clauses of CREATE INDEX: the longest rule of the grammar sets YYMAXRHS, the size of an array
+ * that each call of the recursive functions of the GLR parser takes on the stack. A longer rule makes a deeply nested
+ * expression overflow it. */
+index_parallel_and_with
+	: opt_index_parallel opt_index_with_clause
+	   {{
+		if ($1 > 0 && $2 > 0)
+		  {
+		    pt_cat_error (this_parser, NULL, MSGCAT_SET_PARSER_SYNTAX, MSGCAT_SYNTAX_PARALLEL_WITH_ONLINE);
+		  }
+		$$ = ($2 > 0) ? $2 : -$1;
+	   }}
+	;
+
 opt_compact_fill_factor
 	: /* empty */
 	   {{
@@ -24574,6 +24669,11 @@ parser_main (PARSER_CONTEXT * parser)
       /* record parser_input_host_index into parser->host_var_count for later use;
 	 e.g. parser_set_host_variables(), auto-parameterized query */
       parser->host_var_count = parser_input_host_index;
+      if (parser->static_sql_host_vars != NULL && parser->host_var_count > 0
+          && pt_record_static_sql_host_var (parser, parser->host_var_count - 1, -1, NULL) != NO_ERROR)
+        {
+          PT_ERRORm (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+        }
       if (parser->host_var_count > 0)
 	{
 	  /* allocate place holder for host variables */
@@ -26933,7 +27033,11 @@ pt_read_input_file(int start, int end)
 
     int file_pos = ftell(this_parser->file);
 
-    r = fseek(this_parser->file, start, SEEK_SET);
+    // the buffer positions start where the parser started to read the file, which loaddb does after the lines it skips
+    if (this_parser->file_base < 0) {
+        return NULL;
+    }
+    r = fseek(this_parser->file, this_parser->file_base + start, SEEK_SET);
     if (r != 0) {
         return NULL;
     }
