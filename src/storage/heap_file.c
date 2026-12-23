@@ -18230,6 +18230,14 @@ heap_attrinfo_transform_columns_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATT
 		 + OR_BOUND_BIT_BYTES (attr_info->last_classrepr->n_attributes
 				       - attr_info->last_classrepr->n_variable));
 
+  if (ptr_varvals > buf->endptr)
+    {
+      return S_DOESNT_FIT;
+    }
+  /* The columns leave the padding of the offset table and of the fixed columns, and the bound bits of no column, as
+   * the buffer had them. Clear them, so that a serial write does not log leftover bytes as a change of the row. */
+  memset (buf->buffer + header_size, 0, ptr_varvals - (buf->buffer + header_size));
+
   for (i = 0; i < attr_info->num_values; i++)
     {
       if (attr_info->values[i].last_attrepr->is_fixed != 0)
