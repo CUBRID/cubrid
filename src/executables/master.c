@@ -1451,6 +1451,11 @@ main (int argc, char **argv)
       goto cleanup;
     }
 #else /* WINDOWS */
+  /* a master started directly makes itself a daemon (css_daemon_start), so it outlives its caller too (CBRD-27443) */
+  if (envvar_get ("NO_DAEMON") == NULL)
+    {
+      setenv (PROCESS_BACKGROUND_ENV, "1", 1);
+    }
   /* before er_init, which may start the event handler (CBRD-27443) */
   process_set_console_name ("cub_master_console.log");
 #endif /* WINDOWS */
@@ -1497,6 +1502,9 @@ main (int argc, char **argv)
   er_final (ER_ALL_FINAL);
 
 #if !defined(WINDOWS)
+  /* no other master runs, and er_final ended the event handler of this one (CBRD-27443) */
+  process_rotate_console (process_get_console_name ());
+
   if (envvar_get ("NO_DAEMON") == NULL)
     {
       css_daemon_start ();

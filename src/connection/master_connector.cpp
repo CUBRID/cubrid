@@ -1315,6 +1315,16 @@ namespace cubconn::master
     delete ctx;
   }
 
+  inline void connector::mark_registered () noexcept
+  {
+    if (!m_registered_once)
+      {
+	/* ready: what the server prints from now on goes to its console log, not to the caller (CBRD-27443) */
+	(void) process_redirect_console ();
+	m_registered_once = true;
+      }
+  }
+
   inline bool connector::handle_master_transmission (context *ctx) noexcept
   {
     result status;
@@ -1376,12 +1386,7 @@ namespace cubconn::master
 	  }
 	else
 	  {
-	    if (!m_registered_once)
-	      {
-		/* ready: what the server prints from now on goes to its console log, not to the caller (CBRD-27443) */
-		(void) process_redirect_console ();
-	      }
-	    m_registered_once = true;
+	    this->mark_registered ();
 	    NEXT_STATE (ctx, RecvRequestType);
 	  }
 	break;
@@ -1401,12 +1406,7 @@ namespace cubconn::master
       case state::SendHBToMaster:
 	/* in HA mode, registered once the heartbeat registration has been sent.
 	 * (master may not send any request to a server on a slave node for a long time.) */
-	if (!m_registered_once)
-	  {
-	    /* ready: what the server prints from now on goes to its console log, not to the caller (CBRD-27443) */
-	    (void) process_redirect_console ();
-	  }
-	m_registered_once = true;
+	this->mark_registered ();
 	NEXT_STATE (ctx, RecvRequestType);
 	break;
 

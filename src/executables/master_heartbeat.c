@@ -3465,8 +3465,9 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
   args = strdup (proc->args);
   hb_proc_make_arg (argv, args);
 
-  /* copylogdb and applylogdb keep the console log the cubrid utility gave them (<db>@<host>_<name>_console.log, the
-   * last argument being <db>@<host>); the server keeps the output of the master */
+  /* copylogdb and applylogdb use the console log that the cubrid utility names for them (lw_argv and la_argv in
+   * util_service.c): <db>@<host>_<name>_console.log, the last argument being <db>@<host>. the server keeps the output
+   * of the master */
   if (proc->type == HB_PTYPE_COPYLOGDB || proc->type == HB_PTYPE_APPLYLOGDB)
     {
       int last;

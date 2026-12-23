@@ -467,6 +467,7 @@ terminate_process (int pid)
 static char process_Console_name[PATH_MAX] = "";
 
 static void process_close_from (unsigned int first, unsigned int limit);
+static void process_drop_inherited (const PROCESS_DETACH_INFO * info, bool keep_stdin);
 static void process_prepare_console (const char *path);
 static void process_rotate_console_path (const char *path);
 static void process_dup_console (const char *path);
@@ -565,7 +566,7 @@ process_rotate_console_path (const char *path)
 
 /*
  * process_rotate_console () - keep one older file when a console log is too large
- *   console_name(in): console log relative to the log directory
+ *   console_name(in): console log relative to the log directory; NULL (a foreground process) does nothing
  *
  * Note: call it only where no other live process writes to the log, i.e. when the only process that writes to it
  *       (with its children) starts. A process that still writes to a moved log keeps writing to <name>.old, and the
@@ -576,6 +577,10 @@ process_rotate_console (const char *console_name)
 {
   char path[PATH_MAX];
 
+  if (console_name == NULL)
+    {
+      return;
+    }
   (void) process_console_path (path, sizeof (path), console_name);
   process_rotate_console_path (path);
 }
@@ -619,6 +624,17 @@ process_dup_console (const char *path)
 void
 process_detach_child (const PROCESS_DETACH_INFO * info)
 {
+  process_drop_inherited (info, false);
+}
+
+/*
+ * process_drop_inherited () - the steps of process_detach_child ()
+ *   info(in): from process_detach_prepare ()
+ *   keep_stdin(in): true when the child reads a pipe on its standard input
+ */
+static void
+process_drop_inherited (const PROCESS_DETACH_INFO * info, bool keep_stdin)
+{
   int fd;
 
   /* close the inherited descriptors before opening any, so that a parent at its limit of open files does not
@@ -628,7 +644,7 @@ process_detach_child (const PROCESS_DETACH_INFO * info)
   /* a closed 0, 1 or 2 would be taken by the next open and receive the output meant for it */
   process_null_stdio ();
 
-  fd = open ("/dev/null", O_RDONLY);
+  fd = keep_stdin ? -1 : open ("/dev/null", O_RDONLY);
   if (fd >= 0)
     {
       if (fd != STDIN_FILENO)
@@ -705,8 +721,12 @@ process_close_from (unsigned int first, unsigned int limit)
 		    }
 		  if (numeric && fd >= first && fd != (unsigned int) dir_fd)
 		    {
-		      (void) close ((int) fd);
-		      closed_any = true;
+		      /* a descriptor that stays in the list because close () fails must not keep this loop going (valgrind
+		       * lists its own descriptors and refuses to close them) */
+		      if (close ((int) fd) == 0)
+			{
+			  closed_any = true;
+			}
 		    }
 		  offset += entry->d_reclen;
 		}
@@ -755,7 +775,7 @@ process_null_stdio (void)
 }
 
 /*
- * process_is_background () - whether this process was started in the background by the cubrid utility
+ * process_is_background () - whether this process runs in the background (PROCESS_BACKGROUND_ENV)
  */
 bool
 process_is_background (void)
@@ -770,8 +790,8 @@ process_is_background (void)
  *   console_name(in): console log relative to the log directory
  *
  * Note: call it early in main, before anything starts a long-lived child (e.g. er_init for the event handler):
- *       the log is made ready here, so that the children and this process write to the same file. A log that is too
- *       large is moved first, as this process starts before any other writer of it.
+ *       the log is made ready here, so that the children and this process write to the same file. It is not moved
+ *       here: call process_rotate_console () once this process knows that it is the only writer.
  */
 void
 process_set_console_name (const char *console_name)
@@ -782,7 +802,6 @@ process_set_console_name (const char *console_name)
     {
       snprintf (process_Console_name, sizeof (process_Console_name), "%s", console_name);
       (void) process_console_path (path, sizeof (path), process_Console_name);
-      process_rotate_console_path (path);
       process_prepare_console (path);
     }
 }
@@ -799,7 +818,7 @@ process_get_console_name (void)
 /*
  * process_redirect_console () - move the standard output and error of a ready background process to its console log
  *   return: NO_ERROR (also when this process runs in the foreground and keeps its output), or ER_FAILED when the
- *           log cannot be opened (the output is then dropped, the process goes on)
+ *           log cannot be opened (the output is then not logged, the process goes on)
  *
  * Note: what a process prints before it is ready (startup errors, recovery notes) still reaches whoever started
  *       it; what it prints afterwards goes to the log, so the starter's pipe sees EOF when the starter exits.
@@ -825,11 +844,12 @@ process_redirect_console (void)
     {
       error = ER_FAILED;
       /* the last line that still reaches whoever started this process */
-      fprintf (stderr, "Cannot open %s (%s); the output of this process is dropped.\n", path, strerror (errno));
+      fprintf (stderr, "Cannot open %s (%s); the output of this process is not logged.\n", path, strerror (errno));
       fflush (stderr);
       fd = open ("/dev/null", O_WRONLY);
       if (fd < 0)
 	{
+	  /* out of open files: the output stays where it was */
 	  return error;
 	}
     }
@@ -886,7 +906,7 @@ process_open_write_pipe (const char *command, const char *console_name, int *out
 
   if (pid == 0)
     {
-      /* keep the read end as standard input; process_detach_child would replace it with /dev/null */
+      /* keep the read end as standard input; process_detach_child () would replace it with /dev/null */
       if (ends[0] == STDIN_FILENO)
 	{
 	  if (fcntl (STDIN_FILENO, F_SETFD, 0) < 0)
@@ -908,12 +928,7 @@ process_open_write_pipe (const char *command, const char *console_name, int *out
 	{
 	  (void) close (ends[1]);
 	}
-      process_close_from (STDERR_FILENO + 1, info.fd_limit);
-      process_null_stdio ();
-      if (info.console_path[0] != '\0')
-	{
-	  process_dup_console (info.console_path);
-	}
+      process_drop_inherited (&info, true);
       execl ("/bin/sh", "sh", "-c", command, (char *) NULL);
       _exit (127);
     }

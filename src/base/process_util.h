@@ -38,11 +38,12 @@ EXPORT_IMPORT void terminate_process (const int pid);
  * utilities, broker processes, cub_manager, event handlers). It must not keep the descriptors of whoever started
  * it: an inherited lock file stays locked and an inherited pipe never reaches EOF while the process lives.
  * Every place that starts one calls process_detach_prepare () before fork and process_detach_child () in the
- * child before exec.
+ * child before exec, or a function that does both (create_background_process (), process_open_write_pipe ()).
  */
 
-/* set by the cubrid utility in the master and the servers it starts. a process that has it moves its own
- * standard output and error to its console log once it is ready (process_redirect_console). */
+/* set by the cubrid utility in every background process it starts, and by a cub_master that makes itself a daemon;
+ * their children inherit it. the master and the server that have it move their own standard output and error to a
+ * console log once they are ready (process_redirect_console). */
 #define PROCESS_BACKGROUND_ENV "CUBRID_BACKGROUND_PROCESS"
 
 typedef struct process_detach_info PROCESS_DETACH_INFO;
