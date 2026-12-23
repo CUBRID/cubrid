@@ -8685,7 +8685,8 @@ qo_nl_outer_key_ndv (QO_PLAN * planp, QO_NODE * inner_node, double rows)
  * Note: only the result of a subquery is hashed: a CTE scan gets no hash key, and a subquery that reads the outer
  *	 rows has no result yet when its scan is opened. The workers build their tables however few rows the driving
  *	 scan returns, so this does not follow parallel_driven. A hash join hands its rows to the chain as it probes, so
- *	 its probe input drives the chain.
+ *	 its probe input drives the chain. NO_PARALLEL_HASH_JOIN, which keeps that input serial, is not looked at: the
+ *	 build is then charged to a serial nested loop.
  */
 static bool
 qo_nl_workers_hash_inner (QO_PLAN * join)
