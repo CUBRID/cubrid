@@ -4720,15 +4720,16 @@ pt_alloc_packing_buf (int size)
     }
   else if (packing_heap_num_slot == packing_level - 1)
     {
-      packing_heap_num_slot += PACKING_MMGR_BLOCK_SIZE;
+      size_t new_size = (packing_heap_num_slot + PACKING_MMGR_BLOCK_SIZE) * sizeof (HL_HEAPID);
+      HL_HEAPID *new_packing_heap = (HL_HEAPID *) realloc (packing_heap, new_size);
 
-      packing_heap = (HL_HEAPID *) realloc (packing_heap, packing_heap_num_slot * sizeof (HL_HEAPID));
-      if (packing_heap == NULL)
+      if (new_packing_heap == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  PACKING_MMGR_BLOCK_SIZE * sizeof (HL_HEAPID));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_size);
 	  return NULL;
 	}
+      packing_heap = new_packing_heap;
+      packing_heap_num_slot += PACKING_MMGR_BLOCK_SIZE;
 
       for (i = 0; i < PACKING_MMGR_BLOCK_SIZE; i++)
 	{

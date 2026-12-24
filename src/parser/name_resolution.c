@@ -334,13 +334,20 @@ private:
 	return true;
       }
 
-    while (m_nm_alloc <= (m_nm_used + len))
+    int new_alloc = m_nm_alloc;
+    while (new_alloc <= (m_nm_used + len))
       {
-	m_nm_alloc += 1024;
+	new_alloc += 1024;
       }
 
-    m_nm_buf = (char *) (m_nm_buf ? realloc (m_nm_buf, m_nm_alloc) : malloc (m_nm_alloc));
-    return (m_nm_buf != NULL);
+    char *new_buf = (char *) realloc (m_nm_buf, new_alloc);
+    if (new_buf == NULL)
+      {
+	return false;
+      }
+    m_nm_buf = new_buf;
+    m_nm_alloc = new_alloc;
+    return true;
   }
 
   bool alloc_attr_buffer ()
@@ -358,8 +365,15 @@ private:
       {
 	if (m_attr_alloc <= m_attr_used)
 	  {
-	    m_attr = (S_REMOTE_COL_ATTR *) realloc (m_attr, sizeof (S_REMOTE_COL_ATTR) * (m_attr_used + incr_size));
-	    m_attr_alloc = m_attr_used + incr_size;
+	    int new_alloc = m_attr_used + incr_size;
+	    S_REMOTE_COL_ATTR *new_attr =
+	      (S_REMOTE_COL_ATTR *) realloc (m_attr, new_alloc * sizeof (S_REMOTE_COL_ATTR));
+	    if (new_attr == NULL)
+	      {
+		return false;
+	      }
+	    m_attr = new_attr;
+	    m_attr_alloc = new_alloc;
 	  }
       }
 

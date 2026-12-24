@@ -1459,7 +1459,7 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
   int error, count = 0;
   char hb_info_str[HB_INFO_STR_MAX];
   HB_PROC_ENTRY *proc;
-  pid_t *pids = NULL;
+  pid_t *pids = NULL, *new_pids;
   size_t size;
   bool emergency_kill_enabled = false;
 
@@ -1510,8 +1510,8 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
       if (emergency_kill_enabled == false)
 	{
 	  size = sizeof (pid_t) * (count + 1);
-	  pids = (pid_t *) realloc (pids, size);
-	  if (pids == NULL)
+	  new_pids = (pid_t *) realloc (pids, size);
+	  if (new_pids == NULL)
 	    {
 	      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 
@@ -1523,6 +1523,7 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
 	      proc = hb_Resource->procs;
 	      continue;
 	    }
+	  pids = new_pids;
 	  pids[count++] = proc->pid;
 	}
       else
@@ -6772,7 +6773,7 @@ void
 hb_kill_all_heartbeat_process (char **str)
 {
   int rv, count, i;
-  pid_t *pids;
+  pid_t *pids, *new_pids;
   HB_PROC_ENTRY *proc;
   size_t size;
 
@@ -6790,13 +6791,14 @@ hb_kill_all_heartbeat_process (char **str)
       if (proc->type == HB_PTYPE_APPLYLOGDB || proc->type == HB_PTYPE_COPYLOGDB)
 	{
 	  size = sizeof (pid_t) * (count + 1);
-	  pids = (pid_t *) realloc (pids, size);
-	  if (pids == NULL)
+	  new_pids = (pid_t *) realloc (pids, size);
+	  if (new_pids == NULL)
 	    {
-	      pthread_mutex_unlock (&hb_Resource->lock);
+	      /* deregister the processes collected so far */
 	      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-	      return;
+	      break;
 	    }
+	  pids = new_pids;
 	  pids[count] = proc->pid;
 	  count++;
 	}
