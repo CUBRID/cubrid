@@ -672,6 +672,9 @@ write_buffer (SOCKET sock_fd, const char *buf, int size)
 #ifdef ASYNC_MODE
   struct pollfd po[1] = { {0, 0, 0} };
   int timeout, n;
+#if !defined(WINDOWS)
+  struct timespec poll_start;
+#endif /* !WINDOWS */
 
   timeout = net_timeout < 0 ? -1 : net_timeout * 1000;
 #endif /* ASYNC_MODE */
@@ -690,6 +693,9 @@ write_buffer (SOCKET sock_fd, const char *buf, int size)
 #ifdef ASYNC_MODE
   po[0].fd = sock_fd;
   po[0].events = POLLOUT;
+#if !defined(WINDOWS)
+  clock_gettime (CLOCK_MONOTONIC, &poll_start);
+#endif /* !WINDOWS */
 
 retry_poll:
   n = poll (po, 1, timeout);
@@ -702,6 +708,14 @@ retry_poll:
 	      net_error_flag = 1;
 	      return -1;
 	    }
+#if !defined(WINDOWS)
+	  if (timeout > 0)
+	    {
+	      /* As in read_buffer (), wait only for the rest of the timeout, so that a signal such as the SIGUSR2 of
+	       * the SQL log flush timer does not extend the write timeout while the peer is not reading. */
+	      timeout = net_remaining_msec (&poll_start, net_timeout * 1000);
+	    }
+#endif /* !WINDOWS */
 	  goto retry_poll;
 	}
       else
