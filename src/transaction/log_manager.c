@@ -17606,7 +17606,7 @@ cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p)
  * is the single point through which both flashback (flashback_verify_time) and CDC
  * (scdc_find_lsa) resolve a timestamp into a start LSA by mounting archives one by one.
  * While this is > 0, archive cleanup must defer, otherwise it could delete an archive a scan
- * is about to mount and trip assert (!LSA_ISNULL (&process_lsa)) in cdc_get_start_point_from_file().
+ * is about to mount and make cdc_get_start_point_from_file() fail with ER_IO_MOUNT_FAIL.
  * A counter (not a flag) so concurrent flashback and CDC resolutions don't clear each other's
  * protection.  Incremented/decremented and read only while holding LOG_CS, so a plain int is
  * enough; it is a transient runtime hint (reset to 0 on restart) and needs no logging or recovery. */
@@ -18860,7 +18860,7 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
 
       fileio_make_log_archive_name (arv_name, log_Archive_path, log_Prefix, begin);
 
-      const bool is_mount_fail_injected = FI_INSERTED (FI_TEST_LOG_MANAGER_CDC_FIRST_ARCHIVE_MOUNT_FAIL);
+      const bool is_mount_fail_injected = FI_INSERTED (FI_TEST_LOG_MANAGER_CDC_ARCHIVE_MOUNT_FAIL);
 
       if (!is_mount_fail_injected && log_Gl.archive.vdes != NULL_VOLDES && log_Gl.archive.hdr.arv_num == begin)
 	{
@@ -19334,7 +19334,9 @@ cdc_get_start_point_from_file (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * r
     {
       LOG_ARCHIVE_CS_ENTER (thread_p);
 
-      if (log_Gl.archive.vdes != NULL_VOLDES && log_Gl.archive.hdr.arv_num == arv_num)
+      const bool is_mount_fail_injected = FI_INSERTED (FI_TEST_LOG_MANAGER_CDC_ARCHIVE_MOUNT_FAIL);
+
+      if (!is_mount_fail_injected && log_Gl.archive.vdes != NULL_VOLDES && log_Gl.archive.hdr.arv_num == arv_num)
 	{
 	  /* if target archive log volume is currenty mounted, then use that */
 	  process_lsa.pageid = log_Gl.archive.hdr.fpageid;
@@ -19349,7 +19351,7 @@ cdc_get_start_point_from_file (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * r
 
 	  fileio_make_log_archive_name (arv_name, log_Archive_path, log_Prefix, arv_num);
 
-	  if (fileio_is_volume_exist (arv_name) == true)
+	  if (!is_mount_fail_injected && fileio_is_volume_exist (arv_name) == true)
 	    {
 	      vdes = fileio_mount (thread_p, log_Db_fullname, arv_name, LOG_DBLOG_ARCHIVE_VOLID, false, false);
 	      if (vdes != NULL_VOLDES)
@@ -19395,13 +19397,15 @@ cdc_get_start_point_from_file (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * r
 
   if (LSA_ISNULL (&process_lsa))
     {
-      /* can not find any LSA from archive log volume */
-      assert (!LSA_ISNULL (&process_lsa));
+      /* The archive log volume does not exist or cannot be mounted. The active log always has a first page. */
+      assert (arv_num != -1);
 
-      ctime_r (time, ctime_buf);
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CDC_LSA_NOT_FOUND, 1, ctime_buf);
+      if (er_errid () != ER_IO_MOUNT_FAIL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, arv_name);
+	}
 
-      return ER_CDC_LSA_NOT_FOUND;
+      return ER_IO_MOUNT_FAIL;
     }
 
   assert (arv_num == -1 || archive_end_pageid != NULL_PAGEID);

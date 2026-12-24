@@ -102,9 +102,9 @@ typedef enum
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP = 500001,
   FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD = 500002,	/* hold a checkpoint after its start LSA is fixed */
-  FI_TEST_LOG_MANAGER_CDC_FIRST_ARCHIVE_MOUNT_FAIL = 500005,	/* (FI_INSERTED only) the CDC LSA range check cannot
-								 * mount the first log archive, even if it is mounted
-								 * already */
+  FI_TEST_LOG_MANAGER_CDC_ARCHIVE_MOUNT_FAIL = 500005,	/* (FI_INSERTED only) the CDC LSA range check and the CDC search
+							 * by time cannot mount a log archive, even if it is mounted
+							 * already */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */
