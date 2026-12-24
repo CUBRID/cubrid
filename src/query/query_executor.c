@@ -19635,27 +19635,51 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	  int error = NO_ERROR;
 	  bool is_scan_needed = false;
 
+	  for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+	    {
+	      agg_ptr->is_answered = agg_ptr->flag.agg_optimized;
+	    }
+
 	  if (!buildvalue->is_always_false)
 	    {
 	      if (XASL_IS_FLAGED (xasl, XASL_HAS_CONNECT_BY))
 		{
 		  /* A hierarchical query aggregates the CONNECT BY expansion, not the class rows, so the
-		   * statistics/index based evaluation (which counts the class) does not apply. Clear the flag
+		   * statistics/index based evaluation (which counts the class) does not apply. Clear is_answered
 		   * so that the regular accumulation is not skipped either. */
 		  for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
 		    {
-		      agg_ptr->flag.agg_optimized = false;
+		      agg_ptr->is_answered = false;
 		    }
 		  is_scan_needed = true;
 		}
 	      else
 		{
+		  int err_before = er_errid_if_has_error ();
+
 		  error =
 		    qexec_evaluate_aggregates_optimize (thread_p, buildvalue->agg_list, xasl->spec_list,
 							&is_scan_needed);
+		  if (err_before == NO_ERROR && er_errid_if_has_error () == ER_INTERRUPTED)
+		    {
+		      /* the check that raised it took the request to cancel: reading the rows would not see it again */
+		      return S_ERROR;
+		    }
 		  if (error != NO_ERROR)
 		    {
+		      /* it stopped before it took the value of any aggregate */
+		      for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+			{
+			  agg_ptr->is_answered = false;
+			}
 		      is_scan_needed = true;
+		    }
+		  if (is_scan_needed && err_before == NO_ERROR && er_errid_if_has_error () != NO_ERROR)
+		    {
+		      /* The rows answer what the statistics or an index did not (MAX gives up when it cannot latch the
+		       * previous leaf at once, ER_DESC_ISCAN_ABORTED): the error is not the query's, and opening the
+		       * next partition asserts that there is none. */
+		      er_clear ();
 		    }
 		}
 	    }
@@ -19668,6 +19692,17 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	  if (!is_scan_needed)
 	    {
 	      return S_SUCCESS;
+	    }
+
+	  /* COUNT (*) counts the rows when they are read, also if it was answered before another aggregate was given up:
+	   * parallel workers count them too, and the leader adds their counts to what it has. */
+	  for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+	    {
+	      if (agg_ptr->is_answered && agg_ptr->function == PT_COUNT_STAR)
+		{
+		  agg_ptr->is_answered = false;
+		  agg_ptr->accumulator.curr_cnt = 0;
+		}
 	    }
 
 	  agg_ptr = buildvalue->agg_list;
@@ -19718,7 +19753,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	{
 	  for (agg_ptr = xasl->proc.buildlist.g_agg_list; agg_ptr; agg_ptr = agg_ptr->next)
 	    {
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	    }
 	}
     }
@@ -41322,7 +41357,7 @@ qexec_init_agg_hierarchy_helpers (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * sp
   agg_count = 0;
   while (agg)
     {
-      if (!agg->flag.agg_optimized)
+      if (!agg->is_answered)
 	{
 	  agg = agg->next;
 	  continue;
@@ -41373,7 +41408,7 @@ qexec_init_agg_hierarchy_helpers (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * sp
   i = 0;
   while (agg != NULL)
     {
-      if (!agg->flag.agg_optimized)
+      if (!agg->is_answered)
 	{
 	  agg = agg->next;
 	  continue;
@@ -41444,14 +41479,14 @@ qexec_evaluate_partition_aggregates (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE *
   i = 0;
   for (agg_ptr = agg_list; agg_ptr; agg_ptr = agg_ptr->next)
     {
-      if (!agg_ptr->flag.agg_optimized)
+      if (!agg_ptr->is_answered)
 	{
 	  continue;
 	}
 
       if (agg_ptr->function == PT_COUNT_STAR && *is_scan_needed)
 	{
-	  agg_ptr->flag.agg_optimized = false;
+	  agg_ptr->is_answered = false;
 	  i++;
 	  continue;
 	}
@@ -41461,9 +41496,14 @@ qexec_evaluate_partition_aggregates (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE *
 						  NULL);
       if (error != NO_ERROR)
 	{
-	  agg_ptr->flag.agg_optimized = false;
+	  agg_ptr->is_answered = false;
 	  *is_scan_needed = true;
-	  goto cleanup;
+	  if (er_errid () == ER_INTERRUPTED)
+	    {
+	      goto cleanup;
+	    }
+	  /* only this aggregate needs the rows: go on, so that none after it keeps is_answered without a value */
+	  error = NO_ERROR;
 	}
       i++;
     }
@@ -41538,7 +41578,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 
   for (agg_ptr = agg_list; agg_ptr; agg_ptr = agg_ptr->next)
     {
-      if (!agg_ptr->flag.agg_optimized)
+      if (!agg_ptr->is_answered)
 	{
 	  /* scan is needed for this aggregate */
 	  *is_scan_needed = true;
@@ -41555,7 +41595,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 	    {
 	      /* COUNT(*) optimization uses global statistics that bypass MVCC visibility;
 	       * fall back to full scan under REPEATABLE_READ or SERIALIZABLE to prevent phantom reads. */
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      *is_scan_needed = true;
 	      continue;
 	    }
@@ -41580,7 +41620,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 								     true);
 	  if (class_cos == NULL)
 	    {
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      *is_scan_needed = true;
 	      QEXEC_COUNT_OPT_PX_UNLOCK (main_thread_p);
 	      continue;
@@ -41593,7 +41633,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 	      class_cos->count_state = COS_TO_LOAD;
 	      if (logtb_tran_find_btid_stats (thread_p, &agg_ptr->btid, true) == NULL)
 		{
-		  agg_ptr->flag.agg_optimized = false;
+		  agg_ptr->is_answered = false;
 		  *is_scan_needed = true;
 		  QEXEC_COUNT_OPT_PX_UNLOCK (main_thread_p);
 		  continue;
@@ -41629,7 +41669,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 
 	      if (class_cos->count_state != COS_LOADED)
 		{
-		  agg_ptr->flag.agg_optimized = false;
+		  agg_ptr->is_answered = false;
 		  *is_scan_needed = true;
 		  QEXEC_COUNT_OPT_PX_UNLOCK (main_thread_p);
 		  continue;
@@ -41697,18 +41737,22 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 
   for (agg_ptr = agg_list; agg_ptr; agg_ptr = agg_ptr->next)
     {
-      if (agg_ptr->flag.agg_optimized)
+      if (agg_ptr->is_answered)
 	{
 	  if (agg_ptr->function == PT_COUNT_STAR && *is_scan_needed)
 	    {
 	      /* If scan is needed, do not optimize PT_COUNT_STAR. */
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      continue;
 	    }
 	  if (qdata_evaluate_aggregate_optimize (thread_p, agg_ptr, &ACCESS_SPEC_HFID (spec), &super_oid) != NO_ERROR)
 	    {
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      *is_scan_needed = true;
+	      if (er_errid () == ER_INTERRUPTED)
+		{
+		  return ER_INTERRUPTED;
+		}
 	    }
 	}
     }

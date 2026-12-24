@@ -298,6 +298,7 @@ extern int vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p);
 extern int vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacuum_data_vfid,
 						 const VFID * dropped_files_vfid);
 
+extern bool vacuum_is_booted (void);
 extern void vacuum_sa_reflect_last_blockid (THREAD_ENTRY * thread_p);
 #if defined (SA_MODE)
 extern bool vacuum_sa_is_complete (void);
