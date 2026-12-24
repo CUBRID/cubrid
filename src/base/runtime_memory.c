@@ -1800,7 +1800,10 @@ rtmem_stage2_enforce (void)
   size_t num_actions = 0U;
 
   /* Lock all buckets in ascending stripe order before publishing g_rtmem_pressure=1 so
-   * abort cancellation cannot clear pressure inside Stage 2's Dekker window. */
+   * abort cancellation cannot clear pressure inside Stage 2's Dekker window.
+   * The bytes change without these locks. The total is read first and the accounts after it: megabytes that go back in
+   * the microseconds between are looked for in other statements, and more may be chosen than needed. One that is chosen
+   * looks at the total and at its size again before it ends. */
   for (size_t s = 0; s < RTMEM_STAT_STRIPES; s++)
     {
       pthread_mutex_lock (&g_rtmem_accounts[s].lock);
