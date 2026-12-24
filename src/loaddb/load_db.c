@@ -80,6 +80,7 @@ struct ldr_fk_check
   std::string columns;		/* the columns of the key */
   std::string from;		/* the FROM and WHERE clauses that give the rows without a parent */
   int n_columns;
+  bool is_key_shown;		/* the user may SELECT from the table */
 };
 /* *INDENT-ON* */
 
@@ -114,8 +115,10 @@ static void ldr_server_load (load_args * args, int *exit_status, bool * interrup
 static int load_has_authorization (const std::string & class_name, DB_AUTH au_type);
 static int load_object_file (load_args * args, int *exit_status, std::vector<std::string> &loaded_classes);
 static void ldr_append_identifier (std::string &query, const char *name);
+static void ldr_append_table_name (std::string &query, const char *name);
 static int ldr_find_pk_owner (MOP parent_mop, MOP &owner_mop);
-static int ldr_make_fk_check (const char *table_name, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check);
+static std::string ldr_make_alias (const char *base, SM_CLASS *child, SM_CLASS *parent);
+static int ldr_make_fk_check (SM_CLASS *child, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check);
 static int ldr_collect_fk_checks (const load_args &args, const std::vector<std::string> &loaded_classes,
 				  std::vector<ldr_fk_check> &checks);
 static int ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated);
@@ -1895,7 +1898,11 @@ load_object_file (load_args * args, int *exit_status, std::vector<std::string> &
 	{
 	  return error_code;
 	}
-      loaded_classes.push_back (args->table_name);
+      if (std::none_of (args->ignore_classes.begin (), args->ignore_classes.end (), [args] (const std::string &ignored)
+      { return intl_identifier_casecmp (ignored.c_str (), args->table_name.c_str ()) == 0; }))
+	{
+	  loaded_classes.push_back (args->table_name);
+	}
     }
 
   /* *INDENT-OFF* */
@@ -2201,10 +2208,21 @@ ldr_print_error_msg (int line, int base_line, const char *file_name)
 /*
  * ldr_append_identifier - append a name to a query as an identifier
  *    query(in/out):
- *    name(in): the name of a column or an index, or a class name with its owner (owner.class)
+ *    name(in): the name of a column or an index, which may have a dot in it
  */
 static void
 ldr_append_identifier (std::string &query, const char *name)
+{
+  query.append ("[").append (name).append ("]");
+}
+
+/*
+ * ldr_append_table_name - append a class name to a query
+ *    query(in/out):
+ *    name(in): a class name with its owner (owner.class)
+ */
+static void
+ldr_append_table_name (std::string &query, const char *name)
 {
   const char *dot = strchr (name, '.');
 
@@ -2213,7 +2231,30 @@ ldr_append_identifier (std::string &query, const char *name)
       query.append ("[").append (name, dot - name).append ("].");
       name = dot + 1;
     }
-  query.append ("[").append (name).append ("]");
+  ldr_append_identifier (query, name);
+}
+
+/*
+ * ldr_make_alias - make a table alias that is not the name of a column
+ *    return: the alias
+ *    base(in): the alias to begin with
+ *    child(in): the class with the foreign key
+ *    parent(in): the class with the primary key
+ *
+ * Note: in the subquery, alias.column is taken as a path expression when the parent has a column with the name of the
+ *       alias.
+ */
+static std::string
+ldr_make_alias (const char *base, SM_CLASS *child, SM_CLASS *parent)
+{
+  std::string alias (base);
+
+  while (classobj_find_attribute (child, alias.c_str (), 0) != NULL
+	 || classobj_find_attribute (parent, alias.c_str (), 0) != NULL)
+    {
+      alias += "_";
+    }
+  return alias;
 }
 
 /*
@@ -2271,7 +2312,7 @@ ldr_find_pk_owner (MOP parent_mop, MOP &owner_mop)
 /*
  * ldr_make_fk_check - make the query that finds the rows of a table that violate a foreign key
  *    return: error code
- *    table_name(in): the table with its owner
+ *    child(in): the table
  *    fk(in): a foreign key of the table
  *    check(out):
  *
@@ -2280,7 +2321,7 @@ ldr_find_pk_owner (MOP parent_mop, MOP &owner_mop)
  *       is, so that a parent without statistics is not scanned once for each row.
  */
 static int
-ldr_make_fk_check (const char *table_name, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check)
+ldr_make_fk_check (SM_CLASS *child, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check)
 {
   MOP parent_mop = ws_mop (&fk->fk_info->ref_class_oid, sm_Root_class_mop);
   if (parent_mop == NULL)
@@ -2297,7 +2338,7 @@ ldr_make_fk_check (const char *table_name, SM_CLASS_CONSTRAINT *fk, ldr_fk_check
     }
 
   check.fk_name = fk->name;
-  check.table_name = table_name;
+  check.table_name = sm_ch_name ((MOBJ) child);
   check.parent_name = parent_name;
   check.n_columns = 0;
 
@@ -2322,15 +2363,17 @@ ldr_make_fk_check (const char *table_name, SM_CLASS_CONSTRAINT *fk, ldr_fk_check
       return ER_GENERIC_ERROR;
     }
 
+  const std::string child_alias = ldr_make_alias ("c", child, owner);
+  const std::string parent_alias = ldr_make_alias ("p", child, owner);
   std::string not_null, matched;
   for (int i = 0; fk->attributes[i] != NULL && pk->attributes[i] != NULL; i++)
     {
-      std::string column ("c.");
+      std::string column = child_alias + ".";
       ldr_append_identifier (column, fk->attributes[i]->header.name);
 
       check.columns.append (i > 0 ? ", " : "").append (column);
       not_null.append (column).append (" IS NOT NULL AND ");
-      std::string pk_column ("p.");
+      std::string pk_column = parent_alias + ".";
       ldr_append_identifier (pk_column, pk->attributes[i]->header.name);
       matched.append (i > 0 ? " AND " : "");
       if (fk->attributes[i]->type->id == DB_TYPE_ENUMERATION
@@ -2347,10 +2390,10 @@ ldr_make_fk_check (const char *table_name, SM_CLASS_CONSTRAINT *fk, ldr_fk_check
     }
 
   check.from = " FROM ";
-  ldr_append_identifier (check.from, table_name);
-  check.from += " c WHERE " + not_null + "NOT EXISTS (SELECT /*+ NO_UNNEST */ 1 FROM ALL ";
-  ldr_append_identifier (check.from, sm_ch_name ((MOBJ) owner));
-  check.from += " p FORCE INDEX (";
+  ldr_append_table_name (check.from, check.table_name.c_str ());
+  check.from += " " + child_alias + " WHERE " + not_null + "NOT EXISTS (SELECT /*+ NO_UNNEST */ 1 FROM ALL ";
+  ldr_append_table_name (check.from, sm_ch_name ((MOBJ) owner));
+  check.from += " " + parent_alias + " FORCE INDEX (";
   ldr_append_identifier (check.from, pk->name);
   check.from += ") WHERE " + matched + ")";
 
@@ -2409,7 +2452,16 @@ ldr_collect_fk_checks (const load_args &args, const std::vector<std::string> &lo
 	}
       collected.push_back (class_mop);
 
-      const std::string table_name = sm_ch_name ((MOBJ) class_);
+      /* the check runs with the authorization disabled, but the keys of rows the user may not read are not shown */
+      int au_save = 0;
+      AU_SAVE_AND_ENABLE (au_save);
+      const bool is_key_shown = (load_has_authorization (sm_ch_name ((MOBJ) class_), AU_SELECT) == NO_ERROR);
+      AU_RESTORE (au_save);
+      if (!is_key_shown)
+	{
+	  er_clear ();
+	}
+
       for (SM_CLASS_CONSTRAINT *cons = class_->constraints; cons != NULL; cons = cons->next)
 	{
 	  if (cons->type != SM_CONSTRAINT_FOREIGN_KEY)
@@ -2417,11 +2469,12 @@ ldr_collect_fk_checks (const load_args &args, const std::vector<std::string> &lo
 	      continue;
 	    }
 	  ldr_fk_check check;
-	  error = ldr_make_fk_check (table_name.c_str (), cons, check);
+	  error = ldr_make_fk_check (class_, cons, check);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
 	    }
+	  check.is_key_shown = is_key_shown;
 	  checks.push_back (check);
 	}
     }
@@ -2465,6 +2518,48 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
       return error;
     }
 
+  /* get the keys before anything is printed: the caller runs the check again when a lock wait times out */
+  std::vector<std::string> keys;
+  if (check.is_key_shown)
+    {
+      query = "SELECT /*+ RECOMPILE */ " + check.columns + check.from + " ORDER BY " + check.columns + " LIMIT "
+	      + std::to_string (LOAD_MAX_REPORTED_FK_ROWS);
+      error = db_execute_internal_query (query.c_str (), NULL, 0, &result);
+      if (error < 0)
+	{
+	  return error;
+	}
+
+      for (error = db_query_first_tuple (result); error == DB_CURSOR_SUCCESS; error = db_query_next_tuple (result))
+	{
+	  std::string key;
+	  for (int i = 0; i < check.n_columns && error == NO_ERROR; i++)
+	    {
+	      error = db_query_get_tuple_value (result, i, &value);
+	      if (error == NO_ERROR)
+		{
+		  char *printed = pr_valstring (&value);
+		  key.append (i > 0 ? ", " : "").append (printed != NULL ? printed : "unknown value");
+		  if (printed != NULL)
+		    {
+		      db_private_free (NULL, printed);
+		    }
+		  pr_clear_value (&value);
+		}
+	    }
+	  if (error != NO_ERROR)
+	    {
+	      break;
+	    }
+	  keys.push_back (key);
+	}
+      (void) db_query_end (result);
+      if (error < 0)
+	{
+	  return error;
+	}
+    }
+
   const char *msg_format = msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_FK_VIOLATED);
   print_log_msg (1, msg_format, check.fk_name.c_str (), check.table_name.c_str (), (long long) n_rows,
 		 check.parent_name.c_str ());
@@ -2472,49 +2567,15 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
 			 check.parent_name.c_str ());
   is_violated = true;
 
-  query = "SELECT /*+ RECOMPILE */ " + check.columns + check.from + " ORDER BY " + check.columns + " LIMIT "
-	  + std::to_string (LOAD_MAX_REPORTED_FK_ROWS);
-  error = db_execute_internal_query (query.c_str (), NULL, 0, &result);
-  if (error < 0)
+  for (const std::string &key : keys)
     {
-      return error;
-    }
-
-  int n_printed = 0;
-  for (error = db_query_first_tuple (result); error == DB_CURSOR_SUCCESS; error = db_query_next_tuple (result))
-    {
-      std::string key;
-      for (int i = 0; i < check.n_columns && error == NO_ERROR; i++)
-	{
-	  error = db_query_get_tuple_value (result, i, &value);
-	  if (error == NO_ERROR)
-	    {
-	      char *printed = pr_valstring (&value);
-	      key.append (i > 0 ? ", " : "").append (printed != NULL ? printed : "unknown value");
-	      if (printed != NULL)
-		{
-		  db_private_free (NULL, printed);
-		}
-	      pr_clear_value (&value);
-	    }
-	}
-      if (error != NO_ERROR)
-	{
-	  break;
-	}
       print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_FK_VIOLATING_KEY),
 		     key.c_str ());
-      n_printed++;
     }
-  (void) db_query_end (result);
-  if (error < 0)
-    {
-      return error;
-    }
-  if (n_rows > n_printed)
+  if (!keys.empty () && n_rows > (int64_t) keys.size ())
     {
       print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_FK_MORE_ROWS),
-		     (long long) (n_rows - n_printed));
+		     (long long) (n_rows - (int64_t) keys.size ()));
     }
 
   return NO_ERROR;
@@ -2548,20 +2609,36 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
   /* the handlers of the load do not stop a query */
   interrupt_query = false;
   util_arm_signal_handlers (&ldr_exec_query_interrupt_handler, &ldr_exec_query_interrupt_handler);
+  if (load_interrupted)
+    {
+      /* interrupted after the caller looked at it */
+      interrupt_query = true;
+    }
 
   AU_SAVE_AND_DISABLE (au_save);
 
+  /* Another loaddb may hold the BU lock of one table of a check and wait for the other. Do not keep a lock while
+   * waiting for long: give up, abort and try again. A transaction whose wait is limited is also the one a deadlock
+   * aborts first, so the other loaddb goes on. */
+  const int old_wait_msecs = tran_reset_wait_times (LOAD_FK_CHECK_LOCK_WAIT_MSECS);
+
   error = ldr_collect_fk_checks (args, loaded_classes, checks);
+  while ((ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT) && !interrupt_query)
+    {
+      er_clear ();
+      checks.clear ();
+      error = db_abort_transaction ();
+      if (error == NO_ERROR)
+	{
+	  error = ldr_collect_fk_checks (args, loaded_classes, checks);
+	}
+    }
   if (error == NO_ERROR && !checks.empty ())
     {
       print_log_msg ((int) args.verbose, "%s",
 		     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CHECKING_FOREIGN_KEYS));
     }
 
-  /* Another loaddb may hold the BU lock of one table of a check and wait for the other. Do not keep a lock while
-   * waiting for long: give up, abort and try again. A transaction whose wait is limited is also the one a deadlock
-   * aborts first, so the other loaddb goes on. */
-  const int old_wait_msecs = tran_reset_wait_times (LOAD_FK_CHECK_LOCK_WAIT_MSECS);
   bool has_violation = false;
   bool is_waiting = false;
   std::size_t i = 0;
