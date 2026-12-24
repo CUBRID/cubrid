@@ -8239,7 +8239,8 @@ qo_select_ignores_input_order (PARSER_CONTEXT * parser, PT_NODE * select, bool w
 
   assert (select->node_type == PT_SELECT);
 
-  if (select->info.query.q.select.connect_by != NULL)
+  if (select->info.query.q.select.connect_by != NULL
+      || PT_SELECT_INFO_IS_FLAGED (select, PT_SELECT_INFO_READ_BY_ODKU))
     {
       return false;
     }

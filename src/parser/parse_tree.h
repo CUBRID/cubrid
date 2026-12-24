@@ -3224,6 +3224,8 @@ struct pt_select_info
 							 * (CBRD-28181) */
 #define PT_SELECT_INFO_ORDERBY_BY_GROUPBY 0x200000	/* the ORDER BY the GROUP BY covers was dropped: the order of
 							 * the groups is the order it asked */
+#define PT_SELECT_INFO_READ_BY_ODKU       0x400000	/* the source of an INSERT whose ON DUPLICATE KEY UPDATE reads a
+							 * column of its FROM */
 
 #define PT_SELECT_INFO_IS_FLAGED(s, f)  \
           ((s)->info.query.q.select.flag & (f))
