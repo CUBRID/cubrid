@@ -3915,6 +3915,56 @@ expr_is_mergable (PT_NODE * pt_expr)
 }
 
 /*
+ * qo_is_transitive_equality () - CBRD-29294: can the two columns of an equi-join term share an equivalence class?
+ *   return: bool
+ *   pt_expr(in): expression of a term that passes qo_is_equi_join_term ()
+ *
+ * Behavior:
+ *   True only when a third column equal to one side is also equal to the other side: a = b and b = c imply a = c.
+ *
+ * Reason:
+ *   The comparison of two types converts one side, and each pair of types converts its own way: with DOUBLE 0.1 =
+ *   NUMERIC 0.1 and NUMERIC 0.1 = FLOAT 0.1, DOUBLE 0.1 = FLOAT 0.1 is false. The pairs accepted here group the
+ *   types into classes, so a term judged alone keeps every equivalence class within one value space.
+ *
+ * Steps:
+ *   Step 1: integers and NUMERIC share a class.
+ *   Step 2: other columns of different types do not.
+ *   Step 3: strings of the same type share a class only with the same collation.
+ *   Step 4: other columns of the same type share a class, except collections, JSON and columns of no known type.
+ */
+static bool
+qo_is_transitive_equality (PT_NODE * pt_expr)
+{
+  PT_NODE *lhs = pt_expr->info.expr.arg1;
+  PT_NODE *rhs = pt_eq_right_part (pt_expr);
+
+  /* Step 1: an integer converts to NUMERIC without loss, and NUMERIC values compare exactly */
+  if ((PT_IS_DISCRETE_NUMBER_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_NUMERIC)
+      && (PT_IS_DISCRETE_NUMBER_TYPE (rhs->type_enum) || rhs->type_enum == PT_TYPE_NUMERIC))
+    {
+      return true;
+    }
+
+  /* Step 2: different types */
+  if (lhs->type_enum != rhs->type_enum)
+    {
+      return false;
+    }
+
+  /* Step 3: strings */
+  if (PT_IS_CHAR_STRING_TYPE (lhs->type_enum))
+    {
+      return (lhs->data_type != NULL && rhs->data_type != NULL
+	      && lhs->data_type->info.data_type.collation_id == rhs->data_type->info.data_type.collation_id);
+    }
+
+  /* Step 4: the values of these types can differ in type themselves, and each pair of them converts its own way: the
+   * JSON "1" and "1.0" both equal 1 */
+  return !(PT_IS_COLLECTION_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_JSON || lhs->type_enum == PT_TYPE_MAYBE);
+}
+
+/*
  * qo_is_equi_join_term () - Test if the term is an equi-join conjunct whose
  *			  left and right sides are simple attribute references
  *   return: bool
@@ -3944,44 +3994,6 @@ qo_is_equi_join_term (QO_TERM * term)
     }
 
   return false;
-}
-
-/*
- * qo_is_transitive_equality () - can the two columns of an equi-join term share an equivalence class?
- *   return: bool
- *   pt_expr(in): expression of a term that passes qo_is_equi_join_term ()
- *
- * Note: a = b and b = c imply a = c only when the three comparisons are made in one value space. The comparison of
- *	 two types converts one side, and each pair of types converts its own way: with DOUBLE 0.1 = NUMERIC 0.1 and
- *	 NUMERIC 0.1 = FLOAT 0.1, DOUBLE 0.1 = FLOAT 0.1 is false.
- */
-static bool
-qo_is_transitive_equality (PT_NODE * pt_expr)
-{
-  PT_NODE *lhs = pt_expr->info.expr.arg1;
-  PT_NODE *rhs = pt_eq_right_part (pt_expr);
-
-  /* an integer converts to NUMERIC without loss, and NUMERIC values compare exactly */
-  if ((PT_IS_DISCRETE_NUMBER_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_NUMERIC)
-      && (PT_IS_DISCRETE_NUMBER_TYPE (rhs->type_enum) || rhs->type_enum == PT_TYPE_NUMERIC))
-    {
-      return true;
-    }
-
-  if (lhs->type_enum != rhs->type_enum)
-    {
-      return false;
-    }
-
-  if (PT_IS_CHAR_STRING_TYPE (lhs->type_enum))
-    {
-      return (lhs->data_type != NULL && rhs->data_type != NULL
-	      && lhs->data_type->info.data_type.collation_id == rhs->data_type->info.data_type.collation_id);
-    }
-
-  /* the values of these types can differ in type themselves, and are converted pair by pair as well: the JSON "1" and
-   * "1.0" both equal 1 */
-  return !(PT_IS_COLLECTION_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_JSON || lhs->type_enum == PT_TYPE_MAYBE);
 }
 
 /*
