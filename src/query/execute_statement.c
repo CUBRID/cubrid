@@ -5364,7 +5364,8 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
       error = sm_update_all_statistics (statement->info.update_stats.with_fullscan
 					? STATS_WITH_FULLSCAN : STATS_WITH_SAMPLING,
 					statement->info.update_stats.random_seed,
-					statement->info.update_stats.no_histogram, NULL, 0);
+					statement->info.update_stats.no_histogram, NULL, 0,
+					statement->info.update_stats.commit_each_class);
       return error;
     }
   else if (statement->info.update_stats.all_classes < 0)
@@ -5439,6 +5440,16 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  struct timeval trace_start, trace_end;
 	  SM_CLASS *sm_class = NULL;
 	  int att_count;
+
+	  if (statement->info.update_stats.commit_each_class && cls != statement->info.update_stats.class_list)
+	    {
+	      /* the last class is left to the commit that ends the statement */
+	      error = stats_commit_updated_class ();
+	      if (error != NO_ERROR)
+		{
+		  return error;
+		}
+	    }
 
 	  class_mop = cls->info.name.db_object;
 	  /* do not read class_mop->object directly: the MOP can be DECACHED (object == NULL) by the

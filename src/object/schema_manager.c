@@ -4424,11 +4424,13 @@ sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
  *   skip_histogram_mops(in): classes excluded from the histogram pass (optimizedb --no-histogram-classes);
  *                            their class statistics are still updated. NULL if none
  *   n_skip(in): number of entries in skip_histogram_mops
+ *   commit_each_class(in): commit when a class is done, so that the run does not hold the locks of every class to its end
  *   return: NO_ERROR on success, non-zero for ERROR
  */
 
 int
-sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram, MOP * skip_histogram_mops, int n_skip)
+sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram, MOP * skip_histogram_mops, int n_skip,
+			  bool commit_each_class)
 {
   int error = NO_ERROR;
   DB_OBJLIST *cl;
@@ -4445,13 +4447,13 @@ sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram,
 
   if (no_histogram)
     {
-      error = stats_update_all_statistics (with_fullscan, true /* print_summary */ , run_start_msec);
+      error = stats_update_all_statistics (with_fullscan, true /* print_summary */ , commit_each_class, run_start_msec);
     }
   else
     {
       /* one pass per class: the histogram scan updates the class statistics too, in the same mode */
       error = update_histogram_for_all_classes (with_fullscan, random_seed, skip_histogram_mops, n_skip,
-						run_start_msec);
+						commit_each_class, run_start_msec);
     }
   if (error != NO_ERROR)
     {
