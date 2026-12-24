@@ -6854,6 +6854,70 @@ classobj_make_class (const char *name)
 }
 
 /*
+ * classobj_detach_attributes() - classobj_detach_class () for a list of attributes
+ *   return: none
+ *   attributes(in/out): attributes of a class
+ */
+static void
+classobj_detach_attributes (SM_ATTRIBUTE * attributes)
+{
+  SM_ATTRIBUTE *att;
+  SETREF *ref, *own;
+  SETOBJ *set;
+
+  for (att = attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (att->triggers != NULL)
+	{
+	  tr_unlink_schema_cache (att->triggers);
+	}
+
+      /* a handle of a shared set that was given out is the reference of the class itself: the class gets one of its own */
+      if (DB_IS_NULL (&att->default_value.value) || !TP_IS_SET_TYPE (DB_VALUE_TYPE (&att->default_value.value)))
+	{
+	  continue;
+	}
+      ref = db_get_set (&att->default_value.value);
+      if (ref == NULL || ref->ref_count <= 1 || ref->set == NULL)
+	{
+	  continue;
+	}
+      set = ref->set;
+      setobj_release_references (set);
+      own = setobj_get_reference (set);
+      if (own == NULL)
+	{
+	  ref->set = set;
+	  set->references = ref;
+	  continue;
+	}
+      att->default_value.value.data.set = own;
+      set_free (ref);
+    }
+}
+
+/*
+ * classobj_detach_class() - What classobj_free_class () does outside the memory of a class, for one that is freed later:
+ *                           its trigger caches leave the global list, and a handle of a shared set loses the set
+ *   return: none
+ *   class(in/out): class structure
+ *
+ * Note: The authorization cache stays on its global list: the list reads and writes only the cache and the class, and
+ *       both live until classobj_free_class () takes the cache out.
+ */
+void
+classobj_detach_class (SM_CLASS * class_)
+{
+  if (class_->triggers != NULL)
+    {
+      tr_unlink_schema_cache (class_->triggers);
+    }
+  classobj_detach_attributes (class_->attributes);
+  classobj_detach_attributes (class_->shared);
+  classobj_detach_attributes (class_->class_attributes);
+}
+
+/*
  * classobj_free_class() - Frees a class and any associated memory.
  *   return: none
  *   class(in): class structure

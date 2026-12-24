@@ -2653,7 +2653,6 @@ tr_empty_schema_cache (TR_SCHEMA_CACHE * cache)
 void
 tr_free_schema_cache (TR_SCHEMA_CACHE * cache)
 {
-  TR_SCHEMA_CACHE *c, *prev;
   int i;
 
   if (cache == NULL)
@@ -2674,13 +2673,27 @@ tr_free_schema_cache (TR_SCHEMA_CACHE * cache)
       ml_free (cache->objects);
     }
 
-  /* unlink it from the global list */
+  tr_unlink_schema_cache (cache);
+
+  db_ws_free (cache);
+}
+
+/*
+ * tr_unlink_schema_cache() - take a schema cache out of the global list, so that a change of a trigger does not reach it
+ *    return: none
+ *    cache(in): cache structure, which lives on; nothing is done when it is not on the list
+ */
+void
+tr_unlink_schema_cache (TR_SCHEMA_CACHE * cache)
+{
+  TR_SCHEMA_CACHE *c, *prev;
+
   for (c = tr_Schema_caches, prev = NULL; c != NULL && c != cache; c = c->next)
     {
       prev = c;
     }
 
-  if (c == cache)
+  if (c != NULL)
     {
       if (prev != NULL)
 	{
@@ -2690,9 +2703,8 @@ tr_free_schema_cache (TR_SCHEMA_CACHE * cache)
 	{
 	  tr_Schema_caches = c->next;
 	}
+      c->next = NULL;
     }
-
-  db_ws_free (cache);
 }
 
 /*

@@ -243,6 +243,7 @@ extern COL *setobj_create_with_domain (TP_DOMAIN * domain, int initial_size);
 extern COL *setobj_create (DB_TYPE collection_type, int size);
 extern void setobj_clear (COL * col);
 extern void setobj_free (COL * col);
+extern void setobj_release_references (COL * col);
 extern COL *setobj_copy (COL * col);
 extern int setobj_sort (COL * col);
 extern TP_DOMAIN_STATUS setobj_check_domain (COL * col, TP_DOMAIN * domain);

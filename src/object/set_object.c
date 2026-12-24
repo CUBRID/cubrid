@@ -4337,8 +4337,6 @@ setobj_clear (COL * col)
 void
 setobj_free (COL * col)
 {
-  DB_COLLECTION *start, *r;
-
   if (col == NULL)
     {
       return;
@@ -4351,6 +4349,21 @@ setobj_free (COL * col)
       col->array = NULL;
     }
 
+  setobj_release_references (col);
+
+  (void) area_free (Set_Obj_Area, col);
+}
+
+/*
+ * setobj_release_references() - take the set object away from its references: their next use reads the owner again
+ *  return: none
+ *  col(in): set object, which lives on
+ */
+void
+setobj_release_references (COL * col)
+{
+  DB_COLLECTION *start, *r;
+
   start = r = col->references;
   if (start)
     {
@@ -4361,8 +4374,7 @@ setobj_free (COL * col)
 	}
       while (r != start);
     }
-
-  (void) area_free (Set_Obj_Area, col);
+  col->references = NULL;
 }
 
 /*

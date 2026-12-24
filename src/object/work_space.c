@@ -2883,6 +2883,8 @@ ws_decache (MOP mop)
  *    obj(in): memory representation of the object
  *    class_(in): class of obj if obj is an instance, NULL if obj is a class
  *    request_no(in): cached_request_no of its MOP
+ *
+ * Note: Only the memory waits. What the free does outside of it is done now: the workspace goes on without the object.
  */
 static bool
 ws_defer_free (MOBJ obj, SM_CLASS * class_, unsigned int request_no)
@@ -2906,11 +2908,13 @@ ws_defer_free (MOBJ obj, SM_CLASS * class_, unsigned int request_no)
   node->request_no = request_no;
   if (class_ != NULL)
     {
+      obj_detach_memory (class_, obj);
       node->next = ws_Deferred_instances;
       ws_Deferred_instances = node;
     }
   else
     {
+      classobj_detach_class ((SM_CLASS *) obj);
       node->next = ws_Deferred_classes;
       ws_Deferred_classes = node;
     }

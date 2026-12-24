@@ -2163,6 +2163,32 @@ obj_free_memory (SM_CLASS * class_, MOBJ obj)
 }
 
 /*
+ * obj_detach_memory - What obj_free_memory () does outside the memory of an instance, for one that is freed later: a
+ *                     handle of a set that was given out reads the object again
+ *    return: none
+ *    class(in): class structure
+ *    obj(in): instance memory
+ */
+void
+obj_detach_memory (SM_CLASS * class_, MOBJ obj)
+{
+  SM_ATTRIBUTE *att;
+  SETOBJ *set;
+
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (TP_IS_SET_TYPE (TP_DOMAIN_TYPE (att->domain)))
+	{
+	  set = *(SETOBJ **) (((char *) obj) + att->offset);
+	  if (set != NULL)
+	    {
+	      setobj_release_references (set);
+	    }
+	}
+    }
+}
+
+/*
  * obj_delete - This is the external function for deleting an object.
  *    return: error code
  *    op(in): instance pointer
