@@ -90,7 +90,9 @@ extern "C"
   extern PT_NODE *parser_reinit_node (PT_NODE * node);
   extern void parser_free_node_resources (PT_NODE * node);
   extern void parser_free_node (const PARSER_CONTEXT * parser, PT_NODE * node);
+  extern void parser_free_node_or_spec (const PARSER_CONTEXT * parser, PT_NODE * node);
   extern void parser_free_tree (PARSER_CONTEXT * parser, PT_NODE * tree);
+  extern void parser_free_tree_with_specs (PARSER_CONTEXT * parser, PT_NODE * tree);
   extern void parser_free_subtrees (PARSER_CONTEXT * parser, PT_NODE * tree);
   extern void parser_clear_node (PARSER_CONTEXT * parser, PT_NODE * node);
 
@@ -158,6 +160,21 @@ extern "C"
   extern PT_NODE *pt_semantic_type (PARSER_CONTEXT * parser, PT_NODE * tree, SEMANTIC_CHK_INFO * sc_info);
   extern int pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CHK_INFO * sc_info);
   extern int pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CHK_INFO * sc_info);
+  extern PT_NODE *pt_fold_const_node (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO * sc_info);
+
+  extern PT_VOLATILITY pt_get_expr_tree_volatility (PT_NODE * node, PT_NODE ** unclassified_node);
+  extern PT_NODE *pt_find_default_not_allowed (PT_NODE * node);
+  extern int pt_eval_prop_op_allow_default (int op);
+  extern int pt_eval_prop_check_overload (const PT_EVAL_PROP * prop, PT_ALLOW_DEFAULT allow, const char *kind,
+					  int code, const char *unit, int i);
+  extern int pt_eval_prop_self_check_ops (void);
+  extern int pt_eval_prop_func_allow_default (int fcode);
+  extern int pt_eval_prop_self_check_funcs (void);
+  extern bool pt_is_expr_wrapped_fcode (FUNC_CODE function_type);
+  extern bool pt_op_reads_statement_clock (PT_OP_TYPE op, const PT_NODE * arg1);
+  extern int pt_get_expr_tree_si_requirement (const PT_NODE * node);
+  extern bool pt_op_reads_client_value (PT_OP_TYPE op);
+  extern bool pt_expr_tree_reads_client_value (PARSER_CONTEXT * parser, PT_NODE * tree);
 
   extern void pt_report_to_ersys (const PARSER_CONTEXT * parser, const PT_ERROR_TYPE error_type);
 
@@ -207,6 +224,7 @@ extern "C"
 						   DB_DEFAULT_EXPR_TYPE expr_type);
   extern PT_NODE *pt_make_data_default_expr_node (PARSER_CONTEXT * parser, PT_NODE * expr);
   extern PT_OP_TYPE pt_op_type_from_default_expr_type (DB_DEFAULT_EXPR_TYPE expr_type);
+  extern DB_DEFAULT_EXPR_TYPE pt_default_expr_type_from_op (PT_OP_TYPE op);
 
   extern int pt_associate_label_with_value_check_reference (const char *label, DB_VALUE * val);
   extern DB_VALUE *pt_find_value_of_label (const char *label);
@@ -226,6 +244,7 @@ extern "C"
   extern PT_NODE *pt_add_column_oid (PARSER_CONTEXT * parser, PT_NODE * stmt);
   extern PT_NODE *pt_add_row_classoid_name (PARSER_CONTEXT * parser, PT_NODE * statement, int server_op);
 
+  extern void pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern PT_NODE *pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern bool pt_is_locked_class_name (const char *name);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement);
@@ -266,13 +285,15 @@ extern "C"
 			      PT_NODE * elem_type_list);
   extern int pt_coerce_value_explicit (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest,
 				       PT_TYPE_ENUM desired_type, PT_NODE * elem_type_list);
+  extern int pt_coerce_value_w_precision (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest,
+					  PT_TYPE_ENUM desired_type, PT_NODE * elem_type_list);
   extern int pt_coerce_value_for_default_value (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest,
 						PT_TYPE_ENUM desired_type, PT_NODE * elem_type_list,
-						DB_DEFAULT_EXPR_TYPE default_expr_type, bool check_string_precision);
+						bool check_string_precision);
   extern PT_NODE *pt_wrap_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE_ENUM new_type, int p, int s,
 					PT_NODE * desired_dt);
   extern PT_NODE *pt_wrap_collection_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE_ENUM set_type,
-						   PT_NODE * set_data, bool for_collation);
+						   PT_NODE * set_data, bool for_collation, bool from_members);
   extern int pt_wrap_select_list_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * query, PT_TYPE_ENUM new_type, int p,
 					       int s, PT_NODE * data_type, bool force_wrap);
 
@@ -356,6 +377,7 @@ extern "C"
 				     SEMANTIC_CHK_INFO * sc_info);
 
   extern PT_NODE *pt_resolve_names (PARSER_CONTEXT * parser, PT_NODE * statement, SEMANTIC_CHK_INFO * sc_info);
+  extern void pt_mark_translated_default_clock (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern PT_NODE *pt_resolve_cte_specs (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
 
   extern PT_NODE *pt_resolve_using_index (PARSER_CONTEXT * parser, PT_NODE * index, PT_NODE * from, bool * is_ignore);
@@ -388,6 +410,7 @@ extern "C"
 					      PT_NODE * from);
   extern PT_NODE *pt_do_cnf (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
   extern PT_NODE *pt_find_entity (PARSER_CONTEXT * parser, const PT_NODE * scope, UINTPTR id);
+  extern PT_NODE *pt_find_click_counter_spec (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * arg);
   extern int pt_find_var (PT_NODE * p, PT_NODE ** result);
   extern PT_NODE *pt_dump (PT_NODE * node);
   extern MISC_OPERAND pt_misc_to_qp_misc_operand (PT_MISC_TYPE misc_specifier);
@@ -439,6 +462,7 @@ extern "C"
   extern PT_NODE *pt_bind_param_node (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
   extern int pt_statement_have_methods (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern int pt_str_compare (const char *p, const char *q, CASE_SENSITIVENESS case_flag);
+  extern int pt_str_compare_print (const char *p, const char *q);
   extern int pt_user_specified_name_compare (const char *p, const char *q);
 
   extern SORT_NULLS pt_to_null_ordering (PT_NODE * sort_spec);
@@ -545,6 +569,7 @@ extern "C"
   extern const char *pt_qualifier_part (const PT_NODE * tbl);
 #endif
   extern PT_NODE *pt_right_part (const PT_NODE * expr);
+  extern PT_NODE *pt_eq_right_part (const PT_NODE * expr);
   extern PT_NODE *pt_get_end_path_node (PT_NODE * node);
   extern PT_NODE *pt_get_first_arg_ignore_prior (PT_NODE * node);
   extern bool pt_where_rejects_column_null (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * column,
@@ -596,7 +621,11 @@ extern "C"
   extern bool pt_is_orderby_for_upper_bound (PT_NODE * orderby_for);
   extern bool pt_has_orderby_for_with_predicate (PARSER_CONTEXT * parser, PT_NODE * node);
   extern void pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern char *pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char *buffer,
+					   int buffer_base, int start, int end, bool resolved);
+  extern bool pt_trigger_text_is_update_object (const char *text);
   extern void pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern int pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, const char *label);
   extern void pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind, int pos,
 					 PT_NODE * columns, bool qualify);
   extern bool pt_has_inst_or_orderby_num_in_where (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -653,6 +682,7 @@ extern "C"
   extern PT_NODE *pt_classify_host_var_positions (PARSER_CONTEXT * parser, PT_NODE * statement,
 						  PT_NODE_WALK_FUNCTION pre, void *pre_arg);
   extern TP_DOMAIN *pt_host_var_value_domain (PARSER_CONTEXT * parser, int index);
+  extern bool pt_type_host_var_by_value (PARSER_CONTEXT * parser, PT_NODE * hv);
   extern TP_DOMAIN *pt_host_var_sent_domain (PARSER_CONTEXT * parser, int index, TP_DOMAIN * expected);
   extern bool pt_is_derived_host_var (const PARSER_CONTEXT * parser, int index);
   extern bool pt_is_padded_host_var (const PARSER_CONTEXT * parser, int index);
@@ -663,6 +693,8 @@ extern "C"
 					   PT_NODE * grandparent);
   extern const char *pt_host_var_coerce_target (const PARSER_CONTEXT * parser, int index, DB_TYPE type,
 						const char *target, char *buf, int size);
+  extern void pt_host_var_coerce_error (PARSER_CONTEXT * parser, PT_NODE * node, TP_DOMAIN_STATUS status,
+					DB_TYPE target_type, int index, DB_TYPE value_type, const char *target);
   extern bool pt_cast_bind_copy_value (const DB_VALUE * source, DB_VALUE * dest, const TP_DOMAIN * domain);
   extern int pt_set_derived_host_variable (PARSER_CONTEXT * parser, int index, const DB_VALUE * source);
   extern void pt_set_agnostic_host_variable (const DB_VALUE * val, DB_VALUE * hv);
@@ -671,6 +703,10 @@ extern "C"
 					 bool bind_is_lhs, TP_DOMAIN ** target);
   extern TP_DOMAIN *pt_bind_operand_target (PARSER_CONTEXT * parser, const TP_DOMAIN * bind_domain, PT_NODE * hv,
 					    PT_NODE * parent, PT_NODE * grandparent);
+  extern bool pt_is_internal_lob_direct_source_expr (const PT_NODE * node);
+  extern bool pt_is_internal_lob_file_source_expr (const PT_NODE * node);
+  extern int pt_fold_internal_lob_direct_source_values (PARSER_CONTEXT * parser, PT_NODE ** values);
+  extern int pt_fold_internal_lob_direct_source_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
   extern void pt_copy_statement_flags (PT_NODE * source, PT_NODE * destination);
   extern void pt_set_fill_default_in_path_expression (PT_NODE * node);
   extern PT_NODE *pt_dup_key_update_stmt (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * assignment);
@@ -774,12 +810,17 @@ extern "C"
 
   extern PT_NODE *pt_has_non_groupby_column_node (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 						  int *continue_walk);
-  extern void pt_get_default_expression_from_data_default_node (PARSER_CONTEXT * parser, PT_NODE * data_default_node,
-								DB_DEFAULT_EXPR * default_expr);
-  extern void pt_get_default_expression_from_string (PARSER_CONTEXT * parser, const char *str, const int str_size,
-						     DB_DEFAULT_EXPR * default_expr);
-  extern PT_NODE *pt_make_default_value_tree_from_default_expr (PARSER_CONTEXT * parser,
-								const DB_DEFAULT_EXPR * default_expr);
+  extern int pt_compact_default_tree_to_stream (PARSER_CONTEXT * parser, PT_NODE * expr, char **stream,
+						int *stream_size);
+  extern PT_NODE *pt_compact_default_tree_from_stream (PARSER_CONTEXT * parser, const char *stream, int stream_size);
+  extern int pt_compact_default_tree_properties (const char *stream, int stream_size, PT_VOLATILITY * volatility,
+						 int *si_requirement);
+  extern PT_NODE *pt_cdt_registry_tree (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_VOLATILITY * volatility);
+  extern PT_NODE *pt_cdt_registry_tree_copy (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_NODE * err_node,
+					     PT_VOLATILITY * volatility);
+  extern void pt_cdt_registry_free (PARSER_CONTEXT * parser);
+  extern bool pt_omitted_defaults_read_client (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern PT_NODE *pt_own_default_tree (PT_NODE * value);
   extern PT_NODE *pt_has_name_oid (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
   extern int pt_check_dblink_password (PARSER_CONTEXT * parser, const char *passwd, char *cipher, int ciper_size);
@@ -802,6 +843,7 @@ extern "C"
   extern void pt_free_dblink_remote_cols (PARSER_CONTEXT * parser);
   extern int pt_check_dblink_column_alias (PARSER_CONTEXT * parser, PT_NODE * dblink);
   extern int pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name);
+  extern bool pt_dblink_is_remote_col_name (PT_NODE * dblink, const char *col_name);
   extern PT_DBLINK_VALUE_CLASS pt_dblink_dml_classify_value (PT_NODE * value, PT_NODE * target, PT_NODE * source);
   extern bool pt_dblink_type_is_unreadable (PT_TYPE_ENUM type);
   extern bool pt_dblink_dml_has_marked_literal (PT_NODE * value);

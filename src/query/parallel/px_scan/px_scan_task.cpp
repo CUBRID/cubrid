@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -99,6 +98,9 @@ namespace parallel_scan
     thread_ref.conn_entry = m_parent_thread_p->conn_entry;
     thread_ref.tran_index = m_parent_thread_p->tran_index;
     thread_ref.on_trace = m_parent_thread_p->on_trace;
+    /* ;plan detail: trace_handler::add_expr_compile_dump () reports this clone's compiled programs only under it, and
+     * the worker's entry starts with it off (CBRD-28748); finalize () turns it off again for the next task */
+    thread_ref.trace_plan_detail = m_parent_thread_p->trace_plan_detail;
 
     /* the worker keeps its own statistics whenever anyone reads them, trace or not; finalize () hands them over */
     if (perfmon_parallel_stats_needed (&thread_ref))
@@ -567,6 +569,8 @@ namespace parallel_scan
 	m_trace_handler->add_px_stats (thread_ref.m_px_stats);
       }
     perfmon_destroy_parallel_stats (&thread_ref);
+    /* the worker goes back to the pool: the next task sets its own (initialize ()) */
+    thread_ref.trace_plan_detail = false;
 
     return NO_ERROR;
   }
@@ -639,6 +643,25 @@ namespace parallel_scan
 	    return ER_FAILED;
 	  }
 	pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
+      }
+
+    /* which output columns stream is decided per execution on the main thread's XASL; follow it, set or cleared */
+    if (m_orig_xasl != nullptr && m_orig_xasl->outptr_list != nullptr && m_xasl->outptr_list != nullptr)
+      {
+	REGU_VARIABLE_LIST src = m_orig_xasl->outptr_list->valptrp;
+	REGU_VARIABLE_LIST dst = m_xasl->outptr_list->valptrp;
+
+	for (; src != nullptr && dst != nullptr; src = src->next, dst = dst->next)
+	  {
+	    if (REGU_VARIABLE_IS_FLAGED (&src->value, REGU_VARIABLE_INTERNAL_LOB_STREAM))
+	      {
+		REGU_VARIABLE_SET_FLAG (&dst->value, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	      }
+	    else
+	      {
+		REGU_VARIABLE_CLEAR_FLAG (&dst->value, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	      }
+	  }
       }
 
     /* the agg-expr marking is the clone's unpack's (stx_mark_aggregate_operands) */
@@ -799,6 +822,12 @@ namespace parallel_scan
 			    m_scan_id->scan_stats.read_rows += hsidp->batch->n_rows;
 			    m_scan_id->scan_stats.qualified_rows += hsidp->batch->n_sel;
 			  }
+		      }
+		    else if (rc == EXPR_BATCH_FALLBACK)
+		      {
+			/* the chunk's cause for the row path, the trace's "last:" (add_trace ()), as the serial scan
+			 * keeps it (scan_batch_iter_next ()) */
+			hsidp->batch_why_not = expr_batch_fallback_why (hsidp->batch_plan);
 		      }
 		  }
 		if (scan_code == S_ERROR || (rc != NO_ERROR && rc != EXPR_BATCH_FALLBACK))
