@@ -339,6 +339,7 @@ extern int cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, const
 extern int cdc_get_loginfo_metadata (LOG_LSA * lsa, int *length, int *num_log_info);
 
 extern int cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
+extern void cdc_drop_other_position_job (const LOG_LSA * lsa);
 extern bool cdc_is_call_start (const LOG_LSA * lsa);
 extern int cdc_wait_job (THREAD_ENTRY * thread_p, CDC_JOB_KIND kind, LOG_LSA * lsa, time_t * time_p,
 			 const struct timespec *request_time);

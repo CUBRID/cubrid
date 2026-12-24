@@ -14118,6 +14118,8 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
     }
   session_locked = true;
 
+  cdc_drop_other_position_job (&start_lsa);
+
   if (LSA_ISNULL (&cdc_Gl.consumer.next_lsa))
     {
       /* if server is restarted while cdc is running, and client immediately calls extraction without scdc_find_lsa() */

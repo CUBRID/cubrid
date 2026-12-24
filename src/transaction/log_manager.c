@@ -17607,10 +17607,10 @@ cdc_advance_arv_keep_lsa (const LOG_LSA * keep_lsa)
 /*
  * cdc_try_advance_arv_keep_lsa - cdc_advance_arv_keep_lsa () for a request, which does not wait long for LOG_CS
  *
- * return: false if LOG_CS stays taken or the header has to change: the producer is to do it (CDC_JOB_KEEP)
+ * return: false if the bundle must not be handed out before the producer has changed the header (CDC_JOB_KEEP)
  *
- * NOTE: Called with the session locked, so it gives up after some milliseconds. A log flush holds LOG_CS shorter than
- *       that, and going through the producer for it would stop the producer once per bundle.
+ * NOTE: Called with the session locked, so it gives up after some milliseconds. When LOG_CS stays taken, what is kept
+ *       already is enough for a bundle at or after arv_keep_lsa: a later bundle advances it.
  */
 static bool
 cdc_try_advance_arv_keep_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_start_lsa)
@@ -17626,7 +17626,11 @@ cdc_try_advance_arv_keep_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_st
     {
       if (tries++ >= max_tries)
 	{
-	  return false;
+	  /* Read without LOG_CS: only the producer moves arv_keep_lsa back, which keeps more, or clears it, which it does
+	   * before it produces anything for the session. */
+	  const LOG_LSA kept_lsa = cdc_Gl.arv_keep_lsa;
+
+	  return LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr) && !LSA_ISNULL (&kept_lsa) && LSA_GE (&keep_lsa, &kept_lsa);
 	}
       thread_sleep (1);
     }
@@ -19729,6 +19733,22 @@ cdc_wait_job (THREAD_ENTRY * thread_p, CDC_JOB_KIND kind, LOG_LSA * lsa, time_t 
 }
 
 /*
+ * cdc_drop_other_position_job - Drop a job to go on from another position than the one the client asks for now
+ *
+ * NOTE: Called with the session locked. Such a job goes on after its request timed out. Done later, it would take the
+ *       session away from the position the client has gone on from.
+ */
+void
+cdc_drop_other_position_job (const LOG_LSA * lsa)
+{
+  if ((cdc_Gl.job.kind == CDC_JOB_START || cdc_Gl.job.kind == CDC_JOB_RESTART) && !cdc_Gl.job.done
+      && !LSA_EQ (&cdc_Gl.job.lsa, lsa))
+    {
+      cdc_drop_job ();
+    }
+}
+
+/*
  * cdc_is_call_start - Is lsa the start of the client's extraction call, which the client asks for again after the call
  *                     failed in the middle of a LOB value?
  *
@@ -20204,12 +20224,13 @@ wait_for_queue:
       LSA_COPY (&cdc_Gl.consumer.call_start_lsa, start_lsa);
       cdc_Gl.consumer.call_items = 0;
     }
-  /* The start of the call stays kept, on disk, before the bundle is handed out. LOG_CS may be taken for as long as a
-   * backup copies the active log, so this request does not wait for it: the producer does, and the bundle stays in the
+  /* The start of the call stays kept, on disk, before the bundle is handed out. If the header has to change for it, the
+   * producer does it, as LOG_CS may be taken for as long as a backup copies the active log; the bundle stays in the
    * queue if that takes too long. */
   if (!cdc_try_advance_arv_keep_lsa (thread_p, &cdc_Gl.consumer.call_start_lsa))
     {
-      LOG_LSA keep_from = cdc_Gl.consumer.call_start_lsa;
+      /* worked out here: when the producer comes to it, the session may have gone on, and no longer know it */
+      LOG_LSA keep_from = cdc_keep_lsa_of (&cdc_Gl.consumer.call_start_lsa);
       int error_code = cdc_wait_job (thread_p, CDC_JOB_KEEP, &keep_from, NULL, request_time);
 
       if (error_code != NO_ERROR)
