@@ -9919,15 +9919,18 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		{
 		  const char *corr_col = mq_dblink_extract_col_name (parser, remote_expr);
 
+		  bool remote_name = (corr_col != NULL && pt_dblink_is_remote_col_name (derived_table, corr_col));
+
 		  /* Cross-codeset guard: a character key whose remote-side codeset differs
 		   * from the local outer codeset must not be pushed.  The outer value is bound as
 		   * a host variable in the local codeset, so a remote comparison against a
 		   * different-codeset column does a wrong raw-byte comparison and silently drops
 		   * rows.  Local evaluation is correct instead: the dblink fetch transcodes the
 		   * remote value into the local codeset, so the IN/EXISTS/JOIN comparison runs on
-		   * matching codesets.  Only a character key needs the codeset lookup below. */
+		   * matching codesets.  Only a character key needs the codeset lookup below.
+		   * The lookup runs only when remote_name holds, so it reads the key's own column. */
 		  bool cross_codeset = false;
-		  if (PT_IS_CHAR_STRING_TYPE (outer_expr->type_enum))
+		  if (remote_name && PT_IS_CHAR_STRING_TYPE (outer_expr->type_enum))
 		    {
 		      /* How this remote column's characters are encoded at the far end: on a
 		       * CUBRID remote the column's own codeset, on a gateway always UTF-8 - the
@@ -9952,13 +9955,13 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		      cross_codeset = (remote_cs < 0 || outer_cs < 0 || remote_cs != outer_cs);
 		    }
 
-		  if (corr_col != NULL && !cross_codeset)
+		  if (remote_name && !cross_codeset)
 		    {
 		      dinfo->corr_key_col_names[dinfo->corr_key_count] = corr_col;
 		      dinfo->corr_key_count++;
 		    }
-		  /* else: cross-codeset key, or no column name -> leave keys cleared (already
-		   * done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
+		  /* else: cross-codeset key, renamed column, or no column name -> leave keys cleared
+		   * (already done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
 		}
 	    }
 
@@ -17862,8 +17865,7 @@ mq_follow_selected_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_obje
 	}
       else
 	{
-	  has_own = (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE
-		     || !DB_IS_NULL (&att->default_value.value));
+	  has_own = SM_DEFAULT_SUPPLIES_VALUE (&att->default_value);
 	}
       if (entry->is_vclass == 0 || has_own)
 	{

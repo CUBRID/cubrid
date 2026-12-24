@@ -89,7 +89,12 @@ OWFS maintains backend connection handles behind a mutex and parses path tokens 
 [elo.c](../../object/elo.c), [lob_locator.cpp](../../object/lob_locator.cpp), and the transaction locator state track
 transactional creates, deletes, and renames through commit, abort, and savepoint rollback. The raw `es_*` operations
 do not provide that transaction protocol. At server commit, `LOB_PERMANENT_DELETED` cleanup notifies vacuum; standalone
-deletes the file directly. Preserve the locator states and rollback name restoration in
+deletes the file directly. A savepoint or statement rollback forgets a `LOB_TRANSIENT_DELETED` entry made after the
+savepoint without deleting the file, because the rollback restores the row that refers to it. When a row binds such a
+locator again after a savepoint, the entry keeps the deletion as its bottom state, so that a rollback to that savepoint
+brings back the deletion and a whole rollback keeps the file. Deleting it again keeps `LOB_TRANSIENT_DELETED`, so that
+no later binding renames a file that a restored row refers to. Preserve the locator
+states, this rule, and rollback name restoration in
 `tx_lob_locator_clear()` in [transaction_transient.cpp](../../transaction/transaction_transient.cpp).
 
 ## Gotchas

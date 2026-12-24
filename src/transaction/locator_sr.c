@@ -9988,6 +9988,8 @@ locator_force_for_multi_update (THREAD_ENTRY * thread_p, LC_COPYAREA * force_are
 	      repl_info = REPL_INFO_TYPE_RBR_NORMAL;
 	    }
 	  has_index = LC_ONEOBJ_GET_INDEX_FLAG (obj);
+	  /* the supplemental log of each row tells whether a trigger made its change, as for a single row */
+	  thread_p->trigger_involved = LC_ONEOBJ_IS_TRIGGER_INVOLVED (obj);
 
 	  scan_cache.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
 	  if (scan_cache.mvcc_snapshot == NULL)
@@ -10038,6 +10040,7 @@ locator_force_for_multi_update (THREAD_ENTRY * thread_p, LC_COPYAREA * force_are
 	      goto error;
 	    }
 	}			/* end-for */
+      thread_p->trigger_involved = false;
 
       if (scan_cache.m_index_stats != NULL)
 	{
@@ -10072,6 +10075,8 @@ locator_force_for_multi_update (THREAD_ENTRY * thread_p, LC_COPYAREA * force_are
   return error_code;
 
 error:
+  thread_p->trigger_involved = false;
+
   if (scan_cache_inited)
     {
       locator_end_force_scan_cache (thread_p, &scan_cache);
@@ -11165,12 +11170,14 @@ xlocator_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, int num_ignor
     }
 
   thread_p->serial_restart = false;
+  thread_p->trigger_involved = false;
   (void) xtran_server_end_topop (thread_p, LOG_RESULT_TOPOP_ATTACH_TO_OUTER, &lsa);
 
   return error_code;
 
 error:
   thread_p->serial_restart = false;
+  thread_p->trigger_involved = false;
 
   /* The reevaluation at update phase of update is currently disabled */
   assert (error_code != ER_MVCC_NOT_SATISFIED_REEVALUATION);
@@ -17353,6 +17360,8 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
   assert (tdes != NULL);
 
   PGBUF_INIT_WATCHER (&old_page_watcher, PGBUF_ORDERED_RANK_UNDEFINED, PGBUF_ORDERED_NULL_HFID);
+  /* exit: checks scan_cache.page_watcher even when no partition scan has been started yet */
+  PGBUF_INIT_WATCHER (&scan_cache.page_watcher, PGBUF_ORDERED_RANK_UNDEFINED, PGBUF_ORDERED_NULL_HFID);
 
   error = heap_get_class_hfid (thread_p, class_oid, &class_hfid, NULL);
   if (error != NO_ERROR)

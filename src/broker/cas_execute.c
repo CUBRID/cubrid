@@ -193,6 +193,8 @@ static DB_DOMAIN *column_domain (DB_QUERY_TYPE * col, const T_QUERY_RESULT * q_r
 static bool column_types_vary (const T_QUERY_RESULT * q_result, T_BROKER_VERSION client_version);
 static void note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, int count);
 static void keep_internal_lob_uploads_for_retry (T_SRV_HANDLE * srv_handle);
+static int check_internal_lob_content_binds (DB_SESSION * session, int stmt_id, int num_bind, void **argv,
+					     DB_VALUE * values);
 static INT64 internal_lob_upload_token (DB_VALUE * value);
 static int cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitive_flag, DB_OBJECT * obj,
 		      T_NET_BUF * net_buf);
@@ -325,6 +327,9 @@ static void ux_database_shutdown_for_reconnect (void);
 static void ux_note_executed (int stmt_type);
 
 static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values);
+static int check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_statements);
+static void log_skipped_statements (unsigned int seq_num, const char *func_name, int num_statements);
+static bool has_only_queries (DB_SESSION * session);
 static int check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag, bool may_refuse);
 static int compile_and_check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag);
 static int compile_original_with_values (T_SRV_HANDLE * srv_handle, int num_bind, DB_VALUE * value_list, int num_skip,
@@ -1718,6 +1723,7 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 	  err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
 	  goto prepare_error;
 	}
+      srv_handle->num_statements = db_statement_count (session);
 
       /* "? =" of the return value was cut off before parsing: add it back */
       num_markers = get_num_markers_from_parser (session) + is_first_out;
@@ -1781,10 +1787,13 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
     }
   /* take the marker count from the parse, before compiling (see get_num_markers_from_parser) */
   num_markers = get_num_markers_from_parser (session);
-  err_code = db_check_driver_multiple_statements (session);
-  if (err_code != NO_ERROR)
+  srv_handle->num_statements = db_statement_count (session);
+  srv_handle->compiles_with_values = db_driver_compiles_with_values (session);
+  if (db_driver_text_executes_prepared (session))
     {
-      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+      /* CBRD-27763: the EXECUTE would replace the bound values of the statements after it */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_MULTIPLE_STATEMENT, 0);
+      err_code = ERROR_INFO_SET (ER_IT_MULTIPLE_STATEMENT, DBMS_ERROR_INDICATOR);
       goto prepare_error;
     }
 
@@ -1840,7 +1849,9 @@ prepare_compiled:
   else
     {
       stmt_type = db_get_statement_type (session, stmt_id);
-      srv_handle->is_prepared = TRUE;
+      /* CBRD-27763: the first statement compiled, for its errors and its columns; every execution of a text that
+       * compiles with values opens the text again (ux_execute_all ()) */
+      srv_handle->is_prepared = srv_handle->compiles_with_values ? FALSE : TRUE;
     }
 prepare_result_set:
   srv_handle->num_markers = num_markers;
@@ -2159,6 +2170,18 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       session = (DB_SESSION *) srv_handle->session;
     }
 
+  srv_handle->unexecuted_statements = 0;
+  if (srv_handle->num_statements > 1)
+    {
+      /* only the first statement runs here (no CCI_EXEC_QUERY_ALL) */
+      err_code = check_unexecuted_statements (srv_handle, 0, srv_handle->num_statements);
+      if (err_code != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  goto execute_error;
+	}
+    }
+
   num_bind = srv_handle->num_markers;
 
   if (num_bind > 0)
@@ -2251,6 +2274,15 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	}
 
       stmt_id = srv_handle->q_result->stmt_id;
+    }
+
+  if (num_bind > 0)
+    {
+      err_code = check_internal_lob_content_binds (session, stmt_id, num_bind, argv, value_list);
+      if (err_code < 0)
+	{
+	  goto execute_error;
+	}
     }
 
   db_session_set_holdable ((DB_SESSION *) srv_handle->session, srv_handle->is_holdable);
@@ -2580,13 +2612,14 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
   q_res_idx = 0;
   db_rewind_statement (session);
-  if (!srv_handle->auto_commit_mode && db_statement_count (session) > 1)
+  if (db_statement_count (session) > 1 && (!srv_handle->auto_commit_mode || !has_only_queries (session)))
     {
+      /* CBRD-27763: in auto-commit too, for the retry of CAS_ER_STMT_POOLING below.  a text of queries only has
+       * nothing to undo there, and the savepoint would make its commit flush the log */
       static unsigned long long savepoint_count = 0;
 
       snprintf (savepoint, BROKER_PATH_MAX, "__MSS$%20lld__", savepoint_count++);
-      db_savepoint_transaction (savepoint);
-      is_savepoint = TRUE;
+      is_savepoint = (db_savepoint_transaction (savepoint) == NO_ERROR) ? TRUE : FALSE;
     }
 
   while (1)
@@ -2652,6 +2685,15 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	    }
 	}
 
+      if (num_bind > 0)
+	{
+	  err_code = check_internal_lob_content_binds (session, stmt_id, num_bind, argv, value_list);
+	  if (err_code < 0)
+	    {
+	      goto execute_all_error;
+	    }
+	}
+
       db_session_set_holdable ((DB_SESSION *) srv_handle->session, srv_handle->is_holdable);
       srv_handle->is_from_current_transaction = true;
 
@@ -2681,13 +2723,24 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
       if (n < 0)
 	{
+	  err_code = ERROR_INFO_SET (n, DBMS_ERROR_INDICATOR);
+
 	  if (srv_handle->is_pooled && (n == ER_QPROC_INVALID_XASLNODE || n == ER_HEAP_UNKNOWN_OBJECT))
 	    {
-	      err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
-	      goto execute_all_error;
+	      /* CBRD-27763: the driver prepares and runs the whole text again after CAS_ER_STMT_POOLING, and the
+	       * auto-commit is not rolled back for it, so the statements that already ran are undone first.  if they
+	       * cannot be, the error is returned as it is.  without a savepoint, there must be nothing to undo: a query
+	       * may have changed data too (a click counter). */
+	      if (is_first_stmt == TRUE)
+		{
+		  err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
+		}
+	      else if (is_savepoint ? db_abort_to_savepoint (savepoint) == NO_ERROR : !tran_has_updated ())
+		{
+		  is_savepoint = FALSE;
+		  err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
+		}
 	    }
-
-	  err_code = ERROR_INFO_SET (n, DBMS_ERROR_INDICATOR);
 	  goto execute_all_error;
 	}
       else if (clt_cache_time && db_is_client_cache_reusable (result))
@@ -2798,6 +2851,11 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
       srv_handle->has_column_signature = false;
       srv_handle->columns_in_execute_reply = true;
     }
+  else if (db_statement_count (session) > 1 && !srv_handle->compiles_with_values)
+    {
+      /* CBRD-27763: prepared again after an execution that failed (execute_all_error) */
+      srv_handle->is_prepared = TRUE;
+    }
 
   if (do_commit_after_execute (*srv_handle))
     {
@@ -2874,6 +2932,13 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 execute_all_error:
   NET_BUF_ERR_SET (net_buf);
 
+  if (session != NULL && db_statement_count (session) > 1)
+    {
+      /* CBRD-27763: the session stays at the statement that failed, and the next execution would go on after it: that
+       * one opens the text again and starts from the first statement */
+      srv_handle->is_prepared = FALSE;
+    }
+
   ux_stream_give_up_after_error ();
   keep_internal_lob_uploads_for_retry (srv_handle);
 
@@ -2912,7 +2977,7 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 {
   int err_code;
   DB_VALUE *value_list = NULL, *out_vals;
-  int num_bind;
+  int num_bind = 0;
   int i, j;
   int n;
   int stmt_id;
@@ -2929,6 +2994,19 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
   hm_qresult_end (srv_handle, FALSE);
   srv_handle->is_from_current_transaction = true;
   session = (DB_SESSION *) srv_handle->session;
+
+  srv_handle->unexecuted_statements = 0;
+  if (srv_handle->num_statements > 1)
+    {
+      /* only the CALL runs here, with CCI_EXEC_QUERY_ALL too */
+      err_code = check_unexecuted_statements (srv_handle, 0, srv_handle->num_statements);
+      if (err_code != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  goto execute_error;
+	}
+    }
+
   num_bind = srv_handle->num_markers;
 
   if (num_bind > 0)
@@ -3165,6 +3243,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
   int query_index;
   int err_code, sql_size, res_count, stmt_id;
   int num_query_offset;
+  int num_statements = 0;
   bool use_plan_cache, use_query_cache;
   char *sql_stmt, *err_msg;
   char stmt_type;
@@ -3204,6 +3283,14 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	{
 	  assert (session->parser);
 	  cas_log_compile_end_write_query_string_nonl (sql_stmt, strlen (sql_stmt), &session->parser->hide_pwd_info);
+	}
+
+      /* a query of the batch runs only its first statement: ERROR refuses it here, before it compiles, and batch_error
+       * reports the error set; IGNORE notes it once the query has run */
+      num_statements = db_statement_count (session);
+      if (num_statements > 1 && check_unexecuted_statements (NULL, query_index + 1, num_statements) != NO_ERROR)
+	{
+	  goto batch_error;
 	}
 
       SQL_LOG2_COMPILE_BEGIN (as_info->cur_sql_log2, sql_stmt);
@@ -3268,6 +3355,15 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	{
 	  db_query_end (result);
 	  goto batch_error;
+	}
+
+      if (num_statements > 1)
+	{
+	  /* MULTI_STATEMENT_UNEXECUTED=IGNORE: the first statement ran */
+	  char batch_name[32];
+
+	  snprintf (batch_name, sizeof (batch_name), "batch %d", query_index + 1);
+	  log_skipped_statements (0, batch_name, num_statements);
 	}
 
       /* success; peek the values in tuples */
@@ -3405,7 +3501,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
   DB_OBJECT *ins_obj_p;
   T_BROKER_VERSION client_version = req_info->client_version;
   int retried_query_num = 0;
-  void **remap_argv = NULL;	/* rewritten bind vector (query replace); freed after make_bind_value */
+  void **remap_argv = NULL;	/* rewritten bind vector (query replace); freed at the end, as argv may point to it */
   int failed_rows = 0;		/* rows that errored in this batch */
   int qr_rep_err = 0;		/* representative error: the first failed row's */
   int input_stride;		/* bind values consumed per row */
@@ -3421,6 +3517,18 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
       net_buf_cp_int (net_buf, 0, NULL);	/* result code */
       net_buf_cp_int (net_buf, 0, NULL);	/* num_query */
       goto return_success;
+    }
+
+  srv_handle->unexecuted_statements = 0;
+  if (srv_handle->num_statements > 1)
+    {
+      /* each row runs only the first statement */
+      err_code = check_unexecuted_statements (srv_handle, 0, srv_handle->num_statements);
+      if (err_code != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  goto execute_array_error;
+	}
     }
 
   hm_qresult_end (srv_handle, FALSE);
@@ -3532,8 +3640,8 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	}
     }
 
+  /* value_list now owns the bind values, but argv may be remap_argv: the bind check of each row reads its types */
   err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL, true);
-  FREE_MEM (remap_argv);	/* value_list now owns the bind values */
   if (err_code < 0)
     {
       goto execute_array_error;
@@ -3596,6 +3704,13 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	    {
 	      goto exec_db_error;
 	    }
+	}
+
+      if (num_markers > 0
+	  && check_internal_lob_content_binds (session, stmt_id, num_markers, argv + 2 * first_value,
+					       &value_list[first_value]) < 0)
+	{
+	  goto exec_db_error;
 	}
 
       err_code = db_set_statement_auto_commit (session, srv_handle->auto_commit_mode);
@@ -3826,6 +3941,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	}
       FREE_MEM (value_list);
     }
+  FREE_MEM (remap_argv);
 
 return_success:
   if (DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V5))
@@ -3860,6 +3976,7 @@ execute_array_error:
 	}
       FREE_MEM (value_list);
     }
+  FREE_MEM (remap_argv);
   return err_code;
 }
 
@@ -4630,6 +4747,29 @@ note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, i
   FREE_MEM (tokens);
 }
 
+/* A BLOB/CLOB bound with its content (CCI_U_TYPE_BLOB/CLOB) goes only to a LOB column, as an upload does */
+static int
+check_internal_lob_content_binds (DB_SESSION * session, int stmt_id, int num_bind, void **argv, DB_VALUE * values)
+{
+  char type;
+  int i, err;
+
+  for (i = 0; i < num_bind; i++)
+    {
+      net_arg_get_char (type, argv[2 * i]);
+      if ((type != CCI_U_TYPE_BLOB && type != CCI_U_TYPE_CLOB) || DB_IS_NULL (&values[i]))
+	{
+	  continue;
+	}
+      err = db_check_internal_lob_content_bind (session, stmt_id, i);
+      if (err != NO_ERROR)
+	{
+	  return ERROR_INFO_SET (err, DBMS_ERROR_INDICATOR);
+	}
+    }
+  return NO_ERROR;
+}
+
 /* On CAS_ER_STMT_POOLING the driver closes this statement and runs the same bindings on a re-prepared one: the
  * uploads go with the bindings, so closing this statement must not release them. */
 static void
@@ -5155,8 +5295,6 @@ get_column_default_as_string (DB_ATTRIBUTE * attr, bool * alloc)
   DB_VALUE *def = NULL;
   int err;
   char *default_value_string = NULL;
-  const char *default_value_expr_type_string = NULL, *default_expr_format = NULL;
-  const char *default_value_expr_op_string = NULL;
 
   *alloc = false;
 
@@ -5167,49 +5305,11 @@ get_column_default_as_string (DB_ATTRIBUTE * attr, bool * alloc)
       return default_value_string;
     }
 
-  default_value_expr_type_string = db_default_expression_string (attr->default_value.default_expr.default_expr_type);
-  if (default_value_expr_type_string != NULL)
+  if (DB_HAS_DEFAULT_EXPR (&attr->default_value.default_expr))
     {
-      /* default expression case */
-      int len;
-
-      if (attr->default_value.default_expr.default_expr_op != NULL_DEFAULT_EXPRESSION_OPERATOR)
-	{
-	  /* We now accept only T_TO_CHAR for attr->default_value.default_expr.default_expr_op */
-
-	  default_value_expr_op_string = "TO_CHAR";	/* FIXME - remove this hard code */
-	}
-
-      default_expr_format = attr->default_value.default_expr.default_expr_format;
-      len = ((default_value_expr_op_string ? strlen (default_value_expr_op_string) : 0)
-	     + 6 /* parenthesis, a comma, a blank and quotes */  + strlen (default_value_expr_type_string)
-	     + (default_expr_format ? strlen (default_expr_format) : 0));
-
-      default_value_string = (char *) malloc (len + 1);
-      if (default_value_string == NULL)
-	{
-	  return NULL;
-	}
-      *alloc = true;
-
-      if (default_value_expr_op_string != NULL)
-	{
-	  if (default_expr_format)
-	    {
-	      snprintf (default_value_string, len + 1, "%s(%s, \'%s\')",
-			default_value_expr_op_string, default_value_expr_type_string, default_expr_format);
-	    }
-	  else
-	    {
-	      snprintf (default_value_string, len + 1, "%s(%s)",
-			default_value_expr_op_string, default_value_expr_type_string);
-	    }
-	}
-      else
-	{
-	  strcpy (default_value_string, default_value_expr_type_string);
-	}
-
+      /* an expression DEFAULT is reported as its original text, like ;schema and the catalog views */
+      default_value_string = strdup (attr->default_value.default_expr.default_expr_text);
+      *alloc = (default_value_string != NULL);
       return default_value_string;
     }
 
@@ -5484,6 +5584,31 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	    db_string_put_cs_and_collation (&db_val, lang_get_client_charset (), lang_get_client_collation ());
 	    db_val.need_clear = is_composed;
 	  }
+      }
+      break;
+    case CCI_U_TYPE_BLOB:
+    case CCI_U_TYPE_CLOB:
+      {
+	/* the content itself, as a driver sends a small value; stored as it is, like an upload's bytes.  A NUL that
+	 * val_size counts follows it, as after a string: an argument of no bytes is a NULL */
+	char *value;
+	int val_size;
+
+	net_arg_get_str (&value, &val_size, net_value);
+	if (val_size <= 0 || val_size > INT_MAX / 8)
+	  {
+	    return ERROR_INFO_SET (CAS_ER_TYPE_CONVERSION, CAS_ERROR_INDICATOR);
+	  }
+	val_size--;
+	if (type == CCI_U_TYPE_BLOB)
+	  {
+	    err_code = db_make_blob (&db_val, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) value, val_size * 8);
+	  }
+	else
+	  {
+	    err_code = db_make_clob (&db_val, DB_MAX_LOB_PRECISION, value, val_size);
+	  }
+	coercion_flag = FALSE;
       }
       break;
     case CCI_U_TYPE_INTERNAL_BLOB_UPLOAD:
@@ -12502,6 +12627,125 @@ report_abnormal_host_status (int err_code)
 }
 
 /*
+ * check_unexecuted_statements () - CBRD-27763: an execution that runs only the first statement of a text of several
+ *   statements (execute without CCI_EXEC_QUERY_ALL, execute_call, execute_array, execute_batch) refuses the text when
+ *   MULTI_STATEMENT_UNEXECUTED is ERROR, and runs its first statement only when IGNORE
+ *
+ *   return: NO_ERROR, or ER_IT_MULTIPLE_STATEMENT (set)
+ *   srv_handle(in/out): the handle of the execution; NULL for a query of execute_batch
+ *   batch_no(in): the query of execute_batch, from 1; 0 for the others
+ *   num_statements(in): the statements of the text
+ *
+ *   note: broker_changer may change the parameter at any time, so an execution reads it here only, once, and the
+ *   handle keeps the decision (statements_refused).
+ *   the SQL log notes it after the line of the result (ux_log_unexecuted_statements ()), so that a line reading
+ *   "execute" stays the line that starts or ends an execution for the SQL log tools (broker_log_top,
+ *   broker_log_converter, ...).  a query of execute_batch has no result line: its error is logged here, and
+ *   execute_batch notes the statements IGNORE skipped.
+ */
+static int
+check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_statements)
+{
+  if (srv_handle != NULL)
+    {
+      srv_handle->unexecuted_statements = num_statements;
+      srv_handle->statements_refused = false;
+    }
+
+  if (shm_appl->multi_stmt_unexecuted == MULTI_STMT_UNEXECUTED_IGNORE)
+    {
+      return NO_ERROR;
+    }
+
+  if (srv_handle != NULL)
+    {
+      srv_handle->statements_refused = true;
+    }
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_MULTIPLE_STATEMENT, 0);
+  if (batch_no > 0)
+    {
+      cas_log_write2 ("%s", "");	/* ends the line of the query */
+      cas_log_write (0, false,
+		     "batch %d error:%d the text has %d statements, so none of them ran (MULTI_STATEMENT_UNEXECUTED=ERROR)",
+		     batch_no, ER_IT_MULTIPLE_STATEMENT, num_statements);
+    }
+  return ER_IT_MULTIPLE_STATEMENT;
+}
+
+/*
+ * has_only_queries () - CBRD-27763: whether every statement of the text is a query (SELECT or a set operation of them)
+ *
+ *   return: true if so
+ *   session(in): the session of the text; its statements need not be compiled
+ */
+static bool
+has_only_queries (DB_SESSION * session)
+{
+  for (int i = 0; i < db_statement_count (session); i++)
+    {
+      if (session->statements[i] == NULL || !PT_IS_QUERY_NODE_TYPE (session->statements[i]->node_type))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * log_skipped_statements () - CBRD-27763: note in the SQL log the statements an execution under
+ *   MULTI_STATEMENT_UNEXECUTED=IGNORE skipped
+ *
+ *   return: none
+ *   seq_num(in): the query sequence number of the SQL log
+ *   func_name(in): the execution: "execute", "execute_call", "execute_array" or "batch <n>"
+ *   num_statements(in): the statements of the text
+ */
+static void
+log_skipped_statements (unsigned int seq_num, const char *func_name, int num_statements)
+{
+  const char *per_row = (strcmp (func_name, "execute_array") == 0) ? " for each row" : "";
+
+  cas_log_write (seq_num, false,
+		 "warning: %s: the text has %d statements; only the first ran%s, the others were skipped"
+		 " (MULTI_STATEMENT_UNEXECUTED=IGNORE)", func_name, num_statements, per_row);
+}
+
+/*
+ * ux_log_unexecuted_statements () - CBRD-27763: after the result line of an execution, note in the SQL log that
+ *   MULTI_STATEMENT_UNEXECUTED refused its text (ERROR), or the statements it skipped (IGNORE)
+ *
+ *   return: none
+ *   srv_handle(in/out):
+ *   func_name(in): "execute", "execute_call" or "execute_array"
+ *   ret_code(in): the result of the execution; a first statement that failed under IGNORE has its error in the result
+ *                 line, and nothing is noted
+ */
+void
+ux_log_unexecuted_statements (T_SRV_HANDLE * srv_handle, const char *func_name, int ret_code)
+{
+  int num_statements;
+
+  if (srv_handle == NULL || srv_handle->unexecuted_statements <= 1)
+    {
+      return;
+    }
+
+  num_statements = srv_handle->unexecuted_statements;
+  srv_handle->unexecuted_statements = 0;
+
+  if (srv_handle->statements_refused)
+    {
+      cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false,
+		     "error: %s: the text has %d statements, so none of them ran (MULTI_STATEMENT_UNEXECUTED=ERROR)",
+		     func_name, num_statements);
+    }
+  else if (ret_code >= 0)
+    {
+      log_skipped_statements (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), func_name, num_statements);
+    }
+}
+
+/*
  * set_host_variables ()
  *
  *   return: error code or NO_ERROR
@@ -13063,6 +13307,7 @@ ux_stream_admits_request (int func_code)
     case CAS_FC_STREAM_READ_OPEN:
     case CAS_FC_STREAM_READ:
     case CAS_FC_STREAM_RELEASE:
+    case CAS_FC_INTERNAL_LOB_READ:
       /* uploads only dropped or marked; nothing runs */
     case CAS_FC_STREAM_UPLOAD_RELEASE:
     case CAS_FC_STREAM_UPLOAD_HOLD:
@@ -13548,6 +13793,77 @@ ux_stream_read_open (int stream_kind, char *config, int config_len, int first_ma
     }
 
   return 0;
+}
+
+/*
+ * ux_internal_lob_read () - Read small internal LOB values the driver names by their locators
+ *   locator_args(in): count request arguments, each a locator
+ *   reply: 0, then for each value its size (int) and bytes; -1 and no bytes for a value the driver must read with
+ *          STREAM_READ_OPEN (internal_lob_read_values ()), as for each past INTERNAL_LOB_READ_MAX_COUNT
+ */
+int
+ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  const char **locators = (const char **) MALLOC (count * sizeof (char *));
+  int *locator_lens = (int *) MALLOC (count * sizeof (int));
+  int *sizes = (int *) MALLOC (count * sizeof (int));
+  char *contents = NULL;
+  const char *content;
+  int err_code;
+
+  if (locators == NULL || locator_lens == NULL || sizes == NULL)
+    {
+      ux_stream_refused_before_server ();
+      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      goto end;
+    }
+  for (int i = 0; i < count; i++)
+    {
+      char *locator;
+
+      net_arg_get_str (&locator, &locator_lens[i], locator_args[i]);
+      locators[i] = locator;
+    }
+
+  /* as in ux_stream_read_open (): this reads in the transaction too */
+  if (stream_Status_before_upload != -1)
+    {
+      stream_Status_before_upload = CON_STATUS_IN_TRAN;
+    }
+
+  for (int i = INTERNAL_LOB_READ_MAX_COUNT; i < count; i++)
+    {
+      sizes[i] = -1;
+    }
+  err_code = internal_lob_read_values (MIN (count, INTERNAL_LOB_READ_MAX_COUNT), locators, locator_lens, &contents,
+				       sizes);
+  if (err_code < 0)
+    {
+      ux_stream_settle_release (auto_commit, err_code, req_info);
+      err_code = ux_stream_error (err_code, net_buf);
+      goto end;
+    }
+
+  net_buf_cp_int (net_buf, 0, NULL);
+  content = contents;
+  for (int i = 0; i < count; i++)
+    {
+      net_buf_cp_int (net_buf, sizes[i], NULL);
+      if (sizes[i] > 0)
+	{
+	  net_buf_cp_str (net_buf, content, sizes[i]);
+	  content += sizes[i];
+	}
+    }
+  ux_stream_settle_release (auto_commit, 0, req_info);
+
+end:
+  FREE_MEM (locators);
+  FREE_MEM (locator_lens);
+  FREE_MEM (sizes);
+  FREE_MEM (contents);
+  return err_code;
 }
 
 /*

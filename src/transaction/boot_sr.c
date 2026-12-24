@@ -3095,6 +3095,17 @@ error:
   /* its system worker must be retired before log_final () */
   heap_bestspace_daemon_destroy ();
   boot_memory_trim_daemon_destroy ();
+#if defined (SA_MODE)
+  if (vacuum_is_booted ())
+    {
+      /* a server saves the log blocks of the block buffer to vacuum data when its vacuum master stops; a stand-alone
+       * process has no vacuum master. save them as its shutdown does, before log_final () writes a log header that no
+       * longer caches the block the log left, and before vacuum_stop_master () ends the booted state. log them as the
+       * system transaction: the transaction index of the boot is freed above. */
+      logtb_set_to_system_tran_index (thread_p);
+      vacuum_sa_reflect_last_blockid (thread_p);
+    }
+#endif /* SA_MODE */
   vacuum_stop_master (thread_p);
 
 #if defined(SERVER_MODE)

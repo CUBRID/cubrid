@@ -1093,11 +1093,23 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
 
   if (full_info_flag)
     {
+      char database_name[SRV_CON_DBNAME_SIZE];
+      char database_host[CUB_MAXHOSTNAMELEN];
+      char driver_version[SRV_CON_VER_STR_MAX_SIZE];
+
+      /* these strings change while this prints them: the CAS clears the first byte of the database name and host
+       * when it disconnects from the database, and that of the driver version when a client connects, before it
+       * writes the new value, and the broker clears the database name and host when it restarts the CAS.
+       * print copies, as for log_msg below. */
+      strncpy_bufsize (database_name, as_info_p->database_name);
+      strncpy_bufsize (database_host, as_info_p->database_host);
+      strncpy_bufsize (driver_version, as_info_p->driver_version);
+
       print_value (FIELD_LAST_ACCESS_TIME, &(as_info_p->last_access_time), FIELD_T_TIME);
-      if (as_info_p->database_name[0] != '\0')
+      if (database_name[0] != '\0')
 	{
-	  print_value (FIELD_DB_NAME, as_info_p->database_name, FIELD_T_STRING);
-	  print_value (FIELD_HOST, as_info_p->database_host, FIELD_T_STRING);
+	  print_value (FIELD_DB_NAME, database_name, FIELD_T_STRING);
+	  print_value (FIELD_HOST, database_host, FIELD_T_STRING);
 	  print_value (FIELD_LAST_CONNECT_TIME, &(as_info_p->last_connect_time), FIELD_T_TIME);
 	}
       else
@@ -1109,7 +1121,7 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
 
       print_value (FIELD_CLIENT_IP, ut_get_ipv4_string (ip_str, sizeof (ip_str), as_info_p->cas_clt_ip),
 		   FIELD_T_STRING);
-      print_value (FIELD_CLIENT_VERSION, as_info_p->driver_version, FIELD_T_STRING);
+      print_value (FIELD_CLIENT_VERSION, driver_version, FIELD_T_STRING);
 
       if (as_info_p->cur_sql_log_mode != shm_appl->sql_log_mode)
 	{
@@ -1168,7 +1180,13 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
   print_newline ();
   if (as_info_p->uts_status == UTS_STATUS_BUSY)
     {
-      str_out ("SQL: %s", as_info_p->log_msg);
+      char log_msg[SHM_LOG_MSG_SIZE];
+
+      /* the CAS rewrites log_msg while this prints it: it clears log_msg[0] when a request ends.
+       * printf measures the string before it copies it, so a byte cleared in between would reach the
+       * output as a NUL byte, and grep would read the whole status as binary data.  print a copy. */
+      strncpy_bufsize (log_msg, as_info_p->log_msg);
+      str_out ("SQL: %s", log_msg);
       print_newline ();
     }
 }

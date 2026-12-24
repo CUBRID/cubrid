@@ -162,6 +162,12 @@ static T_CONF_TABLE tbl_keep_connection[] = {
   {NULL, 0}
 };
 
+static T_CONF_TABLE tbl_multi_stmt_unexecuted[] = {
+  {"ERROR", MULTI_STMT_UNEXECUTED_ERROR},
+  {"IGNORE", MULTI_STMT_UNEXECUTED_IGNORE},
+  {NULL, 0}
+};
+
 static T_CONF_TABLE tbl_access_mode[] = {
   {"RW", READ_WRITE_ACCESS_MODE},
   {"RO", READ_ONLY_ACCESS_MODE},
@@ -249,6 +255,7 @@ const char *broker_keywords[] = {
   "JDBC_CACHE_HINT_ONLY",
   "JDBC_CACHE_LIFE_TIME",
   "TRIGGER_ACTION",
+  "MULTI_STATEMENT_UNEXECUTED",
   "ACCESS_LOG",
   "ACCESS_LOG_DIR",
   "ACCESS_LOG_MAX_SIZE",
@@ -1118,6 +1125,15 @@ broker_config_read_internal (const char *conf_file, T_BROKER_INFO * br_info, int
 	  goto conf_error;
 	}
 
+      INI_GETSTR_CHK (s, ini, sec_name, "MULTI_STATEMENT_UNEXECUTED", "ERROR", &lineno);
+      tmp_int = conf_get_value_multi_stmt_unexecuted (s);
+      if (tmp_int < 0)
+	{
+	  errcode = PARAM_BAD_VALUE;
+	  goto conf_error;
+	}
+      br_info[num_brs].multi_stmt_unexecuted = (char) tmp_int;
+
       INI_GETSTR_CHK (s, ini, sec_name, "ENABLE_MONITOR_SERVER", "ON", &lineno);
       tmp_int = conf_get_value_table_on_off (s);
       if (tmp_int < 0)
@@ -1754,6 +1770,12 @@ broker_config_dump (FILE * fp, const T_BROKER_INFO * br_info, int num_broker, in
 	  fprintf (fp, "TRIGGER_ACTION\t\t=%s\n", tmp_str);
 	}
 
+      tmp_str = get_conf_string (br_info[i].multi_stmt_unexecuted, tbl_multi_stmt_unexecuted);
+      if (tmp_str)
+	{
+	  fprintf (fp, "MULTI_STATEMENT_UNEXECUTED\t=%s\n", tmp_str);
+	}
+
       fprintf (fp, "MAX_QUERY_TIMEOUT\t=%d\n", br_info[i].query_timeout);
 
       tmp_str = get_conf_string (br_info[i].monitor_hang_flag, tbl_on_off);
@@ -1903,6 +1925,17 @@ int
 conf_get_value_keep_con (const char *value)
 {
   return (get_conf_value (value, tbl_keep_connection));
+}
+
+/*
+ * conf_get_value_multi_stmt_unexecuted - get value from the MULTI_STATEMENT_UNEXECUTED table
+ *   return: -1 if fail
+ *   value(in):
+ */
+int
+conf_get_value_multi_stmt_unexecuted (const char *value)
+{
+  return (get_conf_value (value, tbl_multi_stmt_unexecuted));
 }
 
 /*

@@ -167,6 +167,9 @@ extern void internal_lob_reverse_insert_abort (INTERNAL_LOB_REVERSE_WRITER &writ
 extern int internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE lob_type,
 			       const INTERNAL_LOB_LOCATOR &source_locator, INTERNAL_LOB_LOCATOR &target_locator);
 extern int internal_lob_read (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator, oos_buffer dest);
+extern int internal_lob_read_small_values_bytes (int count, const char *const *texts, const int *text_sizes);
+extern int internal_lob_read_small_values (THREAD_ENTRY *thread_p, int count, const char *const *texts,
+    const int *text_sizes, char *contents, int contents_size, int *sizes);
 extern int internal_lob_read_open (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator,
 				   INTERNAL_LOB_READER &reader);
 extern int internal_lob_read_skip (THREAD_ENTRY *thread_p, INTERNAL_LOB_READER &reader, DB_BIGINT count);
