@@ -1313,14 +1313,14 @@ struct groupby_stat
   struct timeval groupby_hash_merge_finish_time;	/* the leader's finish of the groups the workers merged (HAVING,
 							 * the output list: qexec_gby_px_finish ()), after their rounds */
   INT64 groupby_hash_merge_finish_groups;	/* those groups */
-  /* the page batch's hash GROUP BY node of the serial scan (qexec_batch_gby_consume ()): the rows it took, of which it handed some to the row path's table call (the rest it accumulated from
-   * its cache of groups), the groups the cache took in, its flushes and clears, and its own time -- the row path's
-   * calls are in groupby_time */
+  /* the page batch's hash GROUP BY node of the serial scan (qexec_batch_gby_consume ()): the rows it took, of which it handed some to the row path's table call (the rest it accumulated
+   * itself), the groups the table made and evicted meanwhile, its flushes, and its own time -- the row path's calls
+   * are in groupby_time */
   INT64 batch_rows;
   INT64 batch_rows_rowpath;
-  INT64 batch_groups_cached;
+  INT64 batch_groups;
+  INT64 batch_evicted;
   INT64 batch_flushes;
-  INT64 batch_clears;
   struct timeval batch_time;
   bool run_groupby;
   bool groupby_sort;

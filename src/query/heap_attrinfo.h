@@ -188,6 +188,7 @@ struct heap_raw_locator
   int location;
   int position;			/* bound-bit index (fixed attributes) */
   DB_TYPE type;			/* the attribute's disk type */
+  TP_DOMAIN *domain;		/* its domain (cached, so it outlives the representation) */
   int precision;		/* NUMERIC: the domain's precision and scale */
   int scale;
   int collation;		/* VARCHAR, CHAR: the domain's collation and codeset */

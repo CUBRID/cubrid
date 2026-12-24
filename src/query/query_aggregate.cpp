@@ -47,6 +47,7 @@
 #include "statistics.h"
 
 #include <cmath>
+#include <utility>
 #include "perf_monitor.h"
 #include "thread_manager.hpp"
 
@@ -3298,7 +3299,8 @@ qdata_alloc_agg_hvalue (cubthread::entry *thread_p, int func_cnt, cubxasl::aggre
     }
 
   value->func_count = func_cnt;
-  value->batch_slot = -1;
+  value->gid = 0;
+  value->ref = false;
   value->batch_mark = -1;
   value->slab = NULL;
   /* alloc DB_VALUEs */
@@ -3534,6 +3536,18 @@ qdata_slab_block (agg_group_slab *slab)
 }
 
 /*
+ * qdata_slab_block_free () - give a block back; its first word becomes the free list's link
+ *   return:
+ *   slab(in): the slab
+ *   block(in): the block
+ */
+static void
+qdata_slab_block_free (agg_group_slab *slab, char *block)
+{
+  db_fixed_free (slab->heap, block);
+}
+
+/*
  * qdata_slab_new_group () - a new group's key (a copy of key) and value (as qdata_alloc_agg_hvalue () sets it up)
  *			     in one block; a first tuple of tuple_size bytes fits the block or is allocated alone
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY / the copy's error
@@ -3560,7 +3574,7 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, aggregat
   k->val_count = key->val_count;
   k->free_values = false;
   k->in_slab = true;
-  k->compares = key->compares;	/* the context's key comparisons, as qdata_copy_agg_hkey () carries them */
+  k->compares = key->compares;	/* the context's key comparisons */
   k->hash = key->hash;
   for (i = 0; i < key->val_count; i++)
     {
@@ -3575,7 +3589,7 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, aggregat
 	    {
 	      pr_clear_value (&kv[i--]);
 	    }
-	  db_fixed_free (slab->heap, b);
+	  qdata_slab_block_free (slab, b);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
     }
@@ -3583,7 +3597,6 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, aggregat
   v = (aggregate_hash_value *) (b + slab->off_value);
   memset (v, 0, sizeof (*v));
   v->slab = slab;
-  v->batch_slot = -1;
   v->batch_mark = -1;
   v->func_count = slab->n_funcs;
   v->accumulators = (slab->n_funcs > 0) ? (cubxasl::aggregate_accumulator *) (b + slab->off_accs) : NULL;
@@ -3621,7 +3634,7 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, aggregat
       if (tpl == NULL)
 	{
 	  qdata_free_agg_hkey (thread_p, k);
-	  db_fixed_free (slab->heap, b);
+	  qdata_slab_block_free (slab, b);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, tuple_size);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
@@ -3662,32 +3675,36 @@ qdata_slab_release (cubthread::entry *thread_p, aggregate_hash_value *value)
     }
   value->first_tuple.tpl = NULL;
   value->first_tuple.size = 0;
-  db_fixed_free (slab->heap, b);
+  qdata_slab_block_free (slab, b);
+}
+
+/*
+ * qdata_slab_group_key () - the key of a group in a slab block
+ *   return: the key
+ *   value(in): the group's value
+ */
+aggregate_hash_key *
+qdata_slab_group_key (const aggregate_hash_value *value)
+{
+  return (aggregate_hash_key *) ((char *) value - value->slab->off_value);
 }
 
 /*
  * qdata_free_agg_hentry () - free key-value pair of hash entry
- *   returns: error code or NO_ERROR
- *   key(in): key pointer
- *   data(in): value pointer
- *   args(in): args passed by mht_rem (should be null)
+ *   return:
+ *   thread_p(in): thread
+ *   key(in): the group's key
+ *   value(in): the group's value
  */
-int
-qdata_free_agg_hentry (const void *key, void *data, void *args)
+void
+qdata_free_agg_hentry (cubthread::entry *thread_p, aggregate_hash_key *key, aggregate_hash_value *value)
 {
-  aggregate_hash_key *hkey = (aggregate_hash_key *) key;
-  aggregate_hash_value *hvalue = (aggregate_hash_value *) data;
-  cubthread::entry *thread_p = (cubthread::entry *) args;
-
   /* the key first, then the value: a pair in one slab block gives the block back with the value, and the free-list
    * link then overwrites the key's header (qdata_slab_release ()) -- the order is not to be swapped */
-  qdata_free_agg_hkey (thread_p, hkey);
+  qdata_free_agg_hkey (thread_p, key);
 
   /* free accumulators */
-  qdata_free_agg_hvalue (thread_p, hvalue);
-
-  /* all ok */
-  return NO_ERROR;
+  qdata_free_agg_hvalue (thread_p, value);
 }
 
 /*
@@ -3701,7 +3718,7 @@ qdata_key_sketch_add (unsigned char *regs, const aggregate_hash_key *key)
 }
 
 /* the same with the key's full-range hash, qdata_hash_agg_hkey (key), computed by the caller (as the
- * key's aggregate_hash_key::hash, which the table reads too: qdata_hash_agg_hkey_bucket ()) */
+ * key's aggregate_hash_key::hash, which the table reads too) */
 void
 qdata_key_sketch_add_hashed (unsigned char *regs, unsigned int h)
 {
@@ -3787,25 +3804,6 @@ qdata_hash_agg_hkey (const void *key)
 }
 
 /*
- * qdata_hash_agg_hkey_bucket () - the hash table's bucket of an aggregate key: its full-range hash modulo the size
- *   returns: bucket
- *   key(in): key
- *   ht_size(in): hash table size (in buckets)
- *
- * The table (qexec_alloc_agg_hash_context ()) is registered with this one so that the bucket comes from the one
- * hash the row path computes per key (aggregate_hash_key::hash; the keys the table holds are copies that carry it):
- * the table calls it on every lookup, insert, removal and rehash.
- */
-unsigned int
-qdata_hash_agg_hkey_bucket (const void *key, unsigned int ht_size)
-{
-  const aggregate_hash_key *ckey = (const aggregate_hash_key *) key;
-
-  assert (ckey->hash == qdata_hash_agg_hkey (key));
-  return ckey->hash % ht_size;
-}
-
-/*
  * qdata_agg_hkey_compare () - compare two aggregate keys
  *   returns: comparison result
  *   key1(in): first key
@@ -3869,38 +3867,281 @@ qdata_agg_hkey_eq (const void *key1, const void *key2)
   return (qdata_agg_hkey_compare (ckey1, ckey2, &decoy) == DB_EQ);
 }
 
+/* ---------------------------------------------------------------------------------------- */
+/* the groups' table (query_aggregate.hpp) */
+
+#define QDATA_GROUP_TABLE_SLOTS (1024)	/* at first; doubled when 3/4 are taken */
+#define QDATA_GROUP_TABLE_DIR (256)	/* at first */
+
 /*
- * qdata_copy_agg_hkey () - deep copy aggregate key
- *   returns: pointer to new aggregate hash key
+ * qdata_group_table_create () - an empty table
+ *   return: the table, or NULL with the error set
  *   thread_p(in): thread
- *   key(in): source key
  */
-aggregate_hash_key *
-qdata_copy_agg_hkey (cubthread::entry *thread_p, aggregate_hash_key *key)
+agg_group_table *
+qdata_group_table_create (cubthread::entry *thread_p)
 {
-  aggregate_hash_key *new_key = NULL;
-  int i = 0;
+  agg_group_table *table = (agg_group_table *) db_private_alloc (thread_p, sizeof (agg_group_table));
 
-  if (key)
+  if (table == NULL)
     {
-      /* make a copy */
-      new_key = qdata_alloc_agg_hkey (thread_p, key->val_count, false, key->compares);
+      return NULL;
     }
-
-  if (new_key)
+  memset (table, 0, sizeof (*table));
+  table->slots = (agg_slot *) db_private_alloc (thread_p, sizeof (agg_slot) * QDATA_GROUP_TABLE_SLOTS);
+  table->dir = (UINTPTR *) db_private_alloc (thread_p, sizeof (UINTPTR) * QDATA_GROUP_TABLE_DIR);
+  if (table->slots == NULL || table->dir == NULL)
     {
-      /* copy values */
-      new_key->val_count = key->val_count;
-      for (i = 0; i < key->val_count; i++)
+      qdata_group_table_destroy (thread_p, table);
+      return NULL;
+    }
+  memset (table->slots, 0, sizeof (agg_slot) * QDATA_GROUP_TABLE_SLOTS);
+  table->mask = QDATA_GROUP_TABLE_SLOTS - 1;
+  table->cap_dir = QDATA_GROUP_TABLE_DIR;
+  return table;
+}
+
+/*
+ * qdata_group_table_clear () - free every group; the slots and the directory stay
+ *   return:
+ *   thread_p(in): thread
+ *   table(in): the table
+ */
+void
+qdata_group_table_clear (cubthread::entry *thread_p, agg_group_table *table)
+{
+  unsigned int gid;
+
+  for (gid = 0; gid < table->n_dir; gid++)
+    {
+      aggregate_hash_value *value = qdata_group_table_at (table, gid);
+
+      if (value != NULL)
 	{
-	  new_key->values[i] = pr_copy_value (key->values[i]);
+	  qdata_free_agg_hentry (thread_p, qdata_slab_group_key (value), value);
 	}
-
-      new_key->free_values = true;
-      new_key->hash = key->hash;
     }
+  if (table->n_groups > 0)
+    {
+      memset (table->slots, 0, sizeof (agg_slot) * ((size_t) table->mask + 1));
+    }
+  table->n_groups = 0;
+  table->n_dir = 0;
+  table->free_gid1 = 0;
+  table->hand = 0;
+}
 
-  return new_key;
+/*
+ * qdata_group_table_destroy () - free the groups and the table
+ *   return:
+ *   thread_p(in): thread
+ *   table(in): the table, or NULL
+ */
+void
+qdata_group_table_destroy (cubthread::entry *thread_p, agg_group_table *table)
+{
+  if (table == NULL)
+    {
+      return;
+    }
+  if (table->n_dir > 0)
+    {
+      qdata_group_table_clear (thread_p, table);
+    }
+  if (table->slots != NULL)
+    {
+      db_private_free_and_init (thread_p, table->slots);
+    }
+  if (table->dir != NULL)
+    {
+      db_private_free_and_init (thread_p, table->dir);
+    }
+  db_private_free (thread_p, table);
+}
+
+/*
+ * qdata_agg_hkey_same () - whether two keys of a table are equal, as qdata_agg_hkey_compare () finds them
+ *   return: true when they are
+ *   key1(in), key2(in): the keys
+ */
+static inline bool
+qdata_agg_hkey_same (const aggregate_hash_key *key1, const aggregate_hash_key *key2)
+{
+  int i;
+
+  assert (key1->val_count == key2->val_count && key1->compares != NULL);
+  for (i = 0; i < key1->val_count; i++)
+    {
+      const DB_VALUE *v1 = key1->values[i], *v2 = key2->values[i];
+
+      if (TP_DOMAIN_TYPE (key1->compares[i]) == DB_TYPE_INTEGER && !DB_IS_NULL (v1) && !DB_IS_NULL (v2))
+	{
+	  if (db_get_int (v1) != db_get_int (v2))
+	    {
+	      return false;
+	    }
+	}
+      else if (domain_compare_in_domain (key1->compares[i], v1, v2, 0, 1) != DB_EQ)
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * qdata_group_table_find () - look a key up
+ *   return: its group, or NULL
+ *   table(in): the table
+ *   key(in): the key, its hash set
+ */
+aggregate_hash_value *
+qdata_group_table_find (const agg_group_table *table, const aggregate_hash_key *key)
+{
+  const unsigned int h = key->hash;
+  unsigned int i;
+
+  assert (h == qdata_hash_agg_hkey (key));
+  for (i = h & table->mask; table->slots[i].gid1 != 0; i = (i + 1) & table->mask)
+    {
+      if (table->slots[i].hash == h)
+	{
+	  aggregate_hash_value *value = qdata_group_table_at (table, table->slots[i].gid1 - 1);
+
+	  if (qdata_agg_hkey_same (qdata_slab_group_key (value), key))
+	    {
+	      return value;
+	    }
+	}
+    }
+  return NULL;
+}
+
+/*
+ * qdata_group_table_grow () - twice the slots
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
+ *   thread_p(in): thread
+ *   table(in): the table
+ */
+static int
+qdata_group_table_grow (cubthread::entry *thread_p, agg_group_table *table)
+{
+  const size_t n = ((size_t) table->mask + 1) * 2;
+  const unsigned int mask = (unsigned int) (n - 1);
+  agg_slot *slots = (agg_slot *) db_private_alloc (thread_p, sizeof (agg_slot) * n);
+  unsigned int k, i;
+
+  if (slots == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  memset (slots, 0, sizeof (agg_slot) * n);
+  for (k = 0; k <= table->mask; k++)
+    {
+      if (table->slots[k].gid1 == 0)
+	{
+	  continue;
+	}
+      for (i = table->slots[k].hash & mask; slots[i].gid1 != 0; i = (i + 1) & mask)
+	;
+      slots[i] = table->slots[k];
+    }
+  db_private_free (thread_p, table->slots);
+  table->slots = slots;
+  table->mask = mask;
+  return NO_ERROR;
+}
+
+/*
+ * qdata_group_table_put () - add a group whose key the table does not have
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY: the group stays the caller's
+ *   thread_p(in): thread
+ *   table(in): the table
+ *   key(in): the group's key, its hash set
+ *   value(in): the group
+ */
+int
+qdata_group_table_put (cubthread::entry *thread_p, agg_group_table *table, aggregate_hash_key *key,
+		       aggregate_hash_value *value)
+{
+  unsigned int gid, gid1, i;
+
+  assert (qdata_slab_group_key (value) == key && ((UINTPTR) value & 1) == 0);
+  if ((UINT64) (table->n_groups + 1) * 4 > ((UINT64) table->mask + 1) * 3
+      && qdata_group_table_grow (thread_p, table) != NO_ERROR)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  if (table->free_gid1 != 0)
+    {
+      gid = table->free_gid1 - 1;
+      table->free_gid1 = (unsigned int) (table->dir[gid] >> 1);
+    }
+  else
+    {
+      if (table->n_dir == table->cap_dir)
+	{
+	  const unsigned int cap = table->cap_dir + MAX (table->cap_dir / 8, QDATA_GROUP_TABLE_DIR);
+	  UINTPTR *dir = (UINTPTR *) db_private_realloc (thread_p, table->dir, sizeof (UINTPTR) * cap);
+
+	  if (dir == NULL)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  table->dir = dir;
+	  table->cap_dir = cap;
+	}
+      gid = table->n_dir++;
+    }
+  table->dir[gid] = (UINTPTR) value;
+  value->gid = gid;
+  for (i = key->hash & table->mask, gid1 = gid + 1; table->slots[i].gid1 != 0; i = (i + 1) & table->mask)
+    {
+      /* a NUL makes a few collations compare without transitivity: of the groups of one hash, the newest is found */
+      if (table->slots[i].hash == key->hash)
+	{
+	  std::swap (table->slots[i].gid1, gid1);
+	}
+    }
+  table->slots[i].hash = key->hash;
+  table->slots[i].gid1 = gid1;
+  table->n_groups++;
+  return NO_ERROR;
+}
+
+/*
+ * qdata_group_table_remove () - take a group out of the table and free it
+ *   return:
+ *   thread_p(in): thread
+ *   table(in): the table
+ *   value(in): the group
+ */
+void
+qdata_group_table_remove (cubthread::entry *thread_p, agg_group_table *table, aggregate_hash_value *value)
+{
+  aggregate_hash_key *key = qdata_slab_group_key (value);
+  const unsigned int mask = table->mask, gid = value->gid;
+  unsigned int i, j, home;
+
+  for (i = key->hash & mask; table->slots[i].gid1 != gid + 1; i = (i + 1) & mask)
+    {
+      assert (table->slots[i].gid1 != 0);
+    }
+  /* no tombstones: the later slots of the run move back where their home allows */
+  for (j = (i + 1) & mask; table->slots[j].gid1 != 0; j = (j + 1) & mask)
+    {
+      home = table->slots[j].hash & mask;
+      if (((j - home) & mask) >= ((j - i) & mask))
+	{
+	  table->slots[i] = table->slots[j];
+	  i = j;
+	}
+    }
+  table->slots[i].gid1 = 0;
+  table->dir[gid] = ((UINTPTR) table->free_gid1 << 1) | 1;
+  table->free_gid1 = gid + 1;
+  table->n_groups--;
+  qdata_free_agg_hentry (thread_p, key, value);
 }
 
 /*
@@ -4318,7 +4559,7 @@ qdata_load_agg_hentry_from_list (cubthread::entry *thread_p, qfile_list_scan_id 
  * qdata_save_agg_htable_to_list () - save aggregate hash table to list file
  *   returns: error code or NO_ERROR
  *   thread_p(in): thread
- *   hash_table(in): take a wild guess
+ *   hash_table(in): the table
  *   tuple_list_id(in): list file containing unsorted tuples
  *   partial_list_id(in): list file containing partial accumulators
  *   temp_dbval_array(in): array of temporary values used for holding counters
@@ -4326,12 +4567,11 @@ qdata_load_agg_hentry_from_list (cubthread::entry *thread_p, qfile_list_scan_id 
  * NOTE: This function will clear the hash table!
  */
 int
-qdata_save_agg_htable_to_list (cubthread::entry *thread_p, mht_table *hash_table, qfile_list_id *tuple_list_id,
+qdata_save_agg_htable_to_list (cubthread::entry *thread_p, agg_group_table *hash_table, qfile_list_id *tuple_list_id,
 			       qfile_list_id *partial_list_id, db_value *temp_dbval_array)
 {
-  aggregate_hash_key *key = NULL;
   aggregate_hash_value *value = NULL;
-  HENTRY_PTR head;
+  unsigned int gid;
   int rc;
 
   /* check nulls */
@@ -4340,11 +4580,13 @@ qdata_save_agg_htable_to_list (cubthread::entry *thread_p, mht_table *hash_table
       return ER_FAILED;
     }
 
-  head = hash_table->act_head;
-  while (head != NULL)
+  for (gid = 0; gid < hash_table->n_dir; gid++)
     {
-      key = (aggregate_hash_key *) head->key;
-      value = (aggregate_hash_value *) head->data;
+      value = qdata_group_table_at (hash_table, gid);
+      if (value == NULL)
+	{
+	  continue;
+	}
 
       /* dump first tuple to unsorted list */
       if (value->first_tuple.tpl != NULL)
@@ -4359,23 +4601,17 @@ qdata_save_agg_htable_to_list (cubthread::entry *thread_p, mht_table *hash_table
       if (value->tuple_count > 0)
 	{
 	  /* dump accumulators to partial list */
-	  rc = qdata_save_agg_hentry_to_list (thread_p, key, value, temp_dbval_array, partial_list_id);
+	  rc = qdata_save_agg_hentry_to_list (thread_p, qdata_slab_group_key (value), value, temp_dbval_array,
+					      partial_list_id);
 	  if (rc != NO_ERROR)
 	    {
 	      return rc;
 	    }
 	}
-
-      /* next */
-      head = head->act_next;
     }
 
   /* clear hash table; memory will no longer be used */
-  rc = mht_clear (hash_table, qdata_free_agg_hentry, (void *) thread_p);
-  if (rc != NO_ERROR)
-    {
-      return rc;
-    }
+  qdata_group_table_clear (thread_p, hash_table);
 
   /* all ok */
   return NO_ERROR;

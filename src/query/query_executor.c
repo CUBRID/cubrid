@@ -138,9 +138,6 @@
 /* if 1, single class query scans are done in a grouped manner. */
 #define QPROC_SINGLE_CLASS_GROUPED_SCAN  (0)
 
-/* default number of hash entries */
-#define HASH_AGGREGATE_DEFAULT_TABLE_SIZE 1000
-
 /* minimum amount of tuples that have to be hashed before deciding if
    selectivity is very high */
 #define HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD   2000
@@ -5583,7 +5580,7 @@ qexec_gby_spill_n_parts (AGGREGATE_HASH_CONTEXT * ctx, double keys, double grown
 {
   UINT64 budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
   double target = (double) MAX (budget - budget / 4, (UINT64) 1);
-  double group_bytes = (double) ctx->hash_size / MAX (mht_count (ctx->hash_table), 1);
+  double group_bytes = (double) ctx->hash_size / MAX (ctx->hash_table->n_groups, 1);
   double need = keys * group_bytes * ((grown < QEXEC_GBY_SPILL_KEYS_GROWING) ? 2 : 4) / target;
   int n = QEXEC_GBY_SPILL_MIN_PARTS;
 
@@ -5627,19 +5624,25 @@ qexec_gby_spill_check (AGGREGATE_HASH_CONTEXT * ctx, bool keep_first)
 static int
 qexec_gby_spill_table (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, QFILE_LIST_ID * groupby_list)
 {
-  HENTRY_PTR he;
+  AGGREGATE_HASH_VALUE *value;
+  unsigned int gid;
   int rc;
 
-  for (he = ctx->hash_table->act_head; he != NULL; he = he->act_next)
+  for (gid = 0; gid < ctx->hash_table->n_dir; gid++)
     {
-      rc = qexec_gby_spill_group (thread_p, ctx, groupby_list, (AGGREGATE_HASH_KEY *) he->key,
-				  (AGGREGATE_HASH_VALUE *) he->data);
+      value = qdata_group_table_at (ctx->hash_table, gid);
+      if (value == NULL)
+	{
+	  continue;
+	}
+      rc = qexec_gby_spill_group (thread_p, ctx, groupby_list, qdata_slab_group_key (value), value);
       if (rc != NO_ERROR)
 	{
 	  return rc;
 	}
     }
-  return mht_clear (ctx->hash_table, qdata_free_agg_hentry, (void *) thread_p);
+  qdata_group_table_clear (thread_p, ctx->hash_table);
+  return NO_ERROR;
 }
 
 /* the spilled partitions' lists after the unsorted and the partial lists, which the sort or the merge then takes
@@ -5689,6 +5692,9 @@ static int qexec_hash_gby_abandon (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTE
 static int qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context,
 				       QFILE_LIST_ID * groupby_list, bool keep_first);
 
+/* a table over its budget frees groups until it is under it by this part, so not every new group evicts */
+#define QEXEC_GBY_EVICT_DIV (32)
+
 /*
  * qexec_hash_gby_mem_limit () - max_agg_hash_size, read once
  *   return: the budget of a hash GROUP BY table in bytes
@@ -5699,6 +5705,17 @@ qexec_hash_gby_mem_limit (void)
   static UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
 
   return mem_limit;
+}
+
+/*
+ * qexec_hash_gby_budget () - the bytes the table may take
+ *   return: max_agg_hash_size
+ *   context(in): the table's context
+ */
+static inline UINT64
+qexec_hash_gby_budget (const AGGREGATE_HASH_CONTEXT * context)
+{
+  return qexec_hash_gby_mem_limit ();
 }
 
 /*
@@ -5797,27 +5814,34 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       return rc;
     }
 
-  /* the key hashed once: the table takes its bucket from the stored hash (qdata_hash_agg_hkey_bucket ()), the
-   * sketch the hash */
+  /* the key hashed once, for the table and the sketch */
   h = qdata_hash_agg_hkey (key);
   key->hash = h;
 
   /* probe hash table */
-  value = (AGGREGATE_HASH_VALUE *) mht_get (context->hash_table, (void *) key);
+  value = qdata_group_table_find (context->hash_table, key);
   if (value == NULL)
     {
       /* the sketch counts distinct keys and a key it has is a no-op: a group's key went in when the group was made
        * (again if it was evicted and comes back), so the rows of a group the table has need not touch it */
       qdata_key_sketch_add_hashed (context->key_sketch, h);
     }
-  if (value == NULL && proc->g_first_tuple != XASL_G_FIRST_TUPLE_OUTPUT
-      && (context->slab != NULL
-	  || (context->slab =
-	      qdata_slab_create (thread_p, key->val_count, proc->g_func_count,
-				 keep_first ? MIN (2 * tpldesc->tpl_size, 512) : 0)) != NULL))
+  if (value == NULL)
     {
       AGGREGATE_HASH_KEY *new_key;
       AGGREGATE_HASH_VALUE *new_value;
+
+      if (context->slab == NULL)
+	{
+	  context->slab =
+	    qdata_slab_create (thread_p, key->val_count, proc->g_func_count,
+			       keep_first ? MIN (2 * tpldesc->tpl_size, 512) : 0);
+	  if (context->slab == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (rc);
+	      return rc;
+	    }
+	}
 
       /* the group in one block of the context's slab (qdata_slab_new_group ()) */
       rc = qdata_slab_new_group (thread_p, context->slab, key, proc->g_agg_list, keep_first ? tpldesc->tpl_size : 0,
@@ -5831,76 +5855,9 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	  if (qfile_save_tuple (&groupby_list->type_list, tpldesc, T_NORMAL, new_value->first_tuple.tpl,
 				tpldesc->tpl_size) != NO_ERROR)
 	    {
-	      qdata_free_agg_hkey (thread_p, new_key);
-	      qdata_free_agg_hvalue (thread_p, new_value);
+	      qdata_free_agg_hentry (thread_p, new_key, new_value);
 	      return ER_FAILED;
 	    }
-#if !defined(NDEBUG)
-	  qfile_type_list_note_tuple (&groupby_list->type_list, new_value->first_tuple.tpl,
-				      groupby_list->type_list.hdr_size);
-#endif
-	  qfile_slot_set_tuple_ptr_and_layout (&new_value->first_tuple, new_value->first_tuple.tpl,
-					       new_value->first_tuple.size, &groupby_list->type_list);
-	}
-      *output_tuple = false;
-      mht_put (context->hash_table, (void *) new_key, (void *) new_value);
-      context->tuple_count++;
-      context->group_count++;
-      context->hash_size += qdata_get_agg_hkey_size (new_key);
-      context->hash_size += qdata_get_agg_hvalue_size (new_value, false);
-      if (!keep_first)
-	{
-	  /* no first row is kept: the group's first row is aggregated like the rest, and its entry counts it */
-	  value = new_value;
-	}
-    }
-  else if (value == NULL)
-    {
-      AGGREGATE_HASH_KEY *new_key;
-      AGGREGATE_HASH_VALUE *new_value;
-
-      /* create new key */
-      new_key = qdata_copy_agg_hkey (thread_p, key);
-      if (new_key == NULL)
-	{
-	  assert (er_errid () != NO_ERROR);
-	  return er_errid ();
-	}
-
-      /* create new value */
-      new_value = qdata_alloc_agg_hvalue (thread_p, proc->g_func_count, proc->g_agg_list);
-      if (new_value == NULL)
-	{
-	  qdata_free_agg_hkey (thread_p, new_key);
-
-	  assert (er_errid () != NO_ERROR);
-	  return er_errid ();
-	}
-      else if (proc->g_first_tuple == XASL_G_FIRST_TUPLE_KEEP)
-	{
-	  int tuple_size = tpldesc->tpl_size;
-
-	  /* alloc tuple space */
-	  new_value->first_tuple.size = tuple_size;
-	  new_value->first_tuple.tpl = (QFILE_TUPLE) db_private_alloc (thread_p, tuple_size);
-	  if (new_value->first_tuple.tpl == NULL)
-	    {
-	      qdata_free_agg_hkey (thread_p, new_key);
-	      qdata_free_agg_hvalue (thread_p, new_value);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (tuple_size));
-	      return ER_FAILED;
-	    }
-
-	  /* save output tuple */
-	  if (qfile_save_tuple (&groupby_list->type_list, tpldesc, T_NORMAL, new_value->first_tuple.tpl, tuple_size)
-	      != NO_ERROR)
-	    {
-	      qdata_free_agg_hkey (thread_p, new_key);
-	      qdata_free_agg_hvalue (thread_p, new_value);
-
-	      return ER_FAILED;
-	    }
-
 #if !defined(NDEBUG)
 	  qfile_type_list_note_tuple (&groupby_list->type_list, new_value->first_tuple.tpl,
 				      groupby_list->type_list.hdr_size);
@@ -5909,27 +5866,24 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	   * the layout of the list it was saved for */
 	  qfile_slot_set_tuple_ptr_and_layout (&new_value->first_tuple, new_value->first_tuple.tpl,
 					       new_value->first_tuple.size, &groupby_list->type_list);
-
-	  /* no need to output it, we're storing it in the hash table */
-	  *output_tuple = false;
 	}
-
-      /* add to hash table */
-      mht_put (context->hash_table, (void *) new_key, (void *) new_value);
-
-      /* count new group and tuple; we're not aggregating the tuple just yet but the count is used for statistic
-       * computations */
+      rc = qdata_group_table_put (thread_p, context->hash_table, new_key, new_value);
+      if (rc != NO_ERROR)
+	{
+	  qdata_free_agg_hentry (thread_p, new_key, new_value);
+	  return rc;
+	}
       context->tuple_count++;
       context->group_count++;
-
-      /* compute hash table size */
       context->hash_size += qdata_get_agg_hkey_size (new_key);
       context->hash_size += qdata_get_agg_hvalue_size (new_value, false);
-
+      if (proc->g_first_tuple != XASL_G_FIRST_TUPLE_OUTPUT)
+	{
+	  *output_tuple = false;
+	}
       if (proc->g_first_tuple == XASL_G_FIRST_TUPLE_NONE)
 	{
 	  /* no first row is kept: the group's first row is aggregated like the rest, and its entry counts it */
-	  *output_tuple = false;
 	  value = new_value;
 	}
     }
@@ -5937,6 +5891,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
     {
       /* no need to output tuple */
       *output_tuple = false;
+      value->ref = true;
       context->tuple_count++;
     }
 
@@ -5990,10 +5945,14 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
     }
 
-  rc = qexec_hash_gby_keep_budget (thread_p, context, groupby_list, keep_first);
-  if (rc != NO_ERROR)
+  /* while the page batch holds rows of the table's groups, it makes both checks itself */
+  if (!context->batch_pending)
     {
-      return rc;
+      rc = qexec_hash_gby_keep_budget (thread_p, context, groupby_list, keep_first);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
     }
 
   /* Very-high-selectivity check, evaluated every TUPLE_THRESHOLD tuples on the cumulative
@@ -6004,7 +5963,8 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
    * ratio means hashing is not compressing the sort input.  The decaying cutoff starts
    * strict (0.95) so only a truly unhashable key is cut early, and relaxes toward the
    * compression break-even (0.5) as the evidence accumulates. */
-  if (qexec_hash_gby_selectivity_abandons (context->state, context->group_count, context->tuple_count))
+  if (!context->batch_pending
+      && qexec_hash_gby_selectivity_abandons (context->state, context->group_count, context->tuple_count))
     {
       /* very high selectivity, abort hash aggregation */
       rc = qexec_hash_gby_abandon (thread_p, context, groupby_list);
@@ -6036,6 +5996,80 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 }
 
 /*
+ * qexec_hash_gby_evict_group () - write a group into the lists and free it
+ *   return: error code or NO_ERROR
+ *   context(in): the table
+ *   value(in): the group
+ *   groupby_list(in): the list the group's first tuple goes to
+ *   keep_first(in): the groups keep their first tuple (XASL_G_FIRST_TUPLE_KEEP)
+ */
+static int
+qexec_hash_gby_evict_group (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context, AGGREGATE_HASH_VALUE * value,
+			    QFILE_LIST_ID * groupby_list, bool keep_first)
+{
+  AGGREGATE_HASH_KEY *key = qdata_slab_group_key (value);
+  /* what the table counted for the group (its value's last size), taken before the save below flattens a word
+   * sum into the value (qdata_save_agg_hentry_to_list ()) */
+  const int freed = (context->spill != NULL) ? qdata_get_agg_hkey_size (key) + value->curr_size : 0;
+  /* where this group goes: its first tuple goes where its accumulators went, though the check after them may
+   * turn the partitions on for the next groups */
+  const bool to_parts = (context->spill != NULL && context->spill->active);
+  int rc;
+
+  if (to_parts)
+    {
+      /* into the lists of its key's partition (qexec_gby_spill_check ()) */
+      rc = qexec_gby_spill_group (thread_p, context, groupby_list, key, value);
+    }
+  else
+    {
+      /* add key/accumulators to partial list */
+      rc = qdata_save_agg_hentry_to_list (thread_p, key, value, context->temp_dbval_array, context->part_list_id);
+      if (rc == NO_ERROR && context->spill != NULL)
+	{
+	  qexec_gby_spill_check (context, keep_first);
+	}
+    }
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+
+  /* add first tuple of group to groupby list */
+  if (!to_parts && value->first_tuple.tpl != NULL)
+    {
+      rc = qfile_add_tuple_to_list (thread_p, groupby_list, value->first_tuple.tpl);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+    }
+
+#if !defined(NDEBUG)
+  er_log_debug (ARG_FILE_LINE, "hash aggregation overflow: dumped %.2fKB entry",
+		(qdata_get_agg_hkey_size (key) + qdata_get_agg_hvalue_size (value, false)) / 1024.0f);
+#endif
+
+  /* remove entry: a table that may spill gives back what it counted, so it stays within the budget its
+   * partitions are checked against (qexec_gby_spill_check ()); one that may not (a parallel scan's worker, a
+   * block qexec_gby_spill_init () refuses) takes off the size measured after the save as before: the table
+   * grows over the budget eviction by eviction, but counting it exactly would have it evict more and its sort
+   * grow (2 to 4 workers: +1.3% on 14,000 groups) */
+  if (freed > 0)
+    {
+      context->hash_size -= freed;
+    }
+  else
+    {
+      context->hash_size -= qdata_get_agg_hkey_size (key);
+      context->hash_size -= qdata_get_agg_hvalue_size (value, false);
+    }
+  qdata_group_table_remove (thread_p, context->hash_table, value);
+  context->evictions++;
+  return NO_ERROR;
+}
+
+/*
  * qexec_hash_gby_keep_budget () - bring a hash table over max_agg_hash_size back within it, as after each tuple
  *   return: error code or NO_ERROR
  *   context(in): the table
@@ -6046,111 +6080,54 @@ static int
 qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context, QFILE_LIST_ID * groupby_list,
 			    bool keep_first)
 {
-  const UINT64 mem_limit = qexec_hash_gby_mem_limit ();
-  AGGREGATE_HASH_KEY *key;
-  AGGREGATE_HASH_VALUE *value;
-  HENTRY_PTR hentry;
-  bool to_parts;
-  int freed, rc;
+  const UINT64 mem_limit = qexec_hash_gby_budget (context);
+  const UINT64 low_water = mem_limit - mem_limit / QEXEC_GBY_EVICT_DIV;
+  struct cubquery::agg_group_table * table = context->hash_table;
+  int rc;
+
+  assert (!context->batch_pending);
+  if (context->state == HS_REJECT_ALL || context->hash_size <= (int) mem_limit)
+    {
+      return NO_ERROR;
+    }
 
   /* The hash table exceeded its memory budget.  If the key still looks high-cardinality at
-   * this point, abandon hashing instead of thrashing the LRU: a working set larger than the
-   * budget gets no re-hits, so evicting entry by entry only adds overhead on every tuple.
+   * this point, abandon hashing instead of thrashing the table: a working set larger than the
+   * budget gets no re-hits, so evicting groups only adds overhead on every tuple.
    * A low ratio means repeats dominate (skewed key, or a group count near the budget), and
-   * LRU eviction keeps the hot groups resident, so spilling entry by entry stays profitable. */
-  if (context->hash_size > (int) mem_limit
-      && (float) context->group_count / context->tuple_count > qexec_hash_gby_abandon_cutoff (context->tuple_count))
+   * the eviction keeps the hot groups resident, so spilling the others stays profitable. */
+  if ((float) context->group_count / context->tuple_count > qexec_hash_gby_abandon_cutoff (context->tuple_count))
     {
-      context->state = HS_REJECT_ALL;
-      context->evictions++;	/* a dump, as in qexec_hash_gby_abandon () */
-
-      /* the partitions are given up: what they took joins the lists the table stops into */
-      rc = qexec_gby_spill_unload (thread_p, context, groupby_list, false);
-      qexec_gby_spill_free (thread_p, context);
-      if (rc == NO_ERROR)
-	{
-	  rc = qdata_save_agg_htable_to_list (thread_p, context->hash_table, groupby_list, context->part_list_id,
-					      context->temp_dbval_array);
-	}
-      if (rc != NO_ERROR)
-	{
-	  return rc;
-	}
-
 #if !defined(NDEBUG)
       er_log_debug (ARG_FILE_LINE, "hash aggregation abandoned: budget exceeded while still high-cardinality");
 #endif
+      return qexec_hash_gby_abandon (thread_p, context, groupby_list);
     }
 
-  /* keep hash table within memory limit */
-  while (context->state != HS_REJECT_ALL && context->hash_size > (int) mem_limit)
+  /* CLOCK: a group that took a row since the hand last passed it stays for one more round */
+  while (context->hash_size > (int) low_water && table->n_groups > 0)
     {
-      /* get least recently used entry */
-      hentry = context->hash_table->lru_head;
-      if (hentry == NULL)
-	{
-	  /* should not get here */
-	  return ER_FAILED;
-	}
-      key = (AGGREGATE_HASH_KEY *) hentry->key;
-      value = (AGGREGATE_HASH_VALUE *) hentry->data;
-      /* what the table counted for the group (its value's last size), taken before the save below flattens a word
-       * sum into the value (qdata_save_agg_hentry_to_list ()) */
-      freed = (context->spill != NULL) ? qdata_get_agg_hkey_size (key) + value->curr_size : 0;
-      /* where this group goes: its first tuple goes where its accumulators went, though the check after them may
-       * turn the partitions on for the next groups */
-      to_parts = (context->spill != NULL && context->spill->active);
+      AGGREGATE_HASH_VALUE *value;
 
-      if (to_parts)
+      if (table->hand >= table->n_dir)
 	{
-	  /* into the lists of its key's partition (qexec_gby_spill_check ()) */
-	  rc = qexec_gby_spill_group (thread_p, context, groupby_list, key, value);
+	  table->hand = 0;
 	}
-      else
+      value = qdata_group_table_at (table, table->hand++);
+      if (value == NULL)
 	{
-	  /* add key/accumulators to partial list */
-	  rc = qdata_save_agg_hentry_to_list (thread_p, key, value, context->temp_dbval_array, context->part_list_id);
-	  if (rc == NO_ERROR && context->spill != NULL)
-	    {
-	      qexec_gby_spill_check (context, keep_first);
-	    }
+	  continue;
 	}
+      if (value->ref)
+	{
+	  value->ref = false;
+	  continue;
+	}
+      rc = qexec_hash_gby_evict_group (thread_p, context, value, groupby_list, keep_first);
       if (rc != NO_ERROR)
 	{
 	  return rc;
 	}
-
-      /* add first tuple of group to groupby list */
-      if (!to_parts && value->first_tuple.tpl != NULL)
-	{
-	  rc = qfile_add_tuple_to_list (thread_p, groupby_list, value->first_tuple.tpl);
-	  if (rc != NO_ERROR)
-	    {
-	      return rc;
-	    }
-	}
-
-#if !defined(NDEBUG)
-      er_log_debug (ARG_FILE_LINE, "hash aggregation overflow: dumped %.2fKB entry",
-		    (qdata_get_agg_hkey_size (key) + qdata_get_agg_hvalue_size (value, false)) / 1024.0f);
-#endif
-
-      /* remove entry: a table that may spill gives back what it counted, so it stays within the budget its
-       * partitions are checked against (qexec_gby_spill_check ()); one that may not (a parallel scan's worker, a
-       * block qexec_gby_spill_init () refuses) takes off the size measured after the save as before: the table
-       * grows over the budget eviction by eviction, but counting it exactly would have it evict more and its sort
-       * grow (2 to 4 workers: +1.3% on 14,000 groups) */
-      if (freed > 0)
-	{
-	  context->hash_size -= freed;
-	}
-      else
-	{
-	  context->hash_size -= qdata_get_agg_hkey_size (key);
-	  context->hash_size -= qdata_get_agg_hvalue_size (value, false);
-	}
-      mht_rem (context->hash_table, key, qdata_free_agg_hentry, NULL);
-      context->evictions++;	/* the page batch's key index may hold this group (qexec_batch_gby_consume ()) */
     }
 
   return NO_ERROR;
@@ -6186,8 +6163,8 @@ qexec_hash_gby_abandon (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * contex
 {
   int rc;
 
+  assert (!context->batch_pending);
   context->state = HS_REJECT_ALL;
-  context->evictions++;		/* the dump frees every group: the page batch's key index holds none of them */
 
   /* the partitions are given up: what they took joins the lists */
   rc = qexec_gby_spill_unload (thread_p, context, groupby_list, false);
@@ -6911,7 +6888,7 @@ qexec_gby_merge_free_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** list)
 
 /* A partition's groups live in one arena and one open-addressing table, both kept across partitions and rewound
  * after each: a group's first tuple, key, value and accumulators are carved from the arena where the row path's
- * table allocates each of them and frees each again (qdata_alloc_agg_hvalue (), qdata_copy_agg_hkey ()).  Only
+ * table allocates each of them and frees each again (qdata_alloc_agg_hvalue (), qdata_alloc_agg_hkey ()).  Only
  * what a value holds outside the arena -- a key or an accumulator that copied a string -- is cleared one by one.
  *
  * The arena is the engine's obstack heap (db_create_ostk_heap (), memory_alloc.c): QEXEC_GBY_ARENA_BLOCK-byte
@@ -7223,7 +7200,6 @@ qexec_gby_mtable_add (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_
   value->accumulators = (t->n_funcs > 0) ? (AGGREGATE_ACCUMULATOR *) p : NULL;
   p += DB_ALIGN (sizeof (AGGREGATE_ACCUMULATOR) * t->n_funcs, MAX_ALIGNMENT);
   value->func_count = t->n_funcs;
-  value->batch_slot = -1;
   value->batch_mark = -1;
   value->first_tuple = QFILE_TUPLE_RECORD_INITIALIZER;
   if (tpl != NULL)
@@ -9259,7 +9235,7 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
   /* the table was dumped into the lists and cleared before this (qdata_save_agg_htable_to_list ()); entries left
    * in it mean the dump did not run, and then there is nothing to merge */
   if (gbstate->with_rollup || ctx == NULL || ctx->hash_table == NULL || partials == NULL
-      || mht_count (ctx->hash_table) != 0 || xasl->proc.buildlist.g_first_tuple == XASL_G_FIRST_TUPLE_OUTPUT
+      || ctx->hash_table->n_groups != 0 || xasl->proc.buildlist.g_first_tuple == XASL_G_FIRST_TUPLE_OUTPUT
       || XASL_IS_FLAGED (xasl, XASL_MULTI_UPDATE_AGG)
       || qexec_gby_aggs_follow_row_order (xasl->proc.buildlist.g_agg_list)
       || !qexec_gby_keys_hash_as_compared (&xasl->proc.buildlist))
@@ -9810,18 +9786,16 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 	{
 	  /* the groups as the table made them: keys whose hash may not follow their comparison keep the sort, which
 	   * brings equal keys into one group (qexec_gby_keys_hash_as_compared ()) */
-	  HENTRY_PTR head = gbstate.agg_hash_context->hash_table->act_head;
-	  AGGREGATE_HASH_VALUE *value = NULL;
+	  const struct cubquery::agg_group_table * table = gbstate.agg_hash_context->hash_table;
 
 	  /* empty unsorted list and empty partial list; we can generate the output from the hash table */
-	  while (head)
+	  for (unsigned int gid = 0; gid < table->n_dir; gid++)
 	    {
-	      /* load entry into aggregate list */
-	      value = (AGGREGATE_HASH_VALUE *) head->data;
+	      AGGREGATE_HASH_VALUE *value = qdata_group_table_at (table, gid);
+
 	      if (value == NULL)
 		{
-		  /* should not happen */
-		  GOTO_EXIT_ON_ERROR;
+		  continue;
 		}
 
 	      /* start new group and aggregate tuple; since unsorted list is empty we don't have rollup groups */
@@ -9830,13 +9804,12 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 	      if (gbstate.no_first_tuple)
 		{
 		  /* the entry holds every row of the group */
-		  qexec_gby_put_partial_group (thread_p, &gbstate, (AGGREGATE_HASH_KEY *) head->key, value,
+		  qexec_gby_put_partial_group (thread_p, &gbstate, qdata_slab_group_key (value), value,
 					       &gbstate.input_recs);
 		  if (gbstate.state == SORT_PUT_STOP)
 		    {
 		      break;
 		    }
-		  head = head->act_next;
 		  continue;
 		}
 
@@ -9853,8 +9826,6 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 	      /* finalize */
 	      qexec_gby_finalize_group_dim (thread_p, &gbstate, NULL);
 
-	      /* next entry */
-	      head = head->act_next;
 	      gbstate.input_recs += value->tuple_count + 1;
 	    }
 
@@ -9881,7 +9852,7 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 
   /* unsorted list is not empty; dump hash table to partial list */
   if (gbstate.hash_eligible && gbstate.agg_hash_context->tuple_count > 0
-      && mht_count (gbstate.agg_hash_context->hash_table) > 0)
+      && gbstate.agg_hash_context->hash_table->n_groups > 0)
     {
       /* reopen unsorted list to accept new tuples */
       if (qfile_reopen_list_as_append_mode (thread_p, list_id) != NO_ERROR)
@@ -18038,81 +18009,32 @@ qexec_batch_filter_eligible (const XASL_NODE * xasl)
 /* ---------------------------------------------------------------------------------------- */
 /* the hash GROUP BY as a chunk's blocking node
  *
- * The row path gives each row of a hash GROUP BY its tuple, hashes the tuple's key into the hash table
- * (mht_get ()) and accumulates the row into the group it finds or creates (qexec_hash_gby_agg_tuple ()).  The
- * node keeps that table and everything it decides -- a group's creation and first tuple, the LRU dump past
- * max_agg_hash_size, the selectivity check, the switch to the sort -- and takes over only the rows of groups the
- * table already holds: an index from the key's record bytes (expr_batch_key_bytes ()) to the group's table entry
- * finds them, and their aggregates are accumulated from the chunk's vectors, in row order within each group.  A
- * key not in the index -- a new group, or another spelling of an existing one -- goes through the row path, and
- * the group it lands in (the LRU tail the call leaves) is indexed under the row's bytes; equal bytes are an equal
- * key, so the index never names a wrong group.  The index covers every group of the table: it doubles as the
- * table grows, so a table of more groups than a chunk's rows still sends only its new groups to the row path.
+ * The node looks a chunk's rows up in the block's hash table by the values of their key columns, as the row path
+ * does (qexec_hash_gby_agg_tuple ()), and accumulates the rows of the groups it finds from the chunk's vectors, in
+ * row order within each group.  A row whose key the table does not have goes through the row path, which makes the
+ * group; the rows found before it stay pending, so a new group does not cut the chunk.
  *
- * What the row path would have done between rows is replayed where it matters: before any row-path call the
- * pending rows are accumulated and their groups touched in the table's LRU in the order of their last row, so a
- * dump evicts what the row path would evict; the selectivity check runs at the very tuple counts the row path
- * runs it at; the budget is checked after each flush.  A call that evicts a few groups from the head of the LRU
- * (the table at its budget, max_agg_hash_size) drops just those groups from the index: the head is noted before
- * the call, and the noted groups no longer in the LRU are the evicted ones.  Any other loss of groups clears the
- * index.  Once the table stops taking rows (HS_REJECT_ALL) every row goes to the row path, which sends it to the
- * sort.
+ * A pending row holds a pointer to its group, so no group is freed while a row is pending (batch_pending): the
+ * row path leaves the budget and the selectivity check to the node, which accumulates the pending rows before
+ * either frees a group.  The budget is checked before a new group is made, and the selectivity check runs at the
+ * very tuple counts the row path runs it at.  Once the table stops taking rows (HS_REJECT_ALL) every row goes to the
+ * row path, which sends it to the sort.
  *
- * The index is changed (an entry added, removed or moved, or the index grown or cleared) and the table's groups
- * freed (a row-path call, the budget check) only while no row is pending, and a pending row holds its group's
- * table entry, not its index slot, so a flush never meets a stale lookup.
- *
- * A hash GROUP BY keeps one aggregate row per group: the table's AGGREGATE_HASH_VALUE with its accumulators
- * (SUM_ACC the word sum), and a parallel worker's table is merged by the coordinator through the partial lists as
- * before.  Each worker's node indexes its own table, at most four slots of 32 bytes a group.  The index is kept out
- * of hash_size; its slots and its key blocks each stop at half the budget, and an index that would pass either starts
- * over with the groups to come (a stream of new groups keeps its recent ones). */
+ * A parallel worker's node works on the worker's own table, which is merged by the coordinator through the partial
+ * lists. */
 
-#define QEXEC_GBY_INDEX_MIN (1024)	/* the index's slots at first (a power of two); it doubles past half full */
-#define QEXEC_GBY_KEY_MAX (256)
-#define QEXEC_GBY_KEY_INLINE (16)	/* key bytes held in the entry; longer keys sit in the node's key blocks */
-#define QEXEC_GBY_KEY_CLASSES (4)	/* key block buffers of 32, 64, 128 and 256 bytes */
-#define QEXEC_GBY_KEY_BLOCK (64 * 1024)
-#define QEXEC_GBY_EVICT_NOTE (8)	/* LRU head entries noted before a call that may evict */
 #define QEXEC_GBY_PROBE_ROWS (2048)	/* lookups in a window the node judges whether it pays over */
-#define QEXEC_GBY_REMISS_DIV (8)	/* a window whose misses on groups the table already has exceed 1/8 of its
-					 * lookups: the index no longer covers the table (qexec_batch_gby_consume ()) */
+#define QEXEC_GBY_REFUSED_DIV (8)	/* a window whose rows the table refused (a set in the select list, a big tuple)
+					 * exceed 1/8 of its lookups: the lookups are wasted */
 #define QEXEC_GBY_REGROUP_ROWS (8)	/* a flush of at least this many rows a group accumulates a group at a time */
 
-typedef struct qexec_gby_entry QEXEC_GBY_ENTRY;
-struct qexec_gby_entry
-{
-  unsigned int hash;
-  short len;			/* -1: empty */
-  short unused;
-  HENTRY_PTR hentry;		/* the group's table entry (its data is the AGGREGATE_HASH_VALUE); NULL only while
-				 * qexec_gby_index_evicted () removes the entries of freed groups */
-  union
-  {
-    unsigned char bytes[QEXEC_GBY_KEY_INLINE];
-    unsigned char *ptr;
-  } key;
-};
-
-typedef struct qexec_gby_keys QEXEC_GBY_KEYS;
-struct qexec_gby_keys
-{
-  unsigned char *blocks;	/* QEXEC_GBY_KEY_BLOCK bytes each, linked through their first word */
-  unsigned char *next;		/* the current block's unused bytes */
-  int left;
-  int n_blocks;
-  unsigned char *free[QEXEC_GBY_KEY_CLASSES];	/* freed buffers by class, linked through their first word */
-};
-
-/* a flush's group: its rows, its last row, and whether its size has to be measured again */
+/* a flush's group: its rows, and whether its size has to be measured again */
 typedef struct qexec_gby_group QEXEC_GBY_GROUP;
 struct qexec_gby_group
 {
   AGGREGATE_HASH_VALUE *value;
-  HENTRY_PTR hentry;
   int count;
   int pos;			/* regrouping: the next row's place in grp_rows */
-  int last;
   int grown;
 };
 
@@ -18125,21 +18047,13 @@ struct qexec_batch_gby
   void (*sync) (void *arg);	/* the caller's copy of the hash state follows the context's */
   void *arg;
   bool off;			/* the table takes no more rows: all of them to the row path */
-  QEXEC_GBY_ENTRY *index;	/* invariant: every entry's group is a live group of the table, and a group has at most
-				 * one entry (qexec_gby_index_evicted () drops the entries of the groups the table freed) */
-  unsigned int mask;		/* the index's slots less one */
-  int n_entries;
-  QEXEC_GBY_KEYS keys;
-  unsigned int epoch;		/* changes of the index */
-  unsigned int pend_epoch;	/* the epoch the pending rows were looked up in */
-  INT64 w_lookups;		/* the current window's lookups, hits, and misses on groups the table already had */
-  INT64 w_hits;
-  INT64 w_remisses;
-  unsigned int seen_evictions;	/* the context's evictions the index is current with (qexec_batch_gby_consume ()) */
+  AGGREGATE_HASH_KEY *key;	/* the looked up row's */
+  int w_lookups;		/* the current window's lookups, and of them the rows the table refused */
+  int w_refused;
   int cap;			/* rows the scratch arrays hold */
-  int n_pend;			/* a chunk's rows of indexed groups, in row order, and their groups' table entries */
+  int n_pend;			/* a chunk's rows of the table's groups, in row order, and their groups */
   int *pend_row;
-  HENTRY_PTR *pend_he;
+  AGGREGATE_HASH_VALUE **pend_value;
   int *pend_gid;		/* a flush's group of each pending row */
   int *grp_rows;		/* a flush's rows, regrouped by group */
   QEXEC_GBY_GROUP *grp;		/* a flush's groups, in first-row order */
@@ -18149,550 +18063,11 @@ struct qexec_batch_gby
   bool on_trace;
   INT64 n_rows;			/* the rows the node took ... */
   INT64 n_rowpath;		/* ... and handed to the row path's table call */
-  INT64 n_added;		/* groups the index took in */
   INT64 n_flushes;
-  INT64 n_clears;
+  INT64 groups_before;		/* the table's counts when the node was made */
+  INT64 evictions_before;
   struct timeval node_time;	/* its own time, without the row path's calls (those are in groupby_time) */
 };
-
-/* the key bytes' hash, eight bytes a step (only the index's slot choice: equal bytes hash equal) */
-static unsigned int
-qexec_gby_hash_bytes (const unsigned char *p, int len)
-{
-  UINT64 h = (UINT64) len * 0x9E3779B97F4A7C15ULL, w;
-  int i = 0;
-
-  for (; i + 8 <= len; i += 8)
-    {
-      memcpy (&w, p + i, 8);
-      h = (h ^ w) * 0xC2B2AE3D27D4EB4FULL;
-      h ^= h >> 31;
-    }
-  if (i < len)
-    {
-      w = 0;
-      memcpy (&w, p + i, (size_t) (len - i));
-      h = (h ^ w) * 0xC2B2AE3D27D4EB4FULL;
-    }
-  h ^= h >> 29;
-  return (unsigned int) (h ^ (h >> 32));
-}
-
-/*
- * qexec_gby_key_class () - the key block class a key of len bytes takes
- *   return: 0 to 3: buffers of 32, 64, 128, 256 bytes
- *   len(in): key bytes
- */
-static inline int
-qexec_gby_key_class (int len)
-{
-  return (len <= 32) ? 0 : (len <= 64) ? 1 : (len <= 128) ? 2 : 3;
-}
-
-/*
- * qexec_gby_keys_alloc () - a key block buffer for len bytes
- *   return: the buffer, or NULL when no block could be allocated
- *   keys(in): the node's key blocks
- *   len(in): key bytes
- */
-static unsigned char *
-qexec_gby_keys_alloc (THREAD_ENTRY * thread_p, QEXEC_GBY_KEYS * keys, int len)
-{
-  const int c = qexec_gby_key_class (len);
-  const int size = 32 << c;
-  unsigned char *p = keys->free[c];
-
-  if (p != NULL)
-    {
-      memcpy (&keys->free[c], p, sizeof (unsigned char *));
-      return p;
-    }
-  if (keys->left < size)
-    {
-      unsigned char *b = (unsigned char *) db_private_alloc (thread_p, QEXEC_GBY_KEY_BLOCK);
-
-      if (b == NULL)
-	{
-	  return NULL;
-	}
-      memcpy (b, &keys->blocks, sizeof (unsigned char *));
-      keys->blocks = b;
-      keys->n_blocks++;
-      keys->next = b + MAX_ALIGNMENT;
-      keys->left = QEXEC_GBY_KEY_BLOCK - MAX_ALIGNMENT;
-    }
-  p = keys->next;
-  keys->next += size;
-  keys->left -= size;
-  return p;
-}
-
-/*
- * qexec_gby_keys_full () - whether a buffer for len bytes would take a key block past half the table's budget
- *   return: true when it would (the first block is always taken)
- *   keys(in): the node's key blocks
- *   len(in): key bytes
- */
-static bool
-qexec_gby_keys_full (const QEXEC_GBY_KEYS * keys, int len)
-{
-  const int c = qexec_gby_key_class (len);
-
-  if (keys->free[c] != NULL || keys->left >= (32 << c) || keys->n_blocks == 0)
-    {
-      return false;
-    }
-  return (UINT64) (keys->n_blocks + 1) * QEXEC_GBY_KEY_BLOCK > qexec_hash_gby_mem_limit () / 2;
-}
-
-/*
- * qexec_gby_keys_free () - give a key block buffer back to its class
- *   keys(in): the node's key blocks
- *   p(in): the buffer
- *   len(in): the key bytes it was taken for
- */
-static void
-qexec_gby_keys_free (QEXEC_GBY_KEYS * keys, unsigned char *p, int len)
-{
-  const int c = qexec_gby_key_class (len);
-
-  memcpy (p, &keys->free[c], sizeof (unsigned char *));
-  keys->free[c] = p;
-}
-
-/*
- * qexec_gby_keys_release () - free every key block (the index holds no long key any more)
- *   keys(in): the node's key blocks
- */
-static void
-qexec_gby_keys_release (THREAD_ENTRY * thread_p, QEXEC_GBY_KEYS * keys)
-{
-  while (keys->blocks != NULL)
-    {
-      unsigned char *b = keys->blocks;
-
-      memcpy (&keys->blocks, b, sizeof (unsigned char *));
-      db_private_free (thread_p, b);
-    }
-  memset (keys, 0, sizeof (*keys));
-}
-
-/*
- * qexec_gby_entry_key () - an index entry's key bytes
- *   return: the bytes, in the entry or in a key block
- *   e(in): the entry
- */
-static inline const unsigned char *
-qexec_gby_entry_key (const QEXEC_GBY_ENTRY * e)
-{
-  return (e->len <= QEXEC_GBY_KEY_INLINE) ? e->key.bytes : e->key.ptr;
-}
-
-/*
- * qexec_gby_entry_value () - an index entry's group
- *   return: the group's AGGREGATE_HASH_VALUE
- *   e(in): the entry, not tagged
- */
-static inline AGGREGATE_HASH_VALUE *
-qexec_gby_entry_value (const QEXEC_GBY_ENTRY * e)
-{
-  return (AGGREGATE_HASH_VALUE *) e->hentry->data;
-}
-
-/*
- * qexec_gby_index_max_slots () - the most slots the index may take: half the table's budget
- *   return: a power of two
- */
-static unsigned int
-qexec_gby_index_max_slots (void)
-{
-  const UINT64 cap = qexec_hash_gby_mem_limit () / 2 / sizeof (QEXEC_GBY_ENTRY);
-  unsigned int n = 1;
-
-  while ((UINT64) n * 2 <= cap && n < (1U << 30))
-    {
-      n *= 2;
-    }
-  return n;
-}
-
-/*
- * qexec_gby_index_find () - look a key up in the index
- *   return: the entry, or NULL
- *   st(in): the node
- *   key(in): the key bytes
- *   len(in): their length
- *   h(in): their hash (qexec_gby_hash_bytes ())
- */
-static QEXEC_GBY_ENTRY *
-qexec_gby_index_find (QEXEC_BATCH_GBY * st, const unsigned char *key, int len, unsigned int h)
-{
-  unsigned int i;
-
-  if (st->index == NULL)
-    {
-      return NULL;
-    }
-  for (i = h & st->mask;; i = (i + 1) & st->mask)
-    {
-      QEXEC_GBY_ENTRY *e = &st->index[i];
-
-      if (e->len < 0)
-	{
-	  return NULL;
-	}
-      if (e->hash == h && e->len == len && memcmp (qexec_gby_entry_key (e), key, len) == 0)
-	{
-	  return e;
-	}
-    }
-}
-
-/*
- * qexec_gby_index_clear () - empty the index (its slots stay)
- *   st(in): the node, no row pending
- */
-static void
-qexec_gby_index_clear (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
-{
-  unsigned int i;
-
-  assert (st->n_pend == 0);
-  if (st->n_entries == 0)
-    {
-      /* removals leave their key blocks behind */
-      qexec_gby_keys_release (thread_p, &st->keys);
-      return;
-    }
-  st->n_clears++;
-  st->epoch++;
-  for (i = 0; i <= st->mask; i++)
-    {
-      st->index[i].len = -1;
-    }
-  st->n_entries = 0;
-  qexec_gby_keys_release (thread_p, &st->keys);
-}
-
-/*
- * qexec_gby_index_remove () - drop the entry in slot i, then shift the entries of its probe run back so lookups
- *				still find them
- *   st(in): the node, no row pending
- *   i(in): the slot
- */
-static void
-qexec_gby_index_remove (QEXEC_BATCH_GBY * st, unsigned int i)
-{
-  const unsigned int mask = st->mask;
-  unsigned int j = i, home;
-  QEXEC_GBY_ENTRY *e = &st->index[i];
-
-  assert (st->n_pend == 0);
-  st->epoch++;
-  if (e->len > QEXEC_GBY_KEY_INLINE)
-    {
-      qexec_gby_keys_free (&st->keys, e->key.ptr, e->len);
-    }
-  e->len = -1;
-  st->n_entries--;
-  for (;;)
-    {
-      j = (j + 1) & mask;
-      if (st->index[j].len < 0)
-	{
-	  return;
-	}
-      home = st->index[j].hash & mask;
-      /* the entry stays when its home lies cyclically in (i, j] */
-      if ((i < j) ? (i < home && home <= j) : (i < home || home <= j))
-	{
-	  continue;
-	}
-      st->index[i] = st->index[j];
-      if (st->index[i].hentry != NULL)
-	{
-	  /* NULL: tagged by qexec_gby_index_evicted () -- its group is freed */
-	  qexec_gby_entry_value (&st->index[i])->batch_slot = (int) i;
-	}
-      st->index[j].len = -1;
-      i = j;
-    }
-}
-
-/*
- * qexec_gby_index_grow () - twice the slots, each entry rehashed from its stored hash
- *   return: false when the slots could not be allocated
- *   st(in): the node, no row pending
- */
-static bool
-qexec_gby_index_grow (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
-{
-  const unsigned int n = (st->mask + 1) * 2, mask = n - 1;
-  QEXEC_GBY_ENTRY *index;
-  unsigned int k, i;
-
-  assert (st->n_pend == 0 && n <= qexec_gby_index_max_slots ());
-  index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * n);
-  if (index == NULL)
-    {
-      return false;
-    }
-  for (i = 0; i < n; i++)
-    {
-      index[i].len = -1;
-    }
-  for (k = 0; k <= st->mask; k++)
-    {
-      const QEXEC_GBY_ENTRY *e = &st->index[k];
-
-      if (e->len < 0)
-	{
-	  continue;
-	}
-      assert (e->hentry != NULL);
-      for (i = e->hash & mask; index[i].len >= 0; i = (i + 1) & mask)
-	;
-      index[i] = *e;
-      qexec_gby_entry_value (e)->batch_slot = (int) i;
-    }
-  db_private_free (thread_p, st->index);
-  st->index = index;
-  st->mask = mask;
-  st->epoch++;
-  return true;
-}
-
-/*
- * qexec_gby_index_add () - index the group the row path just put the row in, under the row's bytes
- *   return: false when the index could not be allocated (the node goes off); an index at its cap starts over
- *   st(in): the node, no row pending
- *   ctx(in): its table
- *   key(in): the row's key bytes
- *   len(in): their length
- *   h(in): their hash
- *
- * The group is the LRU tail, which the call's lookup or insert left it at (an eviction takes the head, and the
- * tail only when it frees the whole table).
- */
-static bool
-qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HASH_CONTEXT * ctx,
-		     const unsigned char *key, int len, unsigned int h)
-{
-  HENTRY_PTR hentry = ctx->hash_table->lru_tail;
-  AGGREGATE_HASH_VALUE *value;
-  QEXEC_GBY_ENTRY *e;
-  unsigned int i;
-
-  assert (st->n_pend == 0 && len <= QEXEC_GBY_KEY_MAX);
-  if (hentry == NULL)
-    {
-      return true;
-    }
-  value = (AGGREGATE_HASH_VALUE *) hentry->data;
-  assert (mht_get (ctx->hash_table, (void *) ctx->temp_key) == value);
-  if (st->index == NULL)
-    {
-      const unsigned int n = MIN (QEXEC_GBY_INDEX_MIN, qexec_gby_index_max_slots ());
-
-      st->index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * n);
-      if (st->index == NULL)
-	{
-	  return false;
-	}
-      for (i = 0; i < n; i++)
-	{
-	  st->index[i].len = -1;
-	}
-      st->mask = n - 1;
-      st->n_entries = 0;
-    }
-  if (value->batch_slot >= 0 && (unsigned int) value->batch_slot <= st->mask && st->index[value->batch_slot].len >= 0
-      && st->index[value->batch_slot].hentry == hentry)
-    {
-      /* the group already has an entry under other bytes (an equal key that encodes otherwise, as under a
-       * case-insensitive collation): a group has at most one entry, so this row's bytes replace it */
-      qexec_gby_index_remove (st, (unsigned int) value->batch_slot);
-    }
-  if ((unsigned int) (st->n_entries + 1) * 2 > st->mask + 1)
-    {
-      if ((st->mask + 1) * 2 > qexec_gby_index_max_slots ())
-	{
-	  qexec_gby_index_clear (thread_p, st);
-	}
-      else if (!qexec_gby_index_grow (thread_p, st))
-	{
-	  return false;
-	}
-    }
-  if (len > QEXEC_GBY_KEY_INLINE && qexec_gby_keys_full (&st->keys, len))
-    {
-      qexec_gby_index_clear (thread_p, st);
-    }
-  for (i = h & st->mask; st->index[i].len >= 0; i = (i + 1) & st->mask)
-    ;
-  e = &st->index[i];
-  if (len > QEXEC_GBY_KEY_INLINE)
-    {
-      e->key.ptr = qexec_gby_keys_alloc (thread_p, &st->keys, len);
-      if (e->key.ptr == NULL)
-	{
-	  er_clear ();
-	  return true;		/* the group keeps the row path */
-	}
-      memcpy (e->key.ptr, key, len);
-    }
-  else
-    {
-      memcpy (e->key.bytes, key, len);
-    }
-  e->hash = h;
-  e->len = (short) len;
-  e->hentry = hentry;
-  value->batch_slot = (int) i;
-  st->n_entries++;
-  st->n_added++;
-  st->epoch++;
-  return true;
-}
-
-/*
- * qexec_gby_index_note () - the LRU head before a call that may evict, and the index slots of its groups
- *   return: the entries noted (0 when the index is empty)
- *   st(in): the node
- *   ctx(in): its table
- *   note_he(out): the LRU head entries
- *   note_slot(out): their groups' batch_slot
- *
- * qexec_gby_index_evicted () compares the LRU with them after the call.
- */
-static int
-qexec_gby_index_note (const QEXEC_BATCH_GBY * st, const AGGREGATE_HASH_CONTEXT * ctx, HENTRY_PTR * note_he,
-		      int *note_slot)
-{
-  HENTRY_PTR he;
-  int n = 0;
-
-  if (st->n_entries == 0)
-    {
-      return 0;
-    }
-  for (he = ctx->hash_table->lru_head; he != NULL && n < QEXEC_GBY_EVICT_NOTE; he = he->lru_next)
-    {
-      note_he[n] = he;
-      note_slot[n] = ((AGGREGATE_HASH_VALUE *) he->data)->batch_slot;
-      n++;
-    }
-  return n;
-}
-
-/*
- * qexec_gby_index_evicted () - drop the entries of the groups a call freed
- *   st(in): the node, no row pending
- *   ctx(in): its table
- *   note_he(in): the LRU head noted before the call (qexec_gby_index_note ())
- *   note_slot(in): its groups' slots
- *   n_note(in): the entries noted
- *   evicted(in): the groups the call freed
- *
- * The call moved at most the row's group to the tail and freed groups from the head, so the noted groups it kept
- * are still among the first n_note of the LRU or at its tail; the others are the freed ones.  When they are not
- * all the call freed, a group the index may hold went unnoted: the index starts over.
- */
-static void
-qexec_gby_index_evicted (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, const AGGREGATE_HASH_CONTEXT * ctx,
-			 const HENTRY_PTR * note_he, const int *note_slot, int n_note, int evicted)
-{
-  HENTRY_PTR live[QEXEC_GBY_EVICT_NOTE], he;
-  unsigned int tagged_hash[QEXEC_GBY_EVICT_NOTE];
-  int i, k, n_live = 0, n_gone = 0, n_tagged = 0;
-
-  if (st->n_entries == 0)
-    {
-      return;
-    }
-  if (evicted > n_note)
-    {
-      qexec_gby_index_clear (thread_p, st);
-      return;
-    }
-  for (he = ctx->hash_table->lru_head; he != NULL && n_live < n_note; he = he->lru_next)
-    {
-      live[n_live++] = he;
-    }
-  /* pass 1: tag the entries while every noted slot still holds what it held before the call (a removal moves the
-   * later entries of its cluster); the entry pointers compare as numbers, never followed */
-  for (i = 0; i < n_note; i++)
-    {
-      bool alive = (note_he[i] == ctx->hash_table->lru_tail);
-      int slot = note_slot[i];
-
-      for (k = 0; k < n_live && !alive; k++)
-	{
-	  alive = (live[k] == note_he[i]);
-	}
-      if (alive)
-	{
-	  continue;
-	}
-      n_gone++;
-      if (slot >= 0 && (unsigned int) slot <= st->mask && st->index[slot].len >= 0
-	  && st->index[slot].hentry == note_he[i])
-	{
-	  st->index[slot].hentry = NULL;
-	  tagged_hash[n_tagged++] = st->index[slot].hash;
-	}
-    }
-  if (n_gone != evicted)
-    {
-      qexec_gby_index_clear (thread_p, st);
-      return;
-    }
-  /* pass 2: remove the tagged entries wherever the shifts put them.  A tagged entry stays reachable from its home
-   * by the lookup's probe, and a removal only pulls the cluster's later entries back, so the cluster is probed
-   * again from its home until it holds no tag */
-  for (i = 0; i < n_tagged; i++)
-    {
-      const unsigned int home = tagged_hash[i] & st->mask;
-      unsigned int j = home;
-
-      while (st->index[j].len >= 0)
-	{
-	  if (st->index[j].hentry == NULL)
-	    {
-	      qexec_gby_index_remove (st, j);
-	      j = home;
-	    }
-	  else
-	    {
-	      j = (j + 1) & st->mask;
-	    }
-	}
-    }
-}
-
-#if !defined(NDEBUG)
-/*
- * qexec_gby_hentry_live () - is the table entry still in the table (its bucket's chain holds it)?
- *   return: true when it is
- *   ht(in): the table
- *   hentry(in): the entry
- */
-static bool
-qexec_gby_hentry_live (const MHT_TABLE * ht, HENTRY_PTR hentry)
-{
-  unsigned int b = ((AGGREGATE_HASH_KEY *) hentry->key)->hash % ht->size;
-  HENTRY_PTR p;
-
-  for (p = ht->table[b]; p != NULL; p = p->next)
-    {
-      if (p == hentry)
-	{
-	  return true;
-	}
-    }
-  return false;
-}
-#endif
 
 /*
  * qexec_batch_gby_reserve () - the scratch arrays for a chunk of n rows
@@ -18724,7 +18099,7 @@ qexec_batch_gby_reserve (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, int n)
     } \
   while (0)
   QEXEC_GBY_RESERVE (pend_row);
-  QEXEC_GBY_RESERVE (pend_he);
+  QEXEC_GBY_RESERVE (pend_value);
   QEXEC_GBY_RESERVE (pend_gid);
   QEXEC_GBY_RESERVE (grp_rows);
   QEXEC_GBY_RESERVE (grp);
@@ -18763,105 +18138,61 @@ qexec_batch_gby_rows (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH 
 }
 
 /*
- * qexec_batch_gby_pend_rows () - the pending rows [from, to) to the row path
+ * qexec_batch_gby_flush () - accumulate the pending rows into their groups, then check the table's budget
  *   return: NO_ERROR, or an error
- *   st(in): the node
- *   batch(in): the chunk
- *   from(in): the first pending row
- *   to(in): past the last
+ *   st(in): the node, off when the table stopped taking rows
+ *   plan(in), batch(in): the chunk
+ *   abandon(in): the selectivity check gave the table up at the last pending row
+ *
+ * The budget is checked once at the end, for a MIN/MAX of a string grows its group whenever a longer value takes its
+ * place.  A flush of few groups hands each group's rows to the typed loops at once (qdata_evaluate_aggregate_batch
+ * ()); one of many groups goes an aggregate at a time over the rows, each into its own group
+ * (qdata_evaluate_aggregate_scatter ()).
  */
 static int
-qexec_batch_gby_pend_rows (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH * batch, int from, int to)
-{
-  int t, rc;
-
-  for (t = from; t < to; t++)
-    {
-      st->n_rowpath++;
-      rc = scan_batch_project_row (thread_p, &st->row, &batch->rows[st->pend_row[t]]);
-      if (rc != NO_ERROR)
-	{
-	  return rc;
-	}
-    }
-  return NO_ERROR;
-}
-
-/* Accumulate the pending rows into their groups, as the row path would have row by row up to the next row-path
- * call: the counts, each group's rows in row order, the sizes, the LRU in last-row order, the selectivity check
- * where its tuple count falls, and the budget's check (the LRU eviction, the abandon of a table over it) once at
- * the end, for a MIN/MAX of a string grows its group whenever a longer value takes its place.  A flush of few
- * groups hands each group's rows to the typed loops at once (qdata_evaluate_aggregate_batch ()); one of many
- * groups goes an aggregate at a time over the rows, each into its own group (qdata_evaluate_aggregate_scatter ()).
- * *done: the pending rows taken (all, or fewer when the check abandoned the table after the last of them -- the
- * rest go to the row path; the node is off then). */
-static int
 qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch,
-		       int *done)
+		       bool abandon)
 {
   AGGREGATE_HASH_CONTEXT *ctx = st->xasl->proc.buildlist.agg_hash_context;
   int *saved_sel = batch->sel;
   int saved_n_sel = batch->n_sel;
   const int n = st->n_pend;
-  int t, k, n_groups = 0, stop = n, rc = NO_ERROR;
-  HENTRY_PTR note_he[QEXEC_GBY_EVICT_NOTE];
-  int note_slot[QEXEC_GBY_EVICT_NOTE];
-  int n_note;
-  unsigned int evictions, before;
-  bool abandon = false;
+  int t, k, n_groups = 0, rc = NO_ERROR;
 
-  *done = 0;
   if (n == 0)
     {
       return NO_ERROR;
     }
-  assert (st->pend_epoch == st->epoch);
   st->n_flushes++;
-  for (t = 0; t < n; t++)
-    {
-      if (qexec_hash_gby_selectivity_abandons (ctx->state, ctx->group_count, ctx->tuple_count + t + 1))
-	{
-	  stop = t + 1;
-	  abandon = true;
-	  break;
-	}
-    }
 
   /* the rows' groups, numbered in first-row order (the group's batch_mark names its number while it is valid) */
-  for (t = 0; t < stop; t++)
+  for (t = 0; t < n; t++)
     {
-      HENTRY_PTR he = st->pend_he[t];
-      AGGREGATE_HASH_VALUE *value = (AGGREGATE_HASH_VALUE *) he->data;
+      AGGREGATE_HASH_VALUE *value = st->pend_value[t];
       int g = value->batch_mark;
 
       if (g < 0 || g >= n_groups || st->grp[g].value != value)
 	{
+	  assert (qdata_group_table_at (ctx->hash_table, value->gid) == value);
 	  g = n_groups++;
 	  st->grp[g].value = value;
-	  st->grp[g].hentry = he;
 	  st->grp[g].count = 0;
 	  st->grp[g].grown = 0;
 	  value->batch_mark = g;
+	  value->ref = true;
 	}
       st->grp[g].count++;
-      st->grp[g].last = t;
       st->pend_gid[t] = g;
     }
-#if !defined(NDEBUG)
-  for (k = 0; k < n_groups; k++)
-    {
-      assert (qexec_gby_hentry_live (ctx->hash_table, st->grp[k].hentry));
-    }
-#endif
 
-  if (stop >= n_groups * QEXEC_GBY_REGROUP_ROWS)
+  if (n >= n_groups * QEXEC_GBY_REGROUP_ROWS)
     {
       for (k = 0, t = 0; k < n_groups; k++)
 	{
 	  st->grp[k].pos = t;
 	  t += st->grp[k].count;
 	}
-      for (t = 0; t < stop; t++)
+      for (t = 0; t < n; t++)
 	{
 	  st->grp_rows[st->grp[st->pend_gid[t]].pos++] = st->pend_row[t];
 	}
@@ -18884,16 +18215,16 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
     }
   else
     {
-      for (t = 0; t < stop; t++)
+      for (t = 0; t < n; t++)
 	{
-	  st->accs[t] = st->grp[st->pend_gid[t]].value->accumulators;
+	  st->accs[t] = st->pend_value[t]->accumulators;
 	  st->grown[t] = 0;
 	}
       rc = qdata_evaluate_aggregate_scatter (thread_p, st->xasl->proc.buildlist.g_agg_list, plan, batch,
-					     st->pend_row, st->accs, stop, st->grown);
+					     st->pend_row, st->accs, n, st->grown);
       if (rc == NO_ERROR)
 	{
-	  for (t = 0; t < stop; t++)
+	  for (t = 0; t < n; t++)
 	    {
 	      st->grp[st->pend_gid[t]].grown |= st->grown[t];
 	    }
@@ -18918,35 +18249,11 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
     {
       return rc;
     }
-  ctx->tuple_count += stop;
-
-  /* the LRU as the rows left it: the groups in the order of their last row */
-  for (t = 0; t < stop; t++)
-    {
-      QEXEC_GBY_GROUP *g = &st->grp[st->pend_gid[t]];
-
-      if (g->last == t)
-	{
-	  mht_adjust_lru_list (ctx->hash_table, g->hentry);
-	}
-    }
+  ctx->tuple_count += n;
   st->n_pend = 0;
-  *done = stop;
 
-  if (ctx->hash_size > (int) qexec_hash_gby_mem_limit ())
-    {
-      n_note = qexec_gby_index_note (st, ctx, note_he, note_slot);
-      before = mht_count (ctx->hash_table);
-      evictions = ctx->evictions;
-      rc = qexec_hash_gby_keep_budget (thread_p, ctx, st->list (st->arg),
-				       st->xasl->proc.buildlist.g_first_tuple == XASL_G_FIRST_TUPLE_KEEP);
-      if (rc == NO_ERROR && ctx->state == HS_ACCEPT_ALL && ctx->evictions != evictions)
-	{
-	  qexec_gby_index_evicted (thread_p, st, ctx, note_he, note_slot, n_note,
-				   (int) before - (int) mht_count (ctx->hash_table));
-	  st->seen_evictions = ctx->evictions;
-	}
-    }
+  rc = qexec_hash_gby_keep_budget (thread_p, ctx, st->list (st->arg),
+				   st->xasl->proc.buildlist.g_first_tuple == XASL_G_FIRST_TUPLE_KEEP);
   if (rc == NO_ERROR && abandon && ctx->state == HS_ACCEPT_ALL)
     {
       rc = qexec_hash_gby_abandon (thread_p, ctx, st->list (st->arg));
@@ -18964,51 +18271,38 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
 	  st->sync (st->arg);
 	}
       st->off = true;
-      qexec_gby_index_clear (thread_p, st);
     }
   return rc;
 }
 
-/* qexec_batch_gby_consume ()'s chunk */
+/*
+ * qexec_batch_gby_consume_chunk () - qexec_batch_gby_consume ()'s chunk
+ *   return: NO_ERROR, or an error
+ *   st(in): the node
+ *   plan(in), batch(in): the chunk
+ */
 static int
 qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH_PLAN * plan,
 			       EXPR_BATCH * batch)
 {
   AGGREGATE_HASH_CONTEXT *ctx = st->xasl->proc.buildlist.agg_hash_context;
-  unsigned char key[QEXEC_GBY_KEY_MAX];
-  int j, n, done, rc;
+  const bool by_bytes = expr_batch_keys_need_read (plan);
+  AGGREGATE_HASH_VALUE *value = NULL;	/* the last row's group, or NULL: unknown */
+  INT64 next_check;		/* the tuple count of the next selectivity check */
+  int j, rc;
 
-  if (!st->off && (ctx == NULL || ctx->state != HS_ACCEPT_ALL))
+  if (ctx == NULL || ctx->state != HS_ACCEPT_ALL)
     {
       st->off = true;
-      qexec_gby_index_clear (thread_p, st);
     }
-  if (!st->off && st->w_lookups >= QEXEC_GBY_PROBE_ROWS)
+  if (st->w_lookups >= QEXEC_GBY_PROBE_ROWS)
     {
-      /* The index pays when the rows find their groups in it.  Before the table evicts, a miss is a new group,
-       * which the row path takes with or without the index, and a table that keeps making groups is the
-       * selectivity check's to give up.  Once it evicts, the groups that come back miss: a window that misses
-       * more than it hits leaves the rows to the row path alone, as when the table stops taking them.  A window
-       * that keeps missing groups the table already has (the index started over, or the keys come in several
-       * spellings) goes off as well. */
-      if ((ctx->evictions > 0 && st->w_hits * 2 < st->w_lookups)
-	  || st->w_remisses * QEXEC_GBY_REMISS_DIV > st->w_lookups)
-	{
-	  st->off = true;
-	  qexec_gby_index_clear (thread_p, st);
-	}
-      st->w_lookups = st->w_hits = st->w_remisses = 0;
+      st->off = st->off || st->w_refused * QEXEC_GBY_REFUSED_DIV > st->w_lookups;
+      st->w_lookups = st->w_refused = 0;
     }
   if (st->off)
     {
       return qexec_batch_gby_rows (thread_p, st, batch, 0);
-    }
-  if (st->seen_evictions != ctx->evictions)
-    {
-      /* an eviction consume did not see (the chain sent a page whole to the row path, a parallel worker's
-       * merge, ...) may have freed an indexed group: the next chunk notices it here and starts over */
-      qexec_gby_index_clear (thread_p, st);
-      st->seen_evictions = ctx->evictions;
     }
   rc = qexec_batch_gby_reserve (thread_p, st, batch->n_sel);
   if (rc != NO_ERROR)
@@ -19016,92 +18310,82 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
       return rc;
     }
   assert (st->n_pend == 0);
+  next_check = (ctx->tuple_count / HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD + 1)
+    * HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD;
+  st->w_lookups += batch->n_sel;
   for (j = 0; j < batch->n_sel; j++)
     {
-      int r = batch->sel[j];
-      int len = expr_batch_key_bytes (plan, batch, r, key, (int) sizeof (key));
-      unsigned int h = (len >= 0) ? qexec_gby_hash_bytes (key, len) : 0;
-      QEXEC_GBY_ENTRY *e = (len >= 0) ? qexec_gby_index_find (st, key, len, h) : NULL;
-      HENTRY_PTR note_he[QEXEC_GBY_EVICT_NOTE];
-      int note_slot[QEXEC_GBY_EVICT_NOTE];
-      int n_note, evicted;
-      INT64 groups_before, tuples_before;
-      unsigned int before;
-      bool new_group;
+      const int r = batch->sel[j];
 
-      if (len >= 0)
+      if (value == NULL || !by_bytes || !expr_batch_key_same_bytes (plan, batch, r, batch->sel[j - 1]))
 	{
-	  st->w_lookups++;
-	}
-      if (e != NULL)
-	{
-	  st->w_hits++;
-	  if (st->n_pend == 0)
+	  rc = expr_batch_key_load (plan, batch, r, st->key->values, &st->key->hash);
+	  if (rc != NO_ERROR)
 	    {
-	      st->pend_epoch = st->epoch;
+	      return rc;
 	    }
+	  value = qdata_group_table_find (ctx->hash_table, st->key);
+	  if (by_bytes)
+	    {
+	      expr_batch_key_clear (plan, st->key->values);
+	    }
+	}
+      if (value != NULL)
+	{
 	  st->pend_row[st->n_pend] = r;
-	  st->pend_he[st->n_pend] = e->hentry;
+	  st->pend_value[st->n_pend] = value;
 	  st->n_pend++;
-	  continue;
 	}
+      else
+	{
+	  const INT64 tuples_before = ctx->tuple_count;
 
-      /* a key the index does not know: the rows before it first, so the table is as the row path leaves it */
-      n = st->n_pend;
-      rc = qexec_batch_gby_flush (thread_p, st, plan, batch, &done);
-      if (rc != NO_ERROR)
-	{
-	  return rc;
+	  if (st->n_pend > 0 && ctx->hash_size > (int) qexec_hash_gby_budget (ctx))
+	    {
+	      rc = qexec_batch_gby_flush (thread_p, st, plan, batch, false);
+	      if (rc != NO_ERROR)
+		{
+		  return rc;
+		}
+	      if (st->off)
+		{
+		  return qexec_batch_gby_rows (thread_p, st, batch, j);
+		}
+	    }
+	  st->n_rowpath++;
+	  ctx->batch_pending = (st->n_pend > 0);
+	  rc = scan_batch_project_row (thread_p, &st->row, &batch->rows[r]);
+	  ctx->batch_pending = false;
+	  if (rc != NO_ERROR)
+	    {
+	      return rc;
+	    }
+	  if (ctx->state != HS_ACCEPT_ALL)
+	    {
+	      assert (st->n_pend == 0);
+	      st->off = true;
+	      return qexec_batch_gby_rows (thread_p, st, batch, j + 1);
+	    }
+	  if (ctx->tuple_count == tuples_before)
+	    {
+	      st->w_refused++;
+	      continue;
+	    }
+	  assert (ctx->temp_key->hash == st->key->hash);
 	}
-      if (st->off)
+      if (ctx->tuple_count + st->n_pend == next_check)
 	{
-	  rc = qexec_batch_gby_pend_rows (thread_p, st, batch, done, n);
-	  return (rc != NO_ERROR) ? rc : qexec_batch_gby_rows (thread_p, st, batch, j);
-	}
-
-      before = mht_count (ctx->hash_table);
-      tuples_before = ctx->tuple_count;
-      groups_before = ctx->group_count;
-      n_note = qexec_gby_index_note (st, ctx, note_he, note_slot);
-      st->n_rowpath++;
-      rc = scan_batch_project_row (thread_p, &st->row, &batch->rows[r]);
-      if (rc != NO_ERROR)
-	{
-	  return rc;
-	}
-      if (ctx->state != HS_ACCEPT_ALL)
-	{
-	  st->off = true;
-	  qexec_gby_index_clear (thread_p, st);
-	  return qexec_batch_gby_rows (thread_p, st, batch, j + 1);
-	}
-      new_group = (ctx->group_count == groups_before + 1);
-      if (len >= 0 && !new_group)
-	{
-	  st->w_remisses++;
-	}
-      evicted = (int) before + (new_group ? 1 : 0) - (int) mht_count (ctx->hash_table);
-      if (evicted != 0)
-	{
-	  qexec_gby_index_evicted (thread_p, st, ctx, note_he, note_slot, n_note, evicted);
-	  st->seen_evictions = ctx->evictions;
-	}
-      if (len >= 0 && ctx->tuple_count == tuples_before + 1 && !qexec_gby_index_add (thread_p, st, ctx, key, len, h))
-	{
-	  /* the row went into the table (not to a top-N heap or a retried big tuple), but no memory for the index */
-	  er_clear ();
-	  st->off = true;
-	  qexec_gby_index_clear (thread_p, st);
-	  return qexec_batch_gby_rows (thread_p, st, batch, j + 1);
+	  next_check += HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD;
+	  /* without pending rows the row path made this check */
+	  if (st->n_pend > 0
+	      && qexec_hash_gby_selectivity_abandons (ctx->state, ctx->group_count, ctx->tuple_count + st->n_pend))
+	    {
+	      rc = qexec_batch_gby_flush (thread_p, st, plan, batch, true);
+	      return (rc != NO_ERROR) ? rc : qexec_batch_gby_rows (thread_p, st, batch, j + 1);
+	    }
 	}
     }
-  n = st->n_pend;
-  rc = qexec_batch_gby_flush (thread_p, st, plan, batch, &done);
-  if (rc != NO_ERROR)
-    {
-      return rc;
-    }
-  return qexec_batch_gby_pend_rows (thread_p, st, batch, done, n);
+  return qexec_batch_gby_flush (thread_p, st, plan, batch, false);
 }
 
 /*
@@ -19151,13 +18435,22 @@ qexec_batch_gby_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr * v
 			QFILE_LIST_ID * (*list) (void *arg), void (*sync) (void *arg), void *arg)
 {
   QEXEC_BATCH_GBY *st = (QEXEC_BATCH_GBY *) db_private_alloc (thread_p, sizeof (QEXEC_BATCH_GBY));
+  const AGGREGATE_HASH_CONTEXT *ctx = xasl->proc.buildlist.agg_hash_context;
 
   if (st == NULL)
     {
       return NULL;
     }
   memset (st, 0, sizeof (*st));
+  st->key = qdata_alloc_agg_hkey (thread_p, ctx->temp_key->val_count, true, ctx->key_compares);
+  if (st->key == NULL)
+    {
+      db_private_free (thread_p, st);
+      return NULL;
+    }
   st->on_trace = thread_is_on_trace (thread_p);
+  st->groups_before = ctx->group_count;
+  st->evictions_before = ctx->evictions;
   st->row = *row;
   st->xasl = xasl;
   st->vd = vd;
@@ -19178,18 +18471,18 @@ qexec_batch_gby_destroy (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
     {
       /* a parallel worker's node counts into its clone, which the trace does not show (as the scan's batch pages) */
       GROUPBY_STATS *gstats = &st->xasl->groupby_stats;
+      const AGGREGATE_HASH_CONTEXT *ctx = st->xasl->proc.buildlist.agg_hash_context;
 
       gstats->batch_rows += st->n_rows;
       gstats->batch_rows_rowpath += st->n_rowpath;
-      gstats->batch_groups_cached += st->n_added;
+      gstats->batch_groups += ctx->group_count - st->groups_before;
+      gstats->batch_evicted += ctx->evictions - st->evictions_before;
       gstats->batch_flushes += st->n_flushes;
-      gstats->batch_clears += st->n_clears;
       TSC_ADD_TIMEVAL (gstats->batch_time, st->node_time);
     }
-  qexec_gby_keys_release (thread_p, &st->keys);
-  db_private_free_and_init (thread_p, st->index);
+  qdata_free_agg_hkey (thread_p, st->key);
   db_private_free_and_init (thread_p, st->pend_row);
-  db_private_free_and_init (thread_p, st->pend_he);
+  db_private_free_and_init (thread_p, st->pend_value);
   db_private_free_and_init (thread_p, st->pend_gid);
   db_private_free_and_init (thread_p, st->grp_rows);
   db_private_free_and_init (thread_p, st->grp);
@@ -19205,8 +18498,8 @@ qexec_batch_gby_destroy (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
  * The row path hands each tuple's columns -- the projection's values cast into the list's domains -- to the
  * group value list through the projection columns' vfetch_to (qexec_hash_gby_agg_tuple ()), and the aggregates
  * read those slots.  So an aggregate's operand is the projection column whose vfetch_to is its slot: its
- * compiled program root, or a plain column of the scan, and the domain the tuple casts it into.  A key is the
- * projection column at its GROUP BY position, which must be a plain column of the scan.  An aggregate fed by a
+ * compiled program root, or a plain column of the scan, and the domain the tuple casts it into.  A key must be a
+ * plain column of the scan.  An aggregate fed by a
  * hidden column (evaluated afresh per row) does not map.  *why_not says why a map was not made (the scan's trace).
  */
 EXPR_BATCH_GBY_MAP *
@@ -19240,6 +18533,11 @@ qexec_batch_gby_map_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr
     }
   *why_not = "GROUP BY without aggregates";
   if (n_aggs == 0 || n_keys == 0)
+    {
+      return NULL;
+    }
+  *why_not = "GROUP BY keys differ from hash keys";
+  if (n_keys != proc->g_hkey_size)
     {
       return NULL;
     }
@@ -19333,17 +18631,17 @@ qexec_batch_gby_map_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr
 	/* the column's compiled domain: the projection writes the value it produces, uncast (CBRD-27583) */
 	agg_domain[k] = col[c]->domain;
       }
-    for (sl = proc->groupby_list, k = 0; sl != NULL; sl = sl->next, k++)
+    /* the hash key's columns in its own order (qexec_build_agg_hkey ()) */
+    for (rl = proc->g_hk_scan_regu_list, k = 0; rl != NULL; rl = rl->next, k++)
       {
-	int pos = sl->pos_descr.pos_no;
-
-	if (pos < 0 || pos >= n_cols || col[pos]->type != TYPE_CONSTANT)
+	if (k >= n_keys || rl->value.type != TYPE_CONSTANT)
 	  {
 	    *why_not = "GROUP BY key not a plain column";
 	    goto no_map;
 	  }
-	key_slot[k] = col[pos]->value.dbvalptr;
+	key_slot[k] = rl->value.value.dbvalptr;
       }
+    assert (k == n_keys);
 
     map->proj_prog = prog;
     map->n_aggs = n_aggs;
@@ -43048,17 +42346,10 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   /*
    * create hash table
    */
-  proc->agg_hash_context->hash_table =
-    mht_create ("Hash aggregate evaluation", HASH_AGGREGATE_DEFAULT_TABLE_SIZE, qdata_hash_agg_hkey_bucket,
-		qdata_agg_hkey_eq);
+  proc->agg_hash_context->hash_table = qdata_group_table_create (thread_p);
   if (proc->agg_hash_context->hash_table == NULL)
     {
       goto exit_on_error;
-    }
-  else
-    {
-      /* we need the least recently used list */
-      proc->agg_hash_context->hash_table->build_lru_list = true;
     }
 
   /*
@@ -43108,6 +42399,7 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   proc->agg_hash_context->group_count = 0;
   proc->agg_hash_context->tuple_count = 0;
   proc->agg_hash_context->evictions = 0;
+  proc->agg_hash_context->batch_pending = false;
   proc->agg_hash_context->sorted_count = 0;
   proc->agg_hash_context->state = HS_ACCEPT_ALL;
   memset (proc->agg_hash_context->key_sketch, 0, sizeof (proc->agg_hash_context->key_sketch));
@@ -43175,9 +42467,7 @@ qexec_free_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * proc
   /* free entries and hash table */
   if (proc->agg_hash_context->hash_table != NULL)
     {
-      (void) mht_clear (proc->agg_hash_context->hash_table, qdata_free_agg_hentry, (void *) thread_p);
-      mht_destroy (proc->agg_hash_context->hash_table);
-
+      qdata_group_table_destroy (thread_p, proc->agg_hash_context->hash_table);
       proc->agg_hash_context->hash_table = NULL;
     }
   /* every group is back in the slab now */

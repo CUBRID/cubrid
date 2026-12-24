@@ -312,9 +312,9 @@ extern "C" {
     dst->groupby_hash = hash_state;
     dst->batch_rows = before.batch_rows + src->batch_rows;
     dst->batch_rows_rowpath = before.batch_rows_rowpath + src->batch_rows_rowpath;
-    dst->batch_groups_cached = before.batch_groups_cached + src->batch_groups_cached;
+    dst->batch_groups = before.batch_groups + src->batch_groups;
+    dst->batch_evicted = before.batch_evicted + src->batch_evicted;
     dst->batch_flushes = before.batch_flushes + src->batch_flushes;
-    dst->batch_clears = before.batch_clears + src->batch_clears;
     dst->batch_time = before.batch_time;
     merge_longest (dst->batch_time, src->batch_time);
   }

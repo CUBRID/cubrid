@@ -274,6 +274,8 @@ struct eb_key
   int scale;
   int collation;
   int codeset;
+  TP_DOMAIN *domain;
+  const PR_TYPE *pr_type;	/* its type's functions */
 };
 
 typedef struct eb_step EB_STEP;
@@ -450,6 +452,7 @@ struct expr_batch_plan
   int n_aggs;
   EB_KEY *keys;			/* a hash GROUP BY's key columns */
   int n_keys;
+  bool keys_need_read;		/* one of them is not an integer */
   EB_SHARE *shared;		/* the filter's shared values (the share registry, in its order) */
   int n_shared;
   int n_shared_rows;		/* of them, the ones a term computes per row (they have a vector) */
@@ -4000,7 +4003,7 @@ eb_build_gby (EB_BUILD * b)
       return eb_decline (b, "unmappable GROUP BY");
     }
 
-  /* the key columns: their bytes only */
+  /* the key columns */
   plan->keys = (EB_KEY *) db_private_alloc (b->thread_p, sizeof (EB_KEY) * g->n_keys);
   if (plan->keys == NULL)
     {
@@ -4026,6 +4029,10 @@ eb_build_gby (EB_BUILD * b)
 	{
 	  return eb_decline (b, "GROUP BY key not a scan column");
 	}
+      if (TP_IS_LOB_TYPE (loc.type))
+	{
+	  return eb_decline (b, "GROUP BY key a LOB");
+	}
       if (plan->repid_set && (plan->repid != loc.repid || !OID_EQ (&plan->class_oid, &attr_cache->class_oid)))
 	{
 	  return eb_decline (b, "attribute caches disagree");
@@ -4043,6 +4050,9 @@ eb_build_gby (EB_BUILD * b)
       plan->keys[k].scale = loc.scale;
       plan->keys[k].collation = loc.collation;
       plan->keys[k].codeset = loc.codeset;
+      plan->keys[k].domain = loc.domain;
+      plan->keys[k].pr_type = pr_type_from_id (loc.type);
+      plan->keys_need_read |= (loc.type != DB_TYPE_SHORT && loc.type != DB_TYPE_INTEGER && loc.type != DB_TYPE_BIGINT);
       plan->reprs[0].keys[k].location = loc.location;
       plan->reprs[0].keys[k].position = loc.position;
       plan->reprs[0].keys[k].size = size;
@@ -4186,55 +4196,147 @@ eb_build_gby (EB_BUILD * b)
   return NO_ERROR;
 }
 
-int
-expr_batch_key_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, unsigned char *buf, int cap)
+/*
+ * eb_key_column () - where a GROUP BY key column of a row sits
+ *   return: its bytes in the record, or NULL when it is NULL
+ *   plan(in), batch(in): the chunk
+ *   r(in): the row
+ *   k(in): the key column
+ *   len(out): the bytes
+ */
+static inline const char *
+eb_key_column (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, int k, int *len)
 {
   const HEAP_REC_LAYOUT *lay = &batch->layout[r];
-  const EB_LOC *locs = plan->reprs[batch->repr_ix[r]].keys;
-  int k, n = 0;
+  const EB_LOC *loc = &plan->reprs[batch->repr_ix[r]].keys[k];
+  int this_off, next_off;
+
+  if (plan->keys[k].is_fixed)
+    {
+      *len = loc->size;
+      return (lay->bound_bits != NULL && !OR_GET_BOUND_BIT (lay->bound_bits, loc->position))
+	? NULL : lay->fixed_base + loc->location;
+    }
+  this_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location, lay->offset_size);
+  next_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location + 1, lay->offset_size);
+  *len = next_off - this_off;
+  return (*len > 0) ? lay->var_table + this_off : NULL;
+}
+
+/*
+ * expr_batch_key_load () - the GROUP BY key of a row, and its hash
+ *   return: NO_ERROR, or the error a read raises
+ *   plan(in), batch(in): the chunk
+ *   r(in): the row
+ *   vals(out): the key's values
+ *   hash(out): qdata_hash_agg_hkey () of them
+ */
+int
+expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, DB_VALUE * const *vals,
+		     unsigned int *hash)
+{
+  UINT64 h = 0;
+  int k, len, rc;
 
   for (k = 0; k < plan->n_keys; k++)
     {
       const EB_KEY *key = &plan->keys[k];
-      const EB_LOC *loc = &locs[k];
-      const char *p;
-      int len;
+      const char *p = eb_key_column (plan, batch, r, k, &len);
+      DB_VALUE *val = vals[k];
+      INT64 bi;
+      OR_BUF buf;
 
-      if (key->is_fixed)
+      if (p == NULL)
 	{
-	  if (lay->bound_bits != NULL && !OR_GET_BOUND_BIT (lay->bound_bits, loc->position))
+	  db_make_null (val);
+	  h = mht_combinehash64 (h, 0);	/* as mht_valhash64 () hashes a NULL */
+	  continue;
+	}
+      switch (key->type)
+	{
+	case DB_TYPE_SHORT:
+	  db_make_short (val, OR_GET_SHORT (p));
+	  h = mht_combinehash64 (h, mht_hash_int64 (db_get_short (val)));
+	  break;
+	case DB_TYPE_INTEGER:
+	  db_make_int (val, OR_GET_INT (p));
+	  h = mht_combinehash64 (h, mht_hash_int64 (db_get_int (val)));
+	  break;
+	case DB_TYPE_BIGINT:
+	  OR_GET_BIGINT (p, &bi);
+	  db_make_bigint (val, bi);
+	  h = mht_combinehash64 (h, mht_hash_int64 (bi));
+	  break;
+	default:
+	  or_init (&buf, (char *) p, len);
+	  rc = key->pr_type->data_readval (&buf, val, key->domain, len, false, NULL, 0);
+	  if (rc != NO_ERROR)
 	    {
-	      p = NULL;
-	      len = 0;
+	      db_make_null (val);
+	      while (--k >= 0)
+		{
+		  pr_clear_value (vals[k]);
+		}
+	      return rc;
 	    }
-	  else
-	    {
-	      p = lay->fixed_base + loc->location;
-	      len = loc->size;
-	    }
-	}
-      else
-	{
-	  int this_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location, lay->offset_size);
-	  int next_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location + 1, lay->offset_size);
-
-	  len = next_off - this_off;
-	  p = (len > 0) ? lay->var_table + this_off : NULL;
-	}
-      if (n + 1 + (int) sizeof (int) + len > cap)
-	{
-	  return -1;
-	}
-      buf[n++] = (p != NULL) ? 1 : 0;
-      memcpy (buf + n, &len, sizeof (int));
-      n += (int) sizeof (int);
-      if (p != NULL)
-	{
-	  memcpy (buf + n, p, len);
-	  n += len;
+	  h = mht_combinehash64 (h, mht_valhash64 (val));
+	  break;
 	}
     }
-  return n;
+  *hash = mht_foldhash64_to_32 (h);
+  return NO_ERROR;
+}
+
+/*
+ * expr_batch_key_clear () - give back what a loaded key's values hold
+ *   return:
+ *   plan(in): the plan
+ *   vals(in): the values
+ */
+void
+expr_batch_key_clear (const EXPR_BATCH_PLAN * plan, DB_VALUE * const *vals)
+{
+  int k;
+
+  for (k = 0; k < plan->n_keys; k++)
+    {
+      pr_clear_value (vals[k]);
+    }
+}
+
+/*
+ * expr_batch_keys_need_read () - whether a key column is of another type than an integer
+ *   return: true when one is
+ *   plan(in): the plan
+ */
+bool
+expr_batch_keys_need_read (const EXPR_BATCH_PLAN * plan)
+{
+  return plan->keys_need_read;
+}
+
+/*
+ * expr_batch_key_same_bytes () - whether the keys of two rows of the chunk have the same bytes
+ *   return: true when they have
+ *   plan(in), batch(in): the chunk
+ *   r1(in), r2(in): the rows
+ */
+bool
+expr_batch_key_same_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r1, int r2)
+{
+  int k, len1, len2;
+
+  for (k = 0; k < plan->n_keys; k++)
+    {
+      const char *p1 = eb_key_column (plan, batch, r1, k, &len1);
+      const char *p2 = eb_key_column (plan, batch, r2, k, &len2);
+
+      if ((p1 == NULL) != (p2 == NULL) || (p1 != NULL && (len1 != len2 || memcmp (p1, p2, len1) != 0)))
+	{
+	  return false;
+	}
+    }
+  return true;
 }
 
 /* ---------------------------------------------------------------------------------------- */

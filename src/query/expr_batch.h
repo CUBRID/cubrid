@@ -237,10 +237,17 @@ extern bool expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BA
 extern int expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord,
 				   int function, const int *rows, cubxasl::aggregate_accumulator * const *accs, int n,
 				   int *pos, unsigned char *grown);
-/* A GROUP BY key of row r of the chunk as its record's bytes (the key columns' bytes and NULL marks, in key
- * order): equal bytes are equal keys.  The length, or -1 when the key does not fit cap bytes. */
-extern int expr_batch_key_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, unsigned char *buf,
-				 int cap);
+/* The GROUP BY key of row r of the chunk: its values, as the row path reads them, and their hash
+ * (qdata_hash_agg_hkey ()).  The values point into the record where their type allows; a key with a column that
+ * expr_batch_keys_need_read () tells of is cleared after use (a compressed string or a JSON holds memory of its own).
+ * NO_ERROR, or the error a read raises. */
+extern int expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, DB_VALUE * const *vals,
+				unsigned int *hash);
+extern void expr_batch_key_clear (const EXPR_BATCH_PLAN * plan, DB_VALUE * const *vals);
+/* whether a key column is of another type than an integer */
+extern bool expr_batch_keys_need_read (const EXPR_BATCH_PLAN * plan);
+/* whether two rows' keys have the same bytes, which makes them equal; equal keys may differ in bytes */
+extern bool expr_batch_key_same_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r1, int r2);
 
 /* the DB type of the node's operand vector (what its values would carry) */
 extern DB_TYPE expr_batch_agg_type (const EXPR_BATCH_PLAN * plan, int node_ord);

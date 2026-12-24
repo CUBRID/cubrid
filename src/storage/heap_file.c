@@ -13066,6 +13066,7 @@ heap_attrinfo_raw_locator (HEAP_CACHE_ATTRINFO * attr_info, ATTR_ID attrid, HEAP
   out->location = attrepr->location;
   out->position = attrepr->position;
   out->type = attrepr->type;
+  out->domain = attrepr->domain;
   out->precision = attrepr->domain->precision;
   out->scale = attrepr->domain->scale;
   return NO_ERROR;
@@ -13080,8 +13081,7 @@ heap_attrinfo_raw_locator (HEAP_CACHE_ATTRINFO * attr_info, ATTR_ID attrid, HEAP
  *   out(out): the locator (precision and scale as the domain has them)
  *   disk_size(out): a fixed attribute's bytes (tp_domain_disk_size ()); 0 for a variable one
  *
- * For a reader that only compares a record's bytes with another record's (a page batch's GROUP BY key cache):
- * equal bytes decode to equal values, whatever the type, so no decoding rule is needed here.
+ * For a reader that decodes the bytes with the type's own functions (a page batch's GROUP BY key).
  */
 int
 heap_attrinfo_raw_key_locator (HEAP_CACHE_ATTRINFO * attr_info, ATTR_ID attrid, HEAP_RAW_LOCATOR * out, int *disk_size)
@@ -13104,6 +13104,7 @@ heap_attrinfo_raw_key_locator (HEAP_CACHE_ATTRINFO * attr_info, ATTR_ID attrid, 
   out->location = attrepr->location;
   out->position = attrepr->position;
   out->type = attrepr->type;
+  out->domain = attrepr->domain;
   out->precision = attrepr->domain->precision;
   out->scale = attrepr->domain->scale;
   out->collation = TP_DOMAIN_COLLATION (attrepr->domain);
