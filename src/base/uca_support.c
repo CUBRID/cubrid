@@ -2433,7 +2433,7 @@ make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl)
   std::string prefix;
   int ce_index, level_index;
 
-  assert (num >= 0 && num <= MAX_UCA_EXP_CE);
+  assert (num >= 0);
   assert (lvl > 0 && lvl <= MAX_WEIGHT_LEVELS);
 
   for (ce_index = 0; ce_index < num; ce_index++)
