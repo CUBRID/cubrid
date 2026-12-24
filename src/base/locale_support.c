@@ -5214,6 +5214,8 @@ locale_prepare_C_file (void)
   fprintf (fp, "#include <stddef.h>\n");
 #endif
   fprintf (fp, "#include \"locale_lib_common.h\"\n\n");
+  /* the loader finds the const objects of this file by name, and a C++ compiler does not export them */
+  fprintf (fp, "#if defined (__cplusplus)\n#error \"compile this file as C\"\n#endif\n\n");
   fclose (fp);
   return 0;
 error:

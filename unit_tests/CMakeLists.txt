@@ -57,6 +57,7 @@ option (UNIT_TEST_WORKER_POOL_ELASTIC "Unit testing: elastic worker pool capacit
 option (UNIT_TEST_SYSTEM_PARAMETER "Unit testing: server check of a system parameter change request")
 option (UNIT_TEST_SYSTEM_CATALOG "Unit testing: catalog file records")
 option (UNIT_TEST_HISTOGRAM "Unit testing: histogram blob and join selectivity")
+option (UNIT_TEST_UTILITY_MAP "Unit testing: functions that cub_admin loads by name")
 
 message("  unit_tests/...")
 
@@ -206,6 +207,11 @@ if (UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
   message("    histogram")
   add_subdirectory(histogram)
 endif(UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
+
+if (UNIT_TESTS OR UNIT_TEST_UTILITY_MAP)
+  message("    utility_map")
+  add_subdirectory(utility_map)
+endif(UNIT_TESTS OR UNIT_TEST_UTILITY_MAP)
 
 #[[
 TODO compilation fails

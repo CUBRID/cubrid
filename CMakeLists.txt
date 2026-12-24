@@ -688,9 +688,11 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
   # which would fail because the test objects are not compiled with -fPIC/-fPIE)
   # These are GNU ld specific flags; guard with CMAKE_COMPILER_IS_GNUCC to avoid
   # linker errors when building with Clang + lld on Linux.
+  # --no-undefined: a shared library that uses a symbol which none of its libraries defines (for example a C++ name of
+  # a function that is exported with its C name) fails to link, not to load.
   if(CMAKE_COMPILER_IS_GNUCC)
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--hash-style=both -Wl,-z,relro,-z,now -pie -static-libstdc++")
-    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--hash-style=both -Wl,-z,relro,-z,now -static-libstdc++")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--hash-style=both -Wl,-z,relro,-z,now -Wl,--no-undefined -static-libstdc++")
     set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,--hash-style=both -Wl,-z,relro,-z,now -static-libstdc++")
   endif(CMAKE_COMPILER_IS_GNUCC)
 
