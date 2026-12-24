@@ -5356,8 +5356,7 @@ do_replicate_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP cl
     }
   one->info.update_stats = statement->info.update_stats;
   one->info.update_stats.class_list = name;
-  one->info.update_stats.all_classes = 0;
-  one->info.update_stats.commit_each_class = false;
+  one->info.update_stats.is_replicated = false;
   name = NULL;
 
   save_custom = parser->custom_print;
@@ -5387,9 +5386,10 @@ end:
  * NOTE: a statement over many classes holds the lock of every class it has updated, and the MVCCID its first histogram
  *       row took, until it ends: DDL on those classes and the requests behind it wait, and vacuum keeps every row
  *       deleted since. An auto-commit statement has nothing to undo by keeping them.
- *       The replication log of a class is in the transaction that updates it. One log of the whole statement at its
- *       end would be missing when the statement fails after its first commits, and would come after the DROP of another
- *       session on a class that is already committed.
+ *       The replication log is written with the first commit, too. A log of the whole statement at its end would be
+ *       missing when the statement fails after some commits, and would come after the DROP of another session on a class
+ *       that is already committed. A statement over a list writes a log for each class. ON ALL CLASSES names no class and
+ *       writes its own text once: no statement can name a system class (au_check_class_authorization ()).
  */
 int
 do_end_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP class_mop, bool is_last)
@@ -5407,7 +5407,9 @@ do_end_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP class_mo
 	}
       if (error == NO_ERROR)
 	{
-	  error = do_replicate_updated_class (parser, statement, class_mop);
+	  error = (statement->info.update_stats.all_classes > 0) ? do_replicate_statement (parser, statement)
+	    : do_replicate_updated_class (parser, statement, class_mop);
+	  statement->info.update_stats.is_replicated = true;
 	}
     }
   if (error == NO_ERROR && !is_last)
@@ -5433,6 +5435,8 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
   int error = NO_ERROR;
 
   CHECK_MODIFICATION_ERROR ();
+
+  statement->info.update_stats.is_replicated = false;
 
   if (statement->info.update_stats.all_classes != 0
       && (statement->info.update_stats.drop_histogram || statement->info.update_stats.bucket_count > 0))
@@ -19688,9 +19692,8 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
 
     case PT_UPDATE_STATS:
-      if (statement->info.update_stats.commit_each_class)
+      if (statement->info.update_stats.is_replicated)
 	{
-	  /* each class it is done with has a log of its own (do_end_updated_class ()) */
 	  return NO_ERROR;
 	}
       repl_stmt.statement_type = CUBRID_STMT_UPDATE_STATS;

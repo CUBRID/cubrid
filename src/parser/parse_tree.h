@@ -3427,6 +3427,7 @@ struct pt_update_stats_info
   int bucket_count;		/* histogram bucket count from WITH n BUCKETS; 0 means the default */
   bool commit_each_class;	/* the statement commits when it is done with each class: it runs in auto commit
 				 * (db_set_statement_auto_commit ()) */
+  bool is_replicated;		/* the replication log is written before the end (do_end_updated_class ()) */
 };
 
 /* GET STATISTICS INFO */
