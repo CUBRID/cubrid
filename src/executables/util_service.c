@@ -306,6 +306,9 @@ static int process_heartbeat_replication (HA_CONF * ha_conf, int argc, const cha
 static int proc_execute_internal (const char *file, const char *args[], bool wait_child, bool close_output,
 				  bool close_err, bool hide_cmd_args, const char *console_name, int *pid);
 static int proc_execute_background (const char *file, const char *args[], const char *console_name, int *pid);
+#if !defined(WINDOWS)
+static int proc_execute_daemon_start (const char *file, const char *args[], const char *console_name);
+#endif
 static int proc_execute (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
 			 int *pid);
 static int proc_execute_hide_cmd_args (const char *file, const char *args[], bool wait_child, bool close_output,
@@ -802,6 +805,48 @@ proc_execute_background (const char *file, const char *args[], const char *conso
   return proc_execute_internal (file, args, false, false, false, false, console_name, out_pid);
 }
 
+#if !defined(WINDOWS)
+/*
+ * proc_execute_daemon_start - to fork/exec a command that leaves a daemon behind and exits with the result of its start
+ *
+ * return: exit status of the command
+ *
+ * The daemon keeps the descriptors of the command, so the command gets none of this utility and writes to the console
+ * log (CBRD-27443). What it has written when it exits, such as why the start failed, is shown here.
+ */
+static int
+proc_execute_daemon_start (const char *file, const char *args[], const char *console_name)
+{
+  char path[PATH_MAX];
+  char buf[1024];
+  struct stat st;
+  off_t start_offset;
+  size_t length;
+  FILE *fp;
+  int status;
+
+  (void) process_console_path (path, sizeof (path), console_name);
+  start_offset = (stat (path, &st) == 0) ? st.st_size : 0;
+
+  status = proc_execute_internal (file, args, true, false, false, false, console_name, NULL);
+
+  fp = fopen (path, "r");
+  if (fp != NULL)
+    {
+      if (fseeko (fp, start_offset, SEEK_SET) == 0)
+	{
+	  while ((length = fread (buf, 1, sizeof (buf), fp)) > 0)
+	    {
+	      (void) fwrite (buf, 1, length, stderr);
+	    }
+	}
+      fclose (fp);
+    }
+
+  return status;
+}
+#endif
+
 /*
  * proc_execute_hide_cmd_args - to fork/exec cub_admin for command line
  *
@@ -908,6 +953,8 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
   pid_t pid, tmp;
   char executable_path[PATH_MAX];
   PROCESS_DETACH_INFO detach_info;
+  /* a child that this utility waits for uses its descriptors, unless it leaves a daemon behind */
+  bool detach_child = !wait_child || console_name != NULL;
 
   if (out_pid)
     {
@@ -916,7 +963,7 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
 
   (void) envvar_bindir_file (executable_path, PATH_MAX, file);
 
-  if (!wait_child)
+  if (detach_child)
     {
       process_detach_prepare (&detach_info, console_name);
     }
@@ -945,6 +992,9 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
 	{
 	  /* this utility is single-threaded, so setting the environment here is safe */
 	  setenv (PROCESS_BACKGROUND_ENV, "1", 1);
+	}
+      if (detach_child)
+	{
 	  process_detach_child (&detach_info);
 	}
       if (close_output)
@@ -2845,7 +2895,7 @@ process_manager (int command_type, bool process_window_service)
 	      (void) proc_execute (UTIL_CUB_MANAGER_NAME, args, false, false, false, NULL);
 #else
 	      /* cub_manager start exits with 0 when the server has started, or non-zero when it failed */
-	      exit_status = proc_execute (UTIL_CUB_MANAGER_NAME, args, true, false, false, NULL);
+	      exit_status = proc_execute_daemon_start (UTIL_CUB_MANAGER_NAME, args, "cub_manager_console.log");
 #endif
 	    }
 
