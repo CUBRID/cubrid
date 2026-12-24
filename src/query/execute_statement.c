@@ -11300,9 +11300,12 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
-	      /* the WITH clause belongs to the UPDATE statement, so detach it before freeing the select */
-	      assert (select_statement->info.query.with == statement->info.update.with);
-	      select_statement->info.query.with = NULL;
+	      /* the WITH clause belongs to the UPDATE statement, so detach it before freeing the select. A select that
+	       * mq_translate () made again has its own copy of it instead (CBRD-29253), which is freed with the select */
+	      if (select_statement->info.query.with == statement->info.update.with)
+		{
+		  select_statement->info.query.with = NULL;
+		}
 	      parser_free_tree (parser, select_statement);
 	    }
 	  else
@@ -13134,9 +13137,12 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
-	      /* the WITH clause belongs to the DELETE statement, so detach it before freeing the select */
-	      assert (select_statement->info.query.with == delete_info->with);
-	      select_statement->info.query.with = NULL;
+	      /* the WITH clause belongs to the DELETE statement, so detach it before freeing the select. A select that
+	       * mq_translate () made again has its own copy of it instead (CBRD-29253), which is freed with the select */
+	      if (select_statement->info.query.with == delete_info->with)
+		{
+		  select_statement->info.query.with = NULL;
+		}
 	      parser_free_tree (parser, select_statement);
 	    }
 	  else

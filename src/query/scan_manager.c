@@ -160,6 +160,11 @@ static void scan_init_scan_pred (SCAN_PRED * scan_pred_p, regu_variable_list_nod
 				 PR_EVAL_FNC pr_eval_fnc);
 static void scan_init_scan_attrs (SCAN_ATTRS * scan_attrs_p, int num_attrs, ATTR_ID * attr_ids,
 				  HEAP_CACHE_ATTRINFO * attr_cache);
+static int scan_get_index_root_info (THREAD_ENTRY * thread_p, INDX_INFO * indx_info, bool is_max_key_len_needed,
+				     BTID_INT * btid_int);
+#if !defined (NDEBUG)
+static void scan_check_index_key_attrs (THREAD_ENTRY * thread_p, const INDX_INFO * indx_info, const OID * cls_oid);
+#endif /* !NDEBUG */
 static int scan_init_indx_coverage (THREAD_ENTRY * thread_p, int coverage_enabled, valptr_list_node * output_val_list,
 				    regu_variable_list_node * regu_val_list, VAL_DESCR * vd, QUERY_ID query_id,
 				    int max_key_len, int func_index_col_id, INDX_COV * indx_cov);
@@ -1765,7 +1770,7 @@ scan_regu_key_to_index_key (THREAD_ENTRY * thread_p, KEY_RANGE * key_ranges, KEY
 {
   bool indexable = true;
   int key_minmax;
-  int curr_key_prefix_length = 0;
+  int curr_key_prefix_length = iscan_id->indx_info->key_prefix_length;
   int count;
   int ret = NO_ERROR;
   DB_TYPE db_type;
@@ -1778,11 +1783,6 @@ scan_regu_key_to_index_key (THREAD_ENTRY * thread_p, KEY_RANGE * key_ranges, KEY
   /* CBRD-27583: how the bounds' values compare */
   key_val_range->key1_bound = key_ranges->key1_bound;
   key_val_range->key2_bound = key_ranges->key2_bound;
-
-  if (iscan_id->bt_attrs_prefix_length && iscan_id->bt_num_attrs == 1)
-    {
-      curr_key_prefix_length = iscan_id->bt_attrs_prefix_length[0];
-    }
 
   /* TO_DO : fix to move this to XASL generator */
   if (key_ranges->key1)
@@ -2095,13 +2095,14 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
   KEY_RANGE *key_ranges;
   RANGE range, saved_range;
   int ret = NO_ERROR;
-  int curr_key_prefix_length = 0;
+  int curr_key_prefix_length;
 
   /* pointer to INDX_SCAN_ID structure */
   iscan_id = &s_id->s.isid;
 
   /* pointer to indx_info in INDX_SCAN_ID structure */
   indx_infop = iscan_id->indx_info;
+  curr_key_prefix_length = indx_infop->key_prefix_length;
 
   /* pointer to index scan info. structure */
   bts = &iscan_id->bt_scan;
@@ -2134,11 +2135,6 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       return ER_FAILED;
-    }
-
-  if (iscan_id->bt_attrs_prefix_length && iscan_id->bt_num_attrs == 1)
-    {
-      curr_key_prefix_length = iscan_id->bt_attrs_prefix_length[0];
     }
 
   /* if it is the first time of this scan */
@@ -2995,6 +2991,147 @@ scan_open_class_attr_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 }
 
 /*
+ * scan_get_index_root_info () - B-tree data of an index, read from its root page unless the plan keeps it
+ *   return: NO_ERROR, or error code
+ *   thread_p(in):
+ *   indx_info(in/out): root_info is set for its btid
+ *   is_max_key_len_needed(in): root_info.max_key_len is used
+ *   btid_int(out):
+ *
+ * Note: the B+tree descent fixes the root page again, so a scan that is opened with what the plan keeps saves a fix of a
+ *	 page that every scan of the index goes through.
+ */
+static int
+scan_get_index_root_info (THREAD_ENTRY * thread_p, INDX_INFO * indx_info, bool is_max_key_len_needed,
+			  BTID_INT * btid_int)
+{
+  INDX_ROOT_INFO *info = &indx_info->root_info;
+  VPID root_vpid;
+  PAGE_PTR root;
+  BTREE_ROOT_HEADER *root_header;
+  int error;
+
+  btid_int->sys_btid = &indx_info->btid;
+
+  if (BTID_IS_EQUAL (&info->btid, &indx_info->btid) && (info->is_max_key_len_fixed || !is_max_key_len_needed))
+    {
+      btid_int->unique_pk = info->unique_pk;
+      btid_int->part_key_desc = 0;
+      btid_int->key_type = info->key_type;
+      btid_int->nonleaf_key_type = info->nonleaf_key_type;
+      /* only a writer of keys uses it, and an insert may create it at any time */
+      VFID_SET_NULL (&btid_int->ovfid);
+      btid_int->copy_buf = NULL;
+      btid_int->copy_buf_len = 0;
+      btid_int->rev_level = info->rev_level;
+      COPY_OID (&btid_int->topclass_oid, &info->topclass_oid);
+      return NO_ERROR;
+    }
+
+  root_vpid.pageid = indx_info->btid.root_pageid;
+  root_vpid.volid = indx_info->btid.vfid.volid;
+  root = pgbuf_fix (thread_p, &root_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  if (root == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+#if !defined (NDEBUG)
+  (void) pgbuf_check_page_ptype (thread_p, root, PAGE_BTREE);
+#endif /* !NDEBUG */
+
+  root_header = btree_get_root_header (thread_p, root);
+  if (root_header == NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, root);
+      return ER_FAILED;
+    }
+
+  error = btree_glean_root_header_info (thread_p, root, root_header, btid_int, true);
+  info->max_key_len = root_header->node.max_key_len;
+  pgbuf_unfix_and_init (thread_p, root);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* XASL generation decided the search keys against the key domain it read for this index: a tree with another one
+   * fails the unresolved-domain check (execution) */
+  if (indx_info->key_type == NULL || !tp_domain_match (indx_info->key_type, btid_int->key_type, TP_EXACT_MATCH))
+    {
+      BTID_SET_NULL (&info->btid);
+      return domain_unresolved_error (-1, TP_DOMAIN_TYPE (btid_int->key_type));
+    }
+
+  /* an empty tree has no key length yet */
+  info->is_max_key_len_fixed = info->max_key_len > 0;
+  if (TP_DOMAIN_TYPE (btid_int->key_type) != DB_TYPE_MIDXKEY)
+    {
+      info->is_max_key_len_fixed = (info->is_max_key_len_fixed
+				    && !pr_is_variable_type (TP_DOMAIN_TYPE (btid_int->key_type)));
+    }
+  else
+    {
+      for (TP_DOMAIN * dom = btid_int->key_type->setdomain; dom != NULL; dom = dom->next)
+	{
+	  if (pr_is_variable_type (TP_DOMAIN_TYPE (dom)))
+	    {
+	      info->is_max_key_len_fixed = false;
+	      break;
+	    }
+	}
+    }
+
+  info->key_type = btid_int->key_type;
+  info->nonleaf_key_type = btid_int->nonleaf_key_type;
+  COPY_OID (&info->topclass_oid, &btid_int->topclass_oid);
+  info->unique_pk = btid_int->unique_pk;
+  info->rev_level = btid_int->rev_level;
+  BTID_COPY (&info->btid, &indx_info->btid);
+
+  return NO_ERROR;
+}
+
+#if !defined (NDEBUG)
+/*
+ * scan_check_index_key_attrs () - assert that the plan has the key attributes of the index as the class has them now
+ *   return:
+ *   thread_p(in):
+ *   indx_info(in):
+ *   cls_oid(in): the class or partition
+ */
+static void
+scan_check_index_key_attrs (THREAD_ENTRY * thread_p, const INDX_INFO * indx_info, const OID * cls_oid)
+{
+  BTREE_TYPE type;
+  int num_attrs, func_index_col_id;
+  ATTR_ID *attr_ids = NULL;
+  int *prefix_lengths = NULL;
+
+  er_stack_push ();
+  int error = heap_get_indexinfo_of_btid (thread_p, cls_oid, &indx_info->btid, &type, &num_attrs, &attr_ids,
+					  &prefix_lengths, NULL, &func_index_col_id);
+  er_stack_pop ();
+  if (error != NO_ERROR)
+    {
+      /* out of memory or an interrupt, which the scan reports itself */
+      return;
+    }
+  assert (num_attrs == indx_info->num_key_attrs);
+  assert (memcmp (attr_ids, indx_info->key_attr_ids, num_attrs * sizeof (ATTR_ID)) == 0);
+  assert (func_index_col_id == indx_info->func_idx_col_id);
+  assert ((num_attrs == 1 && prefix_lengths != NULL && prefix_lengths[0] > 0 ? prefix_lengths[0] : 0)
+	  == indx_info->key_prefix_length);
+  db_private_free_and_init (thread_p, attr_ids);
+  if (prefix_lengths != NULL)
+    {
+      db_private_free_and_init (thread_p, prefix_lengths);
+    }
+}
+#endif /* !NDEBUG */
+
+/*
  * scan_open_index_scan () -
  *   return: NO_ERROR, or ER_code
  *   scan_id(out): Scan identifier
@@ -3052,14 +3189,8 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   int ret = NO_ERROR;
   INDX_SCAN_ID *isidp;
   DB_TYPE single_node_type = DB_TYPE_NULL;
-  BTID *btid;
-  VPID Root_vpid;
-  PAGE_PTR Root;
-  BTREE_ROOT_HEADER *root_header = NULL;
-  int max_key_len;
   BTREE_SCAN *BTS;
   int coverage_enabled;
-  int func_index_col_id;
   static bool oracle_style_empty_string = prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING);
 
   /* scan type is INDEX SCAN */
@@ -3070,31 +3201,6 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 		     vd);
   scan_set_upddel_target (thread_p, scan_id, upddel_target_scan, click_counter_scan, cls_oid);
 
-  /* read Root page header info */
-  btid = &indx_info->btid;
-
-  Root_vpid.pageid = btid->root_pageid;
-  Root_vpid.volid = btid->vfid.volid;
-
-  Root = pgbuf_fix (thread_p, &Root_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
-  if (Root == NULL)
-    {
-      return ER_FAILED;
-    }
-
-#if !defined (NDEBUG)
-  (void) pgbuf_check_page_ptype (thread_p, Root, PAGE_BTREE);
-#endif /* !NDEBUG */
-
-  root_header = btree_get_root_header (thread_p, Root);
-  if (root_header == NULL)
-    {
-      pgbuf_unfix_and_init (thread_p, Root);
-      return ER_FAILED;
-    }
-  /* read before Root is unfixed below */
-  max_key_len = root_header->node.max_key_len;
-
   /* initialize INDEX_SCAN_ID structure */
   isidp = &scan_id->s.isid;
 
@@ -3102,8 +3208,8 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->indx_info = indx_info;
 
   /* init allocated fields */
-  isidp->bt_num_attrs = 0;
-  isidp->bt_attr_ids = NULL;
+  isidp->bt_num_attrs = indx_info->num_key_attrs;
+  isidp->bt_attr_ids = indx_info->key_attr_ids;
   isidp->vstr_ids = NULL;
   isidp->oid_list = NULL;
   isidp->curr_oidp = NULL;
@@ -3121,25 +3227,15 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   BTS = &isidp->bt_scan;
   BTREE_INIT_SCAN (BTS);
 
+  /* indicator whether covering index is used or not */
+  coverage_enabled = (indx_info->coverage != 0) && (scan_op_type == S_SELECT) && !mvcc_select_lock_needed;
+
   /* construct BTID_INT structure */
-  BTS->btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info
-      (thread_p, Root, root_header, &BTS->btid_int, (BTS->btid_int.key_type == NULL)) != NO_ERROR)
+  if (scan_get_index_root_info (thread_p, indx_info, coverage_enabled, &BTS->btid_int) != NO_ERROR)
     {
-      pgbuf_unfix_and_init (thread_p, Root);
       goto exit_on_error;
     }
   BTS->is_btid_int_valid = true;
-
-  pgbuf_unfix_and_init (thread_p, Root);
-
-  /* XASL generation decided the search keys against the key domain it read for this index: a tree with another one
-   * fails the unresolved-domain check (execution) */
-  if (indx_info->key_type == NULL || !tp_domain_match (indx_info->key_type, BTS->btid_int.key_type, TP_EXACT_MATCH))
-    {
-      (void) domain_unresolved_error (-1, TP_DOMAIN_TYPE (BTS->btid_int.key_type));
-      goto exit_on_error;
-    }
 
   /* initialize key limits */
   if (scan_init_index_key_limit (thread_p, isidp, &indx_info->key_info, vd) != NO_ERROR)
@@ -3147,13 +3243,9 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       goto exit_on_error;
     }
 
-  /* attribute information of the index key */
-  if (heap_get_indexinfo_of_btid (thread_p, cls_oid, &indx_info->btid, &isidp->bt_type, &isidp->bt_num_attrs,
-				  &isidp->bt_attr_ids, &isidp->bt_attrs_prefix_length, NULL,
-				  &func_index_col_id) != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
+#if !defined (NDEBUG)
+  scan_check_index_key_attrs (thread_p, indx_info, cls_oid);
+#endif /* !NDEBUG */
 
   /* attribute information of the variable string attrs in index key */
   isidp->num_vstr = 0;
@@ -3169,8 +3261,6 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 	}
     }
 
-  /* indicator whether covering index is used or not */
-  coverage_enabled = (indx_info->coverage != 0) && (scan_op_type == S_SELECT) && !mvcc_select_lock_needed;
   scan_id->scan_stats.loose_index_scan = indx_info->ils_prefix_len > 0;
 
   /* is a single range? */
@@ -3320,7 +3410,8 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->nl_miss_arg = NULL;
 
   if (scan_init_indx_coverage (thread_p, coverage_enabled, output_val_list, regu_val_list, vd, query_id,
-			       max_key_len, func_index_col_id, &(isidp->indx_cov)) != NO_ERROR)
+			       indx_info->root_info.max_key_len, indx_info->func_idx_col_id,
+			       &(isidp->indx_cov)) != NO_ERROR)
     {
       goto exit_on_error;
     }
@@ -3355,10 +3446,7 @@ exit_on_error:
     }
   isidp->key_cnt = 0;
 
-  if (isidp->bt_attr_ids)
-    {
-      db_private_free_and_init (thread_p, isidp->bt_attr_ids);
-    }
+  isidp->bt_attr_ids = NULL;
   if (isidp->vstr_ids)
     {
       db_private_free_and_init (thread_p, isidp->vstr_ids);
@@ -3700,8 +3788,8 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
     }
 
   /* attribute information of the index key */
-  if (heap_get_indexinfo_of_btid (thread_p, cls_oid, &indx_info->btid, &isidp->bt_type, &isidp->bt_num_attrs,
-				  NULL, NULL, NULL, &func_index_col_id) != NO_ERROR)
+  if (heap_get_indexinfo_of_btid (thread_p, cls_oid, &indx_info->btid, NULL, &isidp->bt_num_attrs, NULL, NULL, NULL,
+				  &func_index_col_id) != NO_ERROR)
     {
       goto exit_on_error;
     }
@@ -3784,10 +3872,7 @@ exit_on_error:
     {
       isidp->key_vals = NULL;
     }
-  if (isidp->bt_attr_ids)
-    {
-      db_private_free_and_init (thread_p, isidp->bt_attr_ids);
-    }
+  isidp->bt_attr_ids = NULL;
   if (isidp->vstr_ids)
     {
       db_private_free_and_init (thread_p, isidp->vstr_ids);
@@ -5331,14 +5416,7 @@ scan_close_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       isidp->key_cnt = 0;
 
       /* free allocated memory for the scan */
-      if (isidp->bt_attr_ids)
-	{
-	  db_private_free_and_init (thread_p, isidp->bt_attr_ids);
-	}
-      if (isidp->bt_attrs_prefix_length)
-	{
-	  db_private_free_and_init (thread_p, isidp->bt_attrs_prefix_length);
-	}
+      isidp->bt_attr_ids = NULL;
       if (isidp->vstr_ids)
 	{
 	  db_private_free_and_init (thread_p, isidp->vstr_ids);
