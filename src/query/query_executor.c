@@ -19694,6 +19694,17 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	      return S_SUCCESS;
 	    }
 
+	  /* COUNT (*) counts the rows when they are read, also if it was answered before another aggregate was given up:
+	   * parallel workers count them too, and the leader adds their counts to what it has. */
+	  for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+	    {
+	      if (agg_ptr->is_answered && agg_ptr->function == PT_COUNT_STAR)
+		{
+		  agg_ptr->is_answered = false;
+		  agg_ptr->accumulator.curr_cnt = 0;
+		}
+	    }
+
 	  agg_ptr = buildvalue->agg_list;
 	  /* check only one count(*) function. A hierarchical query is excluded: its scan feeds the START WITH list
 	   * and the hierarchy expansion is what gets counted, not the index keys (CBRD-27461).  So is a block whose output
