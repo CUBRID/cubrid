@@ -339,6 +339,9 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_RESOLVE) \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC) \
   \
+  /* the content of small internal LOB values named by their locators, with no stream */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_READ) \
+  \
   /* the histograms of a table - appended at the end so no existing request number moves */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_GET_HISTOGRAMS)
 

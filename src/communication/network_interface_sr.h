@@ -257,6 +257,7 @@ extern void svacuum (THREAD_ENTRY * thread_p, unsigned int rid, char *request, i
 extern void svacuum_dump (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sinternal_lob_upload_release (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sinternal_lob_issued (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
+extern void sinternal_lob_read (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sinternal_lob_dml_end (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void slogtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void slogtb_export_mvcc_snapshot (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
