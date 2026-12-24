@@ -288,7 +288,6 @@
   \
   /* server-side full-scan reservoir histogram build */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_HISTOGRAM_BUILD_BY_RESERVOIR) \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_GET_HISTOGRAMS) \
   \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_COMPACT_OVERFLOW) \
   \
@@ -338,7 +337,10 @@
   \
   /* cubrid killtran on a distributed (2PC) transaction, and the check of the CAS for a heuristic decision */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_RESOLVE) \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC) \
+  \
+  /* the histograms of a table - appended at the end so no existing request number moves */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_GET_HISTOGRAMS)
 
 enum net_server_request
 {
