@@ -4779,7 +4779,8 @@ pt_free_packing_buf (int slot)
       sig->~pl_signature ();
     }
 
-  if (packing_heap && slot >= 0 && packing_heap[slot])
+  /* a level that allocated nothing, or could not get its slot, can be above the last slot */
+  if (packing_heap && slot >= 0 && slot < packing_heap_num_slot && packing_heap[slot])
     {
       db_destroy_ostk_heap (packing_heap[slot]);
       packing_heap[slot] = 0;
