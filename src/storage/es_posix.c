@@ -1148,6 +1148,21 @@ xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, con
 {
   ssize_t ret;
   char dirname1[NAME_MAX], dirname2[NAME_MAX], filename[NAME_MAX];
+  char abs_path[PATH_MAX];
+  struct stat pstat;
+
+  /* rename moves a link or a directory itself. Under lob_base_path the links are not resolved any more, so only a
+   * regular file may come there */
+  if (es_make_abs_path (abs_path, src_path) < 0)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", src_path);
+      return ER_ES_GENERAL;
+    }
+  if (lstat (IS_ABS_PATH (src_path) ? src_path : abs_path, &pstat) == 0 && !S_ISREG (pstat.st_mode))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src_path);
+      return ER_ES_INVALID_PATH;
+    }
 
   /* Create a target file */
   es_get_unique_name (dirname1, dirname2, metaname, filename);
