@@ -2722,6 +2722,7 @@ eb_build_rtf_leaf (EB_BUILD * b)
 {
   EXPR_BATCH_PLAN *plan = b->plan;
   HJOIN_RTF_LIST *list = b->in->rtf_list;
+  bool cols_on_row_path = false;
 
   if (list == NULL || list->count <= 0)
     {
@@ -2825,8 +2826,10 @@ eb_build_rtf_leaf (EB_BUILD * b)
 	    }
 	}
 
-      if (!ok || local_keys == 0)
+      /* the batch runs before the row path: an expression evaluated per row stays behind a column key left there */
+      if (!ok || local_keys == 0 || (evals_rows && cols_on_row_path))
 	{
+	  cols_on_row_path |= !e->has_expr;
 	  plan->n_steps = slot.step_from;
 	  continue;
 	}
