@@ -155,6 +155,8 @@ static int drop_stored_procedure_args (MOP sp_mop);
 static int drop_stored_procedure_code (MOP sp_mop);
 
 static const char *jsp_pl_call_name (PARSER_CONTEXT *parser, PT_NODE *node);
+static void jsp_set_stored_pkg_compile_error (PARSER_CONTEXT *parser, const PLCSQL_COMPILE_RESPONSE &response,
+    const char *part);
 
 extern bool ssl_client;
 
@@ -1994,9 +1996,7 @@ jsp_drop_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, const char *
 	  else
 	    {
 	      err = ER_PKG_COMPILE_ERROR;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
-	      pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
-			       er_msg (), NULL);
+	      jsp_set_stored_pkg_compile_error (parser, pkg_compile_response, "spec");
 	      goto cleanup0;
 	    }
 	}
@@ -4035,6 +4035,34 @@ jsp_rewrite_pkg_code (PARSER_CONTEXT *parser, PT_NODE *statement)
 }
 
 /*
+ * jsp_set_stored_pkg_compile_error - set the error of compiling the stored spec or body of a package
+ *   parser(in/out): parser environment
+ *   response(in): the response of the compiler
+ *   part(in): "spec" or "body"
+ *
+ * Note: The position of the error is in the stored source, not in the statement, so it is written in the message
+ *       instead of being recorded as a position in the statement.
+ */
+static void
+jsp_set_stored_pkg_compile_error (PARSER_CONTEXT *parser, const PLCSQL_COMPILE_RESPONSE &response, const char *part)
+{
+  std::string msg;
+
+  if (response.err_line > 0)
+    {
+      msg = "in line " + std::to_string (response.err_line) + ", column " + std::to_string (response.err_column)
+	    + " of the " + part + " stored for the package: " + response.err_msg;
+    }
+  else
+    {
+      msg = std::string ("in the ") + part + " stored for the package: " + response.err_msg;
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PKG_COMPILE_ERROR, 1, msg.c_str ());
+  pt_record_error (parser, parser->statement_number, 0, 0, er_msg (), NULL);
+}
+
+/*
  * jsp_compile_pkg_body - compile the body of a package with its spec, and keep what the body gives: the compile id,
  *                        the SQL data access of the routines, the body source and the object code
  *   return: error code
@@ -4042,6 +4070,7 @@ jsp_rewrite_pkg_code (PARSER_CONTEXT *parser, PT_NODE *statement)
  *                   syntax, and kept without object code.
  *   scode_body(in): the body source to compile
  *   scode_body_to_save(in): the body source to keep
+ *   is_stored_body(in): whether the body is the stored one, not the one in the statement
  *
  * Note: The SQL statements in the body are checked against the catalog. A call in them of a routine of the same
  *       package (SELECT pk.f () ... in the body of pk) needs the rows of the package, so the body is compiled after
@@ -4049,7 +4078,7 @@ jsp_rewrite_pkg_code (PARSER_CONTEXT *parser, PT_NODE *statement)
  */
 static int
 jsp_compile_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, MOP owner_mop, const char *owner_name,
-		      const char *scode_spec, const char *scode_body, const char *scode_body_to_save)
+		      const char *scode_spec, const char *scode_body, const char *scode_body_to_save, bool is_stored_body)
 {
   int err;
   PLCSQL_COMPILE_REQUEST pkg_compile_request;
@@ -4080,9 +4109,16 @@ jsp_compile_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, MOP owner
 	}
 
       err = ER_PKG_COMPILE_ERROR;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
-      pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
-		       er_msg (), NULL);
+      if (is_stored_body)
+	{
+	  jsp_set_stored_pkg_compile_error (parser, pkg_compile_response, "body");
+	}
+      else
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
+	  pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
+			   er_msg (), NULL);
+	}
       return err;
     }
 
@@ -4154,7 +4190,7 @@ jsp_create_pkg_body (PARSER_CONTEXT *parser, PT_NODE *statement, const char *uni
   assert (statement->sql_user_text && statement->sql_user_text_len);
   std::string body_code (statement->sql_user_text, statement->sql_user_text_len);
   err = jsp_compile_pkg_body (parser, unique_name, owner_mop, owner_name,
-			      DB_IS_NULL (&value) ? NULL : db_get_string (&value), body_code.c_str (), source);
+			      DB_IS_NULL (&value) ? NULL : db_get_string (&value), body_code.c_str (), source, false);
   pr_clear_value (&value);
 
   return err;
@@ -4233,7 +4269,7 @@ jsp_create_pkg_spec (PARSER_CONTEXT *parser, PT_NODE *statement, const char *uni
 	{
 	  // the body code is the saved one
 	  err = jsp_compile_pkg_body (parser, unique_name, owner_mop, owner_name, pkg_compile_request.code.c_str (),
-				      db_get_string (&scode_body_value), db_get_string (&scode_body_value));
+				      db_get_string (&scode_body_value), db_get_string (&scode_body_value), true);
 	}
       pr_clear_value (&scode_body_value);
       if (err != NO_ERROR)
@@ -4486,9 +4522,7 @@ jsp_rebuild_pkg (PARSER_CONTEXT *parser, const char *unique_name, MOP pkg_mop, M
 	  goto exit;
 	}
       err = ER_PKG_COMPILE_ERROR;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
-      pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
-		       er_msg (), NULL);
+      jsp_set_stored_pkg_compile_error (parser, pkg_compile_response, "spec");
       goto exit;
     }
 
@@ -4497,7 +4531,7 @@ jsp_rebuild_pkg (PARSER_CONTEXT *parser, const char *unique_name, MOP pkg_mop, M
   if (err == NO_ERROR && !DB_IS_NULL (&scode_body_value))
     {
       err = jsp_compile_pkg_body (parser, new_unique_name, owner, owner_name, pkg_compile_request.code.data (),
-				  db_get_string (&scode_body_value), db_get_string (&scode_body_value));
+				  db_get_string (&scode_body_value), db_get_string (&scode_body_value), true);
     }
 
 exit:
