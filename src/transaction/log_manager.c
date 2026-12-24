@@ -17607,7 +17607,7 @@ cdc_advance_arv_keep_lsa (const LOG_LSA * keep_lsa)
 /*
  * cdc_try_advance_arv_keep_lsa - cdc_advance_arv_keep_lsa () for a request, which does not wait long for LOG_CS
  *
- * return: false if the bundle must not be handed out before the producer has changed the header (CDC_JOB_KEEP)
+ * return: false if the producer is to change the header first (CDC_JOB_KEEP), or what is on disk may not keep enough
  *
  * NOTE: Called with the session locked, so it gives up after some milliseconds. When LOG_CS stays taken, what is kept
  *       already is enough for a bundle at or after arv_keep_lsa: a later bundle advances it.
@@ -17626,11 +17626,14 @@ cdc_try_advance_arv_keep_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_st
     {
       if (tries++ >= max_tries)
 	{
-	  /* Read without LOG_CS: only the producer moves arv_keep_lsa back, which keeps more, or clears it, which it does
-	   * before it produces anything for the session. */
+	  /* Read without LOG_CS: only the producer moves arv_keep_lsa back, which keeps more, or clears it, which it
+	   * does before it produces anything for the session. is_arv_keep_changing is read last, as it is set before
+	   * the others change. */
 	  const LOG_LSA kept_lsa = cdc_Gl.arv_keep_lsa;
+	  const bool covers = LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr) && !LSA_ISNULL (&kept_lsa)
+	    && LSA_GE (&keep_lsa, &kept_lsa);
 
-	  return LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr) && !LSA_ISNULL (&kept_lsa) && LSA_GE (&keep_lsa, &kept_lsa);
+	  return covers && !cdc_Gl.is_arv_keep_changing.load ();
 	}
       thread_sleep (1);
     }
@@ -17679,6 +17682,7 @@ cdc_widen_arv_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * keep_lsa)
 	}
     }
 
+  cdc_Gl.is_arv_keep_changing = true;
   if (!LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr))
     {
       LSA_COPY (&cdc_Gl.arv_keep_lsa, keep_lsa);
@@ -17693,6 +17697,7 @@ cdc_widen_arv_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * keep_lsa)
     {
       cdc_write_arv_num_to_keep (thread_p, keep_lsa, arv_num);
     }
+  cdc_Gl.is_arv_keep_changing = false;
 
   LOG_CS_EXIT (thread_p);
 }
@@ -17764,6 +17769,7 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
 	}
     }
 
+  cdc_Gl.is_arv_keep_changing = true;
   LSA_COPY (&cdc_Gl.arv_keep_lsa, bundle_start_lsa);
 
   /* Ahead of the check below, so that a session which is not moving the volume still shows up. */
@@ -17772,11 +17778,13 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
 
   if (LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr) && LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr) == arv_num)
     {
+      cdc_Gl.is_arv_keep_changing = false;
       LOG_CS_EXIT (thread_p);
       return;
     }
 
   cdc_write_arv_num_to_keep (thread_p, bundle_start_lsa, arv_num);
+  cdc_Gl.is_arv_keep_changing = false;
 
   LOG_CS_EXIT (thread_p);
 }

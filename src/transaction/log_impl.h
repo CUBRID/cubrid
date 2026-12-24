@@ -63,6 +63,7 @@
 #include "lockfree_circular_queue.hpp"
 #include "writeset_types.hpp"
 
+#include <atomic>
 #include <vector>
 #include <unordered_set>
 #include <deque>
@@ -1076,6 +1077,10 @@ typedef struct cdc_global
    * ending its session - the case a restart has to be able to resume from. Ending the session does give
    * the protection up; that is cdc_release_arv_num_to_keep()'s job. */
   LOG_LSA arv_keep_lsa;
+  /* *INDENT-OFF* */
+  /* arv_keep_lsa, or the volume the log header names, changes and is not on disk yet */
+  std::atomic<bool> is_arv_keep_changing;
+  /* *INDENT-ON* */
 
   /* The end of the last log info handed to a client and its keep_lsa: a client resuming from resume_lsa, in
    * this session or a new one, reads the log from resume_keep_lsa. */
