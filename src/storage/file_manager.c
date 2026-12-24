@@ -11802,8 +11802,9 @@ file_check_owner_class_locked (THREAD_ENTRY * thread_p, const VFID * vfid, const
     }
 
   lock_result = lock_object (thread_p, class_oid_p, oid_Root_class_oid, SCH_M_LOCK, LK_COND_LOCK);
-  if (lock_result == LK_NOTGRANTED_DUE_ERROR)
+  if (lock_result == LK_NOTGRANTED_DUE_ERROR || lock_result == LK_NOTGRANTED_DUE_ABORTED)
     {
+      /* the error, or the abort of this transaction, is set; the caller stops with it */
       if (er_errid () == NO_ERROR)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
