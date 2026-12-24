@@ -1916,7 +1916,7 @@ namespace parallel_scan
 
   template <FUNC_CODE F>
   bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::accumulate_node ([[maybe_unused]] THREAD_ENTRY *thread_p,
-      AGGREGATE_TYPE *agg_node, DB_VALUE *db_value_p)
+      AGGREGATE_TYPE *agg_node, [[maybe_unused]] DB_VALUE *db_value_p)
   {
     AGGREGATE_ACCUMULATOR *acc = &agg_node->accumulator;
     AGGREGATE_ACCUMULATOR_DOMAIN *acc_dom = &agg_node->accumulator_domain;
