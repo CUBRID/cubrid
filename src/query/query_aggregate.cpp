@@ -3386,7 +3386,6 @@ qdata_free_agg_hvalue (cubthread::entry *thread_p, aggregate_hash_value *value)
  * takes a SpinLock per alloc and free: once per group, not per row. */
 #define QDATA_SLAB_CHUNK (256 * 1024)
 
-#define QDATA_SLAB_MIN_BLOCKS (8)	/* in a chunk */
 #define QDATA_SLAB_ALIGNMENT (16)	/* the heap's */
 #define QDATA_ALLOC_HEADER (16)	/* what the allocator keeps with a buffer */
 
@@ -3543,8 +3542,7 @@ qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
   slab->off_tuple = off;
   slab->block_size = DB_ALIGN (off + slab->inline_cap, QDATA_SLAB_ALIGNMENT);
   /* a small table's chunks are small: the part of the last one that no group has taken counts as used */
-  slab->chunk_blocks = MAX ((int) (MIN (budget / 32, (UINT64) QDATA_SLAB_CHUNK) / slab->block_size),
-			    QDATA_SLAB_MIN_BLOCKS);
+  slab->chunk_blocks = MAX ((int) (MIN (budget / 32, (UINT64) QDATA_SLAB_CHUNK) / slab->block_size), 1);
   slab->heap = db_create_fixed_heap ((int) slab->block_size, slab->chunk_blocks);
   if (slab->heap == 0)
     {
@@ -3773,7 +3771,7 @@ qdata_value_own_bytes (const DB_VALUE *value)
     {
       size += pr_value_mem_size (value) + QDATA_ALLOC_HEADER;
     }
-  if (DB_VALUE_DOMAIN_TYPE (value) == DB_TYPE_VARCHAR && value->data.ch.info.compressed_need_clear)
+  if (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (value)) && value->data.ch.info.compressed_need_clear)
     {
       size += value->data.ch.medium.compressed_size + QDATA_ALLOC_HEADER;
     }
@@ -4288,22 +4286,30 @@ qdata_group_table_grow (cubthread::entry *thread_p, agg_group_table *table)
   const size_t n = ((size_t) table->mask + 1) * 2;
   const unsigned int mask = (unsigned int) (n - 1);
   agg_slot *slots = (agg_slot *) db_private_alloc (thread_p, sizeof (agg_slot) * n);
-  unsigned int k, i;
+  unsigned int start, k, i;
 
   if (slots == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   memset (slots, 0, sizeof (agg_slot) * n);
-  for (k = 0; k <= table->mask; k++)
+  /* from an empty slot on: a run that wraps around the end is moved in its own order, which keeps the newest group of
+   * a hash first (qdata_group_table_put ()) */
+  for (start = 0; table->slots[start].gid1 != 0; start++)
     {
-      if (table->slots[k].gid1 == 0)
+      assert (start < table->mask);
+    }
+  for (k = 1; k <= table->mask; k++)
+    {
+      const agg_slot *slot = &table->slots[ (start + k) & table->mask];
+
+      if (slot->gid1 == 0)
 	{
 	  continue;
 	}
-      for (i = table->slots[k].hash & mask; slots[i].gid1 != 0; i = (i + 1) & mask)
+      for (i = slot->hash & mask; slots[i].gid1 != 0; i = (i + 1) & mask)
 	;
-      slots[i] = table->slots[k];
+      slots[i] = *slot;
     }
   db_private_free (thread_p, table->slots);
   table->slots = slots;
