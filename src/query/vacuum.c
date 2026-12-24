@@ -1723,7 +1723,8 @@ vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID threshold_m
 	  if (error_code == ER_OUT_OF_VIRTUAL_MEMORY || error_code == ER_PB_FREE_BUFFER_TIMEDOUT)
 	    {
 	      /* Keep the incomplete block retryable in both debug and release builds. After a timed-out wait for a free
-	       * page buffer, the next pages would wait for one too, so the block stops here instead of skipping the page. */
+	       * page buffer, the next pages would wait for one too, so the block stops here instead of skipping the
+	       * page. */
 	      break;
 	    }
 	  vacuum_check_shutdown_interruption (thread_p, error_code);
@@ -2404,8 +2405,8 @@ retry_prepare:
 	      if (heap_ovf_find_vfid (thread_p, &helper->hfid, &helper->overflow_vfid, false, PGBUF_UNCONDITIONAL_LATCH)
 		  == NULL)
 		{
-		  /* A wait for a free page buffer that timed out on the heap header page is expected: the caller leaves the
-		   * record to a later run of the block. */
+		  /* A wait for a free page buffer that timed out on the heap header page is expected: the caller leaves
+		   * the record to a later run of the block. */
 		  error_code = er_errid ();
 
 		  assert_release (error_code == ER_PB_FREE_BUFFER_TIMEDOUT);
