@@ -32,13 +32,13 @@
 #include <sys/time.h>
 #include <assert.h>
 
-#define strlen(s1) ((int) strlen(s1))
-
 #undef SERVER_MODE
 /* suppress SERVER_MODE while including client module headers */
 #include "class_object.h"
 #include "object_template.h"
 #define SERVER_MODE
+
+#define strlen(s1) ((int) strlen(s1))
 
 /* areate_create info */
 typedef struct area_create_info AREA_CREATE_INFO;

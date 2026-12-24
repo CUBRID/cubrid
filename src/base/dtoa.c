@@ -36,6 +36,24 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+/* CUBRID local changes: the short names stand for the _Jv_ names of mprec.h. They are defined here and not in mprec.h,
+ * because as macros they also change names of the standard library, std::ratio for example, in every header that is
+ * included after them.
+ */
+#define Balloc _Jv_Balloc
+#define Bfree _Jv_Bfree
+#define multadd _Jv_multadd
+#define hi0bits _Jv_hi0bits
+#define i2b _Jv_i2b
+#define mult _Jv_mult
+#define pow5mult _Jv_pow5mult
+#define lshift _Jv_lshift
+#define cmp _Jv__mcmp
+#define diff _Jv__mdiff
+#define d2b _Jv_d2b
+#define tens _Jv__mprec_tens
+#define bigtens _Jv__mprec_bigtens
+
 void free_Bigints (struct _Jv_Bigint *p);
 
 static int

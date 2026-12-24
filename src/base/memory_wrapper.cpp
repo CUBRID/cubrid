@@ -49,8 +49,7 @@ wrapped_operator_new (size_t size, size_t alignment)
     {
       if (alignment == 0)
 	{
-	  /* (malloc) is not expanded by the malloc () macro of memory_cwrapper.h */
-	  return (malloc) (size);
+	  return malloc (size);
 	}
       return posix_memalign (&p, alignment, size) == 0 ? p : NULL;
     }
