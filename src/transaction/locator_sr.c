@@ -4674,6 +4674,7 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
   int classrepr_cacheindex = -1;
   BTREE_SEARCH ret;
   bool values_read = false;
+  bool has_fk = false, is_key_assigned = false;
   OID pk_root_oid;
 
   db_make_null (&dbvalue);
@@ -4681,28 +4682,34 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 
   aligned_buf = PTR_ALIGN (buf, MAX_ALIGNMENT);
 
-  /* most classes have no foreign key: look before the attribute information of the indexes is made for this row */
+  /* Look before the attribute information of the indexes is made for this row: most classes have no foreign key, and an
+   * UPDATE that assigns neither a foreign key nor the primary key has nothing to check (see the loop below) */
   classrepr = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &classrepr_cacheindex);
   if (classrepr == NULL)
     {
       ASSERT_ERROR_AND_SET (error_code);
       return error_code;
     }
-  for (i = 0; i < classrepr->n_indexes && classrepr->indexes[i].type != BTREE_FOREIGN_KEY; i++)
+  for (i = 0; i < classrepr->n_indexes; i++)
     {
-      ;
+      index = &classrepr->indexes[i];
+      if (index->type == BTREE_FOREIGN_KEY || index->type == BTREE_PRIMARY_KEY)
+	{
+	  has_fk = has_fk || index->type == BTREE_FOREIGN_KEY;
+	  is_key_assigned = is_key_assigned || locator_index_has_attr (index, att_id, n_att_id);
+	}
     }
-  num_found = classrepr->n_indexes - i;
   heap_classrepr_free_and_init (classrepr, &classrepr_cacheindex);
-  if (num_found == 0)
+  if (!has_fk || !is_key_assigned)
     {
       return NO_ERROR;
     }
 
   num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &index_attrinfo, &idx_info);
-
   if (num_found <= 0)
     {
+      /* a foreign key has a column to read, so this is a failure: the row cannot pass unchecked */
+      ASSERT_ERROR_AND_SET (error_code);
       return error_code;
     }
 
