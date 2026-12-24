@@ -395,11 +395,21 @@ typedef struct corr_info
   UINTPTR id;
 } CORR_INFO;
 
+/* an XASL generated on its own inside the INSERT or MERGE being generated: a subquery of ON DUPLICATE KEY UPDATE or a
+ * nested insert.  Its class_oid_list is not part of the one collected for the statement (xasl_Supp_info). */
+typedef struct pt_separate_xasl PT_SEPARATE_XASL;
+struct pt_separate_xasl
+{
+  const XASL_NODE *xasl;
+  PT_SEPARATE_XASL *next;
+};
+
 typedef struct pt_collected_class_oids PT_COLLECTED_CLASS_OIDS;
 struct pt_collected_class_oids
 {
   OID *subinsert_class_oids;
   int num_subinsert_class_oids;
+  PT_SEPARATE_XASL *separate_xasls;
   OID *click_counter_class_oids;
   int num_click_counter_class_oids;
 };
@@ -412,6 +422,7 @@ static XASL_SUPP_INFO xasl_Supp_info = { NULL, NULL, NULL, NULL, 0, 0, 0 };
 
 static OID *pt_Subinsert_class_oids = NULL;
 static int pt_Num_subinsert_class_oids = 0;
+static PT_SEPARATE_XASL *pt_Separate_xasls = NULL;
 static OID *pt_Click_counter_class_oids = NULL;
 static int pt_Num_click_counter_class_oids = 0;
 
@@ -520,6 +531,9 @@ static int pt_add_subinsert_class_oids (const OID * class_oids, int count);
 static PT_NODE *pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl);
 static int pt_move_subinsert_class_oids (XASL_NODE * xasl);
+static int pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl);
+static int pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from);
+static int pt_merge_separate_class_oid_lists (XASL_NODE * xasl);
 static int pt_add_for_update_class_oids (XASL_NODE * xasl, PT_NODE * select);
 static bool pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static bool pt_gby_output_reads_order (PARSER_CONTEXT * parser, PT_NODE * select_node);
@@ -531,6 +545,8 @@ static int pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NOD
 					   int *includes_tde_class, bool is_scanned);
 static int pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes,
 							 XASL_SUPP_INFO * info);
+static int pt_path_entities_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec,
+						    XASL_SUPP_INFO * info);
 static int pt_serial_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * serial, OID ** oid_listp,
 					     int **lock_listp, int **tcard_listp, int *nump, int *sizep);
 static PT_NODE *parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -10506,7 +10522,7 @@ pt_add_write_class_oids (XASL_NODE * xasl, const OID * class_oids, int count)
 
 /*
  * pt_reset_subinsert_class_oids () - forget the classes the nested inserts of the INSERT or MERGE being generated
- *				       write
+ *				       write, and the XASLs generated on their own inside it
  *   return: none
  */
 static void
@@ -10514,6 +10530,7 @@ pt_reset_subinsert_class_oids (void)
 {
   pt_Subinsert_class_oids = NULL;
   pt_Num_subinsert_class_oids = 0;
+  pt_Separate_xasls = NULL;
 }
 
 /*
@@ -10527,6 +10544,7 @@ pt_push_collected_class_oids (PT_COLLECTED_CLASS_OIDS * outer)
 {
   outer->subinsert_class_oids = pt_Subinsert_class_oids;
   outer->num_subinsert_class_oids = pt_Num_subinsert_class_oids;
+  outer->separate_xasls = pt_Separate_xasls;
   outer->click_counter_class_oids = pt_Click_counter_class_oids;
   outer->num_click_counter_class_oids = pt_Num_click_counter_class_oids;
   pt_reset_subinsert_class_oids ();
@@ -10544,6 +10562,7 @@ pt_pop_collected_class_oids (const PT_COLLECTED_CLASS_OIDS * outer)
 {
   pt_Subinsert_class_oids = outer->subinsert_class_oids;
   pt_Num_subinsert_class_oids = outer->num_subinsert_class_oids;
+  pt_Separate_xasls = outer->separate_xasls;
   pt_Click_counter_class_oids = outer->click_counter_class_oids;
   pt_Num_click_counter_class_oids = outer->num_click_counter_class_oids;
 }
@@ -10574,6 +10593,116 @@ pt_move_subinsert_class_oids (XASL_NODE * xasl)
   pt_reset_subinsert_class_oids ();
 
   return error;
+}
+
+/*
+ * pt_add_separate_xasl () - note an XASL generated on its own, for the INSERT or MERGE that contains it
+ *   return: NO_ERROR or ER_FAILED
+ *   parser(in): parser context
+ *   xasl(in): the XASL, with its class_oid_list
+ */
+static int
+pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl)
+{
+  PT_SEPARATE_XASL *separate = (PT_SEPARATE_XASL *) parser_alloc (parser, sizeof (PT_SEPARATE_XASL));
+
+  if (separate == NULL)
+    {
+      PT_ERRORm (parser, NULL, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+      return ER_FAILED;
+    }
+  separate->xasl = xasl;
+  separate->next = pt_Separate_xasls;
+  pt_Separate_xasls = separate;
+
+  return NO_ERROR;
+}
+
+/*
+ * pt_merge_class_oid_list () - add the class_oid_list of an XASL to that of the statement it is part of
+ *   return: NO_ERROR or ER_FAILED
+ *   xasl(in/out): the XASL of the statement
+ *   from(in): the XASL generated for a part of it
+ *
+ * Note: The server locks the classes of the list before it runs the plan, and drops the plan when one of them changes. A
+ *	 class in both lists merges its lock the way pt_spec_to_xasl_class_oid_list () does when two specs reach the same
+ *	 class; the first tcard stands unless it is XASL_CLASS_NO_TCARD (e.g. one part removed the class by the FK join
+ *	 elimination) and the other scanned the class.
+ */
+static int
+pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from)
+{
+  OID *class_oid_list;
+  int *class_locks, *tcard_list;
+  int i, j;
+
+  XASL_SET_FLAG (xasl, from->flag & XASL_INCLUDES_TDE_CLASS);
+  if (from->n_oid_list <= 0)
+    {
+      return NO_ERROR;
+    }
+
+  class_oid_list = regu_oid_array_alloc (xasl->n_oid_list + from->n_oid_list);
+  class_locks = regu_int_array_alloc (xasl->n_oid_list + from->n_oid_list);
+  tcard_list = regu_int_array_alloc (xasl->n_oid_list + from->n_oid_list);
+  if (class_oid_list == NULL || class_locks == NULL || tcard_list == NULL)
+    {
+      return ER_FAILED;
+    }
+  if (xasl->n_oid_list > 0)
+    {
+      memcpy (class_oid_list, xasl->class_oid_list, sizeof (OID) * xasl->n_oid_list);
+      memcpy (class_locks, xasl->class_locks, sizeof (int) * xasl->n_oid_list);
+      memcpy (tcard_list, xasl->tcard_list, sizeof (int) * xasl->n_oid_list);
+    }
+  xasl->class_oid_list = class_oid_list;
+  xasl->class_locks = class_locks;
+  xasl->tcard_list = tcard_list;
+
+  for (i = 0; i < from->n_oid_list; i++)
+    {
+      for (j = 0; j < xasl->n_oid_list && !OID_EQ (&class_oid_list[j], &from->class_oid_list[i]); j++)
+	{
+	  ;
+	}
+      if (j < xasl->n_oid_list)
+	{
+	  class_locks[j] = (int) lock_conv ((LOCK) class_locks[j], (LOCK) from->class_locks[i]);
+	  if (tcard_list[j] == XASL_CLASS_NO_TCARD && from->tcard_list[i] >= 0)
+	    {
+	      tcard_list[j] = from->tcard_list[i];
+	    }
+	  continue;
+	}
+
+      COPY_OID (&class_oid_list[j], &from->class_oid_list[i]);
+      class_locks[j] = from->class_locks[i];
+      tcard_list[j] = from->tcard_list[i];
+      xasl->n_oid_list++;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * pt_merge_separate_class_oid_lists () - add the class_oid_lists of the XASLs generated on their own inside an INSERT or
+ *					  MERGE to that of the statement
+ *   return: NO_ERROR or ER_FAILED
+ *   xasl(in/out): the XASL of the statement
+ */
+static int
+pt_merge_separate_class_oid_lists (XASL_NODE * xasl)
+{
+  for (const PT_SEPARATE_XASL * separate = pt_Separate_xasls; separate != NULL; separate = separate->next)
+    {
+      if (pt_merge_class_oid_list (xasl, separate->xasl) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+  pt_Separate_xasls = NULL;
+
+  return NO_ERROR;
 }
 
 /*
@@ -10630,9 +10759,8 @@ pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 }
 
 /*
- * pt_add_read_class_oids () - add classes the statement reads that the class_oid_list of its XASL misses, such as
- *			       the classes of a path expression or of an ON DUPLICATE KEY UPDATE subquery, when a stored
- *			       procedure was called in the XASL generated (regu_has_sp_call)
+ * pt_add_read_class_oids () - add classes the statement reads that the class_oid_list of its XASL misses,
+ *			       when a stored procedure was called in the XASL generated (regu_has_sp_call)
  *   return: NO_ERROR or ER_FAILED
  *   parser(in): parser context
  *   statement(in): the statement
@@ -10681,7 +10809,8 @@ pt_make_regu_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
       return NULL;
     }
 
-  if (pt_add_subinsert_class_oids (&xasl->proc.insert.class_oid, 1) != NO_ERROR
+  if (pt_add_separate_xasl (parser, xasl) != NO_ERROR
+      || pt_add_subinsert_class_oids (&xasl->proc.insert.class_oid, 1) != NO_ERROR
       || pt_add_subinsert_class_oids (xasl->write_class_oid_list, xasl->n_write_oid_list) != NO_ERROR)
     {
       return NULL;
@@ -13983,6 +14112,10 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 	      if (xasl == NULL && !pt_has_error (parser))
 		{
 		  xasl = parser_generate_xasl (parser, node);
+		  if (xasl != NULL && pt_add_separate_xasl (parser, xasl) != NO_ERROR)
+		    {
+		      return NULL;
+		    }
 		}
 
 	      if (xasl)
@@ -25521,6 +25654,35 @@ pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE *
 
 
 /*
+ * pt_path_entities_to_xasl_class_oid_list () - add the classes that path expressions reach through an object column
+ *   return: same as pt_spec_to_xasl_class_oid_list ()
+ *   parser(in): parser context
+ *   spec(in): the specs of a FROM clause, or path entities
+ *   info(in/out): lists to add the classes to
+ *
+ * Note: Their instances are fetched by OID, not scanned. The plan depends on them as it does on the scanned classes.
+ */
+static int
+pt_path_entities_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, XASL_SUPP_INFO * info)
+{
+  for (; spec != NULL; spec = spec->next)
+    {
+      const PT_NODE *path_entities = spec->info.spec.path_entities;
+
+      if (path_entities != NULL
+	  && (pt_spec_to_xasl_class_oid_list (parser, path_entities, &info->class_oid_list, &info->class_locks,
+					      &info->tcard_list, &info->n_oid_list, &info->oid_list_size,
+					      &info->includes_tde_class, false) < 0
+	      || pt_path_entities_to_xasl_class_oid_list (parser, path_entities, info) < 0))
+	{
+	  return -1;
+	}
+    }
+
+  return info->n_oid_list;
+}
+
+/*
  * pt_serial_to_xasl_class_oid_list () - get serial OID list
  *                                     from the node
  *   return:
@@ -26134,8 +26296,6 @@ pt_finish_remote_dml_xasl (XASL_NODE * xasl)
 {
   const OID *oid;
   XASL_NODE *aptr;
-  int n_oids = 0;
-  int i, j;
 
   assert (xasl->n_oid_list == 0 && xasl->class_oid_list == NULL);
 
@@ -26157,54 +26317,13 @@ pt_finish_remote_dml_xasl (XASL_NODE * xasl)
    * single aptr -- the INSERT SELECT and DELETE sinks -- this is what copying from the head did. */
   for (aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
     {
-      n_oids += aptr->n_oid_list;
       if (aptr->dbval_cnt > xasl->dbval_cnt)
 	{
 	  xasl->dbval_cnt = aptr->dbval_cnt;
 	}
-      XASL_SET_FLAG (xasl, aptr->flag & XASL_INCLUDES_TDE_CLASS);
-    }
-
-  if (n_oids > 0)
-    {
-      xasl->class_oid_list = regu_oid_array_alloc (n_oids);
-      xasl->class_locks = regu_int_array_alloc (n_oids);
-      xasl->tcard_list = regu_int_array_alloc (n_oids);
-      if (xasl->class_oid_list == NULL || xasl->class_locks == NULL || xasl->tcard_list == NULL)
+      if (pt_merge_class_oid_list (xasl, aptr) != NO_ERROR)
 	{
 	  return false;
-	}
-
-      /* union, not concatenation: two subqueries reading the same local table would otherwise register it
-       * twice. A repeated class merges its lock the way pt_spec_to_xasl_class_oid_list does when two
-       * specs reach the same class; the first tcard stands unless it is XASL_CLASS_NO_TCARD (e.g. one subquery
-       * removed the class by the FK join elimination) and another subquery scanned the class. */
-      for (aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
-	{
-	  for (i = 0; i < aptr->n_oid_list; i++)
-	    {
-	      for (j = 0; j < xasl->n_oid_list; j++)
-		{
-		  if (OID_EQ (&xasl->class_oid_list[j], &aptr->class_oid_list[i]))
-		    {
-		      break;
-		    }
-		}
-	      if (j < xasl->n_oid_list)
-		{
-		  xasl->class_locks[j] = (int) lock_conv ((LOCK) xasl->class_locks[j], (LOCK) aptr->class_locks[i]);
-		  if (xasl->tcard_list[j] == XASL_CLASS_NO_TCARD && aptr->tcard_list[i] >= 0)
-		    {
-		      xasl->tcard_list[j] = aptr->tcard_list[i];
-		    }
-		  continue;
-		}
-
-	      COPY_OID (&xasl->class_oid_list[xasl->n_oid_list], &aptr->class_oid_list[i]);
-	      xasl->class_locks[xasl->n_oid_list] = aptr->class_locks[i];
-	      xasl->tcard_list[xasl->n_oid_list] = aptr->tcard_list[i];
-	      xasl->n_oid_list++;
-	    }
 	}
     }
 
@@ -27797,7 +27916,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
 	}
-      if (pt_move_subinsert_class_oids (xasl) != NO_ERROR
+      if (pt_merge_separate_class_oid_lists (xasl) != NO_ERROR || pt_move_subinsert_class_oids (xasl) != NO_ERROR
 	  || pt_add_read_class_oids (parser, statement, xasl) != NO_ERROR)
 	{
 	  return NULL;
@@ -28099,6 +28218,10 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
 	      if (rhs_xasl == NULL)
 		{
 		  ASSERT_ERROR_AND_SET (error);
+		  goto exit_on_error;
+		}
+	      if (pt_add_separate_xasl (parser, rhs_xasl) != NO_ERROR)
+		{
 		  goto exit_on_error;
 		}
 	    }
@@ -31644,6 +31767,7 @@ parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	      && (pt_spec_to_xasl_class_oid_list (parser, node->info.query.q.select.from, &info->class_oid_list,
 						  &info->class_locks, &info->tcard_list, &info->n_oid_list,
 						  &info->oid_list_size, &info->includes_tde_class, true) < 0
+		  || pt_path_entities_to_xasl_class_oid_list (parser, node->info.query.q.select.from, info) < 0
 		  || (node->info.query.q.select.fk_reduced_classes != NULL
 		      && pt_fk_reduced_classes_to_xasl_class_oid_list (parser,
 								       node->info.query.q.select.fk_reduced_classes,
@@ -36464,7 +36588,7 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
 {
   assert (parser != NULL && statement != NULL);
 
-  XASL_NODE *xasl, *xptr;
+  XASL_NODE *xasl;
   XASL_NODE *update_xasl = NULL, *insert_xasl = NULL;
   OID *oid = NULL;
   int error = NO_ERROR;
@@ -36525,7 +36649,10 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
     {
       xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
     }
-  if (pt_move_subinsert_class_oids (xasl) != NO_ERROR)
+  /* list of class OIDs used in this XASL: the subqueries of the INSERT part may read classes the UPDATE part does not */
+  if ((update_xasl != NULL && pt_merge_class_oid_list (xasl, update_xasl) != NO_ERROR)
+      || (insert_xasl != NULL && pt_merge_class_oid_list (xasl, insert_xasl) != NO_ERROR)
+      || pt_merge_separate_class_oid_lists (xasl) != NO_ERROR || pt_move_subinsert_class_oids (xasl) != NO_ERROR)
     {
       return NULL;
     }
@@ -36539,36 +36666,8 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
       OID_SET_NULL (&xasl->creator_oid);
     }
 
-  /* list of class OIDs used in this XASL */
-  xptr = (update_xasl ? update_xasl : insert_xasl);
-
-  xasl->class_oid_list = regu_oid_array_alloc (xptr->n_oid_list);
-  xasl->class_locks = regu_int_array_alloc (xptr->n_oid_list);
-  xasl->tcard_list = regu_int_array_alloc (xptr->n_oid_list);
-  if (xasl->class_oid_list == NULL || xasl->class_locks == NULL || xasl->tcard_list == NULL)
-    {
-      assert (er_errid () != NO_ERROR);
-      error = er_errid ();
-      if (error == NO_ERROR)
-	{
-	  error = ER_GENERIC_ERROR;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-	}
-      return NULL;
-    }
-
-  xasl->n_oid_list = xptr->n_oid_list;
-
-  /* copy xptr oids to xasl */
-  (void) memcpy (xasl->class_oid_list, xptr->class_oid_list, sizeof (OID) * xptr->n_oid_list);
-  (void) memcpy (xasl->class_locks, xptr->class_locks, sizeof (int) * xptr->n_oid_list);
-  (void) memcpy (xasl->tcard_list, xptr->tcard_list, sizeof (int) * xptr->n_oid_list);
-
   /* set host variable count */
   xasl->dbval_cnt = parser->dbval_cnt;
-
-  /* set TDE flag */
-  XASL_SET_FLAG (xasl, xptr->flag & XASL_INCLUDES_TDE_CLASS);
 
   if (pt_add_read_class_oids (parser, statement, xasl) != NO_ERROR)
     {
