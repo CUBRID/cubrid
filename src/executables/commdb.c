@@ -1070,11 +1070,32 @@ process_ha_start_util_process (CSS_CONN_ENTRY * conn, char *args)
  *   return: none
  *   server_name(in)  : server name
  *   conn(in)          : connection info
+ *
+ * Note: As the shutdown of a connected server does, it returns after the revived server has ended, so that the
+ *       database can be used or started again at once. The wait has a limit, because the server may be unable to end.
  */
 static void
 process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, char *server_name)
 {
-  send_request_one_arg (conn, SHUTDOWN_REVIVING_SERVER, server_name, (int) strlen (server_name) + 1);
+  unsigned short rid;
+  int pid;
+
+  rid = send_request_one_arg (conn, SHUTDOWN_REVIVING_SERVER, server_name, (int) strlen (server_name) + 1);
+  pid = return_integer_data (conn, rid);
+
+#if !defined(WINDOWS)
+  const int wait_interval_msecs = 50;
+  const int max_wait_msecs = 30 * 1000;
+
+  for (int waited = 0; pid > 0 && waited < max_wait_msecs; waited += wait_interval_msecs)
+    {
+      if (kill (pid, 0) != 0 && errno == ESRCH)
+	{
+	  break;
+	}
+      SLEEP_MILISEC (0, wait_interval_msecs);
+    }
+#endif /* !WINDOWS */
 }
 
 /*
