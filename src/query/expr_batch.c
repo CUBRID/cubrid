@@ -6227,6 +6227,8 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
 	      rc = eb_rtf_prepare_exprs (plan, batch, slot);
 	      if (rc != NO_ERROR)
 		{
+		  /* as in eb_rtf_kid (); a row of an UNKNOWN condition may be what overflows, and each chunk may have one */
+		  slot->entry->in_batch = false;
 		  return rc;
 		}
 	    }

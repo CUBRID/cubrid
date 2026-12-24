@@ -2737,6 +2737,13 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 		}
 	      HJOIN_RTF_LIST *list = target->rtf_list;
 	      int at = list->count;
+	      int joins_between = 0;
+
+	      for (XASL_NODE * s = target->scan_ptr; s != x; s = s->scan_ptr)
+		{
+		  joins_between++;
+		}
+	      const bool behind_join = list->count < joins_between;
 
 	      /* a column key costs a hash, an expression its evaluation: column keys go first and keep the slots */
 	      while (!bx->proc.hashbuild.rtf_has_expr && at > 0 && list->entries[at - 1].has_expr)
@@ -2760,6 +2767,7 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 		      e->key_is_outer[k] = key_is_outer[k];
 		    }
 		  e->probe_xasl = x;
+		  e->behind_join = behind_join;
 		  e->key_domains = spec->key_domains;
 		  e->active = true;
 		}
@@ -2795,14 +2803,15 @@ hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
     }
 }
 
-/* turn a filter off that did not drop enough of its first rows to pay for itself */
+/* Turn a filter off that did not drop enough of its first rows to pay for itself. One that evaluates an expression for
+ * each row also goes off behind a join without a filter: that join may drop most of the rows before their evaluation. */
 static void
 hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry)
 {
   const bool evals_rows = entry->has_expr && !(entry->in_batch && entry->batch_ints);
   const int min_drop = evals_rows ? HJOIN_RTF_MIN_DROP_EVAL : HJOIN_RTF_MIN_DROP;
 
-  if (entry->active && entry->dropped * 8 < entry->rows * min_drop)
+  if (entry->active && ((evals_rows && entry->behind_join) || entry->dropped * 8 < entry->rows * min_drop))
     {
       entry->active = false;
       entry->off_at = entry->rows;
@@ -3066,6 +3075,7 @@ hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NOD
 	  e.build_xasl = src->build_xasl;
 	  e.key_cnt = src->key_cnt;
 	  e.key_domains = src->key_domains;
+	  e.behind_join = src->behind_join;
 	  e.active = true;
 	  e.in_batch = false;
 
