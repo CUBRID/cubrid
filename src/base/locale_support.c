@@ -103,8 +103,8 @@ typedef struct
 } LOC_SHARED_DATA;
 
 #define LOCALE_C_FILE "locale.c"
-/* The numeric arrays of the library, as C source and as binary data. build_locale.sh chooses one of them by
- * LOCALE_USE_INCBIN. On Windows the arrays are in LOCALE_C_FILE as C source */
+/* The numeric arrays of the library, as C source and as binary data. build_locale.sh chooses one by LOCALE_USE_INCBIN.
+ * On Windows the arrays are in LOCALE_C_FILE as C source */
 #define LOCALE_ARRAY_C_FILE "locale_array.c"
 #define LOCALE_ARRAY_BIN_FILE "locale_array.bin"
 
@@ -113,7 +113,7 @@ struct locale_array_files
 {
   FILE *c_fp;
   FILE *bin_fp;
-  long bin_size;
+  long bin_size;		/* size of the binary data file, where the next array starts */
 };
 
 static LOC_SHARED_DATA *shared_data = NULL;
@@ -5176,11 +5176,10 @@ save_contraction_to_C_file (FILE * fp, COLL_CONTRACTION * c, bool use_expansion,
 }
 
 /*
- * open_loclib_file() - opens a file from which the locale library is built
- *
- * return: file pointer, or NULL if error
- * file_name(in): file name
- * mode(in): open mode
+ * open_loclib_file () - opens a file that the locale library is built from
+ *   return: file pointer, or NULL on error
+ *   file_name(in): file name
+ *   mode(in): "w" to empty the file, "a" to append to it
  */
 static FILE *
 open_loclib_file (const char *file_name, const char *mode)
@@ -5203,12 +5202,11 @@ open_loclib_file (const char *file_name, const char *mode)
 }
 
 /*
- * open_locale_array_files() - opens the files of the numeric arrays
- *
- * return: error code
- * files(out): files of the numeric arrays
- * fp(in): file pointer of the C source file
- * mode(in): "w" to empty the files, "a" to append to them
+ * open_locale_array_files () - opens the files of the numeric arrays
+ *   return: error code
+ *   files(out): files of the numeric arrays
+ *   fp(in): file pointer of the C source file, which takes the arrays on Windows
+ *   mode(in): "w" to empty the files, "a" to append to them
  */
 static int
 open_locale_array_files (LOCALE_ARRAY_FILES * files, FILE * fp, const char *mode)
@@ -5240,10 +5238,9 @@ open_locale_array_files (LOCALE_ARRAY_FILES * files, FILE * fp, const char *mode
 }
 
 /*
- * close_locale_array_files() - closes the files of the numeric arrays
- *
- * return: error code, also when a former write failed
- * files(in/out): files of the numeric arrays
+ * close_locale_array_files () - closes the files of the numeric arrays
+ *   return: error code, also for an earlier write that failed
+ *   files(in/out): files of the numeric arrays
  */
 static int
 close_locale_array_files (LOCALE_ARRAY_FILES * files)
@@ -5271,17 +5268,23 @@ close_locale_array_files (LOCALE_ARRAY_FILES * files)
 }
 
 /*
- * save_num_array_to_C_file() - saves a numeric array as C source and as
- *				binary data. The C source file gets the
- *				directives which include the binary data.
+ * save_num_array_to_C_file () - saves a numeric array as C source and as binary data
+ *   return: void
+ *   fp(in): file pointer of the C source file
+ *   files(in/out): files of the numeric arrays
+ *   name(in): name of the array, without suffix
+ *   type(in): C name of type T
+ *   count(in): number of elements
+ *   val(in): elements
+ *   suffix(in): suffix of the array name
  *
- * fp(in): file pointer of the C source file
- * files(in/out): files of the numeric arrays
- * name(in): name of the array, without suffix
- * type(in): C name of type T
- * count(in): number of elements
- * val(in): elements
- * suffix(in): suffix of the array name
+ * Behavior:
+ *   - A failed write is reported by close_locale_array_files ().
+ *
+ * Steps:
+ *   Step 1: write the array as C source.
+ *   Step 2: write the directives that define the symbol over the binary data.
+ *   Step 3: append the binary data.
  */
 /* *INDENT-OFF* */
 template <typename T>
@@ -5294,10 +5297,11 @@ save_num_array_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, const char *nam
   char *p;
   int i;
 
+  /* Step 1: write the array as C source */
   fprintf (files->c_fp, "\n" DLL_EXPORT_PREFIX "const %s %s_%s[] = {\n", type, name, suffix);
   for (i = 0; i < count; i++)
     {
-      /* not fprintf : the arrays have millions of elements */
+      /* fprintf is slow for the millions of elements of all arrays */
       p = buf;
       *p++ = '\t';
       p = std::to_chars (p, buf + sizeof (buf), (long long) val[i]).ptr;
@@ -5318,17 +5322,19 @@ save_num_array_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, const char *nam
       return;
     }
 
+  /* Step 2: write the directives that define the symbol over the binary data */
   fprintf (fp, "\n#if defined (LOCALE_USE_INCBIN)\n"
 	   "__asm__ (\".section .rodata\\n.balign 32\\n\"\n"
 	   "\".globl %s_%s\\n.type %s_%s, %%object\\n.size %s_%s, %ld\\n%s_%s:\\n\"\n",
 	   name, suffix, name, suffix, name, suffix, size, name, suffix);
   if (size > 0)
     {
-      /* a size of 0 means up to the end of the file */
+      /* .incbin takes a size of 0 as up to the end of the file */
       fprintf (fp, "\".incbin \\\"" LOCALE_ARRAY_BIN_FILE "\\\", %ld, %ld\\n\"\n", files->bin_size, size);
     }
   fprintf (fp, "\".previous\");\n#endif\n");
 
+  /* Step 3: append the binary data */
   fwrite (val, 1, size, files->bin_fp);
   files->bin_size += size;
 }
@@ -5340,9 +5346,6 @@ save_num_array_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, const char *nam
  *			    library.
  *
  * return: error code
- * lf(in): locale file info
- * ld(in): locale data
- * c_file_path(in): the path to where to write the C file
  */
 int
 locale_prepare_C_file (void)

@@ -126,7 +126,7 @@ struct uca_weight_key_list
 };
 
 /* *INDENT-OFF* */
-/* Number of keys of one weight_key_list entry for each value of the weights up to 'lvl' in the first 'num' CEs */
+/* prefix index of a weight_key_list entry: number of keys by the weights up to level lvl of the first num CEs */
 typedef struct uca_ce_prefix_index UCA_CE_PREFIX_INDEX;
 struct uca_ce_prefix_index
 {
@@ -174,7 +174,7 @@ static UCA_W *w_occurences[MAX_WEIGHT_LEVELS];
 
 static UCA_WEIGHT_KEY_LIST *weight_key_list;
 
-/* prefix indexes of the weight_key_list entries, by L1 weight. An index is built when it is searched for the first time */
+/* prefix indexes of the weight_key_list entries, by L1 weight. An index is built at its first search */
 /* *INDENT-OFF* */
 static std::unordered_map<UCA_W, std::vector<UCA_CE_PREFIX_INDEX>> ce_prefix_indexes;
 /* *INDENT-ON* */
@@ -2420,11 +2420,11 @@ exit:
 
 /* *INDENT-OFF* */
 /*
- * make_ce_prefix - Makes the search key of a prefix index
- * Returns : the weights up to lvl(level) of the first num collation elements
- * ce_list(in) : collation element list
- * num(in) : number of collation elements
- * lvl(in) : number of levels
+ * make_ce_prefix () - makes the search key of a prefix index
+ *   return: the weights up to level lvl of the first num collation elements
+ *   ce_list(in): collation element list
+ *   num(in): number of collation elements
+ *   lvl(in): number of levels
  */
 static std::string
 make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl)
@@ -2446,10 +2446,10 @@ make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl)
 }
 
 /*
- * update_ce_prefix_indexes - Adds a collation element list to the prefix
- *			      indexes of its L1 weight, or removes it
- * ce_list(in) : collation element list of a key
- * diff(in) : 1 to add, -1 to remove
+ * update_ce_prefix_indexes () - adds a collation element list to the prefix indexes of its L1 weight, or removes it
+ *   return: void
+ *   ce_list(in): collation element list of a key
+ *   diff(in): 1 to add, -1 to remove
  */
 static void
 update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff)
@@ -2468,10 +2468,13 @@ update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff)
 }
 
 /*
- * set_ce_list - Replaces the collation element list of a key which is in
- *		 weight_key_list
- * ce_list(in/out) : collation element list of the key
- * new_ce_list(in) : new value
+ * set_ce_list () - replaces the collation element list of a key and updates the prefix indexes
+ *   return: void
+ *   ce_list(in/out): collation element list of the key
+ *   new_ce_list(in): new value
+ *
+ * Behavior:
+ *   - If the L1 weight changes, the caller moves the key between the weight_key_list entries.
  */
 static void
 set_ce_list (UCA_COLL_CE_LIST * ce_list, const UCA_COLL_CE_LIST * new_ce_list)
@@ -2482,13 +2485,16 @@ set_ce_list (UCA_COLL_CE_LIST * ce_list, const UCA_COLL_CE_LIST * new_ce_list)
 }
 
 /*
- * has_key_with_ce_sublist - Tests if the collation element list of any
- *			     collation key matches uca_item up to lvl(level)
- *			     and uca_item.num.
- * Returns  : true if a partial match was found
- * uca_item(in) : an object of type UCA_COLL_CE_LIST, containing the list of
- *		  collation elements to search for.
- * lvl(in) : the level up to which the matching should be done.
+ * has_key_with_ce_sublist () - tests if any collation key has the weights of uca_item in its first uca_item->num
+ *   collation elements, up to level lvl
+ *   return: true if there is such a key
+ *   uca_item(in): collation element list to search for
+ *   lvl(in): number of levels to compare
+ *
+ * Steps:
+ *   Step 1: find the prefix index for uca_item->num and lvl.
+ *   Step 2: build the index at its first search.
+ *   Step 3: look up the weights of uca_item.
  */
 static bool
 has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
@@ -2501,6 +2507,7 @@ has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
 
   weight_index = GET_UCA_WEIGHT (uca_item, 0, 0);
 
+  /* Step 1: find the prefix index for uca_item->num and lvl */
   std::vector<UCA_CE_PREFIX_INDEX> &indexes = ce_prefix_indexes[weight_index];
 
   for (UCA_CE_PREFIX_INDEX &candidate : indexes)
@@ -2512,6 +2519,7 @@ has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
 	}
     }
 
+  /* Step 2: build the index at its first search */
   if (index == NULL)
     {
       indexes.push_back ({uca_item->num, lvl, {}});
@@ -2528,6 +2536,7 @@ has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
 	}
     }
 
+  /* Step 3: look up the weights of uca_item */
   auto found = index->key_count.find (make_ce_prefix (uca_item, index->num, lvl));
 
   return found != index->key_count.end () && found->second > 0;
@@ -3479,8 +3488,9 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
   saved_uca_opt = uca_tailoring_options;
   uca_tailoring_options = &uca_exp_next_opt;
 
-  /* 'next' item is the first element which has weight level 1 greater than current item. The list is sorted by weight
-   * level 1 first, so an item which is equal to its successor on that level has the same 'next' as the successor */
+  /* 'next' item is the first element which has weight level 1 greater than current item, or the last element if there
+   * is none. The list is sorted by weight level 1 first, so an item equal to its successor on that level has the same
+   * 'next' as the successor */
   next_pos = coll_key_list[coll_key_list_cnt - 1];
   for (i = coll_key_list_cnt - 2; i >= 0; i--)
     {

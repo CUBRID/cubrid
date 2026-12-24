@@ -47,8 +47,8 @@ GCC64="gcc -m64"
 fi
 
 # compile_locale <compiler command>
-# With LOCALE_USE_INCBIN the assembler reads the numeric arrays from locale_array.bin, otherwise the compiler reads
-# them from locale_array.c, which is slower. The AIX assembler has no .incbin directive.
+# With LOCALE_USE_INCBIN the assembler reads the numeric arrays from locale_array.bin by .incbin, a GNU assembler
+# directive. Otherwise the compiler reads them from locale_array.c, which is slower.
 compile_locale ()
 {
   if [ "x$SYS" = "xLinux" ]; then
