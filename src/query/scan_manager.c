@@ -8414,10 +8414,11 @@ scan_fix_bitmap_heap_page (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache,
  *   scan_cache(in): the scan's cache (its snapshot)
  *   recdes(out): peeked from the copy
  *
- * Note: A heap step that keeps no page between its rows copies a page once on entering it and reads from the copy
- *	 the REC_HOME rows the snapshot sees, as the cached heap scan does (CBRD-28805). Any other row (a relocated or
- *	 big one, an empty slot, a version newer than the snapshot, a delete the snapshot sees) is looked up on the page
- *	 the way a step that copies nothing looks every row up: that page may be gone since the copy.
+ * Note: A heap step that keeps no page between its rows copies a page with enough marked rows
+ *	 (scan_bitmap_copies_page ()) once on entering it and reads from the copy the REC_HOME rows the snapshot sees,
+ *	 as the cached heap scan does (CBRD-28805). Any other row (a relocated or big one, an empty slot, a version
+ *	 newer than the snapshot, a delete the snapshot sees) is looked up on the page the way a step that copies
+ *	 nothing looks every row up: that page may be gone since the copy.
  */
 RECDES *
 scan_bitmap_copy_home (THREAD_ENTRY * thread_p, PGBUF_COPY_BUFFER_HANDLE copy, PGSLOTID slotid,
@@ -8469,6 +8470,7 @@ struct scan_index_bitmap
   OID oid;			/* the row being looked up */
   PGBUF_COPY_BUFFER_HANDLE copy;	/* the copy of the page being read, for a step that keeps no page; NULL otherwise */
   VPID copy_vpid;		/* the page in copy */
+  bool copy_page;		/* the page being read has enough recorded rows to be copied (scan_bitmap_copies_page ()) */
 };
 // *INDENT-ON*
 
@@ -8529,6 +8531,7 @@ scan_index_bitmap_start (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   /* out of memory leaves the step looking every row up on its page */
   bm->copy = (!isidp->bitmap_keep_page && !scan_id->fixed) ? pgbuf_copy_buffer_alloc () : NULL;
   VPID_SET_NULL (&bm->copy_vpid);
+  bm->copy_page = false;
   isidp->bitmap = bm;
   return NO_ERROR;
 }
@@ -8692,6 +8695,8 @@ scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO 
 	    }
 	  bm->marks.page_vpid (bm->worker->heap_tbl.e[bm->worker->order[bm->entry]].page, &bm->vpid);
 	  scan_id->scan_stats.bitmap_heap_pages++;
+	  bm->copy_page = bm->copy != NULL
+	    && scan_bitmap_copies_page (bm->worker->heap_tbl.e[bm->worker->order[bm->entry]].w);
 	  bm->entry_on = true;
 	  bm->next_slot = 0;
 	  continue;
@@ -8736,6 +8741,7 @@ scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO 
 	  if (!bm->over_asked)
 	    {
 	      bm->over_asked = true;
+	      bm->copy_page = bm->copy != NULL;
 	      bm->over_on = bm->marks.take_over (thread_p, bm->worker, &error_code);
 	      if (error_code != NO_ERROR)
 		{
@@ -8774,7 +8780,7 @@ scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO 
       RECDES copy_recdes;
       RECDES *home = NULL;
 
-      if (bm->copy != NULL)
+      if (bm->copy_page)
 	{
 	  if (!VPID_EQ (&bm->copy_vpid, &bm->vpid))
 	    {
