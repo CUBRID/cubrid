@@ -300,7 +300,19 @@ struct HB_PROC_ENTRY
   CSS_CONN_ENTRY *conn;
 
   bool being_shutdown;		/* whether the proc is being shut down */
+  bool being_started;		/* whether the proc is currently being spawned */
   bool server_hang;
+};
+
+/* in-flight HA utility start entries */
+typedef struct hb_starting_util_entry HB_STARTING_UTIL_ENTRY;
+struct hb_starting_util_entry
+{
+  HB_STARTING_UTIL_ENTRY *next;
+  HB_STARTING_UTIL_ENTRY **prev;
+
+  char args[HB_MAX_SZ_PROC_ARGS];
+  bool deregistered;
 };
 
 /* heartbeat resources */
@@ -313,6 +325,8 @@ struct hb_resource
 
   int num_procs;
   HB_PROC_ENTRY *procs;
+  HB_STARTING_UTIL_ENTRY *starting_utils;
+  unsigned int generation;
 
   bool shutdown;
 };

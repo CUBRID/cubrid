@@ -186,6 +186,7 @@ static int hb_resource_job_queue (unsigned int job_type, HB_JOB_ARG * arg, unsig
 static int hb_resource_job_set_expire_and_reorder (unsigned int job_type, unsigned int msec);
 
 static void hb_resource_job_shutdown (void);
+static bool hb_is_resource_job_shutdown (void);
 
 /* resource process */
 static HB_PROC_ENTRY *hb_alloc_new_proc (void);
@@ -195,8 +196,10 @@ static void hb_remove_all_procs (HB_PROC_ENTRY * first);
 static HB_PROC_ENTRY *hb_return_proc_by_args (char *args);
 static HB_PROC_ENTRY *hb_return_proc_by_pid (int pid);
 static HB_PROC_ENTRY *hb_return_proc_by_fd (int sfd);
+static HB_STARTING_UTIL_ENTRY *hb_find_starting_util_by_args (const char *args);
 static int hb_proc_make_arg (char **arg, char *args);
 static int hb_spawn_process (const char *path, char *const *argv);
+static void hb_terminate_unexpected_spawn (pid_t pid, const char *reason, const char *args);
 static HB_JOB_ARG *hb_deregister_process (HB_PROC_ENTRY * proc);
 #if defined (ENABLE_UNUSED_FUNCTION)
 static void hb_deregister_nodes (char *node_to_dereg);
@@ -3187,7 +3190,9 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
   HB_PROC_ENTRY *proc;
   HB_RESOURCE_JOB_ARG *proc_arg = (arg) ? &(arg->resource_job_arg) : NULL;
   char *argv[HB_MAX_NUM_PROC_ARGV] = { NULL, };
+  char exec_path[HB_MAX_SZ_PROC_EXEC_PATH];
   char args[HB_MAX_SZ_PROC_ARGS];
+  unsigned int saved_generation;
 
   if (arg == NULL || proc_arg == NULL)
     {
@@ -3196,11 +3201,30 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
     }
 
   rv = pthread_mutex_lock (&hb_Resource->lock);
-  proc = hb_return_proc_by_args (proc_arg->args);
-  if (proc == NULL || proc->state == HB_PSTATE_DEREGISTERED)
+  if (hb_Resource->shutdown || hb_is_resource_job_shutdown ())
     {
       pthread_mutex_unlock (&hb_Resource->lock);
       free_and_init (arg);
+      return;
+    }
+
+  proc = hb_return_proc_by_args (proc_arg->args);
+  if (proc == NULL || proc->state == HB_PSTATE_DEREGISTERED || proc->state >= HB_PSTATE_NOT_REGISTERED)
+    {
+      pthread_mutex_unlock (&hb_Resource->lock);
+      free_and_init (arg);
+      return;
+    }
+
+  if (proc->being_started)
+    {
+      pthread_mutex_unlock (&hb_Resource->lock);
+      error = hb_resource_job_queue (HB_RJOB_PROC_START, arg, HB_JOB_TIMER_WAIT_A_SECOND);
+      if (error != NO_ERROR)
+	{
+	  assert (false);
+	  free_and_init (arg);
+	}
       return;
     }
 
@@ -3242,6 +3266,8 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
   snprintf (error_string, LINE_MAX, "(args:%s)", proc->args);
   MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2, "Restart the process", error_string);
 
+  memcpy (exec_path, proc->exec_path, sizeof (exec_path));
+  exec_path[sizeof (exec_path) - 1] = '\0';
   memcpy (args, proc->args, sizeof (args));
   args[sizeof (args) - 1] = '\0';
   error = hb_proc_make_arg (argv, args);
@@ -3249,12 +3275,67 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
   MASTER_ER_LOG_DEBUG (ARG_FILE_LINE,
 		       "execute:{%s} arg[0]:{%s} arg[1]:{%s} arg[2]:{%s} "
 		       "arg[3]:{%s} arg{4}:{%s} arg[5]:{%s} arg[6]:{%s} " "arg[7]:{%s} arg[8]:{%s} arg[9]:{%s}.\n",
-		       proc->exec_path, (argv[0]) ? argv[0] : "", (argv[1]) ? argv[1] : "",
+		       exec_path, (argv[0]) ? argv[0] : "", (argv[1]) ? argv[1] : "",
 		       (argv[2]) ? argv[2] : "", (argv[3]) ? argv[3] : "", (argv[4]) ? argv[4] : "",
 		       (argv[5]) ? argv[5] : "", (argv[6]) ? argv[6] : "", (argv[7]) ? argv[7] : "",
 		       (argv[8]) ? argv[8] : "", (argv[9]) ? argv[9] : "");
 #endif
-  pid = error == NO_ERROR ? hb_spawn_process (proc->exec_path, argv) : -1;
+  saved_generation = hb_Resource->generation;
+  proc->being_started = true;
+  pthread_mutex_unlock (&hb_Resource->lock);
+
+  pid = error == NO_ERROR ? hb_spawn_process (exec_path, argv) : -1;
+
+  rv = pthread_mutex_lock (&hb_Resource->lock);
+  proc = hb_return_proc_by_args (proc_arg->args);
+  if (hb_Resource->shutdown || hb_Resource->generation != saved_generation || hb_is_resource_job_shutdown ()
+      || proc == NULL || proc->state == HB_PSTATE_DEREGISTERED || !proc->being_started)
+    {
+      bool should_terminate =
+	(pid > 0
+	 && (proc == NULL || hb_Resource->generation != saved_generation || proc->pid != pid || proc->conn == NULL));
+      if (proc != NULL && hb_Resource->generation == saved_generation)
+	{
+	  proc->being_started = false;
+	}
+      pthread_mutex_unlock (&hb_Resource->lock);
+      if (should_terminate)
+	{
+	  hb_terminate_unexpected_spawn (pid, "deregistered or shutdown during start", proc_arg->args);
+	}
+      free_and_init (arg);
+      return;
+    }
+
+  proc->being_started = false;
+
+  if (proc->state >= HB_PSTATE_NOT_REGISTERED)
+    {
+      if (pid > 0 && proc->pid == pid)
+	{
+	  gettimeofday (&proc->stime, NULL);
+	  pthread_mutex_unlock (&hb_Resource->lock);
+
+	  error =
+	    hb_resource_job_queue (HB_RJOB_CONFIRM_START, arg,
+				   prm_get_integer_value (PRM_ID_HA_PROCESS_START_CONFIRM_INTERVAL_IN_MSECS));
+	  if (error != NO_ERROR)
+	    {
+	      assert (false);
+	      free_and_init (arg);
+	    }
+	  return;
+	}
+
+      pthread_mutex_unlock (&hb_Resource->lock);
+      if (pid > 0)
+	{
+	  hb_terminate_unexpected_spawn (pid, "process already registered during start", proc_arg->args);
+	}
+      free_and_init (arg);
+      return;
+    }
+
   if (pid < 0)
     {
       if (++(proc_arg->retries) > proc_arg->max_retries)
@@ -3977,6 +4058,23 @@ hb_resource_job_shutdown (void)
   return hb_job_shutdown (resource_Jobs, false);
 }
 
+static bool
+hb_is_resource_job_shutdown (void)
+{
+  bool shutdown = false;
+
+  if (resource_Jobs == NULL)
+    {
+      return true;
+    }
+
+  pthread_mutex_lock (&resource_Jobs->lock);
+  shutdown = resource_Jobs->shutdown;
+  pthread_mutex_unlock (&resource_Jobs->lock);
+
+  return shutdown;
+}
+
 /*
  * resource process
  */
@@ -4000,6 +4098,7 @@ hb_alloc_new_proc (void)
       p->next = NULL;
       p->prev = NULL;
       p->being_shutdown = false;
+      p->being_started = false;
       p->server_hang = false;
       p->is_curr_eof_received = false;
       LSA_SET_NULL (&p->prev_eof);
@@ -4116,6 +4215,28 @@ hb_return_proc_by_fd (int sfd)
 }
 
 /*
+ * hb_find_starting_util_by_args() -
+ *   return: pointer to in-flight util start entry or NULL
+ *
+ *   args(in):
+ */
+static HB_STARTING_UTIL_ENTRY *
+hb_find_starting_util_by_args (const char *args)
+{
+  HB_STARTING_UTIL_ENTRY *entry;
+
+  for (entry = hb_Resource->starting_utils; entry; entry = entry->next)
+    {
+      if (strcmp (entry->args, args) == 0)
+	{
+	  return entry;
+	}
+    }
+
+  return NULL;
+}
+
+/*
  * hb_proc_make_arg() -
  *   return: NO_ERROR, or ER_FAILED for empty/oversized arguments
  *
@@ -4170,6 +4291,21 @@ hb_spawn_process (const char *path, char *const *argv)
   return process.pid;
 }
 /* *INDENT-ON* */
+
+static void
+hb_terminate_unexpected_spawn (pid_t pid, const char *reason, const char *args)
+{
+  if (pid <= 0)
+    {
+      return;
+    }
+
+  MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "terminate spawned process (%s). (pid:%d, args:{%s}).\n", reason, pid, args);
+  if (kill (pid, SIGTERM) < 0 && errno != ESRCH)
+    {
+      MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "failed to terminate spawned process. (pid:%d, errno:%d).\n", pid, errno);
+    }
+}
 
 
 /*
@@ -4339,6 +4475,8 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
   HBP_PROC_REGISTER *hbp_proc_register = NULL;
   HB_PROC_ENTRY *proc;
   unsigned char proc_state = HB_PSTATE_UNKNOWN;
+  bool early_restart_register = false;
+  int reg_pid;
   char buffer[HB_BUFFER_SZ];
   char error_string[LINE_MAX] = "";
 
@@ -4356,6 +4494,7 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
     }
 
   hbp_proc_register = (HBP_PROC_REGISTER *) buffer;
+  reg_pid = (int) ntohl (hbp_proc_register->pid);
 
   rv = pthread_mutex_lock (&hb_Resource->lock);
   if (hb_Resource->shutdown)
@@ -4368,6 +4507,18 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
   proc = hb_return_proc_by_args (hbp_proc_register->args);
   if (proc == NULL)
     {
+      HB_STARTING_UTIL_ENTRY *starting_util = hb_find_starting_util_by_args (hbp_proc_register->args);
+      if (starting_util != NULL && starting_util->deregistered)
+	{
+	  pthread_mutex_unlock (&hb_Resource->lock);
+	  snprintf (error_string, LINE_MAX, "%s (deregistered while starting, pid:%d, args:%s)",
+		    HB_RESULT_FAILURE_STR, reg_pid, hbp_proc_register->args);
+	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
+			 "Registered as local process entries", error_string);
+	  css_remove_entry_by_conn (conn, &css_Master_socket_anchor);
+	  return;
+	}
+
       proc = hb_alloc_new_proc ();
       if (proc == NULL)
 	{
@@ -4383,15 +4534,22 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
     }
   else
     {
-      proc_state = (proc->state == HB_PSTATE_STARTED) ? HB_PSTATE_NOT_REGISTERED
+      early_restart_register = (proc->being_started
+				&& (proc->state == HB_PSTATE_DEAD || proc->state == HB_PSTATE_STARTED));
+      proc_state = (proc->state == HB_PSTATE_STARTED || early_restart_register) ? HB_PSTATE_NOT_REGISTERED
 	/* restarted by heartbeat */ :
 	HB_PSTATE_UNKNOWN /* already registered */ ;
     }
 
   if ((proc_state == HB_PSTATE_REGISTERED)
-      || (proc_state == HB_PSTATE_NOT_REGISTERED && proc->pid == (int) ntohl (hbp_proc_register->pid)
-	  && !(kill (proc->pid, 0) && errno == ESRCH)))
+      || (proc_state == HB_PSTATE_NOT_REGISTERED
+	  && ((early_restart_register && reg_pid > 0) || proc->pid == reg_pid)
+	  && !(kill (reg_pid, 0) && errno == ESRCH)))
     {
+      if (early_restart_register)
+	{
+	  proc->pid = reg_pid;
+	}
       proc->state = proc_state;
       proc->sfd = conn->fd;
       proc->conn = conn;
@@ -5188,6 +5346,8 @@ hb_resource_initialize (void)
 	}
 
       pthread_mutex_init (&hb_Resource->lock, NULL);
+      hb_Resource->starting_utils = NULL;
+      hb_Resource->generation = 0;
     }
 
   rv = pthread_mutex_lock (&hb_Resource->lock);
@@ -5195,6 +5355,7 @@ hb_resource_initialize (void)
   hb_Resource->state = HB_NSTATE_SLAVE;
   hb_Resource->num_procs = 0;
   hb_Resource->procs = NULL;
+  hb_Resource->generation++;
   pthread_mutex_unlock (&hb_Resource->lock);
 
   return NO_ERROR;
@@ -5514,10 +5675,16 @@ static void
 hb_resource_cleanup (void)
 {
   HB_PROC_ENTRY *proc;
+  HB_STARTING_UTIL_ENTRY *starting_util;
 
   pthread_mutex_lock (&hb_Resource->lock);
 
   hb_resource_shutdown_all_ha_procs ();
+
+  for (starting_util = hb_Resource->starting_utils; starting_util; starting_util = starting_util->next)
+    {
+      starting_util->deregistered = true;
+    }
 
   for (proc = hb_Resource->procs; proc; proc = proc->next)
     {
@@ -5531,6 +5698,7 @@ hb_resource_cleanup (void)
   hb_Resource->procs = NULL;
   hb_Resource->num_procs = 0;
   hb_Resource->state = HB_NSTATE_UNKNOWN;
+  hb_Resource->generation++;
   hb_Resource->shutdown = true;
   pthread_mutex_unlock (&hb_Resource->lock);
 
@@ -6543,23 +6711,39 @@ hb_deregister_by_args (char *args)
 {
   int error = NO_ERROR;
   HB_PROC_ENTRY *proc;
+  HB_STARTING_UTIL_ENTRY *starting_util;
   HB_JOB_ARG *job_arg;
   char error_string[LINE_MAX] = "";
 
-  if (hb_Resource == NULL)
+  if (hb_Resource == NULL || args == NULL)
     {
       return;
     }
 
   (void) pthread_mutex_lock (&hb_Resource->lock);
+  starting_util = hb_find_starting_util_by_args (args);
+  if (starting_util != NULL)
+    {
+      starting_util->deregistered = true;
+    }
+
   proc = hb_return_proc_by_args (args);
   if (proc == NULL)
     {
       (void) pthread_mutex_unlock (&hb_Resource->lock);
-      snprintf (error_string, LINE_MAX, "%s. (cannot find process to deregister, args:%s)", HB_RESULT_FAILURE_STR,
-		args);
-      MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_COMMAND_EXECUTION, 2, HB_CMD_DEREGISTER_STR,
-		     error_string);
+      if (starting_util != NULL)
+	{
+	  snprintf (error_string, LINE_MAX, "%s. (args:%s)", HB_RESULT_SUCCESS_STR, args);
+	  MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_COMMAND_EXECUTION, 2, HB_CMD_DEREGISTER_STR,
+			 error_string);
+	}
+      else
+	{
+	  snprintf (error_string, LINE_MAX, "%s. (cannot find process to deregister, args:%s)",
+		    HB_RESULT_FAILURE_STR, args);
+	  MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_COMMAND_EXECUTION, 2, HB_CMD_DEREGISTER_STR,
+			 error_string);
+	}
       return;
     }
 
@@ -6796,20 +6980,32 @@ hb_start_util_process (char *args)
 {
   char error_string[LINE_MAX] = "";
   HB_PROC_ENTRY *proc;
+  HB_STARTING_UTIL_ENTRY starting_entry;
+  unsigned int saved_generation;
   int pid;
 
   char executable_path[PATH_MAX];
   char args_copy[HB_MAX_SZ_PROC_ARGS];
   char *argvp[HB_MAX_NUM_PROC_ARGV];
 
-  if (hb_Resource == NULL || args == NULL)
+  if (hb_Resource == NULL || args == NULL || strlen (args) >= sizeof (args_copy))
     {
       return ER_FAILED;
     }
 
+  memset ((void *) &starting_entry, 0, sizeof (starting_entry));
+  strcpy (starting_entry.args, args);
+  starting_entry.deregistered = false;
+
   (void) pthread_mutex_lock (&hb_Resource->lock);
+  if (hb_Resource->shutdown || hb_is_resource_job_shutdown ())
+    {
+      (void) pthread_mutex_unlock (&hb_Resource->lock);
+      return ER_FAILED;
+    }
+
   proc = hb_return_proc_by_args (args);
-  if (proc != NULL)
+  if (proc != NULL || hb_find_starting_util_by_args (args) != NULL)
     {
       (void) pthread_mutex_unlock (&hb_Resource->lock);
 
@@ -6819,12 +7015,7 @@ hb_start_util_process (char *args)
       return NO_ERROR;
     }
 
-  /* Prepare paths and arguments before the multithreaded fork boundary. */
-  if (strlen (args) >= sizeof (args_copy))
-    {
-      (void) pthread_mutex_unlock (&hb_Resource->lock);
-      return ER_FAILED;
-    }
+  /* Prepare paths and arguments before releasing hb_Resource->lock across fork/console setup. */
   strcpy (args_copy, args);
   if (hb_proc_make_arg (argvp, args_copy) != NO_ERROR)
     {
@@ -6832,13 +7023,47 @@ hb_start_util_process (char *args)
       return ER_FAILED;
     }
   envvar_bindir_file (executable_path, sizeof (executable_path), argvp[0]);
-  pid = hb_spawn_process (executable_path, argvp);
+
+  saved_generation = hb_Resource->generation;
+  hb_list_add ((HB_LIST **) & hb_Resource->starting_utils, (HB_LIST *) & starting_entry);
   (void) pthread_mutex_unlock (&hb_Resource->lock);
+
+  pid = hb_spawn_process (executable_path, argvp);
+
+  (void) pthread_mutex_lock (&hb_Resource->lock);
+  hb_list_remove ((HB_LIST *) & starting_entry);
   if (pid < 0)
     {
+      (void) pthread_mutex_unlock (&hb_Resource->lock);
       MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_CANNOT_FORK, 0);
       return ER_FAILED;
     }
+
+  proc = hb_return_proc_by_args (args);
+  if (hb_Resource->shutdown || hb_Resource->generation != saved_generation || hb_is_resource_job_shutdown ()
+      || starting_entry.deregistered || (proc != NULL && proc->state == HB_PSTATE_DEREGISTERED))
+    {
+      bool should_terminate =
+	(proc == NULL || hb_Resource->generation != saved_generation || proc->pid != pid || proc->conn == NULL);
+      (void) pthread_mutex_unlock (&hb_Resource->lock);
+      if (should_terminate)
+	{
+	  hb_terminate_unexpected_spawn (pid, "deregistered or shutdown during util start", args);
+	}
+      return ER_FAILED;
+    }
+
+  if (proc != NULL && proc->pid != pid)
+    {
+      (void) pthread_mutex_unlock (&hb_Resource->lock);
+      hb_terminate_unexpected_spawn (pid, "duplicate util process registered during start", args);
+      snprintf (error_string, LINE_MAX, "%s. (process already running, args:%s)", HB_RESULT_FAILURE_STR, args);
+      MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_COMMAND_EXECUTION, 2, HB_CMD_UTIL_START_STR,
+		     error_string);
+      return NO_ERROR;
+    }
+
+  (void) pthread_mutex_unlock (&hb_Resource->lock);
 
   return NO_ERROR;
 }
