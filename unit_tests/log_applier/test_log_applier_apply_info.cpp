@@ -476,3 +476,72 @@ CATCH_TEST_CASE ("a cut file written late, after the skip ended, keeps the cut",
   unlink (path.c_str ());
   rmdir (dir);
 }
+
+namespace
+{
+  /* a source lost while its log was being copied, with a cut kept at 100|8 in the promotion in progress */
+  void
+  set_lost_source_with_cut (const std::string &path)
+  {
+    reset (0);
+    log_header.db_creation = 1000;
+    log_header.ha_server_state = HA_SERVER_STATE_DEAD;
+    log_header.ha_file_status = LOG_HA_FILESTAT_ARCHIVED;
+    strcpy (la_Info.cut_path, path.c_str ());
+    la_Info.cut_lsa = LOG_LSA (100, 8);
+    la_Info.cut_epoch.start = 1;
+    la_Info.cut_epoch.seq = 1;
+    la_Info.verdict.flags = HB_VERDICT_VALID_PROMOTION;
+    la_Info.verdict.epoch = la_Info.cut_epoch;
+  }
+}
+
+CATCH_TEST_CASE ("a new cut that is not kept leaves the retry of the old one", "[log_applier_apply_info]")
+{
+  set_lost_source_with_cut ("/nonexistent/cut");
+  strcpy (la_Info.log_path, "/nonexistent");
+  const LOG_LSA new_cut_lsa (200, 16);
+
+  la_Info.is_cut_file_dirty = true;
+  CATCH_CHECK (la_write_cut_lsa (&new_cut_lsa) != NO_ERROR);
+  CATCH_CHECK (la_Info.cut_lsa == LOG_LSA (100, 8));
+  CATCH_CHECK (la_Info.is_cut_file_dirty);
+
+  la_Info.is_cut_file_dirty = false;
+  CATCH_CHECK (la_write_cut_lsa (&new_cut_lsa) != NO_ERROR);
+  CATCH_CHECK (!la_Info.is_cut_file_dirty);
+}
+
+CATCH_TEST_CASE ("a done at a cut is kept until the local server is seen active", "[log_applier_apply_info]")
+{
+  set_lost_source_with_cut ("/nonexistent/cut");
+  la_Info.apply_state = HA_LOG_APPLIER_STATE_DONE;
+  la_Info.done_source_state = HA_SERVER_STATE_DEAD;
+  la_Info.is_done_at_cut = true;
+  la_Info.is_end_of_record = false;
+
+  /* only the connection to the source comes back, before the promotion ends */
+  la_Info.act_log.log_hdr->ha_server_state = HA_SERVER_STATE_ACTIVE;
+  CATCH_CHECK (!la_needs_recovering (la_Info.act_log.log_hdr));
+  CATCH_CHECK (la_change_state () == NO_ERROR);
+  CATCH_CHECK (la_Info.apply_state == HA_LOG_APPLIER_STATE_DONE);
+
+  /* once it is seen active, the done is stale */
+  la_Info.cut_active_seen = true;
+  CATCH_CHECK (la_needs_recovering (la_Info.act_log.log_hdr));
+}
+
+CATCH_TEST_CASE ("the received log is the end only in a promotion from a lost source", "[log_applier_apply_info]")
+{
+  set_lost_source_with_cut ("/nonexistent/cut");
+
+  la_Info.is_failing_over = false;
+  CATCH_CHECK (!la_is_received_log_end (la_Info.act_log.log_hdr));
+  la_Info.is_failing_over = true;
+  CATCH_CHECK (la_is_received_log_end (la_Info.act_log.log_hdr));
+  la_Info.act_log.log_hdr->ha_file_status = LOG_HA_FILESTAT_SYNCHRONIZED;
+  CATCH_CHECK (!la_is_received_log_end (la_Info.act_log.log_hdr));
+  la_Info.act_log.log_hdr->ha_file_status = LOG_HA_FILESTAT_ARCHIVED;
+  la_Info.act_log.log_hdr->ha_server_state = HA_SERVER_STATE_ACTIVE;
+  CATCH_CHECK (!la_is_received_log_end (la_Info.act_log.log_hdr));
+}
