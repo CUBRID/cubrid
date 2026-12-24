@@ -766,9 +766,11 @@ logwr_set_hdr_and_flush_info (void)
 	  logwr_Gl.last_recv_pageid = logwr_Gl.hdr.eof_lsa.load ().pageid - 1;
 	}
     }
-  if (logwr_Gl.hdr.ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED)
+  if (num_toflush > 0 && logwr_Gl.hdr.ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED)
     {
-      /* In case of delayed write, save the append lsa of the log to be written locally */
+      /* In case of delayed write, save the append lsa of the log to be written locally. With only the header page,
+       * the local header keeps the last page it received: the page is requested again, but it is there. applylogdb
+       * takes the append page as the end of the log if the server dies before it sends the page again */
       logwr_Gl.hdr.append_lsa.store (LOG_LSA (logwr_Gl.last_recv_pageid, NULL_OFFSET));
     }
   return NO_ERROR;

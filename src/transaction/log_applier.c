@@ -948,6 +948,7 @@ static bool la_is_done_state (int ha_server_state);
 static bool la_record_end_is_stale (const LOG_HEADER * iter_log_hdr);
 static bool la_is_received_log_end (const LOG_HEADER * iter_log_hdr);
 static bool la_is_cut_active_pending (void);
+static int la_report_cut_done_again (void);
 static bool la_needs_recovering (const LOG_HEADER * log_hdr);
 static int la_notify_recovering (const LOG_HEADER * log_hdr);
 static int la_change_state (void);
@@ -12581,28 +12582,20 @@ la_read_cut_lsa (void)
 
   la_Info.cut_lsa.pageid = pageid;
   la_Info.cut_lsa.offset = offset;
-  if (count == 10)
+  la_Info.cut_epoch.start = epoch_start;
+  la_Info.cut_epoch.seq = epoch_seq;
+  la_Info.cut_active_seen = active_seen != 0;
+  la_Info.cut_done_sent = done_sent != 0;
+  la_Info.is_tail_halted = halted != 0;
+  la_Info.cut_end_lsa.pageid = end_pageid;
+  la_Info.cut_end_lsa.offset = end_offset;
+  if (la_Info.is_tail_halted)
     {
-      la_Info.cut_epoch.start = epoch_start;
-      la_Info.cut_epoch.seq = epoch_seq;
-      la_Info.cut_active_seen = active_seen != 0;
-      la_Info.cut_done_sent = done_sent != 0;
-      la_Info.is_tail_halted = halted != 0;
-      la_Info.cut_end_lsa.pageid = end_pageid;
-      la_Info.cut_end_lsa.offset = end_offset;
-      if (la_Info.is_tail_halted)
-	{
-	  snprintf_dots_truncate (buffer, sizeof (buffer) - 1,
-				  "the applier of %s@%s stopped at the log past the cut %lld|%d before it restarted, and "
-				  "stops there again: see the error logged then. rebuild the node, or remove %s",
-				  la_slave_db_name, la_peer_host, LSA_AS_ARGS (&la_Info.cut_lsa), la_Info.cut_path);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
-	}
-    }
-  else
-    {
-      /* reported done, as only then the old format was written */
-      la_Info.cut_done_sent = true;
+      snprintf_dots_truncate (buffer, sizeof (buffer) - 1,
+			      "the applier of %s@%s stopped at the log past the cut %lld|%d before it restarted, and "
+			      "stops there again: see the error logged then. rebuild the node, or remove %s",
+			      la_slave_db_name, la_peer_host, LSA_AS_ARGS (&la_Info.cut_lsa), la_Info.cut_path);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
     }
 }
 
@@ -12675,8 +12668,8 @@ la_remove_ended_cut_file (void)
  * Note: the catalog keeps a required LSA before the cut until it is updated: if the applier restarts before that,
  *       it reads the skipped records again. So the file keeps where the skip ended before the catalog moves, and a
  *       restarted applier skips the same records, and no more (la_skip_tail_record ()). The file goes only when the
- *       catalog keeps a required LSA at or past where the skip ended (la_remove_ended_cut_file). It is updated here, as no
- *       transaction may commit for long after the skip (the source may be standby and write no replication log).
+ *       catalog keeps a required LSA at or past where the skip ended (la_remove_ended_cut_file ()). It is updated
+ *       here, as no transaction may commit for long after the skip (the source may be standby and write no replication log).
  */
 static void
 la_end_tail_skip (const char *reason)
@@ -12798,8 +12791,8 @@ la_start_tail_skip (void)
  *         local server is seen active (it becomes active without telling cub_master, and la_check_lost_source ()
  *         asks it once a second): a skip is not undone if the promotion ends before. done is taken as reported
  *         even if reporting it failed, as it may still have reached the server.
- *       - otherwise (the promotion ended, or the cut has no epoch): stop. The local server may have been active
- *         for a moment between two checks of it, and then its writes and the source's tail both exist.
+ *       - otherwise (the promotion ended): stop. The local server may have been active for a moment
+ *         between two checks of it, and then its writes and the source's tail both exist.
  *       A stop is kept in the cut file: a restarted applier stops again.
  *       The records are skipped up to where the source stops being the active it was: the record of its crash
  *       recovery when it restarts, or the record of its state when it becomes standby or maintenance. An active
@@ -12975,6 +12968,63 @@ la_skip_tail_record (const LOG_RECORD_HEADER * lrec, LOG_PAGE * pg_ptr)
 }
 
 /*
+ * la_report_cut_done_again() - report done at the kept cut to a local server that does not hold it
+ *   return: NO_ERROR or error code
+ *
+ * Note: the applier or the local server may have stopped after the cut was kept and before the local server became
+ *       active. If the source came back meanwhile, the records past the cut wait for the local server to be active
+ *       (la_skip_tail_record ()), and the applier does not reach a record end to report done at. The local server
+ *       would wait for that done.
+ */
+static int
+la_report_cut_done_again (void)
+{
+  int error;
+  char buffer[LINE_MAX];
+
+  if (la_Info.apply_state == HA_LOG_APPLIER_STATE_DONE || !la_is_cut_active_pending ()
+      || la_Info.local_server_state != HA_SERVER_STATE_TO_BE_ACTIVE)
+    {
+      return NO_ERROR;
+    }
+
+  /* what was committed before the cut is applied first */
+  la_task_queue_request_commit ();
+  error = la_coordinator_collect_and_retire ();
+  if (error != NO_ERROR || !la_coordinator_drain_complete ())
+    {
+      return error;
+    }
+  error = la_log_commit (true);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  error = boot_notify_ha_log_applier_state (HA_LOG_APPLIER_STATE_DONE);
+  if (error != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_LA_FAILED_TO_CHANGE_STATE, 2,
+	      css_ha_applier_state_string ((HA_LOG_APPLIER_STATE) la_Info.apply_state),
+	      css_ha_applier_state_string (HA_LOG_APPLIER_STATE_DONE));
+      return error;
+    }
+
+  snprintf_dots_truncate (buffer, sizeof (buffer) - 1,
+			  "reported done again at the cut %lld|%d of the source (%s@%s): the local server is "
+			  "to-be-active without it", LSA_AS_ARGS (&la_Info.cut_lsa), la_slave_db_name, la_peer_host);
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+
+  la_Info.apply_state = HA_LOG_APPLIER_STATE_DONE;
+  la_Info.done_source_state = HA_SERVER_STATE_DEAD;
+  la_Info.is_done_at_cut = true;
+  la_Info.done_append_pageid = la_Info.act_log.log_hdr->append_lsa.load ().pageid;
+  la_Info.done_eof_lsa = la_Info.act_log.log_hdr->eof_lsa.load ();
+
+  return NO_ERROR;
+}
+
+/*
  * la_needs_recovering() - check whether the done the slave server holds for this applier is stale
  *   return: true if the source is active or to-be-standby, or log was copied after a done on a dead source
  *   log_hdr(in): a copy of the copied log header, taken under the cache mutex
@@ -13117,7 +13167,9 @@ la_change_state (void)
 	  /* the master left the done state: a hold on DONE, if any, is over */
 	  la_Info.done_deferred_since = 0;
 
-	  if (la_Info.apply_state != HA_LOG_APPLIER_STATE_WORKING)
+	  /* a done at a cut stays, as below */
+	  if (la_Info.apply_state != HA_LOG_APPLIER_STATE_WORKING
+	      && !(la_Info.is_done_at_cut && la_is_cut_active_pending ()))
 	    {
 	      /* notify to slave db */
 	      new_state = HA_LOG_APPLIER_STATE_WORKING;
@@ -15903,8 +15955,24 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      tail_action = la_skip_tail_record (lrec, pg_ptr);
 	      if (tail_action == LA_TAIL_RETRY || tail_action == LA_TAIL_HALT)
 		{
+		  /* records follow: the end the cut was made at is not the end any more */
+		  la_Info.is_end_of_record = false;
+		  if (tail_action == LA_TAIL_RETRY)
+		    {
+		      error = la_report_cut_done_again ();
+		    }
 		  la_invalidate_page_buffer (log_buf);
 		  log_buf = NULL;	/* invalidate reclaimed this buffer; skip the paired release */
+		  if (ER_IS_SERVER_DOWN_ERROR (error) || LA_IS_FLUSH_ERROR (error))
+		    {
+		      la_shutdown ();
+		      return error;
+		    }
+		  else if (error != NO_ERROR)
+		    {
+		      la_coordinator_exit ("report_cut_done_again", error);
+		      la_applier_need_shutdown = true;
+		    }
 		  break;
 		}
 	      else if (tail_action == LA_TAIL_SKIP)
