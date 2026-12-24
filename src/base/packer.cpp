@@ -137,6 +137,27 @@ namespace cubpacking
   }
 
   /*
+   * set_error () - stop the unpacker for a failure of its caller, e.g. an allocation, and keep the caller's error
+   *
+   * error_code (in) : the error, already set by the caller
+   */
+  void
+  unpacker::set_error (const int error_code)
+  {
+    assert (error_code != NO_ERROR);
+    if (m_error_code == NO_ERROR)
+      {
+	m_error_code = error_code;
+      }
+  }
+
+  int
+  unpacker::get_error_code (void) const
+  {
+    return m_error_code;
+  }
+
+  /*
    * check_count () - check an element count read from the stream before allocating for it
    *
    * return             : true if 0 <= count and count elements of at least min_elem_size bytes fit in what remains

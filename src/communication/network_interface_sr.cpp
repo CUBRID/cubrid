@@ -13018,8 +13018,9 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 
   if (unpacker.has_error ())
     {
-      /* a malformed request: the error is set, reply with it as with a failed call */
-      error_code = er_errid ();
+      /* a malformed request: reply with the unpacker's error as with a failed call; the error of the thread may have
+       * been cleared since */
+      error_code = unpacker.get_error_code ();
     }
   else
     {

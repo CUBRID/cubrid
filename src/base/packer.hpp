@@ -251,6 +251,8 @@ namespace cubpacking
       bool has_error (void) const;
       bool check_count (const std::int64_t count, const size_t min_elem_size);
       void set_error (void);
+      void set_error (const int error_code);
+      int get_error_code (void) const;
 
     private:
       bool can_read (const size_t amount);

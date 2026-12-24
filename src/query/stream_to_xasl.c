@@ -3476,7 +3476,7 @@ stx_build_pl_sig (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_TYPE * sig)
   unpacker.unpack_all (*sig);
   if (unpacker.has_error ())
     {
-      stx_set_xasl_errcode (thread_p, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE);
+      stx_set_xasl_errcode (thread_p, unpacker.get_error_code ());
       return NULL;
     }
 
@@ -3500,7 +3500,7 @@ stx_build_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_ARRAY_T
   unpacker.unpack_all (*sig_array);
   if (unpacker.has_error ())
     {
-      stx_set_xasl_errcode (thread_p, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE);
+      stx_set_xasl_errcode (thread_p, unpacker.get_error_code ());
       return NULL;
     }
 

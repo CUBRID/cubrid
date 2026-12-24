@@ -126,10 +126,11 @@ namespace cubpl
 	return;
       }
 
-    if (set_arg_size (num_args) != NO_ERROR)
+    int error_code = set_arg_size (num_args);
+    if (error_code != NO_ERROR)
       {
 	/* left without arguments: nothing after them is read */
-	deserializator.set_error ();
+	deserializator.set_error (error_code);
 	return;
       }
 
@@ -338,7 +339,8 @@ namespace cubpl
 	    ext.method.arg_pos = (int *) db_private_alloc (NULL, sizeof (int) * arg.arg_size);
 	    if (ext.method.arg_pos == nullptr)
 	      {
-		deserializator.set_error ();
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (int) * arg.arg_size);
+		deserializator.set_error (ER_OUT_OF_VIRTUAL_MEMORY);
 	      }
 	    else
 	      {
@@ -493,8 +495,9 @@ namespace cubpl
 	  }
 	else
 	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (pl_signature) * num_sigs);
 	    num_sigs = 0;
-	    deserializator.set_error ();
+	    deserializator.set_error (ER_OUT_OF_VIRTUAL_MEMORY);
 	  }
       }
   }
