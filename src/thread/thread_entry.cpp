@@ -94,7 +94,8 @@ namespace cubthread
       }
     const entry::work_info &work = thread_p->work;
     os << "         +--- request = " << (work.request != NULL ? work.request : "none") << ", thread = " << thread_p->index
-       << ", tran_index = " << thread_p->tran_index << ", query_id = " << work.query_id << ", last error = " << er_errid ()
+       << ", tran_index = " << thread_p->tran_index << ", query_id = " << work.query_id << ", last error = "
+       << (er_is_initialized () ? er_errid () : NO_ERROR)
        << ", runtime_memory_limit = " << (work.memory_limit != NULL ? work.memory_limit : "did nothing") << std::endl;
     os << "         +--- sql = " << (work.sql[0] != '\0' ? work.sql : "none") << std::endl;
   }

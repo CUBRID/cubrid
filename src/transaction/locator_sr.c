@@ -10620,9 +10620,10 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	{
 	  if (or_unpack_mem_value ((char *) key_bytes, &key_value) == NULL)
 	    {
-	      error_code = er_errid ();
+	      /* it may fail without an error set */
+	      error_code = (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY) ? ER_OUT_OF_VIRTUAL_MEMORY : ER_HA_GENERIC_ERROR;
 	    }
-	  if (error_code != NO_ERROR && error_code != ER_OUT_OF_VIRTUAL_MEMORY)
+	  if (error_code == ER_HA_GENERIC_ERROR)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
 		      "Invalid replication key value in data log.");

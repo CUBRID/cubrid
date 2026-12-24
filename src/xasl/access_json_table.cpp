@@ -65,11 +65,7 @@ namespace cubxasl
 	case JSON_TABLE_DEFAULT_VALUE:
 	  assert (m_on_error.m_default_value != NULL);
 	  er_clear ();
-	  if (pr_clone_value (m_on_error.m_default_value, &value_out) != NO_ERROR)
-	    {
-	      return er_errid ();
-	    }
-	  return NO_ERROR;
+	  return pr_clone_value (m_on_error.m_default_value, &value_out);
 
 	default:
 	  assert (false);
@@ -94,11 +90,7 @@ namespace cubxasl
 
 	case JSON_TABLE_DEFAULT_VALUE:
 	  assert (m_on_empty.m_default_value != NULL);
-	  if (pr_clone_value (m_on_empty.m_default_value, &value_out) != NO_ERROR)
-	    {
-	      return er_errid ();
-	    }
-	  return NO_ERROR;
+	  return pr_clone_value (m_on_empty.m_default_value, &value_out);
 
 	default:
 	  assert (false);

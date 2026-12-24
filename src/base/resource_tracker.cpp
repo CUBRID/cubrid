@@ -24,6 +24,7 @@
 
 #include "error_manager.h"
 
+#include <iostream>
 #include <cstring>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -168,6 +169,12 @@ namespace cubbase
   void
   restrack_log (const std::string &str)
   {
+    if (!er_is_initialized ())
+      {
+	/* a unit test */
+	std::cerr << str;
+	return;
+      }
     _er_log_debug (ARG_FILE_LINE, "%s", str.c_str ());
   }
 

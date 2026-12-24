@@ -2326,7 +2326,7 @@ qfile_advance_group (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * next_scan_p, 
 		     QFILE_TUPLE_VALUE_TYPE_LIST * types)
 {
   SCAN_CODE status;
-  int error_code, cmp;
+  int error_code = NO_ERROR, cmp;
 
   if (next_scan_p == NULL)
     {
