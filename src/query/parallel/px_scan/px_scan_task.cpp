@@ -458,8 +458,8 @@ namespace parallel_scan
      * (JOB_ENDED), and a worker that read the code after that would take the end for an error and drop the probe
      * rows it spilled */
     const parallel_query::interrupt::interrupt_code end_code = m_interrupt->get_code ();
-    const bool has_err = (end_code != parallel_query::interrupt::interrupt_code::NO_INTERRUPT
-			  && end_code != parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED);
+    [[maybe_unused]] const bool has_err = (end_code != parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+					   && end_code != parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED);
 
     if (m_handlers_initialized)
       {
@@ -702,14 +702,14 @@ namespace parallel_scan
 
   /* Shared OID-drain helper: leaf-path + late-joiner. Returns S_END on completion, S_ERROR with stop=true on terminal failure. */
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
-  int task<result_type, ST>::emit_row (cubthread::entry *thread_p, void *arg)
+  int task<result_type, ST>::emit_row ([[maybe_unused]] cubthread::entry *thread_p, [[maybe_unused]] void *arg)
   {
     /* the projection node's emit: the row, its value list filled, to the worker's result handler as
      * the row loop below hands it (MERGEABLE_LIST) */
-    task<result_type, ST> *self = static_cast<task<result_type, ST> *> (arg);
-
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
+	task<result_type, ST> *self = static_cast<task<result_type, ST> *> (arg);
+
 	/* as the row loop: a failing write () moves its error out and raises the interrupt itself */
 	(void) self->m_result_handler->write (thread_p, self->m_xasl->outptr_list);
       }
@@ -717,7 +717,7 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
-  QFILE_LIST_ID *task<result_type, ST>::gby_list (void *arg)
+  QFILE_LIST_ID *task<result_type, ST>::gby_list ([[maybe_unused]] void *arg)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
@@ -727,7 +727,7 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
-  void task<result_type, ST>::gby_sync (void *arg)
+  void task<result_type, ST>::gby_sync ([[maybe_unused]] void *arg)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
@@ -907,7 +907,7 @@ namespace parallel_scan
   SCAN_CODE task<result_type, ST>::join_rows (cubthread::entry &thread_ref, bool &stop)
   {
     SCAN_CODE xs_scan;
-    result_handler<result_type> *result_handler_p = m_result_handler;
+    [[maybe_unused]] result_handler<result_type> *result_handler_p = m_result_handler;
 
     while ((xs_scan = qexec_execute_scan_ptr (&thread_ref, m_xasl->scan_ptr, m_xasl_state, m_scan_func_ptr)) == S_SUCCESS)
       {
@@ -946,7 +946,7 @@ namespace parallel_scan
   SCAN_CODE task<result_type, ST>::row_body (cubthread::entry &thread_ref, bool &stop)
   {
     DB_LOGICAL ev_res;
-    result_handler<result_type> *result_handler_p = m_result_handler;
+    [[maybe_unused]] result_handler<result_type> *result_handler_p = m_result_handler;
 
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
       {
@@ -1097,9 +1097,9 @@ namespace parallel_scan
     bool is_interrupt;
     bool dummy = false;
     int set_page_err;
-    PAGE_PTR list_page = nullptr;
-    QMGR_TEMP_FILE *list_tfile = nullptr;
-    PAGE_PTR index_page = nullptr;
+    [[maybe_unused]] PAGE_PTR list_page = nullptr;
+    [[maybe_unused]] QMGR_TEMP_FILE *list_tfile = nullptr;
+    [[maybe_unused]] PAGE_PTR index_page = nullptr;
 
     INT16 index_slot_hint = NULL_SLOTID;
     int index_range_idx = -1;
