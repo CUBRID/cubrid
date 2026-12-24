@@ -683,6 +683,21 @@ xtran_server_2pc_recovery_prepared (THREAD_ENTRY * thread_p, int gtrids[], int s
 int
 xtran_server_2pc_attach_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 {
+  bool is_current;
+
+  if (log_2pc_check_attach (thread_p, gtrid, &is_current) != NO_ERROR)
+    {
+      return NULL_TRAN_INDEX;
+    }
+
+  if (!is_current)
+    {
+      /* End the current transaction as ROLLBACK does: its DBLink connections too, and its DBLink participants get the
+       * decision. The attach would abort it in the transaction table (log_2pc_attach_client ()), where a participant
+       * that does not answer stops every transaction from starting, and would leave its DBLink connections open. */
+      (void) xtran_server_abort (thread_p);
+    }
+
   return log_2pc_attach_global_tran (thread_p, gtrid);
 }
 
