@@ -4501,7 +4501,8 @@ pgbuf_get_victim_candidates_from_lru (THREAD_ENTRY * thread_p, int check_count, 
 /*
  * pgbuf_flush_victim_candidates () - collect & flush victim candidates
  *
- * return                : error code
+ * return                : NO_ERROR, or the first error of the round (the candidates after a failed one are
+ *                         still flushed)
  * thread_p (in)         : thread entry
  * flush_ratio (in)      : desired flush ratio
  * perf_tracker (in/out) : time tracker for performance statistics
@@ -4518,6 +4519,8 @@ pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio, PERF_
   int cfg_check_cnt;
   int total_flushed_count;
   int error = NO_ERROR;
+  int first_error = NO_ERROR;
+  int num_failed_candidates = 0;
   float lru_miss_rate;
   float lru_dynamic_flush_adj = 1.0f;
   int lru_victim_req_cnt, fix_req_cnt;
@@ -4731,18 +4734,28 @@ repeat:
 	    {
 	      PGBUF_BCB_UNLOCK (bufptr);
 	    }
-	  flushed_pages = 1;
+	  flushed_pages = (error == NO_ERROR) ? 1 : 0;
 	}
+      /* neighbor flush reports the pages it wrote even when one of them failed */
+      total_flushed_count += flushed_pages;
       if (error != NO_ERROR)
 	{
-	  /* if this shows up in statistics or log, consider it a red flag */
+	  /* if this shows up in statistics or log, consider it a red flag.
+	   * do not abandon the remaining candidates: a page whose write to the volume failed is marked dirty again and
+	   * becomes a candidate again, so a page that keeps failing would stop every round at the same place and free
+	   * no victim. */
+	  if (first_error == NO_ERROR)
+	    {
+	      first_error = error;
+	    }
+	  num_failed_candidates++;
 	  if (logging)
 	    {
-	      _er_log_debug (ARG_FILE_LINE, "pgbuf_flush_victim_candidates: error during flush");
+	      _er_log_debug (ARG_FILE_LINE,
+			     "pgbuf_flush_victim_candidates: error %d during flush of candidate %d|%d or its neighbors",
+			     error, VPID_AS_ARGS (&victim_cand_list[i].vpid));
 	    }
-	  goto end;
 	}
-      total_flushed_count += flushed_pages;
     }
 
   num_skipped_flush = num_skipped_need_wal + num_skipped_fixed_or_hot + num_skipped_already_flushed;
@@ -4799,15 +4812,17 @@ end:
 		     "\tcheck_count_lru = %d\n"
 		     "\tnum_skipped_need_wal = %llu\n"
 		     "\tnum_skipped_fixed_or_hot = %llu\n"
-		     "\tnum_skipped_already_flushed = %llu\n",
+		     "\tnum_skipped_already_flushed = %llu\n"
+		     "\tnum_failed_candidates = %d\n",
 		     total_flushed_count, victim_count, check_count_lru, (unsigned long long) num_skipped_need_wal,
-		     (unsigned long long) num_skipped_fixed_or_hot, (unsigned long long) num_skipped_already_flushed);
+		     (unsigned long long) num_skipped_fixed_or_hot, (unsigned long long) num_skipped_already_flushed,
+		     num_failed_candidates);
     }
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_FLUSH_VICTIM_FINISHED, 1, total_flushed_count);
 
   perfmon_add_stat (thread_p, PSTAT_PB_NUM_FLUSHED, total_flushed_count);
 
-  return error;
+  return first_error;
 }
 
 /*
@@ -13093,6 +13108,8 @@ pgbuf_flush_page_and_neighbors_fb (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, 
   QUERY_ID query_id = -1;
   bool monitored = false;
 #endif /* ENABLE_SYSTEMTAP */
+
+  *flushed_pages = 0;
 
 #if defined(ENABLE_SYSTEMTAP)
   query_id = qmgr_get_current_query_id (thread_p);
