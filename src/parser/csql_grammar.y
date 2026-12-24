@@ -24727,6 +24727,9 @@ parse_one_statement (int state)
     {
       // a new session starts. reset line and column number.
       csql_yyset_lineno (1);
+
+      // and forget where the input of the previous file ended
+      parser_yyinput_init_single_mode ();
       
       // init only for the first time in order to make csql_yylloc.buffer_pos identical to the file pos
       yybuffer_pos=0;

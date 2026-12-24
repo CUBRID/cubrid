@@ -69,6 +69,10 @@ static enum {
   enNone
 } g_yyinput_type = enNone;
 
+/* set when the input of the single statement mode ends inside a string, an identifier or a comment.
+ * parser_yyinput_single_line () returns 0 from then on, so that the <<EOF>> rule of the start condition runs. */
+static bool g_yyinput_eof = false;
+
 #undef YY_INPUT
 #define YY_INPUT(buffer, result, max_size) { result = parser_yyinput(buffer, max_size); result == 0 ? result = YY_NULL : result; }
 
@@ -1997,6 +2001,21 @@ init_plcsql_lexing (void)
   from_plcsql_text = 0;
 }
 
+/*
+ * parser_yyinput_end_of_input () - the input ends inside a string, an identifier or a comment
+ *   return: true, as the end of the token
+ *
+ * Note: -1 of pt_nextchar () must not go into the buffer as a character there. The rule of the start condition
+ *       takes it as a part of the token and waits for more input, so the <<EOF>> rule never runs.
+ */
+static bool
+parser_yyinput_end_of_input (void)
+{
+  g_yyinput_type = enNone;
+  g_yyinput_eof = true;
+  return true;
+}
+
 static bool
 parser_yyinput_string_literal (char *buff, int max_size, int end_char, int *pos)
 {
@@ -2005,6 +2024,10 @@ parser_yyinput_string_literal (char *buff, int max_size, int end_char, int *pos)
   while ((*pos) < max_size)
     {
       c = pt_nextchar ();
+      if (c == -1)
+	{
+	  return parser_yyinput_end_of_input ();
+	}
 
       if (c == '\\' && (prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES) == false))
 	{
@@ -2017,13 +2040,17 @@ parser_yyinput_string_literal (char *buff, int max_size, int end_char, int *pos)
 	      buff[(*pos)++] = c;
 	      /* if escape character */
 	      c = pt_nextchar ();	/* read one more */
+	      if (c == -1)
+		{
+		  return parser_yyinput_end_of_input ();
+		}
 	      buff[(*pos)++] = c;
 	    }
 	}
       else
 	{
 	  buff[(*pos)++] = (char) c;
-	  if (c == end_char || c == -1)
+	  if (c == end_char)
 	    {
 	      g_yyinput_type = enNone;
 	      return true;
@@ -2048,8 +2075,13 @@ parser_yyinput_identifier (char *buff, int max_size, int end_char, int *pos)
   while ((*pos) < max_size)
     {
       c = pt_nextchar ();
+      if (c == -1)
+	{
+	  return parser_yyinput_end_of_input ();
+	}
+
       buff[(*pos)++] = (char) c;
-      if (c == end_char || c == -1)
+      if (c == end_char)
 	{
 	  g_yyinput_type = enNone;
 	  return true;
@@ -2066,8 +2098,13 @@ parser_yyinput_line_comment (char *buff, int max_size, int *pos)
   while ((*pos) < max_size)
     {
       c = pt_nextchar ();
+      if (c == -1)
+	{
+	  return parser_yyinput_end_of_input ();
+	}
+
       buff[(*pos)++] = (char) c;
-      if (c == '\n' || c == -1)
+      if (c == '\n')
 	{
 	  g_yyinput_type = enNone;
 	  return true;
@@ -2084,8 +2121,13 @@ parser_yyinput_c_style_comment (char *buff, int max_size, int *pos)
   while ((*pos) < max_size)
     {
       c = pt_nextchar ();
+      if (c == -1)
+	{
+	  return parser_yyinput_end_of_input ();
+	}
+
       buff[(*pos)++] = (char) c;
-      if ((c == '/' && buff[(*pos) - 2] == '*') || (c == -1))
+      if (c == '/' && buff[(*pos) - 2] == '*')
 	{
 	  g_yyinput_type = enNone;
 	  return true;
@@ -2101,6 +2143,11 @@ parser_yyinput_single_line (char *buff, int max_size)
   int i = 0;
 
   assert (max_size >= 1);
+
+  if (g_yyinput_eof)
+    {
+      return 0;
+    }
 
   do
     {
@@ -2202,7 +2249,7 @@ parser_yyinput_single_line (char *buff, int max_size)
 	  break;
 	}
     }
-  while (buff[i - 1] != -1 && i < max_size);
+  while (!g_yyinput_eof && buff[i - 1] != -1 && i < max_size);
 
   buff[i] = '\0';		/* not required but to ease debugging */
   return i;
@@ -2240,6 +2287,16 @@ parser_yyinput_multi_line (char *buff, int max_size)
 	  return i;
 	}
     }
+}
+
+/*
+ * parser_yyinput_init_single_mode () - forget the input state of the previous file of the single statement mode
+ */
+void
+parser_yyinput_init_single_mode (void)
+{
+  g_yyinput_type = enNone;
+  g_yyinput_eof = false;
 }
 
 static int
