@@ -38356,7 +38356,17 @@ error:
       assert (delete_helper->purpose != BTREE_OP_DELETE_UNDO_INSERT
 	      && delete_helper->purpose != BTREE_OP_DELETE_UNDO_INSERT_UNQ_MULTIUPD
 	      && delete_helper->purpose != BTREE_OP_DELETE_OBJECT_PHYSICAL_POSTPONED);
-      btree_delete_sysop_end (thread_p, delete_helper);
+      if (delete_helper->purpose == BTREE_OP_DELETE_VACUUM_OBJECT)
+	{
+	  /* Vacuum runs the block again when a wait for a free page buffer timed out. Undo the page deallocation and the
+	   * link change: committing them would leave the directory with an entry for a deallocated page. */
+	  log_sysop_abort (thread_p);
+	  delete_helper->is_system_op_started = false;
+	}
+      else
+	{
+	  btree_delete_sysop_end (thread_p, delete_helper);
+	}
     }
   assert_release (error_code != NO_ERROR);
   return error_code;

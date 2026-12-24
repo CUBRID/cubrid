@@ -3456,7 +3456,7 @@ TEST_F (OosRealVacuumReclaimFaultNarrow, ReclaimDeferralRerunSkipsUnrelatedHeapA
   commit_current_tran ();
   ASSERT_EQ (current_log_blockid (), update_block) << "commit postpone must stay in the same log block";
 
-  oos_test_fail_reclaim_after_chunk_deletes (1, ER_CSS_PTHREAD_COND_TIMEDOUT);
+  oos_test_fail_reclaim_after_chunk_deletes (1, ER_PB_FREE_BUFFER_TIMEDOUT);
   ASSERT_TRUE (fill_log_past_oos (update_block + 1));
   commit_current_tran ();
   flush_log_through_last_record ();

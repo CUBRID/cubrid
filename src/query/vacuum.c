@@ -7859,11 +7859,12 @@ vacuum_find_dropped_file (THREAD_ENTRY * thread_p, bool * is_file_dropped, VFID 
 
 	  assert (!VACUUM_IS_THREAD_VACUUM_MASTER (thread_p));
 	  ASSERT_ERROR_AND_SET (error);
-	  assert (error == ER_INTERRUPTED);
+	  /* A wait for a free page buffer that timed out leaves the block to a later run. */
+	  assert (error == ER_INTERRUPTED || error == ER_PB_FREE_BUFFER_TIMEDOUT);
 
 	  if (VACUUM_IS_THREAD_VACUUM_WORKER (thread_p))
 	    {
-	      assert (thread_p->shutdown);
+	      assert (thread_p->shutdown || error == ER_PB_FREE_BUFFER_TIMEDOUT);
 	    }
 	  return error;
 	}
