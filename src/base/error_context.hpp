@@ -25,11 +25,16 @@
 
 #include <cstddef>
 
+#include <array>
+#include <list>
 #include <stack>
 
 namespace cuberr
 {
   const std::size_t ER_EMERGENCY_BUF_SIZE = 256;
+
+  // error levels kept in each context for the pushes that find no memory
+  const std::size_t ER_RESERVED_LEVELS = 4;
 
   // legacy structures
   union er_va_arg
@@ -93,6 +98,8 @@ namespace cuberr
       void deregister_thread_local (void);
 
       void clear_current_error_level (void);
+      // a push never fails and never throws. without memory for a new level, it takes one of the reserved levels, and
+      // when all of them are in use, it shares the last one. each push must be matched by a pop in any case.
       void push_error_stack (void);
       void pop_error_stack (er_message &popped);  // caller will destroy popped
       void pop_error_stack_and_destroy (void);
@@ -108,7 +115,10 @@ namespace cuberr
       void clear_stack (void);
 
       er_message m_base_level;
-      std::stack<er_message> m_stack;
+      std::stack<er_message, std::list<er_message>> m_stack;    // an empty std::list has no allocated memory
+      // levels above m_stack
+      std::array<er_message, ER_RESERVED_LEVELS> m_reserved_levels {{m_logging, m_logging, m_logging, m_logging}};
+      std::size_t m_reserved_push_count;            // pushes above m_stack; may exceed ER_RESERVED_LEVELS
       bool m_automatic_registration;
       bool m_logging;                               // activate logging
       bool m_destroyed;                             // set to true on destruction
