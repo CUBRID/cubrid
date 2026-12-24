@@ -2842,8 +2842,9 @@ disk_volume_is_empty (THREAD_ENTRY * thread_p, VOLID volid)
  * (disk_rv_redo_dboutside_newvol).
  *
  * restoredb may replay the deletion with the volume restored, mounted and cached. undo may allocate pages, and they must
- * not go to a volume that is about to be removed: disk_rv_exclude_pending_delete_volume takes the noted volumes out of
- * disk cache before undo, and disk_add_volume finishes the pending deletion before it takes the same id.
+ * not go to a volume that is about to be removed: disk_rv_exclude_pending_delete_volume takes the noted volumes that
+ * boot_Db_parm no longer has out of disk cache before undo, and disk_add_volume finishes the pending deletion before it
+ * takes the same id.
 
  */
 
@@ -3406,7 +3407,7 @@ disk_rv_redo_delete_volume (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 }
 
 /*
- * disk_rv_finish_pending_delete_volume () - redo meets the creation of permanent volume volid while deletions are
+ * disk_rv_finish_pending_delete_volume () - recovery meets the creation of permanent volume volid while deletions are
  *                                           pending. only the last permanent volume is deleted and a new volume
  *                                           takes the id after the last one, so every pending deletion of volid or a
  *                                           larger id was decided before this creation. finish them now, before the
@@ -3447,17 +3448,21 @@ disk_rv_finish_pending_delete_volume (THREAD_ENTRY * thread_p, VOLID volid)
 }
 
 /*
- * disk_rv_exclude_pending_delete_volume () - after redo and before undo, take the volumes noted by redo out of disk
- *                                            cache, so that undo cannot reserve sectors in them or extend them
+ * disk_rv_exclude_pending_delete_volume () - at the end of redo, take the noted volumes that boot_Db_parm no longer has
+ *                                            out of disk cache, so that postpone and undo cannot reserve sectors in
+ *                                            them or extend them
  *
  * return        : void
  * thread_p (in) : thread entry
  *
- * note: if undo rolls the deletion back, disk_delete_volume_rollback caches the volume again.
+ * note: boot_Db_parm must already hold its state after redo. a noted volume that it still has is in use: its deletion
+ *       was rolled back earlier in the log. if undo rolls a deletion back, disk_delete_volume_rollback caches the
+ *       volume again.
  */
 void
 disk_rv_exclude_pending_delete_volume (THREAD_ENTRY * thread_p)
 {
+  VOLID last_volid;
   int i;
 
   if (disk_Delvol_pending_count == 0)
@@ -3465,11 +3470,13 @@ disk_rv_exclude_pending_delete_volume (THREAD_ENTRY * thread_p)
       return;
     }
 
+  last_volid = xboot_find_last_permanent (thread_p);
+
   /* the largest id first: a volume leaves the disk cache only as the last permanent one */
   qsort (disk_Delvol_pending, disk_Delvol_pending_count, sizeof (DISK_DELVOL_PENDING),
 	 disk_delvol_pending_compare_desc);
 
-  for (i = 0; i < disk_Delvol_pending_count; i++)
+  for (i = 0; i < disk_Delvol_pending_count && disk_Delvol_pending[i].volid > last_volid; i++)
     {
       disk_cache_remove_volume (thread_p, disk_Delvol_pending[i].volid);
     }
