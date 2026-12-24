@@ -495,37 +495,6 @@ mvcctable::is_active (MVCCID mvccid) const
   return ret_active;
 }
 
-/*
- * compute_lowest_active_mvccid () - compute the lowest active MVCCID of the latest published transaction status
- */
-MVCCID
-mvcctable::compute_lowest_active_mvccid () const
-{
-  while (true)
-    {
-      size_t index = m_trans_status_history_position.load ();
-      const mvcc_trans_status &trans_status = m_trans_status_history[index];
-      mvcc_trans_status::version_type version = trans_status.m_version.load ();
-
-      if (m_trans_status_history_position.load () != index)
-	{
-	  // there is a newer status. the version may even belong to a status that is still being written to this entry.
-	  continue;
-	}
-
-      MVCCID lowest_active = trans_status.m_active_mvccs.compute_lowest_active_mvccid ();
-      if (trans_status.m_version.load () == version)
-	{
-#if !defined (NDEBUG)
-	  oldest_active_add_event (lowest_active, (int) index, oldest_active_event::GET_LOWEST_ACTIVE,
-				   oldest_active_event::COMPLETE_MVCC);
-#endif // !NDEBUG
-	  return lowest_active;
-	}
-      // the entry was reused while it was read
-    }
-}
-
 mvcc_trans_status &
 mvcctable::next_trans_status_start (mvcc_trans_status::version_type &next_version, size_t &next_index)
 {
@@ -567,8 +536,9 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
   m_current_trans_status.m_last_completed_mvccid = mvccid;
   m_current_trans_status.m_event_type = committed ? mvcc_trans_status::COMMIT : mvcc_trans_status::ROLLBACK;
 
-  // set the transaction's lowest visible before the status is published. once it is published, any transaction may move
-  // the global lowest active past mvccid (see below), and then only this value holds vacuum back.
+  // finish next trans status
+  next_tran_status_finish (next_status, next_index);
+
   if (committed)
     {
       /* keep vacuum off the transaction modifications until LOG_COMMIT: the postpone actions still run on them.
@@ -587,31 +557,22 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
 			 oldest_active_event::COMPLETE_MVCC);
     }
 
-  // finish next trans status
-  next_tran_status_finish (next_status, next_index);
+  // the global lowest active must not stay at a completed MVCCID, or vacuum can't advance. update it before another
+  // transaction can complete: if it were stored after unlock, the transaction it names could complete first, find that
+  // its MVCCID is not the global lowest active yet and leave it there.
+  // it is always the lowest active, so only the completion of that MVCCID changes it. it moves past mvccid only here,
+  // after the transaction's lowest visible above is set to hold vacuum back.
+  if (m_current_status_lowest_active_mvccid.load () == mvccid)
+    {
+      MVCCID new_lowest_active = m_current_trans_status.m_active_mvccs.compute_lowest_active_mvccid ();
+#if !defined (NDEBUG)
+      oldest_active_add_event (new_lowest_active, (int) next_index, oldest_active_event::GET_LOWEST_ACTIVE,
+			       oldest_active_event::COMPLETE_MVCC);
+#endif // !NDEBUG
+      advance_oldest_active (new_lowest_active);
+    }
 
   ulock.unlock ();
-
-  // update lowest active in current transactions status. can be done outside lock
-  // it may be updated a little late, but it must not stay at a completed MVCCID, or vacuum can't advance
-  // so the transaction whose mvccid matches current global_lowest_active recalculates it; the others don't have to. a
-  // long transaction, whose mvccid is below trans status bit area starting MVCCID, always recalculates it.
-  MVCCID global_lowest_active = m_current_status_lowest_active_mvccid;
-  if (global_lowest_active == mvccid
-      || MVCC_ID_PRECEDES (mvccid, next_status.m_active_mvccs.get_bit_area_start_mvccid ()))
-    {
-      // the transaction of the new lowest active may complete before we store its MVCCID. it does not match the global
-      // lowest active then, so it leaves the update to us. check the latest status again after each store.
-      MVCCID new_lowest_active = compute_lowest_active_mvccid ();
-      MVCCID stored_lowest_active;
-      do
-	{
-	  stored_lowest_active = new_lowest_active;
-	  advance_oldest_active (stored_lowest_active);
-	  new_lowest_active = compute_lowest_active_mvccid ();
-	}
-      while (new_lowest_active != stored_lowest_active);
-    }
 }
 
 void
