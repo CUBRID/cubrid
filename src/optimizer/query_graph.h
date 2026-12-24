@@ -1054,6 +1054,9 @@ struct qo_env
    * -1 not computed yet, else a QO_SERIAL_* value */
   int serial_level;
 
+  /* the query block has ROWNUM (qo_rownum_reads_list ()): -1 not computed yet, else 0 or 1 */
+  int has_inst_num;
+
   /*
    * Controls whether the plan is dumped.  There are situations like
    * "SHOW COLUMNS" when the plan should not be dumped, even if QO_PARAM_LEVEL

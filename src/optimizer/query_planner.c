@@ -515,6 +515,7 @@ static int qo_query_serial_level (QO_ENV * env);
 static PT_NODE *qo_check_groupby_skip_serial_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 						  int *continue_walk);
 static bool qo_groupby_skip_runs_parallel (QO_PLAN * scan);
+static bool qo_rownum_reads_list (QO_PLAN * scan);
 static bool qo_check_orderby_skip_descending (QO_PLAN * plan);
 static bool qo_check_skip_term (QO_ENV * env, BITSET visited_segs, QO_TERM * term, BITSET * visited_terms,
 				BITSET * cur_visited_terms);
@@ -8143,6 +8144,37 @@ qo_groupby_skip_runs_parallel (QO_PLAN * scan)
 }
 
 /*
+ * qo_rownum_reads_list () - does a query block with ROWNUM scan the list of a derived table or CTE here
+ *   return: true or false
+ *   scan(in):
+ *
+ * Note: the scan that drives such a block reads the list serially, sorted or not (block_list_spec in
+ *	 px_scan_checker.cpp). The build input of a hash join is read in parallel, but which input that is
+ *	 gets decided after the plan is chosen, so both are costed as serial.
+ */
+static bool
+qo_rownum_reads_list (QO_PLAN * scan)
+{
+  QO_ENV *env = QO_NODE_ENV (scan->plan_un.scan.node);
+  PT_NODE *spec = QO_NODE_ENTITY_SPEC (scan->plan_un.scan.node);
+  PT_NODE *tree = QO_ENV_PT_TREE (env);
+
+  if (!PT_SPEC_IS_DERIVED (spec) && !PT_SPEC_IS_CTE (spec))
+    {
+      return false;
+    }
+
+  if (env->has_inst_num < 0)
+    {
+      env->has_inst_num = (PT_IS_SELECT (tree)
+			   && (pt_has_inst_num (QO_ENV_PARSER (env), tree->info.query.q.select.list)
+			       || pt_has_inst_num (QO_ENV_PARSER (env), tree->info.query.q.select.where)));
+    }
+
+  return env->has_inst_num != 0;
+}
+
+/*
  * qo_scan_runs_parallel () - does the executor split this scan among parallel workers
  *   return: true for a heap scan of at least parallel_scan_page_threshold pages, and for a full index scan read for
  *	     the GROUP BY order that the GROUP BY skip runs in parallel (qo_groupby_skip_runs_parallel ())
@@ -8162,7 +8194,8 @@ qo_scan_runs_parallel (QO_PLAN * scan)
 	  && (scan->info == NULL || qo_query_serial_level (scan->info->env) == QO_SERIAL_NONE)
 	  && ((qo_is_seq_scan (scan)
 	       && ((double) QO_NODE_TCARD (scan->plan_un.scan.node)
-		   >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD)))
+		   >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD))
+	       && !qo_rownum_reads_list (scan))
 	      || (qo_is_iscan_from_groupby (scan) && qo_groupby_skip_runs_parallel (scan))));
 }
 
