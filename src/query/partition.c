@@ -125,6 +125,13 @@ struct partition_pred
 #define PARTITION_PRED_SLOTS 32
 #define PARTITION_PRED_SLOTS_PER_THREAD 2	/* an UPDATE or DELETE has a context to read and one to write */
 
+/* The partitioned classes together keep about this many, 5 to 10 KB each, since an entry leaves the cache only by DDL.
+ * Beyond it a context unpacks its own, as for a class that is not in the cache. */
+#define PARTITION_PRED_MAX_KEPT 2000
+/* *INDENT-OFF* */
+static std::atomic<int> partition_Num_kept_preds { 0 };	/* in the slots or in use; changed only when one is made or freed */
+/* *INDENT-ON* */
+
 /* CBRD-28861: a range or list partitioned class's partitions ordered by their values, so that the partition of a value
  * of the partition key's domain is found by a binary search instead of comparing the value with the partitions one by
  * one (partition_prune_range, partition_prune_list). The values are peeked from the partitions' values, so a lookup
@@ -4378,6 +4385,10 @@ partition_take_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * mast
     }
   if (pred == NULL)
     {
+      if (partition_Num_kept_preds.load () >= PARTITION_PRED_MAX_KEPT)
+	{
+	  return partition_load_partition_predicate (pinfo, master);
+	}
       pred = (PARTITION_PRED *) malloc (sizeof (PARTITION_PRED));
       if (pred == NULL)
 	{
@@ -4394,6 +4405,7 @@ partition_take_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * mast
 	}
       pred->pred = pinfo->partition_pred;
       pred->unpack_info = pinfo->fp_cache_context;
+      ++partition_Num_kept_preds;
     }
 
   pinfo->partition_pred = pred->pred;
@@ -4428,6 +4440,7 @@ partition_free_pred (THREAD_ENTRY * thread_p, PARTITION_PRED * pred)
   free_xasl_unpack_info (thread_p, pred->unpack_info);
   (void) db_change_private_heap (thread_p, old_heap);
   free (pred);
+  --partition_Num_kept_preds;
 }
 
 /*
