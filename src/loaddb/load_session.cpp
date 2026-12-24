@@ -291,16 +291,20 @@ namespace cubload
 	    bool is_done = true;
 
 	    // order batch commits, therefore wait until previous batch is committed
-	    m_session.wait_for_previous_batch (m_batch_id);
-
-	    if (is_syntax_check_only)
+	    if (!m_session.wait_for_previous_batch (m_batch_id))
+	      {
+		/* the previous batch was rolled back, and a load ends with the batches before the first failure */
+		is_done = false;
+		xtran_server_abort (&thread_ref);
+	      }
+	    else if (is_syntax_check_only)
 	      {
 		/* a check-only batch stores no row, so the payload chains it wrote must not stay either */
 		xtran_server_abort (&thread_ref);
 	      }
 	    else if (xtran_server_commit (&thread_ref, false) != TRAN_UNACTIVE_COMMITTED)
 	      {
-		/* rolled back instead: the session fails before the next batch may commit */
+		/* rolled back instead: the session fails, so the next batch does not commit */
 		is_done = false;
 		report_failure ("Commit");
 		m_session.fail ();
@@ -613,18 +617,19 @@ namespace cubload
     return m_last_batch_id == m_max_batch_id;
   }
 
-  void
+  bool
   session::wait_for_previous_batch (const batch_id id)
   {
     auto pred = [this, &id] () -> bool { return is_failed () || id == (m_last_batch_id + 1); };
 
-    if (id == FIRST_BATCH_ID || pred ())
+    if (id == FIRST_BATCH_ID)
       {
-	return;
+	return true;
       }
 
     std::unique_lock<std::mutex> ulock (m_mutex);
     m_cond_var.wait (ulock, pred);
+    return id == (m_last_batch_id + 1);
   }
 
   void
