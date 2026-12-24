@@ -10970,6 +10970,13 @@ pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node)
 
 		      continue;
 		    }
+
+		  if (ER_IS_SERVER_DOWN_ERROR (er_errid ()) || ER_IS_REQUEST_GIVEN_UP_ERROR (er_errid ()))
+		    {
+		      /* the lookup failed; it does not tell the class is missing */
+		      PT_ERRORc (parser, node, er_msg ());
+		      return;
+		    }
 		}
 
 	      /* db_find_synonym () != NULL || db_find_class_with_purpose () == NULL */
