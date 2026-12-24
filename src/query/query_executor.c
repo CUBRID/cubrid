@@ -22130,10 +22130,11 @@ scan_targets:
 		      if (FI_INSERTED (FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD))
 			{
 			  /* lets a test compact the row's page between the read and the decoding below */
-			  [[maybe_unused]] int hold_seconds = 5;
+			  int hold_seconds = 5;
 
 			  (void) FI_TEST_ARG (thread_p, FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD, &hold_seconds,
 					      FI_INIT_STATE);
+			  (void) hold_seconds;
 			}
 		      error = heap_attrinfo_read_dbvalues (thread_p, oid, &recdes, &crt_del_lobfile_info->attr_info);
 		      if (error != NO_ERROR)
