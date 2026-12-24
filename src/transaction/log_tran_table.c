@@ -3122,11 +3122,11 @@ xlogtb_set_interrupt (THREAD_ENTRY * thread_p, int set)
 /*
  * logtb_interrupt_session_sleeper_mapfunc () - For a worker thread belonging to the given session, set its
  *   transaction interrupt flag. If the worker is currently suspended inside SLEEP (), wake it as well.
- *   Workers that do not belong to the given session are ignored.
+ *   Workers that do not belong to the given session, and transactions of another client, are ignored.
  */
 static void
 logtb_interrupt_session_sleeper_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper,
-					 THREAD_ENTRY * caller_thread, SESSION_ID session_id)
+					 THREAD_ENTRY * caller_thread, SESSION_ID session_id, int client_id)
 {
   (void) stop_mapper;		// suppress unused parameter warning
 
@@ -3153,8 +3153,12 @@ logtb_interrupt_session_sleeper_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_
       match = true;
       if (thread_ref.tran_index != NULL_TRAN_INDEX && log_Gl.trantable.area != NULL)
 	{
+	  /* A parallel query task changes conn_entry and tran_index without this lock too: since conn was read, the worker
+	   * may have ended its job and taken one of another session. Interrupt only a transaction of the client whose
+	   * statement is cancelled. */
 	  LOG_TDES *tdes = LOG_FIND_TDES (thread_ref.tran_index);
-	  if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->interrupt != (int) true)
+	  if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->client_id == client_id
+	      && tdes->interrupt != (int) true)
 	    {
 	      tdes->interrupt = (int) true;
 #if defined (HAVE_ATOMIC_BUILTINS)
@@ -3181,13 +3185,13 @@ logtb_interrupt_session_sleeper_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_
  *   (caller_thread excluded).
  */
 static void
-logtb_interrupt_session_sleepers (THREAD_ENTRY * caller_thread, SESSION_ID session_id)
+logtb_interrupt_session_sleepers (THREAD_ENTRY * caller_thread, SESSION_ID session_id, int client_id)
 {
   if (session_id == DB_EMPTY_SESSION)
     {
       return;
     }
-  thread_get_manager ()->map_entries (logtb_interrupt_session_sleeper_mapfunc, caller_thread, session_id);
+  thread_get_manager ()->map_entries (logtb_interrupt_session_sleeper_mapfunc, caller_thread, session_id, client_id);
 }
 #endif /* SERVER_MODE */
 
@@ -3289,6 +3293,8 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 		     * the worker, which may then end its request */
 		    CSS_CONN_ENTRY *tran_conn = tran_worker->conn_entry;
 		    SESSION_ID tran_session = DB_EMPTY_SESSION;
+		    /* read once too: the transaction may end once its worker is woken, and tdes may then serve another client */
+		    const int tran_client_id = tdes->client_id;
 
 		    if (tran_conn != NULL)
 		      {
@@ -3298,7 +3304,7 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 			 * (css_initialize_conn ()) before it opens its session: read the client_id after the session, and
 			 * take the session only while the entry still serves the client of this transaction */
 			std::atomic_thread_fence (std::memory_order_acquire);
-			if (tran_conn->client_id != tdes->client_id)
+			if (tran_conn->client_id != tran_client_id)
 			  {
 			    tran_session = DB_EMPTY_SESSION;
 			  }
@@ -3311,7 +3317,7 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 		      {
 			/* parallel sibling workers, or nested SLEEP() in a PL/CSQL procedure:
 			 * wake all suspended workers of the same session */
-			logtb_interrupt_session_sleepers (thread_p, tran_session);
+			logtb_interrupt_session_sleepers (thread_p, tran_session, tran_client_id);
 		      }
 		  }
 	      }

@@ -1078,7 +1078,9 @@ trigger_to_object (TR_TRIGGER * trigger)
       goto error;
     }
 
-  db_make_float (&value, (float) trigger->priority);
+  /* the priority attribute is a double, as tr_set_priority () stores it; a float would turn a large value
+   * (e.g. one written by unloaddb after ALTER TRIGGER ... PRIORITY 1e300) into infinity */
+  db_make_double (&value, trigger->priority);
   if (dbt_put_internal (obt_p, TR_ATT_PRIORITY, &value) != NO_ERROR)
     {
       goto error;
@@ -5289,10 +5291,6 @@ tr_execute_activities (TR_STATE * state, DB_TRIGGER_TIME tr_time, DB_OBJECT * cu
   int status;
   bool rejected;
 
-  bool is_trigger_involved = false;
-
-  CDC_TRIGGER_INVOLVED_BACKUP (is_trigger_involved);
-
   for (t = state->triggers, next = NULL; t != NULL && error == NO_ERROR; t = next)
     {
       next = t->next;
@@ -5318,8 +5316,6 @@ tr_execute_activities (TR_STATE * state, DB_TRIGGER_TIME tr_time, DB_OBJECT * cu
 
       /* else the trigger isn't ready yet, leave it on the list */
     }
-
-  CDC_TRIGGER_INVOLVED_RESTORE (is_trigger_involved);
 
   return error;
 }

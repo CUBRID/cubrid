@@ -756,6 +756,7 @@ struct sm_class
   int object_size;		/* memory size in bytes */
   int att_count;		/* number of instance attributes */
   SM_ATTRIBUTE *attributes;	/* list of instance attribute definitions */
+  SM_ATTRIBUTE **attributes_by_name;	/* attributes, sorted by name; see classobj_fixup_loaded_class () */
   SM_ATTRIBUTE *shared;		/* list of shared attribute definitions */
   int shared_count;		/* number of shared attributes */
   int class_attribute_count;	/* number of class attributes */
