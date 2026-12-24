@@ -788,7 +788,7 @@ namespace cubthread
   {
     // 1. apply concurrency parameter changes at runtime.
     // 2. hand free slots of other cores to entries waiting to take a slot again.
-    // 3. check whether queued work has stopped making progress.
+    // 3. start queued tasks that others may depend on, and check whether queued work has stopped making progress.
     // 4. traverse all entries and steal the concurrency slot from any entry
     //    whose wait time exceeds the threshold. (identifier = worker pool pointer)
     // 5. take the slots from cores which has them over threshold time.
