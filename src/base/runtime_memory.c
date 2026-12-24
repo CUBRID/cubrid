@@ -3912,11 +3912,16 @@ rtmem_heap_create_long_lived (void)
 void
 rtmem_heap_trim_long_lived (UINTPTR heap_id)
 {
+  if (heap_id <= RTMEM_SYS_MALLOC_ID)
+    {
+      return;
+    }
   rtmem_heap_t *heap = (rtmem_heap_t *) heap_id;
-  assert (heap_id > RTMEM_SYS_MALLOC_ID && rtmem_heap_is_long_lived (heap) && heap->owner_tid == rtmem_self_tid ());
-
+  assert (rtmem_heap_is_long_lived (heap));
   if (heap->freeable_bytes > heap->retain_bytes)
     {
+      /* a heap has an owner from its first allocation on */
+      assert (heap->owner_tid == rtmem_self_tid ());
       rtmem_trim_segments (&heap->segments_head, &heap->freeable_bytes, heap->retain_bytes, false,
 			   rtmem_heap_stripe (heap));
     }
