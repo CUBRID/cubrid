@@ -13297,11 +13297,21 @@ sysprm_print_assign_values (SYSPRM_ASSIGN_VALUE * prm_values, char *buffer, int 
   for (; prm_values != NULL; prm_values = prm_values->next)
     {
       n = sysprm_print_sysprm_value (prm_values->prm_id, prm_values->value, ptr, length, PRM_PRINT_NAME);
+      if (n >= length)
+	{
+	  /* the value was cut; n is the length of the untruncated text */
+	  n = length - 1;
+	}
       ptr += n;
       length -= n;
 
       if (prm_values->next)
 	{
+	  if (length <= 2)
+	    {
+	      /* no space for the separator */
+	      break;
+	    }
 	  *ptr++ = ';';
 	  *ptr++ = ' ';
 	  length -= 2;
