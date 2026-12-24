@@ -268,8 +268,7 @@ fpcache_entry_alloc (void)
     {
       return NULL;
     }
-  pthread_mutex_init (&fpcache_entry->mutex, NULL);
-  return fpcache_entry;
+  return placement_new (fpcache_entry);
 }
 
 /*
@@ -281,7 +280,9 @@ fpcache_entry_alloc (void)
 static int
 fpcache_entry_free (void *entry)
 {
-  pthread_mutex_destroy (&((FPCACHE_ENTRY *) entry)->mutex);
+  // *INDENT-OFF*
+  ((FPCACHE_ENTRY *) entry)->~fpcache_ent ();
+  // *INDENT-ON*
   free (entry);
   return NO_ERROR;
 }

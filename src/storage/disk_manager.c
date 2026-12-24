@@ -2893,6 +2893,7 @@ disk_cache_init (void)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DISK_CACHE));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  placement_new (disk_Cache);
 
   disk_Cache->nvols_perm = 0;
   disk_Cache->nvols_temp = 0;
@@ -2937,9 +2938,7 @@ disk_cache_init (void)
     {
       disk_Cache->vols[i].purpose = DISK_UNKNOWN_PURPOSE;
       disk_Cache->vols[i].nsect_free = 0;
-/* *INDENT-OFF* */
-      placement_new (&disk_Cache->stab_snapshots[i], (DISK_STAB_SNAPSHOT *) NULL);
-/* *INDENT-ON* */
+      disk_Cache->stab_snapshots[i] = NULL;
     }
   return NO_ERROR;
 }
@@ -2966,6 +2965,7 @@ disk_cache_final (void)
   pthread_mutex_destroy (&disk_Cache->temp_purpose_info.extend_info.mutex_reserve);
   pthread_mutex_destroy (&disk_Cache->mutex_extend);
 
+  disk_Cache->~disk_cache ();
   free_and_init (disk_Cache);
 }
 

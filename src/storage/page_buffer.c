@@ -1958,6 +1958,9 @@ pgbuf_finalize (void)
 	{
 	  bufptr = PGBUF_FIND_BCB_PTR (i);
 	  pthread_mutex_destroy (&bufptr->mutex);
+	  // *INDENT-OFF*
+	  bufptr->~pgbuf_bcb ();
+	  // *INDENT-ON*
 	}
       free_and_init (pgbuf_Pool.BCB_table);
       pgbuf_Pool.num_buffers = 0;
@@ -6468,12 +6471,12 @@ pgbuf_initialize_bcb_table (void)
   for (i = 0; i < pgbuf_Pool.num_buffers; i++)
     {
       bufptr = PGBUF_FIND_BCB_PTR (i);
+      placement_new (bufptr);
       pthread_mutex_init (&bufptr->mutex, NULL);
 #if defined (SERVER_MODE)
       bufptr->owner_mutex = -1;
 #endif /* SERVER_MODE */
       VPID_SET_NULL (&bufptr->vpid);
-      placement_new (&bufptr->atomic_latch, 0);
       bufptr->atomic_latch.store (impl.raw);
 
 #if defined(SERVER_MODE)
