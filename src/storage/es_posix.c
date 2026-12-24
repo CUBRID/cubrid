@@ -486,6 +486,11 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, char *
 
   if (!IS_ABS_PATH (path))
     {
+      /* es_make_abs_path cuts a longer path at PATH_MAX, and what is left may name another file */
+      if (strlen (es_base_dir) + 1 + strlen (path) >= PATH_MAX)
+	{
+	  goto invalid;
+	}
       return NO_ERROR;
     }
 

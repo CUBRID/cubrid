@@ -3087,6 +3087,12 @@ slog_find_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   char *ptr;
 
   (void) or_unpack_string_nocopy (request, &locator);
+  if (locator == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
 
   real_locator = new std::byte[ES_MAX_URI_LEN + 1];
   state = xtx_find_lob_locator (thread_p, locator, (char *) real_locator);
@@ -3243,7 +3249,15 @@ slog_drop_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 
   ptr = or_unpack_string_nocopy (request, &locator);
 
-  error = xtx_drop_lob_locator (thread_p, locator);
+  if (locator == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      error = ER_ES_INVALID_PATH;
+    }
+  else
+    {
+      error = xtx_drop_lob_locator (thread_p, locator);
+    }
   if (error != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
