@@ -2303,7 +2303,7 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 		snprintf (hb_Master_host_name, sizeof (node->host_name), "%s", node->host_name);
 	      }
 
-	    /* the requests sent while the node was unknown do not count. otherwise the next hb_cluster_calc_score () would
+	    /* the requests sent while the node was unknown do not count. otherwise the next hb_cluster_calc_score () could
 	     * change the state of the node that has just come back to unknown again. */
 	    node->heartbeat_gap = (node->state == HB_NSTATE_UNKNOWN) ? 0 : MAX (0, (node->heartbeat_gap - 1));
 	    node->state = hb_state;
