@@ -2735,9 +2735,19 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 		      return ER_OUT_OF_VIRTUAL_MEMORY;
 		    }
 		}
-	      if (target->rtf_list->count < HJOIN_RTF_MAX_PER_SCAN)
+	      HJOIN_RTF_LIST *list = target->rtf_list;
+	      int at = list->count;
+
+	      /* a column key costs a hash, an expression its evaluation: column keys go first and keep the slots */
+	      while (!bx->proc.hashbuild.rtf_has_expr && at > 0 && list->entries[at - 1].has_expr)
 		{
-		  HJOIN_RTF_ENTRY *e = &target->rtf_list->entries[target->rtf_list->count++];
+		  at--;
+		}
+	      if (at < HJOIN_RTF_MAX_PER_SCAN)
+		{
+		  HJOIN_RTF_ENTRY *e = &list->entries[at];
+		  list->count = MIN (list->count + 1, HJOIN_RTF_MAX_PER_SCAN);
+		  memmove (e + 1, e, (list->count - 1 - at) * sizeof (*e));
 		  memset (e, 0, sizeof (*e));
 		  e->rtf = bs->rtf;
 		  e->build_xasl = bx;

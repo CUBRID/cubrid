@@ -187,7 +187,7 @@ struct eb_rtf_slot
   const HJOIN_RUNTIME_FILTER *rtf;
   int entry_idx;		/* index in HJOIN_RTF_LIST::entries[] */
   int key_cnt;
-  const HJOIN_RTF_ENTRY *entry;	/* its active: the row path and the chunks' counts turn the filter off */
+  HJOIN_RTF_ENTRY *entry;	/* its active: the row path and the chunks' counts turn the filter off */
   EB_RTF_KEY keys[HJOIN_RTF_MAX_KEYS];
   EB_RTF_ARG args[EB_RTF_MAX_ARGS];
   int n_args;
@@ -6104,6 +6104,8 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p,
 	  bool is_null = false;
 	  if (slot->n_args > 0 && !eb_rtf_load_args (plan, batch, slot, r))
 	    {
+	      /* only this filter goes to the row path from here on, the other terms stay in the batch */
+	      slot->entry->in_batch = false;
 	      return eb_fallback (plan, "undecodable runtime filter key");
 	    }
 	  for (int k = 0; k < slot->key_cnt; k++)
@@ -6196,7 +6198,7 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
 	  const EB_RTF_SLOT *slot = &plan->rtfs[slot_idx];
 	  int rc;
 
-	  if (!slot->entry->active)
+	  if (!slot->entry->active || !slot->entry->in_batch)
 	    {
 	      continue;
 	    }
