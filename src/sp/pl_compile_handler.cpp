@@ -70,6 +70,7 @@ namespace cubpl
 	cubpacking::unpacker unpacker (response_blk);
 	unpacker.unpack_int (code);
 	(void) m_stack->read_payload_block (unpacker);
+	error_code = unpacker.get_error_code ();
       }
 
     return error_code;
@@ -141,7 +142,7 @@ namespace cubpl
 		  }
 		else
 		  {
-		    create_error_response (out_blk, error_code);
+		    create_error_response (out_blk, ER_FAILED);
 		  }
 	      }
 	    else if (code == METHOD_REQUEST_SQL_SEMANTICS)

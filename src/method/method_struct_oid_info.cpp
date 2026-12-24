@@ -306,6 +306,7 @@ namespace cubmethod
   {
     oid = OID_INITIALIZER;
     index = -1;
+    db_make_null (&value);	/* unpack () may fail before it sets the value, and the destructor clears it */
   }
 
   collection_cmd_request::~collection_cmd_request()
