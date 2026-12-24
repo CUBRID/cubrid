@@ -2308,6 +2308,13 @@ disk_add_volume (THREAD_ENTRY * thread_p, DBDEF_VOL_EXT_INFO * extinfo, VOLID * 
       return error_code;
     }
 
+  if (extinfo->voltype == DB_PERMANENT_VOLTYPE)
+    {
+      /* undo of recovery needs a new volume while the deletion of this volume id is still pending. a volume is deleted
+       * with no other transaction active, so the deletion was decided before the one that is undone now started */
+      disk_rv_finish_pending_delete_volume (thread_p, volid);
+    }
+
   /* make sure the total and max size are rounded */
   extinfo->nsect_max = DISK_SECTS_ROUND_UP (extinfo->nsect_max);
   extinfo->nsect_total = DISK_SECTS_ROUND_UP (extinfo->nsect_total);
@@ -2739,6 +2746,10 @@ disk_volume_is_empty (THREAD_ENTRY * thread_p, VOLID volid)
  * finished; otherwise the deletion was rolled back and the volume is mounted and cached again. when redo meets the
  * creation of a new volume with the same id first, that proves the deletion was decided, so it is finished right there
  * (disk_rv_redo_dboutside_newvol).
+ *
+ * restoredb may replay the deletion with the volume restored, mounted and cached. undo may allocate pages, and they must
+ * not go to a volume that is about to be removed: disk_rv_exclude_pending_delete_volume takes the noted volumes out of
+ * disk cache before undo, and disk_add_volume finishes the pending deletion before it takes the same id.
 
  */
 
@@ -2876,7 +2887,12 @@ disk_unlink_volume (THREAD_ENTRY * thread_p, VOLID volid)
       return error_code;
     }
 
-  (void) dwb_synchronize (thread_p, fileio_get_volume_descriptor (volid), NULL);
+  /* the file is removed after this and cannot come back, so the link must be known to be on disk */
+  if (dwb_synchronize (thread_p, fileio_get_volume_descriptor (volid), NULL) == NULL_VOLDES)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
   return NO_ERROR;
 }
 #endif /* !SERVER_MODE */
@@ -3333,6 +3349,35 @@ disk_rv_finish_pending_delete_volume (THREAD_ENTRY * thread_p, VOLID volid)
       memmove (disk_Delvol_pending, disk_Delvol_pending + nfinish,
 	       sizeof (DISK_DELVOL_PENDING) * (disk_Delvol_pending_count - nfinish));
       disk_Delvol_pending_count -= nfinish;
+    }
+}
+
+/*
+ * disk_rv_exclude_pending_delete_volume () - after redo and before undo, take the volumes noted by redo out of disk
+ *                                            cache, so that undo cannot reserve sectors in them or extend them
+ *
+ * return        : void
+ * thread_p (in) : thread entry
+ *
+ * note: if undo rolls the deletion back, disk_delete_volume_rollback caches the volume again.
+ */
+void
+disk_rv_exclude_pending_delete_volume (THREAD_ENTRY * thread_p)
+{
+  int i;
+
+  if (disk_Delvol_pending_count == 0)
+    {
+      return;
+    }
+
+  /* the largest id first: a volume leaves the disk cache only as the last permanent one */
+  qsort (disk_Delvol_pending, disk_Delvol_pending_count, sizeof (DISK_DELVOL_PENDING),
+	 disk_delvol_pending_compare_desc);
+
+  for (i = 0; i < disk_Delvol_pending_count; i++)
+    {
+      disk_cache_remove_volume (thread_p, disk_Delvol_pending[i].volid);
     }
 }
 

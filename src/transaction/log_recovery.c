@@ -947,6 +947,9 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 
   boot_reset_db_parm (thread_p);
 
+  /* undo may allocate pages; not in the volumes whose deletion was noted by redo */
+  disk_rv_exclude_pending_delete_volume (thread_p);
+
   /* Undo phase */
   log_Gl.rcv_phase = LOG_RECOVERY_UNDO_PHASE;
 
