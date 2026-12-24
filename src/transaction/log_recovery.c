@@ -6018,6 +6018,27 @@ log_recovery_resetlog (THREAD_ENTRY * thread_p, const LOG_LSA * new_append_lsa, 
 #define LOG_LSA_OFFSET_SAFE_STEP 8192
 
 /*
+ * log_add_align_in_steps - ADVANCE OVER DATA THAT CAN BE LARGER THAN THE LSA OFFSET FIELD
+ *
+ * return: nothing
+ *
+ *   size(in): Length of the data
+ *   log_lsa(in/out): Log address to advance
+ *   log_pgptr(in/out): Log page of log_lsa
+ */
+static void
+log_add_align_in_steps (THREAD_ENTRY * thread_p, size_t size, LOG_LSA * log_lsa, LOG_PAGE * log_pgptr)
+{
+  while (size > 0)
+    {
+      size_t step = (size < LOG_LSA_OFFSET_SAFE_STEP) ? size : LOG_LSA_OFFSET_SAFE_STEP;
+
+      LOG_READ_ADD_ALIGN (thread_p, step, log_lsa, log_pgptr);
+      size -= step;
+    }
+}
+
+/*
  * log_startof_nxrec - FIND START OF NEXT RECORD (USED FOR PARTIAL RECOVERY)
  *
  * return: lsa or NULL in case of error
@@ -6057,7 +6078,6 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
   unsigned int nlocks;
   int gtrinfo_length;
   int repl_log_length;
-  size_t size;
 
   aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
 
@@ -6254,7 +6274,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
 	    undo_size = sysop_start_postpone->sysop_end.mvcc_undo.undo.length;
 	  }
 	LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_SYSOP_START_POSTPONE), &log_lsa, log_pgptr);
-	LOG_READ_ADD_ALIGN (thread_p, undo_size, &log_lsa, log_pgptr);
+	log_add_align_in_steps (thread_p, undo_size, &log_lsa, log_pgptr);
       }
       break;
 
@@ -6277,7 +6297,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
 	    undo_size = sysop_end->mvcc_undo.undo.length;
 	  }
 	LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_SYSOP_END), &log_lsa, log_pgptr);
-	LOG_READ_ADD_ALIGN (thread_p, undo_size, &log_lsa, log_pgptr);
+	log_add_align_in_steps (thread_p, undo_size, &log_lsa, log_pgptr);
       }
       break;
 
@@ -6324,14 +6344,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
 
       if (nlocks > 0)
 	{
-	  size = nlocks * sizeof (LK_ACQ_LOCK);
-	  while (size > 0)
-	    {
-	      size_t step = (size < LOG_LSA_OFFSET_SAFE_STEP) ? size : LOG_LSA_OFFSET_SAFE_STEP;
-
-	      LOG_READ_ADD_ALIGN (thread_p, step, &log_lsa, log_pgptr);
-	      size -= step;
-	    }
+	  log_add_align_in_steps (thread_p, nlocks * sizeof (LK_ACQ_LOCK), &log_lsa, log_pgptr);
 	}
       break;
 
