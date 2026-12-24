@@ -106,6 +106,8 @@ class server_monitor
     void produce_job (job_type job_type, int pid, const std::string &exec_path, const std::string &args,
 		      const std::string &server_name);
 
+    int get_reviving_pid (const std::string &server_name);
+
     void consume_job (job &consune_job);
     void process_job (job &consume_job);
 
@@ -168,13 +170,15 @@ class server_monitor
     std::unique_ptr<std::thread> m_monitoring_thread;                   // monitoring thread
     std::queue<job> m_job_queue;                                        // job queue for monitoring thread
     bool m_thread_shutdown;                                             // flag to shutdown monitoring thread
-    std::mutex m_server_monitor_mutex;                                  // lock that syncs m_job_queue and m_thread_shutdown
+    std::unordered_map <std::string, int> m_reviving_pids;              // pids of revived servers not registered yet
+    std::mutex m_server_monitor_mutex;                                  // lock that syncs m_job_queue, m_thread_shutdown and m_reviving_pids
     std::condition_variable m_monitor_cv_consumer;                      // condition variable for m_job_queue empty check
     sigset_t m_child_sigmask;                                           // signal mask a revived server starts with
 
     void start_monitoring_thread ();
     void stop_monitoring_thread ();
     void server_monitor_thread_worker ();
+    void set_reviving_pid (const std::string &server_name, int pid);
 };
 
 extern std::unique_ptr<server_monitor> master_Server_monitor;

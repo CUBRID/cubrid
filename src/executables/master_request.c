@@ -630,19 +630,24 @@ css_process_kill_immediate (CSS_CONN_ENTRY * conn, unsigned short request_id, ch
  *   server_name(in)
  *
  * Note: The monitor stops reviving the server, and sends SIGTERM to a revived server that has not connected yet.
+ *       The reply is the pid of that revived server, or 0 if there is none, so that the client can wait for its end.
  *       A server that has connected to the master is sent a shutdown.
  */
 static void
 css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short request_id, char *server_name)
 {
+  int reply = htonl (0);
+
 #if !defined(WINDOWS)
   SOCKET_QUEUE_ENTRY *temp;
   char buffer[MASTER_TO_SRV_MSG_SIZE];
 
   if (!auto_Restart_server)
     {
-      return;
+      goto send_reply;
     }
+
+  reply = htonl (master_Server_monitor->get_reviving_pid (server_name));
 
   /* Queue it before the shutdown, so that the monitor ignores the revive request for the exit of the server.
    * The monitor sends SIGTERM to a server that has not connected yet (being revived). */
@@ -667,7 +672,13 @@ css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short requ
 	  css_process_start_shutdown (temp, 0, buffer);
 	}
     }
+
+send_reply:
 #endif
+  if (css_send_data (conn, request_id, (char *) &reply, sizeof (int)) != NO_ERRORS)
+    {
+      css_cleanup_info_connection (conn);
+    }
 }
 
 /*

@@ -155,6 +155,8 @@ server_monitor::register_server_entry (int pid, const std::string &exec_path, co
 {
   auto entry = m_server_entry_map.find (server_name);
 
+  set_reviving_pid (server_name, 0);
+
   if (entry != m_server_entry_map.end () && entry->second.get_stop_requested ())
     {
       bool is_stopped_process = (pid == entry->second.get_pid ());
@@ -260,6 +262,9 @@ server_monitor::revive_server (const std::string &server_name, int pid)
 	  return;
 	}
 
+      /* the process has exited */
+      set_reviving_pid (server_name, 0);
+
       if (entry->second.get_stop_requested ())
 	{
 	  /* the revived process ended on the stop request, or the fork for it failed. keep the entry: master may have
@@ -304,6 +309,7 @@ server_monitor::revive_server (const std::string &server_name, int pid)
 	  else
 	    {
 	      entry->second.set_pid (out_pid);
+	      set_reviving_pid (server_name, out_pid);
 	      /* record the revive time now, not only when the revived server registers. otherwise a revived server
 	       * that exits before registering (e.g. it cannot register to master) is revived again and again. */
 	      entry->second.set_last_revived_time (std::chrono::steady_clock::now ());
@@ -364,6 +370,7 @@ server_monitor::check_server_revived (const std::string &server_name, int pid)
 			    "[Server Monitor] [%s] Failed to revive server due to unknown error from kill() function. It will no longer be revived automatically. (pid : %d)",
 			    entry->first.c_str(), entry->second.get_pid());
 	      kill (entry->second.get_pid (), SIGKILL);
+	      set_reviving_pid (server_name, 0);
 	      m_server_entry_map.erase (entry);
 	    }
 	}
@@ -438,6 +445,39 @@ server_monitor::produce_job (job_type job_type, int pid, const std::string &exec
 {
   produce_job_internal (job_type, pid, exec_path, args, server_name);
   m_monitor_cv_consumer.notify_all();
+}
+
+/*
+ * get_reviving_pid () - pid of the revived process of a server that has not registered yet
+ *   return: pid, or 0 if there is no such process
+ *
+ * Note: any thread may call it. m_server_entry_map belongs to the monitoring thread.
+ */
+int
+server_monitor::get_reviving_pid (const std::string &server_name)
+{
+  std::lock_guard<std::mutex> lock (m_server_monitor_mutex);
+  auto reviving = m_reviving_pids.find (server_name);
+
+  return reviving != m_reviving_pids.end () ? reviving->second : 0;
+}
+
+/*
+ * set_reviving_pid () - set the pid that get_reviving_pid () returns. 0 when the process has registered or exited.
+ */
+void
+server_monitor::set_reviving_pid (const std::string &server_name, int pid)
+{
+  std::lock_guard<std::mutex> lock (m_server_monitor_mutex);
+
+  if (pid > 0)
+    {
+      m_reviving_pids[server_name] = pid;
+    }
+  else
+    {
+      m_reviving_pids.erase (server_name);
+    }
 }
 
 void
