@@ -3501,13 +3501,13 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
    * is none. The list is sorted by weight level 1 first, so an item equal to its successor on that level has the same
    * 'next' as the successor */
   next_pos = coll_key_list[coll_key_list_cnt - 1];
-  for (i = coll_key_list_cnt - 2; i >= 0; i--)
+  for (i = coll_key_list_cnt - 1; i >= 0; i--)
     {
       UCA_COLL_KEY curr_key;
       UCA_COLL_KEY next_key;
       unsigned int curr_pos = coll_key_list[i];
 
-      if (uca_comp_func_coll_list_exp (&curr_pos, &coll_key_list[i + 1]) < 0)
+      if (i < coll_key_list_cnt - 1 && uca_comp_func_coll_list_exp (&curr_pos, &coll_key_list[i + 1]) < 0)
 	{
 	  next_pos = coll_key_list[i + 1];
 	}
@@ -3534,21 +3534,6 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
     }
 
   uca_tailoring_options = saved_uca_opt;
-
-  /* set next for last key to itself */
-  {
-    UCA_COLL_KEY curr_key;
-    unsigned int curr_pos = coll_key_list[coll_key_list_cnt - 1];
-    if (INTL_IS_NEXT_CONTR (curr_pos))
-      {
-	make_coll_key (&curr_key, COLL_KEY_TYPE_CONTR, INTL_GET_NEXT_CONTR_ID (curr_pos));
-      }
-    else
-      {
-	make_coll_key (&curr_key, COLL_KEY_TYPE_CP, curr_pos);
-      }
-    set_next_value_for_coll_key (lc, &curr_key, &curr_key);
-  }
 
   if (lc->opt_coll.count_contr > 0)
     {
