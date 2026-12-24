@@ -5566,6 +5566,80 @@ pt_remove_cast_wrap_for_dblink (PARSER_CONTEXT * parser, PT_NODE * old_node, voi
   return new_node;
 }
 
+/* what mq_dblink_name_remote_col () walks with */
+typedef struct mq_dblink_remote_cols MQ_DBLINK_REMOTE_COLS;
+struct mq_dblink_remote_cols
+{
+  PT_DBLINK_INFO *di;		/* the remote query */
+  int unnamed;			/* how many references found no remote column to name */
+};
+
+/*
+ * mq_dblink_remote_col_name () - the name the remote gave the column a reference of a pushed condition names
+ *   return: the remote's name, NULL when it cannot be named
+ *   di(in): the remote query
+ *   col_name(in): the reference
+ *
+ * Note: the condition refers to the columns of the remote text by the names the remote gave them (the column
+ *   list it reported when the statement was compiled), delimited.  The reference is first found in the
+ *   spec's column list (di->cols), as it was bound.  Over table@server the column is then looked up by the
+ *   name listed there, which pt_check_column_list () gave as the remote reads it: a correlated key is taken
+ *   before the statement is rewritten, still spelled as written, and on a remote that folds a name to upper
+ *   case (Oracle) its own spelling may be another column's.  Over DBLINK (server, '...') AS t (...) it is
+ *   looked up by its position in the list after AS.  A reference that finds no column, or one whose name
+ *   another column of the remote also answers to, is counted in unnamed: the condition is then not sent.
+ */
+static const char *
+mq_dblink_remote_col_name (const PT_DBLINK_INFO * di, const char *col_name)
+{
+  PT_NODE *col;
+  const char *listed = NULL;
+  int idx = -1, cnt = 0;
+
+  for (col = di->cols; col != NULL; col = col->next, cnt++)
+    {
+      if (idx < 0 && col->node_type == PT_ATTR_DEF && col->info.attr_def.attr_name != NULL
+	  && intl_identifier_casecmp (col->info.attr_def.attr_name->info.name.original, col_name) == 0)
+	{
+	  idx = cnt;
+	  listed = col->info.attr_def.attr_name->info.name.original;
+	}
+    }
+
+  if (di->remote_table_name != NULL && di->remote_table_name[0] != '\0')
+    {
+      return pt_dblink_get_remote_col_name (di->remote_col_list, (listed != NULL) ? listed : col_name);
+    }
+  return pt_dblink_get_remote_col_name_at (di->remote_col_list, idx, cnt);
+}
+
+/*
+ * mq_dblink_name_remote_col () - walker: respell each column reference with mq_dblink_remote_col_name ()
+ *   arg(in/out): MQ_DBLINK_REMOTE_COLS
+ */
+static PT_NODE *
+mq_dblink_name_remote_col (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  MQ_DBLINK_REMOTE_COLS *rc = (MQ_DBLINK_REMOTE_COLS *) arg;
+  const char *remote_name;
+
+  if (node->node_type != PT_NAME || node->info.name.original == NULL)
+    {
+      return node;
+    }
+
+  remote_name = mq_dblink_remote_col_name (rc->di, node->info.name.original);
+  if (remote_name == NULL)
+    {
+      rc->unnamed++;
+      return node;
+    }
+
+  node->info.name.original = pt_append_string (parser, NULL, remote_name);
+  PT_NAME_INFO_SET_FLAG (node, PT_NAME_INFO_REMOTE_STORED);
+  return node;
+}
+
 /*
  * pt_copypush_terms() - push sargable term into the derived subquery
  *   return:
@@ -5585,6 +5659,7 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
   PARSER_VARCHAR *rewritten = NULL;
   PARSER_VARCHAR *pushed_pred, *query_str, *col_list;
   unsigned int save_custom;
+  int save_quote_dbms_type;
   int max_pred_order;
 
   if (query == NULL || term_list == NULL)
@@ -5623,7 +5698,9 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
       break;
     case PT_DBLINK_TABLE:
 
-      if (pt_check_dblink_column_alias (parser, query) != NO_ERROR)
+      /* without the remote's column list the condition names the columns as the statement does, which the
+       * column list after AS has to repeat */
+      if (query->info.dblink_table.remote_dbms_type == 0 && pt_check_dblink_column_alias (parser, query) != NO_ERROR)
 	{
 	  return;
 	}
@@ -5640,7 +5717,32 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
       save_custom = parser->custom_print;
       parser->custom_print |=
 	PT_CONVERT_RANGE | PT_SUPPRESS_RESOLVED | PT_PRINT_NO_HOST_VAR_INDEX | PT_PRINT_SUPPRESS_FOR_DBLINK;
+      /* a pushed condition refers to the columns of the remote text by name (mq_dblink_name_remote_col ()) */
+      save_quote_dbms_type = parser->dblink_quote_dbms_type;
+      if (query->info.dblink_table.remote_dbms_type != 0)
+	{
+	  MQ_DBLINK_REMOTE_COLS rc = { &query->info.dblink_table, 0 };
+
+	  (void) parser_walk_tree (parser, query->info.dblink_table.pushed_pred, mq_dblink_name_remote_col, &rc,
+				   NULL, NULL);
+	  if (rc.unnamed > 0)
+	    {
+	      /* a column the remote cannot be told to compare: the conditions stay local only (they were
+	       * copied, not moved).  A correlated key still goes, as when there is no condition to push. */
+	      parser_free_tree (parser, query->info.dblink_table.pushed_pred);
+	      query->info.dblink_table.pushed_pred = NULL;
+	      if (query->info.dblink_table.corr_key_count > 0 && !query->info.dblink_table.corr_sql_built
+		  && !mq_dblink_append_corr_pred_sql (parser, &query->info.dblink_table))
+		{
+		  mq_dblink_clear_corr_keys (parser, &query->info.dblink_table);
+		}
+	      parser->custom_print = save_custom;
+	      return;
+	    }
+	  parser->dblink_quote_dbms_type = query->info.dblink_table.remote_dbms_type;
+	}
       pushed_pred = pt_print_and_list (parser, query->info.dblink_table.pushed_pred);
+      parser->dblink_quote_dbms_type = save_quote_dbms_type;
 
       /* wrapped query SELECT * FROM */
       rewritten = pt_append_bytes (parser, rewritten, "SELECT * FROM (", 15);
@@ -7012,6 +7114,34 @@ mq_dblink_extract_col_name (PARSER_CONTEXT * parser, PT_NODE * remote_col)
   return pt_append_string (parser, NULL, original);
 }
 
+/* The column name of a correlated key as the remote text spells it (mq_dblink_name_remote_col ()).  NULL when
+ * it cannot be spelled. */
+static const char *
+mq_dblink_corr_col_sql (PARSER_CONTEXT * parser, const PT_DBLINK_INFO * di, const char *col_name)
+{
+  const char *remote_name;
+  PARSER_VARCHAR *v;
+
+  if (col_name == NULL || di->remote_dbms_type == 0)
+    {
+      return col_name;
+    }
+
+  remote_name = mq_dblink_remote_col_name (di, col_name);
+  if (remote_name == NULL)
+    {
+      /* no remote column to name: the key is not pushed */
+      return NULL;
+    }
+
+  v = pt_append_dblink_identifier (parser, NULL, di->remote_dbms_type, remote_name, INTL_DBLINK_NAME_STORED);
+  if (v == NULL || pt_has_error (parser))
+    {
+      return NULL;
+    }
+  return (const char *) pt_get_varchar_bytes (v);
+}
+
 /* Build base PARSER_VARCHAR for di->rewritten when NULL.
  * Always wraps the original SQL as a subquery so that WHERE can be safely appended
  * regardless of ORDER BY / GROUP BY / HAVING / LIMIT in the original SQL.
@@ -7056,10 +7186,7 @@ mq_dblink_build_rewritten_base_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di
  *  (2) mq_copypush_sargable_terms_helper [pure-corr path]: no non-corr terms pushed
  *      → builds "SELECT * FROM (...) cublink WHERE col = ?" from scratch.
  * di->rewritten != NULL → appends AND.  di->rewritten == NULL → builds base SQL + WHERE.
- *
- * TODO: Column name is appended unquoted.  Quoting makes identifiers case-sensitive, but
- *       unquoted identifiers are normalized differently by DB (Oracle: uppercase, CUBRID/PostgreSQL:
- *       lowercase).  Remote DB type is unknown at XASL generation, so proper quoting is deferred. */
+ * The column name is appended as mq_dblink_corr_col_sql () spelled it. */
 static bool
 mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
 {
@@ -7148,7 +7275,8 @@ mq_dblink_find_corr_key_term (PARSER_CONTEXT * parser, PT_NODE * statement, PT_N
     {
       if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
 	{
-	  col = mq_dblink_extract_col_name (parser, remote);
+	  /* the key name is kept as the remote text spells it (mq_dblink_corr_col_sql ()) */
+	  col = mq_dblink_corr_col_sql (parser, dinfo, mq_dblink_extract_col_name (parser, remote));
 	  if (col != NULL && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
 	    {
 	      return term;
@@ -7323,6 +7451,8 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
   PT_NODE *save_next, *in_spec;
   bool is_outer_joined;
   bool has_analytic;
+  PT_NODE **marked = NULL;	/* terms marked copy-pushed into a dblink spec */
+  int marked_cnt = 0;
 
   /* init */
   push_term_list = NULL;
@@ -7390,6 +7520,11 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 
   /* term(predicate) check */
   in_spec = statement->info.query.q.select.from;
+  if (subquery->node_type == PT_DBLINK_TABLE)
+    {
+      marked = (PT_NODE **) parser_alloc (parser, (pt_length_of_list (statement->info.query.q.select.where) + 1)
+					  * sizeof (PT_NODE *));
+    }
   for (term = statement->info.query.q.select.where; term; term = term->next)
     {
       /* check for dblink's function term */
@@ -7461,6 +7596,10 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	      if (!is_outer_joined)
 		{
 		  PT_EXPR_INFO_SET_FLAG (term, PT_EXPR_INFO_COPYPUSH);
+		  if (marked != NULL)
+		    {
+		      marked[marked_cnt++] = term;
+		    }
 		}
 	      PT_EXPR_INFO_CLEAR_FLAG (new_term, PT_EXPR_INFO_COPYPUSH);
 	      mq_clear_or_derived_marks (new_term);
@@ -7479,6 +7618,15 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
     {
       /* copy and push term in new_query's search condition */
       (void) pt_copypush_terms (parser, spec, subquery, push_term_list, infop->type);
+
+      /* the remote was not given the terms (a column it cannot name): they stay in the main query */
+      if (marked != NULL && subquery->info.dblink_table.pushed_pred == NULL)
+	{
+	  while (marked_cnt > 0)
+	    {
+	      PT_EXPR_INFO_CLEAR_FLAG (marked[--marked_cnt], PT_EXPR_INFO_COPYPUSH);
+	    }
+	}
 
       if (push_correlated_cnt)
 	{
@@ -9918,6 +10066,7 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	      if (ncorr == 1)
 		{
 		  const char *corr_col = mq_dblink_extract_col_name (parser, remote_expr);
+		  const char *corr_col_sql = mq_dblink_corr_col_sql (parser, dinfo, corr_col);
 
 		  /* Cross-codeset guard: a character key whose remote-side codeset differs
 		   * from the local outer codeset must not be pushed.  The outer value is bound as
@@ -9947,14 +10096,16 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		       * refuses it in cgw_is_support_datatype ()), and outer_expr is a resolved
 		       * column reference whose collation the semantic check already matched against
 		       * the remote column. */
-		      int remote_cs = pt_dblink_get_remote_col_charset (dinfo->remote_col_list, corr_col);
+		      int remote_cs = (corr_col == NULL) ? -1
+			: pt_dblink_get_remote_col_charset (dinfo->remote_col_list,
+							    mq_dblink_remote_col_name (dinfo, corr_col));
 		      int outer_cs = (outer_expr->data_type != NULL) ? outer_expr->data_type->info.data_type.units : -1;
 		      cross_codeset = (remote_cs < 0 || outer_cs < 0 || remote_cs != outer_cs);
 		    }
 
-		  if (corr_col != NULL && !cross_codeset)
+		  if (corr_col != NULL && corr_col_sql != NULL && !cross_codeset)
 		    {
-		      dinfo->corr_key_col_names[dinfo->corr_key_count] = corr_col;
+		      dinfo->corr_key_col_names[dinfo->corr_key_count] = corr_col_sql;
 		      dinfo->corr_key_count++;
 		    }
 		  /* else: cross-codeset key, or no column name -> leave keys cleared (already

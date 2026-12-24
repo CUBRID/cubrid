@@ -36,6 +36,7 @@
 #include "broker_config.h"
 #include "broker_cas_cci.h"
 #include "cas_cgw_execute.h"
+#include "intl_support.h"
 
 #ifndef WINDOWS
 #include <iconv.h>
@@ -1924,21 +1925,19 @@ cgw_qualifier_is_catalog (SQLHDBC hdbc)
  *   count(in): number of rows
  *
  * Note: invisible columns never appear in "SELECT *", so they are selected by name.
- *   Identifiers are quoted with the driver's quote character to keep names that are
- *   reserved words or case sensitive resolvable.
+ *   Each name is written as the remote stores it (intl_identifier_write_for_dblink ()),
+ *   so a reserved word, a case sensitive name or one holding the delimiter resolves.
  */
 static int
 cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA_ATTR * attrs, int count)
 {
   SQLHSTMT hstmt = SQL_NULL_HSTMT;
   SQLRETURN rc;
-  SQLCHAR quote[8] = { '\0' };
-  SQLSMALLINT quote_len = 0, num_cols = 0;
+  SQLSMALLINT num_cols = 0;
   T_ODBC_COL_INFO col_info;
   char *sql = NULL, *p;
   size_t sql_len;
-  int i, c, num_invisible = 0, err = ER_FAILED;
-  char quote_ch = '\0';
+  int i, c, n, num_invisible = 0, err = ER_FAILED;
 
   for (i = 0; i < count; i++)
     {
@@ -1956,14 +1955,8 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
   /* an error left set on return is this describe's own ODBC failure, nothing earlier */
   er_clear ();
 
-  if (SQL_SUCCEEDED (SQLGetInfo (hdbc, SQL_IDENTIFIER_QUOTE_CHAR, quote, sizeof (quote), &quote_len))
-      && quote[0] != ' ')
-    {
-      quote_ch = (char) quote[0];
-    }
-
-  /* "SELECT " + per column (2 quotes + name + ", ") + " FROM " + table + NUL */
-  sql_len = COL_NAME_LEN + 4;
+  /* "SELECT " + per column (every byte doubled + 2 delimiters + ", ") + " FROM " + table + NUL */
+  sql_len = 2 * COL_NAME_LEN + 4;
   sql_len = strlen (table_name) + sql_len * num_invisible + 32;
   sql = (char *) MALLOC (sql_len);
   if (sql == NULL)
@@ -1979,15 +1972,16 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
 	  continue;
 	}
 
-      if (quote_ch != '\0')
+      p += snprintf (p, sql_len - (size_t) (p - sql), "%s", (c++ > 0) ? ", " : "");
+      n = intl_identifier_write_for_dblink (cgw_get_dbms_type (), NULL, INTL_DBLINK_NAME_BARE, attrs[i].attr_name,
+					    INTL_DBLINK_NAME_STORED, p, (int) (sql_len - (size_t) (p - sql)));
+      if (n < 0)
 	{
-	  p += snprintf (p, sql_len - (size_t) (p - sql), "%s%c%s%c", (c++ > 0) ? ", " : "", quote_ch,
-			 attrs[i].attr_name, quote_ch);
+	  cas_log_write (0, false, "cgw_schema_info: invisible column %s of %s cannot be written for the remote (%d)",
+			 attrs[i].attr_name, table_name, n);
+	  goto end;
 	}
-      else
-	{
-	  p += snprintf (p, sql_len - (size_t) (p - sql), "%s%s", (c++ > 0) ? ", " : "", attrs[i].attr_name);
-	}
+      p += n;
     }
   /* WHERE 1=0: only the description is wanted, and a driver that describes on execute
    * (cgw_get_num_cols ()) then runs it without producing a row */
