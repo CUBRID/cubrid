@@ -586,6 +586,12 @@ namespace cubmethod
 	DB_DATE date;
 	cubmem::extensible_block blk { cubmem::PRIVATE_BLOCK_ALLOCATOR };
 	deserializator.unpack_string_to_memblock (blk);
+	if (deserializator.has_error ())
+	  {
+	    /* the string is empty because the input ended: keep that error, do not convert */
+	    db_make_null (v);
+	    return;
+	  }
 	if (db_string_to_date (blk.get_ptr (), &date) != NO_ERROR)
 	  {
 	    assert (false);
@@ -603,6 +609,12 @@ namespace cubmethod
 	DB_TIME time;
 	cubmem::extensible_block blk { cubmem::PRIVATE_BLOCK_ALLOCATOR };
 	deserializator.unpack_string_to_memblock (blk);
+	if (deserializator.has_error ())
+	  {
+	    /* the string is empty because the input ended: keep that error, do not convert */
+	    db_make_null (v);
+	    return;
+	  }
 	if (db_string_to_time (blk.get_ptr (), &time) != NO_ERROR)
 	  {
 	    assert (false);
@@ -620,6 +632,12 @@ namespace cubmethod
 	DB_TIMESTAMP timestamp;
 	cubmem::extensible_block blk { cubmem::PRIVATE_BLOCK_ALLOCATOR };
 	deserializator.unpack_string_to_memblock (blk);
+	if (deserializator.has_error ())
+	  {
+	    /* the string is empty because the input ended: keep that error, do not convert */
+	    db_make_null (v);
+	    return;
+	  }
 	if (db_string_to_timestamp (blk.get_ptr (), &timestamp) != NO_ERROR)
 	  {
 	    assert (false);
@@ -637,6 +655,12 @@ namespace cubmethod
 	DB_DATETIME datetime;
 	cubmem::extensible_block blk { cubmem::PRIVATE_BLOCK_ALLOCATOR };
 	deserializator.unpack_string_to_memblock (blk);
+	if (deserializator.has_error ())
+	  {
+	    /* the string is empty because the input ended: keep that error, do not convert */
+	    db_make_null (v);
+	    return;
+	  }
 	if (db_string_to_datetime (blk.get_ptr (), &datetime) != NO_ERROR)
 	  {
 	    assert (false);

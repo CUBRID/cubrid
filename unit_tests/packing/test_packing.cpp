@@ -744,6 +744,50 @@ namespace test_packing
     }
 
     static int
+    case_exact_size_is_accepted ()
+    {
+      /* well-formed input that ends at the last byte of the buffer: the checks must not reject the boundary values */
+      const size_t lengths[] = { 0, 1, 254, 255, 256 };
+      for (size_t len : lengths)
+	{
+	  const std::string in (len, 'a');
+	  const std::vector<int> no_ints;
+	  /* the count keeps the total a multiple of 8: the buffer ends at a page, so its start is aligned as packed */
+	  const std::vector<int> ints (len < 4 ? 4 : 3, 5);
+	  cubpacking::packer pk;
+	  cubmem::extensible_block eb;
+	  pk.set_buffer_and_pack_all (eb, no_ints, ints, 7);
+	  const size_t string_offset = pk.get_current_size ();
+	  pk.set_buffer_and_pack_all (eb, no_ints, ints, 7, in);
+	  const size_t size = pk.get_current_size ();
+	  if (size % 8 != 0)
+	    {
+	      return SETUP_FAILED;
+	    }
+
+	  char *buf = tail_buffer (eb.get_ptr (), size);
+	  cubpacking::unpacker up (buf, size);
+	  std::vector<int> out_no_ints, out_ints;
+	  int i = 0;
+	  std::string out;
+	  up.unpack_all (out_no_ints, out_ints, i, out);
+	  if (up.has_error () || !out_no_ints.empty () || out_ints != ints || i != 7 || out != in)
+	    {
+	      return 1;
+	    }
+
+	  /* without the last byte of the string it must be an error; the length takes 1 byte, or 8 from 255 bytes on */
+	  cubpacking::unpacker cut (buf, string_offset + (len < 255 ? 1 : 8) + len - 1);
+	  cut.unpack_all (out_no_ints, out_ints, i, out);
+	  if (!cut.has_error ())
+	    {
+	      return 1;
+	    }
+	}
+      return 0;
+    }
+
+    static int
     run_case (const char *name, int (*fn) ())
     {
       pid_t pid = fork ();
@@ -822,6 +866,7 @@ namespace test_packing
     failed += malformed::run_case ("buffer_length_negative", malformed::case_buffer_length_negative);
     failed += malformed::run_case ("c_string_longer_than_buffer", malformed::case_c_string_longer_than_buffer);
     failed += malformed::run_case ("caller_error_is_kept", malformed::case_caller_error_is_kept);
+    failed += malformed::run_case ("exact_size_is_accepted", malformed::case_exact_size_is_accepted);
     return failed == 0 ? NO_ERROR : ER_FAILED;
 #endif /* WINDOWS */
   }

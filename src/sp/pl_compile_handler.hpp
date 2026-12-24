@@ -46,10 +46,11 @@ namespace cubpl
 
       int compile (const compile_request &req, cubmem::extensible_block &out_blk);
 
+      /* the response of a compile that ended with an error: the client takes an empty one as a receive failure */
+      static void create_error_response (cubmem::extensible_block &res, int error_code);
+
     private:
       int read_request (cubmem::block &response_blk, int &code);
-
-      void create_error_response (cubmem::extensible_block &res, int error_code);
 
       execution_stack *m_stack;
   };

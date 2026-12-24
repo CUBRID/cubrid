@@ -14815,9 +14815,10 @@ splcsql_transfer_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   cubmem::extensible_block ext_blk;
   if (unpacker.has_error ())
     {
-      /* a malformed request: the error is set, sent as by any request */
-      error = er_errid ();
+      /* a malformed request: the error is set, sent as by any request and in the response */
+      error = unpacker.get_error_code ();
       (void) return_error_to_client (thread_p, rid);
+      cubpl::compile_handler::create_error_response (ext_blk, error);
     }
   else
     {

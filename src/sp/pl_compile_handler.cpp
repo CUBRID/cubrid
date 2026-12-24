@@ -152,8 +152,9 @@ namespace cubpl
 		respone_unpacker.unpack_all (request);
 		if (respone_unpacker.has_error ())
 		  {
-		    /* a malformed request from the Java side: end the compile as a failed send to the client does */
-		    error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+		    /* a malformed request from the Java side: end the compile and send the error */
+		    error_code = respone_unpacker.get_error_code ();
+		    create_error_response (out_blk, error_code);
 		  }
 		else
 		  {
@@ -167,8 +168,9 @@ namespace cubpl
 		respone_unpacker.unpack_all (request);
 		if (respone_unpacker.has_error ())
 		  {
-		    /* a malformed request from the Java side: end the compile as a failed send to the client does */
-		    error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+		    /* a malformed request from the Java side: end the compile and send the error */
+		    error_code = respone_unpacker.get_error_code ();
+		    create_error_response (out_blk, error_code);
 		  }
 		else
 		  {
