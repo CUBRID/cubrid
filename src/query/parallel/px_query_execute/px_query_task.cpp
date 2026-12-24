@@ -25,6 +25,7 @@
 #include "perf_monitor.h"
 #include "query_executor.h"
 #include "runtime_memory.h"
+#include "session.h"
 
 #if !defined(NDEBUG)
 #include <unistd.h>
@@ -204,6 +205,11 @@ namespace parallel_query_execute
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	      }
+	  }
+	if (rtmem_account_ends_statement (rtmem_account))
+	  {
+	    /* before the interrupt below, which would end a PL call around the statement as a cancelled one */
+	    session_end_pl_call_for_rtmem_limit (cur_thread_p, rtmem_account_get_abort_bytes (rtmem_account));
 	  }
 	err_code = error_messages_p->move_top_error_message_to_this();
 	if (interrupt_p->get_code() == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)

@@ -209,6 +209,7 @@ extern void rtmem_account_unref (rtmem_query_account_t * acc);
 extern void rtmem_account_add_tunable (rtmem_query_account_t * acc, int64_t delta_bytes);
 extern bool rtmem_account_is_aborted (const rtmem_query_account_t * acc);
 extern bool rtmem_account_was_aborted (const rtmem_query_account_t * acc);
+extern bool rtmem_account_ends_statement (const rtmem_query_account_t * acc);
 extern bool rtmem_account_must_fail (const rtmem_query_account_t * acc);
 extern bool rtmem_heap_must_fail (UINTPTR heap_id);
 extern void rtmem_heap_set_no_abort (UINTPTR heap_id);

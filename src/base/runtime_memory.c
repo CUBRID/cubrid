@@ -1164,6 +1164,15 @@ rtmem_account_was_aborted (const rtmem_query_account_t * acc)
 }
 
 /*
+ * rtmem_account_ends_statement () - whether the error of the calling thread comes from the end of its statement for the limit
+ */
+bool
+rtmem_account_ends_statement (const rtmem_query_account_t * acc)
+{
+  return rtmem_account_must_fail (acc) || (er_errid () == ER_INTERRUPTED && rtmem_account_was_aborted (acc));
+}
+
+/*
  * rtmem_account_must_fail () - whether a thread of the statement was refused memory or told to stop for the limit
  *
  * Many callers go on after a copy that failed, and its value is NULL then. The abort itself is taken back as soon as the

@@ -1485,8 +1485,7 @@ qmgr_check_client_internal_lob_values (THREAD_ENTRY * thread_p, int dbval_count,
 static void
 qmgr_set_error_of_memory_limit (THREAD_ENTRY * thread_p, const rtmem_query_account_t * acc)
 {
-  bool is_ended = rtmem_account_must_fail (acc) || (er_errid () == ER_INTERRUPTED && rtmem_account_was_aborted (acc));
-  if (!is_ended)
+  if (!rtmem_account_ends_statement (acc))
     {
       return;
     }
