@@ -232,9 +232,10 @@ hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value,
  *
  * Steps:
  *   Step 1: allocate the table, with no hash table.
- *   Step 2: build the hash table for a list that fits in memory and a comparison hash_lookup_comparable () takes.
- *   Step 3: give the table to the node; a build that failed reads the list too.
- *   Step 4: record the table's method for a traced query.
+ *   Step 2: leave a list that does not fit in memory or a comparison hash_lookup_comparable () refuses with no hash
+ *           table.
+ *   Step 3: build the hash table, and record its time and method for a traced query.
+ *   Step 4: give the table to the node; a build that failed reads the list too.
  *
  * Reason:
  *   - The table is not in the thread's private heap: a parallel aptr worker may build it for a subquery whose XASL
@@ -271,29 +272,38 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
   /* no hash table */
   memset (table, 0, sizeof (HASH_LOOKUP_TABLE));
 
-  /* Step 2: the hash table */
-  if (list_id->tuple_cnt > 0 && (UINT64) list_id->page_cnt * DB_PAGESIZE <= mem_limit
-      && hash_lookup_comparable (compare))
+  /* Step 2: the lookups read the list */
+  if (list_id->tuple_cnt <= 0 || (UINT64) list_id->page_cnt * DB_PAGESIZE > mem_limit
+      || !hash_lookup_comparable (compare))
     {
-      if (on_trace)
+      info->table = table;
+      return NO_ERROR;
+    }
+
+  /* Step 3: the hash table */
+  if (on_trace)
+    {
+      tsc_getticks (&start_tick);
+    }
+
+  error = hash_lookup_build (thread_p, table, list_id, compare, mem_limit);
+
+  if (on_trace)
+    {
+      TSC_TICKS end_tick;
+      TSCTIMEVAL tv_diff;
+
+      tsc_getticks (&end_tick);
+      tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
+      TSC_ADD_TIMEVAL (info->stats.build_time, tv_diff);
+
+      if (table->hash_table != NULL)
 	{
-	  tsc_getticks (&start_tick);
-	}
-
-      error = hash_lookup_build (thread_p, table, list_id, compare, mem_limit);
-
-      if (on_trace)
-	{
-	  TSC_TICKS end_tick;
-	  TSCTIMEVAL tv_diff;
-
-	  tsc_getticks (&end_tick);
-	  tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
-	  TSC_ADD_TIMEVAL (info->stats.build_time, tv_diff);
+	  info->stats.hash_method = HASH_METH_IN_MEM;
 	}
     }
 
-  /* Step 3: the node's table */
+  /* Step 4: the node's table */
   info->table = table;
 
   if (error != NO_ERROR)
@@ -305,12 +315,6 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
 
       /* the lookups read the list */
       er_clear ();
-    }
-
-  /* Step 4: the trace */
-  if (table->hash_table != NULL && on_trace)
-    {
-      info->stats.hash_method = HASH_METH_IN_MEM;
     }
 
   return NO_ERROR;
