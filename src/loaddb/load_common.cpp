@@ -232,6 +232,7 @@ namespace cubload
     , repartitioning (false)
     , repartition_tables ()
     , repartition_partitions ()
+    , no_fk_check (false)
   {
     //
   }

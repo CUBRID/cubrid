@@ -7474,7 +7474,7 @@ ldr_init_driver ()
 }
 
 void
-ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
+ldr_sa_load (load_args *args, int *status, volatile bool *interrupted, std::vector<std::string> &loaded_classes)
 {
   int errors = 0;
   int64_t objects = 0;
@@ -7696,7 +7696,19 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 
 exit:
 
+  /* ldr_final () forgets the classes */
+  for (CLASS_TABLE *table = Classes; table != NULL; table = table->next)
+    {
+      const char *class_name = (table->total_inserts > 0) ? sm_get_ch_name (table->class_) : NULL;
+      if (class_name != NULL)
+	{
+	  loaded_classes.emplace_back (class_name);
+	}
+    }
+
   ldr_final ();
+  /* the statements of the index and trigger files that follow are checked as any other */
+  locator_Dont_check_foreign_key = false;
   locator_set_flush_ignored_handler (NULL);
   ldr_Reserved_mops.clear ();
 
