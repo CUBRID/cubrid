@@ -108,7 +108,15 @@ namespace cubpl
 // plcsql_compile_response
 //////////////////////////////////////////////////////////////////////////
 
-  plcsql_compile_response::plcsql_compile_response () : err_code (-1) {} ;
+  plcsql_compile_response::plcsql_compile_response ()
+    : err_code (-1)
+    , err_line (0)
+    , err_column (0)
+    , type (0)
+    , sql_data_access (SP_SQL_TYPE_UNKNOWN)
+  {
+    //
+  }
 
   void
   plcsql_compile_response::pack (cubpacking::packer &serializator) const
