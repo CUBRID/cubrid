@@ -295,6 +295,11 @@ namespace cubthread
   void
   manager::return_lock_free_transaction_entries (void)
   {
+    if (m_lf_tran_sys == NULL)
+      {
+	// the boot failed before the entries got their transactions (initialize_thread_entries ())
+	return;
+      }
     for (std::size_t index = 0; index < m_max_threads; index++)
       {
 	m_all_entries[index].return_lock_free_transaction_entries ();
@@ -404,7 +409,16 @@ namespace cubthread
     assert (Manager != NULL);
 
     Manager->set_max_thread_count_from_config ();
-    Manager->alloc_entries ();
+    try
+      {
+	Manager->alloc_entries ();
+      }
+    catch (const std::bad_alloc &)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		(size_t) get_max_thread_count () * (sizeof (entry) + LEA_HEAP_BASE_SIZE));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
 #endif // SERVER_MODE
 
     // note: even though SA_MODE does not really need to synchronize access on lock-free structures, it is better to
