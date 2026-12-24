@@ -558,10 +558,15 @@ struct parallel_index_scan_id
 };				/* Index PARALLEL Scan Identifier */
 
 // *INDENT-OFF*
-/* pin phsid/hsid layout: a serial open (scan_open_heap_scan) writes the heap_scan_id fields and must not reach
- * the parallel fields that outlive it */
+/* The four structures below are not standard layout: HEAP_SCANCACHE, a member of each, has public and private data
+ * members. offsetof is only conditionally supported for them, and GCC and Clang support it: no virtual base is
+ * involved. */
+#if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#endif
+/* pin phsid/hsid layout: a serial open (scan_open_heap_scan) writes the heap_scan_id fields and must not reach
+ * the parallel fields that outlive it */
 static_assert (offsetof (HEAP_SCAN_ID, batch_shape) == offsetof (PARALLEL_HEAP_SCAN_ID, batch_shape), "phsid mirror: batch_shape");
 static_assert (offsetof (HEAP_SCAN_ID, batch_spec) == offsetof (PARALLEL_HEAP_SCAN_ID, batch_spec), "phsid mirror: batch_spec");
 static_assert (offsetof (HEAP_SCAN_ID, page_list) == offsetof (PARALLEL_HEAP_SCAN_ID, page_list), "phsid mirror: page_list");
@@ -571,13 +576,8 @@ static_assert (sizeof (HEAP_SCAN_ID) <= sizeof (PARALLEL_HEAP_SCAN_ID), "phsid m
 #if !WINDOWS
 static_assert (offsetof (HEAP_SCAN_ID, page_list_build) + sizeof (unsigned int) <= offsetof (PARALLEL_HEAP_SCAN_ID, result_type), "phsid mirror: heap_scan_id ends before the parallel fields");
 #endif
-#pragma GCC diagnostic pop
 
-/* pin pisid/isid layout — drift fails build; offsetof on non-standard-layout is well-defined on GCC */
-#if defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Winvalid-offsetof"
-#endif
+/* pin pisid/isid layout — drift fails build */
 static_assert (offsetof (INDX_SCAN_ID, indx_info)        == offsetof (PARALLEL_INDEX_SCAN_ID, indx_info),        "pisid mirror: indx_info");
 static_assert (offsetof (INDX_SCAN_ID, bt_scan)          == offsetof (PARALLEL_INDEX_SCAN_ID, bt_scan),          "pisid mirror: bt_scan");
 static_assert (offsetof (INDX_SCAN_ID, scan_cache)       == offsetof (PARALLEL_INDEX_SCAN_ID, scan_cache),       "pisid mirror: scan_cache");

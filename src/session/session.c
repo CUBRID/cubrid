@@ -664,7 +664,7 @@ session_free_prepared_statement (PREPARED_STATEMENT * stmt_p)
 
 // *INDENT-OFF*
 #if defined (SERVER_MODE)
-void
+static void
 session_control_daemon_execute (cubthread::entry & thread_ref)
 {
   if (!BO_IS_SERVER_RESTARTED ())

@@ -626,7 +626,7 @@ mq_is_outer_join_spec (PARSER_CONTEXT * parser, PT_NODE * spec)
  *   parser(in): parser context
  *   spec(in): table spec to check
  */
-bool
+static bool
 mq_is_right_outer_join_spec (PARSER_CONTEXT * parser, PT_NODE * spec)
 {
   if (spec == NULL)

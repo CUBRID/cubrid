@@ -44,6 +44,7 @@
 #if defined (__cplusplus)
 #include <memory>
 #include <functional>
+#include <type_traits>
 #endif
 /* ***IMPORTANT!!***
  * memory_wrapper.hpp has a restriction that it must locate at the end of including section
@@ -51,6 +52,24 @@
  * when glibc header use "placement new" or another overloaded format of new.
  * So memory_wrapper.hpp cannot be included in header file, but memory_cwrapper.h can be included. */
 #include "memory_cwrapper.h"
+
+#if defined (__cplusplus)
+/* *INDENT-OFF* */
+/*
+ * copy_object_bytes () - overwrite an object with the sizeof (T) bytes at src, the padding included
+ *
+ * For a type that has a constructor or no assignment and is still kept as a byte image, such as the log header. A
+ * memcpy () to (void *) dest would go on compiling after T gets a member that must not be copied as bytes.
+ */
+template <typename T>
+inline void
+copy_object_bytes (T *dest, const void *src)
+{
+  static_assert (std::is_trivially_copyable<T>::value, "only a trivially copyable type can be copied as bytes");
+  memcpy (static_cast<void *> (dest), src, sizeof (T));
+}
+/* *INDENT-ON* */
+#endif /* __cplusplus */
 
 /* Ceiling of positive division */
 #define CEIL_PTVDIV(dividend, divisor) \

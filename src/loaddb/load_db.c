@@ -27,9 +27,7 @@
 #include "db_session.h"
 #include "intl_support.h"
 #include "load_object.h"
-#if defined (SA_MODE)
 #include "load_sa_loader.hpp"
-#endif // SA_MODE
 #include "network_interface_cl.h"
 #include "parser.h"
 #include "porting.h"

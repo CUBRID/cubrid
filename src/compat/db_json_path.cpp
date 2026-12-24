@@ -432,7 +432,7 @@ JSON_PATH::validate_and_create_from_json_path (std::string &sql_path)
   return NO_ERROR;
 }
 
-int
+static int
 db_json_split_path_by_delimiters (const std::string &path, const std::string &delim, bool allow_empty,
 				  std::vector<std::string> &split_path)
 {

@@ -1537,7 +1537,7 @@ logpb_fetch_header_with_buffer (THREAD_ENTRY * thread_p, LOG_HEADER * hdr, LOG_P
     }
 
   log_hdr = (LOG_HEADER *) (log_pgptr->area);
-  memcpy ((void *) hdr, log_hdr, sizeof (*hdr));
+  copy_object_bytes (hdr, log_hdr);
 
   assert (log_pgptr->hdr.logical_pageid == LOGPB_HEADER_PAGE_ID);
   assert (log_pgptr->hdr.offset == NULL_OFFSET);
@@ -1599,7 +1599,7 @@ logpb_fetch_header_from_active_log (THREAD_ENTRY * thread_p, const char *db_full
     }
 
   log_hdr = (LOG_HEADER *) (log_pgptr->area);
-  memcpy ((void *) hdr, log_hdr, sizeof (*hdr));
+  copy_object_bytes (hdr, log_hdr);
 
   /* keep active log mounted : this prevents other process to access/change DB parameters */
 
@@ -1660,7 +1660,7 @@ logpb_peek_header_of_active_log_from_backup (THREAD_ENTRY * thread_p, const char
     }
 
   log_hdr = (LOG_HEADER *) (log_pgptr->area);
-  memcpy ((void *) hdr, log_hdr, sizeof (*hdr));
+  copy_object_bytes (hdr, log_hdr);
 
   if (log_pgptr->hdr.logical_pageid != LOGPB_HEADER_PAGE_ID || log_pgptr->hdr.offset != NULL_OFFSET)
     {
@@ -1743,7 +1743,7 @@ logpb_flush_header (THREAD_ENTRY * thread_p)
     }
 
   log_hdr = (LOG_HEADER *) (log_Gl.loghdr_pgptr->area);
-  memcpy ((void *) log_hdr, &log_Gl.hdr, sizeof (*log_hdr));
+  copy_object_bytes (log_hdr, &log_Gl.hdr);
 
   log_Gl.loghdr_pgptr->hdr.logical_pageid = LOGPB_HEADER_PAGE_ID;
   log_Gl.loghdr_pgptr->hdr.offset = NULL_OFFSET;
@@ -7318,7 +7318,7 @@ logpb_exist_log (THREAD_ENTRY * thread_p, const char *db_fullname, const char *l
 
 /* logpb_checkpoint_trans - checkpoint a transaction if it is valid for checkpointing
  */
-void
+static void
 logpb_checkpoint_trans (LOG_INFO_CHKPT_TRANS * chkpt_entries, log_tdes * tdes, int &ntrans, int &ntops,
 			LOG_LSA & smallest_lsa)
 {
@@ -7368,7 +7368,7 @@ logpb_checkpoint_trans (LOG_INFO_CHKPT_TRANS * chkpt_entries, log_tdes * tdes, i
     }
 }
 
-int
+static int
 logpb_checkpoint_topops (THREAD_ENTRY * thread_p, LOG_INFO_CHKPT_SYSOP * &chkpt_topops,
 			 LOG_INFO_CHKPT_TRANS * chkpt_trans, LOG_REC_CHKPT & tmp_chkpt, log_tdes * tdes, int &ntops,
 			 size_t & length_all_tops)

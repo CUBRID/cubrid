@@ -51,6 +51,7 @@
 #include "thread_manager.hpp"	// for thread_sleep
 #include "xasl.h"
 #include "xasl_cache.h"
+#include "xserver_interface.h"
 #include "language_support.h"
 #include "numeric_opfunc.h"
 #include "system_parameter.h"

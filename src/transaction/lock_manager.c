@@ -451,7 +451,7 @@ struct lk_tran_transient
  * the wake of a transaction's self-lock waiters that an undo deferred (lock_deferred_wake_mark ()), and the row the
  * transaction asks to be handed meanwhile (lock_ask_row_handoff ()); other transactions read both
  *
- * Note: no constructor, so the memset of the lock table zeroes it.
+ * Note: no constructor, so lock_initialize_tran_lock_slot () zeroes it with the rest of the slot.
  */
 class lk_tran_deferred_wake
 {
@@ -506,8 +506,9 @@ class lk_tran_deferred_wake
 /*
  * Transaction Lock Entry Structure
  */
-typedef struct lk_tran_lock LK_TRAN_LOCK;
-struct lk_tran_lock
+/* the members that are zeroed when a slot is set up and copied when it moves (lock_move_tran_lock_slot ()) */
+typedef struct lk_tran_lock_plain LK_TRAN_LOCK_PLAIN;
+struct lk_tran_lock_plain
 {
   /* transaction lock hold lists */
   pthread_mutex_t hold_mutex;	/* mutex for hold lists */
@@ -548,9 +549,15 @@ struct lk_tran_lock
   bool lock_escalation_on;
 
   bool never_victim;		/* the deadlock detector chooses another transaction of a cycle (lock_set_never_victim ()) */
+};
 
+// *INDENT-OFF*
+typedef struct lk_tran_lock LK_TRAN_LOCK;
+struct lk_tran_lock : public lk_tran_lock_plain
+{
   lock_group group;		/* constructed in place: the table is malloc'd */
 };
+// *INDENT-ON*
 
 typedef struct lk_init_state LK_INIT_STATE;
 struct lk_init_state
@@ -1443,6 +1450,7 @@ lock_initialize_tran_lock_table (void)
 static int
 lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
 {
+  LK_TRAN_LOCK_PLAIN *plain = tran_lock;
   LK_ENTRY *pool = NULL;	/* entry pool built aside */
   LK_ENTRY *entry;
   int j;
@@ -1466,7 +1474,7 @@ lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
       pool = entry;
     }
 
-  memset ((void *) tran_lock, 0, SIZEOF_LK_TRAN_LOCK);
+  placement_new (plain);
   lock_reset_transient_state (tran_lock);
   pthread_mutex_init (&tran_lock->hold_mutex, NULL);
   pthread_mutex_init (&tran_lock->non2pl_mutex, NULL);
@@ -1494,12 +1502,11 @@ lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
 static void
 lock_move_tran_lock_slot (LK_TRAN_LOCK * dest, LK_TRAN_LOCK * src, int tran_index)
 {
-  static_assert (offsetof (LK_TRAN_LOCK, group) + sizeof (src->group) == sizeof (LK_TRAN_LOCK),
-		 "group must stay the last member: the members before it are copied as bytes");
+  LK_TRAN_LOCK_PLAIN *dest_plain = dest;
 
   assert (!src->group.is_gated ());
 
-  memcpy ((void *) dest, src, offsetof (LK_TRAN_LOCK, group));
+  *dest_plain = *src;
   pthread_mutex_init (&dest->hold_mutex, NULL);
   pthread_mutex_init (&dest->non2pl_mutex, NULL);
   placement_new (&dest->group, tran_index);
@@ -7466,7 +7473,7 @@ lock_check_timeout_expired_and_count_suspended_mapfunc (THREAD_ENTRY & thread_re
 //      (3) to detect and resolve a deadlock.
 //    It operates (1) and (2) for every 100ms and does (3) for every PRM_ID_LK_RUN_DEADLOCK_INTERVAL.
 //
-void
+static void
 deadlock_detect_task_execute (cubthread::entry & thread_ref)
 {
   if (!BO_IS_SERVER_RESTARTED ())

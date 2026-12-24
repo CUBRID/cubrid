@@ -4356,7 +4356,7 @@ sm_update_statistics (MOP classop, bool with_fullscan, struct class_attr_ndv *pr
  *       when it is requested during other processing, such as
  *       "alter table ...." or "create index ...".
  */
-int
+static int
 sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
 {
   int error = NO_ERROR, is_class = 0;

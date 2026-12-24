@@ -49,6 +49,7 @@
 
 #include "btree.h"
 #include "elo.h"
+#include "memory_alloc.h"
 #include "recovery.h"
 #include "replication.h"
 #include "replication_key.h"
@@ -10108,7 +10109,7 @@ log_active_log_header_start_scan (THREAD_ENTRY * thread_p, int show_type, DB_VAL
   if (DB_VALUE_TYPE (arg_values[0]) == DB_TYPE_NULL)
     {
       LOG_CS_ENTER_READ_MODE (thread_p);
-      memcpy ((void *) &ctx->header, &log_Gl.hdr, sizeof (LOG_HEADER));
+      copy_object_bytes (&ctx->header, &log_Gl.hdr);
       LOG_CS_EXIT (thread_p);
     }
   else
@@ -10135,7 +10136,7 @@ log_active_log_header_start_scan (THREAD_ENTRY * thread_p, int show_type, DB_VAL
 	  goto exit_on_error;
 	}
 
-      memcpy ((void *) &ctx->header, page_hdr->area, sizeof (LOG_HEADER));
+      copy_object_bytes (&ctx->header, page_hdr->area);
 
       ctx->header.magic[sizeof (ctx->header.magic) - 1] = 0;
       ctx->header.db_release[sizeof (ctx->header.db_release) - 1] = 0;
@@ -11186,21 +11187,20 @@ log_read_sysop_start_postpone (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_P
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
 /*
  * log_get_log_group_commit_interval () - setup flush daemon period based on system parameter
  */
-void
+static void
 log_get_log_group_commit_interval (bool & is_timed_wait, cubthread::delta_time & period)
 {
   is_timed_wait = true;
 
-#if defined (SERVER_MODE)
   if (log_Flush_has_been_requested)
     {
       period = std::chrono::milliseconds (0);
       return;
     }
-#endif /* SERVER_MODE */
 
   const int MAX_WAIT_TIME_MSEC = 1000;
   int log_group_commit_interval_msec = prm_get_integer_value (PRM_ID_LOG_GROUP_COMMIT_INTERVAL_MSECS);
@@ -11220,7 +11220,7 @@ log_get_log_group_commit_interval (bool & is_timed_wait, cubthread::delta_time &
 /*
  * log_get_checkpoint_interval () - setup log checkpoint daemon period based on system parameter
  */
-void
+static void
 log_get_checkpoint_interval (bool & is_timed_wait, cubthread::delta_time & period)
 {
   int log_checkpoint_interval_sec = prm_get_integer_value (PRM_ID_LOG_CHECKPOINT_INTERVAL_SECS);
@@ -11240,7 +11240,6 @@ log_get_checkpoint_interval (bool & is_timed_wait, cubthread::delta_time & perio
     }
 }
 
-#if defined (SERVER_MODE)
 /*
  * log_wakeup_remove_log_archive_daemon () - wakeup remove log archive daemon
  */
@@ -11564,7 +11563,7 @@ log_flush_execute (cubthread::entry & thread_ref)
  */
 REGISTER_DAEMON (log_checkpoint);
 
-void
+static void
 log_checkpoint_daemon_init ()
 {
   assert (log_Checkpoint_daemon == NULL);
@@ -11585,7 +11584,7 @@ log_checkpoint_daemon_init ()
  */
 REGISTER_DAEMON (log_remove_log_archive);
 
-void
+static void
 log_remove_log_archive_daemon_init ()
 {
   assert (log_Remove_log_archive_daemon == NULL);
@@ -11610,7 +11609,7 @@ log_remove_log_archive_daemon_init ()
  */
 REGISTER_DAEMON (log_clock);
 
-void
+static void
 log_clock_daemon_init ()
 {
   assert (log_Clock_daemon == NULL);
@@ -11627,7 +11626,7 @@ log_clock_daemon_init ()
  */
 REGISTER_DAEMON (ha_delay_check);
 
-void
+static void
 log_check_ha_delay_info_daemon_init ()
 {
   bool do_supplemental_log = prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) > 0 ? true : false;
@@ -11652,7 +11651,7 @@ log_check_ha_delay_info_daemon_init ()
  */
 REGISTER_DAEMON (log_flush);
 
-void
+static void
 log_flush_daemon_init ()
 {
   assert (log_Flush_daemon == NULL);
@@ -16241,7 +16240,7 @@ cdc_find_lsa_in_progress ()
 #if defined (SERVER_MODE)
 REGISTER_DAEMON (cdc_loginfo_producer);
 
-void
+static void
 cdc_loginfo_producer_daemon_init ()
 {
   assert (cdc_Loginfo_producer_daemon == NULL);

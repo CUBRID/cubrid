@@ -1391,7 +1391,7 @@ numeric_domain_frac_i64_lt (std::int64_t lo, std::int64_t hi, std::int64_t v)
   return (static_cast<double> (v) - static_cast<double> (lo)) / (static_cast<double> (hi) - static_cast<double> (lo));
 }
 
-double numeric_domain_frac_u64_lt (std::uint64_t lo, std::uint64_t hi, std::uint64_t v)
+static double numeric_domain_frac_u64_lt (std::uint64_t lo, std::uint64_t hi, std::uint64_t v)
 {
   if (lo >= v)
     {
@@ -1410,7 +1410,7 @@ double numeric_domain_frac_u64_lt (std::uint64_t lo, std::uint64_t hi, std::uint
   return static_cast<double> (t);
 }
 
-double numeric_domain_frac_dbl_lt (double lo, double hi, double v)
+static double numeric_domain_frac_dbl_lt (double lo, double hi, double v)
 {
   if (lo >= v)
     {

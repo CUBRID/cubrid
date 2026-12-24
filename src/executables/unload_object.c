@@ -2369,7 +2369,7 @@ unload_writer_thread (void *param)
 #endif
 }
 
-int
+static int
 print_object_header_for_class (extract_context & ctxt, SM_CLASS * class_ptr, OID * class_oid, TEXT_OUTPUT * obj_out)
 {
   char owner_name[DB_MAX_USER_LENGTH] = { '\0' };

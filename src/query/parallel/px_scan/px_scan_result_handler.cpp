@@ -766,7 +766,7 @@ namespace parallel_scan
 
   /* a dropped segment would silently truncate the result, and the ROWNUM watermark taken from
    * dest->tuple_cnt would go with it, so connect failures are propagated. */
-  int merge_list_ids (THREAD_ENTRY *thread_p, QFILE_LIST_ID *dest, std::vector<QFILE_LIST_ID *> &lists)
+  static int merge_list_ids (THREAD_ENTRY *thread_p, QFILE_LIST_ID *dest, std::vector<QFILE_LIST_ID *> &lists)
   {
     QFILE_LIST_ID *tmp_merged_list = nullptr;
     int error = NO_ERROR;
@@ -840,7 +840,7 @@ namespace parallel_scan
   }
 
   /* merge_list_ids () leaves this list closed and descriptor-less, but the main thread still appends to it. */
-  int restore_agg_part_list_for_append (THREAD_ENTRY *thread_p, QFILE_LIST_ID *part_list_id)
+  static int restore_agg_part_list_for_append (THREAD_ENTRY *thread_p, QFILE_LIST_ID *part_list_id)
   {
     if (part_list_id->tpl_descr.f_valp == nullptr && part_list_id->type_list.type_cnt > 0)
       {

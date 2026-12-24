@@ -39,6 +39,7 @@
 #include "log_writer.h"
 
 #include "error_manager.h"
+#include "memory_alloc.h"
 #include "message_catalog.h"
 #include "msgcat_set_log.hpp"
 #include "object_representation.h"
@@ -356,7 +357,7 @@ logwr_read_log_header (void)
 	      return error;
 	    }
 
-	  memcpy ((void *) &logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
+	  copy_object_bytes (&logwr_Gl.hdr, log_pgptr->area);
 
 	  assert (log_pgptr->hdr.logical_pageid == LOGPB_HEADER_PAGE_ID);
 	  assert (log_pgptr->hdr.offset == NULL_OFFSET);
@@ -684,7 +685,7 @@ logwr_set_hdr_and_flush_info (void)
   if (num_toflush > 0)
     {
       log_pgptr = (LOG_PAGE *) logwr_Gl.logpg_area;
-      memcpy ((void *) &logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
+      copy_object_bytes (&logwr_Gl.hdr, log_pgptr->area);
       logwr_Gl.loghdr_pgptr = log_pgptr;
 
       /* Initialize archive info if it is not set */
@@ -736,7 +737,7 @@ logwr_set_hdr_and_flush_info (void)
       /* If it gets only the header page, compares both of the headers. There is no update for the header information */
       LOG_HEADER hdr;
       log_pgptr = (LOG_PAGE *) logwr_Gl.logpg_area;
-      memcpy ((void *) &hdr, log_pgptr->area, sizeof (LOG_HEADER));
+      copy_object_bytes (&hdr, log_pgptr->area);
 
       if (hdr.ha_server_state != HA_SERVER_STATE_ACTIVE && hdr.ha_server_state != HA_SERVER_STATE_TO_BE_ACTIVE
 	  && hdr.ha_server_state != HA_SERVER_STATE_TO_BE_STANDBY
@@ -1647,7 +1648,7 @@ logwr_copy_log_header_check (const char *db_name, bool verbose, LOG_LSA * master
     {
 
       loghdr_pgptr = (LOG_PAGE *) logpg_area;
-      memcpy ((void *) &hdr, loghdr_pgptr->area, sizeof (LOG_HEADER));
+      copy_object_bytes (&hdr, loghdr_pgptr->area);
 
       *master_eof_lsa = hdr.eof_lsa;
 

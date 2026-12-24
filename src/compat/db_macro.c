@@ -2031,6 +2031,7 @@ coerce_char_to_dbvalue (DB_VALUE * value, char *buf, const int buflen)
   return status;
 }
 
+#if !defined(SERVER_MODE)
 /*
  * DOMAIN ACCESSORS
  */
@@ -2224,6 +2225,7 @@ db_domain_raw_json_schema (const DB_DOMAIN * domain)
 
   return db_json_get_schema_raw_from_validator (domain->json_validator);
 }
+#endif /* !SERVER_MODE */
 
 /*
  * db_string_put_cs_and_collation() - Set the charset and collation.

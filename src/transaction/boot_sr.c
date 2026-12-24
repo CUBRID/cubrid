@@ -62,6 +62,7 @@
 #include "databases_file.h"
 #include "language_support.h"
 #include "message_catalog.h"
+#include "network_interface_sr.h"
 #include "perf_monitor.h"
 #include "porting_inline.hpp"
 #include "set_object.h"

@@ -363,6 +363,9 @@ extern int pr_get_compressed_data_from_buffer (struct or_buf *buf, char *data, i
 extern int pr_get_size_and_write_string_to_buffer (struct or_buf *buf, char *val_p, DB_VALUE * value, int *val_size,
 						   int align);
 
+extern int data_readval_string (struct or_buf *buf, DB_VALUE * value, struct tp_domain *domain, int size, bool copy,
+				char *copy_buf, int copy_buf_len, DB_TYPE type);
+
 extern int pr_data_compress_string (const char *string, int str_length, char *compressed_string,
 				    int compress_buffer_size, int *compressed_length);
 

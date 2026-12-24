@@ -23,6 +23,7 @@
 #ifndef _MEMORY_WRAPPER_HPP_
 #define _MEMORY_WRAPPER_HPP_
 
+#include <type_traits>
 #include <utility>
 
 template <typename T, typename... Args>
@@ -83,6 +84,17 @@ inline void *operator new[] (size_t size, const char *file, const int line) noex
 #endif // SERVER_MODE && !CUB_ADDRESS_SANITIZER
 
 #if defined(SERVER_MODE)
+/*
+ * realloc () moves the block as bytes. The compiler checks the type of the block for the library's realloc (), but not
+ * for cub_realloc (void *), so the macro below reaches this overload with a typed pointer.
+ */
+template <typename T>
+inline void *cub_realloc (T *ptr, size_t size, const char *file, const int line)
+{
+  static_assert (std::is_trivially_copyable<T>::value, "realloc moves only trivially copyable types");
+  return cub_realloc (static_cast<void *> (ptr), size, file, line);
+}
+
 #define malloc(sz) cub_alloc(sz, __FILE__, __LINE__)
 #define calloc(num, sz) cub_calloc(num, sz, __FILE__, __LINE__)
 #define realloc(ptr, sz) cub_realloc(ptr, sz, __FILE__, __LINE__)

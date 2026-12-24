@@ -943,7 +943,7 @@ find_keyword_tables (T & keywords, T2 & dummy, KEYWORDS_TABLE_SRCH_INFO & info, 
 }
 
 #ifndef NDEBUG
-void
+static void
 verify_test (bool is_keywords, KEYWORDS_TABLE_SRCH_INFO & info)
 {
   int i;

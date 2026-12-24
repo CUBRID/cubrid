@@ -4078,7 +4078,7 @@ class dwb_flush_block_daemon_task: public cubthread::entry_task
 //  description:
 //    dwb file sync helper daemon task
 //
-void
+static void
 dwb_file_sync_helper_execute (cubthread::entry &thread_ref)
 {
   if (!BO_IS_FLUSH_DAEMON_AVAILABLE ())
@@ -4098,7 +4098,7 @@ dwb_file_sync_helper_execute (cubthread::entry &thread_ref)
  */
 REGISTER_DAEMON (dwb_flush_block);
 
-void
+static void
 dwb_flush_block_daemon_init ()
 {
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (1));
@@ -4112,7 +4112,7 @@ dwb_flush_block_daemon_init ()
  */
 REGISTER_DAEMON (dwb_file_sync_helper);
 
-void
+static void
 dwb_file_sync_helper_daemon_init ()
 {
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (10));

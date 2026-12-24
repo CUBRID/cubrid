@@ -18650,10 +18650,11 @@ pgbuf_find_current_wait_msecs (THREAD_ENTRY * thread_p)
   return wait_msecs;
 }
 
+#if defined (SERVER_MODE)
 /*
  * pgbuf_get_page_flush_interval () - setup page flush daemon period based on system parameter
  */
-void
+static void
 pgbuf_get_page_flush_interval (bool & is_timed_wait, cubthread::delta_time & period)
 {
   int page_flush_interval_msecs = prm_get_integer_value (PRM_ID_PAGE_BG_FLUSH_INTERVAL_MSECS);
@@ -18672,6 +18673,7 @@ pgbuf_get_page_flush_interval (bool & is_timed_wait, cubthread::delta_time & per
       is_timed_wait = false;
     }
 }
+#endif /* SERVER_MODE */
 
 // *INDENT-OFF*
 #if defined (SERVER_MODE)
@@ -18831,7 +18833,7 @@ class pgbuf_flush_control_daemon_task : public cubthread::entry_task
  */
 REGISTER_DAEMON (pgbuf_page_maintenance);
 
-void
+static void
 pgbuf_page_maintenance_daemon_init ()
 {
   assert (pgbuf_Page_maintenance_daemon == NULL);
@@ -18849,7 +18851,7 @@ pgbuf_page_maintenance_daemon_init ()
  */
 REGISTER_DAEMON (pgbuf_page_flush);
 
-void
+static void
 pgbuf_page_flush_daemon_init ()
 {
   assert (pgbuf_Page_flush_daemon == NULL);
@@ -18867,7 +18869,7 @@ pgbuf_page_flush_daemon_init ()
  */
 REGISTER_DAEMON (pgbuf_page_post_flush);
 
-void
+static void
 pgbuf_page_post_flush_daemon_init ()
 {
   assert (pgbuf_Page_post_flush_daemon == NULL);
@@ -18891,7 +18893,7 @@ pgbuf_page_post_flush_daemon_init ()
  */
 REGISTER_DAEMON (pgbuf_flush_control);
 
-void
+static void
 pgbuf_flush_control_daemon_init ()
 {
   assert (pgbuf_Flush_control_daemon == NULL);

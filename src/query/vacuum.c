@@ -822,7 +822,7 @@ static void vacuum_check_shutdown_interruption (const THREAD_ENTRY * thread_p, i
 static bool vacuum_is_oos_deferral (int error_code);
 
 /* *INDENT-OFF* */
-void
+static void
 vacuum_init_thread_context (cubthread::entry &context, thread_type type, VACUUM_WORKER *worker)
 {
   assert (worker != NULL);

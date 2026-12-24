@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <new>
 
+#include "customheaps.h"
 #include "porting_inline.hpp"
 #include "system.h"
 #include "heaplayers.h"

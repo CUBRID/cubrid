@@ -11609,7 +11609,7 @@ file_tracker_dump_all_capacities (THREAD_ENTRY * thread_p, FILE * fp)
   return NO_ERROR;
 }
 
-bool
+static bool
 file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p)
 {
   bool is_valid = true;
@@ -11933,7 +11933,7 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
  * btree_ovf (out)   :
  */
 // *INDENT-OFF*
-int
+static int
 file_delete_invalid_file (THREAD_ENTRY * thread_p,
 			  const std::unordered_map<VFID, FILE_TYPE> &invalid_files,
 			  int *heap, int *heap_ovf, int *btree, int *btree_ovf)
@@ -12070,7 +12070,7 @@ xfile_tracker_clean_invalid_file (THREAD_ENTRY * thread_p, int *heap, int *heap_
  * in_vfid_str (in): vfid string
  * out_vfid (out)  : parsed vfid
  */
-bool
+static bool
 parse_target_vfid (const char *in_vfid_str, VFID * out_vfid)
 {
   char sentinel;

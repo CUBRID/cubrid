@@ -8152,9 +8152,18 @@ qexec_gby_px_reader_make (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QEXE
     {
       goto fail;
     }
-  memset ((void *) wr->regu_nodes, 0, n_regu * sizeof (regu_variable_list_node));
-  memset ((void *) wr->hk_nodes, 0, n_hk * sizeof (regu_variable_list_node));
-  memset ((void *) wr->opnd_nodes, 0, n_aggs * sizeof (regu_variable_list_node));
+  for (i = 0; i < n_regu; i++)
+    {
+      placement_new (&wr->regu_nodes[i]);
+    }
+  for (i = 0; i < n_hk; i++)
+    {
+      placement_new (&wr->hk_nodes[i]);
+    }
+  for (i = 0; i < n_aggs; i++)
+    {
+      placement_new (&wr->opnd_nodes[i]);
+    }
   memset ((void *) wr->agg_nodes, 0, n_aggs * sizeof (AGGREGATE_TYPE));
   memset (orig, 0, n_regu * sizeof (DB_VALUE *));
   for (v = 0; v < wr->n_vals; v++)
@@ -8836,7 +8845,6 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   px = (QEXEC_GBY_PX *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_PX));
   if (px != NULL)
     {
-      memset ((void *) px, 0, sizeof (*px));
       placement_new (px);
     }
   if (readers == NULL || px == NULL)
@@ -8910,12 +8918,10 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   /* constructed as soon as allocated, as px is: end: closes and destroys whichever is not NULL */
   if (rows_sec != NULL)
     {
-      memset ((void *) rows_sec, 0, sizeof (*rows_sec));
       placement_new (rows_sec);
     }
   if (partials_sec != NULL)
     {
-      memset ((void *) partials_sec, 0, sizeof (*partials_sec));
       placement_new (partials_sec);
     }
   if (px->pieces == NULL || px->out_rows == NULL || px->out_partials == NULL || px->sort_rows == NULL

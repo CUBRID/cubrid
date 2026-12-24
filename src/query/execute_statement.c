@@ -3676,7 +3676,7 @@ spec_has_replication_class (PARSER_CONTEXT * parser, PT_NODE * spec)
   return found;
 }
 
-bool
+static bool
 is_data_repl_log_enabled (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   PT_NODE *spec;

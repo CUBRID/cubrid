@@ -6779,7 +6779,7 @@ sysprm_check_id_order ()
 
 
 #if defined (CS_MODE)
-void
+static void
 sysprm_load_session_parameters ()
 {
   int i;

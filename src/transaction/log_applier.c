@@ -12751,7 +12751,7 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER *
 
       if (la_needs_recovering ((LOG_HEADER *) hdr_page->area))
 	{
-	  memcpy ((void *) stale_hdr, hdr_page->area, sizeof (LOG_HEADER));
+	  copy_object_bytes (stale_hdr, hdr_page->area);
 	  *ended_stale = true;
 	  break;
 	}
@@ -14437,7 +14437,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      max_arv_count_to_delete = 0;
 	    }
 
-	  memcpy ((void *) &final_log_hdr, la_Info.act_log.log_hdr, sizeof (LOG_HEADER));
+	  copy_object_bytes (&final_log_hdr, la_Info.act_log.log_hdr);
 	  pthread_mutex_unlock (&la_Info.cache_pb->mutex);
 
 	  if (prm_get_integer_value (PRM_ID_HA_APPLYLOGDB_LOG_WAIT_TIME_IN_SECS) >= 0)

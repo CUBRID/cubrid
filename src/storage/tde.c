@@ -45,6 +45,7 @@
 #include "system_parameter.h"
 #include "boot_sr.h"
 #include "file_io.h"
+#include "xserver_interface.h"
 #endif /* !CS_MODE */
 
 #include "error_manager.h"

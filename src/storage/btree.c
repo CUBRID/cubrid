@@ -1844,7 +1844,7 @@ static void btree_make_complete_key_including_prefix (BTREE_SCAN * bts, DB_VALUE
 						      int common_prefix_size);
 static void btree_check_decompress_key (BTREE_SCAN * bts);
 
-void
+static void
 btree_reset_common_prefix_page_info (BTREE_SCAN * bts)
 {
   COMMON_PREFIX_PAGE_SIZE_RESET (bts);
