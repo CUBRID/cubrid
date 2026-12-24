@@ -640,7 +640,7 @@ css_process_start_shutdown_by_name (char *server_name)
       if ((temp->name != NULL) && (strcmp (temp->name, server_name) == 0))
 	{
 	  /* Send a shutdown request to the specified cub_server with a timeout of 0.
-	   * Buffer will be unused in the receiving function (css_process_shutdown_request). */
+	   * The server does not use the buffer. */
 	  css_process_start_shutdown (temp, 0, buffer);
 	}
     }

@@ -38,6 +38,7 @@
   if (string != NULL) db_string_free((char *) (string))
 
 static int is_required_trigger (TR_TRIGGER *trigger, DB_OBJLIST *classes);
+static void dump_trigger_priority (print_output &output_ctx, double priority);
 
 trigger_description::trigger_description ()
   : name (0)
@@ -115,10 +116,18 @@ int trigger_description::init (struct db_object *trobj)
   /* if its 0, leave it out */
   if (trigger->priority != 0.0)
     {
-      char temp_buffer[64];
+      /* ALTER TRIGGER keeps any double, and "%f" writes all the integer digits (309 characters for 1e300),
+       * so size the string by the printed length instead of a fixed buffer */
+      int len = snprintf (NULL, 0, "%f", trigger->priority);
 
-      sprintf (temp_buffer, "%f", trigger->priority);
-      this->priority = object_print::copy_string (temp_buffer);
+      if (len > 0)
+	{
+	  this->priority = (char *) malloc (len + 1);
+	  if (this->priority != NULL)
+	    {
+	      snprintf (this->priority, len + 1, "%f", trigger->priority);
+	    }
+	}
     }
 
   if (trigger->class_mop != NULL)
@@ -289,7 +298,7 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 	  output_ctx ("[%s]\n", sm_remove_qualifier_name (trigger->name));
 	}
       output_ctx ("  STATUS %s\n", tr_status_as_string (trigger->status));
-      output_ctx ("  PRIORITY %f\n", trigger->priority);
+      dump_trigger_priority (output_ctx, trigger->priority);
 
       time = TR_TIME_BEFORE;
       if (trigger->condition != NULL)
@@ -543,4 +552,37 @@ is_required_trigger (TR_TRIGGER *trigger, DB_OBJLIST *classes)
     }
 
   return 0;
+}
+
+/*
+ * dump_trigger_priority() - Write the PRIORITY clause of a dumped CREATE TRIGGER so that it reads back
+ *                           as the same priority.
+ *    return: none
+ *    output_ctx(in/out): output context
+ *    priority(in): trigger priority
+ *
+ * Note: "%f" stays as long as it reads back as the same value and is a valid NUMERIC literal (at most
+ *       DB_MAX_NUMERIC_PRECISION digits). A large priority set by ALTER TRIGGER (e.g. 1e300) has hundreds
+ *       of digits in "%f", which loaddb rejects as an invalid numeric, and a tiny one (e.g. 1e-7) is
+ *       written as 0.000000. Those are written with "%.17g", which reads back as the same double.
+ *       loaddb reads the "%f" text as a NUMERIC literal and turns it into a double with
+ *       numeric_coerce_num_to_real (), which rounds the exact decimal value once as strtod () does, so the
+ *       strtod () check here stands for that conversion.
+ */
+static void
+dump_trigger_priority (print_output &output_ctx, double priority)
+{
+  char buffer[64];
+  int len;
+
+  /* a priority is not negative, so the "%f" text is its digits and one decimal point: len - 1 digits, and a text
+   * that does not fit in the buffer has more digits than a NUMERIC literal can have */
+  len = snprintf (buffer, sizeof (buffer), "%f", priority);
+  if (len > 0 && len - 1 <= DB_MAX_NUMERIC_PRECISION && strtod (buffer, NULL) == priority)
+    {
+      output_ctx ("  PRIORITY %s\n", buffer);
+      return;
+    }
+
+  output_ctx ("  PRIORITY %.17g\n", priority);
 }
