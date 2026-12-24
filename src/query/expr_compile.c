@@ -5402,8 +5402,8 @@ expr_scan_pred_eval_kid (void *compiled, int kid, cubthread::entry * thread_p, v
  * execution they computed for (expr_run_once_region ()), so the row loop then does not run them again.  Their error is
  * not this call's to raise: the interpreter computes the side on the first row that evaluates the term, which may be a
  * later row or none (an earlier term FALSE on every row, a column that is NULL on every row, an empty table), so the
- * error is discarded with the error stack and the caller hands the scan to the row loop, which computes the side again
- * and raises it where the interpreter does.  The steps' operands hold one value for the execution and the filter's
+ * error is discarded with the error stack and the caller runs the term per row, or hands the scan to the row loop: either
+ * computes the side again and raises the error where the interpreter does.  The steps' operands hold one value for the execution and the filter's
  * prologues have run (expr_scan_pred_prepare ()). */
 int
 expr_scan_pred_compute_steps (void *compiled, int start, int end, cubthread::entry * thread_p, val_descr * vd)

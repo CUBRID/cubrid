@@ -353,6 +353,8 @@ struct eb_leaf_src
   DB_VALUE *const *cell;	/* ... a program cell (read after the filter's prologues ran) */
   int step_start, step_end;	/* CBRD-28249: 0 and 0, or the filter's steps [step_start, step_end) compute the cell: the
 				 * row loop runs them once per execution, and eb_load_leaf_constants () runs them first */
+  bool runs_per_row;		/* CBRD-29195: the steps failed for this scan, so its filter term runs per row
+				 * (eb_kid_leaf ()) */
   bool is_outer_const;		/* true when value points into an outer val_list slot (correlated/join outer) */
 };
 
@@ -1395,6 +1397,7 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
   plan->lsrc[plan->n_leaves].step_start = info->k_cell_start;
   plan->lsrc[plan->n_leaves].step_end = info->k_cell_end;
+  plan->lsrc[plan->n_leaves].runs_per_row = false;
   plan->lsrc[plan->n_leaves].is_outer_const = info->k_is_outer_const;
   leaf->rel_op = (unsigned char) eb_rel_op_column_left (info);
   plan->n_raw_kids++;
@@ -1554,6 +1557,7 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
   plan->lsrc[plan->n_leaves].step_start = info->k_cell_start;
   plan->lsrc[plan->n_leaves].step_end = info->k_cell_end;
+  plan->lsrc[plan->n_leaves].runs_per_row = false;
   plan->lsrc[plan->n_leaves].is_outer_const = info->k_is_outer_const;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
@@ -1749,6 +1753,7 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * 
   plan->lsrc[plan->n_leaves].cell = NULL;
   plan->lsrc[plan->n_leaves].step_start = 0;
   plan->lsrc[plan->n_leaves].step_end = 0;
+  plan->lsrc[plan->n_leaves].runs_per_row = false;
   plan->lsrc[plan->n_leaves].is_outer_const = false;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
@@ -2306,6 +2311,7 @@ eb_add_or_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const int *len, i
   plan->lsrc[plan->n_leaves].cell = NULL;
   plan->lsrc[plan->n_leaves].step_start = 0;
   plan->lsrc[plan->n_leaves].step_end = 0;
+  plan->lsrc[plan->n_leaves].runs_per_row = false;
   plan->lsrc[plan->n_leaves].is_outer_const = false;
   *out = plan->n_leaves++;
   return NO_ERROR;
@@ -2468,15 +2474,13 @@ eb_build_filter (EB_BUILD * b)
 	  plan->n_row_kids++;
 	}
     }
-  if (plan->n_row_kids > 0)
+  if (plan->n_row_kids > 0 && b->in->pred_attr_cache == NULL)
     {
-      if (b->in->pred_attr_cache == NULL)
-	{
-	  return eb_decline (b, "a filter term needs the attribute cache the scan does not have");
-	}
-      plan->pred_attr_cache = b->in->pred_attr_cache;
-      plan->arm_pred_cache = b->in->pred_has_regu_list;
+      return eb_decline (b, "a filter term needs the attribute cache the scan does not have");
     }
+  /* kept without such a term too: a leaf may run per row for a scan (eb_leaf_runs_per_row ()) */
+  plan->pred_attr_cache = b->in->pred_attr_cache;
+  plan->arm_pred_cache = b->in->pred_has_regu_list;
   return NO_ERROR;
 }
 
@@ -4676,11 +4680,71 @@ eb_load_scalars (EXPR_BATCH_PLAN * plan)
   return NO_ERROR;
 }
 
+/* the leaf the batch runs filter term kid as, or -1 when the compiled filter runs it per row -- for every scan, or for
+ * this one (eb_leaf_runs_per_row ()); a runtime filter's term keeps its code (EB_KID_RTF_BASE) */
+STATIC_INLINE int
+eb_kid_leaf (const EXPR_BATCH_PLAN * plan, int kid)
+{
+  int leaf = plan->kid_leaf[kid];
+
+  return (leaf >= 0 && plan->lsrc[leaf].runs_per_row) ? -1 : leaf;
+}
+
+/* CBRD-29195: the constant of a leaf fails for this scan: its filter term (the leaf itself, or the OR it is in) runs per
+ * row, which computes the constant again on the row that needs it and raises the error there, and the other terms stay in
+ * the batch.  A program that shares the constant (eb_build_shared ()) does not read it: a term that needs a value that
+ * fails is TRUE for no row, and an OR shares none.  false when the scan has no attribute cache to run a term per row
+ * with. */
+static bool
+eb_leaf_runs_per_row (EXPR_BATCH_PLAN * plan, int leaf)
+{
+  int i, k, d, total;
+
+  if (plan->pred_attr_cache == NULL)
+    {
+      return false;
+    }
+  for (i = 0; i < plan->n_kids; i++)
+    {
+      int top = plan->kid_leaf[i];
+
+      if (top < 0)
+	{
+	  continue;
+	}
+      if (top != leaf)
+	{
+	  const EB_LEAF *or_leaf = &plan->leaves[top];
+
+	  for (d = 0, total = 0; d < or_leaf->or_n; d++)
+	    {
+	      total += or_leaf->or_len[d];
+	    }
+	  for (k = 0; k < total && or_leaf->or_leaf[k] != leaf; k++)
+	    {
+	      ;
+	    }
+	  if (k == total)
+	    {
+	      continue;
+	    }
+	}
+      plan->lsrc[top].runs_per_row = true;
+      return true;
+    }
+  assert (false);
+  return false;
+}
+
 static int
 eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct val_descr *vd)
 {
   int i;
 
+  for (i = 0; i < plan->n_leaves; i++)
+    {
+      plan->lsrc[i].runs_per_row = false;
+    }
   for (i = 0; i < plan->n_leaves; i++)
     {
       EB_LEAF *leaf = &plan->leaves[i];
@@ -4692,6 +4756,10 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	{
 	  /* CBRD-28249: the value the row loop computes once per execution failed here, its error discarded: the row
 	   * loop computes it again on the row the interpreter would, or on none, and raises the error there */
+	  if (eb_leaf_runs_per_row (plan, i))
+	    {
+	      continue;
+	    }
 	  return eb_fallback (plan, "a filter constant the row loop computes fails");
 	}
       k = (plan->lsrc[i].cell != NULL) ? *plan->lsrc[i].cell : plan->lsrc[i].value;
@@ -5884,9 +5952,11 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
   memset (plan->unk, 0, (size_t) batch->n_rows);
   for (i = 0; i < plan->n_kids; i++)
     {
-      if (plan->kid_leaf[i] <= EB_KID_RTF_BASE)
+      const int kid_leaf = eb_kid_leaf (plan, i);
+
+      if (kid_leaf <= EB_KID_RTF_BASE)
 	{
-	  int slot_idx = EB_KID_RTF_BASE - plan->kid_leaf[i];
+	  int slot_idx = EB_KID_RTF_BASE - kid_leaf;
 	  const EB_RTF_SLOT *slot = &plan->rtfs[slot_idx];
 	  int rc;
 
@@ -5918,9 +5988,9 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
 	    }
 	  continue;
 	}
-      if (plan->kid_leaf[i] >= 0)
+      if (kid_leaf >= 0)
 	{
-	  const EB_LEAF *leaf = &plan->leaves[plan->kid_leaf[i]];
+	  const EB_LEAF *leaf = &plan->leaves[kid_leaf];
 	  int rc;
 
 	  if (batch->n_sel == 0)
@@ -5965,7 +6035,7 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
       {
 	int last = i, k;
 
-	while (last + 1 < plan->n_kids && plan->kid_leaf[last + 1] == -1)
+	while (last + 1 < plan->n_kids && eb_kid_leaf (plan, last + 1) == -1)
 	  {
 	    last++;
 	  }
