@@ -91,6 +91,10 @@ namespace cubload
       void update_start_line ();
       int get_start_line ();
 
+      // The loader stops the parse for good: the grammar leaves it as soon as the loader function returns
+      void stop ();
+      bool is_stopped ();
+
     private:
       scanner *m_scanner;
       class_installer *m_class_installer;
@@ -98,6 +102,7 @@ namespace cubload
       error_handler *m_error_handler;
       semantic_helper m_semantic_helper;
       int m_start_line_no;
+      bool m_is_stopped;
 
       bool m_is_initialized;
   }; // class driver
