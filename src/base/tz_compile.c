@@ -2610,7 +2610,7 @@ tzc_index_raw_data (TZ_RAW_DATA * tzd_raw)
 /*
  * tzc_index_raw_subdata - compute indexes for rulesets and update ruleset_id
  *			  for offset rules (e.g. index the data not processed
- *			  by tzc_index_raw_data/tzc_index_raw_data_w_static)
+ *			  by tzc_index_raw_data)
  * Returns: 0 (NO_ERROR) if success, error code if something goes wrong
  * tzd_raw(in): raw time zone data to process
  * mode(in): control flag (type of activity to perform)
