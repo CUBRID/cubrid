@@ -759,7 +759,11 @@ db_get_resultset (const DB_VALUE * value)
  * return :
  * value(in):
  */
+#if defined (_NO_INLINE_DBTYPE_FUNCTION_)
+int				/* the type that dbtype_function.h declares */
+#else
 INTL_CODESET
+#endif
 db_get_string_codeset (const DB_VALUE * value)
 {
 #if defined (API_ACTIVE_CHECKS)

@@ -1215,7 +1215,7 @@ appl_monitor (char *br_vector, double elapsed_time)
 	  n += shm_br->br_info[i].appl_server_max_num;
 	}
 
-      appl_mnt_olds = (APPL_MONITORING_ITEM *) calloc (sizeof (APPL_MONITORING_ITEM), n);
+      appl_mnt_olds = (APPL_MONITORING_ITEM *) calloc (n, sizeof (APPL_MONITORING_ITEM));
       if (appl_mnt_olds == NULL)
 	{
 	  return -1;
@@ -1811,7 +1811,7 @@ brief_monitor (char *br_vector, MONITOR_TYPE mnt_type, double elapsed_time)
 
   if (mnt_items_old[mnt_type] == NULL)
     {
-      mnt_items_old[mnt_type] = (BR_MONITORING_ITEM **) calloc (sizeof (BR_MONITORING_ITEM *), shm_br->num_broker);
+      mnt_items_old[mnt_type] = (BR_MONITORING_ITEM **) calloc (shm_br->num_broker, sizeof (BR_MONITORING_ITEM *));
       if (mnt_items_old[mnt_type] == NULL)
 	{
 	  return -1;
@@ -1903,7 +1903,7 @@ brief_monitor (char *br_vector, MONITOR_TYPE mnt_type, double elapsed_time)
       if (mnt_items_old[mnt_type][br_index] == NULL)
 	{
 	  mnt_items_old[mnt_type][br_index] =
-	    (BR_MONITORING_ITEM *) calloc (sizeof (BR_MONITORING_ITEM), num_mnt_items);
+	    (BR_MONITORING_ITEM *) calloc (num_mnt_items, sizeof (BR_MONITORING_ITEM));
 	  if (mnt_items_old[mnt_type][br_index] == NULL)
 	    {
 	      str_out ("%s", "malloc error");
@@ -2453,7 +2453,7 @@ metadata_monitor (double elapsed_time)
 
   if (err_queries_old == NULL)
     {
-      err_queries_old = (INT64 *) calloc (sizeof (INT64), shm_br->num_broker);
+      err_queries_old = (INT64 *) calloc (shm_br->num_broker, sizeof (INT64));
       if (err_queries_old == NULL)
 	{
 	  goto free_and_error;

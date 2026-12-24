@@ -5571,7 +5571,7 @@ btree_search_nonleaf_page (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pa
   INT16 middle = 0;
   DB_VALUE temp_key;
   RECDES rec;
-  NON_LEAF_REC non_leaf_rec;
+  NON_LEAF_REC non_leaf_rec = { VPID_INITIALIZER, 0 };
   BTREE_INTEGRAL_SEARCH_KEY integral_key;
   const char *key_image;
 
@@ -14590,7 +14590,8 @@ btree_ovf_dir_check (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * 
   int obj_size = BTREE_OBJECT_FIXED_SIZE (btid_int);
   int dir_idx, dir_num;		/* cursor within the current directory page */
   int i = 0;			/* data page index in the chain */
-  OID prev_sep, cur_sep;
+  OID prev_sep = OID_INITIALIZER;
+  OID cur_sep;
   int num_obj;
   char err_buf[LINE_MAX];
   DISK_ISVALID valid = DISK_INVALID;
