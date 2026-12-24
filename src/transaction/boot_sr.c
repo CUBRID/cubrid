@@ -2705,8 +2705,16 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 #ifdef CCI_XA
   dblink_2pc_daemon_init ();
 #endif
-  pgbuf_daemons_init ();
-  dwb_daemons_init ();
+  error_code = pgbuf_daemons_init ();
+  if (error_code == NO_ERROR)
+    {
+      error_code = dwb_daemons_init ();
+    }
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto error;
+    }
   parallel_query::worker_manager_global::get_manager ().init ();
 #endif /* SERVER_MODE */
 

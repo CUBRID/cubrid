@@ -57,7 +57,7 @@ extern int dwb_add_page (THREAD_ENTRY *thread_p, FILEIO_PAGE *io_page_p, VPID *v
 extern int dwb_synchronize (THREAD_ENTRY *thread_p, int vol_fd, const char *vlabel);
 
 #if defined (SERVER_MODE)
-extern void dwb_daemons_init ();
+extern int dwb_daemons_init ();
 extern void dwb_daemons_destroy ();
 #endif /* SERVER_MODE */
 

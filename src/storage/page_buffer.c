@@ -37,6 +37,7 @@
 #include "system_parameter.h"
 #include "error_manager.h"
 #include "fault_injection.h"
+#include "alloc_error.hpp"
 #include "file_io.h"
 #include "disk_manager.h"
 #include "lockfree_circular_queue.hpp"
@@ -1870,7 +1871,7 @@ pgbuf_initialize (void)
 
   /* *INDENT-OFF* */
   pgbuf_Pool.direct_victims.waiter_threads_high_priority =
-    new lockfree::circular_queue<THREAD_ENTRY *> (thread_num_total_threads ());
+    cubmem::new_nothrow<lockfree::circular_queue<THREAD_ENTRY *>> (ARG_FILE_LINE, thread_num_total_threads ());
   /* *INDENT-ON* */
   if (pgbuf_Pool.direct_victims.waiter_threads_high_priority == NULL)
     {
@@ -1880,7 +1881,7 @@ pgbuf_initialize (void)
 
   /* *INDENT-OFF* */
   pgbuf_Pool.direct_victims.waiter_threads_low_priority =
-    new lockfree::circular_queue<THREAD_ENTRY *> (2 * thread_num_total_threads ());
+    cubmem::new_nothrow<lockfree::circular_queue<THREAD_ENTRY *>> (ARG_FILE_LINE, 2 * thread_num_total_threads ());
   /* *INDENT-ON* */
   if (pgbuf_Pool.direct_victims.waiter_threads_low_priority == NULL)
     {
@@ -1889,7 +1890,8 @@ pgbuf_initialize (void)
     }
 
   /* *INDENT-OFF* */
-  pgbuf_Pool.flushed_bcbs = new lockfree::circular_queue<PGBUF_BCB *> (PGBUF_FLUSHED_BCBS_BUFFER_SIZE);
+  pgbuf_Pool.flushed_bcbs =
+    cubmem::new_nothrow<lockfree::circular_queue<PGBUF_BCB *>> (ARG_FILE_LINE, PGBUF_FLUSHED_BCBS_BUFFER_SIZE);
   /* *INDENT-ON* */
   if (pgbuf_Pool.flushed_bcbs == NULL)
     {
@@ -1901,7 +1903,8 @@ pgbuf_initialize (void)
   if (PGBUF_PAGE_QUOTA_IS_ENABLED)
     {
       /* *INDENT-OFF* */
-      pgbuf_Pool.private_lrus_with_victims = new lockfree::circular_queue<int> (PGBUF_PRIVATE_LRU_COUNT * 2);
+      pgbuf_Pool.private_lrus_with_victims =
+        cubmem::new_nothrow<lockfree::circular_queue<int>> (ARG_FILE_LINE, PGBUF_PRIVATE_LRU_COUNT * 2);
       /* *INDENT-ON* */
       if (pgbuf_Pool.private_lrus_with_victims == NULL)
 	{
@@ -1910,7 +1913,8 @@ pgbuf_initialize (void)
 	}
 
       /* *INDENT-OFF* */
-      pgbuf_Pool.big_private_lrus_with_victims = new lockfree::circular_queue<int> (PGBUF_PRIVATE_LRU_COUNT * 2);
+      pgbuf_Pool.big_private_lrus_with_victims =
+        cubmem::new_nothrow<lockfree::circular_queue<int>> (ARG_FILE_LINE, PGBUF_PRIVATE_LRU_COUNT * 2);
       /* *INDENT-ON* */
       if (pgbuf_Pool.big_private_lrus_with_victims == NULL)
 	{
@@ -1920,7 +1924,8 @@ pgbuf_initialize (void)
     }
 
   /* *INDENT-OFF* */
-  pgbuf_Pool.shared_lrus_with_victims = new lockfree::circular_queue<int> (PGBUF_SHARED_LRU_COUNT * 2);
+  pgbuf_Pool.shared_lrus_with_victims =
+    cubmem::new_nothrow<lockfree::circular_queue<int>> (ARG_FILE_LINE, PGBUF_SHARED_LRU_COUNT * 2);
   /* *INDENT-ON* */
   if (pgbuf_Pool.shared_lrus_with_victims == NULL)
     {
@@ -18969,15 +18974,24 @@ class pgbuf_flush_control_daemon_task : public cubthread::entry_task
  */
 REGISTER_DAEMON (pgbuf_page_maintenance);
 
-void
+int
 pgbuf_page_maintenance_daemon_init ()
 {
   assert (pgbuf_Page_maintenance_daemon == NULL);
 
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (100));
-  cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (pgbuf_page_maintenance_execute);
+  cubthread::entry_callable_task *daemon_task =
+    cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE, pgbuf_page_maintenance_execute);
+  if (daemon_task == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
-  pgbuf_Page_maintenance_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-maintain");
+  return cubmem::catch_alloc_error ([&]
+    {
+      pgbuf_Page_maintenance_daemon =
+	cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-maintain");
+    }, sizeof (cubthread::daemon));
 }
 #endif /* SERVER_MODE */
 
@@ -18987,15 +19001,26 @@ pgbuf_page_maintenance_daemon_init ()
  */
 REGISTER_DAEMON (pgbuf_page_flush);
 
-void
+int
 pgbuf_page_flush_daemon_init ()
 {
   assert (pgbuf_Page_flush_daemon == NULL);
 
   cubthread::looper looper = cubthread::looper (pgbuf_get_page_flush_interval);
-  pgbuf_page_flush_daemon_task *daemon_task = new pgbuf_page_flush_daemon_task ();
+  if (FI_TEST (NULL, FI_TEST_PAGE_BUFFER_DAEMON_ALLOC_FAIL, 0) != NO_ERROR)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  pgbuf_page_flush_daemon_task *daemon_task = cubmem::new_nothrow<pgbuf_page_flush_daemon_task> (ARG_FILE_LINE);
+  if (daemon_task == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
-  pgbuf_Page_flush_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-page-flush");
+  return cubmem::catch_alloc_error ([&]
+    {
+      pgbuf_Page_flush_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-page-flush");
+    }, sizeof (cubthread::daemon));
 }
 #endif /* SERVER_MODE */
 
@@ -19005,7 +19030,7 @@ pgbuf_page_flush_daemon_init ()
  */
 REGISTER_DAEMON (pgbuf_page_post_flush);
 
-void
+int
 pgbuf_page_post_flush_daemon_init ()
 {
   assert (pgbuf_Page_post_flush_daemon == NULL);
@@ -19017,9 +19042,18 @@ pgbuf_page_post_flush_daemon_init ()
     }};
 
   cubthread::looper looper = cubthread::looper (looper_interval);
-  cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (pgbuf_page_post_flush_execute);
+  cubthread::entry_callable_task *daemon_task =
+    cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE, pgbuf_page_post_flush_execute);
+  if (daemon_task == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
-  pgbuf_Page_post_flush_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-page-post-flush");
+  return cubmem::catch_alloc_error ([&]
+    {
+      pgbuf_Page_post_flush_daemon =
+	cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-page-post-flush");
+    }, sizeof (cubthread::daemon));
 }
 #endif /* SERVER_MODE */
 
@@ -19029,35 +19063,56 @@ pgbuf_page_post_flush_daemon_init ()
  */
 REGISTER_DAEMON (pgbuf_flush_control);
 
-void
+int
 pgbuf_flush_control_daemon_init ()
 {
   assert (pgbuf_Flush_control_daemon == NULL);
 
-  pgbuf_flush_control_daemon_task *daemon_task = new pgbuf_flush_control_daemon_task ();
+  pgbuf_flush_control_daemon_task *daemon_task =
+    cubmem::new_nothrow<pgbuf_flush_control_daemon_task> (ARG_FILE_LINE);
+  if (daemon_task == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   if (daemon_task->initialize () != NO_ERROR)
     {
+      /* the server runs without flush control */
       delete daemon_task;
-      return;
+      return NO_ERROR;
     }
 
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (50));
-  pgbuf_Flush_control_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-flush-control");
+  return cubmem::catch_alloc_error ([&]
+    {
+      pgbuf_Flush_control_daemon =
+	cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-flush-control");
+    }, sizeof (cubthread::daemon));
 }
 #endif /* SERVER_MODE */
 
 #if defined (SERVER_MODE)
 /*
  * pgbuf_daemons_init () - initialize page buffer daemon threads
+ *   return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY; pgbuf_daemons_destroy () stops the daemons started before the error
  */
-void
+int
 pgbuf_daemons_init ()
 {
-  pgbuf_page_maintenance_daemon_init ();
-  pgbuf_page_flush_daemon_init ();
-  pgbuf_page_post_flush_daemon_init ();
-  pgbuf_flush_control_daemon_init ();
+  int error_code = pgbuf_page_maintenance_daemon_init ();
+  if (error_code == NO_ERROR)
+    {
+      error_code = pgbuf_page_flush_daemon_init ();
+    }
+  if (error_code == NO_ERROR)
+    {
+      error_code = pgbuf_page_post_flush_daemon_init ();
+    }
+  if (error_code == NO_ERROR)
+    {
+      error_code = pgbuf_flush_control_daemon_init ();
+    }
+  return error_code;
 }
 #endif /* SERVER_MODE */
 
