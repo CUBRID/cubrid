@@ -134,6 +134,13 @@
 
 #define FILEIO_MAX_WAIT_DBTXT              300
 
+/* how long and how often to wait for a killed process that still holds a volume lock */
+#define FILEIO_MAX_WAIT_EXITING_HOLDER_MSECS 60000
+#define FILEIO_EXITING_HOLDER_POLL_MSECS     100
+
+/* how long to read again a lockby file that its holder has emptied and not written yet */
+#define FILEIO_MAX_WAIT_UNREADABLE_LOCKBY_MSECS 3000
+
 #define FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE(rtn) \
   do { \
     if (fileio_Vol_info_header.volinfo == NULL \
@@ -311,6 +318,12 @@ static FILEIO_VOLUME_INFO *fileio_reverse_traverse_temporary_volume (THREAD_ENTR
 								     VOLINFO_APPLY_FN apply_function, APPLY_ARG * arg);
 
 static bool fileio_dismount_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * ignore_arg);
+static bool fileio_dismount_temporary_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p,
+					      APPLY_ARG * ignore_arg);
+static bool fileio_dismount_volume_internal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, bool sync);
+#if !defined (CS_MODE)
+static bool fileio_is_temporary_volume_descriptor (THREAD_ENTRY * thread_p, int vol_fd);
+#endif /* !CS_MODE */
 static bool fileio_is_volume_descriptor_equal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p,
 					       APPLY_ARG * arg);
 static bool fileio_is_volume_id_gt (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * arg);
@@ -333,6 +346,12 @@ static bool fileio_is_volume_label_equal (THREAD_ENTRY * thread_p, FILEIO_VOLUME
 static int fileio_expand_permanent_volume_info (FILEIO_VOLUME_HEADER * header, int volid);
 static int fileio_expand_temporary_volume_info (FILEIO_VOLUME_HEADER * header, int volid);
 static bool fileio_is_terminated_process (int pid);
+#if defined(LINUX)
+static bool fileio_is_sigkill_in_mask (const char *mask);
+#endif /* LINUX */
+#if !defined(WINDOWS)
+static bool fileio_is_exiting_process (int pid);
+#endif /* !WINDOWS */
 
 static ssize_t fileio_os_read (THREAD_ENTRY * thread_p, int vol_fd, void *io_page_p, size_t count, off_t offset);
 static ssize_t fileio_os_write (THREAD_ENTRY * thread_p, int vol_fd, void *io_page_p, size_t count, off_t offset);
@@ -904,6 +923,130 @@ fileio_is_terminated_process (int pid)
 #endif /* WINDOWS */
 }
 
+#if defined(LINUX)
+/*
+ * fileio_is_sigkill_in_mask () - whether SIGKILL is set in a signal mask of /proc/<pid>/status
+ *   return: true if SIGKILL is set
+ *   mask(in): the hex digits of the mask, as in "SigPnd:\t0000000000000100"
+ *
+ * note: Only the hex digit that holds SIGKILL is read, so a mask of more than 64 signals cannot overflow.
+ */
+static bool
+fileio_is_sigkill_in_mask (const char *mask)
+{
+  const int bit = SIGKILL - 1;
+  size_t num_digits;
+  char c;
+  int digit;
+
+  mask += strspn (mask, " \t");
+  num_digits = strspn (mask, "0123456789abcdefABCDEF");
+
+  /* the last hex digit holds signals 1 to 4 */
+  if (num_digits <= (size_t) (bit / 4))
+    {
+      return false;
+    }
+  c = mask[num_digits - 1 - bit / 4];
+  if (c >= '0' && c <= '9')
+    {
+      digit = c - '0';
+    }
+  else if (c >= 'a' && c <= 'f')
+    {
+      digit = c - 'a' + 10;
+    }
+  else
+    {
+      digit = c - 'A' + 10;
+    }
+
+  return ((digit >> (bit % 4)) & 1) != 0;
+}
+#endif /* LINUX */
+
+#if !defined(WINDOWS)
+/*
+ * fileio_is_exiting_process () - whether a process has been killed and has not ended yet, or has just ended
+ *   return: true if the process is a zombie, has a SIGKILL pending, or is gone
+ *   pid(in): process id
+ *
+ * note: A process keeps its file locks until its last thread ends. After a kill -9, its main thread is
+ *       a zombie while the other threads end, so kill (pid, 0) still finds it. Only Linux tells this.
+ *       The process can also end right after kill (pid, 0) found it. Then its lock is gone too, so this returns
+ *       true for the caller to try the lock again.
+ */
+static bool
+fileio_is_exiting_process (int pid)
+{
+#if defined(LINUX)
+  char path[64];
+  char line[256];
+  FILE *fp;
+  bool is_state_read = false;
+  bool is_exiting = false;
+
+  if (pid <= 0)
+    {
+      return false;
+    }
+
+  snprintf (path, sizeof (path), "/proc/%d/status", pid);
+  fp = fopen (path, "r");
+  if (fp == NULL)
+    {
+      /* the process has ended after kill (pid, 0), unless /proc is not there at all */
+      return (errno == ENOENT || errno == ESRCH) && kill (pid, 0) == -1 && errno == ESRCH;
+    }
+
+  while (fgets (line, sizeof (line), fp) != NULL)
+    {
+      if (strncmp (line, "State:", 6) == 0)
+	{
+	  const char *state = line + 6;
+
+	  is_state_read = true;
+	  while (*state == ' ' || *state == '\t')
+	    {
+	      state++;
+	    }
+	  if (*state == 'Z' || *state == 'X')
+	    {
+	      is_exiting = true;
+	      break;
+	    }
+	}
+      else if (strncmp (line, "SigPnd:", 7) == 0)
+	{
+	  /* a SIGKILL sent to the main thread only, as by tgkill */
+	  if (fileio_is_sigkill_in_mask (line + 7))
+	    {
+	      is_exiting = true;
+	      break;
+	    }
+	}
+      else if (strncmp (line, "ShdPnd:", 7) == 0)
+	{
+	  /* a SIGKILL sent to the process, as by kill -9 */
+	  is_exiting = fileio_is_sigkill_in_mask (line + 7);
+	  break;
+	}
+    }
+
+  if (is_state_read == false)
+    {
+      /* the process ended while it was read */
+      is_exiting = true;
+    }
+
+  fclose (fp);
+  return is_exiting;
+#else /* LINUX */
+  return false;
+#endif /* LINUX */
+}
+#endif /* !WINDOWS */
+
 #if !defined(WINDOWS)
 /*
  * fileio_lock () - LOCKF A DATABASE VOLUME
@@ -932,6 +1075,9 @@ fileio_lock (const char *db_full_name_p, const char *vol_label_p, int vol_fd, bo
   int total_num_loops = 0;
   int num_loops = 0;
   int max_num_loops;
+  int exiting_wait_msecs = 0;
+  int unreadable_wait_msecs = 0;
+  bool is_lockby_read;
   char io_timeval[CTIME_MAX], format_string[32];
 
   if (prm_get_bool_value (PRM_ID_IO_LOCKF_ENABLE) != true)
@@ -1007,7 +1153,8 @@ again:
 	    }
 	}
 
-      if (fp == NULL || fscanf (fp, format_string, user, &pid, host, &tmp_lock_time) != 4)
+      is_lockby_read = (fp != NULL && fscanf (fp, format_string, user, &pid, host, &tmp_lock_time) == 4);
+      if (is_lockby_read == false)
 	{
 	  strncpy_bufsize (user, "???");
 	  strcpy (host, "???");
@@ -1018,6 +1165,25 @@ again:
 	{
 	  lock_time = tmp_lock_time;
 	}
+
+      if (fp != NULL && is_lockby_read == false && unreadable_wait_msecs < FILEIO_MAX_WAIT_UNREADABLE_LOCKBY_MSECS)
+	{
+	  /*
+	   * The holder empties the lockby file when it opens it to write, so it can be read before it is written.
+	   * Try the lock again and read the file again instead of failing without knowing who holds the lock.
+	   */
+	  (void) fclose (fp);
+	  usleep (FILEIO_EXITING_HOLDER_POLL_MSECS * 1000);
+	  unreadable_wait_msecs += FILEIO_EXITING_HOLDER_POLL_MSECS;
+	  if (dowait != false)
+	    {
+	      /* as in the wait for a lock below, so that a lockby file gone again gets one more look */
+	      num_loops = 0;
+	    }
+	  retry = true;
+	  goto again;
+	}
+
       /* Make sure that the process holding the lock is not a run away process. A run away process is one of the
        * following: 1) If the lockby file exist and the following is true: same user, same host, and lockby process
        * does not exist any longer */
@@ -1042,6 +1208,23 @@ again:
 	      (strcmp (user, login_name) == 0 && GETHOSTNAME (host2, CUB_MAXHOSTNAMELEN) == 0
 	       && strcmp (host, host2) == 0 && fileio_is_terminated_process (pid) != 0 && errno == ESRCH))
 	    {
+	      if (strcmp (user, login_name) == 0 && strcmp (host, host2) == 0
+		  && exiting_wait_msecs < FILEIO_MAX_WAIT_EXITING_HOLDER_MSECS && fileio_is_exiting_process (pid))
+		{
+		  /*
+		   * The holder was killed but has not ended yet, as right after a kill -9 of a server.
+		   * Its lock goes away when its last thread ends, so wait for that instead of failing.
+		   */
+		  usleep (FILEIO_EXITING_HOLDER_POLL_MSECS * 1000);
+		  exiting_wait_msecs += FILEIO_EXITING_HOLDER_POLL_MSECS;
+		  if (dowait != false)
+		    {
+		      num_loops = 0;
+		    }
+		  retry = true;
+		  goto again;
+		}
+
 	      if (dowait != false)
 		{
 		  /*
@@ -1079,12 +1262,37 @@ again:
 		      host, io_timeval);
 	      return FILEIO_NOT_LOCKF;
 	    }
-	}
+	  else if (exiting_wait_msecs < FILEIO_MAX_WAIT_EXITING_HOLDER_MSECS)
+	    {
+	      /*
+	       * The process in the lockby file has ended, and so has its lock. If the lock is still held, another
+	       * process has taken it and has not written the lockby file yet. Try the lock again instead of going on
+	       * without it.
+	       */
+	      usleep (FILEIO_EXITING_HOLDER_POLL_MSECS * 1000);
+	      exiting_wait_msecs += FILEIO_EXITING_HOLDER_POLL_MSECS;
+	      if (dowait != false)
+		{
+		  num_loops = 0;
+		}
+	      retry = true;
+	      goto again;
+	    }
+	  else
+	    {
+	      /* The lock is still held by a process that is not in the lockby file. Going on without the lock could
+	       * mount the volume twice, so fail. */
 #if defined(CUBRID_DEBUG)
-      er_log_debug (ARG_FILE_LINE,
-		    "io_lock: WARNING ignoring a run away lock on volume = %s\n. lockd deamon may not be"
-		    " working right.\n UNIX error = %s", vol_label_p, strerror (lockf_errno));
+	      er_log_debug (ARG_FILE_LINE,
+			    "io_lock: a lock on volume = %s is held by a process that is not in its lockby file.\n"
+			    " UNIX error = %s", vol_label_p, strerror (lockf_errno));
 #endif /* CUBRID_DEBUG */
+	      fileio_ctime (&lock_time, io_timeval);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_LOCKED, 6, vol_label_p, db_full_name_p, user, pid,
+		      host, io_timeval);
+	      return FILEIO_NOT_LOCKF;
+	    }
+	}
     }
 
   /* Create the information lock file and write the information about the lock */
@@ -2373,6 +2581,27 @@ fileio_unformat (THREAD_ENTRY * thread_p, const char *vol_label_p)
   fileio_unformat_and_rename (thread_p, vol_label_p, NULL);
 }
 
+#if !defined (CS_MODE)
+/*
+ * fileio_is_temporary_volume_descriptor () - Find if the descriptor belongs to a temporary volume
+ *   return: true if vol_fd is a mounted temporary volume
+ *   vol_fd(in): Volume descriptor
+ */
+static bool
+fileio_is_temporary_volume_descriptor (THREAD_ENTRY * thread_p, int vol_fd)
+{
+  APPLY_ARG arg = { 0 };
+
+  if (fileio_Vol_info_header.volinfo == NULL)
+    {
+      return false;
+    }
+
+  arg.vdes = vol_fd;
+  return fileio_traverse_temporary_volume (thread_p, fileio_is_volume_descriptor_equal, &arg) != NULL;
+}
+#endif /* !CS_MODE */
+
 /*
  * fileio_unformat_and_rename () - DESTROY A VOLUME
  *   return: void
@@ -2400,7 +2629,15 @@ fileio_unformat_and_rename (THREAD_ENTRY * thread_p, const char *vol_label_p, co
       /* if vol_label_p is a pointer of global vinfo->vlabel, It can be reset in fileio_dismount */
       strcpy (vlabel_p, vol_label_p);
       vol_label_p = vlabel_p;
-      fileio_dismount (thread_p, vol_fd);
+      if (new_label_p == NULL && fileio_is_temporary_volume_descriptor (thread_p, vol_fd))
+	{
+	  /* A temporary volume to be removed does not need to be synchronized. */
+	  fileio_dismount_without_fsync (thread_p, vol_fd);
+	}
+      else
+	{
+	  fileio_dismount (thread_p, vol_fd);
+	}
     }
 #endif /* !CS_MODE */
 
@@ -2591,13 +2828,25 @@ fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DK
   free_and_init (malloc_io_page_p);
 
 #if !defined(CS_MODE)
+  /* This also writes out the DWB copy of the header page before disk_format writes the final header page directly
+   * (after restart, the page buffer does not use DWB for a volume with temporary purposes). */
   if (dwb_synchronize (thread_p, vol_fd, vlabel) != vol_fd)
-#else
-  if (fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
-#endif
     {
       success = ER_FAILED;
     }
+  /* dwb_synchronize synchronizes only the volumes of the pages in DWB. Synchronize the pages written directly by
+   * fileio_write_or_add_to_dwb. */
+  else if (dwb_is_created () && pgbuf_is_temporary_purpose_volume (fileio_get_volume_id (vol_fd))
+	   && fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
+    {
+      success = ER_FAILED;
+    }
+#else
+  if (fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
+    {
+      success = ER_FAILED;
+    }
+#endif
 
   return success;
 }
@@ -3015,13 +3264,34 @@ fileio_reverse_traverse_temporary_volume (THREAD_ENTRY * thread_p, VOLINFO_APPLY
 static bool
 fileio_dismount_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * ignore_arg)
 {
+  return fileio_dismount_volume_internal (thread_p, vol_info_p, true);
+}
+
+/*
+ * fileio_dismount_temporary_volume () - Dismount a temporary volume without synchronizing it
+ *   return: false (continue the traversal)
+ *
+ * Note: Temporary volumes are removed at the next restart, so their contents are never needed on disk.
+ */
+static bool
+fileio_dismount_temporary_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * ignore_arg)
+{
+  return fileio_dismount_volume_internal (thread_p, vol_info_p, false);
+}
+
+static bool
+fileio_dismount_volume_internal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, bool sync)
+{
   if (vol_info_p->vdes != NULL_VOLDES)
     {
+      if (sync)
+	{
 #if !defined(CS_MODE)
-      (void) dwb_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel);
+	  (void) dwb_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel);
 #else
-      (void) fileio_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel, true);
+	  (void) fileio_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel, true);
 #endif
+	}
 
 #if !defined(WINDOWS)
       if (vol_info_p->lockf_type != FILEIO_NOT_LOCKF)
@@ -3101,7 +3371,7 @@ fileio_dismount_all (THREAD_ENTRY * thread_p)
 
   num_temp_vols = LOG_MAX_DBVOLID - vol_header_p->next_temp_volid;
 
-  (void) fileio_traverse_temporary_volume (thread_p, fileio_dismount_volume, &ignore_arg);
+  (void) fileio_traverse_temporary_volume (thread_p, fileio_dismount_temporary_volume, &ignore_arg);
 
   vol_header_p->max_temp_vols = 0;
   vol_header_p->next_temp_volid = LOG_MAX_DBVOLID;
@@ -3706,16 +3976,31 @@ fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * i
   APPLY_ARG arg = { 0 };
   int error_code;
   FILEIO_WRITE_MODE write_mode;
+  bool is_temp_purpose = false;
 
   assert (vol_fd != NULL_VOLDES && io_page_p != NULL);
 
-  skip_flush = dwb_is_created ();
-  if (skip_flush)
-    {
-      FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL);
+  FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL);
 
-      arg.vdes = vol_fd;
-      vol_info_p = fileio_traverse_permanent_volume (thread_p, fileio_is_volume_descriptor_equal, &arg);
+  arg.vdes = vol_fd;
+  vol_info_p = fileio_traverse_permanent_volume (thread_p, fileio_is_volume_descriptor_equal, &arg);
+
+  skip_flush = dwb_is_created ();
+  if (!skip_flush)
+    {
+      /* Volumes with temporary purposes are not synchronized by the compensating synchronization of the permanent
+       * volumes (fileio_synchronize_all), so their writes must not count toward it either. */
+      if (vol_info_p != NULL)
+	{
+	  is_temp_purpose = pgbuf_is_temporary_purpose_volume (vol_info_p->volid);
+	}
+      else
+	{
+	  is_temp_purpose = fileio_is_temporary_volume_descriptor (thread_p, vol_fd);
+	}
+    }
+  else
+    {
       if (vol_info_p)
 	{
 	  /* Permanent volumes - uses DWB. */
@@ -3724,23 +4009,31 @@ fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * i
 	  io_page_p->prv.volid = vol_info_p->volid;
 	  io_page_p->prv.pageid = page_id;
 
-	  error_code = dwb_add_page (thread_p, io_page_p, &vpid, ensure_metadata, &p_dwb_slot);
-	  if (error_code != NO_ERROR)
+	  /* The pages of a volume with temporary purposes are not used by recovery, so they are written directly by
+	   * the same rule as the page buffer (see pgbuf_bcb_flush_with_wal; false until the database is restarted).
+	   * Unlike the page buffer, this function still puts the header page to DWB. The caller must synchronize the
+	   * volume after writing such pages, since DWB synchronizes only the volumes of its own pages
+	   * (see fileio_reset_volume). */
+	  if (page_id == DISK_VOLHEADER_PAGE || !pgbuf_is_temporary_purpose_volume (vol_info_p->volid))
 	    {
-	      return NULL;
-	    }
-	  else if (p_dwb_slot != NULL)
-	    {
-	      /* The page was successfully added to DWB. It will be written later. */
-	      return io_page_p;
+	      error_code = dwb_add_page (thread_p, io_page_p, &vpid, ensure_metadata, &p_dwb_slot);
+	      if (error_code != NO_ERROR)
+		{
+		  return NULL;
+		}
+	      else if (p_dwb_slot != NULL)
+		{
+		  /* The page was successfully added to DWB. It will be written later. */
+		  return io_page_p;
+		}
 	    }
 
-	  /* DWB disabled, write the page. */
+	  /* DWB disabled or temporary purpose page, write the page. */
 	}
       /* Not permanent volume - write the page. */
     }
 
-  write_mode = skip_flush ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
+  write_mode = (skip_flush || is_temp_purpose) ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
 
   return fileio_write (thread_p, vol_fd, io_page_p, page_id, page_size, write_mode);
 #else
@@ -4319,6 +4612,15 @@ fileio_synchronize_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_inf
 	  /* irrelevant volume */
 	  return false;
 	}
+
+#if !defined (CS_MODE)
+      /* The contents of a volume with temporary purposes are not used by recovery. Its header page is synchronized
+       * where it is written (see disk_sync_if_temporary_purpose). False until restart recovery is finished. */
+      if (pgbuf_is_temporary_purpose_volume (vol_info_p->volid))
+	{
+	  return found;
+	}
+#endif /* !CS_MODE */
 
       fileio_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel, false);
     }

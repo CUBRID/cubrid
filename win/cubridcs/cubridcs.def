@@ -43,6 +43,7 @@ EXPORTS
     da_get
     da_size
     db_2pc_attach_transaction
+    db_2pc_check_heuristic_decision
     db_2pc_prepare_transaction
     db_2pc_prepared_transactions
     db_2pc_start_transaction
@@ -271,6 +272,7 @@ EXPORTS
     db_query_end
     db_query_first_tuple
     db_query_format_attr_name
+    db_query_format_attribute
     db_query_format_class_name
     db_query_format_col_type
     db_query_format_domain
@@ -453,6 +455,7 @@ EXPORTS
     tran_was_latest_query_committed
     tran_was_latest_query_aborted
     utility_get_generic_message
+    util_print_usage
     util_make_ha_conf
     util_get_ha_mode_for_sa_utils
     util_get_second_and_ms_since_epoch
@@ -843,6 +846,8 @@ EXPORTS
     db_sqlx_debug_print_result
     db_statement_count
     db_statement_needs_bound_values
+    db_driver_compiles_with_values
+    db_driver_text_executes_prepared
     db_strftime
     db_string_to_date
     db_string_to_time

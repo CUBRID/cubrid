@@ -571,6 +571,36 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
       goto exit;
     }
 
+  if (info->is_derived)
+    {
+      /* the derived table runs once, so a conjunct that stays inside it, one that does not name the outer spec, must
+       * read the tables of the subquery alone */
+      for (cnf = subq->info.query.q.select.where; cnf != NULL; cnf = cnf->next)
+	{
+	  PT_SEMI_ANTI_CONJUNCT_INFO conjunct_info;
+
+	  /* the outer spec takes the place of the inner and the FROM of the subquery that of the local from-list:
+	   * found_inner says the conjunct names the outer spec, found_other that it names a table further out */
+	  conjunct_info.inner_id = info->outer_spec->info.spec.id;
+	  conjunct_info.from_list = inner_spec;
+	  conjunct_info.found_inner = false;
+	  conjunct_info.has_nested = false;
+	  conjunct_info.outer_id = 0;
+	  conjunct_info.multi_outer = false;
+	  conjunct_info.found_other = false;
+
+	  /* detach ->next so the walk stays on this conjunct */
+	  save_next = cnf->next;
+	  cnf->next = NULL;
+	  (void) parser_walk_tree (parser, cnf, pt_semi_anti_conjunct_pre, &conjunct_info, NULL, NULL);
+	  cnf->next = save_next;
+	  if (!conjunct_info.found_inner && conjunct_info.found_other)
+	    {
+	      goto exit;
+	    }
+	}
+    }
+
   info->subq = subq;
   info->on_cond = on_cond;
   return true;
@@ -1058,6 +1088,12 @@ qo_check_eq_term_on_column (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * 
 
       /* the key is unique in its own type; compared in a wider type (INT as FLOAT) two key values can be equal */
       if (!pt_check_same_datatype (parser, mine, other))
+	{
+	  continue;
+	}
+
+      /* RANDOM () or a serial gives another value for each inner row, so one outer row can match two key values */
+      if (!pt_is_result_reuse_safe (parser, other))
 	{
 	  continue;
 	}

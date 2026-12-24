@@ -37,7 +37,7 @@ static UTIL_ARG_MAP ua_Create_Option_Map[] = {
   {CREATE_COMMENT_S, {ARG_STRING}, {0}},
   {CREATE_FILE_PATH_S, {ARG_STRING}, {0}},
   {CREATE_LOG_PATH_S, {ARG_STRING}, {0}},
-  {CREATE_LOB_PATH_S, {ARG_STRING}, {0}},
+  {CREATE_LOBFILE_PATH_S, {ARG_STRING}, {0}},
   {CREATE_SERVER_NAME_S, {ARG_STRING}, {0}},
   {CREATE_REPLACE_S, {ARG_BOOLEAN}, {0}},
   {CREATE_MORE_VOLUME_FILE_S, {ARG_STRING}, {0}},
@@ -59,7 +59,8 @@ static GETOPT_LONG ua_Create_Option[] = {
   {CREATE_COMMENT_L, 1, 0, CREATE_COMMENT_S},
   {CREATE_FILE_PATH_L, 1, 0, CREATE_FILE_PATH_S},
   {CREATE_LOG_PATH_L, 1, 0, CREATE_LOG_PATH_S},
-  {CREATE_LOB_PATH_L, 1, 0, CREATE_LOB_PATH_S},
+  {CREATE_LOBFILE_PATH_L, 1, 0, CREATE_LOBFILE_PATH_S},
+  {CREATE_LOB_PATH_L, 1, 0, CREATE_LOBFILE_PATH_S},
   {CREATE_SERVER_NAME_L, 1, 0, CREATE_SERVER_NAME_S},
   {CREATE_REPLACE_L, 0, 0, CREATE_REPLACE_S},
   {CREATE_MORE_VOLUME_FILE_L, 1, 0, CREATE_MORE_VOLUME_FILE_S},
@@ -102,8 +103,8 @@ static UTIL_ARG_MAP ua_Copy_Option_Map[] = {
   {COPY_CONTROL_FILE_S, {ARG_STRING}, {0}},
   {COPY_REPLACE_S, {ARG_BOOLEAN}, {0}},
   {COPY_DELETE_SOURCE_S, {ARG_BOOLEAN}, {0}},
-  {COPY_LOB_PATH_S, {ARG_STRING}, {0}},
-  {COPY_COPY_LOB_PATH_S, {ARG_BOOLEAN}, {0}},
+  {COPY_LOBFILE_PATH_S, {ARG_STRING}, {0}},
+  {COPY_COPY_LOBFILE_PATH_S, {ARG_BOOLEAN}, {0}},
   {0, {0}, {0}}
 };
 
@@ -115,8 +116,10 @@ static GETOPT_LONG ua_Copy_Option[] = {
   {COPY_CONTROL_FILE_L, 1, 0, COPY_CONTROL_FILE_S},
   {COPY_REPLACE_L, 0, 0, COPY_REPLACE_S},
   {COPY_DELETE_SOURCE_L, 0, 0, COPY_DELETE_SOURCE_S},
-  {COPY_LOB_PATH_L, 1, 0, COPY_LOB_PATH_S},
-  {COPY_COPY_LOB_PATH_L, 0, 0, COPY_COPY_LOB_PATH_S},
+  {COPY_LOBFILE_PATH_L, 1, 0, COPY_LOBFILE_PATH_S},
+  {COPY_COPY_LOBFILE_PATH_L, 0, 0, COPY_COPY_LOBFILE_PATH_S},
+  {COPY_LOB_PATH_L, 1, 0, COPY_LOBFILE_PATH_S},
+  {COPY_COPY_LOB_PATH_L, 0, 0, COPY_COPY_LOBFILE_PATH_S},
   {0, 0, 0, 0}
 };
 
@@ -470,6 +473,10 @@ static UTIL_ARG_MAP ua_Killtran_Option_Map[] = {
   {KILLTRAN_DISPLAY_INFORMATION_S, {ARG_BOOLEAN}, {0}},
   {KILLTRAN_DISPLAY_QUERY_INFO_S, {ARG_BOOLEAN}, {0}},
   {KILLTRAN_FORCE_S, {ARG_BOOLEAN}, {0}},
+  {KILLTRAN_COMMIT_PREPARED_S, {ARG_BOOLEAN}, {0}},
+  {KILLTRAN_ROLLBACK_PREPARED_S, {ARG_BOOLEAN}, {0}},
+  {KILLTRAN_FORGET_S, {ARG_BOOLEAN}, {0}},
+  {KILLTRAN_XID_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -484,6 +491,10 @@ static GETOPT_LONG ua_Killtran_Option[] = {
   {KILLTRAN_DISPLAY_INFORMATION_L, 0, 0, KILLTRAN_DISPLAY_INFORMATION_S},
   {KILLTRAN_DISPLAY_QUERY_INFO_L, 0, 0, KILLTRAN_DISPLAY_QUERY_INFO_S},
   {KILLTRAN_FORCE_L, 0, 0, KILLTRAN_FORCE_S},
+  {KILLTRAN_COMMIT_PREPARED_L, 0, 0, KILLTRAN_COMMIT_PREPARED_S},
+  {KILLTRAN_ROLLBACK_PREPARED_L, 0, 0, KILLTRAN_ROLLBACK_PREPARED_S},
+  {KILLTRAN_FORGET_L, 0, 0, KILLTRAN_FORGET_S},
+  {KILLTRAN_XID_L, 1, 0, KILLTRAN_XID_S},
   {0, 0, 0, 0}
 };
 
@@ -540,7 +551,6 @@ static UTIL_ARG_MAP ua_Load_Option_Map[] = {
   {LOAD_COMPARE_STORAGE_ORDER_S, {ARG_BOOLEAN}, {0}},
   {LOAD_NO_USER_SPECIFIED_NAME_S, {ARG_BOOLEAN}, {0}},
   {LOAD_SCHEMA_FILE_LIST_S, {ARG_STRING}, {0}},
-  {LOAD_NO_LOGGING_INDEX_S, {ARG_BOOLEAN}, {0}},
   {LOAD_REPARTITIONING_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
@@ -568,7 +578,6 @@ static GETOPT_LONG ua_Load_Option[] = {
   {LOAD_COMPARE_STORAGE_ORDER_L, 0, 0, LOAD_COMPARE_STORAGE_ORDER_S},
   {LOAD_NO_USER_SPECIFIED_NAME_L, 0, 0, LOAD_NO_USER_SPECIFIED_NAME_S},
   {LOAD_SCHEMA_FILE_LIST_L, 1, 0, LOAD_SCHEMA_FILE_LIST_S},
-  {LOAD_NO_LOGGING_INDEX_L, 0, 0, LOAD_NO_LOGGING_INDEX_S},
   /* the table list is optional, and given only as --repartitioning=LIST */
   {LOAD_REPARTITIONING_L, 2, 0, LOAD_REPARTITIONING_S},
   {0, 0, 0, 0}
@@ -598,7 +607,7 @@ static UTIL_ARG_MAP ua_Unload_Option_Map[] = {
   {UNLOAD_KEEP_STORAGE_ORDER_S, {ARG_BOOLEAN}, {0}},
   {UNLOAD_SPLIT_SCHEMA_FILES_S, {ARG_BOOLEAN}, {0}},
   {UNLOAD_AS_DBA_S, {ARG_BOOLEAN}, {0}},
-  {UNLOAD_THREAD_COUNT_S, {ARG_INTEGER}, {(void *) 1}},
+  {UNLOAD_THREAD_COUNT_S, {ARG_INTEGER}, {(void *) UNLOAD_THREAD_COUNT_AUTO}},
   {UNLOAD_STRING_BUFFER_SIZE_S, {ARG_INTEGER}, {(void *) 1024}},
   {UNLOAD_REQUEST_PAGES_S, {ARG_INTEGER}, {(void *) 30}},
   {UNLOAD_SAMPLING_TEST_S, {ARG_INTEGER}, {(void *) (-1)}},
@@ -772,6 +781,7 @@ static UTIL_ARG_MAP ua_ApplyInfo_Option_Map[] = {
   {APPLYINFO_VERBOSE_S, {ARG_BOOLEAN}, {0}},
   {APPLYINFO_INTERVAL_S, {ARG_INTEGER}, {0}},
   {APPLYINFO_DBA_PASSWORD_S, {ARG_STRING}, {0}},
+  {APPLYINFO_PARALLEL_S, {ARG_BOOLEAN}, {0}},
   {0, {0}, {0}}
 };
 
@@ -783,6 +793,7 @@ static GETOPT_LONG ua_ApplyInfo_Option[] = {
   {APPLYINFO_VERBOSE_L, 0, 0, APPLYINFO_VERBOSE_S},
   {APPLYINFO_INTERVAL_L, 1, 0, APPLYINFO_INTERVAL_S},
   {APPLYINFO_DBA_PASSWORD_L, 1, 0, APPLYINFO_DBA_PASSWORD_S},
+  {APPLYINFO_PARALLEL_L, 0, 0, APPLYINFO_PARALLEL_S},
   {0, 0, 0, 0}
 };
 
@@ -858,6 +869,7 @@ static GETOPT_LONG ua_GenTz_Option[] = {
 };
 
 static UTIL_ARG_MAP ua_DumpTz_Map[] = {
+  {OPTION_STRING_TABLE, {0}, {0}},
   {DUMP_TZ_COUNTRIES_S, {ARG_BOOLEAN}, {0}},
   {DUMP_TZ_ZONES_S, {ARG_BOOLEAN}, {0}},
   {DUMP_TZ_ZONE_ID_S, {ARG_STRING}, {0}},
@@ -1059,7 +1071,7 @@ static UTIL_MAP ua_Utility_Map[] = {
   {KILLTRAN, CS_ONLY, 1, UTIL_OPTION_KILLTRAN, "killtran", ua_Killtran_Option, ua_Killtran_Option_Map},
   {OPTIMIZEDB, SA_ONLY, 1, UTIL_OPTION_OPTIMIZEDB, "optimizedb", ua_Optimize_Option, ua_Optimize_Option_Map},
   {INSTALLDB, SA_ONLY, 1, UTIL_OPTION_INSTALLDB, "installdb", ua_Install_Option, ua_Install_Option_Map},
-  {DIAGDB, SA_ONLY, 1, UTIL_OPTION_DIAGDB, "diagdb", ua_Diag_Option, ua_Diag_Option_Map},
+  {DIAGDB, SA_ONLY, 5, UTIL_OPTION_DIAGDB, "diagdb", ua_Diag_Option, ua_Diag_Option_Map},
   {CLEANFILEDB, SA_CS, 1, UTIL_OPTION_CLEANFILEDB, "cleanfiledb", ua_Filemgr_Option, ua_Filemgr_Option_Map},
   {PATCHDB, SA_ONLY, 2, UTIL_OPTION_PATCHDB, "patchdb", ua_Patch_Option, ua_Patch_Option_Map},
   {CHECKDB, SA_CS, 1, UTIL_OPTION_CHECKDB, "checkdb", ua_Check_Option, ua_Check_Option_Map},
@@ -1067,7 +1079,7 @@ static UTIL_MAP ua_Utility_Map[] = {
   {PLANDUMP, CS_ONLY, 1, UTIL_OPTION_PLANDUMP, "plandump", ua_Plandump_Option, ua_Plandump_Option_Map},
   {ESTIMATE_DATA, SA_ONLY, 2, UTIL_OPTION_ESTIMATE_DATA, "estimatedb_data", 0, 0},
   {ESTIMATE_INDEX, SA_ONLY, 2, UTIL_OPTION_ESTIMATE_INDEX, "edtimatedb_index", 0, 0},
-  {LOADDB, SA_CS, 1, UTIL_OPTION_LOADDB, "loaddb_user", ua_Load_Option, ua_Load_Option_Map},
+  {LOADDB, SA_CS, 2, UTIL_OPTION_LOADDB, "loaddb_user", ua_Load_Option, ua_Load_Option_Map},
   {UNLOADDB, SA_CS, 1, UTIL_OPTION_UNLOADDB, "unloaddb", ua_Unload_Option, ua_Unload_Option_Map},
   {COMPACTDB, SA_CS, 1, UTIL_OPTION_COMPACTDB, "compactdb", ua_Compact_Option, ua_Compact_Option_Map},
   {PARAMDUMP, SA_CS, 1, UTIL_OPTION_PARAMDUMP, "paramdump", ua_Paramdump_Option, ua_Paramdump_Option_Map},
@@ -1082,7 +1094,7 @@ static UTIL_MAP ua_Utility_Map[] = {
   {SYNCCOLLDB, SA_ONLY, 1, UTIL_OPTION_SYNCCOLLDB, "synccolldb", ua_SyncCollDB_Option, ua_SyncCollDB_Map},
   {TRANLIST, CS_ONLY, 1, UTIL_OPTION_TRANLIST, "tranlist", ua_Tranlist_Option, ua_Tranlist_Option_Map},
   {GEN_TZ, SA_ONLY, 1, UTIL_OPTION_GEN_TZ, "gen_tz", ua_GenTz_Option, ua_GenTz_Map},
-  {DUMP_TZ, SA_ONLY, 1, UTIL_OPTION_DUMP_TZ, "dump_tz", ua_DumpTz_Option, ua_DumpTz_Map},
+  {DUMP_TZ, SA_ONLY, 0, UTIL_OPTION_DUMP_TZ, "dump_tz", ua_DumpTz_Option, ua_DumpTz_Map},
   {RESTORESLAVE, SA_ONLY, 1, UTIL_OPTION_RESTORESLAVE, "restoreslave", ua_RestoreSlave_Option,
    ua_RestoreSlave_Option_Map},
   {VACUUMDB, SA_CS, 1, UTIL_OPTION_VACUUMDB, "vacuumdb", ua_Vacuum_Option, ua_Vacuum_Option_Map},
@@ -1198,8 +1210,9 @@ main (int argc, char *argv[])
 
   if (util_parse_argument (&ua_Utility_Map[utility_index], argc - 1, &argv[1]) != NO_ERROR)
     {
+      /* an unknown option, a bad option value or a positional argument more than the utility takes:
+       * print the usage of the utility and do not run it */
       is_valid_arg = false;
-      argc = 2;
     }
 
   library_name = util_get_library_name (utility_index);
@@ -1211,7 +1224,21 @@ main (int argc, char *argv[])
       status = utility_load_library (&library_handle, LIB_UTIL_CS_NAME);
     }
 #endif
-  if (status == NO_ERROR)
+  if (status == NO_ERROR && !is_valid_arg)
+    {
+      status = utility_load_symbol (library_handle, &symbol_handle, UTILITY_USAGE_FUNC_NAME);
+      if (status == NO_ERROR)
+	{
+	  UTILITY_USAGE_FUNC usage_function = (UTILITY_USAGE_FUNC) symbol_handle;
+	  (*usage_function) (utility_index, argv[0]);
+	}
+      else
+	{
+	  utility_load_print_error (stderr);
+	}
+      goto error_exit;
+    }
+  else if (status == NO_ERROR)
     {
       const char *symbol_name;
       status = util_get_function_name (&symbol_name, argv[1]);
@@ -1228,7 +1255,6 @@ main (int argc, char *argv[])
 	  util_func_arg.command_name = ua_Utility_Map[utility_index].utility_name;
 	  util_func_arg.argv0 = argv[0];
 	  util_func_arg.argv = argv;
-	  util_func_arg.valid_arg = is_valid_arg;
 	  loaded_function = (UTILITY_FUNCTION) symbol_handle;
 	  status = (*loaded_function) (&util_func_arg);
 	}
@@ -1256,7 +1282,7 @@ error_exit:
  * which does not pay for the thread local variables of that build. Add a utility here when it starts to use
  * sub-clients, e.g. APPLYLOGDB.
  */
-static const int ua_Sub_client_utilities[] = { UNLOADDB };
+static const int ua_Sub_client_utilities[] = { UNLOADDB, APPLYLOGDB };
 
 /*
  * util_get_cs_library_name - the client library of a utility run in CS mode

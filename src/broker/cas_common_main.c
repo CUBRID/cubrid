@@ -357,6 +357,8 @@ cas_main_loop (CAS_MAIN_OPS * ops)
 
 	    if (as_info->cur_statement_pooling)
 	      {
+		/* no upload release: the server session keeps them for the driver's re-prepare after
+		 * CAS_ER_STMT_POOLING, and frees them when it ends */
 		hm_srv_handle_free_all (true);
 	      }
 
@@ -898,6 +900,13 @@ restart_is_needed (void)
 #else /* WINDOWS */
   int max_process_size;
 
+  if (as_info->psize <= 0)
+    {
+      /* the broker's psize check records -1 for a slot without a pid. The broker records this CAS's pid only after
+       * it has seen the CAS ready, so a check in between overwrites the size this CAS recorded at start. */
+      as_info->psize = getsize (getpid ());
+    }
+
   max_process_size = cas_max_process_size ();
 
   if (as_info->psize > max_process_size)
@@ -1241,6 +1250,19 @@ cas_handle_db_connection (SOCKET client_sock_fd, T_REQ_INFO * req_info,
 	  unset_hang_check_time ();
 	  return -1;
 	}
+    }
+
+  if (!DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (req_info->client_version, PROTOCOL_V13))
+    {
+      char err_msg[1024];
+
+      snprintf (err_msg, sizeof (err_msg), CAS_OLD_DRIVER_ERR_MSG_FMT, as_info->driver_version);
+      cas_info[CAS_INFO_STATUS] = CAS_INFO_STATUS_INACTIVE;
+      net_write_error (client_sock_fd, req_info->client_version, req_info->driver_info, cas_info, cas_info_size,
+		       DBMS_ERROR_INDICATOR, CAS_ER_VERSION, err_msg);
+      cas_log_write_and_end (0, false, "connect db %s user %s url %s - rejected: %s", conn_info->db_name,
+			     conn_info->db_user, conn_info->url, err_msg);
+      return -1;
     }
 
   /* DB connection */

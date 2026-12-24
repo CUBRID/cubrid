@@ -90,6 +90,8 @@ struct val_descr
   long lrand;
   double drand;
   XASL_STATE *xasl_state;	/* XASL_STATE pointer */
+  bool evaluating_default = false;	/* a DEFAULT is being evaluated (qexec_eval_default_expr): a clock it reads is
+					 * the statement clock */
   qdata_class_stats_memo *class_stats_memo;	/* the class statistics this execution read, by class */
 };				/* Value Descriptor */
 
@@ -107,6 +109,7 @@ struct xasl_state
 							 * shared by every copy of the state, ended when it ends */
 };
 
+extern bool qexec_set_internal_lob_stream_output (xasl_node * xasl, bool to_client);
 extern qfile_list_id *qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt,
 					   const DB_VALUE * dbval_ptr, QUERY_ID query_id);
 extern void qexec_set_expr_share_spec (xasl_node * xasl, access_spec_node * spec);

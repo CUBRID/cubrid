@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -646,6 +645,25 @@ namespace parallel_scan
 	pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
       }
 
+    /* which output columns stream is decided per execution on the main thread's XASL; follow it, set or cleared */
+    if (m_orig_xasl != nullptr && m_orig_xasl->outptr_list != nullptr && m_xasl->outptr_list != nullptr)
+      {
+	REGU_VARIABLE_LIST src = m_orig_xasl->outptr_list->valptrp;
+	REGU_VARIABLE_LIST dst = m_xasl->outptr_list->valptrp;
+
+	for (; src != nullptr && dst != nullptr; src = src->next, dst = dst->next)
+	  {
+	    if (REGU_VARIABLE_IS_FLAGED (&src->value, REGU_VARIABLE_INTERNAL_LOB_STREAM))
+	      {
+		REGU_VARIABLE_SET_FLAG (&dst->value, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	      }
+	    else
+	      {
+		REGU_VARIABLE_CLEAR_FLAG (&dst->value, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	      }
+	  }
+      }
+
     /* the agg-expr marking is the clone's unpack's (stx_mark_aggregate_operands) */
     m_scan_id = &m_xasl->spec_list->s_id;
     /* this worker's clone scans its own spec and projects/aggregates its own rows */
@@ -804,6 +822,12 @@ namespace parallel_scan
 			    m_scan_id->scan_stats.read_rows += hsidp->batch->n_rows;
 			    m_scan_id->scan_stats.qualified_rows += hsidp->batch->n_sel;
 			  }
+		      }
+		    else if (rc == EXPR_BATCH_FALLBACK)
+		      {
+			/* the chunk's cause for the row path, the trace's "last:" (add_trace ()), as the serial scan
+			 * keeps it (scan_batch_iter_next ()) */
+			hsidp->batch_why_not = expr_batch_fallback_why (hsidp->batch_plan);
 		      }
 		  }
 		if (scan_code == S_ERROR || (rc != NO_ERROR && rc != EXPR_BATCH_FALLBACK))

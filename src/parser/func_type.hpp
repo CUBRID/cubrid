@@ -36,6 +36,9 @@ struct func_signature
   pt_arg_type ret; //return type
   pt_group_arg_type fix; //fixed arguments types
   pt_group_arg_type rep; //repetitive arguments types
+  //how this overload behaves when evaluated (not part of the type contract);
+  //zero-init = {volatility UNSET, si NONE, allow_default UNSET (held back)}
+  PT_EVAL_PROP prop = {};
 
   void to_string_buffer (string_buffer &sb) const;
 };
@@ -99,6 +102,7 @@ namespace func_type
 
     protected:
       bool preprocess(); //preprocess current function node type for special cases
+      bool check_lob_args (); //refuse an implicit conversion of a BFILE/CFILE argument
       const func_signature *get_signature (const func_all_signatures &signatures);
       void set_return_type (const func_signature &signature); //set return type for current node in current context
       bool apply_signature (const func_signature &signature); //apply function signature with casts if necessary
@@ -123,5 +127,8 @@ PT_TYPE_ENUM pt_get_equivalent_type (const PT_ARG_TYPE def_type, const PT_TYPE_E
 bool pt_is_function_unsupported (FUNC_CODE fcode);
 bool pt_is_function_no_arg (FUNC_CODE fcode);
 bool pt_is_function_new_type_checking (FUNC_CODE fcode);
+
+PT_VOLATILITY pt_get_func_volatility (FUNC_CODE fcode);
+PT_ALLOW_DEFAULT pt_get_func_allow_default (FUNC_CODE fcode);
 
 #endif
