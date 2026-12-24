@@ -134,6 +134,7 @@ namespace cubquery
     INT64 group_count;		/* groups processed in hash table */
     INT64 tuple_count;		/* tuples processed in hash table (one table can take more than 2^31 rows) */
     INT64 evictions;		/* groups the table let go at its budget */
+    bool early_checked;		/* the table once took the part of its budget at which nearly unique keys are given up */
     bool batch_pending;		/* the page batch holds rows of groups it looked up: no group may be freed */
 
     /* partial list file stuff */

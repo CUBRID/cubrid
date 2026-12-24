@@ -150,6 +150,11 @@
 #define HASH_AGGREGATE_VH_SELECTIVITY_FLOOR_RATIO       0.5f
 #define HASH_AGGREGATE_VH_SELECTIVITY_FLOOR_TUPLES      300000
 
+/* the check made before the table is full.  Keys that fill 1/4 of the budget with n groups and a ratio r have about
+ * n / (2 (1 - r)) distinct values if they repeat evenly: above 0.87 that is nearly 4n, more than the budget holds. */
+#define QEXEC_GBY_EARLY_DIV                             4
+#define QEXEC_GBY_EARLY_RATIO                           0.87f
+
 #define QEXEC_CLEAR_AGG_LIST_VALUE(agg_list) \
   do \
     { \
@@ -5335,7 +5340,7 @@ qexec_hash_gby_agg_tuple_public (THREAD_ENTRY * thread_p, xasl_node * xasl, XASL
 				   output_tuple);
 }
 
-static bool qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, INT64 group_count, INT64 tuple_count);
+static bool qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_CONTEXT * context, int n_pending);
 
 /* ---------------------------------------------------------------------------------------- */
 /* the leftovers of a hash GROUP BY by partition
@@ -5969,16 +5974,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
     }
 
-  /* Very-high-selectivity check, evaluated every TUPLE_THRESHOLD tuples on the cumulative
-   * unique ratio (groups / tuples) against a cutoff that decays with the number of tuples
-   * seen (see qexec_hash_gby_abandon_cutoff).  A single fixed cutoff cannot serve both ends
-   * of the stream: early on even a low-NDV key looks unique because repeats have not
-   * accumulated yet (a birthday-problem artifact), while late in the stream even a modest
-   * ratio means hashing is not compressing the sort input.  The decaying cutoff starts
-   * strict (0.95) so only a truly unhashable key is cut early, and relaxes toward the
-   * compression break-even (0.5) as the evidence accumulates. */
-  if (!context->batch_pending
-      && qexec_hash_gby_selectivity_abandons (context->state, context->group_count, context->tuple_count))
+  if (!context->batch_pending && qexec_hash_gby_selectivity_abandons (context, 0))
     {
       /* very high selectivity, abort hash aggregation */
       rc = qexec_hash_gby_abandon (thread_p, context, groupby_list);
@@ -6148,24 +6144,36 @@ qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
 }
 
 /*
- * qexec_hash_gby_selectivity_abandons () - does the very-high-selectivity check, made after the tuple that brings
- *					     tuple_count to this value, abandon the hash table?
+ * qexec_hash_gby_selectivity_abandons () - whether the keys' distinct ratio has the table give up hashing
  *   return: true when the table is to be dumped and hashing stopped (qexec_hash_gby_abandon ())
+ *   context(in/out): the table
+ *   n_pending(in): rows of its groups that a page batch has not aggregated yet
  *
- * Evaluated every TUPLE_THRESHOLD tuples on the cumulative unique ratio (groups / tuples) against a cutoff that
- * decays with the number of tuples seen (see qexec_hash_gby_abandon_cutoff).  A single fixed cutoff cannot serve
- * both ends of the stream: early on even a low-NDV key looks unique because repeats have not accumulated yet (a
- * birthday-problem artifact), while late in the stream even a modest ratio means hashing is not compressing the
- * sort input.  The decaying cutoff starts strict (0.95) so only a truly unhashable key is cut early, and relaxes
- * toward the compression break-even (0.5) as the evidence accumulates.  A page batch (qexec_batch_gby_consume ())
- * asks the same question at the same tuples.
+ * A table that fits its budget is not given up, whatever the ratio.  The two checks are for one that will not or
+ * does not: once, when the groups take QEXEC_GBY_EARLY_DIV'th of the budget, against a fixed ratio, so nearly
+ * unique keys do not fill all of it first; and, once groups were evicted, every TUPLE_THRESHOLD tuples against the
+ * cutoff that decays with the tuples seen (qexec_hash_gby_abandon_cutoff ()).
  */
 static bool
-qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, INT64 group_count, INT64 tuple_count)
+qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_CONTEXT * context, int n_pending)
 {
-  return (state == HS_ACCEPT_ALL && tuple_count >= HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD
-	  && tuple_count % HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD == 0
-	  && (float) group_count / tuple_count > qexec_hash_gby_abandon_cutoff (tuple_count));
+  const INT64 tuple_count = context->tuple_count + n_pending;
+
+  if (context->state != HS_ACCEPT_ALL || tuple_count < HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD)
+    {
+      return false;
+    }
+  if (!context->early_checked
+      && qdata_group_table_group_bytes (context->hash_table) >= qexec_hash_gby_budget (context) / QEXEC_GBY_EARLY_DIV)
+    {
+      context->early_checked = true;
+      if ((float) context->group_count / tuple_count > QEXEC_GBY_EARLY_RATIO)
+	{
+	  return true;
+	}
+    }
+  return (context->evictions > 0 && tuple_count % HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD == 0
+	  && (float) context->group_count / tuple_count > qexec_hash_gby_abandon_cutoff (tuple_count));
 }
 
 /*
@@ -18385,12 +18393,14 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
 	    }
 	  assert (ctx->temp_key->hash == st->key->hash);
 	}
-      if (ctx->tuple_count + st->n_pend == next_check)
+      if (group == NULL || ctx->tuple_count + st->n_pend == next_check)
 	{
-	  next_check += HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD;
+	  if (ctx->tuple_count + st->n_pend == next_check)
+	    {
+	      next_check += HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD;
+	    }
 	  /* without pending rows the row path made this check */
-	  if (st->n_pend > 0
-	      && qexec_hash_gby_selectivity_abandons (ctx->state, ctx->group_count, ctx->tuple_count + st->n_pend))
+	  if (st->n_pend > 0 && qexec_hash_gby_selectivity_abandons (ctx, st->n_pend))
 	    {
 	      rc = qexec_batch_gby_flush (thread_p, st, plan, batch, true, false);
 	      return (rc != NO_ERROR) ? rc : qexec_batch_gby_rows (thread_p, st, batch, j + 1);
@@ -42410,6 +42420,7 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   proc->agg_hash_context->group_count = 0;
   proc->agg_hash_context->tuple_count = 0;
   proc->agg_hash_context->evictions = 0;
+  proc->agg_hash_context->early_checked = false;
   proc->agg_hash_context->batch_pending = false;
   proc->agg_hash_context->sorted_count = 0;
   proc->agg_hash_context->state = HS_ACCEPT_ALL;
@@ -42548,6 +42559,7 @@ qexec_free_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * proc
   proc->agg_hash_context->group_count = 0;
   proc->agg_hash_context->tuple_count = 0;
   proc->agg_hash_context->evictions = 0;
+  proc->agg_hash_context->early_checked = false;
 }
 
 /*
