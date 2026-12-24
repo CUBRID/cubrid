@@ -292,6 +292,11 @@ namespace parallel_scan
       void write_finalize (THREAD_ENTRY *thread_p);
       void signal_worker_done ();
     private:
+      /* the aggregates that add their values to a list (xasl_aggregate_uses_list ()); the *_node () functions take the
+       * ones that accumulate */
+      bool open_worker_list (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node);
+      bool add_to_worker_list (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node, DB_VALUE *db_value_p);
+      void merge_worker_list (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p, AGGREGATE_TYPE *cur_agg_p);
       template <FUNC_CODE F>
       bool initialize_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node);
       template <FUNC_CODE F>
