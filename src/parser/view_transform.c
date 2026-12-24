@@ -11464,6 +11464,22 @@ mq_virtual_queries (DB_OBJECT * class_object)
   VIEW_CACHE_INFO *symbols;
   DB_OBJECT *me = db_get_user ();
   DB_OBJECT *owner = db_get_owner (class_object);
+  // *INDENT-OFF*
+  /* take the class out of the cycle check also when an exception ends this function */
+  struct cycle_check_guard
+  {
+    const unsigned int start = top_cycle;
+
+    ~cycle_check_guard ()
+    {
+      while (top_cycle > start)
+	{
+	  top_cycle--;
+	  cycle_buffer[top_cycle % MAX_CYCLE] = NULL;
+	}
+    }
+  } cycle_check_guard;
+  // *INDENT-ON*
 
   if (parser == NULL)
     {

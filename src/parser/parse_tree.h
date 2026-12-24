@@ -99,10 +99,15 @@ struct trace_json_t;
  * it leaves are destroyed. PT_CATCH_ALLOC () records the error and returns NULL. Recording the error allocates too, so
  * alloc_throws is cleared first. An entry point can run inside another one of the same parser, so the old value of
  * alloc_throws is restored for the outer one.
+ *
+ * The functions it leaves can have turned authorization off, or changed the user to the owner of a view. Both are
+ * restored too.
  */
 #define PT_TRY_ALLOC(parser) \
     { \
       const int save_alloc_throws = (parser)->alloc_throws; \
+      const int save_au_disable = Au_disable ? 1 : 0; \
+      const MOP save_au_user = Au_user; \
       (parser)->alloc_throws = 1; \
       try \
 	{
@@ -120,8 +125,8 @@ struct trace_json_t;
 					   MSGCAT_SEMANTIC_OUT_OF_MEMORY), \
 			   NULL); \
 	  (parser)->alloc_throws = save_alloc_throws; \
-	  if ((parser)->au_save) \
-	    AU_RESTORE ((parser)->au_save); \
+	  AU_RESTORE (save_au_disable); \
+	  (void) AU_SET_USER (save_au_user); \
 	  return NULL; \
 	} \
       (parser)->alloc_throws = save_alloc_throws; \
@@ -4467,8 +4472,6 @@ struct parser_context
 
   size_t input_buffer_length;
   size_t input_buffer_position;
-
-  int au_save;			/* authorization to restore in PT_CATCH_ALLOC () if authorization is turned off */
 
   DB_VALUE sys_datetime;
   DB_VALUE sys_epochtime;
