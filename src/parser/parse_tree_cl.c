@@ -17429,11 +17429,14 @@ pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p)
  *       text is parsed again, so wrap an operand that prints them but not its own parentheses (e.g. a DISTINCT
  *       SELECT with LIMIT). So is an operand with a WITH clause: as the left operand, its WITH clause would be taken
  *       as the WITH clause of the whole set operation, and as the right operand, it can not be parsed again.
+ *       A SELECT with GROUP BY ... WITH ROLLUP prints LIMIT in place of its GROUPBY_NUM () terms (see
+ *       pt_select_groupby_num_limit_term ()), so it is wrapped too.
  */
 static PARSER_VARCHAR *
 pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand)
 {
   PARSER_VARCHAR *q = NULL, *r1;
+  PT_NODE *limit_term_prev = NULL;
   bool prints_paren;
 
   r1 = pt_print_bytes (parser, operand);
@@ -17455,7 +17458,9 @@ pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand)
   if (prints_paren
       || (operand->info.query.with == NULL && operand->info.query.order_by == NULL
 	  && operand->info.query.orderby_for == NULL
-	  && !(operand->info.query.limit != NULL && PT_PRINT_LIMIT (parser, operand->info.query.flag.rewrite_limit))))
+	  && !(operand->info.query.limit != NULL && PT_PRINT_LIMIT (parser, operand->info.query.flag.rewrite_limit))
+	  && !(operand->node_type == PT_SELECT
+	       && pt_select_groupby_num_limit_term (parser, operand, &limit_term_prev) != NULL)))
     {
       return r1;
     }
