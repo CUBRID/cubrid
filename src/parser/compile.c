@@ -1734,7 +1734,8 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
       /* An INSERT or REPLACE action takes its rows from its query as the statement does (CBRD-29057) */
       pt_mark_statement_stay_queries (parser, statement->info.scope.stmt->info.trigger_action.expression);
 
-      /* prevents forced cast() within the code. (parser->flag.is_parsing_trigger == 1 && p->info.expr.flag != 0) */
+      /* prevents forced cast() within the code. (parser->flag.is_parsing_trigger == 1
+       * && (p->info.expr.flag & (PT_EXPR_INFO_CAST_WRAP | PT_EXPR_INFO_CAST_SHOULD_FOLD))) */
       parser->flag.is_parsing_trigger = 1;
 
       statement = pt_compile (parser, statement);
