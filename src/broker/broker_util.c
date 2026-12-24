@@ -369,14 +369,17 @@ broker_rotate_console (const char *broker_name)
  *   console_name(out): buffer
  *   size(in): size of the buffer
  *   broker_name(in): broker (or gateway)
+ *
+ * Note: not under log/broker or log/gateway: these must not appear when the configuration puts the logs of the broker
+ *       somewhere else (CBRD-25630).
  */
 static char *
 broker_console_name (char *console_name, size_t size, const char *broker_name)
 {
 #if defined (FOR_ODBC_GATEWAY)
-  snprintf (console_name, size, "gateway/%s_console.log", broker_name);
+  snprintf (console_name, size, "gateway_%s_console.log", broker_name);
 #else
-  snprintf (console_name, size, "broker/%s_console.log", broker_name);
+  snprintf (console_name, size, "broker_%s_console.log", broker_name);
 #endif
   return console_name;
 }

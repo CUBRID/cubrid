@@ -533,12 +533,13 @@ process_prepare_console (const char *path)
       for (slash = strchr (dir + 1, '/'); slash != NULL; slash = strchr (slash + 1, '/'))
 	{
 	  *slash = '\0';
-	  (void) mkdir (dir, 0755);
+	  /* the umask decides, as for the directories of the other logs */
+	  (void) mkdir (dir, 0777);
 	  *slash = '/';
 	}
     }
 
-  fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0666);
   if (fd < 0)
     {
       fprintf (stderr, "cannot open the console log %s: %s\n", path, strerror (errno));
@@ -598,7 +599,7 @@ process_open_console (const char *path)
   for (retry = 0;; retry++)
     {
       /* O_RDWR: a shared lock needs a readable descriptor on NFS */
-      fd = open (path, O_RDWR | O_CREAT | O_APPEND, 0644);
+      fd = open (path, O_RDWR | O_CREAT | O_APPEND, 0666);
       if (fd < 0 || flock (fd, LOCK_SH) != 0 || retry >= 3)
 	{
 	  return fd;
