@@ -7897,6 +7897,7 @@ struct qexec_gby_merge_job
   bool collapse;		/* the groups go to the sort collapsed (qexec_gby_merge_leaf_collapse ()), a worker's
 				 * too: a first tuple and the accumulators of the rest */
   double min_fold;		/* the entries a group the first table must fold for the merge to go on (0: none) */
+  bool fold_by_key;		/* min_fold is lowered for wide keys (qexec_gby_key_min_fold ()) */
   bool stop;			/* no more partitions: the leaf asks for none (the group count limit was reached), or
 				 * fold_little */
   bool fold_little;		/* the first table folded fewer than min_fold entries a group: the merge is given up */
@@ -7951,6 +7952,25 @@ qexec_gby_merge_n_parts (double bytes, UINT64 budget)
   return (n < 1) ? 1 : (n > QEXEC_GBY_MERGE_MAX_PARTS) ? QEXEC_GBY_MERGE_MAX_PARTS : (int) n;
 }
 
+/* the fold below which a serial merge that the sort follows is given up, by the keys of a folded table: the wider the
+ * keys, the more the sort costs and the lower the fold the merge pays off at.  The width of an aggregate's argument does
+ * not count: the sort records do not carry a wide one.  600 and 1.5 are fitted to which of the two took fewer
+ * instructions, with keys of 4 to 768 bytes */
+static double
+qexec_gby_key_min_fold (const QEXEC_GBY_MTABLE * t)
+{
+  double bytes = 0;
+
+  for (unsigned int i = 0; i <= t->mask; i++)
+    {
+      for (int k = 0; t->slots[i].key != NULL && k < t->n_keys; k++)
+	{
+	  bytes += pr_data_writeval_disk_size (t->slots[i].key->values[k]);
+	}
+    }
+  return MAX (600.0 * t->count / MAX (bytes, 1), 1.5);
+}
+
 /* a folded table, of n_read entries, out by job->leaf (); the first one dropped instead when it folded too little
  * (job->min_fold) */
 static int
@@ -7958,6 +7978,10 @@ qexec_gby_merge_leaf (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, INT64 
 {
   if (job->min_fold > 0)
     {
+      if (job->fold_by_key)
+	{
+	  job->min_fold = MIN (job->min_fold, qexec_gby_key_min_fold (job->table));
+	}
       if ((double) n_read < job->min_fold * job->table->count)
 	{
 	  qexec_gby_mtable_rewind (thread_p, job->table);
@@ -9466,10 +9490,9 @@ fold:
 	{
 	  /* the sort follows the merge here, so lists that fold little would pay for both, and a sampled estimate
 	   * falls far short on a list whose keys come back a few rows apart: the first table folded decides whether
-	   * the merge goes on.  A spill's partitions are the merge's already, and its estimate saw every row.  The
-	   * wider the rows, the lower the fold the merge pays off at (600: fitted to which of the two had the shorter
-	   * path, by instructions, with keys of 4 to 400 bytes) */
-	  job.min_fold = MIN ((double) QEXEC_GBY_MERGE_MIN_FOLD, 600 / row_bytes);
+	   * the merge goes on.  A spill's partitions are the merge's already, and its estimate saw every row */
+	  job.min_fold = QEXEC_GBY_MERGE_MIN_FOLD;
+	  job.fold_by_key = true;
 	}
       /* the collapsed groups go to the sort's lists from the first partition on */
       rc = qexec_gby_merge_job_sort_lists (thread_p, &job);
