@@ -2703,7 +2703,7 @@ static PUSHABLE_TYPE
 mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery, PT_NODE * class_spec,
 			 bool is_vclass, PT_NODE * order_by, PT_NODE * class_)
 {
-  PT_NODE *pred, *statement_spec = NULL, *orderby_for, *select_list;
+  PT_NODE *pred, *statement_spec = NULL, *orderby_for, *select_list, *main_with = NULL;
   CHECK_PUSHABLE_INFO cpi;
   bool is_pushable_query, is_outer_joined;
   bool is_only_spec, is_rownum_only, is_orderby_for;
@@ -2725,18 +2725,22 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
       statement_spec = mainquery->info.query.q.select.from;
       pred = mainquery->info.query.q.select.where;
       select_list = mainquery->info.query.q.select.list;
+      main_with = mainquery->info.query.with;
       break;
 
     case PT_UPDATE:
       statement_spec = mainquery->info.update.spec;
       pred = mainquery->info.update.search_cond;
       select_list = NULL;
+      /* a stored view's body cannot refer to the CTEs of the statement: merging it is not refused for them */
+      main_with = is_vclass ? NULL : mainquery->info.update.with;
       break;
 
     case PT_DELETE:
       statement_spec = mainquery->info.delete_.spec;
       pred = mainquery->info.delete_.search_cond;
       select_list = NULL;
+      main_with = is_vclass ? NULL : mainquery->info.delete_.with;
       break;
 
     case PT_INSERT:
@@ -2937,7 +2941,9 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   /* TODO : Queries with CTE can be also view merged */
   /*        After view merging, 'spec->info.spec.cte_pointer' must be changed to the copied value of the newly added WITH CLAUSE. */
   /*        see pt_resolve_cte_specs() and pt_resolve_spec_to_cte() */
-  if (mainquery->info.query.with != NULL || subquery->info.query.with != NULL)
+  /* CBRD-29253: the WITH clause of an UPDATE or DELETE is not info.query.with. The merged copy of the subquery keeps
+   * pointing to the CTEs of the statement, which mq_translate_tree () frees after the merge. */
+  if (main_with != NULL || subquery->info.query.with != NULL)
     {
       /* not pushable */
       return NON_PUSHABLE;
@@ -4686,6 +4692,12 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
     {
       PT_NODE_COPY_NUMBER_OUTERLINK (tree, first_tree);
       first_tree->next = NULL;
+      if (PT_IS_SELECT (first_tree) && PT_SELECT_INFO_IS_FLAGED (first_tree, PT_SELECT_INFO_IS_UPD_DEL_QUERY))
+	{
+	  /* CBRD-29253: the select made for an UPDATE or DELETE (pt_to_upd_del_query ()) shares the WITH clause of
+	   * that statement, which must not be freed with it. The new tree has its own copy of it. */
+	  first_tree->info.query.with = NULL;
+	}
       parser_free_tree (parser, first_tree);
     }
 

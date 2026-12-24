@@ -70,6 +70,7 @@ typedef enum
   FI_TEST_FILE_IO_FORMAT = 100100,
   FI_TEST_FILE_IO_WRITE_PARTS1 = 100101,
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
+  FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL = 100104,	/* fail the backup of the keys file after its header */
 
   /* PAGE BUFFER (100200 ~ 100299) */
   FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
@@ -148,6 +149,12 @@ typedef enum
 							 * the code is listed and for every caller: vacuum's
 							 * notification consumer defers its block, and a reclaim
 							 * postpone stops the server */
+
+  /* PAGE BUFFER */
+  FI_TEST_PAGE_BUFFER_SIMPLE_FIX_TRYLOCK_FAIL = 1100000,	/* (FI_INSERTED, SERVER_MODE) every pgbuf_simple_fix ()
+								 * that finds the page treats it as if the BCB mutex
+								 * trylock of the search failed, while the code is
+								 * listed */
 
   /* etc .... */
 
