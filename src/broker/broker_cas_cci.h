@@ -69,6 +69,8 @@
 #define CCI_PREPARE_QUERY_INFO          0x04
 #define CCI_PREPARE_HOLDABLE		0x08
 #define CCI_PREPARE_XASL_CACHE_PINNED 	0x10
+#define CCI_PREPARE_INCLUDE_INVISIBLE	0x20	/* PROTOCOL_V13: "*" expands to the invisible columns too, and the
+						 * column info tells which columns are invisible */
 #define CCI_PREPARE_CALL		0x40
 
 #define CCI_EXEC_ASYNC			0x01	/* obsoleted */

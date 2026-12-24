@@ -1799,57 +1799,6 @@ ODBC_ERROR:
 }
 
 /*
- * cgw_escape_search_pattern () - escape the ODBC wildcards of an identifier so that
- *   a pattern-value argument matches it literally
- *   return: 0 on success, ER_FAILED when the escaped form does not fit in buf
- *   hdbc(in): connected ODBC handle
- *   name(in): identifier to be matched literally
- *   buf(out): escaped pattern
- *   buf_size(in): size of buf
- *
- * Note: the catalog functions take TableName as a pattern-value argument unless
- *   SQL_ATTR_METADATA_ID is SQL_TRUE, so a name holding '_' or '%' would also match
- *   other tables.  Escaping is preferred over SQL_ATTR_METADATA_ID because the latter
- *   also folds the name to upper case, which breaks the case-sensitive remotes.
- */
-static int
-cgw_escape_search_pattern (SQLHDBC hdbc, const char *name, char *buf, size_t buf_size)
-{
-  SQLCHAR esc[8] = { '\0' };
-  SQLSMALLINT esc_len = 0;
-  size_t i, n = 0;
-  char esc_ch = '\0';
-
-  if (SQL_SUCCEEDED (SQLGetInfo (hdbc, SQL_SEARCH_PATTERN_ESCAPE, esc, sizeof (esc), &esc_len)))
-    {
-      esc_ch = (char) esc[0];
-    }
-
-  for (i = 0; name[i] != '\0'; i++)
-    {
-      /* a driver reporting no escape character cannot match wildcards literally:
-       * the name is copied as is and the TABLE_NAME check below filters the extras */
-      if (esc_ch != '\0' && (name[i] == '%' || name[i] == '_' || name[i] == esc_ch))
-	{
-	  if (n + 1 >= buf_size)
-	    {
-	      return ER_FAILED;
-	    }
-	  buf[n++] = esc_ch;
-	}
-
-      if (n + 1 >= buf_size)
-	{
-	  return ER_FAILED;
-	}
-      buf[n++] = name[i];
-    }
-  buf[n] = '\0';
-
-  return NO_ERROR;
-}
-
-/*
  * cgw_schema_attr_set_type () - copy the described type of a column onto its
  *   schema_info row
  */
@@ -1863,65 +1812,15 @@ cgw_schema_attr_set_type (T_CGW_SCHEMA_ATTR * attr, const T_ODBC_COL_INFO * col_
 }
 
 /*
- * cgw_fold_identifier () - store an identifier the way the remote stores an unquoted one
- *   dst(out): folded copy; may be the same buffer as src
- *   size(in): size of dst
- *   src(in): identifier as the statement wrote it
- *   id_case(in): SQL_IDENTIFIER_CASE as the driver reports it
- */
-static void
-cgw_fold_identifier (char *dst, size_t size, const char *src, SQLUSMALLINT id_case)
-{
-  size_t i;
-
-  for (i = 0; i + 1 < size && src[i] != '\0'; i++)
-    {
-      if (id_case == SQL_IC_UPPER)
-	{
-	  dst[i] = (char) toupper ((unsigned char) src[i]);
-	}
-      else
-	{
-	  dst[i] = (char) tolower ((unsigned char) src[i]);
-	}
-    }
-  dst[i] = '\0';
-}
-
-/*
- * cgw_qualifier_is_catalog () - Check if the owner name maps to CatalogName or SchemaName.
- *   return: true for CatalogName argument, false for SchemaName.
- *
- * Note: Each DBMS uses a different argument for the table owner (Oracle=Schema, MySQL=Catalog).
- *       To avoid SQLColumns failure and support unknown drivers, we query the driver's
- *       SQL_SCHEMA_USAGE rather than hardcoding DBMS types.
- *       If neither is clear, defaults to SchemaName(false) and relies on the fallback logic. */
-static bool
-cgw_qualifier_is_catalog (SQLHDBC hdbc)
-{
-  SQLUINTEGER schema_usage = 0;
-  SQLCHAR catalog_name[2] = { '\0' };
-
-  if (SQL_SUCCEEDED (SQLGetInfo (hdbc, SQL_SCHEMA_USAGE, &schema_usage, sizeof (schema_usage), NULL))
-      && schema_usage != 0)
-    {
-      return false;
-    }
-
-  return (SQL_SUCCEEDED (SQLGetInfo (hdbc, SQL_CATALOG_NAME, catalog_name, sizeof (catalog_name), NULL))
-	  && (catalog_name[0] == 'Y' || catalog_name[0] == 'y'));
-}
-
-/*
  * cgw_describe_invisible_attrs () - type the invisible columns from a describe
  *   return: 0 when every invisible column was typed (or there is none), ER_FAILED
  *           otherwise - a describe that answers a different column count, or a label that
- *           is not the identifier asked for, is a failure too, since the untyped column
- *           would keep its SQLColumns metadata
+ *           is not the identifier asked for, is a failure too, since a column would be
+ *           left untyped
  *   hdbc(in): connected ODBC handle
  *   table_name(in): remote table name
- *   attrs(in/out): schema_info rows, is_invisible already resolved
- *   count(in): number of rows
+ *   attrs(in/out): the invisible rows of schema_info, after the visible ones
+ *   count(in): number of invisible rows
  *
  * Note: invisible columns never appear in "SELECT *", so they are selected by name.
  *   Identifiers are quoted with the driver's quote character to keep names that are
@@ -1937,18 +1836,10 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
   T_ODBC_COL_INFO col_info;
   char *sql = NULL, *p;
   size_t sql_len;
-  int i, c, num_invisible = 0, err = ER_FAILED;
+  int i, err = ER_FAILED;
   char quote_ch = '\0';
 
-  for (i = 0; i < count; i++)
-    {
-      if (attrs[i].is_invisible)
-	{
-	  num_invisible++;
-	}
-    }
-
-  if (num_invisible == 0)
+  if (count == 0)
     {
       return NO_ERROR;
     }
@@ -1964,7 +1855,7 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
 
   /* "SELECT " + per column (2 quotes + name + ", ") + " FROM " + table + NUL */
   sql_len = COL_NAME_LEN + 4;
-  sql_len = strlen (table_name) + sql_len * num_invisible + 32;
+  sql_len = strlen (table_name) + sql_len * count + 32;
   sql = (char *) MALLOC (sql_len);
   if (sql == NULL)
     {
@@ -1972,21 +1863,16 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
     }
 
   p = sql + snprintf (sql, sql_len, "SELECT ");
-  for (i = 0, c = 0; i < count; i++)
+  for (i = 0; i < count; i++)
     {
-      if (!attrs[i].is_invisible)
-	{
-	  continue;
-	}
-
       if (quote_ch != '\0')
 	{
-	  p += snprintf (p, sql_len - (size_t) (p - sql), "%s%c%s%c", (c++ > 0) ? ", " : "", quote_ch,
+	  p += snprintf (p, sql_len - (size_t) (p - sql), "%s%c%s%c", (i > 0) ? ", " : "", quote_ch,
 			 attrs[i].attr_name, quote_ch);
 	}
       else
 	{
-	  p += snprintf (p, sql_len - (size_t) (p - sql), "%s%s", (c++ > 0) ? ", " : "", attrs[i].attr_name);
+	  p += snprintf (p, sql_len - (size_t) (p - sql), "%s%s", (i > 0) ? ", " : "", attrs[i].attr_name);
 	}
     }
   /* WHERE 1=0: only the description is wanted, and a driver that describes on execute
@@ -2010,14 +1896,14 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
    *
    * The result has to describe exactly the select list built above - one column per
    * invisible attribute.  Fewer means the driver answered for a column it could not
-   * resolve, more means it expanded something; either way some attribute would keep its
-   * SQLColumns typing (no unsigned flag, no per-driver precision fixup) and the statement
-   * would compile against a wrong type.  Refuse, like a failed describe. */
+   * resolve, more means it expanded something; either way some attribute would be left
+   * untyped and the statement would compile against a wrong type.  Refuse, like a failed
+   * describe. */
   if (cgw_get_num_cols (hstmt, &num_cols) < 0)
     {
       goto end;
     }
-  if (num_cols != num_invisible)
+  if (num_cols != count)
     {
       er_clear ();		/* a warning the describe returned is not why it is refused */
       goto end;
@@ -2026,19 +1912,9 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
   /* one result column per invisible attribute, in the order the select list named them:
    * SQL keeps the select-list order, so the position is the mapping and the label is only
    * checked to confirm the driver described the identifier that was asked for */
-  for (c = 1, i = 0; c <= num_cols; c++, i++)
+  for (i = 0; i < count; i++)
     {
-      while (i < count && !attrs[i].is_invisible)
-	{
-	  i++;
-	}
-
-      if (i >= count)
-	{
-	  er_clear ();
-	  goto end;
-	}
-      if (cgw_get_col_info (hstmt, c, &col_info) < 0)
+      if (cgw_get_col_info (hstmt, i + 1, &col_info) < 0)
 	{
 	  goto end;
 	}
@@ -2067,9 +1943,9 @@ end:
  *   return: 1 when it reaches one (owner and table written), 0 otherwise
  *   name(in): the name as the statement wrote it, owner-qualified or not
  *
- * Note: DBMS_UTILITY.NAME_RESOLVE resolves the name the way SQL does - session schema, then
- *   PUBLIC, through a synonym chain of any depth - in one call.  A synonym over a database
- *   link, or anything but a table (2) or a view (4), is not described.
+ * Note: DBMS_UTILITY.NAME_RESOLVE parses the name the way SQL does - identifier quotes, the
+ *   session schema, then PUBLIC, through a synonym chain of any depth - in one call.  A synonym
+ *   over a database link, or anything but a table (2) or a view (4), is not described.
  */
 static int
 cgw_oracle_name_resolve (SQLHDBC hdbc, const char *name, char *owner, size_t owner_size, char *table, size_t table_size)
@@ -2106,56 +1982,156 @@ cgw_oracle_name_resolve (SQLHDBC hdbc, const char *name, char *owner, size_t own
 }
 
 /*
- * cgw_sqlcolumns_collect () - append the SQLColumns rows of one table to an attribute list
- *   return: NO_ERROR (nothing appended when the catalog has no such table), ER_FAILED when the
- *           catalog function failed or its result ended early
+ * cgw_extra_says_invisible () - whether the Extra of SHOW COLUMNS marks an invisible column
+ *
+ * Note: Extra is a list of words ("auto_increment INVISIBLE", "on update current_timestamp() INVISIBLE").
+ */
+static bool
+cgw_extra_says_invisible (const char *extra)
+{
+  const char *word = extra;
+  size_t len = sizeof ("INVISIBLE") - 1;
+
+  while (word != NULL)
+    {
+      while (*word == ' ')
+	{
+	  word++;
+	}
+      if (strncasecmp (word, "INVISIBLE", len) == 0 && (word[len] == '\0' || word[len] == ' '))
+	{
+	  return true;
+	}
+      word = strchr (word, ' ');
+    }
+
+  return false;
+}
+
+/*
+ * cgw_schema_attr_append () - a new zeroed row at the end of a schema_info attribute list
+ *   return: the row, NULL when out of memory
+ */
+static T_CGW_SCHEMA_ATTR *
+cgw_schema_attr_append (T_CGW_SCHEMA_ATTR ** attrs, int *count, int *alloced)
+{
+  T_CGW_SCHEMA_ATTR *attr, *tmp_attrs;
+
+  if (*count >= *alloced)
+    {
+      int new_alloced = *alloced ? *alloced * 2 : 16;
+
+      tmp_attrs = (T_CGW_SCHEMA_ATTR *) REALLOC (*attrs, sizeof (T_CGW_SCHEMA_ATTR) * new_alloced);
+      if (tmp_attrs == NULL)
+	{
+	  return NULL;
+	}
+      *attrs = tmp_attrs;
+      *alloced = new_alloced;
+    }
+
+  attr = &(*attrs)[*count];
+  memset (attr, 0, sizeof (T_CGW_SCHEMA_ATTR));
+  attr->attr_order = ++(*count);
+  return attr;
+}
+
+/*
+ * cgw_invisible_attrs_append () - append the invisible columns of the table a name reaches
+ *   return: NO_ERROR (nothing appended for a table without one), ER_FAILED otherwise - with
+ *           the remote's own error set when one of its calls failed
  *   hdbc(in): connected ODBC handle
- *   qual_is_catalog(in): the driver takes the owner as CatalogName rather than SchemaName
- *   qualifier(in): owner (database), NULL for the connection's own
- *   name(in): table name, folded to the case the remote stores it in
+ *   table_name(in): the name as the statement wrote it, the text the "SELECT *" prepare parsed
  *   attrs, count, alloced(in/out): the attribute list, its length and its capacity
+ *
+ * Note: the remote reads the name with its own parser, as it read the "SELECT *" prepare, so
+ *   both describe the same table and nothing here folds, escapes or splits the name.
+ *   - Oracle: DBMS_UTILITY.NAME_RESOLVE names the owner and the table, and all_tab_cols is
+ *     asked with those as bound values.  USER_GENERATED, which tells an invisible column from
+ *     a hidden system one, came with invisible columns in 12.1: before it the query fails
+ *     with ORA-00904, and there is no invisible column to find.
+ *   - MySQL, MariaDB: SHOW FULL COLUMNS FROM the same text; Extra holds INVISIBLE.  A version
+ *     without invisible columns has no such row.  information_schema compares the name as a
+ *     value, under lower_case_table_names rules the statement's parser applies on its own.
  */
 static int
-cgw_sqlcolumns_collect (SQLHDBC hdbc, bool qual_is_catalog, const char *qualifier, const char *name,
-			T_CGW_SCHEMA_ATTR ** attrs, int *count, int *alloced)
+cgw_invisible_attrs_append (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA_ATTR ** attrs, int *count, int *alloced)
 {
   SQLHSTMT hstmt = SQL_NULL_HSTMT;
   SQLRETURN rc;
-  SQLSMALLINT data_type, scale;
-  SQLINTEGER col_size;
-  SQLLEN ind;
-  T_CGW_SCHEMA_ATTR *attr, *tmp_attrs;
-  char name_pattern[COL_NAME_LEN * 2 + 1];
-  char qual_pattern[COL_NAME_LEN * 2 + 1];
-  char tbl_buf[COL_NAME_LEN + 1];
-  char schem_buf[COL_NAME_LEN + 1];
-  char first_schem[COL_NAME_LEN + 1] = { '\0' };
+  SQLLEN ind, owner_ind = SQL_NTS, table_ind = SQL_NTS;
+  SQLINTEGER native_error = 0;
+  SQLCHAR sql_state[SQL_SQLSTATE_SIZE + 1];
+  T_CGW_SCHEMA_ATTR *attr;
+  T_DBMS_TYPE dbms_type = cgw_get_dbms_type ();
+  char owner[COL_NAME_LEN + 1];
+  char table[COL_NAME_LEN + 1];
+  char col_name[COL_NAME_LEN + 1];
+  char extra[256];
+  char *sql = NULL;
+  size_t sql_len;
   int err = ER_FAILED;
+
+  if (dbms_type == CAS_CGW_DBMS_ORACLE)
+    {
+      if (!cgw_oracle_name_resolve (hdbc, table_name, owner, sizeof (owner), table, sizeof (table)))
+	{
+	  cas_log_write (0, false, "cgw_schema_info: NAME_RESOLVE does not reach a table or view from %s", table_name);
+	  return ER_FAILED;
+	}
+    }
+  else if (dbms_type == CAS_CGW_DBMS_MYSQL || dbms_type == CAS_CGW_DBMS_MARIADB)
+    {
+      sql_len = strlen (table_name) + 32;
+      sql = (char *) MALLOC (sql_len);
+      if (sql == NULL)
+	{
+	  return ER_FAILED;
+	}
+      snprintf (sql, sql_len, "SHOW FULL COLUMNS FROM %s", table_name);
+    }
+  else
+    {
+      return NO_ERROR;		/* no remote of another kind has invisible columns to report */
+    }
 
   /* an error left set on return is this lookup's own ODBC failure, nothing earlier */
   er_clear ();
 
-  /* both are pattern-value arguments of SQLColumns, so both need their wildcards escaped */
-  if (cgw_escape_search_pattern (hdbc, name, name_pattern, sizeof (name_pattern)) < 0
-      || (qualifier != NULL && cgw_escape_search_pattern (hdbc, qualifier, qual_pattern, sizeof (qual_pattern)) < 0))
+  if (cgw_get_stmt_handle (hdbc, &hstmt) < 0)
     {
-      return ER_FAILED;
+      goto end;
     }
 
-  if (!SQL_SUCCEEDED (SQLAllocHandle (SQL_HANDLE_STMT, hdbc, &hstmt)))
+  if (dbms_type == CAS_CGW_DBMS_ORACLE)
     {
-      return ER_FAILED;
-    }
+      rc = SQLBindParameter (hstmt, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, COL_NAME_LEN, 0, owner, 0, &owner_ind);
+      if (SQL_SUCCEEDED (rc))
+	{
+	  rc = SQLBindParameter (hstmt, 2, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, COL_NAME_LEN, 0, table, 0,
+				 &table_ind);
+	}
+      if (SQL_SUCCEEDED (rc))
+	{
+	  rc =
+	    SQLExecDirect (hstmt,
+			   (SQLCHAR *) "SELECT column_name FROM all_tab_cols WHERE owner = ? AND table_name = ? "
+			   "AND hidden_column = 'YES' AND user_generated = 'YES' ORDER BY internal_column_id", SQL_NTS);
+	}
 
-  if (qual_is_catalog)
-    {
-      rc = SQLColumns (hstmt, (SQLCHAR *) (qualifier ? qual_pattern : NULL), qualifier ? SQL_NTS : 0,
-		       NULL, 0, (SQLCHAR *) name_pattern, SQL_NTS, NULL, 0);
+      if (!SQL_SUCCEEDED (rc) && SQLGetDiagRec (SQL_HANDLE_STMT, hstmt, 1, sql_state, &native_error, NULL, 0, NULL)
+	  != SQL_INVALID_HANDLE && native_error == 904)
+	{
+	  /* ORA-00904: before 12.1, with no invisible column */
+	  cas_log_write (0, false, "cgw_schema_info: all_tab_cols has no USER_GENERATED (before 12.1), so %s.%s "
+			 "has no invisible column", owner, table);
+	  err = NO_ERROR;
+	  goto end;
+	}
     }
   else
     {
-      rc = SQLColumns (hstmt, NULL, 0, (SQLCHAR *) (qualifier ? qual_pattern : NULL),
-		       qualifier ? SQL_NTS : 0, (SQLCHAR *) name_pattern, SQL_NTS, NULL, 0);
+      rc = SQLExecDirect (hstmt, (SQLCHAR *) sql, SQL_NTS);
     }
 
   if (!SQL_SUCCEEDED (rc))
@@ -2166,105 +2142,43 @@ cgw_sqlcolumns_collect (SQLHDBC hdbc, bool qual_is_catalog, const char *qualifie
 
   while (SQL_SUCCEEDED (rc = SQLFetch (hstmt)))
     {
-      /* SQLColumns result: 2 TABLE_SCHEM, 3 TABLE_NAME, 4 COLUMN_NAME, 5 DATA_TYPE,
-       * 7 COLUMN_SIZE, 9 DECIMAL_DIGITS.  The columns are read in ascending order: a
-       * driver only has to support out-of-order SQLGetData when it reports
+      /* all_tab_cols: 1 COLUMN_NAME.  SHOW FULL COLUMNS: 1 Field, 7 Extra.  Read in ascending
+       * order: a driver only has to support out-of-order SQLGetData when it reports
        * SQL_GD_ANY_ORDER. */
-      rc = SQLGetData (hstmt, 2, SQL_C_CHAR, schem_buf, sizeof (schem_buf), &ind);
-      if (!SQL_SUCCEEDED (rc))
+      rc = SQLGetData (hstmt, 1, SQL_C_CHAR, col_name, sizeof (col_name), &ind);
+      if (!SQL_SUCCEEDED (rc) || ind == SQL_NULL_DATA)
 	{
-	  /* the owner cannot be verified, so a same-named table of another owner cannot
-	   * be told apart: give up rather than describe the wrong table */
 	  cgw_error_msg (hstmt, SQL_HANDLE_STMT, rc);
 	  goto end;
 	}
-      if (ind == SQL_NULL_DATA)
-	{
-	  schem_buf[0] = '\0';
-	}
 
-      if (!SQL_SUCCEEDED (SQLGetData (hstmt, 3, SQL_C_CHAR, tbl_buf, sizeof (tbl_buf), &ind)) || ind == SQL_NULL_DATA)
+      if (dbms_type != CAS_CGW_DBMS_ORACLE)
 	{
-	  goto end;
-	}
-
-      if (strcasecmp (tbl_buf, name) != 0)
-	{
-	  /* a driver that ignored the escape returned another table's columns */
-	  continue;
-	}
-
-      /* With a qualifier the search already covers one owner.  Without one, rows of a
-       * same-named table of another owner can arrive; they are absent from the "SELECT *"
-       * describe and would be served as invisible columns, so keep the first owner only. */
-      if (qualifier != NULL)
-	{
-	  if (schem_buf[0] != '\0' && strcasecmp (schem_buf, qualifier) != 0)
+	  rc = SQLGetData (hstmt, 7, SQL_C_CHAR, extra, sizeof (extra), &ind);
+	  if (!SQL_SUCCEEDED (rc))
 	    {
-	      continue;
-	    }
-	}
-      else if (schem_buf[0] != '\0')
-	{
-	  if (first_schem[0] == '\0')
-	    {
-	      snprintf (first_schem, sizeof (first_schem), "%s", schem_buf);
-	    }
-	  else if (strcasecmp (schem_buf, first_schem) != 0)
-	    {
-	      continue;
-	    }
-	}
-
-      if (*count >= *alloced)
-	{
-	  int new_alloced = *alloced ? *alloced * 2 : 16;
-
-	  tmp_attrs = (T_CGW_SCHEMA_ATTR *) REALLOC (*attrs, sizeof (T_CGW_SCHEMA_ATTR) * new_alloced);
-	  if (tmp_attrs == NULL)
-	    {
+	      cgw_error_msg (hstmt, SQL_HANDLE_STMT, rc);
 	      goto end;
 	    }
-	  *attrs = tmp_attrs;
-	  *alloced = new_alloced;
+	  if (ind == SQL_NULL_DATA || !cgw_extra_says_invisible (extra))
+	    {
+	      continue;
+	    }
 	}
 
-      attr = &(*attrs)[*count];
-      memset (attr, 0, sizeof (T_CGW_SCHEMA_ATTR));
-
-      if (SQLGetData (hstmt, 4, SQL_C_CHAR, attr->attr_name, sizeof (attr->attr_name), &ind) < 0
-	  || ind == SQL_NULL_DATA)
+      attr = cgw_schema_attr_append (attrs, count, alloced);
+      if (attr == NULL)
 	{
 	  goto end;
 	}
-      data_type = 0;
-      SQLGetData (hstmt, 5, SQL_C_SSHORT, &data_type, 0, &ind);
-      col_size = 0;
-      SQLGetData (hstmt, 7, SQL_C_SLONG, &col_size, 0, &ind);
-      if (ind == SQL_NULL_DATA)
-	{
-	  col_size = 0;
-	}
-      scale = 0;
-      SQLGetData (hstmt, 9, SQL_C_SSHORT, &scale, 0, &ind);
-      if (ind == SQL_NULL_DATA)
-	{
-	  scale = 0;
-	}
-
-      attr->cci_type = cgw_odbc_type_to_cci_u_type ((SQLLEN) data_type, 0);
-      attr->precision = (int) col_size;
-      attr->scale = scale;
-      attr->charset = cgw_odbc_type_to_charset ((SQLLEN) data_type, 0);
-      attr->is_invisible = 1;	/* until proven visible */
-      attr->attr_order = *count + 1;
-      (*count)++;
+      snprintf (attr->attr_name, sizeof (attr->attr_name), "%s", col_name);
+      attr->is_invisible = 1;
     }
 
   if (rc != SQL_NO_DATA)
     {
-      /* the loop ended on an error, not at the end of the result: whatever was collected
-       * is a partial column list, and serving it would report existing columns as unknown */
+      /* the loop ended on an error, not at the end of the result: a partial list would
+       * report an existing column as unknown */
       cgw_error_msg (hstmt, SQL_HANDLE_STMT, rc);
       goto end;
     }
@@ -2272,7 +2186,11 @@ cgw_sqlcolumns_collect (SQLHDBC hdbc, bool qual_is_catalog, const char *qualifie
   err = NO_ERROR;
 
 end:
-  SQLFreeHandle (SQL_HANDLE_STMT, hstmt);
+  if (hstmt != SQL_NULL_HSTMT)
+    {
+      SQLFreeHandle (SQL_HANDLE_STMT, hstmt);
+    }
+  FREE_MEM (sql);
   return err;
 }
 
@@ -2286,12 +2204,9 @@ end:
  *   ret_count(out): number of rows
  *
  * Note: the "SELECT *" prepare is the remote's own reading of the name, so it goes first: a
- *   name the remote does not resolve is refused there, with the remote's error, before any
- *   catalog function runs.  SQLColumns then returns the full column list (invisible
- *   included - verified on MySQL Connector/ODBC, MariaDB Connector/ODBC and Oracle Instant
- *   Client ODBC) but carries no visibility marker, so a column absent from the "SELECT *"
- *   describe is invisible.  SQLColumns looks through one synonym only; on Oracle a longer
- *   chain is resolved by Oracle itself and looked up once more.
+ *   name the remote does not resolve is refused there, with the remote's error.  It describes
+ *   the visible columns; the invisible ones are asked of the remote by the same text
+ *   (cgw_invisible_attrs_append ()) and typed by a describe of their own.
  */
 int
 cgw_schema_info_attribute (SQLHDBC hdbc, char *table_name, T_CGW_SCHEMA_ATTR ** ret_attrs, int *ret_count)
@@ -2299,20 +2214,12 @@ cgw_schema_info_attribute (SQLHDBC hdbc, char *table_name, T_CGW_SCHEMA_ATTR ** 
   SQLHSTMT hstmt = SQL_NULL_HSTMT;
   SQLRETURN rc;
   SQLSMALLINT num_cols = 0;
-  T_CGW_SCHEMA_ATTR *attrs = NULL;
-  T_ODBC_COL_INFO *star_cols = NULL;
+  T_CGW_SCHEMA_ATTR *attrs = NULL, *attr;
+  T_ODBC_COL_INFO col_info;
   char *sql = NULL;
-  int count = 0, alloced = 0, i, c, err = ER_FAILED;
+  int count = 0, alloced = 0, c, err = ER_FAILED;
   size_t sql_len;
-  char folded_name[COL_NAME_LEN + 1];
-  char qualifier[COL_NAME_LEN + 1];
-  char resolved_owner[COL_NAME_LEN + 1];
-  char resolved_table[COL_NAME_LEN + 1];
-  char *lookup_name, *lookup_qualifier, *dot;
-  SQLUSMALLINT id_case = SQL_IC_MIXED;
-  bool qual_is_catalog, qual_derived = false;
   bool remote_failed = false;	/* a call to the remote failed: its error is the reason */
-  int num_visible = 0;
 
   *ret_attrs = NULL;
   *ret_count = 0;
@@ -2362,19 +2269,21 @@ cgw_schema_info_attribute (SQLHDBC hdbc, char *table_name, T_CGW_SCHEMA_ATTR ** 
       goto end;
     }
 
-  star_cols = (T_ODBC_COL_INFO *) MALLOC (sizeof (T_ODBC_COL_INFO) * num_cols);
-  if (star_cols == NULL)
+  for (c = 1; c <= num_cols; c++)
     {
-      goto end;
-    }
-
-  for (c = 0; c < num_cols; c++)
-    {
-      if (cgw_get_col_info (hstmt, c + 1, &star_cols[c]) < 0)
+      if (cgw_get_col_info (hstmt, c, &col_info) < 0)
 	{
 	  remote_failed = true;
 	  goto end;
 	}
+
+      attr = cgw_schema_attr_append (&attrs, &count, &alloced);
+      if (attr == NULL)
+	{
+	  goto end;
+	}
+      snprintf (attr->attr_name, sizeof (attr->attr_name), "%s", col_info.col_name);
+      cgw_schema_attr_set_type (attr, &col_info);
     }
 
   /* close it before the next statement: a driver that streams the result (MySQL
@@ -2383,136 +2292,17 @@ cgw_schema_info_attribute (SQLHDBC hdbc, char *table_name, T_CGW_SCHEMA_ATTR ** 
   SQLFreeHandle (SQL_HANDLE_STMT, hstmt);
   hstmt = SQL_NULL_HSTMT;
 
-  /* 2. full column list, invisible included.
-   *
-   * An owner-qualified name arrives as one string ("scott.emp", built by
-   * pt_convert_dblink_select_query ()), but the catalog functions take the owner in
-   * their own argument: passing the whole thing as TableName looks for a table literally
-   * named "scott.emp" and matches nothing.  Split it, and leave the qualifier NULL when
-   * there is none - the driver then uses the connected schema/catalog. */
-  qualifier[0] = '\0';
-  lookup_qualifier = NULL;
-  lookup_name = table_name;
-
-  dot = strrchr (table_name, '.');
-  if (dot != NULL && dot != table_name && dot[1] != '\0' && (size_t) (dot - table_name) <= COL_NAME_LEN)
+  /* 2. the invisible columns, after the visible ones */
+  if (cgw_invisible_attrs_append (hdbc, table_name, &attrs, &count, &alloced) < 0)
     {
-      memcpy (qualifier, table_name, (size_t) (dot - table_name));
-      qualifier[dot - table_name] = '\0';
-      lookup_qualifier = qualifier;
-      lookup_name = dot + 1;
-    }
-
-  /* ODBC hands the owner to one of two arguments and the driver declares which */
-  qual_is_catalog = cgw_qualifier_is_catalog (hdbc);
-
-  if (lookup_qualifier == NULL && !qual_is_catalog)
-    {
-      /* Given no SchemaName, SQLColumns searches every schema and answers with several
-       * owners at once.  Search the session schema only - the one the remote resolves an
-       * unqualified name in.  A catalog-based driver needs none of this: a NULL
-       * CatalogName already restricts it to the connected database. */
-      if (cgw_get_driver_info (hdbc, SQL_USER_NAME, qualifier, (SQLSMALLINT) sizeof (qualifier)) == NO_ERROR
-	  && qualifier[0] != '\0')
-	{
-	  lookup_qualifier = qualifier;
-	  qual_derived = true;
-	}
-      else
-	{
-	  qualifier[0] = '\0';
-	}
-    }
-
-  /* SQLColumns is a catalog function: its arguments are literal values and there is no
-   * parser behind them to fold an unquoted identifier the way the remote folds it in a
-   * query.  Ask the driver how it stores one and do the same, so this lookup and the
-   * "SELECT *" prepare above resolve the very same table.  Oracle reports SQL_IC_UPPER,
-   * MySQL/MariaDB report SQL_IC_MIXED and are left alone. */
-  if (!SQL_SUCCEEDED (SQLGetInfo (hdbc, SQL_IDENTIFIER_CASE, &id_case, sizeof (id_case), NULL)))
-    {
-      id_case = SQL_IC_MIXED;
-    }
-
-  if ((id_case == SQL_IC_UPPER || id_case == SQL_IC_LOWER) && strlen (lookup_name) <= COL_NAME_LEN)
-    {
-      cgw_fold_identifier (folded_name, sizeof (folded_name), lookup_name, id_case);
-      lookup_name = folded_name;
-
-      if (lookup_qualifier != NULL)
-	{
-	  cgw_fold_identifier (qualifier, sizeof (qualifier), qualifier, id_case);
-	}
-    }
-
-  if (cgw_sqlcolumns_collect (hdbc, qual_is_catalog, lookup_qualifier, lookup_name, &attrs, &count, &alloced) < 0)
-    {
-      remote_failed = true;
+      remote_failed = (db_error_code () != 0);
       goto end;
     }
 
-  /* The remote resolves an unqualified name in the session schema first and, on Oracle,
-   * through a PUBLIC synonym last - so search in that order.  Only a qualifier derived
-   * here may be replaced: one the statement wrote is the owner the remote would use. */
-  if (count == 0 && qual_derived
-      && cgw_sqlcolumns_collect (hdbc, qual_is_catalog, "PUBLIC", lookup_name, &attrs, &count, &alloced) < 0)
+  /* 3. invisible columns are absent from the describe above: type them from a describe of
+   * their own, so that every column carries the metadata the "SELECT *" prepare gives */
+  if (cgw_describe_invisible_attrs (hdbc, table_name, attrs + num_cols, count - num_cols) < 0)
     {
-      remote_failed = true;
-      goto end;
-    }
-
-  /* The "SELECT *" above proves the name resolves, and SQLColumns looks through one synonym
-   * only: on Oracle a catalog miss is a longer synonym chain, so let Oracle name the table
-   * it reaches and look that up. */
-  if (count == 0 && cgw_get_dbms_type () == CAS_CGW_DBMS_ORACLE
-      && cgw_oracle_name_resolve (hdbc, table_name, resolved_owner, sizeof (resolved_owner), resolved_table,
-				  sizeof (resolved_table))
-      && cgw_sqlcolumns_collect (hdbc, qual_is_catalog, resolved_owner, resolved_table, &attrs, &count, &alloced) < 0)
-    {
-      remote_failed = true;
-      goto end;
-    }
-
-  if (count == 0)
-    {
-      /* the remote resolves this name to no table or view the catalog describes: let the
-       * caller decide */
-      goto end;
-    }
-
-  /* 3. a column of the "SELECT *" describe is visible, and typed from that describe */
-  for (c = 0; c < num_cols; c++)
-    {
-      for (i = 0; i < count; i++)
-	{
-	  if (strcasecmp (star_cols[c].col_name, attrs[i].attr_name) == 0)
-	    {
-	      cgw_schema_attr_set_type (&attrs[i], &star_cols[c]);
-	      attrs[i].is_invisible = 0;
-	      num_visible++;
-	      break;
-	    }
-	}
-    }
-
-  if (num_visible != num_cols)
-    {
-      /* a column the remote expands "*" to is not in the catalog's list: the two describe
-       * different tables, and serving this list would drop that column */
-      cas_log_write (0, false, "cgw_schema_info: %d of the %d \"SELECT *\" columns of %s are not in SQLColumns",
-		     num_cols - num_visible, num_cols, table_name);
-      goto end;
-    }
-
-  /* 4. invisible columns are absent from the describe above: type them from a
-   * describe of their own, so that every column carries the same metadata the
-   * legacy "SELECT *" prepare produced (the SQLColumns values drop the unsigned
-   * flag and the per-driver precision fixups) */
-  if (cgw_describe_invisible_attrs (hdbc, table_name, attrs, count) < 0)
-    {
-      /* SQLColumns metadata carries no unsigned flag and none of the per-driver precision
-       * fixups, so serving it would compile those columns with the wrong type.  Fail
-       * instead and let the client decide. */
       remote_failed = (db_error_code () != 0);
       goto end;
     }
@@ -2534,8 +2324,7 @@ end:
     {
       /* every failure above ends the same way - the client cannot tell an invisible column
        * from an unknown one and refuses the statement - and the reason is only knowable
-       * here.  One line per failed request, at compile time, so log it once for all of
-       * them instead of at one path out of twelve. */
+       * here, so log it once for all of them */
       cas_log_write (0, false, "cgw_schema_info: could not describe %s, the client cannot compile the statement",
 		     table_name);
     }
@@ -2545,7 +2334,6 @@ end:
       SQLFreeHandle (SQL_HANDLE_STMT, hstmt);
     }
   FREE_MEM (sql);
-  FREE_MEM (star_cols);
   FREE_MEM (attrs);
   return err;
 }

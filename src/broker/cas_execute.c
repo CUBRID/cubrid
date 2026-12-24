@@ -210,7 +210,7 @@ static int prepare_column_list_info_set (DB_SESSION * session, char prepare_flag
 					 T_NET_BUF * net_buf, T_BROKER_VERSION client_version);
 static void set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
 			     const char *attr_name, const char *class_name, DB_ATTRIBUTE * attr,
-			     T_BROKER_VERSION client_version);
+			     T_BROKER_VERSION client_version, bool send_invisible);
 
 /*
   fetch_xxx prototype:
@@ -1507,7 +1507,7 @@ stmt_cache_serves (int flag, int replace_rule_idx)
 {
   return stmt_cache_is_on () && replace_rule_idx < 0
     && !(flag & (CCI_PREPARE_CALL | CCI_PREPARE_UPDATABLE | CCI_PREPARE_INCLUDE_OID | CCI_PREPARE_QUERY_INFO
-		 | CCI_PREPARE_XASL_CACHE_PINNED));
+		 | CCI_PREPARE_XASL_CACHE_PINNED | CCI_PREPARE_INCLUDE_INVISIBLE));
 }
 
 /* the PREPARE flag and the auto commit mode change the compilation or its reply */
@@ -1631,6 +1631,12 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       /* do not allow updatable, holdable results */
       err_code = ERROR_INFO_SET (CAS_ER_HOLDABLE_NOT_ALLOWED, CAS_ERROR_INDICATOR);
       goto prepare_error;
+    }
+
+  if (!DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13))
+    {
+      /* an older client cannot read the column info this flag adds to */
+      flag &= ~CCI_PREPARE_INCLUDE_INVISIBLE;
     }
 
   srv_h_id = hm_new_srv_handle (&srv_handle, query_seq_num);
@@ -1809,6 +1815,11 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
   if (flag & CCI_PREPARE_XASL_CACHE_PINNED)
     {
       db_session_set_xasl_cache_pinned (session, true, false);
+    }
+
+  if (flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+    {
+      db_session_set_include_invisible (session, true);
     }
 
   stmt_id = db_compile_statement (session);
@@ -2234,6 +2245,10 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	{
 	  db_session_set_xasl_cache_pinned (session, true, recompile);
 	}
+      if (srv_handle->prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+	{
+	  db_session_set_include_invisible (session, true);
+	}
 
       stmt_id = db_compile_statement (session);
       if (stmt_id < 0 && srv_handle->replace_fallback && num_bind > 0 && db_statement_needs_bound_values (session))
@@ -2627,6 +2642,10 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	  if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
 	    {
 	      db_session_set_xasl_cache_pinned (session, true, false);
+	    }
+	  if (srv_handle->prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+	    {
+	      db_session_set_include_invisible (session, true);
 	    }
 
 	  query_index = session->stmt_ndx;
@@ -3667,6 +3686,10 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	  if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
 	    {
 	      db_session_set_xasl_cache_pinned (session, true, false);
+	    }
+	  if (srv_handle->prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+	    {
+	      db_session_set_include_invisible (session, true);
 	    }
 
 	  stmt_id = db_compile_statement (session);
@@ -5352,7 +5375,8 @@ get_column_default_as_string (DB_ATTRIBUTE * attr, bool * alloc)
  */
 static void
 set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
-		 const char *attr_name, const char *class_name, DB_ATTRIBUTE * attr, T_BROKER_VERSION client_version)
+		 const char *attr_name, const char *class_name, DB_ATTRIBUTE * attr, T_BROKER_VERSION client_version,
+		 bool send_invisible)
 {
   char auto_increment = 0;
   char unique_key = 0;
@@ -5362,6 +5386,7 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
   char foreign_key = 0;
   char shared = 0;
   char is_non_null = db_attribute_is_non_null (attr);
+  int is_invisible = -1;
   const char *default_value_string = NULL;
   bool alloced_default_value_string = false;
 
@@ -5375,11 +5400,15 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
       shared = db_attribute_is_shared (attr);
       foreign_key = db_attribute_is_foreign_key (attr);
       default_value_string = get_column_default_as_string (attr, &alloced_default_value_string);
+      if (send_invisible)
+	{
+	  is_invisible = db_attribute_is_invisible_column (attr);
+	}
     }
 
   prepare_column_info_set (net_buf, ut, scale, prec, charset, col_name, default_value_string, auto_increment,
 			   unique_key, primary_key, reverse_index, reverse_unique, foreign_key, shared, attr_name,
-			   class_name, is_non_null, client_version);
+			   class_name, is_non_null, client_version, is_invisible);
 
   if (alloced_default_value_string)
     {
@@ -8936,7 +8965,8 @@ prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_R
 
 
 	  set_column_info (net_buf, cas_type, scale, precision, charset, col_name, attr_name, class_name,
-			   db_query_format_attribute (col), client_version);
+			   db_query_format_attribute (col), client_version,
+			   (prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE) != 0);
 
 	  num_cols++;
 	}
@@ -8975,7 +9005,7 @@ prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_R
       net_buf_cp_byte (net_buf, updatable_flag);
       net_buf_cp_int (net_buf, 1, NULL);
       prepare_column_info_set (net_buf, 0, 0, 0, CAS_SCHEMA_DEFAULT_CHARSET, "", "", 0, 0, 0, 0, 0, 0, 0, "", "", 0,
-			       client_version);
+			       client_version, (prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE) ? 0 : -1);
     }
   else
     {
@@ -10430,8 +10460,8 @@ class_attr_info (const char *class_name, DB_ATTRIBUTE * attr, char *attr_pattern
       scale = (short) db_domain_scale (domain);
     }
 
-  /* The codeset a character column's values are stored and compared in - what a DBLink
-   * client needs to decide whether a predicate on this column can be pushed down, and
+  /* The codeset a character column's values are stored and compared in - what a client
+   * needs to decide whether a predicate on this column can be pushed down, and
    * something the DOMAIN column cannot express.  -1 says "not applicable" so the client
    * never has to guess.
    *
@@ -12098,7 +12128,7 @@ ux_make_out_rs (DB_BIGINT query_id, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 
 
       set_column_info (net_buf, cas_type, scale, precision, charset, col_name, attr_name, class_name,
-		       db_query_format_attribute (col), client_version);
+		       db_query_format_attribute (col), client_version, false);
     }
 
   return 0;
@@ -12781,6 +12811,10 @@ compile_original_with_values (T_SRV_HANDLE * srv_handle, int num_bind, DB_VALUE 
     {
       db_session_set_xasl_cache_pinned (session, true, false);
     }
+  if (srv_handle->prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+    {
+      db_session_set_include_invisible (session, true);
+    }
   db_session_set_return_generated_keys (session, (flag & CCI_EXEC_RETURN_GENERATED_KEYS) != 0);
 
   stmt_id = set_host_variables (session, num_bind, value_list);
@@ -13065,6 +13099,10 @@ recompile_statement (T_SRV_HANDLE * srv_handle)
   if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
     {
       db_session_set_xasl_cache_pinned (session, true, false);
+    }
+  if (srv_handle->prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+    {
+      db_session_set_include_invisible (session, true);
     }
 
   stmt_id = db_compile_statement (session);

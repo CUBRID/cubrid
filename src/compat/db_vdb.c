@@ -2805,6 +2805,22 @@ db_session_set_xasl_cache_pinned (DB_SESSION * session, bool is_pinned, bool rec
 }
 
 /*
+ * db_session_set_include_invisible () - let "*" expand to the invisible columns too
+ * return : void
+ * session (in) :
+ * include (in) :
+ */
+void
+db_session_set_include_invisible (DB_SESSION * session, bool include)
+{
+  if (session == NULL || session->parser == NULL)
+    {
+      return;
+    }
+  session->parser->flag.star_includes_invisible = include ? 1 : 0;
+}
+
+/*
  * db_session_set_return_generated_keys () - return generated keys for insert
  *					  statements
  * return : void
@@ -3537,6 +3553,7 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
   typed->parser->flag.is_xasl_pinned_reference = old_parser->flag.is_xasl_pinned_reference;
   typed->parser->flag.recompile_xasl_pinned = old_parser->flag.recompile_xasl_pinned;
   typed->parser->flag.is_system_generated_stmt = old_parser->flag.is_system_generated_stmt;
+  typed->parser->flag.star_includes_invisible = old_parser->flag.star_includes_invisible;
   typed->parser->flag.plan_only_signature = qo_need_skip_execution ();
   typed->column_check = DB_COLUMNS_NEW_COMPILE;
 

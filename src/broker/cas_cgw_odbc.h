@@ -157,7 +157,8 @@ typedef struct
   char cci_type;		/* T_CCI_U_TYPE */
   short scale;
   int precision;
-  int attr_order;		/* 1-based definition order, kept across the attribute filter */
+  int attr_order;		/* 1-based: the visible columns in "SELECT *" order, then the invisible ones; kept
+				 * across the attribute filter */
   char charset;			/* T_CCI_CHARSET of a character column */
   char is_invisible;
 } T_CGW_SCHEMA_ATTR;

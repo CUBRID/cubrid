@@ -441,7 +441,7 @@ ux_cgw_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	  net_buf_cp_int (net_buf, srv_handle->num_markers, NULL);
 
 	  err_code =
-	    cgw_prepare_column_list_info_set (srv_handle->cgw_hstmt, flag, srv_handle->stmt_type,
+	    cgw_prepare_column_list_info_set (srv_handle->cgw_hstmt, srv_handle->prepare_flag, srv_handle->stmt_type,
 					      client_version, net_buf);
 	  if (err_code != NO_ERROR)
 	    {
@@ -799,6 +799,9 @@ cgw_prepare_column_list_info_set (SQLHSTMT hstmt, char prepare_flag, char stmt_t
   int num_col_offset = 0;
   int i = 1;
   T_ODBC_COL_INFO col_info;
+  /* a gateway does not widen "*", so every column it describes is a visible one */
+  int is_invisible = ((prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+		      && DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13)) ? 0 : -1;
 
   if (stmt_type == CUBRID_STMT_SELECT)
     {
@@ -829,7 +832,7 @@ cgw_prepare_column_list_info_set (SQLHSTMT hstmt, char prepare_flag, char stmt_t
 				   col_info.is_auto_increment, col_info.is_unique_key, col_info.is_primary_key,
 				   col_info.is_reverse_index, col_info.is_reverse_unique, col_info.is_foreign_key,
 				   col_info.is_shared, col_info.attr_name, col_info.class_name, col_info.is_not_null,
-				   client_version);
+				   client_version, is_invisible);
 	}
 
       net_buf_overwrite_int (net_buf, num_col_offset, (int) num_cols);
@@ -840,7 +843,7 @@ cgw_prepare_column_list_info_set (SQLHSTMT hstmt, char prepare_flag, char stmt_t
       net_buf_cp_byte (net_buf, updatable_flag);
       net_buf_cp_int (net_buf, 1, NULL);
       prepare_column_info_set (net_buf, 0, 0, 0, CAS_SCHEMA_DEFAULT_CHARSET, "", "", 0, 0, 0, 0, 0, 0, 0, "", "", 0,
-			       client_version);
+			       client_version, is_invisible);
     }
   else
     {
@@ -1133,10 +1136,10 @@ ux_cgw_schema_info (int schema_type, char *table_name, char *attr_name, char fla
 
   if (table_name == NULL || (flag & CCI_CLASS_NAME_PATTERN_MATCH))
     {
-      /* the ODBC catalog lookup below matches one table literally - it escapes the
-       * wildcards of the name it is given - so a class-name pattern, or no name at all,
-       * cannot be answered.  Report that instead of returning the columns of whatever
-       * single table happens to match the pattern text. */
+      /* the lookup below hands the name to the remote's own parser as SQL text, so it
+       * reaches one table only - a class-name pattern, or no name at all, cannot be
+       * answered.  Report that instead of returning the columns of whatever single
+       * table the pattern text happens to name. */
       err_code = ERROR_INFO_SET (CAS_ER_NOT_IMPLEMENTED, CAS_ERROR_INDICATOR);
       goto schema_info_error;
     }
@@ -1259,8 +1262,9 @@ ux_cgw_fetch_schema_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fe
       cgw_schema_res_short (net_buf, 0);
       /* 9. default */
       cgw_schema_res_string (net_buf, "");
-      /* 10. order - the remote definition order, which the attribute filter does not
-       * renumber; the row index would report a different ordinal than a regular CAS */
+      /* 10. order - attr_order (the visible columns in "SELECT *" order, then the
+       * invisible ones), which the attribute filter does not renumber, so a filtered
+       * row keeps its position in the whole list */
       cgw_schema_res_int (net_buf, at->attr_order);
       /* 11. class name, 12. source class - the remote table has no superclass, so the
        * source class is the table itself, as fetch_attribute () reports for a

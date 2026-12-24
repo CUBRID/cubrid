@@ -456,7 +456,7 @@ void
 prepare_column_info_set (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
 			 const char *default_value, char auto_increment, char unique_key, char primary_key,
 			 char reverse_index, char reverse_unique, char foreign_key, char shared, const char *attr_name,
-			 const char *class_name, char is_non_null, T_BROKER_VERSION client_version)
+			 const char *class_name, char is_non_null, T_BROKER_VERSION client_version, int is_invisible)
 {
   const char *attr_name_p, *class_name_p;
   int attr_name_len, class_name_len;
@@ -511,6 +511,12 @@ prepare_column_info_set (T_NET_BUF * net_buf, char ut, short scale, int prec, ch
   net_buf_cp_byte (net_buf, reverse_unique);
   net_buf_cp_byte (net_buf, foreign_key);
   net_buf_cp_byte (net_buf, shared);
+
+  /* only for a CCI_PREPARE_INCLUDE_INVISIBLE prepare of a PROTOCOL_V13 client */
+  if (is_invisible >= 0)
+    {
+      net_buf_cp_byte (net_buf, (char) is_invisible);
+    }
 }
 
 bool
