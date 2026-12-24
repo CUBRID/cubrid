@@ -270,6 +270,7 @@ extern void lock_unlock_object_transient (THREAD_ENTRY * thread_p, const OID * o
 extern bool lock_transient_scope_is_outermost (THREAD_ENTRY * thread_p);
 extern bool lock_transient_scope_start (THREAD_ENTRY * thread_p);
 extern void lock_transient_scope_end (THREAD_ENTRY * thread_p, bool release);
+extern bool lock_row_lock_outlives_statement (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid);
 extern int lock_transaction_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid, LOCK lock, int cond_flag);
 extern void lock_unlock_transaction_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid, LOCK lock);
 extern int lock_has_lock_on_transaction_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid, LOCK lock);
@@ -293,6 +294,9 @@ extern void lock_unlock_object (THREAD_ENTRY * thread_p, const OID * oid, const 
 extern void lock_unlock_objects_lock_set (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset);
 extern void lock_unlock_classes_lock_hint (THREAD_ENTRY * thread_p, LC_LOCKHINT * lockhint);
 extern void lock_unlock_all (THREAD_ENTRY * thread_p);
+#if defined (SERVER_MODE)
+extern bool lock_is_tran_waited_for (int tran_index);
+#endif /* SERVER_MODE */
 extern LOCK lock_get_object_lock (const OID * oid, const OID * class_oid);
 extern bool lock_has_xlock (THREAD_ENTRY * thread_p);
 extern bool lock_is_deadlock_victim (const THREAD_ENTRY * thread_p);
@@ -307,6 +311,7 @@ extern int lock_reacquire_crash_locks (THREAD_ENTRY * thread_p, LK_ACQUIRED_LOCK
 extern void lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_LOCKS * acqlocks);
 extern void lock_dump_acquired (FILE * fp, LK_ACQUIRED_LOCKS * acqlocks);
 extern void lock_clear_deadlock_victim (int tran_index);
+extern void lock_set_never_victim (int tran_index, bool never_victim);
 extern unsigned int lock_get_number_object_locks (void);
 extern int lock_initialize_composite_lock (THREAD_ENTRY * thread_p, LK_COMPOSITE_LOCK * comp_lock);
 extern int lock_add_composite_lock (THREAD_ENTRY * thread_p, LK_COMPOSITE_LOCK * comp_lock, const OID * oid,

@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -59,9 +58,10 @@ extern "C"
 
 /* one replace rule stored in the shared memory segment.
  * query strings are kept in the trailing string pool and referenced by offset.
- * marker counts (K_orig / K_replace) are NOT stored here: the broker has no SQL
- * parser, so they are computed once at CAS prepare time via get_num_markers()
- * and cached process-locally (see query_replace.c). */
+ * marker counts (K_orig / K_replace) are NOT stored here: the broker counts them at
+ * load time only to check a rule, under its own parameters.  the authoritative
+ * counts are taken by the SQL parser at CAS prepare time (K_replace from the prepare,
+ * K_orig from qr_count_orig_markers) and cached process-locally (see query_replace.c). */
   typedef struct t_qr_rule T_QR_RULE;
   struct t_qr_rule
   {
@@ -132,13 +132,15 @@ extern "C"
   extern int qr_make_shm_key (int appl_server_shm_id);
 
   extern void qr_admin_dump_info (FILE * fp, const T_BROKER_INFO * br_info_p);
+  extern const char *qr_admin_get_warning (void);
+  extern const char *qr_admin_get_note (void);
   extern int qr_admin_add (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);
   extern int qr_admin_reload (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);
   extern int qr_admin_disable (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);
   extern int qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);
 
-  extern void qr_rule_log_write (const T_BROKER_INFO * br_info_p, bool do_truncate, const char *relpath,
-				 const char *reason);
+  extern void qr_rule_log_write (const T_BROKER_INFO * br_info_p, bool do_truncate, bool is_warning,
+				 const char *relpath, const char *reason);
 
   extern int qr_init (T_SHM_APPL_SERVER * shm_as_p);
   extern void qr_final ();
@@ -149,6 +151,7 @@ extern "C"
   extern const char *qr_get_rulepath (int rule_idx);
   extern short *qr_get_bind_src (int rule_idx);
   extern int qr_validate_markers (int rule_idx, int k_orig, int k_replace);
+  extern int qr_count_orig_markers (int rule_idx, int *k_orig);
   extern int qr_get_valid_k_orig (int rule_idx, int k_replace);
   extern void qr_set_valid_k_orig (int rule_idx, int k_orig, int k_replace);
 

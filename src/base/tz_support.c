@@ -5658,24 +5658,37 @@ exit:
   return err_status;
 }
 
-//TODO: make tz_get_offset_in_mins get into account DST
 /*
- * tz_get_offset_in_mins () - time zone offset in minutes from GMT
+ * tz_get_offset_in_mins () - time zone offset in minutes from GMT, daylight saving time included
+ *
+ * Note: mktime () reads the UTC wall clock as a local one.  Read under the DST flag the local clock has now, the
+ *	 difference to the local wall clock is the whole offset; read with the flag gmtime () leaves (0), a zone in DST
+ *	 came out an hour short (Australia/Sydney in December: -600 for -660, CBRD-28749).  The reentrant calls keep
+ *	 two server threads from overwriting each other's struct tm.
  */
 int
 tz_get_offset_in_mins ()
 {
   time_t currtime;
-  struct tm *timeinfo;
+  struct tm utc_tm, local_tm;
 
   time (&currtime);
-  timeinfo = gmtime (&currtime);
-  time_t utc = mktime (timeinfo);
-  timeinfo = localtime (&currtime);
-  time_t local = mktime (timeinfo);
+  if (localtime_r (&currtime, &local_tm) == NULL)
+    {
+      return 0;
+    }
+#if defined (WINDOWS)
+  if (gmtime_s (&utc_tm, &currtime) != 0)
+    {
+      return 0;
+    }
+#else
+  if (gmtime_r (&currtime, &utc_tm) == NULL)
+    {
+      return 0;
+    }
+#endif
+  utc_tm.tm_isdst = local_tm.tm_isdst;
 
-  // Get offset in minutes from UTC
-  int offsetFromUTC = difftime (utc, local) / 60;
-
-  return offsetFromUTC;
+  return (int) (difftime (mktime (&utc_tm), mktime (&local_tm)) / 60);
 }

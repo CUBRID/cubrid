@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -222,7 +221,8 @@ struct expr_prog
    * execution of the same clone, on any thread, re-runs the prologues (host variable
    * cells are rebound) and reuses the steps.  The
    * program is freed only when the clone itself is released (XASL_DECACHE_CLONE).
-   * n_executions counts the executions that entered this program (;trace shows it). */
+   * n_executions counts the executions that entered this program (a runtime count: the
+   * plan section's listing, expr_prog_dump (), leaves it out). */
   int n_executions;
 
   /* consumers that read a scan filter's result slots (n_shared > 0) record the filter
@@ -278,8 +278,9 @@ extern EXPR_PROG *expr_agg_prog_settle (cubthread::entry * thread_p, cubxasl::ag
 extern int expr_agg_prog_image_at_generation (const cubxasl::aggregate_list_node * agg_list, bool buildvalue,
 					      const void *share_spec, char **image_out, int *size_out);
 
-/* does the arithmetic subtree under regu contain an operator with a side effect (a serial, RAND, a session
- * variable, INCR)?  For a list that compiles only some of its expressions (the aggregate operand program) */
+/* does evaluating regu run a node with a side effect (a serial, RAND, a session variable, INCR, a stored procedure)
+ * anywhere in its tree?  For a list that compiles only some of its expressions (the projection, the aggregate
+ * operands) */
 extern bool expr_regu_has_side_effect (const REGU_VARIABLE * regu);
 extern bool expr_xasl_node_runs_query (const xasl_node * xasl, const xasl_node * block);
 extern bool expr_xasl_node_output_runs_query (const xasl_node * xasl, const xasl_node * block);
@@ -454,6 +455,13 @@ extern int expr_pred_or_raw_leaves (const void *or_src, const val_descr * vd, EX
 				    int *n_disj, int disj_cap);
 extern int expr_scan_pred_kid_or_leaves (const void *compiled, int kid, const val_descr * vd, EXPR_RAW_LEAF_INFO * out,
 					 int cap, int *n_disj, int disj_cap);
+/* an OR of "column = constant" over one column: the column (as the first disjunct's raw leaf) and the constants,
+ * for an IN leaf; -1 when the term is not such a list or has more than cap values */
+#define EXPR_EQ_LIST_MAX 1024
+extern int expr_pred_eq_list (const void *or_src, const val_descr * vd, EXPR_RAW_LEAF_INFO * first,
+			      const DB_VALUE ** values, int cap);
+extern int expr_scan_pred_kid_eq_list (const void *compiled, int kid, const val_descr * vd,
+				       EXPR_RAW_LEAF_INFO * first, const DB_VALUE ** values, int cap);
 /* the constants such a NUMERIC comparison takes: SHORT, INTEGER, NUMERIC, a BIGINT of 15 digits */
 extern bool expr_numeric_cmp_const_ok (const DB_VALUE * k);
 /* does kid i of the root run a node with a side effect on the row it evaluates (a stored procedure call, a serial,

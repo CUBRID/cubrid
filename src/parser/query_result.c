@@ -296,7 +296,10 @@ pt_report_to_ersys (const PARSER_CONTEXT * parser, const PT_ERROR_TYPE error_typ
       assert (er_errid () != NO_ERROR);
 #endif
       err = er_errid ();
-      if (!ER_IS_LOCK_TIMEOUT_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err))
+      /* CBRD-29228: ER_QPROC_INVALID_XASLNODE refuses a tree compiled against an older schema object (a stored
+       * function created again with another return type, pt_stored_procedure_to_regu ()). Keep it: the client
+       * prepares the statement text again on it, and ER_PT_SEMANTIC would end the execution with an error */
+      if (!ER_IS_LOCK_TIMEOUT_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err) && err != ER_QPROC_INVALID_XASLNODE)
 	{
 	  switch (error_type)
 	    {
@@ -363,7 +366,8 @@ pt_report_to_ersys_with_statement (PARSER_CONTEXT * parser, const PT_ERROR_TYPE 
       assert (er_errid () != NO_ERROR);
 #endif
       err = er_errid ();
-      if (!ER_IS_LOCK_TIMEOUT_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err))
+      /* CBRD-29228: keep ER_QPROC_INVALID_XASLNODE, as pt_report_to_ersys () does */
+      if (!ER_IS_LOCK_TIMEOUT_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err) && err != ER_QPROC_INVALID_XASLNODE)
 	{
 	  switch (error_type)
 	    {
@@ -1146,6 +1150,8 @@ pt_new_query_result_descriptor (PARSER_CONTEXT * parser, PT_NODE * query)
   r->res.s.cursor_id.buffer = NULL;
   r->res.s.cursor_id.tuple_record.tpl = NULL;
   r->res.s.holdable = parser->flag.is_holdable;
+  /* the query of an INSERT is never holdable on the server */
+  r->res.s.query_ends_with_tran = (query->node_type == PT_INSERT);
 
   list_id = (QFILE_LIST_ID *) query->etc;
   r->type_cnt = degree;
@@ -1206,6 +1212,11 @@ pt_free_query_etc_area (PARSER_CONTEXT * parser, PT_NODE * query)
 	  || pt_is_server_insert_with_generated_keys (parser, query)))
     {
       cursor_free_self_list_id (query->etc);
+      if (query->node_type == PT_INSERT && parser->query_id > 0)
+	{
+	  /* no result will end the query */
+	  pt_end_query (parser, NULL_QUERY_ID);
+	}
     }
 }
 

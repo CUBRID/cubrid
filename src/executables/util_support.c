@@ -333,6 +333,13 @@ util_put_option_value (UTIL_MAP * util_map, int arg_ch, const char *option_arg)
 		return NO_ERROR;
 	      }
 	    case ARG_STRING:
+	      if (option_arg == NULL)
+		{
+		  /* an option whose value is optional, given without one */
+		  arg_map[i].arg_value.p = strdup ("");
+		  return NO_ERROR;
+		}
+
 	      if (option_arg[0] == '-')
 		{
 		  return ER_FAILED;
@@ -378,7 +385,8 @@ util_parse_string_table (UTIL_MAP * util_map, int index, int count, char **argv)
       return ER_FAILED;
     }
   num_string_args = count - index;
-  string_table = (char **) malloc (sizeof (char *) * num_string_args);
+  /* at least one entry: malloc (0) may return NULL, which is not an error for a command without positional arguments */
+  string_table = (char **) malloc (sizeof (char *) * (num_string_args > 0 ? num_string_args : 1));
   if (string_table == NULL)
     {
       return ER_FAILED;

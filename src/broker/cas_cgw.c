@@ -144,7 +144,9 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_not_supported,		/* CAS_FC_STREAM_ABORT */
   fn_not_supported,		/* CAS_FC_STREAM_READ_OPEN */
   fn_not_supported,		/* CAS_FC_STREAM_READ */
-  fn_not_supported		/* CAS_FC_STREAM_RELEASE */
+  fn_not_supported,		/* CAS_FC_STREAM_RELEASE */
+  fn_not_supported,		/* CAS_FC_STREAM_UPLOAD_RELEASE */
+  fn_not_supported		/* CAS_FC_STREAM_UPLOAD_HOLD */
 };
 
 static const char *server_func_name[] = {
@@ -198,7 +200,9 @@ static const char *server_func_name[] = {
   "stream_abort",
   "stream_read_open",
   "stream_read",
-  "stream_release"
+  "stream_release",
+  "stream_upload_release",
+  "stream_upload_hold"
 };
 
 static_assert (sizeof (server_fn_table) / sizeof (server_fn_table[0]) == CAS_FC_MAX - 1,
@@ -536,7 +540,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	  if (as_info->reset_flag)
 	    {
 	      cas_log_msg = "RESET";
-	      cas_log_write_and_end (0, true, cas_log_msg);
+	      cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	      fn_ret = FN_KEEP_SESS;
 	      db_set_keep_session (true);
 	    }
@@ -569,7 +573,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 		  cas_log_msg = "COMMUNICATION ERROR net_read_header()";
 		}
 	    }
-	  cas_log_write_and_end (0, true, cas_log_msg);
+	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	  return fn_ret;
 	}
     }
