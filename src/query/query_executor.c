@@ -617,7 +617,7 @@ static void qexec_clear_head_lists (THREAD_ENTRY * thread_p, XASL_NODE * xasl_li
 static void qexec_clear_head_lists_with_truncate (THREAD_ENTRY * thread_p, XASL_NODE * xasl_list);
 static bool qexec_is_list_reusable_by_truncate (const XASL_NODE * xasl);
 static void qexec_clear_all_lists (THREAD_ENTRY * thread_p, XASL_NODE * xasl_list);
-static void qexec_final_close_dblink_specs (XASL_NODE * xasl);
+static void qexec_final_close_dblink_specs (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static int qexec_clear_update_assignment (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, UPDATE_ASSIGNMENT * assignment,
 					  bool is_final);
 static DB_LOGICAL qexec_eval_ordbynum_pred (THREAD_ENTRY * thread_p, ORDBYNUM_INFO * ordby_info);
@@ -2959,7 +2959,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 
   /* Final teardown of correlated DBLink CCI handles — runs for all proc types so that inner
    * DBLink XASLs (BUILDVALUE_PROC wrappers included) are covered regardless of which branch follows. */
-  qexec_final_close_dblink_specs (xasl);
+  qexec_final_close_dblink_specs (thread_p, xasl);
 
 #if !defined(NDEBUG)
   /* Invariant: after final teardown every DBLink spec must have released its handles.
@@ -2973,6 +2973,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 	  {
 	    assert (dbg_spec->s_id.s.dblid.scan_info.stmt_handle <= 0);
 	    assert (!dbg_spec->s_id.s.dblid.scan_info.cursor_rewind);
+	    assert (!dbg_spec->s_id.s.dblid.scan_info.shares_rewind_conn);
 	  }
       }
     for (dbg_spec = xasl->merge_spec; dbg_spec != NULL; dbg_spec = dbg_spec->next)
@@ -2981,6 +2982,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 	  {
 	    assert (dbg_spec->s_id.s.dblid.scan_info.stmt_handle <= 0);
 	    assert (!dbg_spec->s_id.s.dblid.scan_info.cursor_rewind);
+	    assert (!dbg_spec->s_id.s.dblid.scan_info.shares_rewind_conn);
 	  }
       }
   }
@@ -3485,7 +3487,7 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
     }
 
   /* Final teardown of correlated DBLink CCI handles (parallel aptr path). */
-  qexec_final_close_dblink_specs (xasl);
+  qexec_final_close_dblink_specs (thread_p, xasl);
 
   /* clear the body node */
   /* not clear aptr nodes has px_executor; it will be cleared by other threads. */
@@ -4185,7 +4187,7 @@ qexec_clear_all_lists (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
  * return immediately via the stmt_handle < 0 sentinel.
  */
 static void
-qexec_final_close_dblink_specs (XASL_NODE * xasl)
+qexec_final_close_dblink_specs (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 {
   ACCESS_SPEC_TYPE *spec;
 
@@ -4197,14 +4199,14 @@ qexec_final_close_dblink_specs (XASL_NODE * xasl)
     {
       if (spec->type == TARGET_DBLINK)
 	{
-	  (void) dblink_close_scan (&spec->s_id.s.dblid.scan_info, true);
+	  (void) dblink_close_scan (thread_p, &spec->s_id.s.dblid.scan_info, true);
 	}
     }
   for (spec = xasl->merge_spec; spec != NULL; spec = spec->next)
     {
       if (spec->type == TARGET_DBLINK)
 	{
-	  (void) dblink_close_scan (&spec->s_id.s.dblid.scan_info, true);
+	  (void) dblink_close_scan (thread_p, &spec->s_id.s.dblid.scan_info, true);
 	}
     }
 }
