@@ -518,8 +518,9 @@ process_detach_prepare (PROCESS_DETACH_INFO * info, const char *console_name)
  *   path(in): console log
  *
  * Note: not in a child between fork and exec. Creates the missing directories and tells the caller on its standard
- *       error when the log cannot be written (the output of the process is then dropped). It never moves the log:
- *       other processes may be writing to it (process_rotate_console).
+ *       error when the log cannot be written (the output of the process is then dropped). A log that is too large and
+ *       that no live process writes to is moved first, so that this creates the new one: the server narrows its umask
+ *       later.
  */
 static void
 process_prepare_console (const char *path)
@@ -539,7 +540,9 @@ process_prepare_console (const char *path)
 	}
     }
 
-  fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+  process_rotate_console_path (path);
+
+  fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0664);
   if (fd < 0)
     {
       fprintf (stderr, "cannot open the console log %s: %s\n", path, strerror (errno));
@@ -599,7 +602,7 @@ process_open_console (const char *path)
   for (retry = 0;; retry++)
     {
       /* O_RDWR: a shared lock needs a readable descriptor on NFS */
-      fd = open (path, O_RDWR | O_CREAT | O_APPEND, 0666);
+      fd = open (path, O_RDWR | O_CREAT | O_APPEND, 0664);
       if (fd < 0 || flock (fd, LOCK_SH) != 0 || retry >= 3)
 	{
 	  return fd;
@@ -612,26 +615,6 @@ process_open_console (const char *path)
       /* moved between open and flock */
       (void) close (fd);
     }
-}
-
-/*
- * process_rotate_console () - keep one older file when a console log is too large
- *   console_name(in): console log relative to the log directory; NULL (a foreground process) does nothing
- *
- * Note: call it before this process or its children open the log. It does nothing while a live process writes to the
- *       log.
- */
-void
-process_rotate_console (const char *console_name)
-{
-  char path[PATH_MAX];
-
-  if (console_name == NULL)
-    {
-      return;
-    }
-  (void) process_console_path (path, sizeof (path), console_name);
-  process_rotate_console_path (path);
 }
 
 /*
@@ -840,8 +823,7 @@ process_is_background (void)
  *   console_name(in): console log relative to the log directory
  *
  * Note: call it early in main, before anything starts a long-lived child (e.g. er_init for the event handler):
- *       the log is made ready here, so that the children and this process write to the same file. It is not moved
- *       here: call process_rotate_console () before such a child starts.
+ *       the log is made ready here, so that the children and this process write to the same file.
  */
 void
 process_set_console_name (const char *console_name)

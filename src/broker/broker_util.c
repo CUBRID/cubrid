@@ -350,20 +350,6 @@ broker_detach_prepare (PROCESS_DETACH_INFO * info, const char *broker_name)
 }
 
 /*
- * broker_rotate_console () - keep one older console log of a broker that is starting
- *   broker_name(in): broker (or gateway)
- *
- * Note: only when the broker starts, before its first process: cub_broker, every CAS and every proxy share the log.
- */
-void
-broker_rotate_console (const char *broker_name)
-{
-  char console_name[PATH_MAX];
-
-  process_rotate_console (broker_console_name (console_name, sizeof (console_name), broker_name));
-}
-
-/*
  * broker_console_name () - console log of a broker relative to the log directory
  *   return: console_name
  *   console_name(out): buffer

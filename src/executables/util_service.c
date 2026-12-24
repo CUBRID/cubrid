@@ -819,26 +819,28 @@ proc_execute_daemon_start (const char *file, const char *args[], const char *con
 {
   char path[PATH_MAX];
   char buf[1024];
-  struct stat st;
-  off_t start_offset;
+  struct stat before, after;
+  bool existed;
   size_t length;
   FILE *fp;
   int status;
 
   (void) process_console_path (path, sizeof (path), console_name);
-  start_offset = (stat (path, &st) == 0) ? st.st_size : 0;
+  existed = (stat (path, &before) == 0);
 
   status = proc_execute_internal (file, args, true, false, false, false, console_name, NULL);
 
   fp = fopen (path, "r");
   if (fp != NULL)
     {
-      if (fseeko (fp, start_offset, SEEK_SET) == 0)
+      /* a log that was too large has been moved: everything in the new one is of this start */
+      if (existed && fstat (fileno (fp), &after) == 0 && after.st_ino == before.st_ino)
 	{
-	  while ((length = fread (buf, 1, sizeof (buf), fp)) > 0)
-	    {
-	      (void) fwrite (buf, 1, length, stderr);
-	    }
+	  (void) fseeko (fp, before.st_size, SEEK_SET);
+	}
+      while ((length = fread (buf, 1, sizeof (buf), fp)) > 0)
+	{
+	  (void) fwrite (buf, 1, length, stderr);
 	}
       fclose (fp);
     }

@@ -328,8 +328,6 @@ main (int argc, char **argv)
 
       snprintf (console_name, sizeof (console_name), "server/%s_console.log", database_name);
       process_set_console_name (console_name);
-      /* before er_init, which may start the event handler: it writes to the same log */
-      process_rotate_console (process_get_console_name ());
     }
 #endif
 

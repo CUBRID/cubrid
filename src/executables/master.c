@@ -1502,9 +1502,6 @@ main (int argc, char **argv)
   er_final (ER_ALL_FINAL);
 
 #if !defined(WINDOWS)
-  /* no other master runs, and er_final ended the event handler of this one (CBRD-27443) */
-  process_rotate_console (process_get_console_name ());
-
   if (envvar_get ("NO_DAEMON") == NULL)
     {
       css_daemon_start ();

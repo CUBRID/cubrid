@@ -81,7 +81,6 @@ extern int run_child (const char *appl_name);
 #endif
 #if !defined(WINDOWS)
 extern void broker_detach_prepare (PROCESS_DETACH_INFO * info, const char *broker_name);
-extern void broker_rotate_console (const char *broker_name);
 #endif
 
 extern void as_pid_file_create (char *br_name, int as_index);

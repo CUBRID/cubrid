@@ -3212,10 +3212,8 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
 #endif /* !WINDOWS */
 
 #if !defined(WINDOWS)
-  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443). no process of the
-   * broker runs yet, so its console log can be moved here */
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
   PROCESS_DETACH_INFO detach_info;
-  broker_rotate_console (br_info->name);
   broker_detach_prepare (&detach_info, br_info->name);
   if ((pid = fork ()) < 0)
     {
