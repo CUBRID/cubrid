@@ -26,7 +26,6 @@
 
 #include <stddef.h>
 #include <assert.h>
-#include <setjmp.h>
 #include <time.h>
 #if !defined(WINDOWS)
 #include <sys/time.h>
@@ -263,10 +262,10 @@ parser_create_node_block (const PARSER_CONTEXT * parser)
   block = (PARSER_NODE_BLOCK *) malloc (alloc_size);
   if (!block)
     {
-      if (parser->jmp_env_active)
+      if (parser->alloc_throws)
 	{
-	  /* long jump back to routine that set up the jump env for clean up and run down. */
-	  longjmp (((PARSER_CONTEXT *) parser)->jmp_env, 1);
+	  /* to PT_CATCH_ALLOC (), parse_tree.h */
+	  throw std::bad_alloc ();
 	}
       else
 	{
@@ -374,10 +373,10 @@ parser_create_string_block (PARSER_CONTEXT * parser, const int length)
   block = (PARSER_STRING_BLOCK *) malloc (alloc_size);
   if (!block)
     {
-      if (parser->jmp_env_active)
+      if (parser->alloc_throws)
 	{
-	  /* long jump back to routine that set up the jump env for clean up and run down. */
-	  longjmp (parser->jmp_env, 1);
+	  /* to PT_CATCH_ALLOC (), parse_tree.h */
+	  throw std::bad_alloc ();
 	}
       else
 	{

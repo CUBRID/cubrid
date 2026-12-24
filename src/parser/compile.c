@@ -389,7 +389,7 @@ pt_compile (PARSER_CONTEXT * parser, PT_NODE * volatile statement)
 {
   PT_NODE *next;
 
-  PT_SET_JMP_ENV (parser);
+  PT_TRY_ALLOC (parser);
 
   if (statement)
     {
@@ -405,7 +405,7 @@ pt_compile (PARSER_CONTEXT * parser, PT_NODE * volatile statement)
 	}
     }
 
-  PT_CLEAR_JMP_ENV (parser);
+  PT_CATCH_ALLOC (parser);
 
   return statement;
 }

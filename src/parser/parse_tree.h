@@ -29,8 +29,10 @@
 
 #ident "$Id$"
 
-#include <setjmp.h>
 #include <assert.h>
+#if defined (__cplusplus)
+#include <new>
+#endif
 
 #include "class_object.h"
 #include "compile_context.h"
@@ -90,28 +92,40 @@ struct trace_json_t;
 #define PT_WARNINGmf3(parser, node, setNo, msgNo, arg1, arg2, arg3) pt_cat_warning(parser, node, setNo, msgNo, arg1, arg2, arg3)
 #endif
 
-#define PT_SET_JMP_ENV(parser) \
-    do { \
-      if (setjmp((parser)->jmp_env) != 0) { \
-	pt_record_error((parser), (parser)->statement_number, \
-			(parser)->line, \
-			(parser)->column, \
-			msgcat_message (MSGCAT_CATALOG_CUBRID, \
-			                MSGCAT_SET_PARSER_SEMANTIC, \
-				        MSGCAT_SEMANTIC_OUT_OF_MEMORY), \
-					NULL); \
-	(parser)->jmp_env_active = 0; \
-	if ((parser)->au_save) \
-	    AU_RESTORE((parser)->au_save); \
-	return NULL; \
-      } \
-        else (parser)->jmp_env_active = 1; \
-    } while(0)
+/*
+ * PT_TRY_ALLOC () and PT_CATCH_ALLOC () enclose the work of a parser entry point. Do not return between them.
+ *
+ * Between them, a failed allocation of parser memory throws std::bad_alloc, so that the C++ objects of the functions
+ * it leaves are destroyed. PT_CATCH_ALLOC () records the error and returns NULL. Recording the error allocates too, so
+ * alloc_throws is cleared first. An entry point can run inside another one of the same parser, so the old value of
+ * alloc_throws is restored for the outer one.
+ */
+#define PT_TRY_ALLOC(parser) \
+    { \
+      const int save_alloc_throws = (parser)->alloc_throws; \
+      (parser)->alloc_throws = 1; \
+      try \
+	{
 
-#define PT_CLEAR_JMP_ENV(parser) \
-    do { \
-      (parser)->jmp_env_active = 0; \
-    } while(0)
+#define PT_CATCH_ALLOC(parser) \
+	} \
+      catch (const std::bad_alloc &) \
+	{ \
+	  (parser)->alloc_throws = 0; \
+	  pt_record_error ((parser), (parser)->statement_number, \
+			   (parser)->line, \
+			   (parser)->column, \
+			   msgcat_message (MSGCAT_CATALOG_CUBRID, \
+					   MSGCAT_SET_PARSER_SEMANTIC, \
+					   MSGCAT_SEMANTIC_OUT_OF_MEMORY), \
+			   NULL); \
+	  (parser)->alloc_throws = save_alloc_throws; \
+	  if ((parser)->au_save) \
+	    AU_RESTORE ((parser)->au_save); \
+	  return NULL; \
+	} \
+      (parser)->alloc_throws = save_alloc_throws; \
+    }
 
 #define PT_INTERNAL_ERROR(parser, what) \
 	pt_internal_error((parser), __FILE__, __LINE__, (what))
@@ -4390,9 +4404,8 @@ struct parser_context
 
   PT_PRINT_VALUE_FUNC print_db_value;
 
-  jmp_buf jmp_env;		/* environment for longjumping on out of memory errors. */
   unsigned int custom_print;
-  int jmp_env_active;		/* flag to indicate jmp_env status */
+  int alloc_throws;		/* 1 while a failed allocation of parser memory throws (PT_TRY_ALLOC ()) */
 
   QUERY_ID query_id;		/* id assigned to current query */
   DB_VALUE *host_variables;	/* host variables place holder; DB_VALUE array */
@@ -4455,7 +4468,7 @@ struct parser_context
   size_t input_buffer_length;
   size_t input_buffer_position;
 
-  int au_save;			/* authorization to restore if longjmp while authorization turned off */
+  int au_save;			/* authorization to restore in PT_CATCH_ALLOC () if authorization is turned off */
 
   DB_VALUE sys_datetime;
   DB_VALUE sys_epochtime;

@@ -12381,9 +12381,8 @@ mq_translate (PARSER_CONTEXT * parser, PT_NODE * volatile node)
       return NULL;
     }
 
-  /* set up an environment for longjump to return to if there is an out of memory error in pt_memory.c. DO NOT RETURN
-   * unless PT_CLEAR_JMP_ENV is called to clear the environment. */
-  PT_SET_JMP_ENV (parser);
+  /* an out of memory error ends the work in PT_CATCH_ALLOC (), which returns NULL. DO NOT RETURN before it. */
+  PT_TRY_ALLOC (parser);
 
   save_view_has_sp_call = parser->flag.view_has_sp_call;
   parser->flag.view_has_sp_call = 0;
@@ -12453,7 +12452,7 @@ mq_translate (PARSER_CONTEXT * parser, PT_NODE * volatile node)
 	}
     }
 
-  PT_CLEAR_JMP_ENV (parser);
+  PT_CATCH_ALLOC (parser);
 
   return (PT_NODE *) return_node;
 }
