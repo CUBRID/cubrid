@@ -60,8 +60,7 @@ typedef struct bt_load_provider BT_LOAD_PROVIDER;
 typedef enum bt_load_page_log_mode
 {
   BT_LOAD_LOG_INLINE = 0,	/* the writer appends the record itself: the transaction thread */
-  BT_LOAD_LOG_BY_LEADER,	/* a shard worker makes the record and mails it; the leader appends it */
-  BT_LOAD_LOG_NO_REDO		/* no content redo (loaddb --no-logging-index); the pre-commit barrier flushes */
+  BT_LOAD_LOG_BY_LEADER		/* a shard worker makes the record and mails it; the leader appends it */
 } BT_LOAD_PAGE_LOG_MODE;
 
 typedef enum bt_load_px_outcome
@@ -346,12 +345,14 @@ struct filter_index_info
 /* Layout of the sort record that bt_load_put_buf_to_record () hands to the index build sort
  * (btree_sort.c):
  *
- *   [BTSORT_REC_HEADER 4B][OID 8B][class OID 8B, unique index only][insert MVCCID 8B, if HAS_INSID]
+ *   [BTSORT_REC_HEADER 4B][OID 8B][class OID 8B, if HAS_CLASS_OID][insert MVCCID 8B, if HAS_INSID]
  *   [delete MVCCID 8B, if HAS_DELID][key]
  *
- * The header (btree_sort.h) tells which MVCCIDs follow, where the key starts and whether it has a
- * NULL column. The record starts INT_ALIGNMENT-aligned and every field above is a multiple of it,
- * so the key is aligned too. Readers: bt_load_get_buf_from_record () and the sort (btree_sort.c and its sorters). */
+ * The class OID is stored only in a unique index and only when the row is not of the top class of the index.
+ * The header (btree_sort.h) tells whether the class OID follows, which MVCCIDs follow, where the key starts and
+ * whether it has a NULL column. The record starts INT_ALIGNMENT-aligned and every field above is a multiple of
+ * it, so the key is aligned too.
+ * Readers: bt_load_get_buf_from_record () and the sort (btree_sort.c and its sorters). */
 
 typedef struct sort_args SORT_ARGS;
 struct sort_args
@@ -389,6 +390,8 @@ struct sort_args
   int n_ovf_keys;
   INT64 sum_ovf_pages;
 
+  int parallelism;		/* PARALLEL n of the statement, 0 when it gave none */
+
   /* for parallel processing */
   /* *INDENT-OFF* */
   std::vector<ftab_set> *ftab_sets;
@@ -414,8 +417,7 @@ extern int bt_load_px_join_finalize (THREAD_ENTRY * thread_p, LOAD_ARGS * main_l
 extern int bt_load_decode_sort_record_key (THREAD_ENTRY * thread_p, const RECDES * recdes,
 					   LOAD_ARGS * load_args, DB_VALUE * key_out);
 extern bool bt_load_parallel_enabled (const LOAD_ARGS * load_args);
-extern bool bt_load_is_no_logging (const LOAD_ARGS * load_args);
-extern void bt_load_demote_to_logged (LOAD_ARGS * load_args);
+extern void bt_load_demote_to_serial (LOAD_ARGS * load_args);
 extern BTSORT_STATUS btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg);
 /* Recovery routines */
 extern void btree_rv_nodehdr_dump (FILE * fp, int length, void *data);
