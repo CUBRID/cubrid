@@ -2738,12 +2738,15 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 	      HJOIN_RTF_LIST *list = target->rtf_list;
 	      int at = list->count;
 	      int joins_between = 0;
+	      bool behind_join = false;
 
 	      for (XASL_NODE * s = target->scan_ptr; s != x; s = s->scan_ptr)
 		{
 		  joins_between++;
+		  behind_join |= (s->during_join_pred != NULL || s->after_join_pred != NULL || s->if_pred != NULL
+				  || s->bptr_list != NULL || s->fptr_list != NULL);
 		}
-	      const bool behind_join = list->count < joins_between;
+	      behind_join |= list->count < joins_between;
 
 	      /* a column key costs a hash, an expression its evaluation: column keys go first and keep the slots */
 	      while (!bx->proc.hashbuild.rtf_has_expr && at > 0 && list->entries[at - 1].has_expr)
@@ -2804,7 +2807,7 @@ hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
 }
 
 /* Turn a filter off that did not drop enough of its first rows to pay for itself. One that evaluates an expression for
- * each row also goes off behind a join without a filter: that join may drop most of the rows before their evaluation. */
+ * each row also goes off behind a join that may drop most of the rows before their evaluation (behind_join). */
 static void
 hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry)
 {
@@ -2972,8 +2975,10 @@ hjoin_rtf_list_pass_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, VAL_DESCR * 
 	{
 	  hjoin_rtf_list_off_exprs (list, i);
 	}
-      if (e->rows == HJOIN_RTF_PROBE_SAMPLE)
+      /* an entry that left the batch after its sample evaluates its key for each row from here on */
+      if (e->rows == HJOIN_RTF_PROBE_SAMPLE || (e->batch_ints && !e->in_batch && e->rows > HJOIN_RTF_PROBE_SAMPLE))
 	{
+	  e->batch_ints &= e->in_batch;
 	  hjoin_rtf_entry_sample (e);
 	}
       if (!pass)
