@@ -20750,18 +20750,14 @@ qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b)
       /* both have the same range terms and same number of filters */
       if (a_cum && b_cum)
 	{
-	  /* take the smaller index pages; the number says nothing for an index without statistics. Under a class hierarchy
-	   * the index of each class has its own. */
-	  if (a_cum->n_collected == b_cum->n_collected)
+	  /* take the smaller index pages */
+	  if (a_cum->pages < b_cum->pages)
 	    {
-	      if (a_cum->pages < b_cum->pages)
-		{
-		  return PLAN_COMP_LT;
-		}
-	      else if (a_cum->pages > b_cum->pages)
-		{
-		  return PLAN_COMP_GT;
-		}
+	      return PLAN_COMP_LT;
+	    }
+	  else if (a_cum->pages > b_cum->pages)
+	    {
+	      return PLAN_COMP_GT;
 	    }
 
 	  assert (a_cum->pkeys_size <= BTREE_STATS_PKEYS_NUM);
@@ -20775,12 +20771,6 @@ qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b)
 	  else if (a_cum->pkeys_size > b_cum->pkeys_size)
 	    {
 	      return PLAN_COMP_GT;
-	    }
-
-	  /* as many columns: take the index whose size is known */
-	  if (a_cum->n_collected != b_cum->n_collected)
-	    {
-	      return (a_cum->n_collected > b_cum->n_collected) ? PLAN_COMP_LT : PLAN_COMP_GT;
 	    }
 	}
 

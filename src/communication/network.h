@@ -337,7 +337,10 @@
   \
   /* cubrid killtran on a distributed (2PC) transaction, and the check of the CAS for a heuristic decision */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_RESOLVE) \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC) \
+  \
+  /* the statistics of an index that DDL made - appended at the end so no existing request number moves */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_UPDATE_NEW_INDEX_STATISTICS)
 
 enum net_server_request
 {

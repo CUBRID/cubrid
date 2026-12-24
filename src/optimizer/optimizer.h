@@ -120,7 +120,6 @@ typedef struct
 				 * # of {a, b} ... pkeys[key_size-1] -> # of {a, b, ..., x} */
   bool valid_limits;
   bool is_indexed;
-  int n_collected;		/* an index: the classes whose index has statistics (qo_get_index_info ()) */
 } QO_ATTR_CUM_STATS;
 
 typedef struct qo_plan QO_PLAN;

@@ -5117,6 +5117,40 @@ send:
 }
 
 /*
+ * sqst_update_new_index_statistics - collect the statistics of the indexes that DDL made on a class
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in): class oid
+ *   reqlen(in):
+ */
+void
+sqst_update_new_index_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OID class_oid;
+  int error;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (!net_check_request_remaining (request, reqlen, request, OR_OID_SIZE))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  (void) or_unpack_oid (request, &class_oid);
+  error = xstats_update_new_index_statistics (thread_p, &class_oid);
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  (void) or_pack_errcode (reply, error);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
  * sqst_log_stats_progress - write the progress of UPDATE STATISTICS ON ALL CLASSES to the event log
  *
  * return:

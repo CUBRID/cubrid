@@ -6865,14 +6865,6 @@ qo_get_index_info (QO_ENV * env, QO_NODE * node)
 	      continue;
 	    }
 
-	  /* The server sends 1 page and no key for an index created or rebuilt after the last UPDATE STATISTICS of its
-	   * table, however big it is. An index whose table was empty at the collection looks the same, and its size is not
-	   * known any more either. */
-	  if (bt_statsp->keys > 0 || bt_statsp->pages > 1)
-	    {
-	      cum_statsp->n_collected++;
-	    }
-
 	  if (QO_NODE_ENTITY_SPEC (node)->info.spec.only_all == PT_ALL)
 	    {
 	      /* class hierarchy spec for example: select ... from all p */
