@@ -471,7 +471,8 @@ workmem_area_check_grant (workmem_area_t * area, size_t want_bytes)
       return 0;
     }
   size_t cur = __atomic_load_n (&area->grant_bytes, __ATOMIC_RELAXED);
-  if (!area->counted || area->fixed_grant || !area->growing
+  size_t reservable = workmem_get_reservable_bytes ();
+  if (!area->counted || area->fixed_grant || !area->growing || reservable == 0	/* no limit any more */
       || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE))
     {
       return cur;
@@ -490,7 +491,7 @@ workmem_area_check_grant (workmem_area_t * area, size_t want_bytes)
       /* a quarter ahead, so that a growing area comes here a few times only */
       size_t ahead = MAX (want_bytes / 4U, WORKMEM_MIN_RESERVE_STEP);
       size_t goal = (want_bytes < cur && ahead < cur - want_bytes) ? want_bytes + ahead : cur;
-      size_t taken = workmem_reserve (0, goal - reserved, workmem_get_reservable_bytes ());
+      size_t taken = workmem_reserve (0, goal - reserved, reservable);
       if (!__atomic_compare_exchange_n (&area->reserved_bytes, &reserved, reserved + taken, 0, __ATOMIC_SEQ_CST,
 					__ATOMIC_RELAXED))
 	{
