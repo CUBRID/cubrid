@@ -31,6 +31,8 @@
 #include "intl_support.h"
 #include "language_support.h"
 #include "numeric_opfunc.h"
+#include "resource_tracker.hpp"
+#include "thread_manager.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -652,6 +654,41 @@ TEST_CASE ("a NUMERIC key hashes the number it stands for", "[writeset]")
     pr_clear_value (&key_two);
     pr_clear_value (&key_three);
     pr_clear_value (&key_other);
+  }
+
+  SECTION ("the longest text leaves no private memory behind")
+  {
+    /* "-0." and 252 fraction digits are 255 bytes, long enough for the string packing to compress. The server
+     * asserts on private memory still held at the end of a request (debug build only), as is done here. */
+    TP_DOMAIN *element_domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
+    TP_DOMAIN *key_domain;
+    const std::string text = "-0." + std::string (212, '0') + std::string (40, '9');
+    DB_VALUE value;
+    DB_VALUE key;
+
+    auto leaks = [&class_oid] (DB_VALUE *v)
+    {
+      cubthread::entry &thread_ref = cubthread::get_entry ();
+
+      cubbase::restrack_set_suppress_assert (true);
+      (void) cubbase::restrack_pop_error ();
+      thread_ref.push_resource_tracks ();
+      (void) write_key_hash (&class_oid, v);
+      thread_ref.pop_resource_tracks ();
+      cubbase::restrack_set_suppress_assert (false);
+
+      return cubbase::restrack_pop_error ();
+    };
+
+    REQUIRE (element_domain != NULL);
+    REQUIRE (text.size () == 255);
+    numeric_of (&value, text.c_str ());
+    CHECK_FALSE (leaks (&value));
+
+    make_value_int_key (&key, &key_domain, element_domain, &value, 1);
+    CHECK_FALSE (leaks (&key));
+
+    pr_clear_value (&key);
   }
 }
 
