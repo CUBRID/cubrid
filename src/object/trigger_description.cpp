@@ -567,29 +567,23 @@ is_required_trigger (TR_TRIGGER *trigger, DB_OBJLIST *classes)
  *       DB_MAX_NUMERIC_PRECISION digits). A large priority set by ALTER TRIGGER (e.g. 1e300) has hundreds
  *       of digits in "%f", which loaddb rejects as an invalid numeric, and a tiny one (e.g. 1e-7) is
  *       written as 0.000000. Those are written with "%.17g", which reads back as the same double.
+ *       loaddb reads the "%f" text as a NUMERIC literal and turns it into a double with
+ *       numeric_coerce_num_to_real (), which rounds the exact decimal value once as strtod () does, so the
+ *       strtod () check here stands for that conversion.
  */
 static void
 dump_trigger_priority (print_output &output_ctx, double priority)
 {
   char buffer[64];
-  int len, digits = 0;
+  int len;
 
+  /* a priority is not negative, so the "%f" text is its digits and one decimal point: len - 1 digits, and a text
+   * that does not fit in the buffer has more digits than a NUMERIC literal can have */
   len = snprintf (buffer, sizeof (buffer), "%f", priority);
-  if (len > 0 && len < (int) sizeof (buffer) && strtod (buffer, NULL) == priority)
+  if (len > 0 && len - 1 <= DB_MAX_NUMERIC_PRECISION && strtod (buffer, NULL) == priority)
     {
-      for (const char *p = buffer; *p != '\0'; p++)
-	{
-	  if (*p >= '0' && *p <= '9')
-	    {
-	      digits++;
-	    }
-	}
-
-      if (digits <= DB_MAX_NUMERIC_PRECISION)
-	{
-	  output_ctx ("  PRIORITY %s\n", buffer);
-	  return;
-	}
+      output_ctx ("  PRIORITY %s\n", buffer);
+      return;
     }
 
   output_ctx ("  PRIORITY %.17g\n", priority);
