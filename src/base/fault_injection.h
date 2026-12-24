@@ -72,6 +72,10 @@ typedef enum
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
   FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL = 100104,	/* fail the backup of the keys file after its header */
 
+  /* PAGE BUFFER (100200 ~ 100299) */
+  FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
+						 * it took the page's oldest unflushed LSA and before it writes */
+
   /* FILE MANAGER */
   FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER = 200000,	/* unused */
   FI_TEST_FILE_MANAGER_DESTROY_HOLD = 200001,	/* hold a destroy after its pages are discarded, before its sectors are freed */
@@ -85,10 +89,6 @@ typedef enum
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
   FI_TEST_BTREE_MANAGER_PAGE_DEALLOC_FAIL = 300001,
-  FI_TEST_BTREE_LOAD_NO_LOGGING_HOLD = 300002,	/* hold a registered no-logging index build before it writes pages */
-  FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD = 300003,	/* leave a page of a no-logging index build dirty, and
-								 * hold the write of it that a checkpoint starts before
-								 * the gate of the build */
   FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL = 300004,	/* fail the first key insert of each online index load task */
   FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD = 300005,	/* (FI_INSERTED only) hold an online index build before it
 							 * promotes its class lock, until another transaction writes
@@ -127,15 +127,21 @@ typedef enum
   /* VACUUM */
   FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT = 800000,	/* vacuum's wait for a busy heap header fails at once as a latch
 							 * timeout; arg is the header VPID */
-  FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK = 800001,	/* (FI_INSERTED only) vacuum_boot fails the boot before the
-							 * master has run. If the log header caches a block, it first
-							 * appends empty records until the block goes to the block
-							 * buffer */
+  FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK = 800001,	/* (FI_INSERTED only) vacuum_boot fails the boot of a server
+							 * or a stand-alone process before vacuum has run. If the log
+							 * header caches a block, it first appends empty records
+							 * until the block goes to the block buffer */
+  FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL = 800002,	/* vacuum fails to log the OOS reclaim intent of a removed row as
+							 * out of memory, once per thread entry */
 
   /* HEAP MANAGER */
   FI_TEST_HEAP_PREV_VERSION_WALK_HOLD = 900000,	/* hold a version walk under a non-transaction snapshot */
-  FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD = 900001,	/* let go of the thread's heap pages, hold, and fix them again when
-							 * the read of a record fetches an old representation */
+  FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD = 900001,	/* a representation the cache misses: the class record's
+							 * ordered fix finds its page busy, lets go of the thread's
+							 * heap pages, holds and fixes them again */
+  FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE = 900002,	/* as 900001, and the buffer replaces the pages let go
+							 * meanwhile: they come back in other frames, their LSAs
+							 * unchanged */
 
   /* OOS */
   FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT = 1000000,	/* the OOS reclaimer's fix of a chain head for its delete fails as

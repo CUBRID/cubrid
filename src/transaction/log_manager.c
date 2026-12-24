@@ -51,6 +51,7 @@
 #include "elo.h"
 #include "recovery.h"
 #include "replication.h"
+#include "replication_key.h"
 #include "xserver_interface.h"
 #include "page_buffer.h"
 #include "disk_manager.h"
@@ -178,8 +179,6 @@ static int rv;
     || ((RCVI) == RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT) \
     || ((RCVI) == RVBT_2PC_UNIQUE_STATS) \
     || ((RCVI) == RVSP_2PC_SAVED_SPACES) \
-    || ((RCVI) == RVBT_NO_LOGGING_INDEX_DURABLE) \
-    || ((RCVI) == RVBT_NO_LOGGING_INDEX_COMMITTED) \
     || ((RCVI) == RVBT_REMOVE_UNIQUE_STATS) \
     || ((RCVI) == RVLOC_CLASSNAME_DUMMY) \
     || ((RCVI) == RVLOG_SYSMETA_VERSION_UPDATE))
@@ -247,7 +246,8 @@ std::atomic<std::int64_t> log_Clock_msec = {0};
 
 static bool log_verify_dbcreation (THREAD_ENTRY * thread_p, VOLID volid, const INT64 * log_dbcreation);
 static int log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
-				const char *prefix_logname, DKNPAGES npages, INT64 * db_creation);
+				const char *prefix_logname, DKNPAGES npages, INT64 * db_creation,
+				bool * is_volinfo_written);
 static int log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 				    const char *prefix_logname, bool ismedia_crash, BO_RESTART_ARG * r_args,
 				    bool init_emergency);
@@ -422,7 +422,10 @@ static void log_abort_task_execute (cubthread::entry &thread_ref, LOG_TDES &tdes
 // *INDENT-OFF*
 static cubthread::daemon *log_Clock_daemon = NULL;
 static cubthread::daemon *log_Checkpoint_daemon = NULL;
+/* the checkpoint daemon's first run checkpoints only when one is due; that run and a checkpoint request clear it */
+static std::atomic_bool log_Checkpoint_skip_first_run = {false};
 static cubthread::daemon *log_Remove_log_archive_daemon = NULL;
+static std::atomic_bool log_Remove_log_archive_has_been_requested = {false};
 static cubthread::daemon *log_Check_ha_delay_info_daemon = NULL;
 
 static cubthread::daemon *log_Flush_daemon = NULL;
@@ -671,21 +674,6 @@ log_get_append_lsa (void)
 }
 
 /*
- * log_get_prior_lsa - copy the LSA the next appended record will receive (the log end as appenders see it)
- *
- * return: nothing
- *
- *   lsa_out(out): receives log_Gl.prior_info.prior_lsa
- */
-void
-log_get_prior_lsa (LOG_LSA * lsa_out)
-{
-  log_Gl.prior_info.prior_lsa_mutex.lock ();
-  *lsa_out = log_Gl.prior_info.prior_lsa.load ();
-  log_Gl.prior_info.prior_lsa_mutex.unlock ();
-}
-
-/*
  * log_get_eof_lsa -
  *
  * return:
@@ -883,7 +871,7 @@ log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpat
       return error_code;
     }
 
-  error_code = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, npages, &db_creation);
+  error_code = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, npages, &db_creation, NULL);
   if (error_code != NO_ERROR)
     {
       return error_code;
@@ -902,12 +890,14 @@ log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpat
  *   prefix_logname(in):
  *   npages(in):
  *   db_creation(in):
+ *   is_volinfo_written(out): NULL to fail when the volume information cannot be written, as the creation of a database
+ *                            does. Otherwise go on, and set whether every entry is written.
  *
  * NOTE:
  */
 static int
 log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath, const char *prefix_logname,
-		     DKNPAGES npages, INT64 * db_creation)
+		     DKNPAGES npages, INT64 * db_creation, bool * is_volinfo_written)
 {
   LOG_PAGE *loghdr_pgptr;	/* Pointer to log header */
   const char *catmsg;
@@ -1022,10 +1012,20 @@ log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const cha
 
   fileio_dismount (thread_p, log_Gl.append.vdes);
 
-  error_code = logpb_create_volume_info (NULL);
-  if (error_code != NO_ERROR)
+  if (is_volinfo_written != NULL)
     {
-      goto error;
+      /* The failure is logged but not kept: see logpb_try_add_volume () */
+      er_stack_push ();
+      *is_volinfo_written = (logpb_create_volume_info (NULL) == NO_ERROR);
+      er_stack_pop ();
+    }
+  else
+    {
+      error_code = logpb_create_volume_info (NULL);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
   /* Create the information file to append log info stuff to the DBA */
@@ -1037,7 +1037,13 @@ log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const cha
       catmsg = "ACTIVE: %s %d pages\n";
     }
   error_code = log_dump_log_info (log_Name_info, false, catmsg, log_Name_active, npages);
-  if (error_code == NO_ERROR || error_code == ER_LOG_MOUNT_FAIL)
+  if (is_volinfo_written != NULL)
+    {
+      logpb_try_add_volume (NULL, LOG_DBLOG_BKUPINFO_VOLID, log_Name_bkupinfo, DISK_UNKNOWN_PURPOSE,
+			    is_volinfo_written);
+      logpb_try_add_volume (NULL, LOG_DBLOG_ACTIVE_VOLID, log_Name_active, DISK_UNKNOWN_PURPOSE, is_volinfo_written);
+    }
+  else if (error_code == NO_ERROR || error_code == ER_LOG_MOUNT_FAIL)
     {
       volid1 = logpb_add_volume (NULL, LOG_DBLOG_BKUPINFO_VOLID, log_Name_bkupinfo, DISK_UNKNOWN_PURPOSE);
       if (volid1 == LOG_DBLOG_BKUPINFO_VOLID)
@@ -4182,6 +4188,11 @@ log_sysop_end_final (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
  * release (in/out)           : NULL, or what to release as soon as the system operation can no longer be rolled
  *				back: right after LOG_SYSOP_START_POSTPONE when it has postpones, otherwise after
  *				LOG_SYSOP_END. It runs exactly once.
+ *
+ * note: a manual logical postpone runs outside any system operation during the transaction postpone phase, and may
+ *	 commit its own system operations (e.g. a b-tree merge, which must commit while the nodes it merged into are
+ *	 still latched). A crash after such a commit and before the run-postpone record of the postpone makes recovery
+ *	 run the postpone again from the start, and it must then give the same result.
  */
 void
 log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_record, int data_size, const char *data,
@@ -4242,7 +4253,9 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
       else
 	{
 	  assert (log_record->type == LOG_SYSOP_END_COMMIT);
-	  assert (tdes->state != TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE
+	  /* during the transaction postpone phase, only a system operation that is not nested in another one may
+	   * commit, e.g. a b-tree merge done by a manual logical postpone (see the function header) */
+	  assert ((tdes->state != TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE || tdes->topops.last == 0)
 		  && (tdes->state != TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE || is_rv_finish_postpone));
 	}
 
@@ -6873,12 +6886,18 @@ log_hexa_dump (FILE * out_fp, int length, void *data)
 static void
 log_repl_data_dump (FILE * out_fp, int length, void *data)
 {
-  char *ptr = (char *) data;
-  char *class_name;
+  const char *class_name, *key_bytes, *metadata;
+  int key_length, metadata_length;
   DB_VALUE value;
 
-  ptr = or_unpack_string_nocopy (ptr, &class_name);
-  ptr = or_unpack_mem_value (ptr, &value);
+  /* the log starts with the packed key length, not the class name: read it as the applier does */
+  if (!repl_key_unpack_log ((const char *) data, length, &class_name, &key_bytes, &key_length, &metadata,
+			    &metadata_length))
+    {
+      fprintf (out_fp, "Invalid replication data log\n");
+      return;
+    }
+  or_unpack_mem_value ((char *) key_bytes, &value);
 
   string_buffer sb;
   db_value_printer printer (sb);
@@ -9398,9 +9417,11 @@ log_execute_run_postpone (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_REC_RE
   rcv.length = redo->length;
   rcv.data = redo_rcv_data;
 
-  if (VPID_ISNULL (&rcv_vpid))
+  if (RCV_IS_LOGICAL_LOG (&rcv_vpid, rcvindex) || RCV_IS_LOGICAL_RUN_POSTPONE_MANUAL (rcvindex))
     {
-      /* logical */
+      /* logical as for rollback (RCV_IS_LOGICAL_LOG), or a manual run postpone. Either finds its own pages: the page
+       * it logged (e.g. the b-tree leaf of RVBT_DELETE_OBJECT_POSTPONE, logged for the TDE decision) may have been
+       * deallocated and reused since, which does not mean the postpone has nothing left to do. */
       rcv.pgptr = NULL;
     }
   else
@@ -9707,6 +9728,7 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
   VOLID volid;
   int vdes;
   LOG_LSA init_nontemp_lsa;
+  bool is_volinfo_written = true;
   int ret = NO_ERROR;
 
   ret = disk_get_db_creation (thread_p, LOG_DBFIRST_VOLID, &db_creation);
@@ -9715,7 +9737,11 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
       return ret;
     }
 
-  ret = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, log_npages, &db_creation);
+  /* Once the new log is on disk, this function must go on to the reset of the LSAs of the data pages: they are of the old
+   * log, and recovery would skip the redo of a page whose LSA is ahead of the new log. It cannot run again either, since
+   * the new log is sane. So a failure to write the volume information does not stop it. */
+  ret =
+    log_create_internal (thread_p, db_fullname, logpath, prefix_logname, log_npages, &db_creation, &is_volinfo_written);
   if (ret != NO_ERROR)
     {
       return ret;
@@ -9781,13 +9807,19 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
        * add volume info to vinf
        */
       xdisk_get_fullname (thread_p, volid, vol_fullname);
-      logpb_add_volume (NULL, volid, vol_fullname, vol_purpose);
+      logpb_try_add_volume (NULL, volid, vol_fullname, vol_purpose, &is_volinfo_written);
 
       if (out_fp != NULL)
 	{
 	  fprintf (out_fp, "%s... done\n", vol_fullname);
 	  fflush (out_fp);
 	}
+    }
+
+  if (!is_volinfo_written)
+    {
+      /* Remove the partial volume information, so that restart recreates it from the volume links */
+      fileio_unformat (thread_p, log_Name_volinfo);
     }
 
   (void) pgbuf_flush_all (thread_p, NULL_VOLID);
@@ -11251,6 +11283,10 @@ log_wakeup_remove_log_archive_daemon ()
 {
   if (log_Remove_log_archive_daemon)
     {
+      /* the daemon drops a wakeup that comes while it runs: the flag keeps the request. the daemon runs again when the
+       * flag is set during its run, or at its next timed wake when the flag is set after its last check. with the
+       * interval 0 the flag also tells this wakeup from the timed one that only reads the parameter again */
+      log_Remove_log_archive_has_been_requested = true;
       log_Remove_log_archive_daemon->wakeup ();
     }
 }
@@ -11265,6 +11301,8 @@ log_wakeup_checkpoint_daemon ()
 {
   if (log_Checkpoint_daemon)
     {
+      // the first run serves a request made before it: the wakeup is lost while the daemon is not waiting
+      log_Checkpoint_skip_first_run = false;
       log_Checkpoint_daemon->wakeup ();
     }
 }
@@ -11335,6 +11373,17 @@ log_checkpoint_execute (cubthread::entry & thread_ref)
   if (!BO_IS_SERVER_RESTARTED ())
     {
       // wait for boot to finish
+      log_Checkpoint_skip_first_run = false;
+      return;
+    }
+
+  // the daemon runs the task once before its first wait, and that run may come after the boot. The boot needs no
+  // checkpoint (after a clean shutdown nothing is left to redo; restart recovery ends with one, or the boot retries
+  // it), so the first run checkpoints only when one was requested or is due by log size (as after a failed retry);
+  // otherwise checkpoint_interval or checkpoint_every_size decides. A request after this test and before the wait is
+  // lost, as after any run.
+  if (log_Checkpoint_skip_first_run.exchange (false) && !LOG_ISCHECKPOINT_TIME ())
+    {
       return;
     }
 
@@ -11351,59 +11400,19 @@ log_checkpoint_execute (cubthread::entry & thread_ref)
 class log_remove_log_archive_daemon_task : public cubthread::entry_task
 {
   private:
-    using clock = std::chrono::system_clock;
+    // with the interval 0 the daemon wakes this often only to read the parameter again, so that a value changed
+    // while no archive is made takes effect
+    static constexpr int PARAM_RECHECK_SEC = 60;
 
-    bool m_is_timed_wait;
-    cubthread::delta_time m_period;
-    std::chrono::milliseconds m_param_period;
-    clock::time_point m_log_deleted_time;
-
-    void compute_period ()
+  public:
+    void get_remove_log_archives_interval (bool & is_timed_wait, cubthread::delta_time & period)
     {
-      // fetch remove log archives interval
       int remove_log_archives_interval_sec = prm_get_integer_value (PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL);
       assert (remove_log_archives_interval_sec >= 0);
 
-      // cache interval for later use
-      m_param_period = std::chrono::milliseconds (remove_log_archives_interval_sec * 1000);
-
-      if (m_param_period > std::chrono::milliseconds (0))
-	{
-	  m_is_timed_wait = true;
-	  clock::time_point now = clock::now ();
-
-	  // now - m_log_deleted_time: represents time elapsed since last log archive deletion
-	  if ((now - m_log_deleted_time) > m_param_period)
-	    {
-	      m_period = m_param_period;
-	    }
-	  else
-	    {
-	      m_period = m_param_period - (now - m_log_deleted_time);
-	    }
-	}
-      else
-	{
-	  // infinite wait
-	  m_is_timed_wait = false;
-	}
-    }
-
-  public:
-    log_remove_log_archive_daemon_task ()
-      : m_is_timed_wait (true)
-      , m_period (0)
-      , m_param_period (0)
-      , m_log_deleted_time ()
-    {
-      // initialize period
-      compute_period ();
-    }
-
-    void get_remove_log_archives_interval (bool & is_timed_wait, cubthread::delta_time & period)
-    {
-      period = m_period;
-      is_timed_wait = m_is_timed_wait;
+      is_timed_wait = true;
+      period = std::chrono::seconds (remove_log_archives_interval_sec > 0 ? remove_log_archives_interval_sec :
+				      PARAM_RECHECK_SEC);
     }
 
     void execute (cubthread::entry & thread_ref) override
@@ -11414,27 +11423,21 @@ class log_remove_log_archive_daemon_task : public cubthread::entry_task
 	  return;
 	}
 
-      // compute wait period based on configured interval
-      compute_period ();
-
-      if (m_is_timed_wait)
+      if (prm_get_integer_value (PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL) == 0 && !log_Remove_log_archive_has_been_requested)
 	{
-	  if (m_period != m_param_period)
-	    {
-	      // do not delete logs. wait more time
-	      return;
-	    }
-	  if (logpb_remove_archive_logs_exceed_limit (&thread_ref, 1) > 0)
-	    {
-	      // a log was deleted
-	      m_log_deleted_time = clock::now ();
-	    }
+	  // with the interval 0 archives are removed only when the daemon is woken: a new archive is made, or a
+	  // checkpoint releases archives
+	  return;
 	}
-      else
+
+      // remove all unnecessary logs. a wakeup that came while this ran was dropped, and what it was for (a new
+      // archive, or archives that a checkpoint released) may come after the run read the log header: run again
+      do
 	{
-	  // remove all unnecessary logs
+	  log_Remove_log_archive_has_been_requested = false;
 	  logpb_remove_archive_logs_exceed_limit (&thread_ref, 0);
 	}
+      while (log_Remove_log_archive_has_been_requested);
     }
 };
 #endif /* SERVER_MODE */
@@ -11599,6 +11602,8 @@ void
 log_checkpoint_daemon_init ()
 {
   assert (log_Checkpoint_daemon == NULL);
+
+  log_Checkpoint_skip_first_run = true;
 
   cubthread::looper looper = cubthread::looper (log_get_checkpoint_interval);
   cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (log_checkpoint_execute);
@@ -12183,14 +12188,15 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 		 * INSERT record for reserve OID (REC_ASSIGN_ADDRESS) then UPDATE to some record.
 		 * And this is a sequence for INSERT a record with OID reservation.
 		 * undo record with REC_ASSIGN_ADDRESS type has no undo image to extract, so this will be treated as INSERT
-		 * CUBRID engine used to do INSERT a record like this way,
-		 * for instance CREATE a class or INSERT a record by trigger execution */
-
-		assert (rec_type == LOG_SUPPLEMENT_TRIGGER_UPDATE);
+		 * A client inserts a new object this way when it assigns the object a permanent OID
+		 * before flushing it (at commit, for instance), whether or not a trigger is involved.
+		 * A trigger action whose insert runs on the client does the same.
+		 * Only rec_type tells whether a trigger made the change. */
 
 		error =
-		  cdc_make_dml_loginfo (thread_p, trid, tran_user, CDC_TRIGGER_INSERT, classoid, NULL, &redo_recdes,
-					log_info_entry, false, &cur_log_rec_lsa);
+		  cdc_make_dml_loginfo (thread_p, trid, tran_user,
+					rec_type == LOG_SUPPLEMENT_UPDATE ? CDC_INSERT : CDC_TRIGGER_INSERT, classoid,
+					NULL, &redo_recdes, log_info_entry, false, &cur_log_rec_lsa);
 	      }
 	    else
 	      {
