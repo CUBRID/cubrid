@@ -144,6 +144,9 @@ typedef enum
   FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE = 900002,	/* as 900001, and the buffer replaces the pages let go
 							 * meanwhile: they come back in other frames, their LSAs
 							 * unchanged */
+  FI_TEST_HEAP_BESTSPACE_CREATE_BAD_ALLOC = 900044,	/* throw std::bad_alloc where the bestspace of a heap is constructed,
+							 * the heap header latched */
+  FI_TEST_HEAP_BESTSPACE_CACHE_ALLOC_FAIL = 900045,	/* fail the allocation of a thread's cache entry for a bestspace */
 
   /* OOS */
   FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT = 1000000,	/* the OOS reclaimer's fix of a chain head for its delete fails as

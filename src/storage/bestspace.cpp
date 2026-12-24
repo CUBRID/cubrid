@@ -25,6 +25,8 @@
 #include "slotted_page.h"
 #include "error_manager.h"
 #include "system_parameter.h"
+#include "fault_injection.h"
+#include "alloc_error.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -1992,7 +1994,7 @@ namespace cubstorage
     while (head)
       {
 	next = head->next;
-	delete head;
+	free_and_init (head);
 	head = next;
       }
   }
@@ -2033,8 +2035,22 @@ namespace cubstorage
     static_assert (alignof (bestspace) <= alignof (std::max_align_t), "malloc must align a bestspace");
     registry_entry *node = (registry_entry *) malloc (sizeof (registry_entry));
     void *area = malloc (sizeof (bestspace));
+    bestspace *entry = nullptr;
 
-    if (node == nullptr || area == nullptr)
+    if (node != nullptr && area != nullptr)
+      {
+	// the constructor allocates the shards. the caller holds the heap header latch, so nothing may be thrown to it
+	(void) cubmem::catch_alloc_error ([&]
+	{
+	  if (FI_TEST (NULL, FI_TEST_HEAP_BESTSPACE_CREATE_BAD_ALLOC, 0) != NO_ERROR)
+	    {
+	      throw std::bad_alloc ();
+	    }
+	  entry = placement_new (static_cast<bestspace *> (area), shard_count, num_pages, recs_num, recs_sumlen,
+				 unfill_space, map, map_inline, map_pages, map_num_pages);
+	}, sizeof (bestspace));
+      }
+    if (entry == nullptr)
       {
 	// the bestspace would have owned the map and the pages
 	bestspace_map::destroy (map);
@@ -2057,8 +2073,7 @@ namespace cubstorage
     node->pins = 0;
     node->dropped = false;
     node->retired = false;
-    node->entry = placement_new (static_cast<bestspace *> (area), shard_count, num_pages, recs_num, recs_sumlen,
-				 unfill_space, map, map_inline, map_pages, map_num_pages);
+    node->entry = entry;
 
     std::lock_guard<std::mutex> lock (m_mutex);
     if (m_cache_count == 0)
@@ -2429,7 +2444,7 @@ namespace cubstorage
   bestspace *
   bestspace_registry::find_from_global (HFID *hfid)
   {
-    registry_entry *cache;
+    registry_entry *cache = nullptr;
     bestspace *entry;
     std::size_t cache_count;
 
@@ -2451,7 +2466,16 @@ namespace cubstorage
     // the size reaches the count the list cannot be empty, hence get_tail_from_list () cannot return null here.
     if (TLS_cache.size < cache_count)
       {
-	cache = new registry_entry;
+	if (FI_TEST (NULL, FI_TEST_HEAP_BESTSPACE_CACHE_ALLOC_FAIL, 0) == NO_ERROR)
+	  {
+	    cache = (registry_entry *) malloc (sizeof (registry_entry));
+	  }
+	if (cache == nullptr)
+	  {
+	    // the cache only saves the next lookup in the global list. callers hold page latches or a system operation:
+	    // give them the bestspace they asked for, and set no error
+	    return entry;
+	  }
 	TLS_cache.size++;
       }
     else
@@ -2473,7 +2497,7 @@ namespace cubstorage
     head = entry;
   }
 
-  // an entry of the global list, made by create (). The entries of TLS_cache are separate nodes (new/delete)
+  // an entry of the global list, made by create (). The entries of TLS_cache are separate nodes (find_from_global ())
   void
   bestspace_registry::destroy_entry (registry_entry *entry)
   {
