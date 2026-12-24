@@ -159,7 +159,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String comment = null;
         if (specContext.CHAR_STRING() != null) {
-            comment = Misc.peelCharString(specContext.CHAR_STRING().getText());
+            comment = unquoteStr(specContext.CHAR_STRING().getText());
         }
 
         Body initializer = null;
@@ -570,7 +570,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String comment = null;
         if (ctx.COMMENT() != null) {
-            comment = Misc.peelCharString(ctx.CHAR_STRING().getText());
+            comment = unquoteStr(ctx.CHAR_STRING().getText());
         }
 
         DeclParamIn ret = new DeclParamIn(ctx, name, comment, typeSpec, hasDefault, defaultVal);
@@ -594,7 +594,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String comment = null;
         if (ctx.COMMENT() != null) {
-            comment = Misc.peelCharString(ctx.CHAR_STRING().getText());
+            comment = unquoteStr(ctx.CHAR_STRING().getText());
         }
 
         DeclParamOut ret = new DeclParamOut(ctx, name, comment, typeSpec, alsoIn);
@@ -1720,7 +1720,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String comment = null;
         if (ctx.COMMENT() != null) {
-            comment = Misc.peelCharString(ctx.CHAR_STRING().getText());
+            comment = unquoteStr(ctx.CHAR_STRING().getText());
         }
 
         DeclException ret = new DeclException(ctx, name, comment);
@@ -3617,7 +3617,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String comment = null;
         if (ctx.COMMENT() != null) {
-            comment = Misc.peelCharString(ctx.CHAR_STRING().getText());
+            comment = unquoteStr(ctx.CHAR_STRING().getText());
         }
 
         DeclConst ret = new DeclConst(ctx, name, comment, ty, ctx.NOT() != null, null);
@@ -3668,7 +3668,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String comment = null;
         if (ctx.COMMENT() != null) {
-            comment = Misc.peelCharString(ctx.CHAR_STRING().getText());
+            comment = unquoteStr(ctx.CHAR_STRING().getText());
         }
 
         DeclVar ret = new DeclVar(ctx, name, comment, ty, ctx.NOT() != null, null);
@@ -3742,7 +3742,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String comment = null;
         if (ctx.COMMENT() != null) {
-            comment = Misc.peelCharString(ctx.CHAR_STRING().getText());
+            comment = unquoteStr(ctx.CHAR_STRING().getText());
         }
 
         DeclCursor ret = new DeclCursor(ctx, name, comment, paramList, recordTypeSpec, staticSql);
@@ -3917,7 +3917,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
             String comment = null;
             if (ctx.COMMENT() != null) {
-                comment = Misc.peelCharString(ctx.CHAR_STRING().getText());
+                comment = unquoteStr(ctx.CHAR_STRING().getText());
             }
 
             if (ctx.routine_header().PROCEDURE() == null) {
