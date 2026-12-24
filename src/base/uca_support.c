@@ -2467,10 +2467,7 @@ update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff)
 
   for (UCA_CE_PREFIX_INDEX &index : entry->second)
     {
-      int &key_count = index.key_count[make_ce_prefix (ce_list, index.num, index.lvl)];
-
-      key_count += diff;
-      assert (key_count >= 0);
+      index.key_count[make_ce_prefix (ce_list, index.num, index.lvl)] += diff;
     }
 }
 
