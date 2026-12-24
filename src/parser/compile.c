@@ -663,6 +663,11 @@ pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
     {
       classes = node->info.query.q.select.fk_reduced_classes;
     }
+  else if (node->node_type == PT_DELETE && node->info.delete_.del_stmt_list != NULL)
+    {
+      /* the tree walk does not reach the DELETEs split off this one, whose classes pt_has_modified_class () checks */
+      (void) parser_walk_tree (parser, node->info.delete_.del_stmt_list, pt_set_class_chn, NULL, NULL, NULL);
+    }
 
   if (classes != NULL)
     {
@@ -750,6 +755,12 @@ pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   parser_walk_tree (parser, statement, pt_has_modified_kept_class_helper, &status, NULL, NULL);
 
+  if (status == DB_CLASS_NOT_MODIFIED && statement->node_type == PT_DELETE
+      && statement->info.delete_.del_stmt_list != NULL)
+    {
+      status = pt_has_modified_split_delete_class (statement->info.delete_.del_stmt_list);
+    }
+
   return status;
 }
 
@@ -759,8 +770,9 @@ pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
  *
  *   del_stmt_list(in/out): the split-off DELETEs (del_stmt_list of the DELETE they were split from)
  *
- * Note: The split moves these classes out of the main spec. pt_has_modified_class () calls this for a DELETE that
- *       has a del_stmt_list, so its callers do not need to call this separately.
+ * Note: The split moves these classes out of the main spec. pt_has_modified_class () and
+ *       pt_has_modified_kept_class () call this for a DELETE that has a del_stmt_list, so their callers do not need
+ *       to call this separately.
  */
 DB_CLASS_MODIFICATION_STATUS
 pt_has_modified_split_delete_class (PT_NODE * del_stmt_list)
