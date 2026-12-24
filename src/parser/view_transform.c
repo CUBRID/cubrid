@@ -2694,14 +2694,15 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
       statement_spec = mainquery->info.update.spec;
       pred = mainquery->info.update.search_cond;
       select_list = NULL;
-      main_with = mainquery->info.update.with;
+      /* a stored view's body cannot refer to the CTEs of the statement: merging it is not refused for them */
+      main_with = is_vclass ? NULL : mainquery->info.update.with;
       break;
 
     case PT_DELETE:
       statement_spec = mainquery->info.delete_.spec;
       pred = mainquery->info.delete_.search_cond;
       select_list = NULL;
-      main_with = mainquery->info.delete_.with;
+      main_with = is_vclass ? NULL : mainquery->info.delete_.with;
       break;
 
     case PT_INSERT:
