@@ -204,7 +204,6 @@ la_stat_store (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execute)
 {
   int save_wait_msecs;
   int error;
-  int w;
 
   if (!la_Apply_stat.enabled)
     {
@@ -230,13 +229,26 @@ la_stat_store (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execute)
 
   error = db_abort_to_savepoint_internal (LA_STAT_SAVEPOINT_NAME);
 
-  /* the worker rows written before the failure were rolled back too; write them all next time */
+  la_stat_store_rolled_back (applier);
+
+  return error;
+}
+
+/*
+ * la_stat_store_rolled_back() - the worker rows la_stat_store wrote were rolled back; write them all next time
+ *   applier(in): what la_stat_store was called with
+ *
+ * Note: called in the same transaction section as la_stat_store, by itself and when the commit after it failed.
+ */
+void
+la_stat_store_rolled_back (const LA_STAT_APPLIER *applier)
+{
+  int w;
+
   for (w = 0; w < applier->worker_count; w++)
     {
       la_Apply_stat.workers[w].stored = false;
     }
-
-  return error;
 }
 
 /*
