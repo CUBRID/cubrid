@@ -1366,6 +1366,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
       cas_apply_stmt_fail (func_code, net_buf, req_info);
     }
   er_stmt_fail_end (&stmt_fail_saved);
+  ws_free_deferred_objects ();
   set_hang_check_time ();
   if (err_info.err_number == CAS_ER_STMT_POOLING)
     {

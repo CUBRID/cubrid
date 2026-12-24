@@ -3892,7 +3892,8 @@ rtmem_heap_create (void)
  * rtmem_heap_create_long_lived () - a heap that no end of a request clears: the workspace of a client
  *
  * Note: It reuses freed chunks first (rtmem_fl_alloc_reuse ()), keeps one empty extent and gives the others back to the
- *       segments (rtmem_heap_empty_extent ()), and gives to the OS what is free over retain_bytes (rtmem_free_large ()).
+ *       segments (rtmem_heap_empty_extent ()), and gives to the OS what is free over retain_bytes when a large block is
+ *       freed (rtmem_free_large ()) and at the end of a statement (rtmem_heap_trim_long_lived ()).
  */
 UINTPTR
 rtmem_heap_create_long_lived (void)
@@ -3903,6 +3904,22 @@ rtmem_heap_create_long_lived (void)
       ((rtmem_heap_t *) heap_id)->retain_bytes = RTMEM_RETAIN_CAP;
     }
   return heap_id;
+}
+
+/*
+ * rtmem_heap_trim_long_lived () - at the end of a statement, give to the OS what the heap has free over retain_bytes
+ */
+void
+rtmem_heap_trim_long_lived (UINTPTR heap_id)
+{
+  rtmem_heap_t *heap = (rtmem_heap_t *) heap_id;
+  assert (heap_id > RTMEM_SYS_MALLOC_ID && rtmem_heap_is_long_lived (heap) && heap->owner_tid == rtmem_self_tid ());
+
+  if (heap->freeable_bytes > heap->retain_bytes)
+    {
+      rtmem_trim_segments (&heap->segments_head, &heap->freeable_bytes, heap->retain_bytes, false,
+			   rtmem_heap_stripe (heap));
+    }
 }
 #endif /* !SERVER_MODE */
 
@@ -6034,7 +6051,8 @@ rtmem_heap_free_chunk (rtmem_heap_t * heap, void *ptr)
  * rtmem_heap_empty_extent () - keep an extent that just became empty for the next request, or return it under pressure
  *
  * Note: A long-lived heap keeps one, so that a buffer that comes and goes does not take its extent each time. A second one
- *       goes back to its segment, which keeps up to retain_bytes resident.
+ *       goes back to its segment, which stays resident until the end of the statement: a loader that frees the objects
+ *       of each flush takes as much again for the next ones.
  */
 static inline void
 rtmem_heap_empty_extent (rtmem_heap_t * heap, rtmem_extent_meta_t * meta)
@@ -6047,7 +6065,7 @@ rtmem_heap_empty_extent (rtmem_heap_t * heap, rtmem_extent_meta_t * meta)
 	  if (kept != NULL && kept != meta && rtmem_extent_is_empty (kept))
 	    {
 	      rtmem_return_extent (meta, &heap->extents_head, &heap->segments_head, &heap->freeable_bytes,
-				   &heap->untunable_bytes, heap->account, heap->retain_bytes, false, heap);
+				   &heap->untunable_bytes, heap->account, SIZE_MAX, false, heap);
 	      rtmem_heap_sync_first_ext (heap);
 	      return;
 	    }

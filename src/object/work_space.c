@@ -2988,7 +2988,7 @@ ws_free_class_memory (MOP mop)
 }
 
 /*
- * ws_free_deferred_objects - Free the objects kept by the deferred free.
+ * ws_free_deferred_objects - Free the objects kept by the deferred free, and give back the free memory of the workspace.
  *    return: void
  *
  * Note: Must be called where no call chain holds a pointer into the workspace objects: before a statement or a request
@@ -3008,6 +3008,8 @@ ws_free_deferred_objects (void)
       classobj_free_class ((SM_CLASS *) node->obj);
       free_and_init (node);
     }
+
+  db_trim_workspace_heap ();
 }
 
 /*

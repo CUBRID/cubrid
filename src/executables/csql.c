@@ -2685,6 +2685,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
     }
 
   db_close_session (session);
+  ws_free_deferred_objects ();
 
   if (csql_Query_trace == true)
     {
@@ -2731,6 +2732,7 @@ error:
     {
       db_close_session (session);
     }
+  ws_free_deferred_objects ();
 
   free_attr_spec (&attr_spec);
   if (csql_is_auto_commit_requested (csql_arg))

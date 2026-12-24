@@ -36,6 +36,7 @@
   while (0)
 
 extern HL_HEAPID db_create_workspace_heap (void);
+extern void db_trim_workspace_heap (void);
 extern void db_destroy_workspace_heap (void);
 
 extern void db_ws_free (void *obj);

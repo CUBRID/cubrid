@@ -81,6 +81,19 @@ db_create_workspace_heap (void)
 }
 
 /*
+ * db_trim_workspace_heap () - give back what the statement that ended left free in the workspace heap
+ *   return:
+ */
+void
+db_trim_workspace_heap (void)
+{
+  if (ws_Heap_id != 0 && pthread_equal (pthread_self (), ws_Heap_Owner_id))
+    {
+      rtmem_heap_trim_long_lived (ws_Heap_id);
+    }
+}
+
+/*
  * db_destroy_workspace_heap () - destroy the workspace heap, with what is still allocated from it
  *   return:
  */
