@@ -3485,8 +3485,7 @@ do_drop_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (serial_object == NULL)
     {
       error = er_errid ();
-      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
-	  || error == ER_INTERRUPTED)
+      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_REQUEST_GIVEN_UP_ERROR (error))
 	{
 	  /* the lookup failed; it does not tell the serial is missing */
 	  goto end;
@@ -18707,8 +18706,7 @@ do_reserve_classinfo (PARSER_CONTEXT * parser, PT_NODE * statement, RESERVED_CLA
 	  if (class_obj == NULL)
 	    {
 	      error = er_errid ();
-	      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
-		  || error == ER_INTERRUPTED)
+	      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_REQUEST_GIVEN_UP_ERROR (error))
 		{
 		  /* the lookup failed; it does not tell the class is missing */
 		  goto error_exit;
