@@ -16984,9 +16984,13 @@ xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int
 	    {
 	      bool save_no_supplemental_log = thread_p->no_supplemental_log;
 
-	      /* No supplemental log for the rewritten row: CDC gets the ALTER as its DDL item, as for the rows
-	       * that ADD COLUMN fills or partition redistribution moves */
-	      thread_p->no_supplemental_log = true;
+	      /* With supplemental_log=1, no supplemental log for the rewritten row: CDC gets the ALTER as its DDL
+	       * item, as for the rows that ADD COLUMN fills. With 2, the ALTER has no DDL item, and the row is all
+	       * that CDC gets */
+	      if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) == 1)
+		{
+		  thread_p->no_supplemental_log = true;
+		}
 	      error = heap_object_upgrade_domain (thread_p, &upd_scancache, &attr_info, &obj->oid, att_id);
 	      thread_p->no_supplemental_log = save_no_supplemental_log;
 	    }
