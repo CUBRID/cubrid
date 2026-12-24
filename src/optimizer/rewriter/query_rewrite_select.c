@@ -7928,7 +7928,7 @@ qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK clo
 {
   PT_NODE *term, *a, *b, *ha, *hb;
   CLASS_STATS *stats;
-  double coverage = 1.0, ndv_k, ndv_c, sel = 0.0;
+  double coverage = 1.0, ndv_k, ndv_c, num_objects, sel = 0.0;
   bool has_sel = false;
   int i, j, ia, ib;
 
@@ -7970,6 +7970,8 @@ qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK clo
 	      /* a table without statistics may be a small one: unknown is taken as no gain, as for C */
 	      return 0.0;
 	    }
+	  /* reading the histograms may replace the statistics of the class and free these */
+	  num_objects = (double) stats->heap_num_objects;
 
 	  /* the histograms tell how far the two value sets overlap, the numbers of distinct values only how many
 	   * values the sides have */
@@ -7992,7 +7994,7 @@ qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK clo
 
 	  if (has_sel)
 	    {
-	      coverage = MIN (coverage, sel * (double) stats->heap_num_objects);
+	      coverage = MIN (coverage, sel * num_objects);
 	    }
 	  else if (ndv_k < ndv_c)
 	    {
