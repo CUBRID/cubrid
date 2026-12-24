@@ -2335,6 +2335,11 @@ apply_tailoring_rule_w_dir (TAILOR_DIR dir, UCA_COLL_KEY * anchor_key, UCA_COLL_
 	    {
 	      new_ce.num++;
 	      overflow = true;
+	      if (new_ce.num > MAX_UCA_EXP_CE)
+		{
+		  /* the check at the loop start reports the overflow */
+		  continue;
+		}
 	    }
 
 	  w_val = GET_UCA_WEIGHT (&new_ce, new_ce.num - 1, lvl - 1);
@@ -2393,6 +2398,11 @@ apply_tailoring_rule_w_dir (TAILOR_DIR dir, UCA_COLL_KEY * anchor_key, UCA_COLL_
 
 	      /* Add a new collation element. */
 	      new_ce.num++;
+	      if (new_ce.num > MAX_UCA_EXP_CE)
+		{
+		  /* the check at the loop start reports the overflow */
+		  continue;
+		}
 	      /* Maximize the weight on the new collation element. */
 	      SET_UCA_WEIGHT (&new_ce, new_ce.num - 1, lvl - 1, MAX_UCA_WEIGHT);
 	    }
@@ -2433,7 +2443,7 @@ make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl)
   std::string prefix;
   int ce_index, level_index;
 
-  assert (num >= 0);
+  assert (num >= 0 && num <= MAX_UCA_EXP_CE);
   assert (lvl > 0 && lvl <= MAX_WEIGHT_LEVELS);
 
   for (ce_index = 0; ce_index < num; ce_index++)
@@ -2467,7 +2477,10 @@ update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff)
 
   for (UCA_CE_PREFIX_INDEX &index : entry->second)
     {
-      index.key_count[make_ce_prefix (ce_list, index.num, index.lvl)] += diff;
+      int &key_count = index.key_count[make_ce_prefix (ce_list, index.num, index.lvl)];
+
+      key_count += diff;
+      assert (key_count >= 0);
     }
 }
 
