@@ -1094,6 +1094,28 @@ css_send_error_to_client (CSS_CONN_ENTRY * conn, unsigned int eid, char *buffer,
 }
 
 /*
+ * css_break_connection () - end the connection of a request that must not be answered. Needs no memory
+ *   return: none
+ *   conn(in/out): connection entry
+ *
+ * Note: The connection worker sees the end of the socket and closes the connection as if the client had gone.
+ */
+void
+css_break_connection (CSS_CONN_ENTRY * conn)
+{
+  int r;
+
+  r = rmutex_lock (NULL, &conn->cmutex);
+  assert (r == NO_ERROR);
+  if (!IS_INVALID_SOCKET (conn->fd))
+    {
+      (void) shutdown (conn->fd, SHUT_RDWR);
+    }
+  r = rmutex_unlock (NULL, &conn->cmutex);
+  assert (r == NO_ERROR);
+}
+
+/*
  * css_send_abort_to_client() - send an abort message to the client
  *   return:
  *   eid(in): enquiry id

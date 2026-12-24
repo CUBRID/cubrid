@@ -64,6 +64,16 @@ namespace cubthread
     const HL_HEAPID heap_id = thread_ref.private_heap_id;
     const bool check_interrupt = thread_ref.check_interrupt;
     const int xasl_recursion_depth = thread_ref.xasl_recursion_depth;
+    const int wait_msecs_override = thread_ref.wait_msecs_override;
+    const bool no_logging = thread_ref.no_logging;
+    const bool no_supplemental_log = thread_ref.no_supplemental_log;
+    const bool trigger_involved = thread_ref.trigger_involved;
+    const bool serial_restart = thread_ref.serial_restart;
+    const bool on_trace = thread_ref.on_trace;
+    const bool trace_plan_detail = thread_ref.trace_plan_detail;
+    const bool sort_stats_active = thread_ref.sort_stats_active;
+    auto *const serial_repl_apply = thread_ref.serial_repl_apply;
+    auto *const xasl_unpack_info_ptr = thread_ref.xasl_unpack_info_ptr;
     const std::size_t error_stack_size = cuberr::context::get_thread_local_context ().get_error_stack_size ();
     bool has_returned = false;
     int error = NO_ERROR;
@@ -106,6 +116,16 @@ namespace cubthread
 	(void) db_change_private_heap (&thread_ref, heap_id);
 	thread_ref.check_interrupt = check_interrupt;
 	thread_ref.xasl_recursion_depth = xasl_recursion_depth;
+	thread_ref.wait_msecs_override = wait_msecs_override;
+	thread_ref.no_logging = no_logging;
+	thread_ref.no_supplemental_log = no_supplemental_log;
+	thread_ref.trigger_involved = trigger_involved;
+	thread_ref.serial_restart = serial_restart;
+	thread_ref.on_trace = on_trace;
+	thread_ref.trace_plan_detail = trace_plan_detail;
+	thread_ref.sort_stats_active = sort_stats_active;
+	thread_ref.serial_repl_apply = serial_repl_apply;
+	thread_ref.xasl_unpack_info_ptr = xasl_unpack_info_ptr;
 	while (cuberr::context::get_thread_local_context ().get_error_stack_size () > error_stack_size)
 	  {
 	    er_stack_pop_and_keep_error ();

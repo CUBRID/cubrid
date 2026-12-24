@@ -334,7 +334,8 @@ class index_builder_loader_task: public cubthread::entry_task
     batch_key_status add_key (const DB_VALUE *key, const OID &oid);
     bool has_keys () const;
 
-    void execute (cubthread::entry &thread_ref);
+    // noexcept: the builder waits until every task is counted, so an exception that would pass the count ends the server
+    void execute (cubthread::entry &thread_ref) noexcept;
 
   private:
     void clear_keys ();
@@ -8056,7 +8057,7 @@ index_builder_loader_task::clear_keys ()
 }
 
 void
-index_builder_loader_task::execute (cubthread::entry &thread_ref)
+index_builder_loader_task::execute (cubthread::entry &thread_ref) noexcept
 {
   int ret = NO_ERROR;
   size_t key_count = 0;

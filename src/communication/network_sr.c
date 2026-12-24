@@ -972,13 +972,31 @@ net_server_end_request_after_exception (THREAD_ENTRY * thread_p, unsigned int ri
 {
   LOG_TDES *tdes;
   bool runs_alongside = net_server_request_runs_alongside (request);
+  bool has_written_log;
   int error_code;
 
-  /* a request that runs alongside is not the one that changes the transaction */
-  if (log_end_work_after_exception (thread_p, runs_alongside ? NULL : work_start))
+  if (request == NET_SERVER_LOGWR_GET_LOG_PAGES)
     {
-      /* neither the statement nor the client can undo a part of a request: return_error_to_client () aborts it all */
-      tdes = LOG_FIND_CURRENT_TDES (thread_p);
+      /* the log flush would wait forever for the log writer entry of this request */
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "net_server_end_request_after_exception: an exception in a log writer");
+    }
+
+  /* a request that runs alongside is not the one that changes the transaction */
+  has_written_log = log_end_work_after_exception (thread_p, runs_alongside ? NULL : work_start);
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (!runs_alongside && tdes != NULL && tdes == work_start->tdes && tdes->trid != work_start->trid)
+    {
+      /* the request ended its transaction before the exception. an error would tell the client that its commit failed */
+      css_break_connection (thread_p->conn_entry);
+      return;
+    }
+
+  if (has_written_log)
+    {
+      /* neither the statement nor the client can undo a part of a request: return_error_to_client () aborts it all, and
+       * the client ends the connection at the abort message */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, thread_p->tran_index,
 	      tdes->client.get_db_user (), tdes->client.get_host_name (), tdes->client.process_id);
     }

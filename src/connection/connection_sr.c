@@ -2756,7 +2756,7 @@ css_is_valid_request_id (CSS_CONN_ENTRY * conn, unsigned short request_id)
 }
 
 /*
- * css_remove_unexpected_packets() - remove unexpected packet
+ * css_remove_unexpected_packets() - remove the packets of a request that nobody reads any more
  *   return: void
  *   conn(in): connection entry
  *   request_id(in): request id
@@ -2764,8 +2764,14 @@ css_is_valid_request_id (CSS_CONN_ENTRY * conn, unsigned short request_id)
 void
 css_remove_unexpected_packets (CSS_CONN_ENTRY * conn, unsigned short request_id)
 {
+  CSS_QUEUE_ENTRY *data;
+
   css_free_queue_entry (conn, css_find_and_remove_queue_entry (&conn->request_queue, request_id));
-  css_free_queue_entry (conn, css_find_and_remove_queue_entry (&conn->data_queue, request_id));
+  /* a request may come with several data packets. a later request with the same id must not get them */
+  while ((data = css_find_and_remove_queue_entry (&conn->data_queue, request_id)) != NULL)
+    {
+      css_free_queue_entry (conn, data);
+    }
   css_free_queue_entry (conn, css_find_and_remove_queue_entry (&conn->error_queue, request_id));
 }
 

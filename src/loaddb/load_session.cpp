@@ -333,7 +333,11 @@ namespace cubload
 		msg_type = LOADDB_MSG_COMMITTED_INSTANCES;
 	      }
 
-	    m_session.append_log_msg (msg_type, class_name.c_str (), rows_number);
+	    // the batch is committed: without memory only its message is lost
+	    (void) cubmem::catch_alloc_error ([&] ()
+	    {
+	      m_session.append_log_msg (msg_type, class_name.c_str (), rows_number);
+	    });
 	  }
 
 	// notify session that batch is done; the clientids stay in the slot after the index is freed, and the next

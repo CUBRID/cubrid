@@ -103,6 +103,8 @@ typedef enum
 								 * scan, at the first page it gets */
   FI_TEST_QUERY_REQUEST_BAD_ALLOC = 400021,	/* throw std::bad_alloc in the request task that is to execute a
 						 * query, before the query starts */
+  FI_TEST_QUERY_REPLY_BAD_ALLOC = 400022,	/* throw std::bad_alloc in the request task that executed a query, before
+						 * it sends the reply */
 
   /* LOG MANAGER */
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,

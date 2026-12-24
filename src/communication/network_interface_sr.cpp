@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <new>
 
 #include "filesys.hpp"
 #include "filesys_temp.hpp"
@@ -78,6 +79,7 @@
 #include "es.h"
 #include "es_posix.h"
 #include "event_log.h"
+#include "fault_injection.h"
 #include "trace_log.h"
 #include "tsc_timer.h"
 #include "vacuum.h"
@@ -6753,6 +6755,11 @@ null_list:
   /* suppress valgrind UMW error */
   memset (ptr, 0, OR_ALIGNED_BUF_SIZE (a_reply) - (ptr - reply));
 #endif
+
+  if (FI_TEST (thread_p, FI_TEST_QUERY_REPLY_BAD_ALLOC, 0) != NO_ERROR)
+    {
+      throw std::bad_alloc ();
+    }
 
   deleter = [replydata, page_ptr, queryinfo_string]() noexcept
   {

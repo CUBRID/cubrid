@@ -260,8 +260,8 @@ set_server_error (int error)
 	  return server_error;
 	case ER_OUT_OF_VIRTUAL_MEMORY:
 	case ER_FAILED_ASSERTION:
-	case ER_LK_UNILATERALLY_ABORTED:
-	  /* an exception cut the request short, and the server goes on. its error came before the abort and is set */
+	  /* an exception cut the request short, and the transaction goes on. the error is set. if the server had to
+	   * abort the transaction, the error is another one and the connection ends below */
 	  return server_error;
 	}
       [[fallthrough]];
