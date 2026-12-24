@@ -330,7 +330,8 @@ namespace cubschema
 
   class_truncate_context::~class_truncate_context ()
   {
-    if (m_class != NULL)
+    /* a rollback to a savepoint frees the class; the class read again starts with 1 */
+    if (m_class != NULL && m_mop->object == (MOBJ) m_class)
       {
 	m_class->load_index_from_heap = 1;
       }

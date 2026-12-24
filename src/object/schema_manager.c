@@ -11796,7 +11796,9 @@ drop_foreign_key_ref (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * flat
 
 end:
 
-  if (class_->constraints != NULL && class_->constraints->extra_status == SM_FLAG_TO_BE_REINTIALIZED)
+  /* the update of the referenced class rolls back to its savepoint when it fails, and that frees class_ */
+  if (classop->object == (MOBJ) class_ && class_->constraints != NULL
+      && class_->constraints->extra_status == SM_FLAG_TO_BE_REINTIALIZED)
     {
       /* Since the constraints have never been reallocated during the above process, just recover the normal status of
        * the constraint. */
@@ -13176,7 +13178,9 @@ update_subclasses (DB_OBJLIST * subclasses)
 	    }
 	  else
 	    {
-	      error = install_new_representation (sub->op, class_, class_->new_);
+	      SM_TEMPLATE *flat = class_->new_;
+
+	      error = install_new_representation (sub->op, class_, flat);
 	      if (error == NO_ERROR)
 		{
 		  /*
@@ -13198,8 +13202,12 @@ update_subclasses (DB_OBJLIST * subclasses)
 		      error = sm_update_statistics_without_gathering_stats (sub->op, STATS_WITH_SAMPLING);
 		    }
 
-		  classobj_free_template (class_->new_);
-		  class_->new_ = NULL;
+		  classobj_free_template (flat);
+		  /* a failure above can have rolled back to a savepoint, and that frees class_ */
+		  if (sub->op->object == (MOBJ) class_)
+		    {
+		      class_->new_ = NULL;
+		    }
 
 		  if (error != NO_ERROR)
 		    {
@@ -13710,8 +13718,8 @@ error_return:
 
   classobj_free_template (flat);
 
-  /* don't touch this class if we aborted ! */
-  if (class_ != NULL && error != ER_LK_UNILATERALLY_ABORTED && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED)
+  /* don't touch this class if an abort freed it, ours or the rollback of a nested update_class () to its savepoint */
+  if (template_->op->object == (MOBJ) class_)
     {
       class_->new_ = NULL;
     }
