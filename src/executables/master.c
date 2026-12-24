@@ -285,6 +285,8 @@ css_master_is_stop_requested (void)
  *   sig(in)
  *
  * Note: Any thread can run it at any point, also with a mutex locked. It only calls async-signal-safe functions.
+ *       A signal does not interrupt a wait that the main thread is about to begin, or that is in another thread. The
+ *       alarm runs the handler again every second until the process ends, so that such a wait also gives up.
  */
 static void
 css_master_stop_handler (int sig)
@@ -302,6 +304,7 @@ css_master_stop_handler (int sig)
     {
       /* the pipe is full: the main loop has enough to read */
     }
+  (void) alarm (1);
 
   errno = saved_errno;
 }
@@ -373,6 +376,7 @@ css_master_init (int cport, SOCKET * clientfd)
 #else /* ! WINDOWS */
   css_register_abort_server_wait_fn (css_master_is_stop_requested);
   if (css_master_init_stop_pipe () != NO_ERROR
+      || os_set_signal_handler (SIGALRM, css_master_stop_handler) == SIG_ERR
       || os_set_signal_handler (SIGTERM, css_master_stop_handler) == SIG_ERR
       || os_set_signal_handler (SIGINT, css_master_stop_handler) == SIG_ERR
       || os_set_signal_handler (SIGPIPE, SIG_IGN) == SIG_ERR || os_set_signal_handler (SIGCHLD, SIG_IGN) == SIG_ERR)
