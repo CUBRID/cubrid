@@ -1591,6 +1591,9 @@ locator_drop_class_name_entry (THREAD_ENTRY * thread_p, const char *classname, L
 		  break;
 		}
 
+	      /* the previous action can have another OID, and a new class can take the OID of this one */
+	      (void) catcls_remove_entry (thread_p, &entry->e_current.oid);
+
 	      old_action = entry->e_current.prev;
 	      entry->e_current = *old_action;
 	      free_and_init (old_action);
