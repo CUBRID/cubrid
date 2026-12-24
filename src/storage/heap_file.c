@@ -12785,8 +12785,8 @@ heap_attrinfo_end (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info)
   /*
    * Free any attribute and class representation information
    */
-  ret = heap_attrinfo_clear_dbvalues (attr_info);
-  ret = heap_attrinfo_recache (thread_p, NULL_REPRID, attr_info, NULL, -1);
+  (void) heap_attrinfo_clear_dbvalues (attr_info);
+  (void) heap_attrinfo_recache (thread_p, NULL_REPRID, attr_info, NULL, -1);
 
   if (attr_info->last_classrepr != NULL)
     {

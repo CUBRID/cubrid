@@ -22130,7 +22130,7 @@ scan_targets:
 		      if (FI_INSERTED (FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD))
 			{
 			  /* lets a test compact the row's page between the read and the decoding below */
-			  int hold_seconds = 5;
+			  [[maybe_unused]] int hold_seconds = 5;
 
 			  (void) FI_TEST_ARG (thread_p, FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD, &hold_seconds,
 					      FI_INIT_STATE);

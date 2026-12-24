@@ -18616,7 +18616,6 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   DB_VALUE *rhs_db_value;
   DB_VALUE *lhs_db_value;
   DB_VALUE value_buf;
-  INT64 lhs_icard, rhs_icard, icard;
   double selectivity;
 
   /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */

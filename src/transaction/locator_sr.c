@@ -12874,7 +12874,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   bool new_isnull, old_isnull;
   const PR_TYPE *pr_type;
   OR_INDEX *index = NULL;
-  int i, num_btids, old_num_btids, unique_pk;
+  int i, num_btids, unique_pk;
   bool found_btid;
   btree_unique_stats *unique_stat_info;
   HEAP_IDX_ELEMENTS_INFO new_idx_info;

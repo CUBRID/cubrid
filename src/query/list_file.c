@@ -133,21 +133,6 @@ struct qfile_list_cache
   unsigned int full_counter;	/* counter of cache full & replacement */
 };
 
-typedef struct qfile_list_cache_candidate QFILE_LIST_CACHE_CANDIDATE;
-struct qfile_list_cache_candidate
-{
-  int total_num;		/* total number of cache entries */
-  int num_candidates;		/* number of candidates */
-  int num_victims;		/* number of victims */
-  int selcnt;
-  QFILE_LIST_CACHE_ENTRY **time_candidates;	/* candidates who are old aged */
-  QFILE_LIST_CACHE_ENTRY **ref_candidates;	/* candidates who are recently used */
-  QFILE_LIST_CACHE_ENTRY **victims;	/* victims; cache entries to be deleted */
-  int c_idx;
-  int v_idx;
-  bool include_in_use;
-};
-
 /* list cache entry pooling */
 #define FIXED_SIZE_OF_POOLED_LIST_CACHE_ENTRY   4096
 #define ADDITION_FOR_POOLED_LIST_CACHE_ENTRY    offsetof(QFILE_POOLED_LIST_CACHE_ENTRY, s.entry)
@@ -199,9 +184,6 @@ static QFILE_LIST_CACHE qfile_List_cache = { NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 
 #define QFILE_LIST_CACHE_CHANGE_SLOT(oidp) (OID_PSEUDO_KEY (oidp) % QFILE_LIST_CACHE_CHANGE_SLOTS)
 static MVCCID qfile_List_cache_last_change[QFILE_LIST_CACHE_CHANGE_SLOTS];
 #endif /* SERVER_MODE */
-
-/* information of candidates to be removed from XASL cache */
-static QFILE_LIST_CACHE_CANDIDATE qfile_List_cache_candidate = { 0, 0, 0, 0, NULL, NULL, NULL, 0, 0, false };
 
 /* list cache entry pool */
 static QFILE_LIST_CACHE_ENTRY_POOL qfile_List_cache_entry_pool = { NULL, 0, 0 };

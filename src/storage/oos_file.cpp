@@ -5959,10 +5959,9 @@ oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *notify_data, in
 	  found = heap_oos_find_both_vfids_nowait (thread_p, &header.heap_hfid, &header.oos_vfid, &lob_vfid);
 	  if (!found)
 	    {
-	      VPID header_vpid = { header.heap_hfid.hpgid, header.heap_hfid.vfid.volid };
+	      [[maybe_unused]] VPID header_vpid = { header.heap_hfid.hpgid, header.heap_hfid.vfid.volid };
 	      (void) FI_TEST_ARG (thread_p, FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT, &header_vpid, 0);
 	    }
-#endif
 	}
       else
 	{

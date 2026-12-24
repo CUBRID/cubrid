@@ -1942,7 +1942,7 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID s
 	   * Failing here would not undo the change: the heap update above is redo-only, so aborting this system
 	   * operation would keep it on the master while dropping its replication record. */
 	  {
-	    LOG_TDES *serial_tdes = LOG_FIND_TDES (tran_index);
+	    LOG_TDES *serial_tdes = LOG_FIND_CURRENT_TDES (thread_p);
 
 	    if (serial_tdes != NULL && !serial_tdes->wset_fallback)
 	      {

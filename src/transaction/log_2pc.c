@@ -487,8 +487,8 @@ log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int g
 				 int num_particps, DBLINK_CONN_INFO * participants)
 {
   int i;
-  char new_state = decision ? DBLINK_2PC_STATE_COMMIT : DBLINK_2PC_STATE_ABORT;
 #ifdef SERVER_MODE
+  char new_state = decision ? DBLINK_2PC_STATE_COMMIT : DBLINK_2PC_STATE_ABORT;
   DBLINK_2PC_COMPLETION *completion = NULL;
   int wait_msec;
 #else

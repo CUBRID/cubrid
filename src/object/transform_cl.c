@@ -4671,6 +4671,7 @@ tf_class_to_disk (MOBJ classobj, RECDES * record)
   int expected_size;
   SM_CLASS_HEADER *header;
   int chn;
+  int rc = 0;
   TF_STATUS status;
   int prop_free = 0;
   int repid;

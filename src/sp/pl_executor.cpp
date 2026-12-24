@@ -147,6 +147,7 @@ namespace cubpl
 			     QFILE_TUPLE_RECORD *tplrec, int num_default_args)
   {
     int error = NO_ERROR;
+    int index = 0;
     REGU_VARIABLE_LIST operand;
 
     if (m_stack == NULL)

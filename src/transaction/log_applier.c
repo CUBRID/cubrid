@@ -693,7 +693,9 @@ static pthread_mutex_t la_Apply_info_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* the thread waits on it with a deadline on CLOCK_MONOTONIC, as the other applier waits do, so a change of the system
  * time does not stretch or cut its store interval (la_cond_init_monotonic in la_apply_info_thread_start) */
 static pthread_cond_t la_Apply_info_cond = PTHREAD_COND_INITIALIZER;
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 static bool la_Apply_info_cond_monotonic = false;
+#endif
 static LA_APPLY_INFO_VALUES la_Apply_info_values;	/* the latest values the coordinator published */
 static UINT64 la_Apply_info_publish_count = 0;	/* bumped by every publish */
 static unsigned long la_Apply_info_store_failures = 0;	/* stores that failed; stored with fail_counter */
@@ -11694,7 +11696,6 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
   int error = NO_ERROR;
   LOG_REC_HA_SERVER_STATE *ha_server_state;
   char buffer[256];
-  time_t eot_time;
 
   if (lrec->trid == NULL_TRANID || LSA_GT (&lrec->prev_tranlsa, final) || LSA_GT (&lrec->back_lsa, final))
     {
@@ -12764,8 +12765,6 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER *
 static void
 la_init (const char *log_path, const int max_mem_size)
 {
-  int i;
-
   memset (&la_Info, 0, sizeof (la_Info));
 
   strncpy (la_Info.log_path, log_path, PATH_MAX - 1);

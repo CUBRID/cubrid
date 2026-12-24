@@ -6439,7 +6439,7 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   char *queryinfo_string = NULL;
 
   NET_EXEC_LOG exec_log;
-  int error_code = NO_ERROR, all_error_code = NO_ERROR;
+  int error_code = NO_ERROR;
   bool tran_abort = false, has_xasl_entry = false;
 
   EXECUTION_INFO info = { NULL, NULL, NULL };

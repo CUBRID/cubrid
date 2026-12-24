@@ -2819,8 +2819,6 @@ dumplocale (UTIL_FUNCTION_ARG * arg)
   assert (arg != NULL);
   arg_map = arg->arg_map;
 
-  str_count = utility_get_option_string_table_size (arg_map);
-
   locale_str = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
 
   input_path = utility_get_option_string_value (arg_map, DUMPLOCALE_INPUT_PATH_S, 0);

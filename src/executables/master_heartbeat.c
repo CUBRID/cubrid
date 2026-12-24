@@ -1075,7 +1075,7 @@ calc_end:
 static void
 hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 {
-  int error, rv, i;
+  int error, i;
   int ping_try_count = 0;
   bool ping_success = false;
   bool is_ping_copied = true;
@@ -1111,7 +1111,7 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 	  /* a ping can take seconds: ping without the lock, so that this node keeps answering heartbeats */
 	  pthread_mutex_unlock (&hb_Cluster->lock);
 	  (void) hb_ping_targets_check (&targets, true);
-	  rv = pthread_mutex_lock (&hb_Cluster->lock);
+	  pthread_mutex_lock (&hb_Cluster->lock);
 
 	  if (hb_ping_targets_store (&targets) == false)
 	    {
@@ -1835,7 +1835,7 @@ hb_cluster_job_check_valid_ping_server (HB_JOB_ARG * arg)
   /* a ping can take seconds: ping without the lock, so that this node keeps answering heartbeats */
   pthread_mutex_unlock (&hb_Cluster->lock);
   valid_ping_host_exists = hb_ping_targets_check (&targets, false);
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   if (hb_ping_targets_store (&targets) == false)
     {
@@ -5942,7 +5942,7 @@ hb_ping_result_string (int ping_result)
 static int
 hb_reload_config (void)
 {
-  int rv, error = NO_ERROR;
+  int error = NO_ERROR;
   HB_CLUSTER_CONFIG current_config, new_config;
   HB_NODE_ENTRY *current_node, *new_node;
   HB_PING_TARGETS targets;
@@ -5969,7 +5969,7 @@ hb_reload_config (void)
   memset (&new_config, 0, sizeof (new_config));
   memset (&targets, 0, sizeof (targets));
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   /* the loaders below fill hb_Cluster: keep the current lists aside meanwhile */
   hb_cluster_take_config (&current_config);
@@ -6013,7 +6013,7 @@ hb_reload_config (void)
 
   valid_ping_host_exists = (new_config.num_ping_hosts == 0) ? true : hb_ping_targets_check (&targets, false);
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   if (valid_ping_host_exists == false || hb_Cluster->shutdown)
     {
