@@ -67,6 +67,9 @@ namespace cubschema
     system_metadata_definition get_synonym ();
     system_metadata_definition get_histogram ();
     system_metadata_definition get_global_tran ();
+    system_metadata_definition get_ha_apply_stat ();
+    system_metadata_definition get_ha_apply_worker_stat ();
+    system_metadata_definition get_ha_applied_tx_marker ();
     system_metadata_definition get_sensitivity_label ();
     system_metadata_definition get_sensitivity_label_grade ();
     system_metadata_definition get_sensitivity_label_info_type ();

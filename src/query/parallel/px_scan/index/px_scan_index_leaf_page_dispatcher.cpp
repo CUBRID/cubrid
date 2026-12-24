@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -136,7 +135,7 @@ namespace parallel_index_scan
 	return S_ERROR;
       }
 
-    /* m_btid_int populated by init_on_main; re-glean would leak main-heap key_type into worker heap. */
+    /* m_btid_int is populated by init_on_main and shared; its key_type is a cached domain of the process. */
 
     short node_level = root_header->node.node_level;
 

@@ -32,6 +32,9 @@
 #include "string_buffer.hpp"
 #include "string_opfunc.h"
 #include "tz_support.h"
+
+#include <cmath>
+#include <cstdlib>
 #if !defined(SERVER_MODE)
 #include "virtual_object.h"
 #endif
@@ -92,12 +95,48 @@ namespace
       }
     buf (tbuf);
   }
+
+  //--------------------------------------------------------------------------------
+  /*
+   * exact_precision () - the fewest digits from FLT_DIG or DBL_DIG that read back to the same value
+   *   return: the precision for "%.*e" if exponent, or for "%.*g"
+   *
+   * Note: The parser reads a literal with an exponent by strtod (), and a float column casts the double. A literal
+   *       with a decimal point and no exponent is a NUMERIC, whose cast to a double can differ in the last bit,
+   *       so FLOAT and DOUBLE are printed by "%.*e". 17 significant digits always read back to the same double.
+   *       A float near FLT_MAX can round to a double over FLT_MAX, which a float column rejects as an overflow,
+   *       so a float also needs the read back value within FLT_MAX.
+   */
+  int exact_precision (double value, bool is_float, bool exponent)
+  {
+    char tbuf[40];
+    const int offset = exponent ? 1 : 0;	/* %e counts the digits after the point */
+    int digits = is_float ? FLT_DIG : DBL_DIG;
+
+    for (; digits < 17; digits++)
+      {
+	snprintf (tbuf, sizeof (tbuf), exponent ? "%.*e" : "%.*g", digits - offset, value);
+	double read_back = strtod (tbuf, NULL);
+	if (is_float ? ((float) read_back == (float) value && std::fabs (read_back) <= FLT_MAX) : read_back == value)
+	  {
+	    break;
+	  }
+      }
+    return digits - offset;
+  }
 }//namespace
 
 //--------------------------------------------------------------------------------
 void db_value_printer::describe_money (const db_monetary *value)
 {
   assert (value != NULL);
+
+  if (m_exact_text && std::isfinite (value->amount))
+    {
+      m_buf ("%s%.*g", intl_get_money_esc_ISO_symbol (value->type), exact_precision (value->amount, false, false),
+	     value->amount);
+      return;
+    }
 
   m_buf ("%s%.2f", intl_get_money_esc_ISO_symbol (value->type), value->amount);
   if (strstr (m_buf.get_buffer (), "Inf"))
@@ -168,6 +207,12 @@ void db_value_printer::describe_type (const db_value *value)
 	  break;
 	case DB_TYPE_SEQUENCE:
 	  m_buf ("SEQUENCE");
+	  break;
+	case DB_TYPE_BFILE:
+	  m_buf ("BFILE");
+	  break;
+	case DB_TYPE_CFILE:
+	  m_buf ("CFILE");
 	  break;
 	case DB_TYPE_BLOB:
 	  m_buf ("BLOB");
@@ -379,13 +424,28 @@ void db_value_printer::describe_value (const db_value *value)
 	  describe_data (value);
 	  m_buf += '\'';
 	  break;
+	case DB_TYPE_BFILE:
+	  m_buf ("BFILE'");
+	  describe_data (value);
+	  m_buf += '\'';
+	  break;
+	case DB_TYPE_CFILE:
+	  m_buf ("CFILE'");
+	  describe_data (value);
+	  m_buf += '\'';
+	  break;
 	case DB_TYPE_BLOB:
 	  m_buf ("BLOB'");
 	  describe_data (value);
 	  m_buf += '\'';
 	  break;
 	case DB_TYPE_CLOB:
-	  m_buf ("CLOB'");
+	  codeset = db_get_string_codeset (value);
+	  if (codeset != LANG_SYS_CODESET)
+	    {
+	      m_buf ("%s", lang_charset_introducer (codeset));
+	    }
+	  m_buf += '\'';
 	  describe_data (value);
 	  m_buf += '\'';
 	  break;
@@ -437,11 +497,25 @@ void db_value_printer::describe_data (const db_value *value)
       break;
 
     case DB_TYPE_FLOAT:
-      m_buf ("%f", (double) db_get_float (value));
+      if (m_exact_text)
+	{
+	  m_buf ("%.*e", exact_precision (db_get_float (value), true, true), (double) db_get_float (value));
+	}
+      else
+	{
+	  m_buf ("%f", (double) db_get_float (value));
+	}
       break;
 
     case DB_TYPE_DOUBLE:
-      m_buf ("%e", (double) db_get_double (value));
+      if (m_exact_text)
+	{
+	  m_buf ("%.*e", exact_precision (db_get_double (value), false, true), db_get_double (value));
+	}
+      else
+	{
+	  m_buf ("%e", (double) db_get_double (value));
+	}
       break;
 
     case DB_TYPE_NUMERIC:
@@ -528,7 +602,8 @@ void db_value_printer::describe_data (const db_value *value)
       set = db_get_set (value);
       if (set != NULL)
 	{
-	  describe_set (set);
+	  /* 0: no limit; the default 20 ends a longer set with ". . ." that does not read back */
+	  describe_set (set, m_exact_text ? 0 : 20);
 	}
       else
 	{
@@ -554,8 +629,8 @@ void db_value_printer::describe_data (const db_value *value)
 	}
       break;
 
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
       elo = db_get_elo (value);
       if (elo != NULL)
 	{
@@ -573,6 +648,34 @@ void db_value_printer::describe_data (const db_value *value)
       else
 	{
 	  m_buf ("NULL");
+	}
+      break;
+
+    case DB_TYPE_BLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      describe_bit_string (m_buf, value, m_padding);
+      break;
+
+    case DB_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      src = db_get_string (value);
+      end = src + db_get_string_size (value);
+      while (src < end)
+	{
+	  for (pos = src; pos && pos < end && (*pos) != '\''; pos++)
+	    ;
+
+	  if (pos < end)
+	    {
+	      m_buf.add_bytes (pos - src + 1, src);
+	      m_buf += '\'';
+	    }
+	  else
+	    {
+	      m_buf.add_bytes (end - src, src);
+	    }
+
+	  src = pos + 1;
 	}
       break;
 

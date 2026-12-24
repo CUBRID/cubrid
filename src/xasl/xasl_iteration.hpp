@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -267,6 +266,15 @@ namespace cubxasl
 		  {
 		    return result;
 		  }
+	      }
+	  }
+
+	for (int i = 0; i < xasl->proc.insert.num_default_slots; i++)
+	  {
+	    result = iterate_regu_var (xasl->proc.insert.default_slots[i].expr, func, default_value);
+	    if (result != default_value)
+	      {
+		return result;
 	      }
 	  }
       }
