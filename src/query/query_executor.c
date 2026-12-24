@@ -40039,7 +40039,7 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
 	  min = ordered_names[i];
 	  for (j = i + 1; j < count_names; j++)
 	    {
-	      if (strcmp (ordered_names[i], ordered_names[j]) > 0)
+	      if (strcmp (min, ordered_names[j]) > 0)
 		{
 		  min = ordered_names[j];
 		  idx_min = j;

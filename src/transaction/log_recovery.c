@@ -6277,6 +6277,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
 	    undo_size = sysop_end->mvcc_undo.undo.length;
 	  }
 	LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_SYSOP_END), &log_lsa, log_pgptr);
+	LOG_READ_ADD_ALIGN (thread_p, undo_size, &log_lsa, log_pgptr);
       }
       break;
 
