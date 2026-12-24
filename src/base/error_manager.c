@@ -1691,6 +1691,24 @@ end:
 }
 
 /*
+ * er_exit_on_fatal_error - End the process after a fatal error
+ *   return: none
+ *
+ * Note: The other threads of a server still run, and they use the global objects. exit () would run the destructors of
+ *       these objects, so a server ends without exit handlers and destructors. There is nothing left to flush: stderr
+ *       has no buffer and the log files are flushed after each message.
+ */
+void
+er_exit_on_fatal_error (void)
+{
+#if defined (SERVER_MODE)
+  _exit (EXIT_FAILURE);
+#else /* SERVER_MODE */
+  exit (EXIT_FAILURE);
+#endif /* !SERVER_MODE */
+}
+
+/*
  * er_stop_on_error - Stop the system when an error occurs
  *   return: none
  *
@@ -1714,7 +1732,7 @@ er_stop_on_error (void)
 
   if (exit_requested)
     {
-      exit (EXIT_FAILURE);
+      er_exit_on_fatal_error ();
     }
 }
 
@@ -1926,8 +1944,10 @@ er_log (int err_id)
 	case ER_EXIT_DONT_ASK:
 	  (void) fprintf (er_Msglog_fh, "%s", er_Cached_msg[ER_ER_EXIT]);
 	  (void) fflush (er_Msglog_fh);
+#if !defined (SERVER_MODE)
 	  er_final (ER_ALL_FINAL);
-	  exit (EXIT_FAILURE);
+#endif /* !SERVER_MODE */
+	  er_exit_on_fatal_error ();
 	  break;
 
 	case ER_NEVER_EXIT:

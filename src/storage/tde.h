@@ -211,6 +211,7 @@ extern int tde_decrypt_data_page (const FILEIO_PAGE * iopage_cipher, TDE_ALGORIT
  */
 extern int tde_encrypt_log_page (const LOG_PAGE * logpage_plain, TDE_ALGORITHM tde_algo, LOG_PAGE * logpage_cipher);
 extern int tde_decrypt_log_page (const LOG_PAGE * logpage_cipher, TDE_ALGORITHM tde_algo, LOG_PAGE * logpage_plain);
+extern void tde_free_thread_cipher_ctx (void);
 
 #endif /* !CS_MODE */
 
