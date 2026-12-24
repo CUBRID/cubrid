@@ -145,8 +145,8 @@ struct uca_storage
   int prev_contr_policy;
 };
 
-/* *INDENT-OFF* */
 /* prefix index of a weight_key_list entry: number of keys by the weights up to level lvl of the first num CEs */
+/* *INDENT-OFF* */
 typedef struct uca_ce_prefix_index UCA_CE_PREFIX_INDEX;
 struct uca_ce_prefix_index
 {
@@ -210,7 +210,7 @@ static int apply_tailoring_rule_w_dir (TAILOR_DIR dir, UCA_COLL_KEY * anchor_key
 				       UCA_COLL_KEY * ref_key, T_LEVEL lvl);
 
 /* *INDENT-OFF* */
-static std::string make_ce_prefix (const UCA_COLL_CE_LIST *ce_list, const int num, const int lvl);
+static std::string make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl);
 /* *INDENT-ON* */
 static void update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff);
 static void set_ce_list (UCA_COLL_CE_LIST * ce_list, const UCA_COLL_CE_LIST * new_ce_list);
@@ -2540,15 +2540,13 @@ has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
 
 	  if (ce_list != NULL)
 	    {
-	      index->key_count[make_ce_prefix (ce_list, index->num, lvl)]++;
+	      index->key_count[make_ce_prefix (ce_list, index->num, index->lvl)]++;
 	    }
 	}
     }
 
   /* Step 3: look up the weights of uca_item */
-  auto found = index->key_count.find (make_ce_prefix (uca_item, index->num, lvl));
-
-  return found != index->key_count.end () && found->second > 0;
+  return index->key_count[make_ce_prefix (uca_item, index->num, index->lvl)] > 0;
 }
 /* *INDENT-ON* */
 

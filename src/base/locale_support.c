@@ -113,7 +113,6 @@ struct locale_array_files
 {
   FILE *c_fp;
   FILE *bin_fp;
-  long bin_size;		/* size of the binary data file, where the next array starts */
 };
 
 static LOC_SHARED_DATA *shared_data = NULL;
@@ -5215,7 +5214,6 @@ open_locale_array_files (LOCALE_ARRAY_FILES * files, FILE * fp, const char *mode
   assert (files != NULL);
 
   files->bin_fp = NULL;
-  files->bin_size = 0;
 
 #if defined(WINDOWS)
   files->c_fp = fp;
@@ -5233,8 +5231,8 @@ open_locale_array_files (LOCALE_ARRAY_FILES * files, FILE * fp, const char *mode
       return ER_GENERIC_ERROR;
     }
 
+  /* ftell () gives the start of the next array, but append mode may open the file at position 0 */
   fseek (files->bin_fp, 0, SEEK_END);
-  files->bin_size = ftell (files->bin_fp);
 #endif
 
   return NO_ERROR;
@@ -5276,7 +5274,7 @@ close_locale_array_files (LOCALE_ARRAY_FILES * files)
  * save_num_array_to_C_file () - saves a numeric array as C source and as binary data
  *   return: void
  *   fp(in): file pointer of the C source file
- *   files(in/out): files of the numeric arrays
+ *   files(in): files of the numeric arrays
  *   name(in): name of the array, without suffix
  *   type(in): C name of type T
  *   count(in): number of elements
@@ -5338,13 +5336,12 @@ save_num_array_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, const char *nam
   if (size > 0)
     {
       /* .incbin takes a size of 0 as up to the end of the file */
-      fprintf (fp, "\".incbin \\\"" LOCALE_ARRAY_BIN_FILE "\\\", %ld, %ld\\n\"\n", files->bin_size, size);
+      fprintf (fp, "\".incbin \\\"" LOCALE_ARRAY_BIN_FILE "\\\", %ld, %ld\\n\"\n", ftell (files->bin_fp), size);
     }
   fprintf (fp, "\".previous\");\n#endif\n");
 
   /* Step 3: append the binary data */
   fwrite (val, 1, size, files->bin_fp);
-  files->bin_size += size;
 }
 /* *INDENT-ON* */
 
@@ -5474,7 +5471,7 @@ locale_save_to_C_file (LOCALE_FILE lf, LOCALE_DATA * ld)
  *
  * return: error code
  * fp(in): file pointer where to write the data
- * files(in/out): files of the numeric arrays
+ * files(in): files of the numeric arrays
  * ld(in): locale data
  */
 static int
@@ -5522,7 +5519,7 @@ locale_save_calendar_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, LOCALE_DA
  *
  * return: error code
  * fp(in): file pointer where to write the data
- * files(in/out): files of the numeric arrays
+ * files(in): files of the numeric arrays
  * a(in): alphabet data
  * save_w_identier_name(in): true if alphabet is to be saved as "identifier"
  *			     name
@@ -5567,7 +5564,7 @@ locale_save_one_alphabet_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, ALPHA
  *
  * return: error code
  * fp(in): file pointer where to write the data
- * files(in/out): files of the numeric arrays
+ * files(in): files of the numeric arrays
  * ld(in): locale data
  */
 static int
@@ -5634,7 +5631,7 @@ locale_save_alphabets_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, LOCALE_D
  *
  * return: error code
  * fp(in): file pointer where to write the data
- * files(in/out): files of the numeric arrays
+ * files(in): files of the numeric arrays
  * cd(in): collation data
  */
 static int
@@ -5765,7 +5762,7 @@ locale_save_collation_data_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, LOC
  *
  * return: zero if save is successful, non-zero otherwise
  * fp(in): file descriptor
- * files(in/out): files of the numeric arrays
+ * files(in): files of the numeric arrays
  * tc(in): console conversion info
  */
 static int
@@ -6917,7 +6914,7 @@ locale_destroy_normalization_data (UNICODE_NORMALIZATION * norm)
  *
  * return: error code
  * fp(in): file pointer where to write the data
- * files(in/out): files of the numeric arrays
+ * files(in): files of the numeric arrays
  * ld(in): locale data
  */
 static int
