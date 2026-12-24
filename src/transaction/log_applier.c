@@ -12145,8 +12145,7 @@ static bool
 la_is_received_log_end (const LOG_HEADER * iter_log_hdr)
 {
   return iter_log_hdr->ha_server_state == HA_SERVER_STATE_DEAD
-    && iter_log_hdr->ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED
-    && la_Info.is_failing_over;
+    && iter_log_hdr->ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED && la_Info.is_failing_over;
 }
 
 /*
@@ -12238,6 +12237,28 @@ la_ask_local_server_state (void)
 }
 
 /*
+ * la_forced_active_tail_notice() - what becomes of the log not received if the local server is forced active
+ *   return: the sentence the notification of the wait ends with
+ *
+ * Note: a cut not ended yet decides it, whichever promotion it is of: la_check_lost_source () keeps in the cut file
+ *       that the local server is active, and la_skip_tail_record () skips the records past the cut then.
+ */
+static const char *
+la_forced_active_tail_notice (void)
+{
+  if (LSA_ISNULL (&la_Info.cut_lsa) || !LSA_ISNULL (&la_Info.cut_end_lsa))
+    {
+      return "the log not received is applied if the source comes back after that: stop its replication or rebuild it "
+	"first";
+    }
+  if (la_Info.is_tail_halted)
+    {
+      return "the log past the cut kept before is neither applied nor skipped: rebuild one of the nodes";
+    }
+  return "the log past the cut kept before is not applied if the source comes back after that";
+}
+
+/*
  * la_check_lost_source() - check whether the log the source has not sent is to be given up
  *   log_hdr(in): the copied log header of this loop
  *
@@ -12251,7 +12272,8 @@ la_ask_local_server_state (void)
  *       Once the source is cut, the applier keeps in the cut file that the local server became active: the cut
  *       records past it are then skipped whatever cub_master says later (la_skip_tail_record ()).
  *       A local server an operator forced active is not cut: this applier is not told it was forced. What the source
- *       wrote past the received log is applied if the source comes back, which the notification of the wait tells.
+ *       wrote past the received log is applied if the source comes back, unless a cut kept before has not ended. The
+ *       notification of the wait tells which (la_forced_active_tail_notice ()).
  */
 static void
 la_check_lost_source (const LOG_HEADER * log_hdr)
@@ -12355,12 +12377,7 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
 				  "node (%s@%s), which is not declared lost by the heartbeat of this node (wait reason %s). "
 				  "start the source node, or make this node active with 'cubrid changemode -m active "
 				  "--force'. %s", la_slave_db_name, la_peer_host,
-				  la_wait_reason_string (la_Info.peer_wait_reason),
-				  !LSA_ISNULL (&la_Info.cut_lsa) && LSA_ISNULL (&la_Info.cut_end_lsa)
-				  && la_Info.cut_active_seen && !la_Info.is_tail_halted
-				  ? "the log past the cut kept before is skipped if the source comes back"
-				  : "the log not received is applied if the source comes back after that: stop its "
-				  "replication or rebuild it first");
+				  la_wait_reason_string (la_Info.peer_wait_reason), la_forced_active_tail_notice ());
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 	  la_Info.last_wait_warning_time = now;
 	}
@@ -12801,11 +12818,14 @@ la_start_tail_skip (void)
  *       The records are skipped up to where the source stops being the active it was: the record of its crash
  *       recovery when it restarts, or the record of its state when it becomes standby or maintenance. An active
  *       server writes the record of its state every second (log_check_ha_delay_info_execute), so a state of active
- *       does not end the skip. Past that, it is a source again. The transactions unfinished at the cut never
+ *       does not end the skip. Nor does a state of to-be-active: the source may have written it before it was
+ *       lost, in the promotion whose log was not received. A source that was standby at the cut and is promoted later
+ *       without a restart is not told from it, and stops the applier (below).
+ *       Past the end of the skip, it is a source again. The transactions unfinished at the cut never
  *       commit on the local server either. While skipping, a split-brain seen later stops the skip, and so does
- *       the end of the log of a source that is active and has sent all it wrote (synchronized): it never stopped
- *       being active past the cut, which heartbeat did not tell if the local node was not master any more when
- *       the two nodes heard each other again.
+ *       the end of the log of a source that is active and has sent all it wrote (synchronized): it may never have
+ *       stopped being active past the cut, which heartbeat did not tell if the local node was not master any more
+ *       when the two nodes heard each other again.
  *       A restarted applier that finds where the skip ended in the file skips the same records again.
  */
 static LA_TAIL_ACTION
@@ -12816,7 +12836,7 @@ la_skip_tail_record (const LOG_RECORD_HEADER * lrec, LOG_PAGE * pg_ptr)
   bool is_epoch_in_progress;
 
   /* the skip reached the end of the log of a source that is active and has sent all it wrote: it wrote past the
-   * cut without restarting or becoming standby, so it has been active while the local server was. nothing more
+   * cut without restarting or becoming standby, so it may have been active while the local server was. nothing more
    * ends the skip: stop instead of skipping its writes for good */
   if (lrec->type == LOG_END_OF_LOG && la_Info.is_skipping_tail && !LSA_ISNULL (&la_Info.cut_lsa)
       && LSA_ISNULL (&la_Info.cut_end_lsa) && !la_Info.is_tail_halted)
@@ -12829,8 +12849,8 @@ la_skip_tail_record (const LOG_RECORD_HEADER * lrec, LOG_PAGE * pg_ptr)
 	{
 	  snprintf_dots_truncate (buffer, sizeof (buffer) - 1,
 				  "the source (%s@%s) is active and sent all its log, but it did not restart nor become "
-				  "standby past the cut %lld|%d (epoch %lld.%d): it has been active while the local "
-				  "server was. the log from %lld|%d is neither applied nor skipped: rebuild one of the "
+				  "standby past the cut %lld|%d (epoch %lld.%d): it may have been active while the "
+				  "local server was. the log from %lld|%d is neither applied nor skipped: rebuild one of the "
 				  "nodes", la_slave_db_name, la_peer_host, LSA_AS_ARGS (&la_Info.cut_lsa),
 				  (long long int) la_Info.cut_epoch.start, la_Info.cut_epoch.seq,
 				  LSA_AS_ARGS (&la_Info.final_lsa));
@@ -15748,6 +15768,14 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 			  la_applier_need_shutdown = true;
 			  break;
 			}
+		    }
+		  /* the check of the local server at the end of this loop is not reached from here: without it, the
+		   * applier would not see the local server restart, and the new one would wait for its done */
+		  const int check_error = la_check_time_commit (&time_commit, time_commit_interval);
+		  if (ER_IS_SERVER_DOWN_ERROR (check_error) || LA_IS_FLUSH_ERROR (check_error))
+		    {
+		      la_shutdown ();
+		      return check_error;
 		    }
 		  er_log_debug (ARG_FILE_LINE, "requested pageid (%lld) is not yet exist",
 				(long long int) la_Info.final_lsa.pageid);

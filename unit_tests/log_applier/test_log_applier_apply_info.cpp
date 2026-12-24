@@ -615,3 +615,56 @@ CATCH_TEST_CASE ("a restarted applier reports done again at the cut", "[log_appl
   la_Info.cut_active_seen = true;
   CATCH_CHECK (la_needs_recovering (la_Info.act_log.log_hdr));
 }
+
+CATCH_TEST_CASE ("the skip past a cut goes on over a promotion of the source up to its restart", "[log_applier_apply_info]")
+{
+  set_lost_source_with_cut ("/nonexistent/cut");
+  strcpy (la_Info.log_path, "/nonexistent");
+  la_Info.cut_active_seen = true;
+  la_Info.is_skipping_tail = true;
+  la_Info.final_lsa = LOG_LSA (100, 64);
+
+  alignas (LOG_PAGE) char area[IO_MAX_PAGE_SIZE] = { 0 };
+  LOG_PAGE *page = (LOG_PAGE *) area;
+  page->hdr.logical_pageid = 100;
+  LOG_RECORD_HEADER *lrec = LOG_GET_LOG_RECORD_HEADER (page, &la_Info.final_lsa);
+  LOG_REC_HA_SERVER_STATE *state = (LOG_REC_HA_SERVER_STATE *) (lrec + 1);
+  lrec->type = LOG_DUMMY_HA_SERVER_STATE;
+  lrec->forw_lsa = LOG_LSA (100, 256);
+
+  /* the source was promoted before it was lost, and the record of it was not received */
+  for (int server_state : { HA_SERVER_STATE_TO_BE_ACTIVE, HA_SERVER_STATE_ACTIVE, HA_SERVER_STATE_TO_BE_STANDBY })
+    {
+      state->state = server_state;
+      CATCH_CHECK (la_skip_tail_record (lrec, page) == LA_TAIL_SKIP);
+      CATCH_CHECK (la_Info.is_skipping_tail);
+    }
+
+  lrec->type = LOG_DUMMY_CRASH_RECOVERY;
+  CATCH_CHECK (la_skip_tail_record (lrec, page) == LA_TAIL_APPLY);
+  CATCH_CHECK (!la_Info.is_skipping_tail);
+}
+
+CATCH_TEST_CASE ("the notice of a forced promotion tells what becomes of the log not received",
+		 "[log_applier_apply_info]")
+{
+  const auto tells = [] (const char *words)
+  {
+    return strstr (la_forced_active_tail_notice (), words) != NULL;
+  };
+
+  /* a restarted applier: the local server was not seen active since the cut */
+  set_lost_source_with_cut ("/nonexistent/cut");
+  CATCH_CHECK (tells ("is not applied if the source comes back"));
+
+  la_Info.is_tail_halted = true;
+  CATCH_CHECK (tells ("neither applied nor skipped"));
+  la_Info.is_tail_halted = false;
+
+  /* a skip that ended, and no cut */
+  la_Info.cut_end_lsa = LOG_LSA (200, 16);
+  CATCH_CHECK (tells ("is applied if the source comes back"));
+  LSA_SET_NULL (&la_Info.cut_lsa);
+  LSA_SET_NULL (&la_Info.cut_end_lsa);
+  CATCH_CHECK (tells ("is applied if the source comes back"));
+}
