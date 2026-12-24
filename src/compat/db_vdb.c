@@ -4209,8 +4209,7 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	   && (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
 		 || err == ER_QPROC_RESULT_CACHE_INVALID)
 		&& (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
-	       || ((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
-		    || err == ER_QPROC_RESULT_CACHE_INVALID)
+	       || ((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE)
 		   && session->stage[stmt_ndx] == StatementExecutedStage)); retries++)
 	{
 	  /* the result-cache retry forces this one compile only (see below) */
@@ -4269,16 +4268,7 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 		      /* the variant's remembered XASL_ID was stale; keep the fresh one */
 		      db_bind_variant_remember (statement);
 		    }
-		  /* the re-execution reads the subquery result caches as the first execution does: fill them again */
-		  err = NO_ERROR;
-		  if (pt_is_allowed_result_cache () && !statement->flag.do_not_use_subquery_cache)
-		    {
-		      parser_walk_tree (parser, statement, do_execute_subquery_pre, (void *) &err, NULL, NULL);
-		    }
-		  if (err == NO_ERROR)
-		    {
-		      err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
-		    }
+		  err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
 		}
 	      else
 		{
