@@ -4268,7 +4268,8 @@ end:
 
   if (error == ER_FAILED)
     {
-      assert (er_errid () != NO_ERROR);
+      /* an error that only the parser holds is reported by the caller */
+      assert (er_errid () != NO_ERROR || pt_has_error (parser));
       error = er_errid ();
       if (error == NO_ERROR)
 	{
@@ -9027,6 +9028,31 @@ unlink_list (PT_NODE * list)
 }
 
 /*
+ * do_translate_client_select () - translate the SELECT that an UPDATE, DELETE or MERGE run by the client makes at its
+ *   execution
+ *   return: the translated SELECT, or NULL on error
+ *   parser(in): Parser context
+ *   select(in): the SELECT
+ *
+ * Note: its host variables take the types that the compilation of the statement gave them. Type checking reads those
+ *   only while the values do not count as set, as in a prepare (do_prepare_statement ()).
+ */
+static PT_NODE *
+do_translate_client_select (PARSER_CONTEXT * parser, PT_NODE * select)
+{
+  const unsigned int save_set_host_var = parser->flag.set_host_var;
+
+  if (parser->host_var_compiled_domains != NULL)
+    {
+      parser->flag.set_host_var = 0;
+    }
+  select = mq_translate (parser, select);
+  parser->flag.set_host_var = save_set_host_var;
+
+  return select;
+}
+
+/*
  * get_select_list_to_update -
  *   return: List file if success, otherwise NULL
  *   parser(in): Parser context
@@ -9067,7 +9093,7 @@ get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * co
 
       /* If we are updating a proxy, the select is not yet fully translated. If we are updating anything else, this is
        * a no-op. */
-      statement = mq_translate (parser, statement);
+      statement = do_translate_client_select (parser, statement);
 
       if (statement)
 	{
@@ -12244,7 +12270,7 @@ select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE 
 	}
       /* If we are updating a proxy, the select is not yet fully translated. if we are updating anything else, this is
        * a no-op. */
-      statement = mq_translate (parser, statement);
+      statement = do_translate_client_select (parser, statement);
 
       if (statement)
 	{
@@ -20590,7 +20616,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  pt_restore_assignment_links (statement->info.merge.update.assignment, links, -1);
 
 	  AU_SAVE_AND_ENABLE (au_save);
-	  upd_select_stmt = mq_translate (parser, upd_select_stmt);
+	  upd_select_stmt = do_translate_client_select (parser, upd_select_stmt);
 	  AU_RESTORE (au_save);
 	  if (upd_select_stmt == NULL)
 	    {
@@ -20653,7 +20679,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  ins_select_stmt = pt_to_merge_insert_query (parser, values_list->info.node_list.list, &statement->info.merge);
 	  AU_SAVE_AND_ENABLE (au_save);
-	  ins_select_stmt = mq_translate (parser, ins_select_stmt);
+	  ins_select_stmt = do_translate_client_select (parser, ins_select_stmt);
 	  AU_RESTORE (au_save);
 
 	  if (ins_select_stmt == NULL)
@@ -20698,7 +20724,8 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  if (ins_select_stmt->etc == NULL)
 	    {
-	      assert (er_errid () != NO_ERROR);
+	      /* a plan-only MERGE makes no list */
+	      assert (er_errid () != NO_ERROR || qo_need_skip_execution ());
 	      err = er_errid ();
 	      if (err == NO_ERROR)
 		{
@@ -21615,7 +21642,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  ins_select_stmt = pt_to_merge_insert_query (parser, values_list->info.node_list.list, &statement->info.merge);
 	  AU_SAVE_AND_ENABLE (au_save);
-	  ins_select_stmt = mq_translate (parser, ins_select_stmt);
+	  ins_select_stmt = do_translate_client_select (parser, ins_select_stmt);
 	  AU_RESTORE (au_save);
 
 	  if (ins_select_stmt == NULL)
