@@ -3915,23 +3915,24 @@ expr_is_mergable (PT_NODE * pt_expr)
 }
 
 /*
- * qo_is_transitive_equality () - CBRD-29294: can the two columns of an equi-join term share an equivalence class?
+ * qo_is_transitive_equality () - can the two columns of an equi-join term share an equivalence class?
  *   return: bool
  *   pt_expr(in): expression of a term that passes qo_is_equi_join_term ()
  *
  * Behavior:
- *   True only when a third column equal to one side is also equal to the other side: a = b and b = c imply a = c.
+ *   - True only when a third column equal to one side is also equal to the other side: a = b and b = c imply a = c.
  *
  * Reason:
- *   The comparison of two types converts one side, and each pair of types converts its own way: with DOUBLE 0.1 =
- *   NUMERIC 0.1 and NUMERIC 0.1 = FLOAT 0.1, DOUBLE 0.1 = FLOAT 0.1 is false. The pairs accepted here group the
- *   types into classes, so a term judged alone keeps every equivalence class within one value space.
+ *   - Each pair of types converts its values its own way to compare them: with DOUBLE 0.1 = NUMERIC 0.1 and
+ *     NUMERIC 0.1 = FLOAT 0.1, DOUBLE 0.1 = FLOAT 0.1 is false.
+ *   - The accepted pairs split the types into groups that share no type, so judging each term alone keeps every
+ *     equivalence class within one value space.
  *
  * Steps:
  *   Step 1: integers and NUMERIC share a class.
  *   Step 2: other columns of different types do not.
  *   Step 3: strings of the same type share a class only with the same collation.
- *   Step 4: other columns of the same type share a class, except collections, JSON and columns of no known type.
+ *   Step 4: other columns of the same type share a class, except collections, JSON and PT_TYPE_MAYBE.
  */
 static bool
 qo_is_transitive_equality (PT_NODE * pt_expr)
@@ -3960,7 +3961,7 @@ qo_is_transitive_equality (PT_NODE * pt_expr)
     }
 
   /* Step 4: the values of these types can differ in type themselves, and each pair of them converts its own way: the
-   * JSON "1" and "1.0" both equal 1 */
+   * JSON strings "1" and "1.0" both equal the JSON number 1 */
   return !(PT_IS_COLLECTION_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_JSON || lhs->type_enum == PT_TYPE_MAYBE);
 }
 

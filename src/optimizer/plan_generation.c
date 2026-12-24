@@ -6082,10 +6082,6 @@ exit:
  * subplan (in)   : the subplan that is verified at current step
  * sort_plan (in) : the subplan that refers to the table that has the order by
  *		    columns
- * is_outer (in)  : The position of sort plan relative to sub-plan in the join
- *		    chain. If true, sort plan must be position to the left in
- *		    the chain (is "outer-more"), otherwise it must be to the
- *		    right ("inner-more").
  *
  * NOTE:  The function checks the join conditions between sub-plan and
  *	  sort-plan. It is supposed that sort-plan is outer and sub-plan is
@@ -6128,6 +6124,7 @@ qo_check_subplan_join_cond_for_multi_range_opt (QO_PLAN * parent, QO_PLAN * subp
       jt = QO_ENV_TERM (env, t);
       assert (jt != NULL);
 
+      /* a dummy join term drops no row: it has no comparison, or one that the other terms imply */
       if (QO_TERM_CLASS (jt) == QO_TC_DUMMY_JOIN)
 	{
 	  continue;
