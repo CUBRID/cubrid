@@ -1495,8 +1495,6 @@ typedef struct _ha_config
 #define LOAD_NO_USER_SPECIFIED_NAME_L           "no-user-specified-name"
 #define LOAD_SCHEMA_FILE_LIST_S                 11826
 #define LOAD_SCHEMA_FILE_LIST_L                 "schema-file-list"
-#define LOAD_NO_LOGGING_INDEX_S                 11827
-#define LOAD_NO_LOGGING_INDEX_L                 "no-logging-index"
 #define LOAD_REPARTITIONING_S                   11828
 #define LOAD_REPARTITIONING_L                   "repartitioning"
 
@@ -1549,6 +1547,9 @@ typedef struct _ha_config
 #define UNLOAD_AS_DBA_L                         "as-dba"
 #define UNLOAD_THREAD_COUNT_S                   't'
 #define UNLOAD_THREAD_COUNT_L                   "thread-count"
+/* -t not given: unloaddb sets it from the CPUs, see unload_auto_thread_count (). A value no one gives, so that
+ * -t -1 is still out of range, and negative, so that a use that misses it takes no threads. */
+#define UNLOAD_THREAD_COUNT_AUTO                (-1010101010)
 #define UNLOAD_STRING_BUFFER_SIZE_S             11923
 #define UNLOAD_STRING_BUFFER_SIZE_L             "use-string-buffer"
 #define UNLOAD_REQUEST_PAGES_S                  11924
@@ -1971,6 +1972,8 @@ typedef struct _ha_config
 #define UTILITY_INIT_FUNC_NAME	        "utility_initialize"
 #define UTILITY_ADMIN_USAGE_FUNC_NAME   "util_admin_usage"
 #define UTILITY_ADMIN_VERSION_FUNC_NAME "util_admin_version"
+#define UTILITY_USAGE_FUNC_NAME         "util_print_usage"
+typedef void (*UTILITY_USAGE_FUNC) (int, const char *);
 typedef int (*UTILITY_INIT_FUNC) (void);
 
 /* extern functions */
@@ -1980,6 +1983,7 @@ extern "C"
 #endif
   extern int utility_initialize (void);
   extern const char *utility_get_generic_message (int message_index);
+  extern void util_print_usage (int utility_index, const char *argv0);
   extern int check_database_name (const char *name);
   extern int check_new_database_name (const char *name);
   extern int check_volume_name (const char *name);
@@ -2032,7 +2036,6 @@ extern "C"
     const char *command_name;
     char *argv0;
     char **argv;
-    bool valid_arg;
   } UTIL_FUNCTION_ARG;
   typedef int (*UTILITY_FUNCTION) (UTIL_FUNCTION_ARG *);
 

@@ -29,6 +29,7 @@
 
 #include "access_json_table.hpp"
 #include "access_spec.hpp"
+#include "eval_prop_def.h"
 #include "memory_hash.h"
 
 #include "query_hash_join.h"
@@ -175,6 +176,7 @@ typedef struct groupby_stat GROUPBY_STATS;
 typedef struct orderby_stat ORDERBY_STATS;
 typedef struct xasl_stat XASL_STATS;
 typedef struct func_stat FUNC_STATS;
+typedef struct memoize_stat MEMOIZE_STATS;
 
 typedef struct topn_tuple TOPN_TUPLE;
 typedef struct topn_tuples TOPN_TUPLES;
@@ -462,6 +464,18 @@ struct update_proc_node
   int remote_num_set_binds;	/* placeholders in remote_set_text; that many aptrs supply values, in chain order */
 };
 
+/* a residual (STABLE or VOLATILE) column DEFAULT compiled with the INSERT that fills it */
+typedef struct insert_default_slot INSERT_DEFAULT_SLOT;
+struct insert_default_slot
+{
+  int att_index;		/* place of the attribute in att_id: below num_default_expr for an attribute left
+				 * out, from num_default_expr on for a listed one */
+  PT_VOLATILITY volatility;	/* STABLE: evaluated once per statement, VOLATILE: once per row */
+  REGU_VARIABLE *expr;		/* the DEFAULT expression */
+  DB_VALUE *value;		/* a listed attribute: the value its own DEFAULT gives, which each VALUES row
+				 * filling the attribute with it reads; NULL for an attribute left out */
+};
+
 typedef struct insert_proc_node INSERT_PROC_NODE;
 struct insert_proc_node
 {
@@ -470,6 +484,9 @@ struct insert_proc_node
   int num_vals;			/* total number of attrs involved */
   int num_default_expr;		/* total number of attrs which require a default value to be inserted */
   int *att_id;			/* ID's of attributes (array) */
+  int num_default_slots;	/* number of default_slots */
+  INSERT_DEFAULT_SLOT *default_slots;	/* residual DEFAULTs of the attributes left out, then of the listed
+					 * attributes VALUES fills with their own DEFAULT, in att_id order */
   DB_VALUE **vals;		/* values (array) */
   PRED_EXPR *cons_pred;		/* constraint predicate */
   ODKU_INFO *odku;		/* ON DUPLICATE KEY UPDATE assignments */
@@ -492,13 +509,10 @@ struct insert_proc_node
   int remote_odku_val_start;	/* position in the source row of the first value bound for a NULL remote_odku_exprs */
   int remote_num_odku_bound;	/* number of NULL remote_odku_exprs, as the plan counted them */
   TP_DOMAIN **att_domains;	/* CBRD-27583: the domain of each attribute, in att_id order */
-  int *default_types;		/* CBRD-27583: the DB_TYPE each of the first num_default_expr attributes' default
-				 * is made in before its cast into the attribute's domain (pt_default_value_type) */
 #if defined (SERVER_MODE) || defined (SA_MODE)
   DB_TYPE *value_types;		/* CBRD-27583: the type each value comes in - per row of values and
 				 * attribute, a single row for a SELECT - chosen at unpack */
   TP_VALUE_CONVERTER *convs;	/* CBRD-27583: each value_types entry into its attribute's domain */
-  TP_VALUE_CONVERTER *default_convs;	/* CBRD-27583: each default_types entry into its attribute's domain */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 
@@ -597,6 +611,7 @@ struct cte_proc_node
 #define XASL_G_ORDER_FREE_ORDERBY   0x2	/* the ORDER BY has every GROUP BY key: it orders the groups whole */
 #define XASL_G_ORDER_KEPT           0x4	/* an output expression reads the groups in their order (a serial, a
 					 * stored routine, ...): the order reaches the result anyway */
+#define XASL_G_ORDER_ASKED          0x8	/* the query asked the groups in key order by an ORDER BY the GROUP BY covers */
 
 #define XASL_G_GRBYNUM_FLAG_SCAN_CONTINUE   0x01
 #define XASL_G_GRBYNUM_FLAG_SCAN_CHECK      0x02
@@ -715,10 +730,6 @@ struct cte_proc_node
   (((func_p)->function == PT_MEDIAN) \
    || ((func_p)->function == PT_PERCENTILE_CONT) \
    || ((func_p)->function == PT_PERCENTILE_DISC))
-
-#define QPROC_IS_CONTINUOUS_INTERPOLATION_FUNC(func_p) \
-  (((func_p)->function == PT_MEDIAN) \
-   || ((func_p)->function == PT_PERCENTILE_CONT))
 
 /*
  * CBRD-27583: the terms an ORDERBY_NUM predicate's upper bound comes from (qexec_get_orderbynum_upper_bound):
@@ -1290,15 +1301,15 @@ struct groupby_stat
   int groupby_hash_merge_parts;	/* partitions of the hash merge of the leftovers (qexec_gby_hash_merge ()), or 0 */
   int groupby_hash_merge_levels;	/* 2 when a partition of the merge was split once more, else 1 */
   int groupby_hash_merge_sorted;	/* the partitions of the merge left to the sort as they were */
-  INT64 groupby_hash_groups;	/* the groups the hash merge estimated (its distinct-key sketch), or 0 */
+  const char *groupby_hash_merge_skip;	/* why the hash merge left the leftovers to the sort (qexec_gby_hash_merge ():
+					 * the decision its estimate of the groups made), or NULL -- a static string */
   int groupby_hash_merge_workers;	/* the workers that merged the partitions (qexec_gby_px_merge ()), or 0: printed
 					 * with the partition count; parallel_num counts the same workers then */
   const char *groupby_hash_merge_why;	/* why no worker merged them, when they were to */
   struct timeval groupby_hash_merge_finish_time;	/* the leader's finish of the groups the workers merged (HAVING,
 							 * the output list: qexec_gby_px_finish ()), after their rounds */
   INT64 groupby_hash_merge_finish_groups;	/* those groups */
-  /* the page batch's hash GROUP BY node of the serial scan (qexec_batch_gby_consume ()), shown with the plan
-   * details: the rows it took, of which it handed some to the row path's table call (the rest it accumulated from
+  /* the page batch's hash GROUP BY node of the serial scan (qexec_batch_gby_consume ()): the rows it took, of which it handed some to the row path's table call (the rest it accumulated from
    * its cache of groups), the groups the cache took in, its flushes and clears, and its own time -- the row path's
    * calls are in groupby_time */
   INT64 batch_rows;
@@ -1352,6 +1363,15 @@ struct func_stat
   UINT64 fetches;
   UINT64 ioreads;
   UINT64 calls;
+};
+
+struct memoize_stat
+{
+  struct timeval elapsed_time;
+  UINT64 hit;
+  UINT64 miss;
+  UINT64 size;			/* bytes */
+  bool disabled;
 };
 
 /* top-n sorting object */
@@ -1427,6 +1447,8 @@ struct access_spec_node
   bool cached_scan;		/* runtime-only cached-scan activation; not serialized */
   bool pruned;			/* true if partition pruning has been performed */
   bool clear_value_at_clone_decache;	/* true, if need to clear s_dbval at clone decache */
+  char *px_expr_compile_dump;	/* ;plan detail: the EXPR_COMPILE lines of a parallel worker that ran this scan's node, or
+				 * NULL (xasl_merge_stats ()) */
 #endif				/* #if defined (SERVER_MODE) || defined (SA_MODE) */
 };
 // *INDENT-OFF*
@@ -1568,6 +1590,11 @@ struct xasl_node
 #if defined (CS_MODE) || defined (SA_MODE)
   int projected_size;		/* # of bytes per result tuple */
   double cardinality;		/* estimated cardinality of result */
+  /* the cost of the plan the XASL was made from, which an outer query reads when it runs this one as its subquery
+   * (qo_plan_compute_subquery_cost ()); has_plan_cost is false for an XASL made without a plan */
+  bool has_plan_cost;
+  double plan_cpu_cost;		/* fixed and variable CPU cost */
+  double plan_io_cost;		/* fixed and variable I/O cost */
 #endif
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
@@ -1576,6 +1603,7 @@ struct xasl_node
   ANALYTIC_STATS *analytic_stats;
   XASL_STATS xasl_stats;
   FUNC_STATS func_stats;
+  MEMOIZE_STATS memoize_stats;	/* the parallel workers' run with the most hits (xasl_merge_stats ()) */
 
   TOPN_TUPLES *topn_items;	/* top-n tuples for orderby limit */
 
@@ -1620,5 +1648,35 @@ typedef struct pred_expr_with_context PRED_EXPR_WITH_CONTEXT;
  * belong to serials. */
 #define XASL_CLASS_NO_TCARD -1
 #define XASL_SERIAL_OID_TCARD -2
+
+/*
+ * xasl_expr_share_spec () - the scan whose data filter the node's projection and aggregate operands may read the
+ *			     computed values of (expr_compile.h), or NULL
+ *
+ * The node's single class scan with a data filter and no scan_ptr chain: a row the projection or the aggregates see
+ * has then just passed that filter on the same thread.  Not a sequential scan that may run in parallel and hand its
+ * rows over one by one (no MERGEABLE_LIST or BUILDVALUE_OPT, px_scan_checker.cpp): its workers run the filter, and
+ * the leader that projects the rows would read slots its own filter never wrote for them.  The XASL generation, which
+ * writes the programs' images (xts_save_xasl_node ()), and the server, which binds them (qexec_set_expr_share_spec ()),
+ * both ask here, over flags set when the XASL was generated.
+ */
+static inline ACCESS_SPEC_TYPE *
+xasl_expr_share_spec (const XASL_NODE * xasl)
+{
+  ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+
+  if (spec == NULL || spec->next != NULL || xasl->scan_ptr != NULL || spec->type != TARGET_CLASS
+      || spec->where_pred == NULL)
+    {
+      return NULL;
+    }
+  if (spec->access == ACCESS_METHOD_SEQUENTIAL && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
+      && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST)
+      && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT))
+    {
+      return NULL;
+    }
+  return spec;
+}
 
 #endif /* _XASL_H_ */

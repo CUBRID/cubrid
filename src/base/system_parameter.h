@@ -91,8 +91,7 @@ enum query_trace_format
 };
 typedef enum query_trace_format QUERY_TRACE_FORMAT;
 
-/* index_sort_method: how the b+tree index build sorts its in-memory runs (btsort_run_pick_sorter);
- * compare by default in a release build, auto in a debug build */
+/* index_sort_method: how the b+tree index build sorts its in-memory runs (btsort_run_pick_sorter); auto by default */
 enum index_sort_method
 {
   INDEX_SORT_METHOD_AUTO = 0,	/* the radix when the key domain has a radix key, else the merge sort */
@@ -603,6 +602,8 @@ enum param_id
 
   PRM_ID_LOG_COMMIT_BATCHING,
   PRM_ID_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
+  PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS,
+  PRM_ID_MALLOC_ARENA_MAX,
 
   PRM_ID_HA_WRITESET_MAX_KEYS,
 

@@ -474,6 +474,9 @@ wset_canonical_numeric (DB_VALUE *v, DB_VALUE *scratch, char *text)
   *out = '\0';
 
   db_make_string (scratch, text);
+  /* the callers do not clear scratch, which only refers to text; mark it as not compressible, or packing a text of
+   * 255 bytes ("-0." and 252 fraction digits) allocates a compression buffer in it that nobody frees */
+  db_set_compressed_string (scratch, NULL, DB_UNCOMPRESSABLE, false);
 
   return scratch;
 }
