@@ -67,6 +67,12 @@
 #define TXT_CONV_LINE_SIZE 512
 #define TXT_CONV_ITEM_GROW_COUNT 128
 
+#define LOCALE_C_FILE "locale.c"
+/* The numeric arrays of the library, as C source and as binary data. build_locale.sh chooses one by LOCALE_USE_INCBIN.
+ * On Windows the arrays are in LOCALE_C_FILE as C source */
+#define LOCALE_ARRAY_C_FILE "locale_array.c"
+#define LOCALE_ARRAY_BIN_FILE "locale_array.bin"
+
 #define LOC_CURRENT_COLL_TAIL(ld) (&(ld->collations[ld->coll_cnt].tail_coll))
 const char *const ldml_ref_day_names[] = { "sun", "mon", "tue", "wed", "thu", "fri", "sat" };
 
@@ -101,12 +107,6 @@ typedef struct
   void *data;
   LDML_CONTEXT ldml_context;
 } LOC_SHARED_DATA;
-
-#define LOCALE_C_FILE "locale.c"
-/* The numeric arrays of the library, as C source and as binary data. build_locale.sh chooses one by LOCALE_USE_INCBIN.
- * On Windows the arrays are in LOCALE_C_FILE as C source */
-#define LOCALE_ARRAY_C_FILE "locale_array.c"
-#define LOCALE_ARRAY_BIN_FILE "locale_array.bin"
 
 typedef struct locale_array_files LOCALE_ARRAY_FILES;
 struct locale_array_files
@@ -195,9 +195,6 @@ static void print_debug_end_el (void *data, const char *msg, const int status);
 static void print_debug_data_content (void *data, const char *msg, const int status);
 static int load_console_conv_data (LOCALE_DATA * ld, bool is_verbose);
 
-static FILE *open_loclib_file (const char *file_name, const char *mode);
-static int open_locale_array_files (LOCALE_ARRAY_FILES * files, FILE * fp, const char *mode);
-static int close_locale_array_files (LOCALE_ARRAY_FILES * files);
 static int locale_save_to_C_file (LOCALE_FILE lf, LOCALE_DATA * ld);
 static int locale_save_calendar_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, LOCALE_DATA * ld);
 static int locale_save_alphabets_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, LOCALE_DATA * ld);
@@ -211,6 +208,10 @@ static void locale_destroy_collation_tailorings (const COLL_TAILORING * ct);
 static void locale_destroy_collation_data (const COLL_DATA * cd);
 static void locale_destroy_alphabet_tailoring (const ALPHABET_TAILORING * cd);
 static void locale_destroy_console_conversion (const TEXT_CONVERSION * tc);
+
+static FILE *open_loclib_file (const char *file_name, const char *mode);
+static int open_locale_array_files (LOCALE_ARRAY_FILES * files, FILE * fp, const char *mode);
+static int close_locale_array_files (LOCALE_ARRAY_FILES * files);
 
 static int dump_locale_alphabet (ALPHABET_DATA * ad, int dl_settings, int lower_bound, int upper_bound);
 
@@ -5211,6 +5212,8 @@ open_loclib_file (const char *file_name, const char *mode)
 static int
 open_locale_array_files (LOCALE_ARRAY_FILES * files, FILE * fp, const char *mode)
 {
+  assert (files != NULL);
+
   files->bin_fp = NULL;
   files->bin_size = 0;
 
@@ -5246,6 +5249,8 @@ static int
 close_locale_array_files (LOCALE_ARRAY_FILES * files)
 {
   int err_status = NO_ERROR;
+
+  assert (files != NULL && files->c_fp != NULL);
 
 #if !defined(WINDOWS)
   bool is_error = ferror (files->c_fp) != 0;
@@ -5296,6 +5301,9 @@ save_num_array_to_C_file (FILE * fp, LOCALE_ARRAY_FILES * files, const char *nam
   char buf[32];
   char *p;
   int i;
+
+  assert (fp != NULL && files != NULL);
+  assert (count >= 0 && (count == 0 || val != NULL));
 
   /* Step 1: write the array as C source */
   fprintf (files->c_fp, "\n" DLL_EXPORT_PREFIX "const %s %s_%s[] = {\n", type, name, suffix);

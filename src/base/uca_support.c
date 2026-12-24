@@ -125,17 +125,6 @@ struct uca_weight_key_list
   int list_count;
 };
 
-/* *INDENT-OFF* */
-/* prefix index of a weight_key_list entry: number of keys by the weights up to level lvl of the first num CEs */
-typedef struct uca_ce_prefix_index UCA_CE_PREFIX_INDEX;
-struct uca_ce_prefix_index
-{
-  int num;
-  int lvl;
-  std::unordered_map<std::string, int> key_count;
-};
-/* *INDENT-ON* */
-
 struct uca_storage
 {
   /* single code-point CE */
@@ -155,6 +144,17 @@ struct uca_storage
   char prev_file_path[PATH_MAX];
   int prev_contr_policy;
 };
+
+/* *INDENT-OFF* */
+/* prefix index of a weight_key_list entry: number of keys by the weights up to level lvl of the first num CEs */
+typedef struct uca_ce_prefix_index UCA_CE_PREFIX_INDEX;
+struct uca_ce_prefix_index
+{
+  int num;
+  int lvl;
+  std::unordered_map<std::string, int> key_count;
+};
+/* *INDENT-ON* */
 
 static UCA_STORAGE ducet = {
   NULL,
@@ -200,12 +200,6 @@ static int set_next_value_for_coll_key (LOCALE_COLLATION * lc, const UCA_COLL_KE
 static int add_opt_coll_contraction (LOCALE_COLLATION * lc, const UCA_COLL_KEY * contr_key, const unsigned int wv,
 				     bool use_expansions);
 static int compare_ce_list (UCA_COLL_CE_LIST * ce_list1, UCA_COLL_CE_LIST * ce_list2, UCA_OPTIONS * uca_opt);
-/* *INDENT-OFF* */
-static std::string make_ce_prefix (const UCA_COLL_CE_LIST *ce_list, const int num, const int lvl);
-/* *INDENT-ON* */
-static void update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff);
-static void set_ce_list (UCA_COLL_CE_LIST * ce_list, const UCA_COLL_CE_LIST * new_ce_list);
-static bool has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl);
 static void make_coll_key (UCA_COLL_KEY * key, UCA_COLL_KEY_TYPE type, const int key_id);
 static int find_contr_id (const unsigned int *cp_array, const int cp_count, UCA_STORAGE * st);
 static int find_exp_id (const unsigned int *cp_array, const int cp_count, UCA_STORAGE * st);
@@ -214,6 +208,13 @@ static int apply_tailoring_rule (TAILOR_DIR dir, UCA_COLL_KEY * anchor_key, UCA_
 static int apply_tailoring_rule_identity (UCA_COLL_KEY * key, UCA_COLL_KEY * ref_key);
 static int apply_tailoring_rule_w_dir (TAILOR_DIR dir, UCA_COLL_KEY * anchor_key, UCA_COLL_KEY * key,
 				       UCA_COLL_KEY * ref_key, T_LEVEL lvl);
+
+/* *INDENT-OFF* */
+static std::string make_ce_prefix (const UCA_COLL_CE_LIST *ce_list, const int num, const int lvl);
+/* *INDENT-ON* */
+static void update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff);
+static void set_ce_list (UCA_COLL_CE_LIST * ce_list, const UCA_COLL_CE_LIST * new_ce_list);
+static bool has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl);
 static int apply_tailoring_rules (LOCALE_COLLATION * lc);
 static int compute_weights_per_level_stats (void);
 #if 0
@@ -2432,6 +2433,9 @@ make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl)
   std::string prefix;
   int ce_index, level_index;
 
+  assert (num >= 0 && num <= MAX_UCA_EXP_CE);
+  assert (lvl > 0 && lvl <= MAX_WEIGHT_LEVELS);
+
   for (ce_index = 0; ce_index < num; ce_index++)
     {
       for (level_index = 0; level_index < lvl; level_index++)
@@ -2463,7 +2467,10 @@ update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff)
 
   for (UCA_CE_PREFIX_INDEX &index : entry->second)
     {
-      index.key_count[make_ce_prefix (ce_list, index.num, index.lvl)] += diff;
+      int &key_count = index.key_count[make_ce_prefix (ce_list, index.num, index.lvl)];
+
+      key_count += diff;
+      assert (key_count >= 0);
     }
 }
 
@@ -2479,6 +2486,8 @@ update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff)
 static void
 set_ce_list (UCA_COLL_CE_LIST * ce_list, const UCA_COLL_CE_LIST * new_ce_list)
 {
+  assert (ce_list != new_ce_list);
+
   update_ce_prefix_indexes (ce_list, -1);
   memcpy (ce_list, new_ce_list, sizeof (UCA_COLL_CE_LIST));
   update_ce_prefix_indexes (ce_list, 1);
