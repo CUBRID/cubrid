@@ -883,7 +883,7 @@ template <typename T, typename V> inline T ATOMIC_TAS_64 (volatile T *ptr, V amo
 
 /*
  * Whole-word load/store with acquire/release ordering for a 64bit trivially-copyable value, such as a struct of
- * bit-fields. ATOMIC_LOAD_64 below is integer-only and built on a read-modify-write.
+ * bit-fields. ATOMIC_LOAD_64 below is integer-only and sequentially consistent.
  */
 template <typename T> inline T ATOMIC_LOAD_64_ACQUIRE (const volatile T *ptr)
 {
