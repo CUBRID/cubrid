@@ -89,6 +89,7 @@ namespace cubthread
     , pgbuf_fix_req_cnt (0)
     , pgbuf_pg_unfix_cnt (0)
     , type (TT_NONE)
+    , pgbuf_io_read_cnt (0)
     , emulate_tid ()
     , client_id (-1)
     , tran_index (NULL_TRAN_INDEX)
@@ -157,6 +158,7 @@ namespace cubthread
     , m_px_stats (NULL)
     , m_px_orig_thread_entry (NULL)
     , m_uses_px_stats (false)
+    , internal_lob_adopts_locators (false)
     , m_pending_record_scratch ()
     , m_is_private_lru_enabled (false)
     , m_holder_anchor (NULL)
@@ -539,9 +541,9 @@ namespace cubthread
 
 #if defined (SERVER_MODE)
   void
-  entry::start_waiting ()
+  entry::start_waiting (bool steal_on_demand)
   {
-    m_slot->start_waiting ();
+    m_slot->start_waiting (steal_on_demand);
   }
 
   void
@@ -767,6 +769,12 @@ thread_prepare_resumption (cubthread::entry *thread_p, cubthread::entry::status 
       assert (suspended_reason == THREAD_CSS_QUEUE_SUSPENDED ||
 	      suspended_reason == THREAD_LOCK_SUSPENDED);
 
+      // a queue wait gave its slot back by itself
+      if (suspended_reason == THREAD_LOCK_SUSPENDED && !thread_p->m_slot)
+	{
+	  static_cast<cubthread::concurrency_slot_pool *> (holder)->end_slotless_wait ();
+	}
+
       if (timedout ||
 	  thread_p->resume_status == THREAD_RESUME_DUE_TO_INTERRUPT ||
 	  thread_p->resume_status == THREAD_RESUME_DUE_TO_SHUTDOWN)
@@ -787,14 +795,23 @@ thread_prepare_resumption (cubthread::entry *thread_p, cubthread::entry::status 
 	    }
 	  else
 	    {
-	      // 2. wait until the slot is acquired (wait time >= threshold)
+	      // 2. take a slot again (wait time >= threshold)
 	      if (thread_p->event_stats.trace_slow_query == true)
 		{
 		  start_time = thread_clock_type::now ();
 		}
 
-	      static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
-	      // if acquire_slot fails due to interrupt, this interrupt is handled within upper scope
+	      auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
+	      if (suspended_reason == THREAD_LOCK_SUSPENDED)
+		{
+		  // a granted thread owns the lock: waiting for a slot here would block every other waiter of the lock
+		  pool->acquire_slot_without_wait (thread_p);
+		}
+	      else
+		{
+		  pool->acquire_slot (thread_p);
+		  // if acquire_slot fails due to interrupt, this interrupt is handled within upper scope
+		}
 
 	      if (thread_p->event_stats.trace_slow_query == true)
 		{
@@ -1034,7 +1051,8 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
  * thread_slot_wait_begin (), thread_slot_wait_end () - around a wait on another module's condition variable: the
  *   concurrency slot is left to the slot daemon as in a lock wait, and taken back after
  *
- * Note: the daemon takes slots only from TS_WAIT entries, under the entry lock, so m_slot is read under it too.
+ * Note: the daemon takes slots only from TS_WAIT entries and from entries in a remote wait, under the entry lock, so
+ *   m_slot is read under it too.
  */
 void
 thread_slot_wait_begin (cubthread::entry *thread_p, cubthread::entry::status &status, void *&holder)
@@ -1066,12 +1084,66 @@ thread_slot_wait_end (cubthread::entry *thread_p, cubthread::entry::status statu
 	}
       else
 	{
-	  static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
+	  auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
+
+	  pool->end_slotless_wait ();
+	  pool->acquire_slot (thread_p);
 	}
     }
 #endif
   thread_p->m_status = status;
   thread_p->unlock ();
+}
+
+/*
+ * thread_slot_remote_wait_begin (), thread_slot_remote_wait_end () - around a wait for another process: an entry
+ *   keeps its concurrency slot, and the slot daemon takes it only once the wait outlasts the steal threshold while a
+ *   core of the worker pool needs a slot. the entry stays TS_RUN, so the lock manager fallback and the stop path still
+ *   count it as running; it is TS_WAIT only while it takes a slot again. an entry without a slot is left as it is
+ */
+void
+thread_slot_remote_wait_begin (cubthread::entry *thread_p, void *&holder)
+{
+  holder = nullptr;
+#if defined (SERVER_MODE)
+  thread_p->lock ();
+  if (thread_p->m_slot)
+    {
+      holder = static_cast<void *> (thread_p->m_slot->get_holder_pool ());
+      assert (holder != nullptr);
+      thread_p->start_waiting (true);
+    }
+  thread_p->unlock ();
+#endif
+}
+
+void
+thread_slot_remote_wait_end (cubthread::entry *thread_p, void *holder)
+{
+#if defined (SERVER_MODE)
+  if (holder == nullptr)
+    {
+      return;
+    }
+
+  thread_p->lock ();
+  if (thread_p->m_slot)
+    {
+      thread_p->stop_waiting ();
+    }
+  else
+    {
+      cubthread::entry::status status = thread_p->m_status;
+      auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
+
+      pool->end_slotless_wait ();
+      thread_p->m_status = cubthread::entry::status::TS_WAIT;
+      pool->acquire_slot (thread_p);
+      thread_p->m_status = status;
+      thread_p->stop_wait_clock ();
+    }
+  thread_p->unlock ();
+#endif
 }
 
 /*

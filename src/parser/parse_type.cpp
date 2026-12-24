@@ -38,6 +38,7 @@ const char *pt_generic_type_to_string (pt_generic_type_enum type)
     "GENERIC DATE TYPE",
     "GENERIC DATETIME TYPE",
     "GENERIC SEQUENCE TYPE",
+    "GENERIC LOBFILE TYPE",
     "GENERIC LOB TYPE",
     "GENERIC QUERY TYPE",    // what is this?
     "GENERIC PRIMITIVE TYPE",

@@ -372,6 +372,7 @@ struct qo_node
   PT_HINT_ENUM hint;		/* hint comment contained in given */
   bool sargable;		/* whether sargs are applicable to this node */
   bool sort_limit_candidate;	/* whether this node is a candidate for a SORT_LIMIT plan */
+  bool ordered_list;		/* a derived table whose list keeps an order (scan_is_ordered_list_source ()) */
   int snapshot_card;		/* rows of the table this node's constant sargs selected, read while
 				 * planning (qo_row_snapshot_apply ()); -1 when the pass did not apply (CBRD-27478) */
 };
@@ -407,6 +408,7 @@ struct qo_node
 #define QO_NODE_HINT(node)		(node)->hint
 #define QO_NODE_INFO_SMCLASS(node)	(node)->info[0].info->smclass
 #define QO_NODE_SORT_LIMIT_CANDIDATE(node)	(node)->sort_limit_candidate
+#define QO_NODE_ORDERED_LIST(node)	(node)->ordered_list
 
 #define QO_NODE_IS_CLASS_HIERARCHY(node)  \
   (QO_NODE_INFO(node) != NULL	\
@@ -518,6 +520,9 @@ struct qo_segment
   int idx;
   bool is_function_index;
   bool is_not_null;
+
+  /* pt_node was made for this segment (the oid name of build_graph_for_entity ()), and goes with it */
+  bool own_pt_node;
 };
 
 #define QO_SEG_ENV(seg)			(seg)->env
@@ -538,6 +543,7 @@ struct qo_segment
 #define QO_SEG_INDEX_TERMS(seg)         (seg)->index_terms
 #define QO_SEG_FUNC_INDEX(seg)		(seg)->is_function_index
 #define QO_SEG_IS_NOT_NULL(seg)		(seg)->is_not_null
+#define QO_SEG_OWN_PT_NODE(seg)		(seg)->own_pt_node
 #define OID_SEG_NAME                    "OID$"
 
 struct qo_eqclass
@@ -758,26 +764,32 @@ struct qo_term
 #define QO_TERM_MULTI_COL_CNT(t)   (t)->multi_col_cnt
 #define QO_TERM_PRED_ORDER(t)   (t)->pred_order
 
-#define QO_TERM_EQUAL_OP             1	/* is equal op ? */
-#define QO_TERM_RANGELIST            2	/* is RANGE (r1, r2, ...) ? */
-#define QO_TERM_SINGLE_PRED          4	/* is single_pred ? */
-#define QO_TERM_COPY_PT_EXPR         8	/* pt_expr is copyed ? */
-#define QO_TERM_MERGEABLE_EDGE      16	/* suitable as a m-join edge ? */
-#define QO_TERM_NON_IDX_SARG_COLL   32	/* not suitable for key range/filter */
-#define QO_TERM_MULTI_COLL_PRED     64	/* multi column && in OP, (a,b) in .. */
-#define QO_TERM_MULTI_COLL_CONST    128	/* multi column && have constant value, (a,1) in .. */
-#define QO_TERM_OR_PRED             256	/* or predicate. e.g.) a=1 or b=2 */
-#define QO_TERM_IMPLIED             512	/* join term implied by transitive closure, not from a user predicate */
-#define QO_TERM_SEL_FROM_HISTOGRAM  1024	/* selectivity computed from histograms only */
-#define QO_TERM_LIKE_DERIVED_RANGE  2048	/* range term derived from a prefix LIKE */
-#define QO_TERM_LIKE_HAS_DERIVED_RANGE 4096	/* the prefix LIKE a range was derived from */
-#define QO_TERM_OR_DERIVED          8192	/* single-spec restriction derived from a multi-spec OR factor */
-#define QO_TERM_OR_DERIVED_EXPENSIVE 16384	/* OR-derived restriction too costly to keep as a plain data filter */
-#define QO_TERM_SEL_FROM_SNAPSHOT   32768	/* join selectivity from the small side's rows (CBRD-27478) */
-#define QO_TERM_OR_DERIVED_COLUMN   65536	/* OR-derived key range on one column */
-#define QO_TERM_OR_DERIVED_ORIGIN   131072	/* OR-derived restriction an OR-derived key range is paired with */
-#define QO_TERM_MAY_WAIT            262144	/* its evaluation may wait: a stored procedure, a serial, a statistic,
-						 * a table subquery it runs (qo_is_lazy_table_subquery ()) */
+#define QO_TERM_EQUAL_OP                (1 << 0)	/* is equal op ? */
+#define QO_TERM_RANGELIST               (1 << 1)	/* is RANGE (r1, r2, ...) ? */
+#define QO_TERM_SINGLE_PRED             (1 << 2)	/* is single_pred ? */
+#define QO_TERM_COPY_PT_EXPR            (1 << 3)	/* pt_expr is copyed ? */
+#define QO_TERM_MERGEABLE_EDGE          (1 << 4)	/* suitable as a m-join edge ? */
+#define QO_TERM_NON_IDX_SARG_COLL       (1 << 5)	/* not suitable for key range/filter */
+#define QO_TERM_MULTI_COLL_PRED         (1 << 6)	/* multi column && in OP, (a,b) in .. */
+#define QO_TERM_MULTI_COLL_CONST        (1 << 7)	/* multi column && have constant value, (a,1) in .. */
+#define QO_TERM_OR_PRED                 (1 << 8)	/* or predicate. e.g.) a=1 or b=2 */
+#define QO_TERM_IMPLIED                 (1 << 9)	/* join term implied by transitive closure, not from a user
+							 * predicate */
+#define QO_TERM_SEL_FROM_HISTOGRAM      (1 << 10)	/* selectivity computed from histograms only */
+#define QO_TERM_LIKE_DERIVED_RANGE      (1 << 11)	/* range term derived from a prefix LIKE */
+#define QO_TERM_LIKE_HAS_DERIVED_RANGE  (1 << 12)	/* the prefix LIKE a range was derived from */
+#define QO_TERM_OR_DERIVED              (1 << 13)	/* single-spec restriction derived from a multi-spec OR
+							 * factor */
+#define QO_TERM_OR_DERIVED_EXPENSIVE    (1 << 14)	/* OR-derived restriction too costly to keep as a plain data
+							 * filter */
+#define QO_TERM_SEL_FROM_SNAPSHOT       (1 << 15)	/* join selectivity from the small side's rows (CBRD-27478) */
+#define QO_TERM_OR_DERIVED_COLUMN       (1 << 16)	/* OR-derived key range on one column */
+#define QO_TERM_OR_DERIVED_ORIGIN       (1 << 17)	/* OR-derived restriction an OR-derived key range is paired
+							 * with */
+#define QO_TERM_MAY_WAIT                (1 << 18)	/* its evaluation may wait: a stored procedure, a serial, a
+							 * statistic, a table subquery it runs
+							 * (qo_is_lazy_table_subquery ()) */
+#define QO_TERM_HASHABLE                (1 << 19)	/* its operands hash alike whenever it finds them equal */
 
 #define QO_TERM_IS_FLAGED(t, f)        (QO_TERM_FLAG(t) & (int) (f))
 #define QO_TERM_SET_FLAG(t, f)         QO_TERM_FLAG(t) |= (int) (f)
@@ -849,6 +861,9 @@ struct qo_partition
    */
   QO_PLAN *plan;
 
+  /* the plan kept only to drive a GROUP BY skip (qo_plan_drives_groupby_skip_only ()), which the plan above is not */
+  QO_PLAN *groupby_skip_plan;
+
   /* the starting point of this partition's join_info vector that will be allocated. */
   int M_offset;
 
@@ -863,6 +878,7 @@ struct qo_partition
 #define QO_PARTITION_DEPENDENCIES(p)	(p)->dependencies
 #define QO_PARTITION_M_OFFSET(p)	(p)->M_offset
 #define QO_PARTITION_PLAN(p)		(p)->plan
+#define QO_PARTITION_GROUPBY_SKIP_PLAN(p)	(p)->groupby_skip_plan
 #define QO_PARTITION_IDX(p)		(p)->idx
 
 typedef enum
@@ -1010,6 +1026,11 @@ struct qo_env
    */
   QO_PLANNER *planner;
 
+  /* Saved unmerged candidate while qo_planner_search () plans the merged partitions, so qo_env_free () releases it if
+   * the second search aborts via longjmp. */
+  QO_PLAN *alt_plan;
+  QO_PLANNER *alt_planner;
+
   /*
    * A JMPBUF for aborting from fatal problems.  A fatal problem for
    * the optimizer isn't necessarily a fatal problem for anyone else,
@@ -1034,6 +1055,10 @@ struct qo_env
   /* what the executor runs serially in this query block whatever the plan (qo_query_serial_level ()):
    * -1 not computed yet, else a QO_SERIAL_* value */
   int serial_level;
+
+  /* whether this query block reads the rows of a list in their order (qo_query_reads_list_in_order ()):
+   * -1 not computed yet, else 0 or 1 */
+  int reads_list_in_order;
 
   /*
    * Controls whether the plan is dumped.  There are situations like
@@ -1139,6 +1164,8 @@ extern void qo_eqclass_fprint_wrt (QO_EQCLASS *, BITSET *, FILE *);
 extern void qo_termset_fprint (QO_ENV *, BITSET *, FILE *);
 extern int qo_seg_width (QO_SEGMENT * seg);
 extern bool qo_is_equi_join_term (QO_TERM * term);
+extern QO_NODE *qo_multi_node_key_node (QO_TERM * term);
+extern bool qo_discover_partitions (QO_ENV * env, bool merge_multi_node_key);
 extern bool qo_expr_op_may_wait (PT_OP_TYPE op);
 extern bool qo_is_padding_on_cond_term (QO_TERM * term);
 extern bool qo_padding_on_cond_term_reaches (QO_TERM * term, QO_NODE * node);

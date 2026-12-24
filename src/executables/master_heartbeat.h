@@ -265,6 +265,7 @@ struct hb_cluster
   int num_ping_hosts;
   bool is_tcp_ping;		/* ping_hosts were loaded from ha_tcp_ping_hosts: ha_ping_hosts gave no host */
   int ping_timeout;		/* TCP ping only */
+  unsigned int config_version;	/* goes up when a reload replaces the node and ping host lists */
 
   HB_UI_NODE_ENTRY *ui_nodes;
   int num_ui_nodes;
@@ -426,7 +427,7 @@ extern void hb_finish_deactivate_server_info (void);
 extern int hb_start_util_process (char *args);
 
 extern void hb_enable_er_log (void);
-extern void hb_disable_er_log (int reason, const char *msg_fmt, ...);
+extern void hb_disable_er_log (int reason, const char *msg_fmt, ...) __attribute__ ((format (printf, 2, 3)));
 
 extern int hb_return_proc_state_by_fd (int sfd);
 extern bool hb_is_hang_process (int sfd);

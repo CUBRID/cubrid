@@ -33,6 +33,7 @@
 #include "parser.h"
 #include "parser_message.h"
 #include "semantic_check.h"
+#include "view_transform.h"
 #include "dbtype.h"
 #include "object_domain.h"
 #include "object_primitive.h"
@@ -60,6 +61,7 @@
 
 #include <cas_cci.h>
 #include <broker_cas_protocol.h>	/* CAS_*_DBMS_* values returned by cci_get_dbms_type */
+#include "shard_key.h"		/* the engine's LOB u_types, which cas_cci.h names otherwise or lacks */
 
 extern "C"
 {
@@ -142,6 +144,8 @@ static PT_NODE *pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 static PT_NODE *pt_bind_value_to_hostvar_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_find_attr_in_class_list (PARSER_CONTEXT * parser, PT_NODE * flat, PT_NODE * attr, bool is_spec_dummy);
 static int pt_find_class_attribute (PARSER_CONTEXT * parser, PT_NODE * cls, PT_NODE * attr);
+static PT_NODE *pt_cast_inherited_default (PARSER_CONTEXT * parser, PT_NODE * value, DB_ATTRIBUTE ** casts,
+					   int n_casts);
 static int pt_find_name_in_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name);
 static int pt_check_unique_exposed (PARSER_CONTEXT * parser, const PT_NODE * p);
 static PT_NODE *pt_common_attribute (PARSER_CONTEXT * parser, PT_NODE * p, PT_NODE * q);
@@ -195,6 +199,11 @@ static PT_NODE *pt_make_flat_list_from_data_types (PARSER_CONTEXT * parser, PT_N
 static PT_NODE *pt_undef_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_undef_names_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static void fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * const node);
+static bool pt_default_arg_names_own_attr (const PT_NODE * arg, const PT_NODE * attr, const PT_NODE * spec);
+static PT_NODE *pt_make_attribute_default_value_node (PARSER_CONTEXT * parser, DB_ATTRIBUTE * att, PT_NODE * name);
+static bool pt_residual_default_needs_si_datetime (PARSER_CONTEXT * parser, SM_ATTRIBUTE * attr, PT_NODE * stmt);
+static bool pt_class_defaults_read_statement_clock (PARSER_CONTEXT * parser, DB_OBJECT * class_obj, PT_NODE * stmt);
+static PT_NODE *pt_find_insert_default_clock (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 static PT_NODE *pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int pt_function_name_is_spec_attr (PARSER_CONTEXT * parser, PT_NODE * name, PT_BIND_NAMES_ARG * bind_arg,
@@ -210,6 +219,17 @@ static PT_NODE *pt_bind_name_to_spec (PARSER_CONTEXT * parser, PT_NODE * node, v
 static PT_NODE *pt_resolve_natural_join (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_parent, int *continue_walk);
 
 static void pt_resolve_natural_join_internal (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs);
+
+static bool pt_natural_join_attrs_have_name (NATURAL_JOIN_ATTR_INFO * attrs, const char *attr_name);
+
+static bool pt_natural_join_is_common_attr (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs,
+					    const char *attr_name);
+
+static PT_NODE *pt_natural_join_merged_column_spec (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * target,
+						    const char *attr_name, PT_NODE * last);
+
+static PT_NODE *pt_natural_join_merge_star_columns (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * join_lhs,
+						    PT_NODE * join_rhs, PT_NODE * lhs_columns, PT_NODE * rhs_columns);
 
 static PT_NODE *pt_create_pt_expr_and_node (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2);
 
@@ -281,6 +301,7 @@ static int pt_resolve_dblink_check_owner_name (PARSER_CONTEXT * parser, PT_NODE 
 static void pt_gather_dblink_colums (PARSER_CONTEXT * parser, PT_NODE * query_stmt);
 static PT_NODE *pt_dblink_remove_invisible_attrs (PARSER_CONTEXT * parser, PT_NODE * attr_list);
 static bool pt_dblink_spec_star_passes_invisible (const PT_NODE * spec);
+static const char *pt_next_printed_literal (const char **str, int *length);
 typedef struct
 {
   int norder;
@@ -493,7 +514,7 @@ pt_undef_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
    * bound in this scope (info.spec.id stays 0), so the spec_id equality below would misfire
    * on any unbound name in the value clause. A target with its columns, in the derived
    * dblink table shape, is bound, so it is checked like a local one. */
-  if (spec->info.spec.remote_server_name && !PT_SPEC_IS_DERIVED (spec))
+  if (PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (spec))
     {
       *continue_walk = PT_STOP_WALK;
       return node;
@@ -561,7 +582,7 @@ pt_undef_names_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *co
    * PT_SELECT/PT_UNION/... branch that increments *level_p for a remote target spec that is
    * not in the derived dblink table shape, so this post callback must not decrement it
    * either, or *level_p underflows. */
-  if (spec->info.spec.remote_server_name && !PT_SPEC_IS_DERIVED (spec))
+  if (PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (spec))
     {
       return node;
     }
@@ -1323,66 +1344,76 @@ pt_bind_scope (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind_arg)
 	      REMOTE_COLS *remote;
 	      PT_DBLINK_INFO *dblink_table = &table->info.dblink_table;
 
-	      if (table->info.dblink_table.is_name && table->info.dblink_table.url == NULL)
+	      /* A remote DML target in this shape can have its scope bound more than once in one
+	       * statement. A MERGE binds its target for each clause and again for the whole
+	       * statement. The columns are fetched the first time only, as each fetch connects to
+	       * the remote and asks it for the columns. */
+	      if (spec->info.spec.remote_server_name == NULL || dblink_table->remote_col_list == NULL)
 		{
-		  if (pt_resolve_dblink_server_name (parser, table, NULL) != NO_ERROR)
+		  if (table->info.dblink_table.is_name && table->info.dblink_table.url == NULL)
 		    {
+		      if (pt_resolve_dblink_server_name (parser, table, NULL) != NO_ERROR)
+			{
+			  return;
+			}
+		    }
+
+		  /* remote table's column list */
+		  rmt_tbl_cols = new (std::nothrow) S_REMOTE_TBL_COLS;
+		  if (rmt_tbl_cols == NULL)
+		    {
+		      PT_ERRORf (parser, table, "Failed to get column information for memory allocation error",
+				 ER_DBLINK);
 		      return;
 		    }
-		}
 
-	      /* remote table's column list */
-	      rmt_tbl_cols = new (std::nothrow) S_REMOTE_TBL_COLS;
-	      if (rmt_tbl_cols == NULL)
-		{
-		  PT_ERRORf (parser, table, "Failed to get column information for memory allocation error", ER_DBLINK);
-		  return;
-		}
+		  err = pt_dblink_table_get_column_defs (parser, table, rmt_tbl_cols,
+							 (spec->info.spec.flag & PT_SPEC_FLAG_DUMMY_REMOVED) != 0);
 
-	      err = pt_dblink_table_get_column_defs (parser, table, rmt_tbl_cols,
-						     (spec->info.spec.flag & PT_SPEC_FLAG_DUMMY_REMOVED) != 0);
+		  if (table->info.dblink_table.remote_table_name && *table->info.dblink_table.remote_table_name)
+		    {
+		      /* error from table-name@server */
+		      if (err < 0)
+			{
+			  goto error_exit;
+			}
 
-	      if (table->info.dblink_table.remote_table_name && *table->info.dblink_table.remote_table_name)
-		{
-		  /* error from table-name@server */
+		      if (table->info.dblink_table.cols == NULL)
+			{
+			  if (pt_remake_dblink_select_list (parser, &spec->info.spec, rmt_tbl_cols) != NO_ERROR)
+			    {
+			      if (!pt_has_error (parser))
+				{
+				  PT_ERROR (parser, table, "Failed to make select-list for dblink");
+				}
+			      goto error_exit;
+			    }
+			}
+		    }
+
+		  /* error from dblink(server, 'select ... from ...' */
 		  if (err < 0)
 		    {
 		      goto error_exit;
 		    }
 
-		  if (table->info.dblink_table.cols == NULL)
+		  /* save the column lists to free at end of parsing */
+		  remote = (REMOTE_COLS *) parser_alloc (parser, sizeof (REMOTE_COLS));
+		  if (remote == NULL)
 		    {
-		      if (pt_remake_dblink_select_list (parser, &spec->info.spec, rmt_tbl_cols) != NO_ERROR)
-			{
-			  if (!pt_has_error (parser))
-			    {
-			      PT_ERROR (parser, table, "Failed to make select-list for dblink");
-			    }
-			  goto error_exit;
-			}
+		      PT_INTERNAL_ERROR (parser, "parser_alloc");
+		      goto error_exit;
 		    }
+
+		  /* add dblink remote table's column list to Parser */
+		  remote->cols = (void *) rmt_tbl_cols;
+		  remote->next = parser->dblink_remote;
+		  parser->dblink_remote = remote;
+
+		  /* set only after the list is saved. error_exit deletes the list, and the check
+		   * above takes a set list as fetched. */
+		  dblink_table->remote_col_list = (void *) rmt_tbl_cols;
 		}
-
-	      /* error from dblink(server, 'select ... from ...' */
-	      if (err < 0)
-		{
-		  goto error_exit;
-		}
-
-	      dblink_table->remote_col_list = (void *) rmt_tbl_cols;
-
-	      /* save the column lists to free at end of parsing */
-	      remote = (REMOTE_COLS *) parser_alloc (parser, sizeof (REMOTE_COLS));
-	      if (remote == NULL)
-		{
-		  PT_INTERNAL_ERROR (parser, "parser_alloc");
-		  goto error_exit;
-		}
-
-	      /* add dblink remote table's column list to Parser */
-	      remote->cols = (void *) rmt_tbl_cols;
-	      remote->next = parser->dblink_remote;
-	      parser->dblink_remote = remote;
 
 	      table->info.dblink_table.cols =
 		parser_walk_tree (parser, table->info.dblink_table.cols, pt_bind_name_to_spec, spec, NULL, NULL);
@@ -1921,6 +1952,168 @@ pt_set_fill_default_in_path_expression (PT_NODE * node)
 }
 
 /*
+ * pt_residual_default_needs_si_datetime () - whether an attribute's residual
+ *	DEFAULT expression reads the statement clock, i.e. whether the Local
+ *	Evaluation path must synchronize SI_SYS_DATETIME before evaluating it
+ *   return: true if server time synchronization is needed
+ *   parser(in):
+ *   attr(in): attribute carrying a Compact DEFAULT Tree stream
+ *   stmt(in): the INSERT/MERGE being resolved, for error reporting
+ */
+static bool
+pt_residual_default_needs_si_datetime (PARSER_CONTEXT * parser, SM_ATTRIBUTE * attr, PT_NODE * stmt)
+{
+  const DB_DEFAULT_EXPR *default_expr = &attr->default_value.default_expr;
+  int si_requirement = PT_SI_NONE;
+
+  /* the head of the stream tells; the tree is rehydrated only by a reader that evaluates or compiles it */
+  if (pt_compact_default_tree_properties (default_expr->default_expr_tree_stream,
+					  default_expr->default_expr_tree_stream_size, NULL,
+					  &si_requirement) != NO_ERROR)
+    {
+      /* a stream this build does not read.  This probe is the statement's first reader of it, so it reports it;
+       * synchronize conservatively for the statement that is about to fail anyway. */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_DEFAULT_EXPR_STREAM, 1, attr->header.name);
+      if (!pt_has_error (parser))
+	{
+	  PT_ERRORc (parser, stmt, er_msg ());
+	}
+      return true;
+    }
+
+  return (si_requirement & PT_SI_SYS_DATETIME) != 0;
+}
+
+/*
+ * pt_class_defaults_read_statement_clock () - whether a residual DEFAULT of a class reads the statement clock
+ *   return: true if server time synchronization is needed
+ *   parser(in):
+ *   class_obj(in): the class an INSERT or MERGE fills
+ *   stmt(in): that INSERT or MERGE, for error reporting
+ */
+static bool
+pt_class_defaults_read_statement_clock (PARSER_CONTEXT * parser, DB_OBJECT * class_obj, PT_NODE * stmt)
+{
+  SM_CLASS *smclass = NULL;
+  SM_ATTRIBUTE *attr;
+
+  if (class_obj == NULL)
+    {
+      return false;
+    }
+
+  au_fetch_class_force (class_obj, &smclass, AU_FETCH_READ);
+  if (smclass == NULL)
+    {
+      return false;
+    }
+
+  /* a view also gives the DEFAULTs of the classes under it, which are not among its attributes */
+  if (sm_get_class_type (smclass) == SM_VCLASS_CT)
+    {
+      return true;
+    }
+
+  for (attr = smclass->attributes; attr != NULL; attr = (SM_ATTRIBUTE *) attr->header.next)
+    {
+      if (DB_IS_RESIDUAL_DEFAULT_EXPR (&attr->default_value.default_expr)
+	  && pt_residual_default_needs_si_datetime (parser, attr, stmt))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_find_insert_default_clock () - parser_walk_tree pre-function of pt_mark_translated_default_clock
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): bool, set when an INSERT or MERGE fills a class whose residual DEFAULT reads the clock
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_insert_default_clock (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *reads_clock = (bool *) arg;
+  PT_NODE *spec = NULL;
+
+  if (node->node_type == PT_INSERT)
+    {
+      spec = node->info.insert.spec;
+    }
+  else if (node->node_type == PT_MERGE)
+    {
+      spec = node->info.merge.into;
+    }
+
+  if (spec != NULL && spec->node_type == PT_SPEC && spec->info.spec.entity_name != NULL
+      && spec->info.spec.entity_name->node_type == PT_NAME
+      && pt_class_defaults_read_statement_clock (parser, spec->info.spec.entity_name->info.name.db_object, node))
+    {
+      *reads_clock = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_mark_translated_default_clock () - mark a translated statement for the statement clock when an INSERT or
+ *	MERGE in it fills a class whose residual DEFAULT reads the clock.  Name resolution marks only that INSERT or
+ *	MERGE, and it may be nested, or reached only through a view; the clock is fetched by the mark of the top node.
+ *   return: none
+ *   parser(in):
+ *   statement(in/out): the translated statement, or the translated condition or action of a trigger
+ */
+void
+pt_mark_translated_default_clock (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  bool reads_clock = false;
+
+  if (statement == NULL || statement->flag.si_datetime)
+    {
+      return;
+    }
+
+  (void) parser_walk_tree (parser, statement, pt_find_insert_default_clock, &reads_clock, NULL, NULL);
+  if (reads_clock)
+    {
+      statement->flag.si_datetime = 1;
+    }
+}
+
+/*
+ * pt_default_arg_names_own_attr () - whether the argument of DEFAULT (arg) in the place of attr names attr
+ *	itself: c, or t.c where t is the range variable of the target
+ *   return: true if it does
+ *   arg(in): the argument of DEFAULT
+ *   attr(in): the attribute of the place
+ *   spec(in): the target of the INSERT or MERGE
+ */
+static bool
+pt_default_arg_names_own_attr (const PT_NODE * arg, const PT_NODE * attr, const PT_NODE * spec)
+{
+  const PT_NODE *range_var = spec->info.spec.range_var;
+
+  if (arg->node_type == PT_DOT_)
+    {
+      if (arg->info.dot.arg1 == NULL || arg->info.dot.arg1->node_type != PT_NAME || range_var == NULL
+	  || pt_user_specified_name_compare (arg->info.dot.arg1->info.name.original,
+					     range_var->info.name.original) != 0)
+	{
+	  return false;
+	}
+      arg = arg->info.dot.arg2;
+    }
+
+  return (arg != NULL && arg->node_type == PT_NAME && arg->info.name.original != NULL
+	  && pt_str_compare (arg->info.name.original, attr->info.name.original, CASE_INSENSITIVE) == 0);
+}
+
+/*
  * fill_in_insert_default_function_arguments () - Fills in the argument of the
  *                                                DEFAULT function when used
  *                                                for INSERT, MERGE INSERT
@@ -1937,8 +2130,7 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
   PT_NODE *crt_attr = NULL;
   PT_NODE *crt_value = NULL;
   PT_NODE *crt_list = NULL;
-  SM_CLASS *smclass = NULL;
-  SM_ATTRIBUTE *attr = NULL;
+  PT_NODE *spec = NULL;
   PT_NODE *cls_name = NULL;
   PT_NODE *values_list = NULL;
   PT_NODE *attrs_list = NULL;
@@ -1949,16 +2141,17 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
    * client-side evaluation path uses the cached default value. */
   if (node->node_type == PT_INSERT)
     {
-      cls_name = node->info.insert.spec->info.spec.entity_name;
+      spec = node->info.insert.spec;
       values_list = node->info.insert.value_clauses;
       attrs_list = node->info.insert.attr_list;
     }
   else
     {
-      cls_name = node->info.merge.into->info.spec.entity_name;
+      spec = node->info.merge.into;
       values_list = node->info.merge.insert.value_clauses;
       attrs_list = node->info.merge.insert.attr_list;
     }
+  cls_name = spec->info.spec.entity_name;
 
   if (cls_name == NULL)
     {
@@ -1966,20 +2159,13 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
       return;
     }
 
-  au_fetch_class_force (cls_name->info.name.db_object, &smclass, AU_FETCH_READ);
-  if (smclass)
+  /* a residual DEFAULT expression referencing the statement clock needs the server time synchronized before the
+   * Local Evaluation path evaluates it */
+  if (pt_class_defaults_read_statement_clock (parser, cls_name->info.name.db_object, node))
     {
-      for (attr = smclass->attributes; attr != NULL; attr = (SM_ATTRIBUTE *) attr->header.next)
-	{
-	  if (DB_IS_DEFAULT_DATETIME_EXPR (attr->default_value.default_expr.default_expr_type)
-	      || DB_IS_DEFAULT_UUID_TIMEBASE_EXPR (attr->default_value.default_expr.default_expr_type))
-	    {
-	      node->flag.si_datetime = true;
-	      db_make_null (&parser->sys_datetime);
-	      db_make_null (&parser->sys_epochtime);
-	      break;
-	    }
-	}
+      node->flag.si_datetime = true;
+      db_make_null (&parser->sys_datetime);
+      db_make_null (&parser->sys_epochtime);
     }
 
   for (crt_list = values_list; crt_list != NULL; crt_list = crt_list->next)
@@ -2018,6 +2204,7 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
 
 	      crt_value->info.expr.op = PT_DEFAULTF;
 	      crt_value->info.expr.arg1 = parser_copy_tree (parser, crt_attr);
+	      crt_value->flag.is_own_default = 1;
 
 	      if (crt_value->info.expr.arg1 == NULL)
 		{
@@ -2061,6 +2248,11 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
 		}
 	      if (crt_value->info.expr.arg1 != NULL)
 		{
+		  /* DEFAULT (c) or DEFAULT (t.c) in the place of c is the DEFAULT of its own column too */
+		  if (pt_default_arg_names_own_attr (crt_value->info.expr.arg1, crt_attr, spec))
+		    {
+		      crt_value->flag.is_own_default = 1;
+		    }
 		  continue;
 		}
 	      crt_arg = parser_copy_tree (parser, crt_attr);
@@ -2070,6 +2262,7 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
 		  return;
 		}
 	      crt_value->info.expr.arg1 = crt_arg;
+	      crt_value->flag.is_own_default = 1;
 	      pt_set_fill_default_in_path_expression (crt_arg);
 	    }
 	}
@@ -2461,6 +2654,11 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	  node->type_enum = node->info.query.q.select.list->type_enum;
 	  if (node->info.query.q.select.list->data_type)
 	    {
+	      /* CBRD-27976: a select resolved again (a copy of a resolved statement, bound for one execution) has one */
+	      if (node->data_type)
+		{
+		  parser_free_tree (parser, node->data_type);
+		}
 	      node->data_type = parser_copy_tree_list (parser, node->info.query.q.select.list->data_type);
 	    }
 	}
@@ -3028,11 +3226,16 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	PT_NODE *arg1, *arg2;
 	PT_NODE *select_node = NULL, *order_by_link = NULL;
 	int index_of_order_by_link = -1;
+	PT_EXTRA_SPECS_FRAME *save_spec_frames = bind_arg->spec_frames;
+
+	/* break links to current scopes to bind_names in the WITH_CLAUSE, as PT_SELECT does */
+	bind_arg->scopes = NULL;
+	bind_arg->spec_frames = NULL;
+	pt_bind_names_in_with_clause (parser, node, bind_arg);
 
 	/* treat this just like a select with no from, so that we can properly get correlation level of sub-queries. */
 	bind_arg->scopes = &scopestack;
-
-	pt_bind_names_in_with_clause (parser, node, bind_arg);
+	bind_arg->spec_frames = save_spec_frames;
 
 	/* change order by link in UNION/INTERSECTION/DIFFERENCE query into the tail of first select query's order by
 	 * list for bind names (It will be restored after bind names.) */
@@ -3339,7 +3542,9 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
       break;
 
     case PT_MERGE:
-      if (node->info.merge.into->info.spec.remote_server_name)
+      /* the remote resolves a remote target's names, unless the target has its columns in the
+       * derived dblink table shape. Then they are resolved here, as a local target's are. */
+      if (PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (node->info.merge.into))
 	{
 	  ;
 	}
@@ -3350,7 +3555,26 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	      /* resolve missing attr_list as star */
 	      if (!node->info.merge.insert.attr_list)
 		{
+		  /* A remote target here is in the derived dblink table shape (see above).
+		   * Such a spec gets its columns only when its scope is bound, so bind it
+		   * before the star is expanded. */
+		  if (node->info.merge.into->info.spec.remote_server_name)
+		    {
+		      scopestack.specs = node->info.merge.into;
+		      bind_arg->scopes = &scopestack;
+		      spec_frame.next = bind_arg->spec_frames;
+		      spec_frame.extra_specs = NULL;
+		      bind_arg->spec_frames = &spec_frame;
+		      pt_bind_scope (parser, bind_arg);
+		      if (pt_has_error (parser))
+			{
+			  node = NULL;
+			  *continue_walk = PT_STOP_WALK;
+			  break;
+			}
+		    }
 		  node->info.merge.insert.attr_list = pt_resolve_star (parser, node->info.merge.into, NULL);
+		  node->info.merge.flags |= PT_MERGE_INFO_INSERT_COLUMNS_FILLED;
 		  if (parser->flag.is_parsing_static_sql)
 		    {
 		      pt_record_static_sql_star (parser, PT_SS_MERGE_INSERT_COLUMNS, -1,
@@ -3401,7 +3625,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	  break;
 	}
 
-      if (node->info.merge.into->info.spec.remote_server_name == NULL)
+      if (!PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (node->info.merge.into))
 	{
 	  parser_walk_leaves (parser, node, pt_bind_names, bind_arg, pt_bind_names_post, bind_arg);
 	}
@@ -3616,12 +3840,19 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
     case PT_DOT_:
       {
 	PT_NODE *temp;
+	bool is_user_schema_routine;
+
+	/* pt_bind_name_or_path_in_scope () frees node when it binds a qualified column such as ta.ca, and returns NULL if
+	 * a later outer join check fails, so decide whether node is a user schema routine call before the call */
+	is_user_schema_routine = (node->info.dot.arg1 != NULL && node->info.dot.arg2 != NULL
+				  && PT_CHECK_USER_SCHEMA_PROCEDURE_OR_FUNCTION (node));
+
 	temp = pt_bind_name_or_path_in_scope (parser, bind_arg, node);
 	if (temp)
 	  {
 	    node = temp;
 	  }
-	else if (PT_CHECK_USER_SCHEMA_PROCEDURE_OR_FUNCTION (node))
+	else if (is_user_schema_routine)
 	  {
 	    /*
 	     * when (dot.arg1->node_type == PT_NAME) && (dot.arg2->node_type == PT_FUNCTION),
@@ -3993,6 +4224,42 @@ pt_bind_values_to_hostvars (PARSER_CONTEXT * parser, PT_NODE * node)
 }				/* pt_bind_values_to_hostvars */
 
 /*
+ * pt_make_attribute_default_value_node () - Builds the PT_NODE a Default
+ *	Reference (the DEFAULT keyword used as a value) resolves to for one
+ *	attribute: the rehydrated Compact DEFAULT Tree for a residual DEFAULT
+ *	expression, or a PT_VALUE of the stored value for a plain literal or
+ *	Expression-Derived Literal.
+ *
+ * return      : default value node or NULL on error
+ * parser (in) : parser context
+ * att (in)    : resolved attribute
+ * name (in)   : the PT_NAME being resolved, for error reporting
+ */
+static PT_NODE *
+pt_make_attribute_default_value_node (PARSER_CONTEXT * parser, DB_ATTRIBUTE * att, PT_NODE * name)
+{
+  const DB_DEFAULT_EXPR *default_expr = &att->default_value.default_expr;
+  PT_NODE *node;
+
+  if (DB_IS_RESIDUAL_DEFAULT_EXPR (default_expr))
+    {
+      /* residual DEFAULT expression: the reference evaluates at execution time, so it gets the rehydrated
+       * tree (its nodes carry do_not_fold, keeping generic constant folding from freezing it).  The CDT
+       * registry decodes the stream once per attribute and shares the tree; every reference takes its own
+       * copy, because the DEFAULTF fold and the release of the reference node both assume ownership. */
+      return pt_cdt_registry_tree_copy (parser, att, name, NULL);
+    }
+
+  /* a plain literal or Expression-Derived Literal rebuilds from its stored value */
+  node = pt_dbval_to_value (parser, &att->default_value.value);
+  if (node != NULL && TP_DOMAIN_TYPE (att->domain) == DB_TYPE_ENUMERATION)
+    {
+      node->data_type = pt_domain_to_data_type (parser, att->domain);
+    }
+  return node;
+}
+
+/*
  * pt_resolve_default_value () - Fills PT_NAME node with default value
  *
  * return      : error code
@@ -4037,30 +4304,16 @@ pt_resolve_default_value (PARSER_CONTEXT * parser, PT_NODE * name)
       return ER_FAILED;
     }
 
-  if (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE)
+  name->info.name.default_value = pt_make_attribute_default_value_node (parser, att, name);
+  if (name->info.name.default_value == NULL)
     {
-      /* if the default value is an expression, make a node for it */
-      name->info.name.default_value =
-	pt_make_default_value_tree_from_default_expr (parser, &att->default_value.default_expr);
-      if (name->info.name.default_value == NULL)
+      /* a rehydration failure reports its own cause; allocation failure is the
+       * remaining undiagnosed one */
+      if (!pt_has_error (parser))
 	{
 	  PT_ERRORm (parser, name, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-	  return ER_FAILED;
 	}
-    }
-  else
-    {
-      /* just set the default value */
-      name->info.name.default_value = pt_dbval_to_value (parser, &att->default_value.value);
-      if (name->info.name.default_value == NULL)
-	{
-	  PT_ERRORm (parser, name, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-	  return ER_FAILED;
-	}
-      if (TP_DOMAIN_TYPE (att->domain) == DB_TYPE_ENUMERATION)
-	{
-	  name->info.name.default_value->data_type = pt_domain_to_data_type (parser, att->domain);
-	}
+      return ER_FAILED;
     }
 
   PT_NAME_INFO_SET_FLAG (name, PT_NAME_INFO_FILL_DEFAULT);
@@ -4151,34 +4404,47 @@ pt_find_attr_in_class_list (PARSER_CONTEXT * parser, PT_NODE * flat, PT_NODE * a
 
       if (PT_NAME_INFO_IS_FLAGED (attr, PT_NAME_INFO_FILL_DEFAULT))
 	{
+	  DB_ATTRIBUTE *default_att = att;
+	  DB_ATTRIBUTE *casts[MQ_MAX_DEFAULT_CASTS];
+	  int n_casts = 0;
+	  bool is_view_attr;
+
 	  if (attr->info.name.default_value != NULL)
 	    {
 	      /* default value was already set */
 	      return 1;
 	    }
-	  if (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE)
+	  if (!SM_DEFAULT_SUPPLIES_VALUE (&att->default_value) && db_is_vclass (db) > 0)
 	    {
-	      /* if the default value is an expression, make a node for it */
-	      attr->info.name.default_value =
-		pt_make_default_value_tree_from_default_expr (parser, &att->default_value.default_expr);
-	      if (attr->info.name.default_value == NULL)
+	      /* a view attribute without a DEFAULT of its own takes that of the attribute it selects */
+	      default_att = mq_fetch_default_attribute (parser, db, att, &is_view_attr, casts, &n_casts);
+	      if (default_att == NULL)
 		{
-		  PT_ERRORm (parser, attr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  return 0;
+		  default_att = att;
 		}
 	    }
-	  else
+	  attr->info.name.default_value = pt_make_attribute_default_value_node (parser, default_att, attr);
+	  if (attr->info.name.default_value == NULL)
 	    {
-	      /* just set the default value */
-	      attr->info.name.default_value = pt_dbval_to_value (parser, &att->default_value.value);
+	      if (!pt_has_error (parser))
+		{
+		  PT_ERRORm (parser, attr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		}
+	      return 0;
+	    }
+
+	  /* the views on the way take the DEFAULT as a value of theirs; this attribute converts it as it does a value */
+	  if (n_casts > 0 && casts[n_casts - 1] == att)
+	    {
+	      n_casts--;
+	    }
+	  if (n_casts > 0 && attr->info.name.default_value->type_enum != PT_TYPE_NULL)
+	    {
+	      attr->info.name.default_value =
+		pt_cast_inherited_default (parser, attr->info.name.default_value, casts, n_casts);
 	      if (attr->info.name.default_value == NULL)
 		{
-		  PT_INTERNAL_ERROR (parser, "resolution");
 		  return 0;
-		}
-	      if (TP_DOMAIN_TYPE (att->domain) == DB_TYPE_ENUMERATION)
-		{
-		  attr->info.name.default_value->data_type = pt_domain_to_data_type (parser, att->domain);
 		}
 	    }
 	}
@@ -4187,6 +4453,55 @@ pt_find_attr_in_class_list (PARSER_CONTEXT * parser, PT_NODE * flat, PT_NODE * a
     }
   attr->info.name.spec_id = flat->info.name.spec_id;
   return 1;
+}
+
+/*
+ * pt_cast_inherited_default () - make the DEFAULT that a view attribute takes a value of the attributes on its way up
+ *   return: the DEFAULT in its casts, NULL on error
+ *   parser(in): the parser context
+ *   value(in): the DEFAULT
+ *   casts(in): the attributes, from the bottom up (mq_fetch_default_attribute ())
+ *   n_casts(in): the number of casts
+ */
+static PT_NODE *
+pt_cast_inherited_default (PARSER_CONTEXT * parser, PT_NODE * value, DB_ATTRIBUTE ** casts, int n_casts)
+{
+  PT_NODE *data_type;
+  PT_TYPE_ENUM type;
+  int i;
+
+  for (i = 0; i < n_casts; i++)
+    {
+      /* of a collection, the types of its elements, none if it has none */
+      type = pt_db_to_type_enum (TP_DOMAIN_TYPE (casts[i]->domain));
+      data_type = pt_domain_to_data_type (parser, casts[i]->domain);
+      if (data_type == NULL && !PT_IS_COLLECTION_TYPE (type))
+	{
+	  parser_free_tree (parser, value);
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return NULL;
+	}
+      if (PT_IS_COLLECTION_TYPE (type))
+	{
+	  value = pt_wrap_with_cast_op (parser, value, type, 0, 0, data_type);
+	}
+      else
+	{
+	  value = pt_wrap_with_cast_op (parser, value, type, data_type->info.data_type.precision,
+					data_type->info.data_type.dec_precision, data_type);
+	}
+      if (data_type != NULL)
+	{
+	  parser_free_tree (parser, data_type);
+	}
+      if (value == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return NULL;
+	}
+    }
+
+  return value;
 }
 
 /*
@@ -5185,46 +5500,83 @@ pt_get_all_json_table_attributes_and_types (PARSER_CONTEXT * parser, PT_NODE * j
 #define DBLINK_ATTR_PRECISION (4)
 #define DBLINK_ATTR_CLASS_NAME (11)
 
-static PT_TYPE_ENUM pt_type[CCI_U_TYPE_LAST + 1] = {
-  PT_TYPE_NULL,
-  PT_TYPE_CHAR,
-  PT_TYPE_VARCHAR,
-  /* TODO:
-   * PT_TYPE_NCHAR and PT_TYPE_VARNCHAR will no longer be used(NCHAR was deprecated).
-   * CCI_U_TYPE_NCHAR and CCI_U_TYPE_VARNCHAR will no longer be used(NCHAR was deprecated).
-   * However, to maintain compatibility with previous versions, the enum list will be preserved.
-   */
-  PT_TYPE_NULL,			// PT_TYPE_NCHAR  for CCI_U_TYPE_NCHAR
-  PT_TYPE_NULL,			// PT_TYPE_VARNCHAR for CCI_U_TYPE_VARNCHAR
-
-  PT_TYPE_BIT,
-  PT_TYPE_VARBIT,
-  PT_TYPE_NUMERIC,
-  PT_TYPE_INTEGER,
-  PT_TYPE_SMALLINT,
-  PT_TYPE_MONETARY,
-  PT_TYPE_FLOAT,
-  PT_TYPE_DOUBLE,
-  PT_TYPE_DATE,
-  PT_TYPE_TIME,
-  PT_TYPE_TIMESTAMP,
-  PT_TYPE_SET,
-  PT_TYPE_MULTISET,
-  PT_TYPE_SEQUENCE,
-  PT_TYPE_OBJECT,
-  PT_TYPE_RESULTSET,
-  PT_TYPE_BIGINT,
-  PT_TYPE_DATETIME,
-  PT_TYPE_BLOB,
-  PT_TYPE_CLOB,
-  PT_TYPE_ENUMERATION,
-  PT_TYPE_SMALLINT,
-  PT_TYPE_INTEGER, PT_TYPE_BIGINT, PT_TYPE_TIMESTAMPTZ, PT_TYPE_TIMESTAMPLTZ, PT_TYPE_DATETIMETZ, PT_TYPE_DATETIMELTZ,
-  /* Disabled type */
-  PT_TYPE_NA,			/* CCI_U_TYPE_TIMETZ, internal only */
-  /* end of disabled types */
-  PT_TYPE_JSON
-};
+/* the PT type of a remote column of this u_type; by name: CCI_U_TYPE_* are the bundled CCI's (cas_cci.h, develop's
+ * numbers 0..34), which lacks BFILE/CFILE, so the LOBs go by the engine's SHARD_U_TYPE_* */
+static PT_TYPE_ENUM
+pt_dblink_utype_to_pt_type (int utype)
+{
+  switch (utype)
+    {
+    case CCI_U_TYPE_CHAR:
+      return PT_TYPE_CHAR;
+    case CCI_U_TYPE_STRING:
+      return PT_TYPE_VARCHAR;
+    case CCI_U_TYPE_BIT:
+      return PT_TYPE_BIT;
+    case CCI_U_TYPE_VARBIT:
+      return PT_TYPE_VARBIT;
+    case CCI_U_TYPE_NUMERIC:
+      return PT_TYPE_NUMERIC;
+    case CCI_U_TYPE_INT:
+    case CCI_U_TYPE_UINT:
+      return PT_TYPE_INTEGER;
+    case CCI_U_TYPE_SHORT:
+    case CCI_U_TYPE_USHORT:
+      return PT_TYPE_SMALLINT;
+    case CCI_U_TYPE_MONETARY:
+      return PT_TYPE_MONETARY;
+    case CCI_U_TYPE_FLOAT:
+      return PT_TYPE_FLOAT;
+    case CCI_U_TYPE_DOUBLE:
+      return PT_TYPE_DOUBLE;
+    case CCI_U_TYPE_DATE:
+      return PT_TYPE_DATE;
+    case CCI_U_TYPE_TIME:
+      return PT_TYPE_TIME;
+    case CCI_U_TYPE_TIMESTAMP:
+      return PT_TYPE_TIMESTAMP;
+    case CCI_U_TYPE_SET:
+      return PT_TYPE_SET;
+    case CCI_U_TYPE_MULTISET:
+      return PT_TYPE_MULTISET;
+    case CCI_U_TYPE_SEQUENCE:
+      return PT_TYPE_SEQUENCE;
+    case CCI_U_TYPE_OBJECT:
+      return PT_TYPE_OBJECT;
+    case CCI_U_TYPE_RESULTSET:
+      return PT_TYPE_RESULTSET;
+    case CCI_U_TYPE_BIGINT:
+    case CCI_U_TYPE_UBIGINT:
+      return PT_TYPE_BIGINT;
+    case CCI_U_TYPE_DATETIME:
+      return PT_TYPE_DATETIME;
+    case SHARD_U_TYPE_BFILE:
+      return PT_TYPE_BFILE;
+    case SHARD_U_TYPE_CFILE:
+      return PT_TYPE_CFILE;
+    case SHARD_U_TYPE_BLOB:
+      return PT_TYPE_BLOB;
+    case SHARD_U_TYPE_CLOB:
+      return PT_TYPE_CLOB;
+    case CCI_U_TYPE_ENUM:
+      return PT_TYPE_ENUMERATION;
+    case CCI_U_TYPE_TIMESTAMPTZ:
+      return PT_TYPE_TIMESTAMPTZ;
+    case CCI_U_TYPE_TIMESTAMPLTZ:
+      return PT_TYPE_TIMESTAMPLTZ;
+    case CCI_U_TYPE_DATETIMETZ:
+      return PT_TYPE_DATETIMETZ;
+    case CCI_U_TYPE_DATETIMELTZ:
+      return PT_TYPE_DATETIMELTZ;
+    case CCI_U_TYPE_TIMETZ:
+      return PT_TYPE_NA;	/* internal only */
+    case CCI_U_TYPE_JSON:
+      return PT_TYPE_JSON;
+    default:
+      /* NULL, the deprecated NCHAR/VARNCHAR and an unknown type */
+      return PT_TYPE_NULL;
+    }
+}
 
 static T_CCI_U_TYPE
 pt_dblink_get_basic_utype (T_CCI_U_EXT_TYPE u_ext_type)
@@ -5258,7 +5610,7 @@ pt_dblink_remote_col_type (const S_REMOTE_COL_ATTR * attr)
     }
 
   /* it needs to convert ext type to CCI_U_TYPE */
-  return pt_type[pt_dblink_get_basic_utype (attr->type_idx)];
+  return pt_dblink_utype_to_pt_type (pt_dblink_get_basic_utype (attr->type_idx));
 }
 
 /* A remote column of this type cannot be read through DBLink.
@@ -5269,6 +5621,8 @@ pt_dblink_type_is_unreadable (PT_TYPE_ENUM type)
 {
   switch (type)
     {
+    case PT_TYPE_BFILE:
+    case PT_TYPE_CFILE:
     case PT_TYPE_BLOB:
     case PT_TYPE_CLOB:
     case PT_TYPE_OBJECT:
@@ -6688,6 +7042,8 @@ pt_get_resolution (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind_arg, PT_NOD
   PT_NODE *unique_entity, *path_correlation;
   PT_NODE *temp;
   PT_NODE *reserved_name = NULL;
+  PT_NODE *merged_spec;
+  bool is_natural_join_merged = false;
   PT_FLAT_SPEC_INFO info;
 
   if (!in_node)
@@ -6778,11 +7134,50 @@ pt_get_resolution (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind_arg, PT_NOD
 
 	      if (savespec)
 		{
+		  /* The common columns of a natural join are merged into one column, which an unqualified name
+		   * refers to. Otherwise the name is ambiguous. */
+		  merged_spec =
+		    pt_natural_join_merged_column_spec (parser, scope, spec, in_node->info.name.original, NULL);
+		  if (merged_spec == pt_natural_join_merged_column_spec (parser, scope, savespec,
+									 in_node->info.name.original, NULL))
+		    {
+		      savespec = merged_spec;
+		      is_natural_join_merged = true;
+		      continue;
+		    }
+
 		  PT_ERRORmf (parser, in_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_AMBIGUOUS_REF_TO,
 			      in_node->info.name.original);
 		  return NULL;
 		}
 	      savespec = spec;
+	    }
+	}
+
+      if (savespec && is_natural_join_merged)
+	{
+	  /* bind the name again to the spec of the merged column, not to the last spec searched above */
+	  in_node->info.name.spec_id = 0;
+	  in_node->type_enum = PT_TYPE_NONE;
+	  in_node->etc = NULL;
+	  if (in_node->data_type != NULL)
+	    {
+	      parser_free_tree (parser, in_node->data_type);
+	      in_node->data_type = NULL;
+	    }
+	  /* the attribute search keeps a default value already set, e.g. for DEFAULT (c) */
+	  if (in_node->info.name.default_value != NULL)
+	    {
+	      parser_free_tree (parser, in_node->info.name.default_value);
+	      in_node->info.name.default_value = NULL;
+	    }
+
+	  if (!pt_find_name_in_spec (parser, savespec, in_node))
+	    {
+	      assert (false);
+	      PT_ERRORmf (parser, in_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_AMBIGUOUS_REF_TO,
+			  in_node->info.name.original);
+	      return NULL;
 	    }
 	}
 
@@ -7472,6 +7867,70 @@ pt_find_entity (PARSER_CONTEXT * parser, const PT_NODE * scope, UINTPTR id)
 	}
     }
   return NULL;
+}
+
+/*
+ * pt_find_click_counter_spec () - find the spec of a click counter target
+ *   return: the spec, or NULL if it is not in the FROM of the query, of a branch of the set operation, or of a
+ *	     derived table in the FROM
+ *   parser(in): the parser context
+ *   query(in): the query that holds the click counter in its SELECT list
+ *   arg(in): the argument of the click counter, a name or a path expression
+ *
+ * Note: the spec of a selector variable, as y in x.r{y}, is replaced in the FROM by a placeholder, and the path spec
+ *       of x is returned for it.
+ *       A derived table is searched because mq_rewrite () can move the query of a click counter into a derived table.
+ */
+PT_NODE *
+pt_find_click_counter_spec (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * arg)
+{
+  PT_NODE *from, *spec;
+  UINTPTR spec_id;
+
+  switch (query->node_type)
+    {
+    case PT_SELECT:
+      if (arg->node_type == PT_NAME)
+	{
+	  spec_id = arg->info.name.spec_id;
+	}
+      else if (arg->node_type == PT_DOT_)
+	{
+	  spec_id = arg->info.dot.arg2->info.name.spec_id;
+	}
+      else
+	{
+	  return NULL;
+	}
+
+      from = query->info.query.q.select.from;
+      spec = pt_find_entity (parser, from, spec_id);
+      if (spec != NULL && spec->info.spec.derived_table_type == PT_IS_WHACKED_SPEC)
+	{
+	  spec = pt_find_path_entity (parser, from, spec);
+	}
+      for (; spec == NULL && from != NULL; from = from->next)
+	{
+	  if (from->info.spec.derived_table != NULL && from->info.spec.derived_table_type == PT_IS_SUBQUERY)
+	    {
+	      spec = pt_find_click_counter_spec (parser, from->info.spec.derived_table, arg);
+	    }
+	}
+      return spec;
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      spec = pt_find_click_counter_spec (parser, query->info.query.q.union_.arg1, arg);
+      if (spec == NULL)
+	{
+	  spec = pt_find_click_counter_spec (parser, query->info.query.q.union_.arg2, arg);
+	}
+      return spec;
+
+    default:
+      return NULL;
+    }
 }
 
 /*
@@ -8329,6 +8788,8 @@ pt_resolve_star (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * attr)
   PT_NODE *flat_list;
   PT_NODE *flat, *spec_att, *class_att, *attr_name, *range, *result = NULL;
   PT_NODE *spec = from;
+  PT_NODE *prev_spec = NULL;
+  PT_NODE *natural_cols = NULL;	/* columns of the natural join operands not yet attached to result */
 
   if (PT_SHOULD_BIND_RESERVED_NAME (from))
     {
@@ -8348,6 +8809,7 @@ pt_resolve_star (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * attr)
       else if (spec->info.spec.join_type == PT_JOIN_SEMI || spec->info.spec.join_type == PT_JOIN_ANTI)
 	{
 	  /* SELECT * : SEMI / ANTI inner columns are not part of the output (right columns are not referenceable) */
+	  prev_spec = spec;
 	  spec = spec->next;
 	  continue;
 	}
@@ -8436,27 +8898,31 @@ pt_resolve_star (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * attr)
 	  attr_name = attr_name->next;
 	}
 
-      if (result)
+      if (attr == NULL && spec->info.spec.natural && prev_spec != NULL)
 	{
-	  /* attach spec_att to end of result */
-	  attr_name = result;
-	  while (attr_name->next)
+	  /* SELECT * : a natural join outputs each common column once */
+	  natural_cols = pt_natural_join_merge_star_columns (parser, from, prev_spec, spec, natural_cols, spec_att);
+	  if (pt_has_error (parser))
 	    {
-	      attr_name = attr_name->next;
+	      return NULL;
 	    }
-	  attr_name->next = spec_att;
 	}
       else
 	{
-	  result = spec_att;
+	  /* attach the columns of the previous natural join operands to end of result */
+	  result = parser_append_node (natural_cols, result);
+	  natural_cols = spec_att;
 	}
 
       if (attr)
 	{
 	  break;
 	}
+      prev_spec = spec;
       spec = spec->next;
     }
+
+  result = parser_append_node (natural_cols, result);
 
   return result;
 }
@@ -8484,8 +8950,12 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *rest_attrs = NULL, *rest_values = NULL;
   DB_OBJECT *db_obj = NULL;
   SM_ATTRIBUTE *db_attributes = NULL, *db_attr = NULL;
+  MQ_DEFAULT_LOOKUP lookup;
   int is_values, is_vclass = 0;
   int is_subqery;
+
+  /* the views on the way are read once for all the attributes */
+  mq_init_default_lookup (&lookup, parser);
 
   if (!statement || statement->node_type != PT_INSERT)
     {
@@ -8539,12 +9009,10 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
   for (db_attr = db_attributes; db_attr; db_attr = db_attribute_next (db_attr))
     {
       const char *name = db_attr->header.name;
-
-      if (db_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
-	  && DB_IS_NULL (&db_attr->default_value.value))
-	{
-	  continue;
-	}
+      SM_ATTRIBUTE *default_attr = db_attr;
+      DB_ATTRIBUTE *casts[MQ_MAX_DEFAULT_CASTS];
+      int n_casts = 0;
+      bool is_view_attr;
 
       for (attr = attr_list; attr; attr = attr->next)
 	{
@@ -8555,6 +9023,22 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
       if (!attr)
 	{
+	  if (!SM_DEFAULT_SUPPLIES_VALUE (&db_attr->default_value))
+	    {
+	      /* the attribute takes the DEFAULT of the attribute it selects. The real class gives its own to an
+	       * attribute that the translated statement leaves out, unless it has to go in as a value of an attribute
+	       * on the way; that of a view on the way has to be given here. */
+	      default_attr = mq_lookup_default_attribute (&lookup, db_obj, db_attr, &is_view_attr, casts, &n_casts);
+	      if (default_attr == NULL)
+		{
+		  continue;
+		}
+	      if (!is_view_attr && (!SM_DEFAULT_SUPPLIES_VALUE (&default_attr->default_value) || n_casts == 0))
+		{
+		  continue;
+		}
+	    }
+
 	  /* create attribute & default value and update rest_lists */
 	  attr = parser_new_node (parser, PT_NAME);
 	  if (!attr)
@@ -8596,10 +9080,17 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  if (is_subqery)
 	    {
-	      PT_NODE *val = pt_sm_attribute_default_value_to_node (parser, db_attr);
+	      PT_NODE *val = pt_sm_attribute_default_value_to_node (parser, default_attr);
 	      if (!val)
 		{
 		  /* error was already handled */
+		  goto error;
+		}
+
+	      /* the DEFAULT of the attribute below goes in as a value of the attributes on the way, as in DEFAULT (name) */
+	      val = pt_cast_inherited_default (parser, val, casts, n_casts);
+	      if (val == NULL)
+		{
 		  goto error;
 		}
 
@@ -8614,6 +9105,8 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	}
     }
+
+  mq_clear_default_lookup (&lookup);
 
   if (!rest_attrs || !rest_values)
     {
@@ -8647,6 +9140,7 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
   return statement;
 
 error:
+  mq_clear_default_lookup (&lookup);
   if (rest_attrs)
     {
       parser_free_tree (parser, rest_attrs);
@@ -9226,6 +9720,99 @@ pt_str_compare (const char *p, const char *q, CASE_SENSITIVENESS case_flag)
     }
 }
 
+/*
+ * pt_next_printed_literal () - find the next string literal in a printed expression
+ *   return: first byte of the literal after its opening quote, or NULL when there is none
+ *   str(in/out): position to search from; moved past the literal
+ *   length(out): length of the literal without its quotes
+ */
+static const char *
+pt_next_printed_literal (const char **str, int *length)
+{
+  const char *p = *str;
+  const char *start;
+
+  for (; *p != '\0'; p++)
+    {
+      if (*p == '[')
+	{
+	  const char *close = strchr (p + 1, ']');
+	  if (close == NULL)
+	    {
+	      break;
+	    }
+	  p = close;
+	}
+      else if (*p == '\'')
+	{
+	  start = ++p;
+	  for (; *p != '\0'; p++)
+	    {
+	      if (*p == '\'')
+		{
+		  if (p[1] != '\'')
+		    {
+		      break;
+		    }
+		  p++;
+		}
+	    }
+	  *length = (int) (p - start);
+	  *str = (*p == '\0') ? p : p + 1;
+	  return start;
+	}
+    }
+
+  *str = p + strlen (p);
+  return NULL;
+}
+
+/*
+ * pt_str_compare_print () - compare two printed expressions, ignoring case except inside string literals
+ *   return: 0 if they are the same expression, 1 if not
+ *   p(in): A printed expression
+ *   q(in): A printed expression
+ */
+int
+pt_str_compare_print (const char *p, const char *q)
+{
+  const char *p_literal, *q_literal;
+  int p_length, q_length;
+
+  if (!p && !q)
+    {
+      return 0;
+    }
+  if (!p || !q)
+    {
+      return 1;
+    }
+
+  if (intl_identifier_casecmp (p, q) != 0)
+    {
+      return 1;
+    }
+
+  if (strchr (p, '\'') == NULL)
+    {
+      return 0;
+    }
+
+  /* relies on pt_append_quoted_string () doubling quotes and pt_append_name () bracketing names */
+  do
+    {
+      p_literal = pt_next_printed_literal (&p, &p_length);
+      q_literal = pt_next_printed_literal (&q, &q_length);
+      if (p_literal == NULL || q_literal == NULL)
+	{
+	  return (p_literal == q_literal) ? 0 : 1;
+	}
+    }
+  while (p_length == q_length && memcmp (p_literal, q_literal, p_length) == 0);
+
+  return 1;
+}
+
 int
 pt_user_specified_name_compare (const char *p, const char *q)
 {
@@ -9772,6 +10359,26 @@ pt_create_pt_name (PARSER_CONTEXT * parser, PT_NODE * spec, NATURAL_JOIN_ATTR_IN
     {
       PT_NAME_INFO_SET_FLAG (name, PT_NAME_DEFAULTF_ACCEPTS);
     }
+  else if (PT_SPEC_IS_DERIVED (spec) || PT_SPEC_IS_CTE (spec))
+    {
+      /* the name is not bound by name binding, so take the domain (e.g. the precision) of the column as binding does.
+       * without it, the column of the derived table may be built with a wrong domain. */
+      PT_NODE *col;
+
+      for (col = spec->info.spec.as_attr_list; col != NULL; col = col->next)
+	{
+	  if (col->node_type == PT_NAME && col->info.name.original != NULL
+	      && intl_identifier_casecmp (col->info.name.original, attr->name) == 0)
+	    {
+	      name->type_enum = col->type_enum;
+	      if (col->data_type != NULL)
+		{
+		  name->data_type = parser_copy_tree_list (parser, col->data_type);
+		}
+	      break;
+	    }
+	}
+    }
 
   name->info.name.spec_id = spec->info.spec.id;
 
@@ -9917,6 +10524,248 @@ exit_on_create_node_error:
     }
 
   return;
+}
+
+/*
+ * pt_natural_join_attrs_have_name () - Check whether attrs has an attribute named attr_name
+ *   return:
+ *   attrs(in): the list made by get_natural_join_attrs_from_pt_spec ()
+ *   attr_name(in):
+ */
+static bool
+pt_natural_join_attrs_have_name (NATURAL_JOIN_ATTR_INFO * attrs, const char *attr_name)
+{
+  NATURAL_JOIN_ATTR_INFO *cur;
+
+  for (cur = attrs; cur != NULL; cur = cur->next)
+    {
+      if (cur->name != NULL && intl_identifier_casecmp (cur->name, attr_name) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_natural_join_is_common_attr () - Check whether attr_name is a column that
+ *     pt_resolve_natural_join_internal () pairs in the join condition of
+ *     join_lhs NATURAL JOIN join_rhs, i.e. a column of both specs.
+ *   return: true if attr_name is a common column of the two specs
+ *   parser(in):
+ *   join_lhs(in): the spec before join_rhs in the FROM list
+ *   join_rhs(in): the natural join spec
+ *   attr_name(in):
+ */
+static bool
+pt_natural_join_is_common_attr (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs, const char *attr_name)
+{
+  NATURAL_JOIN_ATTR_INFO *lhs_attrs = NULL;
+  NATURAL_JOIN_ATTR_INFO *rhs_attrs = NULL;
+  bool in_lhs = false, in_rhs = false;
+
+  if (join_lhs == NULL || join_rhs == NULL || attr_name == NULL || !join_rhs->info.spec.natural)
+    {
+      return false;
+    }
+
+  lhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_lhs);
+  in_lhs = pt_natural_join_attrs_have_name (lhs_attrs, attr_name);
+
+  if (in_lhs)
+    {
+      rhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_rhs);
+      in_rhs = pt_natural_join_attrs_have_name (rhs_attrs, attr_name);
+    }
+
+  if (lhs_attrs != NULL)
+    {
+      free_natural_join_attrs (lhs_attrs);
+    }
+  if (rhs_attrs != NULL)
+    {
+      free_natural_join_attrs (rhs_attrs);
+    }
+
+  return in_lhs && in_rhs;
+}
+
+/*
+ * pt_natural_join_merged_column_spec () - Find the spec whose column represents
+ *     the merged natural join column that attr_name of target belongs to.
+ *
+ *     A NATURAL JOIN merges each pair of common columns into one column. The
+ *     columns merged together are those of a run of consecutive specs in which
+ *     every spec after the first is a natural join sharing attr_name with the
+ *     spec before it (the pairs pt_resolve_natural_join_internal () joins).
+ *     The merged column takes the value of the left column (inner and left
+ *     outer join), or of the right column (right outer join).
+ *
+ *   return: the spec that represents the merged column, or target itself when
+ *           its column is not merged with another one
+ *   parser(in):
+ *   from(in): the FROM list that holds target
+ *   target(in):
+ *   attr_name(in):
+ *   last(in): if not NULL, consider the FROM list only up to this spec
+ */
+static PT_NODE *
+pt_natural_join_merged_column_spec (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * target, const char *attr_name,
+				    PT_NODE * last)
+{
+  PT_NODE *spec, *prev = NULL, *rep = NULL;
+  bool found = false;
+
+  for (spec = from; spec != NULL; prev = spec, spec = spec->next)
+    {
+      if (spec->node_type != PT_SPEC)
+	{
+	  break;
+	}
+
+      if (prev != NULL && pt_natural_join_is_common_attr (parser, prev, spec, attr_name))
+	{
+	  /* spec's column is merged with the one of prev */
+	  if (spec->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+	    {
+	      rep = spec;
+	    }
+	}
+      else
+	{
+	  if (found)
+	    {
+	      /* the run of merged columns that holds target ended */
+	      break;
+	    }
+	  rep = spec;
+	}
+
+      if (spec == target)
+	{
+	  found = true;
+	}
+
+      if (spec == last)
+	{
+	  break;
+	}
+    }
+
+  return (found && rep != NULL) ? rep : target;
+}
+
+/*
+ * pt_natural_join_merge_star_columns () - Merge the columns of join_rhs into the
+ *     columns of the preceding specs for "SELECT *" of a natural join.
+ *
+ *     Each common column appears once, and the result is ordered as the SQL
+ *     standard defines for a natural join: the common columns (in the order of
+ *     the left operand), the other columns of the left operand, and the other
+ *     columns of join_rhs.
+ *
+ *   return: the merged column list
+ *   parser(in):
+ *   from(in): the FROM list
+ *   join_lhs(in): the spec before join_rhs in the FROM list
+ *   join_rhs(in): the natural join spec
+ *   lhs_columns(in): the "*" columns of the left operand (join_lhs and the specs
+ *                    natural joined before it)
+ *   rhs_columns(in): the "*" columns of join_rhs
+ */
+static PT_NODE *
+pt_natural_join_merge_star_columns (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * join_lhs, PT_NODE * join_rhs,
+				    PT_NODE * lhs_columns, PT_NODE * rhs_columns)
+{
+  PT_NODE *common = NULL, *lhs_rest = NULL, *rhs_rest = NULL;
+  PT_NODE *col, *next, *rhs_col, *rhs_prev, *rep, *keep;
+  const char *rep_name;
+  bool merged;
+  NATURAL_JOIN_ATTR_INFO *lhs_attrs, *rhs_attrs;
+
+  /* the columns that pt_resolve_natural_join_internal () pairs: made once, not for each column */
+  lhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_lhs);
+  rhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_rhs);
+
+  for (col = lhs_columns; col != NULL; col = next)
+    {
+      next = col->next;
+      col->next = NULL;
+      merged = false;
+
+      if (col->node_type == PT_NAME && col->info.name.original != NULL
+	  && pt_natural_join_attrs_have_name (lhs_attrs, col->info.name.original)
+	  && pt_natural_join_attrs_have_name (rhs_attrs, col->info.name.original))
+	{
+	  /* the column of join_lhs is represented in lhs_columns by the column of this spec */
+	  rep = pt_natural_join_merged_column_spec (parser, from, join_lhs, col->info.name.original, join_lhs);
+	  rep_name = (rep->info.spec.range_var != NULL) ? rep->info.spec.range_var->info.name.original : NULL;
+
+	  if (rep_name != NULL && col->info.name.resolved != NULL
+	      && intl_identifier_casecmp (rep_name, col->info.name.resolved) == 0)
+	    {
+	      for (rhs_prev = NULL, rhs_col = rhs_columns; rhs_col != NULL; rhs_prev = rhs_col, rhs_col = rhs_col->next)
+		{
+		  if (rhs_col->node_type == PT_NAME && rhs_col->info.name.original != NULL
+		      && intl_identifier_casecmp (rhs_col->info.name.original, col->info.name.original) == 0)
+		    {
+		      break;
+		    }
+		}
+
+	      if (rhs_col != NULL)
+		{
+		  /* unlink the column of join_rhs */
+		  if (rhs_prev != NULL)
+		    {
+		      rhs_prev->next = rhs_col->next;
+		    }
+		  else
+		    {
+		      rhs_columns = rhs_col->next;
+		    }
+		  rhs_col->next = NULL;
+
+		  if (join_rhs->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+		    {
+		      /* the merged column takes the value of the right column */
+		      keep = rhs_col;
+		      parser_free_tree (parser, col);
+		    }
+		  else
+		    {
+		      keep = col;
+		      parser_free_tree (parser, rhs_col);
+		    }
+
+		  common = parser_append_node (keep, common);
+		  merged = true;
+		}
+	    }
+	}
+
+      if (!merged)
+	{
+	  lhs_rest = parser_append_node (col, lhs_rest);
+	}
+    }
+
+  rhs_rest = rhs_columns;
+
+  common = parser_append_node (lhs_rest, common);
+  common = parser_append_node (rhs_rest, common);
+
+  if (lhs_attrs != NULL)
+    {
+      free_natural_join_attrs (lhs_attrs);
+    }
+  if (rhs_attrs != NULL)
+    {
+      free_natural_join_attrs (rhs_attrs);
+    }
+
+  return common;
 }
 
 /*
@@ -11702,6 +12551,62 @@ pt_op_type_from_default_expr_type (DB_DEFAULT_EXPR_TYPE expr_type)
     }
 }
 
+/*
+ * pt_default_expr_type_from_op () - the inverse of pt_op_type_from_default_expr_type: the legacy DEFAULT
+ *	pseudo-column an operator denotes.  UUID maps to DB_DEFAULT_UUIDV4; its version argument decides
+ *	DB_DEFAULT_UUIDV7 at the caller.
+ *   return: a DB_DEFAULT_EXPR_TYPE, or DB_DEFAULT_NONE
+ *   op(in): the operator
+ */
+DB_DEFAULT_EXPR_TYPE
+pt_default_expr_type_from_op (PT_OP_TYPE op)
+{
+  switch (op)
+    {
+    case PT_SYS_TIME:
+      return DB_DEFAULT_SYSTIME;
+
+    case PT_SYS_DATE:
+      return DB_DEFAULT_SYSDATE;
+
+    case PT_SYS_DATETIME:
+      return DB_DEFAULT_SYSDATETIME;
+
+    case PT_SYS_TIMESTAMP:
+      return DB_DEFAULT_SYSTIMESTAMP;
+
+    case PT_UNIX_TIMESTAMP:
+      return DB_DEFAULT_UNIX_TIMESTAMP;
+
+    case PT_USER:
+      return DB_DEFAULT_USER;
+
+    case PT_CURRENT_USER:
+      return DB_DEFAULT_CURR_USER;
+
+    case PT_CURRENT_DATETIME:
+      return DB_DEFAULT_CURRENTDATETIME;
+
+    case PT_CURRENT_TIMESTAMP:
+      return DB_DEFAULT_CURRENTTIMESTAMP;
+
+    case PT_CURRENT_TIME:
+      return DB_DEFAULT_CURRENTTIME;
+
+    case PT_CURRENT_DATE:
+      return DB_DEFAULT_CURRENTDATE;
+
+    case PT_SYS_GUID:
+      return DB_DEFAULT_SYSGUID;
+
+    case PT_UUID:
+      return DB_DEFAULT_UUIDV4;
+
+    default:
+      return DB_DEFAULT_NONE;
+    }
+}
+
 PT_NODE *
 pt_make_expression_default_expr (PARSER_CONTEXT * parser, PT_NODE * node, DB_DEFAULT_EXPR_TYPE expr_type)
 {
@@ -11916,7 +12821,7 @@ pt_mark_function_index_expression (PARSER_CONTEXT * parser, PT_NODE * expr, PT_B
 			      expr_str = parser_print_function_index_expr (parser, expr);
 			    }
 
-			  if (!intl_identifier_casecmp (expr_str, constraints->func_index_info->expr_str))
+			  if (pt_str_compare_print (expr_str, constraints->func_index_info->expr_str) == 0)
 			    {
 			      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_FUNCTION_INDEX);
 			      return;
@@ -13149,29 +14054,11 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
    * (see pt_find_static_sql_host_var ()).
    * without them the text could still be printed from the tree, but the copies would get their own index and lose
    * their bind positions, so it is an error as for the host variables */
-  {
-    PT_STATIC_SQL_HOST_VAR *larger_static_sql_host_vars =
-      (PT_STATIC_SQL_HOST_VAR *) realloc (parser->static_sql_host_vars,
-					  count_to_realloc * sizeof (PT_STATIC_SQL_HOST_VAR));
-
-    if (larger_static_sql_host_vars == NULL)
-      {
-	PT_ERRORm (parser, name_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-	return -1;
-      }
-    if (parser->static_sql_host_vars == NULL)
-      {
-	/* host variables written in the text ("?") come before */
-	for (int i = 0; i < parser->host_var_count; i++)
-	  {
-	    larger_static_sql_host_vars[i].end = -1;
-	    larger_static_sql_host_vars[i].label = NULL;
-	  }
-      }
-    parser->static_sql_host_vars = larger_static_sql_host_vars;
-    parser->static_sql_host_vars[parser->host_var_count].end = name_node->buffer_pos;
-    parser->static_sql_host_vars[parser->host_var_count].label = label;
-  }
+  if (pt_record_static_sql_host_var (parser, parser->host_var_count, name_node->buffer_pos, label) != NO_ERROR)
+    {
+      PT_ERRORm (parser, name_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return -1;
+    }
 
   db_make_null (&parser->host_variables[parser->host_var_count]);
   parser->host_var_expected_domains[parser->host_var_count] = pt_type_enum_to_db_domain (PT_TYPE_NONE);
@@ -13179,6 +14066,48 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
   index = parser->host_var_count++;
 
   return index;
+}
+
+/*
+ * pt_record_static_sql_host_var () - keep the end and the label in the text of the PL/CSQL variable that a host
+ *				       variable of a static SQL replaces
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
+ *   parser(in):
+ *   index(in): index of the host variable
+ *   end(in): end of the name or the path expression in the original text, -1 if unknown
+ *   label(in): the name or the path expression, NULL if unknown
+ *
+ * Note: called by pt_add_static_sql_host_var () for a name replaced during name resolution, by the grammar for an
+ *	 identifier of the LIMIT clause, which is replaced there, and with -1 and NULL at the end of parsing for the
+ *	 host variables written in the text ("?"), so that the entries cover host_var_count
+ */
+int
+pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, const char *label)
+{
+  if (index >= parser->static_sql_host_var_count)
+    {
+      size_t size = (index + 1) * sizeof (PT_STATIC_SQL_HOST_VAR);
+      PT_STATIC_SQL_HOST_VAR *larger = (PT_STATIC_SQL_HOST_VAR *) realloc (parser->static_sql_host_vars, size);
+      if (larger == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      for (int i = parser->static_sql_host_var_count; i <= index; i++)
+	{
+	  larger[i].end = -1;
+	  larger[i].label = NULL;
+	}
+      parser->static_sql_host_vars = larger;
+      parser->static_sql_host_var_count = index + 1;
+    }
+
+  if (end >= 0 || label != NULL)
+    {
+      parser->static_sql_host_vars[index].end = end;
+      parser->static_sql_host_vars[index].label = label;
+    }
+
+  return NO_ERROR;
 }
 
 static PT_NODE *
@@ -13828,12 +14757,31 @@ pt_gather_dml_target_assigns (PARSER_CONTEXT * parser, S_LINK_COLUMNS * lkcol, P
     }
 }
 
+/* A MERGE SET left-hand side or its INSERT column list names this column. So it is the target's. A
+ * (c1, c2) = (...) left-hand side lists them in arg1. */
+static void
+pt_gather_merge_target_col (PARSER_CONTEXT * parser, S_LINK_COLUMNS * lkcol, PT_NODE * node)
+{
+  PT_NODE *col;
+
+  if (node->node_type == PT_EXPR && node->info.expr.op == PT_PATH_EXPR_SET)
+    {
+      for (col = node->info.expr.arg1; col != NULL; col = col->next)
+	{
+	  pt_gather_merge_target_col (parser, lkcol, col);
+	}
+      return;
+    }
+
+  pt_gather_dml_target_col (parser, lkcol, node);
+}
+
 /*
  * pt_gather_dblink_cols_in_dml_target () - add the columns a remote DML sink names on its target
  *   to the target's remote select list
  *   return:
  *   parser(in): parser context
- *   stmt(in): the PT_INSERT, the PT_DELETE or the PT_UPDATE
+ *   stmt(in): the PT_INSERT, the PT_DELETE, the PT_UPDATE or the PT_MERGE
  *   spec(in/out): its target, just given the derived dblink table shape
  *
  * Note: The shape starts the list with a star, which describes the visible columns only. A column
@@ -13844,7 +14792,7 @@ pt_gather_dml_target_assigns (PARSER_CONTEXT * parser, S_LINK_COLUMNS * lkcol, P
 void
 pt_gather_dblink_cols_in_dml_target (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * spec)
 {
-  PT_NODE *table, *attr;
+  PT_NODE *table, *attr, *assign;
   S_LINK_COLUMNS lkcol;
 
   if (spec == NULL || spec->info.spec.derived_table_type != PT_DERIVED_DBLINK_TABLE
@@ -13879,6 +14827,21 @@ pt_gather_dblink_cols_in_dml_target (PARSER_CONTEXT * parser, PT_NODE * stmt, PT
 
     case PT_DELETE:
       pt_walk_col_refs (parser, stmt->info.delete_.search_cond, pt_dml_target_column_name_pre, &lkcol);
+      break;
+
+    case PT_MERGE:
+      /* A MERGE joins two tables, so a bare name may be the source's. SET and the INSERT column
+       * list name target columns, which pt_dml_gather_source_refs () leaves out. */
+      lkcol.multi_source = true;
+      pt_dml_gather_source_refs (parser, stmt, &lkcol);
+      for (assign = stmt->info.merge.update.assignment; assign != NULL; assign = assign->next)
+	{
+	  pt_gather_merge_target_col (parser, &lkcol, assign->info.expr.arg1);
+	}
+      for (attr = stmt->info.merge.insert.attr_list; attr != NULL; attr = attr->next)
+	{
+	  pt_gather_merge_target_col (parser, &lkcol, attr);
+	}
       break;
 
     default:
@@ -13969,6 +14932,64 @@ pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name)
     }
 
   return -1;
+}
+
+/*
+ * pt_dblink_is_remote_col_name () - whether a DBLink column has the same name at the remote
+ *   return: true if col_name names the same column at the remote; always true for tbl@server
+ *   dblink(in): PT_DBLINK_TABLE node
+ *   col_name(in): local column name, as declared in the AS clause
+ *
+ * The AS clause of DBLINK () may rename the remote columns. Its names match the remote
+ * columns by position. A pushed correlated key is sent with the local name, so the remote
+ * must have that name at that position and nowhere else. Otherwise the remote does not
+ * know the name, or filters another column. The remote codeset lookup of the key goes by
+ * the same name, so it also relies on the name being unique at the remote.
+ */
+bool
+pt_dblink_is_remote_col_name (PT_NODE * dblink, const char *col_name)
+{
+  S_REMOTE_TBL_COLS *rmt_tbl_cols;
+  PT_NODE *col;
+  int i, pos = -1;
+
+  rmt_tbl_cols = (S_REMOTE_TBL_COLS *) dblink->info.dblink_table.remote_col_list;
+  if (rmt_tbl_cols == NULL || col_name == NULL)
+    {
+      return false;
+    }
+
+  /* tbl@server takes its column names from the remote. Its cols may hold only the
+   * referenced columns in another order, so they cannot be matched by position. */
+  if (rmt_tbl_cols->is_select_star ())
+    {
+      return true;
+    }
+
+  for (col = dblink->info.dblink_table.cols, i = 0; col != NULL; col = col->next, i++)
+    {
+      if (intl_identifier_casecmp (col->info.attr_def.attr_name->info.name.original, col_name) == 0)
+	{
+	  pos = i;
+	  break;
+	}
+    }
+  if (pos < 0 || pos >= rmt_tbl_cols->get_attr_size ())
+    {
+      return false;
+    }
+
+  for (i = 0; i < rmt_tbl_cols->get_attr_size (); i++)
+    {
+      bool same = (intl_identifier_casecmp_for_dblink (col_name, rmt_tbl_cols->get_name (i)) == 0);
+
+      if (same != (i == pos))
+	{
+	  return false;
+	}
+    }
+
+  return true;
 }
 
 void
