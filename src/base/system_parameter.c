@@ -618,9 +618,9 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_OPTIMIZER_ENABLE_MERGE_JOIN "optimizer_enable_merge_join"
 #define PRM_NAME_MAX_HASH_LIST_SCAN_SIZE "max_hash_list_scan_size"
 #define PRM_NAME_MAX_CONNECT_BY_DFS_SIZE "max_connect_by_dfs_size"
-#define PRM_NAME_OPTIMIZER_RESERVE_03 "optimizer_reserve_03"
-#define PRM_NAME_OPTIMIZER_RESERVE_04 "optimizer_reserve_04"
-#define PRM_NAME_OPTIMIZER_RESERVE_05 "optimizer_reserve_05"
+#define PRM_NAME_OPTIMIZER_AUTO_INDEX_SKIP_SCAN "optimizer_auto_index_skip_scan"
+#define PRM_NAME_OPTIMIZER_AUTO_INDEX_SKIP_SCAN_LEAF_RATIO "optimizer_auto_index_skip_scan_leaf_ratio"
+#define PRM_NAME_OPTIMIZER_INDEX_SKIP_SCAN_SEQ_SWITCH "optimizer_index_skip_scan_seq_switch"
 #define PRM_NAME_OPTIMIZER_RESERVE_06 "optimizer_reserve_06"
 #define PRM_NAME_OPTIMIZER_RESERVE_07 "optimizer_reserve_07"
 #define PRM_NAME_OPTIMIZER_RESERVE_08 "optimizer_reserve_08"
@@ -3652,9 +3652,9 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
-  {PRM_ID_OPTIMIZER_RESERVE_03,
-   PRM_NAME_OPTIMIZER_RESERVE_03,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+  {PRM_ID_OPTIMIZER_AUTO_INDEX_SKIP_SCAN,
+   PRM_NAME_OPTIMIZER_AUTO_INDEX_SKIP_SCAN,
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_SESSION | PRM_FOR_QRY_STRING),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -3663,24 +3663,25 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
-  {PRM_ID_OPTIMIZER_RESERVE_04,
-   PRM_NAME_OPTIMIZER_RESERVE_04,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
-   PRM_BOOLEAN,
+  {PRM_ID_OPTIMIZER_AUTO_INDEX_SKIP_SCAN_LEAF_RATIO,
+   PRM_NAME_OPTIMIZER_AUTO_INDEX_SKIP_SCAN_LEAF_RATIO,
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING | PRM_HIDDEN),
+   PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.b = false}},
-   {false, {.b = false}},
-   NULL_SYSPRM_PARAM_VALUE, NULL_SYSPRM_PARAM_VALUE,
+   {false, {.i = 4}},
+   {false, {.i = 4}},
+   {false, {.i = 1000000}},
+   {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
-  {PRM_ID_OPTIMIZER_RESERVE_05,
-   PRM_NAME_OPTIMIZER_RESERVE_05,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+  {PRM_ID_OPTIMIZER_INDEX_SKIP_SCAN_SEQ_SWITCH,
+   PRM_NAME_OPTIMIZER_INDEX_SKIP_SCAN_SEQ_SWITCH,
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING | PRM_HIDDEN),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.b = false}},
-   {false, {.b = false}},
+   {false, {.b = true}},
+   {false, {.b = true}},
    NULL_SYSPRM_PARAM_VALUE, NULL_SYSPRM_PARAM_VALUE,
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,

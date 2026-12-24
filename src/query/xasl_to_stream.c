@@ -201,6 +201,7 @@ static int xts_arith_decided (const ARITH_TYPE * arith);
 static char *xts_pack_analytic_offsets (char *ptr, const BUILDLIST_PROC_NODE * node);
 static char *xts_pack_orderbynum_bounds (char *ptr, const PRED_EXPR * pred);
 static char *xts_pack_key_compares (char *ptr, const INDX_INFO * indx_info);
+static char *xts_pack_iss_bound (char *ptr, const KEY_RANGE * bound);
 static char *xts_process_key_info (char *ptr, const KEY_INFO * key_info);
 static char *xts_process_cls_spec_type (char *ptr, const CLS_SPEC_TYPE * cls_spec);
 static char *xts_process_list_spec_type (char *ptr, const LIST_SPEC_TYPE * list_spec);
@@ -5405,11 +5406,65 @@ xts_process_indx_info (char *ptr, const INDX_INFO * indx_info)
       ptr = or_pack_int (ptr, offset);
 
       /* Key 2 is ALWAYS NULL (see pt_create_iss_range(), so we do not stream it */
+
+      offset = xts_save_pred_expr (indx_info->iss_seq_filter);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
+
+      ptr = xts_pack_iss_bound (ptr, &indx_info->iss_bound);
+      if (ptr == NULL)
+	{
+	  return NULL;
+	}
     }
   else
     {
       ptr = or_pack_int (ptr, 0);	/* dummy indx_info->iss_range.range */
       ptr = or_pack_int (ptr, 0);	/* dummy offset of iss_range.key1 */
+    }
+
+  return ptr;
+}
+
+/*
+ * xts_pack_iss_bound () - the bound of the column an index skip scan skips: its range, its keys and the domains they
+ *			   are written with
+ *   return: the stream after it, NULL on error
+ *   ptr(in):
+ *   bound(in):
+ */
+static char *
+xts_pack_iss_bound (char *ptr, const KEY_RANGE * bound)
+{
+  int offset;
+
+  ptr = or_pack_int (ptr, (int) bound->range);
+
+  offset = xts_save_regu_variable (bound->key1);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_regu_variable (bound->key2);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  ptr = or_pack_int (ptr, (bound->key1_domain != NULL ? 1 : 0) | (bound->key2_domain != NULL ? 2 : 0));
+  if (bound->key1_domain != NULL)
+    {
+      ptr = or_pack_domain (ptr, bound->key1_domain, 0, 0);
+    }
+  if (bound->key2_domain != NULL)
+    {
+      ptr = or_pack_domain (ptr, bound->key2_domain, 0, 0);
     }
 
   return ptr;
@@ -7839,7 +7894,15 @@ xts_sizeof_indx_info (const INDX_INFO * indx_info)
 	   + OR_INT_SIZE	/* ils_prefix_len (int) */
 	   + OR_INT_SIZE	/* func_idx_col_id (int) */
 	   + OR_INT_SIZE	/* iss_range's range */
-	   + PTR_SIZE);		/* iss_range's key1 */
+	   + PTR_SIZE		/* iss_range's key1 */
+	   + PTR_SIZE		/* iss_seq_filter */
+	   + OR_INT_SIZE	/* iss_bound's range */
+	   + PTR_SIZE		/* iss_bound's key1 */
+	   + PTR_SIZE		/* iss_bound's key2 */
+	   + OR_INT_SIZE);	/* iss_bound's written key domains' mask */
+
+  size += indx_info->iss_bound.key1_domain != NULL ? or_packed_domain_size (indx_info->iss_bound.key1_domain, 0) : 0;
+  size += indx_info->iss_bound.key2_domain != NULL ? or_packed_domain_size (indx_info->iss_bound.key2_domain, 0) : 0;
 
   size += or_packed_domain_size (indx_info->key_type, 0);	/* key_type */
 
@@ -8417,6 +8480,7 @@ xts_pack_key_compares (char *ptr, const INDX_INFO * indx_info)
   if (indx_info->use_iss)
     {
       ptr = or_pack_int (ptr, bound_pair (&indx_info->iss_range));
+      ptr = or_pack_int (ptr, bound_pair (&indx_info->iss_bound));
     }
   return ptr;
 }
@@ -8453,7 +8517,7 @@ xts_sizeof_key_compares (const INDX_INFO * indx_info)
 	  size += xts_sizeof_decided_compare (bound->nonleaf_compares);
 	}
     }
-  size += indx_info->key_info.key_cnt * OR_INT_SIZE + (indx_info->use_iss ? OR_INT_SIZE : 0);
+  size += indx_info->key_info.key_cnt * OR_INT_SIZE + (indx_info->use_iss ? 2 * OR_INT_SIZE : 0);
   return size;
 }
 

@@ -30,6 +30,12 @@
 // forward definitions
 class regu_variable_node;
 struct tp_domain;
+// *INDENT-OFF*
+namespace cubxasl
+{
+  struct pred_expr;
+}
+// *INDENT-ON*
 struct DOMAIN_KEY_BOUND;
 struct DOMAIN_KEY_RANGES;
 
@@ -125,6 +131,11 @@ struct indx_info
   int use_iss;			/* flag set if using index skip scan */
   int func_idx_col_id;		/* function expression column position, if the index is a function index */
   KEY_RANGE iss_range;		/* placeholder range used for ISS; must be created on the broker */
+  KEY_RANGE iss_bound;		/* ISS: the range of the skipped column the searches for its next values stay in;
+				 * INF_INF if none */
+  cubxasl::pred_expr
+  *iss_seq_filter;	/* ISS: the key range terms and the key filter, which a skip scan that turns to reading
+				 * the rest of the index in key order evaluates as its key filter; NULL if it may not */
   int ils_prefix_len;		/* index loose scan prefix length */
   tp_domain *key_type;		/* the B-tree's key domain, its root header's */
   /* CBRD-27583: the comparisons of the scan's search key bounds, decided by XASL generation

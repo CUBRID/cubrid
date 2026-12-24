@@ -9247,19 +9247,27 @@ static int
 pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   PT_HINT_ENUM hint;
+  PT_HINT_ENUM *hint_flags = NULL;
   PT_NODE **leading = NULL, **use_nl = NULL, **use_idx = NULL;
   PT_NODE **use_merge = NULL, **index_ss = NULL, **index_ls = NULL;
+  PT_NODE **index_ss_asc = NULL, **index_ss_desc = NULL;
   PT_NODE **no_use_hash = NULL, **use_hash = NULL;
   PT_NODE *spec_list = NULL;
+  const PT_HINT_ENUM ss_hints[] = { PT_HINT_INDEX_SS, PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC };
+  PT_NODE **ss_lists[3];
+  int i;
 
   switch (node->node_type)
     {
     case PT_SELECT:
       hint = node->info.query.q.select.hint;
+      hint_flags = &node->info.query.q.select.hint;
       leading = &node->info.query.q.select.leading;
       use_nl = &node->info.query.q.select.use_nl;
       use_idx = &node->info.query.q.select.use_idx;
       index_ss = &node->info.query.q.select.index_ss;
+      index_ss_asc = &node->info.query.q.select.index_ss_asc;
+      index_ss_desc = &node->info.query.q.select.index_ss_desc;
       index_ls = &node->info.query.q.select.index_ls;
       use_merge = &node->info.query.q.select.use_merge;
       no_use_hash = &node->info.query.q.select.no_use_hash;
@@ -9268,9 +9276,13 @@ pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     case PT_DELETE:
       hint = node->info.delete_.hint;
+      hint_flags = &node->info.delete_.hint;
       leading = &node->info.delete_.leading_hint;
       use_nl = &node->info.delete_.use_nl_hint;
       use_idx = &node->info.delete_.use_idx_hint;
+      index_ss = &node->info.delete_.index_ss_hint;
+      index_ss_asc = &node->info.delete_.index_ss_asc_hint;
+      index_ss_desc = &node->info.delete_.index_ss_desc_hint;
       use_merge = &node->info.delete_.use_merge_hint;
       no_use_hash = &node->info.delete_.no_use_hash_hint;
       use_hash = &node->info.delete_.use_hash_hint;
@@ -9278,9 +9290,13 @@ pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     case PT_UPDATE:
       hint = node->info.update.hint;
+      hint_flags = &node->info.update.hint;
       leading = &node->info.update.leading_hint;
       use_nl = &node->info.update.use_nl_hint;
       use_idx = &node->info.update.use_idx_hint;
+      index_ss = &node->info.update.index_ss_hint;
+      index_ss_asc = &node->info.update.index_ss_asc_hint;
+      index_ss_desc = &node->info.update.index_ss_desc_hint;
       use_merge = &node->info.update.use_merge_hint;
       no_use_hash = &node->info.update.no_use_hash_hint;
       use_hash = &node->info.update.use_hash_hint;
@@ -9320,18 +9336,24 @@ pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
     }
 
-  /* *index_ss == NULL means apply index skip scan to each table */
-  if ((hint & PT_HINT_INDEX_SS) && *index_ss != NULL)
+  /* a NULL list applies the index skip scan hint to each table */
+  ss_lists[0] = index_ss;
+  ss_lists[1] = index_ss_asc;
+  ss_lists[2] = index_ss_desc;
+  for (i = 0; i < 3; i++)
     {
-      if (pt_resolve_hint_args (parser, index_ss, spec_list, DISCARD_NO_MATCH) != NO_ERROR)
+      if ((hint & ss_hints[i]) && *ss_lists[i] != NULL)
 	{
-	  goto exit_on_error;
-	}
+	  if (pt_resolve_hint_args (parser, ss_lists[i], spec_list, DISCARD_NO_MATCH) != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
 
-      /* clear hint if no matched any item */
-      if (*index_ss == NULL)
-	{
-	  node->info.query.q.select.hint = (PT_HINT_ENUM) (node->info.query.q.select.hint & ~PT_HINT_INDEX_SS);
+	  /* clear hint if no matched any item */
+	  if (*ss_lists[i] == NULL)
+	    {
+	      *hint_flags &= ~ss_hints[i];
+	    }
 	}
     }
 
@@ -9431,6 +9453,14 @@ exit_on_error:
     {
       parser_free_tree (parser, *index_ss);
     }
+  if (index_ss_asc != NULL && *index_ss_asc != NULL)
+    {
+      parser_free_tree (parser, *index_ss_asc);
+    }
+  if (index_ss_desc != NULL && *index_ss_desc != NULL)
+    {
+      parser_free_tree (parser, *index_ss_desc);
+    }
   if (index_ls != NULL && *index_ls != NULL)
     {
       parser_free_tree (parser, *index_ls);
@@ -9455,6 +9485,8 @@ exit_on_error:
       node->info.query.q.select.use_nl = NULL;
       node->info.query.q.select.use_idx = NULL;
       node->info.query.q.select.index_ss = NULL;
+      node->info.query.q.select.index_ss_asc = NULL;
+      node->info.query.q.select.index_ss_desc = NULL;
       node->info.query.q.select.index_ls = NULL;
       node->info.query.q.select.use_merge = NULL;
       node->info.query.q.select.no_use_hash = NULL;
@@ -9467,6 +9499,9 @@ exit_on_error:
       node->info.delete_.use_merge_hint = NULL;
       node->info.delete_.no_use_hash_hint = NULL;
       node->info.delete_.use_hash_hint = NULL;
+      node->info.delete_.index_ss_hint = NULL;
+      node->info.delete_.index_ss_asc_hint = NULL;
+      node->info.delete_.index_ss_desc_hint = NULL;
       break;
     case PT_UPDATE:
       node->info.update.leading_hint = NULL;
@@ -9475,6 +9510,9 @@ exit_on_error:
       node->info.update.use_merge_hint = NULL;
       node->info.update.no_use_hash_hint = NULL;
       node->info.update.use_hash_hint = NULL;
+      node->info.update.index_ss_hint = NULL;
+      node->info.update.index_ss_asc_hint = NULL;
+      node->info.update.index_ss_desc_hint = NULL;
       break;
     default:
       break;

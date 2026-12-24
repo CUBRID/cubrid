@@ -190,6 +190,8 @@ struct qo_plan
       bool index_equi;
       bool index_cover;		/* covered index scan flag */
       bool index_iss;		/* index skip scan flag */
+      int iss_ncols;		/* leading index columns an index skip scan skips */
+      int iss_lead_term;	/* the range term on the skipped column its searches stay in, -1 if none */
       bool index_loose;		/* loose index scan flag */
       bool bitmap_heap;		/* the heap rows are read in file order, through a bitmap of the rows the index found */
       QO_NODE_INDEX_ENTRY *index;
@@ -256,6 +258,8 @@ struct qo_plan
   bool need_final_sort;
   bool groupby_skip_join;	/* a join that skips the GROUP BY in its driving scan's order (CBRD-27685); the scan's
 				   index is marked only when this plan is chosen (qo_planner_search ()) */
+  bool groupby_skip_scan;	/* a scan that skips the GROUP BY; the index entry it shares with the other plans of the
+				 * index is marked when it is chosen */
 
   /* Rows this NL join is expected to emit under LIMIT: the LIMIT itself, or fewer when the outer runs out
    * first. Used as the next join level's driving row count and for the plan dump. */

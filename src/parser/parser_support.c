@@ -9707,6 +9707,19 @@ pt_split_delete_stmt (PARSER_CONTEXT * parser, PT_NODE * delete_stmt)
 	  if (last_new_del_stmt != NULL)
 	    {
 	      last_new_del_stmt->info.delete_.hint = delete_stmt->info.delete_.hint;
+	      /* the table lists stay behind: an index skip scan hint that names tables must not reach the others */
+	      if (delete_stmt->info.delete_.index_ss_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS;
+		}
+	      if (delete_stmt->info.delete_.index_ss_asc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_ASC;
+		}
+	      if (delete_stmt->info.delete_.index_ss_desc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_DESC;
+		}
 	      last_new_del_stmt->flag.recompile = delete_stmt->flag.recompile;
 	      if ((last_new_del_stmt->info.delete_.hint & PT_HINT_LK_TIMEOUT)
 		  && delete_stmt->info.delete_.waitsecs_hint != NULL)

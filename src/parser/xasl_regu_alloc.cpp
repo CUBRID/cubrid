@@ -248,6 +248,14 @@ regu_init (indx_info &ii)
   ii.iss_range.key2_domain = NULL;
   ii.iss_range.key1_bound = NULL;
   ii.iss_range.key2_bound = NULL;
+  ii.iss_bound.range = INF_INF;
+  ii.iss_bound.key1 = NULL;
+  ii.iss_bound.key2 = NULL;
+  ii.iss_bound.key1_domain = NULL;
+  ii.iss_bound.key2_domain = NULL;
+  ii.iss_bound.key1_bound = NULL;
+  ii.iss_bound.key2_bound = NULL;
+  ii.iss_seq_filter = NULL;
   ii.key_type = NULL;
   ii.key_bounds = NULL;
   ii.n_key_bounds = 0;

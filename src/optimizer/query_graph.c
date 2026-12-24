@@ -289,7 +289,10 @@ struct qo_ils_agg_check
   UINTPTR spec_id;
   bool plain;
 };
-static bool qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
+static bool qo_iss_index_eligible (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
+static bool qo_iss_seg_has_terms (QO_INDEX_ENTRY * index_entry, int col);
+static int qo_iss_sarg_skip_cols (QO_ENV * env, QO_INDEX_ENTRY * index_entry);
+static int qo_iss_lead_range_term (QO_ENV * env, QO_INDEX_ENTRY * index_entry);
 static void qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * nodep, BITSET * order_nodes, BITSET * dep_nodes);
 static bool qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node);
 static QO_TERM *qo_find_equi_join_term (QO_ENV * env, QO_SEGMENT * seg1, QO_SEGMENT * seg2);
@@ -5671,6 +5674,18 @@ add_hint (QO_ENV * env, PT_NODE * tree)
     {
       add_hint_args (env, tree->info.query.q.select.index_ss, PT_HINT_INDEX_SS);
     }
+  /* USE_DESC_IDX and NO_DESC_IDX turn every index scan of the block (pt_gen_optimized_plan ()): with either of them
+   * the direction hints only make the tables skip scan candidates */
+  if (hint & PT_HINT_INDEX_SS_ASC)
+    {
+      add_hint_args (env, tree->info.query.q.select.index_ss_asc,
+		     (hint & (PT_HINT_USE_IDX_DESC | PT_HINT_NO_IDX_DESC)) ? PT_HINT_INDEX_SS : PT_HINT_INDEX_SS_ASC);
+    }
+  if (hint & PT_HINT_INDEX_SS_DESC)
+    {
+      add_hint_args (env, tree->info.query.q.select.index_ss_desc,
+		     (hint & (PT_HINT_USE_IDX_DESC | PT_HINT_NO_IDX_DESC)) ? PT_HINT_INDEX_SS : PT_HINT_INDEX_SS_DESC);
+    }
   if (hint & PT_HINT_INDEX_LS)
     {
       add_hint_args (env, tree->info.query.q.select.index_ls, PT_HINT_INDEX_LS);
@@ -5847,6 +5862,10 @@ qo_alloc_index (QO_ENV * env, int n)
       entryp->all_unique_index_columns_are_equi_terms = false;
       entryp->cover_segments = false;
       entryp->is_iss_candidate = false;
+      entryp->iss_eligible = false;
+      entryp->iss_by_hint = false;
+      entryp->iss_skip_cols = 0;
+      entryp->iss_lead_term = -1;
       entryp->first_sort_column = -1;
       entryp->orderby_skip = false;
       entryp->groupby_skip = false;
@@ -9425,35 +9444,26 @@ qo_ils_agg_arg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 }
 
 /*
- * qo_is_iss_index () - check if we can use the Index Skip Scan optimization
- *   return: bool
+ * qo_iss_index_eligible () - whether an index skip scan plan may be made on the index
+ *   return: true if the kind of the index and of the query allow one, and a hint asks for it or
+ *	     optimizer_auto_index_skip_scan is on and NO_INDEX_SS is not given
  *   env(in): The environment
  *   nodep(in): The node
- *   index_entry(in): The index entry
+ *   index_entry(in/out): The index entry; iss_by_hint is set
  *
- *   Notes: The Index Skip Scan optimization applies when there is no term
- *          involving the first index column, but there are other terms that
- *          refer to the second, third etc columns, and the first column has
- *          few distinct values: in this case, multiple index scans (one for
- *          each value of the first column) can be faster than an index scan.
+ *   Notes: The terms of the query are not looked at: qo_iss_sarg_skip_cols () does that for the WHERE terms, and
+ *	    each plan skips the leading columns its key range terms leave out (qo_index_scan_new ()).
  */
 static bool
-qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
+qo_iss_index_eligible (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
 {
   int i;
   PT_NODE *tree;
-  bool first_col_present = false, second_col_present = false;
 
   if (env == NULL || nodep == NULL || index_entry == NULL)
     {
       return false;
     }
-
-  /* Index skip scan (ISS) candidates: - have no range or key filter terms for the first column of the index; - DO have
-   * range or key filter terms for at least the second column of the index (maybe even for further columns, but we are
-   * only interested in the second column right now); - obviously are multi-column indexes - not a filter index - not
-   * with HQ
-   */
 
   /* ISS has no meaning on single column indexes */
   if (!QO_ENTRY_MULTI_COL (index_entry))
@@ -9476,9 +9486,13 @@ qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
       return false;
     }
 
-  /* check hint */
-  if ((tree->info.query.q.select.hint & PT_HINT_NO_INDEX_SS)
-      || !(tree->info.query.q.select.hint & PT_HINT_INDEX_SS) || !(QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS))
+  if (tree->info.query.q.select.hint & PT_HINT_NO_INDEX_SS)
+    {
+      return false;
+    }
+  index_entry->iss_by_hint = ((tree->info.query.q.select.hint & PT_HINT_INDEX_SS_ANY)
+			      && (QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS_ANY));
+  if (!index_entry->iss_by_hint && !prm_get_bool_value (PRM_ID_OPTIMIZER_AUTO_INDEX_SKIP_SCAN))
     {
       return false;
     }
@@ -9500,52 +9514,150 @@ qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
 	}
     }
 
-  /* First segment index should be missing */
-  first_col_present = false;
-  if (index_entry->seg_idxs[0] != -1)
-    {
-      /* it's not enough to have a reference to a segment in seg_idxs[], we must make sure there is an indexable term
-       * that uses it: this means either an equal term, or an "other" term that is real (i.e. it is not a full range
-       * scan term "invented" by pt_check_orderby to help with generating index covering.
-       */
-
-      if (bitset_cardinality (&(index_entry->seg_equal_terms[0])) > 0
-	  || bitset_cardinality (&(index_entry->seg_other_terms[0])) > 0)
-	{
-	  first_col_present = true;
-	}
-    }
-
-  if (first_col_present)
-    {
-      return false;
-    }
-
-  second_col_present = false;
-  if (index_entry->seg_idxs[1] != -1)
-    {
-      /* it's not enough to have a reference to a segment in seg_idxs[], we must make sure there is an indexable term
-       * that uses it: this means either an equal term, or an "other" term that is real (i.e. it is not a full range
-       * scan term "invented" by pt_check_orderby to help with generating index covering.
-       */
-
-      if (bitset_cardinality (&(index_entry->seg_equal_terms[1])) > 0
-	  || bitset_cardinality (&(index_entry->seg_other_terms[1])) > 0)
-	{
-	  second_col_present = true;
-	}
-    }
-
-  if (!second_col_present)
-    {
-      return false;
-    }
-
-  /* The first col is missing, and the second col is present and has terms that can be used in a range search. Go ahead
-   * and approve the index as a candidate for index skip scanning. We still have a long way ahead of us (use statistics
-   * to decide whether index skip scan is the best approach) but we've made the first step.
-   */
   return true;
+}
+
+/*
+ * qo_iss_seg_has_terms () - whether the WHERE terms bound an index column
+ *   return: true if they do
+ *   index_entry(in): The index entry
+ *   col(in): position of the column in the index
+ *
+ *   Notes: a reference in seg_idxs[] is not enough: an equal term or an "other" term that is real must use it (not
+ *	    a full range term pt_check_orderby invents for index covering).
+ */
+static bool
+qo_iss_seg_has_terms (QO_INDEX_ENTRY * index_entry, int col)
+{
+  if (index_entry->seg_idxs[col] == -1)
+    {
+      return false;
+    }
+
+  return (bitset_cardinality (&(index_entry->seg_equal_terms[col])) > 0
+	  || bitset_cardinality (&(index_entry->seg_other_terms[col])) > 0);
+}
+
+/*
+ * qo_iss_skip_cols_ok () - whether an index skip scan may skip the first k columns of an index
+ *   return: true if it may
+ *   index_entry(in): The index entry
+ *   k(in): the leading columns to skip
+ *
+ * Note: the statistics have up to BTREE_STATS_PKEYS_NUM key prefixes. A function index's expression is not among the
+ *       attributes, which give the skipped columns' domains, unless it is the only column skipped.
+ */
+bool
+qo_iss_skip_cols_ok (QO_INDEX_ENTRY * index_entry, int k)
+{
+  const SM_FUNCTION_INFO *fi_info = index_entry->constraints->func_index_info;
+
+  if (k <= 0 || k >= index_entry->nsegs || k > BTREE_STATS_PKEYS_NUM)
+    {
+      return false;
+    }
+
+  return fi_info == NULL || (fi_info->col_id == 0 ? k == 1 : fi_info->col_id >= k);
+}
+
+/*
+ * qo_iss_lead_range_term () - the range term on the first index column that an index skip scan of the next column
+ *			       may keep its searches for the next values in
+ *   return: the term's index, -1 if there is none
+ *   env(in): The environment
+ *   index_entry(in): The index entry
+ *
+ * Note: the term is the only one on the first column: a comparison, BETWEEN or single RANGE of the column with
+ *	 constants. It stays in the key filter, which the bounds of the searches only narrow the keys for.
+ */
+static int
+qo_iss_lead_range_term (QO_ENV * env, QO_INDEX_ENTRY * index_entry)
+{
+  QO_TERM *term;
+  PT_NODE *expr, *bound;
+  int t;
+
+  if (index_entry->seg_idxs[0] == -1 || !bitset_is_empty (&(index_entry->seg_equal_terms[0]))
+      || bitset_cardinality (&(index_entry->seg_other_terms[0])) != 1 || qo_is_prefix_index (index_entry)
+      || index_entry->constraints->func_index_info != NULL)
+    {
+      return -1;
+    }
+
+  t = bitset_first_member (&(index_entry->seg_other_terms[0]));
+  term = QO_ENV_TERM (env, t);
+  expr = QO_TERM_PT_EXPR (term);
+  if (QO_TERM_CLASS (term) != QO_TC_SARG || (QO_TERM_FLAG (term) & (QO_TERM_RANGELIST | QO_TERM_MULTI_COLL_PRED))
+      || expr == NULL || expr->node_type != PT_EXPR || expr->or_next != NULL || expr->info.expr.arg1 == NULL
+      || expr->info.expr.arg1->node_type != PT_NAME)
+    {
+      return -1;
+    }
+
+  switch (expr->info.expr.op)
+    {
+    case PT_GT:
+    case PT_GE:
+    case PT_LT:
+    case PT_LE:
+      return PT_IS_CONST (expr->info.expr.arg2) ? t : -1;
+    case PT_BETWEEN:
+    case PT_RANGE:
+      bound = expr->info.expr.arg2;
+      if (bound == NULL || bound->node_type != PT_EXPR || bound->or_next != NULL
+	  || (bound->info.expr.arg1 != NULL && !PT_IS_CONST (bound->info.expr.arg1))
+	  || (bound->info.expr.arg2 != NULL && !PT_IS_CONST (bound->info.expr.arg2)))
+	{
+	  return -1;
+	}
+      switch (bound->info.expr.op)
+	{
+	case PT_BETWEEN_AND:
+	  return expr->info.expr.op == PT_BETWEEN ? t : -1;
+	case PT_BETWEEN_GE_LE:
+	case PT_BETWEEN_GE_LT:
+	case PT_BETWEEN_GT_LE:
+	case PT_BETWEEN_GT_LT:
+	case PT_BETWEEN_GE_INF:
+	case PT_BETWEEN_GT_INF:
+	case PT_BETWEEN_INF_LE:
+	case PT_BETWEEN_INF_LT:
+	  return expr->info.expr.op == PT_RANGE ? t : -1;
+	default:
+	  return -1;
+	}
+    default:
+      return -1;
+    }
+}
+
+/*
+ * qo_iss_sarg_skip_cols () - the leading index columns an index skip scan of the WHERE terms skips
+ *   return: k when no term bounds the first k columns and a term bounds column k, 0 otherwise; 1 also when the only
+ *	     term on the first column is a range an index skip scan keeps its searches in (iss_lead_term)
+ *   env(in): The environment
+ *   index_entry(in): The index entry
+ */
+static int
+qo_iss_sarg_skip_cols (QO_ENV * env, QO_INDEX_ENTRY * index_entry)
+{
+  int k;
+
+  for (k = 0; k < index_entry->nsegs; k++)
+    {
+      if (qo_iss_seg_has_terms (index_entry, k))
+	{
+	  break;
+	}
+    }
+
+  if (k == 0 && qo_iss_skip_cols_ok (index_entry, 1) && qo_iss_seg_has_terms (index_entry, 1))
+    {
+      index_entry->iss_lead_term = qo_iss_lead_range_term (env, index_entry);
+      return index_entry->iss_lead_term >= 0 ? 1 : 0;
+    }
+
+  return qo_iss_skip_cols_ok (index_entry, k) ? k : 0;
 }
 
 static bool
@@ -9875,14 +9987,16 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
 	      index_entryp->ils_prefix_len = qo_get_ils_prefix_length (env, nodep, index_entryp);
 
 	      /* disable skip scan if loose scan is possible */
-	      if (index_entryp->ils_prefix_len > 0)
+	      index_entryp->iss_eligible = false;
+	      index_entryp->iss_by_hint = false;
+	      index_entryp->iss_skip_cols = 0;
+	      index_entryp->iss_lead_term = -1;
+	      if (index_entryp->ils_prefix_len <= 0 && qo_iss_index_eligible (env, nodep, index_entryp))
 		{
-		  index_entryp->is_iss_candidate = false;
+		  index_entryp->iss_eligible = true;
+		  index_entryp->iss_skip_cols = qo_iss_sarg_skip_cols (env, index_entryp);
 		}
-	      else
-		{
-		  index_entryp->is_iss_candidate = qo_is_iss_index (env, nodep, index_entryp);
-		}
+	      index_entryp->is_iss_candidate = index_entryp->iss_skip_cols > 0;
 
 	      index_entryp->statistics_attribute_name = NULL;
 	      index_entryp->is_func_index = false;
