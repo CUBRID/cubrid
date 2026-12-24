@@ -1013,6 +1013,8 @@ namespace cubload
 
     /* A new row, nothing reported for it yet. report_value_error () keeps this. */
     m_row_reported = false;
+    /* a literal named for the last row whose failure was never reported - the session had already failed */
+    m_error_handler.clear_deferred_message ();
   }
 
   void
@@ -1699,7 +1701,7 @@ namespace cubload
 	error_code = check_not_null (&attr, &db_val);
       }
 
-    if (error_code == ER_DATE_CONVERSION)
+    if (error_code == ER_DATE_CONVERSION && cons->type != LDR_STR)
       {
 	/*
 	 * Name the token, not the column. The file said "this is a date" and the date
@@ -1707,8 +1709,14 @@ namespace cubload
 	 * end of it: a collection attribute would call the element a set, and a
 	 * DATETIME column would call a date literal a datetime. The standalone loader
 	 * names the token here and this is the same answer.
+	 *
+	 * Not for a string. It is cast into the date column, not parsed as a date the
+	 * file declared, and the standalone loader says only the cast's own error for it.
+	 *
+	 * Held, not said: report_value_error () says it with the error, or drops it with
+	 * an error --error-control-file ignores.
 	 */
-	m_error_handler.log_date_time_conversion_error (tok.text (), pr_type_name (get_token_db_type (cons->type)));
+	m_error_handler.defer_date_time_conversion_error (tok.text (), pr_type_name (get_token_db_type (cons->type)));
       }
     else if (error_code == ER_OBJ_ATTRIBUTE_CANT_BE_NULL)
       {

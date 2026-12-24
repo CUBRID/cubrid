@@ -6441,6 +6441,16 @@ ldr_act_add_attr (LDR_CONTEXT *context, const char *attr_name, size_t len)
       // However, since it is already the default, we leave this trace as a comment.
       break;
 
+    case DB_TYPE_ENUMERATION:
+      /*
+       * An integer picks the element by its index: a cast into the enumeration, as a
+       * string is, not a parse as one. An index the enumeration does not have says the
+       * domain conflict alone, as it does for a string, in CS mode and from a binary
+       * section, where nothing names the token.
+       */
+      ldr_store_cast (attdesc, LDR_INT, false, false);
+      break;
+
     default:
       break;
     }
