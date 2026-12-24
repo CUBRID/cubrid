@@ -8431,39 +8431,20 @@ static int
 prm_rewrite_int_list (int *int_list, char *left_side, char *buf, int len)
 {
   int list_size, i;
-  char *s;
   int n;
 
-  if (int_list == NULL)
+  assert (len > 0);
+
+  list_size = (int_list != NULL) ? int_list[0] : 0;
+  n = snprintf (buf, len, "%s", left_side);
+
+  /* snprintf () returns the length of the untruncated text, so stop once the buffer is full */
+  for (i = 1; i <= list_size && n < len; i++)
     {
-      return snprintf (buf, len, "%s", left_side);
+      n += snprintf (buf + n, len - n, (i == 1) ? "%d" : ",%d", int_list[i]);
     }
 
-  list_size = int_list[0];
-  s = buf;
-  n = snprintf (s, len, "%s", left_side);
-  s += n;
-  len -= n;
-
-  for (i = 1; i <= list_size; i++)
-    {
-      n = snprintf (s, len, "%d,", int_list[i]);
-      s += n;
-      len -= n;
-    }
-
-  if (list_size > 0)
-    {
-      /* remove last "," */
-      s -= 1;
-      len += 1;
-    }
-  if (len > 0)
-    {
-      *s = '\0';
-    }
-
-  return strlen (buf);
+  return (n < len) ? n : len - 1;
 }
 
 static const KEYVAL *
