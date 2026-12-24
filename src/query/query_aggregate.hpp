@@ -348,7 +348,6 @@ qdata_group_table_at (const cubquery::agg_group_table *table, unsigned int gid)
 }
 
 /* a hash GROUP BY's distinct-key sketch: add a key, merge another sketch in, estimate the distinct keys */
-void qdata_key_sketch_add (unsigned char *regs, const cubquery::aggregate_hash_key *key);
 void qdata_key_sketch_add_hashed (unsigned char *regs, unsigned int h);
 void qdata_key_sketch_merge (unsigned char *regs, const unsigned char *other);
 double qdata_key_sketch_estimate (const unsigned char *regs);

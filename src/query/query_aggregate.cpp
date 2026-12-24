@@ -4045,17 +4045,12 @@ qdata_group_view (agg_group_slab *slab, agg_group *group, const qfile_tuple_valu
 }
 
 /*
- * qdata_key_sketch_add () - note a GROUP BY key in a distinct-key sketch (HyperLogLog: a register per hash prefix
- *			      keeps the longest run of leading zeros after it)
+ * qdata_key_sketch_add_hashed () - note a GROUP BY key in a distinct-key sketch (HyperLogLog: a register per hash
+ *				     prefix keeps the longest run of leading zeros after it)
+ *   return:
+ *   regs(in/out): the sketch
+ *   h(in): qdata_hash_agg_hkey () of the key
  */
-void
-qdata_key_sketch_add (unsigned char *regs, const aggregate_hash_key *key)
-{
-  qdata_key_sketch_add_hashed (regs, qdata_hash_agg_hkey (key));
-}
-
-/* the same with the key's full-range hash, qdata_hash_agg_hkey (key), computed by the caller (as the
- * key's aggregate_hash_key::hash, which the table reads too) */
 void
 qdata_key_sketch_add_hashed (unsigned char *regs, unsigned int h)
 {
