@@ -444,9 +444,8 @@ static void qo_plan_fprint_internal (QO_PLAN *, FILE *, int, const char *, QO_PA
 static bool qo_plan_runs_parallel (QO_PLAN * plan);
 static QO_PARALLEL_MARK qo_plan_child_parallel_mark (QO_PLAN * parent, QO_PLAN * child);
 static double qo_parallel_cost_divisor (QO_PLAN * join);
-static bool qo_nl_workers_hash_inner (QO_PLAN * join);
-static bool qo_hjoin_is_serial (QO_PLAN * join);
 static double qo_join_input_factor (QO_PLAN * join, QO_PLAN * input, double divisor);
+static bool qo_nl_workers_hash_inner (QO_PLAN * join);
 static QO_PLAN_COMPARE_RESULT qo_plan_cmp (QO_PLAN *, QO_PLAN *);
 static QO_PLAN_COMPARE_RESULT qo_plan_cmp_parallel_drive (QO_PLAN *, QO_PLAN *, QO_PLAN_COMPARE_RESULT);
 static QO_PLAN *qo_find_best_parallel_driving_plan_on_info (QO_INFO *);
@@ -519,6 +518,7 @@ static PT_NODE *qo_check_groupby_skip_serial_agg (PARSER_CONTEXT * parser, PT_NO
 static bool qo_groupby_skip_runs_parallel (QO_PLAN * scan);
 static PT_NODE *qo_check_order_bound_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static bool qo_query_reads_list_in_order (QO_ENV * env);
+static bool qo_hjoin_is_serial (QO_PLAN * join);
 static bool qo_check_orderby_skip_descending (QO_PLAN * plan);
 static bool qo_check_skip_term (QO_ENV * env, BITSET visited_segs, QO_TERM * term, BITSET * visited_terms,
 				BITSET * cur_visited_terms);
