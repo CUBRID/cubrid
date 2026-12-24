@@ -102,6 +102,167 @@ utility_get_generic_message (int message_index)
 }
 
 /*
+ * util_print_usage() - print the usage of an admin utility whose command line cannot be parsed
+ *   return: void
+ *   utility_index(in): the UTIL_INDEX of the utility
+ *   argv0(in): the program name
+ *
+ * NOTE: cub_admin calls it instead of the utility, which is not run then. The usage is the one that the utility
+ *       prints itself.
+ */
+void
+util_print_usage (int utility_index, const char *argv0)
+{
+  int msg_set;
+  int msg_usage = 60;
+
+  switch (utility_index)
+    {
+    case CREATEDB:
+      msg_set = MSGCAT_UTIL_SET_CREATEDB;
+      break;
+    case RENAMEDB:
+      msg_set = MSGCAT_UTIL_SET_RENAMEDB;
+      break;
+    case COPYDB:
+      msg_set = MSGCAT_UTIL_SET_COPYDB;
+      break;
+    case DELETEDB:
+      msg_set = MSGCAT_UTIL_SET_DELETEDB;
+      break;
+    case BACKUPDB:
+      msg_set = MSGCAT_UTIL_SET_BACKUPDB;
+      break;
+    case RESTOREDB:
+      msg_set = MSGCAT_UTIL_SET_RESTOREDB;
+      break;
+    case ADDVOLDB:
+      msg_set = MSGCAT_UTIL_SET_ADDVOLDB;
+      break;
+    case DELVOLDB:
+      msg_set = MSGCAT_UTIL_SET_DELVOLDB;
+      break;
+    case SPACEDB:
+      msg_set = MSGCAT_UTIL_SET_SPACEDB;
+      break;
+    case LOCKDB:
+      msg_set = MSGCAT_UTIL_SET_LOCKDB;
+      break;
+    case KILLTRAN:
+      msg_set = MSGCAT_UTIL_SET_KILLTRAN;
+      break;
+    case OPTIMIZEDB:
+      msg_set = MSGCAT_UTIL_SET_OPTIMIZEDB;
+      break;
+    case INSTALLDB:
+      msg_set = MSGCAT_UTIL_SET_INSTALLDB;
+      break;
+    case DIAGDB:
+      msg_set = MSGCAT_UTIL_SET_DIAGDB;
+      break;
+    case CLEANFILEDB:
+      msg_set = MSGCAT_UTIL_SET_CLEANFILEDB;
+      break;
+    case PATCHDB:
+      msg_set = MSGCAT_UTIL_SET_PATCHDB;
+      break;
+    case CHECKDB:
+      msg_set = MSGCAT_UTIL_SET_CHECKDB;
+      break;
+    case ALTERDBHOST:
+      msg_set = MSGCAT_UTIL_SET_ALTERDBHOST;
+      break;
+    case PLANDUMP:
+      msg_set = MSGCAT_UTIL_SET_PLANDUMP;
+      break;
+    case LOADDB:
+      msg_set = MSGCAT_UTIL_SET_LOADDB;
+      msg_usage = LOADDB_MSG_USAGE;
+      break;
+    case UNLOADDB:
+      msg_set = MSGCAT_UTIL_SET_UNLOADDB;
+      break;
+    case COMPACTDB:
+      msg_set = MSGCAT_UTIL_SET_COMPACTDB;
+      break;
+    case PARAMDUMP:
+      msg_set = MSGCAT_UTIL_SET_PARAMDUMP;
+      break;
+    case STATDUMP:
+      msg_set = MSGCAT_UTIL_SET_STATDUMP;
+      break;
+    case CHANGEMODE:
+      msg_set = MSGCAT_UTIL_SET_CHANGEMODE;
+      break;
+    case COPYLOGDB:
+      msg_set = MSGCAT_UTIL_SET_COPYLOGDB;
+      break;
+    case APPLYLOGDB:
+      msg_set = MSGCAT_UTIL_SET_APPLYLOGDB;
+      break;
+    case APPLYINFO:
+      msg_set = MSGCAT_UTIL_SET_APPLYINFO;
+      break;
+    case ACLDB:
+      msg_set = MSGCAT_UTIL_SET_ACLDB;
+      break;
+    case GENLOCALE:
+      msg_set = MSGCAT_UTIL_SET_GENLOCALE;
+      break;
+    case DUMPLOCALE:
+      msg_set = MSGCAT_UTIL_SET_DUMPLOCALE;
+      break;
+    case SYNCCOLLDB:
+      msg_set = MSGCAT_UTIL_SET_SYNCCOLLDB;
+      break;
+    case TRANLIST:
+      msg_set = MSGCAT_UTIL_SET_TRANLIST;
+      break;
+    case GEN_TZ:
+      msg_set = MSGCAT_UTIL_SET_GEN_TZ;
+      msg_usage = GEN_TZ_MSG_USAGE;
+      break;
+    case DUMP_TZ:
+      msg_set = MSGCAT_UTIL_SET_DUMP_TZ;
+      break;
+    case RESTORESLAVE:
+      msg_set = MSGCAT_UTIL_SET_RESTORESLAVE;
+      break;
+    case VACUUMDB:
+      msg_set = MSGCAT_UTIL_SET_VACUUMDB;
+      break;
+    case CHECKSUMDB:
+      msg_set = MSGCAT_UTIL_SET_CHECKSUMDB;
+      break;
+    case TDE:
+      msg_set = MSGCAT_UTIL_SET_TDE;
+      break;
+    case FLASHBACK:
+      msg_set = MSGCAT_UTIL_SET_FLASHBACK;
+      break;
+    case MEMMON:
+      msg_set = MSGCAT_UTIL_SET_MEMMON;
+      break;
+    case UPGRADEDB:
+      msg_set = MSGCAT_UTIL_SET_UPGRADEDB;
+      break;
+    case RKCHECK:
+      msg_set = MSGCAT_UTIL_SET_RKCHECK;
+      break;
+    default:
+      /* ESTIMATE_DATA and ESTIMATE_INDEX are not built */
+      msg_set = -1;
+      break;
+    }
+
+  if (msg_set != -1)
+    {
+      fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, msg_set, msg_usage), basename ((char *) argv0));
+    }
+  util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
+}
+
+/*
  * check_database_name() - check validation of the name of a database for existing db
  *   return: error code
  *   name(in): the name of a database
