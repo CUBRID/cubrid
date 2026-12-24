@@ -116,7 +116,6 @@ namespace cubmethod
   {
     int error = NO_ERROR;
     SESSION_ID s_id;
-    TRANID t_id;
 
     cubpl::session *pl_session = cubpl::get_session ();
     if (!pl_session)
@@ -125,8 +124,11 @@ namespace cubmethod
       }
 
     m_stack = pl_session->create_and_push_stack (nullptr);
+    if (m_stack == nullptr)
+      {
+	return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+      }
     s_id =  pl_session->get_id ();
-    t_id = m_stack->get_tran_id ();
 
     // prepare args
     error = prepare (arg_base);
@@ -181,11 +183,11 @@ namespace cubmethod
 #endif
       }
 
-    if (m_stack)
-      {
-	delete m_stack;
-      }
 exit:
+    /* also when prepare () fails: the session keeps a pointer to the stack until it is deleted */
+    delete m_stack;
+    m_stack = nullptr;
+
     /* as in cubpl::executor::execute (): a method that ignored a deadlock error of its SQL */
     if (error == NO_ERROR)
       {
@@ -203,18 +205,6 @@ exit:
       }
 
     m_is_running = true;
-  }
-
-  int method_invoke_group::reset (bool is_end_query)
-  {
-    int error = NO_ERROR;
-
-    if (!is_end_query)
-      {
-	error = m_stack->reset_query_handlers ();
-      }
-
-    return error;
   }
 
   void

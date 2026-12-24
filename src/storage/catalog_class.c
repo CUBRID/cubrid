@@ -853,7 +853,7 @@ catcls_convert_attr_id_to_name (THREAD_ENTRY * thread_p, OR_BUF * orbuf_p, OR_VA
   if (error != NO_ERROR)
     {
       db_private_free_and_init (NULL, vars);
-      db_private_free_and_init (NULL, id_val_p);
+      catcls_free_or_value (id_val_p);
       return error;
     }
 

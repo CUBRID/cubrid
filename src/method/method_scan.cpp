@@ -133,7 +133,6 @@ namespace cubscan
 	{
 	  if (m_method_group)
 	    {
-	      m_method_group->reset (true);
 	      m_method_group->end ();
 
 	      delete m_method_group;
@@ -218,11 +217,6 @@ namespace cubscan
 	      db_value_clear (&result);
 	    }
 
-	  int reset_error = m_method_group->reset (false);
-	  if (error == NO_ERROR)
-	    {
-	      error = reset_error;
-	    }
 	  if (error != NO_ERROR)
 	    {
 	      scan_code = S_ERROR;

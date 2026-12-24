@@ -9379,13 +9379,12 @@ private:
 
     parallel_scan::pre_execution_info::restore_precomp_in_clone (m_injected_precomps);
     parallel_scan::pre_execution_info::restore_cte_lists (m_borrowed_ctes);
-    if (m_xasl != nullptr)
+    if (m_xasl_tree != nullptr)
       {
-	if (!m_ctx->uses_xasl_clone)
-	  {
-	    qexec_clear_xasl (&thread_ref, m_xasl, true, false);
-	    XASL_SET_FLAG (m_xasl, XASL_DECACHE_CLONE);
-	  }
+	qexec_clear_worker_xasl (&thread_ref, m_xasl_tree, m_xasl);
+      }
+    else if (m_xasl != nullptr)
+      {
 	qexec_clear_xasl (&thread_ref, m_xasl, true, false);
       }
 
@@ -11742,13 +11741,12 @@ private:
 
     parallel_scan::pre_execution_info::restore_precomp_in_clone (m_injected_precomps);
     parallel_scan::pre_execution_info::restore_cte_lists (m_borrowed_ctes);
-    if (m_xasl != nullptr)
+    if (m_xasl_tree != nullptr)
       {
-	if (!m_exch->uses_xasl_clone)
-	  {
-	    qexec_clear_xasl (&thread_ref, m_xasl, true, false);
-	    XASL_SET_FLAG (m_xasl, XASL_DECACHE_CLONE);
-	  }
+	qexec_clear_worker_xasl (&thread_ref, m_xasl_tree, m_xasl);
+      }
+    else if (m_xasl != nullptr)
+      {
 	qexec_clear_xasl (&thread_ref, m_xasl, true, false);
       }
 

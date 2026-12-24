@@ -3461,6 +3461,36 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 }
 
 /*
+ * qexec_clear_worker_xasl () - clear the tree that a parallel worker unpacked for itself, not a cached clone, before its
+ *   unpack info is freed
+ *   return:
+ *   xasl_tree(in): the root of the tree
+ *   xasl(in): the block of it that the worker ran; NULL when it was not found
+ *
+ * Note: It takes two passes, the shape of qmgr_process_query () for a one-shot XASL. The tree was unpacked with
+ *	 use_xasl_clone off, so nothing in it carries CLEAR_AT_CLONE_DECACHE, and the clear routines read that mark in
+ *	 opposite directions: the pass without XASL_DECACHE_CLONE releases the values, the flagged one the compiled
+ *	 expression programs. The block goes first, because the clear of the tree may skip it by its status. The tree
+ *	 follows, because the unpacking also allocated what the blocks that the worker did not run hold (the signature
+ *	 of a stored function, a constant).
+ */
+void
+qexec_clear_worker_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl_tree, xasl_node * xasl)
+{
+  XASL_NODE *const nodes[] = { xasl, xasl_tree };
+
+for (XASL_NODE * node:nodes)
+    {
+      if (node != NULL)
+	{
+	  (void) qexec_clear_xasl (thread_p, node, true, false);
+	  XASL_SET_FLAG (node, XASL_DECACHE_CLONE);
+	  (void) qexec_clear_xasl (thread_p, node, true, false);
+	}
+    }
+}
+
+/*
  * qexec_clear_xasl_for_parallel_aptr () - clear the xasl for parallel aptr execution, not clear traces.
  *   return: int
  *   xasl(in)   : XASL Tree procedure block
