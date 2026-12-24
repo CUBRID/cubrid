@@ -357,8 +357,10 @@ struct eb_leaf_src
 {
   const DB_VALUE *value;	/* a value the leaf holds, or ... */
   DB_VALUE *const *cell;	/* ... a program cell (read after the filter's prologues ran) */
-  int step;			/* CBRD-28249: 0, or the cell is the slot of the filter's step step - 1, which the row loop
-				 * computes once per execution and eb_load_leaf_constants () computes first */
+  int step_start, step_end;	/* CBRD-28249: 0 and 0, or the filter's steps [step_start, step_end) compute the cell: the
+				 * row loop runs them once per execution, and eb_load_leaf_constants () runs them first */
+  bool runs_per_row;		/* CBRD-29195: the steps failed for this scan, so its filter term runs per row
+				 * (eb_kid_leaf ()) */
   bool is_outer_const;		/* true when value points into an outer val_list slot (correlated/join outer) */
 };
 
@@ -374,15 +376,15 @@ struct eb_agg
  * expr_scan_pred_share_info ()).  A node a filter term computes per row has a vector: eb_filter () reads the slot
  * into it right after that term accepted the row, a program of the chunk reads the vector where its cell is wired
  * to the slot, and expr_batch_row_restore_shared () writes the row's element back into the slot for a row the row
- * path takes.  A node the prologues compute holds one value for the execution: its scalar is made when a program
- * asks for it. */
+ * path takes.  A node the prologues compute, or eb_load_leaf_constants () for a leaf's constant, holds one value for
+ * the execution: its scalar is made when a program asks for it. */
 typedef struct eb_share EB_SHARE;
 struct eb_share
 {
   DB_VALUE *slot;		/* the filter's result slot */
   int vec;			/* its vector (EB_VK_SHARED), or its scalar, or -1 until a program asks */
   int kid;			/* the filter term whose per-row evaluation writes the slot, or -1 for a prologue node */
-  unsigned char in_prologue;
+  unsigned char in_prologue;	/* one value for the execution, there before the chunk's rows */
 };
 
 /* one output column of a projecting block (EXPR_BATCH_INPUTS.proj): the vector that computes it and the DB_VALUE
@@ -1399,7 +1401,9 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   leaf->k_type = (unsigned char) info->fast_type;
   plan->lsrc[plan->n_leaves].value = info->k_value;
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
-  plan->lsrc[plan->n_leaves].step = info->k_cell_step;
+  plan->lsrc[plan->n_leaves].step_start = info->k_cell_start;
+  plan->lsrc[plan->n_leaves].step_end = info->k_cell_end;
+  plan->lsrc[plan->n_leaves].runs_per_row = false;
   plan->lsrc[plan->n_leaves].is_outer_const = info->k_is_outer_const;
   leaf->rel_op = (unsigned char) eb_rel_op_column_left (info);
   plan->n_raw_kids++;
@@ -1557,7 +1561,9 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   leaf->negate = info->negate ? 1 : 0;
   plan->lsrc[plan->n_leaves].value = info->k_value;
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
-  plan->lsrc[plan->n_leaves].step = info->k_cell_step;
+  plan->lsrc[plan->n_leaves].step_start = info->k_cell_start;
+  plan->lsrc[plan->n_leaves].step_end = info->k_cell_end;
+  plan->lsrc[plan->n_leaves].runs_per_row = false;
   plan->lsrc[plan->n_leaves].is_outer_const = info->k_is_outer_const;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
@@ -1751,7 +1757,9 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * 
   leaf->rel_op = R_EQ;
   plan->lsrc[plan->n_leaves].value = NULL;
   plan->lsrc[plan->n_leaves].cell = NULL;
-  plan->lsrc[plan->n_leaves].step = 0;
+  plan->lsrc[plan->n_leaves].step_start = 0;
+  plan->lsrc[plan->n_leaves].step_end = 0;
+  plan->lsrc[plan->n_leaves].runs_per_row = false;
   plan->lsrc[plan->n_leaves].is_outer_const = false;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
@@ -2305,7 +2313,9 @@ eb_add_or_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const int *len, i
   leaf->or_leaf = or_leaf;
   plan->lsrc[plan->n_leaves].value = NULL;
   plan->lsrc[plan->n_leaves].cell = NULL;
-  plan->lsrc[plan->n_leaves].step = 0;
+  plan->lsrc[plan->n_leaves].step_start = 0;
+  plan->lsrc[plan->n_leaves].step_end = 0;
+  plan->lsrc[plan->n_leaves].runs_per_row = false;
   plan->lsrc[plan->n_leaves].is_outer_const = false;
   *out = plan->n_leaves++;
   return NO_ERROR;
@@ -2468,15 +2478,13 @@ eb_build_filter (EB_BUILD * b)
 	  plan->n_row_kids++;
 	}
     }
-  if (plan->n_row_kids > 0)
+  if (plan->n_row_kids > 0 && b->in->pred_attr_cache == NULL)
     {
-      if (b->in->pred_attr_cache == NULL)
-	{
-	  return eb_decline (b, "filter term needs attribute cache");
-	}
-      plan->pred_attr_cache = b->in->pred_attr_cache;
-      plan->arm_pred_cache = b->in->pred_has_regu_list;
+      return eb_decline (b, "filter term needs attribute cache");
     }
+  /* kept without such a term too: a leaf may run per row for a scan (eb_leaf_runs_per_row ()) */
+  plan->pred_attr_cache = b->in->pred_attr_cache;
+  plan->arm_pred_cache = b->in->pred_has_regu_list;
   return NO_ERROR;
 }
 
@@ -2712,6 +2720,14 @@ eb_build_shared (EB_BUILD * b)
       if (info.in_prologue)
 	{
 	  continue;		/* one value for the execution: a program that reads it takes it as a scalar */
+	}
+      if (info.once && info.kid >= 0 && info.kid < plan->n_kids && plan->kid_leaf[info.kid] >= 0
+	  && plan->lsrc[plan->kid_leaf[info.kid]].step_end > 0)
+	{
+	  /* CBRD-29195: the constant of a leaf, or a part of it, that the filter computes once per execution: it is
+	   * computed before the rows (eb_load_leaf_constants ()), so a program reads it as it reads a prologue's */
+	  sh->in_prologue = 1;
+	  continue;
 	}
       if (info.kid < 0 || info.kid >= plan->n_kids || plan->kid_leaf[info.kid] != -1)
 	{
@@ -4690,6 +4706,62 @@ eb_load_scalars (EXPR_BATCH_PLAN * plan)
   return NO_ERROR;
 }
 
+/* the leaf the batch runs filter term kid as, or -1 when the compiled filter runs it per row -- for every scan, or for
+ * this one (eb_leaf_runs_per_row ()); a runtime filter's term keeps its code (EB_KID_RTF_BASE) */
+STATIC_INLINE int
+eb_kid_leaf (const EXPR_BATCH_PLAN * plan, int kid)
+{
+  int leaf = plan->kid_leaf[kid];
+
+  return (leaf >= 0 && plan->lsrc[leaf].runs_per_row) ? -1 : leaf;
+}
+
+/* CBRD-29195: the constant of a leaf fails for this scan: its filter term (the leaf itself, or the OR it is in) runs per
+ * row, which computes the constant again on the row that needs it and raises the error there, and the other terms stay in
+ * the batch.  A program that shares the constant (eb_build_shared ()) does not read it: a term that needs a value that
+ * fails is TRUE for no row, and an OR shares none.  false when the scan has no attribute cache to run a term per row
+ * with. */
+static bool
+eb_leaf_runs_per_row (EXPR_BATCH_PLAN * plan, int leaf)
+{
+  int i, k, d, total;
+
+  if (plan->pred_attr_cache == NULL)
+    {
+      return false;
+    }
+  for (i = 0; i < plan->n_kids; i++)
+    {
+      int top = plan->kid_leaf[i];
+
+      if (top < 0)
+	{
+	  continue;
+	}
+      if (top != leaf)
+	{
+	  const EB_LEAF *or_leaf = &plan->leaves[top];
+
+	  for (d = 0, total = 0; d < or_leaf->or_n; d++)
+	    {
+	      total += or_leaf->or_len[d];
+	    }
+	  for (k = 0; k < total && or_leaf->or_leaf[k] != leaf; k++)
+	    {
+	      ;
+	    }
+	  if (k == total)
+	    {
+	      continue;
+	    }
+	}
+      plan->lsrc[top].runs_per_row = true;
+      return true;
+    }
+  assert (false);
+  return false;
+}
+
 static int
 eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct val_descr *vd)
 {
@@ -4697,14 +4769,23 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 
   for (i = 0; i < plan->n_leaves; i++)
     {
+      plan->lsrc[i].runs_per_row = false;
+    }
+  for (i = 0; i < plan->n_leaves; i++)
+    {
       EB_LEAF *leaf = &plan->leaves[i];
       const DB_VALUE *k;
 
-      if (plan->lsrc[i].step > 0
-	  && expr_scan_pred_compute_step (plan->filter, plan->lsrc[i].step - 1, thread_p, vd) != NO_ERROR)
+      if (plan->lsrc[i].step_end > 0
+	  && expr_scan_pred_compute_steps (plan->filter, plan->lsrc[i].step_start, plan->lsrc[i].step_end, thread_p,
+					   vd) != NO_ERROR)
 	{
 	  /* CBRD-28249: the value the row loop computes once per execution failed here, its error discarded: the row
 	   * loop computes it again on the row the interpreter would, or on none, and raises the error there */
+	  if (eb_leaf_runs_per_row (plan, i))
+	    {
+	      continue;
+	    }
 	  return eb_fallback (plan, "filter constant evaluation fails");
 	}
       k = (plan->lsrc[i].cell != NULL) ? *plan->lsrc[i].cell : plan->lsrc[i].value;
@@ -4824,110 +4905,101 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 
 /* A NUMERIC leaf's constant at the column's scale sc.  The comparison the row path makes is
  * exact (numeric_db_value_compare () aligns the scales; an integer constant is coerced to
- * NUMERIC first), and a column value is an integer c at scale sc, so:
- *   - a constant of scale sk <= sc is K * 10^(sc - sk), exactly -- unless that leaves the 38
- *     digits every column value fits in, when the comparison has one result for every row;
+ * NUMERIC first), and a column value is an integer c at scale sc, below 10^38, so:
+ *   - a constant that is 10^38 or more at scale sc has one result for every row;
+ *   - a constant of scale sk <= sc is K * 10^(sc - sk), exactly;
  *   - a constant of scale sk > sc is q + f with q = floor (K / 10^(sk - sc)), 0 <= f < 1: when
- *     f = 0 it is q; otherwise no c equals it, c < K is c <= q and c > K is c > q. */
+ *     f = 0 it is q; otherwise no c equals it, c < K is c <= q and c > K is c > q.
+ * Every value has one of these answers, the 39 and 40 digits of a quotient included: a constant
+ * refused here sends every chunk of the scan to the row path, the other terms with it. */
 static int
 eb_num_leaf_constant (EB_LEAF * leaf, const DB_VALUE * k, int col_scale)
 {
   NUMERIC_AGG_EXPR_VAL nv;
-  __int128 kv, p10;
+  uint128_t q, r;
+  __int128 kv;
   int d;
-  bool ok;
+  bool fits, inexact = false;	/* inexact: f > 0 */
 
   if (!expr_numeric_cmp_const_ok (k))
     {
       /* a guard: the constant is of the type the plan was compiled for (expr_numeric_cmp_const_ok ()) */
       return EXPR_BATCH_FALLBACK;
     }
-  ok = (DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_NUMERIC) ? numeric_agg_expr_from_dbv (k, &nv)
-    : numeric_agg_expr_from_int_dbv (k, &nv);
-  if (!ok)
-    {
-      return EXPR_BATCH_FALLBACK;
-    }
-  /* the word domain is uint128 (39 digits): a coefficient from 2^127 does not fit a signed int128, so the
-   * magnitude stays unsigned until it is known to */
   leaf->k_op = leaf->rel_op;
   leaf->k_all = 0;
+  fits = (DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_NUMERIC)
+    ? numeric_agg_expr_from_dbv_to_scale (k, col_scale, &nv, &inexact) : numeric_agg_expr_from_int_dbv (k, &nv);
   d = col_scale - nv.scale;
-  if (d > NUMERIC_POW10_U128_MAX || d < -NUMERIC_POW10_U128_MAX)
+  /* |K| * 10^d >= 10^38; a coefficient that does not fit is above 10^38 by itself, and has d >= 0 */
+  if (!fits
+      || (d >= 0 && nv.coefficient != 0
+	  && (d > NUMERIC_POW10_U128_MAX || nv.coefficient >= numeric_pow10_u128.value[NUMERIC_POW10_U128_MAX - d])))
     {
-      /* a scale the table does not shift by (no stored NUMERIC has one) */
-      return EXPR_BATCH_FALLBACK;
+      switch (leaf->rel_op)
+	{
+	case R_EQ:
+	  leaf->k_all = EB_ALL_FALSE;
+	  break;
+	case R_NE:
+	  leaf->k_all = EB_ALL_TRUE;
+	  break;
+	case R_LT:
+	case R_LE:
+	  leaf->k_all = nv.is_negative ? EB_ALL_FALSE : EB_ALL_TRUE;
+	  break;
+	default:
+	  leaf->k_all = nv.is_negative ? EB_ALL_TRUE : EB_ALL_FALSE;
+	  break;
+	}
+      return NO_ERROR;
     }
   if (d >= 0)
     {
-      /* no column value reaches 10^38: |K| * 10^d is beyond every one of them from |K| >= 10^(38 - d) */
-      if (nv.coefficient != 0 && nv.coefficient >= numeric_pow10_u128.value[NUMERIC_POW10_U128_MAX - d])
+      /* no digit below the column's scale but the ones given up on the way to it (d = 0) */
+      assert (!inexact || d == 0);
+      q = (nv.coefficient == 0) ? 0 : nv.coefficient * numeric_pow10_u128.value[d];
+    }
+  else
+    {
+      if (-d > NUMERIC_POW10_U128_MAX)
 	{
-	  /* |K| at the column's scale is beyond every value the column holds */
-	  bool k_positive = !nv.is_negative;
-
-	  switch (leaf->rel_op)
-	    {
-	    case R_EQ:
-	      leaf->k_all = EB_ALL_FALSE;
-	      break;
-	    case R_NE:
-	      leaf->k_all = EB_ALL_TRUE;
-	      break;
-	    case R_LT:
-	    case R_LE:
-	      leaf->k_all = k_positive ? EB_ALL_TRUE : EB_ALL_FALSE;
-	      break;
-	    default:
-	      leaf->k_all = k_positive ? EB_ALL_FALSE : EB_ALL_TRUE;
-	      break;
-	    }
-	  return NO_ERROR;
+	  /* the coefficient has at most 39 digits, all of them below the column's scale */
+	  q = 0;
+	  r = nv.coefficient;
 	}
-      kv = nv.is_negative ? -(__int128) nv.coefficient : (__int128) nv.coefficient;	/* below 10^38 here */
-      leaf->k.n = kv * eb_pow10_i128 (d);
+      else
+	{
+	  q = nv.coefficient / numeric_pow10_u128.value[-d];
+	  r = nv.coefficient % numeric_pow10_u128.value[-d];
+	}
+      inexact = inexact || r != 0;
+    }
+  /* the magnitude is below 10^38 here, so it fits a signed int128 */
+  kv = nv.is_negative ? -(__int128) q : (__int128) q;
+  if (!inexact)
+    {
+      leaf->k.n = kv;
       return NO_ERROR;
     }
-  p10 = eb_pow10_i128 (-d);
-  {
-    /* the constant has digits below the column's scale: the division decides the operator */
-    /* the magnitude's quotient fits (p10 >= 10), then the sign */
-    __int128 q = (__int128) (nv.coefficient / (uint128_t) p10), r = (__int128) (nv.coefficient % (uint128_t) p10);
-
-    if (nv.is_negative)
-      {
-	q = -q;
-	r = -r;
-      }
-
-    if (r < 0)
-      {
-	/* C division truncates: floor it */
-	q -= 1;
-	r += p10;
-      }
-    leaf->k.n = q;
-    if (r == 0)
-      {
-	return NO_ERROR;
-      }
-    switch (leaf->rel_op)
-      {
-      case R_EQ:
-	leaf->k_all = EB_ALL_FALSE;
-	break;
-      case R_NE:
-	leaf->k_all = EB_ALL_TRUE;
-	break;
-      case R_LT:
-      case R_LE:
-	leaf->k_op = R_LE;
-	break;
-      default:
-	leaf->k_op = R_GT;
-	break;
-      }
-  }
+  /* the constant has digits below the column's scale: they decide the operator */
+  leaf->k.n = nv.is_negative ? kv - 1 : kv;	/* the magnitude was truncated: floor it */
+  switch (leaf->rel_op)
+    {
+    case R_EQ:
+      leaf->k_all = EB_ALL_FALSE;
+      break;
+    case R_NE:
+      leaf->k_all = EB_ALL_TRUE;
+      break;
+    case R_LT:
+    case R_LE:
+      leaf->k_op = R_LE;
+      break;
+    default:
+      leaf->k_op = R_GT;
+      break;
+    }
   return NO_ERROR;
 }
 
@@ -5906,9 +5978,11 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
   memset (plan->unk, 0, (size_t) batch->n_rows);
   for (i = 0; i < plan->n_kids; i++)
     {
-      if (plan->kid_leaf[i] <= EB_KID_RTF_BASE)
+      const int kid_leaf = eb_kid_leaf (plan, i);
+
+      if (kid_leaf <= EB_KID_RTF_BASE)
 	{
-	  int slot_idx = EB_KID_RTF_BASE - plan->kid_leaf[i];
+	  int slot_idx = EB_KID_RTF_BASE - kid_leaf;
 	  const EB_RTF_SLOT *slot = &plan->rtfs[slot_idx];
 	  int rc;
 
@@ -5940,9 +6014,9 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
 	    }
 	  continue;
 	}
-      if (plan->kid_leaf[i] >= 0)
+      if (kid_leaf >= 0)
 	{
-	  const EB_LEAF *leaf = &plan->leaves[plan->kid_leaf[i]];
+	  const EB_LEAF *leaf = &plan->leaves[kid_leaf];
 	  int rc;
 
 	  if (batch->n_sel == 0)
@@ -5987,7 +6061,7 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
       {
 	int last = i, k;
 
-	while (last + 1 < plan->n_kids && plan->kid_leaf[last + 1] == -1)
+	while (last + 1 < plan->n_kids && eb_kid_leaf (plan, last + 1) == -1)
 	  {
 	    last++;
 	  }
