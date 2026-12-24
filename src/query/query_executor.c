@@ -3472,22 +3472,25 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
  *	 opposite directions: the pass without XASL_DECACHE_CLONE releases the values, the flagged one the compiled
  *	 expression programs. The block goes first, because the clear of the tree may skip it by its status. The tree
  *	 follows, because the unpacking also allocated what the blocks that the worker did not run hold (the signature
- *	 of a stored function, a constant).
+ *	 of a stored function, a constant). The values of the tree go before the programs of the block: a flagged clear
+ *	 marks the blocks that it reaches, such as the one whose list the block scans, and they would keep their values.
  */
 void
 qexec_clear_worker_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl_tree, xasl_node * xasl)
 {
-  XASL_NODE *const nodes[] = { xasl, xasl_tree };
-
-for (XASL_NODE * node:nodes)
+  if (xasl != NULL)
     {
-      if (node != NULL)
-	{
-	  (void) qexec_clear_xasl (thread_p, node, true, false);
-	  XASL_SET_FLAG (node, XASL_DECACHE_CLONE);
-	  (void) qexec_clear_xasl (thread_p, node, true, false);
-	}
+      (void) qexec_clear_xasl (thread_p, xasl, true, false);
     }
+  (void) qexec_clear_xasl (thread_p, xasl_tree, true, false);
+
+  if (xasl != NULL)
+    {
+      XASL_SET_FLAG (xasl, XASL_DECACHE_CLONE);
+      (void) qexec_clear_xasl (thread_p, xasl, true, false);
+    }
+  XASL_SET_FLAG (xasl_tree, XASL_DECACHE_CLONE);
+  (void) qexec_clear_xasl (thread_p, xasl_tree, true, false);
 }
 
 /*
