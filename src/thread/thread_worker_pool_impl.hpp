@@ -2177,7 +2177,7 @@ namespace cubthread
 
   template <stats_t Stats>
   void
-  worker_pool_impl<Stats>::stats::time_and_increment (stats_base &base, id stat_id)
+  worker_pool_impl<Stats>::stats::time_and_increment (stats_base &base, [[maybe_unused]] id stat_id)
   {
     if constexpr (Stats == stats_t::on)
       {
@@ -2188,7 +2188,8 @@ namespace cubthread
 
   template <stats_t Stats>
   void
-  worker_pool_impl<Stats>::stats::time_and_increment (stats_base &base, id stat_id, cubperf::duration d)
+  worker_pool_impl<Stats>::stats::time_and_increment (stats_base &base, [[maybe_unused]] id stat_id,
+      [[maybe_unused]] cubperf::duration d)
   {
     if constexpr (Stats == stats_t::on)
       {
@@ -2199,7 +2200,7 @@ namespace cubthread
 
   template <stats_t Stats>
   void
-  worker_pool_impl<Stats>::stats::accumulate (const stats_base &base, cubperf::stat_value *where)
+  worker_pool_impl<Stats>::stats::accumulate (const stats_base &base, [[maybe_unused]] cubperf::stat_value *where)
   {
     if constexpr (Stats == stats_t::on)
       {
