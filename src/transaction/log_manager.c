@@ -51,6 +51,7 @@
 #include "elo.h"
 #include "recovery.h"
 #include "replication.h"
+#include "replication_key.h"
 #include "xserver_interface.h"
 #include "page_buffer.h"
 #include "disk_manager.h"
@@ -4187,6 +4188,11 @@ log_sysop_end_final (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
  * release (in/out)           : NULL, or what to release as soon as the system operation can no longer be rolled
  *				back: right after LOG_SYSOP_START_POSTPONE when it has postpones, otherwise after
  *				LOG_SYSOP_END. It runs exactly once.
+ *
+ * note: a manual logical postpone runs outside any system operation during the transaction postpone phase, and may
+ *	 commit its own system operations (e.g. a b-tree merge, which must commit while the nodes it merged into are
+ *	 still latched). A crash after such a commit and before the run-postpone record of the postpone makes recovery
+ *	 run the postpone again from the start, and it must then give the same result.
  */
 void
 log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_record, int data_size, const char *data,
@@ -4247,7 +4253,9 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
       else
 	{
 	  assert (log_record->type == LOG_SYSOP_END_COMMIT);
-	  assert (tdes->state != TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE
+	  /* during the transaction postpone phase, only a system operation that is not nested in another one may
+	   * commit, e.g. a b-tree merge done by a manual logical postpone (see the function header) */
+	  assert ((tdes->state != TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE || tdes->topops.last == 0)
 		  && (tdes->state != TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE || is_rv_finish_postpone));
 	}
 
@@ -6878,12 +6886,18 @@ log_hexa_dump (FILE * out_fp, int length, void *data)
 static void
 log_repl_data_dump (FILE * out_fp, int length, void *data)
 {
-  char *ptr = (char *) data;
-  char *class_name;
+  const char *class_name, *key_bytes, *metadata;
+  int key_length, metadata_length;
   DB_VALUE value;
 
-  ptr = or_unpack_string_nocopy (ptr, &class_name);
-  ptr = or_unpack_mem_value (ptr, &value);
+  /* the log starts with the packed key length, not the class name: read it as the applier does */
+  if (!repl_key_unpack_log ((const char *) data, length, &class_name, &key_bytes, &key_length, &metadata,
+			    &metadata_length))
+    {
+      fprintf (out_fp, "Invalid replication data log\n");
+      return;
+    }
+  or_unpack_mem_value ((char *) key_bytes, &value);
 
   string_buffer sb;
   db_value_printer printer (sb);
@@ -9403,9 +9417,11 @@ log_execute_run_postpone (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_REC_RE
   rcv.length = redo->length;
   rcv.data = redo_rcv_data;
 
-  if (VPID_ISNULL (&rcv_vpid))
+  if (RCV_IS_LOGICAL_LOG (&rcv_vpid, rcvindex) || RCV_IS_LOGICAL_RUN_POSTPONE_MANUAL (rcvindex))
     {
-      /* logical */
+      /* logical as for rollback (RCV_IS_LOGICAL_LOG), or a manual run postpone. Either finds its own pages: the page
+       * it logged (e.g. the b-tree leaf of RVBT_DELETE_OBJECT_POSTPONE, logged for the TDE decision) may have been
+       * deallocated and reused since, which does not mean the postpone has nothing left to do. */
       rcv.pgptr = NULL;
     }
   else

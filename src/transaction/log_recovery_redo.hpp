@@ -675,9 +675,9 @@ void log_rv_redo_record_sync (THREAD_ENTRY *thread_p, log_rv_redo_context &redo_
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE,
 			     "log_rv_redo_record_sync: Error applying redo record at log_lsa=(%lld, %d), "
-			     "rcv = {mvccid=%llu, vpid=(%d, %d), offset = %d, data_length = %d}",
+			     "rcv = {mvccid=%llu, vpid=(%d, %d), offset = %d, data_length = %d}, error %d: %s",
 			     LSA_AS_ARGS (&record_info.m_start_lsa), (long long int) rcv.mvcc_id,
-			     VPID_AS_ARGS (&rcv_vpid), (int) rcv.offset, (int) rcv.length);
+			     VPID_AS_ARGS (&rcv_vpid), (int) rcv.offset, (int) rcv.length, err_func, er_msg ());
 	}
     }
   else
