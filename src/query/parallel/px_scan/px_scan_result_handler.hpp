@@ -64,6 +64,8 @@ namespace parallel_scan
     public:
       result_handler (QUERY_ID query_id, interrupt *interrupt_p, err_messages_with_lock *err_messages_p, int parallelism,
 		      XASL_NODE *orig_xasl_tree_for_domain_resolve);
+      /* makes the room for what each worker adds, before the workers start */
+      void reserve_results ();
       void read_initialize (THREAD_ENTRY *thread_p);
       SCAN_CODE read (THREAD_ENTRY *thread_p, read_dest_type *dest);
       void read_finalize (THREAD_ENTRY *thread_p);

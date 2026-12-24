@@ -627,9 +627,13 @@ namespace parallel_scan
   void pre_execution_info::record_pre_execution_info (XASL_NODE_ID xasl_id, xasl_node *xptr)
   {
     std::lock_guard<std::mutex> lock (m_mutex);
-    scan_info &scan_info = m_scan_infos[xasl_id];
-    scan_info.status = xptr->curr_spec->s_id.status;
-    scan_info.qualified_block = xptr->curr_spec->s_id.qualified_block;
+    /* the leader captured the scans that it reads back; for another one a worker must not allocate */
+    auto it = m_scan_infos.find (xasl_id);
+    if (it != m_scan_infos.end ())
+      {
+	it->second.status = xptr->curr_spec->s_id.status;
+	it->second.qualified_block = xptr->curr_spec->s_id.qualified_block;
+      }
   }
   void pre_execution_info::apply_pre_execution_info (THREAD_ENTRY *thread_p, xasl_node *xasl)
   {

@@ -1944,6 +1944,24 @@ namespace parallel_scan
 	    m_pre_execution_info.capture_cte_lists (m_orig_vd->xasl_state->xasl);
 	  }
 
+	/* a worker adds one element to each of these when it starts or ends, where nothing catches a failed allocation */
+	try
+	  {
+	    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+	      {
+		m_result_handler->reserve_results ();
+	      }
+	    if (m_on_trace)
+	      {
+		m_trace_handler.m_stats.reserve (m_parallelism);
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, m_parallelism * sizeof (child_stats));
+	    return S_ERROR;
+	  }
+
 	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
 	  {
 	    if (m_xasl->scan_ptr)

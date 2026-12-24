@@ -84,6 +84,17 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
+  void result_handler<result_type>::reserve_results ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	m_.writer_results.reserve (m_parallelism);
+	m_.hgby_results.reserve (m_parallelism);
+	m_.build_workers.reserve (m_parallelism);
+      }
+  }
+
+  template <RESULT_TYPE result_type>
   result_handler<result_type>::result_handler (QUERY_ID query_id, interrupt *interrupt_p,
       err_messages_with_lock *err_messages_p, int parallelism, XASL_NODE *orig_xasl_tree_for_domain_resolve)
   {
