@@ -54,8 +54,8 @@ extern bool repl_key_unpack_log (const char *data, int length, const char **clas
 #define REPL_KEY_DIGEST_SIZE 8
 /* An INSERT or UPDATE row log also carries, after the RK digest, the digest of the column layout its row image was
  * written in, so that the slave reads the image only in the same layout (CBRD-28300). A DELETE, an OOS item (an OOS
- * record does not depend on the column layout), a _db_serial write-back or issue log, and a row log written before
- * this change end at the RK digest. */
+ * record does not depend on the column layout) and a _db_serial write-back or issue log end at the RK digest.
+ * The bytes the RK digest is made of changed with the same issue, so both nodes must run a build that has it. */
 #define REPL_LAYOUT_DIGEST_SIZE 8
 #define REPL_ROW_METADATA_SIZE (REPL_KEY_DIGEST_SIZE + REPL_LAYOUT_DIGEST_SIZE)
 #define REPL_METADATA_LENGTH_IS_VALID(length) \

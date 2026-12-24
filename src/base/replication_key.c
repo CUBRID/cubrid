@@ -204,6 +204,10 @@ repl_key_put_bytes (repl_key_buffer * b, const char *bytes, int size)
  *	 enable_string_compression is on. The element domains are then appended by this function, and the enum labels
  *	 and the JSON schema as their uncompressed text. A MIDXKEY domain is refused, as its packed form needs its
  *	 element domains.
+ *	 A column can also have a domain that a query cached first, as the domain cache does not compare every field: not
+ *	 the codeset of BIT, VARBIT and BLOB, the is_desc of JSON and ENUM, nor the collation_flag of ENUM. These fields
+ *	 are not part of a column definition, and are packed with a fixed value. The direction of an RK column is
+ *	 packed by repl_key_pack.
  */
 static bool
 repl_key_put_domain_chain (repl_key_buffer * b, const TP_DOMAIN * domain)
@@ -232,7 +236,22 @@ repl_key_put_domain_chain (repl_key_buffer * b, const TP_DOMAIN * domain)
       alone.next = NULL;
       alone.setdomain = NULL;
       alone.json_validator = NULL;
+      alone.is_desc = false;
       DOM_SET_ENUM (&alone, NULL, 0);
+
+      switch (TP_DOMAIN_TYPE (d))
+	{
+	case DB_TYPE_BIT:
+	case DB_TYPE_VARBIT:
+	case DB_TYPE_BLOB:
+	  alone.codeset = INTL_CODESET_RAW_BITS;
+	  break;
+	case DB_TYPE_ENUMERATION:
+	  alone.collation_flag = TP_DOMAIN_COLL_NORMAL;
+	  break;
+	default:
+	  break;
+	}
 
       int domain_length = or_packed_domain_size (&alone, 0);
       if (domain_length <= 0)

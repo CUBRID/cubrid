@@ -22,6 +22,7 @@
  * (MVCC, threading, worker transactions).
  */
 
+#include "language_support.h"
 #include "object_representation.h"
 #include "dbtype.h"
 #include "connection_defs.h"
@@ -1481,6 +1482,55 @@ TEST (OosServerTest, LayoutDigestIgnoresBuiltInElementDomain)
   TP_DOMAIN list_of_int = list_of_built_in;
   list_of_int.setdomain = tp_domain_resolve_default (DB_TYPE_INTEGER);
   EXPECT_NE (pack_one_column_layout (&list_of_int), a);
+}
+
+/* A column is described the same whatever value the domain cache gave to a field it does not compare: the codeset of
+ * BIT, VARBIT and BLOB, the is_desc of JSON and ENUM, and the collation_flag of ENUM. */
+TEST (OosServerTest, LayoutDigestIgnoresFieldsDomainCacheDoesNotCompare)
+{
+  for (DB_TYPE type : { DB_TYPE_BIT, DB_TYPE_VARBIT, DB_TYPE_BLOB })
+    {
+      TP_DOMAIN raw = *tp_domain_resolve_default (type);
+      raw.built_in_index = 0;
+      raw.precision = 48;
+      raw.codeset = INTL_CODESET_RAW_BITS;
+      TP_DOMAIN cached_by_query = raw;
+      cached_by_query.codeset = INTL_CODESET_UTF8;
+
+      const std::string bytes = pack_one_column_layout (&raw);
+      ASSERT_FALSE (bytes.empty ());
+      EXPECT_EQ (pack_one_column_layout (&cached_by_query), bytes) << pr_type_name (type);
+
+      TP_DOMAIN longer = raw;
+      longer.precision = 56;
+      EXPECT_NE (pack_one_column_layout (&longer), bytes) << pr_type_name (type);
+    }
+
+  for (DB_TYPE type : { DB_TYPE_JSON, DB_TYPE_ENUMERATION })
+    {
+      TP_DOMAIN column = *tp_domain_resolve_default (type);
+      column.built_in_index = 0;
+      column.is_desc = false;
+      TP_DOMAIN cached_by_query = column;
+      cached_by_query.is_desc = true;
+      EXPECT_EQ (pack_one_column_layout (&cached_by_query), pack_one_column_layout (&column)) << pr_type_name (type);
+    }
+
+  TP_DOMAIN enum_column = *tp_domain_resolve_default (DB_TYPE_ENUMERATION);
+  enum_column.built_in_index = 0;
+  enum_column.collation_id = LANG_COLL_UTF8_BINARY;
+  enum_column.collation_flag = TP_DOMAIN_COLL_NORMAL;
+  TP_DOMAIN enforced = enum_column;
+  enforced.collation_flag = TP_DOMAIN_COLL_ENFORCE;
+  EXPECT_EQ (pack_one_column_layout (&enforced), pack_one_column_layout (&enum_column));
+
+  /* the codeset of a string column does change how its value is read */
+  TP_DOMAIN utf8 = *tp_domain_resolve_default (DB_TYPE_VARCHAR);
+  utf8.built_in_index = 0;
+  utf8.codeset = INTL_CODESET_UTF8;
+  TP_DOMAIN euckr = utf8;
+  euckr.codeset = INTL_CODESET_KSC5601_EUC;
+  EXPECT_NE (pack_one_column_layout (&euckr), pack_one_column_layout (&utf8));
 }
 
 /* An enum label is described by its text, not by the bytes enable_string_compression would store for it. */
