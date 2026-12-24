@@ -12142,7 +12142,6 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
   int error = NO_ERROR;
   const char **att_names = NULL;
   SM_CLASS_CONSTRAINT *c;
-  char *new_cons_name = NULL;
   SM_CONSTRAINT_INFO *index_save_info = NULL;
   DB_CONSTRAINT_TYPE constraint_type;
   int free_constraint = 0;
@@ -12171,7 +12170,6 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
 	}
 
       constraint_type = db_constraint_type (c);
-      new_cons_name = (char *) c->name;
 
       if (c->func_index_info || c->filter_predicate)
 	{
@@ -12213,7 +12211,7 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
 
       if (c->func_index_info || c->filter_predicate)
 	{
-	  error = sm_add_constraint (classmop, constraint_type, new_cons_name, att_names, index_save_info->asc_desc,
+	  error = sm_add_constraint (classmop, constraint_type, c->name, att_names, index_save_info->asc_desc,
 				     index_save_info->prefix_length, false, index_save_info->filter_predicate,
 				     index_save_info->func_index_info, index_save_info->comment,
 				     index_save_info->index_status);
@@ -12221,7 +12219,7 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
       else
 	{
 	  error =
-	    sm_add_constraint (classmop, constraint_type, new_cons_name, att_names, c->asc_desc, c->attrs_prefix_length,
+	    sm_add_constraint (classmop, constraint_type, c->name, att_names, c->asc_desc, c->attrs_prefix_length,
 			       false, c->filter_predicate, c->func_index_info, c->comment, c->index_status);
 	}
       if (error != NO_ERROR)
@@ -12230,11 +12228,6 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
 	}
 
       free_and_init (att_names);
-
-      if (new_cons_name != NULL && new_cons_name != c->name)
-	{
-	  free_and_init (new_cons_name);
-	}
 
       if (free_constraint)
 	{
@@ -12248,11 +12241,6 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
 exit_on_error:
 
   free_and_init (att_names);
-
-  if (new_cons_name != NULL && new_cons_name != c->name)
-    {
-      free_and_init (new_cons_name);
-    }
 
   if (free_constraint)
     {
@@ -13063,7 +13051,7 @@ exit:
 
   if (error != NO_ERROR && tran_saved && error != ER_LK_UNILATERALLY_ABORTED)
     {
-      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_ATTR);
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_DEF_COLL);
     }
 
   return error;

@@ -15164,6 +15164,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
   MOP newmop = NULL;
   bool needs_hierarchy_lock;
   bool set_savepoint = false;
+  const char *savepoint_name = SM_ADD_CONSTRAINT_SAVEPOINT_NAME;
   int partition_type;
   MOP *sub_partitions = NULL;
 
@@ -15311,6 +15312,8 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 		  smt_quit (def);
 		  goto error_exit;
 		}
+	      /* the savepoints of the partitions have the name of ours and hide it: use the one taken before them */
+	      savepoint_name = UNIQUE_PARTITION_SAVEPOINT_INDEX;
 	    }
 	}
 
@@ -15417,7 +15420,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 error_exit:
   if (set_savepoint && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED && error != ER_LK_UNILATERALLY_ABORTED)
     {
-      (void) tran_abort_upto_system_savepoint (SM_ADD_CONSTRAINT_SAVEPOINT_NAME);
+      (void) tran_abort_upto_system_savepoint (savepoint_name);
     }
 
   return error;
