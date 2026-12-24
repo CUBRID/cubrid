@@ -845,6 +845,19 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   (void) pgbuf_flush_all (thread_p, volid);
   (void) dwb_synchronize (thread_p, vdes, vol_fullname);
 
+  if (ext_info->voltype == DB_PERMANENT_VOLTYPE && volid != LOG_DBFIRST_VOLID)
+    {
+      /* disk_set_link only wrote the link in the previous volume. It must be on disk before the caller counts the new
+       * volume in boot_Db_parm (see dwb_synchronize). */
+      int prev_vdes = fileio_get_volume_descriptor (prev_volid);
+
+      if (dwb_synchronize (thread_p, prev_vdes, fileio_get_volume_label (prev_volid, PEEK)) != prev_vdes)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto exit;
+	}
+    }
+
   fault_inject_random_crash ();
 
   /* todo: temporary is not logged because code should avoid it. this complicated system that uses page buffer should
@@ -1169,7 +1182,18 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
     }
   else
     {
-      pgbuf_flush (thread_p, addr.pgptr, FREE);
+      /* write the new link, and not an earlier version of the header that a background flush may be writing */
+      error_code = pgbuf_flush_and_wait (thread_p, addr.pgptr);
+      if (error_code != NO_ERROR)
+	{
+	  /* the page buffer returns ER_FAILED for an I/O error; disk_reserve_sectors needs the error that was set */
+	  ASSERT_ERROR_AND_SET (error_code);
+	}
+      pgbuf_unfix (thread_p, addr.pgptr);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
     }
   addr.pgptr = NULL;
 
@@ -2476,6 +2500,11 @@ disk_add_volume (THREAD_ENTRY * thread_p, DBDEF_VOL_EXT_INFO * extinfo, VOLID * 
 	    }
 	}
       goto exit;
+    }
+
+  if (extinfo->voltype == DB_PERMANENT_VOLTYPE)
+    {
+      (void) FI_TEST (thread_p, FI_TEST_DISK_MANAGER_VOLUME_ADD_EXIT_BEFORE_COMMIT, 0);
     }
 
   assert (error_code == NO_ERROR);
@@ -5149,6 +5178,7 @@ error:
       || PGBUF_IS_LATCH_REFUSED_ERROR (error_code)	/* a page fix was refused, or its wait timed out */
       || error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG	/* a new volume name does not fit in a volume header */
       || error_code == ER_IO_MOUNT_FAIL || error_code == ER_IO_FORMAT_OUT_OF_SPACE || error_code == ER_IO_WRITE
+      || error_code == ER_IO_WRITE_OUT_OF_SPACE || error_code == ER_IO_SYNC
       || error_code == ER_BO_CANNOT_CREATE_VOL /* IO errors */ )
     {
       /* this is expected. */

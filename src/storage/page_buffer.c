@@ -4211,6 +4211,53 @@ pgbuf_flush_with_wal (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
 }
 
 /*
+ * pgbuf_flush_and_wait () - Flush a fixed page and wait until its current contents are written
+ *   return: error code
+ *   pgptr(in): Page pointer (fixed by the caller)
+ *
+ * Note: When another thread is flushing the page, pgbuf_flush_with_wal waits for that flush and returns, although the
+ *	 flush may write an earlier version of the page (the page may have been changed after the flush started), and it
+ *	 does not wait for a flush of a page that is not dirty. A caller that synchronizes the volume right after, and
+ *	 relies on that synchronization for the current contents, uses this function instead.
+ */
+int
+pgbuf_flush_and_wait (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
+{
+  PGBUF_BCB *bufptr;
+  int error_code = NO_ERROR;
+
+  CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
+  assert (!VPID_ISNULL (&bufptr->vpid));
+
+  /* the caller holds a latch on the page, so no other thread changes it while we wait */
+  assert (get_latch (&bufptr->atomic_latch) >= PGBUF_LATCH_READ && pgbuf_find_thrd_holder (thread_p, bufptr) != NULL);
+
+  PGBUF_BCB_LOCK (bufptr);
+  while (pgbuf_bcb_is_dirty (bufptr) || pgbuf_bcb_is_flushing (bufptr))
+    {
+      if (pgbuf_bcb_is_dirty (bufptr))
+	{
+	  /* flushes the page if no other thread flushes it, otherwise waits for that flush */
+	  error_code = pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, true);
+	}
+      else
+	{
+	  /* the flush of the current contents is in progress; wait for it to finish */
+	  error_code = pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false);
+	}
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  return error_code;
+	}
+      PGBUF_BCB_LOCK (bufptr);
+    }
+  PGBUF_BCB_UNLOCK (bufptr);
+
+  return NO_ERROR;
+}
+
+/*
  * pgbuf_flush_if_requested () - flush page if needed. this function is used for permanently latched pages. the thread
  *                               holding should periodically check if flush is requested (usually by checkpoint thread).
  *
@@ -16316,8 +16363,8 @@ pgbuf_flush_control_from_dirty_ratio (void)
 }
 
 /*
- * pgbuf_rv_flush_page () - Flush page during recovery. Some changes must be flushed immediately to provide
- *			    consistency, in case server crashes again during recovery.
+ * pgbuf_rv_flush_page () - Flush page during recovery and synchronize its volume. Some changes must be on disk before
+ *			    the next one to provide consistency, in case the system crashes again during recovery.
  *
  * return	 : Error code.
  * thread_p (in) : Thread entry.
@@ -16329,6 +16376,8 @@ pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   PAGE_PTR page_to_flush = NULL;
   VPID vpid_to_flush = VPID_INITIALIZER;
   LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  int vol_fd;
+  int error_code = NO_ERROR;
 
   assert (rcv->pgptr == NULL);
   assert (rcv->length == sizeof (VPID));
@@ -16346,10 +16395,23 @@ pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   /* add a log or else the end of logical system operation will complain */
   log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, &addr);
   pgbuf_set_dirty (thread_p, page_to_flush, DONT_FREE);
-  pgbuf_flush (thread_p, page_to_flush, DONT_FREE);
+  /* write the restored page, and not an earlier version that a background flush may be writing */
+  error_code = pgbuf_flush_and_wait (thread_p, page_to_flush);
   pgbuf_unfix (thread_p, page_to_flush);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
-  return NO_ERROR;
+  /* The rollback of a volume addition restores boot_Db_parm, then the link in the previous volume, and then removes the
+   * file. Each of them must be on disk before the next one (see dwb_synchronize). */
+  vol_fd = fileio_get_volume_descriptor (vpid_to_flush.volid);
+  if (dwb_synchronize (thread_p, vol_fd, fileio_get_volume_label (vpid_to_flush.volid, PEEK)) != vol_fd)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+    }
+
+  return error_code;
 }
 
 /*

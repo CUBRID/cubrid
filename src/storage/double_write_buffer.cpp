@@ -2106,10 +2106,11 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
       dwb_log ("dwb_write_block: written page = (%d,%d) LSA=(%lld,%d)\n",
 	       vpid->volid, vpid->pageid, LSA_AS_ARGS (&p_dwb_ordered_slots[i].io_page->prv.lsa));
 
-#if defined (SERVER_MODE)
+      /* dwb_flush_block () synchronizes a volume only when its num_pages is not 0, in stand-alone mode too. */
       ATOMIC_INC_32 (&current_flush_volume_info->num_pages, 1);
       count_writes++;
 
+#if defined (SERVER_MODE)
       if (file_sync_helper_can_flush && (count_writes >= num_pages_to_sync || can_flush_volume == true)
 	  && dwb_is_file_sync_helper_daemon_available ())
 	{
@@ -2848,6 +2849,14 @@ dwb_add_page (THREAD_ENTRY *thread_p, FILEIO_PAGE *io_page_p, VPID *vpid, bool e
  *
  * NOTE: try to sync the DWB and the volume, but sync only
  *	 the volume if failed to sync the DWB.
+ *
+ *	 Without DWB, only the given volume is synchronized. A caller that depends on the order in which the pages of
+ *	 several volumes reach the disk must call this function for each of them. The volume links and boot_Db_parm
+ *	 depend on it: restart refuses the database when it finds, through the links, fewer permanent volumes than
+ *	 boot_Db_parm counts, or a link to a file that does not exist. Therefore:
+ *	   - to add a volume, synchronize the link to it before boot_Db_parm is written.
+ *	   - to remove a volume, synchronize boot_Db_parm before the link is cut, and the cut link before the file is
+ *	     removed. The rollback of an addition removes a volume, too.
  */
 int dwb_synchronize (THREAD_ENTRY *thread_p, int vol_fd, const char *vlabel)
 {
@@ -3529,6 +3538,10 @@ start:
  * return   : Error code.
  * thread_p (in): The thread entry.
  * all_sync (out): True, if DWB synchronized all permanent volumes.
+ *
+ * NOTE: When all_sync is true, every page that was written through DWB before the call is synchronized in its volume,
+ *	 in SERVER_MODE and in SA_MODE, and the callers do not synchronize any volume again. It is false when DWB is not
+ *	 created: the caller must then synchronize each volume that it needs.
  */
 int
 dwb_flush_force (THREAD_ENTRY *thread_p, bool *all_sync)
