@@ -1399,8 +1399,19 @@ fprint_special_strings (TEXT_OUTPUT * tout, DB_VALUE * value)
       break;
     case DB_TYPE_JSON:
       json_body = db_get_json_raw_body (value);
-      CHECK_PRINT_ERROR (text_print (tout, NULL, 0, "'%s'", json_body));
-      db_private_free (NULL, json_body);
+      if (json_body == NULL)
+	{
+	  /* the allocation has set the error, which exit_on_error picks up */
+	  goto exit_on_error;
+	}
+
+      /* double each single quote in the body, and keep the body on one line */
+      error = print_quoted_str (tout, json_body, (int) strlen (json_body), INT_MAX);
+      db_private_free_and_init (NULL, json_body);
+      if (error != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
       break;
     default:
       /* the others are handled by callers or internal-use only types */
