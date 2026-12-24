@@ -4805,7 +4805,13 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 	  /* a NULL btid: no partition can hold the key */
 	  ret = BTID_IS_NULL (&local_btid) ? BTREE_KEY_NOTFOUND
 	    : xbtree_find_unique_fk_existence (thread_p, &local_btid, key_dbvalue, &part_oid, &unique_oid, true);
-	  if (ret == BTREE_KEY_NOTFOUND)
+	  if (ret == BTREE_KEY_NOTFOUND && LOG_CHECK_LOG_APPLIER (thread_p))
+	    {
+	      /* the master has accepted the row: apply it as it is. Neither an error nor an error code is left, or the
+	       * caller drops the row */
+	      er_log_debug (ARG_FILE_LINE, "applied a row whose foreign key %s has no parent\n", index->fk->fkname);
+	    }
+	  else if (ret == BTREE_KEY_NOTFOUND)
 	    {
 	      char *val_print = NULL;
 	      TP_DOMAIN *key_type = NULL;
@@ -4827,16 +4833,6 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 		  db_private_free (thread_p, val_print);
 		}
 
-	      if (key_dbvalue == &dbvalue)
-		{
-		  pr_clear_value (&dbvalue);
-		}
-
-	      if (LOG_CHECK_LOG_APPLIER (thread_p))
-		{
-		  continue;
-		}
-
 	      goto error;
 	    }
 	  else if (ret == BTREE_ERROR_OCCURRED)
@@ -4844,7 +4840,7 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 	      ASSERT_ERROR_AND_SET (error_code);
 	      goto error;
 	    }
-	  assert (ret == BTREE_KEY_FOUND);
+	  assert (ret == BTREE_KEY_FOUND || LOG_CHECK_LOG_APPLIER (thread_p));
 	}
 
       if (key_dbvalue == &dbvalue)
