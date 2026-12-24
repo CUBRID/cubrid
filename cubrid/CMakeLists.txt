@@ -676,14 +676,6 @@ set_source_files_properties(${PROBES_OBJECT} PROPERTIES EXTERNAL_OBJECT true GEN
 set_source_files_properties(${BISON_loader_grammar_OUTPUTS} PROPERTIES GENERATED true)
 set_source_files_properties(${FLEX_loader_lexer_OUTPUTS} PROPERTIES GENERATED true)
 
-if(UNIX)
-  set_source_files_properties(${BASE_DIR}/json_builder.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json_allocator.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json_path.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json_types_internal.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-endif(UNIX)
-
 SET_SOURCE_FILES_PROPERTIES(
   ${BASE_SOURCES}
   ${COMMUNICATION_SOURCES}
@@ -784,7 +776,9 @@ if(WIN32)
   target_link_libraries(cubrid LINK_PRIVATE ws2_32)
   set_target_properties(cubrid PROPERTIES LINK_FLAGS "/DEF:\"${CMAKE_SOURCE_DIR}/win/libcubrid/libcubrid.def\"" LINK_FLAGS_RELEASE "/NODEFAULTLIB:libcmt.lib" LINK_FLAGS_DEBUG "/NODEFAULTLIB:msvcrt.lib")
 endif(WIN32)
-target_include_directories(cubrid PRIVATE ${JAVA_INC} ${EP_INCLUDES} ${FLEX_INCLUDE_DIRS})
+target_include_directories(cubrid PRIVATE ${JAVA_INC} ${FLEX_INCLUDE_DIRS})
+# Mark 3rdparty headers as SYSTEM so RapidJSON's '#pragma GCC diagnostic' (affected by -DGCC) does not trigger -Wunknown-pragmas.
+target_include_directories(cubrid SYSTEM PRIVATE ${EP_INCLUDES})
 
 if(UNIX)
   target_link_libraries(cubrid LINK_PRIVATE -Wl,-whole-archive ${EP_LIBS} -Wl,-no-whole-archive)

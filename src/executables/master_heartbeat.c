@@ -2469,13 +2469,12 @@ hb_add_node_to_cluster (char *host_name, unsigned short priority)
     {
       if (are_hostnames_equal (host_name, "localhost"))
 	{
-	  strncpy (p->host_name, hb_Cluster->host_name, sizeof (p->host_name) - 1);
+	  strncpy_bufsize (p->host_name, hb_Cluster->host_name);
 	}
       else
 	{
-	  strncpy (p->host_name, host_name, sizeof (p->host_name) - 1);
+	  strncpy_bufsize (p->host_name, host_name);
 	}
-      p->host_name[sizeof (p->host_name) - 1] = '\0';
       p->priority = priority;
       p->state = HB_NSTATE_UNKNOWN;
       p->score = 0;

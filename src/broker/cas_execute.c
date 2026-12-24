@@ -13804,8 +13804,9 @@ ux_stream_read_open (int stream_kind, char *config, int config_len, int first_ma
 int
 ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
-  const char **locators = (const char **) MALLOC (count * sizeof (char *));
-  int *locator_lens = (int *) MALLOC (count * sizeof (int));
+  /* calloc (), because GCC 16 cannot see that count is positive and reports arrays that are not filled */
+  const char **locators = (const char **) calloc (count, sizeof (char *));
+  int *locator_lens = (int *) calloc (count, sizeof (int));
   int *sizes = (int *) MALLOC (count * sizeof (int));
   char *contents = NULL;
   const char *content;

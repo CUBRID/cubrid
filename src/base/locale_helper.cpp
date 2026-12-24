@@ -23,7 +23,6 @@
 #include "locale_helper.hpp"
 
 #include <locale>
-#include <codecvt>
 #include <string>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -211,8 +210,6 @@ namespace cublocale
    */
   bool convert_utf8_to_wstring (std::wstring &out, const std::string &in)
   {
-    bool is_success = false;
-
     if (in.empty ())
       {
 	// don't need to convert for empty string
@@ -220,25 +217,38 @@ namespace cublocale
 	return true;
       }
 
-    try
-      {
+    std::wstring converted;
 #if defined(WINDOWS)
-	std::wstring converted;
-	int nLen = MultiByteToWideChar (CP_UTF8, 0, in.data (), in.size (), NULL, NULL);
-	converted.resize (nLen);
-	MultiByteToWideChar (CP_UTF8, 0, in.data (), in.size (), &converted[0], nLen);
+    int nLen = MultiByteToWideChar (CP_UTF8, 0, in.data (), in.size (), NULL, NULL);
+    converted.resize (nLen);
+    MultiByteToWideChar (CP_UTF8, 0, in.data (), in.size (), &converted[0], nLen);
 #else
-	std::wstring converted = std::wstring_convert<std::codecvt_utf8<wchar_t>, wchar_t> {} .from_bytes (in);
-#endif
-	out.assign (std::move (converted));
-	is_success = true;
-      }
-    catch (const std::range_error &re)
+    const unsigned char *pos = (const unsigned char *) in.data ();
+    const unsigned char *end = pos + in.size ();
+    char *bad_pos = NULL;
+
+    switch (intl_check_utf8 (pos, (int) in.size (), &bad_pos))
       {
-	// do nothing
+      case INTL_UTF8_VALID:
+	break;
+      case INTL_UTF8_TRUNCATED:
+	// leave out a character that is cut at the end of the string
+	end = (const unsigned char *) bad_pos;
+	break;
+      default:
+	return false;
       }
 
-    return is_success;
+    converted.reserve (in.size ());
+    while (pos < end)
+      {
+	unsigned char *next = NULL;
+	converted.push_back ((wchar_t) intl_utf8_to_cp (pos, (int) (end - pos), &next));
+	pos = next;
+      }
+#endif
+    out.assign (std::move (converted));
+    return true;
   }
 
   /*
@@ -255,32 +265,33 @@ namespace cublocale
    */
   bool convert_wstring_to_utf8 (std::string &out, const std::wstring &in)
   {
-    bool is_success = false;
-
+    out.clear ();
     if (in.empty ())
       {
 	// don't need to convert for empty string
-	out.clear ();
 	return true;
       }
 
-    try
-      {
-	out.clear ();
 #if defined(WINDOWS)
-	int nLen = WideCharToMultiByte (CP_UTF8, 0, in.data (), in.size (), NULL, 0, NULL, NULL);
-	out.resize (nLen);
-	WideCharToMultiByte (CP_UTF8, 0, in.data (), in.size (), &out[0], nLen, NULL, NULL);
+    int nLen = WideCharToMultiByte (CP_UTF8, 0, in.data (), in.size (), NULL, 0, NULL, NULL);
+    out.resize (nLen);
+    WideCharToMultiByte (CP_UTF8, 0, in.data (), in.size (), &out[0], nLen, NULL, NULL);
 #else
-	out = std::wstring_convert<std::codecvt_utf8<wchar_t>, wchar_t> {} .to_bytes (in);
-#endif
-	is_success = true;
-      }
-    catch (const std::range_error &re)
+    std::string converted;
+    converted.reserve (in.size ());
+    for (const wchar_t wc : in)
       {
-	// do nothing
-      }
+	unsigned char utf8_char[INTL_UTF8_MAX_CHAR_SIZE];
 
-    return is_success;
+	if ((unsigned int) wc > 0x10ffff)
+	  {
+	    // not a Unicode code point
+	    return false;
+	  }
+	converted.append ((const char *) utf8_char, intl_cp_to_utf8 ((unsigned int) wc, utf8_char));
+      }
+    out.assign (std::move (converted));
+#endif
+    return true;
   }
 }
