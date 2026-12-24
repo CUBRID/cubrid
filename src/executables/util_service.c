@@ -3537,7 +3537,7 @@ us_hb_start_local (dynamic_array *processes, const char *args[], bool *exec_fail
     {
       perror (process.exec_failed ? "execv" : "HA utility background start");
       /* No child/channel ownership was transferred on a failed start. */
-      --processes->max;
+      (void) da_pop (processes);
       /* Legacy utility/replication commands returned success when producer exec
        * failed. Preserve that public result in the parent, never by returning
        * the failed child into the launcher. Setup failures remain checked. */

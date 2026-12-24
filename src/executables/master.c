@@ -2006,6 +2006,9 @@ css_launch_daemon (int argc, char **argv, int port_id)
   /* Preserve the daemon parent's successful-launch code even when subsequent
    * initialization fails. Observe that failure to collect its original output.
    * This is the existing connection probe, not a new readiness condition. */
+  const long long daemon_wait_timeout_ms = 180 * 1000;
+  struct timespec wait_start, wait_now;
+  clock_gettime (CLOCK_MONOTONIC, &wait_start);
   while (!__gv_cvar.css_does_master_exist (port_id))
     {
       int status;
@@ -2014,7 +2017,15 @@ css_launch_daemon (int argc, char **argv, int port_id)
         {
           break;
         }
-      background_process_wait (process, 100);
+      clock_gettime (CLOCK_MONOTONIC, &wait_now);
+      long long elapsed_ms = (wait_now.tv_sec - wait_start.tv_sec) * 1000LL
+                             + (wait_now.tv_nsec - wait_start.tv_nsec) / 1000000LL;
+      if (elapsed_ms >= daemon_wait_timeout_ms)
+        {
+          break;
+        }
+      long long remaining_ms = daemon_wait_timeout_ms - elapsed_ms;
+      background_process_wait (process, remaining_ms < 100 ? (int) remaining_ms : 100);
     }
   if (background_process_finish_start (process) != 0)
     {
