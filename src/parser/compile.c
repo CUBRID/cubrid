@@ -2061,6 +2061,7 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
   DB_VALUE **src;
   int unhide1, unhide2;
   int server_info_bits;
+  const int auto_param_count_before = parser->auto_param_count;
 
   assert (parser != NULL && trigger_stmt != NULL && trigger_stmt->node_type == PT_SCOPE);
 
@@ -2210,6 +2211,8 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
     }
 
   parser_free_tree (parser, tmp_trigger);
+  /* the parser of a cached trigger lives on: do not keep what this firing made for the copy */
+  db_drop_auto_params (parser, auto_param_count_before);
 
   return error;
 }
