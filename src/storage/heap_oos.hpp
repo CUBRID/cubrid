@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -40,7 +39,7 @@ extern int heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destinat
 extern int heap_oos_validate_disk_record (THREAD_ENTRY *thread_p, const OID *class_oid, const RECDES *record);
 /* Keep received inline bytes when the current representation and size rule out OOS demotion. */
 extern int heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *record,
-    bool *needs_preparation);
+    bool *needs_preparation, HEAP_SCANCACHE *scan_cache = nullptr);
 extern int heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES *source,
 				    heap_pending_record *pending);
 
@@ -92,15 +91,23 @@ extern int heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_
  * (CBRD-26950). */
 extern int heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,
 				      DB_BIGINT *oos_len);
+/* The same parse for a stub of kind expect_kind (or OR_OOS_KIND_ANY), returning the kind and its length:
+ * bytes for OOS and CLOB, BITS for BLOB. */
+extern int heap_oos_parse_inline_stub (const RECDES *recdes, int location, int expect_kind, oos_chain_ref *oos_ref,
+				       int *kind, DB_BIGINT *length);
+/* heap_oos_parse_inline_ref without the error: ER_FAILED, no error set, for a caller that reports a corrupted stub
+ * itself (checkdb). */
+extern int heap_oos_decode_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,
+				       DB_BIGINT *oos_len);
 
 /* Prefetch requested OOS-marked attributes of an OOS-bearing record through a single oos_read_many()
  * when grouped Resolve applies. The caller filters non-OOS records before entering this helper.
- * oos_payloads[i].data then holds attribute i's raw OOS bytes (NULL when attr i is not OOS);
- * The caller owns the payload buffers and must release them with heap_oos_free_grouped_payloads(). */
+ * Each resolved attribute's raw OOS bytes are written into attr_info->values[i].oos_buf and its
+ * byte length is stored in oos_lengths[i] (0 when attr i is not OOS). Buffers are owned by
+ * attr_info->values[i] and reused across rows until heap_attrinfo_end(). */
 extern int heap_oos_read_grouped_payloads (THREAD_ENTRY *thread_p, RECDES *recdes,
-    HEAP_CACHE_ATTRINFO *attr_info, std::vector<RECDES> &oos_payloads, bool *grouped_applied,
-    const heap_pending_record *pending = nullptr);
-extern void heap_oos_free_grouped_payloads (std::vector<RECDES> &oos_payloads);
+    HEAP_CACHE_ATTRINFO *attr_info, const HEAP_REC_LAYOUT *layout, cubbase::span<int> oos_lengths,
+    bool *grouped_applied, const heap_pending_record *pending = nullptr);
 
 /* Begin one logical heap-record OOS insert preparation by clearing its OID/LSA publication state.
  * Resolves the current LOG_TDES before clearing either side, so failure leaves both containers untouched. */

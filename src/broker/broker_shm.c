@@ -562,6 +562,7 @@ broker_shm_initialize_shm_as (T_BROKER_INFO * br_info_p, T_SHM_PROXY * shm_proxy
   shm_as_p->max_num_delayed_hosts_lookup = br_info_p->max_num_delayed_hosts_lookup;
 
   shm_as_p->trigger_action_flag = br_info_p->trigger_action_flag;
+  shm_as_p->multi_stmt_unexecuted = br_info_p->multi_stmt_unexecuted;
 
   shm_as_p->cas_rctime = br_info_p->cas_rctime;
 

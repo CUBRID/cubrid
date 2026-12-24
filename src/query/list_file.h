@@ -81,6 +81,15 @@ struct qfile_page_header
 
 /* query result(list file) cache entry type definition */
 typedef struct qfile_list_cache_entry QFILE_LIST_CACHE_ENTRY;
+
+/* a list cache entry whose use a lookup started for a statement, ended when the statement's execution ends
+ * (qfile_end_use_of_list_cache_holders ()) */
+typedef struct qfile_list_cache_holder QFILE_LIST_CACHE_HOLDER;
+struct qfile_list_cache_holder
+{
+  QFILE_LIST_CACHE_ENTRY *lent;
+  QFILE_LIST_CACHE_HOLDER *next;
+};
 struct qfile_list_cache_entry
 {
   int list_ht_no;		/* list_ht no to which this entry belongs */
@@ -211,7 +220,7 @@ extern QFILE_LIST_ID *qfile_sort_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * 
 extern int qfile_initialize_list_cache (THREAD_ENTRY * thread_p);
 extern int qfile_finalize_list_cache (THREAD_ENTRY * thread_p);
 extern int qfile_clear_list_cache (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, bool invalidate);
-extern int qfile_reassign_list_cache_owner (THREAD_ENTRY * thread_p, int list_ht_no, XASL_CACHE_ENTRY * new_owner);
+extern void qfile_move_list_cache (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * from, XASL_CACHE_ENTRY * to);
 extern int qfile_dump_list_cache_internal (THREAD_ENTRY * thread_p, FILE * fp);
 #if defined (CUBRID_DEBUG)
 extern int qfile_dump_list_cache (THREAD_ENTRY * thread_p, const char *fname);
@@ -219,10 +228,14 @@ extern int qfile_dump_list_cache (THREAD_ENTRY * thread_p, const char *fname);
 /* query result(list file) cache entry manipulation functions */
 void qfile_clear_uncommited_list_cache_entry (THREAD_ENTRY * thread_p, int tran_index);
 QFILE_LIST_CACHE_ENTRY *qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
-						       const DB_VALUE_ARRAY * params, bool * result_cached);
-QFILE_LIST_CACHE_ENTRY *qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no,
-						       const DB_VALUE_ARRAY * params, const QFILE_LIST_ID * list_id,
-						       XASL_CACHE_ENTRY * xasl);
+						       const DB_VALUE_ARRAY * params, bool * result_cached,
+						       QFILE_LIST_CACHE_HOLDER ** holders);
+void qfile_end_use_of_list_cache_holders (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_HOLDER ** holders);
+QFILE_LIST_CACHE_ENTRY *qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * params,
+						       const QFILE_LIST_ID * list_id, XASL_CACHE_ENTRY * xasl);
+bool qfile_record_list_cache_changes (THREAD_ENTRY * thread_p, MVCCID mvccid, const OID * class_oids, int n_class_oids);
+bool qfile_is_list_cache_store_refused (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
+					const DB_VALUE_ARRAY * params);
 int qcache_get_new_ht_no (THREAD_ENTRY * thread_p);
 void qcache_free_ht_no (THREAD_ENTRY * thread_p, int ht_no);
 

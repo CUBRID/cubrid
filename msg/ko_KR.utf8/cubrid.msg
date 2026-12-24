@@ -1543,9 +1543,9 @@ $ LOADDB
 1414 "%2$s"의 컬럼 "%1$s"에 이미 sensitivity label이 있습니다.
 1415 "%2$s"의 컬럼 "%1$s"에 sensitivity label이 없습니다.
 1416 "%1$s"은(는) 시스템 클래스, 뷰 또는 파티션이므로 sensitivity label을 가질 수 없습니다.
-1417 사용하지 않는 에러코드입니다.
+1417 Unix 도메인 소켓 경로 "%1$s"이(가) 너무 깁니다. 길이가 %2$d바이트인데, 최대 %3$d바이트까지 쓸 수 있습니다. 더 짧은 디렉터리 경로를 사용하십시오.
 1418 트랜잭션의 한 문장이 변경을 마친 뒤 오류 %1$d(으)로 실패했고 그 변경을 되돌릴 수 없어서, 트랜잭션을 커밋하지 않고 롤백했습니다.
-1419 사용하지 않는 에러코드입니다.
+1419 %1$s
 
 1420 브로커를 통해서는 login 메서드를 호출할 수 없습니다.
 
@@ -1558,7 +1558,6 @@ $ LOADDB
 
 1425 Vacuum 이 heap 파일 %1$d|%2$d 의 UPDATE 가 버린 OOS chain 을 끝까지 회수하지 못했습니다(OOS 파일 %3$d|%4$d, 오류 %5$d). 남은 부분은 현재 로그 블록을 다시 실행할 때 회수합니다.
 
-$ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십시오.
 1426 이 백업과 로그 체인은 loaddb의 no-logging 인덱스 빌드 구간을 포함하여 그 지점을 넘어 재생할 수 없습니다. loaddb 이후에 받은 백업으로 복구하거나, 그 이전 시점까지만(-d) 복구하십시오. 데이터베이스 %1$s의 복구는 데이터베이스를 바꾸기 전에 멈췄습니다(barrier 레코드 LSA = %2$s).
 
 1427 힙 파일 %1$d|%2$d(헤더 페이지 %3$d)의 bestspace 맵: 페이지 %5$d장 중 %4$d장 낮게 기록, %6$d장 누락, %7$d장 미검증%8$s.
@@ -1574,12 +1573,45 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 1432 HA 복제 제약 위반: 상위 클래스 '%1$s'의 스키마 변경(삭제 포함)으로 복제 대상 하위 클래스 '%2$s'에 유효한 복제 제약조건이 남지 않습니다.
 
 1433 트랜잭션을 prepare 할 수 없습니다. 이미 %1$d개의 트랜잭션이 prepare 되어 결정을 기다리고 있습니다. max_prepared_transactions 파라미터 값을 늘리십시오.
-
 1434 CDC 또는 flashback 이 %4$lld|%5$d 에 기록된 변경의 out-of-row 값(head OOS OID %1$d|%2$d|%3$d)을 로그에서도 OOS 파일에서도 읽을 수 없습니다.
-
 1435 데이터베이스 %1$s를 복사하지 않았습니다. stand-alone vacuum이 로그 전체를 처리하기 전에 멈췄고, 새 로그로 시작하는 복사본은 남은 작업을 잃게 됩니다. 에러 로그에서 vacuum 에러를 확인한 뒤 copydb를 다시 실행하십시오.
+1436 클래스 %4$s 의 오브젝트 %1$d|%2$d|%3$d 가 손상된 out-of-row storage(OOS) 값을 참조합니다: %5$s.
 
-1436 마지막 에러
+1437 클래스 %7$s 의 OOS 파일 %5$d|%6$d 에 있는 head OOS OID %1$d|%2$d|%3$d 의 out-of-row storage(OOS) value chain(값 길이 %4$d)을 참조하는 레코드가 없습니다.
+
+1438 어떤 레코드도 참조하지 않는 out-of-row storage(OOS) value chain 의 검사를 건너뛰었습니다: %1$s.
+1439 언로드 파일의 LOB charset(%1$s) 이 이 데이터베이스(%2$s) 와 다릅니다; 적재를 중단합니다.
+1440 LOB 로케이터에 대한 현재 사용자 또는 세션의 접근 권한이 없습니다.
+1441 LOB 사이드카 파일이 없거나, 적재 파일의 참조가 사이드카에 없습니다.
+1442 이 로케이터가 가리키는 LOB 값이 더 이상 없습니다. 행을 다시 조회하십시오.
+
+1443 커밋 준비(prepare)된 트랜잭션은 결정을 기다리는 중이므로 COMMIT 또는 ROLLBACK 만 받습니다.
+
+1444 Writeset 키 생성에 실패했습니다: %1$s.
+
+1445 %1$s에 해당하는 prepared 트랜잭션 브랜치가 없습니다.
+
+1446 XID %2$s에 해당하는 prepared 트랜잭션 브랜치가 %1$d개입니다. 트랜잭션 인덱스(-i)로 브랜치를 지정하십시오.
+
+1447 DBA가 prepared 트랜잭션 브랜치 XID %2$s(트랜잭션 인덱스 %3$d)를 heuristic %1$s 하였습니다.
+
+1448 트랜잭션 브랜치 XID %2$s에 대한 %1$s 결정이 이 데이터베이스에서 내린 heuristic %3$s와 충돌합니다. 전역 트랜잭션의 데이터를 확인한 후 cubrid killtran --forget으로 heuristic 기록을 삭제하십시오.
+
+1449 %1$s에 해당하는 forget 대상이 없습니다.
+
+1450 GTRID %2$d, BQUAL %3$d에 대한 %1$s 결정을 지금 전달하고 있습니다. 다시 시도하십시오.
+
+1451 DBA의 요청으로 %1$s를 삭제하였습니다.
+
+1452 prepared 트랜잭션 브랜치 %1$s(트랜잭션 인덱스 %2$d)를 클라이언트가 사용하고 있습니다. 클라이언트의 연결이 끊어진 후 다시 시도하거나, cubrid killtran -i와 그 트랜잭션 인덱스로 연결을 끊으십시오.
+
+1453 전달되지 않은 결정 %1$d개가 %2$s와 일치하며, 그 가운데 큐에 있는 결정이 없습니다. 서버를 다시 시작해 recovery가 큐에 넣게 한 뒤 다시 forget하십시오.
+
+1454 고정 길이 컬럼만으로 모든 레코드가 최소 %2$d 바이트가 되어 최대 레코드 크기(%3$d 바이트)를 넘으므로 클래스 %1$s 를 정의할 수 없습니다. 레코드는 한 페이지에 들어가야 하며, 고정 길이 컬럼은 NULL이어도 전체 크기를 차지하고 out-of-row 저장소(OOS)로 옮길 수 없습니다. 고정 길이 컬럼의 크기나 개수를 줄이십시오.
+
+1455 "%1$s"의 저장된 DEFAULT 식을 복원할 수 없습니다.
+
+1456 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -1726,7 +1758,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 116 잘못된 형식의 chr 함수입니다.\n  CHR ( number [using charset] )\n
 117 잘못된 형식의 charset 함수입니다.\n  CHARSET ( expression )\n
 118 잘못된 형식의 collation 함수입니다.\n  COLLATION ( expression )\n
-119 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
+119 잘못된 형식의 cfile_to_char 함수입니다.\n  CFILE_TO_CHAR ( expression [using charset] )\n
 120 잘못된 형식의 index_prefix 함수입니다.\n  INDEX_PREFIX ( expression, expression, expression )\n
 121 잘못 사용된 UNION과 ORDER BY 형식입니다.
 122 ON 절이 요구됩니다. 외부 조인은 조인 조건식을 필요로 합니다.
@@ -1748,6 +1780,8 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 139 저장 프로시저/함수의 인수 타입과 결과 타입에는 정밀도를 지정할 수 없습니다.
 140 FILL_FACTOR 인자 값은 %1$d에서 %2$d까지 허용됩니다.
 141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
+142 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
+143 PARALLEL n은 오프라인 인덱스 빌드에만 쓸 수 있습니다. 온라인 인덱스에는 WITH ONLINE PARALLEL n을 사용하십시오.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다
@@ -1976,7 +2010,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 224 INDEX NONE 절에서는 KEYLIMIT을 사용할 수 없습니다.
 225 이 구문에서는 세션 변수를 사용할 수 없습니다.
 226 '%1$s'와 '%2$s'의 인덱스 힌트가 충돌합니다.
-227 DEFAULT 절에 '%1$s' 함수를 사용할 수 없습니다.
+227 DEFAULT 절에 '%1$s'을(를) 사용할 수 없습니다.
 228 derived table을 업데이트할 수 없습니다.
 229 같은 문장에서 클래스 애트리뷰트와 인스턴스 애트리뷰트를 함께 업데이트할 수 없습니다.
 230 가상 클래스 계층을 업데이트할 수 없습니다.
@@ -2082,7 +2116,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 328 오직 후행 기본 인수만 허용합니다: '%1$s' 에서 유효하지 않음.
 329 %1$s에 대해 GRANT 옵션을 부여할 수 없습니다.
 
-330 저장 프로시저/함수 인자 디폴트 값의 문자열 표현은 %1$d자를 넘을 수 없습니다.
+330 디폴트 값의 문자열 표현은 %1$d자를 넘을 수 없습니다.
 331 Static SQL에 사용된 호스트 표현식은 변수나 레코드 필드이어야 합니다: '%1$s'.
 332 Stored Procedure는 CALL 문에서만 호출할 수 있습니다.
 333 Stored Procedure를 호출하는 CALL 문은 INTO 절을 가질 수 없습니다.
@@ -2106,6 +2140,9 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 350 sensitivity label에 %1$s이(가) 두 번 이상 지정되었습니다.
 351 sensitivity label에는 GRADE를 지정해야 합니다.
 352 sensitivity label에 "%2$s"의 컬럼 "%1$s"이(가) 두 번 이상 지정되었습니다.
+353 CLOB 리터럴은 1GiB를 넘을 수 없습니다. 1GiB를 넘는 값은 CLOB_FROM_FILE 또는 CFILE_TO_CLOB으로 넣을 수 있습니다(최대 4GiB).
+354 BLOB 리터럴은 128MiB를 넘을 수 없습니다. 128MiB를 넘는 값은 BLOB_FROM_FILE 또는 BFILE_TO_BLOB으로 넣을 수 있습니다(최대 4GiB).
+355 유효하지 않은 DEFAULT 절: 괄호 없는 식은 DDL 시점의 값으로 저장되므로 '%1$s'을(를) 쓸 수 없습니다. 매번 평가하려면 식을 괄호로 감싸십시오. 예: DEFAULT (...).
 
 
 
@@ -2400,8 +2437,6 @@ $set 16 MSGCAT_SET_LOG
 29 COMMENT: 보관 로그 %1$s는 로그 페이지 %2$lld 이전까지만 포함되어 HA 유틸리티에서 더 이상 사용되지 않습니다.
 30 보관 로그의 개수가 허용 최대치를 초과했습니다.
 
-$ 31은 MSGCAT_SET_ERROR 1426의 앞 두 문장과 같습니다. 함께 바꾸십시오.
-31 이 백업과 로그 체인은 loaddb의 no-logging 인덱스 빌드 구간을 포함하여 그 지점을 넘어 재생할 수 없습니다. loaddb 이후에 받은 백업으로 복구하거나, 그 이전 시점까지만(-d) 복구하십시오.
 32 데이터베이스를 복구하는 도중, 어느 백업 레벨에도 없는 페이지를 포맷하다가 에러가 발생하였습니다\n\
    Database Volume: %1$s\n\
     Database Volid: %2$d\n\

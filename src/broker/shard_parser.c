@@ -64,8 +64,8 @@ sp_create_parser (const char *sql_stmt)
   SP_PARSER_CTX *parser_p = (SP_PARSER_CTX *) malloc (sizeof (SP_PARSER_CTX));
   if (parser_p == NULL)
     {
-      PROXY_LOG (PROXY_LOG_MODE_ERROR, "Not enough virtual memory. failed to malloc parser context. " "(size:%d). \n",
-		 sizeof (SP_PARSER_CTX));
+      PROXY_LOG (PROXY_LOG_MODE_ERROR, "Not enough virtual memory. failed to malloc parser context. " "(size:%llu). \n",
+		 (unsigned long long) sizeof (SP_PARSER_CTX));
       return NULL;
     }
 
@@ -347,8 +347,8 @@ sp_create_parser_hint (void)
   hint_p = (SP_PARSER_HINT *) malloc (sizeof (SP_PARSER_HINT));
   if (hint_p == NULL)
     {
-      PROXY_LOG (PROXY_LOG_MODE_ERROR, "Not enough virtual memory. failed to malloc parser hint. " "(size:%d).",
-		 sizeof (SP_PARSER_HINT));
+      PROXY_LOG (PROXY_LOG_MODE_ERROR, "Not enough virtual memory. failed to malloc parser hint. " "(size:%llu).",
+		 (unsigned long long) sizeof (SP_PARSER_HINT));
 
       return NULL;
     }

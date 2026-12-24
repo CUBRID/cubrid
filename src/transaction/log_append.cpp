@@ -362,6 +362,7 @@ prior_lsa_alloc_and_copy_data (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, LOG
 
     case LOG_DUMMY_CRASH_RECOVERY:
     case LOG_DUMMY_HA_SERVER_STATE:
+    case LOG_DUMMY_WSET_LABEL:
     case LOG_DUMMY_OVF_RECORD:
     case LOG_DUMMY_OOS_RECORD:
     case LOG_DUMMY_GENERIC:
@@ -802,12 +803,12 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 
 	  if (ulength >= log_Zip_min_size_to_compress && rlength >= log_Zip_min_size_to_compress)
 	    {
-	      (void) log_diff (ulength, undo_data, rlength, redo_data);
+	      const bool is_diffed = log_diff (rcvindex, ulength, undo_data, rlength, redo_data);
 
 	      is_undo_zip = log_zip (zip_undo, ulength, undo_data);
 	      is_redo_zip = log_zip (zip_redo, rlength, redo_data);
 
-	      if (is_redo_zip)
+	      if (is_redo_zip && is_diffed)
 		{
 		  is_diff = true;
 		}
@@ -1281,6 +1282,11 @@ prior_lsa_gen_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LOG_RECTYPE 
     case LOG_DUMMY_HA_SERVER_STATE:
       assert (length == 0 && data == NULL);
       node->data_header_length = sizeof (LOG_REC_HA_SERVER_STATE);
+      break;
+
+    case LOG_DUMMY_WSET_LABEL:
+      assert (length == 0 && data == NULL);
+      node->data_header_length = sizeof (LOG_REC_WSET_LABEL);
       break;
 
     case LOG_SAVEPOINT:
