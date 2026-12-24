@@ -41,65 +41,13 @@
 
 #include "test_oos_server_common.hpp"
 
-#include <functional>
-#include <future>
 #include <vector>
 
 #include "scope_exit.hpp"
-#include "thread_entry_task.hpp"
-#include "thread_manager.hpp"
+#include "test_other_thread.hpp"
 
 namespace
 {
-  /* Runs functions on the thread entry of a dedicated one-worker pool, one at a time, and waits for each. */
-  class other_thread
-  {
-    public:
-      explicit other_thread (const char *name)
-      {
-	m_pool = thread_create_worker_pool (1, 1, name, thread_get_entry_manager ());
-      }
-
-      ~other_thread ()
-      {
-	thread_get_manager ()->destroy_worker_pool (m_pool);
-      }
-
-      other_thread (const other_thread &) = delete;
-      other_thread &operator= (const other_thread &) = delete;
-
-      bool is_ready () const
-      {
-	return m_pool != NULL;
-      }
-
-      void run (const std::function<void (THREAD_ENTRY &)> &func)
-      {
-	std::promise<void> done;
-	std::future<void> done_future = done.get_future ();
-
-	auto exec = [&func, &done] (cubthread::entry &context)
-	{
-	  /* a pool worker has no transaction of its own; act in the system transaction */
-	  const int save_tran_index = context.tran_index;
-	  context.tran_index = LOG_SYSTEM_TRAN_INDEX;
-	  /* restore the worker and release the caller on any exit from func */
-	  scope_exit finish ([&context, &done, save_tran_index] ()
-	  {
-	    er_clear ();
-	    context.tran_index = save_tran_index;
-	    done.set_value ();
-	  });
-	  func (context);
-	};
-	thread_get_manager ()->push_task (m_pool, new cubthread::entry_callable_task (std::move (exec)));
-	done_future.wait ();
-      }
-
-    private:
-      worker_pool_type<> *m_pool = NULL;
-  };
-
   /* number of BCBs in any LRU zone of any LRU list */
   UINT64
   count_lru_bcbs ()
