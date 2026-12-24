@@ -4216,6 +4216,8 @@ PAGE_PTR
 pgbuf_flush_with_wal (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
 {
   PGBUF_BCB *bufptr;
+  int error_code = NO_ERROR;
+  bool retried = false;
 
   if (pgbuf_get_check_page_validation_level (PGBUF_DEBUG_PAGE_VALIDATION_ALL))
     {
@@ -4232,29 +4234,46 @@ pgbuf_flush_with_wal (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
 
   /* In CUBRID, the caller is holding WRITE page latch */
   assert (get_latch (&bufptr->atomic_latch) >= PGBUF_LATCH_READ && pgbuf_find_thrd_holder (thread_p, bufptr) != NULL);
-  PGBUF_BCB_LOCK (bufptr);
-
-  /* Flush the page only when it is dirty */
-  if (pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, true) != NO_ERROR)
+  /* the page is written when it is neither dirty nor being written. each round writes the page or waits for a write in
+   * progress; a change needs the write latch, so after a write of our content the page stays clean and the loop
+   * ends. */
+  while (true)
     {
-      ASSERT_ERROR ();
-      if (er_errid () != ER_IO_WRITE)
-	{
-	  return NULL;
-	}
-
-      /* the write did not reach the disk: the one of another thread we waited for, or ours. the page is dirty again
-       * (and still fixed by us); write it once more before reporting the failure. */
-      er_clear ();
       PGBUF_BCB_LOCK (bufptr);
-      if (pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, true) != NO_ERROR)
+      if (pgbuf_bcb_is_dirty (bufptr))
 	{
-	  ASSERT_ERROR ();
+	  /* releases the mutex */
+	  error_code = pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, true);
+	}
+      else if (pgbuf_bcb_is_flushing (bufptr))
+	{
+	  /* another thread cleared the dirty flag and is writing the page: wait for the result of that write.
+	   * pgbuf_block_bcb () releases the mutex. */
+	  error_code = pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false);
+	}
+      else
+	{
+	  PGBUF_BCB_UNLOCK (bufptr);
+	  return pgptr;
+	}
+
+      if (error_code == NO_ERROR)
+	{
+	  /* the write we waited for may have copied the page before our change: check the page again */
+	  continue;
+	}
+
+      ASSERT_ERROR ();
+      if (retried || er_errid () != ER_IO_WRITE)
+	{
 	  return NULL;
 	}
-    }
 
-  return pgptr;
+      /* the write did not reach the disk: the one of another thread we waited for, or ours. the page is dirty again;
+       * write it once more before reporting the failure. */
+      er_clear ();
+      retried = true;
+    }
 }
 
 /*
@@ -4292,7 +4311,10 @@ pgbuf_flush_if_requested (THREAD_ENTRY * thread_p, PAGE_PTR page)
       PGBUF_BCB_LOCK (bcb);
       if (pgbuf_bcb_safe_flush_force_unlock (thread_p, bcb, false) != NO_ERROR)
 	{
-	  assert (false);
+	  /* the write failed: the page stays dirty, and the threads that waited for the flush got the error. the failure
+	   * is in the error log, and the caller has no use for it: do not leave it set. */
+	  ASSERT_ERROR ();
+	  er_clear ();
 	}
     }
 
@@ -5314,6 +5336,9 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
 	    {
 	      LSA_COPY (chkpt_smallest_lsa, &bufptr->oldest_unflush_lsa);
 	    }
+
+	  /* the failure is in the error log, and this checkpoint does not fail for it: do not leave it set */
+	  er_clear ();
 	}
 
       if (locked_bcb)
@@ -5330,6 +5355,9 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
 	      || (cur_time.tv_sec == limit_time->tv_sec && cur_time.tv_usec >= limit_time->tv_usec))
 	    {
 	      *time_rem = -1;
+	      /* this page is done: written, or its oldest change is folded into chkpt_smallest_lsa. a page that failed to be
+	       * written is still dirty; starting the next call on it would write it again and again. */
+	      seq_flusher->flush_idx++;
 	      break;
 	    }
 	}
