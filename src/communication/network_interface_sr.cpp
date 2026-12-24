@@ -13774,7 +13774,6 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   SOCKET prev_fd = INVALID_SOCKET;
   int prev_client_id = -1;
-  bool session_claimed = false;
 
   if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) == 0)
     {
@@ -13922,17 +13921,12 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
    * check still kill a running consumer for nothing. CDC takes a session over
    * even from a live owner: a restarted client must be able to reconnect.
    *
-   * The producer has to be paused before cdc_set_configuration() below, which
-   * frees the extraction filter the producer reads in cdc_is_filtered_user()
-   * and cdc_is_filtered_class().
-   *
    * scdc_start_session may be called again without a preceding scdc_end_session when the previous CDC client
    * terminated abnormally (e.g. killed with Ctrl+C) and therefore could not request NET_SERVER_CDC_END_SESSION.
    * In that case always accept the new connection and forcibly shut down the previous connection (its socket)
    * so that a restarted client can reconnect. */
   cdc_session_lock ();
   (void) log_extract_owner_claim (&cdc_Session_owner, thread_p, true, &prev_fd, &prev_client_id);
-  session_claimed = true;
 
   if (prev_fd != INVALID_SOCKET)
     {
@@ -13960,28 +13954,16 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	      assert (r == NO_ERROR);
 	    }
 	}
-
-      /* the previous session is being replaced; pause loginfo producer thread (cdc). */
-      if (cdc_Gl.producer.state != CDC_PRODUCER_STATE_WAIT)
-	{
-	  cdc_pause_producer ();
-	}
-
-      LSA_SET_NULL (&cdc_Gl.consumer.next_lsa);
     }
 
-  error_code =
-	  cdc_set_configuration (max_log_item, extraction_timeout, all_in_cond, extraction_user, num_extraction_user,
-				 extraction_classoids, num_extraction_class,
-				 (client_capabilities & CDC_CLIENT_LOB_IN_PIECES) != 0);
-  if (error_code != NO_ERROR)
-    {
-      goto error;
-    }
+  /* does not wait for the producer, which takes the new filter before it produces anything for this session */
+  cdc_begin_session (max_log_item, extraction_timeout, all_in_cond, extraction_user, num_extraction_user,
+		     extraction_classoids, num_extraction_class, (client_capabilities & CDC_CLIENT_LOB_IN_PIECES) != 0);
 
   log_extract_owner_end_request (&cdc_Session_owner, thread_p);
   cdc_session_unlock ();
 
+  error_code = NO_ERROR;
   or_pack_int (reply, error_code);
 
   (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
@@ -13989,14 +13971,6 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   return;
 
 error:
-
-  if (session_claimed)
-    {
-      /* The session was taken but could not be set up; leave it ownerless rather
-       * than owned by a connection the client was just told failed. */
-      (void) log_extract_owner_release (&cdc_Session_owner, thread_p);
-      cdc_session_unlock ();
-    }
 
   if (extraction_user != NULL)
     {
@@ -14031,7 +14005,10 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
   char *ptr;
   LOG_LSA start_lsa;
   time_t input_time;
+  struct timespec request_time;
   int error_code;
+
+  clock_gettime (CLOCK_REALTIME, &request_time);
 
   /* CBRD-27436: unlike scdc_start_session(), this request had no identity
    * check at all -- a client could skip START_SESSION and reach it directly. */
@@ -14052,42 +14029,20 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
     }
 
   ptr = or_unpack_int64 (request, &input_time);
-  //if scdc_find_lsa() is called more than once, it should pause running cdc_loginfo_producer_execute() thread
 
   cdc_log ("%s : input time (%lld)", __func__, (long long) input_time);
 
-  error_code = cdc_find_lsa (thread_p, &input_time, &start_lsa);
+  if (!cdc_session_lock_as_owner (thread_p))
+    {
+      error_code = ER_AU_DBA_ONLY;
+      goto error;
+    }
+  LSA_SET_NULL (&start_lsa);
+  error_code = cdc_wait_job (thread_p, CDC_JOB_FIND, &start_lsa, &input_time, &request_time);
+  cdc_session_unlock ();
+
   if (error_code == NO_ERROR || error_code == ER_CDC_ADJUSTED_LSA)
     {
-      /* the search may take long: the session may have gone to another client meanwhile */
-      if (!cdc_session_lock_as_owner (thread_p))
-	{
-	  error_code = ER_AU_DBA_ONLY;
-	  goto error;
-	}
-
-      // check producer is sleep, and if not
-      // make producer sleep, and producer request consumer to be sleep
-      // if request is set to consumer to be sleep, go into spinlock
-      // checks request is set to none, then if it is none,
-      if (cdc_Gl.producer.state != CDC_PRODUCER_STATE_WAIT)
-	{
-	  cdc_pause_producer ();
-	}
-
-      cdc_set_extraction_lsa (&start_lsa, false);
-
-      /* The client is about to be told to resume from here, so the volume holding that position has to be
-       * kept from now on. Waiting for the first bundle leaves a window: extraction can come back as
-       * ER_CDC_EXTRACTION_TIMEOUT before the volume is ever recorded, and archive removal is free to run
-       * in between. */
-      cdc_update_arv_num_to_keep (thread_p, &start_lsa);
-
-      cdc_reinitialize_queue (&start_lsa);
-
-      cdc_wakeup_producer ();
-      cdc_session_unlock ();
-
       ptr = or_pack_int (reply, error_code);
       ptr = or_pack_log_lsa (ptr, &start_lsa);
       or_pack_int64 (ptr, input_time);
@@ -14126,8 +14081,11 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   int num_log_info;
   LOG_EXTRACT_LSA_MATCH lsa_match;
   bool session_locked = false;
+  struct timespec request_time;
 
   int rc;
+
+  clock_gettime (CLOCK_REALTIME, &request_time);
 
   /* CBRD-27436: unguarded -- a client could skip CDC_START_SESSION entirely
    * and reach it directly (see scdc_find_lsa()). */
@@ -14164,32 +14122,18 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
     {
       /* if server is restarted while cdc is running, and client immediately calls extraction without scdc_find_lsa() */
 
-      error_code = cdc_validate_lsa (thread_p, &start_lsa);
+      error_code = cdc_wait_job (thread_p, CDC_JOB_START, &start_lsa, NULL, &request_time);
       if (error_code != NO_ERROR)
 	{
 	  goto error;
 	}
-
-      if (cdc_Gl.producer.state != CDC_PRODUCER_STATE_WAIT)
-	{
-	  cdc_pause_producer ();
-	}
-
-      cdc_set_extraction_lsa (&start_lsa, true);
-
-      /* Same window as in scdc_find_lsa(): record the volume before the first bundle is attempted. */
-      cdc_update_arv_num_to_keep (thread_p, &start_lsa);
-
-      cdc_reinitialize_queue (&start_lsa);
-
-      cdc_wakeup_producer ();
     }
 
   /* the client resumes from the next position handed out, or asks for the last bundle again */
   lsa_match = log_extract_match_lsa (&start_lsa, &cdc_Gl.consumer.next_lsa, &cdc_Gl.consumer.start_lsa, NULL, NULL);
   if (lsa_match == LOG_EXTRACT_LSA_ISSUED)
     {
-      error_code = cdc_make_loginfo (thread_p, &start_lsa);
+      error_code = cdc_make_loginfo (thread_p, &start_lsa, &request_time);
       if (error_code != NO_ERROR)
 	{
 	  goto error;
@@ -14202,10 +14146,16 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 	}
     }
   else if (lsa_match == LOG_EXTRACT_LSA_PREVIOUS && cdc_Gl.consumer.lob_failed
-	   && cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
+	   && cdc_is_call_start (&start_lsa))
     {
       /* the last bundle told that a LOB value could not be read: produce it again rather than send it again */
-      error_code = cdc_make_loginfo (thread_p, &start_lsa);
+      error_code = cdc_wait_job (thread_p, CDC_JOB_RESTART, &start_lsa, NULL, &request_time);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      error_code = cdc_make_loginfo (thread_p, &start_lsa, &request_time);
       if (error_code != NO_ERROR)
 	{
 	  goto error;
@@ -14226,10 +14176,16 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 	  goto error;
 	}
     }
-  else if (cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
+  else if (cdc_is_call_start (&start_lsa))
     {
       /* the client failed in the middle of a LOB value and asks for its extraction call again */
-      error_code = cdc_make_loginfo (thread_p, &start_lsa);
+      error_code = cdc_wait_job (thread_p, CDC_JOB_RESTART, &start_lsa, NULL, &request_time);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      error_code = cdc_make_loginfo (thread_p, &start_lsa, &request_time);
       if (error_code != NO_ERROR)
 	{
 	  goto error;
@@ -14288,18 +14244,39 @@ scdc_get_loginfo (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
    * scdc_find_lsa()). This reply carries no error-code framing, so report the
    * rejection in the packet header and answer with an empty buffer: the caller
    * fails immediately instead of waiting out its extraction timeout. */
-  if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
+  if (!cdc_session_lock_as_owner (thread_p))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
       thread_p->conn_entry->db_error = ER_AU_DBA_ONLY;
       (void) css_send_data_to_client (thread_p->conn_entry, rid, NULL, 0);
       thread_p->conn_entry->db_error = 0;
       return;
     }
 
-  cdc_log ("%s : size of log info is %d", __func__, cdc_Gl.consumer.log_info_size);
+  /* another client may take the session over while this is sent, and its first request frees the bundle */
+  const int size = cdc_Gl.consumer.log_info_size;
+  char *log_info = size > 0 ? (char *) malloc (size) : NULL;
+  if (log_info != NULL)
+    {
+      memcpy (log_info, cdc_Gl.consumer.log_info, size);
+    }
+  cdc_session_unlock ();
 
-  (void) css_send_data_to_client (thread_p->conn_entry, rid, cdc_Gl.consumer.log_info, cdc_Gl.consumer.log_info_size);
+  cdc_log ("%s : size of log info is %d", __func__, size);
+
+  if (size > 0 && log_info == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
+      thread_p->conn_entry->db_error = ER_OUT_OF_VIRTUAL_MEMORY;
+      (void) css_send_data_to_client (thread_p->conn_entry, rid, NULL, 0);
+      thread_p->conn_entry->db_error = 0;
+      return;
+    }
+
+  (void) css_send_data_to_client (thread_p->conn_entry, rid, log_info, size);
+  if (log_info != NULL)
+    {
+      free_and_init (log_info);
+    }
 
   return;
 }
@@ -14321,9 +14298,8 @@ scdc_end_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
       return;
     }
 
-  error_code = cdc_cleanup (thread_p);
-
-  cdc_log ("%s : clean up for cdc thread has done.", __func__);
+  cdc_end_session ();
+  error_code = NO_ERROR;
 
   (void) log_extract_owner_release (&cdc_Session_owner, thread_p);
   cdc_session_unlock ();

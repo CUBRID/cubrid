@@ -326,28 +326,26 @@ extern int cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, c
 			       bool * is_dba_group, bool * is_loginable);
 extern bool cdc_get_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *password, int password_size,
 			       bool * is_dba_group);
-extern int cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **user, int num_user,
-				  uint64_t * classoids, int num_class, bool lob_in_pieces);
+extern void cdc_begin_session (int max_log_item, int timeout, int all_in_cond, char **user, int num_user,
+			       uint64_t * classoids, int num_class, bool lob_in_pieces);
+extern void cdc_end_session ();
 extern int cdc_get_logitem_info (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, int *total_length, int *num_log_info);
 extern int cdc_initialize ();
 extern int cdc_finalize ();
 extern int cdc_free_extraction_filter ();
-extern int cdc_cleanup (THREAD_ENTRY * thread_p);
 extern void cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_start_lsa);
 extern void cdc_cleanup_consumer ();
-extern int cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa);
+extern int cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, const struct timespec *request_time);
 extern int cdc_get_loginfo_metadata (LOG_LSA * lsa, int *length, int *num_log_info);
 
 extern int cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
-extern int cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes);
-extern void cdc_reinitialize_queue (LOG_LSA * start_lsa);
-extern int cdc_restart_call (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
+extern bool cdc_is_call_start (const LOG_LSA * lsa);
+extern int cdc_wait_job (THREAD_ENTRY * thread_p, CDC_JOB_KIND kind, LOG_LSA * lsa, time_t * time_p,
+			 const struct timespec *request_time);
 extern void cdc_session_lock (void);
 extern void cdc_session_unlock (void);
 extern bool cdc_session_lock_as_owner (THREAD_ENTRY * thread_p);
 
-extern void cdc_pause_producer ();
-extern void cdc_wakeup_producer ();
 extern void cdc_kill_producer ();
 
 extern void cdc_pause_consumer ();

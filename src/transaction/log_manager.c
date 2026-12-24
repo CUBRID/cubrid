@@ -229,6 +229,10 @@ LOG_EXTRACT_OWNER cdc_Session_owner = LOG_EXTRACT_OWNER_INITIALIZER;
 /* Lets one request at a time change what a cdc session works on: its owner, the queue, and the consumer and producer
  * positions. The request of a client that went away may still run when the next client takes the session over. */
 static pthread_mutex_t cdc_Session_state_lock = PTHREAD_MUTEX_INITIALIZER;
+/* signaled, with cdc_Session_state_lock, when cdc_Gl.job is done or replaced */
+static pthread_cond_t cdc_Session_job_cond = PTHREAD_COND_INITIALIZER;
+/* seq of the CDC_JOB_FIND the producer looks for a time for; only the producer uses it */
+static unsigned int cdc_Find_job_seq = 0;
 bool cdc_Logging = false;
 /* CDC end */
 
@@ -440,6 +444,10 @@ static bool cdc_is_filtered_user (char *user);
 
 static void cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p);
 static void cdc_wakeup_producer_queue_wait ();
+static void cdc_wakeup_producer_for_job ();
+static void cdc_producer_do_jobs (THREAD_ENTRY * thread_p);
+static void cdc_reset_queue ();
+static int cdc_first_lsa_of_archive (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * first_lsa);
 
 #if defined(SERVER_MODE)
 // *INDENT-OFF*
@@ -12567,26 +12575,37 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
   thread_p->is_cdc_daemon = true;
 
   int error = NO_ERROR;
+  unsigned int job_seq = 0;
+  unsigned int done_job_seq = 0;
 
   cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
 
   while (cdc_Gl.producer.request != CDC_REQUEST_PRODUCER_TO_BE_DEAD)
     {
+      /* what the requests left to the producer comes first; the waits below end when more of it comes */
+      pthread_mutex_lock (&cdc_Gl.producer.lock);
+      job_seq = cdc_Gl.producer.job_seq;
+      pthread_mutex_unlock (&cdc_Gl.producer.lock);
+      if (job_seq != done_job_seq)
+	{
+	  cdc_producer_do_jobs (thread_p);
+	  done_job_seq = job_seq;
+	  continue;
+	}
+
       if (cdc_Gl.producer.request == CDC_REQUEST_PRODUCER_TO_WAIT)
 	{
 	  cdc_log ("cdc_loginfo_producer_execute : cdc_Gl.producer.state is in CDC_PRODUCER_STATE_WAIT ");
 
-	  /* Publish WAIT and re-check the request under the lock.  cdc_wakeup_producer () changes the request
-	   * under the same lock, so a wakeup sent between the request check above and the wait cannot be lost.
-	   * WAIT is published again on every round because the waker sets the state to RUN, and a new pause
-	   * request may arrive before this thread runs again. */
+	  /* Re-check the request and the job sequence under the lock they change under, so that a wakeup sent between
+	   * the checks above and the wait is not lost. */
 #if !defined (NDEBUG)
 	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_PAUSE_WAIT_HOLD);
 #endif /* !NDEBUG */
 	  pthread_mutex_lock (&cdc_Gl.producer.lock);
-	  while (cdc_Gl.producer.request == CDC_REQUEST_PRODUCER_TO_WAIT)
+	  cdc_Gl.producer.state = CDC_PRODUCER_STATE_WAIT;
+	  while (cdc_Gl.producer.request == CDC_REQUEST_PRODUCER_TO_WAIT && cdc_Gl.producer.job_seq == job_seq)
 	    {
-	      cdc_Gl.producer.state = CDC_PRODUCER_STATE_WAIT;
 	      pthread_cond_wait (&cdc_Gl.producer.wait_cond, &cdc_Gl.producer.lock);
 	    }
 	  cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
@@ -12615,7 +12634,8 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
 	  cdc_pause_consumer ();
 
-	  while (cdc_Gl.producer.wakeup_seq == wakeup_seq && cdc_Gl.producer.request != CDC_REQUEST_PRODUCER_TO_BE_DEAD)
+	  while (cdc_Gl.producer.wakeup_seq == wakeup_seq && cdc_Gl.producer.job_seq == job_seq
+		 && cdc_Gl.producer.request != CDC_REQUEST_PRODUCER_TO_BE_DEAD)
 	    {
 	      pthread_cond_wait (&cdc_Gl.producer.wait_cond, &cdc_Gl.producer.lock);
 	    }
@@ -12628,15 +12648,18 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
 	  cdc_log ("cdc_loginfo_producer_execute : cdc_Gl.producer.state is in CDC_PRODUCER_STATE_RUN ");
 
+	  /* a request adds to consumed_queue_size with the session locked, and does not wait for this */
+	  cdc_session_lock ();
 	  cdc_Gl.producer.produced_queue_size -= cdc_Gl.consumer.consumed_queue_size;
 	  cdc_Gl.consumer.consumed_queue_size = 0;
 
 	  cdc_wakeup_consumer ();
+	  cdc_session_unlock ();
 
 	  continue;
 	}
 
-      /* a client call is restarted only from its start (cdc_restart_call) */
+      /* a client call is restarted only from its start (CDC_JOB_RESTART) */
       if (!LSA_ISNULL (&cdc_Gl.consumer.call_start_lsa))
 	{
 	  const LOG_LSA call_start_lsa = cdc_Gl.consumer.call_start_lsa;
@@ -12688,7 +12711,18 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	    ("cdc_loginfo_producer_execute : next_extraction_lsa (%lld | %d)  is greater or equal than nxio_lsa (%lld | %d)",
 	     LSA_AS_ARGS (&cdc_Gl.producer.next_extraction_lsa), LSA_AS_ARGS (&nxio_lsa));
 
-	  sleep (1);
+	  /* one second, or until a request leaves something to do */
+	  struct timespec until;
+	  clock_gettime (CLOCK_REALTIME, &until);
+	  until.tv_sec++;
+
+	  pthread_mutex_lock (&cdc_Gl.producer.lock);
+	  while (cdc_Gl.producer.job_seq == job_seq && cdc_Gl.producer.request == CDC_REQUEST_PRODUCER_NONE
+		 && pthread_cond_timedwait (&cdc_Gl.producer.wait_cond, &cdc_Gl.producer.lock, &until) == 0)
+	    {
+	      ;
+	    }
+	  pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
 	  continue;
 	}
@@ -15936,7 +15970,7 @@ cdc_lob_out_read (THREAD_ENTRY * thread_p, cdc_lob_out_value & value, int &flags
  *
  * NOTE: A value that cannot be read gives an item with CDC_LOB_PIECE_ERROR, after which the other values of the DML
  *       item are not sent: the client fails the extraction, and asking for it again produces it again
- *       (cdc_restart_call), also when the item came in the first bundle of the call.
+ *       (CDC_JOB_RESTART), also when the item came in the first bundle of the call.
  */
 static int
 cdc_lob_out_make_piece (THREAD_ENTRY * thread_p, CDC_LOGINFO_ENTRY * entry)
@@ -17481,7 +17515,7 @@ cdc_min_log_pageid_to_keep ()
  * NOTE: Extraction from a position may read logs of a DML in progress there, logged before it
  *       (cdc_ends_pending_logs). That history is known for the end of the last bundle handed out and for its start,
  *       which a client asks for again when it did not store the end, and for the start of the client's extraction
- *       call (cdc_restart_call). Anywhere else it is not known.
+ *       call (CDC_JOB_RESTART). Anywhere else it is not known.
  */
 static LOG_LSA
 cdc_keep_lsa_of (const LOG_LSA * lsa)
@@ -17499,6 +17533,164 @@ cdc_keep_lsa_of (const LOG_LSA * lsa)
       return cdc_Gl.consumer.call_start_keep_lsa;
     }
   return *lsa;
+}
+
+/*
+ * cdc_write_arv_num_to_keep - Write the archive volume to keep for cdc into the active log header, and to disk
+ *
+ * return: nothing
+ *
+ *   keep_lsa(in): the position that asks for it
+ *   arv_num(in): the oldest archive volume to keep
+ *
+ * NOTE: Called with LOG_CS held in write mode.
+ */
+static void
+cdc_write_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * keep_lsa, int arv_num)
+{
+  /* Which archive is being held back, and the position that asked for it, is what an operator needs after a
+   * failure, so it does not sit behind a debug parameter. The volume only moves when an archive is created. */
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CDC_ARCHIVE_KEPT, 3,
+	  (long long int) keep_lsa->pageid, keep_lsa->offset, arv_num);
+
+  /* The log header is not a logged page, so nothing redoes a change to it: an in-memory only update would be
+   * lost on a kill and the database would come back unprotected. Flush every change - the value tracks
+   * nxarv_num, which only moves when an archive is created, so this costs one write per archive, not per
+   * bundle. */
+  LOG_HDR_CDC_ARV_NUM_SET (&log_Gl.hdr, arv_num);
+  logpb_flush_header (thread_p);
+
+  /* logpb_flush_header() only writes, and the active log is not mounted for synchronous io, so an os
+   * crash can still lose this. Every other header field can be worked out again from the log or the
+   * archives; this one is the only record of a decision, so a lost write means no protection at all -
+   * exactly the failure this is meant to prevent. The value tracks archive creation, so the cost is
+   * one sync per archive. */
+  if (fileio_synchronize (thread_p, log_Gl.append.vdes, log_Name_active, false) == NULL_VOLDES)
+    {
+      /* fileio_synchronize () has already set the error. There is nothing to undo - the value is written,
+       * it is just not known to be on the medium yet - but it must not look durable when it is not. */
+      _er_log_debug (ARG_FILE_LINE,
+		     "The archive number to keep for cdc (%d) was written but could not be synced to disk.", arv_num);
+    }
+}
+
+/*
+ * cdc_advance_arv_keep_lsa - Move the position cdc keeps the log from, when the log header stays as it is
+ *
+ * return: false, with nothing changed, if the header has to change or the position moves backwards
+ *
+ *   keep_lsa(in): the oldest log to keep
+ *
+ * NOTE: Called with LOG_CS held, in read mode at least.
+ */
+static bool
+cdc_advance_arv_keep_lsa (const LOG_LSA * keep_lsa)
+{
+  if (!LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr) || LSA_ISNULL (&cdc_Gl.arv_keep_lsa)
+      || LSA_LT (keep_lsa, &cdc_Gl.arv_keep_lsa))
+    {
+      return false;
+    }
+  if (!logpb_is_page_in_archive (keep_lsa->pageid) && LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr) != log_Gl.hdr.nxarv_num)
+    {
+      return false;
+    }
+
+  /* In an archive, the header was computed for a page at or before this one, so it already keeps enough. */
+  LSA_COPY (&cdc_Gl.arv_keep_lsa, keep_lsa);
+
+  cdc_log ("cdc_advance_arv_keep_lsa : the bundle starting at (%lld|%d) keeps archive %d",
+	   LSA_AS_ARGS (keep_lsa), LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr));
+  return true;
+}
+
+/*
+ * cdc_try_advance_arv_keep_lsa - cdc_advance_arv_keep_lsa () for a request, which does not wait long for LOG_CS
+ *
+ * return: false if LOG_CS stays taken or the header has to change: the producer is to do it (CDC_JOB_KEEP)
+ *
+ * NOTE: Called with the session locked, so it gives up after some milliseconds. A log flush holds LOG_CS shorter than
+ *       that, and going through the producer for it would stop the producer once per bundle.
+ */
+static bool
+cdc_try_advance_arv_keep_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_start_lsa)
+{
+  const LOG_LSA keep_lsa = cdc_keep_lsa_of (bundle_start_lsa);
+  bool advanced;
+
+#if defined (SERVER_MODE)
+  const int max_tries = 10;
+  int tries = 1;
+
+  while (csect_enter_as_reader (thread_p, CSECT_LOG, 0) != NO_ERROR)
+    {
+      if (tries++ >= max_tries)
+	{
+	  return false;
+	}
+      thread_sleep (1);
+    }
+#endif
+  advanced = cdc_advance_arv_keep_lsa (&keep_lsa);
+  LOG_CS_EXIT (thread_p);
+  return advanced;
+}
+
+/*
+ * cdc_widen_arv_to_keep - Keep the archives from keep_lsa on as well, without giving up any
+ *
+ * return: nothing
+ *
+ *   keep_lsa(in): the oldest log a position the client is about to be told may read
+ *
+ * NOTE: The position may still be dropped, when the client gives up waiting: what the last position keeps has to stay
+ *       until this one is taken. cdc_update_arv_num_to_keep () gives up the rest then. The header is on disk on
+ *       return, as in cdc_update_arv_num_to_keep ().
+ */
+static void
+cdc_widen_arv_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * keep_lsa)
+{
+  int arv_num;
+
+  LOG_CS_ENTER (thread_p);
+
+  if (LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr) && !LSA_ISNULL (&cdc_Gl.arv_keep_lsa)
+      && LSA_GE (keep_lsa, &cdc_Gl.arv_keep_lsa))
+    {
+      LOG_CS_EXIT (thread_p);
+      return;
+    }
+
+  if (!logpb_is_page_in_archive (keep_lsa->pageid))
+    {
+      arv_num = log_Gl.hdr.nxarv_num;
+    }
+  else
+    {
+      arv_num = logpb_get_archive_num_for_pageid (thread_p, keep_lsa->pageid);
+      if (arv_num < 0)
+	{
+	  /* Could not be read. Keep every volume that is left rather than give one up. */
+	  arv_num = log_Gl.hdr.last_deleted_arv_num + 1;
+	}
+    }
+
+  if (!LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr))
+    {
+      LSA_COPY (&cdc_Gl.arv_keep_lsa, keep_lsa);
+    }
+  else if (!LSA_ISNULL (&cdc_Gl.arv_keep_lsa))
+    {
+      /* archive removal raises the header up to the volume of arv_keep_lsa */
+      LSA_COPY (&cdc_Gl.arv_keep_lsa, keep_lsa);
+    }
+
+  if (!LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr) || arv_num < LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr))
+    {
+      cdc_write_arv_num_to_keep (thread_p, keep_lsa, arv_num);
+    }
+
+  LOG_CS_EXIT (thread_p);
 }
 
 /*
@@ -17530,15 +17722,8 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
    * takes LOG_CS in write mode for every group commit, is not queued behind an extract request. Read mode
    * still shuts out archive removal, the only other writer of these fields. */
   LOG_CS_ENTER_READ_MODE (thread_p);
-  if (!logpb_is_page_in_archive (bundle_start_lsa->pageid)
-      && LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr) && LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr) == log_Gl.hdr.nxarv_num
-      && !LSA_ISNULL (&cdc_Gl.arv_keep_lsa) && LSA_GE (bundle_start_lsa, &cdc_Gl.arv_keep_lsa))
+  if (cdc_advance_arv_keep_lsa (bundle_start_lsa))
     {
-      LSA_COPY (&cdc_Gl.arv_keep_lsa, bundle_start_lsa);
-
-      cdc_log ("cdc_update_arv_num_to_keep : the bundle starting at (%lld|%d) keeps archive %d",
-	       LSA_AS_ARGS (bundle_start_lsa), log_Gl.hdr.nxarv_num);
-
       LOG_CS_EXIT (thread_p);
       return;
     }
@@ -17587,30 +17772,7 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
       return;
     }
 
-  /* Which archive is being held back, and the position that asked for it, is what an operator needs after a
-   * failure, so it does not sit behind a debug parameter. The volume only moves when an archive is created. */
-  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CDC_ARCHIVE_KEPT, 3,
-	  (long long int) bundle_start_lsa->pageid, bundle_start_lsa->offset, arv_num);
-
-  /* The log header is not a logged page, so nothing redoes a change to it: an in-memory only update would be
-   * lost on a kill and the database would come back unprotected. Flush every change - the value tracks
-   * nxarv_num, which only moves when an archive is created, so this costs one write per archive, not per
-   * bundle. */
-  LOG_HDR_CDC_ARV_NUM_SET (&log_Gl.hdr, arv_num);
-  logpb_flush_header (thread_p);
-
-  /* logpb_flush_header() only writes, and the active log is not mounted for synchronous io, so an os
-   * crash can still lose this. Every other header field can be worked out again from the log or the
-   * archives; this one is the only record of a decision, so a lost write means no protection at all -
-   * exactly the failure this is meant to prevent. The value tracks archive creation, so the cost is
-   * one sync per archive. */
-  if (fileio_synchronize (thread_p, log_Gl.append.vdes, log_Name_active, false) == NULL_VOLDES)
-    {
-      /* fileio_synchronize () has already set the error. There is nothing to undo - the value is written,
-       * it is just not known to be on the medium yet - but it must not look durable when it is not. */
-      _er_log_debug (ARG_FILE_LINE,
-		     "The archive number to keep for cdc (%d) was written but could not be synced to disk.", arv_num);
-    }
+  cdc_write_arv_num_to_keep (thread_p, bundle_start_lsa, arv_num);
 
   LOG_CS_EXIT (thread_p);
 }
@@ -17727,52 +17889,34 @@ cdc_daemons_destroy ()
   cdc_finalize ();
 }
 #endif
-void
-cdc_pause_producer ()
+/*
+ * cdc_wakeup_producer_for_job () - tell the producer that cdc_Gl.job has something for it
+ */
+static void
+cdc_wakeup_producer_for_job ()
 {
-  cdc_log ("cdc_pause_producer : consumer request the producer to pause");
-
-  /* Write the request under the producer lock, so that it is ordered against the wakeups and the producer's
-   * re-check under the same lock.  A later cdc_wakeup_producer () still replaces it. */
   pthread_mutex_lock (&cdc_Gl.producer.lock);
-  cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_TO_WAIT;
-  pthread_mutex_unlock (&cdc_Gl.producer.lock);
-
-  while (cdc_Gl.producer.state != CDC_PRODUCER_STATE_WAIT)
-    {
-      sleep (1);
-    }
-
-  cdc_log ("cdc_pause_producer : producer is paused");
-}
-
-void
-cdc_wakeup_producer ()
-{
-  cdc_log ("cdc_wakeup_producer : consumer request the producer to wakeup");
-
-  /* Change the request and the wakeup sequence under the producer lock so that the producer, which checks
-   * them under the same lock before waiting, cannot miss this wakeup.  Set the state to RUN here as well:
-   * a caller that checks the state right after this (e.g. cdc_cleanup ()) must not take a woken producer
-   * for a waiting one. */
-  pthread_mutex_lock (&cdc_Gl.producer.lock);
-  cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_NONE;
-  cdc_Gl.producer.wakeup_seq++;
-  if (cdc_Gl.producer.state == CDC_PRODUCER_STATE_WAIT)
-    {
-      cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
-    }
+  cdc_Gl.producer.job_seq++;
   pthread_cond_signal (&cdc_Gl.producer.wait_cond);
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 }
 
 /*
+ * cdc_set_producer_request () - let the producer go on, or have it wait, once it has done a job
+ */
+static void
+cdc_set_producer_request (CDC_PRODUCER_REQUEST request)
+{
+  pthread_mutex_lock (&cdc_Gl.producer.lock);
+  if (cdc_Gl.producer.request != CDC_REQUEST_PRODUCER_TO_BE_DEAD)
+    {
+      cdc_Gl.producer.request = request;
+    }
+  pthread_mutex_unlock (&cdc_Gl.producer.lock);
+}
+
+/*
  * cdc_wakeup_producer_queue_wait () - wake the producer that waits for the consumer to drain the full queue
- *
- * Unlike cdc_wakeup_producer (), this leaves the request alone.  The consumer of a previous session can still
- * be running here while a new session pauses the producer (a session takeover does not wait for the old
- * request), and resetting the request would undo that pause and keep cdc_pause_producer () waiting.  The state
- * is left alone too: a producer paused by a request keeps waiting, and the woken one sets RUN itself.
  */
 static void
 cdc_wakeup_producer_queue_wait ()
@@ -17791,7 +17935,6 @@ cdc_kill_producer ()
 
   while (cdc_Gl.producer.state != CDC_PRODUCER_STATE_DEAD)
     {
-      /* Set the request again on every round: a concurrent cdc_wakeup_producer () may have reset it. */
       pthread_mutex_lock (&cdc_Gl.producer.lock);
       cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_TO_BE_DEAD;
       pthread_cond_signal (&cdc_Gl.producer.wait_cond);
@@ -19178,10 +19321,24 @@ cdc_first_lsa_of_archive (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * first_
   return LSA_ISNULL (first_lsa) ? ER_FAILED : NO_ERROR;
 }
 
-int
-cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
+/*
+ * cdc_prepare_position - Do what producing from a position needs the log for, before the session is changed
+ *
+ * return: nothing
+ *
+ *   lsa(in): the position, valid in the log
+ *   resumes(in): the client comes back to a position it stored
+ *   kept_from(out): the oldest log of the archive kept for lsa over a restart of the server, or NULL
+ *
+ * NOTE: The volumes the position needs are recorded on return, so the client may be told of it. The producer calls this
+ *       without the session locked: it may wait for LOG_CS as long as a backup copies the active log.
+ */
+static void
+cdc_prepare_position (THREAD_ENTRY * thread_p, const LOG_LSA * lsa, bool resumes, LOG_LSA * kept_from)
 {
-  LOG_LSA kept_from = LSA_INITIALIZER;
+  LOG_LSA keep_lsa;
+
+  LSA_SET_NULL (kept_from);
 
   /* After a restart nothing tells what was pending at lsa, but the active log header still names the archive the
    * last session kept, which holds every log pending there. Read the logs again from the start of that archive and
@@ -19190,16 +19347,35 @@ cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
    * after such a position may still refer to an RVOOS_INSERT logged before it, whose value then comes from the OOS
    * file if that log is gone. */
   if (resumes && LSA_ISNULL (&cdc_Gl.resume_lsa) && LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr)
-      && cdc_first_lsa_of_archive (thread_get_thread_entry_info (), LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr),
-				   &kept_from) == NO_ERROR && LSA_LT (&kept_from, lsa))
+      && (cdc_first_lsa_of_archive (thread_p, LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr), kept_from) != NO_ERROR
+	  || !LSA_LT (kept_from, lsa)))
+    {
+      LSA_SET_NULL (kept_from);
+    }
+
+  keep_lsa = LSA_ISNULL (kept_from) ? cdc_keep_lsa_of (lsa) : *kept_from;
+  cdc_widen_arv_to_keep (thread_p, &keep_lsa);
+}
+
+/*
+ * cdc_set_position - Have the session go on from a position (cdc_prepare_position)
+ *
+ * NOTE: Called by the producer with the session locked.
+ */
+static void
+cdc_set_position (const LOG_LSA * lsa, const LOG_LSA * kept_from)
+{
+  if (!LSA_ISNULL (kept_from))
     {
       LSA_COPY (&cdc_Gl.resume_lsa, lsa);
-      LSA_COPY (&cdc_Gl.resume_keep_lsa, &kept_from);
+      LSA_COPY (&cdc_Gl.resume_keep_lsa, kept_from);
     }
 
   /* Resuming from the end or the start of the last bundle handed out, the producer can learn again which logs before
    * lsa a later DML may be read from: they all lie after the keep_lsa of that position. */
   const LOG_LSA keep_lsa = cdc_keep_lsa_of (lsa);
+
+  cdc_reset_queue ();
 
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_COPY (&cdc_Gl.producer.next_extraction_lsa, lsa);
@@ -19218,129 +19394,373 @@ cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
   cdc_Gl.consumer.lob_open = false;
   cdc_Gl.consumer.lob_failed = false;
 
-  cdc_log ("cdc_set_extraction_lsa : set LOG_LSA (%lld | %d) to produce ", LSA_AS_ARGS (lsa));
-
-  return NO_ERROR;
+  cdc_log ("cdc_set_position : set LOG_LSA (%lld | %d) to produce ", LSA_AS_ARGS (lsa));
 }
 
 /*
- * cdc_restart_call - Produce again from the start of the client's extraction call, which the client asks for again
- *                    after the call failed in the middle of a LOB value
+ * cdc_reset_queue - Drop everything produced so far. The producer reads the log from next_extraction_lsa again.
  *
- * return: NO_ERROR, ER_CDC_INVALID_LOG_LSA when lsa is not that start, or the error of cdc_validate_lsa ()
- *
- *   lsa(in): the position the client asks for
- *
- * NOTE: Called with the session locked (cdc_session_lock_as_owner).
- *       The producer has gone on past what the client could not take, so the start of the call is neither the start
- *       nor the end of the last bundle handed out.
+ * NOTE: Called by the producer with the session locked, or with no producer.
  */
-int
-cdc_restart_call (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
+static void
+cdc_reset_queue ()
 {
-  int error_code;
-
-  if (LSA_ISNULL (&cdc_Gl.consumer.call_start_lsa) || !LSA_EQ (lsa, &cdc_Gl.consumer.call_start_lsa))
-    {
-      return ER_CDC_INVALID_LOG_LSA;
-    }
-
-  error_code = cdc_validate_lsa (thread_p, lsa);
-  if (error_code != NO_ERROR)
-    {
-      return error_code;
-    }
-
-  cdc_log ("cdc_restart_call : the extraction call from (%lld | %d) is produced again", LSA_AS_ARGS (lsa));
-
-  if (cdc_Gl.producer.state != CDC_PRODUCER_STATE_WAIT)
-    {
-      cdc_pause_producer ();
-    }
-
-  /* the logs read again find the users and the ignored transactions as they were the first time */
-  cdc_undo_tran_changes (lsa);
-
-  cdc_set_extraction_lsa (lsa, true);
-  cdc_update_arv_num_to_keep (thread_p, lsa);
-  cdc_reinitialize_queue (lsa);
-  cdc_wakeup_producer ();
-
-  return NO_ERROR;
-}
-
-void
-cdc_reinitialize_queue (LOG_LSA * start_lsa)
-{
-  assert (cdc_Gl.loginfo_queue != NULL);
   CDC_LOGINFO_ENTRY *consume = NULL;
 
-  /* With LOB pieces, the queue is never kept in part: the pieces of a DML item carry its next_lsa, so cutting at
-   * start_lsa could keep them without the item, and the producer may be in the middle of a value. */
-  if (cdc_Gl.producer.produced_queue_size == 0 && !cdc_Gl.producer.lob_in_pieces)
+  assert (cdc_Gl.loginfo_queue != NULL);
+
+  while (!cdc_Gl.loginfo_queue->is_empty ())
     {
-      cdc_log ("cdc_reinitialize_queue : don't need to be reinitialized");
-      goto end;
+      if (!cdc_Gl.loginfo_queue->consume (consume))
+	{
+	  continue;
+	}
+      if (consume->log_info != NULL)
+	{
+	  free_and_init (consume->log_info);
+	}
+      free_and_init (consume);
     }
 
-  if (!cdc_Gl.producer.lob_in_pieces && LSA_LT (&cdc_Gl.first_loginfo_queue_lsa, start_lsa)
-      && LSA_GE (&cdc_Gl.last_loginfo_queue_lsa, start_lsa))
+  /* *INDENT-OFF* */
+  delete cdc_Gl.loginfo_queue;
+  cdc_Gl.loginfo_queue = new lockfree::circular_queue <CDC_LOGINFO_ENTRY *> (MAX_CDC_LOGINFO_QUEUE_ENTRY);
+  /* *INDENT-ON* */
+
+  cdc_Gl.producer.produced_queue_size = 0;
+  cdc_Gl.consumer.consumed_queue_size = 0;
+  cdc_wakeup_consumer ();
+
+  LSA_SET_NULL (&cdc_Gl.first_loginfo_queue_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
+
+  cdc_Gl.producer.is_reset_process_lsa = true;
+  /* the pieces still to send go with the queue */
+  cdc_lob_out_clear ();
+}
+
+/*
+ * cdc_do_position_job - Do the job a request waits for in cdc_wait_job ()
+ *
+ *   job(in/out): a copy of cdc_Gl.job; its lsa, time and error are set
+ *
+ * NOTE: Called by the producer without the session locked. If the job was dropped or replaced meanwhile, the session is
+ *       left alone; the log header may keep more archives than needed until the next position is taken.
+ */
+static void
+cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
+{
+  LOG_LSA kept_from = LSA_INITIALIZER;
+  bool is_current;
+
+  job->error = NO_ERROR;
+
+  switch (job->kind)
     {
-      cdc_log
-	("cdc_reinitialize_queue : reconstruct existing log info queue to remove the log infos before the LOG_LSA (%lld | %d)",
-	 LSA_AS_ARGS (start_lsa));
+    case CDC_JOB_FIND:
+      cdc_Find_job_seq = job->seq;
+      job->error = cdc_find_lsa (thread_p, &job->time, &job->lsa);
+      break;
 
-      LOG_LSA next_consume_lsa = LSA_INITIALIZER;
-      LSA_COPY (&next_consume_lsa, &cdc_Gl.first_loginfo_queue_lsa);
-      while (LSA_LT (&next_consume_lsa, start_lsa))
+    case CDC_JOB_START:
+    case CDC_JOB_RESTART:
+      job->error = cdc_validate_lsa (thread_p, &job->lsa);
+      break;
+
+    case CDC_JOB_KEEP:
+      cdc_update_arv_num_to_keep (thread_p, &job->lsa);
+      break;
+
+    case CDC_JOB_NONE:
+      assert (false);
+      return;
+    }
+
+  const bool sets_position = job->kind != CDC_JOB_KEEP && (job->error == NO_ERROR || job->error == ER_CDC_ADJUSTED_LSA);
+
+  if (sets_position)
+    {
+      cdc_session_lock ();
+      is_current = cdc_Gl.job.seq == job->seq;
+      cdc_session_unlock ();
+      if (!is_current)
 	{
-	  cdc_Gl.loginfo_queue->consume (consume);
-	  // TODO: please check consume is NULL
-	  cdc_Gl.consumer.consumed_queue_size += consume->length;
-	  LSA_COPY (&next_consume_lsa, &consume->next_lsa);
-
-	  if (consume->log_info != NULL)
-	    {
-	      free_and_init (consume->log_info);
-	    }
-
-	  free_and_init (consume);
+	  return;
 	}
 
-      LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &next_consume_lsa);
-      cdc_Gl.producer.produced_queue_size -= cdc_Gl.consumer.consumed_queue_size;
-      cdc_Gl.consumer.consumed_queue_size = 0;
+      /* The client is about to be told to go on from here, so the volume holding that position has to be kept from now
+       * on. Waiting for the first bundle leaves a window: extraction can come back as ER_CDC_EXTRACTION_TIMEOUT before
+       * the volume is ever recorded, and archive removal is free to run in between. */
+      cdc_prepare_position (thread_p, &job->lsa, job->kind != CDC_JOB_FIND, &kept_from);
     }
-  else
-    {
-      cdc_log ("cdc_reinitialize_queue : initialize the whole log infos in the queue");
 
-      while (!cdc_Gl.loginfo_queue->is_empty ())
+  cdc_session_lock ();
+  is_current = cdc_Gl.job.seq == job->seq;
+  if (is_current)
+    {
+      if (sets_position)
 	{
-	  cdc_Gl.loginfo_queue->consume (consume);
-	  // TODO: please check consume is NULL
-	  if (consume->log_info != NULL)
+	  if (job->kind == CDC_JOB_RESTART)
 	    {
-	      free_and_init (consume->log_info);
+	      /* the logs read again find the users and the ignored transactions as they were the first time */
+	      cdc_undo_tran_changes (&job->lsa);
+	    }
+	  cdc_set_position (&job->lsa, &kept_from);
+	  cdc_set_producer_request (CDC_REQUEST_PRODUCER_NONE);
+	}
+      LSA_COPY (&cdc_Gl.job.lsa, &job->lsa);
+      cdc_Gl.job.time = job->time;
+      cdc_Gl.job.error = job->error;
+      cdc_Gl.job.done = true;
+      pthread_cond_broadcast (&cdc_Session_job_cond);
+    }
+  cdc_session_unlock ();
+
+  if (is_current && sets_position)
+    {
+      /* the position is taken: give up what only the last one needed */
+      cdc_update_arv_num_to_keep (thread_p, &job->lsa);
+    }
+}
+
+/*
+ * cdc_free_job_filter - Free the extraction filter of a session the producer has not taken yet
+ */
+static void
+cdc_free_job_filter ()
+{
+  if (cdc_Gl.job.extraction_user != NULL)
+    {
+      for (int i = 0; i < cdc_Gl.job.num_extraction_user; i++)
+	{
+	  if (cdc_Gl.job.extraction_user[i] != NULL)
+	    {
+	      free_and_init (cdc_Gl.job.extraction_user[i]);
+	    }
+	}
+      free_and_init (cdc_Gl.job.extraction_user);
+    }
+  if (cdc_Gl.job.extraction_classoids != NULL)
+    {
+      free_and_init (cdc_Gl.job.extraction_classoids);
+    }
+  cdc_Gl.job.num_extraction_user = 0;
+  cdc_Gl.job.num_extraction_class = 0;
+  cdc_Gl.job.reconfigure = false;
+}
+
+/*
+ * cdc_producer_do_jobs - Do what the requests left to the producer in cdc_Gl.job
+ *
+ * NOTE: What a session change needs the log for is done here: the log critical section may be taken for as long as a
+ *       backup copies the active log, and the requests must answer their clients meanwhile. The producer changes the
+ *       session with it locked, and never waits for LOG_CS while it holds the session lock.
+ */
+static void
+cdc_producer_do_jobs (THREAD_ENTRY * thread_p)
+{
+  cdc_session_lock ();
+  while (cdc_Gl.producer.request != CDC_REQUEST_PRODUCER_TO_BE_DEAD)
+    {
+      if (cdc_Gl.job.release_keep || cdc_Gl.job.reconfigure)
+	{
+	  const bool release_keep = cdc_Gl.job.release_keep;
+
+	  /* the session that produced until now is over */
+	  cdc_set_producer_request (CDC_REQUEST_PRODUCER_TO_WAIT);
+	  cdc_reset_queue ();
+
+	  pthread_mutex_lock (&cdc_Gl.producer.lock);
+	  LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
+	  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
+	  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_to_lsa);
+	  pthread_mutex_unlock (&cdc_Gl.producer.lock);
+
+	  cdc_free_extraction_filter ();
+	  if (cdc_Gl.job.reconfigure)
+	    {
+	      cdc_Gl.producer.all_in_cond = cdc_Gl.job.all_in_cond;
+	      cdc_Gl.producer.lob_in_pieces = cdc_Gl.job.lob_in_pieces;
+	      cdc_Gl.producer.extraction_user = cdc_Gl.job.extraction_user;
+	      cdc_Gl.producer.num_extraction_user = cdc_Gl.job.num_extraction_user;
+	      cdc_Gl.producer.extraction_classoids = cdc_Gl.job.extraction_classoids;
+	      cdc_Gl.producer.num_extraction_class = cdc_Gl.job.num_extraction_class;
+
+	      cdc_Gl.job.extraction_user = NULL;
+	      cdc_Gl.job.extraction_classoids = NULL;
+	      cdc_free_job_filter ();
 	    }
 
-	  free_and_init (consume);
+	  if (release_keep)
+	    {
+	      cdc_session_unlock ();
+	      cdc_release_arv_num_to_keep (thread_p);
+	      cdc_session_lock ();
+	      /* left set until here for cdc_finalize () */
+	      cdc_Gl.job.release_keep = false;
+	      cdc_log ("cdc_producer_do_jobs : clean up of the ended session has done.");
+	    }
 	}
-      cdc_Gl.producer.produced_queue_size = 0;
-      cdc_Gl.consumer.consumed_queue_size = 0;
-      cdc_Gl.producer.is_reset_process_lsa = true;
-      /* the producer is paused here: the pieces it had still to send go with the queue */
-      cdc_lob_out_clear ();
+      else if (cdc_Gl.job.kind != CDC_JOB_NONE && !cdc_Gl.job.done)
+	{
+	  CDC_JOB job = cdc_Gl.job;
 
-          /* *INDENT-OFF* */
-    delete cdc_Gl.loginfo_queue;
-    cdc_Gl.loginfo_queue = new lockfree::circular_queue <CDC_LOGINFO_ENTRY *> (MAX_CDC_LOGINFO_QUEUE_ENTRY);
-          /* *INDENT-ON* */
+	  cdc_session_unlock ();
+	  cdc_do_position_job (thread_p, &job);
+	  cdc_session_lock ();
+	}
+      else
+	{
+	  break;
+	}
+    }
+  cdc_session_unlock ();
+}
+
+/*
+ * cdc_drop_job - Leave nothing for a request that waits in cdc_wait_job (), and have the producer drop what it does
+ *
+ * NOTE: Called with the session locked.
+ */
+static void
+cdc_drop_job ()
+{
+  cdc_Gl.job.kind = CDC_JOB_NONE;
+  cdc_Gl.job.done = false;
+  cdc_Gl.job.seq++;
+  pthread_cond_broadcast (&cdc_Session_job_cond);
+}
+
+/*
+ * cdc_request_remaining_msec - How long a request may still take before it answers ER_CDC_EXTRACTION_TIMEOUT
+ *
+ *   request_time(in): when the request came
+ */
+static int
+cdc_request_remaining_msec (const struct timespec *request_time)
+{
+  struct timespec now;
+
+  clock_gettime (CLOCK_REALTIME, &now);
+  return (int) (MAX (cdc_Gl.consumer.extraction_timeout, 1) * 1000 - (now.tv_sec - request_time->tv_sec) * 1000
+		- (now.tv_nsec - request_time->tv_nsec) / 1000000);
+}
+
+/*
+ * cdc_set_extraction_timeout_error - Set the error of a request that took too long, and return it
+ */
+static int
+cdc_set_extraction_timeout_error (const struct timespec *request_time)
+{
+  time_t elapsed = time (NULL) - request_time->tv_sec;
+
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CDC_EXTRACTION_TIMEOUT, 2, elapsed,
+	  cdc_Gl.consumer.extraction_timeout);
+  return ER_CDC_EXTRACTION_TIMEOUT;
+}
+
+/*
+ * cdc_wait_job - Have the producer do a job for the session's owner, and wait for it until the extraction timeout
+ *
+ * return: the error of the job, ER_CDC_EXTRACTION_TIMEOUT if it was not done in time, or ER_AU_DBA_ONLY if another
+ *         connection took the session
+ *
+ *   kind(in): the job
+ *   lsa(in/out): the position; CDC_JOB_FIND sets it
+ *   time(in/out): the time CDC_JOB_FIND looks for, and the one it found; NULL for the others
+ *   request_time(in): when the request came
+ *
+ * NOTE: Called with the session locked, which is let go while it waits. A job to start from a position goes on after
+ *       the timeout: the client asks for the position again, and waits for the same job. The others are dropped, as
+ *       their result would move a session whose client was told of a failure.
+ */
+int
+cdc_wait_job (THREAD_ENTRY * thread_p, CDC_JOB_KIND kind, LOG_LSA * lsa, time_t * time_p,
+	      const struct timespec *request_time)
+{
+  const bool goes_on = kind == CDC_JOB_START || kind == CDC_JOB_RESTART;
+  struct timespec until;
+  unsigned int seq;
+  int error_code;
+
+  until = *request_time;
+  until.tv_sec += MAX (cdc_Gl.consumer.extraction_timeout, 1);
+
+  if (!goes_on || cdc_Gl.job.kind != kind || cdc_Gl.job.done || !LSA_EQ (&cdc_Gl.job.lsa, lsa))
+    {
+      cdc_drop_job ();
+      cdc_Gl.job.kind = kind;
+      LSA_COPY (&cdc_Gl.job.lsa, lsa);
+      cdc_Gl.job.time = time_p != NULL ? *time_p : 0;
+      cdc_wakeup_producer_for_job ();
+    }
+  seq = cdc_Gl.job.seq;
+
+  while (cdc_Gl.job.seq == seq && !cdc_Gl.job.done)
+    {
+      if (pthread_cond_timedwait (&cdc_Session_job_cond, &cdc_Session_state_lock, &until) == ETIMEDOUT)
+	{
+	  break;
+	}
     }
 
-end:
+  if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
+      return ER_AU_DBA_ONLY;
+    }
 
-  cdc_log ("cdc_reinitialize_queue : reinitialize end");
+  if (cdc_Gl.job.seq != seq || !cdc_Gl.job.done)
+    {
+      if (cdc_Gl.job.seq == seq && !goes_on)
+	{
+	  cdc_drop_job ();
+	}
+      return cdc_set_extraction_timeout_error (request_time);
+    }
+
+  error_code = cdc_Gl.job.error;
+  LSA_COPY (lsa, &cdc_Gl.job.lsa);
+  if (time_p != NULL)
+    {
+      *time_p = cdc_Gl.job.time;
+    }
+  return error_code;
+}
+
+/*
+ * cdc_is_call_start - Is lsa the start of the client's extraction call, which the client asks for again after the call
+ *                     failed in the middle of a LOB value?
+ *
+ * NOTE: Called with the session locked. The producer has gone on past what the client could not take, so the start of
+ *       the call is neither the start nor the end of the last bundle handed out: CDC_JOB_RESTART produces it again.
+ */
+bool
+cdc_is_call_start (const LOG_LSA * lsa)
+{
+  return !LSA_ISNULL (&cdc_Gl.consumer.call_start_lsa) && LSA_EQ (lsa, &cdc_Gl.consumer.call_start_lsa);
+}
+
+/*
+ * cdc_is_find_dropped - Did the request the producer looks for a time for give up?
+ *
+ * NOTE: A search may read a whole log volume, and the next session waits for the producer. A flashback searches in its
+ *       own request, which nobody waits for.
+ */
+static bool
+cdc_is_find_dropped (THREAD_ENTRY * thread_p)
+{
+  bool dropped;
+
+  if (thread_p == NULL || !thread_p->is_cdc_daemon)
+    {
+      return false;
+    }
+
+  cdc_session_lock ();
+  dropped = cdc_Gl.job.seq != cdc_Find_job_seq || cdc_Gl.producer.request == CDC_REQUEST_PRODUCER_TO_BE_DEAD;
+  cdc_session_unlock ();
+  return dropped;
 }
 
 /*
@@ -19552,6 +19972,11 @@ cdc_get_start_point_from_file (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * r
 	      return ER_CDC_LSA_NOT_FOUND;
 	    }
 
+	  if (cdc_is_find_dropped (thread_p))
+	    {
+	      return ER_INTERRUPTED;
+	    }
+
 	  if ((error_code = logpb_fetch_page (thread_p, &forw_lsa, LOG_CS_SAFE_READER, log_pgptr)) != NO_ERROR)
 	    {
 	      return error_code;
@@ -19660,6 +20085,11 @@ cdc_get_lsa_with_start_point (THREAD_ENTRY * thread_p, time_t * time, LOG_LSA * 
 	      return ER_CDC_LSA_NOT_FOUND;
 	    }
 
+	  if (cdc_is_find_dropped (thread_p))
+	    {
+	      return ER_INTERRUPTED;
+	    }
+
 	  if (logpb_fetch_page (thread_p, &forw_lsa, LOG_CS_SAFE_READER, log_page_p) != NO_ERROR)
 	    {
 	      return ER_FAILED;
@@ -19719,11 +20149,11 @@ cdc_session_lock_as_owner (THREAD_ENTRY * thread_p)
 }
 
 int
-cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
+cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, const struct timespec *request_time)
 {
   int rv;
 
-  int begin = 0;
+  int begin = (int) request_time->tv_sec;
   int end = 0;
 
   char *log_infos = NULL;
@@ -19736,10 +20166,16 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   char ctime_buf[CTIME_MAX];
 
-  begin = (int) time (NULL);
-
+wait_for_queue:
   while (cdc_Gl.loginfo_queue->is_empty ())
     {
+      const int remaining = cdc_request_remaining_msec (request_time);
+
+      if (remaining <= 0)
+	{
+	  return cdc_set_extraction_timeout_error (request_time);
+	}
+
       if (cdc_Gl.consumer.request == CDC_REQUEST_CONSUMER_TO_WAIT)
 	{
 	  /* The producer stopped for room after the last request had taken everything, so no request reaches the
@@ -19751,23 +20187,12 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
        * client has taken the session, what comes into the queue is its own: the request leaves it, and the consumer
        * state, alone. */
       cdc_session_unlock ();
-      sleep (1);
+      thread_sleep (MIN (remaining, 1000));
       cdc_session_lock ();
       if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
 	  return ER_AU_DBA_ONLY;
-	}
-
-      end = (int) time (NULL);
-      if ((end - begin) >= cdc_Gl.consumer.extraction_timeout)
-	{
-	  time_t elapsed = end - begin;
-
-	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CDC_EXTRACTION_TIMEOUT, 2, elapsed,
-		  cdc_Gl.consumer.extraction_timeout);
-
-	  return ER_CDC_EXTRACTION_TIMEOUT;
 	}
     }
 
@@ -19779,7 +20204,28 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
       LSA_COPY (&cdc_Gl.consumer.call_start_lsa, start_lsa);
       cdc_Gl.consumer.call_items = 0;
     }
-  cdc_update_arv_num_to_keep (thread_p, &cdc_Gl.consumer.call_start_lsa);	/* also advances cdc_Gl.arv_keep_lsa */
+  /* The start of the call stays kept, on disk, before the bundle is handed out. LOG_CS may be taken for as long as a
+   * backup copies the active log, so this request does not wait for it: the producer does, and the bundle stays in the
+   * queue if that takes too long. */
+  if (!cdc_try_advance_arv_keep_lsa (thread_p, &cdc_Gl.consumer.call_start_lsa))
+    {
+      LOG_LSA keep_from = cdc_Gl.consumer.call_start_lsa;
+      int error_code = cdc_wait_job (thread_p, CDC_JOB_KEEP, &keep_from, NULL, request_time);
+
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      if (!LSA_EQ (&cdc_Gl.consumer.next_lsa, start_lsa) || cdc_Gl.loginfo_queue->is_empty ())
+	{
+	  /* the session was let go meanwhile, and another request of the client took the bundle */
+	  if (LSA_EQ (&cdc_Gl.consumer.next_lsa, start_lsa))
+	    {
+	      goto wait_for_queue;
+	    }
+	  return cdc_set_extraction_timeout_error (request_time);
+	}
+    }
 
   cdc_Gl.consumer.lob_failed = false;
 
@@ -19875,12 +20321,7 @@ end:
     {
       cdc_log ("cdc_make_loginfo : consumer is requested to wait");
 
-      while (cdc_Gl.consumer.consumed_queue_size != 0)
-	{
-	  cdc_wakeup_producer_queue_wait ();
-	  /* give the woken producer a chance to take the lock */
-	  std::this_thread::yield ();
-	}
+      cdc_wakeup_producer_queue_wait ();
     }
 
 //  if producer status is wait, and producer queue size is over the limit 
@@ -19980,58 +20421,25 @@ cdc_free_extraction_filter ()
   return NO_ERROR;
 }
 
-/* if client request for session end, it clean up all data structure */
-int
-cdc_cleanup (THREAD_ENTRY * thread_p)
+/*
+ * cdc_end_session - End the session: the producer cleans up what it works on and gives up the archives kept for it
+ *
+ * NOTE: Called with the session locked. Does not wait for the producer, which may be waiting for LOG_CS. If the server
+ *       is killed before the producer gives the archives up, the log header still names them and they are kept until
+ *       the next session: more than needed, never less.
+ */
+void
+cdc_end_session ()
 {
-  cdc_log ("cdc_cleanup () : cleanup start");
-
-  cdc_release_arv_num_to_keep (thread_p);
-
-  if (cdc_Gl.producer.state != CDC_PRODUCER_STATE_WAIT)
-    {
-      cdc_pause_producer ();
-    }
-
-  cdc_Gl.producer.is_reset_process_lsa = true;
-
-  cdc_free_extraction_filter ();
-
-  assert (cdc_Gl.loginfo_queue != NULL);
-
-  while (!cdc_Gl.loginfo_queue->is_empty ())
-    {
-      CDC_LOGINFO_ENTRY *tmp = NULL;
-      cdc_Gl.loginfo_queue->consume (tmp);
-
-      if (tmp->log_info != NULL)
-	{
-	  free (tmp->log_info);
-	}
-
-      if (tmp != NULL)
-	{
-	  free (tmp);
-	}
-    }
-
-  cdc_Gl.consumer.consumed_queue_size = 0;
-  cdc_Gl.producer.produced_queue_size = 0;
-
-  LSA_SET_NULL (&cdc_Gl.first_loginfo_queue_lsa);
-  LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
-
-  pthread_mutex_lock (&cdc_Gl.producer.lock);
-  LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
-  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
-  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_to_lsa);
-  pthread_mutex_unlock (&cdc_Gl.producer.lock);
-
-  /*communication buffer from server to client initialization */
+  cdc_drop_job ();
+  cdc_free_job_filter ();
+  cdc_Gl.job.release_keep = true;
   cdc_cleanup_consumer ();
+  LSA_SET_NULL (&cdc_Gl.consumer.call_start_lsa);
+  LSA_SET_NULL (&cdc_Gl.consumer.call_start_keep_lsa);
+  cdc_wakeup_producer_for_job ();
 
-  cdc_log ("cdc_cleanup () : cleanup end");
-  return NO_ERROR;
+  cdc_log ("cdc_end_session () : clean up is left to the producer");
 }
 
 void
@@ -20053,8 +20461,6 @@ cdc_cleanup_consumer ()
   cdc_Gl.consumer.lob_open = false;
   cdc_Gl.consumer.lob_failed = false;
   cdc_Gl.consumer.call_items = 0;
-  LSA_SET_NULL (&cdc_Gl.consumer.call_start_lsa);
-  LSA_SET_NULL (&cdc_Gl.consumer.call_start_keep_lsa);
 }
 
 int
@@ -20063,6 +20469,14 @@ cdc_finalize ()
   int i = 0;
 
   cdc_log ("cdc_finalize () : finalize start");
+
+  if (cdc_Gl.job.release_keep)
+    {
+      /* a client was told that its session ended: do not leave its archives kept after the server stops */
+      cdc_release_arv_num_to_keep (thread_get_thread_entry_info ());
+      cdc_Gl.job.release_keep = false;
+    }
+  cdc_free_job_filter ();
 
   cdc_free_extraction_filter ();
 
@@ -20117,26 +20531,34 @@ cdc_finalize ()
   return NO_ERROR;
 }
 
-int
-cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **user, int num_user,
-		       uint64_t * classoids, int num_class, bool lob_in_pieces)
+/*
+ * cdc_begin_session - Begin a session with what the client asked for
+ *
+ * NOTE: Called with the session locked. Takes over user and classoids. The producer may still work for the session
+ *       before, or wait for LOG_CS as long as a backup copies the active log: it takes the filter when it comes to
+ *       it, before it does any job of this session.
+ */
+void
+cdc_begin_session (int max_log_item, int timeout, int all_in_cond, char **user, int num_user, uint64_t * classoids,
+		   int num_class, bool lob_in_pieces)
 {
-  /* if CDC client exits abnomaly, extraction user and classoids are not freed. 
-   * So, reconnection requires these variables to be reset */
-  cdc_free_extraction_filter ();
+  cdc_drop_job ();
+  /* call_start_lsa stays: a client that went away in the middle of a call may ask for its start again in this session,
+   * and cdc_keep_lsa_of () knows from call_start_keep_lsa which logs before it are still needed */
+  cdc_cleanup_consumer ();
 
   cdc_Gl.consumer.extraction_timeout = timeout;
   cdc_Gl.consumer.max_log_item = max_log_item;
-  cdc_Gl.producer.all_in_cond = all_in_cond;
-  cdc_Gl.producer.lob_in_pieces = lob_in_pieces;
 
-  cdc_Gl.producer.extraction_user = user;
-  cdc_Gl.producer.num_extraction_user = num_user;
-
-  cdc_Gl.producer.extraction_classoids = classoids;
-  cdc_Gl.producer.num_extraction_class = num_class;
-
-  return NO_ERROR;
+  cdc_free_job_filter ();
+  cdc_Gl.job.all_in_cond = all_in_cond;
+  cdc_Gl.job.lob_in_pieces = lob_in_pieces;
+  cdc_Gl.job.extraction_user = user;
+  cdc_Gl.job.num_extraction_user = num_user;
+  cdc_Gl.job.extraction_classoids = classoids;
+  cdc_Gl.job.num_extraction_class = num_class;
+  cdc_Gl.job.reconfigure = true;
+  cdc_wakeup_producer_for_job ();
 }
 
 static bool
