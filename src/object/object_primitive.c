@@ -926,7 +926,6 @@ static void mr_initmem_blob (void *mem, TP_DOMAIN * domain);
 static int mr_setmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value);
 static int mr_getmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
 static int mr_data_lengthmem_blob (void *memptr, TP_DOMAIN * domain, int disk);
-static int mr_index_lengthmem_blob (void *memptr, TP_DOMAIN * domain);
 static void mr_data_writemem_blob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain);
 static void mr_data_readmem_blob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size);
 static void mr_freemem_blob (void *memptr);
@@ -944,8 +943,6 @@ static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_blob (void *mem1, void *mem2, TP_
 						     int total_order, int *start_colp);
 static DB_VALUE_COMPARE_RESULT mr_cmpval_blob (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order,
 					       int *start_colp, int collation);
-static DB_VALUE_COMPARE_RESULT mr_cmpval_blob2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion,
-						int total_order, int *start_colp);
 
 static DB_VALUE_COMPARE_RESULT mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2);
 /*
@@ -18013,32 +18010,6 @@ mr_cmpval_blob (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
     }
 
   bitc = varbit_compare (string1, (int) db_get_string_size (value1), string2, (int) db_get_string_size (value2));
-  c = MR_CMP_RETURN_CODE (bitc);
-
-  return c;
-}
-
-static DB_VALUE_COMPARE_RESULT
-mr_cmpval_blob2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion, int total_order, int *start_colp)
-{
-  DB_VALUE_COMPARE_RESULT c;
-  int len1, len2, string_size;
-  int bitc;
-
-  const unsigned char *string1 = REINTERPRET_CAST (const unsigned char *, db_get_string (value1));
-  const unsigned char *string2 = REINTERPRET_CAST (const unsigned char *, db_get_string (value2));
-
-  if (string1 == NULL || string2 == NULL)
-    {
-      return DB_UNK;
-    }
-
-  string_size = (int) db_get_string_size (value1);
-  len1 = MIN (string_size, length);
-  string_size = (int) db_get_string_size (value2);
-  len2 = MIN (string_size, length);
-
-  bitc = varbit_compare (string1, len1, string2, len2);
   c = MR_CMP_RETURN_CODE (bitc);
 
   return c;

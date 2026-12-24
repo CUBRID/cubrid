@@ -2145,6 +2145,7 @@ boot_memory_trim_execute (void)
 #endif /* SERVER_MODE */
 // *INDENT-ON*
 
+#if defined (SERVER_MODE)
 /*
  * boot_tune_memory_allocator () - CBRD-28844: bound the malloc arenas by malloc_arena_max
  *
@@ -2158,15 +2159,16 @@ boot_memory_trim_execute (void)
 static void
 boot_tune_memory_allocator (void)
 {
-#if defined (SERVER_MODE) && defined (__GLIBC__)
+#if defined (__GLIBC__)
   int arena_max = prm_get_integer_value (PRM_ID_MALLOC_ARENA_MAX);
 
   if (arena_max > 0)
     {
       (void) mallopt (M_ARENA_MAX, arena_max);
     }
-#endif /* SERVER_MODE && __GLIBC__ */
+#endif /* __GLIBC__ */
 }
+#endif /* SERVER_MODE */
 
 /*
  * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, which every
