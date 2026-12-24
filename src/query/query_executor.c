@@ -18296,6 +18296,80 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
 }
 
 /*
+ * qexec_batch_gby_find () - look up the group of a row
+ *   return: NO_ERROR, or an error
+ *   ctx(in): the table
+ *   plan(in), batch(in): the chunk
+ *   r(in): the row
+ *   key(in): the place its key is read to
+ *   need_clear(in): expr_batch_keys_need_clear () of the plan
+ *   hash(out): the key's hash, when there is no group
+ *   group(out): the group, or NULL
+ */
+static inline int
+qexec_batch_gby_find (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, EXPR_BATCH_PLAN * plan,
+		      EXPR_BATCH * batch, int r, AGG_KEY_COLUMN * key, bool need_clear, unsigned int *hash,
+		      AGG_GROUP ** group)
+{
+  struct cubquery::agg_group_table * table = ctx->hash_table;
+  unsigned int packed_hash = 0;
+  bool packed;
+  int rc;
+
+  rc = expr_batch_key_load (plan, batch, r, key, hash, &packed);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  if (packed)
+    {
+      packed_hash = *hash;
+      if (table->packed == NULL)
+	{
+	  rc = qdata_group_table_packed_init (thread_p, table, qexec_hash_gby_budget (ctx));
+	  if (rc != NO_ERROR)
+	    {
+	      expr_batch_key_clear (plan, key);
+	      return rc;
+	    }
+	}
+      *group = qdata_group_table_packed_find (table, key, packed_hash);
+#if defined (NDEBUG)
+      if (*group != NULL)
+	{
+	  if (need_clear)
+	    {
+	      expr_batch_key_clear (plan, key);
+	    }
+	  return NO_ERROR;
+	}
+#else
+      AGG_GROUP *packed_group = *group;
+#endif
+      rc = expr_batch_key_unpack (plan, key, hash);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+      *group = qdata_group_table_find_columns (table, key, *hash);
+      assert (packed_group == NULL || packed_group == *group);
+      if (*group != NULL)
+	{
+	  qdata_group_table_packed_put (table, packed_hash, *group);
+	}
+    }
+  else
+    {
+      *group = qdata_group_table_find_columns (table, key, *hash);
+    }
+  if (need_clear)
+    {
+      expr_batch_key_clear (plan, key);
+    }
+  return NO_ERROR;
+}
+
+/*
  * qexec_batch_gby_consume_chunk () - qexec_batch_gby_consume ()'s chunk
  *   return: NO_ERROR, or an error
  *   st(in): the node
@@ -18338,15 +18412,10 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
       const int r = batch->sel[j];
       AGG_GROUP *group;
 
-      rc = expr_batch_key_load (plan, batch, r, st->key, &hash);
+      rc = qexec_batch_gby_find (thread_p, ctx, plan, batch, r, st->key, need_clear, &hash, &group);
       if (rc != NO_ERROR)
 	{
 	  return rc;
-	}
-      group = qdata_group_table_find_columns (ctx->hash_table, st->key, hash);
-      if (need_clear)
-	{
-	  expr_batch_key_clear (plan, st->key);
 	}
       if (group != NULL)
 	{

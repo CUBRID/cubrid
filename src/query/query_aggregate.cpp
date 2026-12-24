@@ -4209,6 +4209,8 @@ qdata_agg_hkey_eq (const void *key1, const void *key2)
 
 #define QDATA_GROUP_TABLE_SLOTS (1024)	/* at first; doubled when 3/4 are taken */
 #define QDATA_GROUP_TABLE_PIECES (8)	/* the directory's, at first; doubled */
+#define QDATA_PACKED_DIV (32)	/* the budget's part agg_group_table.packed may take */
+#define QDATA_PACKED_WAYS (8)	/* the slots a key may be in */
 
 static inline UINTPTR *
 qdata_group_table_dir (const agg_group_table *table, unsigned int gid)
@@ -4295,6 +4297,10 @@ qdata_group_table_destroy (cubthread::entry *thread_p, agg_group_table *table)
   if (table->slots != NULL)
     {
       db_private_free_and_init (thread_p, table->slots);
+    }
+  if (table->packed != NULL)
+    {
+      db_private_free_and_init (thread_p, table->packed);
     }
   if (table->dir != NULL)
     {
@@ -4416,6 +4422,7 @@ qdata_group_key_string_same (const agg_group_slab *slab, agg_group *group, int k
   const DB_VALUE *mine = qdata_group_key_value (slab, group, k);
   DB_VALUE value;
 
+  assert (col->unpacked_size == 0);
 #if defined (NDEBUG)
   if (!DB_IS_NULL (mine) && DB_VALUE_DOMAIN_TYPE (mine) == col->type && mine->data.ch.medium.size == col->size
       && memcmp (mine->data.ch.medium.buf, col->str, col->size) == 0)
@@ -4545,6 +4552,150 @@ qdata_group_table_find_columns (const agg_group_table *table, const agg_key_colu
   });
 }
 
+/*
+ * qdata_group_table_packed_init () - make the slots of the keys with a compressed string, if the budget has the room
+ *   return: NO_ERROR, or an error
+ *   table(in): the table
+ *   budget(in): the bytes the table may take
+ */
+int
+qdata_group_table_packed_init (cubthread::entry *thread_p, agg_group_table *table, UINT64 budget)
+{
+  UINT64 n = QDATA_PACKED_WAYS;
+
+  assert (table->packed == NULL);
+  while (n * 2 * sizeof (agg_slot) <= budget / QDATA_PACKED_DIV && n < (1U << 31))
+    {
+      n *= 2;
+    }
+  if (qdata_group_table_bytes (table) + n * sizeof (agg_slot) > budget)
+    {
+      return NO_ERROR;
+    }
+  table->packed = (agg_slot *) db_private_alloc (thread_p, n * sizeof (agg_slot));
+  if (table->packed == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  memset (table->packed, 0, n * sizeof (agg_slot));
+  table->packed_mask = (unsigned int) (n - 1);
+  return NO_ERROR;
+}
+
+/*
+ * qdata_group_table_packed_find () - look up a key with a compressed string by its bytes in the record
+ *   return: its group, or NULL when the key is to be looked up by its values
+ *   table(in): the table
+ *   cols(in): the key's columns
+ *   hash(in): the hash of the columns as they are
+ */
+agg_group *
+qdata_group_table_packed_find (const agg_group_table *table, const agg_key_column *cols, unsigned int hash)
+{
+  const agg_group_slab *slab = table->slab;
+  const agg_slot *slot = NULL;
+  agg_group *group;
+  int i, k;
+
+  if (table->packed == NULL)
+    {
+      return NULL;
+    }
+  for (i = 0; i < QDATA_PACKED_WAYS; i++)
+    {
+      slot = &table->packed[ (hash + i) & table->packed_mask];
+      if (slot->gid1 == 0)
+	{
+	  return NULL;
+	}
+      if (slot->hash == hash)
+	{
+	  break;
+	}
+    }
+  if (i == QDATA_PACKED_WAYS || slot->gid1 > table->n_dir)
+    {
+      return NULL;
+    }
+  group = qdata_group_table_at (table, slot->gid1 - 1);
+  if (group == NULL)
+    {
+      return NULL;
+    }
+  for (k = 0; k < slab->n_keys; k++)
+    {
+      const agg_key_column *col = &cols[k];
+
+      if (slab->keys[k].cell_type != DB_TYPE_NULL)
+	{
+	  if (!qdata_group_key_cell_same (slab, group, k, &col->cell))
+	    {
+	      return NULL;
+	    }
+	}
+      else if (col->str == NULL)
+	{
+	  if (!qdata_group_key_value_same (slab, group, k, &col->value))
+	    {
+	      return NULL;
+	    }
+	}
+      else if (col->unpacked_size == 0)
+	{
+	  if (!qdata_group_key_string_same (slab, group, k, col))
+	    {
+	      return NULL;
+	    }
+	}
+      else
+	{
+	  const DB_VALUE *mine = qdata_group_key_value (slab, group, k);
+
+	  if (DB_IS_NULL (mine) || DB_VALUE_DOMAIN_TYPE (mine) != col->type
+	      || mine->data.ch.medium.size != col->unpacked_size || mine->data.ch.medium.compressed_buf == NULL
+	      || mine->data.ch.medium.compressed_size != col->size
+	      || memcmp (mine->data.ch.medium.compressed_buf, col->str, col->size) != 0)
+	    {
+	      return NULL;
+	    }
+	}
+    }
+  return group;
+}
+
+/*
+ * qdata_group_table_packed_put () - have qdata_group_table_packed_find () find a group
+ *   return:
+ *   table(in): the table
+ *   hash(in): the hash of the bytes the group's key was looked up with
+ *   group(in): the group
+ */
+void
+qdata_group_table_packed_put (agg_group_table *table, unsigned int hash, const agg_group *group)
+{
+  agg_slot *slot;
+  int i;
+
+  if (table->packed == NULL)
+    {
+      return;
+    }
+  for (i = 0; i < QDATA_PACKED_WAYS; i++)
+    {
+      slot = &table->packed[ (hash + i) & table->packed_mask];
+      if (slot->gid1 == 0 || slot->hash == hash)
+	{
+	  break;
+	}
+    }
+  if (i == QDATA_PACKED_WAYS)
+    {
+      slot = &table->packed[hash & table->packed_mask];
+    }
+  slot->hash = hash;
+  slot->gid1 = group->gid + 1;
+}
+
 static inline bool
 qdata_group_table_slots_full (const agg_group_table *table)
 {
@@ -4566,6 +4717,10 @@ qdata_group_table_bytes (const agg_group_table *table)
 		 + (UINT64) table->n_pieces * AGG_GROUP_DIR_PIECE * sizeof (UINTPTR)
 		 + table->cap_pieces * sizeof (UINTPTR *);
 
+  if (table->packed != NULL)
+    {
+      bytes += ((UINT64) table->packed_mask + 1) * sizeof (agg_slot);
+    }
   if (slab != NULL)
     {
       bytes += qdata_slab_bytes (slab) - (slab->n_carved - slab->n_live) * slab->block_size;
