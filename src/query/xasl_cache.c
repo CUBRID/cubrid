@@ -1637,7 +1637,7 @@ xcache_charge_clone (THREAD_ENTRY * thread_p, XASL_CLONE * xclone)
       return;
     }
   (void) ATOMIC_INC_64 (&xcache_Charged_bytes, bytes);
-  info->charged_bytes = (int) bytes;
+  info->charged_bytes = bytes;
   info->charged_account = rtmem_heap_get_account (thread_p->private_heap_id);
   rtmem_account_ref (info->charged_account);
   rtmem_account_add_external_untunable (info->charged_account, bytes);
@@ -1657,8 +1657,8 @@ xcache_uncharge_clone (XASL_CLONE * xclone)
     {
       return;
     }
-  (void) ATOMIC_INC_64 (&xcache_Charged_bytes, -(INT64) info->charged_bytes);
-  rtmem_account_add_external_untunable (info->charged_account, -(int64_t) info->charged_bytes);
+  (void) ATOMIC_INC_64 (&xcache_Charged_bytes, -info->charged_bytes);
+  rtmem_account_add_external_untunable (info->charged_account, -info->charged_bytes);
   rtmem_account_unref (info->charged_account);
   info->charged_account = NULL;
   info->charged_bytes = 0;

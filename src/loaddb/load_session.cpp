@@ -293,7 +293,7 @@ namespace cubload
 	    // order batch commits, therefore wait until previous batch is committed
 	    if (!m_session.wait_for_previous_batch (m_batch_id))
 	      {
-		/* the previous batch was rolled back, and a load ends with the batches before the first failure */
+		/* the session failed before the turn of this batch: without the previous one it must not stay */
 		is_done = false;
 		xtran_server_abort (&thread_ref);
 	      }

@@ -79,7 +79,7 @@ struct xasl_unpack_info
   struct rtmem_arena *clone_arena;	/* the memory of a cached clone, this block included; NULL for other trees */
   /* what xcache_charge_clone () counted for the running clone, and in which account */
   struct rtmem_query_account *charged_account;
-  int charged_bytes;
+  int64_t charged_bytes;
   bool index_stream;		/* a filter or function index predicate or expression: its domains need not describe its
 				 * values (stx_decide_stream_compare) */
   /* CBRD-27817: the domains the compilation left to the values (stx_unpack_domain) and the first one's type */

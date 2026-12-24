@@ -107,7 +107,7 @@ namespace cubload
 		      load_status &status);
 
       void wait_for_completion ();
-      /* false when the previous batch was not committed: the session failed */
+      /* false when the session failed before the previous batch was committed */
       bool wait_for_previous_batch (batch_id id);
       void notify_batch_done (batch_id id);
       void notify_batch_done_and_register_tran_end (batch_id id, int tran_index);
