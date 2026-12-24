@@ -32,7 +32,7 @@
  *   return: PT_NODE *
  *   parser(in): parser environment
  *   node(in): possible query
- *   arg(in): bool, true if the statement is an INSERT, REPLACE or MERGE
+ *   arg(in): the SELECT whose rows are the result of the statement, or NULL
  *   continue_walk(in):
  *   
  *   Steps:
@@ -120,7 +120,7 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
       orderby_for_p = &node->info.query.orderby_for;
 
       qo_rewrite_index_hints (parser, node);
-      qo_remove_unobservable_derived_order_by (parser, node, arg != NULL && *(bool *) arg);
+      qo_remove_unobservable_derived_order_by (parser, node, node == (PT_NODE *) arg);
 
       break;
 
@@ -744,18 +744,13 @@ qo_rewrite_queries_post (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int
  *   return: void
  *   parser(in): parser environment
  *   statement(in): select tree to optimize
+ *   is_statement_result(in): the rows of the query are the result of the statement the user ran
  *
  * Note: rewrite only if optimization is enabled
  */
 PT_NODE *
-mq_rewrite (PARSER_CONTEXT * parser, PT_NODE * statement)
+mq_rewrite (PARSER_CONTEXT * parser, PT_NODE * statement, bool is_statement_result)
 {
-  /* the source of a remote INSERT or MERGE and the query a MERGE runs come here as a query of their own */
-  bool writes_rows = (statement != NULL
-		      && (statement->node_type == PT_INSERT || statement->node_type == PT_MERGE
-			  || (PT_IS_QUERY (statement) && statement->info.query.flag.is_insert_select)
-			  || (statement->node_type == PT_SELECT
-			      && PT_SELECT_INFO_IS_FLAGED (statement, PT_SELECT_INFO_IS_MERGE_QUERY))));
-
-  return parser_walk_tree (parser, statement, qo_rewrite_queries, &writes_rows, qo_rewrite_queries_post, NULL);
+  return parser_walk_tree (parser, statement, qo_rewrite_queries, is_statement_result ? statement : NULL,
+			   qo_rewrite_queries_post, NULL);
 }

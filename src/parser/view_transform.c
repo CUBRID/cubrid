@@ -12024,6 +12024,7 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
   PT_NODE *next;
   int err = NO_ERROR;
   bool strict = true;
+  bool is_statement_result;
 
   if (!node)
     {
@@ -12044,6 +12045,12 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
+      /* a subquery evaluated on its own, as for a trigger, and the query built for a DML statement come here too */
+      is_statement_result = (node->info.query.is_subquery == PT_MISC_NONE
+			     && !(node->node_type == PT_SELECT
+				  && PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_IS_MERGE_QUERY
+							       | PT_SELECT_INFO_IS_UPD_DEL_QUERY)));
+
       /* count the number of CTE references, except for the with clause. */
       node = parser_walk_tree (parser, node, mq_count_cte_references, NULL, pt_continue_walk, NULL);
       node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
@@ -12084,7 +12091,7 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 
 	  /* mq_optimize works for queries only. Queries generated for update, insert or delete will go thru this path
 	   * when mq_translate is called, so will still get this optimization step applied. */
-	  node = mq_rewrite (parser, node);
+	  node = mq_rewrite (parser, node, is_statement_result);
 
 	  /* repeat for constant folding */
 	  if (node)
@@ -12132,7 +12139,7 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 
       if (node)
 	{
-	  node = mq_rewrite (parser, node);
+	  node = mq_rewrite (parser, node, false);
 	  if (node->node_type == PT_MERGE && parser->flag.is_skip_auto_parameterize == 0)
 	    {
 	      mq_auto_param_merge_clauses (parser, node);
