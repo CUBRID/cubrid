@@ -460,6 +460,12 @@ hb_add_timeval (struct timeval *tv_p, unsigned int msec)
 
   tv_p->tv_sec += (msec / 1000);
   tv_p->tv_usec += ((msec % 1000) * 1000);
+  if (tv_p->tv_usec >= 1000000)
+    {
+      /* hb_compare_timeval () compares tv_sec first. without the carry, the time comes at the next second */
+      tv_p->tv_sec++;
+      tv_p->tv_usec -= 1000000;
+    }
 }
 
 /*
@@ -2297,8 +2303,10 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 		snprintf (hb_Master_host_name, sizeof (node->host_name), "%s", node->host_name);
 	      }
 
+	    /* the requests sent while the node was unknown do not count. otherwise the next hb_cluster_calc_score () would
+	     * change the state of the node that has just come back to unknown again. */
+	    node->heartbeat_gap = (node->state == HB_NSTATE_UNKNOWN) ? 0 : MAX (0, (node->heartbeat_gap - 1));
 	    node->state = hb_state;
-	    node->heartbeat_gap = MAX (0, (node->heartbeat_gap - 1));
 	    gettimeofday (&node->last_recv_hbtime, NULL);
 	  }
 	else
