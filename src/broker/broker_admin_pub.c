@@ -455,6 +455,12 @@ admin_start_cmd (T_BROKER_INFO * br_info, int br_num, int master_shm_id, bool ac
 	  if (shm_br->br_info[i].shard_flag == ON && res == 0)
 	    {
 	      res = check_shard_conn (shm_as_p, shm_proxy_p);
+#if !defined(WINDOWS)
+	      if (res < 0)
+		{
+		  broker_print_console_hint (shm_br->br_info[i].name);
+		}
+#endif
 	    }
 
 	  if (res < 0)
@@ -843,6 +849,9 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
     {
       snprintf_dots_truncate (admin_err_msg, ADMIN_ERR_MSG_SIZE, "Could not start the application server: %s\n",
 			      shm_appl->appl_server_name);
+#if !defined(WINDOWS)
+      broker_print_console_hint (shm_br->br_info[br_index].name);
+#endif
       goto restart_error;
     }
 
@@ -1070,6 +1079,12 @@ admin_on_cmd (int master_shm_id, const char *broker_name)
 	      if (shm_br->br_info[i].shard_flag == ON && res == 0)
 		{
 		  res = check_shard_conn (shm_as_p, shm_proxy_p);
+#if !defined(WINDOWS)
+		  if (res < 0)
+		    {
+		      broker_print_console_hint (shm_br->br_info[i].name);
+		    }
+#endif
 		}
 	    }
 	  break;
@@ -3319,6 +3334,9 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
 	      if (ut_is_appl_server_ready (as_info_p->pid, &as_info_p->service_ready_flag) == false)
 		{
 		  sprintf (admin_err_msg, "%s: failed to run appl server. \n", br_info->name);
+#if !defined(WINDOWS)
+		  broker_print_console_hint (br_info->name);
+#endif
 		  res = -1;
 		  goto end;
 		}
@@ -3361,6 +3379,9 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
   if (i == broker_check_loop_count)
     {
       sprintf (admin_err_msg, "%s: unknown error", br_info->name);
+#if !defined(WINDOWS)
+      broker_print_console_hint (br_info->name);
+#endif
       res = -1;
     }
 
@@ -3582,7 +3603,19 @@ as_activate (T_SHM_BROKER * shm_br, T_BROKER_INFO * br_info, T_SHM_APPL_SERVER *
 
   if (br_info->shard_flag == OFF)
     {
-      (void) ut_is_appl_server_ready (pid, &as_info->service_ready_flag);
+      bool is_ready = ut_is_appl_server_ready (pid, &as_info->service_ready_flag);
+#if !defined(WINDOWS)
+      static const T_BROKER_INFO *hint_shown = NULL;
+
+      /* once for a broker: each of its application servers would repeat it */
+      if (!is_ready && hint_shown != br_info)
+	{
+	  hint_shown = br_info;
+	  broker_print_console_hint (br_info->name);
+	}
+#else
+      (void) is_ready;
+#endif
     }
 
   as_info->pid = pid;

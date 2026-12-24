@@ -1436,6 +1436,11 @@ main (int argc, char **argv)
   const char *msg_format;
   bool util_config_ret;
 
+#if !defined(WINDOWS)
+  /* before anything is opened: process_redirect_console () replaces the standard descriptors later (CBRD-27443) */
+  process_fill_stdio ();
+#endif
+
   if (utility_initialize () != NO_ERROR)
     {
       return EXIT_FAILURE;

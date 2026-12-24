@@ -41,9 +41,9 @@ EXPORT_IMPORT void terminate_process (const int pid);
  * child before exec, or a function that does both (create_background_process (), process_open_write_pipe ()).
  */
 
-/* set by the cubrid utility in every background process it starts, and by a cub_master that makes itself a daemon;
- * their children inherit it. the master and the server that have it move their own standard output and error to a
- * console log once they are ready (process_redirect_console). */
+/* set by the cubrid utility in every background process that it does not wait for, and by a cub_master that makes itself
+ * a daemon; their children inherit it. the master and the server that have it move their own standard output and error
+ * to a console log once they are ready (process_redirect_console). */
 #define PROCESS_BACKGROUND_ENV "CUBRID_BACKGROUND_PROCESS"
 
 typedef struct process_detach_info PROCESS_DETACH_INFO;
@@ -57,6 +57,7 @@ EXPORT_IMPORT void process_detach_prepare (PROCESS_DETACH_INFO * info, const cha
 EXPORT_IMPORT void process_detach_child (const PROCESS_DETACH_INFO * info);
 EXPORT_IMPORT char *process_console_path (char *path, size_t size, const char *console_name);
 EXPORT_IMPORT bool process_is_background (void);
+EXPORT_IMPORT void process_fill_stdio (void);
 EXPORT_IMPORT void process_set_console_name (const char *console_name);
 EXPORT_IMPORT const char *process_get_console_name (void);
 EXPORT_IMPORT int process_redirect_console (void);

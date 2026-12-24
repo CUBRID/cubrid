@@ -358,6 +358,7 @@ static int us_hb_utils_stop (HA_CONF * ha_conf, const char *db_name, const char 
 static int us_hb_server_start (HA_CONF * ha_conf, const char *db_name);
 static int us_hb_server_stop (HA_CONF * ha_conf, const char *db_name);
 
+static void us_hb_print_console_hint (const char *util_name);
 static int us_hb_process_start (HA_CONF * ha_conf, const char *db_name, bool check_result);
 static int us_hb_process_stop (HA_CONF * ha_conf, const char *db_name);
 
@@ -4135,6 +4136,23 @@ us_hb_server_stop (HA_CONF * ha_conf, const char *db_name)
   return status;
 }
 
+/*
+ * us_hb_print_console_hint - tell where the output of a utility that ended right after its start is (CBRD-27443)
+ *
+ * return: none
+ *
+ *      util_name(in): copylogdb or applylogdb
+ */
+static void
+us_hb_print_console_hint (const char *util_name)
+{
+  char name[PATH_MAX];
+  char path[PATH_MAX];
+
+  snprintf (name, sizeof (name), "*_%s_console.log", util_name);
+  fprintf (stderr, "See %s for the output of %s.\n", process_console_path (path, sizeof (path), name), util_name);
+}
+
 static int
 us_hb_process_start (HA_CONF * ha_conf, const char *db_name, bool check_result)
 {
@@ -4184,6 +4202,8 @@ us_hb_process_start (HA_CONF * ha_conf, const char *db_name, bool check_result)
 	  da_get (pids, i, &pid);
 	  if (is_terminated_process (pid))
 	    {
+	      us_hb_print_console_hint (UTIL_COPYLOGDB);
+	      us_hb_print_console_hint (UTIL_APPLYLOGDB);
 	      status = ER_GENERIC_ERROR;
 	      break;
 	    }
@@ -4327,6 +4347,7 @@ us_hb_process_copylogdb (int command_type, HA_CONF * ha_conf, const char *db_nam
 	      if (is_terminated_process (pid))
 		{
 		  (void) us_hb_copylogdb_stop (ha_conf, db_name, node_name, remote_host);
+		  us_hb_print_console_hint (UTIL_COPYLOGDB);
 		  status = ER_GENERIC_ERROR;
 		  break;
 		}
@@ -4412,6 +4433,7 @@ us_hb_process_applylogdb (int command_type, HA_CONF * ha_conf, const char *db_na
 	      if (is_terminated_process (pid))
 		{
 		  (void) us_hb_applylogdb_stop (ha_conf, db_name, node_name, remote_host);
+		  us_hb_print_console_hint (UTIL_APPLYLOGDB);
 		  status = ER_GENERIC_ERROR;
 		  break;
 		}

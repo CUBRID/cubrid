@@ -350,6 +350,21 @@ broker_detach_prepare (PROCESS_DETACH_INFO * info, const char *broker_name)
 }
 
 /*
+ * broker_print_console_hint () - tell where the output of a broker process that did not start is (CBRD-27443)
+ *   broker_name(in): broker (or gateway)
+ */
+void
+broker_print_console_hint (const char *broker_name)
+{
+  char console_name[PATH_MAX];
+  char path[PATH_MAX];
+
+  (void) broker_console_name (console_name, sizeof (console_name), broker_name);
+  fprintf (stderr, "%s: a process did not start. See %s for its output.\n", broker_name,
+	   process_console_path (path, sizeof (path), console_name));
+}
+
+/*
  * broker_console_name () - console log of a broker relative to the log directory
  *   return: console_name
  *   console_name(out): buffer

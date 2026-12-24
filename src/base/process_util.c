@@ -44,6 +44,7 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <signal.h>
+#include <time.h>
 
 #include "environment_variable.h"
 #include "error_code.h"
@@ -471,9 +472,9 @@ static void process_close_from (unsigned int first, unsigned int limit);
 static void process_drop_inherited (const PROCESS_DETACH_INFO * info, bool keep_stdin);
 static void process_prepare_console (const char *path);
 static void process_rotate_console_path (const char *path);
+static bool process_lock_console (int fd);
 static int process_open_console (const char *path);
 static void process_dup_console (const char *path);
-static void process_null_stdio (void);
 
 /*
  * process_console_path () - path of a console log under $CUBRID/log
@@ -585,6 +586,35 @@ process_rotate_console_path (const char *path)
 }
 
 /*
+ * process_lock_console () - take a shared lock on a console log
+ *   return: true if the lock is held
+ *   fd(in): descriptor of the log
+ *
+ * Note: async-signal-safe. Whoever moves the log holds the exclusive lock only for a rename. Anyone who can read the log
+ *       can hold it longer, and that must not stop a server or a child, so this gives up after a second.
+ */
+static bool
+process_lock_console (int fd)
+{
+  struct timespec interval = { 0, 10 * 1000 * 1000 };
+  int retry;
+
+  for (retry = 0; retry < 100; retry++)
+    {
+      if (flock (fd, LOCK_SH | LOCK_NB) == 0)
+	{
+	  return true;
+	}
+      if (errno != EWOULDBLOCK && errno != EINTR)
+	{
+	  return false;
+	}
+      (void) nanosleep (&interval, NULL);
+    }
+  return false;
+}
+
+/*
  * process_open_console () - open a console log for writing
  *   return: descriptor that holds a shared lock on the log, or -1
  *   path(in): console log
@@ -603,7 +633,7 @@ process_open_console (const char *path)
     {
       /* O_RDWR: a shared lock needs a readable descriptor on NFS */
       fd = open (path, O_RDWR | O_CREAT | O_APPEND, 0664);
-      if (fd < 0 || flock (fd, LOCK_SH) != 0 || retry >= 3)
+      if (fd < 0 || !process_lock_console (fd) || retry >= 3)
 	{
 	  return fd;
 	}
@@ -674,7 +704,7 @@ process_drop_inherited (const PROCESS_DETACH_INFO * info, bool keep_stdin)
   process_close_from (STDERR_FILENO + 1, info->fd_limit);
 
   /* a closed 0, 1 or 2 would be taken by the next open and receive the output meant for it */
-  process_null_stdio ();
+  process_fill_stdio ();
 
   fd = keep_stdin ? -1 : open ("/dev/null", O_RDONLY);
   if (fd >= 0)
@@ -785,10 +815,13 @@ process_close_from (unsigned int first, unsigned int limit)
 }
 
 /*
- * process_null_stdio () - open /dev/null on a closed standard descriptor
+ * process_fill_stdio () - open /dev/null on a closed standard descriptor
+ *
+ * Note: async-signal-safe. A process that calls process_redirect_console () must have the three descriptors open before
+ *       it opens anything else. Otherwise a log or a socket gets the number of one of them, and the redirection closes it.
  */
-static void
-process_null_stdio (void)
+void
+process_fill_stdio (void)
 {
   int fd;
 
