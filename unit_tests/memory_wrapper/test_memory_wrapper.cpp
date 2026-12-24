@@ -38,11 +38,15 @@ namespace
     int value;
   };
 
+  /* the constructor stores its object here, so that the compiler cannot remove the allocation */
+  void *volatile last_object;
+
   template <std::size_t Alignment>
   struct alignas (Alignment) throwing_object
   {
     explicit throwing_object (bool is_thrown)
     {
+      last_object = this;
       if (is_thrown)
 	{
 	  throw std::runtime_error ("constructor");
@@ -62,8 +66,14 @@ namespace
   std::size_t
   get_heap_usage (void)
   {
+#if defined (__GLIBC__) && __GLIBC_PREREQ (2, 33)
+    /* mallinfo () is deprecated there */
+    struct mallinfo2 info = mallinfo2 ();
+    return info.uordblks + info.hblkhd;
+#else
     struct mallinfo info = mallinfo ();
     return (std::size_t) (unsigned int) info.uordblks + (std::size_t) (unsigned int) info.hblkhd;
+#endif
   }
 
   template <typename T>
