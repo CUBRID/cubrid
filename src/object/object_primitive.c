@@ -10151,14 +10151,15 @@ pr_peek_compressed_string (char *disk, DB_VALUE * value, const struct tp_domain 
   if (type == DB_TYPE_CHAR)
     {
       db_make_char (value, domain->precision, buf.ptr, size, TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
-      /* padded to its precision before it was compressed, as mr_readval_char_internal () sets it */
-      value->data.ch.medium.length = domain->precision;
     }
   else
     {
       db_make_varchar (value, domain->precision, buf.ptr, size, TP_DOMAIN_CODESET (domain),
 		       TP_DOMAIN_COLLATION (domain));
     }
+  /* set, or db_get_string_length () counts the characters of the compressed bytes. A CHAR has just that many; a VARCHAR
+   * has no more, and what writes the value does not look at it */
+  value->data.ch.medium.length = domain->precision;
   value->need_clear = false;
   db_set_compressed_string (value, buf.ptr, compressed_size, false);
   return true;
