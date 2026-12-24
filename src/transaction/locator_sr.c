@@ -40,6 +40,8 @@
 #include "replication.h"
 
 #include "boot_sr.h"
+#include "schema_system_catalog_constants.h"
+#include "server_support.h"
 #include "btree_load.h"
 #include "critical_section.h"
 #include "dbtype.h"
@@ -221,6 +223,9 @@ static int locator_repl_get_payload (LC_COPYAREA * area, LC_COPYAREA_ONEOBJ * ob
 static int locator_repl_check_key (THREAD_ENTRY * thread_p, const OID * class_oid, const DB_VALUE * key_value,
 				   const char *metadata, int metadata_length, BTID * btid);
 static int locator_repl_get_prior_value (DB_VALUE * prior_value, RECDES * recdes);
+#if defined (SERVER_MODE)
+static bool locator_repl_is_refused_on_active (THREAD_ENTRY * thread_p, const LC_COPYAREA_ONEOBJ * obj);
+#endif /* SERVER_MODE */
 static void locator_repl_add_error_to_copyarea (LC_COPYAREA ** copy_area, RECDES * recdes, LC_COPYAREA_ONEOBJ * obj,
 						DB_VALUE * key_value, int err_code, const char *err_msg);
 
@@ -10462,6 +10467,46 @@ invalid:
   return ER_HA_GENERIC_ERROR;
 }
 
+#if defined (SERVER_MODE)
+/*
+ * locator_repl_is_refused_on_active () - whether an active server refuses an object sent by the log applier
+ *
+ * return: true if the object must not be applied
+ *
+ *   obj(in): the object
+ *
+ * Note: While this server is active, the applier can only have log that was not applied before the server became
+ *       active, such as changes the old active node committed but did not send before a failover. The rows may be
+ *       newer here, so they are refused, except:
+ *       - an issue or a write-back of a serial: it reaches the log without a commit, so a failover with no lost
+ *         commit leaves it too. serial_repl_prepare () does not take it.
+ *         An INCR () or DECR () reaches the log the same way but is refused: its image is a whole row.
+ *       - the applier's own marker of an applied transaction, which it writes with the rows of the transaction.
+ */
+static bool
+locator_repl_is_refused_on_active (THREAD_ENTRY * thread_p, const LC_COPYAREA_ONEOBJ * obj)
+{
+  char *class_name = NULL;
+  bool is_marker;
+
+  if (oid_is_serial (&obj->class_oid) && (LC_ONEOBJ_HAS_PRIOR_VALUE (obj) || LC_ONEOBJ_IS_SERIAL_ISSUE (obj)))
+    {
+      return false;
+    }
+
+  if (heap_get_class_name (thread_p, &obj->class_oid, &class_name) != NO_ERROR || class_name == NULL)
+    {
+      er_clear ();
+      return true;
+    }
+
+  is_marker = (strcmp (class_name, CT_HA_APPLIED_TX_MARKER_NAME) == 0);
+  free_and_init (class_name);
+
+  return !is_marker;
+}
+#endif /* SERVER_MODE */
+
 /*
  * xlocator_force () - Updates objects sent by log applier
  *
@@ -10528,6 +10573,17 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
       db_make_null (&key_value);
 
       obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
+
+#if defined (SERVER_MODE)
+      /* checked for each row, as a forced change of the state can come during the call */
+      if (css_ha_server_state () == HA_SERVER_STATE_ACTIVE && locator_repl_is_refused_on_active (thread_p, obj))
+	{
+	  /* The call fails as a whole: a row error would be skipped, and the applier would pass the transaction. */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_REPL_REFUSED_ON_ACTIVE, 0);
+	  error_code = ER_HA_REPL_REFUSED_ON_ACTIVE;
+	  goto exit_on_error;
+	}
+#endif /* SERVER_MODE */
 
       int oos_attrid = NULL_ATTRID;
       if (LC_IS_FLUSH_OOS_ITEM (obj->operation))

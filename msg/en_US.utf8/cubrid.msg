@@ -1612,7 +1612,9 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1455 The stored DEFAULT expression of "%1$s" cannot be restored.
 
-1456 Last Error
+1456 This server is active, so it does not apply replicated changes: the log of another node has changes that this server did not apply, and applying them now could overwrite newer changes. Compare the data and rebuild the other node from this one before this server restarts or becomes standby, as it would then apply them. Until then, applylogdb waits and the copied log grows.
+
+1457 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
