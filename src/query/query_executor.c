@@ -19655,12 +19655,31 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 		}
 	      else
 		{
+		  int err_before = er_errid_if_has_error ();
+
 		  error =
 		    qexec_evaluate_aggregates_optimize (thread_p, buildvalue->agg_list, xasl->spec_list,
 							&is_scan_needed);
+		  if (err_before == NO_ERROR && er_errid_if_has_error () == ER_INTERRUPTED)
+		    {
+		      /* the check that raised it took the request to cancel: reading the rows would not see it again */
+		      return S_ERROR;
+		    }
 		  if (error != NO_ERROR)
 		    {
+		      /* it stopped before it took the value of any aggregate */
+		      for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+			{
+			  agg_ptr->is_answered = false;
+			}
 		      is_scan_needed = true;
+		    }
+		  if (is_scan_needed && err_before == NO_ERROR && er_errid_if_has_error () != NO_ERROR)
+		    {
+		      /* The rows answer what the statistics or an index did not (MAX gives up when it cannot latch the
+		       * previous leaf at once, ER_DESC_ISCAN_ABORTED): the error is not the query's, and opening the
+		       * next partition asserts that there is none. */
+		      er_clear ();
 		    }
 		}
 	    }
@@ -41468,7 +41487,12 @@ qexec_evaluate_partition_aggregates (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE *
 	{
 	  agg_ptr->is_answered = false;
 	  *is_scan_needed = true;
-	  goto cleanup;
+	  if (er_errid () == ER_INTERRUPTED)
+	    {
+	      goto cleanup;
+	    }
+	  /* only this aggregate needs the rows: go on, so that none after it keeps is_answered without a value */
+	  error = NO_ERROR;
 	}
       i++;
     }
@@ -41714,6 +41738,10 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 	    {
 	      agg_ptr->is_answered = false;
 	      *is_scan_needed = true;
+	      if (er_errid () == ER_INTERRUPTED)
+		{
+		  return ER_INTERRUPTED;
+		}
 	    }
 	}
     }
