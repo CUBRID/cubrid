@@ -2455,11 +2455,16 @@ ldr_collect_fk_checks (const load_args &args, const std::vector<std::string> &lo
       /* the check runs with the authorization disabled, but the keys of rows the user may not read are not shown */
       int au_save = 0;
       AU_SAVE_AND_ENABLE (au_save);
-      const bool is_key_shown = (load_has_authorization (sm_ch_name ((MOBJ) class_), AU_SELECT) == NO_ERROR);
+      error = load_has_authorization (sm_ch_name ((MOBJ) class_), AU_SELECT);
       AU_RESTORE (au_save);
-      if (!is_key_shown)
+      const bool is_key_shown = (error == NO_ERROR);
+      if (error == ER_AU_SELECT_FAILURE || error == ER_AU_AUTHORIZATION_FAILURE)
 	{
 	  er_clear ();
+	}
+      else if (error != NO_ERROR)
+	{
+	  return error;
 	}
 
       for (SM_CLASS_CONSTRAINT *cons = class_->constraints; cons != NULL; cons = cons->next)
@@ -2623,15 +2628,16 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
   const int old_wait_msecs = tran_reset_wait_times (LOAD_FK_CHECK_LOCK_WAIT_MSECS);
 
   error = ldr_collect_fk_checks (args, loaded_classes, checks);
-  while ((ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT) && !interrupt_query)
+  while (ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT)
     {
       er_clear ();
       checks.clear ();
       error = db_abort_transaction ();
-      if (error == NO_ERROR)
+      if (error != NO_ERROR || interrupt_query)
 	{
-	  error = ldr_collect_fk_checks (args, loaded_classes, checks);
+	  break;
 	}
+      error = ldr_collect_fk_checks (args, loaded_classes, checks);
     }
   if (error == NO_ERROR && !checks.empty ())
     {
