@@ -14808,7 +14808,8 @@ pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name)
  * The AS clause of DBLINK () may rename the remote columns. Its names match the remote
  * columns by position. A pushed correlated key is sent with the local name, so the remote
  * must have that name at that position and nowhere else. Otherwise the remote does not
- * know the name, or filters another column.
+ * know the name, or filters another column. The remote codeset lookup of the key goes by
+ * the same name, so it also relies on the name being unique at the remote.
  */
 bool
 pt_dblink_is_remote_col_name (PT_NODE * dblink, const char *col_name)
