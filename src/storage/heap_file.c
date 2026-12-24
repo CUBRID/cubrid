@@ -26494,8 +26494,20 @@ heap_bestspace_daemon_init (void)
       heap_Bestspace_daemon_context_manager = NULL;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  heap_Bestspace_daemon = cubthread::get_manager ()->create_daemon (looper, task, "heap-bestspace",
-								    heap_Bestspace_daemon_context_manager);
+  /* *INDENT-OFF* */
+  int error_code = cubmem::catch_alloc_error ([&]
+    {
+      heap_Bestspace_daemon = cubthread::get_manager ()->create_daemon (looper, task, "heap-bestspace",
+                                                                        heap_Bestspace_daemon_context_manager);
+    }, sizeof (cubthread::daemon));
+  /* *INDENT-ON* */
+  if (error_code != NO_ERROR)
+    {
+      delete task;
+      delete heap_Bestspace_daemon_context_manager;
+      heap_Bestspace_daemon_context_manager = NULL;
+      return error_code;
+    }
   if (heap_Bestspace_daemon == NULL)
     {
       /* no thread entry left: the maps work without the daemon */
