@@ -5306,8 +5306,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_SERVER | PRM_HIDDEN),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.i = 2048}},
-   {false, {.i = 2048}},
+   {false, {.i = 256}},
+   {false, {.i = 256}},
    {false, {.i = INT_MAX}},
    {false, {.i = 0}},
    (char *) NULL,
@@ -5329,13 +5329,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_FOR_SESSION),
    PRM_KEYWORD,
    PRM_CLEAR_DYNAMIC_FLAG,
-#if !defined(NDEBUG)
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
-#else
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-#endif
    {false, {.i = INDEX_SORT_METHOD_COMPARE}}, {false, {.i = INDEX_SORT_METHOD_AUTO}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -11152,7 +11147,7 @@ prm_tune_parameters (void)
       /* slot. apply the rule of the concurrency slot daemon at run time: raise both values to the core count, and */
       /* keep max_request_worker at least max_request_concurrency. max_request_worker is an absolute lazy hard cap. */
       /* keep its default at CSS_MAX_CLIENT_COUNT. the worker pool approaches it with bounded pool-wide growth and */
-      /* reserves a small portion for blocking continuations. */
+      /* reserves small portions for blocking continuations and for lock owners. */
       request_concurrency = (size_t) PRM_GET_INT (max_request_concurrency_prm->value);
       request_worker = (size_t) PRM_GET_INT (max_request_worker_prm->value);
       cubthread::tune_request_parameters ((size_t) system_cpu_count, CSS_MAX_CLIENT_COUNT, request_concurrency,

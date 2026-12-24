@@ -150,6 +150,13 @@ static int ha_Log_applier_state_num = 0;
 using css_request_worker_pool_t = worker_pool_type<cubthread::stats_t::on, cubthread::pool_t::elastic>;
 static css_request_worker_pool_t *css_Server_request_worker_pool = NULL;
 
+static bool
+css_is_lock_owner (CSS_CONN_ENTRY &conn)
+{
+  int tran_index = conn.get_tran_index ();
+  return tran_index != NULL_TRAN_INDEX && lock_is_tran_waited_for (tran_index);
+}
+
 class css_server_task : public cubthread::entry_task
 {
 public:
@@ -164,6 +171,11 @@ public:
   void execute (context_type &thread_ref) override final;
 
   // retire not overwritten; task is automatically deleted
+
+  bool is_lock_owner (void) const override final
+  {
+    return css_is_lock_owner (m_conn);
+  }
 
 private:
   CSS_CONN_ENTRY &m_conn;
@@ -2279,13 +2291,6 @@ css_get_current_conn_entry (void)
 void
 css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_options options)
 {
-  int tran_index = conn_ref.get_tran_index ();
-  if (options.admission == cubthread::task_admission::regular && tran_index != NULL_TRAN_INDEX
-      && lock_is_tran_waited_for (tran_index))
-    {
-      options.admission = cubthread::task_admission::lock_owner;
-    }
-
   // push the task
   //
   // note: cores are partitioned by connection index. this is particularly important in order to avoid having tasks
@@ -2398,7 +2403,8 @@ css_run_one_request (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
  *   thread_ref(in):
  *   conn_ref(in):
  *
- * Note: 1. Stop on shutdown or when this connection's core has queued work.
+ * Note: 1. Stop on shutdown, when this connection's core has queued work, or while lock owners need workers of
+ *          their own and this connection's transaction is not one.
  *       2. Wait up to the window through worker::eager_poll_and_receive ().
  *       3. Run what came in, resetting the thread before each request.
  *       4. Call worker::eager_finish (), then wait again unless step 2 said to stop.
@@ -2419,7 +2425,7 @@ css_eager_receive_loop (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
 
   for (;;)
     {
-      /* STEP 1. Stop on shutdown or when this connection's core has queued work. */
+      /* STEP 1. Stop on shutdown, when this connection's core has queued work, or for other lock owners. */
       if (thread_ref.shutdown)
 	{
 	  return;
@@ -2427,6 +2433,11 @@ css_eager_receive_loop (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
       if (css_Server_request_worker_pool->has_queued_task_on_core (static_cast<size_t> (conn_ref.idx)))
 	{
 	  /* work waiting on this connection's core outranks this thread's wait */
+	  return;
+	}
+      if (css_Server_request_worker_pool->has_lock_owner_worker () && !css_is_lock_owner (conn_ref))
+	{
+	  /* this may be one of their workers, whose place is for the next lock owner once the transaction has ended */
 	  return;
 	}
 
