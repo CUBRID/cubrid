@@ -1451,7 +1451,6 @@ vacuum_boot (THREAD_ENTRY * thread_p)
 
   vacuum_Is_booted = true;
 
-#if defined (SERVER_MODE)
   if (FI_INSERTED (FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK))
     {
       const LOG_PAGEID stop_pageid = log_Gl.prior_info.prior_lsa.load ().pageid + 2 * vacuum_Data.log_block_npages;
@@ -1476,9 +1475,19 @@ vacuum_boot (THREAD_ENTRY * thread_p)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return ER_GENERIC_ERROR;
     }
-#endif /* SERVER_MODE */
 
   return NO_ERROR;
+}
+
+/*
+ * vacuum_is_booted () - Has vacuum_boot () loaded vacuum data, and vacuum_stop_master () not run since?
+ *
+ * return : true if vacuum is booted.
+ */
+bool
+vacuum_is_booted (void)
+{
+  return vacuum_Is_booted;
 }
 
 void
