@@ -252,6 +252,7 @@ static DB_AUTH mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE *
 static DB_AUTH mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB_AUTH * column_auth);
 static void mq_set_union_query (PARSER_CONTEXT * parser, PT_NODE * statement, PT_MISC_TYPE is_union);
 static PT_NODE *mq_flatten_union (PARSER_CONTEXT * parser, PT_NODE * statement);
+static PT_NODE *mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE_INFO * info);
 static PT_NODE *mq_rewrite_agg_names (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_rewrite_agg_names_post (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static bool mq_conditionally_add_objects (PARSER_CONTEXT * parser, PT_NODE * flat, DB_OBJECT *** classes, int *index,
@@ -1150,6 +1151,51 @@ mq_flatten_union (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * mq_push_expr_to_derived() - appends an expression to the select list of the derived table and returns the name
+ *                             of the new derived column that replaces it
+ *   return: the name node
+ *   parser(in):
+ *   node(in): the expression; it moves to the derived select list
+ *   info(in):
+ */
+static PT_NODE *
+mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE_INFO * info)
+{
+  PT_NODE *derived_select = info->derived_select;
+  PT_NODE *new_from = info->new_from;
+  PT_NODE *node_next, *data_type, *temp;
+  PT_TYPE_ENUM type;
+  int line_no, col_no, is_hidden_column;
+  int i;
+
+  node_next = node->next;
+  type = node->type_enum;
+  data_type = parser_copy_tree_list (parser, node->data_type);
+
+  node->next = NULL;
+  for (i = 0, temp = derived_select->info.query.q.select.list; temp; temp = temp->next, i++)
+    ;				/* empty */
+
+  derived_select->info.query.q.select.list = parser_append_node (node, derived_select->info.query.q.select.list);
+  line_no = node->line_number;
+  col_no = node->column_number;
+  is_hidden_column = node->flag.is_hidden_column;
+  node = pt_name (parser, mq_generate_name (parser, "a", &i));
+  node->info.name.meta_class = PT_NORMAL;
+  node->info.name.spec_id = new_from->info.spec.id;
+  node->next = node_next;
+  node->type_enum = type;
+  node->data_type = data_type;
+  node->line_number = line_no;
+  node->column_number = col_no;
+  node->flag.is_hidden_column = is_hidden_column;
+
+  mq_insert_symbol (parser, &new_from->info.spec.as_attr_list, node);
+
+  return node;
+}
+
+/*
  * mq_rewrite_agg_names() - re-sets PT_NAME node ids for conversion of
  *     aggregate selects. It also coerces path expressions into names, and
  *     pushes subqueries and SET() functions down into the derived table.
@@ -1333,35 +1379,25 @@ mq_rewrite_agg_names (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, i
       /* rewrite if necessary */
       if (agg_found)
 	{
-	  node_next = node->next;
-	  type = node->type_enum;
-	  data_type = parser_copy_tree_list (parser, node->data_type);
-
-	  node->next = NULL;
-	  for (i = 0, temp = derived_select->info.query.q.select.list; temp; temp = temp->next, i++)
-	    ;			/* empty */
-
-	  derived_select->info.query.q.select.list =
-	    parser_append_node (node, derived_select->info.query.q.select.list);
-	  line_no = node->line_number;
-	  col_no = node->column_number;
-	  is_hidden_column = node->flag.is_hidden_column;
-	  node = pt_name (parser, mq_generate_name (parser, "a", &i));
-	  node->info.name.meta_class = PT_NORMAL;
-	  node->info.name.spec_id = new_from->info.spec.id;
-	  node->next = node_next;
-	  node->type_enum = type;
-	  node->data_type = data_type;
-	  node->line_number = line_no;
-	  node->column_number = col_no;
-	  node->flag.is_hidden_column = is_hidden_column;
-
-	  mq_insert_symbol (parser, &new_from->info.spec.as_attr_list, node);
+	  node = mq_push_expr_to_derived (parser, node, info);
 
 	  /* once we push it, we don't need to dive in */
 	  *continue_walk = PT_LIST_WALK;
 	}
       break;
+
+    case PT_EXPR:
+      /* LEVEL, PRIOR, CONNECT_BY_ROOT, ... are evaluated by the CONNECT BY that moved to the derived table */
+      if (info->depth == 0 && derived_select->info.query.q.select.connect_by != NULL
+	  && PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op))
+	{
+	  node = mq_push_expr_to_derived (parser, node, info);
+
+	  /* once we push it, we don't need to dive in */
+	  *continue_walk = PT_LIST_WALK;
+	}
+      break;
+
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
@@ -8777,6 +8813,19 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
 
   derived->info.query.q.select.group_by = agg_sel->info.query.q.select.group_by;
   agg_sel->info.query.q.select.group_by = NULL;
+
+  /* the hierarchy is built before the aggregation, so the hierarchical clauses move with the FROM and WHERE */
+  derived->info.query.q.select.connect_by = agg_sel->info.query.q.select.connect_by;
+  agg_sel->info.query.q.select.connect_by = NULL;
+  derived->info.query.q.select.start_with = agg_sel->info.query.q.select.start_with;
+  agg_sel->info.query.q.select.start_with = NULL;
+  derived->info.query.q.select.after_cb_filter = agg_sel->info.query.q.select.after_cb_filter;
+  agg_sel->info.query.q.select.after_cb_filter = NULL;
+  derived->info.query.q.select.check_cycles = agg_sel->info.query.q.select.check_cycles;
+  agg_sel->info.query.q.select.check_cycles = CONNECT_BY_CYCLES_ERROR;
+  derived->info.query.q.select.single_table_opt = agg_sel->info.query.q.select.single_table_opt;
+  agg_sel->info.query.q.select.single_table_opt = 0;
+
   /* move agg flag */
   PT_SELECT_INFO_SET_FLAG (derived, PT_SELECT_INFO_HAS_AGG);
   PT_SELECT_INFO_CLEAR_FLAG (agg_sel, PT_SELECT_INFO_HAS_AGG);
@@ -9882,15 +9931,18 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		{
 		  const char *corr_col = mq_dblink_extract_col_name (parser, remote_expr);
 
+		  bool remote_name = (corr_col != NULL && pt_dblink_is_remote_col_name (derived_table, corr_col));
+
 		  /* Cross-codeset guard: a character key whose remote-side codeset differs
 		   * from the local outer codeset must not be pushed.  The outer value is bound as
 		   * a host variable in the local codeset, so a remote comparison against a
 		   * different-codeset column does a wrong raw-byte comparison and silently drops
 		   * rows.  Local evaluation is correct instead: the dblink fetch transcodes the
 		   * remote value into the local codeset, so the IN/EXISTS/JOIN comparison runs on
-		   * matching codesets.  Only a character key needs the codeset lookup below. */
+		   * matching codesets.  Only a character key needs the codeset lookup below.
+		   * The lookup runs only when remote_name holds, so it reads the key's own column. */
 		  bool cross_codeset = false;
-		  if (PT_IS_CHAR_STRING_TYPE (outer_expr->type_enum))
+		  if (remote_name && PT_IS_CHAR_STRING_TYPE (outer_expr->type_enum))
 		    {
 		      /* How this remote column's characters are encoded at the far end: on a
 		       * CUBRID remote the column's own codeset, on a gateway always UTF-8 - the
@@ -9915,13 +9967,13 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		      cross_codeset = (remote_cs < 0 || outer_cs < 0 || remote_cs != outer_cs);
 		    }
 
-		  if (corr_col != NULL && !cross_codeset)
+		  if (remote_name && !cross_codeset)
 		    {
 		      dinfo->corr_key_col_names[dinfo->corr_key_count] = corr_col;
 		      dinfo->corr_key_count++;
 		    }
-		  /* else: cross-codeset key, or no column name -> leave keys cleared (already
-		   * done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
+		  /* else: cross-codeset key, renamed column, or no column name -> leave keys cleared
+		   * (already done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
 		}
 	    }
 
@@ -17825,8 +17877,7 @@ mq_follow_selected_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_obje
 	}
       else
 	{
-	  has_own = (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE
-		     || !DB_IS_NULL (&att->default_value.value));
+	  has_own = SM_DEFAULT_SUPPLIES_VALUE (&att->default_value);
 	}
       if (entry->is_vclass == 0 || has_own)
 	{

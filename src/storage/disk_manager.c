@@ -585,6 +585,7 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   DKNPAGES extend_npages = DISK_SECTS_NPAGES (ext_info->nsect_total);
   INT16 prev_volid;
   bool is_vhdr_logged = false;
+  bool is_temp_purpose = false;
   int error_code = NO_ERROR;
 
   assert ((int) sizeof (DISK_VOLUME_HEADER) <= DB_PAGESIZE);
@@ -836,14 +837,44 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
     }
 
   *nsect_free_out = vhdr->nsect_total - SECTOR_FROM_PAGEID (vhdr->sys_lastpage) - 1;
-  pgbuf_set_dirty_and_free (thread_p, addr.pgptr);
+
+  /* write the final header while it is latched, so the synchronization below does not run before a background flush
+   * of the header finishes (pgbuf_flush_all does not wait for a flush in progress) */
+  pgbuf_set_dirty (thread_p, addr.pgptr, DONT_FREE);
+  error_code = pgbuf_flush_and_wait (thread_p, addr.pgptr);
+  pgbuf_unfix_and_init (thread_p, addr.pgptr);
+  if (error_code != NO_ERROR)
+    {
+      goto exit;
+    }
 
   fault_inject_random_crash ();
 
   /* Flush all pages that were formatted. This is not needed, but it is done for security reasons to identify the volume
    * in case of a system crash. Note that the identification may not be possible during media crashes */
   (void) pgbuf_flush_all (thread_p, volid);
-  (void) dwb_synchronize (thread_p, vdes, vol_fullname);
+  is_temp_purpose = (ext_info->voltype == DB_PERMANENT_VOLTYPE && pgbuf_is_temporary_purpose_volume (volid));
+  if (ext_info->voltype != DB_TEMPORARY_VOLTYPE)
+    {
+      /* a temporary volume is removed at the next restart, so it is never identified after a crash */
+      if (dwb_synchronize (thread_p, vdes, vol_fullname) != vdes && is_temp_purpose)
+	{
+	  /* no checkpoint synchronizes a volume with temporary purposes, so this synchronization must succeed */
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto exit;
+	}
+    }
+
+  if (is_temp_purpose && dwb_is_created ())
+    {
+      /* the page buffer flushed the final header page above without DWB, and dwb_synchronize does not synchronize a
+       * volume that has no page in DWB. synchronize the volume directly. */
+      if (fileio_synchronize (thread_p, vdes, vol_fullname, true) != vdes)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto exit;
+	}
+    }
 
   fault_inject_random_crash ();
 
@@ -918,7 +949,7 @@ disk_unformat (THREAD_ENTRY * thread_p, const char *vol_fullname)
 
 /*
  * disk_set_creation () - Change database creation information of the given volume
- *   return: NO_ERROR
+ *   return: NO_ERROR or an error. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG is found before the header is changed.
  *   volid(in): Volume identifier
  *   new_vol_fullname(in): New volume label/name
  *   new_dbcreation(in): New database creation time
@@ -1057,7 +1088,7 @@ error:
 
 /*
  * disk_set_link () - Link the given permanent volume with the previous permanent volume
- *   return: NO_ERROR
+ *   return: NO_ERROR or an error. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG is found before the header is changed.
  *   volid(in): Volume identifier
  *   next_volid (in): next volume identifier
  *   next_volext_fullname(in): next volume label/name
@@ -1169,11 +1200,19 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
     }
   else
     {
-      pgbuf_flush (thread_p, addr.pgptr, FREE);
+      /* write the new link, and not an earlier version of the header that a background flush may be writing */
+      error_code = pgbuf_flush_and_wait (thread_p, addr.pgptr);
+      pgbuf_unfix (thread_p, addr.pgptr);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
     }
   addr.pgptr = NULL;
 
-  return NO_ERROR;
+  /* the link must be on disk before the system operation commits; while the server runs, a checkpoint waits for this
+   * on the extension lock (see logpb_checkpoint) so that it does not pass the log record of the link first */
+  return disk_sync_if_temporary_purpose (thread_p, volid);
 
 error:
   assert (addr.pgptr != NULL);
@@ -1183,6 +1222,58 @@ error:
   pgbuf_unfix_and_init (thread_p, addr.pgptr);
 
   return (error_code != NO_ERROR) ? error_code : ER_FAILED;
+}
+
+/*
+ * disk_is_temporary_purpose_volume () - Find if the permanent volume has temporary purposes
+ *   return: true/false (false if the volume identifier is not valid, e.g. the volume of a failed volume addition that
+ *	     was removed while the caller was traversing the mounted volumes)
+ *   volid(in): Volume identifier
+ *
+ * Note: The caller may not hold the extend lock, so a failed volume addition can decrease disk_Cache->nvols_perm at
+ *	 any time. The purpose is read from the fixed size cache array without disk_get_volpurpose, whose validity
+ *	 assert would read the count again; the slot of a removed or failed volume has DISK_UNKNOWN_PURPOSE.
+ */
+bool
+disk_is_temporary_purpose_volume (VOLID volid)
+{
+  if (disk_Cache == NULL || volid < LOG_DBFIRST_VOLID || volid > LOG_MAX_DBVOLID)
+    {
+      return false;
+    }
+
+  return disk_Cache->vols[volid].purpose == DB_TEMPORARY_DATA_PURPOSE;
+}
+
+/*
+ * disk_sync_if_temporary_purpose () - Synchronize the volume if it is a permanent volume with temporary purposes
+ *   return: error code
+ *   volid(in): Volume identifier
+ *
+ * Note: Once restart recovery is finished, a permanent volume with temporary purposes is not synchronized by
+ *	 checkpoints, backups or fileio_synchronize_all, and the page buffer writes its pages without DWB. The caller
+ *	 that has just flushed a logged change of its header page (the link to the next volume) must synchronize it,
+ *	 because restart recovery replays the log only from the last checkpoint.
+ */
+int
+disk_sync_if_temporary_purpose (THREAD_ENTRY * thread_p, VOLID volid)
+{
+  int vdes;
+  int error_code = NO_ERROR;
+
+  if (volid < LOG_DBFIRST_VOLID || !pgbuf_is_temporary_purpose_volume (volid))
+    {
+      return NO_ERROR;
+    }
+
+  vdes = fileio_get_volume_descriptor (volid);
+  if (fileio_synchronize (thread_p, vdes, fileio_get_volume_label (volid, PEEK), true) != vdes)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -1573,26 +1664,65 @@ disk_rv_dump_init_map (FILE * fp, int length_ignore, void *data)
 
 /*
  * disk_rv_undoredo_set_creation_time () - Recover the modification of change creation stuff
- *   return: NO_ERROR
+ *   return: NO_ERROR or the error of setting the volume name (e.g. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
  *   rcv(in): Recovery structure
+ *
+ * Note: This is the redo function. The header is not changed when the volume name does not fit in the header page.
+ *       The error stops the restart recovery instead of leaving a header that has the new creation information
+ *       without the new name. The undo function is disk_rv_undo_set_creation_time.
  */
 int
 disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_CHANGE_CREATION *change;
-  int ret = NO_ERROR;
+  int error_code = NO_ERROR;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
   change = (DISK_RECV_CHANGE_CREATION *) rcv->data;
 
+  /* set the name first; it fails without changing the header when the name does not fit */
+  error_code = disk_vhdr_set_vol_fullname (vhdr, change->vol_fullname);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
   memcpy (&vhdr->db_creation, &change->db_creation, sizeof (change->db_creation));
   memcpy (&vhdr->chkpt_lsa, &change->chkpt_lsa, sizeof (change->chkpt_lsa));
-  ret = disk_vhdr_set_vol_fullname (vhdr, change->vol_fullname);
 
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
   return NO_ERROR;
+}
+
+/*
+ * disk_rv_undo_set_creation_time () - Undo the modification of change creation stuff
+ *   return: NO_ERROR or an error other than ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG
+ *   rcv(in): Recovery structure
+ *
+ * Note: The old volume name may not fit any more, because the next volume name can be changed without logging
+ *       after this change (renamedb calls disk_set_link without logging). The header is then left as it is and the
+ *       error is only logged, as an error of undo stops the restart recovery at the same log record on every
+ *       restart and asserts in debug builds (log_rollback_record).
+ */
+int
+disk_rv_undo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  int error_code;
+
+  error_code = disk_rv_undoredo_set_creation_time (thread_p, rcv);
+  if (error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
+    {
+      /* the error is in the error log; the header is not changed, but the caller sets the LSA of this undo on the
+       * page, so the page must be dirty */
+      er_clear ();
+      pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
+      return NO_ERROR;
+    }
+
+  return error_code;
 }
 
 /*
@@ -1614,24 +1744,61 @@ disk_rv_dump_set_creation_time (FILE * fp, int length_ignore, void *data)
 
 /*
  * disk_rv_undoredo_link () - Recover the link of a volume extension
- *   return: NO_ERROR
+ *   return: NO_ERROR or the error of setting the next volume name (e.g. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
  *   rcv(in): Recovery structure
+ *
+ * Note: This is the redo function. The header is not changed when the next volume name does not fit in the header
+ *       page. The error stops the restart recovery instead of leaving a header that has the next volume id without
+ *       the next volume name. The undo function is disk_rv_undo_link.
  */
 int
 disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_LINK_PERM_VOLUME *link;
-  int ret = NO_ERROR;
+  int error_code = NO_ERROR;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
   link = (DISK_RECV_LINK_PERM_VOLUME *) rcv->data;
 
+  /* set the name first; it fails without changing the header when the name does not fit */
+  error_code = disk_vhdr_set_next_vol_fullname (vhdr, link->next_vol_fullname);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
   vhdr->next_volid = link->next_volid;
-  ret = disk_vhdr_set_next_vol_fullname (vhdr, link->next_vol_fullname);
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
   return NO_ERROR;
+}
+
+/*
+ * disk_rv_undo_link () - Undo the link of a volume extension
+ *   return: NO_ERROR or an error other than ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG
+ *   rcv(in): Recovery structure
+ *
+ * Note: The header is left as it is and the error is only logged when the old next volume name does not fit,
+ *       as in disk_rv_undo_set_creation_time.
+ */
+int
+disk_rv_undo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  int error_code;
+
+  error_code = disk_rv_undoredo_link (thread_p, rcv);
+  if (error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
+    {
+      /* the error is in the error log; the header is not changed, but the caller sets the LSA of this undo on the
+       * page, so the page must be dirty */
+      er_clear ();
+      pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
+      return NO_ERROR;
+    }
+
+  return error_code;
 }
 
 /*
@@ -2429,6 +2596,9 @@ exit:
 	{
 	  disk_Cache->nvols_perm--;
 	}
+      /* clear the purpose set above; neither a temporary volume nor a format that failed before logging has an undo
+       * that clears it. after log_sysop_abort, whose undo reads the purpose of the slot. */
+      disk_Cache->vols[volid].purpose = DISK_UNKNOWN_PURPOSE;
     }
 
 #if defined (SERVER_MODE)
@@ -6036,7 +6206,7 @@ disk_vhdr_trim_vol_remarks (DISK_VOLUME_HEADER * vhdr, int remarks_length, int t
 
 /*
  * disk_vhdr_set_vol_fullname () -
- *   return: NO_ERROR
+ *   return: NO_ERROR or ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
  *   vhdr(in):
  *   vol_fullname(in):
  */
@@ -6089,7 +6259,7 @@ disk_vhdr_set_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *vol_fullname)
 
 /*
  * disk_vhdr_set_next_vol_fullname () -
- *   return: NO_ERROR
+ *   return: NO_ERROR or ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
  *   vhdr(in):
  *   next_vol_fullname(in):
  */

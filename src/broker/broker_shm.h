@@ -582,6 +582,7 @@ struct t_shm_appl_server
   int replica_only_flag;
   int max_num_delayed_hosts_lookup;	/* max num of HA delayed hosts to lookup */
   char trigger_action_flag;	/* enable or disable trigger action */
+  char multi_stmt_unexecuted;	/* MULTI_STATEMENT_UNEXECUTED (T_MULTI_STMT_UNEXECUTED_VALUE) */
 
 #if defined(WINDOWS)
   int as_port;
