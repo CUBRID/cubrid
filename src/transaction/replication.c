@@ -668,7 +668,8 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
       LOG_REPL_RECORD *recsp = tdes->repl_records;
       int i;
 
-      if (strcmp (class_name, CT_SERIAL_NAME) != 0)
+      /* class_name is read for LOG_REPLICATION_DATA only */
+      if (class_name == NULL || strcmp (class_name, CT_SERIAL_NAME) != 0)
 	{
 	  for (i = 0; i < tdes->fl_mark_repl_recidx; i++)
 	    {
