@@ -5798,8 +5798,9 @@ exit:
 /*
  * do_replan_statement_with_bind_peek () - regenerate plan selection and XASL from an
  *   already-compiled statement with the CURRENT bind values in place, so the optimizer's
- *   histogram probes price the predicates with the actual values. Only called when the
- *   statement has a host-variable predicate the histogram can use (see the call sites).
+ *   histogram probes price the predicates with the actual values. Called for a host-variable
+ *   predicate the histogram can use, and for a cached plan made for a LIMIT that the LIMIT of
+ *   this execution does not allow, with or without a histogram (see the call sites).
  *   The values only price the plan: the host variables keep their compiled domains.
  * return : error code
  * parser (in)    : parser holding the compiled statement and the bound values
