@@ -2098,8 +2098,7 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
 	  dwb_log_error ("DWB write page VPID=(%d, %d) LSA=(%lld,%d) with %d error: \n",
 			 vpid->volid, vpid->pageid, LSA_AS_ARGS (&p_dwb_ordered_slots[i].io_page->prv.lsa),
 			 er_errid ());
-	  assert (false);
-	  /* Something wrong happened. */
+	  /* A write error of the disk may be temporary. Let the caller handle it. */
 	  return ER_FAILED;
 	}
 
@@ -2359,7 +2358,15 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
 	  dwb_write_block (thread_p, block, p_dwb_ordered_slots, ordered_slots_length, file_sync_helper_can_flush, true);
   if (error_code != NO_ERROR)
     {
-      assert (false);
+      /* The file sync helper may already hold the block, and it releases the block only after all pages are marked as
+       * written. Mark them, volumes first, or the next flush of the block waits for the helper forever. The block stays
+       * full, so that flush writes and synchronizes all its pages again.
+       */
+      for (i = 0; i < block->count_flush_volumes_info; i++)
+	{
+	  block->flush_volumes_info[i].all_pages_written = true;
+	}
+      block->all_pages_written = true;
       goto end;
     }
 
@@ -4072,10 +4079,8 @@ class dwb_flush_block_daemon_task: public cubthread::entry_task
       /* flush pages as long as necessary */
       if (prm_get_bool_value (PRM_ID_ENABLE_DWB_FLUSH_THREAD) == true)
 	{
-	  if (dwb_flush_next_block (&thread_ref) != NO_ERROR)
-	    {
-	      assert_release (false);
-	    }
+	  /* On failure, the block stays full and the next execution flushes it again. */
+	  (void) dwb_flush_next_block (&thread_ref);
 	}
 
       PERF_UTIME_TRACKER_START (&thread_ref, &m_perf_track);
