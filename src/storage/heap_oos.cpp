@@ -1048,10 +1048,8 @@ heap_oos_build_record (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context, const 
   const bool need_realloc = (context->ispeeking == PEEK) || (rec->area_size < state->new_length);
   if (need_realloc)
     {
-      context->scan_cache->assign_recdes_to_area (*rec, (size_t) state->new_length);
-      if (rec->data == NULL || rec->area_size < state->new_length)
+      if (context->scan_cache->assign_recdes_to_area (*rec, (size_t) state->new_length) != NO_ERROR)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) state->new_length);
 	  return S_ERROR;
 	}
       context->ispeeking = COPY;

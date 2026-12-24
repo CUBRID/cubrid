@@ -1834,7 +1834,13 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 	  if (agg_p->function == PT_JSON_ARRAYAGG)
 	    {
 	      // this creates a new JSON_DOC with the type DB_JSON_NULL
-	      db_make_json (db_value_p, db_json_allocate_doc (), true);
+	      JSON_DOC *null_doc = db_json_allocate_doc ();
+	      if (null_doc == NULL)
+		{
+		  qdata_clear_value_array (stack_values, n_values);
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      db_make_json (db_value_p, null_doc, true);
 	    }
 	  /*
 	   * for JSON_OBJECTAGG we need to include keep track of key-value pairs
@@ -1861,7 +1867,13 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 	{
 	  if (DB_IS_NULL (&stack_values[1]))
 	    {
-	      db_make_json (&stack_values[1], db_json_allocate_doc (), true);
+	      JSON_DOC *null_doc = db_json_allocate_doc ();
+	      if (null_doc == NULL)
+		{
+		  qdata_clear_value_array (stack_values, n_values);
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      db_make_json (&stack_values[1], null_doc, true);
 	    }
 	}
 
@@ -3776,7 +3788,8 @@ qdata_hash_agg_hkey_bucket (const void *key, unsigned int ht_size)
 {
   const aggregate_hash_key *ckey = (const aggregate_hash_key *) key;
 
-  assert (ckey->hash == qdata_hash_agg_hkey (key));
+  /* a key that finds no memory for its text has another hash; the statement ends with that error */
+  assert (ckey->hash == qdata_hash_agg_hkey (key) || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
   return ckey->hash % ht_size;
 }
 

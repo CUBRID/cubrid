@@ -5550,8 +5550,14 @@ db_evaluate_json_valid (DB_VALUE * result, DB_VALUE * const *arg, int const num_
   else if (TP_IS_CHAR_TYPE (type))
     {
       /* *INDENT-OFF* */
-      valid = db_json_is_valid (std::string (db_get_string (value), db_get_string_size (value)).c_str ());
+      const int error_code =
+        db_json_validate_json (std::string (db_get_string (value), db_get_string_size (value)).c_str ());
       /* *INDENT-ON* */
+      if (error_code == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  return error_code;
+	}
+      valid = (error_code == NO_ERROR);
     }
   else
     {
@@ -5776,7 +5782,7 @@ db_accumulate_json_arrayagg (const DB_VALUE * json_db_val, DB_VALUE * json_res)
       return ER_FAILED;
     }
 
-  db_json_add_element_to_array (result_doc.get_mutable (), val_doc.get_immutable ());
+  error_code = db_json_add_element_to_array (result_doc.get_mutable (), val_doc.get_immutable ());
 
   db_make_json_from_doc_store_and_release (*json_res, result_doc);
   return error_code;
@@ -5940,6 +5946,10 @@ db_evaluate_json_object (DB_VALUE * result, DB_VALUE * const *arg, int const num
 
   JSON_DOC_STORE new_doc;
   new_doc.set_mutable_reference (db_json_make_json_object ());
+  if (!new_doc.is_mutable ())
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   for (i = 0; i < num_args; i += 2)
     {
@@ -5985,6 +5995,11 @@ db_evaluate_json_array (DB_VALUE * result, DB_VALUE * const *arg, int const num_
   int error_code;
   JSON_DOC_STORE new_doc;
   new_doc.set_mutable_reference (db_json_make_json_array ());
+  if (!new_doc.is_mutable ())
+    {
+      db_make_null (result);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   JSON_DOC_STORE value_doc;
 
   db_make_null (result);
@@ -5998,7 +6013,11 @@ db_evaluate_json_array (DB_VALUE * result, DB_VALUE * const *arg, int const num_
 	  return error_code;
 	}
 
-      db_json_add_element_to_array (new_doc.get_mutable (), value_doc.get_immutable ());
+      error_code = db_json_add_element_to_array (new_doc.get_mutable (), value_doc.get_immutable ());
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
     }
 
   db_make_json_from_doc_store_and_release (*result, new_doc);
@@ -6253,7 +6272,10 @@ db_evaluate_json_keys (DB_VALUE * result, DB_VALUE * const *arg, int const num_a
     }
 
   JSON_DOC_STORE result_json;
-  result_json.create_mutable_reference ();
+  if (!result_json.create_mutable_reference ())
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   error_code = db_json_keys_func (*new_doc.get_immutable (), *result_json.get_mutable (), path.c_str ());
   if (error_code != NO_ERROR)
     {
@@ -6735,7 +6757,10 @@ db_evaluate_json_search (DB_VALUE *result, DB_VALUE * const * args, const int nu
 
   JSON_DOC_STORE result_json_owner;
   JSON_DOC_STORE json_array_elem_owner;
-  result_json_owner.create_mutable_reference ();
+  if (!result_json_owner.create_mutable_reference ())
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   for (std::size_t i = 0; i < paths.size (); ++i)
     {
       std::string path = paths[i].dump_json_path ();
@@ -6764,7 +6789,12 @@ db_evaluate_json_search (DB_VALUE *result, DB_VALUE * const * args, const int nu
 	  return error_code;
 	}
 
-      db_json_add_element_to_array (result_json_owner.get_mutable (), json_array_elem_owner.get_immutable ());
+      error_code = db_json_add_element_to_array (result_json_owner.get_mutable (),
+						 json_array_elem_owner.get_immutable ());
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
     }
 
   db_make_json_from_doc_store_and_release (*result, result_json_owner);
@@ -6800,7 +6830,16 @@ db_evaluate_json_get_all_paths (DB_VALUE * result, DB_VALUE * const *arg, int co
     }
 
   JSON_DOC *result_json = db_json_allocate_doc ();
+  if (result_json == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   error_code = db_json_get_all_paths_func (*new_doc.get_immutable (), result_json);
+  if (error_code != NO_ERROR)
+    {
+      db_json_delete_doc (result_json);
+      return error_code;
+    }
 
   db_make_json (result, result_json, true);
 

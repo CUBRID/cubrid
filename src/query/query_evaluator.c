@@ -669,7 +669,7 @@ eval_assert_operator_function (THREAD_ENTRY * thread_p, const COMP_EVAL_TERM * e
       fprintf (stderr, "planned comparison leaf: rel_op=%d leaf=%d eval_value_rel_cmp=%d\n", (int) et_comp->rel_op,
 	       (int) leaf, (int) result);
     }
-  assert (result == leaf);
+  assert (result == leaf || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 }
 #endif /* !NDEBUG */
 

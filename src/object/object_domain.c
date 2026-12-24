@@ -1353,6 +1353,10 @@ tp_domain_copy (const TP_DOMAIN * domain, bool check_cache)
 		  if (d->json_validator != NULL)
 		    {
 		      new_domain->json_validator = db_json_copy_validator (d->json_validator);
+		      if (new_domain->json_validator == NULL)
+			{
+			  goto error;
+			}
 		    }
 		}
 
@@ -3805,7 +3809,7 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 	      error_code = db_json_load_validator (db_get_json_schema (val), domain->json_validator);
 	      if (error_code != NO_ERROR)
 		{
-		  assert (false);
+		  assert (error_code == ER_OUT_OF_VIRTUAL_MEMORY);
 		  tp_domain_free (domain);
 		  return NULL;
 		}

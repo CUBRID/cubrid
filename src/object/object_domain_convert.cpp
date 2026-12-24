@@ -5595,6 +5595,10 @@ tp_value_convert_short_to_json (const DB_VALUE *src, DB_VALUE *target, const TP_
     JSON_DOC *doc = NULL;
 
     doc = db_json_allocate_doc ();
+    if (doc == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     db_json_set_int_to_doc (doc, db_get_short (src));
 
     if (status == DOMAIN_COMPATIBLE)
@@ -5623,6 +5627,10 @@ tp_value_convert_integer_to_json (const DB_VALUE *src, DB_VALUE *target, const T
     JSON_DOC *doc = NULL;
 
     doc = db_json_allocate_doc ();
+    if (doc == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     db_json_set_int_to_doc (doc, db_get_int (src));
 
     if (status == DOMAIN_COMPATIBLE)
@@ -5651,6 +5659,10 @@ tp_value_convert_bigint_to_json (const DB_VALUE *src, DB_VALUE *target, const TP
     JSON_DOC *doc = NULL;
 
     doc = db_json_allocate_doc ();
+    if (doc == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     db_json_set_bigint_to_doc (doc, db_get_bigint (src));
 
     if (status == DOMAIN_COMPATIBLE)
@@ -5682,6 +5694,10 @@ tp_value_convert_float_to_json (const DB_VALUE *src, DB_VALUE *target, const TP_
       DB_VALUE double_value;
 
       doc = db_json_allocate_doc ();
+      if (doc == NULL)
+	{
+	  return DOMAIN_ERROR;
+	}
       db_make_double (&double_value, 0);
       tp_value_convert_number < DB_TYPE_FLOAT, DB_TYPE_DOUBLE, DOMAIN_CONVERT_ASSIGN > (
 	      src, &double_value,
@@ -5717,6 +5733,10 @@ tp_value_convert_double_to_json (const DB_VALUE *src, DB_VALUE *target, const TP
     JSON_DOC *doc = NULL;
 
     doc = db_json_allocate_doc ();
+    if (doc == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     db_json_set_double_to_doc (doc, db_get_double (src));
 
     if (status == DOMAIN_COMPATIBLE)
@@ -5748,6 +5768,10 @@ tp_value_convert_numeric_to_json (const DB_VALUE *src, DB_VALUE *target, const T
       DB_VALUE double_value;
 
       doc = db_json_allocate_doc ();
+      if (doc == NULL)
+	{
+	  return DOMAIN_ERROR;
+	}
       db_make_double (&double_value, 0);
       tp_value_convert_number < DB_TYPE_NUMERIC, DB_TYPE_DOUBLE, DOMAIN_CONVERT_ASSIGN > (
 	      src, &double_value,
@@ -6818,7 +6842,6 @@ tp_json_unwrap_scalar (const DB_VALUE *src, bool bool_as_string, DB_VALUE *scala
       if (bool_as_string)
 	{
 	  db_make_string (scalar, db_json_get_bool_as_str_from_document (src_doc));
-	  scalar->need_clear = true;
 
 	}
       else

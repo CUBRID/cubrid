@@ -77,7 +77,9 @@ typedef struct rtmem_query_account
   int64_t tunable_bytes;	/* atomic: used bytes of the workareas whose memory is not in untunable_bytes */
   uint64_t ref_and_bound;	/* atomic: low 32b = refcount, high 32b = bound_threads */
   uint32_t abort_req;		/* atomic: set by Stage 2 hard-limit enforcement */
-  uint32_t active;		/* atomic: (stripe + 1) while registered */
+  uint16_t active;		/* atomic: (stripe + 1) while registered */
+  uint16_t no_memory;		/* atomic: the system had no memory for a value (rtmem_set_no_memory ()); nothing to do with the
+				 * limit. Set for the rest of the statement */
   struct rtmem_query_account *prev;
   struct rtmem_query_account *next;
   uint32_t tran_tag;		/* atomic: high 12b gen, low 20b (tran_index + 1, 0 = detached) */
@@ -213,6 +215,7 @@ extern bool rtmem_account_ends_statement (const rtmem_query_account_t * acc);
 extern bool rtmem_account_must_fail (const rtmem_query_account_t * acc);
 extern bool rtmem_heap_must_fail (UINTPTR heap_id);
 extern void rtmem_heap_set_no_abort (UINTPTR heap_id);
+extern void rtmem_set_no_memory (UINTPTR heap_id);
 extern size_t rtmem_account_get_abort_bytes (const rtmem_query_account_t * acc);
 /* Exact count of registered accounts with abort_req != 0; 0 avoids out-of-line checks on every interrupt poll. */
 extern uint64_t g_rtmem_pending_aborts;

@@ -22,8 +22,30 @@
 #include "memory_alloc.h"
 #include "memory_private_allocator.hpp"
 #include "system_parameter.h"
+
+#include <new>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+void
+json_throw_no_memory (size_t size)
+{
+  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+    }
+  throw std::bad_alloc ();
+}
+
+static void *
+json_check_alloc (void *ptr, size_t size)
+{
+  if (ptr == NULL)
+    {
+      json_throw_no_memory (size);
+    }
+  return ptr;
+}
 
 void *
 JSON_PRIVATE_ALLOCATOR::Malloc (size_t size)
@@ -36,7 +58,7 @@ JSON_PRIVATE_ALLOCATOR::Malloc (size_t size)
 	{
 	  er_print_callstack (ARG_FILE_LINE, "JSON_ALLOC: Traced pointer=%p\n", p);
 	}
-      return p;
+      return json_check_alloc (p, size);
     }
   else
     {
@@ -60,7 +82,7 @@ JSON_PRIVATE_ALLOCATOR::Realloc (void *originalPtr, size_t originalSize, size_t 
     {
       er_print_callstack (ARG_FILE_LINE, "Traced pointer=%p\n", p);
     }
-  return p;
+  return json_check_alloc (p, newSize);
 }
 
 void

@@ -1611,6 +1611,13 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
 
   /* Do any necessary allocation for the buffer. */
   crt_error.reserve_message_area (new_size + 1);
+  if (crt_error.msg_area_size < new_size + 1)
+    {
+      /* as in er_vsprintf () */
+      snprintf (crt_error.msg_area, crt_error.msg_area_size, "%s", er_fmt->fmt);
+      ret_val = ER_FAILED;
+      goto end;
+    }
 
   /* And now format the silly thing. */
   if (er_vsprintf (&crt_error, er_fmt, ap_ptr) == ER_FAILED)
@@ -1691,6 +1698,11 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
     }
 
 end:
+  if (ret_val != NO_ERROR && severity == ER_NOTIFICATION_SEVERITY)
+    {
+      /* a notification that could not be written is no error of its caller */
+      crt_error.clear_error ();
+    }
 
 #if !defined (SERVER_MODE)
   /* mark even if the message could not be formatted; the message area may then hold a previous message */
@@ -2340,7 +2352,7 @@ er_set_area_error (char *server_area)
   length = strlen (ptr) + 1;
 
   crt_error.reserve_message_area (length);
-  memcpy (crt_error.msg_area, ptr, length);
+  snprintf (crt_error.msg_area, crt_error.msg_area_size, "%s", ptr);
 
   /* Call the logging function if any */
   if (severity <= prm_get_integer_value (PRM_ID_ER_LOG_LEVEL)
@@ -2401,7 +2413,7 @@ er_set_without_log (int err_id, int severity, const char *msg)
 
   length = strlen (msg) + 1;
   crt_error.reserve_message_area (length);
-  memcpy (crt_error.msg_area, msg, length);
+  snprintf (crt_error.msg_area, crt_error.msg_area_size, "%s", msg);
 }
 
 /*
@@ -2912,7 +2924,7 @@ er_stmt_fail_raise (void)
   /* keep where the error was first set, for the error log and call stack dumps */
   crt_error.set_error (err_id, er_Stmt_fail_mark.severity, er_Stmt_fail_mark.file_name, er_Stmt_fail_mark.line_no);
   crt_error.reserve_message_area (length);
-  memcpy (crt_error.msg_area, msg, length);
+  snprintf (crt_error.msg_area, crt_error.msg_area_size, "%s", msg);
 
   return err_id;
 }
@@ -3729,9 +3741,11 @@ er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap)
       er_entry_p->clear_args ();
 
       size = fmt->nspecs * sizeof (er_va_arg);
-      er_entry_p->args = (er_va_arg *) ER_MALLOC (size);
+      er_entry_p->args = (er_va_arg *) malloc (size);
       if (er_entry_p->args == NULL)
 	{
+	  /* no memory: the error keeps its code, with the text of its format */
+	  snprintf (er_entry_p->msg_area, er_entry_p->msg_area_size, "%s", fmt->fmt);
 	  return ER_FAILED;
 	}
       er_entry_p->nargs = fmt->nspecs;

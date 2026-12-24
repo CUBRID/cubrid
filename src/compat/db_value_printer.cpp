@@ -371,7 +371,7 @@ void db_value_printer::describe_value (const db_value *value)
 	  char *json_body = db_get_json_raw_body (value);
 
 	  m_buf ("json '");
-	  for (const char *c = json_body; *c != '\0'; c++)
+	  for (const char *c = json_body; c != NULL && *c != '\0'; c++)
 	    {
 	      if (*c == '\'')
 		{
@@ -616,8 +616,11 @@ void db_value_printer::describe_data (const db_value *value)
     {
       cubmem::no_refusal scope (SIZE_MAX);
       json_body = db_get_json_raw_body (value);
-      m_buf ("%s", json_body);
-      db_private_free (NULL, json_body);
+      if (json_body != NULL)
+	{
+	  m_buf ("%s", json_body);
+	  db_private_free (NULL, json_body);
+	}
     }
     break;
 

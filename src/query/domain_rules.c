@@ -3708,9 +3708,9 @@ domain_compare_by_type_pair (const DB_VALUE * value1, const DB_VALUE * value2, i
   cubmem::no_refusal scope ((can_compare == NULL) ? SIZE_MAX : 0);
   const DB_VALUE_COMPARE_RESULT result = domain_compare_values (compare, value1, value2, total_order, can_compare);
 #if !defined (NDEBUG)
-  if (can_compare == NULL || *can_compare || er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
     {
-      /* only one of the two could be refused */
+      /* only one of the two could find no memory */
       cubmem::no_refusal check_scope (SIZE_MAX);
       /* debug cross-check (optdebug): tp_value_compare_with_error on the same values gives the table's result,
        * comparability and error */

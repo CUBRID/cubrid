@@ -29819,10 +29819,12 @@ heap_get_record_info (THREAD_ENTRY * thread_p, const OID oid, RECDES * recdes, R
     {
     case REC_NEWHOME:
     case REC_HOME:
-      if (scan_cache != NULL && ispeeking == COPY && recdes->data == NULL)
+      /* The default allocated space is enough to save the instance. */
+      if (scan_cache != NULL && ispeeking == COPY && recdes->data == NULL
+	  && scan_cache->assign_recdes_to_area (*recdes) != NO_ERROR)
 	{
-	  scan_cache->assign_recdes_to_area (*recdes);
-	  /* The default allocated space is enough to save the instance. */
+	  pgbuf_ordered_unfix (thread_p, page_watcher);
+	  return S_ERROR;
 	}
       if (scan_cache != NULL && scan_cache->cache_last_fix_page == true)
 	{
@@ -29863,27 +29865,7 @@ heap_get_record_info (THREAD_ENTRY * thread_p, const OID oid, RECDES * recdes, R
       pgbuf_ordered_unfix (thread_p, page_watcher);
 
       /* Now get the content of the multiple page object. */
-      /* Try to reuse the previously allocated area */
-      if (scan_cache != NULL && (ispeeking == PEEK || recdes->data == NULL))
-	{
-	  /* It is guaranteed that scan_cache is not NULL. */
-	  scan_cache->assign_recdes_to_area (*recdes);
-
-	  while ((scan = heap_ovf_get (thread_p, &forward_oid, recdes, NULL_CHN, NULL)) == S_DOESNT_FIT)
-	    {
-	      /* The object did not fit into such an area, reallocate a new area */
-	      assert (recdes->length < 0);
-	      scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length));
-	    }
-	  if (scan != S_SUCCESS)
-	    {
-	      recdes->data = NULL;
-	    }
-	}
-      else
-	{
-	  scan = heap_ovf_get (thread_p, &forward_oid, recdes, NULL_CHN, NULL);
-	}
+      scan = heap_get_bigone_content (thread_p, scan_cache, ispeeking, &forward_oid, recdes);
       if (scan != S_SUCCESS)
 	{
 	  return S_ERROR;
@@ -30133,16 +30115,21 @@ heap_get_bigone_content (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, b
   if (scan_cache != NULL
       && (ispeeking == PEEK || recdes->data == NULL || scan_cache->is_recdes_assigned_to_area (*recdes)))
     {
-      scan_cache->assign_recdes_to_area (*recdes);
+      size_t size = 0;
 
-      while ((scan = heap_ovf_get (thread_p, forward_oid, recdes, NULL_CHN, NULL)) == S_DOESNT_FIT)
+      do
 	{
-	  /*
-	   * The object did not fit into such an area, reallocate a new area
-	   */
-	  assert (recdes->length < 0);
-	  scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length));
+	  if (scan_cache->assign_recdes_to_area (*recdes, size) != NO_ERROR)
+	    {
+	      scan = S_ERROR;
+	      break;
+	    }
+	  scan = heap_ovf_get (thread_p, forward_oid, recdes, NULL_CHN, NULL);
+	  /* when the object does not fit into the area: its size, for a new area */
+	  assert (scan != S_DOESNT_FIT || recdes->length < 0);
+	  size = (size_t) (-recdes->length);
 	}
+      while (scan == S_DOESNT_FIT);
       if (scan != S_SUCCESS)
 	{
 	  recdes->data = NULL;
@@ -36695,9 +36682,9 @@ heap_get_visible_version_from_log (THREAD_ENTRY * thread_p, RECDES * recdes, LOG
       recdes->data = NULL;
     }
 
-  if (recdes->data == NULL)
+  if (recdes->data == NULL && scan_cache->assign_recdes_to_area (*recdes) != NO_ERROR)
     {
-      scan_cache->assign_recdes_to_area (*recdes);
+      return S_ERROR;
     }
 
   walk.held_page = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
@@ -36718,7 +36705,11 @@ heap_get_visible_version_from_log (THREAD_ENTRY * thread_p, RECDES * recdes, LOG
 	    {
 	      /* expand record area and try again */
 	      assert (recdes->length < 0);
-	      scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length));
+	      if (scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length)) != NO_ERROR)
+		{
+		  scan_code = S_ERROR;
+		  goto end;
+		}
 	      /* final try to get the undo record */
 	      continue;
 	    }
@@ -37612,8 +37603,7 @@ int
 heap_scan_cache_allocate_area (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache_p, int size)
 {
   assert (scan_cache_p != NULL && size > 0);
-  scan_cache_p->reserve_area ((size_t) size);
-  return NO_ERROR;
+  return scan_cache_p->reserve_area ((size_t) size);
 }
 
 /*
@@ -37630,8 +37620,7 @@ heap_scan_cache_allocate_recdes_data (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * 
 				      int size)
 {
   assert (scan_cache_p != NULL && recdes_p != NULL && size >= 0);
-  scan_cache_p->assign_recdes_to_area (*recdes_p, (size_t) size);
-  return NO_ERROR;
+  return scan_cache_p->assign_recdes_to_area (*recdes_p, (size_t) size);
 }
 
 /*
@@ -37775,16 +37764,13 @@ heap_scancache_block_allocate (cubmem::block &b, size_t size)
     }
 
   cubmem::no_refusal scope (size);
-  if (b.ptr == NULL)
+  char *ptr = (char *) ((b.ptr == NULL) ? db_private_alloc (NULL, size) : db_private_realloc (NULL, b.ptr, size));
+  if (ptr == NULL)
     {
-      b.ptr = (char *) db_private_alloc (NULL, size);
-      assert (b.ptr != NULL);
+      // the block stays as it was; heap_scancache::reserve_area () looks at its size
+      return;
     }
-  else
-    {
-      b.ptr = (char *) db_private_realloc (NULL, b.ptr, size);
-      assert (b.ptr != NULL);
-    }
+  b.ptr = ptr;
   b.dim = size;
 }
 
@@ -37809,7 +37795,14 @@ heap_scancache::alloc_area ()
 {
   if (m_area == NULL)
     {
-      m_area = new cubmem::single_block_allocator (HEAP_SCANCACHE_BLOCK_ALLOCATOR);
+      try
+	{
+	  m_area = new cubmem::single_block_allocator (HEAP_SCANCACHE_BLOCK_ALLOCATOR);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  // its std::function members found no memory: m_area stays NULL. The callers may hold a page
+	}
     }
 }
 
@@ -37820,33 +37813,43 @@ heap_scancache::end_area ()
   m_area = NULL;
 }
 
-void
+int
 heap_scancache::reserve_area (size_t size)
 {
   alloc_area ();
-  m_area->reserve (size);
+  if (m_area != NULL)
+    {
+      m_area->reserve (size);
+      if (m_area->get_ptr () != NULL && m_area->get_size () >= size)
+	{
+	  return NO_ERROR;
+	}
+    }
+  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+    }
+  return ER_OUT_OF_VIRTUAL_MEMORY;
 }
 
-void
+int
 heap_scancache::assign_recdes_to_area (RECDES & recdes, size_t size /* = 0 */)
 {
-  reserve_area (size);
+  int error_code = reserve_area (size);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
   recdes.data = m_area->get_ptr ();
   recdes.area_size = (int) m_area->get_size ();
+  return NO_ERROR;
 }
 
 bool
 heap_scancache::is_recdes_assigned_to_area (const RECDES & recdes) const
 {
   return m_area != NULL && recdes.data == m_area->get_ptr ();
-}
-
-const cubmem::block_allocator &
-heap_scancache::get_area_block_allocator ()
-{
-  alloc_area ();
-  return m_area->get_block_allocator ();
 }
 
 int

@@ -338,6 +338,10 @@ namespace parallel_scan
 	    }
 	  list_id = qfile_open_list (thread_p, &type_list, NULL, m_query_id,
 				     QFILE_FLAG_ALL | QFILE_FLAG_NO_MEMBUF | XASL_LIST_BACKWARD_FLAG (curr_xasl), NULL);
+	  if (type_list.domp != nullptr)
+	    {
+	      db_private_free_and_init (thread_p, type_list.domp);
+	    }
 	  if (!list_id)
 	    {
 	      m_err_messages_p->move_top_error_message_to_this();
@@ -346,10 +350,6 @@ namespace parallel_scan
 	    }
 	  m_.writer_results.push_back (list_id);
 	  tl.writer_result_p = list_id;
-	  if (type_list.domp != nullptr)
-	    {
-	      db_private_free_and_init (thread_p, type_list.domp);
-	    }
 	  if (m_.instnum_mode == parallel_scan::instnum_mode::ATOMIC_DRAW && !m_.instnum_draw.limit_resolved)
 	    {
 	      /* resolve the rhs once under the mutex; all workers carry the same host variables. */
@@ -2149,10 +2149,6 @@ namespace parallel_scan
 	    JSON_DOC *json_null_doc = db_json_allocate_doc ();
 	    if (json_null_doc == nullptr)
 	      {
-		/* db_json_allocate_doc goes through the noexcept allocator and returns NULL
-		 * on OOM without setting an error; db_make_json would otherwise wrap the
-		 * NULL document into a non-NULL DB_VALUE and crash the accumulate call. */
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
 		m_err_messages_p->move_top_error_message_to_this ();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		return false;
@@ -2287,10 +2283,6 @@ namespace parallel_scan
 		JSON_DOC *json_null_doc = db_json_allocate_doc ();
 		if (json_null_doc == nullptr)
 		  {
-		    /* db_json_allocate_doc goes through the noexcept allocator and returns NULL
-		     * on OOM without setting an error; db_make_json would otherwise wrap the
-		     * NULL document into a non-NULL DB_VALUE and crash the accumulate call. */
-		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
 		    m_err_messages_p->move_top_error_message_to_this ();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		    return false;

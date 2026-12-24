@@ -1920,7 +1920,7 @@ get_substructure_set (OR_BUF * buf, LREADER reader, int expected)
 	}
       else
 	{
-	  if (er_errid () != NO_ERROR)
+	  if (er_errid () != NO_ERROR && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	    }
@@ -2260,7 +2260,7 @@ disk_to_domain2 (OR_BUF * buf)
       error_code = db_json_load_validator (schema_raw, domain->json_validator);
       if (error_code != NO_ERROR)
 	{
-	  assert_release (false);
+	  assert_release (error_code == ER_OUT_OF_VIRTUAL_MEMORY);
 	  tp_domain_free (domain);
 	  free_var_table (vars);
 	  db_private_free_and_init (NULL, schema_raw);
@@ -4307,6 +4307,20 @@ disk_to_class (OR_BUF * buf, SM_CLASS ** class_ptr)
   /* variable 16 */
   class_->partition =
     (SM_PARTITION *) get_substructure_set (buf, (LREADER) disk_to_partition_info, vars[ORC_PARTITION_INDEX].length);
+
+  /* a domain is missing when its JSON schema found no memory */
+  for (int i = 0; i < 3; i++)
+    {
+      att = (i == 0) ? class_->attributes : (i == 1) ? class_->shared : class_->class_attributes;
+      for (; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+	{
+	  if (att->domain == NULL)
+	    {
+	      ASSERT_ERROR ();
+	      goto on_error;
+	    }
+	}
+    }
 
   /* build the ordered instance/shared instance list */
   classobj_fixup_loaded_class (class_);

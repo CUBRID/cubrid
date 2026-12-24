@@ -70,6 +70,7 @@
 #include <cstdint>
 #include <forward_list>
 #include <map>
+#include <new>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -178,6 +179,7 @@ namespace cubbase
       // each map represents one level in tracker
       // list holds all levels
       std::forward_list<map_type> m_tracked_stack;
+      std::size_t m_lost_levels;            // levels on top of the list that found no memory; nothing is tracked in them
 #if !defined (NDEBUG)
       std::uint64_t m_sequence;             // number of resources tracked so far
 #endif // !NDEBUG
@@ -228,6 +230,7 @@ namespace cubbase
     , m_resource_count (0)
     , m_max_reuse (max_reuse)
     , m_tracked_stack ()
+    , m_lost_levels (0)
 #if !defined (NDEBUG)
     , m_sequence (0)
 #endif // !NDEBUG
@@ -290,8 +293,18 @@ namespace cubbase
 #if !defined (NDEBUG)
     sequence = ++m_sequence;
 #endif // !NDEBUG
-    auto inserted = map.emplace (std::piecewise_construct, std::forward_as_tuple (res),
-				 std::forward_as_tuple (origin, size, kind, sequence, use_count));
+    std::pair<typename map_type::iterator, bool> inserted;
+    try
+      {
+	inserted = map.emplace (std::piecewise_construct, std::forward_as_tuple (res),
+				std::forward_as_tuple (origin, size, kind, sequence, use_count));
+      }
+    catch (const std::bad_alloc &)
+      {
+	// as abort (), which needs memory for its message
+	m_is_aborted = true;
+	return;
+      }
     if (inserted.second)
       {
 	// did insert
@@ -403,7 +416,18 @@ namespace cubbase
     map.erase (tracked);
     item.m_grown = origin;
     item.m_size = size;
-    restrack_assert (map.emplace (to, item).second);
+    bool is_added = false;
+    try
+      {
+	is_added = map.emplace (to, item).second;
+      }
+    catch (const std::bad_alloc &)
+      {
+	m_is_aborted = true;
+	m_resource_count--;
+	return;
+      }
+    restrack_assert (is_added);
   }
 
   template <typename Res>
@@ -566,14 +590,26 @@ namespace cubbase
 	return;
       }
 
-    if (m_tracked_stack.empty ())
+    if (m_tracked_stack.empty () && m_lost_levels == 0)
       {
 	// fresh start. set abort as false
 	m_resource_count = 0;
 	m_is_aborted = false;
       }
 
-    m_tracked_stack.emplace_front ();
+    if (m_lost_levels == 0)
+      {
+	try
+	  {
+	    m_tracked_stack.emplace_front ();
+	    return;
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    m_is_aborted = true;
+	  }
+      }
+    m_lost_levels++;
   }
 
   template <typename Res>
@@ -592,6 +628,12 @@ namespace cubbase
   {
     if (!m_enabled)
       {
+	return;
+      }
+
+    if (m_lost_levels > 0)
+      {
+	m_lost_levels--;
 	return;
       }
 

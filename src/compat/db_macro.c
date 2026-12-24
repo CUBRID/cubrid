@@ -1934,6 +1934,12 @@ db_get_deep_copy_of_json (const DB_JSON * src, DB_JSON * dst)
 
   doc_copy = db_json_get_copy_of_doc (src->document);
 
+  if (doc_copy == NULL)
+    {
+      db_private_free (NULL, raw_schema_body);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
   dst->schema_raw = raw_schema_body;
   dst->document = doc_copy;
 
@@ -3149,14 +3155,13 @@ db_convert_json_into_scalar (const DB_VALUE * src, DB_VALUE * dest)
       }
     case DB_JSON_BOOL:
       {
-	char *str = db_json_get_bool_as_str_from_document (doc);
+	const char *str = db_json_get_bool_as_str_from_document (doc);
 	int error_code = db_make_string (dest, str);
 	if (error_code != NO_ERROR)
 	  {
 	    ASSERT_ERROR ();
 	    return error_code;
 	  }
-	dest->need_clear = true;
 	break;
       }
     case DB_JSON_NULL:

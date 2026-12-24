@@ -16090,7 +16090,8 @@ mr_setval_json (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 	  dest->data.json.document = db_json_get_copy_of_doc (src->data.json.document);
 	  dest->data.json.schema_raw = db_private_strdup (NULL, src->data.json.schema_raw);
 	  dest->need_clear = true;
-	  if (dest->data.json.schema_raw == NULL && src->data.json.schema_raw != NULL)
+	  if (dest->data.json.document == NULL
+	      || (dest->data.json.schema_raw == NULL && src->data.json.schema_raw != NULL))
 	    {
 	      pr_clear_value (dest);
 	      return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -16199,17 +16200,15 @@ mr_data_cmpdisk_json (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercio
   or_init (&second_buf, second, 0);
 
   rc = db_json_deserialize (&first_buf, doc1);
-  if (rc != NO_ERROR)
+  if (rc == NO_ERROR)
     {
-      ASSERT_ERROR ();
-      return res;
+      rc = db_json_deserialize (&second_buf, doc2);
     }
-
-  rc = db_json_deserialize (&second_buf, doc2);
   if (rc != NO_ERROR)
     {
       ASSERT_ERROR ();
-      return res;
+      db_json_delete_doc (doc1);
+      return total_order ? DB_EQ : DB_UNK;	/* as in mr_cmpval_json () */
     }
 
   db_make_json (&json1, doc1, true);
@@ -16277,6 +16276,13 @@ mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
       cubmem::no_refusal scope (SIZE_MAX);
       str1 = db_json_get_json_body_from_document (*doc1);
       str2 = db_json_get_json_body_from_document (*doc2);
+      if (str1 == NULL || str2 == NULL)
+	{
+	  /* no memory: the statement ends with that error. Until then a sort needs one answer for both directions */
+	  db_private_free (NULL, str1);
+	  db_private_free (NULL, str2);
+	  return total_order ? DB_EQ : DB_UNK;
+	}
 
       db_make_string (&scalar_value1, str1);
       db_make_string (&scalar_value2, str2);

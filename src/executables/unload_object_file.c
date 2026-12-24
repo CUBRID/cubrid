@@ -1584,6 +1584,10 @@ fprint_special_strings (TEXT_OUTPUT * tout, DB_VALUE * value)
       break;
     case DB_TYPE_JSON:
       json_body = db_get_json_raw_body (value);
+      if (json_body == NULL)
+	{
+	  goto exit_on_error;
+	}
       CHECK_PRINT_ERROR (text_print (tout, NULL, 0, "'%s'", json_body));
       db_private_free (NULL, json_body);
       break;

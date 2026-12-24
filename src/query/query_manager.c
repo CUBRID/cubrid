@@ -1479,14 +1479,21 @@ qmgr_check_client_internal_lob_values (THREAD_ENTRY * thread_p, int dbval_count,
 #endif /* SERVER_MODE */
 
 /*
- * qmgr_set_error_of_memory_limit () - a statement that was ended for the runtime memory limit has its error, whatever error came
- *   after it: a statement told to stop is "interrupted" then, and the NULL of a refused value may fail in a NOT NULL column
+ * qmgr_set_error_of_memory_limit () - a statement that was ended for the runtime memory limit, or that found no memory for a
+ *   value (rtmem_set_no_memory ()), has its error, whatever error came after it: a statement told to stop is "interrupted"
+ *   then, and the NULL of a refused value may fail in a NOT NULL column
  */
 static void
 qmgr_set_error_of_memory_limit (THREAD_ENTRY * thread_p, const rtmem_query_account_t * acc)
 {
   if (!rtmem_account_ends_statement (acc))
     {
+      if (acc != NULL && __atomic_load_n (&acc->no_memory, __ATOMIC_ACQUIRE) != 0U
+	  && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_clear ();
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	}
       return;
     }
   size_t used = rtmem_account_get_abort_bytes (acc);

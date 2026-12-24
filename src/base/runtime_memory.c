@@ -357,7 +357,7 @@ struct alignas (64) rtmem_query_ctx
 #endif
 #if defined (RTMEM_TRACK_QCTX)
   pthread_mutex_t track_lock;	/* any thread of the query takes and frees */
-  cubbase::alloc_tracker * tracker;
+  cubbase::alloc_tracker * tracker;	/* NULL: no memory for it, the query is not tracked */
 #endif
   rtmem_qctx_shard_t inline_shard;
 };
@@ -370,14 +370,20 @@ rtmem_qctx_track_start (rtmem_query_ctx_t * qctx)
 {
   pthread_mutex_init (&qctx->track_lock, NULL);
   qctx->tracker = new cubbase::alloc_tracker ("Query Context Memory", true, RTMEM_QCTX_TRACK_MAX_ITEMS, "res_ptr");
-  qctx->tracker->push_track ();
+  if (qctx->tracker != NULL)
+    {
+      qctx->tracker->push_track ();
+    }
 }
 
 /* writes what the query did not free, and stops there, also for a query that ended with an error */
 static void
 rtmem_qctx_track_end (rtmem_query_ctx_t * qctx)
 {
-  qctx->tracker->pop_track ();
+  if (qctx->tracker != NULL)
+    {
+      qctx->tracker->pop_track ();
+    }
   delete qctx->tracker;
   qctx->tracker = NULL;
   pthread_mutex_destroy (&qctx->track_lock);
@@ -386,6 +392,10 @@ rtmem_qctx_track_end (rtmem_query_ctx_t * qctx)
 static void
 rtmem_qctx_track (rtmem_query_ctx_t * qctx, const void *ptr, size_t size)
 {
+  if (qctx->tracker == NULL)
+    {
+      return;
+    }
   pthread_mutex_lock (&qctx->track_lock);
   qctx->tracker->increment (cubbase::restrack_caller::get (), size, "query context", ptr);
   pthread_mutex_unlock (&qctx->track_lock);
@@ -395,6 +405,10 @@ rtmem_qctx_track (rtmem_query_ctx_t * qctx, const void *ptr, size_t size)
 static void
 rtmem_qctx_untrack (rtmem_query_ctx_t * qctx, const void *ptr)
 {
+  if (qctx->tracker == NULL)
+    {
+      return;
+    }
   pthread_mutex_lock (&qctx->track_lock);
   qctx->tracker->decrement (ptr);
   pthread_mutex_unlock (&qctx->track_lock);
@@ -823,7 +837,7 @@ rtmem_account_init_ex (rtmem_query_account_t * acc, int tran_index, uint32_t ses
   acc->session_id = session_id;
   __atomic_store_n (&acc->flags, flags, __ATOMIC_RELAXED);
   /* Encode active registration as (stripe + 1) so 0 means unregistered and destroy unlocks the exact bucket. */
-  acc->active = (uint32_t) (stripe + 1U);
+  acc->active = (uint16_t) (stripe + 1U);
   acc->ref_and_bound = RTMEM_ACC_REF_ONE;
 
   rtmem_accounts_line *bucket = &g_rtmem_accounts[stripe];
@@ -1079,6 +1093,7 @@ rtmem_account_release_or_park (rtmem_query_account_t * acc, rtmem_heap_t * cur_h
 	  acc->session_id = 0U;
 	  __atomic_store_n (&acc->abort_since_sec, 0U, __ATOMIC_RELAXED);
 	  __atomic_store_n (&acc->flags, 0U, __ATOMIC_RELAXED);
+	  __atomic_store_n (&acc->no_memory, 0U, __ATOMIC_RELAXED);
 	  cur_heap->spare_acc = acc;
 	  return;
 	}
@@ -1188,7 +1203,22 @@ rtmem_account_must_fail (const rtmem_query_account_t * acc)
 bool
 rtmem_heap_must_fail (UINTPTR heap_id)
 {
-  return rtmem_account_must_fail (rtmem_heap_get_account (heap_id));
+  const rtmem_query_account_t *acc = rtmem_heap_get_account (heap_id);
+  return rtmem_account_must_fail (acc) || (acc != NULL && __atomic_load_n (&acc->no_memory, __ATOMIC_ACQUIRE) != 0U);
+}
+
+/*
+ * rtmem_set_no_memory () - the statement of this heap ends with an error: the system had no memory for a value whose user
+ *   cannot return one, as a comparison. Outside a statement there is no account and only the error of the thread stays
+ */
+void
+rtmem_set_no_memory (UINTPTR heap_id)
+{
+  rtmem_query_account_t *acc = rtmem_heap_get_account (heap_id);
+  if (acc != NULL)
+    {
+      __atomic_store_n (&acc->no_memory, 1U, __ATOMIC_RELEASE);
+    }
 }
 
 /* From here on the statement gets its memory: an error would leave what it has committed behind. Its session may still be
@@ -6378,9 +6408,12 @@ rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
 	  old_n->size = new_size;
 	  __atomic_fetch_add (&old_n->qctx->sys_live_bytes, delta, __ATOMIC_RELAXED);
 #if defined (RTMEM_TRACK_QCTX)
-	  pthread_mutex_lock (&old_n->qctx->track_lock);
-	  old_n->qctx->tracker->move (ptr, np, cubbase::restrack_caller::get (), new_size);
-	  pthread_mutex_unlock (&old_n->qctx->track_lock);
+	  if (old_n->qctx->tracker != NULL)
+	    {
+	      pthread_mutex_lock (&old_n->qctx->track_lock);
+	      old_n->qctx->tracker->move (ptr, np, cubbase::restrack_caller::get (), new_size);
+	      pthread_mutex_unlock (&old_n->qctx->track_lock);
+	    }
 #endif
 	  rtmem_sys_qctx_insert (old_n);
 	}
@@ -6438,7 +6471,7 @@ rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
     }
   memcpy (new_ptr, ptr, (old_payload < new_size) ? old_payload : new_size);
 #if defined (RTMEM_TRACK_QCTX)
-  if (meta->qctx_shard != NULL)
+  if (meta->qctx_shard != NULL && meta->qctx_shard->qctx->tracker != NULL)
     {
       /* the new block keeps the origin of the old one */
       rtmem_query_ctx_t *qctx = meta->qctx_shard->qctx;

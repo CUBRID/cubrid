@@ -32,6 +32,7 @@
 #include <vector>
 
 // forward def
+struct tp_domain;
 struct db_value;
 class regu_variable_node;
 
@@ -63,6 +64,7 @@ void stx_set_xasl_errcode (THREAD_ENTRY *thread_p, int errcode);
 int stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_stream_size);
 bool stx_check_stream_range (THREAD_ENTRY *thread_p, const char *ptr, INT64 size);
 void stx_set_invalid_stream (THREAD_ENTRY *thread_p);
+void stx_check_json_schema (THREAD_ENTRY *thread_p, const tp_domain *domain);
 
 int stx_mark_struct_visited (THREAD_ENTRY *thread_p, const void *ptr, void *str);
 void *stx_get_struct_visited_ptr (THREAD_ENTRY *thread_p, const void *ptr);

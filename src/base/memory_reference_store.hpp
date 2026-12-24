@@ -43,7 +43,7 @@ namespace cubmem
       T *get_mutable () const;
       T *release_mutable_reference ();
 
-      void create_mutable_reference ();
+      bool create_mutable_reference ();	// false: no memory, the error is set
       void set_immutable_reference (T *ptr);
       void set_mutable_reference (T *ptr);
 

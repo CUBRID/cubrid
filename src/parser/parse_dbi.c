@@ -699,6 +699,13 @@ pt_dbval_to_value (PARSER_CONTEXT * parser, const DB_VALUE * val)
 	{
 	  result->data_type->type_enum = result->type_enum;
 	  json_body = db_get_json_raw_body (val);
+	  if (json_body == NULL)
+	    {
+	      parser_free_node (parser, result);
+	      PT_INTERNAL_ERROR (parser, "allocate new node");
+	      result = NULL;
+	      break;
+	    }
 	  result->info.value.data_value.str = pt_append_nulstring (parser, (PARSER_VARCHAR *) NULL, json_body);
 	  db_private_free (NULL, json_body);
 	  if (db_get_json_schema (val) != NULL)
@@ -706,7 +713,7 @@ pt_dbval_to_value (PARSER_CONTEXT * parser, const DB_VALUE * val)
 	      /* check valid schema */
 	      if (db_json_validate_json (db_get_json_schema (val)) != NO_ERROR)
 		{
-		  assert (false);
+		  assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 		  parser_free_node (parser, result);
 		  PT_INTERNAL_ERROR (parser, "invalid json schema");
 		  result = NULL;
@@ -3149,9 +3156,9 @@ pt_bind_helper (PARSER_CONTEXT * parser, PT_NODE * node, DB_VALUE * val, int *da
       if (dt)
 	{
 	  json_body = db_json_get_json_body_from_document (*val->data.json.document);
-	  if (db_json_validate_json (json_body) != NO_ERROR)
+	  if (json_body == NULL || db_json_validate_json (json_body) != NO_ERROR)
 	    {
-	      assert (false);
+	      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 	      parser_free_node (parser, dt);
 	      /* TODO: set a real error. */
 	      PT_INTERNAL_ERROR (parser, "json validation failed");

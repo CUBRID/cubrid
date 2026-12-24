@@ -201,10 +201,10 @@ struct heap_scancache
 
     void start_area ();
     void end_area ();
-    void reserve_area (size_t size = 0);
-    void assign_recdes_to_area (RECDES & recdes, size_t size = 0);
+    /* NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY with the error set: then the area and recdes stay as they were */
+    int reserve_area (size_t size = 0);
+    int assign_recdes_to_area (RECDES & recdes, size_t size = 0);
     bool is_recdes_assigned_to_area (const RECDES & recdes) const;
-    const cubmem::block_allocator &get_area_block_allocator ();
 
     // todo - add constructor/destructor; should automatically call heap_scancache_end on destructor if started
 

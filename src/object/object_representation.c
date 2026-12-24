@@ -3294,7 +3294,7 @@ unpack_domain_2 (OR_BUF * buf, int *is_null)
 	  if (has_schema)
 	    {
 	      rc = or_get_json_validator (buf, d->json_validator);
-	      if (rc != NO_ERROR)
+	      if (rc != NO_ERROR && rc != ER_OUT_OF_VIRTUAL_MEMORY)	/* as in unpack_domain () */
 		{
 		  goto error;
 		}
@@ -3683,12 +3683,12 @@ unpack_domain (OR_BUF * buf, int *is_null)
 	      if ((carrier & OR_DOMAIN_SCHEMA_FLAG) != 0)
 		{
 		  rc = or_get_json_schema (buf, schema_raw);
-		  if (rc != NO_ERROR)
+		  if (rc != NO_ERROR && rc != ER_OUT_OF_VIRTUAL_MEMORY)
 		    {
 		      goto error;
 		    }
 		  or_align (buf, OR_INT_SIZE);
-		  assert (er_errid () == NO_ERROR);
+		  assert (er_errid () == NO_ERROR || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 		}
 	      break;
 
@@ -3714,7 +3714,9 @@ unpack_domain (OR_BUF * buf, int *is_null)
 		    {
 		      rc = db_json_load_validator (schema_raw, dom->json_validator);
 		      db_private_free_and_init (NULL, schema_raw);
-		      if (rc != NO_ERROR)
+		      /* no memory: the domain goes on without the schema and the error stays, for the callers read what
+		       * follows it. What must not lose the schema looks at the error (stx_check_json_schema ()) */
+		      if (rc != NO_ERROR && rc != ER_OUT_OF_VIRTUAL_MEMORY)
 			{
 			  ASSERT_ERROR ();
 			  goto error;
@@ -6481,9 +6483,16 @@ or_get_json_schema (OR_BUF * buf, REFPTR (char, schema))
 
   ASSERT_ALIGN (buf->ptr, INT_ALIGNMENT);
 
+  char *start = buf->ptr;
   rc = tp_String.data_readval (buf, &schema_value, NULL, -1, false, NULL, 0);
   if (rc != NO_ERROR)
     {
+      if (rc == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the callers go on after the schema */
+	  buf->ptr = start;
+	  (void) tp_String.data_readval (buf, NULL, NULL, -1, false, NULL, 0);
+	}
       return rc;
     }
 

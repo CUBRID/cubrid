@@ -6940,6 +6940,11 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
 	int bytes_size = 0;
 
 	str = db_get_json_raw_body (val);
+	if (str == NULL)
+	  {
+	    net_buf->err_code = CAS_ER_NO_MORE_MEMORY;	/* the reply becomes this error */
+	    return 0;
+	  }
 	bytes_size = strlen (str);
 
 	/* no matter which column type is returned to client (JSON or STRING, depending on client version),

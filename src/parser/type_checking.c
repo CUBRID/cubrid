@@ -22081,7 +22081,11 @@ pt_fold_const_function (PARSER_CONTEXT * parser, PT_NODE * func)
 
   if (pt_evaluate_function (parser, func, &dbval_res) == NO_ERROR)
     {
-      result = pt_dbval_to_value (parser, &dbval_res);
+      PT_NODE *value = pt_dbval_to_value (parser, &dbval_res);
+      if (value != NULL)
+	{
+	  result = value;
+	}
     }
 
   pr_clear_value (&dbval_res);

@@ -126,7 +126,7 @@
     } \
   while (0)
 
-/* whether the statement was refused memory or told to stop for the limit (rtmem_account_must_fail ()); sets the error */
+/* whether the statement was refused memory, or told to stop for the limit (rtmem_heap_must_fail ()); sets the error */
 static inline bool
 qexec_must_fail (THREAD_ENTRY * thread_p)
 {
@@ -135,11 +135,18 @@ qexec_must_fail (THREAD_ENTRY * thread_p)
       return false;
     }
   /* an error was dropped on the way here: find who did, the release build only ends the statement */
-  assert (er_errid () != NO_ERROR);
+  const rtmem_query_account_t *acc = rtmem_heap_get_account (thread_p->private_heap_id);
+  assert (er_errid () != NO_ERROR || !rtmem_account_must_fail (acc));
   if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
     {
-      rtmem_set_limit_error (ARG_FILE_LINE,
-			     rtmem_account_get_abort_bytes (rtmem_heap_get_account (thread_p->private_heap_id)));
+      if (rtmem_account_must_fail (acc))
+	{
+	  rtmem_set_limit_error (ARG_FILE_LINE, rtmem_account_get_abort_bytes (acc));
+	}
+      else
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	}
     }
   return true;
 }
@@ -20711,6 +20718,7 @@ qexec_setup_list_id (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   /* hand-built one-column list, backward capable since its tuples are fetched (scrolled) by the client */
   if (qfile_type_list_alloc (&list_id->type_list, 1, QFILE_TUPLE_HDR_SIZE_BACKWARD) != NO_ERROR)
     {
+      list_id->type_list.type_cnt = 0;	/* not counted: qfile_clear_list_id () must not count it back */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      sizeof (TP_DOMAIN *) + sizeof (QFILE_COL_LAYOUT));
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -20718,6 +20726,8 @@ qexec_setup_list_id (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   /* set up to return object domains in case we want to return the updated/inserted/deleted oid's */
   list_id->type_list.domp[0] = &tp_Object_domain;
   qfile_set_layout (&list_id->type_list);	/* compute layout after setting domp[0] */
+  assert (list_id->type_list.type_cnt == 1);
+  qfile_update_qlist_count (thread_p, list_id, 1);
 
   if (xasl->type == INSERT_PROC && XASL_IS_FLAGED (xasl, XASL_RETURN_GENERATED_KEYS))
     {
@@ -20728,9 +20738,6 @@ qexec_setup_list_id (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 	}
       VFID_COPY (&(list_id->temp_vfid), &(list_id->tfile_vfid->temp_vfid));
     }
-
-  assert (list_id->type_list.type_cnt == 1);
-  qfile_update_qlist_count (thread_p, list_id, 1);
 
   return NO_ERROR;
 }
@@ -29692,6 +29699,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 {
 #if !defined (NDEBUG)
   const unsigned int bind_checksum = qexec_bind_checksum (dbval_cnt, dbval_ptr);
+  const bool is_bind_hashed = (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY);	/* the hash of a JSON value needs memory */
 #endif
   int stat = NO_ERROR;
   QFILE_LIST_ID *list_id = NULL;
@@ -30015,7 +30023,8 @@ end:
 #endif /* ENABLE_SYSTEMTAP */
 #if !defined (NDEBUG)
   /* CBRD-27583: the server does not change a bound value */
-  assert (qexec_bind_checksum (dbval_cnt, dbval_ptr) == bind_checksum);
+  assert (!is_bind_hashed || qexec_bind_checksum (dbval_cnt, dbval_ptr) == bind_checksum
+	  || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 #endif
   return list_id;
 }
