@@ -26,6 +26,7 @@
 #include "authenticate_password.hpp"
 
 #include "authenticate.h"
+#include "db.h"
 #include "dbtype.h"
 #include "encryption.h" /* crypt_seed () */
 #include "crypt_opfunc.h" /* crypt_sha_two () */
@@ -741,14 +742,14 @@ au_set_password_internal (MOP user, const char *password, int encode, char encry
     }
 
   /* update timestamps of the password object */
-  error = is_new_pass ? au_set_new_timestamps (pass) : au_update_timestamps (pass);
+  error = db_put_obj_timestamps (pass, is_new_pass);
   if (error != NO_ERROR)
     {
       goto end;
     }
 
   /* update timestamps of the user object */
-  error = au_update_timestamps (user);
+  error = db_put_obj_timestamps (user, false);
   if (error != NO_ERROR)
     {
       goto end;

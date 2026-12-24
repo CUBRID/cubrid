@@ -41,8 +41,21 @@
 #include "sp_constants.hpp"
 #include "pl_signature.hpp"
 
+/*
+ * Lines before a PL/CSQL block in the procedure of a block trigger.
+ * The compiler subtracts it, so a line of an error is a line of the block.
+ */
+#define JSP_TRIGGER_BLOCK_LINE_OFFSET 2
+
+namespace cubpl
+{
+  struct plcsql_correlation_use;
+}
+
 extern int jsp_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int jsp_create_system_generated_procedure (const char *create_sql);
+extern int jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_name, const char **names,
+				    int n_names, std::vector < cubpl::plcsql_correlation_use > &uses);
 extern int jsp_drop_system_generated_procedure (const char *name);
 extern int jsp_alter_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int alter_stored_procedure_code (PARSER_CONTEXT * parser, MOP sp_mop, const char *name, const char *owner_str,
@@ -59,6 +72,7 @@ extern int jsp_make_pl_args (PARSER_CONTEXT * parser, PT_NODE * node, int num_pa
 			     cubpl::pl_signature & signature);
 
 extern int jsp_is_exist_stored_procedure (const char *name);
+extern bool jsp_is_param_type_supported (DB_TYPE type);
 
 extern char *jsp_get_owner_name (const char *name, char *buf, int buf_size);
 extern int jsp_get_return_type (const char *name);
@@ -81,5 +95,5 @@ extern void jsp_unset_prepare_call (void);
 extern bool jsp_is_prepare_call (void);
 
 extern PT_NODE *jsp_get_default_expr_node_list (PARSER_CONTEXT * parser, cubpl::pl_signature & sig,
-						bool * flag_si_datetime);
+						bool * reads_statement_clock);
 #endif /* _JSP_CL_H_ */

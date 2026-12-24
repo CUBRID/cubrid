@@ -75,11 +75,38 @@ int xs_callback_send (cubthread::entry *thread_p, const cubmem::extensible_block
 	 (char *) mem.get_read_ptr (), (int) mem.get_size ());
 }
 
+/* The client reads callbacks in order, so its answer to one means it has read every callback sent before. A routine
+ * sends METHOD_REQUEST_END only after an answered callback, and a METHOD_REQUEST_INVOKE that waits for an answer
+ * follows METHOD_REQUEST_ARG_PREPARE, so at most two go unanswered while the client answers. More means a one-way
+ * callback that repeats on its own, which fills the connection's send queue as the rights change around every call
+ * once did (CBRD-28782): let it wait for an answer, or carry its content on a callback that does. */
+static const int XS_CALLBACK_MAX_UNANSWERED = 2;
+
+void
+xs_callback_note_one_way (cubthread::entry *thread_p)
+{
+  int unanswered;
+
+  if (thread_p == NULL || thread_p->conn_entry == NULL)
+    {
+      return;
+    }
+
+  unanswered = __atomic_add_fetch (&thread_p->conn_entry->unanswered_callbacks, 1, __ATOMIC_RELAXED);
+  assert (unanswered <= XS_CALLBACK_MAX_UNANSWERED);
+}
+
 int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &func)
 {
   cubmem::block buffer (0, nullptr);
 
   int error = xs_receive_data_from_client (thread_p, &buffer.ptr, (int *) &buffer.dim);
+  /* A failed receive resets the count too: either an interrupt came after the answer, or the client is gone and will
+   * answer nothing. Nested routines then end one at a time, each sending METHOD_REQUEST_END after its own receive. */
+  if (thread_p != NULL && thread_p->conn_entry != NULL)
+    {
+      __atomic_store_n (&thread_p->conn_entry->unanswered_callbacks, 0, __ATOMIC_RELAXED);
+    }
   if (error == NO_ERROR && er_errid () == NO_ERROR)
     {
       error = func (buffer);
@@ -99,6 +126,13 @@ int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &fun
   return error;
 }
 #else
+/* SA_MODE runs the callback in this process, so nothing waits in a send queue */
+void
+xs_callback_note_one_way (cubthread::entry *thread_p)
+{
+  (void) thread_p;
+}
+
 void
 xs_callback_begin_wait (cubthread::entry *thread_p)
 {

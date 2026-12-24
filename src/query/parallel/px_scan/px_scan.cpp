@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -409,8 +408,9 @@ extern "C"
 	assert (thread_p->private_heap_id != 0);
 	if (oid_is_system_class (class_oid) || mvcc_is_mvcc_disabled_class (class_oid))
 	  {
-	    /* parallel-thread heap scan not supported */
-	    ACCESS_SPEC_SET_FLAG (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+	    /* parallel-thread heap scan not supported: try single-thread heap scan.  The spec's flags stay as the XASL
+	     * generation set them, which both sides read for the expression share (xasl_expr_share_spec ()). */
+	    return NO_ERROR;
 	  }
       }
 
@@ -1742,10 +1742,9 @@ namespace parallel_scan
       {
 	m_uses_xasl_clone = false;
 
-	THREAD_ENTRY *main_thread_p = thread_get_main_thread (m_thread_p);
-	if (main_thread_p->xasl_unpack_info_ptr)
+	if (m_query_entry->xasl_unpack_info != nullptr)
 	  {
-	    /* use unpack info ptr for execute. */
+	    /* the workers unpack the query's stream again (task::clone_xasl ()) */
 	  }
 	else
 	  {
@@ -2012,7 +2011,7 @@ namespace parallel_scan
 
 	if (m_xasl->scan_ptr)
 	  {
-	    m_pre_execution_info.apply_pre_execution_info (m_xasl);
+	    m_pre_execution_info.apply_pre_execution_info (m_thread_p, m_xasl);
 	  }
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
@@ -2024,7 +2023,7 @@ namespace parallel_scan
 	scan_code = m_result_handler->read (m_thread_p, m_xasl->proc.buildvalue.agg_list);
 	if (m_xasl->scan_ptr)
 	  {
-	    m_pre_execution_info.apply_pre_execution_info (m_xasl);
+	    m_pre_execution_info.apply_pre_execution_info (m_thread_p, m_xasl);
 	  }
       }
     else

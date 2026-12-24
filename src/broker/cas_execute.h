@@ -32,7 +32,10 @@ extern int ux_check_connection (void);
 extern int ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_err_msg);
 extern int ux_database_reconnect (void);
 extern int ux_is_database_connected (void);
+extern void ux_reset_executed (void);
+extern bool ux_executed_may_write (void);
 extern void ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle);
+extern void ux_stmt_cache_lend_to_routines (void);
 extern int ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * ne_buf, T_REQ_INFO * req_info,
 		       unsigned int query_seq_num, int replace_rule_idx);
 extern int ux_end_tran (int tran_type, bool reset_con_status, bool ddl_audit_log);
@@ -67,6 +70,7 @@ extern int ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_siz
 extern int ux_execute_array (T_SRV_HANDLE * srv_h_id, int argc, void **argv, T_NET_BUF * net_buf,
 			     T_REQ_INFO * req_info);
 extern int ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info, char auto_commit_mode);
+extern void ux_log_unexecuted_statements (T_SRV_HANDLE * srv_handle, const char *func_name, int ret_code);
 extern int ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **argv, T_NET_BUF * net_buf);
 extern void ux_cursor_close (T_SRV_HANDLE * srv_handle);
 extern int ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf);
@@ -96,9 +100,9 @@ extern int ux_get_generated_keys (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf
 extern SESSION_ID ux_get_session_id (void);
 extern void ux_set_session_id (const SESSION_ID session_id);
 
-extern int ux_lob_new (int lob_type, T_NET_BUF * net_buf);
-extern int ux_lob_write (DB_VALUE * lob_dbval, int64_t offset, int size, char *data, T_NET_BUF * net_buf);
-extern int ux_lob_read (DB_VALUE * lob_dbval, int64_t offset, int size, T_NET_BUF * net_buf);
+extern int ux_lobfile_new (int lobfile_type, T_NET_BUF * net_buf);
+extern int ux_lobfile_write (DB_VALUE * lobfile_dbval, int64_t offset, int size, char *data, T_NET_BUF * net_buf);
+extern int ux_lobfile_read (DB_VALUE * lobfile_dbval, int64_t offset, int size, T_NET_BUF * net_buf);
 
 extern void ux_stream_reset (void);
 extern bool ux_stream_is_open (void);
@@ -116,6 +120,8 @@ extern int ux_stream_read_open (int stream_kind, char *config, int config_len, i
 				T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 extern int ux_stream_read (INT64 handle, int max, char flags, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 extern int ux_stream_release (INT64 handle, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
+extern int ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BUF * net_buf,
+				 T_REQ_INFO * req_info);
 extern void ux_stream_result_set_commit (T_REQ_INFO * req_info);
 
 extern int get_tuple_count (T_SRV_HANDLE * srv_handle);

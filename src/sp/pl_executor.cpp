@@ -144,7 +144,7 @@ namespace cubpl
 
   int
   executor::fetch_args_peek (regu_variable_list_node *val_list_p, VAL_DESCR *val_desc_p, OID *obj_oid_p,
-			     QFILE_TUPLE_RECORD *tplrec)
+			     QFILE_TUPLE_RECORD *tplrec, int num_default_args)
   {
     int error = NO_ERROR;
     int index = 0;
@@ -157,7 +157,7 @@ namespace cubpl
 	session *sess = get_session ();
 	if (sess && er_errid () == NO_ERROR)
 	  {
-	    // If send_data_to_client_no_reply() fails, it means the connection with CAS has been disconnected.
+	    // If a send to CAS fails, it means the connection with CAS has been disconnected.
 	    // In this case, get_session() should return NULL.
 	    // According to the current analysis, the following code should be unreachable.
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -171,11 +171,24 @@ namespace cubpl
     if (m_sig.has_args ())
       {
 	DB_VALUE *value = NULL;
+	const int first_default_arg = m_sig.arg.arg_size - num_default_args;
 
 	operand = val_list_p;
 	while (operand != NULL)
 	  {
+	    // the default of a parameter a call left out is a DEFAULT: a clock it reads is the statement clock
+	    const bool is_default = val_desc_p != NULL && index >= first_default_arg;
+	    const bool save_evaluating_default = is_default ? val_desc_p->evaluating_default : false;
+	    if (is_default)
+	      {
+		val_desc_p->evaluating_default = true;
+	      }
 	    error = fetch_peek_dbval (m_thread_p, &operand->value, val_desc_p, NULL, obj_oid_p, tplrec, &value);
+	    if (is_default)
+	      {
+		val_desc_p->evaluating_default = save_evaluating_default;
+	      }
+	    index++;
 	    if (error != NO_ERROR)
 	      {
 		m_args.clear ();
@@ -248,11 +261,13 @@ namespace cubpl
 	res = true;
 	break;
       // unsupported types
+      case DB_TYPE_CLOB:
+      case DB_TYPE_BLOB:
       case DB_TYPE_BIT:
       case DB_TYPE_VARBIT:
       case DB_TYPE_TABLE:
-      case DB_TYPE_BLOB:
-      case DB_TYPE_CLOB:
+      case DB_TYPE_BFILE:
+      case DB_TYPE_CFILE:
       case DB_TYPE_TIMESTAMPTZ:
       case DB_TYPE_TIMESTAMPLTZ:
       case DB_TYPE_DATETIMETZ:
@@ -290,7 +305,7 @@ namespace cubpl
 	session *sess = get_session ();
 	if (sess && er_errid () == NO_ERROR)
 	  {
-	    // If send_data_to_client_no_reply() fails, it means the connection with CAS has been disconnected.
+	    // If a send to CAS fails, it means the connection with CAS has been disconnected.
 	    // In this case, get_session() should return NULL.
 	    // According to the current analysis, the following code should be unreachable.
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -299,19 +314,9 @@ namespace cubpl
 	return er_errid ();
       }
 
-    /* Declared functions cannot execute SQL through CAS, so they need no CAS user push/pop. */
-    const bool change_rights = !m_stack->is_server_side_sql_forbidden ();
-
-    // execution rights
+    /* CAS acts for this call only on a callback, and each one carries the execution rights to act with */
     assert (m_sig.auth != NULL);
-    if (change_rights)
-      {
-	error = change_exec_rights (m_sig.auth);
-	if (error != NO_ERROR)
-	  {
-	    goto exit;
-	  }
-      }
+    m_stack->m_client_auth = m_sig.auth;
 
     error = request_invoke_command ();
     if (error != NO_ERROR)
@@ -335,12 +340,6 @@ exit:
 	  }
       }
 
-    // restore execution rights
-    if (change_rights && change_exec_rights (NULL) != NO_ERROR)
-      {
-	error = er_errid ();
-      }
-
     /* a PL that caught the deadlock error of its SQL must not make the statement succeed: its abort is left here */
     if (error == NO_ERROR)
       {
@@ -350,41 +349,6 @@ exit:
   }
 
   // runtime
-  int
-  executor::change_exec_rights (const char *auth_name)
-  {
-    int error = NO_ERROR;
-    int is_restore = (auth_name == NULL) ? 1 : 0;
-
-    if (is_restore == 0)
-      {
-	error = m_stack->send_data_to_client_no_reply (METHOD_CALLBACK_CHANGE_RIGHTS, is_restore,
-		std::string (auth_name));
-      }
-    else
-      {
-	error = m_stack->send_data_to_client_no_reply (METHOD_CALLBACK_CHANGE_RIGHTS, is_restore);
-      }
-
-    if (error != NO_ERROR)
-      {
-	// Check if the session is in an interrupting state by calling get_session()
-	// TODO: Verify the behavior of get_session() and validate this code flow.
-	session *sess = get_session ();
-	if (sess && er_errid () == NO_ERROR)
-	  {
-	    // If send_data_to_client_no_reply() fails, it means the connection with CAS has been disconnected.
-	    // In this case, get_session() should return NULL.
-	    // According to the current analysis, the following code should be unreachable.
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  }
-
-	error = er_errid ();
-      }
-
-    return error;
-  }
-
   int
   executor::request_invoke_command ()
   {
@@ -457,7 +421,13 @@ exit:
 	/* processing */
 	if (start_code == SP_CODE_INTERNAL_JDBC)
 	  {
-	    error_code = response_callback_command ();
+	    /* a procedure that runs SQL in a loop keeps the PL server busy, so the receive timeout may never check.
+	     * The SQL may also fail on the query timeout and the procedure may catch that error and go on */
+	    error_code = m_stack->check_interrupt ();
+	    if (error_code == NO_ERROR)
+	      {
+		error_code = response_callback_command ();
+	      }
 	  }
 	else if (start_code == SP_CODE_RESULT || start_code == SP_CODE_ERROR)
 	  {

@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -58,6 +57,10 @@ namespace parallel_query_execute
       {
 	return m_stats;
       }
+      inline bool is_root_executor () const
+      {
+	return m_is_root_executor;
+      }
     private:
       /* from parent */
       THREAD_ENTRY *m_root_thread_p;
@@ -88,6 +91,7 @@ namespace parallel_query_execute
 extern "C" {
   bool make_parallel_query_executor_recursively (THREAD_ENTRY *thread_p, xasl_node *xasl,
       parallel_query::worker_manager *worker_manager_p, int parallelism, xasl_state *xasl_state);
+  void delete_parallel_query_executors (xasl_node *xasl);
 }
 
 #endif /* _PX_QUERY_EXECUTOR_HPP_ */

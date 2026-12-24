@@ -312,12 +312,35 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_READ) \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_STREAM_RELEASE) \
   \
+  /* the transitional internal LOB upload-token protocol */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_UPLOAD_RELEASE) \
+  /* END of an internal LOB DML stream, whose statement may call back to the client */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_DML_END) \
+  /* the internal LOB locators a session's client was given, kept in the session when a CAS lets the client go */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_ISSUED) \
+  \
   /* what the cached XASL of an XASL_ID writes, for a stored procedure inside a SQL statement */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_QM_QUERY_GET_STMT_INFO) \
   \
   /* password proof for a client login or user switch, appended likewise */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_CHALLENGE) \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE) \
+  \
+  /* one MVCC snapshot for the connections of a client process (unloaddb --fetcher-count), appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT) \
+  /* distributed (2PC) transaction information for tranlist --global, appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_GETPACK_GLOBAL_TRAN) \
+  \
+  /* the smallest or largest key of an index, for the optimizer's estimate past a stale histogram */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY) \
+  \
+  /* cubrid killtran on a distributed (2PC) transaction, and the check of the CAS for a heuristic decision */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_RESOLVE) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC) \
+  \
+  /* the content of small internal LOB values named by their locators, with no stream */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_READ)
 
 enum net_server_request
 {
@@ -342,6 +365,19 @@ enum net_server_request
 #define NET_CAP_HA_REPL_DELAY           0x00000008
 #define NET_CAP_HA_REPLICA              0x00000004
 #define NET_CAP_HA_IGNORE_REPL_DELAY	0x00000002
+
+/* What a CDC client library can do, sent last in NET_SERVER_CDC_START_SESSION (cubrid_log_send_configurations).
+ * LOB_IN_PIECES: it puts an Internal LOB value together from the CDC_LOB_PIECE items after the DML item that names
+ * it (pack code CDC_PACK_LOB), so the server never builds the value whole. */
+#define CDC_CLIENT_LOB_IN_PIECES	0x00000001
+
+/* The pack code of such a value in a DML item: | CDC_PACK_LOB | 0 CLOB, 1 BLOB (int) | logical length (int64, bits for
+ * BLOB) |. Its bytes follow in the CDC_LOB_PIECE items right after the DML item, in the order the item names them:
+ * | value index (int) | flags (int) | byte count (int) | bytes |, the flags below. */
+#define CDC_PACK_LOB			9
+#define CDC_LOB_PIECE_LAST		0x1	/* the value ends with this piece */
+#define CDC_LOB_PIECE_UNITS		0x2	/* the bytes are whole stored units (internal_lob_unit.hpp), not plain bytes */
+#define CDC_LOB_PIECE_ERROR		0x4	/* the value could not be read: no bytes, and the extraction fails */
 
 typedef enum
 {				/* Responses to a query */

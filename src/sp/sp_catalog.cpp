@@ -82,7 +82,7 @@ static int sp_builtin_init ()
   sp_arg_info a;
   DB_VALUE current_datetime;
 
-  db_sys_datetime (&current_datetime);
+  db_get_statement_datetime (&current_datetime);
 
   // common
   v.lang = SP_LANG_PLCSQL;
@@ -778,6 +778,17 @@ sp_add_stored_procedure_argument (MOP *mop_p, SP_ARG_INFO &info)
       db_make_string (&value, info.comment.data ());
     }
   err = dbt_put_internal (obt_p, SP_ARG_ATTR_COMMENT, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto error;
+    }
+
+  if (!info.default_expr.empty ())
+    {
+      db_make_string (&value, info.default_expr.data ());
+    }
+  err = dbt_put_internal (obt_p, SP_ARG_ATTR_DEFAULT_EXPR, &value);
   pr_clear_value (&value);
   if (err != NO_ERROR)
     {

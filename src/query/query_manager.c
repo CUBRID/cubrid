@@ -49,6 +49,7 @@
 #include "xasl_stream.hpp"
 #include "xasl_unpack_info.hpp"
 #include "dblink_scan.h"
+#include "internal_lob_file.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -130,6 +131,14 @@ struct qmgr_temp_file_list
   int count;
 };
 
+/* the query execution info of tdes kept while a stored procedure called in a query runs a query */
+typedef struct qmgr_outer_query_exec_info QMGR_OUTER_QUERY_EXEC_INFO;
+struct qmgr_outer_query_exec_info
+{
+  INT64 start_time;
+  INT64 deadline;
+};
+
 /*
  * Global query table variable used to keep track of query entries and
  * the anchor for the out of space in the temp vol WFG.
@@ -170,8 +179,8 @@ static QMGR_QUERY_ENTRY *qmgr_find_query_entry (QMGR_QUERY_ENTRY * query_list_p,
 static void qmgr_delete_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int trans_ind);
 static void qmgr_free_tran_entries (void);
 
+static bool qmgr_record_modified_classes (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_ENTRY * tran_entry_p);
 static void qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p);
-static bool qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index);
 static OID_BLOCK_LIST *qmgr_allocate_oid_block (THREAD_ENTRY * thread_p);
 static void qmgr_free_oid_block (THREAD_ENTRY * thread_p, OID_BLOCK_LIST * oid_block);
 static int qmgr_init_external_file_page (THREAD_ENTRY * thread_p, PAGE_PTR page, void *args);
@@ -185,7 +194,11 @@ static XASL_NODE *qmgr_find_leaf (XASL_NODE * xasl);
 static QFILE_LIST_ID *qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_stream,
 					  int xasl_stream_size, int dbval_count, const DB_VALUE * dbvals_p,
 					  QUERY_FLAG flag, QMGR_QUERY_ENTRY * query_p, QMGR_TRAN_ENTRY * tran_entry_p);
-static void qmgr_reset_query_exec_info (int tran_index);
+static void qmgr_get_query_exec_info (int tran_index, QMGR_OUTER_QUERY_EXEC_INFO * outer_info);
+static void qmgr_reset_query_exec_info (int tran_index, const QMGR_OUTER_QUERY_EXEC_INFO * outer_info);
+static bool qmgr_is_list_cache_entry_held_by_other_query (QMGR_TRAN_ENTRY * tran_entry_p,
+							  const QMGR_QUERY_ENTRY * query_p,
+							  const QFILE_LIST_CACHE_ENTRY * list_ent);
 static void qmgr_set_query_exec_info_to_tdes (int tran_index, int query_timeout, const XASL_ID * xasl_id);
 #endif
 
@@ -196,6 +209,12 @@ static QMGR_TEMP_FILE *qmgr_get_temp_file_from_list (QMGR_TEMP_FILE_LIST * temp_
 static void qmgr_put_temp_file_into_list (QMGR_TEMP_FILE * temp_file_p);
 
 static int copy_bind_value_to_tdes (THREAD_ENTRY * thread_p, int num_bind_vals, DB_VALUE * bind_vals);
+static QFILE_LIST_ID *qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
+						   QUERY_ID * query_id_p, int dbval_count, void *dbval_p,
+						   QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
+						   CACHE_TIME * server_cache_time_p, int query_timeout,
+						   xasl_cache_ent ** ret_cache_entry_p,
+						   XASL_CACHE_ENTRY * fixed_entry_p, XASL_CLONE * fixed_clone_p);
 
 /*
  * qmgr_get_page_type () -
@@ -369,6 +388,7 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   query_p->query_flag = 0;
   query_p->is_holdable = false;
   query_p->includes_tde_class = false;
+  query_p->xasl_unpack_info = NULL;
 
 #if defined (NDEBUG)
   /* just a safe guard for a release build. I don't expect it will be hit. */
@@ -484,7 +504,7 @@ qmgr_deallocate_dblink_entries (DBLINK_CONN_ENTRY * dblink_p)
     {
       p = dblink_p;
       dblink_p = dblink_p->next;
-      free (p);
+      dblink_free_conn_entry (p);
     }
 }
 
@@ -641,6 +661,7 @@ qmgr_delete_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int tran_in
 
   if (query_p == NULL)
     {
+      pthread_mutex_unlock (&tran_entry_p->mutex);
       return;
     }
 
@@ -662,6 +683,79 @@ qmgr_delete_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int tran_in
   pthread_mutex_unlock (&tran_entry_p->mutex);
 
   qmgr_free_query_entry (thread_p, tran_entry_p, query_p);
+}
+
+/*
+ * qmgr_is_list_cache_entry_held_by_other_query () - check whether a query entry of the transaction other than
+ *						      the given one still holds the list cache entry
+ *   return: true if another query entry holds list_ent
+ *   tran_entry_p(in): transaction entry
+ *   query_p(in): query entry to leave out (may be NULL)
+ *   list_ent(in): list cache entry
+ *
+ * Note: A list cache entry records its users per transaction, but every query entry that took a cached result holds
+ *       its own pointer to the entry. The transaction ends its use of the entry only with the last query entry
+ *       that holds it; ending it earlier can delete the entry under the other query entries.
+ */
+static bool
+qmgr_is_list_cache_entry_held_by_other_query (QMGR_TRAN_ENTRY * tran_entry_p, const QMGR_QUERY_ENTRY * query_p,
+					      const QFILE_LIST_CACHE_ENTRY * list_ent)
+{
+  QMGR_QUERY_ENTRY *other_p;
+  bool is_held = false;
+
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  for (other_p = tran_entry_p->query_entry_list_p; other_p != NULL; other_p = other_p->next)
+    {
+      if (other_p != query_p && other_p->xasl_ent != NULL && other_p->list_ent == list_ent)
+	{
+	  is_held = true;
+	  break;
+	}
+    }
+  pthread_mutex_unlock (&tran_entry_p->mutex);
+
+  return is_held;
+}
+
+/*
+ * qmgr_forget_list_cache_entry () - make the query entries of the current transaction forget a list cache entry
+ *   return: void
+ *   list_ent(in): list cache entry
+ *
+ * Note: Called by the result cache invalidation, which drops the current transaction from the users of the entry
+ *       and may delete the entry. The query entries of the transaction must not end the use of the entry again.
+ *       Must be called within CSECT_QPROC_LIST_CACHE.
+ */
+void
+qmgr_forget_list_cache_entry (THREAD_ENTRY * thread_p, const QFILE_LIST_CACHE_ENTRY * list_ent)
+{
+  QMGR_TRAN_ENTRY *tran_entry_p;
+  QMGR_QUERY_ENTRY *query_p;
+  int tran_index;
+
+  if (qmgr_Query_table.tran_entries_p == NULL || list_ent == NULL)
+    {
+      return;
+    }
+
+  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  if (tran_index < 0 || tran_index >= qmgr_Query_table.num_trans)
+    {
+      return;
+    }
+
+  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  for (query_p = tran_entry_p->query_entry_list_p; query_p != NULL; query_p = query_p->next)
+    {
+      if (query_p->list_ent == list_ent)
+	{
+	  query_p->list_ent = NULL;
+	}
+    }
+  pthread_mutex_unlock (&tran_entry_p->mutex);
 }
 
 static void
@@ -1228,6 +1322,9 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
     }
 
   set_xasl_unpack_info_ptr (thread_p, xasl_buf_info);
+  /* the stream a parallel worker unpacks again: the thread's unpack info pointer names whatever this thread unpacks
+   * at the moment -- a partition expression the pruning unpacks and frees while the workers start (CBRD-28602) */
+  query_p->xasl_unpack_info = xasl_buf_info;
 
   query_p->includes_tde_class = XASL_IS_FLAGED (xasl_p, XASL_INCLUDES_TDE_CLASS);
 
@@ -1236,6 +1333,13 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
   if (flag & RETURN_GENERATED_KEYS)
     {
       XASL_SET_FLAG (xasl_p, XASL_RETURN_GENERATED_KEYS);
+    }
+
+  /* a cached result is shared with other sessions, so it never holds a session's stream marker */
+  if (!qexec_set_internal_lob_stream_output (xasl_p, (query_p->query_flag & INTERNAL_LOB_STREAM_TO_CLIENT)
+					     && !qmgr_is_allowed_result_cache (flag)))
+    {
+      query_p->query_flag &= ~INTERNAL_LOB_STREAM_TO_CLIENT;
     }
 
   /* execute the query with the value list, if any */
@@ -1287,7 +1391,8 @@ end:
 	  XASL_SET_FLAG (xasl_p, XASL_DECACHE_CLONE);
 	  (void) qexec_clear_xasl (thread_p, xasl_p, true, false);
 	}
-      /* free the XASL tree */
+      /* free the XASL tree: the workers that unpacked it again ended with the clear above */
+      query_p->xasl_unpack_info = NULL;
       free_xasl_unpack_info (thread_p, xasl_buf_info);
     }
 
@@ -1298,6 +1403,49 @@ exit_on_error:
   assert (list_id == NULL);
   goto end;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * qmgr_check_client_internal_lob_values () - Check the internal LOB values a client bound to this statement.
+ *   return: error code
+ *
+ * A locator gets the same class-lock check as a read and may not be an adopted one; a value naming a file is made
+ * only in SA mode, so a client may not bind one.
+ */
+static int
+qmgr_check_client_internal_lob_values (THREAD_ENTRY * thread_p, int dbval_count, const DB_VALUE * dbvals)
+{
+  INTERNAL_LOB_LOCATOR locator;
+  int marker;
+  int error;
+
+  for (int i = 0; i < dbval_count; i++)
+    {
+      marker = db_value_get_internal_lob_marker (&dbvals[i]);
+      if (marker == DB_VALUE_INTERNAL_LOB_MARKER_FILE_SOURCE || marker == DB_VALUE_INTERNAL_LOB_MARKER_PENDING)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED, 0);
+	  return ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED;
+	}
+
+      if (internal_lob_db_value_is_locator (&dbvals[i], &locator))
+	{
+	  if (locator.adopted)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED, 0);
+	      return ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED;
+	    }
+	  error = internal_lob_lock_locator_class (thread_p, locator);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	  continue;
+	}
+    }
+  return NO_ERROR;
+}
+#endif /* SERVER_MODE */
 
 /*
  * xqmgr_execute_query () - Execute a prepared query
@@ -1325,6 +1473,75 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
 		     void *dbval_p, QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
 		     CACHE_TIME * server_cache_time_p, int query_timeout, xasl_cache_ent ** ret_cache_entry_p)
 {
+  return qmgr_execute_query_internal (thread_p, xasl_id_p, query_id_p, dbval_count, dbval_p, flag_p,
+				      client_cache_time_p, server_cache_time_p, query_timeout, ret_cache_entry_p, NULL,
+				      NULL);
+}
+
+/*
+ * qmgr_fix_xasl_for_execute () - Start the execution of a prepared query: fix its cache entry, lock its classes,
+ *				  check the entry and take a clone (xcache_find_xasl_id_for_execute ())
+ *   return: error code; ER_QPROC_INVALID_XASLNODE when the plan is gone or stale
+ */
+int
+qmgr_fix_xasl_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, XASL_CACHE_ENTRY ** xasl_cache_entry_p,
+			   XASL_CLONE * xclone_p)
+{
+  int error;
+
+  *xasl_cache_entry_p = NULL;
+  error = xcache_find_xasl_id_for_execute (thread_p, xasl_id_p, xasl_cache_entry_p, xclone_p);
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error;
+    }
+  if (*xasl_cache_entry_p == NULL)
+    {
+      /* XASL cache entry not found. */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+      perfmon_inc_stat (thread_p, PSTAT_PC_NUM_INVALID_XASL_ID);
+      return ER_QPROC_INVALID_XASLNODE;
+    }
+  if (xclone_p->xasl == NULL || xclone_p->xasl_buf == NULL)
+    {
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+      perfmon_inc_stat (thread_p, PSTAT_PC_NUM_INVALID_XASL_ID);
+      return ER_QPROC_INVALID_XASLNODE;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * qmgr_execute_fixed_query () - Execute a prepared query whose entry and clone qmgr_fix_xasl_for_execute () gave
+ *				 the caller, possibly in an earlier request
+ *   return: as xqmgr_execute_query ()
+ *
+ * Note: The clone is retired here; the entry stays fixed for the caller to unfix.
+ */
+QFILE_LIST_ID *
+qmgr_execute_fixed_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, XASL_CACHE_ENTRY * xasl_cache_entry_p,
+			  XASL_CLONE * xclone_p, QUERY_ID * query_id_p, int dbval_count, void *dbval_p,
+			  QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p, CACHE_TIME * server_cache_time_p,
+			  int query_timeout)
+{
+  xasl_cache_ent *ret_cache_entry_p = NULL;
+
+  assert (xasl_cache_entry_p != NULL && xclone_p->xasl != NULL && xclone_p->xasl_buf != NULL);
+
+  return qmgr_execute_query_internal (thread_p, xasl_id_p, query_id_p, dbval_count, dbval_p, flag_p,
+				      client_cache_time_p, server_cache_time_p, query_timeout, &ret_cache_entry_p,
+				      xasl_cache_entry_p, xclone_p);
+}
+
+/* xqmgr_execute_query (), or with fixed_entry_p, qmgr_execute_fixed_query () */
+static QFILE_LIST_ID *
+qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_ID * query_id_p,
+			     int dbval_count, void *dbval_p, QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
+			     CACHE_TIME * server_cache_time_p, int query_timeout, xasl_cache_ent ** ret_cache_entry_p,
+			     XASL_CACHE_ENTRY * fixed_entry_p, XASL_CLONE * fixed_clone_p)
+{
   XASL_CACHE_ENTRY *xasl_cache_entry_p = NULL;
   XASL_CLONE xclone = XASL_CLONE_INITIALIZER;
   QFILE_LIST_CACHE_ENTRY *list_cache_entry_p;
@@ -1333,18 +1550,20 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
   DB_VALUE *dbval;
   HL_HEAPID old_pri_heap_id;
   char *data;
+  QMGR_OUTER_QUERY_EXEC_INFO outer_info;
 #endif
   int i;
   DB_VALUE_ARRAY params;
   QMGR_QUERY_ENTRY *query_p;
   int tran_index = -1;
-  QMGR_TRAN_ENTRY *tran_entry_p;
+  QMGR_TRAN_ENTRY *tran_entry_p = NULL;
   QFILE_LIST_ID *list_id_p, *tmp_list_id_p;
   bool cached_result;
   bool saved_is_stats_on;
   bool xasl_trace;
   bool is_xasl_pinned_reference;
   bool do_not_cache = false;
+  bool skip_pre_execution = false;
 
   static int qmgr_max_query_entry_per_tran = prm_get_integer_value (PRM_ID_QMGR_MAX_QUERY_PER_TRAN);
 
@@ -1368,6 +1587,10 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
 #endif
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+#if defined (SERVER_MODE)
+  /* keep the execution info of the outer statement, given back at end */
+  qmgr_get_query_exec_info (tran_index, &outer_info);
+#endif
 
   saved_is_stats_on = perfmon_server_is_stats_on (thread_p);
 
@@ -1403,24 +1626,16 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
       thread_trace_off (thread_p);
     }
 
-  xasl_cache_entry_p = NULL;
-  if (xcache_find_xasl_id_for_execute (thread_p, xasl_id_p, &xasl_cache_entry_p, &xclone) != NO_ERROR)
+  if (fixed_entry_p != NULL)
     {
-      ASSERT_ERROR ();
-      return NULL;
+      /* fixed, locked and checked by qmgr_fix_xasl_for_execute (); the clone is ours to retire from here on */
+      xasl_cache_entry_p = fixed_entry_p;
+      xclone = *fixed_clone_p;
+      fixed_clone_p->xasl = NULL;
+      fixed_clone_p->xasl_buf = NULL;
     }
-  if (xasl_cache_entry_p == NULL)
+  else if (qmgr_fix_xasl_for_execute (thread_p, xasl_id_p, &xasl_cache_entry_p, &xclone) != NO_ERROR)
     {
-      /* XASL cache entry not found. */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
-      perfmon_inc_stat (thread_p, PSTAT_PC_NUM_INVALID_XASL_ID);
-      return NULL;
-    }
-  if (xclone.xasl == NULL || xclone.xasl_buf == NULL)
-    {
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
-      perfmon_inc_stat (thread_p, PSTAT_PC_NUM_INVALID_XASL_ID);
       return NULL;
     }
 
@@ -1457,6 +1672,10 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
       for (i = 0, dbval = dbvals_p; i < dbval_count; i++, dbval++)
 	{
 	  ptr = or_unpack_db_value (ptr, dbval);
+	}
+      if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
+	{
+	  goto exit_on_error;
 	}
     }
 #else
@@ -1498,8 +1717,19 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
 
       if (do_not_cache == false)
 	{
+	  if (logtb_find_current_isolation (thread_p) >= TRAN_REP_READ || (*flag_p & SUBQUERY_CACHE_PRE_EXECUTION))
+	    {
+	      /* CBRD-29020: the snapshot a repeatable read transaction keeps is the one its first statement takes, and a
+	       * hit does not run the query that would take it: take it before the lookup, which checks the entry
+	       * against it. Otherwise the transaction read the cached result, and its next statement a snapshot taken
+	       * after a commit to the classes of the query. The run of a cached subquery before its statement takes
+	       * the statement's snapshot (only its first request renews it) to see below whether it may store */
+	      (void) logtb_get_mvcc_snapshot (thread_p);
+	    }
+
 	  /* lookup the list cache with the parameter values (DB_VALUE array) */
-	  list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result);
+	  list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result,
+							      NULL);
 
 	  /* If we've got the cached result, return it. */
 	  if (cached_result)
@@ -1510,6 +1740,15 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
 		  CACHE_TIME_MAKE (server_cache_time_p, &list_cache_entry_p->time_created);
 		}
 	    }
+	}
+
+      if ((*flag_p & SUBQUERY_CACHE_PRE_EXECUTION) && !cached_result
+	  && (do_not_cache || qfile_is_list_cache_store_refused (thread_p, xasl_cache_entry_p, &params)))
+	{
+	  /* CBRD-29020: the client runs this cached subquery only to store its result, and the result would not be
+	   * stored: the statement runs the subquery itself (qexec_execute_subquery_for_result_cache ()), so do not run
+	   * it twice. Answer with an empty result, which the client drops */
+	  skip_pre_execution = true;
 	}
     }
 
@@ -1557,6 +1796,8 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
     }
   query_p->query_status = QUERY_IN_PROGRESS;
   query_p->query_flag = *flag_p;
+  /* told back only when an output column does stream (qmgr_process_query) */
+  *flag_p &= ~INTERNAL_LOB_STREAM_TO_CLIENT;
   if (*flag_p & RESULT_HOLDABLE)
     {
       query_p->is_holdable = true;
@@ -1599,6 +1840,31 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
       goto end;			/* OK */
     }
 
+  if (skip_pre_execution)
+    {
+      /* an empty result, as that of a statement that returns no rows (no page, no file) */
+      QFILE_LIST_ID empty_list_id;
+
+      memset (&empty_list_id, 0, sizeof (empty_list_id));
+      QFILE_CLEAR_LIST_ID (&empty_list_id);
+      query_p->list_id = qfile_clone_list_id (&empty_list_id, false, QFILE_PROHIBIT_DEPENDENT);
+      if (query_p->list_id == NULL)
+	{
+	  goto exit_on_error;
+	}
+      query_p->list_id->query_id = query_p->query_id;
+
+      list_id_p = qfile_clone_list_id (query_p->list_id, false, QFILE_PROHIBIT_DEPENDENT);
+      if (list_id_p == NULL)
+	{
+	  goto exit_on_error;
+	}
+
+      qmgr_mark_query_as_completed (query_p);
+
+      goto end;
+    }
+
   /* If the result didn't come from the cache, build the execution plan (XASL tree) from the cached(stored) XASL
    * stream. */
 
@@ -1610,6 +1876,7 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
     {
       goto exit_on_error;
     }
+  *flag_p |= (query_p->query_flag & INTERNAL_LOB_STREAM_TO_CLIENT);
 
   /* everything is ok, mark that the query is completed */
   qmgr_mark_query_as_completed (query_p);
@@ -1668,19 +1935,8 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
 
 	  /* update the cache entry for the result associated with the used parameter values (DB_VALUE array) if there
 	   * is, or make new one
-	   * in case list_ht_no is less than 0,
-	   *     the cache is not found and should be newly added (surely list_cache_entry_p is null)
-	   * in case list_ht_no is not less than 0 and list_cache_entry_p is null
-	   *     the cache entry is found but the entry is used by other transaction
 	   */
-	  if (list_cache_entry_p && xasl_cache_entry_p->list_ht_no < 0)
-	    {
-	      assert (false);
-	    }
-
-	  list_cache_entry_p =
-	    qfile_update_list_cache_entry (thread_p, xasl_cache_entry_p->list_ht_no, &params, list_id_p,
-					   xasl_cache_entry_p);
+	  list_cache_entry_p = qfile_update_list_cache_entry (thread_p, &params, list_id_p, xasl_cache_entry_p);
 
 	  if (list_cache_entry_p == NULL)
 	    {
@@ -1754,7 +2010,7 @@ end:
     }
 
 #if defined (SERVER_MODE)
-  qmgr_reset_query_exec_info (tran_index);
+  qmgr_reset_query_exec_info (tran_index, &outer_info);
 #endif
 
   if (params.vals)
@@ -1773,7 +2029,15 @@ exit_on_error:
   /* end the use of the cached result if any when an error occurred */
   if (cached_result)
     {
-      (void) qfile_end_use_of_list_cache_entry (thread_p, list_cache_entry_p, false);
+      /* tran_entry_p is set right after the lookup that found the cached result */
+      if (!qmgr_is_list_cache_entry_held_by_other_query (tran_entry_p, query_p, list_cache_entry_p))
+	{
+	  (void) qfile_end_use_of_list_cache_entry (thread_p, list_cache_entry_p, false);
+	}
+      if (query_p != NULL)
+	{
+	  query_p->list_ent = NULL;
+	}
     }
 
   if (query_p)
@@ -1882,6 +2146,7 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   HL_HEAPID old_pri_heap_id;
   char *data;
   int i;
+  QMGR_OUTER_QUERY_EXEC_INFO outer_info;
 #endif
   DB_VALUE *dbvals_p;
   QMGR_QUERY_ENTRY *query_p;
@@ -1951,6 +2216,10 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   /* Make an query entry */
   /* mark that this transaction is running a query */
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+#if defined (SERVER_MODE)
+  /* keep the execution info of the outer statement, given back at end */
+  qmgr_get_query_exec_info (tran_index, &outer_info);
+#endif
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
 #if defined(ENABLE_SYSTEMTAP)
@@ -1962,14 +2231,6 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
 
 #if defined (SERVER_MODE)
   tran_entry_p->trans_stat = QMGR_TRAN_RUNNING;
-
-  /* allocate a new query entry */
-  query_p = qmgr_allocate_query_entry (thread_p, tran_entry_p);
-  if (query_p == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QM_QENTRY_RUNOUT, 1, qmgr_max_query_entry_per_tran);
-      goto exit_on_error;
-    }
 
   /* set a timeout if necessary */
   qmgr_set_query_exec_info_to_tdes (tran_index, query_timeout, NULL);
@@ -1992,6 +2253,18 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
 	{
 	  ptr = or_unpack_db_value (ptr, dbval);
 	}
+      if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
+    }
+
+  /* allocate a new query entry after the checks: exit_on_error cannot delete one not added yet */
+  query_p = qmgr_allocate_query_entry (thread_p, tran_entry_p);
+  if (query_p == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QM_QENTRY_RUNOUT, 1, qmgr_max_query_entry_per_tran);
+      goto exit_on_error;
     }
 #else
   dbvals_p = (DB_VALUE *) dbval_p;
@@ -2012,8 +2285,8 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   query_p->query_status = QUERY_IN_PROGRESS;
   query_p->query_flag = *flag_p;
 
-  assert (!(*flag_p & RESULT_HOLDABLE));
-  query_p->is_holdable = false;
+  /* a holdable SELECT not run from the XASL cache (do_select_internal ()) */
+  query_p->is_holdable = (*flag_p & RESULT_HOLDABLE) ? true : false;
 
   /* add query entry to the query table */
   qmgr_add_query_entry (thread_p, query_p, tran_index);
@@ -2062,7 +2335,7 @@ end:
     }
 
 #if defined (SERVER_MODE)
-  qmgr_reset_query_exec_info (tran_index);
+  qmgr_reset_query_exec_info (tran_index, &outer_info);
 #endif
 
   return list_id_p;
@@ -2146,10 +2419,12 @@ xqmgr_end_query (THREAD_ENTRY * thread_p, QUERY_ID query_id)
   assert (query_p->query_status == QUERY_COMPLETED);
 
   /* query is closed */
-  if (query_p->xasl_ent && query_p->list_ent)
+  if (query_p->xasl_ent && query_p->list_ent
+      && !qmgr_is_list_cache_entry_held_by_other_query (tran_entry_p, query_p, query_p->list_ent))
     {
       (void) qfile_end_use_of_list_cache_entry (thread_p, query_p->list_ent, false);
     }
+  query_p->list_ent = NULL;
 
   /* destroy the temp file from list id */
   if (query_p->list_id)
@@ -2266,6 +2541,40 @@ xqmgr_dump_query_cache (THREAD_ENTRY * thread_p, FILE * out_fp)
  *       	       TRANSACTION COORDINATION ROUTINES
  */
 
+/*
+ * qmgr_record_modified_classes () - record in the list cache that the committing transaction changed its classes
+ *   return: true if the list cache has entries to invalidate
+ *   tran_index(in) : the transaction index
+ *   tran_entry_p(in) : the transaction entry
+ *
+ * Note: recorded also when the cache has no entries: a transaction whose snapshot is older than this commit must not
+ *       store its result afterwards (CBRD-29020).
+ */
+static bool
+qmgr_record_modified_classes (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_ENTRY * tran_entry_p)
+{
+  OID_BLOCK_LIST *oid_block_p;
+  LOG_TDES *tdes_p;
+  MVCCID mvccid = MVCCID_NULL;
+  bool has_entries = false;
+
+  tdes_p = LOG_FIND_TDES (tran_index);
+  if (tdes_p != NULL)
+    {
+      mvccid = tdes_p->mvccinfo.id;
+    }
+
+  for (oid_block_p = tran_entry_p->modified_classes_p; oid_block_p; oid_block_p = oid_block_p->next)
+    {
+      if (qfile_record_list_cache_changes (thread_p, mvccid, oid_block_p->oid_array, oid_block_p->last_oid_idx))
+	{
+	  has_entries = true;
+	}
+    }
+
+  return has_entries;
+}
+
 static void
 qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p)
 {
@@ -2287,7 +2596,14 @@ qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tr
     }
 }
 
-static bool
+/*
+ * qmgr_is_related_class_modified () - whether the transaction changed a class the query reads (its result in the
+ *				       cache does not have the changes)
+ *   return: true if it did
+ *   xasl_cache(in) : the XASL cache entry of the query
+ *   tran_index(in) : the transaction index
+ */
+bool
 qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index)
 {
   QMGR_TRAN_ENTRY *tran_entry_p;
@@ -2329,12 +2645,32 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
   bool sink_aborted = tran_entry_p->is_dblink_sink_aborted;
   tran_entry_p->is_dblink_sink_aborted = false;
 
-  if (!is_abort && sink_aborted)
+  if (!is_abort && (sink_aborted || qmgr_dblink_is_partial_abort_kept (thread_p)))
     {
       /* A sink statement failed on a connection that could not be rolled back statement by statement,
        * so that connection's remote transaction - including what earlier statements wrote - is already
        * gone. Committing here would report success for work that no longer exists, so refuse it and
-       * roll the remaining connections back as well, leaving local and remote both aborted. */
+       * roll the remaining connections back as well, leaving local and remote both aborted.
+       * A partial abort that could not undo its remote DML is refused the same way. Committing would
+       * keep remote rows whose local work was undone. */
+      const char *partial_abort_msg =
+	"a statement or savepoint rollback could not undo its remote DML, so the transaction was rolled back";
+      char reason[1024];
+      DBLINK_CONN_ENTRY *dblink;
+
+      /* The sink reason comes first. Its remote work is already gone. */
+      strncpy_bufsize (reason, sink_aborted ? "a remote DML statement failed and its remote transaction was rolled back"
+		       : partial_abort_msg);
+      /* why the remote could not be rolled back, taken before the entries are freed */
+      for (dblink = tran_entry_p->dblink_entry; !sink_aborted && dblink != NULL; dblink = dblink->next)
+	{
+	  if (dblink->is_partial_abort_kept && dblink->unmirrored_cause[0] != '\0')
+	    {
+	      snprintf (reason, sizeof (reason), "%s (%s)", partial_abort_msg, dblink->unmirrored_cause);
+	      break;
+	    }
+	}
+
       if (tran_entry_p->dblink_entry != NULL)
 	{
 	  (void) dblink_end_tran (tran_entry_p->dblink_entry, true);
@@ -2342,8 +2678,7 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 	}
 
       tran_entry_p->is_dblink_autocommit = true;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1,
-	      "a remote DML statement failed and its remote transaction was rolled back");
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1, reason);
 
       return QMGR_TRAN_DBLINK_ABORTED;
     }
@@ -2427,10 +2762,11 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
    * whoever is assigned the index next. */
   tran_entry_p->is_dblink_sink_aborted = false;
 
-  /* if the transaction is aborting, clear relative cache entries */
+  /* if the transaction is committing, clear relative cache entries */
   if (tran_entry_p->modified_classes_p)
     {
-      if (!is_abort && !QFILE_IS_LIST_CACHE_DISABLED && !qfile_has_no_cache_entries ())
+      if (!is_abort && !QFILE_IS_LIST_CACHE_DISABLED
+	  && qmgr_record_modified_classes (thread_p, tran_index, tran_entry_p))
 	{
 	  qmgr_clear_relative_cache_entries (thread_p, tran_entry_p);
 	}
@@ -2449,8 +2785,8 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
     {
       if (is_pl_session_running && query_p->query_status == QUERY_IN_PROGRESS)
 	{
-	  er_log_debug (ARG_FILE_LINE, "query %d is in progress, including an SP that contains COMMIT or ROLLBACK\n",
-			query_p->query_id);
+	  er_log_debug (ARG_FILE_LINE, "query %llu is in progress, including an SP that contains COMMIT or ROLLBACK\n",
+			(unsigned long long) query_p->query_id);
 	}
       else
 	{
@@ -2480,11 +2816,11 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
 	      /* this is a commit and we have to add the result to the holdable queries list. */
 	      if (query_p->query_status != QUERY_COMPLETED)
 		{
-		  er_log_debug (ARG_FILE_LINE, "query %d not completed !\n", query_p->query_id);
+		  er_log_debug (ARG_FILE_LINE, "query %llu not completed !\n", (unsigned long long) query_p->query_id);
 		}
 	      else
 		{
-		  er_log_debug (ARG_FILE_LINE, "query %d is completed!\n", query_p->query_id);
+		  er_log_debug (ARG_FILE_LINE, "query %llu is completed!\n", (unsigned long long) query_p->query_id);
 		}
 	      xsession_store_query_entry_info (thread_p, query_p);
 	      /* reset result info */
@@ -2508,10 +2844,12 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
       XASL_ID_SET_NULL (&query_p->xasl_id);
 
       /* end use of the list file of the cached result */
-      if (query_p->xasl_ent != NULL && query_p->list_ent != NULL)
+      if (query_p->xasl_ent != NULL && query_p->list_ent != NULL
+	  && !qmgr_is_list_cache_entry_held_by_other_query (tran_entry_p, query_p, query_p->list_ent))
 	{
 	  (void) qfile_end_use_of_list_cache_entry (thread_p, query_p->list_ent, false);
 	}
+      query_p->list_ent = NULL;
 
       /* remove query entry */
       tran_entry_p->query_entry_list_p = query_p->next;
@@ -3747,6 +4085,31 @@ qmgr_get_temp_file_membuf_pages (QMGR_TEMP_FILE * temp_file_p)
 
 #if defined (SERVER_MODE)
 /*
+ * qmgr_get_query_exec_info () - get query_start_time and the deadline of tdes
+ *   return: void
+ *   tran_index(in):
+ *   outer_info(out): the execution info of the statement running now, or of none
+ */
+static void
+qmgr_get_query_exec_info (int tran_index, QMGR_OUTER_QUERY_EXEC_INFO * outer_info)
+{
+  LOG_TDES *tdes_p;
+
+  tdes_p = LOG_FIND_TDES (tran_index);
+  assert (tdes_p != NULL);
+  if (tdes_p != NULL)
+    {
+      outer_info->start_time = tdes_p->query_start_time;
+      outer_info->deadline = tdes_p->query_timeout;
+    }
+  else
+    {
+      outer_info->start_time = 0;
+      outer_info->deadline = 0;
+    }
+}
+
+/*
  * qmgr_set_query_exec_info_to_tdes () - calculate timeout and set to transaction
  *                                     descriptor
  *   return: void
@@ -3800,12 +4163,13 @@ qmgr_set_query_exec_info_to_tdes (int tran_index, int query_timeout, const XASL_
 }
 
 /*
- * qmgr_reset_query_exec_info () - reset query_start_time and xasl_id of tdes
+ * qmgr_reset_query_exec_info () - reset xasl_id of tdes and give back query_start_time and the deadline
  *   return: void
  *   tran_index(in):
+ *   outer_info(in): the execution info saved when the query started
  */
 static void
-qmgr_reset_query_exec_info (int tran_index)
+qmgr_reset_query_exec_info (int tran_index, const QMGR_OUTER_QUERY_EXEC_INFO * outer_info)
 {
   LOG_TDES *tdes_p;
 
@@ -3813,12 +4177,13 @@ qmgr_reset_query_exec_info (int tran_index)
   assert (tdes_p != NULL);
   if (tdes_p != NULL)
     {
-      tdes_p->query_start_time = 0;
+      /* A query run by a DDL or by a stored procedure called in a query hands tranlist back to the outer statement */
+      tdes_p->query_start_time = outer_info->start_time;
       XASL_ID_SET_NULL (&tdes_p->xasl_id);
       /* Hand the deadline to the commit path, which runs after this reset and lets it wait for the
        * 2PC decisions longer than its built-in bound when more than that is left. */
       tdes_p->last_query_deadline = tdes_p->query_timeout;
-      tdes_p->query_timeout = 0;
+      tdes_p->query_timeout = outer_info->deadline;
     }
 }
 #endif
@@ -3991,8 +4356,17 @@ qmgr_dblink_add_conn_handle (THREAD_ENTRY * thread_p, int conn_handle, char *con
 
   dblink_conn_entry->conn_info.conn_handle = conn_handle;
   dblink_conn_entry->conn_info.xa_unsupported = false;
+  /* filled by the first phase insert or by a scan of _db_global_tran: until then NULL, so a use before that is
+   * caught by the OID_ISNULL guard of find_row () */
+  OID_SET_NULL (&dblink_conn_entry->conn_info.global_tran_oid);
   dblink_conn_entry->is_2pc_participant = set_participant;
   dblink_conn_entry->has_uncommitted_dml = false;
+  dblink_conn_entry->stmt_sp = NULL;
+  dblink_conn_entry->stmt_sp_count = 0;
+  dblink_conn_entry->stmt_sp_capacity = 0;
+  LSA_SET_NULL (&dblink_conn_entry->unmirrored_lsa);
+  dblink_conn_entry->unmirrored_cause[0] = '\0';
+  dblink_conn_entry->is_partial_abort_kept = false;
 
   snprintf (dblink_conn_entry->conn_info.conn_url, sizeof (dblink_conn_entry->conn_info.conn_url), "%s", conn_url);
   snprintf (dblink_conn_entry->conn_info.user_name, sizeof (dblink_conn_entry->conn_info.user_name), "%s", user_name);
@@ -4072,7 +4446,7 @@ qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle)
 	    {
 	      prev->next = dblink->next;
 	    }
-	  free_and_init (dblink);
+	  dblink_free_conn_entry (dblink);
 
 	  tran_entry_p->is_dblink_autocommit = true;
 	  for (dblink = tran_entry_p->dblink_entry; dblink != NULL; dblink = dblink->next)
@@ -4101,7 +4475,9 @@ qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle)
  *   conn_handle(in): connection the DML ran on
  *   has_dml(in): true once a remote DML statement of this transaction has changed rows on it. The
  *                mark is not lowered again: an undo that leaves the connection clean tears it down
- *                and drops its entry (dblink_dml_stmt_abort), so there is nothing left to clear
+ *                and drops its entry (dblink_dml_stmt_abort), so there is nothing left to clear.
+ *                A partial abort keeps the connection, so dblink_rollback_to_stmt_savepoint ()
+ *                puts the mark back to its value at the remote savepoint
  *
  * Note: While the flag is set, rolling that connection's remote transaction back would discard work the
  *       transaction still expects to commit.
@@ -4168,4 +4544,67 @@ qmgr_dblink_set_sink_aborted (THREAD_ENTRY * thread_p)
   QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
   tran_entry_p->is_dblink_sink_aborted = true;
+}
+
+/*
+ * qmgr_dblink_is_sink_aborted () - has a remote DML sink statement lost the transaction's remote work?
+ *   return: true when qmgr_dblink_set_sink_aborted () marked the current transaction
+ *   thread_p(in):
+ *
+ * Note: Only reads the mark. A 2PC prepare asks before it votes: a transaction whose commit
+ *       qmgr_check_dblink_trans () would refuse must not promise to commit.
+ */
+bool
+qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  return qmgr_Query_table.tran_entries_p[tran_index].is_dblink_sink_aborted;
+}
+
+/*
+ * qmgr_dblink_partial_abort () - undo the remote DML run after a savepoint
+ *   return: void
+ *   thread_p(in):
+ *   savept_lsa(in): LSA of the savepoint the transaction went back to
+ *
+ * Note: log_abort_partial () undoes local work only. Remote DML run at or after the savepoint is
+ *       undone here, with the remote savepoints dblink_take_stmt_savepoint () took.
+ *       Where that is not possible, the remote DML would be committed with the transaction. The
+ *       connection is then marked, and qmgr_check_dblink_trans () refuses that commit.
+ */
+void
+qmgr_dblink_partial_abort (THREAD_ENTRY * thread_p, const LOG_LSA * savept_lsa)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  DBLINK_CONN_ENTRY *dblink;
+
+  for (dblink = qmgr_Query_table.tran_entries_p[tran_index].dblink_entry; dblink != NULL; dblink = dblink->next)
+    {
+      dblink_rollback_to_stmt_savepoint (dblink, savept_lsa);
+    }
+}
+
+/*
+ * qmgr_dblink_is_partial_abort_kept () - has a partial abort left remote DML it could not undo?
+ *   return: true when a connection of the current transaction is marked (is_partial_abort_kept)
+ *   thread_p(in):
+ *
+ * Note: Only reads the marks. The commit and a 2PC prepare ask before they go on.
+ */
+bool
+qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  DBLINK_CONN_ENTRY *dblink;
+
+  for (dblink = qmgr_Query_table.tran_entries_p[tran_index].dblink_entry; dblink != NULL; dblink = dblink->next)
+    {
+      if (dblink->is_partial_abort_kept)
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }

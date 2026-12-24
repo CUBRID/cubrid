@@ -280,7 +280,14 @@ public class SpLib {
         throw new PROGRAM_ERROR(); // unreachable
     }
 
+    // classes without a line offset call this, including the ones compiled before it was added
     public static List<CodeRangeMarker> buildCodeRangeMarkerList(String markers) {
+        return buildCodeRangeMarkerList(markers, 0);
+    }
+
+    // lineOffset(in): lines before the code of the user.
+    //   A line before it has no position, and the error is reported without one.
+    public static List<CodeRangeMarker> buildCodeRangeMarkerList(String markers, int lineOffset) {
 
         String[] split = markers.split(" ");
         assert split[0].length() == 0 && split[1].charAt(0) == '(';
@@ -300,12 +307,13 @@ public class SpLib {
                 stackHeight++;
                 String[] split2 = s.substring(1).split(",");
                 assert split2.length == 3;
-                ret.add(
-                        new CodeRangeMarker(
-                                true,
-                                Integer.parseInt(split2[0]),
-                                Integer.parseInt(split2[1]),
-                                Integer.parseInt(split2[2])));
+                int plcLine = Integer.parseInt(split2[1]) - lineOffset;
+                int plcColumn = Integer.parseInt(split2[2]);
+                if (plcLine <= 0) {
+                    plcLine = -1;
+                    plcColumn = -1;
+                }
+                ret.add(new CodeRangeMarker(true, Integer.parseInt(split2[0]), plcLine, plcColumn));
             } else {
                 // ending marker of the form ')<java-line>'
                 stackHeight--;
@@ -1073,20 +1081,26 @@ public class SpLib {
     // boolean and
     @Operator(coercionScheme = CoercionScheme.LogicalOp)
     public static Boolean opAnd(Boolean l, Boolean r) {
+        if (Boolean.FALSE.equals(l) || Boolean.FALSE.equals(r)) {
+            return Boolean.FALSE;
+        }
         if (l == null || r == null) {
             return null;
         }
-        return l && r;
+        return Boolean.TRUE;
     }
 
     // ====================================
     // boolean or
     @Operator(coercionScheme = CoercionScheme.LogicalOp)
     public static Boolean opOr(Boolean l, Boolean r) {
+        if (Boolean.TRUE.equals(l) || Boolean.TRUE.equals(r)) {
+            return Boolean.TRUE;
+        }
         if (l == null || r == null) {
             return null;
         }
-        return l || r;
+        return Boolean.FALSE;
     }
 
     // ====================================
@@ -1967,126 +1981,69 @@ public class SpLib {
     // between
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Boolean o, Boolean lower, Boolean upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o.compareTo(lower) >= 0 && o.compareTo(upper) <= 0;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(String o, String lower, String upper) {
-        if (Context.getSystemParameterBool(SysParam.ORACLE_STYLE_EMPTY_STRING)) {
-            if (EMPTY_STRING.equals(o)) {
-                o = null;
-            }
-            if (EMPTY_STRING.equals(lower)) {
-                lower = null;
-            }
-            if (EMPTY_STRING.equals(upper)) {
-                upper = null;
-            }
-        }
-
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o.compareTo(lower) >= 0 && o.compareTo(upper) <= 0;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     public static Boolean opBetweenChar(String o, String lower, String upper) {
-        if (Context.getSystemParameterBool(SysParam.ORACLE_STYLE_EMPTY_STRING)) {
-            if (EMPTY_STRING.equals(o)) {
-                o = null;
-            }
-            if (EMPTY_STRING.equals(lower)) {
-                lower = null;
-            }
-            if (EMPTY_STRING.equals(upper)) {
-                upper = null;
-            }
-        }
-
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-
-        o = rtrim(o);
-        lower = rtrim(lower);
-        upper = rtrim(upper);
-
-        return o.compareTo(lower) >= 0 && o.compareTo(upper) <= 0;
+        return opAnd(opGeChar(o, lower), opLeChar(o, upper));
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Short o, Short lower, Short upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o >= lower && o <= upper;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Integer o, Integer lower, Integer upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o >= lower && o <= upper;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Long o, Long lower, Long upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o >= lower && o <= upper;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(BigDecimal o, BigDecimal lower, BigDecimal upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o.compareTo(lower) >= 0 && o.compareTo(upper) <= 0;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Float o, Float lower, Float upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o >= lower && o <= upper;
+        // compare the primitive values, as SQL does, not with compareTo () as opGe and opLe do,
+        // so that -0.0 BETWEEN 0.0 AND 1.0 is TRUE
+        Boolean ge = (o == null || lower == null) ? null : Boolean.valueOf(o >= lower);
+        Boolean le = (o == null || upper == null) ? null : Boolean.valueOf(o <= upper);
+        return opAnd(ge, le);
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Double o, Double lower, Double upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o >= lower && o <= upper;
+        // compare the primitive values, as SQL does, not with compareTo () as opGe and opLe do,
+        // so that -0.0 BETWEEN 0.0 AND 1.0 is TRUE
+        Boolean ge = (o == null || lower == null) ? null : Boolean.valueOf(o >= lower);
+        Boolean le = (o == null || upper == null) ? null : Boolean.valueOf(o <= upper);
+        return opAnd(ge, le);
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Date o, Date lower, Date upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o.compareTo(lower) >= 0 && o.compareTo(upper) <= 0;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Time o, Time lower, Time upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o.compareTo(lower) >= 0 && o.compareTo(upper) <= 0;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Timestamp o, Timestamp lower, Timestamp upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        return o.compareTo(lower) >= 0 && o.compareTo(upper) <= 0;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
@@ -2097,36 +2054,16 @@ public class SpLib {
     }
 
     public static Boolean opBetweenTimestamp(Timestamp o, Timestamp lower, Timestamp upper) {
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-        assert o.getNanos() == 0;
-        assert lower.getNanos() == 0;
-        assert upper.getNanos() == 0;
+        assert o == null || o.getNanos() == 0;
+        assert lower == null || lower.getNanos() == 0;
+        assert upper == null || upper.getNanos() == 0;
 
-        return o.compareTo(lower) >= 0 && o.compareTo(upper) <= 0;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     @Operator(coercionScheme = CoercionScheme.NAryCompOp)
     public static Boolean opBetween(Object o, Object lower, Object upper) {
-        if (Context.getSystemParameterBool(SysParam.ORACLE_STYLE_EMPTY_STRING)) {
-            if (EMPTY_STRING.equals(o)) {
-                o = null;
-            }
-            if (EMPTY_STRING.equals(lower)) {
-                lower = null;
-            }
-            if (EMPTY_STRING.equals(upper)) {
-                upper = null;
-            }
-        }
-
-        if (o == null || lower == null || upper == null) {
-            return null;
-        }
-
-        return compareWithRuntimeTypeConv(lower, o) <= 0
-                && compareWithRuntimeTypeConv(o, upper) <= 0;
+        return opAnd(opGe(o, lower), opLe(o, upper));
     }
 
     // ====================================

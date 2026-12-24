@@ -24,60 +24,60 @@
 
 #include "config.h"
 
-#include <stdio.h>
-#include <assert.h>
-#include <search.h>
-
 #include "xasl_generation.h"
 
+#include <assert.h>
+#include <search.h>
+#include <stdio.h>
+
 #include "authenticate.h"
-#include "misc_string.h"
+#include "compile_context.h"
+#include "db.h"
+#include "db_json.hpp"
+#include "dbtype.h"
+#include "dbtype_def.h"
+#include "domain_rules.h"
+#include "environment_variable.h"
 #include "error_manager.h"
+#include "execute_schema.h"
+#include "execute_statement.h"
+#include "histogram_cl.hpp"
+#include "intl_support.h"
+#include "jsp_cl.h"
+#include "locator_cl.h"
+#include "misc_string.h"
+#include "object_primitive.h"
+#include "object_print.h"
+#include "object_representation.h"
+#include "optimizer.h"
 #include "parser.h"
+#include "parser_message.h"
+#include "parser_support.h"
+#include "pl_signature.hpp"
+#include "porting.h"
+#include "px_query_checker.hpp"
+#include "px_scan_checker.hpp"
+#include "query_dump.h"
+#include "query_graph.h"
+#include "query_planner.h"
+#include "schema_manager.h"
+#include "schema_system_catalog_constants.h"
+#include "semantic_check.h"
+#include "set_object.h"
+#include "sp_catalog.hpp"
+#include "subquery_cache.h"
+#include "system_parameter.h"
+#include "view_transform.h"
+#include "virtual_object.h"
 #include "xasl_aggregate.hpp"
 #include "xasl_analytic.hpp"
 #include "xasl_predicate.hpp"
 #include "xasl_regu_alloc.hpp"
-#include "domain_rules.h"
-#include "db.h"
-#include "environment_variable.h"
-#include "parser.h"
-#include "schema_manager.h"
-#include "view_transform.h"
-#include "locator_cl.h"
-#include "optimizer.h"
-#include "histogram_cl.hpp"
-#include "parser_message.h"
-#include "virtual_object.h"
-#include "set_object.h"
-#include "object_primitive.h"
-#include "object_print.h"
-#include "object_representation.h"
-#include "intl_support.h"
-#include "system_parameter.h"
-#include "execute_schema.h"
-#include "porting.h"
-#include "execute_statement.h"
-#include "query_graph.h"
-#include "schema_system_catalog_constants.h"
-#include "query_planner.h"
-#include "semantic_check.h"
-#include "query_dump.h"
-#include "parser_support.h"
-#include "compile_context.h"
-#include "db_json.hpp"
-#include "jsp_cl.h"
-#include "subquery_cache.h"
-#include "dbtype_def.h"
-#include "pl_signature.hpp"
-#include "sp_catalog.hpp"
-#include "px_scan_checker.hpp"
-#include "px_query_checker.hpp"
+#include "xasl_to_stream.h"
+
 #if defined(WINDOWS)
 #include "wintcp.h"
 #endif /* WINDOWS */
-
-#include "dbtype.h"
 
 extern void qo_plan_lite_print (QO_PLAN * plan, FILE * f, int howfar);
 
@@ -275,7 +275,9 @@ static PT_NODE *pt_set_qprior_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * n
 static void pt_fix_pseudocolumns_pos_regu_list (PARSER_CONTEXT * parser, PT_NODE * node_list,
 						REGU_VARIABLE_LIST regu_list);
 static XASL_NODE *pt_find_oid_scan_block (XASL_NODE * xasl, OID * oid);
-static PT_NODE *pt_numbering_set_continue_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *pt_numbering_set_continue_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *pt_find_numbering_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static bool pt_has_numbering (PARSER_CONTEXT * parser, PT_NODE * tree);
 static int pt_fix_first_term_expr_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
 					   PT_NODE ** term_exprs);
 static int pt_fix_first_term_func_index_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
@@ -285,6 +287,12 @@ static int pt_init_pred_expr_context (PARSER_CONTEXT * parser, PT_NODE * predica
 				      PRED_EXPR_WITH_CONTEXT * pred_expr);
 static bool validate_regu_key_function_index (REGU_VARIABLE * regu_var);
 static XASL_NODE *pt_to_merge_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_null_attrs);
+static int pt_to_insert_default_slots (PARSER_CONTEXT * parser, DB_OBJECT * class_obj, INSERT_PROC_NODE * insert,
+				       PT_NODE * value_clauses, PT_NODE * err_node);
+static int pt_to_insert_listed_default_slots (PARSER_CONTEXT * parser, SM_CLASS * smclass, INSERT_PROC_NODE * insert,
+					      PT_NODE * value_clauses);
+static PT_NODE *pt_own_default_slot_tree (PARSER_CONTEXT * parser, PT_NODE * value, PT_NODE * tree,
+					  const TP_DOMAIN * domain);
 static XASL_NODE *pt_to_merge_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * non_null_attrs,
 					   PT_NODE * default_expr_attrs);
 static PT_NODE *pt_append_assignment_references (PARSER_CONTEXT * parser, PT_NODE * assignments, PT_NODE * from,
@@ -326,6 +334,7 @@ static int pt_fix_buildlist_aggregate_cume_dist_percent_rank (PARSER_CONTEXT * p
 
 static PT_NODE *pt_check_dblink_trigger_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static void pt_check_dblink_trigger (PARSER_CONTEXT * parser, PT_NODE * statement);
+static void pt_check_dblink_dml_sink_in_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * target);
 
 #define APPEND_TO_XASL(xasl_head, list, xasl_tail) \
   do \
@@ -481,6 +490,7 @@ static XASL_NODE *pt_gen_optimized_plan (PARSER_CONTEXT * parser, PT_NODE * sele
 					 XASL_NODE * xasl);
 static XASL_NODE *pt_gen_simple_plan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * plan, XASL_NODE * xasl);
 static XASL_NODE *pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * qo_plan);
+static void pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl, UNBOX unbox);
 static XASL_NODE *pt_to_buildschema_proc (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static bool pt_buildvalue_output_reads_scan (XASL_NODE * xasl);
 static XASL_NODE *pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * qo_plan);
@@ -510,7 +520,6 @@ static int pt_add_subinsert_class_oids (const OID * class_oids, int count);
 static PT_NODE *pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl);
 static int pt_move_subinsert_class_oids (XASL_NODE * xasl);
-static int pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl);
 static int pt_add_for_update_class_oids (XASL_NODE * xasl, PT_NODE * select);
 static bool pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static bool pt_gby_output_reads_order (PARSER_CONTEXT * parser, PT_NODE * select_node);
@@ -519,7 +528,7 @@ static PT_NODE *pt_mark_gby_order_free_pre (PARSER_CONTEXT * parser, PT_NODE * n
 static PT_NODE *parser_generate_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, OID ** oid_listp,
 					   int **lock_listp, int **tcard_listp, int *nump, int *sizep,
-					   int includes_tde_class);
+					   int *includes_tde_class, bool is_scanned);
 static int pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes,
 							 XASL_SUPP_INFO * info);
 static int pt_serial_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * serial, OID ** oid_listp,
@@ -703,6 +712,10 @@ static int pt_get_mvcc_reev_range_data (PARSER_CONTEXT * parser, TABLE_INFO * ta
 
 int pt_prepare_corr_subquery_hash_result_cache (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl);
 static int pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type);
+static bool pt_sq_cache_key_visits (XASL_NODE * xasl, const XASL_NODE * target);
+static PT_NODE *pt_find_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
+							int *continue_walk);
+static bool pt_is_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl);
 static PT_NODE *pt_check_reuse_unsafe_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_find_group_key_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * groupby_list);
 static PT_NODE *pt_make_result_ref (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * groupby_list,
@@ -2306,7 +2319,7 @@ pt_to_pred_expr_with_arg (PARSER_CONTEXT * parser, PT_NODE * node_list, int *arg
 	  *argp |= PT_PRED_ARG_INSTNUM_CONTINUE;
 	  *argp |= PT_PRED_ARG_GRBYNUM_CONTINUE;
 	  *argp |= PT_PRED_ARG_ORDBYNUM_CONTINUE;
-	  parser_walk_tree (parser, cnf_node, NULL, NULL, pt_numbering_set_continue_post, argp);
+	  parser_walk_tree (parser, cnf_node, pt_numbering_set_continue_pre, argp, NULL, NULL);
 	  cnf_pred = (cnf_pred) ? pt_make_pred_expr_pred (dnf_pred, cnf_pred, B_AND) : dnf_pred;
 	  if (cnf_pred == NULL)
 	    {
@@ -2341,7 +2354,7 @@ pt_to_pred_expr_with_arg (PARSER_CONTEXT * parser, PT_NODE * node_list, int *arg
 	    }
 
 	  /* set PT_PRED_ARG_INSTNUM_CONTINUE flag for numbering in each node of the predicate */
-	  parser_walk_tree (parser, dnf_node, NULL, NULL, pt_numbering_set_continue_post, argp);
+	  parser_walk_tree (parser, dnf_node, pt_numbering_set_continue_pre, argp, NULL, NULL);
 
 	  dnf_pred = (dnf_pred) ? pt_make_pred_expr_pred (temp, dnf_pred, B_OR) : temp;
 
@@ -3637,7 +3650,7 @@ pt_split_hash_attrs (PARSER_CONTEXT * parser, TABLE_INFO * table_info, PT_NODE *
 	      node->next = NULL;
 
 	      arg1 = node->info.expr.arg1;
-	      arg2 = node->info.expr.arg2;
+	      arg2 = pt_eq_right_part (node);
 	      assert (arg1 != NULL && arg2 != NULL);
 
 	      UINTPTR spec_id[2], spec_id2[2];
@@ -5103,9 +5116,7 @@ pt_to_aggregate_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 
       /* GROUP_CONCAT : process ORDER BY and restore SEPARATOR node (just to keep original tree) */
       if (aggregate_list->function == PT_GROUP_CONCAT || aggregate_list->function == PT_CUME_DIST
-	  || aggregate_list->function == PT_PERCENT_RANK
-	  || (QPROC_IS_INTERPOLATION_FUNC (aggregate_list) && !PT_IS_CONST (tree->info.function.arg_list))
-	  || QPROC_IS_CONTINUOUS_INTERPOLATION_FUNC (aggregate_list))
+	  || aggregate_list->function == PT_PERCENT_RANK || QPROC_IS_INTERPOLATION_FUNC (aggregate_list))
 	{
 	  /* Separator of GROUP_CONCAT is not a 'real' argument of GROUP_CONCAT, but for convenience it is kept in
 	   * 'arg_list' of PT_FUNCTION. It is not involved in sorting process, so conversion of ORDER BY to SORT_LIST
@@ -5146,11 +5157,9 @@ pt_to_aggregate_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 	}
       else
 	{
-	  /* GROUP_CONCAT, MEDIAN, PERCENTILE_CONT and PERCENTILE_DISC aggs support ORDER BY. We ignore ORDER BY for
-	   * PERCENTILE_DISC when arg_list is a constant, since it returns the constant as is. MEDIAN and
-	   * PERCENTILE_CONT take the sort list path above even for a constant so that the result type follows
-	   * the function. */
-	  assert (QPROC_IS_INTERPOLATION_FUNC (aggregate_list) || tree->info.function.order_by == NULL);
+	  /* only the functions above have an ORDER BY. MEDIAN and PERCENTILE have a sort list for a constant too: they add
+	   * their values to a list whatever the argument is (xasl_aggregate_uses_list ()) */
+	  assert (tree->info.function.order_by == NULL);
 
 	  assert (group_concat_sep_node_save == NULL);
 	}
@@ -5342,7 +5351,7 @@ pt_find_attribute_with_func_index_expr (PARSER_CONTEXT * parser, const PT_NODE *
 		    }
 
 		  attr_str = parser_print_function_index_expr (parser, attr);
-		  if (name_str != NULL && attr_str != NULL && intl_identifier_casecmp (name_str, attr_str) == 0)
+		  if (name_str != NULL && attr_str != NULL && pt_str_compare_print (name_str, attr_str) == 0)
 		    {
 		      return i;
 		    }
@@ -6401,7 +6410,7 @@ pt_to_pos_descr (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * pos_p, PT
 		}
 	      else if (node->node_type == PT_EXPR || node->node_type == PT_DOT_)
 		{
-		  if (pt_str_compare (node_str, parser_print_tree (parser, temp), CASE_INSENSITIVE) == 0)
+		  if (pt_str_compare_print (node_str, parser_print_tree (parser, temp)) == 0)
 		    {
 		      pos_p->pos_no = i;
 		    }
@@ -6660,7 +6669,7 @@ pt_to_sort_list (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * col_lis
       /* GROUP BY ? or ORDER BY ? are not allowed */
       dom_type = TP_DOMAIN_TYPE (node->info.sort_spec.pos_descr.dom);
 
-      if (is_analytic_window && (dom_type == DB_TYPE_BLOB || dom_type == DB_TYPE_CLOB || dom_type == DB_TYPE_VARIABLE))
+      if (is_analytic_window && (TP_IS_LOB_FAMILY_TYPE (dom_type) || dom_type == DB_TYPE_VARIABLE))
 	{
 	  /* analytic sort spec expressions have been moved to select list; check for host variable there */
 	  for (col = col_list, k = 1; col; col = col->next, k++)
@@ -6686,7 +6695,7 @@ pt_to_sort_list (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * col_lis
 
 	  /* we allow variable domain but no host var */
 	}
-      else if (dom_type == DB_TYPE_BLOB || dom_type == DB_TYPE_CLOB
+      else if (TP_IS_LOB_FAMILY_TYPE (dom_type)
 	       || (node->info.sort_spec.expr->node_type == PT_HOST_VAR && dom_type == DB_TYPE_VARIABLE))
 	{
 	  if (sort_mode == SORT_LIST_ORDERBY)
@@ -7941,72 +7950,19 @@ pt_set_operand_conversion (REGU_VARIABLE * operand, const TP_DOMAIN * target, un
 }
 
 /*
- * pt_hash_key_domain () - CBRD-27583: the domain a hash list scan hashes a build and a probe key's values in,
- *   so that the values the scan's predicate finds equal hash alike and none that it compares fails to hash
- *   return: false where no domain is (another type pair, a domain the execution fixes): the scan reads the list
- *   common(out): NULL to hash the values as they are - one type, strings of one collation (their hash is the
- *		  collation's, trailing spaces ignored), fixed NUMERICs of one scale; else the domain both convert to
- *
- * Two numbers, or NUMERICs of two scales, hash in the pair's common domain (domain_resolve_hash_key, the
- * comparison's type). A NUMERIC pair with a floating side hashes in DOUBLE, an exact NUMERIC hash costing too much
- * per key: a floating NUMERIC hashes a value normalized and a fixed one its scaled digits, and a floating key can
- * hold fixed values (a CONNECT BY PRIOR column). Equal values hash alike only up to 15 digits: past 2^53 a value
- * written in two scales can round to two DOUBLEs and the scan misses the pair (CBRD-27798). Two fixed NUMERICs
- * whose common domain is floating have none.
- */
-static bool
-pt_hash_key_domain (const REGU_VARIABLE * build, const REGU_VARIABLE * probe, const TP_DOMAIN ** common)
-{
-  *common = NULL;
-  if (!pt_regu_domain_is_fixed (build) || !pt_regu_domain_is_fixed (probe))
-    {
-      return false;
-    }
-  const TP_DOMAIN *domain[2] = { build->domain, probe->domain };
-  const DB_TYPE type[2] = { TP_DOMAIN_TYPE (domain[0]), TP_DOMAIN_TYPE (domain[1]) };
-  if (TP_IS_CHAR_TYPE (type[0]) && TP_IS_CHAR_TYPE (type[1]))
-    {
-      return domain[0]->collation_id == domain[1]->collation_id;
-    }
-  if (type[0] == type[1] && type[0] != DB_TYPE_NUMERIC)
-    {
-      /* an ENUM hashes its index: two ENUM types' equal strings would not */
-      return type[0] != DB_TYPE_NULL && type[0] != DB_TYPE_VOBJ
-	&& (type[0] != DB_TYPE_ENUMERATION || tp_domain_match (domain[0], domain[1], TP_EXACT_MATCH));
-    }
-  if (!TP_IS_NUMERIC_TYPE (type[0]) || !TP_IS_NUMERIC_TYPE (type[1]))
-    {
-      return false;
-    }
-  const bool floating = domain[0]->precision == DB_DEFAULT_NUMERIC_PRECISION
-    || domain[1]->precision == DB_DEFAULT_NUMERIC_PRECISION;
-  if (type[0] == type[1] && domain[0]->scale == domain[1]->scale && !floating)
-    {
-      return true;
-    }
-  if (domain_resolve_hash_key (domain[0], domain[1], common) != NO_ERROR)
-    {
-      er_clear ();
-      return false;
-    }
-  if (TP_DOMAIN_TYPE (*common) == DB_TYPE_NUMERIC && (floating || (*common)->precision == DB_DEFAULT_NUMERIC_PRECISION))
-    {
-      if (!floating)
-	{
-	  /* two fixed NUMERICs beyond 38 digits together: a DOUBLE rounds a value twice (the coefficient, then
-	   * 10^scale), so equal values of the two scales could hash apart */
-	  *common = NULL;
-	  return false;
-	}
-      *common = tp_domain_resolve_default (DB_TYPE_DOUBLE);
-    }
-  return true;
-}
-
-/*
- * pt_decide_hash_list_keys () - CBRD-27583: each key pair of a hash list scan converted into the domain it
- *   hashes in (pt_hash_key_domain), on the key regus' fetch; a pair without one turns the scan's hash off
+ * pt_decide_hash_list_keys () - CBRD-27583: each key pair of a hash list scan converted into the domain it hashes in
+ *   (domain_hashable_resolve ()), on the key regus' fetch
+ *   return: none
  *   spec(in/out): a list scan spec
+ *
+ * Behavior:
+ *   - The domain makes the values the scan's predicate finds equal hash alike, and none that it compares fails to hash.
+ *   - The scan's hash goes off for:
+ *       + a key whose domain the execution fixes
+ *       + a pair of no domain in which its values hash alike
+ *       + a key that converts already, into a domain other than the pair's common domain
+ *   - A pair of two hash types (domain_hash_type ()) hashes in the pair's common domain, the comparison's type: an
+ *     exact and a floating number, or a SET and a MULTISET. Type checking casts any other pair to one domain.
  */
 static void
 pt_decide_hash_list_keys (ACCESS_SPEC_TYPE * spec)
@@ -8015,28 +7971,70 @@ pt_decide_hash_list_keys (ACCESS_SPEC_TYPE * spec)
     {
       return;
     }
+
   REGU_VARIABLE_LIST build, probe;
   const TP_DOMAIN *common;
+
   /* every pair decides before any converts: a scan whose hash goes off keeps its keys as generated */
   for (build = spec->s.list_node.list_regu_list_build, probe = spec->s.list_node.list_regu_list_probe;
        build != NULL && probe != NULL; build = build->next, probe = probe->next)
     {
-      if (!pt_hash_key_domain (&build->value, &probe->value, &common)
-	  || (common != NULL && (build->value.original_domain != NULL || build->value.vfetch_to != NULL
-				 || probe->value.original_domain != NULL || probe->value.vfetch_to != NULL)))
+      const REGU_VARIABLE *const key[2] = { &build->value, &probe->value };
+
+      /* a domain the execution fixes */
+      if (!pt_regu_domain_is_fixed (key[0]) || !pt_regu_domain_is_fixed (key[1]))
 	{
 	  spec->s.list_node.hash_list_scan_yn = 0;
 	  return;
 	}
+
+      /* a pair of no domain in which its values hash alike (an OBJECT's values are OIDs on the server) */
+      if (!domain_hashable_resolve (domain_key_value_domain (key[0]->domain),
+				    domain_key_value_domain (key[1]->domain), &common))
+	{
+	  spec->s.list_node.hash_list_scan_yn = 0;
+	  return;
+	}
+
+      if (common == NULL)
+	{
+	  /* hashed as they are */
+	  continue;
+	}
+
+      /* a conversion onto a key that converts already; a key of the common domain does not convert */
+      for (int side = 0; side < 2; side++)
+	{
+	  if (key[side]->domain != common && (key[side]->original_domain != NULL || key[side]->vfetch_to != NULL))
+	    {
+	      spec->s.list_node.hash_list_scan_yn = 0;
+	      return;
+	    }
+	}
     }
+
   for (build = spec->s.list_node.list_regu_list_build, probe = spec->s.list_node.list_regu_list_probe;
        build != NULL && probe != NULL; build = build->next, probe = probe->next)
     {
-      (void) pt_hash_key_domain (&build->value, &probe->value, &common);
       REGU_VARIABLE *const key[2] = { &build->value, &probe->value };
+
+      if (!domain_hashable_resolve (domain_key_value_domain (key[0]->domain),
+				    domain_key_value_domain (key[1]->domain), &common))
+	{
+	  /* the first loop resolved this pair, so only the common domain's allocation fails here; the keys converted
+	   * before serve only the hash, which goes off */
+	  spec->s.list_node.hash_list_scan_yn = 0;
+	  return;
+	}
+
+      if (common == NULL)
+	{
+	  continue;
+	}
+
       for (int side = 0; side < 2; side++)
 	{
-	  if (common != NULL && key[side]->domain != common)
+	  if (key[side]->domain != common)
 	    {
 	      pt_set_operand_conversion (key[side], common, DOMAIN_CONVERT_IMPLICIT);
 	    }
@@ -8083,6 +8081,54 @@ pt_decide_operand_coercion (ARITH_TYPE * arith)
 				     selection | REGU_CONV_NULL_ON_FUNCTION_ERRORS);
 	}
     }
+}
+
+/*
+ * pt_widen_limit_sum () - make the offset + count of a LIMIT rewrite add in BIGINT when both operands are SMALLINT or
+ *			   INTEGER, so that the sum does not overflow in the type of its operands
+ *   return:
+ *   regu(in/out): the sum, flagged REGU_VARIABLE_LIMIT_SUM
+ *
+ * Note: A sum beyond BIGINT gives the BIGINT maximum or minimum in fetch_limit_sum_ovf (). Other operand types keep
+ *	 their sum.
+ */
+static void
+pt_widen_limit_sum (REGU_VARIABLE * regu)
+{
+  ARITH_TYPE *arith = regu->value.arithptr;
+  REGU_VARIABLE *operand[2] = { arith->leftptr, arith->rightptr };
+  TP_DOMAIN *bigint_domain = tp_domain_resolve_default (DB_TYPE_BIGINT);
+  int i;
+
+  if (arith->domain == NULL
+      || (TP_DOMAIN_TYPE (arith->domain) != DB_TYPE_INTEGER && TP_DOMAIN_TYPE (arith->domain) != DB_TYPE_SHORT))
+    {
+      return;
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      if (!pt_regu_domain_is_fixed (operand[i]) || operand[i]->vfetch_to != NULL
+	  || (TP_DOMAIN_TYPE (operand[i]->domain) != DB_TYPE_INTEGER
+	      && TP_DOMAIN_TYPE (operand[i]->domain) != DB_TYPE_SHORT))
+	{
+	  return;
+	}
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      pt_set_operand_conversion (operand[i], bigint_domain, DOMAIN_CONVERT_IMPLICIT);
+      if (operand[i]->vfetch_to == NULL)
+	{
+	  /* out of memory, the error is set */
+	  return;
+	}
+    }
+
+  arith->domain = bigint_domain;
+  regu->domain = bigint_domain;
+  regu_dbval_type_init (arith->value, DB_TYPE_BIGINT);
 }
 
 /*
@@ -8215,6 +8261,104 @@ pt_operand_retyped (const REGU_VARIABLE * const *operand, int n_operands, const 
 	}
     }
   return false;
+}
+
+/* CBRD-28629: NVL, IFNULL, COALESCE and NVL2 return an operand converted into the node's domain
+ * (pt_decide_branch_casts) */
+static bool
+pt_is_branch_cast_op (int opcode)
+{
+  return opcode == T_NVL || opcode == T_IFNULL || opcode == T_COALESCE || opcode == T_NVL2;
+}
+
+/*
+ * pt_pair_operand_args () - CBRD-28629: the argument of each operand of an operator node and its position, paired in
+ *   order as pt_operand_retyped () pairs them; false for other shapes
+ */
+static bool
+pt_pair_operand_args (REGU_VARIABLE * const *operand, int n_operands, const PT_NODE * node, const PT_NODE ** paired,
+		      int *position)
+{
+  const PT_NODE *arg[3] = { node->info.expr.arg1, node->info.expr.arg2, node->info.expr.arg3 };
+  int next = 0;
+  for (int i = 0; i < n_operands; i++)
+    {
+      paired[i] = NULL;
+      if (operand[i] == NULL)
+	{
+	  continue;
+	}
+      while (next < 3 && arg[next] == NULL)
+	{
+	  next++;
+	}
+      if (next == 3)
+	{
+	  return false;
+	}
+      paired[i] = arg[next];
+      position[i] = next++;
+    }
+  while (next < 3 && arg[next] == NULL)
+    {
+      next++;
+    }
+  return next == 3;
+}
+
+/*
+ * pt_retyped_string_domain () - CBRD-28629: the string type checking gave an operand whose value the bind type
+ *   signature made a number or a date (MAX or FIRST_VALUE over t.s + ?, a derived table column over it), in the
+ *   collation type checking gave it; NULL for any other operand
+ */
+static TP_DOMAIN *
+pt_retyped_string_domain (const REGU_VARIABLE * operand, const PT_NODE * arg)
+{
+  /* an analytic function's final select list reads the function through a pointer */
+  while (arg != NULL && arg->node_type == PT_NODE_POINTER)
+    {
+      arg = arg->info.pointer.node;
+    }
+  if (arg == NULL || !PT_IS_CHAR_STRING_TYPE (arg->type_enum) || pt_is_enforced_collation_cast (arg)
+      || !pt_regu_domain_is_fixed (operand) || operand->original_domain != NULL || operand->vfetch_to != NULL)
+    {
+      return NULL;
+    }
+  const DB_TYPE type = TP_DOMAIN_TYPE (operand->domain);
+  if (type == DB_TYPE_NULL || type == DB_TYPE_VARIABLE || TP_IS_CHAR_TYPE (type))
+    {
+      return NULL;
+    }
+  const int collation = arg->data_type != NULL ? arg->data_type->info.data_type.collation_id : LANG_SYS_COLLATION;
+  TP_DOMAIN *string = tp_domain_resolve (DB_TYPE_VARCHAR, NULL, TP_FLOATING_PRECISION_VALUE, 0, NULL, collation);
+  return string != NULL && tp_value_find_converter (type, string, DOMAIN_CONVERT_ASSIGN) != NULL ? string : NULL;
+}
+
+/*
+ * pt_read_retyped_strings () - CBRD-28629: an operand pt_retyped_string_domain () names converts on its fetch into that
+ *   string at an argument every signature of the operator takes as a string, as an operand type checking could not
+ *   type is cast there (LENGTH, CONCAT, LPAD over MAX of t.s + ?); the other arguments read its value as it is, and
+ *   an operand a node returns is converted once, by the node (pt_decide_node_domain)
+ */
+static void
+pt_read_retyped_strings (REGU_VARIABLE * regu, const PT_NODE * node)
+{
+  ARITH_TYPE *arith = regu->value.arithptr;
+  REGU_VARIABLE *operand[3] = { arith->leftptr, arith->rightptr, arith->thirdptr };
+  const PT_NODE *paired[3];
+  int position[3];
+  if (pt_is_branch_cast_op (arith->opcode) || !pt_pair_operand_args (operand, 3, node, paired, position))
+    {
+      return;
+    }
+  for (int i = 0; i < 3; i++)
+    {
+      TP_DOMAIN *string = operand[i] != NULL ? pt_retyped_string_domain (operand[i], paired[i]) : NULL;
+      if (string != NULL && pt_is_string_argument (node->info.expr.op, position[i]))
+	{
+	  pt_set_operand_conversion (operand[i], string, DOMAIN_CONVERT_ASSIGN);
+	}
+    }
 }
 
 /* CBRD-27583: the name a session variable read or assignment carries in its first argument */
@@ -8707,6 +8851,12 @@ pt_decide_node_domain (REGU_VARIABLE * regu, const PT_NODE * node)
       return;
     }
   const DOMAIN_CTX context = domain_late_bind_context (arith->opcode);
+  /* CBRD-28629: an operand pt_retyped_string_domain () names takes part in the domain of a node that returns it as the
+   * string type checking typed it, the type the client reads the node in */
+  const PT_NODE *paired[3] = { NULL, NULL, NULL };
+  int position[3];
+  const bool by_declared_string = pt_is_branch_cast_op (arith->opcode)
+    && pt_pair_operand_args (operand, n_value_operands, node, paired, position);
   DOMAIN_OPERAND operands[3];
   int n = 0;
   for (int i = 0; i < n_value_operands; i++)
@@ -8719,7 +8869,8 @@ pt_decide_node_domain (REGU_VARIABLE * regu, const PT_NODE * node)
 	{
 	  return;
 	}
-      const TP_DOMAIN *domain = operand[i]->domain;
+      const TP_DOMAIN *declared = by_declared_string ? pt_retyped_string_domain (operand[i], paired[i]) : NULL;
+      const TP_DOMAIN *domain = declared != NULL ? declared : operand[i]->domain;
       const DB_TYPE type = TP_DOMAIN_TYPE (domain);
       operands[n] = DOMAIN_OPERAND
       {
@@ -8910,13 +9061,17 @@ pt_check_cast_wrap_domain (PARSER_CONTEXT * parser, const REGU_VARIABLE * regu, 
 /*
  * pt_function_reader_domain () - CBRD-27583: the domain a reader of an aggregate's or an analytic function's
  *   value takes: the decided one where type checking left the result type to the argument's value, the parse tree's
- *   string type in the decided collation where it left only the collation (GROUP_CONCAT over a bind), the parse
- *   tree's otherwise - an AVG over an INTEGER bind decides INTEGER and yields a DOUBLE
+ *   string type in the decided collation where it left only the collation (GROUP_CONCAT over a bind), the decided
+ *   one where it left the collation of a string type the argument's value made another type (FIRST_VALUE over
+ *   t.s + ? : a DOUBLE for a number, a DATE for a date, NULL for a BIT, whose row raises), the parse tree's
+ *   otherwise - an AVG over an INTEGER bind decides INTEGER and yields a DOUBLE
  */
 static TP_DOMAIN *
 pt_function_reader_domain (TP_DOMAIN * parse_tree, TP_DOMAIN * decided)
 {
-  if (decided == NULL || TP_DOMAIN_TYPE (parse_tree) == DB_TYPE_VARIABLE)
+  if (decided == NULL || TP_DOMAIN_TYPE (parse_tree) == DB_TYPE_VARIABLE
+      || (TP_DOMAIN_COLLATION_FLAG (parse_tree) != TP_DOMAIN_COLL_NORMAL
+	  && !TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (decided))))
     {
       return decided != NULL ? decided : parse_tree;
     }
@@ -8924,13 +9079,26 @@ pt_function_reader_domain (TP_DOMAIN * parse_tree, TP_DOMAIN * decided)
   return collated != NULL ? collated : parse_tree;
 }
 
-/* CBRD-27583: a MIN / MAX over an operand its regu retyped, whose values the function keeps as they are */
+/*
+ * CBRD-27583: a MIN / MAX over an operand its regu retyped, whose values the function keeps as they are;
+ * CBRD-28629: FIRST_VALUE, LAST_VALUE, NTH_VALUE, LAG and LEAD copy their operand's values too, over a string type
+ * checking gave it that the bind type signature made a number or a date (t.s + ?)
+ */
 static bool
 pt_extreme_operand_retyped (FUNC_CODE function, const TP_DOMAIN * compiled, const REGU_VARIABLE * operand)
 {
-  return (function == PT_MIN || function == PT_MAX) && operand->domain != NULL
-    && TP_DOMAIN_TYPE (operand->domain) != DB_TYPE_NULL
-    && TP_DOMAIN_TYPE (operand->domain) != TP_DOMAIN_TYPE (compiled);
+  if (operand->domain == NULL || TP_DOMAIN_TYPE (operand->domain) == DB_TYPE_NULL
+      || TP_DOMAIN_TYPE (operand->domain) == TP_DOMAIN_TYPE (compiled))
+    {
+      return false;
+    }
+  if (function == PT_MIN || function == PT_MAX)
+    {
+      return true;
+    }
+  return (function == PT_FIRST_VALUE || function == PT_LAST_VALUE || function == PT_NTH_VALUE || function == PT_LAG
+	  || function == PT_LEAD) && TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (compiled))
+    && !TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (operand->domain)) && TP_DOMAIN_TYPE (operand->domain) != DB_TYPE_VARIABLE;
 }
 
 /*
@@ -9634,18 +9802,43 @@ pt_stored_procedure_to_regu (PARSER_CONTEXT * parser, PT_NODE * node)
   sp = regu->value.sp_ptr;
   if (sp)
     {
+      /* CBRD-27976: what the signature allocates goes when the XASL does */
+      if (sp->sig == NULL || pt_add_packing_signature (sp->sig) != NO_ERROR)
+	{
+	  return NULL;
+	}
+
       error = jsp_make_pl_signature (parser, node, NULL, *(sp->sig));
       if (error != NO_ERROR)
 	{
 	  return NULL;
 	}
 
+      /* CBRD-29228: the signature comes from the function's definition now, the call's type (and the columns the
+       * client was told of) from the one the statement was compiled with. A statement calling a stored function
+       * is not cached, so a prepared one compiles its tree again on every execution and may meet the function
+       * created again with another return type: its value would come in the new type under the old domain.
+       * Refuse the tree, and the client prepares the statement text again */
+      if (pt_db_to_type_enum ((DB_TYPE) sp->sig->result_type) != node->type_enum)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+	  return NULL;
+	}
+
+      /* the server evaluates the defaults, with its own statement clock */
       PT_NODE *default_next_node_list = jsp_get_default_expr_node_list (parser, *(sp->sig), NULL);
       if (default_next_node_list == NULL && pt_has_error (parser))
 	{
 	  return NULL;
 	}
       node->info.method_call.arg_list = parser_append_node (default_next_node_list, node->info.method_call.arg_list);
+
+      /* the defaults are the last arguments: grafted here, or by an earlier compilation of the statement */
+      sp->num_default_args = 0;
+      for (PT_NODE * arg = node->info.method_call.arg_list; arg != NULL; arg = arg->next)
+	{
+	  sp->num_default_args = arg->flag.is_sp_default_arg ? sp->num_default_args + 1 : 0;
+	}
 
       DB_TYPE result_type = (DB_TYPE) sp->sig->result_type;
       if (result_type == DB_TYPE_RESULTSET)
@@ -10384,49 +10577,6 @@ pt_move_subinsert_class_oids (XASL_NODE * xasl)
 }
 
 /*
- * pt_add_click_counter_class_oids () - add the classes the click counters of a query write to the classes its top XASL
- *					writes, except a partitioned class, which pt_Click_counter_class_oids holds
- *   return: NO_ERROR or ER_FAILED
- *   top_xasl(in/out): the top XASL of the query
- *   xasl(in): the XASL whose click counters are added, the operands of a set operation included
- */
-static int
-pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl)
-{
-  int error;
-
-  if (xasl == NULL)
-    {
-      return NO_ERROR;
-    }
-
-  for (SELUPD_LIST * selupd = xasl->selected_upd_list; selupd != NULL; selupd = selupd->next)
-    {
-      if (!OID_ISNULL (&selupd->class_oid))
-	{
-	  error = pt_add_write_class_oids (top_xasl, &selupd->class_oid, 1);
-	  if (error != NO_ERROR)
-	    {
-	      return error;
-	    }
-	}
-      top_xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
-    }
-
-  if (xasl->type == UNION_PROC || xasl->type == DIFFERENCE_PROC || xasl->type == INTERSECTION_PROC)
-    {
-      error = pt_add_click_counter_class_oids (top_xasl, xasl->proc.union_.left);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-      return pt_add_click_counter_class_oids (top_xasl, xasl->proc.union_.right);
-    }
-
-  return NO_ERROR;
-}
-
-/*
  * pt_oid_array_contains () - whether an OID array holds an OID
  *   return: true when it does
  *   oid_list(in): the array
@@ -10595,11 +10745,11 @@ pt_set_numbering_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	  node->etc = *info->ordbynum_valp;
 	}
     }
-  else if (node->node_type != PT_FUNCTION && node->node_type != PT_SORT_SPEC)
+  else if (node->node_type != PT_FUNCTION && node->node_type != PT_SORT_SPEC && !PT_IS_SP (node))
     {
-      /* don't walk under a node that is not an expression, function or sort spec (analytic window's ORDER BY ROWNUM
-       * and PARTITION BY ROWNUM), but do walk the nodes after it: a stop here skipped the next arguments of a function
-       * and the next items of a list too */
+      /* don't walk under a node that is not an expression, function, sort spec (analytic window's ORDER BY ROWNUM
+       * and PARTITION BY ROWNUM) or stored routine call (CBRD-25824: its arguments, as in sp (ROWNUM)), but do walk
+       * the nodes after it: a stop here skipped the next arguments of a function and the next items of a list too */
       *continue_walk = PT_LIST_WALK;
     }
 
@@ -10819,8 +10969,8 @@ pt_make_prim_data_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM e)
     case PT_TYPE_DATETIMETZ:
     case PT_TYPE_DATETIMELTZ:
     case PT_TYPE_MONETARY:
-    case PT_TYPE_BLOB:
-    case PT_TYPE_CLOB:
+    case PT_TYPE_BFILE:
+    case PT_TYPE_CFILE:
     case PT_TYPE_JSON:
       dt->data_type = NULL;
       break;
@@ -10846,6 +10996,17 @@ pt_make_prim_data_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM e)
     case PT_TYPE_NUMERIC:
       dt->info.data_type.precision = DB_MAX_NUMERIC_PRECISION;
       dt->info.data_type.dec_precision = DB_DEFAULT_NUMERIC_SCALE;
+      break;
+
+    case PT_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      dt->info.data_type.precision = DB_MAX_VARCHAR_PRECISION;
+      break;
+
+    case PT_TYPE_BLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      dt->info.data_type.precision = DB_MAX_VARBIT_PRECISION;
+      dt->info.data_type.units = INTL_CODESET_RAW_BITS;
       break;
 
     default:
@@ -11028,7 +11189,7 @@ pt_add_func_index_result_attr (PARSER_CONTEXT * parser, PT_NODE * spec, SM_CLASS
   for (attr = table_info->attribute_list; attr != NULL; attr = attr->next)
     {
       if (attr->node_type == PT_NAME && PT_NAME_INFO_IS_FLAGED (attr, PT_NAME_INFO_FUNC_INDEX_RESULT)
-	  && !intl_identifier_casecmp (attr->info.name.original, expr_str))
+	  && pt_str_compare_print (attr->info.name.original, expr_str) == 0)
 	{
 	  return attr;
 	}
@@ -11297,7 +11458,7 @@ pt_get_func_index_result_attr (PARSER_CONTEXT * parser, PT_NODE * node)
 
   for (e = parser->symbols->func_idx_cover_list; e != NULL; e = e->next)
     {
-      if (e->spec_id == spec_id && !intl_identifier_casecmp (expr_str, e->expr_str))
+      if (e->spec_id == spec_id && pt_str_compare_print (expr_str, e->expr_str) == 0)
 	{
 	  return e->result_attr;
 	}
@@ -11471,8 +11632,8 @@ pt_remove_func_index_attrs (PARSER_CONTEXT * parser, QO_PLAN * plan, PT_FI_REMOV
 /*
  * pt_check_current_value_by_oid () - Checks that the argument of serial_current_value_by_oid is
  *	  a _db_serial alias, so that the server reads only the rows of _db_serial
- *	  The function is internal: only the db_serial and information_schema.tables view specs call it, with
- *	  a _db_serial alias. Taking any other OID would need a check of the OID before the server fixes its page.
+ *	  The function is internal: only the db_serial and information_schema.tables view specs and unloaddb call it,
+ *	  with a _db_serial alias. Taking any other OID would need a check of the OID before the server fixes its page.
  *	  It is checked here, after the rewrites, since a rewrite can replace the alias: s = (SELECT o FROM t)
  *	  makes the argument the subquery's column.
  *   return: true if the argument is a _db_serial alias; otherwise, false with an error set
@@ -11739,6 +11900,26 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  return regu;
 		}
 
+	      if (pt_is_internal_lob_file_source_expr (node) || pt_is_internal_lob_direct_source_expr (node))
+		{
+		  /* FROM_FILE and direct LOBFILE sources read client-side storage and may yield a transient internal
+		   * LOB envelope; evaluate them here so the server gets a marker value, not a materializing operator.
+		   * Generic constant folding is avoided so PT_VALUE collation/domain checks never see the marker. */
+		  regu_alloc (val);
+		  if (val == NULL)
+		    {
+		      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		      break;
+		    }
+
+		  pt_evaluate_tree (parser, node, val, 1);
+		  if (!pt_has_error (parser))
+		    {
+		      regu = pt_make_regu_constant (parser, val, pt_node_to_db_type (node), node);
+		    }
+		  break;
+		}
+
 	      if (PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op))
 		{
 		  if (parser->symbols && parser->symbols->query_node)
@@ -11801,7 +11982,8 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  || node->info.expr.op == PT_STRCMP || node->info.expr.op == PT_REPEAT
 		  || node->info.expr.op == PT_WEEKF || node->info.expr.op == PT_MAKEDATE
 		  || node->info.expr.op == PT_ADDTIME || node->info.expr.op == PT_DEFINE_VARIABLE
-		  || node->info.expr.op == PT_CHR || node->info.expr.op == PT_CLOB_TO_CHAR
+		  || node->info.expr.op == PT_CHR || node->info.expr.op == PT_CFILE_TO_CHAR
+		  || node->info.expr.op == PT_CLOB_TO_CHAR
 		  || node->info.expr.op == PT_INDEX_PREFIX || node->info.expr.op == PT_FROM_TZ)
 		{
 		  r1 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
@@ -12014,11 +12196,11 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 
 		  r1 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
 		  r2 = pt_to_regu_variable (parser, node->info.expr.arg2, unbox);
-		  /* store the info.expr.qualifier which is the unit parameter into a constant regu variable */
+		  /* the unit parameter as a constant regu variable */
 		  regu_alloc (val);
 		  if (val)
 		    {
-		      db_make_int (val, node->info.expr.arg3->info.expr.qualifier);
+		      db_make_int (val, node->info.expr.arg3->info.value.data_value.i);
 		      r3 = pt_make_regu_constant (parser, val, DB_TYPE_INTEGER, NULL);
 		    }
 
@@ -12136,15 +12318,19 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		      goto end_expr_op_switch;
 		    }
 		}
-	      else if (node->info.expr.op == PT_BIT_TO_BLOB || node->info.expr.op == PT_CHAR_TO_BLOB
-		       || node->info.expr.op == PT_BLOB_LENGTH || node->info.expr.op == PT_CHAR_TO_CLOB
-		       || node->info.expr.op == PT_CLOB_LENGTH)
+	      else if (node->info.expr.op == PT_BIT_TO_BFILE || node->info.expr.op == PT_CHAR_TO_BFILE
+		       || node->info.expr.op == PT_BFILE_LENGTH || node->info.expr.op == PT_CHAR_TO_CFILE
+		       || node->info.expr.op == PT_CFILE_LENGTH || node->info.expr.op == PT_BIT_TO_BLOB
+		       || node->info.expr.op == PT_CHAR_TO_BLOB || node->info.expr.op == PT_BLOB_LENGTH
+		       || node->info.expr.op == PT_CHAR_TO_CLOB || node->info.expr.op == PT_CLOB_LENGTH
+		       || node->info.expr.op == PT_BFILE_TO_BLOB || node->info.expr.op == PT_BLOB_TO_BFILE
+		       || node->info.expr.op == PT_CFILE_TO_CLOB || node->info.expr.op == PT_CLOB_TO_CFILE)
 		{
 		  r1 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
 		  r2 = NULL;
 		  r3 = NULL;
 		}
-	      else if (node->info.expr.op == PT_BLOB_TO_BIT)
+	      else if (node->info.expr.op == PT_BFILE_TO_BIT || node->info.expr.op == PT_BLOB_TO_BIT)
 		{
 		  r1 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
 		  if (node->info.expr.arg2 == NULL)
@@ -13392,6 +13578,55 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  regu = pt_make_regu_arith (NULL, NULL, NULL, T_SYS_GUID, domain);
 		  break;
 
+		case PT_BIT_TO_BFILE:
+		case PT_CHAR_TO_BFILE:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_BFILE);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_BIT_TO_BFILE, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_BFILE_TO_BIT:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_VARBIT);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+
+		  regu = pt_make_regu_arith (r1, r2, NULL, T_BFILE_TO_BIT, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_CHAR_TO_CFILE:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_CFILE);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_CHAR_TO_CFILE, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_CFILE_TO_CHAR:
+		  if (node->data_type == NULL)
+		    {
+		      data_type = pt_make_prim_data_type (parser, PT_TYPE_VARCHAR);
+		    }
+		  else
+		    {
+		      data_type = node->data_type;
+		    }
+
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+
+		  regu = pt_make_regu_arith (r1, r2, NULL, T_CFILE_TO_CHAR, domain);
+		  break;
+
+		case PT_BFILE_LENGTH:
+		case PT_CFILE_LENGTH:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_BIGINT);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_LOBFILE_LENGTH, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
 		case PT_UUID:
 		  if (node->info.expr.arg1 == NULL)
 		    {
@@ -13442,6 +13677,34 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  domain = pt_xasl_data_type_to_domain (parser, data_type);
 
 		  regu = pt_make_regu_arith (r1, r2, NULL, T_CLOB_TO_CHAR, domain);
+		  break;
+
+		case PT_BFILE_TO_BLOB:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_BLOB);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_BFILE_TO_BLOB, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_BLOB_TO_BFILE:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_BFILE);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_BLOB_TO_BFILE, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_CFILE_TO_CLOB:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_CLOB);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_CFILE_TO_CLOB, domain);
+		  parser_free_tree (parser, data_type);
+		  break;
+
+		case PT_CLOB_TO_CFILE:
+		  data_type = pt_make_prim_data_type (parser, PT_TYPE_CFILE);
+		  domain = pt_xasl_data_type_to_domain (parser, data_type);
+		  regu = pt_make_regu_arith (r1, NULL, NULL, T_CLOB_TO_CFILE, domain);
+		  parser_free_tree (parser, data_type);
 		  break;
 
 		case PT_BLOB_LENGTH:
@@ -13613,6 +13876,7 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		}
 	      if (regu != NULL && regu->type == TYPE_INARITH)
 		{
+		  pt_read_retyped_strings (regu, node);
 		  pt_decide_node_domain (regu, node);
 		  pt_check_nvl_null_domain (parser, regu, node);
 		  pt_check_cast_wrap_domain (parser, regu, node);
@@ -13625,6 +13889,10 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		{
 		  /* CBRD-27583: the operands were made for this node alone */
 		  pt_decide_operand_coercion (regu->value.arithptr);
+		  if (REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_LIMIT_SUM))
+		    {
+		      pt_widen_limit_sum (regu);
+		    }
 		}
 	      if (regu != NULL && regu->type == TYPE_INARITH && regu->value.arithptr->fails == NO_ERROR)
 		{
@@ -14586,7 +14854,6 @@ pt_to_single_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bo
 		  int *multi_col_pos)
 {
   PT_NODE *lhs, *rhs, *tmp, *midx_key;
-  PT_OP_TYPE op_type;
   REGU_VARIABLE *regu_var;
   int i, pos;
 
@@ -14601,21 +14868,10 @@ pt_to_single_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bo
       /* If nterms > 1, then it should be multi-column index and all term_exprs[0 .. nterms - 1] are equality
        * expression. (Even though nterms == 1, it can be multi-column index.) */
 
-      /* op type, LHS side and RHS side of this term expression */
-      op_type = term_exprs[i]->info.expr.op;
+      /* LHS side and RHS side of this term expression; incidentally we may have a term with only one range left out
+       * by pt_to_index_info(), which semantically is the same as PT_EQ */
       lhs = term_exprs[i]->info.expr.arg1;
-      rhs = term_exprs[i]->info.expr.arg2;
-
-      /* incidentally we may have a term with only one range left out by pt_to_index_info(), which semantically is the
-       * same as PT_EQ */
-      if (op_type == PT_RANGE)
-	{
-	  assert (PT_IS_EXPR_NODE_WITH_OPERATOR (rhs, PT_BETWEEN_EQ_NA));
-	  assert (rhs->or_next == NULL);
-
-	  /* has only one range */
-	  rhs = rhs->info.expr.arg1;
-	}
+      rhs = pt_eq_right_part (term_exprs[i]);
 
       regu_var = pt_to_regu_variable (parser, rhs, UNBOX_AS_VALUE);
       if (regu_var == NULL)
@@ -14966,27 +15222,6 @@ pt_to_list_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bool
     case PT_VALUE:
       p = (rhs->node_type == PT_NAME) ? pt_find_value_of_label (rhs->info.name.original) : &rhs->info.value.db_value;
 
-      if (p == NULL)
-	{
-	  goto error;
-	}
-
-      switch (DB_VALUE_TYPE (p))
-	{
-	case DB_TYPE_SET:
-	case DB_TYPE_MULTISET:
-	case DB_TYPE_SEQUENCE:
-	  break;
-	default:
-	  goto error;
-	}
-
-      db_collectionp = db_get_collection (p);
-      n_elem = db_col_size (db_collectionp);
-      break;
-
-    case PT_HOST_VAR:
-      p = pt_value_to_db (parser, rhs);
       if (p == NULL)
 	{
 	  goto error;
@@ -16876,6 +17111,27 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
       return NULL;
     }
 
+  /* the attributes of the index key, as heap_get_indexinfo_of_btid () gives them */
+  while (index_entryp->constraints->attributes[indx_infop->num_key_attrs] != NULL)
+    {
+      indx_infop->num_key_attrs++;
+    }
+  indx_infop->key_attr_ids = regu_int_array_alloc (indx_infop->num_key_attrs);
+  if (indx_infop->key_attr_ids == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "index plan generation - memory alloc");
+      return NULL;
+    }
+  for (i = 0; i < indx_infop->num_key_attrs; i++)
+    {
+      indx_infop->key_attr_ids[i] = index_entryp->constraints->attributes[i]->id;
+    }
+  if (indx_infop->num_key_attrs == 1 && index_entryp->constraints->attrs_prefix_length != NULL
+      && index_entryp->constraints->attrs_prefix_length[0] > 0)
+    {
+      indx_infop->key_prefix_length = index_entryp->constraints->attrs_prefix_length[0];
+    }
+
   /* the B-tree's key domain, against which the search keys are decided (pt_decide_index_keys): the bytes of its root
    * header the index statistics carry, or else the domain the index was allocated with */
   indx_infop->key_type = index_entryp->key_type;
@@ -17062,6 +17318,7 @@ pt_get_mvcc_reev_range_data (PARSER_CONTEXT * parser, TABLE_INFO * table_info, P
 
   parser_free_tree (parser, where_range_part);
   parser_free_tree (parser, range_attrs);
+  parser_free_tree (parser, range_rest_attrs);
   free_and_init (range_offsets);
   free_and_init (range_rest_offsets);
 
@@ -17144,32 +17401,63 @@ pt_list_element_domain (const TP_DOMAIN * set)
 }
 
 /*
- * pt_comparison_keeps_key () - CBRD-27583: whether a list's elements compare with a partition key as values of
- *   the key's type - the comparison the type rule module decides for the two domains converts the element alone, into
- *   the key's type. Pruning converts the elements into the key's domain; where the comparison converts the key (a
- *   BIGINT key against a DOUBLE element compares in DOUBLE, and two keys can equal one element), the converted element
- *   would leave out a partition whose key the comparison finds equal
+ * pt_comparison_keeps_key () - CBRD-27583: whether a term's value, or a list's element, compares with a partition key
+ *   as a value of the key's type
+ *   return: true when the comparison the type rule module decides for the two domains converts:
+ *	     - the key not at all, or into a type that keeps any two keys apart
+ *	     - the element not at all, or into the key's type
+ *	     false also for a domain that leaves its values' type or collation to the data (domain_decide_comparison ())
+ *   key(in): the partition key's domain
+ *   element(in): the domain of the term's value or of the list's elements
+ *
+ * Reason:
+ *   - Pruning converts the element into the key's domain. Where the comparison converts the key and loses digits, the
+ *     converted element would leave out a partition whose key the comparison finds equal.
+ *   - For example, a BIGINT key against a DOUBLE element compares in DOUBLE, and two keys can equal one element.
  */
 static bool
 pt_comparison_keeps_key (const TP_DOMAIN * key, const TP_DOMAIN * element)
 {
   const TP_DOMAIN *const domain[2] = { key, element };
+  const DB_TYPE key_type = TP_DOMAIN_TYPE (key);
   DOMAIN_COMPARE decided;
   bool by_type;
+  bool is_lossless_conversion = false;
 
   if (domain_decide_comparison (domain, &decided, &by_type) != NO_ERROR || !by_type)
     {
       return false;
     }
-  return decided.conv[0] == NULL && (decided.conv[1] == NULL
-				     || TP_DOMAIN_TYPE (decided.target[1]) == TP_DOMAIN_TYPE (key));
+
+  if (decided.conv[0] == NULL)
+    {
+      /* the key compares as it is */
+      is_lossless_conversion = true;
+    }
+  else
+    {
+      /* a type keeps two keys apart if it holds every key */
+      is_lossless_conversion = domain_key_converts_losslessly (key_type, decided.target[0]);
+    }
+
+  return is_lossless_conversion && (decided.conv[1] == NULL || TP_DOMAIN_TYPE (decided.target[1]) == key_type);
 }
 
 /*
- * pt_set_prune_domains () - CBRD-27583: the domain into which a partitioned class's pruning converts a term's
- *   value to hash it or to evaluate a partition expression on it - the other side's - decided here, not at the scan
- *   (partition_prune_hash, partition_prune_for_function); an IN list prunes only when its
- *   elements have one domain, its NULLs aside, that compares with the key in the key's type (pt_comparison_keeps_key)
+ * pt_set_prune_domains () - CBRD-27583: on each term of the predicate that prunes, set the domain into which a
+ *   partitioned class's pruning converts the term's value to hash it or to evaluate a partition expression on it
+ *   return: none
+ *   pred(in/out): a predicate of a partitioned class's scan
+ *
+ * Behavior:
+ *   - The domain is the one of the term's other side, decided here, not at the scan (partition_prune_hash (),
+ *     partition_prune_for_function ()).
+ *   - A term prunes only when:
+ *       + the value's domain and the other side's have a type, neither VARIABLE nor NULL
+ *         (pt_domain_takes_pruning_conversion ())
+ *       + its value, or each element of an IN list, compares with the key in the key's type
+ *         (pt_comparison_keeps_key ())
+ *       + for an IN list, the list's elements have one domain, their NULLs aside (pt_list_element_domain ())
  */
 static void
 pt_set_prune_domains (PRED_EXPR * pred)
@@ -17192,7 +17480,8 @@ pt_set_prune_domains (PRED_EXPR * pred)
 	      TP_DOMAIN *other = values[0] ? term->rhs->domain : term->lhs->domain;
 	      /* the domain the value is read in: the unpack finds the converter from it */
 	      const TP_DOMAIN *from = value->original_domain != NULL ? value->original_domain : value->domain;
-	      if (pt_domain_takes_pruning_conversion (from) && pt_domain_takes_pruning_conversion (other))
+	      if (pt_domain_takes_pruning_conversion (from) && pt_domain_takes_pruning_conversion (other)
+		  && pt_comparison_keeps_key (other, from))
 		{
 		  term->prune_side = values[0] ? 0 : 1;
 		  term->prune_domain = other;
@@ -17810,6 +18099,66 @@ pt_remove_corr_dblink_term (PT_NODE * where_list)
 }
 
 /*
+ * pt_is_dblink_spec_column () - whether expr is a column of the DBLink spec
+ *   return: true if the leaf name of expr is bound to dblink_spec_id
+ *   expr(in): one side of a pushed correlated equality
+ *   dblink_spec_id(in): id of the DBLink spec
+ */
+static bool
+pt_is_dblink_spec_column (PT_NODE * expr, UINTPTR dblink_spec_id)
+{
+  while (expr != NULL && expr->node_type == PT_DOT_)
+    {
+      expr = expr->info.dot.arg2;
+    }
+
+  return expr != NULL && expr->node_type == PT_NAME && expr->info.name.spec_id == dblink_spec_id;
+}
+
+/*
+ * pt_find_dblink_corr_outer () - find the outer side of the correlated equality pushed into conn_sql
+ *   return: the outer expression, or NULL if no pushed term of this spec is in where_list
+ *   where_list(in): the access predicate list of the DBLink spec
+ *   dblink_spec_id(in): id of the DBLink spec
+ *
+ * Note: The pushed term stays in the tree with PT_EXPR_INFO_DBLINK_PUSHED.
+ *   So its outer side follows a copy and an id reset of the statement.
+ *   Call this before pt_remove_corr_dblink_term (), which unlinks the flagged terms.
+ *   Only one key is pushed (corr_key_count == 1), so the first matching term is returned.
+ */
+static PT_NODE *
+pt_find_dblink_corr_outer (PT_NODE * where_list, UINTPTR dblink_spec_id)
+{
+  PT_NODE *curr, *actual, *arg1, *arg2;
+
+  for (curr = where_list; curr != NULL; curr = curr->next)
+    {
+      actual = curr;
+      CAST_POINTER_TO_NODE (actual);
+
+      if (actual == NULL || actual->node_type != PT_EXPR || !PT_EXPR_INFO_IS_FLAGED (actual, PT_EXPR_INFO_DBLINK_PUSHED)
+	  || actual->info.expr.op != PT_EQ)
+	{
+	  continue;
+	}
+
+      arg1 = actual->info.expr.arg1;
+      arg2 = actual->info.expr.arg2;
+
+      if (pt_is_dblink_spec_column (arg1, dblink_spec_id) && !pt_is_dblink_spec_column (arg2, dblink_spec_id))
+	{
+	  return arg2;
+	}
+      if (pt_is_dblink_spec_column (arg2, dblink_spec_id) && !pt_is_dblink_spec_column (arg1, dblink_spec_id))
+	{
+	  return arg1;
+	}
+    }
+
+  return NULL;
+}
+
+/*
  * pt_to_subquery_table_spec_list () - Convert a QUERY PT_NODE
  * 	an ACCESS_SPEC_LIST list for its list file
  *   return:
@@ -18074,7 +18423,8 @@ pt_host_vars_index (PARSER_CONTEXT * parser, PT_NODE * term_list, void *arg, int
 
 /*
  * pt_fill_dblink_corr_for_spec () - copy correlated outer bind regs into TARGET_DBLINK spec.
- *   corr_regu must come from pt_to_regu_variable (parser, pdblink->corr_key_outer_copy[0], ...).
+ *   corr_regu must come from pt_to_regu_variable () on the outer side of the pushed term
+ *   (pt_find_dblink_corr_outer ()).
  */
 static bool
 pt_fill_dblink_corr_for_spec (PT_DBLINK_INFO * pdblink, ACCESS_SPEC_TYPE * access, REGU_VARIABLE * corr_regu)
@@ -18109,10 +18459,26 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
   int count = 0;
   REGU_VARIABLE *corr_regu = NULL;
 
+  /* The keys are set before the push, and the push can stop early (e.g. a NO_PUSH_PRED hint, CONNECT BY).
+   * Then conn_sql has no "col = ?" and no term is flagged, so the key is not used. */
+  bool corr_pushed = (pdblink->corr_key_count > 0 && pdblink->corr_sql_built);
+
   /* Outer-column regu for per-row bind (same val_list slots as access_pred) */
-  if (pdblink->corr_key_count > 0 && pdblink->corr_key_outer_copy[0] != NULL)
+  if (corr_pushed)
     {
-      corr_regu = pt_to_regu_variable (parser, pdblink->corr_key_outer_copy[0], UNBOX_AS_VALUE);
+      /* Read the outer side from the pushed term in the tree, not from a copy kept aside.
+       * A copy kept aside keeps the spec ids of the first compile.
+       * The non-cached execute path resets them in a copy of the statement. */
+      assert (pdblink->corr_key_count == 1);
+      PT_NODE *corr_outer = pt_find_dblink_corr_outer (where_p, spec->info.spec.id);
+      if (corr_outer == NULL)
+	{
+	  assert (false);
+	  PT_INTERNAL_ERROR (parser, "dblink correlated key");
+	  return NULL;
+	}
+
+      corr_regu = pt_to_regu_variable (parser, corr_outer, UNBOX_AS_VALUE);
       if (corr_regu == NULL || pt_has_error (parser))
 	{
 	  /* pdblink->rewritten already carries "WHERE col = ?" and cannot be rolled back.
@@ -18122,11 +18488,11 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
 	}
     }
 
-  /* When corr push-down is active (corr_key_count > 0), strip the pushed-down cross-spec
+  /* When corr push-down is active (corr_pushed), strip the pushed-down cross-spec
    * equality from the local access_pred — the remote side already filters via "WHERE col = ?".
    * pt_remove_corr_dblink_term mutates the list in place — use effective_where_p exclusively from here on;
    * do NOT re-walk where_p after this point. */
-  PT_NODE *effective_where_p = (pdblink->corr_key_count > 0) ? pt_remove_corr_dblink_term (where_p) : where_p;
+  PT_NODE *effective_where_p = corr_pushed ? pt_remove_corr_dblink_term (where_p) : where_p;
 
   PRED_EXPR *where = pt_to_pred_expr (parser, effective_where_p);
 
@@ -19090,17 +19456,17 @@ pt_link_regu_to_selupd_list (PARSER_CONTEXT * parser, REGU_VARIABLE_LIST regulis
 	{
 	  return NULL;
 	}
+      /* collected here, not from the selupd lists, because a rewrite can leave this XASL below a wrapper */
+      if (pt_append_class_oids (&pt_Click_counter_class_oids, &pt_Num_click_counter_class_oids, oid_ptr, 1) != NO_ERROR)
+	{
+	  return NULL;
+	}
       if (is_partition != DB_NOT_PARTITIONED_CLASS)
 	{
 	  /* if target class is a partitioned class, the class to access will be determimed at execution time. so do
 	   * not set class oid and hfid */
 	  OID_SET_NULL (&node->class_oid);
 	  HFID_SET_NULL (&node->class_hfid);
-	  if (pt_append_class_oids (&pt_Click_counter_class_oids, &pt_Num_click_counter_class_oids, oid_ptr, 1) !=
-	      NO_ERROR)
-	    {
-	      return NULL;
-	    }
 	}
       else
 	{
@@ -21661,6 +22027,446 @@ pt_optimize_analytic_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan, ANALYTIC_
 }
 
 
+/* CBRD-28839: what an output item of an ORDER BY block reads, to tell whether it can be evaluated after the sort */
+typedef struct pt_ordby_post_item PT_ORDBY_POST_ITEM;
+struct pt_ordby_post_item
+{
+  PT_NODE *from;		/* the block's specs */
+  int query_depth;		/* subqueries of the item entered by the walk */
+  bool has_corr_subquery;	/* the item holds a subquery correlated to the block */
+  bool refused;			/* the item holds what must be evaluated at the row */
+  PT_NODE **names;		/* the block's columns the item reads */
+  int n_names;
+  int max_names;
+};
+
+/*
+ * pt_ordby_post_item_pre () - CBRD-28839: collects what pt_set_ordby_post_output () asks of an output item
+ */
+static PT_NODE *
+pt_ordby_post_item_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_ORDBY_POST_ITEM *item = (PT_ORDBY_POST_ITEM *) arg;
+  PT_NODE *spec;
+
+  if (item->refused)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      /* a subquery that reads the block runs for each of its rows; one that reads only blocks farther out runs once
+       * for all of them, wherever the item is evaluated */
+      if (item->query_depth == 0 && node->info.query.correlation_level == 1)
+	{
+	  item->has_corr_subquery = true;
+	}
+      item->query_depth++;
+      break;
+
+    case PT_NAME:
+      for (spec = item->from; spec != NULL && spec->info.spec.id != node->info.name.spec_id; spec = spec->next)
+	;
+      if (spec == NULL)
+	{
+	  break;
+	}
+      /* a column of the block: only a plain one is read back from the sorted row */
+      if (node->info.name.meta_class != PT_NORMAL)
+	{
+	  item->refused = true;
+	  break;
+	}
+      if (item->n_names == item->max_names)
+	{
+	  const int max_names = item->max_names == 0 ? 8 : item->max_names * 2;
+	  PT_NODE **names = (PT_NODE **) realloc (item->names, max_names * sizeof (PT_NODE *));
+	  if (names == NULL)
+	    {
+	      item->refused = true;
+	      break;
+	    }
+	  item->names = names;
+	  item->max_names = max_names;
+	}
+      item->names[item->n_names++] = node;
+      break;
+
+    case PT_DOT_:
+      item->refused = true;
+      break;
+
+    case PT_EXPR:
+      /* the row numbers of the block itself are counted at the row */
+      if (item->query_depth == 0
+	  && (node->info.expr.op == PT_ORDERBY_NUM || node->info.expr.op == PT_INST_NUM
+	      || node->info.expr.op == PT_ROWNUM))
+	{
+	  item->refused = true;
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  if (item->refused)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_ordby_post_item_post () - CBRD-28839: leaves a subquery of the item (pt_ordby_post_item_pre ())
+ */
+static PT_NODE *
+pt_ordby_post_item_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_ORDBY_POST_ITEM *item = (PT_ORDBY_POST_ITEM *) arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      item->query_depth--;
+    }
+
+  return node;
+}
+
+/*
+ * pt_set_ordby_post_output () - CBRD-28839: keeps the output items of an ORDER BY block that hold a correlated
+ *   subquery away from its sort when the block has a row limit, so that the subqueries run for the rows the
+ *   limit leaves and not for every row sorted
+ *   parser (in): parser context
+ *   select_node (in): the block
+ *   xasl (in/out): its BUILDLIST_PROC, with the output list and the ORDER BY made
+ *   unbox (in): how the output list was made
+ *
+ * Note: xasl->outptr_list keeps its columns in their places, with a NULL for each item kept away, and gets the
+ *   columns those items read after them; xasl->ordby_post_outptr_list is the output list the block had, each
+ *   column evaluated at the row read from a slot instead; xasl->ordby_post_regu_list reads a sorted row into
+ *   those slots and into the ones the items kept away (and their subqueries) read their columns from, which are
+ *   the slots of the scans. The server writes the block's list with them after the sort
+ *   (qexec_orderby_post_output ()). Nothing is changed when the block or its items do not qualify.
+ */
+static void
+pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl, UNBOX unbox)
+{
+  SYMBOL_INFO *symbols = parser->symbols;
+  PT_NODE *select_list = select_node->info.query.q.select.list;
+  PT_NODE *from = select_node->info.query.q.select.from;
+  PT_NODE *spec, *node, *next;
+  PT_ORDBY_POST_ITEM item;
+  PT_NODE **names = NULL;	/* the columns the items kept away read, one per slot */
+  DB_VALUE **slots = NULL;
+  REGU_VARIABLE **slot_regus = NULL;
+  bool *post = NULL;
+  OUTPTR_LIST *post_outptr_list;
+  REGU_VARIABLE_LIST col, *post_col, *regu_tail, *output_tail;
+  REGU_VARIABLE_LIST post_regu_list = NULL;
+  SORT_LIST *sort;
+  int n_cols, n_post = 0, n_slots = 0, max_slots = 0;
+  int i, j, k;
+
+  item.names = NULL;
+  item.max_names = 0;
+
+  /* the block: a sort with a row limit, whose rows come as the scans give them */
+  if (xasl->type != BUILDLIST_PROC || xasl->outptr_list == NULL || xasl->orderby_list == NULL
+      || xasl->ordbynum_pred == NULL || xasl->option == Q_DISTINCT || xasl->selected_upd_list != NULL
+      || xasl->proc.buildlist.groupby_list != NULL || xasl->proc.buildlist.a_eval_list != NULL
+      || xasl->proc.buildlist.g_agg_list != NULL || select_node->info.query.q.select.group_by != NULL
+      || select_node->info.query.q.select.connect_by != NULL || select_node->info.query.scan_op_type != S_SELECT
+      || PT_SELECT_INFO_IS_FLAGED (select_node,
+				   PT_SELECT_INFO_FOR_UPDATE | PT_SELECT_INFO_IS_MERGE_QUERY
+				   | PT_SELECT_INFO_MULTI_UPDATE_AGG | PT_SELECT_INFO_LIST_PUSHER)
+      || pt_has_aggregate (parser, select_node) || pt_has_analytic (parser, select_node)
+      || symbols == NULL || symbols->current_listfile != NULL)
+    {
+      return;
+    }
+  for (spec = from; spec != NULL; spec = spec->next)
+    {
+      if (spec->node_type != PT_SPEC || spec->info.spec.path_entities != NULL)
+	{
+	  return;
+	}
+    }
+
+  /* the output list: one column for each select list item, each of a decided type */
+  n_cols = xasl->outptr_list->valptr_cnt;
+  if (n_cols <= 0 || pt_length_of_list (select_list) != n_cols)
+    {
+      return;
+    }
+  for (col = xasl->outptr_list->valptrp, i = 0; col != NULL; col = col->next, i++)
+    {
+      if (REGU_VARIABLE_IS_FLAGED (&col->value, REGU_VARIABLE_HIDDEN_COLUMN) || col->value.domain == NULL
+	  || TP_DOMAIN_TYPE (col->value.domain) == DB_TYPE_VARIABLE
+	  || TP_DOMAIN_TYPE (col->value.domain) == DB_TYPE_NULL)
+	{
+	  return;
+	}
+    }
+  if (i != n_cols)
+    {
+      return;
+    }
+
+  post = (bool *) calloc (n_cols, sizeof (bool));
+  if (post == NULL)
+    {
+      return;
+    }
+
+  /* the items to keep away from the sort */
+  for (node = select_list, i = 0; node != NULL; node = node->next, i++)
+    {
+      if (node->flag.is_hidden_column)
+	{
+	  continue;
+	}
+      /* a sort key is read by the sort */
+      for (sort = xasl->orderby_list; sort != NULL && sort->pos_descr.pos_no != i; sort = sort->next)
+	;
+      if (sort != NULL)
+	{
+	  continue;
+	}
+      for (sort = xasl->after_iscan_list; sort != NULL && sort->pos_descr.pos_no != i; sort = sort->next)
+	;
+      if (sort != NULL)
+	{
+	  continue;
+	}
+
+      item.from = from;
+      item.query_depth = 0;
+      item.has_corr_subquery = false;
+      item.refused = false;
+      item.n_names = 0;
+
+      next = node->next;
+      node->next = NULL;
+      (void) parser_walk_tree (parser, node, pt_ordby_post_item_pre, &item, pt_ordby_post_item_post, &item);
+      node->next = next;
+
+      /* an expression that gives another value at each evaluation, or has a side effect, stays at the row */
+      if (!item.has_corr_subquery || item.refused || !pt_is_result_reuse_safe (parser, node))
+	{
+	  continue;
+	}
+
+      /* the slots its columns are read from: the ones the scans fill (pt_attribute_to_regu ()) */
+      k = n_slots;
+      for (j = 0; j < item.n_names; j++)
+	{
+	  PT_NODE *name = item.names[j];
+	  TABLE_INFO *table_info = pt_find_table_info (name->info.name.spec_id, symbols->table_info);
+	  DB_VALUE *slot;
+	  int s;
+
+	  slot = (table_info == NULL) ? NULL
+	    : pt_index_value (table_info->value_list, pt_find_attribute (parser, name, table_info->attribute_list));
+	  if (slot == NULL)
+	    {
+	      break;
+	    }
+	  for (s = 0; s < k && slots[s] != slot; s++)
+	    ;
+	  if (s < k)
+	    {
+	      continue;
+	    }
+	  if (k == max_slots)
+	    {
+	      const int new_max = (max_slots == 0) ? 8 : max_slots * 2;
+	      PT_NODE **new_names = (PT_NODE **) realloc (names, new_max * sizeof (PT_NODE *));
+	      DB_VALUE **new_slots;
+
+	      if (new_names == NULL)
+		{
+		  break;
+		}
+	      names = new_names;
+	      new_slots = (DB_VALUE **) realloc (slots, new_max * sizeof (DB_VALUE *));
+	      if (new_slots == NULL)
+		{
+		  break;
+		}
+	      slots = new_slots;
+	      max_slots = new_max;
+	    }
+	  names[k] = name;
+	  slots[k] = slot;
+	  k++;
+	}
+      if (j < item.n_names)
+	{
+	  /* a column without a slot: the item stays at the row, and the slots it added are dropped */
+	  continue;
+	}
+      n_slots = k;
+      post[i] = true;
+      n_post++;
+    }
+
+  if (n_post == 0)
+    {
+      goto end;
+    }
+
+  /* the columns to carry through the sort for those items: each one as an output column reads it */
+  if (n_slots > 0)
+    {
+      slot_regus = (REGU_VARIABLE **) calloc (n_slots, sizeof (REGU_VARIABLE *));
+      if (slot_regus == NULL)
+	{
+	  goto end;
+	}
+    }
+  for (k = 0; k < n_slots; k++)
+    {
+      REGU_VARIABLE *regu = pt_to_regu_variable (parser, names[k], unbox);
+
+      if (regu == NULL || regu->type != TYPE_CONSTANT || regu->value.dbvalptr != slots[k] || regu->domain == NULL
+	  || TP_DOMAIN_TYPE (regu->domain) == DB_TYPE_VARIABLE || TP_DOMAIN_TYPE (regu->domain) == DB_TYPE_NULL
+	  || pt_has_error (parser))
+	{
+	  /* read another way than from the scan's slot: the block keeps all its output at the row */
+	  if (pt_has_error (parser))
+	    {
+	      pt_reset_error (parser);
+	    }
+	  goto end;
+	}
+      slot_regus[k] = regu;
+    }
+
+  /* the output list of the block, as it was but for the columns evaluated at the row, which are read from the
+   * sorted row; and the list the scan writes, with a NULL for each item kept away */
+  regu_alloc (post_outptr_list);
+  if (post_outptr_list == NULL)
+    {
+      goto end;
+    }
+  post_col = &post_outptr_list->valptrp;
+  regu_tail = &post_regu_list;
+  output_tail = &xasl->outptr_list->valptrp;
+  for (col = xasl->outptr_list->valptrp, i = 0; col != NULL; col = col->next, i++)
+    {
+      TP_DOMAIN *domain = col->value.domain;
+
+      regu_alloc (*post_col);
+      if (*post_col == NULL)
+	{
+	  /* nothing of the block is changed yet but the items already moved; the statement fails */
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  goto end;
+	}
+
+      if (post[i])
+	{
+	  REGU_VARIABLE *null_regu;
+
+	  regu_alloc (null_regu);
+	  if (null_regu == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "allocate new node");
+	      goto end;
+	    }
+	  null_regu->type = TYPE_DBVAL;
+	  null_regu->domain = domain;
+	  db_make_null (&null_regu->value.dbval);
+
+	  (*post_col)->value = col->value;
+	  col->value = *null_regu;
+	}
+      else
+	{
+	  DB_VALUE *slot;
+	  REGU_VARIABLE *slot_regu;
+
+	  regu_alloc (slot);
+	  regu_alloc (slot_regu);
+	  regu_alloc (*regu_tail);
+	  if (slot == NULL || slot_regu == NULL || *regu_tail == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "allocate new node");
+	      goto end;
+	    }
+	  slot_regu->type = TYPE_CONSTANT;
+	  slot_regu->domain = domain;
+	  slot_regu->value.dbvalptr = slot;
+	  (*post_col)->value = *slot_regu;
+
+	  (*regu_tail)->value.type = TYPE_POSITION;
+	  (*regu_tail)->value.domain = domain;
+	  (*regu_tail)->value.vfetch_to = slot;
+	  (*regu_tail)->value.value.pos_descr.pos_no = i;
+	  (*regu_tail)->value.value.pos_descr.dom = domain;
+	  regu_tail = &(*regu_tail)->next;
+	}
+      post_col = &(*post_col)->next;
+      output_tail = &col->next;
+    }
+  post_outptr_list->valptr_cnt = n_cols;
+
+  /* the columns the items read, after the block's own in the list the scan writes */
+  for (k = 0; k < n_slots; k++)
+    {
+      regu_alloc (*output_tail);
+      regu_alloc (*regu_tail);
+      if (*output_tail == NULL || *regu_tail == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  goto end;
+	}
+      (*output_tail)->value = *slot_regus[k];
+      output_tail = &(*output_tail)->next;
+
+      (*regu_tail)->value.type = TYPE_POSITION;
+      (*regu_tail)->value.domain = slot_regus[k]->domain;
+      (*regu_tail)->value.vfetch_to = slots[k];
+      (*regu_tail)->value.value.pos_descr.pos_no = n_cols + k;
+      (*regu_tail)->value.value.pos_descr.dom = slot_regus[k]->domain;
+      regu_tail = &(*regu_tail)->next;
+    }
+  xasl->outptr_list->valptr_cnt = n_cols + n_slots;
+
+  xasl->ordby_post_outptr_list = post_outptr_list;
+  xasl->ordby_post_regu_list = post_regu_list;
+
+end:
+  if (item.names != NULL)
+    {
+      free_and_init (item.names);
+    }
+  if (names != NULL)
+    {
+      free_and_init (names);
+    }
+  if (slots != NULL)
+    {
+      free_and_init (slots);
+    }
+  if (slot_regus != NULL)
+    {
+      free_and_init (slot_regus);
+    }
+  if (post != NULL)
+    {
+      free_and_init (post);
+    }
+}
+
 /*
  * pt_to_buildlist_proc () - Translate a PT_SELECT node to
  *                           a XASL buildlist proc
@@ -21828,6 +22634,10 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	    {
 	      buildlist->g_order_free |= XASL_G_ORDER_FREE_ORDERBY;
 	    }
+	}
+      if (PT_SELECT_INFO_IS_FLAGED (select_node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY))
+	{
+	  buildlist->g_order_free |= XASL_G_ORDER_ASKED;
 	}
 
       /* this one will be altered further on and it's the actual output of the initial scan; will contain group key and
@@ -22788,6 +23598,9 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
     }
   pt_set_sort_list_domains (xasl->orderby_list, xasl, NULL);
 
+  /* CBRD-28839: the output items the block evaluates after its sort */
+  pt_set_ordby_post_output (parser, select_node, xasl, unbox);
+
   /* set CONNECT BY xasl */
   xasl = pt_set_connect_by_xasl (parser, select_node, xasl);
   if (!xasl)
@@ -22848,7 +23661,7 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
   /* restore old parent xasl */
   parser->parent_proc_xasl = save_parent_proc_xasl;
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, false);
 
   return xasl;
 
@@ -22874,9 +23687,10 @@ exit_on_error:
  * carries the column (mq_rewrite_aggregate_as_derived ()).  A SELECT of aggregates without GROUP BY carries them so.
  * The page batch (qexec_batch_eligible ()) accumulates the aggregates without fetching any row into the slots: such a
  * block is marked XASL_OUTPUT_READS_SCAN and the page batch leaves it to the row loop, which copies the columns of each
- * row it aggregates for the output list (qexec_keep_last_row ()).  A block that ends without the row loop, an
- * aggregate answered from the index or the statistics or the buildvalue gather of a parallel scan, leaves the columns
- * NULL (qexec_restore_last_row ()), as before the page batch.
+ * row it aggregates for the output list (qexec_keep_last_row ()); a parallel scan does not gather such a block's
+ * aggregates on its workers either (px_scan_checker.cpp), so its leader runs that loop.  A block that ends without the
+ * row loop, an aggregate answered from the index or the statistics, leaves the columns NULL
+ * (qexec_restore_last_row ()), as before the page batch.
  */
 static bool
 pt_buildvalue_output_reads_scan (XASL_NODE * xasl)
@@ -23116,7 +23930,15 @@ pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
 
   if (pt_buildvalue_output_reads_scan (xasl))
     {
+      AGGREGATE_TYPE *agg;
+
       XASL_SET_FLAG (xasl, XASL_OUTPUT_READS_SCAN);
+      /* the output list needs the row loop: an aggregate answered from the index or the statistics ends without it
+       * and leaves the scanned columns NULL */
+      for (agg = aggregate; agg != NULL; agg = agg->next)
+	{
+	  agg->flag.agg_optimized = false;
+	}
     }
 
   /* set CONNECT BY xasl */
@@ -23144,7 +23966,7 @@ pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
   /* restore old parent xasl */
   parser->parent_proc_xasl = save_parent_proc_xasl;
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, false);
 
   return xasl;
 
@@ -23314,6 +24136,19 @@ pt_plan_set_query (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE proc_type)
       /* a member was charged by a LIMIT it saw no value of (CBRD-28454): the first execution plans the statement
        * again under the values, as pt_plan_query () marks a SELECT */
       xasl->header.xasl_flag |= (HV_PRED_PLAN_UNPEEKED | LIMIT_GUESS_UNPEEKED);
+    }
+  else if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0)
+    {
+      /* Only the header of the top XASL goes to the server, so the marks pt_plan_query () put on the members, a
+       * member planned with unbound host-variable predicate markers, would be lost and the statement would never
+       * be planned under the values. The statement takes them from its members (a nested set operation took them
+       * from its own), so that its first execution plans it again, as for a SELECT. */
+      const XASL_NODE *left = xasl->proc.union_.left;
+      const XASL_NODE *right = xasl->proc.union_.right;
+      int member_flags =
+	((left != NULL) ? left->header.xasl_flag : 0) | ((right != NULL) ? right->header.xasl_flag : 0);
+
+      xasl->header.xasl_flag |= (member_flags & (HV_PRED_PLAN_UNPEEKED | LIMIT_GUESS_UNPEEKED));
     }
 
   return xasl;
@@ -23491,6 +24326,7 @@ typedef struct pt_min_max_opt_info PT_MIN_MAX_OPT_INFO;
 struct pt_min_max_opt_info
 {
   PT_NODE *column;		/* the single column referenced by every MIN/MAX aggregate */
+  UINTPTR spec_id;		/* id of the query's single FROM spec: a column of any other spec is an outer reference */
   bool valid;			/* set to false once the query is disqualified */
 };
 
@@ -23517,7 +24353,14 @@ pt_check_min_max_column_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
       return node;
     }
 
-  /* do not dive into subqueries: their aggregates are not the outer query's */
+  /* a subquery that refers to nothing outside itself is one value whatever rows this query reads, and its
+   * aggregates are its own: step over it. A correlated one may hold an aggregate of this query (e.g.
+   * COUNT (t.v) of the outer table), which the filter would change, so it refuses the rewrite. */
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type) && node->info.query.correlation_level == 0)
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
   if (PT_IS_QUERY_NODE_TYPE (node->node_type) || pt_is_analytic_function (parser, node))
     {
       info->valid = false;
@@ -23563,15 +24406,81 @@ pt_check_min_max_column_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
       return node;
     }
 
-  /* a bare column reference outside of a MIN/MAX makes the rewrite unsafe */
+  /* a bare column of the query's own table outside of a MIN/MAX makes the rewrite unsafe: the
+   * filter changes which row it is read from. A column of an outer query (a correlated subquery
+   * compared with it, e.g. HAVING MAX (m.val) > g.x) is one value for every row of this one, so
+   * the filter does not change it. */
   if (node->node_type == PT_NAME)
     {
+      if (node->info.name.spec_id != 0 && node->info.name.spec_id != info->spec_id)
+	{
+	  return node;
+	}
       info->valid = false;
       *continue_walk = PT_STOP_WALK;
       return node;
     }
 
   return node;
+}
+
+/*
+ * pt_class_has_index_on_column () - true if the class of a FROM spec has a usable B-tree index
+ *     whose key holds the column, i.e. an index the index-based MIN/MAX scan could read in order.
+ *   return: bool
+ *   parser(in): context
+ *   from(in): the single FROM spec
+ *   column(in): PT_NAME node of the min/max column (a column of the spec)
+ *
+ *   A reverse index keeps its keys out of value order, and the arguments a function index lists
+ *   after its key columns are not keys, so neither counts.
+ */
+static bool
+pt_class_has_index_on_column (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * column)
+{
+  SM_CLASS_CONSTRAINT *cons;
+  PT_NODE *entity_name;
+  MOP cls;
+  int i;
+
+  entity_name = from->info.spec.entity_name;
+  if (entity_name == NULL || entity_name->node_type != PT_NAME || column->info.name.original == NULL)
+    {
+      /* a derived table, a CTE or a remote table has no index for the scan */
+      return false;
+    }
+
+  cls = entity_name->info.name.db_object;
+  if (cls == NULL)
+    {
+      return false;
+    }
+
+  for (cons = sm_class_constraints (cls); cons != NULL; cons = cons->next)
+    {
+      if (!SM_IS_CONSTRAINT_INDEX_FAMILY (cons->type) || SM_IS_CONSTRAINT_REVERSE_INDEX_FAMILY (cons->type)
+	  || cons->index_status != SM_NORMAL_INDEX || cons->attributes == NULL)
+	{
+	  continue;
+	}
+
+      for (i = 0; cons->attributes[i] != NULL; i++)
+	{
+	  /* attributes[] of a function index list its key columns without the function key, attr_index_start of them,
+	   * and then the arguments of the function; col_id is where the function key is among the keys, so a column
+	   * after it is still a key (index (ABS (a), v): col_id 0, attributes v, a) */
+	  if (cons->func_index_info != NULL && i >= cons->func_index_info->attr_index_start)
+	    {
+	      break;
+	    }
+	  if (intl_identifier_casecmp (cons->attributes[i]->header.name, column->info.name.original) == 0)
+	    {
+	      return true;
+	    }
+	}
+    }
+
+  return false;
 }
 
 /*
@@ -23587,6 +24496,15 @@ pt_check_min_max_column_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
  *
  *     A column under a NOT NULL constraint gets no filter (the rewriter folds such
  *     always-true terms away, qo_fold_is_and_not_null); only the NULL-free flag is set.
+ *     A column that no index of the class holds gets neither: the min/max scan cannot
+ *     engage, and the term would only be evaluated on every row.
+ *
+ *     Correlated subqueries and HAVING are candidates too (CBRD-28116). A correlated
+ *     subquery runs once per outer row, so the boundary scan saves its range scan on
+ *     every outer row. HAVING is walked like the select list: its aggregates must be
+ *     MIN/MAX over the same column, since removing NULL rows changes COUNT or SUM.
+ *     Tests in cbrd_28116 print the trace of these shapes; do not drop a shape here
+ *     without changing them.
  *   return: void
  *   parser(in): context
  *   select_node(in): of PT_SELECT type
@@ -23596,23 +24514,16 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
 {
   PT_MIN_MAX_OPT_INFO info;
   PT_NODE *from, *col_copy, *not_null;
+  bool has_instnum;
 
   if (select_node == NULL || select_node->node_type != PT_SELECT)
     {
       return;
     }
 
-  /* candidate shape: no grouping/ordering, no having/connect-by */
+  /* candidate shape: no grouping/ordering, no connect-by */
   if (select_node->info.query.q.select.group_by != NULL || select_node->info.query.order_by != NULL
-      || select_node->info.query.orderby_for != NULL || select_node->info.query.q.select.having != NULL
-      || select_node->info.query.q.select.connect_by != NULL)
-    {
-      return;
-    }
-
-  /* skip correlated subqueries: they are planned per outer row and the min/max-only
-   * scan gives no benefit there; keep their original plans (and plan dumps) intact */
-  if (select_node->info.query.correlation_level != 0)
+      || select_node->info.query.orderby_for != NULL || select_node->info.query.q.select.connect_by != NULL)
     {
       return;
     }
@@ -23640,18 +24551,42 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
       return;
     }
 
+  /* ROWNUM (inst_num ()) numbers the rows the WHERE keeps, in scan order: the filter would keep other
+   * rows under the same numbers (MIN (v) ... AND ROWNUM <= 3 over three leading NULL keys is NULL, not
+   * the MIN of the next rows), and the boundary scan reads in another order */
+  has_instnum = false;
+  (void) parser_walk_tree (parser, select_node->info.query.q.select.where, pt_check_instnum_pre, NULL,
+			   pt_check_instnum_post, &has_instnum);
+  if (has_instnum)
+    {
+      return;
+    }
+
   if (!pt_is_single_tuple (parser, select_node))
     {
       return;
     }
 
   info.column = NULL;
+  info.spec_id = from->info.spec.id;
   info.valid = true;
   (void) parser_walk_tree (parser, select_node->info.query.q.select.list, pt_check_min_max_column_walk, &info, NULL,
 			   NULL);
+  if (info.valid)
+    {
+      /* the aggregates of HAVING are computed from the same rows */
+      (void) parser_walk_tree (parser, select_node->info.query.q.select.having, pt_check_min_max_column_walk, &info,
+			       NULL, NULL);
+    }
 
   if (!info.valid || info.column == NULL)
     {
+      return;
+    }
+
+  if (info.column->info.name.spec_id != from->info.spec.id)
+    {
+      /* MIN/MAX of an outer column: no index of this table is read for it */
       return;
     }
 
@@ -23672,6 +24607,13 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
        * so a term added here would survive). No NULL row passes the scan predicates and the
        * min/max early-stop only inspects fully qualified rows, so just record the guarantee. */
       PT_SELECT_INFO_SET_FLAG (select_node, PT_SELECT_INFO_MINMAX_NULL_FILTERED);
+      return;
+    }
+
+  if (!pt_class_has_index_on_column (parser, from, info.column))
+    {
+      /* no index can give the boundary key, so the scan reads every row anyway: the term would only
+       * be one more predicate per row (the flag is not set either, nothing could use it) */
       return;
     }
 
@@ -23908,7 +24850,7 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	}
 
       if (select_node->info.query.order_by && xasl && xasl->spec_list && xasl->spec_list->indexptr
-	  && xasl->spec_list->indexptr->orderby_skip)
+	  && xasl->spec_list->indexptr->orderby_skip && plan && qo_plan_skip_orderby (plan))
 	{
 	  if (DETAILED_DUMP (level))
 	    {
@@ -23934,7 +24876,10 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	}
     }
 
-  if (xasl != NULL && plan != NULL)
+  /* the plan text goes to the XASL cache with the plan (prepare_query ()). CBRD-27976: a compilation outside the cache
+   * sends it nowhere, and do_statement () does not empty it, so a statement compiled at every execution made it longer
+   * at each one */
+  if (xasl != NULL && plan != NULL && !parser->flag.compile_uncached)
     {
       size_t plan_len, sizeloc;
       char *ptr;
@@ -23947,7 +24892,7 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	{
 	  qo_plan_lite_print (plan, fp, 0);
 	  if (select_node->info.query.order_by && xasl && xasl->spec_list && xasl->spec_list->indexptr
-	      && xasl->spec_list->indexptr->orderby_skip)
+	      && xasl->spec_list->indexptr->orderby_skip && qo_plan_skip_orderby (plan))
 	    {
 	      fprintf (fp, "\n skip ORDER BY\n");
 	    }
@@ -23978,19 +24923,27 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	{
 	  plan_len = strlen (sql_plan);
 
-	  if (contextp->sql_plan_alloc_size == 0)
+	  if (contextp->sql_plan_text == NULL)
 	    {
-	      int size = MAX (1024, (int) plan_len * 2);
-	      contextp->sql_plan_text = (char *) parser_alloc (parser, size);
-	      if (contextp->sql_plan_text == NULL)
+	      /* the first plan of this compilation: write it in the buffer an earlier compilation with this parser
+	       * left (see init_compile_context ()) when it is large enough */
+	      if (contextp->sql_plan_alloc_size <= (int) plan_len)
 		{
-		  goto exit;
+		  int size = MAX (1024, (int) plan_len * 2);
+		  char *buf = (char *) parser_alloc (parser, size);
+		  if (buf == NULL)
+		    {
+		      goto exit;
+		    }
+
+		  contextp->sql_plan_buf = buf;
+		  contextp->sql_plan_alloc_size = size;
 		}
 
-	      contextp->sql_plan_alloc_size = size;
+	      contextp->sql_plan_text = contextp->sql_plan_buf;
 	      contextp->sql_plan_text[0] = '\0';
 	    }
-	  else if (contextp->sql_plan_alloc_size - (int) strlen (contextp->sql_plan_text) < (long) plan_len)
+	  else if (contextp->sql_plan_alloc_size - (int) strlen (contextp->sql_plan_text) <= (long) plan_len)
 	    {
 	      char *ptr;
 	      int size = (contextp->sql_plan_alloc_size + (int) plan_len) * 2;
@@ -24005,6 +24958,7 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	      strcpy (ptr, contextp->sql_plan_text);
 
 	      contextp->sql_plan_text = ptr;
+	      contextp->sql_plan_buf = ptr;
 	      contextp->sql_plan_alloc_size = size;
 	    }
 
@@ -24328,10 +25282,11 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
  *   nump(out):
  *   sizep(out):
  *   includes_tde_class(out):
+ *   is_scanned(in): false for classes removed by the FK join elimination, which are not scanned
  */
 static int
 pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, OID ** oid_listp, int **lock_listp,
-				int **tcard_listp, int *nump, int *sizep, int *includes_tde_class)
+				int **tcard_listp, int *nump, int *sizep, int *includes_tde_class, bool is_scanned)
 {
   PT_NODE *flat = NULL;
   OID *oid = NULL, *v_oid = NULL, *o_list = NULL;
@@ -24422,7 +25377,7 @@ pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, O
 				{
 				  *includes_tde_class = 1;
 				}
-			      if (smclass->stats)
+			      if (smclass->stats && is_scanned)
 				{
 				  assert (smclass->stats->heap_num_pages >= 0);
 				  *(t_list + o_num - 1) = smclass->stats->heap_num_pages;
@@ -24447,6 +25402,20 @@ pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, O
 
 		  /* Merge existing lock with IS_LOCK/IX_LOCK. */
 		  lck_list[index] = lock_conv ((LOCK) lck_list[index], (LOCK) lock);
+
+		  /* a class first added as removed by the FK join elimination takes #pages from a spec that scans it */
+		  if (is_scanned && t_list[index] == XASL_CLASS_NO_TCARD)
+		    {
+		      if (au_fetch_class (flat->info.name.db_object, &smclass, AU_FETCH_READ, AU_SELECT) != NO_ERROR)
+			{
+			  goto error;
+			}
+		      if (smclass != NULL && smclass->stats != NULL)
+			{
+			  assert (smclass->stats->heap_num_pages >= 0);
+			  t_list[index] = smclass->stats->heap_num_pages;
+			}
+		    }
 		}
 
 	      if (o_num >= o_size)
@@ -24547,7 +25516,7 @@ pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE *
   spec.info.spec.flat_entity_list = classes;
 
   return pt_spec_to_xasl_class_oid_list (parser, &spec, &info->class_oid_list, &info->class_locks, &info->tcard_list,
-					 &info->n_oid_list, &info->oid_list_size, &info->includes_tde_class);
+					 &info->n_oid_list, &info->oid_list_size, &info->includes_tde_class, false);
 }
 
 
@@ -24823,7 +25792,7 @@ pt_make_aptr_parent_node (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE typ
 	}
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
   check_parallel_subquery_possible (xasl);
 
   if (pt_has_error (parser))
@@ -25021,6 +25990,8 @@ pt_to_xasl_for_dblink (PARSER_CONTEXT * parser, PT_NODE * spec)
     {
       return NULL;
     }
+  /* the statement runs on the remote; keep the local transaction's lock timeout */
+  xasl->proc.insert.wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
 
   PT_NODE *server_spec = spec->info.spec.remote_server_name;
   PT_DBLINK_INFO *pdblink = &(server_spec->info.dblink_table);
@@ -25055,43 +26026,76 @@ pt_to_xasl_for_dblink (PARSER_CONTEXT * parser, PT_NODE * spec)
 }
 
 /*
+ * pt_remote_dml_sink_has_conn () - Whether a remote DML sink target has its connection info.
+ *   return: false when url/user/pwd were not resolved. No error is set.
+ *           Each builder reports it in its own words.
+ *   spec(in): the remote target spec
+ */
+static bool
+pt_remote_dml_sink_has_conn (PT_NODE * spec)
+{
+  PT_NODE *server_node = spec->info.spec.remote_server_name;
+  PT_DBLINK_INFO *pdblink;
+
+  assert (server_node != NULL && server_node->node_type == PT_DBLINK_TABLE_DML);
+  assert (server_node->info.dblink_table.is_name);
+
+  pdblink = &server_node->info.dblink_table;
+
+  return pdblink->url != NULL && pdblink->user != NULL && pdblink->pwd != NULL;
+}
+
+/*
  * pt_fill_remote_dml_sink () - Fill the common DBLink remote push-sink fields (connection info +
- *   qualified remote table name), shared by the INSERT SELECT, DELETE and UPDATE local-subquery XASL
- *   builders.
+ *   qualified remote table name), shared by the INSERT SELECT, DELETE and UPDATE local-subquery
+ *   XASL builders.
  *   parser(in)      : parser context
- *   entity_name(in) : remote target's entity_name PT_NODE (PT_NAME with optional owner resolved)
- *   pdblink(in)     : remote connection info; url/user/pwd already validated non-NULL by the caller
+ *   spec(in)        : the remote target spec. Its url/user/pwd are already validated non-NULL by
+ *                     the caller (pt_remote_dml_sink_has_conn).
  *   using_index(in) : the statement's USING INDEX clause, NULL for INSERT SELECT and when absent
  *   sink(out)       : is_remote/url/user/pwd/table_name filled in
  *
  * Note: table_name is left NULL on allocation failure -- the caller detects this the same way it
  *   already checks pt_has_error(parser), by testing sink->table_name == NULL.
  *
- * TODO: remote table/column names are emitted unquoted. Quoting is per-DB and cannot be decided here: the
- *   remote DBMS type is unknown at XASL generation (these sinks also target Oracle/MySQL via the gateway),
- *   unquoted names normalize differently (Oracle uppercases, CUBRID lowercases), the quote character differs
- *   ("id" vs MySQL `id`), and info.name.original has already dropped the user's quoting. Deferred, same as
- *   the correlated push-down path (CBRD-26601, mq_dblink_append_corr_pred_sql) -- fix both together.
+ * TODO: remote table/column names are emitted unquoted. Quoting is per-DB and cannot be decided
+ *   here: the remote DBMS type is unknown at XASL generation (these sinks also target Oracle/MySQL
+ *   via the gateway), unquoted names normalize differently (Oracle uppercases, CUBRID lowercases),
+ *   the quote character differs ("id" vs MySQL `id`), and info.name.original has already dropped
+ *   the user's quoting. Deferred, same as the correlated push-down path (CBRD-26601,
+ *   mq_dblink_append_corr_pred_sql) -- fix both together.
  *   Consequence: reserved / mixed-case / special-char identifiers are not supported.
  */
 static void
-pt_fill_remote_dml_sink (PARSER_CONTEXT * parser, PT_NODE * entity_name, PT_DBLINK_INFO * pdblink,
-			 PT_NODE * using_index, REMOTE_DML_SINK * sink)
+pt_fill_remote_dml_sink (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * using_index, REMOTE_DML_SINK * sink)
 {
+  PT_DBLINK_INFO *pdblink = &spec->info.spec.remote_server_name->info.dblink_table;
+  PT_NODE *entity_name = spec->info.spec.entity_name;
   PARSER_VARCHAR *hint;
+
+  assert (pt_remote_dml_sink_has_conn (spec));
 
   sink->is_remote = true;
   sink->url = (char *) pdblink->url->info.value.data_value.str->bytes;
   sink->user = (char *) pdblink->user->info.value.data_value.str->bytes;
   sink->pwd = (char *) pdblink->pwd->info.value.data_value.str->bytes;
 
-  sink->table_name = NULL;
-  if (entity_name->info.name.resolved)
+  if (entity_name == NULL && PT_SPEC_IS_DERIVED (spec) && spec->info.spec.derived_table->node_type == PT_DBLINK_TABLE)
     {
-      sink->table_name = pt_append_string (parser, sink->table_name, entity_name->info.name.resolved);
-      sink->table_name = pt_append_string (parser, sink->table_name, ".");
+      /* A target resolved with its columns keeps its name in the derived dblink table.
+       * That name is already qualified. */
+      sink->table_name = spec->info.spec.derived_table->info.dblink_table.remote_table_name;
     }
-  sink->table_name = pt_append_string (parser, sink->table_name, entity_name->info.name.original);
+  else
+    {
+      sink->table_name = NULL;
+      if (entity_name->info.name.resolved)
+	{
+	  sink->table_name = pt_append_string (parser, sink->table_name, entity_name->info.name.resolved);
+	  sink->table_name = pt_append_string (parser, sink->table_name, ".");
+	}
+      sink->table_name = pt_append_string (parser, sink->table_name, entity_name->info.name.original);
+    }
 
   /* The hint names an index on the remote target -- the statement's target is remote, and this side has no
    * schema to resolve it against -- so it is sent as written rather than translated. A vendor that does not
@@ -25100,7 +26104,20 @@ pt_fill_remote_dml_sink (PARSER_CONTEXT * parser, PT_NODE * entity_name, PT_DBLI
   sink->remote_using_index = (hint != NULL ? (char *) pt_get_varchar_bytes (hint) : NULL);
 
   /* remote_key_col / remote_op stay as the freshly allocated node left them, NULL: a statement that sends
-   * no WHERE keeps them so, and the DELETE and UPDATE builders set them when theirs does. */
+   * no WHERE keeps them so, and the DELETE and UPDATE builders set them when theirs does.
+   * remote_key_cast_type stays NULL the same way. */
+}
+
+/*
+ * pt_remote_dml_set_cached_subq () - Hand a sink aptr the cached XASL id of its subquery, if any.
+ *   return: false on allocation failure, with the error set by pt_set_sub_xasl_id ()
+ *   aptr(in/out): the XASL generated for the subquery
+ *   subq(in)    : the local subquery
+ */
+static bool
+pt_remote_dml_set_cached_subq (XASL_NODE * aptr, PT_NODE * subq)
+{
+  return !subq->info.query.flag.subquery_cached || pt_set_sub_xasl_id (aptr, subq) == NO_ERROR;
 }
 
 /*
@@ -25160,7 +26177,8 @@ pt_finish_remote_dml_xasl (XASL_NODE * xasl)
 
       /* union, not concatenation: two subqueries reading the same local table would otherwise register it
        * twice. A repeated class merges its lock the way pt_spec_to_xasl_class_oid_list does when two
-       * specs reach the same class; tcard is a property of the class, so the first entry stands. */
+       * specs reach the same class; the first tcard stands unless it is XASL_CLASS_NO_TCARD (e.g. one subquery
+       * removed the class by the FK join elimination) and another subquery scanned the class. */
       for (aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
 	{
 	  for (i = 0; i < aptr->n_oid_list; i++)
@@ -25175,6 +26193,10 @@ pt_finish_remote_dml_xasl (XASL_NODE * xasl)
 	      if (j < xasl->n_oid_list)
 		{
 		  xasl->class_locks[j] = (int) lock_conv ((LOCK) xasl->class_locks[j], (LOCK) aptr->class_locks[i]);
+		  if (xasl->tcard_list[j] == XASL_CLASS_NO_TCARD && aptr->tcard_list[i] >= 0)
+		    {
+		      xasl->tcard_list[j] = aptr->tcard_list[i];
+		    }
 		  continue;
 		}
 
@@ -25191,14 +26213,17 @@ pt_finish_remote_dml_xasl (XASL_NODE * xasl)
 
 /*
  * pt_fill_remote_odku_assigns () - Fill the ON DUPLICATE KEY UPDATE text the remote INSERT carries.
- *   The left-hand side is the remote column name, as the user wrote it. A constant on the right-hand side is
- *   printed with the flags the other text push paths use, so the same value cannot come out two ways. A value
- *   bound from the source row (is_dblink_odku_value) is not printed: its text is left NULL, which the sink
- *   sends as "?". Which right-hand sides may arrive is the gate's decision, not this loop's.
+ *   The left-hand side is the remote column name, as the user wrote it. A constant, a target column
+ *   or an expression over those on the right-hand side is printed with the flags the other text
+ *   push paths use, so the same value cannot come out two ways. A value bound from the source row
+ *   (is_dblink_odku_value) is not printed: its text is left NULL, which the sink sends as "?".
+ *   Which right-hand sides may arrive is decided by pt_dblink_dml_check_odku (), not this loop.
  *   return: true on success. false after PT_ERROR; the caller returns NULL.
- *   parser(in): parser context. custom_print is saved across the printing and restored on every return.
+ *   parser(in): parser context. custom_print is saved across the printing and restored on every
+ *     return.
  *   statement(in): PT_INSERT node
- *   insert(out): remote_odku_cols, remote_odku_exprs, remote_num_odku. NULL and 0 when there is no clause.
+ *   insert(out): remote_odku_cols, remote_odku_exprs, remote_num_odku. NULL and 0 when there is no
+ *     clause.
  *   num_bound(out): the number of values left NULL
  */
 static bool
@@ -25231,7 +26256,7 @@ pt_fill_remote_odku_assigns (PARSER_CONTEXT * parser, PT_NODE * statement, INSER
   save_custom_print = parser->custom_print;
   parser->custom_print |=
     PT_PRINT_SUPPRESS_SERVER_NAME | PT_PRINT_SUPPRESS_SERIAL_CONV | PT_PRINT_NO_HOST_VAR_INDEX |
-    PT_PRINT_SUPPRESS_FOR_DBLINK;
+    PT_PRINT_SUPPRESS_FOR_DBLINK | PT_SUPPRESS_RESOLVED;
   ok = true;
 
   for (assign = statement->info.insert.odku_assignments, i = 0; assign != NULL && i < n; assign = assign->next, i++)
@@ -25265,8 +26290,11 @@ pt_fill_remote_odku_assigns (PARSER_CONTEXT * parser, PT_NODE * statement, INSER
 	  continue;
 	}
 
-      /* A column not marked would be printed as the user wrote it and read by the remote as its own column. */
-      if (assign->info.expr.arg2->node_type == PT_NAME)
+      /* A column not marked would be printed as the user wrote it and read by the remote as its own
+       * column. A target column is the remote's own and is printed. */
+      if (assign->info.expr.arg2->node_type == PT_NAME
+	  && pt_dblink_dml_classify_value (assign->info.expr.arg2, statement->info.insert.spec,
+					   NULL) != PT_DBLINK_VALUE_REMOTE_TEXT)
 	{
 	  PT_ERROR (parser, assign, "dblink: remote ON DUPLICATE KEY UPDATE value is a column the plan does not bind");
 	  ok = false;
@@ -25318,72 +26346,6 @@ pt_assigned_attribute_domain (DB_OBJECT * class_obj, const char *name)
 }
 
 /*
- * pt_default_value_type () - CBRD-27583: the type an omitted attribute's default is made in before the INSERT
- *   casts it into the attribute's domain (qexec_execute_insert, qexec_generate_row_default_expr): a date or time
- *   function's, UNIX_TIMESTAMP's INTEGER, USER's and SYS_GUID's VARCHAR, UUID's BIT; under TO_CHAR a VARCHAR, or a
- *   string attribute's type for the string it coerces; a default value's, the attribute's
- *   return: the type, DB_TYPE_NULL with the error set
- */
-static DB_TYPE
-pt_default_value_type (DB_OBJECT * class_obj, const char *name, const TP_DOMAIN * domain)
-{
-  SM_CLASS *cls;
-  if (au_fetch_class_force (class_obj, &cls, AU_FETCH_READ) != NO_ERROR)
-    {
-      return DB_TYPE_NULL;
-    }
-  const SM_ATTRIBUTE *att = classobj_find_attribute (cls, name, 0);
-  if (att == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_ATTRIBUTE_NOT_FOUND, 1, name);
-      return DB_TYPE_NULL;
-    }
-  const DB_DEFAULT_EXPR *expr = &att->default_value.default_expr;
-  const DB_TYPE attr_type = TP_DOMAIN_TYPE (domain);
-  DB_TYPE type;
-  switch (expr->default_expr_type)
-    {
-    case DB_DEFAULT_SYSTIME:
-    case DB_DEFAULT_CURRENTTIME:
-      type = DB_TYPE_TIME;
-      break;
-    case DB_DEFAULT_SYSDATE:
-    case DB_DEFAULT_CURRENTDATE:
-      type = DB_TYPE_DATE;
-      break;
-    case DB_DEFAULT_SYSDATETIME:
-    case DB_DEFAULT_CURRENTDATETIME:
-      type = DB_TYPE_DATETIME;
-      break;
-    case DB_DEFAULT_SYSTIMESTAMP:
-    case DB_DEFAULT_CURRENTTIMESTAMP:
-      type = DB_TYPE_TIMESTAMP;
-      break;
-    case DB_DEFAULT_UNIX_TIMESTAMP:
-      type = DB_TYPE_INTEGER;
-      break;
-    case DB_DEFAULT_USER:
-    case DB_DEFAULT_CURR_USER:
-    case DB_DEFAULT_SYSGUID:
-      type = DB_TYPE_VARCHAR;
-      break;
-    case DB_DEFAULT_UUIDV4:
-    case DB_DEFAULT_UUIDV7:
-      type = DB_TYPE_BIT;
-      break;
-    default:
-      /* a default value is kept in the attribute's domain */
-      return attr_type;
-    }
-  if (expr->default_expr_op == T_TO_CHAR)
-    {
-      /* db_to_char writes a date or a number as a VARCHAR and coerces a string into a string attribute's domain */
-      return TP_IS_CHAR_TYPE (type) && TP_IS_CHAR_TYPE (attr_type) ? attr_type : DB_TYPE_VARCHAR;
-    }
-  return type;
-}
-
-/*
  * pt_to_insert_xasl_remote_select () - Builds INSERT_PROC XASL for remote INSERT SELECT.
  *   Wires a local SELECT aptr and fills INSERT_PROC_NODE remote sink fields so
  *   the executor can stream rows via CCI into the remote table.
@@ -25399,9 +26361,6 @@ pt_to_insert_xasl_remote_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   INSERT_PROC_NODE *insert = NULL;
   PT_NODE *aptr_statement = NULL;
   PT_NODE *into_spec = NULL;
-  PT_NODE *server_node = NULL;
-  PT_DBLINK_INFO *pdblink = NULL;
-  PT_NODE *entity_name = NULL;
   int num_odku_bound = 0;
 
   assert (parser != NULL && statement != NULL);
@@ -25416,48 +26375,27 @@ pt_to_insert_xasl_remote_select (PARSER_CONTEXT * parser, PT_NODE * statement)
       return NULL;
     }
 
-  if (aptr_statement->info.query.flag.subquery_cached)
+  if (!pt_remote_dml_set_cached_subq (xasl->aptr_list, aptr_statement))
     {
-      if (pt_set_sub_xasl_id (xasl->aptr_list, aptr_statement) != NO_ERROR)
-	{
-	  PT_ERRORmf (parser, aptr_statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_OUT_OF_MEMORY,
-		      sizeof (XASL_ID));
-	  return NULL;
-	}
+      PT_ERRORmf (parser, aptr_statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_OUT_OF_MEMORY, sizeof (XASL_ID));
+      return NULL;
     }
 
   into_spec = statement->info.insert.spec;
-  server_node = into_spec->info.spec.remote_server_name;
 
-  assert (server_node != NULL && server_node->node_type == PT_DBLINK_TABLE_DML);
-  assert (server_node->info.dblink_table.is_name);
-
-  pdblink = &server_node->info.dblink_table;
-
-  if (pdblink->url == NULL || pdblink->user == NULL || pdblink->pwd == NULL)
+  if (!pt_remote_dml_sink_has_conn (into_spec))
     {
-      PT_ERRORm (parser, server_node, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+      PT_ERRORm (parser, into_spec->info.spec.remote_server_name, MSGCAT_SET_PARSER_RUNTIME,
+		 MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
       return NULL;
     }
 
   insert = &xasl->proc.insert;
+  /* the local SELECT runs under the transaction's lock timeout, as in a local INSERT ... SELECT */
+  insert->wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
 
   /* remote sink: connection info resolved by pt_resolve_server_names */
-  entity_name = into_spec->info.spec.entity_name;
-  if (entity_name == NULL && PT_SPEC_IS_DERIVED (into_spec)
-      && into_spec->info.spec.derived_table->node_type == PT_DBLINK_TABLE)
-    {
-      /* a target resolved with its columns keeps its name in the derived dblink table, already qualified */
-      insert->sink.is_remote = true;
-      insert->sink.url = (char *) pdblink->url->info.value.data_value.str->bytes;
-      insert->sink.user = (char *) pdblink->user->info.value.data_value.str->bytes;
-      insert->sink.pwd = (char *) pdblink->pwd->info.value.data_value.str->bytes;
-      insert->sink.table_name = into_spec->info.spec.derived_table->info.dblink_table.remote_table_name;
-    }
-  else
-    {
-      pt_fill_remote_dml_sink (parser, entity_name, pdblink, NULL, &insert->sink);
-    }
+  pt_fill_remote_dml_sink (parser, into_spec, NULL, &insert->sink);
   if (insert->sink.table_name == NULL || pt_has_error (parser))
     {
       return NULL;
@@ -25472,13 +26410,15 @@ pt_to_insert_xasl_remote_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   insert->num_default_expr = 0;
   insert->att_id = NULL;
 
-  /* remote column names:
-   *   attr_list present  → explicit columns (INSERT INTO remote (c1,c2) SELECT ...)
-   *                         → remote_attr_names[i] = attr_list column names
-   *   attr_list absent   → positional mapping (INSERT INTO remote SELECT ...)
-   *                         → remote_attr_names = NULL; dblink_dml_open uses INSERT INTO t VALUES (?,?)
+  /* remote column names, by whether the statement wrote a column list:
+   *   written     → remote_attr_names[i] = its names (INSERT INTO remote (c1,c2) SELECT ...)
+   *   not written → remote_attr_names = NULL. dblink_dml_open uses INSERT INTO t VALUES (?,?)
+   * Name resolution fills an absent list with the target's columns, so dml_no_col_list tells which.
+   * The names go out unquoted. A list the statement did not write would fail a target whose
+   * column name is a reserved word.
    */
-  if (statement->info.insert.attr_list != NULL)
+  if (statement->info.insert.attr_list != NULL
+      && !statement->info.insert.spec->info.spec.remote_server_name->info.dblink_table.dml_no_col_list)
     {
       PT_NODE *col;
       int n, i;
@@ -25586,28 +26526,130 @@ pt_to_insert_xasl_remote_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * pt_dblink_dml_key_cast_type () - Tell what type the WHERE key value of a remote DELETE or UPDATE
+ *   sink is cast to on the remote.
+ *   return: the type name, or NULL to send the value bare
+ *   parser(in): parser context
+ *   key(in): the target column the value is compared with
+ *   value(in): the select list item of the local subquery
+ *
+ * Note: The sink sends each local value as the "?" of "<key> <op> ?". The remote types a bare "?"
+ *   from the target column, so the comparison stops matching the all-local form. A CHAR target pads
+ *   a VARCHAR value, and a numeric target takes a date the all-local form refuses.
+ *   CAST(? AS <source type>) puts the declared type back.
+ *   The value is cast when the two types differ. A numeric target is the exception. There only a
+ *   date/time or a JSON value is cast. With any other value the result does not change, and a cast
+ *   would rewrite every statement keyed on a numeric column.
+ *   The name is pr_type_name (), the text db_get_type_name () publishes. CHAR and BIT need their
+ *   precision. CAST(? AS character) is "Cannot coerce host var to type char". A fixed NUMERIC
+ *   takes its precision and scale. A type whose name is not CAST syntax is sent bare, and the sink
+ *   refuses its value by name at the bind.
+ */
+static const char *
+pt_dblink_dml_key_cast_type (PARSER_CONTEXT * parser, PT_NODE * key, PT_NODE * value)
+{
+  DB_TYPE src_type;
+  int prec;
+  const char *name;
+  char buf[64];
+  int ret;
+
+  if (value == NULL)
+    {
+      return NULL;
+    }
+
+  src_type = pt_type_enum_to_db (value->type_enum);
+  prec = (value->data_type != NULL) ? value->data_type->info.data_type.precision : 0;
+  name = pr_type_name (src_type);
+
+  if (PT_IS_NUMERIC_TYPE (key->type_enum))
+    {
+      switch (src_type)
+	{
+	case DB_TYPE_DATE:
+	case DB_TYPE_TIME:
+	case DB_TYPE_DATETIME:
+	case DB_TYPE_TIMESTAMP:
+	case DB_TYPE_DATETIMETZ:
+	case DB_TYPE_DATETIMELTZ:
+	case DB_TYPE_TIMESTAMPTZ:
+	case DB_TYPE_TIMESTAMPLTZ:
+	case DB_TYPE_JSON:
+	  break;
+	default:
+	  return NULL;
+	}
+    }
+  else if (pt_type_enum_to_db (key->type_enum) == src_type)
+    {
+      return NULL;
+    }
+
+  /* pr_type_name () brackets the ids that are not SQL types, "*NULL*" for one. The three named
+   * here read as plain words that CAST still does not take. */
+  if (name == NULL || name[0] == '*' || src_type == DB_TYPE_ENUMERATION || src_type == DB_TYPE_RESULTSET
+      || src_type == DB_TYPE_MIDXKEY)
+    {
+      return NULL;
+    }
+
+  if (src_type == DB_TYPE_CHAR || src_type == DB_TYPE_BIT)
+    {
+      if (prec <= 0)
+	{
+	  return NULL;
+	}
+      ret = snprintf (buf, sizeof (buf), "%s(%d)", name, prec);
+    }
+  else if (src_type == DB_TYPE_NUMERIC && prec > 0 && prec != DB_DEFAULT_NUMERIC_PRECISION)
+    {
+      /* A remote may round the value to the scale of a bare numeric. A floating NUMERIC (an
+       * expression's) keeps the bare name, as CAST does not take its precision. */
+      ret = snprintf (buf, sizeof (buf), "%s(%d,%d)", name, prec, value->data_type->info.data_type.dec_precision);
+    }
+  else
+    {
+      ret = snprintf (buf, sizeof (buf), "%s", name);
+    }
+
+  /* a truncated type name would prepare as something else on the remote */
+  if (ret < 0 || (size_t) ret >= sizeof (buf))
+    {
+      return NULL;
+    }
+
+  return pt_append_string (parser, NULL, buf);
+}
+
+/*
  * pt_dblink_dml_xasl_where () - Translate a sink's WHERE predicate into the three pieces the remote
  *   statement needs: the key column, the comparison operator as SQL text, and the local subquery whose
- *   values the sink binds one at a time. The DELETE and UPDATE sink builders ask this of the same shape,
- *   so they ask it here; stmt is the statement word the messages carry.
+ *   values the sink binds one at a time. It also tells whether the operator limits that subquery to one row.
+ *   The DELETE and UPDATE sink builders ask this of the same shape, so they ask it here; stmt is the
+ *   statement word the messages carry.
  *   return: true on success, false with the error set
  *   cond(in)     : the WHERE predicate the parser gate admitted
  *   key_col(out) : remote target column on the left-hand side
  *   op_sql(out)  : the operator the remote statement gets
+ *   key_cast(out): the type the value is cast to on the remote, NULL to send it bare
  *   subq(out)    : the local subquery feeding the values
+ *   single_row(out): true when the operator is a scalar comparison, so the subquery may return one row at most
  */
 static bool
 pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *stmt, const char **key_col,
-			  const char **op_sql, PT_NODE ** subq)
+			  const char **op_sql, const char **key_cast, PT_NODE ** subq, bool * single_row)
 {
-  PT_NODE *arg1, *arg2;
+  PT_NODE *arg1, *arg2, *key = NULL;
   char errmsg[256];
 
   assert (cond != NULL && cond->node_type == PT_EXPR);
 
   *key_col = NULL;
   *op_sql = NULL;
+  *key_cast = NULL;
   *subq = NULL;
+  *single_row = false;
 
   /* Only the first predicate is translated below, so a second would be dropped without a diagnostic. The
    * gate admits one, but rewrites between there and here can append (LIMIT becomes inst_num() <= n). Reject
@@ -25653,18 +26695,40 @@ pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *s
       return false;
     }
 
-  /* single-column WHERE left-hand side. The parser gate (pt_dblink_dml_pred_lhs_is_column) refuses row values
-   * and expressions first; this stays as a backstop for a rewrite between there and here. */
+  /* IN and the ANY forms take many values. Every other operator is a scalar comparison and takes one.
+   * An operator added to the switch above gets the single-row check unless it is listed here. */
+  switch (cond->info.expr.op)
+    {
+    case PT_IS_IN:
+    case PT_EQ_SOME:
+    case PT_NE_SOME:
+    case PT_LT_SOME:
+    case PT_GT_SOME:
+    case PT_LE_SOME:
+    case PT_GE_SOME:
+      *single_row = false;
+      break;
+    default:
+      *single_row = true;
+      break;
+    }
+
+  /* single-column WHERE left-hand side. The semantic check (pt_dblink_dml_check_sink) refuses row
+   * values and expressions first; this stays as a backstop for a rewrite between there and here. */
   arg1 = cond->info.expr.arg1;
   if (arg1 != NULL && arg1->node_type == PT_NAME)
     {
-      *key_col = arg1->info.name.original;
+      key = arg1;
     }
   else if (arg1 != NULL && arg1->node_type == PT_DOT_ && arg1->info.dot.arg2 != NULL
 	   && arg1->info.dot.arg2->node_type == PT_NAME)
     {
       /* Trailing attr only; qualifier already checked at the parser gate (not re-checkable after name rewrite). */
-      *key_col = arg1->info.dot.arg2->info.name.original;
+      key = arg1->info.dot.arg2;
+    }
+  if (key != NULL)
+    {
+      *key_col = key->info.name.original;
     }
   if (*key_col == NULL)
     {
@@ -25692,6 +26756,7 @@ pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *s
       return false;
     }
 
+  *key_cast = pt_dblink_dml_key_cast_type (parser, key, pt_get_select_list (parser, arg2));
   *subq = arg2;
   return true;
 }
@@ -25710,24 +26775,24 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   XASL_NODE *xasl = NULL;
   DELETE_PROC_NODE *del = NULL;
   PT_NODE *aptr_statement = NULL;
-  PT_NODE *from = NULL, *server_node = NULL, *entity_name = NULL;
-  PT_DBLINK_INFO *pdblink = NULL;
+  PT_NODE *from = NULL;
   PT_NODE *cond;
   const char *op_sql = NULL;
-  const char *key_col = NULL;
+  const char *key_col = NULL, *key_cast = NULL;
+  bool single_row = false;
 
   assert (parser != NULL && statement != NULL);
 
   from = statement->info.delete_.spec;
   cond = statement->info.delete_.search_cond;
 
-  if (!pt_dblink_dml_xasl_where (parser, cond, "DELETE", &key_col, &op_sql, &aptr_statement))
+  if (!pt_dblink_dml_xasl_where (parser, cond, "DELETE", &key_col, &op_sql, &key_cast, &aptr_statement, &single_row))
     {
       return NULL;
     }
 
-  /* note: a correlated subquery is rejected earlier, in pt_check_with_info's DELETE branch
-   * (pt_dblink_dml_corr_ref), before the stand-alone bind -- so it never reaches this XASL builder. */
+  /* A correlated subquery never reaches this builder. The semantic check refused it
+   * (pt_dblink_dml_sink_subq). */
 
   /* build XASL skeleton: aptr (local subquery) + val_list + list scan spec */
   xasl = pt_make_aptr_parent_node (parser, aptr_statement, DELETE_PROC);
@@ -25736,20 +26801,20 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
       return NULL;
     }
 
-  if (aptr_statement->info.query.flag.subquery_cached)
+  /* The parser marks the subquery of a scalar comparison single-tuple, but folding a UNION drops the mark
+   * (pt_fold_union). Set the flag on the plan again. An unfolded subquery gets the flag only, without a
+   * single_tuple list, and so does this one. */
+  if (single_row && xasl->aptr_list != NULL)
     {
-      if (pt_set_sub_xasl_id (xasl->aptr_list, aptr_statement) != NO_ERROR)
-	{
-	  return NULL;
-	}
+      xasl->aptr_list->is_single_tuple = true;
     }
 
-  server_node = from->info.spec.remote_server_name;
-  assert (server_node != NULL && server_node->node_type == PT_DBLINK_TABLE_DML);
-  assert (server_node->info.dblink_table.is_name);
+  if (!pt_remote_dml_set_cached_subq (xasl->aptr_list, aptr_statement))
+    {
+      return NULL;
+    }
 
-  pdblink = &server_node->info.dblink_table;
-  if (pdblink->url == NULL || pdblink->user == NULL || pdblink->pwd == NULL)
+  if (!pt_remote_dml_sink_has_conn (from))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1,
 	      "remote DELETE: connection info (url/user/pwd) not resolved");
@@ -25757,15 +26822,16 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   del = &xasl->proc.delete_;
+  del->wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
   del->classes = NULL;
   del->num_classes = 0;
 
   /* remote sink: connection info resolved by pt_resolve_server_names */
-  entity_name = from->info.spec.entity_name;
-  pt_fill_remote_dml_sink (parser, entity_name, pdblink, statement->info.delete_.using_index, &del->sink);
+  pt_fill_remote_dml_sink (parser, from, statement->info.delete_.using_index, &del->sink);
 
   del->sink.remote_key_col = pt_append_string (parser, NULL, key_col);
   del->sink.remote_op = pt_append_string (parser, NULL, op_sql);
+  del->sink.remote_key_cast_type = (char *) key_cast;
   if (del->sink.table_name == NULL || del->sink.remote_key_col == NULL || del->sink.remote_op == NULL
       || pt_has_error (parser))
     {
@@ -25801,14 +26867,14 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   XASL_NODE *xasl = NULL, *set_aptr = NULL, *chain_tail = NULL;
   UPDATE_PROC_NODE *upd = NULL;
-  PT_NODE *from = NULL, *server_node = NULL, *entity_name = NULL;
+  PT_NODE *from = NULL;
   PT_NODE *cond, *driving_subq = NULL;
-  PT_DBLINK_INFO *pdblink = NULL;
   PT_ASSIGNMENTS_HELPER ea;
-  const char *op_sql = NULL, *key_col = NULL;
+  const char *op_sql = NULL, *key_col = NULL, *key_cast = NULL;
   char *set_text = NULL, *piece = NULL;
   unsigned int save_custom_print;
   int num_set_binds = 0;
+  bool single_row = false;
 
   assert (parser != NULL && statement != NULL);
 
@@ -25816,16 +26882,13 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   cond = statement->info.update.search_cond;
 
   /* the WHERE, when the statement has one: its key column, operator and driving subquery */
-  if (cond != NULL && !pt_dblink_dml_xasl_where (parser, cond, "UPDATE", &key_col, &op_sql, &driving_subq))
+  if (cond != NULL
+      && !pt_dblink_dml_xasl_where (parser, cond, "UPDATE", &key_col, &op_sql, &key_cast, &driving_subq, &single_row))
     {
       return NULL;
     }
 
-  server_node = from->info.spec.remote_server_name;
-  assert (server_node != NULL && server_node->node_type == PT_DBLINK_TABLE_DML);
-
-  pdblink = &server_node->info.dblink_table;
-  if (pdblink->url == NULL || pdblink->user == NULL || pdblink->pwd == NULL)
+  if (!pt_remote_dml_sink_has_conn (from))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1,
 	      "remote UPDATE: connection info (url/user/pwd) not resolved");
@@ -25846,12 +26909,15 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
       return NULL;
     }
 
-  if (driving_subq != NULL && driving_subq->info.query.flag.subquery_cached)
+  /* Folding a UNION drops the parser's single-tuple mark. Set the flag again, as the remote DELETE builder does. */
+  if (single_row && xasl->aptr_list != NULL)
     {
-      if (pt_set_sub_xasl_id (xasl->aptr_list, driving_subq) != NO_ERROR)
-	{
-	  return NULL;
-	}
+      xasl->aptr_list->is_single_tuple = true;
+    }
+
+  if (driving_subq != NULL && !pt_remote_dml_set_cached_subq (xasl->aptr_list, driving_subq))
+    {
+      return NULL;
     }
 
   chain_tail = xasl->aptr_list;
@@ -25912,12 +26978,9 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 		}
 	    }
 
-	  if (ea.rhs->info.query.flag.subquery_cached)
+	  if (!pt_remote_dml_set_cached_subq (set_aptr, ea.rhs))
 	    {
-	      if (pt_set_sub_xasl_id (set_aptr, ea.rhs) != NO_ERROR)
-		{
-		  return NULL;
-		}
+	      return NULL;
 	    }
 
 	  set_aptr->next = NULL;
@@ -25934,10 +26997,10 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
       else
 	{
-	  /* Re-check the shape rather than trusting the gate blindly: if pt_dblink_update_set_is_inscope and
-	   * this walk ever drift apart, an expression the gate would not have accepted must not be printed
-	   * into the remote statement. */
-	  if (!pt_dblink_dml_is_remote_only_expr (ea.rhs))
+	  /* Re-check the value rather than trusting the semantic check blindly. If
+	   * pt_dblink_dml_check_sink () and this walk ever drift apart, an expression it would not
+	   * have accepted must not be printed into the remote statement. */
+	  if (pt_dblink_dml_classify_value (ea.rhs, statement->info.update.spec, NULL) != PT_DBLINK_VALUE_REMOTE_TEXT)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1,
 		      "remote UPDATE sink: SET value cannot be sent to the remote server as written");
@@ -25970,15 +27033,16 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   upd = &xasl->proc.update;
+  upd->wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
   upd->classes = NULL;
   upd->num_classes = 0;
 
-  entity_name = from->info.spec.entity_name;
-  pt_fill_remote_dml_sink (parser, entity_name, pdblink, statement->info.update.using_index, &upd->sink);
+  pt_fill_remote_dml_sink (parser, from, statement->info.update.using_index, &upd->sink);
   if (key_col != NULL)
     {
       upd->sink.remote_key_col = pt_append_string (parser, NULL, key_col);
       upd->sink.remote_op = pt_append_string (parser, NULL, op_sql);
+      upd->sink.remote_key_cast_type = (char *) key_cast;
     }
   upd->remote_set_text = set_text;
   upd->remote_num_set_binds = num_set_binds;
@@ -25994,6 +27058,184 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   return xasl;
+}
+
+/*
+ * pt_check_dblink_dml_sink_in_trigger () - Check a statement that the gate just judged a remote DML
+ *   sink.
+ *   return: none. On failure the parser error is set.
+ *   parser(in): parser context
+ *   statement(in/out): the INSERT, the DELETE or the UPDATE
+ *   target(in): its target spec
+ *
+ * Note: Only a trigger action comes here. db_vdb.c rewrites a statement executed directly before
+ *   XASL generation, so its remote_server_name is no longer a PT_NAME at the callers. A trigger
+ *   compile checks the action ahead of the gate. Its target has no columns then, so every name
+ *   passes as a column of it. A sink is checked here after the gate, as a statement of its own is.
+ *   The target takes its columns, the names are resolved to them and the local subqueries are
+ *   translated. XASL generation comes here when the action runs. CREATE TRIGGER comes here with
+ *   a copy of the action (pt_check_dblink_dml_sink_of_trigger_action ()).
+ */
+static void
+pt_check_dblink_dml_sink_in_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * target)
+{
+  if (pt_has_error (parser) || !PT_DBLINK_DML_IS_SINK (target->info.spec.remote_server_name))
+    {
+      return;
+    }
+
+  if (pt_semantic_check (parser, statement) != statement && !pt_has_error (parser))
+    {
+      PT_INTERNAL_ERROR (parser, "remote DML sink: the check replaced the statement");
+    }
+}
+
+/*
+ * pt_trigger_oid_to_typed_null () - Put a NULL of its type in place of a trigger correlation value
+ *   (obj.c) of a copied action.
+ *   return: the node, or the NULL that takes its place
+ *   parser(in): parser context
+ *   node(in): a node of the copy
+ *   arg(in): the FROM list of the SCOPE, its correlation specs
+ *   continue_walk(in/out): walk flag
+ *
+ * Note: CREATE TRIGGER has no row yet. At execution pt_check_dblink_trigger () puts the row's
+ *   value, a literal, in place of the name. A NULL of the name's type gives the check the same
+ *   shape. A compiled action still names the correlation spec of the SCOPE, so the name is found
+ *   by its spec id.
+ */
+static PT_NODE *
+pt_trigger_oid_to_typed_null (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE *corr = (PT_NODE *) arg;
+  PT_NODE *val;
+  bool is_corr = false;
+
+  if (node == NULL || node->node_type != PT_NAME)
+    {
+      return node;
+    }
+
+  is_corr = (node->info.name.meta_class == PT_TRIGGER_OID);
+  for (; corr != NULL && !is_corr && node->info.name.spec_id != 0; corr = corr->next)
+    {
+      if (corr->info.spec.entity_name != NULL
+	  && corr->info.spec.entity_name->info.name.spec_id == node->info.name.spec_id)
+	{
+	  is_corr = true;
+	}
+    }
+  if (!is_corr)
+    {
+      return node;
+    }
+
+  val = parser_new_node (parser, PT_VALUE);
+  if (val == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "parser_new_node");
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+  val->type_enum = node->type_enum;
+  val->data_type = parser_copy_tree (parser, node->data_type);
+  /* The NULL is the value. pt_value_to_db () must not rebuild it from the unset literal fields. */
+  db_make_null (&val->info.value.db_value);
+  val->info.value.db_value_is_initialized = true;
+  val->line_number = node->line_number;
+  val->column_number = node->column_number;
+  val->next = node->next;
+  node->next = NULL;
+  parser_free_tree (parser, node);
+
+  return val;
+}
+
+/*
+ * pt_check_dblink_dml_sink_of_trigger_action () - Check a remote DML sink of a trigger action when
+ *   the trigger is compiled.
+ *   return: none. On failure the parser error is set.
+ *   parser(in): parser context
+ *   scope(in): the compiled SCOPE statement of the action
+ *
+ * Note: The action is judged a sink only when it runs (pt_check_dblink_dml_sink_in_trigger ()).
+ *   This does the same on a copy, so CREATE TRIGGER refuses a shape the sink does not take. The
+ *   copy is freed. The compiled action keeps its remote server name for the check at execution.
+ */
+void
+pt_check_dblink_dml_sink_of_trigger_action (PARSER_CONTEXT * parser, PT_NODE * scope)
+{
+  PT_NODE *action, *copy, *target;
+
+  if (scope == NULL || scope->node_type != PT_SCOPE || pt_has_error (parser))
+    {
+      return;
+    }
+
+  action = scope->info.scope.stmt;
+  if (action == NULL || action->node_type != PT_TRIGGER_ACTION || action->info.trigger_action.expression == NULL)
+    {
+      return;
+    }
+  action = action->info.trigger_action.expression;
+
+  switch (action->node_type)
+    {
+    case PT_INSERT:
+      target = action->info.insert.spec;
+      break;
+    case PT_UPDATE:
+      target = action->info.update.spec;
+      break;
+    case PT_DELETE:
+      target = action->info.delete_.spec;
+      break;
+    default:
+      return;
+    }
+
+  if (target == NULL || target->info.spec.remote_server_name == NULL
+      || target->info.spec.remote_server_name->node_type != PT_NAME)
+    {
+      return;
+    }
+
+  copy = parser_copy_tree (parser, action);
+  if (copy == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "parser_copy_tree");
+      return;
+    }
+  copy = parser_walk_tree (parser, copy, pt_trigger_oid_to_typed_null, scope->info.scope.from, NULL, NULL);
+  if (pt_has_error (parser))
+    {
+      parser_free_tree (parser, copy);
+      return;
+    }
+  /* as pt_exec_trigger_stmt () does after its copy */
+  copy = mq_reset_ids_in_statement (parser, copy);
+  if (copy == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "mq_reset_ids_in_statement");
+      return;
+    }
+
+  pt_rewrite_for_dblink (parser, copy);
+  switch (copy->node_type)
+    {
+    case PT_INSERT:
+      target = copy->info.insert.spec;
+      break;
+    case PT_UPDATE:
+      target = copy->info.update.spec;
+      break;
+    default:
+      target = copy->info.delete_.spec;
+      break;
+    }
+  pt_check_dblink_dml_sink_in_trigger (parser, copy, target);
+
+  parser_free_tree (parser, copy);
 }
 
 /*
@@ -26108,6 +27350,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	   * info.spec.remote_server_name node is changed to PT_DBLINK_DML_TABLE
 	   */
 	  pt_rewrite_for_dblink (parser, statement);
+	  pt_check_dblink_dml_sink_in_trigger (parser, statement, statement->info.insert.spec);
 	}
 
       if (pt_has_error (parser))
@@ -26122,8 +27365,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
        * carries a qstr -- the whole statement is pushed down to that server -- and goes through
        * pt_to_xasl_for_dblink. */
       PT_NODE *remote_spec = statement->info.insert.spec->info.spec.remote_server_name;
-      if (pt_get_subquery_of_insert_select (statement) != NULL
-	  && remote_spec->node_type == PT_DBLINK_TABLE_DML && remote_spec->info.dblink_table.qstr == NULL)
+      if (pt_get_subquery_of_insert_select (statement) != NULL && PT_DBLINK_DML_IS_SINK (remote_spec))
 	{
 	  return pt_to_insert_xasl_remote_select (parser, statement);
 	}
@@ -26371,8 +27613,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  insert->att_id = regu_int_array_alloc (num_vals + num_default_expr);
 	  regu_array_alloc (&insert->att_domains, num_vals + num_default_expr);
-	  insert->default_types = num_default_expr > 0 ? regu_int_array_alloc (num_default_expr) : NULL;
-	  if (insert->att_id && insert->att_domains && (num_default_expr == 0 || insert->default_types != NULL))
+	  if (insert->att_id && insert->att_domains)
 	    {
 	      /* the identifiers of the attributes that have a default expression are placed first */
 	      int save_au;
@@ -26383,10 +27624,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 		{
 		  insert->att_id[a] = sm_att_id (class_obj, attr->info.name.original);
 		  insert->att_domains[a] = pt_assigned_attribute_domain (class_obj, attr->info.name.original);
-		  if (insert->att_id[a] < 0 || insert->att_domains[a] == NULL
-		      || (insert->default_types[a] =
-			  pt_default_value_type (class_obj, attr->info.name.original,
-						 insert->att_domains[a])) == DB_TYPE_NULL)
+		  if (insert->att_id[a] < 0 || insert->att_domains[a] == NULL)
 		    {
 		      ASSERT_ERROR_AND_SET (error);
 		    }
@@ -26408,6 +27646,14 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      insert->vals = NULL;
 	      insert->num_vals = num_vals + num_default_expr;
 	      insert->num_default_expr = num_default_expr;
+
+	      if (error >= NO_ERROR)
+		{
+		  error = pt_to_insert_default_slots (parser, class_obj, insert,
+						      (value_clauses != NULL
+						       && value_clauses->info.node_list.list_type == PT_IS_VALUE)
+						      ? value_clauses : NULL, default_expr_attrs);
+		}
 	    }
 	  else
 	    {
@@ -26419,6 +27665,9 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       ASSERT_ERROR_AND_SET (error);
     }
+
+  /* the XASL has the ids and the domains of these attributes */
+  parser_free_tree (parser, default_expr_attrs);
 
   if (xasl && statement->info.insert.odku_assignments)
     {
@@ -26705,6 +27954,11 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
   if (error != NO_ERROR)
     {
       PT_INTERNAL_ERROR (parser, "odku on update insert error");
+      goto exit_on_error;
+    }
+  error = pt_fold_internal_lob_direct_source_assignments (parser, assignments);
+  if (error != NO_ERROR)
+    {
       goto exit_on_error;
     }
 
@@ -27481,6 +28735,8 @@ pt_upd_del_reevaluates_at_force (PARSER_CONTEXT * parser, PT_NODE * statement, P
     {
       return false;
     }
+  /* a class hierarchy stays locked at select: qexec_execute_delete () schedules the removal of the LOB files of a
+   * subclass, which has_lob does not cover, before the force phase */
   if (spec->info.spec.derived_table != NULL || spec->info.spec.path_entities != NULL
       || spec->info.spec.flat_entity_list == NULL || spec->info.spec.flat_entity_list->next != NULL
       || select_spec->info.spec.derived_table != NULL || select_spec->info.spec.path_entities != NULL)
@@ -28226,6 +29482,7 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	   * info.spec.remote_server_name node is changed to PT_DBLINK_DML_TABLE
 	   */
 	  pt_rewrite_for_dblink (parser, statement);
+	  pt_check_dblink_dml_sink_in_trigger (parser, statement, from);
 	}
 
       if (pt_has_error (parser))
@@ -28239,8 +29496,7 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       {
 	PT_NODE *remote_spec = from->info.spec.remote_server_name;
 
-	if (statement->info.delete_.search_cond != NULL && remote_spec != NULL
-	    && remote_spec->node_type == PT_DBLINK_TABLE_DML && remote_spec->info.dblink_table.qstr == NULL)
+	if (statement->info.delete_.search_cond != NULL && PT_DBLINK_DML_IS_SINK (remote_spec))
 	  {
 	    return pt_to_delete_xasl_remote_subquery (parser, statement);
 	  }
@@ -28286,7 +29542,7 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	}
 
-      /* append LOB type attributes to select_list */
+      /* append LOBFILE type attributes to select_list */
       node = statement->info.delete_.spec;
       while (node)
 	{
@@ -28304,9 +29560,9 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      attr = db_get_attributes (class_obj);
 	      while (attr)
 		{
-		  if (attr->type->id == DB_TYPE_BLOB || attr->type->id == DB_TYPE_CLOB)
+		  if (attr->type->id == DB_TYPE_BFILE || attr->type->id == DB_TYPE_CFILE)
 		    {
-		      /* add lob to select list */
+		      /* add lobfile to select list */
 		      select_node = pt_name (parser, attr->header.name);
 		      if (select_node)
 			{
@@ -28449,7 +29705,7 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
        * must match the order of OID's in the generated SELECT statement */
       for (i = num_classes - 1, node = statement->info.delete_.spec; i >= 0 && node != NULL; node = node->next)
 	{
-	  bool found_lob = false;
+	  bool found_lobfile = false;
 
 	  if (!(node->info.spec.flag & PT_SPEC_FLAG_DELETE))
 	    {
@@ -28493,21 +29749,21 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  if (!class_info->needs_pruning)
 	    {
-	      class_info->num_lob_attrs = regu_int_array_alloc (num_subclasses);
-	      if (class_info->num_lob_attrs == NULL)
+	      class_info->num_lobfile_attrs = regu_int_array_alloc (num_subclasses);
+	      if (class_info->num_lobfile_attrs == NULL)
 		{
 		  goto error_return;
 		}
-	      regu_array_alloc (&class_info->lob_attr_ids, num_subclasses);
-	      if (class_info->lob_attr_ids == NULL)
+	      regu_array_alloc (&class_info->lobfile_attr_ids, num_subclasses);
+	      if (class_info->lobfile_attr_ids == NULL)
 		{
 		  goto error_return;
 		}
 	    }
 	  else
 	    {
-	      class_info->num_lob_attrs = NULL;
-	      class_info->lob_attr_ids = NULL;
+	      class_info->num_lobfile_attrs = NULL;
+	      class_info->lobfile_attr_ids = NULL;
 	    }
 
 	  j = 0;
@@ -28531,41 +29787,41 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	      if (!class_info->needs_pruning)
 		{
-		  class_info->num_lob_attrs[j] = 0;
-		  class_info->lob_attr_ids[j] = NULL;
+		  class_info->num_lobfile_attrs[j] = 0;
+		  class_info->lobfile_attr_ids[j] = NULL;
 
 		  if (cl_name_node != node->info.spec.flat_entity_list)
 		    {
-		      /* lob attributes from root table are already handled */
+		      /* lobfile attributes from root table are already handled */
 		      DB_ATTRIBUTE *attrs, *attr;
 
 		      attrs = db_get_attributes (class_obj);
 		      for (attr = attrs; attr; attr = (DB_ATTRIBUTE *) attr->header.next)
 			{
-			  if ((attr->type->id == DB_TYPE_BLOB || attr->type->id == DB_TYPE_CLOB)
+			  if ((attr->type->id == DB_TYPE_BFILE || attr->type->id == DB_TYPE_CFILE)
 			      && (attr->class_mop != node->info.spec.flat_entity_list->info.name.db_object))
 			    {
-			      /* count lob attributes that don't belong to the root table */
-			      class_info->num_lob_attrs[j]++;
-			      found_lob = true;
+			      /* count lobfile attributes that don't belong to the root table */
+			      class_info->num_lobfile_attrs[j]++;
+			      found_lobfile = true;
 			    }
 			}
-		      if (class_info->num_lob_attrs[j] > 0)
+		      if (class_info->num_lobfile_attrs[j] > 0)
 			{
-			  /* some lob attributes were found, save their ids */
+			  /* some lobfile attributes were found, save their ids */
 			  int count = 0;
 
-			  class_info->lob_attr_ids[j] = regu_int_array_alloc (class_info->num_lob_attrs[j]);
-			  if (!class_info->lob_attr_ids[j])
+			  class_info->lobfile_attr_ids[j] = regu_int_array_alloc (class_info->num_lobfile_attrs[j]);
+			  if (!class_info->lobfile_attr_ids[j])
 			    {
 			      goto error_return;
 			    }
 			  for (attr = attrs; attr; attr = (DB_ATTRIBUTE *) attr->header.next)
 			    {
-			      if ((attr->type->id == DB_TYPE_BLOB || attr->type->id == DB_TYPE_CLOB)
+			      if ((attr->type->id == DB_TYPE_BFILE || attr->type->id == DB_TYPE_CFILE)
 				  && (attr->class_mop != node->info.spec.flat_entity_list->info.name.db_object))
 				{
-				  class_info->lob_attr_ids[j][count++] = attr->id;
+				  class_info->lobfile_attr_ids[j][count++] = attr->id;
 				}
 			    }
 			}
@@ -28576,12 +29832,12 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      j++;
 	    }
 
-	  if (!found_lob)
+	  if (!found_lobfile)
 	    {
-	      /* no lob attributes were found, num_lob_attrs and lob_attr_ids can be set to NULL. this avoids keeping
+	      /* no lobfile attributes were found, num_lobfile_attrs and lobfile_attr_ids can be set to NULL. this avoids keeping
 	       * useless information in xasl */
-	      class_info->num_lob_attrs = NULL;
-	      class_info->lob_attr_ids = NULL;
+	      class_info->num_lobfile_attrs = NULL;
+	      class_info->lobfile_attr_ids = NULL;
 	    }
 	}
 
@@ -28701,9 +29957,11 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
   if (aptr_statement)
     {
-      /* with clause should not be freed for later use in the subquery cache. */
+      /* with clause should not be freed for later use in the subquery cache. CBRD-27976: the specs go too: they are
+       * the copies pt_to_upd_del_query () made for this compilation, and no name outside the select takes the address
+       * of one as its spec id */
       aptr_statement->info.query.with = NULL;
-      parser_free_tree (parser, aptr_statement);
+      parser_free_tree_with_specs (parser, aptr_statement);
     }
 
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
@@ -28731,7 +29989,7 @@ error_return:
     {
       /* with clause should not be freed for later use in the subquery cache. */
       aptr_statement->info.query.with = NULL;
-      parser_free_tree (parser, aptr_statement);
+      parser_free_tree_with_specs (parser, aptr_statement);
     }
 
   if (pt_has_error (parser))
@@ -28786,8 +30044,15 @@ pt_check_dblink_trigger_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
   else if (node->node_type == PT_NAME && node->info.name.meta_class == PT_TRIGGER_OID)
     {
       pt_evaluate_tree (parser, node, &tmp, 1);
-      node = pt_dbval_to_value (parser, &tmp);
+      values = pt_dbval_to_value (parser, &tmp);
       db_value_clear (&tmp);
+      if (values != NULL)
+	{
+	  /* The name can be an item of a list, such as the select list of the source.
+	   * Keep the rest of the list. */
+	  values->next = node->next;
+	  node = values;
+	}
     }
 
   return node;
@@ -28883,6 +30148,7 @@ pt_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_
 	   * info.spec.remote_server_name node is changed to PT_DBLINK_DML_TABLE
 	   */
 	  pt_rewrite_for_dblink (parser, statement);
+	  pt_check_dblink_dml_sink_in_trigger (parser, statement, from);
 	}
 
       if (pt_has_error (parser))
@@ -28894,8 +30160,7 @@ pt_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_
       /* remote UPDATE + local subquery: qstr == NULL means the gate chose the value-push sink, so build the
        * plan the sink runs instead of the pushdown text below, which would ship a statement whose local
        * subqueries cannot run on the remote server. */
-      if (from->info.spec.remote_server_name->node_type == PT_DBLINK_TABLE_DML
-	  && from->info.spec.remote_server_name->info.dblink_table.qstr == NULL)
+      if (PT_DBLINK_DML_IS_SINK (from->info.spec.remote_server_name))
 	{
 	  XASL_NODE *sink_xasl = pt_to_update_xasl_remote_subquery (parser, statement);
 
@@ -28948,6 +30213,11 @@ pt_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_
   if (error != NO_ERROR)
     {
       PT_INTERNAL_ERROR (parser, "update");
+      goto cleanup;
+    }
+  error = pt_fold_internal_lob_direct_source_assignments (parser, statement->info.update.assignment);
+  if (error != NO_ERROR)
+    {
       goto cleanup;
     }
 
@@ -29577,7 +30847,7 @@ cleanup:
     {
       /* with clause should not be freed for later use in the subquery cache. */
       aptr_statement->info.query.with = NULL;
-      parser_free_tree (parser, aptr_statement);
+      parser_free_tree_with_specs (parser, aptr_statement);
     }
 
   if (pt_has_error (parser))
@@ -30373,7 +31643,7 @@ parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	  if (xasl
 	      && (pt_spec_to_xasl_class_oid_list (parser, node->info.query.q.select.from, &info->class_oid_list,
 						  &info->class_locks, &info->tcard_list, &info->n_oid_list,
-						  &info->oid_list_size, &info->includes_tde_class) < 0
+						  &info->oid_list_size, &info->includes_tde_class, true) < 0
 		  || (node->info.query.q.select.fk_reduced_classes != NULL
 		      && pt_fk_reduced_classes_to_xasl_class_oid_list (parser,
 								       node->info.query.q.select.fk_reduced_classes,
@@ -30527,7 +31797,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
   check_parallel_subquery_possible (xasl);
 
   /* fill in XASL cache related information */
@@ -30596,8 +31866,11 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
 	}
-      if (pt_add_click_counter_class_oids (xasl, xasl) != NO_ERROR
-	  || pt_add_write_class_oids (xasl, pt_Click_counter_class_oids, pt_Num_click_counter_class_oids) != NO_ERROR
+      if (pt_Num_click_counter_class_oids > 0)
+	{
+	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
+	}
+      if (pt_add_write_class_oids (xasl, pt_Click_counter_class_oids, pt_Num_click_counter_class_oids) != NO_ERROR
 	  || (node->node_type == PT_SELECT && PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_FOR_UPDATE)
 	      && pt_add_for_update_class_oids (xasl, node) != NO_ERROR)
 	  || pt_add_read_class_oids (parser, node, xasl) != NO_ERROR)
@@ -32447,7 +33720,7 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
 	    }
 	  else if (node->node_type == PT_EXPR)
 	    {
-	      if (pt_str_compare (node_str, parser_print_tree (parser, expr), CASE_INSENSITIVE) == 0)
+	      if (pt_str_compare_print (node_str, parser_print_tree (parser, expr)) == 0)
 		{
 		  pos_p->pos_no = i;
 		}
@@ -32493,7 +33766,7 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
 }
 
 /*
- * pt_numbering_set_continue_post () - set PT_PRED_ARG_INSTNUM_CONTINUE,
+ * pt_numbering_set_continue_pre () - set PT_PRED_ARG_INSTNUM_CONTINUE,
  * PT_PRED_ARG_GRBYNUM_CONTINUE and PT_PRED_ARG_ORDBYNUM_CONTINUE flag
  * for numbering node
  *   return:
@@ -32501,43 +33774,146 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
  *   node(in):
  *   arg(in/out):
  *   continue_walk(in/out):
+ *
+ * Note: the operands of a node are searched once. When they have no numbering, the walk does not go into them, as no
+ *	 node in them can have one, so a deep expression is walked in a time linear in its size.
  */
-PT_NODE *
-pt_numbering_set_continue_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+static PT_NODE *
+pt_numbering_set_continue_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_NODE *child = NULL;
+  const int continue_flags =
+    (PT_PRED_ARG_INSTNUM_CONTINUE | PT_PRED_ARG_GRBYNUM_CONTINUE | PT_PRED_ARG_ORDBYNUM_CONTINUE);
   int *flagp = (int *) arg;
-  PT_NODE *children[3];
+  PT_NODE *operands[3];
+  bool has_numbering = false;
   int i;
 
-  if (!node)
+  if ((*flagp & continue_flags) == continue_flags)
     {
-      return NULL;
+      /* already set: no need to look into the other nodes */
+      *continue_walk = PT_STOP_WALK;
+      return node;
     }
 
-  if (node->node_type == PT_EXPR && node->type_enum != PT_TYPE_LOGICAL)
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
     {
-      children[0] = node->info.expr.arg1;
-      children[1] = node->info.expr.arg2;
-      children[2] = node->info.expr.arg3;
+      /* a numbering function in a subquery numbers the rows of the subquery, whose own predicate sets its flag */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
 
-      for (i = 0; i < 3; i++)
+  /* A value computed from a numbering function is not monotonic in the number, as mod (ROWNUM, 2) = 1 for every odd
+   * row, so we set the continue flag to ensure we treat all values in the pred evaluation. A comparison of the number
+   * itself, as ROWNUM <= 3, is a logical operator and keeps the scan stop. The number may be below the operand, not
+   * only the operand itself (CBRD-28830): in a condition of CASE, DECODE or IF under a logical operator, as in
+   * CASE WHEN ROWNUM IN (1, 3, 5) THEN ... END, or in an argument of a function, as in ELT (ROWNUM, ...). */
+  if (node->node_type == PT_EXPR && node->type_enum == PT_TYPE_LOGICAL)
+    {
+      /* The value of a logical operand is not monotonic in the number either, as (ROWNUM IN (1, 3, 5)) IS TRUE or
+       * ROWNUM = 1 XOR ROWNUM = 3, and the operand predicate is made without the flag. The other operands are walked
+       * for the nodes in them, as a + 1 in a + 1 > 0. */
+      operands[0] = node->info.expr.arg1;
+      operands[1] = node->info.expr.arg2;
+      operands[2] = node->info.expr.arg3;
+
+      for (i = 0; i < 3 && !has_numbering; i++)
 	{
-	  child = children[i];
-	  if (child
-	      && ((child->node_type == PT_FUNCTION && child->info.function.function_type == PT_GROUPBY_NUM)
-		  || (child->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (child->info.expr.op))))
+	  if (operands[i] == NULL)
 	    {
-	      /* we have a subexpression with numbering functions and we don't have a logical operator therefore we set
-	       * the continue flag to ensure we treat all values in the pred evaluation */
-	      *flagp |= PT_PRED_ARG_INSTNUM_CONTINUE;
-	      *flagp |= PT_PRED_ARG_GRBYNUM_CONTINUE;
-	      *flagp |= PT_PRED_ARG_ORDBYNUM_CONTINUE;
+	      continue;
+	    }
+
+	  if (operands[i]->type_enum == PT_TYPE_LOGICAL)
+	    {
+	      has_numbering = pt_has_numbering (parser, operands[i]);
+	    }
+	  else
+	    {
+	      (void) parser_walk_tree (parser, operands[i], pt_numbering_set_continue_pre, arg, NULL, NULL);
+	      has_numbering = ((*flagp & continue_flags) == continue_flags);
 	    }
 	}
     }
+  else if (node->node_type == PT_EXPR)
+    {
+      has_numbering = (pt_has_numbering (parser, node->info.expr.arg1)
+		       || pt_has_numbering (parser, node->info.expr.arg2)
+		       || pt_has_numbering (parser, node->info.expr.arg3));
+    }
+  else if (node->node_type == PT_FUNCTION)
+    {
+      has_numbering = pt_has_numbering (parser, node->info.function.arg_list);
+    }
+  else if (PT_IS_SP (node))
+    {
+      /* CBRD-25824: a stored routine of a numbering function, as sp (ROWNUM) = 1 for every odd row */
+      has_numbering = pt_has_numbering (parser, node->info.method_call.arg_list);
+    }
+  else
+    {
+      return node;
+    }
+
+  if (has_numbering)
+    {
+      *flagp |= continue_flags;
+      *continue_walk = PT_STOP_WALK;
+    }
+  else
+    {
+      /* the operands are searched (or walked) already */
+      *continue_walk = PT_LIST_WALK;
+    }
 
   return node;
+}
+
+/*
+ * pt_find_numbering_pre () - find a numbering function: INST_NUM (), ROWNUM, ORDERBY_NUM () or GROUPBY_NUM (),
+ *			      but not in a subquery, whose number is of its own rows
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): bool, set to true when found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_numbering_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      /* not in the subquery, but in the nodes after it */
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if ((node->node_type == PT_FUNCTION && node->info.function.function_type == PT_GROUPBY_NUM)
+	   || (node->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (node->info.expr.op)))
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_has_numbering () - whether a tree, with the nodes after it, has a numbering function out of a subquery
+ *   return:
+ *   parser(in):
+ *   tree(in):
+ */
+static bool
+pt_has_numbering (PARSER_CONTEXT * parser, PT_NODE * tree)
+{
+  bool found = false;
+
+  if (tree != NULL)
+    {
+      (void) parser_walk_tree (parser, tree, pt_find_numbering_pre, &found, NULL, NULL);
+    }
+
+  return found;
 }
 
 /*
@@ -33770,6 +35146,338 @@ outofmem:
 }
 
 /*
+ * pt_default_tree_to_regu () - compile a residual DEFAULT expression, as restored from its Compact DEFAULT Tree,
+ *	without type checking it again
+ *   return: the expression, or NULL with a parser error
+ *   parser(in): parser context
+ *   tree(in): the DEFAULT expression
+ *
+ * The DDL check and the DEFAULT slots of an INSERT both compile through here, so the DDL check sees what an
+ * INSERT compiles.
+ */
+static REGU_VARIABLE *
+pt_default_tree_to_regu (PARSER_CONTEXT * parser, PT_NODE * tree)
+{
+  REGU_VARIABLE *regu;
+
+  regu = pt_to_regu_variable (parser, tree, UNBOX_AS_VALUE);
+  if (regu == NULL || pt_has_error (parser))
+    {
+      if (!pt_has_error (parser))
+	{
+	  PT_INTERNAL_ERROR (parser, "compile the DEFAULT expression");
+	}
+      return NULL;
+    }
+
+  return regu;
+}
+
+/*
+ * pt_check_default_expr_compile () - check at DDL time that the Compact DEFAULT Tree of a residual DEFAULT
+ *	compiles, as an INSERT compiles it into a DEFAULT slot of its XASL
+ *   return: NO_ERROR or error code
+ *   parser(in): parser context
+ *   stream(in): the Compact DEFAULT Tree just derived from the DEFAULT
+ *   stream_size(in): stream size in bytes
+ *
+ * The tree is compiled as stored, without type checking it again, and the result is discarded.
+ */
+int
+pt_check_default_expr_compile (PARSER_CONTEXT * parser, const char *stream, int stream_size)
+{
+  SYMBOL_INFO *save_symbols = parser->symbols;
+  PT_NODE *tree;
+  int error = NO_ERROR;
+
+  tree = pt_compact_default_tree_from_stream (parser, stream, stream_size);
+  if (tree == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "rehydrate the DEFAULT expression");
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      return er_errid ();
+    }
+
+  pt_enter_packing_buf ();
+
+  parser->symbols = pt_symbol_info_alloc ();
+  if (parser->symbols == NULL)
+    {
+      PT_ERRORm (parser, tree, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+    }
+  else
+    {
+      (void) pt_default_tree_to_regu (parser, tree);
+    }
+
+  if (pt_has_error (parser))
+    {
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      error = er_errid ();
+      if (error == NO_ERROR)
+	{
+	  error = ER_FAILED;
+	}
+    }
+
+  parser->symbols = save_symbols;
+  pt_exit_packing_buf ();
+  parser_free_tree (parser, tree);
+
+  return error;
+}
+
+/*
+ * pt_to_insert_default_slots () - compile the residual DEFAULTs of the attributes an INSERT leaves out into the
+ *	DEFAULT slots of its XASL
+ *   return: NO_ERROR or error code
+ *   parser(in): parser context
+ *   class_obj(in): the class inserted into
+ *   insert(in/out): the INSERT_PROC_NODE receiving the slots; its first num_default_expr att_id are the attributes
+ *		     the INSERT leaves out
+ *   value_clauses(in): the VALUES rows, already compiled into insert->valptr_lists; NULL for any other source
+ *   err_node(in): node the errors are reported on
+ *
+ * Each slot compiles the Compact DEFAULT Tree as stored, without type checking it again, so the session settings
+ * that type checking reads (date language, NOFAIL) do not reach the expression; session values such as USER are
+ * those of the session that compiles the INSERT. The slots follow att_id, so the executor walks both together:
+ * first the attributes left out, then the listed ones the VALUES fill with their own DEFAULT
+ * (pt_to_insert_listed_default_slots).
+ */
+static int
+pt_to_insert_default_slots (PARSER_CONTEXT * parser, DB_OBJECT * class_obj, INSERT_PROC_NODE * insert,
+			    PT_NODE * value_clauses, PT_NODE * err_node)
+{
+  SM_CLASS *smclass = NULL;
+  SM_ATTRIBUTE *att;
+  PT_NODE *tree;
+  PT_VOLATILITY volatility;
+  INSERT_DEFAULT_SLOT *slot;
+  int k;
+  int error;
+
+  /* every failure leaves a parser error, which makes the caller drop the XASL */
+  error = au_fetch_class_force (class_obj, &smclass, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      PT_ERRORc (parser, err_node, er_msg ());
+      return error;
+    }
+
+  for (k = 0; k < insert->num_default_expr; k++)
+    {
+      att = classobj_find_attribute_id (smclass, insert->att_id[k], 0);
+      if (att == NULL || !DB_IS_RESIDUAL_DEFAULT_EXPR (&att->default_value.default_expr))
+	{
+	  continue;
+	}
+
+      if (insert->default_slots == NULL)
+	{
+	  /* room for every attribute from here on, of which only the residual ones take a slot */
+	  regu_array_alloc (&insert->default_slots, insert->num_vals - k);
+	  if (insert->default_slots == NULL)
+	    {
+	      PT_ERRORm (parser, err_node, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	}
+
+      tree = pt_cdt_registry_tree (parser, att, &volatility);
+      if (tree == NULL)
+	{
+	  /* the registry diagnosed the failure where it happened */
+	  ASSERT_ERROR_AND_SET (error);
+	  PT_ERRORc (parser, err_node, er_msg ());
+	  return error;
+	}
+      assert (PT_VOLATILITY_IS_RESIDUAL (volatility));
+
+      slot = &insert->default_slots[insert->num_default_slots];
+      slot->att_index = k;
+      slot->volatility = volatility;
+      slot->expr = pt_default_tree_to_regu (parser, tree);
+      if (slot->expr == NULL)
+	{
+	  return ER_FAILED;
+	}
+      slot->value = NULL;
+      insert->num_default_slots++;
+    }
+
+  if (value_clauses == NULL)
+    {
+      return NO_ERROR;
+    }
+  return pt_to_insert_listed_default_slots (parser, smclass, insert, value_clauses);
+}
+
+/*
+ * pt_own_default_slot_tree () - the tree the DEFAULT slot of a listed attribute compiles
+ *   return: the DEFAULT tree, under the casts that do not give it the type of the attribute
+ *   parser(in): parser context
+ *   value(in): an INSERT value that is the DEFAULT of its own column
+ *   tree(in): the DEFAULT tree of the value (pt_own_default_tree)
+ *   domain(in): the domain of the attribute
+ *
+ * The server coerces the value of a slot to the attribute, as it does for a column left out, so a cast to the type
+ * of the attribute is dropped. A cast to another type changes the value and stays: a view column of another type
+ * than the column it stands for casts its DEFAULT to its own type.
+ */
+static PT_NODE *
+pt_own_default_slot_tree (PARSER_CONTEXT * parser, PT_NODE * value, PT_NODE * tree, const TP_DOMAIN * domain)
+{
+  PT_NODE *node;
+  TP_DOMAIN *cast_domain;
+
+  for (node = value; node != NULL && node != tree; node = node->info.expr.arg1)
+    {
+      assert (node->node_type == PT_EXPR && node->info.expr.op == PT_CAST);
+
+      cast_domain = (node->info.expr.cast_type != NULL
+		     ? pt_xasl_data_type_to_domain (parser, node->info.expr.cast_type)
+		     : pt_xasl_node_to_domain (parser, node));
+      if (cast_domain != domain)
+	{
+	  return node;
+	}
+    }
+
+  return tree;
+}
+
+/*
+ * pt_to_insert_listed_default_slots () - give a DEFAULT slot to every listed attribute the VALUES fill with its own
+ *	DEFAULT, and make each such value read the slot
+ *   return: NO_ERROR or error code
+ *   parser(in): parser context
+ *   smclass(in): the class inserted into
+ *   insert(in/out): the INSERT_PROC_NODE, its slots for the attributes left out already built
+ *   value_clauses(in): the VALUES rows, already compiled into insert->valptr_lists
+ *
+ * The DEFAULT keyword, or DEFAULT (c) in the place of c, is the DEFAULT of its own column (is_own_default): every
+ * row giving it shares one slot, as the column left out does, and the server evaluates the slot where a row uses
+ * it, so a VOLATILE DEFAULT advances only on those rows. The slot compiles the tree the first such row grafted (a
+ * view grafts its own DEFAULT, pt_own_default_slot_tree). A DEFAULT (b) in another place stays the expression of
+ * that place.
+ */
+static int
+pt_to_insert_listed_default_slots (PARSER_CONTEXT * parser, SM_CLASS * smclass, INSERT_PROC_NODE * insert,
+				   PT_NODE * value_clauses)
+{
+  int num_listed = insert->num_vals - insert->num_default_expr;
+  PT_NODE **trees = NULL;	/* per listed attribute, the DEFAULT tree its slot compiles */
+  INSERT_DEFAULT_SLOT **slots = NULL;	/* per listed attribute, its slot */
+  PT_NODE *row, *value, *tree, *unclassified_node = NULL;
+  REGU_VARIABLE_LIST regu_list;
+  INSERT_DEFAULT_SLOT *slot;
+  SM_ATTRIBUTE *att;
+  int i, p;
+  int error = NO_ERROR;
+
+  if (num_listed <= 0)
+    {
+      return NO_ERROR;
+    }
+
+  trees = (PT_NODE **) calloc (num_listed, sizeof (PT_NODE *));
+  slots = (INSERT_DEFAULT_SLOT **) calloc (num_listed, sizeof (INSERT_DEFAULT_SLOT *));
+  if (trees == NULL || slots == NULL)
+    {
+      PT_ERRORm (parser, value_clauses, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto end;
+    }
+
+  /* the attributes that take a slot, each with the tree of the first row filling it with its own DEFAULT */
+  for (row = value_clauses; row != NULL; row = row->next)
+    {
+      for (value = row->info.node_list.list, p = 0; value != NULL && p < num_listed; value = value->next, p++)
+	{
+	  tree = pt_own_default_tree (value);
+	  if (tree != NULL && trees[p] == NULL)
+	    {
+	      att = classobj_find_attribute_id (smclass, insert->att_id[insert->num_default_expr + p], 0);
+	      trees[p] = (att != NULL) ? pt_own_default_slot_tree (parser, value, tree, att->domain) : tree;
+	    }
+	}
+    }
+
+  /* their slots, in att_id order after the ones of the attributes left out */
+  for (p = 0; p < num_listed; p++)
+    {
+      if (trees[p] == NULL)
+	{
+	  continue;
+	}
+
+      if (insert->default_slots == NULL)
+	{
+	  regu_array_alloc (&insert->default_slots, num_listed - p);
+	  if (insert->default_slots == NULL)
+	    {
+	      PT_ERRORm (parser, value_clauses, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto end;
+	    }
+	}
+
+      slot = &insert->default_slots[insert->num_default_slots];
+      slot->att_index = insert->num_default_expr + p;
+      slot->volatility = pt_get_expr_tree_volatility (trees[p], &unclassified_node);
+      assert (PT_VOLATILITY_IS_RESIDUAL (slot->volatility));
+      slot->expr = pt_default_tree_to_regu (parser, trees[p]);
+      if (slot->expr == NULL)
+	{
+	  error = ER_FAILED;
+	  goto end;
+	}
+      regu_alloc (slot->value);
+      if (slot->value == NULL)
+	{
+	  PT_ERRORm (parser, value_clauses, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto end;
+	}
+      insert->num_default_slots++;
+      slots[p] = slot;
+    }
+
+  /* every row filling such an attribute with its own DEFAULT reads the value of the slot */
+  for (row = value_clauses, i = 0; row != NULL && i < insert->num_val_lists; row = row->next, i++)
+    {
+      for (value = row->info.node_list.list, regu_list = insert->valptr_lists[i]->valptrp, p = 0;
+	   value != NULL && regu_list != NULL && p < num_listed; value = value->next, regu_list = regu_list->next, p++)
+	{
+	  if (slots[p] == NULL || pt_own_default_tree (value) == NULL)
+	    {
+	      continue;
+	    }
+	  regu_list->value.type = TYPE_CONSTANT;
+	  regu_list->value.flags = 0;
+	  regu_list->value.xasl = NULL;
+	  regu_list->value.vfetch_to = NULL;
+	  regu_list->value.value.dbvalptr = slots[p]->value;
+	  /* the slot holds its value in the domain of the attribute, which is the type the INSERT converts it from */
+	  regu_list->value.domain = insert->att_domains[insert->num_default_expr + p];
+	  regu_list->value.original_domain = NULL;
+	  regu_list->value.conv_mode = 0;
+	}
+    }
+
+end:
+  if (trees != NULL)
+    {
+      free_and_init (trees);
+    }
+  if (slots != NULL)
+    {
+      free_and_init (slots);
+    }
+  return error;
+}
+
+/*
  * validate_regu_key_function_index () - checks if a regu variable can be used
  *					 as key information when the index scan
  *					 uses a function index.
@@ -34257,6 +35965,490 @@ error_exit:
   return NULL;
 }
 
+/* Lays out the remote MERGE text as pt_dblink_merge_walk_binds () reports the bound source columns.
+ * Each report is one column of the one-row USING. */
+typedef struct pt_dblink_merge_layout PT_DBLINK_MERGE_LAYOUT;
+struct pt_dblink_merge_layout
+{
+  int count;			/* source columns reported so far */
+  int num_keys;			/* ON keys reported so far */
+  int *key_pos;			/* NULL on the counting pass */
+  int max_keys;			/* the size of key_pos */
+  const char *source_alias;	/* what a renamed column is qualified with */
+  bool failed;			/* a renamed column could not be allocated */
+};
+
+/* A pt_dblink_merge_walk_binds callback. It counts the columns and the keys. */
+static void
+pt_dblink_merge_count_bind (PARSER_CONTEXT * parser, PT_NODE * value, bool is_key, void *arg)
+{
+  PT_DBLINK_MERGE_LAYOUT *layout = (PT_DBLINK_MERGE_LAYOUT *) arg;
+
+  layout->count++;
+  if (is_key)
+    {
+      layout->num_keys++;
+    }
+}
+
+/* pt_dblink_merge_walk_binds callback over a copy of the clauses. The source column becomes the
+ * USING column that carries it, so s.x turns into s.c<n>. The server names the USING columns the
+ * same way (dblink_dml_build_merge_sql). The position of a key is kept too, 0-based, so key k is
+ * the USING column c<key_pos[k] + 1>. */
+static void
+pt_dblink_merge_rename_bind (PARSER_CONTEXT * parser, PT_NODE * value, bool is_key, void *arg)
+{
+  PT_DBLINK_MERGE_LAYOUT *layout = (PT_DBLINK_MERGE_LAYOUT *) arg;
+  char name[32];
+
+  if (is_key)
+    {
+      /* a key past the array is only counted. The caller fails the plan on the count. */
+      if (layout->num_keys < layout->max_keys)
+	{
+	  layout->key_pos[layout->num_keys] = layout->count;
+	}
+      layout->num_keys++;
+    }
+  layout->count++;
+
+  assert (value->node_type == PT_NAME);
+  snprintf (name, sizeof (name), "c%d", layout->count);
+  value->info.name.original = pt_append_string (parser, NULL, name);
+  value->info.name.resolved = layout->source_alias;
+  if (value->info.name.original == NULL)
+    {
+      /* the column would print as a bare "s." */
+      layout->failed = true;
+    }
+}
+
+/* what pt_dblink_merge_qualify_target () carries over the walk */
+typedef struct pt_dblink_merge_target_qual PT_DBLINK_MERGE_TARGET_QUAL;
+struct pt_dblink_merge_target_qual
+{
+  UINTPTR target_id;
+  const char *target_alias;
+};
+
+/* a target column in a copy of the clauses is qualified with the alias the remote statement gives
+ * the target */
+static PT_NODE *
+pt_dblink_merge_qualify_target (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_DBLINK_MERGE_TARGET_QUAL *qual = (PT_DBLINK_MERGE_TARGET_QUAL *) arg;
+
+  if (node->node_type == PT_NAME && node->info.name.meta_class == PT_NORMAL
+      && node->info.name.spec_id == qual->target_id)
+    {
+      node->info.name.resolved = qual->target_alias;
+    }
+
+  return node;
+}
+
+/* print list with its column names unqualified, as SET and INSERT name a target column */
+static PARSER_VARCHAR *
+pt_dblink_merge_print_unqualified (PARSER_CONTEXT * parser, PT_NODE * list)
+{
+  unsigned int save_custom_print = parser->custom_print;
+  PARSER_VARCHAR *q;
+
+  parser->custom_print |= PT_SUPPRESS_RESOLVED;
+  q = pt_print_bytes_l (parser, list);
+  parser->custom_print = save_custom_print;
+
+  return q;
+}
+
+/* q with part appended. pt_append_varchar () keeps q as it is when part is NULL, so a part that
+ * failed to print is recorded in *failed instead of leaving a shorter statement. */
+static PARSER_VARCHAR *
+pt_dblink_merge_append_part (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PARSER_VARCHAR * part, bool * failed)
+{
+  if (part == NULL)
+    {
+      *failed = true;
+      return q;
+    }
+  return pt_append_varchar (parser, q, part);
+}
+
+/*
+ * pt_dblink_merge_print_clauses () - Print what follows the USING in the remote statement, the ON
+ *   and the WHEN clauses. It prints them in the order pt_print_merge () does for a statement the
+ *   gate admits, and differs in three ways. The ON is in parentheses, as Oracle requires them. A
+ *   column in the ON or in a value is qualified, so a target column and a USING column of one name
+ *   do not meet on the remote, and a column SET assigns or INSERT names is not, as it can only be
+ *   the target's. An INSERT column list that name resolution filled in is left out.
+ *   return: the text, or NULL with a parser error set
+ *   merge(in): a copy of the PT_MERGE whose columns are already qualified and renamed
+ */
+static char *
+pt_dblink_merge_print_clauses (PARSER_CONTEXT * parser, PT_NODE * merge)
+{
+  PT_MERGE_INFO *info = &merge->info.merge;
+  PT_NODE_LIST_INFO *list_info;
+  PARSER_VARCHAR *q = NULL;
+  PT_NODE *assign;
+  bool failed = false;
+
+  /* the gate refuses a WHERE and a DELETE in the clauses (pt_dblink_merge_is_inscope) */
+  assert (info->update.search_cond == NULL && !info->update.has_delete && info->insert.search_cond == NULL);
+
+  q = pt_append_nulstring (parser, q, "on (");
+  q = pt_dblink_merge_append_part (parser, q, pt_print_and_list (parser, info->search_cond), &failed);
+  q = pt_append_nulstring (parser, q, ")");
+
+  if (info->update.assignment != NULL)
+    {
+      q = pt_append_nulstring (parser, q, " when matched then update set ");
+      for (assign = info->update.assignment; assign != NULL; assign = assign->next)
+	{
+	  if (assign->node_type != PT_EXPR || assign->info.expr.op != PT_ASSIGN
+	      || assign->info.expr.arg1 == NULL || assign->info.expr.arg1->node_type != PT_NAME)
+	    {
+	      /* a row assignment, (c1, c2) = ..., has no column to print alone */
+	      PT_INTERNAL_ERROR (parser, "remote MERGE sink: unsupported SET assignment");
+	      return NULL;
+	    }
+	  if (assign != info->update.assignment)
+	    {
+	      q = pt_append_nulstring (parser, q, ", ");
+	    }
+	  q =
+	    pt_dblink_merge_append_part (parser, q, pt_dblink_merge_print_unqualified (parser, assign->info.expr.arg1),
+					 &failed);
+	  q = pt_append_nulstring (parser, q, "=");
+	  q = pt_dblink_merge_append_part (parser, q, pt_print_bytes (parser, assign->info.expr.arg2), &failed);
+	}
+    }
+
+  if (info->insert.value_clauses != NULL)
+    {
+      q = pt_append_nulstring (parser, q, " when not matched then insert ");
+      /* A list name resolution filled in is left out, as the statement omits it. The remote then
+       * takes the values by position, as a local target does. A plan kept over a column added to
+       * the remote fails there, instead of filling only the columns the list named. */
+      if (info->insert.attr_list != NULL && !(info->flags & PT_MERGE_INFO_INSERT_COLUMNS_FILLED))
+	{
+	  q = pt_append_nulstring (parser, q, "(");
+	  q =
+	    pt_dblink_merge_append_part (parser, q, pt_dblink_merge_print_unqualified (parser, info->insert.attr_list),
+					 &failed);
+	  q = pt_append_nulstring (parser, q, ") ");
+	}
+      list_info = &info->insert.value_clauses->info.node_list;
+      /* the gate refuses DEFAULT VALUES (pt_dblink_merge_is_inscope) */
+      assert (list_info->list_type != PT_IS_DEFAULT_VALUE);
+      q = pt_append_nulstring (parser, q, "values (");
+      q = pt_dblink_merge_append_part (parser, q, pt_print_bytes_l (parser, list_info->list), &failed);
+      q = pt_append_nulstring (parser, q, ")");
+    }
+
+  if (q != NULL && !failed)
+    {
+      return (char *) pt_get_varchar_bytes (q);
+    }
+
+  PT_ERRORm (parser, merge, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+  return NULL;
+}
+
+/*
+ * pt_dblink_merge_bind_cast () - The type a bound source column is cast to in the remote MERGE,
+ *   spelled by pr_type_name () from the column's declared domain. A CUBRID remote casts every
+ *   placeholder to it, a gateway remote only a CHAR one.
+ *   return: NO_ERROR, or an error code with the parser error set
+ *   col(in): the column of the source SELECT
+ *   cast(out): the CUBRID type name, or NULL for a bare "?"
+ *   char_len(out): the CHAR length, or 0
+ */
+static int
+pt_dblink_merge_bind_cast (PARSER_CONTEXT * parser, PT_NODE * col, char **cast, int *char_len)
+{
+  TP_DOMAIN *dom;
+  DB_TYPE type;
+  const char *name;
+  char buf[64];
+  int ret;
+
+  *cast = NULL;
+  *char_len = 0;
+
+  dom = pt_node_to_db_domain (parser, col, NULL);
+  if (dom == NULL)
+    {
+      /* a NULL or an unknown type has no domain. The bare "?" is what the other sinks send then. */
+      return NO_ERROR;
+    }
+
+  type = TP_DOMAIN_TYPE (dom);
+  name = pr_type_name (type);
+  if (name == NULL || name[0] == '*' || type == DB_TYPE_ENUMERATION || type == DB_TYPE_RESULTSET
+      || type == DB_TYPE_MIDXKEY)
+    {
+      /* CAST does not take an internal type, an ENUM, a result set or an index key */
+      return NO_ERROR;
+    }
+
+  if (type == DB_TYPE_CHAR || type == DB_TYPE_BIT)
+    {
+      /* the name alone is refused, so the precision is added */
+      if (dom->precision <= 0)
+	{
+	  return NO_ERROR;
+	}
+      ret = snprintf (buf, sizeof (buf), "%s(%d)", name, dom->precision);
+      if (type == DB_TYPE_CHAR)
+	{
+	  *char_len = dom->precision;
+	}
+    }
+  else if (type == DB_TYPE_NUMERIC && dom->precision != DB_DEFAULT_NUMERIC_PRECISION)
+    {
+      /* A remote may round the value to the scale of a bare numeric. A floating NUMERIC (an
+       * expression's) keeps the bare name, as CAST does not take its precision. */
+      ret = snprintf (buf, sizeof (buf), "%s(%d,%d)", name, dom->precision, dom->scale);
+    }
+  else
+    {
+      /* the name alone keeps the value */
+      ret = snprintf (buf, sizeof (buf), "%s", name);
+    }
+
+  if (ret < 0 || (size_t) ret >= sizeof (buf))
+    {
+      /* a truncated name would prepare as another type on the remote */
+      return NO_ERROR;
+    }
+
+  *cast = pt_append_string (parser, NULL, buf);
+  if (*cast == NULL)
+    {
+      PT_ERRORm (parser, col, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  return NO_ERROR;
+}
+
+/* The name a spec goes by in the remote statement. It is the correlation name, with no owner. */
+static const char *
+pt_dblink_merge_alias (PT_NODE * spec)
+{
+  PT_NODE *range_var = spec->info.spec.range_var;
+
+  if (range_var == NULL || range_var->node_type != PT_NAME || range_var->info.name.original == NULL)
+    {
+      return NULL;
+    }
+
+  return pt_get_name_with_qualifier_removed (range_var->info.name.original);
+}
+
+/*
+ * pt_to_merge_xasl_remote_source () - Generate the XASL of a remote MERGE whose source runs on this
+ *   side. The source SELECT semantic check built is the aptr the sink scans. Each of its rows is
+ *   sent as one MERGE over a one-row USING (dblink_dml_build_merge_sql).
+ *   return: the MERGE_PROC XASL, or NULL with an error set
+ *   parser(in): parser context
+ *   statement(in): the name-resolved PT_MERGE, its target in the derived dblink table shape
+ */
+static XASL_NODE *
+pt_to_merge_xasl_remote_source (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  XASL_NODE *xasl;
+  MERGE_PROC_NODE *merge;
+  PT_NODE *into, *src_query, *copy, *server_node, *derived, *col;
+  PT_DBLINK_INFO *pdblink;
+  PT_DBLINK_MERGE_LAYOUT layout;
+  PT_DBLINK_MERGE_TARGET_QUAL qual;
+  const char *target_alias, *source_alias;
+  unsigned int save_custom_print;
+  int num_cols, i;
+
+  assert (parser != NULL && statement != NULL);
+
+  into = statement->info.merge.into;
+  src_query = statement->info.merge.remote_source_select;
+  if (src_query == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "remote MERGE: no source query");
+      return NULL;
+    }
+
+  derived = into->info.spec.derived_table;
+  if (!PT_SPEC_IS_DERIVED (into) || derived == NULL || derived->node_type != PT_DBLINK_TABLE
+      || derived->info.dblink_table.remote_table_name == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "remote MERGE: the target has no columns");
+      return NULL;
+    }
+
+  server_node = into->info.spec.remote_server_name;
+  assert (server_node != NULL && server_node->node_type == PT_DBLINK_TABLE_DML);
+  pdblink = &server_node->info.dblink_table;
+  if (pdblink->url == NULL || pdblink->user == NULL || pdblink->pwd == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1,
+	      "remote MERGE: connection info (url/user/pwd) not resolved");
+      return NULL;
+    }
+
+  target_alias = pt_dblink_merge_alias (into);
+  source_alias = pt_dblink_merge_alias (statement->info.merge.using_clause);
+  if (target_alias == NULL || source_alias == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "remote MERGE: no name for the target or the source");
+      return NULL;
+    }
+  if (intl_identifier_casecmp (target_alias, source_alias) == 0)
+    {
+      /* The remote statement names the two without owners, so the remote could not tell them apart.
+       * Name resolution has already refused two exposed names that differ only by their owners. */
+      PT_INTERNAL_ERROR (parser, "remote MERGE: the target and the source go by one name");
+      return NULL;
+    }
+
+  /* The text is printed from the clauses as they were before type checking, so it carries no CUBRID
+   * cast and no folded CUBRID literal. The source SELECT was laid out from the same clauses during
+   * semantic check. The walk must still report as many columns as the SELECT has, as a drift would
+   * bind values to the wrong columns. */
+  if (statement->info.merge.remote_stmt_as_written == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "remote MERGE: no clauses to print");
+      return NULL;
+    }
+  memset (&layout, 0, sizeof (layout));
+  (void) pt_dblink_merge_walk_binds (parser, statement->info.merge.remote_stmt_as_written,
+				     pt_dblink_merge_count_bind, &layout);
+  num_cols = pt_length_of_select_list (pt_get_select_list (parser, src_query), EXCLUDE_HIDDEN_COLUMNS);
+  if (layout.count != num_cols || layout.num_keys == 0)
+    {
+      PT_INTERNAL_ERROR (parser, "remote MERGE: the source query does not match the bound columns");
+      return NULL;
+    }
+
+  xasl = pt_make_aptr_parent_node (parser, src_query, MERGE_PROC);
+  if (xasl == NULL || pt_has_error (parser))
+    {
+      return NULL;
+    }
+
+  if (src_query->info.query.flag.subquery_cached)
+    {
+      if (pt_set_sub_xasl_id (xasl->aptr_list, src_query) != NO_ERROR)
+	{
+	  return NULL;
+	}
+    }
+
+  merge = &xasl->proc.merge;
+
+  /* a target resolved with its columns keeps its name in the derived dblink table, already
+   * qualified */
+  merge->sink.is_remote = true;
+  merge->sink.url = (char *) pdblink->url->info.value.data_value.str->bytes;
+  merge->sink.user = (char *) pdblink->user->info.value.data_value.str->bytes;
+  merge->sink.pwd = (char *) pdblink->pwd->info.value.data_value.str->bytes;
+  merge->sink.table_name = derived->info.dblink_table.remote_table_name;
+
+  merge->remote_target_alias = pt_append_string (parser, NULL, target_alias);
+  merge->remote_source_alias = pt_append_string (parser, NULL, source_alias);
+  if (merge->remote_target_alias == NULL || merge->remote_source_alias == NULL)
+    {
+      PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return NULL;
+    }
+
+  /* The columns are qualified and renamed in a copy. That keeps remote_stmt_as_written for the
+   * next XASL generation. */
+  copy = parser_copy_tree (parser, statement->info.merge.remote_stmt_as_written);
+  if (copy == NULL)
+    {
+      PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return NULL;
+    }
+
+  merge->remote_num_binds = num_cols;
+  merge->remote_num_keys = layout.num_keys;
+  merge->remote_key_pos = regu_int_array_alloc (layout.num_keys);
+  regu_array_alloc (&merge->remote_bind_cast, (size_t) num_cols);
+  merge->remote_bind_char_len = regu_int_array_alloc (num_cols);
+  if (merge->remote_key_pos == NULL || merge->remote_bind_cast == NULL || merge->remote_bind_char_len == NULL)
+    {
+      parser_free_tree (parser, copy);
+      PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return NULL;
+    }
+
+  qual.target_id = into->info.spec.id;
+  qual.target_alias = merge->remote_target_alias;
+  copy->info.merge.search_cond =
+    parser_walk_tree (parser, copy->info.merge.search_cond, pt_dblink_merge_qualify_target, &qual, NULL, NULL);
+  copy->info.merge.update.assignment =
+    parser_walk_tree (parser, copy->info.merge.update.assignment, pt_dblink_merge_qualify_target, &qual, NULL, NULL);
+  copy->info.merge.insert.value_clauses =
+    parser_walk_tree (parser, copy->info.merge.insert.value_clauses, pt_dblink_merge_qualify_target, &qual, NULL, NULL);
+
+  memset (&layout, 0, sizeof (layout));
+  layout.key_pos = merge->remote_key_pos;
+  layout.max_keys = merge->remote_num_keys;
+  layout.source_alias = merge->remote_source_alias;
+  (void) pt_dblink_merge_walk_binds (parser, copy, pt_dblink_merge_rename_bind, &layout);
+  /* The same walk over a copy reports what the counting pass did. Check it in a release build
+   * too, as a mismatch would bind values to the wrong columns. */
+  if (layout.count != num_cols || layout.num_keys != merge->remote_num_keys)
+    {
+      assert (false);
+      parser_free_tree (parser, copy);
+      PT_INTERNAL_ERROR (parser, "remote MERGE: the renamed clauses do not match the bound columns");
+      return NULL;
+    }
+  if (layout.failed)
+    {
+      parser_free_tree (parser, copy);
+      PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return NULL;
+    }
+
+  /* the remote UPDATE sink's flags for its SET text, which ships to the remote as it is.
+   * PT_SUPPRESS_RESOLVED is left out, as a value or an ON term keeps its qualifier here. */
+  save_custom_print = parser->custom_print;
+  parser->custom_print |=
+    PT_PRINT_SUPPRESS_SERVER_NAME | PT_PRINT_SUPPRESS_SERIAL_CONV | PT_PRINT_NO_HOST_VAR_INDEX |
+    PT_PRINT_SUPPRESS_FOR_DBLINK;
+  merge->remote_clause_text = pt_dblink_merge_print_clauses (parser, copy);
+  parser->custom_print = save_custom_print;
+
+  parser_free_tree (parser, copy);
+  if (merge->remote_clause_text == NULL)
+    {
+      if (!pt_has_error (parser))
+	{
+	  PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	}
+      return NULL;
+    }
+
+  for (col = pt_get_select_list (parser, src_query), i = 0; i < num_cols; col = col->next, i++)
+    {
+      if (pt_dblink_merge_bind_cast (parser, col, &merge->remote_bind_cast[i],
+				     &merge->remote_bind_char_len[i]) != NO_ERROR)
+	{
+	  return NULL;
+	}
+    }
+
+  if (!pt_finish_remote_dml_xasl (xasl))
+    {
+      return NULL;
+    }
+
+  return xasl;
+}
+
 /*
  * pt_to_merge_xasl () - Generate XASL for MERGE statement
  *   return:
@@ -34280,6 +36472,12 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
 
   if (statement->info.merge.into && statement->info.merge.into->info.spec.remote_server_name)
     {
+      /* A MERGE that sends values has no remote text (qstr). Its rows go through the sink, like the
+       * other DML. */
+      if (PT_DBLINK_DML_IS_SINK (statement->info.merge.into->info.spec.remote_server_name))
+	{
+	  return pt_to_merge_xasl_remote_source (parser, statement);
+	}
       return pt_to_xasl_for_dblink (parser, statement->info.merge.into);
     }
 
@@ -34377,7 +36575,7 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
       return NULL;
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
 
   return xasl;
 }
@@ -34436,6 +36634,11 @@ pt_to_merge_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
   if (error != NO_ERROR)
     {
       PT_INTERNAL_ERROR (parser, "merge update");
+      goto cleanup;
+    }
+  error = pt_fold_internal_lob_direct_source_assignments (parser, info->update.assignment);
+  if (error != NO_ERROR)
+    {
       goto cleanup;
     }
 
@@ -35063,18 +37266,14 @@ pt_to_merge_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
     {
       insert->att_id = regu_int_array_alloc (num_vals + num_default_expr);
       regu_array_alloc (&insert->att_domains, num_vals + num_default_expr);
-      insert->default_types = num_default_expr > 0 ? regu_int_array_alloc (num_default_expr) : NULL;
-      if (insert->att_id && insert->att_domains && (num_default_expr == 0 || insert->default_types != NULL))
+      if (insert->att_id && insert->att_domains)
 	{
 	  /* the identifiers of the attributes that have a default expression are placed first */
 	  for (attr = default_expr_attrs, a = 0; error >= 0 && a < num_default_expr; attr = attr->next, ++a)
 	    {
 	      if ((insert->att_id[a] = sm_att_id (class_obj, attr->info.name.original)) < 0
 		  || (insert->att_domains[a] =
-		      pt_assigned_attribute_domain (class_obj, attr->info.name.original)) == NULL
-		  || (insert->default_types[a] =
-		      pt_default_value_type (class_obj, attr->info.name.original,
-					     insert->att_domains[a])) == DB_TYPE_NULL)
+		      pt_assigned_attribute_domain (class_obj, attr->info.name.original)) == NULL)
 		{
 		  assert (er_errid () != NO_ERROR);
 		  error = er_errid ();
@@ -35094,6 +37293,11 @@ pt_to_merge_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	  insert->vals = NULL;
 	  insert->num_vals = num_vals + num_default_expr;
 	  insert->num_default_expr = num_default_expr;
+
+	  if (error >= 0)
+	    {
+	      error = pt_to_insert_default_slots (parser, class_obj, insert, NULL, default_expr_attrs);
+	    }
 	}
       else
 	{
@@ -35872,11 +38076,12 @@ pt_fix_interpolation_aggregate_function_order_by (PARSER_CONTEXT * parser, PT_NO
       func_info_p->order_by->info.sort_spec.pos_descr.pos_no = 1;
       func_info_p->order_by->info.sort_spec.pos_descr.dom = pt_xasl_node_to_domain (parser, func_info_p->arg_list);
     }
-  else if ((func_info_p->function_type == PT_MEDIAN || func_info_p->function_type == PT_PERCENTILE_CONT)
+  else if ((func_info_p->function_type == PT_MEDIAN || func_info_p->function_type == PT_PERCENTILE_CONT
+	    || func_info_p->function_type == PT_PERCENTILE_DISC)
 	   && func_info_p->arg_list != NULL && func_info_p->order_by == NULL)
     {
       /* generate the sort spec for median.
-       * also for percentile_cont on a constant, since the grammar drops its ORDER BY. */
+       * also for percentile_cont and percentile_disc on a constant, since the grammar drops their ORDER BY. */
       sort_spec = parser_new_node (parser, PT_SORT_SPEC);
       if (sort_spec == NULL)
 	{
@@ -36127,6 +38332,103 @@ pt_to_instnum_pred (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * pred)
   return xasl;
 }
 
+/* what pt_find_dblink_missing_in_sq_cache_key () looks for */
+typedef struct sq_cache_dblink_info SQ_CACHE_DBLINK_INFO;
+struct sq_cache_dblink_info
+{
+  XASL_NODE *xasl;		/* the subquery to cache */
+  bool found;
+};
+
+/*
+ * pt_sq_cache_key_visits () - whether pt_make_sq_cache_key_struct () reaches target from xasl
+ *   return: true when it does
+ *   xasl (in): the subquery to cache, or a block under it
+ *   target (in): a query under the subquery
+ *
+ * Note: it must not follow a list that pt_make_sq_cache_key_struct () does not. A query counted as
+ *       visited by mistake would be cached with a key that misses its outer values.
+ */
+static bool
+pt_sq_cache_key_visits (XASL_NODE * xasl, const XASL_NODE * target)
+{
+  XASL_NODE *block;
+
+  if (xasl == target)
+    {
+      return true;
+    }
+  for (block = xasl->scan_ptr; block != NULL; block = block->next)
+    {
+      if (pt_sq_cache_key_visits (block, target))
+	{
+	  return true;
+	}
+    }
+  for (block = xasl->aptr_list; block != NULL; block = block->next)
+    {
+      if (pt_sq_cache_key_visits (block, target))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * pt_find_dblink_missing_in_sq_cache_key () - parser_walk_tree () callback of
+ *   pt_is_dblink_missing_in_sq_cache_key ()
+ *   arg (in/out): SQ_CACHE_DBLINK_INFO *
+ */
+static PT_NODE *
+pt_find_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  SQ_CACHE_DBLINK_INFO *info = (SQ_CACHE_DBLINK_INFO *) arg;
+  XASL_NODE *xasl;
+
+  if (!PT_IS_QUERY (node) || node->info.query.xasl == NULL)
+    {
+      return node;
+    }
+
+  xasl = (XASL_NODE *) node->info.query.xasl;
+  if (IS_CORR_DBLINK_XASL (xasl) || (IS_DBLINK_CURSOR_REWIND_XASL (xasl) && !pt_sq_cache_key_visits (info->xasl, xasl)))
+    {
+      info->found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_is_dblink_missing_in_sq_cache_key () - whether a DBLink query under a correlated subquery
+ *   uses an outer value that the cache key would not have. With such a key one outer row gets the
+ *   result of another.
+ *   return: true when the subquery must not be cached
+ *   node (in): the subquery
+ *   xasl (in): its XASL
+ *
+ * Note: an equality sent to the remote ("col = ?", XASL_CORR_DBLINK) is in no local predicate, so
+ *       the cache key never has its outer value. A condition that is not sent stays in the
+ *       predicates of the DBLink query (XASL_DBLINK_CURSOR_REWIND). The cache key has its outer
+ *       value only when it visits that query. In a nested subquery the DBLink query can be on the
+ *       aptr_list of an enclosing block, which the cache key does not visit. An uncorrelated DBLink
+ *       query has neither XASL flag and uses no outer value.
+ */
+static bool
+pt_is_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl)
+{
+  SQ_CACHE_DBLINK_INFO info = { xasl, false };
+  PT_NODE *next = node->next;
+
+  node->next = NULL;
+  (void) parser_walk_tree (parser, node, pt_find_dblink_missing_in_sq_cache_key, &info, NULL, NULL);
+  node->next = next;
+
+  return info.found;
+}
+
 /*
  * pt_prepare_corr_subquery_hash_result_cache ()
  * - Checks if the provided XASL node and its subqueries can be cached based on certain conditions related to predicates
@@ -36160,6 +38462,10 @@ pt_prepare_corr_subquery_hash_result_cache (PARSER_CONTEXT * parser, PT_NODE * n
     {
       return false;
     }
+  if (pt_is_dblink_missing_in_sq_cache_key (parser, node, xasl))
+    {
+      return false;
+    }
 
   regu_alloc (dbv_list);
   dbv_list->val = NULL;
@@ -36174,11 +38480,9 @@ pt_prepare_corr_subquery_hash_result_cache (PARSER_CONTEXT * parser, PT_NODE * n
 
   sq_key_struct = (SQ_KEY *) pt_alloc_packing_buf (sizeof (SQ_KEY));
   sq_key_struct->dbv_array = (DB_VALUE **) pt_alloc_packing_buf (n_elements * sizeof (DB_VALUE *));
-  sq_key_struct->domains = (TP_DOMAIN **) pt_alloc_packing_buf (n_elements * sizeof (TP_DOMAIN *));
   for (i = 0; i < n_elements; i++)
     {
       sq_key_struct->dbv_array[i] = dbv_list->val;
-      sq_key_struct->domains[i] = dbv_list->dom;
       dbv_list = dbv_list->next;
     }
   sq_key_struct->n_elements = n_elements;
@@ -36222,6 +38526,12 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
       xasl_src = (XASL_NODE *) p;
       if (xasl_src->bptr_list || xasl_src->dptr_list || xasl_src->fptr_list || xasl_src->connect_by_ptr)
 	{
+	  return ER_FAILED;
+	}
+      if (xasl_src->ordby_post_outptr_list)
+	{
+	  /* the items evaluated after the sort are not in outptr_list, and they hold a subquery correlated to the block,
+	   * which is in a dptr_list and is refused anyway */
 	  return ER_FAILED;
 	}
       spec = xasl_src->spec_list;
@@ -36568,8 +38878,8 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	}
       break;
     case SQ_TYPE_DBVAL:
-      /* a correlated constant regu: its value and its domain key the cache; the value is held as read, in the
-       * domain it is read in (the unpack finds its conversion, regu_produced_domain) */
+      /* a correlated constant regu: its value keys the cache (domain_key_values_identical () compares the values by
+       * their own types); the domain is kept with the value, as the other value lists keep it */
       if (key_struct)
 	{
 	  QPROC_DB_VALUE_LIST new_dbv, list_p;
@@ -36684,8 +38994,7 @@ pt_is_result_reuse_safe (PARSER_CONTEXT * parser, PT_NODE * tree)
 
 /*
  * pt_make_memoize_key () - CBRD-27993: the memoize key of an NL inner from the outer scans' column names its terms
- *   read: each name's slot is the one pt_attribute_to_regu () points the inner's terms at (its table's value list),
- *   with the domain the slot's producer writes (pt_list_reader_domain (), what regu_produced_domain () reads)
+ *   read: each name's slot is the one pt_attribute_to_regu () points the inner's terms at (its table's value list)
  *   return: the key (n_elements 0 for no name); NULL when a name has no such slot, so the inner is not memoized
  *   names (in): PT_NAME nodes of outer specs; a name repeated is one slot
  *   n_names (in): their count
@@ -36710,7 +39019,6 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
       return NULL;
     }
   key->dbv_array = NULL;
-  key->domains = NULL;
   key->n_elements = 0;
   if (n_names == 0)
     {
@@ -36718,8 +39026,7 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
     }
 
   key->dbv_array = (DB_VALUE **) pt_alloc_packing_buf (n_names * sizeof (DB_VALUE *));
-  key->domains = (TP_DOMAIN **) pt_alloc_packing_buf (n_names * sizeof (TP_DOMAIN *));
-  if (key->dbv_array == NULL || key->domains == NULL)
+  if (key->dbv_array == NULL)
     {
       return NULL;
     }
@@ -36743,8 +39050,8 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
 	  return NULL;
 	}
       domain = pt_list_reader_domain (parser, table_info->class_spec, index, name);
-      /* shortcut: a CTE column NULL-typed until its producer is made gets its domain after this
-       * (pt_note_cte_null_reader ()), such an inner is not memoized; key it once the readers patch key domains */
+      /* a CTE column NULL-typed until its producer is made (pt_note_cte_null_reader ()): its type is decided after
+       * this, so such an inner is not memoized, keeping memoize to keys whose type is known here */
       if (domain == NULL || TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
 	{
 	  return NULL;
@@ -36757,7 +39064,6 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
 	  continue;
 	}
       key->dbv_array[n] = dbval;
-      key->domains[n] = domain;
       n++;
     }
   key->n_elements = n;
@@ -36797,7 +39103,7 @@ pt_find_group_key_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * group
 	}
 
       /* brute method, compare printed trees */
-      if (pt_str_compare (str_select, str_group, CASE_INSENSITIVE) == 0)
+      if (pt_str_compare_print (str_select, str_group) == 0)
 	{
 	  return i;
 	}
@@ -36877,7 +39183,9 @@ pt_check_analytic_limit_optimization (XASL_NODE * xasl, ANALYTIC_EVAL_TYPE * eva
       return NO_ERROR;
     }
 
-  if (eval_list == NULL)
+  /* the scan evaluates the first eval list only (qexec_analytic_eval_in_processing ()); the others are evaluated
+   * while they are sorted, which the limit optimization skips */
+  if (eval_list == NULL || eval_list->next != NULL)
     {
       return NO_ERROR;
     }
@@ -36929,6 +39237,9 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
   QO_ENV *env = NULL;
   QO_INDEX_ENTRY *index_entry;
   QO_SEGMENT *seg;
+  QO_PLAN *inner;
+  QO_NODE *inner_node;
+  BITSET_ITERATOR iter;
   PT_NODE *attr, *node;
   int i, seg_idx, covered_count = 0;
   bool is_desc, is_desc_index;
@@ -36965,11 +39276,19 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
       return pt_count_analytic_covered_sort_list (parser, qo_plan->plan_un.sort.subplan, eval, info);
 
     case QO_PLANTYPE_JOIN:
-      /* an inner that scans a class hierarchy class by class reads each class over the whole outer scan
-       * (qexec_next_scan_block_iterations ()) */
-      if (!QO_IS_NL_JOIN (qo_plan) || qo_nl_inner_scans_per_class (qo_plan->plan_un.join.inner))
+      if (!QO_IS_NL_JOIN (qo_plan))
 	{
 	  return 0;
+	}
+      /* an inner scanned one class at a time runs the outer scan again for each class */
+      inner = qo_plan->plan_un.join.inner;
+      for (i = bitset_iterate (&(inner->info->nodes), &iter); i != -1; i = bitset_next_member (&iter))
+	{
+	  inner_node = QO_ENV_NODE (inner->info->env, i);
+	  if (QO_NODE_IS_CLASS_HIERARCHY (inner_node) && !qo_nl_inner_partitions_walk_per_row (inner_node))
+	    {
+	      return 0;
+	    }
 	}
       return pt_count_analytic_covered_sort_list (parser, qo_plan->plan_un.join.outer, eval, info);
 
@@ -36982,7 +39301,9 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
   assert (qo_plan->plan_un.scan.index->head);
   index_entry = qo_plan->plan_un.scan.index->head;
 
-  is_desc_index = qo_plan->info->env->pt_tree->info.query.q.select.hint & PT_HINT_USE_IDX_DESC;
+  /* the direction pt_gen_optimized_plan () gives the scan: NO_DESC_IDX clears what USE_DESC_IDX sets */
+  is_desc_index = ((qo_plan->info->env->pt_tree->info.query.q.select.hint & PT_HINT_USE_IDX_DESC) != 0
+		   && (qo_plan->info->env->pt_tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC) == 0);
 
   sort_list = eval->sort_list;
   /* the order a key list is read in keeps one bit per sort column (INDX_INFO.analytic_desc_cols) */
@@ -37087,7 +39408,7 @@ pt_is_shareable_groupby_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *
       {
 	PT_OP_TYPE op = node->info.expr.op;
 
-	if (PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node)	/* RAND / DRAND / RANDOM / DRANDOM / SYS_GUID */
+	if (PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node)	/* RAND / RANDOM families, UUID, SYS_GUID, serial */
 	    || PT_IS_SERIAL (op)	/* NEXT VALUE / CURRENT VALUE */
 	    || PT_IS_NUMBERING_AFTER_EXECUTION (op)	/* INST_NUM / ROWNUM / ORDERBY_NUM */
 	    || op == PT_INCR || op == PT_DECR

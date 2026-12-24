@@ -43,6 +43,7 @@
 #include "string_opfunc.h"
 #include "set_object.h"
 #include "intl_support.h"
+#include "internal_lob_marker.h"
 #include "virtual_object.h"
 #include "object_primitive.h"
 #include "object_template.h"
@@ -299,6 +300,32 @@ pt_add_type_to_set (PARSER_CONTEXT * parser, const PT_NODE * typs, PT_NODE ** se
 
 		      found = true;
 		    }
+		  else if (typ == PT_TYPE_VARCHAR || typ == PT_TYPE_VARBIT)
+		    {
+		      /* one entry stands for every element of the type: keep the longest length, a length that is not
+		       * fixed (TP_FLOATING_PRECISION_VALUE) the longest. The set's element domain is made from it
+		       * (pt_coerce_range_expr_arguments ()), and the length of the first element fails to coerce a longer
+		       * one (CBRD-28566). An element with no data_type (SESSIONTIMEZONE (), a LIKE bound of a column, ...)
+		       * has no length, and the entry made from one has precision 0: both are not fixed, as precision 0 is
+		       * to the domain layer, or the next element's length narrows them */
+		      int typs_prec;
+
+		      typs_prec = (typs->data_type != NULL) ? typs->data_type->info.data_type.precision : 0;
+		      if (typs_prec == 0)
+			{
+			  typs_prec = TP_FLOATING_PRECISION_VALUE;
+			}
+		      if (s->info.data_type.precision == 0)
+			{
+			  s->info.data_type.precision = TP_FLOATING_PRECISION_VALUE;
+			}
+		      if (s->info.data_type.precision != TP_FLOATING_PRECISION_VALUE
+			  && (typs_prec == TP_FLOATING_PRECISION_VALUE || s->info.data_type.precision < typs_prec))
+			{
+			  s->info.data_type.precision = typs_prec;
+			}
+		      found = true;
+		    }
 		  else if (typ == PT_TYPE_NUMERIC)
 		    {
 		      if (s->info.data_type.precision < typs->data_type->info.data_type.precision
@@ -518,6 +545,7 @@ pt_sm_attribute_default_value_to_node (PARSER_CONTEXT * parser, const SM_ATTRIBU
   PT_NODE *result;
   const SM_DEFAULT_VALUE *default_value;
   PT_NODE *data_type;
+  DB_DOMAIN *expr_domain;
 
   if (sm_attr == NULL)
     {
@@ -531,15 +559,33 @@ pt_sm_attribute_default_value_to_node (PARSER_CONTEXT * parser, const SM_ATTRIBU
       return NULL;
     }
 
-  if (default_value->default_expr.default_expr_type != DB_DEFAULT_NONE)
+  /* a residual DEFAULT hands the omitted column a copy of its rehydrated expression, evaluated when the
+   * statement runs; a literal or Expression-Derived Literal rebuilds from its stored value */
+  if (DB_IS_RESIDUAL_DEFAULT_EXPR (&default_value->default_expr))
     {
-      /* the type checking types the expression as what it makes (SYS_TIMESTAMP for a DATETIME attribute makes a
-       * TIMESTAMP), which the insert converts into the attribute's domain */
-      result = pt_make_default_value_tree_from_default_expr (parser, &default_value->default_expr);
-      if (!result)
+      result = pt_cdt_registry_tree_copy (parser, sm_attr, NULL, NULL);
+      if (result == NULL)
 	{
-	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return NULL;
 	}
+
+      /* the expression keeps its own type, so a cast gives its value the type of the attribute */
+      expr_domain = pt_node_to_db_domain (parser, result, NULL);
+      if (expr_domain == NULL || tp_domain_cache (expr_domain) != sm_attr->domain)
+	{
+	  data_type = pt_domain_to_data_type (parser, sm_attr->domain);
+	  if (data_type != NULL)
+	    {
+	      result = pt_wrap_with_cast_op (parser, result, data_type->type_enum, 0, 0, data_type);
+	      parser_free_tree (parser, data_type);
+	    }
+	  if (data_type == NULL || result == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "allocate new node");
+	      return NULL;
+	    }
+	}
+
       return result;
     }
 
@@ -918,8 +964,8 @@ pt_dbval_to_value (PARSER_CONTEXT * parser, const DB_VALUE * val)
 	}
       break;
 
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
       {
 	DB_ELO *db_elo;
 
@@ -933,9 +979,85 @@ pt_dbval_to_value (PARSER_CONTEXT * parser, const DB_VALUE * val)
 	      }
 	  }
 
-	result->type_enum = db_type == DB_TYPE_BLOB ? PT_TYPE_BLOB : PT_TYPE_CLOB;
+	result->type_enum = db_type == DB_TYPE_BFILE ? PT_TYPE_BFILE : PT_TYPE_CFILE;
       }
       break;
+
+    case DB_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      {
+	bytes = db_get_string (val);
+	size = db_get_string_size (val);
+	result->info.value.data_value.str = pt_append_bytes (parser, NULL, bytes, size);
+	result->info.value.data_value.str->length = size;
+	result->info.value.string_type = ' ';
+	result->data_type = parser_new_node (parser, PT_DATA_TYPE);
+	if (result->data_type == NULL)
+	  {
+	    parser_free_node (parser, result);
+	    result = NULL;
+	  }
+	else
+	  {
+	    result->data_type->type_enum = result->type_enum;
+	    result->data_type->info.data_type.precision = db_value_precision (val);
+	    result->data_type->info.data_type.units = db_get_string_codeset (val);
+	    result->data_type->info.data_type.collation_id = db_get_string_collation (val);
+	    assert (result->data_type->info.data_type.collation_id >= 0);
+	  }
+	break;
+      }
+    case DB_TYPE_BLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      {
+	int max_length = 0;
+	char *printed_bit = NULL;
+
+	size = 0;
+	bytes = db_get_bit (val, &size);
+	max_length = ((size + 3) / 4) + 4;
+	printed_bit = (char *) db_private_alloc (NULL, max_length);
+	if (printed_bit == NULL)
+	  {
+	    PT_ERRORm (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	    parser_free_node (parser, result);
+	    result = NULL;
+	    break;
+	  }
+	if (db_bit_string (val, "%X", printed_bit, max_length) != NO_ERROR)
+	  {
+	    db_private_free_and_init (NULL, printed_bit);
+	    PT_ERRORmf (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DATA_OVERFLOW_ON,
+			pt_show_type_enum (PT_TYPE_BIT));
+	    parser_free_node (parser, result);
+	    result = NULL;
+	    break;
+	  }
+
+	/* get the printed size */
+	size = strlen (printed_bit);
+
+	result->info.value.string_type = 'X';
+	result->info.value.data_value.str = pt_append_bytes (parser, NULL, printed_bit, size);
+
+	db_private_free_and_init (NULL, printed_bit);
+
+	result->info.value.data_value.str->length = size;
+
+	result->data_type = parser_new_node (parser, PT_DATA_TYPE);
+	if (result->data_type == NULL)
+	  {
+	    parser_free_node (parser, result);
+	    result = NULL;
+	  }
+	else
+	  {
+	    result->data_type->type_enum = result->type_enum;
+	    result->data_type->info.data_type.precision = db_value_precision (val);
+	    result->data_type->info.data_type.units = db_get_string_codeset (val);
+	  }
+	break;
+      }
 
     case DB_TYPE_ENUMERATION:
       bytes = db_get_enum_string (val);
@@ -1108,6 +1230,7 @@ pt_value_to_db (PARSER_CONTEXT * parser, PT_NODE * value)
   if (value->node_type == PT_HOST_VAR && value->info.host_var.var_type == PT_HOST_IN)
     {
       DB_DOMAIN *hv_dom;
+      int internal_lob_marker = DB_VALUE_INTERNAL_LOB_MARKER_NONE;
 
       db_value = pt_host_var_db_value (parser, value);
 
@@ -1122,8 +1245,9 @@ pt_value_to_db (PARSER_CONTEXT * parser, PT_NODE * value)
       if (db_value)
 	{
 	  const DB_TYPE bound_type = DB_VALUE_DOMAIN_TYPE (db_value);
-	  char name[256];
+	  TP_DOMAIN_STATUS status;
 
+	  internal_lob_marker = db_value_get_internal_lob_marker (db_value);
 	  if (value->type_enum != PT_TYPE_NONE && value->type_enum != PT_TYPE_NULL && value->type_enum != PT_TYPE_MAYBE
 	      && value->type_enum != PT_TYPE_NUMERIC
 	      && value->type_enum != PT_TYPE_CHAR && value->type_enum != PT_TYPE_VARCHAR
@@ -1134,13 +1258,13 @@ pt_value_to_db (PARSER_CONTEXT * parser, PT_NODE * value)
 	       * and the host variable provided by the user */
 
 	      hv_dom = tp_domain_cache (hv_dom);
-	      if (!hv_dom	/* must be cached before use! */
-		  || tp_value_cast (db_value, db_value, hv_dom, false) != DOMAIN_COMPATIBLE)
+	      /* must be cached before use! */
+	      status = hv_dom ? tp_value_cast (db_value, db_value, hv_dom, false) : DOMAIN_INCOMPATIBLE;
+	      if (status != DOMAIN_COMPATIBLE)
 		{
-		  PT_ERRORmf2 (parser, value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			       "host var", pt_host_var_coerce_target (parser, value->info.host_var.index, bound_type,
-								      pt_node_to_db_domain_name (value), name,
-								      sizeof (name)));
+		  pt_host_var_coerce_error (parser, value, status,
+					    hv_dom ? TP_DOMAIN_TYPE (hv_dom) : DB_TYPE_NULL,
+					    value->info.host_var.index, bound_type, pt_node_to_db_domain_name (value));
 		  return NULL;
 		}
 
@@ -1176,14 +1300,12 @@ pt_value_to_db (PARSER_CONTEXT * parser, PT_NODE * value)
 			  /* to prevent padding, skip these cases */
 			}
 		      /* cast db_value */
-		      else if (tp_value_cast_preserve_domain (db_value, db_value, value->expected_domain, false, true)
-			       != DOMAIN_COMPATIBLE)
+		      else if ((status = tp_value_cast_preserve_domain (db_value, db_value, value->expected_domain,
+									false, true)) != DOMAIN_COMPATIBLE)
 			{
-			  PT_ERRORmf2 (parser, value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-				       "host var", pt_host_var_coerce_target (parser, value->info.host_var.index,
-									      bound_type,
-									      pr_type_name (expected_db_type), name,
-									      sizeof (name)));
+			  pt_host_var_coerce_error (parser, value, status, expected_db_type,
+						    value->info.host_var.index, bound_type,
+						    pr_type_name (expected_db_type));
 			  return NULL;
 			}
 		    }
@@ -1201,13 +1323,14 @@ pt_value_to_db (PARSER_CONTEXT * parser, PT_NODE * value)
 		    }
 		  hv_dom = pt_node_to_db_domain (parser, value, NULL);
 		  hv_dom = tp_domain_cache (hv_dom);
-		  if (!hv_dom	/* domain must be cached before use! */
-		      || tp_value_coerce (db_value, db_value, hv_dom) != DOMAIN_COMPATIBLE)
+		  /* domain must be cached before use! */
+		  status = hv_dom ? tp_value_coerce (db_value, db_value, hv_dom) : DOMAIN_INCOMPATIBLE;
+		  if (status != DOMAIN_COMPATIBLE)
 		    {
-		      PT_ERRORmf2 (parser, value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-				   "host var", pt_host_var_coerce_target (parser, value->info.host_var.index,
-									  bound_type, pt_node_to_db_domain_name (value),
-									  name, sizeof (name)));
+		      pt_host_var_coerce_error (parser, value, status,
+						hv_dom ? TP_DOMAIN_TYPE (hv_dom) : DB_TYPE_NULL,
+						value->info.host_var.index, bound_type,
+						pt_node_to_db_domain_name (value));
 		      return NULL;
 		    }
 		  value->expected_domain = hv_dom;
@@ -1232,6 +1355,10 @@ pt_value_to_db (PARSER_CONTEXT * parser, PT_NODE * value)
 	  return NULL;
 	}
 
+      if (internal_lob_marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+	{
+	  db_value_mark_internal_lob (db_value, internal_lob_marker);
+	}
       return db_value;
     }
   else if (value->node_type == PT_NAME && value->info.name.meta_class == PT_PARAMETER)
@@ -1535,6 +1662,13 @@ pt_type_enum_to_db_domain_name (const PT_TYPE_ENUM t)
       name = "bit varying";
       break;
 
+    case PT_TYPE_BFILE:
+      name = "bfile";
+      break;
+    case PT_TYPE_CFILE:
+      name = "cfile";
+      break;
+
     case PT_TYPE_BLOB:
       name = "blob";
       break;
@@ -1605,8 +1739,8 @@ pt_type_enum_to_db_domain (const PT_TYPE_ENUM t)
     case DB_TYPE_DATETIMETZ:
       retval = tp_domain_construct (domain_type, NULL, DB_DATETIMETZ_PRECISION, DB_DATETIME_DECIMAL_SCALE, NULL);
       break;
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
     case DB_TYPE_SUB:
     case DB_TYPE_POINTER:
     case DB_TYPE_ERROR:
@@ -1632,6 +1766,12 @@ pt_type_enum_to_db_domain (const PT_TYPE_ENUM t)
     case DB_TYPE_VARBIT:
       /* Note that we assume that some other force is going to come in and repair the precision of the destination of
        * this domain is for the schema manager.  Might be a problem . . . */
+      retval = tp_domain_construct (domain_type, NULL, TP_FLOATING_PRECISION_VALUE, 0, NULL);
+      break;
+
+    case DB_TYPE_BLOB:
+    case DB_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
       retval = tp_domain_construct (domain_type, NULL, TP_FLOATING_PRECISION_VALUE, 0, NULL);
       break;
 
@@ -1842,8 +1982,8 @@ pt_data_type_to_db_domain (PARSER_CONTEXT * parser, PT_NODE * dt, const char *cl
     case DB_TYPE_INTEGER:
     case DB_TYPE_FLOAT:
     case DB_TYPE_DOUBLE:
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
     case DB_TYPE_TIME:
     case DB_TYPE_TIMESTAMP:
     case DB_TYPE_TIMESTAMPTZ:
@@ -1925,6 +2065,21 @@ pt_data_type_to_db_domain (PARSER_CONTEXT * parser, PT_NODE * dt, const char *cl
     case DB_TYPE_VARBIT:
       precision = dt->info.data_type.precision;
       codeset = dt->info.data_type.units;
+      break;
+
+    case DB_TYPE_BLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      precision = dt->info.data_type.precision;
+      codeset = dt->info.data_type.units;
+      break;
+
+    case DB_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      precision = dt->info.data_type.precision;
+      codeset = dt->info.data_type.units;
+      collation_id = dt->info.data_type.collation_id;
+      assert (collation_id >= -1);
+      collation_flag = dt->info.data_type.collation_flag;
       break;
 
     case DB_TYPE_NUMERIC:
@@ -2069,8 +2224,8 @@ pt_node_data_type_to_db_domain (PARSER_CONTEXT * parser, PT_NODE * dt, PT_TYPE_E
     case DB_TYPE_INTEGER:
     case DB_TYPE_FLOAT:
     case DB_TYPE_DOUBLE:
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
     case DB_TYPE_TIME:
     case DB_TYPE_TIMESTAMP:
     case DB_TYPE_TIMESTAMPTZ:
@@ -2141,6 +2296,15 @@ pt_node_data_type_to_db_domain (PARSER_CONTEXT * parser, PT_NODE * dt, PT_TYPE_E
     case DB_TYPE_CHAR:
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
+      precision = dt->info.data_type.precision;
+      codeset = dt->info.data_type.units;
+      collation_id = dt->info.data_type.collation_id;
+      collation_flag = dt->info.data_type.collation_flag;
+      break;
+
+    case DB_TYPE_BLOB:
+    case DB_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
       precision = dt->info.data_type.precision;
       codeset = dt->info.data_type.units;
       collation_id = dt->info.data_type.collation_id;
@@ -2442,6 +2606,14 @@ pt_type_enum_to_db (const PT_TYPE_ENUM t)
       db_type = DB_TYPE_RESULTSET;
       break;
 
+    case PT_TYPE_BFILE:
+      db_type = DB_TYPE_BFILE;
+      break;
+
+    case PT_TYPE_CFILE:
+      db_type = DB_TYPE_CFILE;
+      break;
+
     case PT_TYPE_BLOB:
       db_type = DB_TYPE_BLOB;
       break;
@@ -2713,6 +2885,12 @@ pt_db_to_type_enum (const DB_TYPE t)
     case DB_TYPE_RESULTSET:
       pt_type = PT_TYPE_RESULTSET;
       break;
+    case DB_TYPE_BFILE:
+      pt_type = PT_TYPE_BFILE;
+      break;
+    case DB_TYPE_CFILE:
+      pt_type = PT_TYPE_CFILE;
+      break;
     case DB_TYPE_BLOB:
       pt_type = PT_TYPE_BLOB;
       break;
@@ -2876,8 +3054,8 @@ pt_bind_helper (PARSER_CONTEXT * parser, PT_NODE * node, DB_VALUE * val, int *da
     case DB_TYPE_DATETIME:
     case DB_TYPE_DATETIMETZ:
     case DB_TYPE_DATETIMELTZ:
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
     case DB_TYPE_RESULTSET:
       /*
        * Nothing more to do for these guys; their type is completely
@@ -2944,6 +3122,20 @@ pt_bind_helper (PARSER_CONTEXT * parser, PT_NODE * node, DB_VALUE * val, int *da
 	}
       break;
 
+    case DB_TYPE_BLOB:
+    case DB_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      dt = parser_new_node (parser, PT_DATA_TYPE);
+      if (dt)
+	{
+	  dt->type_enum = node->type_enum;
+	  dt->info.data_type.precision = DB_VALUE_PRECISION (val);
+	  dt->info.data_type.units = (int) db_get_string_codeset (val);
+	  dt->info.data_type.collation_id = (int) db_get_string_collation (val);
+	  assert (!TP_IS_CHAR_TYPE (val_type) || dt->info.data_type.collation_id >= 0);
+	}
+      break;
+
     case DB_TYPE_ENUMERATION:
       dt = NULL;
       break;
@@ -2990,6 +3182,12 @@ pt_bind_helper (PARSER_CONTEXT * parser, PT_NODE * node, DB_VALUE * val, int *da
     {
       if (node)
 	{
+	  /* CBRD-27976: a node typed before has one, as a host variable of a statement copied and bound for one
+	   * execution, or a call whose result is bound at each execution */
+	  if (node->data_type != NULL)
+	    {
+	      parser_free_tree (parser, node->data_type);
+	    }
 	  node->data_type = dt;
 	  *data_type_added = 1;
 	}
@@ -3131,6 +3329,35 @@ pt_host_var_coerce_target (const PARSER_CONTEXT * parser, int index, DB_TYPE typ
 }
 
 /*
+ * pt_host_var_coerce_error () - report that the value of a host variable did not convert to its target type
+ *   parser(in): parser context
+ *   node(in): the host variable, or NULL
+ *   status(in): how the conversion failed; DOMAIN_ERROR is an error set by the conversion, not a type conflict
+ *   target_type(in): the type converted to
+ *   index(in): the host variable's index
+ *   value_type(in): the type of the bound value
+ *   target(in): the name of the target type in the message
+ *
+ * Note: a value converted to BFILE/CFILE gets a LOB file; when the file cannot be made (e.g. the LOB directory is
+ *   missing), the external storage error says why, not that the value cannot be coerced (CBRD-28899)
+ */
+void
+pt_host_var_coerce_error (PARSER_CONTEXT * parser, PT_NODE * node, TP_DOMAIN_STATUS status, DB_TYPE target_type,
+			  int index, DB_TYPE value_type, const char *target)
+{
+  char name[256];
+
+  if (status == DOMAIN_ERROR && TP_IS_LOBFILE_TYPE (target_type) && ER_IS_ES_ERROR (er_errid ()))
+    {
+      PT_ERRORc (parser, node, er_msg ());
+      return;
+    }
+
+  PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
+	       pt_host_var_coerce_target (parser, index, value_type, target, name, sizeof (name)));
+}
+
+/*
  * pt_cast_bind_copy_value () - CBRD-27583: the value a bind copy's position reads, the bound value cast
  *   into the column's CHAR(n) as the reduction of a literal casts it (qo_reduce_equality_terms): a value longer than
  *   the column, a string or the text of a number or a date, is cut, which the reduced term, still ANDed, rejects.
@@ -3173,10 +3400,8 @@ pt_set_derived_host_variable (PARSER_CONTEXT * parser, int index, const DB_VALUE
   if (status != DOMAIN_COMPATIBLE)
     {
       const char *target = pt_type_enum_to_db_domain_name (pt_db_to_type_enum (TP_DOMAIN_TYPE (domain)));
-      char name[256];
-      PT_ERRORmf2 (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
-		   pt_host_var_coerce_target (parser, index, DB_VALUE_DOMAIN_TYPE (source), target, name,
-					      sizeof (name)));
+      pt_host_var_coerce_error (parser, NULL, status, TP_DOMAIN_TYPE (domain), index,
+				DB_VALUE_DOMAIN_TYPE (source), target);
       return ER_FAILED;
     }
   if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (domain)) && TP_DOMAIN_TYPE (domain) != DB_VALUE_DOMAIN_TYPE (source)
@@ -3342,6 +3567,30 @@ pt_host_var_format_differs (const PARSER_CONTEXT * parser, int index, const DB_V
  * 	Its purpose is to hide the internal structure for portability and
  * 	maintainability of applications.
  */
+/*
+ * pt_host_var_is_internal_lob_transport () - Is this BLOB/CLOB host value still a transport envelope?
+ *   return: true for an upload token, a pending client stream, a file source, a DML slot or a scalar stream
+ *   value(in): bound host variable value
+ *
+ * Such a value has no content yet; only a LOB-typed target knows how to consume the envelope.
+ */
+static bool
+pt_host_var_is_internal_lob_transport (const DB_VALUE * value)
+{
+  DB_TYPE type;
+
+  if (value == NULL || DB_IS_NULL (value))
+    {
+      return false;
+    }
+  type = DB_VALUE_TYPE (value);
+  if (type != DB_TYPE_BLOB && type != DB_TYPE_CLOB)
+    {
+      return false;
+    }
+  return internal_lob_marker_is_unresolved_transport (db_value_get_internal_lob_marker (value));
+}
+
 void
 pt_set_host_variables (PARSER_CONTEXT * parser, int count, DB_VALUE * values)
 {
@@ -3404,6 +3653,15 @@ pt_set_host_variables (PARSER_CONTEXT * parser, int count, DB_VALUE * values)
 	  parser->flag.bind_signature_changed = 1;
 	  pr_clone_value (val, hv);
 	}
+      else if (pt_host_var_is_internal_lob_transport (val) && !TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (hv_dom)))
+	{
+	  /* A host value that is still an Internal LOB transport envelope carries no content: outside a LOB-typed
+	   * target it cannot be streamed and the cast below would take the envelope text for the value. */
+	  typ = TP_DOMAIN_TYPE (hv_dom);
+	  PT_ERRORmf2 (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
+		       pt_type_enum_to_db_domain_name (pt_db_to_type_enum (typ)));
+	  return;
+	}
       else if (TP_DOMAIN_TYPE (hv_dom) == DB_TYPE_UNKNOWN || hv_dom->type->id == DB_TYPE_ENUMERATION)
 	{
 	  pr_clone_value (val, hv);
@@ -3412,13 +3670,12 @@ pt_set_host_variables (PARSER_CONTEXT * parser, int count, DB_VALUE * values)
 	{
 	  DB_TYPE val_type = db_value_type (val);
 
-	  if (tp_value_cast_preserve_domain (val, hv, hv_dom, false, true) != DOMAIN_COMPATIBLE)
+	  TP_DOMAIN_STATUS status = tp_value_cast_preserve_domain (val, hv, hv_dom, false, true);
+	  if (status != DOMAIN_COMPATIBLE)
 	    {
-	      char name[256];
 	      typ = TP_DOMAIN_TYPE (hv_dom);
 	      const char *target = pt_type_enum_to_db_domain_name (pt_db_to_type_enum (typ));
-	      PT_ERRORmf2 (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
-			   pt_host_var_coerce_target (parser, i, val_type, target, name, sizeof (name)));
+	      pt_host_var_coerce_error (parser, NULL, status, typ, i, val_type, target);
 	      return;
 	    }
 	  if (TP_IS_CHAR_TYPE (hv_dom->type->id) && !pt_host_var_is_assignment (parser, i))
@@ -4050,20 +4307,155 @@ pt_db_value_initialize (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * db_
       *more_type_info_needed = (value->data_type == NULL);
       break;
 
+    case PT_TYPE_BFILE:
+      /* db_make_bfile (db_value, (DB_ELO *)value->info.value.data_value.elo); */
+      db_make_elo (db_value, DB_TYPE_BFILE, &value->info.value.data_value.elo);
+      db_value->domain.general_info.type = DB_TYPE_BFILE;
+      value->info.value.db_value_is_in_workspace = false;
+      break;
+
+    case PT_TYPE_CFILE:
+      /* db_make_cfile (db_value, (DB_ELO *)value->info.value.data_value.elo); */
+      db_make_elo (db_value, DB_TYPE_CFILE, &value->info.value.data_value.elo);
+      db_value->domain.general_info.type = DB_TYPE_CFILE;
+      value->info.value.db_value_is_in_workspace = false;
+      break;
+
     case PT_TYPE_BLOB:
-      /* db_make_blob (db_value, (DB_ELO *)value->info.value.data_value.elo); */
-      db_make_elo (db_value, DB_TYPE_BLOB, &value->info.value.data_value.elo);
-      db_value->domain.general_info.type = DB_TYPE_BLOB;
-      value->info.value.db_value_is_in_workspace = false;
-      break;
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      {
+	const PARSER_VARCHAR *s = value->info.value.data_value.str;
 
+	if (s == NULL)
+	  {
+	    /* keep the BLOB type as the CLOB case below does: db_make_null () would retype the value to NULL */
+	    db_value_domain_init (db_value, DB_TYPE_BLOB, DB_MAX_LOB_PRECISION, 0);
+	    db_value->domain.general_info.is_null = 1;
+	    value->info.value.db_value_is_in_workspace = false;
+	    *more_type_info_needed = (value->data_type == NULL);
+	    break;
+	  }
+
+	/* a literal holds at most DB_MAX_LOB_PRECISION bits; larger values come from a file (BLOB_FROM_FILE etc.) */
+	{
+	  DB_BIGINT literal_bits = (value->info.value.string_type == 'B') ? (DB_BIGINT) s->length
+	    : (value->info.value.string_type == 'X') ? (DB_BIGINT) s->length * 4 : (DB_BIGINT) s->length * 8;
+
+	  if (literal_bits > (DB_BIGINT) DB_MAX_LOB_PRECISION)
+	    {
+	      PT_ERRORm (parser, value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_BLOB_LITERAL_TOO_LONG);
+	      return NULL;
+	    }
+	}
+
+	if (value->info.value.string_type == 'B')
+	  {
+	    src_length = s->length;
+	    dst_length = (src_length + 7) / 8;
+	    bstring = (char *) db_private_alloc (NULL, dst_length + 1);
+	    if (!bstring)
+	      {
+		return NULL;
+	      }
+
+	    bits_converted = qstr_bit_to_bin (bstring, dst_length, (char *) s->bytes, src_length);
+	    if (bits_converted != src_length)
+	      {
+		db_private_free_and_init (NULL, bstring);
+		PT_ERRORmf (parser, value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INVALID_BITSTRING,
+			    pt_short_print (parser, value));
+		return NULL;
+	      }
+
+	    db_make_blob (db_value, DB_MAX_LOB_PRECISION, bstring, src_length /* bits */ );
+	    db_value->need_clear = true;
+	    value->info.value.db_value_is_in_workspace = true;
+	  }
+	else if (value->info.value.string_type == 'X')
+	  {
+	    src_length = s->length;
+	    dst_length = (src_length + 1) / 2;
+	    bstring = (char *) db_private_alloc (NULL, dst_length + 1);
+	    if (!bstring)
+	      {
+		return NULL;
+	      }
+
+	    bits_converted = qstr_hex_to_bin (bstring, dst_length, (char *) s->bytes, src_length);
+	    if (bits_converted != src_length)
+	      {
+		db_private_free_and_init (NULL, bstring);
+		PT_ERRORmf (parser, value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INVALID_BITSTRING,
+			    pt_short_print (parser, value));
+		return NULL;
+	      }
+
+	    db_make_blob (db_value, DB_MAX_LOB_PRECISION, bstring, src_length * 4 /* bits */ );
+	    db_value->need_clear = true;
+	    value->info.value.db_value_is_in_workspace = true;
+	  }
+	else
+	  {
+	    const int len = s->length;
+	    char *buf = (char *) db_private_alloc (NULL, len + 1);
+	    if (buf == NULL)
+	      {
+		return NULL;
+	      }
+	    if (len > 0)
+	      {
+		memcpy (buf, s->bytes, len);
+	      }
+	    buf[len] = '\0';
+
+	    db_make_blob (db_value, DB_MAX_LOB_PRECISION, buf, len * 8 /* bits */ );
+	    db_value->need_clear = true;
+	    value->info.value.db_value_is_in_workspace = true;
+	  }
+
+	db_value_alter_type (db_value, pt_type_enum_to_db (value->type_enum));
+	*more_type_info_needed = (value->data_type == NULL);
+	break;
+      }
     case PT_TYPE_CLOB:
-      /* db_make_clob (db_value, (DB_ELO *)value->info.value.data_value.elo); */
-      db_make_elo (db_value, DB_TYPE_CLOB, &value->info.value.data_value.elo);
-      db_value->domain.general_info.type = DB_TYPE_CLOB;
-      value->info.value.db_value_is_in_workspace = false;
-      break;
+      {
+	const PARSER_VARCHAR *s = value->info.value.data_value.str;
 
+	if (s == NULL)
+	  {
+	    db_value_domain_init (db_value, DB_TYPE_CLOB, DB_MAX_LOB_PRECISION, 0);
+	    db_value->domain.general_info.is_null = 1;
+	    value->info.value.db_value_is_in_workspace = false;
+	    *more_type_info_needed = (value->data_type == NULL);
+	    break;
+	  }
+
+	/* a literal holds at most DB_MAX_LOB_PRECISION bytes; larger values come from a file (CLOB_FROM_FILE etc.) */
+	if (s->length > DB_MAX_LOB_PRECISION)
+	  {
+	    PT_ERRORm (parser, value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CLOB_LITERAL_TOO_LONG);
+	    return NULL;
+	  }
+
+	int len = s->length;
+	char *buf = (char *) db_private_alloc (NULL, len + 1);
+	if (buf == NULL)
+	  {
+	    return NULL;
+	  }
+	if (len > 0)
+	  {
+	    memcpy (buf, s->bytes, len);
+	  }
+	buf[len] = '\0';
+
+	db_make_clob (db_value, DB_MAX_LOB_PRECISION, buf, len);
+
+	db_value->need_clear = true;
+	value->info.value.db_value_is_in_workspace = true;
+	*more_type_info_needed = (value->data_type == NULL);
+	break;
+      }
     case PT_TYPE_COMPOUND:
       PT_ERRORm (parser, value, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_UNIMPLEMENTED_CONV);
       return (DB_VALUE *) NULL;

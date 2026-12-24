@@ -56,12 +56,13 @@ namespace cubquery
   struct aggregate_hash_value
   {
     int curr_size;		/* last computed size of structure */
-    int tuple_count;		/* # of tuples aggregated in structure */
+    INT64 tuple_count;		/* # of tuples aggregated in structure (a partial result spilled to a list carries it as a BIGINT) */
     int func_count;		/* # of functions (i.e. accumulators) */
+    int batch_mark;		/* the page batch GROUP BY node's flush numbers its groups through this; valid only when
+				 * the flush's own array points back at the group (qexec_batch_gby_flush ()) */
     struct agg_group_slab *slab;	/* the slab block this group lives in (key and value in one), or NULL */
-    int batch_slot;		/* the page batch GROUP BY node's cache slot that named this group last, or -1; a hint
-				 * only, checked against the slot's own value pointer (qexec_batch_gby_consume ()) */
-    unsigned int key_hash;	/* its key's qdata_hash_agg_hkey (), set by the row path's table that made it */
+    int batch_slot;		/* the page batch GROUP BY node's index slot that named this group last, or -1; a hint
+				 * only, checked against the slot's own table entry (qexec_batch_gby_consume ()) */
     cubxasl::aggregate_accumulator *accumulators;	/* function accumulators */
     qfile_tuple_record first_tuple;	/* first aggregated tuple */
   };
@@ -75,6 +76,10 @@ namespace cubquery
     db_value **values;		/* value array */
     const tp_domain **compares;	/* the context's key_compares (NULL: the values compare): the keys mht compares
 				 * carry them */
+    unsigned int hash;		/* qdata_hash_agg_hkey (key), set by the row path for the key it
+				 * looks up in the table and carried by the copies the table holds; the table's
+				 * bucket function and a group's spill (qexec_gby_spill_group ()) read it.  Other keys
+				 * (rebuilt or loaded) leave it stale */
   };
 
 
@@ -94,10 +99,10 @@ namespace cubquery
 
     /* runtime statistics stuff */
     int hash_size;		/* hash table size */
-    int group_count;		/* groups processed in hash table */
-    int tuple_count;		/* tuples processed in hash table */
+    INT64 group_count;		/* groups processed in hash table */
+    INT64 tuple_count;		/* tuples processed in hash table (one table can take more than 2^31 rows) */
     unsigned int evictions;	/* groups the table freed so far (an LRU eviction at its budget, or the dump of an
-				 * abandon): a generation the page batch's key cache compares to its own */
+				 * abandon): a generation the page batch's key index compares to its own */
 
     /* partial list file stuff */
     SCAN_CODE part_scan_code;	/* scan status of partial list file */
@@ -159,6 +164,9 @@ expr_prog *qdata_agg_operand_prog_ensure (cubthread::entry *thread_p, cubxasl::a
 int qdata_evaluate_aggregate_batch (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list_p,
 				    val_descr *val_desc_p, expr_batch_plan *plan, const expr_batch *batch,
 				    bool skip_optimized, cubxasl::aggregate_accumulator *alt_acc_list);
+int qdata_evaluate_aggregate_scatter (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list_p,
+				      expr_batch_plan *plan, const expr_batch *batch, const int *rows,
+				      cubxasl::aggregate_accumulator *const *accs, int n, unsigned char *grown);
 /* the aggregate as the blocking node at the end of a chunk chain (expr_batch.h): its state is
  * a QDATA_AGG_CHUNK_STATE */
 typedef struct qdata_agg_chunk_state QDATA_AGG_CHUNK_STATE;
@@ -191,10 +199,10 @@ void qdata_free_agg_hvalue (cubthread::entry *thread_p, cubquery::aggregate_hash
 int qdata_get_agg_hkey_size (cubquery::aggregate_hash_key *key);
 int qdata_get_agg_hvalue_size (cubquery::aggregate_hash_value *value, bool ret_delta);
 int qdata_free_agg_hentry (const void *key, void *data, void *args);
-unsigned int qdata_hash_agg_hkey (const void *key, unsigned int ht_size);
-/* the hash table's bucket function: the key's full-range hash, qdata_hash_agg_hkey (key, 0xffffffffu), modulo the
- * table's size -- so a caller that computes that hash once can look the key up with mht_get_hash () and feed the
- * sketch with it (qdata_key_sketch_add_hashed ()) */
+unsigned int qdata_hash_agg_hkey (const void *key);
+/* the hash table's bucket function: the key's stored full-range hash (aggregate_hash_key::hash) modulo the table's
+ * size -- so the table hashes no key values when it looks up, inserts, removes or rehashes (an assertion build
+ * hashes them again to check the stored one) */
 unsigned int qdata_hash_agg_hkey_bucket (const void *key, unsigned int ht_size);
 DB_VALUE_COMPARE_RESULT qdata_agg_hkey_compare (cubquery::aggregate_hash_key *ckey1,
     cubquery::aggregate_hash_key *ckey2, int *diff_pos);

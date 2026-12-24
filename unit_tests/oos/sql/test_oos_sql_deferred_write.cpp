@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -40,6 +39,8 @@
 #include "xserver_interface.h"
 #include "object_representation.h"
 #include "object_representation_sr.h"
+#include "scope_exit.hpp"
+#include "thread_entry.hpp"
 #include "transform_cl.h"
 
 #include "test_oos_sql_heap_fixture.hpp"
@@ -1374,22 +1375,22 @@ TEST_F (OosSqlDeferredWrite, RejectedDestinationCreatesNoOosAndNextInsertSucceed
 
 TEST_F (OosSqlDeferredWrite, LobPreparationPreservesSourceAndDestinationValues)
 {
-  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_show_no (c CLOB)"), 0);
-  ASSERT_GE (exec_sql ("INSERT INTO t_oos_show_no VALUES(CHAR_TO_CLOB('source clob value'))"), 0);
-  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_show_part (id INT, c CLOB STORAGE FORCE_OUTLINE) "
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_show_no (c CFILE)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_show_no VALUES(CHAR_TO_CFILE('source clob value'))"), 0);
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_show_part (id INT, c CFILE STORAGE FORCE_OUTLINE) "
 		       "PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN(10))"), 0);
   ASSERT_GE (exec_sql ("INSERT INTO t_oos_show_part SELECT 1, c FROM t_oos_show_no"), 0);
   ASSERT_EQ (db_commit_transaction (), NO_ERROR);
   int matches = 0;
-  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_oos_show_no WHERE CLOB_TO_CHAR(c) = 'source clob value'",
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_oos_show_no WHERE CFILE_TO_CHAR(c) = 'source clob value'",
 			       &matches), NO_ERROR);
   EXPECT_EQ (matches, 1);
-  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_oos_show_part WHERE CLOB_TO_CHAR(c) = 'source clob value'",
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_oos_show_part WHERE CFILE_TO_CHAR(c) = 'source clob value'",
 			       &matches), NO_ERROR);
   EXPECT_EQ (matches, 1);
   ASSERT_GE (exec_sql ("DROP TABLE t_oos_show_no"), 0);
   ASSERT_EQ (db_commit_transaction (), NO_ERROR);
-  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_oos_show_part WHERE CLOB_TO_CHAR(c) = 'source clob value'",
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_oos_show_part WHERE CFILE_TO_CHAR(c) = 'source clob value'",
 			       &matches), NO_ERROR);
   EXPECT_EQ (matches, 1);
   DB_QUERY_RESULT *result = nullptr;
@@ -2203,6 +2204,423 @@ TEST_F (OosSqlDeferredWrite, RollbackPreservesMultiChunkValuesAndLiveOwnership)
 			       &matches), NO_ERROR);
   EXPECT_EQ (matches, 1);
 }
+
+TEST_F (OosSqlDeferredWrite, ScratchReuseAndCleanupAcrossOutcomes)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_show_yes (id INT, txt VARCHAR(10000), "
+		       "big BIT VARYING STORAGE FORCE_OUTLINE)"), 0);
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  ASSERT_FALSE (thread_p->m_pending_record_scratch.in_use);
+
+  DB_OBJECT *cls = db_find_class ("t_oos_show_yes");
+  ASSERT_NE (cls, nullptr);
+  OID class_oid = *db_identifier (cls);
+  ATTR_ID id_attr = db_attribute_id (db_get_attribute (cls, "id"));
+  ATTR_ID txt_attr = db_attribute_id (db_get_attribute (cls, "txt"));
+  ATTR_ID big_attr = db_attribute_id (db_get_attribute (cls, "big"));
+
+  const char *first_buf = nullptr;
+  {
+    HEAP_CACHE_ATTRINFO attrs;
+    ASSERT_EQ (heap_attrinfo_start (thread_p, &class_oid, -1, nullptr, &attrs), NO_ERROR);
+    DB_VALUE val;
+    db_make_int (&val, 1);
+    ASSERT_EQ (heap_attrinfo_set (nullptr, id_attr, &val, &attrs), NO_ERROR);
+    db_make_string (&val, "inline-row");
+    ASSERT_EQ (heap_attrinfo_set (nullptr, txt_attr, &val, &attrs), NO_ERROR);
+
+    heap_pending_record first (thread_p);
+    EXPECT_TRUE (first.has_scratch ());
+    EXPECT_TRUE (thread_p->m_pending_record_scratch.in_use);
+    ASSERT_EQ (heap_attrinfo_prepare_record (thread_p, &attrs, nullptr, &first), S_SUCCESS);
+    first_buf = first.get_recdes ().data;
+    EXPECT_EQ (first_buf, thread_p->m_pending_record_scratch.record_buf);
+    RECDES rec = first.get_recdes ();
+    EXPECT_FALSE (heap_recdes_contains_oos (&rec));
+    EXPECT_EQ (heap_oos_finalize_record (thread_p, &class_oid, &rec, &first), NO_ERROR);
+    heap_attrinfo_end (thread_p, &attrs);
+  }
+  EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
+
+  {
+    HEAP_CACHE_ATTRINFO attrs;
+    ASSERT_EQ (heap_attrinfo_start (thread_p, &class_oid, -1, nullptr, &attrs), NO_ERROR);
+    DB_VALUE val;
+    db_make_int (&val, 2);
+    ASSERT_EQ (heap_attrinfo_set (nullptr, id_attr, &val, &attrs), NO_ERROR);
+    const std::string big (6000, '\x5A');
+    db_make_varbit (&val, DB_MAX_VARBIT_PRECISION, big.data (), static_cast<int> (big.size () * 8));
+    ASSERT_EQ (heap_attrinfo_set (nullptr, big_attr, &val, &attrs), NO_ERROR);
+
+    heap_pending_record second (thread_p);
+    EXPECT_TRUE (second.has_scratch ());
+    EXPECT_EQ (second.record ().get_recdes ().data, first_buf);
+    ASSERT_EQ (heap_attrinfo_prepare_record (thread_p, &attrs, nullptr, &second), S_SUCCESS);
+    EXPECT_NE (thread_p->m_pending_record_scratch.payload_buf, nullptr);
+
+    heap_pending_record moved (std::move (second));
+    EXPECT_FALSE (second.has_scratch ());
+    EXPECT_TRUE (moved.has_scratch ());
+    EXPECT_TRUE (thread_p->m_pending_record_scratch.in_use);
+
+    RECDES rec = moved.get_recdes ();
+    ASSERT_TRUE (heap_recdes_contains_oos (&rec));
+    EXPECT_EQ (heap_oos_finalize_record (thread_p, &class_oid, &rec, &moved), NO_ERROR);
+    heap_attrinfo_end (thread_p, &attrs);
+  }
+  EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
+
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  {
+    struct vfid_fault_guard
+    {
+      ~vfid_fault_guard ()
+      {
+	heap_oos_test_disarm_fail_before_vfid_lookup ();
+      }
+    } fault_guard;
+
+    HEAP_CACHE_ATTRINFO attrs;
+    ASSERT_EQ (heap_attrinfo_start (thread_p, &class_oid, -1, nullptr, &attrs), NO_ERROR);
+    DB_VALUE val;
+    db_make_int (&val, 3);
+    ASSERT_EQ (heap_attrinfo_set (nullptr, id_attr, &val, &attrs), NO_ERROR);
+    const std::string big (6000, '\x5B');
+    db_make_varbit (&val, DB_MAX_VARBIT_PRECISION, big.data (), static_cast<int> (big.size () * 8));
+    ASSERT_EQ (heap_attrinfo_set (nullptr, big_attr, &val, &attrs), NO_ERROR);
+
+    heap_pending_record failed (thread_p);
+    EXPECT_TRUE (failed.has_scratch ());
+    ASSERT_EQ (heap_attrinfo_prepare_record (thread_p, &attrs, nullptr, &failed), S_SUCCESS);
+    RECDES rec = failed.get_recdes ();
+    ASSERT_TRUE (heap_recdes_contains_oos (&rec));
+    heap_oos_test_fail_before_vfid_lookup_once ();
+    EXPECT_NE (heap_oos_finalize_record (thread_p, &class_oid, &rec, &failed), NO_ERROR);
+    er_clear ();
+    heap_attrinfo_end (thread_p, &attrs);
+  }
+  EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
+#endif
+
+  ASSERT_EQ (db_abort_transaction (), NO_ERROR);
+}
+
+TEST_F (OosSqlDeferredWrite, NestedPendingRecordsStayIndependent)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_show_yes (id INT, big BIT VARYING STORAGE FORCE_OUTLINE)"), 0);
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  ASSERT_FALSE (thread_p->m_pending_record_scratch.in_use);
+
+  DB_OBJECT *cls = db_find_class ("t_oos_show_yes");
+  ASSERT_NE (cls, nullptr);
+  OID class_oid = *db_identifier (cls);
+  HFID hfid;
+  ASSERT_EQ (heap_get_class_hfid (thread_p, &class_oid, &hfid, nullptr), NO_ERROR);
+  ATTR_ID id_attr = db_attribute_id (db_get_attribute (cls, "id"));
+  ATTR_ID big_attr = db_attribute_id (db_get_attribute (cls, "big"));
+
+  {
+    HEAP_CACHE_ATTRINFO outer_attrs;
+    ASSERT_EQ (heap_attrinfo_start (thread_p, &class_oid, -1, nullptr, &outer_attrs), NO_ERROR);
+    DB_VALUE val;
+    db_make_int (&val, 1);
+    ASSERT_EQ (heap_attrinfo_set (nullptr, id_attr, &val, &outer_attrs), NO_ERROR);
+    const std::string outer_bytes (5000, '\xAA');
+    db_make_varbit (&val, DB_MAX_VARBIT_PRECISION, outer_bytes.data (), static_cast<int> (outer_bytes.size () * 8));
+    ASSERT_EQ (heap_attrinfo_set (nullptr, big_attr, &val, &outer_attrs), NO_ERROR);
+
+    heap_pending_record outer (thread_p);
+    EXPECT_TRUE (outer.has_scratch ());
+    EXPECT_TRUE (thread_p->m_pending_record_scratch.in_use);
+    ASSERT_EQ (heap_attrinfo_prepare_record (thread_p, &outer_attrs, nullptr, &outer), S_SUCCESS);
+    RECDES outer_rec = outer.get_recdes ();
+
+    {
+      HEAP_CACHE_ATTRINFO inner_attrs;
+      ASSERT_EQ (heap_attrinfo_start (thread_p, &class_oid, -1, nullptr, &inner_attrs), NO_ERROR);
+      db_make_int (&val, 2);
+      ASSERT_EQ (heap_attrinfo_set (nullptr, id_attr, &val, &inner_attrs), NO_ERROR);
+      const std::string inner_bytes (6000, '\xBB');
+      db_make_varbit (&val, DB_MAX_VARBIT_PRECISION, inner_bytes.data (), static_cast<int> (inner_bytes.size () * 8));
+      ASSERT_EQ (heap_attrinfo_set (nullptr, big_attr, &val, &inner_attrs), NO_ERROR);
+
+      heap_pending_record inner (thread_p);
+      EXPECT_FALSE (inner.has_scratch ());
+      EXPECT_TRUE (thread_p->m_pending_record_scratch.in_use);
+      ASSERT_EQ (heap_attrinfo_prepare_record (thread_p, &inner_attrs, nullptr, &inner), S_SUCCESS);
+      RECDES inner_rec = inner.get_recdes ();
+      EXPECT_NE (outer_rec.data, inner_rec.data);
+      ASSERT_EQ (heap_oos_finalize_record (thread_p, &class_oid, &inner_rec, &inner), NO_ERROR);
+
+      HEAP_OPERATION_CONTEXT ins_inner;
+      heap_create_insert_context (&ins_inner, &hfid, &class_oid, &inner_rec, nullptr);
+      ASSERT_EQ (heap_insert_logical (thread_p, &ins_inner, nullptr), NO_ERROR);
+      heap_attrinfo_end (thread_p, &inner_attrs);
+    }
+    EXPECT_TRUE (thread_p->m_pending_record_scratch.in_use);
+
+    ASSERT_EQ (heap_oos_finalize_record (thread_p, &class_oid, &outer_rec, &outer), NO_ERROR);
+    HEAP_OPERATION_CONTEXT ins_outer;
+    heap_create_insert_context (&ins_outer, &hfid, &class_oid, &outer_rec, nullptr);
+    ASSERT_EQ (heap_insert_logical (thread_p, &ins_outer, nullptr), NO_ERROR);
+    heap_attrinfo_end (thread_p, &outer_attrs);
+  }
+  EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
+
+  int matches = 0;
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_oos_show_yes "
+			       "WHERE (id = 1 AND big = CAST(REPEAT('AA', 5000) AS BIT VARYING)) "
+			       "OR (id = 2 AND big = CAST(REPEAT('BB', 6000) AS BIT VARYING))", &matches), NO_ERROR);
+  EXPECT_EQ (matches, 2);
+  ASSERT_EQ (db_abort_transaction (), NO_ERROR);
+}
+
+TEST_F (OosSqlDeferredWrite, ForeignKeyCascadeWithOosCleansScratch)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  ASSERT_GE (exec_sql ("CREATE TABLE t_fk_parent (id INT PRIMARY KEY, big BIT VARYING STORAGE FORCE_OUTLINE)"), 0);
+  ASSERT_GE (exec_sql ("CREATE TABLE t_fk_child (id INT PRIMARY KEY, pid INT, "
+		       "big BIT VARYING STORAGE FORCE_OUTLINE, "
+		       "FOREIGN KEY (pid) REFERENCES t_fk_parent(id) ON DELETE SET NULL)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_fk_parent VALUES (1, CAST(REPEAT('AA', 3000) AS BIT VARYING)), "
+		       "(2, CAST(REPEAT('BB', 3000) AS BIT VARYING))"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_fk_child VALUES (10, 1, CAST(REPEAT('CC', 3000) AS BIT VARYING)), "
+		       "(20, 2, CAST(REPEAT('DD', 3000) AS BIT VARYING))"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+  EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
+
+  ASSERT_GE (exec_sql ("DELETE FROM t_fk_parent WHERE id = 1"), 0);
+  EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
+
+  int matches = 0;
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_fk_child WHERE id = 10 AND pid IS NULL "
+			       "AND big = CAST(REPEAT('CC', 3000) AS BIT VARYING)", &matches), NO_ERROR);
+  EXPECT_EQ (matches, 1);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  ASSERT_GE (exec_sql ("UPDATE t_fk_parent SET big = CAST(REPEAT('EE', 3000) AS BIT VARYING) WHERE id = 2"), 0);
+  EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
+  ASSERT_EQ (db_abort_transaction (), NO_ERROR);
+  EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
+
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_fk_parent WHERE id = 2 "
+			       "AND big = CAST(REPEAT('BB', 3000) AS BIT VARYING)", &matches), NO_ERROR);
+  EXPECT_EQ (matches, 1);
+
+  ASSERT_GE (exec_sql ("DROP TABLE t_fk_child"), 0);
+  ASSERT_GE (exec_sql ("DROP TABLE t_fk_parent"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+}
+
+TEST_F (OosSqlDeferredWrite, SpilloverMixedOwnershipAndWideColumns)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_show_yes (id INT, "
+		       "v1 BIT VARYING STORAGE FORCE_OUTLINE, v2 BIT VARYING STORAGE FORCE_OUTLINE, "
+		       "v3 BIT VARYING STORAGE FORCE_OUTLINE, v4 BIT VARYING STORAGE FORCE_OUTLINE, "
+		       "v5 BIT VARYING STORAGE FORCE_OUTLINE, v6 BIT VARYING STORAGE FORCE_OUTLINE, "
+		       "c7 INT, c8 INT, c9 INT, c10 INT, c11 INT, c12 INT, c13 INT, c14 INT, "
+		       "c15 INT, c16 INT, c17 INT, c18 INT, c19 INT)"), 0);
+
+  DB_OBJECT *cls = db_find_class ("t_oos_show_yes");
+  ASSERT_NE (cls, nullptr);
+  OID class_oid = *db_identifier (cls);
+  HFID hfid;
+  ASSERT_EQ (heap_get_class_hfid (thread_p, &class_oid, &hfid, nullptr), NO_ERROR);
+
+  const std::string huge_bytes (80000, '\x5A');
+  const std::string small_bytes (5000, '\x3C');
+  const char *vnames[] = { "v1", "v2", "v3", "v4", "v5", "v6" };
+
+  {
+    HEAP_CACHE_ATTRINFO attrs;
+    ASSERT_EQ (heap_attrinfo_start (thread_p, &class_oid, -1, nullptr, &attrs), NO_ERROR);
+    DB_VALUE val;
+    db_make_int (&val, 42);
+    ASSERT_EQ (heap_attrinfo_set (nullptr, db_attribute_id (db_get_attribute (cls, "id")), &val, &attrs), NO_ERROR);
+    for (int i = 0; i < 6; ++i)
+      {
+	const std::string &src = (i == 0) ? huge_bytes : small_bytes;
+	db_make_varbit (&val, DB_MAX_VARBIT_PRECISION, src.data (), static_cast<int> (src.size () * 8));
+	ASSERT_EQ (heap_attrinfo_set (nullptr, db_attribute_id (db_get_attribute (cls, vnames[i])), &val, &attrs),
+		   NO_ERROR);
+      }
+
+    heap_pending_record pending (thread_p);
+    EXPECT_TRUE (pending.has_scratch ());
+    ASSERT_EQ (heap_attrinfo_prepare_record (thread_p, &attrs, nullptr, &pending), S_SUCCESS);
+    RECDES rec = pending.get_recdes ();
+    ASSERT_EQ (heap_oos_finalize_record (thread_p, &class_oid, &rec, &pending), NO_ERROR);
+    HEAP_OPERATION_CONTEXT ins;
+    heap_create_insert_context (&ins, &hfid, &class_oid, &rec, nullptr);
+    ASSERT_EQ (heap_insert_logical (thread_p, &ins, nullptr), NO_ERROR);
+
+    // Prepare a second unfinalized row with mixed ownership and discard it cleanly.
+    heap_pending_record discarded (thread_p);
+    EXPECT_FALSE (discarded.has_scratch ());
+    ASSERT_EQ (heap_attrinfo_prepare_record (thread_p, &attrs, nullptr, &discarded), S_SUCCESS);
+    heap_attrinfo_end (thread_p, &attrs);
+  }
+  EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
+
+  int matches = 0;
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_oos_show_yes WHERE id = 42 "
+			       "AND v1 = CAST(REPEAT('5A', 80000) AS BIT VARYING) "
+			       "AND v2 = CAST(REPEAT('3C', 5000) AS BIT VARYING) "
+			       "AND v6 = CAST(REPEAT('3C', 5000) AS BIT VARYING)", &matches), NO_ERROR);
+  EXPECT_EQ (matches, 1);
+  ASSERT_EQ (db_abort_transaction (), NO_ERROR);
+}
+
+TEST_F (OosSqlDeferredWrite, UpdateOverEightColumnsDemotesAndReusesStubs)
+{
+  scope_exit drop_wide ([&] () noexcept
+  {
+    (void) exec_sql ("DROP TABLE IF EXISTS t_wide16");
+    (void) db_commit_transaction ();
+  });
+  ASSERT_GE (exec_sql ("CREATE TABLE t_wide16 ("
+		       "id INT PRIMARY KEY, "
+		       "c1 VARCHAR(64), c2 VARCHAR(64), c3 VARCHAR(64), c4 VARCHAR(64), c5 VARCHAR(64), "
+		       "c6 VARCHAR(64), c7 VARCHAR(64), c8 VARCHAR(64), c9 VARCHAR(64), c10 VARCHAR(64), "
+		       "big1 BIT VARYING, big2 BIT VARYING, "
+		       "c11 INT, c12 INT, c13 INT)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_wide16 VALUES ("
+		       "1, 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'a10', "
+		       "CAST(REPEAT('B1', 6000) AS BIT VARYING), CAST(REPEAT('C2', 6000) AS BIT VARYING), "
+		       "11, 12, 13)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_wide16 VALUES ("
+		       "2, 'b1', 'b2', 'b3', 'b4', 'b5', 'b6', 'b7', 'b8', 'b9', 'b10', "
+		       "CAST(REPEAT('D3', 6000) AS BIT VARYING), CAST(REPEAT('E4', 6000) AS BIT VARYING), "
+		       "21, 22, 23)"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  DB_QUERY_RESULT *oos_res = nullptr;
+  int has_oos = -1;
+  int oos_recs = -1;
+  ASSERT_EQ (show_heap_oos_query ("SHOW HEAP OOS OF t_wide16", &oos_res), NO_ERROR);
+  ASSERT_EQ (get_int_column (oos_res, COL_HAS_OOS_FILE, &has_oos), NO_ERROR);
+  ASSERT_EQ (get_int_column (oos_res, COL_OOS_NUM_RECS, &oos_recs), NO_ERROR);
+  db_query_end (oos_res);
+  EXPECT_EQ (has_oos, 1);
+  EXPECT_EQ (oos_recs, 4);
+
+  /* Update small columns only on row 1 (reusing both OOS stubs -> OOS record count stays 4). */
+  ASSERT_GE (exec_sql ("UPDATE t_wide16 SET c1 = 'u1', c11 = 111 WHERE id = 1"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+  oos_res = nullptr;
+  ASSERT_EQ (show_heap_oos_query ("SHOW HEAP OOS OF t_wide16", &oos_res), NO_ERROR);
+  ASSERT_EQ (get_int_column (oos_res, COL_OOS_NUM_RECS, &oos_recs), NO_ERROR);
+  db_query_end (oos_res);
+  EXPECT_EQ (oos_recs, 4);
+
+  ASSERT_GE (exec_sql ("UPDATE t_wide16 SET big2 = CAST(REPEAT('F5', 6500) AS BIT VARYING), "
+		       "c12 = 222 WHERE id = 2"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  int matches = 0;
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_wide16 WHERE id = 1 AND c1 = 'u1' AND c11 = 111 "
+			       "AND big1 = CAST(REPEAT('B1', 6000) AS BIT VARYING) "
+			       "AND big2 = CAST(REPEAT('C2', 6000) AS BIT VARYING)", &matches), NO_ERROR);
+  EXPECT_EQ (matches, 1);
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_wide16 WHERE id = 2 AND c12 = 222 "
+			       "AND big1 = CAST(REPEAT('D3', 6000) AS BIT VARYING) "
+			       "AND big2 = CAST(REPEAT('F5', 6500) AS BIT VARYING)", &matches), NO_ERROR);
+  EXPECT_EQ (matches, 1);
+}
+
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+TEST_F (OosSqlDeferredWrite, UpdateScancacheOosPrepGateCachesAndResets)
+{
+  ownerless_copyarea plain_input;
+  ASSERT_NO_FATAL_FAILURE (plain_input.set_up ());
+
+  scope_exit drop_forced ([&] () noexcept
+  {
+    (void) exec_sql ("DROP TABLE IF EXISTS t_oos_forced");
+    (void) db_commit_transaction ();
+  });
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_forced (id INT, payload BIT VARYING STORAGE FORCE_OUTLINE)"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+  DB_OBJECT *forced_cls = db_find_class ("t_oos_forced");
+  ASSERT_NE (forced_cls, nullptr);
+  OID forced_oid = *db_identifier (forced_cls);
+  HFID forced_hfid;
+  ASSERT_EQ (heap_get_class_hfid (plain_input.thread_p, &forced_oid, &forced_hfid, nullptr), NO_ERROR);
+
+  DB_OBJECT *forced_row = db_create (forced_cls);
+  ASSERT_NE (forced_row, nullptr);
+  DB_VALUE value;
+  db_make_int (&value, 1);
+  ASSERT_EQ (db_put (forced_row, "id", &value), NO_ERROR);
+  const std::string payload (64, '\xCD');
+  db_make_varbit (&value, DB_MAX_VARBIT_PRECISION, payload.data (), payload.size () * 8);
+  ASSERT_EQ (db_put (forced_row, "payload", &value), NO_ERROR);
+  MOBJ forced_cls_obj = static_cast<MOBJ> (forced_cls->object);
+  MOBJ forced_row_obj = static_cast<MOBJ> (forced_row->object);
+  const int cap = tf_object_size (forced_cls_obj, forced_row_obj) + OR_MVCC_MAX_HEADER_SIZE;
+  LC_COPYAREA *forced_area = locator_allocate_copy_area_by_length (cap + sizeof (LC_COPYAREA_MANYOBJS));
+  ASSERT_NE (forced_area, nullptr);
+  scope_exit free_forced_area ([&] () noexcept
+  {
+    locator_free_copy_area (forced_area);
+  });
+  RECDES forced_record = RECDES_INITIALIZER;
+  forced_record.data = forced_area->mem;
+  forced_record.area_size = cap;
+  forced_record.type = REC_HOME;
+  bool has_index = true;
+  ASSERT_EQ (tf_mem_to_disk (forced_cls, forced_cls_obj, forced_row_obj, &forced_record, &has_index), TF_SUCCESS);
+  ASSERT_EQ (db_abort_transaction (), NO_ERROR);
+
+  HEAP_SCANCACHE scan_cache;
+  ASSERT_EQ (heap_scancache_start_modify (plain_input.thread_p, &scan_cache, &plain_input.hfid,
+					  &plain_input.class_oid, SINGLE_ROW_UPDATE, nullptr), NO_ERROR);
+  scope_exit end_scan ([&] () noexcept
+  {
+    (void) heap_scancache_end (plain_input.thread_p, &scan_cache);
+  });
+  EXPECT_TRUE (OID_ISNULL (&scan_cache.oos_prep_class_oid));
+
+  bool needs_prep = true;
+  ASSERT_EQ (heap_oos_needs_record_preparation (plain_input.thread_p, &plain_input.class_oid, &plain_input.record,
+	     &needs_prep, &scan_cache), NO_ERROR);
+  EXPECT_FALSE (needs_prep);
+  EXPECT_TRUE (OID_EQ (&scan_cache.oos_prep_class_oid, &plain_input.class_oid));
+  EXPECT_FALSE (scan_cache.oos_prep_has_force_outline);
+
+  /* Second call on same class hits the scancache without recomputing from catalog: mutating the cached
+   * gate fields changes the returned answer and leaves the mutated cache values untouched. */
+  scan_cache.oos_prep_has_force_outline = true;
+  needs_prep = false;
+  ASSERT_EQ (heap_oos_needs_record_preparation (plain_input.thread_p, &plain_input.class_oid, &plain_input.record,
+	     &needs_prep, &scan_cache), NO_ERROR);
+  EXPECT_TRUE (needs_prep);
+  EXPECT_TRUE (scan_cache.oos_prep_has_force_outline);
+
+  scan_cache.oos_prep_has_force_outline = false;
+  const REPR_ID saved_repr = scan_cache.oos_prep_repr_id;
+  scan_cache.oos_prep_repr_id = saved_repr + 1;
+  needs_prep = false;
+  ASSERT_EQ (heap_oos_needs_record_preparation (plain_input.thread_p, &plain_input.class_oid, &plain_input.record,
+	     &needs_prep, &scan_cache), NO_ERROR);
+  EXPECT_TRUE (needs_prep);
+  EXPECT_EQ (scan_cache.oos_prep_repr_id, saved_repr + 1);
+  scan_cache.oos_prep_repr_id = saved_repr;
+
+  /* Switching to a FORCE_OUTLINE class replaces the cached gate and returns true. */
+  needs_prep = false;
+  ASSERT_EQ (heap_oos_needs_record_preparation (plain_input.thread_p, &forced_oid, &forced_record,
+	     &needs_prep, &scan_cache), NO_ERROR);
+  EXPECT_TRUE (needs_prep);
+  EXPECT_TRUE (OID_EQ (&scan_cache.oos_prep_class_oid, &forced_oid));
+  EXPECT_TRUE (scan_cache.oos_prep_has_force_outline);
+
+  scan_cache.reset_oos_prep ();
+  EXPECT_TRUE (OID_ISNULL (&scan_cache.oos_prep_class_oid));
+  EXPECT_FALSE (scan_cache.oos_prep_has_force_outline);
+}
+#endif
 
 int
 main (int argc, char **argv)

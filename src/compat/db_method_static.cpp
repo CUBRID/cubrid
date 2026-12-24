@@ -23,6 +23,7 @@
 #include "msgcat_glossary.hpp"
 
 #include "dbi.h" /* db_ */
+#include "db.h" /* db_put_obj_timestamps */
 #include "dbtype.h"
 #include "dbtype_def.h"
 
@@ -383,6 +384,10 @@ au_add_member_method (MOP user, DB_VALUE *returnval, DB_VALUE *memval)
 	  if (ws_is_same_object (user, Au_user) || au_is_dba_group_member (Au_user))
 	    {
 	      error = au_add_member (user, member);
+	      if (error == NO_ERROR)
+		{
+		  error = db_put_obj_timestamps (user, false);
+		}
 	    }
 	  else
 	    {
@@ -450,6 +455,10 @@ au_drop_member_method (MOP user, DB_VALUE *returnval, DB_VALUE *memval)
 	  if (ws_is_same_object (user, Au_user) || au_is_dba_group_member (Au_user))
 	    {
 	      error = au_drop_member (user, member);
+	      if (error == NO_ERROR)
+		{
+		  error = db_put_obj_timestamps (user, false);
+		}
 	    }
 	  else
 	    {
@@ -876,9 +885,37 @@ au_change_owner_method (MOP obj, DB_VALUE *return_val, DB_VALUE *class_val, DB_V
       return;
     }
 
-  /* When changing to the same owner, a No-Operation is performed. */
+  /* When changing to the same owner, only the class takes the statement time. */
   if (ws_is_same_object (class_->owner, owner_mop))
     {
+      /* the checks of au_change_class_owner () */
+      error = sm_partitioned_class_type (class_mop, &is_partition, NULL, NULL);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  db_make_error (return_val, error);
+	  return;
+	}
+
+      if (is_partition == DB_PARTITION_CLASS)
+	{
+	  ERROR_SET_ERROR_1ARG (error, ER_NOT_ALLOWED_ACCESS_TO_PARTITION, "");
+	  db_make_error (return_val, error);
+	  return;
+	}
+
+      if (!au_is_dba_group_member (Au_user))
+	{
+	  ERROR_SET_WARNING_1ARG (error, ER_AU_DBA_ONLY, "change_owner");
+	  db_make_error (return_val, error);
+	  return;
+	}
+
+      error = sm_update_class_timestamp (class_mop);
+      if (error != NO_ERROR)
+	{
+	  db_make_error (return_val, error);
+	}
       return;
     }
 
@@ -931,6 +968,10 @@ au_change_owner_method (MOP obj, DB_VALUE *return_val, DB_VALUE *class_val, DB_V
     }
 
   error = au_change_class_owner (class_mop, owner_mop);
+  if (error == NO_ERROR)
+    {
+      error = sm_update_class_timestamp (class_mop);
+    }
   if (error != NO_ERROR)
     {
       ASSERT_ERROR ();

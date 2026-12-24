@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -474,6 +473,8 @@ namespace cubconn::master
     if (!this->make_nonblocking (fd))
       {
 	er_log_conn (__FILE__, __LINE__, "master::connector->connect: make_nonblocking failed - error: %s", strerror (errno));
+	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1,
+			     m_server_name.c_str ());
 	::close (fd);
 	return false;
       }
@@ -483,6 +484,8 @@ namespace cubconn::master
     if (!conn)
       {
 	er_log_conn (__FILE__, __LINE__, "master::connector->connect: css_make_conn failed: can't recover this");
+	/* css_make_conn sets no error when no entry is free, and errno is not from this failure. do not append the os error */
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, m_server_name.c_str ());
 	::close (fd);
 	return false;
       }
@@ -550,6 +553,9 @@ namespace cubconn::master
       {
 	er_log_conn (__FILE__, __LINE__, "master::connector->prepare_handshake: m_events->add_descriptor failed: %s",
 		     strerror (errno));
+	/* epoll_ctl failed. report it with the os error, as connect () does for make_nonblocking () */
+	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1,
+			     m_server_name.c_str ());
 	return false;
       }
     m_master_state = master_state::WAIT_RESPONSE;
@@ -578,8 +584,7 @@ namespace cubconn::master
       {
 	/* the socket has been closed. remove the socket file if bind succeeded */
 	this->close_unixsocket ();
-	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1,
-			     m_server_name.c_str ());
+	css_set_server_connect_error (m_server_name.c_str ());
 	return false;
       }
 
@@ -1119,7 +1124,7 @@ namespace cubconn::master
     ctx->m_pending_client_type = CSS_UNPACK_SERVER_REQUEST_CLIENT_TYPE (packed_request);
     ctx->m_recvbuf.mark_consumed ();
 
-    er_log_debug (__FILE__, __LINE__, "cub_server received %d as request from master\n", request);
+    er_log_conn (__FILE__, __LINE__, "cub_server received %d as request from master\n", request);
 
     switch (request)
       {

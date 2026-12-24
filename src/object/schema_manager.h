@@ -81,6 +81,8 @@ struct sm_constraint_info
   DB_CONSTRAINT_TYPE constraint_type;
   const char *comment;
   SM_INDEX_STATUS index_status;	// Used to save index_status in case of rebuild or moving the constraint
+  DB_DATETIME created_time;
+  DB_DATETIME updated_time;
 };
 
 extern CUB_THREAD_LOCAL ROOT_CLASS sm_Root_class;
@@ -96,7 +98,7 @@ extern int sm_update_class (SM_TEMPLATE * template_, MOP * classmop);
 extern int sm_update_class_with_auth (SM_TEMPLATE * template_, MOP * classmop, DB_AUTH auth, bool lock_hierarchy);
 extern int sm_update_class_auto (SM_TEMPLATE * template_, MOP * classmop);
 extern int sm_delete_class_mop (MOP op, bool is_cascade_constraints);
-extern int ib_get_thread_count ();
+extern int ib_get_thread_count (bool is_online);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern int sm_delete_class (const char *name);
 #endif
@@ -111,9 +113,11 @@ extern char *sm_produce_constraint_name_tmpl (SM_TEMPLATE * tmpl, DB_CONSTRAINT_
 extern int sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
 			      const char **att_names, const int *asc_desc, const int *attrs_prefix_length,
 			      int class_attributes, SM_PREDICATE_INFO * predicate_info, SM_FUNCTION_INFO * fi_info,
-			      const char *comment, SM_INDEX_STATUS index_status);
+			      const char *comment, SM_INDEX_STATUS index_status,
+			      const DB_DATETIME * created_time = NULL, const DB_DATETIME * updated_time = NULL);
 extern int sm_add_histogram (MOP classop, const char *attr_name, int bucket_count, bool with_fullscan);
 extern int sm_drop_histogram (MOP classop, const char *attr_name);
+extern int sm_class_has_histograms (MOP classop, bool * has_histogram);
 extern int sm_drop_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
 			       const char **att_names, bool class_attributes, bool mysql_index_name);
 extern int sm_drop_index (MOP classop, const char *constraint_name);
@@ -243,6 +247,7 @@ extern int sm_att_default_value (MOP classop, const char *name, DB_VALUE * value
 				 DB_DEFAULT_EXPR_TYPE ** on_update_expr);
 
 extern int sm_class_check_uniques (MOP classop);
+extern INT64 sm_min_record_size (SM_ATTRIBUTE * attributes);
 extern BTID *sm_find_index (MOP classop, char **att_names, int num_atts, bool unique_index_only,
 			    bool skip_prefix_length_index, BTID * btid);
 
@@ -254,6 +259,7 @@ extern void sm_bump_local_schema_version (void);
 extern unsigned int sm_global_schema_version (void);
 extern void sm_bump_global_schema_version (void);
 extern struct parser_context *sm_virtual_queries (struct parser_context *parser, DB_OBJECT * class_object);
+extern struct parser_context *sm_cached_virtual_queries (struct parser_context *parser, DB_OBJECT * class_object);
 
 
 extern int sm_flush_objects (MOP obj);
@@ -344,5 +350,7 @@ extern bool sm_is_index_visible (SM_CLASS_CONSTRAINT * constraint_list, BTID bti
 SM_DOMAIN *sm_domain_alloc ();
 void sm_domain_free (SM_DOMAIN * ptr);
 SM_DOMAIN *sm_domain_copy (SM_DOMAIN * ptr);
+
+extern int sm_update_class_timestamp (MOP classop);
 
 #endif /* _SCHEMA_MANAGER_H_ */

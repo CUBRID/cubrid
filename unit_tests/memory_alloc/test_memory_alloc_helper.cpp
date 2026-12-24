@@ -18,6 +18,8 @@
 
 #include "test_memory_alloc_helper.hpp"
 
+#include "test_debug.hpp"
+
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
 
@@ -50,7 +52,10 @@ namespace test_memalloc
 
   custom_thread_entry::~custom_thread_entry ()
   {
-    assert (m_thread_entry.count_private_allocators == 0);
+#if !defined (NDEBUG)
+    // count_private_allocators exists only in debug builds
+    test_common::custom_assert (m_thread_entry.count_private_allocators == 0);
+#endif // !NDEBUG
     check_resource_leaks ();
 
     db_clear_private_heap (&m_thread_entry, m_thread_entry.private_heap_id);

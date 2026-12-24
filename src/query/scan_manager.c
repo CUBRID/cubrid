@@ -59,6 +59,7 @@
 #include "statistics.h"
 #include "px_scan.hpp"
 #include "bit.h"		/* bit64_count_ones */
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -154,6 +155,11 @@ static void scan_init_scan_pred (SCAN_PRED * scan_pred_p, regu_variable_list_nod
 				 PR_EVAL_FNC pr_eval_fnc);
 static void scan_init_scan_attrs (SCAN_ATTRS * scan_attrs_p, int num_attrs, ATTR_ID * attr_ids,
 				  HEAP_CACHE_ATTRINFO * attr_cache);
+static int scan_get_index_root_info (THREAD_ENTRY * thread_p, INDX_INFO * indx_info, bool is_max_key_len_needed,
+				     BTID_INT * btid_int);
+#if !defined (NDEBUG)
+static void scan_check_index_key_attrs (THREAD_ENTRY * thread_p, const INDX_INFO * indx_info, const OID * cls_oid);
+#endif /* !NDEBUG */
 static int scan_init_indx_coverage (THREAD_ENTRY * thread_p, int coverage_enabled, valptr_list_node * output_val_list,
 				    regu_variable_list_node * regu_val_list, VAL_DESCR * vd, QUERY_ID query_id,
 				    int max_key_len, int func_index_col_id, INDX_COV * indx_cov);
@@ -219,8 +225,8 @@ static void scan_index_bitmap_free (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isid
 static SCAN_CODE scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO * data_filter,
 					 TRAN_ISOLATION isolation);
 STATIC_INLINE SCAN_CODE scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_ID * isidp,
-						     FILTER_INFO * data_filter, TRAN_ISOLATION isolation)
-  __attribute__ ((ALWAYS_INLINE));
+						     FILTER_INFO * data_filter, TRAN_ISOLATION isolation,
+						     RECDES * copy_recdes) __attribute__ ((ALWAYS_INLINE));
 static SCAN_CODE scan_next_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_next_showstmt_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_next_set_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
@@ -1766,7 +1772,7 @@ scan_regu_key_to_index_key (THREAD_ENTRY * thread_p, KEY_RANGE * key_ranges, KEY
 {
   bool indexable = true;
   int key_minmax;
-  int curr_key_prefix_length = 0;
+  int curr_key_prefix_length = iscan_id->indx_info->key_prefix_length;
   int count;
   int ret = NO_ERROR;
   DB_TYPE db_type;
@@ -1779,11 +1785,6 @@ scan_regu_key_to_index_key (THREAD_ENTRY * thread_p, KEY_RANGE * key_ranges, KEY
   /* CBRD-27583: how the bounds' values compare */
   key_val_range->key1_bound = key_ranges->key1_bound;
   key_val_range->key2_bound = key_ranges->key2_bound;
-
-  if (iscan_id->bt_attrs_prefix_length && iscan_id->bt_num_attrs == 1)
-    {
-      curr_key_prefix_length = iscan_id->bt_attrs_prefix_length[0];
-    }
 
   /* TO_DO : fix to move this to XASL generator */
   if (key_ranges->key1)
@@ -2096,13 +2097,14 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
   KEY_RANGE *key_ranges;
   RANGE range, saved_range;
   int ret = NO_ERROR;
-  int curr_key_prefix_length = 0;
+  int curr_key_prefix_length;
 
   /* pointer to INDX_SCAN_ID structure */
   iscan_id = &s_id->s.isid;
 
   /* pointer to indx_info in INDX_SCAN_ID structure */
   indx_infop = iscan_id->indx_info;
+  curr_key_prefix_length = indx_infop->key_prefix_length;
 
   /* pointer to index scan info. structure */
   bts = &iscan_id->bt_scan;
@@ -2135,11 +2137,6 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       return ER_FAILED;
-    }
-
-  if (iscan_id->bt_attrs_prefix_length && iscan_id->bt_num_attrs == 1)
-    {
-      curr_key_prefix_length = iscan_id->bt_attrs_prefix_length[0];
     }
 
   /* if it is the first time of this scan */
@@ -2737,8 +2734,8 @@ scan_init_scan_id (SCAN_ID * scan_id, bool mvcc_select_lock_needed, SCAN_OPERATI
  *   return: void
  *   thread_p(in): thread entry
  *   scan_id(in/out): the scan being opened
- *   upddel_target_scan(in): the row locks are the statement's (a DELETE/UPDATE target, or a click counter's scan);
- *			   kept across a partition switch
+ *   upddel_target_scan(in): the row locks are the statement's (a DELETE/UPDATE target, or a click counter's scan of
+ *			   a table FOR UPDATE does not name); kept across a partition switch
  *   click_counter_scan(in): a click counter's scan, which changes no row: its increments decide at the statement end;
  *			   kept across a partition switch
  *   cls_oid(in): the class this scan is on -- the pruned partition, on a partition switch
@@ -2801,8 +2798,11 @@ scan_open_heap_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 {
   /* Guard: this function is shared by S_HEAP_SCAN and S_HEAP_SCAN_RECORD_INFO.
    * Only plain heap scans may activate the cached scan; record-info scans never do,
-   * defense-in-depth on top of the caller-side eligibility predicate. */
-  scan_id->cached_scan = cached_scan && (scan_type == S_HEAP_SCAN);
+   * defense-in-depth on top of the caller-side eligibility predicate.
+   * Nor does a scan of an MVCC-disabled class (_db_serial, ...): NEXT_VALUE rewrites its row in place, and the same
+   * statement must read that row as it is now, not from a copy of the page made before (CBRD-28684). Every heap scan
+   * open, a parallel worker's inner scan included, passes here. */
+  scan_id->cached_scan = cached_scan && (scan_type == S_HEAP_SCAN) && !mvcc_is_mvcc_disabled_class (cls_oid);
 
   HEAP_SCAN_ID *hsidp;
   DB_TYPE single_node_type = DB_TYPE_NULL;
@@ -2855,6 +2855,7 @@ scan_open_heap_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   hsidp->batch_started = false;
   hsidp->batch_rowmode = false;
   hsidp->batch_why_not = NULL;
+  memset (&hsidp->batch_shape, 0, sizeof (hsidp->batch_shape));
   hsidp->batch_iter = false;
   hsidp->batch_page_more = false;
   hsidp->batch_off_page = false;
@@ -2992,6 +2993,147 @@ scan_open_class_attr_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 }
 
 /*
+ * scan_get_index_root_info () - B-tree data of an index, read from its root page unless the plan keeps it
+ *   return: NO_ERROR, or error code
+ *   thread_p(in):
+ *   indx_info(in/out): root_info is set for its btid
+ *   is_max_key_len_needed(in): root_info.max_key_len is used
+ *   btid_int(out):
+ *
+ * Note: the B+tree descent fixes the root page again, so a scan that is opened with what the plan keeps saves a fix of a
+ *	 page that every scan of the index goes through.
+ */
+static int
+scan_get_index_root_info (THREAD_ENTRY * thread_p, INDX_INFO * indx_info, bool is_max_key_len_needed,
+			  BTID_INT * btid_int)
+{
+  INDX_ROOT_INFO *info = &indx_info->root_info;
+  VPID root_vpid;
+  PAGE_PTR root;
+  BTREE_ROOT_HEADER *root_header;
+  int error;
+
+  btid_int->sys_btid = &indx_info->btid;
+
+  if (BTID_IS_EQUAL (&info->btid, &indx_info->btid) && (info->is_max_key_len_fixed || !is_max_key_len_needed))
+    {
+      btid_int->unique_pk = info->unique_pk;
+      btid_int->part_key_desc = 0;
+      btid_int->key_type = info->key_type;
+      btid_int->nonleaf_key_type = info->nonleaf_key_type;
+      /* only a writer of keys uses it, and an insert may create it at any time */
+      VFID_SET_NULL (&btid_int->ovfid);
+      btid_int->copy_buf = NULL;
+      btid_int->copy_buf_len = 0;
+      btid_int->rev_level = info->rev_level;
+      COPY_OID (&btid_int->topclass_oid, &info->topclass_oid);
+      return NO_ERROR;
+    }
+
+  root_vpid.pageid = indx_info->btid.root_pageid;
+  root_vpid.volid = indx_info->btid.vfid.volid;
+  root = pgbuf_fix (thread_p, &root_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  if (root == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+#if !defined (NDEBUG)
+  (void) pgbuf_check_page_ptype (thread_p, root, PAGE_BTREE);
+#endif /* !NDEBUG */
+
+  root_header = btree_get_root_header (thread_p, root);
+  if (root_header == NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, root);
+      return ER_FAILED;
+    }
+
+  error = btree_glean_root_header_info (thread_p, root, root_header, btid_int, true);
+  info->max_key_len = root_header->node.max_key_len;
+  pgbuf_unfix_and_init (thread_p, root);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* XASL generation decided the search keys against the key domain it read for this index: a tree with another one
+   * fails the unresolved-domain check (execution) */
+  if (indx_info->key_type == NULL || !tp_domain_match (indx_info->key_type, btid_int->key_type, TP_EXACT_MATCH))
+    {
+      BTID_SET_NULL (&info->btid);
+      return domain_unresolved_error (-1, TP_DOMAIN_TYPE (btid_int->key_type));
+    }
+
+  /* an empty tree has no key length yet */
+  info->is_max_key_len_fixed = info->max_key_len > 0;
+  if (TP_DOMAIN_TYPE (btid_int->key_type) != DB_TYPE_MIDXKEY)
+    {
+      info->is_max_key_len_fixed = (info->is_max_key_len_fixed
+				    && !pr_is_variable_type (TP_DOMAIN_TYPE (btid_int->key_type)));
+    }
+  else
+    {
+      for (TP_DOMAIN * dom = btid_int->key_type->setdomain; dom != NULL; dom = dom->next)
+	{
+	  if (pr_is_variable_type (TP_DOMAIN_TYPE (dom)))
+	    {
+	      info->is_max_key_len_fixed = false;
+	      break;
+	    }
+	}
+    }
+
+  info->key_type = btid_int->key_type;
+  info->nonleaf_key_type = btid_int->nonleaf_key_type;
+  COPY_OID (&info->topclass_oid, &btid_int->topclass_oid);
+  info->unique_pk = btid_int->unique_pk;
+  info->rev_level = btid_int->rev_level;
+  BTID_COPY (&info->btid, &indx_info->btid);
+
+  return NO_ERROR;
+}
+
+#if !defined (NDEBUG)
+/*
+ * scan_check_index_key_attrs () - assert that the plan has the key attributes of the index as the class has them now
+ *   return:
+ *   thread_p(in):
+ *   indx_info(in):
+ *   cls_oid(in): the class or partition
+ */
+static void
+scan_check_index_key_attrs (THREAD_ENTRY * thread_p, const INDX_INFO * indx_info, const OID * cls_oid)
+{
+  BTREE_TYPE type;
+  int num_attrs, func_index_col_id;
+  ATTR_ID *attr_ids = NULL;
+  int *prefix_lengths = NULL;
+
+  er_stack_push ();
+  int error = heap_get_indexinfo_of_btid (thread_p, cls_oid, &indx_info->btid, &type, &num_attrs, &attr_ids,
+					  &prefix_lengths, NULL, &func_index_col_id);
+  er_stack_pop ();
+  if (error != NO_ERROR)
+    {
+      /* out of memory or an interrupt, which the scan reports itself */
+      return;
+    }
+  assert (num_attrs == indx_info->num_key_attrs);
+  assert (memcmp (attr_ids, indx_info->key_attr_ids, num_attrs * sizeof (ATTR_ID)) == 0);
+  assert (func_index_col_id == indx_info->func_idx_col_id);
+  assert ((num_attrs == 1 && prefix_lengths != NULL && prefix_lengths[0] > 0 ? prefix_lengths[0] : 0)
+	  == indx_info->key_prefix_length);
+  db_private_free_and_init (thread_p, attr_ids);
+  if (prefix_lengths != NULL)
+    {
+      db_private_free_and_init (thread_p, prefix_lengths);
+    }
+}
+#endif /* !NDEBUG */
+
+/*
  * scan_open_index_scan () -
  *   return: NO_ERROR, or ER_code
  *   scan_id(out): Scan identifier
@@ -3049,13 +3191,8 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   int ret = NO_ERROR;
   INDX_SCAN_ID *isidp;
   DB_TYPE single_node_type = DB_TYPE_NULL;
-  BTID *btid;
-  VPID Root_vpid;
-  PAGE_PTR Root;
-  BTREE_ROOT_HEADER *root_header = NULL;
   BTREE_SCAN *BTS;
   int coverage_enabled;
-  int func_index_col_id;
   static bool oracle_style_empty_string = prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING);
 
   /* scan type is INDEX SCAN */
@@ -3066,29 +3203,6 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 		     vd);
   scan_set_upddel_target (thread_p, scan_id, upddel_target_scan, click_counter_scan, cls_oid);
 
-  /* read Root page header info */
-  btid = &indx_info->btid;
-
-  Root_vpid.pageid = btid->root_pageid;
-  Root_vpid.volid = btid->vfid.volid;
-
-  Root = pgbuf_fix (thread_p, &Root_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
-  if (Root == NULL)
-    {
-      return ER_FAILED;
-    }
-
-#if !defined (NDEBUG)
-  (void) pgbuf_check_page_ptype (thread_p, Root, PAGE_BTREE);
-#endif /* !NDEBUG */
-
-  root_header = btree_get_root_header (thread_p, Root);
-  if (root_header == NULL)
-    {
-      pgbuf_unfix_and_init (thread_p, Root);
-      return ER_FAILED;
-    }
-
   /* initialize INDEX_SCAN_ID structure */
   isidp = &scan_id->s.isid;
 
@@ -3096,8 +3210,8 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->indx_info = indx_info;
 
   /* init allocated fields */
-  isidp->bt_num_attrs = 0;
-  isidp->bt_attr_ids = NULL;
+  isidp->bt_num_attrs = indx_info->num_key_attrs;
+  isidp->bt_attr_ids = indx_info->key_attr_ids;
   isidp->vstr_ids = NULL;
   isidp->oid_list = NULL;
   isidp->curr_oidp = NULL;
@@ -3115,25 +3229,15 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   BTS = &isidp->bt_scan;
   BTREE_INIT_SCAN (BTS);
 
+  /* indicator whether covering index is used or not */
+  coverage_enabled = (indx_info->coverage != 0) && (scan_op_type == S_SELECT) && !mvcc_select_lock_needed;
+
   /* construct BTID_INT structure */
-  BTS->btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info
-      (thread_p, root_header, &BTS->btid_int, (BTS->btid_int.key_type == NULL)) != NO_ERROR)
+  if (scan_get_index_root_info (thread_p, indx_info, coverage_enabled, &BTS->btid_int) != NO_ERROR)
     {
-      pgbuf_unfix_and_init (thread_p, Root);
       goto exit_on_error;
     }
   BTS->is_btid_int_valid = true;
-
-  pgbuf_unfix_and_init (thread_p, Root);
-
-  /* XASL generation decided the search keys against the key domain it read for this index: a tree with another one
-   * fails the unresolved-domain check (execution) */
-  if (indx_info->key_type == NULL || !tp_domain_match (indx_info->key_type, BTS->btid_int.key_type, TP_EXACT_MATCH))
-    {
-      (void) domain_unresolved_error (-1, TP_DOMAIN_TYPE (BTS->btid_int.key_type));
-      goto exit_on_error;
-    }
 
   /* initialize key limits */
   if (scan_init_index_key_limit (thread_p, isidp, &indx_info->key_info, vd) != NO_ERROR)
@@ -3141,13 +3245,9 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       goto exit_on_error;
     }
 
-  /* attribute information of the index key */
-  if (heap_get_indexinfo_of_btid (thread_p, cls_oid, &indx_info->btid, &isidp->bt_type, &isidp->bt_num_attrs,
-				  &isidp->bt_attr_ids, &isidp->bt_attrs_prefix_length, NULL,
-				  &func_index_col_id) != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
+#if !defined (NDEBUG)
+  scan_check_index_key_attrs (thread_p, indx_info, cls_oid);
+#endif /* !NDEBUG */
 
   /* attribute information of the variable string attrs in index key */
   isidp->num_vstr = 0;
@@ -3163,8 +3263,6 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 	}
     }
 
-  /* indicator whether covering index is used or not */
-  coverage_enabled = (indx_info->coverage != 0) && (scan_op_type == S_SELECT) && !mvcc_select_lock_needed;
   scan_id->scan_stats.loose_index_scan = indx_info->ils_prefix_len > 0;
 
   /* is a single range? */
@@ -3307,9 +3405,15 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->nl_slice = NULL;
   isidp->nl_slice_ahead = 0;
   isidp->nl_keep_index = false;
+  isidp->nl_defer_on_miss = false;
+  isidp->nl_defer_first_only = false;
+  isidp->nl_deferred = false;
+  isidp->nl_miss_notify = NULL;
+  isidp->nl_miss_arg = NULL;
 
   if (scan_init_indx_coverage (thread_p, coverage_enabled, output_val_list, regu_val_list, vd, query_id,
-			       root_header->node.max_key_len, func_index_col_id, &(isidp->indx_cov)) != NO_ERROR)
+			       indx_info->root_info.max_key_len, indx_info->func_idx_col_id,
+			       &(isidp->indx_cov)) != NO_ERROR)
     {
       goto exit_on_error;
     }
@@ -3344,10 +3448,7 @@ exit_on_error:
     }
   isidp->key_cnt = 0;
 
-  if (isidp->bt_attr_ids)
-    {
-      db_private_free_and_init (thread_p, isidp->bt_attr_ids);
-    }
+  isidp->bt_attr_ids = NULL;
   if (isidp->vstr_ids)
     {
       db_private_free_and_init (thread_p, isidp->vstr_ids);
@@ -3489,7 +3590,7 @@ scan_switch_index_partition (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID * c
 
       btid_int->sys_btid = btid;
       btid_int->key_type = NULL;
-      if (btree_glean_root_header_info (thread_p, root_header, btid_int, true) != NO_ERROR)
+      if (btree_glean_root_header_info (thread_p, root, root_header, btid_int, true) != NO_ERROR)
 	{
 	  pgbuf_unfix_and_init (thread_p, root);
 	  return ER_FAILED;
@@ -3615,6 +3716,7 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   VPID root_vpid;
   PAGE_PTR root_page = NULL;
   BTREE_ROOT_HEADER *root_header = NULL;
+  int max_key_len;
   BTREE_SCAN *bts = NULL;
   int func_index_col_id;
   DB_TYPE single_node_type = DB_TYPE_NULL;
@@ -3637,10 +3739,31 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       return ER_FAILED;
     }
   root_header = btree_get_root_header (thread_p, root_page);
-  pgbuf_unfix_and_init (thread_p, root_page);
+  if (root_header == NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, root_page);
+      return ER_FAILED;
+    }
 
   /* initialize INDEX_SCAN_ID structure */
   isidp = &scan_id->s.isid;
+
+  /* index scan info */
+  bts = &isidp->bt_scan;
+  BTREE_INIT_SCAN (bts);
+
+  /* construct BTID_INT structure */
+  bts->btid_int.sys_btid = btid;
+  if (btree_glean_root_header_info
+      (thread_p, root_page, root_header, &bts->btid_int, bts->btid_int.key_type == NULL ? true : false) != NO_ERROR)
+    {
+      pgbuf_unfix_and_init (thread_p, root_page);
+      return ER_FAILED;
+    }
+  bts->is_btid_int_valid = true;
+  max_key_len = root_header->node.max_key_len;
+
+  pgbuf_unfix_and_init (thread_p, root_page);
 
   /* index information */
   isidp->indx_info = indx_info;
@@ -3666,22 +3789,9 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       goto exit_on_error;
     }
 
-  /* index scan info */
-  bts = &isidp->bt_scan;
-  BTREE_INIT_SCAN (bts);
-
-  /* construct BTID_INT structure */
-  bts->btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info
-      (thread_p, root_header, &bts->btid_int, bts->btid_int.key_type == NULL ? true : false) != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
-  bts->is_btid_int_valid = true;
-
   /* attribute information of the index key */
-  if (heap_get_indexinfo_of_btid (thread_p, cls_oid, &indx_info->btid, &isidp->bt_type, &isidp->bt_num_attrs,
-				  NULL, NULL, NULL, &func_index_col_id) != NO_ERROR)
+  if (heap_get_indexinfo_of_btid (thread_p, cls_oid, &indx_info->btid, NULL, &isidp->bt_num_attrs, NULL, NULL, NULL,
+				  &func_index_col_id) != NO_ERROR)
     {
       goto exit_on_error;
     }
@@ -3733,8 +3843,13 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->nl_slice = NULL;
   isidp->nl_slice_ahead = 0;
   isidp->nl_keep_index = false;
+  isidp->nl_defer_on_miss = false;
+  isidp->nl_defer_first_only = false;
+  isidp->nl_deferred = false;
+  isidp->nl_miss_notify = NULL;
+  isidp->nl_miss_arg = NULL;
 
-  if (scan_init_indx_coverage (thread_p, false, NULL, NULL, vd, query_id, root_header->node.max_key_len,
+  if (scan_init_indx_coverage (thread_p, false, NULL, NULL, vd, query_id, max_key_len,
 			       func_index_col_id, &(isidp->indx_cov)) != NO_ERROR)
     {
       goto exit_on_error;
@@ -3759,10 +3874,7 @@ exit_on_error:
     {
       isidp->key_vals = NULL;
     }
-  if (isidp->bt_attr_ids)
-    {
-      db_private_free_and_init (thread_p, isidp->bt_attr_ids);
-    }
+  isidp->bt_attr_ids = NULL;
   if (isidp->vstr_ids)
     {
       db_private_free_and_init (thread_p, isidp->vstr_ids);
@@ -3856,14 +3968,21 @@ scan_open_index_node_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       return ER_FAILED;
     }
   root_header = btree_get_root_header (thread_p, root_page);
-  pgbuf_unfix_and_init (thread_p, root_page);
+  if (root_header == NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, root_page);
+      return ER_FAILED;
+    }
 
   /* construct BTID_INT structure */
   idx_nsid_p->btns.btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info (thread_p, root_header, &idx_nsid_p->btns.btid_int, true) != NO_ERROR)
+  if (btree_glean_root_header_info (thread_p, root_page, root_header, &idx_nsid_p->btns.btid_int, true) != NO_ERROR)
     {
+      pgbuf_unfix_and_init (thread_p, root_page);
       return ER_FAILED;
     }
+
+  pgbuf_unfix_and_init (thread_p, root_page);
 
   idx_nsid_p->node_info_values = node_info_values;
   idx_nsid_p->node_info_regu_list = node_info_regu_list;
@@ -5299,14 +5418,7 @@ scan_close_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       isidp->key_cnt = 0;
 
       /* free allocated memory for the scan */
-      if (isidp->bt_attr_ids)
-	{
-	  db_private_free_and_init (thread_p, isidp->bt_attr_ids);
-	}
-      if (isidp->bt_attrs_prefix_length)
-	{
-	  db_private_free_and_init (thread_p, isidp->bt_attrs_prefix_length);
-	}
+      isidp->bt_attr_ids = NULL;
       if (isidp->vstr_ids)
 	{
 	  db_private_free_and_init (thread_p, isidp->vstr_ids);
@@ -5971,16 +6083,20 @@ scan_heap_scan_page_list (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, cons
     {
       scan_heap_scan_page_list_free_one (thread_p, keep);
 
-      error_code = file_get_all_data_sectors (thread_p, &hfid->vfid, keep);
+      /* The scan takes the sectors as the file lists them, the full table's before the partial table's, and does not
+       * sort them: every reader of the list walks it from its first entry, the serial scan
+       * (scan_heap_next_listed_page ()) and the parallel one (its granules), and reads a sector's pages in ascending
+       * order whatever sector came before.  A heap that only grew is listed in VSID order this way, so its rows come
+       * as they did when the list was sorted; the others come in the order of their file tables
+       * (file_collect_data_sectors ()).  Sorting the list, or only checking that it is sorted, was paid by every
+       * statement that opens the scan (CBRD-28753: a LIMIT 1 over a heap of 2,983 sectors whose full table pages
+       * overlap spent a third of its instructions there, one over a heap that only grew 3%). */
+      error_code = file_get_all_data_sectors_full_first (thread_p, &hfid->vfid, keep);
       if (error_code != NO_ERROR)
 	{
 	  scan_heap_scan_page_list_free_one (thread_p, keep);
 	  return error_code;
 	}
-
-      /* file order: the partial sectors come first and the full table keeps the order the sectors filled up;
-       * VSID is the first member of FILE_PARTIAL_SECTOR */
-      qsort (keep->partsect_ftab, keep->nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
 
       *keep_npages = 0;
       for (i = 0; i < keep->nsects; i++)
@@ -6102,6 +6218,37 @@ scan_heap_next_listed_row (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, RECDES
 }
 
 /*
+ * scan_reread_locked_pred_values () - the predicate columns of a row the scan has just locked, read again from the
+ *					record the lock returned, as eval_data_filter () left them for a row it passed
+ *   return: NO_ERROR, or the error the read raises
+ *   scan_id(in): the scan
+ *   scan_pred(in): its data filter
+ *   pred_attrs(in): the attribute cache of the filter's columns
+ *   cls_oid(in), oid(in): the class and the row
+ *   recdes(in): the record locator_lock_and_get_object_with_evaluation () returned
+ *
+ * Note: the filter read the columns from the record before the lock. To wait for the lock the call lets the page go
+ *	 and reads the record again, and another transaction may have rewritten it meanwhile -- a rolled back DELETE
+ *	 clears the delete MVCCID of the header, which moves the bytes after it -- so a value still pointing into the
+ *	 record seen before points at other bytes (CBRD-28824). A version the snapshot did not see was evaluated again
+ *	 from the new record (locator_mvcc_reev_cond_and_assignment ()), a version it saw was not: read them here
+ */
+static int
+scan_reread_locked_pred_values (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, SCAN_PRED * scan_pred,
+				SCAN_ATTRS * pred_attrs, OID * cls_oid, OID * oid, RECDES * recdes)
+{
+  if (scan_pred->regu_list == NULL || scan_id->val_list == NULL || pred_attrs->attr_cache == NULL)
+    {
+      return NO_ERROR;
+    }
+  if (heap_attrinfo_read_dbvalues_lazy (thread_p, oid, recdes, pred_attrs->attr_cache) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  return fetch_val_list (thread_p, scan_pred->regu_list, scan_id->vd, cls_oid, oid, NULL, PEEK);
+}
+
+/*
  * scan_next_heap_scan_rows () - the heap scan's next row, the row path: record by record, each through the filter
  */
 static SCAN_CODE
@@ -6118,6 +6265,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   UPDDEL_MVCC_COND_REEVAL upd_reev;
   OID retry_oid;
   LOG_LSA ref_lsa;
+  PAGE_PTR ref_pgptr;
   bool is_peeking;
   OBJECT_GET_STATUS object_get_status;
   regu_variable_list_node *p;
@@ -6246,9 +6394,10 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	  return (sp_scan == S_END) ? S_END : S_ERROR;
 	}
 
-      if (hsidp->scan_cache.page_watcher.pgptr != NULL)
+      ref_pgptr = hsidp->scan_cache.page_watcher.pgptr;
+      if (ref_pgptr != NULL)
 	{
-	  LSA_COPY (&ref_lsa, pgbuf_get_lsa (hsidp->scan_cache.page_watcher.pgptr));
+	  LSA_COPY (&ref_lsa, pgbuf_get_lsa (ref_pgptr));
 	}
 
       /* evaluate the predicates to see if the object qualifies */
@@ -6261,7 +6410,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	}
 
       if (is_peeking == PEEK && hsidp->scan_cache.page_watcher.pgptr != NULL
-	  && PGBUF_IS_PAGE_CHANGED (hsidp->scan_cache.page_watcher.pgptr, &ref_lsa))
+	  && PGBUF_IS_PAGE_MOVED (hsidp->scan_cache.page_watcher.pgptr, ref_pgptr, &ref_lsa))
 	{
 	  is_peeking = COPY;
 	  COPY_OID (&hsidp->curr_oid, &retry_oid);
@@ -6338,6 +6487,11 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      continue;
 	    }
 	  else if (sp_scan != S_SUCCESS)
+	    {
+	      return S_ERROR;
+	    }
+	  if (scan_reread_locked_pred_values (thread_p, scan_id, &hsidp->scan_pred, &hsidp->pred_attrs, &hsidp->cls_oid,
+					      p_current_oid, &recdes) != NO_ERROR)
 	    {
 	      return S_ERROR;
 	    }
@@ -6440,7 +6594,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
 	      if (object_get_status == OBJ_REPEAT_GET_WITH_LOCK
 		  || (hsidp->scan_cache.page_watcher.pgptr != NULL
-		      && PGBUF_IS_PAGE_CHANGED (hsidp->scan_cache.page_watcher.pgptr, &ref_lsa)))
+		      && PGBUF_IS_PAGE_MOVED (hsidp->scan_cache.page_watcher.pgptr, ref_pgptr, &ref_lsa)))
 		{
 		  is_peeking = COPY;
 		  COPY_OID (&hsidp->curr_oid, &retry_oid);
@@ -6461,7 +6615,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	    }
 
 	  if (is_peeking == PEEK && hsidp->scan_cache.page_watcher.pgptr != NULL
-	      && PGBUF_IS_PAGE_CHANGED (hsidp->scan_cache.page_watcher.pgptr, &ref_lsa))
+	      && PGBUF_IS_PAGE_MOVED (hsidp->scan_cache.page_watcher.pgptr, ref_pgptr, &ref_lsa))
 	    {
 	      is_peeking = COPY;
 	      COPY_OID (&hsidp->curr_oid, &retry_oid);
@@ -6478,7 +6632,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 		}
 
 	      if (is_peeking != 0 && hsidp->scan_cache.page_watcher.pgptr != NULL
-		  && PGBUF_IS_PAGE_CHANGED (hsidp->scan_cache.page_watcher.pgptr, &ref_lsa))
+		  && PGBUF_IS_PAGE_MOVED (hsidp->scan_cache.page_watcher.pgptr, ref_pgptr, &ref_lsa))
 		{
 		  is_peeking = COPY;
 		  COPY_OID (&hsidp->curr_oid, &retry_oid);
@@ -6499,7 +6653,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 		}
 
 	      if (is_peeking == PEEK && hsidp->scan_cache.page_watcher.pgptr != NULL
-		  && PGBUF_IS_PAGE_CHANGED (hsidp->scan_cache.page_watcher.pgptr, &ref_lsa))
+		  && PGBUF_IS_PAGE_MOVED (hsidp->scan_cache.page_watcher.pgptr, ref_pgptr, &ref_lsa))
 		{
 		  is_peeking = COPY;
 		  COPY_OID (&hsidp->curr_oid, &retry_oid);
@@ -6746,8 +6900,55 @@ scan_index_nl_batch_ok (const SCAN_ID * scan_id)
 }
 
 /*
+ * scan_index_nl_batch_has_miss () - check whether any heap page of the just-collected OIDs is absent from the buffer
+ *   return: true when at least one checked heap page is not in the buffer pool; false when all are resident
+ *   scan_id(in): the inner scan after call_get_next_index_oidset ()
+ *   first_only(in): true for semi/anti/single-row scans that only read-ahead the first OID of each row
+ */
+static bool
+scan_index_nl_batch_has_miss (const SCAN_ID * scan_id, bool first_only)
+{
+  const INDX_SCAN_ID *isidp = &scan_id->s.isid;
+  VPID vpids[SCAN_INDEX_READ_AHEAD_DISTANCE];
+  int count = isidp->oids_count;
+  int n = 0;
+  int i;
+
+  if (count <= 0)
+    {
+      return false;
+    }
+  if (count == 1 || first_only)
+    {
+      VPID vpid;
+
+      vpid.pageid = isidp->oid_list->oidp[0].pageid;
+      vpid.volid = isidp->oid_list->oidp[0].volid;
+      return pgbuf_has_unbuffered_page (&vpid, 1);
+    }
+  if (count > SCAN_INDEX_READ_AHEAD_DISTANCE)
+    {
+      count = SCAN_INDEX_READ_AHEAD_DISTANCE;
+    }
+  for (i = 0; i < count; i++)
+    {
+      const OID *oid = &isidp->oid_list->oidp[i];
+
+      if (n > 0 && vpids[n - 1].pageid == oid->pageid && vpids[n - 1].volid == oid->volid)
+	{
+	  continue;
+	}
+      vpids[n].pageid = oid->pageid;
+      vpids[n].volid = oid->volid;
+      n++;
+    }
+  return pgbuf_has_unbuffered_page (vpids, n);
+}
+
+/*
  * scan_index_nl_batch_collect () - read the OIDs of the current outer row from the index, without its heap lookups
- *   return: S_SUCCESS or S_ERROR
+ *   return: S_SUCCESS (OIDs copied when they fit), S_DOESNT_EXIST (only_on_miss was true and no heap page was absent
+ *	     from the buffer pool; nothing was copied into *oids and the OIDs stay in isidp->oid_list), or S_ERROR
  *   scan_id(in/out): the inner scan, rewound for the outer row
  *   oids(in/out): the caller's array (malloc), which the row's OIDs are appended to; grown here as they need
  *   alloc(in/out): OIDs the array has room for
@@ -6756,10 +6957,13 @@ scan_index_nl_batch_ok (const SCAN_ID * scan_id)
  *   n_oids(out):
  *   complete(out): false when the row has more OIDs than one buffer: nothing is copied, and the row scan reads the
  *		    index itself, or goes on from the buffer (scan_index_nl_batch_keep_first ())
+ *   only_on_miss(in): when true (batch currently empty), skip copying into *oids and return S_DOESNT_EXIST if the
+ *		       row has no OIDs or all of its checked heap pages are already resident in the buffer pool
+ *   first_only(in): when only_on_miss is true, check only the first OID's heap page
  */
 SCAN_CODE
 scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID ** oids, int *alloc, int used, int cap,
-			     int *n_oids, bool * complete)
+			     int *n_oids, bool * complete, bool only_on_miss, bool first_only)
 {
   INDX_SCAN_ID *isidp = &scan_id->s.isid;
   SCAN_CODE ret;
@@ -6772,44 +6976,73 @@ scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID ** 
   *n_oids = 0;
   *complete = false;
 
-  if (on_trace)
+  if (isidp->nl_deferred)
     {
-      tsc_getticks (&start_tick);
-      old_fetches = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
-      old_ioreads = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_IOREADS);
-      old_read_keys = scan_id->scan_stats.read_keys;
-      old_qualified_keys = scan_id->scan_stats.qualified_keys;
-      old_key_qualified_rows = scan_id->scan_stats.key_qualified_rows;
+      /* scan_next_index_scan () already called call_get_next_index_oidset () and accounted its trace stats */
+      isidp->nl_deferred = false;
+      only_on_miss = false;
+      ret = S_SUCCESS;
     }
-
-  ret = call_get_next_index_oidset (thread_p, scan_id, isidp, true);
-
-  if (on_trace)
+  else
     {
-      UINT64 fetches = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES) - old_fetches;
-      UINT64 ioreads = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_IOREADS) - old_ioreads;
-
-      tsc_getticks (&end_tick);
-      tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
-      TSC_ADD_TIMEVAL (scan_id->scan_stats.elapsed_scan, tv_diff);
-      scan_id->scan_stats.num_fetches += fetches;
-      scan_id->scan_stats.num_ioreads += ioreads;
-      if (scan_id->partition_stats != NULL)
+      if (on_trace)
 	{
-	  /* as scan_next_scan () does for the search of a row scan */
-	  TSC_ADD_TIMEVAL (scan_id->partition_stats->elapsed_scan, tv_diff);
-	  scan_id->partition_stats->num_fetches += fetches;
-	  scan_id->partition_stats->num_ioreads += ioreads;
-	  scan_id->partition_stats->read_keys += scan_id->scan_stats.read_keys - old_read_keys;
-	  scan_id->partition_stats->qualified_keys += scan_id->scan_stats.qualified_keys - old_qualified_keys;
-	  scan_id->partition_stats->key_qualified_rows +=
-	    scan_id->scan_stats.key_qualified_rows - old_key_qualified_rows;
+	  tsc_getticks (&start_tick);
+	  old_fetches = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
+	  old_ioreads = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_IOREADS);
+	  old_read_keys = scan_id->scan_stats.read_keys;
+	  old_qualified_keys = scan_id->scan_stats.qualified_keys;
+	  old_key_qualified_rows = scan_id->scan_stats.key_qualified_rows;
+	}
+
+      ret = call_get_next_index_oidset (thread_p, scan_id, isidp, true);
+
+      if (on_trace)
+	{
+	  UINT64 fetches = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES) - old_fetches;
+	  UINT64 ioreads = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_IOREADS) - old_ioreads;
+
+	  tsc_getticks (&end_tick);
+	  tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
+	  TSC_ADD_TIMEVAL (scan_id->scan_stats.elapsed_scan, tv_diff);
+	  scan_id->scan_stats.num_fetches += fetches;
+	  scan_id->scan_stats.num_ioreads += ioreads;
+	  if (scan_id->partition_stats != NULL)
+	    {
+	      /* as scan_next_scan () does for the search of a row scan */
+	      TSC_ADD_TIMEVAL (scan_id->partition_stats->elapsed_scan, tv_diff);
+	      scan_id->partition_stats->num_fetches += fetches;
+	      scan_id->partition_stats->num_ioreads += ioreads;
+	      scan_id->partition_stats->read_keys += scan_id->scan_stats.read_keys - old_read_keys;
+	      scan_id->partition_stats->qualified_keys += scan_id->scan_stats.qualified_keys - old_qualified_keys;
+	      scan_id->partition_stats->key_qualified_rows +=
+		scan_id->scan_stats.key_qualified_rows - old_key_qualified_rows;
+	    }
 	}
     }
 
   if (ret == S_ERROR)
     {
       return S_ERROR;
+    }
+  if (only_on_miss)
+    {
+      if (ret != S_SUCCESS || isidp->oids_count <= 0)
+	{
+	  *complete = true;
+	  return S_DOESNT_EXIST;
+	}
+      if (!scan_index_nl_batch_has_miss (scan_id, first_only))
+	{
+	  *n_oids = isidp->oids_count;
+	  *complete = BTREE_END_OF_SCAN (&isidp->bt_scan);
+	  if (isidp->oids_count <= SCAN_INDEX_READ_AHEAD_DISTANCE && !first_only)
+	    {
+	      /* all OIDs in this buffer were just verified resident: skip a redundant scan_index_read_ahead () */
+	      isidp->ahead_next = INT_MAX;
+	    }
+	  return S_DOESNT_EXIST;
+	}
     }
   if (ret == S_SUCCESS)
     {
@@ -7119,6 +7352,20 @@ scan_next_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 		{
 		  return ret;
 		}
+	      if (isidp->nl_defer_on_miss && isidp->oids_count > 0)
+		{
+		  if ((BTREE_END_OF_SCAN (&isidp->bt_scan) || isidp->nl_defer_first_only)
+		      && scan_index_nl_batch_has_miss (scan_id, isidp->nl_defer_first_only))
+		    {
+		      /* heap page absent from buffer: defer to NL batch with OIDs already in oid_list */
+		      isidp->nl_deferred = true;
+		      return S_END;
+		    }
+		  if (isidp->oids_count <= SCAN_INDEX_READ_AHEAD_DISTANCE && !isidp->nl_defer_first_only)
+		    {
+		      isidp->ahead_next = INT_MAX;
+		    }
+		}
 
 	      scan_id->position = S_ON;
 	      isidp->curr_oidno = 0;	/* first oid number */
@@ -7376,7 +7623,7 @@ scan_next_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      scan_id->scan_stats.read_ahead_pages += scan_index_read_ahead (thread_p, isidp, false);
 	    }
 
-	  lookup_status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, &data_filter, isolation);
+	  lookup_status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, &data_filter, isolation, NULL);
 
 	  if (thread_is_on_trace (thread_p))
 	    {
@@ -8237,6 +8484,48 @@ scan_fix_bitmap_heap_page (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache,
   return NO_ERROR;
 }
 
+/*
+ * scan_bitmap_copy_home () - the row of a slot as the copy of its heap page holds it, when the snapshot sees it there
+ *   return: recdes, or NULL when the row must be looked up on the page
+ *   copy(in): the copy of the page
+ *   slotid(in):
+ *   scan_cache(in): the scan's cache (its snapshot)
+ *   recdes(out): peeked from the copy
+ *
+ * Note: A heap step that keeps no page between its rows copies a page once on entering it and reads from the copy
+ *	 the REC_HOME rows the snapshot sees, as the cached heap scan does (CBRD-28805). Any other row (a relocated or
+ *	 big one, an empty slot, a version newer than the snapshot, a delete the snapshot sees) is looked up on the page
+ *	 the way a step that copies nothing looks every row up: that page may be gone since the copy.
+ */
+RECDES *
+scan_bitmap_copy_home (THREAD_ENTRY * thread_p, PGBUF_COPY_BUFFER_HANDLE copy, PGSLOTID slotid,
+		       HEAP_SCANCACHE * scan_cache, RECDES * recdes)
+{
+  PAGE_PTR pgptr = pgbuf_copy_buffer_get_page_ptr (copy);
+  MVCC_SNAPSHOT *snapshot = scan_cache->mvcc_snapshot;
+  MVCC_REC_HEADER mvcc_header;
+
+  if (spage_get_record_type (pgptr, slotid) != REC_HOME
+      || spage_get_record (thread_p, pgptr, slotid, recdes, PEEK) != S_SUCCESS
+      || or_mvcc_get_header (recdes, &mvcc_header) != NO_ERROR)
+    {
+      return NULL;
+    }
+  /* heap_scan_get_visible_version () checks the returned row again in its shortcut and must reach the same answer;
+   * otherwise it falls through to heap_get_visible_version_internal (), which fixes the page as one that must exist,
+   * and vacuum may have deallocated the page since the copy. The two agree while both read this header against the
+   * same snapshot: the callers pass the class OID (without it the shortcut sees nothing visible) and ask for no OOS
+   * expansion (with it the shortcut skips a row holding OOS OIDs), and scan_bitmap_marks::scan_qualifies () keeps
+   * out classes without MVCC, whose rows the shortcut takes as visible without the snapshot. */
+  if (MVCC_IS_HEADER_ALL_VISIBLE (&mvcc_header)
+      || (snapshot != NULL && snapshot->snapshot_fnc != NULL
+	  && snapshot->snapshot_fnc (thread_p, &mvcc_header, snapshot) == SNAPSHOT_SATISFIED))
+    {
+      return recdes;
+    }
+  return NULL;
+}
+
 // *INDENT-OFF*
 /* a serial index scan run as a bitmap heap scan: the scan is the one worker of its marks */
 struct scan_index_bitmap
@@ -8256,6 +8545,8 @@ struct scan_index_bitmap
   bool over_asked;		/* the lists were asked for */
   bool over_on;			/* ... and are being read */
   OID oid;			/* the row being looked up */
+  PGBUF_COPY_BUFFER_HANDLE copy;	/* the copy of the page being read, for a step that keeps no page; NULL otherwise */
+  VPID copy_vpid;		/* the page in copy */
 };
 // *INDENT-ON*
 
@@ -8313,6 +8604,9 @@ scan_index_bitmap_start (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   bm->over_asked = false;
   bm->over_on = false;
   OID_SET_NULL (&bm->oid);
+  /* out of memory leaves the step looking every row up on its page */
+  bm->copy = (!isidp->bitmap_keep_page && !scan_id->fixed) ? pgbuf_copy_buffer_alloc () : NULL;
+  VPID_SET_NULL (&bm->copy_vpid);
   isidp->bitmap = bm;
   return NO_ERROR;
 }
@@ -8334,6 +8628,7 @@ scan_index_bitmap_free (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp)
       pgbuf_ordered_unfix (thread_p, &isidp->scan_cache.page_watcher);
     }
   bm->marks.close_worker (thread_p, bm->worker);
+  pgbuf_copy_buffer_free (bm->copy);
   delete bm;
   isidp->bitmap = NULL;
 }
@@ -8554,33 +8849,68 @@ scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO 
 	  slot = bm->oid.slotid;
 	}
 
-      /* look the row up on its page, fixed as one that may be gone; the lookup takes the page from the scan cache */
-      error_code = scan_fix_bitmap_heap_page (thread_p, &isidp->scan_cache, &bm->vpid, &is_fixed);
-      if (error_code != NO_ERROR)
+      RECDES copy_recdes;
+      RECDES *home = NULL;
+
+      if (bm->copy != NULL)
 	{
-	  status = S_ERROR;
-	  break;
-	}
-      if (!is_fixed)
-	{
-	  /* vacuum deallocated the page: no row of it is visible */
-	  if (bm->entry_on)
+	  if (!VPID_EQ (&bm->copy_vpid, &bm->vpid))
 	    {
-	      bm->entry_on = false;
-	      bm->entry++;
+	      /* entering the page: it is fixed once, copied and let go at once */
+	      error_code = scan_fix_bitmap_heap_page (thread_p, &isidp->scan_cache, &bm->vpid, &is_fixed);
+	      if (error_code != NO_ERROR)
+		{
+		  status = S_ERROR;
+		  break;
+		}
+	      if (is_fixed)
+		{
+		  pgbuf_copy_page_for_scan (isidp->scan_cache.page_watcher.pgptr, bm->copy);
+		  pgbuf_ordered_unfix (thread_p, &isidp->scan_cache.page_watcher);
+		  bm->copy_vpid = bm->vpid;
+		}
 	    }
-	  continue;
+	  if (VPID_EQ (&bm->copy_vpid, &bm->vpid))
+	    {
+	      home = scan_bitmap_copy_home (thread_p, bm->copy, (PGSLOTID) slot, &isidp->scan_cache, &copy_recdes);
+	    }
+	}
+      if (home == NULL)
+	{
+	  /* look the row up on its page, fixed as one that may be gone; the lookup takes the page from the scan
+	   * cache */
+	  error_code = scan_fix_bitmap_heap_page (thread_p, &isidp->scan_cache, &bm->vpid, &is_fixed);
+	  if (error_code != NO_ERROR)
+	    {
+	      status = S_ERROR;
+	      break;
+	    }
+	  if (!is_fixed)
+	    {
+	      /* vacuum deallocated the page: no row of it is visible */
+	      if (bm->entry_on)
+		{
+		  bm->entry_on = false;
+		  bm->entry++;
+		}
+	      continue;
+	    }
+	}
+
+      bm->oid.volid = bm->vpid.volid;
+      bm->oid.pageid = bm->vpid.pageid;
+      bm->oid.slotid = (PGSLOTID) slot;
+      isidp->curr_oidp = &bm->oid;
+      if (home != NULL)
+	{
+	  status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, data_filter, isolation, home);
 	}
       else
 	{
 	  const auto keep_page_save = isidp->scan_cache.cache_last_fix_page;
 
-	  bm->oid.volid = bm->vpid.volid;
-	  bm->oid.pageid = bm->vpid.pageid;
-	  bm->oid.slotid = (PGSLOTID) slot;
-	  isidp->curr_oidp = &bm->oid;
 	  isidp->scan_cache.cache_last_fix_page = true;
-	  status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, data_filter, isolation);
+	  status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, data_filter, isolation, NULL);
 	  isidp->scan_cache.cache_last_fix_page = keep_page_save;
 	  if (!isidp->bitmap_keep_page && isidp->scan_cache.page_watcher.pgptr != NULL)
 	    {
@@ -8626,12 +8956,14 @@ scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO 
  *   isidp(in/out): Index scan identifier
  *   data_filter(in): data filter information
  *   isolation(in): transaction isolation level
+ *   copy_recdes(in): the row in the copy of its page, which the snapshot sees (scan_bitmap_copy_home ()); NULL to
+ *		      look it up on its page
  *
  * Note: If the tuple is not qualified for data filter, S_DOESNT_EXIST is returned.
  */
 STATIC_INLINE SCAN_CODE
 scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_ID * isidp,
-			     FILTER_INFO * data_filter, TRAN_ISOLATION isolation)
+			     FILTER_INFO * data_filter, TRAN_ISOLATION isolation, RECDES * copy_recdes)
 {
   SCAN_CODE sp_scan;
   DB_LOGICAL ev_res;
@@ -8651,9 +8983,27 @@ scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SC
       recdes.data = NULL;
     }
 
-  sp_scan =
-    heap_get_visible_version (thread_p, isidp->curr_oidp, NULL, &recdes, &isidp->scan_cache, scan_id->fixed,
-			      NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  {
+    UINT64 io_before = (thread_p != NULL) ? thread_p->pgbuf_io_read_cnt : 0;
+
+    if (copy_recdes != NULL)
+      {
+	sp_scan =
+	  heap_scan_get_visible_version (thread_p, isidp->curr_oidp, &isidp->scan_cache.node.class_oid, &recdes,
+					 copy_recdes, &isidp->scan_cache, scan_id->fixed, NULL_CHN,
+					 HEAP_RECDES_DONT_CONSUME_RAW_BYTES, true);
+      }
+    else
+      {
+	sp_scan =
+	  heap_get_visible_version (thread_p, isidp->curr_oidp, NULL, &recdes, &isidp->scan_cache, scan_id->fixed,
+				    NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+      }
+    if (unlikely (thread_p != NULL && thread_p->pgbuf_io_read_cnt != io_before) && isidp->nl_miss_notify != NULL)
+      {
+	isidp->nl_miss_notify (isidp->nl_miss_arg);
+      }
+  }
   if (sp_scan == S_SNAPSHOT_NOT_SATISFIED)
     {
       if (SCAN_IS_INDEX_COVERED (isidp))
@@ -8728,6 +9078,11 @@ scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SC
 	      return S_DOESNT_EXIST;
 	    default:
 	      break;
+	    }
+	  if (scan_reread_locked_pred_values (thread_p, scan_id, &isidp->scan_pred, &isidp->pred_attrs, &isidp->cls_oid,
+					      isidp->curr_oidp, &recdes) != NO_ERROR)
+	    {
+	      return S_ERROR;
 	    }
 	}
     }
@@ -9576,6 +9931,10 @@ scan_handle_single_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id, QP_SCAN_FUNC n
 
 	  if (result == S_END)
 	    {
+	      if (s_id->type == S_INDX_SCAN && s_id->s.isid.nl_deferred)
+		{
+		  return S_END;
+		}
 	      qdata_set_value_list_to_null (s_id->val_list);
 	      result = S_SUCCESS;
 	    }
@@ -9631,6 +9990,10 @@ scan_handle_single_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id, QP_SCAN_FUNC n
 
 	  if (result == S_END)
 	    {
+	      if (s_id->type == S_INDX_SCAN && s_id->s.isid.nl_deferred)
+		{
+		  return S_END;
+		}
 	      if (!s_id->single_fetched)
 		{
 		  /* no qualified items, return a NULL row */
@@ -9652,11 +10015,20 @@ end:
   /* maintain what is apparently supposed to be an invariant-- S_END implies position is "after" the scan */
   if (result == S_END)
     {
+      if (s_id->type == S_INDX_SCAN && s_id->s.isid.nl_deferred)
+	{
+	  return S_END;
+	}
       /* a fixed heap scan that stopped at its first match still holds its page: release it before the outer scans
-       * of the chain move */
+       * of the chain move. So does a list scan that stopped at its first match: the list of a correlated derived
+       * table is destroyed when the outer row ends (qexec_clear_all_lists ()) */
       if (s_id->type == S_HEAP_SCAN && s_id->s.hsid.scan_cache.page_watcher.pgptr != NULL)
 	{
 	  pgbuf_ordered_unfix (thread_p, &s_id->s.hsid.scan_cache.page_watcher);
+	}
+      else if (s_id->type == S_LIST_SCAN && s_id->s.llsid.lsid.curr_pgptr != NULL)
+	{
+	  qfile_end_scan_fix (thread_p, &s_id->s.llsid.lsid);
 	}
       if (s_id->direction != S_BACKWARD)
 	{
@@ -9746,28 +10118,28 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
   if (scan_id->type != S_HEAP_SCAN || scan_id->grouped || scan_id->direction != S_FORWARD
       || hsidp->recordinfo_regu_list != NULL)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (grouped, backward or record info)";
+      hsidp->batch_why_not = "grouped, backward or record-info scan";
       return hsidp->batch_state;
     }
   if (!hsidp->scancache_inited)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (not started)";
+      hsidp->batch_why_not = "scan not started";
       return hsidp->batch_state;
     }
   /* a class without MVCC has no snapshot to judge its rows by: heap_page_collect_visible () relies on this refusal */
   if (scan_id->mvcc_select_lock_needed || scan_id->scan_op_type != S_SELECT || hsidp->scan_cache.mvcc_disabled_class)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (it locks, or not a SELECT)";
+      hsidp->batch_why_not = "locking or non-SELECT scan";
       return hsidp->batch_state;
     }
   if (scan_id->single_fetch != QPROC_NO_SINGLE_INNER)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (single fetch)";
+      hsidp->batch_why_not = "single-fetch scan";
       return hsidp->batch_state;
     }
   if (scan_id->qualification != QPROC_QUALIFIED)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (qualification)";
+      hsidp->batch_why_not = "non-qualifying scan";
       return hsidp->batch_state;
     }
   /* A consumer (an aggregate, a projection, a hash GROUP BY, a hash join's build) reads the chunk's rows where the
@@ -9783,7 +10155,7 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
   reads_copy = HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache);
   if (!cached_ok && !scan_id->fixed && !reads_copy)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (it lets its page go between rows)";
+      hsidp->batch_why_not = "scan lets its page go between rows";
       return hsidp->batch_state;
     }
 
@@ -10027,6 +10399,12 @@ scan_batch_park (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp)
 {
   SCAN_BATCH_KEEP *keep = (hsidp->batch_spec != NULL) ? hsidp->batch_spec->batch_keep : NULL;
 
+  if (hsidp->batch_plan != NULL && thread_is_on_trace (thread_p))
+    {
+      /* the trace is written after the scan ends, when the plan is parked or freed: its shape stays on the scan for
+       * the plan section (qdump_print_plan_detail_text ()) */
+      expr_batch_plan_shape (hsidp->batch_plan, &hsidp->batch_shape);
+    }
   if (keep != NULL && hsidp->batch_plan != NULL)
     {
       assert (keep->plan == NULL);
@@ -10167,7 +10545,7 @@ scan_batch_collect_chunk (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, const VPID
 	}
       if (rc != NO_ERROR)
 	{
-	  hsidp->batch_why_not = "a record of a representation the batch does not decode";
+	  hsidp->batch_why_not = "unsupported record representation";
 	  return code;
 	}
       /* learned with nothing collected yet: the walk goes on from that record, now a row */
@@ -11351,6 +11729,22 @@ scan_add_oos_read_stats (OOS_READ_STATS * total, const OOS_READ_STATS * since, c
   total->ioreads += now->ioreads - since->ioreads;
 }
 
+/*
+ * scan_bound_oos_read_time () - keep a scan's OOS read time within the scan's time
+ *
+ * A parallel scan adds its longest worker's OOS read time to the leader's scan statistics, but the scan's time
+ * is only the leader's time inside the scan. With row-by-row gather the leader does not wait for the workers
+ * while it is outside the scan, so a worker can spend longer reading OOS values than the leader spends in the
+ * scan (CBRD-28074). No more than the scan's time can have gone to OOS reads, so the OOS time stops there.
+ */
+void
+scan_bound_oos_read_time (OOS_READ_STATS * oos_reads, const struct timeval *elapsed_scan)
+{
+  struct timeval scan_time = *elapsed_scan;
+
+  perfmon_update_min_timeval (&oos_reads->elapsed, &scan_time);
+}
+
 #if defined (SERVER_MODE)
 /*
  * scan_print_stats_json () -
@@ -11415,6 +11809,33 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
 		}
 	      trace_json_object_set_new (scan, "agl", trace_json_string (agl_index));
 	      free (agl_index);
+	    }
+
+	  if (scan_id->type == S_HEAP_SCAN
+	      && (scan_id->scan_stats.batch_pages > 0 || scan_id->scan_stats.batch_pages_rowpath > 0
+		  || scan_id->s.hsid.batch_why_not != NULL))
+	    {
+	      /* the page batch, as the text trace shows it (scan_print_stats_text ()) */
+	      if (scan_id->scan_stats.batch_pages > 0 || scan_id->scan_stats.batch_pages_rowpath > 0)
+		{
+		  trace_json_object_set_new (scan, "batch_pages", trace_json_integer (scan_id->scan_stats.batch_pages));
+		  trace_json_object_set_new (scan, "batch_pages_rowpath",
+					     trace_json_integer (scan_id->scan_stats.batch_pages_rowpath));
+		  if (scan_id->scan_stats.batch_pages_offpage > 0)
+		    {
+		      trace_json_object_set_new (scan, "batch_pages_offpage",
+						 trace_json_integer (scan_id->scan_stats.batch_pages_offpage));
+		    }
+		  if (scan_id->s.hsid.batch_why_not != NULL && scan_id->scan_stats.batch_pages_rowpath > 0)
+		    {
+		      trace_json_object_set_new (scan, "batch_rowpath_last",
+						 trace_json_string (scan_id->s.hsid.batch_why_not));
+		    }
+		}
+	      else
+		{
+		  trace_json_object_set_new (scan, "batch_why_not", trace_json_string (scan_id->s.hsid.batch_why_not));
+		}
 	    }
 
 	  if (scan_id->scan_stats.noscan)
@@ -11648,14 +12069,16 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
 	    }
 	}
       fprintf (fp, ")");
-      if (thread_get_thread_entry_info ()->trace_plan_detail && scan_id->type == S_HEAP_SCAN
+      if (scan_id->type == S_HEAP_SCAN
 	  && (scan_id->scan_stats.batch_pages > 0 || scan_id->scan_stats.batch_pages_rowpath > 0
 	      || scan_id->s.hsid.batch_why_not != NULL))
 	{
-	  /* the page batch (expr_batch.h): shown with the plan details only, like the compiler's sections, in a group
-	   * of its own after the scan's -- the scan's own figures end the line as they do without it.  A parallel
-	   * scan's workers show theirs in their own dump (px_scan_trace_handler: expr_batch_dump ()); the parent's
-	   * counters stay 0 */
+	  /* the page batch (expr_batch.h): the pages it took and handed back are counted as the scan runs, so they are
+	   * in the default trace, in a group of their own after the scan's -- the scan's own figures end the line as
+	   * they do without it.  A parallel scan's workers count theirs on their own line, per worker
+	   * (accumulative_trace_storage::dump_stats_text ()); the parent's counters stay 0.  The cause of the row path
+	   * (last:, batch skipped:) is printed by default too, as a runtime diagnosis of the scan: so a trace-carrying
+	   * answer changes when the batch's coverage changes, which a coverage commit re-blesses (CBRD-28184) */
 	  if (scan_id->scan_stats.batch_pages > 0 || scan_id->scan_stats.batch_pages_rowpath > 0)
 	    {
 	      /* the last chunk's cause for the row path, kept on the scan (the plan is gone by now) */
@@ -11675,7 +12098,7 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
 	    }
 	  else
 	    {
-	      fprintf (fp, " (batch: no (%s))", scan_id->s.hsid.batch_why_not);
+	      fprintf (fp, " (batch skipped: %s)", scan_id->s.hsid.batch_why_not);
 	    }
 	}
       break;
@@ -11785,7 +12208,7 @@ scan_build_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	}
 
       /* make hash key */
-      hash_key = qdata_hash_scan_key (key, UINT_MAX, llsidp->hlsid.hash_list_scan_type);
+      hash_key = qdata_hash_scan_key (key, llsidp->hlsid.hash_list_scan_type);
 
       switch (llsidp->hlsid.hash_list_scan_type)
 	{
@@ -11978,7 +12401,7 @@ scan_hash_probe_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, QFILE_TUPLE * 
 	  return S_ERROR;
 	}
       /* make hash key */
-      hash_key = qdata_hash_scan_key (key, UINT_MAX, llsidp->hlsid.hash_list_scan_type);
+      hash_key = qdata_hash_scan_key (key, llsidp->hlsid.hash_list_scan_type);
       llsidp->hlsid.curr_hash_key = hash_key;
 
       switch (llsidp->hlsid.hash_list_scan_type)
@@ -12135,20 +12558,10 @@ check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_y
   int build_cnt;
   regu_variable_list_node *build, *probe;
   UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
-  INT64 tuple_cnt;
-  UINT64 slot_array_size, entries_size, payload_size, in_mem_size, hybrid_size;
 
   assert (hash_list_scan_yn == 0 || hash_list_scan_yn == 1);
   /* no_hash_list_scan sql hint check, or key pairs XASL generation found no domain for */
   if (hash_list_scan_yn == 0)
-    {
-      return HASH_METH_NOT_USE;
-    }
-
-  tuple_cnt = llsidp->list_id->tuple_cnt;
-
-  /* count of tuple of list file > 0 */
-  if (tuple_cnt <= 0)
     {
       return HASH_METH_NOT_USE;
     }
@@ -12183,36 +12596,5 @@ check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_y
       return HASH_METH_NOT_USE;
     }
 
-  /* The IN_MEM/HYBRID table is int-indexed, capped at INT_MAX rows;
-   * larger builds use HASH_FILE. */
-  if (tuple_cnt > INT_MAX)
-    {
-      return HASH_METH_HASH_FILE;
-    }
-
-  slot_array_size = (UINT64) mht_hls_slot_count ((int) tuple_cnt) * sizeof (MHT_HLS_SLOT);
-  entries_size = (UINT64) tuple_cnt *sizeof (MHT_HLS_ENTRY);
-
-  /* IN_MEM: slot array + one entry (header) per row + the tuples themselves */
-  payload_size = (UINT64) llsidp->list_id->page_cnt * DB_PAGESIZE;
-  in_mem_size = slot_array_size + entries_size + payload_size;
-
-  /* HYBRID: slot array + one entry (header) per row + a tuple position per row; tuples stay on the temp file */
-  payload_size = (UINT64) tuple_cnt *sizeof (QFILE_TUPLE_SIMPLE_POS);
-  hybrid_size = slot_array_size + entries_size + payload_size;
-
-  if (in_mem_size <= mem_limit)
-    {
-      return HASH_METH_IN_MEM;
-    }
-  else if (hybrid_size <= mem_limit)
-    {
-      return HASH_METH_HYBRID;
-    }
-  else
-    {
-      return HASH_METH_HASH_FILE;
-    }
-
-  return HASH_METH_NOT_USE;
+  return qdata_hash_scan_method (llsidp->list_id, mem_limit);
 }

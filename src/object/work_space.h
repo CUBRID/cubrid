@@ -89,6 +89,7 @@ struct ws_repl_obj
   int rk_metadata_length;
   bool has_index;
   int operation;
+  int oos_attrid;
   RECDES *recdes;
   char *packed_prior_value;	/* _db_serial write-back: the value it replaced, or NULL */
   int packed_prior_value_length;
@@ -267,6 +268,11 @@ struct ws_statistics
 
 #define WS_ISDIRTY(mop) (ws_is_dirty (mop))
 
+/*
+ * Only ws_dirty_internal () may take an object from clean to dirty for a flush: it also sets the CDC trigger bit of
+ * the object, which stays after the dirty flag is cleared and is right only if every clean-to-dirty change sets it
+ * again. ws_unhide_new_old_trigger_obj () turns the flag back on only for a vid proxy instance it hid.
+ */
 #define WS_SET_DIRTY(mop) \
   do \
     { \
@@ -496,6 +502,7 @@ extern void ws_free_temp_mop (MOP op);
 
 /* Dirty list maintenance */
 extern void ws_dirty (MOP op);
+extern void ws_dirty_keep_trigger_involved (MOP op);
 extern int ws_is_dirty (MOP mop);
 extern int ws_is_deleted (MOP mop);
 extern void ws_set_deleted (MOP mop);
@@ -556,7 +563,7 @@ extern int ws_map (MAPFUNC function, void *args);
 /* Transaction management support */
 extern void ws_reset_authorization_cache (void);
 extern void ws_clear_hints (MOP obj, bool leave_pinned);
-extern void ws_clear_all_hints (bool retain_lock);
+extern void ws_clear_all_hints (bool retain_lock, bool committed);
 extern void ws_abort_mops (bool only_unpinned);
 extern void ws_set_defer_free (bool defer);
 extern void ws_decache_allxlockmops_but_norealclasses (void);
@@ -698,10 +705,13 @@ public:
   int ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int packed_pkey_value_length,
 			       const char *rk_metadata, int rk_metadata_length, RECDES * recdes, int operation,
 			       bool has_index, char *packed_prior_value, int packed_prior_value_length,
-			       bool serial_issue);
+			       bool serial_issue, int oos_attrid = NULL_ATTRID);
   void ws_init_repl_objs (void);
   void ws_clear_all_repl_objs (void);
+  WS_REPL_OBJ *ws_detach_last_repl_objs (int count);
+  WS_REPL_OBJ *ws_detach_trailing_oos_repl_objs (void);
   void ws_free_repl_obj (WS_REPL_OBJ * obj);
+  int ws_get_repl_obj_count (void) const;
   WS_REPL_OBJ *ws_get_repl_obj_from_list (void);
   void ws_set_repl_error_into_error_link (LC_COPYAREA_ONEOBJ * obj, char *content_ptr);
   WS_REPL_FLUSH_ERR *ws_get_repl_error_from_error_link (void);

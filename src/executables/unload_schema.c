@@ -83,6 +83,10 @@
 #define VCLASS_QUERY_SPEC_SUFFIX         "_vclass_query_spec"
 #define UK_SUFFIX            "_uk"
 
+/* The last value issued. For a cached serial, [current_val] alone is the end of its block. The function is NULL for a
+ * serial dropped during the query. */
+#define SERIAL_LAST_VALUE "nvl (serial_current_value_by_oid ([serial]), [serial].[current_val])"
+
 
 #define EX_ERROR_CHECK(c,d,m)                                 \
   do {                                                        \
@@ -723,14 +727,14 @@ export_serial (extract_context & ctxt, print_output & output_ctx)
    * when changing the following query. Notice the order of the result.
    */
   const char *query_all =
-    "select [unique_name], [name], [owner].[name], " "[current_val], " "[increment_val], " "[max_val], " "[min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], " "[started], " "[cached_num], " "[comment] "
-    "from [_db_serial] where [class_name] is null and [attr_name] is null";
+    "from [_db_serial] [serial] where [class_name] is null and [attr_name] is null";
 
   const char *query_user =
-    "select [unique_name], [name], [owner].[name], " "[current_val], " "[increment_val], " "[max_val], " "[min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], " "[started], " "[cached_num], " "[comment] "
-    "from [_db_serial] where [class_name] is null and [attr_name] is null and owner.name='%s'";
+    "from [_db_serial] [serial] where [class_name] is null and [attr_name] is null and owner.name='%s'";
 
   if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
     {
@@ -932,14 +936,14 @@ emit_class_alter_serial (extract_context & ctxt, print_output & output_ctx)
    * when changing the following query. Notice the order of the result.
    */
   const char *query_all =
-    "select [unique_name], [name], [owner].[name], [current_val], [increment_val], [max_val], [min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], [started], [cached_num], [class_name], [comment] "
-    "from [_db_serial] where [class_name] is not null and [attr_name] is not null";
+    "from [_db_serial] [serial] where [class_name] is not null and [attr_name] is not null";
 
   const char *query_user =
-    "select [unique_name], [name], [owner].[name], [current_val], [increment_val], [max_val], [min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], [started], [cached_num], [class_name], [comment] "
-    "from [_db_serial] where [class_name] is not null and [attr_name] is not null and owner.name='%s'";
+    "from [_db_serial] [serial] where [class_name] is not null and [attr_name] is not null and owner.name='%s'";
 
   if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
     {
@@ -3152,24 +3156,17 @@ emit_attribute_def (extract_context & ctxt, print_output & output_ctx, DB_ATTRIB
 
   default_value = db_attribute_default (attribute);
   if ((default_value != NULL && !DB_IS_NULL (default_value))
-      || attribute->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE)
+      || DB_HAS_DEFAULT_EXPR (&attribute->default_value.default_expr))
     {
-      const char *default_expr_type_str;
-
       if (qualifier != SHARED_ATTRIBUTE)
 	{
 	  output_ctx (" DEFAULT ");
 	}
 
-      if (attribute->default_value.default_expr.default_expr_op == T_TO_CHAR)
+      if (DB_HAS_DEFAULT_EXPR (&attribute->default_value.default_expr))
 	{
-	  output_ctx ("TO_CHAR(");
-	}
-
-      default_expr_type_str = db_default_expression_string (attribute->default_value.default_expr.default_expr_type);
-      if (default_expr_type_str != NULL)
-	{
-	  output_ctx ("%s", default_expr_type_str);
+	  /* an expression DEFAULT is emitted as its original text, in the parenthesized normal form, e.g. "(1+1)" */
+	  output_ctx ("%s", attribute->default_value.default_expr.default_expr_text);
 	}
       else
 	{
@@ -3183,18 +3180,6 @@ emit_attribute_def (extract_context & ctxt, print_output & output_ctx, DB_ATTRIB
 	      /* use the desc_ printer, need to have this in a better place */
 	      desc_value_print (output_ctx, default_value);
 	    }
-	}
-
-      if (attribute->default_value.default_expr.default_expr_op == T_TO_CHAR)
-	{
-	  if (attribute->default_value.default_expr.default_expr_format != NULL)
-	    {
-	      output_ctx (", \'");
-	      output_ctx ("%s", attribute->default_value.default_expr.default_expr_format);
-	      output_ctx ("\'");
-	    }
-
-	  output_ctx (")");
 	}
     }
 
@@ -4377,6 +4362,7 @@ emit_stored_procedure_args (print_output & output_ctx, int arg_cnt, DB_SET * arg
 {
   MOP arg;
   DB_VALUE arg_val, arg_name_val, arg_mode_val, arg_type_val, arg_comment_val;
+  DB_VALUE arg_optional_val, arg_default_val, arg_default_expr_val;
   int arg_mode, arg_type, i, save;
   int err;
   int err_count = 0;
@@ -4397,7 +4383,10 @@ emit_stored_procedure_args (print_output & output_ctx, int arg_cnt, DB_SET * arg
       if ((err = db_get (arg, SP_ARG_ATTR_ARG_NAME, &arg_name_val)) != NO_ERROR
 	  || (err = db_get (arg, SP_ARG_ATTR_MODE, &arg_mode_val)) != NO_ERROR
 	  || (err = db_get (arg, SP_ARG_ATTR_DATA_TYPE, &arg_type_val)) != NO_ERROR
-	  || (err = db_get (arg, SP_ARG_ATTR_COMMENT, &arg_comment_val)) != NO_ERROR)
+	  || (err = db_get (arg, SP_ARG_ATTR_COMMENT, &arg_comment_val)) != NO_ERROR
+	  || (err = db_get (arg, SP_ARG_ATTR_IS_OPTIONAL, &arg_optional_val)) != NO_ERROR
+	  || (err = db_get (arg, SP_ARG_ATTR_DEFAULT_VALUE, &arg_default_val)) != NO_ERROR
+	  || (err = db_get (arg, SP_ARG_ATTR_DEFAULT_EXPR, &arg_default_expr_val)) != NO_ERROR)
 	{
 	  err_count++;
 	  continue;
@@ -4419,6 +4408,25 @@ emit_stored_procedure_args (print_output & output_ctx, int arg_cnt, DB_SET * arg
 	  output_ctx ("%s", db_get_type_name ((DB_TYPE) arg_type));
 	}
 
+      if (!DB_IS_NULL (&arg_optional_val) && db_get_int (&arg_optional_val) == 1)
+	{
+	  output_ctx (" DEFAULT ");
+	  if (!DB_IS_NULL (&arg_default_expr_val))
+	    {
+	      /* an expression evaluated at each call: default_value holds its text */
+	      output_ctx ("%s", db_get_string (&arg_default_val));
+	    }
+	  else if (DB_IS_NULL (&arg_default_val))
+	    {
+	      output_ctx ("NULL");
+	    }
+	  else
+	    {
+	      /* a value, kept as the string it converts from at a call: written as a string, of any type */
+	      desc_value_print (output_ctx, &arg_default_val);
+	    }
+	}
+
       if (!DB_IS_NULL (&arg_comment_val))
 	{
 	  output_ctx (" COMMENT ");
@@ -4430,6 +4438,8 @@ emit_stored_procedure_args (print_output & output_ctx, int arg_cnt, DB_SET * arg
 	  output_ctx (", ");
 	}
 
+      pr_clear_value (&arg_default_val);
+      pr_clear_value (&arg_default_expr_val);
       pr_clear_value (&arg_val);
     }
 
@@ -5052,11 +5062,9 @@ emit_sensitivity_label (extract_context & ctxt, print_output & output_ctx, DB_OB
    * when changing the following query. Notice the order of the result.
    */
   const char *query =
-    "SELECT [l].[class_of], [c].[unique_name], [a].[attr_name], "
-    "[l].[grade].[name], [l].[info_type].[name], [l].[source].[name] "
-    "FROM [_db_sensitivity_label] [l], [_db_class] [c], [_db_attribute] [a] "
-    "WHERE [l].[class_of] = [c].[class_of] AND [a].[class_of] = [c] AND [a].[attr_id] = [l].[attr_id] "
-    "ORDER BY [c].[unique_name], [a].[def_order]";
+    "SELECT [l].[attr_of].[class_of].[class_of], [l].[attr_of].[class_of].[unique_name], "
+    "[l].[attr_of].[attr_name], [l].[grade].[name], [l].[info_type].[name], [l].[source].[name] "
+    "FROM [_db_sensitivity_label] [l] ORDER BY [l].[attr_of].[class_of].[unique_name], [l].[attr_of].[def_order]";
 
   if (!(ctxt.is_dba_user || ctxt.is_dba_group_member))
     {

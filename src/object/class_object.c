@@ -45,6 +45,7 @@
 #include "schema_manager.h"
 #include "histogram_cl.hpp"
 #include "dbi.h"
+#include "db.h"
 #if defined(WINDOWS)
 #include "misc_string.h"
 #endif
@@ -148,6 +149,11 @@ static int classobj_repattribute_size (void);
 static int classobj_representation_size (SM_REPRESENTATION * rep);
 static int classobj_query_spec_size (SM_QUERY_SPEC * query_spec);
 static void classobj_insert_ordered_attribute (SM_ATTRIBUTE ** attlist, SM_ATTRIBUTE * att);
+static int classobj_attribute_name_cmp (const void *p1, const void *p2);
+static int classobj_attribute_name_bsearch_cmp (const void *key, const void *element);
+static SM_ATTRIBUTE **classobj_build_attribute_name_index (SM_ATTRIBUTE * list, int count);
+static SM_ATTRIBUTE *classobj_find_attribute_in_list (SM_ATTRIBUTE * list, SM_ATTRIBUTE ** index, int count,
+						      const char *name);
 static SM_REPRESENTATION *classobj_capture_representation (SM_CLASS * class_);
 static void classobj_repoint_constraint_attributes (SM_CLASS * class_, SM_ATTRIBUTE * atts, SM_ATTRIBUTE * shared_atts,
 						    SM_ATTRIBUTE * class_atts);
@@ -1266,6 +1272,14 @@ classobj_put_index (DB_SEQ ** properties, SM_CLASS_CONSTRAINT * con, const BTID 
   db_make_string (&value, con->comment);
   classobj_put_value_and_iterate (constraint, constraint_seq_index, value);
 
+  /* created_time */
+  db_make_datetime (&value, &con->created_time);
+  classobj_put_value_and_iterate (constraint, constraint_seq_index, value);
+
+  /* updated_time */
+  db_make_datetime (&value, &con->updated_time);
+  classobj_put_value_and_iterate (constraint, constraint_seq_index, value);
+
   /* Append the constraint to the unique property sequence */
   db_make_sequence (&value, constraint);
   constraint = NULL;
@@ -1426,7 +1440,6 @@ int
 classobj_put_foreign_key_ref (DB_SEQ ** properties, SM_FOREIGN_KEY_INFO * fk_info)
 {
   DB_VALUE prop_val, pk_val, fk_container_val, fk_val;
-  DB_VALUE status, index_type, options, comment;
   DB_SEQ *pk_property, *pk_seq, *fk_container, *fk_seq;
   int size;
   int fk_container_pos;
@@ -1437,10 +1450,6 @@ classobj_put_foreign_key_ref (DB_SEQ ** properties, SM_FOREIGN_KEY_INFO * fk_inf
   PRIM_SET_NULL (&pk_val);
   PRIM_SET_NULL (&fk_container_val);
   PRIM_SET_NULL (&fk_val);
-  PRIM_SET_NULL (&status);
-  PRIM_SET_NULL (&index_type);
-  PRIM_SET_NULL (&options);
-  PRIM_SET_NULL (&comment);
 
   if (classobj_get_prop (*properties, SM_PROPERTY_PRIMARY_KEY, &prop_val) <= 0)
     {
@@ -1509,58 +1518,8 @@ classobj_put_foreign_key_ref (DB_SEQ ** properties, SM_FOREIGN_KEY_INFO * fk_inf
     }
   else
     {
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_STATUS_INDEX), &status);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_INDEX_TYPE_INDEX), &index_type);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_OPTIONS_INDEX), &options);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_COMMENT_INDEX), &comment);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err =
-	set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_OPTIONAL_INFO_INDEX),
-			 &fk_container_val);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_STATUS_INDEX), &status);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err =
-	set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_INDEX_TYPE_INDEX), &index_type);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_OPTIONS_INDEX), &options);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_COMMENT_INDEX), &comment);
+      err = set_insert_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_STATUS_INDEX),
+				&fk_container_val);
       if (err != NO_ERROR)
 	{
 	  goto end;
@@ -1585,10 +1544,6 @@ end:
   pr_clear_value (&pk_val);
   pr_clear_value (&fk_container_val);
   pr_clear_value (&fk_val);
-  pr_clear_value (&status);
-  pr_clear_value (&index_type);
-  pr_clear_value (&options);
-  pr_clear_value (&comment);
 
   return err;
 }
@@ -1643,7 +1598,8 @@ classobj_rename_foreign_key_ref (DB_SEQ ** properties, const BTID * btid, const 
   pk_seq = db_get_set (&pk_val);
   size = set_size (pk_seq);
 
-  err = set_get_element (pk_seq, size - 4, &fk_container_val);
+  err =
+    set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_OPTIONAL_INFO_INDEX), &fk_container_val);
   if (err != NO_ERROR)
     {
       goto end;
@@ -2030,7 +1986,7 @@ end:
 int
 classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * cons, const char *comment)
 {
-  DB_VALUE prop_val, cnstr_val, curr_comment, new_comment;
+  DB_VALUE prop_val, cnstr_val, curr_comment, new_comment, updated_time;
   DB_SEQ *prop_seq, *idx_seq;
   const char *property_type;
   int found = 0;
@@ -2043,6 +1999,7 @@ classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * c
   db_make_null (&cnstr_val);
   db_make_null (&curr_comment);
   db_make_null (&new_comment);
+  db_make_null (&updated_time);
 
   property_type = classobj_map_constraint_to_property (cons->type);
 
@@ -2083,6 +2040,20 @@ classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * c
       goto end;
     }
 
+  error = db_get_statement_datetime (&updated_time);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
+  if (set_put_element (idx_seq, get_class_constraint_index (len, SM_CONSTRAINT_UPDATED_TIME_INDEX), &updated_time)
+      != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
+      error = ER_SM_INVALID_PROPERTY;
+      goto end;
+    }
+
   db_make_sequence (&cnstr_val, idx_seq);
   found = classobj_put_prop (prop_seq, cons->name, &cnstr_val);
   if (found == 0)
@@ -2106,6 +2077,7 @@ end:
   pr_clear_value (&cnstr_val);
   pr_clear_value (&curr_comment);
   pr_clear_value (&new_comment);
+  pr_clear_value (&updated_time);
 
   return error;
 }
@@ -2720,6 +2692,8 @@ classobj_make_class_constraint (const char *name, SM_CONSTRAINT_TYPE type)
   new_->comment = NULL;
   new_->extra_status = SM_FLAG_NORMALLY_INITIALIZED;
   new_->index_status = SM_NO_INDEX;
+  new_->created_time = DATETIME_NULL_VALUE;
+  new_->updated_time = DATETIME_NULL_VALUE;
 
   return new_;
 }
@@ -3228,7 +3202,7 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
   SM_CLASS_CONSTRAINT *constraints, *last, *new_;
   DB_SET *props, *info, *fk;
   DB_VALUE pvalue, uvalue, bvalue, avalue, fvalue, statusval;
-  DB_VALUE index_type, options, cvalue;
+  DB_VALUE index_type, options, cvalue, created_time, updated_time;
   int i, j, k, e, len, info_len, att_cnt;
   int *asc_desc;
   int num_constraint_types = NUM_CONSTRAINT_TYPES;
@@ -3248,6 +3222,8 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
   db_make_null (&index_type);
   db_make_null (&options);
   db_make_null (&cvalue);
+  db_make_null (&created_time);
+  db_make_null (&updated_time);
 
   constraints = last = NULL;
 
@@ -3632,6 +3608,22 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
 		  goto structure_error;
 		}
 
+	      if (set_get_element
+		  (info, get_class_constraint_index (info_len, SM_CONSTRAINT_CREATED_TIME_INDEX),
+		   &created_time) != NO_ERROR)
+		{
+		  goto structure_error;
+		}
+	      new_->created_time = *db_get_datetime (&created_time);
+
+	      if (set_get_element
+		  (info, get_class_constraint_index (info_len, SM_CONSTRAINT_UPDATED_TIME_INDEX),
+		   &updated_time) != NO_ERROR)
+		{
+		  goto structure_error;
+		}
+	      new_->updated_time = *db_get_datetime (&updated_time);
+
 	      /* clear each unique info sequence value */
 	      pr_clear_value (&uvalue);
 	    }
@@ -3669,6 +3661,8 @@ other_error:
   pr_clear_value (&statusval);
   pr_clear_value (&index_type);
   pr_clear_value (&options);
+  pr_clear_value (&created_time);
+  pr_clear_value (&updated_time);
 
   classobj_free_class_constraints (constraints);
 
@@ -4159,71 +4153,6 @@ classobj_is_possible_constraint (SM_CONSTRAINT_TYPE existed, DB_CONSTRAINT_TYPE 
 }
 
 /*
- * classobj_find_cons_index2_col_type_list()
- *   return:
- *   cons(in):
- *   stats(in):
- */
-
-TP_DOMAIN *
-classobj_find_cons_index2_col_type_list (SM_CLASS_CONSTRAINT * cons, OID * root_oid)
-{
-  TP_DOMAIN *key_type = NULL;
-  int i, j;
-  ATTR_STATS *attr_statsp;
-  BTREE_STATS *bt_statsp;
-  CLASS_STATS *local_stats = NULL;
-
-  if (!cons)
-    {
-      return NULL;		/* invalid args */
-    }
-
-  if (!SM_IS_CONSTRAINT_INDEX_FAMILY (cons->type))
-    {
-      return NULL;		/* give up */
-    }
-
-  if (OID_ISNULL (root_oid))
-    {
-      return NULL;
-    }
-
-  /* Get local stats including invisible indexes. */
-  int err = stats_get_statistics (root_oid, 0, &local_stats);
-  if (err != NO_ERROR || local_stats == NULL)
-    {
-      return NULL;
-    }
-
-  attr_statsp = local_stats->attr_stats;
-  for (i = 0; i < local_stats->n_attrs && !key_type; i++, attr_statsp++)
-    {
-      bt_statsp = attr_statsp->bt_stats;
-      for (j = 0; j < attr_statsp->n_btstats && !key_type; j++, bt_statsp++)
-	{
-	  if (BTID_IS_EQUAL (&bt_statsp->btid, &cons->index_btid))
-	    {
-	      key_type = bt_statsp->key_type;
-	    }
-	}			/* for ( j = 0; ...) */
-    }				/* for ( i = 0; ...) */
-
-  if (TP_DOMAIN_TYPE (key_type) == DB_TYPE_MIDXKEY)
-    {
-      /* get the column key-type of multi-column index */
-      key_type = key_type->setdomain;
-    }
-
-  if (local_stats != NULL)
-    {
-      stats_free_statistics (local_stats);
-    }
-
-  return key_type;
-}
-
-/*
  * classobj_find_cons_index2()
  *   return:
  *   cons_list(in):
@@ -4642,7 +4571,10 @@ classobj_init_attribute (SM_ATTRIBUTE * src, SM_ATTRIBUTE * dest, int copy)
   dest->domain = NULL;
   dest->properties = NULL;
   dest->auto_increment = src->auto_increment;
-  classobj_copy_default_expr (&dest->default_value.default_expr, &src->default_value.default_expr);
+  if (classobj_copy_default_expr (&dest->default_value.default_expr, &src->default_value.default_expr) != NO_ERROR)
+    {
+      goto memory_error;
+    }
   dest->on_update_default_expr = src->on_update_default_expr;
   dest->comment = NULL;
 
@@ -4945,11 +4877,7 @@ classobj_clear_attribute (SM_ATTRIBUTE * att)
   classobj_clear_attribute_value (&att->default_value.value);
   classobj_clear_attribute_value (&att->default_value.original_value);
 
-  if (att->default_value.default_expr.default_expr_format)
-    {
-      ws_free_string (att->default_value.default_expr.default_expr_format);
-      att->default_value.default_expr.default_expr_format = NULL;
-    }
+  classobj_clear_default_expr (&att->default_value.default_expr);
 
   att->header.name = NULL;
 
@@ -6858,6 +6786,7 @@ classobj_make_class (const char *name)
   class_->object_size = 0;
   class_->att_count = 0;
   class_->attributes = NULL;
+  class_->attributes_by_name = NULL;
   class_->shared_count = 0;
   class_->shared = NULL;
   class_->class_attribute_count = 0;
@@ -6908,6 +6837,9 @@ classobj_make_class (const char *name)
 
   class_->tde_algorithm = (int) TDE_ALGORITHM_NONE;
 
+  class_->created_time = DATETIME_NULL_VALUE;
+  class_->updated_time = DATETIME_NULL_VALUE;
+
   if (name != NULL)
     {
       class_->header.ch_name = ws_copy_string (name);
@@ -6947,6 +6879,7 @@ classobj_free_class (SM_CLASS * class_)
   ws_list_free_and_init (class_->resolutions, classobj_free_resolution);
   ws_list_free_and_init (class_->partition, classobj_free_partition_info);
 
+  db_ws_free_and_init (class_->attributes_by_name);
   classobj_free_threaded_array_and_init (class_->attributes, classobj_clear_attribute);
   classobj_free_threaded_array_and_init (class_->shared, classobj_clear_attribute);
   classobj_free_threaded_array_and_init (class_->class_attributes, classobj_clear_attribute);
@@ -7039,6 +6972,11 @@ classobj_class_size (SM_CLASS * class_)
   for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
     {
       size += classobj_attribute_size (att);
+    }
+
+  if (class_->attributes_by_name != NULL)
+    {
+      size += sizeof (SM_ATTRIBUTE *) * class_->att_count;
     }
 
   for (att = class_->shared; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
@@ -7192,6 +7130,10 @@ classobj_fixup_loaded_class (SM_CLASS * class_)
     {
       meth->order = i;
     }
+
+  /* Build the name-sorted index before anything below looks up an attribute by name (constraint caching does). */
+  assert (class_->attributes_by_name == NULL);
+  class_->attributes_by_name = classobj_build_attribute_name_index (class_->attributes, class_->att_count);
 
   if (!class_->dont_decache_constraints_or_flush)
     {
@@ -7611,6 +7553,7 @@ classobj_install_template (SM_CLASS * class_, SM_TEMPLATE * flat, int saverep)
     }
 
   /* install attribute/method lists */
+  db_ws_free_and_init (class_->attributes_by_name);
   classobj_free_threaded_array ((DB_LIST *) class_->attributes, (LFREEER) classobj_clear_attribute);
   class_->attributes = atts;
   classobj_free_threaded_array ((DB_LIST *) class_->shared, (LFREEER) classobj_clear_attribute);
@@ -7882,6 +7825,118 @@ classobj_print (SM_CLASS * class_)
 
 /* MISC UTILITIES */
 /*
+ * classobj_attribute_name_cmp() - qsort() comparator for classobj_build_attribute_name_index().
+ *   return: intl_identifier_casecmp() of the two attributes' names
+ *   p1(in): pointer to a SM_ATTRIBUTE *
+ *   p2(in): pointer to a SM_ATTRIBUTE *
+ */
+static int
+classobj_attribute_name_cmp (const void *p1, const void *p2)
+{
+  SM_ATTRIBUTE *att1 = *(SM_ATTRIBUTE * const *) p1;
+  SM_ATTRIBUTE *att2 = *(SM_ATTRIBUTE * const *) p2;
+
+  return intl_identifier_casecmp (att1->header.name, att2->header.name);
+}
+
+/*
+ * classobj_attribute_name_bsearch_cmp() - bsearch() comparator for classobj_find_attribute_in_list().
+ *   return: intl_identifier_casecmp() of the key name and the element's name
+ *   key(in): attribute name being searched for
+ *   element(in): pointer to a SM_ATTRIBUTE * in the index
+ */
+static int
+classobj_attribute_name_bsearch_cmp (const void *key, const void *element)
+{
+  const char *name = (const char *) key;
+  SM_ATTRIBUTE *att = *(SM_ATTRIBUTE * const *) element;
+
+  return intl_identifier_casecmp (name, att->header.name);
+}
+
+/*
+ * classobj_build_attribute_name_index() - Builds a name-sorted index of an attribute
+ *    list, so classobj_find_attribute() can look it up with bsearch() instead of
+ *    walking the whole list. Work function for classobj_fixup_loaded_class().
+ *   return: db_ws_alloc'd array of count pointers into list, not owned, or NULL if
+ *     list is empty or allocation fails. A NULL return falls back to a linear scan
+ *     in classobj_find_attribute_in_list(); fixup cannot report an error this late
+ *     (see the "NO ERRORS ARE ALLOWED AFTER THIS POINT" comment in
+ *     classobj_install_template()), so out of memory degrades the lookup instead of failing it.
+ *   list(in): attribute list to index
+ *   count(in): number of attributes in list
+ */
+static SM_ATTRIBUTE **
+classobj_build_attribute_name_index (SM_ATTRIBUTE * list, int count)
+{
+  SM_ATTRIBUTE **index;
+  SM_ATTRIBUTE *att;
+  int i;
+
+  if (count == 0)
+    {
+      return NULL;
+    }
+
+  index = (SM_ATTRIBUTE **) db_ws_alloc (sizeof (SM_ATTRIBUTE *) * count);
+  if (index == NULL)
+    {
+      return NULL;
+    }
+
+  for (att = list, i = 0; att != NULL && i < count; att = (SM_ATTRIBUTE *) att->header.next, i++)
+    {
+      index[i] = att;
+    }
+  assert (att == NULL && i == count);
+
+  qsort (index, count, sizeof (SM_ATTRIBUTE *), classobj_attribute_name_cmp);
+
+#if !defined (NDEBUG)
+  for (i = 1; i < count; i++)
+    {
+      assert (classobj_attribute_name_cmp (&index[i - 1], &index[i]) != 0);
+    }
+#endif
+
+  return index;
+}
+
+/*
+ * classobj_find_attribute_in_list() - Finds a named attribute in a single list,
+ *    using the name-sorted index when it has been built. Work function for
+ *    classobj_find_attribute().
+ *   return: attribute descriptor, or NULL
+ *   list(in): attribute list (linear-scan fallback)
+ *   index(in): name-sorted index parallel to list, or NULL if not built
+ *   count(in): number of attributes in list/index
+ *   name(in): attribute name
+ */
+static SM_ATTRIBUTE *
+classobj_find_attribute_in_list (SM_ATTRIBUTE * list, SM_ATTRIBUTE ** index, int count, const char *name)
+{
+  SM_ATTRIBUTE *att;
+  SM_ATTRIBUTE **found;
+
+  if (index != NULL)
+    {
+      found =
+	(SM_ATTRIBUTE **) bsearch (name, index, count, sizeof (SM_ATTRIBUTE *), classobj_attribute_name_bsearch_cmp);
+      return (found != NULL) ? *found : NULL;
+    }
+
+  for (att = list; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (intl_identifier_casecmp (att->header.name, name) == 0)
+	{
+	  break;
+	}
+    }
+
+  return att;
+}
+
+/*
  * classobj_find_attribute() - Finds a named attribute within a class structure.
  *   return: attribute descriptor
  *   class(in): class structure
@@ -7894,6 +7949,7 @@ classobj_find_attribute (SM_CLASS * class_, const char *name, int class_attribut
 {
   SM_ATTRIBUTE *att;
 
+  /* Only instance attributes are indexed; class and shared attributes are rarely used object-oriented features. */
   if (class_attribute)
     {
       for (att = class_->class_attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
@@ -7906,12 +7962,10 @@ classobj_find_attribute (SM_CLASS * class_, const char *name, int class_attribut
     }
   else
     {
-      for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+      att = classobj_find_attribute_in_list (class_->attributes, class_->attributes_by_name, class_->att_count, name);
+      if (att != NULL)
 	{
-	  if (intl_identifier_casecmp (att->header.name, name) == 0)
-	    {
-	      return (att);
-	    }
+	  return (att);
 	}
       for (att = class_->shared; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
 	{
@@ -8838,6 +8892,59 @@ error:
 }
 
 /*
+ * classobj_clear_default_expr() - Frees the workspace storage owned by a
+ *    default expression and re-initializes it.
+ *    return: nothing
+ *
+ *   default_expr(in/out): default expression
+ */
+void
+classobj_clear_default_expr (DB_DEFAULT_EXPR * default_expr)
+{
+  assert (default_expr != NULL);
+
+  ws_free_string (default_expr->default_expr_text);
+  db_ws_free ((void *) default_expr->default_expr_tree_stream);
+
+  classobj_initialize_default_expr (default_expr);
+}
+
+/*
+ * classobj_copy_default_expr_stream() - Copies a sized binary stream of a
+ *    default expression into fresh workspace storage.
+ *    return: error code
+ *
+ *   src(in): source stream (NULL yields an empty destination)
+ *   src_size(in): its size in bytes
+ *   dest(out): workspace copy of the stream, or NULL
+ *   dest_size(out): its size in bytes
+ */
+static int
+classobj_copy_default_expr_stream (const char *src, int src_size, const char **dest, int *dest_size)
+{
+  char *stream_copy;
+
+  if (src == NULL || src_size <= 0)
+    {
+      *dest = NULL;
+      *dest_size = 0;
+      return NO_ERROR;
+    }
+
+  stream_copy = (char *) db_ws_alloc (src_size);
+  if (stream_copy == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) src_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  memcpy (stream_copy, src, src_size);
+  *dest = stream_copy;
+  *dest_size = src_size;
+
+  return NO_ERROR;
+}
+
+/*
  * classobj_copy_default_expr() - Copies default expression.
  *    return: error code
  *
@@ -8847,25 +8954,45 @@ error:
 int
 classobj_copy_default_expr (DB_DEFAULT_EXPR * dest, const DB_DEFAULT_EXPR * src)
 {
-  assert (dest != NULL && src != NULL);
+  int error = NO_ERROR;
 
-  dest->default_expr_type = src->default_expr_type;
-  dest->default_expr_op = src->default_expr_op;
-  if (src->default_expr_format)
+  assert (dest != NULL && src != NULL && dest != src);
+
+  /* start from a deterministic state so the rollback below stays safe even
+   * when the caller hands over uninitialized storage; dest owns nothing on
+   * entry (owning callers clear it first) */
+  classobj_initialize_default_expr (dest);
+
+  if (src->default_expr_text)
     {
-      dest->default_expr_format = ws_copy_string (src->default_expr_format);
-      if (dest->default_expr_format == NULL)
+      dest->default_expr_text = ws_copy_string (src->default_expr_text);
+      if (dest->default_expr_text == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (src->default_expr_format));
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (src->default_expr_text));
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto error_rollback;
 	}
     }
   else
     {
-      dest->default_expr_format = NULL;
+      dest->default_expr_text = NULL;
+    }
+
+  error = classobj_copy_default_expr_stream (src->default_expr_tree_stream, src->default_expr_tree_stream_size,
+					     &dest->default_expr_tree_stream, &dest->default_expr_tree_stream_size);
+  if (error != NO_ERROR)
+    {
+      goto error_rollback;
     }
 
   return NO_ERROR;
+
+error_rollback:
+  /* roll back the partial copy: a caller must never see (or flush) a DEFAULT
+   * carrying only some of its stored forms */
+  classobj_clear_default_expr (dest);
+
+  return error;
 }
 
 /*
@@ -8921,6 +9048,20 @@ classobj_change_constraint_status (DB_SEQ * properties, SM_CLASS_CONSTRAINT * co
 
   if (db_make_int (&new_status, index_status) != NO_ERROR ||
       set_put_element (idx_seq, get_class_constraint_index (len, SM_CONSTRAINT_STATUS_INDEX), &new_status) != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
+      error = ER_SM_INVALID_PROPERTY;
+      goto end;
+    }
+
+  error = db_get_statement_datetime (&updated_time);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
+  if (set_put_element (idx_seq, get_class_constraint_index (len, SM_CONSTRAINT_UPDATED_TIME_INDEX), &updated_time)
+      != NO_ERROR)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
       error = ER_SM_INVALID_PROPERTY;

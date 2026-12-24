@@ -70,6 +70,17 @@ struct pt_class_locks
   LC_PREFETCH_FLAGS *flags;
 };
 
+/* structure used for parser_walk_tree in pt_prelock_cached_classes */
+typedef struct pt_prelock_classes PT_PRELOCK_CLASSES;
+struct pt_prelock_classes
+{
+  int num_classes;
+  int allocated_count;
+  MOP *classes;			/* parser memory */
+  bool has_user_class;		/* a system class name is never looked up as a synonym */
+  bool is_excluded;		/* the statement is left to the class prefetch */
+};
+
 enum pt_order_by_adjustment
 {
   PT_ADD_ONE,
@@ -77,6 +88,8 @@ enum pt_order_by_adjustment
 };
 
 static PT_NODE *pt_add_oid_to_select_list (PARSER_CONTEXT * parser, PT_NODE * statement, VIEW_HANDLING how);
+static bool pt_add_prelock_class (PARSER_CONTEXT * parser, PT_PRELOCK_CLASSES * prelock, PT_NODE * spec);
+static PT_NODE *pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_count_entities (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spec, LC_PREFETCH_FLAGS flags);
 static PT_NODE *pt_find_lck_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -85,14 +98,15 @@ static int pt_in_lck_array (PT_CLASS_LOCKS * lcks, const char *str, LC_PREFETCH_
 
 static void remove_appended_trigger_info (char *msg, int with_evaluate);
 static char *change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int with_evaluate);
+static PT_NODE *pt_clear_semi_anti_do_not_fold (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 static PT_NODE *pt_set_trigger_obj_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_trigger_obj_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
-static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int *chn);
-static PT_NODE *pt_has_modified_fk_reduced_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
-							 int *continue_walk);
+static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached);
+static PT_NODE *pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
+						   int *continue_walk);
 static DB_CLASS_MODIFICATION_STATUS pt_check_modified_classes (PT_NODE * classes, bool refetch_decached);
 
 /*
@@ -411,6 +425,179 @@ pt_compile (PARSER_CONTEXT * parser, PT_NODE * volatile statement)
 
 
 /*
+ * pt_add_prelock_class () - collect the class a spec names, if it can be locked before the class prefetch
+ *   return: false if the statement is left to the class prefetch
+ *   parser(in):
+ *   prelock(in/out):
+ *   spec(in):
+ */
+static bool
+pt_add_prelock_class (PARSER_CONTEXT * parser, PT_PRELOCK_CLASSES * prelock, PT_NODE * spec)
+{
+  PT_NODE *name = spec->info.spec.entity_name;
+  char realname[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  MOP class_mop;
+  int i;
+
+  /* The dblink rewrite looks up a qualified name without its owner, whether or not the class is locked. The class
+   * prefetch goes to the server for subclasses even if the class is locked, and locks a named partition as well. */
+  if (name->node_type != PT_NAME || name->info.name.original == NULL || name->info.name.resolved != NULL
+      || spec->info.spec.remote_server_name != NULL || spec->info.spec.partition != NULL
+      || spec->info.spec.only_all != PT_ONLY)
+    {
+      return false;
+    }
+
+  sm_user_specified_name (name->info.name.original, realname, DB_MAX_IDENTIFIER_LENGTH);
+  class_mop = ws_find_class (realname);
+  if (class_mop == NULL || WS_IS_DELETED (class_mop))
+    {
+      return false;
+    }
+
+  for (i = 0; i < prelock->num_classes; i++)
+    {
+      if (prelock->classes[i] == class_mop)
+	{
+	  return true;
+	}
+    }
+  if (prelock->num_classes == prelock->allocated_count)
+    {
+      int new_count = MAX (8, prelock->allocated_count * 2);
+      MOP *new_classes = (MOP *) parser_alloc (parser, new_count * sizeof (MOP));
+
+      if (new_classes == NULL)
+	{
+	  return false;
+	}
+      if (prelock->num_classes > 0)
+	{
+	  memcpy (new_classes, prelock->classes, prelock->num_classes * sizeof (MOP));
+	}
+      prelock->classes = new_classes;
+      prelock->allocated_count = new_count;
+    }
+
+  prelock->classes[prelock->num_classes++] = class_mop;
+  if (!sm_check_system_class_by_name (name->info.name.original))
+    {
+      prelock->has_user_class = true;
+    }
+  return true;
+}
+
+/*
+ * pt_find_prelock_classes () - collect the classes of a statement for pt_prelock_cached_classes ()
+ *   return: node, unchanged
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): PT_PRELOCK_CLASSES
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_PRELOCK_CLASSES *prelock = (PT_PRELOCK_CLASSES *) arg;
+
+  if (node->node_type == PT_WITH_CLAUSE || node->node_type == PT_DBLINK_TABLE)
+    {
+      /* a reference to a CTE still looks like a table name (pt_resolve_cte_specs ()) */
+      prelock->is_excluded = true;
+    }
+  else if (node->node_type == PT_SPEC && node->info.spec.entity_name != NULL)
+    {
+      prelock->is_excluded = !pt_add_prelock_class (parser, prelock, node);
+    }
+
+  if (prelock->is_excluded)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * pt_prelock_cached_classes () - take the locks of pt_class_pre_fetch () before the dblink rewrite, which does not ask
+ *                                the server whether the name of a locked class is a synonym
+ *   return: none; as in pt_class_pre_fetch (), a lock that is not granted is an error of the parser
+ *   parser(in):
+ *   statement(in):
+ *
+ * Note: The class name cache only chooses what to lock: another client may have dropped a cached class and created a
+ *       synonym of its name. All the classes are locked in one request or none is, since the server orders the locks
+ *       by OID only within a request.
+ */
+void
+pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_PRELOCK_CLASSES prelock = { 0, 0, NULL, false, false };
+  const char **names;
+  LOCK *locks;
+  int *need_subclasses;
+  LC_PREFETCH_FLAGS *flags;
+  LOCK lock_rr_tran = NULL_LOCK;
+  int i;
+
+  if (!PT_IS_QUERY (statement) && statement->node_type != PT_INSERT && statement->node_type != PT_UPDATE
+      && statement->node_type != PT_DELETE && statement->node_type != PT_MERGE)
+    {
+      return;
+    }
+
+  (void) parser_walk_tree (parser, statement, pt_find_prelock_classes, &prelock, NULL, NULL);
+  if (prelock.is_excluded || !prelock.has_user_class)
+    {
+      return;
+    }
+
+  names = (const char **) parser_alloc (parser, prelock.num_classes * sizeof (*names));
+  locks = (LOCK *) parser_alloc (parser, prelock.num_classes * sizeof (*locks));
+  need_subclasses = (int *) parser_alloc (parser, prelock.num_classes * sizeof (*need_subclasses));
+  flags = (LC_PREFETCH_FLAGS *) parser_alloc (parser, prelock.num_classes * sizeof (*flags));
+  if (names == NULL || locks == NULL || need_subclasses == NULL || flags == NULL)
+    {
+      return;
+    }
+
+  for (i = 0; i < prelock.num_classes; i++)
+    {
+      names[i] = sm_ch_name ((MOBJ) prelock.classes[i]->object);
+      locks[i] = locator_fetch_mode_to_lock (DB_FETCH_READ, LC_CLASS, LC_FETCH_CURRENT_VERSION);
+      need_subclasses[i] = 0;
+      flags[i] = LC_PREF_FLAG_LOCK;
+    }
+  if (TM_TRAN_ISOLATION () >= TRAN_REPEATABLE_READ && TM_TRAN_REP_READ_LOCK () == NULL_LOCK)
+    {
+      lock_rr_tran = S_LOCK;
+    }
+
+  switch (locator_lockhint_classes (prelock.num_classes, names, locks, need_subclasses, flags, true, lock_rr_tran))
+    {
+    case LC_CLASSNAME_EXIST:
+      break;
+
+    case LC_CLASSNAME_DELETED:
+      /* The reply does not tell which class is gone. Forget them all, or every compilation would ask in vain; the class
+       * prefetch brings back the others. A name enters the cache only with its class object, so dropping the names alone
+       * would lose them. */
+      for (i = 0; i < prelock.num_classes; i++)
+	{
+	  if (ws_get_lock (prelock.classes[i]) == NULL_LOCK)
+	    {
+	      ws_decache (prelock.classes[i]);
+	    }
+	}
+      er_clear ();
+      break;
+
+    default:
+      PT_ERRORc (parser, statement, db_error_string (3));
+      break;
+    }
+}
+
+/*
  * pt_class_pre_fetch () - minimize potential deadlocks by prefetching
  *      the classes the statement will need in the correct lock mode
  *   return:
@@ -468,6 +655,11 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  lock_rr_tran = S_LOCK;
 	}
       break;
+    case PT_COMMIT_WORK:
+    case PT_ROLLBACK_WORK:
+    case PT_SAVEPOINT:
+      /* no repeatable read lock: a commit or rollback releases it at once, and a statement after a savepoint asks */
+      return statement;
     default:
       if (TM_TRAN_ISOLATION () >= TRAN_REPEATABLE_READ)
 	{
@@ -488,6 +680,8 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  if (tran_lock_rep_read (lock_rr_tran) != NO_ERROR)
 	    {
+	      /* the statement is parser memory, which a client abort of a deadlock victim leaves */
+	      PT_ERRORc (parser, statement, er_msg ());
 	      return NULL;
 	    }
 	}
@@ -603,7 +797,9 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* parser->lcks_classes will be freed at parser_free_parser() */
   parser->lcks_classes = lcks.classes;
   parser->num_lcks_classes = lcks.num_classes;
+  parser->lcks_need_subclasses = lcks.only_all;
   lcks.classes = NULL;
+  lcks.only_all = NULL;
 
   (void) parser_walk_tree (parser, statement, pt_set_class_chn, NULL, NULL, NULL);
 
@@ -715,18 +911,23 @@ pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
- * pt_has_modified_fk_reduced_class () - check whether a PK table removed by a FK join elimination has changed
+ * pt_has_modified_kept_class () - check whether a class a kept parse tree reads has changed, before the tree is
+ *                                 planned again
  *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
  *
  *   parser(in):
  *   statement(in/out):
+ *
+ * Note: the classes are those of the specs and the PK tables a FK join elimination removed. Unlike
+ *       pt_has_modified_class (), a decached class is fetched again and its CHN compared, since the tree is kept
+ *       across transactions and a rollback decaches every class even when no schema has changed.
  */
 DB_CLASS_MODIFICATION_STATUS
-pt_has_modified_fk_reduced_class (PARSER_CONTEXT * parser, PT_NODE * statement)
+pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
 
-  parser_walk_tree (parser, statement, pt_has_modified_fk_reduced_class_helper, &status, NULL, NULL);
+  parser_walk_tree (parser, statement, pt_has_modified_kept_class_helper, &status, NULL, NULL);
 
   return status;
 }
@@ -792,7 +993,8 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
 
       if (class_->info.name.virt_object != NULL)
 	{
-	  status = pt_check_class_chn (class_->info.name.virt_object, &class_->info.name.virt_object_chn);
+	  status =
+	    pt_check_class_chn (class_->info.name.virt_object, &class_->info.name.virt_object_chn, refetch_decached);
 	  if (status != DB_CLASS_NOT_MODIFIED)
 	    {
 	      return status;
@@ -843,7 +1045,7 @@ pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
 }
 
 /*
- * pt_has_modified_fk_reduced_class_helper () - walk helper of pt_has_modified_fk_reduced_class ()
+ * pt_has_modified_kept_class_helper () - walk helper of pt_has_modified_kept_class ()
  *   return:
  *
  *   parser(in):
@@ -852,14 +1054,21 @@ pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
  *   continue_walk(in/out):
  */
 static PT_NODE *
-pt_has_modified_fk_reduced_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   DB_CLASS_MODIFICATION_STATUS *status = (DB_CLASS_MODIFICATION_STATUS *) arg;
 
-  if (*status == DB_CLASS_NOT_MODIFIED && node->node_type == PT_SELECT)
+  if (*status == DB_CLASS_NOT_MODIFIED)
     {
       /* a rollback decaches every class even when no schema has changed, so compare the CHN instead */
-      *status = pt_check_modified_classes (node->info.query.q.select.fk_reduced_classes, true);
+      if (node->node_type == PT_SPEC)
+	{
+	  *status = pt_check_modified_classes (node->info.spec.flat_entity_list, true);
+	}
+      else if (node->node_type == PT_SELECT)
+	{
+	  *status = pt_check_modified_classes (node->info.query.q.select.fk_reduced_classes, true);
+	}
     }
 
   *continue_walk = (*status == DB_CLASS_NOT_MODIFIED) ? PT_CONTINUE_WALK : PT_STOP_WALK;
@@ -872,15 +1081,16 @@ pt_has_modified_fk_reduced_class_helper (PARSER_CONTEXT * parser, PT_NODE * node
  *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
  *   clsmop(in):
  *   chn(in/out): the recorded CHN; recorded here if it is NULL_CHN
+ *   refetch_decached(in): true = fetch a decached class again and compare its CHN, false = take it as modified
  */
 static DB_CLASS_MODIFICATION_STATUS
-pt_check_class_chn (MOP clsmop, int *chn)
+pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached)
 {
   SM_CLASS *sm_class = NULL;
   int error = NO_ERROR;
   int current_chn;
 
-  if (clsmop->decached)
+  if (clsmop->decached && !refetch_decached)
     {
       /* the class might be aborted. */
       return DB_CLASS_MODIFIED;
@@ -1262,6 +1472,9 @@ pt_in_lck_array (PT_CLASS_LOCKS * lcks, const char *str, LC_PREFETCH_FLAGS flags
   return false;			/* not found */
 }
 
+/* what the text of a trigger condition or action is wrapped in to be compiled */
+#define TRIGGER_SCOPE_PREFIX "SCOPE___ "
+
 /*
  * remove_appended_trigger_info () - remove appended trigger info
  *   msg(in/out):
@@ -1271,10 +1484,10 @@ static void
 remove_appended_trigger_info (char *msg, int with_evaluate)
 {
   size_t i;
-  const char *scope_str = "SCOPE___ ";
+  const char *scope_str = TRIGGER_SCOPE_PREFIX;
   const char *from_on_str = " FROM ON ";
-  const char *eval_prefix = "EVALUATE ( ";
-  const char *eval_suffix = " ) ";
+  const char *eval_prefix = EVAL_PREFIX;
+  const char *eval_suffix = EVAL_SUFFIX;
   const char single_quote_char = '\'';
   const char semicolon = ';';
   char *p = NULL;
@@ -1336,9 +1549,12 @@ change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int w
 
   save_custom = parser->custom_print;
   parser->flag.is_parsing_trigger = 1;
+  /* this text is compiled again: a remote table the statement reads stays as written */
+  parser->flag.print_dblink_src_as_written = 1;
 
   result = parser_print_tree_with_quotes (parser, statement);
 
+  parser->flag.print_dblink_src_as_written = 0;
   parser->flag.is_parsing_trigger = 0;
   parser->custom_print = save_custom;
 
@@ -1368,6 +1584,27 @@ change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int w
 }
 
 /*
+ * pt_clear_semi_anti_do_not_fold () - clear the do_not_fold flags that pt_check_semi_anti_join () set to print
+ *				       the ON condition of a SEMI/ANTI JOIN as written
+ *   return:
+ *   parser(in):
+ *   node(in/out):
+ *   arg(in):
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_clear_semi_anti_do_not_fold (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (node->flag.semi_anti_do_not_fold)
+    {
+      node->flag.do_not_fold = 0;
+      node->flag.semi_anti_do_not_fold = 0;
+    }
+
+  return node;
+}
+
+/*
  * pt_compile_trigger_stmt () - Compiles the trigger_stmt so that it can be
  * 	executed by pt_exec_trigger_stmt
  *   return:
@@ -1378,12 +1615,13 @@ change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int w
  *   name2(in): name to resolve
  *   new_trigger_stmt(in):
  *   with_evaluate(in):
+ *   at_create(in): true when CREATE TRIGGER compiles it
  *
  */
 
 PT_NODE *
 pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_OBJECT * class_op, const char *name1,
-			 const char *name2, char **new_trigger_stmt, int with_evaluate)
+			 const char *name2, char **new_trigger_stmt, int with_evaluate, bool at_create)
 {
   char *stmt_str = NULL;
   const char *class_name;
@@ -1397,7 +1635,7 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
     return NULL;
 
   /* is this an update object statement? if so it gets more complex */
-  is_update_object = (intl_mbs_ncasecmp (trigger_stmt, "update object", strlen ("update object")) == 0);
+  is_update_object = pt_trigger_text_is_update_object (trigger_stmt);
 
   if (is_update_object)
     {
@@ -1416,7 +1654,7 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
     }
 
   /* wrap a scope around the statement */
-  stmt_str = pt_append_string (parser, stmt_str, "SCOPE___ ");
+  stmt_str = pt_append_string (parser, stmt_str, TRIGGER_SCOPE_PREFIX);
   stmt_str = pt_append_string (parser, stmt_str, trigger_stmt);
 
   class_name = NULL;
@@ -1485,12 +1723,31 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
       upd->info.update.spec = entity;
     }
 
-  /* prevents forced cast() within the code. (parser->flag.is_parsing_trigger == 1 && p->info.expr.flag != 0) */
-  parser->flag.is_parsing_trigger = 1;
+  /* a remote table the action reads is rewritten before the semantic check, as db_compile_statement_local () does */
+  pt_rewrite_for_dblink (parser, statement);
+  if (pt_has_error (parser))
+    {
+      statement = NULL;
+    }
+  else
+    {
+      /* An INSERT or REPLACE action takes its rows from its query as the statement does (CBRD-29057) */
+      pt_mark_statement_stay_queries (parser, statement->info.scope.stmt->info.trigger_action.expression);
 
-  statement = pt_compile (parser, statement);
+      /* prevents forced cast() within the code. (parser->flag.is_parsing_trigger == 1 && p->info.expr.flag != 0) */
+      parser->flag.is_parsing_trigger = 1;
 
-  parser->flag.is_parsing_trigger = 0;
+      statement = pt_compile (parser, statement);
+
+      parser->flag.is_parsing_trigger = 0;
+    }
+
+  /* A remote DML sink in the action is checked when the action runs. CREATE TRIGGER checks it too,
+   * so a shape the sink does not take is refused before the trigger exists. */
+  if (at_create && !with_evaluate && statement != NULL)
+    {
+      pt_check_dblink_dml_sink_of_trigger_action (parser, statement);
+    }
 
   /* Remove those info we append, which users can't understand them */
   if (pt_has_error (parser))
@@ -1507,9 +1764,28 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
   if (statement)
     {
       char *new_trigger_stmt_str = NULL;
+      PT_NODE *expression = statement->info.scope.stmt->info.trigger_action.expression;
+      const char *written;
+      int text_start, text_end;
 
-      new_trigger_stmt_str =
-	change_trigger_action_query (parser, statement->info.scope.stmt->info.trigger_action.expression, with_evaluate);
+      /* The text stays as it is when it can, with the owner of each table it names without one.
+       * The text printed from the compiled statement is kept otherwise. */
+      text_start = (int) strlen (TRIGGER_SCOPE_PREFIX);
+      text_end = text_start + (int) strlen (trigger_stmt);
+      if (with_evaluate)
+	{
+	  text_start += (int) strlen (EVAL_PREFIX);
+	  text_end -= (int) strlen (EVAL_SUFFIX);
+	}
+      written = pt_trigger_text_as_written (parser, expression, stmt_str, 0, text_start, text_end, true);
+      if (written != NULL)
+	{
+	  new_trigger_stmt_str = strdup (written);
+	}
+      else
+	{
+	  new_trigger_stmt_str = change_trigger_action_query (parser, expression, with_evaluate);
+	}
       if (new_trigger_stmt_str == NULL)
 	{
 	  assert (false);
@@ -1522,8 +1798,6 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
 	}
       *new_trigger_stmt = new_trigger_stmt_str;
 
-      PT_NODE *expression = statement->info.scope.stmt->info.trigger_action.expression;
-
       /*
        * A remote DML action is shipped as text and executed on the remote server.
        * Like db_compile_statement_local (), it must skip mq_translate ()
@@ -1534,7 +1808,13 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
 	}
       else
 	{
+	  /* the text is printed: let mq_translate () fold the ON conditions that pt_check_semi_anti_join () kept as
+	   * written */
+	  (void) parser_walk_tree (parser, expression, pt_clear_semi_anti_do_not_fold, NULL, NULL, NULL);
 	  statement->info.scope.stmt->info.trigger_action.expression = mq_translate (parser, expression);
+
+	  /* name resolution marked only the INSERT that fills the class, which may be nested or behind a view */
+	  pt_mark_translated_default_clock (parser, statement->info.scope.stmt->info.trigger_action.expression);
 	}
       /*
        * Trigger statement node must use the datetime information of the

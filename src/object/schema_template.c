@@ -46,6 +46,7 @@
 #include "db.h"
 #include "release_string.h"
 #include "execute_schema.h"
+#include "network_interface_cl.h"
 #if defined(WINDOWS)
 #include "misc_string.h"
 #endif
@@ -78,9 +79,10 @@ static int smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAIN
 					   const int *attr_prefix_length, SM_FOREIGN_KEY_INFO * fk_info,
 					   char *shared_cons_name, SM_PREDICATE_INFO * filter_index,
 					   SM_FUNCTION_INFO * function_index, const char *comment,
-					   SM_INDEX_STATUS index_status);
-static int smt_set_attribute_orig_default_value (SM_ATTRIBUTE * att, DB_VALUE * new_orig_value,
-						 DB_DEFAULT_EXPR * default_expr);
+					   SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
+					   const DB_DATETIME * updated_time);
+static void smt_set_attribute_orig_default_value (SM_ATTRIBUTE * att, DB_VALUE * new_orig_value);
+static int smt_class_has_rows (MOP class_mop);
 static int smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constraint_name,
 					      SM_ATTRIBUTE_FLAG constraint);
 static int smt_check_foreign_key (SM_TEMPLATE * template_, const char *constraint_name, SM_ATTRIBUTE ** atts,
@@ -1068,6 +1070,12 @@ smt_add_attribute_any (SM_TEMPLATE * template_, const char *name, const char *do
       goto error_exit;
     }
 
+  if (name_space == ID_SHARED_ATTRIBUTE && TP_IS_LOB_FAMILY_TYPE (TP_DOMAIN_TYPE (domain)))
+    {
+      ERROR1 (error_code, ER_SM_DEFAULT_NOT_ALLOWED, domain->type->name);
+      goto error_exit;
+    }
+
   if (TP_DOMAIN_TYPE (domain) == DB_TYPE_OBJECT)
     {
       error_code = check_domain_class_type (template_, domain->class_mop);
@@ -1333,16 +1341,19 @@ smt_set_attribute_default (SM_TEMPLATE * template_, const char *name, int class_
   error = smt_find_attribute (template_, name, class_attribute, &att);
   if (error == NO_ERROR)
     {
-      if ((att->type->id == DB_TYPE_BLOB || att->type->id == DB_TYPE_CLOB) && proposed_value
-	  && !DB_IS_NULL (proposed_value))
+      if (TP_IS_LOB_FAMILY_TYPE (att->type->id)
+	  && ((proposed_value && !DB_IS_NULL (proposed_value))
+	      || (default_expr != NULL && DB_HAS_DEFAULT_EXPR (default_expr))))
 	{
+	  /* an expression DEFAULT too: a VOLATILE one comes without a value */
 	  ERROR1 (error, ER_SM_DEFAULT_NOT_ALLOWED, att->type->name);
 	  return error;
 	}
-      else if (proposed_value && DB_IS_NULL (proposed_value)
-	       && (default_expr == NULL || default_expr->default_expr_type == DB_DEFAULT_NONE)
-	       && (att->flags & SM_ATTFLAG_PRIMARY_KEY))
+      else if (proposed_value && DB_IS_NULL (proposed_value) && (att->flags & SM_ATTFLAG_PRIMARY_KEY)
+	       && (default_expr == NULL || !DB_HAS_DEFAULT_EXPR (default_expr)))
 	{
+	  /* the DDL-time value of an expression DEFAULT is a snapshot, not the DEFAULT: the DDL layer leaves its
+	   * NULL to the rows, which are checked when each supplies its own value */
 	  ERROR1 (error, ER_CANNOT_HAVE_PK_DEFAULT_NULL, name);
 	  return error;
 	}
@@ -1380,13 +1391,10 @@ smt_set_attribute_default (SM_TEMPLATE * template_, const char *name, int class_
 	    {
 	      pr_clear_value (&att->default_value.value);
 	      pr_clone_value (value, &att->default_value.value);
-	      if (default_expr == NULL)
+	      classobj_clear_default_expr (&att->default_value.default_expr);
+	      if (default_expr != NULL)
 		{
-		  classobj_initialize_default_expr (&att->default_value.default_expr);
-		}
-	      else
-		{
-		  classobj_copy_default_expr (&att->default_value.default_expr, default_expr);
+		  error = classobj_copy_default_expr (&att->default_value.default_expr, default_expr);
 		}
 
 	      /* if there wasn't an previous original value, take this one. This can only happen for new templates OR
@@ -1394,9 +1402,25 @@ smt_set_attribute_default (SM_TEMPLATE * template_, const char *name, int class_
 	       * default value to the attribute. This should be handled by using candidates in the template and storing
 	       * an extra bit field in the candidate structure. See the comment above sm_attribute for more information
 	       * about "original_value". */
-	      if (att->flags & SM_ATTFLAG_NEW)
+	      if (error == NO_ERROR && (att->flags & SM_ATTFLAG_NEW))
 		{
-		  error = smt_set_attribute_orig_default_value (att, value, default_expr);
+		  /* only rows older than the attribute read the original value: the DDL-time value of a residual
+		   * DEFAULT is kept there only when the attribute is added to a class that has rows */
+		  int has_rows = 1;
+
+		  if (default_expr != NULL && DB_IS_RESIDUAL_DEFAULT_EXPR (default_expr))
+		    {
+		      has_rows = (template_->op != NULL) ? smt_class_has_rows (template_->op) : 0;
+		      if (has_rows < 0)
+			{
+			  ASSERT_ERROR_AND_SET (error);
+			}
+		    }
+
+		  if (has_rows > 0)
+		    {
+		      smt_set_attribute_orig_default_value (att, value);
+		    }
 		}
 	    }
 	}
@@ -1418,7 +1442,6 @@ end:
  *   return: void
  *   att(in/out): attribute
  *   new_orig_value(in): original value to set
- *   default_expr(in): default expression
  *
  *  Note : This function modifies the initial default value of the attribute.
  *	   The initial default value is the default value assigned when adding
@@ -1427,24 +1450,59 @@ end:
  *	   unchanged (until attribute is dropped).
  *	   The (current) default value is stored as att->value; the initial
  *	   default value is stored as att->original_value.
+ *	   The default expression is not touched: callers set it on the
+ *	   attribute right before calling here.
  */
 
-static int
-smt_set_attribute_orig_default_value (SM_ATTRIBUTE * att, DB_VALUE * new_orig_value, DB_DEFAULT_EXPR * default_expr)
+static void
+smt_set_attribute_orig_default_value (SM_ATTRIBUTE * att, DB_VALUE * new_orig_value)
 {
   assert (att != NULL);
   assert (new_orig_value != NULL);
 
   pr_clear_value (&att->default_value.original_value);
   pr_clone_value (new_orig_value, &att->default_value.original_value);
+}
 
-  if (default_expr == NULL)
+/*
+ * smt_class_has_rows() - Whether the class or any of its subclasses (partitions included) has a visible row.
+ *   return: 1 if it has, 0 if not, an error code on failure
+ *   class_mop(in): class
+ */
+static int
+smt_class_has_rows (MOP class_mop)
+{
+  SM_CLASS *class_ = NULL;
+  DB_OBJLIST *sub;
+  HFID *hfid;
+  int has_rows;
+
+  has_rows = au_fetch_class_force (class_mop, &class_, AU_FETCH_READ);
+  if (has_rows != NO_ERROR)
     {
-      classobj_initialize_default_expr (&att->default_value.default_expr);
-      return NO_ERROR;
+      return has_rows;
     }
 
-  return classobj_copy_default_expr (&att->default_value.default_expr, default_expr);
+  hfid = sm_ch_heap ((MOBJ) class_);
+  if (!HFID_IS_NULL (hfid))
+    {
+      has_rows = heap_has_instance (hfid, WS_OID (class_mop), 1);
+      if (has_rows != 0)
+	{
+	  return has_rows;
+	}
+    }
+
+  for (sub = class_->users; sub != NULL; sub = sub->next)
+    {
+      has_rows = smt_class_has_rows (sub->op);
+      if (has_rows != 0)
+	{
+	  return has_rows;
+	}
+    }
+
+  return 0;
 }
 
 /*
@@ -1538,13 +1596,17 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
  *   filter_index(in):
  *   function_index(in)
  *   comment(in):
+ *   created_time(in): created_time of the index that this one replaces; NULL for a new index
+ *   updated_time(in): updated_time of the index that this one replaces when the statement does not name the index;
+ *		       NULL otherwise
  */
 static int
 smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type, const char *constraint_name,
 				SM_ATTRIBUTE ** atts, const int *asc_desc, const int *attr_prefix_length,
 				SM_FOREIGN_KEY_INFO * fk_info, char *shared_cons_name, SM_PREDICATE_INFO * filter_index,
 				SM_FUNCTION_INFO * function_index, int options, const char *comment,
-				SM_INDEX_STATUS index_status)
+				SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
+				const DB_DATETIME * updated_time)
 {
   int error = NO_ERROR;
   DB_VALUE cnstr_val, current_datetime;
@@ -1561,9 +1623,9 @@ smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type
       goto end;
     }
 
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
+  error = db_get_statement_datetime (&current_datetime);
+  if (error != NO_ERROR)
     {
-      ERROR1 (error, ER_SM_CONSTRAINT_EXISTS, constraint_name);
       goto end;
     }
 
@@ -1584,6 +1646,8 @@ smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type
   con.shared_cons_name = NULL;
   con.index_type = SM_BTREE_TYPE;
   con.options = options;
+  con.created_time = (created_time != NULL) ? *created_time : *db_get_datetime (&current_datetime);
+  con.updated_time = (updated_time != NULL) ? *updated_time : *db_get_datetime (&current_datetime);
 
   if (classobj_put_index (&template_->properties, &con, NULL, fk_info, shared_cons_name, true) != NO_ERROR)
     {
@@ -1972,6 +2036,29 @@ smt_check_index_exist (SM_TEMPLATE * template_, char **out_shared_cons_name, DB_
 }
 
 
+/*
+ * smt_histogram_lookup_error () - the error of a _db_histogram lookup that returned no object
+ *
+ * return: NO_ERROR when the row does not exist, the error the lookup failed with otherwise
+ *
+ * Note: the lookups clear the warning of a key that is not there themselves (db_find_multi_unique_catalog (),
+ *	 db_find_multi_unique_for_update ()), so no error is left for it. A key that was found whose row another
+ *	 transaction has deleted since comes back as the warning ER_HEAP_UNKNOWN_OBJECT: that row does not exist
+ *	 either, and the lock-free lookup meets it whenever a DROP HISTOGRAM commits in between.
+ */
+static int
+smt_histogram_lookup_error (void)
+{
+  int error = er_errid ();
+
+  if (error == ER_OBJ_OBJECT_NOT_FOUND || error == ER_HEAP_UNKNOWN_OBJECT)
+    {
+      er_clear ();
+      error = NO_ERROR;
+    }
+  return error;
+}
+
 int
 smt_check_histogram_exist (MOP classop, const char *attr_name)
 {
@@ -2008,6 +2095,8 @@ smt_check_histogram_exist (MOP classop, const char *attr_name)
       error = ER_LC_CLASSNAME_EXIST;
       goto end;
     }
+  /* no object is "no such row" only when the lookup found no key; any other error is the caller's to see */
+  error = smt_histogram_lookup_error ();
 end:
   return error;
 }
@@ -2042,6 +2131,13 @@ smt_check_histogram_exist_and_delete (MOP classop, const char *attr_name, bool n
   AU_RESTORE (au_save);
   if (histogram_obj == NULL)
     {
+      /* the lookup takes the row's X lock: a lock timeout or a deadlock victim also comes back as no object, and
+       * calling that "no histogram" would hide it behind ER_LC_UNKNOWN_CLASSNAME, or behind success */
+      error = smt_histogram_lookup_error ();
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
       if (!no_error_if_not_found)
 	{
 	  error = ER_LC_UNKNOWN_CLASSNAME;
@@ -2084,7 +2180,7 @@ smt_add_histogram (MOP classop, const char *attr_name, int bucket_count, bool wi
   histogram_class = sm_find_class (CT_HISTOGRAM_NAME);
   if (histogram_class == NULL)
     {
-      error = ER_QPROC_DB_SERIAL_NOT_FOUND;
+      error = ER_BO_MISSING_OR_INVALID_CATALOG;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
       goto end;
     }
@@ -2173,12 +2269,16 @@ end:
  *   function_index(in): function index info
  *   comment(in): constraint comment
  *   index_status(in):
+ *   created_time(in): created_time of the index that this one replaces; NULL for a new index
+ *   updated_time(in): updated_time of the index that this one replaces when the statement does not name the index;
+ *		       NULL otherwise
  */
 int
 smt_add_constraint (SM_TEMPLATE * template_, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
 		    const char **att_names, const int *asc_desc, const int *attrs_prefix_length, int class_attribute,
 		    SM_FOREIGN_KEY_INFO * fk_info, SM_PREDICATE_INFO * filter_index, SM_FUNCTION_INFO * function_index,
-		    const char *comment, SM_INDEX_STATUS index_status)
+		    const char *comment, SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
+		    const DB_DATETIME * updated_time)
 {
   int error = NO_ERROR;
   SM_ATTRIBUTE **atts = NULL;
@@ -2402,7 +2502,8 @@ smt_add_constraint (SM_TEMPLATE * template_, DB_CONSTRAINT_TYPE constraint_type,
       /* Add the constraint. */
       error = smt_add_constraint_to_property (template_, SM_MAP_INDEX_ATTFLAG_TO_CONSTRAINT (constraint),
 					      constraint_name, atts, asc_desc, attrs_prefix_length, fk_info,
-					      shared_cons_name, filter_index, function_index, 0, comment, index_status);
+					      shared_cons_name, filter_index, function_index, 0, comment, index_status,
+					      created_time, updated_time);
       if (error != NO_ERROR)
 	{
 	  goto error_return;
@@ -2437,7 +2538,7 @@ smt_add_constraint (SM_TEMPLATE * template_, DB_CONSTRAINT_TYPE constraint_type,
 	{
 	  ERROR0 (error, ER_SM_INVALID_CONSTRAINT);
 	}
-      else if (atts[0]->type->id == DB_TYPE_BLOB || atts[0]->type->id == DB_TYPE_CLOB)
+      else if (TP_IS_LOB_FAMILY_TYPE (atts[0]->type->id))
 	{
 	  ERROR1 (error, ER_SM_NOT_NULL_NOT_ALLOWED, atts[0]->type->name);
 	}
@@ -2471,6 +2572,39 @@ error_return:
     }
 
   return (error);
+}
+
+/*
+ * smt_add_foreign_key() - Adds a foreign key constraint to a template.
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   template(in/out): schema template
+ *   constraint_name(in): constraint name
+ *   att_names(in): array of attribute names
+ *   ref_class(in): name of the referenced class
+ *   ref_attrs(in): array of the referenced attribute names
+ *   delete_action(in): ON DELETE action
+ *   update_action(in): ON UPDATE action
+ *   comment(in): constraint comment
+ *   created_time(in): created_time of the foreign key that this one replaces; NULL for a new foreign key
+ *   updated_time(in): updated_time of the foreign key that this one replaces; NULL for a new foreign key
+ */
+int
+smt_add_foreign_key (SM_TEMPLATE * template_, const char *constraint_name, const char **att_names,
+		     const char *ref_class, const char **ref_attrs, SM_FOREIGN_KEY_ACTION delete_action,
+		     SM_FOREIGN_KEY_ACTION update_action, const char *comment, const DB_DATETIME * created_time,
+		     const DB_DATETIME * updated_time)
+{
+  SM_FOREIGN_KEY_INFO fk_info;
+
+  fk_info.ref_class = ref_class;
+  fk_info.ref_attrs = ref_attrs;
+  fk_info.delete_action = delete_action;
+  fk_info.update_action = update_action;
+  fk_info.is_dropped = false;
+  fk_info.ref_match_option = SM_FK_MATCH_NONE;
+
+  return smt_add_constraint (template_, DB_CONSTRAINT_FOREIGN_KEY, constraint_name, att_names, NULL, NULL, 0,
+			     &fk_info, NULL, NULL, comment, SM_NORMAL_INDEX, created_time, updated_time);
 }
 
 /* TEMPLATE METHOD FUNCTIONS */
@@ -4678,6 +4812,8 @@ smt_change_attribute_w_dflt_w_order (DB_CTMPL * def, const char *name, const cha
   DB_VALUE default_value;
   DB_DEFAULT_EXPR default_expr;
   TP_DOMAIN_STATUS status;
+  bool was_residual;
+  int has_rows;
 
   *found_att = NULL;
   error = smt_change_attribute (def, name, new_name, new_domain_string, new_domain, name_space, change_first,
@@ -4693,34 +4829,45 @@ smt_change_attribute_w_dflt_w_order (DB_CTMPL * def, const char *name, const cha
       return error;
     }
 
+  was_residual = DB_IS_RESIDUAL_DEFAULT_EXPR (&(*found_att)->default_value.default_expr);
+
   /* 
      The default value's domain should be checked even though the new default is not specified
    */
   db_make_null (&default_value);
-  if (new_default_value == NULL && new_default_expr->default_expr_type == DB_DEFAULT_NONE)
+  classobj_initialize_default_expr (&default_expr);
+  if (new_default_value == NULL && !DB_HAS_DEFAULT_EXPR (new_default_expr))
     {
       pr_clone_value (&(*found_att)->default_value.value, &default_value);
-      default_expr = (*found_att)->default_value.default_expr;
 
       if (!DB_IS_NULL (&default_value))
 	{
 	  new_default_value = &default_value;
 	}
 
-      if (default_expr.default_expr_type != DB_DEFAULT_NONE)
+      /* no new DEFAULT clause: an expression DEFAULT keeps its text and streams (the value alone would
+       * freeze a residual to its DDL-time snapshot) */
+      if (DB_HAS_DEFAULT_EXPR (&(*found_att)->default_value.default_expr))
 	{
+	  error = classobj_copy_default_expr (&default_expr, &(*found_att)->default_value.default_expr);
+	  if (error != NO_ERROR)
+	    {
+	      db_value_clear (&default_value);
+	      return error;
+	    }
 	  new_default_expr = &default_expr;
 	}
     }
 
   is_class_attr = (name_space == ID_CLASS_ATTRIBUTE);
-  if (new_default_value != NULL || (new_default_expr != NULL && new_default_expr->default_expr_type != DB_DEFAULT_NONE))
+  if (new_default_value != NULL || (new_default_expr != NULL && DB_HAS_DEFAULT_EXPR (new_default_expr)))
     {
       assert (((*found_att)->flags & SM_ATTFLAG_NEW) == 0);
       error = smt_set_attribute_default (def, ((new_name != NULL) ? new_name : name), is_class_attr, new_default_value,
 					 new_default_expr);
 
       db_value_clear (&default_value);
+      classobj_clear_default_expr (&default_expr);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -4763,12 +4910,29 @@ smt_change_attribute_w_dflt_w_order (DB_CTMPL * def, const char *name, const cha
       return error;
     }
 
+  if (was_residual)
+    {
+      /* the original value of a residual DEFAULT is its DDL-time value, read only by rows older than the
+       * attribute: with no rows left there is nothing to convert */
+      has_rows = (def->op != NULL) ? smt_class_has_rows (def->op) : 0;
+      if (has_rows < 0)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+      if (has_rows == 0)
+	{
+	  pr_clear_value (orig_value);
+	  return NO_ERROR;
+	}
+    }
+
   /* cast the value to new one : explicit cast */
   new_orig_value = pr_make_ext_value ();
   error = db_value_coerce (orig_value, new_orig_value, (*found_att)->domain);
   if (error == NO_ERROR)
     {
-      smt_set_attribute_orig_default_value (*found_att, new_orig_value, new_default_expr);
+      smt_set_attribute_orig_default_value (*found_att, new_orig_value);
     }
   else
     {

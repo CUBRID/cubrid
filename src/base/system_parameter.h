@@ -91,8 +91,7 @@ enum query_trace_format
 };
 typedef enum query_trace_format QUERY_TRACE_FORMAT;
 
-/* index_sort_method: how the b+tree index build sorts its in-memory runs (btsort_run_pick_sorter);
- * compare by default in a release build, auto in a debug build */
+/* index_sort_method: how the b+tree index build sorts its in-memory runs (btsort_run_pick_sorter); auto by default */
 enum index_sort_method
 {
   INDEX_SORT_METHOD_AUTO = 0,	/* the radix when the key domain has a radix key, else the merge sort */
@@ -596,8 +595,24 @@ enum param_id
   /* eager receive: the transaction thread waits on its socket for the next request */
   PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
 
+  /* how long a client trusts the statistics it checked for a bind fingerprint (histogram_cl.cpp) */
+  PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+
+  PRM_ID_MAX_PREPARED_TRANSACTIONS,
+
+  PRM_ID_LOG_COMMIT_BATCHING,
+  PRM_ID_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
+  PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS,
+  PRM_ID_MALLOC_ARENA_MAX,
+
+  PRM_ID_HA_WRITESET_MAX_KEYS,
+
+  PRM_ID_HA_WRITESET_TRACE_LEVEL,
+
+  PRM_ID_HA_APPLY_WORKER_COUNT,
+
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS
+  PRM_LAST_ID = PRM_ID_HA_APPLY_WORKER_COUNT
 };
 typedef enum param_id PARAM_ID;
 
@@ -838,6 +853,9 @@ extern "C"
   extern void sysprm_free_session_parameters (SESSION_PARAM ** session_parameters);
 
 #if !defined (CS_MODE)
+#if defined (SERVER_MODE)
+  extern SYSPRM_ERR sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool * need_dba);
+#endif
   extern void xsysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments);
   extern void xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values);
   extern SYSPRM_ASSIGN_VALUE *xsysprm_get_force_server_parameters (void);
@@ -872,6 +890,7 @@ extern "C"
 
 #if !defined (SERVER_MODE)
   extern char *sysprm_print_parameters_for_qry_string (void);
+  extern bool sysprm_is_in_qry_string (PARAM_ID prm_id, const char *qry_string);
   extern char *sysprm_print_parameters_for_ha_repl (void);
   extern SYSPRM_ERR sysprm_validate_change_parameters (const char *data, bool check,
 						       SYSPRM_ASSIGN_VALUE ** assignments_ptr);

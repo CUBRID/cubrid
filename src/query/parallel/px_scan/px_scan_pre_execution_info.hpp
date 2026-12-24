@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -66,7 +65,7 @@ namespace parallel_scan
 	return m_scan_infos[xasl_id];
       }
       void record_pre_execution_info (XASL_NODE_ID xasl_id, xasl_node *xptr);
-      void apply_pre_execution_info (xasl_node *xptr);
+      void apply_pre_execution_info (THREAD_ENTRY *thread_p, xasl_node *xptr);
       /* opens and starts one scan of a worker's clone below its driving scan, on the worker's thread */
       int open_inner_scan (THREAD_ENTRY *thread_p, xasl_node *clone_root, xasl_node *xptr, val_descr *vd,
 			   QUERY_ID query_id);
