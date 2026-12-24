@@ -444,8 +444,8 @@ static void qo_plan_fprint_internal (QO_PLAN *, FILE *, int, const char *, QO_PA
 static bool qo_plan_runs_parallel (QO_PLAN * plan);
 static QO_PARALLEL_MARK qo_plan_child_parallel_mark (QO_PLAN * parent, QO_PLAN * child);
 static double qo_parallel_cost_divisor (QO_PLAN * join);
-static double qo_join_input_factor (QO_PLAN * join, QO_PLAN * input, double divisor);
 static bool qo_nl_workers_hash_inner (QO_PLAN * join);
+static double qo_join_input_factor (QO_PLAN * input, double divisor);
 static QO_PLAN_COMPARE_RESULT qo_plan_cmp (QO_PLAN *, QO_PLAN *);
 static QO_PLAN_COMPARE_RESULT qo_plan_cmp_parallel_drive (QO_PLAN *, QO_PLAN *, QO_PLAN_COMPARE_RESULT);
 static QO_PLAN *qo_find_best_parallel_driving_plan_on_info (QO_INFO *);
@@ -518,7 +518,6 @@ static PT_NODE *qo_check_groupby_skip_serial_agg (PARSER_CONTEXT * parser, PT_NO
 static bool qo_groupby_skip_runs_parallel (QO_PLAN * scan);
 static PT_NODE *qo_check_order_bound_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static bool qo_query_reads_list_in_order (QO_ENV * env);
-static bool qo_hjoin_is_serial (QO_PLAN * join);
 static bool qo_check_orderby_skip_descending (QO_PLAN * plan);
 static bool qo_check_skip_term (QO_ENV * env, BITSET visited_segs, QO_TERM * term, BITSET * visited_terms,
 				BITSET * cur_visited_terms);
@@ -8318,22 +8317,6 @@ qo_plan_drives_parallel (QO_PLAN * plan)
 }
 
 /*
- * qo_hjoin_is_serial () - is a hash join kept from running in parallel, the scans of its inputs included?
- *   return: true for NO_PARALLEL_HASH_JOIN, PARALLEL(0|1), a MERGE query or a join predicate that calls a method
- *	     without PARALLEL_ENABLE (qo_check_hjoin_for_parallel_opt ())
- *   join(in): the join, of any method
- *
- * Note: gen_hashjoin () forbids a parallel scan of either input of such a join. parallel_opt_use is set by
- *	 qo_join_new () before the join is costed.
- */
-static bool
-qo_hjoin_is_serial (QO_PLAN * join)
-{
-  return (join->plan_type == QO_PLANTYPE_JOIN && join->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN
-	  && join->parallel_opt_use != PLAN_PARALLEL_OPT_USE && join->parallel_opt_use != PLAN_PARALLEL_OPT_CAN_USE);
-}
-
-/*
  * qo_hjoin_side_runs_parallel () - would the executor run this build side of a hash join in parallel
  *   return: true when the side's parallel path is taken
  *   plan(in): the hash join plan
@@ -8341,7 +8324,9 @@ qo_hjoin_is_serial (QO_PLAN * join)
  *   spills(in): the build input exceeds the in-memory limit (the partitioned path)
  *   build_pages(in), probe_pages(in): estimated pages of the build and probe input lists
  *
- * Note: decided afresh for every hash join, whatever its inputs did.
+ * Note: decided afresh for every hash join, whatever its inputs did. parallel_opt_use, set by
+ *	 qo_join_new () before the join is costed, already folds in NO_PARALLEL_HASH_JOIN,
+ *	 PARALLEL(0|1), a MERGE query and a join predicate calling a non-PARALLEL_ENABLE method.
  *	 The cost keeps the two paths of the hash join that wrote both inputs to list files,
  *	 so that the plans it chose stay: a partitioned join ran build and probe in parallel
  *	 when the larger input list reached parallel_hash_join_page_threshold, an in-memory one
@@ -8353,7 +8338,8 @@ qo_hjoin_side_runs_parallel (QO_PLAN * plan, double divisor, bool spills, double
 {
   double threshold = (double) prm_get_integer_value (PRM_ID_PARALLEL_HASH_JOIN_PAGE_THRESHOLD);
 
-  if (divisor <= 1.0 || qo_hjoin_is_serial (plan))
+  if (divisor <= 1.0
+      || (plan->parallel_opt_use != PLAN_PARALLEL_OPT_USE && plan->parallel_opt_use != PLAN_PARALLEL_OPT_CAN_USE))
     {
       return false;
     }
@@ -8364,7 +8350,6 @@ qo_hjoin_side_runs_parallel (QO_PLAN * plan, double divisor, bool spills, double
 /*
  * qo_join_input_factor () - multiplier for the variable cost of a hash join input
  *   return: 1 / divisor when the input is a heap scan the executor parallelizes, else 1
- *   join(in): the join that reads the input; a nested loop asks for the scan that drives it
  *   input(in): the outer or inner of a hash join (whose inputs are read once)
  *   divisor(in):
  *
@@ -8374,9 +8359,9 @@ qo_hjoin_side_runs_parallel (QO_PLAN * plan, double divisor, bool spills, double
  *	 already carry their own discounts.
  */
 static double
-qo_join_input_factor (QO_PLAN * join, QO_PLAN * input, double divisor)
+qo_join_input_factor (QO_PLAN * input, double divisor)
 {
-  return (divisor > 1.0 && !qo_hjoin_is_serial (join) && qo_scan_runs_parallel (input)) ? 1.0 / divisor : 1.0;
+  return (divisor > 1.0 && qo_scan_runs_parallel (input)) ? 1.0 / divisor : 1.0;
 }
 
 /*
@@ -8700,7 +8685,8 @@ qo_nl_outer_key_ndv (QO_PLAN * planp, QO_NODE * inner_node, double rows)
  * Note: only the result of a subquery is hashed: a CTE scan gets no hash key, and a subquery that reads the outer
  *	 rows has no result yet when its scan is opened. The workers build their tables however few rows the driving
  *	 scan returns, so this does not follow parallel_driven. A hash join hands its rows to the chain as it probes, so
- *	 its probe input drives the chain.
+ *	 its probe input drives the chain. NO_PARALLEL_HASH_JOIN is taken as no: the hash join to compare with then reads
+ *	 its inputs serially, which its cost does not tell.
  */
 static bool
 qo_nl_workers_hash_inner (QO_PLAN * join)
@@ -8723,7 +8709,7 @@ qo_nl_workers_hash_inner (QO_PLAN * join)
     }
 
   if (!qo_can_hash_terms (join->info->env, &(join->plan_un.join.hash_terms))
-      || (qo_plan_select_hint (join) & PT_HINT_NO_HASH_LIST_SCAN)
+      || (qo_plan_select_hint (join) & (PT_HINT_NO_HASH_LIST_SCAN | PT_HINT_NO_PARALLEL_HASH_JOIN))
       || prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE) == 0)
     {
       return false;
@@ -8731,10 +8717,6 @@ qo_nl_workers_hash_inner (QO_PLAN * join)
 
   while (driving->plan_type == QO_PLANTYPE_JOIN && driving->plan_un.join.join_method != QO_JOINMETHOD_MERGE_JOIN)
     {
-      if (qo_hjoin_is_serial (driving))
-	{
-	  return false;
-	}
       if (driving->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN && qo_hjoin_should_swap (driving))
 	{
 	  driving = driving->plan_un.join.inner;
@@ -9256,8 +9238,8 @@ qo_hjoin_cost (QO_PLAN * plan_p)
    * (qo_join_input_factor ()), and the build/probe work below is divided where the executor
    * runs it in parallel (qo_hjoin_side_runs_parallel ()) */
   divisor = qo_parallel_cost_divisor (plan_p);
-  outer_factor = qo_join_input_factor (plan_p, outer_plan_p, divisor);
-  inner_factor = qo_join_input_factor (plan_p, inner_plan_p, divisor);
+  outer_factor = qo_join_input_factor (outer_plan_p, divisor);
+  inner_factor = qo_join_input_factor (inner_plan_p, divisor);
 
   plan_p->variable_cpu_cost = QO_PLAN_VARIABLE_CPU_COST_WHOLE (outer_plan_p) * outer_factor
     + QO_PLAN_VARIABLE_CPU_COST_WHOLE (inner_plan_p) * inner_factor;
@@ -10860,15 +10842,14 @@ qo_plan_child_parallel_mark (QO_PLAN * parent, QO_PLAN * child)
       /* a driving heap scan the executor reads in parallel while its few rows keep the chain serial
        * (qo_plan_drives_parallel ()): its cost is divided in qo_nljoin_cost (), as a hash join input scan's is */
       if (child == parent->plan_un.join.outer && child->plan_type == QO_PLANTYPE_SCAN
-	  && qo_join_input_factor (parent, child, qo_parallel_cost_divisor (parent)) < 1.0)
+	  && qo_join_input_factor (child, qo_parallel_cost_divisor (parent)) < 1.0)
 	{
 	  return QO_PARALLEL_MARK_SCAN;
 	}
       return QO_PARALLEL_MARK_NONE;
     }
 
-  if (child->plan_type == QO_PLANTYPE_SCAN
-      && qo_join_input_factor (parent, child, qo_parallel_cost_divisor (parent)) < 1.0)
+  if (child->plan_type == QO_PLANTYPE_SCAN && qo_join_input_factor (child, qo_parallel_cost_divisor (parent)) < 1.0)
     {
       return QO_PARALLEL_MARK_SCAN;
     }
