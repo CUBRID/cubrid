@@ -4233,6 +4233,8 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	  (void) timeval_add_msec (&tmp_timeval, &start_time, max_wait_time_in_msec);
 	  (void) timeval_to_timespec (&to, &tmp_timeval);
 
+	  /* read before the check: a flush that ends between the check and the wait still wakes this slot, and moves the epoch */
+	  slept_epoch = cublog::commit_batch.epoch ();
 	  rv = pthread_mutex_lock (&wait_slot->mutex);
 	  if (!logpb_need_wal (flush_lsa))
 	    {
@@ -4246,7 +4248,6 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	    {
 	      log_wakeup_log_flush_daemon ();
 	    }
-	  slept_epoch = cublog::commit_batch.epoch ();
 	  (void) pthread_cond_timedwait (&wait_slot->cond, &wait_slot->mutex, &to);
 	  if (tdes != NULL)
 	    {
