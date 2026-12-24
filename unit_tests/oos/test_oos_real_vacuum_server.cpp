@@ -3255,7 +3255,8 @@ TEST_F (OosRealVacuumReclaimFault, BufferWaitTimeoutDefersTheBlockAndTheRerunFin
   /* The failed run deleted only the tail; the head and the middle chunk go only in a rerun. */
   const bool reclaimed = wait_for_vacuum ([this, &old_chunks] { return all_chunks_gone (old_chunks); }, 60);
   const int deferrals = reclaim_deferrals ();
-  printf ("[CBRD-28377] -836 in the notification reclaim: stops %d, deferrals %d, every chunk reclaimed %d\n",
+  printf ("[CBRD-28377] ER_PB_FREE_BUFFER_TIMEDOUT in the notification reclaim: "
+	  "stops %d, deferrals %d, every chunk reclaimed %d\n",
 	  fail_stops.load (), deferrals, (int) reclaimed);
   fflush (stdout);
 

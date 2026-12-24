@@ -2402,7 +2402,16 @@ retry_prepare:
 	      vacuum_heap_page_log_and_reset (thread_p, helper, false, true);
 
 	      if (heap_ovf_find_vfid (thread_p, &helper->hfid, &helper->overflow_vfid, false, PGBUF_UNCONDITIONAL_LATCH)
-		  == NULL || VFID_ISNULL (&helper->overflow_vfid))
+		  == NULL)
+		{
+		  /* A wait for a free page buffer that timed out on the heap header page is expected: the caller leaves the
+		   * record to a later run of the block. */
+		  error_code = er_errid ();
+
+		  assert_release (error_code == ER_PB_FREE_BUFFER_TIMEDOUT);
+		  return error_code == ER_PB_FREE_BUFFER_TIMEDOUT ? error_code : ER_FAILED;
+		}
+	      if (VFID_ISNULL (&helper->overflow_vfid))
 		{
 		  assert_release (false);
 		  return ER_FAILED;
