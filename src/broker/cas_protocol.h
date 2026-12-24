@@ -272,6 +272,9 @@ extern "C"
     CAS_FC_STREAM_UPLOAD_RELEASE = 52,
     /* The statement handle holds these uploads before it executes, so closing another statement keeps them. */
     CAS_FC_STREAM_UPLOAD_HOLD = 53,
+    /* The content of small LOB values named by their locators, with no stream.  Not one of the family above: a driver
+     * reads with STREAM_READ_OPEN from a server that answers CAS_ER_NOT_IMPLEMENTED. */
+    CAS_FC_INTERNAL_LOB_READ = 54,
 
     /* Whenever you want to introduce a new function code, you must add a corresponding function entry to
      * server_fn_table of both CUBRID and (MySQL, Oracle). */

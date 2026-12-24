@@ -534,6 +534,9 @@ extern int internal_lob_read_from_open (const char *locator, int locator_len, IN
 					int flags, INT64 * handle, char *buf, int *nread, int *reply_flags);
 extern int internal_lob_read_from_read (INT64 handle, char *buf, int max, int flags, int *nread, int *reply_flags);
 extern int internal_lob_read_from_release (INT64 handle);
+/* small internal LOB values read whole, many in one request and with no stream */
+extern int internal_lob_read_values (int count, const char *const *locators, const int *locator_lens, char **contents,
+				     int *sizes);
 
 /* who may use an internal LOB locator: one the server sent this client, or one whose table the user may read */
 extern void internal_lob_locator_note_issued (const char *locator, int size);
