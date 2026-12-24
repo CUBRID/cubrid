@@ -5405,6 +5405,13 @@ xts_process_indx_info (char *ptr, const INDX_INFO * indx_info)
       ptr = or_pack_int (ptr, offset);
 
       /* Key 2 is ALWAYS NULL (see pt_create_iss_range(), so we do not stream it */
+
+      offset = xts_save_pred_expr (indx_info->iss_seq_filter);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
     }
   else
     {
@@ -7839,7 +7846,8 @@ xts_sizeof_indx_info (const INDX_INFO * indx_info)
 	   + OR_INT_SIZE	/* ils_prefix_len (int) */
 	   + OR_INT_SIZE	/* func_idx_col_id (int) */
 	   + OR_INT_SIZE	/* iss_range's range */
-	   + PTR_SIZE);		/* iss_range's key1 */
+	   + PTR_SIZE		/* iss_range's key1 */
+	   + PTR_SIZE);		/* iss_seq_filter */
 
   size += or_packed_domain_size (indx_info->key_type, 0);	/* key_type */
 

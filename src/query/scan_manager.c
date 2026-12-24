@@ -91,6 +91,12 @@ static int rv;
  *
  * ISS_RANGE_DETAILS tries to completely encapsulate one of these ranges, so
  * that whenever the need arises, we can "swap" them. */
+/* an index skip scan whose values have had fewer keys than ISS_SEQ_SMALL_GROUP_KEYS for ISS_SEQ_SWITCH_GROUPS values in
+ * a row reads the rest of the index in key order: a search for the next value costs about as much as reading 47 keys
+ * in order */
+#define ISS_SEQ_SMALL_GROUP_KEYS 32
+#define ISS_SEQ_SWITCH_GROUPS 16
+
 typedef struct iss_range_details ISS_RANGE_DETAILS;
 struct iss_range_details
 {
@@ -236,6 +242,12 @@ static int scan_init_multi_range_optimization (THREAD_ENTRY * thread_p, MULTI_RA
 static int scan_dump_key_into_tuple (THREAD_ENTRY * thread_p, INDX_SCAN_ID * iscan_id, DB_VALUE * key, OID * oid,
 				     QFILE_TUPLE_RECORD * tplrec);
 static int scan_save_range_details (INDX_SCAN_ID * isidp_src, ISS_RANGE_DETAILS * rdp_dest);
+static void scan_iss_note_next_value (INDX_SCAN_ID * isidp);
+static bool scan_iss_ranges_empty (INDX_SCAN_ID * isidp);
+static void scan_iss_turn_sequential (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, bool descending_scan);
+static RANGE_TYPE scan_index_range_type (const INDX_SCAN_ID * isidp);
+static void scan_index_key_ranges (INDX_SCAN_ID * isidp, KEY_RANGE * seq_range, int *key_cnt, KEY_RANGE ** key_ranges,
+				   RANGE_TYPE * range_type);
 static int scan_restore_range_details (ISS_RANGE_DETAILS * rdp_src, INDX_SCAN_ID * isidp_dest);
 static SCAN_CODE scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_ID * isidp);
 static SCAN_CODE call_get_next_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_ID * isidp,
@@ -270,9 +282,28 @@ scan_init_iss (INDX_SCAN_ID * isidp)
 
   iss = &isidp->iss;
 
+  if (iss->current_op == ISS_OP_SEQUENTIAL)
+    {
+      /* back to the skip scan's key filter and key count: the reading in key order ends with the scan */
+      isidp->key_pred.pred_expr = iss->skip_key_filter;
+      isidp->key_pred.pr_eval_fnc = iss->skip_eval_fnc;
+      isidp->bt_scan.btid_int.part_key_desc = iss->skip_part_key_desc;
+      if (isidp->indx_info != NULL)
+	{
+	  isidp->key_cnt = isidp->indx_info->key_info.key_cnt;
+	}
+    }
+
   /* initialize iss structure */
   iss->current_op = ISS_OP_NONE;
   iss->skipped_range = NULL;
+  iss->seq_desc = false;
+  VPID_SET_NULL (&iss->found_vpid);
+  iss->found_slot = -1;
+  VPID_SET_NULL (&iss->prev_vpid);
+  iss->prev_slot = -1;
+  iss->small_groups = 0;
+  iss->leaf_moves = 0;
 
   if (isidp->indx_info == NULL)
     {
@@ -338,6 +369,7 @@ scan_init_index_scan (INDX_SCAN_ID * isidp, struct btree_iscan_oid_list *oid_lis
   memset ((void *) (&(isidp->indx_cov)), 0, sizeof (INDX_COV));
   isidp->indx_info = NULL;
   memset ((void *) (&(isidp->multi_range_opt)), 0, sizeof (MULTI_RANGE_OPT));
+  isidp->iss.current_op = ISS_OP_NONE;
   scan_init_iss (isidp);
   isidp->scan_cache.mvcc_snapshot = mvcc_snapshot;
   isidp->need_count_only = false;
@@ -403,6 +435,164 @@ scan_restore_range_details (ISS_RANGE_DETAILS * rdp_src, INDX_SCAN_ID * isidp_de
   isidp_dest->bt_scan.btid_int.part_key_desc = rdp_src->part_key_desc;
 
   return NO_ERROR;
+}
+
+/*
+ * scan_iss_note_next_value () - count the values of the skipped column whose keys were few, from where in the index
+ *				 the searches for the next value found them
+ *   return: none
+ *   isidp(in): index skip scan
+ *
+ * Note: a value found on the leaf page of the one before, fewer than ISS_SEQ_SMALL_GROUP_KEYS slots after it, had few
+ *	 keys. A value found on the next leaf page decides nothing, since few keys too cross a page now and then; two
+ *	 in a row, or many slots on the same page, end the count. The slots may be a key or two off: the count only
+ *	 decides when the scan turns to reading in key order, not what it returns.
+ */
+static void
+scan_iss_note_next_value (INDX_SCAN_ID * isidp)
+{
+  INDEX_SKIP_SCAN *iss = &isidp->iss;
+
+  if (VPID_ISNULL (&iss->prev_vpid))
+    {
+      ;
+    }
+  else if (VPID_EQ (&iss->found_vpid, &iss->prev_vpid))
+    {
+      if (abs (iss->found_slot - iss->prev_slot) < ISS_SEQ_SMALL_GROUP_KEYS)
+	{
+	  iss->small_groups++;
+	}
+      else
+	{
+	  iss->small_groups = 0;
+	}
+      iss->leaf_moves = 0;
+    }
+  else if (++iss->leaf_moves > 1)
+    {
+      iss->small_groups = 0;
+    }
+
+  iss->prev_vpid = iss->found_vpid;
+  iss->prev_slot = iss->found_slot;
+}
+
+/*
+ * scan_iss_ranges_empty () - whether the key ranges of an index skip scan hold no key whatever the value of the skipped
+ *			      column
+ *   return: true if they hold none
+ *   isidp(in): index skip scan, after the range search of a value of the skipped column
+ *
+ * Note: a range is empty for a null value of a column after the skipped one, from a constant or an outer row, or for
+ *	 bounds that cross: the skipped column's value decides neither.
+ */
+static bool
+scan_iss_ranges_empty (INDX_SCAN_ID * isidp)
+{
+  int i;
+
+  for (i = 0; i < isidp->key_cnt; i++)
+    {
+      if (isidp->key_vals[i].range != NA_NA)
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
+ * scan_iss_turn_sequential () - make an index skip scan read the rest of the index in one range, its key range terms
+ *				 evaluated with the key filter
+ *   return: none
+ *   thread_p(in):
+ *   isidp(in): index skip scan, after the range search of a value of the skipped column
+ *   descending_scan(in): the scan reads the skipped column downward
+ *
+ * Note: the range is the one the search for the next value would read (scan_index_key_ranges ()), so the scan returns
+ *	 the keys the skip scan would, in the same order. Only the scan's own state changes: scan_init_iss () gives the
+ *	 skip scan back its key filter and key count.
+ */
+static void
+scan_iss_turn_sequential (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, bool descending_scan)
+{
+  INDEX_SKIP_SCAN *iss = &isidp->iss;
+  DB_TYPE single_node_type = DB_TYPE_NULL;
+
+  iss->skip_key_filter = isidp->key_pred.pred_expr;
+  iss->skip_eval_fnc = isidp->key_pred.pr_eval_fnc;
+  iss->skip_part_key_desc = isidp->bt_scan.btid_int.part_key_desc;
+
+  isidp->key_pred.pred_expr = isidp->indx_info->iss_seq_filter;
+  isidp->key_pred.pr_eval_fnc = eval_fnc (thread_p, isidp->indx_info->iss_seq_filter, &single_node_type);
+  isidp->bt_scan.btid_int.part_key_desc = isidp->bt_scan.btid_int.key_type->setdomain->is_desc;
+
+  iss->seq_desc = descending_scan;
+  iss->current_op = ISS_OP_SEQUENTIAL;
+  isidp->curr_keyno = -1;
+  isidp->key_cnt = 1;
+}
+
+/*
+ * scan_index_range_type () - the kind of the key ranges an index scan reads
+ *   return: R_RANGE for an index skip scan that turned to reading in key order, else its key ranges' kind
+ *   isidp(in): index scan
+ */
+static RANGE_TYPE
+scan_index_range_type (const INDX_SCAN_ID * isidp)
+{
+  if (isidp->iss.use && isidp->iss.current_op == ISS_OP_SEQUENTIAL)
+    {
+      return R_RANGE;
+    }
+
+  return isidp->indx_info->range_type;
+}
+
+/*
+ * scan_index_key_ranges () - the key ranges an index scan reads
+ *   return: none
+ *   isidp(in): index scan
+ *   seq_range(in/out): room for the range of an index skip scan that reads in key order
+ *   key_cnt(out): the number of its key ranges
+ *   key_ranges(out): its key ranges
+ *   range_type(out): their kind
+ *
+ * Note: an index skip scan that turned to reading in key order reads the keys after the last value of its skipped
+ *	 column, the range its search for the next value would read.
+ */
+static void
+scan_index_key_ranges (INDX_SCAN_ID * isidp, KEY_RANGE * seq_range, int *key_cnt, KEY_RANGE ** key_ranges,
+		       RANGE_TYPE * range_type)
+{
+  indx_info *indx_infop = isidp->indx_info;
+
+  if (isidp->iss.use && isidp->iss.current_op == ISS_OP_SEQUENTIAL)
+    {
+      *seq_range = indx_infop->iss_range;
+      if (isidp->iss.seq_desc)
+	{
+	  seq_range->key1 = NULL;
+	  seq_range->key2 = indx_infop->iss_range.key1;
+	  seq_range->range = INF_LT;
+	}
+      else
+	{
+	  seq_range->key2 = NULL;
+	  seq_range->range = GT_INF;
+	}
+
+      *key_cnt = 1;
+      *key_ranges = seq_range;
+      *range_type = scan_index_range_type (isidp);
+      return;
+    }
+
+  *key_cnt = indx_infop->key_info.key_cnt;
+  *key_ranges = indx_infop->key_info.key_ranges;
+  *range_type = scan_index_range_type (isidp);
 }
 
 /*
@@ -514,7 +704,17 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
 
 	      return S_END;
 	    }
+	}
 
+      if (iss->small_groups >= ISS_SEQ_SWITCH_GROUPS && isidp->indx_info->iss_seq_filter != NULL)
+	{
+	  scan_iss_turn_sequential (thread_p, isidp, descending_scan);
+	  scan_id->scan_stats.iss_sequential = true;
+	  return S_SUCCESS;
+	}
+
+      if (descending_scan)
+	{
 	  /* set the upper bound to last used key value and lower bound to NULL (i.e. infinity) */
 	  iss->skipped_range->key2 = iss->skipped_range->key1;
 	  iss->skipped_range->key1 = NULL;
@@ -523,6 +723,11 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
       /* set up ISS state for searching next distinct key */
       iss->current_op = ISS_OP_SEARCH_NEXT_DISTINCT_KEY;
       iss->skipped_range->range = (descending_scan ? INF_LT : GT_INF);
+    }
+  else if (iss->current_op == ISS_OP_SEQUENTIAL)
+    {
+      /* the rest of the index was read in one range */
+      return S_END;
     }
   else
     {
@@ -587,6 +792,7 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
       scan_restore_range_details (&scan_range_det, isidp);
       return S_END;
     }
+
   else if (DB_VALUE_DOMAIN_TYPE (last_key) == DB_TYPE_MIDXKEY)
     {
       /* scan_get_index_oidset() returned a midxkey */
@@ -616,6 +822,8 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
       pr_clear_value (&tmp);
       pr_clear_value (&first_midxkey_val);
     }
+
+  scan_iss_note_next_value (isidp);
 
   /* use last_key in scan_range */
   for (i = 0; i < scan_range_det.key_cnt; i++)
@@ -667,6 +875,7 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
   /* prepare for range search */
   isidp->iss.current_op = ISS_OP_DO_RANGE_SEARCH;
   isidp->curr_keyno = -1;
+  scan_id->scan_stats.iss_skips++;
 
   return S_SUCCESS;
 }
@@ -1943,7 +2152,7 @@ scan_regu_key_to_index_key (THREAD_ENTRY * thread_p, KEY_RANGE * key_ranges, KEY
 	  return ER_FAILED;
 	}
 
-      if ((iscan_id->indx_info->range_type == R_KEY || iscan_id->indx_info->range_type == R_KEYLIST)
+      if ((scan_index_range_type (iscan_id) == R_KEY || scan_index_range_type (iscan_id) == R_KEYLIST)
 	  && key_ranges->key1->type == TYPE_FUNC && key_ranges->key1->value.funcp->ftype == F_MIDXKEY)
 	{
 	  assert (key_val_range->range == EQ_NA);
@@ -1982,7 +2191,7 @@ scan_regu_key_to_index_key (THREAD_ENTRY * thread_p, KEY_RANGE * key_ranges, KEY
       key_val_range->range = GE_LE;
     }
 
-  switch (iscan_id->indx_info->range_type)
+  switch (scan_index_range_type (iscan_id))
     {
     case R_KEY:
     case R_KEYLIST:
@@ -2095,6 +2304,9 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
   int key_cnt, i;
   KEY_VAL_RANGE *key_vals;
   KEY_RANGE *key_ranges;
+  KEY_RANGE seq_range;
+  int range_key_cnt;
+  RANGE_TYPE range_type;
   RANGE range, saved_range;
   int ret = NO_ERROR;
   int curr_key_prefix_length = 0;
@@ -2108,10 +2320,12 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
   /* pointer to index scan info. structure */
   bts = &iscan_id->bt_scan;
 
+  scan_index_key_ranges (iscan_id, &seq_range, &range_key_cnt, &key_ranges, &range_type);
+
   /* number of keys */
   if (iscan_id->curr_keyno == -1)	/* very first time */
     {
-      key_cnt = indx_infop->key_info.key_cnt;
+      key_cnt = range_key_cnt;
     }
   else
     {
@@ -2129,9 +2343,6 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
   /* key values */
   key_vals = iscan_id->key_vals;
 
-  /* key ranges */
-  key_ranges = indx_infop->key_info.key_ranges;
-
   if (key_cnt < 1 || !key_vals || !key_ranges)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
@@ -2144,7 +2355,7 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
     }
 
   /* if it is the first time of this scan */
-  if (iscan_id->curr_keyno == -1 && indx_infop->key_info.key_cnt == key_cnt)
+  if (iscan_id->curr_keyno == -1 && range_key_cnt == key_cnt)
     {
       /* make DB_VALUE key values from KEY_VALS key ranges */
       for (i = 0; i < key_cnt; i++)
@@ -2181,13 +2392,13 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
 
       /* eliminating duplicated keys and merging ranges are required even though the query optimizer does them because
        * the search keys or ranges could be unbound values at optimization step such as join attribute */
-      if (indx_infop->range_type == R_KEYLIST)
+      if (range_type == R_KEYLIST)
 	{
 	  /* eliminate duplicated keys in the search key list */
 	  key_cnt = iscan_id->key_cnt = check_key_vals (key_vals, key_cnt, eliminate_duplicated_keys,
 							indx_infop->key_ranges_compares);
 	}
-      else if (indx_infop->range_type == R_RANGELIST)
+      else if (range_type == R_RANGELIST)
 	{
 	  /* merge search key ranges */
 	  key_cnt = iscan_id->key_cnt = check_key_vals (key_vals, key_cnt, merge_key_ranges,
@@ -2196,7 +2407,7 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
 
       /* if is order by skip and first column is descending, the order will be reversed so reverse the key ranges to be
        * desc. */
-      if ((indx_infop->range_type == R_KEYLIST || indx_infop->range_type == R_RANGELIST)
+      if ((range_type == R_KEYLIST || range_type == R_RANGELIST)
 	  && ((indx_infop->orderby_desc && indx_infop->orderby_skip)
 	      || (indx_infop->groupby_desc && indx_infop->groupby_skip) || iscan_id->min_max_only_desc_pass))
 	{
@@ -2204,7 +2415,7 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
 	   * scan that takes MAX */
 	  check_key_vals (key_vals, key_cnt, reverse_key_list, indx_infop->key_ranges_compares);
 	}
-      else if ((indx_infop->range_type == R_KEYLIST || indx_infop->range_type == R_RANGELIST)
+      else if ((range_type == R_KEYLIST || range_type == R_RANGELIST)
 	       && indx_infop->analytic_desc_cols != 0 && key_cnt > 1)
 	{
 	  /* an analytic sort skipped by this scan is descending on some columns: read the keys in its order */
@@ -2269,7 +2480,7 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
 	}
     }
 
-  switch (indx_infop->range_type)
+  switch (range_type)
     {
     case R_KEY:
       /* key value search */
@@ -3174,6 +3385,7 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   /* indicator whether covering index is used or not */
   coverage_enabled = (indx_info->coverage != 0) && (scan_op_type == S_SELECT) && !mvcc_select_lock_needed;
   scan_id->scan_stats.loose_index_scan = indx_info->ils_prefix_len > 0;
+  scan_id->scan_stats.index_skip_scan = indx_info->use_iss != 0;
 
   /* is a single range? */
   isidp->one_range = false;
@@ -3327,6 +3539,8 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       goto exit_on_error;
     }
 
+  /* the scan is set up anew above: what an earlier scan left is not to be given back */
+  isidp->iss.current_op = ISS_OP_NONE;
   if (scan_init_iss (isidp) != NO_ERROR)
     {
       goto exit_on_error;
@@ -3767,6 +3981,7 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       goto exit_on_error;
     }
 
+  isidp->iss.current_op = ISS_OP_NONE;
   if (scan_init_iss (isidp) != NO_ERROR)
     {
       goto exit_on_error;
@@ -5562,6 +5777,10 @@ call_get_next_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCA
 	{
 	  if (isidp->iss.use)
 	    {
+	      if (isidp->iss.current_op == ISS_OP_DO_RANGE_SEARCH && scan_iss_ranges_empty (isidp))
+		{
+		  return S_END;
+		}
 	      should_go_to_next_value = true;
 	      continue;
 	    }
@@ -5840,6 +6059,8 @@ scan_next_scan_local (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      scan_id->partition_stats->read_keys += scan_id->scan_stats.read_keys - old_scan_stats.read_keys;
 	      scan_id->partition_stats->read_ahead_pages +=
 		scan_id->scan_stats.read_ahead_pages - old_scan_stats.read_ahead_pages;
+	      scan_id->partition_stats->iss_skips += scan_id->scan_stats.iss_skips - old_scan_stats.iss_skips;
+	      scan_id->partition_stats->iss_sequential |= scan_id->scan_stats.iss_sequential;
 	      scan_id->partition_stats->qualified_keys +=
 		scan_id->scan_stats.qualified_keys - old_scan_stats.qualified_keys;
 	      scan_id->partition_stats->key_qualified_rows +=
@@ -7475,7 +7696,7 @@ scan_next_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 		      /* if this the current scan is not done (i.e. the buffer was full and we need to fetch more rows,
 		       * do not go to the next value */
 		      go_to_next_iss_value = BTREE_END_OF_SCAN (&isidp->bt_scan)
-			&& (isidp->indx_info->range_type == R_KEY || isidp->indx_info->range_type == R_RANGE);
+			&& (scan_index_range_type (isidp) == R_KEY || scan_index_range_type (isidp) == R_RANGE);
 		      ret = call_get_next_index_oidset (thread_p, scan_id, isidp, go_to_next_iss_value);
 		      if (ret != S_SUCCESS)
 			{
@@ -8615,7 +8836,7 @@ scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO 
 	      break;
 	    }
 	  go_to_next_value = BTREE_END_OF_SCAN (&isidp->bt_scan)
-	    && (isidp->indx_info->range_type == R_KEY || isidp->indx_info->range_type == R_RANGE);
+	    && (scan_index_range_type (isidp) == R_KEY || scan_index_range_type (isidp) == R_RANGE);
 	}
       if (bm->marks.end_marks (thread_p, bm->worker) != NO_ERROR)
 	{
@@ -11817,6 +12038,11 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
       if (scan_id->scan_stats.index_skip_scan == true)
 	{
 	  trace_json_object_set_new (scan_stats, "iss", trace_json_true ());
+	  trace_json_object_set_new (scan_stats, "skips", trace_json_integer (scan_id->scan_stats.iss_skips));
+	  if (scan_id->scan_stats.iss_sequential)
+	    {
+	      trace_json_object_set_new (scan_stats, "sequential", trace_json_true ());
+	    }
 	}
 
       if (scan_id->scan_stats.loose_index_scan == true)
@@ -12058,7 +12284,11 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
 
       if (scan_id->scan_stats.index_skip_scan == true)
 	{
-	  fprintf (fp, ", iss: true");
+	  fprintf (fp, ", iss: true, skips: %llu", (unsigned long long int) scan_id->scan_stats.iss_skips);
+	  if (scan_id->scan_stats.iss_sequential)
+	    {
+	      fprintf (fp, ", sequential: true");
+	    }
 	}
 
       if (scan_id->scan_stats.loose_index_scan == true)

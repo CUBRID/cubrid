@@ -6727,6 +6727,7 @@ stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
     }
   indx_info->iss_range.key1_domain = NULL;
   indx_info->iss_range.key2_domain = NULL;
+  indx_info->iss_seq_filter = NULL;
 
   ptr = stx_build_key_compares (thread_p, ptr, indx_info);
   if (ptr == NULL)
@@ -6770,6 +6771,16 @@ stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
 	}
 
       indx_info->iss_range.key2 = NULL;
+
+      ptr = or_unpack_int (ptr, &offset);
+      if (offset != 0)
+	{
+	  indx_info->iss_seq_filter = stx_restore_pred_expr (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+	  if (indx_info->iss_seq_filter == NULL)
+	    {
+	      return NULL;
+	    }
+	}
     }
 
   return ptr;

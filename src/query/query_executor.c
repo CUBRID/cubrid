@@ -2404,6 +2404,10 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 
       pg_cnt += qexec_clear_pred (thread_p, xasl_p, p->where_pred, is_final, for_parallel_aptr);
       pg_cnt += qexec_clear_pred (thread_p, xasl_p, p->where_key, is_final, for_parallel_aptr);
+      if (p->access == ACCESS_METHOD_INDEX && p->indexptr != NULL)
+	{
+	  pg_cnt += qexec_clear_pred (thread_p, xasl_p, p->indexptr->iss_seq_filter, is_final, for_parallel_aptr);
+	}
       pg_cnt += qexec_clear_pred (thread_p, xasl_p, p->where_range, is_final, for_parallel_aptr);
       pr_clear_value (p->s_id.join_dbval);
       switch (p->s_id.type)
