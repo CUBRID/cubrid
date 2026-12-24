@@ -59,6 +59,9 @@
 #include "dbtype.h"
 #include "error_manager.h"
 #include "es.h"
+#if defined (SERVER_MODE)
+#include "es_posix.h"
+#endif /* SERVER_MODE */
 #include "lob_locator.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -550,6 +553,18 @@ elo_delete (DB_ELO * elo, bool force_delete)
 	  break;
 
 	case LOB_NOT_FOUND:
+#if defined (SERVER_MODE)
+	  /* the commit deletes the file and can only ignore a path it refuses, so the file would stay without a row.
+	   * Refuse it here, as the server does when a client registers the locator */
+	  if (elo->es_type == ES_POSIX)
+	    {
+	      ret = es_posix_check_client_locator_path (ES_POSIX_PATH_POS (elo->locator));
+	      if (ret != NO_ERROR)
+		{
+		  return ret;
+		}
+	    }
+#endif /* SERVER_MODE */
 	  ret = lob_locator_add (elo->locator, LOB_TRANSIENT_DELETED);
 	  break;
 

@@ -12326,7 +12326,7 @@ delete_object_tuple (DB_OBJECT * object)
 	    }
 	  if (error != NO_ERROR)
 	    {
-	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
+	      /* db_get () or db_elo_delete () has set the error with its arguments */
 	      return error;
 	    }
 	}
