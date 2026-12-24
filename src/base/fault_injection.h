@@ -96,6 +96,18 @@ typedef enum
   FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD = 300005,	/* (FI_INSERTED only) hold an online index build before it
 							 * promotes its class lock, until another transaction writes
 							 * to the class */
+  /* the next codes fail an allocation (ALLOC_FAIL), or throw std::bad_alloc (BAD_ALLOC) */
+  FI_TEST_BTREE_SORT_FTAB_SET_BAD_ALLOC = 300060,	/* where a parallel index build splits the heap among its workers */
+  FI_TEST_BTREE_SORT_RUN_TASK_ALLOC_FAIL = 300061,	/* the last task that sorts a part of the heap */
+  FI_TEST_BTREE_SORT_RUN_WORKER_BAD_ALLOC = 300062,	/* in each worker that runs such a task */
+  FI_TEST_BTREE_SORT_SHARD_TASK_ALLOC_FAIL = 300063,	/* the last task that builds a shard of the leaf level */
+  FI_TEST_BTREE_SORT_SHARD_WORKER_BAD_ALLOC = 300064,	/* in each worker that runs such a task */
+  FI_TEST_BTREE_LOAD_ONLINE_POOL_BAD_ALLOC = 300065,	/* where an online index build creates its worker pool */
+  FI_TEST_BTREE_LOAD_ONLINE_TASK_ALLOC_FAIL = 300066,	/* the task of the second batch of keys */
+  FI_TEST_BTREE_LOAD_ONLINE_KEY_BAD_ALLOC = 300067,	/* where a key is added to a batch */
+  FI_TEST_BTREE_LOAD_ONLINE_PREPARE_BAD_ALLOC = 300068,	/* where a task sorts its batch */
+  FI_TEST_BTREE_CAPACITY_TASK_ALLOC_FAIL = 300069,	/* every task of a parallel index capacity but the first */
+  FI_TEST_BTREE_CAPACITY_WORKER_BAD_ALLOC = 300070,	/* in each worker, at the first child it takes */
 
   /* QUERY MANAGER (start number is 400000) */
   FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD = 400000,	/* hold a DELETE between the read of a subclass row's LOB
@@ -151,6 +163,10 @@ typedef enum
   FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE = 900002,	/* as 900001, and the buffer replaces the pages let go
 							 * meanwhile: they come back in other frames, their LSAs
 							 * unchanged */
+  FI_TEST_HEAP_CAPACITY_SLICE_BAD_ALLOC = 900060,	/* throw std::bad_alloc where a parallel heap capacity splits the
+							 * heap among its workers */
+  FI_TEST_HEAP_CAPACITY_TASK_ALLOC_FAIL = 900061,	/* fail the allocation of its last task */
+  FI_TEST_HEAP_CAPACITY_WORKER_BAD_ALLOC = 900062,	/* throw std::bad_alloc in each worker, at its first page */
 
   /* OOS */
   FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT = 1000000,	/* the OOS reclaimer's fix of a chain head for its delete fails as
@@ -164,6 +180,15 @@ typedef enum
 								 * that finds the page treats it as if the BCB mutex
 								 * trylock of the search failed, while the code is
 								 * listed */
+
+  /* EXTERNAL SORT: fail an allocation (ALLOC_FAIL), or throw std::bad_alloc (BAD_ALLOC), in a parallel sort */
+  FI_TEST_SORT_RUN_TASK_ALLOC_FAIL = 1300060,	/* the last task that sorts a part of the input */
+  FI_TEST_SORT_RUN_WORKER_BAD_ALLOC = 1300061,	/* in each worker that runs such a task */
+  FI_TEST_SORT_MERGE_TASK_ALLOC_FAIL = 1300062,	/* a merge task the main thread creates while another merge runs */
+  FI_TEST_SORT_MERGE_TASK_ALLOC_FAIL_IN_WORKER = 1300063,	/* a merge task a worker creates when its merge ends */
+  FI_TEST_SORT_MERGE_WORKER_BAD_ALLOC = 1300064,	/* in each worker that runs a merge task */
+  FI_TEST_SORT_PUT_TASK_ALLOC_FAIL = 1300065,	/* the last task that writes a part of the result */
+  FI_TEST_SORT_PUT_WORKER_BAD_ALLOC = 1300066,	/* in each worker that runs such a task */
 
   /* etc .... */
 

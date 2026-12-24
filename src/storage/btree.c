@@ -29,6 +29,7 @@
 
 #include "btree.h"
 
+#include "alloc_error.hpp"
 #include "btree_load.h"
 #include "btree_lock.hpp"
 #include "config.h"
@@ -10401,8 +10402,14 @@ btree_capacity_parallel_worker (cubthread::entry & thread_ref, BTREE_CAPACITY_WO
       (void) pgbuf_check_page_ptype (&thread_ref, child_page, PAGE_BTREE);
 #endif /* !NDEBUG */
 
-      /* btree_get_subtree_capacity memsets child_cpc on entry */
-      scan_error = btree_get_subtree_capacity (&thread_ref, child_page, &child_cpc, &env);
+      /* btree_get_subtree_capacity memsets child_cpc on entry. An exception out of it must not end this worker: the
+       * child would stay latched, and as it is claimed, the reducer would take the partials for complete. */
+/* *INDENT-OFF* */
+      scan_error = cubmem::catch_alloc_error ([&] {
+	  parallel_query::throw_bad_alloc_fi (&thread_ref, FI_TEST_BTREE_CAPACITY_WORKER_BAD_ALLOC);
+	  return btree_get_subtree_capacity (&thread_ref, child_page, &child_cpc, &env);
+	});
+/* *INDENT-ON* */
       if (scan_error != NO_ERROR)
 	{
 	  pgbuf_unfix_and_init (&thread_ref, child_page);
@@ -10481,7 +10488,7 @@ btree_capacity_run_workers (THREAD_ENTRY * thread_p, const BTREE_CAPACITY_SCAN_C
 
   for (i = 0; i < n_workers; i++)
     {
-      parallel_query::callable_task * task;
+      parallel_query::callable_task * task = NULL;
       BTREE_CAPACITY_WORKER_ARG *worker_arg_p = &worker_args[i];
 
       worker_args[i].main_thread_p = thread_p;
@@ -10494,10 +10501,13 @@ btree_capacity_run_workers (THREAD_ENTRY * thread_p, const BTREE_CAPACITY_SCAN_C
       /* A one-pointer lambda is trivially copyable, so std::function stores it in place. std::bind is
        * not (libstdc++ gates the small-object buffer on is_trivially_copyable), and would allocate
        * through the THROWING ::operator new -- the one path this function must not have. */
+      if (i == 0 || FI_TEST (thread_p, FI_TEST_BTREE_CAPACITY_TASK_ALLOC_FAIL, 0) == NO_ERROR)
+	{
 /* *INDENT-OFF* */
-      task = new parallel_query::callable_task (wm, [worker_arg_p] (cubthread::entry &thread_ref)
-                                                    { btree_capacity_parallel_worker (thread_ref, worker_arg_p); });
+	  task = new parallel_query::callable_task (wm, [worker_arg_p] (cubthread::entry &thread_ref)
+							{ btree_capacity_parallel_worker (thread_ref, worker_arg_p); });
 /* *INDENT-ON* */
+	}
       if (task == NULL)
 	{
 	  /* OOM under the non-throwing operator new. The tasks already pushed claim every remaining
@@ -42461,11 +42471,22 @@ btree_insert_list::btree_insert_list (DB_VALUE *key, OID *oid)
   m_curr_oid = oid;
 }
 
+/*
+ * add_key () - copy a key and its OID into the list
+ *   return: the size of the entry, or 0 with the error set. The list is not usable after an error
+ */
 size_t
 btree_insert_list::add_key (const DB_VALUE *key, const OID &oid)
 {
   size_t memsize = 0;
-  m_keys_oids.emplace_back ();
+  int error = cubmem::catch_alloc_error ([&] {
+      parallel_query::throw_bad_alloc_fi (NULL, FI_TEST_BTREE_LOAD_ONLINE_KEY_BAD_ALLOC);
+      m_keys_oids.emplace_back ();
+    }, sizeof (key_oid));
+  if (error != NO_ERROR)
+    {
+      return 0;
+    }
 
   m_keys_oids.back ().m_oid = oid;
 
@@ -42477,11 +42498,19 @@ btree_insert_list::add_key (const DB_VALUE *key, const OID &oid)
   /* Switch to global heapID. */
   HL_HEAPID prev_id = db_change_private_heap (thread_p, 0);
 
-  qdata_copy_db_value (&last_key, key);
-  memsize += m_key_type->type->get_disk_size_of_value (&last_key);
+  bool is_copied = qdata_copy_db_value (&last_key, key);
+  if (is_copied)
+    {
+      memsize += m_key_type->type->get_disk_size_of_value (&last_key);
+    }
 
   /* reset back to previous heapID. */
   db_change_private_heap (thread_p, prev_id);
+
+  if (!is_copied)
+    {
+      return 0;
+    }
 
   memsize += OR_OID_SIZE;
   memsize = DB_ALIGN (memsize, BTREE_MAX_ALIGN);

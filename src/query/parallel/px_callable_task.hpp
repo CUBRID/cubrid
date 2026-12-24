@@ -26,15 +26,17 @@
 #error Wrong module
 #endif // not SERVER_MODE and not SA_MODE
 
+#include "alloc_error.hpp"
+#include "fault_injection.h"
+#include "px_worker_manager.hpp"
+#include "system_parameter.h"
 #include "thread_task.hpp"
 #include "thread_entry.hpp"
 #include <functional>
+#include <new>
 
 namespace parallel_query
 {
-  // forward declaration
-  class worker_manager;
-
   class callable_task : public cubthread::task<cubthread::entry>
   {
     public:
@@ -110,6 +112,69 @@ namespace parallel_query
     , m_retire_f (std::move (fr))
     , m_worker_manager_p (worker_manager_p)
   {
+  }
+
+  // lets a test end a worker's work with the exception of a failed allocation
+  inline void
+  throw_bad_alloc_fi (cubthread::entry *thread_p, FI_TEST_CODE fi_code)
+  {
+    (void) fi_code;	// FI_TEST does not use it in a release build
+    if (FI_TEST (thread_p, fi_code, 0) != NO_ERROR)
+      {
+	throw std::bad_alloc ();
+      }
+  }
+
+  /*
+   * push_worker_tasks () - run func (thread, &args[i]) on n of the reserved workers, one task for each i
+   *
+   *   return       : NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY when no task was pushed
+   *   fi_code (in) : fault injection code that fails the allocation of the last task
+   *
+   * Every task is created before the first one is pushed, and a push needs no memory. So when an allocation fails, no
+   * worker uses args yet and the caller has nothing to wait for. After NO_ERROR all n tasks run.
+   */
+  template <typename ARG>
+  int
+  push_worker_tasks (worker_manager *worker_manager_p, int n, void (*func) (cubthread::entry &, ARG *), ARG *args,
+		     FI_TEST_CODE fi_code)
+  {
+    callable_task *tasks[PRM_MAX_PARALLELISM];
+    int i;
+
+    assert (n <= PRM_MAX_PARALLELISM);
+    (void) fi_code;	// FI_TEST does not use it in a release build
+
+    for (i = 0; i < n; i++)
+      {
+	ARG *arg = &args[i];
+
+	tasks[i] = NULL;
+	if (i < n - 1 || FI_TEST (NULL, fi_code, 0) == NO_ERROR)
+	  {
+	    // two pointers fit in std::function, which allocates nothing for them
+	    tasks[i] = cubmem::new_nothrow<callable_task> (ARG_FILE_LINE, worker_manager_p,
+		       [func, arg] (cubthread::entry &thread_ref)
+	    {
+	      func (thread_ref, arg);
+	    });
+	  }
+	if (tasks[i] == NULL)
+	  {
+	    // not retire (): it takes a pushed task off the manager's count
+	    while (--i >= 0)
+	      {
+		delete tasks[i];
+	      }
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
+      }
+
+    for (i = 0; i < n; i++)
+      {
+	worker_manager_p->push_task (tasks[i]);
+      }
+    return NO_ERROR;
   }
 } // namespace parallel_query
 

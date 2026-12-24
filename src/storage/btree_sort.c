@@ -41,7 +41,9 @@
 #include <stdlib.h>
 #include <math.h>
 
+#include "alloc_error.hpp"
 #include "error_manager.h"
+#include "fault_injection.h"
 #include "system_parameter.h"
 #include "memory_alloc.h"
 #include "btree.h"
@@ -114,18 +116,6 @@ static_assert (BTSORT_MAX_PARALLEL <= BTSORT_PX_LEADER_FANIN, "the workers may l
  * merge passes, so a smaller buffer takes fewer workers. The default buffer has a slice for BTSORT_MAX_PARALLEL. */
 #define BTSORT_PX_MIN_WORKER_BUFFERS	128
 #define BTSORT_IS_PARALLEL(t)	((t)->px_parallel_num > 1)
-
-// *INDENT-OFF*
-#define BTSORT_EXECUTE_PARALLEL(num, px_sort_param, function)  \
-    do {                          \
-	for (int i = 0; i < num; i++) {				\
-	    parallel_query::callable_task * task =		\
-	       new parallel_query::callable_task (sort_param->px_worker_manager, std::		\
-	          bind (function, std::placeholders::_1, &px_sort_param[i]));	\
-	    sort_param->px_worker_manager->push_task(task);	\
-	  }	\
-    } while (0)
-// *INDENT-ON*
 
 #define BTSORT_WAIT_PARALLEL(parallel_num, sort_param, px_sort_param) \
     do {                          \
@@ -1210,7 +1200,14 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
 	}
 
       /* execute parallel sort */
-      BTSORT_EXECUTE_PARALLEL (sort_param->px_parallel_num, px_sort_param, btsort_listfile_execute);
+      error =
+	parallel_query::push_worker_tasks (sort_param->px_worker_manager, sort_param->px_parallel_num,
+					   btsort_listfile_execute, px_sort_param,
+					   FI_TEST_BTREE_SORT_RUN_TASK_ALLOC_FAIL);
+      if (error != NO_ERROR)
+	{
+	  goto cleanup;
+	}
 
       /* wait for threads */
       BTSORT_WAIT_PARALLEL (sort_param->px_parallel_num, sort_param, px_sort_param);
@@ -2032,7 +2029,7 @@ btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param,
   int error = NO_ERROR;
   int parallel_num = sort_param->px_parallel_num;
   SORT_ARGS *sort_args_p = (SORT_ARGS *) sort_param->get_arg, *px_sort_args_p;
-  std::vector < ftab_set > ftab_sets (parallel_num);
+  std::vector < ftab_set > ftab_sets;
   ftab_set temp;
   FILE_FTAB_COLLECTOR collector;
 
@@ -2077,9 +2074,18 @@ btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param,
 	{
 	  return error;
 	}
-      temp.convert (&collector);
+      // *INDENT-OFF*
+      error = cubmem::catch_alloc_error ([&] {
+	  parallel_query::throw_bad_alloc_fi (thread_p, FI_TEST_BTREE_SORT_FTAB_SET_BAD_ALLOC);
+	  temp.convert (&collector);
+	  ftab_sets = temp.split (parallel_num);
+	});
+      // *INDENT-ON*
       db_private_free_and_init (thread_p, collector.partsect_ftab);
-      ftab_sets = temp.split (parallel_num);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
       for (int j = 0; j < parallel_num; j++)
 	{
 	  px_sort_args_p = (SORT_ARGS *) px_sort_param[j].get_arg;
@@ -2096,7 +2102,13 @@ btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param,
 	    }
 	  /* Always push (even if empty) to keep ftab_sets index aligned with cur_class.
 	   * An empty ftab_set causes get_next_vpid() to return S_END immediately. */
-	  px_sort_args_p->ftab_sets->push_back (ftab_sets[j]);
+	  // *INDENT-OFF*
+	  error = cubmem::catch_alloc_error ([&] { px_sort_args_p->ftab_sets->push_back (ftab_sets[j]); });
+	  // *INDENT-ON*
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
 	}
     }
 
@@ -2261,6 +2273,7 @@ btsort_listfile_execute (cubthread::entry & thread_ref, BTSORT_PARAM * sort_para
   XASL_UNPACK_INFO *func_unpack_info = NULL;
   DB_TYPE single_node_type = DB_TYPE_NULL;
   SORT_ARGS *sort_args_p = (SORT_ARGS *) sort_param->get_arg;
+  int error;
 
   thread_p->push_resource_tracks ();
 
@@ -2286,9 +2299,14 @@ btsort_listfile_execute (cubthread::entry & thread_ref, BTSORT_PARAM * sort_para
   sort_args_p->filter = NULL;
   sort_args_p->func_index_info = NULL;
 
-  if (btree_load_filter_pred_function_info
-      (thread_p, sort_args_p, &filter_pred, &filter_index_info, &func_index_info, &func_unpack_info,
-       &single_node_type) != NO_ERROR)
+  /* the main thread waits for px_status: an exception must not pass its update below */
+  // *INDENT-OFF*
+  error = cubmem::catch_alloc_error ([&] {
+      return btree_load_filter_pred_function_info (thread_p, sort_args_p, &filter_pred, &filter_index_info,
+						   &func_index_info, &func_unpack_info, &single_node_type);
+    });
+  // *INDENT-ON*
+  if (error != NO_ERROR)
     {
       px_status = BTSORT_PX_ERR_FAILED;
       goto cleanup;
@@ -2298,13 +2316,24 @@ btsort_listfile_execute (cubthread::entry & thread_ref, BTSORT_PARAM * sort_para
   sort_args_p->scancache_inited = false;
   memset (&sort_args_p->hfscan_cache, 0, sizeof (HEAP_SCANCACHE));
   memset (&sort_args_p->attr_info, 0, sizeof (HEAP_CACHE_ATTRINFO));
-  if (bt_load_heap_scancache_start_for_attrinfo (thread_p, sort_args_p, NULL, NULL, true) != NO_ERROR)
+  // *INDENT-OFF*
+  error = cubmem::catch_alloc_error ([&] {
+      return bt_load_heap_scancache_start_for_attrinfo (thread_p, sort_args_p, NULL, NULL, true);
+    });
+  // *INDENT-ON*
+  if (error != NO_ERROR)
     {
       px_status = BTSORT_PX_ERR_FAILED;
       goto cleanup;
     }
 
-  if (btsort_listfile_internal (&thread_ref, sort_param) != NO_ERROR)
+  // *INDENT-OFF*
+  error = cubmem::catch_alloc_error ([&] {
+      parallel_query::throw_bad_alloc_fi (thread_p, FI_TEST_BTREE_SORT_RUN_WORKER_BAD_ALLOC);
+      return btsort_listfile_internal (thread_p, sort_param);
+    });
+  // *INDENT-ON*
+  if (error != NO_ERROR)
     {
       px_status = BTSORT_PX_ERR_FAILED;
     }
@@ -4396,49 +4425,25 @@ btsort_px_merge_heap_sift_down (int *heap, int heap_n, int pos, BTSORT_CMP_FUNC 
     }
 }
 
-static void
-btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort_param)
+/*
+ * btsort_px_merge_put_shard () - merge a shard's slices and put the records with the shard loader
+ *   return: NO_ERROR or error code
+ *   sort_param(in): the shard worker's sort parameters
+ *   buffers(in), heap(in), cur_page(in), cur_slot(in), nrecs(in), cur_rec(in), long_rec(in/out): work arrays, one
+ *     element (or page) for each input. The caller frees them, and the data of long_rec
+ */
+static int
+btsort_px_merge_put_shard (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, char *buffers, int *heap,
+			   int *cur_page, int *cur_slot, int *nrecs, RECDES * cur_rec, RECDES * long_rec)
 {
-  THREAD_ENTRY *thread_p = &thread_ref;
   LOAD_ARGS *load_args = (LOAD_ARGS *) sort_param->put_arg;
   BTSORT_PX_MERGE_INPUT *inputs = sort_param->px_merge_inputs;
   const int n_inputs = sort_param->px_merge_n_inputs;
   BTSORT_CMP_FUNC *compare = sort_param->cmp_fn;
   void *compare_arg = sort_param->cmp_arg;
-  char *buffers = NULL;
-  int *heap = NULL;
-  int *cur_page = NULL;
-  int *cur_slot = NULL;
-  int *nrecs = NULL;
-  RECDES *cur_rec = NULL;
-  RECDES *long_rec = NULL;
   int heap_n = 0;
   int c;
   int error = NO_ERROR;
-
-  thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
-  thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
-  thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;
-  thread_ref.on_trace = sort_param->px_orig_thread_p->on_trace;
-  thread_p->push_resource_tracks ();
-  btsort_px_initialize_stats (thread_p);
-
-  assert (inputs != NULL && n_inputs > 0);
-
-  buffers = (char *) malloc ((size_t) n_inputs * DB_PAGESIZE);
-  heap = (int *) malloc ((size_t) n_inputs * sizeof (int));
-  cur_page = (int *) malloc ((size_t) n_inputs * sizeof (int));
-  cur_slot = (int *) malloc ((size_t) n_inputs * sizeof (int));
-  nrecs = (int *) malloc ((size_t) n_inputs * sizeof (int));
-  cur_rec = (RECDES *) calloc ((size_t) n_inputs, sizeof (RECDES));
-  long_rec = (RECDES *) calloc ((size_t) n_inputs, sizeof (RECDES));
-  if (buffers == NULL || heap == NULL || cur_page == NULL || cur_slot == NULL || nrecs == NULL || cur_rec == NULL
-      || long_rec == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) n_inputs * (DB_PAGESIZE + 4 * sizeof (int) + 2 * sizeof (RECDES)));
-      error = ER_OUT_OF_VIRTUAL_MEMORY;
-    }
 
   /* open one cursor per non-empty slice and seed the min-heap */
   for (c = 0; c < n_inputs && error == NO_ERROR; c++)
@@ -4536,6 +4541,65 @@ btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort
 	}
     }
 
+  if (error == NO_ERROR)
+    {
+      error = bt_load_worker_close_shard (thread_p, load_args);
+    }
+  return error;
+}
+
+static void
+btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort_param)
+{
+  THREAD_ENTRY *thread_p = &thread_ref;
+  LOAD_ARGS *load_args = (LOAD_ARGS *) sort_param->put_arg;
+  const int n_inputs = sort_param->px_merge_n_inputs;
+  char *buffers = NULL;
+  int *heap = NULL;
+  int *cur_page = NULL;
+  int *cur_slot = NULL;
+  int *nrecs = NULL;
+  RECDES *cur_rec = NULL;
+  RECDES *long_rec = NULL;
+  int c;
+  int error = NO_ERROR;
+
+  thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
+  thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
+  thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;
+  thread_ref.on_trace = sort_param->px_orig_thread_p->on_trace;
+  thread_p->push_resource_tracks ();
+  btsort_px_initialize_stats (thread_p);
+
+  assert (sort_param->px_merge_inputs != NULL && n_inputs > 0);
+
+  buffers = (char *) malloc ((size_t) n_inputs * DB_PAGESIZE);
+  heap = (int *) malloc ((size_t) n_inputs * sizeof (int));
+  cur_page = (int *) malloc ((size_t) n_inputs * sizeof (int));
+  cur_slot = (int *) malloc ((size_t) n_inputs * sizeof (int));
+  nrecs = (int *) malloc ((size_t) n_inputs * sizeof (int));
+  cur_rec = (RECDES *) calloc ((size_t) n_inputs, sizeof (RECDES));
+  long_rec = (RECDES *) calloc ((size_t) n_inputs, sizeof (RECDES));
+  if (buffers == NULL || heap == NULL || cur_page == NULL || cur_slot == NULL || nrecs == NULL || cur_rec == NULL
+      || long_rec == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) n_inputs * (DB_PAGESIZE + 4 * sizeof (int) + 2 * sizeof (RECDES)));
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  if (error == NO_ERROR)
+    {
+      /* the leader waits for this shard until the epilogue below: an exception must not pass it */
+      // *INDENT-OFF*
+      error = cubmem::catch_alloc_error ([&] {
+	  parallel_query::throw_bad_alloc_fi (thread_p, FI_TEST_BTREE_SORT_SHARD_WORKER_BAD_ALLOC);
+	  return btsort_px_merge_put_shard (thread_p, sort_param, buffers, heap, cur_page, cur_slot, nrecs, cur_rec,
+					    long_rec);
+	});
+      // *INDENT-ON*
+    }
+
   if (long_rec != NULL)
     {
       for (c = 0; c < n_inputs; c++)
@@ -4572,10 +4636,6 @@ btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort
       free_and_init (buffers);
     }
 
-  if (error == NO_ERROR)
-    {
-      error = bt_load_worker_close_shard (thread_p, load_args);
-    }
   /* The build's first failure reaches the leader through the page provider: bt_load_worker_epilogue () keeps that
    * worker's error context, and the leader takes it in its own thread once every worker is done.  Writing it into the
    * leader's context from here would race with the leader, which serves page refills and may push and pop its error
@@ -4714,7 +4774,14 @@ btsort_px_construct_index_leaf (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_
 		     sort_args->btid->sys_btid->vfid.fileid, n_shards, n_runs);
     }
 
-  BTSORT_EXECUTE_PARALLEL (n_shards, px_sort_param, btsort_put_result_index_leaf);
+  error =
+    parallel_query::push_worker_tasks (sort_param->px_worker_manager, n_shards, btsort_put_result_index_leaf,
+				       px_sort_param, FI_TEST_BTREE_SORT_SHARD_TASK_ALLOC_FAIL);
+  if (error != NO_ERROR)
+    {
+      /* no worker runs: the service loop below would wait for the shards forever */
+      goto cleanup;
+    }
   error = bt_load_provider_service_loop (thread_p, provider);
   assert (log_get_system_op_level (thread_p) < 0);
   BTSORT_WAIT_PARALLEL (n_shards, sort_param, px_sort_param);
