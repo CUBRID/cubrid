@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <new>
+#include <signal.h>
 #include <string>
 #include <stdarg.h>
 #include <stdio.h>
@@ -585,7 +586,7 @@ static LDR_POST_INTERRUPT_HANDLER ldr_post_interrupt_handler = NULL;
  *               LDR_STOP_AND_COMMIT_INTERRUPT
  */
 
-static int ldr_Load_interrupted = LDR_NO_INTERRUPT;
+static volatile sig_atomic_t ldr_Load_interrupted = LDR_NO_INTERRUPT;
 static int ldr_Interrupt_type = LDR_NO_INTERRUPT;
 
 static jmp_buf *ldr_Jmp_buf_ptr = NULL;
@@ -5628,6 +5629,8 @@ check_commit (LDR_CONTEXT *context)
   /* Check interrupt flag */
   if (ldr_Load_interrupted)
     {
+      print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
+
       if (ldr_Load_interrupted == LDR_STOP_AND_ABORT_INTERRUPT)
 	{
 	  CHECK_ERR (err, db_abort_transaction ());
@@ -7985,12 +7988,13 @@ ldr_json_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 /*
  * ldr_signal_handler - signal handler registered via util_arm_signal_handlers
  *    return: void
+ *
+ * Note: The signal can come at any point, so the handler only sets a flag. check_commit () reports it.
  */
 static void
 ldr_signal_handler (void)
 {
   ldr_Load_interrupted = ldr_Interrupt_type;
-  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
 }
 
 /*

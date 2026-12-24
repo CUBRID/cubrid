@@ -38,6 +38,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <limits.h>
+#include <signal.h>
 #if defined(SOLARIS)
 /* for MAXHOSTNAMELEN */
 #include <netdb.h>
@@ -6541,24 +6542,21 @@ xlogtb_does_active_user_exist (THREAD_ENTRY * thread_p, const char *user_name)
 }
 
 #if !defined (NDEBUG) && !defined (WINDOWS)
-int
-logtb_collect_local_clients (int **local_clients_pids)
+/*
+ * logtb_kill_local_clients () - send a signal to the clients of the server which run on this host
+ *   return: none
+ *
+ *   signo(in): signal to send
+ *
+ * Note: The signal handler for an abort calls this, so it takes no lock and allocates no memory.
+ */
+void
+logtb_kill_local_clients (int signo)
 {
   LOG_TDES *tdes;		/* Transaction descriptor */
-  int i, num_client;
-  int *table;
+  int i;
 
-  *local_clients_pids = NULL;
-
-  table = (int *) malloc (NUM_TOTAL_TRAN_INDICES * sizeof (int));
-  if (table == NULL)
-    {
-      return ER_FAILED;
-    }
-
-  memset (table, 0, NUM_TOTAL_TRAN_INDICES * sizeof (int));
-
-  for (i = 0, num_client = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
+  for (i = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
       /* a freed index keeps the client of its last transaction until it is assigned again */
@@ -6566,12 +6564,9 @@ logtb_collect_local_clients (int **local_clients_pids)
 	  && (strcmp (tdes->client.get_host_name (), boot_Host_name) == 0
 	      || strcmp (tdes->client.get_host_name (), "localhost") == 0))
 	{
-	  table[num_client++] = tdes->client.process_id;
+	  (void) kill (tdes->client.process_id, signo);
 	}
     }
-
-  *local_clients_pids = table;
-  return num_client;
 }
 #endif /* !defined (NDEBUG) && !defined (WINDOWS) */
 
