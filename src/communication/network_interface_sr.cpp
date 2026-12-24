@@ -637,7 +637,7 @@ server_ping_with_handshake (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   server_release = rel_release_string ();
 
   /* net_server_request () calls this before it checks min_request_size, so a request too short for the
-   * length word of the release string is taken as one without a release, and the client is disconnected */
+   * length word of the release string is taken as one without a release, and is answered with an error */
   if (reqlen >= OR_INT_SIZE)
     {
       ptr = or_unpack_string_nocopy (request, &client_release);
