@@ -229,6 +229,12 @@ struct eb_repr
   int fixed_length;
   EB_LOC *cols;			/* the plan's columns, in their order */
   EB_LOC *keys;			/* the plan's keys, in their order */
+  /* a learned representation, held in the representation cache until the plan is freed (NULL for entry 0, the
+   * attribute caches' last).  The class's cache entry keeps every representation it read while the attribute caches'
+   * last_classrepr fixes it; the hold matters when that one got no entry (the cache was full as the scan started), so
+   * that the entry is not given to another class between reads and reading a collected row never fetches */
+  OR_CLASSREP *rep;
+  int idx_incache;
 };
 
 #define EB_MAX_REPRS (8)
@@ -1027,7 +1033,7 @@ eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid)
 	{
 	  if (plan->vecs[plan->cols[i].vec].etype == EB_STR && !b->allow_str)
 	    {
-	      eb_decline (b, "a column type the batch does not decode");
+	      eb_decline (b, "unsupported column type");
 	      return -1;
 	    }
 	  return plan->cols[i].vec;
@@ -1035,13 +1041,13 @@ eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid)
     }
   if (attr_cache == NULL || heap_attrinfo_raw_locator (attr_cache, attrid, &loc) != NO_ERROR)
     {
-      eb_decline (b, "a column the batch cannot decode from the record");
+      eb_decline (b, "column not decodable from record");
       return -1;
     }
   if (loc.type == DB_TYPE_NUMERIC && loc.precision == DB_DEFAULT_NUMERIC_PRECISION)
     {
       /* a floating NUMERIC column's DB_VALUE carries the value's own digits as precision */
-      eb_decline (b, "a floating NUMERIC column");
+      eb_decline (b, "floating NUMERIC column");
       return -1;
     }
   if ((loc.type == DB_TYPE_VARCHAR || loc.type == DB_TYPE_CHAR) && b->allow_str)
@@ -1062,7 +1068,7 @@ eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid)
 	    }
 	  else if (loc.type == DB_TYPE_CHAR)
 	    {
-	      eb_decline (b, "a CHAR column the batch does not read (scratch too large)");
+	      eb_decline (b, "CHAR column too wide");
 	      return -1;
 	    }
 	}
@@ -1070,12 +1076,12 @@ eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid)
     }
   else if (!eb_etype_of (loc.type, &etype))
     {
-      eb_decline (b, "a column type the batch does not decode");
+      eb_decline (b, "unsupported column type");
       return -1;
     }
   if (plan->repid_set && (plan->repid != loc.repid || !OID_EQ (&plan->class_oid, &attr_cache->class_oid)))
     {
-      eb_decline (b, "attribute caches disagree on the representation");
+      eb_decline (b, "attribute caches disagree");
       return -1;
     }
   plan->repid = loc.repid;
@@ -1944,13 +1950,13 @@ eb_load_in_list (EXPR_BATCH_PLAN * plan, EB_LEAF * leaf)
       if (DB_IS_NULL (leaf->sub_start_v) || DB_IS_NULL (leaf->sub_len_v) || db_get_int (leaf->sub_start_v) < 1
 	  || db_get_int (leaf->sub_len_v) < 1)
 	{
-	  return eb_fallback (plan, "a SUBSTRING position the batch does not take");
+	  return eb_fallback (plan, "unsupported SUBSTRING position");
 	}
       if (col->codeset != INTL_CODESET_UTF8 && col->codeset != INTL_CODESET_KSC5601_EUC
 	  && col->codeset != INTL_CODESET_ISO88591 && col->codeset != INTL_CODESET_RAW_BYTES)
 	{
 	  /* the codesets eb_char_end () walks as the row path's character counting does */
-	  return eb_fallback (plan, "a SUBSTRING codeset the batch does not walk");
+	  return eb_fallback (plan, "unsupported SUBSTRING codeset");
 	}
       leaf->sub_start = db_get_int (leaf->sub_start_v);
       leaf->sub_len = db_get_int (leaf->sub_len_v);
@@ -1966,7 +1972,7 @@ eb_load_in_list (EXPR_BATCH_PLAN * plan, EB_LEAF * leaf)
 
       if (k == NULL)
 	{
-	  return eb_fallback (plan, "an IN list value not set");
+	  return eb_fallback (plan, "IN list value not set");
 	}
       if (DB_IS_NULL (k))
 	{
@@ -1981,11 +1987,11 @@ eb_load_in_list (EXPR_BATCH_PLAN * plan, EB_LEAF * leaf)
 	  if ((t != DB_TYPE_VARCHAR && t != DB_TYPE_CHAR) || db_get_string_codeset (k) != col->codeset
 	      || db_get_string_collation (k) != col->collation)
 	    {
-	      return eb_fallback (plan, "an IN list value the batch does not compare");
+	      return eb_fallback (plan, "incomparable IN list value");
 	    }
 	  if (n_str++ > 0 && eb_str_ti (leaf, k) != leaf->ti)
 	    {
-	      return eb_fallback (plan, "an IN list of fixed and varying strings");
+	      return eb_fallback (plan, "IN list mixes fixed and varying strings");
 	    }
 	  leaf->ti = eb_str_ti (leaf, k);
 	  leaf->k_strs[i] = db_get_string (k);
@@ -1995,7 +2001,7 @@ eb_load_in_list (EXPR_BATCH_PLAN * plan, EB_LEAF * leaf)
 	{
 	  if (t != DB_TYPE_DATE)
 	    {
-	      return eb_fallback (plan, "an IN list value the batch does not compare");
+	      return eb_fallback (plan, "incomparable IN list value");
 	    }
 	  leaf->k_i64[i] = (int64_t) * db_get_date (k);
 	}
@@ -2013,7 +2019,7 @@ eb_load_in_list (EXPR_BATCH_PLAN * plan, EB_LEAF * leaf)
 	}
       else
 	{
-	  return eb_fallback (plan, "an IN list value the batch does not compare");
+	  return eb_fallback (plan, "incomparable IN list value");
 	}
     }
   leaf->k_sorted_n = 0;
@@ -2079,8 +2085,7 @@ eb_raw_kid_in (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
 	  got = eb_cell_str (col, r, eb_col_loc (plan, batch, leaf->col, r), &batch->layout[r], &str, &len);
 	  if (got < 0)
 	    {
-	      return eb_fallback (plan, (got == -2) ? "a string the batch does not decompress"
-				  : "a string the batch does not read from the record");
+	      return eb_fallback (plan, (got == -2) ? "undecompressable string" : "unreadable string");
 	    }
 	  if (got > 0 && leaf->sub_len > 0)
 	    {
@@ -2140,7 +2145,7 @@ eb_raw_kid_in (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
 	  got = eb_leaf_side (plan, batch, leaf->vec, leaf->col, r, &v, &d);
 	  if (got < 0)
 	    {
-	      return eb_fallback (plan, "a pointed cell the batch does not decode");
+	      return eb_fallback (plan, "undecodable pointed cell");
 	    }
 	  if (got > 0 && leaf->k_sorted_n > 0)
 	    {
@@ -2189,8 +2194,7 @@ eb_raw_kid_str (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf
       got = eb_cell_str (col, r, eb_col_loc (plan, batch, leaf->col, r), &batch->layout[r], &str, &len);
       if (got < 0)
 	{
-	  return eb_fallback (plan, (got == -2) ? "a string the batch does not decompress"
-			      : "a string the batch does not read from the record");
+	  return eb_fallback (plan, (got == -2) ? "undecompressable string" : "unreadable string");
 	}
       if (got == 0)
 	{
@@ -2207,7 +2211,7 @@ eb_raw_kid_str (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf
 
 	  if (m == V_ERROR)
 	    {
-	      return eb_fallback (plan, "a LIKE the batch does not decide");
+	      return eb_fallback (plan, "undecidable LIKE");
 	    }
 	  keep = leaf->negate ? (m != V_TRUE) : (m == V_TRUE);
 	}
@@ -2328,7 +2332,7 @@ eb_build_filter_interpreted (EB_BUILD * b)
   n = expr_pred_raw_leaves (b->in->pred_expr, b->in->vd, info, (int) DIM (info));
   if (n <= 0)
     {
-      return eb_decline (b, "the data filter is interpreted");
+      return eb_decline (b, "interpreted data filter");
     }
   plan->kid_leaf = (int *) db_private_alloc (b->thread_p, sizeof (int) * n);
   if (plan->kid_leaf == NULL)
@@ -2357,7 +2361,7 @@ eb_build_filter_interpreted (EB_BUILD * b)
 	      nd = expr_pred_or_raw_leaves (info[i].or_src, b->in->vd, sub, (int) DIM (sub), len, (int) DIM (len));
 	      if (nd < 0)
 		{
-		  return eb_decline (b, "the data filter is interpreted");
+		  return eb_decline (b, "interpreted data filter");
 		}
 	      if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
 		{
@@ -2371,7 +2375,7 @@ eb_build_filter_interpreted (EB_BUILD * b)
 	}
       if (leaf < 0)
 	{
-	  return eb_decline (b, "the data filter is interpreted");
+	  return eb_decline (b, "interpreted data filter");
 	}
       plan->kid_leaf[i] = leaf;
     }
@@ -2396,7 +2400,7 @@ eb_build_filter (EB_BUILD * b)
   shape = expr_scan_pred_root_shape (b->in->scan_pred_compiled, &n_kids);
   if (shape < 0)
     {
-      return eb_decline (b, "the data filter is not an AND chain of comparisons");
+      return eb_decline (b, "filter not an AND of comparisons");
     }
   plan->filter = b->in->scan_pred_compiled;
   plan->kid_leaf = (int *) db_private_alloc (b->thread_p, sizeof (int) * MAX (1, n_kids));
@@ -2449,7 +2453,7 @@ eb_build_filter (EB_BUILD * b)
 	      /* a chunk the batch hands back to the row path (eb_fallback ()) is evaluated there again from its
 	       * first row, so a term that calls a procedure, draws a serial, assigns a session variable or draws
 	       * a random number would run twice on the rows the batch had already evaluated it on */
-	      return eb_decline (b, "a filter term with a side effect runs per row only");
+	      return eb_decline (b, "filter term with side effect");
 	    }
 	  if (!b->in->page_is_copy && expr_scan_pred_kid_runs_query (b->in->scan_pred_compiled, i))
 	    {
@@ -2458,7 +2462,7 @@ eb_build_filter (EB_BUILD * b)
 	       * this thread whose ordered fix lets the page go and fixes it again (page_was_unfixed), and an update
 	       * in between changes the bytes the rows point at.  A cached scan's rows point into its copy of the page,
 	       * which no fix changes, and no latch is held while the term runs (heap_page_collect_visible ()) */
-	      return eb_decline (b, "a filter term runs another query while the page is held");
+	      return eb_decline (b, "filter term runs a subquery");
 	    }
 	  if (b->in->page_is_copy && expr_scan_pred_kid_runs_linked_query (b->in->scan_pred_compiled, i))
 	    {
@@ -2468,7 +2472,7 @@ eb_build_filter (EB_BUILD * b)
 	       * the row path never reaches that row; INDEX_CARDINALITY locks the class it reads to the end of the
 	       * transaction and waits behind a schema change, for such a row too.  An operator that reads storage
 	       * without a lock (the estimates) is evaluated again by the row path, so a copy takes it */
-	      return eb_decline (b, "a filter term runs a subquery or takes a lock on rows the row path may not reach");
+	      return eb_decline (b, "filter term runs a subquery or takes a lock");
 	    }
 	  /* evaluated per surviving row by the compiled filter itself */
 	  plan->n_row_kids++;
@@ -2476,7 +2480,7 @@ eb_build_filter (EB_BUILD * b)
     }
   if (plan->n_row_kids > 0 && b->in->pred_attr_cache == NULL)
     {
-      return eb_decline (b, "a filter term needs the attribute cache the scan does not have");
+      return eb_decline (b, "filter term needs attribute cache");
     }
   /* kept without such a term too: a leaf may run per row for a scan (eb_leaf_runs_per_row ()) */
   plan->pred_attr_cache = b->in->pred_attr_cache;
@@ -2706,7 +2710,7 @@ eb_build_shared (EB_BUILD * b)
 
       if (!expr_scan_pred_share_info (b->in->scan_pred_compiled, i, &info))
 	{
-	  return eb_decline (b, "a shared value the batch cannot place");
+	  return eb_decline (b, "shared value not placeable");
 	}
       sh->slot = info.slot;
       sh->vec = -1;
@@ -2727,12 +2731,12 @@ eb_build_shared (EB_BUILD * b)
 	}
       if (info.kid < 0 || info.kid >= plan->n_kids || plan->kid_leaf[info.kid] != -1)
 	{
-	  return eb_decline (b, "a shared value no per-row filter term computes");
+	  return eb_decline (b, "shared value without per-row term");
 	}
       type = (info.regu != NULL && info.regu->domain != NULL) ? TP_DOMAIN_TYPE (info.regu->domain) : DB_TYPE_UNKNOWN;
       if (!eb_etype_of (type, &etype))
 	{
-	  return eb_decline (b, "a shared value of a type the batch does not carry");
+	  return eb_decline (b, "unsupported shared value type");
 	}
       vec = eb_new_vec (b, EB_VK_SHARED, etype, type);
       if (vec < 0)
@@ -2804,7 +2808,7 @@ eb_build_proj (EB_BUILD * b)
 	  vec = eb_program_cell_vec (b, prog->root_cells[list->eval_prog_idx[k]]);
 	  if (vec < 0 || plan->vecs[vec].dbtype == DB_TYPE_UNKNOWN)
 	    {
-	      rc = eb_decline (b, "an output column the batch does not compute");
+	      rc = eb_decline (b, "unsupported output column");
 	    }
 	}
       if (rc == EXPR_BATCH_FALLBACK)
@@ -3355,7 +3359,7 @@ eb_build_program (EB_BUILD * b)
 
 	    if (regu == NULL || info.out_cell < 0)
 	      {
-		return eb_decline (b, "a leaf the batch cannot place");
+		return eb_decline (b, "leaf not placeable");
 	      }
 	    if (regu->type == TYPE_ATTR_ID)
 	      {
@@ -3369,7 +3373,7 @@ eb_build_program (EB_BUILD * b)
 	      }
 	    else
 	      {
-		return eb_decline (b, "a leaf that is not a column of this scan");
+		return eb_decline (b, "leaf not a scan column");
 	      }
 	    vec = eb_new_col_vec (b, attr_cache, attrid);
 	    if (vec < 0)
@@ -3386,26 +3390,26 @@ eb_build_program (EB_BUILD * b)
 	    {
 	      if (info.type != DB_TYPE_NUMERIC || info.domain == NULL)
 		{
-		  return eb_decline (b, "an arithmetic step coerces a non-NUMERIC result");
+		  return eb_decline (b, "arithmetic coerces non-NUMERIC result");
 		}
 	      if (TP_DOMAIN_TYPE (info.domain) != DB_TYPE_NUMERIC)
 		{
-		  return eb_decline (b, "an arithmetic step coerces its NUMERIC into another type");
+		  return eb_decline (b, "arithmetic coerces NUMERIC to other type");
 		}
 	      if (info.domain->precision <= 0 || info.domain->precision > DB_MAX_NUMERIC_PRECISION)
 		{
-		  return eb_decline (b, "an arithmetic step coerces its NUMERIC into an unbounded domain");
+		  return eb_decline (b, "arithmetic coerces NUMERIC to unbounded domain");
 		}
 	    }
 	  if (!eb_etype_of (info.type, &etype) || (etype == EB_NUM && !info.numeric_pure))
 	    {
-	      return eb_decline (b, "an arithmetic kernel the batch does not reproduce");
+	      return eb_decline (b, "unsupported arithmetic kernel");
 	    }
 	  in1 = eb_program_cell_vec (b, info.arg1_cell);
 	  in2 = eb_program_cell_vec (b, info.arg2_cell);
 	  if (!eb_bind_operand (b, in1, info.type, etype) || !eb_bind_operand (b, in2, info.type, etype))
 	    {
-	      return eb_decline (b, "an operand the batch cannot type");
+	      return eb_decline (b, "untyped operand");
 	    }
 	  rc =
 	    eb_emit (b, (info.cls == EXPR_STEP_ADD) ? EB_OP_ADD : (info.cls == EXPR_STEP_SUB) ? EB_OP_SUB : EB_OP_MUL,
@@ -3439,7 +3443,7 @@ eb_build_program (EB_BUILD * b)
 	  in1 = eb_program_cell_vec (b, info.arg1_cell);
 	  if (in1 < 0 || info.jump_to <= i || b->n_pending >= EB_MASK_DEPTH)
 	    {
-	      return eb_decline (b, "a lazy right side the batch cannot mask");
+	      return eb_decline (b, "unmaskable lazy right side");
 	    }
 	  rc = eb_emit (b, EB_OP_MASK_PUSH, in1, -1, 0, DB_TYPE_NULL, NULL);
 	  if (rc != NO_ERROR)
@@ -3460,7 +3464,7 @@ eb_build_program (EB_BUILD * b)
 	    if (in1 < 0 || to == NULL || TP_DOMAIN_TYPE (to) != DB_TYPE_NUMERIC || to->scale != 0
 		|| plan->vecs[in1].etype != EB_I64)
 	      {
-		return eb_decline (b, "a program step the batch does not reproduce");
+		return eb_decline (b, "unsupported program step");
 	      }
 	    switch (plan->vecs[in1].dbtype)
 	      {
@@ -3474,11 +3478,11 @@ eb_build_program (EB_BUILD * b)
 		digits = 19;
 		break;
 	      default:
-		return eb_decline (b, "a program step the batch does not reproduce");
+		return eb_decline (b, "unsupported program step");
 	      }
 	    if (to->precision < digits || to->precision > DB_MAX_NUMERIC_PRECISION || info.out_cell < 0)
 	      {
-		return eb_decline (b, "an integer cast into a NUMERIC that may not hold it");
+		return eb_decline (b, "integer cast may overflow NUMERIC");
 	      }
 	    rc = eb_emit (b, EB_OP_INT2NUM, in1, -1, EB_NUM, DB_TYPE_NUMERIC, &out);
 	    if (rc != NO_ERROR)
@@ -3497,7 +3501,7 @@ eb_build_program (EB_BUILD * b)
 	    break;
 	  }
 	default:
-	  return eb_decline (b, "a program step the batch does not reproduce");
+	  return eb_decline (b, "unsupported program step");
 	}
     }
   while (b->n_pending > 0)
@@ -3558,7 +3562,7 @@ eb_fused_leaf (EB_BUILD * b, const REGU_VARIABLE * regu, int group, bool wrapped
 
       if (!eb_slot_lookup (b, regu->value.dbvalptr, &attrid, &attr_cache))
 	{
-	  return eb_decline (b, "an operand leaf that is not a column of this scan");
+	  return eb_decline (b, "operand leaf not a scan column");
 	}
       vec = eb_new_col_vec (b, attr_cache, attrid);
       if (vec < 0)
@@ -3573,7 +3577,7 @@ eb_fused_leaf (EB_BUILD * b, const REGU_VARIABLE * regu, int group, bool wrapped
 
       if (DB_IS_NULL (v) || !eb_etype_of (DB_VALUE_DOMAIN_TYPE (v), &etype))
 	{
-	  return eb_decline (b, "an operand literal the batch does not carry");
+	  return eb_decline (b, "unsupported operand literal");
 	}
       vec = eb_new_scalar_vec (b, etype, DB_VALUE_DOMAIN_TYPE (v), v, NULL,
 			       (etype == EB_NUM) ? EB_SC_NUMERIC_FROM_DBV : EB_SC_EXACT);
@@ -3584,7 +3588,7 @@ eb_fused_leaf (EB_BUILD * b, const REGU_VARIABLE * regu, int group, bool wrapped
     }
   else
     {
-      return eb_decline (b, "an operand leaf the batch does not read");
+      return eb_decline (b, "unreadable operand leaf");
     }
 
   /* the leaf's own type must be what the group's loader accepts */
@@ -3596,20 +3600,20 @@ eb_fused_leaf (EB_BUILD * b, const REGU_VARIABLE * regu, int group, bool wrapped
 	  /* an integer wrapped for a NUMERIC operator: numeric_agg_expr_from_int_dbv () */
 	  if (plan->vecs[vec].etype != EB_I64 || plan->vecs[vec].dbtype == DB_TYPE_DATE)
 	    {
-	      return eb_decline (b, "a NUMERIC wrap over a non-integer");
+	      return eb_decline (b, "NUMERIC wrap over non-integer");
 	    }
 	  return eb_emit (b, EB_OP_INT2NUM, vec, -1, EB_NUM, DB_TYPE_NUMERIC, out_vec);
 	}
       if (!EB_IS_NUM (plan->vecs[vec].etype))
 	{
-	  return eb_decline (b, "a bare non-NUMERIC leaf under a NUMERIC tree");
+	  return eb_decline (b, "non-NUMERIC leaf in NUMERIC tree");
 	}
       *out_vec = vec;
       return NO_ERROR;
     case EB_GROUP_INT:
       if (plan->vecs[vec].etype != EB_I64 || plan->vecs[vec].dbtype == DB_TYPE_DATE)
 	{
-	  return eb_decline (b, "a non-integer leaf under an integer tree");
+	  return eb_decline (b, "non-integer leaf in integer tree");
 	}
       *out_vec = vec;
       return NO_ERROR;
@@ -3623,7 +3627,7 @@ eb_fused_leaf (EB_BUILD * b, const REGU_VARIABLE * regu, int group, bool wrapped
 	{
 	  return eb_emit (b, EB_OP_I2F, vec, -1, EB_F64, DB_TYPE_DOUBLE, out_vec);
 	}
-      return eb_decline (b, "a leaf a DOUBLE tree does not widen");
+      return eb_decline (b, "leaf not widenable to DOUBLE");
     }
 }
 
@@ -3641,13 +3645,13 @@ eb_fused_tree (EB_BUILD * b, const REGU_VARIABLE * regu, int group, int *out_vec
   arith = regu->value.arithptr;
   if (arith == NULL)
     {
-      return eb_decline (b, "an operand node without an operator");
+      return eb_decline (b, "operand node without operator");
     }
   if (arith->opcode == T_CAST_WRAP)
     {
       if (arith->rightptr == NULL)
 	{
-	  return eb_decline (b, "a wrap without a source");
+	  return eb_decline (b, "wrap without source");
 	}
       return eb_fused_leaf (b, arith->rightptr, group, true, out_vec);
     }
@@ -3664,7 +3668,7 @@ eb_fused_tree (EB_BUILD * b, const REGU_VARIABLE * regu, int group, int *out_vec
       break;
     default:
       /* division: the zero test and the rounding are the row path's */
-      return eb_decline (b, "an operator the batch does not reproduce");
+      return eb_decline (b, "unsupported operator");
     }
   rc = eb_fused_tree (b, arith->leftptr, group, &left);
   if (rc != NO_ERROR)
@@ -3748,7 +3752,7 @@ eb_minmax_operand_ok (EB_BUILD * b, const AGGREGATE_TYPE * agg, int vec, const T
     default:
       break;
     }
-  return eb_decline (b, "a MIN/MAX operand type the batch does not order");
+  return eb_decline (b, "unsupported MIN/MAX operand type");
 }
 
 static int
@@ -3806,7 +3810,7 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
        * row path does (the coordinator takes the workers' sums), so the consumer decides */
       if (agg->flag.min_max_optimized || agg->option == Q_DISTINCT || agg->sort_list != NULL)
 	{
-	  return eb_decline (b, "an aggregate the batch does not take (DISTINCT, ordered, or index min/max)");
+	  return eb_decline (b, "DISTINCT, ordered or index MIN/MAX aggregate");
 	}
       switch (agg->function)
 	{
@@ -3820,11 +3824,11 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 	case PT_MAX:
 	  break;
 	default:
-	  return eb_decline (b, "an aggregate function the batch does not take");
+	  return eb_decline (b, "unsupported aggregate function");
 	}
       if (agg->operands == NULL || agg->operands->next != NULL)
 	{
-	  return eb_decline (b, "an aggregate with an operand list the batch does not take");
+	  return eb_decline (b, "aggregate with operand list");
 	}
       operand = &agg->operands->value;
       root = (plan->prog != NULL
@@ -3834,11 +3838,11 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 	  vec = eb_program_cell_vec (b, plan->prog->root_cells[root]);
 	  if (vec < 0)
 	    {
-	      return eb_decline (b, "a program root the batch did not translate");
+	      return eb_decline (b, "untranslated program root");
 	    }
 	  if (plan->vecs[vec].dbtype == DB_TYPE_UNKNOWN)
 	    {
-	      return eb_decline (b, "a program root without a type");
+	      return eb_decline (b, "untyped program root");
 	    }
 	}
       else if (operand->type == TYPE_CONSTANT && operand->xasl == NULL)
@@ -3848,7 +3852,7 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 
 	  if (!eb_slot_lookup (b, operand->value.dbvalptr, &attrid, &attr_cache))
 	    {
-	      return eb_decline (b, "an operand that is not a column of this scan");
+	      return eb_decline (b, "operand not a scan column");
 	    }
 	  b->allow_str = (agg->function == PT_MIN || agg->function == PT_MAX);
 	  vec = eb_new_col_vec (b, attr_cache, attrid);
@@ -3864,7 +3868,7 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 
 	  if (DB_IS_NULL (&operand->value.dbval) || !eb_etype_of (DB_VALUE_DOMAIN_TYPE (&operand->value.dbval), &etype))
 	    {
-	      return eb_decline (b, "an operand literal the batch does not carry");
+	      return eb_decline (b, "unsupported operand literal");
 	    }
 	  vec = eb_new_scalar_vec (b, etype, DB_VALUE_DOMAIN_TYPE (&operand->value.dbval), &operand->value.dbval, NULL,
 				   (etype == EB_NUM) ? EB_SC_NUMERIC_FROM_DBV : EB_SC_EXACT);
@@ -3883,7 +3887,7 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 
 	  if (hv == NULL || !eb_etype_of (type, &etype))
 	    {
-	      return eb_decline (b, "a host variable operand the batch does not carry");
+	      return eb_decline (b, "unsupported host variable operand");
 	    }
 	  vec = eb_new_scalar_vec (b, etype, type, hv, NULL, (etype == EB_NUM) ? EB_SC_NUMERIC_FROM_DBV : EB_SC_EXACT);
 	  if (vec < 0)
@@ -3902,7 +3906,7 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 	}
       else
 	{
-	  return eb_decline (b, "an operand the batch does not evaluate");
+	  return eb_decline (b, "unsupported operand");
 	}
 
       /* what the accumulator takes from this vector */
@@ -3916,7 +3920,7 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 	      || sum_acc_agg_sum_type_for ((DB_TYPE) plan->vecs[vec].dbtype) !=
 	      sum_acc_agg_sum_type_for (agg->opr_dbtype))
 	    {
-	      return eb_decline (b, "a SUM/AVG operand type the word accumulator does not take");
+	      return eb_decline (b, "unsupported SUM/AVG operand type");
 	    }
 	  break;
 	case PT_MIN:
@@ -4009,7 +4013,7 @@ eb_build_gby (EB_BUILD * b)
 
   if (g->n_aggs != plan->n_aggs || g->n_keys <= 0)
     {
-      return eb_decline (b, "a GROUP BY the batch cannot map");
+      return eb_decline (b, "unmappable GROUP BY");
     }
 
   /* the key columns: their bytes only */
@@ -4036,11 +4040,11 @@ eb_build_gby (EB_BUILD * b)
       if (g->key_slot[k] == NULL || !eb_slot_lookup (b, g->key_slot[k], &attrid, &attr_cache)
 	  || heap_attrinfo_raw_key_locator (attr_cache, attrid, &loc, &size) != NO_ERROR)
 	{
-	  return eb_decline (b, "a GROUP BY key that is not a column of this scan");
+	  return eb_decline (b, "GROUP BY key not a scan column");
 	}
       if (plan->repid_set && (plan->repid != loc.repid || !OID_EQ (&plan->class_oid, &attr_cache->class_oid)))
 	{
-	  return eb_decline (b, "attribute caches disagree on the representation");
+	  return eb_decline (b, "attribute caches disagree");
 	}
       plan->repid = loc.repid;
       plan->n_variable = loc.n_variable;
@@ -4104,7 +4108,7 @@ eb_build_gby (EB_BUILD * b)
 	}
       if (agg->option == Q_DISTINCT || agg->sort_list != NULL)
 	{
-	  return eb_decline (b, "an aggregate the batch does not take (DISTINCT or ordered)");
+	  return eb_decline (b, "DISTINCT or ordered aggregate");
 	}
       switch (agg->function)
 	{
@@ -4118,7 +4122,7 @@ eb_build_gby (EB_BUILD * b)
 	case PT_MAX:
 	  break;
 	default:
-	  return eb_decline (b, "an aggregate function the batch does not take");
+	  return eb_decline (b, "unsupported aggregate function");
 	}
       if (g->agg_root[ord] >= 0 && plan->prog != NULL)
 	{
@@ -4131,7 +4135,7 @@ eb_build_gby (EB_BUILD * b)
 
 	  if (!eb_slot_lookup (b, g->agg_slot[ord], &attrid, &attr_cache))
 	    {
-	      return eb_decline (b, "an aggregate column that is not a column of this scan");
+	      return eb_decline (b, "aggregate column not a scan column");
 	    }
 	  b->allow_str = (agg->function == PT_MIN || agg->function == PT_MAX);
 	  vec = eb_new_col_vec (b, attr_cache, attrid);
@@ -4139,11 +4143,11 @@ eb_build_gby (EB_BUILD * b)
 	}
       if (vec < 0 || plan->vecs[vec].dbtype == DB_TYPE_UNKNOWN || dom == NULL)
 	{
-	  return eb_decline (b, "an aggregate column the batch does not compute");
+	  return eb_decline (b, "unsupported aggregate column");
 	}
       if (TP_DOMAIN_TYPE (dom) != (DB_TYPE) plan->vecs[vec].dbtype)
 	{
-	  return eb_decline (b, "an aggregate column the tuple casts to another type");
+	  return eb_decline (b, "aggregate column cast by tuple");
 	}
       if (EB_IS_NUM (plan->vecs[vec].etype))
 	{
@@ -4151,7 +4155,7 @@ eb_build_gby (EB_BUILD * b)
 
 	  if (dom->precision <= 0 || dom->precision > DB_MAX_NUMERIC_PRECISION)
 	    {
-	      return eb_decline (b, "an aggregate column of an unbounded NUMERIC domain");
+	      return eb_decline (b, "unbounded NUMERIC aggregate column");
 	    }
 	  if (dom->precision < DB_DEFAULT_NUMERIC_PRECISION
 	      && !(plan->vecs[vec].kind == EB_VK_COL && plan->vsrc[vec].precision == dom->precision
@@ -4179,7 +4183,7 @@ eb_build_gby (EB_BUILD * b)
 	      || sum_acc_agg_sum_type_for ((DB_TYPE) plan->vecs[vec].dbtype) !=
 	      sum_acc_agg_sum_type_for (agg->opr_dbtype))
 	    {
-	      return eb_decline (b, "a SUM/AVG operand type the word accumulator does not take");
+	      return eb_decline (b, "unsupported SUM/AVG operand type");
 	    }
 	  break;
 	case PT_MIN:
@@ -4264,12 +4268,12 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
   b.in = in;
   if (!in->is_peeking)
     {
-      *why_not = "records are copied, not peeked";
+      *why_not = "records copied, not peeked";
       return NULL;
     }
   if (in->agg_list == NULL && !in->has_filter && (in->rtf_list == NULL || in->rtf_list->count <= 0) && in->proj == NULL)
     {
-      *why_not = "neither a filter nor an aggregate for the batch to run";
+      *why_not = "no filter or aggregate";
       return NULL;
     }
   plan = (EXPR_BATCH_PLAN *) db_private_alloc (thread_p, sizeof (EXPR_BATCH_PLAN));
@@ -4316,7 +4320,7 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
       if (depth > 0
 	  && thread_get_recursion_depth (thread_p) + depth - 1 > prm_get_integer_value (PRM_ID_MAX_RECURSION_SQL_DEPTH))
 	{
-	  rc = eb_decline (&b, "the recursion limit reaches the expressions");
+	  rc = eb_decline (&b, "recursion depth limit");
 	}
     }
   if (rc == NO_ERROR && in->agg_list == NULL && !plan->hbuild_direct && plan->n_raw_kids == 0 && plan->n_rtfs == 0
@@ -4326,13 +4330,13 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
        * lookup (eb_build_rtf_leaf ()), whose dropped rows leave before any column but the key is read -- or from
        * its program run as vectors; a direct HASHBUILD_PROC also gains without a filter by hashing and packing
        * build tuples straight from vectors */
-      rc = eb_decline (&b, "no filter term the batch runs as arrays");
+      rc = eb_decline (&b, "no vectorizable filter term");
     }
   if (rc == NO_ERROR && !plan->hbuild_direct && plan->n_cols == 0 && plan->n_kids > 0 && plan->n_shared_used == 0
       && plan->n_proj_vec == 0)
     {
       /* a filter of ROW terms only, no value of it read as a vector: nothing for the batch to do per page */
-      rc = eb_decline (&b, "no column the batch decodes");
+      rc = eb_decline (&b, "no column to decode");
     }
   if (rc == NO_ERROR)
     {
@@ -4381,6 +4385,24 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
       plan->repids[0] = plan->repid;
       plan->n_reprs = 1;
     }
+  else if (rc == NO_ERROR)
+    {
+      /* no column or key to decode, yet the scan's attribute caches may read the rows (a projection): collected only
+       * from the representation they hold and those learned, so that reading a row fetches none (the fetch may let
+       * the page the rows point into go, CBRD-29127) */
+      const HEAP_CACHE_ATTRINFO *ac = (in->pred_attr_cache != NULL && in->pred_attr_cache->num_values != -1)
+	? in->pred_attr_cache : in->rest_attr_cache;
+
+      if (ac != NULL && ac->num_values != -1 && ac->last_classrepr != NULL)
+	{
+	  plan->reprs[0].repid = ac->last_classrepr->id;
+	  plan->reprs[0].n_variable = ac->last_classrepr->n_variable;
+	  plan->reprs[0].fixed_length = ac->last_classrepr->fixed_length;
+	  plan->repids[0] = ac->last_classrepr->id;
+	  plan->n_reprs = 1;
+	  COPY_OID (&plan->class_oid, &ac->class_oid);
+	}
+    }
   db_private_free_and_init (thread_p, b.slots);
   db_private_free_and_init (thread_p, b.cell_vec);
   db_private_free_and_init (thread_p, b.col_loc);
@@ -4413,6 +4435,10 @@ expr_batch_plan_free (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan)
     {
       db_private_free_and_init (thread_p, plan->reprs[i].cols);
       db_private_free_and_init (thread_p, plan->reprs[i].keys);
+      if (plan->reprs[i].rep != NULL)
+	{
+	  heap_classrepr_free_and_init (plan->reprs[i].rep, &plan->reprs[i].idx_incache);
+	}
     }
   db_private_free_and_init (thread_p, plan->vecs);
   db_private_free_and_init (thread_p, plan->vsrc);
@@ -4631,14 +4657,14 @@ eb_load_scalars (EXPR_BATCH_PLAN * plan)
 
 	  if (!numeric_agg_expr_from_dbv (src, &nv) || !eb_num_put (v, 0, &nv))
 	    {
-	      return eb_fallback (plan, "a scalar NUMERIC beyond the word domain");
+	      return eb_fallback (plan, "scalar NUMERIC too wide");
 	    }
 	  continue;
 	}
       if (vs->conv == EB_SC_SLOT && DB_VALUE_DOMAIN_TYPE (src) != v->dbtype)
 	{
 	  /* a value-list slot is typed by the value the build saw (eb_program_cell_vec ()) */
-	  return eb_fallback (plan, "a value-list slot of another type than the plan's");
+	  return eb_fallback (plan, "value-list slot type changed");
 	}
       /* any other value is of the type its step or literal was compiled for: a host variable's is its domain's
        * (CBRD-27583), as the row path's expr_k_hostvar () asserts */
@@ -4669,12 +4695,12 @@ eb_load_scalars (EXPR_BATCH_PLAN * plan)
 
 	    if (!numeric_agg_expr_from_dbv (src, &nv) || !eb_num_put (v, 0, &nv))
 	      {
-		return eb_fallback (plan, "a scalar NUMERIC beyond the word domain");
+		return eb_fallback (plan, "scalar NUMERIC too wide");
 	      }
 	    break;
 	  }
 	default:
-	  return eb_fallback (plan, "a scalar of a type the batch does not load");
+	  return eb_fallback (plan, "unsupported scalar type");
 	}
     }
   return NO_ERROR;
@@ -4760,7 +4786,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	    {
 	      continue;
 	    }
-	  return eb_fallback (plan, "a filter constant the row loop computes fails");
+	  return eb_fallback (plan, "filter constant evaluation fails");
 	}
       k = (plan->lsrc[i].cell != NULL) ? *plan->lsrc[i].cell : plan->lsrc[i].value;
       leaf->k_null = 0;
@@ -4784,7 +4810,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 
 	  if (k == NULL)
 	    {
-	      return eb_fallback (plan, "a filter constant not set");
+	      return eb_fallback (plan, "filter constant not set");
 	    }
 	  if (DB_IS_NULL (k))
 	    {
@@ -4794,7 +4820,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	    }
 	  if (DB_VALUE_DOMAIN_TYPE (k) != DB_TYPE_VARCHAR && DB_VALUE_DOMAIN_TYPE (k) != DB_TYPE_CHAR)
 	    {
-	      return eb_fallback (plan, "a string filter constant of another type");
+	      return eb_fallback (plan, "string filter constant of another type");
 	    }
 	  if (k->data.ch.info.is_max_string)
 	    {
@@ -4804,7 +4830,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	      if (leaf->like || (leaf->rel_op != R_LT && leaf->rel_op != R_LE && leaf->rel_op != R_GT
 				 && leaf->rel_op != R_GE))
 		{
-		  return eb_fallback (plan, "a maximum string compared other than by order");
+		  return eb_fallback (plan, "maximum string not compared by order");
 		}
 	      leaf->k_all = (leaf->rel_op == R_LT || leaf->rel_op == R_LE) ? EB_ALL_TRUE : EB_ALL_FALSE;
 	      continue;
@@ -4813,7 +4839,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	   * (eb_add_str_leaf ()), a value a program cell holds checked here */
 	  if (db_get_string_codeset (k) != col->codeset || db_get_string_collation (k) != col->collation)
 	    {
-	      return eb_fallback (plan, "a string filter constant of another collation");
+	      return eb_fallback (plan, "string filter constant of another collation");
 	    }
 	  leaf->k_str = db_get_string (k);
 	  leaf->k_len = db_get_string_size (k);
@@ -4830,7 +4856,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	}
       if (k == NULL)
 	{
-	  return eb_fallback (plan, "a filter constant not set");
+	  return eb_fallback (plan, "filter constant not set");
 	}
       if (DB_IS_NULL (k))
 	{
@@ -4842,7 +4868,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	{
 	  if (eb_num_leaf_constant (leaf, k, plan->vsrc[leaf->vec].scale) != NO_ERROR)
 	    {
-	      return eb_fallback (plan, "a NUMERIC filter constant the batch does not take");
+	      return eb_fallback (plan, "unsupported NUMERIC filter constant");
 	    }
 	  continue;
 	}
@@ -4852,7 +4878,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
        * path, which compares it as it is */
       if (DB_VALUE_DOMAIN_TYPE (k) != leaf->k_type)
 	{
-	  return eb_fallback (plan, "a filter constant of another type");
+	  return eb_fallback (plan, "filter constant of another type");
 	}
       /* the types eb_add_raw_leaf () admits a scalar leaf for; eb_etype_of () is wider (the aggregates) */
       switch (leaf->k_type)
@@ -4871,7 +4897,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	  break;
 	default:
 	  assert (false);
-	  return eb_fallback (plan, "a filter constant of a type the batch does not load");
+	  return eb_fallback (plan, "unsupported filter constant type");
 	}
     }
   return NO_ERROR;
@@ -4981,13 +5007,13 @@ eb_num_leaf_constant (EB_LEAF * leaf, const DB_VALUE * k, int col_scale)
  * id, looked up among the ones the plan decodes (reprs[]); a record of one the plan has not learned
  * sends the chunk to the row path, which decodes it (the page collector ends a chunk before such a
  * record instead, so this is a guard).  A plan that reads no column and no key has no
- * representation to check: the layouts stay unread. */
+ * layout to compute: the layouts stay unread. */
 static int
 eb_layout_rows (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
 {
   int r;
 
-  if (plan->n_reprs == 0)
+  if (!plan->repid_set)
     {
       memset (batch->repr_ix, 0, (size_t) batch->n_rows);
       return NO_ERROR;
@@ -5002,12 +5028,12 @@ eb_layout_rows (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
       /* the header's size as the collector read it with the MVCC header (HEAP_PAGE_ROW.hdr_size) */
       if (recdes->data == NULL || recdes->length < batch->rows[r].hdr_size)
 	{
-	  return eb_fallback (plan, "a record of another representation");
+	  return eb_fallback (plan, "record of another representation");
 	}
       /* an out-of-row value's variable-area bytes are its OOS reference, not the value */
       if (OR_RECORD_HAS_OOS (recdes->data))
 	{
-	  return eb_fallback (plan, "a record with out-of-row values");
+	  return eb_fallback (plan, "record with out-of-row values");
 	}
       repid = OR_GET_MVCC_REPID (recdes->data);
       while (ix < plan->n_reprs && plan->repids[ix] != repid)
@@ -5016,7 +5042,7 @@ eb_layout_rows (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
 	}
       if (ix == plan->n_reprs)
 	{
-	  return eb_fallback (plan, "a record of another representation");
+	  return eb_fallback (plan, "record of another representation");
 	}
       rep = &plan->reprs[ix];
       batch->repr_ix[r] = (unsigned char) ix;
@@ -5060,7 +5086,7 @@ eb_extract (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const int *rows, i
 	      rc = eb_cell_fixed (col, &plan->reprs[batch->repr_ix[r]].cols[c], &batch->layout[r], &i, &d);
 	      if (rc < 0)
 		{
-		  return eb_fallback (plan, "a column cell the batch does not decode");
+		  return eb_fallback (plan, "undecodable column cell");
 		}
 	      isnull[r] = (rc == 0);
 	      if (rc > 0)
@@ -5090,7 +5116,7 @@ eb_extract (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const int *rows, i
 	      rc = eb_cell_num_signed (col, &plan->reprs[batch->repr_ix[r]].cols[c], &batch->layout[r], &x);
 	      if (rc < 0)
 		{
-		  return eb_fallback (plan, "a NUMERIC cell beyond the word domain or of another scale");
+		  return eb_fallback (plan, "NUMERIC cell too wide or rescaled");
 		}
 	      isnull[r] = (rc == 0);
 	      if (rc == 0)
@@ -5099,7 +5125,7 @@ eb_extract (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const int *rows, i
 		}
 	      if (x > INT64_MAX || x < -INT64_MAX)
 		{
-		  return eb_fallback (plan, "a NUMERIC wider than its column vector");
+		  return eb_fallback (plan, "NUMERIC wider than its vector");
 		}
 	      d[r] = (int64_t) x;
 	    }
@@ -5113,7 +5139,7 @@ eb_extract (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const int *rows, i
 	  rc = eb_cell_num (col, &plan->reprs[batch->repr_ix[r]].cols[c], &batch->layout[r], &num);
 	  if (rc < 0)
 	    {
-	      return eb_fallback (plan, "a NUMERIC cell beyond the word domain or of another scale");
+	      return eb_fallback (plan, "NUMERIC cell too wide or rescaled");
 	    }
 	  isnull[r] = (rc == 0);
 	  if (rc == 0)
@@ -5124,13 +5150,13 @@ eb_extract (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const int *rows, i
 	    {
 	      if (num.coefficient > (uint128_t) INT64_MAX)
 		{
-		  return eb_fallback (plan, "a NUMERIC wider than its column vector");
+		  return eb_fallback (plan, "NUMERIC wider than its vector");
 		}
 	      ((int64_t *) v->data)[r] = num.is_negative ? -(int64_t) num.coefficient : (int64_t) num.coefficient;
 	    }
 	  else if (!eb_num_put (v, r, &num))
 	    {
-	      return eb_fallback (plan, "a NUMERIC cell beyond 127 bits");
+	      return eb_fallback (plan, "NUMERIC cell over 127 bits");
 	    }
 	}
     }
@@ -5288,7 +5314,7 @@ eb_raw_kid_cols (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * lea
 
       if (ga < 0 || gb < 0)
 	{
-	  return eb_fallback (plan, "a pointed cell the batch does not decode");
+	  return eb_fallback (plan, "undecodable pointed cell");
 	}
       if (ga == 0 || gb == 0)
 	{
@@ -5412,7 +5438,7 @@ eb_raw_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
 
 	      if (got < 0)
 		{
-		  return eb_fallback (plan, "a pointed cell the batch does not decode");
+		  return eb_fallback (plan, "undecodable pointed cell");
 		}
 	      if (got == 0)
 		{
@@ -5515,7 +5541,7 @@ eb_raw_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
 		  {
 		    if (got < 0)
 		      {
-			return eb_fallback (plan, "a pointed cell the batch does not decode");
+			return eb_fallback (plan, "undecodable pointed cell");
 		      }
 		    unk[r] = 1;
 		    sel[n++] = r;
@@ -5580,7 +5606,7 @@ eb_raw_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
 		  {
 		    if (got < 0)
 		      {
-			return eb_fallback (plan, "a pointed cell the batch does not decode");
+			return eb_fallback (plan, "undecodable pointed cell");
 		      }
 		    unk[r] = 1;
 		    sel[n++] = r;
@@ -5910,7 +5936,7 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 		  int got = eb_rtf_hash_one_key (plan, batch, &slot->keys[k], r, &tmp);
 		  if (got < 0)
 		    {
-		      return eb_fallback (plan, "a runtime filter key the batch does not decode");
+		      return eb_fallback (plan, "undecodable runtime filter key");
 		    }
 		  if (got == 0)
 		    {
@@ -6058,7 +6084,7 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
 		if (ev == V_ERROR)
 		  {
 		    /* the row path raises it at this row, after the terms before it */
-		    return eb_fallback (plan, "a filter term raises an error on the row");
+		    return eb_fallback (plan, "filter term error on row");
 		  }
 		if (ev == V_FALSE)
 		  {
@@ -6152,7 +6178,7 @@ eb_share_snapshot (EXPR_BATCH_PLAN * plan, int kid, int r, DB_LOGICAL ev)
 
 	    if (!numeric_agg_expr_from_dbv (src, &nv) || !eb_num_put (v, r, &nv))
 	      {
-		return eb_fallback (plan, "a shared NUMERIC beyond the word domain");
+		return eb_fallback (plan, "shared NUMERIC too wide");
 	      }
 	    {
 	      int prec, scale;
@@ -6164,7 +6190,7 @@ eb_share_snapshot (EXPR_BATCH_PLAN * plan, int kid, int r, DB_LOGICAL ev)
 	    break;
 	  }
 	default:
-	  return eb_fallback (plan, "a shared value of a type the batch does not carry");
+	  return eb_fallback (plan, "unsupported shared value type");
 	}
       v->isnull[r] = 0;
     }
@@ -6244,7 +6270,7 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
 		gx = eb_num_load (plan, batch, a, r, &x);
 		if (gx < 0)
 		  {
-		    return eb_fallback (plan, "a pointed NUMERIC the batch does not decode");
+		    return eb_fallback (plan, "undecodable pointed NUMERIC");
 		  }
 		if (gx == 0)
 		  {
@@ -6282,18 +6308,18 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
 		  {
 		    if (__builtin_mul_overflow (x.coefficient, (uint128_t) 10, &x.coefficient))
 		      {
-			return eb_fallback (plan, "a NUMERIC cast beyond 128 bits");
+			return eb_fallback (plan, "NUMERIC cast over 128 bits");
 		      }
 		  }
 		if (to_precision <= 38 && x.coefficient >= (uint128_t) bound)
 		  {
 		    /* more digits than the domain holds: the row path raises the overflow */
-		    return eb_fallback (plan, "a NUMERIC cast beyond the domain's digits");
+		    return eb_fallback (plan, "NUMERIC cast over domain digits");
 		  }
 		x.scale = to_scale;
 		if (!eb_num_put (out, r, &x))
 		  {
-		    return eb_fallback (plan, "a NUMERIC beyond 127 bits");
+		    return eb_fallback (plan, "NUMERIC over 127 bits");
 		  }
 		out->isnull[r] = 0;
 	      }
@@ -6365,7 +6391,7 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
 #undef EB_I64_STEP_LOOP
 		  if (ovf)
 		    {
-		      return eb_fallback (plan, "an integer step overflows or leaves its type");
+		      return eb_fallback (plan, "integer overflow");
 		    }
 		}
 	      else
@@ -6407,7 +6433,7 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
 #undef EB_F64_STEP_LOOP
 		  if (ovf)
 		    {
-		      return eb_fallback (plan, "a DOUBLE step overflows");
+		      return eb_fallback (plan, "DOUBLE overflow");
 		    }
 		}
 	    }
@@ -6439,7 +6465,7 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
 	  y = eb_num_signed (c, r & cm, &ys); \
 	  if (!(operates)) \
 	    { \
-	      return eb_fallback (plan, "a NUMERIC step beyond the word domain"); \
+	      return eb_fallback (plan, "NUMERIC step too wide"); \
 	    } \
 	  od[r] = z; \
 	  os[r] = (short) zs; \
@@ -6480,7 +6506,7 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
 		  gy = eb_num_load (plan, batch, c, r, &y);
 		  if (gx < 0 || gy < 0)
 		    {
-		      return eb_fallback (plan, "a pointed NUMERIC the batch does not decode");
+		      return eb_fallback (plan, "undecodable pointed NUMERIC");
 		    }
 		  if (gx == 0 || gy == 0)
 		    {
@@ -6497,7 +6523,7 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
 		    }
 		  if (!ok || !eb_num_put (out, r, &z))
 		    {
-		      return eb_fallback (plan, "a NUMERIC step beyond the word domain");
+		      return eb_fallback (plan, "NUMERIC step too wide");
 		    }
 		  out->isnull[r] = 0;
 		}
@@ -6564,7 +6590,7 @@ eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_
     }
   if (batch->n_rows > plan->cap)
     {
-      return eb_fallback (plan, "a chunk larger than the plan's arrays");
+      return eb_fallback (plan, "chunk exceeds plan arrays");
     }
   for (i = 0; i < plan->n_cols; i++)
     {
@@ -6601,8 +6627,7 @@ eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_
       plan->consts_loaded = true;
       if (rc != NO_ERROR)
 	{
-	  plan->consts_why =
-	    (plan->fallback_why != NULL) ? plan->fallback_why : "a filter constant the batch does not take";
+	  plan->consts_why = (plan->fallback_why != NULL) ? plan->fallback_why : "unsupported filter constant";
 	}
     }
   if (plan->consts_why != NULL)
@@ -6680,7 +6705,7 @@ expr_batch_run (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * threa
 	    }
 	  er_clear ();
 	}
-      return eb_fallback (plan, "the page was unfixed under the chunk");
+      return eb_fallback (plan, "page unfixed during chunk");
     }
   return rc;
 }
@@ -6953,7 +6978,7 @@ expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	      int got = eb_hbuild_hash_one_key (plan, batch, &plan->hbuild_keys[k], r, &tmp);
 	      if (got < 0)
 		{
-		  return eb_fallback (plan, "a hash build key the batch does not hash");
+		  return eb_fallback (plan, "unhashable hash build key");
 		}
 	      if (got == 0)
 		{
@@ -6992,7 +7017,7 @@ expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	      int len = 0;
 	      if (eb_cell_str (col, r, eb_col_loc (plan, batch, col_idx, r), &batch->layout[r], &str, &len) < 0)
 		{
-		  return eb_fallback (plan, "a string column the batch does not decode");
+		  return eb_fallback (plan, "undecodable string column");
 		}
 	    }
 	}
@@ -7721,7 +7746,7 @@ expr_batch_plan_note_page (EXPR_BATCH_PLAN * plan, bool fallback, bool off_page)
       if (!plan->gave_up && tried >= EB_GIVE_UP_MIN_PAGES && declined * 2 > tried)
 	{
 	  plan->gave_up = true;
-	  plan->fallback_why = "the batch gave up: the row path took more than half of the first pages";
+	  plan->fallback_why = "gave up: most early pages fell back";
 	}
     }
 }
@@ -7823,8 +7848,9 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
       goto done;
     }
   rep = heap_classrepr_get (thread_p, &plan->class_oid, NULL, repid, &idx_incache);
-  if (rep == NULL)
+  if (rep == NULL || idx_incache < 0)
     {
+      /* one the cache does not hold (it is full) would be fetched again by every read of its rows */
       ok = false;
       goto done;
     }
@@ -7896,8 +7922,11 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
       e->fixed_length = rep->fixed_length;
       e->cols = cols;
       e->keys = keys;
+      e->rep = rep;
+      e->idx_incache = idx_incache;
       cols = NULL;
       keys = NULL;
+      rep = NULL;
       plan->repids[plan->n_reprs] = repid;
       plan->n_reprs++;
     }
@@ -7905,7 +7934,7 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
 done:
   if (rep != NULL)
     {
-      /* cached or not (idx_incache -1: the representation was read for this call alone and is freed here) */
+      /* not learned (idx_incache -1: the representation was read for this call alone and is freed here) */
       heap_classrepr_free (rep, &idx_incache);
     }
   db_private_free_and_init (thread_p, cols);
@@ -7932,7 +7961,7 @@ done:
 void
 expr_batch_dump (FILE * fp, const EXPR_BATCH_PLAN * plan, const char *why_not, int indent)
 {
-  char reprs[64] = "", off_page[64] = "";
+  char reprs[64] = "";
   int i, n_pointed = 0;
 
   if (plan == NULL)
@@ -7949,23 +7978,44 @@ expr_batch_dump (FILE * fp, const EXPR_BATCH_PLAN * plan, const char *why_not, i
       /* more than the representation the plan was built from: the ones it learned from the scan's records */
       snprintf (reprs, sizeof (reprs), ", representations %d", plan->n_reprs);
     }
-  if (plan->pages_off_page > 0)
-    {
-      snprintf (off_page, sizeof (off_page), ", at records off the page %lld", (long long) plan->pages_off_page);
-    }
 
+  /* the plan's shape only, for the trace's plan section: the pages it took and handed back are the scan's
+   * runtime counts and go on the scan's own trace line (the parallel scan's, summed per worker) */
   fprintf (fp, "%*cEXPR_BATCH: active, usecols %d (pointed %d), chunk %d rows, filter terms raw %d / row %d%s, "
-	   "shared values %d, vector steps %d, aggregates %d, pages %lld (row path %lld%s%s%s%s)\n",
+	   "shared values %d, vector steps %d, aggregates %d%s\n",
 	   indent, ' ', plan->n_cols, n_pointed, plan->cap, plan->n_raw_kids, plan->n_row_kids,
-	   (plan->n_rtfs > 0) ? " + runtime filter" : "", plan->n_shared, plan->n_steps, plan->n_aggs,
-	   (long long) plan->pages, (long long) plan->pages_fallback, off_page, reprs,
-	   (plan->fallback_why != NULL) ? ", last: " : "", (plan->fallback_why != NULL) ? plan->fallback_why : "");
+	   (plan->n_rtfs > 0) ? " + runtime filter" : "", plan->n_shared, plan->n_steps, plan->n_aggs, reprs);
   if (plan->n_proj > 0)
     {
       fprintf (fp, "%*cEXPR_BATCH: output columns as vectors %d / on the row path %d%s%s\n", indent, ' ',
 	       plan->n_proj_vec, plan->n_proj_rows, (plan->proj_why_not != NULL) ? ", program on the row path: " : "",
 	       (plan->proj_why_not != NULL) ? plan->proj_why_not : "");
     }
+}
+
+/*
+ * expr_batch_plan_shape () - the plan's shape for the trace's plan section (SCAN_BATCH_SHAPE, scan_manager.h)
+ *   plan(in): a built plan
+ *   shape(out): its filter terms, output columns and aggregates as the batch runs them
+ *
+ * Read while the plan is alive -- the scan keeps the numbers when the plan is parked or freed (scan_batch_park ()),
+ * a parallel worker's dump reads them from its own plan before its scan ends.
+ */
+void
+expr_batch_plan_shape (const EXPR_BATCH_PLAN * plan, SCAN_BATCH_SHAPE * shape)
+{
+  memset (shape, 0, sizeof (*shape));
+  if (plan == NULL)
+    {
+      return;
+    }
+  shape->built = true;
+  shape->filter_raw = plan->n_raw_kids;
+  shape->filter_row = plan->n_row_kids;
+  shape->proj_vec = plan->n_proj_vec;
+  shape->proj_rows = plan->n_proj_rows;
+  shape->aggs = plan->n_aggs;
+  shape->proj_why = plan->proj_why_not;
 }
 
 /* ---------------------------------------------------------------------------------------- */

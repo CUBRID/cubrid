@@ -497,7 +497,12 @@ expr_coerce_result_to_domain (DB_VALUE * result_p, TP_DOMAIN * domain_p, DB_TYPE
   const TP_DOMAIN_STATUS dom_status = tp_value_coerce_with_converter (result_p, result_p, domain_p, planned, conv);
   if (unlikely (dom_status != DOMAIN_COMPATIBLE))
     {
-      int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, result_p, domain_p);
+      /* CBRD-28928: as in qdata_coerce_result_to_domain (), the failed in-place coercion left result_p NULL; the
+       * error names the type the value had before it (tp_domain_status_er_set reads only the type of its source) */
+      DB_VALUE source;
+      db_make_null (&source);
+      db_value_domain_init (&source, planned, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
+      int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &source, domain_p);
       assert_release (error != NO_ERROR);
       return error;
     }
@@ -8877,7 +8882,8 @@ expr_prog_dump (FILE * fp, const EXPR_PROG * prog, int indent)
     {
       fprintf (fp, ", shared from data filter: %d", prog->n_shared);
     }
-  fprintf (fp, ", executions: %d\n", prog->n_executions);
+  /* the shape only: the listing is in the trace's plan section, and n_executions is a runtime count */
+  fprintf (fp, "\n");
 
   for (i = 0; i < prog->n_steps; i++)
     {

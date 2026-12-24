@@ -567,7 +567,8 @@ extern "C"
   extern int db_is_updatable_object (DB_OBJECT * obj);
   extern int db_is_updatable_attribute (DB_OBJECT * obj, const char *attr_name);
   extern int db_check_single_query (DB_SESSION * session);
-  extern int db_check_driver_multiple_statements (DB_SESSION * session);
+  extern bool db_driver_compiles_with_values (DB_SESSION * session);
+  extern bool db_driver_text_executes_prepared (DB_SESSION * session);
   extern int db_compile_before_execution (DB_SESSION * session);
   extern bool db_is_untyped_column_type (DB_TYPE type);
   extern int db_get_column_signature (DB_SESSION * session, int stmt_id, const char *untyped, int num_untyped,
