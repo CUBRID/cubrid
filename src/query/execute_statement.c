@@ -5739,11 +5739,8 @@ make_cst_item_value (DB_OBJECT * obj, const char *str, DB_VALUE * db_val)
     }
   if (attr_statsp && cst_item.bt_idx > 0 && cst_item.bt_idx <= attr_statsp->n_btstats)
     {
-      for (i = 0; i < cst_item.bt_idx; i++)
-	{
-	  ;
-	}
-      bt_statsp = &attr_statsp->bt_stats[i];
+      /* "#keys(col:n)" counts the indexes from 1 */
+      bt_statsp = &attr_statsp->bt_stats[cst_item.bt_idx - 1];
     }
 
   switch (cst_item.item)
