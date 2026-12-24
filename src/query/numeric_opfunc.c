@@ -2122,6 +2122,12 @@ float_numeric_knuth_div (knuth_digit_t * dbv1_buf, knuth_digit_t * dbv2_buf, knu
   divisor_first_nz_index = knuth_find_first_nz_idx (dbv2_buf, calc_words);
   dividend_words = calc_words - dividend_first_nz_index;
   divisor_words = calc_words - divisor_first_nz_index;
+  if (divisor_words <= 0)
+    {
+      /* the callers handle a divisor of zero */
+      assert (false);
+      return;
+    }
 
   /*
    * early exit: if dividend < divisor -> quotient = 0, remainder = dividend
@@ -2151,7 +2157,7 @@ float_numeric_knuth_div (knuth_digit_t * dbv1_buf, knuth_digit_t * dbv2_buf, knu
   memcpy (v_work, dbv2_buf + divisor_first_nz_index, divisor_words * sizeof (knuth_digit_t));
 
   /* 3) D1 normalize */
-  unsigned int normalization_bit_count = (divisor_words > 0) ? knuth_count_leading_zero_bits (v_work[0]) : 0;
+  unsigned int normalization_bit_count = knuth_count_leading_zero_bits (v_work[0]);
   if (normalization_bit_count)
     {
       knuth_normalize_left_shift_msb (v_work, divisor_words, normalization_bit_count);
