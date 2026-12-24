@@ -40,6 +40,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <signal.h>
@@ -456,7 +457,7 @@ terminate_process (int pid)
 }
 
 #if !defined(WINDOWS)
-/* a console log larger than this is moved to <name>.old when the only process that writes to it starts */
+/* a console log larger than this is moved to <name>.old when a process that writes to it starts */
 #define PROCESS_CONSOLE_LOG_MAX_SIZE (16 * 1024 * 1024)
 
 /* the last fallback of process_close_from () closes descriptors below this when the limit of open files is higher
@@ -470,6 +471,7 @@ static void process_close_from (unsigned int first, unsigned int limit);
 static void process_drop_inherited (const PROCESS_DETACH_INFO * info, bool keep_stdin);
 static void process_prepare_console (const char *path);
 static void process_rotate_console_path (const char *path);
+static int process_open_console (const char *path);
 static void process_dup_console (const char *path);
 static void process_null_stdio (void);
 
@@ -548,19 +550,66 @@ process_prepare_console (const char *path)
 /*
  * process_rotate_console_path () - keep one older file when a console log is too large
  *   path(in): console log
+ *
+ * Note: every process that writes to a console log holds a shared lock on it (process_open_console), so the
+ *       exclusive lock tells that no live process would keep writing to the moved file.
  */
 static void
 process_rotate_console_path (const char *path)
 {
   char old_path[PATH_MAX];
-  struct stat st;
+  struct stat opened, current;
+  int fd;
 
-  if (stat (path, &st) == 0 && st.st_size > PROCESS_CONSOLE_LOG_MAX_SIZE)
+  if (snprintf (old_path, sizeof (old_path), "%s.old", path) >= (int) sizeof (old_path))
     {
-      if (snprintf (old_path, sizeof (old_path), "%s.old", path) < (int) sizeof (old_path))
+      return;
+    }
+
+  fd = open (path, O_RDWR | O_CLOEXEC);
+  if (fd < 0)
+    {
+      return;
+    }
+  /* compare the files after locking: another process may have moved this one meanwhile */
+  if (fstat (fd, &opened) == 0 && opened.st_size > PROCESS_CONSOLE_LOG_MAX_SIZE && flock (fd, LOCK_EX | LOCK_NB) == 0
+      && stat (path, &current) == 0 && current.st_ino == opened.st_ino && current.st_dev == opened.st_dev)
+    {
+      (void) rename (path, old_path);
+    }
+  (void) close (fd);
+}
+
+/*
+ * process_open_console () - open a console log for writing
+ *   return: descriptor that holds a shared lock on the log, or -1
+ *   path(in): console log
+ *
+ * Note: async-signal-safe. The lock lasts until every copy of the descriptor is closed, so it also covers what the
+ *       process hands to its children. A log that cannot be locked is still used.
+ */
+static int
+process_open_console (const char *path)
+{
+  struct stat opened, current;
+  int fd;
+  int retry;
+
+  for (retry = 0;; retry++)
+    {
+      /* O_RDWR: a shared lock needs a readable descriptor on NFS */
+      fd = open (path, O_RDWR | O_CREAT | O_APPEND, 0644);
+      if (fd < 0 || flock (fd, LOCK_SH) != 0 || retry >= 3)
 	{
-	  (void) rename (path, old_path);
+	  return fd;
 	}
+      if (fstat (fd, &opened) == 0 && stat (path, &current) == 0 && current.st_ino == opened.st_ino
+	  && current.st_dev == opened.st_dev)
+	{
+	  return fd;
+	}
+      /* moved between open and flock */
+      (void) close (fd);
     }
 }
 
@@ -568,9 +617,8 @@ process_rotate_console_path (const char *path)
  * process_rotate_console () - keep one older file when a console log is too large
  *   console_name(in): console log relative to the log directory; NULL (a foreground process) does nothing
  *
- * Note: call it only where no other live process writes to the log, i.e. when the only process that writes to it
- *       (with its children) starts. A process that still writes to a moved log keeps writing to <name>.old, and the
- *       next move unlinks that file while it is open.
+ * Note: call it before this process or its children open the log. It does nothing while a live process writes to the
+ *       log.
  */
 void
 process_rotate_console (const char *console_name)
@@ -597,7 +645,7 @@ process_dup_console (const char *path)
 {
   int fd;
 
-  fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  fd = process_open_console (path);
   if (fd < 0)
     {
       fd = open ("/dev/null", O_WRONLY);
@@ -792,7 +840,7 @@ process_is_background (void)
  *
  * Note: call it early in main, before anything starts a long-lived child (e.g. er_init for the event handler):
  *       the log is made ready here, so that the children and this process write to the same file. It is not moved
- *       here: call process_rotate_console () once this process knows that it is the only writer.
+ *       here: call process_rotate_console () before such a child starts.
  */
 void
 process_set_console_name (const char *console_name)
@@ -840,7 +888,7 @@ process_redirect_console (void)
   fflush (stdout);
   fflush (stderr);
 
-  fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  fd = process_open_console (path);
   if (fd < 0)
     {
       error = ER_FAILED;
