@@ -14342,6 +14342,7 @@ pt_dblink_merge_source_select (PARSER_CONTEXT * parser, PT_NODE * merge, PT_NODE
     }
   select->info.query.q.select.list = cols.list;
   select->info.query.q.select.from = from;
+  select->info.query.flag.is_insert_select = 1;
 
   return pt_bind_remote_dml_subq (parser, select, sc_info_ptr, "remote MERGE: failed to translate the source");
 

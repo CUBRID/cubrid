@@ -750,7 +750,12 @@ qo_rewrite_queries_post (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int
 PT_NODE *
 mq_rewrite (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  bool writes_rows = (statement != NULL && (statement->node_type == PT_INSERT || statement->node_type == PT_MERGE));
+  /* the source of a remote INSERT or MERGE and the query a MERGE runs come here as a query of their own */
+  bool writes_rows = (statement != NULL
+		      && (statement->node_type == PT_INSERT || statement->node_type == PT_MERGE
+			  || (PT_IS_QUERY (statement) && statement->info.query.flag.is_insert_select)
+			  || (statement->node_type == PT_SELECT
+			      && PT_SELECT_INFO_IS_FLAGED (statement, PT_SELECT_INFO_IS_MERGE_QUERY))));
 
   return parser_walk_tree (parser, statement, qo_rewrite_queries, &writes_rows, qo_rewrite_queries_post, NULL);
 }

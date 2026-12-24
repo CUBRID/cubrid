@@ -8202,24 +8202,53 @@ qo_find_row_order_dependent_call (PARSER_CONTEXT * parser, PT_NODE * node, void 
   return node;
 }
 
+typedef struct qo_ungrouped_name_info QO_UNGROUPED_NAME_INFO;
+struct qo_ungrouped_name_info
+{
+  PT_NODE *select;		/* the SELECT whose columns are looked for */
+  bool found;
+};
+
 /*
- * qo_find_ungrouped_name () - find a name that is neither a GROUP BY key nor inside an aggregate function
+ * qo_find_ungrouped_name () - find a column of a SELECT that is neither a GROUP BY key nor inside an aggregate function
  *   return: node
  *   parser(in):
  *   node(in):
- *   arg(in/out): PT_NON_GROUPBY_COL_INFO
+ *   arg(in/out): QO_UNGROUPED_NAME_INFO
  *   continue_walk(in/out):
  */
 static PT_NODE *
 qo_find_ungrouped_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
+  QO_UNGROUPED_NAME_INFO *info = (QO_UNGROUPED_NAME_INFO *) arg;
+  PT_NODE *key;
+
   if (pt_is_aggregate_function (parser, node))
     {
       *continue_walk = PT_LIST_WALK;
       return node;
     }
 
-  return pt_has_non_groupby_column_node (parser, node, arg, continue_walk);
+  /* mq_rewrite_aggregate_as_derived () moves the column a correlated subquery reads to this select list with the
+   * correlation level it had there, so only the spec id tells whose column it is */
+  if (!PT_IS_NAME_NODE (node)
+      || pt_find_entity (parser, info->select->info.query.q.select.from, node->info.name.spec_id) == NULL)
+    {
+      return node;
+    }
+
+  for (key = info->select->info.query.q.select.group_by; key != NULL; key = key->next)
+    {
+      if (PT_IS_SORT_SPEC_NODE (key) && pt_name_equal (parser, key->info.sort_spec.expr, node))
+	{
+	  return node;
+	}
+    }
+
+  info->found = true;
+  *continue_walk = PT_STOP_WALK;
+
+  return node;
 }
 
 /*
@@ -8233,14 +8262,13 @@ qo_find_ungrouped_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
 static bool
 qo_select_ignores_input_order (PARSER_CONTEXT * parser, PT_NODE * select, bool writes_rows)
 {
-  PT_NON_GROUPBY_COL_INFO col_info;
+  QO_UNGROUPED_NAME_INFO name_info = { select, false };
   PT_NODE *spec;
   bool found = false;
 
   assert (select->node_type == PT_SELECT);
 
-  if (select->info.query.q.select.connect_by != NULL
-      || PT_SELECT_INFO_IS_FLAGED (select, PT_SELECT_INFO_READ_BY_ODKU))
+  if (select->info.query.q.select.connect_by != NULL || PT_SELECT_INFO_IS_FLAGED (select, PT_SELECT_INFO_READ_BY_ODKU))
     {
       return false;
     }
@@ -8277,24 +8305,20 @@ qo_select_ignores_input_order (PARSER_CONTEXT * parser, PT_NODE * select, bool w
       return false;
     }
 
-  /* without only_full_group_by, a column outside the GROUP BY reads the first row of its group */
-  if (select->info.query.q.select.group_by != NULL)
+  /* a column outside the GROUP BY reads one row of its group, and one read by a subquery beside an aggregate without a
+   * GROUP BY reads one row of all */
+  if (pt_has_aggregate (parser, select))
     {
-      col_info.groupby = select->info.query.q.select.group_by;
-      col_info.has_non_groupby_col = false;
-      (void) parser_walk_tree (parser, select->info.query.q.select.list, qo_find_ungrouped_name, &col_info, NULL, NULL);
-      if (!col_info.has_non_groupby_col)
+      (void) parser_walk_tree (parser, select->info.query.q.select.list, qo_find_ungrouped_name, &name_info, NULL,
+			       NULL);
+      if (!name_info.found)
 	{
-	  (void) parser_walk_tree (parser, select->info.query.q.select.having, qo_find_ungrouped_name, &col_info, NULL,
+	  (void) parser_walk_tree (parser, select->info.query.q.select.having, qo_find_ungrouped_name, &name_info, NULL,
 				   NULL);
-	}
-      if (col_info.has_non_groupby_col)
-	{
-	  return false;
 	}
     }
 
-  return true;
+  return !name_info.found;
 }
 
 /*
