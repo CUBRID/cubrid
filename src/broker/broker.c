@@ -1956,6 +1956,14 @@ cas_monitor_worker (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index, 
        * kill (0, 0) would check the broker's process group instead, and kill (-1, 0) every process it can signal */
       if (as_info_p->pid <= 0 || kill (as_info_p->pid, 0) < 0)
 	{
+	  if (br_shard_flag == OFF)
+	    {
+	      /* while BUSY, find_idle_cas () may hand the CAS out again, and the IDLE below would then overwrite the
+	       * BUSY of the client being served; find_idle_cas () does not hand out a CAS marked RESTART */
+	      pthread_mutex_lock (&broker_shm_mutex);
+	      as_info_p->uts_status = UTS_STATUS_RESTART;
+	      pthread_mutex_unlock (&broker_shm_mutex);
+	    }
 	  restart_appl_server (as_info_p, br_index, as_index);
 	  as_info_p->uts_status = UTS_STATUS_IDLE;
 	}
