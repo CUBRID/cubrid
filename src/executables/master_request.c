@@ -801,7 +801,12 @@ css_process_shutdown (char *time_buffer)
 	  css_process_start_shutdown (temp, timeout * 60, buffer);
 
 	  /* wait process terminated */
-	  master_util_wait_proc_terminate (temp->pid);
+	  master_util_wait_proc_terminate (temp->pid, css_master_is_stop_requested);
+	  if (css_master_is_stop_requested ())
+	    {
+	      /* the master ends now, as after a signal at any other point */
+	      return;
+	    }
 	}
     }
 

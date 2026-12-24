@@ -60,6 +60,7 @@
 #include "porting.h"
 #include "error_manager.h"
 #include "connection_globals.h"
+#include "connection_support.hpp"
 #include "client_support.h"
 #include "system_parameter.h"
 #if defined(WINDOWS)
@@ -143,6 +144,7 @@ pthread_mutex_t css_Master_socket_anchor_lock;
 
 /* A stop signal sets the flag and writes to the pipe. The main loop waits for the pipe too, then ends. */
 static volatile sig_atomic_t css_Master_stop_requested = 0;
+static pid_t css_Master_pid = -1;
 static int css_Master_stop_pipe[2] = { -1, -1 };
 #endif
 pthread_mutex_t css_Master_er_log_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -258,6 +260,24 @@ css_master_cleanup (int sig)
   exit (1);
 }
 
+/*
+ * css_master_is_stop_requested() - check if a signal has asked the master to end
+ *   return: true if so
+ *
+ * Note: The main loop can wait long for a server to stop or for a peer that sends nothing. These waits call this
+ *       function and give up. The signal interrupts them, as the kernel gives it to the main thread if it can. On
+ *       Windows the signal handler ends the process itself.
+ */
+bool
+css_master_is_stop_requested (void)
+{
+#if defined(WINDOWS)
+  return false;
+#else
+  return css_Master_stop_requested != 0;
+#endif
+}
+
 #if !defined(WINDOWS)
 /*
  * css_master_stop_handler() - signal handler which makes css_master_loop() end
@@ -270,6 +290,12 @@ static void
 css_master_stop_handler (int sig)
 {
   int saved_errno = errno;
+
+  if (getpid () != css_Master_pid)
+    {
+      /* a child that has not started its program yet: it shares the pipe with the master, but has no main loop */
+      _exit (1);
+    }
 
   css_Master_stop_requested = 1;
   if (write (css_Master_stop_pipe[1], "", 1) < 0)
@@ -291,6 +317,7 @@ css_master_init_stop_pipe (void)
 {
   int i;
 
+  css_Master_pid = getpid ();
   if (pipe (css_Master_stop_pipe) != 0)
     {
       return ER_FAILED;
@@ -344,6 +371,7 @@ css_master_init (int cport, SOCKET * clientfd)
       return (0);
     }
 #else /* ! WINDOWS */
+  css_register_abort_server_wait_fn (css_master_is_stop_requested);
   if (css_master_init_stop_pipe () != NO_ERROR
       || os_set_signal_handler (SIGTERM, css_master_stop_handler) == SIG_ERR
       || os_set_signal_handler (SIGINT, css_master_stop_handler) == SIG_ERR
