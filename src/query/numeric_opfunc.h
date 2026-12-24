@@ -239,7 +239,15 @@ extern int numeric_db_value_coerce_from_num (DB_VALUE * src, DB_VALUE * dest, DB
 extern char *numeric_db_value_print (const DB_VALUE * val, char *buf);
 
 /* Floating-Point NUMERIC */
-extern int numeric_get_precision_digits (uint8_t * calc_buf);
+#if defined (__cplusplus)
+extern "C"
+{
+#endif
+  /* C linkage: dbtype_function.i calls it, and the csql grammar includes that file and is compiled as C */
+  extern int numeric_get_precision_digits (uint8_t * calc_buf);
+#if defined (__cplusplus)
+}
+#endif
 extern void numeric_db_value_fixed_to_float_domain (DB_VALUE * value, const DB_DOMAIN * domain);
 extern int float_numeric_db_value_add (const DB_VALUE * dbv1, const DB_VALUE * dbv2, DB_VALUE * answer);
 extern int float_numeric_db_value_sub (const DB_VALUE * dbv1, const DB_VALUE * dbv2, DB_VALUE * answer);
@@ -354,7 +362,7 @@ extern int numeric_sum_acc_snapshot (const SUM_ACC * acc, DB_VALUE * result);
 /* how the digits of a NUMERIC value are laid out in its DB_VALUE buffer (DB_NUMERIC::d.buf) and on disk; outside
  * numeric_opfunc.c, code that reads or writes those bytes goes through numeric_repr_*. The magnitude is one
  * big-endian binary integer of DB_NUMERIC_BUF_SIZE bytes; the disk keeps its low bytes, the header plus the digits
- * padded to a multiple of 4. Plain C: dbtype_function.c is compiled as C. */
+ * padded to a multiple of 4. Plain C: the csql grammar includes dbtype_function.i and is compiled as C. */
 
 /* disk size (header included) of a NUMERIC by its digits */
 static inline int

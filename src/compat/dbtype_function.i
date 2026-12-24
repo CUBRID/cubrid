@@ -759,7 +759,11 @@ db_get_resultset (const DB_VALUE * value)
  * return :
  * value(in):
  */
+#if defined (_NO_INLINE_DBTYPE_FUNCTION_)
+int				/* the public header dbtype_function.h does not know INTL_CODESET */
+#else
 INTL_CODESET
+#endif
 db_get_string_codeset (const DB_VALUE * value)
 {
 #if defined (API_ACTIVE_CHECKS)
@@ -1065,11 +1069,9 @@ db_get_numeric_precision_and_scale (const DB_VALUE * value, int *precision_ptr, 
       *precision_ptr = value->domain.numeric_info.precision;
       *scale_ptr = value->domain.numeric_info.scale;
       is_float_numeric = false;
-#if defined (__cplusplus)
       if (!value->domain.general_info.is_null)
 	{
-	  /* a fixed value carries its digits, zero has one. The C build of this file cannot call the counter, which
-	   * is C++ */
+	  /* a fixed value carries its digits, zero has one */
 	  if (value_digits == 0)
 	    {
 	      assert (false);
@@ -1084,7 +1086,6 @@ db_get_numeric_precision_and_scale (const DB_VALUE * value, int *precision_ptr, 
 	    }
 #endif
 	}
-#endif
     }
 
   if (digits != NULL)
@@ -1691,11 +1692,10 @@ db_make_numeric (DB_VALUE * value, const DB_C_NUMERIC num, const int precision, 
 	  assert_release_error (false);
 	  error = ER_FAILED;
 	}
-#if !defined (NDEBUG) && defined (__cplusplus)
+#if !defined (NDEBUG)
       else
 	{
-	  /* the digits given for a value, fixed or float, are the digits of its coefficient, zero has one. The C
-	   * build of this file cannot call the counter, which is C++ */
+	  /* the digits given for a value, fixed or float, are the digits of its coefficient, zero has one */
 	  const int coefficient_digits = numeric_get_precision_digits ((uint8_t *) value->data.num.d.buf);
 	  assert (digits == (coefficient_digits > 0 ? coefficient_digits : 1));
 	}
