@@ -3573,10 +3573,13 @@ dwb_flush_force (THREAD_ENTRY *thread_p, bool *all_sync)
 
   *all_sync = false;
 
+#if defined (SERVER_MODE)
+  /* The waits below need the entry. In stand-alone mode they do nothing, and restoredb --list has no entry. */
   if (thread_p == NULL)
     {
       thread_p = thread_get_thread_entry_info ();
     }
+#endif
 
 start:
   initial_position_with_flags = ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL);
