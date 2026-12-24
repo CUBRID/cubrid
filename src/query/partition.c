@@ -4075,8 +4075,9 @@ partition_load_pruning_context (THREAD_ENTRY * thread_p, const OID * class_oid, 
  * pruning_type (in) : pruning type
  * pinfo (in/out)    : pruning context
  *
- * Note: The lock is held until the context is cleared. The context then reuses the partition expression that an earlier
- *	 one unpacked. The caller of partition_load_pruning_context () may not have locked the class yet, as a foreign key
+ * Note: A lock that the transaction has here is held until the context is cleared. The context then reuses the partition
+ *	 expression that an earlier one unpacked; a class that turns out to have no lock is read as in
+ *	 partition_load_pruning_context (). The caller of that may not have locked the class yet, as a foreign key
  *	 check has not when it looks for the partition of the referenced row.
  */
 int
@@ -4362,8 +4363,8 @@ partition_unpack_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * ma
  * pinfo (in/out) : pruning context read from the cache
  * master (in)	  : partition information of the root class
  *
- * Note: The expression goes back to the entry in partition_free_partition_predicate (), so the caller's lock on the class
- *	 keeps the entry until then (partition_load_pruning_context_of_locked_class).
+ * Note: The expression goes back to the entry in partition_free_partition_predicate (), so the lock on the class has to
+ *	 keep the entry until then: without a lock the context unpacks its own.
  */
 static int
 partition_take_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * master)
@@ -4373,9 +4374,12 @@ partition_take_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * mast
   int error;
   int i;
 
-#if defined (SERVER_MODE)
-  assert (lock_get_object_lock (&pinfo->root_oid, oid_Root_class_oid) != NULL_LOCK);
-#endif /* SERVER_MODE */
+  /* a plan does not lock what a subquery of ON DUPLICATE KEY UPDATE or of the INSERT of a MERGE reads (it is not in
+   * class_oid_list), and such a class gets its lock only when its scan is opened */
+  if (lock_get_object_lock (&pinfo->root_oid, oid_Root_class_oid) == NULL_LOCK)
+    {
+      return partition_load_partition_predicate (pinfo, master);
+    }
 
   pinfo->pred_slots =
     &pinfo->cache_entry->preds[(pinfo->thread_p->index * PARTITION_PRED_SLOTS_PER_THREAD) % PARTITION_PRED_SLOTS];
