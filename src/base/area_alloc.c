@@ -344,7 +344,7 @@ area_alloc_blockset (AREA * area)
 
   new_blockset->next = NULL;
   new_blockset->used_count = 0;
-  memset ((void *) new_blockset->items, 0, sizeof (sizeof (AREA_BLOCK *) * AREA_BLOCKSET_SIZE));
+  memset ((void *) new_blockset->items, 0, sizeof (new_blockset->items));
 
   return new_blockset;
 }
