@@ -244,6 +244,7 @@ extern "C"
   extern PT_NODE *pt_add_column_oid (PARSER_CONTEXT * parser, PT_NODE * stmt);
   extern PT_NODE *pt_add_row_classoid_name (PARSER_CONTEXT * parser, PT_NODE * statement, int server_op);
 
+  extern void pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern PT_NODE *pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern bool pt_is_locked_class_name (const char *name);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement);
@@ -842,6 +843,7 @@ extern "C"
   extern void pt_free_dblink_remote_cols (PARSER_CONTEXT * parser);
   extern int pt_check_dblink_column_alias (PARSER_CONTEXT * parser, PT_NODE * dblink);
   extern int pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name);
+  extern bool pt_dblink_is_remote_col_name (PT_NODE * dblink, const char *col_name);
   extern PT_DBLINK_VALUE_CLASS pt_dblink_dml_classify_value (PT_NODE * value, PT_NODE * target, PT_NODE * source);
   extern bool pt_dblink_type_is_unreadable (PT_TYPE_ENUM type);
   extern bool pt_dblink_dml_has_marked_literal (PT_NODE * value);
