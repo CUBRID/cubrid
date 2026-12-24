@@ -15157,7 +15157,8 @@ sfile_tracker_dump_file_list (THREAD_ENTRY *thread_p, unsigned int rid, char *re
   int buffer_size;
   int send_size;
   int invalid_only;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  int error;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
 
@@ -15180,15 +15181,26 @@ sfile_tracker_dump_file_list (THREAD_ENTRY *thread_p, unsigned int rid, char *re
       return;
     }
 
-  xfile_tracker_dump_file_list (thread_p, outfp, (bool) invalid_only);
-  file_size = ftell (outfp);
+  error = xfile_tracker_dump_file_list (thread_p, outfp, (bool) invalid_only);
+  if (error != NO_ERROR)
+    {
+      /* Send the error instead of a list cut short by it. */
+      (void) return_error_to_client (thread_p, rid);
+      file_size = 0;
+    }
+  else
+    {
+      file_size = ftell (outfp);
+    }
 
   /*
    * Send the file in pieces
    */
   rewind (outfp);
 
-  (void) or_pack_int (reply, (int) file_size);
+  /* the client reads the file size, then the error code (file_dump_file_list) */
+  ptr = or_pack_int (reply, (int) file_size);
+  (void) or_pack_errcode (ptr, error);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
   while (file_size > 0)
