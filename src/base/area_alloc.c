@@ -311,6 +311,7 @@ area_alloc_block (AREA * area)
       return NULL;
     }
 
+  placement_new (new_block);
   new_block->bitmap.init (LF_BITMAP_LIST_OF_CHUNKS, (int) area->alloc_count, LF_AREA_BITMAP_USAGE_RATIO);
   assert ((int) area->alloc_count == new_block->bitmap.entry_count);
 
@@ -437,7 +438,9 @@ area_alloc (AREA * area)
 
   if (area_insert_block (area, block) != NO_ERROR)
     {
-      block->bitmap.destroy ();
+      // *INDENT-OFF*
+      block->~area_block ();
+      // *INDENT-ON*
       free_and_init (block);
 
       pthread_mutex_unlock (&area->area_mutex);
@@ -611,7 +614,9 @@ area_flush (AREA * area)
 	{
 	  block = blockset->items[i];
 
-	  block->bitmap.destroy ();
+	  // *INDENT-OFF*
+	  block->~area_block ();
+	  // *INDENT-ON*
 	  free_and_init (block);
 	  blockset->items[i] = NULL;
 	}

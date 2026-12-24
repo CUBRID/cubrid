@@ -700,6 +700,7 @@ static int lock_initialize_tran_lock_table (void);
 static int lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index);
 static int lock_initialize_object_lock_structures (void);
 static int lock_initialize_deadlock_detection (void);
+static void lock_move_tran_lock_slot (LK_TRAN_LOCK * dest, LK_TRAN_LOCK * src, int tran_index);
 static int lock_expand_tran_lock_slots (int total_indices);
 static int lock_expand_twfg_node (int total_indices);
 static int lock_remove_resource (THREAD_ENTRY * thread_p, LK_RES * res_ptr);
@@ -1055,7 +1056,7 @@ lock_alloc_resource (void)
   LK_RES *res_ptr = (LK_RES *) malloc (sizeof (LK_RES));
   if (res_ptr != NULL)
     {
-      pthread_mutex_init (&(res_ptr->res_mutex), NULL);
+      placement_new (res_ptr);
     }
   return res_ptr;
 }
@@ -1066,7 +1067,7 @@ lock_dealloc_resource (void *res)
   LK_RES *res_ptr = (LK_RES *) res;
   if (res_ptr != NULL)
     {
-      pthread_mutex_destroy (&res_ptr->res_mutex);
+      res_ptr->~lk_res ();
       free (res_ptr);
       return NO_ERROR;
     }
@@ -1477,23 +1478,48 @@ lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
 
 #if defined(SERVER_MODE)
 /*
- * lock_expand_tran_lock_slots - Grow the transaction lock hold table in place
+ * lock_move_tran_lock_slot - Move the transaction lock hold entry of one transaction index to a grown table
+ *
+ * return: nothing
+ *
+ *   dest(out): its slot in the grown table, not initialized yet
+ *   src(in/out): its slot in the old table, only to be freed afterwards
+ *   tran_index(in): its transaction index
+ *
+ * Note: The plain members move, with the entry pool and the lists they own. A mutex and a lock_group cannot be moved,
+ *     so dest gets new ones. Nothing is lost: nobody holds or waits for a mutex, and no parallel section is open.
+ */
+static void
+lock_move_tran_lock_slot (LK_TRAN_LOCK * dest, LK_TRAN_LOCK * src, int tran_index)
+{
+  static_assert (offsetof (LK_TRAN_LOCK, group) + sizeof (src->group) == sizeof (LK_TRAN_LOCK),
+		 "group must stay the last member: the members before it are copied as bytes");
+
+  assert (!src->group.is_gated ());
+
+  memcpy ((void *) dest, src, offsetof (LK_TRAN_LOCK, group));
+  pthread_mutex_init (&dest->hold_mutex, NULL);
+  pthread_mutex_init (&dest->non2pl_mutex, NULL);
+  placement_new (&dest->group, tran_index);
+
+  pthread_mutex_destroy (&src->hold_mutex);
+  pthread_mutex_destroy (&src->non2pl_mutex);
+  (&src->group)->~lock_group ();
+}
+
+/*
+ * lock_expand_tran_lock_slots - Grow the transaction lock hold table
  *
  * return: error code
  *
  *   total_indices(in): new number of transaction indices
  *
- * Note: Growing in place moves the existing slots. Two things make that safe, and
+ * Note: Growing moves the existing slots. Two things make that safe, and
  *     both are properties of recovery: the expanding thread is the lock manager's
  *     only user, so no mutex in this table is held and none is waited on, and
  *     LK_ENTRY names its owner by tran_index rather than by a pointer into the
  *     table, so the hold lists lock_reacquire_crash_locks() has already rebuilt
  *     for the in-doubt 2PC branches still reach their slot.
- *
- *     Moving an initialized mutex is not portable - the Windows pthread_mutex_t
- *     carries a pointer to itself. qmgr_allocate_tran_entries() reallocs its own
- *     mutex-bearing table on this same notification path, so that limit belongs to
- *     the path rather than to this call.
  *
  *     The loop resumes from tran_lock_table_initialized_count and a slot is
  *     counted only once complete, so a call after a partial failure does not lay
@@ -1506,13 +1532,19 @@ lock_expand_tran_lock_slots (int total_indices)
   int i;			/* loop variable */
   int error_code;
 
-  new_table = (LK_TRAN_LOCK *) realloc (lk_Gl.tran_lock_table, SIZEOF_LK_TRAN_LOCK * total_indices);
+  new_table = (LK_TRAN_LOCK *) malloc (SIZEOF_LK_TRAN_LOCK * total_indices);
   if (new_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      (size_t) (SIZEOF_LK_TRAN_LOCK * total_indices));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+
+  for (i = 0; i < lk_Gl.init_state.tran_lock_table_initialized_count; i++)
+    {
+      lock_move_tran_lock_slot (&new_table[i], &lk_Gl.tran_lock_table[i], i);
+    }
+  free_and_init (lk_Gl.tran_lock_table);
   lk_Gl.tran_lock_table = new_table;
 
   for (i = lk_Gl.init_state.tran_lock_table_initialized_count; i < total_indices; i++)
@@ -7207,8 +7239,8 @@ lock_initialize (void)
  *     logtb_expand_trantable() grows the transaction table past it during
  *     recovery; without this the lock manager reads past tran_lock_table.
  *
- *     Growing means realloc, and LK_TRAN_LOCK embeds pthread_mutex_t, so the
- *     mutexes move. That is safe only because the expanding thread is the sole
+ *     Growing moves the slots of tran_lock_table and gives them new mutexes.
+ *     That is safe only because the expanding thread is the sole
  *     user of the lock manager during recovery - client workers and most daemons
  *     do not exist yet, and the two that do self-gate while the server boots.
  *     The assert below pins the phase this rests on. lock_expand_tran_lock_slots()

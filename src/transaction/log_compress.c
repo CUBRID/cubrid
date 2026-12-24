@@ -317,13 +317,11 @@ log_zip_alloc (LOG_ZIP_SIZE_T size)
 
       return NULL;
     }
-  log_zip->data_length = 0;
-  log_zip->buf_size = 0;
-  log_zip->log_data = nullptr;
+  placement_new (log_zip);
 
   if (!log_zip_realloc_if_needed (*log_zip, size))
     {
-      free_and_init (log_zip);
+      log_zip_free (log_zip);
       return nullptr;
     }
 
@@ -349,5 +347,8 @@ log_zip_free (LOG_ZIP * log_zip)
 {
   assert (log_zip != NULL);
   log_zip_free_data (*log_zip);
+  // *INDENT-OFF*
+  log_zip->~log_zip ();
+  // *INDENT-ON*
   free_and_init (log_zip);
 }
