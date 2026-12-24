@@ -3777,6 +3777,22 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 	  goto error;
 	}
 
+      /* The pages written above must be on disk before the nxio_lsa page is. Until a sync, the OS and the device may
+       * write the pages in any order; if only the nxio_lsa page survived a power loss, its records would lead the
+       * recovery into a slot still holding a page of the previous round of the active log. Same condition as the sync
+       * below, which alone counts the syncs. */
+      if (need_sync
+	  && (prm_get_integer_value (PRM_ID_SUPPRESS_FSYNC) == 0
+	      || (log_Stat.total_sync_count % prm_get_integer_value (PRM_ID_SUPPRESS_FSYNC) == 0)))
+	{
+	  /* System volume. No need to sync DWB. */
+	  if (fileio_synchronize (thread_p, log_Gl.append.vdes, log_Name_active, false) == NULL_VOLDES)
+	    {
+	      error_code = ER_FAILED;
+	      goto error;
+	    }
+	}
+
       logpb_write_page_to_disk (thread_p, bufptr->logpage, bufptr->pageid);
       need_sync = true;
       bufptr->dirty = false;
