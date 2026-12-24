@@ -58,6 +58,7 @@
 
 // c headers
 #include <errno.h>
+#include <fcntl.h>
 #if defined (SOLARIS)
 #include <netdb.h>
 #endif /* SOLARIS */
@@ -383,7 +384,6 @@ static void er_event_close (FILE * pipe);
 static void er_event_end_broken_pipe (FILE * pipe);
 static FILE *er_event (void);
 static int er_event_init (void);
-static void er_event_final (void);
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
 static void er_set_access_log_filename (void);
@@ -615,6 +615,12 @@ er_event_init (void)
       return ER_EV_CONNECT_HANDLER;
     }
 
+#if !defined(WINDOWS)
+  /* The handler ends when the pipe is closed. A program that this process starts later, such as cub_pl, must not keep
+   * it open. */
+  (void) fcntl (fileno (er_Event_pipe), F_SETFD, FD_CLOEXEC);
+#endif /* not WINDOWS */
+
   if (er_Hasalready_initiated)
     {
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_EV_STARTED, 0);
@@ -635,9 +641,13 @@ er_event_init (void)
 }
 
 /*
- * er_event_final
+ * er_event_final - tell the event handler that the process stops, and close the pipe to it
+ *   return: none
+ *
+ * Note: it sets an error, which needs the error context of the thread. er_final () calls this function too, but the
+ *	 server destroys its thread entries before that, so it calls this function first.
  */
-static void
+void
 er_event_final (void)
 {
   const char *msg;
