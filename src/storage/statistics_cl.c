@@ -41,7 +41,32 @@
 static CLASS_STATS *stats_client_unpack_statistics (char *buffer);
 
 /*
- * stats_get_statistics () - Get class statistics
+ * stats_get_statistics () - Get class statistics for a caller that goes on without them when they cannot be read now
+ *   return: error code
+ *   classoid(in): OID of the class
+ *   timestamp(in):
+ *   stats_p(out): NULL also when the client has the latest ones
+ */
+int
+stats_get_statistics (OID * class_oid_p, unsigned int time_stamp, CLASS_STATS ** stats_p)
+{
+  int error;
+
+  er_stack_push ();
+  error = stats_get_statistics_or_error (class_oid_p, time_stamp, stats_p);
+  if ((error == ER_UPDATE_STAT_CANNOT_GET_LOCK || error == ER_HEAP_UNKNOWN_OBJECT) && er_errid () == error)
+    {
+      /* UPDATE STATISTICS writes them now, or the class was dropped */
+      er_stack_pop ();
+      return NO_ERROR;
+    }
+  er_stack_pop_and_keep_error ();
+
+  return error;
+}
+
+/*
+ * stats_get_statistics_or_error () - Get class statistics
  *   return: error code
  *   classoid(in): OID of the class
  *   timestamp(in):
@@ -53,23 +78,14 @@ static CLASS_STATS *stats_client_unpack_statistics (char *buffer);
  *       worry about the communication buffer.)
  */
 int
-stats_get_statistics (OID * class_oid_p, unsigned int time_stamp, CLASS_STATS ** stats_p)
+stats_get_statistics_or_error (OID * class_oid_p, unsigned int time_stamp, CLASS_STATS ** stats_p)
 {
   char *buffer_p = NULL;
   int length = -1;
   int error;
   *stats_p = NULL;
 
-  er_stack_push ();
   error = stats_get_statistics_from_server (class_oid_p, time_stamp, &length, &buffer_p);
-  if ((error == ER_UPDATE_STAT_CANNOT_GET_LOCK || error == ER_HEAP_UNKNOWN_OBJECT) && er_errid () == error)
-    {
-      /* UPDATE STATISTICS writes them now, or the class was dropped: they are advice, the caller goes on without them */
-      er_stack_pop ();
-      return NO_ERROR;
-    }
-  er_stack_pop_and_keep_error ();
-
   if (error == NO_ERROR && buffer_p != NULL)
     {
       assert (length > 0);
