@@ -907,6 +907,9 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 	  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
 						  LOADDB_MSG_FK_NOT_CHECKED));
 	  util_log_write_errstr ("%s\n", db_error_string (3));
+	  /* the index and trigger files may be loaded next: do not keep the locks of the check for them. Abort only after
+	   * the error is printed, as it clears the error */
+	  (void) db_abort_transaction ();
 	  if (interrupt_query)
 	    {
 	      status = 3;
@@ -2593,6 +2596,8 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
  *    loaded_classes(in): the names of the classes, which may repeat
  *    is_violated(out): set when a foreign key is violated and its error is not ignored by the error control file
  *
+ * Note: on an error, the caller must abort the transaction once it has printed the error.
+ *
  * Note: the optimizer takes a declared foreign key as true and drops the join to the parent, so a row without a parent
  *       makes query results wrong. The rows are committed by now and are kept. The whole table is checked, as nothing
  *       tells the rows of this load from the others.
@@ -2669,14 +2674,7 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
 	  i++;
 	}
     }
-  if (error != NO_ERROR)
-    {
-      /* the index and trigger files may be loaded next: do not keep the locks of the check for them */
-      er_stack_push ();
-      (void) db_abort_transaction ();
-      er_stack_pop ();
-    }
-  else if (interrupt_query)
+  if (error == NO_ERROR && interrupt_query)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
       error = ER_INTERRUPTED;
