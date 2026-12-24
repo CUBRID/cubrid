@@ -729,6 +729,21 @@ namespace test_packing
     }
 
     static int
+    case_caller_error_is_kept ()
+    {
+      /* the caller stops the unpacker for its own failure: nothing more is read and the error stays the caller's */
+      alignas (8) char raw[8];
+      OR_PUT_INT (raw, 77);
+      OR_PUT_INT (raw + 4, 78);
+      cubpacking::unpacker up (raw, sizeof (raw));
+      up.set_error (ER_OUT_OF_VIRTUAL_MEMORY);
+      int i = -1;
+      up.unpack_int (i);
+      up.set_error ();
+      return up.has_error () && i == 0 && up.get_error_code () == ER_OUT_OF_VIRTUAL_MEMORY ? 0 : 1;
+    }
+
+    static int
     run_case (const char *name, int (*fn) ())
     {
       pid_t pid = fork ();
@@ -806,6 +821,7 @@ namespace test_packing
 				   malformed::case_load_args_repartition_count_huge);
     failed += malformed::run_case ("buffer_length_negative", malformed::case_buffer_length_negative);
     failed += malformed::run_case ("c_string_longer_than_buffer", malformed::case_c_string_longer_than_buffer);
+    failed += malformed::run_case ("caller_error_is_kept", malformed::case_caller_error_is_kept);
     return failed == 0 ? NO_ERROR : ER_FAILED;
 #endif /* WINDOWS */
   }
