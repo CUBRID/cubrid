@@ -98,7 +98,7 @@ class server_monitor
 				const std::string &server_name);
     void remove_server_entry (const std::string &server_name);
     void revive_server (const std::string &server_name, int pid);
-    int try_revive_server (const std::string &exec_path, char *const *argv);
+    int try_revive_server (const std::string &exec_path, char *const *argv, bool &exec_failed);
     void check_server_revived (const std::string &server_name, int pid);
     void shutdown_server (const std::string &server_name);
 

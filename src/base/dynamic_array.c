@@ -88,6 +88,19 @@ da_add (dynamic_array * da, const void *data)
 }
 
 int
+da_pop (dynamic_array * da)
+{
+  if (da == NULL || da->max < 0)
+    {
+      return ER_FAILED;
+    }
+
+  memset (&(da->array[da->max * da->len]), 0, da->len);
+  da->max--;
+  return NO_ERROR;
+}
+
+int
 da_put (dynamic_array * da, int pos, const void *data)
 {
   if (pos >= da->count && da_expand (da, pos) != NO_ERROR)

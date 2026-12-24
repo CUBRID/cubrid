@@ -18,6 +18,7 @@ EXPORTS
     da_create
     da_destroy
     da_add
+    da_pop
     da_put
     da_get
     da_size
