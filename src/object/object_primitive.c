@@ -11625,7 +11625,7 @@ mr_writeval_string_internal (OR_BUF * buf, DB_VALUE * value, int align)
       if (!DB_TRIED_COMPRESSION (value))
 	{
 	  /* It means that the value has never passed through a compression process. */
-	  (void) pr_do_db_value_string_compression (value);
+	  rc = pr_do_db_value_string_compression (value);
 	}
 
       if (rc != NO_ERROR)
@@ -12947,7 +12947,7 @@ mr_writeval_char_internal (OR_BUF * buf, DB_VALUE * value, int align)
       if (!DB_TRIED_COMPRESSION (value))
 	{
 	  /* It means that the value has never passed through a compression process. */
-	  (void) pr_do_db_value_string_compression (value);
+	  rc = pr_do_db_value_string_compression (value);
 	}
 
       if (rc != NO_ERROR)

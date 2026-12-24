@@ -8985,7 +8985,7 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	}
 
 #if defined(ENABLE_UNUSED_FUNCTION)
-      if (isold_object == false)
+      if (update_context.is_logical_old == false)
 	{
 	  locator_increase_catalog_count (thread_p, class_oid);
 	}
