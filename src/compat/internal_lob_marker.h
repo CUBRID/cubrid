@@ -525,6 +525,14 @@ class internal_lob_issued_locators
 };
 // *INDENT-ON*
 
+/* A LOB value of at most this many bytes goes over the network as a VARCHAR or VARBIT of its size does, not as a
+ * stream: the result of CLOB_TO_CHAR ()/BLOB_TO_BIT (), a value read by its locator, a DML parameter. */
+#define INTERNAL_LOB_NO_STREAM_MAX (64 * 1024)
+
+/* bounds of one NET_SERVER_INTERNAL_LOB_READ: locators it names, content bytes it returns */
+#define INTERNAL_LOB_READ_MAX_COUNT 1024
+#define INTERNAL_LOB_READ_MAX_BYTES (1024 * 1024)
+
 /* NET_SERVER_INTERNAL_LOB_ISSUED operations */
 #define INTERNAL_LOB_ISSUED_KEEP 0	/* add the keys to the session's copy */
 #define INTERNAL_LOB_ISSUED_FIND 1	/* is the one key in it? */
