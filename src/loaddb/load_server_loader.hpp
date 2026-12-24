@@ -108,11 +108,14 @@ namespace cubload
       int sink_heap (const attribute &attr, db_value &val);
       bool report_value_error ();
       int process_generic_constant (constant_type *cons, const attribute &attr, bool is_element);
+      int process_internal_lob_constant (constant_type *cons, const attribute &attr);
       int process_collection_constant (constant_type *cons, const attribute &attr);
       int process_binary_value (binary_row_reader &reader, const binary_column &col, const attribute &attr);
 
       void clear_db_values ();
       db_value &get_attribute_db_value (size_t attr_index);
+      int prepare_record (heap_pending_record &record);
+      int choose_internal_lob_partition (heap_pending_record &record, int &partition_pos);
 
       void start_scancache (const OID &class_oid);
       void stop_scancache ();
@@ -147,6 +150,11 @@ namespace cubload
       bool m_pcontext_loaded;
       // the target class is a partitioned class, whose rows are routed to its partitions
       bool m_is_partitioned_class;
+      // m_is_partitioned_class and the class has a BLOB or CLOB attribute: a row's partition is chosen before its
+      // record is built, which stores the Internal LOB values in the LOB file of that partition
+      bool m_routes_internal_lobs;
+      // the class has a BLOB or CLOB attribute
+      bool m_has_internal_lobs;
       // position in m_pcontext of the partition a row is checked against first when it is routed, or -1 (see
       // class_entry::get_first_partition_oid)
       int m_first_partition_pos;

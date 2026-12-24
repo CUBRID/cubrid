@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -220,6 +219,7 @@ namespace cubthread
     , m_slot_count (0)
     , m_target_count (0)
     , m_wait_queue ()
+    , m_slotless_wait_count (0)
     , m_mutex (&mtx)
   {
   }
@@ -648,6 +648,25 @@ namespace cubthread
     return give_to_waiter (std::move (slot), ulock);
   }
 
+  void
+  concurrency_slot_pool::begin_slotless_wait ()
+  {
+    m_slotless_wait_count.fetch_add (1);
+  }
+
+  void
+  concurrency_slot_pool::end_slotless_wait ()
+  {
+    [[maybe_unused]] std::size_t previous = m_slotless_wait_count.fetch_sub (1);
+    assert (previous > 0);
+  }
+
+  std::size_t
+  concurrency_slot_pool::slotless_wait_count () const
+  {
+    return m_slotless_wait_count.load ();
+  }
+
   const void *
   concurrency_slot_pool::get_parent ()
   {
@@ -745,7 +764,6 @@ namespace cubthread
 
       void wakeup_workers (void *identifier, std::vector<concurrency_slot_subscriber *> &subs);
 
-      void tune_parameters (std::size_t &max_request_concurrency, std::size_t &max_request_worker);
       void check_and_propagate_parameters ();
 
       concurrency_slot_publisher *m_publisher;
@@ -770,7 +788,7 @@ namespace cubthread
   {
     // 1. apply concurrency parameter changes at runtime.
     // 2. hand free slots of other cores to entries waiting to take a slot again.
-    // 3. check whether queued work has stopped making progress.
+    // 3. start queued tasks that others may depend on, and check whether queued work has stopped making progress.
     // 4. traverse all entries and steal the concurrency slot from any entry
     //    whose wait time exceeds the threshold. (identifier = worker pool pointer)
     // 5. take the slots from cores which has them over threshold time.
@@ -904,6 +922,7 @@ namespace cubthread
 	    {
 	      slot_demand--;
 	    }
+	  thread_ref.m_slot->get_holder_pool ()->begin_slotless_wait ();
 	  slots.emplace_back (std::move (thread_ref.m_slot));
 	  thread_ref.m_slot = nullptr;
 
@@ -1011,12 +1030,9 @@ namespace cubthread
   }
 
   void
-  concurrency_slot_daemon_task::tune_parameters (std::size_t &max_request_concurrency,
-      std::size_t &max_request_worker)
+  tune_request_parameters (std::size_t core_count, std::size_t max_client_count, std::size_t &max_request_concurrency,
+			   std::size_t &max_request_worker)
   {
-    std::size_t core_count = system_core_count ();
-    std::size_t max_client_count = CSS_MAX_CLIENT_COUNT;
-
     max_request_concurrency = std::min (std::max (max_request_concurrency, core_count), max_client_count);
     max_request_worker = std::min (std::max (max_request_worker, core_count), max_client_count);
     if (max_request_worker < max_request_concurrency)
@@ -1034,17 +1050,22 @@ namespace cubthread
     if (max_request_concurrency != m_max_request_concurrency ||
 	max_request_worker != m_max_request_worker)
       {
-	tune_parameters (max_request_concurrency, max_request_worker);
+	tune_request_parameters (system_core_count (), CSS_MAX_CLIENT_COUNT, max_request_concurrency,
+				 max_request_worker);
 
-	// propagate
-	css_set_max_concurrency_and_workers (max_request_concurrency, max_request_worker);
-
-	// set
+	// set: also when the tuned values are the applied ones, so that the parameters show them again
 	prm_set_integer_value (PRM_ID_MAX_REQUEST_CONCURRENCY, max_request_concurrency);
 	prm_set_integer_value (PRM_ID_MAX_REQUEST_WORKER, max_request_worker);
 
-	m_max_request_concurrency = max_request_concurrency;
-	m_max_request_worker = max_request_worker;
+	// propagate only a change: adjusting the pool resets its stall and queue expansion state
+	if (max_request_concurrency != m_max_request_concurrency ||
+	    max_request_worker != m_max_request_worker)
+	  {
+	    css_set_max_concurrency_and_workers (max_request_concurrency, max_request_worker);
+
+	    m_max_request_concurrency = max_request_concurrency;
+	    m_max_request_worker = max_request_worker;
+	  }
       }
   }
 

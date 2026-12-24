@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -397,6 +396,11 @@ namespace parallel_query_execute
     if (xasl->outptr_list)
       {
 	check_regu_var_list (xasl->outptr_list->valptrp);
+      }
+    if (xasl->ordby_post_outptr_list)
+      {
+	/* CBRD-28839: the output items evaluated after the sort */
+	check_regu_var_list (xasl->ordby_post_outptr_list->valptrp);
       }
     for (spec_list = xasl->spec_list; spec_list != nullptr; spec_list = spec_list->next)
       {

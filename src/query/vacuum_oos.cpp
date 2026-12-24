@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -29,6 +28,7 @@
 #include "log_impl.h"
 #include "log_manager.h"
 #include "memory_alloc.h"
+#include "object_domain.h"
 #include "object_representation.h"
 #include "oid.h"
 #include "oos_file.hpp"
@@ -36,48 +36,24 @@
 #include "vacuum.h"
 
 #include <algorithm>
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+#include <atomic>
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 #include <cstring>
 #include <new>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-/*
- * vacuum_oos_reclaim_empty_pages () - Reclaim the pages a batch of OOS reclaims emptied (fast path).
- *   Only ER_INTERRUPTED is propagated; other failures are absorbed (the pages stay allocated,
- *   in the file's emptied-page set for the next growth).
- *
- * return                 : NO_ERROR or ER_INTERRUPTED.
- * thread_p (in)          : Thread entry.
- * oos_vfid (in)          : OOS file the pages belong to.
- * emptied_pages (in/out) : Pages the reclaims emptied; cleared on return.
- *
- * Call it after unfixing the heap page: page deallocation takes the OOS file header latch.
- */
-int
-vacuum_oos_reclaim_empty_pages (THREAD_ENTRY *thread_p, const VFID *oos_vfid,
-				VACUUM_OOS_EMPTIED_PAGES *emptied_pages)
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+static std::atomic<void (*) (THREAD_ENTRY *thread_p, const OID *owner_oid)> vacuum_Oos_test_reclaim_intent_hook { NULL };
+
+void
+vacuum_oos_test_set_reclaim_intent_hook (void (*hook) (THREAD_ENTRY *thread_p, const OID *owner_oid))
 {
-  assert (oos_vfid != NULL && !VFID_ISNULL (oos_vfid));
-  assert (emptied_pages != NULL);
-
-  int error_code = oos_reclaim_empty_pages (thread_p, *oos_vfid, *emptied_pages);
-  emptied_pages->clear ();
-
-  if (error_code == ER_INTERRUPTED)
-    {
-      return error_code;
-    }
-  if (error_code != NO_ERROR)
-    {
-      vacuum_er_log_warning (VACUUM_ER_LOG_HEAP,
-			     "Could not reclaim empty OOS pages of file %d|%d (error %d); "
-			     "leaving them for a later cycle.",
-			     VFID_AS_ARGS (oos_vfid), error_code);
-      er_clear ();
-    }
-  return NO_ERROR;
+  vacuum_Oos_test_reclaim_intent_hook = hook;
 }
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 /*
  * vacuum_oos_find_vfid_for_heap_record () - Look up the heap's OOS file the first time it is needed, waiting for
@@ -88,13 +64,15 @@ vacuum_oos_reclaim_empty_pages (THREAD_ENTRY *thread_p, const VFID *oos_vfid,
  * thread_p (in)     : Thread entry.
  * hfid (in)         : Heap file of the record being vacuumed.
  * record (in)       : The record's data.
- * oos_vfid (in/out) : The caller's OOS file id. Left alone if already found, filled in on success (VFID_NULL when the
- *                     heap has no OOS file), set to VFID_NULL on error.
+ * oos_vfid (in/out) : The caller's OOS file id. Filled in on success (VFID_NULL when the heap has no OOS file), set
+ *                     to VFID_NULL on error.
+ * internal_lob_vfid (in/out) : The same for the heap's internal LOB file.
  */
 int
-vacuum_oos_find_vfid_for_heap_record (THREAD_ENTRY *thread_p, const HFID *hfid, const RECDES *record, VFID *oos_vfid)
+vacuum_oos_find_vfid_for_heap_record (THREAD_ENTRY *thread_p, const HFID *hfid, const RECDES *record, VFID *oos_vfid,
+				      VFID *internal_lob_vfid)
 {
-  if (!VFID_ISNULL (oos_vfid) || !heap_recdes_contains_oos (record))
+  if (!heap_recdes_contains_oos (record))
     {
       return NO_ERROR;
     }
@@ -103,7 +81,7 @@ vacuum_oos_find_vfid_for_heap_record (THREAD_ENTRY *thread_p, const HFID *hfid, 
   if (FI_INSERTED (FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT))
     {
       /* A latch timeout stops debug builds in pgbuf_timed_sleep, so a busy header fails here at once instead. */
-      found = heap_oos_find_vfid_nowait (thread_p, hfid, oos_vfid);
+      found = heap_oos_find_both_vfids_nowait (thread_p, hfid, oos_vfid, internal_lob_vfid);
       if (!found)
 	{
 	  VPID header_vpid = { hfid->hpgid, hfid->vfid.volid };
@@ -112,7 +90,7 @@ vacuum_oos_find_vfid_for_heap_record (THREAD_ENTRY *thread_p, const HFID *hfid, 
     }
   else
     {
-      found = heap_oos_find_vfid (thread_p, hfid, oos_vfid, false);
+      found = heap_oos_find_both_vfids (thread_p, hfid, oos_vfid, internal_lob_vfid);
     }
   if (found)
     {
@@ -122,6 +100,7 @@ vacuum_oos_find_vfid_for_heap_record (THREAD_ENTRY *thread_p, const HFID *hfid, 
   int error_code;
   ASSERT_ERROR_AND_SET (error_code);
   VFID_SET_NULL (oos_vfid);
+  VFID_SET_NULL (internal_lob_vfid);
   return error_code;
 }
 
@@ -158,23 +137,21 @@ vacuum_oos_report_missing_oos_file (const HFID *hfid, const RECDES *record, PGSL
  *   PRECONDITION: the caller has an open sysop that also removes the heap record. Its commit runs the
  *   reclaim; its abort discards the intent along with the heap change, so no chunk delete is ever undone
  *   (ADR-0008, CBRD-27781). The only caller, vacuum_heap_record, commits that sysop through
- *   vacuum_oos_sysop_commit_collecting_emptied_pages, which releases the record's heap pages before the reclaim
- *   runs.
+ *   vacuum_heap_commit_oos_sysop, which releases the record's heap pages before the reclaim runs.
  *
  * return	  : Error code.
  * thread_p (in)  : Thread entry.
- * oos_vfid (in)  : OOS file of the record's heap (must be valid).
+ * oos_vfid (in)  : OOS file of the record's heap (needed when the record has an ordinary OOS chain).
  * record (in)	  : Heap record whose OOS references are reclaimed.
  * owner_oid (in) : The record's OID, for diagnostics.
+ * internal_lob_vfid (in) : internal LOB file of the heap (needed when the record has an internal LOB chain).
  */
 int
 vacuum_heap_oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID *oos_vfid, const RECDES *record,
-				    const OID *owner_oid)
+				    const OID *owner_oid, const VFID *internal_lob_vfid)
 {
-  assert (!VFID_ISNULL (oos_vfid));
-
-  OOS_REF_VECTOR oos_refs;
-  int error_code = heap_recdes_get_oos_refs (record, oos_refs);
+  HEAP_OOS_REFERENCE_VECTOR references;
+  int error_code = heap_recdes_get_oos_references (thread_p, record, references);
   if (error_code != NO_ERROR)
     {
       if (error_code != ER_OUT_OF_VIRTUAL_MEMORY)
@@ -185,38 +162,68 @@ vacuum_heap_oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID *oos_vfid
     }
   assert (LOG_FIND_CURRENT_TDES (thread_p)->is_under_sysop ());
 
-  /* Sort by head OID so the reclaim visits nearby pages back to back. */
-  std::sort (oos_refs.begin (), oos_refs.end (), [] (const oos_chain_ref &a, const oos_chain_ref &b)
-  {
-    return oid_compare (&a.head_oid, &b.head_oid) < 0;
-  });
-
-  error_code = oos_log_reclaim_intent (thread_p, *oos_vfid, *owner_oid, 0, "vacuum remove", oos_refs);
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  void (*intent_hook) (THREAD_ENTRY *, const OID *) = vacuum_Oos_test_reclaim_intent_hook.load ();
+  if (intent_hook != NULL)
+    {
+      intent_hook (thread_p, owner_oid);
+    }
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+  error_code = FI_TEST (thread_p, FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL, FI_INIT_STATE);
   if (error_code != NO_ERROR)
     {
-      vacuum_er_log_error (VACUUM_ER_LOG_HEAP, "Failed to record the OOS reclaim of record %d|%d|%d.",
-			   OID_AS_ARGS (owner_oid));
+      /* once per thread entry, so that the rerun of the log block succeeds */
+      FI_SET (thread_p, FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL, FI_INIT_STATE + 1);
+      return error_code;
     }
-  return error_code;
-}
 
-/*
- * vacuum_oos_sysop_commit_collecting_emptied_pages () - Commit vacuum's sysop and collect the OOS pages its
- *   reclaim postpones emptied, for the fast path after the heap page is unfixed.
- *
- * thread_p (in)	   : Thread entry.
- * release_heap_pages (in) : Unfixes the heap pages of the removed record. It runs once the sysop can no longer be
- *			     rolled back and before the reclaim postpones run, so the reclaim of a long chain makes no
- *			     transaction wait for those pages (CBRD-28022).
- * release_arg (in)	   : Argument of release_heap_pages.
- * emptied_pages (in/out)  : The pages are appended, each once.
- */
-void
-vacuum_oos_sysop_commit_collecting_emptied_pages (THREAD_ENTRY *thread_p, LOG_SYSOP_RELEASE_FUNC release_heap_pages,
-    void *release_arg, VACUUM_OOS_EMPTIED_PAGES *emptied_pages)
-{
-  oos_emptied_page_sink sink (*emptied_pages);
-  log_sysop_commit_and_release (thread_p, release_heap_pages, release_arg);
+  /* one intent per file: internal LOB chains live in the heap's internal LOB file */
+  OOS_REF_VECTOR oos_refs;
+  OOS_REF_VECTOR lob_refs;
+  try
+    {
+      for (const HEAP_OOS_REFERENCE &reference : references)
+	{
+	  (TP_IS_LOB_TYPE (reference.type) ? lob_refs : oos_refs).push_back (reference.ref);
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, references.size () * sizeof (oos_chain_ref));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  const VFID *vfids[2] = { oos_vfid, internal_lob_vfid };
+  OOS_REF_VECTOR *refs[2] = { &oos_refs, &lob_refs };
+  for (int i = 0; i < 2; i++)
+    {
+      if (refs[i]->empty ())
+	{
+	  continue;
+	}
+      if (vfids[i] == NULL || VFID_ISNULL (vfids[i]))
+	{
+	  vacuum_er_log_error (VACUUM_ER_LOG_HEAP, "%s reference %d|%d|%d without its file; skipped (bounded leak)",
+			       i == 0 ? "OOS" : "LOB", OID_AS_ARGS (&refs[i]->front ().head_oid));
+	  assert (false);
+	  continue;
+	}
+
+      /* Sort by head OID so the reclaim visits nearby pages back to back. */
+      std::sort (refs[i]->begin (), refs[i]->end (), [] (const oos_chain_ref &a, const oos_chain_ref &b)
+      {
+	return oid_compare (&a.head_oid, &b.head_oid) < 0;
+      });
+
+      error_code = oos_log_reclaim_intent (thread_p, *vfids[i], *owner_oid, 0, "vacuum remove", *refs[i]);
+      if (error_code != NO_ERROR)
+	{
+	  vacuum_er_log_error (VACUUM_ER_LOG_HEAP, "Failed to record the OOS reclaim of record %d|%d|%d.",
+			       OID_AS_ARGS (owner_oid));
+	  return error_code;
+	}
+    }
+  return NO_ERROR;
 }
 
 /*
@@ -243,8 +250,7 @@ vacuum_oos_defer_heap (VACUUM_OOS_DEFERRED_HEAPS *deferred_heaps, const VFID &he
 }
 
 /*
- * vacuum_oos_reclaim_notified_chains () - Reclaim the chains one RVOOS_NOTIFY_VACUUM record names, then
- *   return the pages it emptied to the file manager.
+ * vacuum_oos_reclaim_notified_chains () - Reclaim the chains one RVOOS_NOTIFY_VACUUM record names.
  *
  * return	       : NO_ERROR; ER_INTERRUPTED on shutdown (the block is processed again after restart); or, on a
  *			 vacuum worker, ER_VACUUM_OOS_LOOKUP_DEFERRED when the heap header lookup for the OOS file failed,
@@ -267,14 +273,11 @@ int
 vacuum_oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *undo_data, int undo_data_size,
 				    VACUUM_OOS_DEFERRED_HEAPS *deferred_heaps)
 {
-  VFID oos_vfid = VFID_INITIALIZER;
   HFID heap_hfid = HFID_INITIALIZER;
-  VACUUM_OOS_EMPTIED_PAGES emptied_pages;
   /* Only a vacuum worker's block runs again; elsewhere a timed-out wait still stops the server. */
   const bool is_worker = vacuum_is_thread_vacuum_worker (thread_p);
   int error_code =
-	  oos_reclaim_notified_chains (thread_p, undo_data, undo_data_size, &oos_vfid, &heap_hfid, &emptied_pages,
-				       deferred_heaps, is_worker);
+	  oos_reclaim_notified_chains (thread_p, undo_data, undo_data_size, &heap_hfid, deferred_heaps, is_worker);
   if (error_code != NO_ERROR)
     {
       if (error_code == ER_VACUUM_OOS_RECLAIM_DEFERRED)
@@ -291,11 +294,6 @@ vacuum_oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *undo_dat
 	  error_code = ER_VACUUM_OOS_LOOKUP_DEFERRED;
 	  vacuum_oos_defer_heap (deferred_heaps, heap_hfid.vfid);
 	}
-      return error_code;
     }
-  if (emptied_pages.empty ())
-    {
-      return NO_ERROR;
-    }
-  return vacuum_oos_reclaim_empty_pages (thread_p, &oos_vfid, &emptied_pages);
+  return error_code;
 }

@@ -284,8 +284,11 @@ namespace cubpl
   int
   execution_stack::check_interrupt ()
   {
+    LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (m_thread_p);
+    INT64 now;
     session *sess = get_session ();
-    if (sess == nullptr || (!sess->is_call_deadline_passed () && !sess->is_interrupted ()))
+    if (sess == nullptr || (!sess->is_call_deadline_passed () && !sess->is_interrupted ()
+			    && (tdes == nullptr || !logtb_is_query_deadline_passed (tdes, &now))))
       {
 	return NO_ERROR;
       }
