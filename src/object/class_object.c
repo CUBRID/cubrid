@@ -149,6 +149,11 @@ static int classobj_repattribute_size (void);
 static int classobj_representation_size (SM_REPRESENTATION * rep);
 static int classobj_query_spec_size (SM_QUERY_SPEC * query_spec);
 static void classobj_insert_ordered_attribute (SM_ATTRIBUTE ** attlist, SM_ATTRIBUTE * att);
+static int classobj_attribute_name_cmp (const void *p1, const void *p2);
+static int classobj_attribute_name_bsearch_cmp (const void *key, const void *element);
+static SM_ATTRIBUTE **classobj_build_attribute_name_index (SM_ATTRIBUTE * list, int count);
+static SM_ATTRIBUTE *classobj_find_attribute_in_list (SM_ATTRIBUTE * list, SM_ATTRIBUTE ** index, int count,
+						      const char *name);
 static SM_REPRESENTATION *classobj_capture_representation (SM_CLASS * class_);
 static void classobj_repoint_constraint_attributes (SM_CLASS * class_, SM_ATTRIBUTE * atts, SM_ATTRIBUTE * shared_atts,
 						    SM_ATTRIBUTE * class_atts);
@@ -6781,6 +6786,7 @@ classobj_make_class (const char *name)
   class_->object_size = 0;
   class_->att_count = 0;
   class_->attributes = NULL;
+  class_->attributes_by_name = NULL;
   class_->shared_count = 0;
   class_->shared = NULL;
   class_->class_attribute_count = 0;
@@ -6873,6 +6879,7 @@ classobj_free_class (SM_CLASS * class_)
   ws_list_free_and_init (class_->resolutions, classobj_free_resolution);
   ws_list_free_and_init (class_->partition, classobj_free_partition_info);
 
+  db_ws_free_and_init (class_->attributes_by_name);
   classobj_free_threaded_array_and_init (class_->attributes, classobj_clear_attribute);
   classobj_free_threaded_array_and_init (class_->shared, classobj_clear_attribute);
   classobj_free_threaded_array_and_init (class_->class_attributes, classobj_clear_attribute);
@@ -6965,6 +6972,11 @@ classobj_class_size (SM_CLASS * class_)
   for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
     {
       size += classobj_attribute_size (att);
+    }
+
+  if (class_->attributes_by_name != NULL)
+    {
+      size += sizeof (SM_ATTRIBUTE *) * class_->att_count;
     }
 
   for (att = class_->shared; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
@@ -7118,6 +7130,10 @@ classobj_fixup_loaded_class (SM_CLASS * class_)
     {
       meth->order = i;
     }
+
+  /* Build the name-sorted index before anything below looks up an attribute by name (constraint caching does). */
+  assert (class_->attributes_by_name == NULL);
+  class_->attributes_by_name = classobj_build_attribute_name_index (class_->attributes, class_->att_count);
 
   if (!class_->dont_decache_constraints_or_flush)
     {
@@ -7537,6 +7553,7 @@ classobj_install_template (SM_CLASS * class_, SM_TEMPLATE * flat, int saverep)
     }
 
   /* install attribute/method lists */
+  db_ws_free_and_init (class_->attributes_by_name);
   classobj_free_threaded_array ((DB_LIST *) class_->attributes, (LFREEER) classobj_clear_attribute);
   class_->attributes = atts;
   classobj_free_threaded_array ((DB_LIST *) class_->shared, (LFREEER) classobj_clear_attribute);
@@ -7808,6 +7825,118 @@ classobj_print (SM_CLASS * class_)
 
 /* MISC UTILITIES */
 /*
+ * classobj_attribute_name_cmp() - qsort() comparator for classobj_build_attribute_name_index().
+ *   return: intl_identifier_casecmp() of the two attributes' names
+ *   p1(in): pointer to a SM_ATTRIBUTE *
+ *   p2(in): pointer to a SM_ATTRIBUTE *
+ */
+static int
+classobj_attribute_name_cmp (const void *p1, const void *p2)
+{
+  SM_ATTRIBUTE *att1 = *(SM_ATTRIBUTE * const *) p1;
+  SM_ATTRIBUTE *att2 = *(SM_ATTRIBUTE * const *) p2;
+
+  return intl_identifier_casecmp (att1->header.name, att2->header.name);
+}
+
+/*
+ * classobj_attribute_name_bsearch_cmp() - bsearch() comparator for classobj_find_attribute_in_list().
+ *   return: intl_identifier_casecmp() of the key name and the element's name
+ *   key(in): attribute name being searched for
+ *   element(in): pointer to a SM_ATTRIBUTE * in the index
+ */
+static int
+classobj_attribute_name_bsearch_cmp (const void *key, const void *element)
+{
+  const char *name = (const char *) key;
+  SM_ATTRIBUTE *att = *(SM_ATTRIBUTE * const *) element;
+
+  return intl_identifier_casecmp (name, att->header.name);
+}
+
+/*
+ * classobj_build_attribute_name_index() - Builds a name-sorted index of an attribute
+ *    list, so classobj_find_attribute() can look it up with bsearch() instead of
+ *    walking the whole list. Work function for classobj_fixup_loaded_class().
+ *   return: db_ws_alloc'd array of count pointers into list, not owned, or NULL if
+ *     list is empty or allocation fails. A NULL return falls back to a linear scan
+ *     in classobj_find_attribute_in_list(); fixup cannot report an error this late
+ *     (see the "NO ERRORS ARE ALLOWED AFTER THIS POINT" comment in
+ *     classobj_install_template()), so out of memory degrades the lookup instead of failing it.
+ *   list(in): attribute list to index
+ *   count(in): number of attributes in list
+ */
+static SM_ATTRIBUTE **
+classobj_build_attribute_name_index (SM_ATTRIBUTE * list, int count)
+{
+  SM_ATTRIBUTE **index;
+  SM_ATTRIBUTE *att;
+  int i;
+
+  if (count == 0)
+    {
+      return NULL;
+    }
+
+  index = (SM_ATTRIBUTE **) db_ws_alloc (sizeof (SM_ATTRIBUTE *) * count);
+  if (index == NULL)
+    {
+      return NULL;
+    }
+
+  for (att = list, i = 0; att != NULL && i < count; att = (SM_ATTRIBUTE *) att->header.next, i++)
+    {
+      index[i] = att;
+    }
+  assert (att == NULL && i == count);
+
+  qsort (index, count, sizeof (SM_ATTRIBUTE *), classobj_attribute_name_cmp);
+
+#if !defined (NDEBUG)
+  for (i = 1; i < count; i++)
+    {
+      assert (classobj_attribute_name_cmp (&index[i - 1], &index[i]) != 0);
+    }
+#endif
+
+  return index;
+}
+
+/*
+ * classobj_find_attribute_in_list() - Finds a named attribute in a single list,
+ *    using the name-sorted index when it has been built. Work function for
+ *    classobj_find_attribute().
+ *   return: attribute descriptor, or NULL
+ *   list(in): attribute list (linear-scan fallback)
+ *   index(in): name-sorted index parallel to list, or NULL if not built
+ *   count(in): number of attributes in list/index
+ *   name(in): attribute name
+ */
+static SM_ATTRIBUTE *
+classobj_find_attribute_in_list (SM_ATTRIBUTE * list, SM_ATTRIBUTE ** index, int count, const char *name)
+{
+  SM_ATTRIBUTE *att;
+  SM_ATTRIBUTE **found;
+
+  if (index != NULL)
+    {
+      found =
+	(SM_ATTRIBUTE **) bsearch (name, index, count, sizeof (SM_ATTRIBUTE *), classobj_attribute_name_bsearch_cmp);
+      return (found != NULL) ? *found : NULL;
+    }
+
+  for (att = list; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (intl_identifier_casecmp (att->header.name, name) == 0)
+	{
+	  break;
+	}
+    }
+
+  return att;
+}
+
+/*
  * classobj_find_attribute() - Finds a named attribute within a class structure.
  *   return: attribute descriptor
  *   class(in): class structure
@@ -7820,6 +7949,7 @@ classobj_find_attribute (SM_CLASS * class_, const char *name, int class_attribut
 {
   SM_ATTRIBUTE *att;
 
+  /* Only instance attributes are indexed; class and shared attributes are rarely used object-oriented features. */
   if (class_attribute)
     {
       for (att = class_->class_attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
@@ -7832,12 +7962,10 @@ classobj_find_attribute (SM_CLASS * class_, const char *name, int class_attribut
     }
   else
     {
-      for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+      att = classobj_find_attribute_in_list (class_->attributes, class_->attributes_by_name, class_->att_count, name);
+      if (att != NULL)
 	{
-	  if (intl_identifier_casecmp (att->header.name, name) == 0)
-	    {
-	      return (att);
-	    }
+	  return (att);
 	}
       for (att = class_->shared; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
 	{
