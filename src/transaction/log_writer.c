@@ -39,6 +39,7 @@
 #include "log_writer.h"
 
 #include "error_manager.h"
+#include "fault_injection.h"
 #include "message_catalog.h"
 #include "msgcat_set_log.hpp"
 #include "object_representation.h"
@@ -1360,6 +1361,13 @@ logwr_archive_active_log (void)
   BACKGROUND_ARCHIVING_INFO *bg_arv_info = &logwr_Gl.bg_archive_info;
 
   aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
+
+  if (FI_INSERTED (FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID))
+    {
+      _er_log_debug (ARG_FILE_LINE, "fault injection: archive %d starts with current_page_id NULL instead of %lld\n",
+		     logwr_Gl.last_arv_num, (long long) logwr_Gl.bg_archive_info.current_page_id);
+      logwr_Gl.bg_archive_info.current_page_id = NULL_PAGEID;
+    }
 
   /* Create the archive header page */
   malloc_arv_hdr_pgptr = (LOG_PAGE *) malloc (LOG_PAGESIZE);
