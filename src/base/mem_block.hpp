@@ -121,8 +121,8 @@ namespace cubmem
   EXPORT_IMPORT extern const block_allocator EXPONENTIAL_STANDARD_BLOCK_ALLOCATOR;
   EXPORT_IMPORT extern const block_allocator CSTYLE_BLOCK_ALLOCATOR;
 
-  // bad_block_alloc - thrown by the two standard block allocators when they cannot allocate; requested () is the size
-  //                   they asked for, for the error the caller reports
+  // bad_block_alloc - thrown by every block allocator when it cannot allocate; requested () is the size it asked for, for
+  //                   the error the caller reports. The block keeps its memory, content and size.
   //
   class bad_block_alloc : public std::bad_alloc
   {

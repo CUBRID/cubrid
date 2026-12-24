@@ -29,6 +29,7 @@
 #include <atomic>
 
 #include "serial.h"
+#include "alloc_error.hpp"
 #include "storage_common.h"
 #include "heap_file.h"
 #include "log_append.hpp"
@@ -1868,7 +1869,7 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID s
   scan = heap_attrinfo_transform_to_disk_keep_form (thread_p, attr_info, recdesc, &new_recdesc);
   if (scan != S_SUCCESS)
     {
-      assert (false);
+      ASSERT_ERROR ();
       goto exit_on_error;
     }
 
@@ -2894,6 +2895,7 @@ serial_row_write_undo (THREAD_ENTRY * thread_p, SERIAL_ROW_WRITE * write, RECDES
   DB_VALUE *old_inc, *new_inc, *new_cur, *new_min, *new_max, *old_cyclic, *new_cyclic;
   SERIAL_DDL_UNDO header;
   char *ptr;
+  int error;
 
   assert (write->active);
 
@@ -2948,7 +2950,11 @@ serial_row_write_undo (THREAD_ENTRY * thread_p, SERIAL_ROW_WRITE * write, RECDES
   header.started_location = started->read_attrepr->location;
   header.started_position = started->read_attrepr->position;
 
-  undo->resize_buffer (sizeof (header) + old_recdes->length);
+  error = undo->try_resize_buffer (sizeof (header) + old_recdes->length);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
   ptr = undo->get_data_for_modify ();
   memcpy (ptr, &header, sizeof (header));
   memcpy (ptr + sizeof (header), old_recdes->data, old_recdes->length);
@@ -3018,9 +3024,10 @@ serial_rv_get_cur (const SERIAL_DDL_UNDO * undo, char *cur, int cur_length, DB_V
 /*
  * serial_rv_replace_var () - replace one variable column of a row, and rewrite its offset table in the narrowest
  *			      offset size the new length allows, as heap_attrinfo_transform_to_disk () does
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY; the row may be changed in part
  */
 // *INDENT-OFF*
-static void
+static int
 serial_rv_replace_var (record_descriptor & rec, int n_variable, int index, const char *field, int field_length)
 {
   char *obj = rec.get_data_for_modify ();
@@ -3032,6 +3039,7 @@ serial_rv_replace_var (record_descriptor & rec, int n_variable, int index, const
   int delta = field_length - (end - start);
   int rest = (int) rec.get_size () - header_size - old_table_size + delta;	/* what follows the offset table */
   int offset_size = OR_BYTE_SIZE, table_size, offset, repid_bits, i;
+  int error;
   std::vector<char> table;
   OR_BUF buf;
 
@@ -3045,7 +3053,11 @@ serial_rv_replace_var (record_descriptor & rec, int n_variable, int index, const
       offset_size = OR_INT_SIZE;
     }
   table_size = OR_VAR_TABLE_SIZE_INTERNAL (n_variable, offset_size);
-  table.assign (table_size, 0);
+  error = cubmem::catch_alloc_error ([&] { table.assign (table_size, 0); }, table_size);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
   or_init (&buf, table.data (), table_size);
   for (i = 0; i <= n_variable; i++)
     {
@@ -3053,13 +3065,21 @@ serial_rv_replace_var (record_descriptor & rec, int n_variable, int index, const
       or_put_offset_internal (&buf, offset + table_size + (i > index ? delta : 0), offset_size);
     }
 
-  rec.modify_data (header_size + start, end - start, field_length, field);
-  rec.modify_data (header_size, old_table_size, table_size, table.data ());
+  error = rec.try_modify_data (header_size + start, end - start, field_length, field);
+  if (error == NO_ERROR)
+    {
+      error = rec.try_modify_data (header_size, old_table_size, table_size, table.data ());
+    }
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   obj = rec.get_data_for_modify ();
   repid_bits = OR_GET_INT (obj + OR_REP_OFFSET) & ~OR_OFFSET_SIZE_FLAG;
   OR_SET_VAR_OFFSET_SIZE (repid_bits, offset_size);
   OR_PUT_INT (obj + OR_REP_OFFSET, repid_bits);
+  return NO_ERROR;
 }
 // *INDENT-ON*
 
@@ -3132,7 +3152,7 @@ serial_rv_issued_end (const SERIAL_DDL_UNDO * undo, DB_VALUE * old_val, DB_VALUE
  *   1. started on the page is 0: nothing was issued since, or the write restarted the serial itself. The replaced
  *      row's values stand.
  *   2. otherwise the current_val serial_rv_issued_end () picks, with started 1.
- * A row without the payload's layout gets the replaced row back, as before.
+ * A row without the payload's layout, or without memory to merge it, gets the replaced row back, as before.
  *
  * The compensation is the merged row as RVHF_UPDATE, so redoing it writes that row whatever the page holds.
  */
@@ -3192,9 +3212,13 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 	}
     }
 
+  /* without memory for the merged row the replaced row goes back: a failed undo would stop the server */
+  if (rule > 1 && merged.try_set_recdes (old_recdes) != NO_ERROR)
+    {
+      rule = 0;
+    }
   if (rule > 1)
     {
-      merged.set_recdes (old_recdes);
       if (end != SERIAL_RV_END_REPLACED)
 	{
 	  DB_VALUE *end_val = (end == SERIAL_RV_END_PAGE) ? &page_val : (end == SERIAL_RV_END_WRITTEN) ? &written_val
@@ -3212,11 +3236,8 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
 	  assert (field_length <= SERIAL_DDL_UNDO_VALUE_SIZE);
 	  or_init (&buf, field, field_length);
-	  if (pr_numeric_writeval_sized (&buf, end_val, field_length) == NO_ERROR)
-	    {
-	      serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, field, field_length);
-	    }
-	  else
+	  if (pr_numeric_writeval_sized (&buf, end_val, field_length) != NO_ERROR
+	      || serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, field, field_length) != NO_ERROR)
 	    {
 	      rule = 0;
 	    }

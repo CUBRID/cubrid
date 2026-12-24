@@ -144,6 +144,9 @@ typedef enum
   FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE = 900002,	/* as 900001, and the buffer replaces the pages let go
 							 * meanwhile: they come back in other frames, their LSAs
 							 * unchanged */
+  FI_TEST_HEAP_RECORD_BUFFER_BAD_ALLOC = 900020,	/* fail the buffer of a record being built as out of memory:
+							 * rows of INSERT and UPDATE, and _db_serial rows and their
+							 * undo */
 
   /* OOS */
   FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT = 1000000,	/* the OOS reclaimer's fix of a chain head for its delete fails as

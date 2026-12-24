@@ -224,7 +224,13 @@ namespace cubmem
   typename private_allocator<T>::pointer
   private_allocator<T>::allocate (size_type count)
   {
-    return reinterpret_cast<T *> (private_heap_allocate (m_thread_p, m_heapid, count * sizeof (T)));
+    void *ptr = private_heap_allocate (m_thread_p, m_heapid, count * sizeof (T));
+    if (ptr == NULL)
+      {
+	// containers do not check for NULL
+	throw bad_block_alloc (count * sizeof (T));
+      }
+    return reinterpret_cast<T *> (ptr);
   }
 
   template <typename T>

@@ -32,6 +32,7 @@
 #include <sys/timeb.h>
 
 #include "query_executor.h"
+#include "alloc_error.hpp"
 #include "qfile_tuple_layout.h"
 
 #include "binaryheap.h"
@@ -22408,8 +22409,7 @@ qexec_settle_state::start (LOCATOR_LOCK_POLICY base_lock_policy, UPDDEL_CLASS_IN
       locator_end_referenced_key (thread_p, &key);
       return error;
     }
-  rows.reserve (tuple_cnt);
-  return NO_ERROR;
+  return cubmem::catch_alloc_error ([&] { rows.reserve (tuple_cnt); }, tuple_cnt * sizeof (int));
 }
 // *INDENT-ON*
 
@@ -22437,7 +22437,7 @@ qexec_settle_row (THREAD_ENTRY * thread_p, QEXEC_SETTLE_STATE * settle, UPDDEL_C
   bool marked = (settle->key.pk_i >= 0);
   int i, error;
 
-  settle->rows.push_back (-1);
+  settle->rows.push_back (-1);	/* start () reserved an entry for every row */
 
   /* as locator_attribute_info_force () does: recompute from a COPY, which unconverted values may point into */
   COPY_OID (&locked_class_oid, class_oid);
@@ -22479,7 +22479,13 @@ qexec_settle_row (THREAD_ENTRY * thread_p, QEXEC_SETTLE_STATE * settle, UPDDEL_C
     }
   if (marked)
     {
-      settle->marked_rows.push_back (*oid);
+      // *INDENT-OFF*
+      error = cubmem::catch_alloc_error ([&] { settle->marked_rows.push_back (*oid); }, sizeof (OID));
+      // *INDENT-ON*
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   settle->rows.back () = 0;
@@ -22495,7 +22501,13 @@ qexec_settle_row (THREAD_ENTRY * thread_p, QEXEC_SETTLE_STATE * settle, UPDDEL_C
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	      return ER_GENERIC_ERROR;
 	    }
-	  settle->values.emplace_back ();
+	  // *INDENT-OFF*
+	  error = cubmem::catch_alloc_error ([&] { settle->values.emplace_back (); }, sizeof (DB_VALUE));
+	  // *INDENT-ON*
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
 	  error = pr_clone_value (&value->dbvalue, &settle->values.back ());
 	  if (error != NO_ERROR)
 	    {

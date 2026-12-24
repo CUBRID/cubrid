@@ -604,7 +604,8 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
     }
 
 #if !defined (NDEBUG)
-  if (rc_track && heap_id != 0 && new_ptr != ptr)
+  /* the old block stays allocated when there is no new one */
+  if (rc_track && heap_id != 0 && new_ptr != NULL && new_ptr != ptr)
     {
       /* remove old pointer from track meter */
       if (ptr != NULL)
@@ -612,10 +613,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 	  thread_get_thread_entry_info ()->get_alloc_tracker ().decrement (ptr);
 	}
       /* add new pointer to track meter */
-      if (new_ptr != NULL)
-	{
-	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (caller_file, caller_line, new_ptr);
-	}
+      thread_get_thread_entry_info ()->get_alloc_tracker ().increment (caller_file, caller_line, new_ptr);
     }
 #endif /* !NDEBUG */
 
