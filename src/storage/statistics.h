@@ -146,7 +146,7 @@ struct class_attr_ndv
 {
   int attr_cnt;			/* column id */
   ATTR_NDV *attr_ndv;		/* Number of Distinct Values of column */
-  INT64 total_rows;		/* exact row count when caller-provided (0 => server counts itself); on the
+  INT64 total_rows;		/* row count of the scan attr_ndv comes from (unused when attr_cnt is 0); on the
 				 * wire it rides in the trailing sentinel ATTR_NDV entry's ndv field */
 };
 #define CLASS_ATTR_NDV_INITIALIZER	{0, NULL, 0}
