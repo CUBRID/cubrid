@@ -18059,7 +18059,21 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   if (err == ER_QPROC_INVALID_XASLNODE)
     {
-      /* the subquery's XASL left the cache after its prepare: prepare it again and retry once */
+      /* the subquery's XASL left the cache after its prepare: prepare it again and retry once, unless a schema change
+       * removed it, since the kept tree still has the old types and the caller has to compile the statement again */
+      DB_CLASS_MODIFICATION_STATUS cls_status = pt_has_modified_kept_class (parser, stmt);
+
+      if (cls_status == DB_CLASS_MODIFIED)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	  return err;
+	}
+      else if (cls_status == DB_CLASS_ERROR)
+	{
+	  assert (er_errid () != NO_ERROR);
+	  return er_errid ();
+	}
+
       er_clear ();
       pt_reset_error (parser);
       pt_free_statement_xasl_id (stmt);
