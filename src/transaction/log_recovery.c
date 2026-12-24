@@ -4515,7 +4515,6 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_PHASE_FINISHING_UP, 1, "REDO");
 
   /* what runs from here to the end of undo may allocate pages; not in the volumes whose deletion was noted by redo */
-  boot_reset_db_parm (thread_p);
   disk_rv_exclude_pending_delete_volume (thread_p);
 
   /* Abort all atomic system operations that were open when server crashed */

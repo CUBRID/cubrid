@@ -2841,10 +2841,10 @@ disk_volume_is_empty (THREAD_ENTRY * thread_p, VOLID volid)
  * creation of a new volume with the same id first, that proves the deletion was decided, so it is finished right there
  * (disk_rv_redo_dboutside_newvol).
  *
- * restoredb may replay the deletion with the volume restored, mounted and cached. undo may allocate pages, and they must
- * not go to a volume that is about to be removed: disk_rv_exclude_pending_delete_volume takes the noted volumes that
- * boot_Db_parm no longer has out of disk cache before undo, and disk_add_volume finishes the pending deletion before it
- * takes the same id.
+ * restoredb may replay the deletion with the volume restored, mounted and cached. undo may allocate pages, and they
+ * must not go to a volume that is about to be removed: disk_rv_exclude_pending_delete_volume takes the noted volumes
+ * that boot_Db_parm no longer has out of disk cache before undo, and disk_add_volume finishes the pending deletion
+ * before it takes the same id.
 
  */
 
@@ -3455,9 +3455,8 @@ disk_rv_finish_pending_delete_volume (THREAD_ENTRY * thread_p, VOLID volid)
  * return        : void
  * thread_p (in) : thread entry
  *
- * note: boot_Db_parm must already hold its state after redo. a noted volume that it still has is in use: its deletion
- *       was rolled back earlier in the log. if undo rolls a deletion back, disk_delete_volume_rollback caches the
- *       volume again.
+ * note: a noted volume that boot_Db_parm still has after redo is in use: its deletion was rolled back earlier in the
+ *       log. if undo rolls a deletion back, disk_delete_volume_rollback caches the volume again.
  */
 void
 disk_rv_exclude_pending_delete_volume (THREAD_ENTRY * thread_p)
@@ -3470,6 +3469,8 @@ disk_rv_exclude_pending_delete_volume (THREAD_ENTRY * thread_p)
       return;
     }
 
+  /* redo may have changed the heap record */
+  (void) boot_reset_db_parm (thread_p);
   last_volid = xboot_find_last_permanent (thread_p);
 
   /* the largest id first: a volume leaves the disk cache only as the last permanent one */

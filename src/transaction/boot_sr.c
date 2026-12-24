@@ -6730,6 +6730,7 @@ int
 boot_dbparm_delete_last_volume (THREAD_ENTRY * thread_p, VOLID volid, VOLID prev_volid)
 {
   VPID vpid_boot_bp_parm;
+  PAGE_PTR page_boot_db_parm = NULL;
   BOOT_DB_PARM save_boot_db_parm = *boot_Db_parm;
   int error_code = NO_ERROR;
 
@@ -6758,10 +6759,23 @@ boot_dbparm_delete_last_volume (THREAD_ENTRY * thread_p, VOLID volid, VOLID prev
     }
 
   /* as in boot_dbparm_save_volume, restart should find the new number of volumes */
-  heap_flush (thread_p, boot_Db_parm_oid);
+  /* the volume file is removed after this and cannot come back, so the write must be known to be on disk. on an error
+   * the caller aborts its system operation and reads boot_Db_parm again */
+  page_boot_db_parm = pgbuf_fix (thread_p, &vpid_boot_bp_parm, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  if (page_boot_db_parm == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+  error_code = pgbuf_flush_and_wait (thread_p, page_boot_db_parm);
+  pgbuf_unfix_and_init (thread_p, page_boot_db_parm);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
   if (dwb_synchronize (thread_p, fileio_get_volume_descriptor (boot_Db_parm_oid->volid), NULL) == NULL_VOLDES)
     {
-      /* the caller aborts its system operation and reads boot_Db_parm again */
       ASSERT_ERROR_AND_SET (error_code);
       return error_code;
     }
