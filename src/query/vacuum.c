@@ -9195,47 +9195,22 @@ vacuum_notify_es_deleted (THREAD_ENTRY * thread_p, const char *uri)
  *   length(in), data(in): the packed file URI
  *   mvccid(in): the deleter's MVCCID for RVES_NOTIFY_VACUUM_COMMITTED
  *
- * A transaction that is not active (the commit of a two-phase commit) logs nothing outside a system operation
- * (log_append_undo_data), so the notification is wrapped in one there; otherwise the file would leak.
+ * The commit of a prepared participant of a two-phase commit logs it too, although it is not active
+ * (LOG_ISTRAN_LOGGABLE).
  * With the hidden no_logging parameter nothing is appended, so the file of a committed delete is left behind.
  */
 static int
 vacuum_append_es_notify (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int length, const char *data, MVCCID mvccid)
 {
-  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
   LOG_DATA_ADDR addr (NULL, NULL, -1);
-  bool own_sysop = (tdes != NULL && !tdes->is_under_sysop () && !LOG_ISTRAN_ACTIVE (tdes)
-		    && !LOG_ISTRAN_ABORTED (tdes));
-  int error_code;
-
-  if (own_sysop)
-    {
-      log_sysop_start (thread_p);
-    }
 
   if (rcvindex == RVES_NOTIFY_VACUUM_COMMITTED)
     {
-      error_code = log_append_mvcc_undo_data_with_mvccid (thread_p, rcvindex, &addr, length, (char *) data, mvccid);
-    }
-  else
-    {
-      log_append_undo_data (thread_p, rcvindex, &addr, length, data);
-      error_code = NO_ERROR;
+      return log_append_mvcc_undo_data_with_mvccid (thread_p, rcvindex, &addr, length, (char *) data, mvccid);
     }
 
-  if (own_sysop)
-    {
-      if (error_code != NO_ERROR)
-	{
-	  log_sysop_abort (thread_p);
-	}
-      else
-	{
-	  log_sysop_commit (thread_p);
-	}
-    }
-
-  return error_code;
+  log_append_undo_data (thread_p, rcvindex, &addr, length, data);
+  return NO_ERROR;
 }
 #endif /* SERVER_MODE */
 
@@ -9362,8 +9337,7 @@ vacuum_rv_es_delete_on_postpone (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
  *
  *   thread_p(in): thread entry
  *
- * A postpone that runs at once (log_No_logging, or a transaction that is not active) runs outside a system
- * operation and needs no record.
+ * A postpone that runs at once (log_No_logging) runs outside a system operation and needs no record.
  */
 static void
 vacuum_rv_es_keep_sysop_nonempty (THREAD_ENTRY * thread_p)

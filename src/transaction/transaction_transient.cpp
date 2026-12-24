@@ -170,7 +170,8 @@ static void lob_locator_put_meta (const char *locator, std::string &meta_name); 
 static bool lob_locator_key_is_system_generated (const char *key);
 static void lob_locator_set_tree_key (lob_locator_entry &entry, const char *locator);
 static void lob_locator_free (lob_locator_entry *&entry);
-static void tx_lob_postpone_committed_file_delete (cubthread::entry *thread_p, const char *locator);
+static void tx_lob_postpone_committed_file_delete (cubthread::entry *thread_p, const log_tdes *tdes,
+    const char *locator);
 static void tx_lob_locator_postpone_committed_deletes (cubthread::entry *thread_p, log_tdes *tdes);
 static LOB_LOCATOR_STATE lob_locator_bottom_state (const lob_locator_entry *entry);
 static int lob_locator_cmp (const lob_locator_entry *e1, const lob_locator_entry *e2);
@@ -486,18 +487,20 @@ lob_locator_free (lob_locator_entry *&entry)
  *                                           committed
  *
  *   thread_p(in):
+ *   tdes(in): the transaction
  *   locator(in): the file
  *
  * Rows of other transactions point to the file until this commit is on disk, and old snapshots see those rows, so
  * the file is deleted after both, by vacuum (SA_MODE: after the commit is on disk).
  */
 static void
-tx_lob_postpone_committed_file_delete (cubthread::entry *thread_p, const char *locator)
+tx_lob_postpone_committed_file_delete (cubthread::entry *thread_p, const log_tdes *tdes, const char *locator)
 {
-  /* A transaction that is not active, or log_No_logging, runs the postpone at once. A participant of a two-phase
-   * commit logged its postpones before it prepared (tx_lob_locator_prepare); the coordinator (dblink) commits locally
-   * while still active. */
-  if (vacuum_log_es_delete_postpone (thread_p, locator) != NO_ERROR)
+  /* log_append_postpone runs the postpone of a transaction that is not active at once, before the commit record, and
+   * logs a redo that has no page. So do not call it then. No such transaction is known to come here with a file to
+   * delete: a participant of a two-phase commit logged its postpones before it prepared (tx_lob_locator_prepare), and
+   * the coordinator (dblink) commits locally while still active. */
+  if (!LOG_ISTRAN_ACTIVE (tdes) || vacuum_log_es_delete_postpone (thread_p, locator) != NO_ERROR)
     {
       /* Keep the file: a leak, never a row pointing to a deleted file. Leave a trace of it in the error log
        * (a warning is not logged unless error_log_warning is set). */
@@ -528,7 +531,7 @@ tx_lob_locator_postpone_committed_deletes (cubthread::entry *thread_p, log_tdes 
 
       if (entry->top->state == LOB_TRANSIENT_DELETED)
 	{
-	  tx_lob_postpone_committed_file_delete (thread_p, entry->top->locator);
+	  tx_lob_postpone_committed_file_delete (thread_p, tdes, entry->top->locator);
 	  RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
 	  lob_locator_free (entry);
 	}
