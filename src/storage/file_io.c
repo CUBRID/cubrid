@@ -1704,7 +1704,7 @@ fileio_unlock_la_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
  * fileio_clear_la_dbname_owner () - Clear an applylogdb database lock owner record that a previous applylogdb
  *                                   process of the same log path left behind
  *   return: NO_ERROR, or ER_FAILED if the lock file cannot be opened, locked (including a lock held by another
- *           process), read or truncated
+ *           process), read or truncated. The error is set except when another process holds the lock
  *
  *   db_name(in): database name
  *   log_path(in): log file path of the caller
@@ -1746,7 +1746,7 @@ fileio_clear_la_dbname_owner (char *db_name, char *log_path, int *owner_pid, boo
 	  return NO_ERROR;
 	}
 
-      er_log_debug (ARG_FILE_LINE, "unable to open lock_file (%s), errno %d", lock_path, errno);
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, lock_path);
       return ER_FAILED;
     }
 
@@ -1754,7 +1754,14 @@ fileio_clear_la_dbname_owner (char *db_name, char *log_path, int *owner_pid, boo
     {
       /* The holder may be another applylogdb that only checks the record for a moment in this function,
        * so a held lock does not tell whose record it is. Let the caller check again later. */
-      er_log_debug (ARG_FILE_LINE, "unable to lock lock_file (%s), errno %d", lock_path, errno);
+      if (errno != EAGAIN && errno != EACCES)
+	{
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, lock_path);
+	}
+      else
+	{
+	  er_log_debug (ARG_FILE_LINE, "lock_file (%s) is held by another process, errno %d", lock_path, errno);
+	}
       fileio_close (fd);
       return ER_FAILED;
     }
@@ -1768,7 +1775,7 @@ fileio_clear_la_dbname_owner (char *db_name, char *log_path, int *owner_pid, boo
 	}
       if (nread < 0)
 	{
-	  er_log_debug (ARG_FILE_LINE, "unable to read lock_file (%s), errno %d", lock_path, errno);
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, lock_path);
 	  error = ER_FAILED;
 	  goto end;
 	}
@@ -1790,7 +1797,7 @@ fileio_clear_la_dbname_owner (char *db_name, char *log_path, int *owner_pid, boo
 
   if (ftruncate (fd, 0) < 0)
     {
-      er_log_debug (ARG_FILE_LINE, "unable to truncate lock_file (%s), errno %d", lock_path, errno);
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, lock_path);
       error = ER_FAILED;
       goto end;
     }
