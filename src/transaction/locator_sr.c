@@ -74,6 +74,7 @@
 #include "record_descriptor.hpp"
 #include "serial.h"
 #include "fault_injection.h"
+#include "alloc_error.hpp"
 #include "slotted_page.h"
 #include "system_parameter.h"
 #include "xasl_cache.h"
@@ -7836,7 +7837,14 @@ locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * rec
 	    new_chain.last_chunk_index = master_header.chunk_index;
 	    COPY_OID (&new_chain.last_chunk_oid, &oos_oid);
 	    new_chain.last_chunk_identity_stamp = chunk_identity_stamp;
-	    repl_tdes->oos_repl_lob_chains.push_back (new_chain);
+	    /* *INDENT-OFF* */
+	    error_code = cubmem::catch_alloc_error ([&] { repl_tdes->oos_repl_lob_chains.push_back (new_chain); },
+						    sizeof (new_chain));
+	    /* *INDENT-ON* */
+	    if (error_code != NO_ERROR)
+	      {
+		return error_code;
+	      }
 	  }
 	else
 	  {
@@ -7865,7 +7873,12 @@ locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * rec
 
   /* oos_insert publishes the applied OID itself, and a multi-chunk record also publishes a null boundary
    * marker, so pair every newly published entry with this record's target attribute. */
-  thread_p->pair_oos_oids (thread_p->oos_oids.size (), attrid, is_internal_lob);
+  /* *INDENT-OFF* */
+  error_code = cubmem::catch_alloc_error ([&]
+    {
+      thread_p->pair_oos_oids (thread_p->oos_oids.size (), attrid, is_internal_lob);
+    }, sizeof (attrid));
+  /* *INDENT-ON* */
 
   return error_code;
 }
