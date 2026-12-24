@@ -1742,7 +1742,8 @@ db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, rtmem_q
   scale = 0;
   alloc_bytes = (size_t) length + 1U;
   /* SET runs no query on the server, so no abort of a query would stop a session chosen by Stage 2 from growing. */
-  if (alloc_bytes > MAX (replaced_bytes, SESSION_VARIABLE_UNCHECKED_BYTES) && rtmem_session_account_is_chosen (acc))
+  if (alloc_bytes > MAX (replaced_bytes, SESSION_VARIABLE_UNCHECKED_BYTES)
+      && rtmem_session_account_is_chosen (acc, (int64_t) (alloc_bytes - replaced_bytes)))
     {
       free_and_init (dest);
       rtmem_set_limit_error (ARG_FILE_LINE, alloc_bytes);

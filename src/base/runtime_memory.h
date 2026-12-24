@@ -201,7 +201,7 @@ extern void rtmem_session_account_set_tran (rtmem_query_account_t * acc, int tra
 extern uint32_t rtmem_session_account_get_tran_tag (const rtmem_query_account_t * acc);
 extern void rtmem_session_account_clear_tran_if (rtmem_query_account_t * acc, uint32_t expected_tag);
 extern void rtmem_session_account_cancel_kill (rtmem_query_account_t * acc);
-extern bool rtmem_session_account_is_chosen (rtmem_query_account_t * acc);
+extern bool rtmem_session_account_is_chosen (rtmem_query_account_t * acc, int64_t growth_bytes);
 extern void rtmem_session_account_destroy (rtmem_query_account_t * acc);
 extern size_t rtmem_account_get_used_bytes (const rtmem_query_account_t * acc);
 extern void rtmem_account_ref (rtmem_query_account_t * acc);

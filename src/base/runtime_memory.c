@@ -2509,10 +2509,10 @@ rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes, size
     }
 }
 
-/* Whether the memory a session asks for next for itself must be refused: it is over the limit alone, or it was chosen and has
- * not given back. */
+/* Whether growth_bytes that a session asks for itself must be refused: with them it is over the limit alone, or it was chosen
+ * and holds as much as it did then. They count as the block that rtmem_must_refuse () looks at does, which is taken already. */
 bool
-rtmem_session_account_is_chosen (rtmem_query_account_t * acc)
+rtmem_session_account_is_chosen (rtmem_query_account_t * acc, int64_t growth_bytes)
 {
   int64_t limit = (int64_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
   int64_t t = __atomic_load_n (&g_rtmem_tunable.v, __ATOMIC_RELAXED);
@@ -2520,8 +2520,9 @@ rtmem_session_account_is_chosen (rtmem_query_account_t * acc)
     {
       return false;
     }
-  return rtmem_account_session_bytes (acc) > limit
-    || (__atomic_load_n (&acc->abort_since_sec, __ATOMIC_RELAXED) != 0U && rtmem_account_must_end (acc));
+  int64_t session_bytes = rtmem_account_session_bytes (acc) + growth_bytes;
+  return session_bytes > limit || (__atomic_load_n (&acc->abort_since_sec, __ATOMIC_RELAXED) != 0U
+				   && (session_bytes + 1023) / 1024 >= rtmem_account_get_kib (acc));
 }
 
 void
