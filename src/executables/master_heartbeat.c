@@ -938,8 +938,8 @@ hb_cluster_is_node_lost (const HB_NODE_ENTRY * node, struct timeval now)
  *
  *   Note: the caller holds hb_Cluster->lock. replica nodes are skipped as in hb_cluster_is_isolated ().
  *         the time condition of hb_cluster_is_node_lost () is not checked here: it also holds when this node itself
- *         could not read heartbeat messages for a while (e.g. hb_Cluster->lock held during a ping check), whereas the
- *         gap grows only with the requests that this node has actually sent.
+ *         could not read heartbeat messages for a while (e.g. this cub_master was stopped), whereas the gap grows
+ *         only with the requests that this node has actually sent.
  */
 static bool
 hb_cluster_has_lost_node (void)
