@@ -2809,6 +2809,23 @@ hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry)
     }
 }
 
+/* A row failed to evaluate or convert a key of entry from. Only the probe may raise the error, if the row
+ * reaches it, so no later expression filter may drop such a row; the scan's other rows are likely to fail too. */
+static void
+hjoin_rtf_list_off_exprs (HJOIN_RTF_LIST * list, int from)
+{
+  for (int i = from; i < list->count; i++)
+    {
+      HJOIN_RTF_ENTRY *e = &list->entries[i];
+
+      if (e->has_expr && e->active)
+	{
+	  e->active = false;
+	  e->off_at = MAX (e->rows, 1);
+	}
+    }
+}
+
 void
 hjoin_rtf_list_mark_applied (XASL_NODE * xasl)
 {
@@ -2886,23 +2903,6 @@ hjoin_rtf_hash_probe_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UIN
   /* a collection value is freed whatever its need_clear says: clear by type */
   hjoin_clear_val_fast (&conv);
   return rc;
-}
-
-/* A row failed to evaluate or convert a key of entry from. Only the probe may raise the error, if the row
- * reaches it, so no later expression filter may drop such a row; the scan's other rows are likely to fail too. */
-static void
-hjoin_rtf_list_off_exprs (HJOIN_RTF_LIST * list, int from)
-{
-  for (int i = from; i < list->count; i++)
-    {
-      HJOIN_RTF_ENTRY *e = &list->entries[i];
-
-      if (e->has_expr && e->active)
-	{
-	  e->active = false;
-	  e->off_at = MAX (e->rows, 1);
-	}
-    }
 }
 
 bool
