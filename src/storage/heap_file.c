@@ -26285,7 +26285,11 @@ heap_bsmap_maintain (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pi
   if (thread_p->get_system_tdes () == NULL)
     {
       /* map pages and orphans need system operations, which the system transaction itself may not run */
-      thread_p->claim_system_worker ();
+      if (thread_p->claim_system_worker () != NO_ERROR)
+	{
+	  /* out of memory: a later round */
+	  return 0;
+	}
     }
   if (!cubstorage::bestspaces.begin_work (*pin, work))
     {
@@ -30773,13 +30777,12 @@ heap_mark_class_as_modified (THREAD_ENTRY * thread_p, OID * oid_p, int chn, bool
       ASSERT_ERROR ();
       return ER_FAILED;
     }
-  if (log_add_to_modified_class_list (thread_p, classname, oid_p) != NO_ERROR)
-    {
-      free_and_init (classname);
-      return ER_FAILED;
-    }
-
+  int error_code = log_add_to_modified_class_list (thread_p, classname, oid_p);
   free_and_init (classname);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
   if (csect_enter (thread_p, CSECT_HEAP_CHNGUESS, INF_WAIT) != NO_ERROR)
     {
@@ -34652,9 +34655,9 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
    */
   if (context->recdes_p->type != REC_ASSIGN_ADDRESS && HFID_EQ ((&context->hfid), &(heap_Classrepr->rootclass_hfid)))
     {
-      if (heap_mark_class_as_modified (thread_p, &context->res_oid, or_chn (context->recdes_p), false) != NO_ERROR)
+      rc = heap_mark_class_as_modified (thread_p, &context->res_oid, or_chn (context->recdes_p), false);
+      if (rc != NO_ERROR)
 	{
-	  rc = ER_FAILED;
 	  goto error;
 	}
     }
@@ -34789,9 +34792,10 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
    */
   if (HFID_EQ (&context->hfid, &(heap_Classrepr->rootclass_hfid)))
     {
-      if (heap_mark_class_as_modified (thread_p, &context->oid, NULL_CHN, true) != NO_ERROR)
+      rc = heap_mark_class_as_modified (thread_p, &context->oid, NULL_CHN, true);
+      if (rc != NO_ERROR)
 	{
-	  return ER_FAILED;
+	  return rc;
 	}
     }
 

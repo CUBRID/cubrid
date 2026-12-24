@@ -478,7 +478,7 @@ namespace cubthread
       {
 	m_systdes = NULL;
       }
-      void claim_system_worker ();
+      int claim_system_worker ();	// on an error the entry still has no system worker
       void retire_system_worker ();
 
       void end_resource_tracks (void);

@@ -5713,7 +5713,7 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
 /*
  * log_add_to_modified_class_list -
  *
- * return:
+ * return: NO_ERROR, ER_FAILED or ER_OUT_OF_VIRTUAL_MEMORY
  *
  *   classname(in):
  *   class_oid(in):
@@ -5740,7 +5740,22 @@ log_add_to_modified_class_list (THREAD_ENTRY * thread_p, const char *classname, 
       return ER_FAILED;
     }
 
-  tdes->m_modified_classes.add (classname, *class_oid, tdes->tail_lsa);
+  /* the callers hold pages, critical sections or a system operation, and release them only on an error code */
+  /* *INDENT-OFF* */
+  try
+    {
+      if (FI_INSERTED (FI_TEST_LOG_MANAGER_MODIFIED_CLASS_BAD_ALLOC))
+	{
+	  throw std::bad_alloc ();
+	}
+      tdes->m_modified_classes.add (classname, *class_oid, tdes->tail_lsa);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (tx_transient_class_entry));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
   return NO_ERROR;
 }
 

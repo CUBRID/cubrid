@@ -7981,7 +7981,11 @@ btree_is_worker_pool_logging_true ()
 void
 index_builder_loader_context::on_create (context_type &context)
 {
-  context.claim_system_worker ();
+  if (context.claim_system_worker () != NO_ERROR)
+    {
+      /* no error can be returned here: the task claims it again, and fails the build if it cannot */
+      er_clear ();
+    }
   context.conn_entry = m_conn;
 }
 
@@ -8065,6 +8069,12 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
   /* Check for possible errors set by the other threads. */
   if (m_load_context.m_has_error)
     {
+      return;
+    }
+
+  if (thread_ref.get_system_tdes () == NULL && thread_ref.claim_system_worker () != NO_ERROR)
+    {
+      m_load_context.m_has_error = true;
       return;
     }
 

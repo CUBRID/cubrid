@@ -22,12 +22,14 @@
 
 #include "log_postpone_cache.hpp"
 
+#include "fault_injection.h"
 #include "memory_alloc.h"
-#include "memory_private_allocator.hpp"
 #include "object_representation.h"
 #include "log_manager.h"
 
+#include <algorithm>
 #include <cstring>
+#include <new>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -82,6 +84,8 @@ log_postpone_cache::reset_from (std::size_t cursor)
  *
  * @param node - log prior node
  * @return void
+ *
+ * NOTE: Without memory the postpone is not cached and do_postpone leaves it to log_do_postpone, which reads it from log.
  */
 void
 log_postpone_cache::add_redo_data (const log_prior_node &node)
@@ -105,9 +109,20 @@ log_postpone_cache::add_redo_data (const log_prior_node &node)
       m_is_redo_data_buf_full = true;
       return;
     }
-  else
+
+  try
     {
+      if (FI_INSERTED (FI_TEST_LOG_MANAGER_POSTPONE_CACHE_ADD_BAD_ALLOC))
+	{
+	  throw std::bad_alloc ();
+	}
       m_redo_data_buf.extend_to (total_size);
+    }
+  catch (const std::bad_alloc &)
+    {
+      // As when the data does not fit
+      m_is_redo_data_buf_full = true;
+      return;
     }
 
   // Cache a new postpone log record entry
@@ -202,7 +217,29 @@ log_postpone_cache::do_postpone (cubthread::entry &thread_ref, const log_lsa &st
     }
 
   const size_t RCV_DATA_DEFAULT_SIZE = 1024;
-  cubmem::extensible_stack_block<RCV_DATA_DEFAULT_SIZE> rcv_data_buffer { cubmem::PRIVATE_BLOCK_ALLOCATOR };
+  cubmem::extensible_stack_block<RCV_DATA_DEFAULT_SIZE> rcv_data_buffer;
+
+  // Get all the memory before the first postpone is run: log_do_postpone would run it again
+  std::size_t max_length = 0;
+  for (std::size_t i = start_index; i < m_cursor; ++i)
+    {
+      const log_rec_redo *redo = (const log_rec_redo *) (m_redo_data_buf.get_ptr () + m_cache_entries[i].m_offset);
+      max_length = std::max (max_length, (std::size_t) redo->length);
+    }
+  try
+    {
+      if (FI_INSERTED (FI_TEST_LOG_MANAGER_POSTPONE_CACHE_RUN_BAD_ALLOC))
+	{
+	  throw std::bad_alloc ();
+	}
+      rcv_data_buffer.extend_to (max_length);
+    }
+  catch (const std::bad_alloc &)
+    {
+      // As when the cache is full
+      reset_from (static_cast<std::size_t> (start_index));
+      return false;
+    }
 
   // Run all postpones after start_index
   for (std::size_t i = start_index; i < m_cursor; ++i)
@@ -216,7 +253,6 @@ log_postpone_cache::do_postpone (cubthread::entry &thread_ref, const log_lsa &st
       // Get recovery data
       char *data_ptr = redo_data + sizeof (log_rec_redo);
       data_ptr = PTR_ALIGN (data_ptr, MAX_ALIGNMENT);
-      rcv_data_buffer.extend_to (redo.length);
       std::memcpy (rcv_data_buffer.get_ptr (), data_ptr, redo.length);
 
       (void) log_execute_run_postpone (&thread_ref, &entry.m_lsa, &redo, rcv_data_buffer.get_ptr ());
