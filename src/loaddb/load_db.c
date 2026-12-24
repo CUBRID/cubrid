@@ -1268,7 +1268,8 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
       stmt_cnt = db_parse_one_statement (session);
       if (session->parser->flag.has_blob_clob_as_external && !is_blob_clob_reported)
 	{
-	  print_log_msg (1, "BLOB and CLOB of the file are loaded as BFILE and CFILE.\n");
+	  print_log_msg (1, "The file has no \"%s\" line: its BLOB and CLOB are loaded as BFILE and CFILE.\n",
+			 UNLOADDB_INTERNAL_LOB_MARK);
 	  is_blob_clob_reported = true;
 	}
       if (stmt_cnt > 0)
