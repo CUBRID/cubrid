@@ -576,6 +576,32 @@ log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int g
 }
 #endif /* CCI_XA */
 
+#ifdef CCI_XA
+/*
+ * log_2pc_dblink_abort_after_prepare - abort a transaction whose first phase failed after its XA prepares went out
+ *
+ * return: state of the transaction after the local abort
+ *
+ *   tdes(in/out): the coordinator transaction
+ *   participants(in): its participants
+ *
+ * NOTE: Some participants may have prepared, and only the decision delivered to them ends their branches: their
+ *       rows of _db_global_tran are on disk at 'P' (the local abort undoes an update of this transaction), which
+ *       only a restart of this server would read. An interrupt (cubrid killtran, the client's cancel) gets here
+ *       too, by failing the page fix of the update of the rows. Hand the abort to the 2PC daemon now, as the
+ *       ordinary abort does, so that the participants do not stay in doubt, holding their locks, until a restart.
+ */
+static TRAN_STATE
+log_2pc_dblink_abort_after_prepare (THREAD_ENTRY * thread_p, LOG_TDES * tdes, DBLINK_CONN_INFO * participants)
+{
+  TRAN_STATE state = log_abort_local (thread_p, tdes, false);
+
+  log_2pc_dblink_deliver_decision (thread_p, tdes, tdes->gtrid, false, tdes->coord->num_particps, participants);
+
+  return state;
+}
+#endif /* CCI_XA */
+
 /*
  * log_2pc_commit_first_phase
  *
@@ -710,7 +736,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	  if (error != NO_ERROR)
 	    {
 	      log_sysop_abort (thread_p);
-	      *state = log_abort_local (thread_p, tdes, false);
+	      *state = log_2pc_dblink_abort_after_prepare (thread_p, tdes, participants);
 	      return error;
 	    }
 	}
@@ -730,7 +756,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 						   participants[i].conn_handle, new_state);
 	  if (error != NO_ERROR)
 	    {
-	      *state = log_abort_local (thread_p, tdes, false);
+	      *state = log_2pc_dblink_abort_after_prepare (thread_p, tdes, participants);
 	      return error;
 	    }
 	}
