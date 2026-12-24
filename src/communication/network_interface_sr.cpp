@@ -14226,7 +14226,7 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 	  goto error;
 	}
     }
-  else if (cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
+  else if ((error_code = cdc_restart_call (thread_p, &start_lsa)) == NO_ERROR)
     {
       /* the client failed in the middle of a LOB value and asks for its extraction call again */
       error_code = cdc_make_loginfo (thread_p, &start_lsa);
@@ -14240,6 +14240,11 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 	{
 	  goto error;
 	}
+    }
+  else if (error_code != ER_CDC_INVALID_LOG_LSA)
+    {
+      /* the lsa could not be checked, e.g. the first log archive cannot be mounted */
+      goto error;
     }
   else
     {
