@@ -82,6 +82,10 @@
 #include "xserver_interface.h"
 #include "utility.h"
 #include "vacuum.h"
+#include "heap_file.h"
+#ifdef CCI_XA
+#include "dblink_2pc_daemon.h"
+#endif /* CCI_XA */
 #if !defined(WINDOWS)
 #include "heartbeat.h"
 #endif
@@ -146,6 +150,13 @@ static int ha_Log_applier_state_num = 0;
 using css_request_worker_pool_t = worker_pool_type<cubthread::stats_t::on, cubthread::pool_t::elastic>;
 static css_request_worker_pool_t *css_Server_request_worker_pool = NULL;
 
+static bool
+css_is_lock_owner (CSS_CONN_ENTRY &conn)
+{
+  int tran_index = conn.get_tran_index ();
+  return tran_index != NULL_TRAN_INDEX && lock_is_tran_waited_for (tran_index);
+}
+
 class css_server_task : public cubthread::entry_task
 {
 public:
@@ -160,6 +171,11 @@ public:
   void execute (context_type &thread_ref) override final;
 
   // retire not overwritten; task is automatically deleted
+
+  bool is_lock_owner (void) const override final
+  {
+    return css_is_lock_owner (m_conn);
+  }
 
 private:
   CSS_CONN_ENTRY &m_conn;
@@ -652,6 +668,9 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
 
   max_request_concurrency = prm_get_integer_value (PRM_ID_MAX_REQUEST_CONCURRENCY);
   max_request_worker = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
+  /* prm_tune_parameters () gives each core of the request worker pool at least one slot */
+  assert (max_request_concurrency >= cubthread::system_core_count ());
+  assert (max_request_worker >= max_request_concurrency);
 
   max_connection_workers = prm_get_integer_value (PRM_ID_CSS_MAX_CONNECTION_WORKER);
 
@@ -723,6 +742,15 @@ shutdown:
 
   // stop load sessions
   cubload::worker_manager_stop_all ();
+
+  /* Stop the daemons that log as a system worker or a user transaction. From the flush below until the log writers
+   * stop, nothing but the system transaction may log (the assert below), so that the log writers ship what was
+   * logged before they stop. A new daemon that logs stops here as well. The boot shutdown calls these again, and
+   * the calls then do nothing. */
+  heap_bestspace_daemon_destroy ();
+#ifdef CCI_XA
+  dblink_2pc_daemon_stop ();
+#endif /* CCI_XA */
 
   /* Write the serial cache blocks' unissued tails back while the log writer can still ship them:
    * nothing issues serial values past this point. */
@@ -2209,7 +2237,7 @@ css_set_thread_info (THREAD_ENTRY * thread_p, int client_id, int rid, int tran_i
   lock_reset_request_state (thread_p);
   thread_p->query_entry = NULL;
   thread_p->tran_next_wait = NULL;
-  thread_p->oos_oids.clear ();
+  thread_p->clear_oos_tracking ();
 
   thread_p->end_resource_tracks ();
   thread_clear_recursion_depth (thread_p);
@@ -2369,7 +2397,8 @@ css_run_one_request (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
  *   thread_ref(in):
  *   conn_ref(in):
  *
- * Note: 1. Stop on shutdown or when this connection's core has queued work.
+ * Note: 1. Stop on shutdown, when this connection's core has queued work, or while lock owners need workers of
+ *          their own and this connection's transaction is not one.
  *       2. Wait up to the window through worker::eager_poll_and_receive ().
  *       3. Run what came in, resetting the thread before each request.
  *       4. Call worker::eager_finish (), then wait again unless step 2 said to stop.
@@ -2390,7 +2419,7 @@ css_eager_receive_loop (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
 
   for (;;)
     {
-      /* STEP 1. Stop on shutdown or when this connection's core has queued work. */
+      /* STEP 1. Stop on shutdown, when this connection's core has queued work, or for other lock owners. */
       if (thread_ref.shutdown)
 	{
 	  return;
@@ -2398,6 +2427,11 @@ css_eager_receive_loop (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
       if (css_Server_request_worker_pool->has_queued_task_on_core (static_cast<size_t> (conn_ref.idx)))
 	{
 	  /* work waiting on this connection's core outranks this thread's wait */
+	  return;
+	}
+      if (css_Server_request_worker_pool->has_lock_owner_worker () && !css_is_lock_owner (conn_ref))
+	{
+	  /* this may be one of their workers, whose place is for the next lock owner once the transaction has ended */
 	  return;
 	}
 
@@ -2909,7 +2943,8 @@ css_set_max_concurrency_and_workers (std::size_t max_concurrency, std::size_t ma
 {
   if (css_Server_request_worker_pool)
     {
-      assert (max_concurrency > 0);
+      /* cubthread::tune_request_parameters () gives each core at least one slot */
+      assert (max_concurrency >= cubthread::system_core_count ());
       assert (max_worker >= max_concurrency);
 
       css_Server_request_worker_pool->adjust_runtime_parameter (max_concurrency, max_worker);
@@ -2960,6 +2995,6 @@ css_start_all_threads (void)
                 "\tstarting transaction workers: %s\n"
                 "\telapsed time: %lld microseconds",
                 start_workers ? "true" : "false",
-                std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
+                (long long) std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
 }
 // *INDENT-ON*

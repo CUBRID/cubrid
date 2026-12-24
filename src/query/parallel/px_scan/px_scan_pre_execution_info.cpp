@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -218,6 +217,8 @@ namespace parallel_scan
 	      {
 		return err_code;
 	      }
+	    specp->s_id.s.isid.nl_miss_notify = qexec_nl_batch_note_miss;
+	    specp->s_id.s.isid.nl_miss_arg = xptr;
 	  }
 	  break;
 	  case ACCESS_METHOD_SEQUENTIAL_RECORD_INFO:

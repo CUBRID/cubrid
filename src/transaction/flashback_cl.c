@@ -54,7 +54,10 @@ typedef enum
 {
   FLASHBACK_INSERT = 0,
   FLASHBACK_UPDATE,
-  FLASHBACK_DELETE
+  FLASHBACK_DELETE,
+  FLASHBACK_TRIGGER_INSERT,	/* a change by a trigger action, which flashback reverts as a user change */
+  FLASHBACK_TRIGGER_UPDATE,
+  FLASHBACK_TRIGGER_DELETE
 } FLASHBACK_DML_TYPE;
 
 #if defined(WINDOWS)
@@ -319,25 +322,34 @@ flashback_unpack_and_print_summary (char **summary_buffer, FLASHBACK_SUMMARY_INF
 }
 
 static int
-flashback_check_and_resize_sql_memory (char **sql, int req_size, int *max_sql_size)
+flashback_check_and_resize_sql_memory (char **sql, INT64 req_size, int *max_sql_size)
 {
   char *tmp = NULL;
+  INT64 new_size = *max_sql_size;
 
   if (req_size <= *max_sql_size)
     {
       return NO_ERROR;
     }
 
-  while (*max_sql_size < req_size)
+  /* the size of a statement is an int: one that would be larger, as LOB values make it, is not made */
+  if (req_size > INT_MAX)
     {
-      *max_sql_size = *max_sql_size * 2;
+      util_log_write_errid (MSGCAT_UTIL_GENERIC_NO_MEM);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
-  tmp = (char *) realloc (*sql, *max_sql_size);
+  while (new_size < req_size)
+    {
+      new_size = MIN (new_size * 2, (INT64) INT_MAX);
+    }
+
+  tmp = (char *) realloc (*sql, (size_t) new_size);
 
   if (tmp)
     {
       *sql = tmp;
+      *max_sql_size = (int) new_size;
     }
   else
     {
@@ -476,8 +488,10 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
 	      strcat (*sql, "null");
 	    }
 	}
-      else if (IS_STRING_TYPE (type))
+      else if (IS_STRING_TYPE (type) || type == DB_TYPE_CLOB)
 	{
+	  /* an internal CLOB comes as its content, and a string becomes a CLOB only by an explicit conversion */
+	  const char *format = (type == DB_TYPE_CLOB) ? "CHAR_TO_CLOB(%s)" : "%s";
 	  int result_length = 0;
 	  char *result_string = NULL;
 
@@ -489,7 +503,8 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
 	      return ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
 
-	  error = flashback_check_and_resize_sql_memory (sql, sql_length + result_length + 1, max_sql_size);
+	  error = flashback_check_and_resize_sql_memory (sql, (INT64) sql_length + result_length + strlen (format) + 1,
+							 max_sql_size);
 	  if (error != NO_ERROR)
 	    {
 	      free_and_init (result_string);
@@ -497,13 +512,25 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
 	      return error;
 	    }
 
-	  sprintf (*sql + sql_length, "%s", result_string);
+	  sprintf (*sql + sql_length, format, result_string);
 
 	  free_and_init (result_string);
 	}
+      else if (type == DB_TYPE_BLOB)
+	{
+	  /* an internal BLOB comes as its content in a bit string literal: X'...', or B'...' for a bit count that is not a
+	   * multiple of 4 */
+	  error = flashback_check_and_resize_sql_memory (sql, (INT64) sql_length + strlen (s_data) + 14, max_sql_size);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+
+	  sprintf (*sql + sql_length, "BIT_TO_BLOB(%s)", s_data);
+	}
       else if (IS_QOUTES_NEEDED (type))
 	{
-	  error = flashback_check_and_resize_sql_memory (sql, sql_length + strlen (s_data) + 3, max_sql_size);
+	  error = flashback_check_and_resize_sql_memory (sql, (INT64) sql_length + strlen (s_data) + 3, max_sql_size);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
@@ -513,7 +540,7 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
 	}
       else
 	{
-	  error = flashback_check_and_resize_sql_memory (sql, sql_length + strlen (s_data) + 1, max_sql_size);
+	  error = flashback_check_and_resize_sql_memory (sql, (INT64) sql_length + strlen (s_data) + 1, max_sql_size);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
@@ -532,6 +559,66 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
   return NO_ERROR;
 }
 
+/*
+ * flashback_append_condition_column () - Append "[name] = value" of one condition column to sql, after " and " unless
+ *   it is the first. An internal LOB has no '=' operator: it is compared as the string or bit string it converts to,
+ *   so that a row is not taken for another one that differs only in it.
+ *   is_first(in/out): true until a column is appended
+ */
+static int
+flashback_append_condition_column (char **data, char **sql, int *max_sql_size, SM_ATTRIBUTE * attr, bool * is_first)
+{
+  const DB_TYPE type = attr->type->id;
+  const char *format = "[%s] = ";
+  DB_TYPE value_type = type;
+  int error;
+
+  if (type == DB_TYPE_CLOB)
+    {
+      format = "CLOB_TO_CHAR ([%s]) = ";
+      value_type = DB_TYPE_STRING;
+    }
+  else if (type == DB_TYPE_BLOB)
+    {
+      format = "BLOB_TO_BIT ([%s]) = ";
+      value_type = DB_TYPE_VARBIT;
+    }
+
+  /* check SQL length
+   * sql + " and " + column name + format */
+  error = flashback_check_and_resize_sql_memory (sql, strlen (*sql) + strlen (attr->header.name) + strlen (format) + 6,
+						 max_sql_size);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (!*is_first)
+    {
+      strcat (*sql, " and ");
+    }
+  *is_first = false;
+  sprintf (*sql + strlen (*sql), format, attr->header.name);
+
+  return flashback_process_column_data (data, sql, max_sql_size, value_type, true);
+}
+
+/*
+ * flashback_end_condition () - End a condition flashback_append_condition_column () built
+ */
+static int
+flashback_end_condition (char **sql, int *max_sql_size)
+{
+  int error = flashback_check_and_resize_sql_memory (sql, strlen (*sql) + 10, max_sql_size);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  strcat (*sql, " limit 1;");
+  return NO_ERROR;
+}
+
 static void
 flashback_print_detail (int trid, char *user, char *flashback, char *original, FILE * outfp)
 {
@@ -547,6 +634,7 @@ flashback_print_update (char **loginfo, int trid, char *user, const char *classn
   MOP classop;
   SM_CLASS *class_;
   SM_ATTRIBUTE *attr;
+  bool is_first;
 
   int error = NO_ERROR;
 
@@ -605,31 +693,21 @@ flashback_print_update (char **loginfo, int trid, char *user, const char *classn
     }
 
   attr = class_->ordered_attributes;
+  is_first = true;
   for (i = 0; i < num_change_col; i++)
     {
-      /* check SQL length
-       * cond_sql + column name + length of " = and/limit 1;" */
-      error =
-	flashback_check_and_resize_sql_memory (&cond_sql, strlen (cond_sql) + strlen (attr->header.name) + 15,
-					       &max_cond_sql_size);
+      error = flashback_append_condition_column (&ptr, &cond_sql, &max_cond_sql_size, attr, &is_first);
       if (error != NO_ERROR)
 	{
 	  goto error;
 	}
 
-      sprintf (cond_sql + strlen (cond_sql), "[%s] = ", attr->header.name);
-
-      flashback_process_column_data (&ptr, &cond_sql, &max_cond_sql_size, attr->type->id, true);
-      if (i != num_change_col - 1)
-	{
-	  strcat (cond_sql, " and ");
-	}
-      else
-	{
-	  strcat (cond_sql, " limit 1;");
-	}
-
       attr = attr->order_link;
+    }
+  error = flashback_end_condition (&cond_sql, &max_cond_sql_size);
+  if (error != NO_ERROR)
+    {
+      goto error;
     }
 
   ptr = or_unpack_int (ptr, &num_cond_col);
@@ -652,7 +730,11 @@ flashback_print_update (char **loginfo, int trid, char *user, const char *classn
 
       sprintf (sql + strlen (sql), "[%s] = ", attr->header.name);
 
-      flashback_process_column_data (&ptr, &sql, &max_sql_size, attr->type->id, false);
+      error = flashback_process_column_data (&ptr, &sql, &max_sql_size, attr->type->id, false);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
       if (i != num_cond_col - 1)
 	{
 	  strcat (sql, ", ");
@@ -705,7 +787,11 @@ flashback_print_update (char **loginfo, int trid, char *user, const char *classn
 
 	  sprintf (original_sql + strlen (original_sql), "[%s] = ", attr->header.name);
 
-	  flashback_process_column_data (&ptr, &original_sql, &max_original_size, attr->type->id, false);
+	  error = flashback_process_column_data (&ptr, &original_sql, &max_original_size, attr->type->id, false);
+	  if (error != NO_ERROR)
+	    {
+	      goto error;
+	    }
 	  if (i != num_change_col - 1)
 	    {
 	      strcat (original_sql, ", ");
@@ -731,32 +817,21 @@ flashback_print_update (char **loginfo, int trid, char *user, const char *classn
 	}
 
       attr = class_->ordered_attributes;
+      is_first = true;
       for (i = 0; i < num_cond_col; i++)
 	{
-	  /* check SQL length
-	   * cond_sql + column name + length of " = and/limit 1;" */
-	  error =
-	    flashback_check_and_resize_sql_memory (&original_sql,
-						   strlen (original_sql) + strlen (attr->header.name) + 15,
-						   &max_original_size);
+	  error = flashback_append_condition_column (&ptr, &original_sql, &max_original_size, attr, &is_first);
 	  if (error != NO_ERROR)
 	    {
 	      goto error;
 	    }
 
-	  sprintf (original_sql + strlen (original_sql), "[%s] = ", attr->header.name);
-
-	  flashback_process_column_data (&ptr, &original_sql, &max_original_size, attr->type->id, true);
-	  if (i != num_cond_col - 1)
-	    {
-	      strcat (original_sql, " and ");
-	    }
-	  else
-	    {
-	      strcat (original_sql, " limit 1;");
-	    }
-
 	  attr = attr->order_link;
+	}
+      error = flashback_end_condition (&original_sql, &max_original_size);
+      if (error != NO_ERROR)
+	{
+	  goto error;
 	}
     }
 
@@ -806,6 +881,7 @@ flashback_print_delete (char **loginfo, int trid, char *user, const char *classn
   MOP classop;
   SM_CLASS *class_;
   SM_ATTRIBUTE *attr;
+  bool is_first;
 
   int error = NO_ERROR;
 
@@ -862,7 +938,11 @@ flashback_print_delete (char **loginfo, int trid, char *user, const char *classn
 	  goto error;
 	}
 
-      flashback_process_column_data (&ptr, &sql, &max_sql_size, attr->type->id, false);
+      error = flashback_process_column_data (&ptr, &sql, &max_sql_size, attr->type->id, false);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
       if (i != num_cond_col - 1)
 	{
 	  strcat (sql, ", ");
@@ -897,32 +977,21 @@ flashback_print_delete (char **loginfo, int trid, char *user, const char *classn
 	}
 
       attr = class_->ordered_attributes;
+      is_first = true;
       for (i = 0; i < num_cond_col; i++)
 	{
-	  /* check SQL length
-	   * cond_sql + column name + length of " = and/limit 1" */
-	  error =
-	    flashback_check_and_resize_sql_memory (&sql, strlen (original_sql) + strlen (attr->header.name) + 15,
-						   &max_sql_size);
+	  error = flashback_append_condition_column (&ptr, &original_sql, &max_original_size, attr, &is_first);
 	  if (error != NO_ERROR)
 	    {
 	      goto error;
 	    }
 
-	  sprintf (original_sql + strlen (original_sql), "[%s] = ", attr->header.name);
-
-	  flashback_process_column_data (&ptr, &original_sql, &max_original_size, attr->type->id, true);
-
-	  if (i != num_cond_col - 1)
-	    {
-	      strcat (original_sql, " and ");
-	    }
-	  else
-	    {
-	      strcat (original_sql, " limit 1;");
-	    }
-
 	  attr = attr->order_link;
+	}
+      error = flashback_end_condition (&original_sql, &max_original_size);
+      if (error != NO_ERROR)
+	{
+	  goto error;
 	}
     }
 
@@ -965,6 +1034,7 @@ flashback_print_insert (char **loginfo, int trid, char *user, const char *classn
   MOP classop;
   SM_CLASS *class_;
   SM_ATTRIBUTE *attr;
+  bool is_first;
 
   int error = NO_ERROR;
 
@@ -1009,30 +1079,21 @@ flashback_print_insert (char **loginfo, int trid, char *user, const char *classn
     }
 
   attr = class_->ordered_attributes;
+  is_first = true;
   for (i = 0; i < num_change_col; i++)
     {
-      /* check SQL length
-       * cond_sql + column name + length of " = and/limit 1" */
-      error =
-	flashback_check_and_resize_sql_memory (&sql, strlen (sql) + strlen (attr->header.name) + 15, &max_sql_size);
+      error = flashback_append_condition_column (&ptr, &sql, &max_sql_size, attr, &is_first);
       if (error != NO_ERROR)
 	{
 	  goto error;
 	}
 
-      sprintf (sql + strlen (sql), "[%s] = ", attr->header.name);
-
-      flashback_process_column_data (&ptr, &sql, &max_sql_size, attr->type->id, true);
-      if (i != num_change_col - 1)
-	{
-	  strcat (sql, " and ");
-	}
-      else
-	{
-	  strcat (sql, " limit 1;");
-	}
-
       attr = attr->order_link;
+    }
+  error = flashback_end_condition (&sql, &max_sql_size);
+  if (error != NO_ERROR)
+    {
+      goto error;
     }
 
   if (is_detail)
@@ -1066,7 +1127,11 @@ flashback_print_insert (char **loginfo, int trid, char *user, const char *classn
 	      goto error;
 	    }
 
-	  flashback_process_column_data (&ptr, &original_sql, &max_original_size, attr->type->id, false);
+	  error = flashback_process_column_data (&ptr, &original_sql, &max_original_size, attr->type->id, false);
+	  if (error != NO_ERROR)
+	    {
+	      goto error;
+	    }
 	  if (i != num_change_col - 1)
 	    {
 	      strcat (original_sql, ", ");
@@ -1126,7 +1191,7 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
 
   int error = NO_ERROR;
 
-  FLASHBACK_DML_TYPE dml_type;
+  int dml_type;
 
   INT64 b_classoid;
   OID classoid;
@@ -1143,7 +1208,7 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
       ptr = or_unpack_string_nocopy (ptr, &user);
       ptr = or_unpack_int (ptr, &dataitem_type);
 
-      ptr = or_unpack_int (ptr, (int *) &dml_type);
+      ptr = or_unpack_int (ptr, &dml_type);
       ptr = or_unpack_int64 (ptr, &b_classoid);
       memcpy (&classoid, &b_classoid, sizeof (OID));
 
@@ -1151,21 +1216,29 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
 
       da_get (classlist, class_index, classname);
 
+      if (dml_type < FLASHBACK_INSERT || dml_type > FLASHBACK_TRIGGER_DELETE)
+	{
+	  /* the server sends no other DML type, and the length of an unknown item is unknown */
+	  assert (false);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  return ER_GENERIC_ERROR;
+	}
+
       switch (dml_type)
 	{
 	case FLASHBACK_INSERT:
+	case FLASHBACK_TRIGGER_INSERT:
 	  error = flashback_print_insert (&ptr, trid, user, classname, is_detail, outfp);
 	  break;
 	case FLASHBACK_UPDATE:
+	case FLASHBACK_TRIGGER_UPDATE:
 	  /* UPDATE */
 	  error = flashback_print_update (&ptr, trid, user, classname, is_detail, outfp);
 	  break;
 	case FLASHBACK_DELETE:
+	case FLASHBACK_TRIGGER_DELETE:
 	  /* DELETE */
 	  error = flashback_print_delete (&ptr, trid, user, classname, is_detail, outfp);
-	  break;
-	default:
-	  assert (false);
 	  break;
 	}
 
