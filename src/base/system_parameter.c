@@ -11155,7 +11155,7 @@ prm_tune_parameters (void)
       /* slot. apply the rule of the concurrency slot daemon at run time: raise both values to the core count, and */
       /* keep max_request_worker at least max_request_concurrency. max_request_worker is an absolute lazy hard cap. */
       /* keep its default at CSS_MAX_CLIENT_COUNT. the worker pool approaches it with bounded pool-wide growth and */
-      /* reserves a small portion for blocking continuations. */
+      /* reserves small portions for blocking continuations and for lock owners. */
       request_concurrency = (size_t) PRM_GET_INT (max_request_concurrency_prm->value);
       request_worker = (size_t) PRM_GET_INT (max_request_worker_prm->value);
       cubthread::tune_request_parameters ((size_t) system_cpu_count, CSS_MAX_CLIENT_COUNT, request_concurrency,

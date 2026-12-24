@@ -2814,12 +2814,17 @@ find_idle_cas (void)
 	{
 	  continue;
 	}
-      if (shm_appl->as_info[i].uts_status == UTS_STATUS_IDLE
-#if !defined (WINDOWS)
-	  && kill (shm_appl->as_info[i].pid, 0) == 0
-#endif
-	)
+      if (shm_appl->as_info[i].uts_status == UTS_STATUS_IDLE)
 	{
+#if !defined (WINDOWS)
+	  /* a CAS killed by SIGKILL leaves its pid, and run_appl_server () leaves -1 when the new CAS does not get ready;
+	   * kill (-1, 0) would check every process the broker can signal. cas_monitor_worker () restarts the entry. */
+	  if (shm_appl->as_info[i].pid <= 0 || kill (shm_appl->as_info[i].pid, 0) < 0)
+	    {
+	      shm_appl->as_info[i].uts_status = UTS_STATUS_RESTART;
+	      continue;
+	    }
+#endif
 	  idle_cas_id = i;
 	  wait_cas_id = -1;
 	  break;
@@ -2858,7 +2863,7 @@ find_idle_cas (void)
       h_proc = OpenProcess (SYNCHRONIZE, FALSE, shm_appl->as_info[idle_cas_id].pid);
       if (h_proc == NULL)
 	{
-	  shm_appl->as_info[i].uts_status = UTS_STATUS_RESTART;
+	  shm_appl->as_info[idle_cas_id].uts_status = UTS_STATUS_RESTART;
 	  idle_cas_id = -1;
 	}
       else

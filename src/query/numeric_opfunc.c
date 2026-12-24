@@ -4601,6 +4601,53 @@ numeric_agg_expr_from_dbv (const DB_VALUE * dbv, NUMERIC_AGG_EXPR_VAL * out)
 }
 
 /*
+ * numeric_agg_expr_from_dbv_to_scale () - unpack a NUMERIC DB_VALUE of any precision, giving up digits below a scale
+ *   return: true when the coefficient fits uint128, false when |dbv| >= 2^128 * 10^-(out->scale), out->scale <= scale
+ *   dbv(in): a non-NULL NUMERIC value
+ *   scale(in): the scale below which the caller does not need the digits themselves
+ *   out(out): the agg-expr value; its sign and its scale are set in both cases
+ *   dropped(out): whether a nonzero digit was given up: |dbv| is then above |out|, by less than one unit of its last
+ *                 digit
+ *
+ * A value of 39 or 40 digits (a quotient, or a product with one) may not fit the word domain. Its last digits are
+ * dropped one by one, only while it does not fit and only below the given scale.
+ */
+bool
+numeric_agg_expr_from_dbv_to_scale (const DB_VALUE * dbv, int scale, NUMERIC_AGG_EXPR_VAL * out, bool * dropped)
+{
+  uint64_t words[NUMERIC_AS_WORDS];
+  int dbv_scale, i;
+
+  assert (dbv != NULL && DB_VALUE_DOMAIN_TYPE (dbv) == DB_TYPE_NUMERIC && !DB_IS_NULL (dbv));
+
+  numeric_bytes_to_words (db_locate_numeric (dbv), DB_NUMERIC_BUF_SIZE, words, NUMERIC_AS_WORDS, NUMERIC_AS_WORD_BYTES);
+  dbv_scale = db_get_numeric_scale (dbv, NULL);
+  *dropped = false;
+  while (words[0] != 0 && dbv_scale > scale)
+    {
+      uint64_t digit = 0;
+
+      for (i = 0; i < NUMERIC_AS_WORDS; i++)
+	{
+	  const uint128_t part = ((uint128_t) digit << 64) | words[i];
+
+	  words[i] = (uint64_t) (part / 10);
+	  digit = (uint64_t) (part % 10);
+	}
+      *dropped = *dropped || digit != 0;
+      dbv_scale--;
+    }
+  numeric_agg_expr_make (out, ((uint128_t) words[1] << 64) | words[2], dbv_scale, numeric_is_negative (dbv));
+  if (words[0] != 0)
+    {
+      /* numeric_agg_expr_make () saw the low words only, which may be zero */
+      out->is_negative = numeric_is_negative (dbv);
+      return false;
+    }
+  return true;
+}
+
+/*
  * numeric_agg_expr_from_disk () - unpack a NUMERIC attribute's record bytes into an agg-expr value
  *   return: true on success, false when the coefficient does not fit uint128
  *   disk(in): the attribute's first byte in the record (the 3-byte header)

@@ -6706,6 +6706,20 @@ stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
 
   ptr = or_unpack_int (ptr, &indx_info->func_idx_col_id);
 
+  ptr = or_unpack_int (ptr, &indx_info->num_key_attrs);
+
+  ptr = or_unpack_int (ptr, &offset);
+  indx_info->key_attr_ids =
+    stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], indx_info->num_key_attrs);
+  if (indx_info->key_attr_ids == NULL)
+    {
+      return NULL;
+    }
+
+  ptr = or_unpack_int (ptr, &indx_info->key_prefix_length);
+
+  BTID_SET_NULL (&indx_info->root_info.btid);
+
   /* the B-tree's key domain */
   ptr = stx_unpack_domain (thread_p, ptr, &indx_info->key_type);
 
