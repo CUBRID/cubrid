@@ -6782,21 +6782,25 @@ null_list:
   memset (ptr, 0, OR_ALIGNED_BUF_SIZE (a_reply) - (ptr - reply));
 #endif
 
-  deleter = [replydata, page_ptr, queryinfo_string]() noexcept
-  {
-    if (replydata)
+  if (replydata != NULL || page_ptr != NULL || queryinfo_string != NULL)
+    {
+      /* an error has nothing to free, and may come from a lack of memory: it must not allocate here */
+      deleter = [replydata, page_ptr, queryinfo_string]() noexcept
       {
-	free (replydata);
-      }
-    if (page_ptr)
-      {
-	free (page_ptr);
-      }
-    if (queryinfo_string)
-      {
-	free (queryinfo_string);
-      }
-  };
+	if (replydata)
+	  {
+	    free (replydata);
+	  }
+	if (page_ptr)
+	  {
+	    free (page_ptr);
+	  }
+	if (queryinfo_string)
+	  {
+	    free (queryinfo_string);
+	  }
+      };
+    }
   css_send_reply_and_3_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), replydata,
 				       replydata_size, page_ptr, page_size, queryinfo_string, queryinfo_string_length, std::move (deleter));
 
