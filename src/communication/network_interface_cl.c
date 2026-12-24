@@ -6479,17 +6479,102 @@ end:
 #endif /* !CS_MODE */
 }
 
-static int
-is_top_level_class (MOBJ mobj)
+/*
+ * stats_get_top_level_classes () - the classes of UPDATE STATISTICS ON ALL CLASSES: every table, and not its partitions
+ *   return: list of the class MOPs, to free with locator_free_list_mops (), or NULL on error
+ *
+ * NOTE: _db_class is read under a snapshot, so a class that another transaction has dropped and not committed is still
+ *       in the list, and its turn waits for the end of that transaction. The heap of the root class has no versions: the
+ *       record of such a class is not there any more, and a DROP that is rolled back would leave the class with its old
+ *       statistics.
+ */
+static LIST_MOPS *
+stats_get_top_level_classes (void)
 {
-  assert (mobj != NULL);
+  const char *query = "SELECT [c].[class_of] FROM [" CT_CLASS_NAME "] [c] WHERE [c].[class_type] = 0 "
+    "AND ([c].[partition] IS NULL OR EXISTS (SELECT 1 FROM TABLE ([c].[partition]) AS [p] ([x]) "
+    "WHERE [p].[x].[pname] IS NULL))";
+  DB_QUERY_RESULT *result = NULL;
+  DB_QUERY_ERROR query_error;
+  DB_VALUE value;
+  LIST_MOPS *lmops = NULL;
+  int count, error, save;
 
-  SM_CLASS *class_ = (SM_CLASS *) mobj;
-  bool is_class = class_->class_type == SM_CLASS_CT;
-  bool is_root_partition_class = (class_->partition == NULL ||
-				  class_->partition->class_partition_type == DB_PARTITIONED_CLASS);
+  AU_SAVE_AND_DISABLE (save);
 
-  return (is_class && is_root_partition_class);
+  count = db_compile_and_execute_local (query, &result, &query_error);
+  if (count < 0)
+    {
+      goto end;
+    }
+
+  lmops = (LIST_MOPS *) malloc (sizeof (LIST_MOPS) + count * sizeof (MOP));
+  if (lmops == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LIST_MOPS) + count * sizeof (MOP));
+      goto end;
+    }
+  lmops->num = 0;
+
+  for (error = db_query_first_tuple (result); error == DB_CURSOR_SUCCESS && lmops->num < count;
+       error = db_query_next_tuple (result))
+    {
+      error = db_query_get_tuple_value (result, 0, &value);
+      if (error != NO_ERROR)
+	{
+	  break;
+	}
+      if (!DB_IS_NULL (&value))
+	{
+	  lmops->mops[lmops->num++] = db_get_object (&value);
+	}
+    }
+  if (error < 0)
+    {
+      locator_free_list_mops (lmops);
+      lmops = NULL;
+    }
+
+end:
+  if (result != NULL)
+    {
+      db_query_end (result);
+    }
+  AU_RESTORE (save);
+  return lmops;
+}
+
+/*
+ * stats_fetch_listed_class () - lock and fetch a class of stats_get_top_level_classes () at its turn
+ *   return: NO_ERROR or error code
+ *   classop(in):
+ *   is_dropped(out): the class was dropped after the list was taken: it has no statistics left to update, and the run
+ *                    goes on without it (CBRD-28234), the error cleared and returned for the progress. Any other
+ *                    failure (a lock timeout, for one) is the run's.
+ */
+static int
+stats_fetch_listed_class (MOP classop, bool * is_dropped)
+{
+  int error = NO_ERROR;
+
+  /* the MOP may not be known as a class yet: au_fetch_class_force () would fetch it as an instance first, under a lock
+   * that is stronger than a class needs */
+  if (locator_fetch_class (classop, DB_FETCH_READ) == NULL)
+    {
+      /* no error is set for a class that the workspace already knows as deleted */
+      error = er_errid ();
+      if (error == NO_ERROR)
+	{
+	  error = ER_FAILED;
+	}
+    }
+
+  *is_dropped = (error != NO_ERROR && WS_IS_DELETED (classop));
+  if (*is_dropped)
+    {
+      er_clear ();
+    }
+  return error;
 }
 
 /*
@@ -6568,7 +6653,7 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
   LIST_MOPS *lmops = NULL;
   int n_tables = 0, n_cols = 0;
 
-  lmops = locator_get_all_class_mops (DB_FETCH_READ, is_top_level_class);
+  lmops = stats_get_top_level_classes ();
   if (lmops == NULL)
     {
       return ER_FAILED;
@@ -6576,8 +6661,19 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
 
   for (int i = 0; i < lmops->num; i++)
     {
+      bool is_dropped;
+
       class_mop = lmops->mops[i];
-      if (locator_fetch_class (class_mop, DB_FETCH_READ) != NULL)
+      error = stats_fetch_listed_class (class_mop, &is_dropped);
+      if (is_dropped)
+	{
+	  error = NO_ERROR;
+	}
+      else if (error != NO_ERROR)
+	{
+	  break;
+	}
+      else
 	{
 	  INT64 class_start_msec = stats_progress_clock_msec ();
 
@@ -6634,11 +6730,10 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
   MOP class_mop = NULL;
   LIST_MOPS *lmops = NULL;
   PT_HISTOGRAM_INFO histogram_info;
-  DB_OBJECT *obj;
   int save;
   AU_SAVE_AND_DISABLE (save);
 
-  lmops = locator_get_all_class_mops (DB_FETCH_READ, is_top_level_class);
+  lmops = stats_get_top_level_classes ();
   if (lmops == NULL)
     {
       AU_RESTORE (save);
@@ -6668,21 +6763,17 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
       stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_STARTED, i + 1, lmops->num,
 				 class_start_msec, run_start_msec, NO_ERROR);
 
-      obj = db_find_class (sm_get_ch_name (class_mop));
-      if (obj == NULL)
+      bool is_dropped;
+
+      error = stats_fetch_listed_class (class_mop, &is_dropped);
+      if (error != NO_ERROR)
 	{
-	  assert (er_errid () != NO_ERROR);
-	  error = er_errid ();
 	  stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_FINISHED, i + 1,
 				     lmops->num, class_start_msec, run_start_msec, error);
-	  if (WS_IS_DELETED (class_mop))
+	  if (is_dropped)
 	    {
-	      /* another transaction dropped the class after the list was taken and before its turn: it has no
-	       * statistics left to update, so it is skipped as a NO HISTOGRAM class is, instead of failing the run
-	       * with the error of the lookup of its name (CBRD-28234). Any other failure stops the run as before. A
-	       * class of the skip list counts as excluded, or the warning below would call it not a top-level class. */
-	      er_clear ();
 	      error = NO_ERROR;
+	      /* a class of the skip list counts as excluded, or the warning below would call it not a top-level class */
 	      if (excluded)
 		{
 		  n_excluded++;
@@ -6697,7 +6788,7 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
       if (excluded)
 	{
 	  /* no histogram scan updates the statistics of this class */
-	  error = sm_update_statistics (obj, with_fullscan);
+	  error = sm_update_statistics (class_mop, with_fullscan);
 	}
       else
 	{
@@ -6709,14 +6800,15 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
 	  histogram_info.random_seed = random_seed;
 	  int hist_skipped = 0;
 
-	  error = update_or_drop_histogram_helper (NULL, obj, true /* quiet */ , &histogram_info, DO_HISTOGRAM_CREATE,
-						   &hist_skipped);
+	  error =
+	    update_or_drop_histogram_helper (NULL, class_mop, true /* quiet */ , &histogram_info, DO_HISTOGRAM_CREATE,
+					     &hist_skipped);
 	  n_hist_skipped += hist_skipped;
 	  if (error == ER_OBJ_INVALID_ARGUMENTS)
 	    {
 	      /* kept for parity with UPDATE STATISTICS ON <class>; the all-columns build does not return this today
 	       * (a class with no histogrammable column is handled inside the helper, which updates its statistics) */
-	      error = sm_update_statistics (obj, with_fullscan);
+	      error = sm_update_statistics (class_mop, with_fullscan);
 	    }
 	}
       stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_FINISHED, i + 1, lmops->num,
@@ -6735,7 +6827,7 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
 	}
 
       n_tables++;
-      for (DB_ATTRIBUTE * att = db_get_attributes_force (obj); att != NULL; att = db_attribute_next (att))
+      for (DB_ATTRIBUTE * att = db_get_attributes_force (class_mop); att != NULL; att = db_attribute_next (att))
 	{
 	  n_cols++;
 	}
