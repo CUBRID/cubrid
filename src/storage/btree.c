@@ -2218,7 +2218,8 @@ btree_load_overflow_key (THREAD_ENTRY * thread_p, BTID_INT * btid, VPID * first_
   rec.area_size = overflow_get_length (thread_p, first_overflow_page_vpid);
   if (rec.area_size == -1)
     {
-      return ER_FAILED;
+      ASSERT_ERROR_AND_SET (ret);
+      return ret;
     }
 
   rec.data = (char *) db_private_alloc (thread_p, rec.area_size);
@@ -5656,11 +5657,13 @@ btree_search_nonleaf_page (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pa
 	}
       else
 	{
-	  if (btree_read_record_without_decompression (thread_p, btid, &rec, &temp_key, &non_leaf_rec,
-						       BTREE_NON_LEAF_NODE, &clear_key, &offset,
-						       PEEK_KEY_VALUE) != NO_ERROR)
+	  int error_code = btree_read_record_without_decompression (thread_p, btid, &rec, &temp_key, &non_leaf_rec,
+								    BTREE_NON_LEAF_NODE, &clear_key, &offset,
+								    PEEK_KEY_VALUE);
+	  if (error_code != NO_ERROR)
 	    {
-	      return ER_FAILED;
+	      ASSERT_ERROR ();
+	      return error_code;
 	    }
 
 	  if (DB_VALUE_DOMAIN_TYPE (key) == DB_TYPE_MIDXKEY)
@@ -12577,7 +12580,7 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
       ret = btree_delete_overflow_key (thread_p, btid, P, p_slot_id, BTREE_NON_LEAF_NODE);
       if (ret != NO_ERROR)
 	{
-	  assert_release (false);
+	  ASSERT_ERROR ();
 	  goto exit_on_error;
 	}
     }
@@ -38428,7 +38431,7 @@ btree_leaf_remove_object (THREAD_ENTRY * thread_p, DB_VALUE * key, BTID_INT * bt
 	      if (error_code != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
-		  return ER_FAILED;
+		  return error_code;
 		}
 	      /* Key was successfully removed. */
 
@@ -38448,7 +38451,7 @@ btree_leaf_remove_object (THREAD_ENTRY * thread_p, DB_VALUE * key, BTID_INT * bt
 	      if (error_code != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
-		  return ER_FAILED;
+		  return error_code;
 		}
 	      /* First object was successfully replaced. Fall through. */
 	    }
