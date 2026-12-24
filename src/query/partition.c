@@ -3984,6 +3984,7 @@ partition_init_pruning_context (PRUNING_CONTEXT * pinfo)
   pinfo->cache_entry = NULL;
   pinfo->pred_slots = NULL;
   pinfo->pooled_pred = NULL;
+  pinfo->pred_trid = NULL_TRANID;
   pinfo->count = 0;
   pinfo->fp_cache_context = NULL;
   pinfo->partition_pred = NULL;
@@ -4415,6 +4416,7 @@ partition_take_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * mast
   pinfo->partition_pred = pred->pred;
   pinfo->fp_cache_context = NULL;	/* pooled_pred has it */
   pinfo->pooled_pred = pred;
+  pinfo->pred_trid = logtb_find_current_tranid (pinfo->thread_p);
 
   return NO_ERROR;
 }
@@ -4459,11 +4461,10 @@ partition_free_partition_predicate (PRUNING_CONTEXT * pinfo)
     {
       PARTITION_PRED *pred = pinfo->pooled_pred;
       int i;
-
-#if defined (SERVER_MODE)
-      /* the lock kept cache_entry */
-      assert (lock_get_object_lock (&pinfo->root_oid, oid_Root_class_oid) != NULL_LOCK);
-#endif /* SERVER_MODE */
+      /* The lock keeps cache_entry until the transaction ends. A stored function that the statement calls can abort it, and
+       * the lock may even be there again, taken by what the function ran after that: the entry may be another one. */
+      const bool is_entry_kept = (logtb_find_current_tranid (pinfo->thread_p) == pinfo->pred_trid
+				  && lock_get_object_lock (&pinfo->root_oid, oid_Root_class_oid) != NULL_LOCK);
 
       /* what this context computed was allocated in the heap of its thread, and attr_info is part of the context */
       (void) qexec_clear_partition_expression (pinfo->thread_p, pred->pred->func_regu, false);
@@ -4471,7 +4472,7 @@ partition_free_partition_predicate (PRUNING_CONTEXT * pinfo)
 	{
 	  partition_set_cache_info_for_expr (pred->pred->func_regu, pinfo->attr_id, pred->pred->cache_attrinfo);
 	}
-      for (i = 0; i < PARTITION_PRED_SLOTS_PER_THREAD; i++)
+      for (i = is_entry_kept ? 0 : PARTITION_PRED_SLOTS_PER_THREAD; i < PARTITION_PRED_SLOTS_PER_THREAD; i++)
 	{
 	  PARTITION_PRED *none = NULL;
 
@@ -4482,7 +4483,7 @@ partition_free_partition_predicate (PRUNING_CONTEXT * pinfo)
 	}
       if (i == PARTITION_PRED_SLOTS_PER_THREAD)
 	{
-	  /* other contexts of the slots returned theirs first */
+	  /* other contexts of the slots returned theirs first, or the slots may be gone */
 	  partition_free_pred (pinfo->thread_p, pred);
 	}
       pinfo->pooled_pred = NULL;

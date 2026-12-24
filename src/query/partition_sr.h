@@ -91,6 +91,7 @@ struct pruning_context
   func_pred *partition_pred;	/* partition predicate */
   struct partition_cache_entry *cache_entry;	/* the partition cache entry this context was read from, or NULL */
   PARTITION_PRED *pooled_pred;	/* partition_pred was taken from pred_slots and goes back to them, or NULL */
+  TRANID pred_trid;		/* the transaction that took pooled_pred: its lock keeps cache_entry */
   /* *INDENT-OFF* */
   std::atomic<PARTITION_PRED *> *pred_slots;	/* the slots of cache_entry for this thread */
   /* *INDENT-ON* */
