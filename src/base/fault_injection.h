@@ -71,6 +71,7 @@ typedef enum
   FI_TEST_FILE_IO_WRITE_PARTS1 = 100101,
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
   FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL = 100103,	/* fail the allocation of the last backup read task */
+  FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL = 100104,	/* fail the backup of the keys file after its header */
   FI_TEST_FILE_IO_DWB_DAEMON_ALLOC_FAIL = 100140,	/* fail the start of the second double write buffer daemon as
 							 * out of memory */
 

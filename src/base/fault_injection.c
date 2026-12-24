@@ -75,6 +75,7 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_FILE_IO_FORMAT, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_FILE_IO_WRITE_PARTS1, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_FILE_IO_WRITE_PARTS2, fi_handler_random_exit, FI_INIT_STATE},
+  {FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_PAGE_BUFFER_DAEMON_ALLOC_FAIL, fi_handler_out_of_memory, FI_INIT_STATE},
   {FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL, fi_handler_fail, FI_INIT_STATE},
