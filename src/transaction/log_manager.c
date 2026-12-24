@@ -17598,13 +17598,13 @@ cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
 
   if (LSA_ISNULL (lsa))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, LSA_AS_ARGS (lsa));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, 2, LSA_AS_ARGS (lsa));
       return ER_CDC_INVALID_LOG_LSA;
     }
 
   if (lsa->pageid >= LOGPAGEID_MAX)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, LSA_AS_ARGS (lsa));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, 2, LSA_AS_ARGS (lsa));
       return ER_CDC_INVALID_LOG_LSA;
     }
 
@@ -17646,7 +17646,7 @@ cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
       LSA_COPY (&process_lsa, &log_rec_header->forw_lsa);
     }
 
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, LSA_AS_ARGS (lsa));
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, 2, LSA_AS_ARGS (lsa));
   return ER_CDC_INVALID_LOG_LSA;
 }
 
