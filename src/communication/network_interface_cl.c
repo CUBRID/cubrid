@@ -14344,6 +14344,158 @@ internal_lob_read_from_release (INT64 handle)
 #endif /* !CS_MODE */
 }
 
+/*
+ * internal_lob_read_values () - Read small internal LOB values whole, in one request and with no stream
+ *   return: error code of the request
+ *   count(in): 1 to INTERNAL_LOB_READ_MAX_COUNT
+ *   locators(in), locator_lens(in): the locator texts, without a NUL
+ *   contents(out): the bytes of the values given, one after the other; the caller frees it (free_and_init)
+ *   sizes(out): the bytes of each value, or -1 for one not given: the user may not read it, it is gone, it has more
+ *               than INTERNAL_LOB_NO_STREAM_MAX bytes, its table is locked, or the reply was full.
+ *               internal_lob_read_from_open () reads that one, or reports why it cannot.
+ */
+int
+internal_lob_read_values (int count, const char *const *locators, const int *locator_lens, char **contents, int *sizes)
+{
+  // *INDENT-OFF*
+  std::vector<const char *> texts;
+  std::vector<int> text_sizes;
+  std::vector<int> asked;
+  std::vector<int> given;
+  // *INDENT-ON*
+  int asked_count;
+  int err = NO_ERROR;
+
+  *contents = NULL;
+  if (count <= 0 || count > INTERNAL_LOB_READ_MAX_COUNT)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  for (int i = 0; i < count; i++)
+    {
+      sizes[i] = -1;
+      err = internal_lob_locator_check_access (locators[i], locator_lens[i]);
+      if (err == NO_ERROR)
+	{
+	  texts.push_back (locators[i]);
+	  text_sizes.push_back (locator_lens[i]);
+	  asked.push_back (i);
+	}
+      else if (err == ER_LK_UNILATERALLY_ABORTED || ER_IS_SERVER_DOWN_ERROR (err))
+	{
+	  return err;
+	}
+      else
+	{
+	  er_clear ();
+	}
+    }
+  asked_count = (int) asked.size ();
+  if (asked_count == 0)
+    {
+      return NO_ERROR;
+    }
+  given.assign (asked_count, -1);
+
+#if defined (CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *request;
+  char *ptr;
+  char *data = NULL;
+  int data_size = 0;
+  int contents_size = 0;
+  int request_size = (asked_count + 1) * OR_INT_SIZE;
+  int req_error;
+
+  for (int i = 0; i < asked_count; i++)
+    {
+      request_size += text_sizes[i];
+    }
+  request = (char *) malloc ((size_t) request_size);
+  if (request == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) request_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  ptr = or_pack_int (request, asked_count);
+  for (int i = 0; i < asked_count; i++)
+    {
+      ptr = or_pack_int (ptr, text_sizes[i]);
+    }
+  for (int i = 0; i < asked_count; i++)
+    {
+      memcpy (ptr, texts[i], (size_t) text_sizes[i]);
+      ptr += text_sizes[i];
+    }
+
+  req_error = net_client_request2 (NET_SERVER_INTERNAL_LOB_READ, request, request_size, reply,
+				   OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &data, &data_size);
+  free_and_init (request);
+  err = ER_FAILED;
+  if (!req_error)
+    {
+      (void) or_unpack_int (reply + OR_INT_SIZE, &err);
+    }
+  err = stream_request_error (req_error, err);
+  if (err == NO_ERROR)
+    {
+      if (data != NULL && data_size >= asked_count * OR_INT_SIZE)
+	{
+	  ptr = data;
+	  for (int i = 0; i < asked_count; i++)
+	    {
+	      ptr = or_unpack_int (ptr, &given[i]);
+	      contents_size += MAX (given[i], 0);
+	    }
+	}
+      if (data == NULL || contents_size != data_size - asked_count * OR_INT_SIZE)
+	{
+	  err = ER_NET_DATA_TRUNCATED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	}
+    }
+  if (err != NO_ERROR)
+    {
+      if (data != NULL)
+	{
+	  free_and_init (data);
+	}
+      return err;
+    }
+  memmove (data, data + asked_count * OR_INT_SIZE, (size_t) contents_size);
+  *contents = data;
+#else /* CS_MODE */
+  int contents_size = internal_lob_read_small_values_bytes (asked_count, texts.data (), text_sizes.data ());
+  char *data = (char *) malloc (MAX (contents_size, 1));
+  THREAD_ENTRY *thread_p;
+
+  if (data == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) MAX (contents_size, 1));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  thread_p = enter_server ();
+  err = internal_lob_read_small_values (thread_p, asked_count, texts.data (), text_sizes.data (), data, contents_size,
+					given.data ());
+  exit_server (*thread_p);
+  if (err != NO_ERROR)
+    {
+      free_and_init (data);
+      return err;
+    }
+  *contents = data;
+#endif /* !CS_MODE */
+
+  for (int i = 0; i < asked_count; i++)
+    {
+      sizes[asked[i]] = given[i];
+    }
+  return NO_ERROR;
+}
+
 #if !defined(NDEBUG)
 /*
  * file_delete_target_file -

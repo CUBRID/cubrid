@@ -11413,9 +11413,12 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
-	      /* the WITH clause belongs to the UPDATE statement, so detach it before freeing the select */
-	      assert (select_statement->info.query.with == statement->info.update.with);
-	      select_statement->info.query.with = NULL;
+	      /* the WITH clause belongs to the UPDATE statement, so detach it before freeing the select. A select that
+	       * mq_translate () made again has its own copy of it instead (CBRD-29253), which is freed with the select */
+	      if (select_statement->info.query.with == statement->info.update.with)
+		{
+		  select_statement->info.query.with = NULL;
+		}
 	      parser_free_tree (parser, select_statement);
 	    }
 	  else
@@ -11613,6 +11616,30 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
 }
 
 /*
+ * do_flag_used_host_vars () - Flag the host variables a statement uses, whatever they hold
+ *   return: error code
+ *   used_vars_out (out): one flag per host variable of the parser; free with free_and_init ()
+ */
+static int
+do_flag_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, bool ** used_vars_out)
+{
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+  bool *used_vars;
+
+  *used_vars_out = NULL;
+  used_vars = (bool *) calloc ((size_t) var_count, sizeof (bool));
+  if (used_vars == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) var_count * sizeof (bool));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  (void) parser_walk_tree (parser, statement, do_mark_used_host_var, used_vars, NULL, NULL);
+  *used_vars_out = used_vars;
+  return NO_ERROR;
+}
+
+/*
  * do_get_internal_lob_used_host_vars () - Flag the host variables a statement uses
  *   return: error code
  *   used_vars_out (out): one flag per host variable of the parser, or NULL when none holds a LOB value;
@@ -11624,25 +11651,59 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
 static int
 do_get_internal_lob_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, bool ** used_vars_out)
 {
-  const int var_count = parser->host_var_count + parser->auto_param_count;
-  bool *used_vars;
-
   *used_vars_out = NULL;
   if (!do_has_internal_lob_host_var (parser))
     {
       return NO_ERROR;
     }
+  return do_flag_used_host_vars (parser, statement, used_vars_out);
+}
 
-  used_vars = (bool *) calloc ((size_t) var_count, sizeof (bool));
-  if (used_vars == NULL)
+/*
+ * do_check_internal_lob_content_host_var () - Refuse a BLOB/CLOB a driver binds with its content where one it binds as
+ *   an upload, a bigger value, is refused: anywhere but a LOB column value as it is
+ *   return: NO_ERROR, ER_PT_SEMANTIC as pt_set_host_variables () or ER_STREAM_SESSION_ERROR as an expression gives
+ *   index(in): the host variable
+ */
+int
+do_check_internal_lob_content_host_var (PARSER_CONTEXT * parser, PT_NODE * statement, int index)
+{
+  bool *used_vars = NULL, *direct_vars = NULL;
+  TP_DOMAIN *domain;
+  int err;
+
+  if (index < 0 || index >= parser->host_var_count || parser->host_var_expected_domains == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) var_count * sizeof (bool));
-      return ER_OUT_OF_VIRTUAL_MEMORY;
+      return NO_ERROR;
+    }
+  /* not do_get_internal_lob_used_host_vars (): the value may be cast to a column type that is not a LOB already */
+  err = do_flag_used_host_vars (parser, statement, &used_vars);
+  if (err != NO_ERROR || !used_vars[index])
+    {
+      free_and_init (used_vars);
+      return err;
+    }
+  free_and_init (used_vars);
+
+  domain = parser->host_var_expected_domains[index];
+  if (!TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (domain)))
+    {
+      PT_ERRORmf2 (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
+		   pt_type_enum_to_db_domain_name (pt_db_to_type_enum (TP_DOMAIN_TYPE (domain))));
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      pt_reset_error (parser);
+      return ER_PT_SEMANTIC;
     }
 
-  (void) parser_walk_tree (parser, statement, do_mark_used_host_var, used_vars, NULL, NULL);
-  *used_vars_out = used_vars;
-  return NO_ERROR;
+  err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
+  if (err == NO_ERROR && !direct_vars[index])
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_SESSION_ERROR, 1,
+	      "a LOB value streamed for a column cannot be used in an expression");
+      err = ER_STREAM_SESSION_ERROR;
+    }
+  free_and_init (direct_vars);
+  return err;
 }
 
 /*
@@ -13189,9 +13250,12 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
-	      /* the WITH clause belongs to the DELETE statement, so detach it before freeing the select */
-	      assert (select_statement->info.query.with == delete_info->with);
-	      select_statement->info.query.with = NULL;
+	      /* the WITH clause belongs to the DELETE statement, so detach it before freeing the select. A select that
+	       * mq_translate () made again has its own copy of it instead (CBRD-29253), which is freed with the select */
+	      if (select_statement->info.query.with == delete_info->with)
+		{
+		  select_statement->info.query.with = NULL;
+		}
 	      parser_free_tree (parser, select_statement);
 	    }
 	  else
