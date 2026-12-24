@@ -35987,8 +35987,10 @@ qexec_execute_analytic (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
   anl_px.stats = new_stat;	/* may be NULL when not tracing */
   anl_px.parallelism = xasl->parallelism;
 
-  /* with no key the merge of the workers' runs loses the input order, and ROWNUM numbers the rows after this sort */
-  keep_input_order = (analytic_state.key_info.nkeys == 0 && (xasl->instnum_val != NULL || xasl->instnum_pred != NULL));
+  /* with no key the merge of the workers' runs loses the input order; ROWNUM numbers the rows after this sort, and a
+   * hierarchical query returns them in the order it leaves */
+  keep_input_order = (analytic_state.key_info.nkeys == 0
+		      && (xasl->instnum_val != NULL || xasl->instnum_pred != NULL || xasl->connect_by_ptr != NULL));
 
   if (sort_listfile (thread_p, NULL_VOLID, estimated_pages, &qexec_analytic_get_next, &analytic_state,
 		     &qexec_analytic_put_next, &analytic_state, analytic_state.cmp_fn, &analytic_state.key_info,
