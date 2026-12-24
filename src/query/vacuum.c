@@ -59,6 +59,7 @@
 #include "thread_looper.hpp"
 #include "thread_manager.hpp"
 #if defined (SERVER_MODE)
+#include "thread_task_exception.hpp"
 #include "thread_worker_pool_impl.hpp"
 #include "monitor_vacuum_ovfp_threshold.hpp"
 #endif // SERVER_MODE
@@ -977,7 +978,27 @@ class vacuum_worker_task : public cubthread::entry_task
     {
       // safe-guard - check interrupt is always false
       assert (!thread_ref.check_interrupt);
+#if defined (SERVER_MODE)
+      LOG_WORK_START work_start;
+      bool has_thrown = false;
+
+      log_get_work_start (&thread_ref, &work_start);
+      (void) cubthread::catch_task_exception (thread_ref, [&] ()
+	{
+	  vacuum_process_log_block (&thread_ref, &m_data, false);
+	}, &has_thrown);
+      if (has_thrown)
+	{
+	  // give back the pages and abort the system operations first: the master may schedule the block again at once.
+	  // a page whose change was cut short ends the server here.
+	  (void) log_end_work_after_exception (&thread_ref, &work_start);
+
+	  vacuum_get_vacuum_worker (&thread_ref)->state = VACUUM_WORKER_STATE_INACTIVE;
+	  vacuum_finished_block_vacuum (&thread_ref, &m_data, false);
+	}
+#else /* !SERVER_MODE */
       vacuum_process_log_block (&thread_ref, &m_data, false);
+#endif /* !SERVER_MODE */
     }
 
   private:

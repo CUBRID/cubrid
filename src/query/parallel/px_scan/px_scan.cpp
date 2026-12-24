@@ -1935,9 +1935,10 @@ namespace parallel_scan
 
 	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
 	  {
+	    /* a block without joins too: the workers find an entry to record into, and need no memory for it */
+	    m_pre_execution_info.capture_pre_execution_info (m_xasl);
 	    if (m_xasl->scan_ptr)
 	      {
-		m_pre_execution_info.capture_pre_execution_info (m_xasl);
 		for (XASL_NODE *xptr = m_xasl->scan_ptr; xptr; xptr=xptr->scan_ptr)
 		  {
 		    if (xptr->spec_list && xptr->spec_list->type == TARGET_LIST)
@@ -2065,6 +2066,7 @@ namespace parallel_scan
 	      {
 		cuberr::context::get_thread_local_error().swap (*m_err_messages.m_error_messages[0]);
 	      }
+	    m_err_messages.set_error_if_message_lost ();
 	    return S_ERROR;
 	  }
 	  break;

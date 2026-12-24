@@ -84,6 +84,7 @@ namespace parallel_scan
       m_uses_xasl_clone (uses_xasl_clone),
       m_run_nonlinked_dptr (false),
       m_handlers_initialized (false),
+      m_has_thrown (false),
       m_worker_manager (worker_manager)
       {
       }
@@ -129,6 +130,7 @@ namespace parallel_scan
       bool m_uses_xasl_clone;
       bool m_run_nonlinked_dptr;
       bool m_handlers_initialized;	/* write_initialize () reached; finalize () may finalize the handlers */
+      bool m_has_thrown;	/* an exception cut the task short: what it ran is not ended */
       TSC_TICKS m_start_tick;
 
       struct scan_fixes
@@ -147,6 +149,7 @@ namespace parallel_scan
 
       worker_manager *m_worker_manager;
 
+      void raise_error ();
       int initialize (cubthread::entry &thread_ref);
       int finalize (cubthread::entry &thread_ref);
       int clone_xasl (cubthread::entry &thread_ref);

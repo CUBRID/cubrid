@@ -106,6 +106,8 @@
 #if defined (SERVER_MODE)
 #include "px_callable_task.hpp"
 #include "px_worker_manager.hpp"
+#include "log_manager.h"
+#include "thread_task_exception.hpp"
 #endif /* SERVER_MODE */
 #include <atomic>
 #include <mutex>
@@ -3432,6 +3434,72 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 
   return pg_cnt;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * qexec_end_scans_after_exception () - end what an exception left running in a block and in the blocks it runs, as the
+ *					error exit of qexec_execute_mainblock () does for each of them
+ *   return: none
+ *   xasl(in): a block that this thread executed. The caller clears it next.
+ */
+void
+qexec_end_scans_after_exception (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  XASL_NODE *xptr, *child;
+  ACCESS_SPEC_TYPE *specs[2];
+  ACCESS_SPEC_TYPE *specp;
+  int i;
+
+  if (xasl == NULL)
+    {
+      return;
+    }
+
+  hjoin_px_exchange_destroy (thread_p, xasl);
+
+  for (xptr = xasl; xptr != NULL; xptr = xptr->scan_ptr)
+    {
+      specs[0] = xptr->spec_list;
+      specs[1] = xptr->merge_spec;
+      for (i = 0; i < 2; i++)
+	{
+	  for (specp = specs[i]; specp != NULL; specp = specp->next)
+	    {
+	      if (specp->s_id.status == S_OPENED || specp->s_id.status == S_STARTED)
+		{
+		  qexec_end_scan (thread_p, specp);
+		  qexec_close_scan (thread_p, specp);
+		}
+	    }
+	}
+
+      /* with an executor of its own, the block's subqueries belong to the threads that run them */
+      for (child = (xptr->px_executor == NULL) ? xptr->aptr_list : NULL; child != NULL; child = child->next)
+	{
+	  qexec_end_scans_after_exception (thread_p, child);
+	}
+      for (child = xptr->bptr_list; child != NULL; child = child->next)
+	{
+	  qexec_end_scans_after_exception (thread_p, child);
+	}
+      for (child = xptr->dptr_list; child != NULL; child = child->next)
+	{
+	  qexec_end_scans_after_exception (thread_p, child);
+	}
+      for (child = xptr->fptr_list; child != NULL; child = child->next)
+	{
+	  qexec_end_scans_after_exception (thread_p, child);
+	}
+    }
+
+  qexec_end_scans_after_exception (thread_p, xasl->connect_by_ptr);
+  if (xasl->type == CTE_PROC)
+    {
+      qexec_end_scans_after_exception (thread_p, xasl->proc.cte.non_recursive_part);
+      qexec_end_scans_after_exception (thread_p, xasl->proc.cte.recursive_part);
+    }
+}
+#endif /* SERVER_MODE */
 
 /*
  * qexec_clear_xasl_for_parallel_aptr () - clear the xasl for parallel aptr execution, not clear traces.
@@ -8488,7 +8556,7 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
   QFILE_LIST_ID *out_rows = NULL, *out_partials = NULL;
   DB_VALUE *temp_dbvals = NULL;
   UINT64 *saved_px_stats = NULL;
-  bool saved_uses_px_stats = false, traced = false;
+  bool saved_uses_px_stats = false, traced = false, has_thrown = false;
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL tv_diff;
   int p, v, rc = NO_ERROR;
@@ -8548,11 +8616,14 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
 	}
       if (rc == NO_ERROR)
 	{
-	  rc = qexec_gby_px_split_list (thread_p, px, &wr->rd, w, false);
-	}
-      if (rc == NO_ERROR)
-	{
-	  rc = qexec_gby_px_split_list (thread_p, px, &wr->rd, w, true);
+	  /* *INDENT-OFF* */
+	  rc = cubthread::catch_task_exception (*thread_p, [&] ()
+	    {
+	      int error = qexec_gby_px_split_list (thread_p, px, &wr->rd, w, false);
+
+	      return (error != NO_ERROR) ? error : qexec_gby_px_split_list (thread_p, px, &wr->rd, w, true);
+	    }, &has_thrown);
+	  /* *INDENT-ON* */
 	}
       for (p = 0; p < 2 * px->n_parts; p++)
 	{
@@ -8613,7 +8684,17 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
 	      piece_rows[v] = px->pieces[((size_t) v * px->n_parts + p) * 2];
 	      piece_partials[v] = px->pieces[((size_t) v * px->n_parts + p) * 2 + 1];
 	    }
-	  rc = qexec_gby_merge_partition (thread_p, &job, piece_rows, piece_partials, px->n_workers);
+	  /* *INDENT-OFF* */
+	  rc = cubthread::catch_task_exception (*thread_p, [&] ()
+	    {
+	      return qexec_gby_merge_partition (thread_p, &job, piece_rows, piece_partials, px->n_workers);
+	    }, &has_thrown);
+	  /* *INDENT-ON* */
+	  if (has_thrown)
+	    {
+	      /* pages of the pieces may still be fixed: the leader frees the pieces */
+	      break;
+	    }
 	  /* partition p is this worker's alone in the round, folded or split by now: its pieces go at once rather than
 	   * at the merge's end, so the round does not hold every partition's copy of the input to the last */
 	  for (v = 0; v < px->n_workers; v++)
@@ -8700,6 +8781,11 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
   for (v = 0; wr->vals != NULL && v < wr->n_vals; v++)
     {
       pr_clear_value (&wr->vals[v]);
+    }
+  if (has_thrown)
+    {
+      /* this worker's lists are closed: what is still fixed is of the functions that the exception left */
+      (void) log_end_work_after_exception (thread_p, NULL);
     }
   if (rc != NO_ERROR)
     {

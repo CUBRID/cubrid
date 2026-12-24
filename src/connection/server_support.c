@@ -32,6 +32,7 @@
 #include "thread_entry_task.hpp"
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
+#include "thread_task_exception.hpp"
 #include "master_connector.hpp"
 #include "connection_pool.hpp"
 #include "connection_worker.hpp"
@@ -2313,11 +2314,23 @@ css_push_external_task (CSS_CONN_ENTRY *conn, cubthread::entry_task *task)
 void
 css_server_task::execute (context_type &thread_ref)
 {
-  /* run the request this task was pushed for */
-  css_run_one_request (thread_ref, m_conn);
+  bool has_thrown = false;
 
-  /* eager receive: run the next requests of this connection before giving the thread back */
-  css_eager_receive_loop (thread_ref, m_conn);
+  (void) cubthread::catch_task_exception (thread_ref, [&] ()
+    {
+      /* run the request this task was pushed for */
+      css_run_one_request (thread_ref, m_conn);
+
+      /* eager receive: run the next requests of this connection before giving the thread back */
+      css_eager_receive_loop (thread_ref, m_conn);
+    }, &has_thrown);
+  if (has_thrown)
+    {
+      /* net_server_request () answers for its request itself. This one came from the receiving of a request: nobody
+       * would answer the client, and the connection may be left claimed, which its close waits for */
+      logpb_fatal_error_exit_immediately_wo_flush (&thread_ref, ARG_FILE_LINE,
+						   "css_server_task: an allocation failed outside of a request");
+    }
 
   thread_ref.conn_entry = NULL;
   thread_ref.m_status = cubthread::entry::status::TS_FREE;
@@ -2349,7 +2362,19 @@ css_server_external_task::execute (context_type &thread_ref)
   //       However, I am not convinced we really need this
   pthread_mutex_lock (&thread_ref.tran_index_lock);
 
-  m_task->execute (thread_ref);
+  LOG_WORK_START work_start;
+  bool has_thrown = false;
+
+  log_get_work_start (&thread_ref, &work_start);
+  (void) cubthread::catch_task_exception (thread_ref, [&] ()
+    {
+      m_task->execute (thread_ref);
+    }, &has_thrown);
+  if (has_thrown)
+    {
+      /* the pusher sees what the task left undone: a transaction that is still active, for the only task there is */
+      (void) log_end_work_after_exception (&thread_ref, &work_start);
+    }
 
   thread_ref.conn_entry = NULL;
   thread_ref.m_status = cubthread::entry::status::TS_FREE;

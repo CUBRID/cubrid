@@ -99,6 +99,10 @@ typedef enum
   /* QUERY MANAGER (start number is 400000) */
   FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD = 400000,	/* hold a DELETE between the read of a subclass row's LOB
 							 * values and their decoding */
+  FI_TEST_QUERY_PARALLEL_SCAN_WORKER_BAD_ALLOC = 400020,	/* throw std::bad_alloc in each worker of a parallel
+								 * scan, at the first page it gets */
+  FI_TEST_QUERY_REQUEST_BAD_ALLOC = 400021,	/* throw std::bad_alloc in the request task that is to execute a
+						 * query, before the query starts */
 
   /* LOG MANAGER */
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,

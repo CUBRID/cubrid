@@ -22,6 +22,7 @@
 
 #include "load_session.hpp"
 
+#include "alloc_error.hpp"
 #include "load_driver.hpp"
 #include "heap_file.h"
 #include "internal_lob_dml_session.hpp"
@@ -29,9 +30,11 @@
 #include "load_internal_lob.hpp"
 #include "load_server_loader.hpp"
 #include "load_worker_manager.hpp"
+#include "log_manager.h"
 #include "object_primitive.h"
 #include "resource_shared_pool.hpp"
 #include "session.h"
+#include "thread_task_exception.hpp"
 #include "xserver_interface.h"
 
 #include <cerrno>
@@ -191,6 +194,21 @@ namespace cubload
 
       void execute (cubthread::entry &thread_ref) final
       {
+	bool has_thrown = false;
+
+	(void) cubthread::catch_task_exception (thread_ref, [&] ()
+	{
+	  execute_batch (thread_ref);
+	}, &has_thrown);
+	if (has_thrown)
+	  {
+	    end_after_exception (thread_ref);
+	  }
+      }
+
+    private:
+      void execute_batch (cubthread::entry &thread_ref)
+      {
 	if (m_session.is_failed ())
 	  {
 	    return;
@@ -250,7 +268,7 @@ namespace cubload
 	    m_lob_ring->close (error_code);
 	    if (error_code != NO_ERROR)
 	      {
-		report_internal_lob_failure ();
+		report_failure ("LOB payload of batch ");
 	      }
 	  }
 
@@ -323,7 +341,63 @@ namespace cubload
 	notify_done_and_tran_end (tran_index);
       }
 
-    private:
+      /*
+       * end_after_exception () - End a batch that an exception cut short as a failed one: the session fails, its client
+       *                          gets the error, and the transaction of the batch is aborted.
+       */
+      void end_after_exception (cubthread::entry &thread_ref)
+      {
+	driver *driver = thread_ref.m_loaddb_driver;
+	LOG_WORK_START no_transaction = { NULL, NULL_TRANID, TRAN_ACTIVE, NULL_LSA, -1 };
+
+	if (m_was_session_notified)
+	  {
+	    return;
+	  }
+
+	/* without memory for the message the client still sees that the session failed */
+	(void) cubmem::catch_alloc_error ([&] ()
+	{
+	  report_failure ("Batch ");
+	});
+	m_session.fail ();
+
+	/* the page that the loader keeps between two rows goes back first: what is still latched after that belongs to an
+	 * unfinished change */
+	int error_code = cubmem::catch_alloc_error ([&] ()
+	{
+	  abort_internal_lob_writer ();
+	  if (driver->is_initialized ())
+	    {
+	      driver->get_object_loader ().destroy ();
+	    }
+	  driver->clear ();
+	});
+	(void) log_end_work_after_exception (&thread_ref, &no_transaction);
+
+	int tran_index = thread_ref.tran_index;
+	if (tran_index == NULL_TRAN_INDEX)
+	  {
+	    notify_done ();
+	    return;
+	  }
+
+	m_session.internal_lob_unregister_slot_table (tran_index);
+	if (error_code == NO_ERROR)
+	  {
+	    error_code = cubmem::catch_alloc_error ([&] ()
+	    {
+	      xtran_server_abort (&thread_ref);
+	    });
+	  }
+	if (error_code != NO_ERROR)
+	  {
+	    logpb_fatal_error_exit_immediately_wo_flush (&thread_ref, ARG_FILE_LINE,
+		"load_task: no memory to abort the transaction of a batch");
+	  }
+	notify_done_and_tran_end (tran_index);
+      }
+
       void notify_done ()
       {
 	assert (!m_was_session_notified);
@@ -499,11 +573,11 @@ namespace cubload
 	return NO_ERROR;
       }
 
-      /* the payload phase failed on this thread: the client only sees the session statistics */
-      void report_internal_lob_failure ()
+      /* the batch failed on this thread: the client only sees the session statistics */
+      void report_failure (const char *what)
       {
 	const char *reason = er_msg ();
-	std::string msg = "LOB payload of batch ";
+	std::string msg = what;
 
 	msg.append (std::to_string ((long long) m_batch_id));
 	msg.append (" failed: ");
@@ -537,6 +611,7 @@ namespace cubload
     , m_stats ()
     , m_is_failed (false)
     , m_collected_stats ()
+    , m_has_uncollected_stats (false)
     , m_driver (NULL)
     , m_temp_task (NULL)
     , m_lob_ring ()
@@ -1253,7 +1328,16 @@ namespace cubload
   void
   session::collect_stats ()
   {
-    m_collected_stats.emplace_back (m_stats);
+    /* the caller is about to tell the waiting threads that a batch is done, so no exception may leave here */
+    m_has_uncollected_stats = (cubmem::catch_alloc_error ([this] ()
+    {
+      m_collected_stats.emplace_back (m_stats);
+    }) != NO_ERROR);
+    if (m_has_uncollected_stats)
+      {
+	/* they stay where they are, and fetch_status () tries again */
+	return;
+      }
 
     // since client periodically fetches the stats, clear error_message in order not to send twice same message
     // However, for syntax checking we do not clear the messages since we throw the errors at the end
@@ -1271,6 +1355,11 @@ namespace cubload
     if (!has_lock)
       {
 	ulock.lock ();
+      }
+
+    if (m_has_uncollected_stats)
+      {
+	collect_stats ();
       }
 
     std::vector<stats> stats_;

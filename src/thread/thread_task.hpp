@@ -23,6 +23,9 @@
 #ifndef _THREAD_TASK_HPP_
 #define _THREAD_TASK_HPP_
 
+#include "perf_def.hpp"
+
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -45,6 +48,20 @@ namespace cubthread
   struct task_submission_options
   {
     task_admission admission = task_admission::regular;
+  };
+
+  template <typename Context>
+  class task;
+
+  // what a worker pool keeps for a task that waits in its queue. it is a part of the task, so that the pool needs no
+  // memory to queue a task: queueing cannot fail, and a submitted task always belongs to the pool.
+  template <typename Context>
+  struct task_queue_entry
+  {
+    task<Context> *next = nullptr;
+    task_submission_options options;
+    std::chrono::steady_clock::time_point submission_time;
+    cubperf::time_point stats_time;
   };
 
   // cubthread::task
@@ -100,6 +117,9 @@ namespace cubthread
       {
 	return false;
       }
+
+      // used only by the worker pool that the task was submitted to
+      task_queue_entry<Context> m_queue_entry;
   };
 
   // a class based on callable execution function

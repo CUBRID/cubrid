@@ -10,7 +10,7 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 |-----------|-----------|---------------|
 | `alloc_error/`, `bestspace_map/`, `btree_sort_merge/`, `connection/`, `double_write_buffer/`, `eval_prop/`, `histogram/`, `json_builder/`, `radix_sort/`, `scope_exit/`, `stream_session/`, `system_parameter/`, `worker_pool_elastic/` | Catch2 | `test_<module>` |
 | `log_commit_batch/`, `log_prior_inflight/`, `memory_alloc/`, `monitor/`, `object_factory/`, `packing/`, `resource_tracker/`, `string_buffer/` | own `main` | `test_<module>` |
-| `thread/` | own `main` | `test_thread`, `test_thread_wakeup` |
+| `thread/` | own `main` | `test_thread`, `test_thread_wakeup`, `test_thread_worker_pool` |
 | `lockfree/` | own `main` | `test_lockfree_cqueue`, `test_lockfree_freelist`, `test_lockfree_hashmap` (`hashmap short`); run `test_lockfree hashmap functional` (the long form), `hashmap performance`, `adv_func` and `adv_perf` by hand |
 | `oos/` | GoogleTest | per case, see [oos/AGENTS.md](oos/AGENTS.md) |
 | `system_catalog/` | GoogleTest | `test_catalog_record_gaps` with DB fixtures |
@@ -35,7 +35,7 @@ ctest --test-dir build_unit_debug --no-tests=error -R 'test_(scope_exit|string_b
 - `-DUNIT_TESTS=ON` also enables `oos/`, whose fixtures need a scratch install (see [oos/AGENTS.md](oos/AGENTS.md)).
 - `test_resource_tracker` is skipped in release builds: the tracker checks only in debug builds.
 - `test_memory_alloc` checks for leaked private allocators only in debug builds: the counter it reads exists only there.
-- `test_packing` and `test_resource_tracker` read `$CUBRID` at startup (`lang_init`, `er_init`). They fail at once with "The root directory environment variable $CUBRID is not set." when it is unset, or "The directory in $CUBRID is invalid." when it does not name a directory, and the error manager also needs the message catalogs under `$CUBRID/msg`. Run `cmake --install` into the scratch `$CUBRID` before `ctest`.
+- `test_packing`, `test_resource_tracker` and `test_thread_worker_pool` read `$CUBRID` at startup (`lang_init`, `er_init`). They fail at once with "The root directory environment variable $CUBRID is not set." when it is unset, or "The directory in $CUBRID is invalid." when it does not name a directory, and the error manager also needs the message catalogs under `$CUBRID/msg`. Run `cmake --install` into the scratch `$CUBRID` before `ctest`.
 
 ## Engine Side Effect
 
