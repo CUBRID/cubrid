@@ -319,6 +319,7 @@ static void logpb_set_unavailable_archive (THREAD_ENTRY * thread_p, int arv_num)
 static void logpb_dismount_log_archive (THREAD_ENTRY * thread_p);
 static bool logpb_is_archive_available (THREAD_ENTRY * thread_p, int arv_num);
 static void logpb_archive_active_log (THREAD_ENTRY * thread_p);
+static void logpb_sync_header_before_archive_removal (THREAD_ENTRY * thread_p);
 static int logpb_remove_archive_logs_internal (THREAD_ENTRY * thread_p, int first, int last, const char *info_reason);
 static void logpb_append_archives_removed_to_log_info (int first, int last, const char *info_reason);
 static int logpb_verify_length (const char *db_fullname, const char *log_path, const char *log_prefix);
@@ -6457,6 +6458,29 @@ error:
   logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_archive_active_log");
 }
 
+/*
+ * logpb_sync_header_before_archive_removal - Make the log header durable before archives are removed
+ *
+ * return: nothing
+ *
+ * NOTE: logpb_flush_header () only writes the header. If the removal of an
+ *   archive survived a power loss and the header did not, the recovery would
+ *   start from the previous checkpoint and look for the removed archive.
+ *   The caller holds LOG_CS: a write error of the active log is reported to
+ *   one sync only, and it must not be taken from a log flush that is running.
+ */
+static void
+logpb_sync_header_before_archive_removal (THREAD_ENTRY * thread_p)
+{
+  assert (LOG_CS_OWN_WRITE_MODE (thread_p));
+
+  /* System volume. No need to sync DWB. */
+  if (fileio_synchronize (thread_p, log_Gl.append.vdes, log_Name_active, false) == NULL_VOLDES)
+    {
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "logpb_sync_header_before_archive_removal");
+    }
+}
+
 int
 logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 {
@@ -6685,6 +6709,7 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	    }
 #endif /* SA_MODE */
 	  logpb_flush_header (thread_p);	/* to get rid of archives */
+	  logpb_sync_header_before_archive_removal (thread_p);
 	}
 
       vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "last_arv_num_to_delete is %d", last_arv_num_to_delete);
@@ -6897,10 +6922,11 @@ logpb_remove_archive_logs (THREAD_ENTRY * thread_p, const char *info_reason)
   first_deleted_arv_num = log_Gl.hdr.last_deleted_arv_num + 1;
   if (last_deleted_arv_num >= 0)
     {
-      logpb_remove_archive_logs_internal (thread_p, first_deleted_arv_num, last_deleted_arv_num, info_reason);
-
       log_Gl.hdr.last_deleted_arv_num = last_deleted_arv_num;
       logpb_flush_header (thread_p);	/* to get rid of archives */
+      logpb_sync_header_before_archive_removal (thread_p);
+
+      logpb_remove_archive_logs_internal (thread_p, first_deleted_arv_num, last_deleted_arv_num, info_reason);
 
       _er_log_debug (ARG_FILE_LINE, "first_deleted_arv_num = %d, last_deleted_arv_num = %d", first_deleted_arv_num,
 		     last_deleted_arv_num);
@@ -6990,6 +7016,8 @@ logpb_get_archive_num_from_info_table (THREAD_ENTRY * thread_p, LOG_PAGEID page_
  *   which those archives could possibly be needed before they are deleted.
  *   Common reasons why they might be needed include a media crash or a
  *   restore from a fuzzy backup.
+ *   The caller must also have synced the log header, see
+ *   logpb_sync_header_before_archive_removal ().
  */
 static int
 logpb_remove_archive_logs_internal (THREAD_ENTRY * thread_p, int first, int last, const char *info_reason)
