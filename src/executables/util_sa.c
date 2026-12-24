@@ -1726,7 +1726,8 @@ optimizedb (UTIL_FUNCTION_ARG * arg)
   else
     {
       /* all classes: class statistics for every class, histograms for all but the excluded ones */
-      if (sm_update_all_statistics (STATS_WITH_SAMPLING, 0, no_histogram, class_mops, n_classes, false) != NO_ERROR)
+      if (sm_update_all_statistics (STATS_WITH_SAMPLING, 0, no_histogram, class_mops, n_classes, NULL, NULL) !=
+	  NO_ERROR)
 	{
 	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
 	  goto error_exit_shutdown;

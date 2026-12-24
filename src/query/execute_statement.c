@@ -5320,6 +5320,108 @@ static int extract_bt_idx (const char *str);
 static int make_cst_item_value (DB_OBJECT * obj, const char *str, DB_VALUE * db_val);
 
 /*
+ * do_replicate_updated_class () - write the replication log of one class of an UPDATE STATISTICS, as the statement that
+ *                                 updates only this class with the same options
+ *   return: Error code
+ *   parser(in): Parser context
+ *   statement(in): Parse tree of the statement
+ *   class_mop(in): the class
+ */
+static int
+do_replicate_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP class_mop)
+{
+  const char *unique_name = sm_get_ch_name (class_mop);
+  const char *dot = (unique_name != NULL) ? strchr (unique_name, '.') : NULL;	/* a system class has no owner */
+  PARSER_VARCHAR *text;
+  PT_NODE *one, *name;
+  unsigned int save_custom;
+  int error = NO_ERROR;
+
+  if (unique_name == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  one = parser_new_node (parser, PT_UPDATE_STATS);
+  name = pt_name (parser, (dot != NULL) ? dot + 1 : unique_name);
+  if (one == NULL || name == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto end;
+    }
+  if (dot != NULL)
+    {
+      name->info.name.resolved = pt_append_string (parser, NULL, unique_name);
+      ((char *) name->info.name.resolved)[dot - unique_name] = '\0';
+    }
+  one->info.update_stats = statement->info.update_stats;
+  one->info.update_stats.class_list = name;
+  one->info.update_stats.all_classes = 0;
+  one->info.update_stats.commit_each_class = false;
+  name = NULL;
+
+  save_custom = parser->custom_print;
+  parser->custom_print |= PT_PRINT_QUOTES;
+  text = pt_print_bytes (parser, one);
+  parser->custom_print = save_custom;
+
+  one->sql_user_text = (char *) pt_get_varchar_bytes (text);
+  one->sql_user_text_len = pt_get_varchar_length (text);
+  error = do_replicate_statement (parser, one);
+
+end:
+  parser_free_tree (parser, name);
+  parser_free_tree (parser, one);
+  return error;
+}
+
+/*
+ * do_end_updated_class () - end the work of an auto-commit UPDATE STATISTICS on one of its classes: write its
+ *                           replication log and commit it (PT_UPDATE_STATS_INFO.commit_each_class)
+ *   return: Error code
+ *   parser(in): Parser context
+ *   statement(in): Parse tree of the statement
+ *   class_mop(in): the class, whose statistics and histograms are updated
+ *   is_last(in): leave the class to the commit that ends the statement
+ *
+ * NOTE: a statement over many classes holds the lock of every class it has updated, and the MVCCID its first histogram
+ *       row took, until it ends: DDL on those classes and the requests behind it wait, and vacuum keeps every row
+ *       deleted since. An auto-commit statement has nothing to undo by keeping them.
+ *       The replication log of a class is in the transaction that updates it. One log of the whole statement at its
+ *       end would be missing when the statement fails after its first commits, and would come after the DROP of another
+ *       session on a class that is already committed.
+ */
+int
+do_end_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP class_mop, bool is_last)
+{
+  bool need_repl = !HA_DISABLED () && log_does_allow_replication ();
+  int error = NO_ERROR;
+
+  if (need_repl)
+    {
+      /* as at the end of a statement (do_statement ()): the rows go to the server while their logs are suppressed */
+      error = locator_all_flush ();
+      if (error == NO_ERROR)
+	{
+	  error = db_set_suppress_repl_on_transaction (false);
+	}
+      if (error == NO_ERROR)
+	{
+	  error = do_replicate_updated_class (parser, statement, class_mop);
+	}
+    }
+  if (error == NO_ERROR && !is_last)
+    {
+      error = tran_commit (false);
+    }
+  if (error == NO_ERROR && !HA_DISABLED ())
+    {
+      error = db_set_suppress_repl_on_transaction (true);
+    }
+  return error;
+}
+
+/*
  * do_update_stats() - Updates the statistics of a list of classes or ALL classes
  *   return: Error code
  *   parser(in): Parser context
@@ -5364,8 +5466,8 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
       error = sm_update_all_statistics (statement->info.update_stats.with_fullscan
 					? STATS_WITH_FULLSCAN : STATS_WITH_SAMPLING,
 					statement->info.update_stats.random_seed,
-					statement->info.update_stats.no_histogram, NULL, 0,
-					statement->info.update_stats.commit_each_class);
+					statement->info.update_stats.no_histogram, NULL, 0, parser,
+					statement->info.update_stats.commit_each_class ? statement : NULL);
       return error;
     }
   else if (statement->info.update_stats.all_classes < 0)
@@ -5440,16 +5542,6 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  struct timeval trace_start, trace_end;
 	  SM_CLASS *sm_class = NULL;
 	  int att_count;
-
-	  if (statement->info.update_stats.commit_each_class && cls != statement->info.update_stats.class_list)
-	    {
-	      /* the last class is left to the commit that ends the statement */
-	      error = stats_commit_updated_class ();
-	      if (error != NO_ERROR)
-		{
-		  return error;
-		}
-	    }
 
 	  class_mop = cls->info.name.db_object;
 	  /* do not read class_mop->object directly: the MOP can be DECACHED (object == NULL) by the
@@ -5569,6 +5661,10 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 		{
 		  n_tables++;
 		  n_cols += att_count;
+		  if (statement->info.update_stats.commit_each_class)
+		    {
+		      error = do_end_updated_class (parser, statement, class_mop, cls->next == NULL);
+		    }
 		}
 	    }
 
@@ -19592,6 +19688,11 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
 
     case PT_UPDATE_STATS:
+      if (statement->info.update_stats.commit_each_class)
+	{
+	  /* each class it is done with has a log of its own (do_end_updated_class ()) */
+	  return NO_ERROR;
+	}
       repl_stmt.statement_type = CUBRID_STMT_UPDATE_STATS;
       break;
 
