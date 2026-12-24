@@ -533,10 +533,8 @@ query_free_internal_lob_dml_inputs (int var_cnt, DB_VALUE * stream_values, INTER
 /* A slot no DML stream has: a skipped value that is used after all fails instead of being stored as NULL. */
 #define QUERY_INTERNAL_LOB_DML_UNUSED_SLOT INT_MAX
 
-/* An in-memory LOB value up to this size goes with the request like any other parameter; only a bigger one is
- * streamed through a slot, so a multi-row INSERT of small values is not bounded by the slot count. */
-#define QUERY_INTERNAL_LOB_DML_INLINE_MAX (64 * 1024)
-
+/* An in-memory LOB value up to INTERNAL_LOB_NO_STREAM_MAX goes with the request like any other parameter; only a bigger
+ * one is streamed through a slot, so a multi-row INSERT of small values is not bounded by the slot count. */
 static bool
 query_internal_lob_dml_value_is_inline (const DB_VALUE * value)
 {
@@ -557,7 +555,7 @@ query_internal_lob_dml_value_is_inline (const DB_VALUE * value)
     {
       size = db_get_string_size (value);
     }
-  return size <= QUERY_INTERNAL_LOB_DML_INLINE_MAX;
+  return size <= INTERNAL_LOB_NO_STREAM_MAX;
 }
 
 /*
