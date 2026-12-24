@@ -54,7 +54,6 @@ namespace cubquery
   /* aggregate evaluation hash value */
   struct aggregate_hash_value
   {
-    int curr_size;		/* last computed size of structure */
     INT64 tuple_count;		/* # of tuples aggregated in structure (a partial result spilled to a list carries it as a BIGINT) */
     int func_count;		/* # of functions (i.e. accumulators) */
     cubxasl::aggregate_accumulator *accumulators;	/* function accumulators */
@@ -81,7 +80,7 @@ namespace cubquery
     unsigned int hash;		/* its key's */
     unsigned int gid;		/* its number in the table */
     INT64 tuple_count;		/* the rows aggregated into it */
-    int size;			/* what the table's size counts for it */
+    int own_bytes;		/* what it holds outside the block, as the table counted it last */
     int batch_mark;		/* the page batch GROUP BY node's flush numbers its groups through this; valid only when
 				 * the flush's own array points back at the group (qexec_batch_gby_flush ()) */
     int tuple_size;		/* the first tuple's bytes, 0: none */
@@ -104,12 +103,18 @@ namespace cubquery
     agg_slot *slots;
     unsigned int mask;		/* the slots less one */
     unsigned int n_groups;
-    UINTPTR *dir;		/* by number: the group, or for a free number (its next free one + 1) * 2 + 1 */
+    UINTPTR **dir;		/* by number, in pieces that stay where they are when it grows: the group, or for a free
+				 * number (its next free one + 1) * 2 + 1 */
     unsigned int n_dir;
-    unsigned int cap_dir;
+    unsigned int n_pieces;
+    unsigned int cap_pieces;
     unsigned int free_gid1;	/* the first free number + 1, or 0 */
     unsigned int hand;		/* the number the eviction looks at next */
+    UINT64 own_bytes;		/* what the groups hold outside their blocks */
   };
+
+  const unsigned int AGG_GROUP_DIR_BITS = 8;	/* a directory piece's numbers */
+  const unsigned int AGG_GROUP_DIR_PIECE = 1U << AGG_GROUP_DIR_BITS;
 
   /* the registers of a hash GROUP BY's distinct-key sketch (HyperLogLog, about 3% error) */
 #define QDATA_KEY_SKETCH_REGS (1024)
@@ -126,7 +131,6 @@ namespace cubquery
     cubxasl::aggregate_accumulator_domain **accumulator_domains;	/* accumulator domains */
 
     /* runtime statistics stuff */
-    int hash_size;		/* hash table size */
     INT64 group_count;		/* groups processed in hash table */
     INT64 tuple_count;		/* tuples processed in hash table (one table can take more than 2^31 rows) */
     INT64 evictions;		/* groups the table let go at its budget */
@@ -228,8 +232,6 @@ void qdata_free_agg_hkey (cubthread::entry *thread_p, cubquery::aggregate_hash_k
 cubquery::aggregate_hash_value *qdata_alloc_agg_hvalue (cubthread::entry *thread_p, int func_cnt,
     cubxasl::aggregate_list_node *g_agg_list);
 void qdata_free_agg_hvalue (cubthread::entry *thread_p, cubquery::aggregate_hash_value *value);
-int qdata_get_agg_hkey_size (cubquery::aggregate_hash_key *key);
-int qdata_get_agg_hvalue_size (cubquery::aggregate_hash_value *value, bool ret_delta);
 unsigned int qdata_hash_agg_hkey (const void *key);
 DB_VALUE_COMPARE_RESULT qdata_agg_hkey_compare (cubquery::aggregate_hash_key *ckey1,
     cubquery::aggregate_hash_key *ckey2, int *diff_pos);
@@ -244,7 +246,9 @@ void qdata_load_agg_hvalue_in_agg_list (cubquery::aggregate_hash_value *value, c
  * thread's private heap: they live as long as the context that made them, so the slab holds the table's peak group
  * count until qexec_free_agg_hash_context (). */
 agg_group_slab *qdata_slab_create (cubthread::entry *thread_p, const cubquery::aggregate_hash_key *key,
-				   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap);
+				   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap,
+				   UINT64 budget);
+size_t qdata_slab_bytes (const agg_group_slab *slab);
 void qdata_slab_destroy (cubthread::entry *thread_p, agg_group_slab *slab);
 int qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const cubquery::aggregate_hash_key *key,
 			  int tuple_size, cubquery::agg_group **out_group);
@@ -253,7 +257,6 @@ void qdata_slab_free_group (cubthread::entry *thread_p, agg_group_slab *slab, cu
 const short *qdata_slab_cells (const agg_group_slab *slab);
 cubxasl::aggregate_accumulator *qdata_group_accumulators (const agg_group_slab *slab, cubquery::agg_group *group);
 char *qdata_group_first_tuple (const agg_group_slab *slab, cubquery::agg_group *group);
-int qdata_get_group_size (const agg_group_slab *slab, cubquery::agg_group *group, bool ret_delta);
 cubquery::aggregate_hash_value *qdata_group_view (agg_group_slab *slab, cubquery::agg_group *group,
     const qfile_tuple_value_type_list *tuple_layout, cubquery::aggregate_hash_key **key);
 cubquery::agg_group_table *qdata_group_table_create (cubthread::entry *thread_p);
@@ -264,6 +267,10 @@ cubquery::agg_group *qdata_group_table_find (const cubquery::agg_group_table *ta
 int qdata_group_table_put (cubthread::entry *thread_p, cubquery::agg_group_table *table, cubquery::agg_group *group);
 void qdata_group_table_remove (cubthread::entry *thread_p, cubquery::agg_group_table *table,
 			       cubquery::agg_group *group);
+void qdata_group_table_measure (cubquery::agg_group_table *table, cubquery::agg_group *group);
+UINT64 qdata_group_table_bytes (const cubquery::agg_group_table *table);
+UINT64 qdata_group_table_group_bytes (const cubquery::agg_group_table *table);
+UINT64 qdata_group_table_growth (const cubquery::agg_group_table *table);
 
 /*
  * qdata_group_table_at () - the group of a number
@@ -274,7 +281,7 @@ void qdata_group_table_remove (cubthread::entry *thread_p, cubquery::agg_group_t
 inline cubquery::agg_group *
 qdata_group_table_at (const cubquery::agg_group_table *table, unsigned int gid)
 {
-  const UINTPTR entry = table->dir[gid];
+  const UINTPTR entry = table->dir[gid >> cubquery::AGG_GROUP_DIR_BITS][gid & (cubquery::AGG_GROUP_DIR_PIECE - 1)];
 
   return (entry & 1) ? NULL : (cubquery::agg_group *) entry;
 }

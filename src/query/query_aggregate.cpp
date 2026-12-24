@@ -3377,65 +3377,6 @@ qdata_free_agg_hvalue (cubthread::entry *thread_p, aggregate_hash_value *value)
   db_private_free (thread_p, value);
 }
 
-/*
- * qdata_get_agg_hkey_size () - get aggregate hash key size
- *   returns: size
- *   key(in): hash key
- */
-int
-qdata_get_agg_hkey_size (aggregate_hash_key *key)
-{
-  int i, size = 0;
-
-  for (i = 0; i < key->val_count; i++)
-    {
-      if (key->values[i] != NULL)
-	{
-	  size += pr_value_mem_size (key->values[i]);
-	}
-    }
-
-  return size + sizeof (aggregate_hash_key);
-}
-
-/*
- * qdata_get_agg_hvalue_size () - get aggregate hash value size
- *   returns: size
- *   value(in): hash
- *   ret_delta(in): if false return actual size, if true return difference in
- *                  size between previously computed size and current size
- */
-int
-qdata_get_agg_hvalue_size (aggregate_hash_value *value, bool ret_delta)
-{
-  int i, size = 0, old_size = 0;
-
-  if (value->accumulators != NULL)
-    {
-      for (i = 0; i < value->func_count; i++)
-	{
-	  if (value->accumulators[i].value != NULL)
-	    {
-	      size += pr_value_mem_size (value->accumulators[i].value);
-	    }
-	  if (value->accumulators[i].value2 != NULL)
-	    {
-	      size += pr_value_mem_size (value->accumulators[i].value2);
-	    }
-	  size += sizeof (cubxasl::aggregate_accumulator);
-	}
-    }
-
-  size += sizeof (aggregate_hash_value);
-  size += value->first_tuple.size;
-
-  old_size = (ret_delta ? value->curr_size : 0);
-  value->curr_size = size;
-  size -= old_size;
-
-  return size;
-}
-
 /* ---------------------------------------------------------------------------------------- */
 /* the groups' slab (query_aggregate.hpp) */
 
@@ -3445,8 +3386,9 @@ qdata_get_agg_hvalue_size (aggregate_hash_value *value, bool ret_delta)
  * takes a SpinLock per alloc and free: once per group, not per row. */
 #define QDATA_SLAB_CHUNK (256 * 1024)
 
-/* what the size of the table counts for a group beside its values, its accumulators and its first tuple */
-#define QDATA_GROUP_FIXED_SIZE (120)
+#define QDATA_SLAB_MIN_BLOCKS (8)	/* in a chunk */
+#define QDATA_SLAB_ALIGNMENT (16)	/* the heap's */
+#define QDATA_ALLOC_HEADER (16)	/* what the allocator keeps with a buffer */
 
 /* where an aggregate's value is */
 #define QDATA_SLAB_NO_VALUE (-1)	/* in the accumulator: a SUM/AVG's typed sum, or nothing */
@@ -3457,7 +3399,6 @@ struct agg_slab_func
   int value;			/* its value's place among the block's values, or one of the above */
   int value2;			/* its second value's, or QDATA_SLAB_NO_VALUE */
   int shared_from;		/* aggregate_accumulator::shared_from when the slab was made */
-  int sum_size;			/* a typed sum's size as a value */
 };
 
 struct agg_group_slab
@@ -3468,6 +3409,10 @@ struct agg_group_slab
   int n_cells;			/* accumulators in a block */
   int n_values;			/* values in a block */
   int inline_cap;
+  int chunk_blocks;		/* blocks in a chunk */
+  int n_chunks;
+  size_t n_carved;		/* blocks ever taken from the chunks: a freed one is taken again first */
+  size_t n_live;
   size_t off_accs, off_vals, off_tuple;	/* the key values follow the header */
   HL_HEAPID heap;		/* the blocks (db_fixed_alloc ()) */
   short *cells;			/* by aggregate, its accumulator's place in a block, or -1 */
@@ -3513,10 +3458,11 @@ qdata_agg_has_second_value (FUNC_CODE function)
  *   g_agg_list(in): the aggregates
  *   n_funcs(in): how many they are
  *   inline_cap(in): the first tuple's bytes a block holds, 0: the groups keep none
+ *   budget(in): the bytes the table may take
  */
 agg_group_slab *
 qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
-		   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap)
+		   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap, UINT64 budget)
 {
   const int n_keys = key->val_count;
   const cubxasl::aggregate_list_node *agg_p;
@@ -3576,7 +3522,7 @@ qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
       else if ((agg_p->function == PT_SUM || agg_p->function == PT_AVG)
 	       && agg_p->accumulator_domain.accumulator_takes)
 	{
-	  f->sum_size = tp_domain_memory_size (agg_p->accumulator_domain.value_dom);
+	  continue;
 	}
       else
 	{
@@ -3595,8 +3541,11 @@ qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
   slab->off_vals = off;
   off += sizeof (DB_VALUE) * slab->n_values;
   slab->off_tuple = off;
-  slab->block_size = DB_ALIGN (off + slab->inline_cap, MAX_ALIGNMENT);
-  slab->heap = db_create_fixed_heap ((int) slab->block_size, MAX (1, (int) (QDATA_SLAB_CHUNK / slab->block_size)));
+  slab->block_size = DB_ALIGN (off + slab->inline_cap, QDATA_SLAB_ALIGNMENT);
+  /* a small table's chunks are small: the part of the last one that no group has taken counts as used */
+  slab->chunk_blocks = MAX ((int) (MIN (budget / 32, (UINT64) QDATA_SLAB_CHUNK) / slab->block_size),
+			    QDATA_SLAB_MIN_BLOCKS);
+  slab->heap = db_create_fixed_heap ((int) slab->block_size, slab->chunk_blocks);
   if (slab->heap == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) QDATA_SLAB_CHUNK);
@@ -3638,7 +3587,17 @@ qdata_slab_block (agg_group_slab *slab)
     {
       /* the heap sets no error of its own */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, slab->block_size);
+      return NULL;
     }
+  if (slab->n_live == slab->n_carved)
+    {
+      if (slab->n_carved == (size_t) slab->n_chunks * slab->chunk_blocks)
+	{
+	  slab->n_chunks++;
+	}
+      slab->n_carved++;
+    }
+  slab->n_live++;
   return p;
 }
 
@@ -3652,6 +3611,7 @@ static void
 qdata_slab_block_free (agg_group_slab *slab, char *block)
 {
   db_fixed_free (slab->heap, block);
+  slab->n_live--;
 }
 
 const short *
@@ -3789,49 +3749,35 @@ qdata_slab_free_group (cubthread::entry *thread_p, agg_group_slab *slab, agg_gro
 }
 
 /*
- * qdata_get_group_size () - what the size of the table counts for a group
- *   return: the size, or its change since it was last computed
- *   slab(in): the slab
- *   group(in): the group
- *   ret_delta(in): the change is asked for
+ * qdata_slab_bytes () - the memory of the slab's chunks
+ *   return: bytes
+ *   slab(in): the slab, or NULL
  */
-int
-qdata_get_group_size (const agg_group_slab *slab, agg_group *group, bool ret_delta)
+size_t
+qdata_slab_bytes (const agg_group_slab *slab)
 {
-  const cubxasl::aggregate_accumulator *accs = qdata_group_accumulators (slab, group);
-  DB_VALUE *kv = qdata_group_keys (group);
-  const int old_size = ret_delta ? group->size : 0;
-  int i, size = QDATA_GROUP_FIXED_SIZE + group->tuple_size
-		+ slab->n_funcs * (int) sizeof (cubxasl::aggregate_accumulator);
+  return (slab != NULL) ? (size_t) slab->n_chunks * slab->chunk_blocks * slab->block_size : 0;
+}
 
-  for (i = 0; i < slab->n_keys; i++)
-    {
-      size += pr_value_mem_size (&kv[i]);
-    }
-  for (i = 0; i < slab->n_funcs; i++)
-    {
-      const agg_slab_func *f = &slab->funcs[i];
+/*
+ * qdata_value_own_bytes () - the memory a value holds outside itself
+ *   return: bytes; of a JSON or a collection, not all of them (its type does not tell its size)
+ *   value(in): the value
+ */
+static int
+qdata_value_own_bytes (const DB_VALUE *value)
+{
+  int size = 0;
 
-      if (slab->cells[i] < 0)
-	{
-	  continue;
-	}
-      if (f->value == QDATA_SLAB_COUNT_VALUE)
-	{
-	  size += sizeof (DB_BIGINT);
-	}
-      else if (f->value == QDATA_SLAB_NO_VALUE)
-	{
-	  size += (accs[slab->cells[i]].curr_cnt > 0) ? f->sum_size : 0;
-	}
-      else
-	{
-	  size += pr_value_mem_size (accs[slab->cells[i]].value);
-	  size += (f->value2 >= 0) ? pr_value_mem_size (accs[slab->cells[i]].value2) : 0;
-	}
+  if (value->need_clear)
+    {
+      size += pr_value_mem_size (value) + QDATA_ALLOC_HEADER;
     }
-  group->size = size;
-  return size - old_size;
+  if (DB_VALUE_DOMAIN_TYPE (value) == DB_TYPE_VARCHAR && value->data.ch.info.compressed_need_clear)
+    {
+      size += value->data.ch.medium.compressed_size + QDATA_ALLOC_HEADER;
+    }
+  return size;
 }
 
 /*
@@ -4055,7 +4001,13 @@ qdata_agg_hkey_eq (const void *key1, const void *key2)
 /* the groups' table (query_aggregate.hpp) */
 
 #define QDATA_GROUP_TABLE_SLOTS (1024)	/* at first; doubled when 3/4 are taken */
-#define QDATA_GROUP_TABLE_DIR (256)	/* at first */
+#define QDATA_GROUP_TABLE_PIECES (8)	/* the directory's, at first; doubled */
+
+static inline UINTPTR *
+qdata_group_table_dir (const agg_group_table *table, unsigned int gid)
+{
+  return &table->dir[gid >> AGG_GROUP_DIR_BITS][gid & (AGG_GROUP_DIR_PIECE - 1)];
+}
 
 /*
  * qdata_group_table_create () - an empty table
@@ -4073,7 +4025,7 @@ qdata_group_table_create (cubthread::entry *thread_p)
     }
   memset (table, 0, sizeof (*table));
   table->slots = (agg_slot *) db_private_alloc (thread_p, sizeof (agg_slot) * QDATA_GROUP_TABLE_SLOTS);
-  table->dir = (UINTPTR *) db_private_alloc (thread_p, sizeof (UINTPTR) * QDATA_GROUP_TABLE_DIR);
+  table->dir = (UINTPTR **) db_private_alloc (thread_p, sizeof (UINTPTR *) * QDATA_GROUP_TABLE_PIECES);
   if (table->slots == NULL || table->dir == NULL)
     {
       qdata_group_table_destroy (thread_p, table);
@@ -4081,7 +4033,7 @@ qdata_group_table_create (cubthread::entry *thread_p)
     }
   memset (table->slots, 0, sizeof (agg_slot) * QDATA_GROUP_TABLE_SLOTS);
   table->mask = QDATA_GROUP_TABLE_SLOTS - 1;
-  table->cap_dir = QDATA_GROUP_TABLE_DIR;
+  table->cap_pieces = QDATA_GROUP_TABLE_PIECES;
   return table;
 }
 
@@ -4113,6 +4065,7 @@ qdata_group_table_clear (cubthread::entry *thread_p, agg_group_table *table)
   table->n_dir = 0;
   table->free_gid1 = 0;
   table->hand = 0;
+  table->own_bytes = 0;
 }
 
 /*
@@ -4138,6 +4091,10 @@ qdata_group_table_destroy (cubthread::entry *thread_p, agg_group_table *table)
     }
   if (table->dir != NULL)
     {
+      while (table->n_pieces > 0)
+	{
+	  db_private_free (thread_p, table->dir[--table->n_pieces]);
+	}
       db_private_free_and_init (thread_p, table->dir);
     }
   db_private_free (thread_p, table);
@@ -4202,6 +4159,123 @@ qdata_group_table_find (const agg_group_table *table, const aggregate_hash_key *
   return NULL;
 }
 
+static inline bool
+qdata_group_table_slots_full (const agg_group_table *table)
+{
+  return (UINT64) (table->n_groups + 1) * 4 > ((UINT64) table->mask + 1) * 3;
+}
+
+/*
+ * qdata_group_table_bytes () - the memory the table uses: slots, directory, blocks and what the groups hold outside
+ *   return: bytes
+ *   table(in): the table
+ *
+ * The blocks of freed groups are not in it: the slab keeps them for the next groups.
+ */
+UINT64
+qdata_group_table_bytes (const agg_group_table *table)
+{
+  const agg_group_slab *slab = table->slab;
+  UINT64 bytes = ((UINT64) table->mask + 1) * sizeof (agg_slot) + table->own_bytes
+		 + (UINT64) table->n_pieces * AGG_GROUP_DIR_PIECE * sizeof (UINTPTR)
+		 + table->cap_pieces * sizeof (UINTPTR *);
+
+  if (slab != NULL)
+    {
+      bytes += qdata_slab_bytes (slab) - (slab->n_carved - slab->n_live) * slab->block_size;
+    }
+  return bytes;
+}
+
+/*
+ * qdata_group_table_group_bytes () - the groups' part of the memory
+ *   return: bytes
+ *   table(in): the table
+ */
+UINT64
+qdata_group_table_group_bytes (const agg_group_table *table)
+{
+  return (table->slab == NULL) ? 0 : (UINT64) table->n_groups * table->slab->block_size + table->own_bytes;
+}
+
+/*
+ * qdata_group_table_growth () - the memory the table allocates to make one more group, what the group holds outside
+ *				 its block aside
+ *   return: bytes; the slots it outgrows stay until the new ones are filled, so those count whole
+ *   table(in): the table
+ */
+UINT64
+qdata_group_table_growth (const agg_group_table *table)
+{
+  const agg_group_slab *slab = table->slab;
+  UINT64 bytes = 0;
+
+  if (slab != NULL)
+    {
+      if (slab->n_live < slab->n_carved)
+	{
+	  bytes += slab->block_size;
+	}
+      else if (slab->n_carved == (size_t) slab->n_chunks * slab->chunk_blocks)
+	{
+	  bytes += slab->chunk_blocks * slab->block_size;
+	}
+    }
+  if (qdata_group_table_slots_full (table))
+    {
+      bytes += ((UINT64) table->mask + 1) * 2 * sizeof (agg_slot);
+    }
+  if (table->free_gid1 == 0 && table->n_dir == table->n_pieces * AGG_GROUP_DIR_PIECE)
+    {
+      bytes += AGG_GROUP_DIR_PIECE * sizeof (UINTPTR);
+      if (table->n_pieces == table->cap_pieces)
+	{
+	  bytes += table->cap_pieces * 2 * sizeof (UINTPTR *);
+	}
+    }
+  return bytes;
+}
+
+/*
+ * qdata_group_table_count_own () - count what a group holds outside its block: its key, its values, its first tuple
+ *   return:
+ *   table(in): the table
+ *   group(in): the group
+ */
+static void
+qdata_group_table_count_own (agg_group_table *table, agg_group *group)
+{
+  const agg_group_slab *slab = table->slab;
+  const DB_VALUE *kv = qdata_group_keys (group), *vals = (DB_VALUE *) ((char *) group + slab->off_vals);
+  int i, bytes = group->tuple_outside ? group->tuple_size + QDATA_ALLOC_HEADER : 0;
+
+  for (i = 0; i < slab->n_keys; i++)
+    {
+      bytes += qdata_value_own_bytes (&kv[i]);
+    }
+  for (i = 0; i < slab->n_values; i++)
+    {
+      bytes += qdata_value_own_bytes (&vals[i]);
+    }
+  table->own_bytes += (INT64) bytes - group->own_bytes;
+  group->own_bytes = bytes;
+}
+
+/*
+ * qdata_group_table_measure () - count a group again after rows that may have changed its values
+ *   return:
+ *   table(in): the table
+ *   group(in): the group
+ */
+void
+qdata_group_table_measure (agg_group_table *table, agg_group *group)
+{
+  if (table->slab->n_values > 0)
+    {
+      qdata_group_table_count_own (table, group);
+    }
+}
+
 /*
  * qdata_group_table_grow () - twice the slots
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
@@ -4250,33 +4324,43 @@ qdata_group_table_put (cubthread::entry *thread_p, agg_group_table *table, agg_g
   unsigned int gid, gid1, i;
 
   assert (((UINTPTR) group & 1) == 0);
-  if ((UINT64) (table->n_groups + 1) * 4 > ((UINT64) table->mask + 1) * 3
-      && qdata_group_table_grow (thread_p, table) != NO_ERROR)
+  if (qdata_group_table_slots_full (table) && qdata_group_table_grow (thread_p, table) != NO_ERROR)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   if (table->free_gid1 != 0)
     {
       gid = table->free_gid1 - 1;
-      table->free_gid1 = (unsigned int) (table->dir[gid] >> 1);
+      table->free_gid1 = (unsigned int) (*qdata_group_table_dir (table, gid) >> 1);
     }
   else
     {
-      if (table->n_dir == table->cap_dir)
+      if (table->n_dir == table->n_pieces * AGG_GROUP_DIR_PIECE)
 	{
-	  const unsigned int cap = table->cap_dir + MAX (table->cap_dir / 8, QDATA_GROUP_TABLE_DIR);
-	  UINTPTR *dir = (UINTPTR *) db_private_realloc (thread_p, table->dir, sizeof (UINTPTR) * cap);
+	  UINTPTR *piece;
 
-	  if (dir == NULL)
+	  if (table->n_pieces == table->cap_pieces)
+	    {
+	      UINTPTR **dir = (UINTPTR **) db_private_realloc (thread_p, table->dir,
+			      sizeof (UINTPTR *) * table->cap_pieces * 2);
+
+	      if (dir == NULL)
+		{
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      table->dir = dir;
+	      table->cap_pieces *= 2;
+	    }
+	  piece = (UINTPTR *) db_private_alloc (thread_p, sizeof (UINTPTR) * AGG_GROUP_DIR_PIECE);
+	  if (piece == NULL)
 	    {
 	      return ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
-	  table->dir = dir;
-	  table->cap_dir = cap;
+	  table->dir[table->n_pieces++] = piece;
 	}
       gid = table->n_dir++;
     }
-  table->dir[gid] = (UINTPTR) group;
+  *qdata_group_table_dir (table, gid) = (UINTPTR) group;
   group->gid = gid;
   for (i = group->hash & table->mask, gid1 = gid + 1; table->slots[i].gid1 != 0; i = (i + 1) & table->mask)
     {
@@ -4289,6 +4373,7 @@ qdata_group_table_put (cubthread::entry *thread_p, agg_group_table *table, agg_g
   table->slots[i].hash = group->hash;
   table->slots[i].gid1 = gid1;
   table->n_groups++;
+  qdata_group_table_count_own (table, group);
   return NO_ERROR;
 }
 
@@ -4320,9 +4405,10 @@ qdata_group_table_remove (cubthread::entry *thread_p, agg_group_table *table, ag
 	}
     }
   table->slots[i].gid1 = 0;
-  table->dir[gid] = ((UINTPTR) table->free_gid1 << 1) | 1;
+  *qdata_group_table_dir (table, gid) = ((UINTPTR) table->free_gid1 << 1) | 1;
   table->free_gid1 = gid + 1;
   table->n_groups--;
+  table->own_bytes -= group->own_bytes;
   qdata_slab_free_group (thread_p, table->slab, group);
 }
 

@@ -5580,7 +5580,7 @@ qexec_gby_spill_n_parts (AGGREGATE_HASH_CONTEXT * ctx, double keys, double grown
 {
   UINT64 budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
   double target = (double) MAX (budget - budget / 4, (UINT64) 1);
-  double group_bytes = (double) ctx->hash_size / MAX (ctx->hash_table->n_groups, 1);
+  double group_bytes = (double) qdata_group_table_group_bytes (ctx->hash_table) / MAX (ctx->hash_table->n_groups, 1);
   double need = keys * group_bytes * ((grown < QEXEC_GBY_SPILL_KEYS_GROWING) ? 2 : 4) / target;
   int n = QEXEC_GBY_SPILL_MIN_PARTS;
 
@@ -5693,9 +5693,9 @@ qexec_gby_spill_unload (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, Q
 static int qexec_hash_gby_abandon (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context,
 				   QFILE_LIST_ID * groupby_list);
 static int qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context,
-				       QFILE_LIST_ID * groupby_list, bool keep_first);
+				       QFILE_LIST_ID * groupby_list, bool keep_first, bool new_group);
 
-/* a table over its budget frees groups until it is under it by this part, so not every new group evicts */
+/* a table over its budget frees at least this part of its groups, so not every new group evicts */
 #define QEXEC_GBY_EVICT_DIV (32)
 
 /*
@@ -5833,11 +5833,28 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
     {
       AGG_GROUP *new_group;
 
+      if (!context->batch_pending)
+	{
+	  rc = qexec_hash_gby_keep_budget (thread_p, context, groupby_list, keep_first, true);
+	  if (rc != NO_ERROR)
+	    {
+	      return rc;
+	    }
+	  if (context->state == HS_REJECT_ALL)
+	    {
+	      context->key_sketch_partial = true;
+	      if (thread_is_on_trace (thread_p))
+		{
+		  xasl->groupby_stats.groupby_hash = context->state;
+		}
+	      return NO_ERROR;
+	    }
+	}
       if (context->slab == NULL)
 	{
 	  context->slab =
 	    qdata_slab_create (thread_p, key, proc->g_agg_list, proc->g_func_count,
-			       keep_first ? MIN (2 * tpldesc->tpl_size, 512) : 0);
+			       keep_first ? MIN (2 * tpldesc->tpl_size, 512) : 0, qexec_hash_gby_budget (context));
 	  if (context->slab == NULL)
 	    {
 	      ASSERT_ERROR_AND_SET (rc);
@@ -5872,7 +5889,6 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
       context->tuple_count++;
       context->group_count++;
-      context->hash_size += qdata_get_group_size (context->slab, new_group, false);
       if (proc->g_first_tuple != XASL_G_FIRST_TUPLE_OUTPUT)
 	{
 	  *output_tuple = false;
@@ -5934,8 +5950,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 					   qdata_slab_cells (context->slab));
 	}
 
-      /* compute size */
-      context->hash_size += qdata_get_group_size (context->slab, group, true);
+      qdata_group_table_measure (context->hash_table, group);
 
       /* check for error */
       if (rc != NO_ERROR)
@@ -5947,7 +5962,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
   /* while the page batch holds rows of the table's groups, it makes both checks itself */
   if (!context->batch_pending)
     {
-      rc = qexec_hash_gby_keep_budget (thread_p, context, groupby_list, keep_first);
+      rc = qexec_hash_gby_keep_budget (thread_p, context, groupby_list, keep_first, false);
       if (rc != NO_ERROR)
 	{
 	  return rc;
@@ -6043,46 +6058,48 @@ qexec_hash_gby_evict_group (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
     }
 
 #if !defined(NDEBUG)
-  er_log_debug (ARG_FILE_LINE, "hash aggregation overflow: dumped %.2fKB entry", group->size / 1024.0f);
+  er_log_debug (ARG_FILE_LINE, "hash aggregation overflow: evicted a group of %lld rows",
+		(long long) group->tuple_count);
 #endif
 
-  /* remove entry: a table that may spill gives back what it counted, so it stays within the budget its
-   * partitions are checked against (qexec_gby_spill_check ()); one that may not (a parallel scan's worker, a
-   * block qexec_gby_spill_init () refuses) takes off the size measured after the save as before: the table
-   * grows over the budget eviction by eviction, but counting it exactly would have it evict more and its sort
-   * grow (2 to 4 workers: +1.3% on 14,000 groups) */
-  if (context->spill != NULL)
-    {
-      context->hash_size -= group->size;
-    }
-  else
-    {
-      context->hash_size -= qdata_get_agg_hkey_size (key);
-      context->hash_size -= qdata_get_agg_hvalue_size (value, false);
-    }
   qdata_group_table_remove (thread_p, context->hash_table, group);
   context->evictions++;
   return NO_ERROR;
 }
 
 /*
- * qexec_hash_gby_keep_budget () - bring a hash table over max_agg_hash_size back within it, as after each tuple
+ * qexec_hash_gby_over_budget () - whether a hash table is over the bytes it may take
+ *   return: true when it is
+ *   context(in): the table
+ *   new_group(in): or would be after it makes one more group
+ */
+static bool
+qexec_hash_gby_over_budget (const AGGREGATE_HASH_CONTEXT * context, bool new_group)
+{
+  const struct cubquery::agg_group_table * table = context->hash_table;
+
+  return (qdata_group_table_bytes (table) + (new_group ? qdata_group_table_growth (table) : 0)
+	  > qexec_hash_gby_budget (context));
+}
+
+/*
+ * qexec_hash_gby_keep_budget () - bring a hash table over max_agg_hash_size back within it
  *   return: error code or NO_ERROR
  *   context(in): the table
  *   groupby_list(in): the list a dump or an evicted group's first tuple goes to
  *   keep_first(in): the groups keep their first tuple (XASL_G_FIRST_TUPLE_KEEP)
+ *   new_group(in): with the room for one more group
  */
 static int
 qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context, QFILE_LIST_ID * groupby_list,
-			    bool keep_first)
+			    bool keep_first, bool new_group)
 {
-  const UINT64 mem_limit = qexec_hash_gby_budget (context);
-  const UINT64 low_water = mem_limit - mem_limit / QEXEC_GBY_EVICT_DIV;
   struct cubquery::agg_group_table * table = context->hash_table;
+  unsigned int n_left;
   int rc;
 
   assert (!context->batch_pending);
-  if (context->state == HS_REJECT_ALL || context->hash_size <= (int) mem_limit)
+  if (context->state == HS_REJECT_ALL || table->n_groups == 0 || !qexec_hash_gby_over_budget (context, new_group))
     {
       return NO_ERROR;
     }
@@ -6101,7 +6118,8 @@ qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
     }
 
   /* CLOCK: a group that took a row since the hand last passed it stays for one more round */
-  while (context->hash_size > (int) low_water && table->n_groups > 0)
+  n_left = table->n_groups - MAX (table->n_groups / QEXEC_GBY_EVICT_DIV, 1);
+  while (table->n_groups > 0 && (table->n_groups > n_left || qexec_hash_gby_over_budget (context, new_group)))
     {
       AGG_GROUP *group;
 
@@ -18140,6 +18158,7 @@ qexec_batch_gby_rows (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH 
  *   st(in): the node, off when the table stopped taking rows
  *   plan(in), batch(in): the chunk
  *   abandon(in): the selectivity check gave the table up at the last pending row
+ *   new_group(in): the table is to have the room for one more group after it
  *
  * The budget is checked once at the end, for a MIN/MAX of a string grows its group whenever a longer value takes its
  * place.  A flush of few groups hands each group's rows to the typed loops at once (qdata_evaluate_aggregate_batch
@@ -18148,7 +18167,7 @@ qexec_batch_gby_rows (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH 
  */
 static int
 qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch,
-		       bool abandon)
+		       bool abandon, bool new_group)
 {
   AGGREGATE_HASH_CONTEXT *ctx = st->xasl->proc.buildlist.agg_hash_context;
   int *saved_sel = batch->sel;
@@ -18205,7 +18224,7 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
 	  if (rc == NO_ERROR)
 	    {
 	      g->group->tuple_count += g->count;
-	      ctx->hash_size += qdata_get_group_size (ctx->slab, g->group, true);
+	      qdata_group_table_measure (ctx->hash_table, g->group);
 	    }
 	}
       batch->sel = saved_sel;
@@ -18231,14 +18250,9 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
 	      QEXEC_GBY_GROUP *g = &st->grp[k];
 
 	      g->group->tuple_count += g->count;
-	      /* a group's size follows its accumulators' values, which change only where the scatter says so */
 	      if (g->grown)
 		{
-		  ctx->hash_size += qdata_get_group_size (ctx->slab, g->group, true);
-		}
-	      else
-		{
-		  assert (qdata_get_group_size (ctx->slab, g->group, true) == 0);
+		  qdata_group_table_measure (ctx->hash_table, g->group);
 		}
 	    }
 	}
@@ -18251,7 +18265,7 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
   st->n_pend = 0;
 
   rc = qexec_hash_gby_keep_budget (thread_p, ctx, st->list (st->arg),
-				   st->xasl->proc.buildlist.g_first_tuple == XASL_G_FIRST_TUPLE_KEEP);
+				   st->xasl->proc.buildlist.g_first_tuple == XASL_G_FIRST_TUPLE_KEEP, new_group);
   if (rc == NO_ERROR && abandon && ctx->state == HS_ACCEPT_ALL)
     {
       rc = qexec_hash_gby_abandon (thread_p, ctx, st->list (st->arg));
@@ -18338,9 +18352,9 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
 	{
 	  const INT64 tuples_before = ctx->tuple_count;
 
-	  if (st->n_pend > 0 && ctx->hash_size > (int) qexec_hash_gby_budget (ctx))
+	  if (st->n_pend > 0 && qexec_hash_gby_over_budget (ctx, true))
 	    {
-	      rc = qexec_batch_gby_flush (thread_p, st, plan, batch, false);
+	      rc = qexec_batch_gby_flush (thread_p, st, plan, batch, false, true);
 	      if (rc != NO_ERROR)
 		{
 		  return rc;
@@ -18378,12 +18392,12 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
 	  if (st->n_pend > 0
 	      && qexec_hash_gby_selectivity_abandons (ctx->state, ctx->group_count, ctx->tuple_count + st->n_pend))
 	    {
-	      rc = qexec_batch_gby_flush (thread_p, st, plan, batch, true);
+	      rc = qexec_batch_gby_flush (thread_p, st, plan, batch, true, false);
 	      return (rc != NO_ERROR) ? rc : qexec_batch_gby_rows (thread_p, st, batch, j + 1);
 	    }
 	}
     }
-  return qexec_batch_gby_flush (thread_p, st, plan, batch, false);
+  return qexec_batch_gby_flush (thread_p, st, plan, batch, false, false);
 }
 
 /*
@@ -42393,7 +42407,6 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   /*
    * initialize remaining fields
    */
-  proc->agg_hash_context->hash_size = 0;
   proc->agg_hash_context->group_count = 0;
   proc->agg_hash_context->tuple_count = 0;
   proc->agg_hash_context->evictions = 0;
@@ -42532,7 +42545,6 @@ qexec_free_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * proc
     }
 
   /* reinit counters */
-  proc->agg_hash_context->hash_size = 0;
   proc->agg_hash_context->group_count = 0;
   proc->agg_hash_context->tuple_count = 0;
   proc->agg_hash_context->evictions = 0;
