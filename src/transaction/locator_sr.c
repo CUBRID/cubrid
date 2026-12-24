@@ -11504,7 +11504,8 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 
 	  pending->set_internal_lob_class (part_class_oid);
 	}
-      else if (pruning_type != DB_NOT_PARTITIONED_CLASS && pcontext != NULL && OID_EQ (&class_oid, &pcontext->root_oid))
+      else if (attr_info->last_classrepr->has_internal_lob && pruning_type != DB_NOT_PARTITIONED_CLASS
+	       && pcontext != NULL && OID_EQ (&class_oid, &pcontext->root_oid))
 	{
 	  /* An UPDATE runs with the row's own partition as its class, but ODKU on the partitioned table comes with the
 	   * root. Store the Internal LOB values where an UPDATE does: in the partition that holds the row. If the row
