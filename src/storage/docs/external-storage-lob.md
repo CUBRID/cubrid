@@ -117,3 +117,5 @@ consumes the notifications (`vacuum_process_log_block()`).
 - The server initializes external storage (`es_init()` in `boot_restart_server()`) before restart recovery, because
   recovery runs the LOB file and directory deletes of the postpones and undos it finishes. A directory delete that fails
   during recovery leaves the directory and only raises a notification (`heap_rv_lob_remove_dir()`).
+  A restore from a backup initializes it after the recovery instead: the backup has no LOB files, so the recovery to an
+  older point must not delete the current ones. The files and directories it skips stay on disk.

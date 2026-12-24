@@ -9350,6 +9350,7 @@ vacuum_log_es_delete_postpone (THREAD_ENTRY * thread_p, const char *uri)
  * SERVER_MODE: appends RVES_NOTIFY_VACUUM_COMMITTED under the deleter's MVCCID; vacuum deletes the file once the
  * MVCCID precedes every snapshot. A rerun after a crash may append a second notification; the second delete finds no
  * file. SA_MODE: no other transaction runs, so the file is deleted once the commit is on disk.
+ * The recovery of a restore keeps the file: the external storage is not initialized yet (boot_restart_server).
  * A failure leaves the file (a leak), never a row pointing to a deleted file. Unlike oos_rv_update_drop_on_postpone
  * (oos_reclaim_fail_stop), it does not stop the server: a kept LOB file costs only disk space.
  */

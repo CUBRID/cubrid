@@ -2710,8 +2710,10 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
   parallel_query::worker_manager_global::get_manager ().init ();
 #endif /* SERVER_MODE */
 
-  /* The recovery deletes the LOB files of the postpones it finishes, so the external storage comes first. */
-  if (boot_Lob_path[0] != '\0')
+  /* The recovery deletes the LOB files of the postpones it finishes, so the external storage comes first.
+   * The recovery of a restore does not: the LOB path is not in the backup, so it holds the LOB files of now, not of the
+   * restore point. A directory deleted here could not be restored by a later restore to a newer point. */
+  if (!from_backup && boot_Lob_path[0] != '\0')
     {
       error_code = es_init (boot_Lob_path);
       if (error_code != NO_ERROR)
@@ -2881,6 +2883,15 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   if (boot_Lob_path[0] != '\0')
     {
+      if (from_backup)
+	{
+	  error_code = es_init (boot_Lob_path);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto error;
+	    }
+	}
+
       /* remove lob ces temp dir */
       error_code = fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
 
