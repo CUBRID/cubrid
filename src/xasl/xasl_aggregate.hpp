@@ -25,11 +25,14 @@
 
 
 #include "dbtype_def.h"
+#include "db_function.hpp"
 #include "query_sum_accumulator.h"
 #include "storage_common.h"
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "domain_rules.h"
 #endif
+
+#include <cassert>
 
 // forward definitions
 struct qfile_list_id;
@@ -199,5 +202,29 @@ using AGGREGATE_TYPE = cubxasl::aggregate_list_node;
 using AGGREGATE_DIST_PERCENT_INFO = cubxasl::aggregate_dist_percent_info;
 using AGGREGATE_ACCUMULATOR_DOMAIN = cubxasl::aggregate_accumulator_domain;
 #endif // server or SA mode
+
+/*
+ * xasl_aggregate_uses_list () - does the aggregate add its values to its list (agg_p->list_id), which
+ *   qdata_finalize_aggregate_list () makes the result of, and not to its accumulator?
+ *
+ * Note: The serial aggregation and the workers of a parallel scan both ask this function, so that a list the workers
+ *	 fill is always the list the finalization reads and frees. MIN and MAX are the same with DISTINCT as without, and
+ *	 CUME_DIST and PERCENT_RANK count the rows that sort before their arguments.
+ */
+inline bool
+xasl_aggregate_uses_list (const AGGREGATE_TYPE *agg_p)
+{
+  if (agg_p->function == PT_MIN || agg_p->function == PT_MAX || agg_p->function == PT_CUME_DIST
+      || agg_p->function == PT_PERCENT_RANK)
+    {
+      return false;
+    }
+
+  /* XASL generation gives every MEDIAN and PERCENTILE a sort list (pt_to_aggregate_node ()) */
+  assert ((agg_p->function != PT_MEDIAN && agg_p->function != PT_PERCENTILE_CONT
+	   && agg_p->function != PT_PERCENTILE_DISC) || agg_p->sort_list != NULL);
+
+  return agg_p->option == Q_DISTINCT || agg_p->sort_list != NULL;
+}
 
 #endif // _XASL_AGGREGATE_HPP_

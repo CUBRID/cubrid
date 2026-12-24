@@ -26244,7 +26244,8 @@ internal_lob_copy_to_external (const DB_VALUE * src_value, DB_TYPE lob_type, DB_
  *   reads the content itself: a stream marker instead of the materialized value
  *   return: NO_ERROR or error code
  *   codeset_value(in): CLOB_TO_CHAR's codeset; NULL for a BLOB
- *   is_streamed(out): false when nothing was made; the caller converts the value itself
+ *   is_streamed(out): false when nothing was made; the caller converts the value itself, as it does a value of at most
+ *                     INTERNAL_LOB_NO_STREAM_MAX bytes
  */
 int
 db_internal_lob_to_scalar_stream (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value,
@@ -26252,11 +26253,17 @@ db_internal_lob_to_scalar_stream (const DB_VALUE * src_value, const DB_VALUE * c
 {
   INTERNAL_LOB_LOCATOR locator;
   DB_TYPE src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  DB_BIGINT max_length;
   int error;
 
   *is_streamed = false;
-  if ((src_type != DB_TYPE_CLOB && src_type != DB_TYPE_BLOB) || !internal_lob_db_value_is_locator (src_value, &locator)
-      || !internal_lob_scalar_stream_client_reads ())
+  if ((src_type != DB_TYPE_CLOB && src_type != DB_TYPE_BLOB) || !internal_lob_db_value_is_locator (src_value, &locator))
+    {
+      return NO_ERROR;
+    }
+  /* a locator's length is in bits for a BLOB */
+  max_length = (src_type == DB_TYPE_BLOB) ? (DB_BIGINT) INTERNAL_LOB_NO_STREAM_MAX *8 : INTERNAL_LOB_NO_STREAM_MAX;
+  if (locator.length <= max_length || !internal_lob_scalar_stream_client_reads ())
     {
       return NO_ERROR;
     }

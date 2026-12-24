@@ -71,6 +71,10 @@ typedef enum
   FI_TEST_FILE_IO_WRITE_PARTS1 = 100101,
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
 
+  /* PAGE BUFFER (100200 ~ 100299) */
+  FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
+						 * it took the page's oldest unflushed LSA and before it writes */
+
   /* FILE MANAGER */
   FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER = 200000,	/* unused */
   FI_TEST_FILE_MANAGER_DESTROY_HOLD = 200001,	/* hold a destroy after its pages are discarded, before its sectors are freed */
@@ -122,10 +126,10 @@ typedef enum
   /* VACUUM */
   FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT = 800000,	/* vacuum's wait for a busy heap header fails at once as a latch
 							 * timeout; arg is the header VPID */
-  FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK = 800001,	/* (FI_INSERTED only) vacuum_boot fails the boot before the
-							 * master has run. If the log header caches a block, it first
-							 * appends empty records until the block goes to the block
-							 * buffer */
+  FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK = 800001,	/* (FI_INSERTED only) vacuum_boot fails the boot of a server
+							 * or a stand-alone process before vacuum has run. If the log
+							 * header caches a block, it first appends empty records
+							 * until the block goes to the block buffer */
   FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL = 800002,	/* vacuum fails to log the OOS reclaim intent of a removed row as
 							 * out of memory, once per thread entry */
 
@@ -144,6 +148,12 @@ typedef enum
 							 * the code is listed and for every caller: vacuum's
 							 * notification consumer defers its block, and a reclaim
 							 * postpone stops the server */
+
+  /* PAGE BUFFER */
+  FI_TEST_PAGE_BUFFER_SIMPLE_FIX_TRYLOCK_FAIL = 1100000,	/* (FI_INSERTED, SERVER_MODE) every pgbuf_simple_fix ()
+								 * that finds the page treats it as if the BCB mutex
+								 * trylock of the search failed, while the code is
+								 * listed */
 
   /* etc .... */
 

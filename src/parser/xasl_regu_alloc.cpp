@@ -248,6 +248,10 @@ regu_init (indx_info &ii)
   ii.iss_range.key2_domain = NULL;
   ii.iss_range.key1_bound = NULL;
   ii.iss_range.key2_bound = NULL;
+  ii.num_key_attrs = 0;
+  ii.key_attr_ids = NULL;
+  ii.key_prefix_length = 0;
+  BTID_SET_NULL (&ii.root_info.btid);
   ii.key_type = NULL;
   ii.key_bounds = NULL;
   ii.n_key_bounds = 0;
@@ -318,6 +322,7 @@ regu_init (cubxasl::sp_node &sp)
 {
   sp.args = NULL;
   sp.sig = NULL;
+  sp.num_default_args = 0;
 
   regu_alloc (sp.value);
 
