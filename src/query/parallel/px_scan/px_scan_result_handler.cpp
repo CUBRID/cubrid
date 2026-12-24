@@ -1678,6 +1678,25 @@ namespace parallel_scan
       }
   }
 
+  bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::open_worker_list (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node)
+  {
+    int ls_flag = (agg_node->option == Q_DISTINCT ? QFILE_FLAG_DISTINCT : QFILE_FLAG_ALL) | QFILE_FLAG_NO_MEMBUF;
+    TP_DOMAIN *domain = qdata_aggregate_list_domain (tl_vd, agg_node);
+    QFILE_TUPLE_VALUE_TYPE_LIST type_list;
+    type_list.type_cnt = 1;
+    type_list.domp = &domain;
+
+    QFILE_LIST_ID *opened = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
+    if (opened == nullptr)
+      {
+	m_err_messages_p->move_top_error_message_to_this ();
+	m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	return false;
+      }
+    agg_node->list_id = opened;
+    return true;
+  }
+
   template <FUNC_CODE F>
   bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::initialize_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node)
   {
@@ -1691,90 +1710,11 @@ namespace parallel_scan
       }
     else
       {
-	if constexpr (F != PT_MIN && F != PT_MAX)
+	if (xasl_aggregate_uses_list (agg_node))
 	  {
-	    if (agg_node->option == Q_DISTINCT)
-	      {
-		int ls_flag = QFILE_FLAG_DISTINCT | QFILE_FLAG_NO_MEMBUF;
-		QFILE_TUPLE_VALUE_TYPE_LIST type_list;
-		type_list.type_cnt = 1;
-		type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, sizeof (TP_DOMAIN *));
-		if (type_list.domp == NULL)
-		  {
-		    m_err_messages_p->move_top_error_message_to_this ();
-		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    return false;
-		  }
-		type_list.domp[0] = qdata_aggregate_list_domain (tl_vd, agg_node);
-		QFILE_LIST_ID *opened = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
-		db_private_free_and_init (thread_p, type_list.domp);
-		if (opened == nullptr)
-		  {
-		    m_err_messages_p->move_top_error_message_to_this ();
-		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    return false;
-		  }
-		agg_node->list_id = opened;
-		return true;
-	      }
+	    return open_worker_list (thread_p, agg_node);
 	  }
-	if constexpr (F == PT_MEDIAN || F == PT_PERCENTILE_CONT || F == PT_PERCENTILE_DISC)
-	  {
-	    /* GROUP_CONCAT(ORDER BY), MEDIAN, PERCENTILE_CONT/DISC: open list_id for value accumulation */
-	    int ls_flag = QFILE_FLAG_ALL | QFILE_FLAG_NO_MEMBUF;
-	    QFILE_TUPLE_VALUE_TYPE_LIST type_list;
-	    type_list.type_cnt = 1;
-	    type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, sizeof (TP_DOMAIN *));
-	    if (type_list.domp == NULL)
-	      {
-		m_err_messages_p->move_top_error_message_to_this ();
-		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		return false;
-	      }
-	    /* the list domain the setup chose */
-	    type_list.domp[0] = qdata_aggregate_list_domain (tl_vd, agg_node);
-	    QFILE_LIST_ID *opened = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
-	    db_private_free_and_init (thread_p, type_list.domp);
-	    if (opened == nullptr)
-	      {
-		m_err_messages_p->move_top_error_message_to_this ();
-		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		return false;
-	      }
-	    agg_node->list_id = opened;
-	    return true;
-	  }
-	else if constexpr (F == PT_GROUP_CONCAT)
-	  {
-	    if (agg_node->sort_list != NULL)
-	      {
-		/* GROUP_CONCAT(ORDER BY): open list_id for value accumulation */
-		int ls_flag = QFILE_FLAG_ALL | QFILE_FLAG_NO_MEMBUF;
-		QFILE_TUPLE_VALUE_TYPE_LIST type_list;
-		type_list.type_cnt = 1;
-		type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, sizeof (TP_DOMAIN *));
-		if (type_list.domp == NULL)
-		  {
-		    m_err_messages_p->move_top_error_message_to_this ();
-		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    return false;
-		  }
-		type_list.domp[0] = agg_node->operands->value.domain;
-		QFILE_LIST_ID *opened = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
-		db_private_free_and_init (thread_p, type_list.domp);
-		if (opened == nullptr)
-		  {
-		    m_err_messages_p->move_top_error_message_to_this ();
-		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    return false;
-		  }
-		agg_node->list_id = opened;
-		return true;
-	      }
-	    agg_node->accumulator.curr_cnt = 0;
-	    return true;
-	  }
-	else if constexpr (F == PT_CUME_DIST || F == PT_PERCENT_RANK)
+	if constexpr (F == PT_CUME_DIST || F == PT_PERCENT_RANK)
 	  {
 	    /* CUME_DIST / PERCENT_RANK: partial counters merged by sum. No list_id.
 	     * qdata_calculate_aggregate_cume_dist_percent_rank() asserts list_len==0 &&
@@ -1894,6 +1834,71 @@ namespace parallel_scan
 
   }
 
+  /* add the row's value, which is not NULL, to the worker's list */
+  bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::add_to_worker_list (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node,
+      DB_VALUE *db_value_p)
+  {
+    /* DISTINCT and ORDER BY insert only the first operand (the aggregated value) into the list file. Additional
+     * operands (e.g. the GROUP_CONCAT separator) are metadata, not values, and must not be added to the list --
+     * otherwise they pollute the distinct value set (matches serial qdata_evaluate_aggregate_list, which inserts only
+     * db_values[0]). */
+    if (!QPROC_IS_INTERPOLATION_FUNC (agg_node))
+      {
+	/* the list assembler encodes the value for the list's column layout */
+	return qfile_add_values_tuple_to_list (thread_p, agg_node->list_id, &db_value_p, 1) == NO_ERROR;
+      }
+
+    /* PERCENTILE_CONT/DISC carry a percentile ratio (0..1) in percentile_reguvar.
+     * Evaluate and validate it, then store it on this (clone) agg so write_finalize
+     * can propagate it to the main agg for qdata_aggregate_interpolation.
+     * MEDIAN uses a fixed 0.5 and has no ratio. */
+    if (agg_node->function != PT_MEDIAN)
+      {
+	DB_VALUE *pct_val_p;
+	if (fetch_peek_dbval (thread_p, agg_node->info.percentile.percentile_reguvar, tl_vd, NULL, NULL,
+			      NULL, &pct_val_p) != NO_ERROR)
+	  {
+	    m_err_messages_p->move_top_error_message_to_this ();
+	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    return false;
+	  }
+	/* XASL generation casts the ratio to DOUBLE: a NULL is the value without its type */
+	assert (DB_IS_NULL (pct_val_p) || DB_VALUE_TYPE (pct_val_p) == DB_TYPE_DOUBLE);
+	if (DB_IS_NULL (pct_val_p))
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_DATATYPE, 0);
+	    m_err_messages_p->move_top_error_message_to_this ();
+	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    return false;
+	  }
+	double cur_percentile = db_get_double (pct_val_p);
+	if (cur_percentile < 0 || cur_percentile > 1)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PERCENTILE_FUNC_INVALID_PERCENTILE_RANGE, 1, cur_percentile);
+	    m_err_messages_p->move_top_error_message_to_this ();
+	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    return false;
+	  }
+	agg_node->info.percentile.cur_group_percentile = cur_percentile;
+      }
+
+    /* Interpolation funcs cast the value to their domain (e.g. INT -> DOUBLE).
+     * db_value_p is a peeked pointer into the shared attribute cache and may be
+     * referenced by other aggregates (e.g. MIN/MAX) on the same column, so we must
+     * cast a private copy instead of mutating the shared value in place. */
+    DB_VALUE cast_val;
+    DB_VALUE *cast_val_p = &cast_val;
+    db_make_null (&cast_val);
+    if (pr_clone_value (db_value_p, &cast_val) != NO_ERROR)
+      {
+	return false;
+      }
+    bool added = qdata_update_agg_interpolation_func_value_and_domain (tl_vd, agg_node, &cast_val) == NO_ERROR
+		 && qfile_add_values_tuple_to_list (thread_p, agg_node->list_id, &cast_val_p, 1) == NO_ERROR;
+    pr_clear_value (&cast_val);
+    return added;
+  }
+
   template <FUNC_CODE F>
   bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::accumulate_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node,
       DB_VALUE *db_value_p)
@@ -1902,16 +1907,12 @@ namespace parallel_scan
     AGGREGATE_ACCUMULATOR_DOMAIN *acc_dom = &agg_node->accumulator_domain;
 
     /* every function that sees a value has its accumulator domain from the unpack; a function without one sees only
-     * NULLs. MEDIAN, PERCENTILE_CONT/DISC and a GROUP_CONCAT with ORDER BY add their values to a list instead */
-    if constexpr (F != PT_MEDIAN && F != PT_PERCENTILE_CONT && F != PT_PERCENTILE_DISC)
+     * NULLs */
+    assert (!xasl_aggregate_uses_list (agg_node));
+    if (acc_dom->value_dom == NULL || acc_dom->value_dom == &tp_Null_domain)
       {
-	if ((F != PT_GROUP_CONCAT || agg_node->sort_list == NULL)
-	    && (acc_dom->value_dom == NULL || acc_dom->value_dom == &tp_Null_domain))
-	  {
-	    (void) domain_unresolved_error (-1,
-					    agg_node->domain != NULL ? TP_DOMAIN_TYPE (agg_node->domain) : DB_TYPE_NULL);
-	    return false;
-	  }
+	(void) domain_unresolved_error (-1, agg_node->domain != NULL ? TP_DOMAIN_TYPE (agg_node->domain) : DB_TYPE_NULL);
+	return false;
       }
 
     if constexpr (F == PT_COUNT)
@@ -2099,33 +2100,20 @@ namespace parallel_scan
       }
     else if constexpr (F == PT_GROUP_CONCAT)
       {
-	if (agg_node->sort_list != NULL)
+	int gc_err;
+	if (acc->curr_cnt < 1)
 	  {
-	    /* GROUP_CONCAT(ORDER BY): push first operand value to list_id */
-	    /* the list assembler encodes the value for the list's column layout */
-	    if (qfile_add_values_tuple_to_list (thread_p, agg_node->list_id, &db_value_p, 1) != NO_ERROR)
-	      {
-		return false;
-	      }
+	    gc_err = qdata_group_concat_first_value (thread_p, tl_vd, agg_node, db_value_p);
 	  }
 	else
 	  {
-	    /* sort_list == NULL case; ORDER BY case is handled above */
-	    int gc_err;
-	    if (acc->curr_cnt < 1)
-	      {
-		gc_err = qdata_group_concat_first_value (thread_p, tl_vd, agg_node, db_value_p);
-	      }
-	    else
-	      {
-		gc_err = qdata_group_concat_value (thread_p, tl_vd, agg_node, db_value_p);
-	      }
-	    if (gc_err != NO_ERROR)
-	      {
-		return false;
-	      }
-	    acc->curr_cnt++;
+	    gc_err = qdata_group_concat_value (thread_p, tl_vd, agg_node, db_value_p);
 	  }
+	if (gc_err != NO_ERROR)
+	  {
+	    return false;
+	  }
+	acc->curr_cnt++;
       }
     else if constexpr (F == PT_JSON_ARRAYAGG)
       {
@@ -2186,68 +2174,6 @@ namespace parallel_scan
 	      }
 	  }
 	acc->curr_cnt++;
-      }
-    else if constexpr (F == PT_MEDIAN || F == PT_PERCENTILE_CONT || F == PT_PERCENTILE_DISC)
-      {
-	/* MEDIAN, PERCENTILE_CONT/DISC: push first operand value to list_id */
-	DB_VALUE median_cast_val;
-	DB_VALUE *write_val_p = db_value_p;
-	db_make_null (&median_cast_val);
-	/* PERCENTILE_CONT/DISC carry a percentile ratio (0..1) in percentile_reguvar.
-	 * Evaluate and validate it, then store it on this (clone) agg so write_finalize
-	 * can propagate it to the main agg for qdata_aggregate_interpolation.
-	 * MEDIAN uses a fixed 0.5 and has no ratio. */
-	if constexpr (F == PT_PERCENTILE_CONT || F == PT_PERCENTILE_DISC)
-	  {
-	    DB_VALUE *pct_val_p;
-	    if (fetch_peek_dbval (thread_p, agg_node->info.percentile.percentile_reguvar, tl_vd, NULL, NULL,
-				  NULL, &pct_val_p) != NO_ERROR)
-	      {
-		m_err_messages_p->move_top_error_message_to_this ();
-		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		return false;
-	      }
-	    /* XASL generation casts the ratio to DOUBLE: a NULL is the value without its type */
-	    assert (DB_IS_NULL (pct_val_p) || DB_VALUE_TYPE (pct_val_p) == DB_TYPE_DOUBLE);
-	    if (DB_IS_NULL (pct_val_p))
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_DATATYPE, 0);
-		m_err_messages_p->move_top_error_message_to_this ();
-		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		return false;
-	      }
-	    double cur_percentile = db_get_double (pct_val_p);
-	    if (cur_percentile < 0 || cur_percentile > 1)
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PERCENTILE_FUNC_INVALID_PERCENTILE_RANGE, 1,
-			cur_percentile);
-		m_err_messages_p->move_top_error_message_to_this ();
-		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		return false;
-	      }
-	    agg_node->info.percentile.cur_group_percentile = cur_percentile;
-	  }
-	/* Interpolation funcs cast the value to their domain (e.g. INT -> DOUBLE).
-	 * db_value_p is a peeked pointer into the shared attribute cache and may be
-	 * referenced by other aggregates (e.g. MIN/MAX) on the same column, so we must
-	 * cast a private copy instead of mutating the shared value in place. */
-	if (pr_clone_value (db_value_p, &median_cast_val) != NO_ERROR)
-	  {
-	    return false;
-	  }
-	if (qdata_update_agg_interpolation_func_value_and_domain (tl_vd, agg_node, &median_cast_val) != NO_ERROR)
-	  {
-	    pr_clear_value (&median_cast_val);
-	    return false;
-	  }
-	write_val_p = &median_cast_val;
-	/* the list assembler encodes the value for the list's column layout */
-	if (qfile_add_values_tuple_to_list (thread_p, agg_node->list_id, &write_val_p, 1) != NO_ERROR)
-	  {
-	    pr_clear_value (&median_cast_val);
-	    return false;
-	  }
-	pr_clear_value (&median_cast_val);
       }
     else
       {
@@ -2388,19 +2314,10 @@ namespace parallel_scan
 	    continue;
 	  }
 
-	/* interpolation funcs must cast the value to the function domain first, so accumulate_node handles them */
-	if (agg_node->option == Q_DISTINCT
-	    && agg_node->function != PT_MIN && agg_node->function != PT_MAX
-	    && !QPROC_IS_INTERPOLATION_FUNC (agg_node))
+	/* db_value_p (operand[0]) was already fetched and NULL-checked above */
+	if (xasl_aggregate_uses_list (agg_node))
 	  {
-	    /* DISTINCT inserts only the first operand (the aggregated value) into the
-	     * distinct list file. Additional operands (e.g. the GROUP_CONCAT separator)
-	     * are metadata, not values, and must not be added to the list -- otherwise
-	     * they pollute the distinct value set (matches serial
-	     * qdata_evaluate_aggregate_list, which inserts only db_values[0]).
-	     * db_value_p (operand[0]) was already fetched and NULL-checked above. */
-	    /* the list assembler encodes the value for the list's column layout */
-	    if (qfile_add_values_tuple_to_list (thread_p, agg_node->list_id, &db_value_p, 1) != NO_ERROR)
+	    if (!add_to_worker_list (thread_p, agg_node, db_value_p))
 	      {
 		return false;
 	      }
@@ -2455,15 +2372,6 @@ namespace parallel_scan
 	      case PT_GROUP_CONCAT:
 		acc_ok = accumulate_node<PT_GROUP_CONCAT> (thread_p, agg_node, db_value_p);
 		break;
-	      case PT_MEDIAN:
-		acc_ok = accumulate_node<PT_MEDIAN> (thread_p, agg_node, db_value_p);
-		break;
-	      case PT_PERCENTILE_CONT:
-		acc_ok = accumulate_node<PT_PERCENTILE_CONT> (thread_p, agg_node, db_value_p);
-		break;
-	      case PT_PERCENTILE_DISC:
-		acc_ok = accumulate_node<PT_PERCENTILE_DISC> (thread_p, agg_node, db_value_p);
-		break;
 	      case PT_JSON_ARRAYAGG:
 		acc_ok = accumulate_node<PT_JSON_ARRAYAGG> (thread_p, agg_node, db_value_p);
 		break;
@@ -2491,18 +2399,7 @@ namespace parallel_scan
       {
 	for (; cur_agg_p != NULL; cur_agg_p = cur_agg_p->next)
 	  {
-	    if (cur_agg_p->option == Q_DISTINCT
-		&& cur_agg_p->function != PT_MIN && cur_agg_p->function != PT_MAX
-		&& cur_agg_p->list_id != nullptr)
-	      {
-		qfile_close_list (thread_p, cur_agg_p->list_id);
-		qfile_destroy_list (thread_p, cur_agg_p->list_id);
-	      }
-	    if (((cur_agg_p->function == PT_GROUP_CONCAT && cur_agg_p->sort_list != NULL
-		  && cur_agg_p->option != Q_DISTINCT)
-		 || cur_agg_p->function == PT_MEDIAN || cur_agg_p->function == PT_PERCENTILE_CONT
-		 || cur_agg_p->function == PT_PERCENTILE_DISC)
-		&& cur_agg_p->list_id != nullptr)
+	    if (xasl_aggregate_uses_list (cur_agg_p) && cur_agg_p->list_id != nullptr)
 	      {
 		qfile_close_list (thread_p, cur_agg_p->list_id);
 		qfile_destroy_list (thread_p, cur_agg_p->list_id);
@@ -2543,10 +2440,7 @@ namespace parallel_scan
 	    if (!stash_ok)
 	      {
 		/* Clean up remaining worker lists / const_arrays on OOM */
-		if (((orig_agg_p->option == Q_DISTINCT && func != PT_MIN && func != PT_MAX)
-		     || func == PT_MEDIAN || func == PT_PERCENTILE_CONT || func == PT_PERCENTILE_DISC
-		     || (func == PT_GROUP_CONCAT && orig_agg_p->sort_list != NULL))
-		    && cur_agg_p->list_id != nullptr)
+		if (xasl_aggregate_uses_list (orig_agg_p) && cur_agg_p->list_id != nullptr)
 		  {
 		    qfile_close_list (thread_p, cur_agg_p->list_id);
 		    qfile_destroy_list (thread_p, cur_agg_p->list_id);
@@ -2560,51 +2454,7 @@ namespace parallel_scan
 		continue;
 	      }
 
-	    if (func == PT_COUNT_STAR || func == PT_COUNT)
-	      {
-		if (func == PT_COUNT && orig_agg_p->option == Q_DISTINCT)
-		  {
-		    qfile_close_list (thread_p, cur_agg_p->list_id);
-		    if (cur_agg_p->list_id->tuple_cnt == 0)
-		      {
-			qfile_destroy_list (thread_p, cur_agg_p->list_id);
-		      }
-		    else if (qfile_copy_list_id (&entry.list_id, cur_agg_p->list_id, false,
-						 QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
-		      {
-			m_err_messages_p->move_top_error_message_to_this ();
-			m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-			qfile_destroy_list (thread_p, cur_agg_p->list_id);
-			stash_ok = false;
-		      }
-		    else
-		      {
-			qfile_clear_list_id (cur_agg_p->list_id);
-			entry.has_list_id = true;
-			entry.has_data = true;
-		      }
-		  }
-		else
-		  {
-		    entry.curr_cnt = cur_agg_p->accumulator.curr_cnt;
-		    cur_agg_p->accumulator.curr_cnt = 0;
-		    entry.has_data = (entry.curr_cnt > 0);
-		  }
-	      }
-	    else if (func == PT_CUME_DIST || func == PT_PERCENT_RANK)
-	      {
-		entry.nlargers = cur_agg_p->info.dist_percent.nlargers;
-		entry.curr_cnt = cur_agg_p->accumulator.curr_cnt;
-		entry.has_data = true;
-		if (cur_agg_p->info.dist_percent.const_array != NULL)
-		  {
-		    db_private_free_and_init (thread_p, cur_agg_p->info.dist_percent.const_array);
-		    cur_agg_p->info.dist_percent.list_len = 0;
-		  }
-	      }
-	    else if ((orig_agg_p->option == Q_DISTINCT && func != PT_MIN && func != PT_MAX)
-		     || func == PT_MEDIAN || func == PT_PERCENTILE_CONT || func == PT_PERCENTILE_DISC
-		     || (func == PT_GROUP_CONCAT && orig_agg_p->sort_list != NULL))
+	    if (xasl_aggregate_uses_list (orig_agg_p))
 	      {
 		qfile_close_list (thread_p, cur_agg_p->list_id);
 		if (cur_agg_p->list_id->tuple_cnt == 0)
@@ -2631,6 +2481,23 @@ namespace parallel_scan
 			entry.has_list_id = true;
 			entry.has_data = true;
 		      }
+		  }
+	      }
+	    else if (func == PT_COUNT_STAR || func == PT_COUNT)
+	      {
+		entry.curr_cnt = cur_agg_p->accumulator.curr_cnt;
+		cur_agg_p->accumulator.curr_cnt = 0;
+		entry.has_data = (entry.curr_cnt > 0);
+	      }
+	    else if (func == PT_CUME_DIST || func == PT_PERCENT_RANK)
+	      {
+		entry.nlargers = cur_agg_p->info.dist_percent.nlargers;
+		entry.curr_cnt = cur_agg_p->accumulator.curr_cnt;
+		entry.has_data = true;
+		if (cur_agg_p->info.dist_percent.const_array != NULL)
+		  {
+		    db_private_free_and_init (thread_p, cur_agg_p->info.dist_percent.const_array);
+		    cur_agg_p->info.dist_percent.list_len = 0;
 		  }
 	      }
 	    else if (cur_agg_p->accumulator.curr_cnt > 0)
