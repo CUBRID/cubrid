@@ -3014,7 +3014,13 @@ logpb_write_toflush_pages_to_archive (THREAD_ENTRY * thread_p)
   if ((bg_arv_info->current_page_id - bg_arv_info->last_sync_pageid) > prm_get_integer_value (PRM_ID_PB_SYNC_ON_NFLUSH))
     {
       /* System volume. No need to sync DWB. */
-      fileio_synchronize (thread_p, bg_arv_info->vdes, log_Name_bg_archive, false);
+      if (fileio_synchronize (thread_p, bg_arv_info->vdes, log_Name_bg_archive, false) == NULL_VOLDES)
+	{
+	  /* the OS reports a lost write only once: give this copy up; logpb_archive_active_log () copies all pages */
+	  fileio_dismount (thread_p, bg_arv_info->vdes);
+	  bg_arv_info->vdes = NULL_VOLDES;
+	  return;
+	}
       bg_arv_info->last_sync_pageid = bg_arv_info->current_page_id;
     }
 }
@@ -6258,12 +6264,18 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 
   if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && bg_arv_info->vdes != NULL_VOLDES)
     {
+      /* fileio_dismount () syncs the volume too, but does not tell when that fails */
+      if (fileio_synchronize (thread_p, vdes, log_Name_bg_archive, false) == NULL_VOLDES)
+	{
+	  goto error;
+	}
       fileio_dismount (thread_p, vdes);
       vdes = NULL_VOLDES;
       bg_arv_info->vdes = NULL_VOLDES;
 
-      /* rename _lgar_t to _lgar[number] name */
-      if (fileio_rename (NULL_VOLID, log_Name_bg_archive, arv_name) == NULL)
+      /* rename _lgar_t to _lgar[number] name, on disk before the log header that names the archive is */
+      if (fileio_rename (NULL_VOLID, log_Name_bg_archive, arv_name) == NULL
+	  || fileio_synchronize_directory (thread_p, arv_name) != NO_ERROR)
 	{
 	  goto error;
 	}
@@ -6303,6 +6315,16 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
      (long long int) log_Gl.hdr.nxarv_pageid, (long long int) log_Gl.hdr.nxarv_phy_pageid);
   /* Flush the log header to reflect the archive */
   logpb_flush_header (thread_p);
+
+  /* The header must be on disk before the next append pages overwrite the archived ones. If only those pages survived a
+   * power loss, the old nxarv_pageid would have the next archiving read pages that are no longer in the active log.
+   * System volume. No need to sync DWB. */
+  if (fileio_synchronize (thread_p, log_Gl.append.vdes, log_Name_active, false) == NULL_VOLDES)
+    {
+      /* the header on disk may already name the archive: do not let the error path remove it */
+      vdes = NULL_VOLDES;
+      goto error;
+    }
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_ARCHIVE_CREATED, 3, arv_name, arvhdr->fpageid, last_pageid);
 
