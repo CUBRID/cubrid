@@ -689,6 +689,11 @@ db_unpack_prepare_info (DB_PREPARE_INFO * info, char *buffer)
       for (i = 0; i < var_count; i++)
 	{
 	  ptr = or_unpack_db_value (ptr, &(info->host_variables.vals[i]));
+	  if (ptr == NULL)
+	    {
+	      info->host_variables.size = i;	/* the values to clear */
+	      goto error;
+	    }
 	}
 
       var_count = info->host_variables.size - info->auto_param_count;
@@ -3218,14 +3223,12 @@ db_query_get_tuple_value (DB_QUERY_RESULT * result, int index, DB_VALUE * value)
 	  return ER_QPROC_INVALID_TPLVAL_INDEX;
 	}
       valp = result->res.o.valptr_list[index];
-      pr_clone_value (valp, value);
-      retval = NO_ERROR;
+      retval = pr_clone_value (valp, value);
       break;
 
     case T_CALL:
       valp = result->res.c.val_ptr;
-      pr_clone_value (valp, value);
-      retval = NO_ERROR;
+      retval = pr_clone_value (valp, value);
       break;
 
 #if defined (ENABLE_UNUSED_FUNCTION)

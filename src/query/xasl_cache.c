@@ -3127,8 +3127,10 @@ xcache_retire_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, X
       pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
       /* Add the clone before reading the cache usage, so concurrent retirements and inserts cannot miss each other. */
       (void) ATOMIC_INC_32 (&xcache_Memory_usage_clone, clone_size);
-      /* The clones kept for one plan may take up to xcache_Max_plan_size. */
+      /* The clones kept for one plan may take up to xcache_Max_plan_size. That of a statement that was refused memory is
+       * not kept: what it built on the first row (expr_compile.h) can be missing. */
       if (!(xcache_entry->xasl_id.cache_flag & XCACHE_ENTRY_MARK_DELETED)
+	  && !rtmem_heap_must_fail (thread_p->private_heap_id)
 	  && xcache_get_memory_usage () < xcache_Soft_limit
 	  && xcache_entry->n_cache_clones < xcache_Max_clones
 	  && ((INT64) (xcache_entry->n_cache_clones + 1) * clone_size) <= xcache_Max_plan_size)

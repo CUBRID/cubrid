@@ -689,6 +689,11 @@ trace_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int count, char *
   for (i = 0; i < count; i++)
     {
       data = or_unpack_db_value (data, &val);
+      if (data == NULL)
+	{
+	  fprintf (log_fp, "%*cbind: ... (%d more values)\n", indent, ' ', count - i);
+	  break;
+	}
       val_str = pr_valstring (&val);
       fprintf (log_fp, "%*cbind: %s\n", indent, ' ', (val_str == NULL) ? "(null)" : val_str);
 

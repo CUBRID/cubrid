@@ -80,7 +80,9 @@ int mvcc_header_size_lookup[8] = {
   OR_MVCC_REP_SIZE + OR_CHN_SIZE + OR_MVCCID_SIZE + OR_MVCCID_SIZE + OR_MVCC_PREV_VERSION_LSA_SIZE
 };
 
-static TP_DOMAIN *unpack_domain (OR_BUF * buf, int *is_null);
+static TP_DOMAIN *unpack_domain (OR_BUF * buf, int *is_null, bool * no_memory);
+static int or_packed_value_domain_size (const DB_VALUE * value, int include_classoids);
+static int or_put_value_domain (OR_BUF * buf, const DB_VALUE * value, int include_classoids, int is_null);
 #if defined(ENABLE_UNUSED_FUNCTION)
 static char *unpack_str_array (char *buffer, char ***string_array, int count);
 #endif
@@ -3015,7 +3017,7 @@ or_put_domain (OR_BUF * buf, TP_DOMAIN * domain, int include_classoids, int is_n
  *    is_null(out): set 1 if NULL domain
  */
 static TP_DOMAIN *
-unpack_domain_2 (OR_BUF * buf, int *is_null)
+unpack_domain_2 (OR_BUF * buf, int *is_null, bool * no_memory)
 {
   TP_DOMAIN *domain, *last, *d;
   unsigned int carrier, precision, codeset, has_classoid, has_setdomain, has_enum, collation_id, collation_storage;
@@ -3294,7 +3296,11 @@ unpack_domain_2 (OR_BUF * buf, int *is_null)
 	  if (has_schema)
 	    {
 	      rc = or_get_json_validator (buf, d->json_validator);
-	      if (rc != NO_ERROR && rc != ER_OUT_OF_VIRTUAL_MEMORY)	/* as in unpack_domain () */
+	      if (rc == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  *no_memory = true;
+		}
+	      else if (rc != NO_ERROR)
 		{
 		  goto error;
 		}
@@ -3307,7 +3313,7 @@ unpack_domain_2 (OR_BUF * buf, int *is_null)
 	   */
 	  if (has_setdomain)
 	    {
-	      d->setdomain = unpack_domain_2 (buf, NULL);
+	      d->setdomain = unpack_domain_2 (buf, NULL, no_memory);
 	      if (d->setdomain == NULL)
 		{
 		  goto error;
@@ -3358,7 +3364,7 @@ error:
  *    used as a tag for a packed value.
  */
 static TP_DOMAIN *
-unpack_domain (OR_BUF * buf, int *is_null)
+unpack_domain (OR_BUF * buf, int *is_null, bool * no_memory)
 {
   TP_DOMAIN *domain, *last, *dom;
   TP_DOMAIN *setdomain, *td, *next;
@@ -3600,7 +3606,7 @@ unpack_domain (OR_BUF * buf, int *is_null)
 	      if (carrier & OR_DOMAIN_SET_DOMAIN_FLAG)
 		{
 		  /* has setdomain */
-		  setdomain = unpack_domain_2 (buf, NULL);
+		  setdomain = unpack_domain_2 (buf, NULL, no_memory);
 		  if (setdomain == NULL)
 		    {
 		      goto error;
@@ -3683,7 +3689,11 @@ unpack_domain (OR_BUF * buf, int *is_null)
 	      if ((carrier & OR_DOMAIN_SCHEMA_FLAG) != 0)
 		{
 		  rc = or_get_json_schema (buf, schema_raw);
-		  if (rc != NO_ERROR && rc != ER_OUT_OF_VIRTUAL_MEMORY)
+		  if (rc == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      *no_memory = true;
+		    }
+		  else if (rc != NO_ERROR)
 		    {
 		      goto error;
 		    }
@@ -3714,9 +3724,11 @@ unpack_domain (OR_BUF * buf, int *is_null)
 		    {
 		      rc = db_json_load_validator (schema_raw, dom->json_validator);
 		      db_private_free_and_init (NULL, schema_raw);
-		      /* no memory: the domain goes on without the schema and the error stays, for the callers read what
-		       * follows it. What must not lose the schema looks at the error (stx_check_json_schema ()) */
-		      if (rc != NO_ERROR && rc != ER_OUT_OF_VIRTUAL_MEMORY)
+		      if (rc == ER_OUT_OF_VIRTUAL_MEMORY)
+			{
+			  *no_memory = true;
+			}
+		      else if (rc != NO_ERROR)
 			{
 			  ASSERT_ERROR ();
 			  goto error;
@@ -3809,11 +3821,17 @@ TP_DOMAIN *
 or_get_domain (OR_BUF * buf, TP_DOMAIN * caller_dom, int *is_null)
 {
   TP_DOMAIN *domain;
+  bool no_memory = false;	/* for a JSON schema: the domain is read to its end, and is none without its schema */
 
   if (caller_dom)
     {
-      domain = unpack_domain_2 (buf, is_null);
-      if (tp_domain_match (domain, caller_dom, TP_SET_MATCH))
+      domain = unpack_domain_2 (buf, is_null, &no_memory);
+      if (no_memory)
+	{
+	  tp_domain_free (domain);
+	  domain = NULL;
+	}
+      else if (tp_domain_match (domain, caller_dom, TP_SET_MATCH))
 	{
 	  tp_domain_free (domain);
 	  domain = caller_dom;
@@ -3825,8 +3843,13 @@ or_get_domain (OR_BUF * buf, TP_DOMAIN * caller_dom, int *is_null)
     }
   else
     {
-      domain = unpack_domain (buf, is_null);
-      if (domain != NULL && !domain->is_cached)
+      domain = unpack_domain (buf, is_null, &no_memory);
+      if (no_memory)
+	{
+	  tp_domain_free (domain);
+	  domain = NULL;
+	}
+      else if (domain != NULL && !domain->is_cached)
 	{
 	  domain = tp_domain_cache (domain);
 	}
@@ -4828,6 +4851,46 @@ or_disk_set_size (OR_BUF * buf, TP_DOMAIN * set_domain, DB_TYPE * set_type)
  * VALUE PACKING
  */
 
+/* The domain tag of a value. That of a JSON value with a schema is written from the text of the schema: a TP_DOMAIN would
+ * load it, which can find no memory, and the size and the tag must agree. */
+static int
+or_packed_value_domain_size (const DB_VALUE * value, int include_classoids)
+{
+  if (DB_VALUE_DOMAIN_TYPE (value) == DB_TYPE_JSON)
+    {
+      const char *schema = db_get_json_schema (value);
+      return schema != NULL ? OR_INT_SIZE + or_packed_json_schema_length (schema)
+	: or_packed_domain_size (&tp_Json_domain, include_classoids);
+    }
+
+  TP_DOMAIN *domain = tp_domain_resolve_value (value, NULL);
+  return or_packed_domain_size (domain != NULL ? domain : &tp_Null_domain, include_classoids);
+}
+
+static int
+or_put_value_domain (OR_BUF * buf, const DB_VALUE * value, int include_classoids, int is_null)
+{
+  if (DB_VALUE_DOMAIN_TYPE (value) == DB_TYPE_JSON)
+    {
+      const char *schema = db_get_json_schema (value);
+      if (schema == NULL)
+	{
+	  return or_put_domain (buf, &tp_Json_domain, include_classoids, is_null);
+	}
+      const int rc = or_put_int (buf, DB_TYPE_JSON | OR_DOMAIN_SCHEMA_FLAG | (is_null ? OR_DOMAIN_NULL_FLAG : 0));
+      return rc == NO_ERROR ? or_put_json_schema (buf, schema) : rc;
+    }
+
+  TP_DOMAIN *domain = tp_domain_resolve_value (value, NULL);
+  if (domain == NULL)
+    {
+      /* shouldn't get here */
+      (void) or_put_domain (buf, &tp_Null_domain, 0, 1);
+      return ER_FAILED;
+    }
+  return or_put_domain (buf, domain, include_classoids, is_null);
+}
+
 /*
  * or_packed_value_size - calculating the size of the packed representation of
  * a value.
@@ -4841,7 +4904,6 @@ int
 or_packed_value_size (const DB_VALUE * value, int collapse_null, int include_domain, int include_domain_classoids)
 {
   const PR_TYPE *type;
-  TP_DOMAIN *domain;
   int size = 0, bits;
   DB_TYPE dbval_type;
 
@@ -4863,32 +4925,14 @@ or_packed_value_size (const DB_VALUE * value, int collapse_null, int include_dom
     {
       if (!collapse_null || include_domain)
 	{
-	  domain = tp_domain_resolve_value (value, NULL);
-	  if (domain != NULL)
-	    {
-	      size = or_packed_domain_size (domain, include_domain_classoids);
-	    }
-	  else
-	    {
-	      size = or_packed_domain_size (&tp_Null_domain, 0);
-	    }
+	  size = or_packed_value_domain_size (value, include_domain_classoids);
 	}
     }
   else
     {
       if (include_domain)
 	{
-	  domain = tp_domain_resolve_value (value, NULL);
-	  if (domain != NULL)
-	    {
-	      size = or_packed_domain_size (domain, include_domain_classoids);
-	    }
-	  else
-	    {
-	      /* shouldn't get here ! */
-	      size = or_packed_domain_size (&tp_Null_domain, 0);
-	      return size;
-	    }
+	  size = or_packed_value_domain_size (value, include_domain_classoids);
 	}
       size += type->get_disk_size_of_value (value);
     }
@@ -4921,7 +4965,6 @@ int
 or_put_value (OR_BUF * buf, DB_VALUE * value, int collapse_null, int include_domain, int include_domain_classoids)
 {
   const PR_TYPE *type;
-  TP_DOMAIN *domain;
   char *start, length, bits;
   int rc = NO_ERROR;
   DB_TYPE dbval_type;
@@ -4945,33 +4988,14 @@ or_put_value (OR_BUF * buf, DB_VALUE * value, int collapse_null, int include_dom
     {
       if (!collapse_null || include_domain)
 	{
-	  domain = tp_domain_resolve_value (value, NULL);
-	  if (domain != NULL)
-	    {
-	      rc = or_put_domain (buf, domain, include_domain_classoids, 1);
-	    }
-	  else
-	    {
-	      /* shouldn't get here */
-	      rc = or_put_domain (buf, &tp_Null_domain, 0, 1);
-	    }
+	  rc = or_put_value_domain (buf, value, include_domain_classoids, 1);
 	}
     }
   else
     {
       if (include_domain)
 	{
-	  domain = tp_domain_resolve_value (value, NULL);
-	  if (domain != NULL)
-	    {
-	      rc = or_put_domain (buf, domain, include_domain_classoids, 0);
-	    }
-	  else
-	    {
-	      /* shouldn't get here */
-	      rc = or_put_domain (buf, &tp_Null_domain, 0, 1);
-	      return NO_ERROR;
-	    }
+	  rc = or_put_value_domain (buf, value, include_domain_classoids, 0);
 	}
       /* probably should blow off writing the value if we couldn't determine the domain ? */
       if (rc == NO_ERROR)
@@ -5068,6 +5092,10 @@ or_get_value (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int expected, 
   if (domain == NULL)
     {
       /* problems decoding the domain */
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       ASSERT_ERROR ();
       return ER_FAILED;
@@ -5258,7 +5286,7 @@ or_pack_mem_value (char *ptr, DB_VALUE * value, int *packed_len_except_alignment
 
 /*
  * or_unpack_value - alternate interface to or_get_value
- *    return: advanced pointer
+ *    return: advanced pointer, or NULL for error: the value is NULL then, and nothing can be read after it
  *    buf(in): buffer
  *    value(out): value to unpack
  * Note:
@@ -5274,7 +5302,12 @@ or_unpack_value (const char *buf, DB_VALUE * value)
   or_init (&orbuf, CONST_CAST (char *, buf) /* it is for read */ , 0);
   /* the callers read what follows from the returned pointer: the value must be read whole */
   cubmem::no_refusal scope (SIZE_MAX);
-  or_get_value (&orbuf, value, NULL, -1, true);
+  if (or_get_value (&orbuf, value, NULL, -1, true) != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      db_make_null (value);
+      return NULL;
+    }
 
   return orbuf.ptr;
 }
@@ -5697,7 +5730,7 @@ or_db_value_size (DB_VALUE * var)
 
 /*
  * or_unpack_db_value - read a DB_VALUE
- *    return: advanced buffer pointer
+ *    return: advanced buffer pointer, or NULL for error (or_unpack_value ())
  *    buffer(in): input buffer
  *    val(out): DB_VALUE
  */

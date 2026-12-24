@@ -7897,7 +7897,10 @@ pt_make_regu_constant (PARSER_CONTEXT * parser, DB_VALUE * db_value, const DB_TY
 	  db_value = regu->value.dbvalptr;
 	  regu->value.dbvalptr = NULL;
 	  regu->type = TYPE_DBVAL;
-	  db_value_clone (db_value, &regu->value.dbval);
+	  if (db_value_clone (db_value, &regu->value.dbval) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, node, er_msg ());
+	    }
 
 	  /* we need to register the dbvalue within the regu constant as an orphan that the parser should free later.
 	   * We can't free it until after the xasl has been packed. */

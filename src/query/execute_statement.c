@@ -17895,7 +17895,7 @@ do_subquery_positions (const PARSER_CONTEXT * parser, PARSER_CONTEXT * context, 
 int
 do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
-  int err = NO_ERROR;
+  int err = NO_ERROR, clone_err = NO_ERROR;
   PARSER_CONTEXT context;
   int i, sub_idx, var_count;
   PT_NODE *hv, *save_next = NULL;
@@ -17962,7 +17962,11 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  /* CBRD-27583: a user position the subquery reads only by its derived positions, whose plan domain takes the
 	   * user's value (pt_decide_position_collation) */
 	  stmt->sub_host_var_index[stmt->sub_host_var_count] = i;
-	  db_value_clone (&parser->host_variables[i], &context.host_variables[stmt->sub_host_var_count]);
+	  if (db_value_clone (&parser->host_variables[i], &context.host_variables[stmt->sub_host_var_count]) !=
+	      NO_ERROR)
+	    {
+	      clone_err = er_errid ();
+	    }
 	  stmt->sub_host_var_count++;
 	}
       if (host_var_p[i])
@@ -17974,7 +17978,10 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 		{
 		  sub_idx = stmt->sub_host_var_count;
 		  stmt->sub_host_var_index[sub_idx] = i;
-		  db_value_clone (&parser->host_variables[i], &context.host_variables[sub_idx]);
+		  if (db_value_clone (&parser->host_variables[i], &context.host_variables[sub_idx]) != NO_ERROR)
+		    {
+		      clone_err = er_errid ();
+		    }
 		  stmt->sub_host_var_count++;
 		  break;
 		}
@@ -17992,7 +17999,7 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	}
     }
 
-  err = do_subquery_positions (parser, &context, stmt);
+  err = clone_err != NO_ERROR ? clone_err : do_subquery_positions (parser, &context, stmt);
 
   /* save the flag for main query's prepare */
   save_flag = stmt->info.query.is_subquery;
@@ -18110,13 +18117,19 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
 
 	  for (i = 0; i < info[q].host_var_count; i++)
 	    {
-	      pr_clone_value (&parser->host_variables[info[q].host_var_index[i]], &host_variables[i]);
+	      if (pr_clone_value (&parser->host_variables[info[q].host_var_index[i]], &host_variables[i]) != NO_ERROR)
+		{
+		  err = er_errid ();
+		}
 	    }
 	}
 
-      err =
-	execute_query (&info[q].xasl_id, &query_id, info[q].host_var_count, host_variables,
-		       &list_id, RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION, NULL, NULL);
+      if (err == NO_ERROR)
+	{
+	  err =
+	    execute_query (&info[q].xasl_id, &query_id, info[q].host_var_count, host_variables,
+			   &list_id, RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION, NULL, NULL);
+	}
 
       if (host_variables)
 	{
@@ -18166,10 +18179,10 @@ int
 do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
   QUERY_ID query_id = NULL_QUERY_ID;
-  QFILE_LIST_ID *list_id;
+  QFILE_LIST_ID *list_id = NULL;
   DB_VALUE *host_variables = NULL;
   CACHE_TIME clt_cache_time;
-  int err, i, flag = RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION;
+  int err = NO_ERROR, i, flag = RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION;
 
   CACHE_TIME_RESET (&clt_cache_time);
 
@@ -18185,13 +18198,19 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
       for (i = 0; i < stmt->sub_host_var_count; i++)
 	{
-	  pr_clone_value (&parser->host_variables[stmt->sub_host_var_index[i]], &host_variables[i]);
+	  if (pr_clone_value (&parser->host_variables[stmt->sub_host_var_index[i]], &host_variables[i]) != NO_ERROR)
+	    {
+	      err = er_errid ();
+	    }
 	}
     }
 
-  err =
-    execute_query (stmt->xasl_id, &query_id, stmt->sub_host_var_count, host_variables, &list_id, flag,
-		   &clt_cache_time, &stmt->cache_time);
+  if (err == NO_ERROR)
+    {
+      err =
+	execute_query (stmt->xasl_id, &query_id, stmt->sub_host_var_count, host_variables, &list_id, flag,
+		       &clt_cache_time, &stmt->cache_time);
+    }
 
   if (host_variables)
     {

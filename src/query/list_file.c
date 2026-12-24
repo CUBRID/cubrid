@@ -36,6 +36,7 @@
 
 #include "binaryheap.h"
 #include "db_value_printer.hpp"
+#include "db_json.hpp"
 #include "dbtype.h"
 #include "error_manager.h"
 #include "memory_private_allocator.hpp"
@@ -7003,7 +7004,9 @@ qfile_hash_db_value_array (const void *key, unsigned int htsize)
       /* each value's 64-bit hash, combined by rotation: a shift would push the earlier values' bits out */
       for (i = 0, val = array->vals; i < array->size; i++, val++)
 	{
-	  hash = mht_combinehash64 (hash, mht_valhash64 (val));
+	  /* that of a JSON value must not fail: qfile_delete_list_cache_entry () would free an entry that it does not find */
+	  hash = mht_combinehash64 (hash, (db_value_type (val) == DB_TYPE_JSON)
+				    ? db_json_hash (*db_get_json_document (val)) : mht_valhash64 (val));
 	}
     }
 
@@ -8323,9 +8326,20 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * p
   for (i = 0; i < lent->param_values.size; i++)
     {
       /* (void) pr_clear_value(&(lent->param_values.vals[i])); */
-      (void) pr_clone_value (&params->vals[i], &lent->param_values.vals[i]);
+      if (pr_clone_value (&params->vals[i], &lent->param_values.vals[i]) != NO_ERROR)
+	{
+	  /* no memory: a NULL would hand the result to other values */
+	  lent->param_values.size = i;
+	  break;
+	}
     }
   (void) db_change_private_heap (thread_p, old_pri_heap_id);
+  if (lent->param_values.size != params->size)
+    {
+      (void) qfile_free_list_cache_entry (thread_p, lent, NULL);
+      lent = NULL;
+      goto end;
+    }
 
   /* copy the QFILE_LIST_ID */
   if (qfile_copy_list_id (&lent->list_id, list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)

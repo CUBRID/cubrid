@@ -71,6 +71,7 @@ using JSON_DOC_STORE = cubmem::reference_store<JSON_DOC>;
 const char *db_json_get_type_as_str (const JSON_DOC *document);
 unsigned int db_json_get_length (const JSON_DOC *document);
 unsigned int db_json_get_depth (const JSON_DOC *doc);
+std::uint64_t db_json_hash (const JSON_DOC &doc);
 int db_json_extract_document_from_path (const JSON_DOC *document, const std::vector<std::string> &raw_path,
 					JSON_DOC_STORE &result, bool allow_wildcards = true);
 int db_json_extract_document_from_path (const JSON_DOC *document, const std::string &path,

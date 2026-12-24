@@ -19844,7 +19844,11 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
       else
 	{
-	  pr_clone_value ((DB_VALUE *) arg1, result);
+	  if (pr_clone_value ((DB_VALUE *) arg1, result) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, o1, er_msg ());
+	      return 0;
+	    }
 	}
       return 1;
 
@@ -27094,7 +27098,7 @@ pt_hv_consistent_data_type_with_domain (PARSER_CONTEXT * parser, PT_NODE * node)
   PT_NODE *p = NULL;
 
   assert (node != NULL);
-  assert (node->expected_domain != NULL);
+  assert (node->expected_domain != NULL || pt_has_error (parser));
 
   if (node->node_type != PT_HOST_VAR)
     {

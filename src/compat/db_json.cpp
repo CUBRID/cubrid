@@ -64,6 +64,7 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "porting_inline.hpp"
+#include "memory_hash.h"
 #include "query_dump.h"
 #include "runtime_memory.h"
 #include "string_opfunc.h"
@@ -78,6 +79,7 @@
 #include <new>
 #include <sstream>
 #include <stack>
+#include <string_view>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -546,7 +548,7 @@ class JSON_SERIALIZER : public JSON_BASE_HANDLER
     explicit JSON_SERIALIZER (OR_BUF &buffer)
       : m_error (NO_ERROR)
       , m_buffer (&buffer)
-      , m_size_pointers ()
+      , m_size_pointer (NULL)
     {
       //
     }
@@ -581,8 +583,8 @@ class JSON_SERIALIZER : public JSON_BASE_HANDLER
 
     int m_error;                            // internal error code
     OR_BUF *m_buffer;                       // buffer to serialize to
-    std::stack<char *> m_size_pointers;     // stack used by nested arrays & objects to save starting pointer.
-    // member/element count is saved at the end
+    char *m_size_pointer;                   // the count of the innermost open array or object, written at its end. Until
+    // then it holds the distance to that of the one around it, so that the nesting needs no memory
 };
 
 /*
@@ -1197,6 +1199,51 @@ JSON_TRY
   return db_json_extract_document_from_path (document, std::vector<std::string> { path }, result, allow_wildcards);
 }
 JSON_CATCH (return db_json_out_of_memory ())
+
+static std::uint64_t
+db_json_hash_value (const JSON_VALUE &value, std::uint64_t hash)
+{
+  hash = mht_combinehash64 (hash, (std::uint64_t) value.GetType ());
+  if (value.IsArray ())
+    {
+      for (JSON_VALUE::ConstValueIterator itr = value.Begin (); itr != value.End (); ++itr)
+	{
+	  hash = db_json_hash_value (*itr, hash);
+	}
+      return mht_combinehash64 (hash, value.Size ());
+    }
+  if (value.IsObject ())
+    {
+      for (JSON_VALUE::ConstMemberIterator itr = value.MemberBegin (); itr != value.MemberEnd (); ++itr)
+	{
+	  hash = db_json_hash_value (itr->value, db_json_hash_value (itr->name, hash));
+	}
+      return mht_combinehash64 (hash, value.MemberCount ());
+    }
+  if (value.IsString ())
+    {
+      return mht_combinehash64 (hash, std::hash<std::string_view> {} ({ value.GetString (), value.GetStringLength () }));
+    }
+  if (value.IsDouble ())
+    {
+      return mht_combinehash64 (hash, mht_hash_double (value.GetDouble ()));
+    }
+  if (value.IsNumber ())
+    {
+      return mht_combinehash64 (hash, mht_mixhash64 (value.IsUint64 () ? value.GetUint64 ()
+				: (std::uint64_t) value.GetInt64 ()));
+    }
+  return hash;		// null, true, false: the type
+}
+
+/*
+ * db_json_hash () - a hash in which two documents of one body text agree. It allocates nothing, so it cannot fail
+ */
+std::uint64_t
+db_json_hash (const JSON_DOC &doc)
+{
+  return db_json_hash_value (doc, 0);
+}
 
 /*
  * db_json_extract_document_from_path () - Extracts from within the json a value based on the given path
@@ -3677,11 +3724,9 @@ JSON_WALKER::WalkValue (const JSON_VALUE &value)
 bool
 JSON_SERIALIZER::SaveSizePointers (char *ptr)
 {
-  // save the current pointer
-  m_size_pointers.push (ptr);
-
-  // skip the size
-  m_error = or_put_int (m_buffer, 0);
+  // the size comes later; until then the place leads to the one around it
+  m_error = or_put_int (m_buffer, m_size_pointer != NULL ? (int) (ptr - m_size_pointer) : 0);
+  m_size_pointer = ptr;
 
   return !HasError ();
 }
@@ -3689,10 +3734,11 @@ JSON_SERIALIZER::SaveSizePointers (char *ptr)
 void
 JSON_SERIALIZER::SetSizePointers (SizeType size)
 {
-  char *buf = m_size_pointers.top ();
-  m_size_pointers.pop ();
+  char *buf = m_size_pointer;
+  const int distance = OR_GET_INT (buf);
 
   assert (buf >= m_buffer->buffer && buf < m_buffer->ptr);
+  m_size_pointer = distance != 0 ? buf - distance : NULL;
 
   // overwrite that pointer with the correct size
   or_pack_int (buf, (int) size);

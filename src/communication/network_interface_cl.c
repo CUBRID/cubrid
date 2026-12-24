@@ -4996,7 +4996,10 @@ csession_get_last_insert_id (DB_VALUE * value, bool update_last_insert_id)
       goto cleanup;
     }
 
-  or_unpack_value (data_reply, value);
+  if (or_unpack_value (data_reply, value) == NULL)
+    {
+      req_error = er_errid ();
+    }
 
 cleanup:
   if (data_reply != NULL)
@@ -5835,7 +5838,10 @@ csession_get_variable (DB_VALUE * name, DB_VALUE * value)
       goto cleanup;
     }
 
-  or_unpack_db_value (reply, value);
+  if (or_unpack_db_value (reply, value) == NULL)
+    {
+      err = er_errid ();
+    }
 
 cleanup:
   if (request != NULL)
@@ -10198,8 +10204,7 @@ btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
 
 	  /* an unpacked string may point into reply_data, which is freed below: keep a copy */
 	  db_make_null (&unpacked);
-	  (void) or_unpack_value (reply_data, &unpacked);
-	  error = pr_clone_value (&unpacked, key);
+	  error = or_unpack_value (reply_data, &unpacked) != NULL ? pr_clone_value (&unpacked, key) : er_errid ();
 	  pr_clear_value (&unpacked);
 	}
     }
@@ -10239,7 +10244,10 @@ btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
 
   if (buffer != NULL)
     {
-      (void) or_unpack_value (buffer, key);
+      if (or_unpack_value (buffer, key) == NULL)
+	{
+	  error = er_errid ();
+	}
       free (buffer);
     }
   return error;

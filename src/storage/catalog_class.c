@@ -1343,7 +1343,11 @@ catcls_get_or_value_from_attribute (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_
 
   /* default value */
   attr_val_p = &attrs[8].value;
-  or_get_value (buf_p, attr_val_p, NULL, vars[ORC_ATT_CURRENT_VALUE_INDEX].length, true);
+  error = or_get_value (buf_p, attr_val_p, NULL, vars[ORC_ATT_CURRENT_VALUE_INDEX].length, true);
+  if (error != NO_ERROR)
+    {
+      goto error;
+    }
 
   /* original value - advance only */
   or_advance (buf_p, vars[ORC_ATT_ORIGINAL_VALUE_INDEX].length);

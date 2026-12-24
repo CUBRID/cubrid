@@ -9944,12 +9944,15 @@ expr_image_get_pred (EXPR_IMAGE_READER * r, int n_cells, int n_steps, int depth)
     case 1:
       if (!r->failed)
 	{
-	  r->ptr = or_unpack_value (PTR_ALIGN (r->ptr, MAX_ALIGNMENT), &pred->pinned_rhs);
-	  r->ptr = PTR_ALIGN (r->ptr, INT_ALIGNMENT);
+	  const char *next = or_unpack_value (PTR_ALIGN (r->ptr, MAX_ALIGNMENT), &pred->pinned_rhs);
 	  pred->rhs_pinned = true;
-	  if (r->ptr > r->end)
+	  if (next == NULL || PTR_ALIGN (next, INT_ALIGNMENT) > r->end)
 	    {
 	      r->failed = true;
+	    }
+	  else
+	    {
+	      r->ptr = PTR_ALIGN (next, INT_ALIGNMENT);
 	    }
 	}
       break;
@@ -10477,9 +10480,12 @@ expr_scan_pred_settle (cubthread::entry * thread_p, const PRED_EXPR * pr, val_de
 
     /* an image binds over the tree it was written for, both sides decide alike, and no filter the server would
      * compile goes without one */
-    assert (pr->scan_prog_image_size == 0 || compiled != NULL);
-    assert (pr->scan_prog_image != NULL || here == NULL);
-    assert (expr_image_same_scan_pred ((const EXPR_PRED *) compiled, here));
+    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+      {
+	assert (pr->scan_prog_image_size == 0 || compiled != NULL);
+	assert (pr->scan_prog_image != NULL || here == NULL);
+	assert (expr_image_same_scan_pred ((const EXPR_PRED *) compiled, here));
+      }
     expr_scan_pred_free (here);
   }
 #endif
@@ -10520,10 +10526,11 @@ expr_valptr_prog_settle (cubthread::entry * thread_p, valptr_list_node * list, v
     here = expr_valptr_prog_keep (here, idx_here, n);
     /* an image binds over the tree it was written for, both sides decide alike, and no list the server would
      * compile goes without one */
-    assert (list->eval_prog_image_size == 0 || prog != NULL);
-    assert (list->eval_prog_image != NULL || here == NULL);
-    assert (expr_image_same_prog (prog, here));
-    for (k = 0; prog != NULL && here != NULL && k < n; k++)
+    const bool same = er_errid () != ER_OUT_OF_VIRTUAL_MEMORY;	/* a program that found no memory is dropped */
+    assert (!same || list->eval_prog_image_size == 0 || prog != NULL);
+    assert (!same || list->eval_prog_image != NULL || here == NULL);
+    assert (!same || expr_image_same_prog (prog, here));
+    for (k = 0; same && prog != NULL && here != NULL && k < n; k++)
       {
 	assert (idx[k] == idx_here[k]);
       }
@@ -10597,10 +10604,11 @@ expr_agg_prog_settle (cubthread::entry * thread_p, cubxasl::aggregate_list_node 
     here = expr_agg_prog_keep (here, idx_here, n);
     /* an image binds over the tree it was written for, both sides decide alike, and no list the server would
      * compile goes without one */
-    assert (agg_list->operand_prog_image_size == 0 || prog != NULL);
-    assert (agg_list->operand_prog_image != NULL || here == NULL);
-    assert (expr_image_same_prog (prog, here));
-    for (k = 0; prog != NULL && here != NULL && k < n; k++)
+    const bool same = er_errid () != ER_OUT_OF_VIRTUAL_MEMORY;	/* a program that found no memory is dropped */
+    assert (!same || agg_list->operand_prog_image_size == 0 || prog != NULL);
+    assert (!same || agg_list->operand_prog_image != NULL || here == NULL);
+    assert (!same || expr_image_same_prog (prog, here));
+    for (k = 0; same && prog != NULL && here != NULL && k < n; k++)
       {
 	assert (idx[k] == idx_here[k]);
       }

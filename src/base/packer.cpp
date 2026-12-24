@@ -481,6 +481,12 @@ namespace cubpacking
     align (MAX_ALIGNMENT);
     old_ptr = m_ptr;
     m_ptr = or_unpack_value (m_ptr, &value);
+    if (m_ptr == NULL)
+      {
+	m_error_code = er_errid ();
+	m_ptr = m_end_ptr;	// nothing can be read after it
+	return;
+      }
 
     size_t value_size = or_packed_value_size (&value, 1, 1, 0);
     assert (old_ptr + value_size == m_ptr);

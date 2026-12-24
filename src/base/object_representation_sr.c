@@ -3092,6 +3092,29 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
   return rep;
 }
 
+/* a representation with an attribute without domain (a JSON schema that found no memory) is none: it would stay in the
+ * cache */
+static OR_CLASSREP *
+or_check_domains (OR_CLASSREP * rep)
+{
+  const OR_ATTRIBUTE *atts[] = { rep->attributes, rep->shared_attrs, rep->class_attrs };
+  const int counts[] = { rep->n_attributes, rep->n_shared_attrs, rep->n_class_attrs };
+
+  for (int k = 0; k < 3; k++)
+    {
+      for (int i = 0; atts[k] != NULL && i < counts[k]; i++)
+	{
+	  if (atts[k][i].domain == NULL)
+	    {
+	      ASSERT_ERROR ();
+	      or_free_classrep (rep);
+	      return NULL;
+	    }
+	}
+    }
+  return rep;
+}
+
 /*
  * or_get_all_representation () - Extracts the description of all
  *                                representation from the disk image of a
@@ -3290,6 +3313,15 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
 	}
     }
 
+  for (i = 0; i < old_rep_count + 1; i++)
+    {
+      rep_arr[i] = or_check_domains (rep_arr[i]);
+      if (rep_arr[i] == NULL)
+	{
+	  goto error;
+	}
+    }
+
   if (count)
     {
       *count = old_rep_count + 1;
@@ -3345,7 +3377,7 @@ or_get_classrep (RECDES * record, int repid)
 	}
     }
 
-  return rep;
+  return rep != NULL ? or_check_domains (rep) : NULL;
 }
 
 /*
@@ -3380,7 +3412,7 @@ or_get_classrep_noindex (RECDES * record, int repid)
 	  rep = or_get_old_representation (record, repid, 0);
 	}
     }
-  return rep;
+  return rep != NULL ? or_check_domains (rep) : NULL;
 }
 
 /*

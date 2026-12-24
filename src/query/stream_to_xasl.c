@@ -7875,7 +7875,7 @@ static char *
 stx_unpack_domain (THREAD_ENTRY * thread_p, char *ptr, TP_DOMAIN ** domain)
 {
   ptr = or_unpack_domain (ptr, domain, NULL);
-  stx_check_json_schema (thread_p, *domain);
+  stx_check_domain (thread_p != NULL ? thread_p : thread_get_thread_entry_info (), *domain);
   if (ptr == NULL || stx_domain_is_decided (*domain))
     {
       return ptr;

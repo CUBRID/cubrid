@@ -3810,7 +3810,10 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 	      if (error_code != NO_ERROR)
 		{
 		  assert (error_code == ER_OUT_OF_VIRTUAL_MEMORY);
-		  tp_domain_free (domain);
+		  if (dbuf == NULL)
+		    {
+		      tp_domain_free (domain);
+		    }
 		  return NULL;
 		}
 	    }

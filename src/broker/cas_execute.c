@@ -6000,7 +6000,12 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 
   if (desired_type == DB_TYPE_NULL || coercion_flag == FALSE)
     {
-      db_value_clone (&db_val, out_val);
+      err_code = db_value_clone (&db_val, out_val);
+      if (err_code < 0)
+	{
+	  db_value_clear (&db_val);
+	  return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	}
     }
   else
     {

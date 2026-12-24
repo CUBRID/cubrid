@@ -5610,11 +5610,14 @@ sbtree_find_unique_internal (THREAD_ENTRY *thread_p, unsigned int rid, char *req
 
   ptr = request;
   ptr = or_unpack_value (ptr, &key);
-  ptr = or_unpack_oid (ptr, &class_oid);
-  ptr = or_unpack_btid (ptr, &btid);
-
   OID_SET_NULL (&oid);
-  success = xbtree_find_unique (thread_p, &btid, S_SELECT_WITH_LOCK, &key, &class_oid, &oid, false);
+  success = BTREE_ERROR_OCCURRED;
+  if (ptr != NULL)
+    {
+      ptr = or_unpack_oid (ptr, &class_oid);
+      ptr = or_unpack_btid (ptr, &btid);
+      success = xbtree_find_unique (thread_p, &btid, S_SELECT_WITH_LOCK, &key, &class_oid, &oid, false);
+    }
   if (success == BTREE_ERROR_OCCURRED)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -5700,6 +5703,12 @@ sbtree_find_multi_uniques (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   for (i = 0; i < count; i++)
     {
       ptr = or_unpack_db_value (ptr, &keys[i]);
+      if (ptr == NULL)
+	{
+	  count = i;		/* the keys to clear */
+	  error = ER_FAILED;
+	  goto cleanup;
+	}
     }
   result = xbtree_find_multi_uniques (thread_p, &class_oid, needs_pruning, btids, keys, count, op_type, &oids, &found);
   if (result == BTREE_ERROR_OCCURRED)
@@ -11593,6 +11602,12 @@ ssession_set_session_variables (THREAD_ENTRY *thread_p, unsigned int rid, char *
   for (i = 0; i < count; i++)
     {
       ptr = or_unpack_db_value (ptr, &values[i]);
+      if (ptr == NULL)
+	{
+	  count = i;		/* the values to clear */
+	  err = er_errid ();
+	  goto cleanup;
+	}
     }
 
   err = xsession_set_session_variables (thread_p, values, count);
@@ -11646,9 +11661,8 @@ ssession_get_session_variable (THREAD_ENTRY *thread_p, unsigned int rid, char *r
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
-  or_unpack_db_value (request, &name);
-
-  err = xsession_get_session_variable (thread_p, &name, &result);
+  err = or_unpack_db_value (request, &name) != NULL
+	? xsession_get_session_variable (thread_p, &name, &result) : er_errid ();
   if (err != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -12141,6 +12155,12 @@ ssession_drop_session_variables (THREAD_ENTRY *thread_p, unsigned int rid, char 
   for (i = 0; i < count; i++)
     {
       ptr = or_unpack_db_value (ptr, &values[i]);
+      if (ptr == NULL)
+	{
+	  count = i;		/* the values to clear */
+	  err = er_errid ();
+	  goto cleanup;
+	}
     }
 
   err = xsession_drop_session_variables (thread_p, values, count);

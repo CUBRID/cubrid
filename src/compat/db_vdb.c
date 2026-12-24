@@ -1903,9 +1903,14 @@ db_keep_text_values (DB_SESSION * session, int count, const DB_VALUE * values)
     }
   for (int i = 0; i < count; i++)
     {
-      pr_clone_value (&values[i], &session->text_values[i]);
+      const int error = pr_clone_value (&values[i], &session->text_values[i]);
+      session->text_value_count = i + 1;
+      if (error != NO_ERROR)
+	{
+	  db_forget_text_values (session);
+	  return error;
+	}
     }
-  session->text_value_count = count;
   return NO_ERROR;
 }
 
@@ -1965,7 +1970,10 @@ db_forget_host_var_positions (DB_SESSION * session)
       if (i < session->text_value_count)
 	{
 	  pr_clear_value (&parser->host_variables[i]);
-	  pr_clone_value (&session->text_values[i], &parser->host_variables[i]);
+	  if (pr_clone_value (&session->text_values[i], &parser->host_variables[i]) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, NULL, er_msg ());
+	    }
 	}
     }
   if (parser->host_var_format_classes != NULL)
@@ -4753,7 +4761,7 @@ values_list_to_values_array (PARSER_CONTEXT * parser, PT_NODE * values_list, DB_
 	      err = er_errid ();
 	      goto error_exit;
 	    }
-	  pr_clone_value (&val, &values.vals[i]);
+	  err = pr_clone_value (&val, &values.vals[i]);
 	  pr_clear_value (&val);
 	}
       else
@@ -4767,7 +4775,11 @@ values_list_to_values_array (PARSER_CONTEXT * parser, PT_NODE * values_list, DB_
 	      err = er_errid ();
 	      goto error_exit;
 	    }
-	  pr_clone_value (db_val, &values.vals[i]);
+	  err = pr_clone_value (db_val, &values.vals[i]);
+	}
+      if (err != NO_ERROR)
+	{
+	  goto error_exit;
 	}
     }
 

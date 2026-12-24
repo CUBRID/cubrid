@@ -3148,7 +3148,7 @@ disk_to_attribute (OR_BUF * buf, SM_ATTRIBUTE * att)
   int fileid;
   DB_OBJLIST *triggers;
   DB_VALUE value;
-  int rc = NO_ERROR;
+  int rc = NO_ERROR, value_rc, original_rc;
   DB_TYPE dbval_type;
 
   vars = read_var_table (buf, tf_Metaclass_attribute.mc_n_variable);
@@ -3206,10 +3206,11 @@ disk_to_attribute (OR_BUF * buf, SM_ATTRIBUTE * att)
       att->header.name = get_string (buf, vars[ORC_ATT_NAME_INDEX].length);
 
       /* variable attribute 1 : value */
-      or_get_value (buf, &att->default_value.value, NULL, vars[ORC_ATT_CURRENT_VALUE_INDEX].length, true);
+      value_rc = or_get_value (buf, &att->default_value.value, NULL, vars[ORC_ATT_CURRENT_VALUE_INDEX].length, true);
 
       /* variable attribute 2 : original value */
-      or_get_value (buf, &att->default_value.original_value, NULL, vars[ORC_ATT_ORIGINAL_VALUE_INDEX].length, true);
+      original_rc =
+	or_get_value (buf, &att->default_value.original_value, NULL, vars[ORC_ATT_ORIGINAL_VALUE_INDEX].length, true);
 
       /* variable attribute 3 : domain */
       att->domain =
@@ -3220,6 +3221,11 @@ disk_to_attribute (OR_BUF * buf, SM_ATTRIBUTE * att)
 	  /* Fill the default values with missing data */
 	  pr_complete_enum_value (&att->default_value.value, att->domain);
 	  pr_complete_enum_value (&att->default_value.original_value, att->domain);
+	}
+      if (value_rc == ER_OUT_OF_VIRTUAL_MEMORY || original_rc == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* disk_to_class () fails for it: the next flush of the class would store the NULL that stands here */
+	  att->domain = NULL;
 	}
 
       /* variable attribute 4: trigger list */

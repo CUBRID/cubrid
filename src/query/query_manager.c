@@ -1478,6 +1478,16 @@ qmgr_check_client_internal_lob_values (THREAD_ENTRY * thread_p, int dbval_count,
 }
 #endif /* SERVER_MODE */
 
+/* the values after one that could not be read or copied: the cleanup clears all of them */
+static void
+qmgr_make_values_null (DB_VALUE * values, int count)
+{
+  for (int i = 0; i < count; i++)
+    {
+      db_make_null (&values[i]);
+    }
+}
+
 /*
  * qmgr_set_error_of_memory_limit () - a statement that was ended for the runtime memory limit, or that found no memory for a
  *   value (rtmem_set_no_memory ()), has its error, whatever error came after it: a statement told to stop is "interrupted"
@@ -1736,6 +1746,11 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
       for (i = 0, dbval = dbvals_p; i < dbval_count; i++, dbval++)
 	{
 	  ptr = or_unpack_db_value (ptr, dbval);
+	  if (ptr == NULL)
+	    {
+	      qmgr_make_values_null (dbval, dbval_count - i);
+	      goto exit_on_error;
+	    }
 	  ends[i] = CAST_BUFLEN (ptr - data);
 	}
       if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
@@ -1769,7 +1784,12 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
 	  for (i = 0; i < dbval_count; i++)
 	    {
-	      pr_clone_value (&dbvals_p[i], &params.vals[i]);
+	      if (pr_clone_value (&dbvals_p[i], &params.vals[i]) != NO_ERROR)
+		{
+		  /* a NULL would find the result of another value */
+		  qmgr_make_values_null (&params.vals[i], dbval_count - i);
+		  goto exit_on_error;
+		}
 	    }
 	}
 
@@ -2423,6 +2443,11 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
       for (i = 0, dbval = dbvals_p; i < dbval_count; i++, dbval++)
 	{
 	  ptr = or_unpack_db_value (ptr, dbval);
+	  if (ptr == NULL)
+	    {
+	      qmgr_make_values_null (dbval, dbval_count - i);
+	      goto exit_on_error;
+	    }
 	}
       if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
 	{

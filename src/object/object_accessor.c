@@ -746,7 +746,7 @@ obj_assign_value (MOP op, SM_ATTRIBUTE * att, char *mem, DB_VALUE * value)
 	      else
 		{
 		  pr_clear_value (&att->default_value.value);
-		  pr_clone_value (value, &att->default_value.value);
+		  error = pr_clone_value (value, &att->default_value.value);
 		}
 	    }
 	}

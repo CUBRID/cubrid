@@ -1058,9 +1058,9 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
     case PT_HOST_VAR:
     case PT_VALUE:
       val = pt_value_to_db (parser, tree);
-      if (val)
+      if (val && db_value_clone (val, db_values) != NO_ERROR)
 	{
-	  (void) db_value_clone (val, db_values);
+	  PT_ERRORc (parser, tree, er_msg ());
 	}
       break;
 
@@ -1095,7 +1095,10 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
       if (tree->info.insert_value.is_evaluated)
 	{
 	  /* Node was already evaluated, just copy the stored value */
-	  (void) db_value_clone (&tree->info.insert_value.value, db_values);
+	  if (db_value_clone (&tree->info.insert_value.value, db_values) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, tree, er_msg ());
+	    }
 	}
       else
 	{
@@ -1476,6 +1479,7 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 	    {			/* do_call_method returns at most one value */
 	      if (db_value_clone (val, db_values) != NO_ERROR)
 		{
+		  PT_ERRORc (parser, tree, er_msg ());
 		  db_make_null (db_values);
 		}
 	      pr_free_ext_value (val);

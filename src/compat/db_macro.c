@@ -1934,8 +1934,12 @@ db_get_deep_copy_of_json (const DB_JSON * src, DB_JSON * dst)
 
   doc_copy = db_json_get_copy_of_doc (src->document);
 
-  if (doc_copy == NULL)
+  if (doc_copy == NULL || (raw_schema_body == NULL && src->schema_raw != NULL))
     {
+      if (doc_copy != NULL)
+	{
+	  db_json_delete_doc (doc_copy);
+	}
       db_private_free (NULL, raw_schema_body);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }

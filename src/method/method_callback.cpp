@@ -492,6 +492,11 @@ send:
   {
     execute_request request;
     request.unpack (unpacker);
+    if (unpacker.has_error ())
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	return xs_pack_and_queue (METHOD_RESPONSE_ERROR, m_error_ctx);
+      }
 
     query_handler *handler = get_query_handler_by_id (request.handler_id);
     if (handler == nullptr)
@@ -658,6 +663,11 @@ send:
   {
     oid_put_request request;
     request.unpack (unpacker);
+    if (unpacker.has_error ())
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	return xs_pack_and_queue (METHOD_RESPONSE_ERROR, m_error_ctx);
+      }
 
     int result = get_oid_handler()->oid_put (request.oid, request.attr_names, request.db_values);
     if (m_error_ctx.has_error())
@@ -702,6 +712,11 @@ send:
     // args
     collection_cmd_request request;
     request.unpack (unpacker);
+    if (unpacker.has_error ())
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	return xs_pack_and_queue (METHOD_RESPONSE_ERROR, m_error_ctx);
+      }
 
     int result = m_oid_handler->collection_cmd (request.oid, request.command, request.index, request.attr_name,
 		 request.value);

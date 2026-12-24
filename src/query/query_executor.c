@@ -18122,6 +18122,11 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 	}
     }
 
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      /* a check on the class that found no memory, as locator_class_has_online_index (), only gives its safe answer */
+      return S_ERROR;
+    }
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
   return S_SUCCESS;
 }

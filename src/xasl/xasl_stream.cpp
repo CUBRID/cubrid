@@ -405,13 +405,15 @@ stx_copy_prog_image (THREAD_ENTRY *thread_p, const char *image, int size)
   return (char *) (head + 1);
 }
 
-/* a JSON domain that found no memory for its schema is read without it (unpack_domain ()): the plan is not used */
+/* a domain that could not be read, as that of a JSON schema without memory: the callers read on with any domain, and the
+ * plan is not used */
 void
-stx_check_json_schema (THREAD_ENTRY *thread_p, const TP_DOMAIN *domain)
+stx_check_domain (THREAD_ENTRY *thread_p, TP_DOMAIN *&domain)
 {
-  if (domain != NULL && TP_DOMAIN_TYPE (domain) == DB_TYPE_JSON && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+  if (domain == NULL)
     {
-      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+      stx_set_xasl_errcode (thread_p, er_errid () != NO_ERROR ? er_errid () : ER_FAILED);
+      domain = &tp_Json_domain;
     }
 }
 
@@ -419,9 +421,9 @@ char *
 stx_build_db_value (THREAD_ENTRY *thread_p, char *ptr, DB_VALUE *value)
 {
   ptr = or_unpack_db_value (ptr, value);
-  if (DB_VALUE_DOMAIN_TYPE (value) == DB_TYPE_JSON && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+  if (ptr == NULL)
     {
-      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+      stx_set_xasl_errcode (thread_p, er_errid ());
     }
 
   return ptr;
@@ -536,7 +538,7 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::column &jtc)
     }
 
   ptr = or_unpack_domain (ptr, &jtc.m_domain, NULL);
-  stx_check_json_schema (thread_p, jtc.m_domain);
+  stx_check_domain (thread_p, jtc.m_domain);
   /* CBRD-27583: the column's conversion, chosen once for every row */
   jtc.m_converter = tp_value_find_converter (jtc.m_function == JSON_TABLE_EXISTS ? DB_TYPE_SHORT : DB_TYPE_JSON,
 		    jtc.m_domain, DOMAIN_CONVERT_ASSIGN);
