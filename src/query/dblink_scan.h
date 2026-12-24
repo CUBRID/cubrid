@@ -34,6 +34,7 @@
 #include "log_lsa.hpp"
 #include "storage_common.h"
 #include "thread_compat.hpp"
+#include "crypt_opfunc.h"
 
 /* Forward declarations */
 struct val_descr;
@@ -93,7 +94,9 @@ struct dblink_conn_info
   int conn_handle;
   char conn_url[MAX_LEN_CONNECTION_URL + 1];
   char user_name[DB_MAX_USER_LENGTH + 1];
-  char password[DB_MAX_PASSWORD_LENGTH + 1];
+  /* as long as CREATE SERVER takes it: qmgr_dblink_find_conn_handle () matches the connection by it, so a
+   * shorter copy would never match the password it was cut from */
+  char password[DBLINK_PASSWORD_MAX_LENGTH + 1];
   /* true if the participant cannot execute XA prepare (e.g. a gateway to a
    * third-party DBMS); such a participant is committed with a plain end-tran
    * at prepare time and must be excluded from the XA decision-delivery and
