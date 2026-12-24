@@ -1435,10 +1435,9 @@ vacuum_boot (THREAD_ENTRY * thread_p)
   // get thread manager
   cubthread::manager * thread_manager = cubthread::get_manager ();
 
+  /* *INDENT-OFF* */
   // create thread pool
-  vacuum_Worker_threads =
-    thread_create_worker_pool < cubthread::stats_t::on > (prm_get_integer_value (PRM_ID_VACUUM_WORKER_COUNT), 1,
-							  "vacuum", *vacuum_Worker_entry_manager);
+  vacuum_Worker_threads = thread_create_worker_pool<cubthread::stats_t::on> (prm_get_integer_value (PRM_ID_VACUUM_WORKER_COUNT), 1, "vacuum", *vacuum_Worker_entry_manager);
 
   assert (vacuum_Worker_threads != NULL);
 

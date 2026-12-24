@@ -4447,7 +4447,6 @@ pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio, PERF_
   int error = NO_ERROR;
   int first_error = NO_ERROR;
   int num_failed_candidates = 0;
-  float lru_miss_rate;
   float lru_dynamic_flush_adj = 1.0f;
   float lru_sum_flush_priority;
   LOG_LSA lsa_need_wal = LSA_INITIALIZER;
