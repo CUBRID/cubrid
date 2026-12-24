@@ -7993,6 +7993,34 @@ lock_transient_scope_end (THREAD_ENTRY * thread_p, bool release)
 }
 
 /*
+ * lock_row_lock_outlives_statement () - Whether a row stays locked when the running statement gives back its row locks
+ *   return: true when a request the statement did not count protects the row
+ *   thread_p(in): thread entry
+ *   oid(in): the row
+ *   class_oid(in): its class
+ */
+bool
+lock_row_lock_outlives_statement (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid)
+{
+#if !defined (SERVER_MODE)
+  return false;
+#else /* !SERVER_MODE */
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  lock_group_guard guard (lock_guard_group (tran_index), thread_p, LK_GROUP_NEVER_REFUSED);
+  LK_ENTRY *entry_ptr = lock_find_tran_hold_entry (thread_p, tran_index, oid, false);
+
+  if (entry_ptr != NULL)
+    {
+      return entry_ptr->count > entry_ptr->transient_count;
+    }
+  /* the class lock covers the row; it stays raised unless escalated_from marks it to be lowered with the statement */
+  entry_ptr = lock_find_tran_hold_entry (thread_p, tran_index, class_oid, true);
+  return (entry_ptr != NULL && IS_WRITE_EXCLUSIVE_LOCK (entry_ptr->granted_mode)
+	  && entry_ptr->escalated_from == NULL_LOCK);
+#endif /* !SERVER_MODE */
+}
+
+/*
  * lock_unlock_object_transient () - Give back one request that was counted transient
  *   return: void
  *   thread_p(in): thread entry

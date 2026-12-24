@@ -106,6 +106,9 @@ static int db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE 
 static int db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * values);
 static int db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
 static int db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
+static void db_drop_auto_params (PARSER_CONTEXT * parser, int count_before);
+static int db_keep_text_values (DB_SESSION * session, int count, const DB_VALUE * values);
+static void db_forget_text_values (DB_SESSION * session);
 static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
 static int is_vclass_object (MOBJ class_);
 static char *get_reasonable_predicate (DB_ATTRIBUTE * att, char *predicate, int predicate_buf_sz);
@@ -168,6 +171,36 @@ static PT_NODE *do_process_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NOD
 						 int *continue_walk);
 
 static PT_NODE *do_execute_cte_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
+static bool db_query_has_bind_sensitive_hint (const PT_NODE * query);
+
+/*
+ * db_query_has_bind_sensitive_hint () - does the query, or a member of the set operation it is, carry the
+ *                                       BIND_SENSITIVE hint?
+ * return     : true when it does
+ * query (in) : a query node (PT_IS_QUERY)
+ *
+ * Note: the hint attaches to the SELECT it is written in (scanner_support.c), and a set operation has no place for
+ *       a hint of its own, so the hint of a UNION, DIFFERENCE or INTERSECTION statement is the hint of any of its
+ *       members. Replanning is decided for the whole statement, so a hint in one member asks for it.
+ */
+static bool
+db_query_has_bind_sensitive_hint (const PT_NODE * query)
+{
+  if (query == NULL)
+    {
+      return false;
+    }
+  if ((query->info.query.hint & PT_HINT_BIND_SENSITIVE) != 0)
+    {
+      return true;
+    }
+  if (query->node_type == PT_UNION || query->node_type == PT_DIFFERENCE || query->node_type == PT_INTERSECTION)
+    {
+      return (db_query_has_bind_sensitive_hint (query->info.query.q.union_.arg1)
+	      || db_query_has_bind_sensitive_hint (query->info.query.q.union_.arg2));
+    }
+  return false;
+}
 
 /*
  * db_is_bind_sensitive () - is value-adaptive replanning requested for this statement?
@@ -189,7 +222,10 @@ db_is_bind_sensitive (PT_NODE * statement)
 
       if (PT_IS_QUERY (statement))
 	{
-	  hint = statement->info.query.hint;
+	  if (db_query_has_bind_sensitive_hint (statement))
+	    {
+	      return true;
+	    }
 	}
       else if (statement->node_type == PT_UPDATE)
 	{
@@ -1201,6 +1237,8 @@ db_open_local (void)
   session->column_check = DB_COLUMNS_NOT_CHECKED;
   session->compile_env_version = compile_env_version;
   session->compiled_before_execution = false;
+  session->text_values = NULL;
+  session->text_value_count = 0;
 
   return session;
 }
@@ -1843,6 +1881,104 @@ db_set_host_var_compiled_domains (PARSER_CONTEXT * parser)
 }
 
 /*
+ * db_keep_text_values () - CBRD-27763: keep a copy of the values bound to a text of several statements
+ * return : NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY (set)
+ * session(in/out) : the session of the text
+ * count(in) : the values
+ * values(in) : the values bound
+ */
+static int
+db_keep_text_values (DB_SESSION * session, int count, const DB_VALUE * values)
+{
+  db_forget_text_values (session);
+  if (count <= 0 || values == NULL)
+    {
+      return NO_ERROR;
+    }
+  session->text_values = (DB_VALUE *) malloc (count * sizeof (DB_VALUE));
+  if (session->text_values == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (count * sizeof (DB_VALUE)));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  for (int i = 0; i < count; i++)
+    {
+      pr_clone_value (&values[i], &session->text_values[i]);
+    }
+  session->text_value_count = count;
+  return NO_ERROR;
+}
+
+/*
+ * db_forget_text_values () - CBRD-27763: free the copy db_keep_text_values () made
+ * session(in/out) : the session of the text
+ */
+static void
+db_forget_text_values (DB_SESSION * session)
+{
+  if (session->text_values != NULL)
+    {
+      for (int i = 0; i < session->text_value_count; i++)
+	{
+	  pr_clear_value (&session->text_values[i]);
+	}
+      free_and_init (session->text_values);
+    }
+  session->text_value_count = 0;
+}
+
+/*
+ * db_forget_host_var_positions () - CBRD-27763: before the next statement of a text of several statements compiles, drop
+ *   what the statement before it made of the host variables: the auto-parameterized literals, the derived positions,
+ *   the domains and the classes of the positions, and the values its classes changed (an operand of IS NULL only
+ *   becomes NULL or 1, pt_classify_host_var_positions ()). That statement has run already (the CAS compiles each one
+ *   just before it executes it), and the first translation of a statement makes its positions and classes only when
+ *   there are none (pt_assign_host_var_positions ()). Each statement starts from the values the driver bound.
+ */
+static void
+db_forget_host_var_positions (DB_SESSION * session)
+{
+  PARSER_CONTEXT *parser = session->parser;
+
+  for (int i = parser->host_var_count; i < parser->host_var_count + parser->auto_param_count; i++)
+    {
+      db_value_clear (&parser->host_variables[i]);
+    }
+  parser->auto_param_count = 0;
+  parser->host_var_derived_count = 0;
+  free_and_init (parser->host_var_derived_from);
+  if (parser->host_var_derived_pads != NULL)
+    {
+      free_and_init (parser->host_var_derived_pads);
+    }
+  for (int i = 0; i < parser->host_var_count; i++)
+    {
+      parser->host_var_expected_domains[i] = tp_domain_resolve_default (DB_TYPE_UNKNOWN);
+      if (parser->host_var_compiled_domains != NULL)
+	{
+	  parser->host_var_compiled_domains[i] = NULL;
+	}
+      if (parser->host_var_bind_domains != NULL)
+	{
+	  parser->host_var_bind_domains[i] = NULL;
+	}
+      if (i < session->text_value_count)
+	{
+	  pr_clear_value (&parser->host_variables[i]);
+	  pr_clone_value (&session->text_values[i], &parser->host_variables[i]);
+	}
+    }
+  if (parser->host_var_format_classes != NULL)
+    {
+      free_and_init (parser->host_var_format_classes);
+    }
+  if (parser->host_var_elt_indexes != NULL)
+    {
+      free_and_init (parser->host_var_elt_indexes);
+    }
+}
+
+/*
  * db_has_untyped_host_var () - CBRD-27583: whether a value-typed position has no compiled domain yet, or a STR_TO_DATE
  *   format position no format class: the statement was compiled without values and has no plan until an execution
  *   compiles the plan of its signature
@@ -1991,6 +2127,12 @@ db_compile_statement_local_internal (DB_SESSION * session)
 
   /* forget about any previous parsing errors, if any */
   pt_reset_error (parser);
+
+  if (session->dimension > 1
+      && (parser->host_var_derived_from != NULL || (stmt_ndx > 0 && session->text_values != NULL)))
+    {
+      db_forget_host_var_positions (session);
+    }
 
   /* CBRD-27583: the session's host variables are this statement's only when it has markers of its own: an EXECUTE
    * leaves the prepared statement's values in the session's parser */
@@ -3156,6 +3298,14 @@ db_push_values (DB_SESSION * session, int count, DB_VALUE * in_values)
       if (parser)
 	{
 	  pt_set_host_variables (parser, count, in_values);
+	  /* CBRD-27763: the driver binds a text of several statements before any of them compiles, and values bound
+	   * again later take the place of those; an EXECUTE in a text without values of its own binds the prepared
+	   * statement's, which are not the text's */
+	  if (session->dimension > 1 && (session->stmt_ndx == 0 || session->text_values != NULL)
+	      && db_keep_text_values (session, count, in_values) != NO_ERROR)
+	    {
+	      return er_errid ();
+	    }
 
 	  if (parser->host_var_count > 0 && parser->flag.set_host_var == 0)
 	    {
@@ -3205,31 +3355,22 @@ db_needs_bind_signature_plan (const DB_SESSION * session)
       return false;
     }
 
-  /* several statements prepared at once (a driver's "a; b") share the positions: the plan of a signature is the
-   * compilation of the whole text, so every statement must be one a plan serves */
-  bool plan_statement = false;
-  bool cannot_prepare = false;
-  for (int i = 0; i < session->dimension; i++)
+  /* CBRD-27763: the CAS runs a text of several statements with values (db_driver_compiles_with_values): it compiles
+   * each statement at its turn in a session the values are pushed into before any compilation (stage == NULL) */
+  if (session->dimension != 1)
     {
-      const PT_NODE *statement = session->statements[i];
-      /* the statements after stmt_ndx are not compiled yet (ux_execute_all compiles each before executing it) */
-      if (statement == NULL || (i < session->stmt_ndx && session->stage[i] < StatementPreparedStage))
-	{
-	  return false;
-	}
-      if (statement->flag.cannot_prepare)
-	{
-	  if (db_compiles_at_execution ((DB_SESSION *) session, i))
-	    {
-	      /* db_compile_before_execution () or the execution compiles it */
-	      return false;
-	    }
-	  cannot_prepare = true;
-	}
-      plan_statement = plan_statement || db_is_plan_statement (statement);
+      return false;
     }
-  if (!plan_statement)
+  const PT_NODE *statement = session->statements[0];
+  if (statement == NULL || (session->stmt_ndx > 0 && session->stage[0] < StatementPreparedStage)
+      || !db_is_plan_statement (statement))
     {
+      return false;
+    }
+  const bool cannot_prepare = statement->flag.cannot_prepare;
+  if (cannot_prepare && db_compiles_at_execution ((DB_SESSION *) session, 0))
+    {
+      /* db_compile_before_execution () or the execution compiles it */
       return false;
     }
   if (cannot_prepare)
@@ -3347,9 +3488,7 @@ db_swap_compilation (DB_SESSION * a, DB_SESSION * b)
   std::swap (a->type_list, b->type_list);
   std::swap (a->stage, b->stage);
   std::swap (a->dimension, b->dimension);
-  /* stmt_ndx stays: it is the driver's progress through the statements (the CAS compiles each one just before it
-   * executes it), not the compilation's; a compilation swapped in has the statements compiled so far compiled, the
-   * rest compile at their turn (db_compile_signature_text) */
+  /* stmt_ndx stays: both compilations are of the one statement, compiled */
   std::swap (a->include_oid, b->include_oid);
   std::swap (a->column_check, b->column_check);
   std::swap (a->compile_env_version, b->compile_env_version);
@@ -3370,10 +3509,9 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
   DB_SESSION *typed = NULL;
   int err = NO_ERROR;
 
-  /* one statement compiles from its own text; several, from the text they were prepared from together */
-  const char *text = session->dimension == 1 ? statement->sql_user_text : old_parser->original_buffer;
-  const size_t text_len = session->dimension == 1 ? (size_t) statement->sql_user_text_len : strlen (text);
-  typed = *typed_p = db_open_buffer_copy_local (text, text_len);
+  /* one statement (db_needs_bind_signature_plan) */
+  assert (session->dimension == 1);
+  typed = *typed_p = db_open_buffer_copy_local (statement->sql_user_text, (size_t) statement->sql_user_text_len);
   if (typed == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -3384,7 +3522,7 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
       pt_report_to_ersys (typed->parser, PT_SYNTAX);
       return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
     }
-  if (typed->dimension != session->dimension || typed->parser->host_var_count != old_parser->host_var_count)
+  if (typed->dimension != 1 || typed->parser->host_var_count != old_parser->host_var_count)
     {
       err = ER_IT_INCORRECT_HOSTVAR_COUNT;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 2, old_parser->host_var_count, typed->parser->host_var_count);
@@ -3407,12 +3545,7 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
     {
       return err;
     }
-  bool selects_only = true;
-  for (int i = 0; i < typed->dimension; i++)
-    {
-      selects_only = selects_only && pt_node_to_cmd_type (typed->statements[i]) == CUBRID_STMT_SELECT;
-    }
-  if (selects_only)
+  if (pt_node_to_cmd_type (typed->statements[0]) == CUBRID_STMT_SELECT)
     {
       db_bind_value_types (typed->parser, count, values);
     }
@@ -3422,20 +3555,8 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
       pt_set_host_variables (typed->parser, count, values);
       typed->parser->flag.set_host_var = 0;
     }
-  /* the statements the session has compiled so far (a prefix: the CAS compiles each one just before it executes it);
-   * a later one may read a table an earlier one creates, so it compiles at its turn, in this compilation */
-  int compiled = 0;
-  while (compiled < session->dimension && session->stage[compiled] >= StatementPreparedStage)
-    {
-      compiled++;
-    }
   typed->bind_domains_from = bind_domains_from;
-  do
-    {
-      /* db_compile_statement_local compiles the next statement, 0 after the last */
-      err = db_compile_statement_local (typed);
-    }
-  while (err > 0 && typed->stmt_ndx < compiled);
+  err = db_compile_statement_local (typed);
   typed->bind_domains_from = NULL;
   return err < 0 ? err : NO_ERROR;
 }
@@ -3454,8 +3575,8 @@ db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * val
   DB_SESSION *typed = NULL;
   int err = NO_ERROR;
 
-  if (session->dimension == 1 ? statement->sql_user_text == NULL || statement->sql_user_text_len <= 0
-      : session->parser->original_buffer == NULL)
+  assert (session->dimension == 1);
+  if (statement->sql_user_text == NULL || statement->sql_user_text_len <= 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       return ER_QPROC_INVALID_XASLNODE;
@@ -3760,6 +3881,29 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
 }
 
 /*
+ * db_drop_auto_params () - forget the auto parameters made since count_before, and clear their values
+ *   return: nothing
+ *   parser(in): the parser of the session
+ *   count_before(in): parser->auto_param_count before a statement was copied for one execution
+ *
+ * Note: the copy is compiled for its execution, and UPDATE and DELETE make the literals of the SELECT they build into
+ *   auto parameters at each compilation (pt_to_upd_del_query ()). The copy and what was compiled from it go after the
+ *   execution, and so do these parameters: kept, each execution added a value to the host variables, which every later
+ *   execution sends to the server, and an element to each array sized by them (CBRD-27976).
+ */
+static void
+db_drop_auto_params (PARSER_CONTEXT * parser, int count_before)
+{
+  int i;
+
+  for (i = parser->host_var_count + count_before; i < parser->host_var_count + parser->auto_param_count; i++)
+    {
+      pr_clear_value (&parser->host_variables[i]);
+    }
+  parser->auto_param_count = count_before;
+}
+
+/*
  * db_execute_and_keep_statement_local_internal() - This function executes the SQL
  *    statement identified by the stmt argument and returns the result.
  *    The statement ID must have already been returned by a successful call
@@ -3784,6 +3928,7 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
   int err = NO_ERROR;
   int server_info_bits;
   int stmt_type;
+  int auto_param_count_before = 0;
 
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   DB_CLASS_MODIFICATION_STATUS cls_status = DB_CLASS_NOT_MODIFIED;
@@ -4255,7 +4400,9 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
       if ((parser->host_var_count > 0 || parser->auto_param_count > 0) && !signature_compiled)
 	{
 	  /* In this case, pt_bind_values_to_hostvars() will change PT_HOST_VAR node. Must duplicate the statement and
-	   * execute with the new one and free the copied one before returning */
+	   * execute with the new one and free the copied one before returning. CBRD-27976: its specs go back with it
+	   * (parser_free_tree_with_specs ()); the ids mq_reset_ids_in_statement () gives them are held only in it. */
+	  auto_param_count_before = parser->auto_param_count;
 	  statement = parser_copy_tree_list (parser, statement);
 	  statement = mq_reset_ids_in_statement (parser, statement);
 
@@ -4287,7 +4434,8 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 		}
 	      if (statement != session->statements[stmt_ndx])
 		{
-		  parser_free_tree (parser, statement);
+		  parser_free_tree_with_specs (parser, statement);
+		  db_drop_auto_params (parser, auto_param_count_before);
 		}
 	      assert (er_errid () != NO_ERROR);
 	      return er_errid ();
@@ -4304,7 +4452,8 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 		{
 		  if (statement != session->statements[stmt_ndx])
 		    {
-		      parser_free_tree (parser, statement);
+		      parser_free_tree_with_specs (parser, statement);
+		      db_drop_auto_params (parser, auto_param_count_before);
 		    }
 		  return err;
 		}
@@ -4490,7 +4639,8 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
   /* free if the statement was duplicated for host variable binding */
   if (statement != session->statements[stmt_ndx])
     {
-      parser_free_tree (parser, statement);
+      parser_free_tree_with_specs (parser, statement);
+      db_drop_auto_params (parser, auto_param_count_before);
     }
 
   return err;
@@ -6761,6 +6911,7 @@ db_close_session_local (DB_SESSION * session)
       plan->next = NULL;
       db_close_session_local (plan);
     }
+  db_forget_text_values (session);
   prepared = session->next;
   while (prepared)
     {
@@ -7247,33 +7398,60 @@ db_check_single_query (DB_SESSION * session)
 }
 
 /*
- * db_check_driver_multiple_statements () - CBRD-27583: several statements a driver prepares at once share one bind
- *   type signature, and a statement reading or assigning a session variable compiles at every execution: such a text
- *   with host variables or session variables is refused (sets the error)
- * return : NO_ERROR or ER_IT_MULTIPLE_STATEMENT
+ * db_driver_compiles_with_values () - CBRD-27763: whether a driver runs a text of several statements by compiling each
+ *   statement at its turn with the values of the execution. The statements of one text share the host variable
+ *   positions, so one bind type signature cannot plan them all, and a statement reading or assigning a session
+ *   variable compiles at every execution: a text of several statements with host variables or session variables is
+ *   compiled again at every execution, with the values bound before any of its statements compiles.
+ * return : true for such a text
  * session(in) : the parsed statements
  */
-int
-db_check_driver_multiple_statements (DB_SESSION * session)
+bool
+db_driver_compiles_with_values (DB_SESSION * session)
 {
   if (session->dimension < 2)
     {
-      return NO_ERROR;
+      return false;
     }
 
-  /* shortcut: until CBRD-27763 decides how a driver prepares several statements */
-  bool refused = session->parser->host_var_count > 0;
-  for (int i = 0; i < session->dimension && !refused; i++)
+  if (session->parser->host_var_count > 0)
     {
-      refused = session->statements[i] != NULL && pt_has_session_variable (session->parser, session->statements[i]);
+      return true;
     }
-  if (refused)
+  for (int i = 0; i < session->dimension; i++)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_MULTIPLE_STATEMENT, 0);
-      return ER_IT_MULTIPLE_STATEMENT;
+      if (session->statements[i] != NULL && pt_has_session_variable (session->parser, session->statements[i]))
+	{
+	  return true;
+	}
     }
 
-  return NO_ERROR;
+  return false;
+}
+
+/*
+ * db_driver_text_executes_prepared () - CBRD-27763: whether a text of several statements with host variables has an
+ *   EXECUTE. The EXECUTE puts the values of its prepared statement into the host variables of the session, where the
+ *   statements after it would find them in place of the values the driver bound, so the CAS refuses such a text.
+ * return : true for such a text
+ * session(in) : the parsed statements
+ */
+bool
+db_driver_text_executes_prepared (DB_SESSION * session)
+{
+  if (session->dimension < 2 || session->parser->host_var_count <= 0)
+    {
+      return false;
+    }
+
+  for (int i = 0; i < session->dimension; i++)
+    {
+      if (session->statements[i] != NULL && session->statements[i]->node_type == PT_EXECUTE_PREPARE)
+	{
+	  return true;
+	}
+    }
+  return false;
 }
 
 #if !defined (SERVER_MODE)

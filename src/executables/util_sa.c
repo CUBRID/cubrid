@@ -2631,11 +2631,6 @@ genlocale (UTIL_FUNCTION_ARG * arg)
 
   arg_map = arg->arg_map;
 
-  if (!arg->valid_arg)
-    {
-      goto print_genlocale_usage;
-    }
-
   str_count = utility_get_option_string_table_size (arg_map);
   if (str_count == 0)
     {
@@ -2857,12 +2852,6 @@ dumplocale (UTIL_FUNCTION_ARG * arg)
 
   assert (arg != NULL);
   arg_map = arg->arg_map;
-
-  if (!arg->valid_arg)
-    {
-      util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
-      goto print_dumplocale_usage;
-    }
 
   str_count = utility_get_option_string_table_size (arg_map);
 

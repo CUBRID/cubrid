@@ -90,12 +90,26 @@ jobs:
           fi
           echo "tc_pr_left=false" >> "${GITHUB_OUTPUT}"
 
+          # When the engine PR merges, TC Pin closes the same TC PR and deletes its branch at the same time. If GitHub
+          # refuses this close because of that, wait until the TC PR shows as closed.
+          close_tc_pr() {
+            local wait
+            if gh pr close "${TC_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --comment "$1"; then return 0; fi
+            for wait in 0 2 4; do
+              sleep "${wait}"
+              if [ "$(gh pr view "${TC_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --json state --jq .state)" = CLOSED ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
           if [ -n "${TC_PR_NUMBER}" ]; then
             if [ "${IS_MERGED}" == "true" ]; then
-              gh pr close "${TC_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --comment "Engine PR ${ENGINE_REPO}#${PR_NUMBER} was merged, and this PR has no change. Closing it."
+              close_tc_pr "Engine PR ${ENGINE_REPO}#${PR_NUMBER} was merged, and this PR has no change. Closing it."
               echo "::notice::Closed TC PR #${TC_PR_NUMBER} in ${TC_REPO} (no change)"
             else
-              gh pr close "${TC_PR_NUMBER}" --repo "${OWNER}/${TC_REPO}" --comment "Engine PR ${ENGINE_REPO}#${PR_NUMBER} was closed without merge. Closing this PR."
+              close_tc_pr "Engine PR ${ENGINE_REPO}#${PR_NUMBER} was closed without merge. Closing this PR."
               echo "::notice::Closed TC PR #${TC_PR_NUMBER} in ${TC_REPO} (PR not merged)"
             fi
             echo "tc_pr_closed=true" >> "${GITHUB_OUTPUT}"
@@ -104,13 +118,15 @@ jobs:
             echo "tc_pr_closed=false" >> "${GITHUB_OUTPUT}"
           fi
           
-          if gh api "repos/${OWNER}/${TC_REPO}/git/refs/heads/${BRANCH_NAME}" > /dev/null 2>&1; then
-            gh api "repos/${OWNER}/${TC_REPO}/git/refs/heads/${BRANCH_NAME}" --method DELETE
+          if DELETE_ERR=$(gh api "repos/${OWNER}/${TC_REPO}/git/refs/heads/${BRANCH_NAME}" --method DELETE --silent 2>&1); then
             echo "::notice::Deleted '${BRANCH_NAME}' from ${TC_REPO}"
             echo "branch_deleted=true" >> "${GITHUB_OUTPUT}"
-          else
+          elif [[ "${DELETE_ERR}" == *"Reference does not exist"* ]]; then
             echo "::notice::Branch '${BRANCH_NAME}' not found in ${TC_REPO}. Already deleted."
             echo "branch_deleted=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::error::Could not delete '${BRANCH_NAME}' of ${TC_REPO}: ${DELETE_ERR}"
+            exit 1
           fi
         id: finalize
 

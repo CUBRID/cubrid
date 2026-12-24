@@ -469,6 +469,11 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  lock_rr_tran = S_LOCK;
 	}
       break;
+    case PT_COMMIT_WORK:
+    case PT_ROLLBACK_WORK:
+    case PT_SAVEPOINT:
+      /* no repeatable read lock: a commit or rollback releases it at once, and a statement after a savepoint asks */
+      return statement;
     default:
       if (TM_TRAN_ISOLATION () >= TRAN_REPEATABLE_READ)
 	{
@@ -489,6 +494,8 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  if (tran_lock_rep_read (lock_rr_tran) != NO_ERROR)
 	    {
+	      /* the statement is parser memory, which a client abort of a deadlock victim leaves */
+	      PT_ERRORc (parser, statement, er_msg ());
 	      return NULL;
 	    }
 	}
