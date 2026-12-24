@@ -2737,16 +2737,16 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 		}
 	      HJOIN_RTF_LIST *list = target->rtf_list;
 	      int at = list->count;
-	      int joins_between = 0;
+	      int stages = 0;
 	      bool behind_join = false;
 
-	      for (XASL_NODE * s = target->scan_ptr; s != x; s = s->scan_ptr)
+	      for (XASL_NODE * s = target; s != x; s = s->scan_ptr)
 		{
-		  joins_between++;
+		  stages++;
 		  behind_join |= (s->during_join_pred != NULL || s->after_join_pred != NULL || s->if_pred != NULL
 				  || s->bptr_list != NULL || s->fptr_list != NULL);
 		}
-	      behind_join |= list->count < joins_between;
+	      behind_join |= list->count + 1 < stages;
 
 	      /* a column key costs a hash, an expression its evaluation: column keys go first and keep the slots */
 	      while (!bx->proc.hashbuild.rtf_has_expr && at > 0 && list->entries[at - 1].has_expr)
@@ -2807,10 +2807,12 @@ hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
 }
 
 /* Turn a filter off that did not drop enough of its first rows to pay for itself. One that evaluates an expression for
- * each row also goes off behind a join that may drop most of the rows before their evaluation (behind_join). */
+ * each row also goes off behind a condition or join that may drop most of the rows before their evaluation
+ * (behind_join), which a join becomes when its own filter goes off. */
 static void
-hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry)
+hjoin_rtf_entry_sample (HJOIN_RTF_LIST * list, int at)
 {
+  HJOIN_RTF_ENTRY *entry = &list->entries[at];
   const bool evals_rows = entry->has_expr && !(entry->in_batch && entry->batch_ints);
   const int min_drop = evals_rows ? HJOIN_RTF_MIN_DROP_EVAL : HJOIN_RTF_MIN_DROP;
 
@@ -2818,6 +2820,10 @@ hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry)
     {
       entry->active = false;
       entry->off_at = entry->rows;
+      for (int i = at + 1; i < list->count; i++)
+	{
+	  list->entries[i].behind_join |= entry->dropped * 8 >= entry->rows * HJOIN_RTF_MIN_DROP;
+	}
     }
 }
 
@@ -2876,7 +2882,7 @@ hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 
       e->dropped += dropped[i];
       if (prev < HJOIN_RTF_PROBE_SAMPLE && e->rows >= HJOIN_RTF_PROBE_SAMPLE)
 	{
-	  hjoin_rtf_entry_sample (e);
+	  hjoin_rtf_entry_sample (list, i);
 	}
     }
 }
@@ -2979,7 +2985,7 @@ hjoin_rtf_list_pass_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, VAL_DESCR * 
       if (e->rows == HJOIN_RTF_PROBE_SAMPLE || (e->batch_ints && !e->in_batch && e->rows > HJOIN_RTF_PROBE_SAMPLE))
 	{
 	  e->batch_ints &= e->in_batch;
-	  hjoin_rtf_entry_sample (e);
+	  hjoin_rtf_entry_sample (list, i);
 	}
       if (!pass)
 	{

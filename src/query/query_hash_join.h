@@ -208,7 +208,7 @@ struct hjoin_rtf_entry
   bool in_batch;		/* true while expr_batch evaluates this entry on heap pages */
   bool has_expr;		/* a key is an expression: a row that passes computes it once more in the probe */
   bool batch_ints;		/* with in_batch: the batch computes every expression key as integer vectors */
-  bool behind_join;		/* a join between the scan and probe_xasl may drop rows that no filter on this scan drops */
+  bool behind_join;		/* a condition or join before probe_xasl may drop rows that no filter on this scan drops */
 };
 
 typedef struct hjoin_rtf_list HJOIN_RTF_LIST;
