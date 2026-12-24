@@ -171,7 +171,7 @@ class server_monitor
     std::queue<job> m_job_queue;                                        // job queue for monitoring thread
     bool m_thread_shutdown;                                             // flag to shutdown monitoring thread
     std::unordered_map <std::string, int> m_reviving_pids;              // pids of revived servers not registered yet
-    std::mutex m_server_monitor_mutex;                                  // lock that syncs m_job_queue, m_thread_shutdown and m_reviving_pids
+    std::mutex m_server_monitor_mutex;                                  // lock for the queue, the flag and m_reviving_pids
     std::condition_variable m_monitor_cv_consumer;                      // condition variable for m_job_queue empty check
     sigset_t m_child_sigmask;                                           // signal mask a revived server starts with
 
