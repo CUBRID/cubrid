@@ -2546,7 +2546,9 @@ has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
     }
 
   /* Step 3: look up the weights of uca_item */
-  return index->key_count[make_ce_prefix (uca_item, index->num, index->lvl)] > 0;
+  auto found = index->key_count.find (make_ce_prefix (uca_item, index->num, index->lvl));
+
+  return found != index->key_count.end () && found->second > 0;
 }
 /* *INDENT-ON* */
 
