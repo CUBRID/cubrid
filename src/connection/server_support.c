@@ -337,9 +337,13 @@ css_check_conn (CSS_CONN_ENTRY * p)
 static void
 css_set_shutdown_timeout (int timeout)
 {
-  if (gettimeofday (&css_Shutdown_timeout, NULL) == 0)
+  struct timeval shutdown_timeout;
+
+  if (gettimeofday (&shutdown_timeout, NULL) == 0)
     {
-      css_Shutdown_timeout.tv_sec += timeout;
+      /* another thread may check the timeout now: do not let it see the time without the timeout added */
+      shutdown_timeout.tv_sec += timeout;
+      css_Shutdown_timeout = shutdown_timeout;
     }
   return;
 }
