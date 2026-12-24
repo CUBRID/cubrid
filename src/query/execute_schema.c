@@ -17915,14 +17915,22 @@ do_run_update_query_for_class (char *query, MOP class_mop, int *row_count)
   int error = NO_ERROR;
   DB_SESSION *session = NULL;
   int stmt_id = 0;
-  bool save_tr_state = tr_get_execution_state ();
-  bool check_tr_state = false;
+  bool save_tr_state;
 
   assert (query != NULL);
   assert (class_mop != NULL);
   assert (row_count != NULL);
 
   *row_count = -1;
+
+  /*
+   * We are going to perform an UPDATE on the table. We need to disable
+   * the triggers because these are not UPDATES that the user required
+   * explicitly. Disable them before the compilation: it makes the client
+   * update the rows one by one if the table has an active trigger, and that
+   * way the server does not get the NO_SUPPLEMENTAL_LOG hint of the query.
+   */
+  save_tr_state = tr_set_execution_state (false);
 
   lang_set_parser_use_client_charset (false);
   session = db_open_buffer (query);
@@ -17947,15 +17955,6 @@ do_run_update_query_for_class (char *query, MOP class_mop, int *row_count)
       error = er_errid ();
       goto end;
     }
-
-  /*
-   * We are going to perform an UPDATE on the table. We need to disable
-   * the triggers because these are not UPDATES that the user required
-   * explicitly.
-   */
-
-  check_tr_state = tr_set_execution_state (false);
-  assert (check_tr_state == save_tr_state);
 
   error = db_execute_statement_local (session, stmt_id, NULL);
   if (error < 0)
