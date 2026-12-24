@@ -2188,15 +2188,14 @@ qmgr_cut_bind_value (const DB_VALUE * val, int packed_size, LOG_BIND_VALUE * hea
 }
 
 /*
- * qmgr_keep_bind_values_for_logs () - keep the bind values of a statement for the event log and the slow query log
+ * qmgr_keep_bind_values_for_logs () - keep the bind values of a statement for the event log of a lock wait or a deadlock
  *   count(in): number of bind values
  *   vals(in): the values
  *   data(in): the same values as the client packed them
  *   ends(in): where each of them ends in data
  *
- * Note: The logs may print them until the transaction ends. Each value is kept up to LOG_BIND_VALUE_MAX_KEPT and the
- *	 statement up to LOG_BIND_STATEMENT_MAX_KEPT, or whole while the slow query log is on: users run a statement again
- *	 with the values from that log. Without memory the logs have no values and the statement goes on.
+ * Note: The log may print them until the transaction ends. Each value is kept up to LOG_BIND_VALUE_MAX_KEPT and the
+ *	 statement up to LOG_BIND_STATEMENT_MAX_KEPT. Without memory the log has no values and the statement goes on.
  */
 static void
 qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VALUE * vals, const char *data,
@@ -2207,7 +2206,6 @@ qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VAL
   LOG_BIND_VALUE head;
   const char *bytes;
   int size, max_size, start, i;
-  const bool keeps_whole = prm_get_integer_value (PRM_ID_SQL_TRACE_SLOW_MSECS) >= 0;
 
   if (tdes == NULL || tdes->num_exec_queries++ >= MAX_NUM_EXEC_QUERY_HISTORY)
     {
@@ -2220,7 +2218,7 @@ qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VAL
 
   size = DB_ALIGN (sizeof (LOG_BIND_VALUES), MAX_ALIGNMENT);
   max_size = (int) MIN (size + (INT64) ends[count - 1] + count * (INT64) (sizeof (head) + MAX_ALIGNMENT),
-			keeps_whole ? INT_MAX : LOG_BIND_STATEMENT_MAX_KEPT);
+			LOG_BIND_STATEMENT_MAX_KEPT);
   block = (LOG_BIND_VALUES *) malloc (max_size);
   if (block == NULL)
     {
@@ -2230,7 +2228,7 @@ qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VAL
   for (i = 0; i < count; i++)
     {
       start = (i == 0) ? 0 : DB_ALIGN (ends[i - 1], MAX_ALIGNMENT);
-      if (keeps_whole || ends[i] - start <= LOG_BIND_VALUE_MAX_KEPT)
+      if (ends[i] - start <= LOG_BIND_VALUE_MAX_KEPT)
 	{
 	  head.type = DB_TYPE_NULL;
 	  head.codeset = 0;
@@ -2242,7 +2240,7 @@ qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VAL
 	  bytes = qmgr_cut_bind_value (&vals[i], ends[i] - start, &head);
 	}
 
-      if (size + (INT64) sizeof (head) + (INT64) DB_ALIGN (head.kept, MAX_ALIGNMENT) > max_size)
+      if (size + (int) sizeof (head) + (int) DB_ALIGN (head.kept, MAX_ALIGNMENT) > max_size)
 	{
 	  break;
 	}

@@ -37,6 +37,7 @@
 #include "error_manager.h"
 #include "environment_variable.h"
 #include "log_impl.h"
+#include "memory_private_allocator.hpp"
 #include "query_executor.h"
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -77,7 +78,6 @@ static FILE *trace_event_file_backup (FILE * fp, const char *path);
 static FILE *trace_event_log_start (THREAD_ENTRY * thread_p, const char *log_name, const char log_type);
 static void trace_event_log_print_client_info (int tran_index, int indent, FILE * log_fp);
 static void trace_event_print_client_ids_info (CLIENTIDS * client_info, int indent);
-static void trace_event_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index, int bind_index);
 
 /*
  * trace_log_init - Initialize trace log module
@@ -597,7 +597,7 @@ event_log_sql_string (THREAD_ENTRY * thread_p, FILE * log_fp, XASL_ID * xasl_id,
 }
 
 /*
- * event_log_bind_values -
+ * event_log_bind_values - what the transaction keeps of the bind values of one of its statements
  *   return:
  *   log_fp(in):
  *   tran_index(in):
@@ -605,25 +605,6 @@ event_log_sql_string (THREAD_ENTRY * thread_p, FILE * log_fp, XASL_ID * xasl_id,
  */
 void
 event_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index, int bind_index)
-{
-  trace_event_log_bind_values (thread_p, log_fp, tran_index, bind_index);
-}
-
-/*
- * trace_log_bind_values -
- *   return:
- *   log_fp(in):
- *   tran_index(in):
- *   bind_index(in):
- */
-void
-trace_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index, int bind_index)
-{
-  trace_event_log_bind_values (thread_p, log_fp, tran_index, bind_index);
-}
-
-static void
-trace_event_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index, int bind_index)
 {
   LOG_TDES *tdes;
   LOG_BIND_VALUES *values;
@@ -687,6 +668,35 @@ trace_event_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_in
   if (values->n_kept < values->count)
     {
       fprintf (log_fp, "%*cbind: ... (%d more values)\n", indent, ' ', values->count - values->n_kept);
+    }
+}
+
+/*
+ * trace_log_bind_values - the bind values of the statement that has just been executed, whole
+ *   return:
+ *   log_fp(in):
+ *   count(in):
+ *   data(in): the values as the client packed them
+ */
+void
+trace_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int count, char *data)
+{
+  DB_VALUE val;
+  int i, indent = 2;
+  char *val_str;
+  cubmem::no_refusal scope (SIZE_MAX);	/* the statement is over: the limit must not fail it now */
+
+  for (i = 0; i < count; i++)
+    {
+      data = or_unpack_db_value (data, &val);
+      val_str = pr_valstring (&val);
+      fprintf (log_fp, "%*cbind: %s\n", indent, ' ', (val_str == NULL) ? "(null)" : val_str);
+
+      if (val_str != NULL)
+	{
+	  db_private_free (thread_p, val_str);
+	}
+      pr_clear_value (&val);
     }
 }
 

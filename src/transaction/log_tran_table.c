@@ -1814,7 +1814,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 #if defined (SERVER_MODE)
   if (tdes->bind_account != NULL)
     {
-      rtmem_account_add_external_untunable (tdes->bind_account, -(int64_t) tdes->bind_bytes_counted);
+      rtmem_account_add_external_untunable (tdes->bind_account, -tdes->bind_bytes_counted);
       rtmem_account_unref (tdes->bind_account);
       tdes->bind_account = NULL;
       tdes->bind_bytes_counted = 0;

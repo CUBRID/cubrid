@@ -148,9 +148,10 @@ static int check_client_capabilities (THREAD_ENTRY *thread_p, int client_cap, in
 static void sbtree_find_unique_internal (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen);
 static int er_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time,
 			      UINT64 *diff_stats, char *queryinfo_string);
-static int trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats,
-				 char *queryinfo_string, int trace_level);
-static void event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats);
+static int trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, char *bind_data,
+				 int time, UINT64 *diff_stats, char *queryinfo_string, int trace_level);
+static void event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, char *bind_data,
+				    int time, UINT64 *diff_stats);
 static void event_log_extend_pages (THREAD_ENTRY *thread_p, EXECUTION_INFO *info);
 static void set_tdes_query_exec_info (int tran_index, char *sql_user_text);
 static bool net_check_request_remaining (const char *request, int reqlen, const char *ptr, INT64 size);
@@ -6464,7 +6465,7 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   char *queryinfo_string = NULL;
 
   NET_EXEC_LOG exec_log;
-  int error_code = NO_ERROR, all_error_code = NO_ERROR;
+  int error_code = NO_ERROR, all_error_code = NO_ERROR, log_error = NO_ERROR;
   bool tran_abort = false, has_xasl_entry = false;
 
   EXECUTION_INFO info = { NULL, NULL, NULL };
@@ -6559,11 +6560,6 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   /* call the server routine of query execute */
   list_id = xqmgr_execute_query (thread_p, &xasl_id, &query_id, dbval_cnt, data, &query_flag, &clt_cache_time,
 				 &srv_cache_time, query_timeout, &xasl_cache_entry_p);
-
-  if (data != NULL && data != aligned_data_buf)
-    {
-      thread_p->release_packet (data);
-    }
 
   if (xasl_cache_entry_p != NULL)
     {
@@ -6689,11 +6685,17 @@ null_list:
    * the case will cause defects. */
   if (tran_abort == false)
     {
-      if (net_exec_log_end (thread_p, &exec_log, &info, &queryinfo_string, &queryinfo_string_length) != NO_ERROR)
-	{
-	  css_send_abort_to_client (thread_p->conn_entry, rid);
-	  goto exit;
-	}
+      log_error = net_exec_log_end (thread_p, &exec_log, &info, dbval_cnt, data, &queryinfo_string,
+				    &queryinfo_string_length);
+    }
+  if (data != NULL && data != aligned_data_buf)
+    {
+      thread_p->release_packet (data);
+    }
+  if (log_error != NO_ERROR)
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto exit;
     }
 
   if (xasl_cache_entry_p != NULL)
@@ -6891,11 +6893,12 @@ net_exec_log_error (THREAD_ENTRY *thread_p, const EXECUTION_INFO *info, int erro
  * net_exec_log_end () - Write the slow query trace, many ioreads and volume extension logs of the execution
  *			 net_exec_log_start () started
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
+ *   bind_data(in): the bind_count bind values as the client packed them
  *   queryinfo_string(out): the slow query text for the client, if one was logged; the caller frees it
  */
 int
-net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO *info, char **queryinfo_string,
-		  int *queryinfo_string_length)
+net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO *info, int bind_count, char *bind_data,
+		  char **queryinfo_string, int *queryinfo_string_length)
 {
   TSC_TICKS end_tick;
   TSCTIMEVAL tv_diff;
@@ -6939,14 +6942,14 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
 	{
 	  *queryinfo_string = (char *) malloc (QUERY_INFO_BUF_SIZE);
 	  *queryinfo_string_length =
-		  trace_log_slow_query (thread_p, info, response_time, diff_stats, *queryinfo_string,
+		  trace_log_slow_query (thread_p, info, bind_count, bind_data, response_time, diff_stats, *queryinfo_string,
 					exec_log->trace_level);
 	}
 
       if (exec_log->trace_ioreads > 0
 	  && diff_stats[pstat_Metadata[PSTAT_PB_NUM_IOREADS].start_offset] >= (UINT64) exec_log->trace_ioreads)
 	{
-	  event_log_many_ioreads (thread_p, info, response_time, diff_stats);
+	  event_log_many_ioreads (thread_p, info, bind_count, bind_data, response_time, diff_stats);
 	}
 
       perfmon_stop_watch (thread_p);
@@ -6983,8 +6986,8 @@ net_exec_log_free (NET_EXEC_LOG *exec_log)
  *   diff_stats(in):
  */
 static int
-trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats,
-		      char *queryinfo_string, int trace_level)
+trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, char *bind_data, int time,
+		      UINT64 *diff_stats, char *queryinfo_string, int trace_level)
 {
   FILE *log_fp;
   char stat_buf[STATDUMP_BUF_SIZE];
@@ -7037,7 +7040,7 @@ trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UI
 
   if (tdes->num_exec_queries <= MAX_NUM_EXEC_QUERY_HISTORY)
     {
-      trace_log_bind_values (thread_p, log_fp, tran_index, tdes->num_exec_queries - 1);
+      trace_log_bind_values (thread_p, log_fp, bind_count, bind_data);
     }
 
   fprintf (log_fp, "%*ctime: %dmsec\n", indent, ' ', time);
@@ -7071,7 +7074,8 @@ trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UI
  *   bind_vals(in):
  */
 static void
-event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats)
+event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, char *bind_data, int time,
+			UINT64 *diff_stats)
 {
   FILE *log_fp;
   int indent = 2;
@@ -7093,7 +7097,7 @@ event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, 
 
   if (tdes->num_exec_queries <= MAX_NUM_EXEC_QUERY_HISTORY)
     {
-      event_log_bind_values (thread_p, log_fp, tran_index, tdes->num_exec_queries - 1);
+      trace_log_bind_values (thread_p, log_fp, bind_count, bind_data);
     }
 
   fprintf (log_fp, "%*ctime: %d\n", indent, ' ', time);
