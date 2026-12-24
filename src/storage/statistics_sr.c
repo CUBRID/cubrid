@@ -689,6 +689,7 @@ xstats_update_new_index_statistics (THREAD_ENTRY * thread_p, OID * class_id_p)
 	    {
 	      DISK_ATTR *part_attr_p;
 	      const BTREE_STATS *part_stats_p;
+	      BTREE_STATS part_stats;
 
 	      error =
 		stats_get_last_representation (thread_p, &partitions[k], &part_info_p, &part_repr_id, &part_repr_p);
@@ -719,7 +720,22 @@ xstats_update_new_index_statistics (THREAD_ENTRY * thread_p, OID * class_id_p)
 		  ASSERT_ERROR_AND_SET (error);
 		  goto end;
 		}
-	      stats_add_partition_index (btree_stats_p, part_stats_p);
+	      part_stats = *part_stats_p;
+	      if (part_stats.pages == 0)
+		{
+		  /* A partition made after the last statistics of the table (ALTER TABLE ... PARTITION BY, REORGANIZE PARTITION)
+		   * has none, and its new index got none either. Its index is read for the sum only. */
+		  if (!stats_is_uncollected_index (part_rep, &part_stats))
+		    {
+		      goto end;
+		    }
+		  error = btree_get_stats (thread_p, &part_stats, STATS_WITH_SAMPLING);
+		  if (error != NO_ERROR)
+		    {
+		      goto end;
+		    }
+		}
+	      stats_add_partition_index (btree_stats_p, &part_stats);
 
 	      heap_classrepr_free_and_init (part_rep, &part_idx_cache);
 	      catalog_free_representation_and_init (part_repr_p);
