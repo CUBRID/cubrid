@@ -515,8 +515,6 @@ static int qo_query_serial_level (QO_ENV * env);
 static PT_NODE *qo_check_groupby_skip_serial_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 						  int *continue_walk);
 static bool qo_groupby_skip_runs_parallel (QO_PLAN * scan);
-static PT_NODE *qo_check_order_bound_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
-static bool qo_query_reads_list_in_order (QO_ENV * env);
 static bool qo_check_orderby_skip_descending (QO_PLAN * plan);
 static bool qo_check_skip_term (QO_ENV * env, BITSET visited_segs, QO_TERM * term, BITSET * visited_terms,
 				BITSET * cur_visited_terms);
@@ -8145,115 +8143,6 @@ qo_groupby_skip_runs_parallel (QO_PLAN * scan)
 }
 
 /*
- * qo_check_order_bound_agg () - parser_walk_tree callback looking for an aggregate whose result depends on the order
- *				  of its input rows
- *   return:
- *   parser(in):
- *   tree(in):
- *   arg(in/out): bool *, set when such an aggregate is found
- *   continue_walk(in/out):
- *
- * Note: the PT counterpart of is_order_free_function () (px_scan_checker.cpp). Keep the two in sync.
- */
-static PT_NODE *
-qo_check_order_bound_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
-{
-  bool *found = (bool *) arg;
-
-  *continue_walk = PT_CONTINUE_WALK;
-  if (tree == NULL || !pt_is_aggregate_function (parser, tree))
-    {
-      return tree;
-    }
-
-  switch (tree->info.function.function_type)
-    {
-    case PT_COUNT_STAR:
-    case PT_COUNT:
-    case PT_MIN:
-    case PT_MAX:
-    case PT_SUM:
-    case PT_AVG:
-    case PT_AGG_BIT_AND:
-    case PT_AGG_BIT_OR:
-    case PT_AGG_BIT_XOR:
-    case PT_STDDEV:
-    case PT_STDDEV_POP:
-    case PT_STDDEV_SAMP:
-    case PT_VARIANCE:
-    case PT_VAR_POP:
-    case PT_VAR_SAMP:
-    case PT_MEDIAN:
-    case PT_PERCENTILE_CONT:
-    case PT_PERCENTILE_DISC:
-    case PT_CUME_DIST:
-    case PT_PERCENT_RANK:
-      break;
-
-    default:
-      *found = true;
-      *continue_walk = PT_STOP_WALK;
-      break;
-    }
-
-  return tree;
-}
-
-/*
- * qo_query_reads_list_in_order () - does this query block read the rows of the lists it scans in their order
- *   return: true or false
- *   env(in):
- *
- * Note: computed once per environment. Mirrors, at the parse tree, the block side of what keeps the scan of an ordered
- *	 list serial in px_scan_checker.cpp: the block ignores the order of its input when it only aggregates with
- *	 is_input_order_free () aggregates, when its own ORDER BY sorts its output (sorts_own_output), or when it is
- *	 DISTINCT, and has no ROWNUM. A block that only forwards the rows to a reader that ignores their order is
- *	 taken as reading in order: who reads the block is not known here. Keep the two in sync.
- */
-static bool
-qo_query_reads_list_in_order (QO_ENV * env)
-{
-  PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
-  PT_NODE *tree = QO_ENV_PT_TREE (env);
-  bool in_order = true;
-  bool found = false;
-
-  if (env->reads_list_in_order >= 0)
-    {
-      return env->reads_list_in_order != 0;
-    }
-
-  if (tree != NULL && PT_IS_SELECT (tree) && tree->info.query.q.select.group_by == NULL
-      && !pt_has_inst_num (parser, tree->info.query.q.select.list)
-      && !pt_has_inst_num (parser, tree->info.query.q.select.where)
-      && (tree->info.query.limit == NULL || tree->info.query.order_by != NULL))
-    {
-      if (tree->info.query.order_by != NULL)
-	{
-	  in_order = pt_has_analytic (parser, tree);
-	}
-      else if (PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_HAS_AGG) && !pt_has_analytic (parser, tree))
-	{
-	  (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_skip_subquery, NULL,
-				   qo_check_order_bound_agg, &found);
-	  if (!found)
-	    {
-	      (void) parser_walk_tree (parser, tree->info.query.q.select.having, qo_skip_subquery, NULL,
-				       qo_check_order_bound_agg, &found);
-	    }
-	  in_order = found;
-	}
-      else if (tree->info.query.all_distinct == PT_DISTINCT && !pt_has_analytic (parser, tree))
-	{
-	  in_order = false;
-	}
-    }
-
-  env->reads_list_in_order = in_order ? 1 : 0;
-  return in_order;
-}
-
-/*
  * qo_scan_runs_parallel () - does the executor split this scan among parallel workers
  *   return: true for a heap scan of at least parallel_scan_page_threshold pages, and for a full index scan read for
  *	     the GROUP BY order that the GROUP BY skip runs in parallel (qo_groupby_skip_runs_parallel ())
@@ -8273,9 +8162,7 @@ qo_scan_runs_parallel (QO_PLAN * scan)
 	  && (scan->info == NULL || qo_query_serial_level (scan->info->env) == QO_SERIAL_NONE)
 	  && ((qo_is_seq_scan (scan)
 	       && ((double) QO_NODE_TCARD (scan->plan_un.scan.node)
-		   >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD))
-	       && !(QO_NODE_ORDERED_LIST (scan->plan_un.scan.node) && scan->info != NULL
-		    && qo_query_reads_list_in_order (scan->info->env)))
+		   >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD)))
 	      || (qo_is_iscan_from_groupby (scan) && qo_groupby_skip_runs_parallel (scan))));
 }
 
