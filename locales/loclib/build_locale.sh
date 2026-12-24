@@ -48,12 +48,13 @@ fi
 
 # compile_locale <compiler command>
 # With LOCALE_USE_INCBIN the assembler reads the numeric arrays from locale_array.bin by .incbin, a GNU assembler
-# directive. Otherwise the compiler reads them from locale_array.c, which is slower.
+# directive. Otherwise the compiler reads them as C source from locale_array.c, without the compile time gain of .incbin.
 compile_locale ()
 {
   if [ "x$SYS" = "xLinux" ]; then
-    $1 $DBG_PARAM -Wall -fPIC -DLOCALE_USE_INCBIN -c locale.c 2> /dev/null && return
+    INCBIN_MSG=`LC_ALL=C $1 $DBG_PARAM -Wall -fPIC -DLOCALE_USE_INCBIN -c locale.c 2>&1` && return
     echo "Cannot include the binary arrays, compiling the arrays as C source"
+    echo "$INCBIN_MSG" | grep -i -m 1 "error"
   fi
   $1 $DBG_PARAM -Wall -fPIC -c locale.c
 }
