@@ -257,7 +257,8 @@ static PT_NODE *pt_parameterize_deferred_name_for_static_sql (PARSER_CONTEXT * p
 static PT_NODE *pt_resolve_group_having_alias_and_deferred_name (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_clear_group_having_marks (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
-static PT_NODE *pt_mark_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_parent, int *continue_walk);
+static bool pt_is_select_list_alias (PT_NODE * name, PT_NODE * select_list);
+static PT_NODE *pt_mark_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 static PT_NODE *pt_mark_group_having_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_parent,
 					      int *continue_walk);
@@ -986,9 +987,9 @@ pt_bind_name_or_path_in_scope (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind
 	      node = pt_expand_external_path (parser, node, &prev_entity);
 	      break;
 	    }
-	  if (is_pt_name_in_group_having (in_node))
+	  if (is_pt_name_in_group_having (in_node) && PT_NAME_INFO_IS_FLAGED (in_node, PT_NAME_INFO_GROUP_HAVING_ALIAS))
 	    {
-	      /* give up; this kind of name should be in level 0 scopes */
+	      /* give up; it is resolved as an alias of the select list, which comes before a column of an outer query */
 	      break;
 	    }
 	  level++;
@@ -3818,7 +3819,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		if (is_pt_name_in_group_having (node))
 		  {
 		    // it may be an alias of the select list. it will be converted after pt_resolve_group_having_alias ()
-		    PT_NAME_INFO_CLEAR_FLAG (node, PT_NAME_INFO_IN_GROUP_HAVING);
+		    PT_NAME_INFO_CLEAR_FLAG (node, PT_NAME_INFO_IN_GROUP_HAVING | PT_NAME_INFO_GROUP_HAVING_ALIAS);
 		    PT_NAME_INFO_SET_FLAG (node, PT_NAME_INFO_DEFERRED_FOR_STATIC_SQL);
 		  }
 		else
@@ -10935,7 +10936,7 @@ pt_clear_group_having_marks (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 
   if (node->node_type == PT_NAME)
     {
-      PT_NAME_INFO_CLEAR_FLAG (node, PT_NAME_INFO_IN_GROUP_HAVING);
+      PT_NAME_INFO_CLEAR_FLAG (node, PT_NAME_INFO_IN_GROUP_HAVING | PT_NAME_INFO_GROUP_HAVING_ALIAS);
     }
   else if (PT_IS_QUERY_NODE_TYPE (node->node_type))
     {
@@ -10946,23 +10947,82 @@ pt_clear_group_having_marks (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 }
 
 /*
- * pt_mark_pt_name () -
+ * pt_is_select_list_alias () - check if a name has the same name as an alias of a select list
+ *   return:
+ *   name(in): PT_NAME
+ *   select_list(in):
+ *
+ * Note: a select list of a multi-column subquery compared to a row value, as in (a, b) IN (SELECT ...), is
+ *       a sequence of the columns (see pt_select_list_to_one_col ()). Its columns keep their aliases there.
+ */
+static bool
+pt_is_select_list_alias (PT_NODE * name, PT_NODE * select_list)
+{
+  PT_NODE *col;
+
+  for (col = select_list; col != NULL; col = col->next)
+    {
+      if (col->alias_print != NULL && intl_identifier_casecmp (name->info.name.original, col->alias_print) == 0)
+	{
+	  return true;
+	}
+
+      if (col->node_type == PT_VALUE && col->type_enum == PT_TYPE_SEQUENCE
+	  && pt_is_select_list_alias (name, col->info.value.data_value.set))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_mark_pt_name () - mark a name in group by/having/order by
  *   return:
  *   parser(in):
  *   node(in/out):
- *   chk_parent(in):
+ *   arg(in): the select list of the query which owns the group by/having/order by
  *   continue_walk(in/out):
+ *
+ * Note: a marked name that is not found in the FROM of its query may be an alias of the select list. It is resolved
+ *       as an alias after name binding (see pt_resolve_group_having_alias_pt_name ()). A marked name with the same
+ *       name as an alias is not looked for in the scopes of outer queries, so that an alias comes before a column of
+ *       an outer query (see pt_bind_name_or_path_in_scope ()).
+ *
+ *       A name in a subquery is not marked: it is bound in the scopes of the subquery and of the outer queries, as a
+ *       name in WHERE, and the aliases are not resolved there. Its own group by/having/order by is marked when
+ *       pt_mark_group_having_pt_name () visits the subquery.
  */
 static PT_NODE *
-pt_mark_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_parent, int *continue_walk)
+pt_mark_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
+  PT_NODE *select_list = (PT_NODE *) arg;
+
   *continue_walk = PT_CONTINUE_WALK;
 
-  if (node == NULL || node->node_type != PT_NAME)
+  if (node == NULL)
     {
       return node;
     }
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  if (node->node_type != PT_NAME)
+    {
+      return node;
+    }
+
   PT_NAME_INFO_SET_FLAG (node, PT_NAME_INFO_IN_GROUP_HAVING);
+
+  if (node->info.name.original != NULL && pt_is_select_list_alias (node, select_list))
+    {
+      PT_NAME_INFO_SET_FLAG (node, PT_NAME_INFO_GROUP_HAVING_ALIAS);
+    }
 
   return node;
 }
@@ -10988,13 +11048,15 @@ pt_mark_group_having_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *chk
   if (node->info.query.q.select.group_by != NULL)
     {
       node->info.query.q.select.group_by =
-	parser_walk_tree (parser, node->info.query.q.select.group_by, pt_mark_pt_name, NULL, NULL, NULL);
+	parser_walk_tree (parser, node->info.query.q.select.group_by, pt_mark_pt_name,
+			  node->info.query.q.select.list, NULL, NULL);
     }
 
   if (node->info.query.q.select.having != NULL)
     {
       node->info.query.q.select.having =
-	parser_walk_tree (parser, node->info.query.q.select.having, pt_mark_pt_name, NULL, NULL, NULL);
+	parser_walk_tree (parser, node->info.query.q.select.having, pt_mark_pt_name,
+			  node->info.query.q.select.list, NULL, NULL);
     }
 
   if (!PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_COLS_SCHEMA | PT_SELECT_FULL_INFO_COLS_SCHEMA))
@@ -11002,7 +11064,8 @@ pt_mark_group_having_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *chk
       if (node->info.query.order_by != NULL)
 	{
 	  node->info.query.order_by =
-	    parser_walk_tree (parser, node->info.query.order_by, pt_mark_pt_name, NULL, NULL, NULL);
+	    parser_walk_tree (parser, node->info.query.order_by, pt_mark_pt_name, node->info.query.q.select.list,
+			      NULL, NULL);
 	}
     }
 
