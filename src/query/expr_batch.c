@@ -454,7 +454,7 @@ struct expr_batch_plan
   int n_aggs;
   EB_KEY *keys;			/* a hash GROUP BY's key columns */
   int n_keys;
-  bool keys_need_read;		/* one of them is not in a cell */
+  bool keys_need_clear;		/* expr_batch_keys_need_clear () */
   EB_SHARE *shared;		/* the filter's shared values (the share registry, in its order) */
   int n_shared;
   int n_shared_rows;		/* of them, the ones a term computes per row (they have a vector) */
@@ -4055,7 +4055,7 @@ eb_build_gby (EB_BUILD * b)
       plan->keys[k].domain = loc.domain;
       plan->keys[k].pr_type = pr_type_from_id (loc.type);
       plan->keys[k].in_cell = qdata_key_type_in_cell ((DB_TYPE) loc.type);
-      plan->keys_need_read |= !plan->keys[k].in_cell;
+      plan->keys_need_clear |= (!plan->keys[k].in_cell && loc.type != DB_TYPE_NUMERIC);
       plan->reprs[0].keys[k].location = loc.location;
       plan->reprs[0].keys[k].position = loc.position;
       plan->reprs[0].keys[k].size = size;
@@ -4293,6 +4293,36 @@ eb_key_cell (DB_TYPE type, const char *p, cubquery::agg_key_cell * cell)
 }
 
 /*
+ * eb_key_string () - the bytes of a VARCHAR or CHAR key column that the record holds as they are
+ *   return: true, or false for one to be read as a value: compressed, empty (oracle_style_empty_string), or an
+ *	     internal LOB's marker
+ *   p(in): the column's bytes in the record
+ *   len(in): how many
+ *   str(out), size(out): the string
+ */
+static inline bool
+eb_key_string (const char *p, int len, const char **str, int *size)
+{
+  const int prefix = OR_GET_BYTE (p);
+
+  if (prefix < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+    {
+      *str = p + OR_BYTE_SIZE;
+      *size = prefix;
+    }
+  else
+    {
+      if (len < OR_BYTE_SIZE + 2 * OR_INT_SIZE || OR_GET_INT (p + OR_BYTE_SIZE) != 0)
+	{
+	  return false;
+	}
+      *str = p + OR_BYTE_SIZE + 2 * OR_INT_SIZE;
+      *size = OR_GET_INT (p + OR_BYTE_SIZE + OR_INT_SIZE);
+    }
+  return *size > 0 && *size <= len - (int) (*str - p);
+}
+
+/*
  * expr_batch_key_load () - the GROUP BY key of a row, and its hash
  *   return: NO_ERROR, or the error a read raises
  *   plan(in), batch(in): the chunk
@@ -4315,6 +4345,7 @@ expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int
       OR_BUF buf;
 
       col->type = (DB_TYPE) key->type;
+      col->str = NULL;
       if (p == NULL)
 	{
 	  col->cell.bits = 0;
@@ -4331,6 +4362,15 @@ expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int
 	  h = mht_combinehash64 (h, eb_key_cell (col->type, p, &col->cell));
 	  continue;
 	}
+      if (TP_IS_CHAR_TYPE (key->type) && eb_key_string (p, len, &col->str, &col->size))
+	{
+	  col->domain = key->domain;
+	  /* as mht_valhash64 () hashes the string */
+	  h =
+	    mht_combinehash64 (h, mht_mixhash64 (MHT2STR_COLL (key->collation, (unsigned char *) col->str, col->size)));
+	  continue;
+	}
+      col->str = NULL;
       or_init (&buf, (char *) p, len);
       rc = key->pr_type->data_readval (&buf, &col->value, key->domain, len, false, NULL, 0);
       if (rc != NO_ERROR)
@@ -4338,7 +4378,7 @@ expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int
 	  db_make_null (&col->value);
 	  while (--k >= 0)
 	    {
-	      if (!plan->keys[k].in_cell)
+	      if (!plan->keys[k].in_cell && cols[k].str == NULL)
 		{
 		  pr_clear_value (&cols[k].value);
 		}
@@ -4364,7 +4404,7 @@ expr_batch_key_clear (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * c
 
   for (k = 0; k < plan->n_keys; k++)
     {
-      if (!plan->keys[k].in_cell)
+      if (!plan->keys[k].in_cell && cols[k].str == NULL)
 	{
 	  pr_clear_value (&cols[k].value);
 	}
@@ -4372,38 +4412,14 @@ expr_batch_key_clear (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * c
 }
 
 /*
- * expr_batch_keys_need_read () - whether a key column is of a type that is not in a cell
- *   return: true when one is
+ * expr_batch_keys_need_clear () - whether a loaded key may hold memory of its own
+ *   return: true when it may
  *   plan(in): the plan
  */
 bool
-expr_batch_keys_need_read (const EXPR_BATCH_PLAN * plan)
+expr_batch_keys_need_clear (const EXPR_BATCH_PLAN * plan)
 {
-  return plan->keys_need_read;
-}
-
-/*
- * expr_batch_key_same_bytes () - whether the keys of two rows of the chunk have the same bytes
- *   return: true when they have
- *   plan(in), batch(in): the chunk
- *   r1(in), r2(in): the rows
- */
-bool
-expr_batch_key_same_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r1, int r2)
-{
-  int k, len1, len2;
-
-  for (k = 0; k < plan->n_keys; k++)
-    {
-      const char *p1 = eb_key_column (plan, batch, r1, k, &len1);
-      const char *p2 = eb_key_column (plan, batch, r2, k, &len2);
-
-      if ((p1 == NULL) != (p2 == NULL) || (p1 != NULL && (len1 != len2 || memcmp (p1, p2, len1) != 0)))
-	{
-	  return false;
-	}
-    }
-  return true;
+  return plan->keys_need_clear;
 }
 
 /* ---------------------------------------------------------------------------------------- */

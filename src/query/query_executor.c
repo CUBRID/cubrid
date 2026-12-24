@@ -18306,8 +18306,7 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
 			       EXPR_BATCH * batch)
 {
   AGGREGATE_HASH_CONTEXT *ctx = st->xasl->proc.buildlist.agg_hash_context;
-  const bool by_bytes = expr_batch_keys_need_read (plan);
-  AGG_GROUP *group = NULL;	/* the last row's, or NULL: unknown */
+  const bool need_clear = expr_batch_keys_need_clear (plan);
   INT64 next_check;		/* the tuple count of the next selectivity check */
   unsigned int hash = 0;
   int j, rc;
@@ -18337,19 +18336,17 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
   for (j = 0; j < batch->n_sel; j++)
     {
       const int r = batch->sel[j];
+      AGG_GROUP *group;
 
-      if (group == NULL || !by_bytes || !expr_batch_key_same_bytes (plan, batch, r, batch->sel[j - 1]))
+      rc = expr_batch_key_load (plan, batch, r, st->key, &hash);
+      if (rc != NO_ERROR)
 	{
-	  rc = expr_batch_key_load (plan, batch, r, st->key, &hash);
-	  if (rc != NO_ERROR)
-	    {
-	      return rc;
-	    }
-	  group = qdata_group_table_find_columns (ctx->hash_table, st->key, hash);
-	  if (by_bytes)
-	    {
-	      expr_batch_key_clear (plan, st->key);
-	    }
+	  return rc;
+	}
+      group = qdata_group_table_find_columns (ctx->hash_table, st->key, hash);
+      if (need_clear)
+	{
+	  expr_batch_key_clear (plan, st->key);
 	}
       if (group != NULL)
 	{

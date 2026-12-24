@@ -4332,6 +4332,33 @@ qdata_group_key_cell_same (const agg_group_slab *slab, agg_group *group, int k, 
 }
 
 /*
+ * qdata_value_same_bytes () - whether two values have the same bytes, which makes them equal
+ *   return: true when they have; equal values may differ in bytes, and only a few types are looked at
+ *   v1(in), v2(in): the values
+ */
+static inline bool
+qdata_value_same_bytes (const DB_VALUE *v1, const DB_VALUE *v2)
+{
+  if (DB_IS_NULL (v1) || DB_IS_NULL (v2) || DB_VALUE_DOMAIN_TYPE (v1) != DB_VALUE_DOMAIN_TYPE (v2))
+    {
+      return false;
+    }
+  switch (DB_VALUE_DOMAIN_TYPE (v1))
+    {
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+      return (v1->data.ch.medium.size >= 0 && v1->data.ch.medium.size == v2->data.ch.medium.size
+	      && memcmp (v1->data.ch.medium.buf, v2->data.ch.medium.buf, v1->data.ch.medium.size) == 0);
+    case DB_TYPE_NUMERIC:
+      return (v1->domain.numeric_info.scale == v2->domain.numeric_info.scale
+	      && v1->domain.numeric_info.is_value_negative == v2->domain.numeric_info.is_value_negative
+	      && memcmp (db_locate_numeric (v1), db_locate_numeric (v2), DB_NUMERIC_BUF_SIZE) == 0);
+    default:
+      return false;
+    }
+}
+
+/*
  * qdata_group_key_value_same () - whether a group's key value equals a value, as qdata_agg_hkey_compare () finds them
  *   return: true when it does
  *   slab(in): the slab
@@ -4342,8 +4369,63 @@ qdata_group_key_cell_same (const agg_group_slab *slab, agg_group *group, int k, 
 static inline bool
 qdata_group_key_value_same (const agg_group_slab *slab, agg_group *group, int k, const DB_VALUE *value)
 {
-  return domain_compare_in_domain (slab->view_key.compares[k], qdata_group_key_value (slab, group, k), value, 0, 1)
-	 == DB_EQ;
+  const DB_VALUE *mine = qdata_group_key_value (slab, group, k);
+
+  if (qdata_value_same_bytes (mine, value))
+    {
+      assert (domain_compare_in_domain (slab->view_key.compares[k], mine, value, 0, 1) == DB_EQ);
+      return true;
+    }
+  return domain_compare_in_domain (slab->view_key.compares[k], mine, value, 0, 1) == DB_EQ;
+}
+
+/*
+ * qdata_key_column_string () - the value of a string column the record holds as it is
+ *   return:
+ *   col(in): the column
+ *   value(out): the value; it points into the record
+ */
+static void
+qdata_key_column_string (const agg_key_column *col, DB_VALUE *value)
+{
+  const tp_domain *domain = col->domain;
+
+  if (col->type == DB_TYPE_CHAR)
+    {
+      db_make_char (value, domain->precision, col->str, col->size, TP_DOMAIN_CODESET (domain),
+		    TP_DOMAIN_COLLATION (domain));
+    }
+  else
+    {
+      db_make_varchar (value, domain->precision, col->str, col->size, TP_DOMAIN_CODESET (domain),
+		       TP_DOMAIN_COLLATION (domain));
+    }
+}
+
+/*
+ * qdata_group_key_string_same () - qdata_group_key_value_same () for a string column the record holds as it is
+ *   return: true when the group's key value equals the string
+ *   slab(in): the slab
+ *   group(in): the group
+ *   k(in): the key column
+ *   col(in): the string's column
+ */
+static inline bool
+qdata_group_key_string_same (const agg_group_slab *slab, agg_group *group, int k, const agg_key_column *col)
+{
+  const DB_VALUE *mine = qdata_group_key_value (slab, group, k);
+  DB_VALUE value;
+
+#if defined (NDEBUG)
+  if (!DB_IS_NULL (mine) && DB_VALUE_DOMAIN_TYPE (mine) == col->type && mine->data.ch.medium.size == col->size
+      && memcmp (mine->data.ch.medium.buf, col->str, col->size) == 0)
+    {
+      return true;
+    }
+#endif
+  /* a debug build makes the value for each row, and qdata_group_key_value_same () checks the bytes' answer */
+  qdata_key_column_string (col, &value);
+  return qdata_group_key_value_same (slab, group, k, &value);
 }
 
 /*
@@ -4425,6 +4507,7 @@ qdata_group_table_find_columns (const agg_group_table *table, const agg_key_colu
       for (int k = 0; k < table->slab->n_keys; k++)
 	{
 	  DB_VALUE value;
+	  const DB_VALUE *v = &value;
 
 	  assert (table->slab->keys[k].cell_type
 		  == (qdata_key_type_in_cell (cols[k].type) ? cols[k].type : DB_TYPE_NULL));
@@ -4432,8 +4515,15 @@ qdata_group_table_find_columns (const agg_group_table *table, const agg_key_colu
 	    {
 	      qdata_key_cell_get (cols[k].type, &cols[k].cell, &value);
 	    }
-	  h = mht_combinehash64 (h, mht_valhash64 (table->slab->keys[k].cell_type != DB_TYPE_NULL
-				 ? &value : &cols[k].value));
+	  else if (cols[k].str != NULL)
+	    {
+	      qdata_key_column_string (&cols[k], &value);
+	    }
+	  else
+	    {
+	      v = &cols[k].value;
+	    }
+	  h = mht_combinehash64 (h, mht_valhash64 (v));
 	}
       assert (hash == mht_foldhash64_to_32 (h));
     }
@@ -4444,6 +4534,8 @@ qdata_group_table_find_columns (const agg_group_table *table, const agg_key_colu
       {
 	if ((slab->keys[k].cell_type != DB_TYPE_NULL)
 	    ? !qdata_group_key_cell_same (slab, group, k, &cols[k].cell)
+	    : (cols[k].str != NULL)
+	    ? !qdata_group_key_string_same (slab, group, k, &cols[k])
 	    : !qdata_group_key_value_same (slab, group, k, &cols[k].value))
 	  {
 	    return false;

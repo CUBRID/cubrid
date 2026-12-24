@@ -85,8 +85,11 @@ namespace cubquery
   struct agg_key_column
   {
     DB_TYPE type;
+    int size;
+    const char *str;		/* the size bytes of a string the record holds as it is, or NULL */
+    const tp_domain *domain;	/* the string's */
     agg_key_cell cell;		/* of a type in a cell */
-    db_value value;		/* of any other */
+    db_value value;		/* of any other column without str */
   };
 
   /* A group in the table's slab: this header, its key's cells and values, then the accumulators, the values and the
