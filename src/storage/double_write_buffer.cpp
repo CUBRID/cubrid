@@ -2603,10 +2603,13 @@ start:
 	      /* Nobody else may flush the block I wait for: its flush may have failed, and every block may be full.
 	       * Flush the full blocks in order. */
 	      waited_block_version = ATOMIC_INC_64 (&dwb_Global.blocks[current_block_no].version, 0ULL);
+	      /* Keep the error of the flush only if I return it. */
+	      er_stack_push ();
 	      error_code = dwb_flush_full_blocks_in_order (thread_p);
 	      if (!dwb_is_block_flush_pending (current_block_no, waited_block_version))
 		{
 		  /* The block I wait for was flushed. An error of a later block is not mine. */
+		  er_stack_pop ();
 		  error_code = NO_ERROR;
 		  goto start;
 		}
@@ -2615,8 +2618,11 @@ start:
 		{
 		  /* The block I wait for is not flushed, because the flush of the oldest full block failed again. The
 		   * position was not advanced. */
-		  return dwb_set_flush_error (error_code);
+		  error_code = dwb_set_flush_error (error_code);
+		  er_stack_pop_and_keep_error ();
+		  return error_code;
 		}
+	      er_stack_pop ();
 
 	      if (dwb_is_failed_flush_retry_failed (&failed_flush_watch))
 		{
@@ -3085,14 +3091,19 @@ dwb_add_page (THREAD_ENTRY *thread_p, FILEIO_PAGE *io_page_p, VPID *vpid, bool e
    * Flush the full blocks in the order they were filled, from next block to flush. A block whose flush failed is
    * retried before the blocks after it, so an older page image never overwrites a newer one.
    */
+  /* Keep the error of the flush only if I return it. */
+  er_stack_push ();
   error_code = dwb_flush_full_blocks_in_order (thread_p);
   if (error_code != NO_ERROR && dwb_is_block_flush_pending (block->block_no, block_version))
     {
       dwb_log_error ("Can't flush the full blocks, my block = %d having version %llu\n", block->block_no,
 		     (unsigned long long) block_version);
 
-      return dwb_set_flush_error (error_code);
+      error_code = dwb_set_flush_error (error_code);
+      er_stack_pop_and_keep_error ();
+      return error_code;
     }
+  er_stack_pop ();
 
   /* My block was flushed, or it is left full for the thread that flushes the full blocks in order. Its pages can be
    * read from DWB meanwhile. An error of a later block is not mine. */
@@ -3914,18 +3925,32 @@ check_flushed_blocks:
 
   assert (initial_block_no >= 0);
 
+  current_position_with_flags = ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL);
+  if (!DWB_NOT_CREATED_OR_MODIFYING (current_position_with_flags)
+      && !dwb_is_block_flush_pending (initial_block_no, initial_block_version))
+    {
+      /* The initial block was flushed, even if it was filled again. Check this before flushing the blocks of the
+       * other threads below. */
+      initial_block = &dwb_Global.blocks[initial_block_no];
+      goto wait_for_file_sync_helper_block;
+    }
+
   if (!dwb_is_flush_block_daemon_available ())
     {
       /* Nobody else may flush a full block: the flush of the block that filled it may have failed. Flush the full
-       * blocks in order. */
+       * blocks in order. Keep the error of the flush only if I return it. */
+      er_stack_push ();
       error_code = dwb_flush_full_blocks_in_order (thread_p);
       if (error_code != NO_ERROR && dwb_is_block_flush_pending (initial_block_no, initial_block_version))
 	{
 	  /* The block I wait for is still not flushed. Give up instead of waiting forever. */
 	  dwb_log_error ("dwb_flush_force : Error %d while flushing the full blocks = %llu\n",
 			 error_code, (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
-	  return dwb_set_flush_error (error_code);
+	  error_code = dwb_set_flush_error (error_code);
+	  er_stack_pop_and_keep_error ();
+	  return error_code;
 	}
+      er_stack_pop ();
       error_code = NO_ERROR;
 
       if (dwb_is_failed_flush_retry_failed (&failed_flush_watch)
@@ -4025,11 +4050,14 @@ check_flushed_blocks:
       /* The system didn't advanced, add null pages to force flush block. */
       dwb_slot = NULL;
 
+      /* Keep the error of adding the page only if I return it. */
+      er_stack_push ();
       error_code = dwb_add_page (thread_p, iopage, &null_vpid, false, &dwb_slot);
       if (error_code != NO_ERROR && !dwb_is_flush_block_daemon_available ()
 	  && !dwb_is_block_flush_pending (initial_block_no, initial_block_version))
 	{
 	  /* The block I wait for was flushed. An error of a later block is not mine. */
+	  er_stack_pop ();
 	  error_code = NO_ERROR;
 	  dwb_slot = NULL;
 	  goto check_flushed_blocks;
@@ -4038,9 +4066,12 @@ check_flushed_blocks:
 	{
 	  dwb_log_error ("dwb_flush_force : Error %d while adding page = %llu\n",
 			 error_code, (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+	  er_stack_pop_and_keep_error ();
 	  return error_code;
 	}
-      else if (dwb_slot == NULL)
+      er_stack_pop ();
+
+      if (dwb_slot == NULL)
 	{
 	  /* DWB was disabled meanwhile. Let the caller synchronize permanent volumes. */
 	  assert (dwb_Global.file_sync_helper_block == NULL);
