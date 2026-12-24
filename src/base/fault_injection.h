@@ -98,7 +98,7 @@ typedef enum
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP = 500001,
   FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD = 500002,	/* hold a checkpoint after its start LSA is fixed */
-  FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID = 500003,	/* (FI_INSERTED only) copylogdb starts every archive with the
+  FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID = 500006,	/* (FI_INSERTED only) copylogdb starts every archive with the
 							 * current page id of its background archive file NULL */
 
   /* DBLINK 2PC RECOVERY */
