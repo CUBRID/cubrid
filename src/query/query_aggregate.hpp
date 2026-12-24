@@ -73,8 +73,24 @@ namespace cubquery
 				 * read it.  Other keys (rebuilt or loaded) leave it stale */
   };
 
-  /* A group in the table's slab: this header, its key values, then the accumulators, the values and the first tuple
-   * the slab's layout gives it (agg_group_slab) */
+  /* A key value of a fixed-width type (qdata_key_type_in_cell ()), as a group keeps it: an integer or a date and time
+   * type as a 64-bit integer, a FLOAT or a DOUBLE as its own bits.  A NULL's bits are 0. */
+  struct agg_key_cell
+  {
+    UINT64 bits;
+    bool is_null;
+  };
+
+  /* a key column of a row the page batch looks up (expr_batch_key_load ()) */
+  struct agg_key_column
+  {
+    DB_TYPE type;
+    agg_key_cell cell;		/* of a type in a cell */
+    db_value value;		/* of any other */
+  };
+
+  /* A group in the table's slab: this header, its key's cells and values, then the accumulators, the values and the
+   * first tuple the slab's layout gives it (agg_group_slab) */
   struct agg_group
   {
     unsigned int hash;		/* its key's */
@@ -178,6 +194,7 @@ namespace cubquery
 using AGGREGATE_HASH_VALUE = cubquery::aggregate_hash_value;
 using AGGREGATE_HASH_KEY = cubquery::aggregate_hash_key;
 using AGG_GROUP = cubquery::agg_group;
+using AGG_KEY_COLUMN = cubquery::agg_key_column;
 using AGGREGATE_HASH_CONTEXT = cubquery::aggregate_hash_context;
 using HIERARCHY_AGGREGATE_HELPER = cubquery::hierarchy_aggregate_helper;
 
@@ -239,9 +256,9 @@ DB_VALUE_COMPARE_RESULT qdata_agg_hkey_compare (cubquery::aggregate_hash_key *ck
 int qdata_agg_hkey_eq (const void *key1, const void *key2);
 void qdata_load_agg_hvalue_in_agg_list (cubquery::aggregate_hash_value *value, cubxasl::aggregate_list_node *agg_list,
 					bool copy_vals);
-/* A hash GROUP BY's groups as blocks of one size, carved from large chunks: a group's header, its key values, the
- * accumulators and values its aggregates need, and a first tuple up to inline_cap bytes -- one allocation, given back
- * to a free list when the table lets the group go (an eviction).  What an aggregate needs is settled once, when the
+/* A hash GROUP BY's groups as blocks of one size, carved from large chunks: a group's header, its key (a cell or a
+ * DB_VALUE a column), the accumulators and values its aggregates need, and a first tuple up to inline_cap bytes -- one
+ * allocation, given back to a free list when the table lets the group go (an eviction).  What an aggregate needs is settled once, when the
  * slab is made: one that shares another's accumulator has none (cells[]), COUNT and a SUM/AVG in a typed accumulator
  * have no value, and only the variance family has a second one.  The chunks are on the process heap (malloc), not the
  * thread's private heap: they live as long as the context that made them, so the slab holds the table's peak group
@@ -265,6 +282,8 @@ void qdata_group_table_clear (cubthread::entry *thread_p, cubquery::agg_group_ta
 void qdata_group_table_destroy (cubthread::entry *thread_p, cubquery::agg_group_table *table);
 cubquery::agg_group *qdata_group_table_find (const cubquery::agg_group_table *table,
     const cubquery::aggregate_hash_key *key);
+cubquery::agg_group *qdata_group_table_find_columns (const cubquery::agg_group_table *table,
+    const cubquery::agg_key_column *cols, unsigned int hash);
 int qdata_group_table_put (cubthread::entry *thread_p, cubquery::agg_group_table *table, cubquery::agg_group *group);
 void qdata_group_table_remove (cubthread::entry *thread_p, cubquery::agg_group_table *table,
 			       cubquery::agg_group *group);
@@ -272,6 +291,31 @@ void qdata_group_table_measure (cubquery::agg_group_table *table, cubquery::agg_
 UINT64 qdata_group_table_bytes (const cubquery::agg_group_table *table);
 UINT64 qdata_group_table_group_bytes (const cubquery::agg_group_table *table);
 UINT64 qdata_group_table_growth (const cubquery::agg_group_table *table);
+
+/*
+ * qdata_key_type_in_cell () - whether a group keeps the key values of a type in a cell (agg_key_cell)
+ *   return: true when it does
+ *   type(in): the type
+ */
+inline bool
+qdata_key_type_in_cell (DB_TYPE type)
+{
+  switch (type)
+    {
+    case DB_TYPE_SHORT:
+    case DB_TYPE_INTEGER:
+    case DB_TYPE_BIGINT:
+    case DB_TYPE_DATE:
+    case DB_TYPE_TIME:
+    case DB_TYPE_TIMESTAMP:
+    case DB_TYPE_DATETIME:
+    case DB_TYPE_FLOAT:
+    case DB_TYPE_DOUBLE:
+      return true;
+    default:
+      return false;
+    }
+}
 
 /*
  * qdata_group_table_at () - the group of a number

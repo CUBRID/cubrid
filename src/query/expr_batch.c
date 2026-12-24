@@ -74,6 +74,7 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "qfile_tuple_layout.h"
+#include "query_aggregate.hpp"
 #include "query_hash_join.h"
 #include "query_opfunc.h"
 #include "query_sum_accumulator.h"
@@ -270,6 +271,7 @@ struct eb_key
   int size;			/* fixed: bytes */
   unsigned char is_fixed;
   unsigned char type;		/* DB_TYPE on disk */
+  bool in_cell;			/* qdata_key_type_in_cell () */
   int precision;		/* the domain's */
   int scale;
   int collation;
@@ -452,7 +454,7 @@ struct expr_batch_plan
   int n_aggs;
   EB_KEY *keys;			/* a hash GROUP BY's key columns */
   int n_keys;
-  bool keys_need_read;		/* one of them is not an integer */
+  bool keys_need_read;		/* one of them is not in a cell */
   EB_SHARE *shared;		/* the filter's shared values (the share registry, in its order) */
   int n_shared;
   int n_shared_rows;		/* of them, the ones a term computes per row (they have a vector) */
@@ -4052,7 +4054,8 @@ eb_build_gby (EB_BUILD * b)
       plan->keys[k].codeset = loc.codeset;
       plan->keys[k].domain = loc.domain;
       plan->keys[k].pr_type = pr_type_from_id (loc.type);
-      plan->keys_need_read |= (loc.type != DB_TYPE_SHORT && loc.type != DB_TYPE_INTEGER && loc.type != DB_TYPE_BIGINT);
+      plan->keys[k].in_cell = qdata_key_type_in_cell ((DB_TYPE) loc.type);
+      plan->keys_need_read |= !plan->keys[k].in_cell;
       plan->reprs[0].keys[k].location = loc.location;
       plan->reprs[0].keys[k].position = loc.position;
       plan->reprs[0].keys[k].size = size;
@@ -4224,15 +4227,81 @@ eb_key_column (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, in
 }
 
 /*
+ * eb_key_cell () - the cell of a key column that is not NULL on disk
+ *   return: its hash, as mht_valhash64 () hashes the value
+ *   type(in): the column's type
+ *   p(in): its bytes in the record
+ *   cell(out): the cell
+ */
+static inline UINT64
+eb_key_cell (DB_TYPE type, const char *p, cubquery::agg_key_cell * cell)
+{
+  INT64 i;
+  UINT32 u;
+  float f;
+  double d;
+
+  cell->is_null = false;
+  switch (type)
+    {
+    case DB_TYPE_SHORT:
+      i = OR_GET_SHORT (p);
+      cell->bits = (UINT64) i;
+      return mht_hash_int64 (i);
+    case DB_TYPE_INTEGER:
+      i = OR_GET_INT (p);
+      cell->bits = (UINT64) i;
+      return mht_hash_int64 (i);
+    case DB_TYPE_BIGINT:
+      OR_GET_BIGINT (p, &i);
+      cell->bits = (UINT64) i;
+      return mht_hash_int64 (i);
+    case DB_TYPE_DATE:
+    case DB_TYPE_TIME:
+    case DB_TYPE_TIMESTAMP:
+      u = OR_GET_INT (p);
+      cell->bits = u;
+      return mht_mixhash64 (cell->bits);
+    case DB_TYPE_DATETIME:
+      {
+	DB_DATETIME datetime;
+
+	OR_GET_DATETIME (p, &datetime);
+	if (DATETIME_IS_NULL (&datetime))
+	  {
+	    cell->bits = 0;
+	    cell->is_null = true;
+	    return 0;
+	  }
+	cell->bits = ((UINT64) datetime.date << 32) | datetime.time;
+	return mht_mixhash64 (cell->bits);
+      }
+    case DB_TYPE_FLOAT:
+      OR_GET_FLOAT (p, &f);
+      cell->bits = 0;
+      memcpy (&cell->bits, &f, sizeof (f));
+      return mht_hash_double (f);
+    case DB_TYPE_DOUBLE:
+      OR_GET_DOUBLE (p, &d);
+      memcpy (&cell->bits, &d, sizeof (d));
+      return mht_hash_double (d);
+    default:
+      assert (false);
+      cell->bits = 0;
+      return 0;
+    }
+}
+
+/*
  * expr_batch_key_load () - the GROUP BY key of a row, and its hash
  *   return: NO_ERROR, or the error a read raises
  *   plan(in), batch(in): the chunk
  *   r(in): the row
- *   vals(out): the key's values
+ *   cols(out): the key's columns
  *   hash(out): qdata_hash_agg_hkey () of them
  */
 int
-expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, DB_VALUE * const *vals,
+expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, cubquery::agg_key_column * cols,
 		     unsigned int *hash)
 {
   UINT64 h = 0;
@@ -4242,46 +4311,41 @@ expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int
     {
       const EB_KEY *key = &plan->keys[k];
       const char *p = eb_key_column (plan, batch, r, k, &len);
-      DB_VALUE *val = vals[k];
-      INT64 bi;
+      cubquery::agg_key_column * col = &cols[k];
       OR_BUF buf;
 
+      col->type = (DB_TYPE) key->type;
       if (p == NULL)
 	{
-	  db_make_null (val);
+	  col->cell.bits = 0;
+	  col->cell.is_null = true;
+	  if (!key->in_cell)
+	    {
+	      db_make_null (&col->value);
+	    }
 	  h = mht_combinehash64 (h, 0);	/* as mht_valhash64 () hashes a NULL */
 	  continue;
 	}
-      switch (key->type)
+      if (key->in_cell)
 	{
-	case DB_TYPE_SHORT:
-	  db_make_short (val, OR_GET_SHORT (p));
-	  h = mht_combinehash64 (h, mht_hash_int64 (db_get_short (val)));
-	  break;
-	case DB_TYPE_INTEGER:
-	  db_make_int (val, OR_GET_INT (p));
-	  h = mht_combinehash64 (h, mht_hash_int64 (db_get_int (val)));
-	  break;
-	case DB_TYPE_BIGINT:
-	  OR_GET_BIGINT (p, &bi);
-	  db_make_bigint (val, bi);
-	  h = mht_combinehash64 (h, mht_hash_int64 (bi));
-	  break;
-	default:
-	  or_init (&buf, (char *) p, len);
-	  rc = key->pr_type->data_readval (&buf, val, key->domain, len, false, NULL, 0);
-	  if (rc != NO_ERROR)
-	    {
-	      db_make_null (val);
-	      while (--k >= 0)
-		{
-		  pr_clear_value (vals[k]);
-		}
-	      return rc;
-	    }
-	  h = mht_combinehash64 (h, mht_valhash64 (val));
-	  break;
+	  h = mht_combinehash64 (h, eb_key_cell (col->type, p, &col->cell));
+	  continue;
 	}
+      or_init (&buf, (char *) p, len);
+      rc = key->pr_type->data_readval (&buf, &col->value, key->domain, len, false, NULL, 0);
+      if (rc != NO_ERROR)
+	{
+	  db_make_null (&col->value);
+	  while (--k >= 0)
+	    {
+	      if (!plan->keys[k].in_cell)
+		{
+		  pr_clear_value (&cols[k].value);
+		}
+	    }
+	  return rc;
+	}
+      h = mht_combinehash64 (h, mht_valhash64 (&col->value));
     }
   *hash = mht_foldhash64_to_32 (h);
   return NO_ERROR;
@@ -4291,21 +4355,24 @@ expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int
  * expr_batch_key_clear () - give back what a loaded key's values hold
  *   return:
  *   plan(in): the plan
- *   vals(in): the values
+ *   cols(in): the key's columns
  */
 void
-expr_batch_key_clear (const EXPR_BATCH_PLAN * plan, DB_VALUE * const *vals)
+expr_batch_key_clear (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * cols)
 {
   int k;
 
   for (k = 0; k < plan->n_keys; k++)
     {
-      pr_clear_value (vals[k]);
+      if (!plan->keys[k].in_cell)
+	{
+	  pr_clear_value (&cols[k].value);
+	}
     }
 }
 
 /*
- * expr_batch_keys_need_read () - whether a key column is of another type than an integer
+ * expr_batch_keys_need_read () - whether a key column is of a type that is not in a cell
  *   return: true when one is
  *   plan(in): the plan
  */

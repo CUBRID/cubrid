@@ -3400,6 +3400,12 @@ struct agg_slab_func
   int shared_from;		/* aggregate_accumulator::shared_from when the slab was made */
 };
 
+struct agg_slab_key
+{
+  int off;			/* the column's place in a block */
+  DB_TYPE cell_type;		/* the type of the values in its cell, or DB_TYPE_NULL: it keeps a DB_VALUE */
+};
+
 struct agg_group_slab
 {
   size_t block_size;
@@ -3412,19 +3418,181 @@ struct agg_group_slab
   int n_chunks;
   size_t n_carved;		/* blocks ever taken from the chunks: a freed one is taken again first */
   size_t n_live;
-  size_t off_accs, off_vals, off_tuple;	/* the key values follow the header */
+  size_t off_accs, off_vals, off_tuple;	/* the key follows the header */
   HL_HEAPID heap;		/* the blocks (db_fixed_alloc ()) */
+  agg_slab_key *keys;
   short *cells;			/* by aggregate, its accumulator's place in a block, or -1 */
   agg_slab_func *funcs;
+  DB_VALUE *view_cells;		/* a key column each: the values of the view's cells */
   DB_VALUE *scratch;		/* two an aggregate: the values that have no place in a block point here */
   aggregate_hash_key view_key;	/* one group at a time as the lists and the output take it (qdata_group_view ()) */
   aggregate_hash_value view_value;
 };
 
-static inline DB_VALUE *
-qdata_group_keys (agg_group *group)
+static inline agg_key_cell *
+qdata_group_key_cell (const agg_group_slab *slab, agg_group *group, int k)
 {
-  return (DB_VALUE *) (group + 1);
+  assert (slab->keys[k].cell_type != DB_TYPE_NULL);
+  return (agg_key_cell *) ((char *) group + slab->keys[k].off);
+}
+
+static inline DB_VALUE *
+qdata_group_key_value (const agg_group_slab *slab, agg_group *group, int k)
+{
+  assert (slab->keys[k].cell_type == DB_TYPE_NULL);
+  return (DB_VALUE *) ((char *) group + slab->keys[k].off);
+}
+
+/*
+ * qdata_key_cell_set () - the cell of a value
+ *   return:
+ *   type(in): the key column's type
+ *   value(in): the value, of that type or NULL
+ *   cell(out): the cell
+ */
+static inline void
+qdata_key_cell_set (DB_TYPE type, const DB_VALUE *value, agg_key_cell *cell)
+{
+  cell->bits = 0;
+  cell->is_null = DB_IS_NULL (value);
+  if (cell->is_null)
+    {
+      return;
+    }
+  assert (DB_VALUE_DOMAIN_TYPE (value) == type);
+  switch (type)
+    {
+    case DB_TYPE_SHORT:
+      cell->bits = (UINT64) (INT64) db_get_short (value);
+      break;
+    case DB_TYPE_INTEGER:
+      cell->bits = (UINT64) (INT64) db_get_int (value);
+      break;
+    case DB_TYPE_BIGINT:
+      cell->bits = (UINT64) db_get_bigint (value);
+      break;
+    case DB_TYPE_DATE:
+      cell->bits = *db_get_date (value);
+      break;
+    case DB_TYPE_TIME:
+      cell->bits = *db_get_time (value);
+      break;
+    case DB_TYPE_TIMESTAMP:
+      cell->bits = *db_get_timestamp (value);
+      break;
+    case DB_TYPE_DATETIME:
+      cell->bits = ((UINT64) db_get_datetime (value)->date << 32) | db_get_datetime (value)->time;
+      break;
+    case DB_TYPE_FLOAT:
+      memcpy (&cell->bits, &value->data.f, sizeof (float));
+      break;
+    case DB_TYPE_DOUBLE:
+      memcpy (&cell->bits, &value->data.d, sizeof (double));
+      break;
+    default:
+      assert (false);
+      break;
+    }
+}
+
+/*
+ * qdata_key_cell_get () - the value of a cell
+ *   return:
+ *   type(in): the key column's type
+ *   cell(in): the cell
+ *   value(out): the value
+ */
+static void
+qdata_key_cell_get (DB_TYPE type, const agg_key_cell *cell, DB_VALUE *value)
+{
+  DB_DATETIME datetime;
+  DB_DATE date;
+  DB_TIME time;
+  float f;
+  double d;
+
+  if (cell->is_null)
+    {
+      db_value_domain_init (value, type, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
+      return;
+    }
+  switch (type)
+    {
+    case DB_TYPE_SHORT:
+      db_make_short (value, (short) (INT64) cell->bits);
+      break;
+    case DB_TYPE_INTEGER:
+      db_make_int (value, (int) (INT64) cell->bits);
+      break;
+    case DB_TYPE_BIGINT:
+      db_make_bigint (value, (INT64) cell->bits);
+      break;
+    case DB_TYPE_DATE:
+      date = (DB_DATE) cell->bits;
+      db_value_put_encoded_date (value, &date);
+      break;
+    case DB_TYPE_TIME:
+      time = (DB_TIME) cell->bits;
+      db_value_put_encoded_time (value, &time);
+      break;
+    case DB_TYPE_TIMESTAMP:
+      db_make_timestamp (value, (DB_TIMESTAMP) cell->bits);
+      break;
+    case DB_TYPE_DATETIME:
+      datetime.date = (unsigned int) (cell->bits >> 32);
+      datetime.time = (unsigned int) cell->bits;
+      db_make_datetime (value, &datetime);
+      break;
+    case DB_TYPE_FLOAT:
+      memcpy (&f, &cell->bits, sizeof (f));
+      db_make_float (value, f);
+      break;
+    case DB_TYPE_DOUBLE:
+      memcpy (&d, &cell->bits, sizeof (d));
+      db_make_double (value, d);
+      break;
+    default:
+      assert (false);
+      db_make_null (value);
+      break;
+    }
+}
+
+/*
+ * qdata_key_cell_same () - whether two cells' values are equal, as their type's comparison finds them
+ *   return: true when they are; two NULLs are
+ *   type(in): the key column's type
+ *   a(in), b(in): the cells
+ */
+static inline bool
+qdata_key_cell_same (DB_TYPE type, const agg_key_cell *a, const agg_key_cell *b)
+{
+  if (a->bits == b->bits)
+    {
+      return a->is_null == b->is_null;
+    }
+  if (a->is_null || b->is_null)
+    {
+      return false;
+    }
+  /* other bits: 0.0 and -0.0 are equal, and so are all NaNs */
+  if (type == DB_TYPE_DOUBLE)
+    {
+      double x, y;
+
+      memcpy (&x, &a->bits, sizeof (x));
+      memcpy (&y, &b->bits, sizeof (y));
+      return x == y || (std::isnan (x) && std::isnan (y));
+    }
+  if (type == DB_TYPE_FLOAT)
+    {
+      float x, y;
+
+      memcpy (&x, &a->bits, sizeof (x));
+      memcpy (&y, &b->bits, sizeof (y));
+      return x == y || (std::isnan (x) && std::isnan (y));
+    }
+  return false;
 }
 
 /*
@@ -3471,7 +3639,8 @@ qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
   int i;
 
   static_assert (sizeof (agg_group) == 32, "a group's header");
-  off = sizeof (agg_group_slab) + (sizeof (DB_VALUE *) * n_keys)
+  static_assert (sizeof (agg_key_cell) == QDATA_SLAB_ALIGNMENT, "a key cell");
+  off = sizeof (agg_group_slab) + (sizeof (DB_VALUE *) + sizeof (DB_VALUE) + sizeof (agg_slab_key)) * n_keys
 	+ (sizeof (cubxasl::aggregate_accumulator) + sizeof (DB_VALUE) * 2 + sizeof (agg_slab_func)
 	   + sizeof (short)) * n_funcs;
   mem = (char *) db_private_alloc (thread_p, off);
@@ -3488,6 +3657,10 @@ qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
   mem += sizeof (cubxasl::aggregate_accumulator) * n_funcs;
   slab->scratch = (DB_VALUE *) mem;
   mem += sizeof (DB_VALUE) * 2 * n_funcs;
+  slab->view_cells = (DB_VALUE *) mem;
+  mem += sizeof (DB_VALUE) * n_keys;
+  slab->keys = (agg_slab_key *) mem;
+  mem += sizeof (agg_slab_key) * n_keys;
   slab->funcs = (agg_slab_func *) mem;
   mem += sizeof (agg_slab_func) * n_funcs;
   slab->cells = (short *) mem;
@@ -3534,7 +3707,16 @@ qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
     }
 
   slab->inline_cap = (inline_cap > 0) ? DB_ALIGN (MAX (inline_cap, (int) sizeof (char *)), MAX_ALIGNMENT) : 0;
-  off = sizeof (agg_group) + sizeof (DB_VALUE) * n_keys;
+  off = sizeof (agg_group);
+  for (i = 0; i < n_keys; i++)
+    {
+      const DB_TYPE type = TP_DOMAIN_TYPE (key->compares[i]);
+      const bool in_cell = qdata_key_type_in_cell (type);
+
+      slab->keys[i].off = (int) off;
+      slab->keys[i].cell_type = in_cell ? type : DB_TYPE_NULL;
+      off += in_cell ? sizeof (agg_key_cell) : sizeof (DB_VALUE);
+    }
   slab->off_accs = off;
   off += sizeof (cubxasl::aggregate_accumulator) * slab->n_cells;
   slab->off_vals = off;
@@ -3639,6 +3821,27 @@ qdata_group_first_tuple (const agg_group_slab *slab, agg_group *group)
 }
 
 /*
+ * qdata_group_clear_key () - free what the first columns of a group's key hold
+ *   return:
+ *   slab(in): the slab
+ *   group(in): the group
+ *   n(in): the columns
+ */
+static void
+qdata_group_clear_key (const agg_group_slab *slab, agg_group *group, int n)
+{
+  int i;
+
+  for (i = 0; i < n; i++)
+    {
+      if (slab->keys[i].cell_type == DB_TYPE_NULL)
+	{
+	  pr_clear_value (qdata_group_key_value (slab, group, i));
+	}
+    }
+}
+
+/*
  * qdata_slab_new_group () - a new group with a copy of a key and room for its first tuple
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY / the copy's error
  *   thread_p(in): thread
@@ -3656,6 +3859,7 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const ag
   DB_VALUE *kv, *vals;
   int i;
 
+  assert (key->val_count == slab->n_keys);
   if (group == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -3663,14 +3867,19 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const ag
   memset (group, 0, sizeof (*group));
   group->hash = key->hash;
   group->batch_mark = -1;
-  kv = qdata_group_keys (group);
   for (i = 0; i < slab->n_keys; i++)
     {
+      if (slab->keys[i].cell_type != DB_TYPE_NULL)
+	{
+	  qdata_key_cell_set (slab->keys[i].cell_type, key->values[i], qdata_group_key_cell (slab, group, i));
+	  continue;
+	}
       /* pr_clone_value () reports nothing: a copy that could not allocate (mr_setval_string () and the like) is left
        * a NULL of the key's domain with ER_OUT_OF_VIRTUAL_MEMORY set, so that pair is the failure here -- the error
        * alone is not (an earlier one may still be in the slot) */
-      pr_clone_value (key->values[i], &kv[i]);
-      if (DB_IS_NULL (&kv[i]) && !DB_IS_NULL (key->values[i]) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+      kv = qdata_group_key_value (slab, group, i);
+      pr_clone_value (key->values[i], kv);
+      if (DB_IS_NULL (kv) && !DB_IS_NULL (key->values[i]) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
 	  goto no_memory;
 	}
@@ -3681,7 +3890,6 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const ag
 
       if (tpl == NULL)
 	{
-	  i--;
 	  goto no_memory;
 	}
       * (char **) ((char *) group + slab->off_tuple) = tpl;
@@ -3710,10 +3918,7 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const ag
   return NO_ERROR;
 
 no_memory:
-  for (; i >= 0; i--)
-    {
-      pr_clear_value (&kv[i]);
-    }
+  qdata_group_clear_key (slab, group, i);
   qdata_slab_block_free (slab, (char *) group);
   return ER_OUT_OF_VIRTUAL_MEMORY;
 }
@@ -3728,13 +3933,10 @@ no_memory:
 void
 qdata_slab_free_group (cubthread::entry *thread_p, agg_group_slab *slab, agg_group *group)
 {
-  DB_VALUE *kv = qdata_group_keys (group), *vals = (DB_VALUE *) ((char *) group + slab->off_vals);
+  DB_VALUE *vals = (DB_VALUE *) ((char *) group + slab->off_vals);
   int i;
 
-  for (i = 0; i < slab->n_keys; i++)
-    {
-      pr_clear_value (&kv[i]);
-    }
+  qdata_group_clear_key (slab, group, slab->n_keys);
   for (i = 0; i < slab->n_values; i++)
     {
       pr_clear_value (&vals[i]);
@@ -3796,13 +3998,20 @@ qdata_group_view (agg_group_slab *slab, agg_group *group, const qfile_tuple_valu
 {
   const cubxasl::aggregate_accumulator *accs = qdata_group_accumulators (slab, group);
   aggregate_hash_value *value = &slab->view_value;
-  DB_VALUE *kv = qdata_group_keys (group);
   int i;
 
   slab->view_key.hash = group->hash;
   for (i = 0; i < slab->n_keys; i++)
     {
-      slab->view_key.values[i] = &kv[i];
+      if (slab->keys[i].cell_type != DB_TYPE_NULL)
+	{
+	  qdata_key_cell_get (slab->keys[i].cell_type, qdata_group_key_cell (slab, group, i), &slab->view_cells[i]);
+	  slab->view_key.values[i] = &slab->view_cells[i];
+	}
+      else
+	{
+	  slab->view_key.values[i] = qdata_group_key_value (slab, group, i);
+	}
     }
   for (i = 0; i < slab->n_funcs; i++)
     {
@@ -4099,34 +4308,70 @@ qdata_group_table_destroy (cubthread::entry *thread_p, agg_group_table *table)
 }
 
 /*
- * qdata_agg_hkey_same () - whether a group's key equals a key, as qdata_agg_hkey_compare () finds them
+ * qdata_group_key_cell_same () - whether a group's cell equals a cell, as qdata_agg_hkey_compare () finds their values
  *   return: true when it does
- *   kv(in): the group's key values
- *   key(in): the key
+ *   slab(in): the slab
+ *   group(in): the group
+ *   k(in): the key column
+ *   cell(in): the cell
  */
 static inline bool
-qdata_agg_hkey_same (const DB_VALUE *kv, const aggregate_hash_key *key)
+qdata_group_key_cell_same (const agg_group_slab *slab, agg_group *group, int k, const agg_key_cell *cell)
 {
-  int i;
+  const agg_key_cell *mine = qdata_group_key_cell (slab, group, k);
+  const bool same = qdata_key_cell_same (slab->keys[k].cell_type, mine, cell);
+#if !defined (NDEBUG)
+  DB_VALUE v1, v2;
 
-  assert (key->compares != NULL);
-  for (i = 0; i < key->val_count; i++)
+  qdata_key_cell_get (slab->keys[k].cell_type, mine, &v1);
+  qdata_key_cell_get (slab->keys[k].cell_type, cell, &v2);
+  assert (same == (domain_compare_in_domain (slab->view_key.compares[k], &v1, &v2, 0, 1) == DB_EQ));
+#endif
+
+  return same;
+}
+
+/*
+ * qdata_group_key_value_same () - whether a group's key value equals a value, as qdata_agg_hkey_compare () finds them
+ *   return: true when it does
+ *   slab(in): the slab
+ *   group(in): the group
+ *   k(in): the key column
+ *   value(in): the value
+ */
+static inline bool
+qdata_group_key_value_same (const agg_group_slab *slab, agg_group *group, int k, const DB_VALUE *value)
+{
+  return domain_compare_in_domain (slab->view_key.compares[k], qdata_group_key_value (slab, group, k), value, 0, 1)
+	 == DB_EQ;
+}
+
+/*
+ * qdata_group_table_probe () - the newest group of a hash whose key a function takes
+ *   return: the group, or NULL
+ *   table(in): the table
+ *   h(in): the hash
+ *   same(in): bool (slab, group)
+ */
+template <typename SAME>
+static inline agg_group *
+qdata_group_table_probe (const agg_group_table *table, unsigned int h, const SAME &same)
+{
+  unsigned int i;
+
+  for (i = h & table->mask; table->slots[i].gid1 != 0; i = (i + 1) & table->mask)
     {
-      const DB_VALUE *v1 = &kv[i], *v2 = key->values[i];
-
-      if (TP_DOMAIN_TYPE (key->compares[i]) == DB_TYPE_INTEGER && !DB_IS_NULL (v1) && !DB_IS_NULL (v2))
+      if (table->slots[i].hash == h)
 	{
-	  if (db_get_int (v1) != db_get_int (v2))
+	  agg_group *group = qdata_group_table_at (table, table->slots[i].gid1 - 1);
+
+	  if (same (table->slab, group))
 	    {
-	      return false;
+	      return group;
 	    }
 	}
-      else if (domain_compare_in_domain (key->compares[i], v1, v2, 0, 1) != DB_EQ)
-	{
-	  return false;
-	}
     }
-  return true;
+  return NULL;
 }
 
 /*
@@ -4138,23 +4383,74 @@ qdata_agg_hkey_same (const DB_VALUE *kv, const aggregate_hash_key *key)
 agg_group *
 qdata_group_table_find (const agg_group_table *table, const aggregate_hash_key *key)
 {
-  const unsigned int h = key->hash;
-  unsigned int i;
+  assert (key->hash == qdata_hash_agg_hkey (key));
+  return qdata_group_table_probe (table, key->hash, [key] (const agg_group_slab *slab, agg_group *group)
+  {
+    for (int k = 0; k < slab->n_keys; k++)
+      {
+	if (slab->keys[k].cell_type != DB_TYPE_NULL)
+	  {
+	    agg_key_cell cell;
 
-  assert (h == qdata_hash_agg_hkey (key));
-  for (i = h & table->mask; table->slots[i].gid1 != 0; i = (i + 1) & table->mask)
+	    qdata_key_cell_set (slab->keys[k].cell_type, key->values[k], &cell);
+	    if (!qdata_group_key_cell_same (slab, group, k, &cell))
+	      {
+		return false;
+	      }
+	  }
+	else if (!qdata_group_key_value_same (slab, group, k, key->values[k]))
+	  {
+	    return false;
+	  }
+      }
+    return true;
+  });
+}
+
+/*
+ * qdata_group_table_find_columns () - look up a key the page batch read
+ *   return: its group, or NULL
+ *   table(in): the table
+ *   cols(in): the key's columns
+ *   hash(in): the key's hash
+ */
+agg_group *
+qdata_group_table_find_columns (const agg_group_table *table, const agg_key_column *cols, unsigned int hash)
+{
+#if !defined (NDEBUG)
+  if (table->slab != NULL)
     {
-      if (table->slots[i].hash == h)
-	{
-	  agg_group *group = qdata_group_table_at (table, table->slots[i].gid1 - 1);
+      UINT64 h = 0;
 
-	  if (qdata_agg_hkey_same (qdata_group_keys (group), key))
+      for (int k = 0; k < table->slab->n_keys; k++)
+	{
+	  DB_VALUE value;
+
+	  assert (table->slab->keys[k].cell_type
+		  == (qdata_key_type_in_cell (cols[k].type) ? cols[k].type : DB_TYPE_NULL));
+	  if (table->slab->keys[k].cell_type != DB_TYPE_NULL)
 	    {
-	      return group;
+	      qdata_key_cell_get (cols[k].type, &cols[k].cell, &value);
 	    }
+	  h = mht_combinehash64 (h, mht_valhash64 (table->slab->keys[k].cell_type != DB_TYPE_NULL
+				 ? &value : &cols[k].value));
 	}
+      assert (hash == mht_foldhash64_to_32 (h));
     }
-  return NULL;
+#endif
+  return qdata_group_table_probe (table, hash, [cols] (const agg_group_slab *slab, agg_group *group)
+  {
+    for (int k = 0; k < slab->n_keys; k++)
+      {
+	if ((slab->keys[k].cell_type != DB_TYPE_NULL)
+	    ? !qdata_group_key_cell_same (slab, group, k, &cols[k].cell)
+	    : !qdata_group_key_value_same (slab, group, k, &cols[k].value))
+	  {
+	    return false;
+	  }
+      }
+    return true;
+  });
 }
 
 static inline bool
@@ -4244,12 +4540,15 @@ static void
 qdata_group_table_count_own (agg_group_table *table, agg_group *group)
 {
   const agg_group_slab *slab = table->slab;
-  const DB_VALUE *kv = qdata_group_keys (group), *vals = (DB_VALUE *) ((char *) group + slab->off_vals);
+  const DB_VALUE *vals = (DB_VALUE *) ((char *) group + slab->off_vals);
   int i, bytes = group->tuple_outside ? group->tuple_size + QDATA_ALLOC_HEADER : 0;
 
   for (i = 0; i < slab->n_keys; i++)
     {
-      bytes += qdata_value_own_bytes (&kv[i]);
+      if (slab->keys[i].cell_type == DB_TYPE_NULL)
+	{
+	  bytes += qdata_value_own_bytes (qdata_group_key_value (slab, group, i));
+	}
     }
   for (i = 0; i < slab->n_values; i++)
     {

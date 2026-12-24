@@ -76,6 +76,10 @@ namespace cubxasl
   struct aggregate_list_node;
   struct aggregate_accumulator;
 }
+namespace cubquery
+{
+  struct agg_key_column;
+}
 
 /* one row the page yielded (HEAP_PAGE_ROW, heap_file.h): its identity and the record bytes
  * (PEEK, valid while the page is latched) */
@@ -237,14 +241,14 @@ extern bool expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BA
 extern int expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord,
 				   int function, const int *rows, cubxasl::aggregate_accumulator * const *accs,
 				   int cell, int n, int *pos, unsigned char *grown);
-/* The GROUP BY key of row r of the chunk: its values, as the row path reads them, and their hash
- * (qdata_hash_agg_hkey ()).  The values point into the record where their type allows; a key with a column that
- * expr_batch_keys_need_read () tells of is cleared after use (a compressed string or a JSON holds memory of its own).
- * NO_ERROR, or the error a read raises. */
-extern int expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, DB_VALUE * const *vals,
-				unsigned int *hash);
-extern void expr_batch_key_clear (const EXPR_BATCH_PLAN * plan, DB_VALUE * const *vals);
-/* whether a key column is of another type than an integer */
+/* The GROUP BY key of row r of the chunk, equal to the values the row path reads, and its hash
+ * (qdata_hash_agg_hkey ()).  A value that is not in a cell points into the record where its type allows; a key with
+ * such a column (expr_batch_keys_need_read ()) is cleared after use, for a compressed string or a JSON holds memory of
+ * its own.  NO_ERROR, or the error a read raises. */
+extern int expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r,
+				cubquery::agg_key_column * cols, unsigned int *hash);
+extern void expr_batch_key_clear (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * cols);
+/* whether a key column is of a type that is not in a cell */
 extern bool expr_batch_keys_need_read (const EXPR_BATCH_PLAN * plan);
 /* whether two rows' keys have the same bytes, which makes them equal; equal keys may differ in bytes */
 extern bool expr_batch_key_same_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r1, int r2);

@@ -18070,7 +18070,7 @@ struct qexec_batch_gby
   void (*sync) (void *arg);	/* the caller's copy of the hash state follows the context's */
   void *arg;
   bool off;			/* the table takes no more rows: all of them to the row path */
-  AGGREGATE_HASH_KEY *key;	/* the looked up row's */
+  AGG_KEY_COLUMN *key;		/* the looked up row's */
   int w_lookups;		/* the current window's lookups, and of them the rows the table refused */
   int w_refused;
   int cap;			/* rows the scratch arrays hold */
@@ -18309,6 +18309,7 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
   const bool by_bytes = expr_batch_keys_need_read (plan);
   AGG_GROUP *group = NULL;	/* the last row's, or NULL: unknown */
   INT64 next_check;		/* the tuple count of the next selectivity check */
+  unsigned int hash = 0;
   int j, rc;
 
   if (ctx == NULL || ctx->state != HS_ACCEPT_ALL)
@@ -18339,15 +18340,15 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
 
       if (group == NULL || !by_bytes || !expr_batch_key_same_bytes (plan, batch, r, batch->sel[j - 1]))
 	{
-	  rc = expr_batch_key_load (plan, batch, r, st->key->values, &st->key->hash);
+	  rc = expr_batch_key_load (plan, batch, r, st->key, &hash);
 	  if (rc != NO_ERROR)
 	    {
 	      return rc;
 	    }
-	  group = qdata_group_table_find (ctx->hash_table, st->key);
+	  group = qdata_group_table_find_columns (ctx->hash_table, st->key, hash);
 	  if (by_bytes)
 	    {
-	      expr_batch_key_clear (plan, st->key->values);
+	      expr_batch_key_clear (plan, st->key);
 	    }
 	}
       if (group != NULL)
@@ -18391,7 +18392,7 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
 	      st->w_refused++;
 	      continue;
 	    }
-	  assert (ctx->temp_key->hash == st->key->hash);
+	  assert (ctx->temp_key->hash == hash);
 	}
       if (group == NULL || ctx->tuple_count + st->n_pend == next_check)
 	{
@@ -18464,7 +18465,7 @@ qexec_batch_gby_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr * v
       return NULL;
     }
   memset (st, 0, sizeof (*st));
-  st->key = qdata_alloc_agg_hkey (thread_p, ctx->temp_key->val_count, true, ctx->key_compares);
+  st->key = (AGG_KEY_COLUMN *) db_private_alloc (thread_p, sizeof (AGG_KEY_COLUMN) * ctx->temp_key->val_count);
   if (st->key == NULL)
     {
       db_private_free (thread_p, st);
@@ -18502,7 +18503,7 @@ qexec_batch_gby_destroy (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
       gstats->batch_flushes += st->n_flushes;
       TSC_ADD_TIMEVAL (gstats->batch_time, st->node_time);
     }
-  qdata_free_agg_hkey (thread_p, st->key);
+  db_private_free_and_init (thread_p, st->key);
   db_private_free_and_init (thread_p, st->pend_row);
   db_private_free_and_init (thread_p, st->pend_group);
   db_private_free_and_init (thread_p, st->pend_gid);
