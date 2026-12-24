@@ -557,7 +557,13 @@ typedef enum
   LOADDB_MSG_INVALID_FORMAT_COMMAND = 130,
   LOADDB_MSG_UNSUPPORTED_DATA_FORMAT = 131,
   LOADDB_MSG_BINARY_ROW_TOO_LARGE = 132,
-  LOADDB_MSG_CORRUPTED_BINARY_BLOCK = 133
+  LOADDB_MSG_CORRUPTED_BINARY_BLOCK = 133,
+  LOADDB_MSG_CHECKING_FOREIGN_KEYS = 134,
+  LOADDB_MSG_FK_VIOLATED = 135,
+  LOADDB_MSG_FK_VIOLATING_KEY = 136,
+  LOADDB_MSG_FK_MORE_ROWS = 137,
+  LOADDB_MSG_FK_NOT_CHECKED = 138,
+  LOADDB_MSG_FK_WAITING = 139
 } MSGCAT_LOADDB_MSG;
 
 /* Message id in the set MSGCAT_UTIL_SET_MIGDB */
@@ -1497,6 +1503,8 @@ typedef struct _ha_config
 #define LOAD_SCHEMA_FILE_LIST_L                 "schema-file-list"
 #define LOAD_REPARTITIONING_S                   11828
 #define LOAD_REPARTITIONING_L                   "repartitioning"
+#define LOAD_NO_FK_CHECK_S                      11829
+#define LOAD_NO_FK_CHECK_L                      "no-fk-check"
 
 /* unloaddb option list */
 #define UNLOAD_INPUT_CLASS_FILE_S               'i'

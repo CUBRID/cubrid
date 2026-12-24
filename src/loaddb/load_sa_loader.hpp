@@ -70,7 +70,8 @@ namespace cubload
 }
 
 /* start load functions */
-void ldr_sa_load (cubload::load_args *args, int *status, volatile bool *interrupted);
+void ldr_sa_load (cubload::load_args *args, int *status, volatile bool *interrupted,
+		  std::vector<std::string> &loaded_classes);
 
 /* log functions */
 void print_log_msg (int verbose, const char *fmt, ...) __attribute__ ((format (printf, 2, 3)));

@@ -537,7 +537,9 @@ valid options:\n\
       --repartitioning[=LIST]    load the rows of a partition of the data file into its table of the database,\n\
                                  which routes them to its own partitions; for all tables, or only for the\n\
                                  comma separated tables and partition names (TABLE__p__PARTITION) of LIST,\n\
-                                 given as --repartitioning=LIST\n
+                                 given as --repartitioning=LIST\n\
+      --no-fk-check              do not check the foreign keys of the loaded tables after loading data;\n\
+                                 rows without a parent row stay unreported and can make query results wrong\n
 
 
 128 The object file was written in a binary format this build cannot read: format version %1$d, %2$d bit, byte order %3$d, while this build reads format version %4$d or %5$d, %6$d bit, byte order %7$d.\n
@@ -546,6 +548,12 @@ valid options:\n\
 131 The object file uses the data format %1$d, which this build does not support.\n
 132 Line %1$d: a row, or a compressed block of rows, of the binary section is %2$lld bytes, which is over the %3$lld bytes loaddb can send to the server at once in CS mode. Load the object file in SA mode (-S).\n
 133 A compressed block of the binary section of the object file is corrupted.\n
+134 Checking the foreign keys of the loaded tables.\n
+135 Foreign key %1$s of %2$s is violated: %3$lld row(s) refer to a key that %4$s does not have.\n
+136     key: %1$s\n
+137     ... and %1$lld more row(s)\n
+138 The foreign keys of the loaded tables were not checked.\n
+139 Waiting for other transactions to check foreign key %1$s of %2$s.\n
 $set 13 MSGCAT_UTIL_SET_UNLOADDB
 41 cached-pages value is invalid.\n
 42 cached-page-size value is invalid.\n
