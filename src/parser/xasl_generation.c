@@ -17115,6 +17115,27 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
       return NULL;
     }
 
+  /* the attributes of the index key, as heap_get_indexinfo_of_btid () gives them */
+  while (index_entryp->constraints->attributes[indx_infop->num_key_attrs] != NULL)
+    {
+      indx_infop->num_key_attrs++;
+    }
+  indx_infop->key_attr_ids = regu_int_array_alloc (indx_infop->num_key_attrs);
+  if (indx_infop->key_attr_ids == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "index plan generation - memory alloc");
+      return NULL;
+    }
+  for (i = 0; i < indx_infop->num_key_attrs; i++)
+    {
+      indx_infop->key_attr_ids[i] = index_entryp->constraints->attributes[i]->id;
+    }
+  if (indx_infop->num_key_attrs == 1 && index_entryp->constraints->attrs_prefix_length != NULL
+      && index_entryp->constraints->attrs_prefix_length[0] > 0)
+    {
+      indx_infop->key_prefix_length = index_entryp->constraints->attrs_prefix_length[0];
+    }
+
   /* the B-tree's key domain, against which the search keys are decided (pt_decide_index_keys): the bytes of its root
    * header the index statistics carry, or else the domain the index was allocated with */
   indx_infop->key_type = index_entryp->key_type;
