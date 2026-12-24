@@ -7502,7 +7502,6 @@ mq_is_filtered_analytic_subquery (PARSER_CONTEXT * parser, PT_NODE * statement, 
   /* 1.main query check (statement) */
   if (statement->info.query.q.select.from != spec || spec->next != NULL || spec->info.spec.path_entities != NULL
       || statement->info.query.q.select.connect_by != NULL || statement->info.query.q.select.group_by != NULL
-      || (statement->info.query.q.select.hint & PT_HINT_NO_PUSH_PRED)
       || statement->info.query.scan_op_type != S_SELECT
       || PT_SELECT_INFO_IS_FLAGED (statement, PT_SELECT_INFO_FOR_UPDATE | PT_SELECT_INFO_IS_MERGE_QUERY
 				   | PT_SELECT_INFO_MULTI_UPDATE_AGG | PT_SELECT_INFO_LIST_PUSHER)
