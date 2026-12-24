@@ -1490,7 +1490,8 @@ qmgr_set_error_of_memory_limit (THREAD_ENTRY * thread_p, const rtmem_query_accou
       return;
     }
   size_t used = rtmem_account_get_abort_bytes (acc);
-  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+  /* a caller of the refused allocation may have set the same error again, without the reason */
+  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY || strstr (er_msg (), "runtime_memory_limit") == NULL)
     {
       er_clear ();
       rtmem_set_limit_error (ARG_FILE_LINE, used);
