@@ -7689,6 +7689,11 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted, std::vect
 	}
     }
 
+  if (ldr_Load_interrupted != LDR_NO_INTERRUPT)
+    {
+      /* interrupted after the last row was loaded */
+      *interrupted = true;
+    }
   if (errors > 0 || *interrupted == true)
     {
       *status = 3;

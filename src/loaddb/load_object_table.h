@@ -64,7 +64,7 @@ struct class_table
   int count;
   int presize;
 
-  int total_inserts;
+  int64_t total_inserts;
 };
 
 /* mapping */
