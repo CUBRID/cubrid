@@ -524,6 +524,7 @@ namespace cubthread
       cubperf::time_point &get_time (void);
       std::chrono::steady_clock::time_point get_submission_time (void) const;
       task_admission get_admission (void) const;
+      bool is_lock_owner (void) const;
 
       // helper
       void execute (context_type &thread_ref);
@@ -2088,6 +2089,13 @@ namespace cubthread
   worker_pool_impl<Stats>::wrapped_task::get_admission (void) const
   {
     return m_options.admission;
+  }
+
+  template <stats_t Stats>
+  bool
+  worker_pool_impl<Stats>::wrapped_task::is_lock_owner (void) const
+  {
+    return m_inner.task->is_lock_owner ();
   }
 
   template <stats_t Stats>

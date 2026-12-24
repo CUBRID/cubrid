@@ -7710,6 +7710,16 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
       goto error_cannot_chkpt;
     }
 
+#if defined (SERVER_MODE)
+  /* The flush above skips the volumes with temporary purposes, and the header page of such a volume is synchronized
+   * by the thread that writes its link (disk_set_link, or pgbuf_rv_flush_page when the link is restored), which holds
+   * the extension lock until the volume is synchronized. Wait for it here, so the checkpoint does not pass the log
+   * record of a link that is written but not synchronized yet. SA_MODE runs checkpoints in the thread that may hold
+   * the lock, and has no other thread that writes a link. */
+  disk_lock_extend ();
+  disk_unlock_extend ();
+#endif /* SERVER_MODE */
+
   /* after the flush: flushed pages were fed back before their unlatch, and these records land past newchkpt_lsa */
   detailed_er_log ("logpb_checkpoint: call heap_bestspace_checkpoint()\n");
   if (heap_bestspace_checkpoint (thread_p, &bestspace_busy) != NO_ERROR)
@@ -7974,7 +7984,16 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
        * twice (the data pages modified before checkpoint - other than volume header page, written on disk at the
        * beginning of the checkpoint, modified again by concurrent transaction, written on disk again in checkpoint
        * due to volume header page modification).
+       *
+       * A volume with temporary purposes is not synchronized: restart recovery does not use its contents nor the
+       * checkpoint address on its header (media recovery reads the address from the backup image), and its header
+       * page is synchronized where a logged change is written (see disk_sync_if_temporary_purpose).
        */
+      if (pgbuf_is_temporary_purpose_volume (volid))
+	{
+	  continue;
+	}
+
       vdes = fileio_get_volume_descriptor (volid);
       if (dwb_synchronize (thread_p, vdes, fileio_get_volume_label (vdes, PEEK)) != vdes)
 	{
@@ -8255,10 +8274,15 @@ logpb_backup_for_volume (THREAD_ENTRY * thread_p, VOLID volid, LOG_LSA * chkpt_l
       return error_code;
     }
 
-  vdes = fileio_get_volume_descriptor (volid);
-  if (dwb_synchronize (thread_p, vdes, fileio_get_volume_label (vdes, PEEK)) != vdes)
+  /* The backup reads the volume through the file system cache, so a volume with temporary purposes, whose contents
+   * are not used by recovery, does not need to be synchronized first. */
+  if (!pgbuf_is_temporary_purpose_volume (volid))
     {
-      return ER_FAILED;
+      vdes = fileio_get_volume_descriptor (volid);
+      if (dwb_synchronize (thread_p, vdes, fileio_get_volume_label (vdes, PEEK)) != vdes)
+	{
+	  return ER_FAILED;
+	}
     }
 
   /*
@@ -8798,9 +8822,11 @@ loop:
 
   /*
    * Step 7: write the backup header, then copy the TDE keys file, the volume information file and the permanent
-   * volumes, in this order. Once the loop has copied its first volume (bkup_in_progress; a failed keys file copy also
-   * counts), an error removes the backup volumes this backup has written. A separate keys file is not removed, and an
-   * error after fileio_start_backup () but before bkup_in_progress leaves the first backup volume on disk.
+   * volumes, in this order. The keys file is left out of the backup volumes when it is copied to a separate file
+   * (separate_keys) or when the database has none (keys_vdes, mounted above); a copy that fails, the keys file
+   * included, fails the backup. Once the loop has started copying a volume (bkup_in_progress), an error removes the
+   * backup volumes this backup has written. A separate keys file is not removed, and an error after
+   * fileio_start_backup () but before bkup_in_progress leaves the first backup volume on disk.
    */
   assert (!skip_activelog);
   session.bkup.bkuphdr->skip_activelog = skip_activelog;
@@ -8839,6 +8865,12 @@ loop:
 	  if (separate_keys)
 	    {
 	      /* already backuped up as a separate file */
+	      volid++;
+	      continue;
+	    }
+	  else if (keys_vdes == NULL_VOLDES)
+	    {
+	      /* the database has no keys file: mounting it above failed only because it does not exist */
 	      volid++;
 	      continue;
 	    }
@@ -8888,11 +8920,9 @@ loop:
 	  error_code = fileio_backup_volume (thread_p, &session, from_vlabel, volid, -1, false);
 	  if (error_code != NO_ERROR)
 	    {
-	      /* keys file can be omitted */
-	      if (volid != LOG_DBTDE_KEYS_VOLID)
-		{
-		  goto error;
-		}
+	      /* the copy may have written a part of the volume to the backup, which could not then be restored */
+	      bkup_in_progress = true;
+	      goto error;
 	    }
 	  volid++;
 	}
