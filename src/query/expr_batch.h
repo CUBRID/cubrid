@@ -230,13 +230,13 @@ extern int expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BAT
 /* row r's operand value, packed as expr_batch_agg_next_value () packs it; false when it is NULL */
 extern bool expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int r,
 				     DB_VALUE * out);
-/* COUNT(*), COUNT, SUM, AVG (function, a FUNC_CODE) over rows[*pos .. n), each into its own group's accumulators (accs[t][node_ord]), in
+/* COUNT(*), COUNT, SUM, AVG (function, a FUNC_CODE) over rows[*pos .. n), each into its own group's accumulators (accs[t][cell]), in
  * order.  *pos stops at a SUM/AVG row whose accumulator is not open in the vector's type (the caller seeds it as
  * the row path does and goes on from the next row), or reaches n.  grown[t]: the accumulator's DB_VALUE changed
  * size.  NO_ERROR, or the overflow the row path's add raises. */
 extern int expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord,
-				   int function, const int *rows, cubxasl::aggregate_accumulator * const *accs, int n,
-				   int *pos, unsigned char *grown);
+				   int function, const int *rows, cubxasl::aggregate_accumulator * const *accs,
+				   int cell, int n, int *pos, unsigned char *grown);
 /* The GROUP BY key of row r of the chunk: its values, as the row path reads them, and their hash
  * (qdata_hash_agg_hkey ()).  The values point into the record where their type allows; a key with a column that
  * expr_batch_keys_need_read () tells of is cleared after use (a compressed string or a JSON holds memory of its own).

@@ -7590,13 +7590,14 @@ expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch,
  *   function(in): its FUNC_CODE: COUNT(*), COUNT, SUM or AVG
  *   rows(in): the rows, in row order
  *   accs(in): accs[t] is the accumulator array of row t's group
+ *   cell(in): the aggregate's place in it
  *   n(in): the rows
  *   pos(in/out): the first row to take; on return n, or the SUM/AVG row whose accumulator the caller must open
  *   grown(out): grown[t] set when row t changed its accumulator's DB_VALUE size
  */
 int
 expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int function,
-			const int *rows, cubxasl::aggregate_accumulator * const *accs, int n, int *pos,
+			const int *rows, cubxasl::aggregate_accumulator * const *accs, int cell, int n, int *pos,
 			unsigned char *grown)
 {
   const EB_AGG *a = &plan->aggs[node_ord];
@@ -7608,9 +7609,7 @@ expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
     {
       for (; t < n; t++)
 	{
-	  cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
-
-	  acc->curr_cnt += (acc->shared_from == 0) ? 1 : 0;
+	  accs[t][cell].curr_cnt++;
 	}
       *pos = n;
       return NO_ERROR;
@@ -7619,22 +7618,7 @@ expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
     {
       for (; t < n; t++)
 	{
-	  cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
-
-	  if (acc->shared_from > 0 || EB_NULL_AT (v, rows[t]))
-	    {
-	      continue;
-	    }
-	  if (acc->curr_cnt < 1)
-	    {
-	      db_make_bigint (acc->value, 1);
-	      grown[t] = 1;
-	    }
-	  else
-	    {
-	      db_make_bigint (acc->value, db_get_bigint (acc->value) + 1);
-	    }
-	  acc->curr_cnt++;
+	  accs[t][cell].curr_cnt += EB_NULL_AT (v, rows[t]) ? 0 : 1;
 	}
       *pos = n;
       return NO_ERROR;
@@ -7646,11 +7630,10 @@ expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
   for (; t < n; t++)
     {
       int r = rows[t];
-      cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
-      SUM_ACC *sum = &acc->sum_acc;
+      SUM_ACC *sum = &accs[t][cell].sum_acc;
       bool over;
 
-      if (acc->shared_from > 0 || EB_NULL_AT (v, r))
+      if (EB_NULL_AT (v, r))
 	{
 	  continue;
 	}
@@ -7694,7 +7677,7 @@ expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_OVERFLOW_ADDITION, 0);
 	  return ER_QPROC_OVERFLOW_ADDITION;
 	}
-      acc->curr_cnt++;
+      accs[t][cell].curr_cnt++;
     }
   *pos = n;
   return NO_ERROR;

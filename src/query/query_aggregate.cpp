@@ -704,16 +704,7 @@ qdata_aggregate_value_to_accumulator (cubthread::entry *thread_p, cubxasl::aggre
       else
 	{
 	  /* from qdata_aggregate_multiple_values_to_accumulator(). value param is value of column */
-	  if (acc->curr_cnt < 1)
-	    {
-	      /* first value */
-	      db_make_bigint (acc->value, (INT64) 1);
-	    }
-	  else
-	    {
-	      /* increment */
-	      db_make_bigint (acc->value, (INT64) 1 + db_get_bigint (acc->value));
-	    }
+	  db_make_bigint (acc->value, acc->curr_cnt + 1);
 	}
       break;
 
@@ -1263,7 +1254,8 @@ qdata_agg_chunk_consume (cubthread::entry *thread_p, EXPR_CHUNK_NODE *node, EXPR
  *   skip_optimized(in): leave the aggregates the optimizer answered before the scan alone (the
  *                       serial loop's rule; a parallel worker accumulates them)
  *   alt_acc_list(in): the accumulators to take the rows instead of the nodes' own -- a hash GROUP BY's group
- *                     (AGGREGATE_HASH_VALUE.accumulators), as qdata_evaluate_aggregate_list () takes them -- or NULL
+ *                     (qdata_group_accumulators ()), as qdata_evaluate_aggregate_list () takes them -- or NULL
+ *   acc_cells(in): by aggregate, its place in alt_acc_list, or -1 for one that has none; NULL: the aggregate's own
  *
  * One typed loop per aggregate over the page's selected rows, where the row path makes one
  * call per row and aggregate.  What the row path does on a value's first arrival -- keep it
@@ -1275,14 +1267,20 @@ qdata_agg_chunk_consume (cubthread::entry *thread_p, EXPR_CHUNK_NODE *node, EXPR
 int
 qdata_evaluate_aggregate_batch (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list_p,
 				val_descr *val_desc_p, EXPR_BATCH_PLAN *plan, const EXPR_BATCH *batch,
-				bool skip_optimized, cubxasl::aggregate_accumulator *alt_acc_list)
+				bool skip_optimized, cubxasl::aggregate_accumulator *alt_acc_list,
+				const short *acc_cells)
 {
   cubxasl::aggregate_list_node *agg_p;
   int i, error;
 
   for (agg_p = agg_list_p, i = 0; agg_p != NULL; agg_p = agg_p->next, i++)
     {
-      cubxasl::aggregate_accumulator *accumulator = (alt_acc_list != NULL) ? &alt_acc_list[i] : &agg_p->accumulator;
+      const int cell = (acc_cells != NULL) ? acc_cells[i] : i;
+      if (cell < 0)
+	{
+	  continue;
+	}
+      cubxasl::aggregate_accumulator *accumulator = (alt_acc_list != NULL) ? &alt_acc_list[cell] : &agg_p->accumulator;
       DB_VALUE dbv;
       int pos = 0, cnt;
       INT64 n_added = 0;
@@ -1314,9 +1312,8 @@ qdata_evaluate_aggregate_batch (cubthread::entry *thread_p, cubxasl::aggregate_l
 	    {
 	      /* the row path keeps COUNT (x) in acc->value (qdata_aggregate_value_to_accumulator ())
 	       * and the finalize reads it from there; curr_cnt is kept beside it as the row path does */
-	      db_make_bigint (accumulator->value,
-			      (accumulator->curr_cnt < 1 ? (INT64) 0 : db_get_bigint (accumulator->value)) + cnt);
 	      accumulator->curr_cnt += cnt;
+	      db_make_bigint (accumulator->value, accumulator->curr_cnt);
 	    }
 	  break;
 	case PT_SUM:
@@ -1385,7 +1382,8 @@ qdata_evaluate_aggregate_batch (cubthread::entry *thread_p, cubxasl::aggregate_l
  *   agg_list_p(in): a hash GROUP BY's aggregate list
  *   plan(in), batch(in): the page batch expr_batch_run () evaluated
  *   rows(in): the batch rows, in row order
- *   accs(in): accs[t] is the accumulators of row t's group (AGGREGATE_HASH_VALUE.accumulators)
+ *   accs(in): accs[t] is the accumulators of row t's group (qdata_group_accumulators ())
+ *   acc_cells(in): by aggregate, its place in them, or -1 for one that has none
  *   n(in): the rows
  *   grown(out): grown[t] set when an accumulator of row t's group changed its value's size
  *
@@ -1395,35 +1393,35 @@ qdata_evaluate_aggregate_batch (cubthread::entry *thread_p, cubxasl::aggregate_l
 int
 qdata_evaluate_aggregate_scatter (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list_p,
 				  EXPR_BATCH_PLAN *plan, const EXPR_BATCH *batch, const int *rows,
-				  cubxasl::aggregate_accumulator *const *accs, int n, unsigned char *grown)
+				  cubxasl::aggregate_accumulator *const *accs, const short *acc_cells, int n,
+				  unsigned char *grown)
 {
   cubxasl::aggregate_list_node *agg_p;
   int i, t, pos, error;
 
   for (agg_p = agg_list_p, i = 0; agg_p != NULL; agg_p = agg_p->next, i++)
     {
-      if (!expr_batch_agg_covered (plan, i))
+      const int cell = acc_cells[i];
+
+      if (cell < 0)
 	{
 	  /* an aggregate that shares another's accumulator is left to it, as qdata_evaluate_aggregate_batch () does */
-	  for (t = 0; t < n; t++)
-	    {
-	      if (accs[t][i].shared_from == 0)
-		{
-		  assert (false);
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-		  return ER_FAILED;
-		}
-	    }
 	  continue;
+	}
+      if (!expr_batch_agg_covered (plan, i))
+	{
+	  assert (false);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  return ER_FAILED;
 	}
       if (agg_p->function == PT_MIN || agg_p->function == PT_MAX)
 	{
 	  for (t = 0; t < n; t++)
 	    {
-	      cubxasl::aggregate_accumulator *accumulator = &accs[t][i];
+	      cubxasl::aggregate_accumulator *accumulator = &accs[t][cell];
 	      DB_VALUE dbv;
 
-	      if (accumulator->shared_from > 0 || !expr_batch_agg_value_at (plan, batch, i, rows[t], &dbv))
+	      if (!expr_batch_agg_value_at (plan, batch, i, rows[t], &dbv))
 		{
 		  continue;
 		}
@@ -1444,7 +1442,7 @@ qdata_evaluate_aggregate_scatter (cubthread::entry *thread_p, cubxasl::aggregate
 	  cubxasl::aggregate_accumulator *accumulator;
 	  DB_VALUE dbv;
 
-	  error = expr_batch_agg_scatter (plan, batch, i, agg_p->function, rows, accs, n, &pos, grown);
+	  error = expr_batch_agg_scatter (plan, batch, i, agg_p->function, rows, accs, cell, n, &pos, grown);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
@@ -1454,7 +1452,7 @@ qdata_evaluate_aggregate_scatter (cubthread::entry *thread_p, cubxasl::aggregate
 	      break;
 	    }
 	  /* the first value of row pos's group: the call the row path makes for it (qdata_evaluate_aggregate_batch ()) */
-	  accumulator = &accs[pos][i];
+	  accumulator = &accs[pos][cell];
 	  if (!expr_batch_agg_value_at (plan, batch, i, rows[pos], &dbv))
 	    {
 	      assert (false);
@@ -1489,6 +1487,7 @@ qdata_evaluate_aggregate_scatter (cubthread::entry *thread_p, cubxasl::aggregate
  *   agg_list(in): aggregate expression node list
  *   val_desc_p(in): value descriptor
  *   alt_acc_list(in): alternate accumulator list
+ *   acc_cells(in): by aggregate, its place in alt_acc_list, or -1 for one that has none; NULL: the aggregate's own
  *
  * Note: Evaluate given aggregate expression list.
  * Note2: If alt_acc_list is not provided, default accumulators will be used.
@@ -1577,7 +1576,7 @@ qdata_agg_operand_prog_compile (cubthread::entry *thread_p, cubxasl::aggregate_l
 int
 qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list_p,
 			       val_descr *val_desc_p, cubxasl::aggregate_accumulator *alt_acc_list,
-			       bool use_desc_index)
+			       bool use_desc_index, const short *acc_cells)
 {
   cubxasl::aggregate_list_node *agg_p;
   cubxasl::aggregate_accumulator *accumulator;
@@ -1605,8 +1604,15 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 
   for (agg_p = agg_list_p, i = 0; agg_p != NULL; agg_p = agg_p->next, i++)
     {
+      const int cell = (acc_cells != NULL) ? acc_cells[i] : i;
+
+      if (cell < 0)
+	{
+	  /* it has nothing to accumulate, or shares an earlier one's */
+	  continue;
+	}
       /* determine accumulator */
-      accumulator = (alt_acc_list != NULL ? &alt_acc_list[i] : &agg_p->accumulator);
+      accumulator = (alt_acc_list != NULL ? &alt_acc_list[cell] : &agg_p->accumulator);
 
       if (agg_p->flag.agg_optimized || agg_p->is_ended)
 	{
@@ -3209,7 +3215,6 @@ qdata_alloc_agg_hkey (cubthread::entry *thread_p, int val_cnt, bool alloc_vals, 
 
   key->val_count = val_cnt;
   key->free_values = alloc_vals;
-  key->in_slab = false;
   key->compares = compares;
   key->hash = 0;
   return key;
@@ -3229,16 +3234,6 @@ qdata_free_agg_hkey (cubthread::entry *thread_p, aggregate_hash_key *key)
     {
       return;
     }
-  if (key->in_slab)
-    {
-      /* its block goes with the value (qdata_free_agg_hvalue ()): the values' own memory only */
-      for (i = 0; i < key->val_count; i++)
-	{
-	  pr_clear_value (key->values[i]);
-	}
-      return;
-    }
-
   if (key->values != NULL)
     {
       if (key->free_values)
@@ -3299,10 +3294,6 @@ qdata_alloc_agg_hvalue (cubthread::entry *thread_p, int func_cnt, cubxasl::aggre
     }
 
   value->func_count = func_cnt;
-  value->gid = 0;
-  value->ref = false;
-  value->batch_mark = -1;
-  value->slab = NULL;
   /* alloc DB_VALUEs */
   for (i = 0; i < func_cnt; i++)
     {
@@ -3341,8 +3332,6 @@ qdata_alloc_agg_hvalue (cubthread::entry *thread_p, int func_cnt, cubxasl::aggre
   return value;
 }
 
-static void qdata_slab_release (cubthread::entry *thread_p, aggregate_hash_value *value);
-
 /*
  * qdata_free_agg_hkey () - free hash aggregate key
  *   thread_p(in): thread
@@ -3355,11 +3344,6 @@ qdata_free_agg_hvalue (cubthread::entry *thread_p, aggregate_hash_value *value)
 
   if (value == NULL)
     {
-      return;
-    }
-  if (value->slab != NULL)
-    {
-      qdata_slab_release (thread_p, value);
       return;
     }
 
@@ -3457,50 +3441,161 @@ qdata_get_agg_hvalue_size (aggregate_hash_value *value, bool ret_delta)
 
 /* The blocks come from the engine's fixed-size record heap (db_create_fixed_heap (), fixed_alloc.c): a
  * FreelistHeap over a ZoneHeap -- block_size records bumped out of QDATA_SLAB_CHUNK-byte arenas, a freed
- * block's first word linking the free list (heaplayers freesllist.h), everything returned at destroy.  That
- * is what a slab of its own did (CBRD-27361 review); the free-list link still overwrites the key header at the
- * block's start, so a key is released before its value (qdata_slab_release ()).  The heap takes a SpinLock
- * per alloc and free: once per group, not per row. */
+ * block's first word linking the free list (heaplayers freesllist.h), everything returned at destroy.  The heap
+ * takes a SpinLock per alloc and free: once per group, not per row. */
 #define QDATA_SLAB_CHUNK (256 * 1024)
+
+/* what the size of the table counts for a group beside its values, its accumulators and its first tuple */
+#define QDATA_GROUP_FIXED_SIZE (120)
+
+/* where an aggregate's value is */
+#define QDATA_SLAB_NO_VALUE (-1)	/* in the accumulator: a SUM/AVG's typed sum, or nothing */
+#define QDATA_SLAB_COUNT_VALUE (-2)	/* COUNT (x): the accumulator's count */
+
+struct agg_slab_func
+{
+  int value;			/* its value's place among the block's values, or one of the above */
+  int value2;			/* its second value's, or QDATA_SLAB_NO_VALUE */
+  int shared_from;		/* aggregate_accumulator::shared_from when the slab was made */
+  int sum_size;			/* a typed sum's size as a value */
+};
 
 struct agg_group_slab
 {
   size_t block_size;
   int n_keys;
   int n_funcs;
+  int n_cells;			/* accumulators in a block */
+  int n_values;			/* values in a block */
   int inline_cap;
-  size_t off_keyptrs, off_keyvals, off_value, off_accs, off_accvals, off_tuple;
+  size_t off_accs, off_vals, off_tuple;	/* the key values follow the header */
   HL_HEAPID heap;		/* the blocks (db_fixed_alloc ()) */
+  short *cells;			/* by aggregate, its accumulator's place in a block, or -1 */
+  agg_slab_func *funcs;
+  DB_VALUE *scratch;		/* two an aggregate: the values that have no place in a block point here */
+  aggregate_hash_key view_key;	/* one group at a time as the lists and the output take it (qdata_group_view ()) */
+  aggregate_hash_value view_value;
 };
 
-agg_group_slab *
-qdata_slab_create (cubthread::entry *thread_p, int n_keys, int n_funcs, int inline_cap)
+static inline DB_VALUE *
+qdata_group_keys (agg_group *group)
 {
-  agg_group_slab *slab = (agg_group_slab *) db_private_alloc (thread_p, sizeof (agg_group_slab));
-  size_t off;
+  return (DB_VALUE *) (group + 1);
+}
 
-  if (slab == NULL)
+/*
+ * qdata_agg_has_second_value () - whether an aggregate uses its accumulator's value2
+ *   return: true for the variance family
+ *   function(in): the aggregate's function
+ */
+static bool
+qdata_agg_has_second_value (FUNC_CODE function)
+{
+  switch (function)
+    {
+    case PT_STDDEV:
+    case PT_STDDEV_POP:
+    case PT_STDDEV_SAMP:
+    case PT_VARIANCE:
+    case PT_VAR_POP:
+    case PT_VAR_SAMP:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
+ * qdata_slab_create () - the slab of a table's groups
+ *   return: the slab, or NULL with the error set
+ *   thread_p(in): thread
+ *   key(in): a key of the table
+ *   g_agg_list(in): the aggregates
+ *   n_funcs(in): how many they are
+ *   inline_cap(in): the first tuple's bytes a block holds, 0: the groups keep none
+ */
+agg_group_slab *
+qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
+		   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap)
+{
+  const int n_keys = key->val_count;
+  const cubxasl::aggregate_list_node *agg_p;
+  agg_group_slab *slab;
+  size_t off;
+  char *mem;
+  int i;
+
+  static_assert (sizeof (agg_group) == 32, "a group's header");
+  off = sizeof (agg_group_slab) + (sizeof (DB_VALUE *) * n_keys)
+	+ (sizeof (cubxasl::aggregate_accumulator) + sizeof (DB_VALUE) * 2 + sizeof (agg_slab_func)
+	   + sizeof (short)) * n_funcs;
+  mem = (char *) db_private_alloc (thread_p, off);
+  if (mem == NULL)
     {
       return NULL;
     }
-  memset (slab, 0, sizeof (*slab));
+  memset (mem, 0, off);
+  slab = (agg_group_slab *) mem;
+  mem += sizeof (agg_group_slab);
+  slab->view_key.values = (DB_VALUE **) mem;
+  mem += sizeof (DB_VALUE *) * n_keys;
+  slab->view_value.accumulators = (n_funcs > 0) ? (cubxasl::aggregate_accumulator *) mem : NULL;
+  mem += sizeof (cubxasl::aggregate_accumulator) * n_funcs;
+  slab->scratch = (DB_VALUE *) mem;
+  mem += sizeof (DB_VALUE) * 2 * n_funcs;
+  slab->funcs = (agg_slab_func *) mem;
+  mem += sizeof (agg_slab_func) * n_funcs;
+  slab->cells = (short *) mem;
+
   slab->n_keys = n_keys;
   slab->n_funcs = n_funcs;
-  slab->inline_cap = DB_ALIGN (MAX (inline_cap, 0), MAX_ALIGNMENT);
-  off = DB_ALIGN (sizeof (aggregate_hash_key), MAX_ALIGNMENT);
-  slab->off_keyptrs = off;
-  off += DB_ALIGN (sizeof (DB_VALUE *) * n_keys, MAX_ALIGNMENT);
-  slab->off_keyvals = off;
-  off += DB_ALIGN (sizeof (DB_VALUE) * n_keys, MAX_ALIGNMENT);
-  slab->off_value = off;
-  off += DB_ALIGN (sizeof (aggregate_hash_value), MAX_ALIGNMENT);
+  slab->view_key.val_count = n_keys;
+  slab->view_key.compares = key->compares;
+  slab->view_value.func_count = n_funcs;
+  slab->view_value.first_tuple = QFILE_TUPLE_RECORD_INITIALIZER;
+  for (i = 0; i < 2 * n_funcs; i++)
+    {
+      db_make_null (&slab->scratch[i]);
+    }
+  for (i = 0, agg_p = g_agg_list; agg_p != NULL && i < n_funcs; agg_p = agg_p->next, i++)
+    {
+      agg_slab_func *f = &slab->funcs[i];
+
+      f->value = f->value2 = QDATA_SLAB_NO_VALUE;
+      f->shared_from = agg_p->accumulator.shared_from;
+      if (f->shared_from > 0 || agg_p->function == PT_GROUPBY_NUM)
+	{
+	  slab->cells[i] = -1;
+	  continue;
+	}
+      slab->cells[i] = (short) slab->n_cells++;
+      if (agg_p->function == PT_COUNT || agg_p->function == PT_COUNT_STAR)
+	{
+	  f->value = QDATA_SLAB_COUNT_VALUE;
+	}
+      else if ((agg_p->function == PT_SUM || agg_p->function == PT_AVG)
+	       && agg_p->accumulator_domain.accumulator_takes)
+	{
+	  f->sum_size = tp_domain_memory_size (agg_p->accumulator_domain.value_dom);
+	}
+      else
+	{
+	  f->value = slab->n_values++;
+	  if (qdata_agg_has_second_value (agg_p->function))
+	    {
+	      f->value2 = slab->n_values++;
+	    }
+	}
+    }
+
+  slab->inline_cap = (inline_cap > 0) ? DB_ALIGN (MAX (inline_cap, (int) sizeof (char *)), MAX_ALIGNMENT) : 0;
+  off = sizeof (agg_group) + sizeof (DB_VALUE) * n_keys;
   slab->off_accs = off;
-  off += DB_ALIGN (sizeof (cubxasl::aggregate_accumulator) * n_funcs, MAX_ALIGNMENT);
-  slab->off_accvals = off;
-  off += DB_ALIGN (sizeof (DB_VALUE) * 2 * n_funcs, MAX_ALIGNMENT);
+  off += sizeof (cubxasl::aggregate_accumulator) * slab->n_cells;
+  slab->off_vals = off;
+  off += sizeof (DB_VALUE) * slab->n_values;
   slab->off_tuple = off;
-  off += slab->inline_cap;
-  slab->block_size = DB_ALIGN (off, MAX_ALIGNMENT);
+  slab->block_size = DB_ALIGN (off + slab->inline_cap, MAX_ALIGNMENT);
   slab->heap = db_create_fixed_heap ((int) slab->block_size, MAX (1, (int) (QDATA_SLAB_CHUNK / slab->block_size)));
   if (slab->heap == 0)
     {
@@ -3511,12 +3606,24 @@ qdata_slab_create (cubthread::entry *thread_p, int n_keys, int n_funcs, int inli
   return slab;
 }
 
+/*
+ * qdata_slab_destroy () - free the slab with every block of it
+ *   return:
+ *   thread_p(in): thread
+ *   slab(in): the slab, its groups freed, or NULL
+ */
 void
 qdata_slab_destroy (cubthread::entry *thread_p, agg_group_slab *slab)
 {
+  int i;
+
   if (slab == NULL)
     {
       return;
+    }
+  for (i = 0; i < 2 * slab->n_funcs; i++)
+    {
+      pr_clear_value (&slab->scratch[i]);
     }
   db_destroy_fixed_heap (slab->heap);
   db_private_free_and_init (thread_p, slab);
@@ -3547,164 +3654,241 @@ qdata_slab_block_free (agg_group_slab *slab, char *block)
   db_fixed_free (slab->heap, block);
 }
 
+const short *
+qdata_slab_cells (const agg_group_slab *slab)
+{
+  return slab->cells;
+}
+
+cubxasl::aggregate_accumulator *
+qdata_group_accumulators (const agg_group_slab *slab, agg_group *group)
+{
+  return (cubxasl::aggregate_accumulator *) ((char *) group + slab->off_accs);
+}
+
 /*
- * qdata_slab_new_group () - a new group's key (a copy of key) and value (as qdata_alloc_agg_hvalue () sets it up)
- *			     in one block; a first tuple of tuple_size bytes fits the block or is allocated alone
+ * qdata_group_first_tuple () - the first tuple a group keeps
+ *   return: the tuple, or NULL when it keeps none
+ *   slab(in): the slab
+ *   group(in): the group
+ */
+char *
+qdata_group_first_tuple (const agg_group_slab *slab, agg_group *group)
+{
+  char *at = (char *) group + slab->off_tuple;
+
+  return (group->tuple_size == 0) ? NULL : group->tuple_outside ? * (char **) at : at;
+}
+
+/*
+ * qdata_slab_new_group () - a new group with a copy of a key and room for its first tuple
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY / the copy's error
+ *   thread_p(in): thread
+ *   slab(in): the slab
+ *   key(in): the key, its hash set
+ *   tuple_size(in): the first tuple's bytes, 0: none; what does not fit the block is allocated alone
+ *   out_group(out): the group
  */
 int
-qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, aggregate_hash_key *key,
-		      cubxasl::aggregate_list_node *g_agg_list, int tuple_size, aggregate_hash_key **out_key,
-		      aggregate_hash_value **out_value)
+qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const aggregate_hash_key *key, int tuple_size,
+		      agg_group **out_group)
 {
-  char *b = qdata_slab_block (slab);
-  aggregate_hash_key *k;
-  aggregate_hash_value *v;
-  DB_VALUE *kv, *av;
-  cubxasl::aggregate_list_node *agg_p;
+  agg_group *group = (agg_group *) qdata_slab_block (slab);
+  cubxasl::aggregate_accumulator *accs;
+  DB_VALUE *kv, *vals;
   int i;
 
-  if (b == NULL)
+  if (group == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  k = (aggregate_hash_key *) b;
-  k->values = (DB_VALUE **) (b + slab->off_keyptrs);
-  kv = (DB_VALUE *) (b + slab->off_keyvals);
-  k->val_count = key->val_count;
-  k->free_values = false;
-  k->in_slab = true;
-  k->compares = key->compares;	/* the context's key comparisons */
-  k->hash = key->hash;
-  for (i = 0; i < key->val_count; i++)
+  memset (group, 0, sizeof (*group));
+  group->hash = key->hash;
+  group->batch_mark = -1;
+  kv = qdata_group_keys (group);
+  for (i = 0; i < slab->n_keys; i++)
     {
-      k->values[i] = &kv[i];
       /* pr_clone_value () reports nothing: a copy that could not allocate (mr_setval_string () and the like) is left
        * a NULL of the key's domain with ER_OUT_OF_VIRTUAL_MEMORY set, so that pair is the failure here -- the error
        * alone is not (an earlier one may still be in the slot) */
       pr_clone_value (key->values[i], &kv[i]);
       if (DB_IS_NULL (&kv[i]) && !DB_IS_NULL (key->values[i]) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
-	  while (i >= 0)
-	    {
-	      pr_clear_value (&kv[i--]);
-	    }
-	  qdata_slab_block_free (slab, b);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto no_memory;
 	}
     }
-
-  v = (aggregate_hash_value *) (b + slab->off_value);
-  memset (v, 0, sizeof (*v));
-  v->slab = slab;
-  v->batch_mark = -1;
-  v->func_count = slab->n_funcs;
-  v->accumulators = (slab->n_funcs > 0) ? (cubxasl::aggregate_accumulator *) (b + slab->off_accs) : NULL;
-  av = (DB_VALUE *) (b + slab->off_accvals);
-  for (i = 0; i < slab->n_funcs; i++)
+  if (tuple_size > slab->inline_cap)
     {
-      memset (&v->accumulators[i], 0, sizeof (v->accumulators[i]));
-      v->accumulators[i].value = &av[2 * i];
-      v->accumulators[i].value2 = &av[2 * i + 1];
-      db_make_null (v->accumulators[i].value);
-      db_make_null (v->accumulators[i].value2);
-      v->accumulators[i].sum_acc.is_active = false;
-      v->accumulators[i].shared_from = 0;
-    }
-  for (i = 0, agg_p = g_agg_list; agg_p != NULL && i < slab->n_funcs; agg_p = agg_p->next, i++)
-    {
-      v->accumulators[i].shared_from = agg_p->accumulator.shared_from;
-      if (agg_p->function == PT_GROUPBY_NUM)
-	{
-	  continue;
-	}
-      v->accumulators[i].curr_cnt = 0;
-      if (agg_p->function == PT_COUNT_STAR || agg_p->function == PT_COUNT)
-	{
-	  db_make_bigint (v->accumulators[i].value, 0);
-	}
-    }
-  v->tuple_count = 0;
-  v->first_tuple = QFILE_TUPLE_RECORD_INITIALIZER;
-  if (tuple_size > 0)
-    {
-      char *tpl = (tuple_size <= slab->inline_cap) ? b + slab->off_tuple
-		  : (char *) db_private_alloc (thread_p, tuple_size);
+      char *tpl = (char *) db_private_alloc (thread_p, tuple_size);
 
       if (tpl == NULL)
 	{
-	  qdata_free_agg_hkey (thread_p, k);
-	  qdata_slab_block_free (slab, b);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, tuple_size);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	  i--;
+	  goto no_memory;
 	}
-      v->first_tuple.tpl = tpl;
-      v->first_tuple.size = tuple_size;
+      * (char **) ((char *) group + slab->off_tuple) = tpl;
+      group->tuple_outside = true;
     }
-  *out_key = k;
-  *out_value = v;
+  group->tuple_size = tuple_size;
+
+  accs = qdata_group_accumulators (slab, group);
+  vals = (DB_VALUE *) ((char *) group + slab->off_vals);
+  memset (accs, 0, sizeof (*accs) * slab->n_cells);
+  for (i = 0; i < slab->n_values; i++)
+    {
+      db_make_null (&vals[i]);
+    }
+  for (i = 0; i < slab->n_funcs; i++)
+    {
+      const agg_slab_func *f = &slab->funcs[i];
+
+      if (slab->cells[i] >= 0)
+	{
+	  accs[slab->cells[i]].value = (f->value >= 0) ? &vals[f->value] : &slab->scratch[2 * i];
+	  accs[slab->cells[i]].value2 = (f->value2 >= 0) ? &vals[f->value2] : &slab->scratch[2 * i + 1];
+	}
+    }
+  *out_group = group;
   return NO_ERROR;
-}
 
-/* a group's block back to its slab: what its values hold of their own freed (the key's values were cleared by
- * qdata_free_agg_hkey () before), a first tuple allocated alone freed.
- *
- * The order is a contract: the key first (qdata_free_agg_hkey ()), then the value (here).  The heap's free list
- * writes its link into the block's first word, which is the key's header (val_count, free_values, in_slab): a
- * value given back before its key leaves qdata_free_agg_hkey () reading the link bytes as the header -- in_slab
- * false -- and taking the block's own memory to db_private_free (), a pointer inside the heap.  Every pair goes
- * through qdata_free_agg_hentry () or releases in that order. */
-static void
-qdata_slab_release (cubthread::entry *thread_p, aggregate_hash_value *value)
-{
-  agg_group_slab *slab = value->slab;
-  char *b = (char *) value - slab->off_value;
-  int i;
-
-  /* the heap does not show its free list; the header the link overwrites stands in for it: a block already given
-   * back reads the link where a live block reads its key count and in_slab */
-  assert (((aggregate_hash_key *) b)->in_slab && ((aggregate_hash_key *) b)->val_count == slab->n_keys);
-  for (i = 0; i < value->func_count; i++)
+no_memory:
+  for (; i >= 0; i--)
     {
-      pr_clear_value (value->accumulators[i].value);
-      pr_clear_value (value->accumulators[i].value2);
+      pr_clear_value (&kv[i]);
     }
-  if (value->first_tuple.tpl != NULL && value->first_tuple.tpl != b + slab->off_tuple)
-    {
-      db_private_free (thread_p, value->first_tuple.tpl);
-    }
-  value->first_tuple.tpl = NULL;
-  value->first_tuple.size = 0;
-  qdata_slab_block_free (slab, b);
+  qdata_slab_block_free (slab, (char *) group);
+  return ER_OUT_OF_VIRTUAL_MEMORY;
 }
 
 /*
- * qdata_slab_group_key () - the key of a group in a slab block
- *   return: the key
- *   value(in): the group's value
- */
-aggregate_hash_key *
-qdata_slab_group_key (const aggregate_hash_value *value)
-{
-  return (aggregate_hash_key *) ((char *) value - value->slab->off_value);
-}
-
-/*
- * qdata_free_agg_hentry () - free key-value pair of hash entry
+ * qdata_slab_free_group () - free what a group holds of its own, and give its block back
  *   return:
  *   thread_p(in): thread
- *   key(in): the group's key
- *   value(in): the group's value
+ *   slab(in): the slab
+ *   group(in): the group
  */
 void
-qdata_free_agg_hentry (cubthread::entry *thread_p, aggregate_hash_key *key, aggregate_hash_value *value)
+qdata_slab_free_group (cubthread::entry *thread_p, agg_group_slab *slab, agg_group *group)
 {
-  /* the key first, then the value: a pair in one slab block gives the block back with the value, and the free-list
-   * link then overwrites the key's header (qdata_slab_release ()) -- the order is not to be swapped */
-  qdata_free_agg_hkey (thread_p, key);
+  DB_VALUE *kv = qdata_group_keys (group), *vals = (DB_VALUE *) ((char *) group + slab->off_vals);
+  int i;
 
-  /* free accumulators */
-  qdata_free_agg_hvalue (thread_p, value);
+  for (i = 0; i < slab->n_keys; i++)
+    {
+      pr_clear_value (&kv[i]);
+    }
+  for (i = 0; i < slab->n_values; i++)
+    {
+      pr_clear_value (&vals[i]);
+    }
+  if (group->tuple_outside)
+    {
+      db_private_free (thread_p, qdata_group_first_tuple (slab, group));
+    }
+  qdata_slab_block_free (slab, (char *) group);
+}
+
+/*
+ * qdata_get_group_size () - what the size of the table counts for a group
+ *   return: the size, or its change since it was last computed
+ *   slab(in): the slab
+ *   group(in): the group
+ *   ret_delta(in): the change is asked for
+ */
+int
+qdata_get_group_size (const agg_group_slab *slab, agg_group *group, bool ret_delta)
+{
+  const cubxasl::aggregate_accumulator *accs = qdata_group_accumulators (slab, group);
+  DB_VALUE *kv = qdata_group_keys (group);
+  const int old_size = ret_delta ? group->size : 0;
+  int i, size = QDATA_GROUP_FIXED_SIZE + group->tuple_size
+		+ slab->n_funcs * (int) sizeof (cubxasl::aggregate_accumulator);
+
+  for (i = 0; i < slab->n_keys; i++)
+    {
+      size += pr_value_mem_size (&kv[i]);
+    }
+  for (i = 0; i < slab->n_funcs; i++)
+    {
+      const agg_slab_func *f = &slab->funcs[i];
+
+      if (slab->cells[i] < 0)
+	{
+	  continue;
+	}
+      if (f->value == QDATA_SLAB_COUNT_VALUE)
+	{
+	  size += sizeof (DB_BIGINT);
+	}
+      else if (f->value == QDATA_SLAB_NO_VALUE)
+	{
+	  size += (accs[slab->cells[i]].curr_cnt > 0) ? f->sum_size : 0;
+	}
+      else
+	{
+	  size += pr_value_mem_size (accs[slab->cells[i]].value);
+	  size += (f->value2 >= 0) ? pr_value_mem_size (accs[slab->cells[i]].value2) : 0;
+	}
+    }
+  group->size = size;
+  return size - old_size;
+}
+
+/*
+ * qdata_group_view () - a group as a key and a value with one accumulator an aggregate, as the lists and the output
+ *			 take them
+ *   return: the value; it is the slab's and holds until the next call
+ *   slab(in): the slab
+ *   group(in): the group
+ *   tuple_layout(in): the layout of its first tuple
+ *   key(out): the key
+ *
+ * What the view points to in the group's block may be moved out of it (qdata_load_agg_hvalue_in_agg_list ()); its
+ * accumulators are copies, and the values without a place in the block are the slab's own.
+ */
+aggregate_hash_value *
+qdata_group_view (agg_group_slab *slab, agg_group *group, const qfile_tuple_value_type_list *tuple_layout,
+		  aggregate_hash_key **key)
+{
+  const cubxasl::aggregate_accumulator *accs = qdata_group_accumulators (slab, group);
+  aggregate_hash_value *value = &slab->view_value;
+  DB_VALUE *kv = qdata_group_keys (group);
+  int i;
+
+  slab->view_key.hash = group->hash;
+  for (i = 0; i < slab->n_keys; i++)
+    {
+      slab->view_key.values[i] = &kv[i];
+    }
+  for (i = 0; i < slab->n_funcs; i++)
+    {
+      cubxasl::aggregate_accumulator *acc = &value->accumulators[i];
+      DB_VALUE *scratch = &slab->scratch[2 * i];
+
+      pr_clear_value (scratch);
+      db_make_null (scratch);
+      assert (DB_IS_NULL (scratch + 1));
+      if (slab->cells[i] >= 0)
+	{
+	  *acc = accs[slab->cells[i]];
+	  if (slab->funcs[i].value == QDATA_SLAB_COUNT_VALUE)
+	    {
+	      db_make_bigint (scratch, acc->curr_cnt);
+	    }
+	}
+      else
+	{
+	  memset (acc, 0, sizeof (*acc));
+	  acc->value = scratch;
+	  acc->value2 = scratch + 1;
+	}
+      acc->shared_from = slab->funcs[i].shared_from;
+    }
+  value->tuple_count = group->tuple_count;
+  qfile_slot_set_tuple_ptr_and_layout (&value->first_tuple, qdata_group_first_tuple (slab, group), group->tuple_size,
+				       tuple_layout);
+  *key = &slab->view_key;
+  return value;
 }
 
 /*
@@ -3914,11 +4098,11 @@ qdata_group_table_clear (cubthread::entry *thread_p, agg_group_table *table)
 
   for (gid = 0; gid < table->n_dir; gid++)
     {
-      aggregate_hash_value *value = qdata_group_table_at (table, gid);
+      agg_group *group = qdata_group_table_at (table, gid);
 
-      if (value != NULL)
+      if (group != NULL)
 	{
-	  qdata_free_agg_hentry (thread_p, qdata_slab_group_key (value), value);
+	  qdata_slab_free_group (thread_p, table->slab, group);
 	}
     }
   if (table->n_groups > 0)
@@ -3960,28 +4144,29 @@ qdata_group_table_destroy (cubthread::entry *thread_p, agg_group_table *table)
 }
 
 /*
- * qdata_agg_hkey_same () - whether two keys of a table are equal, as qdata_agg_hkey_compare () finds them
- *   return: true when they are
- *   key1(in), key2(in): the keys
+ * qdata_agg_hkey_same () - whether a group's key equals a key, as qdata_agg_hkey_compare () finds them
+ *   return: true when it does
+ *   kv(in): the group's key values
+ *   key(in): the key
  */
 static inline bool
-qdata_agg_hkey_same (const aggregate_hash_key *key1, const aggregate_hash_key *key2)
+qdata_agg_hkey_same (const DB_VALUE *kv, const aggregate_hash_key *key)
 {
   int i;
 
-  assert (key1->val_count == key2->val_count && key1->compares != NULL);
-  for (i = 0; i < key1->val_count; i++)
+  assert (key->compares != NULL);
+  for (i = 0; i < key->val_count; i++)
     {
-      const DB_VALUE *v1 = key1->values[i], *v2 = key2->values[i];
+      const DB_VALUE *v1 = &kv[i], *v2 = key->values[i];
 
-      if (TP_DOMAIN_TYPE (key1->compares[i]) == DB_TYPE_INTEGER && !DB_IS_NULL (v1) && !DB_IS_NULL (v2))
+      if (TP_DOMAIN_TYPE (key->compares[i]) == DB_TYPE_INTEGER && !DB_IS_NULL (v1) && !DB_IS_NULL (v2))
 	{
 	  if (db_get_int (v1) != db_get_int (v2))
 	    {
 	      return false;
 	    }
 	}
-      else if (domain_compare_in_domain (key1->compares[i], v1, v2, 0, 1) != DB_EQ)
+      else if (domain_compare_in_domain (key->compares[i], v1, v2, 0, 1) != DB_EQ)
 	{
 	  return false;
 	}
@@ -3995,7 +4180,7 @@ qdata_agg_hkey_same (const aggregate_hash_key *key1, const aggregate_hash_key *k
  *   table(in): the table
  *   key(in): the key, its hash set
  */
-aggregate_hash_value *
+agg_group *
 qdata_group_table_find (const agg_group_table *table, const aggregate_hash_key *key)
 {
   const unsigned int h = key->hash;
@@ -4006,11 +4191,11 @@ qdata_group_table_find (const agg_group_table *table, const aggregate_hash_key *
     {
       if (table->slots[i].hash == h)
 	{
-	  aggregate_hash_value *value = qdata_group_table_at (table, table->slots[i].gid1 - 1);
+	  agg_group *group = qdata_group_table_at (table, table->slots[i].gid1 - 1);
 
-	  if (qdata_agg_hkey_same (qdata_slab_group_key (value), key))
+	  if (qdata_agg_hkey_same (qdata_group_keys (group), key))
 	    {
-	      return value;
+	      return group;
 	    }
 	}
     }
@@ -4057,16 +4242,14 @@ qdata_group_table_grow (cubthread::entry *thread_p, agg_group_table *table)
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY: the group stays the caller's
  *   thread_p(in): thread
  *   table(in): the table
- *   key(in): the group's key, its hash set
- *   value(in): the group
+ *   group(in): the group
  */
 int
-qdata_group_table_put (cubthread::entry *thread_p, agg_group_table *table, aggregate_hash_key *key,
-		       aggregate_hash_value *value)
+qdata_group_table_put (cubthread::entry *thread_p, agg_group_table *table, agg_group *group)
 {
   unsigned int gid, gid1, i;
 
-  assert (qdata_slab_group_key (value) == key && ((UINTPTR) value & 1) == 0);
+  assert (((UINTPTR) group & 1) == 0);
   if ((UINT64) (table->n_groups + 1) * 4 > ((UINT64) table->mask + 1) * 3
       && qdata_group_table_grow (thread_p, table) != NO_ERROR)
     {
@@ -4093,17 +4276,17 @@ qdata_group_table_put (cubthread::entry *thread_p, agg_group_table *table, aggre
 	}
       gid = table->n_dir++;
     }
-  table->dir[gid] = (UINTPTR) value;
-  value->gid = gid;
-  for (i = key->hash & table->mask, gid1 = gid + 1; table->slots[i].gid1 != 0; i = (i + 1) & table->mask)
+  table->dir[gid] = (UINTPTR) group;
+  group->gid = gid;
+  for (i = group->hash & table->mask, gid1 = gid + 1; table->slots[i].gid1 != 0; i = (i + 1) & table->mask)
     {
       /* a NUL makes a few collations compare without transitivity: of the groups of one hash, the newest is found */
-      if (table->slots[i].hash == key->hash)
+      if (table->slots[i].hash == group->hash)
 	{
 	  std::swap (table->slots[i].gid1, gid1);
 	}
     }
-  table->slots[i].hash = key->hash;
+  table->slots[i].hash = group->hash;
   table->slots[i].gid1 = gid1;
   table->n_groups++;
   return NO_ERROR;
@@ -4114,16 +4297,15 @@ qdata_group_table_put (cubthread::entry *thread_p, agg_group_table *table, aggre
  *   return:
  *   thread_p(in): thread
  *   table(in): the table
- *   value(in): the group
+ *   group(in): the group
  */
 void
-qdata_group_table_remove (cubthread::entry *thread_p, agg_group_table *table, aggregate_hash_value *value)
+qdata_group_table_remove (cubthread::entry *thread_p, agg_group_table *table, agg_group *group)
 {
-  aggregate_hash_key *key = qdata_slab_group_key (value);
-  const unsigned int mask = table->mask, gid = value->gid;
+  const unsigned int mask = table->mask, gid = group->gid;
   unsigned int i, j, home;
 
-  for (i = key->hash & mask; table->slots[i].gid1 != gid + 1; i = (i + 1) & mask)
+  for (i = group->hash & mask; table->slots[i].gid1 != gid + 1; i = (i + 1) & mask)
     {
       assert (table->slots[i].gid1 != 0);
     }
@@ -4141,7 +4323,7 @@ qdata_group_table_remove (cubthread::entry *thread_p, agg_group_table *table, ag
   table->dir[gid] = ((UINTPTR) table->free_gid1 << 1) | 1;
   table->free_gid1 = gid + 1;
   table->n_groups--;
-  qdata_free_agg_hentry (thread_p, key, value);
+  qdata_slab_free_group (thread_p, table->slab, group);
 }
 
 /*
@@ -4570,7 +4752,9 @@ int
 qdata_save_agg_htable_to_list (cubthread::entry *thread_p, agg_group_table *hash_table, qfile_list_id *tuple_list_id,
 			       qfile_list_id *partial_list_id, db_value *temp_dbval_array)
 {
-  aggregate_hash_value *value = NULL;
+  aggregate_hash_value *value;
+  aggregate_hash_key *key;
+  agg_group *group;
   unsigned int gid;
   int rc;
 
@@ -4582,11 +4766,12 @@ qdata_save_agg_htable_to_list (cubthread::entry *thread_p, agg_group_table *hash
 
   for (gid = 0; gid < hash_table->n_dir; gid++)
     {
-      value = qdata_group_table_at (hash_table, gid);
-      if (value == NULL)
+      group = qdata_group_table_at (hash_table, gid);
+      if (group == NULL)
 	{
 	  continue;
 	}
+      value = qdata_group_view (hash_table->slab, group, &tuple_list_id->type_list, &key);
 
       /* dump first tuple to unsorted list */
       if (value->first_tuple.tpl != NULL)
@@ -4601,8 +4786,7 @@ qdata_save_agg_htable_to_list (cubthread::entry *thread_p, agg_group_table *hash
       if (value->tuple_count > 0)
 	{
 	  /* dump accumulators to partial list */
-	  rc = qdata_save_agg_hentry_to_list (thread_p, qdata_slab_group_key (value), value, temp_dbval_array,
-					      partial_list_id);
+	  rc = qdata_save_agg_hentry_to_list (thread_p, key, value, temp_dbval_array, partial_list_id);
 	  if (rc != NO_ERROR)
 	    {
 	      return rc;
