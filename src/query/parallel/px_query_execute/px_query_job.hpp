@@ -126,10 +126,7 @@ namespace parallel_query_execute
 	:m_mutex ()
       {
       }
-      ~trace_context()
-      {
-	free (m_px_stats);
-      }
+      ~trace_context();
 
       std::mutex m_mutex;
       /* everything the jobs counted, summed when each job ends; run_jobs () merges it into the executor's thread.

@@ -58,6 +58,8 @@
 #include "heartbeat.h"
 #include "log_impl.h"
 #endif /* !defined (WINDOWS) */
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined(WINDOWS)
 LONG WINAPI CreateMiniDump (struct _EXCEPTION_POINTERS *pException, char *db_name);

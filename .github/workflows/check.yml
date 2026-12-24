@@ -290,3 +290,14 @@ jobs:
           done
 
           test $result = "PASS" # if non-zero, fail
+      - name: Check that no include follows a strlen or pthread_mutex macro
+        run: |
+          # These macros of a source file also change the inline functions of each header that is included after them.
+          git ls-files 'src/*.c' 'src/*.cpp' 'src/*.y' 'src/*.l' | xargs awk '
+            FNR == 1 { macro_line = 0 }
+            /^[ \t]*#[ \t]*define[ \t]+(strlen|pthread_mutex_[a-z]+)[ \t]*\(/ { macro_line = FNR }
+            macro_line && /^[ \t]*#[ \t]*include/ {
+              printf "%s:%d: move this include above the macro of line %d\n", FILENAME, FNR, macro_line
+              failed = 1
+            }
+            END { exit failed }'
