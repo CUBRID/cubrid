@@ -39,13 +39,14 @@
 #include "xserver_interface.h"
 #include "object_primitive.h"
 #include "object_representation.h"
-#include "query_dump.h"
 #include "tz_support.h"
 #include "db_date.h"
 #include "dbtype.h"
 #include "string_opfunc.h"
 #include "thread_manager.hpp"
 #include "storage_common.h"
+#include "heap_oos.hpp"
+#include "heap_pending_record.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1261,17 +1262,14 @@ catcls_get_or_value_from_attribute (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_
 {
   OR_VALUE *attrs;
   DB_VALUE *attr_val_p;
-  DB_VALUE default_expr, val, db_value_default_expr_type, db_value_default_expr_format, db_value_default_expr_op;
+  DB_VALUE default_expr, val;
   DB_DEFAULT_EXPR_TYPE default_expr_type;
-  DB_SEQ *def_expr_seq = NULL;
   DB_SEQ *att_props = NULL;
   OR_VARINFO *vars = NULL;
   int size;
   int error = NO_ERROR;
   int flags;
   const char *default_expr_type_string = NULL;
-  const char *def_expr_format_string = NULL;
-  bool with_to_char = false;
 
   error = catcls_expand_or_value_by_def (value_p, &ct_Attribute);
   if (error != NO_ERROR)
@@ -1401,128 +1399,44 @@ catcls_get_or_value_from_attribute (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_
   att_props = db_get_set (&val);
   attr_val_p = &attrs[8].value;
   db_make_null (&default_expr);
+  valcnv_convert_value_to_string (attr_val_p);
   if (att_props != NULL)
     {
       size_t default_value_len = 0;
       const char *default_str_val = NULL;
 
-      if (classobj_get_prop (att_props, "default_expr", &default_expr) > 0)
+      db_string_truncate (attr_val_p, DB_MAX_IDENTIFIER_LENGTH);
+      default_str_val = db_get_string (attr_val_p);
+      if (default_str_val != NULL)
 	{
-	  size_t len;
-
-	  if (DB_VALUE_TYPE (&default_expr) == DB_TYPE_SEQUENCE)
-	    {
-	      assert (set_size (db_get_set (&default_expr)) == 3);
-	      def_expr_seq = db_get_set (&default_expr);
-
-	      error = set_get_element_nocopy (def_expr_seq, 0, &db_value_default_expr_op);
-	      if (error != NO_ERROR)
-		{
-		  goto error;
-		}
-	      assert (DB_VALUE_TYPE (&db_value_default_expr_op) == DB_TYPE_INTEGER
-		      && db_get_int (&db_value_default_expr_op) == (int) T_TO_CHAR);
-	      with_to_char = true;
-
-	      error = set_get_element_nocopy (def_expr_seq, 1, &db_value_default_expr_type);
-	      if (error != NO_ERROR)
-		{
-		  goto error;
-		}
-	      default_expr_type = (DB_DEFAULT_EXPR_TYPE) db_get_int (&db_value_default_expr_type);
-
-	      error = set_get_element_nocopy (def_expr_seq, 2, &db_value_default_expr_format);
-	      if (error != NO_ERROR)
-		{
-		  goto error;
-		}
-
-	      if (!db_value_is_null (&db_value_default_expr_format))
-		{
-#if !defined(NDEBUG)
-		  DB_TYPE db_value_type_local = db_value_type (&db_value_default_expr_format);
-		  assert (db_value_type_local == DB_TYPE_NULL
-			  || db_value_type_local == DB_TYPE_CHAR || db_value_type_local == DB_TYPE_VARCHAR);
-#endif
-		  assert (DB_VALUE_TYPE (&db_value_default_expr_format) == DB_TYPE_STRING);
-		  def_expr_format_string = db_get_string (&db_value_default_expr_format);
-		}
-	    }
-	  else
-	    {
-	      default_expr_type = (DB_DEFAULT_EXPR_TYPE) db_get_int (&default_expr);
-	    }
-
-	  default_expr_type_string = db_default_expression_string (default_expr_type);
-	  if (default_expr_type_string == NULL)
-	    {
-	      pr_clear_value (&default_expr);
-	      pr_clear_value (&val);
-	      assert (false);
-	      error = ER_GENERIC_ERROR;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	      goto error;
-	    }
-	  len = strlen (default_expr_type_string);
-	  char *default_str_val_tmp = NULL;
-
-	  if (with_to_char)
-	    {
-	      const char *default_expr_op_string = qdump_operator_type_string (T_TO_CHAR);
-	      assert (default_expr_op_string != NULL);
-
-	      len += ((default_expr_op_string ? strlen (default_expr_op_string) : 0)	/* to_char */
-		      + 6	/* parenthesis, a comma, a blank and quotes */
-		      + (def_expr_format_string ? strlen (def_expr_format_string) : 0));	/* nothing or format */
-
-	      default_str_val_tmp = (char *) db_private_alloc (thread_p, len + 1);
-	      if (default_str_val_tmp == NULL)
-		{
-		  pr_clear_value (&default_expr);
-		  pr_clear_value (&val);
-		  error = ER_OUT_OF_VIRTUAL_MEMORY;
-		  goto error;
-		}
-
-	      if (def_expr_format_string)
-		{
-		  snprintf (default_str_val_tmp, len + 1, "%s(%s, \'%s\')", default_expr_op_string,
-			    default_expr_type_string, def_expr_format_string);
-		}
-	      else
-		{
-		  snprintf (default_str_val_tmp, len + 1, "%s(%s)", default_expr_op_string, default_expr_type_string);
-		}
-	    }
-	  else
-	    {
-	      default_str_val_tmp = (char *) db_private_alloc (thread_p, len + 1);
-	      if (default_str_val_tmp == NULL)
-		{
-		  pr_clear_value (&default_expr);
-		  pr_clear_value (&val);
-		  error = ER_OUT_OF_VIRTUAL_MEMORY;
-		  goto error;
-		}
-	      strcpy (default_str_val_tmp, default_expr_type_string);
-	    }
-	  default_str_val = default_str_val_tmp;
-
-	  pr_clear_value (attr_val_p);	/* clean old default value */
-	  db_make_string (attr_val_p, default_str_val);
-	  attr_val_p->need_clear = true;
-	  default_value_len = len;
+	  default_value_len = strlen (default_str_val);
 	}
-      else
+
+      /* an expression DEFAULT shows its original text rather than the stored value */
+      if (classobj_get_prop (att_props, "default_expr_literal", &default_expr) > 0)
 	{
-	  /* update_default exists and default_expr is not a DEFAULT EXPRESSION or does not exist */
-	  valcnv_convert_value_to_string (attr_val_p);
-	  db_string_truncate (attr_val_p, DB_MAX_IDENTIFIER_LENGTH);
-	  default_str_val = db_get_string (attr_val_p);
-	  if (default_str_val != NULL)
+	  const char *edl_text = db_get_string (&default_expr);
+
+	  if (edl_text != NULL)
 	    {
-	      default_value_len = strlen (default_str_val);
+	      size_t edl_len = strlen (edl_text);
+	      char *edl_copy = (char *) db_private_alloc (thread_p, edl_len + 1);
+
+	      if (edl_copy == NULL)
+		{
+		  pr_clear_value (&default_expr);
+		  pr_clear_value (&val);
+		  error = ER_OUT_OF_VIRTUAL_MEMORY;
+		  goto error;
+		}
+	      strcpy (edl_copy, edl_text);
+	      pr_clear_value (attr_val_p);	/* clean old default value */
+	      db_make_string (attr_val_p, edl_copy);
+	      attr_val_p->need_clear = true;
+	      default_str_val = edl_copy;
+	      default_value_len = edl_len;
 	    }
+	  pr_clear_value (&default_expr);
 	}
 
       if (classobj_get_prop (att_props, "update_default", &default_expr) > 0)
@@ -1567,10 +1481,6 @@ catcls_get_or_value_from_attribute (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_
 	  db_make_string (attr_val_p, str_val);
 	  attr_val_p->need_clear = true;
 	}
-    }
-  else
-    {
-      valcnv_convert_value_to_string (attr_val_p);
     }
   pr_clear_value (&default_expr);
   pr_clear_value (&val);
@@ -3382,8 +3292,10 @@ catcls_get_or_value_from_buffer (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VAL
 
   offset_size = OR_GET_OFFSET_SIZE (buf_p->ptr);
 
-  /* header */
-  assert (offset_size == BIG_VAR_OFFSET_SIZE || offset_size == SHORT_VAR_OFFSET_SIZE);
+  /* header
+   * Catalog writers use 4-byte offsets, but rows rewritten by the generic object path (compactdb pass 1 nulls a
+   * reference to a deleted object, a migration tool) may carry 1- or 2-byte offsets. Any offset size is accepted:
+   * the variable table below is read with the record's own offset size. */
 
   repr_id_bits = or_get_record_repid_and_flags (buf_p, &rc);
   /* get bound_bits_flag and skip other MVCC header fields */
@@ -3563,6 +3475,60 @@ catcls_put_or_value_into_record (THREAD_ENTRY * thread_p, OR_VALUE * value_p, in
 
   return NO_ERROR;
 }
+
+/* *INDENT-OFF* */
+/*
+ * catcls_prepare_oos_record () - Put the large variable columns of a catalog row built by catcls into OOS, as the
+ *				  copy-area path does for the rows a client sends
+ *   return: error code
+ *   class_oid_p(in): the catalog class
+ *   record_p(in): the row catcls_put_or_value_into_record built; index maintenance keeps using it
+ *   pending(in/out): owns the prepared row
+ *   prepared_p(out): the prepared row, valid while pending lives
+ *   write_p(out): the row to give heap_update_logical: record_p or prepared_p
+ *
+ * Note: Without this a catalog row larger than a page, such as a long view definition in _db_query_spec, would be
+ *	 stored as REC_BIGONE. Only class objects may be (CBRD-28567).
+ */
+static int
+catcls_prepare_oos_record (THREAD_ENTRY * thread_p, OID * class_oid_p, RECDES * record_p, heap_pending_record * pending,
+			   RECDES * prepared_p, RECDES ** write_p)
+{
+  bool needs_preparation = false;
+  int error;
+
+  *write_p = record_p;
+  if (oid_is_oos_excluded_class (class_oid_p))
+    {
+      return NO_ERROR;
+    }
+
+  error = heap_oos_needs_record_preparation (thread_p, class_oid_p, record_p, &needs_preparation);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (!needs_preparation)
+    {
+      return heap_oos_begin_insert_publication (thread_p) == S_SUCCESS ? NO_ERROR
+	: (er_errid () == NO_ERROR ? ER_FAILED : er_errid ());
+    }
+
+  error = heap_prepare_oos_record (thread_p, class_oid_p, record_p, pending);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  *prepared_p = pending->get_recdes ();
+  error = heap_oos_finalize_record (thread_p, class_oid_p, prepared_p, pending);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  *write_p = prepared_p;
+  return NO_ERROR;
+}
+/* *INDENT-ON* */
 
 /*
  * catcls_get_or_value_from_class_record () -
@@ -3861,6 +3827,11 @@ catcls_insert_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
 {
   HEAP_OPERATION_CONTEXT update_context;
   RECDES record;
+  /* *INDENT-OFF* */
+  heap_pending_record pending;
+  /* *INDENT-ON* */
+  RECDES prepared;
+  RECDES *write_record;
   OR_VALUE *attrs;
   OR_VALUE *subset_p, *attr_p;
   int i, j, k;
@@ -3958,7 +3929,13 @@ catcls_insert_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
       goto error;
     }
 
-  heap_create_update_context (&update_context, hfid_p, oid_p, class_oid_p, &record, scan_p,
+  error = catcls_prepare_oos_record (thread_p, class_oid_p, &record, &pending, &prepared, &write_record);
+  if (error != NO_ERROR)
+    {
+      goto error;
+    }
+
+  heap_create_update_context (&update_context, hfid_p, oid_p, class_oid_p, write_record, scan_p,
 			      UPDATE_INPLACE_CURRENT_MVCCID);
   if (heap_update_logical (thread_p, &update_context) != NO_ERROR)
     {
@@ -4169,6 +4146,11 @@ catcls_update_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
   if (uflag == true)
     {
       HEAP_OPERATION_CONTEXT update_context;
+      /* *INDENT-OFF* */
+      heap_pending_record pending;
+      /* *INDENT-ON* */
+      RECDES prepared;
+      RECDES *write_record;
 
       record.length = catcls_guess_record_length (value_p);
       record.area_size = record.length;
@@ -4197,8 +4179,14 @@ catcls_update_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
 	  goto error;
 	}
 
+      error = catcls_prepare_oos_record (thread_p, class_oid_p, &record, &pending, &prepared, &write_record);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
+
       /* update in place */
-      heap_create_update_context (&update_context, hfid_p, oid_p, class_oid_p, &record, scan_p, force_in_place);
+      heap_create_update_context (&update_context, hfid_p, oid_p, class_oid_p, write_record, scan_p, force_in_place);
       if (heap_update_logical (thread_p, &update_context) != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);

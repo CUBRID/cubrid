@@ -274,8 +274,8 @@ shard_cqueue_initialize (T_SHARD_CQUEUE * q, int size)
   if (q->ent == NULL)
     {
       PROXY_LOG (PROXY_LOG_MODE_ERROR,
-		 "Not enough virtual memory. " "Failed to alloc shard cqueue entry. " "(errno:%d, size:%d).", errno,
-		 (size * sizeof (void *)));
+		 "Not enough virtual memory. " "Failed to alloc shard cqueue entry. " "(errno:%d, size:%llu).", errno,
+		 (unsigned long long) (size * sizeof (void *)));
 
       /* FAILED */
       return -1;

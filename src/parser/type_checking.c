@@ -62,6 +62,7 @@
 #include "db.h"
 #include "tz_support.h"
 #include "func_type.hpp"
+#include "eval_prop_def.h"
 
 #include "dbtype.h"
 
@@ -174,6 +175,8 @@ typedef struct expression_signature
   PT_ARG_TYPE arg1_type;
   PT_ARG_TYPE arg2_type;
   PT_ARG_TYPE arg3_type;
+  PT_EVAL_PROP prop;		/* how this overload behaves when evaluated (volatility, SI requirement,
+				 * allow_default); not part of the type contract */
 } EXPRESSION_SIGNATURE;
 
 /* SQL expression definition */
@@ -276,6 +279,8 @@ static PT_TYPE_ENUM pt_get_common_datetime_type (PARSER_CONTEXT * parser, PT_TYP
 						 PT_TYPE_ENUM arg1_type, PT_TYPE_ENUM arg2_type, PT_NODE * arg1,
 						 PT_NODE * arg2);
 static int pt_character_length_for_node (PT_NODE * node, const PT_TYPE_ENUM coerce_type);
+static int pt_evaluate_length_as_varchar (PARSER_CONTEXT * parser, PT_OP_TYPE op, DB_VALUE * arg,
+					  PT_NODE * arg_node, DB_VALUE * result);
 static PT_NODE *pt_wrap_expr_w_exp_dom_cast (PARSER_CONTEXT * parser, PT_NODE * expr);
 static bool pt_is_op_with_forced_common_type (PT_OP_TYPE op);
 static bool pt_check_const_fold_op_w_args (PT_OP_TYPE op, DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE * arg3,
@@ -293,6 +298,7 @@ static PT_NODE *pt_coerce_node_collection_of_collection (PARSER_CONTEXT * parser
 							 bool use_collate_modifier, PT_TYPE_ENUM wrap_type_for_maybe,
 							 PT_TYPE_ENUM wrap_type_collection);
 static int pt_check_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node);
+static bool pt_is_collation_cast_of_maybe (const PT_NODE * node);
 static int pt_check_recursive_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node);
 static PT_NODE *pt_node_to_enumeration_expr (PARSER_CONTEXT * parser, PT_NODE * data_type, PT_NODE * node);
 static PT_NODE *pt_select_list_to_enumeration_expr (PARSER_CONTEXT * parser, PT_NODE * data_type, PT_NODE * node);
@@ -307,6 +313,198 @@ static void pt_hv_consistent_data_type_with_domain (PARSER_CONTEXT * parser, PT_
 static void pt_update_host_var_data_type (PARSER_CONTEXT * parser, PT_NODE * hv_node);
 static bool pt_cast_needs_wrap_for_collation (PT_NODE * node, const INTL_CODESET codeset);
 static bool pt_is_dblink_related (PT_NODE * p);
+
+static PT_ALLOW_DEFAULT pt_get_op_allow_default (PT_OP_TYPE op);
+
+/* the operators a DEFAULT expression is transparent through: a cast, and the holder of a function call; neither has
+ * a signature, and their operand decides */
+#define PT_IS_DEFAULT_TRANSPARENT_OP(op) ((op) == PT_CAST || (op) == PT_FUNCTION_HOLDER)
+
+/*
+ * pt_get_op_allow_default () - whether an operator may appear in a column DEFAULT
+ *   return: the allow_default all the overloads of the operator share, UNSET if they differ or the operator has no
+ *	     signature
+ *   op(in): operator
+ *
+ * allow_default is a rule of the code, not of an overload: the completeness gate checks that the overloads agree.
+ */
+static PT_ALLOW_DEFAULT
+pt_get_op_allow_default (PT_OP_TYPE op)
+{
+  EXPRESSION_DEFINITION def;
+  PT_ALLOW_DEFAULT allow;
+  int i;
+
+  if (!pt_get_expression_definition (op, &def) || def.overloads_count <= 0)
+    {
+      return PT_ALLOW_DEFAULT_UNSET;
+    }
+
+  allow = def.overloads[0].prop.allow_default;
+  for (i = 1; i < def.overloads_count; i++)
+    {
+      if (def.overloads[i].prop.allow_default != allow)
+	{
+	  return PT_ALLOW_DEFAULT_UNSET;
+	}
+    }
+  return allow;
+}
+
+/*
+ * pt_find_default_not_allowed () - the first node of a DEFAULT expression that may not appear in a column DEFAULT
+ *   return: the node, NULL if the whole tree is allowed
+ *   node(in): expression tree (a single value, not a list)
+ *
+ * Decided by code (pt_get_op_allow_default, pt_get_func_allow_default), so it needs no type checking and runs
+ * before it: constant folding can dissolve a node into a literal and erase the evidence.  A literal is allowed, a
+ * cast and the holder of a function call are transparent, and anything else (a name, a host variable, a query, a
+ * held-back or forbidden operator or function) is not.
+ * pt_find_not_value_expr_form walks the same shapes for a stored procedure parameter: keep the two in step.
+ */
+PT_NODE *
+pt_find_default_not_allowed (PT_NODE * node)
+{
+  PT_NODE *found, *arg;
+
+  if (node == NULL)
+    {
+      return NULL;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_VALUE:
+      return NULL;
+
+    case PT_EXPR:
+      if (!PT_IS_DEFAULT_TRANSPARENT_OP (node->info.expr.op)
+	  && pt_get_op_allow_default (node->info.expr.op) != PT_DEFAULT_ALLOWED)
+	{
+	  return node;
+	}
+      found = pt_find_default_not_allowed (node->info.expr.arg1);
+      if (found == NULL)
+	{
+	  found = pt_find_default_not_allowed (node->info.expr.arg2);
+	}
+      if (found == NULL)
+	{
+	  found = pt_find_default_not_allowed (node->info.expr.arg3);
+	}
+      return found;
+
+    case PT_FUNCTION:
+      if (pt_get_func_allow_default (node->info.function.function_type) != PT_DEFAULT_ALLOWED)
+	{
+	  return node;
+	}
+      for (arg = node->info.function.arg_list; arg != NULL; arg = arg->next)
+	{
+	  found = pt_find_default_not_allowed (arg);
+	  if (found != NULL)
+	    {
+	      return found;
+	    }
+	}
+      return NULL;
+
+    default:
+      return node;
+    }
+}
+
+/*
+ * pt_get_expr_tree_volatility () - effective volatility of an expression tree
+ *   return: bottom-up MAX volatility over the tree
+ *   node(in): expression tree (a single value, not a list), type-checked or restored from a Compact DEFAULT Tree
+ *   unclassified_node(out): the first node found whose volatility is UNSET
+ *			     (unclassified operator, function, or a node type this
+ *			     walk does not understand); left untouched otherwise
+ *
+ * Literals are IMMUTABLE; an operator or function node is the MAX of its own volatility and its operands'.  Its own
+ * volatility is the one of the overload type checking matched for its argument types (expr_volatility), so RAND ()
+ * and RAND (seed) differ; there is no fallback to the code.  A cast is transparent, except that one into or out of a
+ * type with a time zone is STABLE.  An operator that typed as NULL without matching an overload (a NULL argument) is
+ * the constant NULL.  Anything not classified yields UNSET, which
+ * taints the whole result so the caller will not fold it.  A pure query: no diagnosis here -- the caller reports
+ * the recorded node.
+ */
+PT_VOLATILITY
+pt_get_expr_tree_volatility (PT_NODE * node, PT_NODE ** unclassified_node)
+{
+  PT_VOLATILITY v;
+
+  assert (unclassified_node != NULL);
+
+  if (node == NULL)
+    {
+      /* a missing operand is the neutral element of MAX-propagation */
+      return PT_VOLATILITY_IMMUTABLE;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_VALUE:
+      return PT_VOLATILITY_IMMUTABLE;
+
+    case PT_EXPR:
+      if (PT_IS_DEFAULT_TRANSPARENT_OP (node->info.expr.op))
+	{
+	  /* the holder keeps the PT_FUNCTION in arg1; a cast adds no volatility of its own, but one into or out of
+	   * a type with a time zone may read the session time zone (a value without a zone takes it, an LTZ value
+	   * is seen in it) */
+	  v = pt_get_expr_tree_volatility (node->info.expr.arg1, unclassified_node);
+	  if (node->info.expr.op == PT_CAST && node->info.expr.arg1 != NULL
+	      && (PT_IS_DATE_TIME_WITH_TZ_TYPE (node->type_enum)
+		  || PT_IS_DATE_TIME_WITH_TZ_TYPE (node->info.expr.arg1->type_enum)))
+	    {
+	      v = pt_volatility_max (v, PT_VOLATILITY_STABLE);
+	    }
+	  return v;
+	}
+      v = node->info.expr.expr_volatility;
+      if (v == PT_VOLATILITY_UNSET && node->type_enum == PT_TYPE_NULL)
+	{
+	  v = PT_VOLATILITY_IMMUTABLE;
+	}
+      if (v == PT_VOLATILITY_UNSET && *unclassified_node == NULL)
+	{
+	  /* record the unclassified operator itself; a parent tainted only through
+	   * MAX-propagation keeps its own (set) volatility and is not recorded */
+	  *unclassified_node = node;
+	}
+      v = pt_volatility_max (v, pt_get_expr_tree_volatility (node->info.expr.arg1, unclassified_node));
+      v = pt_volatility_max (v, pt_get_expr_tree_volatility (node->info.expr.arg2, unclassified_node));
+      v = pt_volatility_max (v, pt_get_expr_tree_volatility (node->info.expr.arg3, unclassified_node));
+      return v;
+
+    case PT_FUNCTION:
+      {
+	PT_NODE *arg;
+
+	v = node->info.function.expr_volatility;
+	if (v == PT_VOLATILITY_UNSET && *unclassified_node == NULL)
+	  {
+	    *unclassified_node = node;
+	  }
+	for (arg = node->info.function.arg_list; arg != NULL; arg = arg->next)
+	  {
+	    v = pt_volatility_max (v, pt_get_expr_tree_volatility (arg, unclassified_node));
+	  }
+	return v;
+      }
+
+    default:
+      /* names (column refs), host vars, sub-queries: not classified for DEFAULT
+       * folding in this scope */
+      if (*unclassified_node == NULL)
+	{
+	  *unclassified_node = node;
+	}
+      return PT_VOLATILITY_UNSET;
+    }
+}
 
 /*
  * pt_get_expression_definition () - get the expression definition for the
@@ -336,6 +534,12 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
 
   sig.return_type.type = pt_arg_type::NORMAL;
   sig.return_type.val.type = PT_TYPE_NONE;
+
+  /* default: the overload is held back (unclassified).  A reviewed case sets sig.prop before storing each
+   * overload. */
+  sig.prop.volatility = PT_VOLATILITY_UNSET;
+  sig.prop.si_requirement = PT_SI_NONE;
+  sig.prop.allow_default = PT_ALLOW_DEFAULT_UNSET;
 
   switch (op)
     {
@@ -455,10 +659,45 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       break;
 
     case PT_RAND:
+      num = 0;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+
+      /* RAND (): one value for the whole statement */
+      sig.prop.volatility = PT_VOLATILITY_STABLE;
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_NONE;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_INTEGER;
+
+      def->overloads[num++] = sig;
+
+      /* RAND (seed): the next value of its sequence on every evaluation */
+      sig.prop.volatility = PT_VOLATILITY_VOLATILE;
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_INTEGER;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_INTEGER;
+
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
     case PT_RANDOM:
       num = 0;
 
-      /* one overload */
+      /* row-level random: both overloads (with or without a seed) recompute on
+       * every evaluation, so the whole operator is VOLATILE */
+      sig.prop.volatility = PT_VOLATILITY_VOLATILE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
 
       /* arg1 */
       sig.arg1_type.type = pt_arg_type::NORMAL;
@@ -484,10 +723,45 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       break;
 
     case PT_DRAND:
+      num = 0;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+
+      /* DRAND (seed): the next value of its sequence on every evaluation */
+      sig.prop.volatility = PT_VOLATILITY_VOLATILE;
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_INTEGER;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_DOUBLE;
+
+      def->overloads[num++] = sig;
+
+      /* DRAND (): one value for the whole statement */
+      sig.prop.volatility = PT_VOLATILITY_STABLE;
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_NONE;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_DOUBLE;
+
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
     case PT_DRANDOM:
       num = 0;
 
-      /* one overload */
+      /* row-level random: both overloads (with or without a seed) recompute on
+       * every evaluation, so the whole operator is VOLATILE */
+      sig.prop.volatility = PT_VOLATILITY_VOLATILE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
 
       /* arg1 */
       sig.arg1_type.type = pt_arg_type::NORMAL;
@@ -555,6 +829,12 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       /* arg1 */
       sig.arg1_type.type = pt_arg_type::GENERIC;
       sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_BIT;
+      /* return type */
+      def->overloads[num++] = sig;
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_BFILE;
       /* return type */
       def->overloads[num++] = sig;
 
@@ -1333,6 +1613,16 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_CONCAT:
     case PT_SYS_CONNECT_BY_PATH:
       num = 0;
+      if (op == PT_SYS_CONNECT_BY_PATH)
+	{
+	  /* reads the rows of a hierarchical query, which a DEFAULT has none of */
+	  sig.prop.allow_default = PT_DEFAULT_NOT_ALLOWED;
+	}
+      else
+	{
+	  sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+	  sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+	}
 
       /* two overloads */
 
@@ -1372,14 +1662,41 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       def->overloads_count = num;
       break;
 
+    case PT_SYS_GUID:
+      num = 0;
+
+      /* row-determined: a fresh GUID on every evaluation */
+      sig.prop.volatility = PT_VOLATILITY_VOLATILE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+
+      /* one overload: no arguments, just a return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_VARCHAR;
+
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
     case PT_DATABASE:
     case PT_SCHEMA:
     case PT_VERSION:
     case PT_CURRENT_USER:
     case PT_LIST_DBS:
-    case PT_SYS_GUID:
     case PT_USER:
       num = 0;
+
+      /* session dependent: constant within a statement, not foldable at DDL time */
+      if (op == PT_LIST_DBS)
+	{
+	  /* the client cannot evaluate it */
+	  sig.prop.allow_default = PT_DEFAULT_NOT_ALLOWED;
+	}
+      else
+	{
+	  sig.prop.volatility = PT_VOLATILITY_STABLE;
+	  sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+	}
 
       /* one overload */
 
@@ -1394,6 +1711,10 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
 
     case PT_UUID:
       num = 0;
+
+      /* row-determined: a fresh UUID on every evaluation */
+      sig.prop.volatility = PT_VOLATILITY_VOLATILE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
 
       /* first overload: UUID() -> BIT (defaults to UUID(4)) */
       sig.arg1_type.type = pt_arg_type::NORMAL;
@@ -1569,6 +1890,9 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_MOD:
       num = 0;
 
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+
       /* one overload */
 
       /* arg1 */
@@ -1589,6 +1913,9 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_MODULUS:
       num = 0;
 
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+
       /* one overload */
 
       /* arg1 */
@@ -1607,6 +1934,9 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
 
     case PT_TIMES:
       num = 0;
+
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
 
       /* two overloads */
 
@@ -1637,6 +1967,11 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
 
     case PT_PLUS:
       num = 0;
+
+      /* arithmetic/string/collection addition is a pure function of its
+       * operands -- same inputs always yield the same output. */
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
 
       /* number + number */
       sig.arg1_type.type = pt_arg_type::GENERIC;
@@ -1683,6 +2018,9 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
 
     case PT_MINUS:
       num = 0;
+
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
 
       /* 4 overloads */
 
@@ -1915,6 +2253,9 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
 
     case PT_UUID_FORMAT:
       num = 0;
+
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
 
       /* UUID_FORMAT (STRING) */
       sig.arg1_type.type = pt_arg_type::GENERIC;
@@ -2162,6 +2503,9 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
 
     case PT_STRCAT:
       num = 0;
+      /* the same concatenation as CONCAT of two arguments */
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
 
       /* two overloads */
 
@@ -2186,6 +2530,11 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_CURRENT_DATE:
       num = 0;
 
+      /* constant within a statement, differs across statements */
+      sig.prop.volatility = PT_VOLATILITY_STABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+      sig.prop.si_requirement = PT_SI_SYS_DATETIME;
+
       /* one overload */
 
       /* return type */
@@ -2199,6 +2548,11 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_SYS_DATETIME:
     case PT_CURRENT_DATETIME:
       num = 0;
+
+      /* constant within a statement, differs across statements */
+      sig.prop.volatility = PT_VOLATILITY_STABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+      sig.prop.si_requirement = PT_SI_SYS_DATETIME;
 
       /* one overload */
 
@@ -2215,6 +2569,11 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_CURRENT_TIME:
       num = 0;
 
+      /* constant within a statement, differs across statements */
+      sig.prop.volatility = PT_VOLATILITY_STABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+      sig.prop.si_requirement = PT_SI_SYS_DATETIME;
+
       /* one overload */
 
       /* return type */
@@ -2229,6 +2588,11 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_UTC_TIMESTAMP:
     case PT_CURRENT_TIMESTAMP:
       num = 0;
+
+      /* constant within a statement, differs across statements */
+      sig.prop.volatility = PT_VOLATILITY_STABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+      sig.prop.si_requirement = PT_SI_SYS_DATETIME;
 
       /* one overload */
 
@@ -2429,6 +2793,11 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_WEEKF:
       num = 0;
 
+      /* the parser writes the default_week_format of the session as the mode WEEK (d) leaves out, and a NULL mode
+       * gives NULL, so the value depends on the arguments alone */
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+
       /* two overloads */
 
       /* arg1 */
@@ -2451,6 +2820,171 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       /* return type */
       sig.return_type.type = pt_arg_type::NORMAL;
       sig.return_type.val.type = PT_TYPE_INTEGER;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_CFILE_LENGTH:
+      num = 0;
+
+      /* one overload */
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_CFILE;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_BIGINT;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_BFILE_LENGTH:
+      num = 0;
+
+      /* one overload */
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_BFILE;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_BIGINT;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_BIT_TO_BFILE:
+      num = 0;
+
+      /* one overload */
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::GENERIC;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_BIT;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_BFILE;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_CHAR_TO_CFILE:
+      num = 0;
+
+      /* one overload */
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::GENERIC;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_STRING;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_CFILE;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_CHAR_TO_BFILE:
+      num = 0;
+
+      /* one overload */
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::GENERIC;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_STRING;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_BFILE;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_BFILE_FROM_FILE:
+      num = 0;
+
+      /* one overload */
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::GENERIC;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_STRING;
+
+      /* arg2: the parser-added result type tag, kept through coercion (see PT_BLOB_FROM_FILE) */
+      sig.arg2_type.type = pt_arg_type::NORMAL;
+      sig.arg2_type.val.type = PT_TYPE_BFILE;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_BFILE;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_CFILE_FROM_FILE:
+      num = 0;
+
+      /* one overload */
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::GENERIC;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_STRING;
+
+      /* arg2: the parser-added result type tag, kept through coercion (see PT_BLOB_FROM_FILE) */
+      sig.arg2_type.type = pt_arg_type::NORMAL;
+      sig.arg2_type.val.type = PT_TYPE_CFILE;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_CFILE;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_BFILE_TO_BIT:
+      num = 0;
+
+      /* one overload */
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_BFILE;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_VARBIT;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_CFILE_TO_CHAR:
+      num = 0;
+
+      /* one overload */
+
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_CFILE;
+
+      /* arg2 */
+      sig.arg2_type.type = pt_arg_type::NORMAL;
+      sig.arg2_type.val.type = PT_TYPE_INTEGER;
+
+      /* return type */
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_VARCHAR;
       def->overloads[num++] = sig;
 
       def->overloads_count = num;
@@ -2550,6 +3084,12 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       sig.arg1_type.type = pt_arg_type::GENERIC;
       sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_STRING;
 
+      /* arg2: the parser-added tag of the result type.  Declared so that coercion keeps it: the expression is
+       * evaluated only at XASL generation, so later type checks see arg2 again and would otherwise take a coerced,
+       * untyped arg2 for a NULL argument and type the whole expression NULL. */
+      sig.arg2_type.type = pt_arg_type::NORMAL;
+      sig.arg2_type.val.type = PT_TYPE_BLOB;
+
       /* return type */
       sig.return_type.type = pt_arg_type::NORMAL;
       sig.return_type.val.type = PT_TYPE_BLOB;
@@ -2567,9 +3107,67 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       sig.arg1_type.type = pt_arg_type::GENERIC;
       sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_STRING;
 
+      /* arg2: the parser-added tag of the result type.  Declared so that coercion keeps it: the expression is
+       * evaluated only at XASL generation, so later type checks see arg2 again and would otherwise take a coerced,
+       * untyped arg2 for a NULL argument and type the whole expression NULL. */
+      sig.arg2_type.type = pt_arg_type::NORMAL;
+      sig.arg2_type.val.type = PT_TYPE_CLOB;
+
       /* return type */
       sig.return_type.type = pt_arg_type::NORMAL;
       sig.return_type.val.type = PT_TYPE_CLOB;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_BFILE_TO_BLOB:
+      num = 0;
+
+      /* one overload: BFILE -> BLOB */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_BFILE;
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_BLOB;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_BLOB_TO_BFILE:
+      num = 0;
+
+      /* one overload: BLOB -> BFILE */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_BLOB;
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_BFILE;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_CFILE_TO_CLOB:
+      num = 0;
+
+      /* one overload: CFILE -> CLOB */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_CFILE;
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_CLOB;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_CLOB_TO_CFILE:
+      num = 0;
+
+      /* one overload: CLOB -> CFILE */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_CLOB;
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_CFILE;
       def->overloads[num++] = sig;
 
       def->overloads_count = num;
@@ -3144,10 +3742,10 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       def->overloads[num++] = sig;
 
       sig.arg1_type.type = pt_arg_type::GENERIC;
-      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
 
       sig.arg2_type.type = pt_arg_type::GENERIC;
-      sig.arg2_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.arg2_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
 
       sig.return_type.type = pt_arg_type::NORMAL;
       sig.return_type.val.type = PT_TYPE_LOGICAL;
@@ -3289,18 +3887,18 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       sig.return_type.val.type = PT_TYPE_VARCHAR;
       def->overloads[num++] = sig;
 
-      /* arg1 : generic lob, arg2 : generic lob */
+      /* arg1 : generic lobfile, arg2 : generic lobfile */
       sig.arg1_type.type = pt_arg_type::GENERIC;
-      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
       sig.arg2_type.type = pt_arg_type::GENERIC;
-      sig.arg2_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.arg2_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
       sig.return_type.type = pt_arg_type::GENERIC;
-      sig.return_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.return_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
       def->overloads[num++] = sig;
 
       /* arg1 : generic sequence, arg2 : generic type any */
       sig.arg1_type.type = pt_arg_type::GENERIC;
-      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
       sig.arg2_type.type = pt_arg_type::GENERIC;
       sig.arg2_type.val.generic_type = PT_GENERIC_TYPE_ANY;
       sig.return_type.type = pt_arg_type::NORMAL;
@@ -3326,6 +3924,12 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_LEAST:
     case PT_GREATEST:
       num = 0;
+
+      /* pure selection over the operands: no environment, session, clock, or
+       * server state is read, so the operators are IMMUTABLE (an operand's own
+       * volatility still propagates over them) */
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
 
       /* one overload */
 
@@ -3477,20 +4081,20 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       sig.return_type.val.type = PT_TYPE_VARCHAR;
       def->overloads[num++] = sig;
 
-      /* arg1, arg2, arg3 : generic lob */
+      /* arg1, arg2, arg3 : generic lobfile */
       sig.arg1_type.type = pt_arg_type::GENERIC;
-      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
       sig.arg2_type.type = pt_arg_type::GENERIC;
-      sig.arg2_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.arg2_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
       sig.arg3_type.type = pt_arg_type::GENERIC;
-      sig.arg3_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.arg3_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
       sig.return_type.type = pt_arg_type::GENERIC;
-      sig.return_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.return_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
       def->overloads[num++] = sig;
 
-      /* arg1 : generic lob, arg2, arg3 : generic type any */
+      /* arg1 : generic lobfile, arg2, arg3 : generic type any */
       sig.arg1_type.type = pt_arg_type::GENERIC;
-      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_LOB;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_LOBFILE;
       sig.arg2_type.type = pt_arg_type::GENERIC;
       sig.arg2_type.val.generic_type = PT_GENERIC_TYPE_ANY;
       sig.arg3_type.type = pt_arg_type::GENERIC;
@@ -3533,6 +4137,10 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_UNARY_MINUS:
       num = 0;
 
+      /* pure function of its argument */
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+
       /* one overload */
 
       sig.arg1_type.type = pt_arg_type::GENERIC;
@@ -3547,6 +4155,10 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
 
     case PT_TO_CHAR:
       num = 0;
+
+      /* NLS/format-environment dependent: re-evaluated rather than folded at DDL time */
+      sig.prop.volatility = PT_VOLATILITY_STABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
 
       /* four overloads */
 
@@ -3807,6 +4419,12 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_UNIX_TIMESTAMP:
       num = 0;
 
+      /* UNIX_TIMESTAMP () reads the statement clock; the one-argument forms
+       * convert through the session timezone, so all overloads are STABLE
+       * (looks-immutable-but-environment-dependent must not fold at DDL). */
+      sig.prop.volatility = PT_VOLATILITY_STABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+
       /* three overloads */
 
       /* UNIX_TIMESTAMP(string) */
@@ -3823,7 +4441,8 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       sig.return_type.val.type = PT_TYPE_INTEGER;
       def->overloads[num++] = sig;
 
-      /* UNIX_TIMESTAMP (void) */
+      /* UNIX_TIMESTAMP (void): the only overload that reads the statement clock */
+      sig.prop.si_requirement = PT_SI_SYS_DATETIME;
       sig.arg1_type.type = pt_arg_type::NORMAL;
       sig.arg1_type.val.type = PT_TYPE_NONE;
       sig.return_type.type = pt_arg_type::NORMAL;
@@ -4880,6 +5499,38 @@ pt_type_null_signature_binds (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_type_signature_binds_by_value () - CBRD-25678: in the compilation of a bind type signature, the untyped user host
+ *   variable operands of an operator whose rule depends on its operands' types take the types of their values, as
+ *   literals of those values would have: the rule then converts the operands as it converts the literals. FIELD
+ *   compares the search value with each candidate by the types of both, so all its operands count. FORMAT formats
+ *   the number in its own type, so only the number (arg1) counts: the rule makes the decimals a BIGINT whatever their
+ *   type, and a value-typed decimals position would only recompile the statement for each type of it.
+ *   The positions stay value-typed: a later value of another type recompiles the statement for its own signature.
+ *   pt_type_host_var_by_value () leaves out the compilation under set_host_var, which consumes the values.
+ */
+static void
+pt_type_signature_binds_by_value (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *number = node->info.expr.arg1;
+
+  if (node->info.expr.op == PT_FORMAT && number != NULL && number->node_type == PT_HOST_VAR
+      && number->info.host_var.var_type == PT_HOST_IN && parser->host_variables != NULL
+      && number->info.host_var.index < parser->host_var_count
+      && DB_VALUE_DOMAIN_TYPE (&parser->host_variables[number->info.host_var.index]) == DB_TYPE_NULL)
+    {
+      /* a NULL formats to NULL in any type, so it keeps the type of the PREPARE. Typed NULL, the result would be a
+       * string of another domain than the PREPARE gave */
+      return;
+    }
+  (void) pt_type_host_var_by_value (parser, node->info.expr.arg1);
+  if (node->info.expr.op == PT_FIELD)
+    {
+      (void) pt_type_host_var_by_value (parser, node->info.expr.arg2);
+      (void) pt_type_host_var_by_value (parser, node->info.expr.arg3);
+    }
+}
+
+/*
  * pt_coerce_expression_argument () - check if arg has the correct type and
  *				      wrap arg with a cast node to def_type
  *				      if needed.
@@ -4930,6 +5581,17 @@ pt_coerce_expression_argument (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE 
   if (def_type == PT_TYPE_LOGICAL)
     {
       /* no cast for type logical. this is an error and we should report it */
+      return ER_FAILED;
+    }
+
+  /* a BFILE/CFILE converts only explicitly, except a CFILE in LIKE (read as text, as the manual shows);
+   * a CLOB/BLOB is wrapped in a CAST below, as develop's LOB was */
+  if (PT_IS_LOBFILE_TYPE (node->type_enum) && !PT_IS_LOB_FAMILY_TYPE (def_type) && expr != NULL
+      && expr->node_type == PT_EXPR
+      && !(node->type_enum == PT_TYPE_CFILE && (expr->info.expr.op == PT_LIKE || expr->info.expr.op == PT_NOT_LIKE)))
+    {
+      PT_ERRORmf2 (parser, expr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_1,
+		   pt_show_binopcode (expr->info.expr.op), pt_show_type_enum (node->type_enum));
       return ER_FAILED;
     }
 
@@ -5061,7 +5723,7 @@ pt_coerce_expression_argument (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE 
 		  return NO_ERROR;
 		}
 	    }
-	  new_node = pt_wrap_collection_with_cast_op (parser, node, def_type, data_type, false);
+	  new_node = pt_wrap_collection_with_cast_op (parser, node, def_type, data_type, false, false);
 	}
       else
 	{
@@ -5247,7 +5909,8 @@ pt_infer_common_type (const PT_OP_TYPE op, PT_TYPE_ENUM * arg1, PT_TYPE_ENUM * a
  *  collection's elements.
  *
  *  Note: The PT_TYPE_MAYBE is ignored and all numeric types
- *  are counted as one.
+ *  are counted as one. A NULL element is left out: it is a value of
+ *  any type, so it gives the collection no type and needs no cast.
  */
 static PT_TYPE_ENUM
 pt_get_common_collection_type (const PT_NODE * set, bool * is_multitype)
@@ -5268,12 +5931,20 @@ pt_get_common_collection_type (const PT_NODE * set, bool * is_multitype)
       data_type = set->data_type;
     }
 
-  if (data_type)
+  for (; data_type != NULL; data_type = data_type->next)
     {
-      common_type = data_type->type_enum;
-      for (data_type = data_type->next; data_type; data_type = data_type->next)
+      temp_type = data_type->type_enum;
+      if (temp_type == PT_TYPE_NULL)
 	{
-	  temp_type = data_type->type_enum;
+	  /* a NULL gives the list no type (see the note above): a cast taken from NULLs alone has no precision */
+	  continue;
+	}
+      if (common_type == PT_TYPE_NONE)
+	{
+	  common_type = temp_type;
+	}
+      else
+	{
 	  if (common_type != temp_type && temp_type != PT_TYPE_MAYBE
 	      && (!PT_IS_NUMERIC_TYPE (temp_type) || !PT_IS_NUMERIC_TYPE (common_type)))
 	    {
@@ -5712,7 +6383,7 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 	  data_type->info.data_type.collation_id = collation_id;
 	}
 
-      arg2 = pt_wrap_collection_with_cast_op (parser, arg2, sig.arg2_type.val.type, data_type, false);
+      arg2 = pt_wrap_collection_with_cast_op (parser, arg2, sig.arg2_type.val.type, data_type, false, true);
       if (!arg2)
 	{
 	  return NULL;
@@ -6297,6 +6968,105 @@ does_op_specially_treat_null_arg (PT_OP_TYPE op)
 }
 
 /*
+ * pt_eval_prop_op_allow_default () - the allow_default of an operator, for the completeness gate
+ *   return: PT_ALLOW_DEFAULT, or -1 for the two operators a DEFAULT expression is transparent through
+ *   op(in): a PT_OP_TYPE
+ */
+int
+pt_eval_prop_op_allow_default (int op)
+{
+  if (PT_IS_DEFAULT_TRANSPARENT_OP (op))
+    {
+      return -1;
+    }
+  return (int) pt_get_op_allow_default ((PT_OP_TYPE) op);
+}
+
+/*
+ * pt_eval_prop_check_overload () - the rules of the completeness gates for one overload of an operator or function
+ *   return: number of violations
+ *   prop(in): the evaluation properties of the overload
+ *   allow(in): the allow_default of the code (its first overload)
+ *   kind(in), code(in), unit(in), i(in): what to name in a report: "op" or "function", its code, "overload" or
+ *	"signature", its index
+ */
+int
+pt_eval_prop_check_overload (const PT_EVAL_PROP * prop, PT_ALLOW_DEFAULT allow, const char *kind, int code,
+			     const char *unit, int i)
+{
+  int violations = 0;
+
+  if (prop->allow_default != allow)
+    {
+      violations++;
+      fprintf (stderr, "eval-prop gate: %s %d allow_default differs across %ss\n", kind, code, unit);
+    }
+  if (prop->allow_default == PT_DEFAULT_ALLOWED && prop->volatility == PT_VOLATILITY_UNSET)
+    {
+      violations++;
+      fprintf (stderr, "eval-prop gate: %s %d %s %d is allowed in a DEFAULT without a volatility\n", kind, code, unit,
+	       i);
+    }
+  if (prop->allow_default != PT_DEFAULT_ALLOWED
+      && (prop->volatility != PT_VOLATILITY_UNSET || prop->si_requirement != PT_SI_NONE))
+    {
+      violations++;
+      fprintf (stderr, "eval-prop gate: %s %d %s %d has properties nothing reads\n", kind, code, unit, i);
+    }
+  return violations;
+}
+
+/*
+ * pt_eval_prop_self_check_ops () - completeness gate over the operators
+ *   return: number of violations (0: the classification is consistent)
+ *
+ * Checks every operator with signatures:
+ *   - its overloads agree on allow_default (it is read per code);
+ *   - allowed in a DEFAULT: every overload has a volatility, or a DEFAULT using it could not be stored;
+ *   - not allowed (forbidden or held back): no overload has one, since nothing reads it and so nothing verifies it;
+ *   - allowed in a DEFAULT: an overload declares the statement clock exactly when the operator reads it without an
+ *     argument (pt_op_reads_statement_clock), or a stamped node would be evaluated on the client without the clock.
+ * Whether a held-back operator is held back on purpose is checked by the unit test, which lists them.
+ */
+int
+pt_eval_prop_self_check_ops (void)
+{
+  int violations = 0;
+  int opcode, i;
+
+  for (opcode = PT_AND; opcode < PT_LAST_OPCODE; opcode++)
+    {
+      EXPRESSION_DEFINITION def;
+      PT_ALLOW_DEFAULT allow;
+      bool declares_clock = false;
+
+      if (!pt_get_expression_definition ((PT_OP_TYPE) opcode, &def) || def.overloads_count <= 0)
+	{
+	  continue;
+	}
+
+      allow = def.overloads[0].prop.allow_default;
+      for (i = 0; i < def.overloads_count; i++)
+	{
+	  const PT_EVAL_PROP *prop = &def.overloads[i].prop;
+
+	  violations += pt_eval_prop_check_overload (prop, allow, "op", opcode, "overload", i);
+	  if ((prop->si_requirement & PT_SI_SYS_DATETIME) != 0)
+	    {
+	      declares_clock = true;
+	    }
+	}
+      if (allow == PT_DEFAULT_ALLOWED && declares_clock != pt_op_reads_statement_clock ((PT_OP_TYPE) opcode, NULL))
+	{
+	  violations++;
+	  fprintf (stderr, "eval-prop gate: op %d declares the statement clock differently from its code\n", opcode);
+	}
+    }
+
+  return violations;
+}
+
+/*
  *  pt_apply_expressions_definition () - evaluate which expression signature
  *					 best matches the received arguments
  *					 and cast arguments to the types
@@ -6428,6 +7198,16 @@ pt_apply_expressions_definition (PARSER_CONTEXT * parser, PT_NODE ** node)
     }
 
   sig = def.overloads[best_match];
+
+  /* the node behaves as the overload matched for its argument types: RAND () and RAND (seed) differ */
+  expr->info.expr.expr_volatility = sig.prop.volatility;
+  expr->info.expr.expr_si_requirement = sig.prop.si_requirement;
+  if (op == PT_UUID && pt_op_reads_statement_clock (op, arg1))
+    {
+      /* the version decides: only UUID (7), or a version known at evaluation, reads the statement clock */
+      expr->info.expr.expr_si_requirement |= PT_SI_SYS_DATETIME;
+    }
+
   if (pt_is_range_expression (op))
     {
       /* Range expressions are expressions that compare an argument with a subquery or a collection. We handle these
@@ -6847,6 +7627,15 @@ pt_is_symmetric_op (const PT_OP_TYPE op)
     case PT_UUID:
     case PT_IF:
     case PT_POWER:
+    case PT_BIT_TO_BFILE:
+    case PT_BFILE_FROM_FILE:
+    case PT_BFILE_LENGTH:
+    case PT_BFILE_TO_BIT:
+    case PT_CHAR_TO_BFILE:
+    case PT_CHAR_TO_CFILE:
+    case PT_CFILE_FROM_FILE:
+    case PT_CFILE_LENGTH:
+    case PT_CFILE_TO_CHAR:
     case PT_BIT_TO_BLOB:
     case PT_BLOB_FROM_FILE:
     case PT_BLOB_LENGTH:
@@ -6856,6 +7645,10 @@ pt_is_symmetric_op (const PT_OP_TYPE op)
     case PT_CLOB_FROM_FILE:
     case PT_CLOB_LENGTH:
     case PT_CLOB_TO_CHAR:
+    case PT_BFILE_TO_BLOB:
+    case PT_BLOB_TO_BFILE:
+    case PT_CFILE_TO_CLOB:
+    case PT_CLOB_TO_CFILE:
     case PT_TYPEOF:
     case PT_INDEX_CARDINALITY:
     case PT_ESTIMATED_TABLE_ROWS:
@@ -7817,6 +8610,14 @@ pt_eval_type_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
 
   /* To ensure that after exit of recursive expression node the evaluation of type will continue in normal mode */
   *continue_walk = PT_CONTINUE_WALK;
+
+  if (node->flag.is_restored_default)
+    {
+      /* a grafted DEFAULT keeps the types it was restored with, whatever the session of this statement */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
   if (sc_info->donot_fold == true)
     {				/* skip folding */
       return node;
@@ -8478,24 +9279,30 @@ pt_fold_constants_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
       return node;
     }
 
-  switch (node->node_type)
+  if (node->node_type == PT_FUNCTION && node->info.function.function_type == F_BENCHMARK)
     {
-    case PT_EXPR:
-      node = pt_fold_const_expr (parser, node, arg);
-      break;
-    case PT_FUNCTION:
-      if (node->info.function.function_type == F_BENCHMARK)
-	{
-	  // restore walking; I hope this was continue_walk!
-	  *continue_walk = PT_CONTINUE_WALK;
-	}
-      else
-	{
-	  node = pt_fold_const_function (parser, node);
-	}
-      break;
-    default:
-      break;
+      // restore walking; I hope this was continue_walk!
+      *continue_walk = PT_CONTINUE_WALK;
+      return node;
+    }
+
+  if (node->node_type != PT_EXPR && node->node_type != PT_FUNCTION)
+    {
+      return node;
+    }
+
+  /* a function may succeed and leave an error, and ROUND () returns an error that was left before it */
+  er_stack_push ();
+
+  node = pt_fold_const_node (parser, node, sc_info);
+
+  if (pt_has_error (parser))
+    {
+      er_stack_pop_and_keep_error ();
+    }
+  else
+    {
+      er_stack_pop ();
     }
 
   if (node == NULL)
@@ -8505,6 +9312,28 @@ pt_fold_constants_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
     }
 
   return node;
+}
+
+/*
+ * pt_fold_const_node () - fold one expression or function node whose operands are already folded: the step
+ *	of the folding pass for one node, also for a root held back from that pass with do_not_fold
+ *   return: the folded node, or the node itself where it does not fold
+ *   parser(in):
+ *   node(in):
+ *   sc_info(in): the SEMANTIC_CHK_INFO of the pass, or NULL
+ */
+PT_NODE *
+pt_fold_const_node (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO * sc_info)
+{
+  switch (node->node_type)
+    {
+    case PT_EXPR:
+      return pt_fold_const_expr (parser, node, sc_info);
+    case PT_FUNCTION:
+      return pt_fold_const_function (parser, node);
+    default:
+      return node;
+    }
 }
 
 /*
@@ -8524,6 +9353,12 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
   PT_NODE *list;
   STATEMENT_SET_FOLD do_fold;
   PT_MISC_TYPE is_subquery;
+
+  if (node->flag.is_restored_default)
+    {
+      /* see pt_eval_type_pre */
+      return node;
+    }
 
   switch (node->node_type)
     {
@@ -8728,6 +9563,11 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
 	  dt = parser_new_node (parser, PT_DATA_TYPE);
 	  if (dt)
 	    {
+	      if (node->data_type)
+		{
+		  parser_free_tree (parser, node->data_type);
+		}
+
 	      dt->type_enum = PT_TYPE_OBJECT;
 	      node->data_type = dt;
 	      dt->info.data_type.entity = parser_copy_tree (parser, node->info.insert.spec->info.spec.flat_entity_list);
@@ -9184,11 +10024,13 @@ pt_wrap_select_list_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * query, PT_T
  *   data_type(in): the type of the elements of the collection
  *   p(in)	  : the precision of the collection elements
  *   s(in)	  : the scale of the collection elements
+ *   from_members(in): set_data was made from the typed members of arg, as for the list of an IN, not given by a
+ *		       declared type
  */
 
 PT_NODE *
 pt_wrap_collection_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE_ENUM set_type, PT_NODE * set_data,
-				 bool for_collation)
+				 bool for_collation, bool from_members)
 {
   PT_NODE *new_att, *set_dt, *next_att;
 
@@ -9208,6 +10050,17 @@ pt_wrap_collection_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * arg, PT_TYPE
 	    while (arg_list)
 	      {
 		next_att = arg_list->next;
+
+		/* the precision and scale of a numeric type made from the members come from the members typed at
+		 * compile time only: a cast to them would cut the digits of a member typed at execution (a host
+		 * variable or an expression over one), which compares as a number as it is, and a NULL needs no cast */
+		if (from_members && is_numeric
+		    && (arg_list->type_enum == PT_TYPE_MAYBE || arg_list->type_enum == PT_TYPE_NULL))
+		  {
+		    prev = arg_list;
+		    arg_list = next_att;
+		    continue;
+		  }
 
 		if ((set_data->type_enum != arg_list->type_enum
 		     && (!is_numeric || !PT_IS_NUMERIC_TYPE (arg_list->type_enum)))
@@ -9631,6 +10484,15 @@ pt_is_able_to_determine_return_type (const PT_OP_TYPE op)
     case PT_DRAND:
     case PT_RANDOM:
     case PT_DRANDOM:
+    case PT_BIT_TO_BFILE:
+    case PT_BFILE_FROM_FILE:
+    case PT_BFILE_LENGTH:
+    case PT_BFILE_TO_BIT:
+    case PT_CHAR_TO_BFILE:
+    case PT_CHAR_TO_CFILE:
+    case PT_CFILE_FROM_FILE:
+    case PT_CFILE_LENGTH:
+    case PT_CFILE_TO_CHAR:
     case PT_BIT_TO_BLOB:
     case PT_BLOB_FROM_FILE:
     case PT_BLOB_LENGTH:
@@ -9640,6 +10502,10 @@ pt_is_able_to_determine_return_type (const PT_OP_TYPE op)
     case PT_CLOB_FROM_FILE:
     case PT_CLOB_LENGTH:
     case PT_CLOB_TO_CHAR:
+    case PT_BFILE_TO_BLOB:
+    case PT_BLOB_TO_BFILE:
+    case PT_CFILE_TO_CLOB:
+    case PT_CLOB_TO_CFILE:
     case PT_TYPEOF:
     case PT_YEARF:
     case PT_MONTHF:
@@ -9910,6 +10776,11 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 
   pt_type_null_signature_binds (parser, node);
 
+  if (op == PT_FIELD || op == PT_FORMAT)
+    {
+      pt_type_signature_binds_by_value (parser, node);
+    }
+
   arg1 = node->info.expr.arg1;
   if (arg1)
     {
@@ -9984,6 +10855,44 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
     }
 
+  /* CBRD-26782: comparison / relational / range / set-compare / RLIKE operators
+   * are not defined on LOB family (BFILE / CFILE / BLOB / CLOB).
+   * IS NULL / IS NOT NULL are different ops (PT_IS_NULL / PT_IS_NOT_NULL) and
+   * bypass this gate, which matches the spec's "IS NULL is allowed" exception.
+   * LIKE and RLIKE read a CLOB/BLOB through a CAST, as on the external LOB (see pt_coerce_expression_argument). */
+  if (pt_is_range_or_comp (op) || pt_is_range_expression (op)
+      || op == PT_RLIKE || op == PT_NOT_RLIKE
+      || op == PT_RLIKE_BINARY || op == PT_NOT_RLIKE_BINARY
+      || op == PT_NOT_BETWEEN
+      || op == PT_SETEQ || op == PT_SETNEQ
+      || op == PT_SUPERSET || op == PT_SUPERSETEQ || op == PT_SUBSET || op == PT_SUBSETEQ)
+    {
+      bool is_rlike = (op == PT_RLIKE || op == PT_NOT_RLIKE || op == PT_RLIKE_BINARY || op == PT_NOT_RLIKE_BINARY);
+
+      if (PT_IS_LOBFILE_TYPE (arg1_type) || PT_IS_LOBFILE_TYPE (arg2_type) || PT_IS_LOBFILE_TYPE (arg3_type)
+	  || (!is_rlike && (PT_IS_LOB_TYPE (arg1_type) || PT_IS_LOB_TYPE (arg2_type) || PT_IS_LOB_TYPE (arg3_type))))
+	{
+	  if (arg2 && arg3)
+	    {
+	      PT_ERRORmf4 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_3,
+			   pt_show_binopcode (op), pt_show_type_enum (arg1_type),
+			   pt_show_type_enum (arg2_type), pt_show_type_enum (arg3_type));
+	    }
+	  else if (arg2)
+	    {
+	      PT_ERRORmf3 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON,
+			   pt_show_binopcode (op), pt_show_type_enum (arg1_type), pt_show_type_enum (arg2_type));
+	    }
+	  else
+	    {
+	      PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_1,
+			   pt_show_binopcode (op), pt_show_type_enum (arg1_type));
+	    }
+	  node->type_enum = PT_TYPE_NONE;
+	  return node;
+	}
+    }
+
   /*
    * At this point, arg1_hv is non-NULL (and equal to arg1) if it represents
    * a dynamic host variable, i.e., a host var parameter that hasn't had
@@ -10007,6 +10916,21 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       if (arg1_type == PT_TYPE_MAYBE || arg2_type == PT_TYPE_MAYBE)
 	{
+	  node->type_enum = PT_TYPE_MAYBE;
+	  goto cannot_use_signature;
+	}
+      if (prm_get_bool_value (PRM_ID_PLUS_AS_CONCAT) && !prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING)
+	  && ((pt_is_collation_cast_of_maybe (arg1) && PT_IS_CHAR_STRING_TYPE (arg2_type))
+	      || (pt_is_collation_cast_of_maybe (arg2) && PT_IS_CHAR_STRING_TYPE (arg1_type))))
+	{
+	  /* CBRD-28928: the collation cast pt_check_expr_collation () wrapped around an operand it could not type
+	   * declares a string, but passes a value of another type as it is; with a string on the other side the
+	   * signature would fix the node to a concatenation when type checking runs again (mq_translate), and a
+	   * number bound to the operand would then be added and fail to convert into that string. The node stays
+	   * late bound as it was on the first pass, as for a bare host variable.  Not with
+	   * oracle_style_empty_string: there a NULL bound to the operand concatenates as an empty string, which only the
+	   * concatenation the signature fixes does (fetch_op_add (), qdata_strcat_dbval ()) -- a late bound plus has no
+	   * string domain and a NULL makes it NULL. */
 	  node->type_enum = PT_TYPE_MAYBE;
 	  goto cannot_use_signature;
 	}
@@ -10036,6 +10960,8 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 	    }
 	  node->info.expr.arg2 = arg2;
 	  node->type_enum = arg1_type;
+	  /* typed outside signature matching (a date or time plus or minus a number): pure date arithmetic */
+	  node->info.expr.expr_volatility = PT_VOLATILITY_IMMUTABLE;
 	  goto error;
 	}
       if (PT_IS_DATE_TIME_TYPE (arg2_type)
@@ -10053,6 +10979,8 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 	    }
 	  node->info.expr.arg1 = arg1;
 	  node->type_enum = arg2_type;
+	  /* typed outside signature matching (a date or time plus or minus a number): pure date arithmetic */
+	  node->info.expr.expr_volatility = PT_VOLATILITY_IMMUTABLE;
 	  goto error;
 	}
       break;
@@ -10086,6 +11014,8 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 	      node->info.expr.arg2 = arg2;
 	    }
 	  node->type_enum = arg1_type;
+	  /* typed outside signature matching (a date or time plus or minus a number): pure date arithmetic */
+	  node->info.expr.expr_volatility = PT_VOLATILITY_IMMUTABLE;
 	  goto error;
 	}
       break;
@@ -11016,6 +11946,11 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
 
     case PT_ASSIGN:
+      /* CBRD-27976: an assignment typed again, as in a copy of an UPDATE made for one execution, had one */
+      if (node->data_type != NULL)
+	{
+	  parser_free_tree (parser, node->data_type);
+	}
       node->data_type = parser_copy_tree_list (parser, arg1->data_type);
       node->type_enum = arg1_type;
 
@@ -11224,7 +12159,7 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 	  bool type_date_flag = false;
 
 	  assert (arg3);
-	  switch (arg3->info.expr.qualifier)
+	  switch ((PT_MISC_TYPE) arg3->info.value.data_value.i)
 	    {
 	    case PT_DAY:
 	    case PT_WEEK:
@@ -12258,6 +13193,14 @@ pt_common_type (PT_TYPE_ENUM arg1_type, PT_TYPE_ENUM arg2_type)
 	    }
 	  break;
 
+	case PT_TYPE_CLOB:
+	  common_type = PT_TYPE_NONE;
+	  break;
+
+	case PT_TYPE_BLOB:
+	  common_type = PT_TYPE_NONE;
+	  break;
+
 	default:
 	  common_type = PT_TYPE_NONE;
 	  break;
@@ -12803,9 +13746,69 @@ pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_
 	}
       break;
 
+    case PT_BIT_TO_BFILE:
+    case PT_CHAR_TO_BFILE:
+    case PT_BFILE_FROM_FILE:
+    case PT_BLOB_TO_BFILE:
+      assert (dt == NULL);
+      dt = pt_make_prim_data_type (parser, PT_TYPE_BFILE);
+      if (dt == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      break;
+
+    case PT_BFILE_LENGTH:
+    case PT_CFILE_LENGTH:
+      assert (dt == NULL);
+      dt = pt_make_prim_data_type (parser, PT_TYPE_BIGINT);
+      if (dt == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      break;
+
+    case PT_BFILE_TO_BIT:
+      assert (dt == NULL);
+      dt = pt_make_prim_data_type (parser, PT_TYPE_VARBIT);
+      if (dt == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      break;
+    case PT_CFILE_TO_CHAR:
+      assert (dt == NULL);
+      dt = pt_make_prim_data_type (parser, PT_TYPE_VARCHAR);
+      if (dt == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      if (arg2 != NULL)
+	{
+	  assert (arg2->node_type == PT_VALUE);
+	  assert (arg2->type_enum == PT_TYPE_INTEGER);
+	  dt->info.data_type.units = arg2->info.value.data_value.i;
+	  dt->info.data_type.collation_id = LANG_GET_BINARY_COLLATION (dt->info.data_type.units);
+	  do_detect_collation = false;
+	}
+      break;
+
+
+    case PT_CHAR_TO_CFILE:
+    case PT_CFILE_FROM_FILE:
+    case PT_CLOB_TO_CFILE:
+      assert (dt == NULL);
+      dt = pt_make_prim_data_type (parser, PT_TYPE_CFILE);
+      if (dt == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      break;
+
     case PT_BIT_TO_BLOB:
     case PT_CHAR_TO_BLOB:
     case PT_BLOB_FROM_FILE:
+    case PT_BFILE_TO_BLOB:
       assert (dt == NULL);
       dt = pt_make_prim_data_type (parser, PT_TYPE_BLOB);
       if (dt == NULL)
@@ -12852,6 +13855,7 @@ pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_
 
     case PT_CHAR_TO_CLOB:
     case PT_CLOB_FROM_FILE:
+    case PT_CFILE_TO_CLOB:
       assert (dt == NULL);
       dt = pt_make_prim_data_type (parser, PT_TYPE_CLOB);
       if (dt == NULL)
@@ -13536,7 +14540,15 @@ pt_eval_function_type (PARSER_CONTEXT * parser, PT_NODE * node)
   else
     {
       // old implementation: for aggregate function types
-      return pt_eval_function_type_aggregate (parser, node);
+      node = pt_eval_function_type_aggregate (parser, node);
+
+      /* this path matches no signature, so nothing stamps the node: it takes the volatility its signatures declare,
+       * which is none for a code not classified */
+      if (node != NULL && node->node_type == PT_FUNCTION)
+	{
+	  node->info.function.expr_volatility = pt_get_func_volatility (node->info.function.function_type);
+	}
+      return node;
     }
 }
 
@@ -13622,6 +14634,154 @@ pt_eval_method_call_type (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
     }
 
+  return node;
+}
+
+/*
+ * pt_sys_clock_available () - whether the statement clock (parser->sys_datetime / sys_epochtime) has been
+ *	synchronized with the server.  Every entry that evaluates an expression on the client synchronizes it
+ *	first (do_statement, a trigger action, a stored-procedure call), so an
+ *	unsynchronized clock is a caller's bug: a debug build stops on it, a release build reports it instead of
+ *	computing a time from a NULL value.
+ *   return: true if available
+ *   parser(in): parser context
+ */
+static bool
+pt_sys_clock_available (PARSER_CONTEXT * parser)
+{
+  if (DB_IS_NULL (&parser->sys_datetime) || DB_IS_NULL (&parser->sys_epochtime))
+    {
+      assert (false);
+      PT_INTERNAL_ERROR (parser, "statement clock not synchronized");
+      return false;
+    }
+  return true;
+}
+
+/*
+ * pt_op_reads_statement_clock () - whether an operator, evaluated on the client, reads the statement clock
+ *	(parser->sys_datetime / sys_epochtime): the SYS / CURRENT / UTC date-time family, TZ_OFFSET, the
+ *	argument-less UNIX_TIMESTAMP () and the time-ordered UUID (7)
+ *   return: true if so
+ *   op(in): the operator
+ *   arg1(in): its first argument node, or NULL
+ */
+bool
+pt_op_reads_statement_clock (PT_OP_TYPE op, const PT_NODE * arg1)
+{
+  switch (op)
+    {
+    case PT_SYS_DATE:
+    case PT_CURRENT_DATE:
+    case PT_UTC_DATE:
+    case PT_SYS_TIME:
+    case PT_CURRENT_TIME:
+    case PT_UTC_TIME:
+    case PT_SYS_DATETIME:
+    case PT_CURRENT_DATETIME:
+    case PT_SYS_TIMESTAMP:
+    case PT_CURRENT_TIMESTAMP:
+    case PT_UTC_TIMESTAMP:
+    case PT_TZ_OFFSET:
+      return true;
+
+    case PT_UNIX_TIMESTAMP:
+      /* the one-argument form converts its argument through the session timezone instead */
+      return arg1 == NULL;
+
+    case PT_UUID:
+      /* UUID () and UUID (4) are random; a version that is not an integer literal is only known at evaluation,
+       * so the clock is required for it */
+      if (arg1 == NULL)
+	{
+	  return false;
+	}
+      if (arg1->node_type == PT_VALUE && arg1->type_enum == PT_TYPE_INTEGER)
+	{
+	  return arg1->info.value.data_value.i == 7;
+	}
+      return true;
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * pt_get_expr_tree_si_requirement () - the statement state an expression tree reads when the client evaluates it
+ *   return: the PT_SI_REQUIREMENT bits of the tree, OR-combined
+ *   node(in): expression tree (a single value, not a list)
+ *
+ * A type-checked or restored node carries the requirement of its matched overload; any other operator is judged by
+ * its code (pt_op_reads_statement_clock).
+ */
+int
+pt_get_expr_tree_si_requirement (const PT_NODE * node)
+{
+  const PT_NODE *arg;
+  int si = PT_SI_NONE;
+
+  if (node == NULL)
+    {
+      return PT_SI_NONE;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_EXPR:
+      if (node->info.expr.expr_volatility != PT_VOLATILITY_UNSET)
+	{
+	  si = node->info.expr.expr_si_requirement;
+	}
+      else if (pt_op_reads_statement_clock (node->info.expr.op, node->info.expr.arg1))
+	{
+	  si = PT_SI_SYS_DATETIME;
+	}
+      si |= pt_get_expr_tree_si_requirement (node->info.expr.arg1);
+      si |= pt_get_expr_tree_si_requirement (node->info.expr.arg2);
+      si |= pt_get_expr_tree_si_requirement (node->info.expr.arg3);
+      return si;
+
+    case PT_FUNCTION:
+      si = node->info.function.expr_si_requirement;
+      for (arg = node->info.function.arg_list; arg != NULL; arg = arg->next)
+	{
+	  si |= pt_get_expr_tree_si_requirement (arg);
+	}
+      return si;
+
+    default:
+      return PT_SI_NONE;
+    }
+}
+
+/*
+ * pt_op_reads_client_value () - whether XASL generation compiles an operator to a value of the client compiling
+ *	the statement: USER () to its host, VERSION () to its build.  The other session values it compiles as
+ *	constants (CURRENT_USER, SCHEMA (), DATABASE ()) follow the current user and the database, which the XASL
+ *	cache key tells apart already.
+ *   return: true if so
+ *   op(in): the operator
+ */
+bool
+pt_op_reads_client_value (PT_OP_TYPE op)
+{
+  return op == PT_USER || op == PT_VERSION;
+}
+
+/*
+ * pt_reads_client_value_walk () - parser_walk_tree callback of pt_expr_tree_reads_client_value
+ */
+static PT_NODE *
+pt_reads_client_value_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *reads = (bool *) arg;
+
+  if (node->node_type == PT_EXPR && pt_op_reads_client_value (node->info.expr.op))
+    {
+      *reads = true;
+      *continue_walk = PT_STOP_WALK;
+    }
   return node;
 }
 
@@ -13749,15 +14909,32 @@ pt_fixed_in_statement_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 }
 
 /*
+ * pt_expr_tree_reads_client_value () - whether an expression tree contains an operator that compiles to a value
+ *	of the client (pt_op_reads_client_value)
+ *   return: true if so
+ *   parser(in): parser context
+ *   tree(in): expression tree
+ */
+bool
+pt_expr_tree_reads_client_value (PARSER_CONTEXT * parser, PT_NODE * tree)
+{
+  bool reads = false;
+
+  (void) parser_walk_tree (parser, tree, pt_reads_client_value_walk, &reads, NULL, NULL);
+  return reads;
+}
+
+/*
  * pt_is_fixed_in_statement () - does an expression keep one value while the statement runs?
  *   return: false if it reads the row or may give another value on another evaluation
  *   parser(in):
  *   expr(in):
  *
  * Note: the seed of a seeded RAND, DRAND, RANDOM or DRANDOM call decides here, for the server (the call's third
- *       operand, pt_make_regu_rand ()) and for the client evaluator. The lists the optimizer and the caches keep, e.g.
- *       qo_is_unshareable_expr (), answer other questions (where an expression may be evaluated, whether one
- *       evaluation can be reused) and differ from this one.
+ *       operand, pt_make_regu_rand ()), for the client evaluator and for the parallel execution check of the
+ *       optimizer (qo_check_serial_block_expr ()). The other lists the optimizer and the caches keep answer other
+ *       questions (where an expression may be evaluated, whether one evaluation can be reused) and differ from
+ *       this one.
  */
 bool
 pt_is_fixed_in_statement (PARSER_CONTEXT * parser, PT_NODE * expr)
@@ -13861,6 +15038,41 @@ pt_evaluate_seeded_rand (PARSER_CONTEXT * parser, PT_NODE * expr, int seed, bool
 }
 
 /*
+ * pt_evaluate_length_as_varchar () - OCTET_LENGTH or BIT_LENGTH of a late-bind argument value that is not a string
+ *   return: 1 if evaluated, 0 on error
+ *   parser(in): parser context
+ *   op(in): PT_OCTET_LENGTH or PT_BIT_LENGTH
+ *   arg(in): the argument value (a session or host variable whose node is PT_TYPE_MAYBE)
+ *   arg_node(in): the argument node, for the error message
+ *   result(out): the length
+ *
+ *  Note: the server casts such a value (a number, for example) to VARCHAR and measures the string.
+ */
+static int
+pt_evaluate_length_as_varchar (PARSER_CONTEXT * parser, PT_OP_TYPE op, DB_VALUE * arg, PT_NODE * arg_node,
+			       DB_VALUE * result)
+{
+  DB_VALUE str_val;
+  int size;
+
+  assert (op == PT_OCTET_LENGTH || op == PT_BIT_LENGTH);
+
+  db_make_null (&str_val);
+  if (tp_value_cast (arg, &str_val, tp_domain_resolve_default (DB_TYPE_VARCHAR), false) != DOMAIN_COMPATIBLE)
+    {
+      PT_ERRORmf2 (parser, arg_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
+		   pt_short_print (parser, arg_node), pt_show_type_enum (PT_TYPE_VARCHAR));
+      pr_clear_value (&str_val);
+      return 0;
+    }
+
+  size = db_get_string_size (&str_val);
+  db_make_int (result, (op == PT_BIT_LENGTH) ? 8 * size : size);
+  pr_clear_value (&str_val);
+  return 1;
+}
+
+/*
  * pt_evaluate_db_value_expr () - apply op to db_value opds & place it in result
  *   return: 1 if evaluation succeeded, 0 otherwise
  *   parser(in): handle to the parser context
@@ -13885,6 +15097,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
   DB_TYPE typ;
   DB_TYPE typ1, typ2;
   PT_TYPE_ENUM rTyp;
+  PT_TYPE_ENUM arg1_type;
   int cmp;
   DB_VALUE_COMPARE_RESULT cmp_result;
   DB_VALUE_COMPARE_RESULT cmp_result2;
@@ -13894,6 +15107,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
   TP_DOMAIN_STATUS dom_status;
   PT_NODE *between_ge_lt, *between_ge_lt_arg1, *between_ge_lt_arg2;
   DB_VALUE *width_bucket_arg2 = NULL, *width_bucket_arg3 = NULL;
+  PT_NODE *field_index = NULL;
 
   assert (parser != NULL);
   assert (domain != NULL);
@@ -13924,6 +15138,11 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
   typ2 = (arg2) ? DB_VALUE_TYPE (arg2) : DB_TYPE_NULL;
   cmp = 0;
   db_make_null (result);
+
+  if (pt_op_reads_statement_clock (op, o1) && !pt_sys_clock_available (parser))
+    {
+      return 0;
+    }
 
   switch (op)
     {
@@ -14688,7 +15907,15 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  break;
 	}
 
-      if (o3 && o3->next && o3->next->info.value.data_value.i == 1)
+      /* the index node hangs on the search value of the expression; a host variable that pt_fold_const_expr () replaced
+       * by its value is a new node without it */
+      field_index = o3->next;
+      if (field_index == NULL && expr->info.expr.arg3 != NULL)
+	{
+	  field_index = expr->info.expr.arg3->next;
+	}
+
+      if (field_index != NULL && field_index->info.value.data_value.i == 1)
 	{
 	  if (tp_value_compare (arg3, arg1, 1, 0) == DB_EQ)
 	    {
@@ -14714,9 +15941,9 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	    {
 	      if (tp_value_compare (arg3, arg2, 1, 0) == DB_EQ)
 		{
-		  if (o3 && o3->next)
+		  if (field_index != NULL)
 		    {
-		      db_make_int (result, o3->next->info.value.data_value.i);
+		      db_make_int (result, field_index->info.value.data_value.i);
 		    }
 		}
 	      else
@@ -16900,39 +18127,48 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_LEAST:
-      error = db_least_or_greatest (arg1, arg2, result, true);
-      if (error != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  PT_ERRORc (parser, o1, er_msg ());
-	  return 0;
-	}
-
-      if (tp_value_cast (result, result, domain, true) != DOMAIN_COMPATIBLE)
-	{
-	  PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-		       pt_short_print (parser, o2), pt_show_type_enum (rTyp));
-	  return 0;
-	}
-
-      return 1;
-
     case PT_GREATEST:
-      error = db_least_or_greatest (arg1, arg2, result, false);
-      if (error != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  PT_ERRORc (parser, o1, er_msg ());
-	  return 0;
-	}
+      {
+	TP_DOMAIN *target_domain = domain;
+	bool implicit_coercion = true;
 
-      if (tp_value_cast (result, result, domain, true) != DOMAIN_COMPATIBLE)
-	{
-	  PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-		       pt_short_print (parser, o2), pt_show_type_enum (rTyp));
-	  return 0;
-	}
+	if (typ == DB_TYPE_VARIABLE)
+	  {
+	    /* LEAST and GREATEST are late-bind operators: with a session or host variable argument, type checking
+	     * leaves the result type to the values. As the server does (fetch_op_least (), fetch_op_greatest ()),
+	     * compare the values as they are, then cast the one picked to the common domain of the two values
+	     * (domain_resolve_common_value ()), a number to a string included. */
+	    TP_DOMAIN *arg1_domain, *arg2_domain;
+	    TP_DOMAIN tmp_arg1_domain, tmp_arg2_domain;
 
+	    arg1_domain = tp_domain_resolve_value (arg1, &tmp_arg1_domain);
+	    arg2_domain = tp_domain_resolve_value (arg2, &tmp_arg2_domain);
+	    if (arg1_domain == NULL || arg2_domain == NULL)
+	      {
+		PT_ERRORc (parser, (arg1_domain == NULL) ? o1 : o2, er_msg ());
+		return 0;
+	      }
+
+	    target_domain = tp_infer_common_domain (arg1_domain, arg2_domain);
+	    rTyp = pt_db_to_type_enum (TP_DOMAIN_TYPE (target_domain));
+	    implicit_coercion = false;
+	  }
+
+	error = db_least_or_greatest (arg1, arg2, result, op == PT_LEAST);
+	if (error != NO_ERROR)
+	  {
+	    ASSERT_ERROR ();
+	    PT_ERRORc (parser, o1, er_msg ());
+	    return 0;
+	  }
+
+	if (tp_value_cast (result, result, target_domain, implicit_coercion) != DOMAIN_COMPATIBLE)
+	  {
+	    PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
+			 pt_short_print (parser, o2), pt_show_type_enum (rTyp));
+	    return 0;
+	  }
+      }
       return 1;
 
     case PT_POSITION:
@@ -17050,15 +18286,26 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_OCTET_LENGTH:
-      if (o1->type_enum == PT_TYPE_NA || o1->type_enum == PT_TYPE_NULL)
+      /* a late-bind operator: with a session or host variable argument, the argument node is PT_TYPE_MAYBE, so take
+       * the type of the argument value; the server measures a value that is not a string as VARCHAR */
+      arg1_type = o1->type_enum;
+      if (arg1_type == PT_TYPE_MAYBE)
+	{
+	  arg1_type = (typ1 == DB_TYPE_NULL) ? PT_TYPE_NULL : pt_db_to_type_enum (typ1);
+	  if (arg1_type != PT_TYPE_NULL && !PT_IS_STRING_TYPE (arg1_type))
+	    {
+	      return pt_evaluate_length_as_varchar (parser, op, arg1, o1, result);
+	    }
+	}
+      if (arg1_type == PT_TYPE_NA || arg1_type == PT_TYPE_NULL)
 	{
 	  db_make_null (result);
 	  return 1;
 	}
 
-      if (!PT_IS_STRING_TYPE (o1->type_enum))
+      if (!PT_IS_STRING_TYPE (arg1_type))
 	{
-	  if (o1->type_enum == PT_TYPE_BLOB)
+	  if (arg1_type == PT_TYPE_BFILE)
 	    {
 	      DB_VALUE tval;
 
@@ -17083,15 +18330,24 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
       return 1;
 
     case PT_BIT_LENGTH:
-      if (o1->type_enum == PT_TYPE_NA || o1->type_enum == PT_TYPE_NULL)
+      arg1_type = o1->type_enum;
+      if (arg1_type == PT_TYPE_MAYBE)
+	{
+	  arg1_type = (typ1 == DB_TYPE_NULL) ? PT_TYPE_NULL : pt_db_to_type_enum (typ1);
+	  if (arg1_type != PT_TYPE_NULL && !PT_IS_STRING_TYPE (arg1_type))
+	    {
+	      return pt_evaluate_length_as_varchar (parser, op, arg1, o1, result);
+	    }
+	}
+      if (arg1_type == PT_TYPE_NA || arg1_type == PT_TYPE_NULL)
 	{
 	  db_make_null (result);
 	  return 1;
 	}
 
-      if (!PT_IS_STRING_TYPE (o1->type_enum))
+      if (!PT_IS_STRING_TYPE (arg1_type))
 	{
-	  if (o1->type_enum == PT_TYPE_BLOB)
+	  if (arg1_type == PT_TYPE_BFILE)
 	    {
 	      DB_VALUE tval;
 	      int len = 0;
@@ -17115,7 +18371,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  return 0;
 	}
 
-      if (PT_IS_CHAR_STRING_TYPE (o1->type_enum))
+      if (PT_IS_CHAR_STRING_TYPE (arg1_type))
 	{
 	  db_make_int (result, 8 * db_get_string_size (arg1));
 	}
@@ -17857,7 +19113,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_DATE_ADD:
-      error = db_date_add_interval_expr (result, arg1, arg2, o3->info.expr.qualifier);
+      error = db_date_add_interval_expr (result, arg1, arg2, o3->info.value.data_value.i);
       if (error < 0)
 	{
 	  PT_ERRORc (parser, o1, er_msg ());
@@ -17869,7 +19125,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_DATE_SUB:
-      error = db_date_sub_interval_expr (result, arg1, arg2, o3->info.expr.qualifier);
+      error = db_date_sub_interval_expr (result, arg1, arg2, o3->info.value.data_value.i);
       if (error < 0)
 	{
 	  PT_ERRORc (parser, o1, er_msg ());
@@ -18126,7 +19382,135 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
       return 1;
 
     case PT_TO_CHAR:
+      /* TO_CHAR is late bound, so over a session variable or a host variable it has no data type and gets the
+       * variable domain. Use the VARCHAR domain the server gives it in pt_to_regu_variable, which keeps the collation
+       * of a string argument. */
+      if (TP_DOMAIN_TYPE (domain) == DB_TYPE_VARIABLE)
+	{
+	  PT_NODE *to_char_type = pt_make_prim_data_type (parser, PT_TYPE_VARCHAR);
+
+	  if (to_char_type == NULL)
+	    {
+	      return 0;
+	    }
+	  to_char_type->info.data_type.collation_flag = TP_DOMAIN_COLL_LEAVE;
+	  domain = tp_domain_cache (pt_data_type_to_db_domain (parser, to_char_type, NULL));
+	  parser_free_tree (parser, to_char_type);
+	  if (domain == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "make the domain of TO_CHAR");
+	      return 0;
+	    }
+	}
       error = db_to_char (arg1, arg2, arg3, result, domain);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_BIT_TO_BFILE:
+      error = db_bit_to_bfile (arg1, result);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_CHAR_TO_BFILE:
+      error = db_char_to_bfile (arg1, result);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_BFILE_FROM_FILE:
+      error = db_bfile_from_file (arg1, result);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_BFILE_TO_BIT:
+      error = db_bfile_to_bit (arg1, arg2, result);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_BFILE_LENGTH:
+      error = db_bfile_length (arg1, result);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_CHAR_TO_CFILE:
+      error = db_char_to_cfile (arg1, result);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_CFILE_FROM_FILE:
+      error = db_cfile_from_file (arg1, result);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_CFILE_TO_CHAR:
+      error = db_cfile_to_char (arg1, arg2, result);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_CFILE_LENGTH:
+      error = db_cfile_length (arg1, result);
       if (error < 0)
 	{
 	  PT_ERRORc (parser, o1, er_msg ());
@@ -18162,7 +19546,14 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_BLOB_FROM_FILE:
-      error = db_blob_from_file (arg1, result);
+      if (expr->info.expr.is_lob_direct_target)
+	{
+	  error = db_blob_from_file_pending (arg1, result);
+	}
+      else
+	{
+	  error = db_blob_from_file (arg1, result);
+	}
       if (error < 0)
 	{
 	  PT_ERRORc (parser, o1, er_msg ());
@@ -18210,7 +19601,14 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_CLOB_FROM_FILE:
-      error = db_clob_from_file (arg1, result);
+      if (expr->info.expr.is_lob_direct_target)
+	{
+	  error = db_clob_from_file_pending (arg1, result);
+	}
+      else
+	{
+	  error = db_clob_from_file (arg1, result);
+	}
       if (error < 0)
 	{
 	  PT_ERRORc (parser, o1, er_msg ());
@@ -18223,6 +19621,68 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 
     case PT_CLOB_TO_CHAR:
       error = db_clob_to_char (arg1, arg2, result);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_BFILE_TO_BLOB:
+      if (expr->info.expr.is_lob_direct_target)
+	{
+	  error = db_bfile_to_blob_pending (arg1, result);
+	}
+      else
+	{
+	  error = db_bfile_to_blob (arg1, result);
+	}
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_BLOB_TO_BFILE:
+      error = db_blob_to_bfile (arg1, result);
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_CFILE_TO_CLOB:
+      if (expr->info.expr.is_lob_direct_target)
+	{
+	  error = db_cfile_to_clob_pending (arg1, result);
+	}
+      else
+	{
+	  error = db_cfile_to_clob (arg1, result);
+	}
+      if (error < 0)
+	{
+	  PT_ERRORc (parser, o1, er_msg ());
+	  return 0;
+	}
+      else
+	{
+	  return 1;
+	}
+
+    case PT_CLOB_TO_CFILE:
+      error = db_clob_to_cfile (arg1, result);
       if (error < 0)
 	{
 	  PT_ERRORc (parser, o1, er_msg ());
@@ -18783,9 +20243,6 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  }
 	else if (version == 7)
 	  {
-	    assert (!DB_IS_NULL (&parser->sys_epochtime));
-	    assert (!DB_IS_NULL (&parser->sys_datetime));
-
 	    uuid_state.last_ms = &parser->uuidv7_last_ms;
 	    uuid_state.seq = &parser->uuidv7_seq;
 	    epoch_ms = ((UINT64) (*db_get_timestamp (&parser->sys_epochtime)) * 1000ULL)
@@ -18855,7 +20312,9 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  }
 	else
 	  {
-	    if (db_get_enum_short (result) == DB_ENUM_OVERFLOW_VAL)
+	    /* a NULL operand (a NULL bound to a host variable, or a NULL in an IN list or a set) converts to NULL, which
+	     * is no enumeration value: fold it to NULL, as the server gives NULL for it as well */
+	    if (DB_VALUE_TYPE (result) == DB_TYPE_ENUMERATION && db_get_enum_short (result) == DB_ENUM_OVERFLOW_VAL)
 	      {
 		/* To avoid coercing result to enumeration type later on, we consider that this expression cannot be
 		 * folded */
@@ -19348,9 +20807,14 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	}
     }
   else if (op == PT_NEXT_VALUE || op == PT_CURRENT_VALUE || op == PT_CURRENT_VALUE_BY_OID
-	   || op == PT_BIT_TO_BLOB || op == PT_CHAR_TO_BLOB
-	   || op == PT_BLOB_TO_BIT || op == PT_BLOB_LENGTH || op == PT_CHAR_TO_CLOB || op == PT_CLOB_TO_CHAR
-	   || op == PT_CLOB_LENGTH || op == PT_EXEC_STATS || op == PT_TRACE_STATS || op == PT_TZ_OFFSET
+	   || op == PT_BIT_TO_BFILE || op == PT_CHAR_TO_BFILE
+	   || op == PT_BFILE_FROM_FILE || op == PT_BFILE_TO_BIT || op == PT_BFILE_LENGTH
+	   || op == PT_CHAR_TO_CFILE || op == PT_CFILE_FROM_FILE || op == PT_CFILE_TO_CHAR
+	   || op == PT_CFILE_LENGTH || op == PT_BIT_TO_BLOB || op == PT_BLOB_FROM_FILE
+	   || op == PT_CHAR_TO_BLOB || op == PT_BLOB_TO_BIT || op == PT_BLOB_LENGTH
+	   || op == PT_CHAR_TO_CLOB || op == PT_CLOB_FROM_FILE || op == PT_CLOB_TO_CHAR || op == PT_CLOB_LENGTH
+	   || op == PT_BLOB_TO_BFILE || op == PT_BFILE_TO_BLOB || op == PT_CLOB_TO_CFILE || op == PT_CFILE_TO_CLOB
+	   || op == PT_EXEC_STATS || op == PT_TRACE_STATS || op == PT_TZ_OFFSET
 	   || op == PT_ESTIMATED_TABLE_ROWS || op == PT_ESTIMATED_AVG_ROW_LENGTH
 	   || op == PT_ESTIMATED_DATA_LENGTH || op == PT_ESTIMATED_DATA_FREE || op == PT_CLASS_LAST_ANALYZED_BY_OID
 	   || op == PT_CLASS_STATS_STRATEGY_BY_OID)
@@ -19431,7 +20895,10 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	    case PT_TYPE_NUMERIC:
 	    case PT_TYPE_ENUMERATION:
 	      if (default_value_date_type == NULL
-		  || (default_value_date_type->info.data_type.precision != opd1->data_type->info.data_type.precision))
+		  || (default_value_date_type->info.data_type.precision != opd1->data_type->info.data_type.precision)
+		  || (opd1->type_enum == PT_TYPE_NUMERIC
+		      && (default_value_date_type->info.data_type.dec_precision
+			  != opd1->data_type->info.data_type.dec_precision)))
 		{
 		  needs_update_precision = true;
 		}
@@ -19446,6 +20913,10 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  || (opd1->info.name.default_value->type_enum == opd1->type_enum && needs_update_precision == false))
 	{
 	  result = default_value;
+	  if (PT_IS_VALUE_NODE (result))
+	    {
+	      result->info.value.is_folded_default = true;
+	    }
 	}
       else
 	{
@@ -19468,7 +20939,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  cast_expr->type_enum = opd1->type_enum;
 	  cast_expr->info.expr.location = is_hidden_column;
 
-	  if (opd1->data_type)
+	  if (opd1->data_type && !PT_IS_COLLECTION_TYPE (opd1->type_enum))
 	    {
 	      dt = parser_copy_tree (parser, opd1->data_type);
 	      if (dt == NULL)
@@ -19492,12 +20963,29 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		  goto end;
 		}
 	      dt->type_enum = opd1->type_enum;
+
+	      /* the data type of a collection is the list of the types of its elements */
+	      if (opd1->data_type != NULL)
+		{
+		  dt->data_type = parser_copy_tree_list (parser, opd1->data_type);
+		  if (dt->data_type == NULL)
+		    {
+		      parser_free_tree (parser, default_value);
+		      parser_free_tree (parser, cast_expr);
+		      parser_free_tree (parser, dt);
+
+		      has_error = true;
+		      goto end;
+		    }
+		}
 	    }
 
 	  cast_expr->info.expr.cast_type = dt;
 	  result = cast_expr;
 	}
 
+      /* the value keeps telling it is the DEFAULT of its own column (pt_to_insert_default_slots) */
+      result->flag.is_own_default = expr->flag.is_own_default;
       goto end;
     }
 
@@ -19759,7 +21247,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       domain = pt_xasl_node_to_domain (parser, expr);
 
       if (domain
-	  && (QSTR_IS_ANY_CHAR_OR_BIT (TP_DOMAIN_TYPE (domain)) || type1 == PT_TYPE_NULL || type2 == PT_TYPE_NULL))
+	  && (QSTR_IS_ANY_CHAR_OR_BIT (TP_DOMAIN_TYPE (domain)) || TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (domain))
+	      || type1 == PT_TYPE_NULL || type2 == PT_TYPE_NULL))
 	{
 	  if (opd3)		/* REPLACE */
 	    {
@@ -19871,7 +21360,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 
       if (opd1 && opd1->node_type != PT_VALUE)
 	{
-	  if (expr->info.expr.arg2 == opd1 && (opd1->info.expr.op == PT_CASE || opd1->info.expr.op == PT_DECODE))
+	  if (expr->info.expr.arg2 == opd1 && PT_IS_EXPR_NODE (opd1)
+	      && (opd1->info.expr.op == PT_CASE || opd1->info.expr.op == PT_DECODE))
 	    {
 	      opd1->info.expr.continued_case = 0;
 	    }
@@ -20651,6 +22141,9 @@ pt_fold_const_function (PARSER_CONTEXT * parser, PT_NODE * func)
  *   parser(in): parser global context info for reentrancy
  *   func(in): a parse tree representation of a possibly constant function
  *   dbval_res(in/out): the result DB_VALUE of evaluation
+ *
+ * pt_evaluate_function_holder gathers the arguments and calls the function the same way for a DEFAULT tree, where
+ * an argument need not be a literal: keep the two in step.
  */
 int
 pt_evaluate_function (PARSER_CONTEXT * parser, PT_NODE * func, DB_VALUE * dbval_res)
@@ -20859,12 +22352,12 @@ pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANT
       return ER_FAILED;
     }
 
-  if (!parser->flag.is_parsing_static_sql)
+  if (!parser->flag.is_parsing_static_sql && !parser->flag.is_verifying_static_sql_text)
     {
       result = parser_walk_tree (parser, *tree, pt_fold_constants_outside_query_pre, &spec_list,
 				 pt_fold_constants_outside_query_post, sc_info_ptr);
-      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them */
-      parser_free_tree (parser, spec_list);
+      /* the specs pt_fold_constants_pre () copied (see pt_semantic_type_in_place ()) */
+      parser_free_tree_with_specs (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -20942,15 +22435,24 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
       return ER_FAILED;
     }
 
-  /* Parsing static sql is only for semantic check. Any kind of execution should be avoided */
-  if (!parser->flag.is_parsing_static_sql)
+  /* Parsing static sql is only for semantic check. Any kind of execution should be avoided. Its edited text is
+   * compiled again only to make sure that it can be parsed and resolved again (see make_static_sql_text ()) */
+  if (!parser->flag.is_parsing_static_sql && !parser->flag.is_verifying_static_sql_text)
     {
       PT_NODE *spec_list = NULL;
+      PT_NODE *top_node = sc_info_ptr->top_node;
+
+      if (PT_IS_QUERY (*tree))
+	{
+	  /* pt_fold_union () may have freed the set operation that the top node is or refers to */
+	  sc_info_ptr->top_node = *tree;
+	}
       /* do constant folding */
       result = parser_walk_tree (parser, *tree, pt_fold_constants_pre, &spec_list, pt_fold_constants_post, sc_info_ptr);
-      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them, and a recompilation
-       * (a BIND_SENSITIVE replan of UPDATE or DELETE) would add them to the parser memory again */
-      parser_free_tree (parser, spec_list);
+      sc_info_ptr->top_node = top_node;
+      /* CBRD-27976: the walk copied the entity specs it met, for the NOT NULL check of a LIKE pattern. A copy keeps the
+       * id of its spec, so no name holds the address of the copy as its id, and the copy goes back whole */
+      parser_free_tree_with_specs (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -21029,6 +22531,7 @@ pt_set_default_data_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM type, PT_NODE **
     {
     case PT_TYPE_CHAR:
     case PT_TYPE_VARCHAR:
+    case PT_TYPE_CLOB:
       dt->info.data_type.precision = TP_FLOATING_PRECISION_VALUE;
       dt->info.data_type.units = (int) LANG_SYS_CODESET;
       dt->info.data_type.collation_id = LANG_SYS_COLLATION;
@@ -21036,6 +22539,7 @@ pt_set_default_data_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM type, PT_NODE **
 
     case PT_TYPE_BIT:
     case PT_TYPE_VARBIT:
+    case PT_TYPE_BLOB:
       dt->info.data_type.precision = TP_FLOATING_PRECISION_VALUE;
       dt->info.data_type.units = INTL_CODESET_RAW_BITS;
       break;
@@ -21116,26 +22620,41 @@ pt_coerce_value_explicit (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest
 }
 
 /*
- * pt_coerce_value_for_default_value () - coerce a PT_VALUE of DEFAULT into another PT_VALUE of compatible type
+ * pt_coerce_value_w_precision () - pt_coerce_value that also checks the string precision of the result
  *   return: NO_ERROR on success, non-zero for ERROR
  *   parser(in):
  *   src(in): a pointer to the original PT_VALUE
  *   dest(out): a pointer to the coerced PT_VALUE
  *   desired_type(in): the desired type of the coerced result
  *   data_type(in): the data type list of a (desired) set type or the data type of an object or NULL
- *   default_expr_type(in): default expression identifier
+ */
+int
+pt_coerce_value_w_precision (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest, PT_TYPE_ENUM desired_type,
+			     PT_NODE * data_type)
+{
+  return pt_coerce_value_internal (parser, src, dest, desired_type, data_type, true, true);
+}
+
+/*
+ * pt_coerce_value_for_default_value () - coerce the PT_VALUE written as a DEFAULT into another PT_VALUE of
+ *	compatible type; the explicit coercions of pt_is_explicit_coerce_allowed_for_default_value are allowed
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   parser(in):
+ *   src(in): a pointer to the original PT_VALUE
+ *   dest(out): a pointer to the coerced PT_VALUE
+ *   desired_type(in): the desired type of the coerced result
+ *   data_type(in): the data type list of a (desired) set type or the data type of an object or NULL
  *   check_string_precision(in): true, if needs to consider string precision
  */
 int
 pt_coerce_value_for_default_value (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest, PT_TYPE_ENUM desired_type,
-				   PT_NODE * data_type, DB_DEFAULT_EXPR_TYPE default_expr_type,
-				   bool check_string_precision)
+				   PT_NODE * data_type, bool check_string_precision)
 {
   bool implicit_coercion;
 
   assert (src != NULL && dest != NULL);
 
-  if (default_expr_type == DB_DEFAULT_NONE && src->node_type == PT_VALUE
+  if (src->node_type == PT_VALUE
       && pt_is_explicit_coerce_allowed_for_default_value (parser, src->type_enum, desired_type))
     {
       implicit_coercion = false;	/* explicit coercion */
@@ -21202,7 +22721,7 @@ pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest
     }
 
   if (data_type == NULL && PT_IS_PARAMETERIZED_TYPE (desired_type)
-      && (err = pt_set_default_data_type (parser, desired_type, &data_type) < 0))
+      && (err = pt_set_default_data_type (parser, desired_type, &data_type)) < 0)
     {
       return err;
     }
@@ -21424,6 +22943,12 @@ pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest
     {
       PT_ERRORmf2 (parser, src, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO,
 		   pt_short_print (parser, src), pt_show_type_enum (desired_type));
+    }
+  else if (err < 0 && PT_IS_LOBFILE_TYPE (desired_type) && ER_IS_ES_ERROR (err) && er_errid () == err)
+    {
+      /* the LOB file of the value could not be made (e.g. the LOB directory is missing): say why, not that the
+       * value cannot be coerced (CBRD-28899) */
+      PT_ERRORc (parser, src, er_msg ());
     }
   else if (err < 0)
     {
@@ -22098,6 +23623,16 @@ pt_get_equivalent_type_with_op (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM a
       /* leave undetermined type */
       return PT_TYPE_MAYBE;
     }
+  if (op == PT_FORMAT && arg_type == PT_TYPE_MAYBE && def_type.type == pt_arg_type::GENERIC
+      && def_type.val.generic_type == PT_GENERIC_TYPE_NUMBER)
+    {
+      /* CBRD-25678: the number FORMAT formats is not converted into the largest number type (DOUBLE), which would
+       * round a NUMERIC: the compilation of the bind type signature types it by its value
+       * (pt_type_signature_binds_by_value) as the literal of the value is typed. FORMAT is not a late bind operator
+       * (pt_is_op_hv_late_bind): that would also leave its result type to execution, and FORMAT always gives a
+       * string. Only this argument is left: the decimals keep their BIGINT. */
+      return PT_TYPE_MAYBE;
+    }
   return pt_get_equivalent_type (def_type, arg_type);
 }
 
@@ -22324,7 +23859,7 @@ pt_check_const_fold_op_w_args (PT_OP_TYPE op, DB_VALUE * arg1, DB_VALUE * arg2, 
   switch (op)
     {
     case PT_CAST:
-      if (TP_DOMAIN_TYPE (domain) == DB_TYPE_CLOB || TP_DOMAIN_TYPE (domain) == DB_TYPE_BLOB)
+      if (TP_DOMAIN_TYPE (domain) == DB_TYPE_CFILE || TP_DOMAIN_TYPE (domain) == DB_TYPE_BFILE)
 	{
 	  return false;
 	}
@@ -23303,6 +24838,26 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 	  dom_hv = tp_domain_cache (dom_hv);
 	  SET_EXPECTED_DOMAIN (node, dom_hv);
 	}
+      else if (node->info.host_var.typed_by_value && PT_IS_CHAR_STRING_TYPE (node->type_enum)
+	       && node->expected_domain == NULL && node->data_type != NULL
+	       && (node->data_type->info.data_type.collation_id != coll_id
+		   || node->data_type->info.data_type.units != codeset))
+	{
+	  /* CBRD-25678: a host variable typed by its value (pt_type_host_var_by_value) is sent in the codeset and
+	   * collation of its value, as a string literal is written in its own: wrap it with a cast as the literal is
+	   * wrapped. Its position stays value-typed (no expected domain), so the plan serves values of any length. */
+	  wrap_dt = parser_new_node (parser, PT_DATA_TYPE);
+	  if (wrap_dt == NULL)
+	    {
+	      goto cannot_coerce;
+	    }
+	  wrap_dt->type_enum = node->type_enum;
+	  wrap_dt->info.data_type.precision = TP_FLOATING_PRECISION_VALUE;
+	  wrap_dt->info.data_type.collation_id = coll_id;
+	  wrap_dt->info.data_type.units = codeset;
+	  wrap_dt->info.data_type.collation_flag = TP_DOMAIN_COLL_NORMAL;
+	  force_mode = false;
+	}
       break;
     default:
       /* by default, no not coerce */
@@ -23407,7 +24962,7 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 
 	  if (apply_wrap_cast)
 	    {
-	      node = pt_wrap_collection_with_cast_op (parser, node, node->type_enum, dt, true);
+	      node = pt_wrap_collection_with_cast_op (parser, node, node->type_enum, dt, true, false);
 	      /* flag PT_EXPR_INFO_CAST_COLL_MODIFIER is not set here; COLLATE modifier is not supported for this
 	       * context */
 	    }
@@ -23420,13 +24975,15 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 	{
 	  /* We wrap with cast when: - force_mode is disabled (we apply new collation on existing node), and - it is a
 	   * string literal node with different codeset - it is a other node type with differrent collation - it is not
-	   * a CAST expression - it is not HOST_VAR node */
+	   * a CAST expression - it is not HOST_VAR node, unless the host variable is typed by its value (CBRD-25678,
+	   * wrap_dt made above) */
 	  if (!force_mode
 	      && ((node->data_type != NULL
 		   && ((is_string_literal == false && node->data_type->info.data_type.collation_id != coll_id)
 		       || node->data_type->info.data_type.units != codeset)) || wrap_dt != NULL)
 	      && (node->node_type != PT_EXPR || node->info.expr.op != PT_CAST
-		  || pt_cast_needs_wrap_for_collation (node, codeset)) && node->node_type != PT_HOST_VAR)
+		  || pt_cast_needs_wrap_for_collation (node, codeset))
+	      && (node->node_type != PT_HOST_VAR || node->info.host_var.typed_by_value))
 	    {
 	      if (wrap_dt == NULL)
 		{
@@ -24004,6 +25561,23 @@ error:
 }
 
 /*
+ * pt_is_collation_cast_of_maybe () - CBRD-28928: whether node is the cast pt_coerce_node_collation () wraps around
+ *   an operand whose type is not decided (MAYBE) to enforce a collation on it: the cast declares a string but leaves a
+ *   value of any other type as it is (domain_character_cast ())
+ *
+ *   return: true for such a cast
+ *   node(in): a parse tree node
+ */
+static bool
+pt_is_collation_cast_of_maybe (const PT_NODE * node)
+{
+  return node != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_CAST
+    && node->info.expr.cast_type != NULL
+    && node->info.expr.cast_type->info.data_type.collation_flag == TP_DOMAIN_COLL_ENFORCE
+    && node->info.expr.arg1 != NULL && node->info.expr.arg1->type_enum == PT_TYPE_MAYBE;
+}
+
+/*
  * pt_check_expr_collation () - checks the collation of an expression node
  *
  *   return: error code
@@ -24434,7 +26008,7 @@ coerce_arg:
 
   /* step 4: update collation of expression result */
 coerce_result:
-  if (op == PT_CHR || op == PT_CLOB_TO_CHAR)
+  if (op == PT_CHR || op == PT_CFILE_TO_CHAR || op == PT_CLOB_TO_CHAR)
     {
       /* for these operators, we don't want the arguments' collations to infere common collation, but special values of
        * arg2 */
@@ -24621,7 +26195,7 @@ pt_check_recursive_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node)
   op = expr->info.expr.op;
   assert (op == PT_DECODE || op == PT_CASE);
 
-  while (PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
+  while (expr != NULL && PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
     {
       PT_NODE *arg1 = expr->info.expr.arg1;
       PT_NODE *arg2 = expr->info.expr.arg2;
@@ -24681,7 +26255,7 @@ pt_check_recursive_expr_collation (PARSER_CONTEXT * parser, PT_NODE ** node)
     }
 
   expr = *node;
-  while (need_arg_coerc && PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
+  while (need_arg_coerc && expr != NULL && PT_IS_RECURSIVE_EXPRESSION (expr) && op == expr->info.expr.op)
     {
       PT_NODE *arg1 = expr->info.expr.arg1;
       PT_NODE *arg2 = expr->info.expr.arg2;
