@@ -16985,8 +16985,9 @@ xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int
 	      bool save_no_supplemental_log = thread_p->no_supplemental_log;
 
 	      /* With supplemental_log=1, no supplemental log for the rewritten row: CDC gets the ALTER as its DDL
-	       * item, as for the rows that ADD COLUMN fills. With 2, the ALTER has no DDL item, and the row is all
-	       * that CDC gets */
+	       * item. The item of the row would have no column values, because its undo image is of an older
+	       * representation (cdc_make_dml_loginfo ()). With 2, the ALTER has no DDL item, and the item of the row
+	       * is all that tells CDC of the change */
 	      if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) == 1)
 		{
 		  thread_p->no_supplemental_log = true;

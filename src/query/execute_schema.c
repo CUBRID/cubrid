@@ -12739,11 +12739,17 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 
 		  assert (class_name != NULL && att_name != NULL && hard_default != NULL);
 
-		  /* With supplemental_log=1, CDC gets the ALTER as its DDL item, so the rows are not logged for it, as
-		   * for the rows of ADD COLUMN. With 2, do_supplemental_statement () does not log the ALTER, and the
-		   * rows are all that CDC gets */
-		  const char *hint =
-		    prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) == 1 ? "/*+ NO_SUPPLEMENTAL_LOG */ " : "";
+		  /* When CDC gets the ALTER as its DDL item, the rows are not logged for it.
+		   * do_supplemental_statement () logs no DDL item with supplemental_log=2, without the text of the
+		   * statement (loaddb -s, csql --no-single-line) or in stand-alone mode; then the rows are all that CDC
+		   * gets */
+#if defined (SA_MODE)
+		  const bool has_ddl_item = false;
+#else
+		  const bool has_ddl_item = prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) == 1
+		    && alter->sql_user_text != NULL;
+#endif
+		  const char *hint = has_ddl_item ? "/*+ NO_SUPPLEMENTAL_LOG */ " : "";
 
 		  snprintf (query, sizeof (query), "UPDATE %s[%s] SET [%s]=%s WHERE [%s] IS NULL", hint, class_name,
 			    att_name, hard_default, att_name);
@@ -17931,8 +17937,8 @@ do_run_update_query_for_class (char *query, MOP class_mop, int *row_count)
    * We are going to perform an UPDATE on the table. We need to disable
    * the triggers because these are not UPDATES that the user required
    * explicitly. Disable them before the compilation: if the table has an
-   * active UPDATE trigger, the compilation chooses to update the rows one by
-   * one from the client, and then the server does not get the
+   * active row-level UPDATE trigger, the compilation chooses to update the
+   * rows one by one from the client, and then the server does not get the
    * NO_SUPPLEMENTAL_LOG hint of the query.
    */
   save_tr_state = tr_set_execution_state (false);
