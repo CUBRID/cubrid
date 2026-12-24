@@ -7618,6 +7618,10 @@ fetch_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
 	  add_res_data_short (net_buf, (short) attr_info.domain, 0, NULL);
 	  /* 17. codeset */
 	  add_res_data_short (net_buf, attr_info.codeset, 0, NULL);
+	  /* 18. is auto increment */
+	  add_res_data_short (net_buf, (short) (db_attribute_is_auto_increment (db_attr) ? 1 : 0), 0, NULL);
+	  /* 19. has on update */
+	  add_res_data_short (net_buf, (short) (db_attr->on_update_default_expr != DB_DEFAULT_NONE ? 1 : 0), 0, NULL);
 	}
 
       db_value_clear (&val_class);

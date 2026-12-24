@@ -6589,7 +6589,7 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
 							       &reason, &cci_error);
 
 	  /* CCI_SCH_ATTRIBUTE describes a class and never a synonym, so a synonym is answered
-	   * with no row.  CCI_SCH_ATTR_WITH_SYNONYM describes the target with the same 17
+	   * with no row.  CCI_SCH_ATTR_WITH_SYNONYM describes the target with the same
 	   * columns, and is synonym-only - a second attempt, not a replacement.  A gateway
 	   * refuses the type outright, so the attempt costs nothing there. */
 	  if (rc != NO_ERROR && reason == PT_DBLINK_SCHEMA_NO_ROW)
