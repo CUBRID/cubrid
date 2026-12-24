@@ -126,10 +126,10 @@ typedef enum
   /* VACUUM */
   FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT = 800000,	/* vacuum's wait for a busy heap header fails at once as a latch
 							 * timeout; arg is the header VPID */
-  FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK = 800001,	/* (FI_INSERTED only) vacuum_boot fails the boot before the
-							 * master has run. If the log header caches a block, it first
-							 * appends empty records until the block goes to the block
-							 * buffer */
+  FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK = 800001,	/* (FI_INSERTED only) vacuum_boot fails the boot of a server
+							 * or a stand-alone process before vacuum has run. If the log
+							 * header caches a block, it first appends empty records
+							 * until the block goes to the block buffer */
   FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL = 800002,	/* vacuum fails to log the OOS reclaim intent of a removed row as
 							 * out of memory, once per thread entry */
 
