@@ -60,7 +60,16 @@ stats_get_statistics (OID * class_oid_p, unsigned int time_stamp, CLASS_STATS **
   int error;
   *stats_p = NULL;
 
+  er_stack_push ();
   error = stats_get_statistics_from_server (class_oid_p, time_stamp, &length, &buffer_p);
+  if ((error == ER_UPDATE_STAT_CANNOT_GET_LOCK || error == ER_HEAP_UNKNOWN_OBJECT) && er_errid () == error)
+    {
+      /* UPDATE STATISTICS writes them now, or the class was dropped: they are advice, the caller goes on without them */
+      er_stack_pop ();
+      return NO_ERROR;
+    }
+  er_stack_pop_and_keep_error ();
+
   if (error == NO_ERROR && buffer_p != NULL)
     {
       assert (length > 0);

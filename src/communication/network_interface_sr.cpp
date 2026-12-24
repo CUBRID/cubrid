@@ -2557,7 +2557,8 @@ sqst_server_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   char *ptr;
   char *buffer;
   int buffer_length;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  int error = NO_ERROR;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
   ptr = or_unpack_oid (request, &classoid);
@@ -2567,10 +2568,13 @@ sqst_server_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   if (buffer == NULL && buffer_length < 0)
     {
       (void) return_error_to_client (thread_p, rid);
+      error = (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
       buffer_length = 0;
     }
 
-  (void) or_pack_int (reply, buffer_length);
+  /* no statistics and no error: the client has the latest ones */
+  ptr = or_pack_int (reply, buffer_length);
+  (void) or_pack_int (ptr, error);
 
   auto deleter = [buffer]() noexcept
   {

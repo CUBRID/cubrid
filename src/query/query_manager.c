@@ -1133,7 +1133,7 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
 			  &recompile_due_to_threshold);
       if (error_code != NO_ERROR)
 	{
-	  assert (false);
+	  ASSERT_ERROR ();
 	  return error_code;
 	}
       if (cache_entry_p != NULL)
