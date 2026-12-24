@@ -12354,9 +12354,13 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
 				  "the local server is still to-be-active, waiting for the rest of the log of the source "
 				  "node (%s@%s), which is not declared lost by the heartbeat of this node (wait reason %s). "
 				  "start the source node, or make this node active with 'cubrid changemode -m active "
-				  "--force'. the log not received is applied if the source comes back after that: stop its "
-				  "replication or rebuild it first", la_slave_db_name, la_peer_host,
-				  la_wait_reason_string (la_Info.peer_wait_reason));
+				  "--force'. %s", la_slave_db_name, la_peer_host,
+				  la_wait_reason_string (la_Info.peer_wait_reason),
+				  !LSA_ISNULL (&la_Info.cut_lsa) && LSA_ISNULL (&la_Info.cut_end_lsa)
+				  && la_Info.cut_active_seen && !la_Info.is_tail_halted
+				  ? "the log past the cut kept before is skipped if the source comes back"
+				  : "the log not received is applied if the source comes back after that: stop its "
+				  "replication or rebuild it first");
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 	  la_Info.last_wait_warning_time = now;
 	}
@@ -12975,6 +12979,8 @@ la_skip_tail_record (const LOG_RECORD_HEADER * lrec, LOG_PAGE * pg_ptr)
  *       active. If the source came back meanwhile, the records past the cut wait for the local server to be active
  *       (la_skip_tail_record ()), and the applier does not reach a record end to report done at. The local server
  *       would wait for that done.
+ *       As at the first done of the cut, the verdict must be fresh and the local server still to-be-active, asked
+ *       right before. If the copied log tells the source is active, done is not reported: the local server waits.
  */
 static int
 la_report_cut_done_again (void)
@@ -12983,6 +12989,8 @@ la_report_cut_done_again (void)
   char buffer[LINE_MAX];
 
   if (la_Info.apply_state == HA_LOG_APPLIER_STATE_DONE || !la_is_cut_active_pending ()
+      || !la_Info.is_verdict_fresh || !la_Info.is_source_lost
+      || !la_is_done_state (la_Info.act_log.log_hdr->ha_server_state)
       || la_Info.local_server_state != HA_SERVER_STATE_TO_BE_ACTIVE)
     {
       return NO_ERROR;
@@ -12999,6 +13007,12 @@ la_report_cut_done_again (void)
   if (error != NO_ERROR)
     {
       return error;
+    }
+
+  la_ask_local_server_state ();
+  if (la_Info.local_server_state != HA_SERVER_STATE_TO_BE_ACTIVE)
+    {
+      return NO_ERROR;
     }
 
   error = boot_notify_ha_log_applier_state (HA_LOG_APPLIER_STATE_DONE);
@@ -13018,8 +13032,9 @@ la_report_cut_done_again (void)
   la_Info.apply_state = HA_LOG_APPLIER_STATE_DONE;
   la_Info.done_source_state = HA_SERVER_STATE_DEAD;
   la_Info.is_done_at_cut = true;
-  la_Info.done_append_pageid = la_Info.act_log.log_hdr->append_lsa.load ().pageid;
-  la_Info.done_eof_lsa = la_Info.act_log.log_hdr->eof_lsa.load ();
+  /* the log copied past the cut makes this done stale, as it does the one reported before that log came */
+  la_Info.done_append_pageid = la_Info.cut_lsa.pageid;
+  LSA_COPY (&la_Info.done_eof_lsa, &la_Info.cut_lsa);
 
   return NO_ERROR;
 }
@@ -13169,7 +13184,8 @@ la_change_state (void)
 
 	  /* a done at a cut stays, as below */
 	  if (la_Info.apply_state != HA_LOG_APPLIER_STATE_WORKING
-	      && !(la_Info.is_done_at_cut && la_is_cut_active_pending ()))
+	      && !(la_Info.apply_state == HA_LOG_APPLIER_STATE_DONE && la_Info.is_done_at_cut
+		   && la_is_cut_active_pending ()))
 	    {
 	      /* notify to slave db */
 	      new_state = HA_LOG_APPLIER_STATE_WORKING;
@@ -13240,7 +13256,8 @@ la_change_state (void)
 	   * for that (la_skip_tail_record ()), and the server would wait for another done */
 	  if (la_Info.apply_state != HA_LOG_APPLIER_STATE_WORKING
 	      && la_Info.apply_state != HA_LOG_APPLIER_STATE_RECOVERING
-	      && !(la_Info.is_done_at_cut && la_is_cut_active_pending ()))
+	      && !(la_Info.apply_state == HA_LOG_APPLIER_STATE_DONE && la_Info.is_done_at_cut
+		   && la_is_cut_active_pending ()))
 	    {
 	      new_state = HA_LOG_APPLIER_STATE_RECOVERING;
 	    }

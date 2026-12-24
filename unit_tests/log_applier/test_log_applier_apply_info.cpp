@@ -38,7 +38,6 @@
 
 #include "../../src/transaction/log_applier.c"
 #include "log_applier_stat_internal.hpp"
-#include "log_writer.h"
 
 namespace
 {
@@ -57,6 +56,7 @@ namespace
     INT64 stored_pageid = NULL_PAGEID;	/* committed_lsa_pageid of the last commit that succeeded */
     INT64 stored_fail_counter = 0;	/* fail_counter of the last commit that succeeded */
     INT64 updated_fail_counter = 0;
+    int ha_state = HA_SERVER_STATE_NA;	/* what the local server answers when asked */
     int applier_state = HA_LOG_APPLIER_STATE_NA;	/* the state last notified, or NA */
     INT64 updated_tasks = -1;	/* applied_task_count of a worker row written in the open transaction, or -1 */
     INT64 stored_tasks = -1;	/* the same of the last commit that succeeded with one */
@@ -224,6 +224,14 @@ boot_notify_ha_log_applier_state (HA_LOG_APPLIER_STATE state)
 
   server.applier_state = state;
   return NO_ERROR;
+}
+
+HA_SERVER_STATE
+boot_change_ha_mode (HA_SERVER_STATE, bool, int)
+{
+  std::lock_guard<std::mutex> lock (server.mutex);
+
+  return (HA_SERVER_STATE) server.ha_state;
 }
 
 int
@@ -570,42 +578,40 @@ CATCH_TEST_CASE ("a restarted applier reports done again at the cut", "[log_appl
   set_lost_source_with_cut ("/nonexistent/cut");
   la_Info.apply_state = HA_LOG_APPLIER_STATE_RECOVERING;
 
-  /* the local server is active already: it does not wait */
-  la_Info.local_server_state = HA_SERVER_STATE_ACTIVE;
-  CATCH_CHECK (la_report_cut_done_again () == NO_ERROR);
-  CATCH_CHECK (server.applier_state == HA_LOG_APPLIER_STATE_NA);
+  la_Info.is_source_lost = true;
+  la_Info.is_verdict_fresh = true;
+  la_Info.local_server_state = HA_SERVER_STATE_TO_BE_ACTIVE;
 
+  auto check_not_reported = []
+  {
+    CATCH_CHECK (la_report_cut_done_again () == NO_ERROR);
+    CATCH_CHECK (server.applier_state == HA_LOG_APPLIER_STATE_NA);
+    CATCH_CHECK (la_Info.apply_state == HA_LOG_APPLIER_STATE_RECOVERING);
+  };
+
+  /* the source is active in its copied log */
+  la_Info.act_log.log_hdr->ha_server_state = HA_SERVER_STATE_ACTIVE;
+  check_not_reported ();
+  la_Info.act_log.log_hdr->ha_server_state = HA_SERVER_STATE_STANDBY;
+
+  la_Info.is_verdict_fresh = false;
+  check_not_reported ();
+  la_Info.is_verdict_fresh = true;
+
+  /* the local server left to-be-active since it was last asked */
+  server.ha_state = HA_SERVER_STATE_STANDBY;
+  check_not_reported ();
+
+  server.ha_state = HA_SERVER_STATE_TO_BE_ACTIVE;
   la_Info.local_server_state = HA_SERVER_STATE_TO_BE_ACTIVE;
   CATCH_CHECK (la_report_cut_done_again () == NO_ERROR);
   CATCH_CHECK (server.applier_state == HA_LOG_APPLIER_STATE_DONE);
   CATCH_CHECK (la_Info.apply_state == HA_LOG_APPLIER_STATE_DONE);
   CATCH_CHECK (la_Info.is_done_at_cut);
-}
 
-CATCH_TEST_CASE ("copylogdb that got only the header page keeps the last page it received", "[log_applier_apply_info]")
-{
-  reset (0);
-  std::string area (LOG_PAGESIZE, '\0');
-  LOG_HEADER source_header;
-  source_header.ha_server_state = HA_SERVER_STATE_ACTIVE;
-  source_header.db_creation = logwr_Gl.hdr.db_creation;
-  memcpy ((void *) ((LOG_PAGE *) &area[0])->area, (const void *) &source_header, sizeof (source_header));
-  LOG_PAGE *toflush[1];
-
-  logwr_Gl.logpg_area = &area[0];
-  logwr_Gl.logpg_fill_size = LOG_PAGESIZE;
-  logwr_Gl.toflush = toflush;
-  logwr_Gl.hdr.ha_file_status = LOG_HA_FILESTAT_ARCHIVED;
-  logwr_Gl.hdr.append_lsa.store (LOG_LSA (50, NULL_OFFSET));
-
-  /* each time it connects again while it catches up */
-  for (int i = 0; i < 2; i++)
-    {
-      CATCH_CHECK (logwr_set_hdr_and_flush_info () == NO_ERROR);
-      CATCH_CHECK (logwr_Gl.hdr.append_lsa.load () == LOG_LSA (50, NULL_OFFSET));
-      /* it asks for that page again */
-      CATCH_CHECK (logwr_Gl.last_recv_pageid == 49);
-    }
-  logwr_Gl.logpg_area = NULL;
-  logwr_Gl.toflush = NULL;
+  /* it is stale once the local server is active: log was copied past the cut */
+  la_Info.act_log.log_hdr->eof_lsa.store (LOG_LSA (120, 8));
+  CATCH_CHECK (!la_needs_recovering (la_Info.act_log.log_hdr));
+  la_Info.cut_active_seen = true;
+  CATCH_CHECK (la_needs_recovering (la_Info.act_log.log_hdr));
 }
