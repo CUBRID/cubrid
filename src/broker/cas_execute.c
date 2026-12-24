@@ -3654,7 +3654,9 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
     {
       num_query++;
 
-      /* each row reports its own outcome */
+      /* each row reports its own outcome; a timeout an earlier row left would stand for a bind error of this row
+       * (pt_report_to_ersys ()) */
+      er_clear ();
       er_stmt_fail_next ();
 
       if (is_prepared == FALSE)
