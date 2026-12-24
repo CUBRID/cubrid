@@ -1115,12 +1115,7 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
 	}
     }
 
-  if (qp_scan == S_ERROR)
-    {
-      return V_ERROR;
-    }
-
-  return res;
+  return (qp_scan == S_ERROR) ? V_ERROR : res;
 }
 
 /*
@@ -1142,66 +1137,6 @@ eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID *
 
   return XASL_IS_FLAGED (subquery, XASL_ZERO_CORR_LEVEL) && !XASL_IS_FLAGED (subquery, XASL_NO_HASH_LOOKUP)
     && list_id->type_list.type_cnt == 1;
-}
-
-/*
- * eval_hash_lookup_prepare () - build the hash of an IN or NOT IN term's uncorrelated list subquery
- *   return: error code
- *   thread_p(in): thread entry
- *   subquery(in): a subquery whose execution ended; only one a hash lookup term reads (hash_lookup_get_term ()) gets a
- *                 hash
- *
- * Behavior:
- *   - The execution of the subquery calls it as it ends, whatever executed it: its block before its scans open
- *     (CBRD-28426), the term's first evaluation, the result cache, a PX worker's clone.
- *   - A PX scan's workers borrow the hash the leader built (hash_lookup_bind_clone ()).
- *
- * Steps:
- *   Step 1: leave a subquery no hash lookup term reads, or a term that looks nothing up by equality.
- *   Step 2: leave a subquery that has not executed, an empty list, or a list eval_is_hash_lookup_candidate () refuses.
- *   Step 3: build the hash (hash_lookup_prepare ()); a comparison hash_lookup_comparable () refuses gets a table with
- *           no hash, which the lookups read the list through.
- */
-int
-eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
-{
-  const ALSM_EVAL_TERM *et_alsm;
-  QFILE_LIST_ID *list_id;
-  EVAL_ELEMENTS elements;
-
-  if (subquery == NULL)
-    {
-      assert_release_error (false);
-      return er_errid ();
-    }
-
-  /* Step 1: a hash lookup term; = SOME looks up R_EQ, and <> ALL its negation (eval_all_list_eval ()) */
-  et_alsm = hash_lookup_get_term (subquery);
-  if (et_alsm == NULL)
-    {
-      return NO_ERROR;
-    }
-
-  if (et_alsm->eq_flag == F_ALL ? et_alsm->rel_op != R_NE : et_alsm->rel_op != R_EQ)
-    {
-      return NO_ERROR;
-    }
-
-  /* Step 2: the list the subquery made */
-  if (CHECK_REGU_VARIABLE_XASL_STATUS (et_alsm->elemset) != XASL_SUCCESS)
-    {
-      return NO_ERROR;
-    }
-
-  list_id = et_alsm->elemset->value.srlist_id->list_id;
-  if (list_id->tuple_cnt == 0 || !eval_is_hash_lookup_candidate (subquery, list_id))
-    {
-      return NO_ERROR;
-    }
-
-  /* Step 3: build the hash */
-  eval_resolved_elements (et_alsm, &elements);
-  return hash_lookup_prepare (thread_p, subquery, list_id, elements.all);
 }
 
 /*
@@ -3867,4 +3802,64 @@ eval_key_filter (THREAD_ENTRY * thread_p, DB_VALUE * value, int prefix_size, DB_
     }
 
   return ev_res;
+}
+
+/*
+ * eval_hash_lookup_prepare () - build the hash of an IN or NOT IN term's uncorrelated list subquery
+ *   return: error code
+ *   thread_p(in): thread entry
+ *   subquery(in): a subquery whose execution ended; only one a hash lookup term reads (hash_lookup_get_term ()) gets a
+ *                 hash
+ *
+ * Behavior:
+ *   - The execution of the subquery calls it as it ends, whatever executed it: its block before its scans open
+ *     (CBRD-28426), the term's first evaluation, the result cache, a PX worker's clone.
+ *   - A PX scan's workers borrow the hash the leader built (hash_lookup_bind_clone ()).
+ *
+ * Steps:
+ *   Step 1: leave a subquery no hash lookup term reads, or a term that looks nothing up by equality.
+ *   Step 2: leave a subquery that has not executed, an empty list, or a list eval_is_hash_lookup_candidate () refuses.
+ *   Step 3: build the hash (hash_lookup_prepare ()); a comparison hash_lookup_comparable () refuses gets a table with
+ *           no hash, which the lookups read the list through.
+ */
+int
+eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
+{
+  const ALSM_EVAL_TERM *et_alsm;
+  QFILE_LIST_ID *list_id;
+  EVAL_ELEMENTS elements;
+
+  if (subquery == NULL)
+    {
+      assert_release_error (false);
+      return er_errid ();
+    }
+
+  /* Step 1: a hash lookup term; = SOME looks up R_EQ, and <> ALL its negation (eval_all_list_eval ()) */
+  et_alsm = hash_lookup_get_term (subquery);
+  if (et_alsm == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  if (et_alsm->eq_flag == F_ALL ? et_alsm->rel_op != R_NE : et_alsm->rel_op != R_EQ)
+    {
+      return NO_ERROR;
+    }
+
+  /* Step 2: the list the subquery made */
+  if (CHECK_REGU_VARIABLE_XASL_STATUS (et_alsm->elemset) != XASL_SUCCESS)
+    {
+      return NO_ERROR;
+    }
+
+  list_id = et_alsm->elemset->value.srlist_id->list_id;
+  if (list_id->tuple_cnt == 0 || !eval_is_hash_lookup_candidate (subquery, list_id))
+    {
+      return NO_ERROR;
+    }
+
+  /* Step 3: build the hash */
+  eval_resolved_elements (et_alsm, &elements);
+  return hash_lookup_prepare (thread_p, subquery, list_id, elements.all);
 }
