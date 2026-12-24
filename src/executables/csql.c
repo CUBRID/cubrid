@@ -73,6 +73,7 @@
 #include "network_interface_cl.h"
 #include "boot_cl.h"
 #include "transaction_cl.h"
+#include "work_space.h"
 
 #if defined(WINDOWS)
 #include "file_io.h"		/* needed for _wyield() */
@@ -2359,6 +2360,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	}
       er_stmt_fail_begin (&stmt_fail_saved);
       stmt_fail_scope = true;
+      ws_free_deferred_objects ();
 
       /* echo each statement right before its result, before the time of the statement starts */
       if (csql_Is_echo_on && echo_text != NULL && !csql_echo_statement (session, num_stmts) && num_stmts == 0

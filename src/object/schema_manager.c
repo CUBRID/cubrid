@@ -12647,6 +12647,7 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
   sm_reset_descriptors (classop);
 
   /* install the template, the dirty bit must be on at this point */
+  ws_free_deferred_instances (class_);
   error = classobj_install_template (class_, flat, newrep);
   if (error != NO_ERROR)
     {

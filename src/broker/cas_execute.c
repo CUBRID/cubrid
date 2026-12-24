@@ -50,6 +50,7 @@
 #include "release_string.h"
 #include "perf_monitor.h"
 #include "transaction_cl.h"
+#include "work_space.h"
 #include "ddl_log.h"
 
 #include "cas.h"
@@ -3246,6 +3247,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 
       /* each query of the batch reports its own outcome */
       er_stmt_fail_next ();
+      ws_free_deferred_objects ();
 
       net_arg_get_str (&sql_stmt, &sql_size, argv[query_index]);
       cas_log_write_nonl (0, false, "batch %d : ", query_index + 1);
@@ -3636,6 +3638,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 
       /* each row reports its own outcome */
       er_stmt_fail_next ();
+      ws_free_deferred_objects ();
 
       if (is_prepared == FALSE)
 	{
