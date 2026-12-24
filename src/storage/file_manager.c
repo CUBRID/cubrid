@@ -369,6 +369,16 @@ typedef enum
   FILE_ALLOC_TABLE_PAGE_FULL_SECTOR	/* used to allocate a table page necessary for full sectors */
 } FILE_ALLOC_TYPE;
 
+/* FILE_OWNER_CLASS_STATE -
+ * Whether the class named in the descriptor of a file still exists, as cleanfiledb decides it. */
+typedef enum
+{
+  FILE_OWNER_CLASS_EXISTS,	/* the class exists, or this transaction is creating it */
+  FILE_OWNER_CLASS_ABSENT,	/* the class record is gone and no transaction is dropping the class */
+  FILE_OWNER_CLASS_UNKNOWN,	/* the class record could not be read; an error is set */
+  FILE_OWNER_CLASS_SKIP		/* the class is locked by another transaction, usually one that is dropping it */
+} FILE_OWNER_CLASS_STATE;
+
 #define FILE_RV_DEALLOC_COMPENSATE true
 #define FILE_RV_DEALLOC_RUN_POSTPONE false
 
@@ -801,6 +811,9 @@ static int file_tracker_item_dump_capacity (THREAD_ENTRY * thread_p, PAGE_PTR pa
 static int file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item,
 						   FILE_EXTENSIBLE_DATA * extdata, int index_item, bool * stop,
 						   void *args);
+static FILE_OWNER_CLASS_STATE file_check_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid_p);
+static FILE_OWNER_CLASS_STATE file_check_owner_class_locked (THREAD_ENTRY * thread_p, const VFID * vfid,
+							     const OID * class_oid_p, bool keep_lock);
 #if !defined (NDEBUG)
 static int file_tracker_item_delete_target_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item,
 						 FILE_EXTENSIBLE_DATA * extdata, int index_item, bool * stop,
@@ -11689,27 +11702,134 @@ file_tracker_dump_all_capacities (THREAD_ENTRY * thread_p, FILE * fp)
   return NO_ERROR;
 }
 
-bool
-file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p)
+/*
+ * file_check_owner_class () - check whether the class that owns a file still exists
+ *
+ * return           : FILE_OWNER_CLASS_EXISTS, FILE_OWNER_CLASS_ABSENT, or FILE_OWNER_CLASS_UNKNOWN with an error set
+ * thread_p (in)    : thread entry
+ * class_oid_p (in) : class OID in the file descriptor
+ *
+ * note: only a class record that is known to be gone makes the class ABSENT. A failure to read the class record
+ *       (I/O error, latch timeout, interrupt, out of memory, corruption) makes it UNKNOWN, never ABSENT.
+ */
+static FILE_OWNER_CLASS_STATE
+file_check_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid_p)
 {
-  bool is_valid = true;
+  RECDES recdes;
+  HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
 
-  if (!OID_ISNULL (class_oid_p))
+  if (OID_ISNULL (class_oid_p))
     {
-      RECDES recdes;
-      HEAP_SCANCACHE scan_cache;
-
-      (void) heap_scancache_quick_start_root_hfid (thread_p, &scan_cache);
-
-      if (heap_get_class_record (thread_p, class_oid_p, &recdes, &scan_cache, PEEK) != S_SUCCESS)
-	{
-	  is_valid = false;
-	}
-
-      heap_scancache_end (thread_p, &scan_cache);
+      return FILE_OWNER_CLASS_EXISTS;
     }
 
-  return is_valid;
+  (void) heap_scancache_quick_start_root_hfid (thread_p, &scan_cache);
+  scan = heap_get_class_record (thread_p, class_oid_p, &recdes, &scan_cache, PEEK);
+  heap_scancache_end (thread_p, &scan_cache);
+
+  if (scan == S_SUCCESS && FI_TEST (thread_p, FI_TEST_FILE_MANAGER_OWNER_CLASS_READ_FAIL, FI_INIT_STATE) != NO_ERROR)
+    {
+      /* fault injection: emulate a failure to read the class record */
+      scan = S_ERROR;
+    }
+
+  switch (scan)
+    {
+    case S_SUCCESS:
+      return FILE_OWNER_CLASS_EXISTS;
+
+    case S_DOESNT_EXIST:
+      if (er_errid () == ER_HEAP_UNKNOWN_OBJECT)
+	{
+	  /* the slot is deleted or does not exist. a bad page id is also reported so; vacuum does not deallocate the
+	   * pages of the root class heap, so it comes from a corrupted class OID. */
+	  er_clear ();
+	  return FILE_OWNER_CLASS_ABSENT;
+	}
+      if (er_errid () == ER_HEAP_NODATA_NEWADDRESS)
+	{
+	  /* the OID is assigned to a class that this transaction is creating */
+	  er_clear ();
+	  return FILE_OWNER_CLASS_EXISTS;
+	}
+      /* fall through */
+
+    default:
+      /* S_ERROR: the class record could not be read. this includes a class that another transaction is creating. */
+      if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
+      return FILE_OWNER_CLASS_UNKNOWN;
+    }
+}
+
+/*
+ * file_check_owner_class_locked () - check whether the class that owns a file still exists, and protect an absent
+ *                                    class from a transaction that is dropping it
+ *
+ * return           : FILE_OWNER_CLASS_EXISTS, FILE_OWNER_CLASS_ABSENT, FILE_OWNER_CLASS_UNKNOWN with an error set, or
+ *                    FILE_OWNER_CLASS_SKIP
+ * thread_p (in)    : thread entry
+ * vfid (in)        : file identifier, for the message of a skipped class
+ * class_oid_p (in) : class OID in the file descriptor
+ * keep_lock (in)   : true to keep the lock on an absent class until the end of the transaction
+ *
+ * note: DROP deletes the class record at once but destroys the files of the class at commit, and it holds SCH_M_LOCK
+ *       on the class until then. An absent class is therefore checked again under a conditional SCH_M_LOCK. If the
+ *       lock is not granted, a transaction is dropping the class: its commit destroys the files and its rollback
+ *       brings the class back, so the class is skipped (FILE_OWNER_CLASS_SKIP).
+ *       A class that another transaction is creating cannot be read either (ER_HEAP_UNKNOWN_OBJECT); that transaction
+ *       holds a lock on the class OID from the address assignment, so the class is skipped the same way.
+ *       Only an absent class keeps the lock, and only when keep_lock is true.
+ */
+static FILE_OWNER_CLASS_STATE
+file_check_owner_class_locked (THREAD_ENTRY * thread_p, const VFID * vfid, const OID * class_oid_p, bool keep_lock)
+{
+  FILE_OWNER_CLASS_STATE state;
+  int lock_result;
+
+  state = file_check_owner_class (thread_p, class_oid_p);
+  if (state == FILE_OWNER_CLASS_UNKNOWN && er_errid () == ER_HEAP_UNKNOWN_OBJECT)
+    {
+      /* maybe another transaction is creating the class. check it under the lock as an absent class. */
+      er_clear ();
+    }
+  else if (state != FILE_OWNER_CLASS_ABSENT)
+    {
+      return state;
+    }
+
+  lock_result = lock_object (thread_p, class_oid_p, oid_Root_class_oid, SCH_M_LOCK, LK_COND_LOCK);
+  if (lock_result == LK_NOTGRANTED_DUE_ERROR)
+    {
+      if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
+      return FILE_OWNER_CLASS_UNKNOWN;
+    }
+  if (lock_result != LK_GRANTED)
+    {
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CANNOT_CHECK_FILE, 5, vfid->volid, vfid->fileid,
+	      OID_AS_ARGS (class_oid_p));
+      if (er_errid () == ER_CANNOT_CHECK_FILE)
+	{
+	  /* it is logged; do not leave it as the error of the request */
+	  er_clear ();
+	}
+      return FILE_OWNER_CLASS_SKIP;
+    }
+
+  /* the transaction that was dropping or creating the class, if any, has ended. check again. */
+  state = file_check_owner_class (thread_p, class_oid_p);
+  if (state != FILE_OWNER_CLASS_ABSENT || !keep_lock)
+    {
+      lock_unlock_object (thread_p, class_oid_p, oid_Root_class_oid, SCH_M_LOCK, true);
+    }
+
+  return state;
 }
 
 /*
@@ -11757,6 +11877,7 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
   file_header_sanity_check (thread_p, fhead);
 
   bool need_dump = true;
+  int owner_check_error = NO_ERROR;
 
   if (invalid_only)
     {
@@ -11797,15 +11918,34 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
 	      auto it = invalid_oids->find (*class_oid_p);
 	      if (it == invalid_oids->end ())
 		{
-		  if (file_is_valid_heap_file (thread_p, class_oid_p))
-		    {
-		      need_dump = false;
+		  OID class_oid = *class_oid_p;
+		  VFID vfid = { item->fileid, item->volid };
 
-		      valid_oids->insert (*class_oid_p);
-		    }
-		  else
+		  /* a listing does not delete, so it does not keep the lock */
+		  switch (file_check_owner_class_locked (thread_p, &vfid, &class_oid, false))
 		    {
-		      invalid_oids->insert (*class_oid_p);
+		    case FILE_OWNER_CLASS_ABSENT:
+		      invalid_oids->insert (class_oid);
+		      break;
+		    case FILE_OWNER_CLASS_UNKNOWN:
+		      error_code = er_errid ();
+		      if (error_code == ER_INTERRUPTED || error_code == ER_LK_UNILATERALLY_ABORTED)
+			{
+			  /* the transaction cannot go on */
+			  pgbuf_unfix (thread_p, page_fhead);
+			  return error_code;
+			}
+		      /* list the file with the error and check the class again at its next file */
+		      owner_check_error = error_code;
+		      er_clear ();
+		      error_code = NO_ERROR;
+		      break;
+		    case FILE_OWNER_CLASS_EXISTS:
+		    case FILE_OWNER_CLASS_SKIP:
+		    default:
+		      need_dump = false;
+		      valid_oids->insert (class_oid);
+		      break;
 		    }
 		}
 	    }
@@ -11820,6 +11960,10 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
     {
       fprintf (fp, "%4d|%4d %5d  %-22s ", item->volid, item->fileid, fhead->n_page_user,
 	       file_type_to_string (fhead->type));
+      if (owner_check_error != NO_ERROR)
+	{
+	  fprintf (fp, "Owner class check failed (error %d)... ", owner_check_error);
+	}
       if ((FILE_TYPE) item->type == FILE_HEAP && item->metadata.heap.is_marked_deleted)
 	{
 	  fprintf (fp, "Marked as deleted... ");
@@ -11937,6 +12081,9 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
   file_header_sanity_check (thread_p, fhead);
 
   OID *class_oid_p = NULL;
+  OID class_oid;
+  FILE_TYPE file_type = fhead->type;
+  VFID vfid = { item->fileid, item->volid };
   bool is_found = false;
 
   switch (fhead->type)
@@ -11962,41 +12109,54 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
       break;
     }
 
-  if (class_oid_p != NULL)
+  if (class_oid_p == NULL)
     {
-      auto it = invalid_oids->find (*class_oid_p);
-      if (it != invalid_oids->end ())
-	{
-	  is_found = true;
-	}
-      else
-	{
-	  auto it = valid_oids->find (*class_oid_p);
-	  if (it == valid_oids->end ())
-	    {
-	      if (!file_is_valid_heap_file (thread_p, class_oid_p))
-		{
-		  is_found = true;
+      pgbuf_unfix (thread_p, page_fhead);
+      return NO_ERROR;
+    }
 
-		  invalid_oids->insert (*class_oid_p);
-		}
-	      else
-		{
-		  valid_oids->insert (*class_oid_p);
-		}
-	    }
+  /* the class OID and the type of the file cannot change while the tracker is latched; the header is not needed
+   * anymore, and it must not stay fixed while the class is checked and locked. */
+  class_oid = *class_oid_p;
+  pgbuf_unfix_and_init (thread_p, page_fhead);
+  fhead = NULL;
+
+  if (invalid_oids->find (class_oid) != invalid_oids->end ())
+    {
+      is_found = true;
+    }
+  else if (valid_oids->find (class_oid) == valid_oids->end ())
+    {
+      /* an absent class keeps its lock until the end of the transaction, so that it cannot come back before its files
+       * are deleted */
+      switch (file_check_owner_class_locked (thread_p, &vfid, &class_oid, true))
+	{
+	case FILE_OWNER_CLASS_ABSENT:
+	  is_found = true;
+	  invalid_oids->insert (class_oid);
+	  break;
+	case FILE_OWNER_CLASS_UNKNOWN:
+	  /* do not delete any file if the class of one file cannot be checked */
+	  ASSERT_ERROR_AND_SET (error_code);
+	  /* write it to the error log always: until the class record can be read, no file can be cleaned */
+	  _er_log_debug (ARG_FILE_LINE, "cleanfiledb: cannot check class %d|%d|%d of file %d|%d (type %s): error %d\n",
+			 OID_AS_ARGS (&class_oid), VFID_AS_ARGS (&vfid), file_type_to_string (file_type), error_code);
+	  return error_code;
+	case FILE_OWNER_CLASS_EXISTS:
+	case FILE_OWNER_CLASS_SKIP:
+	default:
+	  valid_oids->insert (class_oid);
+	  break;
 	}
     }
 
   if (is_found)
     {
 // *INDENT-OFF*
-      auto [it, inserted] = invalid_files->emplace (VFID{item->fileid, item->volid}, fhead->type);
+      auto [it, inserted] = invalid_files->emplace (vfid, file_type);
 // *INDENT-ON*
       assert (inserted && "Duplicate VFID insertion detected");
     }
-
-  pgbuf_unfix (thread_p, page_fhead);
 
   return NO_ERROR;
 }

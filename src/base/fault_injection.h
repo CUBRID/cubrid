@@ -84,6 +84,7 @@ typedef enum
   FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD = 200004,	/* hold a deallocation that wrote a new partial table
 								 * page over the merged table page it had deallocated,
 								 * its log flushed */
+  FI_TEST_FILE_MANAGER_OWNER_CLASS_READ_FAIL = 200005,	/* make cleanfiledb fail to read the class record of a file */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
