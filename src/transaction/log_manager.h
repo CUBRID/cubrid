@@ -64,9 +64,6 @@ extern bool log_is_in_crash_recovery_and_not_yet_completes_redo (void);
 extern LOG_LSA *log_get_restart_lsa (void);
 extern LOG_LSA *log_get_crash_point_lsa (void);
 extern LOG_LSA log_get_append_lsa (void);
-extern void log_get_prior_lsa (LOG_LSA * lsa_out);
-extern bool logpb_no_logging_index_build_begin (void);
-extern void logpb_no_logging_index_build_end (void);
 extern LOG_LSA log_get_eof_lsa (void);
 extern bool log_is_logged_since_restart (const LOG_LSA * lsa_ptr);
 extern int log_get_db_start_parameters (INT64 * db_creation, LOG_LSA * chkpt_lsa);
@@ -167,8 +164,6 @@ extern int log_rv_copy_char (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void log_rv_dump_char (FILE * fp, int length, void *data);
 extern void log_rv_dump_hexa (FILE * fp, int length, void *data);
 extern int log_rv_outside_noop_redo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
-extern int log_rv_no_logging_index_durable_redo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
-extern int log_rv_no_logging_index_committed_redo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int log_rv_undoredo_sysmeta_version (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern void log_simulate_crash (THREAD_ENTRY * thread_p, int flush_log, int flush_data_pages);
@@ -332,7 +327,7 @@ extern int cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, c
 extern bool cdc_get_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *password, int password_size,
 			       bool * is_dba_group);
 extern int cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **user, int num_user,
-				  uint64_t * classoids, int num_class);
+				  uint64_t * classoids, int num_class, bool lob_in_pieces);
 extern int cdc_get_logitem_info (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, int *total_length, int *num_log_info);
 extern int cdc_initialize ();
 extern int cdc_finalize ();
@@ -346,6 +341,10 @@ extern int cdc_get_loginfo_metadata (LOG_LSA * lsa, int *length, int *num_log_in
 extern int cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
 extern int cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes);
 extern void cdc_reinitialize_queue (LOG_LSA * start_lsa);
+extern int cdc_restart_call (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
+extern void cdc_session_lock (void);
+extern void cdc_session_unlock (void);
+extern bool cdc_session_lock_as_owner (THREAD_ENTRY * thread_p);
 
 extern void cdc_pause_producer ();
 extern void cdc_wakeup_producer ();

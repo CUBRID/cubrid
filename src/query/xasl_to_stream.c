@@ -4745,12 +4745,25 @@ xts_process_insert_proc (char *ptr, const INSERT_PROC_NODE * insert_info)
     }
   ptr = or_pack_int (ptr, offset);
 
-  offset = xts_save_int_array (insert_info->default_types, insert_info->num_default_expr);
-  if (offset == ER_FAILED)
+  ptr = or_pack_int (ptr, insert_info->num_default_slots);
+
+  for (i = 0; i < insert_info->num_default_slots; i++)
     {
-      return NULL;
+      ptr = or_pack_int (ptr, insert_info->default_slots[i].att_index);
+      ptr = or_pack_int (ptr, (int) insert_info->default_slots[i].volatility);
+      offset = xts_save_regu_variable (insert_info->default_slots[i].expr);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
+      offset = xts_save_db_value (insert_info->default_slots[i].value);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
     }
-  ptr = or_pack_int (ptr, offset);
 
   return ptr;
 }
@@ -5344,6 +5357,17 @@ xts_process_indx_info (char *ptr, const INDX_INFO * indx_info)
   ptr = or_pack_int (ptr, indx_info->ils_prefix_len);
 
   ptr = or_pack_int (ptr, indx_info->func_idx_col_id);
+
+  ptr = or_pack_int (ptr, indx_info->num_key_attrs);
+
+  offset = xts_save_int_array (indx_info->key_attr_ids, indx_info->num_key_attrs);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  ptr = or_pack_int (ptr, indx_info->key_prefix_length);
 
   /* the B-tree's key domain: the server matches it with the root header's, which keeps an OBJECT key as OBJECT (its
    * key values are OIDs) - so no OBJECT-to-OID packing here */
@@ -6503,6 +6527,8 @@ xts_process_sp_type (char *ptr, const SP_TYPE * sp)
     }
   ptr = or_pack_int (ptr, offset);
 
+  ptr = or_pack_int (ptr, sp->num_default_args);
+
   return ptr;
 }
 
@@ -7347,7 +7373,8 @@ xts_sizeof_insert_proc (const INSERT_PROC_NODE * insert_info)
 	   + OR_INT_SIZE	/* remote_num_odku_bound */
 	   + (insert_info->remote_num_odku * 2 * PTR_SIZE)	/* remote_odku_cols + remote_odku_exprs */
 	   + PTR_SIZE		/* att_domains */
-	   + PTR_SIZE);		/* default_types */
+	   + OR_INT_SIZE	/* num_default_slots */
+	   + (insert_info->num_default_slots * (OR_INT_SIZE + OR_INT_SIZE + PTR_SIZE + PTR_SIZE)));	/* default_slots */
 
   return size;
 }
@@ -7822,6 +7849,9 @@ xts_sizeof_indx_info (const INDX_INFO * indx_info)
 	   + OR_INT_SIZE	/* use_iss boolean (int) */
 	   + OR_INT_SIZE	/* ils_prefix_len (int) */
 	   + OR_INT_SIZE	/* func_idx_col_id (int) */
+	   + OR_INT_SIZE	/* num_key_attrs */
+	   + PTR_SIZE		/* key_attr_ids */
+	   + OR_INT_SIZE	/* key_prefix_length */
 	   + OR_INT_SIZE	/* iss_range's range */
 	   + PTR_SIZE);		/* iss_range's key1 */
 
@@ -8996,7 +9026,8 @@ xts_sizeof_sp_type (const SP_TYPE * sp)
 
   size += (PTR_SIZE		/* value */
 	   + PTR_SIZE		/* sig */
-	   + PTR_SIZE);		/* args */
+	   + PTR_SIZE		/* args */
+	   + OR_INT_SIZE);	/* num_default_args */
 
   return size;
 }
