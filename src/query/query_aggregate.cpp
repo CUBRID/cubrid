@@ -971,10 +971,10 @@ static inline bool
 qdata_agg_may_share_accumulator (const cubxasl::aggregate_list_node *agg_p, const VAL_DESCR *vd)
 {
   /* qdata_agg_is_plain_sum_avg () also guarantees operands != NULL.
-   * Keep agg_optimized as a runtime check: it can skip aggregate evaluation,
+   * Keep is_answered as a runtime check: it can skip aggregate evaluation,
    * leaving no accumulator for a sharer to copy. TYPE_INARITH compatibility
    * is checked by qdata_agg_share_args_equal (). */
-  return (qdata_agg_is_plain_sum_avg (agg_p) && !agg_p->flag.agg_optimized
+  return (qdata_agg_is_plain_sum_avg (agg_p) && !agg_p->is_answered
 	  && (agg_p->operands->value.type == TYPE_CONSTANT || agg_p->operands->value.type == TYPE_INARITH)
 	  && agg_p->accumulator_domain.value_dom != NULL);
 }
@@ -1284,9 +1284,9 @@ qdata_evaluate_aggregate_batch (cubthread::entry *thread_p, cubxasl::aggregate_l
       INT64 n_added = 0;
 
       /* skip_optimized: the serial loop leaves an aggregate the optimizer answered before the
-       * scan (agg_optimized) and an ended one alone; a parallel worker's loop accumulates them
+       * scan (is_answered) and an ended one alone; a parallel worker's loop accumulates them
        * like any other, and the coordinator takes the workers' sums */
-      if (accumulator->shared_from > 0 || (skip_optimized && (agg_p->flag.agg_optimized || agg_p->is_ended)))
+      if (accumulator->shared_from > 0 || (skip_optimized && (agg_p->is_answered || agg_p->is_ended)))
 	{
 	  continue;
 	}
@@ -1605,7 +1605,7 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
       /* determine accumulator */
       accumulator = (alt_acc_list != NULL ? &alt_acc_list[i] : &agg_p->accumulator);
 
-      if (agg_p->flag.agg_optimized || agg_p->is_ended)
+      if (agg_p->is_answered || agg_p->is_ended)
 	{
 	  continue;
 	}
@@ -2049,7 +2049,7 @@ qdata_evaluate_aggregate_optimize (cubthread::entry *thread_p, cubxasl::aggregat
   long long oid_count = 0, null_count = 0, key_count = 0;
   int flag_btree_stat_needed = true;
 
-  if (!agg_p->flag.agg_optimized)
+  if (!agg_p->is_answered)
     {
       return ER_FAILED;
     }
@@ -2152,7 +2152,7 @@ qdata_evaluate_aggregate_hierarchy (cubthread::entry *thread_p, cubxasl::aggrega
 {
   int error = NO_ERROR, i, cmp = DB_EQ, cur_cnt = 0;
   DB_VALUE result;
-  if (!agg_p->flag.agg_optimized)
+  if (!agg_p->is_answered)
     {
       return ER_FAILED;
     }
@@ -2465,7 +2465,7 @@ qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
       /* process list file for sum/avg/count distinct */
       else if (xasl_aggregate_uses_list (agg_p))
 	{
-	  if (agg_p->flag.agg_optimized == false)
+	  if (!agg_p->is_answered)
 	    {
 	      /* the keys sort the list's column in its compiled domain (pt_set_interpolation_list_domain,
 	       * pt_decide_aggregate_domains) */
