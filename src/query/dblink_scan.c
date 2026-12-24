@@ -1073,6 +1073,23 @@ dblink_request_scope::~dblink_request_scope ()
 }
 // *INDENT-ON*
 
+/*
+ * dblink_request_failed () - answer the interrupt of the transaction after a remote request failed
+ *   return: void
+ *   thread_p(in):
+ *
+ * Note: An interrupt of the transaction cancels the remote request it waits on (qmgr_dblink_cancel_request ()),
+ *       and the request returns with the remote's error, which ends the statement. Clear the interrupt then, as a
+ *       lock wait does when it gives up for one, or the next statement of the transaction fails with it too.
+ */
+static void
+dblink_request_failed (THREAD_ENTRY * thread_p)
+{
+  bool continue_checking = true;
+
+  (void) logtb_is_interrupted (thread_p != NULL ? thread_p : thread_get_thread_entry_info (), true, &continue_checking);
+}
+
 int
 dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VAL_DESCR * vd,
 		      DBLINK_HOST_VARS * host_vars)
@@ -1100,6 +1117,7 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
   if (stmt_handle < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
+      dblink_request_failed (thread_p);
       goto error_exit;
     }
 
@@ -1123,6 +1141,7 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
   if (result < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
+      dblink_request_failed (thread_p);
       goto error_exit;
     }
 
@@ -1208,6 +1227,7 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
   if (scan_info->stmt_handle < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
+      dblink_request_failed (thread_p);
       if (dblink_auto_commit)
 	{
 	  (void) cci_disconnect (scan_info->conn_handle, &err_buf);
@@ -1299,6 +1319,7 @@ dblink_corr_execute (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, VAL_
   if (ret < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
+      dblink_request_failed (thread_p);
       return ER_DBLINK;
     }
   scan_info->cursor = CCI_CURSOR_FIRST;
@@ -1373,6 +1394,7 @@ dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct 
   if (ret < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
+      dblink_request_failed (thread_p);
       return ER_DBLINK;
     }
   scan_info->cursor = CCI_CURSOR_FIRST;
@@ -2633,6 +2655,7 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
 	}
+      dblink_request_failed (thread_p);
       /* A pooled conn stays for the local txn end. The statement's own conn is closed now. */
       dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
       return ER_DBLINK;
@@ -2714,6 +2737,7 @@ dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VA
   if (result < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
+      dblink_request_failed (thread_p);
       return ER_DBLINK;
     }
 
