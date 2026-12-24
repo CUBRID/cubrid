@@ -17508,7 +17508,8 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
 
       fileio_make_log_archive_name (arv_name, log_Archive_path, log_Prefix, begin);
 
-      if (log_Gl.archive.vdes != NULL_VOLDES && log_Gl.archive.hdr.arv_num == begin)
+      if (log_Gl.archive.vdes != NULL_VOLDES && log_Gl.archive.hdr.arv_num == begin
+	  && !FI_INSERTED (FI_TEST_LOG_MANAGER_CDC_FIRST_ARCHIVE_MOUNT_FAIL))
 	{
 	  /* Mounting it again would hand back the descriptor log_Gl.archive owns, and dismounting that would leave
 	   * log_Gl.archive.vdes closed under the next archive read. */
@@ -17519,7 +17520,10 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
 	}
       else if (fileio_is_volume_exist (arv_name) == true)
 	{
-	  vdes = fileio_mount (thread_p, log_Db_fullname, arv_name, LOG_DBLOG_ARCHIVE_VOLID, false, false);
+	  if (!FI_INSERTED (FI_TEST_LOG_MANAGER_CDC_FIRST_ARCHIVE_MOUNT_FAIL))
+	    {
+	      vdes = fileio_mount (thread_p, log_Db_fullname, arv_name, LOG_DBLOG_ARCHIVE_VOLID, false, false);
+	    }
 	  if (vdes == NULL_VOLDES)
 	    {
 	      /* e.g. the archive is read-only or no descriptor is left. Without the first archive the lower bound is
