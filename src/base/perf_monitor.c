@@ -3371,8 +3371,9 @@ int
 perfmon_initialize_thread_stats (void)
 {
 #if defined (SERVER_MODE)
-  /* entry indexes run from 0 (the main thread) to the maximum thread count */
-  int n_slots = (int) thread_num_total_threads () + 1;
+  /* thread entry indexes run from 0 (the main thread) to the managed thread count; thread_num_total_threads () counts
+   * both */
+  int n_slots = (int) thread_num_total_threads ();
   size_t memsize = n_slots * sizeof (UINT64 *);
 
   assert (pstat_Global.initialized);
@@ -3395,14 +3396,17 @@ perfmon_initialize_thread_stats (void)
  *
  * return     : The slot, or NULL to count in global_stats if the allocation failed.
  * index (in) : Thread entry index; the owner thread of the entry is the caller.
+ *
+ * Note: a caller that still holds the entry of an earlier request can come here together with the owner, so only one
+ *	 slot is published and the other is freed.
  */
 UINT64 *
 perfmon_alloc_thread_stats (int index)
 {
   UINT64 *slot;
+  UINT64 *published = NULL;
 
   assert (index >= 0 && index < pstat_Global.n_thread_stats);
-  assert (pstat_Global.thread_stats[index] == NULL);
 
   slot = (UINT64 *) calloc (1, PERFMON_VALUES_MEMSIZE);
   if (slot == NULL)
@@ -3411,7 +3415,12 @@ perfmon_alloc_thread_stats (int index)
       return NULL;
     }
   /* the readers sum the slot after they see it */
-  __atomic_store_n (&pstat_Global.thread_stats[index], slot, __ATOMIC_RELEASE);
+  if (!__atomic_compare_exchange_n (&pstat_Global.thread_stats[index], &published, slot, false, __ATOMIC_ACQ_REL,
+				    __ATOMIC_ACQUIRE))
+    {
+      free (slot);
+      return published;
+    }
   return slot;
 }
 
