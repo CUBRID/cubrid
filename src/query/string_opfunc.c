@@ -22785,12 +22785,15 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 
 	  db_time_decode (db_get_time (&tm), &dtzi->h, &dtzi->mi, &dtzi->s);
 
-	  error_status = tz_create_session_tzid_for_time (db_get_time (&tm), true, &dtzi->tz_id);
-	  if (error_status != NO_ERROR)
+	  if (with_tz)
 	    {
-	      return error_status;
+	      error_status = tz_create_session_tzid_for_time (db_get_time (&tm), true, &dtzi->tz_id);
+	      if (error_status != NO_ERROR)
+		{
+		  return error_status;
+		}
+	      dtzi->is_valid_tz = true;
 	    }
-	  dtzi->is_valid_tz = true;
 	}
       }
       break;
@@ -22808,14 +22811,17 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 	{
 	  DB_TIME *t_p = db_get_time (value_ptr);
 
-	  error_status = tz_create_session_tzid_for_time (t_p, true, &dtzi->tz_id);
-	  if (error_status != NO_ERROR)
+	  if (with_tz)
 	    {
-	      return error_status;
+	      error_status = tz_create_session_tzid_for_time (t_p, true, &dtzi->tz_id);
+	      if (error_status != NO_ERROR)
+		{
+		  return error_status;
+		}
+	      dtzi->is_valid_tz = true;
 	    }
 
 	  db_time_decode (t_p, &dtzi->h, &dtzi->mi, &dtzi->s);
-	  dtzi->is_valid_tz = true;
 	  break;
 	}
       else
