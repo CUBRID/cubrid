@@ -18982,9 +18982,10 @@ cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
       return ER_CDC_INVALID_LOG_LSA;
     }
 
-  if (cdc_check_lsa_range (thread_p, lsa, &at_end) != NO_ERROR)
+  error = cdc_check_lsa_range (thread_p, lsa, &at_end);
+  if (error != NO_ERROR)
     {
-      return ER_CDC_INVALID_LOG_LSA;
+      return error;
     }
 
   if (at_end)
