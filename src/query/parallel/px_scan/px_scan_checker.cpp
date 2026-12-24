@@ -1401,6 +1401,11 @@ namespace parallel_scan
 				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT)
 				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT);
     const bool block_list_spec = has_instnum;
+    const auto keeps_row_order = [&] (const ACCESS_SPEC_TYPE *specp)
+    {
+      return (block_index_spec && specp->type == TARGET_CLASS && specp->access == ACCESS_METHOD_INDEX)
+	     || (block_list_spec && specp->type == TARGET_LIST);
+    };
 
     /* a groupby skip that runs in parallel keeps the group order its ORDER BY skipped: the leader merges in key order;
      * otherwise the list keeps the scan order when ORDER BY was skipped or its sort is skipped at run time */
@@ -1416,18 +1421,11 @@ namespace parallel_scan
       }
     else
       {
-	if (block_index_spec || block_list_spec)
+	for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
 	  {
-	    for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
+	    if (keeps_row_order (specp))
 	      {
-		if (block_index_spec && specp->type == TARGET_CLASS && specp->access == ACCESS_METHOD_INDEX)
-		  {
-		    ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
-		  }
-		if (block_list_spec && specp->type == TARGET_LIST)
-		  {
-		    ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
-		  }
+		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
 	      }
 	  }
 
@@ -1472,6 +1470,8 @@ namespace parallel_scan
 	    && !XASL_IS_FLAGED (arg, XASL_HAS_CONNECT_BY) && !XASL_IS_FLAGED (arg, XASL_NEED_SINGLE_TUPLE_SCAN)
 	    && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT) && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT)
 	    && !is_groupby_skip_parallel (arg)
+	    /* the exchange would hand the rows of the driving scan to the workers out of that order */
+	    && !keeps_row_order (arg->spec_list)
 	    /* a hash build: only where the workers of its own scan may fill it; its spilled stages are joined by
 	     * workers, it has no exchange */
 	    && (arg->type == HASHBUILD_PROC
