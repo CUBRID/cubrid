@@ -326,6 +326,8 @@ static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE *
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
 static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
+static void mq_dblink_finish_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
+static void mq_dblink_drop_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo);
 static PT_NODE *mq_dblink_find_corr_key_term (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					      PT_DBLINK_INFO * dinfo);
 static void mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
@@ -2699,7 +2701,7 @@ static PUSHABLE_TYPE
 mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery, PT_NODE * class_spec,
 			 bool is_vclass, PT_NODE * order_by, PT_NODE * class_)
 {
-  PT_NODE *pred, *statement_spec = NULL, *orderby_for, *select_list;
+  PT_NODE *pred, *statement_spec = NULL, *orderby_for, *select_list, *main_with = NULL;
   CHECK_PUSHABLE_INFO cpi;
   bool is_pushable_query, is_outer_joined;
   bool is_only_spec, is_rownum_only, is_orderby_for;
@@ -2721,18 +2723,22 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
       statement_spec = mainquery->info.query.q.select.from;
       pred = mainquery->info.query.q.select.where;
       select_list = mainquery->info.query.q.select.list;
+      main_with = mainquery->info.query.with;
       break;
 
     case PT_UPDATE:
       statement_spec = mainquery->info.update.spec;
       pred = mainquery->info.update.search_cond;
       select_list = NULL;
+      /* a stored view's body cannot refer to the CTEs of the statement: merging it is not refused for them */
+      main_with = is_vclass ? NULL : mainquery->info.update.with;
       break;
 
     case PT_DELETE:
       statement_spec = mainquery->info.delete_.spec;
       pred = mainquery->info.delete_.search_cond;
       select_list = NULL;
+      main_with = is_vclass ? NULL : mainquery->info.delete_.with;
       break;
 
     case PT_INSERT:
@@ -2933,7 +2939,9 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   /* TODO : Queries with CTE can be also view merged */
   /*        After view merging, 'spec->info.spec.cte_pointer' must be changed to the copied value of the newly added WITH CLAUSE. */
   /*        see pt_resolve_cte_specs() and pt_resolve_spec_to_cte() */
-  if (mainquery->info.query.with != NULL || subquery->info.query.with != NULL)
+  /* CBRD-29253: the WITH clause of an UPDATE or DELETE is not info.query.with. The merged copy of the subquery keeps
+   * pointing to the CTEs of the statement, which mq_translate_tree () frees after the merge. */
+  if (main_with != NULL || subquery->info.query.with != NULL)
     {
       /* not pushable */
       return NON_PUSHABLE;
@@ -4682,6 +4690,12 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
     {
       PT_NODE_COPY_NUMBER_OUTERLINK (tree, first_tree);
       first_tree->next = NULL;
+      if (PT_IS_SELECT (first_tree) && PT_SELECT_INFO_IS_FLAGED (first_tree, PT_SELECT_INFO_IS_UPD_DEL_QUERY))
+	{
+	  /* CBRD-29253: the select made for an UPDATE or DELETE (pt_to_upd_del_query ()) shares the WITH clause of
+	   * that statement, which must not be freed with it. The new tree has its own copy of it. */
+	  first_tree->info.query.with = NULL;
+	}
       parser_free_tree (parser, first_tree);
     }
 
@@ -5619,17 +5633,7 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
        * Pure-corr path (no non-corr terms): handled in mq_copypush_sargable_terms_helper. */
       if (query->info.dblink_table.corr_key_count > 0 && query->info.dblink_table.corr_key_col_names[0] != NULL)
 	{
-	  /* Save the non-corr push-down SQL: a corr-append failure (e.g. OOM) must not discard it,
-	   * since mq_dblink_clear_corr_keys resets rewritten to NULL (which would fall back to a full
-	   * table scan and lose the already-built non-corr predicate). */
-	  PARSER_VARCHAR *saved_rewritten = query->info.dblink_table.rewritten;
-	  bool saved_has_where = query->info.dblink_table.rewritten_has_where;
-	  if (!mq_dblink_append_corr_pred_sql (parser, &query->info.dblink_table))
-	    {
-	      mq_dblink_clear_corr_keys (parser, &query->info.dblink_table);
-	      query->info.dblink_table.rewritten = saved_rewritten;
-	      query->info.dblink_table.rewritten_has_where = saved_has_where;
-	    }
+	  mq_dblink_finish_corr_pred_sql (parser, &query->info.dblink_table);
 	}
 
       parser->custom_print = save_custom;
@@ -6999,6 +7003,8 @@ mq_dblink_build_rewritten_base_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di
  *      → appends "AND col = ?" to the already-present WHERE clause.
  *  (2) mq_copypush_sargable_terms_helper [pure-corr path]: no non-corr terms pushed
  *      → builds "SELECT * FROM (...) cublink WHERE col = ?" from scratch.
+ * Both sites reach it through mq_dblink_finish_corr_pred_sql (), which drops the key
+ * instead when the pushed predicates have a host variable.
  * di->rewritten != NULL → appends AND.  di->rewritten == NULL → builds base SQL + WHERE.
  *
  * TODO: Column name is appended unquoted.  Quoting makes identifiers case-sensitive, but
@@ -7067,6 +7073,62 @@ mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
   di->rewritten = base;
   di->corr_sql_built = true;
   return true;
+}
+
+/* mq_dblink_find_host_var_pre () - parser_walk_tree callback that stops at the first host variable */
+static PT_NODE *
+mq_dblink_find_host_var_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (node->node_type == PT_HOST_VAR)
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * mq_dblink_finish_corr_pred_sql () - append "col = ?" of the correlated key to rewritten, or drop the key
+ *   The executor binds only the key, from the first parameter.
+ *   It does not bind the host variables of the pushed predicates with it.
+ *   So the key is not sent when the pushed predicates have a host variable.
+ *   The correlated equality then runs locally, as with a host variable in the subquery WHERE.
+ *   XASL generation also takes the host variables to bind from pushed_pred.
+ */
+static void
+mq_dblink_finish_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
+{
+  bool has_host_var = false;
+
+  if (di->pushed_pred != NULL)
+    {
+      parser_walk_tree (parser, di->pushed_pred, mq_dblink_find_host_var_pre, &has_host_var, NULL, NULL);
+    }
+
+  if (has_host_var || !mq_dblink_append_corr_pred_sql (parser, di))
+    {
+      mq_dblink_drop_corr_keys (parser, di);
+    }
+}
+
+/*
+ * mq_dblink_drop_corr_keys () - drop the correlated keys and keep the non-correlated SQL in rewritten
+ *   mq_dblink_clear_corr_keys () also clears rewritten.
+ *   Without rewritten the remote gets the whole query.
+ *   The pushed predicates would then run nowhere, since the local query drops them except for an outer join.
+ */
+static void
+mq_dblink_drop_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
+{
+  PARSER_VARCHAR *saved_rewritten = dinfo->rewritten;
+  bool saved_has_where = dinfo->rewritten_has_where;
+
+  mq_dblink_clear_corr_keys (parser, dinfo);
+  dinfo->rewritten = saved_rewritten;
+  dinfo->rewritten_has_where = saved_has_where;
 }
 
 /*
@@ -7155,9 +7217,6 @@ mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
 static void
 mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
 {
-  PARSER_VARCHAR *saved_rewritten;
-  bool saved_has_where;
-
   /* "col = ?" already in rewritten cannot be taken back. */
   if (dinfo->corr_key_count <= 0 || dinfo->corr_sql_built)
     {
@@ -7169,12 +7228,7 @@ mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
       return;
     }
 
-  /* mq_dblink_clear_corr_keys () also clears rewritten. Keep its non-correlated SQL. */
-  saved_rewritten = dinfo->rewritten;
-  saved_has_where = dinfo->rewritten_has_where;
-  mq_dblink_clear_corr_keys (parser, dinfo);
-  dinfo->rewritten = saved_rewritten;
-  dinfo->rewritten_has_where = saved_has_where;
+  mq_dblink_drop_corr_keys (parser, dinfo);
 }
 
 /*
@@ -7442,10 +7496,7 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	   && subquery != NULL
 	   && subquery->info.dblink_table.corr_key_count > 0 && !subquery->info.dblink_table.corr_sql_built)
     {
-      if (!mq_dblink_append_corr_pred_sql (parser, &subquery->info.dblink_table))
-	{
-	  mq_dblink_clear_corr_keys (parser, &subquery->info.dblink_table);
-	}
+      mq_dblink_finish_corr_pred_sql (parser, &subquery->info.dblink_table);
     }
 
   /* Corr push-down finalized on either path (mixed via pt_copypush_terms, pure-corr above):
