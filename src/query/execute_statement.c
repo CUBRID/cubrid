@@ -171,7 +171,6 @@ static int drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_
 static int do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static int do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
-static int do_execute_subquery_internal (PARSER_CONTEXT * parser, PT_NODE * stmt);
 #define MAX_SERIAL_INVARIANT	10
 typedef struct serial_invariant SERIAL_INVARIANT;
 
@@ -234,6 +233,7 @@ static void do_auto_parameterize_internal_lob_assignments (PARSER_CONTEXT * pars
 static int do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
 static bool do_leaves_plan_to_first_execution (PARSER_CONTEXT * parser, PT_NODE * statement, bool may_defer_plan,
 					       int *err);
+static int do_execute_subquery_internal (PARSER_CONTEXT * parser, PT_NODE * stmt);
 static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * statement,
 			       const char **savepoint_name, int *row_count_ptr);
 static void init_compile_context (PARSER_CONTEXT * parser);
@@ -18073,6 +18073,12 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   return err;
 }
 
+/*
+ * do_execute_subquery_internal () - CBRD-28927: execute subquery statements for subquery cache once, without the retry
+ *   return: Error code
+ *   parser(in): Parser context
+ *   stmt(in/out): Parse tree of a statement
+ */
 static int
 do_execute_subquery_internal (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
