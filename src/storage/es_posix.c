@@ -456,7 +456,7 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, char *
   const char *p, *e;
   size_t base_len;
 
-  if (path == NULL || path[0] == '\0' || es_base_dir[0] == '\0' || strlen (path) >= PATH_MAX)
+  if (path == NULL || path[0] == '\0' || strlen (path) >= PATH_MAX)
     {
       goto invalid;
     }
@@ -487,7 +487,7 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, char *
   if (!IS_ABS_PATH (path))
     {
       /* es_make_abs_path cuts a longer path at PATH_MAX, and what is left may name another file */
-      if (strlen (es_base_dir) + 1 + strlen (path) >= PATH_MAX)
+      if (es_base_dir[0] == '\0' || strlen (es_base_dir) + 1 + strlen (path) >= PATH_MAX)
 	{
 	  goto invalid;
 	}
@@ -499,7 +499,8 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, char *
     {
       base_len--;
     }
-  if (strncmp (path, es_base_dir, base_len) == 0 && IS_PATH_SEPARATOR (path[base_len]))
+  /* a server started without lob_base_path has none; the rows that name an absolute path can still be deleted */
+  if (base_len > 0 && strncmp (path, es_base_dir, base_len) == 0 && IS_PATH_SEPARATOR (path[base_len]))
     {
       return NO_ERROR;
     }

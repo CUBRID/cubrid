@@ -635,16 +635,17 @@ es_move_file_with_prefix (const char *src_path, const char *metaname, const char
 	char io_path[PATH_MAX];
 
 	/* the source may be a locator a client registered. rename moves a link itself, and the new locator is under
-	 * lob_base_path, where the links are not resolved any more, so a link to another file is refused here */
+	 * lob_base_path, where the links are not resolved any more, so move the file the link leads to */
 	ret = es_posix_check_client_path (ES_POSIX_PATH_POS (src_path), io_path);
-	if (ret != NO_ERROR)
+	if (ret == NO_ERROR)
 	  {
-	    return ret;
+	    ret = xes_posix_move_file_with_prefix (io_path, metaname, prefix, ES_POSIX_PATH_POS (new_path));
 	  }
       }
-#endif /* SERVER_MODE */
+#else /* SA_MODE */
       ret =
 	xes_posix_move_file_with_prefix (ES_POSIX_PATH_POS (src_path), metaname, prefix, ES_POSIX_PATH_POS (new_path));
+#endif /* SA_MODE */
       es_log ("es_move_file_with_prefix: xes_posix_move_file_with_prefix(%s) -> %s: %d\n", src_path, new_path, ret);
     }
   else
