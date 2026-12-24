@@ -92,7 +92,6 @@ static void css_process_server_list_info (CSS_CONN_ENTRY * conn, unsigned short 
 static void css_process_all_list_info (CSS_CONN_ENTRY * conn, unsigned short request_id);
 static void css_process_kill_slave (CSS_CONN_ENTRY * conn, unsigned short request_id, char *server_name);
 static void css_process_kill_immediate (CSS_CONN_ENTRY * conn, unsigned short request_id, char *server_name);
-static void css_send_term_signal (int pid);
 static void css_process_kill_master (void);
 static void css_process_request_count_info (CSS_CONN_ENTRY * conn, unsigned short request_id);
 static void css_process_shutdown (char *time_buffer);
@@ -668,30 +667,6 @@ css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short requ
       /* *INDENT-ON* */
     }
 #endif
-}
-
-/*
- * css_send_term_signal() - send a signal to the target process
- *   return: none
- *   pid(in)
- *     This function is created to send a SIGTERM to the processe.
- */
-static void
-css_send_term_signal (int pid)
-{
-
-#if defined(WINDOWS)
-  HANDLE phandle;
-
-  phandle = OpenProcess (PROCESS_TERMINATE, FALSE, pid);
-  if (phandle)
-    {
-      TerminateProcess (phandle, 0);
-      CloseHandle (phandle);
-    }
-#else /* ! WINDOWS */
-  kill (pid, SIGTERM);
-#endif /* ! WINDOWS */
 }
 
 /*

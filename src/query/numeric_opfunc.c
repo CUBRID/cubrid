@@ -900,12 +900,7 @@ static void determine_prec_scale (const char *int_digits, int int_len, const cha
 				  int *out_scale);
 static void determine_round (char *out_str, int *out_prec, int *out_scale, int tmp_int_len, int tmp_frac_len,
 			     int frac_zero_cnt, char next_digit);
-static void numeric_get_integral_part (const DB_C_NUMERIC num, const int src_prec, const int src_scale,
-				       const int dst_prec, DB_C_NUMERIC dest);
-static void numeric_get_fractional_part (const DB_C_NUMERIC num, const int src_scale, const int dst_prec,
-					 DB_C_NUMERIC dest);
 static bool numeric_is_fraction_part_zero (const DB_VALUE * num_value, const int scale);
-static bool numeric_is_longnum_value (DB_C_NUMERIC arg);
 static int get_significant_digit (DB_BIGINT i);
 static uint64_t float_numeric_mul_pow10 (uint64_t * dbv_buf, int calc_words, int calc_bytes, uint64_t multiplier);
 static uint64_t float_numeric_mul_normalize (uint64_t * dbv_buf, int calc_words, int calc_bytes, int exponent);
@@ -2196,31 +2191,6 @@ float_numeric_knuth_div (knuth_digit_t * dbv1_buf, knuth_digit_t * dbv2_buf, knu
     {
       rem_buf[out_rem_idx + i] = u_work[quo_total_word_count + i];
     }
-}
-
-/*
- * numeric_is_longnum_value ()
- *   return:
- *   arg(in)   : DB_C_NUMERIC
- *
- * Note: This routine check whether the value numeric is long NUMERIC.
- *       Attention: the arg should be long NUMERIC.
- */
-static bool
-numeric_is_longnum_value (DB_C_NUMERIC arg)
-{
-  int total_nums = (DB_LONG_NUMERIC_MULTIPLIER - 1) * DB_NUMERIC_BUF_SIZE;
-  int i;
-
-  for (i = 0; i < total_nums; i++)
-    {
-      if (arg[i] != 0)
-	{
-	  return true;
-	}
-    }
-
-  return false;
 }
 
 

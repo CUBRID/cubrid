@@ -37,11 +37,17 @@
 #define FI_TEST(th, code, state) 	fi_test(th, code, NULL, state, ARG_FILE_LINE)
 #define FI_TEST_ARG(th, code, arg, state) fi_test(th, code, arg, state, ARG_FILE_LINE)
 #else
+static inline int
+fi_noop_return_no_error (void)
+{
+  return NO_ERROR;
+}
+
 #define FI_INSERTED(code) 0
 #define FI_SET(th, code, state)
 #define FI_RESET(th, code)
-#define FI_TEST(th, code, state) (NO_ERROR)
-#define FI_TEST_ARG(th, code, arg, state) (NO_ERROR)
+#define FI_TEST(th, code, state) fi_noop_return_no_error ()
+#define FI_TEST_ARG(th, code, arg, state) fi_noop_return_no_error ()
 #endif
 
 

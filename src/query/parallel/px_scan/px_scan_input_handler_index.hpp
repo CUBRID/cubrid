@@ -50,7 +50,6 @@ namespace parallel_scan
     public:
       input_handler_index (interrupt *interrupt_p, err_messages_with_lock *err_messages_p)
 	: m_interrupt_p (interrupt_p),
-	  m_err_messages_p (err_messages_p),
 	  m_ranges (),
 	  m_leaf (),
 	  m_ovf (),
@@ -188,7 +187,6 @@ namespace parallel_scan
 
     private:
       interrupt *m_interrupt_p;
-      err_messages_with_lock *m_err_messages_p;
 
       /* (C) range/keylist sub-component: owns BTID_INT / key_val_range vector lifecycle. */
       parallel_index_scan::key_range_list m_ranges;

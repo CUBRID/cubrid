@@ -306,8 +306,6 @@ static int fileio_initialize_volume_info_cache (void);
 static void fileio_make_volume_lock_name (char *vol_lockname, const char *vol_fullname);
 static int fileio_max_permanent_volumes (int index, int num_permanent_volums);
 static int fileio_min_temporary_volumes (int index, int num_temp_volums, int num_volinfo_array);
-static FILEIO_SYSTEM_VOLUME_INFO *fileio_traverse_system_volume (THREAD_ENTRY * thread_p,
-								 SYS_VOLINFO_APPLY_FN apply_function, APPLY_ARG * arg);
 static FILEIO_VOLUME_INFO *fileio_traverse_permanent_volume (THREAD_ENTRY * thread_p, VOLINFO_APPLY_FN apply_function,
 							     APPLY_ARG * arg);
 static FILEIO_VOLUME_INFO *fileio_reverse_traverse_permanent_volume (THREAD_ENTRY * thread_p,
@@ -336,15 +334,17 @@ static bool fileio_is_system_volume_id_equal (THREAD_ENTRY * thread_p, FILEIO_SY
 					      APPLY_ARG * arg);
 static bool fileio_is_system_volume_label_equal (THREAD_ENTRY * thread_p, FILEIO_SYSTEM_VOLUME_INFO * sys_vol_info_p,
 						 APPLY_ARG * arg);
-static bool fileio_synchronize_sys_volume (THREAD_ENTRY * thread_p, FILEIO_SYSTEM_VOLUME_INFO * vol_sys_info_p,
-					   APPLY_ARG * arg);
 static bool fileio_synchronize_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * arg);
+#if !defined (CS_MODE)
 static int fileio_cache (VOLID volid, const char *vlabel, int vdes, FILEIO_LOCKF_TYPE lockf_type);
+#endif /* !CS_MODE */
 static void fileio_decache (THREAD_ENTRY * thread_p, int vdes);
 static VOLID fileio_get_volume_id (int vdes);
 static bool fileio_is_volume_label_equal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * arg);
+#if !defined (CS_MODE)
 static int fileio_expand_permanent_volume_info (FILEIO_VOLUME_HEADER * header, int volid);
 static int fileio_expand_temporary_volume_info (FILEIO_VOLUME_HEADER * header, int volid);
+#endif /* !CS_MODE */
 static bool fileio_is_terminated_process (int pid);
 #if defined(LINUX)
 static bool fileio_is_sigkill_in_mask (const char *mask);
@@ -355,10 +355,10 @@ static bool fileio_is_exiting_process (int pid);
 
 static ssize_t fileio_os_read (THREAD_ENTRY * thread_p, int vol_fd, void *io_page_p, size_t count, off_t offset);
 static ssize_t fileio_os_write (THREAD_ENTRY * thread_p, int vol_fd, void *io_page_p, size_t count, off_t offset);
-#if !defined (WINDOWS)
+#if !defined (WINDOWS) && defined (SERVER_MODE) && !defined (NDEBUG)
 static ssize_t pwrite_with_injected_fault (THREAD_ENTRY * thread_p, int fd, const void *buf, size_t count,
 					   off_t offset);
-#endif
+#endif /* !WINDOWS && SERVER_MODE && !NDEBUG */
 
 #if !defined(WINDOWS)
 static FILEIO_LOCKF_TYPE fileio_lock (const char *db_fullname, const char *vlabel, int vdes, bool dowait);
@@ -375,11 +375,13 @@ static int fileio_lock_region (int fd, int cmd, int type, off_t offset, int when
 #endif /* !WINDOWS */
 
 static void fileio_compensate_flush (THREAD_ENTRY * thread_p, int fd, int npage);
+#if defined (SERVER_MODE)
 static int fileio_increase_flushed_page_count (int npages);
 static int fileio_flush_control_get_token (THREAD_ENTRY * thread_p, int ntoken);
 static int fileio_flush_control_get_desired_rate (TOKEN_BUCKET * tb);
-static int fileio_synchronize_bg_archive_volume (THREAD_ENTRY * thread_p);
+#endif /* SERVER_MODE */
 
+#if defined (SERVER_MODE)
 static int
 fileio_increase_flushed_page_count (int npages)
 {
@@ -396,6 +398,7 @@ fileio_increase_flushed_page_count (int npages)
 
   return flushed_page_count;
 }
+#endif /* SERVER_MODE */
 
 static void
 fileio_compensate_flush (THREAD_ENTRY * thread_p, int fd, int npage)
@@ -514,6 +517,7 @@ fileio_flush_control_finalize (void)
 #endif
 }
 
+#if defined (SERVER_MODE)
 /*
  * fileio_flush_control_get_token():
  *
@@ -601,6 +605,7 @@ fileio_flush_control_get_token (THREAD_ENTRY * thread_p, int ntoken)
   return NO_ERROR;
 #endif
 }
+#endif /* SERVER_MODE */
 
 /*
  * fileio_flush_control_add_tokens():
@@ -667,6 +672,7 @@ fileio_flush_control_add_tokens (THREAD_ENTRY * thread_p, INT64 diff_usec, int *
 #endif
 }
 
+#if defined (SERVER_MODE)
 /*
  * fileio_flush_control_get_desired_rate () -
  *
@@ -702,6 +708,7 @@ fileio_flush_control_get_desired_rate (TOKEN_BUCKET * tb)
   return adjust_rate;
 #endif
 }
+#endif /* SERVER_MODE */
 
 /*
  * fileio_initialize_volume_info_cache () - Allocate/initialize
@@ -742,6 +749,7 @@ fileio_initialize_volume_info_cache (void)
   return 0;
 }
 
+#if !defined (CS_MODE)
 static int
 fileio_allocate_and_initialize_volume_info (FILEIO_VOLUME_HEADER * header_p, int idx)
 {
@@ -860,6 +868,7 @@ fileio_expand_temporary_volume_info (FILEIO_VOLUME_HEADER * header_p, int volid)
   pthread_mutex_unlock (&header_p->mutex);
   return 0;
 }
+#endif /* !CS_MODE */
 
 /* TODO: recoding to use APR
  *
@@ -3130,28 +3139,6 @@ fileio_min_temporary_volumes (int index, int num_temp_volums, int num_volinfo_ar
     }
 }
 
-static FILEIO_SYSTEM_VOLUME_INFO *
-fileio_traverse_system_volume (THREAD_ENTRY * thread_p, SYS_VOLINFO_APPLY_FN apply_function, APPLY_ARG * arg)
-{
-  FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p;
-  int rv;
-
-  rv = pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
-
-  for (sys_vol_info_p = &fileio_Sys_vol_info_header.anchor;
-       sys_vol_info_p != NULL && sys_vol_info_p->vdes != NULL_VOLDES; sys_vol_info_p = sys_vol_info_p->next)
-    {
-      if ((*apply_function) (thread_p, sys_vol_info_p, arg) == true)
-	{
-	  pthread_mutex_unlock (&fileio_Sys_vol_info_header.mutex);
-	  return sys_vol_info_p;
-	}
-    }
-  pthread_mutex_unlock (&fileio_Sys_vol_info_header.mutex);
-
-  return NULL;
-}
-
 static FILEIO_VOLUME_INFO *
 fileio_traverse_permanent_volume (THREAD_ENTRY * thread_p, VOLINFO_APPLY_FN apply_function, APPLY_ARG * arg)
 {
@@ -3569,7 +3556,7 @@ fileio_page_hexa_dump (const char *src_data, int length)
   free_and_init (log_block_string);
 }
 
-#if !defined (WINDOWS)
+#if !defined (WINDOWS) && defined (SERVER_MODE) && !defined (NDEBUG)
 /*
  * pwrite_write_with_injected_fault () - Write buffer to file descriptor with fault injection.
  *   return:
@@ -3685,7 +3672,7 @@ pwrite_with_injected_fault (THREAD_ENTRY * thread_p, int fd, const void *buf, si
 
   return pwrite (fd, buf, count, offset);
 }
-#endif
+#endif /* !WINDOWS && SERVER_MODE && !NDEBUG */
 
 #if defined(HPUX) && !defined(IA64)
 /*
@@ -4531,56 +4518,6 @@ fileio_synchronize_directory (THREAD_ENTRY * thread_p, const char *label)
   fileio_close (fd);
 
   return NO_ERROR;
-}
-
-/*
- * fileio_synchronize_bg_archive_volume () -
- *   return:
- */
-static int
-fileio_synchronize_bg_archive_volume (THREAD_ENTRY * thread_p)
-{
-  APPLY_ARG arg = { 0 };
-
-  arg.vol_id = LOG_DBLOG_BG_ARCHIVE_VOLID;
-  (void) fileio_traverse_system_volume (thread_p, fileio_synchronize_sys_volume, &arg);
-  return NO_ERROR;
-}
-
-/*
- * fileio_synchronize_sys_volume () -
- *   return:
- *   vol_info_p(in):
- */
-static bool
-fileio_synchronize_sys_volume (THREAD_ENTRY * thread_p, FILEIO_SYSTEM_VOLUME_INFO * sys_vol_info_p, APPLY_ARG * arg)
-{
-  bool found = false;
-
-  if (sys_vol_info_p->vdes != NULL_VOLDES)
-    {
-      /* sync when match is found or arg.vol_id is given as NULL_VOLID for all sys volumes. */
-      if (arg->vol_id == NULL_VOLID)
-	{
-	  /* fall through */
-	  ;
-	}
-      else if (sys_vol_info_p->volid == arg->vol_id)
-	{
-	  found = true;
-	}
-      else
-	{
-	  /* irrelevant volume */
-	  return false;
-	}
-
-
-      /* System volume. No need to sync DWB. */
-      fileio_synchronize (thread_p, sys_vol_info_p->vdes, sys_vol_info_p->vlabel, false);
-    }
-
-  return found;
 }
 
 /*
@@ -5865,6 +5802,7 @@ fileio_make_ha_sock_name (char *sock_path_p, const char *base_path_p, const char
 }
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
 
+#if !defined (CS_MODE)
 /*
  * fileio_cache () - Cache information related to a mounted volume
  *   return: vdes on success, NULL_VOLDES on failure
@@ -5985,6 +5923,7 @@ fileio_cache (VOLID vol_id, const char *vol_label_p, int vol_fd, FILEIO_LOCKF_TY
 
   return vol_fd;
 }
+#endif /* !CS_MODE */
 
 /*
  * fileio_decache () - Decache volume information. Used when the volume is

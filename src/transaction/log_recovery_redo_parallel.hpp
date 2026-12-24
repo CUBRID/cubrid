@@ -120,7 +120,9 @@ namespace cublog
 	  inline void wait_for_termination ();
 
 	private:
+#if !defined (NDEBUG)
 	  const std::size_t m_size;
+#endif
 	  std::bitset<BITSET_MAX_SIZE> m_values;
 	  mutable std::mutex m_values_mtx;
 	  std::condition_variable m_values_cv;

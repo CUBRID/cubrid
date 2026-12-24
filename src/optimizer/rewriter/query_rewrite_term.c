@@ -5706,14 +5706,14 @@ qo_rewrite_like_terms (PARSER_CONTEXT * parser, PT_NODE ** cnf_list)
 		{
 		  bool like_expression_not_safe = false;
 
-		  (void *) parser_walk_tree (parser, pattern, qo_check_like_expression_pre, &like_expression_not_safe,
-					     NULL, NULL);
+		  (void) parser_walk_tree (parser, pattern, qo_check_like_expression_pre, &like_expression_not_safe,
+					   NULL, NULL);
 		  if (like_expression_not_safe)
 		    {
 		      continue;
 		    }
-		  (void *) parser_walk_tree (parser, escape, qo_check_like_expression_pre, &like_expression_not_safe,
-					     NULL, NULL);
+		  (void) parser_walk_tree (parser, escape, qo_check_like_expression_pre, &like_expression_not_safe,
+					   NULL, NULL);
 		  if (like_expression_not_safe)
 		    {
 		      continue;

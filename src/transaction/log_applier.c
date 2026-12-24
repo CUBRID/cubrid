@@ -731,7 +731,6 @@ static void la_shutdown_by_signal (int);
 static void la_init_ha_apply_info (LA_HA_APPLY_INFO * ha_apply_info);
 
 static LOG_PHY_PAGEID la_log_phypageid (LOG_PAGEID logical_pageid);
-static int la_log_io_open (const char *vlabel, int flags, int mode);
 static int la_log_io_read (char *vname, int vdes, void *io_pgptr, LOG_PHY_PAGEID pageid, int pagesize);
 static int la_log_io_read_with_max_retries (char *vname, int vdes, void *io_pgptr, LOG_PHY_PAGEID pageid, int pagesize,
 					    int retries);
@@ -811,7 +810,6 @@ static void la_return_items_flush (void);
 static void la_free_returned_items (void);
 static void la_free_all_repl_items_except_head (LA_APPLY * apply);
 static void la_free_all_repl_items (LA_APPLY * apply);
-static void la_free_and_add_next_repl_item (LA_APPLY * apply, LA_ITEM * next_item, LOG_LSA * lsa);
 static void la_clear_applied_info (LA_APPLY * apply);
 static void la_clear_all_repl_lists (void);
 
@@ -946,7 +944,9 @@ static void la_apply_info_publish (void);
 static void la_apply_info_thread_start (void);
 static void la_apply_info_thread_stop (void);
 static int la_apply_info_thread_get_error (void);
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 static void *la_apply_info_thread_main (void *arg);
+#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 static void la_coordinator_release_apply_slot (LA_INFLIGHT_ENTRY * entry);
 static void la_coordinator_add_result_stats (const LA_RESULT * result);
 static int la_coordinator_store_requested_apply_info (void);
@@ -2168,6 +2168,7 @@ la_apply_info_thread_stop (void)
   la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_NONE;
 }
 
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 /*
  * la_apply_info_thread_main() - thread body: store the published apply info once per interval when it changed
  *   arg(in): unused
@@ -2242,6 +2243,7 @@ la_apply_info_thread_main (void *arg)
 
   return NULL;
 }
+#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 
 /*
  * la_stat_describe_applier() - what the statistics rows show about this applier now
@@ -6354,37 +6356,6 @@ la_free_all_repl_items_except_head (LA_APPLY * apply)
 
       la_free_repl_item (apply, item);
       item = NULL;
-    }
-
-  return;
-}
-
-static void
-la_free_and_add_next_repl_item (LA_APPLY * apply, LA_ITEM * last_item, LOG_LSA * commit_lsa)
-{
-  LA_ITEM *item, *next_item;
-
-  assert (apply);
-  assert (!LSA_ISNULL (commit_lsa));
-
-  if (apply->is_long_trans)
-    {
-      if (apply->head == NULL && last_item != NULL)
-	{
-	  la_add_repl_item (apply, last_item);
-	}
-    }
-  else
-    {
-      for (item = apply->head; (item != NULL) && (LSA_LT (&item->lsa, commit_lsa)); item = next_item)
-	{
-	  next_item = item->next;
-
-	  la_free_repl_item (apply, item);
-	  item = NULL;
-	}
-
-      apply->head = item;
     }
 
   return;

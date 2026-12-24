@@ -61,7 +61,6 @@ static void process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool ver
 static int process_object (THREAD_ENTRY * thread_p, DESC_OBJ * desc_obj, OID * obj_oid, bool verbose_flag);
 static int process_set (THREAD_ENTRY * thread_p, DB_SET * set);
 static int process_value (THREAD_ENTRY * thread_p, DB_VALUE * value);
-static DB_OBJECT *is_class (OID * obj_oid, OID * class_oid);
 static int disk_update_instance (THREAD_ENTRY * thread_p, MOP classop, DESC_OBJ * obj, OID * oid);
 static void compact_usage (const char *argv0);
 
@@ -687,23 +686,6 @@ process_set (THREAD_ENTRY * thread_p, DB_SET * set)
   set_iterator_free (it);
 
   return return_value;
-}
-
-
-/*
- * is_class - determine whether the object is actually a class.
- *    return: return the MOP of the object, otherwise NULL
- *    obj_oid(in): the object oid
- *    class_oid(in): the class oid
- */
-static DB_OBJECT *
-is_class (OID * obj_oid, OID * class_oid)
-{
-  if (OID_EQ (class_oid, WS_OID (sm_Root_class_mop)))
-    {
-      return ws_mop (obj_oid, NULL);
-    }
-  return NULL;
 }
 
 /*

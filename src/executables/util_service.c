@@ -292,8 +292,8 @@ static int process_gateway (int command_type, int argc, const char **argv, bool 
 static int process_manager (int command_type, bool process_window_service);
 static int process_pl (int command_type, int argc, const char **argv, bool show_usage, bool suppress_message,
 		       bool process_window_service, bool ha_mode);
-static int process_pl_restart (const char *db_name, bool suppress_message, bool process_window_service);
-static int process_pl_status (const char *db_name, bool suppress_message);
+static int process_pl_restart (const char *db_name, bool suppress_message);
+static int process_pl_status (const char *db_name);
 static int process_heartbeat (int command_type, int argc, const char **argv);
 static int process_heartbeat_start (HA_CONF * ha_conf, int argc, const char **argv);
 static int process_heartbeat_stop (HA_CONF * ha_conf, int argc, const char **argv);
@@ -5301,7 +5301,6 @@ process_heartbeat (int command_type, int argc, const char **argv)
       break;
     }
 
-ret:
   util_free_ha_conf (&ha_conf);
   return status;
 #else /* !WINDOWS */

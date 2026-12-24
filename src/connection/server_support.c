@@ -213,8 +213,6 @@ private:
 static const size_t CSS_JOB_QUEUE_SCAN_COLUMN_COUNT = 7;
 
 static void css_set_shutdown_timeout (int timeout);
-static int css_get_master_request (SOCKET master_fd);
-static void css_process_shutdown_request (SOCKET master_fd);
 
 static int css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_ref);
 static int css_test_for_client_errors (CSS_CONN_ENTRY * conn, unsigned int eid);
@@ -342,48 +340,6 @@ css_set_shutdown_timeout (int timeout)
       css_Shutdown_timeout.tv_sec += timeout;
     }
   return;
-}
-
-/*
- * css_get_master_request () -
- *   return:
- *   master_fd(in):
- */
-static int
-css_get_master_request (SOCKET master_fd)
-{
-  int request, r;
-
-  r = css_readn (master_fd, (char *) &request, sizeof (int), -1);
-  if (r == sizeof (int))
-    {
-      return ((int) ntohl (request));
-    }
-  else
-    {
-      return (-1);
-    }
-}
-
-/*
- * css_process_shutdown_request () -
- *   return:
- *   master_fd(in):
- */
-static void
-css_process_shutdown_request (SOCKET master_fd)
-{
-  char buffer[MASTER_TO_SRV_MSG_SIZE];
-  int r, timeout;
-
-  timeout = (int) css_get_master_request (master_fd);
-
-  r = css_readn (master_fd, buffer, MASTER_TO_SRV_MSG_SIZE, -1);
-  if (r < 0)
-    {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_SHUTDOWN_ERROR, 0);
-      return;
-    }
 }
 
 /*

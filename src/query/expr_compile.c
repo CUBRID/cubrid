@@ -1961,7 +1961,9 @@ expr_share_find (const EXPR_BUILD_CTX * bctx, const REGU_VARIABLE * regu)
 static void expr_build_free_preds (EXPR_BUILD_CTX * bctx);
 static void expr_pred_bind (EXPR_PRED * pred);
 static EXPR_PROG *expr_prog_finish (EXPR_BUILD_CTX * bctx, const int *root_cells, int n_roots, EXPR_PRED * extra_pred);
+#if defined (SERVER_MODE) || defined (SA_MODE)
 static int expr_prog_prepare (EXPR_PROG * prog, EXPR_EVAL_CTX * ctx);
+#endif /* SERVER_MODE || SA_MODE */
 
 static int
 expr_new_cell (EXPR_BUILD_CTX * bctx, DB_VALUE * stable_addr, int src, REGU_VARIABLE * regu, int share)
@@ -8506,6 +8508,7 @@ expr_prog_enter_execution (EXPR_PROG * prog, val_descr * vd)
   return start;
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /* Settle the prologues for this row: which step a row starts at is decided once per
  * execution (the literal prologue after the first row ever, the host-variable prologue
  * after the first row of each execution) and kept in row_start, so a row costs one
@@ -8533,6 +8536,7 @@ expr_prog_prepare (EXPR_PROG * prog, EXPR_EVAL_CTX * ctx)
     }
   return NO_ERROR;
 }
+#endif /* SERVER_MODE || SA_MODE */
 
 /* The row loop of a row the recursion limit can reach: before each step, the interpreter's check at the node the step
  * belongs to -- the thread's frames above the program (outer) plus the nodes above the step's node -- so the row fails
@@ -10145,7 +10149,7 @@ expr_scan_pred_image_unpack (const char *image, int size, const PRED_EXPR * pr)
   return root;
 }
 
-#if !defined (NDEBUG)
+#if (defined (SERVER_MODE) || defined (SA_MODE)) && !defined (NDEBUG)
 /* debug: the program an image binds is the program this server compiles -- the same steps, cells, slots and
  * predicates, the same nodes and process addresses where a program holds one (kernels, literals, value slots, a
  * filter's slots) */
@@ -10295,9 +10299,6 @@ expr_image_same_prog (const EXPR_PROG * a, const EXPR_PROG * b)
   return true;
 }
 
-#endif /* !NDEBUG */
-
-#if !defined (NDEBUG)
 /* two compiled scan filters over one tree are one: the tree, its operand program and its share registry */
 static bool
 expr_image_same_scan_pred (const EXPR_PRED * a, const EXPR_PRED * b)
@@ -10323,7 +10324,7 @@ expr_image_same_scan_pred (const EXPR_PRED * a, const EXPR_PRED * b)
     }
   return true;
 }
-#endif /* !NDEBUG */
+#endif /* (SERVER_MODE || SA_MODE) && !NDEBUG */
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
 /* CBRD-27361: a data filter's compiled form on its first evaluation: bound from the image XASL generation wrote

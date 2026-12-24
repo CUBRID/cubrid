@@ -545,7 +545,6 @@ typedef int (*FILE_TRACK_ITEM_FUNC) (THREAD_ENTRY * thread_p, PAGE_PTR page_of_i
 /* File header section.                                                 */
 /************************************************************************/
 
-STATIC_INLINE void file_header_init (FILE_HEADER * fhead) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE bool file_find_nth_cursor_is_usable (const VFID * vfid, const FILE_FIND_NTH_CURSOR * cursor,
 						   int nth) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void file_header_sanity_check (THREAD_ENTRY * thread_p, FILE_HEADER * fhead)
@@ -632,12 +631,11 @@ STATIC_INLINE void file_log_extdata_remove (THREAD_ENTRY * thread_p,
 					    int position, int count) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void file_log_extdata_set_next (THREAD_ENTRY * thread_p, const FILE_EXTENSIBLE_DATA * extdata,
 					      PAGE_PTR page, const VPID * vpid_next) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE void file_extdata_update_item (THREAD_ENTRY * thread_p, PAGE_PTR page_extdata, const void *item_newval,
-					     int index_item, FILE_EXTENSIBLE_DATA * extdata)
-  __attribute__ ((ALWAYS_INLINE));
+#if !defined (NDEBUG)
 static int file_extdata_all_item_count (THREAD_ENTRY * thread_p, FILE_EXTENSIBLE_DATA * extdata, int *count);
 static int file_extdata_add_item_count (THREAD_ENTRY * thread_p, const FILE_EXTENSIBLE_DATA * extdata, bool * stop,
 					void *args);
+#endif /* !NDEBUG */
 
 /************************************************************************/
 /* Partially allocated sectors section                                  */
@@ -661,7 +659,6 @@ static int file_rv_partsect_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool
 /************************************************************************/
 
 static int file_compare_vpids (const void *first, const void *second);
-static int file_compare_vfids (const void *first, const void *second);
 static int file_compare_track_items (const void *first, const void *second);
 
 static void file_print_name_of_class (THREAD_ENTRY * thread_p, FILE * fp, const OID * class_oid_p);
@@ -707,10 +704,12 @@ static int file_partial_table_item_dump (THREAD_ENTRY * thread_p, const void *da
 static int file_full_table_extdata_dump (THREAD_ENTRY * thread_p, const FILE_EXTENSIBLE_DATA * extdata, bool * stop,
 					 void *args);
 static int file_full_table_item_dump (THREAD_ENTRY * thread_p, const void *data, int index, bool * stop, void *args);
+#if defined (ENABLE_UNUSED_FUNCTION)
 static int file_user_page_table_extdata_dump (THREAD_ENTRY * thread_p, const FILE_EXTENSIBLE_DATA * extdata,
 					      bool * stop, void *args);
 static int file_user_page_table_item_dump (THREAD_ENTRY * thread_p, const void *data, int index, bool * stop,
 					   void *args);
+#endif /* ENABLE_UNUSED_FUNCTION */
 static int file_sector_map_dealloc_temp (THREAD_ENTRY * thread_p, const void *data, int index, bool * stop, void *args);
 static int file_set_tde_algorithm (THREAD_ENTRY * thread_p, const VFID * vfid, TDE_ALGORITHM tde_algo);
 static TDE_ALGORITHM file_get_tde_algorithm_internal (const FILE_HEADER * fhead);
@@ -745,7 +744,9 @@ STATIC_INLINE int file_temp_retire_internal (THREAD_ENTRY * thread_p, const VFID
 /************************************************************************/
 
 static int file_tempcache_init (void);
+#if defined (SERVER_MODE)
 static int file_tempcache_expand (int total_indices);
+#endif /* SERVER_MODE */
 static void file_tempcache_init_tran_entry (FILE_TEMPCACHE_TRAN_ENTRY * entry);
 static void file_tempcache_final (void);
 STATIC_INLINE void file_tempcache_lock (void) __attribute__ ((ALWAYS_INLINE));
@@ -756,7 +757,9 @@ STATIC_INLINE int file_tempcache_alloc_entry (FILE_TEMPCACHE_ENTRY ** entry) __a
 STATIC_INLINE void file_tempcache_retire_entry (FILE_TEMPCACHE_ENTRY * entry) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int file_tempcache_get (THREAD_ENTRY * thread_p, FILE_TYPE ftype, bool numerable,
 				      FILE_TEMPCACHE_ENTRY ** entry) __attribute__ ((ALWAYS_INLINE));
+#if !defined (NDEBUG)
 static bool file_tempcache_check_duplicate (THREAD_ENTRY * thread_p, FILE_TEMPCACHE_ENTRY * entry, bool is_numerable);
+#endif /* !NDEBUG */
 STATIC_INLINE bool file_tempcache_put (THREAD_ENTRY * thread_p,
 				       FILE_TEMPCACHE_ENTRY * entry) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int file_get_tempcache_entry_index (THREAD_ENTRY * thread_p) __attribute__ ((ALWAYS_INLINE));
@@ -767,7 +770,9 @@ STATIC_INLINE FILE_TEMPCACHE_ENTRY *file_tempcache_pop_tran_file (THREAD_ENTRY *
   __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void file_tempcache_push_tran_file (THREAD_ENTRY * thread_p, FILE_TEMPCACHE_ENTRY * entry)
   __attribute__ ((ALWAYS_INLINE));
+#if defined (ENABLE_UNUSED_FUNCTION)
 STATIC_INLINE void file_tempcache_dump (FILE * fp) __attribute__ ((ALWAYS_INLINE));
+#endif /* ENABLE_UNUSED_FUNCTION */
 STATIC_INLINE void file_tempcache_lock_tran_entry (FILE_TEMPCACHE_TRAN_ENTRY * tran_entry)
   __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void file_tempcache_unlock_tran_entry (FILE_TEMPCACHE_TRAN_ENTRY * tran_entry)
@@ -912,51 +917,6 @@ file_manager_final (void)
 /************************************************************************/
 /* File header section.                                                 */
 /************************************************************************/
-
-/*
- * file_header_init () - initialize file header
- *
- * return      : void
- * fhead (out) : output initialized file header
- */
-STATIC_INLINE void
-file_header_init (FILE_HEADER * fhead)
-{
-  VFID_SET_NULL (&fhead->self);
-
-  fhead->tablespace.initial_size = 0;
-  fhead->tablespace.expand_ratio = 0;
-  fhead->tablespace.expand_min_size = 0;
-  fhead->tablespace.expand_max_size = 0;
-
-  fhead->time_creation = 0;
-  fhead->type = FILE_UNKNOWN_TYPE;
-  fhead->file_flags = 0;
-  fhead->volid_last_expand = NULL_VOLDES;
-  VPID_SET_NULL (&fhead->vpid_last_temp_alloc);
-  fhead->offset_to_last_temp_alloc = NULL_OFFSET;
-  VPID_SET_NULL (&fhead->vpid_last_user_page_ftab);
-  VPID_SET_NULL (&fhead->vpid_sticky_first);
-
-  fhead->n_page_total = 0;
-  fhead->n_page_user = 0;
-  fhead->n_page_ftab = 0;
-  fhead->n_page_mark_delete = 0;
-
-  fhead->n_sector_total = 0;
-  fhead->n_sector_partial = 0;
-  fhead->n_sector_full = 0;
-  fhead->n_sector_empty = 0;
-
-  fhead->offset_to_partial_ftab = NULL_OFFSET;
-  fhead->offset_to_full_ftab = NULL_OFFSET;
-  fhead->offset_to_user_page_ftab = NULL_OFFSET;
-
-  fhead->reserved0 = 0;
-  fhead->reserved1 = 0;
-  fhead->reserved2 = 0;
-  fhead->reserved3 = 0;
-}
 
 /*
  * file_header_sanity_check () - Debug function used to check the sanity of file header before and after certaion file
@@ -2503,30 +2463,6 @@ file_rv_extdata_merge (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 }
 
 /*
- * file_extdata_update_item () - Update extensible data item and log the change.
- *
- * return            : void
- * thread_p (in)     : thread entry
- * page_extdata (in) : page of extensible data
- * item_newval (in)  : new item value
- * index_item (in)   : index to item being updated
- * extdata (in/out)  : extensible data (one item is modified in this function)
- */
-STATIC_INLINE void
-file_extdata_update_item (THREAD_ENTRY * thread_p, PAGE_PTR page_extdata, const void *item_newval, int index_item,
-			  FILE_EXTENSIBLE_DATA * extdata)
-{
-  char *item_in_page = (char *) file_extdata_at (extdata, index_item);
-  PGLENGTH offset_in_page = (PGLENGTH) (item_in_page - page_extdata);
-
-  log_append_undoredo_data2 (thread_p, RVFL_EXTDATA_UPDATE_ITEM, NULL, page_extdata, offset_in_page,
-			     extdata->size_of_item, extdata->size_of_item, item_in_page, item_newval);
-
-  memcpy (item_in_page, item_newval, extdata->size_of_item);
-  pgbuf_set_dirty (thread_p, page_extdata, DONT_FREE);
-}
-
-/*
  * file_extdata_merge_pages () - try to merge source extensible data page into destination extensible data page
  *
  * return            : return true if pages have been merged, false otherwise
@@ -2751,6 +2687,7 @@ exit:
   return error_code;
 }
 
+#if !defined (NDEBUG)
 /*
  * file_extdata_all_item_count () - count items in all extensible data pages.
  *
@@ -2782,6 +2719,7 @@ file_extdata_add_item_count (THREAD_ENTRY * thread_p, const FILE_EXTENSIBLE_DATA
 
   return NO_ERROR;
 }
+#endif /* !NDEBUG */
 
 /************************************************************************/
 /* Partially allocated sectors section                                  */
@@ -3007,32 +2945,6 @@ file_compare_vpids (const void *first, const void *second)
     {
       return first_vpid.volid - second_vpid.volid;
     }
-}
-
-/*
- * file_compare_vfids () - Compare two file identifiers.
- *
- * return      : positive if first file is bigger, negative if first file is smaller and 0 if page ids are equal
- * first (in)  : first file id
- * second (in) : second file id
- *
- * note: we need to ignore FILE_USER_PAGE_MARK_DELETED flag.
- */
-static int
-file_compare_vfids (const void *first, const void *second)
-{
-  VFID *first_vfid = (VFID *) first;
-  VFID *second_vfid = (VFID *) second;
-
-  if (first_vfid->volid > second_vfid->volid)
-    {
-      return 1;
-    }
-  if (first_vfid->volid < second_vfid->volid)
-    {
-      return -1;
-    }
-  return first_vfid->fileid - second_vfid->fileid;
 }
 
 /*
@@ -8118,6 +8030,7 @@ file_full_table_item_dump (THREAD_ENTRY * thread_p, const void *data, int index,
   return NO_ERROR;
 }
 
+#if defined (ENABLE_UNUSED_FUNCTION)
 /*
  * file_user_page_table_extdata_dump () - dump an extensible data from user page table
  *
@@ -8165,6 +8078,7 @@ file_user_page_table_item_dump (THREAD_ENTRY * thread_p, const void *data, int i
 
   return NO_ERROR;
 }
+#endif /* ENABLE_UNUSED_FUNCTION */
 
 /*
  * file_spacedb () - get space usage information
@@ -9595,6 +9509,7 @@ file_tempcache_init (void)
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
 /*
  * file_tempcache_expand () - grow the per transaction temporary file lists
  *
@@ -9641,6 +9556,7 @@ file_tempcache_expand (int total_indices)
 
   return NO_ERROR;
 }
+#endif /* SERVER_MODE */
 
 /*
  * file_tempcache_init_tran_entry () - set up the temporary file list of one transaction index
@@ -9917,6 +9833,7 @@ file_tempcache_get (THREAD_ENTRY * thread_p, FILE_TYPE ftype, bool numerable, FI
   return NO_ERROR;
 }
 
+#if !defined (NDEBUG)
 /*
  * file_tempcache_check_duplicate () - check file cache whether it already has the entry to be added
  *
@@ -9960,6 +9877,7 @@ file_tempcache_check_duplicate (THREAD_ENTRY * thread_p, FILE_TEMPCACHE_ENTRY * 
 
   return false;
 }
+#endif /* !NDEBUG */
 
 /*
  * file_tempcache_put () - put entry to file cache (if cache is not full and if file passes vetting)
@@ -10208,6 +10126,7 @@ file_get_tran_num_temp_files (THREAD_ENTRY * thread_p)
   return num;
 }
 
+#if defined (ENABLE_UNUSED_FUNCTION)
 /*
  * file_tempcache_dump () - dump temporary files cache
  *
@@ -10252,6 +10171,7 @@ file_tempcache_dump (FILE * fp)
   /* todo: to print transaction temporary files we need some kind of synchronization... right now each transaction
    *       manages its own list freely. */
 }
+#endif /* ENABLE_UNUSED_FUNCTION */
 
 STATIC_INLINE void
 file_tempcache_lock_tran_entry (FILE_TEMPCACHE_TRAN_ENTRY * tran_entry)

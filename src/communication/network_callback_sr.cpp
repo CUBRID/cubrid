@@ -80,7 +80,9 @@ int xs_callback_send (cubthread::entry *thread_p, const cubmem::extensible_block
  * follows METHOD_REQUEST_ARG_PREPARE, so at most two go unanswered while the client answers. More means a one-way
  * callback that repeats on its own, which fills the connection's send queue as the rights change around every call
  * once did (CBRD-28782): let it wait for an answer, or carry its content on a callback that does. */
+#if !defined (NDEBUG)
 static const int XS_CALLBACK_MAX_UNANSWERED = 2;
+#endif
 
 void
 xs_callback_note_one_way (cubthread::entry *thread_p)
