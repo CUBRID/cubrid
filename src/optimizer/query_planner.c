@@ -444,8 +444,8 @@ static void qo_plan_fprint_internal (QO_PLAN *, FILE *, int, const char *, QO_PA
 static bool qo_plan_runs_parallel (QO_PLAN * plan);
 static QO_PARALLEL_MARK qo_plan_child_parallel_mark (QO_PLAN * parent, QO_PLAN * child);
 static double qo_parallel_cost_divisor (QO_PLAN * join);
-static bool qo_nl_workers_hash_inner (QO_PLAN * join);
 static double qo_join_input_factor (QO_PLAN * input, double divisor);
+static bool qo_nl_workers_hash_inner (QO_PLAN * join);
 static QO_PLAN_COMPARE_RESULT qo_plan_cmp (QO_PLAN *, QO_PLAN *);
 static QO_PLAN_COMPARE_RESULT qo_plan_cmp_parallel_drive (QO_PLAN *, QO_PLAN *, QO_PLAN_COMPARE_RESULT);
 static QO_PLAN *qo_find_best_parallel_driving_plan_on_info (QO_INFO *);
