@@ -181,6 +181,11 @@ typedef enum
 								 * trylock of the search failed, while the code is
 								 * listed */
 
+  /* MASTER */
+  FI_TEST_MASTER_MONITOR_UNREGISTER_JOB_HOLD = 1200000,	/* (FI_INSERTED only) the server monitor thread of cub_master
+							 * holds an UNREGISTER_SERVER job until the main thread stops
+							 * the monitor thread */
+
   /* EXTERNAL SORT: fail an allocation (ALLOC_FAIL), or throw std::bad_alloc (BAD_ALLOC), in a parallel sort */
   FI_TEST_SORT_RUN_TASK_ALLOC_FAIL = 1300060,	/* the last task that sorts a part of the input */
   FI_TEST_SORT_RUN_WORKER_BAD_ALLOC = 1300061,	/* in each worker that runs such a task */

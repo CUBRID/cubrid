@@ -8279,7 +8279,10 @@ expr_agg_roots (const EXPR_COMPILE_ENV * env, const cubxasl::aggregate_list_node
 	   * the interpreted path so the program never evaluates an operand the interpreter
 	   * would not.  Nothing is lost: such a list is MIN/MAX-only
 	   * (pt_set_access_spec_for_aggregation ()) over a scan the executor stops after one
-	   * or two rows, where compiling would only cost. */
+	   * or two rows, where compiling would only cost.
+	   * An aggregate the plan answers before the scan (agg_optimized) stays interpreted too, also in an
+	   * execution that gives that up and reads the rows (CBRD-29073): this depends on the plan alone, so XASL
+	   * generation and every execution of the plan take the same roots. */
 	  participates = !agg_p->flag.agg_optimized && !agg_p->flag.min_max_optimized;
 	  break;
 	default:
