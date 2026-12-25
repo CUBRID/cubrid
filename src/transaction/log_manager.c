@@ -231,9 +231,11 @@ struct archive_log_header_scan_context
 CDC_GLOBAL cdc_Gl;
 LOG_EXTRACT_OWNER cdc_Session_owner = LOG_EXTRACT_OWNER_INITIALIZER;
 
+#if defined (SERVER_MODE)
 /* Lets one request at a time change what a cdc session works on: its owner, the queue, and the consumer and producer
  * positions. The request of a client that went away may still run when the next client takes the session over. */
 static pthread_mutex_t cdc_Session_state_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif /* SERVER_MODE */
 bool cdc_Logging = false;
 /* CDC end */
 
