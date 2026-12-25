@@ -17999,7 +17999,12 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	}
     }
 
-  err = clone_err != NO_ERROR ? clone_err : do_subquery_positions (parser, &context, stmt);
+  /* always: it puts arrays of context's own, freed below, in the place of parser's */
+  err = do_subquery_positions (parser, &context, stmt);
+  if (clone_err != NO_ERROR)
+    {
+      err = clone_err;
+    }
 
   /* save the flag for main query's prepare */
   save_flag = stmt->info.query.is_subquery;
