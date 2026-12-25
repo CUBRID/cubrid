@@ -99,7 +99,6 @@ static void or_get_att_index (char *ptr, BTID * btid);
 static int or_get_default_value (OR_ATTRIBUTE * attr, char *ptr, int length);
 static int or_get_current_default_value (OR_ATTRIBUTE * attr, char *ptr, int length);
 static void or_free_auto_increment (OR_ATTRIBUTE * att);
-static int or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue);
 static void or_install_btids_foreign_key (const char *fkname, DB_SEQ * fk_seq, OR_INDEX * index);
 static void or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index);
 static void or_install_btids_prefix_length (DB_SEQ * prefix_seq, OR_INDEX * index, int num_attrs);
@@ -1514,7 +1513,7 @@ or_get_current_default_value (OR_ATTRIBUTE * attr, char *ptr, int length)
  *       probably what we should be doing anyway, it would make property list
  *       operations faster.
  */
-static int
+int
 or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue)
 {
   int error;
@@ -2854,6 +2853,10 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	  /* an index must not lose its filter or be left out: every session would use this representation */
 	  cubmem::no_refusal scope (SIZE_MAX);
 	  (void) or_unpack_setref (propptr, &props);
+	  if (props == NULL)
+	    {
+	      goto error_cleanup;
+	    }
 	  or_install_btids (rep, props);
 	  db_set_free (props);
 	}
@@ -3070,6 +3073,11 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
 	  /* an index must not lose its filter or be left out: every session would use this representation */
 	  cubmem::no_refusal scope (SIZE_MAX);
 	  (void) or_unpack_setref (propptr, &props);
+	  if (props == NULL)
+	    {
+	      or_free_classrep (rep);
+	      return NULL;
+	    }
 	  or_install_btids (rep, props);
 	  db_set_free (props);
 	}
@@ -3293,6 +3301,10 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
 	      /* an index must not lose its filter or be left out: every session would use this representation */
 	      cubmem::no_refusal scope (SIZE_MAX);
 	      (void) or_unpack_setref (propptr, &props);
+	      if (props == NULL)
+		{
+		  goto error;
+		}
 	      or_install_btids (rep, props);
 	      db_set_free (props);
 	    }
