@@ -6859,7 +6859,7 @@ db_least_or_greatest (DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE * result, bool 
 
 /*
  * db_least_or_greatest_by () - LEAST or GREATEST of two values, once they are compared
- *   return: NO_ERROR, or ER_FAILED where they do not compare
+ *   return: NO_ERROR, or an error code where they do not compare
  *   cmp_result(in), can_compare(in): the comparison of arg1 with arg2 (the server's is resolved)
  */
 int
@@ -6903,6 +6903,11 @@ db_least_or_greatest_by (DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE_COMPARE_RESU
   else if (cmp_result == DB_UNK && can_compare == false)
     {
       return ER_FAILED;
+    }
+  else if (!DB_IS_NULL (arg1) && !DB_IS_NULL (arg2) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      /* a comparison of JSON values that found no memory */
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   else
     {

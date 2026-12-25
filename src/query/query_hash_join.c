@@ -43,6 +43,7 @@
 #include "memoize.hpp"
 #include "memory_alloc.h"
 #include "memory_hash.h"
+#include "memory_private_allocator.hpp"
 #include "runtime_memory.h"
 #include "work_memory.h"
 #include "object_domain.h"
@@ -1307,6 +1308,7 @@ hjoin_s2_bloom_create (rtmem_query_ctx_t * qctx, workmem_area_t * wm_area, int n
     }
   size_t total_words = (size_t) num_parts * wpp;
   size_t total_bytes = total_words * sizeof (UINT64);
+  cubmem::no_refusal scope (total_bytes);	/* as in hjoin_rtf_alloc () */
 
   HJOIN_S2_BLOOM *s2 =
     (HJOIN_S2_BLOOM *) hjoin_qctx_calloc_for (qctx, 1, sizeof (HJOIN_S2_BLOOM), "second bloom filter of a hash join");
@@ -2599,6 +2601,8 @@ static HJOIN_RUNTIME_FILTER *
 hjoin_rtf_alloc (rtmem_query_ctx_t * qctx, workmem_area_t * wm_area, size_t num_words)
 {
   size_t pw = hjoin_next_pow2 (MAX (num_words, (size_t) HJOIN_RTF_MIN_WORDS));
+  /* the join goes on without a filter, but a statement that was refused memory must fail */
+  cubmem::no_refusal scope (pw * sizeof (UINT64));
   HJOIN_RUNTIME_FILTER *rtf = (HJOIN_RUNTIME_FILTER *) hjoin_qctx_alloc_for (qctx, sizeof (HJOIN_RUNTIME_FILTER),
 									     "runtime filter of a hash join");
   if (rtf == NULL)
@@ -2985,6 +2989,10 @@ hjoin_rtf_hash_probe_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UIN
       return 1;
     }
 
+  /* the row passes when its key finds no memory, but a statement that was refused memory must fail; a number or a date
+   * takes no large block */
+  const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (val);
+  cubmem::no_refusal scope ((TP_IS_NUMERIC_TYPE (type) || TP_IS_DATE_OR_TIME_TYPE (type)) ? 0 : SIZE_MAX);
   DB_VALUE conv;
   const DB_VALUE *ptr = NULL;
   db_make_null (&conv);

@@ -8083,8 +8083,9 @@ scan_bitmap_marks::mark (THREAD_ENTRY *thread_p, scan_bitmap_worker *w, const OI
 	  p->w[word] |= bit;
 	  return NO_ERROR;
 	}
-      /* full for the first time: the entries outside the first partition's first part leave as records */
-      std::vector<scan_bitmap_entry> kept;
+      /* full for the first time: the entries outside the first partition's first part leave as records, the others
+       * move to the front of the table */
+      int n_kept = 0;
 
       for (int i = 0; i < w->tbl.n; i++)
 	{
@@ -8092,7 +8093,7 @@ scan_bitmap_marks::mark (THREAD_ENTRY *thread_p, scan_bitmap_worker *w, const OI
 
 	  if ((x.page >> 6) < m_bm_first_unit_sectors)
 	    {
-	      kept.push_back (x);
+	      w->tbl.e[n_kept++] = x;
 	      continue;
 	    }
 	  const std::uint32_t part = unit_of (x.page) / m_bm_nsub;
@@ -8111,8 +8112,11 @@ scan_bitmap_marks::mark (THREAD_ENTRY *thread_p, scan_bitmap_worker *w, const OI
 	    }
 	}
       w->tbl.clear ();
-      for (const scan_bitmap_entry &x : kept)
+      for (int i = 0; i < n_kept; i++)
 	{
+	  /* the entry it gets is its own place, cleared */
+	  const scan_bitmap_entry x = w->tbl.e[i];
+
 	  memcpy (w->tbl.get (x.page)->w, x.w, sizeof (x.w));
 	}
       w->switched = true;
@@ -8145,7 +8149,17 @@ scan_bitmap_marks::end_marks (THREAD_ENTRY *thread_p, scan_bitmap_worker *w)
       w->over_closed = true;
     }
   /* the table's entries by partition, so that a heap worker reads those of its partition only */
-  w->tbl_start.assign (m_bm_nparts + 1, 0);
+  try
+    {
+      /* tbl_start last: load () and count_marks () take the entries as ordered when it is not empty */
+      w->tbl_order.resize (w->tbl.n);
+      w->tbl_start.assign (m_bm_nparts + 1, 0);
+    }
+  catch (const std::bad_alloc &)
+    {
+      ASSERT_ERROR ();
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   for (int i = 0; i < w->tbl.n; i++)
     {
       w->tbl_start[unit_of (w->tbl.e[i].page) / m_bm_nsub + 1]++;
@@ -8154,7 +8168,6 @@ scan_bitmap_marks::end_marks (THREAD_ENTRY *thread_p, scan_bitmap_worker *w)
     {
       w->tbl_start[k + 1] += w->tbl_start[k];
     }
-  w->tbl_order.resize (w->tbl.n);
   for (int i = 0; i < w->tbl.n; i++)
     {
       w->tbl_order[w->tbl_start[unit_of (w->tbl.e[i].page) / m_bm_nsub]++] = (std::uint16_t) i;
@@ -8224,7 +8237,15 @@ scan_bitmap_marks::load (THREAD_ENTRY *thread_p, scan_bitmap_worker *w, std::uin
 	{
 	  /* shortcut: the pages the previous partition's parts took stay in the temp file until the scan ends,
 	   * reuse them when heaps of this size become common */
-	  w->sub.chain.assign (m_bm_nsub, scan_bitmap_chain { VPID_INITIALIZER, VPID_INITIALIZER, 0, 0 });
+	  try
+	    {
+	      w->sub.reset (m_bm_nsub);
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      ASSERT_ERROR ();
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
       for (int i = 0; i < m_bm_nworkers && error_code == NO_ERROR; i++)
 	{
@@ -8259,7 +8280,15 @@ scan_bitmap_marks::load (THREAD_ENTRY *thread_p, scan_bitmap_worker *w, std::uin
       return error_code;
     }
 
-  w->order.resize (table.n);
+  try
+    {
+      w->order.resize (table.n);
+    }
+  catch (const std::bad_alloc &)
+    {
+      ASSERT_ERROR ();
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   for (int i = 0; i < table.n; i++)
     {
       w->order[i] = i;
@@ -8279,7 +8308,6 @@ scan_bitmap_marks::load (THREAD_ENTRY *thread_p, scan_bitmap_worker *w, std::uin
 void
 scan_bitmap_marks::count_marks ()
 {
-  m_bm_part_pages.assign (m_bm_nparts, 0);
   for (std::uint32_t part = 0; part < m_bm_nparts; part++)
     {
       std::uint64_t pages = 0;
@@ -8494,7 +8522,17 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
 
       m_bm_part_pages = scan_bitmap_vector<std::uint32_t> (scan_bitmap_allocator<std::uint32_t> (heap_id));
       m_bm_sectors = scan_bitmap_vector<FILE_PARTIAL_SECTOR> (scan_bitmap_allocator<FILE_PARTIAL_SECTOR> (heap_id));
-      m_bm_sectors.assign (collector.partsect_ftab, collector.partsect_ftab + nsects);
+      try
+	{
+	  m_bm_sectors.assign (collector.partsect_ftab, collector.partsect_ftab + nsects);
+	  m_bm_part_pages.assign (SCAN_BITMAP_MAX_PARTITIONS, 0);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  ASSERT_ERROR ();
+	  db_private_free_and_init (thread_p, collector.partsect_ftab);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
       std::sort (m_bm_sectors.begin (), m_bm_sectors.end (),
 		 [] (const FILE_PARTIAL_SECTOR &a, const FILE_PARTIAL_SECTOR &b)
       {
@@ -8527,9 +8565,18 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
       for (int i = 0; i < m_bm_nworkers && error_code == NO_ERROR; i++)
 	{
 	  error_code = m_bm_workers[i].tbl.init (m_bm_cap, m_bm_buckets, m_bm_qctx);
-	  m_bm_workers[i].rec.chain.assign (m_bm_nparts, scan_bitmap_chain { VPID_INITIALIZER, VPID_INITIALIZER, 0, 0 });
-	  m_bm_workers[i].rec.batch.reserve (SCAN_BITMAP_BATCH);
-	  m_bm_workers[i].rec.where.reserve (SCAN_BITMAP_BATCH);
+	  if (error_code != NO_ERROR)
+	    {
+	      break;
+	    }
+	  try
+	    {
+	      m_bm_workers[i].rec.reset (m_bm_nparts);
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	    }
 	}
       if (error_code == NO_ERROR)
 	{

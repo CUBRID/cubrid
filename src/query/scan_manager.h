@@ -1109,6 +1109,15 @@ struct scan_bitmap_writer
     , start (scan_bitmap_allocator<std::uint32_t> (heap_id))
     , order (scan_bitmap_allocator<std::uint16_t> (heap_id))
     , tfile (nullptr) {}
+  /* empty chains, and all the memory that add () and write () fill: neither allocates, a page may be fixed there */
+  void reset (std::uint32_t n_chains)
+  {
+    chain.assign (n_chains, scan_bitmap_chain { VPID_INITIALIZER, VPID_INITIALIZER, 0, 0 });
+    batch.reserve (SCAN_BITMAP_BATCH);
+    where.reserve (SCAN_BITMAP_BATCH);
+    start.reserve (n_chains + 1);
+    order.reserve (SCAN_BITMAP_BATCH);
+  }
 };
 struct scan_bitmap_worker
 {

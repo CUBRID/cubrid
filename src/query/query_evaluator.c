@@ -262,6 +262,14 @@ eval_element_compare (int row, const DB_VALUE * element)
   return compare != NULL ? compare : &eval_Compare_values;
 }
 
+/* Whether two values that are not NULL are unknown because their comparison found no memory (JSON), which is an error:
+ * outside a statement, as in the filter of a new index, nothing else ends the work. */
+static inline bool
+eval_is_out_of_memory (int result)
+{
+  return result == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY;
+}
+
 /*
  * eval_compare_resolved () - a comparison decided before any row: tp_value_compare_with_error's NULL rule, then the
  *			     comparison method the decided comparison names, on the row's values
@@ -271,6 +279,7 @@ eval_compare_resolved (THREAD_ENTRY * thread_p, const DOMAIN_COMPARE * compare, 
 		       const DB_VALUE * dbval1, const DB_VALUE * dbval2, int total_order, bool * can_compare)
 {
   const DB_VALUE *value[2] = { dbval1, dbval2 };
+  DB_VALUE_COMPARE_RESULT result;
   if (DB_IS_NULL (value[0]))
     {
       return DB_IS_NULL (value[1]) ? (total_order ? DB_EQ : DB_UNK) : (total_order ? DB_LT : DB_UNK);
@@ -283,22 +292,31 @@ eval_compare_resolved (THREAD_ENTRY * thread_p, const DOMAIN_COMPARE * compare, 
   switch (compare->method)
     {
     case DOMAIN_COMPARE_DIRECT:
-      return compare->cmp->cmpval ((DB_VALUE *) value[0], (DB_VALUE *) value[1], compare->coercion, total_order, NULL,
-				   compare->collation);
+      result = compare->cmp->cmpval ((DB_VALUE *) value[0], (DB_VALUE *) value[1], compare->coercion, total_order, NULL,
+				     compare->collation);
+      break;
 
     case DOMAIN_COMPARE_CONVERT:
-      return domain_compare_converted (compare, value[0], value[1], total_order, can_compare);
+      result = domain_compare_converted (compare, value[0], value[1], total_order, can_compare);
+      break;
 
     case DOMAIN_COMPARE_OBJECT:
     case DOMAIN_COMPARE_KEYS:
       /* an object side meets OIDs on the server, and a collection's elements are its data: the key pair table's
        * comparison of the two values' keys */
-      return domain_compare_by_type_pair (value[0], value[1], 1, total_order, can_compare);
+      result = domain_compare_by_type_pair (value[0], value[1], 1, total_order, can_compare);
+      break;
 
     default:
       /* RANK, COLLATIONS */
       return domain_compare_values (compare, value[0], value[1], total_order, can_compare);
     }
+
+  if (can_compare != NULL && eval_is_out_of_memory (result))
+    {
+      *can_compare = false;
+    }
+  return result;
 }
 
 #if !defined (NDEBUG)
@@ -590,7 +608,7 @@ eval_rel_result (REL_OP rel_operator, int result, const DB_VALUE * dbval1, const
  *			 relational operator: the sides the resolved comparison names, eval_compare_resolved's NULL
  *			 rule, cmpval under the resolved collation, and the operator's reading of
  *			 the result (eval_rel_result)
- *   return: DB_LOGICAL (V_TRUE, V_FALSE or V_UNKNOWN)
+ *   return: DB_LOGICAL (V_TRUE, V_FALSE, V_UNKNOWN or V_ERROR)
  *   dbval1(in), dbval2(in): the values the term fetched
  */
 /* *INDENT-OFF* */
@@ -615,6 +633,10 @@ eval_operator_function_direct (const DOMAIN_COMPARE * compare, const val_descr *
     {
       result = compare->cmp->cmpval ((DB_VALUE *) value1, (DB_VALUE *) value2, compare->coercion, total_order, NULL,
 				     compare->collation);
+      if (eval_is_out_of_memory (result))
+	{
+	  return V_ERROR;
+	}
     }
   return eval_rel_result (rel_operator, result, dbval1, dbval2);
 }

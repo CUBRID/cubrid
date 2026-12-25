@@ -965,7 +965,8 @@ namespace memoize
       {
 	auto it = m_key_value_map.find (lookup_key ());
 
-	assert (it != m_key_value_map.end ());
+	/* a JSON key that finds no memory for its text is not found; the statement ends with that error */
+	assert (it != m_key_value_map.end () || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 	if (it != m_key_value_map.end ())
 	  {
 	    DB_VALUE *k = it->first;

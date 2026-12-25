@@ -213,8 +213,8 @@ sq_clear_entry (const void *key, void *data, void *args)
  *   xasl(in/out): The XASL node for which the cache is being initialized.
  *
  * This function creates a hash table for caching the results of the XASL node. It sets up initial values for cache hit and miss
- * counters and marks the cache as initialized. The function returns NO_ERROR upon successful initialization, or ER_FAILED if the
- * hash table could not be created.
+ * counters and marks the cache as initialized. The function returns NO_ERROR upon successful initialization, ER_FAILED if the
+ * work memory has no room for a cache, or ER_OUT_OF_VIRTUAL_MEMORY, with the error set, if an allocation failed.
  */
 int
 sq_cache_initialize (XASL_NODE * xasl)
@@ -245,7 +245,7 @@ sq_cache_initialize (XASL_NODE * xasl)
   if (xasl->sq_cache->entry_heap == 0)
     {
       workmem_area_release (&xasl->sq_cache->wm_area);
-      return ER_FAILED;
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   xasl->sq_cache->must_clear = false;
 

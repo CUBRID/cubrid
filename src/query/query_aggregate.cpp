@@ -3070,6 +3070,10 @@ qdata_calculate_aggregate_cume_dist_percent_rank (cubthread::entry *thread_p, cu
 	  assert (TP_DOMAIN_TYPE (order_domain) != DB_TYPE_VARIABLE);
 	  cmp = order_domain->type->cmpval (val_node, info_p->const_array[i], 1, 0, NULL, order_domain->collation_id);
 
+	  if (cmp == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      goto exit_on_error;
+	    }
 	  assert (cmp != DB_UNK);
 	}
 
