@@ -1074,10 +1074,11 @@ boot_get_temp_volid_left_by_crash (const char *temp_path, const char *db_name)
  *   crash_left_volid(in): lowest identifier from which a file without a header is removed
  *                         (boot_get_temp_volid_left_by_crash)
  *
- * Note: A file is removed if its header is a temporary volume header of this database. A file without a header is
- *       removed only from crash_left_volid up: elsewhere it may be a volume of another database named like a
- *       temporary volume of this database (e.g. the primary volume of "createdb demo_t100" next to "demo") that is
- *       being formatted, since a volume gets its header after it is formatted and the format takes no file lock.
+ * Note: A file is removed if its header is a temporary volume header of this database. A file without a header, or a
+ *       link whose header is not read (disk_read_volume_file_type), is removed only from crash_left_volid up:
+ *       elsewhere it may be a volume of another database named like a temporary volume of this database (e.g. the
+ *       primary volume of "createdb demo_t100" next to "demo") that is being formatted, since a volume gets its
+ *       header after it is formatted and the format takes no file lock.
  */
 static void
 boot_remove_temp_volume_file (THREAD_ENTRY * thread_p, const char *temp_path, const char *db_name, VOLID volid,
@@ -1089,7 +1090,8 @@ boot_remove_temp_volume_file (THREAD_ENTRY * thread_p, const char *temp_path, co
   bool is_own_temporary;
 
   fileio_make_volume_temp_name (temp_vol_fullname, temp_path, db_name, volid);
-  if (lstat (temp_vol_fullname, &stat_buffer) != 0 || !S_ISREG (stat_buffer.st_mode))
+  if (lstat (temp_vol_fullname, &stat_buffer) != 0
+      || (!S_ISREG (stat_buffer.st_mode) && !S_ISLNK (stat_buffer.st_mode)))
     {
       return;
     }
@@ -1146,6 +1148,8 @@ boot_remove_temp_volume_found (THREAD_ENTRY * thread_p, VOLID volid, void *args)
  *       header shows a temporary volume of this database, or if it has no header and its name follows the temporary
  *       volumes boot_Db_parm knows (boot_remove_temp_volume_file). If the directory cannot be listed to its end,
  *       every name a temporary volume can have is looked up instead.
+ *       A running server knows every temporary volume it added, so it removes only those, from the lowest identifier
+ *       up: if it dies on the way, the names left still run down from LOG_MAX_DBVOLID without a gap.
  *       At restart, a volume beyond the temporary volumes known by boot_Db_parm is notified as unknown.
  */
 static void
@@ -1167,6 +1171,18 @@ boot_remove_temp_volumes (THREAD_ENTRY * thread_p)
   (void) log_get_db_start_parameters (&remove_args.db_creation, &chkpt_lsa);
   /* found before any file is removed, since removing breaks the run of names it looks for */
   remove_args.crash_left_volid = boot_get_temp_volid_left_by_crash (remove_args.temp_path, remove_args.db_name);
+
+  if (BO_IS_SERVER_RESTARTED ())
+    {
+      /* A volume below may be in use by another database restored from the same backup (the same creation time) that
+       * shares temp_volume_path. */
+      for (volid = remove_args.crash_left_volid; volid <= LOG_MAX_DBVOLID; volid++)
+	{
+	  boot_remove_temp_volume_file (thread_p, remove_args.temp_path, remove_args.db_name, volid,
+					remove_args.db_creation, remove_args.crash_left_volid);
+	}
+      return;
+    }
 
   if (fileio_find_volume_temp_ids (thread_p, remove_args.temp_path, remove_args.db_name, boot_Db_parm->last_volid,
 				   boot_remove_temp_volume_found, &remove_args) != NO_ERROR)

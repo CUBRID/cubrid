@@ -7109,8 +7109,8 @@ end:
 /*
  * disk_read_volume_file_type () - tell from its header what kind of CUBRID volume a file is
  *
- * return : NO_ERROR, or ER_IO_MOUNT_FAIL (notified) if the file cannot be checked safely: it is not a regular file
- *          with a single link, it cannot be opened or read, or another process holds a lock on it
+ * return : NO_ERROR, or ER_IO_MOUNT_FAIL (notified) if the file cannot be checked safely: it is neither a regular file
+ *          nor a symbolic link, it cannot be opened or read, or another process holds a lock on it
  * thread_p(in) : thread entry
  * vol_label_p(in) : volume label
  * db_creation(in) : creation time of this database
@@ -7124,6 +7124,8 @@ end:
  *       format of a permanent volume takes no file lock, so a file without a header may be a permanent volume of
  *       another database that is being formatted right now. The caller must not take such a file as a leftover of
  *       this database without other evidence.
+ *       Both outputs are also false for a symbolic link and for a file with another hard link, unless it is a mounted
+ *       volume, since it is not opened to read its header (see below).
  *       The volume does not need to be mounted; the header of a file that is not a mounted volume is read from the
  *       file. A mounted volume is not opened again, and neither is a file reached by a symbolic link or a file with
  *       another hard link: closing a second descriptor of a file releases every lock this process holds on it (e.g.
@@ -7154,22 +7156,35 @@ disk_read_volume_file_type (THREAD_ENTRY * thread_p, const char *vol_label_p, IN
       er_set_with_oserror (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, vol_label_p);
       return ER_IO_MOUNT_FAIL;
     }
-  if (!S_ISREG (link_stat.st_mode) || link_stat.st_nlink != 1)
+  if (!S_ISREG (link_stat.st_mode) && !S_ISLNK (link_stat.st_mode))
     {
-      /* a symbolic link, a file with other hard links, or not a regular file: it may be a file this process holds */
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, vol_label_p);
       return ER_IO_MOUNT_FAIL;
+    }
+
+  if (stat (vol_label_p, &stat_buffer) != 0)
+    {
+      /* e.g. a symbolic link to a file that does not exist */
+      stat_buffer = link_stat;
     }
 
   for (volid = 0; volid < disk_Cache->nvols_perm; volid++)
     {
       vol_fd = fileio_get_volume_descriptor (volid);
-      if (vol_fd != NULL_VOLDES && fstat (vol_fd, &mounted_stat) == 0 && mounted_stat.st_dev == link_stat.st_dev
-	  && mounted_stat.st_ino == link_stat.st_ino)
+      if (vol_fd != NULL_VOLDES && fstat (vol_fd, &mounted_stat) == 0 && mounted_stat.st_dev == stat_buffer.st_dev
+	  && mounted_stat.st_ino == stat_buffer.st_ino)
 	{
 	  *is_permanent = true;
 	  return NO_ERROR;
 	}
+    }
+
+  if (S_ISLNK (link_stat.st_mode) || link_stat.st_nlink != 1)
+    {
+      /* It may be a file this process holds a lock on, so it is not opened. The caller can still remove this name, not
+       * the file, by its volume identifier; e.g. a hard link snapshot of the database directory links every temporary
+       * volume, and one left there makes the creation of the next temporary volume fail. */
+      return NO_ERROR;
     }
 
   data = PTR_ALIGN (data_buf, MAX_ALIGNMENT);
@@ -7196,14 +7211,15 @@ disk_read_volume_file_type (THREAD_ENTRY * thread_p, const char *vol_label_p, IN
 
 #if !defined (WINDOWS)
   {
-    /* A file another process locks (e.g. a log or a key file of another database) is not one to remove. */
+    /* A file another process locks (e.g. a log or a key file of another database) is not one to remove. If the file
+     * system does not support locks (e.g. ENOLCK), no lock can be known and the header alone tells. */
     struct flock lock;
 
     lock.l_type = F_WRLCK;
     lock.l_whence = SEEK_SET;
     lock.l_start = 0;
     lock.l_len = 0;
-    if (fcntl (vol_fd, F_GETLK, &lock) != 0 || lock.l_type != F_UNLCK)
+    if (fcntl (vol_fd, F_GETLK, &lock) == 0 && lock.l_type != F_UNLCK)
       {
 	fileio_close (vol_fd);
 	er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, vol_label_p);
