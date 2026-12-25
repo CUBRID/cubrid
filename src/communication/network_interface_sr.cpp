@@ -2323,6 +2323,12 @@ slocator_fetch_all_reference_lockset (THREAD_ENTRY *thread_p, unsigned int rid, 
 	      (void) return_error_to_client (thread_p, rid);
 	    }
 	  success = ER_FAILED;
+	  /* the client does not expect objects in a failed reply */
+	  if (copy_area != NULL)
+	    {
+	      locator_free_copy_area (copy_area);
+	      copy_area = NULL;
+	    }
 	}
     }
 
@@ -8601,14 +8607,13 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
       (void) return_error_to_client (thread_p, rid);
     }
 
-  if ((LOCK) lock_rr_tran != NULL_LOCK)
+  /* the client takes only LC_CLASSNAME_EXIST to mean that it holds this lock, and asks again after another result */
+  if (allfind == LC_CLASSNAME_EXIST && (LOCK) lock_rr_tran != NULL_LOCK)
     {
       /* lock the object common for RR transactions. This is used in ALTER TABLE ADD COLUMN NOT NULL scenarios */
       if (xtran_lock_rep_read (thread_p, (LOCK) lock_rr_tran) != NO_ERROR)
 	{
-	  /* the client takes LC_CLASSNAME_EXIST to mean that it holds this lock */
 	  allfind = LC_CLASSNAME_ERROR;
-	  /* even when an error was sent above: this is what rolls back a deadlock victim */
 	  (void) return_error_to_client (thread_p, rid);
 	}
     }

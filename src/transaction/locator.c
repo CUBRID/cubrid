@@ -1148,6 +1148,7 @@ locator_reallocate_lockset (LC_LOCKSET * lockset, int max_reqobjs)
       lockset = (LC_LOCKSET *) realloc (lockset, length);
       if (lockset == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
 	  return NULL;
 	}
     }
@@ -1787,6 +1788,7 @@ locator_reallocate_lockhint (LC_LOCKHINT * lockhint, int max_classes)
       lockhint = (LC_LOCKHINT *) realloc (lockhint, length);
       if (lockhint == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
 	  return NULL;
 	}
 
