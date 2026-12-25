@@ -4170,6 +4170,7 @@ struct parser_node
   int line_number;		/* the user line number originating this */
   int column_number;		/* the user column number originating this */
   int buffer_pos;		/* position in the parse buffer of the string originating this */
+  int buffer_pos_start;		/* start position in the parse buffer of the string originating this, -1 if unknown */
   int stmt_start_line;		/* the user line number where the statement starts (top-level statements only) */
   char *sql_user_text;		/* user input sql string */
   int sql_user_text_len;	/* user input sql string length (one statement) */
@@ -4329,15 +4330,16 @@ struct pt_static_sql_edit
  * in the text so that the columns are fixed at compile time as they are in the compiled tree */
 typedef enum
 {
-  PT_SS_STAR_ALL,		/* "*" in a select list; pos is the end of "*" */
-  PT_SS_STAR_QUALIFIED,		/* "name.*" in a select list; pos is the end of "name" */
-  PT_SS_INSERT_COLUMNS,		/* INSERT without a column list; pos is the end of the class name */
-  PT_SS_MERGE_INSERT_COLUMNS	/* INSERT of MERGE without a column list; pos is not used */
+  PT_SS_STAR_ALL,		/* "*" in a select list */
+  PT_SS_STAR_QUALIFIED,		/* "name.*" in a select list */
+  PT_SS_INSERT_COLUMNS,		/* INSERT without a column list */
+  PT_SS_MERGE_INSERT_COLUMNS	/* INSERT of MERGE without a column list */
 } PT_STATIC_SQL_STAR_KIND;
 
 /* a PL/CSQL variable of a static SQL statement replaced with a host variable (see pt_parameterize_for_static_sql ()) */
 struct pt_static_sql_host_var
 {
+  int start;			/* start of the name or the path expression in the original text, -1 if unknown */
   int end;			/* end of the name or the path expression in the original text, -1 if unknown */
   const char *label;		/* the name or the path expression, NULL if unknown */
 };
@@ -4345,10 +4347,35 @@ struct pt_static_sql_host_var
 struct pt_static_sql_star
 {
   PT_STATIC_SQL_STAR_KIND kind;
-  int pos;
+  int start;			/* the text the column list replaces: "*", or the "()" or the empty column list of INSERT */
+  int end;
+  int qualifier_start;		/* "name" of PT_SS_STAR_QUALIFIED, which qualifies the columns after the first one */
+  int qualifier_end;
   PT_NODE *columns;		/* copy of the expanded names */
   bool qualify;			/* qualify the columns with their range variables */
   PT_STATIC_SQL_STAR *next;
+};
+
+/* a part of the original text of a PL/CSQL static SQL statement, recorded by the grammar */
+typedef enum
+{
+  PT_SS_RANGE_INTO,		/* the INTO (or TO) clause of a SELECT (node), removed from the text */
+  PT_SS_RANGE_INSERT_COLUMNS,	/* the column list of an INSERT (node): "()", or empty after the class name */
+  PT_SS_RANGE_MERGE_INSERT_COLUMNS,	/* the column list of the INSERT clause of a MERGE (node), "()" or empty */
+  PT_SS_RANGE_STAR,		/* "*" of "name.*" (node is the name) */
+  PT_SS_RANGE_ORDER_BY_NAME	/* a name or a path expression in an ORDER BY expression that the grammar replaced with
+				 * the select list item it matches: the same as the name in the item ending at ref_end */
+} PT_STATIC_SQL_RANGE_KIND;
+
+typedef struct pt_static_sql_range PT_STATIC_SQL_RANGE;
+struct pt_static_sql_range
+{
+  PT_STATIC_SQL_RANGE_KIND kind;
+  const PT_NODE *node;
+  int start;
+  int end;
+  int ref_end;
+  PT_STATIC_SQL_RANGE *next;
 };
 
 /* parser->rand_execution outside any statement execution; each seeded random call evaluated there is a statement of
@@ -4496,7 +4523,7 @@ struct parser_context
   PT_STATIC_SQL_HOST_VAR *static_sql_host_vars;	/* each PL/CSQL variable replaced with a host variable */
   int static_sql_host_var_count;	/* the entries of static_sql_host_vars, at least host_var_count if it is not NULL */
   PT_STATIC_SQL_STAR *static_sql_stars;	/* column lists implied in the text */
-  char *static_sql_untranslated_text;	/* the statement printed before view translation, if the compiled tree can not be */
+  PT_STATIC_SQL_RANGE *static_sql_ranges;	/* parts of the text recorded by the grammar */
   REMOTE_COLS *dblink_remote;	/* for dblink, remote column list */
 
   HIDE_PWD_INFO hide_pwd_info;

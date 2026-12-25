@@ -47,14 +47,15 @@ using namespace cubpl;
 
 /*
  * make_static_sql_text () - apply the text edits of a PL/CSQL static SQL to its original text
- *   return: true if the edited text can be used as the rewritten query
+ *   return: true if the edited text is the rewritten query, false if it can not be made
  *   parser(in): parser that compiled the static SQL
  *   sql(in): original text
- *   text(out): edited text
+ *   text(out): edited text, or the error message if it can not be made
  *
  * Note: the edits are collected right after name resolution (see pt_collect_static_sql_edits ()).
  *       The edited text is compiled once more as a normal statement to make sure that it can be re-parsed at runtime
- *       with the same host variables. Otherwise the caller falls back to printing the compiled tree.
+ *       with the same host variables. A text that can not be made or compiled again is an internal error: the
+ *       compiled tree is not printed instead.
  */
 static bool
 make_static_sql_text (PARSER_CONTEXT *parser, const std::string &sql, std::string &text)
@@ -64,9 +65,23 @@ make_static_sql_text (PARSER_CONTEXT *parser, const std::string &sql, std::strin
 
   text.clear ();
 
-  if (parser->static_sql_edit_status != 1 || parser->original_buffer == NULL
-      || sql.compare (parser->original_buffer) != 0)
+  if (parser->original_buffer == NULL || sql.compare (parser->original_buffer) != 0)
     {
+      text = "internal error: the original text of the static SQL is not the text compiled";
+      return false;
+    }
+
+  if (parser->static_sql_edit_status == 0 && parser->host_var_count == 0)
+    {
+      /* a statement whose names are not resolved here (e.g. UPDATE STATISTICS, or a DML sent to a remote server as
+       * text) has no edits: the text is the one just compiled */
+      text = sql;
+      return true;
+    }
+
+  if (parser->static_sql_edit_status != 1)
+    {
+      text = "internal error: the text of the static SQL can not be made from its original text";
       return false;
     }
 
@@ -108,11 +123,25 @@ make_static_sql_text (PARSER_CONTEXT *parser, const std::string &sql, std::strin
 
       /* the host variables need no check here: the text has "?:N" for every index of the PL/CSQL variables, and the
        * caller checks that the compiled statement keeps all of them */
-      if (statement != NULL && !has_into && db_compile_statement (session) >= 0)
+      if (statement == NULL || has_into)
+	{
+	  text = std::string ("internal error: the text of the static SQL made from its original text ")
+		 + (statement == NULL ? "can not be parsed: " : "has an INTO clause: ") + text;
+	}
+      else if (db_compile_statement (session) < 0)
+	{
+	  text = std::string ("internal error: the text of the static SQL made from its original text can not be"
+			      " compiled: ") + (er_msg () != NULL ? er_msg () : "") + " " + text;
+	}
+      else
 	{
 	  ok = true;
 	}
       db_close_session (session);
+    }
+  else
+    {
+      text = "internal error: the text of the static SQL made from its original text can not be parsed: " + text;
     }
   er_stack_pop ();
 
@@ -835,29 +864,19 @@ send:
 	    PARSER_CONTEXT *parser = db_get_parser (db_session);
 	    PT_NODE *stmt = db_get_statement (db_session, 0);
 
-	    /* the rewritten query is embedded verbatim in the compiled PL/CSQL class and re-parsed at runtime.
-	     * keep the original text with the text edits if possible; printing the compiled tree is the fallback */
+	    /* the rewritten query is embedded verbatim in the compiled PL/CSQL class and re-parsed at runtime:
+	     * the original text with a host variable for each PL/CSQL variable */
 	    std::string edited_text;
-	    /* a text with a host variable for each PL/CSQL variable, as the statement was before view translation */
-	    bool use_text_edits = make_static_sql_text (parser, s, edited_text);
 
-	    if (use_text_edits)
+	    if (make_static_sql_text (parser, s, edited_text))
 	      {
 		semantics.rewritten_query = edited_text;
 	      }
-	    else if (parser->static_sql_untranslated_text != NULL)
-	      {
-		/* the compiled tree can not be printed (see pt_keep_static_sql_tree ()) */
-		semantics.rewritten_query = parser->static_sql_untranslated_text;
-		use_text_edits = true;
-	      }
 	    else
 	      {
-		parser->custom_print |= PT_CONVERT_RANGE;
-		/* select-list aliases (e.g. "AS col1") must survive into rewritten_query: a client reading
-		 * column labels off the cursor needs them to still be there */
-		parser->custom_print |= PT_PRINT_ALIAS;
-		semantics.rewritten_query = parser_print_tree (parser, stmt);
+		error = ER_FAILED;
+		semantics.sql_type = error;
+		semantics.rewritten_query = edited_text;
 	      }
 
 	    has_table_access = false;
@@ -909,7 +928,7 @@ send:
 		marker = marker_save;
 
 		/* the text keeps the index of a PL/CSQL variable that a rewrite removed from the compiled statement */
-		semantics.hvs.resize (use_text_edits ? MAX (markers_cnt, max_index + 1) : markers_cnt);
+		semantics.hvs.resize (MAX (markers_cnt, max_index + 1));
 
 		do
 		  {
@@ -972,7 +991,7 @@ send:
 		while (marker);
 	      }
 
-	    if (error == NO_ERROR && use_text_edits)
+	    if (error == NO_ERROR)
 	      {
 		/* the host variables in the text are "?:N" with the indexes of the PL/CSQL variables, and each of them
 		 * needs its value. a PL/CSQL variable removed from the compiled statement (e.g. with an ORDER BY of
@@ -1003,8 +1022,9 @@ send:
 		  }
 		else
 		  {
-		    parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;
-		    semantics.rewritten_query = parser_print_tree (parser, stmt);
+		    error = ER_FAILED;
+		    semantics.sql_type = error;
+		    semantics.rewritten_query = "internal error: a host variable of the static SQL is not bound";
 		  }
 	      }
 	  }
