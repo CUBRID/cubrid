@@ -17826,6 +17826,8 @@ cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p)
  * (scdc_find_lsa) resolve a timestamp into a start LSA by mounting archives one by one.
  * While this is > 0, archive cleanup must defer, otherwise it could delete an archive a scan
  * is about to mount and trip assert (!LSA_ISNULL (&process_lsa)) in cdc_get_start_point_from_file().
+ * The CDC producer also counts itself from before it looks for a position until the log header keeps the
+ * archives of that position (cdc_do_position_job).
  * A counter (not a flag) so concurrent flashback and CDC resolutions don't clear each other's
  * protection.  Incremented/decremented and read only while holding LOG_CS, so a plain int is
  * enough; it is a transient runtime hint (reset to 0 on restart) and needs no logging or recovery. */
@@ -19464,9 +19466,18 @@ static void
 cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
 {
   LOG_LSA kept_from = LSA_INITIALIZER;
-  bool is_current;
+  const bool looks_for_position = job->kind != CDC_JOB_KEEP;
+  bool is_current = true;
 
   job->error = NO_ERROR;
+
+  if (looks_for_position)
+    {
+      /* Nothing keeps the archive of the position until cdc_prepare_position () returns: have archive removal wait. */
+      LOG_CS_ENTER (thread_p);
+      cdc_Find_lsa_in_progress++;
+      LOG_CS_EXIT (thread_p);
+    }
 
   switch (job->kind)
     {
@@ -19486,25 +19497,38 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
 
     case CDC_JOB_NONE:
       assert (false);
-      return;
+      job->error = ER_FAILED;
+      break;
     }
 
-  const bool sets_position = job->kind != CDC_JOB_KEEP && (job->error == NO_ERROR || job->error == ER_CDC_ADJUSTED_LSA);
+  const bool sets_position = looks_for_position && (job->error == NO_ERROR || job->error == ER_CDC_ADJUSTED_LSA);
 
   if (sets_position)
     {
       cdc_session_lock ();
       is_current = cdc_Gl.job.seq == job->seq;
       cdc_session_unlock ();
-      if (!is_current)
-	{
-	  return;
-	}
 
-      /* The client is about to be told to go on from here, so the volume holding that position has to be kept from now
-       * on. Waiting for the first bundle leaves a window: extraction can come back as ER_CDC_EXTRACTION_TIMEOUT before
-       * the volume is ever recorded, and archive removal is free to run in between. */
-      cdc_prepare_position (thread_p, &job->lsa, job->kind != CDC_JOB_FIND, &kept_from);
+      if (is_current)
+	{
+	  /* The client is about to be told to go on from here, so the volume holding that position has to be kept from
+	   * now on. Waiting for the first bundle leaves a window: extraction can come back as
+	   * ER_CDC_EXTRACTION_TIMEOUT before the volume is ever recorded, and archive removal is free to run in
+	   * between. */
+	  cdc_prepare_position (thread_p, &job->lsa, job->kind != CDC_JOB_FIND, &kept_from);
+	}
+    }
+
+  if (looks_for_position)
+    {
+      LOG_CS_ENTER (thread_p);
+      cdc_Find_lsa_in_progress--;
+      LOG_CS_EXIT (thread_p);
+    }
+
+  if (!is_current)
+    {
+      return;
     }
 
   cdc_session_lock ();
