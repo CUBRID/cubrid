@@ -74,6 +74,8 @@ static int add_classes_of_deleted_references (THREAD_ENTRY * thread_p, DB_VALUE 
 					      int *num_class_oids, int *size_class_oids);
 static int add_class_of_deleted_object (THREAD_ENTRY * thread_p, const OID * oid, OID ** class_oids,
 					int *num_class_oids, int *size_class_oids);
+static bool has_dropped_class (MOP * const mops, const int num_mops, const OID * const class_oids,
+			       const int num_class_oids);
 static void remove_processed_class_mops (MOP * const mops, int *num_mops, MOP * const processed_mops,
 					 const int num_processed_mops);
 static bool domain_can_hold_object (const TP_DOMAIN * domain);
@@ -204,6 +206,7 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
   OID *referenced_class_oids = NULL;
   int num_referenced_class_oids = 0;
   bool skip_reclaim = false;
+  bool dropped_class_referenced = false;
   int commit_error = NO_ERROR;
 
   /*
@@ -271,6 +274,12 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
       status = 1;
       er_clear ();
       skip_reclaim = true;
+    }
+  else
+    {
+      /* the heap file of a dropped class keeps its objects until pass 3 destroys the file */
+      dropped_class_referenced =
+	has_dropped_class (referring_mops, num_referring_mops, referenced_class_oids, num_referenced_class_oids);
     }
 
   if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1)
@@ -388,6 +397,13 @@ phase2:
 	  continue;
 	}
 
+      if (dropped_class_referenced && class_mops[i] == sm_Root_class_mop)
+	{
+	  /* pass 3 keeps the heap file of the dropped class, and its pages still hold the OID of that class. Do not let
+	   * a new class take the OID. */
+	  continue;
+	}
+
       if (can_reclaim_class_addresses (class_mops[i], (SM_CLASS *) object, referring_mops, num_referring_mops,
 				       referenced_class_oids, num_referenced_class_oids, check_instance_attributes,
 				       &any_class_can_be_referenced, &can_reclaim) != NO_ERROR)
@@ -431,10 +447,11 @@ phase3:
   db_commit_transaction ();
 
   /* As for pass 2: the files of dropped classes hold the objects that a row that failed in pass 1 can still
-   * reference, and so can a value stored in a class object if those values were not checked (skip_reclaim). Only
-   * the destruction by compactdb itself is deferred: a later CREATE TABLE can still reuse a kept heap file
-   * (file_tracker_reuse_heap), as it can reuse any marked-deleted heap file. */
-  if (failed_objects == 0 && failed_classes == 0 && !skip_reclaim)
+   * reference, and so can a value stored in a class object if those values were not checked (skip_reclaim) or if one
+   * of them refers to such an object (dropped_class_referenced). Only the destruction by compactdb itself is
+   * deferred: a later CREATE TABLE can still reuse a kept heap file (file_tracker_reuse_heap), as it can reuse any
+   * marked-deleted heap file. If compactdb_page_reclaim_only is 2, the values are not checked. */
+  if (failed_objects == 0 && failed_classes == 0 && !skip_reclaim && !dropped_class_referenced)
     {
       if (file_tracker_reclaim_marked_deleted (thread_p) != NO_ERROR)
 	{
@@ -443,6 +460,18 @@ phase3:
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	}
       db_commit_transaction ();
+    }
+  else if (dropped_class_referenced && failed_objects == 0 && failed_classes == 0 && !skip_reclaim)
+    {
+      /* it is not an error, but the space is not reclaimed until the value is changed */
+      if (verbose_flag)
+	{
+	  printf ("%s",
+		  msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_RECLAIM_SKIPPED));
+	}
+      util_log_write_warnstr ("%s",
+			      msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB,
+					      COMPACTDB_MSG_RECLAIM_SKIPPED));
     }
 
   /*
@@ -511,6 +540,43 @@ get_referring_class_mops (int *num_mops)
   locator_free_list_mops (class_table);
 
   return mops;
+}
+
+/*
+ * has_dropped_class - determine whether a class of the deleted objects is dropped
+ *    return: true if a class in class_oids is not in mops
+ *    mops(in): all the classes except the root class (see get_referring_class_mops)
+ *    num_mops(in): the number of classes in mops
+ *    class_oids(in): the classes of the deleted objects (see get_classes_of_deleted_references)
+ *    num_class_oids(in): the number of classes in class_oids
+ */
+static bool
+has_dropped_class (MOP * const mops, const int num_mops, const OID * const class_oids, const int num_class_oids)
+{
+  int i, j;
+
+  for (i = 0; i < num_class_oids; i++)
+    {
+      if (OID_EQ (&class_oids[i], WS_OID (sm_Root_class_mop)))
+	{
+	  /* the deleted object is a class object */
+	  continue;
+	}
+
+      for (j = 0; j < num_mops; j++)
+	{
+	  if (OID_EQ (&class_oids[i], WS_OID (mops[j])))
+	    {
+	      break;
+	    }
+	}
+      if (j == num_mops)
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }
 
 /*
