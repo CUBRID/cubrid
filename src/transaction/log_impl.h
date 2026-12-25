@@ -1056,9 +1056,6 @@ typedef struct cdc_global
   lockfree::circular_queue<CDC_LOGINFO_ENTRY *> *loginfo_queue;
   /* *INDENT-ON* */
 
-  LOG_LSA first_loginfo_queue_lsa;
-  LOG_LSA last_loginfo_queue_lsa;
-
   /* First LSA of the last log info bundle handed to a client. Unlike consumer.start_lsa it outlives the
    * connection, so archive removal can still resolve the exact volume after a client has gone without
    * ending its session - the case a restart has to be able to resume from. Ending the session does give

@@ -13056,8 +13056,6 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
           /* *INDENT-ON* */
 	  cdc_Gl.producer.produced_queue_size += tmp->length;
 
-	  LSA_COPY (&cdc_Gl.last_loginfo_queue_lsa, &cur_log_rec_lsa);
-
 	  cdc_log ("cdc_loginfo_producer_execute : log info is produced on LOG_LSA (%lld | %d)",
 		   LSA_AS_ARGS (&process_lsa));
 	}
@@ -19749,7 +19747,8 @@ cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
 
 /*
  * cdc_restart_call - Produce again from the start of the client's extraction call, which the client asks for again
- *                    after the call failed in the middle of a LOB value, or after it took the session over
+ *                    after the call failed in the middle of a LOB value, or after it took the session
+ *                    over and found another position first
  *
  * return: NO_ERROR, ER_CDC_INVALID_LOG_LSA when lsa is not that start, or the error of cdc_validate_lsa ()
  *
@@ -19787,75 +19786,44 @@ cdc_restart_call (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
 
   cdc_set_extraction_lsa (lsa, true);
   cdc_update_arv_num_to_keep (thread_p, lsa);
-  cdc_reinitialize_queue (lsa);
+  cdc_reinitialize_queue ();
   cdc_wakeup_producer ();
 
   return NO_ERROR;
 }
 
 void
-cdc_reinitialize_queue (LOG_LSA * start_lsa)
+cdc_reinitialize_queue ()
 {
   assert (cdc_Gl.loginfo_queue != NULL);
   CDC_LOGINFO_ENTRY *consume = NULL;
 
-  /* With LOB pieces, the queue is never kept in part: the pieces of a DML item carry its next_lsa, so cutting at
-   * start_lsa could keep them without the item, and the producer may be in the middle of a value.
-   * An empty queue is initialized too: the producer may have gone on past start_lsa, or hold LOB pieces to send. */
-  if (!cdc_Gl.producer.lob_in_pieces && cdc_Gl.producer.produced_queue_size != 0
-      && LSA_LT (&cdc_Gl.first_loginfo_queue_lsa, start_lsa) && LSA_GE (&cdc_Gl.last_loginfo_queue_lsa, start_lsa))
+  /* No part of the queue is kept: the client may go back to before its first item, the pieces of a DML item carry the
+   * next_lsa of the item, and the items may have the form another session asked for. An empty queue is initialized too:
+   * the producer may have gone on past the position of the client, or hold LOB pieces to send. */
+  cdc_log ("cdc_reinitialize_queue : initialize the whole log infos in the queue");
+
+  while (!cdc_Gl.loginfo_queue->is_empty ())
     {
-      cdc_log
-	("cdc_reinitialize_queue : reconstruct existing log info queue to remove the log infos before the LOG_LSA (%lld | %d)",
-	 LSA_AS_ARGS (start_lsa));
-
-      LOG_LSA next_consume_lsa = LSA_INITIALIZER;
-      LSA_COPY (&next_consume_lsa, &cdc_Gl.first_loginfo_queue_lsa);
-      while (LSA_LT (&next_consume_lsa, start_lsa))
+      cdc_Gl.loginfo_queue->consume (consume);
+      // TODO: please check consume is NULL
+      if (consume->log_info != NULL)
 	{
-	  cdc_Gl.loginfo_queue->consume (consume);
-	  // TODO: please check consume is NULL
-	  cdc_Gl.consumer.consumed_queue_size += consume->length;
-	  LSA_COPY (&next_consume_lsa, &consume->next_lsa);
-
-	  if (consume->log_info != NULL)
-	    {
-	      free_and_init (consume->log_info);
-	    }
-
-	  free_and_init (consume);
+	  free_and_init (consume->log_info);
 	}
 
-      LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &next_consume_lsa);
-      cdc_Gl.producer.produced_queue_size -= cdc_Gl.consumer.consumed_queue_size;
-      cdc_Gl.consumer.consumed_queue_size = 0;
+      free_and_init (consume);
     }
-  else
-    {
-      cdc_log ("cdc_reinitialize_queue : initialize the whole log infos in the queue");
+  cdc_Gl.producer.produced_queue_size = 0;
+  cdc_Gl.consumer.consumed_queue_size = 0;
+  cdc_Gl.producer.is_reset_process_lsa = true;
+  /* the producer is paused here: the pieces it had still to send go with the queue */
+  cdc_lob_out_clear ();
 
-      while (!cdc_Gl.loginfo_queue->is_empty ())
-	{
-	  cdc_Gl.loginfo_queue->consume (consume);
-	  // TODO: please check consume is NULL
-	  if (consume->log_info != NULL)
-	    {
-	      free_and_init (consume->log_info);
-	    }
-
-	  free_and_init (consume);
-	}
-      cdc_Gl.producer.produced_queue_size = 0;
-      cdc_Gl.consumer.consumed_queue_size = 0;
-      cdc_Gl.producer.is_reset_process_lsa = true;
-      /* the producer is paused here: the pieces it had still to send go with the queue */
-      cdc_lob_out_clear ();
-
-          /* *INDENT-OFF* */
-    delete cdc_Gl.loginfo_queue;
-    cdc_Gl.loginfo_queue = new lockfree::circular_queue <CDC_LOGINFO_ENTRY *> (MAX_CDC_LOGINFO_QUEUE_ENTRY);
-          /* *INDENT-ON* */
-    }
+  /* *INDENT-OFF* */
+  delete cdc_Gl.loginfo_queue;
+  cdc_Gl.loginfo_queue = new lockfree::circular_queue <CDC_LOGINFO_ENTRY *> (MAX_CDC_LOGINFO_QUEUE_ENTRY);
+  /* *INDENT-ON* */
 
   cdc_log ("cdc_reinitialize_queue : reinitialize end");
 }
@@ -20359,7 +20327,6 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
 	  num_log_info++;
 
-	  LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &consume->next_lsa);
 	  LSA_COPY (start_lsa, &consume->next_lsa);
 	  LSA_COPY (&cdc_Gl.resume_lsa, &consume->next_lsa);
 	  LSA_COPY (&cdc_Gl.resume_keep_lsa, &consume->keep_lsa);
@@ -20445,8 +20412,6 @@ cdc_initialize ()
   cdc_Gl.consumer.consumed_queue_size = 0;
   cdc_Gl.producer.produced_queue_size = 0;
 
-  LSA_SET_NULL (&cdc_Gl.first_loginfo_queue_lsa);
-  LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
   LSA_SET_NULL (&cdc_Gl.resume_lsa);
   LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
@@ -20551,9 +20516,6 @@ cdc_cleanup (THREAD_ENTRY * thread_p)
   cdc_Gl.consumer.consumed_queue_size = 0;
   cdc_Gl.producer.produced_queue_size = 0;
 
-  LSA_SET_NULL (&cdc_Gl.first_loginfo_queue_lsa);
-  LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
-
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
   LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
@@ -20642,9 +20604,6 @@ cdc_finalize ()
   LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_to_lsa);
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
-  LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
-  LSA_SET_NULL (&cdc_Gl.first_loginfo_queue_lsa);
-
   cdc_log ("cdc_finalize () : finalize end");
 
   return NO_ERROR;
@@ -20657,12 +20616,6 @@ cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **us
   /* if CDC client exits abnomaly, extraction user and classoids are not freed. 
    * So, reconnection requires these variables to be reset */
   cdc_free_extraction_filter ();
-
-  if (cdc_Gl.consumer.partial_rollback != partial_rollback || cdc_Gl.producer.lob_in_pieces != lob_in_pieces)
-    {
-      /* The items the session before left in the queue have another form: cdc_reinitialize_queue keeps none of them. */
-      LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
-    }
 
   cdc_Gl.consumer.extraction_timeout = timeout;
   cdc_Gl.consumer.max_log_item = max_log_item;

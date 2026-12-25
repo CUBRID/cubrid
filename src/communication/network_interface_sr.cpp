@@ -14095,7 +14095,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
        * in between. */
       cdc_update_arv_num_to_keep (thread_p, &start_lsa);
 
-      cdc_reinitialize_queue (&start_lsa);
+      cdc_reinitialize_queue ();
 
       cdc_wakeup_producer ();
       cdc_session_unlock ();
@@ -14192,7 +14192,7 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       /* Same window as in scdc_find_lsa(): record the volume before the first bundle is attempted. */
       cdc_update_arv_num_to_keep (thread_p, &start_lsa);
 
-      cdc_reinitialize_queue (&start_lsa);
+      cdc_reinitialize_queue ();
 
       cdc_wakeup_producer ();
     }
@@ -14240,8 +14240,8 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
     }
   else if (cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
     {
-      /* the client failed in the middle of a LOB value, or took the session over, and asks for its extraction call
-       * again */
+      /* the client failed in the middle of a LOB value, or took the session over and found another position first, and
+       * asks for its extraction call again */
       error_code = cdc_make_loginfo (thread_p, &start_lsa);
       if (error_code != NO_ERROR)
 	{
