@@ -4224,7 +4224,6 @@ struct parser_node
     unsigned done_reduce_equality_terms:1;	/* reduce_equality_terms() is already called */
     unsigned print_in_value_for_dblink:1;	/* for select ... where in (...) to print (...) not {...} */
     unsigned do_not_use_subquery_cache:1;	/* for subquery cache re-execute */
-    unsigned for_default_func:1;	/* for DEFAULT built-in function */
     unsigned is_restored_default:1;	/* root of a DEFAULT tree copy grafted into a statement: type checking
 					 * keeps the types it was restored with */
     unsigned is_sp_default_arg:1;	/* an argument a stored procedure call left out, from its parameter's DEFAULT */
