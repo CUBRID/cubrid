@@ -443,7 +443,7 @@ static bool cdc_is_filtered_class (OID classoid);
 static bool cdc_is_filtered_user (char *user);
 
 static void cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p);
-static void cdc_wakeup_producer_queue_wait ();
+static void cdc_wakeup_producer ();
 static void cdc_wakeup_producer_for_job ();
 static void cdc_producer_do_jobs (THREAD_ENTRY * thread_p);
 static void cdc_reset_queue ();
@@ -12544,8 +12544,8 @@ error:
 
 #if !defined (NDEBUG)
 /*
- * cdc_producer_fi_hold () - let a test hold the CDC producer around its waits, where a wakeup used to be lost
- *                           (CBRD-28515)
+ * cdc_producer_fi_hold () - let a test hold the CDC producer right before it locks to wait, where a wakeup used to
+ *                           be lost (CBRD-28515)
  */
 static void
 cdc_producer_fi_hold (cubthread::entry * thread_p, FI_TEST_CODE code)
@@ -12621,10 +12621,10 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
 	  unsigned int wakeup_seq;
 
-	  /* Take the wakeup sequence, publish WAIT and pause the consumer in one section under the lock.  The
-	   * consumer wakes the producer after it sees the pause (TO_WAIT) set here, and the wakeup bumps the
-	   * sequence under the same lock, so a wakeup after the sequence was taken cannot be lost even when it
-	   * comes before pthread_cond_wait (); one left over from an earlier wait only ends this wait early. */
+	  /* Take the wakeup sequence, publish WAIT and pause the consumer in one section under the lock.  Every
+	   * wakeup bumps the sequence under the same lock, so one sent after the sequence was taken cannot be lost
+	   * even when it comes before pthread_cond_wait (); one meant for an earlier wait only ends this wait
+	   * early. */
 #if !defined (NDEBUG)
 	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_QUEUE_FULL_WAIT_HOLD);
 #endif /* !NDEBUG */
@@ -12641,10 +12641,6 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	    }
 	  cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
 	  pthread_mutex_unlock (&cdc_Gl.producer.lock);
-#if !defined (NDEBUG)
-	  /* the consumer keeps waking the producer until the size below is reset */
-	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_QUEUE_FULL_WOKEN_HOLD);
-#endif /* !NDEBUG */
 
 	  cdc_log ("cdc_loginfo_producer_execute : cdc_Gl.producer.state is in CDC_PRODUCER_STATE_RUN ");
 
@@ -17928,10 +17924,10 @@ cdc_set_producer_request (CDC_PRODUCER_REQUEST request)
 }
 
 /*
- * cdc_wakeup_producer_queue_wait () - wake the producer that waits for the consumer to drain the full queue
+ * cdc_wakeup_producer () - wake the producer that waits for the consumer to drain the full queue
  */
 static void
-cdc_wakeup_producer_queue_wait ()
+cdc_wakeup_producer ()
 {
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   cdc_Gl.producer.wakeup_seq++;
@@ -20208,7 +20204,7 @@ wait_for_queue:
 	{
 	  /* The producer stopped for room after the last request had taken everything, so no request reaches the
 	   * wakeup below: it would wait for good. */
-	  cdc_wakeup_producer_queue_wait ();
+	  cdc_wakeup_producer ();
 	}
 
       /* A client that went away leaves its request waiting here, and the next client does not wait for it. Once that
@@ -20350,7 +20346,7 @@ end:
     {
       cdc_log ("cdc_make_loginfo : consumer is requested to wait");
 
-      cdc_wakeup_producer_queue_wait ();
+      cdc_wakeup_producer ();
     }
 
 //  if producer status is wait, and producer queue size is over the limit 
