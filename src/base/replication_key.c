@@ -197,6 +197,7 @@ repl_key_put_bytes (repl_key_buffer * b, const char *bytes, int size)
  *   return: true on success, false on error (er_set)
  *   b(in/out): output buffer
  *   domain(in): first domain of the chain to serialize
+ *   is_element(in): true for the element domains of a collection
  * Note: The bytes must be the same on two nodes whose definitions are the same, whatever their domain caches hold
  *	 and however they store strings. So each domain is packed alone, without its cache index, class OID, next
  *	 domain, element domains, enum labels or JSON schema: or_pack_domain writes an element domain the cache holds
@@ -205,12 +206,12 @@ repl_key_put_bytes (repl_key_buffer * b, const char *bytes, int size)
  *	 and the JSON schema as their uncompressed text. A MIDXKEY domain is refused, as its packed form needs its
  *	 element domains.
  *	 A column can also have a domain that a query cached first, as the domain cache does not compare every field: not
- *	 the codeset of BIT, VARBIT and BLOB, the is_desc of JSON and ENUM, nor the collation_flag of ENUM. These fields
- *	 are not part of a column definition, and are packed with a fixed value. The direction of an RK column is
- *	 packed by repl_key_pack.
+ *	 the codeset of BIT, VARBIT and BLOB, the is_desc of JSON and ENUM, the collation_flag of ENUM, nor the codeset
+ *	 of a string that is an element of a collection. These fields are not part of a column definition, or follow
+ *	 from the collation, and are packed with a fixed value. The direction of an RK column is packed by repl_key_pack.
  */
 static bool
-repl_key_put_domain_chain (repl_key_buffer * b, const TP_DOMAIN * domain)
+repl_key_put_domain_chain (repl_key_buffer * b, const TP_DOMAIN * domain, bool is_element)
 {
   int count = 0;
   for (const TP_DOMAIN * d = domain; d != NULL; d = d->next)
@@ -248,6 +249,15 @@ repl_key_put_domain_chain (repl_key_buffer * b, const TP_DOMAIN * domain)
 	  break;
 	case DB_TYPE_ENUMERATION:
 	  alone.collation_flag = TP_DOMAIN_COLL_NORMAL;
+	  break;
+	case DB_TYPE_CHAR:
+	case DB_TYPE_VARCHAR:
+	case DB_TYPE_CLOB:
+	  if (is_element)
+	    {
+	      alone.codeset = INTL_CODESET_RAW_BITS;
+	      alone.collation_flag = TP_DOMAIN_COLL_NORMAL;
+	    }
 	  break;
 	default:
 	  break;
@@ -311,7 +321,7 @@ repl_key_put_domain_chain (repl_key_buffer * b, const TP_DOMAIN * domain)
 	    }
 	}
 
-      if (!repl_key_put_domain_chain (b, d->setdomain))
+      if (!repl_key_put_domain_chain (b, d->setdomain, true))
 	{
 	  return false;
 	}
@@ -331,7 +341,7 @@ static bool
 repl_key_put_domain (repl_key_buffer * b, const TP_DOMAIN * domain)
 {
   int length_offset = b->length;
-  if (!repl_key_put_int (b, 0) || !repl_key_put_domain_chain (b, domain))
+  if (!repl_key_put_int (b, 0) || !repl_key_put_domain_chain (b, domain, false))
     {
       return false;
     }
@@ -422,8 +432,8 @@ error:
  *	 and by its name, so that two columns of the same domain swapped between the nodes still differ; a column id
  *	 is left out, as the image itself is never read by id and ids may differ per node after a DDL failed on one
  *	 node. The OOS items before a row do name their column by id: where the ids differ, such a row passes this
- *	 check and fails when its OOS items are mapped to columns (locator_fixup_oos_oids_in_recdes ()). An OBJECT column
- *	 is described by its type alone, as its class OID differs per node.
+ *	 check, and it is up to locator_fixup_oos_oids_in_recdes () to find that its OOS items name no column. An OBJECT
+ *	 column is described by its type alone, as its class OID differs per node.
  */
 int
 repl_layout_pack (int fixed_length, int n_variable, int count, const REPL_LAYOUT_COLUMN * columns, char **data,

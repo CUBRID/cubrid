@@ -1485,10 +1485,14 @@ TEST (OosServerTest, LayoutDigestIgnoresBuiltInElementDomain)
 }
 
 /* A column is described the same whatever value the domain cache gave to a field it does not compare: the codeset of
- * BIT, VARBIT and BLOB, the is_desc of JSON and ENUM, and the collation_flag of ENUM. */
+ * BIT, VARBIT and BLOB, the is_desc of JSON and ENUM, the collation_flag of ENUM, and the codeset of a string
+ * element. */
 TEST (OosServerTest, LayoutDigestIgnoresFieldsDomainCacheDoesNotCompare)
 {
-  for (DB_TYPE type : { DB_TYPE_BIT, DB_TYPE_VARBIT, DB_TYPE_BLOB })
+  for (DB_TYPE type :
+       {
+	       DB_TYPE_BIT, DB_TYPE_VARBIT, DB_TYPE_BLOB
+       })
     {
       TP_DOMAIN raw = *tp_domain_resolve_default (type);
       raw.built_in_index = 0;
@@ -1506,7 +1510,10 @@ TEST (OosServerTest, LayoutDigestIgnoresFieldsDomainCacheDoesNotCompare)
       EXPECT_NE (pack_one_column_layout (&longer), bytes) << pr_type_name (type);
     }
 
-  for (DB_TYPE type : { DB_TYPE_JSON, DB_TYPE_ENUMERATION })
+  for (DB_TYPE type :
+       {
+	       DB_TYPE_JSON, DB_TYPE_ENUMERATION
+       })
     {
       TP_DOMAIN column = *tp_domain_resolve_default (type);
       column.built_in_index = 0;
@@ -1523,6 +1530,24 @@ TEST (OosServerTest, LayoutDigestIgnoresFieldsDomainCacheDoesNotCompare)
   TP_DOMAIN enforced = enum_column;
   enforced.collation_flag = TP_DOMAIN_COLL_ENFORCE;
   EXPECT_EQ (pack_one_column_layout (&enforced), pack_one_column_layout (&enum_column));
+
+  TP_DOMAIN element = *tp_domain_resolve_default (DB_TYPE_VARCHAR);
+  element.built_in_index = 0;
+  element.codeset = INTL_CODESET_UTF8;
+  element.collation_id = LANG_COLL_UTF8_BINARY;
+  TP_DOMAIN element_by_query = element;
+  element_by_query.codeset = INTL_CODESET_ISO88591;
+  TP_DOMAIN element_in_other_collation = element;
+  element_in_other_collation.collation_id = LANG_COLL_ISO_BINARY;
+  auto pack_list_of = [] (TP_DOMAIN * setdomain)
+  {
+    TP_DOMAIN list = *tp_domain_resolve_default (DB_TYPE_SEQUENCE);
+    list.built_in_index = 0;
+    list.setdomain = setdomain;
+    return pack_one_column_layout (&list);
+  };
+  EXPECT_EQ (pack_list_of (&element_by_query), pack_list_of (&element));
+  EXPECT_NE (pack_list_of (&element_in_other_collation), pack_list_of (&element));
 
   /* the codeset of a string column does change how its value is read */
   TP_DOMAIN utf8 = *tp_domain_resolve_default (DB_TYPE_VARCHAR);
