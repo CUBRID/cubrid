@@ -244,7 +244,7 @@ static bool log_No_logging = false;
 /* the checkpoint at the end of restart recovery did not complete: log_run_deferred_restart_checkpoint () runs it */
 static bool log_Restart_chkpt_deferred = false;
 /* media recovery ended but kept is_restore_incomplete, because a restart would redo the log again at the logged paths
- * and not where restoredb -u moved the volumes: the mark goes when the redo point moves */
+ * and not where restoredb -u moved the volumes: the deferred checkpoint or the shutdown clears the mark */
 static bool log_Restore_mark_until_chkpt = false;
 
 #define LOG_TDES_LAST_SYSOP(tdes) (&(tdes)->topops.stack[(tdes)->topops.last])
