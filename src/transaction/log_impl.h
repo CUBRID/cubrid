@@ -65,6 +65,7 @@
 
 #include <vector>
 #include <unordered_set>
+#include <deque>
 #include <unordered_map>
 #include <utility>
 #include <queue>
@@ -956,6 +957,9 @@ typedef struct cdc_loginfo_entry
   bool is_rollback_to;		/* the entry tells a partial rollback, which only a client that asked for it gets */
   int length;
   char *log_info;
+  bool is_lob_piece;		/* a CDC_LOB_PIECE item, which the client does not count as an item */
+  bool lob_open;		/* a LOB value the client is putting together is not complete after this entry */
+  bool lob_failed;		/* a CDC_LOB_PIECE item telling that a LOB value could not be read */
 } CDC_LOGINFO_ENTRY;
 
 typedef struct cdc_temp_logbuf
@@ -971,6 +975,7 @@ typedef struct cdc_producer
 
   /* configuration */
   int all_in_cond;
+  bool lob_in_pieces;		/* the client library puts Internal LOB values together from CDC_LOB_PIECE items */
 
   int num_extraction_user;
   char **extraction_user;
@@ -994,6 +999,19 @@ typedef struct cdc_producer
   /* For each transaction, its first log since its last DML or DDL supplemental record: the oldest log cdc may read
    * for the next DML of the transaction (its heap record, its OOS values and the supplemental copies of them). */
   std::unordered_map<TRANID, LOG_LSA> dml_pending_lsa;
+  /* For each running transaction, its first RVOOS_INSERT into an Internal LOB file: a later DML of it may name a value
+   * whose chain it wrote before its previous DML, such as an Internal LOB a driver sent ahead of the row. */
+  std::unordered_map<TRANID, LOG_LSA> oos_insert_lsa;
+  /* The changes to tran_user and tran_ignore, with the log that made them, oldest first: producing again from a position
+   * (cdc_restart_call) takes back those of the logs after it. A user taken out of tran_user is kept here. */
+  struct tran_change
+  {
+    LOG_LSA lsa;
+    TRANID trid;
+    int kind;
+    char *user;
+  };
+  std::deque<tran_change> tran_changes;
   /* *INDENT-ON* */
   /* When the producer restarts at pending_rebuild_to_lsa, it re-reads the log from pending_rebuild_from_lsa to fill
    * dml_pending_lsa again. NULL when what was pending there is not known. */
@@ -1018,7 +1036,16 @@ typedef struct cdc_consumer
   LOG_LSA start_lsa;		/* first LSA of log info that should be sent */
   LOG_LSA next_lsa;		/* next LSA to be sent to client */
 
-  int session_flags;		/* NET_CDC_SESSION_* the client asked for and was granted */
+  bool partial_rollback;	/* the client asked for the item positions and the partial rollbacks */
+
+  /* A client that puts LOB values together asks again while the last bundle ended inside one, and returns to its
+   * caller only after that: one extraction call. The call starts at call_start_lsa, where the client asks again when
+   * the call fails, and its items are counted against max_log_item. */
+  bool lob_open;		/* the last bundle ended inside a LOB value */
+  bool lob_failed;		/* the last bundle tells that a LOB value could not be read: sending it again would not do */
+  int call_items;
+  LOG_LSA call_start_lsa;
+  LOG_LSA call_start_keep_lsa;
 } CDC_CONSUMER;
 
 typedef struct cdc_global
@@ -1065,7 +1092,9 @@ typedef enum cdc_dataitem_type
   CDC_DDL = 0,
   CDC_DML,
   CDC_DCL,
-  CDC_TIMER
+  CDC_TIMER,
+  CDC_LOB_PIECE			/* bytes of an Internal LOB value the DML item before it names; the client library
+				 * puts the value together and never hands this item out */
 } CDC_DATAITEM_TYPE;
 
 typedef enum cdc_dcl_type
@@ -1184,9 +1213,11 @@ extern void logpb_remove_append (LOG_TDES * tdes);
 extern void logpb_create_log_info (const char *logname_info, const char *db_fullname);
 extern bool logpb_find_volume_info_exist (void);
 extern int logpb_create_volume_info (const char *db_fullname);
-extern int logpb_recreate_volume_info (THREAD_ENTRY * thread_p);
+extern int logpb_recreate_volume_info (THREAD_ENTRY * thread_p, bool keep_unopened);
 extern VOLID logpb_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
 			       DISK_VOLPURPOSE new_volpurpose);
+extern void logpb_try_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
+				  DISK_VOLPURPOSE new_volpurpose, bool * is_volinfo_written);
 extern int logpb_scan_volume_info (THREAD_ENTRY * thread_p, const char *db_fullname, VOLID ignore_volid,
 				   VOLID start_volid, int (*fun) (THREAD_ENTRY * thread_p, VOLID xvolid,
 								  const char *vlabel, void *args), void *args);

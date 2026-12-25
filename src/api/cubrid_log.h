@@ -166,6 +166,10 @@ extern "C"
   extern int cubrid_log_extract (uint64_t * lsa, CUBRID_LOG_ITEM ** log_item_list, int *list_size);
   extern int cubrid_log_get_item_position (CUBRID_LOG_ITEM * log_item, uint64_t * position);
   extern int cubrid_log_clear_log_item (CUBRID_LOG_ITEM * log_item_list);
+/* The length in bytes of column value index of a DML item, of its changed columns or of its condition columns. A value
+ * over INT_MAX bytes, an Internal LOB, has -1 as its data length in the item. */
+  extern int cubrid_log_get_column_data_length (CUBRID_LOG_ITEM * log_item, int is_cond_column, int index,
+						uint64_t * length);
 
 /* API for the finalization step */
   extern int cubrid_log_finalize (void);

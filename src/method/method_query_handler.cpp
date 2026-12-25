@@ -38,6 +38,25 @@ extern void jsp_unset_prepare_call ();
 namespace cubmethod
 {
   /*
+   * get_num_markers_from_parser () - number of input markers ('?', '?:n') the parser found
+   *   return: host variable count of the parsed buffer, 0 if none was parsed
+   *   session(in): a session from db_open_buffer () before it is compiled, or one the statement cache kept
+   *
+   * NOTE: read a new session before db_compile_statement (): compiling an EXECUTE statement replaces
+   *       host_var_count, and so does the name resolution of a PL/CSQL static SQL (see ux_prepare () in CAS)
+   */
+  static int
+  get_num_markers_from_parser (DB_SESSION *session)
+  {
+    if (session == NULL || session->parser == NULL || session->statements == NULL)
+      {
+	return 0;
+      }
+
+    return session->parser->host_var_count;
+  }
+
+  /*
    * is_same_column_list () - whether two prepares of a statement give the same result columns
    *   return: true when they are the same
    *   a(in): the columns of one prepare
@@ -170,11 +189,6 @@ namespace cubmethod
   int
   query_handler::get_num_markers ()
   {
-    const std::string &sql = m_sql_stmt;
-    if (m_num_markers == -1 && !sql.empty ())
-      {
-	m_num_markers = calculate_num_markers (sql);
-      }
     return m_num_markers;
   }
 
@@ -279,6 +293,8 @@ namespace cubmethod
     if (kept != NULL)
       {
 	m_session = kept;
+	/* a kept session holds one SELECT or DML statement, whose compilation leaves the count as parsed */
+	m_num_markers = get_num_markers_from_parser (m_session);
 	prepare_compiled (1);
       }
     else if (m_prepare_flag & PREPARE_CALL)
@@ -292,7 +308,10 @@ namespace cubmethod
 
     if (error == NO_ERROR)
       {
-	m_user = au_get_current_user_name ();
+	/* CBRD-27976: the name is a copy for the caller to free; m_user keeps its own */
+	const char *user_name = au_get_current_user_name ();
+	m_user = (user_name != NULL) ? user_name : "";
+	db_string_free ((char *) user_name);
 	m_prepare_info.handle_id = get_id ();
 	m_prepare_info.stmt_type = m_query_result.stmt_type;
 	m_prepare_info.num_markers = get_num_markers ();
@@ -996,6 +1015,9 @@ namespace cubmethod
 	return ER_FAILED;
       }
 
+    /* take the marker count from the parse, before compiling (see get_num_markers_from_parser) */
+    m_num_markers = get_num_markers_from_parser (m_session);
+
     flag |= (flag & PREPARE_UPDATABLE) ? PREPARE_INCLUDE_OID : 0;
     if (flag & PREPARE_INCLUDE_OID)
       {
@@ -1040,8 +1062,6 @@ namespace cubmethod
     db_session_set_holdable (m_session, true);
 
     /* prepare result set */
-    m_num_markers = get_num_markers ();
-
     query_result &q_result = m_query_result;
     q_result.stmt_type = m_stmt_type;
     q_result.stmt_id = stmt_id;
@@ -1086,6 +1106,9 @@ namespace cubmethod
 	return ER_FAILED;
       }
 
+    /* "? =" of the return value was cut off by set_is_first_out (): add it back */
+    m_num_markers = get_num_markers_from_parser (m_session) + (m_prepare_call_info.is_first_out ? 1 : 0);
+
     int stmt_id = db_compile_statement (m_session);
     if (stmt_id < 0)
       {
@@ -1101,7 +1124,6 @@ namespace cubmethod
 
     /* prepare result set */
     m_stmt_type = CUBRID_STMT_CALL_SP;
-    m_num_markers = get_num_markers ();
     m_prepare_call_info.set_prepare_call_info (m_num_markers);
 
     query_result &q_result = m_query_result;

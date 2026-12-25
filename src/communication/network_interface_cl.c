@@ -1576,7 +1576,11 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
       free_and_init (request);
     }
 
-  tm_Tran_rep_read_lock = lock_rr_tran;
+  /* the server fails the whole hint when it cannot take the repeatable read lock */
+  if (lock_rr_tran != NULL_LOCK && allfind == LC_CLASSNAME_EXIST)
+    {
+      tm_Tran_rep_read_lock = lock_rr_tran;
+    }
 
   return allfind;
 #else /* CS_MODE */
@@ -6852,24 +6856,6 @@ btree_add_index (BTID * btid, TP_DOMAIN * key_type, OID * class_oid, int attr_id
 #endif /* !CS_MODE */
 }
 
-/* Whether the client requests the no-logging (no-redo) index build for subsequent
- * btree_load_index () calls. Set by loaddb when --no-logging-index is given; the request
- * flag is only an intent and the server makes the final decision by client type. */
-static bool btree_Load_no_logging_index = false;
-
-/*
- * btree_set_no_logging_index -
- *
- * return: nothing
- *
- *   no_logging_index(in): enable or disable the no-logging index build request
- */
-void
-btree_set_no_logging_index (bool no_logging_index)
-{
-  btree_Load_no_logging_index = no_logging_index;
-}
-
 /*
  * btree_load_index -
  *
@@ -6939,8 +6925,7 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
 		  + or_packed_string_length (fk_name, &fk_strlen)	/* fk_name */
 		  + index_info_size	/* filter predicate or function index stream size */
 		  + OR_INT_SIZE	/* Index status */
-		  + OR_INT_SIZE	/* Thread count */
-		  + OR_INT_SIZE /* no_logging_index */ );
+		  + OR_INT_SIZE /* Thread count */ );
 
   request = (char *) malloc (request_size);
   if (request == NULL)
@@ -7015,8 +7000,8 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
     }
 
   ptr = or_pack_int (ptr, index_status);	/* Index status. */
-  ptr = or_pack_int (ptr, ib_get_thread_count ());	// Thread count needed for parallel building
-  ptr = or_pack_int (ptr, btree_Load_no_logging_index ? 1 : 0);	/* no-logging index build requested */
+  // Thread count needed for parallel building
+  ptr = or_pack_int (ptr, ib_get_thread_count (index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS));
 
   req_error =
     net_client_request (NET_SERVER_BTREE_LOADINDEX, request, request_size, reply,
@@ -7090,7 +7075,7 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
 	xbtree_load_index (thread_p, btid, bt_name, key_type, class_oids, n_classes, n_attrs, attr_ids,
 			   attrs_prefix_length, hfids, unique_pk, not_null_flag, fk_refcls_oid, fk_refcls_pk_btid,
 			   fk_name, pred_stream, pred_stream_size, expr_stream, expr_stream_size, func_col_id,
-			   func_attr_index_start, false);
+			   func_attr_index_start, ib_get_thread_count (false));
     }
 
   if (btid == NULL)
@@ -11928,6 +11913,11 @@ tran_lock_rep_read (LOCK lock_rr_tran)
   char *request, *reply, *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
 
+  if (lock_rr_tran == NULL_LOCK)
+    {
+      return NO_ERROR;
+    }
+
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -11940,6 +11930,11 @@ tran_lock_rep_read (LOCK lock_rr_tran)
   if (!req_error)
     {
       ptr = or_unpack_int (reply, &req_error);
+      if (req_error != NO_ERROR && er_errid () == ER_LK_UNILATERALLY_ABORTED)
+	{
+	  /* the server has rolled back the deadlock victim */
+	  (void) tran_abort_only_client (false);
+	}
     }
 
   if (req_error == NO_ERROR)
@@ -14299,6 +14294,158 @@ internal_lob_read_from_release (INT64 handle)
 
   return NO_ERROR;
 #endif /* !CS_MODE */
+}
+
+/*
+ * internal_lob_read_values () - Read small internal LOB values whole, in one request and with no stream
+ *   return: error code of the request
+ *   count(in): 1 to INTERNAL_LOB_READ_MAX_COUNT
+ *   locators(in), locator_lens(in): the locator texts, without a NUL
+ *   contents(out): the bytes of the values given, one after the other; the caller frees it (free_and_init)
+ *   sizes(out): the bytes of each value, or -1 for one not given: the user may not read it, it is gone, it has more
+ *               than INTERNAL_LOB_NO_STREAM_MAX bytes, its table is locked, or the reply was full.
+ *               internal_lob_read_from_open () reads that one, or reports why it cannot.
+ */
+int
+internal_lob_read_values (int count, const char *const *locators, const int *locator_lens, char **contents, int *sizes)
+{
+  // *INDENT-OFF*
+  std::vector<const char *> texts;
+  std::vector<int> text_sizes;
+  std::vector<int> asked;
+  std::vector<int> given;
+  // *INDENT-ON*
+  int asked_count;
+  int err = NO_ERROR;
+
+  *contents = NULL;
+  if (count <= 0 || count > INTERNAL_LOB_READ_MAX_COUNT)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  for (int i = 0; i < count; i++)
+    {
+      sizes[i] = -1;
+      err = internal_lob_locator_check_access (locators[i], locator_lens[i]);
+      if (err == NO_ERROR)
+	{
+	  texts.push_back (locators[i]);
+	  text_sizes.push_back (locator_lens[i]);
+	  asked.push_back (i);
+	}
+      else if (err == ER_LK_UNILATERALLY_ABORTED || ER_IS_SERVER_DOWN_ERROR (err))
+	{
+	  return err;
+	}
+      else
+	{
+	  er_clear ();
+	}
+    }
+  asked_count = (int) asked.size ();
+  if (asked_count == 0)
+    {
+      return NO_ERROR;
+    }
+  given.assign (asked_count, -1);
+
+#if defined (CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *request;
+  char *ptr;
+  char *data = NULL;
+  int data_size = 0;
+  int contents_size = 0;
+  int request_size = (asked_count + 1) * OR_INT_SIZE;
+  int req_error;
+
+  for (int i = 0; i < asked_count; i++)
+    {
+      request_size += text_sizes[i];
+    }
+  request = (char *) malloc ((size_t) request_size);
+  if (request == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) request_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  ptr = or_pack_int (request, asked_count);
+  for (int i = 0; i < asked_count; i++)
+    {
+      ptr = or_pack_int (ptr, text_sizes[i]);
+    }
+  for (int i = 0; i < asked_count; i++)
+    {
+      memcpy (ptr, texts[i], (size_t) text_sizes[i]);
+      ptr += text_sizes[i];
+    }
+
+  req_error = net_client_request2 (NET_SERVER_INTERNAL_LOB_READ, request, request_size, reply,
+				   OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &data, &data_size);
+  free_and_init (request);
+  err = ER_FAILED;
+  if (!req_error)
+    {
+      (void) or_unpack_int (reply + OR_INT_SIZE, &err);
+    }
+  err = stream_request_error (req_error, err);
+  if (err == NO_ERROR)
+    {
+      if (data != NULL && data_size >= asked_count * OR_INT_SIZE)
+	{
+	  ptr = data;
+	  for (int i = 0; i < asked_count; i++)
+	    {
+	      ptr = or_unpack_int (ptr, &given[i]);
+	      contents_size += MAX (given[i], 0);
+	    }
+	}
+      if (data == NULL || contents_size != data_size - asked_count * OR_INT_SIZE)
+	{
+	  err = ER_NET_DATA_TRUNCATED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	}
+    }
+  if (err != NO_ERROR)
+    {
+      if (data != NULL)
+	{
+	  free_and_init (data);
+	}
+      return err;
+    }
+  memmove (data, data + asked_count * OR_INT_SIZE, (size_t) contents_size);
+  *contents = data;
+#else /* CS_MODE */
+  int contents_size = internal_lob_read_small_values_bytes (asked_count, texts.data (), text_sizes.data ());
+  char *data = (char *) malloc (MAX (contents_size, 1));
+  THREAD_ENTRY *thread_p;
+
+  if (data == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) MAX (contents_size, 1));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  thread_p = enter_server ();
+  err = internal_lob_read_small_values (thread_p, asked_count, texts.data (), text_sizes.data (), data, contents_size,
+					given.data ());
+  exit_server (*thread_p);
+  if (err != NO_ERROR)
+    {
+      free_and_init (data);
+      return err;
+    }
+  *contents = data;
+#endif /* !CS_MODE */
+
+  for (int i = 0; i < asked_count; i++)
+    {
+      sizes[asked[i]] = given[i];
+    }
+  return NO_ERROR;
 }
 
 #if !defined(NDEBUG)

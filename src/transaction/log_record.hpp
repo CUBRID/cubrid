@@ -459,7 +459,9 @@ typedef enum supplement_rec_type
    * OOS_REF: a value the DML inserted; its chunks are RVOOS_INSERT records of this transaction.
    *   | COUNT (int) | { HEAD OID | IDENTITY STAMP (LOG_LSA) | LSA OF THE HEAD CHUNK'S RVOOS_INSERT } * COUNT |
    * OOS_COPY: a piece of a value the DML did not insert - an UPDATE's old or reused value, a deleted value.
-   *   | HEAD OID | IDENTITY STAMP (LOG_LSA) | TOTAL LENGTH (INT64) | OFFSET (INT64) | BYTES | */
+   *   | HEAD OID | IDENTITY STAMP (LOG_LSA) | TOTAL LENGTH (INT64) | OFFSET (INT64) | BYTES |
+   * An Internal LOB (BLOB/CLOB) is such a value too: OOS_REF names the head chunk of its chain in its LOB file, and
+   * OOS_COPY holds its plain bytes, not the units its chain stores. An empty one is not copied. */
   LOG_SUPPLEMENT_OOS_REF,
   LOG_SUPPLEMENT_OOS_COPY,
   /* A partial rollback (a statement failure, ROLLBACK TO SAVEPOINT, an aborted system operation) undid the changes

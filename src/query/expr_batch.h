@@ -304,11 +304,13 @@ extern int expr_chunk_push (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXP
 extern int expr_chunk_eval_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR_BATCH_PLAN * plan,
 				    EXPR_BATCH * batch);
 
-/* The representations the plan decodes (their ids, *n of them; NULL and 0 when it decodes no column): a page's
- * visible record of another one ends the chunk before it (heap_page_collect_visible ()).  The first is the one the
- * plan was built from; the scan adds the ones it meets with expr_batch_plan_learn_repr (): NO_ERROR when the plan
- * decodes that representation (its columns and keys sit in it with the same type and domain), ER_FAILED when it
- * does not (no error set); the row path takes a page from a record of a representation it cannot learn. */
+/* The representations the plan decodes (their ids, *n of them; NULL and 0 when no attribute cache reads the rows): a
+ * page's visible record of another one ends the chunk before it (heap_page_collect_visible ()).  The first is the
+ * one the plan was built from (the attribute caches' last); the scan adds the ones it meets with
+ * expr_batch_plan_learn_repr (): NO_ERROR when the plan decodes that representation (its columns and keys sit in it
+ * with the same type and domain) and the representation cache holds it until the plan is freed, ER_FAILED when not
+ * (no error set); the row path takes a page from a record of a representation it cannot learn.  So reading a
+ * collected row never fetches a representation, whose class record fix may let the rows' page go (CBRD-29127). */
 extern const REPR_ID *expr_batch_plan_repids (const EXPR_BATCH_PLAN * plan, int *n);
 extern int expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REPR_ID repid);
 
@@ -316,12 +318,14 @@ extern int expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN 
  * version the page does not hold (EXPR_BATCH_WHY_OFF_PAGE).  Counting the pages, the plan gives up on the scan
  * when the row path keeps taking them for the plan's own declines: expr_batch_plan_gave_up () is true from then on,
  * and the scan's remaining pages go to the row path without a batch try. */
-#define EXPR_BATCH_WHY_OFF_PAGE "a record whose visible version is not on the page (relocated, overflow, or in the log)"
+#define EXPR_BATCH_WHY_OFF_PAGE "visible version off the page"
 extern void expr_batch_plan_note_page (EXPR_BATCH_PLAN * plan, bool fallback, bool off_page);
 extern bool expr_batch_plan_gave_up (const EXPR_BATCH_PLAN * plan);
 /* why the last chunk went to the row path, or NULL */
 extern const char *expr_batch_fallback_why (const EXPR_BATCH_PLAN * plan);
 extern void expr_batch_dump (FILE * fp, const EXPR_BATCH_PLAN * plan, const char *why_not, int indent);
+/* the plan's shape for the trace's plan section (SCAN_BATCH_SHAPE, scan_manager.h) */
+extern void expr_batch_plan_shape (const EXPR_BATCH_PLAN * plan, struct scan_batch_shape *shape);
 
 /* A plan kept between two opens of the same scan (SCAN_BATCH_KEEP, scan_manager.h).  reset: the chunk's per-scan
  * state (its lines stay); reset_scan: the plan's per-scan state -- the trace's page counts, the give-up, the last
