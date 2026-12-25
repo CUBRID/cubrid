@@ -5622,6 +5622,7 @@ struct qo_gbp_env
   QO_GBP_MASK edge[QO_GBP_MAX_SPECS];	/* tables joined to each by an equality in the WHERE or an ON */
   bool args_null_strict;	/* every aggregate argument is NULL when one of its columns is */
   bool has_groupby_num;		/* groupby_num () counts the groups of the block */
+  QO_GBP_MASK stats_mask;	/* tables whose statistics were compared with those of the server */
 };
 
 typedef struct qo_gbp_walk QO_GBP_WALK;
@@ -5680,7 +5681,8 @@ static PT_NODE *qo_gbp_replace_name_pre (PARSER_CONTEXT * parser, PT_NODE * node
 static PT_NODE *qo_gbp_relocate_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *qo_gbp_transform (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, bool remove_group_by);
 static bool qo_gbp_is_lookup (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, int t);
-static CLASS_STATS *qo_gbp_class_stats (PT_NODE * spec);
+static SM_CLASS *qo_gbp_class_with_stats (QO_GBP_ENV * env, int k);
+static CLASS_STATS *qo_gbp_class_stats (QO_GBP_ENV * env, int k);
 static double qo_gbp_column_ndv (QO_GBP_ENV * env, PT_NODE * name);
 static double qo_gbp_term_selectivity (QO_GBP_ENV * env, PT_NODE * term);
 static double qo_gbp_table_selectivity (PARSER_CONTEXT * parser, QO_GBP_ENV * env, int k);
@@ -7608,21 +7610,54 @@ qo_gbp_is_lookup (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, 
 }
 
 /*
- * qo_gbp_class_stats () - the statistics of the class a spec reads, NULL when it has none
+ * qo_gbp_class_with_stats () - the class table k of the block reads, with its statistics; NULL when it has none
+ *
+ * Note: sm_get_class_with_statistics () asks the server at each call whether the statistics changed, and frees the ones
+ *	 a caller may still hold when they did. The rewrite looks at a table several times, so it asks once for each class
+ *	 and takes the copy that check left afterwards. A copy that was decached since is read again.
  */
-static CLASS_STATS *
-qo_gbp_class_stats (PT_NODE * spec)
+static SM_CLASS *
+qo_gbp_class_with_stats (QO_GBP_ENV * env, int k)
 {
-  DB_OBJECT *classop = NULL;
-  SM_CLASS *smclass;
+  DB_OBJECT *classop = NULL, *other = NULL;
+  SM_CLASS *smclass = NULL;
+  int i;
 
-  PT_SPEC_GET_DB_OBJECT (spec, classop);
+  PT_SPEC_GET_DB_OBJECT (env->specs[k], classop);
   if (classop == NULL)
     {
       return NULL;
     }
 
-  smclass = sm_get_class_with_statistics (classop);
+  for (i = 0; i < env->nspecs; i++)
+    {
+      if (!(env->stats_mask & QO_GBP_BIT (i)))
+	{
+	  continue;
+	}
+      PT_SPEC_GET_DB_OBJECT (env->specs[i], other);
+      if (other == classop)
+	{
+	  if (au_fetch_class (classop, &smclass, AU_FETCH_READ, AU_SELECT) == NO_ERROR && smclass->stats != NULL)
+	    {
+	      return smclass;
+	    }
+	  break;
+	}
+    }
+
+  env->stats_mask |= QO_GBP_BIT (k);
+  return sm_get_class_with_statistics (classop);
+}
+
+/*
+ * qo_gbp_class_stats () - the statistics of the class table k of the block reads, NULL when it has none
+ */
+static CLASS_STATS *
+qo_gbp_class_stats (QO_GBP_ENV * env, int k)
+{
+  SM_CLASS *smclass = qo_gbp_class_with_stats (env, k);
+
   if (smclass == NULL || smclass->stats == NULL || smclass->stats->heap_num_objects <= 0
       || smclass->stats->attr_stats == NULL)
     {
@@ -7643,7 +7678,7 @@ qo_gbp_column_ndv (QO_GBP_ENV * env, PT_NODE * name)
   int k, j, attr_id;
 
   k = qo_gbp_spec_index (env, name->info.name.spec_id);
-  if (k < 0 || (stats = qo_gbp_class_stats (env->specs[k])) == NULL)
+  if (k < 0 || (stats = qo_gbp_class_stats (env, k)) == NULL)
     {
       return 0.0;
     }
@@ -7820,12 +7855,12 @@ qo_gbp_column_histogram (QO_GBP_ENV * env, PT_NODE * name)
       return NULL;
     }
   PT_SPEC_GET_DB_OBJECT (env->specs[k], classop);
-  if (classop == NULL || qo_gbp_class_stats (env->specs[k]) == NULL)
+  if (classop == NULL || qo_gbp_class_stats (env, k) == NULL)
     {
       return NULL;
     }
 
-  smclass = sm_get_class_with_statistics (classop);
+  smclass = qo_gbp_class_with_stats (env, k);
   if (smclass == NULL)
     {
       return NULL;
@@ -7913,7 +7948,7 @@ qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK clo
 	    }
 	  ndv_k = qo_gbp_column_ndv (env, a);
 	  ndv_c = qo_gbp_column_ndv (env, b);
-	  stats = qo_gbp_class_stats (env->specs[k]);
+	  stats = qo_gbp_class_stats (env, k);
 	  if (ndv_k < 1.0 || ndv_c < 1.0 || stats == NULL)
 	    {
 	      /* a table without statistics may be a small one: unknown is taken as no gain, as for C */
@@ -7991,7 +8026,7 @@ qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmas
     {
       if (cmask & QO_GBP_BIT (k))
 	{
-	  stats = qo_gbp_class_stats (env->specs[k]);
+	  stats = qo_gbp_class_stats (env, k);
 	  if (stats == NULL)
 	    {
 	      return false;

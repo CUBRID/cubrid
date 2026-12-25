@@ -8199,6 +8199,7 @@ stx_build_aggregate_type (THREAD_ENTRY * thread_p, char *ptr, AGGREGATE_TYPE * a
   assert (ptr != NULL && aggregate != NULL);
 
   /* server-side runtime state, never part of the stream */
+  aggregate->is_answered = false;
   aggregate->distinct_mem = false;
   aggregate->distinct_listed = false;
   aggregate->distinct_cnt = 0;

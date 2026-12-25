@@ -355,7 +355,7 @@ static void print_value (FIELD_NAME name, const void *value, FIELD_TYPE type);
 static int get_num_monitor_items (MONITOR_TYPE mnt_type, T_SHM_PROXY * shm_proxy_p);
 static const char *get_access_mode_string (T_ACCESS_MODE_VALUE mode, int replica_only_flag);
 static const char *get_sql_log_mode_string (T_SQL_LOG_MODE_VALUE mode);
-static const char *get_status_string (T_APPL_SERVER_INFO * as_info_p, char appl_server);
+static const char *get_status_string (char uts_status, char con_status, const char *log_msg, char appl_server);
 #if defined (GET_PSINFO) || defined (WINDOWS)
 static void get_cpu_usage_string (char *buf_p, float usage);
 #endif
@@ -996,6 +996,9 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
   char buf[256];
 #endif
   int shard_flag = shm_appl->shard_flag;
+  char uts_status;
+  char con_status;
+  char log_msg[SHM_LOG_MSG_SIZE];
 
   if (shm_appl->shard_flag == ON)
     {
@@ -1013,15 +1016,24 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
       return;
     }
 
+  /* the CAS and the broker change these while this prints the row: the CAS writes log_msg when a request
+   * starts and clears log_msg[0] when it ends, and uts_status changes when a client connects or disconnects.
+   * the -l filter, the STATUS of the row and the SQL line under it are all made from these, so read each of
+   * them once.  printf measures a string before it copies it, so a byte of log_msg cleared in between would
+   * reach the output as a NUL byte, and grep would read the whole status as binary data: copy log_msg. */
+  uts_status = as_info_p->uts_status;
+  con_status = as_info_p->con_status;
+  strncpy_bufsize (log_msg, as_info_p->log_msg);
+
   if (last_access_sec > 0)
     {
-      if (as_info_p->uts_status != UTS_STATUS_BUSY || current_time - as_info_p->last_access_time < last_access_sec)
+      if (uts_status != UTS_STATUS_BUSY || current_time - as_info_p->last_access_time < last_access_sec)
 	{
 	  return;
 	}
 
-      if (as_info_p->uts_status == UTS_STATUS_BUSY && IS_APPL_SERVER_TYPE_CAS (shm_br->br_info[br_index].appl_server)
-	  && as_info_p->con_status == CON_STATUS_OUT_TRAN)
+      if (uts_status == UTS_STATUS_BUSY && IS_APPL_SERVER_TYPE_CAS (shm_br->br_info[br_index].appl_server)
+	  && con_status == CON_STATUS_OUT_TRAN)
 	{
 	  return;
 	}
@@ -1072,7 +1084,8 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
   psize = getsize (as_info_p->pid);
   print_value (FIELD_PSIZE, &psize, FIELD_T_INT);
 #endif
-  print_value (FIELD_STATUS, get_status_string (as_info_p, shm_br->br_info[br_index].appl_server), FIELD_T_STRING);
+  print_value (FIELD_STATUS, get_status_string (uts_status, con_status, log_msg, shm_br->br_info[br_index].appl_server),
+	       FIELD_T_STRING);
 
 #ifdef GET_PSINFO
   get_psinfo (as_info_p->pid, &proc_info);
@@ -1099,7 +1112,7 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
       /* these strings change while this prints them: the CAS clears the first byte of the database name and host
        * when it disconnects from the database, and that of the driver version when a client connects, before it
        * writes the new value, and the broker clears the database name and host when it restarts the CAS.
-       * print copies, as for log_msg below. */
+       * print copies, as for log_msg above. */
       strncpy_bufsize (database_name, as_info_p->database_name);
       strncpy_bufsize (database_host, as_info_p->database_host);
       strncpy_bufsize (driver_version, as_info_p->driver_version);
@@ -1177,14 +1190,8 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
       print_value (FIELD_REPLACE_FALLBACK, &qr_fallback, FIELD_T_INT64);
     }
   print_newline ();
-  if (as_info_p->uts_status == UTS_STATUS_BUSY)
+  if (uts_status == UTS_STATUS_BUSY)
     {
-      char log_msg[SHM_LOG_MSG_SIZE];
-
-      /* the CAS rewrites log_msg while this prints it: it clears log_msg[0] when a request ends.
-       * printf measures the string before it copies it, so a byte cleared in between would reach the
-       * output as a NUL byte, and grep would read the whole status as binary data.  print a copy. */
-      strncpy_bufsize (log_msg, as_info_p->log_msg);
       str_out ("SQL: %s", log_msg);
       print_newline ();
     }
@@ -3201,19 +3208,19 @@ get_access_mode_string (T_ACCESS_MODE_VALUE mode, int replica_only_flag)
 }
 
 static const char *
-get_status_string (T_APPL_SERVER_INFO * as_info_p, char appl_server)
+get_status_string (char uts_status, char con_status, const char *log_msg, char appl_server)
 {
-  assert (as_info_p != NULL);
+  assert (log_msg != NULL);
 
-  if (as_info_p->uts_status == UTS_STATUS_BUSY)
+  if (uts_status == UTS_STATUS_BUSY)
     {
       if (IS_APPL_SERVER_TYPE_CAS (appl_server))
 	{
-	  if (as_info_p->con_status == CON_STATUS_OUT_TRAN)
+	  if (con_status == CON_STATUS_OUT_TRAN)
 	    {
 	      return "CLOSE_WAIT";
 	    }
-	  else if (as_info_p->log_msg[0] == '\0')
+	  else if (log_msg[0] == '\0')
 	    {
 	      return "CLIENT_WAIT";
 	    }
@@ -3228,16 +3235,16 @@ get_status_string (T_APPL_SERVER_INFO * as_info_p, char appl_server)
 	}
     }
 #if defined(WINDOWS)
-  else if (as_info_p->uts_status == UTS_STATUS_BUSY_WAIT)
+  else if (uts_status == UTS_STATUS_BUSY_WAIT)
     {
       return "BUSY";
     }
 #endif
-  else if (as_info_p->uts_status == UTS_STATUS_RESTART)
+  else if (uts_status == UTS_STATUS_RESTART)
     {
       return "INITIALIZE";
     }
-  else if (as_info_p->uts_status == UTS_STATUS_CON_WAIT)
+  else if (uts_status == UTS_STATUS_CON_WAIT)
     {
       return "CON WAIT";
     }
