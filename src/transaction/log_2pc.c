@@ -2781,6 +2781,16 @@ log_2pc_recovery_analysis_record (THREAD_ENTRY * thread_p, LOG_RECTYPE record_ty
       /* Skip over this log record types */
       break;
 
+    case LOG_SYSOP_ATOMIC_START:
+    case LOG_DUMMY_OVF_RECORD:
+    case LOG_DUMMY_GENERIC:
+    case LOG_SUPPLEMENTAL_INFO:
+    case LOG_DUMMY_OOS_RECORD:
+    case LOG_DUMMY_WSET_LABEL:
+      /* Skip over these too. A prepared branch that crashed in the middle of its rollback has such records after its
+       * LOG_2PC_PREPARE: for instance, undoing a page allocation logs LOG_SYSOP_ATOMIC_START. */
+      break;
+
     case LOG_UNDOREDO_DATA:
     case LOG_DIFF_UNDOREDO_DATA:
     case LOG_UNDO_DATA:
