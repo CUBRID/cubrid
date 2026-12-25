@@ -3160,8 +3160,27 @@ csql_exit_session (int error, bool exit_flag)
 
       if (commit_on_shutdown && db_commit_transaction () < 0)
 	{
+	  csql_Error_code = CSQL_ERR_SQL_ERROR;
 	  nonscr_display_error (csql_Scratch_text, SCRATCH_TEXT_LEN);
 	  error = 1;
+	}
+    }
+
+  /* a prepared transaction is left to its coordinator, as at the shutdown */
+  if (prm_commit_on_shutdown && db_commit_is_needed () && !tran_is_2pc_prepared ())
+    {
+      /* here, because db_shutdown () cannot tell that its commit found no memory and was rolled back. Another error can
+       * come after the commit, as of an AFTER COMMIT trigger. */
+      if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  csql_Error_code = CSQL_ERR_SQL_ERROR;
+	  nonscr_display_error (csql_Scratch_text, SCRATCH_TEXT_LEN);
+	  error = 1;
+	}
+      if (db_commit_is_needed ())
+	{
+	  /* a commit that failed before it reached the server is not tried again by db_shutdown () */
+	  db_abort_transaction ();
 	}
     }
 
