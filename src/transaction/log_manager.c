@@ -429,6 +429,7 @@ static const LOG_LSA cdc_Null_lsa = LSA_INITIALIZER;
 static std::unordered_map<INT64, bool> cdc_Lob_file_kinds;
 /* *INDENT-ON* */
 static void cdc_lob_out_set_dml_logs_from (const LOG_LSA * record_lsa, const LOG_LSA * lsa);
+static void cdc_lob_out_forget_dml_logs_before (const LOG_LSA * kept_lsa);
 static void cdc_lob_out_clear (void);
 static void cdc_lob_out_arm (const LOG_LSA * next_lsa, LOG_LSA * keep_lsa);
 static void cdc_lob_out_drop_unarmed (void);
@@ -12746,6 +12747,8 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	    {
 	      rebuild_from_lsa = cdc_Gl.producer.pending_rebuild_from_lsa;
 	    }
+	  cdc_lob_out_forget_dml_logs_before (LSA_ISNULL (&rebuild_from_lsa) ? &cdc_Gl.producer.next_extraction_lsa
+					      : &rebuild_from_lsa);
 	  cdc_Gl.producer.is_reset_process_lsa = false;
 	}
 
@@ -15728,6 +15731,23 @@ cdc_lob_out_set_dml_logs_from (const LOG_LSA * record_lsa, const LOG_LSA * lsa)
     }
   LSA_COPY (&cdc_Lob_out.dml_record_lsa, record_lsa);
   LSA_COPY (&cdc_Lob_out.dml_logs_from, lsa);
+}
+
+/*
+ * cdc_lob_out_forget_dml_logs_before - Forget where the logs of the DML read last begin, if that is not kept
+ *
+ *   kept_lsa(in): the oldest log kept for the position the producer moves to
+ *
+ * NOTE: That DML may be read again from the new position, and would ask to keep a log that may be gone.
+ */
+static void
+cdc_lob_out_forget_dml_logs_before (const LOG_LSA * kept_lsa)
+{
+  if (LSA_LT (&cdc_Lob_out.dml_logs_from, kept_lsa))
+    {
+      LSA_SET_NULL (&cdc_Lob_out.dml_record_lsa);
+      LSA_SET_NULL (&cdc_Lob_out.dml_logs_from);
+    }
 }
 
 /*
