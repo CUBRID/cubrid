@@ -1035,8 +1035,13 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 	  // dead-ended. not reach here
 	  return false;
 	}
-      /* the restored volumes are now on disk with the log replayed */
-      log_Gl.hdr.is_restore_incomplete = 0;
+      /* the restored volumes are now on disk with the log replayed. without the checkpoint, a restart would redo the
+       * log again at the logged paths, not in the directory restoredb -u moved the volumes to: keep the mark until
+       * log_run_deferred_restart_checkpoint () or log_final () moves the redo point */
+      if (chkpt_done || !log_Rcv_is_volume_relocation)
+	{
+	  log_Gl.hdr.is_restore_incomplete = 0;
+	}
     }
   logpb_flush_header (thread_p);
 

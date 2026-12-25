@@ -1402,6 +1402,7 @@ disk_rv_redo_dboutside_newvol (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   const char *vol_label;
   char relocated_label[PATH_MAX];
   int vdes;
+  static VOLID redo_created_volid = NULL_VOLID;	/* the last volume this function created; the redo of it is serial */
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->data;
   /* restoredb -u creates the volume in the directory of the restored database, not at the logged path */
@@ -1431,6 +1432,21 @@ disk_rv_redo_dboutside_newvol (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 	  return error_code;
 	}
       (void) pgbuf_invalidate_all (thread_p, vhdr->volid);
+      redo_created_volid = vhdr->volid;
+    }
+  else if (vhdr->volid == redo_created_volid && vdes == fileio_get_volume_descriptor (vhdr->volid))
+    {
+      /* the redo created this file for an earlier volume of the same id and name, whose creation was then undone. make
+       * it as big as this volume needs; nothing to do when it already is. a volume that was there before the redo has
+       * its size, which an undone creation in the log must not change */
+      error_code = fileio_expand_to (thread_p, vhdr->volid, DISK_SECTS_NPAGES (vhdr->nsect_total),
+				     DB_PERMANENT_VOLTYPE);
+      if (error_code != NO_ERROR)
+	{
+	  /* the redo of the pages of this volume cannot be applied without them */
+	  ASSERT_ERROR ();
+	  return error_code;
+	}
     }
 
   return NO_ERROR;
