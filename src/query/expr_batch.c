@@ -3805,7 +3805,7 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
 	  /* reads another node's accumulator at finalize: nothing to accumulate */
 	  continue;
 	}
-      /* an aggregate the statistics or an index answered before the scan (agg_optimized) is
+      /* an aggregate the statistics or an index answered before the scan (is_answered) is
        * still planned: the serial consumer skips it, the parallel worker counts it as its
        * row path does (the coordinator takes the workers' sums), so the consumer decides */
       if (agg->flag.min_max_optimized || agg->option == Q_DISTINCT || agg->sort_list != NULL)

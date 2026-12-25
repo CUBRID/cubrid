@@ -76,6 +76,7 @@ typedef enum
   FI_TEST_FILE_IO_FORMAT = 100100,
   FI_TEST_FILE_IO_WRITE_PARTS1 = 100101,
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
+  FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL = 100104,	/* fail the backup of the keys file after its header */
 
   /* PAGE BUFFER (100200 ~ 100299) */
   FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
@@ -160,6 +161,11 @@ typedef enum
 								 * that finds the page treats it as if the BCB mutex
 								 * trylock of the search failed, while the code is
 								 * listed */
+
+  /* MASTER */
+  FI_TEST_MASTER_MONITOR_UNREGISTER_JOB_HOLD = 1200000,	/* (FI_INSERTED only) the server monitor thread of cub_master
+							 * holds an UNREGISTER_SERVER job until the main thread stops
+							 * the monitor thread */
 
   /* etc .... */
 
