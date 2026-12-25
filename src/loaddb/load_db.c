@@ -2324,7 +2324,8 @@ ldr_find_pk_owner (MOP parent_mop, MOP &owner_mop)
  * Note: the query accepts what the check of an INSERT accepts (locator_check_foreign_key): a key with a NULL column,
  *       and a key of any class that shares the primary key index. The index is forced, so that a parent without
  *       statistics is not scanned once for each row. The subquery becomes the inner of a nested loop anti join, which
- *       reads only the partition of the key when the parent is partitioned; a subquery left as it is reads them all.
+ *       reads only one partition of a partitioned parent for each row when the partitioning key is an integer or a
+ *       date column; a subquery left as it is reads all of them.
  */
 static int
 ldr_make_fk_check (SM_CLASS *child, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check)
