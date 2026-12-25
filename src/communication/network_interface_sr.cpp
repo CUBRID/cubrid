@@ -1267,7 +1267,7 @@ slocator_notify_isolation_incons (THREAD_ENTRY *thread_p, unsigned int rid, char
 {
   LC_COPYAREA *copy_area;
   char *ptr;
-  int success;
+  int more_synch;
   OR_ALIGNED_BUF (NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *desc_ptr = NULL;
@@ -1277,18 +1277,15 @@ slocator_notify_isolation_incons (THREAD_ENTRY *thread_p, unsigned int rid, char
   int num_objs = 0;
 
   copy_area = NULL;
-  success = xlocator_notify_isolation_incons (thread_p, &copy_area);
-  if (success != NO_ERROR)
-    {
-      (void) return_error_to_client (thread_p, rid);
-    }
+  /* this is not an error code: there may be more objects to notify of */
+  more_synch = xlocator_notify_isolation_incons (thread_p, &copy_area) ? 1 : 0;
 
   if (copy_area != NULL)
     {
       if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
-				 success != NO_ERROR, &num_objs) != NO_ERROR)
+				 false, &num_objs) != NO_ERROR)
 	{
-	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	  more_synch = 0;
 	}
     }
   else
@@ -1305,7 +1302,7 @@ slocator_notify_isolation_incons (THREAD_ENTRY *thread_p, unsigned int rid, char
   ptr = or_pack_int (ptr, desc_size);
   ptr = or_pack_int (ptr, content_size);
 
-  ptr = or_pack_int (ptr, success);
+  ptr = or_pack_int (ptr, more_synch);
 
   if (copy_area == NULL)
     {
@@ -1691,7 +1688,7 @@ void
 slocator_repl_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   int size = 0, packed_size = 0;
-  int success;
+  int success = NO_ERROR;
   LC_COPYAREA *copy_area = NULL, *reply_copy_area = NULL;
   char *ptr;
   int csserror;
@@ -1842,7 +1839,10 @@ slocator_repl_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 reply_error:
   /* every packet of this request was read; a failed allocation has set the error */
   assert (er_errid () != NO_ERROR);
-  success = er_errid ();
+  if (success == NO_ERROR || success == ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+    {
+      success = er_errid ();
+    }
   ptr = or_pack_int (reply, 0);
   ptr = or_pack_int (ptr, 0);
   ptr = or_pack_int (ptr, 0);
@@ -2156,6 +2156,22 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
       /* Send sizes of databuffer and copy area (descriptor + content) */
 
       send_size = locator_pack_lockset (lockset, first_call, false);
+      if (send_size == 0)
+	{
+	  /* the client cannot see its progress without the lockset and would wait for more replies */
+	  if (success == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) lockset->packed_size);
+	      (void) return_error_to_client (thread_p, rid);
+	      success = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  if (lockset->packed != NULL)
+	    {
+	      locator_free_packed (lockset->packed, lockset->packed_size);
+	      lockset->packed = NULL;
+	      lockset->packed_size = 0;
+	    }
+	}
 
       packed = lockset->packed;
       packed_size = lockset->packed_size;
@@ -2215,7 +2231,7 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 	}
       first_call = false;
     }
-  while (copy_area && lockset
+  while (success == NO_ERROR && copy_area && lockset
 	 && ((lockset->num_classes_of_reqobjs > lockset->num_classes_of_reqobjs_processed)
 	     || (lockset->num_reqobjs > lockset->num_reqobjs_processed)));
   if (lockset)
@@ -2289,7 +2305,11 @@ slocator_fetch_all_reference_lockset (THREAD_ENTRY *thread_p, unsigned int rid, 
 
       if (!packed)
 	{
-	  (void) return_error_to_client (thread_p, rid);
+	  if (success == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) packed_size);
+	      (void) return_error_to_client (thread_p, rid);
+	    }
 	  success = ER_FAILED;
 	}
     }
@@ -8574,9 +8594,12 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
       /* lock the object common for RR transactions. This is used in ALTER TABLE ADD COLUMN NOT NULL scenarios */
       if (xtran_lock_rep_read (thread_p, (LOCK) lock_rr_tran) != NO_ERROR)
 	{
+	  if (allfind == LC_CLASSNAME_EXIST)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	    }
 	  /* the client takes LC_CLASSNAME_EXIST to mean that it holds this lock */
 	  allfind = LC_CLASSNAME_ERROR;
-	  (void) return_error_to_client (thread_p, rid);
 	}
     }
 
@@ -8589,7 +8612,11 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
 
       if (!packed)
 	{
-	  (void) return_error_to_client (thread_p, rid);
+	  if (allfind == LC_CLASSNAME_EXIST)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) packed_size);
+	      (void) return_error_to_client (thread_p, rid);
+	    }
 	  allfind = LC_CLASSNAME_ERROR;
 	}
     }
@@ -8762,6 +8789,22 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
       /* Send sizes of databuffer and copy area (descriptor + content) */
 
       send_size = locator_pack_lockhint (lockhint, first_call);
+      if (send_size == 0)
+	{
+	  /* the client cannot see its progress without the lockhint and would wait for more replies */
+	  if (success == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) lockhint->packed_size);
+	      (void) return_error_to_client (thread_p, rid);
+	      success = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  if (lockhint->packed != NULL)
+	    {
+	      locator_free_packed (lockhint->packed, lockhint->packed_size);
+	      lockhint->packed = NULL;
+	      lockhint->packed_size = 0;
+	    }
+	}
 
       packed = lockhint->packed;
       packed_size = lockhint->packed_size;
@@ -8802,7 +8845,7 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	}
       first_call = false;
     }
-  while (copy_area && lockhint && ((lockhint->num_classes > lockhint->num_classes_processed)));
+  while (success == NO_ERROR && copy_area && lockhint && ((lockhint->num_classes > lockhint->num_classes_processed)));
 
   if (lockhint)
     {
