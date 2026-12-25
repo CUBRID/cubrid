@@ -62,6 +62,8 @@ const char *LOAD_INDEX_MIN_SORT_BUFFER_PAGES_STRING = "8192";
 const char *LOADDB_LOG_FILENAME_SUFFIX = "loaddb.log";
 const int LOAD_MAX_REPORTED_FK_ROWS = 10;	/* the violating rows of a foreign key whose keys are printed */
 const int LOAD_FK_CHECK_LOCK_WAIT_MSECS = 1000;
+/* how the rows that violate a foreign key are selected (ldr_make_fk_check) */
+const char LOAD_FK_CHECK_SELECT[] = "SELECT /*+ RECOMPILE ORDERED USE_NL */ ";
 
 using namespace cubload;
 
@@ -2320,8 +2322,9 @@ ldr_find_pk_owner (MOP parent_mop, MOP &owner_mop)
  *    check(out):
  *
  * Note: the query accepts what the check of an INSERT accepts (locator_check_foreign_key): a key with a NULL column,
- *       and a key of any class that shares the primary key index. The index is forced and the subquery is kept as it
- *       is, so that a parent without statistics is not scanned once for each row.
+ *       and a key of any class that shares the primary key index. The index is forced, so that a parent without
+ *       statistics is not scanned once for each row. The subquery becomes the inner of a nested loop anti join, which
+ *       reads only the partition of the key when the parent is partitioned; a subquery left as it is reads them all.
  */
 static int
 ldr_make_fk_check (SM_CLASS *child, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check)
@@ -2394,7 +2397,7 @@ ldr_make_fk_check (SM_CLASS *child, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check
 
   check.from = " FROM ";
   ldr_append_table_name (check.from, check.table_name.c_str ());
-  check.from += " " + child_alias + " WHERE " + not_null + "NOT EXISTS (SELECT /*+ NO_UNNEST */ 1 FROM ALL ";
+  check.from += " " + child_alias + " WHERE " + not_null + "NOT EXISTS (SELECT 1 FROM ALL ";
   ldr_append_table_name (check.from, sm_ch_name ((MOBJ) owner));
   check.from += " " + parent_alias + " FORCE INDEX (";
   ldr_append_identifier (check.from, pk->name);
@@ -2505,7 +2508,7 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
 
   db_make_null (&value);
 
-  std::string query = "SELECT /*+ RECOMPILE */ COUNT(*)" + check.from;
+  std::string query = std::string (LOAD_FK_CHECK_SELECT) + "COUNT(*)" + check.from;
   int error = db_execute_internal_query (query.c_str (), NULL, 0, &result);
   if (error < 0)
     {
@@ -2530,7 +2533,7 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
   std::vector<std::string> keys;
   if (check.is_key_shown)
     {
-      query = "SELECT /*+ RECOMPILE */ " + check.columns + check.from + " ORDER BY " + check.columns + " LIMIT "
+      query = LOAD_FK_CHECK_SELECT + check.columns + check.from + " ORDER BY " + check.columns + " LIMIT "
 	      + std::to_string (LOAD_MAX_REPORTED_FK_ROWS);
       error = db_execute_internal_query (query.c_str (), NULL, 0, &result);
       if (error < 0)
