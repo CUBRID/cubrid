@@ -1145,9 +1145,9 @@ boot_remove_temp_volume_found (THREAD_ENTRY * thread_p, VOLID volid, void *args)
  *       count reaches the disk only along with other changes of boot_Db_parm. So after a crash the count on disk
  *       does not tell which temporary volumes exist. Every file in the temporary volume directory that is named as
  *       a temporary volume of this database (fileio_find_volume_temp_ids) is checked, and it is removed if its
- *       header shows a temporary volume of this database, or if it has no header and its name follows the temporary
- *       volumes boot_Db_parm knows (boot_remove_temp_volume_file). If the directory cannot be listed to its end,
- *       every name a temporary volume can have is looked up instead.
+ *       header shows a temporary volume of this database, or if it has no header or is a link and its name follows
+ *       the temporary volumes boot_Db_parm knows (boot_remove_temp_volume_file). If the directory cannot be listed to
+ *       its end, every name a temporary volume can have is looked up instead.
  *       A running server knows every temporary volume it added, so it removes only those, from the lowest identifier
  *       up: if it dies on the way, the names left still run down from LOG_MAX_DBVOLID without a gap.
  *       At restart, a volume beyond the temporary volumes known by boot_Db_parm is notified as unknown.
