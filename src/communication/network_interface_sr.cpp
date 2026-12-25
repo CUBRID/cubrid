@@ -11569,7 +11569,7 @@ ssession_set_session_variables (THREAD_ENTRY *thread_p, unsigned int rid, char *
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
       css_send_abort_to_client (thread_p->conn_entry, rid);
-      goto cleanup;
+      return;			/* the abort is the reply */
     }
 
   /* a packed value takes at least one int, and or_unpack_db_value () must still bound each value by itself */
@@ -12120,7 +12120,7 @@ ssession_drop_session_variables (THREAD_ENTRY *thread_p, unsigned int rid, char 
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
       css_send_abort_to_client (thread_p->conn_entry, rid);
-      goto cleanup;
+      return;			/* the abort is the reply */
     }
 
   /* a packed value takes at least one int, and or_unpack_db_value () must still bound each value by itself */
