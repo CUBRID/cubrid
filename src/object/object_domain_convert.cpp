@@ -6929,6 +6929,11 @@ tp_value_convert_json_scalar_to_char (const DB_VALUE *src, DB_VALUE *target, con
   db_make_null (&scalar);
   if (!tp_json_unwrap_scalar (src, true, &scalar))
     {
+      if (db_json_get_type (db_get_json_document (src)) == DB_JSON_STRING)
+	{
+	  /* no memory for the string: the JSON text would keep its quotes */
+	  return DOMAIN_ERROR;
+	}
       return tp_value_convert_json_to_char (src, target, desired_domain, error);
     }
   TP_DOMAIN_STATUS status = DOMAIN_INCOMPATIBLE;
@@ -6964,6 +6969,11 @@ tp_value_convert_json_scalar_to_varchar (const DB_VALUE *src, DB_VALUE *target, 
   db_make_null (&scalar);
   if (!tp_json_unwrap_scalar (src, true, &scalar))
     {
+      if (db_json_get_type (db_get_json_document (src)) == DB_JSON_STRING)
+	{
+	  /* no memory for the string: the JSON text would keep its quotes */
+	  return DOMAIN_ERROR;
+	}
       return tp_value_convert_json_to_varchar (src, target, desired_domain, error);
     }
   TP_DOMAIN_STATUS status = DOMAIN_INCOMPATIBLE;

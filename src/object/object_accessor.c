@@ -2862,6 +2862,11 @@ check_args (SM_METHOD * method, ARGSTATE * state)
 		    case DOMAIN_OVERFLOW:
 		    case DOMAIN_INCOMPATIBLE:
 		    default:
+		      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+			{
+			  error = ER_OUT_OF_VIRTUAL_MEMORY;
+			  break;
+			}
 		      error = ER_OBJ_ARGUMENT_DOMAIN_CONFLICT;
 		      tp_domain_name (arg->domain, domain1, MAX_DOMAIN_NAME);
 		      tp_value_domain_name (state->values[i], domain2, MAX_DOMAIN_NAME);

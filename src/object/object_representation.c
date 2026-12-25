@@ -94,7 +94,7 @@ static char *or_unpack_var_table_internal (char *ptr, int nvars, OR_VARINFO * va
 
 /*
  * classobj_get_prop - searches a property list for a value with the given name
- *    return: index of the found property, 0 iff not found
+ *    return: index of the found property, 0 if not found, ER_OUT_OF_VIRTUAL_MEMORY if it cannot be told
  *    properties(in): property sequence
  *    name(in): property name
  *    pvalue(out): value container for property value
@@ -158,6 +158,10 @@ classobj_get_prop (DB_SEQ * properties, const char *name, DB_VALUE * pvalue)
     }
 
 error:
+  if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      return error;
+    }
   if (error)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
@@ -4539,7 +4543,13 @@ or_get_set (OR_BUF * buf, TP_DOMAIN * domain)
   if (has_domain)
     {
       /* the domain returned here will be cached */
-      setobj_put_domain (set, or_get_set_domain (buf, domain));
+      set_domain = or_get_set_domain (buf, domain);
+      if (set_domain == NULL && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  setobj_free (set);
+	  return NULL;
+	}
+      setobj_put_domain (set, set_domain);
       /* If this is stored and the caller has supplied one as an argument to this function, they should be the same.
        * Might want to check this here. */
     }
@@ -5094,6 +5104,10 @@ or_get_value (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int expected, 
       /* problems decoding the domain */
       if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
+	  if (expected > 0)
+	    {
+	      buf->ptr = start + expected;	/* the next field */
+	    }
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);

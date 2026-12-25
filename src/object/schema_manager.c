@@ -9786,6 +9786,11 @@ flatten_properties (SM_TEMPLATE * def, SM_TEMPLATE * flat)
 	  cnstr_exists =
 	    classobj_find_prop_constraint (flat->properties, classobj_map_constraint_to_property (c->type), c->name,
 					   &cnstr_val);
+	  if (cnstr_exists < 0)
+	    {
+	      classobj_free_class_constraints (constraints);
+	      return cnstr_exists;
+	    }
 	  if (cnstr_exists)
 	    {
 	      DB_SEQ *local_property;
@@ -11600,7 +11605,8 @@ allocate_disk_structures_index (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRA
   /* Whether we allocated a BTID or not, always write the constraint info back out to the property list.
    * This is where the promotion of attribute name references to ids references happens.
    */
-  if (classobj_put_index (&(class_->properties), con, &(con->index_btid), con->fk_info, NULL, false) != NO_ERROR)
+  error = classobj_put_index (&(class_->properties), con, &(con->index_btid), con->fk_info, NULL, false);
+  if (error != NO_ERROR)
     {
       return error;
     }
@@ -12359,10 +12365,14 @@ save_previous_value (SM_ATTRIBUTE * old, SM_ATTRIBUTE * new_)
     {
       error = pr_clone_value (&old->default_value.original_value, &new_->default_value.original_value);
     }
+  if (error != NO_ERROR)
+    {
+      return error;		/* the template keeps its own expression: it is freed, and the class is not */
+    }
 
   new_->default_value.default_expr = old->default_value.default_expr;
   new_->on_update_default_expr = old->on_update_default_expr;
-  return error;
+  return NO_ERROR;
 }
 
 /*
@@ -16579,6 +16589,11 @@ filter_local_constraints (SM_TEMPLATE * template_, SM_CLASS * super_class)
 	{
 	  /* drop this constraint from the template since it was dropped from the superclass */
 	  found = classobj_get_prop (template_->properties, classobj_map_constraint_to_property (c->type), &oldval);
+	  if (found < 0)
+	    {
+	      error = found;
+	      goto cleanup;
+	    }
 	  if (found == 0)
 	    {
 	      ERROR1 (error, ER_SM_CONSTRAINT_NOT_FOUND, c->name);
@@ -16598,7 +16613,13 @@ filter_local_constraints (SM_TEMPLATE * template_, SM_CLASS * super_class)
 
 	  db_make_sequence (&newval, seq);
 
-	  classobj_put_prop (template_->properties, classobj_map_constraint_to_property (c->type), &newval);
+	  found = classobj_put_prop (template_->properties, classobj_map_constraint_to_property (c->type), &newval);
+	  if (found < 0)
+	    {
+	      error = found;
+	      db_make_null (&oldval);	/* its sequence is in newval */
+	      goto cleanup;
+	    }
 
 	  pr_clear_value (&oldval);
 	  pr_clear_value (&newval);

@@ -994,7 +994,13 @@ ws_rehash_vmop (MOP mop, MOBJ classobj, DB_VALUE * newkey)
     {
       for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
 	{
-	  if ((att->flags & SM_ATTFLAG_VID) && (classobj_get_prop (att->properties, SM_PROPERTY_VID_KEY, &val)))
+	  int prop_index =
+	    (att->flags & SM_ATTFLAG_VID) ? classobj_get_prop (att->properties, SM_PROPERTY_VID_KEY, &val) : 0;
+	  if (prop_index < 0)
+	    {
+	      return false;
+	    }
+	  if (prop_index > 0)
 	    {
 	      att_seq_val = db_get_int (&val);
 	      if (att_seq_val == key_index)

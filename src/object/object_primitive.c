@@ -7288,12 +7288,14 @@ mr_data_readmem_set (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
 	}
       else
 	{
+	  char *start = buf->ptr;
 	  set = or_get_set (buf, domain);
-	  if (set != NULL)
+	  *mem = set;
+	  if (set == NULL && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
-	      *mem = set;
+	      buf->ptr = (size > 0) ? start + size : buf->ptr;	/* the next attribute */
 	    }
-	  else
+	  else if (set == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_CORRUPTED, 0);
 	      assert (false);
@@ -7323,7 +7325,8 @@ mr_data_readval_set (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 	    }
 	  else
 	    {
-	      return ER_FAILED;
+	      ASSERT_ERROR_AND_SET (rc);
+	      return rc;
 	    }
 	}
       else
@@ -7354,17 +7357,21 @@ mr_data_readval_set (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 	}
       else if (copy)
 	{
+	  char *start = buf->ptr;
 	  set = or_get_set (buf, domain);
 	  if (set == NULL)
 	    {
-	      return ER_FAILED;
+	      ASSERT_ERROR_AND_SET (rc);
+	      buf->ptr = (size > 0) ? start + size : buf->ptr;	/* the next attribute */
+	      return rc;
 	    }
 	  else
 	    {
 	      ref = setobj_get_reference (set);
 	      if (ref == NULL)
 		{
-		  return ER_FAILED;
+		  ASSERT_ERROR_AND_SET (rc);
+		  return rc;
 		}
 	      else
 		{
@@ -7391,7 +7398,8 @@ mr_data_readval_set (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 	  ref = set_make_reference ();
 	  if (ref == NULL)
 	    {
-	      return ER_FAILED;
+	      ASSERT_ERROR_AND_SET (rc);
+	      return rc;
 	    }
 	  else
 	    {
@@ -16029,10 +16037,12 @@ mr_data_readmem_json (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
       return;
     }
 
+  char *start = buf->ptr;
   rc = db_json_deserialize (buf, json->document);
   if (rc != NO_ERROR)
     {
       ASSERT_ERROR ();
+      buf->ptr = start + size;	/* the next attribute */
       db_json_delete_doc (json->document);
     }
 }
@@ -16171,10 +16181,12 @@ mr_data_readval_json (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int si
       return NO_ERROR;
     }
 
+  char *start = buf->ptr;
   rc = db_json_deserialize (buf, doc);
   if (rc != NO_ERROR)
     {
       ASSERT_ERROR ();
+      buf->ptr = (size > 0) ? start + size : buf->ptr;	/* the next attribute */
       return rc;
     }
 

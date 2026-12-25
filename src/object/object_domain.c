@@ -1242,6 +1242,7 @@ tp_domain_copy_enumeration (DB_ENUMERATION * dest, const DB_ENUMERATION * src)
   if (dest->elements == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, src->count * sizeof (DB_ENUM_ELEMENT));
+      dest->count = 0;
       return ER_FAILED;
     }
 
@@ -1288,6 +1289,7 @@ error_return:
 	}
       free_and_init (dest->elements);
     }
+  dest->count = 0;
 
   return error;
 }
@@ -1395,8 +1397,10 @@ tp_domain_copy (const TP_DOMAIN * domain, bool check_cache)
   return first;
 
 error:
-  for (d = first; d != NULL; d = d->next)
+  tp_domain_free (new_domain);	/* not in the list yet */
+  for (d = first; d != NULL; d = last)
     {
+      last = d->next;
       tp_domain_free (CONST_CAST (TP_DOMAIN *, d));
     }
   return NULL;
@@ -3564,6 +3568,10 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
       if (set != NULL)
 	{
 	  domain = set_get_domain (set);
+	  if (domain == NULL)
+	    {
+	      return NULL;
+	    }
 	  /* handle case of incomplete set domain: build full domain */
 	  if (domain->setdomain == NULL || tp_domain_check (domain, val, TP_EXACT_MATCH) != DOMAIN_COMPATIBLE)
 	    {
@@ -6411,17 +6419,31 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 	       * read it, so it and its element domains are unlinked on the stack, not in place */
 	      curr_set_dom = tp_domain_resolve_value ((DB_VALUE *) src, NULL);
 
+	      if (curr_set_dom == NULL)
+		{
+		  ASSERT_ERROR ();
+		  pr_clear_value (&src_replacement);
+		  return DOMAIN_ERROR;
+		}
+
 	      /* copy only parent collection domain */
 	      one = *curr_set_dom;
 	      one.next = NULL;
 	      one.setdomain = NULL;
 	      p_tmp_desired_domain = tp_domain_copy (&one, false);
-	      for (elem_dom = curr_set_dom->setdomain; elem_dom != NULL; elem_dom = elem_dom->next)
+	      for (elem_dom = curr_set_dom->setdomain; p_tmp_desired_domain != NULL && elem_dom != NULL;
+		   elem_dom = elem_dom->next)
 		{
 		  /* create a new domain from this */
 		  one = *elem_dom;
 		  one.next = NULL;
 		  new_elem_dom = tp_domain_copy (&one, false);
+		  if (new_elem_dom == NULL)
+		    {
+		      tp_domain_free (p_tmp_desired_domain);
+		      p_tmp_desired_domain = NULL;
+		      break;
+		    }
 
 		  if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (elem_dom)) || TP_DOMAIN_TYPE (elem_dom) == DB_TYPE_CLOB)
 		    {
@@ -6431,6 +6453,13 @@ tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN *
 		    }
 
 		  tp_domain_add (&(p_tmp_desired_domain->setdomain), new_elem_dom);
+		}
+
+	      if (p_tmp_desired_domain == NULL)
+		{
+		  ASSERT_ERROR ();
+		  pr_clear_value (&src_replacement);
+		  return DOMAIN_ERROR;
 		}
 
 	      desired_domain = tp_domain_cache (p_tmp_desired_domain);
@@ -7475,6 +7504,10 @@ tp_value_compare_with_error (const DB_VALUE * value1, const DB_VALUE * value2, i
 
 	      if (result == DB_UNK)
 		{
+		  if (can_compare != NULL && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      *can_compare = false;
+		    }
 		  /* safe guard */
 		  if (pr_type->id == DB_TYPE_MIDXKEY)
 		    {
@@ -8234,6 +8267,12 @@ tp_infer_common_domain (TP_DOMAIN * arg1, TP_DOMAIN * arg2)
     {
       common_type = DB_TYPE_VARCHAR;
       target_domain = db_type_to_db_domain (common_type);
+    }
+
+  if (target_domain == NULL)
+    {
+      ASSERT_ERROR ();
+      return NULL;
     }
 
   if (need_to_domain_update)

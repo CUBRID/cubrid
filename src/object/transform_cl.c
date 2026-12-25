@@ -1901,6 +1901,7 @@ static DB_LIST *
 get_substructure_set (OR_BUF * buf, LREADER reader, int expected)
 {
   DB_LIST *list, *obj;
+  char *start = buf->ptr;
   int count, i;
 
   /* handle NULL case, variable width will be zero */
@@ -1924,6 +1925,7 @@ get_substructure_set (OR_BUF * buf, LREADER reader, int expected)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	    }
+	  buf->ptr = start + expected;	/* the next field; disk_to_class () fails after it */
 	  return NULL;
 	}
     }
@@ -2040,7 +2042,7 @@ get_property_list (OR_BUF * buf, int expected_size)
       properties = db_get_set (&value);
       if (properties == NULL)
 	{
-	  if (er_errid () != NO_ERROR)
+	  if (er_errid () != NO_ERROR && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	    }
@@ -2244,7 +2246,7 @@ disk_to_domain2 (OR_BUF * buf)
 
   if (vars[ORC_DOMAIN_SCHEMA_JSON_OFFSET].length > 0)
     {
-      char *schema_raw;
+      char *schema_raw = NULL;
       int error_code;
 
       or_get_json_schema (buf, schema_raw);
@@ -4151,6 +4153,7 @@ disk_to_class (OR_BUF * buf, SM_CLASS ** class_ptr)
   char auto_increment_name[DB_MAX_IDENTIFIER_LENGTH];
   MOP serial_class_mop = NULL, serial_mop;
   DB_IDENTIFIER serial_obj_id;
+  const bool had_no_memory = er_errid () == ER_OUT_OF_VIRTUAL_MEMORY;	/* the error of an earlier request */
 
   class_ = NULL;
   /* get the variable length and offsets. The offsets are relative to the end of the header (beginning of variable
@@ -4313,6 +4316,12 @@ disk_to_class (OR_BUF * buf, SM_CLASS ** class_ptr)
   /* variable 16 */
   class_->partition =
     (SM_PARTITION *) get_substructure_set (buf, (LREADER) disk_to_partition_info, vars[ORC_PARTITION_INDEX].length);
+
+  /* a part that found no memory is missing: the next flush of the class would store the class without it */
+  if (!had_no_memory && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      goto on_error;
+    }
 
   /* a domain is missing when its JSON schema found no memory */
   for (int i = 0; i < 3; i++)
@@ -5028,7 +5037,11 @@ tf_attribute_default_expr_to_property (SM_ATTRIBUTE * attr_list)
 	    }
 
 	  db_make_int (&default_expr_value, update_default);
-	  classobj_put_prop (attr->properties, "update_default", &default_expr_value);
+	  rc = classobj_put_prop (attr->properties, "update_default", &default_expr_value);
+	  if (rc < 0)
+	    {
+	      return rc;
+	    }
 	}
       else if (attr->properties != NULL)
 	{

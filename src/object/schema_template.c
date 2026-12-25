@@ -1376,7 +1376,11 @@ smt_set_attribute_default (SM_TEMPLATE * template_, const char *name, int class_
 	}
       if (status != DOMAIN_COMPATIBLE)
 	{
-	  ERROR1 (error, ER_OBJ_DOMAIN_CONFLICT, att->header.name);
+	  error = er_errid ();
+	  if (error != ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      ERROR1 (error, ER_OBJ_DOMAIN_CONFLICT, att->header.name);
+	    }
 	}
       else
 	{
@@ -1547,6 +1551,7 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
   DB_VALUE oldval, newval;
   DB_SEQ *seq = NULL;
   const char *prop_type;
+  int found;
 
   if (!SM_IS_ATTFLAG_UNIQUE_FAMILY_OR_FOREIGN_KEY (constraint))
     {
@@ -1558,7 +1563,12 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
 
   prop_type = SM_MAP_CONSTRAINT_ATTFLAG_TO_PROPERTY (constraint);
 
-  if (classobj_get_prop (template_->properties, prop_type, &oldval) > 0)
+  found = classobj_get_prop (template_->properties, prop_type, &oldval);
+  if (found < 0)
+    {
+      error = found;
+    }
+  else if (found > 0)
     {
       seq = db_get_set (&oldval);
 
@@ -1568,7 +1578,10 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
 	}
 
       db_make_sequence (&newval, seq);
-      classobj_put_prop (template_->properties, prop_type, &newval);
+      if (classobj_put_prop (template_->properties, prop_type, &newval) < 0)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	}
     }
   else
     {
@@ -1613,11 +1626,18 @@ smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type
   const char *constraint = classobj_map_constraint_to_property (type);
 
   db_make_null (&cnstr_val);
+  db_make_null (&current_datetime);
 
   /*
    *  Check if the constraint already exists. Skip it if we have an online index building done.
    */
-  if (classobj_find_prop_constraint (template_->properties, constraint, constraint_name, &cnstr_val))
+  int exists = classobj_find_prop_constraint (template_->properties, constraint, constraint_name, &cnstr_val);
+  if (exists < 0)
+    {
+      error = exists;
+      goto end;
+    }
+  if (exists)
     {
       ERROR1 (error, ER_SM_CONSTRAINT_EXISTS, constraint_name);
       goto end;
@@ -4938,7 +4958,7 @@ smt_change_attribute_w_dflt_w_order (DB_CTMPL * def, const char *name, const cha
     {
       error = smt_set_attribute_orig_default_value (*found_att, new_orig_value);
     }
-  else
+  else if (error != ER_OUT_OF_VIRTUAL_MEMORY)
     {
       ERROR1 (error, ER_OBJ_DOMAIN_CONFLICT, (*found_att)->header.name);
     }
@@ -5032,7 +5052,11 @@ smt_change_class_shared_attribute_domain (SM_ATTRIBUTE * att, DB_DOMAIN * new_do
     }
   else
     {
-      ERROR1 (error, ER_OBJ_DOMAIN_CONFLICT, att->header.name);
+      error = er_errid ();
+      if (error != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  ERROR1 (error, ER_OBJ_DOMAIN_CONFLICT, att->header.name);
+	}
     }
 
   pr_free_ext_value (new_value);
