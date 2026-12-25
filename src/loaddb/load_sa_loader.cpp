@@ -7704,11 +7704,19 @@ exit:
   /* ldr_final () forgets the classes */
   for (CLASS_TABLE *table = Classes; table != NULL; table = table->next)
     {
-      const char *class_name = (table->total_inserts > 0) ? sm_get_ch_name (table->class_) : NULL;
-      if (class_name != NULL)
+      if (table->total_inserts == 0)
 	{
-	  loaded_classes.emplace_back (class_name);
+	  continue;
 	}
+      const char *class_name = sm_get_ch_name (table->class_);
+      if (class_name == NULL)
+	{
+	  /* its foreign keys cannot be checked: do not end as a success */
+	  fprintf (stderr, "%s\n", db_error_string (3));
+	  *status = 3;
+	  continue;
+	}
+      loaded_classes.emplace_back (class_name);
     }
 
   ldr_final ();

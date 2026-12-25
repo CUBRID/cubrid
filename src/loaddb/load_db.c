@@ -26,6 +26,7 @@
 #include "db.h"
 #include "db_session.h"
 #include "dbtype.h"
+#include "execute_schema.h"
 #include "intl_support.h"
 #include "load_object.h"
 #if defined (SA_MODE)
@@ -46,6 +47,7 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 
@@ -82,7 +84,6 @@ struct ldr_fk_check
   std::string columns;		/* the columns of the key */
   std::string from;		/* the FROM and WHERE clauses that give the rows without a parent */
   int n_columns;
-  bool is_key_shown;		/* the user may SELECT from the table */
 };
 /* *INDENT-ON* */
 
@@ -2413,87 +2414,57 @@ ldr_make_fk_check (SM_CLASS *child, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check
 }
 
 /*
- * ldr_collect_fk_checks - make the checks of the foreign keys of the loaded classes
+ * ldr_collect_fk_checks - make the checks of the foreign keys of a loaded class
  *    return: error code
  *    args(in):
- *    loaded_classes(in): the names of the classes, which may repeat
+ *    class_name(in): the name of the class
  *    checks(out):
  *
- * Note: a partition is checked as its whole table, once.
+ * Note: a partition is checked as its whole table.
  */
 static int
-ldr_collect_fk_checks (const load_args &args, const std::vector<std::string> &loaded_classes,
-		       std::vector<ldr_fk_check> &checks)
+ldr_collect_fk_checks (const load_args &args, const std::string &class_name, std::vector<ldr_fk_check> &checks)
 {
-  std::vector<MOP> collected;
-
-  for (const std::string &class_name : loaded_classes)
+  MOP class_mop = db_find_class (class_name.c_str ());
+  if (class_mop == NULL && args.repartitioning)
     {
-      MOP class_mop = db_find_class (class_name.c_str ());
-      if (class_mop == NULL && args.repartitioning)
-	{
-	  /* the name of --table is that of a partition the database no longer has */
-	  std::string rest;
-	  class_mop = ldr_find_table_of_partition_name (class_name, rest);
-	}
-      if (class_mop == NULL)
-	{
-	  ASSERT_ERROR ();
-	  return er_errid ();
-	}
+      /* the name of --table is that of a partition the database no longer has */
+      std::string rest;
+      class_mop = ldr_find_table_of_partition_name (class_name, rest);
+    }
+  if (class_mop == NULL)
+    {
+      ASSERT_ERROR ();
+      return er_errid ();
+    }
 
-      SM_CLASS *class_ = NULL;
-      int error = au_fetch_class_force (class_mop, &class_, AU_FETCH_READ);
+  MOP root_mop = NULL;
+  int error = do_get_partition_parent (class_mop, &root_mop);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  SM_CLASS *class_ = NULL;
+  error = au_fetch_class_force (root_mop != NULL ? root_mop : class_mop, &class_, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  for (SM_CLASS_CONSTRAINT *cons = class_->constraints; cons != NULL; cons = cons->next)
+    {
+      if (cons->type != SM_CONSTRAINT_FOREIGN_KEY)
+	{
+	  continue;
+	}
+      ldr_fk_check check;
+      error = ldr_make_fk_check (class_, cons, check);
       if (error != NO_ERROR)
 	{
 	  return error;
 	}
-      if (class_->partition != NULL && class_->users == NULL && class_->inheritance != NULL)
-	{
-	  class_mop = class_->inheritance->op;
-	  error = au_fetch_class_force (class_mop, &class_, AU_FETCH_READ);
-	  if (error != NO_ERROR)
-	    {
-	      return error;
-	    }
-	}
-
-      if (std::find (collected.begin (), collected.end (), class_mop) != collected.end ())
-	{
-	  continue;
-	}
-      collected.push_back (class_mop);
-
-      /* the check runs with the authorization disabled, but the keys of rows the user may not read are not shown */
-      int au_save = 0;
-      AU_SAVE_AND_ENABLE (au_save);
-      error = load_has_authorization (sm_ch_name ((MOBJ) class_), AU_SELECT);
-      AU_RESTORE (au_save);
-      const bool is_key_shown = (error == NO_ERROR);
-      if (error == ER_AU_SELECT_FAILURE || error == ER_AU_AUTHORIZATION_FAILURE)
-	{
-	  er_clear ();
-	}
-      else if (error != NO_ERROR)
-	{
-	  return error;
-	}
-
-      for (SM_CLASS_CONSTRAINT *cons = class_->constraints; cons != NULL; cons = cons->next)
-	{
-	  if (cons->type != SM_CONSTRAINT_FOREIGN_KEY)
-	    {
-	      continue;
-	    }
-	  ldr_fk_check check;
-	  error = ldr_make_fk_check (class_, cons, check);
-	  if (error != NO_ERROR)
-	    {
-	      return error;
-	    }
-	  check.is_key_shown = is_key_shown;
-	  checks.push_back (check);
-	}
+      checks.push_back (check);
     }
 
   return NO_ERROR;
@@ -2535,9 +2506,26 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
       return error;
     }
 
+  /* The check runs with the authorization disabled, but the keys of rows the user may not read are not shown. Look at
+   * the authorization only now: it may read the catalog, and the query above would use the snapshot of that read, which
+   * can be older than the lock the query waited for. */
+  int au_save = 0;
+  AU_SAVE_AND_ENABLE (au_save);
+  error = load_has_authorization (check.table_name, AU_SELECT);
+  AU_RESTORE (au_save);
+  const bool is_key_shown = (error == NO_ERROR);
+  if (error == ER_AU_SELECT_FAILURE || error == ER_AU_AUTHORIZATION_FAILURE)
+    {
+      er_clear ();
+    }
+  else if (error != NO_ERROR)
+    {
+      return error;
+    }
+
   /* get the keys before anything is printed: the caller runs the check again when a lock wait times out */
   std::vector<std::string> keys;
-  if (check.is_key_shown)
+  if (is_key_shown)
     {
       query = LOAD_FK_CHECK_SELECT + check.columns + check.from + " ORDER BY " + check.columns + " LIMIT "
 	      + std::to_string (LOAD_MAX_REPORTED_FK_ROWS);
@@ -2614,7 +2602,7 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
 static int
 ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &loaded_classes, bool &is_violated)
 {
-  std::vector<ldr_fk_check> checks;
+  std::vector<std::pair<std::string, std::string>> checked;	/* table and foreign key */
   int au_save = 0;
 
   /* The transaction still has the BU locks of the load. Give them back: two loaddb that load the parent of each other
@@ -2637,40 +2625,45 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
   AU_SAVE_AND_DISABLE (au_save);
 
   /* Another loaddb may hold the BU lock of one table of a check and wait for the other. Do not keep a lock while
-   * waiting for long: give up, abort and try again. A transaction whose wait is limited is also the one a deadlock
-   * aborts first, so the other loaddb goes on. */
+   * waiting for long: give up, abort and try again, so that the other loaddb goes on. */
   const int old_wait_msecs = tran_reset_wait_times (LOAD_FK_CHECK_LOCK_WAIT_MSECS);
 
-  error = ldr_collect_fk_checks (args, loaded_classes, checks);
-  while (ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT)
-    {
-      er_clear ();
-      checks.clear ();
-      error = db_abort_transaction ();
-      if (error != NO_ERROR || interrupt_query)
-	{
-	  break;
-	}
-      error = ldr_collect_fk_checks (args, loaded_classes, checks);
-    }
-  if (error == NO_ERROR && !checks.empty ())
-    {
-      print_log_msg ((int) args.verbose, "%s",
-		     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CHECKING_FOREIGN_KEYS));
-    }
-
   bool has_violation = false;
+  bool is_started = false;
   bool is_waiting = false;
   std::size_t i = 0;
-  while (i < checks.size () && error == NO_ERROR && !interrupt_query)
+  while (i < loaded_classes.size () && error == NO_ERROR && !interrupt_query)
     {
-      error = ldr_run_fk_check (checks[i], has_violation);
+      /* The locks are given back after each foreign key, and the schema may change then: make the checks of the class
+       * again and run the first one that is not done, in one transaction. */
+      std::vector<ldr_fk_check> checks;
+      error = ldr_collect_fk_checks (args, loaded_classes[i], checks);
+
+      std::size_t next = 0;
+      while (next < checks.size ()
+	     && std::find (checked.begin (), checked.end (),
+			   std::make_pair (checks[next].table_name, checks[next].fk_name)) != checked.end ())
+	{
+	  next++;
+	}
+      const bool is_found = (error == NO_ERROR && next < checks.size ());
+      if (is_found)
+	{
+	  if (!is_started)
+	    {
+	      print_log_msg ((int) args.verbose, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+									LOADDB_MSG_CHECKING_FOREIGN_KEYS));
+	      is_started = true;
+	    }
+	  error = ldr_run_fk_check (checks[next], has_violation);
+	}
+
       if (ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT)
 	{
 	  if (!is_waiting)
 	    {
 	      print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_FK_WAITING),
-			     checks[i].fk_name.c_str (), checks[i].table_name.c_str ());
+			     loaded_classes[i].c_str ());
 	      is_waiting = true;
 	    }
 	  er_clear ();
@@ -2680,13 +2673,15 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
 	{
 	  error = db_commit_transaction ();
 	  is_waiting = false;
-	  i++;
+	  if (is_found)
+	    {
+	      checked.emplace_back (checks[next].table_name, checks[next].fk_name);
+	    }
+	  else
+	    {
+	      i++;
+	    }
 	}
-    }
-  if (error == NO_ERROR && checks.empty ())
-    {
-      /* do not keep the locks of the classes that were looked at */
-      error = db_commit_transaction ();
     }
   if (error == NO_ERROR && interrupt_query)
     {
@@ -2720,7 +2715,11 @@ ldr_report_unchecked_foreign_keys (const load_args &args, const std::vector<std:
   /* the load has failed already: do not wait for long behind a transaction that changes the schema of a table */
   const int old_wait_msecs = tran_reset_wait_times (LOAD_FK_CHECK_LOCK_WAIT_MSECS);
   AU_SAVE_AND_DISABLE (au_save);
-  const int error = ldr_collect_fk_checks (args, loaded_classes, checks);
+  int error = NO_ERROR;
+  for (std::size_t i = 0; i < loaded_classes.size () && checks.empty () && error == NO_ERROR; i++)
+    {
+      error = ldr_collect_fk_checks (args, loaded_classes[i], checks);
+    }
   AU_RESTORE (au_save);
   (void) tran_reset_wait_times (old_wait_msecs);
 
