@@ -13027,6 +13027,11 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   std::vector < DB_VALUE > args;
   int query_timeout = 0;
   unpacker.unpack_all (sig, args, query_timeout);
+  if (unpacker.has_error ())
+    {
+      /* the procedure must not run with an argument that could not be read */
+      error_code = er_errid ();
+    }
 
   std::vector < std::reference_wrapper < DB_VALUE >> ref_args (args.begin (), args.end ());
 
@@ -13047,7 +13052,10 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 	}
     }
 
-  error_code = executor.fetch_args_peek (ref_args);
+  if (error_code == NO_ERROR)
+    {
+      error_code = executor.fetch_args_peek (ref_args);
+    }
   if (error_code == NO_ERROR)
     {
       error_code = executor.execute (ret_value);

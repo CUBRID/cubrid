@@ -3065,7 +3065,13 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
     {
       if (result != NULL)
 	{
-	  db_query_get_tuple_value (result, 0, ((DB_VALUE **) call_info->dbval_args)[0]);
+	  err_code = db_query_get_tuple_value (result, 0, ((DB_VALUE **) call_info->dbval_args)[0]);
+	  if (err_code != NO_ERROR)
+	    {
+	      db_query_end (result);
+	      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	      goto execute_error;
+	    }
 	}
       i++;
     }

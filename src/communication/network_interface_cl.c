@@ -12650,6 +12650,12 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 	if (data_reply_size > 0)
 	  {
 	    unpacker.unpack_all (result, out_args);
+	    if (unpacker.has_error ())
+	      {
+		pr_clear_value_vector (out_args);
+		free_and_init (data_reply);
+		return er_errid ();
+	      }
 	  }
       }
     else
@@ -12738,6 +12744,11 @@ error:
     {
       db_make_null (&result);
       unpacker.unpack_all (result, out_args);
+      if (unpacker.has_error ())
+	{
+	  pr_clear_value_vector (out_args);
+	  req_error = er_errid ();
+	}
     }
   else
     {

@@ -782,7 +782,13 @@ namespace cubmethod
       {
 	if (result != NULL)
 	  {
-	    db_query_get_tuple_value (result, 0, &call_info.dbval_args[0]);
+	    error = db_query_get_tuple_value (result, 0, &call_info.dbval_args[0]);
+	    if (error != NO_ERROR)
+	      {
+		db_query_end_internal (result, false);
+		m_error_ctx.set_error (error, NULL, __FILE__, __LINE__);
+		return ER_FAILED;
+	      }
 	  }
 	i++;
       }
