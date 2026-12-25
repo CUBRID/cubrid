@@ -63,6 +63,7 @@
 #include "lockfree_circular_queue.hpp"
 #include "writeset_types.hpp"
 
+#include <atomic>
 #include <vector>
 #include <unordered_set>
 #include <deque>
@@ -961,7 +962,10 @@ typedef struct cdc_producer
   UINT64 *extraction_classoids;
 
   volatile CDC_PRODUCER_STATE state;
+  /* changed under lock while the producer runs; cdc_kill_producer () repeats its first write under the lock */
   volatile CDC_PRODUCER_REQUEST request;
+  unsigned int job_seq;		/* bumped when cdc_Gl.job has something new; protected by lock */
+  unsigned int wakeup_seq;	/* bumped by every producer wakeup; protected by lock */
 
   int produced_queue_size;
 
@@ -980,7 +984,7 @@ typedef struct cdc_producer
    * whose chain it wrote before its previous DML, such as an Internal LOB a driver sent ahead of the row. */
   std::unordered_map<TRANID, LOG_LSA> oos_insert_lsa;
   /* The changes to tran_user and tran_ignore, with the log that made them, oldest first: producing again from a position
-   * (cdc_restart_call) takes back those of the logs after it. A user taken out of tran_user is kept here. */
+   * (CDC_JOB_RESTART) takes back those of the logs after it. A user taken out of tran_user is kept here. */
   struct tran_change
   {
     LOG_LSA lsa;
@@ -1023,10 +1027,43 @@ typedef struct cdc_consumer
   LOG_LSA call_start_keep_lsa;
 } CDC_CONSUMER;
 
+/* what a request waits for the producer to do (cdc_wait_job) */
+typedef enum
+{
+  CDC_JOB_NONE,
+  CDC_JOB_FIND,			/* find the position of a time, and go on from it */
+  CDC_JOB_START,		/* go on from a position the client stored */
+  CDC_JOB_RESTART,		/* produce the client's extraction call again from its start */
+  CDC_JOB_KEEP			/* record the archive to keep for a bundle; the queue and the position stay */
+} CDC_JOB_KIND;
+
+/* What the requests leave to the producer, as it needs the log or the producer to stop: neither may be waited for
+ * without a limit, as a backup holds LOG_CS while it copies the active log. Protected by the session lock. */
+typedef struct cdc_job
+{
+  bool release_keep;		/* a session ended: give up the archives kept for it */
+
+  bool reconfigure;		/* a session began: take the filter below */
+  bool lob_in_pieces;
+  int all_in_cond;
+  int num_extraction_user;
+  char **extraction_user;
+  int num_extraction_class;
+  UINT64 *extraction_classoids;
+
+  CDC_JOB_KIND kind;		/* done after the two above */
+  bool done;
+  int error;
+  unsigned int seq;		/* changes when the job is dropped or replaced */
+  LOG_LSA lsa;
+  time_t time;
+} CDC_JOB;
+
 typedef struct cdc_global
 {
   CDC_PRODUCER producer;
   CDC_CONSUMER consumer;
+  CDC_JOB job;
 
   /* *INDENT-OFF* */
   lockfree::circular_queue<CDC_LOGINFO_ENTRY *> *loginfo_queue;
@@ -1040,6 +1077,10 @@ typedef struct cdc_global
    * ending its session - the case a restart has to be able to resume from. Ending the session does give
    * the protection up; that is cdc_release_arv_num_to_keep()'s job. */
   LOG_LSA arv_keep_lsa;
+  /* *INDENT-OFF* */
+  /* arv_keep_lsa, or the volume the log header names, changes and is not on disk yet */
+  std::atomic<bool> is_arv_keep_changing;
+  /* *INDENT-ON* */
 
   /* The end of the last log info handed to a client and its keep_lsa: a client resuming from resume_lsa, in
    * this session or a new one, reads the log from resume_keep_lsa. */
@@ -1199,7 +1240,7 @@ extern LOG_PHY_PAGEID logpb_to_physical_pageid (LOG_PAGEID logical_pageid);
 extern bool logpb_is_page_in_archive (LOG_PAGEID pageid);
 extern bool logpb_is_smallest_lsa_in_archive (THREAD_ENTRY * thread_p);
 extern int logpb_get_archive_number (THREAD_ENTRY * thread_p, LOG_PAGEID pageid);
-extern int logpb_get_archive_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID pageid);
+extern int logpb_get_archive_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, bool * is_unknown);
 extern void logpb_decache_archive_info (THREAD_ENTRY * thread_p);
 extern LOG_PAGE *logpb_fetch_from_archive (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, LOG_PAGE * log_pgptr,
 					   int *ret_arv_num, LOG_ARV_HEADER * arv_hdr, bool is_fatal);

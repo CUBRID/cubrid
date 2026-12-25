@@ -176,8 +176,8 @@ static int g_kept_log_infos_capacity = 0;
 /* extra time to wait for the server's answer to an extraction request beyond the server's own wait */
 #define CUBRID_LOG_EXTRACTION_REPLY_MARGIN_MSEC 1000
 
-/* how long to wait for the answer to NET_SERVER_CDC_GET_LOGINFO_METADATA: the server sleeps at least one second and
- * then up to g_extraction_timeout seconds before it answers ER_CDC_EXTRACTION_TIMEOUT */
+/* how long to wait for the answer to NET_SERVER_CDC_FIND_LSA and NET_SERVER_CDC_GET_LOGINFO_METADATA: the server
+ * waits at least one second, and up to g_extraction_timeout seconds, before it answers ER_CDC_EXTRACTION_TIMEOUT */
 static int
 cubrid_log_extraction_reply_wait_msec (void)
 {
@@ -1469,9 +1469,9 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
 				 request_size, reply_size);
     }
 
-  /* extraction timeout will be replaced when it is defined */
-  if (__gv_cvar.css_receive_data (g_conn_entry, rid, &recv_data, &recv_data_size, g_extraction_timeout * 1000) !=
-      NO_ERRORS)
+  /* the server answers ER_CDC_EXTRACTION_TIMEOUT when it cannot read the log in time, as for an extraction */
+  if (__gv_cvar.css_receive_data (g_conn_entry, rid, &recv_data, &recv_data_size,
+				  cubrid_log_extraction_reply_wait_msec ()) != NO_ERRORS)
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
 				 "receive data from the request(NET_SERVER_CDC_FIND_LSA) failed. (timeout : %d sec)\n",
@@ -1510,6 +1510,11 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
 	}
 
       return CUBRID_LOG_SUCCESS_WITH_ADJUSTED_LSA;
+    }
+  else if (reply_code == ER_CDC_EXTRACTION_TIMEOUT)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_EXTRACTION_TIMEOUT, "Extraction timeout (timeout : %d sec)\n",
+				 g_extraction_timeout);
     }
   else
     {
@@ -1573,7 +1578,13 @@ cubrid_log_find_lsa (time_t * timestamp, uint64_t * lsa)
 
   if (LSA_ISNULL (&g_next_lsa))
     {
-      if (cubrid_log_find_start_lsa (timestamp, &g_next_lsa) != CUBRID_LOG_SUCCESS)
+      err_code = cubrid_log_find_start_lsa (timestamp, &g_next_lsa);
+      if (err_code == CUBRID_LOG_EXTRACTION_TIMEOUT)
+	{
+	  /* asked again later, the server may find it */
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_EXTRACTION_TIMEOUT, NULL);
+	}
+      else if (err_code != CUBRID_LOG_SUCCESS)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_LSA_NOT_FOUND, NULL);
 	}
