@@ -616,7 +616,8 @@ CATCH_TEST_CASE ("a restarted applier reports done again at the cut", "[log_appl
   CATCH_CHECK (la_needs_recovering (la_Info.act_log.log_hdr));
 }
 
-CATCH_TEST_CASE ("the skip past a cut goes on over a promotion of the source up to its restart", "[log_applier_apply_info]")
+CATCH_TEST_CASE ("the skip past a cut goes on over a promotion of the source up to its restart",
+		 "[log_applier_apply_info]")
 {
   set_lost_source_with_cut ("/nonexistent/cut");
   strcpy (la_Info.log_path, "/nonexistent");
@@ -633,7 +634,8 @@ CATCH_TEST_CASE ("the skip past a cut goes on over a promotion of the source up 
   lrec->forw_lsa = LOG_LSA (100, 256);
 
   /* the source was promoted before it was lost, and the record of it was not received */
-  for (int server_state : { HA_SERVER_STATE_TO_BE_ACTIVE, HA_SERVER_STATE_ACTIVE, HA_SERVER_STATE_TO_BE_STANDBY })
+  const int server_states[] = { HA_SERVER_STATE_TO_BE_ACTIVE, HA_SERVER_STATE_ACTIVE, HA_SERVER_STATE_TO_BE_STANDBY };
+  for (int server_state : server_states)
     {
       state->state = server_state;
       CATCH_CHECK (la_skip_tail_record (lrec, page) == LA_TAIL_SKIP);
