@@ -4253,6 +4253,12 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 		  {
 		    break;
 		  }
+		if (tdes->prepare_restored)
+		  {
+		    /* The analysis already read this record, from the tail that the checkpoint saved: the prepare was
+		     * logged after the start of the checkpoint and before its snapshot of the transaction table. */
+		    break;
+		  }
 		/*
 		 * The transaction was still alive at the time of crash, therefore,
 		 * the decision of the 2PC is not known. Reacquire the locks
