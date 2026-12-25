@@ -12195,7 +12195,11 @@ cdc_apply_tran_change (CDC_PRODUCER::tran_change &change, bool undo)
     {
       if (!is_user)
         {
-          ignored.emplace (change.trid, 1);
+          /* the producer may have found the user since, having started from before the logs that name it */
+          if (undo || users.count (change.trid) == 0)
+            {
+              ignored.emplace (change.trid, 1);
+            }
         }
       else if (change.user != NULL && users.emplace (change.trid, change.user).second)
         {
@@ -12258,7 +12262,9 @@ cdc_move_tran_changes (const LOG_LSA * lsa)
     }
   catch (const std::bad_alloc &)
     {
-      /* the changes left are not made: the end of a transaction may give no item, as before the changes were kept */
+      /* the changes left are not made, and none is kept, so that the lists stay in log order: the end of a transaction
+       * may give no item, as before the changes were kept */
+      cdc_forget_tran_changes (&cdc_Null_lsa);
       cdc_log ("cdc_move_tran_changes : out of memory at LOG_LSA (%lld | %d)", LSA_AS_ARGS (lsa));
     }
   /* *INDENT-ON* */
