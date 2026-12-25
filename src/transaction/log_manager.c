@@ -17824,8 +17824,8 @@ cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p)
  * (scdc_find_lsa) resolve a timestamp into a start LSA by mounting archives one by one.
  * While this is > 0, archive cleanup must defer, otherwise it could delete an archive a scan
  * is about to mount and trip assert (!LSA_ISNULL (&process_lsa)) in cdc_get_start_point_from_file().
- * The CDC producer also counts itself while it takes a position, found or given by the client, until the log
- * header keeps the archives of that position (cdc_do_position_job); a search it does then counts twice.
+ * The CDC producer also counts itself while it does a job for a request, until the log header keeps the archives
+ * the job is about (cdc_do_position_job); a search it does then counts twice.
  * A counter (not a flag) so concurrent flashback and CDC resolutions don't clear each other's
  * protection.  Incremented/decremented and read only while holding LOG_CS, so a plain int is
  * enough; it is a transient runtime hint (reset to 0 on restart) and needs no logging or recovery. */
@@ -19470,13 +19470,12 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
 
   job->error = NO_ERROR;
 
-  if (looks_for_position)
-    {
-      /* Nothing keeps the archive of the position until cdc_prepare_position () returns: have archive removal wait. */
-      LOG_CS_ENTER (thread_p);
-      cdc_Find_lsa_in_progress++;
-      LOG_CS_EXIT (thread_p);
-    }
+  /* Have archive removal skip its rounds meanwhile: nothing keeps the archive of a position until
+   * cdc_prepare_position () returns, and a CDC_JOB_KEEP whose request gives up may set the kept position back to a log
+   * the client has gone on from. */
+  LOG_CS_ENTER (thread_p);
+  cdc_Find_lsa_in_progress++;
+  LOG_CS_EXIT (thread_p);
 
   switch (job->kind)
     {
@@ -19491,8 +19490,15 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
       break;
 
     case CDC_JOB_KEEP:
-      /* the request has worked it out */
-      cdc_update_arv_num_to_keep (thread_p, &job->lsa);
+      cdc_session_lock ();
+      is_current = cdc_Gl.job.seq == job->seq;
+      cdc_session_unlock ();
+
+      if (is_current)
+	{
+	  /* the request has worked it out */
+	  cdc_update_arv_num_to_keep (thread_p, &job->lsa);
+	}
       break;
 
     case CDC_JOB_NONE:
@@ -19550,13 +19556,10 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
       cdc_update_arv_num_to_keep (thread_p, &keep_lsa);
     }
 
-  if (looks_for_position)
-    {
-      /* after the request is answered, as a backup may hold LOG_CS by now */
-      LOG_CS_ENTER (thread_p);
-      cdc_Find_lsa_in_progress--;
-      LOG_CS_EXIT (thread_p);
-    }
+  /* after the request is answered, as a backup may hold LOG_CS by now */
+  LOG_CS_ENTER (thread_p);
+  cdc_Find_lsa_in_progress--;
+  LOG_CS_EXIT (thread_p);
 }
 
 /*
