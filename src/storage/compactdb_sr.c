@@ -800,8 +800,10 @@ boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int s
 	}
 
       bool found = false;
+      int info_error = heap_get_class_info (thread_p, class_oids + i, &hfid, NULL, &found);
+      bool no_memory = (info_error == ER_OUT_OF_VIRTUAL_MEMORY);
 
-      if (heap_get_class_info (thread_p, class_oids + i, &hfid, NULL, &found) != NO_ERROR || !found)
+      if (!no_memory && (info_error != NO_ERROR || !found))
 	{
 	  lock_unlock_object (thread_p, class_oids + i, oid_Root_class_oid, IX_LOCK, true);
 	  OID_SET_NULL (last_processed_oid);
@@ -809,7 +811,7 @@ boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int s
 	  continue;
 	}
 
-      if (HFID_IS_NULL (&hfid))
+      if (!no_memory && HFID_IS_NULL (&hfid))
 	{
 	  lock_unlock_object (thread_p, class_oids + i, oid_Root_class_oid, IX_LOCK, true);
 	  OID_SET_NULL (last_processed_oid);
@@ -817,10 +819,11 @@ boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int s
 	  continue;
 	}
 
-      if (OID_ISNULL (last_processed_oid))
+      if (!no_memory && OID_ISNULL (last_processed_oid))
 	{
 	  initial_last_repr_id[i] = heap_get_class_repr_id (thread_p, class_oids + i);
-	  if (initial_last_repr_id[i] <= 0)
+	  no_memory = (initial_last_repr_id[i] <= 0 && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
+	  if (!no_memory && initial_last_repr_id[i] <= 0)
 	    {
 	      lock_unlock_object (thread_p, class_oids + i, oid_Root_class_oid, IX_LOCK, true);
 	      total_objects[i] = COMPACTDB_INVALID_CLASS;
@@ -828,7 +831,8 @@ boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int s
 	    }
 	}
 
-      if (process_class
+      if (no_memory
+	  || process_class
 	  (thread_p, class_oids + i, &hfid, max_space_to_process, &instance_lock_timeout, &space_to_process,
 	   last_processed_oid, total_objects + i, failed_objects + i, modified_objects + i,
 	   big_objects + i) != NO_ERROR)

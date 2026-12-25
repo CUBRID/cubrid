@@ -4813,6 +4813,7 @@ catalog_check_consistency (THREAD_ENTRY * thread_p)
   char *classname = NULL;
 #endif
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
 
   mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
@@ -4839,8 +4840,8 @@ catalog_check_consistency (THREAD_ENTRY * thread_p)
 
   ct_valid = DISK_VALID;
 
-  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
-		    HEAP_RECDES_DONT_CONSUME_RAW_BYTES) == S_SUCCESS)
+  while ((scan = heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
 #if !defined(NDEBUG)
       classname = or_class_name (&peek);
@@ -4868,7 +4869,7 @@ catalog_check_consistency (THREAD_ENTRY * thread_p)
     }				/* while (...) */
 
   /* End the scan cursor */
-  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR)
+  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR || scan == S_ERROR)
     {
       ct_valid = DISK_ERROR;
     }
@@ -5488,8 +5489,12 @@ catalog_get_cardinality (THREAD_ENTRY * thread_p, OID * class_oid, DISK_REPR * r
   cls_rep = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &idx_cache);
   if (cls_rep == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Class representation not found.");
-      error = ER_UNEXPECTED;
+      error = er_errid ();
+      if (error != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Class representation not found.");
+	  error = ER_UNEXPECTED;
+	}
       goto exit_cleanup;
     }
   free_cls_rep = true;

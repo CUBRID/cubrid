@@ -1679,7 +1679,11 @@ catcls_get_or_value_from_domain (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VAL
 	}
       domain = tp_domain_cache (domain);
 
-      seq_type->data_readval (buf_p, &attrs[7].value, domain, -1, true, NULL, 0);
+      error = seq_type->data_readval (buf_p, &attrs[7].value, domain, -1, true, NULL, 0);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
   /* set_domain */
@@ -2551,6 +2555,11 @@ catcls_get_or_value_from_indexes (DB_SEQ * seq_p, OR_VALUE * values, int is_uniq
 
 		    case SM_INDEX_FLAG_PREFIX:
 		      pvalue = db_value_copy (&avalue);
+		      if (pvalue == NULL)
+			{
+			  ASSERT_ERROR_AND_SET (error);
+			  goto error;
+			}
 		      prefix_seq = db_get_set (pvalue);
 		      break;
 
@@ -2833,12 +2842,16 @@ catcls_get_property_set (THREAD_ENTRY * thread_p, OR_BUF * buf_p, int expected_s
       db_value_put_null (&vals[i]);
     }
 
-  tp_Sequence.data_readval (buf_p, &prop_val, NULL, expected_size, true, NULL, 0);
+  error = tp_Sequence.data_readval (buf_p, &prop_val, NULL, expected_size, true, NULL, 0);
+  if (error != NO_ERROR)
+    {
+      goto error;
+    }
   prop_seq_p = db_get_set (&prop_val);
 
   for (i = 0; i < SM_PROPERTY_NUM_INDEX_FAMILY; i++)
     {
-      if (prop_seq_p != NULL && (classobj_get_prop (prop_seq_p, property_vars[i].name, &vals[i]) > 0))
+      if (prop_seq_p != NULL && (or_cl_get_prop_nocopy (prop_seq_p, property_vars[i].name, &vals[i]) > 0))
 	{
 
 	  if (DB_VALUE_TYPE (&vals[i]) == DB_TYPE_SEQUENCE)
@@ -2897,19 +2910,11 @@ catcls_get_property_set (THREAD_ENTRY * thread_p, OR_BUF * buf_p, int expected_s
     }
 
   pr_clear_value (&prop_val);
-  for (i = 0; i < SM_PROPERTY_NUM_INDEX_FAMILY; i++)
-    {
-      pr_clear_value (&vals[i]);
-    }
 
   return NO_ERROR;
 
 error:
   pr_clear_value (&prop_val);
-  for (i = 0; i < SM_PROPERTY_NUM_INDEX_FAMILY; i++)
-    {
-      pr_clear_value (&vals[i]);
-    }
 
   return error;
 }
@@ -4616,6 +4621,7 @@ catcls_get_server_compat_info (THREAD_ENTRY * thread_p, INTL_CODESET * charset_i
   HFID hfid;
   HEAP_CACHE_ATTRINFO attr_info;
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   RECDES recdes;
   const char *class_name = "db_root";
   int charset_att_id = -1, lang_att_id = -1;
@@ -4706,8 +4712,8 @@ catcls_get_server_compat_info (THREAD_ENTRY * thread_p, INTL_CODESET * charset_i
     }
   scan_cache_inited = true;
 
-  while (heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK, HEAP_RECDES_DONT_CONSUME_RAW_BYTES) ==
-	 S_SUCCESS)
+  while ((scan = heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       HEAP_ATTRVALUE *heap_value = NULL;
 
@@ -4785,6 +4791,10 @@ catcls_get_server_compat_info (THREAD_ENTRY * thread_p, INTL_CODESET * charset_i
 	      timezone_checksum[checksum_len] = '\0';
 	    }
 	}
+    }
+  if (scan == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
     }
 
 exit:
@@ -5157,6 +5167,7 @@ catcls_get_db_collation (THREAD_ENTRY * thread_p, LANG_COLL_COMPAT ** db_collati
   HFID hfid;
   HEAP_CACHE_ATTRINFO attr_info;
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   RECDES recdes;
   const char *class_name = "_db_collation";
   int error = NO_ERROR;
@@ -5265,8 +5276,8 @@ catcls_get_db_collation (THREAD_ENTRY * thread_p, LANG_COLL_COMPAT ** db_collati
     }
 
   *coll_cnt = 0;
-  while (heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK, HEAP_RECDES_DONT_CONSUME_RAW_BYTES) ==
-	 S_SUCCESS)
+  while ((scan = heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       HEAP_ATTRVALUE *heap_value = NULL;
       LANG_COLL_COMPAT *curr_coll;
@@ -5343,6 +5354,10 @@ catcls_get_db_collation (THREAD_ENTRY * thread_p, LANG_COLL_COMPAT ** db_collati
 	    }
 	}
     }
+  if (scan == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
 
 exit:
   if (scan_cache_inited == true)
@@ -5377,6 +5392,7 @@ catcls_get_apply_info_log_record_time (THREAD_ENTRY * thread_p, time_t * log_rec
   HFID hfid;
   HEAP_CACHE_ATTRINFO attr_info;
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   RECDES recdes;
   DB_DATETIME tmp_datetime;
   time_t tmp_log_record_time = 0;
@@ -5452,8 +5468,8 @@ catcls_get_apply_info_log_record_time (THREAD_ENTRY * thread_p, time_t * log_rec
     }
   scan_cache_inited = true;
 
-  while (heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK, HEAP_RECDES_DONT_CONSUME_RAW_BYTES) ==
-	 S_SUCCESS)
+  while ((scan = heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       HEAP_ATTRVALUE *heap_value = NULL;
 
@@ -5485,6 +5501,10 @@ catcls_get_apply_info_log_record_time (THREAD_ENTRY * thread_p, time_t * log_rec
 	}
 
       num_record++;
+    }
+  if (scan == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
     }
 
 exit:

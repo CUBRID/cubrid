@@ -313,7 +313,7 @@ boot_get_db_parm (THREAD_ENTRY * thread_p, BOOT_DB_PARM * dbparm, OID * dbparm_o
 
   if (scan != S_SUCCESS)
     {
-      assert (false);
+      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
     }
 

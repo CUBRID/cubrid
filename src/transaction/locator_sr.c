@@ -412,6 +412,7 @@ locator_initialize (THREAD_ENTRY * thread_p)
   OID class_oid;
   char *classname = NULL;
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   LOCATOR_CLASSNAME_ENTRY *entry;
 
   if (csect_enter (thread_p, CSECT_LOCATOR_SR_CLASSNAME_TABLE, INF_WAIT) != NO_ERROR)
@@ -458,8 +459,8 @@ locator_initialize (THREAD_ENTRY * thread_p)
 
   OID_SET_NULL (&class_oid);
 
-  while (heap_next (thread_p, &root_hfid, NULL, &class_oid, &peek, &scan_cache, PEEK,
-		    HEAP_RECDES_DONT_CONSUME_RAW_BYTES) == S_SUCCESS)
+  while ((scan = heap_next (thread_p, &root_hfid, NULL, &class_oid, &peek, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       assert (!OID_ISNULL (&class_oid));
 
@@ -500,7 +501,7 @@ locator_initialize (THREAD_ENTRY * thread_p)
     }
 
   /* End the scan cursor */
-  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR)
+  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR || scan == S_ERROR)
     {
       goto error;
     }
@@ -2102,6 +2103,7 @@ locator_check_class_names (THREAD_ENTRY * thread_p)
   OID class_oid;
   char *classname = NULL;
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
   LOCATOR_CLASSNAME_ENTRY *entry;
 
@@ -2142,8 +2144,8 @@ locator_check_class_names (THREAD_ENTRY * thread_p)
   class_oid.slotid = NULL_SLOTID;
 
   isvalid = DISK_VALID;
-  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
-		    HEAP_RECDES_DONT_CONSUME_RAW_BYTES) == S_SUCCESS)
+  while ((scan = heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       classname = or_class_name (&peek);
       assert (classname != NULL);
@@ -2174,7 +2176,7 @@ locator_check_class_names (THREAD_ENTRY * thread_p)
     }				/* while (...) */
 
   /* End the scan cursor */
-  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR)
+  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR || scan == S_ERROR)
     {
       isvalid = DISK_ERROR;
     }
@@ -7414,6 +7416,11 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       /* insert due to redistribute partition data - set the correct representation id of the new class */
 
       rep = heap_get_class_repr_id (thread_p, &real_class_oid);
+      if (rep == 0)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto error2;
+	}
       (void) or_replace_rep_id (recdes, rep);
 
       /* Redistribution moves a row to another class, and an Internal LOB attribute of that row still names a
@@ -8783,7 +8790,7 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		      er_log_debug (ARG_FILE_LINE, "locator_update_force: unknown oid ( %d|%d|%d )\n", oid->pageid,
 				    oid->slotid, oid->volid);
 		    }
-		  else if (error_code == ER_INTERRUPTED)
+		  else if (error_code == ER_INTERRUPTED || error_code == ER_OUT_OF_VIRTUAL_MEMORY)
 		    {
 		      // expected error
 		    }
@@ -13627,6 +13634,11 @@ xlocator_remove_class_from_index (THREAD_ENTRY * thread_p, OID * class_oid, BTID
 		   HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
       if (scan != S_SUCCESS)
 	{
+	  if (scan == S_ERROR)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      goto error;
+	    }
 	  if (scan != S_DOESNT_FIT)
 	    {
 	      break;
@@ -16479,6 +16491,7 @@ xlocator_check_fk_validity (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid,
   DB_VALUE *key_val, tmpval;
   char midxkey_buf[DBVAL_BUFSIZE + MAX_ALIGNMENT], *aligned_midxkey_buf;
   int error_code;
+  SCAN_CODE scan;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
 
   /* The parent learns of this foreign key only after this check, so keep its writers out until commit. This SIX does
@@ -16517,8 +16530,8 @@ xlocator_check_fk_validity (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid,
   oid.volid = hfid->vfid.volid;
 
   copy_recdes.data = NULL;
-  while (heap_next (thread_p, hfid, NULL, &oid, &copy_recdes, &scan_cache, COPY, HEAP_RECDES_DONT_CONSUME_RAW_BYTES) ==
-	 S_SUCCESS)
+  while ((scan = heap_next (thread_p, hfid, NULL, &oid, &copy_recdes, &scan_cache, COPY,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       key_val =
 	heap_attrinfo_generate_key (thread_p, n_attrs, attr_ids, NULL, &attr_info, &copy_recdes, &tmpval,
@@ -16541,6 +16554,10 @@ xlocator_check_fk_validity (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid,
 	{
 	  goto end;
 	}
+    }
+  if (scan == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
     }
 
 end:
@@ -16722,6 +16739,10 @@ xlocator_lock_and_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * 
 		  if (scan == S_DOESNT_FIT)
 		    {
 		      retry_current_oid = true;
+		      break;
+		    }
+		  if (scan == S_ERROR && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
 		      break;
 		    }
 		  (*nfailed_instance_locks)++;
