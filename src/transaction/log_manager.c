@@ -44,6 +44,7 @@
 
 #include <cstdint>
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <vector>
@@ -12859,11 +12860,22 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  continue;
 	}
 
-      /* a client call is restarted only from its start (cdc_restart_call) */
-      if (!LSA_ISNULL (&cdc_Gl.consumer.call_start_lsa))
+      /* A client goes back to the start of its extraction call at most (cdc_restart_call), or, until its first call
+       * after it set an earlier position, to that position. That call moves call_start_lsa to the position before it
+       * moves next_lsa on, so next_lsa is read first: an old call_start_lsa then never comes with a next_lsa already
+       * moved. */
+      LOG_LSA oldest_lsa = cdc_Gl.consumer.next_lsa;
+      /* *INDENT-OFF* */
+      std::atomic_thread_fence (std::memory_order_acquire);
+      /* *INDENT-ON* */
+      const LOG_LSA call_start_lsa = cdc_Gl.consumer.call_start_lsa;
+      if (!LSA_ISNULL (&call_start_lsa))
 	{
-	  const LOG_LSA call_start_lsa = cdc_Gl.consumer.call_start_lsa;
-	  cdc_forget_tran_changes (&call_start_lsa);
+	  if (LSA_ISNULL (&oldest_lsa) || LSA_LT (&call_start_lsa, &oldest_lsa))
+	    {
+	      oldest_lsa = call_start_lsa;
+	    }
+	  cdc_forget_tran_changes (&oldest_lsa);
 	}
 
       /* the bytes of the LOB values the last DML item named come right after it, a piece at a time */
