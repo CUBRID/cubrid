@@ -289,6 +289,7 @@ class index_builder_loader_context : public cubthread::entry_manager
 {
   public:
     std::atomic_bool m_has_error;			/* set by a failed task; cleared only when the build starts */
+    bool m_has_workers;					/* false: the builder runs the tasks itself, in its own transaction */
     std::atomic<std::uint64_t> m_tasks_executed;	/* a failed task sets m_has_error before it adds itself here */
     const TP_DOMAIN *m_key_type;
     css_conn_entry *m_conn;
@@ -7818,6 +7819,7 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
   scancache->cache_last_fix_page = false;
 
   load_context.m_has_error = false;
+  load_context.m_has_workers = (ib_workpool != NULL);
   load_context.m_tasks_executed = 0UL;
   load_context.m_key_type = key_type;
   load_context.m_conn = thread_p->conn_entry;
@@ -8072,7 +8074,9 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
       return;
     }
 
-  if (thread_ref.get_system_tdes () == NULL && thread_ref.claim_system_worker () != NO_ERROR)
+  /* on_create () could not claim it */
+  if (m_load_context.m_has_workers && thread_ref.get_system_tdes () == NULL
+      && thread_ref.claim_system_worker () != NO_ERROR)
     {
       m_load_context.m_has_error = true;
       return;
