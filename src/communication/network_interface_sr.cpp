@@ -14240,7 +14240,8 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
     }
   else if (cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
     {
-      /* the client failed in the middle of a LOB value and asks for its extraction call again */
+      /* the client failed in the middle of a LOB value, or took the session over, and asks for its extraction call
+       * again */
       error_code = cdc_make_loginfo (thread_p, &start_lsa);
       if (error_code != NO_ERROR)
 	{

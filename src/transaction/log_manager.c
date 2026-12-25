@@ -19749,7 +19749,7 @@ cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
 
 /*
  * cdc_restart_call - Produce again from the start of the client's extraction call, which the client asks for again
- *                    after the call failed in the middle of a LOB value
+ *                    after the call failed in the middle of a LOB value, or after it took the session over
  *
  * return: NO_ERROR, ER_CDC_INVALID_LOG_LSA when lsa is not that start, or the error of cdc_validate_lsa ()
  *
@@ -19800,15 +19800,10 @@ cdc_reinitialize_queue (LOG_LSA * start_lsa)
   CDC_LOGINFO_ENTRY *consume = NULL;
 
   /* With LOB pieces, the queue is never kept in part: the pieces of a DML item carry its next_lsa, so cutting at
-   * start_lsa could keep them without the item, and the producer may be in the middle of a value. */
-  if (cdc_Gl.producer.produced_queue_size == 0 && !cdc_Gl.producer.lob_in_pieces)
-    {
-      cdc_log ("cdc_reinitialize_queue : don't need to be reinitialized");
-      goto end;
-    }
-
-  if (!cdc_Gl.producer.lob_in_pieces && LSA_LT (&cdc_Gl.first_loginfo_queue_lsa, start_lsa)
-      && LSA_GE (&cdc_Gl.last_loginfo_queue_lsa, start_lsa))
+   * start_lsa could keep them without the item, and the producer may be in the middle of a value.
+   * An empty queue is initialized too: the producer may have gone on past start_lsa, or hold LOB pieces to send. */
+  if (!cdc_Gl.producer.lob_in_pieces && cdc_Gl.producer.produced_queue_size != 0
+      && LSA_LT (&cdc_Gl.first_loginfo_queue_lsa, start_lsa) && LSA_GE (&cdc_Gl.last_loginfo_queue_lsa, start_lsa))
     {
       cdc_log
 	("cdc_reinitialize_queue : reconstruct existing log info queue to remove the log infos before the LOG_LSA (%lld | %d)",
@@ -19861,8 +19856,6 @@ cdc_reinitialize_queue (LOG_LSA * start_lsa)
     cdc_Gl.loginfo_queue = new lockfree::circular_queue <CDC_LOGINFO_ENTRY *> (MAX_CDC_LOGINFO_QUEUE_ENTRY);
           /* *INDENT-ON* */
     }
-
-end:
 
   cdc_log ("cdc_reinitialize_queue : reinitialize end");
 }
