@@ -1195,6 +1195,7 @@ namespace
   const int EXIT_ROW_HEADER_CHANGED = 61;
   const int EXIT_ROW_LOST = 62;
   const int EXIT_ROW_DATA_CHANGED = 63;
+  const int EXIT_INSID_DROPPED = 64;
   /* The flags of the source headers. The third row has all flags, as a header that was set to the maximum size. */
   const int REDISTRIBUTED_FLAGS[] =
   {
@@ -1245,9 +1246,43 @@ namespace
     return ok;
   }
 
+  /* Inserts a row as redistribution does, from a source with these header flags and values, and reads it back. */
+  void
+  insert_redistributed_row (const redistribute_layout &layout, HEAP_SCANCACHE &scan_cache, int row, int flags,
+			    MVCCID insid, OID &oid, MVCC_REC_HEADER &stored_header, int &stored_length)
+  {
+    RECDES heap_rec {};
+    MVCC_REC_HEADER header = MVCC_REC_HEADER_INITIALIZER;
+    MVCC_SET_FLAG (&header, flags);
+    MVCC_SET_INSID (&header, insid);
+    MVCC_SET_DELID (&header, layout.delid);
+    if (build_plain_heap_recdes (REDISTRIBUTED_DATA_SIZE, heap_rec) != NO_ERROR
+	|| or_mvcc_set_header (&heap_rec, &header) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    for (int pos = 0; pos < REDISTRIBUTED_DATA_SIZE; pos++)
+      {
+	heap_rec.data[heap_rec.length - REDISTRIBUTED_DATA_SIZE + pos] = redistributed_data_byte (row, pos);
+      }
+    HEAP_OPERATION_CONTEXT ctx;
+    heap_create_insert_context (&ctx, const_cast<HFID *> (&layout.hfid), const_cast<OID *> (&layout.class_oid),
+				&heap_rec, &scan_cache);
+    ctx.update_in_place = UPDATE_INPLACE_OLD_MVCCID;
+    const int err = heap_insert_logical (thread_p, &ctx, NULL);
+    oid = ctx.res_oid;
+    recdes_free_data_area (&heap_rec);
+    bool is_data_same = false;
+    if (err != NO_ERROR || !read_stored_row (oid, row, stored_header, stored_length, is_data_same) || !is_data_same)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+  }
+
   /* Step 1: insert rows as redistribution does, commit, and stop before the heap page is written. An INSID is
    * MVCCID_ALL_VISIBLE, a previous version LSA is null, and a DELID is MVCCID_NULL or the MVCCID of a committed
-   * transaction. */
+   * transaction. One more row has an INSID with a value, which the insert must keep. That row is checked only here:
+   * redo gives it the MVCCID of the inserting transaction. */
   void
   stop_after_redistribute_insert (int layout_fd, bool with_null_delid)
   {
@@ -1272,33 +1307,18 @@ namespace
     start_scan_cache (scan_cache, layout.hfid, layout.class_oid);
     for (int i = 0; i < NUM_REDISTRIBUTED_ROWS; i++)
       {
-	RECDES heap_rec {};
-	MVCC_REC_HEADER header = MVCC_REC_HEADER_INITIALIZER;
-	MVCC_SET_FLAG (&header, REDISTRIBUTED_FLAGS[i]);
-	MVCC_SET_INSID (&header, MVCCID_ALL_VISIBLE);
-	MVCC_SET_DELID (&header, layout.delid);
-	if (build_plain_heap_recdes (REDISTRIBUTED_DATA_SIZE, heap_rec) != NO_ERROR
-	    || or_mvcc_set_header (&heap_rec, &header) != NO_ERROR)
-	  {
-	    std::_Exit (EXIT_SETUP_FAILED);
-	  }
-	for (int pos = 0; pos < REDISTRIBUTED_DATA_SIZE; pos++)
-	  {
-	    heap_rec.data[heap_rec.length - REDISTRIBUTED_DATA_SIZE + pos] = redistributed_data_byte (i, pos);
-	  }
-	HEAP_OPERATION_CONTEXT ctx;
-	heap_create_insert_context (&ctx, &layout.hfid, &layout.class_oid, &heap_rec, &scan_cache);
-	ctx.update_in_place = UPDATE_INPLACE_OLD_MVCCID;
-	const int err = heap_insert_logical (thread_p, &ctx, NULL);
-	layout.heap_oids[i] = ctx.res_oid;
-	recdes_free_data_area (&heap_rec);
-	bool is_data_same = false;
-	if (err != NO_ERROR
-	    || !read_stored_row (layout.heap_oids[i], i, layout.headers[i], layout.lengths[i], is_data_same)
-	    || !is_data_same)
-	  {
-	    std::_Exit (EXIT_SETUP_FAILED);
-	  }
+	insert_redistributed_row (layout, scan_cache, i, REDISTRIBUTED_FLAGS[i], MVCCID_ALL_VISIBLE,
+				  layout.heap_oids[i], layout.headers[i], layout.lengths[i]);
+      }
+    OID valued_oid = OID_INITIALIZER;
+    MVCC_REC_HEADER valued_header = MVCC_REC_HEADER_INITIALIZER;
+    int valued_length = 0;
+    insert_redistributed_row (layout, scan_cache, NUM_REDISTRIBUTED_ROWS, OR_MVCC_FLAG_VALID_INSID, committed_mvccid,
+			      valued_oid, valued_header, valued_length);
+    if (valued_header.mvcc_flag != OR_MVCC_FLAG_VALID_INSID || MVCC_GET_INSID (&valued_header) != committed_mvccid
+	|| valued_length != HEAP_HDR_SIZE + OR_MVCCID_SIZE + REDISTRIBUTED_DATA_SIZE)
+      {
+	std::_Exit (EXIT_INSID_DROPPED);
       }
     (void) heap_scancache_end (thread_p, &scan_cache);
 
@@ -1450,7 +1470,7 @@ namespace
     close (fds[0]);
     ASSERT_EQ (stopped, EXIT_STOPPED_AFTER_REDISTRIBUTE)
 	<< "the child did not stop after the inserts (" << EXIT_BOOT_FAILED << ": boot; " << EXIT_SETUP_FAILED
-	<< ": setup)";
+	<< ": setup; " << EXIT_INSID_DROPPED << ": the insert did not keep an INSID with a value)";
     ASSERT_EQ (got, (ssize_t) sizeof (layout));
 
     fflush (NULL);
