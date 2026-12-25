@@ -24,8 +24,10 @@
 
 #include "expr_compile.h"
 
+#include "dbtype.h"
 #include "memory_alloc.h"
 #include "object_domain_convert.h"
+#include "object_primitive.h"
 #include "object_representation.h"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
@@ -172,6 +174,9 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
 
   unpack_info->alloc_size = body_size;
   unpack_info->alloc_buf = (char *) unpack_info + head_offset;
+  unpack_info->owned_parts = NULL;
+  unpack_info->owned_count = 0;
+  unpack_info->owned_max = 0;
   unpack_info->additional_buffers = NULL;
   unpack_info->clone_arena = NULL;
   unpack_info->charged_account = NULL;
@@ -188,29 +193,35 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
 }
 
 /*
- * stx_grow_visited_ptrs () - a larger array of visited pointers, with what the old one holds; free with a size of 0
+ * stx_grow_array () - a larger array of visited pointers or owned parts, with what the old one holds; free with a size
+ *                     of 0
  *   return: the array, or NULL (the old one then stays as it is)
  *
  * Note: the arrays live as long as the unpacking of one stream does. They are not on the current private heap, which
  *       is the arena of a cached plan here: it would keep them for the life of the plan.
  */
-static STX_VISITED_PTR *
-stx_grow_visited_ptrs (THREAD_ENTRY *thread_p, STX_VISITED_PTR *old_ptrs, int count)
+static void *
+stx_grow_array (THREAD_ENTRY *thread_p, void *old_array, size_t size)
 {
 #if defined (SERVER_MODE)
-  if (count == 0)
+  if (size == 0)
     {
-      (void) rtmem_free (thread_p->own_heap_id, old_ptrs);
+      (void) rtmem_free (thread_p->own_heap_id, old_array);
       return NULL;
     }
-  return (STX_VISITED_PTR *) rtmem_realloc (thread_p->own_heap_id, old_ptrs, sizeof (STX_VISITED_PTR) * count);
+  return rtmem_realloc (thread_p->own_heap_id, old_array, size);
 #else /* SERVER_MODE */
-  if (count == 0)
+  if (size == 0)
     {
-      free (old_ptrs);
+      free (old_array);
       return NULL;
     }
-  return (STX_VISITED_PTR *) realloc (old_ptrs, sizeof (STX_VISITED_PTR) * count);
+  void *new_array = realloc (old_array, size);
+  if (new_array == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+    }
+  return new_array;
 #endif /* SERVER_MODE */
 }
 
@@ -237,7 +248,8 @@ stx_mark_struct_visited (THREAD_ENTRY *thread_p, const void *ptr, void *str)
   if (xasl_unpack_info->ptr_max[block_no] <= new_lwm)
     {
       const int new_max = MAX ((int) START_PTR_PER_BLOCK, xasl_unpack_info->ptr_max[block_no] * 2);
-      STX_VISITED_PTR *new_ptrs = stx_grow_visited_ptrs (thread_p, xasl_unpack_info->ptr_blocks[block_no], new_max);
+      STX_VISITED_PTR *new_ptrs = (STX_VISITED_PTR *) stx_grow_array (thread_p, xasl_unpack_info->ptr_blocks[block_no],
+				  sizeof (STX_VISITED_PTR) * new_max);
 
       if (new_ptrs == NULL)
 	{
@@ -292,21 +304,84 @@ stx_get_struct_visited_ptr (THREAD_ENTRY *thread_p, const void *ptr)
 }
 
 /*
+ * stx_own_part () - note a part of the tree that has memory of its own, for a tree that fails later in its read
+ *   return: NO_ERROR, or ER_FAILED with xasl_errcode set: the part is freed then
+ *   ptr(in): the part
+ *   free_func(in): what frees it
+ */
+int
+stx_own_part (THREAD_ENTRY *thread_p, void *ptr, void (*free_func) (void *ptr))
+{
+  XASL_UNPACK_INFO *info = get_xasl_unpack_info_ptr (thread_p);
+
+  if (info->owned_count >= info->owned_max)
+    {
+      const int new_max = MAX ((int) START_PTR_PER_BLOCK, info->owned_max * 2);
+      STX_OWNED_PART *new_parts = (STX_OWNED_PART *) stx_grow_array (thread_p, info->owned_parts,
+				  sizeof (STX_OWNED_PART) * new_max);
+
+      if (new_parts == NULL)
+	{
+	  free_func (ptr);
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return ER_FAILED;
+	}
+      info->owned_parts = new_parts;
+      info->owned_max = new_max;
+    }
+  info->owned_parts[info->owned_count++] = { ptr, free_func };
+  return NO_ERROR;
+}
+
+static void
+stx_free_db_value (void *value)
+{
+  pr_clear_value ((DB_VALUE *) value);
+}
+
+/* stx_own_part () for a value of the tree; one without memory of its own needs no note */
+int
+stx_own_db_value (THREAD_ENTRY *thread_p, DB_VALUE *value)
+{
+  const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (value);
+  const bool is_collection = TP_IS_SET_TYPE (type) || type == DB_TYPE_VOBJ;
+
+  if (!DB_NEED_CLEAR (value) && (DB_IS_NULL (value) || !is_collection))
+    {
+      return NO_ERROR;
+    }
+  return stx_own_part (thread_p, value, stx_free_db_value);
+}
+
+/*
  * stx_free_visited_ptrs () -
  *   return:
+ *   is_tree_built(in): false for a read that failed: what its parts own is freed as well
  *
- * Note: free memory allocated to manage visited ptr constants
+ * Note: free memory allocated to manage visited ptr constants and owned parts
  */
 void
-stx_free_visited_ptrs (THREAD_ENTRY *thread_p)
+stx_free_visited_ptrs (THREAD_ENTRY *thread_p, bool is_tree_built)
 {
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
+
+  if (xasl_unpack_info->owned_parts != NULL)
+    {
+      for (int i = 0; !is_tree_built && i < xasl_unpack_info->owned_count; i++)
+	{
+	  xasl_unpack_info->owned_parts[i].free_func (xasl_unpack_info->owned_parts[i].ptr);
+	}
+      xasl_unpack_info->owned_parts = (STX_OWNED_PART *) stx_grow_array (thread_p, xasl_unpack_info->owned_parts, 0);
+      xasl_unpack_info->owned_count = 0;
+      xasl_unpack_info->owned_max = 0;
+    }
 
   for (size_t i = 0; i < MAX_PTR_BLOCKS; i++)
     {
       if (xasl_unpack_info->ptr_blocks[i])
 	{
-	  xasl_unpack_info->ptr_blocks[i] = stx_grow_visited_ptrs (thread_p, xasl_unpack_info->ptr_blocks[i], 0);
+	  xasl_unpack_info->ptr_blocks[i] =
+		  (STX_VISITED_PTR *) stx_grow_array (thread_p, xasl_unpack_info->ptr_blocks[i], 0);
 	}
     }
   memset (xasl_unpack_info->ptr_lwm, 0x00, sizeof (xasl_unpack_info->ptr_lwm));
@@ -424,9 +499,10 @@ stx_build_db_value (THREAD_ENTRY *thread_p, char *ptr, DB_VALUE *value)
   if (ptr == NULL)
     {
       stx_set_xasl_errcode (thread_p, er_errid ());
+      return NULL;
     }
 
-  return ptr;
+  return stx_own_db_value (thread_p, value) == NO_ERROR ? ptr : NULL;
 }
 
 char *

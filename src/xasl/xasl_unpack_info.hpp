@@ -38,6 +38,14 @@ struct visited_ptr
   void *str;			/* where the struct pointed by 'ptr' is stored */
 };
 
+/* a part of the tree that has memory of its own, beside what stx_alloc_struct () gives: a constant or a PL signature */
+typedef struct stx_owned_part STX_OWNED_PART;
+struct stx_owned_part
+{
+  void *ptr;
+  void (*free_func) (void *ptr);
+};
+
 /* structure for additional memory during filtered predicate unpacking */
 typedef struct unpack_extra_buf UNPACK_EXTRA_BUF;
 struct unpack_extra_buf
@@ -69,6 +77,11 @@ struct xasl_unpack_info
   int ptr_max[MAX_PTR_BLOCKS];
 
   int alloc_size;		/* alloced buf size */
+
+  /* the parts with memory of their own, while the tree is read: a tree that fails is freed by them */
+  STX_OWNED_PART *owned_parts;
+  int owned_count;
+  int owned_max;
 
   /* list of additional buffers allocated during xasl unpacking */
   UNPACK_EXTRA_BUF *additional_buffers;

@@ -9516,6 +9516,8 @@ xts_debug_check (const T &t, char *pack_start, const char *pack_end)
       return;
     }
   get_xasl_unpack_info_ptr (NULL)->track_allocated_bufers = 1;
+  // the client does not clear the error of an earlier check elsewhere
+  stx_set_xasl_errcode (NULL, NO_ERROR);
 
   // check sizeof is correct
   std::size_t buf_size = pack_end - pack_start;
@@ -9525,20 +9527,29 @@ xts_debug_check (const T &t, char *pack_start, const char *pack_end)
   // build object from packed data
   T unpack_t;
   char * unpack_end = stx_build (NULL, pack_start, unpack_t);
-  if (unpack_end != pack_end)
+  if (unpack_end == NULL)
     {
-      // this leads to build corruption
-      assert (false);
+      // a value found no memory: there is nothing to compare
+      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
+    }
+  else
+    {
+      if (unpack_end != pack_end)
+	{
+	  // this leads to build corruption
+	  assert (false);
+	}
+
+      if (!xasl_stream_compare (t, unpack_t))
+	{
+	  // data is not consistent
+	  assert (false);
+	}
+
+      xts_debug_clear (unpack_t);
     }
 
-  if (!xasl_stream_compare (t, unpack_t))
-    {
-      // data is not consistent
-      assert (false);
-    }
-
-  xts_debug_clear (unpack_t);
-
+  stx_free_visited_ptrs (NULL, unpack_end != NULL);
   xasl_unpack_info* unpack_info = get_xasl_unpack_info_ptr (NULL);
   free_xasl_unpack_info (NULL, unpack_info);
   set_xasl_unpack_info_ptr (NULL, NULL);

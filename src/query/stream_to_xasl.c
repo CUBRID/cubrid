@@ -317,7 +317,7 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   xasl->query_in_progress = false;
 end:
   /* the visited-pointer blocks live in the unpack info: release them before the block itself */
-  stx_free_visited_ptrs (thread_p);
+  stx_free_visited_ptrs (thread_p, xasl != NULL);
   if (xasl == NULL)
     {
       free_xasl_unpack_info (thread_p, unpack_info_p);
@@ -399,7 +399,7 @@ stx_map_stream_to_filter_pred (THREAD_ENTRY * thread_p, pred_expr_with_context *
 
 end:
   /* the visited-pointer blocks live in the unpack info: release them before the block itself */
-  stx_free_visited_ptrs (thread_p);
+  stx_free_visited_ptrs (thread_p, pwc != NULL);
   if (pwc == NULL)
     {
       free_xasl_unpack_info (thread_p, unpack_info_p);
@@ -474,7 +474,7 @@ stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *x
 
 end:
   /* the visited-pointer blocks live in the unpack info: release them before the block itself */
-  stx_free_visited_ptrs (thread_p);
+  stx_free_visited_ptrs (thread_p, p_xasl != NULL);
   if (p_xasl == NULL)
     {
       free_xasl_unpack_info (thread_p, unpack_info_p);
@@ -1163,8 +1163,9 @@ stx_restore_filter_pred_node (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
-  if (stx_build_filter_pred_node (thread_p, ptr, pred) == NULL)
+  if (stx_build_filter_pred_node (thread_p, ptr, pred) == NULL || stx_get_xasl_errcode (thread_p) != NO_ERROR)
     {
+      db_private_free_and_init (thread_p, pred);
       return NULL;
     }
 
@@ -1447,6 +1448,18 @@ stx_restore_list_id (THREAD_ENTRY * thread_p, char *ptr)
  * stx_restore_pl_sig () -
  *
  */
+static void
+stx_free_pl_sig (void *sig)
+{
+  delete (PL_SIGNATURE_TYPE *) sig;
+}
+
+static void
+stx_free_pl_sig_array (void *sig_array)
+{
+  delete (PL_SIGNATURE_ARRAY_TYPE *) sig_array;
+}
+
 static PL_SIGNATURE_TYPE *
 stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
 {
@@ -1474,12 +1487,15 @@ stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
   sig = new (std::nothrow) PL_SIGNATURE_TYPE;
 #endif
 
-  if (sig != NULL)
+  if (sig == NULL)
     {
-      sig->is_disposable = !get_xasl_unpack_info_ptr (thread_p)->use_xasl_clone;
+      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+      return NULL;
     }
+  sig->is_disposable = !get_xasl_unpack_info_ptr (thread_p)->use_xasl_clone;
 
-  if (stx_mark_struct_visited (thread_p, ptr, sig) == ER_FAILED || stx_build_pl_sig (thread_p, ptr, sig) == NULL)
+  if (stx_own_part (thread_p, sig, stx_free_pl_sig) != NO_ERROR
+      || stx_mark_struct_visited (thread_p, ptr, sig) == ER_FAILED || stx_build_pl_sig (thread_p, ptr, sig) == NULL)
     {
       return NULL;
     }
@@ -1518,13 +1534,16 @@ stx_restore_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr)
   sig_array = new (std::nothrow) PL_SIGNATURE_ARRAY_TYPE;
 #endif
 
-  if (sig_array != NULL)
+  if (sig_array == NULL)
     {
-      sig_array->is_disposable = !get_xasl_unpack_info_ptr (thread_p)->use_xasl_clone;
+      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+      return NULL;
     }
+  sig_array->is_disposable = !get_xasl_unpack_info_ptr (thread_p)->use_xasl_clone;
 
-  if (stx_mark_struct_visited (thread_p, ptr, sig_array) == ER_FAILED ||
-      stx_build_pl_sig_array (thread_p, ptr, sig_array) == NULL)
+  if (stx_own_part (thread_p, sig_array, stx_free_pl_sig_array) != NO_ERROR
+      || stx_mark_struct_visited (thread_p, ptr, sig_array) == ER_FAILED
+      || stx_build_pl_sig_array (thread_p, ptr, sig_array) == NULL)
     {
       return NULL;
     }
@@ -1738,6 +1757,16 @@ stx_restore_key_val_array (THREAD_ENTRY * thread_p, char *ptr, int nelements)
       if (ptr == NULL)
 	{
 	  stx_set_xasl_errcode (thread_p, er_errid ());
+	  (void) stx_own_db_value (thread_p, &key_val_array[i].key1);
+	  return NULL;
+	}
+      if (stx_own_db_value (thread_p, &key_val_array[i].key1) != NO_ERROR)
+	{
+	  pr_clear_value (&key_val_array[i].key2);
+	  return NULL;
+	}
+      if (stx_own_db_value (thread_p, &key_val_array[i].key2) != NO_ERROR)
+	{
 	  return NULL;
 	}
     }
@@ -2062,7 +2091,8 @@ stx_literal_key (const REGU_VARIABLE * regu, const TP_DOMAIN ** domain, DOMAIN_C
       return false;
     }
   const DB_VALUE *literal = &regu->value.dbval;
-  const TP_DOMAIN *value_domain = DB_IS_NULL (literal) ? &tp_Null_domain : tp_domain_resolve_value (literal, NULL);
+  TP_DOMAIN *value_domain = DB_IS_NULL (literal) ? &tp_Null_domain : tp_domain_resolve_value (literal, NULL);
+  stx_check_domain (thread_get_thread_entry_info (), value_domain);	/* a JSON schema can find no memory */
   const bool collate = REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_APPLY_COLLATION) && regu->domain != NULL
     && TP_TYPE_HAS_COLLATION (TP_DOMAIN_TYPE (regu->domain));
   domain_compare_key_of (value_domain, key);
