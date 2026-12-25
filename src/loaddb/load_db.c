@@ -909,8 +909,8 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 	  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
 						  LOADDB_MSG_FK_NOT_CHECKED));
 	  util_log_write_errstr ("%s\n", db_error_string (3));
-	  /* the index and trigger files may be loaded next: do not keep the locks of the check for them. Abort only after
-	   * the error is printed, as it clears the error */
+	  /* the index and trigger files may be loaded next: do not keep the locks of the check for them. Abort only
+	   * after the error is printed, as it clears the error */
 	  (void) db_abort_transaction ();
 	  if (interrupt_query)
 	    {
@@ -1903,8 +1903,13 @@ load_object_file (load_args * args, int *exit_status, std::vector<std::string> &
 	{
 	  return error_code;
 	}
-      if (std::none_of (args->ignore_classes.begin (), args->ignore_classes.end (), [args] (const std::string &ignored)
-      { return intl_identifier_casecmp (ignored.c_str (), args->table_name.c_str ()) == 0; }))
+      /* *INDENT-OFF* */
+      auto is_table = [args] (const std::string &ignored)
+      {
+	return intl_identifier_casecmp (ignored.c_str (), args->table_name.c_str ()) == 0;
+      };
+      /* *INDENT-ON* */
+      if (std::none_of (args->ignore_classes.begin (), args->ignore_classes.end (), is_table))
 	{
 	  loaded_classes.push_back (args->table_name);
 	}
@@ -2678,6 +2683,11 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
 	  i++;
 	}
     }
+  if (error == NO_ERROR && checks.empty ())
+    {
+      /* do not keep the locks of the classes that were looked at */
+      error = db_commit_transaction ();
+    }
   if (error == NO_ERROR && interrupt_query)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
@@ -2707,11 +2717,15 @@ ldr_report_unchecked_foreign_keys (const load_args &args, const std::vector<std:
   std::vector<ldr_fk_check> checks;
   int au_save = 0;
 
+  /* the load has failed already: do not wait for long behind a transaction that changes the schema of a table */
+  const int old_wait_msecs = tran_reset_wait_times (LOAD_FK_CHECK_LOCK_WAIT_MSECS);
   AU_SAVE_AND_DISABLE (au_save);
-  (void) ldr_collect_fk_checks (args, loaded_classes, checks);
+  const int error = ldr_collect_fk_checks (args, loaded_classes, checks);
   AU_RESTORE (au_save);
+  (void) tran_reset_wait_times (old_wait_msecs);
 
-  if (!checks.empty ())
+  /* on an error, such as a lock that was not given in time, the tables may have foreign keys that were not seen */
+  if (!checks.empty () || error != NO_ERROR)
     {
       print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_FK_NOT_CHECKED));
     }
