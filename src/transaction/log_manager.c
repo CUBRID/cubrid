@@ -429,7 +429,7 @@ static int cdc_put_value_to_loginfo (db_value * new_value, char **ptr);
 static int cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr);
 static bool cdc_is_lob_file (THREAD_ENTRY * thread_p, const VFID * vfid);
 static void cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user);
-static void cdc_undo_tran_changes (const LOG_LSA * from_lsa);
+static void cdc_move_tran_changes (const LOG_LSA * lsa);
 static void cdc_forget_tran_changes (const LOG_LSA * before_lsa);
 static const LOG_LSA cdc_Null_lsa = LSA_INITIALIZER;
 /* Whether a file the producer met in an RVOOS_INSERT is an Internal LOB file, by its volid and fileid. Only the producer
@@ -12130,6 +12130,21 @@ enum
 };
 
 /*
+ * cdc_drop_first_tran_change - Drop the first change of the list
+ */
+/* *INDENT-OFF* */
+static void
+cdc_drop_first_tran_change (std::deque<CDC_PRODUCER::tran_change> &changes)
+{
+  if (changes.front ().user != NULL)
+    {
+      free (changes.front ().user);
+    }
+  changes.pop_front ();
+}
+/* *INDENT-ON* */
+
+/*
  * cdc_note_tran_change - Record a change to tran_user or tran_ignore that the log at lsa made
  *
  *   user(in): for CDC_TRAN_USER_REMOVED, the user taken out, which the change now owns
@@ -12138,6 +12153,14 @@ static void
 cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user)
 {
   /* *INDENT-OFF* */
+  auto &undone = cdc_Gl.producer.undone_tran_changes;
+
+  /* the logs up to this one have been read again */
+  while (!undone.empty () && LSA_LE (&undone.front ().lsa, lsa))
+    {
+      cdc_drop_first_tran_change (undone);
+    }
+
   try
     {
       cdc_Gl.producer.tran_changes.push_back ({ *lsa, trid, kind, user });
@@ -12154,70 +12177,111 @@ cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user)
 }
 
 /*
- * cdc_undo_tran_changes - Take back the changes the logs from from_lsa on made to tran_user and tran_ignore, newest
- *                         first, for a producer that is to read those logs again. Called with the producer paused.
+ * cdc_apply_tran_change - Make a change to tran_user or tran_ignore again, or take it back
+ *
+ *   change(in/out): the change. It owns the user when tran_user does not have it.
+ *   undo(in): whether to take it back
  */
+/* *INDENT-OFF* */
 static void
-cdc_undo_tran_changes (const LOG_LSA * from_lsa)
+cdc_apply_tran_change (CDC_PRODUCER::tran_change &change, bool undo)
 {
-  /* *INDENT-OFF* */
-  auto &changes = cdc_Gl.producer.tran_changes;
+  auto &users = cdc_Gl.producer.tran_user;
+  auto &ignored = cdc_Gl.producer.tran_ignore;
+  const bool is_user = change.kind == CDC_TRAN_USER_ADDED || change.kind == CDC_TRAN_USER_REMOVED;
+  const bool is_added = change.kind == CDC_TRAN_USER_ADDED || change.kind == CDC_TRAN_IGNORE_ADDED;
 
-  while (!changes.empty () && LSA_GE (&changes.back ().lsa, from_lsa))
+  if (is_added != undo)
     {
-      CDC_PRODUCER::tran_change change = changes.back ();
-      changes.pop_back ();
-
-      switch (change.kind)
+      if (!is_user)
         {
-        case CDC_TRAN_USER_ADDED:
-          {
-            auto found = cdc_Gl.producer.tran_user.find (change.trid);
-            if (found != cdc_Gl.producer.tran_user.end ())
-              {
-                free (found->second);
-                cdc_Gl.producer.tran_user.erase (found);
-              }
-          }
-          break;
-        case CDC_TRAN_USER_REMOVED:
-          if (cdc_Gl.producer.tran_user.count (change.trid) == 0)
-            {
-              cdc_Gl.producer.tran_user.emplace (change.trid, change.user);
-            }
-          else
+          ignored.emplace (change.trid, 1);
+        }
+      else if (change.user != NULL && users.emplace (change.trid, change.user).second)
+        {
+          change.user = NULL;
+        }
+    }
+  else if (!is_user)
+    {
+      ignored.erase (change.trid);
+    }
+  else
+    {
+      auto found = users.find (change.trid);
+      if (found != users.end ())
+        {
+          if (change.user != NULL)
             {
               free (change.user);
             }
-          break;
-        case CDC_TRAN_IGNORE_ADDED:
-          cdc_Gl.producer.tran_ignore.erase (change.trid);
-          break;
-        case CDC_TRAN_IGNORE_REMOVED:
-          cdc_Gl.producer.tran_ignore.emplace (change.trid, 1);
-          break;
+          change.user = found->second;
+          users.erase (found);
         }
+    }
+}
+/* *INDENT-ON* */
+
+/*
+ * cdc_move_tran_changes - Bring tran_user and tran_ignore to what they were at lsa, as far as the producer has read
+ *                         the logs: take back the changes of the logs from lsa on, newest first, or make again the
+ *                         ones taken back before that lie before lsa. Called with the producer paused, before
+ *                         next_extraction_lsa moves to lsa.
+ */
+static void
+cdc_move_tran_changes (const LOG_LSA * lsa)
+{
+  /* *INDENT-OFF* */
+  auto &changes = cdc_Gl.producer.tran_changes;
+  auto &undone = cdc_Gl.producer.undone_tran_changes;
+
+  /* the producer has read these logs again */
+  while (!undone.empty () && LSA_LT (&undone.front ().lsa, &cdc_Gl.producer.next_extraction_lsa))
+    {
+      cdc_drop_first_tran_change (undone);
+    }
+
+  try
+    {
+      while (!changes.empty () && LSA_GE (&changes.back ().lsa, lsa))
+        {
+          undone.push_front (changes.back ());
+          changes.pop_back ();
+          cdc_apply_tran_change (undone.front (), true);
+        }
+      while (!undone.empty () && LSA_LT (&undone.front ().lsa, lsa))
+        {
+          changes.push_back (undone.front ());
+          undone.pop_front ();
+          cdc_apply_tran_change (changes.back (), false);
+        }
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* the changes left are not made: the end of a transaction may give no item, as before the changes were kept */
+      cdc_log ("cdc_move_tran_changes : out of memory at LOG_LSA (%lld | %d)", LSA_AS_ARGS (lsa));
     }
   /* *INDENT-ON* */
 }
 
 /*
  * cdc_forget_tran_changes - Drop the changes older than before_lsa, which no restart goes back to; a NULL position
- *                           drops them all
+ *                           drops them all, also the ones taken back
  */
 static void
 cdc_forget_tran_changes (const LOG_LSA * before_lsa)
 {
   /* *INDENT-OFF* */
   auto &changes = cdc_Gl.producer.tran_changes;
+  auto &undone = cdc_Gl.producer.undone_tran_changes;
 
   while (!changes.empty () && (LSA_ISNULL (before_lsa) || LSA_LT (&changes.front ().lsa, before_lsa)))
     {
-      if (changes.front ().user != NULL)
-        {
-          free (changes.front ().user);
-        }
-      changes.pop_front ();
+      cdc_drop_first_tran_change (changes);
+    }
+  while (LSA_ISNULL (before_lsa) && !undone.empty ())
+    {
+      cdc_drop_first_tran_change (undone);
     }
   /* *INDENT-ON* */
 }
@@ -12388,7 +12452,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	  goto error;
 	}
 
-      /* kept for a restart that reads this log again (cdc_undo_tran_changes) */
+      /* kept for a restart that reads this log again (cdc_move_tran_changes) */
       cdc_Gl.producer.tran_user.erase (trid);
       cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_REMOVED, tran_user);
       tran_user = NULL;
@@ -19725,8 +19789,9 @@ cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
 
   /* The logs read again find the users and the ignored transactions as they were the first time: without the user, the
    * end of a transaction the producer already passed would give no item. The older changes stay for a client that asks
-   * for the start of its extraction call next (cdc_restart_call). */
-  cdc_undo_tran_changes (lsa);
+   * for the start of its extraction call next (cdc_restart_call), and the ones taken back for one that goes on from a
+   * later position before the producer reads their logs again. */
+  cdc_move_tran_changes (lsa);
 
   /* After a restart nothing tells what was pending at lsa, but the active log header still names the archive the
    * last session kept, which holds every log pending there. Read the logs again from the start of that archive and
