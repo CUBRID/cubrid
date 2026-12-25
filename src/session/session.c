@@ -1568,6 +1568,15 @@ session_add_variable (THREAD_ENTRY * thread_p, SESSION_STATE * state_p, const DB
   const char *name_str;
   rtmem_query_account_t *acc = session_ensure_rtmem_account (state_p, thread_p);
 
+#if defined (SERVER_MODE)
+  if (acc == NULL)
+    {
+      /* the free would take the bytes of the value from an account made later, which never had them */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (rtmem_query_account_t));
+      return ER_FAILED;
+    }
+#endif /* SERVER_MODE */
+
   assert (DB_VALUE_DOMAIN_TYPE (name) == DB_TYPE_CHAR);
 
   name_str = db_get_string (name);

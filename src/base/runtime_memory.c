@@ -2551,20 +2551,26 @@ rtmem_check_growth (rtmem_query_account_t * caller_acc, size_t grown_bytes, size
     }
 }
 
-/* Whether growth_bytes that a session asks for itself must be refused: with them it is over the limit alone, or it was chosen
+/* Whether growth_bytes that a session asks for itself must be refused: with them it is over the limit alone, and the limit
+ * may end the statements of its client (as in rtmem_check_growth ()), or it was chosen
  * and holds as much as it did then. They count as the block that rtmem_must_refuse () looks at does, which is taken already. */
 bool
 rtmem_session_account_is_chosen (rtmem_query_account_t * acc, int64_t growth_bytes)
 {
   int64_t limit = (int64_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
   int64_t t = __atomic_load_n (&g_rtmem_tunable.v, __ATOMIC_RELAXED);
-  if (acc == NULL || limit == 0 || MAX (rtmem_sum_untunable (), 0) + MAX (t, 0) <= limit)
+  if (acc == NULL || limit == 0 || MAX (rtmem_sum_untunable (), 0) + MAX (t, 0) + growth_bytes <= limit)
     {
       return false;
     }
   int64_t session_bytes = rtmem_account_session_bytes (acc) + growth_bytes;
-  return session_bytes > limit || (__atomic_load_n (&acc->abort_since_sec, __ATOMIC_RELAXED) != 0U
-				   && (session_bytes + 1023) / 1024 >= rtmem_account_get_kib (acc));
+  if (session_bytes > limit)
+    {
+      rtmem_tran_eligible_cb_t eligible_cb = __atomic_load_n (&g_rtmem_eligible_cb, __ATOMIC_ACQUIRE);
+      return eligible_cb == NULL || eligible_cb (rtmem_decode_tran (acc->tran_tag), acc->session_id);
+    }
+  return __atomic_load_n (&acc->abort_since_sec, __ATOMIC_RELAXED) != 0U
+    && (session_bytes + 1023) / 1024 >= rtmem_account_get_kib (acc);
 }
 
 void
@@ -6391,7 +6397,25 @@ rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
       || (rtmem_is_qctx_heap_id (heap_id) && rtmem_heap_id_to_qctx (heap_id)->use_sys_malloc))
     {
       rtmem_sys_node_t *old_n = rtmem_sys_qctx_remove_ptr (ptr);
+#if defined (RTMEM_TRACK_QCTX)
+      /* locked over the realloc: another thread may get the old address at once, and would track it before the move */
+      rtmem_query_ctx_t *tracked_qctx = (old_n != NULL && old_n->qctx->tracker != NULL) ? old_n->qctx : NULL;
+      if (tracked_qctx != NULL)
+	{
+	  pthread_mutex_lock (&tracked_qctx->track_lock);
+	}
+#endif
       void *np = realloc (ptr, new_size);
+#if defined (RTMEM_TRACK_QCTX)
+      if (tracked_qctx != NULL)
+	{
+	  if (np != NULL)
+	    {
+	      tracked_qctx->tracker->move (ptr, np, cubbase::restrack_caller::get (), new_size);
+	    }
+	  pthread_mutex_unlock (&tracked_qctx->track_lock);
+	}
+#endif
       if (np == NULL)
 	{
 	  if (old_n != NULL)
@@ -6407,14 +6431,6 @@ rtmem_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
 	  old_n->ptr = np;
 	  old_n->size = new_size;
 	  __atomic_fetch_add (&old_n->qctx->sys_live_bytes, delta, __ATOMIC_RELAXED);
-#if defined (RTMEM_TRACK_QCTX)
-	  if (old_n->qctx->tracker != NULL)
-	    {
-	      pthread_mutex_lock (&old_n->qctx->track_lock);
-	      old_n->qctx->tracker->move (ptr, np, cubbase::restrack_caller::get (), new_size);
-	      pthread_mutex_unlock (&old_n->qctx->track_lock);
-	    }
-#endif
 	  rtmem_sys_qctx_insert (old_n);
 	}
       return np;
