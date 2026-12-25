@@ -410,6 +410,15 @@ tran_commit (bool retain_lock)
 	case TRAN_UNACTIVE_UNILATERALLY_ABORTED:
 	  /* The commit failed */
 	  ASSERT_ERROR_AND_SET (error_code);
+
+	  /* The workspace has what the server rolled back. A class would count as current again once another change of it
+	   * reaches the same cache coherency number. */
+#if defined(SA_MODE)
+	  ws_clear ();
+#else /* SA_MODE */
+	  ws_abort_mops (false);
+	  ws_filter_dirty ();
+#endif /* SA_MODE */
 #if defined(CUBRID_DEBUG)
 	  er_log_debug (ARG_FILE_LINE, "tran_commit: Unable to commit. Transaction was aborted\n");
 #endif /* CUBRID_DEBUG */

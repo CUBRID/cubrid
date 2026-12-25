@@ -3380,9 +3380,6 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	  (void) db_query_set_copy_tplvalue (result, 0 /* peek */ );
 	}
 
-      net_buf_cp_byte (net_buf, stmt_type);
-      net_buf_cp_int (net_buf, res_count, NULL);
-
       db_make_null (&val);
       memset (&ins_oid, 0, sizeof (T_OBJECT));
 
@@ -3393,15 +3390,21 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	  dbobj_to_casobj (ins_obj_p, &ins_oid);
 	  db_value_clear (&val);
 	}
-      net_buf_cp_object (net_buf, &ins_oid);
 
       db_query_end (result);
       db_close_session (session);
+      session = NULL;
 
-      if (auto_commit_mode == TRUE)
+      /* before the reply: a query whose commit found no memory is rolled back */
+      if (auto_commit_mode == TRUE && db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
-	  db_commit_transaction ();
+	  goto batch_error;
 	}
+
+      net_buf_cp_byte (net_buf, stmt_type);
+      net_buf_cp_int (net_buf, res_count, NULL);
+      net_buf_cp_object (net_buf, &ins_oid);
+
       logddl_set_msg ("execute_batch %d%s", query_index + 1, auto_commit_mode == TRUE ? " auto_commit" : "");
       logddl_write ();
       continue;
@@ -3806,16 +3809,17 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	  session = NULL;
 	}
 
+      /* before the reply: a row whose commit found no memory is rolled back */
+      if (srv_handle->auto_commit_mode == TRUE && db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  goto exec_db_error;
+	}
+
       net_buf_cp_int (net_buf, res_count, NULL);
       net_buf_cp_object (net_buf, &ins_oid);
 
       num_bind -= input_stride;
       first_value += input_stride;
-
-      if (srv_handle->auto_commit_mode == TRUE)
-	{
-	  db_commit_transaction ();
-	}
       continue;
 
     exec_db_error:

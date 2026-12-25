@@ -615,11 +615,7 @@ addvoldb (UTIL_FUNCTION_ARG * arg)
 	  goto error_exit;
 	}
 
-      if (db_add_volume_ex (&ext_info) == NO_ERROR)
-	{
-	  db_commit_transaction ();
-	}
-      else
+      if (db_add_volume_ex (&ext_info) != NO_ERROR || db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
 	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
 	  db_shutdown ();
@@ -929,9 +925,11 @@ checkdb (UTIL_FUNCTION_ARG * arg)
 	  db_shutdown ();
 	  goto error_exit;
 	}
-      if (repair_plink || repair)
+      if ((repair_plink || repair) && db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
-	  db_commit_transaction ();
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  db_shutdown ();
+	  goto error_exit;
 	}
       db_shutdown ();
     }
