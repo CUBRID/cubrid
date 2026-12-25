@@ -5259,7 +5259,7 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
   int n_classes, n_attrs, *attr_ids = NULL;
   int *attr_prefix_lengths = NULL;
   TP_DOMAIN *key_type;
-  char *ptr;
+  char *ptr, *array_ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE * 2 + OR_BTID_ALIGNED_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *pred_stream = NULL;
@@ -5313,35 +5313,13 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
       return;
     }
 
-  ptr = or_unpack_oid_array (ptr, n_classes, &class_oids);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      goto end;
-    }
-
-  ptr = or_unpack_int_array (ptr, (n_classes * n_attrs), &attr_ids);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      goto end;
-    }
-
+  /* Skip the arrays here and unpack them after the predicate or expression stream is received. If their allocation
+   * failed before that, the stream would stay queued in the connection under this request id. */
+  array_ptr = ptr;
+  ptr += n_classes * (OR_OID_SIZE + n_attrs * OR_INT_SIZE + OR_HFID_SIZE);
   if (n_classes == 1)
     {
-      ptr = or_unpack_int_array (ptr, n_attrs, &attr_prefix_lengths);
-      if (ptr == NULL)
-	{
-	  (void) return_error_to_client (thread_p, rid);
-	  goto end;
-	}
-    }
-
-  ptr = or_unpack_hfid_array (ptr, n_classes, &hfids);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      goto end;
+      ptr += n_attrs * OR_INT_SIZE;
     }
 
   ptr = or_unpack_int (ptr, &unique_pk);
@@ -5419,6 +5397,37 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
       break;
     default:
       break;
+    }
+
+  array_ptr = or_unpack_oid_array (array_ptr, n_classes, &class_oids);
+  if (array_ptr == NULL)
+    {
+      (void) return_error_to_client (thread_p, rid);
+      goto end;
+    }
+
+  array_ptr = or_unpack_int_array (array_ptr, (n_classes * n_attrs), &attr_ids);
+  if (array_ptr == NULL)
+    {
+      (void) return_error_to_client (thread_p, rid);
+      goto end;
+    }
+
+  if (n_classes == 1)
+    {
+      array_ptr = or_unpack_int_array (array_ptr, n_attrs, &attr_prefix_lengths);
+      if (array_ptr == NULL)
+	{
+	  (void) return_error_to_client (thread_p, rid);
+	  goto end;
+	}
+    }
+
+  array_ptr = or_unpack_hfid_array (array_ptr, n_classes, &hfids);
+  if (array_ptr == NULL)
+    {
+      (void) return_error_to_client (thread_p, rid);
+      goto end;
     }
 
   ptr = or_unpack_int (ptr, &index_status);	/* Get index status. */
