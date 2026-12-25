@@ -1880,7 +1880,12 @@ er_log (int err_id)
 #endif /* !SERVER_MODE */
 
   /* If file is not exist, it will recreate *log_fh file. */
+#if defined (WINDOWS)
+  /* log_file_name can be NULL when *log_fh is stderr, and access (NULL) terminates the process on Windows. */
+  if (*log_fh != stderr && *log_fh != stdout && (access (log_file_name, F_OK) == -1))
+#else /* WINDOWS */
   if ((access (log_file_name, F_OK) == -1) && *log_fh != stderr && *log_fh != stdout)
+#endif /* !WINDOWS */
     {
       (void) fclose (*log_fh);
       *log_fh = er_file_open (log_file_name);
