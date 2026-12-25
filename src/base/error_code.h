@@ -1893,7 +1893,9 @@
 #define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1467
 #define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1468
 
-#define ER_LAST_ERROR                               -1469
+#define ER_SP_EXECUTE_AUTH_FAILURE                  -1469
+
+#define ER_LAST_ERROR                               -1470
 
 /*
  * CAUTION!

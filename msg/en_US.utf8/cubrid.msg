@@ -1628,7 +1628,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 1467 Creating a system generated package or its body is not allowed.
 1468 Altering a system generated package is not allowed.
 
-1469 Last Error
+1469 EXECUTE authorization failure on %1$s '%2$s'.
+
+1470 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

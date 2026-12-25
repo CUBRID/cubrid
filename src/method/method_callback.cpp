@@ -1213,6 +1213,42 @@ send:
       }
   }
 
+  // Replace an EXECUTE authorization failure on routine_mop with one that names what EXECUTE is to be
+  // granted on: the routine, or for a package member, its package.
+  static void
+  set_execute_auth_error (MOP routine_mop)
+  {
+    if (er_errid () != ER_AU_EXECUTE_FAILURE)
+      {
+	return;
+      }
+
+    std::string name;
+    int kind = MSGCAT_GLOSSARY_PROCEDURE;
+    MOP pkg_mop = NULL;
+    if (jsp_get_package_of_member (routine_mop, &pkg_mop) == NO_ERROR && pkg_mop != NULL)
+      {
+	get_string_attr (pkg_mop, PKG_ATTR_UNIQUE_NAME, name);
+	kind = MSGCAT_GLOSSARY_PACKAGE;
+      }
+    else
+      {
+	get_string_attr (routine_mop, SP_ATTR_UNIQUE_NAME, name);
+	DB_VALUE val;
+	if (db_get (routine_mop, SP_ATTR_SP_TYPE, &val) == NO_ERROR)
+	  {
+	    if (db_get_int (&val) == SP_TYPE_FUNCTION)
+	      {
+		kind = MSGCAT_GLOSSARY_FUNCTION;
+	      }
+	    pr_clear_value (&val);
+	  }
+      }
+
+    er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_AUTH_FAILURE, 2, MSGCAT_GET_GLOSSARY_MSG (kind),
+	    name.c_str ());
+  }
+
   // the compile_id of the code a PL/CSQL routine runs: its own code row's, or for a package member,
   // its package's.
   static int
@@ -1485,6 +1521,7 @@ send:
 	  // The check made when the routine is called still applies.
 	  if (!db_client_type_is_loaddb () && jsp_check_execute_authorization (routine_mop) != NO_ERROR)
 	    {
+	      set_execute_auth_error (routine_mop);
 	      err = er_errid ();
 	      if (err == NO_ERROR)
 		{
@@ -1931,6 +1968,7 @@ exit:
       }
     else if (jsp_check_execute_authorization (routine_mop) != NO_ERROR)
       {
+	set_execute_auth_error (routine_mop);
 	take_error (ER_FAILED);
       }
     else
