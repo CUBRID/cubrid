@@ -37,16 +37,6 @@ json_throw_no_memory (size_t size)
   throw std::bad_alloc ();
 }
 
-static void *
-json_check_alloc (void *ptr, size_t size)
-{
-  if (ptr == NULL)
-    {
-      json_throw_no_memory (size);
-    }
-  return ptr;
-}
-
 void *
 JSON_PRIVATE_ALLOCATOR::Malloc (size_t size)
 {
@@ -58,7 +48,7 @@ JSON_PRIVATE_ALLOCATOR::Malloc (size_t size)
 	{
 	  er_print_callstack (ARG_FILE_LINE, "JSON_ALLOC: Traced pointer=%p\n", p);
 	}
-      return json_check_alloc (p, size);
+      return json_check_memory (p, size);
     }
   else
     {
@@ -82,7 +72,7 @@ JSON_PRIVATE_ALLOCATOR::Realloc (void *originalPtr, size_t originalSize, size_t 
     {
       er_print_callstack (ARG_FILE_LINE, "Traced pointer=%p\n", p);
     }
-  return json_check_alloc (p, newSize);
+  return json_check_memory (p, newSize);
 }
 
 void

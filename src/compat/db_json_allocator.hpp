@@ -21,10 +21,6 @@
 
 #include "db_rapidjson.hpp"
 
-// rapidjson uses what its allocators return without a check. Both allocators here throw std::bad_alloc, with the error set,
-// when there is no memory. The functions of db_json.hpp catch it: it never leaves the JSON module.
-[[noreturn]] void json_throw_no_memory (size_t size);
-
 class JSON_PRIVATE_ALLOCATOR
 {
   public:
@@ -36,38 +32,7 @@ class JSON_PRIVATE_ALLOCATOR
 
 typedef rapidjson::MemoryPoolAllocator <JSON_PRIVATE_ALLOCATOR> JSON_PRIVATE_MEMPOOL;
 
-// JSON_MALLOC_ALLOCATOR - malloc for the stacks of the parser and of the writer, and for a JSON schema
-class JSON_MALLOC_ALLOCATOR
-{
-  public:
-    static const bool kNeedFree = true;
-    void *Malloc (size_t size)
-    {
-      return size != 0 ? check (malloc (size), size) : NULL;
-    }
-    void *Realloc (void *originalPtr, size_t, size_t newSize)
-    {
-      if (newSize == 0)
-	{
-	  free (originalPtr);
-	  return NULL;
-	}
-      return check (realloc (originalPtr, newSize), newSize);
-    }
-    static void Free (void *ptr)
-    {
-      free (ptr);
-    }
-
-  private:
-    static void *check (void *ptr, size_t size)
-    {
-      if (ptr == NULL)
-	{
-	  json_throw_no_memory (size);
-	}
-      return ptr;
-    }
-};
+// malloc for the stacks of the parser and of the writer, and for a JSON schema
+typedef rapidjson::CrtAllocator JSON_MALLOC_ALLOCATOR;
 
 #endif
