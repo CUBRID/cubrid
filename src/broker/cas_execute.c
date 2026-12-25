@@ -3654,9 +3654,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
     {
       num_query++;
 
-      /* each row reports its own outcome; a timeout an earlier row left would stand for a bind error of this row
-       * (pt_report_to_ersys ()) */
-      er_clear ();
+      /* each row reports its own outcome */
       er_stmt_fail_next ();
 
       if (is_prepared == FALSE)
@@ -12761,6 +12759,10 @@ set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values)
   int err_code;
   DB_CLASS_MODIFICATION_STATUS cls_status;
   int stmt_id, stmt_count;
+
+  /* a timeout or an interrupt that an earlier request or an earlier row of an array left would stand for a bind error
+   * of these values (pt_report_to_ersys ()) */
+  er_clear ();
 
   err_code = db_push_values (session, num_bind, in_values);
   if (err_code != NO_ERROR)
