@@ -195,6 +195,19 @@ static internal_lob_sidecar_map ldr_internal_lob_sidecar;
     }                                                                   \
   } while (0)
 
+/*
+ * CHECK_COMMIT commits. A lack of memory rolls the transaction back, all rows since the last commit
+ * with it, so --error-control-file, which skips one row for an error, cannot ignore it.
+ */
+#define CHECK_COMMIT(err)                                               \
+  do {                                                                  \
+    if ((err = db_commit_transaction ()) == ER_OUT_OF_VIRTUAL_MEMORY) { \
+      display_error(0);                                                 \
+      goto error_exit;                                                  \
+    }                                                                   \
+    CHECK_ERR (err, err);                                               \
+  } while (0)
+
 #define CHECK_PTR(err, expr)                                            \
   do {                                                                  \
     if ((expr) == NULL) {                                               \
@@ -2770,7 +2783,7 @@ ldr_act_elem (LDR_CONTEXT *context, const char *str, size_t len, data_type type)
 	   * and the macro's other branch reads attrs[next_attr].att->domain.
 	   * On a %constructor line's argument that att is NULL.
 	   */
-	  cubload::cast_elem_to_set_domain (context->set_domain, &tempval);
+	  CHECK_ERR (err, cubload::cast_elem_to_set_domain (context->set_domain, &tempval));
 	  break;
 	}
       if ((err = set_add_element (context->collection, &tempval)) == ER_SET_DOMAIN_CONFLICT)
@@ -3682,9 +3695,12 @@ ldr_act_class_attr (LDR_CONTEXT *context, const char *str, size_t len, data_type
 	}
       else if (tp_value_cast (&src_val, &dest_val, domain, false))
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+	  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+	    }
 	  /* The row level, so this one says the engine's message itself. */
-	  CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, TP_DOMAIN_TYPE (domain), str);
+	  CHECK_PARSE_ERR (err, er_errid (), context, TP_DOMAIN_TYPE (domain), str);
 	}
       CHECK_ERR (err, ldr_sink_class_object (context, context->attrs[context->next_attr].att, val));
     }
@@ -5640,7 +5656,7 @@ check_commit (LDR_CONTEXT *context)
 	  if (context->cls != NULL)
 	    {
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
-	      CHECK_ERR (err, db_commit_transaction ());
+	      CHECK_COMMIT (err);
 	      ldr_Lob_pending.clear ();
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
 	      /* The current object is committed but not yet counted */
@@ -5677,7 +5693,7 @@ check_commit (LDR_CONTEXT *context)
 	      print_log_msg (context->args->verbose, "%s",
 			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
-	      CHECK_ERR (err, db_commit_transaction ());
+	      CHECK_COMMIT (err);
 	      ldr_Lob_pending.clear ();
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
 	      context->commit_counter = context->args->periodic_commit;
@@ -7660,28 +7676,40 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 				 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 
 		  /* commit the transaction and then update statistics */
-		  if (!db_commit_transaction ())
+		  if (db_commit_transaction () != NO_ERROR)
 		    {
-		      if (!args->disable_statistics)
+		      /* rolled back: the rows after the last periodic commit are gone */
+		      print_log_msg (1, "%s\n", db_error_string (3));
+		      util_log_write_errstr ("%s\n", db_error_string (3));
+		      if (lastcommit > 0)
 			{
-			  if (args->verbose)
-			    {
-			      print_log_msg (1,
-					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-								   LOADDB_MSG_UPDATING_STATISTICS));
-			    }
-			  if (!ldr_update_statistics ())
-			    {
-			      /*
-			       * would it be faster to update statistics
-			       * before the first commit and just have a
-			       * single commit ?
-			       */
-			      print_log_msg ((int) args->verbose,
-					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-								   LOADDB_MSG_COMMITTING));
-			      (void) db_commit_transaction ();
-			    }
+			  print_log_msg (1,
+					 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+							 LOADDB_MSG_LAST_COMMITTED_LINE), lastcommit);
+			}
+		      db_abort_transaction ();
+		      *status = 3;
+		    }
+		  else if (!args->disable_statistics)
+		    {
+		      if (args->verbose)
+			{
+			  print_log_msg (1,
+					 "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+							       LOADDB_MSG_UPDATING_STATISTICS));
+			}
+		      if (!ldr_update_statistics ())
+			{
+			  /*
+			   * would it be faster to update statistics
+			   * before the first commit and just have a
+			   * single commit ?
+			   */
+			  print_log_msg ((int) args->verbose,
+					 "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+							       LOADDB_MSG_COMMITTING));
+			  /* the rows are committed: a failure here loses only the statistics */
+			  (void) db_commit_transaction ();
 			}
 		    }
 		}
