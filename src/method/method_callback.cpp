@@ -46,6 +46,7 @@
 #include "schema_system_catalog_constants.h"
 #include "sp_catalog.hpp"
 #include "sp_constants.hpp"
+#include "msgcat_glossary.hpp"
 
 using namespace cubpl;
 
@@ -1357,7 +1358,7 @@ send:
 	    er_clear ();
 
 	    res.err_id = err = ER_SP_NOT_EXIST_2;
-	    const char *kind = wants_function ? "function" : "procedure";
+	    const char *kind = MSGCAT_GET_GLOSSARY_MSG (wants_function ? MSGCAT_GLOSSARY_FUNCTION : MSGCAT_GLOSSARY_PROCEDURE);
 	    er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, err, 4, kind, uniq_name, kind, uniq_name_1);
 	    res.err_msg = er_msg();
 	    return err;
