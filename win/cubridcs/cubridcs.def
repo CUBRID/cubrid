@@ -982,6 +982,7 @@ EXPORTS
   cubrid_log_connect_server
   cubrid_log_find_lsa
   cubrid_log_extract
+  cubrid_log_get_column_data_length
   cubrid_log_clear_log_item
   cubrid_log_finalize
 ;
