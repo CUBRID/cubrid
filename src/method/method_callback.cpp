@@ -2012,6 +2012,10 @@ exit:
 
     AU_RESTORE (save);
 
+    // The error goes to the PL server in err_msg, where the caller may handle it. Left set, it would also fail the
+    // statement in SA mode, which shares the error context with the server.
+    er_clear ();
+
     // the owner name and compile_id are empty and is_plcsql 0 unless the check passed, compile_id is empty also
     // unless the routine is a PL/CSQL one, and the message empty unless the check failed
     return xs_pack_and_queue (auth_error, owner_name, is_plcsql, compile_id, err_msg);
