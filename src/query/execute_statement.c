@@ -8962,7 +8962,7 @@ do_get_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
  */
 
 typedef enum
-{ NORMAL_UPDATE, UPDATE_OBJECT, ON_DUPLICATE_KEY_UPDATE } UPDATE_TYPE;
+{ NORMAL_UPDATE, MERGE_UPDATE, UPDATE_OBJECT, ON_DUPLICATE_KEY_UPDATE } UPDATE_TYPE;
 
 #define DB_VALUE_STACK_MAX 40
 
@@ -9310,7 +9310,8 @@ update_object_tuple (PARSER_CONTEXT * parser, CLIENT_UPDATE_INFO * assigns, int 
 	      error = mq_evaluate_check_option (parser,
 						(cls_info->check_where != NULL
 						 ? cls_info->check_where->info.check_option.expr : NULL), object,
-						cls_info->spec->info.spec.flat_entity_list);
+						cls_info->spec->info.spec.flat_entity_list,
+						update_type == MERGE_UPDATE);
 	    }
 	}
 
@@ -10056,7 +10057,8 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
       /* perform update for current tuples */
       error =
 	update_object_tuple (parser, assigns, assign_count, cls_info, upd_cls_cnt, turn_off_unique_check,
-			     turn_off_server_serializable_conflict_check, NORMAL_UPDATE, should_delete);
+			     turn_off_server_serializable_conflict_check,
+			     statement->node_type == PT_MERGE ? MERGE_UPDATE : NORMAL_UPDATE, should_delete);
 
       /* close cursor and restore to savepoint in case of error */
       if (error < NO_ERROR)
@@ -15484,7 +15486,7 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 
 	      if (error >= NO_ERROR)
 		{
-		  error = mq_evaluate_check_option (parser, statement->info.insert.where, obj, class_);
+		  error = mq_evaluate_check_option (parser, statement->info.insert.where, obj, class_, false);
 		}
 	    }
 
@@ -16012,14 +16014,15 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 			{
 			  if (statement->node_type == PT_INSERT)
 			    {
-			      error = mq_evaluate_check_option (parser, statement->info.insert.where, obj, class_);
+			      error =
+				mq_evaluate_check_option (parser, statement->info.insert.where, obj, class_, false);
 			    }
 			  else if (statement->node_type == PT_MERGE && statement->info.merge.check_where)
 			    {
 			      error =
 				mq_evaluate_check_option (parser,
 							  statement->info.merge.check_where->info.check_option.expr,
-							  obj, class_);
+							  obj, class_, true);
 			    }
 			}
 
@@ -20589,9 +20592,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  /* restore tree structure; pt_get_assignment_lists() */
 	  pt_restore_assignment_links (statement->info.merge.update.assignment, links, -1);
 
-	  AU_SAVE_AND_ENABLE (au_save);
 	  upd_select_stmt = mq_translate (parser, upd_select_stmt);
-	  AU_RESTORE (au_save);
 	  if (upd_select_stmt == NULL)
 	    {
 	      err = er_errid ();
@@ -20606,6 +20607,9 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 		}
 	      goto exit;
 	    }
+
+	  /* the translation may leave an error that it ignored, which is not one of the SELECT */
+	  er_clear ();
 
 	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is updated,
 	   * as when the merge condition is false (CBRD-29057) */
@@ -20652,20 +20656,24 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       if (err >= NO_ERROR && (values_list = statement->info.merge.insert.value_clauses) != NULL)
 	{
 	  ins_select_stmt = pt_to_merge_insert_query (parser, values_list->info.node_list.list, &statement->info.merge);
-	  AU_SAVE_AND_ENABLE (au_save);
 	  ins_select_stmt = mq_translate (parser, ins_select_stmt);
-	  AU_RESTORE (au_save);
 
 	  if (ins_select_stmt == NULL)
 	    {
-	      assert (er_errid () != NO_ERROR);
 	      err = er_errid ();
 	      if (err == NO_ERROR)
 		{
-		  err = ER_GENERIC_ERROR;
+		  if (pt_has_error (parser))
+		    {
+		      pt_report_to_ersys_with_statement (parser, PT_SEMANTIC, ins_select_stmt);
+		      err = er_errid ();
+		    }
+		  ASSERT_ERROR_AND_SET (err);
 		}
 	      goto exit;
 	    }
+
+	  er_clear ();
 
 	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is inserted
 	   * (CBRD-29057) */
@@ -20698,7 +20706,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  if (ins_select_stmt->etc == NULL)
 	    {
-	      assert (er_errid () != NO_ERROR);
+	      assert (er_errid () != NO_ERROR || qo_need_skip_execution ());
 	      err = er_errid ();
 	      if (err == NO_ERROR)
 		{
@@ -20756,6 +20764,12 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  list_id = (QFILE_LIST_ID *) upd_select_stmt->etc;
 	  parser_free_tree (parser, upd_select_stmt);
 	  upd_select_stmt = NULL;
+
+	  if (list_id == NULL && qo_need_skip_execution ())
+	    {
+	      /* only the plan is asked for */
+	      goto exit;
+	    }
 	}
     }
 
@@ -20909,6 +20923,7 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   int no_vals, no_consts, is_vclass = 0;
 
   COMPILE_CONTEXT *contextp;
+  char *views_text;
   XASL_STREAM stream;
 
   contextp = &parser->context;
@@ -21010,8 +21025,10 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       /* check update part */
       if (statement->info.merge.update.assignment && !insert_only)
 	{
-	  /* check if the target class has UNIQUE constraint */
+	  /* Check if the target class has UNIQUE constraint. The user may have no right on the class under a view. */
+	  AU_SAVE_AND_DISABLE (au_save);
 	  err = update_check_for_constraints (parser, &has_unique, &non_nulls_upd, statement);
+	  AU_RESTORE (au_save);
 	  if (err != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -21067,7 +21084,9 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      server_insert = false;
 	    }
 
+	  AU_SAVE_AND_DISABLE (au_save);
 	  err = check_for_cons (parser, &has_unique, &non_nulls_ins, attrs, flat->info.name.db_object);
+	  AU_RESTORE (au_save);
 	  if (err != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -21135,6 +21154,11 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       parser->flag.print_type_ambiguity = 0;
       PT_NODE_PRINT_TO_ALIAS (parser, statement, CUSTOM_PRINT_4_SHA_COMPUTE | PT_PRINT_LOWER);
       contextp->sql_hash_text = (char *) statement->alias_print;
+      views_text = mq_print_merge_views (parser, statement, CUSTOM_PRINT_4_SHA_COMPUTE | PT_PRINT_LOWER);
+      if (views_text != NULL)
+	{
+	  contextp->sql_hash_text = pt_append_string (parser, contextp->sql_hash_text, views_text);
+	}
       err = SHA1Compute ((unsigned char *) contextp->sql_hash_text, (unsigned) strlen (contextp->sql_hash_text),
 			 &contextp->sha1);
       if (err != NO_ERROR)
@@ -21202,7 +21226,9 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  bool backup_merge_flag = parser->flag.is_generating_merge_xasl;
 	  parser->flag.is_skip_auto_parameterize = 1;
 	  parser->flag.is_generating_merge_xasl = 1;
+	  AU_SAVE_AND_DISABLE (au_save);
 	  contextp->xasl = pt_to_merge_xasl (parser, statement, &non_nulls_upd, &non_nulls_ins, default_expr_attrs);
+	  AU_RESTORE (au_save);
 	  parser->flag.is_skip_auto_parameterize = backup_flag;
 	  parser->flag.is_generating_merge_xasl = backup_merge_flag;
 
@@ -21317,7 +21343,7 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  /* restore tree structure; pt_get_assignment_lists() */
 	  pt_restore_assignment_links (statement->info.merge.update.assignment, links, -1);
 
-	  AU_SAVE_AND_ENABLE (au_save);
+	  AU_SAVE_AND_DISABLE (au_save);
 	  select_statement = mq_translate (parser, select_statement);
 	  AU_RESTORE (au_save);
 	  if (select_statement && pt_false_where (parser, select_statement))
@@ -21614,7 +21640,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       if (err >= NO_ERROR && (values_list = statement->info.merge.insert.value_clauses) != NULL)
 	{
 	  ins_select_stmt = pt_to_merge_insert_query (parser, values_list->info.node_list.list, &statement->info.merge);
-	  AU_SAVE_AND_ENABLE (au_save);
+	  AU_SAVE_AND_DISABLE (au_save);
 	  ins_select_stmt = mq_translate (parser, ins_select_stmt);
 	  AU_RESTORE (au_save);
 
@@ -21629,6 +21655,9 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 		}
 	      goto exit;
 	    }
+
+	  /* the translation may leave an error that it ignored, which is not one of the SELECT */
+	  er_clear ();
 
 	  /* A SELECT false at compile time runs no query and gives no list (do_select_internal ()): no row is inserted
 	   * (CBRD-29057) */

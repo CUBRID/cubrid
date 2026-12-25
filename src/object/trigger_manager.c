@@ -212,6 +212,7 @@ static bool block_type_is_supported (DB_TYPE type);
 static void block_field_type (TP_DOMAIN * domain, const char *type_name, char *buf, int size);
 static int compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with_evaluate, bool at_create);
 static int free_stale_statement (TR_ACTIVITY * activity);
+static bool is_merge_action (PT_NODE * statement);
 static int validate_trigger (TR_TRIGGER * trigger);
 static int reload_moved_block_trigger (TR_TRIGGER * trigger, bool * moved);
 static bool trigger_activity_in_use (TR_TRIGGER * trigger);
@@ -1864,6 +1865,7 @@ compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with
   int stmt, line, column;
   const char *msg;
   PT_NODE **node_ptr;
+  int save;
 
   if (activity != NULL && activity->type == TR_ACT_EXPRESSION && activity->source != NULL)
     {
@@ -1916,9 +1918,12 @@ compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with
        */
       class_mop = ((curname == NULL && tempname == NULL) ? NULL : trigger->class_mop);
 
+      /* the statement that fires a row trigger runs with the authorization check off */
+      AU_SAVE_AND_ENABLE (save);
       activity->statement =
 	pt_compile_trigger_stmt ((PARSER_CONTEXT *) activity->parser, text, class_mop, curname, tempname,
 				 &activity->source, with_evaluate, at_create);
+      AU_RESTORE (save);
       if (activity->statement == NULL || pt_has_error ((PARSER_CONTEXT *) activity->parser))
 	{
 	  error = er_errid ();
@@ -1953,6 +1958,11 @@ compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with
 	   */
 	  free_compiled_statement (activity);
 	}
+      else
+	{
+	  /* the owner of the trigger may have no right on its class, which is not an error */
+	  er_clear ();
+	}
 
       if (activity->statement)
 	{
@@ -1983,6 +1993,20 @@ compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with
     }
 
   return error;
+}
+
+/*
+ * is_merge_action() - Check whether a compiled trigger action is a MERGE.
+ *    return: true if it is
+ *    statement(in): the PT_SCOPE node made by pt_compile_trigger_stmt()
+ */
+static bool
+is_merge_action (PT_NODE * statement)
+{
+  PT_NODE *stmt = statement != NULL ? statement->info.scope.stmt : NULL;
+
+  return (stmt != NULL && stmt->node_type == PT_TRIGGER_ACTION && stmt->info.trigger_action.expression != NULL
+	  && stmt->info.trigger_action.expression->node_type == PT_MERGE);
 }
 
 /*
@@ -4815,6 +4839,12 @@ eval_condition (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, boo
 	      if (pt_status < 0)
 		{
 		  error = signal_evaluation_error (trigger, ER_TR_CONDITION_EVAL);
+		  /* The next firing reuses the parser and must not see this error. An outer firing that evaluates the same
+		   * condition still reports it. */
+		  if (act->in_use == 0)
+		    {
+		      pt_reset_error ((PARSER_CONTEXT *) act->parser);
+		    }
 		}
 	      else
 		{
@@ -4900,6 +4930,8 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
   bool used_cached_statement = true;
   bool reloaded = false;
   bool skip_reloaded = false;
+  void *outer_parser = NULL;
+  void *outer_statement = NULL;
 
   if (trigger->object)
     {
@@ -4976,6 +5008,15 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 	  break;
 
 	case TR_ACT_EXPRESSION:
+	  if (act->parser != NULL && is_merge_action ((PT_NODE *) act->statement))
+	    {
+	      /* A MERGE is compiled at each firing. Set aside the one of an outer firing, which still runs, or the one
+	       * that CREATE TRIGGER compiled. */
+	      outer_parser = act->parser;
+	      outer_statement = act->statement;
+	      act->parser = NULL;
+	      act->statement = NULL;
+	    }
 	  error = do_flush_before_trigger ();
 	  if (error != NO_ERROR)
 	    {
@@ -5144,6 +5185,20 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, trigger->name);
 	  break;
 	}
+    }
+
+  /* the trigger may have been read again, which frees the action it had */
+  act = trigger->action;
+  if (act != NULL && act->parser != NULL && is_merge_action ((PT_NODE *) act->statement))
+    {
+      /* A MERGE is checked for authorization when it is compiled. It is compiled at each firing, so that a privilege
+       * revoked since is noticed. */
+      free_compiled_statement (act);
+    }
+  if (outer_parser != NULL)
+    {
+      act->parser = outer_parser;
+      act->statement = outer_statement;
     }
 
   return error;

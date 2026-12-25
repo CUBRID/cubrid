@@ -1045,6 +1045,12 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
 	}
     }
 
+  /* the name of a stored function is not walked either, and the copy may outlive the parser of the original */
+  if (new_node->node_type == PT_METHOD_CALL && !PT_IS_METHOD (new_node))
+    {
+      new_node->info.method_call.method_name = parser_copy_tree (parser, old_node->info.method_call.method_name);
+    }
+
   /* a copy of a fixed-seed random call is another call, with a generator of its own */
   if (new_node->node_type == PT_EXPR)
     {
@@ -1805,6 +1811,12 @@ free_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
       /* the select list a set operation keeps (pt_get_select_list ()) is not walked */
       parser_free_tree (parser, node->info.query.q.union_.select_list);
       node->info.query.q.union_.select_list = NULL;
+    }
+  else if (node->node_type == PT_METHOD_CALL && !PT_IS_METHOD (node))
+    {
+      /* the name of a stored function is not walked */
+      parser_free_tree (parser, node->info.method_call.method_name);
+      node->info.method_call.method_name = NULL;
     }
   return node;
 }

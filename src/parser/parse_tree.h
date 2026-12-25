@@ -4530,6 +4530,9 @@ struct parser_context
     unsigned is_parsing_static_sql:1;	/* For PL/CSQL's static SQL: parameterize PL/CSQL variable symbols (to host variable) */
     unsigned is_in_only_bind:1;	/* the USING values of EXECUTE IMMEDIATE or a SQL EXECUTE are IN values only */
     unsigned is_unloading_plcsql_def:1;
+    unsigned is_evaluating_trigger_expression:1;	/* the condition, the EVALUATE or the CALL of a trigger is running, see
+							 * pt_translate_query_to_evaluate () */
+    unsigned is_evaluating_check_option:1;	/* the check option of a view calls its stored functions */
     unsigned is_parsing_trigger:1;
     unsigned bind_signature_changed:1;	/* CBRD-27583: a value pushed into a value-typed position has another type
 					 * than the plan was compiled for: the statement needs the plan of the new
@@ -4576,7 +4579,7 @@ struct parser_context
 					 * the values' format classes and ELT indexes */
     unsigned needs_bound_hostvar:1;	/* set to 1 when the compile failed because a host variable has no value yet
 					 * (UPDATE OBJECT ?, m () ON ?, TABLE (?)); see db_statement_needs_bound_values () */
-    unsigned expanded_vclass:1;	/* the current compilation expanded a view (mq_translate) */
+    unsigned expanded_vclass:1;	/* the current compilation uses a view (mq_translate) */
     unsigned view_has_sp_call:1;	/* the current mq_translate () expanded a view that calls a stored procedure,
 					 * and mq_translate () sets has_sp_call and cannot_prepare on the statement at
 					 * its end; while a view cache is built, has_sp_call on the view's root */

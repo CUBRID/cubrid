@@ -28,6 +28,7 @@
 #include <assert.h>
 
 #include "porting.h"
+#include "authenticate.h"
 #include "error_manager.h"
 #include "parser.h"
 #include "cursor.h"
@@ -125,6 +126,38 @@ pt_query_to_set_table (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_translate_query_to_evaluate () - translate a query of an expression that is evaluated at the client
+ *   return: the translated query, NULL on error
+ *   parser(in): handle to parser context
+ *   query(in): a copy that may be changed
+ *
+ * Note: A query or an INSERT in the condition, the EVALUATE or the CALL of a trigger is translated here only.
+ *       The statement that fires a row trigger runs with the authorization check off, so the check is turned on for
+ *       the owner of the trigger.
+ */
+static PT_NODE *
+pt_translate_query_to_evaluate (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  int save;
+
+  if (!parser->flag.is_evaluating_trigger_expression)
+    {
+      return mq_translate (parser, query);
+    }
+
+  AU_SAVE_AND_ENABLE (save);
+  query = mq_translate (parser, query);
+  AU_RESTORE (save);
+  if (query != NULL && !pt_has_error (parser))
+    {
+      /* the owner may have no right on a class under a view, which is not an error */
+      er_clear ();
+    }
+
+  return query;
+}
+
+/*
  * pt_set_table_to_db () -  add subquery elements into a DB_VALUE set/multiset
  *   return:  db_value if all OK, NULL otherwise.
  *   parser(in): handle to parser context
@@ -145,7 +178,7 @@ pt_set_table_to_db (PARSER_CONTEXT * parser, PT_NODE * subquery_in, DB_VALUE * d
 
   subquery = parser_copy_tree (parser, subquery_in);
 
-  subquery = mq_translate (parser, subquery);
+  subquery = pt_translate_query_to_evaluate (parser, subquery);
   if (subquery == NULL)
     {
       return NULL;
@@ -1374,7 +1407,7 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
       /* cannot directly evaluate tree, since this may modify it */
       temp = parser_copy_tree (parser, tree);
 
-      temp = mq_translate (parser, temp);
+      temp = pt_translate_query_to_evaluate (parser, temp);
 
       if (temp == NULL)
 	{
@@ -1428,6 +1461,25 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 	  break;
 	}
 
+      /* An INSERT in an expression of a trigger is not translated when the trigger is compiled */
+      temp = NULL;
+      if (parser->flag.is_evaluating_trigger_expression)
+	{
+	  temp = pt_translate_query_to_evaluate (parser, parser_copy_tree (parser, tree));
+	  if (temp == NULL)
+	    {
+	      if (!pt_has_error (parser))
+		{
+		  PT_ERRORc (parser, tree, db_error_string (3));
+		}
+	      break;
+	    }
+	  tree = temp;
+
+	  /* its values are translated and checked now, and may be evaluated while it runs */
+	  parser->flag.is_evaluating_trigger_expression = 0;
+	}
+
       /* Execute insert */
       error = do_insert (parser, tree);
       if (error >= NO_ERROR)
@@ -1448,12 +1500,18 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 	{
 	  PT_ERRORc (parser, tree, db_error_string (3));
 	}
+      if (temp != NULL)
+	{
+	  parser->flag.is_evaluating_trigger_expression = 1;
+	  parser_free_tree (parser, temp);
+	}
       break;
 
     case PT_METHOD_CALL:
 
       if (!PT_IS_METHOD (tree)
-	  && !(tree->info.method_call.call_or_expr == PT_IS_CALL_STMT) && do_Trigger_involved == false)
+	  && !(tree->info.method_call.call_or_expr == PT_IS_CALL_STMT) && do_Trigger_involved == false
+	  && !parser->flag.is_evaluating_check_option)
 	{
 	  // do not perform constant folding
 	  break;
