@@ -1295,6 +1295,12 @@ log_rv_analysis_compensate (THREAD_ENTRY * thread_p, int tran_id, LOG_LSA * log_
       return ER_FAILED;
     }
 
+  /* The records that the transaction logs after the restart follow this one in its chain, and a checkpoint saves an
+   * aborting transaction with its tail as the undo point. A prepared branch that crashed in the middle of its rollback
+   * goes on after the restart: with the tail left at its prepare record, a rollback that is interrupted again would
+   * undo once more what this record compensated. */
+  LSA_COPY (&tdes->tail_lsa, log_lsa);
+
   /*
    * Need to read the compensating record to set the next undo address
    */
@@ -5375,12 +5381,12 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		  break;
 
 		case LOG_2PC_PREPARE:
-		  /* A prepared branch whose rollback was interrupted before its first compensating record: a
+		  /* A prepared transaction whose rollback was interrupted before its first compensating record: a
 		   * checkpoint saves an aborting transaction with its tail as the undo point, and that tail is this
-		   * record. Skip it as log_rollback does and undo the records before it. A coordinator's
-		   * LOG_2PC_START and LOG_2PC_ABORT_DECISION, which log_rollback also skips, stay in the error group
-		   * below: restarting a coordinator has to inform its participants too, which is left to its own
-		   * recovery. */
+		   * record. Skip it as log_rollback does and undo the records before it. LOG_2PC_START and
+		   * LOG_2PC_ABORT_DECISION, which log_rollback also skips, stay in the error group below: a
+		   * coordinator that is not prepared itself logs them, and its restart has to inform its participants
+		   * too, which is left to its own recovery. */
 		  break;
 
 		case LOG_COMPENSATE:
