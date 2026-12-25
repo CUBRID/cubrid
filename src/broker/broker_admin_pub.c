@@ -455,12 +455,6 @@ admin_start_cmd (T_BROKER_INFO * br_info, int br_num, int master_shm_id, bool ac
 	  if (shm_br->br_info[i].shard_flag == ON && res == 0)
 	    {
 	      res = check_shard_conn (shm_as_p, shm_proxy_p);
-#if !defined(WINDOWS)
-	      if (res < 0)
-		{
-		  broker_print_console_hint (shm_br->br_info[i].name);
-		}
-#endif
 	    }
 
 	  if (res < 0)
@@ -1079,12 +1073,6 @@ admin_on_cmd (int master_shm_id, const char *broker_name)
 	      if (shm_br->br_info[i].shard_flag == ON && res == 0)
 		{
 		  res = check_shard_conn (shm_as_p, shm_proxy_p);
-#if !defined(WINDOWS)
-		  if (res < 0)
-		    {
-		      broker_print_console_hint (shm_br->br_info[i].name);
-		    }
-#endif
 		}
 	    }
 	  break;
