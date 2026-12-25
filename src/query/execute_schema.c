@@ -2571,12 +2571,12 @@ do_grant_or_revoke (const PARSER_CONTEXT * parser, const PT_NODE * statement, bo
 
   CHECK_MODIFICATION_ERROR ();
 
-  user_list = statement->info.grant.user_list;
-  auth_cmd_list = statement->info.grant.auth_cmd_list;
-  spec_list = statement->info.grant.spec_list;
-
   if (granting)
     {
+      user_list = statement->info.grant.user_list;
+      auth_cmd_list = statement->info.grant.auth_cmd_list;
+      spec_list = statement->info.grant.spec_list;
+
       if (statement->info.grant.grant_option == PT_GRANT_OPTION)
 	{
 	  grant_option = true;
@@ -2585,6 +2585,12 @@ do_grant_or_revoke (const PARSER_CONTEXT * parser, const PT_NODE * statement, bo
 	{
 	  grant_option = false;
 	}
+    }
+  else
+    {
+      user_list = statement->info.revoke.user_list;
+      auth_cmd_list = statement->info.revoke.auth_cmd_list;
+      spec_list = statement->info.revoke.spec_list;
     }
 
   error = tran_system_savepoint (UNIQUE_SAVEPOINT_GRANT_OR_REVOKE_USER);
