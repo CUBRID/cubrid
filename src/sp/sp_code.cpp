@@ -96,7 +96,7 @@ sp_get_code_attr (THREAD_ENTRY *thread_p, const std::string &attr_name, const OI
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, sp_oidp->volid, sp_oidp->pageid,
 		  sp_oidp->slotid);
 	}
-      else
+      else if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_FETCH_SERIAL, 0);
 	}

@@ -388,6 +388,12 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
   MOP mop_p = jsp_find_stored_procedure (name, DB_AUTH_EXECUTE);
   if (mop_p == NULL)
     {
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the statement can find memory when it runs, and would run without the check */
+	  PT_ERRORc (parser, node, er_msg ());
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
       /* A missing procedure or EXECUTE privilege is reported when the statement runs. */
       er_clear ();
       return NO_ERROR;
@@ -474,7 +480,15 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
   db_value_clear (&args_val);
   if (unreadable)
     {
-      er_clear ();
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  PT_ERRORc (parser, node, er_msg ());
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      else
+	{
+	  er_clear ();
+	}
     }
 
   AU_RESTORE (save);

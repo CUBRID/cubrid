@@ -51,11 +51,15 @@ namespace cubmethod
 	if (er_errid () != err_id)
 	  {
 	    const size_t bytes = (size_t) strtoull (err_msg.c_str (), NULL, 10);
-#if defined (CS_MODE)
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err_id, 1, bytes);
-#else
-	    rtmem_set_limit_error (ARG_FILE_LINE, bytes);
+#if !defined (CS_MODE)
+	    if (bytes > 0)
+	      {
+		/* only an interrupt for the limit gives the bytes */
+		rtmem_set_limit_error (ARG_FILE_LINE, bytes);
+		break;
+	      }
 #endif
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err_id, 1, bytes);
 	  }
 	break;
       default:

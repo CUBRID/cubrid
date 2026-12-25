@@ -195,6 +195,9 @@ namespace cubpl
        * Lock order: m_mutex_connection may be held while taking this one (claim/release
        * connection mark the state), never the other way around. */
       std::mutex m_mutex_session_param;
+      /* guards m_interrupt_id and m_interrupt_msg, which go together. Taken with m_mutex_stack held, never the other
+       * way around. */
+      std::mutex m_mutex_interrupt;
       std::condition_variable m_cond_target_stack_at_top;
       std::condition_variable m_cond_pl_session_done;
 

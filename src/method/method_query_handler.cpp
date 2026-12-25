@@ -682,7 +682,11 @@ namespace cubmethod
 	  {
 	    DB_VALUE val;
 	    error = db_query_get_tuple_value ((DB_QUERY_RESULT *) qresult.result, 0, &val);
-	    if (error >= 0)
+	    if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+		error = NO_ERROR;	/* the rows are inserted: only their OID is not told, as in CAS */
+	      }
+	    else if (error >= 0)
 	      {
 		if (DB_VALUE_DOMAIN_TYPE (&val) == DB_TYPE_OBJECT)
 		  {
