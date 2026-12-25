@@ -6715,6 +6715,14 @@ null_list:
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) replydata_size);
 	  replydata_size = 0;
+	  /* the client takes the first page only with a list id; without one it would leak it */
+	  if (page_ptr != NULL)
+	    {
+	      free_and_init (page_ptr);
+	    }
+	  page_size = 0;
+	  /* the client sees a failed query, so the query must not be committed here */
+	  end_query_allowed = false;
 	  if (!error_sent)
 	    {
 	      (void) return_error_to_client (thread_p, rid);
@@ -9613,6 +9621,7 @@ sbtree_get_key_type (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) reply_data_size);
+	  (void) return_error_to_client (thread_p, rid);
 	  reply_data_size = 0;
 	}
       else
@@ -9820,7 +9829,10 @@ sprm_server_get_force_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char
   ptr = or_pack_int (reply, area_size);
   ptr = or_pack_int (ptr, er_errid ());
 
-  (void) sysprm_pack_assign_values (area, change_values);
+  if (area != NULL)
+    {
+      (void) sysprm_pack_assign_values (area, change_values);
+    }
 
   auto deleter = [buffer = area]() noexcept
   {
