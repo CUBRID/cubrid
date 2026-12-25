@@ -51,6 +51,7 @@ typedef enum
   FILE_QUERY_AREA,
   FILE_TEMP,
   FILE_OOS,
+  FILE_INTERNAL_LOB,
   FILE_UNKNOWN_TYPE,
   FILE_LAST = FILE_UNKNOWN_TYPE
 } FILE_TYPE;
@@ -287,6 +288,7 @@ extern DISK_ISVALID file_is_vpid_in_file (THREAD_ENTRY * thread_p, const VFID * 
 extern int file_probe_heap_page (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid,
 				 FILE_HEAP_PAGE_STATE * state);
 extern int file_get_type (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE * ftype_out);
+extern int file_get_type_if_exists (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE * ftype_out, bool * exists);
 extern int file_is_temp (THREAD_ENTRY * thread_p, const VFID * vfid, bool * is_temp);
 extern int file_map_pages (THREAD_ENTRY * thread_p, const VFID * vfid, PGBUF_LATCH_MODE latch_mode,
 			   PGBUF_LATCH_CONDITION latch_cond, FILE_MAP_PAGE_FUNC func, void *args);
@@ -362,6 +364,8 @@ extern void file_rv_dump_extdata_remove (FILE * fp, int length, void *data);
 
 /* partial file scan stuff */
 extern int file_get_all_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_FTAB_COLLECTOR * collector_out);
+extern int file_get_all_data_sectors_full_first (THREAD_ENTRY * thread_p, const VFID * vfid,
+						 FILE_FTAB_COLLECTOR * collector_out);
 extern int file_get_num_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, int *n_sectors_out);
 extern int file_probe_heap_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * hdr_vpid,
 				    FILE_HEAP_SECTORS_STATE * state, int *n_sectors_out,

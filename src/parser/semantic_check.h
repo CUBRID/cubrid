@@ -34,6 +34,21 @@ typedef enum
   STATEMENT_SET_FOLD_AS_ARG2
 } STATEMENT_SET_FOLD;
 
+/*
+ * pt_semi_anti_conjunct_info - per-conjunct state of pt_semi_anti_conjunct_pre ()
+ */
+typedef struct pt_semi_anti_conjunct_info PT_SEMI_ANTI_CONJUNCT_INFO;
+struct pt_semi_anti_conjunct_info
+{
+  UINTPTR inner_id;		/* spec id of the semi/anti inner */
+  PT_NODE *from_list;		/* local from-list */
+  bool found_inner;		/* conjunct references the inner spec */
+  bool has_nested;		/* conjunct contains a nested query node */
+  UINTPTR outer_id;		/* first distinct local-outer spec referenced (0 = none) */
+  bool multi_outer;		/* >1 distinct local-outer spec referenced (third table in conjunct) */
+  bool found_other;		/* conjunct references a spec neither the inner nor of the local from-list */
+};
+
 extern int pt_class_assignable (PARSER_CONTEXT * parser, const PT_NODE * d_class, const PT_NODE * s_class);
 
 extern PT_NODE *pt_type_cast_vclass_query_spec_column (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * col);
@@ -50,6 +65,7 @@ extern PT_NODE *pt_semantic_check (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 extern void pt_mark_set_operations_stay_queries (PT_NODE * node);
 extern void pt_mark_view_query_stay_queries (PARSER_CONTEXT * parser, PT_NODE * query);
+extern void pt_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 extern PT_NODE *pt_invert (PARSER_CONTEXT * parser, PT_NODE * name_expr, PT_NODE * result);
 #if defined (ENABLE_UNUSED_FUNCTION)
@@ -65,6 +81,7 @@ extern int pt_has_text_domain (PARSER_CONTEXT * parser, DB_ATTRIBUTE * attribute
 extern PT_NODE *pt_find_order_value_in_list (PARSER_CONTEXT * parser, const PT_NODE * sort_value,
 					     const PT_NODE * order_list);
 extern bool pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node);
+extern bool pt_is_cast_valid (PT_TYPE_ENUM arg_type, PT_TYPE_ENUM cast_type);
 extern bool pt_check_compatible_node_for_orderby (PARSER_CONTEXT * parser, PT_NODE * order, PT_NODE * column);
 extern bool pt_check_compatible_node_for_min_max_optimize (PARSER_CONTEXT * parser, PT_NODE * order, PT_NODE * column);
 extern PT_NODE *pt_check_odku_assignments (PARSER_CONTEXT * parser, PT_NODE * insert);
@@ -81,6 +98,7 @@ extern PT_NODE *pt_fold_union_unwrap (PARSER_CONTEXT * parser, PT_NODE * query);
 
 extern bool pt_compare_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * expr1, PT_NODE * expr2);
 
+extern PT_NODE *pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 extern bool pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, UINTPTR inner_id,
 						   PT_NODE * from_list);
 

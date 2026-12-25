@@ -169,6 +169,11 @@ extern const VPID vpid_Null_vpid;
 // check if page has change based on current LSA and a previous reference LSA 
 #define PGBUF_IS_PAGE_CHANGED(pgptr, ref_lsa)    (!LSA_EQ ((ref_lsa), pgbuf_get_lsa ((pgptr))))
 
+/* check if a pointer taken into the page at ref_pgptr when its LSA was ref_lsa still reads the page: an ordered fix
+ * that let the page go may have fixed it again in another frame, its LSA unchanged */
+#define PGBUF_IS_PAGE_MOVED(pgptr, ref_pgptr, ref_lsa) \
+  ((pgptr) != (ref_pgptr) || PGBUF_IS_PAGE_CHANGED ((pgptr), (ref_lsa)))
+
 typedef enum
 {
   OLD_PAGE = 0,			/* Fetch page that should be allocated and already existing either in page buffer or on
@@ -304,6 +309,10 @@ extern int pgbuf_ordered_fix_debug (THREAD_ENTRY * thread_p, const VPID * req_vp
 				    const PGBUF_LATCH_MODE requestmode, PGBUF_WATCHER * req_watcher,
 				    const char *caller_file, int caller_line, const char *caller_func);
 
+#if !defined (NDEBUG)
+extern void pgbuf_fi_ordered_letgo (bool arm);
+#endif /* !NDEBUG */
+
 #define pgbuf_ordered_callback(thread_p, callback_func, callback_args) \
         pgbuf_ordered_callback_debug(thread_p, callback_func, callback_args, ARG_FILE_LINE_FUNC)
 extern int pgbuf_ordered_callback_debug (THREAD_ENTRY * thread_p, PGBUF_ORDERED_CALLBACK_FUNC callback_func,
@@ -372,17 +381,13 @@ extern int pgbuf_invalidate_all (THREAD_ENTRY * thread_p, VOLID volid);
 extern int pgbuf_invalidate (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 #endif /* NDEBUG */
 extern PAGE_PTR pgbuf_flush_with_wal (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
+extern int pgbuf_flush_and_wait (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 extern void pgbuf_flush_if_requested (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern int pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio,
 					  PERF_UTIME_TRACKER * time_tracker, bool * stop);
 extern int pgbuf_flush_checkpoint (THREAD_ENTRY * thread_p, const LOG_LSA * flush_upto_lsa,
 				   const LOG_LSA * prev_chkpt_redo_lsa, LOG_LSA * smallest_lsa, int *flushed_page_cnt);
 extern int pgbuf_flush_all (THREAD_ENTRY * thread_p, VOLID volid);
-extern int pgbuf_flush_all_and_wait_ongoing_writes (THREAD_ENTRY * thread_p, VOLID volid);
-#if !defined (NDEBUG)
-extern void pgbuf_fi_arm_write_hold (const VPID * vpid);
-extern bool pgbuf_fi_is_write_held (void);
-#endif /* !NDEBUG */
 extern int pgbuf_flush_all_unfixed (THREAD_ENTRY * thread_p, VOLID volid);
 extern int pgbuf_flush_all_unfixed_and_set_lsa_as_null (THREAD_ENTRY * thread_p, VOLID volid);
 
@@ -436,7 +441,9 @@ extern bool pgbuf_is_log_check_for_interrupts (THREAD_ENTRY * thread_p);
 extern int pgbuf_force_latch_wait (THREAD_ENTRY * thread_p);
 extern void pgbuf_unfix_all (THREAD_ENTRY * thread_p);
 extern int pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count);
+extern bool pgbuf_has_unbuffered_page (const VPID * vpids, int count);
 extern void pgbuf_set_lsa_as_temporary (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
+extern bool pgbuf_is_temporary_purpose_volume (VOLID volid);
 extern void pgbuf_set_page_ptype (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PAGE_TYPE ptype);
 extern bool pgbuf_is_lsa_temporary (PAGE_PTR pgptr);
 extern bool pgbuf_check_page_ptype (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PAGE_TYPE ptype);
@@ -501,10 +508,12 @@ extern int pgbuf_rv_init_new_page_redo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int pgbuf_rv_init_new_page_undo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 
 /* what pgbuf_dealloc_page does with the contents; also the offset of its RVPGBUF_DEALLOC record */
-#define PGBUF_DEALLOC_KEEP_CONTENTS	0	/* the page may come back to life with its contents */
+#define PGBUF_DEALLOC_KEEP_CONTENTS	0	/* the page may come back to life with its contents. no caller passes it
+						 * now: it stays because it is what offset 0 means in the records that older
+						 * servers logged */
 #define PGBUF_DEALLOC_CLEAR_CONTENTS	1	/* the deallocation is final: clear the body and the tde bits */
-#define PGBUF_DEALLOC_SAVE_CONTENTS	2	/* the same system operation reuses the page at once: log the body, so that
-						 * the page comes back to life with it */
+#define PGBUF_DEALLOC_SAVE_CONTENTS	2	/* the same system operation may reuse the page: log the body, so that the
+						 * page comes back to life with it */
 
 extern void pgbuf_dealloc_page (THREAD_ENTRY * thread_p, PAGE_PTR page_dealloc, int contents);
 extern int pgbuf_rv_dealloc_redo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);

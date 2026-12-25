@@ -1,5 +1,4 @@
 #
-#  Copyright 2008 Search Solution Corporation
 #  Copyright 2016 CUBRID Corporation
 # 
 #   Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,6 +20,7 @@ project (test_worker_pool_elastic)
 set (TEST_WORKER_POOL_ELASTIC_SRC
   test_main.cpp
   test_progress_tracker.cpp
+  test_worker_limits.cpp
   )
 SET_SOURCE_FILES_PROPERTIES(
   ${TEST_WORKER_POOL_ELASTIC_SRC}

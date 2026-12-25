@@ -133,6 +133,10 @@ public class DBTypeAdapter {
                 return "DATETIMELTZ";
             case DBType.DB_JSON:
                 return "JSON";
+            case DBType.DB_BFILE:
+                return "BFILE";
+            case DBType.DB_CFILE:
+                return "CFILE";
             default:
                 return "UNKNOWN (code " + dbType + ")";
         }

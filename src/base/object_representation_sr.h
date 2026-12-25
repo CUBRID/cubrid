@@ -210,6 +210,10 @@ struct or_index
    * It lives with this cached representation, so a DDL recomputes it. */
   // *INDENT-OFF*
   mutable std::atomic<UINT64> repl_key_digest;
+
+  /* Not read from disk: the cached domain of a multi-column key, made on first use by heap_midxkey_key_get ();
+   * NULL = not yet. Cached domains live until tp_final (), after the last representation is freed. */
+  mutable std::atomic<TP_DOMAIN *> midxkey_domain;
   // *INDENT-ON*
 };
 
@@ -244,6 +248,8 @@ struct or_classrep
 
   unsigned needs_indexes:1;	/* flag indicating if indexes were not loaded */
   unsigned has_partition_info:1;	/* flag indicating if class has partition info */
+  unsigned has_oos_force_outline:1;	/* flag indicating if any variable attribute uses FORCE_OUTLINE */
+  unsigned has_internal_lob:1;	/* flag indicating if any variable attribute is a BLOB/CLOB type */
 };
 
 typedef struct or_class OR_CLASS;

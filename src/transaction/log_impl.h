@@ -61,10 +61,14 @@
 #include "transaction_exec_token.hpp"
 #include "transaction_transient.hpp"
 #include "lockfree_circular_queue.hpp"
+#include "writeset_types.hpp"
 
+#include <vector>
 #include <unordered_set>
+#include <deque>
 #include <unordered_map>
 #include <queue>
+#include <vector>
 #include <assert.h>
 #if defined(SOLARIS)
 #include <netdb.h>		/* for MAXHOSTNAMELEN */
@@ -365,6 +369,13 @@ struct log_topops_addresses
 				 * system action */
   LOG_LSA posp_lsa;		/* The first address of a postpone log record for top system operation. We add this
 				 * since it is reset during recovery to the last reference postpone address. */
+  size_t wset_mark;		/* first writeset entry of this operation; independent replication units publish or
+				 * discard their range at SYSOP_END, while attached operations keep it for outer COMMIT */
+  bool repl_flushed;		/* replication records were appended to the log while this was the innermost open
+				 * system operation, so its SYSOP_END is where the slave must apply them */
+  bool repl_unit;		/* the operation flush-marked its replication records (serial update, INCR/DECR,
+				 * checksumdb): it commits on its own and is applied on the slave at its SYSOP_END */
+  int repl_unit_begin;		/* first replication record of the operation when repl_unit is set */
 };
 
 typedef struct log_topops_stack LOG_TOPOPS_STACK;
@@ -480,6 +491,20 @@ struct log_rcv_tdes
   LOG_LSA analysis_last_aborted_sysop_start_lsa;	/* to recover logical redo operation. */
 };
 
+typedef struct oos_repl_lob_chain OOS_REPL_LOB_CHAIN;
+struct oos_repl_lob_chain
+{
+  /* HA apply only: one internal LOB chunk chain this slave is rebuilding, per target attribute.
+   * Chunks arrive tail-first with the master's link OIDs, so each is relinked to the previous chunk applied for
+   * the attribute; the last one (chunk_index 0) is the head the heap record points at. Kept on the transaction
+   * because one value's chunks span several xlocator_repl_force () calls. */
+  int attrid;			/* target attribute of the chain */
+  INT64 total_data_length;	/* the chain's own length - tells one chain from the next */
+  int last_chunk_index;		/* chunk_index applied most recently; the next one must be lower */
+  OID last_chunk_oid;		/* the OID this slave gave that chunk = the link the next one needs */
+  LOG_LSA last_chunk_identity_stamp;	/* that chunk's identity stamp; the head's goes into the stub */
+};
+
 /* the prepared slots of log_2pc_prepare_global_tran (), see NUM_PREPARED_TRANS */
 enum log_2pc_prepared_slot_kind
 {
@@ -490,6 +515,15 @@ enum log_2pc_prepared_slot_kind
 typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
 
 #define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
+
+/* a _db_serial row the transaction inserted or updated (serial_note_row_write ()) */
+typedef struct log_written_serial LOG_WRITTEN_SERIAL;
+struct log_written_serial
+{
+  OID oid;
+  LOG_LSA first_lsa;		/* after the first write of the row that the transaction still has */
+  LOG_LSA last_lsa;		/* after the last one */
+};
 
 typedef struct log_tdes LOG_TDES;
 struct log_tdes
@@ -527,6 +561,8 @@ struct log_tdes
 				 * prepared, or when restart restored it in doubt. 0 if it is not prepared. Shown by
 				 * tranlist --global. */
   bool prepare_restored;	/* The prepared state was restored from the log at restart (not prepared in this run) */
+  char heuristic_decision;	/* 'C' or 'A' while cubrid killtran --commit-prepared or --rollback-prepared ends this
+				 * prepared branch (log_2pc_heuristic_end ()), 0 otherwise. Shown by tranlist --global. */
   /* The prepared slot this transaction holds (LOG_2PC_PREPARED_SLOT_KIND) and the global transaction of the XID in
    * gtrinfo. log_2pc_prepare_global_tran () sets them under TR_TABLE_CS and compares those of other transactions:
    * gtrinfo cannot be read there, logtb_clear_tdes () frees it without TR_TABLE_CS. logtb_clear_tdes () clears them. */
@@ -550,6 +586,9 @@ struct log_tdes
   /* Set to one when the current execution must be stopped somehow. We stop it by sending an error message during
    * fetching of a page. */
   tx_transient_class_registry m_modified_classes;	// list of classes made dirty
+  // *INDENT-OFF*
+  std::vector<LOG_WRITTEN_SERIAL> m_written_serials;	// _db_serial rows inserted or updated
+  // *INDENT-ON*
 
   int num_transient_classnames;	/* # of transient classnames by this transaction */
   int num_repl_records;		/* # of replication records */
@@ -561,9 +600,23 @@ struct log_tdes
   LOG_LSA repl_update_lsa;	/* in-place update target lsa */
   LOG_LSA_QUEUE oos_insert_lsa_queue;	/* for oos replication log */
   bool oos_suppress_insert_lsa_queueing;	/* skip auto queueing of chunk LSAs during multi-chunk OOS logging */
+  // *INDENT-OFF*
+  /* HA apply only: the internal LOB chunk chains being rebuilt by this transaction, one per target
+   * attribute.  See OOS_REPL_LOB_CHAIN. */
+  std::vector<OOS_REPL_LOB_CHAIN> oos_repl_lob_chains;
+  // *INDENT-ON*
   void *first_save_entry;	/* first save entry for the transaction */
 
   int suppress_replication;	/* suppress writing replication logs when flag is set */
+
+    std::vector < LOG_WSET_ENTRY > wset_entries;	/* writeset keys collected this transaction */
+  bool wset_fallback;		/* transaction-wide commit-order fallback; collected keys are discarded and
+				 * collection stops. Key limits, statement replication, NaN or unavailable key index
+				 * information set this flag, and so does a key that cannot be collected for want of memory
+				 * or a key image (locator_wset_fall_back_on_key_error). */
+  WSET_FALLBACK_REASON wset_fallback_reason;	/* first fallback cause, counted at commit; statistics only */
+  LOG_LSA wset_dependency_lsa;	/* dependency carried by LOG_DUMMY_WSET_LABEL before COMMIT or independent SYSOP_END */
+  LOG_LSA wset_gap_lsa;		/* gap-free part of the dependency (LOG_REC_WSET_LABEL.gap_lsa) */
 
   struct lob_rb_root lob_locator_root;	/* all LOB locators to be created or delete during a transaction */
 
@@ -613,6 +666,9 @@ struct log_tdes
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
   INT64 ddl_start_time;		/* query_start_time of the DDL, given back when a query run by the DDL ends */
+
+  UINT64 commit_batch_epoch;	/* epoch of the broadcast that ended this index's last flush wait, 0 if none did,
+				 * kept across transactions: the next flush wait is a return while it is current */
 
 #if defined (SERVER_MODE)
   tx_exec_token exec_token;	/* one request at a time runs the transaction (logtb_exec_begin ()) */
@@ -878,6 +934,9 @@ typedef struct cdc_loginfo_entry
   LOG_LSA keep_lsa;
   int length;
   char *log_info;
+  bool is_lob_piece;		/* a CDC_LOB_PIECE item, which the client does not count as an item */
+  bool lob_open;		/* a LOB value the client is putting together is not complete after this entry */
+  bool lob_failed;		/* a CDC_LOB_PIECE item telling that a LOB value could not be read */
 } CDC_LOGINFO_ENTRY;
 
 typedef struct cdc_temp_logbuf
@@ -893,6 +952,7 @@ typedef struct cdc_producer
 
   /* configuration */
   int all_in_cond;
+  bool lob_in_pieces;		/* the client library puts Internal LOB values together from CDC_LOB_PIECE items */
 
   int num_extraction_user;
   char **extraction_user;
@@ -918,6 +978,19 @@ typedef struct cdc_producer
   /* For each transaction, its first log since its last DML or DDL supplemental record: the oldest log cdc may read
    * for the next DML of the transaction (its heap record, its OOS values and the supplemental copies of them). */
   std::unordered_map<TRANID, LOG_LSA> dml_pending_lsa;
+  /* For each running transaction, its first RVOOS_INSERT into an Internal LOB file: a later DML of it may name a value
+   * whose chain it wrote before its previous DML, such as an Internal LOB a driver sent ahead of the row. */
+  std::unordered_map<TRANID, LOG_LSA> oos_insert_lsa;
+  /* The changes to tran_user and tran_ignore, with the log that made them, oldest first: producing again from a position
+   * (cdc_restart_call) takes back those of the logs after it. A user taken out of tran_user is kept here. */
+  struct tran_change
+  {
+    LOG_LSA lsa;
+    TRANID trid;
+    int kind;
+    char *user;
+  };
+  std::deque<tran_change> tran_changes;
   /* *INDENT-ON* */
   /* When the producer restarts at pending_rebuild_to_lsa, it re-reads the log from pending_rebuild_from_lsa to fill
    * dml_pending_lsa again. NULL when what was pending there is not known. */
@@ -942,6 +1015,14 @@ typedef struct cdc_consumer
   LOG_LSA start_lsa;		/* first LSA of log info that should be sent */
   LOG_LSA next_lsa;		/* next LSA to be sent to client */
 
+  /* A client that puts LOB values together asks again while the last bundle ended inside one, and returns to its
+   * caller only after that: one extraction call. The call starts at call_start_lsa, where the client asks again when
+   * the call fails, and its items are counted against max_log_item. */
+  bool lob_open;		/* the last bundle ended inside a LOB value */
+  bool lob_failed;		/* the last bundle tells that a LOB value could not be read: sending it again would not do */
+  int call_items;
+  LOG_LSA call_start_lsa;
+  LOG_LSA call_start_keep_lsa;
 } CDC_CONSUMER;
 
 typedef struct cdc_global
@@ -988,7 +1069,9 @@ typedef enum cdc_dataitem_type
   CDC_DDL = 0,
   CDC_DML,
   CDC_DCL,
-  CDC_TIMER
+  CDC_TIMER,
+  CDC_LOB_PIECE			/* bytes of an Internal LOB value the DML item before it names; the client library
+				 * puts the value together and never hands this item out */
 } CDC_DATAITEM_TYPE;
 
 typedef enum cdc_dcl_type
@@ -1106,9 +1189,11 @@ extern void logpb_remove_append (LOG_TDES * tdes);
 extern void logpb_create_log_info (const char *logname_info, const char *db_fullname);
 extern bool logpb_find_volume_info_exist (void);
 extern int logpb_create_volume_info (const char *db_fullname);
-extern int logpb_recreate_volume_info (THREAD_ENTRY * thread_p);
+extern int logpb_recreate_volume_info (THREAD_ENTRY * thread_p, bool keep_unopened);
 extern VOLID logpb_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
 			       DISK_VOLPURPOSE new_volpurpose);
+extern void logpb_try_add_volume (const char *db_fullname, VOLID new_volid, const char *new_volfullname,
+				  DISK_VOLPURPOSE new_volpurpose, bool * is_volinfo_written);
 extern int logpb_scan_volume_info (THREAD_ENTRY * thread_p, const char *db_fullname, VOLID ignore_volid,
 				   VOLID start_volid, int (*fun) (THREAD_ENTRY * thread_p, VOLID xvolid,
 								  const char *vlabel, void *args), void *args);
@@ -1153,9 +1238,10 @@ extern int logpb_delete (THREAD_ENTRY * thread_p, VOLID num_perm_vols, const cha
 extern int logpb_check_exist_any_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 					  const char *prefix_logname, char *first_vol, bool * is_exist);
 extern void logpb_fatal_error (THREAD_ENTRY * thread_p, bool logexit, const char *file_name, const int lineno,
-			       const char *fmt, ...);
+			       const char *fmt, ...) __attribute__ ((format (printf, 5, 6)));
 extern void logpb_fatal_error_exit_immediately_wo_flush (THREAD_ENTRY * thread_p, const char *file_name,
-							 const int lineno, const char *fmt, ...);
+							 const int lineno, const char *fmt, ...)
+  __attribute__ ((format (printf, 4, 5)));
 extern void logpb_free_prior_node (LOG_PRIOR_NODE * node);
 extern int logpb_check_and_reset_temp_lsa (THREAD_ENTRY * thread_p, VOLID volid);
 extern void logpb_initialize_arv_page_info_table (void);
@@ -1241,6 +1327,7 @@ extern TRAN_ISOLATION logtb_find_current_isolation (THREAD_ENTRY * thread_p);
 extern bool logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool set);
 extern bool logtb_set_suppress_repl_on_transaction (THREAD_ENTRY * thread_p, int tran_index, int set);
 extern bool logtb_is_interrupted (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking);
+extern bool logtb_is_query_deadline_passed (const LOG_TDES * tdes, INT64 * now);
 extern bool logtb_is_interrupted_tran (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking, int tran_index);
 extern bool logtb_is_active (THREAD_ENTRY * thread_p, TRANID trid);
 extern bool logtb_is_current_active (THREAD_ENTRY * thread_p);

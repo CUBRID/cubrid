@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -34,6 +33,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <chrono>
+#include <limits>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -1163,6 +1163,29 @@ namespace cubstorage
       }
   }
 
+  // The claim filter of allocate (): the room a page has for certain, the free space at its tier's lower bound less the
+  // space saved on it for the undo of active transactions; no limit when nothing is saved. The map's code counts saved
+  // space as free, since it is free once those transactions end, but the check of a claimed page counts it as used, the
+  // claimer's own too. A page with less room than the request fails the check and goes back with the same code, so the
+  // next refills would claim it again and never reach the pages with room after it: a relocating update saves the
+  // space it frees in each home page. The claim passes over such a page; it keeps its code and is claimed once its
+  // saved space is released (the filter's epoch counts the releases, see bestspace_map::claim ())
+  static int
+  saved_page_room (short volid, std::int32_t pageid, std::uint8_t code, void *arg)
+  {
+    VPID vpid;
+    int saved;
+
+    vpid.volid = volid;
+    vpid.pageid = pageid;
+    saved = spage_get_saved_space (thread_get_thread_entry_info (), &vpid);
+    if (saved <= 0)
+      {
+	return std::numeric_limits<int>::max ();
+      }
+    return static_cast<int> (bestspace::pessimistic_freespace (code)) - saved;
+  }
+
   bestspace::status
   bestspace::shard::allocate (OID *class_oid, HFID *hfid, std::uint16_t needed_size, std::uint16_t consume_size,
 			      PGBUF_WATCHER &page_watcher)
@@ -1180,6 +1203,8 @@ namespace cubstorage
     std::array<claim_state, ALLOC_BATCH_SIZE> state;
     std::array<bestspace_entry, ALLOC_BATCH_SIZE> candidates;
     bestspace_map_page picked[ALLOC_BATCH_SIZE];
+    // read before the claim: a page it refuses can become acceptable only after this count moves
+    bestspace_claim_filter saved_filter = { saved_page_room, nullptr, spage_get_saved_space_releases (), needed_size };
     bestspace_entry entry;
     bestspace_map *map = m_parent.m_map;
     std::size_t num_claimed, num_candidates, num_dirty, fit_index, i, j;
@@ -1211,7 +1236,7 @@ namespace cubstorage
     num_claimed = 0;
     if (min_code < bestspace_map::CODE_MAX_TIER)
       {
-	num_claimed = map->claim (min_code + 1, picked, ALLOC_BATCH_SIZE);
+	num_claimed = map->claim (min_code + 1, picked, ALLOC_BATCH_SIZE, &saved_filter);
       }
     if (num_claimed == 0 && min_code != bestspace_map::CODE_NONE)
       {
@@ -1440,6 +1465,8 @@ namespace cubstorage
     , m_num_pages (num_pages)
     , m_recs_num (recs_num)
     , m_recs_sumlen (recs_sumlen)
+    , m_written_recs_num (recs_num)
+    , m_written_recs_sumlen (recs_sumlen)
   {
     assert (shard_count > 0);
     assert (map != nullptr);
@@ -1782,6 +1809,19 @@ namespace cubstorage
   }
 
   std::uint16_t
+  bestspace::pessimistic_freespace (std::uint8_t code)
+  {
+    // the lower bound of each tier (size_to_tier ())
+    static constexpr std::int16_t lower[] = { 0, 8, 16, 25, 35, 46, 58, 71, 85 };
+
+    if (code == bestspace_map::CODE_NONE || code > bestspace_map::CODE_MAX_TIER)
+      {
+	return 0;
+      }
+    return static_cast<std::uint16_t> (lower[code] * DB_PAGESIZE / 100);
+  }
+
+  std::uint16_t
   bestspace::optimistic_freespace (std::uint8_t code)
   {
     // the upper bound of each tier; a too-high value is corrected the first time the page is fixed
@@ -1832,6 +1872,30 @@ namespace cubstorage
       {
 	m_shards[i].get_estimates (num_pages, recs_num, recs_sumlen);
       }
+  }
+
+  bool
+  bestspace::get_unwritten_estimates (std::uint64_t &recs_num, std::uint64_t &recs_sumlen)
+  {
+    int num_pages;
+
+    get_estimates (num_pages, recs_num, recs_sumlen);
+    return recs_num != m_written_recs_num.load () || recs_sumlen != m_written_recs_sumlen.load ();
+  }
+
+  void
+  bestspace::set_written_estimates (std::uint64_t recs_num, std::uint64_t recs_sumlen)
+  {
+    m_written_recs_num.store (recs_num);
+    m_written_recs_sumlen.store (recs_sumlen);
+  }
+
+  void
+  bestspace::forget_written_estimates ()
+  {
+    // no estimates are both of these
+    m_written_recs_num.store (std::numeric_limits<std::uint64_t>::max ());
+    m_written_recs_sumlen.store (std::numeric_limits<std::uint64_t>::max ());
   }
 
   void
@@ -2015,6 +2079,12 @@ namespace cubstorage
   bestspace_registry::create_count () const
   {
     return m_creates.load ();
+  }
+
+  std::uint64_t
+  bestspace_registry::destroy_count () const
+  {
+    return m_generation.load ();
   }
 
   // the heap is dropped or reused: wait for its work in progress; a pinned bestspace is only marked dropped

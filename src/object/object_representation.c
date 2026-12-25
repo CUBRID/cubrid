@@ -2607,11 +2607,13 @@ or_packed_domain_size (TP_DOMAIN * domain, int include_classoids)
 
 	case DB_TYPE_CHAR:
 	case DB_TYPE_VARCHAR:
+	case DB_TYPE_CLOB:
 	  /* collation id */
 	  size += OR_INT_SIZE;
 	  [[fallthrough]];
 	case DB_TYPE_BIT:
 	case DB_TYPE_VARBIT:
+	case DB_TYPE_BLOB:
 	  /*
 	   * Hack, if the precision is -1, it is a special value indicating
 	   * either the maximum precision for the varying types or a floating
@@ -2629,7 +2631,9 @@ or_packed_domain_size (TP_DOMAIN * domain, int include_classoids)
 	   * chunk of code can be removed.
 	   */
 	  if ((id == DB_TYPE_VARCHAR && d->precision == DB_MAX_VARCHAR_PRECISION)
-	      || (id == DB_TYPE_VARBIT && d->precision == DB_MAX_VARBIT_PRECISION))
+	      || (id == DB_TYPE_VARBIT && d->precision == DB_MAX_VARBIT_PRECISION)
+	      || (id == DB_TYPE_BLOB && d->precision == DB_MAX_LOB_PRECISION)
+	      || (id == DB_TYPE_CLOB && d->precision == DB_MAX_LOB_PRECISION))
 	    {
 	      precision = 0;
 	    }
@@ -2794,12 +2798,14 @@ or_put_domain (OR_BUF * buf, TP_DOMAIN * domain, int include_classoids, int is_n
 	    }
 	  break;
 
+	case DB_TYPE_CLOB:
 	case DB_TYPE_CHAR:
 	case DB_TYPE_VARCHAR:
 	  has_collation = true;
 	  [[fallthrough]];
 	case DB_TYPE_BIT:
 	case DB_TYPE_VARBIT:
+	case DB_TYPE_BLOB:
 	  carrier |= ((int) (d->codeset)) << OR_DOMAIN_CODSET_SHIFT;
 
 	  /*
@@ -2817,7 +2823,9 @@ or_put_domain (OR_BUF * buf, TP_DOMAIN * domain, int include_classoids, int is_n
 	   * in or_packed_domain_size above.
 	   */
 	  if ((id == DB_TYPE_VARCHAR && d->precision == DB_MAX_VARCHAR_PRECISION)
-	      || (id == DB_TYPE_VARBIT && d->precision == DB_MAX_VARBIT_PRECISION))
+	      || (id == DB_TYPE_VARBIT && d->precision == DB_MAX_VARBIT_PRECISION)
+	      || (id == DB_TYPE_CLOB && d->precision == DB_MAX_LOB_PRECISION)
+	      || (id == DB_TYPE_BLOB && d->precision == DB_MAX_LOB_PRECISION))
 	    {
 	      precision = 0;
 	    }
@@ -3101,10 +3109,13 @@ unpack_domain_2 (OR_BUF * buf, int *is_null)
 
 	    case DB_TYPE_CHAR:
 	    case DB_TYPE_VARCHAR:
+	    case DB_TYPE_CLOB:
 	      has_collation = true;
 	      [[fallthrough]];
 	    case DB_TYPE_BIT:
 	    case DB_TYPE_VARBIT:
+	    case DB_TYPE_BLOB:
+	      /* a CLOB/BLOB is packed as or_pack_domain () packs a string, e.g. as a collection element */
 	      codeset = (carrier & OR_DOMAIN_CODSET_MASK) >> OR_DOMAIN_CODSET_SHIFT;
 	      precision = (carrier & OR_DOMAIN_PRECISION_MASK) >> OR_DOMAIN_PRECISION_SHIFT;
 
@@ -3120,6 +3131,10 @@ unpack_domain_2 (OR_BUF * buf, int *is_null)
 		  else if (type == DB_TYPE_VARBIT)
 		    {
 		      precision = DB_MAX_VARBIT_PRECISION;
+		    }
+		  else if (type == DB_TYPE_CLOB || type == DB_TYPE_BLOB)
+		    {
+		      precision = DB_MAX_LOB_PRECISION;
 		    }
 		}
 	      break;
@@ -3422,9 +3437,49 @@ unpack_domain (OR_BUF * buf, int *is_null)
 	      [[fallthrough]];
 
 	    case DB_TYPE_NULL:
-	    case DB_TYPE_BLOB:
-	    case DB_TYPE_CLOB:
+	    case DB_TYPE_BFILE:
+	    case DB_TYPE_CFILE:
 	      dom = tp_domain_find_noparam (type, is_desc);
+	      break;
+
+	    case DB_TYPE_CLOB:
+	      collation_storage = or_get_int (buf, &rc);
+	      if (rc != NO_ERROR)
+		{
+		  goto error;
+		}
+	      collation_id = collation_storage & OR_DOMAIN_COLLATION_MASK;
+
+	      if ((collation_storage & OR_DOMAIN_COLL_ENFORCE_FLAG) == OR_DOMAIN_COLL_ENFORCE_FLAG)
+		{
+		  collation_flag = TP_DOMAIN_COLL_ENFORCE;
+		}
+	      else if ((collation_storage & OR_DOMAIN_COLL_LEAVE_FLAG) == OR_DOMAIN_COLL_LEAVE_FLAG)
+		{
+		  collation_flag = TP_DOMAIN_COLL_LEAVE;
+		}
+	      else
+		{
+		  collation_flag = TP_DOMAIN_COLL_NORMAL;
+		}
+	      [[fallthrough]];
+	    case DB_TYPE_BLOB:
+	      codeset = ((carrier & OR_DOMAIN_CODSET_MASK) >> OR_DOMAIN_CODSET_SHIFT);
+	      precision = ((carrier & OR_DOMAIN_PRECISION_MASK) >> OR_DOMAIN_PRECISION_SHIFT);
+	      /* do we have an extra precision word ? */
+	      if (precision == OR_DOMAIN_PRECISION_MAX)
+		{
+		  precision = or_get_int (buf, &rc);
+		  if (rc != NO_ERROR)
+		    {
+		      goto error;
+		    }
+		}
+	      if (precision == 0)
+		{
+		  precision = DB_MAX_VARBIT_PRECISION;
+		}
+	      dom = tp_domain_find_charbit (type, codeset, collation_id, collation_flag, precision, is_desc);
 	      break;
 
 	    case DB_TYPE_NUMERIC:
@@ -4356,6 +4411,37 @@ or_put_set (OR_BUF * buf, setobj * set, int include_domain)
 }
 
 /*
+ * or_get_set_domain - reads the domain that is stored in a set
+ *    return: cached domain or NULL for error
+ *    buf(in/out): or buffer, at the length of the stored domain
+ *    domain(in): domain of the column of the set, or NULL
+ * Note:
+ *    A set usually stores the domain of its column. Its bytes are compared first, because unpacking it allocates a
+ *    domain for the set and for each element type from an area that all threads share.
+ */
+static TP_DOMAIN *
+or_get_set_domain (OR_BUF * buf, TP_DOMAIN * domain)
+{
+  int packed_domain[32];	/* a longer one, such as an ENUM with many elements, is unpacked */
+  int stored_size, rc;
+  OR_BUF packed;
+
+  stored_size = or_get_int (buf, &rc);
+  if (domain != NULL && stored_size <= (int) sizeof (packed_domain) && stored_size == or_packed_domain_size (domain, 0))
+    {
+      or_init (&packed, (char *) packed_domain, sizeof (packed_domain));
+      if (or_put_domain (&packed, domain, 0, 0) == NO_ERROR && packed.ptr - packed.buffer == stored_size
+	  && memcmp (buf->ptr, packed_domain, stored_size) == 0)
+	{
+	  or_advance (buf, stored_size);
+	  return domain;
+	}
+    }
+
+  return or_get_domain (buf, domain, NULL);
+}
+
+/*
  * or_get_set - eads the stored representation of a set and builds the
  *    corresponding memory represenation.
  *    return: internal set object
@@ -4383,7 +4469,6 @@ or_get_set (OR_BUF * buf, TP_DOMAIN * domain)
   char *set_start;
   int has_domain, bound_bits, offset_table, element_tags;
   TP_DOMAIN *set_domain;
-  int rc = NO_ERROR;
 
   set_start = buf->ptr;
 
@@ -4423,9 +4508,8 @@ or_get_set (OR_BUF * buf, TP_DOMAIN * domain)
 
   if (has_domain)
     {
-      (void) or_get_int (buf, &rc);	/* skip the domain size */
       /* the domain returned here will be cached */
-      setobj_put_domain (set, or_get_domain (buf, domain, NULL));
+      setobj_put_domain (set, or_get_set_domain (buf, domain));
       /* If this is stored and the caller has supplied one as an argument to this function, they should be the same.
        * Might want to check this here. */
     }
@@ -4573,7 +4657,6 @@ or_disk_set_size (OR_BUF * buf, TP_DOMAIN * set_domain, DB_TYPE * set_type)
   char *offset_ptr, *bound_ptr;
   char *set_start;
   int has_domain, bound_bits, offset_table, element_tags;
-  int rc = NO_ERROR;
 
   total_length = 0;
   set_start = buf->ptr;
@@ -4605,9 +4688,7 @@ or_disk_set_size (OR_BUF * buf, TP_DOMAIN * set_domain, DB_TYPE * set_type)
 
   if (has_domain)
     {
-      (void) or_get_int (buf, &rc);	/* skip the domain size */
-      /* we have to unpack the domain */
-      set_domain = or_get_domain (buf, set_domain, NULL);
+      set_domain = or_get_set_domain (buf, set_domain);
     }
 
   /*
@@ -6317,9 +6398,9 @@ classobj_initialize_default_expr (DB_DEFAULT_EXPR * default_expr)
 {
   assert (default_expr != NULL);
 
-  default_expr->default_expr_type = DB_DEFAULT_NONE;
-  default_expr->default_expr_format = NULL;
-  default_expr->default_expr_op = NULL_DEFAULT_EXPRESSION_OPERATOR;
+  default_expr->default_expr_text = NULL;
+  default_expr->default_expr_tree_stream = NULL;
+  default_expr->default_expr_tree_stream_size = 0;
 }
 
 int
