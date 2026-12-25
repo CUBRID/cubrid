@@ -288,6 +288,7 @@ extern DISK_ISVALID file_is_vpid_in_file (THREAD_ENTRY * thread_p, const VFID * 
 extern int file_probe_heap_page (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid,
 				 FILE_HEAP_PAGE_STATE * state);
 extern int file_get_type (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE * ftype_out);
+extern int file_get_type_if_exists (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE * ftype_out, bool * exists);
 extern int file_is_temp (THREAD_ENTRY * thread_p, const VFID * vfid, bool * is_temp);
 extern int file_map_pages (THREAD_ENTRY * thread_p, const VFID * vfid, PGBUF_LATCH_MODE latch_mode,
 			   PGBUF_LATCH_CONDITION latch_cond, FILE_MAP_PAGE_FUNC func, void *args);
