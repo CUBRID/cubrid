@@ -450,7 +450,8 @@ phase3:
    * reference, and so can a value stored in a class object if those values were not checked (skip_reclaim) or if one
    * of them refers to such an object (dropped_class_referenced). Only the destruction by compactdb itself is
    * deferred: a later CREATE TABLE can still reuse a kept heap file (file_tracker_reuse_heap), as it can reuse any
-   * marked-deleted heap file. If compactdb_page_reclaim_only is 2, the values are not checked. */
+   * marked-deleted heap file. If compactdb_page_reclaim_only is 1, the references in the rows are not checked; if it
+   * is 2, the values in the class objects are not checked either. */
   if (failed_objects == 0 && failed_classes == 0 && !skip_reclaim && !dropped_class_referenced)
     {
       if (file_tracker_reclaim_marked_deleted (thread_p) != NO_ERROR)
@@ -467,11 +468,12 @@ phase3:
       if (verbose_flag)
 	{
 	  printf ("%s",
-		  msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_RECLAIM_SKIPPED));
+		  msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB,
+				  COMPACTDB_MSG_DROPPED_CLASS_REFERENCED));
 	}
       util_log_write_warnstr ("%s",
 			      msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB,
-					      COMPACTDB_MSG_RECLAIM_SKIPPED));
+					      COMPACTDB_MSG_DROPPED_CLASS_REFERENCED));
     }
 
   /*
