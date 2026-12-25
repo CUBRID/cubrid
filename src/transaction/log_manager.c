@@ -5664,12 +5664,13 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
   // *INDENT-ON*
   num_kept = (int) (ranges.end () - first_kept);
 
+  /* keep the error that made the transaction roll back for its caller */
+  er_stack_push ();
+
   length = sizeof (LOG_LSA) + sizeof (int) + num_kept * 2 * sizeof (LOG_LSA);
   data = (char *) malloc (length);
   if (data == NULL)
     {
-      /* keep the error that made the transaction roll back for its caller */
-      er_stack_push ();
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
       er_stack_pop ();
       /* The undone changes would be given as committed ones. */
@@ -5695,6 +5696,7 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
   lsa = log_append_supplemental_info_internal (thread_p, tdes, LOG_SUPPLEMENT_ROLLBACK_TO, length, data,
 					       TDE_ALGORITHM_NONE);
   free_and_init (data);
+  er_stack_pop ();
   if (LSA_ISNULL (&lsa))
     {
       /* The undone changes would be given as committed ones. */
@@ -12719,7 +12721,13 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	      std::vector<log_lsa_range> kept;
 	      // *INDENT-ON*
 
-	      /* made for every session: the consumer drops it for a client that did not ask for it */
+	      if (!cdc_Gl.consumer.partial_rollback)
+		{
+		  /* The client does not know the item. Made and dropped later, it could answer a request alone, with no
+		   * item at all, where the request waits for one. */
+		  break;
+		}
+
 	      error = cdc_parse_rollback_to (supplement_data, supplement_length, &cur_log_rec_lsa, &rollback_start_lsa,
 					     &kept);
 	      if (error != NO_ERROR)
@@ -20333,7 +20341,8 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
 	  if (consume->is_rollback_to && !with_item_lsa)
 	    {
-	      /* an older client does not know the item: pass over it as if it were never made */
+	      /* left in the queue by the session before, which asked for it (cdc_reinitialize_queue can keep a part of the
+	       * queue for an older client library): pass over it */
 	      goto consumed;
 	    }
 

@@ -470,7 +470,9 @@ typedef enum supplement_rec_type
    * and flashback can drop the items of the records between START LSA and this record.
    * Values are stored in the log; append new types after the last one.
    *   | START LSA (LOG_LSA) | num_kept (int) | (kept start LSA, kept end LSA) * num_kept |: the kept ranges are
-   *   the committed system operations after START LSA, which the partial rollback did not undo. */
+   *   the committed system operations after START LSA, which the partial rollback did not undo. The ones a partial
+   *   rollback inside this one told already are only in its record: the innermost record that holds an item decides
+   *   it. */
   LOG_SUPPLEMENT_ROLLBACK_TO,
   LOG_SUPPLEMENT_LARGER_REC_TYPE,
 } SUPPLEMENT_REC_TYPE;
