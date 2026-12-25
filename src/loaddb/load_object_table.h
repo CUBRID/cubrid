@@ -64,7 +64,7 @@ struct class_table
   int count;
   int presize;
 
-  int64_t total_inserts;
+  int64_t total_inserts;	/* the foreign keys of a table with no insert are not checked: it must not wrap to 0 */
 };
 
 /* mapping */

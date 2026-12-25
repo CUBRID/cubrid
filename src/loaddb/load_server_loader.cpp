@@ -1444,7 +1444,7 @@ namespace cubload
     OID dummy_oid;
     bool has_BU_lock = lock_has_lock_on_object (&scancache.node.class_oid, oid_Root_class_oid, BU_LOCK);
     // The foreign keys are not checked row by row: a parent may come later in the object file. The client checks them
-    // once after the load (ldr_check_foreign_keys).
+    // once after the load (ldr_check_foreign_keys), unless --no-fk-check is given.
     int force_flags = LC_FORCE_FLAG_DONT_CHECK_FK | (has_BU_lock ? LC_FORCE_FLAG_HAS_BU_LOCK : LC_FORCE_FLAG_NONE);
 
     if (records.empty ())
