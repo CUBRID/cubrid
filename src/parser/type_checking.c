@@ -21583,6 +21583,12 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (pt_evaluate_db_value_expr (parser, expr, op, arg1, arg2, arg3, &dbval_res, domain, opd1, opd2, opd3,
 				     qualifier))
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* a comparison of JSON values that found no memory has no other way to say so: its result is no value */
+	      has_error = true;
+	      goto end;
+	    }
 	  if ((op == PT_LIKE_LOWER_BOUND || op == PT_LIKE_UPPER_BOUND) && !DB_IS_NULL (&dbval_res)
 	      && QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (&dbval_res)) && dbval_res.data.ch.info.is_max_string)
 	    {

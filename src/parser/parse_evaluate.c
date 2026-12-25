@@ -1362,6 +1362,11 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 		  PT_ERRORmf (parser, tree, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
 			      pt_short_print (parser, tree));
 		}
+	      else if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  /* a comparison of JSON values found no memory: see pt_fold_const_expr () */
+		  PT_ERRORc (parser, tree, er_msg ());
+		}
 	    }
 
 	  db_value_clear (&opd1);
