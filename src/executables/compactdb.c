@@ -74,6 +74,9 @@ static int add_classes_of_deleted_references (THREAD_ENTRY * thread_p, DB_VALUE 
 					      int *num_class_oids, int *size_class_oids);
 static int add_class_of_deleted_object (THREAD_ENTRY * thread_p, const OID * oid, OID ** class_oids,
 					int *num_class_oids, int *size_class_oids);
+static void remove_processed_class_mops (MOP * const mops, int *num_mops, MOP * const processed_mops,
+					 const int num_processed_mops);
+static bool domain_can_hold_object (const TP_DOMAIN * domain);
 static int can_reclaim_class_addresses (MOP class_mop, SM_CLASS * class_, MOP * const referring_mops,
 					const int num_referring_mops, const OID * const referenced_class_oids,
 					const int num_referenced_class_oids, const bool check_instance_attributes,
@@ -201,6 +204,7 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
   OID *referenced_class_oids = NULL;
   int num_referenced_class_oids = 0;
   bool skip_reclaim = false;
+  int commit_error = NO_ERROR;
 
   /*
    * Build class name table
@@ -290,9 +294,17 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	}
     }
 
-  db_commit_transaction ();
+  commit_error = db_commit_transaction ();
+  if (commit_error != NO_ERROR)
+    {
+      /* the references that were set to NULL come back, so the objects that they refer to must keep their addresses */
+      PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
+      (void) db_abort_transaction ();
+      er_clear ();
+      skip_reclaim = true;
+    }
 
-  if (failed_objects != 0 || failed_classes != 0)
+  if (failed_objects != 0 || failed_classes != 0 || commit_error != NO_ERROR)
     {
       if (failed_objects != 0)
 	{
@@ -340,11 +352,15 @@ phase2:
     }
 
   /*
-   * Pass 1 does not process the instances if some classes are given or if it is skipped. Then do not reclaim the
-   * addresses of a class whose instances can be referenced from the instances, which is decided by the attribute
-   * domains.
+   * Pass 1 processes only the instances of the given classes, and none if it is skipped. Then do not reclaim the
+   * addresses of a class whose instances can be referenced from the instances that were not processed, which is
+   * decided by the attribute domains.
    */
   check_instance_attributes = (skip_phase3 || prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1);
+  if (skip_phase3 && prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) != 1)
+    {
+      remove_processed_class_mops (referring_mops, &num_referring_mops, class_mops, num_class_mops);
+    }
 
   for (i = 0; i < num_class_mops; i++)
     {
@@ -495,6 +511,41 @@ get_referring_class_mops (int *num_mops)
   locator_free_list_mops (class_table);
 
   return mops;
+}
+
+/*
+ * remove_processed_class_mops - remove the classes that pass 1 has processed from the classes to check by domain
+ *    return: void
+ *    mops(in/out): the classes whose attributes can refer to the instances to reclaim
+ *    num_mops(in/out): the number of classes in mops
+ *    processed_mops(in): the classes whose instances pass 1 has processed without a failure
+ *    num_processed_mops(in): the number of classes in processed_mops
+ *
+ * Note: no instance of a processed class refers to a deleted object any more, and the values stored in the class
+ *       objects are checked by get_classes_of_deleted_references ().
+ */
+static void
+remove_processed_class_mops (MOP * const mops, int *num_mops, MOP * const processed_mops, const int num_processed_mops)
+{
+  int num_kept = 0;
+  int i, j;
+
+  for (i = 0; i < *num_mops; i++)
+    {
+      for (j = 0; j < num_processed_mops; j++)
+	{
+	  if (mops[i] == processed_mops[j])
+	    {
+	      break;
+	    }
+	}
+      if (j == num_processed_mops)
+	{
+	  mops[num_kept++] = mops[i];
+	}
+    }
+
+  *num_mops = num_kept;
 }
 
 /*
@@ -1032,6 +1083,43 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
 }
 
 /*
+ * domain_can_hold_object - determine whether a value of a domain can hold a reference to an object
+ *    return: true if it can
+ *    domain(in): the domain, or the list of the element domains of a collection
+ */
+static bool
+domain_can_hold_object (const TP_DOMAIN * domain)
+{
+  for (; domain != NULL; domain = domain->next)
+    {
+      switch (TP_DOMAIN_TYPE (domain))
+	{
+	case DB_TYPE_OBJECT:
+	case DB_TYPE_OID:
+	case DB_TYPE_VOBJ:
+	case DB_TYPE_NULL:
+	case DB_TYPE_VARIABLE:
+	  return true;
+
+	case DB_TYPE_SET:
+	case DB_TYPE_MULTISET:
+	case DB_TYPE_SEQUENCE:
+	  /* a collection without element domains holds elements of any type */
+	  if (domain->setdomain == NULL || domain_can_hold_object (domain->setdomain))
+	    {
+	      return true;
+	    }
+	  break;
+
+	default:
+	  break;
+	}
+    }
+
+  return false;
+}
+
+/*
  * process_object - process one object. update instance if needed
  *    return: NO_ERROR, or the error of a value that could not be processed (the object is not updated)
  *    desc_obj(in): object data
@@ -1063,7 +1151,7 @@ process_object (THREAD_ENTRY * thread_p, DESC_OBJ * desc_obj, OID * obj_oid, boo
   while (attribute)
     {
       if (desc_obj->oos_stub_valid != NULL && desc_obj->oos_stub_valid[v]
-	  && TP_IS_SET_TYPE (attribute->type->get_id ()))
+	  && TP_IS_SET_TYPE (attribute->type->get_id ()) && domain_can_hold_object (attribute->domain))
 	{
 	  /* the collection is stored in OOS and was not read here, so its references are checked by the server */
 	  check_oos_collection = true;
