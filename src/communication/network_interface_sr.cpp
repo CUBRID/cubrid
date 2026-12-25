@@ -14202,8 +14202,14 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 	}
     }
   else if (lsa_match == LOG_EXTRACT_LSA_PREVIOUS && cdc_Gl.consumer.lob_failed
-	   && cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
+	   && (error_code = cdc_restart_call (thread_p, &start_lsa)) != ER_CDC_INVALID_LOG_LSA)
     {
+      if (error_code != NO_ERROR)
+	{
+	  /* the lsa could not be checked: sending the last bundle again would tell the LOB failure instead */
+	  goto error;
+	}
+
       /* the last bundle told that a LOB value could not be read: produce it again rather than send it again */
       error_code = cdc_make_loginfo (thread_p, &start_lsa);
       if (error_code != NO_ERROR)
