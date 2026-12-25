@@ -2090,6 +2090,29 @@ pt_top (PARSER_CONTEXT * parser)
 }
 
 /*
+ * pt_run_parser_main () - run parser_main (), and give back the state of the lexer when an exception ends it
+ *   return: result of parser_main ()
+ *   parser(in/out): the parser context
+ *
+ * Note: parser_main () and the lexer are compiled as C, so they cannot catch the exception themselves.
+ */
+static PT_NODE **
+pt_run_parser_main (PARSER_CONTEXT * parser)
+{
+  // *INDENT-OFF*
+  try
+    {
+      return parser_main (parser);
+    }
+  catch (const std::bad_alloc &)
+    {
+      parser_main_abort (parser);
+      throw;
+    }
+  // *INDENT-ON*
+}
+
+/*
  * parser_parse_string_use_sys_charset () - Parses a string and generates
  *					    parse tree. String constants will
  *					    use system charset if no charset
@@ -2183,7 +2206,7 @@ parser_parse_string_with_escapes (PARSER_CONTEXT * parser, const char *buffer, c
   /* an out of memory error ends the work in PT_CATCH_ALLOC (), which returns NULL. DO NOT RETURN before it. */
   PT_TRY_ALLOC (parser);
 
-  tree = parser_main (parser);
+  tree = pt_run_parser_main (parser);
 
   PT_CATCH_ALLOC (parser);
 
@@ -2265,7 +2288,7 @@ parser_parse_binary (PARSER_CONTEXT * parser, const char *buffer, size_t size)
   /* an out of memory error ends the work in PT_CATCH_ALLOC (), which returns NULL. DO NOT RETURN before it. */
   PT_TRY_ALLOC (parser);
 
-  tree = parser_main (parser);
+  tree = pt_run_parser_main (parser);
 
   PT_CATCH_ALLOC (parser);
 
@@ -2326,7 +2349,7 @@ parser_parse_file (PARSER_CONTEXT * parser, FILE * file)
   /* an out of memory error ends the work in PT_CATCH_ALLOC (), which returns NULL. DO NOT RETURN before it. */
   PT_TRY_ALLOC (parser);
 
-  tree = parser_main (parser);
+  tree = pt_run_parser_main (parser);
 
   PT_CATCH_ALLOC (parser);
 

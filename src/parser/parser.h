@@ -63,9 +63,11 @@ extern "C"
 
   extern void csql_yyset_lineno (int line_number);
   extern int csql_yyget_lineno (void);
+  extern void csql_yyreset (void);
   extern size_t json_table_column_count;
 
   extern PT_NODE **parser_main (PARSER_CONTEXT * p);
+  extern void parser_main_abort (PARSER_CONTEXT * parser);
   extern void parser_final (void);
 
   extern void parser_init_func_vectors (void);

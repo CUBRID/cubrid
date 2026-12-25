@@ -1734,6 +1734,18 @@ csql_yyerror (const char *s)
    csql_yyerror_internal(s, -1, -1); 
 }
 
+/*
+ * csql_yyreset () - drop the rest of the input and the start condition, when an exception has ended the parse
+ */
+void
+csql_yyreset (void)
+{
+  YY_FLUSH_BUFFER;
+  BEGIN(INITIAL);
+  from_plcsql_text = 0;
+  msg_ptr = 0;
+}
+
 static void
 csql_yyerror_internal (const char *s, const int line, const int column)
 {
