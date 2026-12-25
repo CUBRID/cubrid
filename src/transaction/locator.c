@@ -682,6 +682,10 @@ locator_send_copy_area (LC_COPYAREA * copyarea, char **contents_ptr, int *conten
   char *end;
 
   *contents_ptr = copyarea->mem;
+  if (contents_length != NULL)
+    {
+      *contents_length = 0;
+    }
 
   mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copyarea);
   *desc_length = DB_ALIGN (LC_AREA_ONEOBJ_PACKED_SIZE, MAX_ALIGNMENT) * mobjs->num_objs;
@@ -699,7 +703,6 @@ locator_send_copy_area (LC_COPYAREA * copyarea, char **contents_ptr, int *conten
 
   if (contents_length != NULL)
     {
-      *contents_length = 0;
       if (mobjs->num_objs > 0)
 	{
 	  obj = &mobjs->objs;
