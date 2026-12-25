@@ -1092,6 +1092,9 @@ static SCAN_CODE heap_attrinfo_transform_header_to_disk (THREAD_ENTRY * thread_p
 
 // *INDENT-OFF*
 static int heap_lob_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid, OID * owner);
+static const char *heap_lob_path_relative (const char *path);
+static bool heap_lob_path_is_under (const char *path, const char *dir);
+static bool heap_lob_file_is_missing (const char *path);
 static int heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid,
 					DB_VALUE * dbvalue);
 static SCAN_CODE heap_attrinfo_transform_columns_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, OR_BUF * buf,
@@ -16605,8 +16608,12 @@ heap_lob_column_dir (const HFID * hfid, ATTR_ID attrid, char *dir, size_t size)
  *   dbvalue(in/out): LOB value; points to the copy on success
  *
  * Note: The column directory (heap_lob_column_dir ()) is under the LOB base path, which DROP and TRUNCATE remove.
- *       The copy is named after the class. elo_copy_with_prefix () moves a transient or deleted source
- *       instead of copying it.
+ *       The copy is named after the class. elo_copy_with_prefix () moves a source that this transaction made and
+ *       that is transient or deleted, instead of copying it.
+ *       A source that is older than this transaction and deleted by it keeps its path only when that is safe: in
+ *       this column directory (SET b = b), or outside the LOB base path, which no DROP removes. In the directory of
+ *       another table (a trigger that archives old.b) it is copied, or DROP of that table would remove the file. A
+ *       missing file cannot be copied and keeps its path, instead of failing the statement.
  */
 static int
 heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid, DB_VALUE * dbvalue)
@@ -16615,6 +16622,8 @@ heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATT
   DB_TYPE type = db_value_type (dbvalue);
   char *save_meta_data, *new_meta_data = NULL;
   char lob_path_prefix[PATH_MAX];
+  ES_URI real_locator;
+  bool rebind = false;
   HFID hfid;
   int rv;
 
@@ -16640,9 +16649,17 @@ heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATT
       free_and_init (new_meta_data);
       return rv;
     }
+  if (es_get_type (elo_p->locator) == ES_POSIX
+      && lob_locator_find (elo_p->locator, real_locator) == LOB_TRANSIENT_DELETED)
+    {
+      const char *path = ES_POSIX_PATH_POS (elo_p->locator);
+
+      rebind = (heap_lob_path_relative (path) == NULL || heap_lob_path_is_under (path, lob_path_prefix)
+		|| heap_lob_file_is_missing (path));
+    }
   save_meta_data = elo_p->meta_data;
   elo_p->meta_data = new_meta_data;
-  rv = db_elo_copy_with_prefix (elo_p, lob_path_prefix, &dest_elo);
+  rv = elo_copy_with_prefix (elo_p, lob_path_prefix, &dest_elo, rebind);
   free_and_init (elo_p->meta_data);
   elo_p->meta_data = save_meta_data;
 
@@ -28938,8 +28955,8 @@ heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancac
 	    }
 	}
       /* copy it here and mark it HEAP_WRITTEN_LOBFILE_ATTRVALUE, as heap_relocate_workspace_lobs () does: a value
-       * marked HEAP_WRITTEN_ATTRVALUE makes the update delete the old value (heap_attrinfo_set_uninitialized ()),
-       * and then the copy finds the source deleted and keeps its path (elo_copy_with_prefix ()). */
+       * marked HEAP_WRITTEN_ATTRVALUE makes the update delete the old value (heap_attrinfo_set_uninitialized ())
+       * and copy the new value once more. */
       error = heap_lob_copy_to_column_dir (thread_p, &attr_info->class_oid, value->attrid, &value->dbvalue);
       if (error != NO_ERROR)
 	{

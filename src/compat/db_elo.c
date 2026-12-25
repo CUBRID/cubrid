@@ -105,7 +105,7 @@ db_elo_copy (DB_ELO * src, DB_ELO * dest)
 {
   CHECK_2ARGS_ERROR (src, dest);
 
-  return elo_copy (src, dest);
+  return elo_copy (src, dest, true);
 }
 
 /*
@@ -120,7 +120,7 @@ db_elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo
 {
   CHECK_3ARGS_ERROR (src_elo, prefix, dest_elo);
 
-  return elo_copy_with_prefix (src_elo, prefix, dest_elo);
+  return elo_copy_with_prefix (src_elo, prefix, dest_elo, true);
 }
 
 /*

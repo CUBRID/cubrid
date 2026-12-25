@@ -208,9 +208,12 @@ elo_free_structure (DB_ELO * elo)
  * return:
  * elo(in):
  * dest(out):
+ * rebind(in): true if elo is the value that the same column of the same row had. When this transaction deleted that
+ *             value, dest takes its file back. Otherwise the file belongs to another row, whose table removes its LOB
+ *             directory at DROP or TRUNCATE, so a deleted elo is copied and the deletion stays.
  */
 int
-elo_copy (DB_ELO * elo, DB_ELO * dest)
+elo_copy (DB_ELO * elo, DB_ELO * dest, bool rebind)
 {
   int ret;
   ES_URI out_uri;
@@ -256,6 +259,11 @@ elo_copy (DB_ELO * elo, DB_ELO * dest)
       ES_URI real_locator;
 
       state = lob_locator_find (elo->locator, real_locator);
+      if (!rebind && (state == LOB_TRANSIENT_DELETED || state == LOB_PERMANENT_DELETED))
+	{
+	  /* copy it as a locator that this transaction did not touch */
+	  state = LOB_NOT_FOUND;
+	}
       switch (state)
 	{
 	case LOB_TRANSIENT_CREATED:
@@ -359,6 +367,8 @@ error_return:
  * src_elo(in): DB_ELO structure representing the original source file.
  * prefix(in): Path prefix to be added to the destination location.
  * dest_elo(out): DB_ELO structure representing the relocated file.
+ * rebind(in): whether dest_elo may keep the path of a source made out of this transaction and deleted by it. If not,
+ *             the source is copied under the prefix and its deletion stays.
  *
  * Note: This function operates similarly to elo_copy (), but with the following differences:
  * 1. It adds a prefix to the destination path.
@@ -366,7 +376,7 @@ error_return:
  * 3. Currently, CUBRID supports only the ES_POSIX type, so only the ES_POSIX case is handled.
  */
 int
-elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo)
+elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo, bool rebind)
 {
   int ret = NO_ERROR;
   ES_URI out_uri;
@@ -399,6 +409,11 @@ elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo)
       ES_URI real_locator;
 
       state = lob_locator_find (src_elo->locator, real_locator);
+      if (!rebind && state == LOB_TRANSIENT_DELETED)
+	{
+	  /* Do not move the file: a rollback restores the row that refers to it. */
+	  state = LOB_NOT_FOUND;
+	}
       switch (state)
 	{
 	case LOB_TRANSIENT_CREATED:
