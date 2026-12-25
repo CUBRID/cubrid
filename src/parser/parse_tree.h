@@ -43,6 +43,7 @@
 #include "system_parameter.h"
 #include "hide_password.h"
 #include "misctype_def.h"
+#include "eval_prop_def.h"
 
 // forward definitions
 struct trace_json_t;
@@ -313,6 +314,22 @@ struct trace_json_t;
 
 #define PT_IS_FUNCTION(n) \
         ( (n) && ((n)->node_type == PT_FUNCTION) )
+
+/* An expression DEFAULT, Expression-Derived Literal or residual: its normalized source text is stored and
+ * stands for the DEFAULT.  (n) is a PT_DATA_DEFAULT node. */
+#define PT_HAS_DEFAULT_EXPR(n) \
+        ( (n) && ((n)->node_type == PT_DATA_DEFAULT) && ((n)->info.data_default.expr_text != NULL) )
+
+/* a PT_DATA_DEFAULT node carrying a residual DEFAULT expression: classified
+ * STABLE or VOLATILE by pt_check_data_default.  A STABLE residual is
+ * evaluated once per statement, a VOLATILE one once per row. */
+#define PT_IS_RESIDUAL_DEFAULT(n) \
+        ( (n) && ((n)->node_type == PT_DATA_DEFAULT) && \
+          PT_VOLATILITY_IS_RESIDUAL ((n)->info.data_default.expr_volatility) )
+
+#define PT_IS_VOLATILE_RESIDUAL_DEFAULT(n) \
+        ( PT_IS_RESIDUAL_DEFAULT (n) && \
+          PT_VOLATILITY_IS_VOLATILE_RESIDUAL ((n)->info.data_default.expr_volatility) )
 
 #define PT_IS_MULTI_COL_TERM(n) \
 	( (n) && \
@@ -1501,6 +1518,8 @@ typedef enum
   PT_TABLE_OPTION_REPLICATION
 } PT_TABLE_OPTION_TYPE;
 
+/* The codes are stored in the catalog, in the tree of a DEFAULT expression. Keep the order: add a new code right
+ * before PT_LAST_OPCODE, and do not remove or move an existing one. */
 typedef enum
 {
   PT_AND = 400, PT_OR, PT_NOT,
@@ -1538,7 +1557,7 @@ typedef enum
   PT_SYS_TIME, PT_SYS_TIMESTAMP, PT_CURRENT_TIMESTAMP, PT_SYS_DATETIME,
   PT_CURRENT_DATETIME, PT_CURRENT_TIME, PT_CURRENT_DATE, PT_UTC_TIME,
   PT_UTC_DATE, PT_TO_TIME, PT_TO_TIMESTAMP, PT_TO_DATETIME,
-  PT_CURRENT_VALUE, PT_CURRENT_VALUE_BY_OID, PT_NEXT_VALUE,
+  PT_CURRENT_VALUE, PT_NEXT_VALUE,
   PT_INST_NUM, PT_ROWNUM, PT_ORDERBY_NUM,
   PT_CONNECT_BY_ISCYCLE, PT_CONNECT_BY_ISLEAF, PT_LEVEL,
   PT_SYS_CONNECT_BY_PATH,
@@ -1611,14 +1630,9 @@ typedef enum
   PT_OID_OF_DUPLICATE_KEY,
   PT_LIKE_LOWER_BOUND, PT_LIKE_UPPER_BOUND,
 
-  PT_BIT_TO_BFILE, PT_BFILE_FROM_FILE, PT_BFILE_LENGTH, PT_BFILE_TO_BIT,
-  PT_CHAR_TO_BFILE, PT_CHAR_TO_CFILE, PT_CFILE_FROM_FILE, PT_CFILE_LENGTH,
-  PT_CFILE_TO_CHAR,
-  PT_BLOB_TO_BFILE, PT_CLOB_TO_CFILE,
   PT_BIT_TO_BLOB, PT_BLOB_FROM_FILE, PT_BLOB_LENGTH, PT_BLOB_TO_BIT,
   PT_CHAR_TO_BLOB, PT_CHAR_TO_CLOB, PT_CLOB_FROM_FILE, PT_CLOB_LENGTH,
   PT_CLOB_TO_CHAR,
-  PT_BFILE_TO_BLOB, PT_CFILE_TO_CLOB,
   PT_TYPEOF,
   PT_FUNCTION_HOLDER,		/* special operator : wrapper for PT_FUNCTION node */
   PT_INDEX_CARDINALITY,
@@ -1674,9 +1688,15 @@ typedef enum
   PT_SCHEMA_DEF,
   PT_CONV_TZ,
   PT_COLLECTION_TO_STRING,
+  PT_CURRENT_VALUE_BY_OID,
   PT_SENSITIVITY_LABEL_GRADE_LEVEL,
   PT_CLASS_LAST_ANALYZED_BY_OID,
   PT_CLASS_STATS_STRATEGY_BY_OID,
+  PT_BIT_TO_BFILE, PT_BFILE_FROM_FILE, PT_BFILE_LENGTH, PT_BFILE_TO_BIT,
+  PT_CHAR_TO_BFILE, PT_CHAR_TO_CFILE, PT_CFILE_FROM_FILE, PT_CFILE_LENGTH,
+  PT_CFILE_TO_CHAR,
+  PT_BLOB_TO_BFILE, PT_CLOB_TO_CFILE,
+  PT_BFILE_TO_BLOB, PT_CFILE_TO_CLOB,
 
   /* This is the last entry. Please add a new one before it. */
   PT_LAST_OPCODE
@@ -1983,9 +2003,13 @@ struct view_cache_info
   int n_default_srcs;
   char **expressions;
   int number_of_attrs;
-  DB_AUTH authorization;
+  DB_AUTH authorization;	/* authorization of the view owner on every class the view reads */
+  DB_AUTH *column_authorization;	/* authorization for each view column, NULL when the view has no column mapping */
+  DB_AUTH executing_user_authorization;
+  DB_OBJECT *executing_user;
   NESTED_VIEW_VERSION_INFO *nested_views;
   bool has_reuse_oid_table;
+  bool compiled_without_auth;
 };
 
 struct parser_hint
@@ -2259,6 +2283,14 @@ struct pt_create_trigger_info
   PT_NODE *trigger_action;	/* PT_TRIGGER_ACTION */
   PT_MISC_TYPE action_time;	/* BEFORE, AFTER, DEFERRED */
   PT_NODE *comment;		/* PT_VALUE */
+  /* the text of the statement from text_base on, NULL when not known, and where the condition and the action
+   * are in the parse buffer: [start, end) */
+  const char *text;
+  int text_base;
+  int condition_text_start;
+  int condition_text_end;
+  int action_text_start;
+  int action_text_end;
 };
 
 /* CTE(Common Table Expression) INFO */
@@ -2299,7 +2331,16 @@ struct pt_data_default_info
 {
   PT_NODE *default_value;	/* PT_VALUE (list) */
   PT_MISC_TYPE shared;		/* will PT_SHARED or PT_DEFAULT */
-  DB_DEFAULT_EXPR_TYPE default_expr_type;	/* if it is a pseudocolumn, do not evaluate expr */
+  char *expr_text;		/* normalized source text of an expression DEFAULT (Expression-Derived Literal or
+				 * residual); NULL otherwise */
+  PT_VOLATILITY expr_volatility;	/* effective volatility of a DEFAULT expression on the new path:
+					 * IMMUTABLE for an Expression-Derived Literal, STABLE or VOLATILE for a
+					 * residual expression that survives folding; UNSET otherwise */
+  PT_TYPE_ENUM expr_type;	/* type of a column DEFAULT expression before folding, what the DDL checks against
+				 * the column (a folded NULL carries no type); PT_TYPE_NONE otherwise */
+  bool is_session_variable;	/* the DEFAULT is a session variable, replaced with its value: the DDL leaves the
+				 * value to the schema manager, which fits it to the column as by CAST, as earlier
+				 * versions did */
 };
 
 /* Info for the AUTO_INCREMENT node */
@@ -2624,6 +2665,11 @@ struct pt_expr_info
   PT_TYPE_ENUM recursive_type;	/* common type for recursive expression arguments (like PT_GREATEST, PT_LEAST,...) */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int pred_order;		/* for view-merge or predicate-push. pred is ordered by pred_order in qo_discover_edges */
+  /* the fields above keep their offsets: some code reads them through this member on nodes of other types */
+  PT_VOLATILITY expr_volatility;	/* volatility of the overload matched for the node's argument types, stamped
+					 * by type checking or restored from a Compact DEFAULT Tree; the node's own
+					 * value, not its operands' (pt_get_expr_tree_volatility combines them) */
+  int expr_si_requirement;	/* SI requirement of that overload (bitmask of PT_SI_REQUIREMENT bits) */
   bool rand_reseeds;		/* a seeded random call the client evaluates: its seed may change from row to row, so
 				 * every evaluation reseeds */
   UINT64 rand_execution;	/* the statement execution (parser->rand_execution) that decided rand_reseeds and, for a
@@ -2662,6 +2708,10 @@ struct pt_function_info
     bool ignore_nulls;		/* determines whether the calculation eliminate or includes null values */
     bool is_analytic;		/* is analytic clause */
   } analytic;
+  /* the fields above keep their offsets: some code reads them through this member on nodes of other types */
+  PT_VOLATILITY expr_volatility;	/* volatility of the signature matched for the node's argument types (see
+					 * PT_EXPR_INFO.expr_volatility) */
+  int expr_si_requirement;	/* SI requirement of that signature (bitmask of PT_SI_REQUIREMENT bits) */
 };
 
 /* Info for Get Optimization Level statement */
@@ -3131,7 +3181,6 @@ struct pt_select_info
   PT_NODE *fk_reduced_classes;	/* PT_NAME (list), classes of the PK tables removed by the FK join elimination */
   PT_NODE *waitsecs_hint;	/* lock timeout in seconds */
   PT_NODE *jdbc_life_time;	/* jdbc cache life time */
-  struct qo_summary *qo_summary;
   PT_NODE *check_where;		/* with check option predicate */
   PT_NODE *for_update;		/* FOR UPDATE clause tables list */
   QFILE_LIST_ID *push_list;	/* list file descriptor pushed to server */
@@ -3173,6 +3222,8 @@ struct pt_select_info
 #define PT_SELECT_INFO_GBY_ORDER_FREE     0x100000	/* the order of the GROUP BY's groups cannot reach the
 							 * result: the query of a set predicate (IN, EXISTS, ...)
 							 * (CBRD-28181) */
+#define PT_SELECT_INFO_ORDERBY_BY_GROUPBY 0x200000	/* the ORDER BY the GROUP BY covers was dropped: the order of
+							 * the groups is the order it asked */
 
 #define PT_SELECT_INFO_IS_FLAGED(s, f)  \
           ((s)->info.query.q.select.flag & (f))
@@ -4173,6 +4224,11 @@ struct parser_node
     unsigned print_in_value_for_dblink:1;	/* for select ... where in (...) to print (...) not {...} */
     unsigned do_not_use_subquery_cache:1;	/* for subquery cache re-execute */
     unsigned for_default_func:1;	/* for DEFAULT built-in function */
+    unsigned is_restored_default:1;	/* root of a DEFAULT tree copy grafted into a statement: type checking
+					 * keeps the types it was restored with */
+    unsigned is_sp_default_arg:1;	/* an argument a stored procedure call left out, from its parameter's DEFAULT */
+    unsigned is_own_default:1;	/* an INSERT value that is the DEFAULT of its own column (the DEFAULT keyword, or
+				 * DEFAULT (c) in the place of c): all of them share the DEFAULT slot of the column */
     unsigned is_dblink_odku_value:1;	/* a remote INSERT ... SELECT ODKU value bound from the source row, and its copy
 					 * at the end of the source select list */
     unsigned bind_watch_candidate:1;	/* the plan carries BIND_WATCH_CANDIDATE: this statement passed
@@ -4194,8 +4250,12 @@ struct parser_node
 				 * view cache or a statement also gets it from a view under it or from the
 				 * statement it is made from, which mq_mark_sp_call () and the stored procedure
 				 * checks read */
+    unsigned nofail_by_param:1;	/* a CAST of a restored DEFAULT that return_null_on_function_errors made
+				 * non-failing where the DEFAULT was defined: the session reading it decides again */
     unsigned auto_param_cast_arg:1;	/* a CAST of a literal whose literal qo_auto_parameterize () turns into a
 					 * host variable, as it does a bare literal */
+    unsigned semi_anti_do_not_fold:1;	/* CBRD-28792: do_not_fold is set by pt_check_semi_anti_join () to print the
+					 * ON condition as written, and a trigger clears both after printing it */
   } flag;
   PT_STATEMENT_INFO info;	/* depends on 'node_type' field */
 };
@@ -4307,6 +4367,7 @@ struct parser_context
   const char *original_buffer;	/* pointer to the original parse buffer */
   const char *buffer;		/* for parse buffer */
   FILE *file;			/* for parse file */
+  long file_base;		/* position in file where the buffer positions of the parser start */
   int stack_top;		/* parser stack top */
   int stack_size;		/* total number of slots in node_stack */
   PT_NODE **node_stack;		/* the parser stack */
@@ -4411,6 +4472,9 @@ struct parser_context
   UINT64 rand_executions;	/* the last number given to a statement execution; never given twice */
   UINT64 uuidv7_last_ms;	/* last used millisecond timestamp for local UUIDv7 generation */
   UINT8 uuidv7_seq;		/* local UUIDv7 sequence within the same millisecond */
+  struct pt_cdt_registry_entry *cdt_registry;	/* CDT registry: rehydrated Compact DEFAULT Trees, one per
+						 * attribute per parser (pt_cdt_registry_tree); a parser_alloc'd
+						 * list released with the parser, NULL until used */
 
   COMPILE_CONTEXT context;
   struct xasl_node *parent_proc_xasl;
@@ -4430,6 +4494,7 @@ struct parser_context
   int static_sql_edit_count;
   int static_sql_edit_status;	/* 0: not collected, 1: collected, -1: can not be expressed as text edits */
   PT_STATIC_SQL_HOST_VAR *static_sql_host_vars;	/* each PL/CSQL variable replaced with a host variable */
+  int static_sql_host_var_count;	/* the entries of static_sql_host_vars, at least host_var_count if it is not NULL */
   PT_STATIC_SQL_STAR *static_sql_stars;	/* column lists implied in the text */
   char *static_sql_untranslated_text;	/* the statement printed before view translation, if the compiled tree can not be */
   REMOTE_COLS *dblink_remote;	/* for dblink, remote column list */
@@ -4493,6 +4558,8 @@ struct parser_context
     unsigned translated_dml_target_view:1;	/* set by mq_translate () while it runs: it expanded a view as the
 						 * target of an INSERT, UPDATE or MERGE */
     unsigned dblink_skip_implicit_serial_qualifier:1;	/* DBLink: do not merge current schema into unqualified SERIAL names */
+    unsigned print_client_values:1;	/* the XASL cache key being printed must carry the client values the
+					 * statement compiles (pt_op_reads_client_value) */
     unsigned print_host_var_source:1;	/* CBRD-27583: a plan dump or trace print: a derived host variable
 					 * position prints as the user position it is derived from */
     unsigned host_var_derive_later:1;	/* CBRD-27583: this later translation runs at every execution, cache hit or
@@ -4518,6 +4585,9 @@ struct parser_context
 					 * the classes the statement reads to its XASL header. A parser compiled
 					 * elsewhere, such as that of a trigger action, keeps it, which only adds
 					 * classes to an XASL that pushes no frame */
+    unsigned print_dblink_src_as_written:1;	/* print a remote table a statement reads as
+						 * <table>@<server>, not as the derived table it is rewritten
+						 * into: the text of a trigger, which is compiled again */
   } flag;
 };
 
@@ -4650,6 +4720,8 @@ typedef struct
   DBLINK_REMOTE_SINK_KIND sink_kind;	/* which remote DML sink (if any) this statement is routed to;
 					 * eligibility is decided/cleared in pt_convert_dblink_dml_query
 					 * (parser_support.c) per sink kind */
+  bool defer_remote_target;	/* leave a DML statement that changes a remote table as written: a trigger
+				 * action, which is rewritten when it runs */
 } SERVER_NAME_LIST;
 
 void pt_init_node (PT_NODE * node, PT_NODE_TYPE node_type);

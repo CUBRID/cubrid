@@ -225,6 +225,7 @@ static bool truncate_need_repl_log (PT_NODE * statement);
 static int do_check_for_empty_classes_in_delete (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 static int do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement);
+static PT_NODE *do_own_default_value (PT_NODE ** own_defaults, int attr_index, PT_NODE * value);
 static void do_clear_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement);
 static PT_NODE *do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 							int *continue_walk);
@@ -563,310 +564,365 @@ is_stmt_based_repl_type (const PT_NODE * node)
   return false;
 }
 
-typedef enum
+/*
+ * CDT_EVAL_SET -- the Compact DEFAULT Trees (residual DEFAULTs) one INSERT must
+ * evaluate on the client (Local Evaluation) path, with their volatility.
+ *
+ * A residual DEFAULT is exactly a DEFAULT that has a CDT: an Expression-Derived
+ * Literal is frozen to a value at DDL time and is stored without a CDT,
+ * so it never appears here.  Tree and volatility come from the parser-wide CDT
+ * registry (pt_cdt_registry_tree): decoded once per parser, shared with the
+ * statement's Default References and its DEFAULT slots, read-only parser
+ * memory this set never frees.  The set pins, for one statement, WHICH CDTs it
+ * consumes -- a column the object template already assigns a real value (an
+ * explicitly listed INSERT column, a SELECT-supplied column, a Default Reference)
+ * never has its DEFAULT read by populate_defaults, so its CDT is left out (see
+ * is_template_assigned_attr) instead of being evaluated for a discarded result --
+ * or failing the INSERT on a runtime error the SERVER path, which evaluates only
+ * the omitted columns, never raises.  One statement assigns the same column set
+ * on every row, so the filter taken from the first row's template holds for the
+ * whole statement.
+ *
+ * The set drives the evaluation cadence: STABLE CDTs once, right after the set is
+ * built for a class, VOLATILE ones once per row, by walking the set itself.
+ * Re-evaluating the SAME tree per row is safe because pt_evaluate_tree recomputes
+ * volatile leaves (UUID/...) on every call and never memoizes a result onto the
+ * node.  A seeded RAND/DRAND/RANDOM/DRANDOM with a fixed seed keeps its generator
+ * in the call node for the statement execution, so it advances per row as on the
+ * server.
+ * The set is owned by the row-loop owner (do_insert_template,
+ * insert_subquery_results) and is the only place a DEFAULT is evaluated on this
+ * path (do_evaluate_row_default_expr_for_otemplate).
+ *
+ * The values reach the rows through att->default_value.value, which populate_defaults
+ * copies into each row's template.  That attribute belongs to the class, so another
+ * statement run in the middle of this one (a trigger action inserting into the same
+ * class) writes its own values there.  Each entry keeps the value it found, and
+ * releasing the set puts it back, so the enclosing statement finds its values again.
+ */
+typedef struct cdt_eval_entry CDT_EVAL_ENTRY;
+struct cdt_eval_entry
 {
-  DEFAULT_EXPR_EVAL_BY_ROW_ONLY,
-  DEFAULT_EXPR_EVAL_BY_STATEMENT_ONLY
-} DEFAULT_EXPR_EVAL_MODE;
+  SM_ATTRIBUTE *att;		/* residual attribute this entry maps to */
+  PT_NODE *tree;		/* rehydrated Compact DEFAULT Tree, shared parser memory owned by the CDT registry (never freed here) */
+  PT_VOLATILITY vol;		/* effective volatility */
+  DB_VALUE saved;		/* att->default_value.value before this statement wrote it, put back on release */
+};
+
+typedef struct cdt_eval_set CDT_EVAL_SET;
+struct cdt_eval_set
+{
+  SM_CLASS *smclass;		/* class the entries were built for; NULL if not built */
+  unsigned int schema_version;	/* sm_local_schema_version () at build time: a DDL nested in the statement (a
+				 * trigger altering the class) rebuilds the attributes of smclass in place */
+  int count;			/* number of residual entries */
+  CDT_EVAL_ENTRY *entries;
+  MOP class_mop;		/* the object of smclass, to tell at release whether smclass is still its cached class */
+};
 
 /*
- * do_evaluate_default_expr_by_smclass () - evaluates default expressions for class attributes.
- *   return: Error code
- *   parser(in):
- *   smclass(in):
- *   eval_mode(in): 
+ * do_clone_value_checked () - copy src into dest like pr_clone_value, but return the error of a failed copy,
+ *	which pr_clone_value drops
+ *   return: NO_ERROR or ER_code
  */
 static int
-do_evaluate_default_expr_by_smclass (PARSER_CONTEXT * parser, SM_CLASS * smclass, DEFAULT_EXPR_EVAL_MODE eval_mode)
+do_clone_value_checked (const DB_VALUE * src, DB_VALUE * dest)
 {
-  SM_ATTRIBUTE *att;
-  int error = NO_ERROR;
-  TP_DOMAIN_STATUS dom_status;
-  char *user_name;
-  DB_DATETIME *datetime;
-  int month, day, year, hour, minute, second, millisecond;
-  DB_VALUE default_value, format_val, lang_val;
-  char *lang_str = NULL;
-  int flag;
-  TP_DOMAIN *result_domain = NULL;
-  bool has_user_format;
+  const PR_TYPE *type = NULL;
 
-  assert (smclass != NULL);
-
-  for (att = smclass->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+  if (!DB_IS_NULL (src))
     {
-      DB_DEFAULT_EXPR_TYPE default_expr_type = att->default_value.default_expr.default_expr_type;
-
-      if (default_expr_type != DB_DEFAULT_NONE)
-	{
-	  /* DB_IS_DEFAULT_DETERMINE_BY_STATEMENT same as !DB_IS_DEFAULT_DETERMINE_BY_ROW */
-	  if (eval_mode == DEFAULT_EXPR_EVAL_BY_ROW_ONLY && !DB_IS_DEFAULT_DETERMINE_BY_ROW (default_expr_type))
-	    {
-	      continue;
-	    }
-	  if (eval_mode == DEFAULT_EXPR_EVAL_BY_STATEMENT_ONLY && DB_IS_DEFAULT_DETERMINE_BY_ROW (default_expr_type))
-	    {
-	      continue;
-	    }
-
-	  error = NO_ERROR;
-	  switch (default_expr_type)
-	    {
-	    case DB_DEFAULT_SYSTIME:
-	      {
-		// The default expression must be evaluated only after server information (SI_SYS_DATETIME) is received
-		assert (!DB_IS_NULL (&parser->sys_epochtime));
-		assert (!DB_IS_NULL (&parser->sys_datetime));
-		db_datetime_decode ((DB_DATETIME *) db_get_datetime (&parser->sys_datetime), &month, &day, &year,
-				    &hour, &minute, &second, &millisecond);
-		db_make_time (&default_value, hour, minute, second);
-		break;
-	      }
-	    case DB_DEFAULT_CURRENTTIME:
-	      {
-		assert (!DB_IS_NULL (&parser->sys_epochtime));
-		assert (!DB_IS_NULL (&parser->sys_datetime));
-		DB_TIME cur_time, db_time;
-		const char *t_source, *t_dest;
-		DB_DATETIME *datetime;
-
-		datetime = db_get_datetime (&parser->sys_datetime);
-		t_source = tz_get_system_timezone ();
-		t_dest = tz_get_session_local_timezone ();
-		db_time = datetime->time / 1000;
-		error = tz_conv_tz_time_w_zone_name (&db_time, t_source, strlen (t_source), t_dest,
-						     strlen (t_dest), &cur_time);
-		db_value_put_encoded_time (&default_value, &cur_time);
-		break;
-	      }
-	    case DB_DEFAULT_SYSDATE:
-	      {
-		assert (!DB_IS_NULL (&parser->sys_epochtime));
-		assert (!DB_IS_NULL (&parser->sys_datetime));
-		datetime = db_get_datetime (&parser->sys_datetime);
-		error = db_value_put_encoded_date (&default_value, &datetime->date);
-		break;
-	      }
-	    case DB_DEFAULT_SYSDATETIME:
-	      {
-		assert (!DB_IS_NULL (&parser->sys_epochtime));
-		assert (!DB_IS_NULL (&parser->sys_datetime));
-		error = pr_clone_value (&parser->sys_datetime, &default_value);
-		break;
-	      }
-	    case DB_DEFAULT_SYSTIMESTAMP:
-	      {
-		assert (!DB_IS_NULL (&parser->sys_epochtime));
-		assert (!DB_IS_NULL (&parser->sys_datetime));
-		error = db_datetime_to_timestamp (&parser->sys_datetime, &default_value);
-		break;
-	      }
-	    case DB_DEFAULT_UNIX_TIMESTAMP:
-	      {
-		assert (!DB_IS_NULL (&parser->sys_epochtime));
-		assert (!DB_IS_NULL (&parser->sys_datetime));
-		/* the epoch itself; the DATETIME clock would be read in the session time zone */
-		error = db_unix_timestamp (&parser->sys_epochtime, &default_value);
-		break;
-	      }
-	    case DB_DEFAULT_USER:
-	      {
-		user_name = db_get_user_and_host_name ();
-		error = db_make_string (&default_value, user_name);
-		default_value.need_clear = true;
-		break;
-	      }
-	    case DB_DEFAULT_CURR_USER:
-	      {
-		user_name = db_get_user_name ();
-		error = db_make_string (&default_value, user_name);
-		default_value.need_clear = true;
-		break;
-	      }
-	    case DB_DEFAULT_CURRENTDATE:
-	    case DB_DEFAULT_CURRENTDATETIME:
-	      {
-		assert (!DB_IS_NULL (&parser->sys_epochtime));
-		assert (!DB_IS_NULL (&parser->sys_datetime));
-		TZ_REGION system_tz_region, session_tz_region;
-		DB_DATETIME dest_dt;
-		DB_DATETIME *src_dt;
-
-		src_dt = db_get_datetime (&parser->sys_datetime);
-		tz_get_system_tz_region (&system_tz_region);
-		tz_get_session_tz_region (&session_tz_region);
-		error =
-		  tz_conv_tz_datetime_w_region (src_dt, &system_tz_region, &session_tz_region, &dest_dt, NULL, NULL);
-		if (default_expr_type == DB_DEFAULT_CURRENTDATE)
-		  {
-		    db_value_put_encoded_date (&default_value, &dest_dt.date);
-		  }
-		else
-		  {
-		    db_make_datetime (&default_value, &dest_dt);
-		  }
-		break;
-	      }
-	    case DB_DEFAULT_CURRENTTIMESTAMP:
-	      {
-		assert (!DB_IS_NULL (&parser->sys_epochtime));
-		assert (!DB_IS_NULL (&parser->sys_datetime));
-		DB_DATE tmp_date;
-		DB_TIME tmp_time;
-		DB_TIMESTAMP tmp_timestamp;
-		DB_DATETIME *sys_datetime;
-
-		sys_datetime = db_get_datetime (&parser->sys_datetime);
-		tmp_date = sys_datetime->date;
-		tmp_time = sys_datetime->time / 1000;
-		db_timestamp_encode_sys (&tmp_date, &tmp_time, &tmp_timestamp, NULL);
-		db_make_timestamp (&default_value, tmp_timestamp);
-		break;
-	      }
-	    case DB_DEFAULT_SYSGUID:
-	      {
-		error = db_uuidv4 (&default_value);
-		break;
-	      }
-	    case DB_DEFAULT_UUIDV4:
-	      {
-		error = db_uuid_bin (UUID_V4, NULL, 0, &default_value);
-		break;
-	      }
-	    case DB_DEFAULT_UUIDV7:
-	      {
-		assert (!DB_IS_NULL (&parser->sys_epochtime));
-		assert (!DB_IS_NULL (&parser->sys_datetime));
-		UUID_STATE uuid_state;
-
-		uuid_state.last_ms = &parser->uuidv7_last_ms;
-		uuid_state.seq = &parser->uuidv7_seq;
-		error =
-		  db_uuid_bin (UUID_V7, &uuid_state,
-			       ((UINT64) (*db_get_timestamp (&parser->sys_epochtime)) * 1000ULL)
-			       + (UINT64) (db_get_datetime (&parser->sys_datetime)->time % 1000), &default_value);
-		break;
-	      }
-	    default:
-	      break;
-	    }
-
-	  if (error != NO_ERROR)
-	    {
-	      break;
-	    }
-
-	  pr_clear_value (&att->default_value.value);
-	  if (att->default_value.default_expr.default_expr_op == T_TO_CHAR)
-	    {
-	      if (att->default_value.default_expr.default_expr_format != NULL)
-		{
-		  has_user_format = 1;
-		  db_make_string (&format_val, att->default_value.default_expr.default_expr_format);
-		}
-	      else
-		{
-		  has_user_format = 0;
-		  db_make_null (&format_val);
-		}
-
-	      lang_str = prm_get_string_value (PRM_ID_INTL_DATE_LANG);
-	      lang_set_flag_from_lang (lang_str, has_user_format, 0, &flag);
-	      db_make_int (&lang_val, flag);
-
-	      if (!TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (att->domain)))
-		{
-		  /* TO_CHAR returns a string value, we need to pass an expected domain of the result */
-		  if (TP_IS_CHAR_TYPE (DB_VALUE_TYPE (&default_value)))
-		    {
-		      result_domain = NULL;
-		    }
-		  else if (DB_IS_NULL (&format_val))
-		    {
-		      result_domain = tp_domain_resolve_default (DB_TYPE_STRING);
-		    }
-		  else
-		    {
-		      result_domain = tp_domain_resolve_value (&format_val, NULL);
-		    }
-		}
-	      else
-		{
-		  result_domain = att->domain;
-		}
-
-	      error = db_to_char (&default_value, &format_val, &lang_val, &att->default_value.value, result_domain);
-
-	      if (has_user_format)
-		{
-		  pr_clear_value (&format_val);
-		}
-
-	      if (error != NO_ERROR)
-		{
-		  break;
-		}
-	    }
-	  else
-	    {
-	      pr_clone_value (&default_value, &att->default_value.value);
-	    }
-
-	  db_value_clear (&default_value);
-
-	  /* make sure the default value can be used for this attribute */
-	  dom_status = tp_value_cast (&att->default_value.value, &att->default_value.value, att->domain, false);
-	  if (dom_status != DOMAIN_COMPATIBLE)
-	    {
-	      error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &att->default_value.value, att->domain);
-	      assert_release (error != NO_ERROR);
-
-	      break;
-	    }
-	}
+      type = pr_type_from_id (DB_VALUE_DOMAIN_TYPE (src));
+    }
+  if (type == NULL)
+    {
+      /* a NULL value: only its domain is copied, nothing is allocated */
+      return pr_clone_value (src, dest);
     }
 
-  return error;
+  return type->setval (dest, src, true);
 }
 
 /*
- * do_evaluate_statement_default_expr() - evaluates the default expressions determined by statement, if any, for
- *				the attributes of a given class
- *   return: Error code
- *   parser(in):
- *   class_name(in):
+ * do_release_cdt_eval_entries () - put back the attribute values the entries replaced, release the entry array
+ *	of a CDT eval set and reset it to unbuilt; the seeded random states are kept.  The values are not put back
+ *	when a DDL or a decache has replaced the attributes since the build: those hold their own values.  The
+ *	trees belong to the parser's CDT registry and are not touched.  Safe on an unbuilt
+ *	(zero-initialized) eval set.
+ */
+static void
+do_release_cdt_eval_entries (CDT_EVAL_SET * eval_set)
+{
+  bool restore;
+  int j;
+
+  if (eval_set == NULL)
+    {
+      return;
+    }
+  if (eval_set->entries)
+    {
+      restore = (eval_set->smclass != NULL && eval_set->class_mop != NULL
+		 && eval_set->class_mop->object == (void *) eval_set->smclass
+		 && eval_set->schema_version == sm_local_schema_version ());
+      for (j = 0; j < eval_set->count; j++)
+	{
+	  if (restore)
+	    {
+	      /* hand the saved value back instead of copying it, so putting it back cannot fail */
+	      pr_clear_value (&eval_set->entries[j].att->default_value.value);
+	      eval_set->entries[j].att->default_value.value = eval_set->entries[j].saved;
+	      db_make_null (&eval_set->entries[j].saved);
+	    }
+	  pr_clear_value (&eval_set->entries[j].saved);
+	}
+      free_and_init (eval_set->entries);
+    }
+  eval_set->count = 0;
+  eval_set->smclass = NULL;
+  eval_set->class_mop = NULL;
+}
+
+/*
+ * do_clear_cdt_eval_set () - free a CDT eval set at the end of its statement: the
+ *	entry array and the seeded random states.  Safe on an unbuilt
+ *	(zero-initialized) eval set.
+ */
+static void
+do_clear_cdt_eval_set (CDT_EVAL_SET * eval_set)
+{
+  if (eval_set == NULL)
+    {
+      return;
+    }
+  do_release_cdt_eval_entries (eval_set);
+}
+
+/*
+ * is_template_assigned_attr () - true iff the object template already assigns att a
+ *	real value (an is_default entry is a default fill, not a user value), so the
+ *	row will never consume att's DEFAULT.  A virtual-class template indexes its
+ *	assignments by the BASE class attribute order (populate_defaults), so the
+ *	lookup is only meaningful for a plain class template; otemplate may be NULL.
+ */
+static inline bool
+is_template_assigned_attr (const DB_OTMPL * otemplate, const SM_ATTRIBUTE * att)
+{
+  return (otemplate != NULL && otemplate->base_class == NULL && otemplate->assignments != NULL
+	  && att->order < otemplate->nassigns && otemplate->assignments[att->order] != NULL
+	  && !otemplate->assignments[att->order]->is_default);
+}
+
+/*
+ * do_build_cdt_eval_set () - collect (from the CDT registry) the tree and
+ *	volatility of every residual DEFAULT of smclass the statement can consume,
+ *	populating eval_set.  Residuals of the columns otemplate already assigns are
+ *	left out (see CDT_EVAL_SET).  No value is evaluated here; the caller
+ *	evaluates the collected trees per row/statement.  Any prior entries (e.g.
+ *	for a different partition class) are released first; the seeded random
+ *	states are kept.
+ *   return: NO_ERROR or ER_code
  */
 static int
-do_evaluate_statement_default_expr (PARSER_CONTEXT * parser, PT_NODE * class_name)
+do_build_cdt_eval_set (PARSER_CONTEXT * parser, SM_CLASS * smclass, const DB_OTMPL * otemplate, CDT_EVAL_SET * eval_set)
 {
-  SM_CLASS *smclass;
-  int error = NO_ERROR;
+  SM_ATTRIBUTE *att;
+  int n = 0;
+  int error;
 
-  assert (class_name->node_type == PT_NAME);
+  do_release_cdt_eval_entries (eval_set);
 
-  error = au_fetch_class_force (class_name->info.name.db_object, &smclass, AU_FETCH_READ);
+  for (att = smclass->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (DB_IS_RESIDUAL_DEFAULT_EXPR (&att->default_value.default_expr) && !is_template_assigned_attr (otemplate, att))
+	{
+	  n++;
+	}
+    }
+
+  eval_set->smclass = smclass;
+  eval_set->class_mop = (otemplate != NULL) ? otemplate->classobj : NULL;
+  eval_set->schema_version = sm_local_schema_version ();
+  eval_set->count = 0;
+  eval_set->entries = NULL;
+  if (n == 0)
+    {
+      return NO_ERROR;
+    }
+
+  eval_set->entries = (CDT_EVAL_ENTRY *) malloc (n * sizeof (CDT_EVAL_ENTRY));
+  if (eval_set->entries == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) n * sizeof (CDT_EVAL_ENTRY));
+      eval_set->smclass = NULL;
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  for (att = smclass->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      PT_NODE *residual;
+      PT_VOLATILITY vol;
+
+      if (!DB_IS_RESIDUAL_DEFAULT_EXPR (&att->default_value.default_expr) || is_template_assigned_attr (otemplate, att))
+	{
+	  continue;
+	}
+
+      /* shared, read-only tree from the CDT registry: decoded once per parser (also serving this statement's
+       * Default References), evaluated in place per row */
+      residual = pt_cdt_registry_tree (parser, att, &vol);
+      if (residual == NULL)
+	{
+	  /* the registry diagnosed the failure where it happened; this level only propagates it */
+	  ASSERT_ERROR_AND_SET (error);
+	  do_release_cdt_eval_entries (eval_set);
+	  return error;
+	}
+
+      /* the volatility only picks the evaluation cadence of an already DDL-validated
+       * residual; should a node have lost its classification since (UNSET), the
+       * residual falls back to once-per-statement evaluation */
+      eval_set->entries[eval_set->count].att = att;
+      eval_set->entries[eval_set->count].tree = residual;
+      eval_set->entries[eval_set->count].vol = vol;
+      error = do_clone_value_checked (&att->default_value.value, &eval_set->entries[eval_set->count].saved);
+      if (error != NO_ERROR)
+	{
+	  do_release_cdt_eval_entries (eval_set);
+	  return error;
+	}
+      eval_set->count++;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_evaluate_cdt () - evaluate one rehydrated residual DEFAULT tree
+ *	and refresh the attribute's in-memory default value with the result, cast to
+ *	the attribute domain.  att->default_value.value is what the object template
+ *	consumes (populate_defaults).
+ *   return: NO_ERROR or ER_code
+ */
+static int
+do_evaluate_cdt (PARSER_CONTEXT * parser, SM_ATTRIBUTE * att, PT_NODE * residual)
+{
+  DB_VALUE default_value;
+  TP_DOMAIN_STATUS dom_status;
+  int error;
+
+  db_make_null (&default_value);
+  pt_evaluate_tree (parser, residual, &default_value, 1);
+  if (pt_has_error (parser))
+    {
+      pt_report_to_ersys (parser, PT_EXECUTION);
+      pt_reset_error (parser);
+      db_value_clear (&default_value);
+      return er_errid ();
+    }
+
+  pr_clear_value (&att->default_value.value);
+  error = do_clone_value_checked (&default_value, &att->default_value.value);
+  db_value_clear (&default_value);
   if (error != NO_ERROR)
     {
       return error;
     }
 
-  return do_evaluate_default_expr_by_smclass (parser, smclass, DEFAULT_EXPR_EVAL_BY_STATEMENT_ONLY);
+  /* make sure the default value can be used for this attribute */
+  dom_status = tp_value_cast (&att->default_value.value, &att->default_value.value, att->domain, false);
+  if (dom_status != DOMAIN_COMPATIBLE)
+    {
+      error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &att->default_value.value, att->domain);
+      assert_release (error != NO_ERROR);
+      return error;
+    }
+
+  return NO_ERROR;
 }
 
 /*
- * do_evaluate_row_default_expr_for_otemplate() - evaluates the default expressions determined by row, if any, for
- *				the attributes of a given class's object template
- *   return: Error code
- *   parser(in):
- *   class_name(in):
+ * do_evaluate_stable_cdts () - evaluate every STABLE residual of a
+ *	freshly built eval set exactly once.  Called right after the eval set is built for
+ *	a class (the statement's first row, or the first row of a new partition
+ *	class), so the per-statement value is in place before any row's template
+ *	consumes it.  VOLATILE residuals are left to the per-row pass.
+ *   return: NO_ERROR or ER_code
  */
 static int
-do_evaluate_row_default_expr_for_otemplate (PARSER_CONTEXT * parser, DB_OTMPL * otemplate)
+do_evaluate_stable_cdts (PARSER_CONTEXT * parser, CDT_EVAL_SET * eval_set)
 {
+  int j, error;
+
+  for (j = 0; j < eval_set->count; j++)
+    {
+      if (PT_VOLATILITY_IS_VOLATILE_RESIDUAL (eval_set->entries[j].vol))
+	{
+	  continue;
+	}
+      error = do_evaluate_cdt (parser, eval_set->entries[j].att, eval_set->entries[j].tree);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_evaluate_row_default_expr_for_otemplate () - per-row DEFAULT pass for an object template: builds the
+ *				CDT eval set on the first call of a statement (evaluating its STABLE residuals once) and
+ *				evaluates the VOLATILE residuals for every row
+ *   return: Error code
+ *   parser(in):
+ *   otemplate(in): the row's object template
+ *   eval_set(in/out): per-statement CDT eval set, reused across this INSERT's rows
+ */
+static int
+do_evaluate_row_default_expr_for_otemplate (PARSER_CONTEXT * parser, DB_OTMPL * otemplate, CDT_EVAL_SET * eval_set)
+{
+  SM_CLASS *smclass;
+  int error = NO_ERROR;
+  int j;
+
   assert (otemplate != NULL);
   assert (otemplate->class_ != NULL);
+  assert (eval_set != NULL);
 
-  return do_evaluate_default_expr_by_smclass (parser, otemplate->class_, DEFAULT_EXPR_EVAL_BY_ROW_ONLY);
+  smclass = otemplate->class_;
+
+  /* the eval set holds the residuals this statement's template consumes; it is built lazily (and rebuilt
+   * for another class, e.g. a partition, or after a nested DDL) and its STABLE residuals are evaluated once,
+   * right away */
+  if (eval_set->smclass != smclass || eval_set->schema_version != sm_local_schema_version ())
+    {
+      error = do_build_cdt_eval_set (parser, smclass, otemplate, eval_set);
+      if (error == NO_ERROR)
+	{
+	  error = do_evaluate_stable_cdts (parser, eval_set);
+	}
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  /* VOLATILE residuals: a fresh value for this row */
+  for (j = 0; j < eval_set->count; j++)
+    {
+      if (!PT_VOLATILITY_IS_VOLATILE_RESIDUAL (eval_set->entries[j].vol))
+	{
+	  continue;
+	}
+      error = do_evaluate_cdt (parser, eval_set->entries[j].att, eval_set->entries[j].tree);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -3516,11 +3572,6 @@ CUB_THREAD_LOCAL bool do_Trigger_involved;
 
 /* nesting depth of client UPDATEs that keep rows changing a unique key in the workspace until the statement end */
 static CUB_THREAD_LOCAL int do_Unique_check_deferred = 0;
-
-/* do_Trigger_involved does not accurately distinguish
- * whether the corresponding query is a trigger syntax.
- * Therefore, a separate global variable is set to distinguish whether the query is related to a trigger */
-CUB_THREAD_LOCAL bool cdc_Trigger_involved = false;
 
 static bool
 is_replication_class (const char *classname)
@@ -6687,6 +6738,8 @@ get_savepoint_name_from_db_value (DB_VALUE * val)
   (&(ref)->info.event_object)
 
 static int tr_savepoint_number = 0;
+/* used to generate unique savepoint names */
+static int delete_savepoint_number = 0;
 
 static int merge_mop_list_extension (DB_OBJLIST * new_objlist, DB_OBJLIST ** list);
 static DB_TRIGGER_EVENT convert_event_to_tr_event (const PT_EVENT_TYPE ev);
@@ -6697,7 +6750,7 @@ static int check_trigger (DB_TRIGGER_EVENT event, PT_DO_FUNC * do_func, PARSER_C
 static int check_merge_trigger (PT_DO_FUNC * do_func, PARSER_CONTEXT * parser, PT_NODE * statement);
 static char **find_update_columns (int *count_ptr, PT_NODE * statement);
 static void get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char **source,
-			       PT_NODE * statement);
+			       PT_NODE * statement, PT_NODE * create, int text_start, int text_end);
 static char *append_block_text (PARSER_CONTEXT * parser, char *text, const char *tail);
 static char *append_block_name (PARSER_CONTEXT * parser, char *text, const char *name);
 static char *make_block_procedure_sql (PARSER_CONTEXT * parser, const char *quoted_name, const char *block,
@@ -7469,6 +7522,7 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
   PT_NODE *node = NULL;
   int affected_count, error = 0;
   PT_NODE *next = NULL;
+  const char *savepoint_name = NULL;
 
   if (prm_get_bool_value (PRM_ID_BLOCK_NOWHERE_STATEMENT) && statement->info.delete_.search_cond == NULL)
     {
@@ -7487,6 +7541,18 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 	{
 	  return 0;
 	}
+
+      /* the tables are deleted one after the other, and a failure at a later one undoes them all */
+      savepoint_name = mq_generate_name (parser, "UmdsP", &delete_savepoint_number);
+      if (savepoint_name == NULL)
+	{
+	  return ER_GENERIC_ERROR;
+	}
+      error = tran_system_savepoint (savepoint_name);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   if (statement->flag.use_auto_commit)
@@ -7503,7 +7569,7 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
    * classes beacuse the original join would have deleted no record */
   if (error <= NO_ERROR)
     {
-      return error;
+      goto end;
     }
 
   affected_count = error;
@@ -7519,7 +7585,7 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 	  node->next = next;
 	  if (error < NO_ERROR)
 	    {
-	      return error;
+	      goto end;
 	    }
 	  affected_count += error;
 
@@ -7527,7 +7593,16 @@ do_check_delete_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 	}
     }
 
-  return affected_count;
+  error = affected_count;
+
+end:
+  /* the savepoint has gone with a transaction that the server ended */
+  if (error < NO_ERROR && savepoint_name != NULL && error != ER_LK_UNILATERALLY_ABORTED
+      && !tran_was_latest_query_ended ())
+    {
+      (void) tran_abort_upto_system_savepoint (savepoint_name);
+    }
+  return error;
 }
 
 /*
@@ -7664,6 +7739,9 @@ do_check_update_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
  *   type(out): Returned type of the activity
  *   source(out) : Returned source of the activity (sometimes NULL)
  *   statement(in): Sub-tree for the condition or action expression
+ *   create(in): the CREATE TRIGGER statement
+ *   text_start(in): position of the condition or the action in the text of the statement
+ *   text_end(in): end of the condition or the action
  *
  * Note:
  *    This is used to convert a parser sub-tree into the corresponding
@@ -7673,11 +7751,14 @@ do_check_update_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
  *    anyway (they aren't inside the proper scope), we just convert
  *    them back into strings with parser_print_tree and let the trigger manager
  *    call pt_compile_trigger_stmt when necessary.
+ *    The text as it is written is used instead when it can be (see pt_trigger_text_as_written ()).
  */
 static void
-get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char **source, PT_NODE * statement)
+get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char **source, PT_NODE * statement,
+		   PT_NODE * create, int text_start, int text_end)
 {
-  PT_NODE *str;
+  PT_NODE *str, *expr;
+  const char *written;
   unsigned int save_custom;
 
   *type = TR_ACT_NULL;
@@ -7709,9 +7790,29 @@ get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char
 	{
 	  /* complex expression */
 	  *type = TR_ACT_EXPRESSION;
+	  expr = statement;
 	  save_custom = parser->custom_print;
+	  /* This text is compiled again: a remote table the condition or the statement reads stays as written.
+	   * A statement that changes a remote table is not rewritten at that compile, so its text is left as it was. */
+	  if (statement->node_type == PT_TRIGGER_ACTION)
+	    {
+	      expr = statement->info.trigger_action.expression;
+	    }
+	  parser->flag.print_dblink_src_as_written = (expr != NULL && !PT_IS_DBLINK_DML_QUERY (expr));
 	  *source = parser_print_tree_with_quotes (parser, statement);
+	  parser->flag.print_dblink_src_as_written = 0;
 	  parser->custom_print = save_custom;
+
+	  /* kept as it is written when it can be, which compiles to what this statement means */
+	  if (*source != NULL)
+	    {
+	      written = pt_trigger_text_as_written (parser, expr, create->info.create_trigger.text,
+						    create->info.create_trigger.text_base, text_start, text_end, false);
+	      if (written != NULL)
+		{
+		  *source = written;
+		}
+	    }
 	}
     }
 }
@@ -8295,7 +8396,9 @@ do_create_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
   cond = PT_NODE_COND (statement);
   cond_time = PT_NODE_COND_TIME (statement);
   /* note that cond_type can only be TR_ACT_EXPRESSION, if there is no conditino node, cond_source will be left NULL */
-  get_activity_info (parser, &cond_type, &cond_source, cond);
+  get_activity_info (parser, &cond_type, &cond_source, cond, statement,
+		     statement->info.create_trigger.condition_text_start,
+		     statement->info.create_trigger.condition_text_end);
 
   action = PT_NODE_ACTION (statement);
   action_time = PT_NODE_ACTION_TIME (statement);
@@ -8325,7 +8428,9 @@ do_create_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
   else
     {
-      get_activity_info (parser, &action_type, &action_source, action);
+      get_activity_info (parser, &action_type, &action_source, action, statement,
+			 statement->info.create_trigger.action_text_start,
+			 statement->info.create_trigger.action_text_end);
     }
 
   trigger =
@@ -11283,6 +11388,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = pt_copy_upddel_hints_to_select (parser, statement, select_statement);
 	      if (err != NO_ERROR)
 		{
+		  select_statement->info.query.with = NULL;
 		  parser_free_tree (parser, select_statement);
 		  AU_RESTORE (au_save);
 		  break;
@@ -11296,6 +11402,12 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
+	      /* the WITH clause belongs to the UPDATE statement, so detach it before freeing the select. A select that
+	       * mq_translate () made again has its own copy of it instead (CBRD-29253), which is freed with the select */
+	      if (select_statement->info.query.with == statement->info.update.with)
+		{
+		  select_statement->info.query.with = NULL;
+		}
 	      parser_free_tree (parser, select_statement);
 	    }
 	  else
@@ -11493,6 +11605,30 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
 }
 
 /*
+ * do_flag_used_host_vars () - Flag the host variables a statement uses, whatever they hold
+ *   return: error code
+ *   used_vars_out (out): one flag per host variable of the parser; free with free_and_init ()
+ */
+static int
+do_flag_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, bool ** used_vars_out)
+{
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+  bool *used_vars;
+
+  *used_vars_out = NULL;
+  used_vars = (bool *) calloc ((size_t) var_count, sizeof (bool));
+  if (used_vars == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) var_count * sizeof (bool));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  (void) parser_walk_tree (parser, statement, do_mark_used_host_var, used_vars, NULL, NULL);
+  *used_vars_out = used_vars;
+  return NO_ERROR;
+}
+
+/*
  * do_get_internal_lob_used_host_vars () - Flag the host variables a statement uses
  *   return: error code
  *   used_vars_out (out): one flag per host variable of the parser, or NULL when none holds a LOB value;
@@ -11504,25 +11640,59 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
 static int
 do_get_internal_lob_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, bool ** used_vars_out)
 {
-  const int var_count = parser->host_var_count + parser->auto_param_count;
-  bool *used_vars;
-
   *used_vars_out = NULL;
   if (!do_has_internal_lob_host_var (parser))
     {
       return NO_ERROR;
     }
+  return do_flag_used_host_vars (parser, statement, used_vars_out);
+}
 
-  used_vars = (bool *) calloc ((size_t) var_count, sizeof (bool));
-  if (used_vars == NULL)
+/*
+ * do_check_internal_lob_content_host_var () - Refuse a BLOB/CLOB a driver binds with its content where one it binds as
+ *   an upload, a bigger value, is refused: anywhere but a LOB column value as it is
+ *   return: NO_ERROR, ER_PT_SEMANTIC as pt_set_host_variables () or ER_STREAM_SESSION_ERROR as an expression gives
+ *   index(in): the host variable
+ */
+int
+do_check_internal_lob_content_host_var (PARSER_CONTEXT * parser, PT_NODE * statement, int index)
+{
+  bool *used_vars = NULL, *direct_vars = NULL;
+  TP_DOMAIN *domain;
+  int err;
+
+  if (index < 0 || index >= parser->host_var_count || parser->host_var_expected_domains == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) var_count * sizeof (bool));
-      return ER_OUT_OF_VIRTUAL_MEMORY;
+      return NO_ERROR;
+    }
+  /* not do_get_internal_lob_used_host_vars (): the value may be cast to a column type that is not a LOB already */
+  err = do_flag_used_host_vars (parser, statement, &used_vars);
+  if (err != NO_ERROR || !used_vars[index])
+    {
+      free_and_init (used_vars);
+      return err;
+    }
+  free_and_init (used_vars);
+
+  domain = parser->host_var_expected_domains[index];
+  if (!TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (domain)))
+    {
+      PT_ERRORmf2 (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO, "host var",
+		   pt_type_enum_to_db_domain_name (pt_db_to_type_enum (TP_DOMAIN_TYPE (domain))));
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      pt_reset_error (parser);
+      return ER_PT_SEMANTIC;
     }
 
-  (void) parser_walk_tree (parser, statement, do_mark_used_host_var, used_vars, NULL, NULL);
-  *used_vars_out = used_vars;
-  return NO_ERROR;
+  err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
+  if (err == NO_ERROR && !direct_vars[index])
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_SESSION_ERROR, 1,
+	      "a LOB value streamed for a column cannot be used in an expression");
+      err = ER_STREAM_SESSION_ERROR;
+    }
+  free_and_init (direct_vars);
+  return err;
 }
 
 /*
@@ -12031,9 +12201,6 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
  * DO functions for delete statements
  *
  */
-
-/* used to generate unique savepoint names */
-static int delete_savepoint_number = 0;
 
 static int select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE * delete_stmt);
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -13054,6 +13221,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	  err = pt_copy_upddel_hints_to_select (parser, statement, select_statement);
 	  if (err != NO_ERROR)
 	    {
+	      select_statement->info.query.with = NULL;
 	      parser_free_tree (parser, select_statement);
 	      break;
 	    }
@@ -13071,6 +13239,12 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
+	      /* the WITH clause belongs to the DELETE statement, so detach it before freeing the select. A select that
+	       * mq_translate () made again has its own copy of it instead (CBRD-29253), which is freed with the select */
+	      if (select_statement->info.query.with == delete_info->with)
+		{
+		  select_statement->info.query.with = NULL;
+		}
 	      parser_free_tree (parser, select_statement);
 	    }
 	  else
@@ -13833,6 +14007,7 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
   INT64 count = 0;
   QUERY_ID query_id_self = parser->query_id;
   QFILE_LIST_ID *list_id = NULL;
+  bool keep_query = false;	/* the query ends with the result, which still reads the keys from the list */
 
   XASL_STREAM stream;
 
@@ -13920,6 +14095,7 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
       if (parser->flag.return_generated_keys)
 	{
 	  statement->etc = (void *) list_id;
+	  keep_query = (error >= NO_ERROR);
 	}
       else
 	{
@@ -13927,7 +14103,10 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
-  pt_end_query (parser, query_id_self);
+  if (!keep_query)
+    {
+      pt_end_query (parser, query_id_self);
+    }
 
   /* mark the end of another level of xasl packing */
   pt_exit_packing_buf ();
@@ -14951,6 +15130,7 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
   DB_VALUE *value = NULL;
   DB_SEQ *seq = NULL;
   int obj_count = 0;
+  CDT_EVAL_SET cdt_eval = { NULL, 0, 0, NULL, NULL };	/* rehydrate residual DEFAULTs once, reuse across rows */
 
   assert (otemplate != NULL);
   if (otemplate == NULL)
@@ -15191,7 +15371,7 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 	      i++;
 	    }
 
-	  error = do_evaluate_row_default_expr_for_otemplate (parser, *otemplate);
+	  error = do_evaluate_row_default_expr_for_otemplate (parser, *otemplate, &cdt_eval);
 	  if (error != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -15404,6 +15584,7 @@ cleanup:
     {
       (void) tran_reset_wait_times (old_wait_msecs);
     }
+  do_clear_cdt_eval_set (&cdt_eval);
 
   /* free attribute descriptors */
   if (attr_descs)
@@ -15508,6 +15689,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
   DB_SEQ *seq = NULL;
   DB_VALUE db_value;
   DB_VALUE *value = NULL;
+  CDT_EVAL_SET cdt_eval = { NULL, 0, 0, NULL, NULL };	/* rehydrate residual DEFAULTs once, reuse across rows */
   PT_NODE *given = NULL;
   int num_given = 0;
 
@@ -15744,7 +15926,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 			}
 		    }
 
-		  error = do_evaluate_row_default_expr_for_otemplate (parser, otemplate);
+		  error = do_evaluate_row_default_expr_for_otemplate (parser, otemplate, &cdt_eval);
 		  if (error != NO_ERROR)
 		    {
 		      cursor_close (&cursor_id);
@@ -15886,6 +16068,8 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
     }
 
 cleanup:
+  do_clear_cdt_eval_set (&cdt_eval);
+
   if (update != NULL)
     {
       /* restore flags */
@@ -15988,8 +16172,7 @@ check_missing_non_null_attrs (const PARSER_CONTEXT * parser, const PT_NODE * spe
   attr = db_get_attributes (class_);
   while (attr)
     {
-      if (db_attribute_is_non_null (attr) && db_value_is_null (db_attribute_default (attr))
-	  && attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
+      if (db_attribute_is_non_null (attr) && !SM_DEFAULT_SUPPLIES_VALUE (&attr->default_value)
 	  && (is_attr_not_in_insert_list (parser, attr_list, db_attribute_name (attr)) || has_default_values_list)
 	  && !(attr->flags & SM_ATTFLAG_AUTO_INCREMENT))
 	{
@@ -16137,12 +16320,6 @@ insert_local (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
-  error = do_evaluate_statement_default_expr (parser, class_);
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-
   error =
     check_missing_non_null_attrs (parser, statement->info.insert.spec, statement->info.insert.attr_list,
 				  has_default_values_list);
@@ -16263,8 +16440,6 @@ insert_local (PARSER_CONTEXT * parser, PT_NODE * statement)
    * keep its value to update last insert id. */
   is_trigger_involved = do_Trigger_involved;
 
-  cdc_Trigger_involved = do_Trigger_involved;
-
   if (!do_Trigger_involved)
     {
       obt_begin_insert_values ();
@@ -16292,8 +16467,8 @@ insert_local (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       /* savepoint from tran_savepoint() */
       (void) tran_internal_abort_upto_savepoint (savepoint_name, SYSTEM_SAVEPOINT, true);
-      /* Use a special version of rollback which will not clobber cached views. We can do this because we know insert
-       * can not have created any views. This is instead of the extern function: db_abort_to_savepoint(savepoint_name); */
+      /* Use a special version of rollback which keeps the cached tables that the transaction did not change. This is
+       * instead of the extern function: db_abort_to_savepoint(savepoint_name); */
     }
 
   return error < 0 ? error : row_count_total;
@@ -16590,12 +16765,11 @@ do_execute_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
       err = list_id->tuple_cnt;
       if (parser->flag.return_generated_keys)
 	{
+	  /* the query ends with the result, which still reads the keys from the list */
 	  statement->etc = (void *) list_id;
+	  return err;
 	}
-      else
-	{
-	  cursor_free_self_list_id (list_id);
-	}
+      cursor_free_self_list_id (list_id);
     }
 
   /* end the query; reset query_id and call qmgr_end_query() */
@@ -16962,6 +17136,13 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
   if (to_client && do_select_rows_go_to_client (statement))
     {
       query_flag |= INTERNAL_LOB_STREAM_TO_CLIENT;
+    }
+
+  /* the client keeps this result over a commit (pt_new_query_result_descriptor ()), so the server has to keep the
+   * query too, as for a SELECT run from the XASL cache (do_execute_select ()) */
+  if (to_client && parser->flag.is_holdable)
+    {
+      query_flag |= RESULT_HOLDABLE;
     }
 
 #if defined(CUBRID_DEBUG)
@@ -17422,7 +17603,11 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 		  free_and_init (stream.xasl_id);
 		}
 	    }
-	  if (stream.xasl_header->xasl_flag & HV_PRED_PLAN_UNPEEKED)
+	  /* the marks below describe the cached plan, and only while it is kept: a LIKE or LIMIT recompile above
+	   * dropped it, and the plan compiled below in its place sets them from its own header. Left set, the
+	   * mark of a dropped plan chosen with unbound markers would replan once more at the first execution a
+	   * plan the values were bound for. */
+	  if (stream.xasl_id != NULL && (stream.xasl_header->xasl_flag & HV_PRED_PLAN_UNPEEKED))
 	    {
 	      /* the cached plan was chosen with unbound host-variable predicate markers; record it so
 	       * the first execution replans under the real values. The SQL-level PREPARE/EXECUTE
@@ -17431,7 +17616,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      statement->flag.hv_pred_plan_unpeeked = 1;
 	      statement->flag.limit_guess_unpeeked = (stream.xasl_header->xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 	    }
-	  if (stream.xasl_header->xasl_flag & BIND_WATCH_CANDIDATE)
+	  if (stream.xasl_id != NULL && (stream.xasl_header->xasl_flag & BIND_WATCH_CANDIDATE))
 	    {
 	      /* the cached plan passed target selection for bind-value plan variants; record it so
 	       * the driver-neutral path chooses among the variants too */
@@ -17931,7 +18116,7 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
 
       err =
 	execute_query (&info[q].xasl_id, &query_id, info[q].host_var_count, host_variables,
-		       &list_id, RESULT_CACHE_REQUIRED, NULL, NULL);
+		       &list_id, RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION, NULL, NULL);
 
       if (host_variables)
 	{
@@ -17950,6 +18135,8 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
       if (query_id != NULL_QUERY_ID && !tran_was_latest_query_ended ())
 	{
 	  qmgr_end_query (query_id);
+	  /* its statement reads the cache entry later */
+	  qmgr_hold_closed_queries (true);
 	}
 
       if (err != NO_ERROR)
@@ -17982,7 +18169,7 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   QFILE_LIST_ID *list_id;
   DB_VALUE *host_variables = NULL;
   CACHE_TIME clt_cache_time;
-  int err, i, flag = RESULT_CACHE_REQUIRED;
+  int err, i, flag = RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION;
 
   CACHE_TIME_RESET (&clt_cache_time);
 
@@ -18026,6 +18213,8 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   if (query_id != NULL_QUERY_ID && !tran_was_latest_query_ended ())
     {
       qmgr_end_query (query_id);
+      /* its statement reads the cache entry later */
+      qmgr_hold_closed_queries (true);
     }
 
   if (err == ER_QPROC_RESULT_CACHE_INVALID)
@@ -21524,12 +21713,6 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  PT_NODE *save_list;
 	  PT_MISC_TYPE save_type;
 
-	  err = do_evaluate_statement_default_expr (parser, flat);
-	  if (err != NO_ERROR)
-	    {
-	      goto exit;
-	    }
-
 	  /* save node list */
 	  save_type = values_list->info.node_list.list_type;
 	  save_list = values_list->info.node_list.list;
@@ -23143,6 +23326,24 @@ pt_append_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 }
 
 /*
+ * do_own_default_value () - the value every row filling an attribute with its own DEFAULT evaluates: the one of the
+ *	first such row, as the server evaluates one DEFAULT slot of the attribute for them all
+ *   return: that value
+ *   own_defaults(in/out): per listed attribute, the value, NULL until a row gives it
+ *   attr_index(in): the place of the attribute in the INSERT list
+ *   value(in): the value of the row at hand (pt_own_default_tree)
+ */
+static PT_NODE *
+do_own_default_value (PT_NODE ** own_defaults, int attr_index, PT_NODE * value)
+{
+  if (own_defaults[attr_index] == NULL)
+    {
+      own_defaults[attr_index] = value;
+    }
+  return own_defaults[attr_index];
+}
+
+/*
  * do_evaluate_insert_values () - Evaluates list of values for insert.
  *
  * return		 : Error code.
@@ -23167,6 +23368,9 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
   PT_NODE *attr_list = NULL, *value_list = NULL, *value_clause = NULL;
   PT_NODE *temp = NULL;
   bool free_temp = false;
+  PT_NODE **own_defaults = NULL;	/* per listed attribute, the value every row filling it with its own DEFAULT
+					 * evaluates, so that they share one evaluation as on the server */
+  int error = NO_ERROR;
 
   attr_list = insert_statement->info.insert.attr_list;
   value_clause = insert_statement->info.insert.value_clauses;
@@ -23176,6 +23380,15 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
       return NO_ERROR;
     }
 
+  db_make_null (&eval_value);
+
+  own_defaults = (PT_NODE **) calloc (pt_length_of_list (attr_list), sizeof (PT_NODE *));
+  if (own_defaults == NULL)
+    {
+      PT_ERRORm (parser, insert_statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      goto end_error;
+    }
+
   /* initialize attr_list in EVAL_INSERT_VALUE object */
   eval.spec_id = insert_statement->info.insert.spec->info.spec.id;
   eval.attr_list = attr_list;
@@ -23183,8 +23396,6 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
   eval.reevaluate_needed = false;
   eval.replace_names = false;
   eval.crt_attr_index = 0;
-
-  db_make_null (&eval_value);
 
   /* evaluate lists of values */
   for (value_list = value_clause; value_list != NULL; value_list = value_list->next)
@@ -23240,6 +23451,10 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 		  temp = val->info.insert_value.original_node;
 		}
 	      /* obtain evaluated value */
+	      if (!free_temp && pt_own_default_tree (temp) != NULL)
+		{
+		  temp = do_own_default_value (own_defaults, eval.crt_attr_index, temp);
+		}
 	      pt_evaluate_tree_having_serial (parser, temp, &val->info.insert_value.value, 1);
 	      if (free_temp)
 		{
@@ -23263,7 +23478,15 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 	  eval.reevaluate_needed = false;
 	  eval.replace_names = false;
 
-	  if (!PT_IS_CONST (val))
+	  if (pt_own_default_tree (val) != NULL)
+	    {
+	      /* the DEFAULT of its own column, which names nothing: evaluated in place, from the value of the first row
+	       * giving it, and again on the next execution */
+	      temp = do_own_default_value (own_defaults, eval.crt_attr_index, val);
+	      free_temp = false;
+	      eval.reevaluate_needed = true;
+	    }
+	  else if (!PT_IS_CONST (val))
 	    {
 	      /* duplicate value as it may be altered when names are replaced */
 	      temp = parser_copy_tree (parser, val);
@@ -23366,7 +23589,7 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 	}
       pr_clear_value (&eval_value);
     }
-  return NO_ERROR;
+  goto end;
 
 end_error:
   pr_clear_value (&eval_value);
@@ -23374,11 +23597,18 @@ end_error:
     {
       parser_free_tree (parser, temp);
     }
-  if (er_errid () != NO_ERROR)
+  error = er_errid ();
+  if (error == NO_ERROR)
     {
-      return er_errid ();
+      error = ER_FAILED;
     }
-  return ER_FAILED;
+
+end:
+  if (own_defaults != NULL)
+    {
+      free_and_init (own_defaults);
+    }
+  return error;
 }
 
 /*
