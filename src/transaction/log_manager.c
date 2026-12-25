@@ -14206,8 +14206,11 @@ cdc_find_primary_key (THREAD_ENTRY * thread_p, OID classoid, int repr_id, int *n
 
   /*class representation initialization */
   rep = heap_classrepr_get (thread_p, &classoid, NULL, repr_id, &idx_incache);
-
-  assert (rep != NULL);
+  if (rep == NULL)
+    {
+      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
+      return er_errid () == ER_OUT_OF_VIRTUAL_MEMORY ? ER_OUT_OF_VIRTUAL_MEMORY : ER_FAILED;
+    }
 
   for (int i = 0; i < rep->n_indexes; i++)
     {
@@ -16326,7 +16329,8 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
       has_pk = cdc_find_primary_key (thread_p, classoid, repid, &num_pk_attr, &pk_attr_index);
       if (has_pk < 0)
 	{
-	  error_code = ER_FAILED;
+	  /* the producer waits before it tries the record again only when it sees that there was no memory */
+	  error_code = has_pk;
 	  goto exit;
 	}
     }
