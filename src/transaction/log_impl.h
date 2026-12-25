@@ -954,7 +954,6 @@ typedef struct cdc_loginfo_entry
   /* the lsa a partial rollback undoes the entry by: the log record the entry was made from, the create of the serial
    * for a serial value, or null for a value that always stays */
   LOG_LSA item_lsa;
-  bool is_rollback_to;		/* the entry tells a partial rollback, which only a client that asked for it gets */
   int length;
   char *log_info;
   bool is_lob_piece;		/* a CDC_LOB_PIECE item, which the client does not count as an item */

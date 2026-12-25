@@ -13972,6 +13972,8 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	}
 
       LSA_SET_NULL (&cdc_Gl.consumer.next_lsa);
+      /* nor is the last bundle of the previous session sent again: it has the form that session asked for */
+      LSA_SET_NULL (&cdc_Gl.consumer.start_lsa);
     }
 
   error_code =

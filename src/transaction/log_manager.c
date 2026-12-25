@@ -12739,8 +12739,6 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 		{
 		  goto error;
 		}
-
-	      log_info_entry->is_rollback_to = true;
 	      break;
 	    }
 
@@ -12920,7 +12918,6 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
       log_info_entry.length = 0;
       LSA_SET_NULL (&log_info_entry.next_lsa);
-      log_info_entry.is_rollback_to = false;
       LSA_SET_NULL (&log_info_entry.item_lsa);
       log_info_entry.log_info = NULL;
 
@@ -13043,7 +13040,6 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
 	  tmp->length = log_info_entry.length;
 	  tmp->log_info = log_info_entry.log_info;
-	  tmp->is_rollback_to = log_info_entry.is_rollback_to;
 	  LSA_COPY (&tmp->item_lsa, &log_info_entry.item_lsa);
 	  LSA_COPY (&tmp->next_lsa, &process_lsa);
 	  LSA_COPY (&tmp->keep_lsa, &process_lsa);
@@ -16467,7 +16463,6 @@ cdc_lob_out_make_piece (THREAD_ENTRY * thread_p, CDC_LOGINFO_ENTRY * entry)
     }
   LSA_COPY (&entry->next_lsa, &out.next_lsa);
   LSA_COPY (&entry->keep_lsa, &out.keep_lsa);
-  entry->is_rollback_to = false;
   LSA_SET_NULL (&entry->item_lsa);	/* not sent: the position of the DML item is the one of its LOB values too */
   entry->is_lob_piece = true;
   entry->lob_failed = (out.ready_flags & CDC_LOB_PIECE_ERROR) != 0;
@@ -20339,13 +20334,6 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	  const bool add_item_lsa = with_item_lsa && !consume->is_lob_piece;
 	  const int item_lsa_length = add_item_lsa ? (MAX_ALIGNMENT + OR_LOG_LSA_ALIGNED_SIZE) : 0;
 
-	  if (consume->is_rollback_to && !with_item_lsa)
-	    {
-	      /* left in the queue by the session before, which asked for it (cdc_reinitialize_queue can keep a part of the
-	       * queue for an older client library): pass over it */
-	      goto consumed;
-	    }
-
 	  if ((int) (total_length + consume->length + MAX_ALIGNMENT + item_lsa_length) > cdc_Gl.consumer.log_info_size)
 	    {
 	      temp_log_infos =
@@ -20377,12 +20365,6 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	    }
 
 	  num_log_info++;
-	  if (!consume->is_lob_piece)
-	    {
-	      cdc_Gl.consumer.call_items++;
-	    }
-
-	consumed:
 
 	  LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &consume->next_lsa);
 	  LSA_COPY (start_lsa, &consume->next_lsa);
@@ -20391,6 +20373,10 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
 	  cdc_Gl.consumer.consumed_queue_size += consume->length;
 
+	  if (!consume->is_lob_piece)
+	    {
+	      cdc_Gl.consumer.call_items++;
+	    }
 	  cdc_Gl.consumer.lob_open = consume->lob_open;
 	  cdc_Gl.consumer.lob_failed = cdc_Gl.consumer.lob_failed || consume->lob_failed;
 
@@ -20678,6 +20664,12 @@ cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **us
   /* if CDC client exits abnomaly, extraction user and classoids are not freed. 
    * So, reconnection requires these variables to be reset */
   cdc_free_extraction_filter ();
+
+  if (cdc_Gl.consumer.partial_rollback != partial_rollback || cdc_Gl.producer.lob_in_pieces != lob_in_pieces)
+    {
+      /* The items the session before left in the queue have another form: cdc_reinitialize_queue keeps none of them. */
+      LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
+    }
 
   cdc_Gl.consumer.extraction_timeout = timeout;
   cdc_Gl.consumer.max_log_item = max_log_item;
