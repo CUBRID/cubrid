@@ -122,7 +122,7 @@ static void ldr_append_table_name (std::string &query, const char *name);
 static int ldr_find_pk_owner (MOP parent_mop, MOP &owner_mop);
 static std::string ldr_make_alias (const char *base, SM_CLASS *child, SM_CLASS *parent);
 static int ldr_make_fk_check (SM_CLASS *child, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check);
-static int ldr_collect_fk_checks (const load_args &args, const std::vector<std::string> &loaded_classes,
+static int ldr_collect_fk_checks (const load_args &args, const std::string &class_name,
 				  std::vector<ldr_fk_check> &checks);
 static int ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated);
 static int ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &loaded_classes,
@@ -2426,7 +2426,7 @@ static int
 ldr_collect_fk_checks (const load_args &args, const std::string &class_name, std::vector<ldr_fk_check> &checks)
 {
   MOP class_mop = db_find_class (class_name.c_str ());
-  if (class_mop == NULL && args.repartitioning)
+  if (class_mop == NULL && args.repartitioning && er_errid () == ER_LC_UNKNOWN_CLASSNAME)
     {
       /* the name of --table is that of a partition the database no longer has */
       std::string rest;
@@ -2634,6 +2634,14 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
   std::size_t i = 0;
   while (i < loaded_classes.size () && error == NO_ERROR && !interrupt_query)
     {
+      if (std::find (loaded_classes.begin (), loaded_classes.begin () + i, loaded_classes[i])
+	  != loaded_classes.begin () + i)
+	{
+	  /* done already: do not look at it again, as it may have been dropped or renamed since then */
+	  i++;
+	  continue;
+	}
+
       /* The locks are given back after each foreign key, and the schema may change then: make the checks of the class
        * again and run the first one that is not done, in one transaction. */
       std::vector<ldr_fk_check> checks;
@@ -2677,8 +2685,9 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
 	    {
 	      checked.emplace_back (checks[next].table_name, checks[next].fk_name);
 	    }
-	  else
+	  if (next + 1 >= checks.size ())
 	    {
+	      /* that was the last one of the class */
 	      i++;
 	    }
 	}
