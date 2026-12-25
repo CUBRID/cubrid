@@ -5325,6 +5325,7 @@ logpb_strip_cdc_arv_num_from_header_page (void *page_ptr)
  * return: archive number, or -1 when no surviving volume holds the page
  *
  *   pageid(in): the page to look for
+ *   is_unknown(out): when -1 is returned, whether a volume that is there could not be read and may hold the page
  *
  * NOTE: logpb_get_archive_number () answers the same question through logpb_fetch_from_archive (),
  *       which works from log_Gl.archive.vdes - a descriptor other paths mount and dismount under it.
@@ -5335,13 +5336,14 @@ logpb_strip_cdc_arv_num_from_header_page (void *page_ptr)
  *       shared state is involved. logpb_fetch_header_from_active_log () reads a backup the same way.
  */
 int
-logpb_get_archive_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID pageid)
+logpb_get_archive_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, bool * is_unknown)
 {
   char arv_name[PATH_MAX];
   char page_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
   LOG_PAGE *log_pgptr;
   LOG_ARV_HEADER *arv_hdr;
   int arv_num, vdes, found = -1;
+  bool is_any_unread = false;
 
   log_pgptr = (LOG_PAGE *) PTR_ALIGN (page_buf, MAX_ALIGNMENT);
 
@@ -5356,11 +5358,14 @@ logpb_get_archive_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID pageid)
       vdes = fileio_open (arv_name, O_RDONLY, 0);
       if (vdes == NULL_VOLDES)
 	{
+	  is_any_unread = true;
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, arv_name);
 	  continue;
 	}
 
       if (fileio_read (thread_p, vdes, log_pgptr, 0, LOG_PAGESIZE) == NULL)
 	{
+	  is_any_unread = true;
 	  /* One unreadable candidate is not a reason to give up on the others, and it is not fatal:
 	   * the caller falls back to keeping every volume that is left. */
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_READ, 3, 0LL, 0LL, arv_name);
@@ -5392,6 +5397,14 @@ logpb_get_archive_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID pageid)
 	  /* volumes are numbered in page order, so nothing further along can hold it either */
 	  break;
 	}
+
+      /* nor can one before this volume, read or not */
+      is_any_unread = false;
+    }
+
+  if (is_unknown != NULL)
+    {
+      *is_unknown = (found < 0 && is_any_unread);
     }
 
   return found;
@@ -5400,20 +5413,21 @@ logpb_get_archive_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID pageid)
 /*
  * logpb_get_cdc_arv_num_for_pageid - Archive volume holding a page CDC still needs
  *
- * return: archive number, or -1 when it could not be worked out
+ * return: archive number, or -1 when no volume holds the page any more
  *
  *   pageid(in): the page to look up
  *
- * NOTE: This reads the archive volume through logpb_fetch_from_archive(), whose cached descriptor other paths can
- *       close under it, so it should run as little as possible. A page never changes volume and the position CDC
- *       holds only moves when a bundle is handed over, while removal runs far more often - so reuse the last
- *       answer.
+ * NOTE: This opens and reads the archive volumes one by one, so it should run as little as possible. A page never
+ *       changes volume and the position CDC holds only moves when a bundle is handed over, while removal runs far
+ *       more often - so reuse the last answer. A volume that is there but cannot be read now may be the one: the
+ *       answer is then the oldest volume CDC may need, which keeps enough, and the next removal looks again.
  */
 static int
 logpb_get_cdc_arv_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID pageid)
 {
   static LOG_PAGEID last_pageid = NULL_PAGEID;
   static int last_arv_num = -1;
+  bool is_unknown = false;
 
   assert (LOG_CS_OWN_WRITE_MODE (thread_p));
 
@@ -5422,8 +5436,17 @@ logpb_get_cdc_arv_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID pageid)
       return last_arv_num;
     }
 
-  last_arv_num = logpb_get_archive_num_for_pageid (thread_p, pageid);
+  last_arv_num = logpb_get_archive_num_for_pageid (thread_p, pageid, &is_unknown);
   last_pageid = (last_arv_num >= 0) ? pageid : NULL_PAGEID;
+
+  if (is_unknown)
+    {
+      const int oldest_arv_num = log_Gl.hdr.last_deleted_arv_num + 1;
+
+      /* the header names the volume of this position or an older one */
+      return LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr)
+	? MAX (oldest_arv_num, LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr)) : oldest_arv_num;
+    }
 
   return last_arv_num;
 }
@@ -6566,7 +6589,7 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 		   * this needs the file to have gone missing underneath the server - an operator action,
 		   * not a broken invariant, so it is reported rather than asserted. */
 		  _er_log_debug (ARG_FILE_LINE,
-				 "The archive holding the first log pageid for cdc (%lld) could not be read. "
+				 "No archive holds the first log pageid for cdc (%lld) any more. "
 				 "Giving up the protection.", (long long int) cdc_first_pageid);
 
 		  LOG_HDR_CDC_ARV_NUM_RESET (&log_Gl.hdr);
@@ -6796,11 +6819,11 @@ logpb_remove_archive_logs (THREAD_ENTRY * thread_p, const char *info_reason)
 	    }
 	  else
 	    {
-	      /* The volume that holds the position cdc needs could not be read - it is gone. Clamping
+	      /* The volume that holds the position cdc needs is gone. Clamping
 	       * against it would take last_deleted_arv_num to -2 and stop removal for good, and the
 	       * value protects nothing any more, so give it up. */
 	      _er_log_debug (ARG_FILE_LINE,
-			     "The archive holding the first log pageid for cdc (%lld) could not be read. "
+			     "No archive holds the first log pageid for cdc (%lld) any more. "
 			     "Giving up the protection.", (long long int) cdc_first_pageid);
 
 	      LOG_HDR_CDC_ARV_NUM_RESET (&log_Gl.hdr);
