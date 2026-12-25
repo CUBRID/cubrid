@@ -994,7 +994,7 @@ typedef struct cdc_producer
 
 /* *INDENT-OFF* */
   std::unordered_map <TRANID, char *> tran_user; /*to clear when log producer ends suddenly */
-  std::unordered_map<TRANID, int > tran_ignore;
+  std::unordered_map<TRANID, LOG_LSA> tran_ignore;	/* the log it is ignored from */
   /* For each transaction, its first log since its last DML or DDL supplemental record: the oldest log cdc may read
    * for the next DML of the transaction (its heap record, its OOS values and the supplemental copies of them). */
   std::unordered_map<TRANID, LOG_LSA> dml_pending_lsa;
@@ -1010,6 +1010,7 @@ typedef struct cdc_producer
     TRANID trid;
     int kind;
     char *user;
+    LOG_LSA ignored_from_lsa;	/* for a transaction no longer ignored: its value in tran_ignore */
   };
   std::deque<tran_change> tran_changes;
   /* The changes taken back, whose logs the producer has not read again yet, oldest first: a position after them makes

@@ -428,7 +428,8 @@ static int cdc_compare_undoredo_dbvalue (const db_value * new_value, const db_va
 static int cdc_put_value_to_loginfo (db_value * new_value, char **ptr);
 static int cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr);
 static bool cdc_is_lob_file (THREAD_ENTRY * thread_p, const VFID * vfid);
-static void cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user);
+static void cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user,
+				  const LOG_LSA * ignored_from_lsa);
 static void cdc_move_tran_changes (const LOG_LSA * lsa);
 static void cdc_forget_tran_changes (const LOG_LSA * before_lsa);
 static const LOG_LSA cdc_Null_lsa = LSA_INITIALIZER;
@@ -12148,9 +12149,10 @@ cdc_drop_first_tran_change (std::deque<CDC_PRODUCER::tran_change> &changes)
  * cdc_note_tran_change - Record a change to tran_user or tran_ignore that the log at lsa made
  *
  *   user(in): for CDC_TRAN_USER_REMOVED, the user taken out, which the change now owns
+ *   ignored_from_lsa(in): for CDC_TRAN_IGNORE_REMOVED, the log the transaction was ignored from
  */
 static void
-cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user)
+cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user, const LOG_LSA * ignored_from_lsa)
 {
   /* *INDENT-OFF* */
   auto &undone = cdc_Gl.producer.undone_tran_changes;
@@ -12163,7 +12165,7 @@ cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user)
 
   try
     {
-      cdc_Gl.producer.tran_changes.push_back ({ *lsa, trid, kind, user });
+      cdc_Gl.producer.tran_changes.push_back ({ *lsa, trid, kind, user, *ignored_from_lsa });
     }
   catch (const std::bad_alloc &)
     {
@@ -12181,10 +12183,11 @@ cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user)
  *
  *   change(in/out): the change. It owns the user when tran_user does not have it.
  *   undo(in): whether to take it back
+ *   lsa(in): the position the producer goes on from
  */
 /* *INDENT-OFF* */
 static void
-cdc_apply_tran_change (CDC_PRODUCER::tran_change &change, bool undo)
+cdc_apply_tran_change (CDC_PRODUCER::tran_change &change, bool undo, const LOG_LSA *lsa)
 {
   auto &users = cdc_Gl.producer.tran_user;
   auto &ignored = cdc_Gl.producer.tran_ignore;
@@ -12195,10 +12198,12 @@ cdc_apply_tran_change (CDC_PRODUCER::tran_change &change, bool undo)
     {
       if (!is_user)
         {
-          /* the producer may have found the user since, having started from before the logs that name it */
-          if (undo || users.count (change.trid) == 0)
+          /* Ignored only after the log that did not find the user: the producer finds the user when it starts from
+           * before the logs that name it, and may have found it since. */
+          const LOG_LSA &from_lsa = undo ? change.ignored_from_lsa : change.lsa;
+          if (LSA_LT (&from_lsa, lsa) && users.count (change.trid) == 0)
             {
-              ignored.emplace (change.trid, 1);
+              ignored.emplace (change.trid, from_lsa);
             }
         }
       else if (change.user != NULL && users.emplace (change.trid, change.user).second)
@@ -12251,13 +12256,13 @@ cdc_move_tran_changes (const LOG_LSA * lsa)
         {
           undone.push_front (changes.back ());
           changes.pop_back ();
-          cdc_apply_tran_change (undone.front (), true);
+          cdc_apply_tran_change (undone.front (), true, lsa);
         }
       while (!undone.empty () && LSA_LT (&undone.front ().lsa, lsa))
         {
           changes.push_back (undone.front ());
           undone.pop_front ();
-          cdc_apply_tran_change (changes.back (), false);
+          cdc_apply_tran_change (changes.back (), false, lsa);
         }
     }
   catch (const std::bad_alloc &)
@@ -12266,6 +12271,12 @@ cdc_move_tran_changes (const LOG_LSA * lsa)
        * may give no item, as before the changes were kept */
       cdc_forget_tran_changes (&cdc_Null_lsa);
       cdc_log ("cdc_move_tran_changes : out of memory at LOG_LSA (%lld | %d)", LSA_AS_ARGS (lsa));
+    }
+
+  /* the change that ignored a transaction may be dropped already (cdc_forget_tran_changes) */
+  for (auto it = cdc_Gl.producer.tran_ignore.begin (); it != cdc_Gl.producer.tran_ignore.end ();)
+    {
+      it = LSA_GE (&it->second, lsa) ? cdc_Gl.producer.tran_ignore.erase (it) : std::next (it);
     }
   /* *INDENT-ON* */
 }
@@ -12428,8 +12439,10 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
       if (cdc_Gl.producer.tran_ignore.count (trid) != 0)
 	{
+	  const LOG_LSA ignored_from_lsa = cdc_Gl.producer.tran_ignore.at (trid);
+
 	  cdc_Gl.producer.tran_ignore.erase (trid);
-	  cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_IGNORE_REMOVED, NULL);
+	  cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_IGNORE_REMOVED, NULL, &ignored_from_lsa);
 	  break;
 	}
 
@@ -12460,7 +12473,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
       /* kept for a restart that reads this log again (cdc_move_tran_changes) */
       cdc_Gl.producer.tran_user.erase (trid);
-      cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_REMOVED, tran_user);
+      cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_REMOVED, tran_user, &cdc_Null_lsa);
       tran_user = NULL;
 
       break;
@@ -12605,13 +12618,13 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 		if ((error = cdc_find_user (thread_p, cur_log_rec_lsa, trid, &tran_user)) == NO_ERROR)
 		  {
 		    cdc_Gl.producer.tran_user.insert (std::make_pair (trid, tran_user));
-		    cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_ADDED, NULL);
+		    cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_ADDED, NULL, &cdc_Null_lsa);
 		  }
 		else if (error == ER_CDC_IGNORE_TRANSACTION)
 		  {
 		    /* can not find user. It meets abort log. So, ignore the logs from this transaction */
-		    cdc_Gl.producer.tran_ignore.insert (std::make_pair (trid, 1));
-		    cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_IGNORE_ADDED, NULL);
+		    cdc_Gl.producer.tran_ignore.insert (std::make_pair (trid, cur_log_rec_lsa));
+		    cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_IGNORE_ADDED, NULL, &cdc_Null_lsa);
 
 		    goto end;
 		  }
@@ -12652,7 +12665,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 		tran_user[supplement_length] = '\0';
 
 		cdc_Gl.producer.tran_user.insert (std::make_pair (trid, tran_user));
-		cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_ADDED, NULL);
+		cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_ADDED, NULL, &cdc_Null_lsa);
 
 		break;
 	      }
