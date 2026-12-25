@@ -12934,8 +12934,6 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  cdc_Gl.producer.dml_pending_lsa.clear ();
 	  cdc_Gl.producer.oos_insert_lsa.clear ();
 	  cdc_Lob_file_kinds.clear ();
-	  /* a restart took back what it reads again (cdc_undo_tran_changes); the rest is before the new position */
-	  cdc_forget_tran_changes (&cdc_Null_lsa);
 	  if (LSA_EQ (&cdc_Gl.producer.pending_rebuild_to_lsa, &cdc_Gl.producer.next_extraction_lsa))
 	    {
 	      rebuild_from_lsa = cdc_Gl.producer.pending_rebuild_from_lsa;
@@ -19700,10 +19698,23 @@ cdc_first_lsa_of_archive (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * first_
   return LSA_ISNULL (first_lsa) ? ER_FAILED : NO_ERROR;
 }
 
+/*
+ * cdc_set_extraction_lsa - Set the position the producer goes on from. Called with the producer paused.
+ *
+ * return: NO_ERROR
+ *
+ *   lsa(in): the position
+ *   resumes(in): whether it is a position the client stored, not one found by time
+ */
 int
 cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
 {
   LOG_LSA kept_from = LSA_INITIALIZER;
+
+  /* The logs read again find the users and the ignored transactions as they were the first time: without the user, the
+   * end of a transaction the producer already passed would give no item. The older changes stay for a client that asks
+   * for the start of its extraction call next (cdc_restart_call). */
+  cdc_undo_tran_changes (lsa);
 
   /* After a restart nothing tells what was pending at lsa, but the active log header still names the archive the
    * last session kept, which holds every log pending there. Read the logs again from the start of that archive and
@@ -19780,9 +19791,6 @@ cdc_restart_call (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
     {
       cdc_pause_producer ();
     }
-
-  /* the logs read again find the users and the ignored transactions as they were the first time */
-  cdc_undo_tran_changes (lsa);
 
   cdc_set_extraction_lsa (lsa, true);
   cdc_update_arv_num_to_keep (thread_p, lsa);

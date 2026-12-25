@@ -1002,7 +1002,7 @@ typedef struct cdc_producer
    * whose chain it wrote before its previous DML, such as an Internal LOB a driver sent ahead of the row. */
   std::unordered_map<TRANID, LOG_LSA> oos_insert_lsa;
   /* The changes to tran_user and tran_ignore, with the log that made them, oldest first: producing again from a position
-   * (cdc_restart_call) takes back those of the logs after it. A user taken out of tran_user is kept here. */
+   * (cdc_set_extraction_lsa) takes back those of the logs after it. A user taken out of tran_user is kept here. */
   struct tran_change
   {
     LOG_LSA lsa;
