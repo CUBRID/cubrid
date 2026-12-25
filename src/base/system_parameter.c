@@ -91,6 +91,7 @@
 #if defined (SERVER_MODE)
 #include "thread_worker_pool.hpp"	// for cubthread::system_core_count
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
+#include "concurrency_slot.hpp"	// for cubthread::tune_request_parameters
 #endif // SERVER_MODE
 #include "string_regex.hpp"
 #if !defined (SERVER_MODE)
@@ -5305,8 +5306,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_SERVER | PRM_HIDDEN),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.i = 2048}},
-   {false, {.i = 2048}},
+   {false, {.i = 256}},
+   {false, {.i = 256}},
    {false, {.i = INT_MAX}},
    {false, {.i = 0}},
    (char *) NULL,
@@ -5328,13 +5329,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_FOR_SESSION),
    PRM_KEYWORD,
    PRM_CLEAR_DYNAMIC_FLAG,
-#if !defined(NDEBUG)
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
-#else
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-#endif
    {false, {.i = INDEX_SORT_METHOD_COMPARE}}, {false, {.i = INDEX_SORT_METHOD_AUTO}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -5405,13 +5401,13 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    {false, {.i = 1}},
    {false, {.i = 1}},
    NULL_SYSPRM_PARAM_VALUE,
-   {false, {.i = 1}},
 #endif
+   /* lower limit 1, not the core count: prm_tune_parameters () raises a value below the core count to it */
+   {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -5424,13 +5420,13 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = (int) cubthread::system_core_count () * PRM_REQUEST_CONCURRENCY_PER_CORE}},
    {false, {.i = (int) cubthread::system_core_count () * PRM_REQUEST_CONCURRENCY_PER_CORE}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    {false, {.i = 1}},
    {false, {.i = 1}},
    NULL_SYSPRM_PARAM_VALUE,
-   {false, {.i = 1}},
 #endif
+   /* lower limit 1, not the core count: prm_tune_parameters () raises a value below the core count to it */
+   {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -11078,6 +11074,7 @@ prm_tune_parameters (void)
   SYSPRM_PARAM *max_parallel_workers_prm;
   SYSPRM_PARAM *parallelism_prm;
   SYSPRM_PARAM *max_connection_workers_prm;
+  size_t request_concurrency, request_worker;
   int system_cpu_count;
   int client_limit;
   int max_value;
@@ -11146,16 +11143,24 @@ prm_tune_parameters (void)
 	  sprintf (newval, "%d", std::max (system_cpu_count, max_value));
 	  (void) prm_set (max_request_concurrency_prm, newval, false);
 	}
-      /* max_request_worker is an absolute lazy hard cap. keep its default at CSS_MAX_CLIENT_COUNT. the worker pool */
-      /* approaches it with bounded pool-wide growth and reserves a small portion for blocking continuations. */
-      if (PRM_GET_INT (max_request_worker_prm->value) < PRM_GET_INT (max_request_concurrency_prm->value))
+      /* the request worker pool gives each core a share of max_request_concurrency, and a core needs at least one */
+      /* slot. apply the rule of the concurrency slot daemon at run time: raise both values to the core count, and */
+      /* keep max_request_worker at least max_request_concurrency. max_request_worker is an absolute lazy hard cap. */
+      /* keep its default at CSS_MAX_CLIENT_COUNT. the worker pool approaches it with bounded pool-wide growth and */
+      /* reserves small portions for blocking continuations and for lock owners. */
+      request_concurrency = (size_t) PRM_GET_INT (max_request_concurrency_prm->value);
+      request_worker = (size_t) PRM_GET_INT (max_request_worker_prm->value);
+      cubthread::tune_request_parameters ((size_t) system_cpu_count, CSS_MAX_CLIENT_COUNT, request_concurrency,
+					  request_worker);
+      if (request_concurrency != (size_t) PRM_GET_INT (max_request_concurrency_prm->value))
 	{
-	  sprintf (newval, "%d", PRM_GET_INT (max_request_concurrency_prm->value));
-	  if (prm_set (max_request_worker_prm, newval, false) != PRM_ERR_NO_ERROR)
-	    {
-	      sprintf (newval, "%d", system_cpu_count);
-	      (void) prm_set (max_request_worker_prm, newval, false);
-	    }
+	  sprintf (newval, "%d", (int) request_concurrency);
+	  (void) prm_set (max_request_concurrency_prm, newval, false);
+	}
+      if (request_worker != (size_t) PRM_GET_INT (max_request_worker_prm->value))
+	{
+	  sprintf (newval, "%d", (int) request_worker);
+	  (void) prm_set (max_request_worker_prm, newval, false);
 	}
 
       /* connection worker */

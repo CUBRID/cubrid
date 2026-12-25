@@ -153,6 +153,9 @@ struct expr_pred
    * that side (the right one only for a non-NULL left one), so short-circuit and lazy
    * decode behavior are unchanged.  Ranges are build-order indexes until materialized. */
   bool lhs_compiled, rhs_compiled;
+  /* the side's region computes one value for the execution (expr_scan_region_once ()): the leaf runs it on the first
+   * row of an execution that reaches it and keeps the value (expr_run_once_region ()) */
+  bool lhs_once, rhs_once;
   int lhs_start, lhs_n;
   int rhs_start, rhs_n;
   /* a literal right side of another type than the left, coerced once to the left side's type
@@ -494,7 +497,12 @@ expr_coerce_result_to_domain (DB_VALUE * result_p, TP_DOMAIN * domain_p, DB_TYPE
   const TP_DOMAIN_STATUS dom_status = tp_value_coerce_with_converter (result_p, result_p, domain_p, planned, conv);
   if (unlikely (dom_status != DOMAIN_COMPATIBLE))
     {
-      int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, result_p, domain_p);
+      /* CBRD-28928: as in qdata_coerce_result_to_domain (), the failed in-place coercion left result_p NULL; the
+       * error names the type the value had before it (tp_domain_status_er_set reads only the type of its source) */
+      DB_VALUE source;
+      db_make_null (&source);
+      db_value_domain_init (&source, planned, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
+      int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &source, domain_p);
       assert_release (error != NO_ERROR);
       return error;
     }
@@ -2970,6 +2978,40 @@ expr_scan_pred_interp_leaf (const PRED_EXPR * pr, bool comp0)
   return pred;
 }
 
+static bool expr_cell_once_value (const EXPR_BUILD_CTX * bctx, int c, signed char *memo);
+
+/* CBRD-29195: whether every row step emitted since start computes one value for the whole execution -- "? + 1",
+ * "CAST (? AS INT)": a step that can fail stays in the region of its side, not in the execution prologue
+ * (expr_step_hoist ()), because a row whose other side is NULL, or a scan without rows, must not raise its error.
+ * Running such a region on the first row that reaches it, and on no other, raises the error on that same row.  A
+ * region with a check or a branch in it keeps running on every row: what its last step has run for is not what the
+ * whole region has. */
+static bool
+expr_scan_region_once (const EXPR_BUILD_CTX * bctx, int start)
+{
+  signed char memo[EXPR_MAX_STEPS];
+  bool once = false;
+  int j;
+
+  memset (memo, -1, sizeof (memo));
+  for (j = start; j < bctx->n_steps; j++)
+    {
+      const EXPR_STEP *step = &bctx->steps[j];
+
+      if (bctx->step_prologue[j] || bctx->step_exec_prologue[j])
+	{
+	  continue;
+	}
+      if (step->jump_to >= 0 || step->alias_of >= 0
+	  || !expr_cell_once_value (bctx, (int) (intptr_t) step->out_cell, memo))
+	{
+	  return false;
+	}
+      once = true;
+    }
+  return once;
+}
+
 /* build the compiled tree; NULL on allocation failure or on a tree deeper than
  * depth_limit.  The depth guard mirrors max_recursion_sql_depth: the interpreted
  * eval_pred () counts its per-row recursion and rejects a query past the limit
@@ -2988,7 +3030,7 @@ expr_scan_side_compile (EXPR_BUILD_CTX * bctx, EXPR_PRED * pred, REGU_VARIABLE *
 {
   EXPR_BUILD_MARK mark;
   int saved_guard, guard, start, cse_mark, cell, region_start, region_n, node_mark, i;
-  bool compiled_something = false;
+  bool compiled_something = false, once;
 
   if (bctx == NULL || regu == NULL || (regu->type != TYPE_INARITH && regu->type != TYPE_OUTARITH))
     {
@@ -3014,6 +3056,7 @@ expr_scan_side_compile (EXPR_BUILD_CTX * bctx, EXPR_PRED * pred, REGU_VARIABLE *
       return;
     }
   expr_build_row_range (bctx, start, &region_start, &region_n);
+  once = expr_scan_region_once (bctx, start);
   expr_rhs_end (bctx, saved_guard, guard, cse_mark, node_mark, true);
   /* A leaf every qualifying row is guaranteed to have evaluated publishes its nodes' values
    * for the scan's other consumers (expr_scan_pred_share_build ()) -- but only the nodes the
@@ -3035,6 +3078,7 @@ expr_scan_side_compile (EXPR_BUILD_CTX * bctx, EXPR_PRED * pred, REGU_VARIABLE *
       pred->rhs_start = region_start;
       pred->rhs_n = region_n;
       pred->rhs_compiled = true;
+      pred->rhs_once = once;
     }
   else
     {
@@ -3042,6 +3086,7 @@ expr_scan_side_compile (EXPR_BUILD_CTX * bctx, EXPR_PRED * pred, REGU_VARIABLE *
       pred->lhs_start = region_start;
       pred->lhs_n = region_n;
       pred->lhs_compiled = true;
+      pred->lhs_once = once;
     }
 }
 
@@ -3622,6 +3667,30 @@ expr_pred_pin_reset (EXPR_PRED * pred)
     }
 }
 
+/* The steps [start, end) of a side that computes one value for the execution (expr_scan_region_once ()): they run on
+ * the first call of an execution, where a failure leaves no mark, and not again in it.  The region's last step carries
+ * the mark (EXPR_STEP.once_exec); a generic step there keeps the same one for itself (expr_k_generic ()).  The caller
+ * has settled the execution (expr_prog_prepare ()); without an execution identity every row is a new one. */
+STATIC_INLINE int
+expr_run_once_region (EXPR_PROG * prog, int start, int end, EXPR_EVAL_CTX * ctx)
+{
+  EXPR_STEP *last = &prog->steps[end - 1];
+  int rc;
+
+  /* a step that has computed nothing has the mark 0 (EXPR_STEP.once_exec), which must not pass for this execution's */
+  assert (prog->n_executions > 0);
+  if (likely (last->once_exec == prog->n_executions))
+    {
+      return NO_ERROR;
+    }
+  rc = expr_run_range (prog, start, end, ctx);
+  if (rc == NO_ERROR)
+    {
+      last->once_exec = prog->n_executions;
+    }
+  return rc;
+}
+
 /* mirror of the eval_pred () walk over the compiled tree; fetch errors are V_ERROR and
  * a NULL side is V_UNKNOWN before the right side is even fetched, exactly as
  * eval_pred_comp0 () orders them */
@@ -3642,6 +3711,10 @@ expr_scan_side_value (EXPR_PRED * pred, bool is_rhs, EXPR_EVAL_CTX * ctx)
 
       int start = is_rhs ? pred->rhs_start : pred->lhs_start;
 
+      if (is_rhs ? pred->rhs_once : pred->lhs_once)
+	{
+	  return expr_run_once_region (ctx->prog, start, start + n, ctx);
+	}
       return (n > 0) ? expr_run_range (ctx->prog, start, start + n, ctx) : NO_ERROR;
     }
   return fetch_peek_dbval (ctx->thread_p, is_rhs ? pred->fetch_rhs : pred->fetch_lhs, ctx->vd, NULL, ctx->obj_oid,
@@ -3900,10 +3973,16 @@ expr_scan_pred_share_info (const void *compiled, int i, EXPR_SHARE_INFO * out)
 	{
 	  continue;
 	}
-      if ((pred->lhs_compiled && step >= pred->lhs_start && step < pred->lhs_start + pred->lhs_n)
-	  || (pred->rhs_compiled && step >= pred->rhs_start && step < pred->rhs_start + pred->rhs_n))
+      if (pred->lhs_compiled && step >= pred->lhs_start && step < pred->lhs_start + pred->lhs_n)
 	{
 	  out->kid = k;
+	  out->once = pred->lhs_once;
+	  break;
+	}
+      if (pred->rhs_compiled && step >= pred->rhs_start && step < pred->rhs_start + pred->rhs_n)
+	{
+	  out->kid = k;
+	  out->once = pred->rhs_once;
 	  break;
 	}
     }
@@ -4410,54 +4489,39 @@ expr_scan_pred_kid_runs_linked_query (const void *compiled, int kid)
   return pred != NULL && expr_scan_pred_node_runs (pred, &what);
 }
 
-/* CBRD-28249: the side of a comparison whose steps are one generic step the row loop computes once per execution
- * (the bound "col LIKE ?" adds -- expr_compile_generic ()), its operands fixed for the execution: that step's index,
- * or -1.  The step is the side cell's producer, and the side's row steps are that step alone. */
-static int
-expr_scan_side_once_step (const EXPR_PRED * root, const EXPR_PRED * pred, bool is_rhs)
+/* CBRD-28249, CBRD-29195: a side of a comparison that computes one value for the execution (expr_scan_region_once ()) as
+ * the constant of a raw leaf: its cell, and the steps the batch computes before the rows
+ * (expr_scan_pred_compute_steps ()).  false when the side is not one, or when it runs an operator that a page batch
+ * runs on no row the row path does not reach (EXPR_RUNS_QUERY: INDEX_CARDINALITY keeps a lock on the class it reads to
+ * the end of the transaction): the term is then one the filter build judges by the same rule (eb_build_filter ()). */
+static bool
+expr_scan_side_once_info (const EXPR_PRED * root, const EXPR_PRED * pred, bool is_rhs, EXPR_RAW_LEAF_INFO * out)
 {
-  const EXPR_PROG *prog = (root != NULL) ? root->prog : NULL;
-  DB_VALUE **cell = is_rhs ? pred->arg2p : pred->arg1p;
-  const int start = is_rhs ? pred->rhs_start : pred->lhs_start, n = is_rhs ? pred->rhs_n : pred->lhs_n;
-  int j, producer = -1;
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_QUERY, NULL };
 
-  if (prog == NULL || cell == NULL || !(is_rhs ? pred->rhs_compiled : pred->lhs_compiled))
+  if (root->prog == NULL || !(is_rhs ? pred->rhs_once : pred->lhs_once)
+      || expr_regu_runs (is_rhs ? pred->fetch_rhs : pred->fetch_lhs, &what))
     {
-      return -1;
+      return false;
     }
-  for (j = 0; j < prog->n_steps; j++)
-    {
-      if (prog->steps[j].out_cell == cell && prog->steps[j].alias_of < 0)
-	{
-	  producer = j;
-	  break;
-	}
-    }
-  if (producer < prog->n_prologue + prog->n_exec_prologue || prog->steps[producer].kernel_id != EXPR_KID_generic
-      || prog->steps[producer].out == NULL)
-    {
-      return -1;
-    }
-  for (j = start; j < start + n; j++)
-    {
-      if (j != producer)
-	{
-	  return -1;
-	}
-    }
-  return producer;
+  out->k_cell = is_rhs ? pred->arg2p : pred->arg1p;
+  out->k_cell_start = is_rhs ? pred->rhs_start : pred->lhs_start;
+  out->k_cell_end = out->k_cell_start + (is_rhs ? pred->rhs_n : pred->lhs_n);
+  return true;
 }
 
 /* CBRD-28249: a string column of the scan compared with a value a generic step computes once per execution, the
  * comparison generic (the decided comparison of two strings -- expr_pred_generic_cmp ()): a string leaf whose
  * constant is that step's slot.  The batch computes the step before the rows and checks that the value reads as the
- * column does, its codeset and its collation (eb_load_leaf_constants ()). */
+ * column does, its codeset and its collation (eb_load_leaf_constants ()).  A side of any other shape, a CAST above all,
+ * stays a term the batch evaluates per row: the equality of a string leaf compares the bytes of well-formed strings
+ * (eb_str_eq_kind ()), and a stored string that is not well-formed UTF-8 can equal other bytes by its collation. */
 static bool
 expr_scan_pred_string_once_info (const EXPR_PRED * root, const EXPR_PRED * pred, EXPR_RAW_LEAF_INFO * out)
 {
   const REGU_VARIABLE *col;
+  EXPR_RAW_LEAF_INFO once;
   bool col_is_lhs;
-  int step;
 
   switch (pred->rel_op)
     {
@@ -4490,18 +4554,17 @@ expr_scan_pred_string_once_info (const EXPR_PRED * root, const EXPR_PRED * pred,
     {
       return false;
     }
-  step = expr_scan_side_once_step (root, pred, col_is_lhs);
-  if (step < 0)
+  memset (&once, 0, sizeof (once));
+  if (!expr_scan_side_once_info (root, pred, col_is_lhs, &once) || once.k_cell_end - once.k_cell_start != 1
+      || root->prog->steps[once.k_cell_start].kernel_id != EXPR_KID_generic)
     {
       return false;
     }
-  memset (out, 0, sizeof (*out));
+  *out = once;
   out->col_regu = col;
   out->col_is_lhs = col_is_lhs;
   out->fast_type = TP_DOMAIN_TYPE (col->domain);
   out->rel_op = pred->rel_op;
-  out->k_cell = col_is_lhs ? pred->arg2p : pred->arg1p;
-  out->k_cell_step = step + 1;
   return true;
 }
 
@@ -4593,7 +4656,8 @@ expr_scan_pred_node_raw_info (const EXPR_PRED * root, const EXPR_PRED * pred, co
 	  out->k_cell = pred->arg1p;
 	  return true;
 	}
-      return false;
+      /* or once per execution on the first row that reaches it: the batch computes it first */
+      return expr_scan_side_once_info (root, pred, false, out);
     }
   if (col_is_lhs && pred->rhs_compiled)
     {
@@ -4603,7 +4667,8 @@ expr_scan_pred_node_raw_info (const EXPR_PRED * root, const EXPR_PRED * pred, co
 	  out->k_cell = pred->arg2p;
 	  return true;
 	}
-      return false;
+      /* or once per execution on the first row that reaches it: the batch computes it first */
+      return expr_scan_side_once_info (root, pred, true, out);
     }
   if (col_is_lhs && pred->rhs_pinned)
     {
@@ -4654,7 +4719,7 @@ expr_raw_pos_value (const REGU_VARIABLE * k, const val_descr * vd)
   return &vd->dbval_ptr[k->value.val_pos];
 }
 
-/* the types a NUMERIC leaf's constant may be of (expr_numeric_cmp_const_ok () also bounds a BIGINT's value) */
+/* the types a NUMERIC leaf's constant may be of */
 static bool
 expr_numeric_cmp_type_ok (DB_TYPE type)
 {
@@ -5263,20 +5328,9 @@ expr_scan_pred_kid_eq_list (const void *compiled, int kid, const val_descr * vd,
 bool
 expr_numeric_cmp_const_ok (const DB_VALUE * k)
 {
-  switch (DB_VALUE_DOMAIN_TYPE (k))
-    {
-    case DB_TYPE_SHORT:
-    case DB_TYPE_INTEGER:
-    case DB_TYPE_NUMERIC:
-      return true;
-    case DB_TYPE_BIGINT:
-      /* the interpreter coerces the constant to tp_domain_resolve_default (DB_TYPE_NUMERIC) -- the precision-40
-       * float numeric, which takes any BIGINT exactly; the batch keeps a narrower window so the coefficient at the
-       * column's scale stays well inside the 10^38 bound eb_num_leaf_constant () reasons with */
-      return db_get_bigint (k) < 1000000000000000LL && db_get_bigint (k) > -1000000000000000LL;
-    default:
-      return false;
-    }
+  /* any value of an integer type: its magnitude takes 19 digits, and a leaf's constant that leaves the 38 digits of the
+   * column at the column's scale has one result for every row (eb_num_leaf_constant ()) */
+  return expr_numeric_cmp_type_ok (DB_VALUE_DOMAIN_TYPE (k));
 }
 
 int
@@ -5347,25 +5401,24 @@ expr_scan_pred_eval_kid (void *compiled, int kid, cubthread::entry * thread_p, v
   return expr_scan_pred_eval_node (pred, &ctx);
 }
 
-/* CBRD-28249: the page batch computes, before the rows, a step the row loop computes once per execution (a generic
- * step that owns a slot -- expr_compile_generic ()), so that a filter term comparing a column with its value is a
- * leaf the batch runs.  The step runs as the row loop would run it, under the same recursion check, and marks the
- * execution it computed for (EXPR_STEP.once_exec), so the row loop then returns at once.  Its error is not this
- * call's to raise: the interpreter computes the node on the first row that evaluates the term, which may be a later
- * row or none (an earlier term FALSE on every row, an empty table), so the error is discarded with the error stack
- * and the caller hands the scan to the row loop, which computes the step again and raises it where the interpreter
- * does.  The step's operands hold one value for the execution and the filter's prologues have run
- * (expr_scan_pred_prepare ()). */
+/* CBRD-28249, CBRD-29195: the page batch computes, before the rows, the steps [start, end) the row loop computes once per
+ * execution (a leaf's side that expr_scan_region_once () takes), so that a filter term comparing a column with their
+ * value is a leaf the batch runs.  They run as the row loop would run them, under the same recursion check, and mark the
+ * execution they computed for (expr_run_once_region ()), so the row loop then does not run them again.  Their error is
+ * not this call's to raise: the interpreter computes the side on the first row that evaluates the term, which may be a
+ * later row or none (an earlier term FALSE on every row, a column that is NULL on every row, an empty table), so the
+ * error is discarded with the error stack and the caller runs the term per row, or hands the scan to the row loop: either
+ * computes the side again and raises the error where the interpreter does.  The steps' operands hold one value for the execution and the filter's
+ * prologues have run (expr_scan_pred_prepare ()). */
 int
-expr_scan_pred_compute_step (void *compiled, int step, cubthread::entry * thread_p, val_descr * vd)
+expr_scan_pred_compute_steps (void *compiled, int start, int end, cubthread::entry * thread_p, val_descr * vd)
 {
   EXPR_PRED *root = (EXPR_PRED *) compiled;
   EXPR_PROG *prog = (root != NULL) ? root->prog : NULL;
   EXPR_EVAL_CTX ctx;
   int rc;
 
-  if (prog == NULL || step < 0 || step >= prog->n_steps || prog->steps[step].kernel_id != EXPR_KID_generic
-      || prog->steps[step].out == NULL)
+  if (prog == NULL || start < prog->n_prologue + prog->n_exec_prologue || start >= end || end > prog->n_steps)
     {
       assert (false);
       return ER_FAILED;
@@ -5378,14 +5431,14 @@ expr_scan_pred_compute_step (void *compiled, int step, cubthread::entry * thread
   ctx.checked = false;
   er_stack_push ();
   expr_ctx_arm_depth (&ctx, prog);
-  /* the execution first (a new one rebinds the operands), then whether this execution computed the step */
+  /* the execution first (a new one rebinds the operands), then whether this execution computed the steps */
   rc = expr_prog_prepare (prog, &ctx);
-  if (rc == NO_ERROR && prog->steps[step].once_exec != prog->n_executions)
+  if (rc == NO_ERROR)
     {
-      rc = expr_run_range (prog, step, step + 1, &ctx);
+      rc = expr_run_once_region (prog, start, end, &ctx);
     }
   er_stack_pop ();
-  return (rc == NO_ERROR && prog->steps[step].once_exec == prog->n_executions) ? NO_ERROR : ER_FAILED;
+  return (rc == NO_ERROR) ? NO_ERROR : ER_FAILED;
 }
 
 #endif /* SERVER_MODE || SA_MODE */
@@ -8226,7 +8279,10 @@ expr_agg_roots (const EXPR_COMPILE_ENV * env, const cubxasl::aggregate_list_node
 	   * the interpreted path so the program never evaluates an operand the interpreter
 	   * would not.  Nothing is lost: such a list is MIN/MAX-only
 	   * (pt_set_access_spec_for_aggregation ()) over a scan the executor stops after one
-	   * or two rows, where compiling would only cost. */
+	   * or two rows, where compiling would only cost.
+	   * An aggregate the plan answers before the scan (agg_optimized) stays interpreted too, also in an
+	   * execution that gives that up and reads the rows (CBRD-29073): this depends on the plan alone, so XASL
+	   * generation and every execution of the plan take the same roots. */
 	  participates = !agg_p->flag.agg_optimized && !agg_p->flag.min_max_optimized;
 	  break;
 	default:
@@ -8829,7 +8885,8 @@ expr_prog_dump (FILE * fp, const EXPR_PROG * prog, int indent)
     {
       fprintf (fp, ", shared from data filter: %d", prog->n_shared);
     }
-  fprintf (fp, ", executions: %d\n", prog->n_executions);
+  /* the shape only: the listing is in the trace's plan section, and n_executions is a runtime count */
+  fprintf (fp, "\n");
 
   for (i = 0; i < prog->n_steps; i++)
     {
@@ -9412,8 +9469,9 @@ expr_image_put_pred (EXPR_IMAGE_WRITER * w, const EXPR_PRED * pred, const EXPR_P
   expr_image_put_node (w, pred->fetch_lhs, false);
   expr_image_put_node (w, pred->fetch_rhs, false);
   expr_image_put_node (w, pred->fetch_src, true);
-  expr_image_put_int (w, pred->lhs_compiled ? 1 : 0);
-  expr_image_put_int (w, pred->rhs_compiled ? 1 : 0);
+  /* 1: a side compiled into a region of steps; 2: a region that runs once per execution */
+  expr_image_put_int (w, !pred->lhs_compiled ? 0 : pred->lhs_once ? 2 : 1);
+  expr_image_put_int (w, !pred->rhs_compiled ? 0 : pred->rhs_once ? 2 : 1);
   expr_image_put_int (w, pred->lhs_start);
   expr_image_put_int (w, pred->lhs_n);
   expr_image_put_int (w, pred->rhs_start);
@@ -9713,7 +9771,7 @@ static EXPR_PRED *
 expr_image_get_pred (EXPR_IMAGE_READER * r, int n_cells, int n_steps, int depth)
 {
   EXPR_PRED *pred;
-  int n_kids, i;
+  int n_kids, i, side;
 
   if (r->failed || depth > EXPR_IMAGE_MAX_NODES)
     {
@@ -9736,8 +9794,12 @@ expr_image_get_pred (EXPR_IMAGE_READER * r, int n_cells, int n_steps, int depth)
   pred->fetch_lhs = (REGU_VARIABLE *) expr_image_get_node (r, false);
   pred->fetch_rhs = (REGU_VARIABLE *) expr_image_get_node (r, false);
   pred->fetch_src = expr_image_get_node (r, true);
-  pred->lhs_compiled = expr_image_get_range (r, 0, 1) != 0;
-  pred->rhs_compiled = expr_image_get_range (r, 0, 1) != 0;
+  side = expr_image_get_range (r, 0, 2);
+  pred->lhs_compiled = side != 0;
+  pred->lhs_once = side == 2;
+  side = expr_image_get_range (r, 0, 2);
+  pred->rhs_compiled = side != 0;
+  pred->rhs_once = side == 2;
   pred->lhs_start = expr_image_get_int (r);
   pred->lhs_n = expr_image_get_range (r, 0, n_steps);
   pred->rhs_start = expr_image_get_int (r);
@@ -9745,7 +9807,8 @@ expr_image_get_pred (EXPR_IMAGE_READER * r, int n_cells, int n_steps, int depth)
   if ((pred->lhs_n > 0 && (pred->lhs_start < 0 || pred->lhs_start + pred->lhs_n > n_steps))
       || (pred->rhs_n > 0 && (pred->rhs_start < 0 || pred->rhs_start + pred->rhs_n > n_steps))
       || ((pred->lhs_compiled || pred->rhs_compiled) && pred->kind != EXPR_PRED_COMP_FETCH)
-      || (pred->lhs_compiled && pred->arg1p == NULL) || (pred->rhs_compiled && pred->arg2p == NULL))
+      || (pred->lhs_compiled && pred->arg1p == NULL) || (pred->rhs_compiled && pred->arg2p == NULL)
+      || (pred->lhs_once && pred->lhs_n == 0) || (pred->rhs_once && pred->rhs_n == 0))
     {
       r->failed = true;
     }
@@ -10127,9 +10190,9 @@ expr_image_same_pred (const EXPR_PRED * x, const EXPR_PROG * pa, const EXPR_PRED
   if (x->kind != y->kind || x->eval != y->eval || x->rel_op != y->rel_op || x->fast_type != y->fast_type
       || x->compare != y->compare || x->fetch_lhs != y->fetch_lhs || x->fetch_rhs != y->fetch_rhs
       || x->fetch_src != y->fetch_src || x->lhs_compiled != y->lhs_compiled || x->rhs_compiled != y->rhs_compiled
-      || x->lhs_n != y->lhs_n || x->rhs_n != y->rhs_n || x->lhs_start != y->lhs_start || x->rhs_start != y->rhs_start
-      || x->rhs_pinned != y->rhs_pinned || x->rhs_pin_hostvar != y->rhs_pin_hostvar || x->n_kids != y->n_kids
-      || (x->kids == NULL) != (y->kids == NULL))
+      || x->lhs_once != y->lhs_once || x->rhs_once != y->rhs_once || x->lhs_n != y->lhs_n || x->rhs_n != y->rhs_n
+      || x->lhs_start != y->lhs_start || x->rhs_start != y->rhs_start || x->rhs_pinned != y->rhs_pinned
+      || x->rhs_pin_hostvar != y->rhs_pin_hostvar || x->n_kids != y->n_kids || (x->kids == NULL) != (y->kids == NULL))
     {
       return false;
     }

@@ -261,7 +261,7 @@ struct vacuum_heap_oos_files
 
 extern int vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, int n_heap_objects,
 			     MVCCID threshold_mvccid, HFID * hfid, const VACUUM_HEAP_OOS_FILES * oos_files,
-			     bool * reusable, bool was_interrupted);
+			     bool * reusable, bool was_interrupted, bool * had_ignored_error);
 extern int vacuum_rv_redo_vacuum_heap_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int vacuum_rv_redo_remove_ovf_insid (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int vacuum_rv_undo_vacuum_heap_record (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
@@ -296,6 +296,7 @@ extern int vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p);
 extern int vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacuum_data_vfid,
 						 const VFID * dropped_files_vfid);
 
+extern bool vacuum_is_booted (void);
 extern void vacuum_sa_reflect_last_blockid (THREAD_ENTRY * thread_p);
 #if defined (SA_MODE)
 extern bool vacuum_sa_is_complete (void);

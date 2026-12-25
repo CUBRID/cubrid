@@ -75,6 +75,8 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_FILE_IO_FORMAT, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_FILE_IO_WRITE_PARTS1, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_FILE_IO_WRITE_PARTS2, fi_handler_random_exit, FI_INIT_STATE},
+  {FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL, fi_handler_fail, FI_INIT_STATE},
+  {FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER, fi_handler_exit, FI_INIT_STATE},
   {FI_TEST_FILE_MANAGER_DESTROY_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_FAIL, fi_handler_fail, FI_INIT_STATE},
@@ -86,8 +88,6 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_BTREE_MANAGER_PAGE_DEALLOC_FAIL, fi_handler_random_fail, FI_INIT_STATE},
-  {FI_TEST_BTREE_LOAD_NO_LOGGING_HOLD, fi_handler_hold, FI_INIT_STATE},
-  {FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL, fi_handler_fail, FI_INIT_STATE},
   /* DBLINK 2PC recovery test: deterministic exit at specific protocol step */
   {FI_TEST_DBLINK_2PC_CRASH_BEFORE_1, fi_handler_exit, FI_INIT_STATE},
@@ -110,6 +110,7 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL, fi_handler_out_of_memory, FI_INIT_STATE},
   {FI_TEST_HEAP_PREV_VERSION_WALK_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD, fi_handler_hold, FI_INIT_STATE},
+  {FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT, fi_handler_buffer_wait_timeout, FI_INIT_STATE},
 };
 
