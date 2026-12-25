@@ -17826,8 +17826,8 @@ cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p)
  * (scdc_find_lsa) resolve a timestamp into a start LSA by mounting archives one by one.
  * While this is > 0, archive cleanup must defer, otherwise it could delete an archive a scan
  * is about to mount and trip assert (!LSA_ISNULL (&process_lsa)) in cdc_get_start_point_from_file().
- * The CDC producer also counts itself from before it looks for a position until the log header keeps the
- * archives of that position (cdc_do_position_job).
+ * The CDC producer also counts itself while it takes a position, found or given by the client, until the log
+ * header keeps the archives of that position (cdc_do_position_job); a search it does then counts twice.
  * A counter (not a flag) so concurrent flashback and CDC resolutions don't clear each other's
  * protection.  Incremented/decremented and read only while holding LOG_CS, so a plain int is
  * enough; it is a transient runtime hint (reset to 0 on restart) and needs no logging or recovery. */
@@ -19519,20 +19519,8 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
 	}
     }
 
-  if (looks_for_position)
-    {
-      LOG_CS_ENTER (thread_p);
-      cdc_Find_lsa_in_progress--;
-      LOG_CS_EXIT (thread_p);
-    }
-
-  if (!is_current)
-    {
-      return;
-    }
-
   cdc_session_lock ();
-  is_current = cdc_Gl.job.seq == job->seq;
+  is_current = is_current && cdc_Gl.job.seq == job->seq;
   if (is_current)
     {
       if (sets_position)
@@ -19557,6 +19545,14 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
     {
       /* the position is taken: give up what only the last one needed */
       cdc_update_arv_num_to_keep (thread_p, &job->lsa);
+    }
+
+  if (looks_for_position)
+    {
+      /* after the request is answered, as a backup may hold LOG_CS by now */
+      LOG_CS_ENTER (thread_p);
+      cdc_Find_lsa_in_progress--;
+      LOG_CS_EXIT (thread_p);
     }
 }
 
