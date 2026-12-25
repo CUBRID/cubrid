@@ -17511,7 +17511,8 @@ cdc_min_log_pageid_to_keep ()
  * NOTE: Extraction from a position may read logs of a DML in progress there, logged before it
  *       (cdc_ends_pending_logs). That history is known for the end of the last bundle handed out and for its start,
  *       which a client asks for again when it did not store the end, and for the start of the client's extraction
- *       call (CDC_JOB_RESTART). Anywhere else it is not known.
+ *       call (CDC_JOB_RESTART). Anywhere else it is not known. Called with the session locked: the requests change
+ *       these positions, each with its keep_lsa.
  */
 static LOG_LSA
 cdc_keep_lsa_of (const LOG_LSA * lsa)
@@ -17702,35 +17703,32 @@ cdc_widen_arv_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * keep_lsa)
 }
 
 /*
- * cdc_update_arv_num_to_keep - Remember the archive volume that holds the start of the bundle handed to a client
+ * cdc_update_arv_num_to_keep - Remember the archive volume that holds the oldest log the client may still need
  *
  * return: nothing
  *
- *   bundle_start_lsa(in): LSA of the first log record of the bundle
+ *   keep_lsa(in): the oldest log to keep, from cdc_keep_lsa_of ()
  *
  * NOTE: cdc_Gl dies with the server, so the volume goes into the active log header. It keeps archive removal off
- *       the logs cdc has yet to re-read while the client has not reconnected.
+ *       the logs cdc has yet to re-read while the client has not reconnected. The producer calls this without the
+ *       session locked, so the caller works keep_lsa out while it holds the lock.
  */
 void
-cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_start_lsa)
+cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * keep_lsa)
 {
   int arv_num;
-  LOG_LSA keep_lsa;
 
-  if (LSA_ISNULL (bundle_start_lsa))
+  if (LSA_ISNULL (keep_lsa))
     {
       return;
     }
-
-  keep_lsa = cdc_keep_lsa_of (bundle_start_lsa);
-  bundle_start_lsa = &keep_lsa;
 
   /* A session that is keeping up changes nothing here: the position is still in the active log and the header
    * already names the volume it will land in. Settle that in read mode so that the log flush daemon, which
    * takes LOG_CS in write mode for every group commit, is not queued behind an extract request. Read mode
    * still shuts out archive removal, the only other writer of these fields. */
   LOG_CS_ENTER_READ_MODE (thread_p);
-  if (cdc_advance_arv_keep_lsa (bundle_start_lsa))
+  if (cdc_advance_arv_keep_lsa (keep_lsa))
     {
       LOG_CS_EXIT (thread_p);
       return;
@@ -17742,13 +17740,13 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
    * undoing a backward seek. LOG_CS also keeps nxarv_num and last_deleted_arv_num stable. */
   LOG_CS_ENTER (thread_p);
 
-  if (!logpb_is_page_in_archive (bundle_start_lsa->pageid))
+  if (!logpb_is_page_in_archive (keep_lsa->pageid))
     {
       /* A page still in the active log ends up in the volume created next; no earlier one can hold it. */
       arv_num = log_Gl.hdr.nxarv_num;
     }
   else if (LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr)
-	   && !LSA_ISNULL (&cdc_Gl.arv_keep_lsa) && LSA_GE (bundle_start_lsa, &cdc_Gl.arv_keep_lsa))
+	   && !LSA_ISNULL (&cdc_Gl.arv_keep_lsa) && LSA_GE (keep_lsa, &cdc_Gl.arv_keep_lsa))
     {
       /* The header was computed for a page at or before this one, so it already keeps enough. */
       arv_num = LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr);
@@ -17760,7 +17758,7 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
        * the archive descriptor with LOG_ARCHIVE_CS. Keeping every volume that is left would also be correct, but
        * nothing can narrow that down before a client reconnects, so a restart in between would leave the header
        * naming the oldest volume alive and stop archive removal altogether. */
-      arv_num = logpb_get_archive_num_for_pageid (thread_p, bundle_start_lsa->pageid);
+      arv_num = logpb_get_archive_num_for_pageid (thread_p, keep_lsa->pageid);
       if (arv_num < 0)
 	{
 	  /* Could not be read. Keep every volume that is left rather than give one up. */
@@ -17771,11 +17769,11 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
   cdc_Gl.is_arv_keep_changing = true;
   /* seen by who sees what changes below (cdc_try_advance_arv_keep_lsa) */
   std::atomic_thread_fence (std::memory_order_release);
-  LSA_COPY (&cdc_Gl.arv_keep_lsa, bundle_start_lsa);
+  LSA_COPY (&cdc_Gl.arv_keep_lsa, keep_lsa);
 
   /* Ahead of the check below, so that a session which is not moving the volume still shows up. */
   cdc_log ("cdc_update_arv_num_to_keep : the bundle starting at (%lld|%d) keeps archive %d",
-	   LSA_AS_ARGS (bundle_start_lsa), arv_num);
+	   LSA_AS_ARGS (keep_lsa), arv_num);
 
   if (LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr) && LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr) == arv_num)
     {
@@ -17784,7 +17782,7 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
       return;
     }
 
-  cdc_write_arv_num_to_keep (thread_p, bundle_start_lsa, arv_num);
+  cdc_write_arv_num_to_keep (thread_p, keep_lsa, arv_num);
   cdc_Gl.is_arv_keep_changing = false;
 
   LOG_CS_EXIT (thread_p);
@@ -19342,17 +19340,17 @@ cdc_first_lsa_of_archive (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * first_
  * return: nothing
  *
  *   lsa(in): the position, valid in the log
- *   resumes(in): the client comes back to a position it stored
+ *   known_keep_lsa(in): cdc_keep_lsa_of () of the position, worked out with the session locked
+ *   resumes_unknown(in): the client comes back to a position it stored, and no history of this server run tells of it
  *   kept_from(out): the oldest log of the archive kept for lsa over a restart of the server, or NULL
  *
  * NOTE: The volumes the position needs are recorded on return, so the client may be told of it. The producer calls this
  *       without the session locked: it may wait for LOG_CS as long as a backup copies the active log.
  */
 static void
-cdc_prepare_position (THREAD_ENTRY * thread_p, const LOG_LSA * lsa, bool resumes, LOG_LSA * kept_from)
+cdc_prepare_position (THREAD_ENTRY * thread_p, const LOG_LSA * lsa, const LOG_LSA * known_keep_lsa,
+		      bool resumes_unknown, LOG_LSA * kept_from)
 {
-  LOG_LSA keep_lsa;
-
   LSA_SET_NULL (kept_from);
 
   /* After a restart nothing tells what was pending at lsa, but the active log header still names the archive the
@@ -19361,15 +19359,14 @@ cdc_prepare_position (THREAD_ENTRY * thread_p, const LOG_LSA * lsa, bool resumes
    * position found by time has no history kept for it, so it moves the kept archive like any new start. A DML just
    * after such a position may still refer to an RVOOS_INSERT logged before it, whose value then comes from the OOS
    * file if that log is gone. */
-  if (resumes && LSA_ISNULL (&cdc_Gl.resume_lsa) && LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr)
+  if (resumes_unknown && LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr)
       && (cdc_first_lsa_of_archive (thread_p, LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr), kept_from) != NO_ERROR
 	  || !LSA_LT (kept_from, lsa)))
     {
       LSA_SET_NULL (kept_from);
     }
 
-  keep_lsa = LSA_ISNULL (kept_from) ? cdc_keep_lsa_of (lsa) : *kept_from;
-  cdc_widen_arv_to_keep (thread_p, &keep_lsa);
+  cdc_widen_arv_to_keep (thread_p, LSA_ISNULL (kept_from) ? known_keep_lsa : kept_from);
 }
 
 /*
@@ -19466,6 +19463,8 @@ static void
 cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
 {
   LOG_LSA kept_from = LSA_INITIALIZER;
+  LOG_LSA keep_lsa = LSA_INITIALIZER;
+  bool resumes_unknown = false;
   const bool looks_for_position = job->kind != CDC_JOB_KEEP;
   bool is_current = true;
 
@@ -19492,6 +19491,7 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
       break;
 
     case CDC_JOB_KEEP:
+      /* the request has worked it out */
       cdc_update_arv_num_to_keep (thread_p, &job->lsa);
       break;
 
@@ -19507,6 +19507,8 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
     {
       cdc_session_lock ();
       is_current = cdc_Gl.job.seq == job->seq;
+      keep_lsa = cdc_keep_lsa_of (&job->lsa);
+      resumes_unknown = job->kind != CDC_JOB_FIND && LSA_ISNULL (&cdc_Gl.resume_lsa);
       cdc_session_unlock ();
 
       if (is_current)
@@ -19515,7 +19517,7 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
 	   * now on. Waiting for the first bundle leaves a window: extraction can come back as
 	   * ER_CDC_EXTRACTION_TIMEOUT before the volume is ever recorded, and archive removal is free to run in
 	   * between. */
-	  cdc_prepare_position (thread_p, &job->lsa, job->kind != CDC_JOB_FIND, &kept_from);
+	  cdc_prepare_position (thread_p, &job->lsa, &keep_lsa, resumes_unknown, &kept_from);
 	}
     }
 
@@ -19531,6 +19533,7 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
 	      cdc_undo_tran_changes (&job->lsa);
 	    }
 	  cdc_set_position (&job->lsa, &kept_from);
+	  keep_lsa = cdc_keep_lsa_of (&job->lsa);
 	  cdc_set_producer_request (CDC_REQUEST_PRODUCER_NONE);
 	}
       LSA_COPY (&cdc_Gl.job.lsa, &job->lsa);
@@ -19544,7 +19547,7 @@ cdc_do_position_job (THREAD_ENTRY * thread_p, CDC_JOB * job)
   if (is_current && sets_position)
     {
       /* the position is taken: give up what only the last one needed */
-      cdc_update_arv_num_to_keep (thread_p, &job->lsa);
+      cdc_update_arv_num_to_keep (thread_p, &keep_lsa);
     }
 
   if (looks_for_position)
