@@ -187,6 +187,7 @@ extern int do_drop_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * stateme
 
 extern int do_set_query_trace (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int do_kill (PARSER_CONTEXT * parser, PT_NODE * statement);
+extern int do_check_internal_lob_content_host_var (PARSER_CONTEXT * parser, PT_NODE * statement, int index);
 
 extern int do_find_class_by_query (const char *name, char *buf, int buf_size);
 extern int do_find_serial_by_query (const char *name, char *buf, int buf_size);
