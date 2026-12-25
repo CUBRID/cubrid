@@ -7901,6 +7901,24 @@ qmgr_server_db_values (THREAD_ENTRY * thread_p, int dbval_cnt, const DB_VALUE * 
 }
 #endif /* !CS_MODE */
 
+#if defined(CS_MODE)
+/*
+ * qmgr_give_up_result () - the client found no memory for the list id of a result: free the page that came with it, end
+ *   the query and leave the id that the server gives to a failed one
+ */
+static void
+qmgr_give_up_result (char *page, QUERY_ID * query_idp)
+{
+  ASSERT_ERROR ();
+  free (page);
+  if (!tran_was_latest_query_ended ())
+    {
+      (void) qmgr_end_query (*query_idp);
+    }
+  *query_idp = 0;
+}
+#endif /* CS_MODE */
+
 /*
  * qmgr_execute_query - Send a SERVER_QM_EXECUTE request to the server
  *
@@ -8117,14 +8135,14 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 	{
 	  /* unpack list file id of query result from the reply data */
 	  ptr = or_unpack_unbound_listid (replydata_listid, (void **) (&list_id));
-	  /* QFILE_LIST_ID shipped with last page */
-	  if (replydata_size_page)
+	  if (ptr == NULL)
 	    {
-	      list_id->last_pgptr = replydata_page;
+	      qmgr_give_up_result (replydata_page, query_idp);
 	    }
-	  else
+	  else if (replydata_size_page)
 	    {
-	      list_id->last_pgptr = NULL;
+	      /* QFILE_LIST_ID shipped with last page */
+	      list_id->last_pgptr = replydata_page;
 	    }
 	  free_and_init (replydata_listid);
 	}
@@ -8250,8 +8268,11 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
       if (replydata != NULL && size)
 	{
 	  ptr = or_unpack_unbound_listid (replydata, (void **) (&regu_result));
-	  regu_result->last_pgptr = NULL;
-	  if (page_size)
+	  if (ptr == NULL)
+	    {
+	      qmgr_give_up_result (page_ptr, query_idp);
+	    }
+	  else if (page_size)
 	    {
 	      regu_result->last_pgptr = page_ptr;
 	    }

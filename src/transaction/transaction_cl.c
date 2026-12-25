@@ -557,9 +557,8 @@ tran_abort (void)
   /* a statement failed before, e.g. by a BEFORE ROLLBACK trigger, has gone with the transaction */
   er_stmt_fail_note_tran_end ();
 
-  /* Clear any query cursor */
-  assert (!tran_was_latest_query_committed ());
-
+  /* Clear any query cursor. The server can have committed the latest query and the client failed on its result, e.g.
+   * without memory for the list id: the abort finds an empty transaction then. */
   if (tran_was_latest_query_ended ())
     {
       /* Query ended with latest executed query. No need to notify server. */

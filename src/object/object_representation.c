@@ -5532,7 +5532,7 @@ or_unpack_listid (char *ptr, void *listid_ptr)
 
 /*
  * or_unpack_unbound_listid - This unpacks a QFILE_LIST_ID descriptor from a buffer.
- *    return: advanced buffer pointer
+ *    return: advanced buffer pointer, or NULL for error: *listid_ptr is not set then
  *    ptr(in): starting pointer
  *    listid_ptr(out):
  * Note:
@@ -5587,6 +5587,11 @@ or_unpack_unbound_listid (char *ptr, void **listid_ptr)
       for (i = 0; i < count; i++)
 	{
 	  ptr = or_unpack_domain (ptr, &listid->type_list.domp[i], NULL);
+	  if (listid->type_list.domp[i] == NULL)
+	    {
+	      ASSERT_ERROR ();
+	      goto error;
+	    }
 	}
       qfile_set_layout (&listid->type_list);
     }
@@ -5597,6 +5602,10 @@ or_unpack_unbound_listid (char *ptr, void **listid_ptr)
 error:
   if (listid)
     {
+      if (listid->type_list.domp != NULL)
+	{
+	  free_and_init (listid->type_list.domp);
+	}
       free_and_init (listid);
     }
   return NULL;
