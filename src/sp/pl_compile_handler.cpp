@@ -20,9 +20,6 @@
 
 #include <cstring>
 
-#include <string>
-
-#include "network_callback_sr.hpp"
 #include "pl_comm.h"
 #include "pl_execution_stack_context.hpp"
 #include "log_impl.h"
@@ -171,20 +168,6 @@ namespace cubpl
 		respone_unpacker.unpack_all (request);
 
 		error_code = m_stack->send_data_to_client_recv (bypass_block, request);
-	      }
-	    else if (code == METHOD_CALLBACK_GET_CODE_BY_NAME)
-	      {
-		// while compiling, the PL server fetches the object code of referenced SPs/packages
-		// so that their generated Java classes can be resolved by javac. The catalog is read
-		// on the client (CAS) side, so forward the request there and relay the reply - the
-		// same way the executor does at run time.
-		packing_unpacker respone_unpacker (payload_blk);
-		std::string class_name;
-		respone_unpacker.unpack_all (class_name);
-
-		error_code =
-			m_stack->send_data_to_client_recv (bypass_block, METHOD_CALLBACK_GET_CODE_BY_NAME,
-			    class_name);
 	      }
 	    else
 	      {

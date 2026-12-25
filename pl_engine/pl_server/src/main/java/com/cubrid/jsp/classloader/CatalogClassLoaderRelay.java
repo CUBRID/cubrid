@@ -102,7 +102,7 @@ public class CatalogClassLoaderRelay extends ClassLoader {
             CatalogClassLoader classLoader = unitClassLoaders.get(mainClassName);
             if (classLoader == null
                     || (!compileId.isEmpty() && !compileId.equals(classLoader.codeSet.compileId))) {
-                CompiledCodeSet codeSet = ClassAccess.getObjectCodeOf(mainClassName, false);
+                CompiledCodeSet codeSet = ClassAccess.getObjectCodeOf(mainClassName);
                 if (codeSet == null) {
                     // was it dropped?
                     throw new ClassNotFoundException(mainClassName);
@@ -131,7 +131,7 @@ public class CatalogClassLoaderRelay extends ClassLoader {
         synchronized (getClassLoadingLock(className)) {
             CatalogClassLoader classLoader = unitClassLoaders.get(mainClassName);
             if (classLoader == null) {
-                CompiledCodeSet codeSet = ClassAccess.getObjectCodeOf(mainClassName, false);
+                CompiledCodeSet codeSet = ClassAccess.getObjectCodeOf(mainClassName);
                 if (codeSet == null) {
                     // was it dropped?
                     throw new ClassNotFoundException(className);

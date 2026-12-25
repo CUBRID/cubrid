@@ -520,7 +520,7 @@ public class ExecuteThread extends Thread {
                             Files.write(path, translated.getBytes(Context.getSessionCharset()));
                         }
 
-                        CompiledCodeSet codeSet = compiler.compile(sCode, referencedClasses);
+                        CompiledCodeSet codeSet = compiler.compile(sCode);
 
                         byte[] data = null;
 

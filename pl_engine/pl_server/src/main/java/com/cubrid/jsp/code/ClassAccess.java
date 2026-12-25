@@ -60,9 +60,7 @@ public class ClassAccess {
         }
     }
 
-    // duringCompile distinguishes the request framing: while compiling, the request is handled by
-    // the compile handler; at run time it is handled by the executor's callback loop.
-    public static CompiledCodeSet getObjectCodeOf(String mainClassName, boolean duringCompile) {
+    public static CompiledCodeSet getObjectCodeOf(String mainClassName) {
 
         // get the object code of given class name from the ocode column of
         // _db_stored_procedure_code or
@@ -70,7 +68,7 @@ public class ClassAccess {
 
         try {
             String[] compileIdRef = new String[1];
-            byte[] jarCode = getObjectCodeBytesWithName(mainClassName, compileIdRef, duringCompile);
+            byte[] jarCode = getObjectCodeBytesWithName(mainClassName, compileIdRef);
             if (jarCode == null) {
                 return null;
             } else {
@@ -174,7 +172,7 @@ public class ClassAccess {
     }
 
     private static byte[] getObjectCodeBytesWithName(
-            String mainClassName, String[] compileIdRef, boolean duringCompile) throws IOException {
+            String mainClassName, String[] compileIdRef) throws IOException {
         // Ask the server (via a dedicated protocol) for the ocode of the SP/package whose generated
         // class name is mainClassName. The server reads the catalog with authorization disabled, so
         // this works even when the referenced unit is owned by another user.
@@ -182,20 +180,11 @@ public class ClassAccess {
         // compileIdRef[0] to the stored compile_id and returns the ocode bytes (the ocode column is
         // a base64-encoded jar).
         CUBRIDPacker packer = new CUBRIDPacker(ByteBuffer.allocate(1024));
-        ByteBuffer responseBuffer;
-        if (duringCompile) {
-            // the compile handler dispatches on the explicit outer request code, so the payload
-            // carries only the arguments
-            packer.packString(mainClassName);
-            responseBuffer =
-                    Context.getCurrentExecuteThread()
-                            .requestToServer(RequestCode.REQUEST_CODE_BY_NAME, packer.getBuffer());
-        } else {
-            // the executor's callback loop reads the request code from the payload
-            packer.packInt(RequestCode.REQUEST_CODE_BY_NAME);
-            packer.packString(mainClassName);
-            responseBuffer = Context.getCurrentExecuteThread().requestToServer(packer.getBuffer());
-        }
+        // the executor's callback loop reads the request code from the payload
+        packer.packInt(RequestCode.REQUEST_CODE_BY_NAME);
+        packer.packString(mainClassName);
+        ByteBuffer responseBuffer =
+                Context.getCurrentExecuteThread().requestToServer(packer.getBuffer());
 
         CUBRIDUnpacker unpacker = new CUBRIDUnpacker(responseBuffer);
 
