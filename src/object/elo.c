@@ -338,12 +338,15 @@ elo_copy (DB_ELO * elo, DB_ELO * dest, bool reuse_deleted)
 	    locator = db_private_strdup (NULL, out_uri);
 	    if (locator == NULL)
 	      {
+		assert (er_errid () != NO_ERROR);
+		ret = er_errid ();
 		es_delete_file (out_uri);
 		goto error_return;
 	      }
 	    ret = lob_locator_add (locator, LOB_PERMANENT_CREATED);
 	    if (ret != NO_ERROR)
 	      {
+		es_delete_file (out_uri);
 		goto error_return;
 	      }
 	  }

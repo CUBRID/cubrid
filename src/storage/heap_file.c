@@ -18027,6 +18027,13 @@ heap_relocate_workspace_lob_values (THREAD_ENTRY *thread_p, const OID *class_oid
         {
           continue;
         }
+      if (state == LOB_PERMANENT_CREATED && heap_lob_file_is_missing (ES_POSIX_PATH_POS (real_locator)))
+        {
+          /* a deleted value whose file is missing: the client kept its path (elo_copy ()) instead of failing the
+           * statement, and so does the row, as in heap_object_relocate_lobs () */
+          er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_FILE_NOT_FOUND, 1, elo->locator);
+          continue;
+        }
 
       /* heap_lob_copy_to_column_dir () moves a deleted source here. Only when the entry still names the source itself:
        * a pinned object flushed again keeps a moved locator whose entry names the column directory copy. */
