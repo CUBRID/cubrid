@@ -1735,6 +1735,11 @@ stx_restore_key_val_array (THREAD_ENTRY * thread_p, char *ptr, int nelements)
   for (i = 0; i < nelements; i++)
     {
       ptr = or_unpack_key_val_range (ptr, &key_val_array[i]);
+      if (ptr == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, er_errid ());
+	  return NULL;
+	}
     }
 
   return key_val_array;

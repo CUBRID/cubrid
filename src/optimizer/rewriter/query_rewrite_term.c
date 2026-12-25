@@ -3436,6 +3436,11 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		    }
 		  temp = pt_dbval_to_value (parser, &dbval_res);
 		  pr_clear_value (&dbval_res);
+		  if (temp == NULL)
+		    {
+		      *wherep = save_where_next;
+		      continue;	/* give up */
+		    }
 		}
 	      else
 		{		/* too big literal string */

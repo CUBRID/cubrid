@@ -3569,6 +3569,11 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
       /* DML compiles with the values bound: a client-side trigger UPDATE evaluates them at compile */
       pt_set_host_variables (typed->parser, count, values);
       typed->parser->flag.set_host_var = 0;
+      if (pt_has_error (typed->parser) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the compilation would forget the error and read a value that was not copied */
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   typed->bind_domains_from = bind_domains_from;
   err = db_compile_statement_local (typed);

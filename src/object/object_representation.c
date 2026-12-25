@@ -5683,7 +5683,7 @@ or_pack_key_val_range (char *ptr, const void *key_val_range_ptr)
 
 /*
  * or_unpack_key_val_array - unpacks a KEY_VAL_RANGE descriptor from a buffer.
- *    return: advanced buffer pointer
+ *    return: advanced buffer pointer, or NULL for error (or_unpack_value ())
  *    ptr(in): starting pointer
  *    n(in):
  */
@@ -5700,8 +5700,12 @@ or_unpack_key_val_range (char *ptr, void *key_val_range_ptr)
   ptr = or_unpack_int (ptr, (int *) &key_val_range->range);
   ptr = or_unpack_int (ptr, &key_val_range->num_index_term);
   ptr = or_unpack_int (ptr, (int *) &key_val_range->is_truncated);
+  db_make_null (&key_val_range->key2);
   ptr = or_unpack_db_value (ptr, &key_val_range->key1);
-  ptr = or_unpack_db_value (ptr, &key_val_range->key2);
+  if (ptr != NULL)
+    {
+      ptr = or_unpack_db_value (ptr, &key_val_range->key2);
+    }
   /* CBRD-27583: a key of the index's own domain; a search key bound compares through btree_compare_bound_key */
   key_val_range->key1_bound = NULL;
   key_val_range->key2_bound = NULL;

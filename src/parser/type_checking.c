@@ -21029,6 +21029,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (!DB_IS_NULL (arg1))
 	{
 	  opd1 = pt_dbval_to_value (parser, arg1);
+	  if (opd1 == NULL)
+	    {
+	      has_error = true;
+	      goto end;
+	    }
 	  result->info.expr.arg1 = (op == PT_LIKE_ESCAPE) ? opd1 : result->info.expr.arg1;
 	  host_var_opd1 = (op == PT_LIKE_ESCAPE) ? NULL : opd1;
 	}
@@ -21067,6 +21072,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (!DB_IS_NULL (arg2))
 	{
 	  opd2 = pt_dbval_to_value (parser, arg2);
+	  if (opd2 == NULL)
+	    {
+	      has_error = true;
+	      goto end;
+	    }
 	  result->info.expr.arg2 = (op == PT_LIKE) ? opd2 : result->info.expr.arg2;
 	  host_var_opd2 = (op == PT_LIKE) ? NULL : opd2;
 	}
@@ -21312,6 +21322,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (!DB_IS_NULL (arg3))
 	{
 	  opd3 = pt_dbval_to_value (parser, arg3);
+	  if (opd3 == NULL)
+	    {
+	      has_error = true;
+	      goto end;
+	    }
 	  host_var_opd3 = opd3;
 	}
     }
