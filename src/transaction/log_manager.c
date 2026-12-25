@@ -12601,10 +12601,10 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
 	  unsigned int wakeup_seq;
 
-	  /* Take the wakeup sequence, publish WAIT and pause the consumer in one section under the lock.  The
-	   * consumer wakes the producer after it sees the pause (TO_WAIT) set here, and the wakeup bumps the
-	   * sequence under the same lock, so a wakeup after the sequence was taken cannot be lost even when it
-	   * comes before pthread_cond_wait (); one left over from an earlier wait only ends this wait early. */
+	  /* Take the wakeup sequence, publish WAIT and pause the consumer in one section under the lock.  Every
+	   * wakeup bumps the sequence under the same lock, so one sent after the sequence was taken cannot be lost
+	   * even when it comes before pthread_cond_wait (); one meant for an earlier wait only ends this wait
+	   * early. */
 #if !defined (NDEBUG)
 	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_QUEUE_FULL_WAIT_HOLD);
 #endif /* !NDEBUG */
@@ -19853,7 +19853,9 @@ end:
     {
       cdc_log ("cdc_make_loginfo : consumer is requested to wait");
 
-      while (cdc_Gl.consumer.consumed_queue_size != 0)
+      /* The producer lets the consumer go right after it takes the consumed size.  What is consumed between the two
+       * stays counted until the queue is full again: do not wait for that size once the pause is over. */
+      while (cdc_Gl.consumer.request == CDC_REQUEST_CONSUMER_TO_WAIT && cdc_Gl.consumer.consumed_queue_size != 0)
 	{
 	  cdc_wakeup_producer ();
 	  /* give the woken producer a chance to take the lock */
