@@ -10480,7 +10480,8 @@ invalid:
  *       newer here, so they are refused, except:
  *       - an issue or a write-back of a serial: it reaches the log without a commit, so a failover with no lost
  *         commit leaves it too. serial_repl_prepare () does not take it.
- *         An INCR () or DECR () reaches the log the same way but is refused: its image is a whole row.
+ *         An INCR () or DECR () reaches the log the same way but is refused: its image is a whole row. So is a
+ *         statement of checksumdb, which the applier does not run (la_apply_statement_log ()).
  *       - the applier's own marker of an applied transaction, which it writes with the rows of the transaction.
  */
 static bool

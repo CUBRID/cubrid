@@ -14131,12 +14131,13 @@ la_reinit_apply_info (void)
 static int
 la_wait_while_refused (int error)
 {
+  /* before the check: with several workers, one can still be refused after another one stopped the applier */
+  la_stop_apply_workers ();
   if (la_Refused_on_active == false)
     {
       return error;
     }
 
-  la_stop_apply_workers ();
   /* nothing of this connection may stay open during the wait */
   (void) db_abort_transaction ();
 
@@ -15094,11 +15095,13 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
       (void) la_coordinator_commit_apply_info (true);
     }
 
-  error = la_wait_while_refused (error);
-
   if (la_Info.reinit_copylog == true)
     {
       error = la_reinit_apply_info ();
+    }
+  else
+    {
+      error = la_wait_while_refused (error);
     }
 
   la_shutdown ();
