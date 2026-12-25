@@ -3787,7 +3787,7 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
       /* The pages written above must be on disk before the nxio_lsa page is. Until a sync, the OS and the device may
        * write the pages in any order; if only the nxio_lsa page survived a power loss, its records would lead the
        * recovery into a slot still holding a page of the previous round of the active log. Same condition as the sync
-       * below, which alone counts the syncs. */
+       * below, which alone advances total_sync_count. */
       if (need_sync
 	  && (prm_get_integer_value (PRM_ID_SUPPRESS_FSYNC) == 0
 	      || (log_Stat.total_sync_count % prm_get_integer_value (PRM_ID_SUPPRESS_FSYNC) == 0)))
@@ -6265,12 +6265,12 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 
   if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && bg_arv_info->vdes != NULL_VOLDES)
     {
-      /* fileio_dismount () syncs the volume too, but does not tell when that fails */
+      /* sync here, not in fileio_dismount (), which does not tell when its sync fails */
       if (fileio_synchronize (thread_p, vdes, log_Name_bg_archive, false) == NULL_VOLDES)
 	{
 	  goto error;
 	}
-      fileio_dismount (thread_p, vdes);
+      fileio_dismount_without_fsync (thread_p, vdes);
       vdes = NULL_VOLDES;
       bg_arv_info->vdes = NULL_VOLDES;
 
@@ -6341,6 +6341,9 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
   log_Gl.archive.vdes = vdes;
 
   LOG_ARCHIVE_CS_EXIT (thread_p);
+
+  /* log_Gl.archive owns the volume now, and the header on disk names it: the error path must not remove it */
+  vdes = NULL_VOLDES;
 
   catmsg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_LOGINFO_ARCHIVE);
   if (catmsg == NULL)
