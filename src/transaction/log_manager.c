@@ -439,7 +439,6 @@ static bool cdc_is_filtered_class (OID classoid);
 static bool cdc_is_filtered_user (char *user);
 
 static void cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p);
-static void cdc_wakeup_producer_queue_wait ();
 
 #if defined(SERVER_MODE)
 // *INDENT-OFF*
@@ -12536,8 +12535,8 @@ error:
 
 #if !defined (NDEBUG)
 /*
- * cdc_producer_fi_hold () - let a test hold the CDC producer around its waits, where a wakeup used to be lost
- *                           (CBRD-28515)
+ * cdc_producer_fi_hold () - let a test hold the CDC producer right before it locks to wait, where a wakeup used to
+ *                           be lost (CBRD-28515)
  */
 static void
 cdc_producer_fi_hold (cubthread::entry * thread_p, FI_TEST_CODE code)
@@ -12621,10 +12620,6 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	    }
 	  cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
 	  pthread_mutex_unlock (&cdc_Gl.producer.lock);
-#if !defined (NDEBUG)
-	  /* the consumer keeps waking the producer until the size below is reset */
-	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_QUEUE_FULL_WOKEN_HOLD);
-#endif /* !NDEBUG */
 
 	  cdc_log ("cdc_loginfo_producer_execute : cdc_Gl.producer.state is in CDC_PRODUCER_STATE_RUN ");
 
@@ -17766,23 +17761,6 @@ cdc_wakeup_producer ()
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 }
 
-/*
- * cdc_wakeup_producer_queue_wait () - wake the producer that waits for the consumer to drain the full queue
- *
- * Unlike cdc_wakeup_producer (), this leaves the request alone.  The consumer of a previous session can still
- * be running here while a new session pauses the producer (a session takeover does not wait for the old
- * request), and resetting the request would undo that pause and keep cdc_pause_producer () waiting.  The state
- * is left alone too: a producer paused by a request keeps waiting, and the woken one sets RUN itself.
- */
-static void
-cdc_wakeup_producer_queue_wait ()
-{
-  pthread_mutex_lock (&cdc_Gl.producer.lock);
-  cdc_Gl.producer.wakeup_seq++;
-  pthread_cond_signal (&cdc_Gl.producer.wait_cond);
-  pthread_mutex_unlock (&cdc_Gl.producer.lock);
-}
-
 void
 cdc_kill_producer ()
 {
@@ -19744,7 +19722,7 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	{
 	  /* The producer stopped for room after the last request had taken everything, so no request reaches the
 	   * wakeup below: it would wait for good. */
-	  cdc_wakeup_producer_queue_wait ();
+	  cdc_wakeup_producer ();
 	}
 
       /* A client that went away leaves its request waiting here, and the next client does not wait for it. Once that
@@ -19877,7 +19855,7 @@ end:
 
       while (cdc_Gl.consumer.consumed_queue_size != 0)
 	{
-	  cdc_wakeup_producer_queue_wait ();
+	  cdc_wakeup_producer ();
 	  /* give the woken producer a chance to take the lock */
 	  std::this_thread::yield ();
 	}
