@@ -694,6 +694,7 @@ locator_send_copy_area (LC_COPYAREA * copyarea, char **contents_ptr, int *conten
       *desc_ptr = (char *) malloc (*desc_length);
       if (*desc_ptr == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) * desc_length);
 	  *desc_length = 0;
 	  return 0;
 	}

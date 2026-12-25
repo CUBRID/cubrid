@@ -159,6 +159,9 @@ static bool net_check_request_count (const char *request, int reqlen, const char
 static bool net_check_packed_lockset (const char *packed, int packed_size);
 static bool net_check_packed_lockhint (const char *packed, int packed_size);
 static bool net_check_packed_oid_set (const char *request, int reqlen, const char *ptr);
+static int net_prepare_copy_area (THREAD_ENTRY *thread_p, unsigned int rid, LC_COPYAREA **copy_area,
+				  char **content_ptr, int *content_size, char **desc_ptr, int *desc_size,
+				  bool encode_endian, bool error_sent, int *num_objs);
 static bool net_check_copyarea_sizes (int num_objs, int packed_desc_size, int content_size,
 				      int extra_size_per_obj);
 static bool auth_may_switch_user (THREAD_ENTRY *thread_p, const char *user_name);
@@ -727,6 +730,47 @@ server_ping_with_handshake (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 }
 
 /*
+ * net_prepare_copy_area - get the parts of a copy area to send as the data of a reply
+ *
+ * return: error code
+ *
+ *   rid(in):
+ *   copy_area(in/out): freed and set to NULL on an error
+ *   content_ptr(out):
+ *   content_size(out):
+ *   desc_ptr(out): to be freed by the caller when encode_endian is true
+ *   desc_size(out):
+ *   encode_endian(in):
+ *   error_sent(in): the error packet of this reply was sent already
+ *   num_objs(out): number of objects in the copy area
+ *
+ * NOTE: On an error the error packet is sent here and the outputs are empty. The caller must reply with a failure:
+ *       the client takes a successful reply without objects to mean that its cached object is up to date.
+ */
+static int
+net_prepare_copy_area (THREAD_ENTRY *thread_p, unsigned int rid, LC_COPYAREA **copy_area, char **content_ptr,
+		       int *content_size, char **desc_ptr, int *desc_size, bool encode_endian, bool error_sent,
+		       int *num_objs)
+{
+  *num_objs = locator_send_copy_area (*copy_area, content_ptr, content_size, desc_ptr, desc_size, encode_endian);
+  if (*desc_ptr != NULL)
+    {
+      return NO_ERROR;
+    }
+
+  if (!error_sent)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+  locator_free_copy_area (*copy_area);
+  *copy_area = NULL;
+  *content_ptr = NULL;
+  *content_size = 0;
+
+  return ER_OUT_OF_VIRTUAL_MEMORY;
+}
+
+/*
  * slocator_fetch -
  *
  * return:
@@ -779,7 +823,11 @@ slocator_fetch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int req
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 success != NO_ERROR, &num_objs) != NO_ERROR)
+	{
+	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   else
     {
@@ -877,7 +925,11 @@ slocator_get_class (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 success != NO_ERROR, &num_objs) != NO_ERROR)
+	{
+	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   else
     {
@@ -1018,8 +1070,12 @@ slocator_fetch_all (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   if (copy_area != NULL)
     {
-      num_objs =
-	      locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, (bool) encode_endian);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size,
+				 (bool) encode_endian,
+				 success != NO_ERROR, &num_objs) != NO_ERROR)
+	{
+	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   else
     {
@@ -1136,7 +1192,11 @@ slocator_does_exist (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 doesexist == LC_ERROR, &num_objs) != NO_ERROR)
+	{
+	  doesexist = LC_ERROR;
+	}
     }
   else
     {
@@ -1225,7 +1285,11 @@ slocator_notify_isolation_incons (THREAD_ENTRY *thread_p, unsigned int rid, char
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 success != NO_ERROR, &num_objs) != NO_ERROR)
+	{
+	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   else
     {
@@ -1729,6 +1793,10 @@ slocator_repl_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
    */
 
   num_objs = locator_send_copy_area (reply_copy_area, &reply_content_ptr, &content_size, &desc_ptr, &desc_size, true);
+  if (desc_ptr == NULL)
+    {
+      goto reply_error;
+    }
 
   ptr = or_pack_int (reply, num_objs);
   ptr = or_pack_int (ptr, desc_size);
@@ -2071,7 +2139,11 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 
       if (copy_area != NULL)
 	{
-	  num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+	  if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				     success != NO_ERROR, &num_objs) != NO_ERROR)
+	    {
+	      success = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
       else
 	{
@@ -2224,7 +2296,11 @@ slocator_fetch_all_reference_lockset (THREAD_ENTRY *thread_p, unsigned int rid, 
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 success != NO_ERROR, &num_objs) != NO_ERROR)
+	{
+	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   else
     {
@@ -8520,7 +8596,11 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 allfind != LC_CLASSNAME_EXIST, &num_objs) != NO_ERROR)
+	{
+	  allfind = LC_CLASSNAME_ERROR;
+	}
     }
   else
     {
@@ -8665,7 +8745,11 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
 
       if (copy_area != NULL)
 	{
-	  num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+	  if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				     success != NO_ERROR, &num_objs) != NO_ERROR)
+	    {
+	      success = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
       else
 	{
@@ -9823,7 +9907,10 @@ sprm_server_get_force_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char
   if (area == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size);
-      (void) return_error_to_client (thread_p, rid);
+      if (change_values != NULL)
+	{
+	  (void) return_error_to_client (thread_p, rid);
+	}
       area_size = 0;
     }
   ptr = or_pack_int (reply, area_size);
