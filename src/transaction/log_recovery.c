@@ -3464,6 +3464,7 @@ log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_
       LOG_LSA read_lsa = lsa;
       LOG_LSA next_lsa;
       LOG_REC_SYSOP_END *sysop_end;
+      LOG_REC_COMPENSATE *compensate;
       LOG_REC_UNDOREDO *undoredo = NULL;
       LOG_DATA data;
       VPID vpid;
@@ -3484,7 +3485,35 @@ log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_
 	case LOG_COMPENSATE:
 	  /* skip what a partial rollback undid: its slots may hold other rows since */
 	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_COMPENSATE), &read_lsa, log_page);
-	  next_lsa = ((LOG_REC_COMPENSATE *) (log_page->area + read_lsa.offset))->undo_nxlsa;
+	  compensate = (LOG_REC_COMPENSATE *) (log_page->area + read_lsa.offset);
+	  next_lsa = compensate->undo_nxlsa;
+	  if (compensate->data.rcvindex == RVHF_DELETE)
+	    {
+	      /* An update of a relocated row logs the delete of the old forward record right after the home. A crash in
+	       * a rollback can leave the delete undone and the home not, and the home needs the lsa of the delete: go
+	       * back to the delete, the one record that follows undo_nxlsa in the chain. */
+	      LOG_LSA undone_lsa = rec_header.prev_tranlsa;
+	      LOG_LSA home_lsa = next_lsa;
+
+	      while (LSA_GT (&undone_lsa, &home_lsa))
+		{
+		  LOG_LSA prev_lsa;
+
+		  if (log_page->hdr.logical_pageid != undone_lsa.pageid
+		      && logpb_fetch_page (thread_p, &undone_lsa, LOG_CS_FORCE_USE, log_page) != NO_ERROR)
+		    {
+		      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_2pc_restore_tran_prev_versions");
+		      return;
+		    }
+		  prev_lsa = LOG_GET_LOG_RECORD_HEADER (log_page, &undone_lsa)->prev_tranlsa;
+		  if (LSA_EQ (&prev_lsa, &home_lsa))
+		    {
+		      next_lsa = undone_lsa;
+		      break;
+		    }
+		  undone_lsa = prev_lsa;
+		}
+	    }
 	  break;
 
 	case LOG_SYSOP_END:
