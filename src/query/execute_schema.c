@@ -6625,6 +6625,14 @@ adjust_partition_range (DB_OBJLIST * objs)
       new_range->class_obj = subs->op;
       new_range->min = db_value_copy (&minval);
       new_range->max = db_value_copy (&maxval);
+      if (new_range->min == NULL || new_range->max == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  db_value_free (new_range->min);
+	  db_value_free (new_range->max);
+	  free_and_init (new_range);
+	  break;
+	}
       new_range->next = NULL;
 
       if (ranges == NULL)
@@ -6659,7 +6667,7 @@ adjust_partition_range (DB_OBJLIST * objs)
 	}
     }
 
-  for (rfind = ranges, prev_range = NULL; rfind; rfind = rfind->next)
+  for (rfind = ranges, prev_range = NULL; rfind && error == NO_ERROR; rfind = rfind->next)
     {
       wrtval = NULL;
       if (prev_range == NULL)
@@ -16315,6 +16323,13 @@ exit:
 exit_on_coerce_error:
   if (pt_has_error (parser))
     {
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the value could be coerced */
+	  pt_report_to_ersys (parser, PT_SEMANTIC);
+	  error = er_errid ();
+	  goto exit;
+	}
       /* forget previous one to set the better error */
       pt_reset_error (parser);
     }
@@ -18915,6 +18930,10 @@ pt_node_to_partition_info (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * en
     }
 
   partition->values = db_seq_copy (dbc);
+  if (partition->values == NULL)
+    {
+      goto fail_return;
+    }
 
   if (node->node_type != PT_PARTITION)
     {

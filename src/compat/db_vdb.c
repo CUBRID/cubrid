@@ -4776,7 +4776,10 @@ values_list_to_values_array (PARSER_CONTEXT * parser, PT_NODE * values_list, DB_
 	  db_val = pt_value_to_db (parser, current_value);
 	  if (db_val == NULL)
 	    {
-	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+	      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+		}
 	      err = er_errid ();
 	      goto error_exit;
 	    }

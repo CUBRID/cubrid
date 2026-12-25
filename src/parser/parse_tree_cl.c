@@ -1117,6 +1117,11 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
       PT_JSON_TABLE_COLUMN_INFO *new_col = &new_node->info.json_table_column_info;
       new_col->on_empty.m_default_value = db_value_copy (old_col->on_empty.m_default_value);
       new_col->on_error.m_default_value = db_value_copy (old_col->on_error.m_default_value);
+      if ((new_col->on_empty.m_default_value == NULL && old_col->on_empty.m_default_value != NULL)
+	  || (new_col->on_error.m_default_value == NULL && old_col->on_error.m_default_value != NULL))
+	{
+	  PT_ERRORc (parser, new_node, er_msg ());
+	}
     }
 
   new_node->parser_id = parser->id;

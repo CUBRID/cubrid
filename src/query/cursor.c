@@ -1845,6 +1845,12 @@ cursor_get_tuple_value_list (CURSOR_ID * cursor_id_p, int size, DB_VALUE * value
     {
       if (cursor_get_tuple_value (cursor_id_p, index, value_p) != NO_ERROR)
 	{
+	  /* no caller takes a part of the tuple */
+	  pr_clear_value_array (value_list_p, index);
+	  for (; index < size; index++)
+	    {
+	      db_make_null (&value_list_p[index]);
+	    }
 	  return ER_FAILED;
 	}
 

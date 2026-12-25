@@ -4324,6 +4324,11 @@ pt_db_value_initialize (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * db_
       if (db_json_get_json_from_str (json_body, db_value->data.json.document,
 				     value->info.value.data_value.str->length) != NO_ERROR)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      PT_ERRORc (parser, value, er_msg ());
+	      return (DB_VALUE *) NULL;
+	    }
 	  PT_ERRORmf (parser, value, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_INVALID_JSON,
 		      value->info.value.data_value.str->bytes);
 	  return (DB_VALUE *) NULL;

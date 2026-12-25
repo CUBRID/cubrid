@@ -266,6 +266,7 @@ static const char *pt_class_name (const PT_NODE * type);
 static int pt_set_default_data_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM type, PT_NODE ** dtp);
 static bool pt_is_explicit_coerce_allowed_for_default_value (PARSER_CONTEXT * parser, PT_TYPE_ENUM data_type,
 							     PT_TYPE_ENUM desired_type);
+static void pt_cast_error (PARSER_CONTEXT * parser, PT_NODE * node, PT_TYPE_ENUM type);
 static int pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest,
 				     PT_TYPE_ENUM desired_type, PT_NODE * data_type, bool check_string_precision,
 				     bool implicit_coercion);
@@ -15073,6 +15074,26 @@ pt_evaluate_length_as_varchar (PARSER_CONTEXT * parser, PT_OP_TYPE op, DB_VALUE 
 }
 
 /*
+ * pt_cast_error () - report a value that could not be cast
+ *   return: none
+ *   parser(in): handle to the parser context
+ *   node(in): the node of the value
+ *   type(in): the type of the cast
+ */
+static void
+pt_cast_error (PARSER_CONTEXT * parser, PT_NODE * node, PT_TYPE_ENUM type)
+{
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PT_ERRORc (parser, node, er_msg ());
+      return;
+    }
+
+  PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
+	       pt_short_print (parser, node), pt_show_type_enum (type));
+}
+
+/*
  * pt_evaluate_db_value_expr () - apply op to db_value opds & place it in result
  *   return: 1 if evaluation succeeded, 0 otherwise
  *   parser(in): handle to the parser context
@@ -15542,8 +15563,18 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 
 	    arg1_domain = tp_domain_resolve_value (arg1, &tmp_arg1_domain);
 	    arg2_domain = tp_domain_resolve_value (arg2, &tmp_arg2_domain);
+	    if (arg1_domain == NULL || arg2_domain == NULL)
+	      {
+		PT_ERRORc (parser, (arg1_domain == NULL) ? o1 : o2, er_msg ());
+		return 0;
+	      }
 
 	    target_domain = tp_infer_common_domain (arg1_domain, arg2_domain);
+	    if (target_domain == NULL)
+	      {
+		PT_ERRORc (parser, o1, er_msg ());
+		return 0;
+	      }
 	  }
 	else
 	  {
@@ -15564,8 +15595,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	if (tp_value_cast (src, result, target_domain, false) != DOMAIN_COMPATIBLE)
 	  {
 	    rTyp = pt_db_to_type_enum (target_domain->type->id);
-	    PT_ERRORmf2 (parser, target_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			 pt_short_print (parser, target_node), pt_show_type_enum (rTyp));
+	    pt_cast_error (parser, target_node, rTyp);
 
 	    return 0;
 	  }
@@ -15587,9 +15617,19 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	    arg1_domain = tp_domain_resolve_value (arg1, &tmp_arg1_domain);
 	    arg2_domain = tp_domain_resolve_value (arg2, &tmp_arg2_domain);
 	    arg3_domain = tp_domain_resolve_value (arg3, &tmp_arg3_domain);
+	    if (arg1_domain == NULL || arg2_domain == NULL || arg3_domain == NULL)
+	      {
+		PT_ERRORc (parser, (arg1_domain == NULL) ? o1 : (arg2_domain == NULL) ? o2 : o3, er_msg ());
+		return 0;
+	      }
 
 	    tmp_domain = tp_infer_common_domain (arg1_domain, arg2_domain);
-	    target_domain = tp_infer_common_domain (tmp_domain, arg3_domain);
+	    target_domain = tmp_domain != NULL ? tp_infer_common_domain (tmp_domain, arg3_domain) : NULL;
+	    if (target_domain == NULL)
+	      {
+		PT_ERRORc (parser, o1, er_msg ());
+		return 0;
+	      }
 	  }
 	else
 	  {
@@ -15610,8 +15650,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	if (tp_value_cast (src, result, target_domain, false) != DOMAIN_COMPATIBLE)
 	  {
 	    rTyp = pt_db_to_type_enum (target_domain->type->id);
-	    PT_ERRORmf2 (parser, target_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			 pt_short_print (parser, target_node), pt_show_type_enum (rTyp));
+	    pt_cast_error (parser, target_node, rTyp);
 	    return 0;
 	  }
       }
@@ -18150,6 +18189,11 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	      }
 
 	    target_domain = tp_infer_common_domain (arg1_domain, arg2_domain);
+	    if (target_domain == NULL)
+	      {
+		PT_ERRORc (parser, o1, er_msg ());
+		return 0;
+	      }
 	    rTyp = pt_db_to_type_enum (TP_DOMAIN_TYPE (target_domain));
 	    implicit_coercion = false;
 	  }
@@ -18164,8 +18208,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 
 	if (tp_value_cast (result, result, target_domain, implicit_coercion) != DOMAIN_COMPATIBLE)
 	  {
-	    PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			 pt_short_print (parser, o2), pt_show_type_enum (rTyp));
+	    pt_cast_error (parser, o2, rTyp);
 	    return 0;
 	  }
       }
@@ -19821,8 +19864,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	{
 	  if (tp_value_coerce (arg1, result, domain) != DOMAIN_COMPATIBLE)
 	    {
-	      PT_ERRORmf2 (parser, o1, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			   pt_short_print (parser, o1), pt_show_type_enum (rTyp));
+	      pt_cast_error (parser, o1, rTyp);
 	      return 0;
 	    }
 	}
@@ -19830,8 +19872,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	{
 	  if (tp_value_coerce (arg2, result, domain) != DOMAIN_COMPATIBLE)
 	    {
-	      PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			   pt_short_print (parser, o2), pt_show_type_enum (rTyp));
+	      pt_cast_error (parser, o2, rTyp);
 	      return 0;
 	    }
 	}
@@ -22972,6 +23013,10 @@ pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest
     {
       PT_ERRORmf2 (parser, src, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO,
 		   pt_short_print (parser, src), pt_show_type_enum (desired_type));
+    }
+  else if (err < 0 && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PT_ERRORc (parser, src, er_msg ());
     }
   else if (err < 0 && PT_IS_LOBFILE_TYPE (desired_type) && ER_IS_ES_ERROR (err) && er_errid () == err)
     {
