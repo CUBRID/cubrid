@@ -17629,6 +17629,7 @@ cdc_try_advance_arv_keep_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_st
 	  const bool covers = LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr) && !LSA_ISNULL (&kept_lsa)
 	    && LSA_GE (&keep_lsa, &kept_lsa);
 
+	  std::atomic_thread_fence (std::memory_order_acquire);
 	  return covers && !cdc_Gl.is_arv_keep_changing.load ();
 	}
       thread_sleep (1);
@@ -17679,6 +17680,8 @@ cdc_widen_arv_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * keep_lsa)
     }
 
   cdc_Gl.is_arv_keep_changing = true;
+  /* seen by who sees what changes below (cdc_try_advance_arv_keep_lsa) */
+  std::atomic_thread_fence (std::memory_order_release);
   if (!LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr))
     {
       LSA_COPY (&cdc_Gl.arv_keep_lsa, keep_lsa);
@@ -17766,6 +17769,8 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
     }
 
   cdc_Gl.is_arv_keep_changing = true;
+  /* seen by who sees what changes below (cdc_try_advance_arv_keep_lsa) */
+  std::atomic_thread_fence (std::memory_order_release);
   LSA_COPY (&cdc_Gl.arv_keep_lsa, bundle_start_lsa);
 
   /* Ahead of the check below, so that a session which is not moving the volume still shows up. */
