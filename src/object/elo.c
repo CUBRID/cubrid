@@ -204,16 +204,33 @@ elo_free_structure (DB_ELO * elo)
 }
 
 /*
+ * elo_file_is_missing () - whether the file of an elo cannot be found
+ * return: true if the file cannot be found
+ * elo(in):
+ */
+static bool
+elo_file_is_missing (const DB_ELO * elo)
+{
+  bool is_missing;
+
+  er_stack_push ();
+  is_missing = es_get_file_size (elo->locator) < 0;
+  er_stack_pop ();
+
+  return is_missing;
+}
+
+/*
  * elo_copy () - Create new elo instance and copy the file located by elo.
  * return:
  * elo(in):
  * dest(out):
- * rebind(in): true if elo is the value that the same column of the same row had. When this transaction deleted that
- *             value, dest takes its file back. Otherwise the file belongs to another row, whose table removes its LOB
- *             directory at DROP or TRUNCATE, so a deleted elo is copied and the deletion stays.
+ * reuse_deleted(in): true if elo is the value that the same column of the same row had. When this transaction deleted
+ *                    that value, dest takes its file back. Otherwise the file belongs to another row, whose table
+ *                    removes its LOB directory at DROP or TRUNCATE, so a deleted elo is copied and the deletion stays.
  */
 int
-elo_copy (DB_ELO * elo, DB_ELO * dest, bool rebind)
+elo_copy (DB_ELO * elo, DB_ELO * dest, bool reuse_deleted)
 {
   int ret;
   ES_URI out_uri;
@@ -259,9 +276,11 @@ elo_copy (DB_ELO * elo, DB_ELO * dest, bool rebind)
       ES_URI real_locator;
 
       state = lob_locator_find (elo->locator, real_locator);
-      if (!rebind && (state == LOB_TRANSIENT_DELETED || state == LOB_PERMANENT_DELETED))
+      if (!reuse_deleted
+	  && (state == LOB_PERMANENT_DELETED || (state == LOB_TRANSIENT_DELETED && !elo_file_is_missing (elo))))
 	{
-	  /* copy it as a locator that this transaction did not touch */
+	  /* Copy it as a locator that this transaction did not touch. A missing file cannot be copied; its path is kept
+	   * instead of failing the statement. */
 	  state = LOB_NOT_FOUND;
 	}
       switch (state)
@@ -367,8 +386,9 @@ error_return:
  * src_elo(in): DB_ELO structure representing the original source file.
  * prefix(in): Path prefix to be added to the destination location.
  * dest_elo(out): DB_ELO structure representing the relocated file.
- * rebind(in): whether dest_elo may keep the path of a source made out of this transaction and deleted by it. If not,
- *             the source is copied under the prefix and its deletion stays.
+ * reuse_deleted(in): whether dest_elo may take the file of a source that this transaction deleted: keep its path if
+ *                    the file was made out of this transaction, or move the file if not. Otherwise the source is
+ *                    copied under the prefix and its deletion stays.
  *
  * Note: This function operates similarly to elo_copy (), but with the following differences:
  * 1. It adds a prefix to the destination path.
@@ -376,7 +396,7 @@ error_return:
  * 3. Currently, CUBRID supports only the ES_POSIX type, so only the ES_POSIX case is handled.
  */
 int
-elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo, bool rebind)
+elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo, bool reuse_deleted)
 {
   int ret = NO_ERROR;
   ES_URI out_uri;
@@ -409,9 +429,9 @@ elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo, b
       ES_URI real_locator;
 
       state = lob_locator_find (src_elo->locator, real_locator);
-      if (!rebind && state == LOB_TRANSIENT_DELETED)
+      if (!reuse_deleted && (state == LOB_TRANSIENT_DELETED || state == LOB_PERMANENT_DELETED))
 	{
-	  /* Do not move the file: a rollback restores the row that refers to it. */
+	  /* Do not move the file: a rollback to a savepoint restores the row that refers to it. */
 	  state = LOB_NOT_FOUND;
 	}
       switch (state)

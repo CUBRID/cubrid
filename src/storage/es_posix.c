@@ -949,7 +949,8 @@ es_os_move_file_noreplace_abs (const char *src, const char *dst)
 
   if (link (abs_src_path, abs_dst_path) != 0)
     {
-      if (errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP || errno == EMLINK)
+      if (errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS
+	  || errno == EMLINK)
 	{
 	  return os_rename_file (abs_src_path, abs_dst_path);
 	}

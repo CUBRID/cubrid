@@ -1096,7 +1096,7 @@ static const char *heap_lob_path_relative (const char *path);
 static bool heap_lob_path_is_under (const char *path, const char *dir);
 static bool heap_lob_file_is_missing (const char *path);
 static int heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid,
-					DB_VALUE * dbvalue);
+					DB_VALUE * dbvalue, bool move_deleted);
 static SCAN_CODE heap_attrinfo_transform_columns_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, OR_BUF * buf,
 							  heap_oos_plan_vector * oos_plan,
 							  std::set<int> * incremented_attrids, int offset_size, int header_size,
@@ -16606,24 +16606,27 @@ heap_lob_column_dir (const HFID * hfid, ATTR_ID attrid, char *dir, size_t size)
  *   class_oid(in): class whose column directory keeps the LOB
  *   attrid(in): LOB attribute
  *   dbvalue(in/out): LOB value; points to the copy on success
+ *   move_deleted(in): move the file of a source that this transaction made and deleted, instead of copying it; only
+ *                     for a source that no row refers to
  *
  * Note: The column directory (heap_lob_column_dir ()) is under the LOB base path, which DROP and TRUNCATE remove.
- *       The copy is named after the class. elo_copy_with_prefix () moves a source that this transaction made and
- *       that is transient or deleted, instead of copying it.
+ *       The copy is named after the class. elo_copy_with_prefix () moves a transient source instead of copying it.
  *       A source that is older than this transaction and deleted by it keeps its path only when that is safe: in
  *       this column directory (SET b = b), or outside the LOB base path, which no DROP removes. In the directory of
  *       another table (a trigger that archives old.b) it is copied, or DROP of that table would remove the file. A
  *       missing file cannot be copied and keeps its path, instead of failing the statement.
  */
 static int
-heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid, DB_VALUE * dbvalue)
+heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid, DB_VALUE * dbvalue,
+			     bool move_deleted)
 {
   DB_ELO dest_elo, *elo_p;
   DB_TYPE type = db_value_type (dbvalue);
   char *save_meta_data, *new_meta_data = NULL;
   char lob_path_prefix[PATH_MAX];
   ES_URI real_locator;
-  bool rebind = false;
+  LOB_LOCATOR_STATE state;
+  bool reuse_deleted = false;
   HFID hfid;
   int rv;
 
@@ -16649,17 +16652,22 @@ heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATT
       free_and_init (new_meta_data);
       return rv;
     }
-  if (es_get_type (elo_p->locator) == ES_POSIX
-      && lob_locator_find (elo_p->locator, real_locator) == LOB_TRANSIENT_DELETED)
+  /* only POSIX is supported (elo_copy_with_prefix ()) */
+  state = es_get_type (elo_p->locator) == ES_POSIX ? lob_locator_find (elo_p->locator, real_locator) : LOB_NOT_FOUND;
+  if (state == LOB_PERMANENT_DELETED)
+    {
+      reuse_deleted = move_deleted;
+    }
+  else if (state == LOB_TRANSIENT_DELETED)
     {
       const char *path = ES_POSIX_PATH_POS (elo_p->locator);
 
-      rebind = (heap_lob_path_relative (path) == NULL || heap_lob_path_is_under (path, lob_path_prefix)
-		|| heap_lob_file_is_missing (path));
+      reuse_deleted = (heap_lob_path_relative (path) == NULL || heap_lob_path_is_under (path, lob_path_prefix)
+		       || heap_lob_file_is_missing (path));
     }
   save_meta_data = elo_p->meta_data;
   elo_p->meta_data = new_meta_data;
-  rv = elo_copy_with_prefix (elo_p, lob_path_prefix, &dest_elo, rebind);
+  rv = elo_copy_with_prefix (elo_p, lob_path_prefix, &dest_elo, reuse_deleted);
   free_and_init (elo_p->meta_data);
   elo_p->meta_data = save_meta_data;
 
@@ -17345,7 +17353,7 @@ heap_attrvalue_copy_lob (THREAD_ENTRY * thread_p, const OID * class_oid, HEAP_AT
   rv = heap_lob_owner_class (thread_p, class_oid, &lob_owner_oid);
   if (rv == NO_ERROR)
     {
-      rv = heap_lob_copy_to_column_dir (thread_p, &lob_owner_oid, value->attrid, &value->dbvalue);
+      rv = heap_lob_copy_to_column_dir (thread_p, &lob_owner_oid, value->attrid, &value->dbvalue, false);
     }
 
   /* The purpose of HEAP_WRITTEN_LOBFILE_ATTRVALUE is to avoid reenter this branch. In the first pass,
@@ -18020,7 +18028,7 @@ heap_relocate_workspace_lob_values (THREAD_ENTRY *thread_p, const OID *class_oid
           continue;
         }
 
-      /* elo_copy_with_prefix () moves a deleted source. Only when the entry still names the source itself:
+      /* heap_lob_copy_to_column_dir () moves a deleted source here. Only when the entry still names the source itself:
        * a pinned object flushed again keeps a moved locator whose entry names the column directory copy. */
       bool move_source = false;
       if (state == LOB_PERMANENT_CREATED && heap_lob_path_is_temporary (ES_POSIX_PATH_POS (elo->locator))
@@ -18034,7 +18042,7 @@ heap_relocate_workspace_lob_values (THREAD_ENTRY *thread_p, const OID *class_oid
           move_source = true;
         }
 
-      error = heap_lob_copy_to_column_dir (thread_p, &owner_oid, value->attrid, &value->dbvalue);
+      error = heap_lob_copy_to_column_dir (thread_p, &owner_oid, value->attrid, &value->dbvalue, move_source);
       if (error != NO_ERROR)
         {
           /* the source was not moved; keep it, or commit deletes the file the client object still names */
@@ -28957,7 +28965,7 @@ heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancac
       /* copy it here and mark it HEAP_WRITTEN_LOBFILE_ATTRVALUE, as heap_relocate_workspace_lobs () does: a value
        * marked HEAP_WRITTEN_ATTRVALUE makes the update delete the old value (heap_attrinfo_set_uninitialized ())
        * and copy the new value once more. */
-      error = heap_lob_copy_to_column_dir (thread_p, &attr_info->class_oid, value->attrid, &value->dbvalue);
+      error = heap_lob_copy_to_column_dir (thread_p, &attr_info->class_oid, value->attrid, &value->dbvalue, false);
       if (error != NO_ERROR)
 	{
 	  db_private_free_and_init (thread_p, atts_id);
