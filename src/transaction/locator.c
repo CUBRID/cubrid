@@ -312,6 +312,10 @@ locator_allocate_packed (int packed_size)
   if (packed_area == NULL)
     {
       packed_area = (char *) malloc (packed_size);
+      if (packed_area == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) packed_size);
+	}
     }
 
   return packed_area;
@@ -330,7 +334,14 @@ locator_allocate_packed (int packed_size)
 static char *
 locator_reallocate_packed (char *packed, int packed_size)
 {
-  return (char *) realloc (packed, packed_size);
+  char *new_packed = (char *) realloc (packed, packed_size);
+
+  if (new_packed == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) packed_size);
+    }
+
+  return new_packed;
 }
 
 /*
@@ -1031,6 +1042,7 @@ locator_allocate_lockset (int max_reqobjs, LOCK reqobj_inst_lock, LOCK reqobj_cl
     }
   if (lockset == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
       return NULL;
     }
 
@@ -1704,6 +1716,7 @@ locator_allocate_lockhint (int max_classes, bool quit_on_errors)
     }
   if (lockhint == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
       return NULL;
     }
 

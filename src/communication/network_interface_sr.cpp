@@ -2161,7 +2161,6 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 	  /* the client cannot see its progress without the lockset and would wait for more replies */
 	  if (success == NO_ERROR)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) lockset->packed_size);
 	      (void) return_error_to_client (thread_p, rid);
 	      success = ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
@@ -2171,6 +2170,20 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 	      lockset->packed = NULL;
 	      lockset->packed_size = 0;
 	    }
+	  /* the client does not expect objects in a failed reply */
+	  if (copy_area != NULL)
+	    {
+	      locator_free_copy_area (copy_area);
+	      copy_area = NULL;
+	    }
+	  if (desc_ptr != NULL)
+	    {
+	      free_and_init (desc_ptr);
+	    }
+	  num_objs = 0;
+	  desc_size = 0;
+	  content_ptr = NULL;
+	  content_size = 0;
 	}
 
       packed = lockset->packed;
@@ -2307,7 +2320,6 @@ slocator_fetch_all_reference_lockset (THREAD_ENTRY *thread_p, unsigned int rid, 
 	{
 	  if (success == NO_ERROR)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) packed_size);
 	      (void) return_error_to_client (thread_p, rid);
 	    }
 	  success = ER_FAILED;
@@ -8594,12 +8606,10 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
       /* lock the object common for RR transactions. This is used in ALTER TABLE ADD COLUMN NOT NULL scenarios */
       if (xtran_lock_rep_read (thread_p, (LOCK) lock_rr_tran) != NO_ERROR)
 	{
-	  if (allfind == LC_CLASSNAME_EXIST)
-	    {
-	      (void) return_error_to_client (thread_p, rid);
-	    }
 	  /* the client takes LC_CLASSNAME_EXIST to mean that it holds this lock */
 	  allfind = LC_CLASSNAME_ERROR;
+	  /* even when an error was sent above: this is what rolls back a deadlock victim */
+	  (void) return_error_to_client (thread_p, rid);
 	}
     }
 
@@ -8614,7 +8624,6 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
 	{
 	  if (allfind == LC_CLASSNAME_EXIST)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) packed_size);
 	      (void) return_error_to_client (thread_p, rid);
 	    }
 	  allfind = LC_CLASSNAME_ERROR;
@@ -8794,7 +8803,6 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	  /* the client cannot see its progress without the lockhint and would wait for more replies */
 	  if (success == NO_ERROR)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) lockhint->packed_size);
 	      (void) return_error_to_client (thread_p, rid);
 	      success = ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
@@ -8804,6 +8812,20 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	      lockhint->packed = NULL;
 	      lockhint->packed_size = 0;
 	    }
+	  /* the client does not expect objects in a failed reply */
+	  if (copy_area != NULL)
+	    {
+	      locator_free_copy_area (copy_area);
+	      copy_area = NULL;
+	    }
+	  if (desc_ptr != NULL)
+	    {
+	      free_and_init (desc_ptr);
+	    }
+	  num_objs = 0;
+	  desc_size = 0;
+	  content_ptr = NULL;
+	  content_size = 0;
 	}
 
       packed = lockhint->packed;
