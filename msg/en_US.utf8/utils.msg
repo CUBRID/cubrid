@@ -582,7 +582,7 @@ valid options:\n\
       --data-format=NUMBER    0: text, 1: binary, 2: binary compressed with LZ4; default: 0\n\
       --read-ahead-sectors=NUMBER upper bound of the sectors (64 pages each) the server reads ahead while it reads a table; the server tunes the distance below it; 0: no read-ahead; default: 32 maximum: 32\n\
       --fetcher-count=COUNT   upper bound of the connections of -t that fetch the rows of a table in parallel; only with -C; 0: no bound; default: 0 maximum: 8\n\
-  -t, --thread-count=COUNT    Number of threads that fetch and convert the rows, shared out for each table by its size and the data format; default: 1 maximum: 127\n\
+  -t, --thread-count=COUNT    Number of threads that fetch and convert the rows, shared out for each table by its size and the data format; default: auto by the logical CPUs (1 to 16) maximum: 127\n\
       --enhanced-estimates    Obtaining the exact number of records in the table to unload; default: disabled\n\
   -v, --verbose               enable verbose status messages; default: disabled\n\
       --use-delimiter         use '"' where an identifier begins and ends; default: don't use\n\
