@@ -49,7 +49,6 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
-#include <math.h>
 #endif /* WINDOWS */
 
 #if defined(LINUX)
@@ -103,7 +102,6 @@
 	} while (0)
 
 #define MEMBER_SIZE(TYPE, MEMBER) ((int) sizeof(((TYPE *)0)->MEMBER))
-#define NUM_OF_DIGITS(NUMBER) (int)log10(NUMBER) + 1
 
 #define	ALL_PROXY	-1
 #define	ALL_SHARD	-1
@@ -323,10 +321,14 @@ admin_start_cmd (T_BROKER_INFO * br_info, int br_num, int master_shm_id, bool ac
       char dirpath[PATH_MAX];
 
 #if !defined(WINDOWS)
-      /* prevent the broker from hanging due to an excessively long path socket path length =
-       * sock_path[broker_name].[as_index] */
-      if (strlen (path) + strlen (br_info[i].name) + 1 + NUM_OF_DIGITS (br_info[i].appl_server_max_num) >
-	  MEMBER_SIZE (struct sockaddr_un, sun_path) - 1)
+      /* prevent the broker from hanging due to an excessively long socket path. check the longest names that the CASes and
+       * the shard proxies of the broker use. the name of the broker's own socket (.B) is not longer than them. */
+      ut_get_as_port_name (path, br_info[i].name, br_info[i].appl_server_max_num - 1, BROKER_PATH_MAX);
+      if (ut_is_valid_unix_socket_path (path) && br_info[i].shard_flag == ON)
+	{
+	  ut_get_proxy_port_name (path, br_info[i].name, br_info[i].num_proxy - 1, BROKER_PATH_MAX);
+	}
+      if (!ut_is_valid_unix_socket_path (path))
 	{
 	  snprintf_dots_truncate (admin_err_msg, sizeof (admin_err_msg) - 1, "The socket path is too long (>%d): %s",
 				  MEMBER_SIZE (struct sockaddr_un, sun_path), path);
@@ -757,10 +759,12 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
 
   if (IS_APPL_SERVER_TYPE_CAS (shm_br->br_info[br_index].appl_server))
     {
-      ut_kill_as_process (shm_appl->as_info[as_index].pid, shm_br->br_info[br_index].name, as_index,
-			  shm_appl->shard_flag);
+      /* A CAS that exits on SIGTERM writes pid 0 and UTS_STATUS_RESTART, and the broker may start a new CAS for it
+       * before the kill returns. Leave the socket and pid files to the broker, and once the CAS can no longer
+       * write here, have the broker restart whatever CAS the entry holds. */
+      ut_kill_process (shm_appl->as_info[as_index].pid);
 
-      shm_appl->as_info[as_index].uts_status = UTS_STATUS_BUSY;
+      shm_appl->as_info[as_index].uts_status = UTS_STATUS_RESTART;
       uw_shm_detach (shm_appl);
       uw_shm_detach (shm_br);
       return 0;
@@ -2317,6 +2321,20 @@ admin_conf_change (int master_shm_id, const char *br_name, const char *conf_name
 	}
       br_info_p->statement_pooling = val;
       shm_as_p->statement_pooling = val;
+    }
+  else if (strcasecmp (conf_name, "MULTI_STATEMENT_UNEXECUTED") == 0)
+    {
+      int val;
+
+      val = conf_get_value_multi_stmt_unexecuted (conf_value);
+      if (val < 0)
+	{
+	  sprintf (admin_err_msg, "invalid value : %s", conf_value);
+	  goto set_conf_error;
+	}
+      /* a CAS reads it at each execution, so its connection need not be reset */
+      br_info_p->multi_stmt_unexecuted = (char) val;
+      shm_as_p->multi_stmt_unexecuted = (char) val;
     }
   else if (strcasecmp (conf_name, "JDBC_CACHE") == 0)
     {

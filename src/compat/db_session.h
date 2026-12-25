@@ -23,6 +23,15 @@
 #ifndef _DB_SESSION_H_
 #define _DB_SESSION_H_
 
+/* how the result columns of a compilation compare with the ones the PREPARE reply gave the client */
+typedef enum
+{
+  DB_COLUMNS_NOT_CHECKED = 0,	/* not compared, or nothing to compare with */
+  DB_COLUMNS_NEW_COMPILE,	/* compiled in an execution request and not compared yet */
+  DB_COLUMNS_SAME,
+  DB_COLUMNS_DIFFERENT
+} DB_COLUMN_CHECK;
+
 struct db_session
 {
   char *stage;			/* vector of statements' stage */
@@ -54,6 +63,13 @@ struct db_session
 						 * converts the values into) it takes when it compiles */
   void *stmt_cache_record;	/* malloc'd stmt_cache::privilege_record of a session the statement cache may keep */
   bool stmt_cache_taken;	/* handed out by the statement cache, not executed since (stmt_cache::store::take ()) */
+  DB_COLUMN_CHECK column_check;	/* of this compilation, swapped with it (db_swap_compilation) */
+  unsigned int compile_env_version;	/* db_compile_environment_version () when this compilation was made */
+  bool compiled_before_execution;	/* db_compile_before_execution () compiled the statement for this execution */
+  DB_VALUE *text_values;	/* CBRD-27763: of a text of several statements, the values the driver bound
+				 * (db_push_values): the compilation of a statement may change them in the parser, and
+				 * each statement after it starts from these (db_forget_host_var_positions) */
+  int text_value_count;
 };
 
 #endif /* _DB_SESSION_H_ */

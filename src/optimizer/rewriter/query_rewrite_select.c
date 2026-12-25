@@ -170,6 +170,178 @@ qo_rewrite_select_queries (PARSER_CONTEXT * parser, PT_NODE ** nodep, PT_NODE **
 }
 
 /*
+ * qo_is_rownum_bound () - check if node can bound a ROWNUM comparison copied into another query
+ *   return: true for a numeric literal or a host variable
+ *   node(in):
+ */
+static bool
+qo_is_rownum_bound (const PT_NODE * node)
+{
+  return (PT_IS_HOSTVAR (node) || (PT_IS_VALUE_NODE (node) && PT_IS_NUMERIC_TYPE (node->type_enum)));
+}
+
+/*
+ * qo_has_rownum_in_select () - check if a SELECT of query numbers the rows it reads in its WHERE or select list
+ *   return: true if a SELECT of query, or of its set operation, has ROWNUM or INST_NUM () there
+ *   parser(in):
+ *   query(in):
+ */
+static bool
+qo_has_rownum_in_select (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  switch (query->node_type)
+    {
+    case PT_SELECT:
+      return (pt_has_inst_num (parser, query->info.query.q.select.where)
+	      || pt_has_inst_num (parser, query->info.query.q.select.list));
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      return (qo_has_rownum_in_select (parser, query->info.query.q.union_.arg1)
+	      || qo_has_rownum_in_select (parser, query->info.query.q.union_.arg2));
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_push_rownum_bound_to_derived () - copy an upper bound of a ROWNUM-only WHERE into the ordered derived table it
+ *                                      reads, as its FOR ORDERBY_NUM () term
+ *   return: void
+ *   parser(in):
+ *   query(in/out): SELECT node
+ *
+ * Note: when the query reads only this derived table and its WHERE has only ROWNUM terms, its k-th row is the k-th
+ *       row of the derived table, so the derived table may stop after n rows for an upper bound n, e.g. at an index
+ *       scan which skips its ORDER BY. The terms of the query are kept and only the upper bound is copied, since the
+ *       query numbers the rows again. The derived table has no LIMIT, FOR ORDERBY_NUM () or ROWNUM of its own.
+ *
+ *       select max (v.x) from (select x from t order by x) v where rownum = 1
+ *         => select max (v.x) from (select x from t order by x for orderby_num () <= 1) v where rownum = 1
+ *
+ *       qo_push_limit_to_union () copies the LIMIT of a UNION into its SELECTs in the same way.
+ */
+void
+qo_push_rownum_bound_to_derived (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *spec, *subquery, *term, *arg1, *arg2, *bound = NULL;
+  PT_OP_TYPE op;
+
+  if (!PT_IS_SELECT (query) || query->info.query.q.select.where == NULL)
+    {
+      return;
+    }
+
+  /* NO_PUSH_PRED as in the copy-push of WHERE terms (mq_copypush_sargable_terms_helper ()), and the SELECT of an
+   * UPDATE or DELETE or one with an analytic function, which reads all the rows before ROWNUM, as in the view merge
+   * check (mq_is_pushable_subquery ()) */
+  if ((query->info.query.q.select.hint & PT_HINT_NO_PUSH_PRED) || query->info.query.scan_op_type == S_DELETE
+      || query->info.query.scan_op_type == S_UPDATE || pt_has_analytic (parser, query))
+    {
+      return;
+    }
+
+  /* only one derived table, numbered in the order it is read */
+  spec = query->info.query.q.select.from;
+  if (spec == NULL || spec->next != NULL || spec->info.spec.derived_table_type != PT_IS_SUBQUERY)
+    {
+      return;
+    }
+
+  /* not a subquery folded to a value */
+  subquery = spec->info.spec.derived_table;
+  if (!PT_IS_QUERY (subquery))
+    {
+      return;
+    }
+
+  /* FOR ORDERBY_NUM () needs an ORDER BY; ORDER SIBLINGS BY is not handled, and the QUERY_CACHE hint as in
+   * mq_copypush_sargable_terms_helper (); a LIMIT or FOR ORDERBY_NUM () of its own is kept as qo_add_limit_clause ()
+   * does */
+  if (subquery->info.query.order_by == NULL || subquery->info.query.flag.order_siblings
+      || subquery->info.query.limit != NULL || subquery->info.query.orderby_for != NULL
+      || (PT_IS_SELECT (subquery) && (subquery->info.query.q.select.hint & PT_HINT_QUERY_CACHE)))
+    {
+      return;
+    }
+
+  /* ROWNUM of the derived table numbers its rows in the order they are read, which the bound may change as it may
+   * change the plan; the view merge gives up on it too (mq_is_rownum_only_predicate ()) */
+  if (qo_has_rownum_in_select (parser, subquery))
+    {
+      return;
+    }
+
+  for (term = query->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if (!PT_IS_EXPR_NODE (term) || term->or_next != NULL)
+	{
+	  return;
+	}
+
+      op = term->info.expr.op;
+      arg1 = term->info.expr.arg1;
+      arg2 = term->info.expr.arg2;
+
+      switch (op)
+	{
+	case PT_BETWEEN:
+	  /* ROWNUM BETWEEN low AND high: only high */
+	  if (!PT_IS_INSTNUM (arg1) || !PT_IS_EXPR_NODE_WITH_OPERATOR (arg2, PT_BETWEEN_AND)
+	      || !qo_is_rownum_bound (arg2->info.expr.arg1) || !qo_is_rownum_bound (arg2->info.expr.arg2))
+	    {
+	      return;
+	    }
+	  if (bound == NULL)
+	    {
+	      bound = arg2->info.expr.arg2;
+	    }
+	  break;
+
+	case PT_EQ:
+	case PT_LE:
+	case PT_LT:
+	case PT_GE:
+	case PT_GT:
+	  if (PT_IS_INSTNUM (arg2))
+	    {
+	      /* n > ROWNUM is ROWNUM < n */
+	      op = pt_converse_op (op);
+	      arg2 = arg1;
+	      arg1 = term->info.expr.arg2;
+	    }
+	  if (!PT_IS_INSTNUM (arg1) || !qo_is_rownum_bound (arg2))
+	    {
+	      return;
+	    }
+	  /* ROWNUM < n, = n or <= n stops at n at the latest */
+	  if (bound == NULL && (op == PT_EQ || op == PT_LE || op == PT_LT))
+	    {
+	      bound = arg2;
+	    }
+	  break;
+
+	default:
+	  return;
+	}
+    }
+
+  if (bound == NULL)
+    {
+      return;
+    }
+
+  /* as the LIMIT of an ordered query (pt_eval_type_pre ()); on NULL the query is left as is (qo_rewrite_queries ()) */
+  term = pt_limit_to_numbering_expr (parser, bound, PT_ORDERBY_NUM, false);
+  if (term != NULL)
+    {
+      subquery->info.query.orderby_for = term;
+    }
+}
+
+/*
  * qo_rewrite_index_hints () - Rewrite index hint list, removing useless hints
  *   return: PT_NODE *
  *   parser(in):
@@ -1677,7 +1849,8 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   int i, j;
   int const_order_count, order_move_count;
   bool need_merge_check;
-  bool has_orderbynum_with_groupby;
+  bool keep_one_order;
+  bool having_groupby_num;
   bool is_const_col;
   bool with_rollup;
 
@@ -1690,7 +1863,26 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   /* init */
   const_order_count = order_move_count = 0;
   need_merge_check = false;
-  has_orderbynum_with_groupby = false;
+
+  /* rows numbered after DISTINCT can be moved to neither inst_num () nor groupby_num (), and rows numbered after a
+   * HAVING with groupby_num () cannot be moved to groupby_num (): both bounds would read one counter */
+  keep_one_order = false;
+  having_groupby_num = false;
+  if (node->info.query.order_by != NULL && node->info.query.all_distinct != PT_DISTINCT
+      && node->info.query.q.select.group_by != NULL)
+    {
+      (void) parser_walk_tree (parser, node->info.query.q.select.having, pt_check_groupbynum_pre, NULL,
+			       pt_check_groupbynum_post, &having_groupby_num);
+    }
+  if (node->info.query.order_by != NULL && (node->info.query.all_distinct == PT_DISTINCT || having_groupby_num))
+    {
+      keep_one_order = node->info.query.orderby_for != NULL;
+      if (!keep_one_order)
+	{
+	  (void) parser_walk_tree (parser, node->info.query.q.select.list, pt_check_orderbynum_pre, NULL,
+				   pt_check_orderbynum_post, &keep_one_order);
+	}
+    }
 
   with_rollup = node->info.query.q.select.group_by != NULL && node->info.query.q.select.group_by->flag.with_rollup;
 
@@ -1720,11 +1912,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	  (void) parser_walk_tree (parser, node->info.query.q.select.list, pt_check_orderbynum_pre, NULL,
 				   pt_check_orderbynum_post, &ordbynum_flag);
 
-	  if (ordbynum_flag)
-	    {			/* found orderby_num() in the select list */
-	      has_orderbynum_with_groupby = true;	/* give up */
-	    }
-	  else
+	  if (!ordbynum_flag)
 	    {
 	      need_merge_check = true;	/* mark to checking */
 	    }
@@ -1746,6 +1934,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	      /* clear unnecessary node info */
 	      parser_free_tree (parser, node->info.query.order_by);
 	      node->info.query.order_by = NULL;
+	      PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY);
 	    }
 
 	  need_merge_check = false;	/* clear */
@@ -1796,6 +1985,11 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
       else
 	{
 	  is_const_col = qo_is_constant_order_expr (parser, node->info.query.q.select.where, col);
+	}
+
+      if (is_const_col && keep_one_order && order_prev == NULL && order_next == NULL)
+	{
+	  is_const_col = false;
 	}
 
       if (is_const_col)
@@ -1887,7 +2081,8 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
       /* the second phase, do check with reduced order by */
       if (need_merge_check)
 	{
-	  if (pt_sort_spec_cover (node->info.query.q.select.group_by, node->info.query.order_by))
+	  if (node->info.query.order_by == NULL
+	      || pt_sort_spec_cover (node->info.query.q.select.group_by, node->info.query.order_by))
 	    {
 	      if (qo_reduce_order_by_for (parser, node) != NO_ERROR)
 		{
@@ -1899,6 +2094,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 		  /* clear unnecessary node info */
 		  parser_free_tree (parser, node->info.query.order_by);
 		  node->info.query.order_by = NULL;
+		  PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY);
 		}
 
 	      need_merge_check = false;	/* clear */
@@ -1908,9 +2104,21 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  if (node->info.query.order_by == NULL)
 	    {
-	      /* move orderby_num() to inst_num() */
-	      if (node->info.query.orderby_for)
+	      bool to_groupby_num;
+
+	      to_groupby_num = (node->info.query.q.select.group_by != NULL
+				&& node->info.query.all_distinct != PT_DISTINCT);
+
+	      if (node->info.query.orderby_for && to_groupby_num)
 		{
+		  if (qo_reduce_order_by_for (parser, node) != NO_ERROR)
+		    {
+		      goto exit_on_error;
+		    }
+		}
+	      else if (node->info.query.orderby_for)
+		{
+		  /* move orderby_num() to inst_num() */
 		  PT_NODE *ord_num, *ins_num;
 
 		  ord_num = NULL;
@@ -1956,7 +2164,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 		  parser_free_tree (parser, ord_num);
 		  parser_free_tree (parser, ins_num);
 		}
-	      else if (has_orderbynum_with_groupby == true)
+	      else if (to_groupby_num)
 		{
 		  PT_NODE *ord_num, *grp_num;
 
@@ -3758,7 +3966,7 @@ qo_check_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * qu
 
 	      parser->custom_print = save_custom;	/* restore */
 
-	      if (pt_str_compare (parent_pred_const_str, child_pred_const_str, CASE_INSENSITIVE) == 0)
+	      if (pt_str_compare_print (parent_pred_const_str, child_pred_const_str) == 0)
 		{
 		  break;
 		}
@@ -5430,6 +5638,7 @@ struct qo_gbp_env
   QO_GBP_MASK edge[QO_GBP_MAX_SPECS];	/* tables joined to each by an equality in the WHERE or an ON */
   bool args_null_strict;	/* every aggregate argument is NULL when one of its columns is */
   bool has_groupby_num;		/* groupby_num () counts the groups of the block */
+  QO_GBP_MASK stats_mask;	/* tables whose statistics were compared with those of the server */
 };
 
 typedef struct qo_gbp_walk QO_GBP_WALK;
@@ -5488,7 +5697,8 @@ static PT_NODE *qo_gbp_replace_name_pre (PARSER_CONTEXT * parser, PT_NODE * node
 static PT_NODE *qo_gbp_relocate_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *qo_gbp_transform (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, bool remove_group_by);
 static bool qo_gbp_is_lookup (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, int t);
-static CLASS_STATS *qo_gbp_class_stats (PT_NODE * spec);
+static SM_CLASS *qo_gbp_class_with_stats (QO_GBP_ENV * env, int k);
+static CLASS_STATS *qo_gbp_class_stats (QO_GBP_ENV * env, int k);
 static double qo_gbp_column_ndv (QO_GBP_ENV * env, PT_NODE * name);
 static double qo_gbp_term_selectivity (QO_GBP_ENV * env, PT_NODE * term);
 static double qo_gbp_table_selectivity (PARSER_CONTEXT * parser, QO_GBP_ENV * env, int k);
@@ -7416,21 +7626,54 @@ qo_gbp_is_lookup (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, 
 }
 
 /*
- * qo_gbp_class_stats () - the statistics of the class a spec reads, NULL when it has none
+ * qo_gbp_class_with_stats () - the class table k of the block reads, with its statistics; NULL when it has none
+ *
+ * Note: sm_get_class_with_statistics () asks the server at each call whether the statistics changed, and frees the ones
+ *	 a caller may still hold when they did. The rewrite looks at a table several times, so it asks once for each class
+ *	 and takes the copy that check left afterwards. A copy that was decached since is read again.
  */
-static CLASS_STATS *
-qo_gbp_class_stats (PT_NODE * spec)
+static SM_CLASS *
+qo_gbp_class_with_stats (QO_GBP_ENV * env, int k)
 {
-  DB_OBJECT *classop = NULL;
-  SM_CLASS *smclass;
+  DB_OBJECT *classop = NULL, *other = NULL;
+  SM_CLASS *smclass = NULL;
+  int i;
 
-  PT_SPEC_GET_DB_OBJECT (spec, classop);
+  PT_SPEC_GET_DB_OBJECT (env->specs[k], classop);
   if (classop == NULL)
     {
       return NULL;
     }
 
-  smclass = sm_get_class_with_statistics (classop);
+  for (i = 0; i < env->nspecs; i++)
+    {
+      if (!(env->stats_mask & QO_GBP_BIT (i)))
+	{
+	  continue;
+	}
+      PT_SPEC_GET_DB_OBJECT (env->specs[i], other);
+      if (other == classop)
+	{
+	  if (au_fetch_class (classop, &smclass, AU_FETCH_READ, AU_SELECT) == NO_ERROR && smclass->stats != NULL)
+	    {
+	      return smclass;
+	    }
+	  break;
+	}
+    }
+
+  env->stats_mask |= QO_GBP_BIT (k);
+  return sm_get_class_with_statistics (classop);
+}
+
+/*
+ * qo_gbp_class_stats () - the statistics of the class table k of the block reads, NULL when it has none
+ */
+static CLASS_STATS *
+qo_gbp_class_stats (QO_GBP_ENV * env, int k)
+{
+  SM_CLASS *smclass = qo_gbp_class_with_stats (env, k);
+
   if (smclass == NULL || smclass->stats == NULL || smclass->stats->heap_num_objects <= 0
       || smclass->stats->attr_stats == NULL)
     {
@@ -7451,7 +7694,7 @@ qo_gbp_column_ndv (QO_GBP_ENV * env, PT_NODE * name)
   int k, j, attr_id;
 
   k = qo_gbp_spec_index (env, name->info.name.spec_id);
-  if (k < 0 || (stats = qo_gbp_class_stats (env->specs[k])) == NULL)
+  if (k < 0 || (stats = qo_gbp_class_stats (env, k)) == NULL)
     {
       return 0.0;
     }
@@ -7628,12 +7871,12 @@ qo_gbp_column_histogram (QO_GBP_ENV * env, PT_NODE * name)
       return NULL;
     }
   PT_SPEC_GET_DB_OBJECT (env->specs[k], classop);
-  if (classop == NULL || qo_gbp_class_stats (env->specs[k]) == NULL)
+  if (classop == NULL || qo_gbp_class_stats (env, k) == NULL)
     {
       return NULL;
     }
 
-  smclass = sm_get_class_with_statistics (classop);
+  smclass = qo_gbp_class_with_stats (env, k);
   if (smclass == NULL)
     {
       return NULL;
@@ -7721,7 +7964,7 @@ qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK clo
 	    }
 	  ndv_k = qo_gbp_column_ndv (env, a);
 	  ndv_c = qo_gbp_column_ndv (env, b);
-	  stats = qo_gbp_class_stats (env->specs[k]);
+	  stats = qo_gbp_class_stats (env, k);
 	  if (ndv_k < 1.0 || ndv_c < 1.0 || stats == NULL)
 	    {
 	      /* a table without statistics may be a small one: unknown is taken as no gain, as for C */
@@ -7799,7 +8042,7 @@ qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmas
     {
       if (cmask & QO_GBP_BIT (k))
 	{
-	  stats = qo_gbp_class_stats (env->specs[k]);
+	  stats = qo_gbp_class_stats (env, k);
 	  if (stats == NULL)
 	    {
 	      return false;

@@ -56,11 +56,14 @@
 #include "dbi.h"
 #include "dbtype_def.h"
 #include "porting.h"
+#include "internal_lob_unit.hpp"
 
 #if defined(WINDOWS)
 #include "wintcp.h"
 #endif
 
+void cubrid_log_tracelog (const char *filename, const int line_no, const char *function, bool is_error, int error,
+			  const char *fmt, ...) __attribute__ ((format (printf, 6, 7)));
 #define CUBRID_LOG_WRITE_TRACELOG(msg, ...) \
   do\
     {\
@@ -100,7 +103,8 @@ typedef enum
   DATA_ITEM_TYPE_DDL = 0,
   DATA_ITEM_TYPE_DML,
   DATA_ITEM_TYPE_DCL,
-  DATA_ITEM_TYPE_TIMER
+  DATA_ITEM_TYPE_TIMER,
+  DATA_ITEM_TYPE_LOB_PIECE	/* bytes of an Internal LOB value a DML item before it names; never handed out */
 } DATA_ITEM_TYPE;
 
 CUBRID_LOG_STAGE g_stage = CUBRID_LOG_STAGE_CONFIGURATION;
@@ -138,6 +142,36 @@ int g_log_infos_size = 0;
 
 CUBRID_LOG_ITEM *g_log_items = NULL;
 int g_log_items_count = 0;
+static int g_log_items_capacity = 0;
+
+/* An Internal LOB value a DML item names (CDC_PACK_LOB), put together from the CDC_LOB_PIECE items after the item:
+ * the server sends a value of any size in pieces, and the item hands it out whole. */
+typedef struct cubrid_log_lob_value CUBRID_LOG_LOB_VALUE;
+struct cubrid_log_lob_value
+{
+  char *data;			/* the column data, NUL-terminated: CLOB text, BLOB as X'..' like a bit string */
+  uint64_t length;		/* bytes of data without the NUL */
+  uint64_t plain_length;	/* bytes of the value */
+  uint64_t plain_received;
+  int64_t bit_length;		/* BLOB: its length in bits; -1 for CLOB */
+  bool done;
+};
+
+/* the LOB values the items of the current extraction name, in the order their pieces come */
+static CUBRID_LOG_LOB_VALUE *g_lob_values = NULL;
+static int g_lob_value_count = 0;
+static int g_lob_value_capacity = 0;
+static int g_lob_value_next = 0;	/* the first one still waiting for bytes */
+static char *g_lob_plain = NULL;	/* a decoded unit */
+static int g_lob_plain_size = 0;
+
+/* the replies of the current extraction its items point into, but the one in g_log_infos */
+static char **g_kept_log_infos = NULL;
+static int g_kept_log_infos_count = 0;
+static int g_kept_log_infos_capacity = 0;
+
+/* cubrid_log_make_log_item () returns it for a CDC_LOB_PIECE item, which is no item of the list */
+#define CUBRID_LOG_LOB_PIECE_TAKEN 100
 
 /* extra time to wait for the server's answer to an extraction request beyond the server's own wait */
 #define CUBRID_LOG_EXTRACTION_REPLY_MARGIN_MSEC 1000
@@ -401,8 +435,11 @@ cubrid_log_tracelog (const char *filename, const int line_no, const char *functi
     }
   else
     {
+      size_t len;
+
       gettimeofday (&tv, NULL);
-      snprintf (curr_time + strftime (curr_time, 128, "%m/%d/%y %H:%M:%S", er_tm_p), 255, ".%03ld", tv.tv_usec / 1000);
+      len = strftime (curr_time, sizeof (curr_time), "%m/%d/%y %H:%M:%S", er_tm_p);
+      snprintf (curr_time + len, sizeof (curr_time) - len, ".%03ld", tv.tv_usec / 1000);
     }
 
   if (!is_error)
@@ -669,8 +706,9 @@ cubrid_log_connect_server_internal (char *host, int port, char *dbname)
   if (recv_data == NULL || recv_data_size != sizeof (int))
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
-				 "Failed to receive data from server. recv_data is %s, recv_data_size : %d (should be %d)\n",
-				 recv_data ? "not null" : "null", recv_data_size, sizeof (int));
+				 "Failed to receive data from server. recv_data is %s, "
+				 "recv_data_size : %d (should be %llu)\n",
+				 recv_data ? "not null" : "null", recv_data_size, (unsigned long long) sizeof (int));
     }
 
   reason = ntohl (*(int *) recv_data);
@@ -774,12 +812,13 @@ cubrid_log_send_configurations (void)
     }
 
   request_size += (OR_BIGINT_SIZE * g_extraction_table_count);
+  request_size += OR_INT_SIZE;	/* what this library can do */
 
   a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
   if (a_request == NULL)
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %d)\n",
-				 request_size + MAX_ALIGNMENT);
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %llu)\n",
+				 (unsigned long long) (request_size + MAX_ALIGNMENT));
     }
 
   request = PTR_ALIGN (a_request, MAX_ALIGNMENT);
@@ -802,6 +841,9 @@ cubrid_log_send_configurations (void)
       ptr = or_pack_int64 (ptr, (INT64) g_extraction_table[i]);
     }
 
+  /* this library puts an Internal LOB value together from the pieces the server sends it in */
+  ptr = or_pack_int (ptr, CDC_CLIENT_LOB_IN_PIECES);
+
   request_size = (int) (ptr - request);
 
   if (__gv_cvar.css_send_request_with_data_buffer_with_padding
@@ -822,8 +864,9 @@ cubrid_log_send_configurations (void)
 
   if (recv_data == NULL || recv_data_size != sizeof (int))
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT, "recv_data is %s, receive data size : %d (should be %d)\n",
-				 recv_data ? "not null" : "null", recv_data_size, sizeof (int));
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
+				 "recv_data is %s, receive data size : %d (should be %llu)\n",
+				 recv_data ? "not null" : "null", recv_data_size, (unsigned long long) sizeof (int));
     }
 
   or_unpack_int (recv_data, &reply_code);
@@ -1022,8 +1065,8 @@ cubrid_log_request_challenge (int timeout, CUBRID_LOG_CHALLENGE * challenge)
   a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
   if (a_request == NULL)
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %d)\n",
-				 request_size + MAX_ALIGNMENT);
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %llu)\n",
+				 (unsigned long long) (request_size + MAX_ALIGNMENT));
     }
 
   request = PTR_ALIGN (a_request, MAX_ALIGNMENT);
@@ -1182,8 +1225,8 @@ cubrid_log_send_auth_response (const CUBRID_LOG_CHALLENGE * challenge, const cha
   a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
   if (a_request == NULL)
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %d)\n",
-				 request_size + MAX_ALIGNMENT);
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %llu)\n",
+				 (unsigned long long) (request_size + MAX_ALIGNMENT));
     }
 
   request = PTR_ALIGN (a_request, MAX_ALIGNMENT);
@@ -1413,7 +1456,7 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] timestamp (%lld)\n", *timestamp);
+      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] timestamp (%lld)\n", (long long) *timestamp);
     }
 
   or_pack_int64 (request, (INT64) (*timestamp));
@@ -1470,12 +1513,14 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
     }
   else
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_LSA_NOT_FOUND, "LOG LSA is not found at the time %lld\n", *timestamp);
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_LSA_NOT_FOUND, "LOG LSA is not found at the time %lld\n",
+				 (long long) *timestamp);
     }
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] timestamp (%lld), lsa (%lld | %d)\n", *timestamp, lsa->pageid, lsa->offset);
+      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] timestamp (%lld), lsa (%lld | %d)\n", (long long) *timestamp,
+				 LSA_AS_ARGS (lsa));
     }
 
 cubrid_log_error:
@@ -1570,7 +1615,7 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] lsa (%lld | %d)\n", next_lsa->pageid, next_lsa->offset);
+      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] lsa (%lld | %d)\n", LSA_AS_ARGS (next_lsa));
     }
 
   or_pack_log_lsa (request, next_lsa);
@@ -1614,8 +1659,8 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 	}
       else if (reply_code == ER_CDC_INVALID_LOG_LSA)
 	{
-	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_INVALID_LSA, "Input lsa is not valid (%lld|%d)\n", next_lsa->pageid,
-				     next_lsa->offset);
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_INVALID_LSA,
+				     "Input lsa is not valid (%lld|%d)\n", LSA_AS_ARGS (next_lsa));
 	}
       else
 	{
@@ -1650,7 +1695,7 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
   if (g_trace_log_level == 1)
     {
       CUBRID_LOG_WRITE_TRACELOG ("[MID] extract infos are next_lsa (%lld | %d), num_infos (%d), total_length (%d)\n",
-				 next_lsa->pageid, next_lsa->offset, *num_infos, *total_length);
+				 LSA_AS_ARGS (next_lsa), *num_infos, *total_length);
     }
 
   if (g_log_infos_size < *total_length)
@@ -1661,8 +1706,8 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
       if (tmp_log_infos == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for storing temporary log infos (size : %d)\n",
-				     *total_length + MAX_ALIGNMENT);
+				     "Malloc failed for storing temporary log infos (size : %llu)\n",
+				     (unsigned long long) (*total_length + MAX_ALIGNMENT));
 	}
       else
 	{
@@ -1753,6 +1798,349 @@ cubrid_log_make_ddl (char **data_info, DDL * ddl)
   return CUBRID_LOG_SUCCESS;
 }
 
+/*
+ * cubrid_log_release_lob_values () - Free the LOB values and the kept replies of the last extraction
+ */
+static void
+cubrid_log_release_lob_values (void)
+{
+  int i;
+
+  for (i = 0; i < g_lob_value_count; i++)
+    {
+      free_and_init (g_lob_values[i].data);
+    }
+  g_lob_value_count = 0;
+  g_lob_value_next = 0;
+
+  for (i = 0; i < g_kept_log_infos_count; i++)
+    {
+      free_and_init (g_kept_log_infos[i]);
+    }
+  g_kept_log_infos_count = 0;
+}
+
+static bool
+cubrid_log_lob_pending (void)
+{
+  while (g_lob_value_next < g_lob_value_count && g_lob_values[g_lob_value_next].done)
+    {
+      g_lob_value_next++;
+    }
+  return g_lob_value_next < g_lob_value_count;
+}
+
+static void
+cubrid_log_finish_lob_value (CUBRID_LOG_LOB_VALUE * value)
+{
+  if (value->bit_length >= 0)
+    {
+      /* a binary literal holds a bit a character, a hexadecimal one 4 (cubrid_log_make_lob_value) */
+      const uint64_t digits =
+	(value->bit_length % 4 != 0) ? (uint64_t) value->bit_length : ((uint64_t) value->bit_length + 3) / 4;
+
+      value->data[2 + digits] = '\'';
+      value->data[3 + digits] = '\0';
+    }
+  else
+    {
+      value->data[value->plain_length] = '\0';
+    }
+  value->done = true;
+}
+
+/*
+ * cubrid_log_make_lob_value () - Unpack a LOB value a DML item names (CDC_PACK_LOB) and make the column data its pieces
+ *                                fill
+ *   data(out): the column data
+ *   data_len(out): its length, or -1 when it is over INT_MAX (cubrid_log_get_column_data_length)
+ */
+static int
+cubrid_log_make_lob_value (char **data_info, char **data, int *data_len)
+{
+  char *ptr = *data_info;
+  int is_blob;
+  INT64 logical_length;
+  CUBRID_LOG_LOB_VALUE value;
+  int err_code;
+
+  ptr = or_unpack_int (ptr, &is_blob);
+  ptr = or_unpack_int64 (ptr, &logical_length);
+  *data_info = ptr;
+
+  if (logical_length < 0)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_EXTRACT, "Invalid LOB length (%lld)\n", (long long) logical_length);
+    }
+
+  if (g_lob_value_count == g_lob_value_capacity)
+    {
+      int capacity = g_lob_value_capacity == 0 ? 16 : g_lob_value_capacity * 2;
+      CUBRID_LOG_LOB_VALUE *values =
+	(CUBRID_LOG_LOB_VALUE *) realloc (g_lob_values, sizeof (CUBRID_LOG_LOB_VALUE) * capacity);
+      if (values == NULL)
+	{
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Malloc failed for LOB values (size : %llu)\n",
+				     (unsigned long long) (sizeof (CUBRID_LOG_LOB_VALUE) * capacity));
+	}
+      g_lob_values = values;
+      g_lob_value_capacity = capacity;
+    }
+
+  if (is_blob)
+    {
+      /* as the server writes a BLOB (cdc_put_blob_to_loginfo): X'...', or B'...' when the bit count is not a multiple
+       * of 4, which a hexadecimal literal cannot hold */
+      value.bit_length = logical_length;
+      value.plain_length = ((uint64_t) logical_length + 7) / 8;
+      value.length = 2 + ((logical_length % 4 != 0) ? (uint64_t) logical_length : ((uint64_t) logical_length + 3) / 4)
+	+ 1;
+    }
+  else
+    {
+      value.bit_length = -1;
+      value.plain_length = (uint64_t) logical_length;
+      value.length = (uint64_t) logical_length;
+    }
+  value.plain_received = 0;
+  value.done = false;
+
+  /* one more byte for the NUL, and for the low nibble of a BLOB whose last byte gives one digit */
+  value.data = (char *) malloc ((size_t) value.length + 2);
+  if (value.data == NULL)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Malloc failed for a LOB value (size : %llu)\n",
+				 (unsigned long long) value.length + 2);
+    }
+  if (is_blob)
+    {
+      value.data[0] = (logical_length % 4 != 0) ? 'B' : 'X';
+      value.data[1] = '\'';
+    }
+  if (value.plain_length == 0)
+    {
+      /* an empty value has no piece */
+      cubrid_log_finish_lob_value (&value);
+    }
+
+  g_lob_values[g_lob_value_count++] = value;
+
+  *data = value.data;
+  *data_len = value.length <= (uint64_t) INT_MAX ? (int) value.length : -1;
+
+  return CUBRID_LOG_SUCCESS;
+
+cubrid_log_error:
+
+  return err_code;
+}
+
+/*
+ * cubrid_log_put_lob_bytes () - Put plain bytes of a LOB value in its column data
+ */
+static int
+cubrid_log_put_lob_bytes (CUBRID_LOG_LOB_VALUE * value, const char *plain, int length)
+{
+  static const char hex[] = "0123456789abcdef";
+  int err_code;
+  int i;
+
+  if (value->plain_received + (uint64_t) length > value->plain_length)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_EXTRACT, "LOB pieces longer than the value (%llu)\n",
+				 (unsigned long long) value->plain_length);
+    }
+
+  if (value->bit_length >= 0 && value->bit_length % 4 != 0)
+    {
+      /* B'...': the bits of each byte, most significant first, up to the bit count */
+      uint64_t bit = value->plain_received * 8;
+      char *out = value->data + 2;
+
+      for (i = 0; i < length; i++)
+	{
+	  int j;
+
+	  for (j = 7; j >= 0 && bit < (uint64_t) value->bit_length; j--, bit++)
+	    {
+	      out[bit] = (((unsigned char) plain[i]) >> j) & 1 ? '1' : '0';
+	    }
+	}
+    }
+  else if (value->bit_length >= 0)
+    {
+      char *out = value->data + 2 + value->plain_received * 2;
+
+      for (i = 0; i < length; i++)
+	{
+	  out[i * 2] = hex[((unsigned char) plain[i]) >> 4];
+	  out[i * 2 + 1] = hex[((unsigned char) plain[i]) & 0x0f];
+	}
+    }
+  else
+    {
+      memcpy (value->data + value->plain_received, plain, (size_t) length);
+    }
+  value->plain_received += (uint64_t) length;
+
+  return CUBRID_LOG_SUCCESS;
+
+cubrid_log_error:
+
+  return err_code;
+}
+
+/*
+ * cubrid_log_take_lob_piece () - Take a CDC_LOB_PIECE item into the LOB value waiting for its bytes
+ */
+static int
+cubrid_log_take_lob_piece (char **data_info)
+{
+  char *ptr = *data_info;
+  int value_index, flags, length;
+  const char *bytes;
+  CUBRID_LOG_LOB_VALUE *value;
+  int err_code;
+  int rc;
+
+  ptr = or_unpack_int (ptr, &value_index);
+  ptr = or_unpack_int (ptr, &flags);
+  ptr = or_unpack_int (ptr, &length);
+  bytes = ptr;
+  if (length < 0)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_EXTRACT, "Invalid LOB piece length (%d)\n", length);
+    }
+  *data_info = ptr + length;
+
+  if (flags & CDC_LOB_PIECE_ERROR)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_EXTRACT,
+				 "The server could not read LOB value %d of a DML item. Extract from the same LSA again\n",
+				 value_index);
+    }
+
+  if (!cubrid_log_lob_pending ())
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_EXTRACT, "A LOB piece came for no LOB value\n");
+    }
+  value = &g_lob_values[g_lob_value_next];
+
+  if (flags & CDC_LOB_PIECE_UNITS)
+    {
+      /* whole stored units (internal_lob_unit.hpp), as the server read them from its log */
+      int pos = 0;
+
+      while (pos < length)
+	{
+	  internal_lob_unit_header unit;
+
+	  if (length - pos < INTERNAL_LOB_UNIT_HEADER_SIZE
+	      || !internal_lob_unit_get_header (bytes + pos,
+						(std::int64_t) (value->plain_length - value->plain_received), unit)
+	      || length - pos - INTERNAL_LOB_UNIT_HEADER_SIZE < unit.stored_length)
+	    {
+	      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_EXTRACT, "Invalid LOB unit in a piece\n");
+	    }
+	  pos += INTERNAL_LOB_UNIT_HEADER_SIZE;
+
+	  if (!unit.compressed)
+	    {
+	      rc = cubrid_log_put_lob_bytes (value, bytes + pos, unit.plain_length);
+	    }
+	  else
+	    {
+	      if (g_lob_plain_size < unit.plain_length)
+		{
+		  char *plain = (char *) realloc (g_lob_plain, unit.plain_length);
+		  if (plain == NULL)
+		    {
+		      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Malloc failed for a LOB unit (size : %d)\n",
+						 unit.plain_length);
+		    }
+		  g_lob_plain = plain;
+		  g_lob_plain_size = unit.plain_length;
+		}
+	      if (internal_lob_unit_decode (unit, bytes + pos, g_lob_plain) != NO_ERROR)
+		{
+		  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_EXTRACT, "Failed to decompress a LOB unit\n");
+		}
+	      rc = cubrid_log_put_lob_bytes (value, g_lob_plain, unit.plain_length);
+	    }
+	  if (rc != CUBRID_LOG_SUCCESS)
+	    {
+	      CUBRID_LOG_ERROR_HANDLING (rc, NULL);
+	    }
+	  pos += unit.stored_length;
+	}
+    }
+  else if ((rc = cubrid_log_put_lob_bytes (value, bytes, length)) != CUBRID_LOG_SUCCESS)
+    {
+      CUBRID_LOG_ERROR_HANDLING (rc, NULL);
+    }
+
+  if (flags & CDC_LOB_PIECE_LAST)
+    {
+      if (value->plain_received != value->plain_length)
+	{
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_EXTRACT, "LOB value ended short (%llu of %llu bytes)\n",
+				     (unsigned long long) value->plain_received,
+				     (unsigned long long) value->plain_length);
+	}
+      cubrid_log_finish_lob_value (value);
+      g_lob_value_next++;
+    }
+
+  return CUBRID_LOG_SUCCESS;
+
+cubrid_log_error:
+
+  return err_code;
+}
+
+/*
+ * cubrid_log_get_column_data_length () - The length of a column value of a DML item in bytes, also when it is over
+ *                                        INT_MAX and the item says -1
+ */
+int
+cubrid_log_get_column_data_length (CUBRID_LOG_ITEM * log_item, int is_cond_column, int index, uint64_t * length)
+{
+  DML *dml;
+  char *data;
+  int data_len;
+  int i;
+  int err_code;
+
+  if (log_item == NULL || length == NULL || log_item->data_item_type != DATA_ITEM_TYPE_DML)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_INVALID_OUT_PARAM, "log_item must be a DML item and length not null\n");
+    }
+
+  dml = &log_item->data_item.dml;
+  if (index < 0 || index >= (is_cond_column ? dml->num_cond_column : dml->num_changed_column))
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_INVALID_OUT_PARAM, "index (%d) out of the columns\n", index);
+    }
+  data = is_cond_column ? dml->cond_column_data[index] : dml->changed_column_data[index];
+  data_len = is_cond_column ? dml->cond_column_data_len[index] : dml->changed_column_data_len[index];
+
+  for (i = 0; data != NULL && i < g_lob_value_count; i++)
+    {
+      if (g_lob_values[i].data == data)
+	{
+	  *length = g_lob_values[i].length;
+	  return CUBRID_LOG_SUCCESS;
+	}
+    }
+
+  *length = data_len < 0 ? 0 : (uint64_t) data_len;
+  return CUBRID_LOG_SUCCESS;
+
+cubrid_log_error:
+
+  return err_code;
+}
+
 inline static int
 cubrid_log_make_dml (char **data_info, DML * dml)
 {
@@ -1760,6 +2148,7 @@ cubrid_log_make_dml (char **data_info, DML * dml)
 
   int i, pack_func_code;
   int err_code;
+  int rc;
 
   ptr = *data_info;
 
@@ -1781,8 +2170,8 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       if (dml->changed_column_index == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->changed_column_index (size : %d)\n",
-				     sizeof (int) * dml->num_changed_column);
+				     "Malloc failed for dml->changed_column_index (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_changed_column));
 	}
 
       for (i = 0; i < dml->num_changed_column; i++)
@@ -1794,16 +2183,16 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       if (dml->changed_column_data == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->changed_column_data (size : %d)\n",
-				     sizeof (char *) * dml->num_changed_column);
+				     "Malloc failed for dml->changed_column_data (size : %llu)\n",
+				     (unsigned long long) (sizeof (char *) * dml->num_changed_column));
 	}
 
       dml->changed_column_data_len = (int *) malloc (sizeof (int) * dml->num_changed_column);
       if (dml->changed_column_data_len == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->changed_column_data_len (size : %d)\n",
-				     sizeof (int) * dml->num_changed_column);
+				     "Malloc failed for dml->changed_column_data_len (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_changed_column));
 	}
 
       for (i = 0; i < dml->num_changed_column; i++)
@@ -1870,6 +2259,14 @@ cubrid_log_make_dml (char **data_info, DML * dml)
 	      dml->changed_column_data_len[i] = (int) strlen (dml->changed_column_data[i]);
 	      break;
 
+	    case CDC_PACK_LOB:
+	      if ((rc = cubrid_log_make_lob_value (&ptr, &dml->changed_column_data[i],
+						   &dml->changed_column_data_len[i])) != CUBRID_LOG_SUCCESS)
+		{
+		  CUBRID_LOG_ERROR_HANDLING (rc, NULL);
+		}
+	      break;
+
 	    default:
 	      assert (0);
 
@@ -1885,8 +2282,9 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       dml->cond_column_index = (int *) malloc (sizeof (int) * dml->num_cond_column);
       if (dml->cond_column_index == NULL)
 	{
-	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Malloc failed for dml->cond_column_index (size : %d)\n",
-				     sizeof (int) * dml->num_cond_column);
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
+				     "Malloc failed for dml->cond_column_index (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_cond_column));
 	}
 
       for (i = 0; i < dml->num_cond_column; i++)
@@ -1897,16 +2295,17 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       dml->cond_column_data = (char **) malloc (sizeof (char *) * dml->num_cond_column);
       if (dml->cond_column_data == NULL)
 	{
-	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Malloc failed for dml->cond_column_data (size : %d)\n",
-				     sizeof (char *) * dml->num_cond_column);
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
+				     "Malloc failed for dml->cond_column_data (size : %llu)\n",
+				     (unsigned long long) (sizeof (char *) * dml->num_cond_column));
 	}
 
       dml->cond_column_data_len = (int *) malloc (sizeof (int) * dml->num_cond_column);
       if (dml->cond_column_data_len == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->cond_column_data_len (size : %d)\n",
-				     sizeof (int) * dml->num_cond_column);
+				     "Malloc failed for dml->cond_column_data_len (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_cond_column));
 	}
 
       for (i = 0; i < dml->num_cond_column; i++)
@@ -1972,6 +2371,14 @@ cubrid_log_make_dml (char **data_info, DML * dml)
 	      dml->cond_column_data[i] = ptr;
 	      ptr = or_unpack_string_nocopy (ptr, &dml->cond_column_data[i]);
 	      dml->cond_column_data_len[i] = (int) strlen (dml->cond_column_data[i]);
+	      break;
+
+	    case CDC_PACK_LOB:
+	      if ((rc = cubrid_log_make_lob_value (&ptr, &dml->cond_column_data[i],
+						   &dml->cond_column_data_len[i])) != CUBRID_LOG_SUCCESS)
+		{
+		  CUBRID_LOG_ERROR_HANDLING (rc, NULL);
+		}
 	      break;
 
 	    default:
@@ -2098,6 +2505,16 @@ cubrid_log_make_log_item (char **log_info, CUBRID_LOG_ITEM * log_item)
   ptr = or_unpack_string_nocopy (ptr, &log_item->user);
   ptr = or_unpack_int (ptr, &log_item->data_item_type);
 
+  if (log_item->data_item_type == DATA_ITEM_TYPE_LOB_PIECE)
+    {
+      if ((rc = cubrid_log_take_lob_piece (&ptr)) != CUBRID_LOG_SUCCESS)
+	{
+	  CUBRID_LOG_ERROR_HANDLING (rc, NULL);
+	}
+      *log_info = ptr;
+      return CUBRID_LOG_LOB_PIECE_TAKEN;
+    }
+
   if ((rc = cubrid_log_make_data_item (&ptr, (DATA_ITEM_TYPE) log_item->data_item_type, &log_item->data_item)) !=
       CUBRID_LOG_SUCCESS)
     {
@@ -2115,11 +2532,16 @@ cubrid_log_error:
 
 static int cubrid_log_clear_data_item (DATA_ITEM_TYPE data_item_type, CUBRID_DATA_ITEM * data_item);
 
+/*
+ * cubrid_log_take_reply () - Take the log infos of the reply in g_log_infos: an item goes to g_log_items, a LOB piece
+ *                            into the LOB value it fills
+ *   item_count(in/out): the items of the extraction so far
+ *   has_items(out): whether the reply gave an item, whose data may point into the reply
+ */
 static int
-cubrid_log_make_log_item_list (int num_infos, int total_length, CUBRID_LOG_ITEM ** log_item_list, int *list_size)
+cubrid_log_take_reply (int num_infos, int total_length, int *item_count, bool * has_items)
 {
   char *ptr;
-
   int i;
   int err_code;
   int rc;
@@ -2129,11 +2551,11 @@ cubrid_log_make_log_item_list (int num_infos, int total_length, CUBRID_LOG_ITEM 
       CUBRID_LOG_WRITE_TRACELOG ("[INPUT] num_infos (%d), total_length (%d)\n", num_infos, total_length);
     }
 
+  *has_items = false;
+
   if (num_infos <= 0)
     {
-      *log_item_list = NULL;
-      *list_size = 0;
-      return CUBRID_LOG_SUCCESS_WITH_NO_LOGITEM;
+      return CUBRID_LOG_SUCCESS;
     }
 
   if (total_length <= 0)
@@ -2143,55 +2565,38 @@ cubrid_log_make_log_item_list (int num_infos, int total_length, CUBRID_LOG_ITEM 
 				 total_length);
     }
 
-  if (g_log_items_count < num_infos)
+  if (g_log_items_capacity < *item_count + num_infos)
     {
       CUBRID_LOG_ITEM *tmp_log_items = NULL;
 
-      tmp_log_items = (CUBRID_LOG_ITEM *) realloc ((void *) g_log_items, sizeof (CUBRID_LOG_ITEM) * num_infos);
+      tmp_log_items =
+	(CUBRID_LOG_ITEM *) realloc ((void *) g_log_items, sizeof (CUBRID_LOG_ITEM) * (*item_count + num_infos));
       if (tmp_log_items == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for storing temporary log items (size : %d)\n",
-				     sizeof (CUBRID_LOG_ITEM) * num_infos);
+				     "Malloc failed for storing temporary log items (size : %llu)\n",
+				     (unsigned long long) (sizeof (CUBRID_LOG_ITEM) * (*item_count + num_infos)));
 	}
-      else
-	{
-	  g_log_items = tmp_log_items;
-	}
-
-      g_log_items_count = num_infos;
+      g_log_items = tmp_log_items;
+      g_log_items_capacity = *item_count + num_infos;
     }
 
   ptr = PTR_ALIGN (g_log_infos, MAX_ALIGNMENT);
 
   for (i = 0; i < num_infos; i++)
     {
-      if ((rc = cubrid_log_make_log_item (&ptr, &g_log_items[i])) != CUBRID_LOG_SUCCESS)
+      rc = cubrid_log_make_log_item (&ptr, &g_log_items[*item_count]);
+      if (rc == CUBRID_LOG_SUCCESS)
 	{
-	  int j;
-
-	  for (j = 0; j < i; j++)
-	    {
-	      (void) cubrid_log_clear_data_item ((DATA_ITEM_TYPE) g_log_items[j].data_item_type,
-						 &g_log_items[j].data_item);
-	    }
-
+	  (*item_count)++;
+	  *has_items = true;
+	}
+      else if (rc != CUBRID_LOG_LOB_PIECE_TAKEN)
+	{
 	  CUBRID_LOG_ERROR_HANDLING (rc, NULL);
 	}
 
-      g_log_items[i].next = &g_log_items[i + 1];
-
       ptr = PTR_ALIGN (ptr, MAX_ALIGNMENT);
-    }
-
-  g_log_items[num_infos - 1].next = NULL;
-
-  *log_item_list = g_log_items;
-  *list_size = num_infos;
-
-  if (g_trace_log_level == 1)
-    {
-      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] list_size (%d)\n", *list_size);
     }
 
   return CUBRID_LOG_SUCCESS;
@@ -2207,11 +2612,18 @@ cubrid_log_error:
  *   lsa(in/out):
  *   log_item_list(out):
  *   list_size(out):
+ *
+ * NOTE: An item that names Internal LOB values is handed out once their bytes, which follow it in pieces, are all
+ *       in: the extraction asks the server again until then, and the lsa it gives back is past the item only then.
  */
 int
 cubrid_log_extract (uint64_t * lsa, CUBRID_LOG_ITEM ** log_item_list, int *list_size)
 {
   int num_infos, total_length;
+  int item_count = 0;
+  bool has_items;
+  bool released = false;
+  int i;
   int err_code;
   int rc;
 
@@ -2232,28 +2644,61 @@ cubrid_log_extract (uint64_t * lsa, CUBRID_LOG_ITEM ** log_item_list, int *list_
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] current stage (%d), lsa (%lld)\n", g_stage, *lsa);
+      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] current stage (%d), lsa (%lld)\n", g_stage, (long long) *lsa);
     }
+
+  /* the items of the last extraction go with their LOB values and the replies they point into */
+  cubrid_log_release_lob_values ();
+  released = true;
 
   memcpy (&g_next_lsa, lsa, sizeof (LOG_LSA));
 
-  rc = cubrid_log_extract_internal (&g_next_lsa, &num_infos, &total_length);
+  do
+    {
+      rc = cubrid_log_extract_internal (&g_next_lsa, &num_infos, &total_length);
 
-  if (rc != CUBRID_LOG_SUCCESS && rc != CUBRID_LOG_SUCCESS_WITH_NO_LOGITEM)
-    {
-      CUBRID_LOG_ERROR_HANDLING (rc, NULL);
-    }
+      if (rc != CUBRID_LOG_SUCCESS && rc != CUBRID_LOG_SUCCESS_WITH_NO_LOGITEM)
+	{
+	  CUBRID_LOG_ERROR_HANDLING (rc, NULL);
+	}
 
-  if (rc == CUBRID_LOG_SUCCESS_WITH_NO_LOGITEM)
-    {
-      *log_item_list = NULL;
-      *list_size = 0;
+      if (rc == CUBRID_LOG_SUCCESS)
+	{
+	  if ((rc = cubrid_log_take_reply (num_infos, total_length, &item_count, &has_items)) != CUBRID_LOG_SUCCESS)
+	    {
+	      CUBRID_LOG_ERROR_HANDLING (rc, NULL);
+	    }
+
+	  if (has_items && cubrid_log_lob_pending ())
+	    {
+	      /* the items point into this reply: keep it, and take the next one in another buffer */
+	      if (g_kept_log_infos_count == g_kept_log_infos_capacity)
+		{
+		  int capacity = g_kept_log_infos_capacity == 0 ? 4 : g_kept_log_infos_capacity * 2;
+		  char **kept = (char **) realloc (g_kept_log_infos, sizeof (char *) * capacity);
+		  if (kept == NULL)
+		    {
+		      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Malloc failed for keeping a reply\n");
+		    }
+		  g_kept_log_infos = kept;
+		  g_kept_log_infos_capacity = capacity;
+		}
+	      g_kept_log_infos[g_kept_log_infos_count++] = g_log_infos;
+	      g_log_infos = NULL;
+	      g_log_infos_size = 0;
+	    }
+	}
     }
-  else if ((rc = cubrid_log_make_log_item_list (num_infos, total_length, log_item_list, list_size)) !=
-	   CUBRID_LOG_SUCCESS && rc != CUBRID_LOG_SUCCESS_WITH_NO_LOGITEM)
+  while (cubrid_log_lob_pending ());
+
+  for (i = 0; i < item_count; i++)
     {
-      CUBRID_LOG_ERROR_HANDLING (rc, NULL);
+      g_log_items[i].next = (i + 1 < item_count) ? &g_log_items[i + 1] : NULL;
     }
+  g_log_items_count = item_count;
+
+  *log_item_list = item_count > 0 ? g_log_items : NULL;
+  *list_size = item_count;
 
   memcpy (lsa, &g_next_lsa, sizeof (uint64_t));
 
@@ -2261,12 +2706,22 @@ cubrid_log_extract (uint64_t * lsa, CUBRID_LOG_ITEM ** log_item_list, int *list_
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] lsa (%lld), list_size (%d)\n", *lsa, *list_size);
+      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] lsa (%lld), list_size (%d)\n", (long long) *lsa, *list_size);
     }
 
   return CUBRID_LOG_SUCCESS;
 
 cubrid_log_error:
+
+  if (released)
+    {
+      for (i = 0; i < item_count; i++)
+	{
+	  (void) cubrid_log_clear_data_item ((DATA_ITEM_TYPE) g_log_items[i].data_item_type, &g_log_items[i].data_item);
+	}
+      g_log_items_count = 0;
+      cubrid_log_release_lob_values ();
+    }
 
   return err_code;
 }
@@ -2356,6 +2811,9 @@ cubrid_log_clear_log_item (CUBRID_LOG_ITEM * log_item_list)
     }
 
   g_log_items_count = 0;
+
+  /* the LOB values the items named, and the replies they pointed into */
+  cubrid_log_release_lob_values ();
 
   return CUBRID_LOG_SUCCESS;
 
@@ -2475,6 +2933,14 @@ cubrid_log_reset_globals (void)
     }
 
   g_log_infos_size = 0;
+
+  cubrid_log_release_lob_values ();
+  free_and_init (g_lob_values);
+  g_lob_value_capacity = 0;
+  free_and_init (g_kept_log_infos);
+  g_kept_log_infos_capacity = 0;
+  free_and_init (g_lob_plain);
+  g_lob_plain_size = 0;
 
   return CUBRID_LOG_SUCCESS;
 }

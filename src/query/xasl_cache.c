@@ -264,13 +264,16 @@ static LF_ENTRY_DESCRIPTOR xcache_Entry_descriptor = {
   (MAX ((int) (2 * XCACHE_CLEANUP_RATIO * (capacity)), XCACHE_CLEANUP_MIN_NUM_ENTRIES))
 
 
-/* Recompile threshold */
-#define XCACHE_RT_TIMEDIFF_IN_SEC	360	/* 10 minutes */
-#define XCACHE_RT_MAX_THRESHOLD		10000	/* 10k pages */
-#define XCACHE_RT_FACTOR		10	/* 10x or 0.1x cardinal change */
-#define XCACHE_RT_CLASS_STAT_NEED_UPDATE(class_pages,heap_pages) \
-  (((class_pages) < 100 && (((heap_pages) * 2 < (class_pages)) || ((heap_pages) > (class_pages) * 2))) \
-   || ((heap_pages) < (class_pages) * 0.8f) || ((heap_pages) > (class_pages) * 1.2f))
+/* Recompile threshold: a plan is made again when the statistics say that a class it reads has changed by more than a
+ * fifth since the plan was compiled, plus the minimum, so that a small class does not count for a few rows or pages.
+ * PostgreSQL's autovacuum analyzes a table again, which invalidates the plans that read it, at a tenth and 50 rows
+ * (autovacuum_analyze_scale_factor, autovacuum_analyze_threshold), and Oracle takes the statistics of a table for stale
+ * at a tenth (STALE_PERCENT). A fifth is less often than these: a query that has plan variants compiles all of them
+ * again, and a smaller change seldom makes another plan better. */
+#define XCACHE_RT_TIMEDIFF_IN_SEC	360	/* an entry is checked once in 6 minutes at most */
+#define XCACHE_RT_CHANGE_RATIO		0.2
+#define XCACHE_RT_MIN_ROWS		50
+#define XCACHE_RT_MIN_PAGES		10
 
 /* Logging macro's */
 #define xcache_check_logging() (xcache_Log = prm_get_bool_value (PRM_ID_XASL_CACHE_LOGGING))
@@ -335,7 +338,9 @@ static bool xcache_entry_set_request_recompile_flag (THREAD_ENTRY * thread_p, XA
 static void xcache_clone_decache (THREAD_ENTRY * thread_p, XASL_CLONE * xclone, XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_cleanup (THREAD_ENTRY * thread_p);
 static BH_CMP_RESULT xcache_compare_cleanup_candidates (const void *left, const void *right, BH_CMP_ARG ignore_arg);
+static int xcache_get_class_size (THREAD_ENTRY * thread_p, OID * class_oid, int *npages, INT64 * nrows);
 static bool xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
+static bool xcache_remove_query (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_invalidate_entries (THREAD_ENTRY * thread_p,
 				       bool (*invalidate_check) (XASL_CACHE_ENTRY *, const void *), const void *arg);
 static INT32 xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry);
@@ -1079,6 +1084,10 @@ xcache_hash_key (void *key, int hash_table_size)
  *     The xcache_insert loop then proceeds to inserts the new recompiled entry (xcache_find_sha1 ignores the
  *     existing entry), and afterwards marks the old entry as XCACHE_ENTRY_WAS_RECOMPILED.
  *     After last unfix, the state is translated to XCACHE_ENTRY_MARK_DELETED, and then deleted.
+ *
+ * A query that has bind-value plan variants (bind_variant.h) is not recompiled in place: step 2 removes its base entry
+ * and all its variants (xcache_remove_query), the prepare_query of step 3 finds no entry, and the query starts over
+ * with a new base entry, whose time_stored is its own.
  */
 int
 xcache_find_sha1 (THREAD_ENTRY * thread_p, const SHA1Hash * sha1, const XASL_CACHE_SEARCH_MODE search_mode,
@@ -1273,14 +1282,14 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
       if (lock_result != LK_GRANTED)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);
-	  xcache_unfix (thread_p, *xcache_entry);
-	  *xcache_entry = NULL;
 	  xcache_log ("could not get cache entry because lock on oid failed: \n"
 		      XCACHE_LOG_ENTRY_TEXT ("entry")
 		      XCACHE_LOG_ENTRY_OBJECT_TEXT ("object that could not be locked")
 		      XCACHE_LOG_TRAN_TEXT,
 		      XCACHE_LOG_ENTRY_ARGS (*xcache_entry),
 		      XCACHE_LOG_ENTRY_OBJECT_ARGS (*xcache_entry, oid_index), XCACHE_LOG_TRAN_ARGS (thread_p));
+	  xcache_unfix (thread_p, *xcache_entry);
+	  *xcache_entry = NULL;
 
 	  goto error;
 	}
@@ -1591,12 +1600,12 @@ xcache_entry_mark_deleted (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_en
 	}
       if (cache_flag & XCACHE_ENTRY_TO_BE_RECOMPILED)
 	{
-	  /* Somebody is compiling the entry? I think the locks have been messed up. */
-	  xcache_log_error ("tried to mark entry as deleted, but it was marked as to be recompiled: \n"
-			    XCACHE_LOG_ENTRY_TEXT ("entry") XCACHE_LOG_TRAN_TEXT,
-			    XCACHE_LOG_ENTRY_ARGS (xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
-	  assert (false);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  /* Somebody is compiling the entry. A DDL does not get here, for its lock on the class, but one who removes
+	   * the entries of a query (xcache_remove_by_sha1, xcache_remove_query) holds no lock. The recompiler retires the
+	   * entry. */
+	  xcache_log ("tried to mark entry as deleted, but it was marked as to be recompiled: \n"
+		      XCACHE_LOG_ENTRY_TEXT ("entry") XCACHE_LOG_TRAN_TEXT,
+		      XCACHE_LOG_ENTRY_ARGS (xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
 	  return false;
 	}
 
@@ -1798,6 +1807,19 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	  related_objects[index].oid = class_oids[index];
 	  related_objects[index].lock = (LOCK) class_locks[index];
 	  related_objects[index].tcard = tcards[index];
+	  related_objects[index].nrows = 0;
+	  if (tcards[index] >= 0)
+	    {
+	      /* The recompile threshold compares the statistics of the server with these. The client's number is of the
+	       * statistics it holds, which it does not read again for a class the optimizer does not look at (a table a
+	       * FK join elimination removed): the plan would be taken for outdated at every check. */
+	      error_code = xcache_get_class_size (thread_p, &related_objects[index].oid, &related_objects[index].tcard,
+						  &related_objects[index].nrows);
+	      if (error_code != NO_ERROR)
+		{
+		  goto error;
+		}
+	    }
 	}
     }
 
@@ -1918,26 +1940,8 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	       * xcache_entry_free clears the list cache of every entry that still owns a hash
 	       * table, so the old entry has to let go of it.
 	       */
-	      if (to_be_recompiled->list_ht_no >= 0)
-		{
-		  assert ((*xcache_entry)->list_ht_no == -1);
-		  (*xcache_entry)->list_ht_no = to_be_recompiled->list_ht_no;
-		  to_be_recompiled->list_ht_no = -1;
+	      qfile_move_list_cache (thread_p, to_be_recompiled, *xcache_entry);
 
-		  /* The cached results' back-pointers (xcache_entry, query_string) still
-		   * reference the entry being recompiled; they are set only at creation
-		   * (qfile_add_list_cache_entry) and the old entry is about to be freed --
-		   * without the reassignment every one of them dangles, and the eviction
-		   * path would write through them into recycled memory. */
-		  if (qfile_reassign_list_cache_owner (thread_p, (*xcache_entry)->list_ht_no, *xcache_entry)
-		      != NO_ERROR)
-		    {
-		      /* could not re-point the results: drop them instead of leaving
-		       * dangling owners */
-		      (void) qfile_clear_list_cache (thread_p, *xcache_entry, true);
-		      (*xcache_entry)->list_ht_no = -1;
-		    }
-		}
 	      /* Hand the plan variants over too (bind_variant.h). The new entry inherits the old one's
 	       * time_stored, so it is the same generation: the variant keys and numbers clients hold
 	       * still name it, and an empty directory would hand those numbers out again for plans
@@ -2002,16 +2006,14 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	  cache_flag = (*xcache_entry)->xasl_id.cache_flag;
 	  if (cache_flag & XCACHE_ENTRY_MARK_DELETED)
 	    {
-	      /* Deleted? We certainly did not expect. */
-	      assert (false);
-	      xcache_log_error ("(recompile) entry is marked as deleted: \n"
-				XCACHE_LOG_ENTRY_TEXT ("entry") XCACHE_LOG_TRAN_TEXT,
-				XCACHE_LOG_ENTRY_ARGS (*xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
+	      /* Somebody who holds no lock on the classes (xcache_remove_by_sha1, xcache_remove_query) deleted the entry
+	       * after we found it. There is nothing to recompile: loop again to insert ours. */
+	      xcache_log ("(recompile) entry is marked as deleted: \n"
+			  XCACHE_LOG_ENTRY_TEXT ("entry") XCACHE_LOG_TRAN_TEXT,
+			  XCACHE_LOG_ENTRY_ARGS (*xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
 	      xcache_unfix (thread_p, *xcache_entry);
 	      *xcache_entry = NULL;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
-	      error_code = ER_QPROC_INVALID_XASLNODE;
-	      goto error;
+	      break;
 	    }
 	  if (cache_flag & (XCACHE_ENTRY_TO_BE_RECOMPILED | XCACHE_ENTRY_WAS_RECOMPILED))
 	    {
@@ -2413,15 +2415,118 @@ xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *ar
 }
 
 /*
- * xcache_remove_by_sha1 () - Remove XASL cache entries by sha1.
+ * xcache_entry_print_query_sha1 () - Print the sha1 that the base entry and the bind-value plan variants of one query
+ *				      have in common.
+ *
+ * return	     : Void.
+ * xcache_entry (in) : XASL cache entry.
+ * sha1_query (out)  : sha1 string, 45 bytes.
+ *
+ * A variant is a cache entry of its own. Its hash text is that of the query with the variant key in it (see
+ * do_append_bind_variant_key), so the hash text without the key has the sha1 of the base entry. Any other entry has its
+ * own sha1 here.
+ */
+static void
+xcache_entry_print_query_sha1 (XASL_CACHE_ENTRY * xcache_entry, char *sha1_query)
+{
+  const char *text, *key, *next, *key_tail;
+  char *query_text;
+  size_t head_len, tail_len;
+  SHA1Hash query_hash;
+
+  assert (xcache_entry != NULL);
+  assert (sha1_query != NULL);
+
+  sprintf (sha1_query, "%08x %08x %08x %08x %08x", SHA1_AS_ARGS (&xcache_entry->xasl_id.sha1));
+
+  text = xcache_entry->sql_info.sql_hash_text;
+  if (text == NULL)
+    {
+      return;
+    }
+
+  /* The key is the last one in the text, and only the share key of the query may follow it: a string of the query may
+   * look like a key. */
+  key = NULL;
+  for (next = strstr (text, BIND_VARIANT_KEY_HEAD); next != NULL; next = strstr (next + 1, BIND_VARIANT_KEY_HEAD))
+    {
+      key = next;
+    }
+  if (key == NULL)
+    {
+      return;
+    }
+  key_tail = strstr (key + strlen (BIND_VARIANT_KEY_HEAD), BIND_VARIANT_KEY_TAIL);
+  if (key_tail == NULL)
+    {
+      return;
+    }
+  key_tail += strlen (BIND_VARIANT_KEY_TAIL);
+  if (key_tail[0] != '\0'
+      && (strncmp (key_tail, SHARE_KEY_HEAD, strlen (SHARE_KEY_HEAD)) != 0 || strchr (key_tail, '\'') != NULL))
+    {
+      /* a closing quote after it: it is in a string of the query */
+      return;
+    }
+
+  /* the text before the key and the text after it (the share key of the query, if any) are the text of the query */
+  head_len = key - text;
+  tail_len = strlen (key_tail);
+  query_text = (char *) malloc (head_len + tail_len + 1);
+  if (query_text == NULL)
+    {
+      /* the entry is taken by its own sha1 only */
+      return;
+    }
+  memcpy (query_text, text, head_len);
+  memcpy (query_text + head_len, key_tail, tail_len + 1);
+
+  if (SHA1Compute ((const unsigned char *) query_text, head_len + tail_len, &query_hash) == NO_ERROR)
+    {
+      sprintf (sha1_query, "%08x %08x %08x %08x %08x", SHA1_AS_ARGS (&query_hash));
+    }
+  else
+    {
+      er_clear ();
+    }
+  free_and_init (query_text);
+}
+
+/*
+ * xcache_entry_is_of_query_sha1 () - Is XASL cache entry the base entry or a bind-value plan variant of the query.
+ *
+ * return	     : True if entry is of the query, false otherwise.
+ * xcache_entry (in) : XASL cache entry.
+ * arg (in)	     : sha1 string of the query (see xcache_entry_print_query_sha1).
+ */
+static bool
+xcache_entry_is_of_query_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *arg)
+{
+  char sha1_query[45];
+
+  assert (arg != NULL);
+
+  xcache_entry_print_query_sha1 (xcache_entry, sha1_query);
+  return strncmp (sha1_query, (const char *) arg, strlen (sha1_query)) == 0;
+}
+
+/*
+ * xcache_remove_by_sha1 () - Remove all XASL cache entries of the query that has an entry with the sha1.
  *
  * return	 : Void.
  * thread_p (in) : Thread entry.
- * oid (in)	 : Object ID.
+ * sha1 (in)	 : sha1 string, of the base entry of the query or of any of its bind-value plan variants.
+ *
+ * The entries are told by their own text and not by a base entry or by its variant directory: the variants of every
+ * generation of the query are removed, whether or not their base entry is still in the cache.
  */
 void
 xcache_remove_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1)
 {
+  XASL_CACHE_ENTRY *xcache_entry = NULL;
+  char sha1_query[45];
+  bool found = false;
+
   if (!xcache_Enabled)
     {
       return;
@@ -2430,7 +2535,63 @@ xcache_remove_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1)
   xcache_check_logging ();
 
   xcache_log ("remove entries: \n" "\t sha1 = %s \n" XCACHE_LOG_TRAN_TEXT, sha1, XCACHE_LOG_TRAN_ARGS (thread_p));
-  xcache_invalidate_entries (thread_p, xcache_entry_is_related_to_sha1, (void *) sha1);
+
+  /* The sha1 may be that of a variant: find the query it belongs to. Entries of the same sha1 have the same text, so it
+   * does not matter which one is found, nor whether it is replaced before the removal. */
+  {
+    xcache_hashmap_iterator iter = { thread_p, xcache_Hashmap };
+
+    while ((xcache_entry = iter.iterate ()) != NULL)
+      {
+	if (!found && xcache_entry_is_related_to_sha1 (xcache_entry, sha1))
+	  {
+	    xcache_entry_print_query_sha1 (xcache_entry, sha1_query);
+	    found = true;
+	  }
+      }
+  }
+
+  /* without such an entry, the sha1 may still be that of a base entry that left the cache before its variants */
+  xcache_invalidate_entries (thread_p, xcache_entry_is_of_query_sha1, found ? sha1_query : sha1);
+}
+
+/*
+ * xcache_remove_query () - Remove the base entry of a query and its bind-value plan variants, given any one of them.
+ *
+ * return	     : False if the query has no plan variants: nothing is removed. True if its entries are gone.
+ * thread_p (in)     : Thread entry.
+ * xcache_entry (in) : XASL cache entry, fixed by the caller.
+ *
+ * The next one to prepare the query inserts a base entry of another generation (time_stored), and the variants are
+ * learned again. A client that holds an XASL_ID of the removed generation fails to find its entry and starts over too
+ * (db_bind_variant_restart).
+ *
+ * An entry somebody is recompiling at this moment stays, replaced by one compiled now. If it is the base entry, the
+ * query keeps its generation and its variant numbers, and only the plans of the variants are compiled again.
+ */
+static bool
+xcache_remove_query (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
+{
+  char sha1_query[45];
+
+  if (ATOMIC_INC_32 (&xcache_entry->xasl_id.cache_flag, 0) & XCACHE_ENTRY_MARK_DELETED)
+    {
+      /* Somebody removed it since the caller found it. What the cache has now may be the next generation. */
+      return true;
+    }
+
+  xcache_entry_print_query_sha1 (xcache_entry, sha1_query);
+  if (xcache_entry->bind_dir == NULL && xcache_entry_is_related_to_sha1 (xcache_entry, sha1_query))
+    {
+      /* a base entry, and no variants */
+      return false;
+    }
+
+  xcache_log ("remove a query and its plan variants: \n"
+	      XCACHE_LOG_ENTRY_TEXT ("entry") XCACHE_LOG_TRAN_TEXT,
+	      XCACHE_LOG_ENTRY_ARGS (xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
+  xcache_invalidate_entries (thread_p, xcache_entry_is_of_query_sha1, sha1_query);
+  return true;
 }
 
 /*
@@ -3048,12 +3209,62 @@ xcache_compare_cleanup_candidates (const void *left, const void *right, BH_CMP_A
 }
 
 /*
+ * xcache_get_class_size () - Get the size of a class from its statistics.
+ *
+ * return	  : Error code.
+ * thread_p (in)  : Thread entry.
+ * class_oid (in) : Class OID.
+ * npages (out)	  : Heap pages, 1 at least, as clients get it; XASL_CLASS_NO_TCARD if the class has no heap.
+ * nrows (out)	  : Rows.
+ */
+static int
+xcache_get_class_size (THREAD_ENTRY * thread_p, OID * class_oid, int *npages, INT64 * nrows)
+{
+  CLS_INFO *cls_info_p = catalog_get_class_info (thread_p, class_oid, NULL);
+
+  if (cls_info_p == NULL)
+    {
+      int error_code;
+
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  if (HFID_IS_NULL (&cls_info_p->ci_hfid))
+    {
+      *npages = XASL_CLASS_NO_TCARD;
+      *nrows = 0;
+    }
+  else
+    {
+      *npages = MAX (cls_info_p->ci_tot_pages, 1);
+      *nrows = cls_info_p->ci_tot_objects;
+    }
+  catalog_free_class_info_and_init (cls_info_p);
+  return NO_ERROR;
+}
+
+/*
+ * xcache_is_size_changed () - Has a size changed so much that the plans made for it are to be made again.
+ */
+static bool
+xcache_is_size_changed (INT64 compiled, INT64 current, int min_change)
+{
+  INT64 change = (current > compiled) ? current - compiled : compiled - current;
+
+  return (double) change > min_change + XCACHE_RT_CHANGE_RATIO * (double) compiled;
+}
+
+/*
  * xcache_check_recompilation_threshold () - Check if one of the related classes suffered big changes and if we should
  *					     try to recompile the query.
  *
  * return	     : True to recompile query, false otherwise.
  * thread_p (in)     : Thread entry.
  * xcache_entry (in) : XASL cache entry.
+ *
+ * The sizes are those of the statistics, so a change counts once UPDATE STATISTICS has seen it: a plan compiled before
+ * that would be made from the same statistics again.
  */
 static bool
 xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
@@ -3061,9 +3272,6 @@ xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY 
   INT64 save_secs = xcache_entry->time_last_rt_check;
   struct timeval crt_time;
   int relobj;
-  CLS_INFO *cls_info_p = NULL;
-  int npages;
-  bool recompile = false;
 
   (void) gettimeofday (&crt_time, NULL);
   if ((INT64) crt_time.tv_sec - xcache_entry->time_last_rt_check < XCACHE_RT_TIMEDIFF_IN_SEC)
@@ -3088,62 +3296,38 @@ xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY 
 
   for (relobj = 0; relobj < xcache_entry->n_related_objects; relobj++)
     {
-      if (xcache_entry->related_objects[relobj].tcard < 0)
+      XCACHE_RELATED_OBJECT *object = &xcache_entry->related_objects[relobj];
+      int npages;
+      INT64 nrows;
+
+      if (object->tcard < 0)
 	{
-	  assert (xcache_entry->related_objects[relobj].tcard == XASL_CLASS_NO_TCARD
-		  || xcache_entry->related_objects[relobj].tcard == XASL_SERIAL_OID_TCARD);
+	  assert (object->tcard == XASL_CLASS_NO_TCARD || object->tcard == XASL_SERIAL_OID_TCARD);
 	  continue;
 	}
 
-      if (xcache_entry->related_objects[relobj].tcard >= XCACHE_RT_MAX_THRESHOLD)
-	{
-	  continue;
-	}
-
-      cls_info_p = catalog_get_class_info (thread_p, &xcache_entry->related_objects[relobj].oid, NULL);
-      if (cls_info_p == NULL)
+      if (xcache_get_class_size (thread_p, &object->oid, &npages, &nrows) != NO_ERROR)
 	{
 	  /* Is this acceptable? */
 	  return false;
 	}
-      if (HFID_IS_NULL (&cls_info_p->ci_hfid))
+      if (npages < 0)
 	{
 	  /* Is this expected?? */
-	  catalog_free_class_info_and_init (cls_info_p);
 	  continue;
 	}
-      assert (!VFID_ISNULL (&cls_info_p->ci_hfid.vfid));
 
-      /* Consider recompiling the plan when statistic is updated. */
-      npages = cls_info_p->ci_tot_pages;
-
-      if (npages > XCACHE_RT_FACTOR * xcache_entry->related_objects[relobj].tcard
-	  || npages < xcache_entry->related_objects[relobj].tcard / XCACHE_RT_FACTOR)
+      if (xcache_is_size_changed (object->tcard, npages, XCACHE_RT_MIN_PAGES)
+	  || xcache_is_size_changed (object->nrows, nrows, XCACHE_RT_MIN_ROWS))
 	{
-	  bool try_recompile = true;
-
-	  if (XCACHE_RT_CLASS_STAT_NEED_UPDATE (cls_info_p->ci_tot_pages, npages))
-	    {
-	      cls_info_p->ci_time_stamp = stats_get_time_stamp ();
-	      if (catalog_update_class_info (thread_p, &xcache_entry->related_objects[relobj].oid, cls_info_p, NULL,
-					     true) == NULL)
-		{
-		  try_recompile = false;
-		}
-	    }
-
-	  if (try_recompile)
-	    {
-	      /* mark the entry as requst recompile, the client will request a prepare */
-	      if (xcache_entry_set_request_recompile_flag (thread_p, xcache_entry, true))
-		{
-		  recompile = true;
-		}
-	    }
+	  /* A query that has plan variants starts over, or they would stay as the old statistics made them. Any other
+	   * is recompiled in place: mark the entry as request recompile, the client will request a prepare. Whoever
+	   * holds its XASL_ID goes on with the new plan. */
+	  return (xcache_remove_query (thread_p, xcache_entry)
+		  || xcache_entry_set_request_recompile_flag (thread_p, xcache_entry, true));
 	}
-      catalog_free_class_info_and_init (cls_info_p);
     }
-  return recompile;
+  return false;
 }
 
 /*
