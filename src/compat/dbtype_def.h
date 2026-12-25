@@ -518,7 +518,7 @@ extern "C"
     DB_OBJECT_SERVER = 3,	/* SERVER (db_server) */
     DB_OBJECT_SYNONYM = 4,	/* SYNONYM (_db_synonym) */
     DB_OBJECT_PROCEDURE = 5,	/* PROCEDURE, FUNCTION  (_db_stored_procedure) */
-    DB_OBJECT_PACKAGE = 6,	/* PROCEDURE, FUNCTION  (_db_stored_procedure) */
+    DB_OBJECT_PACKAGE = 6,	/* PACKAGE (_db_package) */
 
     /* system objects: each one stands for every object of its type, so object_of in _db_auth is NULL */
     DB_OBJECT_SENSITIVITY_LABEL = 100	/* SENSITIVITY LABEL */
