@@ -2001,7 +2001,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 
   {
     /* lets a test run a checkpoint between the append of the prepare record and its flush */
-    int hold_seconds = 10;
+    int hold_seconds = 30;
     (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_2PC_PREPARE_HOLD, &hold_seconds, FI_INIT_STATE);
   }
 
