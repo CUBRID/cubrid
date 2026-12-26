@@ -2967,7 +2967,7 @@ db_string_sha_two (DB_VALUE const *src, DB_VALUE const *hash_len, DB_VALUE * res
   if (QSTR_IS_ANY_CHAR (src_type))
     {
       error_status =
-	crypt_sha_two (NULL, db_get_string (src), db_get_string_length (src), len, &result_strp, &result_len, true);
+	crypt_sha_two (NULL, db_get_string (src), db_get_string_size (src), len, &result_strp, &result_len, true);
       if (error_status != NO_ERROR)
 	{
 	  goto error;
@@ -3041,8 +3041,8 @@ db_string_aes_encrypt (DB_VALUE const *src, DB_VALUE const *key, DB_VALUE * resu
   if (QSTR_IS_ANY_CHAR (src_type) && QSTR_IS_ANY_CHAR (key_type))
     {
       error_status =
-	crypt_default_encrypt (NULL, db_get_string (src), db_get_string_length (src), db_get_string (key),
-			       db_get_string_length (key), &result_strp, &result_len, AES_128_ECB);
+	crypt_default_encrypt (NULL, db_get_string (src), db_get_string_size (src), db_get_string (key),
+			       db_get_string_size (key), &result_strp, &result_len, AES_128_ECB);
       if (error_status != NO_ERROR)
 	{
 	  goto error;
@@ -3109,8 +3109,8 @@ db_string_aes_decrypt (DB_VALUE const *src, DB_VALUE const *key, DB_VALUE * resu
   if (QSTR_IS_ANY_CHAR (src_type) && QSTR_IS_ANY_CHAR (key_type))
     {
       error_status =
-	crypt_default_decrypt (NULL, db_get_string (src), db_get_string_length (src), db_get_string (key),
-			       db_get_string_length (key), &result_strp, &result_len, AES_128_ECB);
+	crypt_default_decrypt (NULL, db_get_string (src), db_get_string_size (src), db_get_string (key),
+			       db_get_string_size (key), &result_strp, &result_len, AES_128_ECB);
       if (error_status != NO_ERROR)
 	{
 	  goto error;
@@ -3185,7 +3185,7 @@ db_string_md5 (DB_VALUE const *val, DB_VALUE * result)
 
 	  db_make_null (&hash_string);
 
-	  error_status = crypt_md5_buffer_hex (db_get_string (val), db_get_string_length (val), hashString);
+	  error_status = crypt_md5_buffer_hex (db_get_string (val), db_get_string_size (val), hashString);
 	  if (error_status != NO_ERROR)
 	    {
 	      return error_status;
