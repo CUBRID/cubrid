@@ -33536,6 +33536,16 @@ qexec_iterate_connect_by_results (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		  qfile_close_scan (thread_p, &s_id);
 		  return NO_ERROR;
 		}
+
+	      /* Evaluate analytic functions for tuples that don't satisfy instnum_pred yet, as in qexec_intprt_fnc () */
+	      if (ev_res == V_FALSE && !(xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_CHECK)
+		  && XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT))
+		{
+		  if (qexec_analytic_eval_in_processing (thread_p, xasl, xasl_state) != NO_ERROR)
+		    {
+		      goto exit_on_error;
+		    }
+		}
 	    }
 	  qualified = (xasl->instnum_pred == NULL || ev_res == V_TRUE);
 
