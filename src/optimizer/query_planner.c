@@ -387,7 +387,10 @@ static bool qo_get_term_hit_prob (QO_TERM * term, QO_INFO * head_info, QO_INFO *
 				  double *out_head_factor, double *out_tail_factor);
 static void planner_visit_node (QO_PLANNER *, QO_PARTITION *, PT_HINT_ENUM, QO_NODE *, QO_NODE *, BITSET *, BITSET *,
 				BITSET *, BITSET *, BITSET *, BITSET *, BITSET *, int);
-static double planner_nodeset_join_cost (QO_PLANNER *, BITSET *);
+static double planner_index_probe_cost (QO_PLANNER *, QO_NODE *, BITSET *, double);
+static QO_NODE *planner_next_joined_node (QO_PLANNER *, BITSET *, BITSET *, double *);
+static double planner_node_join_cost (QO_PLANNER *, QO_NODE *);
+static double planner_nodeset_join_cost (QO_PLANNER *, QO_INFO *, BITSET *);
 static void planner_permutate (QO_PLANNER *, QO_PARTITION *, PT_HINT_ENUM, QO_NODE *, BITSET *, BITSET *, BITSET *,
 			       BITSET *, BITSET *, BITSET *, BITSET *, int, int *);
 
@@ -15531,96 +15534,302 @@ wrapup:
 }
 
 /*
- * planner_nodeset_join_cost () -
- *   return:
+ * planner_index_probe_cost () - I/O cost to find the rows of a node by an index, once per row of the nodes joined
+ *   return: cost, or DBL_MAX when the nodes joined give no key of an index of the node
  *   planner(in):
- *   nodeset(in):
+ *   node(in): node that is not joined yet
+ *   joined_nodes(in):
+ *   rows(in): rows of the join of joined_nodes
+ *
+ * Note: the pages are those of the inner index scan in qo_nljoin_cost ().
  */
 static double
-planner_nodeset_join_cost (QO_PLANNER * planner, BITSET * nodeset)
+planner_index_probe_cost (QO_PLANNER * planner, QO_NODE * node, BITSET * joined_nodes, double rows)
 {
-  int i;
-  BITSET_ITERATOR bi;
-  QO_NODE *node;
-  QO_INFO *info;
-  QO_PLAN *plan, *subplan;
-  double total_cost, objects, result_size, pages;
+  QO_NODE_INDEX *node_index = QO_NODE_INDEXES (node);
+  double min_cost = DBL_MAX;
+  BITSET other_nodes;
 
-  total_cost = 0.0;		/* init */
-
-  for (i = bitset_iterate (nodeset, &bi); i != -1; i = bitset_next_member (&bi))
+  if (node_index == NULL || (QO_NODE_IS_CLASS_HIERARCHY (node) && !QO_NODE_IS_CLASS_PARTITIONED (node)))
     {
+      return DBL_MAX;
+    }
 
-      node = QO_ENV_NODE (planner->env, i);
-      info = planner->node_info[QO_NODE_IDX (node)];
+  bitset_init (&other_nodes, planner->env);
 
-      plan = qo_find_best_plan_on_info (info, QO_UNORDERED, 1.0);
+  for (int i = 0; i < QO_NI_N (node_index); i++)
+    {
+      QO_NODE_INDEX_ENTRY *entry = QO_NI_ENTRY (node_index, i);
+      QO_INDEX_ENTRY *index = entry->head;
+      double selectivity = 1.0;
+      bool has_join_key = false;
 
-      if (plan == NULL)
-	{			/* something wrong */
-	  continue;		/* give up */
+      if (index->force < 0)
+	{
+	  continue;
 	}
 
-      objects = (plan->info)->cardinality;
-      /* TCARD-based lookahead: filtered rows x measured pages-per-row (TCARD/NCARD).
-       * Uses measured disk-page statistics instead of the estimated tuple width
-       * (projected_size), which is fragile to width-estimation errors. */
-      if (QO_NODE_NCARD (node) > 0)
+      for (int col = 0; col < index->nsegs && index->seg_idxs[col] != -1; col++)
 	{
-	  result_size = objects * (double) QO_NODE_TCARD (node) / (double) QO_NODE_NCARD (node);
-	  pages = MAX (1.0, result_size);
-	}
-      else
-	{
-	  pages = 0.0;
-	}
+	  double col_selectivity = 1.0;
+	  bool found = false;
+	  BITSET_ITERATOR bi;
 
-      /* apply join cost; add to the total cost */
-      total_cost += pages;
-
-      /* TODO: Consider the priority of hints */
-      if (QO_NODE_HINT (node) & (PT_HINT_USE_IDX | PT_HINT_USE_NL))
-	{
-	  /* join hint: force idx-join, nl-join */
-	}
-      else if (!(QO_NODE_HINT (node) & PT_HINT_NO_USE_HASH) && (QO_NODE_HINT (node) & PT_HINT_USE_HASH))
-	{
-	  /* join hint: force hash-join */
-	}
-      else if (QO_NODE_HINT (node) & PT_HINT_USE_MERGE)
-	{
-	  /* join hint: force m-join */
-	  if (plan->plan_type == QO_PLANTYPE_SORT)
+	  for (int t = bitset_iterate (&index->terms, &bi); t != -1; t = bitset_next_member (&bi))
 	    {
-	      subplan = plan->plan_un.sort.subplan;
-	    }
-	  else
-	    {
-	      subplan = plan;
-	    }
+	      QO_TERM *term = QO_ENV_TERM (planner->env, t);
+	      bool is_key = false;
 
-	  objects = (subplan->info)->cardinality;
-	  result_size = objects * (double) (subplan->info)->projected_size;
-	  pages = result_size / (double) IO_PAGESIZE;
-	  pages = MAX (1.0, pages);
+	      if (!QO_TERM_IS_FLAGED (term, QO_TERM_EQUAL_OP) || QO_TERM_CLASS (term) == QO_TC_DUMMY_JOIN)
+		{
+		  continue;
+		}
+	      for (int k = 0; k < term->can_use_index && !is_key; k++)
+		{
+		  is_key = QO_SEG_IDX (term->index_seg[k]) == index->seg_idxs[col];
+		}
+	      if (!is_key)
+		{
+		  continue;
+		}
 
-	  /* apply merge cost; add to the total cost */
-	  if (plan->plan_type == QO_PLANTYPE_SORT)
-	    {
-	      /* already apply inner cost: apply only outer cost */
-	      total_cost += pages;
+	      bitset_assign (&other_nodes, &(QO_TERM_NODES (term)));
+	      bitset_remove (&other_nodes, QO_NODE_IDX (node));
+	      if (bitset_subset (joined_nodes, &other_nodes))
+		{
+		  found = true;
+		  col_selectivity = MIN (col_selectivity, QO_TERM_SELECTIVITY (term));
+		  has_join_key = has_join_key || !bitset_is_empty (&other_nodes);
+		}
 	    }
-	  else
+	  if (!found)
 	    {
-	      /* do guessing: apply outer, inner cost */
-	      total_cost += pages * 2.0;
+	      break;
 	    }
+	  selectivity *= col_selectivity;
 	}
-      else
+
+      if (has_join_key)
 	{
-	  /* fall through */
+	  const double fetch_rows = rows * MAX (1.0, selectivity * (double) QO_NODE_NCARD (node));
+	  const double pages = (qo_mackert_lohman_pages ((double) QO_NODE_TCARD (node), fetch_rows)
+				+ qo_mackert_lohman_pages ((double) entry->cum_stats.pages, fetch_rows));
+
+	  min_cost = MIN (min_cost, pages * QO_COST_RANDOM_PAGE);
 	}
     }
+
+  bitset_delset (&other_nodes);
+
+  return min_cost;
+}
+
+/*
+ * planner_next_joined_node () - the node that a join term connects to the nodes joined and that leaves the fewest rows
+ *   return: node, or NULL when no node is connected
+ *   planner(in):
+ *   joined_nodes(in):
+ *   nodeset(in): nodes that are not joined yet
+ *   rows(in/out): rows of the join of joined_nodes; those with the node returned
+ */
+static QO_NODE *
+planner_next_joined_node (QO_PLANNER * planner, BITSET * joined_nodes, BITSET * nodeset, double *rows)
+{
+  QO_NODE *next_node = NULL;
+  double next_rows = DBL_MAX;
+  BITSET other_nodes;
+  BITSET_ITERATOR bi;
+
+  bitset_init (&other_nodes, planner->env);
+
+  for (int i = bitset_iterate (nodeset, &bi); i != -1; i = bitset_next_member (&bi))
+    {
+      QO_NODE *node = QO_ENV_NODE (planner->env, i);
+      double selectivity = 1.0, node_rows;
+      bool is_connected = false;
+
+      for (int t = 0; t < (signed) planner->T; t++)
+	{
+	  QO_TERM *term = &planner->term[t];
+
+	  if (QO_TERM_CLASS (term) != QO_TC_JOIN || !BITSET_MEMBER (QO_TERM_NODES (term), i))
+	    {
+	      continue;
+	    }
+	  bitset_assign (&other_nodes, &(QO_TERM_NODES (term)));
+	  bitset_remove (&other_nodes, i);
+	  if (!bitset_is_empty (&other_nodes) && bitset_subset (joined_nodes, &other_nodes))
+	    {
+	      /* the most selective term only: the others may follow from it (a = b and b = c give a = c) */
+	      is_connected = true;
+	      selectivity = MIN (selectivity, QO_TERM_SELECTIVITY (term));
+	    }
+	}
+      if (!is_connected)
+	{
+	  continue;
+	}
+
+      node_rows = MAX (1.0, *rows * planner->node_info[i]->cardinality * selectivity);
+      if (QO_NODE_IS_SEMI_ANTI_JOIN (node))
+	{
+	  node_rows = MIN (node_rows, *rows);
+	}
+      else if (!bitset_is_empty (&(QO_NODE_OUTER_DEP_SET (node))))
+	{
+	  node_rows = MAX (node_rows, *rows);
+	}
+      if (next_node == NULL || node_rows < next_rows)
+	{
+	  next_node = node;
+	  next_rows = node_rows;
+	}
+    }
+
+  if (next_node != NULL)
+    {
+      *rows = next_rows;
+    }
+
+  bitset_delset (&other_nodes);
+
+  return next_node;
+}
+
+/*
+ * planner_node_join_cost () - cost to join a node by reading it whole
+ *   return:
+ *   planner(in):
+ *   node(in):
+ */
+static double
+planner_node_join_cost (QO_PLANNER * planner, QO_NODE * node)
+{
+  QO_INFO *info = planner->node_info[QO_NODE_IDX (node)];
+  QO_PLAN *plan, *subplan;
+  double total_cost = 0.0, objects, result_size, pages;
+
+  plan = qo_find_best_plan_on_info (info, QO_UNORDERED, 1.0);
+
+  if (plan == NULL)
+    {
+      return 0.0;		/* something wrong; give up */
+    }
+
+  objects = (plan->info)->cardinality;
+  /* TCARD-based lookahead: filtered rows x measured pages-per-row (TCARD/NCARD).
+   * Uses measured disk-page statistics instead of the estimated tuple width
+   * (projected_size), which is fragile to width-estimation errors. */
+  if (QO_NODE_NCARD (node) > 0)
+    {
+      result_size = objects * (double) QO_NODE_TCARD (node) / (double) QO_NODE_NCARD (node);
+      pages = MAX (1.0, result_size);
+    }
+  else
+    {
+      pages = 0.0;
+    }
+
+  /* apply join cost; add to the total cost */
+  total_cost += pages;
+
+  /* TODO: Consider the priority of hints */
+  if (QO_NODE_HINT (node) & (PT_HINT_USE_IDX | PT_HINT_USE_NL))
+    {
+      /* join hint: force idx-join, nl-join */
+    }
+  else if (!(QO_NODE_HINT (node) & PT_HINT_NO_USE_HASH) && (QO_NODE_HINT (node) & PT_HINT_USE_HASH))
+    {
+      /* join hint: force hash-join */
+    }
+  else if (QO_NODE_HINT (node) & PT_HINT_USE_MERGE)
+    {
+      /* join hint: force m-join */
+      if (plan->plan_type == QO_PLANTYPE_SORT)
+	{
+	  subplan = plan->plan_un.sort.subplan;
+	}
+      else
+	{
+	  subplan = plan;
+	}
+
+      objects = (subplan->info)->cardinality;
+      result_size = objects * (double) (subplan->info)->projected_size;
+      pages = result_size / (double) IO_PAGESIZE;
+      pages = MAX (1.0, pages);
+
+      /* apply merge cost; add to the total cost */
+      if (plan->plan_type == QO_PLANTYPE_SORT)
+	{
+	  /* already apply inner cost: apply only outer cost */
+	  total_cost += pages;
+	}
+      else
+	{
+	  /* do guessing: apply outer, inner cost */
+	  total_cost += pages * 2.0;
+	}
+    }
+  else
+    {
+      /* fall through */
+    }
+
+  return total_cost;
+}
+
+/*
+ * planner_nodeset_join_cost () - cost to join the nodes that the partial join search did not reach
+ *   return:
+ *   planner(in):
+ *   joined_info(in): the join they are added to
+ *   nodeset(in):
+ *
+ * Note: they are added one by one, each by reading it whole or by an index with the keys of the rows joined before it,
+ *	 the cheaper. Charging a big table for all of its pages where a few rows look it up made the search drop the join
+ *	 orders that keep it for the end.
+ */
+static double
+planner_nodeset_join_cost (QO_PLANNER * planner, QO_INFO * joined_info, BITSET * nodeset)
+{
+  double total_cost = 0.0;
+  double rows = MAX (1.0, joined_info->cardinality);
+  BITSET joined_nodes, rest_nodes;
+
+  bitset_init (&joined_nodes, planner->env);
+  bitset_init (&rest_nodes, planner->env);
+  bitset_assign (&joined_nodes, &joined_info->nodes);
+  bitset_assign (&rest_nodes, nodeset);
+
+  while (!bitset_is_empty (&rest_nodes))
+    {
+      const double outer_rows = rows;
+      QO_NODE *node = planner_next_joined_node (planner, &joined_nodes, &rest_nodes, &rows);
+      double cost;
+
+      if (node != NULL)
+	{
+	  cost = planner_node_join_cost (planner, node);
+	  if (!(QO_NODE_HINT (node) & (PT_HINT_USE_HASH | PT_HINT_USE_MERGE)))
+	    {
+	      cost = MIN (cost, planner_index_probe_cost (planner, node, &joined_nodes, outer_rows));
+	    }
+	}
+      else
+	{
+	  /* not connected to the others */
+	  node = QO_ENV_NODE (planner->env, bitset_first_member (&rest_nodes));
+	  cost = planner_node_join_cost (planner, node);
+	}
+
+      total_cost += cost;
+      bitset_add (&joined_nodes, QO_NODE_IDX (node));
+      bitset_remove (&rest_nodes, QO_NODE_IDX (node));
+    }
+
+  bitset_delset (&joined_nodes);
+  bitset_delset (&rest_nodes);
 
   return total_cost;
 }
@@ -15762,7 +15971,7 @@ planner_permutate (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM 
 	  /* apply rest nodes's cost */
 	  bitset_assign (&rest_nodes, remaining_nodes);
 	  bitset_difference (&rest_nodes, &(best_info->nodes));
-	  best_cost += planner_nodeset_join_cost (planner, &rest_nodes);
+	  best_cost += planner_nodeset_join_cost (planner, best_info, &rest_nodes);
 
 	  if (prev_best_cost == -1.0	/* the first time */
 	      || best_cost < prev_best_cost)
