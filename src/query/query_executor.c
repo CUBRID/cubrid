@@ -24624,7 +24624,8 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
       /* initialize the pruning context here */
       pcontext = &context;
       partition_init_pruning_context (pcontext);
-      error = partition_load_pruning_context (thread_p, &insert->class_oid, insert->pruning_type, pcontext);
+      error =
+	partition_load_pruning_context_of_locked_class (thread_p, &insert->class_oid, insert->pruning_type, pcontext);
       if (error != NO_ERROR)
 	{
 	  GOTO_EXIT_ON_ERROR;
@@ -39147,13 +39148,18 @@ qexec_clear_func_pred (THREAD_ENTRY * thread_p, func_pred * fpr)
  * return : cleared count or error code
  * thread_p (in) :
  * expr (in) :
+ * dealloc_dbvalues (in) : clear the constants too, for an expression that is not used again
  */
 int
-qexec_clear_partition_expression (THREAD_ENTRY * thread_p, regu_variable_node * expr)
+qexec_clear_partition_expression (THREAD_ENTRY * thread_p, regu_variable_node * expr, bool dealloc_dbvalues)
 {
   XASL_NODE xasl_node;
 
   memset (&xasl_node, 0, sizeof (XASL_NODE));
+  if (dealloc_dbvalues)
+    {
+      XASL_SET_FLAG (&xasl_node, XASL_DECACHE_CLONE);
+    }
   qexec_clear_regu_var (thread_p, &xasl_node, expr, true, false);
 
   return NO_ERROR;
@@ -40760,8 +40766,8 @@ qexec_create_internal_classes (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INFO * quer
 	  /* set partition information here */
 	  class_->needs_pruning = query_class->needs_pruning;
 	  error =
-	    partition_load_pruning_context (thread_p, &query_class->class_oid[0], class_->needs_pruning,
-					    &class_->context);
+	    partition_load_pruning_context_of_locked_class (thread_p, &query_class->class_oid[0], class_->needs_pruning,
+							    &class_->context);
 	  if (error != NO_ERROR)
 	    {
 	      goto exit_on_error;
@@ -41398,7 +41404,9 @@ qexec_init_agg_hierarchy_helpers (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * sp
       goto error_return;
     }
 
-  error = partition_load_pruning_context (thread_p, &ACCESS_SPEC_CLS_OID (spec), spec->pruning_type, &context);
+  error =
+    partition_load_pruning_context_of_locked_class (thread_p, &ACCESS_SPEC_CLS_OID (spec), spec->pruning_type,
+						    &context);
   if (error != NO_ERROR)
     {
       goto error_return;

@@ -27,6 +27,7 @@
 #include "domain_rules.h"
 #include "fetch.h"
 #include "heap_file.h"
+#include "lock_manager.h"
 #include "object_domain_convert.h"
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -41,6 +42,7 @@
 #include "xasl_unpack_info.hpp"
 
 #include <algorithm>
+#include <atomic>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -111,6 +113,25 @@ struct pruning_bitset_iterator
 /* partition cache hash table */
 static MHT_TABLE *db_Partition_Ht = NULL;
 
+/* A partition expression unpacked from the stream in the catalog. Evaluating it writes to it, so one context at a time
+ * uses it; it goes back to the partition cache entry for the next statement instead of being unpacked again. It is
+ * allocated in heap 0 with its constants kept (use_xasl_clone), as the filter predicate cache does: any thread may use
+ * and free it. */
+struct partition_pred
+{
+  func_pred *pred;
+  xasl_unpack_info *unpack_info;
+};
+#define PARTITION_PRED_SLOTS 32
+#define PARTITION_PRED_SLOTS_PER_THREAD 2	/* an UPDATE or DELETE has a context to read and one to write */
+
+/* The partitioned classes together keep about this many, 5 to 10 KB each, since an entry leaves the cache only by DDL.
+ * Beyond it a context unpacks its own, as for a class that is not in the cache. */
+#define PARTITION_PRED_MAX_KEPT 2000
+/* *INDENT-OFF* */
+static std::atomic<int> partition_Num_kept_preds { 0 };	/* in the slots or in use; changed only when one is made or freed */
+/* *INDENT-ON* */
+
 /* CBRD-28861: a range or list partitioned class's partitions ordered by their values, so that the partition of a value
  * of the partition key's domain is found by a binary search instead of comparing the value with the partitions one by
  * one (partition_prune_range, partition_prune_list). The values are peeked from the partitions' values, so a lookup
@@ -168,6 +189,11 @@ struct partition_cache_entry
   ATTR_ID attr_id;		/* attribute id of the partitioning key */
 
   PARTITION_LOOKUP *lookup;	/* range or list partitions ordered by their values, or NULL */
+
+  /* unpacked partition expressions that no context uses now; a context takes one of its thread's slots */
+  /* *INDENT-OFF* */
+  std::atomic<PARTITION_PRED *> preds[PARTITION_PRED_SLOTS];
+  /* *INDENT-ON* */
 };
 
 /* PRUNING_BITSET operations */
@@ -201,6 +227,11 @@ static PARTITION_CACHE_ENTRY *partition_pruning_context_to_cache_entry (PRUNING_
 static PRUNING_OP partition_rel_op_to_pruning_op (REL_OP op);
 static PRUNING_OP partition_commute_pruning_op (PRUNING_OP op);
 static int partition_load_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * master);
+static int partition_unpack_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * master, bool use_xasl_clone);
+static int partition_take_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * master);
+static int partition_load_pruning_context_internal (THREAD_ENTRY * thread_p, const OID * class_oid, int pruning_type,
+						    bool is_class_locked, PRUNING_CONTEXT * pinfo);
+static void partition_free_pred (THREAD_ENTRY * thread_p, PARTITION_PRED * pred);
 static void partition_free_partition_predicate (PRUNING_CONTEXT * pinfo);
 static void partition_set_specified_partition (PRUNING_CONTEXT * pinfo, const OID * partition_oid);
 static int partition_get_position_in_key (PRUNING_CONTEXT * pinfo, BTID * btid);
@@ -518,6 +549,11 @@ partition_free_cache_entry (PARTITION_CACHE_ENTRY * entry)
       partition_lookup_free (entry->lookup);
       entry->lookup = NULL;
 
+      for (int slot = 0; slot < PARTITION_PRED_SLOTS; slot++)
+	{
+	  partition_free_pred (NULL, entry->preds[slot].exchange (NULL));
+	}
+
       if (entry->partitions != NULL)
 	{
 	  int i;
@@ -566,6 +602,7 @@ partition_cache_entry_to_pruning_context (PRUNING_CONTEXT * pinfo, PARTITION_CAC
     }
 
   pinfo->partitions = entry_p->partitions;
+  pinfo->cache_entry = entry_p;
   pinfo->lookup = entry_p->lookup;
   pinfo->owns_lookup = false;
 
@@ -601,6 +638,11 @@ partition_pruning_context_to_cache_entry (PRUNING_CONTEXT * pinfo)
   entry_p->partitions = NULL;
   entry_p->count = 0;
   entry_p->lookup = NULL;
+  for (i = 0; i < PARTITION_PRED_SLOTS; i++)
+    {
+      std::atomic_init (&entry_p->preds[i], (PARTITION_PRED *) NULL);
+    }
+  i = 0;
 
   COPY_OID (&entry_p->class_oid, &pinfo->root_oid);
   entry_p->attr_id = pinfo->attr_id;
@@ -3939,6 +3981,10 @@ partition_init_pruning_context (PRUNING_CONTEXT * pinfo)
   pinfo->selected_partition = NULL;
   pinfo->spec = NULL;
   pinfo->vd = NULL;
+  pinfo->cache_entry = NULL;
+  pinfo->pred_slots = NULL;
+  pinfo->pooled_pred = NULL;
+  pinfo->pred_trid = NULL_TRANID;
   pinfo->count = 0;
   pinfo->fp_cache_context = NULL;
   pinfo->partition_pred = NULL;
@@ -4019,6 +4065,42 @@ int
 partition_load_pruning_context (THREAD_ENTRY * thread_p, const OID * class_oid, int pruning_type,
 				PRUNING_CONTEXT * pinfo)
 {
+  return partition_load_pruning_context_internal (thread_p, class_oid, pruning_type, false, pinfo);
+}
+
+/*
+ * partition_load_pruning_context_of_locked_class () - load pruning context of a class the caller has a lock on
+ * return : error code or NO_ERROR
+ * thread_p (in)     : thread entry
+ * class_oid (in)    : oid of the class for which the context should be loaded
+ * pruning_type (in) : pruning type
+ * pinfo (in/out)    : pruning context
+ *
+ * Note: A lock that the transaction has here is held until the context is cleared. The context then reuses the partition
+ *	 expression that an earlier one unpacked; a class that turns out to have no lock is read as in
+ *	 partition_load_pruning_context (). The caller of that may not have locked the class yet, as a foreign key
+ *	 check has not when it looks for the partition of the referenced row.
+ */
+int
+partition_load_pruning_context_of_locked_class (THREAD_ENTRY * thread_p, const OID * class_oid, int pruning_type,
+						PRUNING_CONTEXT * pinfo)
+{
+  return partition_load_pruning_context_internal (thread_p, class_oid, pruning_type, true, pinfo);
+}
+
+/*
+ * partition_load_pruning_context_internal () - load pruning context
+ * return : error code or NO_ERROR
+ * thread_p (in)	: thread entry
+ * class_oid (in)	: oid of the class for which the context should be loaded
+ * pruning_type (in)	: pruning type
+ * is_class_locked (in) : the caller has a lock on the class until it clears the context
+ * pinfo (in/out)	: pruning context
+ */
+static int
+partition_load_pruning_context_internal (THREAD_ENTRY * thread_p, const OID * class_oid, int pruning_type,
+					 bool is_class_locked, PRUNING_CONTEXT * pinfo)
+{
   int error = NO_ERROR;
   OR_PARTITION *master = NULL;
   bool is_modified = false;
@@ -4057,8 +4139,15 @@ reload_from_cache:
     {
       master = &pinfo->partitions[0];
       pinfo->root_repr_id = master->rep_id;
-      /* load the partition predicate which is not deserialized in the cache */
-      error = partition_load_partition_predicate (pinfo, master);
+      /* a partition's statement holds no lock on the partitioned class, whose entry may leave the cache meanwhile */
+      if (is_class_locked && pruning_type == DB_PARTITIONED_CLASS)
+	{
+	  error = partition_take_partition_predicate (pinfo, master);
+	}
+      else
+	{
+	  error = partition_load_partition_predicate (pinfo, master);
+	}
       if (error != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -4219,6 +4308,19 @@ partition_clear_pruning_context (PRUNING_CONTEXT * pinfo)
 static int
 partition_load_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * master)
 {
+  return partition_unpack_partition_predicate (pinfo, master, false);
+}
+
+/*
+ * partition_unpack_partition_predicate () - unpack the partition expression into pinfo
+ * return : error code or NO_ERROR
+ * pinfo (in/out)     : pruning context
+ * master (in)	      : partition information of the root class
+ * use_xasl_clone (in): the expression is used again after qexec_clear_partition_expression (): it keeps its constants
+ */
+static int
+partition_unpack_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * master, bool use_xasl_clone)
+{
   int error = NO_ERROR, stream_len = 0;
   DB_VALUE val;
   char *expr_stream = NULL;
@@ -4244,8 +4346,8 @@ partition_load_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * mast
   stream_len = db_get_string_size (&val);
 
   /* unpack partition expression */
-  error = stx_map_stream_to_func_pred (pinfo->thread_p, &pinfo->partition_pred, expr_stream, stream_len,
-				       &pinfo->fp_cache_context);
+  error = stx_map_stream_to_func_pred (pinfo->thread_p, &pinfo->partition_pred, use_xasl_clone, expr_stream,
+				       stream_len, &pinfo->fp_cache_context);
   if (error != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -4256,6 +4358,98 @@ partition_load_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * mast
 }
 
 /*
+ * partition_take_partition_predicate () - take an unpacked partition expression from the partition cache entry, or unpack
+ *					   one that goes to it later
+ * return : error code or NO_ERROR
+ * pinfo (in/out) : pruning context read from the cache
+ * master (in)	  : partition information of the root class
+ *
+ * Note: The expression goes back to the entry in partition_free_partition_predicate (), so the lock on the class has to
+ *	 keep the entry until then: without a lock the context unpacks its own.
+ */
+static int
+partition_take_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * master)
+{
+  PARTITION_PRED *pred = NULL;
+  HL_HEAPID old_heap;
+  int error;
+  int i;
+
+  /* a plan does not lock what a subquery of ON DUPLICATE KEY UPDATE or of the INSERT of a MERGE reads (it is not in
+   * class_oid_list), and such a class gets its lock only when its scan is opened */
+  if (lock_get_object_lock (&pinfo->root_oid, oid_Root_class_oid) == NULL_LOCK)
+    {
+      return partition_load_partition_predicate (pinfo, master);
+    }
+
+  pinfo->pred_slots =
+    &pinfo->cache_entry->preds[(pinfo->thread_p->index * PARTITION_PRED_SLOTS_PER_THREAD) % PARTITION_PRED_SLOTS];
+  for (i = 0; i < PARTITION_PRED_SLOTS_PER_THREAD && pred == NULL; i++)
+    {
+      pred = pinfo->pred_slots[i].exchange (NULL);
+    }
+  if (pred == NULL)
+    {
+      if (partition_Num_kept_preds.load () >= PARTITION_PRED_MAX_KEPT)
+	{
+	  return partition_load_partition_predicate (pinfo, master);
+	}
+      pred = (PARTITION_PRED *) malloc (sizeof (PARTITION_PRED));
+      if (pred == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PARTITION_PRED));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      old_heap = db_change_private_heap (pinfo->thread_p, 0);
+      error = partition_unpack_partition_predicate (pinfo, master, true);
+      (void) db_change_private_heap (pinfo->thread_p, old_heap);
+      if (error != NO_ERROR)
+	{
+	  free (pred);
+	  return error;
+	}
+      pred->pred = pinfo->partition_pred;
+      pred->unpack_info = pinfo->fp_cache_context;
+      ++partition_Num_kept_preds;
+    }
+
+  pinfo->partition_pred = pred->pred;
+  pinfo->fp_cache_context = NULL;	/* pooled_pred has it */
+  pinfo->pooled_pred = pred;
+  pinfo->pred_trid = logtb_find_current_tranid (pinfo->thread_p);
+
+  return NO_ERROR;
+}
+
+/*
+ * partition_free_pred () - free an unpacked partition expression of the partition cache
+ * return : void
+ * thread_p (in) : thread entry
+ * pred (in)	 : NULL: nothing to do
+ */
+static void
+partition_free_pred (THREAD_ENTRY * thread_p, PARTITION_PRED * pred)
+{
+  HL_HEAPID old_heap;
+
+  if (pred == NULL)
+    {
+      return;
+    }
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+
+  old_heap = db_change_private_heap (thread_p, 0);
+  (void) qexec_clear_partition_expression (thread_p, pred->pred->func_regu, true);
+  free_xasl_unpack_info (thread_p, pred->unpack_info);
+  (void) db_change_private_heap (thread_p, old_heap);
+  free (pred);
+  --partition_Num_kept_preds;
+}
+
+/*
  * partition_free_partition_predicate () - free partition predicate
  * return :
  * pinfo (in)	: pruning context
@@ -4263,9 +4457,43 @@ partition_load_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * mast
 static void
 partition_free_partition_predicate (PRUNING_CONTEXT * pinfo)
 {
+  if (pinfo->pooled_pred != NULL)
+    {
+      PARTITION_PRED *pred = pinfo->pooled_pred;
+      int i;
+      /* The lock keeps cache_entry until the transaction ends. A stored function that the statement calls can abort it, and
+       * the lock may even be there again, taken by what the function ran after that: the entry may be another one. */
+      const bool is_entry_kept = (logtb_find_current_tranid (pinfo->thread_p) == pinfo->pred_trid
+				  && lock_get_object_lock (&pinfo->root_oid, oid_Root_class_oid) != NULL_LOCK);
+
+      /* what this context computed was allocated in the heap of its thread, and attr_info is part of the context */
+      (void) qexec_clear_partition_expression (pinfo->thread_p, pred->pred->func_regu, false);
+      if (pred->pred->cache_attrinfo != NULL)
+	{
+	  partition_set_cache_info_for_expr (pred->pred->func_regu, pinfo->attr_id, pred->pred->cache_attrinfo);
+	}
+      for (i = is_entry_kept ? 0 : PARTITION_PRED_SLOTS_PER_THREAD; i < PARTITION_PRED_SLOTS_PER_THREAD; i++)
+	{
+	  PARTITION_PRED *none = NULL;
+
+	  if (pinfo->pred_slots[i].compare_exchange_strong (none, pred))
+	    {
+	      break;
+	    }
+	}
+      if (i == PARTITION_PRED_SLOTS_PER_THREAD)
+	{
+	  /* other contexts of the slots returned theirs first, or the slots may be gone */
+	  partition_free_pred (pinfo->thread_p, pred);
+	}
+      pinfo->pooled_pred = NULL;
+      pinfo->partition_pred = NULL;
+      return;
+    }
+
   if (pinfo->partition_pred != NULL && pinfo->partition_pred->func_regu != NULL)
     {
-      (void) qexec_clear_partition_expression (pinfo->thread_p, pinfo->partition_pred->func_regu);
+      (void) qexec_clear_partition_expression (pinfo->thread_p, pinfo->partition_pred->func_regu, false);
       pinfo->partition_pred = NULL;
     }
 
@@ -4701,7 +4929,8 @@ partition_prune_spec (THREAD_ENTRY * thread_p, val_descr * vd, access_spec_node 
   spec->curent = NULL;
   spec->parts = NULL;
 
-  error = partition_load_pruning_context (thread_p, &ACCESS_SPEC_CLS_OID (spec), spec->pruning_type, &pinfo);
+  error =
+    partition_load_pruning_context_of_locked_class (thread_p, &ACCESS_SPEC_CLS_OID (spec), spec->pruning_type, &pinfo);
   if (error != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -4848,7 +5077,9 @@ partition_prune_spec_for_row (THREAD_ENTRY * thread_p, val_descr * vd, xasl_node
 	}
 
       partition_init_pruning_context (pinfo);
-      error = partition_load_pruning_context (thread_p, &ACCESS_SPEC_CLS_OID (spec), spec->pruning_type, pinfo);
+      error =
+	partition_load_pruning_context_of_locked_class (thread_p, &ACCESS_SPEC_CLS_OID (spec), spec->pruning_type,
+							pinfo);
       if (error != NO_ERROR)
 	{
 	  ASSERT_ERROR ();

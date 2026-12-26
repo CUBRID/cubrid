@@ -122,7 +122,7 @@ extern void qexec_clear_topn_items (THREAD_ENTRY * thread_p, xasl_node * xasl);
 extern int qexec_clear_pred_context (THREAD_ENTRY * thread_p, pred_expr_with_context * pred_filter,
 				     bool dealloc_dbvalues);
 extern int qexec_clear_func_pred (THREAD_ENTRY * thread_p, func_pred * pred_filter);
-extern int qexec_clear_partition_expression (THREAD_ENTRY * thread_p, regu_variable_node * expr);
+extern int qexec_clear_partition_expression (THREAD_ENTRY * thread_p, regu_variable_node * expr, bool dealloc_dbvalues);
 extern int qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final);
 extern qfile_list_id *qexec_get_xasl_list_id (xasl_node * xasl);
 /* merge join primitives shared with the parallel merge (px_merge_join) */
