@@ -99,6 +99,7 @@ set(SERVER_MODE_TESTS
   test_oos_server_crash_recovery
   test_oos_update_reuse_server
   test_pgbuf_conditional_latch_server
+  test_pgbuf_oldest_unflush_lsa_server
 )
 
 foreach(test_name ${SERVER_MODE_TESTS})
@@ -514,6 +515,15 @@ add_test(NAME test_pgbuf_conditional_latch_server COMMAND test_pgbuf_conditional
 set_tests_properties(
   test_pgbuf_conditional_latch_server
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# Another page buffer test (CBRD-28528). The double write buffer is off, so that a page flush writes the volume itself
+# and the test can make that write fail.
+add_test(NAME test_pgbuf_oldest_unflush_lsa_server COMMAND test_pgbuf_oldest_unflush_lsa_server)
+set_tests_properties(
+  test_pgbuf_oldest_unflush_lsa_server
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_DOUBLE_WRITE_BUFFER_SIZE=0"
 )
 
 # A transaction older than a heap DROP must not write a heap that reuses the dropped file, or vacuum skips its

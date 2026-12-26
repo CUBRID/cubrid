@@ -5911,7 +5911,16 @@ pgbuf_set_lsa (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, const LOG_LSA * lsa_ptr)
 	    }
 
 	}
-      LSA_COPY (&bufptr->oldest_unflush_lsa, lsa_ptr);
+
+      /* A flush that started before we latched the page may still be writing it. If the write fails, the flush gives an
+       * older LSA back to the bcb under the bcb mutex (see pgbuf_bcb_flush_with_wal). Check again under the mutex, so
+       * that we do not replace that LSA. */
+      PGBUF_BCB_LOCK (bufptr);
+      if (LSA_ISNULL (&bufptr->oldest_unflush_lsa))
+	{
+	  LSA_COPY (&bufptr->oldest_unflush_lsa, lsa_ptr);
+	}
+      PGBUF_BCB_UNLOCK (bufptr);
     }
 
 #if defined (NDEBUG)
@@ -19351,3 +19360,48 @@ exit_on_error:
 
   return error;
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED) && defined (SERVER_MODE)
+/*
+ * bridge_pgbuf_flush_unlatched_page () - flush a page as the page flush thread does: without a latch on it
+ *
+ * return        : error code of the flush
+ * thread_p (in) : thread entry
+ * pgptr (in)    : page that the caller does not hold and that is known to stay in the buffer
+ */
+int
+bridge_pgbuf_flush_unlatched_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
+{
+  PGBUF_BCB *bufptr;
+  bool is_bcb_locked;
+  int error;
+
+  CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
+  PGBUF_BCB_LOCK (bufptr);
+  error = pgbuf_bcb_flush_with_wal (thread_p, bufptr, false, &is_bcb_locked);
+  if (is_bcb_locked)
+    {
+      PGBUF_BCB_UNLOCK (bufptr);
+    }
+  return error;
+}
+
+/*
+ * bridge_pgbuf_get_oldest_unflush_lsa () - get the LSA of the oldest change of a page that is not on disk
+ *
+ * return     : oldest_unflush_lsa of the page
+ * pgptr (in) : page that is known to stay in the buffer
+ */
+LOG_LSA
+bridge_pgbuf_get_oldest_unflush_lsa (PAGE_PTR pgptr)
+{
+  PGBUF_BCB *bufptr;
+  LOG_LSA lsa;
+
+  CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
+  PGBUF_BCB_LOCK (bufptr);
+  LSA_COPY (&lsa, &bufptr->oldest_unflush_lsa);
+  PGBUF_BCB_UNLOCK (bufptr);
+  return lsa;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED && SERVER_MODE */
