@@ -8181,9 +8181,14 @@ pt_make_subclass_list (PARSER_CONTEXT * parser, DB_OBJECT * db, int line_num, in
 	}
     }
 
-  /* get the list of immediate subclasses of db (may be NULL) */
-  dbl = NULL;
-  dbl = db_get_subclasses (db);
+  /* Get the list of immediate subclasses of db (may be NULL). It takes no privilege on db: the statement checks its own
+   * privilege on each class of the list, and a class left out here would be skipped without an error. */
+  if (au_fetch_class_force (db, &smclass, AU_FETCH_READ) != NO_ERROR)
+    {
+      PT_ERRORc (parser, result, er_msg ());
+      return NULL;
+    }
+  dbl = smclass->users;
 
   /*
    * Build a hash table for all class and subclass names.  This
