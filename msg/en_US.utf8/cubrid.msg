@@ -1612,7 +1612,9 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1455 The stored DEFAULT expression of "%1$s" cannot be restored.
 
-1456 Last Error
+1456 No page buffer was freed for page (%1$d|%2$d) within the page latch timeout.
+
+1457 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

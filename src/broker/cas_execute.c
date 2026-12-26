@@ -12760,6 +12760,10 @@ set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values)
   DB_CLASS_MODIFICATION_STATUS cls_status;
   int stmt_id, stmt_count;
 
+  /* a timeout or an interrupt that an earlier request or an earlier row of an array left would stand for a bind error
+   * of these values (pt_report_to_ersys ()) */
+  er_clear ();
+
   err_code = db_push_values (session, num_bind, in_values);
   if (err_code != NO_ERROR)
     {

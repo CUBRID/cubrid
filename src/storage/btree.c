@@ -2218,7 +2218,8 @@ btree_load_overflow_key (THREAD_ENTRY * thread_p, BTID_INT * btid, VPID * first_
   rec.area_size = overflow_get_length (thread_p, first_overflow_page_vpid);
   if (rec.area_size == -1)
     {
-      return ER_FAILED;
+      ASSERT_ERROR_AND_SET (ret);
+      return ret;
     }
 
   rec.data = (char *) db_private_alloc (thread_p, rec.area_size);
@@ -5656,11 +5657,13 @@ btree_search_nonleaf_page (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pa
 	}
       else
 	{
-	  if (btree_read_record_without_decompression (thread_p, btid, &rec, &temp_key, &non_leaf_rec,
-						       BTREE_NON_LEAF_NODE, &clear_key, &offset,
-						       PEEK_KEY_VALUE) != NO_ERROR)
+	  int error_code = btree_read_record_without_decompression (thread_p, btid, &rec, &temp_key, &non_leaf_rec,
+								    BTREE_NON_LEAF_NODE, &clear_key, &offset,
+								    PEEK_KEY_VALUE);
+	  if (error_code != NO_ERROR)
 	    {
-	      return ER_FAILED;
+	      ASSERT_ERROR ();
+	      return error_code;
 	    }
 
 	  if (DB_VALUE_DOMAIN_TYPE (key) == DB_TYPE_MIDXKEY)
@@ -12577,7 +12580,7 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
       ret = btree_delete_overflow_key (thread_p, btid, P, p_slot_id, BTREE_NON_LEAF_NODE);
       if (ret != NO_ERROR)
 	{
-	  assert_release (false);
+	  ASSERT_ERROR ();
 	  goto exit_on_error;
 	}
     }
@@ -37141,7 +37144,7 @@ btree_merge_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
 		   * is not promoted does. Fixed after the changes, it undid them and failed the removal of the key,
 		   * which vacuum does not try again (CBRD-28426). */
 		  error_code = btree_get_next_page (thread_p, right_page, &next_page);
-		  if (error_code == ER_LK_PAGE_TIMEOUT || error_code == ER_LK_UNILATERALLY_ABORTED)
+		  if (PGBUF_IS_LATCH_REFUSED_ERROR (error_code))
 		    {
 		      er_clear ();
 		      error_code = NO_ERROR;
@@ -38353,7 +38356,17 @@ error:
       assert (delete_helper->purpose != BTREE_OP_DELETE_UNDO_INSERT
 	      && delete_helper->purpose != BTREE_OP_DELETE_UNDO_INSERT_UNQ_MULTIUPD
 	      && delete_helper->purpose != BTREE_OP_DELETE_OBJECT_PHYSICAL_POSTPONED);
-      btree_delete_sysop_end (thread_p, delete_helper);
+      if (delete_helper->purpose == BTREE_OP_DELETE_VACUUM_OBJECT)
+	{
+	  /* Vacuum runs the block again when a wait for a free page buffer timed out. Undo the page deallocation and the
+	   * link change: committing them would leave the directory with an entry for a deallocated page. */
+	  log_sysop_abort (thread_p);
+	  delete_helper->is_system_op_started = false;
+	}
+      else
+	{
+	  btree_delete_sysop_end (thread_p, delete_helper);
+	}
     }
   assert_release (error_code != NO_ERROR);
   return error_code;
@@ -38428,7 +38441,7 @@ btree_leaf_remove_object (THREAD_ENTRY * thread_p, DB_VALUE * key, BTID_INT * bt
 	      if (error_code != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
-		  return ER_FAILED;
+		  return error_code;
 		}
 	      /* Key was successfully removed. */
 
@@ -38448,7 +38461,7 @@ btree_leaf_remove_object (THREAD_ENTRY * thread_p, DB_VALUE * key, BTID_INT * bt
 	      if (error_code != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
-		  return ER_FAILED;
+		  return error_code;
 		}
 	      /* First object was successfully replaced. Fall through. */
 	    }

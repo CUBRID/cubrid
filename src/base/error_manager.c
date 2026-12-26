@@ -2546,7 +2546,7 @@ er_stack_clearall (void)
  *   return: ER_STMT_FAIL_NONE, ER_STMT_FAIL_STMT, ER_STMT_FAIL_TRAN or ER_STMT_FAIL_DOWN
  *   err_id(in): error identifier
  *
- * Note: ER_IS_LOCK_TIMEOUT_ERROR () includes ER_LK_UNILATERALLY_ABORTED, so the transaction end is tested first.
+ * Note: ER_IS_REQUEST_GIVEN_UP_ERROR () includes ER_LK_UNILATERALLY_ABORTED, so the transaction end is tested first.
  */
 static int
 er_stmt_fail_kind (int err_id)
@@ -2561,7 +2561,7 @@ er_stmt_fail_kind (int err_id)
       return ER_STMT_FAIL_TRAN;
     }
 
-  if (ER_IS_LOCK_TIMEOUT_ERROR (err_id) || err_id == ER_LK_PAGE_TIMEOUT || err_id == ER_INTERRUPTED)
+  if (ER_IS_REQUEST_GIVEN_UP_ERROR (err_id))
     {
       return ER_STMT_FAIL_STMT;
     }

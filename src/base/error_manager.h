@@ -243,6 +243,18 @@ typedef void (*PTR_FNERLOG) (int err_id);
    || (err) == ER_LK_OBJECT_DL_TIMEOUT_CLASS_MSG \
    || (err) == ER_LK_OBJECT_DL_TIMEOUT_CLASSOF_MSG)
 
+/* the server gave up the request: a wait for a lock, a page latch or a free page buffer timed out, or the request was
+ * interrupted. As ER_IS_LOCK_TIMEOUT_ERROR () does, it includes ER_LK_UNILATERALLY_ABORTED, which also ended the
+ * transaction. A lookup that ends with one of these does not tell that the object is missing. A server down is not
+ * included (ER_IS_SERVER_DOWN_ERROR). */
+#define ER_IS_REQUEST_GIVEN_UP_ERROR(err) \
+  (ER_IS_LOCK_TIMEOUT_ERROR (err) \
+   || (err) == ER_LK_PAGE_TIMEOUT \
+   || (err) == ER_PAGE_LATCH_TIMEDOUT \
+   || (err) == ER_PAGE_LATCH_ABORTED \
+   || (err) == ER_PB_FREE_BUFFER_TIMEDOUT \
+   || (err) == ER_INTERRUPTED)
+
 #define ER_IS_ABORTED_DUE_TO_DEADLOCK(err) \
   ((err) == ER_LK_UNILATERALLY_ABORTED \
    || (err) == ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED)
