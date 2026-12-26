@@ -2794,6 +2794,10 @@ struct pt_insert_info
   PT_NODE *waitsecs_hint;	/* lock timeout in seconds */
   PT_HINT_ENUM hint;		/* hint flag */
   PT_NODE *odku_assignments;	/* ON DUPLICATE KEY UPDATE assignments */
+  PT_NODE *odku_source_refs;	/* INSERT ... SELECT: the columns of the source that odku_assignments read, as they were
+				 * before view translation. The source SELECT carries them as hidden columns, in this
+				 * order (mq_carry_odku_source_refs) */
+  int odku_source_pos;		/* position of the first of them in the select list of the source */
   bool do_replace;		/* REPLACE statement was given */
   PT_NODE *insert_mode;		/* insert execution mode */
   PT_NODE *non_null_attrs;	/* attributes with not null constraint */

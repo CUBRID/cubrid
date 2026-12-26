@@ -10713,61 +10713,6 @@ pt_check_grammar_charset_collation (PARSER_CONTEXT * parser, PT_NODE * charset_n
 }
 
 /*
- * pt_make_tuple_value_reference () - create a PT_TUPLE_VALUE node for a
- *				      SELECT list of a SELECT statement
- * return : new node or NULL
- * parser (in)	    : parser context
- * name (in)	    : name node
- * select_list (in) : select list of a query
- * cursor_p (in)    : cursor for the query
- */
-PT_NODE *
-pt_make_tuple_value_reference (PARSER_CONTEXT * parser, PT_NODE * name, PT_NODE * select_list, CURSOR_ID * cursor_p)
-{
-  int index = 0;
-  PT_NODE *node = NULL, *new_col = NULL, *last_node = NULL, *next = NULL;
-
-  assert_release (select_list != NULL);
-
-  for (node = select_list, index = 0; node != NULL; node = node->next, index++)
-    {
-      if (pt_check_path_eq (parser, node, name) == 0)
-	{
-	  /* found it, just make a tuple_value reference to it */
-	  next = name->next;
-	  name->next = NULL;
-	  name = pt_tuple_value (parser, name, cursor_p, index);
-	  name->next = next;
-	  return name;
-	}
-      last_node = node;
-    }
-
-  next = name->next;
-  name->next = NULL;
-
-  /* add it to the end of the select_list */
-  new_col = parser_copy_tree (parser, name);
-  if (new_col == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "allocate new node");
-      return NULL;
-    }
-  last_node->next = new_col;
-
-  /* change name to tuple value */
-  name = pt_tuple_value (parser, name, cursor_p, index);
-  if (name == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "allocate new node");
-      return NULL;
-    }
-  name->next = next;
-
-  return name;
-}
-
-/*
  * pt_make_query_show_collation() - builds the query for SHOW COLLATION
  *
  * SELECT * FROM

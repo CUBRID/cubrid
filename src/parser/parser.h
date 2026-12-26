@@ -778,8 +778,6 @@ extern "C"
   extern PT_NODE *pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int coll_id,
 					    const INTL_CODESET codeset, bool force_mode, bool use_collate_modifier,
 					    PT_TYPE_ENUM wrap_type_for_maybe, PT_TYPE_ENUM wrap_type_collection);
-  extern PT_NODE *pt_make_tuple_value_reference (PARSER_CONTEXT * parser, PT_NODE * name, PT_NODE * select_list,
-						 CURSOR_ID * cursor_p);
   extern PT_NODE *pt_make_query_show_collation (PARSER_CONTEXT * parser, int like_where_syntax,
 						PT_NODE * like_or_where_expr);
 

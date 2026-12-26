@@ -1024,11 +1024,11 @@ static int qexec_oid_of_duplicate_key_update (THREAD_ENTRY * thread_p, HEAP_SCAN
 					      const HEAP_IDX_ELEMENTS_INFO * idx_info, int needs_pruning,
 					      PRUNING_CONTEXT * pcontext, OID * unique_oid, RECDES * unique_recdes,
 					      int op_type);
-static int qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, HFID * hfid, VAL_DESCR * vd,
-					       int op_type, HEAP_SCANCACHE * scan_cache,
-					       HEAP_CACHE_ATTRINFO * attr_info, HEAP_CACHE_ATTRINFO * index_attr_info,
-					       HEAP_IDX_ELEMENTS_INFO * idx_info, int pruning_type,
-					       PRUNING_CONTEXT * pcontext, int *force_count);
+static int qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, XASL_NODE * dptr_list,
+					       HFID * hfid, XASL_STATE * xasl_state, int op_type,
+					       HEAP_SCANCACHE * scan_cache, HEAP_CACHE_ATTRINFO * attr_info,
+					       HEAP_CACHE_ATTRINFO * index_attr_info, HEAP_IDX_ELEMENTS_INFO * idx_info,
+					       int pruning_type, PRUNING_CONTEXT * pcontext, int *force_count);
 static int qexec_execute_do_stmt (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 
 static int query_multi_range_opt_check_set_sort_col (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
@@ -3197,8 +3197,6 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 	  int i;
 	  UPDATE_ASSIGNMENT *assignment = NULL;
 
-	  pg_cnt += qexec_clear_pred (thread_p, xasl, xasl->proc.insert.odku->cons_pred, is_final, false);
-
 	  for (i = 0; i < xasl->proc.insert.odku->num_assigns; i++)
 	    {
 	      assignment = &(xasl->proc.insert.odku->assignments[i]);
@@ -3844,8 +3842,6 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
 	{
 	  int i;
 	  UPDATE_ASSIGNMENT *assignment = NULL;
-
-	  pg_cnt += qexec_clear_pred (thread_p, xasl, xasl->proc.insert.odku->cons_pred, is_final, true);
 
 	  for (i = 0; i < xasl->proc.insert.odku->num_assigns; i++)
 	    {
@@ -23248,8 +23244,9 @@ error_exit:
  *   return: NO_ERROR or ER_code
  *   thread_p(in) :
  *   odku(in) : on duplicate key update clause info
+ *   dptr_list(in) : subqueries of the assignments that read the row of the source
  *   hfid(in) : class HFID
- *   vd(in) : values descriptor
+ *   xasl_state(in) : XASL state
  *   op_type(in): operation type
  *   scan_cache(in): scan cache
  *   attr_info(in): attribute cache info
@@ -23261,14 +23258,15 @@ error_exit:
  *                     always be 1 on success and 0 on error
  */
 static int
-qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, HFID * hfid, VAL_DESCR * vd, int op_type,
-				    HEAP_SCANCACHE * scan_cache, HEAP_CACHE_ATTRINFO * attr_info,
-				    HEAP_CACHE_ATTRINFO * index_attr_info, HEAP_IDX_ELEMENTS_INFO * idx_info,
-				    int pruning_type, PRUNING_CONTEXT * pcontext, int *force_count)
+qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, XASL_NODE * dptr_list, HFID * hfid,
+				    XASL_STATE * xasl_state, int op_type, HEAP_SCANCACHE * scan_cache,
+				    HEAP_CACHE_ATTRINFO * attr_info, HEAP_CACHE_ATTRINFO * index_attr_info,
+				    HEAP_IDX_ELEMENTS_INFO * idx_info, int pruning_type, PRUNING_CONTEXT * pcontext,
+				    int *force_count)
 {
-  int satisfies_constraints;
   int assign_idx;
   UPDATE_ASSIGNMENT *assign;
+  HEAP_ATTRVALUE *value = NULL;
   RECDES rec_descriptor = { 0, -1, REC_HOME, NULL };
   DB_VALUE *val = NULL;
   REPL_INFO_TYPE repl_info = REPL_INFO_TYPE_RBR_NORMAL;
@@ -23320,24 +23318,11 @@ qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, H
 
   need_clear = true;
 
-  /* evaluate constraint predicate */
-  satisfies_constraints = V_UNKNOWN;
-  if (odku->cons_pred != NULL)
+  /* evaluate dptr list */
+  if (qexec_execute_dptr_list (thread_p, dptr_list, xasl_state, false) != NO_ERROR)
     {
-      satisfies_constraints = eval_pred (thread_p, odku->cons_pred, vd, NULL);
-      if (satisfies_constraints == V_ERROR)
-	{
-	  ASSERT_ERROR_AND_SET (error);
-	  goto exit_on_error;
-	}
-
-      if (satisfies_constraints != V_TRUE)
-	{
-	  /* currently there are only NOT NULL constraints */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NULL_CONSTRAINT_VIOLATION, 0);
-	  error = ER_NULL_CONSTRAINT_VIOLATION;
-	  goto exit_on_error;
-	}
+      ASSERT_ERROR_AND_SET (error);
+      goto exit_on_error;
     }
 
   /* set values for object */
@@ -23358,7 +23343,7 @@ qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, H
       else
 	{
 	  assert_release (assign->regu_var != NULL);
-	  error = fetch_peek_dbval (thread_p, assign->regu_var, vd, NULL, NULL, NULL, &val);
+	  error = fetch_peek_dbval (thread_p, assign->regu_var, &xasl_state->vd, NULL, NULL, NULL, &val);
 	  if (error != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
@@ -23372,6 +23357,16 @@ qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, H
 	      ASSERT_ERROR ();
 	      goto exit_on_error;
 	    }
+	}
+
+      /* check NOT NULL on the value just set, not on the old value of the row */
+      value = heap_attrvalue_locate (odku->attr_ids[assign_idx], attr_info);
+      if (value != NULL && value->last_attrepr != NULL && value->last_attrepr->is_notnull
+	  && DB_IS_NULL (&value->dbvalue))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NULL_CONSTRAINT_VIOLATION, 0);
+	  error = ER_NULL_CONSTRAINT_VIOLATION;
+	  goto exit_on_error;
 	}
     }
 
@@ -24903,9 +24898,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 		{
 		  force_count = 0;
 		  error =
-		    qexec_execute_duplicate_key_update (thread_p, insert->odku, &insert->class_hfid, &xasl_state->vd,
-							scan_cache_op_type, &scan_cache, &attr_info, &index_attr_info,
-							&idx_info, insert->pruning_type, pcontext, &force_count);
+		    qexec_execute_duplicate_key_update (thread_p, insert->odku, xasl->dptr_list, &insert->class_hfid,
+							xasl_state, scan_cache_op_type, &scan_cache, &attr_info,
+							&index_attr_info, &idx_info, insert->pruning_type, pcontext,
+							&force_count);
 		  if (error != NO_ERROR)
 		    {
 		      GOTO_EXIT_ON_ERROR;
@@ -25117,9 +25113,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	  if (odku_assignments && insert->has_uniques)
 	    {
 	      error =
-		qexec_execute_duplicate_key_update (thread_p, insert->odku, &insert->class_hfid, &xasl_state->vd,
-						    scan_cache_op_type, &scan_cache, &attr_info, &index_attr_info,
-						    &idx_info, insert->pruning_type, pcontext, &force_count);
+		qexec_execute_duplicate_key_update (thread_p, insert->odku, xasl->dptr_list, &insert->class_hfid,
+						    xasl_state, scan_cache_op_type, &scan_cache, &attr_info,
+						    &index_attr_info, &idx_info, insert->pruning_type, pcontext,
+						    &force_count);
 	      if (error != NO_ERROR)
 		{
 		  GOTO_EXIT_ON_ERROR;

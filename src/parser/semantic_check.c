@@ -13987,8 +13987,8 @@ pt_dblink_dml_translate_subq (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE *
  * Note: A value bound from the source row has no place in the row unless the source SELECT selects it. Each
  *   such value is copied to the end of the select list as a hidden column, after name resolution and the
  *   semantic check, so no position, DISTINCT or single value check sees it. A local INSERT ... ON DUPLICATE KEY
- *   UPDATE adds the columns its values refer to after these checks too, at XASL generation
- *   (pt_append_assignment_references). The copies are hidden here because num_vals is counted from the visible
+ *   UPDATE adds the columns its values refer to after these checks too, before view translation
+ *   (mq_carry_odku_source_refs). The copies are hidden here because num_vals is counted from the visible
  *   columns. The copy and the value in the clause are
  *   marked (is_dblink_odku_value): XASL generation binds the value in the clause and finds the copies in the
  *   row by the mark.

@@ -4767,21 +4767,6 @@ stx_restore_odku_info (THREAD_ENTRY * thread_p, char *ptr)
 	}
     }
 
-  /* constraint predicate */
-  ptr = or_unpack_int (ptr, &offset);
-  if (offset == 0)
-    {
-      odku_info->cons_pred = NULL;
-    }
-  else
-    {
-      odku_info->cons_pred = stx_restore_pred_expr (thread_p, &xasl_unpack_info->packed_xasl[offset]);
-      if (odku_info->cons_pred == NULL)
-	{
-	  return NULL;
-	}
-    }
-
   /* cache attr info */
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)

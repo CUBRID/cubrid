@@ -287,7 +287,6 @@ struct update_assignment
 typedef struct odku_info ODKU_INFO;
 struct odku_info
 {
-  PRED_EXPR *cons_pred;		/* constraint predicate */
   int num_assigns;		/* number of assignments */
   UPDATE_ASSIGNMENT *assignments;	/* assignments */
   HEAP_CACHE_ATTRINFO *attr_info;	/* attr info */

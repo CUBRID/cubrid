@@ -86,6 +86,7 @@ struct scopes
   unsigned short correlation_level;
   /* how far up the stack was a name found? */
   short location;		/* for outer join */
+  bool is_same_level;		/* specs of the same query level as the previous scope, only looked up after it */
 };
 
 typedef struct pt_bind_names_arg PT_BIND_NAMES_ARG;
@@ -991,7 +992,10 @@ pt_bind_name_or_path_in_scope (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind
 	      /* give up; this kind of name should be in level 0 scopes */
 	      break;
 	    }
-	  level++;
+	  if (scope->next == NULL || !scope->next->is_same_level)
+	    {
+	      level++;
+	    }
 	}
       if (node && er_errid () == ER_OBJ_INVALID_ATTRIBUTE)
 	{
@@ -2311,6 +2315,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
   scopestack.specs = NULL;
   scopestack.correlation_level = 0;
   scopestack.location = 0;
+  scopestack.is_same_level = false;
 
   /* prepend local scope to scopestack and then bind names */
   switch (node->node_type)
@@ -3482,9 +3487,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	  if (PT_IS_SELECT (value_list))
 	    {
 	      /* Some assignments may reference attributes from the select query that need to be resolved too. Add the
-	       * specs from the select statement as a scope in the stack. */
+	       * specs from the select statement as a scope in the stack. A subquery of an assignment runs for a row of
+	       * both, so the scope is at the level of the target. */
 	      extended_scope.next = bind_arg->scopes->next;
 	      extended_scope.specs = value_list->info.query.q.select.from;
+	      extended_scope.correlation_level = 0;
+	      extended_scope.location = 0;
+	      extended_scope.is_same_level = true;
 	      scopestack.correlation_level = 0;
 	      scopestack.location = 0;
 	      bind_arg->scopes->next = &extended_scope;
@@ -9971,6 +9980,7 @@ pt_quick_resolve_names (PARSER_CONTEXT * parser, PT_NODE ** spec_p, PT_NODE ** n
   scopestack.specs = spec;
   scopestack.correlation_level = 0;
   scopestack.location = 0;
+  scopestack.is_same_level = false;
 
   bind_arg.scopes = &scopestack;
   spec_frame.next = bind_arg.spec_frames;

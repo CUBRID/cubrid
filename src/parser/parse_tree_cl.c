@@ -14695,6 +14695,7 @@ pt_apply_insert (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.insert.internal_stmts, arg);
   PT_APPLY_WALK (parser, p->info.insert.waitsecs_hint, arg);
   PT_APPLY_WALK (parser, p->info.insert.odku_assignments, arg);
+  PT_APPLY_WALK (parser, p->info.insert.odku_source_refs, arg);
   PT_APPLY_WALK (parser, p->info.insert.odku_non_null_attrs, arg);
   PT_APPLY_WALK (parser, p->info.insert.non_null_attrs, arg);
   PT_APPLY_WALK (parser, p->info.insert.default_values, arg);

@@ -13629,7 +13629,7 @@ static int do_find_unique_constraint_violations (DB_OTMPL * tmpl, bool for_updat
 static int do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tpl, PT_NODE * update_stmt);
 static int do_replace_into (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * spec, PT_NODE * class_specs);
 static int is_replace_or_odku_allowed (DB_OBJECT * obj, int *allowed);
-static PT_NODE *pt_append_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *pt_replace_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *do_check_insert_server_allowed (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *do_find_insert_id_reader (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *do_set_insert_server_not_allowed (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg,
@@ -13918,7 +13918,7 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       if (contextp->xasl)
 	{
-	  assert (contextp->xasl->dptr_list == NULL);
+	  assert (contextp->xasl->dptr_list == NULL || statement->info.insert.odku_assignments != NULL);
 
 	  if (error == NO_ERROR)
 	    {
@@ -15735,7 +15735,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
-      /* count elements in the select list before we modify it for ON DUPLICATE KEY UPDATE statements */
+      /* the columns ON DUPLICATE KEY UPDATE reads are hidden: they are not values of the new row */
       degree = pt_length_of_select_list (pt_get_select_list (parser, qry), EXCLUDE_HIDDEN_COLUMNS);
       if (degree <= 0)
 	{
@@ -15744,15 +15744,14 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	}
       if (qry->etc == NULL)
 	{
-	  if (statement->info.insert.odku_assignments != NULL)
+	  if (statement->node_type == PT_INSERT && statement->info.insert.odku_source_refs != NULL)
 	    {
-	      /* Add nodes referenced in odku_assignments to the select list because we need those values when
-	       * evaluating values for update. */
+	      /* the values of the source that odku_assignments read are known when the cursor is on a row */
 	      odku_arg.insert_stmt = statement;
 	      odku_arg.cursor_p = &cursor_id;
 
 	      statement->info.insert.odku_assignments =
-		parser_walk_tree (parser, statement->info.insert.odku_assignments, pt_append_odku_references,
+		parser_walk_tree (parser, statement->info.insert.odku_assignments, pt_replace_odku_references,
 				  (void *) (&odku_arg), NULL, NULL);
 	      if (statement->info.insert.odku_assignments == NULL || pt_has_error (parser))
 		{
@@ -23216,112 +23215,55 @@ end:
 }
 
 /*
- * pt_append_odku_references () - append references to SELECT specs from
- *				  on duplicate key assignments to the SELECT
- *				  list
- * return :
+ * pt_replace_odku_references () - replace the columns of the source that the on duplicate key assignments of an
+ *				   INSERT ... SELECT read with references to the cursor of the source
+ * return : node or the PT_TUPLE_VALUE that replaces it
  * parser (in) :
- * node (in) :
- * arg (in) :
+ * node (in) : node of the assignments
+ * arg (in) : ODKU_TUPLE_VALUE_ARG
  * continue_walk (in) :
  *
- * Note: This function rewrites the update assignments of an
- *  INSERT...SELECT... ON DUPLICATE KEY UPDATE statement so that they can be
- *  evaluated as constants. In order for this to be done, all right hand
- *  references to attributes from the SELECT specs are added to the
- *  SELECT list and replaced in assignments with PT_TUPLE_VALUE nodes. We can
- *  only handle PT_NAME and PT_DOT_ (PT_NAME.PT_NAME) nodes here. We should
- *  not encounter complex path expressions here but we will not throw an error
- *  if we do. Complex path expression will either be foldable or we will throw
- *  an error when we try to evaluate them.
+ * Note: This function rewrites the update assignments so that they can be evaluated as constants. The source already
+ *  selects the columns (mq_carry_odku_source_refs). They are PT_NAME or PT_DOT_ nodes.
  */
 static PT_NODE *
-pt_append_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+pt_replace_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  ODKU_TUPLE_VALUE_ARG *odku_arg;
-  PT_NODE *insert_spec = NULL;
-  PT_NODE *select = NULL, *select_list = NULL, *select_spec = NULL, *spec = NULL;
-  PT_NODE *name_node = NULL;
+  ODKU_TUPLE_VALUE_ARG *odku_arg = (ODKU_TUPLE_VALUE_ARG *) arg;
+  PT_NODE *ref, *next, *tuple_value;
+  int index;
 
   *continue_walk = PT_CONTINUE_WALK;
 
-  if (node == NULL || arg == NULL)
+  if (node->node_type != PT_NAME && node->node_type != PT_DOT_)
     {
-      *continue_walk = PT_STOP_WALK;
       return node;
     }
 
-  odku_arg = (ODKU_TUPLE_VALUE_ARG *) arg;
-
-  if (odku_arg->insert_stmt->node_type != PT_INSERT)
+  index = odku_arg->insert_stmt->info.insert.odku_source_pos;
+  for (ref = odku_arg->insert_stmt->info.insert.odku_source_refs; ref != NULL; ref = ref->next, index++)
     {
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-      *continue_walk = PT_STOP_WALK;
-      return NULL;
-    }
-
-  if (odku_arg->insert_stmt->info.insert.value_clauses->node_type != PT_NODE_LIST)
-    {
-      *continue_walk = PT_STOP_WALK;
-      return node;
-    }
-
-  insert_spec = odku_arg->insert_stmt->info.insert.spec;
-
-  select = odku_arg->insert_stmt->info.insert.value_clauses->info.node_list.list;
-  if (!PT_IS_SELECT (select))
-    {
-      *continue_walk = PT_STOP_WALK;
-      return node;
-    }
-
-  select_list = pt_get_select_list (parser, select);
-  if (select_list == NULL)
-    {
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-      return NULL;
-    }
-
-  if (node->node_type == PT_NAME)
-    {
-      name_node = node;
-    }
-  else if (node->node_type == PT_DOT_)
-    {
-      if (node->info.dot.arg1 == NULL || node->info.dot.arg1->node_type != PT_NAME)
+      if (pt_check_path_eq (parser, ref, node) == 0)
 	{
-	  return node;
-	}
+	  next = node->next;
+	  node->next = NULL;
+	  tuple_value = pt_tuple_value (parser, node, odku_arg->cursor_p, index);
+	  if (tuple_value == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "allocate new node");
+	      *continue_walk = PT_STOP_WALK;
+	      node->next = next;
+	      return node;
+	    }
+	  tuple_value->next = next;
 
-      /* do not visit leaves */
-      *continue_walk = PT_LIST_WALK;
-      name_node = node->info.dot.arg1;
-    }
-  else
-    {
-      return node;
-    }
-
-  if (name_node->info.name.spec_id == insert_spec->info.spec.id)
-    {
-      /* node belongs to the insert class, nothing to be done here */
-      return node;
-    }
-
-  select_spec = select->info.query.q.select.from;
-  for (spec = select_spec; spec != NULL; spec = spec->next)
-    {
-      if (name_node->info.name.spec_id == spec->info.spec.id)
-	{
+	  /* do not visit leaves */
 	  *continue_walk = PT_LIST_WALK;
-	  return pt_make_tuple_value_reference (parser, node, select_list, odku_arg->cursor_p);
+	  return tuple_value;
 	}
     }
 
-  /* There might be names which do not belong to either the select specs or the insert specs: ON DUPLICATE UPDATE set
-   * column = (SELECT ...) */
+  /* a column of the insert class, or a name of a subquery: ON DUPLICATE UPDATE set column = (SELECT ...) */
   return node;
 }
 
