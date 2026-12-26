@@ -1487,7 +1487,7 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
 
   ptr = or_unpack_int (recv_data, &reply_code);
 
-  if (reply_code == NO_ERROR || reply_code == ER_CDC_ADJUSTED_LSA)
+  if (reply_code == NO_ERROR)
     {
       ptr = or_unpack_log_lsa (ptr, lsa);
       or_unpack_int64 (ptr, timestamp);
@@ -1536,15 +1536,19 @@ cubrid_log_error:
 }
 
 /*
- * cubrid_log_find_lsa () -
- *   return:
- *   timestamp(in):
- *   lsa(out):
+ * cubrid_log_find_lsa () - find the position in the log to start the extraction from
+ *   return: CUBRID_LOG_SUCCESS, CUBRID_LOG_SUCCESS_WITH_ADJUSTED_LSA if the given time is outside the times recorded
+ *           in the log and the server chose the oldest or the latest position instead, or an error code
+ *   timestamp(in/out): time to start from, replaced with the time of the position found, or with the current time of
+ *                      the server if the latest position was chosen
+ *   lsa(out): position found
+ *
+ * Note: if the position is already set, it is returned with CUBRID_LOG_SUCCESS and timestamp is left as it is.
  */
 int
 cubrid_log_find_lsa (time_t * timestamp, uint64_t * lsa)
 {
-  int err_code;
+  int err_code = CUBRID_LOG_SUCCESS;
 
   if (g_trace_log_level == 1)
     {
@@ -1573,7 +1577,8 @@ cubrid_log_find_lsa (time_t * timestamp, uint64_t * lsa)
 
   if (LSA_ISNULL (&g_next_lsa))
     {
-      if (cubrid_log_find_start_lsa (timestamp, &g_next_lsa) != CUBRID_LOG_SUCCESS)
+      err_code = cubrid_log_find_start_lsa (timestamp, &g_next_lsa);
+      if (err_code != CUBRID_LOG_SUCCESS && err_code != CUBRID_LOG_SUCCESS_WITH_ADJUSTED_LSA)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_LSA_NOT_FOUND, NULL);
 	}
@@ -1587,7 +1592,7 @@ cubrid_log_find_lsa (time_t * timestamp, uint64_t * lsa)
 				 LSA_AS_ARGS (&g_next_lsa));
     }
 
-  return CUBRID_LOG_SUCCESS;
+  return err_code;
 
 cubrid_log_error:
 
