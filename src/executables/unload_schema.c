@@ -244,6 +244,7 @@ static void emit_primary_and_unique_def (extract_context & ctxt, print_output & 
 static void emit_reverse_unique_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * class_);
 static int emit_index_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * class_);
 static void emit_domain_def (extract_context & ctxt, print_output & output_ctx, DB_DOMAIN * domains);
+static void emit_quoted_string (print_output & output_ctx, const char *str, size_t size);
 static int emit_autoincrement_def (print_output & output_ctx, DB_ATTRIBUTE * attribute);
 static void emit_method_def (extract_context & ctxt, print_output & output_ctx, DB_METHOD * method,
 			     METHOD_QUALIFIER qualifier);
@@ -3925,6 +3926,27 @@ emit_index_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * c
 
 
 /*
+ * emit_quoted_string - emit a string literal, doubling each single quote in it
+ *    return: void
+ *    str(in): string to emit
+ *    size(in): byte size of str
+ */
+static void
+emit_quoted_string (print_output & output_ctx, const char *str, size_t size)
+{
+  const char *end = str + size;
+  const char *quote;
+
+  output_ctx ("'");
+  while ((quote = (const char *) memchr (str, '\'', end - str)) != NULL)
+    {
+      output_ctx ("%.*s''", (int) (quote - str), str);
+      str = quote + 1;
+    }
+  output_ctx ("%.*s'", (int) (end - str), str);
+}
+
+/*
  * emit_domain_def - emit a domain defintion part
  *    return: void
  *    domains(in): domain list
@@ -4002,13 +4024,17 @@ emit_domain_def (extract_context & ctxt, print_output & output_ctx, DB_DOMAIN * 
 		  }
 
 		output_ctx ("(");
-		for (i = 1; i < count; i++)
+		for (i = 1; i <= count; i++)
 		  {
+		    if (i > 1)
+		      {
+			output_ctx (", ");
+		      }
 		    elem = &DOM_GET_ENUM_ELEM (domain, i);
-		    output_ctx ("'%s', ", DB_GET_ENUM_ELEM_STRING (elem));
+		    emit_quoted_string (output_ctx, DB_GET_ENUM_ELEM_STRING (elem),
+					DB_GET_ENUM_ELEM_STRING_SIZE (elem));
 		  }
-		elem = &DOM_GET_ENUM_ELEM (domain, count);
-		output_ctx ("'%s')", DB_GET_ENUM_ELEM_STRING (elem));
+		output_ctx (")");
 		has_collation = 1;
 		break;
 	      }
@@ -4032,7 +4058,9 @@ emit_domain_def (extract_context & ctxt, print_output & output_ctx, DB_DOMAIN * 
 	      json_schema = db_domain_raw_json_schema (domain);
 	      if (json_schema != NULL)
 		{
-		  output_ctx ("('%s')", json_schema);
+		  output_ctx ("(");
+		  emit_quoted_string (output_ctx, json_schema, strlen (json_schema));
+		  output_ctx (")");
 		}
 	      break;
 
