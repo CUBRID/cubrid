@@ -1181,22 +1181,29 @@ gültigen Optionen:\n\
   -k, --keys-file-path              Pfad der Schlüsseldatei (_keys) für TDE, die beim Wiederherstellen verwendet werden soll\n
 
 $set 54 MSGCAT_UTIL_SET_DELVOLDB
-21 Bereit, die folgenden Mengen zu entfernen:\n\n
-22 Möchten Sie fortfahren? (Y/N)
-31 System-Volume oder den ersten Band nicht entfernen (Volid: %1$d).\n
-32 Kann das Volume nicht gefunden (volid : %1$d).\n
-33 Es gibt zu viele Volids (Max Volids: %1$d).\n
-34 Ungültige VOLID(%1$s).\n
+21 Enter DBA password: 
+22 Enter the volume id to delete (q: quit): 
+23 Do you wish to delete the volume (volume id: %1$d)? (y/n) 
+31 Volumes that can be deleted:\n\n
+32 volid  purpose            total_pages   free_pages  volume_name\n
+33 %1$5d  %2$-16s  %3$12d %4$12d  %5$s\n
+34 There is no volume that can be deleted. Only the last permanent volume, other than volume 0, can be deleted when it has no used sectors.\n
+35 The volume was not deleted.\n
+36 The volume (volume id: %1$d) has been deleted. The next backup must be a full backup (level 0); a level 1 or 2 backup is refused until then.\n
+37 The volume file %1$s could not be removed. It is no longer part of the database; remove it manually before the database is started again.\n
+41 Invalid volume id (%1$s).\n
+42 Cannot delete the first volume (volume id: %1$d).\n
+43 Cannot find the permanent volume (volume id: %1$d).\n
+44 Cannot delete the volume (volume id: %1$d). Only the last permanent volume (volume id: %2$d) can be deleted.\n
+45 Cannot delete the volume (volume id: %1$d). It has used pages.\n
 60 \
-delvoldb: Entfernen eines Leervolumen-Datei der Datenbank.\n\
-Anwendung: %1$s delvoldb [OPTION] Datenbank-Name -i Volid\n\
+delvoldb: Delete an empty volume from the database.\n\
+usage: %1$s delvoldb [OPTION] database-name\n\
 \n\
-gültigen Optionen:\n\
-  -c, --clear-cache                Sie alle Cache-Dateien im temporären Temp Volumen deaktivieren \n\
-  -f, --force                      die Lautstärke zu entfernen, ohne eine Aufforderung zur Überprüfung\n\
-  -p, --dba-password=PASS          Kennwort des DBA-Benutzer; fordert, wenn nicht angegeben\n\
-  -S, --SA-mode                    Stand-alone-Modus Ausführung\n\
-  -C, --CS-mode                    Client-Server-Modus Ausführung\n
+valid options:\n\
+  -S, --SA-mode                    stand-alone mode execution\n\
+  -i, --volid=ID                   id of the volume to delete; prompts for one if not specified\n\
+  -p, --dba-password=PASS          password of the DBA user; will prompt if not specified\n
 
 $set 55 MSGCAT_UTIL_SET_VACUUMDB
 20 vacuumdb vorübergehend nicht verfügbar ist für Client-Server-Modus\n
