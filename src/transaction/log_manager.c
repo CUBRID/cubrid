@@ -11575,17 +11575,28 @@ log_check_ha_delay_info_execute (cubthread::entry &thread_ref)
  *
  *   synced(in): the flush synced the log volume
  *
- * NOTE: The only broadcast of gc_cond. The commit batching window moves its epoch in the same hold of gc_mutex,
- *       where the woken waiters read it.
+ * NOTE: The only broadcast to the wait slots. A waiter requests a flush and sleeps in one hold of the mutex of its slot.
+ *       The request flag is cleared before the slots are woken, so no request is lost: a waiter that requested before
+ *       the flag was cleared is woken here, and requests again when its record is not on disk yet; a later request
+ *       leaves the flag set for the next cycle. The epoch of the commit batching window moves before the slots are woken
+ *       too: a woken waiter reads the new one.
  */
 static void
 log_release_commit_waiters (bool synced)
 {
-  pthread_mutex_lock (&log_Gl.group_commit_info.gc_mutex);
+  int i;
+
   cublog::commit_batch.on_broadcast (synced);
-  pthread_cond_broadcast (&log_Gl.group_commit_info.gc_cond);
   log_Flush_has_been_requested = false;
-  pthread_mutex_unlock (&log_Gl.group_commit_info.gc_mutex);
+
+  for (i = 0; i < LOG_COMMIT_WAIT_SLOT_COUNT; i++)
+    {
+      LOG_COMMIT_WAIT_SLOT *slot = &log_Gl.group_commit_info.wait_slots[i];
+
+      pthread_mutex_lock (&slot->mutex);
+      pthread_cond_broadcast (&slot->cond);
+      pthread_mutex_unlock (&slot->mutex);
+    }
 }
 
 static void

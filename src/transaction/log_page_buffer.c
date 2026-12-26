@@ -658,8 +658,11 @@ logpb_initialize_pool (THREAD_ENTRY * thread_p)
   log_prior_inflight_initialize ();
   pthread_mutex_init (&log_Gl.chkpt_lsa_lock, NULL);
 
-  pthread_cond_init (&group_commit_info->gc_cond, NULL);
-  pthread_mutex_init (&group_commit_info->gc_mutex, NULL);
+  for (i = 0; i < LOG_COMMIT_WAIT_SLOT_COUNT; i++)
+    {
+      pthread_cond_init (&group_commit_info->wait_slots[i].cond, NULL);
+      pthread_mutex_init (&group_commit_info->wait_slots[i].mutex, NULL);
+    }
 
   pthread_mutex_init (&writer_info->wr_list_mutex, NULL);
 
@@ -694,6 +697,8 @@ error:
 void
 logpb_finalize_pool (THREAD_ENTRY * thread_p)
 {
+  int i;
+
   assert (LOG_CS_OWN_WRITE_MODE (NULL));
 
   if (logpb_Initialized == false)
@@ -733,8 +738,11 @@ logpb_finalize_pool (THREAD_ENTRY * thread_p)
 
   pthread_mutex_destroy (&log_Gl.chkpt_lsa_lock);
 
-  pthread_mutex_destroy (&log_Gl.group_commit_info.gc_mutex);
-  pthread_cond_destroy (&log_Gl.group_commit_info.gc_cond);
+  for (i = 0; i < LOG_COMMIT_WAIT_SLOT_COUNT; i++)
+    {
+      pthread_mutex_destroy (&log_Gl.group_commit_info.wait_slots[i].mutex);
+      pthread_cond_destroy (&log_Gl.group_commit_info.wait_slots[i].cond);
+    }
 
   logpb_finalize_writer_info ();
 
@@ -4145,7 +4153,7 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
   bool woken = false;
   UINT64 epoch = 0;
   UINT64 slept_epoch;
-  LOG_GROUP_COMMIT_INFO *group_commit_info = &log_Gl.group_commit_info;
+  LOG_COMMIT_WAIT_SLOT *wait_slot;
   LOG_TDES *tdes = NULL;
 
   assert (flush_lsa != NULL && !LSA_ISNULL (flush_lsa));
@@ -4217,6 +4225,7 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	}
 
       tdes = logpb_note_commit_batch_wait (thread_p, flush_lsa);
+      wait_slot = &log_Gl.group_commit_info.wait_slots[thread_p->index % LOG_COMMIT_WAIT_SLOT_COUNT];
 
       while (logpb_need_wal (flush_lsa))
 	{
@@ -4224,10 +4233,12 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	  (void) timeval_add_msec (&tmp_timeval, &start_time, max_wait_time_in_msec);
 	  (void) timeval_to_timespec (&to, &tmp_timeval);
 
-	  rv = pthread_mutex_lock (&group_commit_info->gc_mutex);
+	  /* read before the check: a flush that ends between the check and the wait still wakes this slot, and moves the epoch */
+	  slept_epoch = cublog::commit_batch.epoch ();
+	  rv = pthread_mutex_lock (&wait_slot->mutex);
 	  if (!logpb_need_wal (flush_lsa))
 	    {
-	      pthread_mutex_unlock (&group_commit_info->gc_mutex);
+	      pthread_mutex_unlock (&wait_slot->mutex);
 	      /* a flush ended the wait before a broadcast did */
 	      woken = false;
 	      break;
@@ -4237,15 +4248,14 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	    {
 	      log_wakeup_log_flush_daemon ();
 	    }
-	  slept_epoch = cublog::commit_batch.epoch ();
-	  (void) pthread_cond_timedwait (&group_commit_info->gc_cond, &group_commit_info->gc_mutex, &to);
+	  (void) pthread_cond_timedwait (&wait_slot->cond, &wait_slot->mutex, &to);
 	  if (tdes != NULL)
 	    {
-	      /* only a broadcast moves the epoch, under gc_mutex: a timeout or a spurious wakeup leaves it as it was */
+	      /* the epoch moves before the slots are woken: a timeout or a spurious wakeup leaves it as it was */
 	      epoch = cublog::commit_batch.epoch ();
 	      woken = epoch != slept_epoch;
 	    }
-	  pthread_mutex_unlock (&group_commit_info->gc_mutex);
+	  pthread_mutex_unlock (&wait_slot->mutex);
 
 	  need_wakeup_LFT = true;
 	}
