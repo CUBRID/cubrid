@@ -70,6 +70,7 @@ typedef enum
   FI_TEST_FILE_IO_FORMAT = 100100,
   FI_TEST_FILE_IO_WRITE_PARTS1 = 100101,
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
+  FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL = 100103,	/* fail the allocation of the last backup read task */
   FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL = 100104,	/* fail the backup of the keys file after its header */
 
   /* PAGE BUFFER (100200 ~ 100299) */
@@ -85,6 +86,8 @@ typedef enum
   FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD = 200004,	/* hold a deallocation that wrote a new partial table
 								 * page over the merged table page it had deallocated,
 								 * its log flushed */
+  FI_TEST_FILE_MANAGER_TRACKER_ITEM_BAD_ALLOC = 200005,	/* throw std::bad_alloc where a file tracker walk adds an
+							 * item to its sets, the tracker pages latched */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
@@ -142,6 +145,9 @@ typedef enum
   FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE = 900002,	/* as 900001, and the buffer replaces the pages let go
 							 * meanwhile: they come back in other frames, their LSAs
 							 * unchanged */
+  FI_TEST_HEAP_RECORD_BUFFER_BAD_ALLOC = 900020,	/* fail the buffer of a record being built as out of memory:
+							 * rows of INSERT and UPDATE, and _db_serial rows and their
+							 * undo */
 
   /* OOS */
   FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT = 1000000,	/* the OOS reclaimer's fix of a chain head for its delete fails as

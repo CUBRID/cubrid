@@ -18474,7 +18474,10 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   do
     {
       /* build record buffer */
-      new_recdes->resize_buffer (inline_size_after_oos);
+      if (new_recdes->try_resize_buffer (inline_size_after_oos) != NO_ERROR)
+	{
+	  return S_ERROR;
+	}
       or_init (&buf, new_recdes->get_data_for_modify (), (int) inline_size_after_oos);
 
       /* build header */
@@ -37725,16 +37728,12 @@ heap_scancache_block_allocate (cubmem::block &b, size_t size)
       return;
     }
 
-  if (b.ptr == NULL)
+  char *new_ptr = (char *) ((b.ptr == NULL) ? db_private_alloc (NULL, size) : db_private_realloc (NULL, b.ptr, size));
+  if (new_ptr == NULL)
     {
-      b.ptr = (char *) db_private_alloc (NULL, size);
-      assert (b.ptr != NULL);
+      throw cubmem::bad_block_alloc (size);
     }
-  else
-    {
-      b.ptr = (char *) db_private_realloc (NULL, b.ptr, size);
-      assert (b.ptr != NULL);
-    }
+  b.ptr = new_ptr;
   b.dim = size;
 }
 

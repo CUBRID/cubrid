@@ -35,6 +35,7 @@
 
 #include <utility>
 
+#include "alloc_error.hpp"
 #include "area_alloc.h"
 #include "compressor.hpp"
 #include "db_json.hpp"
@@ -10204,7 +10205,7 @@ pr_data_writeval (struct or_buf *buf, DB_VALUE * value)
 /*
  * pr_valstring - Take the value and formats it using the sptrfunc member of
  * the pr_type vector for the appropriate type.
- *    return: a freshly db_private_realloc()'ed string with a printed rep of "val" in it
+ *    return: a freshly db_private_realloc()'ed string with a printed rep of "val" in it, or NULL if out of memory
  *    val(in): some DB_VALUE
  * Note:
  *    The caller is responsible for eventually freeing the memory using db_private_free()
@@ -10217,19 +10218,27 @@ char *
 pr_valstring (const DB_VALUE * val)
 {
   const size_t BUFFER_SIZE = 1024;
-  string_buffer sb (cubmem::PRIVATE_BLOCK_ALLOCATOR, BUFFER_SIZE);
+  char *printed = NULL;		/* caller should use db_private_free () to deallocate it */
 
-  if (val == NULL || DB_IS_NULL (val))
+  /* *INDENT-OFF* */
+  (void) cubmem::catch_alloc_error ([&]
     {
-      /* space with terminating NULL */
-      sb ("(null)");
-    }
-  else
-    {
-      db_sprint_value (val, sb);
-    }
+      string_buffer sb (cubmem::PRIVATE_BLOCK_ALLOCATOR, BUFFER_SIZE);
 
-  return sb.release_ptr ();	//caller should use db_private_free() to deallocate it
+      if (val == NULL || DB_IS_NULL (val))
+	{
+	  /* space with terminating NULL */
+	  sb ("(null)");
+	}
+      else
+	{
+	  db_sprint_value (val, sb);
+	}
+      printed = sb.release_ptr ();
+    });
+  /* *INDENT-ON* */
+
+  return printed;
 }
 
 /*
