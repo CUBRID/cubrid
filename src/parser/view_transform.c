@@ -8869,6 +8869,12 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
   PT_SELECT_INFO_SET_FLAG (derived, PT_SELECT_INFO_HAS_AGG);
   PT_SELECT_INFO_CLEAR_FLAG (agg_sel, PT_SELECT_INFO_HAS_AGG);
 
+  /* the aggregates of the derived query need every row of a group, and it is the one that scans the index now */
+  if (PT_SELECT_INFO_IS_FLAGED (agg_sel, PT_SELECT_INFO_DISABLE_LOOSE_SCAN))
+    {
+      PT_SELECT_INFO_SET_FLAG (derived, PT_SELECT_INFO_DISABLE_LOOSE_SCAN);
+    }
+
   derived->info.query.q.select.using_index = agg_sel->info.query.q.select.using_index;
   agg_sel->info.query.q.select.using_index = NULL;
 
