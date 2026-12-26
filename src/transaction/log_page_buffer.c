@@ -319,6 +319,7 @@ static void logpb_set_unavailable_archive (THREAD_ENTRY * thread_p, int arv_num)
 static void logpb_dismount_log_archive (THREAD_ENTRY * thread_p);
 static bool logpb_is_archive_available (THREAD_ENTRY * thread_p, int arv_num);
 static void logpb_archive_active_log (THREAD_ENTRY * thread_p);
+static void logpb_sync_header_before_archive_removal (THREAD_ENTRY * thread_p);
 static int logpb_remove_archive_logs_internal (THREAD_ENTRY * thread_p, int first, int last, const char *info_reason);
 static void logpb_append_archives_removed_to_log_info (int first, int last, const char *info_reason);
 static int logpb_verify_length (const char *db_fullname, const char *log_path, const char *log_prefix);
@@ -3014,7 +3015,13 @@ logpb_write_toflush_pages_to_archive (THREAD_ENTRY * thread_p)
   if ((bg_arv_info->current_page_id - bg_arv_info->last_sync_pageid) > prm_get_integer_value (PRM_ID_PB_SYNC_ON_NFLUSH))
     {
       /* System volume. No need to sync DWB. */
-      fileio_synchronize (thread_p, bg_arv_info->vdes, log_Name_bg_archive, false);
+      if (fileio_synchronize (thread_p, bg_arv_info->vdes, log_Name_bg_archive, false) == NULL_VOLDES)
+	{
+	  /* the OS reports a lost write only once: give this copy up; logpb_archive_active_log () copies all pages */
+	  fileio_dismount (thread_p, bg_arv_info->vdes);
+	  bg_arv_info->vdes = NULL_VOLDES;
+	  return;
+	}
       bg_arv_info->last_sync_pageid = bg_arv_info->current_page_id;
     }
 }
@@ -3474,6 +3481,8 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
    * the last append record as log end record. Flush and then check it back.
    */
 
+  need_sync = false;
+
   if (log_Pb.partial_append.status == LOGPB_APPENDREC_IN_PROGRESS)
     {
       /* Flush all log append records on such page except the current log record which has not been finished.
@@ -3519,6 +3528,8 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 	  error_code = ER_FAILED;
 	  goto error;
 	}
+      /* This may be the only page this call writes; its records must be synced before nxio_lsa moves past them. */
+      need_sync = true;
       log_Gl.hdr.eof_lsa.store (log_Gl.append.prev_lsa.load ());
 
       log_Pb.partial_append.status = LOGPB_APPENDREC_PARTIAL_FLUSHED_END_OF_LOG;
@@ -3626,7 +3637,6 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 
   idxflush = -1;
   prv_bufptr = NULL;
-  need_sync = false;
 
   rv = pthread_mutex_lock (&flush_info->flush_mutex);
   hold_flush_mutex = true;
@@ -3772,6 +3782,22 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 
 	  error_code = ER_FAILED;
 	  goto error;
+	}
+
+      /* The pages written above must be on disk before the nxio_lsa page is. Until a sync, the OS and the device may
+       * write the pages in any order; if only the nxio_lsa page survived a power loss, its records would lead the
+       * recovery into a slot still holding a page of the previous round of the active log. Same condition as the sync
+       * below, which alone advances total_sync_count. */
+      if (need_sync
+	  && (prm_get_integer_value (PRM_ID_SUPPRESS_FSYNC) == 0
+	      || (log_Stat.total_sync_count % prm_get_integer_value (PRM_ID_SUPPRESS_FSYNC) == 0)))
+	{
+	  /* System volume. No need to sync DWB. */
+	  if (fileio_synchronize (thread_p, log_Gl.append.vdes, log_Name_active, false) == NULL_VOLDES)
+	    {
+	      error_code = ER_FAILED;
+	      goto error;
+	    }
 	}
 
       logpb_write_page_to_disk (thread_p, bufptr->logpage, bufptr->pageid);
@@ -6239,12 +6265,18 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 
   if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && bg_arv_info->vdes != NULL_VOLDES)
     {
-      fileio_dismount (thread_p, vdes);
+      /* sync here, not in fileio_dismount (), which does not tell when its sync fails */
+      if (fileio_synchronize (thread_p, vdes, log_Name_bg_archive, false) == NULL_VOLDES)
+	{
+	  goto error;
+	}
+      fileio_dismount_without_fsync (thread_p, vdes);
       vdes = NULL_VOLDES;
       bg_arv_info->vdes = NULL_VOLDES;
 
-      /* rename _lgar_t to _lgar[number] name */
-      if (fileio_rename (NULL_VOLID, log_Name_bg_archive, arv_name) == NULL)
+      /* rename _lgar_t to _lgar[number] name, on disk before the log header that names the archive is */
+      if (fileio_rename (NULL_VOLID, log_Name_bg_archive, arv_name) == NULL
+	  || fileio_synchronize_directory (thread_p, arv_name) != NO_ERROR)
 	{
 	  goto error;
 	}
@@ -6285,6 +6317,16 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
   /* Flush the log header to reflect the archive */
   logpb_flush_header (thread_p);
 
+  /* The header must be on disk before the next append pages overwrite the archived ones. If only those pages survived a
+   * power loss, the old nxarv_pageid would have the next archiving read pages that are no longer in the active log.
+   * System volume. No need to sync DWB. */
+  if (fileio_synchronize (thread_p, log_Gl.append.vdes, log_Name_active, false) == NULL_VOLDES)
+    {
+      /* the header on disk may already name the archive: do not let the error path remove it */
+      vdes = NULL_VOLDES;
+      goto error;
+    }
+
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_ARCHIVE_CREATED, 3, arv_name, arvhdr->fpageid, last_pageid);
 
   /* Cast the archive information. May be used again */
@@ -6299,6 +6341,9 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
   log_Gl.archive.vdes = vdes;
 
   LOG_ARCHIVE_CS_EXIT (thread_p);
+
+  /* log_Gl.archive owns the volume now, and the header on disk names it: the error path must not remove it */
+  vdes = NULL_VOLDES;
 
   catmsg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_LOGINFO_ARCHIVE);
   if (catmsg == NULL)
@@ -6414,6 +6459,29 @@ error:
     }
 
   logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_archive_active_log");
+}
+
+/*
+ * logpb_sync_header_before_archive_removal - Make the log header durable before archives are removed
+ *
+ * return: nothing
+ *
+ * NOTE: logpb_flush_header () only writes the header. If the removal of an
+ *   archive survived a power loss and the header did not, the recovery would
+ *   start from the previous checkpoint and look for the removed archive.
+ *   The caller holds LOG_CS: a write error of the active log is reported to
+ *   one sync only, and it must not be taken from a log flush that is running.
+ */
+static void
+logpb_sync_header_before_archive_removal (THREAD_ENTRY * thread_p)
+{
+  assert (LOG_CS_OWN_WRITE_MODE (thread_p));
+
+  /* System volume. No need to sync DWB. */
+  if (fileio_synchronize (thread_p, log_Gl.append.vdes, log_Name_active, false) == NULL_VOLDES)
+    {
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "logpb_sync_header_before_archive_removal");
+    }
 }
 
 int
@@ -6644,6 +6712,7 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	    }
 #endif /* SA_MODE */
 	  logpb_flush_header (thread_p);	/* to get rid of archives */
+	  logpb_sync_header_before_archive_removal (thread_p);
 	}
 
       vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "last_arv_num_to_delete is %d", last_arv_num_to_delete);
@@ -6856,10 +6925,11 @@ logpb_remove_archive_logs (THREAD_ENTRY * thread_p, const char *info_reason)
   first_deleted_arv_num = log_Gl.hdr.last_deleted_arv_num + 1;
   if (last_deleted_arv_num >= 0)
     {
-      logpb_remove_archive_logs_internal (thread_p, first_deleted_arv_num, last_deleted_arv_num, info_reason);
-
       log_Gl.hdr.last_deleted_arv_num = last_deleted_arv_num;
       logpb_flush_header (thread_p);	/* to get rid of archives */
+      logpb_sync_header_before_archive_removal (thread_p);
+
+      logpb_remove_archive_logs_internal (thread_p, first_deleted_arv_num, last_deleted_arv_num, info_reason);
 
       _er_log_debug (ARG_FILE_LINE, "first_deleted_arv_num = %d, last_deleted_arv_num = %d", first_deleted_arv_num,
 		     last_deleted_arv_num);
@@ -6949,6 +7019,8 @@ logpb_get_archive_num_from_info_table (THREAD_ENTRY * thread_p, LOG_PAGEID page_
  *   which those archives could possibly be needed before they are deleted.
  *   Common reasons why they might be needed include a media crash or a
  *   restore from a fuzzy backup.
+ *   The caller must also have synced the log header, see
+ *   logpb_sync_header_before_archive_removal ().
  */
 static int
 logpb_remove_archive_logs_internal (THREAD_ENTRY * thread_p, int first, int last, const char *info_reason)
