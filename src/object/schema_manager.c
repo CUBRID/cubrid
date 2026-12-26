@@ -4346,6 +4346,36 @@ sm_update_statistics (MOP classop, bool with_fullscan, struct class_attr_ndv *pr
 }
 
 /*
+ * sm_may_have_new_index () - may an index of the class have no statistics, while the class has them?
+ *   return: true when the server is to be asked for the statistics of the new indexes
+ *   stats(in): statistics of the class, as the server sends them
+ *
+ * NOTE: the server sends 1 page and no key for an index that is not in the last statistics of the class. An empty index
+ *       looks the same here; the server tells the two apart.
+ */
+static bool
+sm_may_have_new_index (const CLASS_STATS * stats)
+{
+  int i, j;
+
+  if (stats == NULL || stats->time_stamp == 0)
+    {
+      return false;
+    }
+  for (i = 0; i < stats->n_attrs; i++)
+    {
+      for (j = 0; j < stats->attr_stats[i].n_btstats; j++)
+	{
+	  if (stats->attr_stats[i].bt_stats[j].keys == 0 && stats->attr_stats[i].bt_stats[j].pages <= 1)
+	    {
+	      return true;
+	    }
+	}
+    }
+  return false;
+}
+
+/*
  * sm_update_statistics_without_gathering_stats () - fetch the statistics and
  *    						     cache them with the class.
  *   return: NO_ERROR on success, non-zero for ERROR
@@ -4355,6 +4385,8 @@ sm_update_statistics (MOP classop, bool with_fullscan, struct class_attr_ndv *pr
  * NOTE: We will delay updating statistics until a transaction is committed
  *       when it is requested during other processing, such as
  *       "alter table ...." or "create index ...".
+ *       Only an index that the processing made gets statistics here: without them the optimizer takes it for an index
+ *       of 1 page, however big it is.
  */
 int
 sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
@@ -4408,6 +4440,16 @@ sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
 	      /* get the new ones, should do this at the same time as the update operation to avoid two server
 	       * calls */
 	      error = stats_get_statistics (WS_OID (classop), 0, &class_->stats);
+	      if (error == NO_ERROR && sm_may_have_new_index (class_->stats))
+		{
+		  error = stats_update_new_index_statistics (WS_OID (classop));
+		  if (error == NO_ERROR)
+		    {
+		      stats_free_statistics (class_->stats);
+		      class_->stats = NULL;
+		      error = stats_get_statistics (WS_OID (classop), 0, &class_->stats);
+		    }
+		}
 	    }
 	}
     }

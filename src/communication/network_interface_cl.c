@@ -6479,6 +6479,45 @@ end:
 #endif /* !CS_MODE */
 }
 
+/*
+ * stats_update_new_index_statistics - collect the statistics of the indexes that DDL made on a class
+ *
+ * return: NO_ERROR or error code
+ *
+ *   class_oid(in): the class, whose changed schema is flushed
+ */
+int
+stats_update_new_index_statistics (OID * class_oid)
+{
+#if defined(CS_MODE)
+  int error = ER_NET_CLIENT_DATA_RECEIVE;
+  int req_error;
+  OR_ALIGNED_BUF (OR_OID_SIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  (void) or_pack_oid (request, class_oid);
+
+  req_error =
+    net_client_request (NET_SERVER_QST_UPDATE_NEW_INDEX_STATISTICS, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (!req_error)
+    {
+      or_unpack_errcode (reply, &error);
+    }
+
+  return error;
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+  int error = xstats_update_new_index_statistics (thread_p, class_oid);
+
+  exit_server (*thread_p);
+
+  return error;
+#endif /* !CS_MODE */
+}
+
 static int
 is_top_level_class (MOBJ mobj)
 {

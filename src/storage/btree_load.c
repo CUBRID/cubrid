@@ -2478,11 +2478,17 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
    */
   if (load_args->provider != NULL)
     {
+      /* give the pages back now and not when the transaction commits, as they were allocated: the file header counts
+       * them until then, and the statistics of the new index are collected before the commit. No page of the tree refers
+       * to them, and a rollback destroys the whole file. */
+      log_sysop_start (thread_p);
       ret = bt_load_provider_reconcile (thread_p, load_args->provider, load_args->report_overflow_key_count == 0);
       if (ret != NO_ERROR)
 	{
+	  log_sysop_abort (thread_p);
 	  goto end;
 	}
+      log_sysop_commit (thread_p);
     }
   if (load_args->provider != NULL && load_args->report_overflow_key_count == 0
       && !VFID_ISNULL (&load_args->btid->ovfid))
