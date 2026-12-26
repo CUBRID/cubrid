@@ -4057,13 +4057,9 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	  error_code = vacuum_collect_heap_objects (thread_p, worker, &heap_object_oid, &log_vacuum.vfid);
 	  if (error_code != NO_ERROR)
 	    {
+	      /* No memory. The block stays unfinished, or the object would never be vacuumed. */
 	      can_narrow = false;
-	      assert_release (false);
-	      vacuum_er_log_error (VACUUM_ER_LOG_WORKER | VACUUM_ER_LOG_HEAP, "%s", "vacuum_collect_heap_objects.");
-	      /* Release should not stop. */
-	      er_clear ();
-	      error_code = NO_ERROR;
-	      continue;
+	      goto end;
 	    }
 	  vacuum_er_log (VACUUM_ER_LOG_HEAP | VACUUM_ER_LOG_WORKER,
 			 "collected oid %d|%d|%d, in file %d|%d, based on %lld|%d", OID_AS_ARGS (&heap_object_oid),
@@ -4176,6 +4172,12 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 		  // interrupted on shutdown
 		  goto end;
 		}
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  /* The key found no memory. The block stays unfinished, or the entry would stay in the index for ever. The
+		   * heap objects wait too: a slot is not reused while an index still has its old object. */
+		  goto end;
+		}
 	      // unexpected case
 	      assert_release (false);
 	      vacuum_er_log (VACUUM_ER_LOG_BTREE | VACUUM_ER_LOG_WORKER,
@@ -4188,7 +4190,7 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
       else if (log_record_data.rcvindex == RVES_NOTIFY_VACUUM)
 	{
 	  /* A lob file must be deleted */
-	  (void) or_unpack_string (undo_data, &es_uri);
+	  (void) or_unpack_string_nocopy (undo_data, &es_uri);
 	  vacuum_er_log (VACUUM_ER_LOG_WORKER, "Delete lobfile %s based on %lld|%d", es_uri, LSA_AS_ARGS (&rcv_lsa));
 	  if (es_delete_file (es_uri) != NO_ERROR)
 	    {
@@ -4199,7 +4201,6 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	    {
 	      ASSERT_NO_ERROR ();
 	    }
-	  db_private_free_and_init (thread_p, es_uri);
 	}
       else if (log_record_data.rcvindex == RVOOS_NOTIFY_VACUUM)
 	{
