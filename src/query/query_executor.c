@@ -34075,8 +34075,12 @@ qexec_gby_finalize_group (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, int 
 	      GOTO_EXIT_ON_ERROR;
 	    }
 	}
-      error_code = qdata_copy_valptr_list_to_tuple (thread_p, gbstate->g_outptr_list, &xasl_state->vd,
-						    &gbstate->output_file->type_list, gbstate->output_tplrec);
+      /* a BIG record: the descriptor holds the whole row, so it is not evaluated again (as qexec_end_one_iteration ()) */
+      error_code = (tpldescr_status == QPROC_TPLDESCR_RETRY_BIG_REC
+		    ? qdata_copy_tuple_desc_to_tuple (thread_p, &gbstate->output_file->tpl_descr,
+						      &gbstate->output_file->type_list, gbstate->output_tplrec)
+		    : qdata_copy_valptr_list_to_tuple (thread_p, gbstate->g_outptr_list, &xasl_state->vd,
+						       &gbstate->output_file->type_list, gbstate->output_tplrec));
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
