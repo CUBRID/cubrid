@@ -3980,7 +3980,20 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	       * translate it into a method_call.
 	       */
 	      sp_mop = NULL;
-	      (void) jsp_resolve_routine (node->info.function.generic_name, &sp_mop);
+	      if (strchr (node->info.function.generic_name, '.'))
+		{
+		  /*
+		   * One name with a dot is a unique name, as a resolved routine is printed: [<user>.<routine>] or
+		   * [<user>.<package>.<routine>], in the definitions of views and triggers for example. It names that
+		   * routine, so <a>.<b> is not read as <package>.<routine> of the current user here. A name written
+		   * as <a>.<b> is a PT_DOT_, which has been looked up by jsp_resolve_routine () before it gets here.
+		   */
+		  sp_mop = jsp_find_stored_procedure (node->info.function.generic_name);
+		}
+	      else
+		{
+		  (void) jsp_resolve_routine (node->info.function.generic_name, &sp_mop);
+		}
 
 	      if (sp_mop != NULL)
 		{
