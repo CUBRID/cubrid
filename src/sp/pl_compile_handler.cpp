@@ -70,6 +70,7 @@ namespace cubpl
 	cubpacking::unpacker unpacker (response_blk);
 	unpacker.unpack_int (code);
 	(void) m_stack->read_payload_block (unpacker);
+	error_code = unpacker.get_error_code ();
       }
 
     return error_code;
@@ -141,7 +142,7 @@ namespace cubpl
 		  }
 		else
 		  {
-		    create_error_response (out_blk, error_code);
+		    create_error_response (out_blk, ER_FAILED);
 		  }
 	      }
 	    else if (code == METHOD_REQUEST_SQL_SEMANTICS)
@@ -149,16 +150,32 @@ namespace cubpl
 		packing_unpacker respone_unpacker (payload_blk);
 		sql_semantics_request request;
 		respone_unpacker.unpack_all (request);
-
-		error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		if (respone_unpacker.has_error ())
+		  {
+		    /* a malformed request from the Java side: end the compile and send the error */
+		    error_code = respone_unpacker.get_error_code ();
+		    create_error_response (out_blk, error_code);
+		  }
+		else
+		  {
+		    error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		  }
 	      }
 	    else if (code == METHOD_REQUEST_GLOBAL_SEMANTICS)
 	      {
 		packing_unpacker respone_unpacker (payload_blk);
 		global_semantics_request request;
 		respone_unpacker.unpack_all (request);
-
-		error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		if (respone_unpacker.has_error ())
+		  {
+		    /* a malformed request from the Java side: end the compile and send the error */
+		    error_code = respone_unpacker.get_error_code ();
+		    create_error_response (out_blk, error_code);
+		  }
+		else
+		  {
+		    error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		  }
 	      }
 	    else
 	      {

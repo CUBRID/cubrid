@@ -1452,8 +1452,15 @@ stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
   sig = new (std::nothrow) PL_SIGNATURE_TYPE;
 #endif
 
-  if (stx_mark_struct_visited (thread_p, ptr, sig) == ER_FAILED || stx_build_pl_sig (thread_p, ptr, sig) == NULL)
+  if (stx_mark_struct_visited (thread_p, ptr, sig) == ER_FAILED)
     {
+      return NULL;
+    }
+
+  if (stx_build_pl_sig (thread_p, ptr, sig) == NULL)
+    {
+      /* nothing else owns sig; the error code left set makes the stream map give up the whole tree */
+      delete sig;
       return NULL;
     }
 
@@ -1491,9 +1498,15 @@ stx_restore_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr)
   sig_array = new (std::nothrow) PL_SIGNATURE_ARRAY_TYPE;
 #endif
 
-  if (stx_mark_struct_visited (thread_p, ptr, sig_array) == ER_FAILED ||
-      stx_build_pl_sig_array (thread_p, ptr, sig_array) == NULL)
+  if (stx_mark_struct_visited (thread_p, ptr, sig_array) == ER_FAILED)
     {
+      return NULL;
+    }
+
+  if (stx_build_pl_sig_array (thread_p, ptr, sig_array) == NULL)
+    {
+      /* nothing else owns sig_array; the error code left set makes the stream map give up the whole tree */
+      delete sig_array;
       return NULL;
     }
 
@@ -3452,9 +3465,20 @@ stx_build_pl_sig (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_TYPE * sig)
 {
   int size, offset;
 
-  ptr = or_unpack_int (ptr, (int *) &size);
+  /* the size is the end of the unpacker: check it against the end of the stream */
+  (void) or_unpack_int (ptr, &size);
+  if (!stx_check_stream_range (thread_p, ptr, size < 0 ? size : OR_INT_SIZE + (INT64) size))
+    {
+      return NULL;
+    }
+  ptr += OR_INT_SIZE;
   packing_unpacker unpacker (ptr, size);
   unpacker.unpack_all (*sig);
+  if (unpacker.has_error ())
+    {
+      stx_set_xasl_errcode (thread_p, unpacker.get_error_code ());
+      return NULL;
+    }
 
   return (char *) unpacker.get_curr_ptr ();
 }
@@ -3465,9 +3489,20 @@ stx_build_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_ARRAY_T
 {
   int size, offset;
 
-  ptr = or_unpack_int (ptr, (int *) &size);
+  /* the size is the end of the unpacker: check it against the end of the stream */
+  (void) or_unpack_int (ptr, &size);
+  if (!stx_check_stream_range (thread_p, ptr, size < 0 ? size : OR_INT_SIZE + (INT64) size))
+    {
+      return NULL;
+    }
+  ptr += OR_INT_SIZE;
   packing_unpacker unpacker (ptr, size);
   unpacker.unpack_all (*sig_array);
+  if (unpacker.has_error ())
+    {
+      stx_set_xasl_errcode (thread_p, unpacker.get_error_code ());
+      return NULL;
+    }
 
   return (char *) unpacker.get_curr_ptr ();
 }

@@ -269,8 +269,10 @@ namespace cubpl
   void
   execution_stack::read_payload_block (cubpacking::unpacker &unpacker)
   {
-    char *aligned_ptr = PTR_ALIGN (unpacker.get_curr_ptr(), MAX_ALIGNMENT);
-    size_t payload_size = (size_t) (unpacker.get_buffer_end() - aligned_ptr);
+    /* not PTR_ALIGN (), which writes to the padding: a message with no payload may end before the aligned address */
+    const char *end_ptr = unpacker.get_buffer_end ();
+    char *aligned_ptr = (char *) DB_ALIGN ((UINTPTR) unpacker.get_curr_ptr (), (UINTPTR) MAX_ALIGNMENT);
+    size_t payload_size = (aligned_ptr < end_ptr) ? (size_t) (end_ptr - aligned_ptr) : 0;
     cubmem::block payload_blk (payload_size, aligned_ptr);
     m_data_queue.emplace (std::move (payload_blk));
   }
