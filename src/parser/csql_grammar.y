@@ -494,7 +494,7 @@ static int g_plcsql_text_pos;
  */
 #define YYLLOC_DEFAULT(Current, Rhs, N)				        \
     do									\
-      if (N)								\
+      if ((N) > 0)							\
 	{								\
 	  (Current).first_line   = YYRHSLOC (Rhs, 1).first_line;	\
 	  (Current).first_column = YYRHSLOC (Rhs, 1).first_column;	\

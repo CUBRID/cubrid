@@ -114,16 +114,23 @@ operator new (std::size_t size)
   return ptr;
 }
 
+// Not inlined, so that GCC does not report free () on memory from operator new (-Werror=mismatched-new-delete).
+__attribute__ ((noinline)) static void
+free_block (void *ptr) noexcept
+{
+  std::free (ptr);
+}
+
 void
 operator delete (void *ptr) noexcept
 {
-  free_and_init (ptr);
+  free_block (ptr);
 }
 
 void
 operator delete (void *ptr, std::size_t) noexcept
 {
-  free_and_init (ptr);
+  free_block (ptr);
 }
 
 TEST (OosReferenceErrors, CollectsCompleteReferences)

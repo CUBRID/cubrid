@@ -204,7 +204,9 @@ XCACHE xcache_Global;
 #define xcache_Cleanup_array xcache_Global.cleanup_array
 
 /* Statistics */
-#define XCACHE_STAT_GET(name) xcache_stat_get (offsetof (XCACHE_STATS, name))
+/* *INDENT-OFF* */
+#define XCACHE_STAT_GET(name) xcache_stat_get (&XCACHE_STATS::name)
+/* *INDENT-ON* */
 #define XCACHE_STAT_INC(thread_p, name) \
   do \
     { \
@@ -351,7 +353,9 @@ static void xcache_stat_entry_deleted (THREAD_ENTRY * thread_p, bool at_cleanup)
 static void xcache_stats_slots_alloc (void);
 static void xcache_stats_slots_free (void);
 STATIC_INLINE XCACHE_STATS *xcache_own_stats (THREAD_ENTRY * thread_p) __attribute__ ((ALWAYS_INLINE));
-static INT64 xcache_stat_get (size_t offset);
+/* *INDENT-OFF* */
+static INT64 xcache_stat_get (INT64 XCACHE_STATS::*field);
+/* *INDENT-ON* */
 static INT32 xcache_entry_get_one_clonesize (XASL_CACHE_ENTRY * xcache_entry);
 static bool xcache_entry_is_related_to_oid (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
 static bool xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
@@ -579,24 +583,26 @@ xcache_own_stats (THREAD_ENTRY * thread_p)
 /*
  * xcache_stat_get () - Sum of a statistic over the shared statistics and every slot.
  *
- * return      : The statistic value.
- * offset (in) : Offset of the statistic in XCACHE_STATS.
+ * return     : The statistic value.
+ * field (in) : Member of XCACHE_STATS that holds the statistic.
  *
  * NOTE: The slots are read while their threads count, so the sum is not one instant across the slots, but no count
  *       is lost: every count is in exactly one place.
  */
+/* *INDENT-OFF* */
 static INT64
-xcache_stat_get (size_t offset)
+xcache_stat_get (INT64 XCACHE_STATS::*field)
 {
-  INT64 value = __atomic_load_n ((INT64 *) ((char *) &xcache_Global.stats + offset), __ATOMIC_RELAXED);
+  INT64 value = __atomic_load_n (&(xcache_Global.stats.*field), __ATOMIC_RELAXED);
   int i;
 
   for (i = 0; i < xcache_Global.n_stats_slots; i++)
     {
-      value += __atomic_load_n ((INT64 *) ((char *) &xcache_Global.stats_slots[i].stats + offset), __ATOMIC_RELAXED);
+      value += __atomic_load_n (&(xcache_Global.stats_slots[i].stats.*field), __ATOMIC_RELAXED);
     }
   return value;
 }
+/* *INDENT-ON* */
 
 // *INDENT-OFF*
 xasl_cache_ent::xasl_cache_ent ()

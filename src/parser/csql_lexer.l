@@ -1903,7 +1903,7 @@ csql_yyerror_internal (const char *s, const int line, const int column)
 
 	  if (after_token)
 	    {
-              char* end_ptr = strstr (after_token, "$end");
+              const char *end_ptr = strstr (after_token, "$end");
 
               if (!end_ptr)
                {
@@ -1911,9 +1911,7 @@ csql_yyerror_internal (const char *s, const int line, const int column)
                }
               else
                {
-                 *end_ptr = '\0';
-                 strcat (msg, after_token);
-                 *end_ptr = '$';
+                 strncat (msg, after_token, end_ptr - after_token);
                  end_ptr += 4; /* strlen("$end") */
                  strcat (msg, "';'");
                  if(*end_ptr)

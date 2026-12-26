@@ -52,11 +52,9 @@
       if ((src) == NULL || (src)[0] == 0) { \
 	  (dest)[0] = 0; \
       } else if (realpath ((src), _buf) != NULL) { \
-	  strncpy ((dest), _buf, (dest_len)); \
-	  (dest)[(dest_len) - 1] = 0; \
+	  strncpy_size ((dest), _buf, (dest_len)); \
       } else { \
-	  strncpy ((dest), (src), (dest_len)); \
-	  (dest)[(dest_len) - 1] = 0; \
+	  strncpy_size ((dest), (src), (dest_len)); \
       } \
   } while (0)
 

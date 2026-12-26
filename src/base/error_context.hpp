@@ -107,10 +107,10 @@ namespace cuberr
       void clear_all_levels (void);
       void clear_stack (void);
 
+      bool m_logging;                               // activate logging; before the levels, which refer to it
       er_message m_base_level;
       std::stack<er_message> m_stack;
       bool m_automatic_registration;
-      bool m_logging;                               // activate logging
       bool m_destroyed;                             // set to true on destruction
   };
 } // namespace cuberr

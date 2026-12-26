@@ -2469,13 +2469,12 @@ hb_add_node_to_cluster (char *host_name, unsigned short priority)
     {
       if (are_hostnames_equal (host_name, "localhost"))
 	{
-	  strncpy (p->host_name, hb_Cluster->host_name, sizeof (p->host_name) - 1);
+	  strncpy_bufsize (p->host_name, hb_Cluster->host_name);
 	}
       else
 	{
-	  strncpy (p->host_name, host_name, sizeof (p->host_name) - 1);
+	  strncpy_bufsize (p->host_name, host_name);
 	}
-      p->host_name[sizeof (p->host_name) - 1] = '\0';
       p->priority = priority;
       p->state = HB_NSTATE_UNKNOWN;
       p->score = 0;
@@ -4580,7 +4579,7 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
   HB_PROC_ENTRY *proc;
   unsigned char proc_state = HB_PSTATE_UNKNOWN;
   char buffer[HB_BUFFER_SZ];
-  char error_string[LINE_MAX] = "";
+  char error_string[LINE_MAX + HB_BUFFER_SZ] = "";	/* args can fill the rest of buffer */
 
   if (hb_Resource == NULL)
     {
@@ -4662,7 +4661,7 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
       hb_print_procs ();
 #endif
 
-      snprintf (error_string, LINE_MAX, "%s (pid:%d, state:%s, args:%s)", HB_RESULT_SUCCESS_STR,
+      snprintf (error_string, sizeof (error_string), "%s (pid:%d, state:%s, args:%s)", HB_RESULT_SUCCESS_STR,
 		ntohl (hbp_proc_register->pid), hb_process_state_string (proc->type, proc->state),
 		hbp_proc_register->args);
       MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2, "Registered as local process entries",
@@ -4674,9 +4673,9 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
 
   pthread_mutex_unlock (&hb_Resource->lock);
 
-  snprintf (error_string, LINE_MAX, "%s (expected pid: %d, pid:%d, state:%s, args:%s)", HB_RESULT_FAILURE_STR,
-	    proc->pid, ntohl (hbp_proc_register->pid), hb_process_state_string (proc->type, proc->state),
-	    hbp_proc_register->args);
+  snprintf (error_string, sizeof (error_string), "%s (expected pid: %d, pid:%d, state:%s, args:%s)",
+	    HB_RESULT_FAILURE_STR, proc->pid, ntohl (hbp_proc_register->pid),
+	    hb_process_state_string (proc->type, proc->state), hbp_proc_register->args);
   MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2, "Registered as local process entries",
 		 error_string);
 
