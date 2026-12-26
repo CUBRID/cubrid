@@ -2442,7 +2442,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	      && node->info.query.q.select.list->type_enum == PT_TYPE_STAR)
 	    {
 	      PT_NODE *next = node->info.query.q.select.list->next;
-	      int star_pos = node->info.query.q.select.list->buffer_pos;
+	      int star_start = node->info.query.q.select.list->buffer_pos_start;
+	      int star_end = node->info.query.q.select.list->buffer_pos;
 
 	      /* To consider 'select *, xxx ...', release "*" node only. */
 	      node->info.query.q.select.list->next = NULL;
@@ -2462,8 +2463,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		    }
 		  if (spec != NULL)
 		    {
-		      pt_record_static_sql_star (parser, PT_SS_STAR_ALL, star_pos, node->info.query.q.select.list,
-						 true);
+		      pt_record_static_sql_star (parser, PT_SS_STAR_ALL, star_start, star_end, -1, -1,
+						 node->info.query.q.select.list, true);
 		    }
 		}
 
@@ -2563,8 +2564,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 			      star_attrs = pt_resolve_star (parser, node->info.query.q.select.from, attr);
 			      if (parser->flag.is_parsing_static_sql)
 				{
-				  pt_record_static_sql_star (parser, PT_SS_STAR_QUALIFIED, attr->buffer_pos, star_attrs,
-							     false);
+				  /* "*" recorded by the grammar, and the qualifier before it */
+				  const PT_STATIC_SQL_RANGE *star =
+				    pt_find_static_sql_range (parser, PT_SS_RANGE_STAR, attr);
+
+				  pt_record_static_sql_star (parser, PT_SS_STAR_QUALIFIED, star ? star->start : -1,
+							     star ? star->end : -1, attr->buffer_pos_start,
+							     attr->buffer_pos, star_attrs, false);
 				}
 			    }
 			  else
@@ -3434,9 +3440,11 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 
 	  if (parser->flag.is_parsing_static_sql && node->info.insert.spec->info.spec.entity_name != NULL)
 	    {
-	      pt_record_static_sql_star (parser, PT_SS_INSERT_COLUMNS,
-					 node->info.insert.spec->info.spec.entity_name->buffer_pos,
-					 node->info.insert.attr_list, false);
+	      /* the empty column list recorded by the grammar */
+	      const PT_STATIC_SQL_RANGE *columns = pt_find_static_sql_range (parser, PT_SS_RANGE_INSERT_COLUMNS, node);
+
+	      pt_record_static_sql_star (parser, PT_SS_INSERT_COLUMNS, columns ? columns->start : -1,
+					 columns ? columns->end : -1, -1, -1, node->info.insert.attr_list, false);
 	    }
 	}
 
@@ -3577,8 +3585,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		  node->info.merge.flags |= PT_MERGE_INFO_INSERT_COLUMNS_FILLED;
 		  if (parser->flag.is_parsing_static_sql)
 		    {
-		      pt_record_static_sql_star (parser, PT_SS_MERGE_INSERT_COLUMNS, -1,
-						 node->info.merge.insert.attr_list, false);
+		      /* the empty column list recorded by the grammar */
+		      const PT_STATIC_SQL_RANGE *columns =
+			pt_find_static_sql_range (parser, PT_SS_RANGE_MERGE_INSERT_COLUMNS, node);
+
+		      pt_record_static_sql_star (parser, PT_SS_MERGE_INSERT_COLUMNS, columns ? columns->start : -1,
+						 columns ? columns->end : -1, -1, -1, node->info.merge.insert.attr_list,
+						 false);
 		    }
 		}
 	      /* resolve DEFAULT clauses */
@@ -14049,12 +14062,11 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
   parser->host_variables = larger_host_variables;
   parser->host_var_expected_domains = larger_host_var_expected_domains;
 
-  /* keep the end and the label of the replaced name or path expression in the source text
+  /* keep the place and the label of the replaced name or path expression in the source text
    * for the text edits of the static SQL (see pt_collect_static_sql_edits ()) and for the copies of the name
-   * (see pt_find_static_sql_host_var ()).
-   * without them the text could still be printed from the tree, but the copies would get their own index and lose
-   * their bind positions, so it is an error as for the host variables */
-  if (pt_record_static_sql_host_var (parser, parser->host_var_count, name_node->buffer_pos, label) != NO_ERROR)
+   * (see pt_find_static_sql_host_var ()) */
+  if (pt_record_static_sql_host_var (parser, parser->host_var_count, pt_static_sql_name_start (name_node),
+				     name_node->buffer_pos, label) != NO_ERROR)
     {
       PT_ERRORm (parser, name_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
       return -1;
@@ -14069,11 +14081,12 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
 }
 
 /*
- * pt_record_static_sql_host_var () - keep the end and the label in the text of the PL/CSQL variable that a host
+ * pt_record_static_sql_host_var () - keep the place and the label in the text of the PL/CSQL variable that a host
  *				       variable of a static SQL replaces
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
  *   parser(in):
  *   index(in): index of the host variable
+ *   start(in): start of the name or the path expression in the original text, -1 if unknown
  *   end(in): end of the name or the path expression in the original text, -1 if unknown
  *   label(in): the name or the path expression, NULL if unknown
  *
@@ -14082,7 +14095,7 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
  *	 host variables written in the text ("?"), so that the entries cover host_var_count
  */
 int
-pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, const char *label)
+pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int start, int end, const char *label)
 {
   if (index >= parser->static_sql_host_var_count)
     {
@@ -14094,6 +14107,7 @@ pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, cons
 	}
       for (int i = parser->static_sql_host_var_count; i <= index; i++)
 	{
+	  larger[i].start = -1;
 	  larger[i].end = -1;
 	  larger[i].label = NULL;
 	}
@@ -14103,6 +14117,9 @@ pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, cons
 
   if (end >= 0 || label != NULL)
     {
+      /* a name made by the parser without its place in the text (see parser_new_node ()) */
+      assert (label == NULL || (start >= 0 && start < end));
+      parser->static_sql_host_vars[index].start = start;
       parser->static_sql_host_vars[index].end = end;
       parser->static_sql_host_vars[index].label = label;
     }
