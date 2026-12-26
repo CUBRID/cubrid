@@ -1879,7 +1879,9 @@
 
 #define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1455
 
-#define ER_LAST_ERROR                               -1456
+#define ER_HA_REPL_REFUSED_ON_ACTIVE                -1456
+
+#define ER_LAST_ERROR                               -1457
 
 /*
  * CAUTION!

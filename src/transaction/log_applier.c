@@ -580,6 +580,8 @@ static bool la_applier_need_shutdown = false;
  * connects again. la_Worker_exit_error keeps the first such error so la_apply_log_file can return it. */
 static bool la_applier_stop_by_worker = false;
 static volatile int la_Worker_exit_error = NO_ERROR;
+/* the server refused a replicated change as it is active (ER_HA_REPL_REFUSED_ON_ACTIVE); see la_wait_while_refused */
+static volatile bool la_Refused_on_active = false;
 static thread_local LA_PINNED_PAGE_BUFFER *la_Pinned_page_buffers = NULL;
 static thread_local int la_Pinned_page_buffer_count = 0;
 
@@ -983,6 +985,8 @@ static void la_destroy_repl_filter (void);
 static void la_print_repl_filter_info (void);
 
 static int check_reinit_copylog (void);
+static int la_reinit_apply_info (void);
+static int la_wait_while_refused (int error);
 
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
 static THREAD_RET_T THREAD_CALLING_CONVENTION la_process_dk_request (void *arg);
@@ -9502,6 +9506,10 @@ la_flush_repl_items (bool immediate, LA_STATS * stats, const OID * marker_class_
 	}
       else if (error != NO_ERROR)
 	{
+	  if (error == ER_HA_REPL_REFUSED_ON_ACTIVE)
+	    {
+	      la_Refused_on_active = true;
+	    }
 	  la_stat_note_error (stats, error);
 	  __gv_loc_repl.ws_clear_all_repl_errors_of_error_link ();
 
@@ -10644,6 +10652,15 @@ la_apply_statement_log (LA_ITEM * item, LA_STATS * stats)
   if (error != NO_ERROR)
     {
       return error;
+    }
+
+  /* The server refuses replicated rows while it is active (xlocator_repl_force), but it cannot tell a replicated
+   * statement from the applier's own queries. */
+  if (css_ha_server_state () == HA_SERVER_STATE_ACTIVE)
+    {
+      la_Refused_on_active = true;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_REPL_REFUSED_ON_ACTIVE, 0);
+      return ER_HA_REPL_REFUSED_ON_ACTIVE;
     }
 
   switch (item->item_type)
@@ -14073,6 +14090,82 @@ check_reinit_copylog (void)
 }
 
 /*
+ * la_reinit_apply_info() - forget the progress in a copied log that copylogdb deleted, as the peer was rebuilt
+ *   return: ER_HA_GENERIC_ERROR, so applylogdb ends and starts again from the new log, or the error of the delete
+ */
+static int
+la_reinit_apply_info (void)
+{
+  int error;
+
+  /* a worker still running could commit a marker of the old stream after the markers are deleted */
+  la_stop_apply_workers ();
+  error = la_delete_ha_apply_info ();
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  (void) la_update_last_deleted_arv_num (la_Info.log_path_lockf_vdes, -1);
+
+  la_Info.reinit_copylog = false;
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	  "Replication logs and catalog have been reinitialized due to rebuilt database on the peer node");
+
+  LA_SLEEP (10, 0);
+
+  return ER_HA_GENERIC_ERROR;
+}
+
+/*
+ * la_wait_while_refused() - keep an applier whose changes the active server refused until it can go on
+ *   return: error, or the error of la_reinit_apply_info when the peer was rebuilt
+ *   error(in): the error that stops the applier
+ *
+ * Note:
+ *   Ends when the peer node was rebuilt, the server is no longer active or cannot be reached, or applylogdb is told
+ *   to stop. An applier that ended here instead would be started again and refused again every few seconds, and
+ *   would most likely not be running when copylogdb marks the old log of a rebuilt peer (logwr_reinit_copylog):
+ *   the mark is in the file copylogdb deletes right after, so only an applier that has the file open sees it.
+ */
+static int
+la_wait_while_refused (int error)
+{
+  /* before the check: with several workers, one can still be refused after another one stopped the applier */
+  la_stop_apply_workers ();
+  if (la_Refused_on_active == false)
+    {
+      return error;
+    }
+
+  /* nothing of this connection may stay open during the wait */
+  (void) db_abort_transaction ();
+
+  while (la_applier_shutdown_by_signal == false && la_Info.reinit_copylog == false
+	 && css_ha_server_state () == HA_SERVER_STATE_ACTIVE)
+    {
+#if !defined(WINDOWS)
+      if (hb_Proc_shutdown == true)
+	{
+	  break;
+	}
+#endif /* ! WINDOWS */
+      if (check_reinit_copylog () != NO_ERROR)
+	{
+	  break;
+	}
+      LA_SLEEP (1, 0);
+    }
+
+  if (la_Info.reinit_copylog == true)
+    {
+      return la_reinit_apply_info ();
+    }
+
+  return error;
+}
+
+/*
  * la_coordinator_exit() - record why the apply loop is leaving
  *   reason(in): the exit path
  *   error(in): the error that ends the loop
@@ -14177,6 +14270,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
   la_applier_need_shutdown = false;
   la_applier_stop_by_worker = false;
   la_Worker_exit_error = NO_ERROR;
+  la_Refused_on_active = false;
 
   /* signal processing */
 #if defined(WINDOWS)
@@ -14406,6 +14500,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	    }
 	  else if (LA_IS_FLUSH_ERROR (error))
 	    {
+	      error = la_wait_while_refused (error);
 	      la_shutdown ();
 	      return error;
 	    }
@@ -14806,6 +14901,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		  else if (LA_IS_RESTART_ERROR (error))
 		    {
 		      la_coordinator_exit ("log_record_process_flush_error", error);
+		      error = la_wait_while_refused (error);
 		      la_shutdown ();
 		      return error;
 		    }
@@ -14962,6 +15058,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	  la_coordinator_exit ("final_collect_and_retire", error);
 	  if (exit_error == NO_ERROR && (ER_IS_SERVER_DOWN_ERROR (error) || LA_IS_FLUSH_ERROR (error)))
 	    {
+	      error = la_wait_while_refused (error);
 	      la_shutdown ();
 	      return error;
 	    }
@@ -15000,27 +15097,11 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 
   if (la_Info.reinit_copylog == true)
     {
-      char error_str[LINE_MAX];
-
-      /* a worker still running could commit a marker of the old stream after the markers are deleted */
-      la_stop_apply_workers ();
-      error = la_delete_ha_apply_info ();
-      if (error != NO_ERROR)
-	{
-	  la_shutdown ();
-	  return error;
-	}
-      (void) la_update_last_deleted_arv_num (la_Info.log_path_lockf_vdes, -1);
-
-      la_Info.reinit_copylog = false;
-
-      sprintf (error_str,
-	       "Replication logs and catalog have been reinitialized due to rebuilt database on the peer node");
-
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, error_str);
-      error = ER_HA_GENERIC_ERROR;
-
-      LA_SLEEP (10, 0);
+      error = la_reinit_apply_info ();
+    }
+  else
+    {
+      error = la_wait_while_refused (error);
     }
 
   la_shutdown ();

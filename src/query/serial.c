@@ -2505,10 +2505,14 @@ end:
  * method call that changed the row) is taken whole. The rows are judged under the page latch, because this node
  * issues values in place without the row's lock; only the cache entry is checked here.
  *
- *   write-back : taken while the page holds the block end it replaced with started 1, on any node but one in
- *                maintenance; not at all while this node holds a cache block of the serial, whose end can be that
- *                same value
- *   other image: an active node keeps its current_val against an image that moves it back, or of a cyclic serial
+ *   write-back : taken while the page holds the block end it replaced with started 1, on any node but one that is
+ *                active or in maintenance; not at all while this node holds a cache block of the serial, whose end can
+ *                be that same value
+ *   an issue or a write-back is not taken on an active node, which issues its own values: when the node refuses a
+ *                row applied in the same transaction (xlocator_repl_force ()), the rollback would put the row back
+ *                as it was and take back the values this node issued in between
+ *   other image: a node that is active or to be standby keeps its current_val against an image that moves it back,
+ *                or of a cyclic serial. An active node refuses such an image before this (xlocator_repl_force ())
  */
 bool
 serial_repl_prepare (THREAD_ENTRY * thread_p, const OID * serial_oidp, const DB_VALUE * key, RECDES * image,
@@ -2529,6 +2533,12 @@ serial_repl_prepare (THREAD_ENTRY * thread_p, const OID * serial_oidp, const DB_
   if (state == HA_SERVER_STATE_MAINTENANCE)
     {
       return true;
+    }
+
+  if (state == HA_SERVER_STATE_ACTIVE && (prior_val != NULL || issue))
+    {
+      serial_repl_notify (serial_oidp, apply->name, "this node is active", NULL, NULL, prior_val);
+      return false;
     }
 
   if (prior_val != NULL)
