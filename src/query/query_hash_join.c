@@ -28,7 +28,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
-#include <functional>
 #include <mutex>
 #include <new>
 #include <vector>
@@ -2807,6 +2806,13 @@ hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
     }
 }
 
+/* Whether the filter is on and evaluates an expression for each row: the batch does not compute its keys as integers. */
+static bool
+hjoin_rtf_entry_evals_rows (const HJOIN_RTF_ENTRY & entry)
+{
+  return entry.active && entry.has_expr && !(entry.in_batch && entry.batch_ints);
+}
+
 /* Turn a filter off that did not drop enough of its first rows to pay for itself. One that evaluates an expression for
  * each row also goes off behind a condition or join that may drop most of the rows before their evaluation
  * (behind_join), which a join becomes when its own filter goes off: a later filter past its sample goes off with it. */
@@ -2814,7 +2820,7 @@ static void
 hjoin_rtf_entry_sample (HJOIN_RTF_LIST * list, int at)
 {
   HJOIN_RTF_ENTRY *entry = &list->entries[at];
-  const bool evals_rows = entry->has_expr && !(entry->in_batch && entry->batch_ints);
+  const bool evals_rows = hjoin_rtf_entry_evals_rows (*entry);
   const int min_drop = evals_rows ? HJOIN_RTF_MIN_DROP_EVAL : HJOIN_RTF_MIN_DROP;
 
   if (entry->active && ((evals_rows && entry->behind_join) || entry->dropped * 8 < entry->rows * min_drop))
@@ -2826,8 +2832,7 @@ hjoin_rtf_entry_sample (HJOIN_RTF_LIST * list, int at)
 	  HJOIN_RTF_ENTRY *later = &list->entries[i];
 
 	  later->behind_join |= entry->dropped * 8 >= entry->rows * HJOIN_RTF_MIN_DROP;
-	  if (later->behind_join && later->rows >= HJOIN_RTF_PROBE_SAMPLE
-	      && later->has_expr && !(later->in_batch && later->batch_ints))
+	  if (later->behind_join && later->rows >= HJOIN_RTF_PROBE_SAMPLE && hjoin_rtf_entry_evals_rows (*later))
 	    {
 	      hjoin_rtf_entry_sample (list, i);
 	    }
@@ -2836,13 +2841,13 @@ hjoin_rtf_entry_sample (HJOIN_RTF_LIST * list, int at)
 }
 
 /* Whether to judge the filter, which has gone from prev rows to entry->rows. One that evaluates an expression for each
- * row is judged again whenever they double, and early if no filter behind it is on: it decides on those too. */
+ * row is judged again whenever they double, and early if no such filter is behind it: it decides on those too. */
 static bool
 hjoin_rtf_entry_due (const HJOIN_RTF_LIST * list, const HJOIN_RTF_ENTRY * entry, INT64 prev)
 {
-  const bool evals_rows = entry->has_expr && !(entry->in_batch && entry->batch_ints);
+  const bool evals_rows = hjoin_rtf_entry_evals_rows (*entry);
   const bool early = evals_rows && entry->rows < HJOIN_RTF_PROBE_SAMPLE
-    && std::none_of (entry + 1, list->entries + list->count, std::mem_fn (&HJOIN_RTF_ENTRY::active));
+    && std::none_of (entry + 1, list->entries + list->count, hjoin_rtf_entry_evals_rows);
 
   return entry->rows >= (early ? HJOIN_RTF_PROBE_SAMPLE_EARLY : HJOIN_RTF_PROBE_SAMPLE)
     && (evals_rows ? (entry->rows ^ prev) > prev : prev < HJOIN_RTF_PROBE_SAMPLE);
