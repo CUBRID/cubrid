@@ -120,6 +120,8 @@ extern int ux_stream_read_open (int stream_kind, char *config, int config_len, i
 				T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 extern int ux_stream_read (INT64 handle, int max, char flags, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 extern int ux_stream_release (INT64 handle, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
+extern int ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BUF * net_buf,
+				 T_REQ_INFO * req_info);
 extern void ux_stream_result_set_commit (T_REQ_INFO * req_info);
 
 extern int get_tuple_count (T_SRV_HANDLE * srv_handle);
