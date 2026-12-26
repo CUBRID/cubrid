@@ -76,6 +76,11 @@ typedef enum
   FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
 						 * it took the page's oldest unflushed LSA and before it writes */
 
+  /* DOUBLE WRITE BUFFER (100300 ~ 100399) */
+  FI_TEST_DWB_FLUSH_BLOCK_WRITE_FAIL = 100300,	/* (FI_INSERTED only) the first write of a block to the double write
+						 * volume after the code is set fails as an I/O error, once in
+						 * the process */
+
   /* FILE MANAGER */
   FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER = 200000,	/* unused */
   FI_TEST_FILE_MANAGER_DESTROY_HOLD = 200001,	/* hold a destroy after its pages are discarded, before its sectors are freed */

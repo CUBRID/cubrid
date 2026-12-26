@@ -41,6 +41,7 @@
 #include "perf_monitor.h"
 #include "porting_inline.hpp"
 #include "bit.h"
+#include "fault_injection.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -229,6 +230,20 @@ struct double_write_block
   unsigned int block_no;	/* The block number. */
   volatile UINT64 version;	/* The block version. */
   volatile bool all_pages_written;	/* True, if all pages are written */
+  volatile UINT64 failed_flush_seq;	/* The sync_flush_seq of the last flush of the full blocks in order that failed
+					 * the current version of the block; 0 if none failed it. The block keeps its pages
+					 * and its write started bit until a flush succeeds. */
+};
+
+/* What a thread that waits for the full blocks without the flush block daemon saw of a failed flush. */
+typedef struct dwb_failed_flush_watch DWB_FAILED_FLUSH_WATCH;
+struct dwb_failed_flush_watch
+{
+  bool is_armed;		/* True, if the thread saw the oldest full block failed. */
+  unsigned int block_no;	/* The block it saw failed. */
+  UINT64 version;		/* The version of that block. */
+  UINT64 retry_after_seq;	/* The sync_flush_seq when it saw the failure: a later flush that fails the block is a
+				 * retry that failed too. */
 };
 
 /* Slots hash entry. */
@@ -269,6 +284,11 @@ struct double_write_buffer
   unsigned int log2_num_block_pages;	/* Logarithm from block number of pages. */
   volatile unsigned int blocks_flush_counter;	/* The blocks flush counter. */
   volatile unsigned int next_block_to_flush;	/* Next block to flush */
+  volatile unsigned int sync_flusher;	/* 1 while a thread flushes the full blocks in order, without the flush block
+					 * daemon. */
+  volatile unsigned int sync_flush_requested;	/* 1 if a thread asked to flush the full blocks in order while
+						 * another thread was flushing them. */
+  volatile UINT64 sync_flush_seq;	/* The number of times a thread started to flush the full blocks in order. */
 
   pthread_mutex_t mutex;	/* The mutex to protect the wait queue. */
   DWB_WAIT_QUEUE wait_queue;	/* The wait queue, used when the DWB structure changed. */
@@ -290,6 +310,9 @@ struct double_write_buffer
     , log2_num_block_pages (0)
     , blocks_flush_counter (0)
     , next_block_to_flush (0)
+    , sync_flusher (0)
+    , sync_flush_requested (0)
+    , sync_flush_seq (0)
     , mutex PTHREAD_MUTEX_INITIALIZER
     , wait_queue DWB_WAIT_QUEUE_INITIALIZER
     , position_with_flags (0)
@@ -358,6 +381,11 @@ STATIC_INLINE int dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB
 				   bool remove_from_hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper_can_flush,
 				   UINT64 *current_position_with_flags) __attribute__ ((ALWAYS_INLINE));
+static int dwb_flush_full_blocks_in_order (THREAD_ENTRY *thread_p);
+static bool dwb_is_block_flush_pending (unsigned int block_no, UINT64 block_version);
+static int dwb_set_flush_error (int error_code);
+static int dwb_set_retry_failed_error (void);
+static bool dwb_is_failed_flush_retry_failed (DWB_FAILED_FLUSH_WATCH *watch);
 STATIC_INLINE void dwb_init_slot (DWB_SLOT *slot) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int dwb_acquire_next_slot (THREAD_ENTRY *thread_p, bool can_wait, DWB_SLOT **p_dwb_slot)
 __attribute__ ((ALWAYS_INLINE));
@@ -846,6 +874,7 @@ dwb_starts_structure_modification (THREAD_ENTRY *thread_p, UINT64 *current_posit
 
 #if defined(SERVER_MODE)
   while ((ATOMIC_INC_32 (&dwb_Global.blocks_flush_counter, 0) > 0)
+	 || (ATOMIC_INC_32 (&dwb_Global.sync_flusher, 0) > 0)
 	 || dwb_flush_block_daemon_is_running () || dwb_file_sync_helper_daemon_is_running ())
     {
       /* Can't modify structure while flush thread can access DWB. */
@@ -996,6 +1025,7 @@ dwb_initialize_block (DWB_BLOCK *block, unsigned int block_no, unsigned int coun
   block->block_no = block_no;
   block->version = 0;
   block->all_pages_written = false;
+  block->failed_flush_seq = 0;
 }
 
 /*
@@ -1226,6 +1256,9 @@ dwb_create_internal (THREAD_ENTRY *thread_p, const char *dwb_volume_name, UINT64
   dwb_Global.log2_num_block_pages = (unsigned int) bit32_count_trailing_zeros (num_block_pages);
   dwb_Global.blocks_flush_counter = 0;
   dwb_Global.next_block_to_flush = 0;
+  dwb_Global.sync_flusher = 0;
+  dwb_Global.sync_flush_requested = 0;
+  dwb_Global.sync_flush_seq = 0;
   pthread_mutex_init (&dwb_Global.mutex, NULL);
   dwb_init_wait_queue (&dwb_Global.wait_queue);
   dwb_Global.vdes = vdes;
@@ -2332,6 +2365,21 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
   ATOMIC_TAS_32 (&block->count_flush_volumes_info, 0);
   block->all_pages_written = false;
 
+#if !defined (NDEBUG)
+  {
+    static volatile int fi_write_failed = 0;
+
+    /* fail this write once, as a failed write of the double write volume would */
+    if (FI_INSERTED (FI_TEST_DWB_FLUSH_BLOCK_WRITE_FAIL) && ATOMIC_CAS_32 (&fi_write_failed, 0, 1))
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 2, (int) (block->block_no * DWB_BLOCK_NUM_PAGES),
+		dwb_Volume_name);
+	error_code = ER_FAILED;
+	goto end;
+      }
+  }
+#endif /* !NDEBUG */
+
   /* First, write and flush the double write file buffer. */
   if (fileio_write_pages (thread_p, dwb_Global.vdes, block->write_buffer, 0, block->count_wb_pages,
 			  IO_PAGESIZE, FILEIO_WRITE_NO_COMPENSATE_WRITE) == NULL)
@@ -2421,6 +2469,9 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
 	  || DWB_IS_MODIFYING_STRUCTURE (ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0LL)));
 
   ATOMIC_TAS_32 (&block->count_wb_pages, 0);
+  /* Clear the failure before the version changes, so that a waiter does not read the new version together with the
+   * old failure. Only the flushing thread writes it, and the version increment below is a full barrier. */
+  (void) ATOMIC_TAS_64 (&block->failed_flush_seq, 0ULL);
   ATOMIC_INC_64 (&block->version, 1ULL);
 
   /* Reset block bit, since the block was flushed. */
@@ -2479,6 +2530,8 @@ dwb_acquire_next_slot (THREAD_ENTRY *thread_p, bool can_wait, DWB_SLOT **p_dwb_s
   unsigned int current_block_no, position_in_current_block;
   int error_code = NO_ERROR;
   DWB_BLOCK *block;
+  UINT64 waited_block_version;
+  DWB_FAILED_FLUSH_WATCH failed_flush_watch = { false, 0, 0, 0 };
 
   assert (p_dwb_slot != NULL);
   *p_dwb_slot = NULL;
@@ -2543,6 +2596,41 @@ start:
 	  if (can_wait == false)
 	    {
 	      return NO_ERROR;
+	    }
+
+	  if (!dwb_is_flush_block_daemon_available ())
+	    {
+	      /* Nobody else may flush the block I wait for: its flush may have failed, and every block may be full.
+	       * Flush the full blocks in order. */
+	      waited_block_version = ATOMIC_INC_64 (&dwb_Global.blocks[current_block_no].version, 0ULL);
+	      /* Keep the error of the flush only if I return it. */
+	      er_stack_push ();
+	      error_code = dwb_flush_full_blocks_in_order (thread_p);
+	      if (!dwb_is_block_flush_pending (current_block_no, waited_block_version))
+		{
+		  /* The block I wait for was flushed. An error of a later block is not mine. */
+		  er_stack_pop ();
+		  error_code = NO_ERROR;
+		  goto start;
+		}
+
+	      if (error_code != NO_ERROR)
+		{
+		  /* The block I wait for is not flushed, because the flush of the oldest full block failed again. The
+		   * position was not advanced. */
+		  error_code = dwb_set_flush_error (error_code);
+		  er_stack_pop_and_keep_error ();
+		  return error_code;
+		}
+	      er_stack_pop ();
+
+	      if (dwb_is_failed_flush_retry_failed (&failed_flush_watch))
+		{
+		  /* A retry of the failed flush of the oldest full block, started after I saw the failure, failed too.
+		   * Give up as if I failed it myself, instead of waiting until I get to flush it. The position was not
+		   * advanced. Otherwise wait below for a retry, which I may run myself. */
+		  return dwb_set_retry_failed_error ();
+		}
 	    }
 
 	  dwb_log ("Waits for flushing block=%d having version=%llu) \n",
@@ -2682,6 +2770,180 @@ dwb_get_next_block_for_flush (THREAD_ENTRY *thread_p, unsigned int *block_no)
 }
 
 /*
+ * dwb_is_block_flush_pending () - Check whether a block still holds the pages it held at a given version.
+ *
+ * return   : True, if the block is not flushed yet.
+ * block_no (in): The block number.
+ * block_version (in): The block version when its pages were added.
+ */
+static bool
+dwb_is_block_flush_pending (unsigned int block_no, UINT64 block_version)
+{
+  return (DWB_IS_BLOCK_WRITE_STARTED (ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL), block_no)
+	  && ATOMIC_INC_64 (&dwb_Global.blocks[block_no].version, 0ULL) == block_version);
+}
+
+/*
+ * dwb_set_flush_error () - Make sure an error is set for a flush of the oldest full block that I ran and that failed.
+ *
+ * return   : The error code to return.
+ * error_code (in): The error code of the failed flush.
+ *
+ *  Note: A few failures of a volume write return without setting an error, or leave only a warning set.
+ */
+static int
+dwb_set_flush_error (int error_code)
+{
+  if (er_errid_if_has_error () != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  return dwb_set_retry_failed_error ();
+}
+
+/*
+ * dwb_set_retry_failed_error () - Set the error of a failed flush of the oldest full block.
+ *
+ * return   : ER_IO_WRITE.
+ *
+ *  Note: A thread that gives up because a retry of another thread failed did no write itself. Set the error always, so
+ *	  that an error left from before is not returned in its place.
+ */
+static int
+dwb_set_retry_failed_error (void)
+{
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 2,
+	  (int) (ATOMIC_INC_32 (&dwb_Global.next_block_to_flush, 0) * DWB_BLOCK_NUM_PAGES), dwb_Volume_name);
+  return ER_IO_WRITE;
+}
+
+/*
+ * dwb_is_failed_flush_retry_failed () - Check whether a retry of the failed flush of the oldest full block, started
+ *					 after the caller saw that failure, failed too.
+ *
+ * return   : True, if the caller should give up waiting for the full blocks.
+ * watch (in/out): What the caller saw before. Set it to { false } before the first call.
+ *
+ *  Note: Without the flush block daemon, a thread that finds another thread flushing the full blocks does not learn
+ *	  whether that flush failed. The first time it sees the oldest full block failed, it only remembers the
+ *	  failure, because the failure may be transient and the next retry, which it may run itself, may succeed. A
+ *	  failure of another block, or of another version of the block, starts over.
+ */
+static bool
+dwb_is_failed_flush_retry_failed (DWB_FAILED_FLUSH_WATCH *watch)
+{
+  unsigned int block_no;
+  UINT64 version, failed_flush_seq;
+  DWB_BLOCK *block;
+
+  block_no = ATOMIC_INC_32 (&dwb_Global.next_block_to_flush, 0);
+  block = &dwb_Global.blocks[block_no];
+  version = ATOMIC_INC_64 (&block->version, 0ULL);
+  if (ATOMIC_INC_64 (&block->failed_flush_seq, 0ULL) == 0 || !dwb_is_block_flush_pending (block_no, version))
+    {
+      /* No flush of the full blocks in order failed the oldest block, or it was flushed meanwhile. */
+      watch->is_armed = false;
+      return false;
+    }
+
+  if (!watch->is_armed || watch->block_no != block_no || watch->version != version)
+    {
+      /* A failure I did not see before. The flush that failed started before now. */
+      watch->is_armed = true;
+      watch->block_no = block_no;
+      watch->version = version;
+      watch->retry_after_seq = ATOMIC_INC_64 (&dwb_Global.sync_flush_seq, 0ULL);
+      return false;
+    }
+
+  failed_flush_seq = ATOMIC_INC_64 (&block->failed_flush_seq, 0ULL);
+  if (ATOMIC_INC_64 (&block->version, 0ULL) != version)
+    {
+      /* The block was flushed meanwhile: what I read may belong to its next version. */
+      return false;
+    }
+
+  return failed_flush_seq > watch->retry_after_seq;
+}
+
+/*
+ * dwb_flush_full_blocks_in_order () - Flush the full blocks in the order they were filled, without the flush block
+ *				       daemon.
+ *
+ * return   : Error code.
+ * thread_p (in): The thread entry.
+ *
+ *  Note: Only one thread flushes at a time. A thread that finds another thread flushing leaves a request and returns.
+ *	  When the flushing thread stops normally, it checks the request and keeps flushing if one was left. When the
+ *	  per-call limit is reached, it leaves the request pending for the next thread that fills a block, waits for a
+ *	  block or forces the flush. When a block flush fails, it stops and returns the error; those threads retry it
+ *	  when they call me. Flushing starts from next block to flush, so a block whose flush failed is retried first and
+ *	  the blocks after it wait.
+ */
+static int
+dwb_flush_full_blocks_in_order (THREAD_ENTRY *thread_p)
+{
+  UINT64 position_with_flags, flush_seq;
+  unsigned int block_no, count_flushed_blocks = 0;
+  int error_code = NO_ERROR;
+
+  (void) ATOMIC_TAS_32 (&dwb_Global.sync_flush_requested, 1);
+
+  while (ATOMIC_CAS_32 (&dwb_Global.sync_flusher, 0, 1))
+    {
+      /* A block that became full after this point is seen by the loop below. */
+      (void) ATOMIC_TAS_32 (&dwb_Global.sync_flush_requested, 0);
+      flush_seq = ATOMIC_INC_64 (&dwb_Global.sync_flush_seq, 1ULL);
+
+      while (true)
+	{
+	  /* A structure modification waits until I stop flushing, before it changes the blocks. */
+	  position_with_flags = ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL);
+	  if (!DWB_IS_CREATED (position_with_flags) || DWB_IS_MODIFYING_STRUCTURE (position_with_flags))
+	    {
+	      break;
+	    }
+
+	  if (count_flushed_blocks >= DWB_NUM_TOTAL_BLOCKS)
+	    {
+	      /* Do not keep one thread flushing for the others forever. The next thread that fills a block, waits for a
+	       * block or forces the flush takes over. */
+	      (void) ATOMIC_TAS_32 (&dwb_Global.sync_flush_requested, 1);
+	      (void) ATOMIC_TAS_32 (&dwb_Global.sync_flusher, 0);
+	      return NO_ERROR;
+	    }
+
+	  dwb_get_next_block_for_flush (thread_p, &block_no);
+	  if (block_no >= DWB_NUM_TOTAL_BLOCKS)
+	    {
+	      break;
+	    }
+
+	  count_flushed_blocks++;
+	  error_code = dwb_flush_block (thread_p, &dwb_Global.blocks[block_no], false, NULL);
+	  if (error_code != NO_ERROR)
+	    {
+	      dwb_log_error ("Can't flush block = %d having version %llu\n", block_no,
+			     (unsigned long long) dwb_Global.blocks[block_no].version);
+	      /* Tell the threads that wait for the full blocks that this flush failed, before another flush starts. */
+	      (void) ATOMIC_TAS_64 (&dwb_Global.blocks[block_no].failed_flush_seq, flush_seq);
+	      break;
+	    }
+	}
+
+      (void) ATOMIC_TAS_32 (&dwb_Global.sync_flusher, 0);
+
+      if (error_code != NO_ERROR || ATOMIC_INC_32 (&dwb_Global.sync_flush_requested, 0) == 0)
+	{
+	  break;
+	}
+    }
+
+  return error_code;
+}
+
+/*
  * dwb_set_data_on_next_slot () - Sets data at the next DWB slot, if possible.
  *
  * return   : Error code.
@@ -2740,6 +3002,7 @@ dwb_add_page (THREAD_ENTRY *thread_p, FILEIO_PAGE *io_page_p, VPID *vpid, bool e
   DWB_BLOCK *block = NULL;
   DWB_SLOT *dwb_slot = NULL;
   bool needs_flush;
+  UINT64 block_version;
 
   assert (p_dwb_slot != NULL && (io_page_p != NULL || (*p_dwb_slot)->io_page != NULL) && vpid != NULL);
 
@@ -2785,6 +3048,8 @@ dwb_add_page (THREAD_ENTRY *thread_p, FILEIO_PAGE *io_page_p, VPID *vpid, bool e
 	   dwb_slot->block_no, dwb_slot->position_in_block);
 
   block = &dwb_Global.blocks[dwb_slot->block_no];
+  /* Read the version before my page can make the block full: a flush of the block changes it. */
+  block_version = ATOMIC_INC_64 (&block->version, 0ULL);
   count_wb_pages = ATOMIC_INC_32 (&block->count_wb_pages, 1);
   assert_release (count_wb_pages <= DWB_BLOCK_NUM_PAGES);
 
@@ -2804,8 +3069,8 @@ dwb_add_page (THREAD_ENTRY *thread_p, FILEIO_PAGE *io_page_p, VPID *vpid, bool e
 
   /*
    * The blocks must be flushed in the order they are filled to have consistent data. The flush block thread knows
-   * how to flush the blocks in the order they are filled. So, we don't care anymore about the flushing order here.
-   * Initially, we waited here if the previous block was not flushed. That approach created delays.
+   * how to flush the blocks in the order they are filled, so with it we don't wait here for the previous block.
+   * Without it, the full blocks are flushed in order below.
    */
 
 #if defined (SERVER_MODE)
@@ -2822,18 +3087,28 @@ dwb_add_page (THREAD_ENTRY *thread_p, FILEIO_PAGE *io_page_p, VPID *vpid, bool e
     }
 #endif /* SERVER_MODE */
 
-  /* Flush all pages from current block */
-  error_code = dwb_flush_block (thread_p, block, false, NULL);
-  if (error_code != NO_ERROR)
+  /*
+   * Flush the full blocks in the order they were filled, from next block to flush. A block whose flush failed is
+   * retried before the blocks after it, so an older page image never overwrites a newer one.
+   */
+  /* Keep the error of the flush only if I return it. */
+  er_stack_push ();
+  error_code = dwb_flush_full_blocks_in_order (thread_p);
+  if (error_code != NO_ERROR && dwb_is_block_flush_pending (block->block_no, block_version))
     {
-      dwb_log_error ("Can't flush block = %d having version %llu\n", block->block_no,
-		     (unsigned long long) block->version);
+      dwb_log_error ("Can't flush the full blocks, my block = %d having version %llu\n", block->block_no,
+		     (unsigned long long) block_version);
 
+      error_code = dwb_set_flush_error (error_code);
+      er_stack_pop_and_keep_error ();
       return error_code;
     }
+  er_stack_pop ();
 
-  dwb_log ("Successfully flushed DWB block = %d having version %llu\n", block->block_no,
-	   (unsigned long long) block->version);
+  /* My block was flushed, or it is left full for the thread that flushes the full blocks in order. Its pages can be
+   * read from DWB meanwhile. An error of a later block is not mine. */
+  dwb_log ("DWB block = %d having version %llu flushed or left for the flush in order\n", block->block_no,
+	   (unsigned long long) block_version);
 
   return NO_ERROR;
 }
@@ -3545,6 +3820,7 @@ dwb_flush_force (THREAD_ENTRY *thread_p, bool *all_sync)
   DWB_BLOCK *initial_block;
   PERF_UTIME_TRACKER time_track;
   int block_no;
+  DWB_FAILED_FLUSH_WATCH failed_flush_watch = { false, 0, 0, 0 };
 
   assert (all_sync != NULL);
 
@@ -3648,6 +3924,54 @@ start:
 check_flushed_blocks:
 
   assert (initial_block_no >= 0);
+
+  current_position_with_flags = ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL);
+  if (!DWB_NOT_CREATED_OR_MODIFYING (current_position_with_flags)
+      && !dwb_is_block_flush_pending (initial_block_no, initial_block_version))
+    {
+      /* The initial block was flushed, even if it was filled again. Check this before flushing the blocks of the
+       * other threads below. */
+      initial_block = &dwb_Global.blocks[initial_block_no];
+      goto wait_for_file_sync_helper_block;
+    }
+
+  if (!dwb_is_flush_block_daemon_available ())
+    {
+      /* Nobody else may flush a full block: the flush of the block that filled it may have failed. Flush the full
+       * blocks in order. Keep the error of the flush only if I return it. */
+      er_stack_push ();
+      error_code = dwb_flush_full_blocks_in_order (thread_p);
+      if (error_code != NO_ERROR && dwb_is_block_flush_pending (initial_block_no, initial_block_version))
+	{
+	  /* The block I wait for is still not flushed. Give up instead of waiting forever. */
+	  dwb_log_error ("dwb_flush_force : Error %d while flushing the full blocks = %llu\n",
+			 error_code, (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+	  error_code = dwb_set_flush_error (error_code);
+	  er_stack_pop_and_keep_error ();
+	  return error_code;
+	}
+      er_stack_pop ();
+      error_code = NO_ERROR;
+
+      if (dwb_is_failed_flush_retry_failed (&failed_flush_watch)
+	  && dwb_is_block_flush_pending (initial_block_no, initial_block_version))
+	{
+	  /* A retry of the failed flush of the oldest full block, started after I saw the failure, failed too, and the
+	   * block I wait for is still not flushed. Give up as if I failed it myself. Otherwise wait for a retry, which
+	   * I may run myself. */
+	  dwb_log_error ("dwb_flush_force : The retry of the failed flush of the oldest full block failed = %llu\n",
+			 (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+	  return dwb_set_retry_failed_error ();
+	}
+
+#if defined (SERVER_MODE)
+      if (ATOMIC_INC_32 (&dwb_Global.sync_flusher, 0) != 0)
+	{
+	  /* Another thread flushes the full blocks. Do not spin while it writes. */
+	  thread_sleep (1);
+	}
+#endif
+    }
   if ((ATOMIC_INC_32 (&dwb_Global.blocks_flush_counter, 0) > 0)
       && (ATOMIC_INC_32 (&dwb_Global.next_block_to_flush, 0) == (unsigned int) initial_block_no)
       && (ATOMIC_INC_32 (&dwb_Global.blocks[initial_block_no].count_wb_pages, 0) == DWB_BLOCK_NUM_PAGES))
@@ -3726,14 +4050,28 @@ check_flushed_blocks:
       /* The system didn't advanced, add null pages to force flush block. */
       dwb_slot = NULL;
 
+      /* Keep the error of adding the page only if I return it. */
+      er_stack_push ();
       error_code = dwb_add_page (thread_p, iopage, &null_vpid, false, &dwb_slot);
-      if (error_code != NO_ERROR)
+      if (error_code != NO_ERROR && !dwb_is_flush_block_daemon_available ()
+	  && !dwb_is_block_flush_pending (initial_block_no, initial_block_version))
+	{
+	  /* The block I wait for was flushed. An error of a later block is not mine. */
+	  er_stack_pop ();
+	  error_code = NO_ERROR;
+	  dwb_slot = NULL;
+	  goto check_flushed_blocks;
+	}
+      else if (error_code != NO_ERROR)
 	{
 	  dwb_log_error ("dwb_flush_force : Error %d while adding page = %llu\n",
 			 error_code, (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+	  er_stack_pop_and_keep_error ();
 	  return error_code;
 	}
-      else if (dwb_slot == NULL)
+      er_stack_pop ();
+
+      if (dwb_slot == NULL)
 	{
 	  /* DWB was disabled meanwhile. Let the caller synchronize permanent volumes. */
 	  assert (dwb_Global.file_sync_helper_block == NULL);
