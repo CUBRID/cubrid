@@ -632,6 +632,7 @@ $set 14 MSGCAT_UTIL_SET_COMPACTDB
 46 Heap compact succeeded...\n
 47 Maximum length of class name is %1$d bytes.\n
 48 Maximum length of user name is %1$d bytes.\n
+49 The files of dropped classes are not reclaimed: a shared attribute, a class attribute or a default value refers to an object in them.\n
 60 \
 compactdb: Free unused space in a database.\n\
 usage: %1$s compactdb [OPTION] database-name [class_name1 class_name2 ...]\n\

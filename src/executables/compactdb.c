@@ -48,6 +48,7 @@
 #include "utility.h"
 #include "authenticate.h"
 #include "transaction_cl.h"
+#include "execute_schema.h"
 
 #include "dbtype.h"
 #include "thread_manager.hpp"
@@ -55,6 +56,7 @@
 static int class_objects = 0;
 static int total_objects = 0;
 static int failed_objects = 0;
+static int failed_classes = 0;
 
 static int compactdb_start (bool verbose_flag, char *input_filename, char **input_class_name, int input_class_length);
 static void process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag);
@@ -64,9 +66,29 @@ static int process_value (THREAD_ENTRY * thread_p, DB_VALUE * value);
 static DB_OBJECT *is_class (OID * obj_oid, OID * class_oid);
 static int disk_update_instance (THREAD_ENTRY * thread_p, MOP classop, DESC_OBJ * obj, OID * oid);
 static void compact_usage (const char *argv0);
+static int object_exists (THREAD_ENTRY * thread_p, const OID * oid, bool * const exists);
+static MOP *get_referring_class_mops (int *num_mops);
+static int get_classes_of_deleted_references (THREAD_ENTRY * thread_p, MOP * const class_mops, const int num_class_mops,
+					      OID ** class_oids, int *num_class_oids);
+static int add_classes_of_deleted_references (THREAD_ENTRY * thread_p, DB_VALUE * value, OID ** class_oids,
+					      int *num_class_oids, int *size_class_oids);
+static int add_class_of_deleted_object (THREAD_ENTRY * thread_p, const OID * oid, OID ** class_oids,
+					int *num_class_oids, int *size_class_oids);
+static bool has_dropped_class (MOP * const mops, const int num_mops, const OID * const class_oids,
+			       const int num_class_oids);
+static void remove_processed_class_mops (MOP * const mops, int *num_mops, MOP * const processed_mops,
+					 const int num_processed_mops);
+static bool domain_can_hold_object (const TP_DOMAIN * domain);
+static int can_reclaim_class_addresses (MOP class_mop, SM_CLASS * class_, MOP * const referring_mops,
+					const int num_referring_mops, const OID * const referenced_class_oids,
+					const int num_referenced_class_oids, const bool check_instance_attributes,
+					bool * const any_class_can_be_referenced, bool * const can_reclaim);
 
 extern int get_class_mops (char **class_names, int num_class, MOP ** class_list, int *num_class_list);
 extern int get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *num_class_mops);
+extern int class_instances_can_be_referenced (MOP mop, MOP parent_mop, bool * const class_can_be_referenced,
+					      bool * const any_class_can_be_referenced, MOP * const all_mops,
+					      const int num_mops);
 
 /*
  * compact_usage() - print an usage of the backup-utility
@@ -176,6 +198,16 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
   MOP *class_mops = NULL;
   int num_class_mops = 0;
   bool skip_phase3 = false;
+  bool check_instance_attributes = false;
+  bool any_class_can_be_referenced = false;
+  bool can_reclaim = false;
+  MOP *referring_mops = NULL;
+  int num_referring_mops = 0;
+  OID *referenced_class_oids = NULL;
+  int num_referenced_class_oids = 0;
+  bool skip_reclaim = false;
+  bool dropped_class_referenced = false;
+  int commit_error = NO_ERROR;
 
   /*
    * Build class name table
@@ -221,13 +253,38 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
   /* pass 3 also uses the thread entry, so get it before the jumps that skip pass 1 or pass 2 */
   thread_p = thread_get_thread_entry_info ();
 
+  if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 2)
+    {
+      goto phase3;
+    }
+
+  /*
+   * A deleted object address can be reclaimed only if every reference to the object has been set to NULL. Pass 1
+   * never processes the values stored in the class objects (shared and class attributes, and default values). Do not
+   * reclaim the addresses of a class with a deleted instance that such a value refers to. Find them before pass 1,
+   * which sets to NULL the OID of the MOP of a deleted object, and the MOP is shared by the values in the classes.
+   */
+  referring_mops = get_referring_class_mops (&num_referring_mops);
+  if (referring_mops == NULL
+      || get_classes_of_deleted_references (thread_p, referring_mops, num_referring_mops, &referenced_class_oids,
+					    &num_referenced_class_oids) != NO_ERROR)
+    {
+      /* the addresses are not reclaimed */
+      PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
+      status = 1;
+      er_clear ();
+      skip_reclaim = true;
+    }
+  else
+    {
+      /* the heap file of a dropped class keeps its objects until pass 3 destroys the file */
+      dropped_class_referenced =
+	has_dropped_class (referring_mops, num_referring_mops, referenced_class_oids, num_referenced_class_oids);
+    }
+
   if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1)
     {
       goto phase2;
-    }
-  else if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 2)
-    {
-      goto phase3;
     }
 
   if (verbose_flag)
@@ -246,17 +303,29 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	}
     }
 
-  db_commit_transaction ();
-
-  if (failed_objects != 0)
+  commit_error = db_commit_transaction ();
+  if (commit_error != NO_ERROR)
     {
-      printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_FAILED),
-	      total_objects - failed_objects, total_objects);
-      util_log_write_errstr (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_FAILED),
-			     total_objects - failed_objects, total_objects);
+      /* the references that were set to NULL come back, so the objects that they refer to must keep their addresses */
+      PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
+      (void) db_abort_transaction ();
+      er_clear ();
+      skip_reclaim = true;
+    }
+
+  if (failed_objects != 0 || failed_classes != 0 || commit_error != NO_ERROR)
+    {
+      if (failed_objects != 0)
+	{
+	  /* the objects of a failed class are not counted, and the error has been printed in process_class () */
+	  printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_FAILED),
+		  total_objects - failed_objects, total_objects);
+	  util_log_write_errstr (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB,
+						 COMPACTDB_MSG_FAILED), total_objects - failed_objects, total_objects);
+	}
       status = 1;
       /*
-       * A row that was not rewritten can still reference a deleted object, for example a row that would need
+       * A row that was not read or rewritten can still reference a deleted object, for example a row that would need
        * REC_BIGONE (CBRD-27924). Pass 2 would make the address of that object reusable, so that the reference
        * would point to the next object stored there. Skip pass 2, and in pass 3 keep the files of dropped classes.
        */
@@ -286,6 +355,22 @@ phase2:
       printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_PASS2));
     }
 
+  if (skip_reclaim)
+    {
+      goto phase3;
+    }
+
+  /*
+   * Pass 1 processes only the instances of the given classes, and none if it is skipped. Then do not reclaim the
+   * addresses of a class whose instances can be referenced from the instances that were not processed, which is
+   * decided by the attribute domains.
+   */
+  check_instance_attributes = (skip_phase3 || prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1);
+  if (skip_phase3 && prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) != 1)
+    {
+      remove_processed_class_mops (referring_mops, &num_referring_mops, class_mops, num_class_mops);
+    }
+
   for (i = 0; i < num_class_mops; i++)
     {
       ws_find (class_mops[i], &object);
@@ -311,11 +396,42 @@ phase2:
 	   * reference can point to (REUSE_OID) are reclaimed */
 	  continue;
 	}
+
+      if (dropped_class_referenced && class_mops[i] == sm_Root_class_mop)
+	{
+	  /* pass 3 keeps the heap file of the dropped class, and its pages still hold the OID of that class. Do not let
+	   * a new class take the OID. */
+	  continue;
+	}
+
+      if (can_reclaim_class_addresses (class_mops[i], (SM_CLASS *) object, referring_mops, num_referring_mops,
+				       referenced_class_oids, num_referenced_class_oids, check_instance_attributes,
+				       &any_class_can_be_referenced, &can_reclaim) != NO_ERROR)
+	{
+	  /* the addresses are not reclaimed */
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
+	  status = 1;
+	  er_clear ();
+	  continue;
+	}
+      if (!can_reclaim)
+	{
+	  continue;
+	}
       (void) heap_reclaim_addresses (hfid);
 
     }
 
 phase3:
+  if (referring_mops != NULL)
+    {
+      free_and_init (referring_mops);
+    }
+  if (referenced_class_oids != NULL)
+    {
+      free_and_init (referenced_class_oids);
+    }
+
   if (skip_phase3)
     {
       goto clean;
@@ -330,10 +446,13 @@ phase3:
   catalog_reclaim_space (thread_p);
   db_commit_transaction ();
 
-  /* As for pass 2: the files of dropped classes hold the objects that a row that was not rewritten can still
-   * reference. Only the destruction by compactdb itself is deferred: a later CREATE TABLE can still reuse a
-   * kept heap file (file_tracker_reuse_heap), as it can reuse any marked-deleted heap file. */
-  if (failed_objects == 0)
+  /* As for pass 2: the files of dropped classes hold the objects that a row that failed in pass 1 can still
+   * reference, and so can a value stored in a class object if those values were not checked (skip_reclaim) or if one
+   * of them refers to such an object (dropped_class_referenced). Only the destruction by compactdb itself is
+   * deferred: a later CREATE TABLE can still reuse a kept heap file (file_tracker_reuse_heap), as it can reuse any
+   * marked-deleted heap file. If compactdb_page_reclaim_only is 1, the references in the rows are not checked; if it
+   * is 2, the values in the class objects are not checked either. */
+  if (failed_objects == 0 && failed_classes == 0 && !skip_reclaim && !dropped_class_referenced)
     {
       if (file_tracker_reclaim_marked_deleted (thread_p) != NO_ERROR)
 	{
@@ -342,6 +461,19 @@ phase3:
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	}
       db_commit_transaction ();
+    }
+  else if (dropped_class_referenced && failed_objects == 0 && failed_classes == 0 && !skip_reclaim)
+    {
+      /* it is not an error, but the space is not reclaimed until the value is changed */
+      if (verbose_flag)
+	{
+	  printf ("%s",
+		  msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB,
+				  COMPACTDB_MSG_DROPPED_CLASS_REFERENCED));
+	}
+      util_log_write_warnstr ("%s",
+			      msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB,
+					      COMPACTDB_MSG_DROPPED_CLASS_REFERENCED));
     }
 
   /*
@@ -370,6 +502,498 @@ clean:
 
 
 /*
+ * get_referring_class_mops - get the classes whose attributes can refer to the instances to reclaim
+ *    return: the array of the class mops (free it with free_and_init), or NULL on error
+ *    num_mops(out): the number of the class mops
+ *
+ * Note: the root class and the deleted classes are excluded, as they have no attributes to check.
+ */
+static MOP *
+get_referring_class_mops (int *num_mops)
+{
+  LIST_MOPS *class_table;
+  MOP *mops;
+  int i;
+
+  *num_mops = 0;
+
+  class_table = locator_get_all_mops (sm_Root_class_mop, DB_FETCH_QUERY_READ, NULL);
+  if (class_table == NULL)
+    {
+      return NULL;
+    }
+
+  mops = (MOP *) malloc (sizeof (MOP) * (class_table->num + 1));
+  if (mops == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (MOP) * (class_table->num + 1));
+      locator_free_list_mops (class_table);
+      return NULL;
+    }
+
+  for (i = 0; i < class_table->num; i++)
+    {
+      if (class_table->mops[i] != sm_Root_class_mop && !WS_IS_DELETED (class_table->mops[i]))
+	{
+	  mops[(*num_mops)++] = class_table->mops[i];
+	}
+    }
+
+  locator_free_list_mops (class_table);
+
+  return mops;
+}
+
+/*
+ * has_dropped_class - determine whether a class of the deleted objects is dropped
+ *    return: true if a class in class_oids is not in mops
+ *    mops(in): all the classes except the root class (see get_referring_class_mops)
+ *    num_mops(in): the number of classes in mops
+ *    class_oids(in): the classes of the deleted objects (see get_classes_of_deleted_references)
+ *    num_class_oids(in): the number of classes in class_oids
+ */
+static bool
+has_dropped_class (MOP * const mops, const int num_mops, const OID * const class_oids, const int num_class_oids)
+{
+  int i, j;
+
+  for (i = 0; i < num_class_oids; i++)
+    {
+      if (OID_EQ (&class_oids[i], WS_OID (sm_Root_class_mop)))
+	{
+	  /* the deleted object is a class object */
+	  continue;
+	}
+
+      for (j = 0; j < num_mops; j++)
+	{
+	  if (OID_EQ (&class_oids[i], WS_OID (mops[j])))
+	    {
+	      break;
+	    }
+	}
+      if (j == num_mops)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * remove_processed_class_mops - remove the classes that pass 1 has processed from the classes to check by domain
+ *    return: void
+ *    mops(in/out): the classes whose attributes can refer to the instances to reclaim
+ *    num_mops(in/out): the number of classes in mops
+ *    processed_mops(in): the classes whose instances pass 1 has processed without a failure
+ *    num_processed_mops(in): the number of classes in processed_mops
+ *
+ * Note: no instance of a processed class refers to a deleted object any more, and the values stored in the class
+ *       objects are checked by get_classes_of_deleted_references ().
+ */
+static void
+remove_processed_class_mops (MOP * const mops, int *num_mops, MOP * const processed_mops, const int num_processed_mops)
+{
+  int num_kept = 0;
+  int i, j;
+
+  for (i = 0; i < *num_mops; i++)
+    {
+      for (j = 0; j < num_processed_mops; j++)
+	{
+	  if (mops[i] == processed_mops[j])
+	    {
+	      break;
+	    }
+	}
+      if (j == num_processed_mops)
+	{
+	  mops[num_kept++] = mops[i];
+	}
+    }
+
+  *num_mops = num_kept;
+}
+
+/*
+ * object_exists - determine whether an object exists
+ *    return: NO_ERROR or error code
+ *    oid(in): the object
+ *    exists(out): true if the object exists
+ */
+static int
+object_exists (THREAD_ENTRY * thread_p, const OID * oid, bool * const exists)
+{
+  SCAN_CODE scan_code;
+  HEAP_SCANCACHE scan_cache;
+  int error_code = NO_ERROR;
+
+  *exists = true;
+
+  heap_scancache_quick_start (&scan_cache);
+  scan_cache.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+  /* existence probe: recdes is NULL, so no record body is consumed (CBRD-26847) */
+  scan_code =
+    heap_get_visible_version (thread_p, oid, NULL, NULL, &scan_cache, PEEK, NULL_CHN,
+			      HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  heap_scancache_end (thread_p, &scan_cache);
+
+  if (scan_code == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+    }
+  else if (scan_code != S_SUCCESS)
+    {
+      /* No visible version: clear the error that the read may set. */
+      er_clear ();
+      *exists = false;
+    }
+
+  return error_code;
+}
+
+/*
+ * get_classes_of_deleted_references - get the classes of the deleted objects referenced by the values stored in the
+ *				       class objects
+ *    return: NO_ERROR or error code
+ *    class_mops(in): the classes to check
+ *    num_class_mops(in): the number of classes in class_mops
+ *    class_oids(out): the classes of the deleted objects (free it with free_and_init)
+ *    num_class_oids(out): the number of classes in class_oids
+ *
+ * Note: the value check, unlike the domain check, does not depend on the schema changes after the value is stored.
+ */
+static int
+get_classes_of_deleted_references (THREAD_ENTRY * thread_p, MOP * const class_mops, const int num_class_mops,
+				   OID ** class_oids, int *num_class_oids)
+{
+  SM_CLASS *class_;
+  SM_ATTRIBUTE *attributes[3];
+  SM_ATTRIBUTE *att;
+  int size_class_oids = 0;
+  int i, j;
+  int error_code = NO_ERROR;
+
+  *class_oids = NULL;
+  *num_class_oids = 0;
+
+  for (i = 0; i < num_class_mops; i++)
+    {
+      class_ = (SM_CLASS *) locator_fetch_class (class_mops[i], DB_FETCH_READ);
+      if (class_ == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto error_exit;
+	}
+
+      attributes[0] = class_->attributes;
+      attributes[1] = class_->shared;
+      attributes[2] = class_->class_attributes;
+      for (j = 0; j < 3; j++)
+	{
+	  for (att = attributes[j]; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+	    {
+	      error_code =
+		add_classes_of_deleted_references (thread_p, &att->default_value.value, class_oids, num_class_oids,
+						   &size_class_oids);
+	      if (error_code != NO_ERROR)
+		{
+		  goto error_exit;
+		}
+	      error_code =
+		add_classes_of_deleted_references (thread_p, &att->default_value.original_value, class_oids,
+						   num_class_oids, &size_class_oids);
+	      if (error_code != NO_ERROR)
+		{
+		  goto error_exit;
+		}
+	    }
+	}
+    }
+
+  return NO_ERROR;
+
+error_exit:
+  if (*class_oids != NULL)
+    {
+      free_and_init (*class_oids);
+    }
+  *num_class_oids = 0;
+
+  return error_code;
+}
+
+/*
+ * add_classes_of_deleted_references - add the classes of the deleted objects referenced by a value
+ *    return: NO_ERROR or error code
+ *    value(in): the value to check
+ *    class_oids(in/out): the classes of the deleted objects
+ *    num_class_oids(in/out): the number of classes in class_oids
+ *    size_class_oids(in/out): the allocated number of classes of class_oids
+ */
+static int
+add_classes_of_deleted_references (THREAD_ENTRY * thread_p, DB_VALUE * value, OID ** class_oids, int *num_class_oids,
+				   int *size_class_oids)
+{
+  OID *ref_oid;
+  SET_ITERATOR *it;
+  DB_VALUE *element_value;
+  int error_code = NO_ERROR;
+
+  switch (DB_VALUE_TYPE (value))
+    {
+    case DB_TYPE_OID:
+    case DB_TYPE_OBJECT:
+      if (DB_VALUE_TYPE (value) == DB_TYPE_OID)
+	{
+	  ref_oid = db_get_oid (value);
+	}
+      else
+	{
+	  if (db_get_object (value) == NULL)
+	    {
+	      break;
+	    }
+	  ref_oid = WS_OID (db_get_object (value));
+	}
+
+      if (OID_ISNULL (ref_oid) || OID_ISTEMP (ref_oid))
+	{
+	  break;
+	}
+
+      error_code = add_class_of_deleted_object (thread_p, ref_oid, class_oids, num_class_oids, size_class_oids);
+      break;
+
+    case DB_TYPE_SET:
+    case DB_TYPE_MULTISET:
+    case DB_TYPE_SEQUENCE:
+      if (db_get_set (value) == NULL)
+	{
+	  break;
+	}
+
+      it = set_iterate (db_get_set (value));
+      if (it == NULL)
+	{
+	  /* the set is not checked; do not reclaim the addresses */
+	  ASSERT_ERROR_AND_SET (error_code);
+	  break;
+	}
+      while ((element_value = set_iterator_value (it)) != NULL)
+	{
+	  error_code =
+	    add_classes_of_deleted_references (thread_p, element_value, class_oids, num_class_oids, size_class_oids);
+	  if (error_code != NO_ERROR)
+	    {
+	      break;
+	    }
+	  set_iterator_next (it);
+	}
+      set_iterator_free (it);
+      break;
+
+    default:
+      /* a value stored in a class does not hold an object reference in the other types (DB_TYPE_VOBJ for a view) */
+      break;
+    }
+
+  return error_code;
+}
+
+/*
+ * add_class_of_deleted_object - add the class whose heap holds the address of an object if the object is deleted
+ *    return: NO_ERROR or error code
+ *    oid(in): the referenced object
+ *    class_oids(in/out): the classes of the deleted objects
+ *    num_class_oids(in/out): the number of classes in class_oids
+ *    size_class_oids(in/out): the allocated number of classes of class_oids
+ *
+ * Note: if the page of the address is not a heap page, no heap can reclaim the address, so no class is added.
+ */
+static int
+add_class_of_deleted_object (THREAD_ENTRY * thread_p, const OID * oid, OID ** class_oids, int *num_class_oids,
+			     int *size_class_oids)
+{
+  VPID vpid;
+  PAGE_PTR pgptr = NULL;
+  OID class_oid;
+  OID *new_class_oids;
+  DISK_ISVALID valid;
+  bool exists = true;
+  int i;
+  int error_code = NO_ERROR;
+
+  valid = HEAP_ISVALID_OID (thread_p, oid);
+  if (valid == DISK_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+  else if (valid != DISK_VALID)
+    {
+      return NO_ERROR;
+    }
+
+  VPID_GET_FROM_OID (&vpid, oid);
+  pgptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  if (pgptr == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      if (error_code == ER_PB_BAD_PAGEID)
+	{
+	  /* the page is deallocated */
+	  er_clear ();
+	  return NO_ERROR;
+	}
+      return error_code;
+    }
+
+  if (pgbuf_get_page_ptype (thread_p, pgptr) != PAGE_HEAP)
+    {
+      pgbuf_unfix_and_init (thread_p, pgptr);
+      return NO_ERROR;
+    }
+
+  error_code = heap_get_class_oid_from_page (thread_p, pgptr, &class_oid);
+  pgbuf_unfix_and_init (thread_p, pgptr);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  /* the page is a heap page, so the read does not fix a deallocated page */
+  error_code = object_exists (thread_p, oid, &exists);
+  if (error_code != NO_ERROR || exists)
+    {
+      return error_code;
+    }
+
+  for (i = 0; i < *num_class_oids; i++)
+    {
+      if (OID_EQ (&(*class_oids)[i], &class_oid))
+	{
+	  return NO_ERROR;
+	}
+    }
+
+  if (*num_class_oids == *size_class_oids)
+    {
+      new_class_oids = (OID *) realloc (*class_oids, sizeof (OID) * (*size_class_oids + 16));
+      if (new_class_oids == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  sizeof (OID) * (*size_class_oids + 16));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      *class_oids = new_class_oids;
+      *size_class_oids += 16;
+    }
+
+  COPY_OID (&(*class_oids)[(*num_class_oids)++], &class_oid);
+
+  return NO_ERROR;
+}
+
+/*
+ * can_reclaim_class_addresses - determine whether the addresses of the deleted instances of a class can be reclaimed
+ *    return: NO_ERROR or error code
+ *    class_mop(in): the class whose addresses are reclaimed
+ *    class_(in): the class object of class_mop
+ *    referring_mops(in): the classes whose attributes can refer to the instances (see get_referring_class_mops)
+ *    num_referring_mops(in): the number of classes in referring_mops
+ *    referenced_class_oids(in): the classes of the deleted objects referenced by the values stored in the classes
+ *    num_referenced_class_oids(in): the number of classes in referenced_class_oids
+ *    check_instance_attributes(in): true if pass 1 has not set to NULL the references held by all the instances
+ *    any_class_can_be_referenced(in/out): true if an attribute domain is OBJECT without a class
+ *    can_reclaim(out): true if no reference to a deleted instance of the class can remain
+ */
+static int
+can_reclaim_class_addresses (MOP class_mop, SM_CLASS * class_, MOP * const referring_mops,
+			     const int num_referring_mops, const OID * const referenced_class_oids,
+			     const int num_referenced_class_oids, const bool check_instance_attributes,
+			     bool * const any_class_can_be_referenced, bool * const can_reclaim)
+{
+  MOP parent_mop = NULL;
+  bool class_can_be_referenced = false;
+  int i;
+  int error_code = NO_ERROR;
+
+  *can_reclaim = false;
+
+  for (i = 0; i < num_referenced_class_oids; i++)
+    {
+      if (OID_EQ (&referenced_class_oids[i], WS_OID (class_mop)))
+	{
+	  /* a value stored in a class refers to a deleted instance of the class */
+	  return NO_ERROR;
+	}
+    }
+
+  if (class_mop == sm_Root_class_mop)
+    {
+      /* the heap of the root class holds the class objects; reclaim it as before */
+      *can_reclaim = true;
+      return NO_ERROR;
+    }
+
+  if (class_->flags & SM_CLASSFLAG_REUSE_OID)
+    {
+      /* no attribute can refer to the instances of a reusable OID class */
+      *can_reclaim = true;
+      return NO_ERROR;
+    }
+
+  if (!check_instance_attributes)
+    {
+      /* pass 1 has set to NULL the references held by the instances, and the values in the classes are checked */
+      *can_reclaim = true;
+      return NO_ERROR;
+    }
+
+  if (class_->flags & SM_CLASSFLAG_SYSTEM)
+    {
+      /* the instances of system classes are referenced by the instances of system classes, which are not checked */
+      return NO_ERROR;
+    }
+
+  if (*any_class_can_be_referenced)
+    {
+      /* some attribute can refer to the instances of any class */
+      return NO_ERROR;
+    }
+
+  if (num_referring_mops == 0)
+    {
+      *can_reclaim = true;
+      return NO_ERROR;
+    }
+
+  if (class_->partition != NULL)
+    {
+      /* a reference to the partitioned class can point to an instance of its partition */
+      error_code = do_get_partition_parent (class_mop, &parent_mop);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
+
+  error_code =
+    class_instances_can_be_referenced (class_mop, parent_mop, &class_can_be_referenced, any_class_can_be_referenced,
+				       referring_mops, num_referring_mops);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  *can_reclaim = (!class_can_be_referenced && !*any_class_can_be_referenced);
+
+  return NO_ERROR;
+}
+
+/*
  * process_class - dump objects for given class
  *    return: void
  *    cl_no(in): class table index
@@ -391,9 +1015,11 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
   RECDES recdes;		/* Record descriptor */
   DESC_OBJ *desc_obj;		/* The object described by obj */
   int class_failed_objects;	/* failed_objects before this class */
+  int class_failed_classes;	/* failed_classes before this class */
 
   class_objects = 0;
   class_failed_objects = failed_objects;
+  class_failed_classes = failed_classes;
 
   /* Get the class data */
   ws_find (class_, (MOBJ *) (&class_ptr));
@@ -430,6 +1056,10 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
 
   if (locator_flush_all_instances (class_, DONT_DECACHE) != NO_ERROR)
     {
+      /* the instances are not processed */
+      PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
+      failed_classes++;
+      er_clear ();
       if (verbose_flag)
 	{
 	  printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_INSTANCES), 0);
@@ -488,6 +1118,14 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
 	      break;
 	    }
 	}
+      else
+	{
+	  /* the remaining instances are not processed */
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
+	  failed_classes++;
+	  er_clear ();
+	  break;
+	}
     }
   desc_free (desc_obj);
 
@@ -497,7 +1135,7 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
    * Might be able to ignore failed objects here if we're sure that's
    * indicative of a corrupted object.
    */
-  if (failed_objects == class_failed_objects)
+  if (failed_objects == class_failed_objects && failed_classes == class_failed_classes)
     {
       /* every object of this class is in the last representation; a failure in another class does not matter */
       if (catalog_drop_old_representations (thread_p, class_oid) == NO_ERROR)
@@ -510,6 +1148,43 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
   if (verbose_flag)
     printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_INSTANCES), class_objects);
 
+}
+
+/*
+ * domain_can_hold_object - determine whether a value of a domain can hold a reference to an object
+ *    return: true if it can
+ *    domain(in): the domain, or the list of the element domains of a collection
+ */
+static bool
+domain_can_hold_object (const TP_DOMAIN * domain)
+{
+  for (; domain != NULL; domain = domain->next)
+    {
+      switch (TP_DOMAIN_TYPE (domain))
+	{
+	case DB_TYPE_OBJECT:
+	case DB_TYPE_OID:
+	case DB_TYPE_VOBJ:
+	case DB_TYPE_NULL:
+	case DB_TYPE_VARIABLE:
+	  return true;
+
+	case DB_TYPE_SET:
+	case DB_TYPE_MULTISET:
+	case DB_TYPE_SEQUENCE:
+	  /* a collection without element domains holds elements of any type */
+	  if (domain->setdomain == NULL || domain_can_hold_object (domain->setdomain))
+	    {
+	      return true;
+	    }
+	  break;
+
+	default:
+	  break;
+	}
+    }
+
+  return false;
 }
 
 /*
@@ -529,6 +1204,7 @@ process_object (THREAD_ENTRY * thread_p, DESC_OBJ * desc_obj, OID * obj_oid, boo
   OID *class_oid;
   int v = 0;
   int update_flag = 0;
+  bool check_oos_collection = false;
   int result;
 
   class_ptr = desc_obj->class_;
@@ -542,6 +1218,12 @@ process_object (THREAD_ENTRY * thread_p, DESC_OBJ * desc_obj, OID * obj_oid, boo
   attribute = class_ptr->attributes;
   while (attribute)
     {
+      if (desc_obj->oos_stub_valid != NULL && desc_obj->oos_stub_valid[v]
+	  && TP_IS_SET_TYPE (attribute->type->get_id ()) && domain_can_hold_object (attribute->domain))
+	{
+	  /* the collection is stored in OOS and was not read here, so its references are checked by the server */
+	  check_oos_collection = true;
+	}
       value = &desc_obj->values[v++];
       result = process_value (thread_p, value);
       if (result < 0)
@@ -552,9 +1234,10 @@ process_object (THREAD_ENTRY * thread_p, DESC_OBJ * desc_obj, OID * obj_oid, boo
       attribute = (SM_ATTRIBUTE *) attribute->header.next;
     }
 
-  if ((desc_obj->updated_flag) || (update_flag))
+  if ((desc_obj->updated_flag) || (update_flag) || check_oos_collection)
     {
-      if (verbose_flag)
+      /* the server does not write a row that has no reference to change and is in the last representation */
+      if (verbose_flag && ((desc_obj->updated_flag) || (update_flag)))
 	{
 	  printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_UPDATING));
 	}
@@ -585,8 +1268,7 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
     case DB_TYPE_OBJECT:
       {
 	OID *ref_oid;
-	SCAN_CODE scan_code;
-	HEAP_SCANCACHE scan_cache;
+	bool exists = true;
 
 	if (DB_VALUE_TYPE (value) == DB_TYPE_OID)
 	  {
@@ -602,30 +1284,19 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 	    break;
 	  }
 
-	heap_scancache_quick_start (&scan_cache);
-	scan_cache.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
-	/* existence probe: recdes is NULL, so no record body is consumed (CBRD-26847) */
-	scan_code =
-	  heap_get_visible_version (thread_p, ref_oid, NULL, NULL, &scan_cache, PEEK, NULL_CHN,
-				    HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
-	heap_scancache_end (thread_p, &scan_cache);
-
 #if defined(CUBRID_DEBUG)
 	printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_REFOID), ref_oid->volid,
 		ref_oid->pageid, ref_oid->slotid, ref_class_oid.volid, ref_class_oid.pageid, ref_class_oid.slotid);
 #endif
 
-	if (scan_code == S_ERROR)
+	return_value = object_exists (thread_p, ref_oid, &exists);
+	if (return_value != NO_ERROR)
 	  {
 	    /* The referenced object could not be read. Keep the reference. */
-	    ASSERT_ERROR_AND_SET (return_value);
 	    break;
 	  }
-	else if (scan_code != S_SUCCESS)
+	else if (!exists)
 	  {
-	    /* The referenced object does not exist. Clear the error that the read sets for a deleted object. */
-	    er_clear ();
-
 	    /* Set NULL link. */
 	    OID_SET_NULL (ref_oid);
 	    return_value = 1;
@@ -670,6 +1341,12 @@ process_set (THREAD_ENTRY * thread_p, DB_SET * set)
   int error_code;
 
   it = set_iterate (set);
+  if (it == NULL)
+    {
+      /* the references in the set are not set to NULL; count the object as failed */
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
   while ((element_value = set_iterator_value (it)) != NULL)
     {
       error_code = process_value (thread_p, element_value);
