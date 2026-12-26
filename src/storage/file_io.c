@@ -4446,6 +4446,26 @@ fileio_read_ahead_hint (int vol_fd, PAGEID page_id, int num_pages, size_t page_s
 }
 
 /*
+ * fileio_start_writeback () - have the OS start to write the pages written to a volume, without waiting for them
+ *   return: void
+ *   vol_fd(in): Volume descriptor
+ *   page_id(in): first page
+ *   num_pages(in): number of pages
+ *   page_size(in): page size
+ *
+ * Note: The pages are not known to be on disk after it: the caller synchronizes the volume before it relies on them, and
+ *       has less to wait for then. Only Linux has it; it does nothing elsewhere.
+ */
+void
+fileio_start_writeback (int vol_fd, PAGEID page_id, int num_pages, size_t page_size)
+{
+#if defined (LINUX)
+  (void) sync_file_range (vol_fd, FILEIO_GET_FILE_SIZE (page_size, page_id), (off_t) num_pages * page_size,
+			  SYNC_FILE_RANGE_WRITE);
+#endif /* LINUX */
+}
+
+/*
  * fileio_synchronize () - Synchronize a database volume's state with that on disk
  *   return: vdes or NULL_VOLDES
  *   vol_fd(in): Volume descriptor

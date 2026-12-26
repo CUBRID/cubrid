@@ -295,6 +295,11 @@ LOG_LOGGING_STAT log_Stat;
 static ARV_LOG_PAGE_INFO_TABLE logpb_Arv_page_info_table;
 
 static bool logpb_Initialized = false;
+
+/* logpb_flush_all_append_pages () does not archive in the background: logpb_flush_pages_before_archiving () runs it.
+ * Only the log flush daemon sets it, with LOG_CS. Another thread that flushes while HA has LOG_CS demoted may see it and
+ * leave its pages to the daemon too. */
+static bool logpb_Defers_archiving = false;
 static bool logpb_Logging = false;
 
 /*
@@ -351,7 +356,7 @@ static void logpb_dump_runtime (FILE * outfp);
 static void logpb_initialize_log_buffer (LOG_BUFFER * log_buffer_p, LOG_PAGE * log_pg);
 
 static int logpb_check_stop_at_time (FILEIO_BACKUP_SESSION * session, time_t stop_at, time_t backup_time);
-static void logpb_write_toflush_pages_to_archive (THREAD_ENTRY * thread_p);
+static LOG_PAGEID logpb_get_pageid_to_archive_up_to (void);
 static int logpb_add_archive_page_info (THREAD_ENTRY * thread_p, int arv_num, LOG_PAGEID start_page,
 					LOG_PAGEID end_page);
 static int logpb_get_archive_num_from_info_table (THREAD_ENTRY * thread_p, LOG_PAGEID page_id);
@@ -2905,7 +2910,18 @@ logpb_writev_append_pages (THREAD_ENTRY * thread_p, LOG_PAGE ** to_flush, DKNPAG
 }
 
 /*
- * logpb_write_toflush_pages_to_archive - Background archiving
+ * logpb_get_pageid_to_archive_up_to () - the first page that background archiving leaves for later
+ *
+ * return: page identifier; the pages before it are complete and flushed to the active log
+ */
+static LOG_PAGEID
+logpb_get_pageid_to_archive_up_to (void)
+{
+  return MIN (log_Gl.append.prev_lsa.load ().pageid, log_Gl.append.get_nxio_lsa ().pageid);
+}
+
+/*
+ * logpb_write_flushed_pages_to_archive () - Background archiving
  *
  * NOTE : write flushed pages to temporary archiving volume
  * (which will be renamed to real archiving volume) at this time.
@@ -2913,63 +2929,43 @@ logpb_writev_append_pages (THREAD_ENTRY * thread_p, LOG_PAGE ** to_flush, DKNPAG
  * in error case, dismount temp archiving volume and give up background
  * archiving.
  */
-static void
-logpb_write_toflush_pages_to_archive (THREAD_ENTRY * thread_p)
+void
+logpb_write_flushed_pages_to_archive (THREAD_ENTRY * thread_p)
 {
-  int i;
-  LOG_PAGEID pageid, prev_lsa_pageid;
+  LOG_PAGEID pageid, end_pageid;
   LOG_PHY_PAGEID phy_pageid;
   char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
   char enc_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
   LOG_PAGE *log_pgptr = NULL;
   LOG_PAGE *enc_pgptr = NULL;
-  LOG_BUFFER *bufptr;
-  LOG_FLUSH_INFO *flush_info = &log_Gl.flush_info;
   BACKGROUND_ARCHIVING_INFO *bg_arv_info = &log_Gl.bg_archive_info;
   FILEIO_WRITE_MODE write_mode;
 
+  assert (LOG_CS_OWN_WRITE_MODE (thread_p));
   assert (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING));
 
-  if (log_Gl.bg_archive_info.vdes == NULL_VOLDES || flush_info->num_toflush <= 1)
+  if (bg_arv_info->vdes == NULL_VOLDES)
     {
       return;
     }
 
   pageid = bg_arv_info->current_page_id;
-  prev_lsa_pageid = log_Gl.append.prev_lsa.load ().pageid;
-  i = 0;
+  end_pageid = logpb_get_pageid_to_archive_up_to ();
   write_mode = dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
 
-  while (pageid < prev_lsa_pageid && i < flush_info->num_toflush)
+  while (pageid < end_pageid)
     {
-      bufptr = logpb_get_log_buffer (flush_info->toflush[i]);
-      if (pageid > bufptr->pageid)
+      LOG_LSA current_lsa;
+
+      current_lsa.pageid = pageid;
+      current_lsa.offset = LOG_PAGESIZE;
+      log_pgptr = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
+
+      if (logpb_fetch_page (thread_p, &current_lsa, LOG_CS_FORCE_USE, log_pgptr) != NO_ERROR)
 	{
-	  assert_release (pageid <= bufptr->pageid);
 	  fileio_dismount (thread_p, bg_arv_info->vdes);
 	  bg_arv_info->vdes = NULL_VOLDES;
 	  return;
-	}
-      else if (pageid < bufptr->pageid)
-	{
-	  LOG_LSA current_lsa;
-
-	  current_lsa.pageid = pageid;
-	  current_lsa.offset = LOG_PAGESIZE;
-	  /* to flush all omitted pages by the previous archiving */
-	  log_pgptr = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
-
-	  if (logpb_fetch_page (thread_p, &current_lsa, LOG_CS_FORCE_USE, log_pgptr) != NO_ERROR)
-	    {
-	      fileio_dismount (thread_p, bg_arv_info->vdes);
-	      bg_arv_info->vdes = NULL_VOLDES;
-	      return;
-	    }
-	}
-      else
-	{
-	  log_pgptr = flush_info->toflush[i];
-	  i++;
 	}
 
 #if !defined(NDEBUG)
@@ -2978,7 +2974,7 @@ logpb_write_toflush_pages_to_archive (THREAD_ENTRY * thread_p)
       phy_pageid = (LOG_PHY_PAGEID) (pageid - bg_arv_info->start_page_id + 1);
       assert_release (phy_pageid > 0);
 
-      logpb_log ("logpb_write_toflush_pages_to_archive: The page (%lld) is being tde-encrypted: %d\n",
+      logpb_log ("logpb_write_flushed_pages_to_archive: The page (%lld) is being tde-encrypted: %d\n",
 		 (long long int) pageid, LOG_IS_PAGE_TDE_ENCRYPTED (log_pgptr));
 
       if (LOG_IS_PAGE_TDE_ENCRYPTED (log_pgptr))
@@ -3011,12 +3007,25 @@ logpb_write_toflush_pages_to_archive (THREAD_ENTRY * thread_p)
     }
 
   assert_release (bg_arv_info->current_page_id >= bg_arv_info->last_sync_pageid);
+#if defined (LINUX)
+  /* Do not wait for the archive here: the next flush would wait behind it, and no commit needs it. fileio_dismount ()
+   * synchronizes it when it is completed (logpb_archive_active_log ()). Start the write of a few pages at every flush:
+   * many pages at once keep the disk busy, and the next synchronization of the active log waits for them instead. */
+  if (bg_arv_info->current_page_id > bg_arv_info->last_sync_pageid)
+    {
+      fileio_start_writeback (bg_arv_info->vdes,
+			      (PAGEID) (bg_arv_info->last_sync_pageid - bg_arv_info->start_page_id + 1),
+			      (int) (bg_arv_info->current_page_id - bg_arv_info->last_sync_pageid), LOG_PAGESIZE);
+      bg_arv_info->last_sync_pageid = bg_arv_info->current_page_id;
+    }
+#else /* LINUX */
   if ((bg_arv_info->current_page_id - bg_arv_info->last_sync_pageid) > prm_get_integer_value (PRM_ID_PB_SYNC_ON_NFLUSH))
     {
       /* System volume. No need to sync DWB. */
       fileio_synchronize (thread_p, bg_arv_info->vdes, log_Name_bg_archive, false);
       bg_arv_info->last_sync_pageid = bg_arv_info->current_page_id;
     }
+#endif /* LINUX */
 }
 
 /*
@@ -3819,12 +3828,6 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 	}
     }
 
-  /* dual writing (Background archiving) */
-  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
-    {
-      logpb_write_toflush_pages_to_archive (thread_p);
-    }
-
 #if !defined(NDEBUG)
   if (prm_get_bool_value (PRM_ID_LOG_TRACE_DEBUG) && logpb_is_any_dirty (thread_p) == true)
     {
@@ -4011,6 +4014,12 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
     }
 #endif /* SERVER_MODE */
 
+  /* dual writing (Background archiving); with LOG_CS in write mode, which HA demotes while the pages are flushed */
+  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && !logpb_Defers_archiving)
+    {
+      logpb_write_flushed_pages_to_archive (thread_p);
+    }
+
 #if defined(SERVER_MODE)
   if (thread_p && thread_p->type != TT_DAEMON && thread_p->type != TT_VACUUM_MASTER
       && thread_p->type != TT_VACUUM_WORKER)
@@ -4069,6 +4078,31 @@ logpb_flush_pages_direct (THREAD_ENTRY * thread_p)
   cublog::commit_batch.on_flushed ();
 #endif /* SERVER_MODE */
 }
+
+#if defined (SERVER_MODE)
+/*
+ * logpb_flush_pages_before_archiving () - logpb_flush_pages_direct () for the log flush daemon, which leaves background
+ *					   archiving to the caller
+ *
+ * return: true when there are pages to archive: call logpb_write_flushed_pages_to_archive ()
+ *
+ * NOTE: The commits that wait for the flush do not need the archive, so the daemon wakes them first. Pages that are not
+ *	 archived yet are not lost if the active log is archived in the meantime: logpb_archive_active_log () copies what
+ *	 background archiving has not written.
+ */
+bool
+logpb_flush_pages_before_archiving (THREAD_ENTRY * thread_p)
+{
+  assert (LOG_CS_OWN_WRITE_MODE (thread_p));
+
+  logpb_Defers_archiving = true;
+  logpb_flush_pages_direct (thread_p);
+  logpb_Defers_archiving = false;
+
+  return (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && log_Gl.bg_archive_info.vdes != NULL_VOLDES
+	  && log_Gl.bg_archive_info.current_page_id < logpb_get_pageid_to_archive_up_to ());
+}
+#endif /* SERVER_MODE */
 
 #if defined (SERVER_MODE)
 /*
