@@ -62,6 +62,7 @@ static char *repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec);
 static void repl_free_data (LOG_REPL_RECORD * repl_rec);
 static bool repl_is_oos_item (LOG_RCVINDEX rcvindex);
 static void repl_oos_items_follow_row (LOG_TDES * tdes, int row_idx);
+static void repl_remove_oos_items_without_row (LOG_TDES * tdes, int from);
 #endif /* SERVER_MODE || SA_MODE */
 
 #if defined(SERVER_MODE) || defined(SA_MODE)
@@ -1293,13 +1294,11 @@ repl_log_abort_after_lsa (LOG_TDES * tdes, LOG_LSA * start_lsa)
 	}
     }
 
-  /* An OOS item follows its row, whatever its own LSA: a reuse marker has none. OOS items left without a row, by a
-   * statement that failed before logging the row, are never written. */
-  for (i = tdes->cur_repl_record - 1; i >= 0 && repl_is_oos_item (repl_rec_arr[i].rcvindex); i--)
-    {
-      repl_rec_arr[i].must_flush = LOG_REPL_DONT_NEED_FLUSH;
-    }
-  for (; i >= 0; i--)
+  /* OOS items left without a row by a statement that failed before logging the row */
+  repl_remove_oos_items_without_row (tdes, 0);
+
+  /* An OOS item follows its row, whatever its own LSA: a reuse marker has none. */
+  for (i = tdes->cur_repl_record - 1; i >= 0; i--)
     {
       if (!repl_is_oos_item (repl_rec_arr[i].rcvindex))
 	{
@@ -1367,10 +1366,7 @@ repl_cancel_unfilled_update (THREAD_ENTRY * thread_p, int from)
     }
 
   /* the OOS items of a row the failed update did not log */
-  for (i = tdes->cur_repl_record - 1; i >= from && repl_is_oos_item (repl_rec_arr[i].rcvindex); i--)
-    {
-      repl_rec_arr[i].must_flush = LOG_REPL_DONT_NEED_FLUSH;
-    }
+  repl_remove_oos_items_without_row (tdes, from);
 #if !defined (NDEBUG)
   repl_assert_oos_items_follow_row (tdes, from, true);
 #endif
@@ -1411,6 +1407,27 @@ repl_oos_items_follow_row (LOG_TDES * tdes, int row_idx)
   for (i = row_idx - 1; i >= 0 && repl_is_oos_item (repl_rec_arr[i].rcvindex); i--)
     {
       repl_rec_arr[i].must_flush = repl_rec_arr[row_idx].must_flush;
+    }
+}
+
+/*
+ * repl_remove_oos_items_without_row - remove the last records, if they are OOS items whose row was not logged
+ *
+ * return: nothing
+ *
+ *   tdes(in/out):
+ *   from(in): index of the first record that may go
+ *
+ * NOTE: To mark them as not to be written is not enough: they immediately precede the next row that is logged, which
+ *	 takes them for its own. The replica stops at such a row.
+ */
+static void
+repl_remove_oos_items_without_row (LOG_TDES * tdes, int from)
+{
+  while (tdes->cur_repl_record > from && repl_is_oos_item (tdes->repl_records[tdes->cur_repl_record - 1].rcvindex))
+    {
+      tdes->cur_repl_record--;
+      repl_free_data (&tdes->repl_records[tdes->cur_repl_record]);
     }
 }
 
