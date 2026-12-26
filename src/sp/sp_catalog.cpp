@@ -457,9 +457,9 @@ sp_check_param_type_supported (DB_TYPE domain_type, SP_MODE_ENUM mode)
 }
 
 int
-sp_add_stored_procedure (MOP *mop_p, SP_INFO &info)
+sp_add_stored_procedure (MOP *mop_p, SP_INFO &info, bool has_savepoint)
 {
-  return sp_add_stored_procedure_internal (mop_p, info, NULL, true);
+  return sp_add_stored_procedure_internal (mop_p, info, NULL, has_savepoint);
 }
 
 #define SAVEPOINT_ADD_STORED_PROC "ADDSTOREDPROC"

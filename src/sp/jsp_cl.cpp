@@ -2670,448 +2670,70 @@ end:
   return err;
 }
 
-static int
-sp_add_pkg_sp_arg (MOP *mop_out, const int idx, const cubpl::pkg_sp_arg arg, const pkg_sp_arg_default &arg_default)
-{
-  std::string arg_name;
-
-  DB_OTMPL *obt;
-  DB_OBJECT *object, *classobj;
-  DB_VALUE value;
-  int err;
-
-  classobj = db_find_class (CT_STORED_PROC_ARGS_NAME);
-  if (classobj == NULL)
-    {
-      ASSERT_ERROR_AND_SET (err);
-      goto error;
-    }
-
-  obt = dbt_create_object_internal (classobj, false);
-  if (!obt)
-    {
-      ASSERT_ERROR_AND_SET (err);
-      goto error;
-    } // side effect 0
-
-  // attribute sp_of is set later
-
-  // attribute index_of
-  db_make_int (&value, idx);
-  err = dbt_put_internal (obt, SP_ARG_ATTR_INDEX_OF, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute is_system_generated
-  db_make_int (&value, 0);	// 0: hardcoded false
-  err = dbt_put_internal (obt, SP_ARG_ATTR_IS_SYSTEM_GENERATED, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute arg_name
-  arg_name = pl_downcase_identifier (arg.name);
-  db_make_string (&value, arg_name.data());
-  err = dbt_put_internal (obt, SP_ARG_ATTR_ARG_NAME, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute data_type
-  db_make_int (&value, arg.data_type);
-  err = dbt_put_internal (obt, SP_ARG_ATTR_DATA_TYPE, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute mode
-  db_make_int (&value, arg.mode);
-  err = dbt_put_internal (obt, SP_ARG_ATTR_MODE, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute default_value
-  if (arg.default_value.length() > 0 && !arg_default.is_null)
-    {
-      db_make_string (&value, arg_default.value.data());
-      err = dbt_put_internal (obt, SP_ARG_ATTR_DEFAULT_VALUE, &value);
-      pr_clear_value (&value);
-      if (err != NO_ERROR)
-	{
-	  goto cleanup0;
-	}
-    }
-
-  // attribute is_optional
-  db_make_int (&value, arg.default_value.empty() ? 0 : 1);
-  err = dbt_put_internal (obt, SP_ARG_ATTR_IS_OPTIONAL, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute comment
-  if (arg.comment.length() > 0)
-    {
-      db_make_string (&value, arg.comment.data());
-      err = dbt_put_internal (obt, SP_ARG_ATTR_COMMENT, &value);
-      pr_clear_value (&value);
-      if (err != NO_ERROR)
-	{
-	  goto cleanup0;
-	}
-    }
-
-  // finish object
-  object = dbt_finish_object (obt);
-  if (!object)
-    {
-      ASSERT_ERROR_AND_SET (err);
-      goto cleanup0;
-    }
-  obt = NULL;
-
-  // flush instance
-  err = locator_flush_instance (object);
-  if (err != NO_ERROR)
-    {
-      obj_delete (object);
-      goto error;
-    }
-
-  *mop_out = object;
-  return NO_ERROR;
-
-cleanup0:
-  assert (obt);
-  dbt_abort_object (obt);
-
-error:
-  return err;
-}
-
+/*
+ * sp_add_pkg_sp - write the rows of a routine of a package to _db_stored_procedure and _db_stored_procedure_args
+ *   return: error code
+ *   arg_defaults(in): the DEFAULTs of the parameters of the routine, from jsp_eval_pkg_sp_arg_defaults ()
+ *
+ * Note: The rows are written by sp_add_stored_procedure () as the rows of a standalone routine are, so that both have
+ *       the same columns. A routine of a package has no row in _db_stored_procedure_code.
+ */
 static int
 sp_add_pkg_sp (MOP *mop_out, MOP pkg_mop, MOP owner, DB_VALUE &current_datetime,
 	       const char *pkg_unique_name, const char *class_name, const cubpl::pkg_sp &sp,
 	       const pkg_sp_arg_default *arg_defaults)
 {
-  std::string sp_name;
-  DB_OTMPL *obt;
-  DB_OBJECT *object, *sp_arg_obj, *classobj, *arg_classobj;
-  DB_VALUE value;
-  int err, n, args_cnt;
-  char buffer[SP_ATTR_UNIQUE_NAME_LEN + 1];
-  MOP *mop_list;
+  SP_INFO info;
+  int err;
 
-  mop_list = NULL;
-
-  classobj = db_find_class (CT_STORED_PROC_NAME);
-  if (classobj == NULL)
-    {
-      ASSERT_ERROR_AND_SET (err);
-      goto error;
-    }
-
-  obt = dbt_create_object_internal (classobj, false);
-  if (!obt)
-    {
-      ASSERT_ERROR_AND_SET (err);
-      goto error;
-    } // side effect 0
-
-  // attribute unique_name
-  sp_name = pl_downcase_identifier (sp.name);
-  n = snprintf (buffer, sizeof (buffer), "%s.%s", pkg_unique_name, sp_name.data());
+  info.sp_name = pl_downcase_identifier (sp.name);
+  info.unique_name = std::string (pkg_unique_name) + "." + info.sp_name;
   // shorter than an identifier, as required when the name is looked up (see identifier_fits () in
   // method_callback.cpp), although the attribute could hold one more byte
-  if (n >= SP_ATTR_UNIQUE_NAME_LEN)
+  if (info.unique_name.length () >= SP_ATTR_UNIQUE_NAME_LEN)
     {
       err = ER_PKG_PROC_UNIQ_NAME_TOO_LONG;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
-      goto cleanup0;
-    }
-  db_make_string (&value, buffer);
-  err = dbt_put_internal (obt, SP_ATTR_UNIQUE_NAME, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
+      return err;
     }
 
-  // attribute sp_name
-  db_make_string (&value, sp_name.data());
-  err = dbt_put_internal (obt, SP_ATTR_SP_NAME, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
+  info.pkg_of = pkg_mop;
+  info.sp_type = (SP_TYPE_ENUM) sp.type;
+  info.return_type = (DB_TYPE) sp.return_type;
+  info.lang = SP_LANG_PLCSQL;
+  info.target_class = class_name;
+  info.target_method = sp.java_signature;
+  info.directive = (SP_DIRECTIVE_ENUM) sp.directive;
+  info.owner = owner;
+  info.sql_data_access = (SP_SQL_DATA_ACCESS_TYPE) sp.sql_data_access;
+  info.comment = sp.comment;
+  info.created_time = info.updated_time = *db_get_datetime (&current_datetime);
 
-  // attribute sp_type
-  db_make_int (&value, sp.type);
-  err = dbt_put_internal (obt, SP_ATTR_SP_TYPE, &value);
-  if (err != NO_ERROR)
+  for (const cubpl::pkg_sp_arg &a: sp.args)
     {
-      goto cleanup0;
-    }
+      const pkg_sp_arg_default &arg_default = arg_defaults[info.args.size ()];
+      SP_ARG_INFO arg;
 
-  // attribute return_type
-  db_make_int (&value, sp.return_type);
-  err = dbt_put_internal (obt, SP_ATTR_RETURN_TYPE, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute lang
-  db_make_int (&value, SP_LANG_PLCSQL);
-  err = dbt_put_internal (obt, SP_ATTR_LANG, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute pkg_of
-  db_make_object (&value, pkg_mop);
-  err = dbt_put_internal (obt, SP_ATTR_PKG_OF, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute is_system_generated
-  db_make_int (&value, 0);      // 0: hardcoded false
-  err = dbt_put_internal (obt, SP_ATTR_IS_SYSTEM_GENERATED, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute directive
-  db_make_int (&value, sp.directive);
-  err = dbt_put_internal (obt, SP_ATTR_DIRECTIVE, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute target_class
-  db_make_string (&value, class_name);
-  err = dbt_put_internal (obt, SP_ATTR_TARGET_CLASS, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute target_method
-  db_make_string (&value, sp.java_signature.data());
-  err = dbt_put_internal (obt, SP_ATTR_TARGET_METHOD, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute owner
-  db_make_object (&value, owner);
-  err = dbt_put_internal (obt, SP_ATTR_OWNER, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute sql_data_access
-  db_make_int (&value, sp.sql_data_access);
-  err = dbt_put_internal (obt, SP_ATTR_SQL_DATA_ACCESS, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute comment
-  if (sp.comment.length() > 0)
-    {
-      db_make_string (&value, sp.comment.data());
-      err = dbt_put_internal (obt, SP_ATTR_COMMENT, &value);
-      pr_clear_value (&value);
-      if (err != NO_ERROR)
+      arg.index_of = (int) info.args.size ();
+      arg.arg_name = pl_downcase_identifier (a.name);
+      arg.data_type = (DB_TYPE) a.data_type;
+      arg.mode = (SP_MODE_ENUM) a.mode;
+      arg.is_optional = !a.default_value.empty ();
+      if (arg.is_optional && !arg_default.is_null)
 	{
-	  goto cleanup0;
+	  // the string is owned by arg_defaults
+	  db_make_string (&arg.default_value, arg_default.value.c_str ());
 	}
+      else
+	{
+	  db_make_null (&arg.default_value);
+	}
+      arg.comment = a.comment;
+      info.args.push_back (arg);
     }
 
-  // attribute created_time
-  err = dbt_put_internal (obt, SP_ATTR_CREATED_TIME, &current_datetime);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute updated_time
-  err = dbt_put_internal (obt, SP_ATTR_UPDATED_TIME, &current_datetime);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute arg_count
-  args_cnt = sp.args.size();
-  db_make_int (&value, args_cnt);
-  err = dbt_put_internal (obt, SP_ATTR_ARG_COUNT, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  if (args_cnt > 0)
-    {
-
-      // attribute args
-      mop_list = (MOP *) malloc (args_cnt * sizeof (MOP));	// side effect 1
-      if (!mop_list)
-	{
-	  err = ER_OUT_OF_VIRTUAL_MEMORY;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, args_cnt * sizeof (MOP));
-	  goto cleanup0;
-	}
-
-      DB_SET *seq;
-      int i;
-      DB_VALUE v;
-
-      seq = set_create_sequence (0);
-      if (!seq)
-	{
-	  ASSERT_ERROR_AND_SET (err);
-	  goto cleanup1;
-	}
-
-      i = 0;
-      for (const cubpl::pkg_sp_arg &a: sp.args)
-	{
-	  err = sp_add_pkg_sp_arg (&mop_list[i], i, a, arg_defaults[i]);
-	  if (err != NO_ERROR)
-	    {
-	      set_free (seq);
-	      goto cleanup1;
-	    }
-
-	  db_make_object (&v, mop_list[i]);
-	  err = set_put_element (seq, i, &v);
-	  pr_clear_value (&v);
-	  if (err != NO_ERROR)
-	    {
-	      set_free (seq);
-	      goto cleanup1;
-	    }
-
-	  i++;
-	}
-
-      db_make_sequence (&value, seq);
-      err = dbt_put_internal (obt, SP_ATTR_ARGS, &value);
-      pr_clear_value (&value);
-      if (err != NO_ERROR)
-	{
-	  goto cleanup1;
-	}
-    }
-  else
-    {
-
-      DB_SET *seq = set_create_sequence (0);
-      if (!seq)
-	{
-	  ASSERT_ERROR_AND_SET (err);
-	  goto cleanup0;
-	}
-
-      db_make_sequence (&value, seq);
-      err = dbt_put_internal (obt, SP_ATTR_ARGS, &value);
-      pr_clear_value (&value);
-      if (err != NO_ERROR)
-	{
-	  goto cleanup0;
-	}
-    }
-
-  // finish object
-  object = dbt_finish_object (obt);
-  if (!object)
-    {
-      ASSERT_ERROR_AND_SET (err);
-      goto cleanup1;
-    }
-  obt = NULL;
-
-  // flush instance
-  err = locator_flush_instance (object);
-  if (err != NO_ERROR)
-    {
-      obj_delete (object);
-      goto cleanup1;
-    }
-
-  // update _db_stored_procedure_code.sp_of of sp arguments
-  for (int i = 0; i < args_cnt; i++)
-    {
-
-      obt = dbt_edit_object (mop_list[i]);
-      if (!obt)
-	{
-	  ASSERT_ERROR_AND_SET (err);
-	  goto cleanup1;
-	}
-
-      db_make_object (&value, object);
-      err = dbt_put_internal (obt, SP_ARG_ATTR_SP_OF, &value);
-      pr_clear_value (&value);
-      if (err != NO_ERROR)
-	{
-	  goto cleanup1;
-	}
-
-      sp_arg_obj = dbt_finish_object (obt);
-      if (!sp_arg_obj)
-	{
-	  ASSERT_ERROR_AND_SET (err);
-	  goto cleanup1;
-	}
-      obt = NULL;
-
-      err = locator_flush_instance (sp_arg_obj);
-      if (err != NO_ERROR)
-	{
-	  obj_delete (sp_arg_obj);
-	  goto cleanup1;
-	}
-    }
-  free (mop_list);
-
-  *mop_out = object;
-  return NO_ERROR;
-
-cleanup1:
-  free (mop_list);
-
-cleanup0:
-  if (obt)
-    {
-      dbt_abort_object (obt);
-    }
-
-error:
-  return err;
+  // jsp_create_package () and jsp_alter_package () have the savepoint
+  return sp_add_stored_procedure (mop_out, info, false);
 }
 
 static int

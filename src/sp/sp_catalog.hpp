@@ -156,7 +156,7 @@ typedef sp_info SP_INFO;
 int sp_builtin_install ();
 
 // insert into system catalogs
-int sp_add_stored_procedure (MOP *mop_p, SP_INFO &info);
+int sp_add_stored_procedure (MOP *mop_p, SP_INFO &info, bool has_savepoint = true);
 int sp_add_stored_procedure_argument (MOP *mop_p, SP_ARG_INFO &info);
 int sp_add_stored_procedure_code (MOP *mop_p, SP_CODE_INFO &info);
 
