@@ -405,10 +405,8 @@ struct indx_gby_skip
 struct indx_scan_id
 {
   INDX_INFO *indx_info;		/* index information */
-  BTREE_TYPE bt_type;		/* index type */
   int bt_num_attrs;		/* num of attributes of the index key */
-  ATTR_ID *bt_attr_ids;		/* attr id array of the index key */
-  int *bt_attrs_prefix_length;	/* attr prefix length */
+  ATTR_ID *bt_attr_ids;		/* attr id array of the index key, indx_info's */
   ATTR_ID *vstr_ids;		/* attr id array of variable string */
   int num_vstr;			/* num of variable string attrs */
   BTREE_SCAN bt_scan;		/* index scan info. structure */
@@ -485,10 +483,8 @@ struct parallel_index_scan_id
 {
   /* mirror of INDX_SCAN_ID — keep in sync */
   INDX_INFO *indx_info;		/* index information */
-  BTREE_TYPE bt_type;		/* index type */
   int bt_num_attrs;		/* num of attributes of the index key */
-  ATTR_ID *bt_attr_ids;		/* attr id array of the index key */
-  int *bt_attrs_prefix_length;	/* attr prefix length */
+  ATTR_ID *bt_attr_ids;		/* attr id array of the index key, indx_info's */
   ATTR_ID *vstr_ids;		/* attr id array of variable string */
   int num_vstr;			/* num of variable string attrs */
   BTREE_SCAN bt_scan;		/* index scan info. structure */
@@ -791,6 +787,10 @@ extern int scan_open_class_attr_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id
 				      PRED_EXPR * pr, regu_variable_list_node * regu_list_rest, int num_attrs_pred,
 				      ATTR_ID * attrids_pred, HEAP_CACHE_ATTRINFO * cache_pred, int num_attrs_rest,
 				      ATTR_ID * attrids_rest, HEAP_CACHE_ATTRINFO * cache_rest);
+extern void scan_init_closed_index_scan (SCAN_ID * scan_id, bool mvcc_select_lock_needed, bool upddel_target_scan,
+					 bool click_counter_scan, SCAN_OPERATION_TYPE scan_op_type, int fixed,
+					 int grouped, QPROC_SINGLE_FETCH single_fetch, DB_VALUE * join_dbval,
+					 val_list_node * val_list, VAL_DESCR * vd, bool iscan_oid_order);
 extern int scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				 /* fields of SCAN_ID */
 				 bool mvcc_select_lock_needed, bool upddel_target_scan,

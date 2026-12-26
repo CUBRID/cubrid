@@ -976,6 +976,8 @@ static int qexec_process_partition_unique_stats (THREAD_ENTRY * thread_p, PRUNIN
 static int qexec_process_unique_stats (THREAD_ENTRY * thread_p, const OID * class_oid,
 				       UPDDEL_CLASS_INFO_INTERNAL * class_);
 static int qexec_start_class_spec_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
+static bool qexec_scans_only_partitions (const ACCESS_SPEC_TYPE * spec, SCAN_OPERATION_TYPE scan_op_type);
+static void qexec_copy_partition_scan_kind (SCAN_ID * s_id);
 static SCAN_CODE qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XASL_NODE * xasl);
 static SCAN_CODE qexec_open_row_partition (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static bool qexec_can_switch_index_partition (ACCESS_SPEC_TYPE * spec, XASL_NODE * xasl);
@@ -12154,6 +12156,22 @@ qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
 }
 
 /*
+ * qexec_scans_only_partitions () - does a scan read the partitions of its class, and not the class itself?
+ *   return: bool
+ *   spec(in): access spec, pruned
+ *   scan_op_type(in): scan operation type
+ *
+ * Note: a scan of an UPDATE or DELETE starts on the root class, whose heap can still hold rows that
+ *	 ALTER ... PARTITION BY moves into the partitions.
+ */
+static bool
+qexec_scans_only_partitions (const ACCESS_SPEC_TYPE * spec, SCAN_OPERATION_TYPE scan_op_type)
+{
+  return (scan_op_type == S_SELECT && spec->pruning_type == DB_PARTITIONED_CLASS && spec->pruned
+	  && spec->parts != NULL);
+}
+
+/*
  * qexec_open_scan () -
  *   return: NO_ERROR, or ER_code
  *   curr_spec(in)      : Access Specification Node
@@ -12340,6 +12358,16 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 	    break;
 
 	  case ACCESS_METHOD_INDEX:
+	    if (qexec_scans_only_partitions (curr_spec, scan_op_type))
+	      {
+		/* the root class's index holds no row: qexec_init_next_partition () below opens the first partition's */
+		assert (s_id == &curr_spec->s_id);
+		scan_init_closed_index_scan (s_id, mvcc_select_lock_needed, upddel_target_scan, force_select_lock,
+					     scan_op_type, fixed, grouped, curr_spec->single_fetch, curr_spec->s_dbval,
+					     val_list, vd, iscan_oid_order);
+		perfmon_inc_stat (thread_p, PSTAT_QM_NUM_ISCANS);
+		break;
+	      }
 	    /* a min/max only scan reads one end of the key range in a pass and turns around for the other end
 	     * (qexec_intprt_fnc ()). When no aggregate takes its value from the end the first pass reads (MAX alone
 	     * over an ascending index), that pass would read a key for nothing and the scan would descend the
@@ -12680,8 +12708,7 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 
   /* pruning can leave no partition (k = some {98, 99}): the scan then stays on the root class, which a select finds
    * empty, so an outer join still emits its NULL rows; qexec_init_next_partition would return S_END */
-  if (scan_op_type == S_SELECT && curr_spec->pruning_type == DB_PARTITIONED_CLASS && curr_spec->pruned
-      && curr_spec->parts != NULL)
+  if (qexec_scans_only_partitions (curr_spec, scan_op_type))
     {
       PARTITION_SPEC_TYPE *part;
 
@@ -17411,6 +17438,21 @@ qexec_prune_spec (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, VAL_DESCR * 
 }
 
 /*
+ * qexec_copy_partition_scan_kind () - copy to a partition's trace how the scan reads its index
+ *   return: void
+ *   s_id(in/out): scan with its partition_stats set
+ */
+static void
+qexec_copy_partition_scan_kind (SCAN_ID * s_id)
+{
+  s_id->partition_stats->covered_index = s_id->scan_stats.covered_index;
+  s_id->partition_stats->multi_range_opt = s_id->scan_stats.multi_range_opt;
+  s_id->partition_stats->index_skip_scan = s_id->scan_stats.index_skip_scan;
+  s_id->partition_stats->loose_index_scan = s_id->scan_stats.loose_index_scan;
+  s_id->partition_stats->noscan = s_id->scan_stats.noscan;
+}
+
+/*
  * qexec_init_next_partition () - move to the next partition in the list
  * return : S_END if there are no more partitions, S_SUCCESS on success,
  *	    S_ERROR on error
@@ -17515,12 +17557,7 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
       if (spec->curent != NULL)
 	{
 	  spec->s_id.partition_stats = &spec->curent->scan_stats;
-
-	  spec->s_id.partition_stats->covered_index = spec->s_id.scan_stats.covered_index;
-	  spec->s_id.partition_stats->multi_range_opt = spec->s_id.scan_stats.multi_range_opt;
-	  spec->s_id.partition_stats->index_skip_scan = spec->s_id.scan_stats.index_skip_scan;
-	  spec->s_id.partition_stats->loose_index_scan = spec->s_id.scan_stats.loose_index_scan;
-	  spec->s_id.partition_stats->noscan = spec->s_id.scan_stats.noscan;
+	  qexec_copy_partition_scan_kind (&spec->s_id);
 
 	  /* SCAN_STATS for DB_PARTITION_CLASS does not support AGL (Aggregate Lookup Optimization). */
 	  spec->s_id.partition_stats->agl = NULL;
@@ -17539,6 +17576,20 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
       if (IS_ANY_INDEX_ACCESS (spec->access))
 	{
 	  btid = spec->btid;
+	}
+
+      if (spec->access == ACCESS_METHOD_INDEX && spec->s_id.type == S_INDX_SCAN
+	  && qexec_scans_only_partitions (spec, spec->s_id.scan_op_type))
+	{
+	  /* the root class's index holds no row, and the next walk of the partitions opens the first one: leave the
+	   * scan closed. A scan switched from partition to partition is still open. */
+	  if (fast_switch)
+	    {
+	      scan_end_scan (thread_p, &spec->s_id);
+	      scan_close_scan (thread_p, &spec->s_id);
+	    }
+	  spec->indexptr->btid = btid;
+	  return S_END;
 	}
     }
   else
@@ -17802,6 +17853,11 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 	      if (error != NO_ERROR)
 		{
 		  return S_ERROR;
+		}
+	      if (thread_is_on_trace (thread_p) && spec->curent != NULL)
+		{
+		  /* the first partition's open is the first of the scan: only now are they known */
+		  qexec_copy_partition_scan_kind (&spec->s_id);
 		}
 	      spec->s_id.s.isid.bitmap_planned = (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN)
 						  && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN));
@@ -19640,27 +19696,51 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	  int error = NO_ERROR;
 	  bool is_scan_needed = false;
 
+	  for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+	    {
+	      agg_ptr->is_answered = agg_ptr->flag.agg_optimized;
+	    }
+
 	  if (!buildvalue->is_always_false)
 	    {
 	      if (XASL_IS_FLAGED (xasl, XASL_HAS_CONNECT_BY))
 		{
 		  /* A hierarchical query aggregates the CONNECT BY expansion, not the class rows, so the
-		   * statistics/index based evaluation (which counts the class) does not apply. Clear the flag
+		   * statistics/index based evaluation (which counts the class) does not apply. Clear is_answered
 		   * so that the regular accumulation is not skipped either. */
 		  for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
 		    {
-		      agg_ptr->flag.agg_optimized = false;
+		      agg_ptr->is_answered = false;
 		    }
 		  is_scan_needed = true;
 		}
 	      else
 		{
+		  int err_before = er_errid_if_has_error ();
+
 		  error =
 		    qexec_evaluate_aggregates_optimize (thread_p, buildvalue->agg_list, xasl->spec_list,
 							&is_scan_needed);
+		  if (err_before == NO_ERROR && er_errid_if_has_error () == ER_INTERRUPTED)
+		    {
+		      /* the check that raised it took the request to cancel: reading the rows would not see it again */
+		      return S_ERROR;
+		    }
 		  if (error != NO_ERROR)
 		    {
+		      /* it stopped before it took the value of any aggregate */
+		      for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+			{
+			  agg_ptr->is_answered = false;
+			}
 		      is_scan_needed = true;
+		    }
+		  if (is_scan_needed && err_before == NO_ERROR && er_errid_if_has_error () != NO_ERROR)
+		    {
+		      /* The rows answer what the statistics or an index did not (MAX gives up when it cannot latch the
+		       * previous leaf at once, ER_DESC_ISCAN_ABORTED): the error is not the query's, and opening the
+		       * next partition asserts that there is none. */
+		      er_clear ();
 		    }
 		}
 	    }
@@ -19673,6 +19753,17 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	  if (!is_scan_needed)
 	    {
 	      return S_SUCCESS;
+	    }
+
+	  /* COUNT (*) counts the rows when they are read, also if it was answered before another aggregate was given up:
+	   * parallel workers count them too, and the leader adds their counts to what it has. */
+	  for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+	    {
+	      if (agg_ptr->is_answered && agg_ptr->function == PT_COUNT_STAR)
+		{
+		  agg_ptr->is_answered = false;
+		  agg_ptr->accumulator.curr_cnt = 0;
+		}
 	    }
 
 	  agg_ptr = buildvalue->agg_list;
@@ -19723,7 +19814,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	{
 	  for (agg_ptr = xasl->proc.buildlist.g_agg_list; agg_ptr; agg_ptr = agg_ptr->next)
 	    {
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	    }
 	}
     }
@@ -41508,7 +41599,7 @@ qexec_init_agg_hierarchy_helpers (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * sp
   agg_count = 0;
   while (agg)
     {
-      if (!agg->flag.agg_optimized)
+      if (!agg->is_answered)
 	{
 	  agg = agg->next;
 	  continue;
@@ -41559,7 +41650,7 @@ qexec_init_agg_hierarchy_helpers (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * sp
   i = 0;
   while (agg != NULL)
     {
-      if (!agg->flag.agg_optimized)
+      if (!agg->is_answered)
 	{
 	  agg = agg->next;
 	  continue;
@@ -41630,14 +41721,14 @@ qexec_evaluate_partition_aggregates (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE *
   i = 0;
   for (agg_ptr = agg_list; agg_ptr; agg_ptr = agg_ptr->next)
     {
-      if (!agg_ptr->flag.agg_optimized)
+      if (!agg_ptr->is_answered)
 	{
 	  continue;
 	}
 
       if (agg_ptr->function == PT_COUNT_STAR && *is_scan_needed)
 	{
-	  agg_ptr->flag.agg_optimized = false;
+	  agg_ptr->is_answered = false;
 	  i++;
 	  continue;
 	}
@@ -41647,9 +41738,14 @@ qexec_evaluate_partition_aggregates (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE *
 						  NULL);
       if (error != NO_ERROR)
 	{
-	  agg_ptr->flag.agg_optimized = false;
+	  agg_ptr->is_answered = false;
 	  *is_scan_needed = true;
-	  goto cleanup;
+	  if (er_errid () == ER_INTERRUPTED)
+	    {
+	      goto cleanup;
+	    }
+	  /* only this aggregate needs the rows: go on, so that none after it keeps is_answered without a value */
+	  error = NO_ERROR;
 	}
       i++;
     }
@@ -41724,7 +41820,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 
   for (agg_ptr = agg_list; agg_ptr; agg_ptr = agg_ptr->next)
     {
-      if (!agg_ptr->flag.agg_optimized)
+      if (!agg_ptr->is_answered)
 	{
 	  /* scan is needed for this aggregate */
 	  *is_scan_needed = true;
@@ -41741,7 +41837,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 	    {
 	      /* COUNT(*) optimization uses global statistics that bypass MVCC visibility;
 	       * fall back to full scan under REPEATABLE_READ or SERIALIZABLE to prevent phantom reads. */
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      *is_scan_needed = true;
 	      continue;
 	    }
@@ -41766,7 +41862,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 								     true);
 	  if (class_cos == NULL)
 	    {
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      *is_scan_needed = true;
 	      QEXEC_COUNT_OPT_PX_UNLOCK (main_thread_p);
 	      continue;
@@ -41779,7 +41875,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 	      class_cos->count_state = COS_TO_LOAD;
 	      if (logtb_tran_find_btid_stats (thread_p, &agg_ptr->btid, true) == NULL)
 		{
-		  agg_ptr->flag.agg_optimized = false;
+		  agg_ptr->is_answered = false;
 		  *is_scan_needed = true;
 		  QEXEC_COUNT_OPT_PX_UNLOCK (main_thread_p);
 		  continue;
@@ -41815,7 +41911,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 
 	      if (class_cos->count_state != COS_LOADED)
 		{
-		  agg_ptr->flag.agg_optimized = false;
+		  agg_ptr->is_answered = false;
 		  *is_scan_needed = true;
 		  QEXEC_COUNT_OPT_PX_UNLOCK (main_thread_p);
 		  continue;
@@ -41883,18 +41979,22 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 
   for (agg_ptr = agg_list; agg_ptr; agg_ptr = agg_ptr->next)
     {
-      if (agg_ptr->flag.agg_optimized)
+      if (agg_ptr->is_answered)
 	{
 	  if (agg_ptr->function == PT_COUNT_STAR && *is_scan_needed)
 	    {
 	      /* If scan is needed, do not optimize PT_COUNT_STAR. */
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      continue;
 	    }
 	  if (qdata_evaluate_aggregate_optimize (thread_p, agg_ptr, &ACCESS_SPEC_HFID (spec), &super_oid) != NO_ERROR)
 	    {
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      *is_scan_needed = true;
+	      if (er_errid () == ER_INTERRUPTED)
+		{
+		  return ER_INTERRUPTED;
+		}
 	    }
 	}
     }

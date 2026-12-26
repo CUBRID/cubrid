@@ -4674,6 +4674,7 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
   int classrepr_cacheindex = -1;
   BTREE_SEARCH ret;
   bool values_read = false;
+  bool has_fk = false, is_key_assigned = false;
   OID pk_root_oid;
 
   db_make_null (&dbvalue);
@@ -4681,10 +4682,34 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 
   aligned_buf = PTR_ALIGN (buf, MAX_ALIGNMENT);
 
-  num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &index_attrinfo, &idx_info);
+  /* Look before the attribute information of the indexes is made for this row: most classes have no foreign key, and an
+   * UPDATE that assigns neither a foreign key nor the primary key has nothing to check (see the loop below) */
+  classrepr = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &classrepr_cacheindex);
+  if (classrepr == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+  for (i = 0; i < classrepr->n_indexes; i++)
+    {
+      index = &classrepr->indexes[i];
+      if (index->type == BTREE_FOREIGN_KEY || index->type == BTREE_PRIMARY_KEY)
+	{
+	  has_fk = has_fk || index->type == BTREE_FOREIGN_KEY;
+	  is_key_assigned = is_key_assigned || locator_index_has_attr (index, att_id, n_att_id);
+	}
+    }
+  heap_classrepr_free_and_init (classrepr, &classrepr_cacheindex);
+  if (!has_fk || !is_key_assigned)
+    {
+      return NO_ERROR;
+    }
 
+  num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &index_attrinfo, &idx_info);
   if (num_found <= 0)
     {
+      /* a foreign key has a column to read, so this is a failure: the row cannot pass unchecked */
+      ASSERT_ERROR_AND_SET (error_code);
       return error_code;
     }
 
@@ -9988,6 +10013,8 @@ locator_force_for_multi_update (THREAD_ENTRY * thread_p, LC_COPYAREA * force_are
 	      repl_info = REPL_INFO_TYPE_RBR_NORMAL;
 	    }
 	  has_index = LC_ONEOBJ_GET_INDEX_FLAG (obj);
+	  /* the supplemental log of each row tells whether a trigger made its change, as for a single row */
+	  thread_p->trigger_involved = LC_ONEOBJ_IS_TRIGGER_INVOLVED (obj);
 
 	  scan_cache.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
 	  if (scan_cache.mvcc_snapshot == NULL)
@@ -10038,6 +10065,7 @@ locator_force_for_multi_update (THREAD_ENTRY * thread_p, LC_COPYAREA * force_are
 	      goto error;
 	    }
 	}			/* end-for */
+      thread_p->trigger_involved = false;
 
       if (scan_cache.m_index_stats != NULL)
 	{
@@ -10072,6 +10100,8 @@ locator_force_for_multi_update (THREAD_ENTRY * thread_p, LC_COPYAREA * force_are
   return error_code;
 
 error:
+  thread_p->trigger_involved = false;
+
   if (scan_cache_inited)
     {
       locator_end_force_scan_cache (thread_p, &scan_cache);
@@ -11165,12 +11195,14 @@ xlocator_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, int num_ignor
     }
 
   thread_p->serial_restart = false;
+  thread_p->trigger_involved = false;
   (void) xtran_server_end_topop (thread_p, LOG_RESULT_TOPOP_ATTACH_TO_OUTER, &lsa);
 
   return error_code;
 
 error:
   thread_p->serial_restart = false;
+  thread_p->trigger_involved = false;
 
   /* The reevaluation at update phase of update is currently disabled */
   assert (error_code != ER_MVCC_NOT_SATISFIED_REEVALUATION);
@@ -17353,6 +17385,8 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
   assert (tdes != NULL);
 
   PGBUF_INIT_WATCHER (&old_page_watcher, PGBUF_ORDERED_RANK_UNDEFINED, PGBUF_ORDERED_NULL_HFID);
+  /* exit: checks scan_cache.page_watcher even when no partition scan has been started yet */
+  PGBUF_INIT_WATCHER (&scan_cache.page_watcher, PGBUF_ORDERED_RANK_UNDEFINED, PGBUF_ORDERED_NULL_HFID);
 
   error = heap_get_class_hfid (thread_p, class_oid, &class_hfid, NULL);
   if (error != NO_ERROR)
