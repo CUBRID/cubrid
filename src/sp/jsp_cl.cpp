@@ -1545,119 +1545,151 @@ jsp_get_pkg_scode_body (const char *unique_name, DB_VALUE *value)
   return jsp_get_pkg_scode (unique_name, value, true);
 }
 
-static int
-jsp_set_pkg_scode_body_and_ocode (const char *unique_name, MOP owner, const char *scode_body, const char *ocode)
+/* the columns of a _db_package_code row to write: a column whose member is NULL (false) is left as it is */
+struct pkg_code_columns
 {
-  int err;
-  int save;
-  MOP mop;
-  DB_OTMPL *obt;
-  DB_VALUE value;
+  MOP pkg_of = NULL;
+  const char *class_name = NULL;
+  const char *compile_id = NULL;
+  const char *scode_spec = NULL;	// also sets stype
+  const char *scode_body = NULL;
+  bool drop_scode_body = false;		// sets scode_body to NULL
+  const char *ocode = NULL;		// also sets otype
+};
+
+/*
+ * jsp_put_pkg_code - write the _db_package_code row of a package, and insert it if the package has none
+ *   return: error code
+ *   mop_out(out): the row, if not NULL
+ *   unique_name(in): unique name of the package
+ *   owner(in): owner of the package
+ *   cols(in): the other columns to write
+ *
+ * Note: A package has the row once its spec or its body is created: CREATE PACKAGE BODY before the spec inserts it
+ *       with the body only.
+ */
+static int
+jsp_put_pkg_code (MOP *mop_out, const char *unique_name, MOP owner, const pkg_code_columns &cols)
+{
+  DB_OTMPL *obt = NULL;
   DB_OBJECT *object;
-  bool is_new_record;
+  DB_VALUE value;
+  MOP mop;
+  bool is_new_record = false;
+  int save, err = NO_ERROR;
 
-  err = NO_ERROR;
-  obt = NULL;
-  is_new_record = false;
-
-  AU_SAVE_AND_DISABLE (save);    // side effect 0
+  AU_SAVE_AND_DISABLE (save);
 
   mop = jsp_find_pkg_code (unique_name);
-  if (mop == NULL)
+  if (mop != NULL)
     {
-      // CREATE PACKAGE has not been executed and object code cannot have been created
-      assert (!ocode);
-
-      if (er_errid() != NO_ERROR)
-	{
-	  err = er_errid();
-	  goto cleanup0;
-	}
-
-      // insert a new record and set
-
-      DB_OBJECT *classobj;
-
-      classobj = db_find_class (CT_PACKAGE_CODE_NAME);
-      if (classobj == NULL)
-	{
-	  ASSERT_ERROR_AND_SET (err);
-	  goto cleanup0;
-	}
-
-      obt = dbt_create_object_internal (classobj, false);      // side effect 1
-      if (obt == NULL)
-	{
-	  ASSERT_ERROR_AND_SET (err);
-	  goto cleanup0;
-	}
-      is_new_record = true;
-
-      // set the unque_name of the new record
-      db_make_string (&value, unique_name);
-      err = dbt_put_internal (obt, PKG_CODE_ATTR_PKG_UNIQUE_NAME, &value);
-      pr_clear_value (&value);
-      if (err != NO_ERROR)
-	{
-	  goto cleanup1;
-	}
-
-      // set the owner of the new record
-      db_make_object (&value, owner);
-      err = dbt_put_internal (obt, PKG_CODE_ATTR_OWNER, &value);
-      if (err != NO_ERROR)
-	{
-	  goto cleanup1;
-	}
-
+      obt = dbt_edit_object (mop);
+    }
+  else if (er_errid () != NO_ERROR)
+    {
+      err = er_errid ();
+      goto end;
     }
   else
     {
-      // at this point, ocode may or may not be null
-
-      // set in the existing record
-
-      obt = dbt_edit_object (mop);      // side effect 1
-      if (obt == NULL)
+      DB_OBJECT *classobj = db_find_class (CT_PACKAGE_CODE_NAME);
+      if (classobj == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (err);
-	  goto cleanup0;
+	  goto end;
+	}
+      obt = dbt_create_object_internal (classobj, false);
+      is_new_record = true;
+    }
+  if (obt == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto end;
+    }
+
+  db_make_string (&value, unique_name);
+  err = dbt_put_internal (obt, PKG_CODE_ATTR_PKG_UNIQUE_NAME, &value);
+  pr_clear_value (&value);
+
+  if (err == NO_ERROR)
+    {
+      db_make_object (&value, owner);
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_OWNER, &value);
+    }
+
+  // a row inserted by CREATE PACKAGE BODY before the spec has pkg_of NULL until the spec is created
+  if (err == NO_ERROR && cols.pkg_of != NULL)
+    {
+      db_make_object (&value, cols.pkg_of);
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_PKG_OF, &value);
+    }
+
+  // the generated Java class name
+  if (err == NO_ERROR && cols.class_name != NULL)
+    {
+      db_make_string (&value, cols.class_name);
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_NAME, &value);
+      pr_clear_value (&value);
+    }
+
+  if (err == NO_ERROR && cols.compile_id != NULL)
+    {
+      db_make_string (&value, cols.compile_id);
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_COMPILE_ID, &value);
+      pr_clear_value (&value);
+    }
+
+  if (err == NO_ERROR && cols.scode_spec != NULL)
+    {
+      db_make_int (&value, SPSC_PLCSQL);	// currently, PLCSQL only
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_STYPE, &value);
+      if (err == NO_ERROR)
+	{
+	  db_make_string (&value, cols.scode_spec);
+	  err = dbt_put_internal (obt, PKG_CODE_ATTR_SCODE_SPEC, &value);
+	  pr_clear_value (&value);
 	}
     }
 
-  db_make_string (&value, scode_body);
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_SCODE_BODY, &value);
-  pr_clear_value (&value);
+  if (err == NO_ERROR && (cols.scode_body != NULL || cols.drop_scode_body))
+    {
+      assert (cols.scode_body == NULL || !cols.drop_scode_body);
+      if (cols.drop_scode_body)
+	{
+	  db_make_null (&value);
+	}
+      else
+	{
+	  db_make_string (&value, cols.scode_body);
+	}
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_SCODE_BODY, &value);
+      pr_clear_value (&value);
+    }
+
+  if (err == NO_ERROR && cols.ocode != NULL)
+    {
+      db_make_int (&value, SPOC_JAVA_JAR);	// currently, Java Jar only
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_OTYPE, &value);
+      if (err == NO_ERROR)
+	{
+	  db_make_string (&value, cols.ocode);
+	  err = dbt_put_internal (obt, PKG_CODE_ATTR_OCODE, &value);
+	  pr_clear_value (&value);
+	}
+    }
+
   if (err != NO_ERROR)
     {
-      goto cleanup1;
-    }
-
-  if (ocode)
-    {
-      db_make_int (&value, SPOC_JAVA_JAR);  // currently, Java Jar only
-      err = dbt_put_internal (obt, PKG_CODE_ATTR_OTYPE, &value);
-      if (err != NO_ERROR)
-	{
-	  goto cleanup1;
-	}
-
-      db_make_string (&value, ocode);
-      err = dbt_put_internal (obt, PKG_CODE_ATTR_OCODE, &value);
-      pr_clear_value (&value);
-      if (err != NO_ERROR)
-	{
-	  goto cleanup1;
-	}
+      goto end;
     }
 
   object = dbt_finish_object (obt);
-  if (!object)
+  if (object == NULL)
     {
       ASSERT_ERROR_AND_SET (err);
-      goto cleanup1;
+      goto end;
     }
-  obt = NULL;   // side effect 1 cleaned
+  obt = NULL;
 
   err = locator_flush_instance (object);
   if (err != NO_ERROR)
@@ -1667,67 +1699,44 @@ jsp_set_pkg_scode_body_and_ocode (const char *unique_name, MOP owner, const char
 	{
 	  obj_delete (object);
 	}
-      goto cleanup0;
+      goto end;
     }
 
+  if (mop_out != NULL)
+    {
+      *mop_out = object;
+    }
+
+end:
+  if (obt != NULL)
+    {
+      dbt_abort_object (obt);
+    }
   AU_RESTORE (save);
-  return NO_ERROR;
-
-cleanup1:
-  assert (obt);
-  dbt_abort_object (obt);
-
-cleanup0:
-  AU_RESTORE (save);
-
   return err;
 }
 
+/*
+ * jsp_set_pkg_updated_time - set updated_time of the _db_package row of a package to now
+ *   return: error code
+ *   unique_name(in): unique name of the package
+ *
+ * Note: Compiling the body with the spec changes the compile id in _db_package_code, which the package has to show.
+ */
 static int
-jsp_set_pkg_compile_id (const char *unique_name, const char *compile_id)
+jsp_set_pkg_updated_time (const char *unique_name)
 {
   int err;
   int save;
-  MOP pkg_mop, code_mop;
+  MOP pkg_mop;
   DB_OTMPL *obt;
-  DB_VALUE value, current_datetime;
+  DB_VALUE current_datetime;
   DB_OBJECT *object;
 
   err = NO_ERROR;
   obt = NULL;
 
   AU_SAVE_AND_DISABLE (save);    // side effect 0
-
-  // compile_id lives in _db_package_code, but the package's updated_time still has to move
-  code_mop = jsp_find_pkg_code (unique_name);
-  if (code_mop == NULL)
-    {
-      ASSERT_ERROR_AND_SET (err);
-      goto cleanup0;
-    }
-
-  obt = dbt_edit_object (code_mop);      // side effect 1
-  if (obt == NULL)
-    {
-      ASSERT_ERROR_AND_SET (err);
-      goto cleanup0;
-    }
-
-  db_make_string (&value, compile_id);
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_COMPILE_ID, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup1;
-    }
-
-  object = dbt_finish_object (obt);
-  if (!object)
-    {
-      ASSERT_ERROR_AND_SET (err);
-      goto cleanup1;
-    }
-  obt = NULL;
 
   pkg_mop = jsp_find_pkg (unique_name);
   if (pkg_mop == NULL)
@@ -1736,7 +1745,7 @@ jsp_set_pkg_compile_id (const char *unique_name, const char *compile_id)
       goto cleanup0;
     }
 
-  obt = dbt_edit_object (pkg_mop);      // side effect 1 (again)
+  obt = dbt_edit_object (pkg_mop);      // side effect 1
   if (obt == NULL)
     {
       ASSERT_ERROR_AND_SET (err);
@@ -1879,12 +1888,9 @@ jsp_drop_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, const char *
   int err;
   MOP pkg_code_mop;
   DB_VALUE scode_body_value, scode_spec_value;
-  DB_VALUE ocode_value;
-  DB_OTMPL *obt;
   int save;
 
   err = NO_ERROR;
-  obt = NULL;
   pkg_code_mop = NULL;
 
   AU_SAVE_AND_DISABLE (save);    // side effect 0
@@ -1961,7 +1967,7 @@ jsp_drop_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, const char *
 
 	PLCSQL_COMPILE_REQUEST pkg_compile_request;
 	PLCSQL_COMPILE_RESPONSE pkg_compile_response;
-	DB_OBJECT *object;
+	pkg_code_columns cols;
 
 	// get a new ocode with just the scode_spec
 	{
@@ -1974,31 +1980,20 @@ jsp_drop_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, const char *
 	  err = plcsql_compile (pkg_compile_request, pkg_compile_response);
 	  au_perform_pop_user ();
 
-	  if (err == NO_ERROR && pkg_compile_response.err_code == NO_ERROR)
+	  if (err != NO_ERROR || pkg_compile_response.err_code != NO_ERROR)
 	    {
-	      // NOTE: the value borrows the response buffer, which outlives its use here, so it
-	      //       owns nothing and needs no clearing
-	      db_make_string (&ocode_value, pkg_compile_response.compiled_code.data());
-	    }
-	  else if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
-	    {
-	      /* as in jsp_create_stored_procedure_internal () */
-	      err = ER_LK_UNILATERALLY_ABORTED;
-	      goto cleanup0;
-	    }
-	  else
-	    {
+	      if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
+		{
+		  /* as in jsp_create_stored_procedure_internal () */
+		  err = ER_LK_UNILATERALLY_ABORTED;
+		  goto cleanup0;
+		}
+
 	      err = ER_PKG_COMPILE_ERROR;
 	      jsp_set_stored_pkg_compile_error (parser, pkg_compile_response, "spec");
 	      goto cleanup0;
 	    }
 	}
-
-	err = jsp_set_pkg_compile_id (unique_name, pkg_compile_response.compile_id.data());
-	if (err != NO_ERROR)
-	  {
-	    goto cleanup0;
-	  }
 
 	err = jsp_set_pkg_sp_sql_data_access (unique_name, pkg_compile_response.sp);
 	if (err != NO_ERROR)
@@ -2006,38 +2001,17 @@ jsp_drop_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, const char *
 	    goto cleanup0;
 	  }
 
-	obt = dbt_edit_object (pkg_code_mop);
-	if (obt == NULL)
+	// the code row keeps the spec, and gets the compile id and the object code of the spec alone
+	cols.compile_id = pkg_compile_response.compile_id.data ();
+	cols.drop_scode_body = true;
+	cols.ocode = pkg_compile_response.compiled_code.data ();
+	err = jsp_put_pkg_code (NULL, unique_name, owner_mop, cols);
+	if (err != NO_ERROR)
 	  {
-	    ASSERT_ERROR_AND_SET (err);
 	    goto cleanup0;
-	  }     // side effect 1
-
-	// set null to the scode_body column
-	db_make_null (&scode_body_value);
-	err = dbt_put_internal (obt, PKG_CODE_ATTR_SCODE_BODY, &scode_body_value);
-	if (err != NO_ERROR)
-	  {
-	    goto cleanup1;
 	  }
 
-	// set the new ocode to the column
-	err = dbt_put_internal (obt, PKG_CODE_ATTR_OCODE, &ocode_value);
-	if (err != NO_ERROR)
-	  {
-	    goto cleanup1;
-	  }
-
-	object = dbt_finish_object (obt);
-	if (!object)
-	  {
-	    ASSERT_ERROR_AND_SET (err);
-	    goto cleanup1;
-	  } // side effect 1 cleaned
-
-	// NOTE: object is the code row that was edited, not a newly created object, so it is
-	//       left alone when the flush fails
-	err = locator_flush_instance (object);
+	err = jsp_set_pkg_updated_time (unique_name);
 	if (err != NO_ERROR)
 	  {
 	    goto cleanup0;
@@ -2047,10 +2021,6 @@ jsp_drop_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, const char *
 
   AU_RESTORE (save); // side effect 0 cleaned
   return NO_ERROR;
-
-cleanup1:
-  assert (obt);
-  dbt_abort_object (obt);
 
 cleanup0:
   AU_RESTORE (save);
@@ -2339,178 +2309,6 @@ jsp_drop_pkg (const char *unique_name, MOP pkg_mop, MOP owner)
 cleanup0:
   AU_RESTORE (save);
 
-  return err;
-}
-
-static int
-sp_set_pkg_code (MOP *mop_out, MOP pkg_mop, const char *pkg_unique_name, MOP owner, const char *class_name,
-		 const char *compile_id, const char *scode_spec, const char *scode_body, const char *ocode)
-{
-
-  DB_OTMPL *obt;
-  DB_OBJECT *object, *classobj;
-  DB_VALUE value;
-  int err;
-  bool is_new_record = false;
-
-  // get object template to edit
-  {
-    MOP mop;
-    DB_OBJECT *classobj;
-
-    mop = jsp_find_pkg_code (pkg_unique_name);
-    if (mop)
-      {
-	// it can exist because package body can have already been created
-	obt = dbt_edit_object (mop);
-	if (!obt)
-	  {
-	    ASSERT_ERROR_AND_SET (err);
-	    goto error;
-	  }
-      }
-    else
-      {
-	if (er_errid() != NO_ERROR)
-	  {
-	    err = er_errid();
-	    goto error;
-	  }
-
-	classobj = db_find_class (CT_PACKAGE_CODE_NAME);
-	if (classobj == NULL)
-	  {
-	    ASSERT_ERROR_AND_SET (err);
-	    goto error;
-	  }
-	obt = dbt_create_object_internal (classobj, false);
-	if (!obt)
-	  {
-	    ASSERT_ERROR_AND_SET (err);
-	    goto error;
-	  } // side effect 0
-	is_new_record = true;
-      }
-  }
-
-  // attribute pkg_unique_name
-  db_make_string (&value, pkg_unique_name);
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_PKG_UNIQUE_NAME, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute pkg_of (a row left by CREATE PACKAGE BODY before the spec has it NULL until now)
-  db_make_object (&value, pkg_mop);
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_PKG_OF, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute owner
-  db_make_object (&value, owner);
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_OWNER, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute name (generated Java class name)
-  db_make_string (&value, class_name);
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_NAME, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute compile_id
-  db_make_string (&value, compile_id);
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_COMPILE_ID, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute stype
-  db_make_int (&value, SPSC_PLCSQL);  // currently, PLCSQL only
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_STYPE, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute scode_spec
-  db_make_string (&value, scode_spec);
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_SCODE_SPEC, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute scode_body (NOTE: scode_body is optional)
-  if (scode_body && scode_body[0])
-    {
-      db_make_string (&value, scode_body);
-      err = dbt_put_internal (obt, PKG_CODE_ATTR_SCODE_BODY, &value);
-      pr_clear_value (&value);
-      if (err != NO_ERROR)
-	{
-	  goto cleanup0;
-	}
-    }
-
-  // attribute otype
-  db_make_int (&value, SPOC_JAVA_JAR);  // currently, Java Jar only
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_OTYPE, &value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // attribute ocode
-  db_make_string (&value, ocode);
-  err = dbt_put_internal (obt, PKG_CODE_ATTR_OCODE, &value);
-  pr_clear_value (&value);
-  if (err != NO_ERROR)
-    {
-      goto cleanup0;
-    }
-
-  // finish object
-  object = dbt_finish_object (obt);
-  if (!object)
-    {
-      ASSERT_ERROR_AND_SET (err);
-      goto cleanup0;
-    }
-  obt = NULL;
-
-  // flush instance
-  err = locator_flush_instance (object);
-  if (err != NO_ERROR)
-    {
-      // an existing record was only edited: deleting it would throw away the package's code
-      if (is_new_record)
-	{
-	  obj_delete (object);
-	}
-      goto error;
-    }
-
-  *mop_out = object;
-  return NO_ERROR;
-
-cleanup0:
-  assert (obt);
-  dbt_abort_object (obt);
-
-error:
   return err;
 }
 
@@ -3340,9 +3138,18 @@ sp_add_pkg_and_related (const char *unique_name, const char *owner_name, MOP own
 
   // insert or update into _db_package_code
   {
-    const char *ocode = pkg_compile_response.compiled_code.data();
-    err = sp_set_pkg_code (&code_mop, object, unique_name, owner, class_name, compile_id, scode_spec, scode_body,
-			   ocode);
+    pkg_code_columns cols;
+
+    cols.pkg_of = object;
+    cols.class_name = class_name;
+    cols.compile_id = compile_id;
+    cols.scode_spec = scode_spec;
+    if (scode_body && scode_body[0])
+      {
+	cols.scode_body = scode_body;
+      }
+    cols.ocode = pkg_compile_response.compiled_code.data ();
+    err = jsp_put_pkg_code (&code_mop, unique_name, owner, cols);
     if (err != NO_ERROR)
       {
 	goto cleanup2;
@@ -3698,6 +3505,7 @@ jsp_compile_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, MOP owner
   int err;
   PLCSQL_COMPILE_REQUEST pkg_compile_request;
   PLCSQL_COMPILE_RESPONSE pkg_compile_response;
+  pkg_code_columns cols;
 
   if (scode_spec == NULL)
     {
@@ -3737,15 +3545,11 @@ jsp_compile_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, MOP owner
       return err;
     }
 
+  cols.scode_body = scode_body_to_save;
   if (scode_spec == NULL)
     {
-      return jsp_set_pkg_scode_body_and_ocode (unique_name, owner_mop, scode_body_to_save, NULL);
-    }
-
-  err = jsp_set_pkg_compile_id (unique_name, pkg_compile_response.compile_id.data ());
-  if (err != NO_ERROR)
-    {
-      return err;
+      // without the spec, the body has no object code
+      return jsp_put_pkg_code (NULL, unique_name, owner_mop, cols);
     }
 
   err = jsp_set_pkg_sp_sql_data_access (unique_name, pkg_compile_response.sp);
@@ -3754,8 +3558,15 @@ jsp_compile_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, MOP owner
       return err;
     }
 
-  return jsp_set_pkg_scode_body_and_ocode (unique_name, owner_mop, scode_body_to_save,
-	 pkg_compile_response.compiled_code.data ());
+  cols.compile_id = pkg_compile_response.compile_id.data ();
+  cols.ocode = pkg_compile_response.compiled_code.data ();
+  err = jsp_put_pkg_code (NULL, unique_name, owner_mop, cols);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  return jsp_set_pkg_updated_time (unique_name);
 }
 
 static int
