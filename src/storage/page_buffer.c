@@ -17992,9 +17992,7 @@ pgbuf_notify_vacuum_follows (THREAD_ENTRY * thread_p, PAGE_PTR page)
 /*
  * pgbuf_mark_page_for_lru_bottom () - mark a fixed page so that its coming unfix drops the bcb to
  *   the bottom of its LRU list (immediately victimizable) instead of keeping or boosting it.
- *   Long scans that will not revisit a page (statistics collection) use this to hand the buffer
- *   back without polluting the working set. Same mechanism page deallocation uses, minus the
- *   dirty flag.
+ *   Same mechanism page deallocation uses, minus the dirty flag.
  *
  * return        : void
  * thread_p (in) : thread entry
@@ -18007,6 +18005,29 @@ pgbuf_mark_page_for_lru_bottom (THREAD_ENTRY * thread_p, PAGE_PTR page)
 
   CAST_PGPTR_TO_BFPTR (bcb, page);
   pgbuf_bcb_update_flags (thread_p, bcb, PGBUF_BCB_MOVE_TO_LRU_BOTTOM_FLAG, 0);
+}
+
+/*
+ * pgbuf_mark_new_page_for_lru_bottom () - pgbuf_mark_page_for_lru_bottom () for a page that is in no LRU list yet
+ *
+ * return        : void
+ * thread_p (in) : thread entry
+ * page (in)     : fixed page
+ *
+ * note: long scans that will not revisit a page (statistics collection) hand the buffer back with this. A page read
+ *       from disk stays in the void zone until its last unfix, so the zone tells the pages the scan brought in from
+ *       those that were in the buffer before it: the latter belong to the working set of others and keep their place.
+ */
+void
+pgbuf_mark_new_page_for_lru_bottom (THREAD_ENTRY * thread_p, PAGE_PTR page)
+{
+  PGBUF_BCB *bcb;
+
+  CAST_PGPTR_TO_BFPTR (bcb, page);
+  if (pgbuf_bcb_get_zone (bcb) == PGBUF_VOID_ZONE)
+    {
+      pgbuf_bcb_update_flags (thread_p, bcb, PGBUF_BCB_MOVE_TO_LRU_BOTTOM_FLAG, 0);
+    }
 }
 
 /*

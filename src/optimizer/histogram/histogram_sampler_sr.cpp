@@ -51,6 +51,7 @@
 #include "file_manager.h"
 #include "ftab_set.hpp"
 #include "page_buffer.h"
+#include "slotted_page.h"
 #include "system_parameter.h"
 #include "thread_entry.hpp"
 #include <atomic>
@@ -872,7 +873,7 @@ namespace
     return 1.0;
   }
 
-  /* The scan demotes each page it leaves to the LRU bottom (pgbuf_mark_page_for_lru_bottom),
+  /* The scan demotes each page it read from disk to the LRU bottom (pgbuf_mark_new_page_for_lru_bottom),
    * but only when the heap is large enough that its pages are not worth keeping resident: a
    * small hot table (a code table an OLTP load keeps reading) fits in the buffer pool, and
    * demoting its pages during UPDATE STATISTICS would turn the next lookups into disk re-reads.
@@ -957,7 +958,7 @@ namespace
 	m_demote_on_leave = demote_on_leave;
       }
 
-      /* whether the scan should demote each page it leaves to the LRU bottom: true only for a heap
+      /* whether the scan should demote each page it read from disk to the LRU bottom: true only for a heap
        * large enough that keeping its pages resident is not worthwhile (see
        * histogram_scan_should_demote_pages) */
       bool should_demote () const
@@ -1345,6 +1346,24 @@ namespace
       }
   }
 
+  /* Does the page hold rows that were moved to it (REC_NEWHOME)? The scan may have read such a page already, through the
+   * home slot of a moved row, and left it in an LRU list: the zone of the page does not tell who brought it in. */
+  static bool
+  page_has_moved_rows (PAGE_PTR page)
+  {
+    PGSLOTID slotid = HEAP_HEADER_AND_CHAIN_SLOTID;
+    RECDES recdes;
+
+    while (spage_next_record (page, &slotid, &recdes, PEEK) == S_SUCCESS)
+      {
+	if (spage_get_record_type (page, slotid) == REC_NEWHOME)
+	  {
+	    return true;
+	  }
+      }
+    return false;
+  }
+
   /* Scan one ftab page partition with heap_next_1page under the shared snapshot, feeding
    * every column's collector. Used by the parallel workers AND by the serial fallback
    * (partitioned classes, SA mode, no free workers), so only the sampled pages are ever
@@ -1365,6 +1384,7 @@ namespace
     bool scancache_inited = false;
     bool attrinfo_inited = false;
     VPID vpid;
+    bool is_data_page = false;	/* of the page in scan_cache.page_watcher */
 
     *total_rows = 0;
 
@@ -1416,10 +1436,18 @@ namespace
 	  {
 	    if (part.should_demote ())
 	      {
-		pgbuf_mark_page_for_lru_bottom (thread_p, scan_cache.page_watcher.pgptr);
+		if (is_data_page && page_has_moved_rows (scan_cache.page_watcher.pgptr))
+		  {
+		    pgbuf_mark_page_for_lru_bottom (thread_p, scan_cache.page_watcher.pgptr);
+		  }
+		else
+		  {
+		    pgbuf_mark_new_page_for_lru_bottom (thread_p, scan_cache.page_watcher.pgptr);
+		  }
 	      }
 	    pgbuf_ordered_unfix (thread_p, &scan_cache.page_watcher);
 	  }
+	is_data_page = false;
 	fix_err = pgbuf_ordered_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ,
 				     &scan_cache.page_watcher);
 	if (fix_err != NO_ERROR && scan_cache.page_watcher.pgptr != NULL)
@@ -1447,6 +1475,7 @@ namespace
 	  {
 	    continue;		/* heap-internal metadata page; skip */
 	  }
+	is_data_page = true;
 
 	OID_SET_NULL (&cur_oid);
 	while (true)
