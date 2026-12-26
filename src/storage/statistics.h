@@ -87,6 +87,12 @@ struct btree_stats
   int pkeys_size;		/* pkeys array size */
   INT64 *pkeys;			/* partial keys info for example: index (a, b, ..., x) pkeys[0] -> # of {a} pkeys[1] ->
 				 * # of {a, b} ... pkeys[pkeys_size-1] -> # of {a, b, ..., x} */
+  double clustering;		/* (CBRD-27283) heap pages an object of the index costs when read in index order: the
+				 * share of the objects, in the order an index scan reads them, whose heap page differs
+				 * from the previous object's (the clustering factor over the number of objects). About
+				 * 1 / (objects a heap page holds) when the heap is in key order, 1 when it is unrelated.
+				 * 0 when not gathered (statistics of an older version): the costs then assume it
+				 * unrelated */
 
 #if 0				/* reserved for future use */
   int reserved[BTREE_STATS_RESERVED_NUM];

@@ -118,6 +118,8 @@ typedef struct
   int pkeys_size;		/* pkeys array size */
   INT64 *pkeys;			/* partial keys info for example: index (a, b, ..., x) pkeys[0] -> # of {a} pkeys[1] ->
 				 * # of {a, b} ... pkeys[key_size-1] -> # of {a, b, ..., x} */
+  double clustering;		/* heap pages an object costs read in index order (BTREE_STATS clustering), over the
+				 * classes the index spans; 0 when a class has none (CBRD-27283) */
   bool valid_limits;
   bool is_indexed;
 } QO_ATTR_CUM_STATS;

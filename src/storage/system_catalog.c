@@ -131,6 +131,10 @@ static int rv;
 #define CATALOG_BT_STATS_V1_PKEYS_OFF    (CATALOG_BT_STATS_V1_KEYS_OFF + OR_INT64_SIZE)	/* 40, INT64 x PKEYS_NUM */
 #define CATALOG_BT_STATS_V1_RESERVED_OFF (CATALOG_BT_STATS_V1_PKEYS_OFF + (OR_INT64_SIZE * BTREE_STATS_PKEYS_NUM))	/* 104 */
 #define CATALOG_BT_STATS_V1_SIZE         (CATALOG_BT_STATS_V1_RESERVED_OFF + (OR_INT_SIZE * BTREE_STATS_RESERVED_NUM))	/* 120 */
+/* (CBRD-27283) the clustering, a double, in the first two reserved ints: a catalog written before it holds 0 there,
+ * which reads as not gathered */
+#define CATALOG_BT_STATS_V1_CLUSTERING_OFF (CATALOG_BT_STATS_V1_RESERVED_OFF)	/* 104, double */
+#define CATALOG_BT_STATS_V1_RESERVED_USED  (OR_DOUBLE_SIZE / OR_INT_SIZE)	/* reserved ints the clustering takes */
 #define CATALOG_BT_STATS_SIZE            CATALOG_BT_STATS_V1_SIZE
 
 #define CATALOG_GET_BT_STATS_BTID(var, ptr) \
@@ -470,6 +474,11 @@ catalog_get_btree_statistics (BTREE_STATS * stat_p, char *rec_p)
     {
       OR_GET_INT64 (rec_p + CATALOG_BT_STATS_V1_PKEYS_OFF + (OR_INT64_SIZE * i), &stat_p->pkeys[i]);
     }
+  OR_GET_DOUBLE (rec_p + CATALOG_BT_STATS_V1_CLUSTERING_OFF, &stat_p->clustering);
+  if (!(stat_p->clustering > 0.0 && stat_p->clustering <= 1.0))
+    {
+      stat_p->clustering = 0.0;	/* not gathered */
+    }
 #if 0				/* reserved for future use */
   for (i = 0; i < BTREE_STATS_RESERVED_NUM; i++)
     {
@@ -516,8 +525,10 @@ catalog_put_btree_statistics (char *rec_p, BTREE_STATS * stat_p)
       OR_PUT_INT64 (rec_p + CATALOG_BT_STATS_V1_PKEYS_OFF + (OR_INT64_SIZE * i), &pkey);
     }
 
+  OR_PUT_DOUBLE (rec_p + CATALOG_BT_STATS_V1_CLUSTERING_OFF, stat_p->clustering);
+
   /* reserved for future use */
-  for (i = 0; i < BTREE_STATS_RESERVED_NUM; i++)
+  for (i = CATALOG_BT_STATS_V1_RESERVED_USED; i < BTREE_STATS_RESERVED_NUM; i++)
     {
       OR_PUT_INT (rec_p + CATALOG_BT_STATS_V1_RESERVED_OFF + (OR_INT_SIZE * i), 0);
     }
@@ -1550,6 +1561,7 @@ catalog_fetch_btree_statistics (THREAD_ENTRY * thread_p, BTREE_STATS * btree_sta
   btree_stats_p->keys = 0;
   btree_stats_p->pkeys_size = 0;
   btree_stats_p->pkeys = NULL;
+  btree_stats_p->clustering = 0.0;
 
   CATALOG_GET_BT_STATS_BTID (&btree_stats_p->btid, catalog_record_p->recdes.data + catalog_record_p->offset);
 
@@ -2549,6 +2561,7 @@ catalog_copy_btree_statistic (BTREE_STATS * new_btree_stats_p, int new_btree_sta
 	  new_stats_p->keys = pre_stats_p->keys;
 	  new_stats_p->key_type = pre_stats_p->key_type;
 	  new_stats_p->pkeys_size = pre_stats_p->pkeys_size;
+	  new_stats_p->clustering = pre_stats_p->clustering;
 
 	  assert (new_stats_p->pkeys_size <= BTREE_STATS_PKEYS_NUM);
 	  for (k = 0; k < new_stats_p->pkeys_size; k++)

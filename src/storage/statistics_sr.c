@@ -60,6 +60,9 @@ struct partition_stats_acumulator
   double pages;			/* number of total pages */
   double height;		/* the height of the B+tree */
   double keys;			/* number of keys */
+  double clustering;		/* the partitions' clustering, each times its weight */
+  double clustering_weight;	/* the partitions' leaf pages, 1 at least each */
+  bool clustering_missing;	/* a partition has no clustering: the sum has none either */
   int pkeys_size;		/* pkeys array size */
   double *pkeys;		/* partial keys info for example: index (a, b, ..., x) pkeys[0] -> # of {a} pkeys[1] ->
 				 * # of {a, b} ... pkeys[pkeys_size-1] -> # of {a, b, ..., x} */
@@ -650,6 +653,7 @@ xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id_p, un
 	    + OR_INT_SIZE	/* pages of BTREE_STATS */
 	    + OR_INT_SIZE	/* height of BTREE_STATS */
 	    + OR_INT64_SIZE	/* keys of BTREE_STATS */
+	    + OR_DOUBLE_SIZE	/* clustering of BTREE_STATS */
 	    + OR_INT_SIZE	/* does the BTREE_STATS correspond to a function index */
 	   ) * tot_n_btstats);	/* total number of indexes */
 
@@ -726,6 +730,9 @@ xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id_p, un
 
 	  OR_PUT_INT64 (buf_p, &btree_stats_p->keys);
 	  buf_p += OR_INT64_SIZE;
+
+	  OR_PUT_DOUBLE (buf_p, btree_stats_p->clustering);
+	  buf_p += OR_DOUBLE_SIZE;
 
 	  assert_release (btree_stats_p->leafs >= 1);
 	  assert_release (btree_stats_p->pages >= 1);
@@ -1502,6 +1509,16 @@ stats_update_partitioned_statistics (THREAD_ENTRY * thread_p, OID * class_id_p, 
 		  goto cleanup;
 		}
 
+	      if (subcls_stats->clustering > 0.0)
+		{
+		  sum[btree_iter].clustering += subcls_stats->clustering * MAX (1, subcls_stats->leafs);
+		  sum[btree_iter].clustering_weight += MAX (1, subcls_stats->leafs);
+		}
+	      else
+		{
+		  sum[btree_iter].clustering_missing = true;
+		}
+
 	      sum[btree_iter].leafs += subcls_stats->leafs;
 
 	      sum[btree_iter].pages += subcls_stats->pages;
@@ -1566,6 +1583,12 @@ stats_update_partitioned_statistics (THREAD_ENTRY * thread_p, OID * class_id_p, 
 	  btree_stats_p->pages = sum[btree_iter].pages;
 	  btree_stats_p->height = sum[btree_iter].height;	/* average height */
 	  btree_stats_p->keys = stats_double_to_int64 (sum[btree_iter].keys);
+	  btree_stats_p->clustering = 0.0;
+	  if (!sum[btree_iter].clustering_missing && sum[btree_iter].clustering_weight > 0.0)
+	    {
+	      /* the partitions read one after another in index order: the share of their objects that change page */
+	      btree_stats_p->clustering = sum[btree_iter].clustering / sum[btree_iter].clustering_weight;
+	    }
 
 	  assert (sum[btree_iter].pkeys_size <= BTREE_STATS_PKEYS_NUM);
 	  for (m = 0; m < sum[btree_iter].pkeys_size; m++)

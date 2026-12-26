@@ -321,6 +321,7 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 	      bt_statsp->pages = 0;
 	      bt_statsp->height = 0;
 	      bt_statsp->keys = 0;
+	      bt_statsp->clustering = 0.0;
 	      bt_statsp->has_function = 0;
 	      for (k = 0; k < or_rep->n_indexes; k++)
 		{

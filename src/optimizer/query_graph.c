@@ -6926,6 +6926,7 @@ qo_get_index_info (QO_ENV * env, QO_NODE * node)
 	      if (SM_IS_CONSTRAINT_UNIQUE_FAMILY (index_entryp->constraints->type))
 		{
 		  /* is class hierarchy index: set unique index statistics */
+		  cum_statsp->clustering = bt_statsp->clustering;
 		  cum_statsp->leafs = bt_statsp->leafs;
 		  cum_statsp->pages = bt_statsp->pages;
 		  cum_statsp->height = bt_statsp->height;
@@ -6956,7 +6957,24 @@ qo_get_index_info (QO_ENV * env, QO_NODE * node)
 		}
 	    }
 
-	  /* keep cumulative totals of index statistics */
+	  /* keep cumulative totals of index statistics. The clustering of the classes, weighted by their leaf pages
+	   * (1 at least each); none when a class has none */
+	  if (j == 0)
+	    {
+	      cum_statsp->clustering = bt_statsp->clustering;
+	    }
+	  else if (cum_statsp->clustering > 0.0 && bt_statsp->clustering > 0.0)
+	    {
+	      double prev_leafs = MAX (1.0, (double) cum_statsp->leafs);
+	      double leafs = MAX (1.0, (double) bt_statsp->leafs);
+
+	      cum_statsp->clustering =
+		(cum_statsp->clustering * prev_leafs + bt_statsp->clustering * leafs) / (prev_leafs + leafs);
+	    }
+	  else
+	    {
+	      cum_statsp->clustering = 0.0;
+	    }
 	  cum_statsp->leafs += bt_statsp->leafs;
 	  cum_statsp->pages += bt_statsp->pages;
 	  /* Assume that the key distributions overlap here, so that the number of distinct keys in all of the
