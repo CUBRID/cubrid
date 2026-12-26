@@ -1730,8 +1730,9 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	      goto exit_on_error;
 	    }
 
-	  /* boot_remove_all_volumes sets the page sizes of the old database and reloads the system parameters without
-	   * the [@db_name] section. Load them again as checked above. */
+	  /* boot_remove_all_volumes loads the system parameters without the [@db_name] section, which can replace the
+	   * values given there with those of [common], and, when the old database has other page sizes, sets those and
+	   * reloads the parameters at them. Load them again at the desired page sizes as checked above. */
 	  error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
 	  if (error_code != NO_ERROR)
 	    {
@@ -3192,8 +3193,9 @@ xboot_restart_from_backup (THREAD_ENTRY * thread_p, int print_restart, const cha
       return NULL_TRAN_INDEX;
     }
 
-  /* initialize system parameters */
-  if (sysprm_load_and_init (NULL, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
+  /* initialize system parameters, with the [@db_name] section: boot_restart_server () loads them again only in
+   * SERVER_MODE */
+  if (sysprm_load_and_init (db_name, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
     {
       return NULL_TRAN_INDEX;
     }
