@@ -1385,7 +1385,9 @@ prior_update_header_mvcc_info (const LOG_LSA &record_lsa, MVCCID mvccid, bool is
       assert (MVCCID_IS_VALID (log_Gl.hdr.newest_block_mvccid));
       assert (is_explicit_mvccid || log_Gl.hdr.oldest_visible_mvccid <= mvccid);
       assert (!log_Gl.hdr.mvcc_op_log_lsa.is_null ());
-      assert (vacuum_get_log_blockid (log_Gl.hdr.mvcc_op_log_lsa.pageid) == vacuum_get_log_blockid (record_lsa.pageid));
+      // the header stands for one block, unless vacuum refused a block (see vacuum_produce_log_block_data)
+      assert (vacuum_get_log_blockid (log_Gl.hdr.mvcc_op_log_lsa.pageid) == vacuum_get_log_blockid (record_lsa.pageid)
+	      || vacuum_is_block_handoff_stopped ());
 
       if (log_Gl.hdr.newest_block_mvccid < mvccid)
 	{
