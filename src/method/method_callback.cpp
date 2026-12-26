@@ -1101,7 +1101,7 @@ send:
       if (err == NO_ERROR)
 	{
 	  DB_SET *param_set = db_get_set (&args);
-	  DB_VALUE mode, arg_type, has_default;
+	  DB_VALUE mode, arg_type, is_optional;
 	  int i;
 	  for (i = 0; i < num_args; i++)
 	    {
@@ -1113,7 +1113,7 @@ send:
 		  /* a signature with defaults in place of what could not be read would compile the caller wrongly */
 		  db_make_null (&mode);
 		  db_make_null (&arg_type);
-		  db_make_null (&has_default);
+		  db_make_null (&is_optional);
 		  err = db_get (arg_mop_p, SP_ARG_ATTR_MODE, &mode);
 		  if (err == NO_ERROR)
 		    {
@@ -1124,18 +1124,18 @@ send:
 		  if (err == NO_ERROR)
 		    {
 		      param_info.type = db_get_int (&arg_type);
-		      // a NULL default_value is DEFAULT NULL when the argument is optional
-		      err = db_get (arg_mop_p, SP_ARG_ATTR_IS_OPTIONAL, &has_default);
+		      /* DEFAULT NULL is stored as is_optional = 1 with a NULL default_value */
+		      err = db_get (arg_mop_p, SP_ARG_ATTR_IS_OPTIONAL, &is_optional);
 		    }
 
 		  if (err == NO_ERROR)
 		    {
-		      param_info.has_default = (!DB_IS_NULL (&has_default) && db_get_int (&has_default) == 1) ? 1 : 0;
+		      param_info.has_default = (!DB_IS_NULL (&is_optional) && db_get_int (&is_optional) == 1) ? 1 : 0;
 		    }
 
 		  pr_clear_value (&mode);
 		  pr_clear_value (&arg_type);
-		  pr_clear_value (&has_default);
+		  pr_clear_value (&is_optional);
 		  pr_clear_value (&temp);
 
 		  if (err != NO_ERROR)
