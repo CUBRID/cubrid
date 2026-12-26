@@ -211,6 +211,12 @@ qo_is_unnestable_subquery (PARSER_CONTEXT * parser, PT_NODE * subq, PT_HINT_ENUM
       return false;
     }
 
+  /* RANDOM () or a serial gives another value for each evaluation, and the ON is evaluated for each pair of rows */
+  if (!pt_is_result_reuse_safe (parser, subq))
+    {
+      return false;
+    }
+
   return true;
 }
 
@@ -446,6 +452,12 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
       has_subquery = false;
       (void) parser_walk_tree (parser, lhs, pt_check_subquery_pre, NULL, pt_check_subquery_post, &has_subquery);
       if (has_subquery || pt_has_path_expr (parser, lhs))
+	{
+	  return false;
+	}
+
+      /* the nested subquery compares one value of the lhs per outer row; the ON would compute it for each inner row */
+      if (!pt_is_result_reuse_safe (parser, lhs))
 	{
 	  return false;
 	}
