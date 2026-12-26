@@ -2722,7 +2722,7 @@ eb_build_rtf_leaf (EB_BUILD * b)
 {
   EXPR_BATCH_PLAN *plan = b->plan;
   HJOIN_RTF_LIST *list = b->in->rtf_list;
-  bool cols_on_row_path = false;
+  bool row_path = false;
 
   if (list == NULL || list->count <= 0)
     {
@@ -2826,10 +2826,10 @@ eb_build_rtf_leaf (EB_BUILD * b)
 	    }
 	}
 
-      /* the batch runs before the row path: an expression evaluated per row stays behind a column key left there */
-      if (!ok || local_keys == 0 || (evals_rows && cols_on_row_path))
+      /* the batch runs before the row path: an expression evaluated per row stays behind an earlier key left there */
+      if (!ok || local_keys == 0 || (evals_rows && row_path))
 	{
-	  cols_on_row_path |= !e->has_expr;
+	  row_path = true;
 	  plan->n_steps = slot.step_from;
 	  continue;
 	}
@@ -6182,6 +6182,7 @@ static int
 eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, struct val_descr *vd)
 {
   int i, j, n;
+  bool row_path = false;
 
   batch->n_sel = batch->n_rows;
   for (i = 0; i < batch->n_rows; i++)
@@ -6201,8 +6202,15 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
 	  const EB_RTF_SLOT *slot = &plan->rtfs[slot_idx];
 	  int rc;
 
-	  if (!slot->entry->active || !slot->entry->in_batch)
+	  if (!slot->entry->active)
 	    {
+	      continue;
+	    }
+	  /* as in eb_build_rtf_leaf (), behind a filter that left the batch */
+	  slot->entry->in_batch &= !(row_path && !slot->entry->batch_ints);
+	  if (!slot->entry->in_batch)
+	    {
+	      row_path = true;
 	      continue;
 	    }
 	  if (batch->n_sel == 0)
