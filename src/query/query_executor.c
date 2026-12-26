@@ -36082,6 +36082,12 @@ qexec_execute_analytic (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
 
       finalized = true;
 
+      if (analytic_state.is_last_run && xasl->instnum_val != NULL)
+	{
+	  /* initialize counter to zero to evaluate inst_num() again on the intermediate file */
+	  (void) db_make_bigint (xasl->instnum_val, 0);
+	}
+
       /* reiterate intermediate file and write output using function result files */
       if (qexec_analytic_update_group_result (thread_p, &analytic_state) != NO_ERROR)
 	{
@@ -36961,7 +36967,7 @@ qexec_analytic_eval_instnum_pred (THREAD_ENTRY * thread_p, ANALYTIC_STATE * anal
 	}
     }
 
-  if (stage != instnum_stage)
+  if (stage == ANALYTIC_INTERM_PROC && instnum_stage != ANALYTIC_INTERM_PROC)
     {
       /* we're not at the required stage */
       return NO_ERROR;
@@ -36978,6 +36984,12 @@ qexec_analytic_eval_instnum_pred (THREAD_ENTRY * thread_p, ANALYTIC_STATE * anal
   if (is_output_rec == V_ERROR)
     {
       return ER_FAILED;
+    }
+  else if (stage == ANALYTIC_INTERM_PROC && !analytic_state->is_skip_sort)
+    {
+      /* a record that does not pass inst_num() still counts in the function results, so the intermediate file keeps
+       * the records up to the scan stop and inst_num() is evaluated again at ANALYTIC_GROUP_PROC */
+      analytic_state->is_output_rec = !(analytic_state->xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_STOP);
     }
   else
     {
@@ -37047,8 +37059,8 @@ qexec_analytic_can_stream (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_st
 
   if (analytic_state->is_last_run && analytic_state->xasl->instnum_pred != NULL)
     {
-      /* an inst_num () predicate keeps a row out of the intermediate file only, so qexec_analytic_update_group_result ()
-       * gives the kept rows the values of the result files in turn; that pairing stays on the existing path */
+      /* qexec_analytic_update_group_result () gives the rows of the intermediate file the values of the result files
+       * in turn and drops the rows that fail inst_num () from the output; that pairing stays on the existing path */
       return false;
     }
 
@@ -37720,8 +37732,8 @@ qexec_analytic_add_tuple (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_sta
     }
   else if (analytic_state->is_output_rec)
     {
-      /* check if output: records that did not pass the instnum() predicate evaluation are used for computing the
-       * function value, but are not included in the intermediate file */
+      /* check if output: records after the instnum() predicate stops the scan are used for computing the function
+       * value, but are not included in the intermediate file */
       if (qexec_insert_tuple_into_list (thread_p, list_id, analytic_state->a_outptr_list_interm, &xasl_state->vd,
 					analytic_state->output_tplrec) != NO_ERROR)
 	{
