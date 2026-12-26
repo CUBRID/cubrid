@@ -1160,7 +1160,11 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
   list_id_p->type_list.type_cnt = type_list_p->type_cnt;
   list_id_p->query_id = query_id;
 
-  if (QFILE_IS_FLAG_SET (flag, QFILE_FLAG_RESULT_FILE) && !QFILE_IS_LIST_CACHE_DISABLED)
+  if (QFILE_IS_FLAG_SET (flag, QFILE_FLAG_DEFER_FILE))
+    {
+      assert (list_id_p->tfile_vfid == NULL && VFID_ISNULL (&list_id_p->temp_vfid));
+    }
+  else if (QFILE_IS_FLAG_SET (flag, QFILE_FLAG_RESULT_FILE) && !QFILE_IS_LIST_CACHE_DISABLED)
     {
       list_id_p->tfile_vfid = qmgr_create_result_file (thread_p, query_id);
     }
@@ -1177,7 +1181,11 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
       list_id_p->tfile_vfid = qmgr_create_new_temp_file (thread_p, query_id, TEMP_FILE_MEMBUF_NORMAL);
     }
 
-  if (list_id_p->tfile_vfid == NULL)
+  if (list_id_p->tfile_vfid != NULL)
+    {
+      VFID_COPY (&(list_id_p->temp_vfid), &(list_id_p->tfile_vfid->temp_vfid));
+    }
+  else if (!QFILE_IS_FLAG_SET (flag, QFILE_FLAG_DEFER_FILE))
     {
       if (existing_list_id == NULL)
 	{
@@ -1185,8 +1193,6 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 	}
       return NULL;
     }
-
-  VFID_COPY (&(list_id_p->temp_vfid), &(list_id_p->tfile_vfid->temp_vfid));
 
   /* allocate the type list's own domain/column block; hdr_size records the backward-capability header size */
   if (qfile_type_list_alloc (&list_id_p->type_list, type_list_p->type_cnt,
@@ -2425,6 +2431,32 @@ qfile_advance (THREAD_ENTRY * thread_p, ADVANCE_FUCTION advance_func, QFILE_TUPL
       return ER_FAILED;
     }
 
+  return NO_ERROR;
+}
+
+/*
+ * qfile_make_deferred_file () - make the temporary file of a list opened with QFILE_FLAG_DEFER_FILE
+ *   return: NO_ERROR, or ER_code
+ *   list_id(in/out): the list, which has no tuple and no file yet
+ *   flag(in): QFILE_FLAG_USE_KEY_BUFFER for a key buffer, 0 for the usual memory buffer
+ */
+int
+qfile_make_deferred_file (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, int flag)
+{
+  assert (list_id->tfile_vfid == NULL && list_id->tuple_cnt == 0 && list_id->last_pgptr == NULL);
+
+  list_id->tfile_vfid =
+    qmgr_create_new_temp_file (thread_p, list_id->query_id,
+			       QFILE_IS_FLAG_SET (flag, QFILE_FLAG_USE_KEY_BUFFER) ? TEMP_FILE_MEMBUF_KEY_BUFFER
+			       : TEMP_FILE_MEMBUF_NORMAL);
+  if (list_id->tfile_vfid == NULL)
+    {
+      int error;
+
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  VFID_COPY (&list_id->temp_vfid, &list_id->tfile_vfid->temp_vfid);
   return NO_ERROR;
 }
 

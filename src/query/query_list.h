@@ -631,8 +631,10 @@ enum
   QFILE_FLAG_DISTINCT = 0x0200,
   QFILE_FLAG_USE_KEY_BUFFER = 0x0400,
   QFILE_FLAG_NO_MEMBUF = 0x0800,
-  QFILE_FLAG_BACKWARD = 0x1000	/* list may be scanned backward (qfile_scan_prev / cursor_prev_tuple): its tuples
+  QFILE_FLAG_BACKWARD = 0x1000,	/* list may be scanned backward (qfile_scan_prev / cursor_prev_tuple): its tuples
 				 * carry the 8-byte [len][prev_len] header (type_list.hdr_size) */
+  QFILE_FLAG_DEFER_FILE = 0x2000	/* the temporary file is made with the first tuple (qfile_make_deferred_file ()):
+					 * tfile_vfid is NULL until then */
 };
 
 /* hdr_size is the only truth about backward capability */
