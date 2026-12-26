@@ -27,7 +27,9 @@
  *   - a reclaim interrupted part way leaves a linked prefix with an intact head, and a rerun finishes it;
  *   - a rerun never follows a link into a slot that a later insert reused;
  *   - an intent of an aborted unit is discarded, and a failed reclaim of a committed intent is not
- *     reported as done (fail-stop).
+ *     reported as done (fail-stop);
+ *   - a chain that a rerun cannot finish either, because it is malformed or a page of it cannot be read, is
+ *     left and reported, and the other chains are reclaimed.
  *
  * Restart recovery's rerun of a durable intent after a real fail-stop is covered at the SQL level by
  * test_oos_sql_crash_recovery.
@@ -175,6 +177,7 @@ class OosReclaimTest : public ::testing::Test
 
     void TearDown () override
     {
+      pgbuf_test_clear_read_failures ();
       oos_test_fail_reclaim_after_chunk_deletes (-1);
       oos_test_fail_hint_error_level_pushes (0);
       oos_test_set_reclaim_fail_stop_hook (NULL);
@@ -651,6 +654,61 @@ TEST_F (OosReclaimTest, BatchHintErrorLevelPushOutOfMemoryStillFinishesTheBatch)
     }
   EXPECT_TRUE (chunk_is_present (s[3][0]));
   ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[3][0]), NO_ERROR);
+}
+
+/* CBRD-29065: a page that cannot be read from its volume fails the same way on every rerun, like a malformed chain.
+ * Stopping the server at it would stop the server again at the same page after every restart. The reclaim leaves
+ * the chain, reports it, and reclaims the others. The walk that collects a chain reads every chunk before the first
+ * delete, so an unreadable head, middle or tail chunk leaves the whole chain, not a prefix with its tail unlinked. */
+TEST_F (OosReclaimTest, ChainWithAnUnreadablePageIsLeftAndReportedWhileTheOtherChainsAreReclaimed)
+{
+  const OID owner = OID_INITIALIZER;
+  oos_test_set_reclaim_fail_stop_hook (record_fail_stop);
+
+  for (int unreadable = 0; unreadable < 3; unreadable++)
+    {
+      std::vector<oos_chain_ref> bad, good;
+      insert_chain (oos_vfid, 3, bad);
+      insert_chain (oos_vfid, 3, good);
+      for (const oos_chain_ref &chunk : good)
+	{
+	  /* Only the bad chain's chunk is unreadable. */
+	  ASSERT_NE (chunk.head_oid.pageid, bad[unreadable].head_oid.pageid);
+	}
+
+      for (int run = 0; run < 2; run++)
+	{
+	  /* The second run is the rerun restart recovery performs: it finds the other chain gone, and leaves the
+	   * unreadable one again, so the run-postpone system operation logs nothing of its own. */
+	  ASSERT_TRUE (test_oos_utils::make_oid_page_unreadable (thread_p, bad[unreadable].head_oid))
+	      << "chunk " << unreadable;
+	  const long log_offset = test_oos_error_log::error_log_size ();
+	  ASSERT_GE (log_offset, 0) << "the test requires the error log to be a readable file";
+	  log_sysop_start (thread_p);
+	  ASSERT_EQ (oos_log_reclaim_intent (thread_p, oos_vfid, owner, 0, "unit test", {bad[0], good[0]}), NO_ERROR);
+	  log_sysop_commit (thread_p);
+	  pgbuf_test_clear_read_failures ();
+
+	  EXPECT_EQ (g_fail_stops, 0) << "chunk " << unreadable << " run " << run
+				      << ": an unreadable page must not stop the server";
+	  EXPECT_EQ (er_errid (), NO_ERROR) << "chunk " << unreadable << " run " << run;
+	  EXPECT_TRUE (test_oos_error_log::error_log_mentions_since (log_offset, ER_IO_READ))
+	      << "chunk " << unreadable << " run " << run << ": the failed read must be reported";
+	  EXPECT_TRUE (test_oos_error_log::error_log_contains_since (log_offset,
+		       "skipped a chain with an unreadable page"))
+	      << "chunk " << unreadable << " run " << run << ": the skipped chain must be reported";
+	  for (std::size_t i = 0; i < bad.size (); i++)
+	    {
+	      EXPECT_TRUE (chunk_is_present (bad[i])) << "chunk " << unreadable << " run " << run
+						      << ": chunk " << i << " of the chain with the unreadable page";
+	      EXPECT_FALSE (chunk_is_present (good[i])) << "chunk " << unreadable << " run " << run
+		  << ": chunk " << i << " of the other chain";
+	    }
+	}
+
+      /* Once the page can be read again, the chain is whole and an ordinary reclaim takes it. */
+      ASSERT_EQ (oos_delete (thread_p, oos_vfid, bad[0], NULL), NO_ERROR);
+    }
 }
 
 int
