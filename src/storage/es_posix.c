@@ -851,6 +851,9 @@ retry:
  * src_path(in): file path to rename
  * metaname(in) : meta name combined with src_path
  * new_path(out): new file path
+ *
+ * Note: a renamed file belongs to a record, so it does not stay in ces_temp_NNN, which is removed when the server
+ *       starts and stops.
  */
 int
 xes_posix_rename_file (const char *src_path, const char *metaname, char *new_path)
@@ -858,6 +861,21 @@ xes_posix_rename_file (const char *src_path, const char *metaname, char *new_pat
   int ret;
 
   es_rename_path ((char *) src_path, new_path, (char *) metaname);
+
+  if (strncmp (new_path, ES_POSIX_TEMP_DIR_PREFIX, strlen (ES_POSIX_TEMP_DIR_PREFIX)) == 0)
+    {
+      const char *rest = new_path + strlen (ES_POSIX_TEMP_DIR_PREFIX);
+      char dirname[NAME_MAX];
+
+      /* ces_temp_NNN/<metaname>.<key> -> ces_NNN/<metaname>.<key> */
+      memmove (new_path + strlen (ES_POSIX_DIR_PREFIX), rest, strlen (rest) + 1);
+      snprintf (dirname, NAME_MAX, "%.*s", (int) (strchr (new_path, PATH_SEPARATOR) - new_path), new_path);
+      ret = es_make_dirs (dirname, NULL);
+      if (ret != NO_ERROR)
+	{
+	  return ret;
+	}
+    }
 
   es_log ("xes_posix_rename_file(%s, %s): %s\n", src_path, metaname, new_path);
 
