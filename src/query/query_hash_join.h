@@ -47,7 +47,7 @@ struct xasl_state;
 #define HJOIN_RTF_MAX_KEYS		8
 #define HJOIN_RTF_MAX_PER_SCAN		8
 #define HJOIN_RTF_PROBE_SAMPLE		4096
-#define HJOIN_RTF_PROBE_SAMPLE_LAST	256	/* ... of the last filter, when a key of it is evaluated row by row */
+#define HJOIN_RTF_PROBE_SAMPLE_EARLY	256	/* ... with no filter on behind it, when a key is evaluated row by row */
 /* the least share of the sampled rows, in eighths, a filter has to drop to stay on */
 #define HJOIN_RTF_MIN_DROP		1
 #define HJOIN_RTF_MIN_DROP_EVAL		6	/* ... when a key of it is evaluated row by row (HJOIN_RTF_ENTRY.has_expr) */
