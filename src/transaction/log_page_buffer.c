@@ -6068,7 +6068,8 @@ static void
 logpb_archive_active_log (THREAD_ENTRY * thread_p)
 {
   char arv_name[PATH_MAX] = { '\0' };	/* Archive name */
-  LOG_PAGE *malloc_arv_hdr_pgptr = NULL;	/* Archive header page PTR */
+  char arv_hdr_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  LOG_PAGE *arv_hdr_pgptr;	/* Archive header page PTR */
   LOG_ARV_HEADER *arvhdr;	/* Archive header */
   BACKGROUND_ARCHIVING_INFO *bg_arv_info;
   char log_pgbuf[IO_MAX_PAGE_SIZE * LOGPB_IO_NPAGES + MAX_ALIGNMENT];
@@ -6110,22 +6111,18 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
       logpb_dismount_log_archive (thread_p);
     }
 
-  malloc_arv_hdr_pgptr = (LOG_PAGE *) malloc (LOG_PAGESIZE);
-  if (malloc_arv_hdr_pgptr == NULL)
-    {
-      goto error;
-    }
-  memset (malloc_arv_hdr_pgptr, LOG_PAGE_INIT_VALUE, LOG_PAGESIZE);
+  arv_hdr_pgptr = (LOG_PAGE *) PTR_ALIGN (arv_hdr_pgbuf, MAX_ALIGNMENT);
+  memset (arv_hdr_pgptr, LOG_PAGE_INIT_VALUE, LOG_PAGESIZE);
 
   /* Must force the log here to avoid nasty side effects */
   logpb_flush_all_append_pages (thread_p);
 
-  malloc_arv_hdr_pgptr->hdr.logical_pageid = LOGPB_HEADER_PAGE_ID;
-  malloc_arv_hdr_pgptr->hdr.offset = NULL_OFFSET;
-  malloc_arv_hdr_pgptr->hdr.flags = 0;	/* Now flags in header page has always 0 value */
+  arv_hdr_pgptr->hdr.logical_pageid = LOGPB_HEADER_PAGE_ID;
+  arv_hdr_pgptr->hdr.offset = NULL_OFFSET;
+  arv_hdr_pgptr->hdr.flags = 0;	/* Now flags in header page has always 0 value */
 
   /* Construct the archive log header */
-  arvhdr = (LOG_ARV_HEADER *) malloc_arv_hdr_pgptr->area;
+  arvhdr = (LOG_ARV_HEADER *) arv_hdr_pgptr->area;
   strncpy (arvhdr->magic, CUBRID_MAGIC_LOG_ARCHIVE, CUBRID_MAGIC_MAX_LENGTH);
   arvhdr->db_creation = log_Gl.hdr.db_creation;
   arvhdr->vol_creation = time (NULL);
@@ -6177,14 +6174,14 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 
   log_archive_er_log ("logpb_archive_active_log, arvhdr->fpageid = %lld\n", (long long int) arvhdr->fpageid);
 
-  error_code = logpb_set_page_checksum (thread_p, malloc_arv_hdr_pgptr);
+  error_code = logpb_set_page_checksum (thread_p, arv_hdr_pgptr);
   if (error_code != NO_ERROR)
     {
       goto error;
     }
 
   write_mode = dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
-  if (fileio_write (thread_p, vdes, malloc_arv_hdr_pgptr, 0, LOG_PAGESIZE, write_mode) == NULL)
+  if (fileio_write (thread_p, vdes, arv_hdr_pgptr, 0, LOG_PAGESIZE, write_mode) == NULL)
     {
       /* Error archiving header page into archive */
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_WRITE, 3, 0LL, 0LL, arv_name);
@@ -6376,17 +6373,10 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
   log_archive_er_log ("logpb_archive_active_log end, arvhdr->fpageid = %lld, arvhdr->npages = %d\n",
 		      (long long int) arvhdr->fpageid, arvhdr->npages);
 
-  free_and_init (malloc_arv_hdr_pgptr);
-
   return;
 
   /* ********* */
 error:
-
-  if (malloc_arv_hdr_pgptr != NULL)
-    {
-      free_and_init (malloc_arv_hdr_pgptr);
-    }
 
   if (vdes != NULL_VOLDES)
     {
