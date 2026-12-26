@@ -604,6 +604,7 @@ xasl_cache_ent::xasl_cache_ent ()
   pthread_mutex_init (&cache_clones_mutex, NULL);
   bind_dir = NULL;
   bind_dir_pending = false;
+  list_ht_no = -1;
   init_clone_cache ();
 }
 
@@ -641,14 +642,7 @@ xcache_entry_alloc (void)
     {
       return NULL;
     }
-  xcache_entry->init_clone_cache ();
-  pthread_mutex_init (&xcache_entry->cache_clones_mutex, NULL);
-  xcache_entry->bind_dir = NULL;
-  xcache_entry->bind_dir_pending = false;
-
-  xcache_entry->list_ht_no = -1;
-
-  return xcache_entry;
+  return placement_new (xcache_entry);
 }
 
 /*
@@ -666,13 +660,11 @@ xcache_entry_free (void *entry)
     {
       /* Should be already freed? */
       assert (false);
-      free (xcache_entry->cache_clones);
+      free_and_init (xcache_entry->cache_clones);
     }
-  if (xcache_entry->bind_dir != NULL)
-    {
-      free_and_init (xcache_entry->bind_dir);
-    }
-  pthread_mutex_destroy (&xcache_entry->cache_clones_mutex);
+  // *INDENT-OFF*
+  xcache_entry->~xasl_cache_ent ();
+  // *INDENT-ON*
   free (entry);
   return NO_ERROR;
 }
