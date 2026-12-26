@@ -347,9 +347,10 @@ static LOG_PAGE *log_dump_record_supplemental_info (THREAD_ENTRY * thread_p, FIL
 						    LOG_PAGE * log_page_p);
 static LOG_PAGE *log_dump_record (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_RECTYPE record_type, LOG_LSA * lsa_p,
 				  LOG_PAGE * log_page_p, LOG_ZIP * log_zip_p);
+static char *log_rollback_alloc (size_t size);
 static void log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p,
 				 LOG_RCVINDEX rcvindex, VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes,
-				 LOG_ZIP * log_unzip_ptr, HEAP_BSMAP_ROLLBACK_CACHE * bsmap_cache);
+				 HEAP_BSMAP_ROLLBACK_CACHE * bsmap_cache);
 static int log_undo_rec_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RCV * rcv);
 static void log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa_ptr);
 static int log_run_postpone_op (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_pgptr);
@@ -8203,6 +8204,26 @@ xlog_dump (THREAD_ENTRY * thread_p, FILE * out_fp, int isforward, LOG_PAGEID sta
  */
 
 /*
+ * log_rollback_alloc - memory for undo data larger than a page
+ *
+ * return: NULL when the system gives none for ten seconds; then the server ends, and the restart does the rollback
+ *
+ *   size(in):
+ */
+static char *
+log_rollback_alloc (size_t size)
+{
+  char *area = (char *) malloc (size);
+
+  for (int i = 0; area == NULL && i < 10000; i++)
+    {
+      thread_sleep (1);
+      area = (char *) malloc (size);
+    }
+  return area;
+}
+
+/*
  * log_rollback_record - EXECUTE AN UNDO DURING NORMAL PROCESSING
  *
  * return: nothing
@@ -8214,7 +8235,6 @@ xlog_dump (THREAD_ENTRY * thread_p, FILE * out_fp, int isforward, LOG_PAGEID sta
  *   rcv_vpid(in): Address of page to recover
  *   rcv(in/out): Recovery structure for recovery function
  *   tdes(in/out): State structure of transaction undoing data
- *   log_unzip_ptr(in):
  *   bsmap_cache(in/out): what the bestspace feedback of the earlier records of this rollback looked up
  *
  * NOTE: Execute an undo log record during normal rollbacks (i.e.,
@@ -8234,13 +8254,17 @@ xlog_dump (THREAD_ENTRY * thread_p, FILE * out_fp, int isforward, LOG_PAGEID sta
  */
 static void
 log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p, LOG_RCVINDEX rcvindex,
-		     VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes, LOG_ZIP * log_unzip_ptr,
-		     HEAP_BSMAP_ROLLBACK_CACHE * bsmap_cache)
+		     VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes, HEAP_BSMAP_ROLLBACK_CACHE * bsmap_cache)
 {
   char *area = NULL;
   TRAN_STATE save_state;	/* The current state of the transaction. Must be returned to this state */
   int rv_err;
   bool is_zipped = false;
+  /* A rollback can not fail for lack of memory: only data larger than a page asks for some. The undo functions can roll
+   * back a system operation, so these can not be buffers of the thread. */
+  alignas (MAX_ALIGNMENT) char area_buf[IO_MAX_PAGE_SIZE];
+  alignas (MAX_ALIGNMENT) char unzip_buf[IO_MAX_PAGE_SIZE];
+  LOG_ZIP unzip;
 
   /*
    * Fetch the page for physical log records. If the page does not exist
@@ -8286,7 +8310,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
   else
     {
       /* Need to copy the data into a contiguous area */
-      area = (char *) malloc (rcv->length);
+      area = (rcv->length <= (int) sizeof (area_buf)) ? area_buf : log_rollback_alloc (rcv->length);
       if (area == NULL)
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rollback_record");
@@ -8304,17 +8328,31 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
   if (is_zipped)
     {
       /* Data UnZip */
-      if (log_unzip (log_unzip_ptr, rcv->length, (char *) rcv->data))
+      memcpy (&unzip.buf_size, rcv->data, sizeof (LOG_ZIP_SIZE_T));
+      if (unzip.buf_size <= (int) sizeof (unzip_buf))
 	{
-	  rcv->length = (int) log_unzip_ptr->data_length;
-	  rcv->data = (char *) log_unzip_ptr->log_data;
+	  unzip.buf_size = sizeof (unzip_buf);
+	  unzip.log_data = unzip_buf;
+	}
+      else
+	{
+	  unzip.log_data = log_rollback_alloc (unzip.buf_size);
+	}
+      if (unzip.log_data != NULL && log_unzip (&unzip, rcv->length, (char *) rcv->data))
+	{
+	  rcv->length = (int) unzip.data_length;
+	  rcv->data = unzip.log_data;
 	}
       else
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rollback_record");
-	  if (area != NULL)
+	  if (unzip.log_data != unzip_buf)
 	    {
-	      free_and_init (area);
+	      free (unzip.log_data);
+	    }
+	  if (area != area_buf)
+	    {
+	      free (area);
 	    }
 	  if (rcv->pgptr != NULL)
 	    {
@@ -8460,9 +8498,13 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
       assert (false);
     }
 
-  if (area != NULL)
+  if (unzip.log_data != unzip_buf)
     {
-      free_and_init (area);
+      free (unzip.log_data);
+    }
+  if (area != area_buf)
+    {
+      free (area);
     }
 
   /* an undone heap change frees or takes space: tell the bestspace map while the page is still latched */
@@ -8571,7 +8613,6 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
   LOG_RCVINDEX rcvindex;	/* Recovery index */
   bool isdone;
   int old_wait_msecs = 0;	/* Old transaction lock wait */
-  LOG_ZIP *log_unzip_ptr = NULL;
   int data_header_size = 0;
   bool is_mvcc_op = false;
   HEAP_BSMAP_ROLLBACK_CACHE bsmap_cache;
@@ -8616,14 +8657,6 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 
   isdone = false;
 
-  log_unzip_ptr = log_zip_alloc (IO_PAGESIZE);
-
-  if (log_unzip_ptr == NULL)
-    {
-      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rollback");
-      return;
-    }
-
   while (!LSA_ISNULL (&prev_tranlsa) && !isdone)
     {
       /* Fetch the page where the LSA record to undo is located */
@@ -8634,10 +8667,6 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 	{
 	  (void) logtb_set_thread_wait_msecs (thread_p, old_wait_msecs);
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rollback");
-	  if (log_unzip_ptr != NULL)
-	    {
-	      log_zip_free (log_unzip_ptr);
-	    }
 	  return;
 	}
 
@@ -8715,8 +8744,7 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 
 	      LOG_READ_ADD_ALIGN (thread_p, data_header_size, &log_lsa, log_pgptr);
 
-	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
-				   &bsmap_cache);
+	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, &bsmap_cache);
 	      break;
 
 	    case LOG_MVCC_UNDO_DATA:
@@ -8754,8 +8782,7 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 
 	      LOG_READ_ADD_ALIGN (thread_p, data_header_size, &log_lsa, log_pgptr);
 
-	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
-				   &bsmap_cache);
+	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, &bsmap_cache);
 	      break;
 
 	    case LOG_COMPENSATE:
@@ -8795,8 +8822,7 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 		  LSA_COPY (&tdes->undo_nxlsa, &sysop_end->lastparent_lsa);
 
 		  LOG_READ_ADD_ALIGN (thread_p, sizeof (*sysop_end), &log_lsa, log_pgptr);
-		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
-				       &bsmap_cache);
+		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, &bsmap_cache);
 		}
 	      else if (sysop_end->type == LOG_SYSOP_END_LOGICAL_MVCC_UNDO)
 		{
@@ -8812,8 +8838,7 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 		  LSA_COPY (&tdes->undo_nxlsa, &sysop_end->lastparent_lsa);
 
 		  LOG_READ_ADD_ALIGN (thread_p, sizeof (*sysop_end), &log_lsa, log_pgptr);
-		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
-				       &bsmap_cache);
+		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, &bsmap_cache);
 		}
 	      else if (sysop_end->type == LOG_SYSOP_END_LOGICAL_COMPENSATE)
 		{
@@ -8896,10 +8921,6 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
   LSA_COPY (&tdes->undo_nxlsa, &prev_tranlsa);
   (void) logtb_set_thread_wait_msecs (thread_p, old_wait_msecs);
 
-  if (log_unzip_ptr != NULL)
-    {
-      log_zip_free (log_unzip_ptr);
-    }
   tdes->m_log_postpone_cache.reset ();
 
   return;
@@ -9400,6 +9421,8 @@ log_run_postpone_op (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
   LOG_REC_REDO redo;		/* A redo log record */
   char *rcv_data = NULL;
   char *area = NULL;
+  /* as in log_rollback_record (): the work can not fail for lack of memory, and postponed work can run inside of it */
+  alignas (MAX_ALIGNMENT) char area_buf[IO_MAX_PAGE_SIZE];
 
   LSA_COPY (&ref_lsa, log_lsa);
 
@@ -9423,7 +9446,7 @@ log_run_postpone_op (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
   else
     {
       /* Need to copy the data into a contiguous area */
-      area = (char *) malloc (redo.length);
+      area = (redo.length <= (int) sizeof (area_buf)) ? area_buf : (char *) malloc (redo.length);
       if (area == NULL)
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_run_postpone_op");
@@ -9438,9 +9461,9 @@ log_run_postpone_op (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 
   (void) log_execute_run_postpone (thread_p, &ref_lsa, &redo, rcv_data);
 
-  if (area != NULL)
+  if (area != area_buf)
     {
-      free_and_init (area);
+      free (area);
     }
 
   return NO_ERROR;
