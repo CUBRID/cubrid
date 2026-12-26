@@ -200,7 +200,7 @@ log_stack_info (print_output & output, uintptr_t pc, ulong_t argc, long *argv, s
  *   return: none
  *   output(in/put):
  */
-void
+static void
 er_dump_call_stack_internal (print_output & output)
 {
   ucontext_t ucp;
@@ -280,7 +280,7 @@ static void er_addr2line (int first, int count, const Dl_info * dl_info, const v
  *   return:
  *   output(in/out):
  */
-void
+static void
 er_dump_call_stack_internal (print_output & output)
 {
   ucontext_t ucp;
@@ -373,7 +373,7 @@ er_dump_call_stack_internal (print_output & output)
  *   return:
  *   output(in/out):
  */
-void
+static void
 er_dump_call_stack_internal (print_output & output)
 {
   void *return_addr[MAX_TRACE];
@@ -584,7 +584,7 @@ er_addr2line (int first, int count, const Dl_info * dl_info, const void *const *
  *   return:
  *   output(in/out):
  */
-void
+static void
 er_dump_call_stack_internal (print_output & output)
 {
   output ("call stack dump: NOT available in this platform\n");

@@ -24,6 +24,7 @@
 #include "heap_file.h"
 #include "slotted_page.h"
 #include "error_manager.h"
+#include "memory_alloc.h"
 #include "system_parameter.h"
 
 #include <algorithm>
@@ -207,7 +208,7 @@ namespace cubstorage
     uint64_t val;
 
     val = 0;
-    std::memcpy (static_cast<void *> (m_freespace.data ()), &val, sizeof (uint64_t));
+    copy_object_bytes (&m_freespace, &val);
   }
 
   void
@@ -219,7 +220,7 @@ namespace cubstorage
 
     std::memcpy (&val, m_freespace.data (), sizeof (uint64_t));
     val &= ~ (0x0101010101010101ULL << index);
-    std::memcpy (static_cast<void *> (m_freespace.data ()), &val, sizeof (uint64_t));
+    copy_object_bytes (&m_freespace, &val);
   }
 
   void
@@ -250,7 +251,7 @@ namespace cubstorage
     uint64_t val;
 
     val = 0;
-    std::memcpy (static_cast<void *> (m_freespace.data ()), &val, sizeof (uint64_t));
+    copy_object_bytes (&m_freespace, &val);
   }
 
   void
@@ -262,7 +263,7 @@ namespace cubstorage
 
     std::memcpy (&val, m_freespace.data (), sizeof (uint64_t));
     val &= ~ (0x0101010101010101ULL << index);
-    std::memcpy (static_cast<void *> (m_freespace.data ()), &val, sizeof (uint64_t));
+    copy_object_bytes (&m_freespace, &val);
   }
 
   void

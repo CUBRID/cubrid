@@ -306,7 +306,9 @@ typedef enum
  * keeps the result an error and the date arithmetic free of overflow */
 #define INTERVAL_AMOUNT_MAX ((DB_BIGINT) 10000 * 366 * 24 * 60 * 60 * 1000)
 
+#if !defined (NDEBUG)
 static int db_string_prefix_compare (const DB_VALUE * string1, const DB_VALUE * string2, DB_VALUE * result);
+#endif /* !NDEBUG */
 static char db_string_escape_char (char c);
 static int qstr_trim (MISC_OPERAND tr_operand, const unsigned char *trim, int trim_length, int trim_size,
 		      const unsigned char *src_ptr, DB_TYPE src_type, int src_length, int src_size,
@@ -419,8 +421,6 @@ static int add_and_normalize_date_time (int *years, int *months, int *days, int 
 					int *milliseconds, const DB_BIGINT * composite_values);
 static int sub_and_normalize_date_time (int *years, int *months, int *days, int *hours, int *minutes, int *seconds,
 					int *milliseconds, const DB_BIGINT * composite_values);
-static void set_time_argument (struct tm *dest, int year, int month, int day, int hour, int min, int sec);
-static long calc_unix_timestamp (struct tm *time_argument);
 #if defined (ENABLE_UNUSED_FUNCTION)
 static int parse_for_next_int (char **ch, char *output);
 #endif
@@ -4227,6 +4227,7 @@ db_string_trim (const MISC_OPERAND tr_operand, const DB_VALUE * trim_charset, co
   return error_status;
 }
 
+#if !defined (NDEBUG)
 /*
  * db_string_prefix_compare () - this function is similar with db_string_compare.
  * 				 but if one of 2 string arguments is char-type
@@ -4351,6 +4352,7 @@ db_string_prefix_compare (const DB_VALUE * string1, const DB_VALUE * string2, DB
 
   return NO_ERROR;
 }
+#endif /* !NDEBUG */
 
 /* qstr_trim () -
 */
@@ -11035,70 +11037,6 @@ hextoi (char hex_char)
     {
       return (-1);
     }
-}
-
-/*
- * set_time_argument() - construct struct tm
- *   return:
- *   dest(out):
- *   year(in):
- *   month(in):
- *   day(in):
- *   hour(in):
- *   min(in):
- *   sec(in):
- */
-static void
-set_time_argument (struct tm *dest, int year, int month, int day, int hour, int min, int sec)
-{
-  if (year >= 1900)
-    {
-      dest->tm_year = year - 1900;
-    }
-  else
-    {
-      dest->tm_year = -1;
-    }
-  dest->tm_mon = month - 1;
-  dest->tm_mday = day;
-  dest->tm_hour = hour;
-  dest->tm_min = min;
-  dest->tm_sec = sec;
-  dest->tm_isdst = -1;
-}
-
-/*
- * calc_unix_timestamp() - calculates UNIX timestamp
- *   return:
- *   time_argument(in):
- */
-static long
-calc_unix_timestamp (struct tm *time_argument)
-{
-  time_t result;
-
-  if (time_argument != NULL)
-    {
-      /* validation for tm fields in order to cover for mktime conversion's like 40th of Sept equals 10th of Oct */
-      if (time_argument->tm_year < 0 || time_argument->tm_year > 9999 || time_argument->tm_mon < 0
-	  || time_argument->tm_mon > 11 || time_argument->tm_mday < 1 || time_argument->tm_mday > 31
-	  || time_argument->tm_hour < 0 || time_argument->tm_hour > 23 || time_argument->tm_min < 0
-	  || time_argument->tm_min > 59 || time_argument->tm_sec < 0 || time_argument->tm_sec > 59)
-	{
-	  return -1L;
-	}
-      result = mktime (time_argument);
-    }
-  else
-    {
-      result = time (NULL);
-    }
-
-  if (result < (time_t) 0)
-    {
-      return -1L;
-    }
-  return (long) result;
 }
 
 #if defined (ENABLE_UNUSED_FUNCTION)

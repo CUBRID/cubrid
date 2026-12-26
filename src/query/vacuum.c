@@ -727,7 +727,9 @@ static void vacuum_copy_data_from_log (THREAD_ENTRY * thread_p, char *area, int 
 				       LOG_PAGE * log_page);
 static void vacuum_finished_block_vacuum (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * block_data,
 					  bool is_vacuum_complete);
+#if !defined (NDEBUG)
 static bool vacuum_is_work_in_progress (THREAD_ENTRY * thread_p);
+#endif /* !NDEBUG */
 static int vacuum_worker_allocate_resources (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker);
 static void vacuum_finalize_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker_info);
 
@@ -774,11 +776,15 @@ static int vacuum_compare_dropped_files (const void *a, const void *b);
 static int vacuum_compare_dropped_files_version (INT32 version_a, INT32 version_b);
 #endif // SERVER_MODE
 static int vacuum_add_dropped_file (THREAD_ENTRY * thread_p, VFID * vfid, MVCCID mvccid);
+#if !defined (SERVER_MODE)
 static int vacuum_cleanup_dropped_files (THREAD_ENTRY * thread_p);
 static int vacuum_empty_dropped_files (THREAD_ENTRY * thread_p, const VFID * dropped_files_vfid, int *n_removed);
+#endif /* !SERVER_MODE */
 static int vacuum_find_dropped_file (THREAD_ENTRY * thread_p, bool * is_file_dropped, VFID * vfid, MVCCID mvccid);
+#if !defined (SERVER_MODE)
 static void vacuum_log_cleanup_dropped_files (THREAD_ENTRY * thread_p, PAGE_PTR page_p, INT16 * indexes,
 					      INT16 n_indexes);
+#endif /* !SERVER_MODE */
 static void vacuum_dropped_files_set_next_page (THREAD_ENTRY * thread_p, VACUUM_DROPPED_FILES_PAGE * page_p,
 						VPID * next_page);
 static int vacuum_get_first_page_dropped_files (THREAD_ENTRY * thread_p, VPID * first_page_vpid);
@@ -789,7 +795,9 @@ static void print_not_vacuumed_to_log (OID * oid, OID * class_oid, MVCC_REC_HEAD
 
 static bool vacuum_is_empty (void);
 static void vacuum_convert_thread_to_master (THREAD_ENTRY * thread_p, thread_type & save_type);
+#if defined (SA_MODE)
 static void vacuum_convert_thread_to_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, thread_type & save_type);
+#endif /* SA_MODE */
 static void vacuum_restore_thread (THREAD_ENTRY * thread_p, thread_type save_type);
 
 static void vacuum_data_load_first_and_last_page (THREAD_ENTRY * thread_p);
@@ -814,7 +822,7 @@ static void vacuum_check_shutdown_interruption (const THREAD_ENTRY * thread_p, i
 static bool vacuum_is_oos_deferral (int error_code);
 
 /* *INDENT-OFF* */
-void
+static void
 vacuum_init_thread_context (cubthread::entry &context, thread_type type, VACUUM_WORKER *worker)
 {
   assert (worker != NULL);
@@ -5325,6 +5333,7 @@ vacuum_create_file_for_dropped_files (THREAD_ENTRY * thread_p, VFID * dropped_fi
   return NO_ERROR;
 }
 
+#if !defined (NDEBUG)
 /*
  * vacuum_is_work_in_progress () - Returns true if there are any vacuum jobs running.
  *
@@ -5354,6 +5363,7 @@ vacuum_is_work_in_progress (THREAD_ENTRY * thread_p)
   return false;
 #endif // not SERVER_MODE = SA_MODE
 }
+#endif /* !NDEBUG */
 
 /*
  * vacuum_data_mark_finished () - Mark blocks already vacuumed (or interrupted).
@@ -7626,6 +7636,7 @@ vacuum_notify_dropped_file (THREAD_ENTRY * thread_p, const VFID * vfid)
   return vacuum_rv_notify_dropped_file (thread_p, &rcv);
 }
 
+#if !defined (SERVER_MODE)
 /*
  * vacuum_cleanup_dropped_files () - Clean unnecessary dropped files.
  *
@@ -7774,6 +7785,7 @@ vacuum_cleanup_dropped_files (THREAD_ENTRY * thread_p)
   vacuum_er_log (VACUUM_ER_LOG_DROPPED_FILES, "%s", "Finished cleanup dropped files.");
   return NO_ERROR;
 }
+#endif /* !SERVER_MODE */
 
 /*
  * vacuum_is_file_dropped () - Check whether file is considered dropped.
@@ -7905,6 +7917,7 @@ vacuum_find_dropped_file (THREAD_ENTRY * thread_p, bool * is_file_dropped, VFID 
   return NO_ERROR;
 }
 
+#if !defined (SERVER_MODE)
 /*
  * vacuum_log_cleanup_dropped_files () - Log dropped files cleanup.
  *
@@ -7941,6 +7954,7 @@ vacuum_log_cleanup_dropped_files (THREAD_ENTRY * thread_p, PAGE_PTR page_p, INT1
 
   log_append_redo_crumbs (thread_p, RVVAC_DROPPED_FILE_CLEANUP, &addr, n_redo_crumbs, redo_crumbs);
 }
+#endif /* !SERVER_MODE */
 
 /*
  * vacuum_rv_redo_cleanup_dropped_files () - Recover dropped files cleanup.
@@ -9141,6 +9155,7 @@ vacuum_convert_thread_to_master (THREAD_ENTRY * thread_p, thread_type & save_typ
     }
 }
 
+#if defined (SA_MODE)
 /*
  * vacuum_convert_thread_to_worker - convert this thread to a vacuum worker
  *
@@ -9167,6 +9182,7 @@ vacuum_convert_thread_to_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker
       thread_p->claim_system_worker ();
     }
 }
+#endif /* SA_MODE */
 
 /*
  * vacuum_restore_thread - restore thread previously converted to a vacuum worker

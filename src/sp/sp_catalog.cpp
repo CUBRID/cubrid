@@ -293,7 +293,7 @@ int sp_builtin_install ()
   return error;
 }
 
-int
+static int
 sp_check_param_type_supported (DB_TYPE domain_type, SP_MODE_ENUM mode)
 {
   switch (domain_type)

@@ -328,8 +328,6 @@ static DB_VALUE_COMPARE_RESULT mr_cmpdisk_bit_internal (void *mem1, void *mem2, 
 							int total_order, int *start_colp, int align);
 static DB_VALUE_COMPARE_RESULT mr_cmpval_bit (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order,
 					      int *start_colp, int collation);
-static DB_VALUE_COMPARE_RESULT mr_cmpval_bit2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion,
-					       int total_order, int *start_colp);
 static void mr_initmem_varbit (void *mem, TP_DOMAIN * domain);
 static int mr_setmem_varbit (void *memptr, TP_DOMAIN * domain, DB_VALUE * value);
 static int mr_getmem_varbit (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
@@ -358,8 +356,6 @@ static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_varbit (void *mem1, void *mem2, T
 						       int total_order, int *start_colp);
 static DB_VALUE_COMPARE_RESULT mr_cmpval_varbit (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order,
 						 int *start_colp, int collation);
-static DB_VALUE_COMPARE_RESULT mr_cmpval_varbit2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion,
-						  int total_order, int *start_colp);
 
 static void mr_initmem_null (void *mem, TP_DOMAIN * domain);
 static int mr_setmem_null (void *memptr, TP_DOMAIN * domain, DB_VALUE * value);
@@ -930,7 +926,6 @@ static void mr_initmem_blob (void *mem, TP_DOMAIN * domain);
 static int mr_setmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value);
 static int mr_getmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
 static int mr_data_lengthmem_blob (void *memptr, TP_DOMAIN * domain, int disk);
-static int mr_index_lengthmem_blob (void *memptr, TP_DOMAIN * domain);
 static void mr_data_writemem_blob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain);
 static void mr_data_readmem_blob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size);
 static void mr_freemem_blob (void *memptr);
@@ -948,8 +943,6 @@ static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_blob (void *mem1, void *mem2, TP_
 						     int total_order, int *start_colp);
 static DB_VALUE_COMPARE_RESULT mr_cmpval_blob (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order,
 					       int *start_colp, int collation);
-static DB_VALUE_COMPARE_RESULT mr_cmpval_blob2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion,
-						int total_order, int *start_colp);
 
 static DB_VALUE_COMPARE_RESULT mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2);
 /*
@@ -5186,14 +5179,6 @@ mr_setval_object (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 #endif /* !SERVER_MODE */
 
   return error;
-}
-
-
-
-static int
-mr_index_lengthval_object (DB_VALUE * value)
-{
-  return tp_Oid.disksize;
 }
 
 /*
@@ -14181,32 +14166,6 @@ mr_cmpval_bit (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_
   return c;
 }
 
-static DB_VALUE_COMPARE_RESULT
-mr_cmpval_bit2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion, int total_order, int *start_colp)
-{
-  DB_VALUE_COMPARE_RESULT c;
-  int len1, len2, string_size;
-  int bitc;
-
-  const unsigned char *string1 = REINTERPRET_CAST (const unsigned char *, db_get_string (value1));
-  const unsigned char *string2 = REINTERPRET_CAST (const unsigned char *, db_get_string (value2));
-
-  if (string1 == NULL || string2 == NULL)
-    {
-      return DB_UNK;
-    }
-
-  string_size = (int) db_get_string_size (value1);
-  len1 = MIN (string_size, length);
-  string_size = (int) db_get_string_size (value2);
-  len2 = MIN (string_size, length);
-
-  bitc = bit_compare (string1, len1, string2, len2);
-  c = MR_CMP_RETURN_CODE (bitc);
-
-  return c;
-}
-
 
 const PR_TYPE tp_Bit = {
   "bit", DB_TYPE_BIT, 0, 0, 0, 1,
@@ -14897,32 +14856,6 @@ mr_cmpval_varbit (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int tot
     }
 
   bitc = varbit_compare (string1, (int) db_get_string_size (value1), string2, (int) db_get_string_size (value2));
-  c = MR_CMP_RETURN_CODE (bitc);
-
-  return c;
-}
-
-static DB_VALUE_COMPARE_RESULT
-mr_cmpval_varbit2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion, int total_order, int *start_colp)
-{
-  DB_VALUE_COMPARE_RESULT c;
-  int len1, len2, string_size;
-  int bitc;
-
-  const unsigned char *string1 = REINTERPRET_CAST (const unsigned char *, db_get_string (value1));
-  const unsigned char *string2 = REINTERPRET_CAST (const unsigned char *, db_get_string (value2));
-
-  if (string1 == NULL || string2 == NULL)
-    {
-      return DB_UNK;
-    }
-
-  string_size = (int) db_get_string_size (value1);
-  len1 = MIN (string_size, length);
-  string_size = (int) db_get_string_size (value2);
-  len2 = MIN (string_size, length);
-
-  bitc = varbit_compare (string1, len1, string2, len2);
   c = MR_CMP_RETURN_CODE (bitc);
 
   return c;
@@ -17094,117 +17027,6 @@ mr_data_readval_clob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int si
   return mr_readval_clob_internal (buf, value, domain, size, copy, copy_buf, copy_buf_len, INT_ALIGNMENT);
 }
 
-#if (MAJOR_VERSION >= 11) || (MAJOR_VERSION == 10 && MINOR_VERSION >= 1)
-/*
- * data_readval_clob () - read a CLOB column straight from a heap record (unloaddb). Unlike mr_data_readval_clob ()
- * it never keeps the compressed image: the value is marked DB_NOT_YET_COMPRESSED instead.
- */
-int
-data_readval_clob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
-		   int copy_buf_len)
-{
-  int precision;
-  int align = INT_ALIGNMENT;
-  int rc = NO_ERROR;
-  int compressed_size = 0, expected_decompressed_size = 0;
-  char *decompressed_string = NULL;
-
-  if (value == NULL)
-    {
-      if (size == -1)
-	{
-	  if (mr_internal_lob_peek_marked_char (buf))
-	    {
-	      return mr_internal_lob_read_marked_char (buf, NULL, domain, size, copy_buf, copy_buf_len, align,
-						       DB_TYPE_CLOB);
-	    }
-	  rc = or_skip_varchar (buf, align);
-	}
-      else if (size)
-	{
-	  rc = or_advance (buf, size);
-	}
-
-      return rc;
-    }
-
-  precision = (domain != NULL) ? domain->precision : DB_MAX_LOB_PRECISION;
-  if (size == 0)
-    {
-      /* NULL */
-      db_value_domain_init (value, DB_TYPE_CLOB, precision, 0);
-      return NO_ERROR;
-    }
-
-  if (TP_DOMAIN_COLLATION_FLAG (domain) != TP_DOMAIN_COLL_NORMAL)
-    {
-      assert (false);
-      return ER_FAILED;
-    }
-
-  if (mr_internal_lob_peek_marked_char (buf))
-    {
-      return mr_internal_lob_read_marked_char (buf, value, domain, size, copy_buf, copy_buf_len, align, DB_TYPE_CLOB);
-    }
-
-  rc = or_get_varchar_compression_lengths (buf, &compressed_size, &expected_decompressed_size);
-  if (rc != NO_ERROR)
-    {
-      return rc;
-    }
-
-  if (!copy && compressed_size == 0)
-    {
-      /* point into the record */
-      db_make_clob (value, precision, buf->ptr, expected_decompressed_size);
-      value->need_clear = false;
-      db_set_compressed_string (value, NULL, DB_UNCOMPRESSABLE, false);
-    }
-  else
-    {
-      if (copy_buf && copy_buf_len >= expected_decompressed_size + 1)
-	{
-	  decompressed_string = copy_buf;
-	}
-      else
-	{
-	  decompressed_string = (char *) db_private_alloc (NULL, expected_decompressed_size + 1);
-	  if (decompressed_string == NULL)
-	    {
-	      return ER_OUT_OF_VIRTUAL_MEMORY;
-	    }
-	}
-
-      if (compressed_size > 0)
-	{
-	  rc = pr_get_compressed_data_from_buffer (buf, decompressed_string, compressed_size,
-						   expected_decompressed_size);
-	  if (rc != NO_ERROR)
-	    {
-	      if (decompressed_string != copy_buf)
-		{
-		  db_private_free_and_init (NULL, decompressed_string);
-		}
-	      return rc;
-	    }
-	}
-      else
-	{
-	  memcpy (decompressed_string, buf->ptr, expected_decompressed_size);
-	  decompressed_string[expected_decompressed_size] = '\0';
-	}
-
-      db_make_clob (value, precision, decompressed_string, expected_decompressed_size);
-      value->need_clear = (decompressed_string != copy_buf) ? true : false;
-      db_set_compressed_string (value, NULL, (compressed_size > 0) ? DB_NOT_YET_COMPRESSED : DB_UNCOMPRESSABLE, false);
-    }
-
-  or_skip_varchar_remainder (buf, (compressed_size > 0) ? compressed_size : expected_decompressed_size, align);
-
-  return rc;
-}
-#endif // #if (MAJOR_VERSION >= 11) || (MAJOR_VERSION == 10 && MINOR_VERSION >= 1)
-
 static DB_VALUE_COMPARE_RESULT
 mr_data_cmpdisk_clob (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion, int total_order, int *start_colp)
 {
@@ -18077,32 +17899,6 @@ mr_cmpval_blob (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
     }
 
   bitc = varbit_compare (string1, (int) db_get_string_size (value1), string2, (int) db_get_string_size (value2));
-  c = MR_CMP_RETURN_CODE (bitc);
-
-  return c;
-}
-
-static DB_VALUE_COMPARE_RESULT
-mr_cmpval_blob2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion, int total_order, int *start_colp)
-{
-  DB_VALUE_COMPARE_RESULT c;
-  int len1, len2, string_size;
-  int bitc;
-
-  const unsigned char *string1 = REINTERPRET_CAST (const unsigned char *, db_get_string (value1));
-  const unsigned char *string2 = REINTERPRET_CAST (const unsigned char *, db_get_string (value2));
-
-  if (string1 == NULL || string2 == NULL)
-    {
-      return DB_UNK;
-    }
-
-  string_size = (int) db_get_string_size (value1);
-  len1 = MIN (string_size, length);
-  string_size = (int) db_get_string_size (value2);
-  len2 = MIN (string_size, length);
-
-  bitc = varbit_compare (string1, len1, string2, len2);
   c = MR_CMP_RETURN_CODE (bitc);
 
   return c;

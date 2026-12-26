@@ -175,7 +175,6 @@ static void pruningset_init (PRUNING_BITSET *, int);
 static void pruningset_set_all (PRUNING_BITSET *);
 static void pruningset_copy (PRUNING_BITSET *, const PRUNING_BITSET *);
 static void pruningset_add (PRUNING_BITSET *, int);
-static void pruningset_remove (PRUNING_BITSET *, int);
 static void pruningset_intersect (PRUNING_BITSET *, const PRUNING_BITSET *);
 static void pruningset_union (PRUNING_BITSET *, const PRUNING_BITSET *);
 static bool pruningset_is_set (const PRUNING_BITSET *, int);
@@ -203,14 +202,15 @@ static PRUNING_OP partition_commute_pruning_op (PRUNING_OP op);
 static int partition_load_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * master);
 static void partition_free_partition_predicate (PRUNING_CONTEXT * pinfo);
 static void partition_set_specified_partition (PRUNING_CONTEXT * pinfo, const OID * partition_oid);
-static int partition_get_position_in_key (PRUNING_CONTEXT * pinfo, BTID * btid);
 static ATTR_ID partition_get_attribute_id (REGU_VARIABLE * regu_var);
 static void partition_set_cache_info_for_expr (REGU_VARIABLE * regu_var, ATTR_ID attr_id, HEAP_CACHE_ATTRINFO * info);
 static MATCH_STATUS partition_match_pred_expr (PRUNING_CONTEXT * pinfo, const PRED_EXPR * pr, PRUNING_BITSET * pruned);
+#if defined (ENABLE_UNUSED_FUNCTION)
 static MATCH_STATUS partition_match_index_key (PRUNING_CONTEXT * pinfo, const KEY_INFO * key, RANGE_TYPE range_type,
 					       PRUNING_BITSET * pruned);
 static MATCH_STATUS partition_match_key_range (PRUNING_CONTEXT * pinfo, const KEY_RANGE * range,
 					       PRUNING_BITSET * pruned);
+#endif /* ENABLE_UNUSED_FUNCTION */
 static bool partition_do_regu_variables_match (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * left,
 					       const REGU_VARIABLE * right);
 static bool partition_do_regu_variables_contain (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * left,
@@ -325,18 +325,6 @@ static void
 pruningset_add (PRUNING_BITSET * s, int i)
 {
   s->set[i / BITS_IN_WORD] |= (1 << (i % BITS_IN_WORD));
-}
-
-/*
- * pruningset_remove () - remove an element
- * return : void
- * s (in/out) : PRUNING_BITSET object
- * i (in)     : element to remove
- */
-static void
-pruningset_remove (PRUNING_BITSET * s, int i)
-{
-  s->set[i / BITS_IN_WORD] &= ~(1 << (i % BITS_IN_WORD));
 }
 
 /*
@@ -3733,6 +3721,7 @@ partition_do_regu_variables_contain (PRUNING_CONTEXT * pinfo, const REGU_VARIABL
     }
 }
 
+#if defined (ENABLE_UNUSED_FUNCTION)
 /*
  * partition_match_key_range () - perform pruning using a key_range
  * return : pruned list
@@ -3918,6 +3907,7 @@ partition_match_index_key (PRUNING_CONTEXT * pinfo, const KEY_INFO * key, RANGE_
 
   return status;
 }
+#endif /* ENABLE_UNUSED_FUNCTION */
 
 /*
  * partition_init_pruning_context () - initialize pruning context
@@ -4471,61 +4461,6 @@ partition_get_attribute_id (REGU_VARIABLE * var)
     }
 
   return attr_id;
-}
-
-/*
- * partition_get_position_in_key () - get the position of the partition column
- *				      in a multicolumn key
- * return : error code or NO_ERROR
- * pinfo (in) : pruning context
- * btid (in) : btid for which to get the position
- */
-static int
-partition_get_position_in_key (PRUNING_CONTEXT * pinfo, BTID * btid)
-{
-  int i = 0;
-  int error = NO_ERROR;
-  ATTR_ID part_attr_id = -1;
-  ATTR_ID *keys = NULL;
-  int key_count = 0;
-
-  pinfo->attr_position = -1;
-
-  if (pinfo->partition_pred->func_regu->type != TYPE_ATTR_ID)
-    {
-      /* In the case of index keys, we will only apply pruning if the partition expression is actually an attribute.
-       * This is because we will not have expressions in the index key, only attributes (except for function and filter
-       * indexes which are not handled yet) */
-      pinfo->attr_position = -1;
-      return NO_ERROR;
-    }
-
-  part_attr_id = pinfo->partition_pred->func_regu->value.attr_descr.id;
-
-  error =
-    heap_get_indexinfo_of_btid (pinfo->thread_p, &pinfo->root_oid, btid, NULL, &key_count, &keys, NULL, NULL, NULL);
-  if (error != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return error;
-    }
-
-  for (i = 0; i < key_count; i++)
-    {
-      if (part_attr_id == keys[i])
-	{
-	  /* found the attribute */
-	  pinfo->attr_position = i;
-	  break;
-	}
-    }
-
-  if (keys != NULL)
-    {
-      db_private_free (pinfo->thread_p, keys);
-    }
-
-  return NO_ERROR;
 }
 
 #if defined (ENABLE_UNUSED_FUNCTION)

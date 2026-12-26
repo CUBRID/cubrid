@@ -52,14 +52,13 @@
 #include "object_representation.h"
 #include "db_json.hpp"
 #include "internal_lob_marker.h"
+#include "dbtype.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
-
-#include "dbtype.h"
-// XXX: SHOULD BE THE LAST INCLUDE HEADER
-#include "memory_wrapper.hpp"
 
 #define DB_NUMBER_ZERO	    0
 
@@ -2032,6 +2031,7 @@ coerce_char_to_dbvalue (DB_VALUE * value, char *buf, const int buflen)
   return status;
 }
 
+#if !defined(SERVER_MODE)
 /*
  * DOMAIN ACCESSORS
  */
@@ -2225,6 +2225,7 @@ db_domain_raw_json_schema (const DB_DOMAIN * domain)
 
   return db_json_get_schema_raw_from_validator (domain->json_validator);
 }
+#endif /* !SERVER_MODE */
 
 /*
  * db_string_put_cs_and_collation() - Set the charset and collation.

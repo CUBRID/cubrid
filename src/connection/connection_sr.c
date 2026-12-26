@@ -28,6 +28,7 @@
 #include <io.h>
 #endif
 #include <filesystem>
+#include <type_traits>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -466,10 +467,16 @@ css_init_conn_list (void)
       goto error;
     }
 
+  /* the array is freed without a destructor call */
+  // *INDENT-OFF*
+  static_assert (std::is_trivially_destructible<CSS_CONN_ENTRY>::value, "CSS_CONN_ENTRY needs a destructor call");
+  // *INDENT-ON*
+
   /* initialize all CSS_CONN_ENTRY */
   for (i = 0; i < css_Num_max_conn; i++)
     {
       conn = &css_Conn_array[i];
+      placement_new (conn);
       conn->idx = i;
       err = css_initialize_conn (conn, -1);
       if (err != NO_ERROR)

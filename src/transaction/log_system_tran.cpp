@@ -74,7 +74,7 @@ systdes_retire_tdes (log_tdes *tdes)
     }
 }
 
-log_tdes *
+static log_tdes *
 systdes_claim_tdes ()
 {
   assert (LOG_ISRESTARTED ()); // Recovery should not reuse tdeses

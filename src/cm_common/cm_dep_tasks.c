@@ -40,6 +40,7 @@
 #include "cm_defines.h"
 #include "numeric_opfunc.h"
 #include "perf_monitor.h"
+#include "cnv.h"
 #include "dbi.h"
 #include "utility.h"
 #include "environment_variable.h"
@@ -2337,7 +2338,6 @@ _op_get_value_string (DB_VALUE * value)
   char str_buf[NUMERIC_MAX_STRING_SIZE];
 
   extern int db_get_string_length (const DB_VALUE * value);
-  extern int db_bit_string (const DB_VALUE * the_db_bit, const char *bit_format, char *string, int max_size);
 
   result = (char *) malloc (result_size + 1);
   if (result == NULL)

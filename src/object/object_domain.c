@@ -46,7 +46,6 @@
 #include "arithmetic.h"
 #include "tz_support.h"
 #include "db_date.h"
-#include "mprec.h"
 #include "memory_hash.h"
 #include "porting_inline.hpp"
 #include "set_object.h"
@@ -659,7 +658,9 @@ struct tp_cast_converter
 static TP_DOMAIN_STATUS tp_value_cast_internal (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain,
 						TP_COERCION_MODE coercion_mode, bool do_domain_select,
 						bool preserve_domain, const tp_cast_converter * found = NULL);
+#if !defined (SERVER_MODE)
 static DB_VALUE_COMPARE_RESULT oidcmp (OID * oid1, OID * oid2);
+#endif /* !SERVER_MODE */
 static int tp_domain_match_internal (const TP_DOMAIN * dom1, const TP_DOMAIN * dom2, TP_MATCH exact, bool match_order);
 #if defined(CUBRID_DEBUG)
 static void fprint_domain (FILE * fp, TP_DOMAIN * domain);
@@ -6839,6 +6840,7 @@ tp_value_change_coll_and_codeset (DB_VALUE * src, DB_VALUE * dest, int coll_id, 
  * VALUE COMPARISON
  */
 
+#if !defined (SERVER_MODE)
 /*
  * oidcmp - Compares two OIDs and returns a DB_ style status code.
  *    return: DB_ comparison status code
@@ -6863,6 +6865,7 @@ oidcmp (OID * oid1, OID * oid2)
 
   return DB_EQ;
 }
+#endif /* !SERVER_MODE */
 
 /*
  * tp_more_general_type - compares two type with respect to generality

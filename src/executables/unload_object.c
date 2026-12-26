@@ -480,8 +480,8 @@ static void print_monitoring_info (const char *class_name, int nthreads);
 static int unload_fetchers_start (int nfetchers);
 static void unload_fetchers_stop (void);
 static void unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type, int nfetchers);
-#endif
 static int unload_max_fetchers (int nthreads, int data_format, int max_npages);
+#endif
 static void unload_plan_class (int nthreads, int data_format, int npages, int *nconverters, int *nfetchers);
 
 /*
@@ -1899,6 +1899,7 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
   return error;
 }
 
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 /*
  * unload_max_fetchers () - the most fetchers a class takes, for the connections made at the start
  *    return: 1 when the main client fetches every class
@@ -1933,6 +1934,7 @@ unload_max_fetchers (int nthreads, int data_format, int max_npages)
 
   return MAX (nfetchers, 1);
 }
+#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 
 /*
  * unload_plan_class () - share the threads of -t out for a class
@@ -2367,7 +2369,7 @@ unload_writer_thread (void *param)
 #endif
 }
 
-int
+static int
 print_object_header_for_class (extract_context & ctxt, SM_CLASS * class_ptr, OID * class_oid, TEXT_OUTPUT * obj_out)
 {
   char owner_name[DB_MAX_USER_LENGTH] = { '\0' };

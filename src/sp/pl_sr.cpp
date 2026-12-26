@@ -614,7 +614,6 @@ namespace cubpl
 	error = ping ();
       }
 
-exit:
     ping_response.freemem ();
 
     cv.reset ();

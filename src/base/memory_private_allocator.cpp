@@ -30,7 +30,7 @@
 
 namespace cubmem
 {
-  void
+  static void
   private_block_allocate (block &b, size_t size)
   {
     if (b.ptr == NULL || b.dim == 0)
@@ -62,7 +62,7 @@ namespace cubmem
       }
   }
 
-  void
+  static void
   private_block_deallocate (block &b)
   {
     if (b.ptr != NULL)

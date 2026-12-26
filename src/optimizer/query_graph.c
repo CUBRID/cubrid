@@ -207,7 +207,6 @@ static int get_expr_fcode_rank (FUNC_CODE fcode);
 static int get_operand_rank (PT_NODE * node);
 static int count_classes (PT_NODE * p);
 static QO_CLASS_INFO_ENTRY *grok_classes (QO_ENV * env, PT_NODE * dom_set, QO_CLASS_INFO_ENTRY * info);
-static int qo_data_compare (DB_DATA * data1, DB_DATA * data2, DB_TYPE type);
 static void qo_estimate_statistics (MOP class_mop, CLASS_STATS *);
 
 static void qo_node_free (QO_NODE *);
@@ -7022,111 +7021,6 @@ qo_free_node_index_info (QO_ENV * env, QO_NODE_INDEX * node_indexp)
 
       free_and_init (node_indexp);
     }
-}
-
-/*
- * qo_data_compare () -
- *   return: 1, 0, -1
- *   data1(in):
- *   data2(in):
- *   type(in):
- *
- * Note: This is a simplified function that works with DB_DATA
- *      instead of DB_VALUE, which is the same function of 'qst_data_compare()'.
- */
-static int
-qo_data_compare (DB_DATA * data1, DB_DATA * data2, DB_TYPE type)
-{
-  int result;
-
-  switch (type)
-    {
-    case DB_TYPE_INTEGER:
-      result = (data1->i < data2->i) ? -1 : ((data1->i > data2->i) ? 1 : 0);
-      break;
-    case DB_TYPE_SHORT:
-      result = ((data1->sh < data2->sh) ? -1 : ((data1->sh > data2->sh) ? 1 : 0));
-      break;
-    case DB_TYPE_BIGINT:
-      result = ((data1->bigint < data2->bigint) ? -1 : ((data1->bigint > data2->bigint) ? 1 : 0));
-      break;
-    case DB_TYPE_FLOAT:
-      result = (data1->f < data2->f) ? -1 : ((data1->f > data2->f) ? 1 : 0);
-      break;
-    case DB_TYPE_DOUBLE:
-      result = (data1->d < data2->d) ? -1 : ((data1->d > data2->d) ? 1 : 0);
-      break;
-    case DB_TYPE_DATE:
-      result = ((data1->date < data2->date) ? -1 : ((data1->date > data2->date) ? 1 : 0));
-      break;
-    case DB_TYPE_TIME:
-      result = ((data1->time < data2->time) ? -1 : ((data1->time > data2->time) ? 1 : 0));
-      break;
-
-    case DB_TYPE_TIMESTAMPLTZ:
-    case DB_TYPE_TIMESTAMP:
-      result = ((data1->utime < data2->utime) ? -1 : ((data1->utime > data2->utime) ? 1 : 0));
-      break;
-    case DB_TYPE_TIMESTAMPTZ:
-      result = ((data1->timestamptz.timestamp < data2->timestamptz.timestamp)
-		? -1 : ((data1->timestamptz.timestamp > data2->timestamptz.timestamp) ? 1 : 0));
-      break;
-    case DB_TYPE_DATETIMELTZ:
-    case DB_TYPE_DATETIME:
-      if (data1->datetime.date < data2->datetime.date)
-	{
-	  result = -1;
-	}
-      else if (data1->datetime.date > data2->datetime.date)
-	{
-	  result = 1;
-	}
-      else if (data1->datetime.time < data2->datetime.time)
-	{
-	  result = -1;
-	}
-      else if (data1->datetime.time > data2->datetime.time)
-	{
-	  result = 1;
-	}
-      else
-	{
-	  result = 0;
-	}
-      break;
-    case DB_TYPE_DATETIMETZ:
-      if (data1->datetimetz.datetime.date < data2->datetimetz.datetime.date)
-	{
-	  result = -1;
-	}
-      else if (data1->datetimetz.datetime.date > data2->datetimetz.datetime.date)
-	{
-	  result = 1;
-	}
-      else if (data1->datetimetz.datetime.time < data2->datetimetz.datetime.time)
-	{
-	  result = -1;
-	}
-      else if (data1->datetimetz.datetime.time > data2->datetimetz.datetime.time)
-	{
-	  result = 1;
-	}
-      else
-	{
-	  result = 0;
-	}
-      break;
-    case DB_TYPE_MONETARY:
-      result = ((data1->money.amount < data2->money.amount)
-		? -1 : ((data1->money.amount > data2->money.amount) ? 1 : 0));
-      break;
-    default:
-      /* not numeric type */
-      result = 0;
-      break;
-    }
-
-  return result;
 }
 
 /*

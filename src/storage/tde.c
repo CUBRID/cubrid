@@ -45,6 +45,7 @@
 #include "system_parameter.h"
 #include "boot_sr.h"
 #include "file_io.h"
+#include "xserver_interface.h"
 #endif /* !CS_MODE */
 
 #include "error_manager.h"
@@ -1910,7 +1911,6 @@ tde_dump_mks (int vdes, bool print_value)
     }
   printf ("\n");
 
-exit:
   printf ("The number of keys: %d\n", cnt_valid);
 
 #if !defined(WINDOWS)

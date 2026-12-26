@@ -41,7 +41,6 @@
 #include "numeric_opfunc.h"
 #include "tz_support.h"
 #include "db_date.h"
-#include "mprec.h"
 #include "porting_inline.hpp"
 #include "set_object.h"
 #include "string_opfunc.h"
@@ -155,7 +154,7 @@ tp_double_int_overflow (double number)
 
 template <DB_TYPE DST, typename T>
 static bool
-tp_numeric_overflow (T number)
+tp_numeric_overflow ([[maybe_unused]] T number)
 {
   if constexpr (DST == DB_TYPE_SHORT)
     {
@@ -278,8 +277,8 @@ tp_numeric_from_num (const DB_VALUE *src, DB_VALUE *target)
 
 template <DB_TYPE SRC, DB_TYPE DST, DOMAIN_CONVERT_MODE MODE>
 TP_DOMAIN_STATUS
-tp_value_convert_number (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
-			 date_conversion_error *date_error)
+tp_value_convert_number ([[maybe_unused]] const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+			 [[maybe_unused]] date_conversion_error *date_error)
 {
   static_assert (MODE == DOMAIN_CONVERT_ASSIGN || MODE == DOMAIN_CONVERT_COMPARE || MODE == DOMAIN_CONVERT_OPERAND,
 		 "missing numeric conversion mode");
@@ -289,9 +288,11 @@ tp_value_convert_number (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN 
   static_assert (DST == DB_TYPE_SHORT || DST == DB_TYPE_INTEGER || DST == DB_TYPE_BIGINT || DST == DB_TYPE_FLOAT
 		 || DST == DB_TYPE_DOUBLE || DST == DB_TYPE_MONETARY || DST == DB_TYPE_NUMERIC,
 		 "missing numeric destination cell");
-  constexpr bool integer_target = DST == DB_TYPE_SHORT || DST == DB_TYPE_INTEGER || DST == DB_TYPE_BIGINT;
-  constexpr bool integer_source = SRC == DB_TYPE_SHORT || SRC == DB_TYPE_INTEGER || SRC == DB_TYPE_BIGINT;
-  constexpr bool string_source = SRC == DB_TYPE_CHAR || SRC == DB_TYPE_VARCHAR;
+  [[maybe_unused]] constexpr bool integer_target = DST == DB_TYPE_SHORT || DST == DB_TYPE_INTEGER
+      || DST == DB_TYPE_BIGINT;
+  [[maybe_unused]] constexpr bool integer_source = SRC == DB_TYPE_SHORT || SRC == DB_TYPE_INTEGER
+      || SRC == DB_TYPE_BIGINT;
+  [[maybe_unused]] constexpr bool string_source = SRC == DB_TYPE_CHAR || SRC == DB_TYPE_VARCHAR;
   constexpr bool strict = MODE != DOMAIN_CONVERT_ASSIGN;
 
   if constexpr (DST == DB_TYPE_NUMERIC)
@@ -413,7 +414,7 @@ tp_value_convert_number (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN 
     }
   else
     {
-      const auto number = tp_numeric_value<SRC>::get (src);
+      [[maybe_unused]] const auto number = tp_numeric_value<SRC>::get (src);
       if constexpr (SRC == DST)
 	{
 	  /* Includes the currency field of a MONETARY identity. */

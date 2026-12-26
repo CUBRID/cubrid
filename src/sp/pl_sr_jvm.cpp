@@ -41,6 +41,7 @@
 #include <sstream>
 #include <iterator>
 
+#include "pl_sr_jvm.h"
 #include "pl_file.h"
 #include "pl_comm.h"
 

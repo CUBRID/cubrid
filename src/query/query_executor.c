@@ -8152,9 +8152,18 @@ qexec_gby_px_reader_make (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QEXE
     {
       goto fail;
     }
-  memset ((void *) wr->regu_nodes, 0, n_regu * sizeof (regu_variable_list_node));
-  memset ((void *) wr->hk_nodes, 0, n_hk * sizeof (regu_variable_list_node));
-  memset ((void *) wr->opnd_nodes, 0, n_aggs * sizeof (regu_variable_list_node));
+  for (i = 0; i < n_regu; i++)
+    {
+      placement_new (&wr->regu_nodes[i]);
+    }
+  for (i = 0; i < n_hk; i++)
+    {
+      placement_new (&wr->hk_nodes[i]);
+    }
+  for (i = 0; i < n_aggs; i++)
+    {
+      placement_new (&wr->opnd_nodes[i]);
+    }
   memset ((void *) wr->agg_nodes, 0, n_aggs * sizeof (AGGREGATE_TYPE));
   memset (orig, 0, n_regu * sizeof (DB_VALUE *));
   for (v = 0; v < wr->n_vals; v++)
@@ -8836,7 +8845,6 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   px = (QEXEC_GBY_PX *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_PX));
   if (px != NULL)
     {
-      memset ((void *) px, 0, sizeof (*px));
       placement_new (px);
     }
   if (readers == NULL || px == NULL)
@@ -8910,12 +8918,10 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   /* constructed as soon as allocated, as px is: end: closes and destroys whichever is not NULL */
   if (rows_sec != NULL)
     {
-      memset ((void *) rows_sec, 0, sizeof (*rows_sec));
       placement_new (rows_sec);
     }
   if (partials_sec != NULL)
     {
-      memset ((void *) partials_sec, 0, sizeof (*partials_sec));
       placement_new (partials_sec);
     }
   if (px->pieces == NULL || px->out_rows == NULL || px->out_partials == NULL || px->sort_rows == NULL
@@ -9197,6 +9203,7 @@ qexec_gby_merge_leaf_collapse (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * jo
 				   job->to_sort_partials);
 }
 
+#if defined (SERVER_MODE)
 /*
  * qexec_gby_sort_takes_workers () - whether the GROUP BY sort of a list asks for workers
  *   return: true when the sort would run in parallel, as far as the sizes decide it
@@ -9210,7 +9217,6 @@ qexec_gby_merge_leaf_collapse (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * jo
 static bool
 qexec_gby_sort_takes_workers (const QFILE_LIST_ID * list, int parallelism)
 {
-#if defined (SERVER_MODE)
   int degree;
 
   if (list == NULL || list->tuple_cnt == 0)
@@ -9220,10 +9226,8 @@ qexec_gby_sort_takes_workers (const QFILE_LIST_ID * list, int parallelism)
   degree = (int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::SORT,
 							  (UINT64) list->page_cnt, parallelism);
   return degree >= 2 && list->tuple_cnt >= degree && list->page_cnt >= degree;
-#else /* SERVER_MODE */
-  return false;
-#endif /* SERVER_MODE */
 }
+#endif /* SERVER_MODE */
 
 /*
  * qexec_gby_hash_merge () - finish a hash GROUP BY's leftovers by hashing them (see above)

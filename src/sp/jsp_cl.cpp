@@ -146,7 +146,6 @@ static int check_stored_procedure_modifiable (const char *name, SP_TYPE_ENUM exp
 static int drop_stored_procedure_args (MOP sp_mop);
 static int drop_stored_procedure_code (MOP sp_mop);
 
-static int jsp_default_value_string (PARSER_CONTEXT *parser, PT_NODE *node, std::string &out);
 static int check_execute_authorization (const MOP sp_obj, const DB_AUTH au_type);
 static const char *jsp_pl_call_name (PARSER_CONTEXT *parser, PT_NODE *node);
 

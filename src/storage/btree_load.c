@@ -408,7 +408,6 @@ static int online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, H
 				 PRED_EXPR_WITH_CONTEXT * filter_pred, int *attrs_prefix_length,
 				 HEAP_CACHE_ATTRINFO * attr_info, HEAP_SCANCACHE * scancache, int unique_pk,
 				 int ib_thread_count, TP_DOMAIN * key_type);
-static bool btree_is_worker_pool_logging_true ();
 
 typedef struct
 {
@@ -7970,12 +7969,6 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
     }
 
   return ret;
-}
-
-static bool
-btree_is_worker_pool_logging_true ()
-{
-  return cubthread::is_logging_configured (cubthread::LOG_WORKER_POOL_INDEX_BUILDER);
 }
 
 void

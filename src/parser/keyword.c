@@ -641,7 +641,6 @@ static KEYWORD_RECORD keywords[] = {
 };
 
 static KEYWORD_RECORD *pt_find_keyword (const char *text);
-static int keyword_cmp (const void *k1, const void *k2);
 
 /* Function names must be written in lowercase */
 static FUNCTION_MAP functions[] = {
@@ -944,7 +943,7 @@ find_keyword_tables (T & keywords, T2 & dummy, KEYWORDS_TABLE_SRCH_INFO & info, 
 }
 
 #ifndef NDEBUG
-void
+static void
 verify_test (bool is_keywords, KEYWORDS_TABLE_SRCH_INFO & info)
 {
   int i;

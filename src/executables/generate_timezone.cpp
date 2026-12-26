@@ -26,7 +26,7 @@
 #include <cstring>
 #include <iostream>
 
-void
+static void
 usage (void)
 {
   std::cerr << "gen_timezones incorrect usages; requires two arguments:" << std::endl;

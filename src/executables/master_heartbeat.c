@@ -263,7 +263,6 @@ static void hb_cluster_cleanup (void);
 static void hb_kill_process (pid_t * pids, int count);
 
 /* process command */
-static const char *hb_node_state_string (int nstate);
 static const char *hb_process_state_string (unsigned char ptype, int pstate);
 static const char *hb_ping_result_string (int ping_result);
 
@@ -274,7 +273,6 @@ static void hb_cluster_free_config (HB_CLUSTER_CONFIG * config);
 
 static int hb_help_sprint_processes_info (char *buffer, int max_length);
 static int hb_help_sprint_nodes_info (char *buffer, int max_length);
-static int hb_help_sprint_jobs_info (HB_JOB * jobs, char *buffer, int max_length);
 static int hb_help_sprint_ping_host_info (char *buffer, int max_length);
 static int hb_help_sprint_tcp_ping_host_info (char *buffer, int max_length);
 
@@ -7518,43 +7516,6 @@ hb_help_sprint_processes_info (char *buffer, int max_length)
 		  hb_process_state_string (proc->type, proc->state), hb_process_type_string (proc->type), proc->sfd);
       p += snprintf (p, MAX ((last - p), 0), "      %-30s %-35s\n", proc->exec_path, proc->args);
     }
-
-  p +=
-    snprintf (p, MAX ((last - p), 0),
-	      "==============================" "==================================================\n");
-  p += snprintf (p, MAX ((last - p), 0), "\n");
-
-  return p - buffer;
-}
-
-static int
-hb_help_sprint_jobs_info (HB_JOB * jobs, char *buffer, int max_length)
-{
-  int rv;
-  HB_JOB_ENTRY *job;
-  char *p, *last;
-
-  p = (char *) &buffer[0];
-  last = p + sizeof (buffer);
-
-  p += snprintf (p, MAX ((last - p), 0), "HA Job Info\n");
-  p +=
-    snprintf (p, MAX ((last - p), 0),
-	      "==============================" "==================================================\n");
-  p += snprintf (p, MAX ((last - p), 0), "%-10s %-20s %-20s %-20s\n", "type", "func", "arg", "expire");
-  p +=
-    snprintf (p, MAX ((last - p), 0),
-	      "------------------------------" "--------------------------------------------------\n");
-
-  rv = pthread_mutex_lock (&jobs->lock);
-  for (job = jobs->jobs; job; job = job->next)
-    {
-      p +=
-	snprintf (p, MAX ((last - p), 0), "%-10d %-20p %-20p %-10d.%-10d\n", job->type, (void *) job->func,
-		  (void *) job->arg, (unsigned int) job->expire.tv_sec, (unsigned int) job->expire.tv_usec);
-    }
-
-  pthread_mutex_unlock (&jobs->lock);
 
   p +=
     snprintf (p, MAX ((last - p), 0),

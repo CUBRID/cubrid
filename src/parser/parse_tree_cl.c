@@ -14735,7 +14735,7 @@ pt_print_insert (PARSER_CONTEXT * parser, PT_NODE * p)
   if (parser->flag.is_parsing_static_sql || parser->flag.is_parsing_trigger)
     {
       parser->custom_print |= PT_SUPPRESS_RESOLVED;
-      parser->custom_print & ~PT_PRINT_ALIAS;
+      parser->custom_print &= ~PT_PRINT_ALIAS;
     }
 
   if (p->info.insert.default_values != NULL && (parser->custom_print & PT_PRINT_HOST_VAR_COUNT) == 0)

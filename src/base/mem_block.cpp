@@ -53,7 +53,7 @@ namespace cubmem
     return ptr;
   }
 
-  void
+  static void
   standard_alloc (block &b, size_t size)
   {
     if (b.ptr == NULL || b.dim == 0)
@@ -77,7 +77,7 @@ namespace cubmem
       }
   }
 
-  void
+  static void
   standard_dealloc (block &b)
   {
     delete [] b.ptr;
@@ -87,7 +87,7 @@ namespace cubmem
 
   const block_allocator STANDARD_BLOCK_ALLOCATOR { standard_alloc, standard_dealloc };
 
-  void
+  static void
   exponential_standard_alloc (block &b, size_t size)
   {
     if (b.ptr == NULL || b.dim == 0)
@@ -122,7 +122,7 @@ namespace cubmem
     std::bind (standard_dealloc, std::placeholders::_1)
   };
 
-  void
+  static void
   cstyle_alloc (block &b, size_t size)
   {
     if (b.ptr == NULL)
@@ -139,7 +139,7 @@ namespace cubmem
       }
   }
 
-  void
+  static void
   cstyle_dealloc (block &b)
   {
     if (b.ptr != NULL)

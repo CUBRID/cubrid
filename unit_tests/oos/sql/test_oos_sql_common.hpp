@@ -94,7 +94,7 @@ class SqlServerEnv : public ::testing::Environment
 // ============================================================================
 
 // Execute a SQL statement, discard results. Returns error code or affected row count.
-static int
+inline int
 exec_sql (const char *sql)
 {
   DB_QUERY_RESULT *result = nullptr;
@@ -110,7 +110,7 @@ exec_sql (const char *sql)
 }
 
 // Execute a SQL statement, keep the result handle.
-static int
+inline int
 exec_sql_with_result (const char *sql, DB_QUERY_RESULT **result)
 {
   DB_QUERY_ERROR query_error;
@@ -118,7 +118,7 @@ exec_sql_with_result (const char *sql, DB_QUERY_RESULT **result)
 }
 
 // Fetch a single integer from a single-row, single-column SELECT.
-static int
+inline int
 fetch_single_int (const char *sql, int *out_val)
 {
   DB_QUERY_RESULT *result = nullptr;
@@ -182,7 +182,7 @@ fetch_single_int (const char *sql, int *out_val)
 #if defined(SA_MODE)
 // Get the OOS VFID for a given table name. Returns true on success.
 // SA_MODE only — requires server-side heap/file APIs.
-static bool
+inline bool
 get_oos_vfid_for_table (const char *table_name, VFID *oos_vfid_out)
 {
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
@@ -212,7 +212,7 @@ get_oos_vfid_for_table (const char *table_name, VFID *oos_vfid_out)
 
 // Get the number of user pages in the OOS file for a given table.
 // Returns -1 on failure. SA_MODE only.
-static int
+inline int
 get_oos_page_count (const char *table_name)
 {
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
@@ -234,7 +234,7 @@ get_oos_page_count (const char *table_name)
 }
 
 // Return true if a table has created its lazy OOS file. SA_MODE only.
-static bool
+inline bool
 table_has_oos_file (const char *table_name)
 {
   VFID oos_vfid;

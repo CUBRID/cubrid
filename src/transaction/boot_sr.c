@@ -62,6 +62,7 @@
 #include "databases_file.h"
 #include "language_support.h"
 #include "message_catalog.h"
+#include "network_interface_sr.h"
 #include "perf_monitor.h"
 #include "porting_inline.hpp"
 #include "set_object.h"
@@ -223,8 +224,6 @@ static INTL_CODESET boot_get_db_charset_from_header (THREAD_ENTRY * thread_p, co
 STATIC_INLINE int boot_db_parm_update_heap (THREAD_ENTRY * thread_p) __attribute__ ((ALWAYS_INLINE));
 
 static int boot_after_copydb (THREAD_ENTRY * thread_p);
-
-static int boot_generate_tde_keys (THREAD_ENTRY * thread_p);
 
 /*
  * bo_server) -set server's status, UP or DOWN
@@ -2147,6 +2146,7 @@ boot_memory_trim_execute (void)
 #endif /* SERVER_MODE */
 // *INDENT-ON*
 
+#if defined (SERVER_MODE)
 /*
  * boot_tune_memory_allocator () - CBRD-28844: bound the malloc arenas by malloc_arena_max
  *
@@ -2160,15 +2160,16 @@ boot_memory_trim_execute (void)
 static void
 boot_tune_memory_allocator (void)
 {
-#if defined (SERVER_MODE) && defined (__GLIBC__)
+#if defined (__GLIBC__)
   int arena_max = prm_get_integer_value (PRM_ID_MALLOC_ARENA_MAX);
 
   if (arena_max > 0)
     {
       (void) mallopt (M_ARENA_MAX, arena_max);
     }
-#endif /* SERVER_MODE && __GLIBC__ */
+#endif /* __GLIBC__ */
 }
+#endif /* SERVER_MODE */
 
 /*
  * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, which every

@@ -39,6 +39,7 @@
 #include <new>
 #include <stdio.h>
 #include <string.h>
+#include <type_traits>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -142,6 +143,34 @@ or_free_auto_increment (OR_ATTRIBUTE * att)
     {
       free_and_init (serial_name);
     }
+}
+
+/* or_free_classrep () frees these arrays without a destructor call */
+// *INDENT-OFF*
+static_assert (std::is_trivially_destructible<OR_ATTRIBUTE>::value, "OR_ATTRIBUTE needs a destructor call");
+static_assert (std::is_trivially_destructible<OR_INDEX>::value, "OR_INDEX needs a destructor call");
+// *INDENT-ON*
+
+/*
+ * or_alloc_attributes () - allocate and construct an array of attributes
+ *   return: array of attributes or NULL
+ *   count(in): number of attributes
+ */
+static OR_ATTRIBUTE *
+or_alloc_attributes (int count)
+{
+  OR_ATTRIBUTE *attributes = (OR_ATTRIBUTE *) malloc (sizeof (OR_ATTRIBUTE) * count);
+  int i;
+
+  if (attributes != NULL)
+    {
+      for (i = 0; i < count; i++)
+	{
+	  placement_new (&attributes[i]);
+	}
+    }
+
+  return attributes;
 }
 
 #if defined (ENABLE_UNUSED_FUNCTION)
@@ -785,7 +814,7 @@ or_class_tde_algorithm (RECDES * record, TDE_ALGORITHM * tde_algo)
   *(int *) tde_algo = OR_GET_INT (ptr + ORC_CLASS_TDE_ALGORITHM);
 }
 
-void
+static void
 or_class_flags (RECDES * record, int *flags)
 {
   char *ptr;
@@ -2352,8 +2381,10 @@ or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_INDEX) * n_btids);
 	  return;
 	}
-      /* all zero is also the "not computed" value of repl_key_digest and midxkey_domain, lock-free atomic words */
-      memset ((void *) rep->indexes, 0, sizeof (OR_INDEX) * n_btids);
+      for (i = 0; i < n_btids; i++)
+	{
+	  placement_new (&rep->indexes[i]);
+	}
     }
 
   /* Now extract the unique and index BTIDs from the property list and install them into the class and attribute
@@ -2454,7 +2485,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 
   if (rep->n_attributes > 0)
     {
-      rep->attributes = (OR_ATTRIBUTE *) calloc (rep->n_attributes, sizeof (OR_ATTRIBUTE));
+      rep->attributes = or_alloc_attributes (rep->n_attributes);
       if (rep->attributes == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2465,7 +2496,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 
   if (rep->n_shared_attrs > 0)
     {
-      rep->shared_attrs = (OR_ATTRIBUTE *) calloc (rep->n_shared_attrs, sizeof (OR_ATTRIBUTE));
+      rep->shared_attrs = or_alloc_attributes (rep->n_shared_attrs);
       if (rep->shared_attrs == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2476,7 +2507,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 
   if (rep->n_class_attrs > 0)
     {
-      rep->class_attrs = (OR_ATTRIBUTE *) calloc (rep->n_class_attrs, sizeof (OR_ATTRIBUTE));
+      rep->class_attrs = or_alloc_attributes (rep->n_class_attrs);
       if (rep->class_attrs == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2566,9 +2597,6 @@ or_get_current_representation (RECDES * record, int do_indexes)
       OR_GET_OID (ptr + ORC_ATT_CLASS_OFFSET, &oid);
       att->classoid = oid;
 
-      att->auto_increment.serial_obj = oid_Null_oid;
-      att->auto_increment.serial_name = NULL;
-      att->auto_increment.cached_num = -1;
       /* get the btree index id if an index has been assigned */
       or_get_att_index (ptr + ORC_ATT_INDEX_OFFSET, &att->index);
 
@@ -2975,7 +3003,7 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
       return rep;
     }
 
-  rep->attributes = (OR_ATTRIBUTE *) calloc (rep->n_attributes, sizeof (OR_ATTRIBUTE));
+  rep->attributes = or_alloc_attributes (rep->n_attributes);
   if (rep->attributes == NULL)
     {
       free_and_init (rep);
@@ -3172,7 +3200,7 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
 	  continue;
 	}
 
-      rep->attributes = (OR_ATTRIBUTE *) calloc (rep->n_attributes, sizeof (OR_ATTRIBUTE));
+      rep->attributes = or_alloc_attributes (rep->n_attributes);
       if (rep->attributes == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

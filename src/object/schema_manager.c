@@ -81,6 +81,10 @@
 #include "object_accessor.h"
 #include "boot_cl.h"
 
+#if !defined(WINDOWS)
+#include <nlist.h>
+#endif /* !WINDOWS */
+
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
@@ -229,10 +233,6 @@ static const char *method_file_extension = ".o";
 #else /* WINDOWS */
 #error "Unknown machine type."
 #endif /* WINDOWS */
-
-#if !defined(WINDOWS)
-#include <nlist.h>
-#endif /* !WINDOWS */
 
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 const char TEXT_CONSTRAINT_PREFIX[] = "#text_";
@@ -4356,7 +4356,7 @@ sm_update_statistics (MOP classop, bool with_fullscan, struct class_attr_ndv *pr
  *       when it is requested during other processing, such as
  *       "alter table ...." or "create index ...".
  */
-int
+static int
 sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
 {
   int error = NO_ERROR, is_class = 0;
