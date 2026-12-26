@@ -5606,7 +5606,7 @@ add_hint (QO_ENV * env, PT_NODE * tree)
 {
   PT_HINT_ENUM hint;
   int i, j, k;
-  QO_NODE *node, *p_node;
+  QO_NODE *node, *p_node = NULL;
   PT_NODE *arg, *p_arg, *spec, *p_spec;
   int last_ordered_idx = 0;
 

@@ -46,6 +46,7 @@
 #include "resources.hpp"
 
 #include <cassert>
+#include <limits>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -91,7 +92,9 @@ namespace cubthread
 
     m_available_entries_count = m_max_threads;
 
-    m_all_entries = new entry[m_max_threads];
+    // entry::index is an int. The cast tells GCC 14 that the array size cannot overflow (-Walloc-size-larger-than)
+    assert (m_max_threads < (std::size_t) std::numeric_limits<int>::max ());
+    m_all_entries = new entry[static_cast<unsigned int> (m_max_threads)];
     m_entry_dispatcher = new entry_dispatcher (m_all_entries, m_max_threads);
 #endif // not SA_MODE = SERVER_MODE
   }

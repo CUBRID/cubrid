@@ -1679,10 +1679,8 @@ or_unpack_oid_array (char *ptr, int n, OID ** oids)
  *    hfid(in): HFID value
  */
 char *
-or_pack_hfid (const char *ptr, const HFID * hfid)
+or_pack_hfid (char *ptr, const HFID * hfid)
 {
-  char *new_;
-
   ASSERT_ALIGN (ptr, INT_ALIGNMENT);
 
   if (hfid != NULL)
@@ -1694,9 +1692,7 @@ or_pack_hfid (const char *ptr, const HFID * hfid)
       OR_PUT_NULL_HFID (ptr);
     }
 
-  /* kludge, need to have all of these accept and return const args */
-  new_ = (char *) ptr + OR_HFID_SIZE;
-  return new_;
+  return ptr + OR_HFID_SIZE;
 }
 
 /*
@@ -6365,7 +6361,7 @@ or_unpack_spacedb (char *ptr, SPACEDB_ALL * all, SPACEDB_ONEVOL ** vols, SPACEDB
 	    {
 	      return NULL;
 	    }
-	  strncpy ((*vols)[iter_vol].name, volname, DB_MAX_PATH_LENGTH);
+	  strncpy_bufsize ((*vols)[iter_vol].name, volname);
 	}
     }
 

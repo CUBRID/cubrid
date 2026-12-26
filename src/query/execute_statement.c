@@ -17899,7 +17899,7 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   PARSER_CONTEXT context;
   int i, sub_idx, var_count;
   PT_NODE *hv, *save_next = NULL;
-  PT_NODE **host_var_p, *prev;
+  PT_NODE **host_var_p = NULL, *prev;
   PT_MISC_TYPE save_flag;
 #if !defined (NDEBUG)
   /* the heads of parser's lists that context appends to, to check below that parser's own lists stay as they were */
