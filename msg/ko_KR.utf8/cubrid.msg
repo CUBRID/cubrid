@@ -1800,6 +1800,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 142 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
 143 잘못된 형식의 create package 구문입니다.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
 144 END 와 짝이 맞는 BEGIN, IF, LOOP, CASE 가 없습니다.
+145 잘못된 형식의 create package body 구문입니다.\n  CREATE [OR REPLACE] PACKAGE BODY [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>]
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다

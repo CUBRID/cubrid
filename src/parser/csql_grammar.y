@@ -606,6 +606,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <boolean> opt_cascade_constraints
 %type <number> plcsql_text
 %type <number> opt_body
+%type <number> opt_pkg_body
 %type <number> opt_replace
 %type <number> system_object
 %type <number> on_system_object
@@ -3071,7 +3072,7 @@ create_stmt
                   expecting_pkg_plcsql_text = 1;
 		  push_msg(MSGCAT_SYNTAX_INVALID_CREATE_PACKAGE);
                 }
-          opt_body                                      /* 5 */
+          opt_pkg_body                                  /* 5 */
 	  package_name_without_dot                      /* 6 */
 	  opt_pkg_authid                                /* 7 */
 	  is_or_as plcsql_text                          /* 8, 9 */
@@ -3500,6 +3501,20 @@ opt_body
 		}}
 	| BODY
 		{{
+			$$ = 1;
+		}}
+	;
+
+opt_pkg_body
+	: /* empty */
+		{{
+			$$ = 0;
+		}}
+	| BODY
+		{{
+			// CREATE PACKAGE pushed the message for a specification before the parser could tell the two apart
+			pop_msg ();
+			push_msg (MSGCAT_SYNTAX_INVALID_CREATE_PACKAGE_BODY);
 			$$ = 1;
 		}}
 	;
