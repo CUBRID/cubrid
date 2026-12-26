@@ -141,6 +141,7 @@
 #define LA_NUM_DELAY_HISTORY                    10
 #define LA_MAX_TOLERABLE_DELAY                  2
 #define LA_REINIT_COMMIT_INTERVAL               10
+#define LA_OWNER_RECORD_RETRY_INTERVAL          60
 
 #define LA_WS_CULL_MOPS_PER_APPLY               (100000)
 #define LA_WS_CULL_MOPS_INTERVAL                (180)
@@ -436,6 +437,8 @@ struct la_info
   /* file lock */
   int log_path_lockf_vdes;
   int db_lockf_vdes;
+  bool is_owner_record_checked;	/* whether a db lock owner record left by a previous process is checked */
+  time_t owner_record_check_time;
 
   /* read by the workers for each item; apart from num_unflushed and the counters the coordinator adds at each retire */
   /* *INDENT-OFF* */
@@ -909,6 +912,7 @@ static int la_check_duplicated (const char *logpath, const char *dbname, int *lo
 static int la_lock_dbname (int *lockf_vdes, char *db_name, char *log_path);
 static int la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER * stale_hdr,
 			     bool * ended_stale);
+static void la_clear_stale_dbname_owner (void);
 
 static void la_shutdown (void);
 
@@ -12789,6 +12793,64 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER *
   return error;
 }
 
+/*
+ * la_clear_stale_dbname_owner () - Clear the database lock owner record that a previous applylogdb process of this
+ *                                  log path left behind
+ *   return: none
+ *
+ * Note: The caller has checked that every replication log of this log path has been applied and that the master of
+ *       this log path is not active. While this process holds la_Info.db_lockf_vdes, la_unlock_dbname clears its own
+ *       record when it gives the descriptor up, except in la_shutdown that keeps the record.
+ *       So a record of this log path found without the descriptor was left by a previous process.
+ *       Nobody else clears it, and the applylogdb of another log path would wait for it forever.
+ *       The record is checked once after each la_init. If the check fails, including when another process holds the
+ *       lock file at that moment, it is checked again the next time this applier is done, but not before
+ *       LA_OWNER_RECORD_RETRY_INTERVAL has passed.
+ */
+static void
+la_clear_stale_dbname_owner (void)
+{
+  int error;
+  int owner_pid;
+  bool cleared;
+  time_t now;
+  char buffer[LINE_MAX];
+
+  if (la_Info.db_lockf_vdes != NULL_VOLDES || la_Info.is_owner_record_checked == true)
+    {
+      return;
+    }
+
+  now = time (NULL);
+  if (now - la_Info.owner_record_check_time < LA_OWNER_RECORD_RETRY_INTERVAL)
+    {
+      return;
+    }
+  la_Info.owner_record_check_time = now;
+
+  error = fileio_clear_la_dbname_owner (la_slave_db_name, la_Info.log_path, &owner_pid, &cleared);
+  if (error != NO_ERROR)
+    {
+      /* try again later */
+      return;
+    }
+
+  la_Info.is_owner_record_checked = true;
+
+  if (cleared == true)
+    {
+      snprintf_dots_truncate (buffer, sizeof (buffer) - 1,
+			      "cleared the database lock owner record of %s left by the previous applylogdb process %d",
+			      la_Info.log_path, owner_pid);
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+
+      /* Unlike la_unlock_dbname () with clear_owner, do not wait here: the applylogdb of another log path retries every
+       * 3 s, and this one takes the lock again only when it has something to apply. A wait would hold back applying,
+       * and leave a stale done in the slave server, if the master of this log path becomes active meanwhile. */
+      la_Info.is_role_changed = false;
+    }
+}
+
 static void
 la_init (const char *log_path, const int max_mem_size)
 {
@@ -14512,6 +14574,8 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      && (final_log_hdr.ha_server_state != HA_SERVER_STATE_TO_BE_STANDBY))
 	    {
 	      /* if there's no replication log to be applied, we should release dbname lock */
+	      la_clear_stale_dbname_owner ();
+
 	      clear_owner = true;
 	      error =
 		la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, &stale_hdr, &ended_stale);
@@ -15478,6 +15542,9 @@ la_dump_la_info (FILE * out)
 
   fprintf (out, "%*s\"log_path_lockf_vdes\": %d,\n", indent + 2, "", info->log_path_lockf_vdes);
   fprintf (out, "%*s\"db_lockf_vdes\": %d,\n", indent + 2, "", info->db_lockf_vdes);
+  fprintf (out, "%*s\"is_owner_record_checked\": %s,\n", indent + 2, "",
+	   info->is_owner_record_checked ? "true" : "false");
+  fprintf (out, "%*s\"owner_record_check_time\": %ld,\n", indent + 2, "", (long) info->owner_record_check_time);
 
   la_dump_repl_filter (out, &info->repl_filter, indent + 2);
   fprintf (out, ",\n");
