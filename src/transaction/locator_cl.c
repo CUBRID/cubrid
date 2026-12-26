@@ -5896,12 +5896,6 @@ locator_remove_class (MOP class_mop)
   insts_hfid = sm_ch_heap (class_obj);
   if (insts_hfid->vfid.fileid != NULL_FILEID)
     {
-      error_code = heap_destroy_newly_created (insts_hfid, &class_mop->oid_info.oid);
-      if (error_code != NO_ERROR)
-	{
-	  goto error;
-	}
-
       au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_NONE);
 
       for (int i = 0; i < class_->att_count; i++)
@@ -5917,12 +5911,21 @@ locator_remove_class (MOP class_mop)
 
       if (lob_attr_exist)
 	{
+	  /* Postpone the removal of the LOB directories before the destroy of the heap. The name of a directory is made
+	   * of the HFID, and another transaction can get the same HFID for a new table as soon as the heap is destroyed.
+	   * Removed after that, the directories could hold the files that the new table committed. */
 	  attrid_arr[0] = -1;
 	  error_code = locator_lob_create_or_remove_dir (insts_hfid, NULL, attrid_arr, 1);
 	  if (error_code != NO_ERROR)
 	    {
 	      goto error;
 	    }
+	}
+
+      error_code = heap_destroy_newly_created (insts_hfid, &class_mop->oid_info.oid);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
 	}
     }
 

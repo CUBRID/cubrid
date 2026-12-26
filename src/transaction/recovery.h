@@ -210,7 +210,6 @@ typedef enum
   RVOOS_UPDATE_DROP_POSTPONE = 143,	/* logical postpone: append RVOOS_NOTIFY_VACUUM once an UPDATE commits */
   RVREPL_OOS_REUSE = 144,	/* OOS replication marker: the UPDATE reused this column's chain */
   RVHF_SERIAL_DDL_UPDATE_UNDO = 145,
-
   RVHF_BESTSPACE_MAP_INIT = 146,
   RVHF_BESTSPACE_MAP_LINK = 147,
   RVBT_2PC_UNIQUE_STATS = 148,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
@@ -221,7 +220,10 @@ typedef enum
    * FILE_INTERNAL_LOB as the replica-side destination. Append-only on-disk value. */
   RVREPL_INTERNAL_LOB_INSERT = 151,
 
-  RV_LAST_LOGID = RVREPL_INTERNAL_LOB_INSERT,
+  RVES_DELETE_POSTPONE = 152,	/* logical postpone: notify vacuum of a committed file once the deleter commits */
+  RVES_NOTIFY_VACUUM_COMMITTED = 153,	/* RVES_NOTIFY_VACUUM appended by the postpone, under the deleter's MVCCID */
+
+  RV_LAST_LOGID = RVES_NOTIFY_VACUUM_COMMITTED,
 
   RV_NOT_DEFINED = 999
 } LOG_RCVINDEX;
@@ -312,6 +314,7 @@ extern void rv_check_rvfuns (void);
   ((idx) == RVBT_MVCC_NOTIFY_VACUUM \
    || (idx) == RVES_NOTIFY_VACUUM \
    || (idx) == RVOOS_NOTIFY_VACUUM \
+   || (idx) == RVES_NOTIFY_VACUUM_COMMITTED \
    || (idx) == RVPGBUF_INIT_NEW_PAGE)
 
 #define RCV_IS_LOGICAL_LOG(vpid, idx) \
@@ -328,6 +331,7 @@ extern void rv_check_rvfuns (void);
    || RCV_IS_NOTHING_TO_UNDO (idx) \
    || (idx) == RVOOS_RECLAIM_POSTPONE \
    || (idx) == RVOOS_UPDATE_DROP_POSTPONE \
+   || (idx) == RVES_DELETE_POSTPONE \
    || (idx) == RVHF_MARK_DELETED \
    || (idx) == RVFL_TRACKER_HEAP_REUSE \
    || (idx) == RVFL_TRACKER_UNREGISTER)

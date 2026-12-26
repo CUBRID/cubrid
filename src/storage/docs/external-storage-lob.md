@@ -44,6 +44,7 @@ Declared in `es.h`:
 - `es_create_file()`
 - `es_write_file()`, `es_read_file()`
 - `es_delete_file()`
+- `es_delete_file_if_exists()`
 - `es_copy_file()`, `es_copy_file_with_prefix()`
 - `es_rename_file()`, `es_move_file_with_prefix()`
 - `es_get_file_size()`
@@ -62,7 +63,7 @@ Start at:
 - `es_posix_init()`, `es_posix_final()`
 - `xes_posix_create_file()`
 - `xes_posix_write_file()`, `xes_posix_read_file()`
-- `xes_posix_delete_file()`
+- `xes_posix_delete_file()`, `xes_posix_delete_file_if_exists()`
 - `xes_posix_copy_file()`, `xes_posix_copy_file_with_prefix()`
 - `xes_posix_rename_file()`, `xes_posix_move_file_with_prefix()`
 - `xes_posix_get_file_size()`
@@ -88,14 +89,22 @@ OWFS maintains backend connection handles behind a mutex and parses path tokens 
 
 [elo.c](../../object/elo.c), [lob_locator.cpp](../../object/lob_locator.cpp), and the transaction locator state track
 transactional creates, deletes, and renames through commit, abort, and savepoint rollback. The raw `es_*` operations
-do not provide that transaction protocol. At server commit, `LOB_PERMANENT_DELETED` cleanup notifies vacuum; standalone
-deletes the file directly. A savepoint or statement rollback forgets a `LOB_TRANSIENT_DELETED` entry made after the
-savepoint without deleting the file, because the rollback restores the row that refers to it. When a row binds such a
-locator again after a savepoint, the entry keeps the deletion as its bottom state, so that a rollback to that savepoint
-brings back the deletion and a whole rollback keeps the file. Deleting it again keeps `LOB_TRANSIENT_DELETED`, so that
-no later binding renames a file that a restored row refers to. Preserve the locator
-states, this rule, and rollback name restoration in
-`tx_lob_locator_clear()` in [transaction_transient.cpp](../../transaction/transaction_transient.cpp).
+do not provide that transaction protocol. At server commit, `LOB_PERMANENT_DELETED` cleanup notifies vacuum. A
+`LOB_TRANSIENT_DELETED` file (committed by an earlier transaction) is not deleted at commit: a postpone
+(`RVES_DELETE_POSTPONE`) appends `RVES_NOTIFY_VACUUM_COMMITTED` under the deleter's MVCCID after
+`LOG_COMMIT_WITH_POSTPONE`, and vacuum deletes the file once that record is on disk and no snapshot sees the old row;
+standalone deletes it once the commit is on disk. Vacuum deletes both kinds with `es_delete_file_if_exists()`: a DDL
+that dropped the LOB directory of the class meanwhile, or a restart that runs the delete again, already removed the
+file. A savepoint or statement rollback forgets a `LOB_TRANSIENT_DELETED` entry made after the savepoint without
+deleting the file, because the rollback restores the row that refers to it. When a row binds such a locator again
+after a savepoint, the entry keeps the deletion as its bottom state, so that a rollback to that savepoint brings back
+the deletion and a whole rollback keeps the file. Deleting it again keeps `LOB_TRANSIENT_DELETED`, so that no later
+binding renames a file that a restored row refers to. Preserve the locator states, this rule, and rollback name
+restoration in
+`tx_lob_locator_clear()` in [transaction_transient.cpp](../../transaction/transaction_transient.cpp), which decides
+which entry is deleted when. The postpone is logged (`vacuum_log_es_delete_postpone()`) and run
+(`vacuum_rv_es_delete_on_postpone()`, including the standalone delete) in [vacuum.c](../../query/vacuum.c), which also
+consumes the notifications (`vacuum_process_log_block()`).
 
 ## Gotchas
 
@@ -105,3 +114,8 @@ states, this rule, and rollback name restoration in
   semantics.
 - URI creation/copy/rename operations must keep locator strings valid for object-layer LOB code.
 - Where OWFS is built, keep its disabled-backend stubs in sync with declarations.
+- The server initializes external storage (`es_init()` in `boot_restart_server()`) before restart recovery, because
+  recovery runs the LOB file and directory deletes of the postpones and undos it finishes. A directory delete that fails
+  during recovery leaves the directory and only raises a notification (`heap_rv_lob_remove_dir()`).
+  A restore from a backup initializes it after the recovery instead: the backup has no LOB files, so the recovery to an
+  older point must not delete the current ones. The files and directories it skips stay on disk.

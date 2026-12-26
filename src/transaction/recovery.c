@@ -975,7 +975,18 @@ struct rvfun RV_fun[] = {
    NULL,
    NULL,
    NULL,
-   repl_data_insert_log_dump}
+   repl_data_insert_log_dump},
+  {RVES_DELETE_POSTPONE,
+   "RVES_DELETE_POSTPONE",
+   NULL,
+   vacuum_rv_es_delete_on_postpone,
+   NULL,
+   log_rv_dump_hexa},
+  {RVES_NOTIFY_VACUUM_COMMITTED,
+   "RVES_NOTIFY_VACUUM_COMMITTED",
+   vacuum_rv_es_nop,
+   vacuum_rv_es_nop,
+   NULL, NULL}
 };
 
 /*
