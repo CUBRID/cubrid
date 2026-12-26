@@ -4318,6 +4318,10 @@ fileio_write_pages (THREAD_ENTRY * thread_p, int vol_fd, char *io_pages_p, PAGEI
 	    case EOVERFLOW:
 	      return NULL;
 #endif /* !WINDOWS */
+	    case ENOSPC:
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE_OUT_OF_SPACE, 2, page_id,
+		      fileio_get_volume_label_by_fd (vol_fd, PEEK));
+	      return NULL;
 	    default:
 	      {
 		er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 2, page_id,
