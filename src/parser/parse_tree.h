@@ -4588,6 +4588,10 @@ struct parser_context
     unsigned print_dblink_src_as_written:1;	/* print a remote table a statement reads as
 						 * <table>@<server>, not as the derived table it is rewritten
 						 * into: the text of a trigger, which is compiled again */
+    unsigned read_blob_clob_as_external:1;	/* CBRD-28540: BLOB, CLOB and their functions are those of a version
+						 * before CBRD-26929: the grammar makes BFILE, CFILE and theirs.
+						 * loaddb sets it for a file without UNLOADDB_INTERNAL_LOB_MARK */
+    unsigned has_blob_clob_as_external:1;	/* the grammar did so in the statement being parsed */
   } flag;
 };
 
