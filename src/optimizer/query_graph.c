@@ -169,6 +169,7 @@ static QO_SEGMENT *qo_insert_segment (QO_NODE * head, QO_NODE * tail, PT_NODE * 
 				      const char *expr_str);
 static QO_SEGMENT *qo_join_segment (QO_NODE * head, QO_NODE * tail, PT_NODE * name, QO_ENV * env);
 static PT_NODE *qo_add_final_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+static PT_NODE *qo_add_output_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static QO_TERM *qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env);
 static void qo_add_dep_term (QO_NODE * derived_node, BITSET * depend_nodes, BITSET * depend_segs, QO_ENV * env);
 static QO_TERM *qo_add_dummy_join_term (QO_ENV * env, QO_NODE * p_node, QO_NODE * on_node);
@@ -749,7 +750,7 @@ qo_optimize_helper (QO_ENV * env)
 
   bitset_delset (&nodeset);
 
-  (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_add_final_segment, &local_env, pt_continue_walk,
+  (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_add_output_segment, &local_env, pt_continue_walk,
 			   NULL);
   (void) parser_walk_tree (parser, tree->info.query.q.select.group_by, qo_add_final_segment, &local_env,
 			   pt_continue_walk, NULL);
@@ -1957,6 +1958,43 @@ qo_add_final_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
       (void) set_seg_node (tree->info.dot.arg2, env, &env->final_segs);
       *continue_walk = PT_LIST_WALK;
     }
+
+  return tree;			/* don't alter tree structure */
+}
+
+/*
+ * qo_add_output_segment () - qo_add_final_segment () for the SELECT list
+ *   return: PT_NODE *
+ *   parser(in): parser environment
+ *   tree(in): tree to walk
+ *   arg(in):
+ *   continue_walk(in):
+ *
+ * Note: Nothing estimates a selectivity with a column of the SELECT list, so its histogram is not loaded
+ *      (qo_seg_load_histogram ()): the copy of each would stay in the parser until the statement is closed.
+ */
+static PT_NODE *
+qo_add_output_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  QO_ENV *env = *(QO_ENV **) arg;
+  PT_NODE *attr, *entity;
+  QO_NODE *node;
+  QO_SEGMENT *seg;
+
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (tree->node_type != PT_NAME && tree->node_type != PT_DOT_)
+    {
+      return tree;
+    }
+
+  attr = (tree->node_type == PT_DOT_) ? tree->info.dot.arg2 : tree;
+  node = lookup_node (attr, env, &entity);
+  if (node != NULL && (seg = lookup_seg (node, attr, env)) != NULL)
+    {
+      bitset_add (&env->final_segs, QO_SEG_IDX (seg));
+    }
+  *continue_walk = PT_LIST_WALK;
 
   return tree;			/* don't alter tree structure */
 }
@@ -3873,6 +3911,7 @@ set_seg_node (PT_NODE * attr, QO_ENV * env, BITSET * bitset)
        */
       if (attr->node_type == PT_NAME)
 	{
+	  qo_seg_load_histogram (env, seg);
 	  attr->info.name.histogram = seg->pt_node->info.name.histogram;
 	  attr->info.name.null_frequency = seg->pt_node->info.name.null_frequency;
 	}
@@ -6209,6 +6248,10 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
       return NULL;
     }
 
+  attr_infop->hist_class = NULL;
+  attr_infop->hist_attr_id = -1;
+  attr_infop->prev_histogram = NULL;
+
   cum_statsp = &attr_infop->cum_stats;
   cum_statsp->type = pt_type_enum_to_db (QO_SEG_PT_NODE (seg)->type_enum);
   cum_statsp->valid_limits = false;
@@ -6449,6 +6492,45 @@ qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src, DB_VALUE * pre
 }
 
 /*
+ * qo_seg_load_histogram () - put the histogram of a segment's column on the segment's name
+ *   return: nothing
+ *   env(in): optimizer environment
+ *   seg(in): segment
+ *
+ * Note: Every reader of a histogram must come through here first; without it the column looks like one that has no
+ *	 histogram.  The blob is looked up again in the class cache, which may have replaced it since qo_get_attr_info ()
+ *	 found it, and copied, since the cache can free it before the term analysis consumes the annotation
+ *	 (qo_copy_histogram_value ()).
+ */
+void
+qo_seg_load_histogram (QO_ENV * env, QO_SEGMENT * seg)
+{
+  QO_ATTR_INFO *info = QO_SEG_INFO (seg);
+  HIST_STATS *hist_stats;
+  int h;
+
+  if (info == NULL || info->hist_class == NULL)
+    {
+      return;
+    }
+
+  hist_stats = QO_GET_HIST_STATS (info->hist_class);
+  if (hist_stats != NULL && hist_stats->attr_ids != NULL)
+    {
+      for (h = 0; h < hist_stats->n_attrs; h++)
+	{
+	  if (hist_stats->attr_ids[h] == info->hist_attr_id)
+	    {
+	      QO_SEG_PT_NODE (seg)->info.name.histogram =
+		qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h], info->prev_histogram);
+	      break;
+	    }
+	}
+    }
+  info->hist_class = NULL;
+}
+
+/*
  * qo_get_attr_info () - Find the ATTR_STATS information about each actual
  *			 attribute that underlies this segment
  *   return: QO_ATTR_INFO *
@@ -6464,7 +6546,6 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   int attr_id;
   QO_ATTR_CUM_STATS *cum_statsp;
   ATTR_STATS *attr_statsp;
-  int attr_hist_statsp_index = 0;
   BTREE_STATS *bt_statsp;
   int n_attrs;
   const char *name;
@@ -6474,11 +6555,7 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   SM_CLASS_CONSTRAINT *consp;
   CLASS_STATS *stats;
   HIST_STATS *hist_stats;
-  DB_VALUE *prev_histogram;
   bool is_reserved_name = false;
-
-  /* the copy an earlier optimization of this tree left: reused when the blob is unchanged */
-  prev_histogram = QO_SEG_PT_NODE (seg)->info.name.histogram;
 
   if ((QO_SEG_PT_NODE (seg))->info.name.meta_class == PT_RESERVED)
     {
@@ -6510,6 +6587,11 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QO_ATTR_INFO));
       return NULL;
     }
+
+  attr_infop->hist_class = NULL;
+  attr_infop->hist_attr_id = -1;
+  /* the copy an earlier optimization of this tree left: reused when the blob is unchanged */
+  attr_infop->prev_histogram = QO_SEG_PT_NODE (seg)->info.name.histogram;
 
   /* initialize QO_ATTR_CUM_STATS structure of QO_ATTR_INFO */
   cum_statsp = &attr_infop->cum_stats;
@@ -6574,9 +6656,8 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 
       /* search the attribute from the class information */
       attr_statsp = stats->attr_stats;
-      attr_hist_statsp_index = 0;
       n_attrs = stats->n_attrs;
-      for (j = 0; j < n_attrs; j++, attr_statsp++, attr_hist_statsp_index++)
+      for (j = 0; j < n_attrs; j++, attr_statsp++)
 	{
 	  if (attr_statsp->id == attr_id)
 	    {
@@ -6593,10 +6674,10 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
       /* set Number of Distinct Values */
       attr_infop->ndv += attr_statsp->ndv;
 
-      /* set histogram. hist_stats->histogram[] is filled in class attribute-list order, which is
+      /* find histogram. hist_stats->histogram[] is filled in class attribute-list order, which is
        * NOT the attr_stats order searched above (attr_stats loses id order on schema updates such
        * as column drops), so match the slot by attribute id instead of reusing that index. */
-      QO_SEG_PT_NODE (seg)->info.name.histogram = NULL;
+      attr_infop->hist_class = NULL;
       /* -1 until the column's slot is found: unknown, so the planner falls back to its default selectivity. 0 would
        * say the column has no NULL and make IS NULL select nothing, as with the empty histogram CREATE TABLE caches,
        * whose slots carry no attribute id (do_cache_empty_histogram (), CBRD-28310) */
@@ -6609,10 +6690,9 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 	    {
 	      if (hist_stats->attr_ids[h] == attr_id)
 		{
-		  /* own a copy: the cache-owned blob can be freed before the term analysis
-		   * consumes this annotation (see qo_copy_histogram_value ()) */
-		  QO_SEG_PT_NODE (seg)->info.name.histogram =
-		    qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h], prev_histogram);
+		  /* copied when a predicate needs it (qo_seg_load_histogram ()) */
+		  attr_infop->hist_class = class_info_entryp;
+		  attr_infop->hist_attr_id = attr_id;
 		  QO_SEG_PT_NODE (seg)->info.name.null_frequency = hist_stats->null_frequency[h];
 		  break;
 		}
