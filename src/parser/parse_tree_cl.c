@@ -16390,6 +16390,11 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 	      q = pt_append_nulstring (parser, q, "NO_PUSH_PRED ");
 	    }
 
+	  if (p->info.query.q.select.hint & PT_HINT_DBLINK_NO_PUSH_DOWN_SUBQ)
+	    {
+	      q = pt_append_nulstring (parser, q, "DBLINK_NO_PUSH_DOWN_SUBQ ");
+	    }
+
 	  if (p->info.query.q.select.hint & PT_HINT_NO_MERGE)
 	    {
 	      q = pt_append_nulstring (parser, q, "NO_MERGE ");
