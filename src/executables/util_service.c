@@ -304,7 +304,11 @@ static int process_heartbeat_util (HA_CONF * ha_conf, int command_type, int argc
 static int process_heartbeat_replication (HA_CONF * ha_conf, int argc, const char **argv);
 
 static int proc_execute_internal (const char *file, const char *args[], bool wait_child, bool close_output,
-				  bool close_err, bool hide_cmd_args, int *pid);
+				  bool close_err, bool hide_cmd_args, const char *console_name, int *pid);
+static int proc_execute_background (const char *file, const char *args[], const char *console_name, int *pid);
+#if !defined(WINDOWS)
+static int proc_execute_daemon_start (const char *file, const char *args[], const char *console_name);
+#endif
 static int proc_execute (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
 			 int *pid);
 static int proc_execute_hide_cmd_args (const char *file, const char *args[], bool wait_child, bool close_output,
@@ -354,6 +358,7 @@ static int us_hb_utils_stop (HA_CONF * ha_conf, const char *db_name, const char 
 static int us_hb_server_start (HA_CONF * ha_conf, const char *db_name);
 static int us_hb_server_stop (HA_CONF * ha_conf, const char *db_name);
 
+static void us_hb_print_console_hint (const char *util_name);
 static int us_hb_process_start (HA_CONF * ha_conf, const char *db_name, bool check_result);
 static int us_hb_process_stop (HA_CONF * ha_conf, const char *db_name);
 
@@ -785,8 +790,65 @@ util_service_version (const char *argv0)
 static int
 proc_execute (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err, int *out_pid)
 {
-  return proc_execute_internal (file, args, wait_child, close_output, close_err, false, out_pid);
+  return proc_execute_internal (file, args, wait_child, close_output, close_err, false, NULL, out_pid);
 }
+
+/*
+ * proc_execute_background - to fork/exec a process that outlives this utility
+ *
+ * The child gets /dev/null as standard input and none of the other descriptors of this utility (CBRD-27443).
+ * console_name is where its standard output and error go, relative to the log directory; NULL keeps them for a
+ * process that moves them itself once it is ready (cub_master, cub_server).
+ */
+static int
+proc_execute_background (const char *file, const char *args[], const char *console_name, int *out_pid)
+{
+  return proc_execute_internal (file, args, false, false, false, false, console_name, out_pid);
+}
+
+#if !defined(WINDOWS)
+/*
+ * proc_execute_daemon_start - to fork/exec a command that leaves a daemon behind and exits with the result of its start
+ *
+ * return: exit status of the command
+ *
+ * The daemon keeps the descriptors of the command, so the command gets none of this utility and writes to the console
+ * log (CBRD-27443). What it has written when it exits, such as why the start failed, is shown here.
+ */
+static int
+proc_execute_daemon_start (const char *file, const char *args[], const char *console_name)
+{
+  char path[PATH_MAX];
+  char buf[1024];
+  struct stat before, after;
+  bool existed;
+  size_t length;
+  FILE *fp;
+  int status;
+
+  (void) process_console_path (path, sizeof (path), console_name);
+  existed = (stat (path, &before) == 0);
+
+  status = proc_execute_internal (file, args, true, false, false, false, console_name, NULL);
+
+  fp = fopen (path, "r");
+  if (fp != NULL)
+    {
+      /* a log that was too large has been moved: everything in the new one is of this start */
+      if (existed && fstat (fileno (fp), &after) == 0 && after.st_ino == before.st_ino)
+	{
+	  (void) fseeko (fp, before.st_size, SEEK_SET);
+	}
+      while ((length = fread (buf, 1, sizeof (buf), fp)) > 0)
+	{
+	  (void) fwrite (buf, 1, length, stderr);
+	}
+      fclose (fp);
+    }
+
+  return status;
+}
+#endif
 
 /*
  * proc_execute_hide_cmd_args - to fork/exec cub_admin for command line
@@ -797,13 +859,13 @@ static int
 proc_execute_hide_cmd_args (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
 			    int *out_pid)
 {
-  return proc_execute_internal (file, args, wait_child, close_output, close_err, true, out_pid);
+  return proc_execute_internal (file, args, wait_child, close_output, close_err, true, NULL, out_pid);
 }
 
 #if defined(WINDOWS)
 static int
 proc_execute_internal (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
-		       bool hide_cmd_args, int *out_pid)
+		       bool hide_cmd_args, const char *console_name, int *out_pid)
 {
   STARTUPINFO si;
   PROCESS_INFORMATION pi;
@@ -889,10 +951,13 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
 #else
 static int
 proc_execute_internal (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
-		       bool hide_cmd_args, int *out_pid)
+		       bool hide_cmd_args, const char *console_name, int *out_pid)
 {
   pid_t pid, tmp;
   char executable_path[PATH_MAX];
+  PROCESS_DETACH_INFO detach_info;
+  /* a child that this utility waits for uses its descriptors, unless it leaves a daemon behind */
+  bool detach_child = !wait_child || console_name != NULL;
 
   if (out_pid)
     {
@@ -900,6 +965,11 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
     }
 
   (void) envvar_bindir_file (executable_path, PATH_MAX, file);
+
+  if (detach_child)
+    {
+      process_detach_prepare (&detach_info, console_name);
+    }
 
   /* do not process SIGCHLD, a child process will be defunct */
   if (wait_child)
@@ -921,6 +991,15 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
     {
       /* a child process handle SIGCHLD to SIG_DFL */
       signal (SIGCHLD, SIG_DFL);
+      if (!wait_child)
+	{
+	  /* this utility is single-threaded, so setting the environment here is safe */
+	  setenv (PROCESS_BACKGROUND_ENV, "1", 1);
+	}
+      if (detach_child)
+	{
+	  process_detach_child (&detach_info);
+	}
       if (close_output)
 	{
 	  close (STDOUT_FILENO);
@@ -934,7 +1013,8 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
       if (execv (executable_path, (char *const *) args) == -1)
 	{
 	  perror ("execv");
-	  return ER_GENERIC_ERROR;
+	  /* never return to the flow of the parent utility */
+	  _exit (127);
 	}
     }
   else
@@ -1053,7 +1133,7 @@ process_master (int command_type)
 #if !defined(WINDOWS)
 		    envvar_set ("NO_DAEMON", "true");
 #endif
-		    status = proc_execute (UTIL_MASTER_NAME, args, false, false, false, &pid);
+		    status = proc_execute_background (UTIL_MASTER_NAME, args, NULL, &pid);
 		    if (status != NO_ERROR)
 		      {
 			util_log_write_errstr ("Could not start master process.\n");
@@ -1837,7 +1917,7 @@ process_server (int command_type, int argc, char **argv, bool show_usage, bool c
 		{
 		  int pid;
 		  const char *args[] = { UTIL_CUBRID_NAME, token, NULL };
-		  status = proc_execute (UTIL_CUBRID_NAME, args, false, false, false, &pid);
+		  status = proc_execute_background (UTIL_CUBRID_NAME, args, NULL, &pid);
 
 		  if (status == NO_ERROR && !is_server_running (CHECK_SERVER, token, pid))
 		    {
@@ -2818,7 +2898,7 @@ process_manager (int command_type, bool process_window_service)
 	      (void) proc_execute (UTIL_CUB_MANAGER_NAME, args, false, false, false, NULL);
 #else
 	      /* cub_manager start exits with 0 when the server has started, or non-zero when it failed */
-	      exit_status = proc_execute (UTIL_CUB_MANAGER_NAME, args, true, false, false, NULL);
+	      exit_status = proc_execute_daemon_start (UTIL_CUB_MANAGER_NAME, args, "cub_manager_console.log");
 #endif
 	    }
 
@@ -3446,7 +3526,10 @@ us_hb_copylogdb_start (dynamic_array * out_ap, HA_CONF * ha_conf, const char *db
 
 		  if (ha_mkdir (log_path, 0755))
 		    {
-		      status = proc_execute (UTIL_ADMIN_NAME, lw_argv, false, false, false, &pid);
+		      char console_name[PATH_MAX + 32];
+
+		      snprintf (console_name, sizeof (console_name), "%s_copylogdb_console.log", db_host);
+		      status = proc_execute_background (UTIL_ADMIN_NAME, lw_argv, console_name, &pid);
 
 		      if (status != NO_ERROR)
 			{
@@ -3727,7 +3810,10 @@ us_hb_applylogdb_start (dynamic_array * out_ap, HA_CONF * ha_conf, const char *d
 		      continue;
 		    }
 
-		  status = proc_execute (UTIL_ADMIN_NAME, la_argv, false, false, false, &pid);
+		  char console_name[PATH_MAX + 32];
+
+		  snprintf (console_name, sizeof (console_name), "%s_applylogdb_console.log", db_host);
+		  status = proc_execute_background (UTIL_ADMIN_NAME, la_argv, console_name, &pid);
 		  if (status != NO_ERROR)
 		    {
 		      goto ret;
@@ -4050,6 +4136,23 @@ us_hb_server_stop (HA_CONF * ha_conf, const char *db_name)
   return status;
 }
 
+/*
+ * us_hb_print_console_hint - tell where the output of a utility that ended right after its start is (CBRD-27443)
+ *
+ * return: none
+ *
+ *      util_name(in): copylogdb or applylogdb
+ */
+static void
+us_hb_print_console_hint (const char *util_name)
+{
+  char name[PATH_MAX];
+  char path[PATH_MAX];
+
+  snprintf (name, sizeof (name), "*_%s_console.log", util_name);
+  fprintf (stderr, "See %s for the output of %s.\n", process_console_path (path, sizeof (path), name), util_name);
+}
+
 static int
 us_hb_process_start (HA_CONF * ha_conf, const char *db_name, bool check_result)
 {
@@ -4099,6 +4202,8 @@ us_hb_process_start (HA_CONF * ha_conf, const char *db_name, bool check_result)
 	  da_get (pids, i, &pid);
 	  if (is_terminated_process (pid))
 	    {
+	      us_hb_print_console_hint (UTIL_COPYLOGDB);
+	      us_hb_print_console_hint (UTIL_APPLYLOGDB);
 	      status = ER_GENERIC_ERROR;
 	      break;
 	    }
@@ -4242,6 +4347,7 @@ us_hb_process_copylogdb (int command_type, HA_CONF * ha_conf, const char *db_nam
 	      if (is_terminated_process (pid))
 		{
 		  (void) us_hb_copylogdb_stop (ha_conf, db_name, node_name, remote_host);
+		  us_hb_print_console_hint (UTIL_COPYLOGDB);
 		  status = ER_GENERIC_ERROR;
 		  break;
 		}
@@ -4327,6 +4433,7 @@ us_hb_process_applylogdb (int command_type, HA_CONF * ha_conf, const char *db_na
 	      if (is_terminated_process (pid))
 		{
 		  (void) us_hb_applylogdb_stop (ha_conf, db_name, node_name, remote_host);
+		  us_hb_print_console_hint (UTIL_APPLYLOGDB);
 		  status = ER_GENERIC_ERROR;
 		  break;
 		}

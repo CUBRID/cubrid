@@ -47,6 +47,7 @@
 #include "network.h"
 #include "environment_variable.h"
 #include "boot_sr.h"
+#include "process_util.h"
 #include "system_parameter.h"
 #include "perf_monitor.h"
 #include "util_func.h"
@@ -320,6 +321,14 @@ main (int argc, char **argv)
 
     /* create a new session */
     setsid ();
+
+    /* the console log for after the server is ready, when it was started in the background (CBRD-27443) */
+    {
+      char console_name[PATH_MAX];
+
+      snprintf (console_name, sizeof (console_name), "server/%s_console.log", database_name);
+      process_set_console_name (console_name);
+    }
 #endif
 
     ret_val = net_server_start (database_name);

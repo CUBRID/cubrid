@@ -31,6 +31,7 @@
 #include "fault_injection.h"
 #include "master_util.h"
 #include "master_server_monitor.hpp"
+#include "process_util.h"
 
 std::unique_ptr<server_monitor> master_Server_monitor = nullptr;
 bool auto_Restart_server = false;
@@ -327,7 +328,9 @@ int
 server_monitor::try_revive_server (const std::string &exec_path, char *const *argv)
 {
   pid_t pid;
+  PROCESS_DETACH_INFO detach_info;
 
+  process_detach_prepare (&detach_info, NULL);
   pid = fork ();
   if (pid < 0)
     {
@@ -349,6 +352,9 @@ server_monitor::try_revive_server (const std::string &exec_path, char *const *ar
       (void) sigaction (SIGINT, &default_action, NULL);
       (void) pthread_sigmask (SIG_SETMASK, &m_child_sigmask, NULL);
 
+      /* none of the master's descriptors; the output stays the master's (its console log when the master runs in
+       * the background) (CBRD-27443) */
+      process_detach_child (&detach_info);
       execv (exec_path.c_str (), argv);
       /* the exec failed. end this copy of cub_master at once, without its atexit handlers or destructors.
        * the parent sees the exit as a quick failure of the revive. */

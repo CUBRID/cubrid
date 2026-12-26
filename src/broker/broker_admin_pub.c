@@ -455,6 +455,12 @@ admin_start_cmd (T_BROKER_INFO * br_info, int br_num, int master_shm_id, bool ac
 	  if (shm_br->br_info[i].shard_flag == ON && res == 0)
 	    {
 	      res = check_shard_conn (shm_as_p, shm_proxy_p);
+#if !defined(WINDOWS)
+	      if (res < 0)
+		{
+		  broker_print_console_hint (shm_br->br_info[i].name);
+		}
+#endif
 	    }
 
 	  if (res < 0)
@@ -799,6 +805,9 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
 #if defined(WINDOWS)
   pid = 0;
 #else /* WINDOWS */
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, shm_br->br_info[br_index].name);
   pid = fork ();
   if (pid < 0)
     {
@@ -827,11 +836,12 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
 #if defined(WINDOWS)
       pid = run_child (appl_name);
 #else /* WINDOWS */
+      process_detach_child (&detach_info);
       if (execle (appl_name, argv0, NULL, environ) < 0)
 	{
 	  perror ("execle");
 	}
-      exit (0);
+      _exit (127);
 #endif /* !WINDOWS */
     }
 
@@ -839,6 +849,9 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
     {
       snprintf_dots_truncate (admin_err_msg, ADMIN_ERR_MSG_SIZE, "Could not start the application server: %s\n",
 			      shm_appl->appl_server_name);
+#if !defined(WINDOWS)
+      broker_print_console_hint (shm_br->br_info[br_index].name);
+#endif
       goto restart_error;
     }
 
@@ -1066,6 +1079,12 @@ admin_on_cmd (int master_shm_id, const char *broker_name)
 	      if (shm_br->br_info[i].shard_flag == ON && res == 0)
 		{
 		  res = check_shard_conn (shm_as_p, shm_proxy_p);
+#if !defined(WINDOWS)
+		  if (res < 0)
+		    {
+		      broker_print_console_hint (shm_br->br_info[i].name);
+		    }
+#endif
 		}
 	    }
 	  break;
@@ -3208,6 +3227,9 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
 #endif /* !WINDOWS */
 
 #if !defined(WINDOWS)
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, br_info->name);
   if ((pid = fork ()) < 0)
     {
       strcpy (admin_err_msg, "fork error");
@@ -3266,12 +3288,13 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
 #if defined(WINDOWS)
       pid = run_child (broker_exe_name);
 #else /* WINDOWS */
+      process_detach_child (&detach_info);
       if (execle (broker_exe_name, broker_exe_name, NULL, environ) < 0)
 	{
 	  perror (broker_exe_name);
-	  exit (0);
+	  _exit (127);
 	}
-      exit (0);
+      _exit (127);
     }
 
 #endif /* WINDOWS */
@@ -3311,6 +3334,9 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
 	      if (ut_is_appl_server_ready (as_info_p->pid, &as_info_p->service_ready_flag) == false)
 		{
 		  sprintf (admin_err_msg, "%s: failed to run appl server. \n", br_info->name);
+#if !defined(WINDOWS)
+		  broker_print_console_hint (br_info->name);
+#endif
 		  res = -1;
 		  goto end;
 		}
@@ -3353,6 +3379,9 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
   if (i == broker_check_loop_count)
     {
       sprintf (admin_err_msg, "%s: unknown error", br_info->name);
+#if !defined(WINDOWS)
+      broker_print_console_hint (br_info->name);
+#endif
       res = -1;
     }
 
@@ -3517,6 +3546,9 @@ as_activate (T_SHM_BROKER * shm_br, T_BROKER_INFO * br_info, T_SHM_APPL_SERVER *
 #if defined(WINDOWS)
   pid = 0;
 #else /* WINDOWS */
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, br_info->name);
   pid = fork ();
   if (pid < 0)
     {
@@ -3560,17 +3592,30 @@ as_activate (T_SHM_BROKER * shm_br, T_BROKER_INFO * br_info, T_SHM_APPL_SERVER *
 #if defined(WINDOWS)
       pid = run_child (appl_name);
 #else /* WINDOWS */
+      process_detach_child (&detach_info);
       if (execle (appl_name, process_name, NULL, environ) < 0)
 	{
 	  perror (appl_name);
 	}
-      exit (0);
+      _exit (127);
 #endif /* WINDOWS */
     }
 
   if (br_info->shard_flag == OFF)
     {
-      (void) ut_is_appl_server_ready (pid, &as_info->service_ready_flag);
+      bool is_ready = ut_is_appl_server_ready (pid, &as_info->service_ready_flag);
+#if !defined(WINDOWS)
+      static const T_BROKER_INFO *hint_shown = NULL;
+
+      /* once for a broker: each of its application servers would repeat it */
+      if (!is_ready && hint_shown != br_info)
+	{
+	  hint_shown = br_info;
+	  broker_print_console_hint (br_info->name);
+	}
+#else
+      (void) is_ready;
+#endif
     }
 
   as_info->pid = pid;
@@ -3750,6 +3795,9 @@ proxy_activate_internal (int proxy_shm_id, T_SHM_APPL_SERVER * shm_as_p, T_SHM_P
 #if !defined(WINDOWS)
   unlink (proxy_info_p->port_name);
 
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, shm_as_p->broker_name);
   if ((pid = fork ()) < 0)
     {
       strcpy (admin_err_msg, "fork error");
@@ -3787,12 +3835,13 @@ proxy_activate_internal (int proxy_shm_id, T_SHM_APPL_SERVER * shm_as_p, T_SHM_P
       pid = run_child (proxy_exe_name);
     }
 #else /* WINDOWS */
+      process_detach_child (&detach_info);
       if (execle (proxy_exe_name, process_name, NULL, environ) < 0)
 	{
 	  perror (process_name);
-	  exit (0);
+	  _exit (127);
 	}
-      exit (0);
+      _exit (127);
     }
 
 #endif /* WINDOWS */

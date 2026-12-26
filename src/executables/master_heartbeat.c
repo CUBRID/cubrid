@@ -60,6 +60,7 @@
 #include "tcp.h"
 #include "utility.h"
 #include "host_lookup.h"
+#include "process_util.h"
 
 #define HB_INFO_STR_MAX         8192
 #define SERVER_DEREG_MAX_POLL_COUNT 10
@@ -3404,6 +3405,9 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
   HB_PROC_ENTRY *proc;
   HB_RESOURCE_JOB_ARG *proc_arg = (arg) ? &(arg->resource_job_arg) : NULL;
   char *argv[HB_MAX_NUM_PROC_ARGV] = { NULL, }, *args;
+  char console_name[PATH_MAX + 32];
+  const char *console = NULL;
+  PROCESS_DETACH_INFO detach_info;
 
   if (arg == NULL || proc_arg == NULL)
     {
@@ -3461,6 +3465,26 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
   args = strdup (proc->args);
   hb_proc_make_arg (argv, args);
 
+  /* copylogdb and applylogdb use the console log that the cubrid utility names for them (lw_argv and la_argv in
+   * util_service.c): <db>@<host>_<name>_console.log, the last argument being <db>@<host>. the server keeps the output
+   * of the master */
+  if (proc->type == HB_PTYPE_COPYLOGDB || proc->type == HB_PTYPE_APPLYLOGDB)
+    {
+      int last;
+
+      for (last = 0; last + 1 < HB_MAX_NUM_PROC_ARGV && argv[last + 1] != NULL; last++)
+	{
+	  ;
+	}
+      if (argv[last] != NULL)
+	{
+	  snprintf (console_name, sizeof (console_name), "%s_%s_console.log", argv[last],
+		    proc->type == HB_PTYPE_COPYLOGDB ? "copylogdb" : "applylogdb");
+	  console = console_name;
+	}
+    }
+
+  process_detach_prepare (&detach_info, console);
   pid = fork ();
   if (pid < 0)
     {
@@ -3490,12 +3514,12 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
 			   (argv[5]) ? argv[5] : "", (argv[6]) ? argv[6] : "", (argv[7]) ? argv[7] : "",
 			   (argv[8]) ? argv[8] : "", (argv[9]) ? argv[9] : "");
 #endif
-      error = execv (proc->exec_path, argv);
-      pthread_mutex_unlock (&hb_Resource->lock);
-
-      free_and_init (arg);
-      css_master_cleanup (SIGTERM);
-      return;
+      /* none of the master's descriptors; the output goes to the console log given above or stays the master's
+       * (its console log when the master runs in the background) (CBRD-27443) */
+      process_detach_child (&detach_info);
+      (void) execv (proc->exec_path, argv);
+      /* the child of a multi-threaded master: no cleanup of the master's state, no allocation */
+      _exit (127);
     }
   else
     {
@@ -7133,6 +7157,7 @@ hb_start_util_process (char *args)
   char *s, *save;
   char argvs[HB_MAX_NUM_PROC_ARGV][HB_MAX_SZ_PROC_ARGV];
   char *argvp[HB_MAX_NUM_PROC_ARGV];
+  PROCESS_DETACH_INFO detach_info;
 
   if (hb_Resource == NULL)
     {
@@ -7151,6 +7176,7 @@ hb_start_util_process (char *args)
       return NO_ERROR;
     }
 
+  process_detach_prepare (&detach_info, NULL);
   pid = fork ();
   if (pid < 0)
     {
@@ -7176,11 +7202,13 @@ hb_start_util_process (char *args)
 	}
 
       envvar_bindir_file (executable_path, PATH_MAX, argvp[0]);
+      /* none of the master's descriptors; the output stays the master's (its console log when the master runs in
+       * the background) (CBRD-27443) */
+      process_detach_child (&detach_info);
       (void) execv (executable_path, argvp);
 
-      (void) pthread_mutex_unlock (&hb_Resource->lock);
-      css_master_cleanup (SIGTERM);
-      return NO_ERROR;
+      /* the child of a multi-threaded master: no cleanup of the master's state */
+      _exit (127);
     }
   else
     {

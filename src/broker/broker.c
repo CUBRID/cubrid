@@ -332,8 +332,6 @@ static int process_flag = 1;
 
 static int num_busy_uts = 0;
 
-static int max_open_fd = 128;
-
 #if defined(WIN_FW)
 static int last_job_fetch_time;
 static time_t last_session_id = 0;
@@ -1112,11 +1110,6 @@ receiver_thr_f (void *arg)
 	  continue;
 	}
 
-      if (max_open_fd < clt_sock_fd)
-	{
-	  max_open_fd = clt_sock_fd;
-	}
-
       job_count = (job_count >= JOB_COUNT_MAX) ? 1 : job_count + 1;
       new_job.id = job_count;
       new_job.clt_sock_fd = clt_sock_fd;
@@ -1584,9 +1577,6 @@ run_appl_server (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index)
   char appl_name[APPL_SERVER_NAME_MAX_SIZE];
   int pid;
   char argv0[128];
-#if !defined(WINDOWS)
-  int i;
-#endif
   char as_id_env_str[32];
   char appl_server_shm_key_env_str[32];
 
@@ -1621,15 +1611,13 @@ run_appl_server (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index)
       unlink (path);
     }
 
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, shm_appl->broker_name);
   pid = fork ();
   if (pid == 0)
     {
       signal (SIGCHLD, SIG_DFL);
-
-      for (i = 3; i <= max_open_fd; i++)
-	{
-	  close (i);
-	}
 #endif
       strcpy (appl_name, shm_appl->appl_server_name);
 
@@ -1653,11 +1641,12 @@ run_appl_server (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index)
 #if defined(WINDOWS)
       pid = run_child (appl_name);
 #else
+      process_detach_child (&detach_info);
       execle (appl_name, argv0, NULL, environ);
 #endif
 
 #if !defined(WINDOWS)
-      exit (0);
+      _exit (127);
     }
 #endif
 
@@ -3264,7 +3253,6 @@ run_proxy_server (T_PROXY_INFO * proxy_info_p, int br_index, int proxy_index)
   int pid;
 #if !defined(WINDOWS)
   char process_name[APPL_SERVER_NAME_MAX_SIZE];
-  int i;
 #endif
 
   while (1)
@@ -3293,15 +3281,13 @@ run_proxy_server (T_PROXY_INFO * proxy_info_p, int br_index, int proxy_index)
 #if !defined(WINDOWS)
   unlink (proxy_info_p->port_name);
 
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, shm_appl->broker_name);
   pid = fork ();
   if (pid == 0)
     {
       signal (SIGCHLD, SIG_DFL);
-
-      for (i = 3; i <= max_open_fd; i++)
-	{
-	  close (i);
-	}
 #endif
 
       snprintf (proxy_shm_id_env_str, sizeof (proxy_shm_id_env_str), "%s=%d", PROXY_SHM_KEY_STR,
@@ -3323,11 +3309,12 @@ run_proxy_server (T_PROXY_INFO * proxy_info_p, int br_index, int proxy_index)
 #if defined(WINDOWS)
       pid = run_child (proxy_exe_name);
 #else
+      process_detach_child (&detach_info);
       execle (proxy_exe_name, process_name, NULL, environ);
 #endif
 
 #if !defined(WINDOWS)
-      exit (0);
+      _exit (127);
     }
 #endif
 
