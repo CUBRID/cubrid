@@ -335,6 +335,7 @@ extern int pr_midxkey_add_elements (DB_VALUE * keyval, DB_VALUE * dbvals, int nu
 
 extern int pr_index_writeval_disk_size (DB_VALUE * value);
 extern int pr_data_writeval_disk_size (DB_VALUE * value);
+extern bool pr_peek_compressed_string (char *disk, DB_VALUE * value, const struct tp_domain *domain);
 extern void pr_data_writeval (struct or_buf *buf, DB_VALUE * value);
 extern int pr_numeric_declared_size (const struct tp_domain *domain);
 extern int pr_numeric_writeval_sized (struct or_buf *buf, DB_VALUE * value, int disk_size);

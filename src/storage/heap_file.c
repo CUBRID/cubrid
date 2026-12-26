@@ -973,7 +973,8 @@ using heap_oos_plan_vector = oos_small_vector<heap_oos_column_plan, 16>;
 static bool heap_attrinfo_plan_reused_oos_stubs (HEAP_CACHE_ATTRINFO * attr_info, RECDES * old_recdes,
 						 heap_oos_plan_vector * oos_plan);
 static int heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES * recdes,
-					    HEAP_CACHE_ATTRINFO * attr_info, const heap_oos_column_plan * oos_plan);
+					    HEAP_CACHE_ATTRINFO * attr_info, const heap_oos_column_plan * oos_plan,
+					    bool * has_packed);
 static int heap_attrinfo_determine_disk_layout (HEAP_CACHE_ATTRINFO * attr_info, bool is_mvcc_class,
 						size_t * offset_size_ptr,
 						heap_oos_plan_vector * oos_plan,
@@ -12209,6 +12210,28 @@ heap_get_class_name_alloc_if_diff (THREAD_ENTRY * thread_p, const OID * class_oi
 }
 
 /*
+ * heap_attrvalue_init () - initialize a value of an attribute cache, which has not been read, set or whatever
+ *   value(out): the value, in memory just allocated
+ *   attrid(in): attribute identifier, or -1 to take it from the class representation
+ *
+ * Note: every field that is read before it is set must be set here: the memory is not cleared.
+ */
+static void
+heap_attrvalue_init (HEAP_ATTRVALUE * value, ATTR_ID attrid)
+{
+  value->attrid = attrid;
+  value->state = HEAP_UNINIT_ATTRVALUE;
+  value->do_increment = 0;
+  value->last_attrepr = NULL;
+  value->read_attrepr = NULL;
+  value->rd_attrepr = NULL;	/* decoding plan resolved on the first record */
+  value->written_only = false;
+  value->lazy_always_eager = false;
+  value->oos_buf = NULL;
+  value->oos_buf_cap = 0;
+}
+
+/*
  * heap_attrinfo_start () - Initialize an attribute information structure
  *   return: NO_ERROR
  *   class_oid(in): The class identifier of the instances where values
@@ -12359,23 +12382,7 @@ heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int request
 
   for (i = 0; i < attr_info->num_values; i++)
     {
-      value = &attr_info->values[i];
-      if (getall == true)
-	{
-	  value->attrid = -1;
-	}
-      else
-	{
-	  value->attrid = *attrids++;
-	}
-      value->state = HEAP_UNINIT_ATTRVALUE;
-      value->do_increment = 0;
-      value->last_attrepr = NULL;
-      value->read_attrepr = NULL;
-      value->lazy_always_eager = false;
-      value->rd_attrepr = NULL;	/* decoding plan resolved on the first record */
-      value->oos_buf = NULL;
-      value->oos_buf_cap = 0;
+      heap_attrvalue_init (&attr_info->values[i], getall ? -1 : *attrids++);
     }
 
   /*
@@ -13621,6 +13628,13 @@ heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attr
 	  rv = internal_lob_make_locator_db_value (&value->dbvalue, TP_DOMAIN_TYPE (attrepr->domain), locator);
 	  value->state = HEAP_READ_ATTRVALUE;
 	  return rv;
+	}
+
+      if (value->written_only && (attrepr->type == DB_TYPE_VARCHAR || attrepr->type == DB_TYPE_CHAR)
+	  && pr_peek_compressed_string (raw->data, &value->dbvalue, attrepr->domain))
+	{
+	  value->state = HEAP_PACKED_ATTRVALUE;
+	  return NO_ERROR;
 	}
 
       /* read the value according to disk information that was found; the handler was
@@ -15844,6 +15858,8 @@ heap_attrinfo_plan_reused_oos_stubs (HEAP_CACHE_ATTRINFO * attr_info, RECDES * o
  *   attr_info(in/out): The attribute information structure which describe the
  *                      desired attributes
  *   oos_plan(in): per-column write plan, or NULL; a column that reuses its stub is not read
+ *   has_packed(out): set to true if a compressed string was read as HEAP_PACKED_ATTRVALUE, which only a caller that
+ *                    writes the values again can take; NULL to read them all
  *
  * Note: Read the db values of the unitialized attributes from the
  * given recdes. This function is used when we are ready to
@@ -15857,7 +15873,8 @@ heap_attrinfo_plan_reused_oos_stubs (HEAP_CACHE_ATTRINFO * attr_info, RECDES * o
  */
 static int
 heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES * recdes,
-				 HEAP_CACHE_ATTRINFO * attr_info, const heap_oos_column_plan * oos_plan)
+				 HEAP_CACHE_ATTRINFO * attr_info, const heap_oos_column_plan * oos_plan,
+				 bool * has_packed)
 {
   int i;
   REPR_ID reprid;		/* Representation of object */
@@ -15929,10 +15946,16 @@ heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES
 	    {
 	      continue;
 	    }
+	  value->written_only = (has_packed != NULL);
 	  ret = heap_attrvalue_read (recdes, value, attr_info, layoutp);
+	  value->written_only = false;
 	  if (ret != NO_ERROR)
 	    {
 	      goto exit_on_error;
+	    }
+	  if (value->state == HEAP_PACKED_ATTRVALUE)
+	    {
+	      *has_packed = true;
 	    }
 	}
       else if (value->state == HEAP_WRITTEN_ATTRVALUE
@@ -18314,6 +18337,26 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   // *INDENT-OFF*
   heap_oos_plan_vector oos_plan;
   std::set<int> incremented_attrids;
+
+  /* an UPDATE writes the columns it does not assign as the old record has them. The strings read in their compressed
+   * form for that are not for anyone who reads attr_info later */
+  struct packed_values
+  {
+    HEAP_CACHE_ATTRINFO *attr_info;
+    bool exist;
+
+    ~packed_values ()
+    {
+      for (int i = 0; exist && i < attr_info->num_values; i++)
+	{
+	  if (attr_info->values[i].state == HEAP_PACKED_ATTRVALUE)
+	    {
+	      (void) pr_clear_value (&attr_info->values[i].dbvalue);
+	      attr_info->values[i].state = HEAP_UNINIT_ATTRVALUE;
+	    }
+	}
+    }
+  } packed = { attr_info, false };
   // *INDENT-ON*
 
   assert (new_recdes != NULL);
@@ -18349,7 +18392,8 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 
   /* get any of the values that have not been set/read */
   if (heap_attrinfo_set_uninitialized (thread_p, &attr_info->inst_oid, old_recdes, attr_info,
-				       oos_plan.empty ()? NULL : oos_plan.data ()) != NO_ERROR)
+				       oos_plan.empty ()? NULL : oos_plan.data (),
+				       (old_recdes != NULL && !keep_form) ? &packed.exist : NULL) != NO_ERROR)
     {
       return S_ERROR;
     }
@@ -18751,15 +18795,7 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
        */
       for (i = 0; i < attr_info->num_values; i++)
 	{
-	  value = &attr_info->values[i];
-	  value->attrid = set_attrids[i];
-	  value->state = HEAP_UNINIT_ATTRVALUE;
-	  value->last_attrepr = NULL;
-	  value->read_attrepr = NULL;
-	  value->lazy_always_eager = false;
-	  value->rd_attrepr = NULL;	/* decoding plan resolved on the first record, as in heap_attrinfo_start () */
-	  value->oos_buf = NULL;
-	  value->oos_buf_cap = 0;
+	  heap_attrvalue_init (&attr_info->values[i], set_attrids[i]);
 	}
 
       /*
@@ -27802,7 +27838,7 @@ heap_attrinfo_set_uninitialized_global (THREAD_ENTRY * thread_p, OID * inst_oid,
       return ER_FAILED;
     }
 
-  return heap_attrinfo_set_uninitialized (thread_p, inst_oid, recdes, attr_info, NULL);
+  return heap_attrinfo_set_uninitialized (thread_p, inst_oid, recdes, attr_info, NULL, NULL);
 }
 
 /*

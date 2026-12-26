@@ -27644,6 +27644,65 @@ end:
 }
 
 /*
+ * qexec_mark_written_only_columns () - find the string columns of a scan that a block only writes to its list file
+ *   xasl(in/out): the block, before its scan is opened; REGU_VARIABLE_WRITTEN_ONLY is set or cleared
+ *
+ * Note: Such a column is written in the compressed form it is stored in, so its scan does not decompress it. Every
+ *	 reader of the value has to be known for that. The block taken here has one scan and an output list of plain
+ *	 columns and constants, and none of the parts that look at the values of a row before or beside the list file.
+ *	 A column that the scan's own terms read is not in cls_regu_list_rest.
+ */
+static void
+qexec_mark_written_only_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+  REGU_VARIABLE_LIST col, out;
+  bool plain;
+
+  if (xasl->type != BUILDLIST_PROC || spec == NULL || spec->type != TARGET_CLASS
+      || (spec->access != ACCESS_METHOD_SEQUENTIAL && spec->access != ACCESS_METHOD_INDEX))
+    {
+      return;
+    }
+
+  plain = (spec->next == NULL && xasl->merge_spec == NULL && !qexec_spec_is_for_update (thread_p, spec)
+	   && xasl->scan_ptr == NULL && xasl->dptr_list == NULL && xasl->bptr_list == NULL && xasl->fptr_list == NULL
+	   && xasl->connect_by_ptr == NULL && xasl->during_join_pred == NULL && xasl->after_join_pred == NULL
+	   && xasl->if_pred == NULL && xasl->instnum_pred == NULL && xasl->ordbynum_pred == NULL
+	   && xasl->orderby_limit == NULL && xasl->topn_items == NULL && xasl->after_iscan_list == NULL
+	   && xasl->ordby_post_outptr_list == NULL && xasl->option == Q_ALL && !xasl->is_single_tuple
+	   && xasl->selected_upd_list == NULL && xasl->scan_op_type == S_SELECT && xasl->upd_del_class_cnt == 0
+	   && !XASL_IS_FLAGED (xasl, XASL_LINK_TO_REGU_VARIABLE) && xasl->proc.buildlist.groupby_list == NULL
+	   && !xasl->proc.buildlist.g_hash_eligible && xasl->proc.buildlist.gby_skip_state == NULL
+	   && xasl->proc.buildlist.a_eval_list == NULL && xasl->outptr_list != NULL);
+
+  for (out = plain ? xasl->outptr_list->valptrp : NULL; out != NULL && plain; out = out->next)
+    {
+      plain = ((out->value.type == TYPE_CONSTANT || out->value.type == TYPE_DBVAL || out->value.type == TYPE_POS_VALUE)
+	       && out->value.xasl == NULL
+	       && !REGU_VARIABLE_IS_FLAGED (&out->value, REGU_VARIABLE_APPLY_COLLATION | REGU_VARIABLE_UPD_INS_LIST
+					    | REGU_VARIABLE_STRICT_TYPE_CAST));
+    }
+
+  for (col = spec->s.cls_node.cls_regu_list_rest; col != NULL; col = col->next)
+    {
+      REGU_VARIABLE_CLEAR_FLAG (&col->value, REGU_VARIABLE_WRITTEN_ONLY);
+      if (!plain || col->value.type != TYPE_ATTR_ID || col->value.vfetch_to == NULL)
+	{
+	  continue;
+	}
+      for (out = xasl->outptr_list->valptrp; out != NULL; out = out->next)
+	{
+	  if (out->value.type == TYPE_CONSTANT && out->value.value.dbvalptr == col->value.vfetch_to)
+	    {
+	      REGU_VARIABLE_SET_FLAG (&col->value, REGU_VARIABLE_WRITTEN_ONLY);
+	      break;
+	    }
+	}
+    }
+}
+
+/*
  * qexec_execute_mainblock_internal () -
  *   return: NO_ERROR, or ER_code
  *   xasl(in)   : XASL Tree pointer
@@ -28278,6 +28337,8 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		}
 	    }
 	}
+
+      qexec_mark_written_only_columns (thread_p, xasl);
 
       /* start main block iterations */
       if (qexec_start_mainblock_iterations (thread_p, xasl, xasl_state) != NO_ERROR)
