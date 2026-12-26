@@ -2400,8 +2400,11 @@ qo_unset_hint_use_desc_idx (QO_PLAN * plan, void *arg)
 	       * plan->info->env->pt_tree->info.query.q.select.hint |= PT_HINT_USE_IDX_DESC;
 	       */
 	    }
-	  else if (plan->plan_un.scan.index->head->orderby_skip || qo_is_index_mro_scan (plan))
+	  else if (plan->plan_un.scan.index->head->orderby_skip || plan->plan_un.scan.index->head->groupby_skip
+		   || qo_is_index_mro_scan (plan))
 	    {
+	      /* the plan skips a sort because the forward scan gives its order; the hint would reverse the scan and the
+	       * rows would come in the opposite order */
 	      if (plan->info->env != NULL)
 		{
 		  plan->info->env->pt_tree->info.query.q.select.hint &= ~PT_HINT_USE_IDX_DESC;
