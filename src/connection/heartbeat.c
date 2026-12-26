@@ -71,6 +71,7 @@
 
 #if defined(CS_MODE)
 #include "client_support.h"
+#include "utility.h"
 #else
 #include "connection_support.hpp"
 #endif
@@ -401,6 +402,119 @@ hb_deregister_from_master (void)
   return NO_ERROR;
 }
 
+/* the latest HA verdict from cub_master (SERVER_HA_VERDICT), read by hb_get_ha_verdict () */
+static HB_HA_VERDICT hb_Ha_verdict;
+static bool hb_Ha_verdict_received = false;
+static pthread_mutex_t hb_Ha_verdict_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+* hb_receive_ha_verdict () - receive the HA verdict cub_master pushes
+*   return: NO_ERROR, or ER_FAILED if the connection is broken
+*
+*   conn(in):
+*
+* Note: a verdict of an older version or a broken one is dropped, and the connection is kept: the applylogdb then
+*       has no verdict and waits as before. Of a later version, the fields this version knows are used.
+*/
+static int
+hb_receive_ha_verdict (CSS_CONN_ENTRY * conn)
+{
+  int header[2];
+  int version, body_size, read_size, rest, chunk;
+  char body[HB_VERDICT_MAX_BODY_SIZE];
+  char discard[256];
+  HB_HA_VERDICT verdict;
+
+  if (css_receive_heartbeat_data (conn, (char *) header, sizeof (header)) != NO_ERRORS)
+    {
+      return ER_FAILED;
+    }
+  version = ntohl (header[0]);
+  body_size = ntohl (header[1]);
+  if (body_size < 0 || body_size % 4 != 0)
+    {
+      /* the stream cannot be followed */
+      er_log_debug (ARG_FILE_LINE, "bad HA verdict. (version:%d, size:%d).\n", version, body_size);
+      return ER_FAILED;
+    }
+
+  /* a later version appends fields after the ones of this version: the part this one knows is read, the rest is
+   * read and dropped */
+  read_size = MIN (body_size, (int) sizeof (body));
+  if (read_size > 0 && css_receive_heartbeat_data (conn, body, read_size) != NO_ERRORS)
+    {
+      return ER_FAILED;
+    }
+  for (rest = body_size - read_size; rest > 0; rest -= chunk)
+    {
+      chunk = MIN (rest, (int) sizeof (discard));
+      if (css_receive_heartbeat_data (conn, discard, chunk) != NO_ERRORS)
+	{
+	  return ER_FAILED;
+	}
+    }
+
+  if (version < HB_VERDICT_VERSION || hb_unpack_ha_verdict (body, read_size, &verdict) != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE, "HA verdict not understood, dropped. (version:%d, size:%d).\n", version, body_size);
+      return NO_ERROR;
+    }
+
+  pthread_mutex_lock (&hb_Ha_verdict_lock);
+  memcpy (&hb_Ha_verdict, &verdict, sizeof (verdict));
+  hb_Ha_verdict_received = true;
+  pthread_mutex_unlock (&hb_Ha_verdict_lock);
+
+  return NO_ERROR;
+}
+
+/*
+* hb_get_ha_verdict () - copy the latest HA verdict cub_master pushed
+*   return: false if none has arrived
+*
+*   verdict(out):
+*
+* Note: the caller checks whether it is stale (computed_at and stale_after against hb_monotonic_msecs ()).
+*/
+bool
+hb_get_ha_verdict (HB_HA_VERDICT * verdict)
+{
+  bool received;
+
+  pthread_mutex_lock (&hb_Ha_verdict_lock);
+  received = hb_Ha_verdict_received;
+  if (received)
+    {
+      memcpy (verdict, &hb_Ha_verdict, sizeof (*verdict));
+    }
+  pthread_mutex_unlock (&hb_Ha_verdict_lock);
+
+  return received;
+}
+
+/*
+* hb_find_ha_verdict_node () - find a node in an HA verdict
+*   return: the node, or NULL
+*
+*   verdict(in):
+*   host_name(in): as in ha_node_list (compared by are_hostnames_equal ())
+*/
+const HB_HA_VERDICT_NODE *
+hb_find_ha_verdict_node (const HB_HA_VERDICT * verdict, const char *host_name)
+{
+  int i;
+
+  for (i = 0; i < verdict->num_nodes; i++)
+    {
+      if (are_hostnames_equal (verdict->nodes[i].host_name, host_name))
+	{
+	  return &verdict->nodes[i];
+	}
+    }
+
+  return NULL;
+}
+
 /*
 * hb_process_master_request_info () -
 *   return: NO_ERROR or ER_FAILED
@@ -422,6 +536,11 @@ hb_process_master_request_info (CSS_CONN_ENTRY * conn)
   rc = css_receive_heartbeat_request (conn, &command);
   if (rc == NO_ERRORS)
     {
+      if (command == SERVER_HA_VERDICT)
+	{
+	  return hb_receive_ha_verdict (conn);
+	}
+
       /* Ignore request, just check connection is alive or not */
       return (NO_ERROR);
     }
@@ -790,4 +909,242 @@ hb_node_state_string (HB_NODE_STATE_TYPE nstate)
     default:
       return "invalid";
     }
+}
+
+/*
+ * hb_monotonic_msecs - the time of CLOCK_MONOTONIC in msecs
+ *   return: msecs
+ *
+ * Note: an HA verdict is timed by it. The wall clock can step, and a step forward would make a node look silent.
+ */
+INT64
+hb_monotonic_msecs (void)
+{
+  struct timespec ts;
+
+  if (clock_gettime (CLOCK_MONOTONIC, &ts) != 0)
+    {
+      return 0;
+    }
+
+  return (INT64) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/*
+ * hb_wait_reason_string - why a node is not declared lost
+ *   return: string
+ *
+ *   wait_reason(in): HB_WAIT_REASON
+ */
+const char *
+hb_wait_reason_string (int wait_reason)
+{
+  switch (wait_reason)
+    {
+    case HB_WAIT_NONE:
+      return "none";
+    case HB_WAIT_NOT_MASTER:
+      return "not_master";
+    case HB_WAIT_NOT_ELAPSED:
+      return "heard_recently";
+    case HB_WAIT_NEVER_HEARD:
+      return "source_never_heard";
+    case HB_WAIT_RESIGNED:
+      return "resigned";
+    case HB_WAIT_OTHER_NODE_HEARD:
+      return "other_node_heard";
+    case HB_WAIT_HYSTERESIS:
+      return "others_silent_shortly";
+    default:
+      return "invalid";
+    }
+}
+
+/*
+ * hb_departure_string - how the last master left
+ *   return: string
+ *
+ *   departure(in): HB_DEPARTURE
+ */
+const char *
+hb_departure_string (int departure)
+{
+  switch (departure)
+    {
+    case HB_DEPARTURE_NONE:
+      return "none";
+    case HB_DEPARTURE_RESIGNED:
+      return "resigned";
+    case HB_DEPARTURE_SILENT:
+      return "silent";
+    default:
+      return "invalid";
+    }
+}
+
+/*
+ * HA verdict on the wire (SERVER_HA_VERDICT): the request, then int version, int body size and the body.
+ * Every field is a 4-byte integer in network order, an 8-byte one as its high and low halves, or a host name of
+ * HB_VERDICT_HOST_NAME_SIZE bytes ending in NUL. A reader that does not know the request reads it 4 bytes at a time
+ * as requests it ignores (hb_process_master_request_info ()), so the body size is a multiple of 4.
+ */
+
+static char *
+hb_put_int (char *ptr, int value)
+{
+  int net_value = htonl (value);
+
+  memcpy (ptr, &net_value, sizeof (net_value));
+  return ptr + sizeof (net_value);
+}
+
+static char *
+hb_put_int64 (char *ptr, INT64 value)
+{
+  ptr = hb_put_int (ptr, (int) (((UINT64) value) >> 32));
+  return hb_put_int (ptr, (int) (((UINT64) value) & 0xFFFFFFFF));
+}
+
+static char *
+hb_put_host_name (char *ptr, const char *host_name)
+{
+  memset (ptr, 0, HB_VERDICT_HOST_NAME_SIZE);
+  memcpy (ptr, host_name, strnlen (host_name, HB_VERDICT_HOST_NAME_SIZE - 1));
+  return ptr + HB_VERDICT_HOST_NAME_SIZE;
+}
+
+static const char *
+hb_get_int (const char *ptr, int *value)
+{
+  int net_value;
+
+  memcpy (&net_value, ptr, sizeof (net_value));
+  *value = ntohl (net_value);
+  return ptr + sizeof (net_value);
+}
+
+static const char *
+hb_get_int64 (const char *ptr, INT64 * value)
+{
+  int high, low;
+
+  ptr = hb_get_int (ptr, &high);
+  ptr = hb_get_int (ptr, &low);
+  *value = (INT64) ((((UINT64) (unsigned int) high) << 32) | (UINT64) (unsigned int) low);
+  return ptr;
+}
+
+static const char *
+hb_get_host_name (const char *ptr, char *host_name, int host_name_size)
+{
+  int length = MIN (host_name_size, HB_VERDICT_HOST_NAME_SIZE) - 1;
+
+  memcpy (host_name, ptr, length);
+  host_name[length] = '\0';
+  return ptr + HB_VERDICT_HOST_NAME_SIZE;
+}
+
+/*
+ * hb_pack_ha_verdict () - pack the body of SERVER_HA_VERDICT
+ *   return: the body size, or -1 if the buffer is short
+ *
+ *   verdict(in):
+ *   buffer(out):
+ *   buffer_size(in):
+ */
+int
+hb_pack_ha_verdict (const HB_HA_VERDICT * verdict, char *buffer, int buffer_size)
+{
+  char *ptr = buffer;
+  int i, num_nodes;
+
+  num_nodes = MIN (MAX (verdict->num_nodes, 0), HB_VERDICT_MAX_NODES);
+  if (buffer_size < HB_VERDICT_FIXED_SIZE + num_nodes * HB_VERDICT_NODE_SIZE)
+    {
+      return -1;
+    }
+
+  ptr = hb_put_int64 (ptr, verdict->computed_at);
+  ptr = hb_put_int64 (ptr, verdict->stale_after);
+  ptr = hb_put_int64 (ptr, verdict->epoch.start);
+  ptr = hb_put_int (ptr, verdict->epoch.seq);
+  ptr = hb_put_int (ptr, verdict->local_state);
+  ptr = hb_put_int (ptr, verdict->flags);
+  ptr = hb_put_host_name (ptr, verdict->old_master);
+  ptr = hb_put_int (ptr, verdict->departure);
+  ptr = hb_put_int (ptr, MIN (MAX (verdict->num_ended, 0), HB_VERDICT_MAX_ENDED));
+  for (i = 0; i < HB_VERDICT_MAX_ENDED; i++)
+    {
+      ptr = hb_put_int64 (ptr, verdict->ended[i].epoch.start);
+      ptr = hb_put_int (ptr, verdict->ended[i].epoch.seq);
+      ptr = hb_put_int (ptr, verdict->ended[i].reason);
+      ptr = hb_put_int (ptr, verdict->ended[i].flags);
+    }
+  ptr = hb_put_int (ptr, num_nodes);
+  for (i = 0; i < num_nodes; i++)
+    {
+      ptr = hb_put_host_name (ptr, verdict->nodes[i].host_name);
+      ptr = hb_put_int (ptr, verdict->nodes[i].state);
+      ptr = hb_put_int (ptr, verdict->nodes[i].flags);
+      ptr = hb_put_int (ptr, verdict->nodes[i].wait_reason);
+    }
+
+  assert (ptr - buffer == HB_VERDICT_FIXED_SIZE + num_nodes * HB_VERDICT_NODE_SIZE);
+  return (int) (ptr - buffer);
+}
+
+/*
+ * hb_unpack_ha_verdict () - unpack the body of SERVER_HA_VERDICT
+ *   return: NO_ERROR, or ER_FAILED if it is not a whole verdict
+ *
+ *   buffer(in):
+ *   size(in): the body size. a later version may append fields: they are ignored
+ *   verdict(out):
+ */
+int
+hb_unpack_ha_verdict (const char *buffer, int size, HB_HA_VERDICT * verdict)
+{
+  const char *ptr = buffer;
+  int i, num_nodes;
+
+  if (size < HB_VERDICT_FIXED_SIZE)
+    {
+      return ER_FAILED;
+    }
+
+  memset (verdict, 0, sizeof (*verdict));
+  ptr = hb_get_int64 (ptr, &verdict->computed_at);
+  ptr = hb_get_int64 (ptr, &verdict->stale_after);
+  ptr = hb_get_int64 (ptr, &verdict->epoch.start);
+  ptr = hb_get_int (ptr, &verdict->epoch.seq);
+  ptr = hb_get_int (ptr, &verdict->local_state);
+  ptr = hb_get_int (ptr, &verdict->flags);
+  ptr = hb_get_host_name (ptr, verdict->old_master, sizeof (verdict->old_master));
+  ptr = hb_get_int (ptr, &verdict->departure);
+  ptr = hb_get_int (ptr, &verdict->num_ended);
+  for (i = 0; i < HB_VERDICT_MAX_ENDED; i++)
+    {
+      ptr = hb_get_int64 (ptr, &verdict->ended[i].epoch.start);
+      ptr = hb_get_int (ptr, &verdict->ended[i].epoch.seq);
+      ptr = hb_get_int (ptr, &verdict->ended[i].reason);
+      ptr = hb_get_int (ptr, &verdict->ended[i].flags);
+    }
+  ptr = hb_get_int (ptr, &num_nodes);
+
+  if (verdict->num_ended < 0 || verdict->num_ended > HB_VERDICT_MAX_ENDED || num_nodes < 0
+      || num_nodes > HB_VERDICT_MAX_NODES || size < HB_VERDICT_FIXED_SIZE + num_nodes * HB_VERDICT_NODE_SIZE)
+    {
+      return ER_FAILED;
+    }
+
+  verdict->num_nodes = num_nodes;
+  for (i = 0; i < num_nodes; i++)
+    {
+      ptr = hb_get_host_name (ptr, verdict->nodes[i].host_name, sizeof (verdict->nodes[i].host_name));
+      ptr = hb_get_int (ptr, &verdict->nodes[i].state);
+      ptr = hb_get_int (ptr, &verdict->nodes[i].flags);
+      ptr = hb_get_int (ptr, &verdict->nodes[i].wait_reason);
+    }
+
+  return NO_ERROR;
 }

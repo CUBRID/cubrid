@@ -44,6 +44,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <syslog.h>
+#include <sys/ioctl.h>
+#include <linux/sockios.h>
 #endif
 
 #include "connection_cl.h"
@@ -155,6 +157,15 @@ static bool hb_cluster_refresh_ping_hosts (void);
 
 static int hb_cluster_calc_score (void);
 
+static INT64 hb_verdict_gone_msecs (void);
+static void hb_cluster_start_promotion (void);
+static void hb_cluster_end_promotion (int reason);
+static bool hb_cluster_compute_verdict (void);
+static void hb_resource_withdraw_promotion (void);
+static void hb_cluster_send_heartbeat_without_gap (int count);
+static void hb_cluster_check_heard_in_promotion (HB_NODE_ENTRY * node, HB_NODE_STATE_TYPE prev_state,
+						 HB_NODE_STATE_TYPE state);
+
 static int hb_set_net_header (HBP_HEADER * header, unsigned char type, bool is_req, unsigned short len,
 			      unsigned int seq, char *dest_host_name);
 static int hb_hostname_to_sin_addr (const char *host, struct in_addr *addr);
@@ -204,6 +215,8 @@ static void hb_resource_job_demote_start_shutdown (HB_JOB_ARG * arg);
 static void hb_resource_job_demote_confirm_shutdown (HB_JOB_ARG * arg);
 static void hb_resource_job_cleanup_all (HB_JOB_ARG * arg);
 static void hb_resource_job_confirm_cleanup_all (HB_JOB_ARG * arg);
+static void hb_resource_job_push_verdict (HB_JOB_ARG * arg);
+static void hb_resource_send_verdict_to_all (void);
 
 static void hb_resource_demote_start_shutdown_server_proc (void);
 static bool hb_resource_demote_confirm_shutdown_server_proc (void);
@@ -289,8 +302,34 @@ static char hb_Nolog_event_msg[LINE_MAX] = "";
 static HB_DEACTIVATE_INFO hb_Deactivate_info = { NULL, 0, false };
 
 static bool hb_Is_activated = true;
-static bool hb_Is_master_node_isolated = false;
 static char hb_Master_host_name[CUB_MAXHOSTNAMELEN];
+
+/*
+ * the promotion of this node to master, for the HA verdict (hb_cluster_compute_verdict ()). under hb_Cluster->lock.
+ * the epoch is not reset by hb_cluster_initialize (): a deact and act in the same cub_master gives a new epoch.
+ */
+typedef struct hb_promotion HB_PROMOTION;
+struct hb_promotion
+{
+  bool valid;
+  HB_EPOCH epoch;
+  INT64 t_master;		/* when this node became master (monotonic msecs) */
+  char old_master[CUB_MAXHOSTNAMELEN];	/* the master this node took over from, or empty */
+  int departure;		/* HB_DEPARTURE of old_master */
+  bool other_master_heard;	/* another node was heard as master after t_master */
+  bool has_lost;		/* a node has been declared lost in it */
+};
+
+static HB_PROMOTION hb_Promotion;
+static HB_EPOCH hb_Last_epoch = { 0, 0 };
+
+static char hb_Old_master_candidate[CUB_MAXHOSTNAMELEN];	/* hb_Master_host_name when this node became to-be-master */
+static int hb_Num_ended_promotions = 0;
+static HB_HA_VERDICT_ENDED hb_Ended_promotions[HB_VERDICT_MAX_ENDED];
+
+/* the latest HA verdict. hb_Verdict_lock takes no other lock while it is held */
+static HB_HA_VERDICT hb_Verdict;
+static pthread_mutex_t hb_Verdict_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* cluster jobs */
 static HB_JOB_FUNC hb_cluster_jobs[] = {
@@ -316,6 +355,7 @@ static HB_JOB_FUNC hb_resource_jobs[] = {
   hb_resource_job_demote_confirm_shutdown,
   hb_resource_job_cleanup_all,
   hb_resource_job_confirm_cleanup_all,
+  hb_resource_job_push_verdict,
   NULL
 };
 
@@ -894,6 +934,7 @@ hb_cluster_job_calc_score (HB_JOB_ARG * arg)
   int error, rv;
   int num_master;
   unsigned int failover_wait_time;
+  HB_NODE_ENTRY *old_master;
   HB_JOB_ARG *job_arg;
   HB_CLUSTER_JOB_ARG *clst_arg;
   char hb_info_str[HB_INFO_STR_MAX];
@@ -904,6 +945,9 @@ hb_cluster_job_calc_score (HB_JOB_ARG * arg)
 
   num_master = hb_cluster_calc_score ();
   hb_Cluster->is_isolated = hb_cluster_is_isolated ();
+
+  /* before any of the cases below returns early (a master that is isolated does not reach calc_end) */
+  (void) hb_cluster_compute_verdict ();
 
   if (hb_Cluster->state == HB_NSTATE_REPLICA || hb_Cluster->hide_to_demote == true)
     {
@@ -989,17 +1033,22 @@ hb_cluster_job_calc_score (HB_JOB_ARG * arg)
       hb_Cluster->state = HB_NSTATE_TO_BE_MASTER;
       hb_cluster_request_heartbeat_to_all ();
 
-      if (hb_Is_master_node_isolated)
+      /* the master this node takes over from, for the HA verdict (hb_cluster_start_promotion ()) */
+      strncpy_bufsize (hb_Old_master_candidate, hb_Master_host_name);
+
+      /* how the master left is what the HA verdict keeps: whether it was heard telling it resigned */
+      old_master = (hb_Master_host_name[0] != '\0') ? hb_return_node_by_name_except_me (hb_Master_host_name) : NULL;
+      if (old_master != NULL && old_master->resigned)
 	{
 	  snprintf (hb_info_str, HB_INFO_STR_MAX,
-		    "%s The current node has failed to receive heartbeat messages from the master node (%s)",
+		    "%s The master node (%s) has lost its role due to server process problem, such as disk failure",
 		    HA_FAILOVER_DIAG_STRING, hb_Master_host_name);
 	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
 	}
       else if (hb_Master_host_name[0] != '\0')
 	{
 	  snprintf (hb_info_str, HB_INFO_STR_MAX,
-		    "%s The master node (%s) has lost its role due to server process problem, such as disk failure",
+		    "%s The current node has failed to receive heartbeat messages from the master node (%s)",
 		    HA_FAILOVER_DIAG_STRING, hb_Master_host_name);
 	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
 	}
@@ -1285,6 +1334,7 @@ hb_cluster_job_failover (HB_JOB_ARG * arg)
       MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
       hb_Cluster->state = HB_NSTATE_MASTER;
       hb_Resource->state = HB_NSTATE_MASTER;
+      hb_cluster_start_promotion ();
 
       error = hb_resource_job_set_expire_and_reorder (HB_RJOB_CHANGE_MODE, HB_JOB_TIMER_IMMEDIATELY);
       assert (error == NO_ERROR);
@@ -1297,6 +1347,7 @@ hb_cluster_job_failover (HB_JOB_ARG * arg)
       MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
       hb_Cluster->state = HB_NSTATE_SLAVE;
     }
+  (void) hb_cluster_compute_verdict ();
 
   hb_help_sprint_nodes_info (hb_info_str, HB_INFO_STR_MAX);
   MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
@@ -1364,6 +1415,12 @@ hb_cluster_job_demote (HB_JOB_ARG * arg)
       /* send state (HB_NSTATE_UNKNOWN) to other nodes for making other node be master */
       hb_Cluster->state = HB_NSTATE_UNKNOWN;
       hb_cluster_request_heartbeat_to_all ();
+      /* a node that resigns hides afterwards: a single lost packet would make it look silent, and the other nodes
+       * may then drop the log of a node that could come back with it */
+      hb_cluster_send_heartbeat_without_gap (2);
+
+      hb_cluster_end_promotion (HB_PROMOTION_END_DEMOTE);
+      (void) hb_cluster_compute_verdict ();
 
       MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1,
 		     "Waiting for a new node to be elected as master");
@@ -1414,6 +1471,9 @@ hb_cluster_job_demote (HB_JOB_ARG * arg)
 	    }
 
 	  hb_Cluster->hide_to_demote = false;
+
+	  /* tell the new master at once that this node is alive: until then, it looks silent to the HA verdict */
+	  hb_cluster_send_heartbeat_without_gap (1);
 
 	  snprintf (hb_info_str, HB_INFO_STR_MAX, "%s Current node has been successfully demoted to slave",
 		    HA_FAILBACK_SUCCESS_STRING);
@@ -1471,6 +1531,9 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
   hb_Cluster->myself->state = hb_Cluster->state;
 
   hb_cluster_request_heartbeat_to_all ();
+
+  hb_cluster_end_promotion (HB_PROMOTION_END_FAILBACK);
+  (void) hb_cluster_compute_verdict ();
 
   snprintf (hb_info_str, HB_INFO_STR_MAX, "%s Current node has been successfully demoted to slave",
 	    HA_FAILBACK_SUCCESS_STRING);
@@ -1885,8 +1948,6 @@ hb_cluster_calc_score (void)
   HB_NODE_ENTRY *node;
   struct timeval now;
 
-  hb_Is_master_node_isolated = false;
-
   if (hb_Cluster == NULL)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_Cluster is null. \n");
@@ -1910,7 +1971,6 @@ hb_cluster_calc_score (void)
 	  if (hb_Cluster->myself != node && node->state == HB_NSTATE_MASTER)
 	    {
 	      // Current master node is isolated. Save master node's host name to hb_Master_host_name. It is used for error message at failover event.
-	      hb_Is_master_node_isolated = true;
 	      snprintf (hb_Master_host_name, sizeof (node->host_name), "%s", node->host_name);
 	    }
 
@@ -1960,6 +2020,468 @@ hb_cluster_calc_score (void)
     }
 
   return num_master;
+}
+
+/*
+ * hb_verdict_gone_msecs() - how long a node must be silent, since this node became master, to be declared gone
+ *   return: msecs
+ *
+ * Note: a master that resigns tells it once and hides until it hears the new master (hb_cluster_job_demote ()
+ *       checks every second). The heartbeat of the new master may be lost once, and then the old master tells its
+ *       state right away. It must not look gone meanwhile: it may come back with the rest of its log.
+ *       It is at least the time calc_score takes to see a node unknown.
+ */
+static INT64
+hb_verdict_gone_msecs (void)
+{
+  INT64 hb_interval = prm_get_integer_value (PRM_ID_HA_HEARTBEAT_INTERVAL_IN_MSECS);
+  INT64 calc_interval = prm_get_integer_value (PRM_ID_HA_CALC_SCORE_INTERVAL_IN_MSECS);
+  INT64 resign_silence;
+
+  resign_silence = HB_JOB_TIMER_WAIT_A_SECOND + 2 * hb_interval + MAX (HB_JOB_TIMER_WAIT_A_SECOND, hb_interval);
+
+  return MAX (calc_interval, resign_silence);
+}
+
+/*
+ * hb_promotion_end_string() - why a promotion ended
+ *   return: string
+ *   reason(in): HB_PROMOTION_END
+ */
+static const char *
+hb_promotion_end_string (int reason)
+{
+  switch (reason)
+    {
+    case HB_PROMOTION_END_DEMOTE:
+      return "demote";
+    case HB_PROMOTION_END_FAILBACK:
+      return "failback";
+    case HB_PROMOTION_END_DEACT:
+      return "deactivate";
+    case HB_PROMOTION_END_STANDBY:
+      return "server standby";
+    case HB_PROMOTION_END_RESOURCE:
+      return "resource not master";
+    case HB_PROMOTION_END_PROMOTED_AGAIN:
+      return "promoted again";
+    case HB_PROMOTION_END_NONE:
+      return "none";
+    default:
+      return "invalid";
+    }
+}
+
+/*
+ * hb_cluster_start_promotion() - keep that this node became master, for the HA verdict
+ *   return: none
+ *
+ * Note: called with hb_Cluster->lock held, when the failover makes this node master. The old master is the node
+ *       that was master when this node became to-be-master (hb_Old_master_candidate), if it has been heard as master
+ *       and is not master now. How it left is what this node heard from it: resigned only if a packet telling it was
+ *       no longer master arrived.
+ */
+static void
+hb_cluster_start_promotion (void)
+{
+  HB_NODE_ENTRY *node, *old_master = NULL;
+  struct timeval now;
+  char hb_info_str[HB_INFO_STR_MAX];
+
+  if (hb_Promotion.valid)
+    {
+      hb_cluster_end_promotion (HB_PROMOTION_END_PROMOTED_AGAIN);
+    }
+
+  if (hb_Last_epoch.start == 0)
+    {
+      gettimeofday (&now, NULL);
+      hb_Last_epoch.start = (INT64) now.tv_sec * 1000 + now.tv_usec / 1000;
+    }
+  hb_Last_epoch.seq++;
+
+  if (hb_Old_master_candidate[0] != '\0')
+    {
+      node = hb_return_node_by_name_except_me (hb_Old_master_candidate);
+      if (node != NULL && node->seen_master && node->state != HB_NSTATE_MASTER)
+	{
+	  old_master = node;
+	}
+    }
+  hb_Old_master_candidate[0] = '\0';
+
+  memset (&hb_Promotion, 0, sizeof (hb_Promotion));
+  hb_Promotion.valid = true;
+  hb_Promotion.epoch = hb_Last_epoch;
+  hb_Promotion.t_master = hb_monotonic_msecs ();
+  if (old_master != NULL)
+    {
+      strncpy_bufsize (hb_Promotion.old_master, old_master->host_name);
+      hb_Promotion.departure = old_master->resigned ? HB_DEPARTURE_RESIGNED : HB_DEPARTURE_SILENT;
+    }
+  else
+    {
+      hb_Promotion.departure = HB_DEPARTURE_NONE;
+    }
+
+  for (node = hb_Cluster->nodes; node; node = node->next)
+    {
+      node->lost = false;
+      node->came_back_told = false;
+    }
+
+  snprintf (hb_info_str, HB_INFO_STR_MAX, "HA verdict: this node became master in epoch %lld.%d (old master %s, %s)",
+	    (long long int) hb_Promotion.epoch.start, hb_Promotion.epoch.seq,
+	    old_master != NULL ? hb_Promotion.old_master : "none", hb_departure_string (hb_Promotion.departure));
+  MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+}
+
+/*
+ * hb_cluster_end_promotion() - keep that the promotion of this node ended, for the HA verdict
+ *   return: none
+ *   reason(in): HB_PROMOTION_END
+ *
+ * Note: called with hb_Cluster->lock held. The latest ended promotions are kept for the applylogdb of a source
+ *       whose log it dropped in one of them (la_skip_tail_record ()).
+ */
+static void
+hb_cluster_end_promotion (int reason)
+{
+  HB_NODE_ENTRY *node;
+  int i;
+  char hb_info_str[HB_INFO_STR_MAX];
+
+  if (!hb_Promotion.valid)
+    {
+      return;
+    }
+
+  for (i = MIN (hb_Num_ended_promotions, HB_VERDICT_MAX_ENDED - 1); i > 0; i--)
+    {
+      hb_Ended_promotions[i] = hb_Ended_promotions[i - 1];
+    }
+  hb_Ended_promotions[0].epoch = hb_Promotion.epoch;
+  hb_Ended_promotions[0].reason = reason;
+  hb_Ended_promotions[0].flags = hb_Promotion.other_master_heard ? HB_VERDICT_OTHER_MASTER_HEARD : 0;
+  if (hb_Num_ended_promotions < HB_VERDICT_MAX_ENDED)
+    {
+      hb_Num_ended_promotions++;
+    }
+
+  hb_Promotion.valid = false;
+  for (node = hb_Cluster->nodes; node; node = node->next)
+    {
+      node->lost = false;
+    }
+
+  snprintf (hb_info_str, HB_INFO_STR_MAX, "HA verdict: the promotion of this node in epoch %lld.%d ended (%s)",
+	    (long long int) hb_Promotion.epoch.start, hb_Promotion.epoch.seq, hb_promotion_end_string (reason));
+  MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+}
+
+/*
+ * hb_cluster_compute_verdict() - compute the HA verdict on the other nodes
+ *   return: whether the verdict changed (but for when it was computed)
+ *
+ * Note: called with hb_Cluster->lock held. A node X is declared lost (its log that was not received can be dropped)
+ *       only when all of these hold:
+ *       - gone: this node is master, in cluster and resource, X has been heard in this cub_master, and X has not
+ *         been heard for hb_verdict_gone_msecs () since the later of its last heartbeat and the promotion.
+ *         A node that resigned speaks again soon after it hears the new master; a node not heard is unknown.
+ *       - not resigned: X is not the old master that told it resigned (hb stop, deact, demote). It may come back
+ *         with the rest of its log.
+ *       - quiet: no node but this and X is heard, replicas included, for hb_verdict_gone_msecs (). Another node may
+ *         have received more of X's log than this node.
+ *       Once declared lost in a promotion, X stays lost until the promotion ends: what an applylogdb did on it
+ *       (a cut file, done reported to the server) is not undone.
+ */
+static bool
+hb_cluster_compute_verdict (void)
+{
+  HB_HA_VERDICT verdict;
+  HB_HA_VERDICT_NODE *vnode;
+  HB_NODE_ENTRY *node, *other;
+  INT64 now, gone_msecs;
+  bool role_master, is_heard_others, is_gone, is_resigned, is_quiet, is_changed;
+  int i, n;
+  const char *reason;
+  char hb_info_str[HB_INFO_STR_MAX];
+
+  now = hb_monotonic_msecs ();
+  gone_msecs = hb_verdict_gone_msecs ();
+  role_master = hb_Cluster->state == HB_NSTATE_MASTER && hb_Resource != NULL && hb_Resource->state == HB_NSTATE_MASTER;
+
+  if (hb_Promotion.valid && !role_master)
+    {
+      hb_cluster_end_promotion (HB_PROMOTION_END_RESOURCE);
+    }
+
+  memset (&verdict, 0, sizeof (verdict));
+  verdict.computed_at = now;
+  verdict.stale_after = 2 * (INT64) prm_get_integer_value (PRM_ID_HA_CHANGEMODE_INTERVAL_IN_MSECS)
+    + prm_get_integer_value (PRM_ID_HA_CALC_SCORE_INTERVAL_IN_MSECS);
+  verdict.local_state = hb_Cluster->state;
+  if (hb_Promotion.valid)
+    {
+      verdict.epoch = hb_Promotion.epoch;
+      verdict.flags |= HB_VERDICT_VALID_PROMOTION;
+      if (hb_Promotion.other_master_heard)
+	{
+	  verdict.flags |= HB_VERDICT_OTHER_MASTER_HEARD;
+	}
+      strncpy_bufsize (verdict.old_master, hb_Promotion.old_master);
+      verdict.departure = hb_Promotion.departure;
+    }
+  verdict.num_ended = hb_Num_ended_promotions;
+  memcpy (verdict.ended, hb_Ended_promotions, sizeof (verdict.ended));
+
+  for (node = hb_Cluster->nodes; node; node = node->next)
+    {
+      if (node == hb_Cluster->myself)
+	{
+	  continue;
+	}
+
+      is_heard_others = false;
+      for (other = hb_Cluster->nodes; other; other = other->next)
+	{
+	  if (other != hb_Cluster->myself && other != node && other->state != HB_NSTATE_UNKNOWN)
+	    {
+	      is_heard_others = true;
+	      break;
+	    }
+	}
+
+      if (is_heard_others)
+	{
+	  node->quiet_since = 0;
+	}
+      else if (node->quiet_since == 0)
+	{
+	  node->quiet_since = now;
+	}
+
+      if (verdict.num_nodes >= HB_VERDICT_MAX_NODES)
+	{
+	  /* not in the verdict: an applylogdb of it waits as if it were heard */
+	  continue;
+	}
+
+      vnode = &verdict.nodes[verdict.num_nodes++];
+      strncpy_bufsize (vnode->host_name, node->host_name);
+      vnode->state = node->state;
+      if (node->priority == HB_REPLICA_PRIORITY)
+	{
+	  vnode->flags |= HB_VERDICT_NODE_IS_REPLICA;
+	}
+      if (node->last_heard == 0)
+	{
+	  vnode->flags |= HB_VERDICT_NODE_NEVER_HEARD;
+	}
+
+      is_gone = role_master && hb_Promotion.valid && node->last_heard != 0
+	&& now - MAX (node->last_heard, hb_Promotion.t_master) >= gone_msecs;
+      if (is_gone)
+	{
+	  vnode->flags |= HB_VERDICT_NODE_GONE;
+	}
+      is_resigned = hb_Promotion.valid && hb_Promotion.departure == HB_DEPARTURE_RESIGNED
+	&& are_hostnames_equal (node->host_name, hb_Promotion.old_master);
+      is_quiet = !is_heard_others && now - node->quiet_since >= gone_msecs;
+
+      if (node->lost || (is_gone && !is_resigned && is_quiet))
+	{
+	  node->lost = true;
+	  hb_Promotion.has_lost = true;
+	  vnode->flags |= HB_VERDICT_NODE_SOURCE_LOST;
+	  vnode->wait_reason = HB_WAIT_NONE;
+	}
+      else if (!role_master || !hb_Promotion.valid)
+	{
+	  vnode->wait_reason = HB_WAIT_NOT_MASTER;
+	}
+      else if (node->last_heard == 0)
+	{
+	  vnode->wait_reason = HB_WAIT_NEVER_HEARD;
+	}
+      else if (!is_gone)
+	{
+	  vnode->wait_reason = HB_WAIT_NOT_ELAPSED;
+	}
+      else if (is_resigned)
+	{
+	  vnode->wait_reason = HB_WAIT_RESIGNED;
+	}
+      else if (is_heard_others)
+	{
+	  vnode->wait_reason = HB_WAIT_OTHER_NODE_HEARD;
+	}
+      else
+	{
+	  vnode->wait_reason = HB_WAIT_HYSTERESIS;
+	}
+    }
+
+  /* both are zeroed before they are filled, so that their padding compares equal */
+  pthread_mutex_lock (&hb_Verdict_lock);
+  if (hb_Resource != NULL && hb_Resource->state != HB_NSTATE_MASTER && (verdict.flags & HB_VERDICT_VALID_PROMOTION))
+    {
+      /* the resource stopped being master meanwhile, and hb_resource_withdraw_promotion () may have run already:
+       * it sets the state before it takes hb_Verdict_lock. the next compute ends the promotion */
+      verdict.flags &= ~HB_VERDICT_VALID_PROMOTION;
+      for (i = 0; i < verdict.num_nodes; i++)
+	{
+	  if (verdict.nodes[i].flags & HB_VERDICT_NODE_SOURCE_LOST)
+	    {
+	      verdict.nodes[i].flags &= ~HB_VERDICT_NODE_SOURCE_LOST;
+	      verdict.nodes[i].wait_reason = HB_WAIT_NOT_MASTER;
+	    }
+	}
+    }
+  hb_Verdict.computed_at = verdict.computed_at;
+  is_changed = memcmp (&hb_Verdict, &verdict, sizeof (verdict)) != 0;
+  memcpy (&hb_Verdict, &verdict, sizeof (verdict));
+  pthread_mutex_unlock (&hb_Verdict_lock);
+
+  if (is_changed)
+    {
+      n = snprintf (hb_info_str, HB_INFO_STR_MAX, "HA verdict: epoch %lld.%d, this node %s",
+		    (long long int) verdict.epoch.start, verdict.epoch.seq,
+		    hb_node_state_string ((HB_NODE_STATE_TYPE) verdict.local_state));
+      for (i = 0; i < verdict.num_nodes && n > 0 && n < HB_INFO_STR_MAX; i++)
+	{
+	  vnode = &verdict.nodes[i];
+	  reason = hb_wait_reason_string (vnode->wait_reason);
+	  n += snprintf (hb_info_str + n, HB_INFO_STR_MAX - n, ", node %s %s %s",
+			 vnode->host_name, hb_node_state_string ((HB_NODE_STATE_TYPE) vnode->state),
+			 (vnode->flags & HB_VERDICT_NODE_SOURCE_LOST) ? "lost" : reason);
+	}
+      MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+
+      /* the resource job sends it: it takes css_Master_socket_anchor_lock, which a cluster job must not.
+       * a queue that was shut down (hb deactivate) would keep the job */
+      if (resource_Jobs != NULL && !resource_Jobs->shutdown)
+	{
+	  (void) hb_resource_job_queue (HB_RJOB_PUSH_VERDICT, NULL, HB_JOB_TIMER_IMMEDIATELY);
+	}
+    }
+
+  return is_changed;
+}
+
+/*
+ * hb_resource_withdraw_promotion() - take back from the verdict that this node is master, at once
+ *   return: none
+ *
+ * Note: called with hb_Resource->lock held, where the resource of this node stops being master and the cluster lock
+ *       cannot be taken (it comes before the resource lock). The next hb_cluster_compute_verdict () ends the
+ *       promotion: until then, the verdict pushed must not say that it is in progress, nor that a source is lost.
+ */
+static void
+hb_resource_withdraw_promotion (void)
+{
+  int i;
+  bool is_changed = false;
+
+  pthread_mutex_lock (&hb_Verdict_lock);
+  if (hb_Verdict.flags & HB_VERDICT_VALID_PROMOTION)
+    {
+      hb_Verdict.flags &= ~HB_VERDICT_VALID_PROMOTION;
+      is_changed = true;
+    }
+  for (i = 0; i < hb_Verdict.num_nodes && i < HB_VERDICT_MAX_NODES; i++)
+    {
+      if (hb_Verdict.nodes[i].flags & HB_VERDICT_NODE_SOURCE_LOST)
+	{
+	  hb_Verdict.nodes[i].flags &= ~HB_VERDICT_NODE_SOURCE_LOST;
+	  hb_Verdict.nodes[i].wait_reason = HB_WAIT_NOT_MASTER;
+	  is_changed = true;
+	}
+    }
+  pthread_mutex_unlock (&hb_Verdict_lock);
+
+  if (is_changed && resource_Jobs != NULL && !resource_Jobs->shutdown)
+    {
+      (void) hb_resource_job_queue (HB_RJOB_PUSH_VERDICT, NULL, HB_JOB_TIMER_IMMEDIATELY);
+    }
+}
+
+/*
+ * hb_cluster_check_heard_in_promotion() - check a heartbeat from a node against the promotion of this node
+ *   return: none
+ *   node(in): the node heard
+ *   prev_state(in): its state before the heartbeat
+ *   state(in): the state it told
+ *
+ * Note: called with hb_Cluster->lock held. The verdict is computed again when the state of a node changes: a node
+ *       heard again is no longer silent at once, not at the next calc_score.
+ *       Two things are logged, as they ask for a rebuild that heartbeat cannot do:
+ *       - another node told it is master after this node became master: both have been master (split-brain). The
+ *         applylogdb of a source this node dropped log of stops at the log past where it dropped it
+ *         (la_skip_tail_record ()), whichever node it is: the node heard may be another than the old master.
+ *       - a node came back after a node was declared lost: the log this node dropped may be on it. cub_master
+ *         does not know whether an applylogdb cut a log (a copied log may have been synchronized), so it is a
+ *         notification that points to the cut notification of applylogdb (a warning is not logged by default).
+ */
+static void
+hb_cluster_check_heard_in_promotion (HB_NODE_ENTRY * node, HB_NODE_STATE_TYPE prev_state, HB_NODE_STATE_TYPE state)
+{
+  char hb_info_str[HB_INFO_STR_MAX];
+
+  if (hb_Promotion.valid && state == HB_NSTATE_MASTER && !hb_Promotion.other_master_heard)
+    {
+      hb_Promotion.other_master_heard = true;
+      snprintf (hb_info_str, HB_INFO_STR_MAX,
+		"HA verdict: node %s is master in epoch %lld.%d of this node: both nodes have been master "
+		"(split-brain). the one that fails back has to be rebuilt", node->host_name,
+		(long long int) hb_Promotion.epoch.start, hb_Promotion.epoch.seq);
+      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+    }
+
+  if (hb_Promotion.valid && hb_Promotion.has_lost && prev_state == HB_NSTATE_UNKNOWN && state != HB_NSTATE_UNKNOWN
+      && !node->came_back_told)
+    {
+      node->came_back_told = true;
+      snprintf (hb_info_str, HB_INFO_STR_MAX,
+		"HA verdict: node %s came back after a node was declared lost in epoch %lld.%d of this node. if an "
+		"applylogdb of this node logged that it cut the log of a source it had not received, node %s may hold "
+		"log this node does not have: rebuild it then", node->host_name,
+		(long long int) hb_Promotion.epoch.start, hb_Promotion.epoch.seq, node->host_name);
+      MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+    }
+
+  if (prev_state != state)
+    {
+      (void) hb_cluster_compute_verdict ();
+    }
+}
+
+/*
+ * hb_cluster_send_heartbeat_without_gap() - send the heartbeat of this node to the other nodes, more times
+ *   return: none
+ *   count(in): how many times
+ *
+ * Note: called with hb_Cluster->lock held, after hb_cluster_request_heartbeat_to_all (). The gap of the nodes is
+ *       not counted again: a lost reply must not make a node unknown sooner.
+ */
+static void
+hb_cluster_send_heartbeat_without_gap (int count)
+{
+  HB_NODE_ENTRY *node;
+  int i;
+
+  for (i = 0; i < count; i++)
+    {
+      for (node = hb_Cluster->nodes; node; node = node->next)
+	{
+	  if (are_hostnames_equal (hb_Cluster->host_name, node->host_name))
+	    {
+	      continue;
+	    }
+
+	  hb_cluster_send_heartbeat_req (node->host_name);
+	}
+    }
 }
 
 /*
@@ -2187,6 +2709,8 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 	node = hb_return_node_by_name_except_me (hbp_header->orig_host_name);
 	if (node)
 	  {
+	    HB_NODE_STATE_TYPE prev_state = node->state;
+
 	    if (node->state == HB_NSTATE_MASTER && node->state != hb_state)
 	      {
 		// Current master node has been demoted. Save master node's host name to hb_Master_host_name. It is used for error message at failover event.
@@ -2197,6 +2721,23 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 	    node->state = hb_state;
 	    node->heartbeat_gap = MAX (0, (node->heartbeat_gap - 1));
 	    gettimeofday (&node->last_recv_hbtime, NULL);
+
+	    /* for the HA verdict: any heartbeat counts as heard, and how a master left is what it told */
+	    node->last_heard = hb_monotonic_msecs ();
+	    if (hb_state == HB_NSTATE_MASTER)
+	      {
+		node->seen_master = true;
+		node->resigned = false;
+		node->last_told_master = true;
+	      }
+	    else if (prev_state == HB_NSTATE_MASTER || node->last_told_master)
+	      {
+		/* calc_score may have marked it unknown before its resignation arrived */
+		node->resigned = true;
+		node->last_told_master = false;
+	      }
+
+	    hb_cluster_check_heard_in_promotion (node, prev_state, hb_state);
 	  }
 	else
 	  {
@@ -2482,6 +3023,13 @@ hb_add_node_to_cluster (char *host_name, unsigned short priority)
       p->heartbeat_gap = 0;
       p->last_recv_hbtime.tv_sec = 0;
       p->last_recv_hbtime.tv_usec = 0;
+      p->last_heard = 0;
+      p->seen_master = false;
+      p->resigned = false;
+      p->last_told_master = false;
+      p->quiet_since = 0;
+      p->lost = false;
+      p->came_back_told = false;
 
       p->next = NULL;
       p->prev = NULL;
@@ -3907,6 +4455,7 @@ hb_resource_job_confirm_start (HB_JOB_ARG * arg)
       if (hb_Resource->state == HB_NSTATE_MASTER && proc->type == HB_PTYPE_SERVER && hb_Cluster->is_isolated == false)
 	{
 	  hb_Resource->state = HB_NSTATE_SLAVE;
+	  hb_resource_withdraw_promotion ();
 	  pthread_mutex_unlock (&hb_Resource->lock);
 
 	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
@@ -4164,6 +4713,9 @@ hb_resource_job_change_mode (HB_JOB_ARG * arg)
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "%s", hb_info_str);
     }
 
+  /* refresh the HA verdict of copylogdb and applylogdb: they do not use one older than its stale_after */
+  hb_resource_send_verdict_to_all ();
+
   pthread_mutex_unlock (&hb_Resource->lock);
 #if !defined(WINDOWS)
   pthread_mutex_unlock (&css_Master_socket_anchor_lock);
@@ -4178,6 +4730,118 @@ hb_resource_job_change_mode (HB_JOB_ARG * arg)
       free_and_init (arg);
     }
   return;
+}
+
+/*
+ * hb_resource_send_verdict_to_all() - send the latest HA verdict to every copylogdb and applylogdb of this node
+ *   return: none
+ *
+ * Note: called with css_Master_socket_anchor_lock and hb_Resource->lock held, so that a connection is not freed
+ *       meanwhile. hb_Verdict_lock is taken alone. A server is not sent it: its master connector ends on a request it
+ *       does not know.
+ *       The send must not block with those locks held: a process that stops reading its master connection would
+ *       stop cub_master. So the message goes in one send that does not wait, and only when the send queue of the
+ *       socket has room for it: otherwise it is skipped, and the next change or change_mode job sends the latest
+ *       one. A part of a message would leave the reader out of step, so the connection is then shut down: the
+ *       process ends on it and heartbeat restarts it, as when it dies.
+ */
+static void
+hb_resource_send_verdict_to_all (void)
+{
+  HB_PROC_ENTRY *proc;
+  HB_HA_VERDICT verdict;
+  char message[3 * sizeof (int) + HB_VERDICT_MAX_BODY_SIZE];
+  int header[3];
+  int body_size, message_size, queued, send_buffer_size;
+  socklen_t optlen;
+  ssize_t nbytes;
+
+  pthread_mutex_lock (&hb_Verdict_lock);
+  memcpy (&verdict, &hb_Verdict, sizeof (verdict));
+  pthread_mutex_unlock (&hb_Verdict_lock);
+
+  if (verdict.computed_at == 0)
+    {
+      /* not computed yet */
+      return;
+    }
+
+  body_size = hb_pack_ha_verdict (&verdict, message + sizeof (header), sizeof (message) - sizeof (header));
+  if (body_size < 0)
+    {
+      assert (false);
+      return;
+    }
+  header[0] = htonl (SERVER_HA_VERDICT);
+  header[1] = htonl (HB_VERDICT_VERSION);
+  header[2] = htonl (body_size);
+  memcpy (message, header, sizeof (header));
+  message_size = (int) sizeof (header) + body_size;
+
+  for (proc = hb_Resource->procs; proc; proc = proc->next)
+    {
+      if ((proc->type != HB_PTYPE_COPYLOGDB && proc->type != HB_PTYPE_APPLYLOGDB) || proc->conn == NULL
+	  || (proc->state != HB_PSTATE_REGISTERED && proc->state != HB_PSTATE_NOT_REGISTERED))
+	{
+	  continue;
+	}
+
+      if (IS_INVALID_SOCKET (proc->conn->fd))
+	{
+	  continue;
+	}
+
+      optlen = sizeof (send_buffer_size);
+      if (ioctl (proc->conn->fd, SIOCOUTQ, &queued) != 0
+	  || getsockopt (proc->conn->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer_size, &optlen) != 0
+	  || queued + message_size > send_buffer_size / 2)
+	{
+	  MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "the HA verdict is not sent: the process does not read it. "
+			       "(pid:%d, args:{%s}).\n", proc->pid, proc->args);
+	  continue;
+	}
+
+      nbytes = send (proc->conn->fd, message, message_size, MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (nbytes == message_size)
+	{
+	  continue;
+	}
+
+      MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "failed to send the HA verdict, sent %d of %d bytes. (pid:%d, args:{%s}).\n",
+			   (int) nbytes, message_size, proc->pid, proc->args);
+      if (nbytes > 0)
+	{
+	  /* the reader would take the rest of the stream for this message */
+	  (void) shutdown (proc->conn->fd, SHUT_RDWR);
+	}
+    }
+}
+
+/*
+ * hb_resource_job_push_verdict() - send the latest HA verdict to every copylogdb and applylogdb of this node
+ *   return: none
+ *
+ *   arg(in):
+ */
+static void
+hb_resource_job_push_verdict (HB_JOB_ARG * arg)
+{
+#if !defined(WINDOWS)
+  pthread_mutex_lock (&css_Master_socket_anchor_lock);
+#endif
+  pthread_mutex_lock (&hb_Resource->lock);
+
+  hb_resource_send_verdict_to_all ();
+
+  pthread_mutex_unlock (&hb_Resource->lock);
+#if !defined(WINDOWS)
+  pthread_mutex_unlock (&css_Master_socket_anchor_lock);
+#endif
+
+  if (arg)
+    {
+      free_and_init (arg);
+    }
 }
 
 /*
@@ -4491,6 +5155,7 @@ hb_cleanup_conn_and_start_process (CSS_CONN_ENTRY * conn, SOCKET sfd)
 	{
 	  /* demote the current node */
 	  hb_Resource->state = HB_NSTATE_SLAVE;
+	  hb_resource_withdraw_promotion ();
 
 	  snprintf (hb_info_str, HB_INFO_STR_MAX,
 		    "%s The master node failed to restart the server process due to repeated failures within a short period of time. The current node will be demoted (args:%s)",
@@ -4581,6 +5246,7 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
   unsigned char proc_state = HB_PSTATE_UNKNOWN;
   char buffer[HB_BUFFER_SZ];
   char error_string[LINE_MAX] = "";
+  bool is_log_process;
 
   if (hb_Resource == NULL)
     {
@@ -4668,7 +5334,14 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
       MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2, "Registered as local process entries",
 		     error_string);
 
+      is_log_process = proc->type != HB_PTYPE_SERVER;
       pthread_mutex_unlock (&hb_Resource->lock);
+
+      /* a copylogdb or applylogdb (re)started has no HA verdict yet: send it the latest one now */
+      if (is_log_process && resource_Jobs != NULL && !resource_Jobs->shutdown)
+	{
+	  (void) hb_resource_job_queue (HB_RJOB_PUSH_VERDICT, NULL, HB_JOB_TIMER_IMMEDIATELY);
+	}
       return;
     }
 
@@ -4828,6 +5501,8 @@ hb_resource_receive_changemode (CSS_CONN_ENTRY * conn)
       proc->state = HB_PSTATE_REGISTERED_AND_STANDBY;
       hb_Cluster->state = HB_NSTATE_SLAVE;
       hb_Resource->state = HB_NSTATE_SLAVE;
+      hb_cluster_end_promotion (HB_PROMOTION_END_STANDBY);
+      (void) hb_cluster_compute_verdict ();
       break;
 
     case HA_SERVER_STATE_TO_BE_STANDBY:
@@ -5195,6 +5870,7 @@ hb_thread_check_disk_failure (void *arg)
 		  /* be silent to avoid blocking write operation on disk */
 		  hb_disable_er_log (HB_NOLOG_DEMOTE_ON_DISK_FAIL, NULL);
 		  hb_Resource->state = HB_NSTATE_SLAVE;
+		  (void) hb_cluster_compute_verdict ();
 
 		  pthread_mutex_unlock (&hb_Resource->lock);
 		  pthread_mutex_unlock (&hb_Cluster->lock);
@@ -5772,6 +6448,7 @@ hb_resource_cleanup (void)
   hb_Resource->procs = NULL;
   hb_Resource->num_procs = 0;
   hb_Resource->state = HB_NSTATE_UNKNOWN;
+  hb_resource_withdraw_promotion ();
   hb_Resource->shutdown = true;
   pthread_mutex_unlock (&hb_Resource->lock);
 
@@ -5815,6 +6492,10 @@ hb_cluster_cleanup (void)
       hb_cluster_send_heartbeat_req (node->host_name);
       node->heartbeat_gap++;
     }
+  hb_cluster_send_heartbeat_without_gap (2);
+
+  hb_cluster_end_promotion (HB_PROMOTION_END_DEACT);
+  (void) hb_cluster_compute_verdict ();
 
   hb_cluster_remove_all_nodes (hb_Cluster->nodes);
   hb_Cluster->nodes = NULL;
@@ -6041,6 +6722,13 @@ hb_reload_config (void)
 	  new_node->heartbeat_gap = current_node->heartbeat_gap;
 	  new_node->last_recv_hbtime.tv_sec = current_node->last_recv_hbtime.tv_sec;
 	  new_node->last_recv_hbtime.tv_usec = current_node->last_recv_hbtime.tv_usec;
+	  new_node->last_heard = current_node->last_heard;
+	  new_node->seen_master = current_node->seen_master;
+	  new_node->resigned = current_node->resigned;
+	  new_node->last_told_master = current_node->last_told_master;
+	  new_node->quiet_since = current_node->quiet_since;
+	  new_node->lost = current_node->lost;
+	  new_node->came_back_told = current_node->came_back_told;
 
 	  /* mark node wouldn't deregister */
 	  current_node->host_name[0] = '\0';
