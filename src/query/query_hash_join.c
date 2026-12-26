@@ -2835,8 +2835,8 @@ hjoin_rtf_entry_sample (HJOIN_RTF_LIST * list, int at)
     }
 }
 
-/* Whether to judge the filter, which has gone from prev rows to entry->rows. One that evaluates an expression for each row
- * is judged again whenever they double, and early if no filter behind it is on: its judgment decides on those too. */
+/* Whether to judge the filter, which has gone from prev rows to entry->rows. One that evaluates an expression for each
+ * row is judged again whenever they double, and early if no filter behind it is on: its judgment decides on those too. */
 static bool
 hjoin_rtf_entry_due (const HJOIN_RTF_LIST * list, const HJOIN_RTF_ENTRY * entry, INT64 prev)
 {
