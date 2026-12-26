@@ -5735,7 +5735,10 @@ locator_create_heap_if_needed (MOP class_mop, bool reuse_oid)
 	{
 	  return NULL;
 	}
-      au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_NONE);
+      if (au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_NONE) != NO_ERROR)
+	{
+	  return NULL;
+	}
 
       if (locator_lob_process_dir (class_, NULL, hfid) != NO_ERROR)
 	{

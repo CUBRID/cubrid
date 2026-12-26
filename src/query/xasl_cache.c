@@ -339,7 +339,8 @@ static void xcache_clone_decache (THREAD_ENTRY * thread_p, XASL_CLONE * xclone, 
 static void xcache_cleanup (THREAD_ENTRY * thread_p);
 static BH_CMP_RESULT xcache_compare_cleanup_candidates (const void *left, const void *right, BH_CMP_ARG ignore_arg);
 static int xcache_get_class_size (THREAD_ENTRY * thread_p, OID * class_oid, int *npages, INT64 * nrows);
-static bool xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
+static int xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry,
+						 bool * recompile_needed);
 static bool xcache_remove_query (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_invalidate_entries (THREAD_ENTRY * thread_p,
 				       bool (*invalidate_check) (XASL_CACHE_ENTRY *, const void *), const void *arg);
@@ -1146,7 +1147,15 @@ xcache_find_sha1 (THREAD_ENTRY * thread_p, const SHA1Hash * sha1, const XASL_CAC
 	}
       else
 	{
-	  bool recompile_needed = xcache_check_recompilation_threshold (thread_p, *xcache_entry);
+	  bool recompile_needed;
+
+	  error_code = xcache_check_recompilation_threshold (thread_p, *xcache_entry, &recompile_needed);
+	  if (error_code != NO_ERROR)
+	    {
+	      xcache_unfix (thread_p, *xcache_entry);
+	      *xcache_entry = NULL;
+	      return error_code;
+	    }
 	  if (recompile_needed)
 	    {
 	      /* We need to recompile. */
@@ -3259,30 +3268,33 @@ xcache_is_size_changed (INT64 compiled, INT64 current, int min_change)
  * xcache_check_recompilation_threshold () - Check if one of the related classes suffered big changes and if we should
  *					     try to recompile the query.
  *
- * return	     : True to recompile query, false otherwise.
- * thread_p (in)     : Thread entry.
- * xcache_entry (in) : XASL cache entry.
+ * return		  : Error code: only an interrupt or the abort of a deadlock victim, which end the statement.
+ * thread_p (in)	  : Thread entry.
+ * xcache_entry (in)	  : XASL cache entry.
+ * recompile_needed (out) : True to recompile query, false otherwise.
  *
  * The sizes are those of the statistics, so a change counts once UPDATE STATISTICS has seen it: a plan compiled before
  * that would be made from the same statistics again.
  */
-static bool
-xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
+static int
+xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, bool * recompile_needed)
 {
   INT64 save_secs = xcache_entry->time_last_rt_check;
   struct timeval crt_time;
   int relobj;
 
+  *recompile_needed = false;
+
   (void) gettimeofday (&crt_time, NULL);
   if ((INT64) crt_time.tv_sec - xcache_entry->time_last_rt_check < XCACHE_RT_TIMEDIFF_IN_SEC)
     {
       /* Too soon. */
-      return false;
+      return NO_ERROR;
     }
   if (!ATOMIC_CAS_64 (&xcache_entry->time_last_rt_check, save_secs, (INT64) crt_time.tv_sec))
     {
       /* Somebody else started the check. */
-      return false;
+      return NO_ERROR;
     }
 
   if ((xcache_entry->xasl_id.cache_flag & XCACHE_ENTRY_RECOMPILED_REQUESTED) != 0)
@@ -3306,10 +3318,11 @@ xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY 
 	  continue;
 	}
 
-      if (xcache_get_class_size (thread_p, &object->oid, &npages, &nrows) != NO_ERROR)
+      int error_code = xcache_get_class_size (thread_p, &object->oid, &npages, &nrows);
+      if (error_code != NO_ERROR)
 	{
-	  /* Is this acceptable? */
-	  return false;
+	  /* Is this acceptable for another error? */
+	  return (error_code == ER_INTERRUPTED || error_code == ER_LK_UNILATERALLY_ABORTED) ? error_code : NO_ERROR;
 	}
       if (npages < 0)
 	{
@@ -3323,11 +3336,12 @@ xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY 
 	  /* A query that has plan variants starts over, or they would stay as the old statistics made them. Any other
 	   * is recompiled in place: mark the entry as request recompile, the client will request a prepare. Whoever
 	   * holds its XASL_ID goes on with the new plan. */
-	  return (xcache_remove_query (thread_p, xcache_entry)
-		  || xcache_entry_set_request_recompile_flag (thread_p, xcache_entry, true));
+	  *recompile_needed = (xcache_remove_query (thread_p, xcache_entry)
+			       || xcache_entry_set_request_recompile_flag (thread_p, xcache_entry, true));
+	  return NO_ERROR;
 	}
     }
-  return false;
+  return NO_ERROR;
 }
 
 /*

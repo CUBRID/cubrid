@@ -4246,14 +4246,10 @@ sm_get_statistics_force (MOP classop)
 	      stats_free_histogram_and_init (class_->histogram);
 	      class_->histogram = NULL;
 	    }
-	  int err = stats_get_statistics (WS_OID (classop), 0, &stats);
-	  if (err == NO_ERROR)
+	  /* the abort of a deadlock victim frees class_ */
+	  if (stats_get_statistics_or_error (WS_OID (classop), 0, &stats) == NO_ERROR)
 	    {
 	      class_->stats = stats;
-	    }
-	  else
-	    {
-	      class_->stats = stats = NULL;
 	    }
 	}
     }
@@ -11800,7 +11796,9 @@ drop_foreign_key_ref (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * flat
 
 end:
 
-  if (class_->constraints != NULL && class_->constraints->extra_status == SM_FLAG_TO_BE_REINTIALIZED)
+  /* the update of the referenced class rolls back to its savepoint when it fails, and that frees class_ */
+  if (classop->object == (MOBJ) class_ && class_->constraints != NULL
+      && class_->constraints->extra_status == SM_FLAG_TO_BE_REINTIALIZED)
     {
       /* Since the constraints have never been reallocated during the above process, just recover the normal status of
        * the constraint. */
@@ -13180,7 +13178,9 @@ update_subclasses (DB_OBJLIST * subclasses)
 	    }
 	  else
 	    {
-	      error = install_new_representation (sub->op, class_, class_->new_);
+	      SM_TEMPLATE *flat = class_->new_;
+
+	      error = install_new_representation (sub->op, class_, flat);
 	      if (error == NO_ERROR)
 		{
 		  /*
@@ -13202,8 +13202,12 @@ update_subclasses (DB_OBJLIST * subclasses)
 		      error = sm_update_statistics_without_gathering_stats (sub->op, STATS_WITH_SAMPLING);
 		    }
 
-		  classobj_free_template (class_->new_);
-		  class_->new_ = NULL;
+		  classobj_free_template (flat);
+		  /* a failure above can have rolled back to a savepoint, and that frees class_ */
+		  if (sub->op->object == (MOBJ) class_)
+		    {
+		      class_->new_ = NULL;
+		    }
 
 		  if (error != NO_ERROR)
 		    {
@@ -13714,8 +13718,8 @@ error_return:
 
   classobj_free_template (flat);
 
-  /* don't touch this class if we aborted ! */
-  if (class_ != NULL && error != ER_LK_UNILATERALLY_ABORTED && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED)
+  /* don't touch this class if an abort freed it, ours or the rollback of a nested update_class () to its savepoint */
+  if (template_->op->object == (MOBJ) class_)
     {
       class_->new_ = NULL;
     }
@@ -14428,15 +14432,19 @@ sm_drop_index (MOP classop, const char *constraint_name)
       return error;
     }
 
-  if (is_partition == 1)
+  if (is_partition != DB_PARTITION_CLASS)
     {
+      /* a partition is under the savepoint of its partitioned class: a second one of the same name would hide it */
       error = tran_system_savepoint (UNIQUE_PARTITION_SAVEPOINT_INDEX);
       if (error != NO_ERROR)
 	{
 	  goto fail_end;
 	}
-
       savepoint_index = 1;
+    }
+
+  if (is_partition == DB_PARTITIONED_CLASS)
+    {
       for (i = 0; sub_partitions[i]; i++)
 	{
 	  if (sm_exist_index (sub_partitions[i], constraint_name, NULL) != NO_ERROR)
@@ -14478,9 +14486,10 @@ sm_drop_index (MOP classop, const char *constraint_name)
        *  then we back propagate the changes to the class property list.
        *  We do this backwards because it's easier, go figure.
        */
-      if (deallocate_index (class_->constraints, &found->index_btid))
+      error = deallocate_index (class_->constraints, &found->index_btid);
+      if (error != NO_ERROR)
 	{
-	  goto severe_error;
+	  goto fail_end;
 	}
 
       BTID_SET_NULL (&found->index_btid);
@@ -14489,36 +14498,26 @@ sm_drop_index (MOP classop, const char *constraint_name)
 
       error = classobj_populate_class_properties (&class_->properties, class_->constraints, ctype);
 
-      if (classobj_cache_class_constraints (class_) != NO_ERROR)
+      if (error != NO_ERROR || classobj_cache_class_constraints (class_) != NO_ERROR
+	  || !classobj_cache_constraints (class_))
 	{
-	  goto severe_error;
-	}
-
-      if (!classobj_cache_constraints (class_))
-	{
-	  goto severe_error;
+	  ASSERT_ERROR_AND_SET (error);
+	  goto fail_end;
 	}
 
       /* Make sure the class is now marked dirty and flushed so that the catalog is updated.  Also update statistics so
        * that the optimizer will know that the index no longer exists. */
-      if (locator_update_class (classop) == NULL)
+      if (locator_update_class (classop) == NULL || locator_flush_class (classop) != NO_ERROR)
 	{
-	  goto severe_error;
+	  ASSERT_ERROR_AND_SET (error);
+	  goto fail_end;
 	}
 
-      if (locator_flush_class (classop) != NO_ERROR)
-	{
-	  goto severe_error;
-	}
-
-      if (sm_update_statistics_without_gathering_stats (classop, STATS_WITH_SAMPLING) != NO_ERROR)
-	{
-	  goto severe_error;
-	}
+      error = sm_update_statistics_without_gathering_stats (classop, STATS_WITH_SAMPLING);
     }
 
 fail_end:
-  if (savepoint_index && error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+  if (savepoint_index && error != NO_ERROR && !ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
     {
       (void) tran_abort_upto_system_savepoint (UNIQUE_PARTITION_SAVEPOINT_INDEX);
     }
@@ -14526,16 +14525,6 @@ fail_end:
     {
       free_and_init (sub_partitions);
     }
-
-  return error;
-
-severe_error:
-  /* Something happened at a bad time, the database is in an inconsistent state.  Must abort the transaction. Save the
-   * error that caused the problem. We should try to disable error overwriting when we abort so the caller can find out
-   * what happened. */
-  assert (er_errid () != NO_ERROR);
-  error = er_errid ();
-  (void) tran_unilaterally_abort ();
 
   return error;
 }
@@ -15175,6 +15164,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
   MOP newmop = NULL;
   bool needs_hierarchy_lock;
   bool set_savepoint = false;
+  const char *savepoint_name = SM_ADD_CONSTRAINT_SAVEPOINT_NAME;
   int partition_type;
   MOP *sub_partitions = NULL;
 
@@ -15322,6 +15312,8 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 		  smt_quit (def);
 		  goto error_exit;
 		}
+	      /* the savepoints of the partitions have the name of ours and hide it: use the one taken before them */
+	      savepoint_name = UNIQUE_PARTITION_SAVEPOINT_INDEX;
 	    }
 	}
 
@@ -15428,7 +15420,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 error_exit:
   if (set_savepoint && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED && error != ER_LK_UNILATERALLY_ABORTED)
     {
-      (void) tran_abort_upto_system_savepoint (SM_ADD_CONSTRAINT_SAVEPOINT_NAME);
+      (void) tran_abort_upto_system_savepoint (savepoint_name);
     }
 
   return error;

@@ -557,6 +557,12 @@ xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id_p, un
     {
       char *class_name = NULL;
 
+      if (lk_grant_code != LK_NOTGRANTED_DUE_TIMEOUT && er_errid () != NO_ERROR)
+	{
+	  /* the statement of a deadlock victim or of an interrupt must end with the error of the lock manager */
+	  goto exit_on_error;
+	}
+
       if (heap_get_class_name (thread_p, class_id_p, &class_name) != NO_ERROR)
 	{
 	  /* ignore */

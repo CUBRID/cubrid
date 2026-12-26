@@ -5998,7 +5998,10 @@ catalog_start_access_with_dir_oid (THREAD_ENTRY * thread_p, CATALOG_ACCESS_INFO 
       assert (lk_grant_code == LK_NOTGRANTED_DUE_ABORTED || lk_grant_code == LK_NOTGRANTED_DUE_TIMEOUT
 	      || lk_grant_code == LK_NOTGRANTED_DUE_ERROR);
 
-      if (catalog_access_info->class_name == NULL)
+      /* the statement of a deadlock victim or of an interrupt must end with the error of the lock manager */
+      error_code = (lk_grant_code != LK_NOTGRANTED_DUE_TIMEOUT) ? er_errid () : NO_ERROR;
+
+      if (error_code == NO_ERROR && catalog_access_info->class_name == NULL)
 	{
 	  if (heap_get_class_name (thread_p, catalog_access_info->class_oid, &catalog_access_info->class_name) !=
 	      NO_ERROR)
@@ -6021,9 +6024,13 @@ catalog_start_access_with_dir_oid (THREAD_ENTRY * thread_p, CATALOG_ACCESS_INFO 
       catalog_access_info->is_systemop_started = false;
 #endif
 
-      error_code = ER_UPDATE_STAT_CANNOT_GET_LOCK;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1,
-	      catalog_access_info->class_name ? catalog_access_info->class_name : "*UNKNOWN-CLASS*");
+      if (error_code == NO_ERROR)
+	{
+	  error_code = ER_UPDATE_STAT_CANNOT_GET_LOCK;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1,
+		  catalog_access_info->class_name ? catalog_access_info->class_name : "*UNKNOWN-CLASS*");
+	}
+      assert (er_errid () != NO_ERROR);
 
       goto error;
     }

@@ -6071,7 +6071,7 @@ stats_get_statistics_from_server (OID * classoid, unsigned int timestamp, int *l
   char *ptr;
   OR_ALIGNED_BUF (OR_OID_SIZE + OR_INT_SIZE) a_request;
   char *request;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply;
 
   assert (stats_buffer != NULL);
@@ -6088,19 +6088,25 @@ stats_get_statistics_from_server (OID * classoid, unsigned int timestamp, int *l
 			 OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &area, length_ptr);
   if (!req_error)
     {
-      or_unpack_int (reply, length_ptr);
+      ptr = or_unpack_int (reply, length_ptr);
+      or_unpack_int (ptr, &req_error);
       *stats_buffer = area;
     }
 
   return req_error;
 #else /* CS_MODE */
+  int error = NO_ERROR;
   THREAD_ENTRY *thread_p = enter_server ();
 
   *stats_buffer = xstats_get_statistics_from_server (thread_p, classoid, timestamp, length_ptr);
+  if (*stats_buffer == NULL && *length_ptr < 0)
+    {
+      error = (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+    }
 
   exit_server (*thread_p);
 
-  return NO_ERROR;
+  return error;
 #endif /* !CS_MODE */
 }
 
