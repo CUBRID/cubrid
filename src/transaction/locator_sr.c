@@ -17078,8 +17078,8 @@ error_exit:
 }
 
 /*
- * xlocator_relocate_lobs () - put the LOBs of every row of a class that are outside the column directories of the
- *			       class there
+ * xlocator_relocate_lobs () - put the LOBs of every row of a class that are in the column directories of another class
+ *			       into those of the class
  *
  * return: NO_ERROR if all OK, ER_ status otherwise
  *

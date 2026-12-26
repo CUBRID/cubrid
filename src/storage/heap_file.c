@@ -1094,6 +1094,7 @@ static SCAN_CODE heap_attrinfo_transform_header_to_disk (THREAD_ENTRY * thread_p
 static int heap_lob_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid, OID * owner);
 static const char *heap_lob_path_relative (const char *path);
 static bool heap_lob_path_is_under (const char *path, const char *dir);
+static bool heap_lob_path_is_top_level (const char *path);
 static bool heap_lob_file_is_missing (const char *path);
 static int heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid,
 					DB_VALUE * dbvalue, bool move_deleted);
@@ -16612,9 +16613,10 @@ heap_lob_column_dir (const HFID * hfid, ATTR_ID attrid, char *dir, size_t size)
  * Note: The column directory (heap_lob_column_dir ()) is under the LOB base path, which DROP and TRUNCATE remove.
  *       The copy is named after the class. elo_copy_with_prefix () moves a transient source instead of copying it.
  *       A source that is older than this transaction and deleted by it keeps its path only when that is safe: in
- *       this column directory (SET b = b), or outside the LOB base path, which no DROP removes. In the directory of
- *       another table (a trigger that archives old.b) it is copied, or DROP of that table would remove the file. A
- *       missing file cannot be copied and keeps its path, instead of failing the statement.
+ *       this column directory (SET b = b), or where no DROP removes it, outside the LOB base path or in a top-level
+ *       directory (a file of an older version, heap_lob_path_is_top_level ()). In the directory of another table
+ *       (a trigger that archives old.b) it is copied, or DROP of that table would remove the file. A missing file
+ *       cannot be copied and keeps its path, instead of failing the statement.
  */
 static int
 heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid, DB_VALUE * dbvalue,
@@ -16662,8 +16664,8 @@ heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATT
     {
       const char *path = ES_POSIX_PATH_POS (elo_p->locator);
 
-      reuse_deleted = (heap_lob_path_relative (path) == NULL || heap_lob_path_is_under (path, lob_path_prefix)
-		       || heap_lob_file_is_missing (path));
+      reuse_deleted = (heap_lob_path_relative (path) == NULL || heap_lob_path_is_top_level (path)
+		       || heap_lob_path_is_under (path, lob_path_prefix) || heap_lob_file_is_missing (path));
     }
   save_meta_data = elo_p->meta_data;
   elo_p->meta_data = new_meta_data;
@@ -17964,10 +17966,10 @@ heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
  * workspace flush (the object template path of triggers, views, ...) sends a LOB still where the client created
  * it. Here, once the class of the row is known, put every LOB this transaction created outside the column
  * directory of heap_lob_owner_class () there. A LOB the transaction did not create is left as it is: the row
- * already stored it, or it is user data. A transient source, or a top-level source the locator entry still
- * names, is referenced by nothing else (the client copied it for this row), so it is moved; any other source
- * is copied. RELOCATED tells whether a value of ATTR_INFO, read from the row by the caller, now names a new
- * file, so that the row has to be rebuilt. */
+ * already stored it (a file of an older version stays in "ces_NNN"), or it is user data. A transient source, or a
+ * top-level source the locator entry still names, is referenced by nothing else (the client copied it for this
+ * row), so it is moved; any other source is copied. RELOCATED tells whether a value of ATTR_INFO, read from the
+ * row by the caller, now names a new file, so that the row has to be rebuilt. */
 int
 heap_relocate_workspace_lob_values (THREAD_ENTRY *thread_p, const OID *class_oid, HEAP_CACHE_ATTRINFO *attr_info,
                                     bool *relocated)
@@ -28889,7 +28891,8 @@ exit:
 }
 
 /*
- * heap_object_relocate_lobs () - Put the LOBs of a row that are outside the column directories of its class there
+ * heap_object_relocate_lobs () - Put the LOBs of a row that are in the column directories of another class into
+ *				  those of its class
  *   return: error code
  *   upd_scancache(in): scan cache of the class heap, started for modification
  *   attr_info(in/out): attribute information of the row, read by the caller
