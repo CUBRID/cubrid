@@ -11431,7 +11431,13 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (void *) * q_cap);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  exch->pool = (HJOIN_EXCH_BUF *) calloc ((size_t) pool_cnt, sizeof (HJOIN_EXCH_BUF));
+  /* calloc () does not know the alignment of the type */
+  exch->pool =
+    (HJOIN_EXCH_BUF *) cub_aligned_alloc (alignof (HJOIN_EXCH_BUF), sizeof (HJOIN_EXCH_BUF) * pool_cnt, ARG_FILE_LINE);
+  if (exch->pool != nullptr)
+    {
+      memset ((void *) exch->pool, 0, sizeof (HJOIN_EXCH_BUF) * pool_cnt);
+    }
   if (exch->work_q == nullptr || exch->free_q == nullptr || exch->pool == nullptr)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_EXCH_BUF) * pool_cnt);
