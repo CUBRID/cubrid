@@ -21,6 +21,8 @@
 
 #include "thread_worker_pool_taskcap.hpp"
 
+#include "scope_exit.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -51,11 +53,10 @@ namespace cubthread
 	return false;
       }
 
-    execute (task);
-    return true;
+    return execute (task);
   }
 
-  void
+  bool
   worker_pool_task_capper::push_task (task<entry> *task)
   {
     std::unique_lock<std::mutex> ulock (m_mutex);
@@ -66,17 +67,25 @@ namespace cubthread
     // Make sure we have the lock.
     assert (ulock.owns_lock ());
 
-    execute (task);
+    return execute (task);
   }
 
-  void
+  bool
   worker_pool_task_capper::execute (task<entry> *task)
   {
     // Safeguard.
     assert (m_tasks_available > 0);
 
+    capped_task *capped = new capped_task (*this, task);
+    if (capped == nullptr)
+      {
+	// no memory: the task stays with the caller
+	return false;
+      }
+
     m_tasks_available--;
-    m_worker_pool->execute (new capped_task (*this, task));
+    m_worker_pool->execute (capped);
+    return true;
   }
 
   void worker_pool_task_capper::end_task ()
@@ -110,8 +119,13 @@ namespace cubthread
   void
   worker_pool_task_capper::capped_task::execute (entry &ctx)
   {
+    // also when the task ends with an exception, or the pool would lose a place for good
+    scope_exit end_task ([this] ()
+    {
+      m_capper.end_task ();
+    });
+
     m_nested_task->execute (ctx);
-    m_capper.end_task ();
   }
 }
 

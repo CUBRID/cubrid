@@ -35,6 +35,7 @@
 
 namespace parallel_query
 {
+  static thread_local int tl_reservations = 0;
 
   worker_manager::worker_manager()
     : m_active_tasks (0),
@@ -79,8 +80,14 @@ namespace parallel_query
     manager->m_reserver = thread_p;
     manager->m_tran_index = thread_p->tran_index;
     lock_group_section_begin (manager->m_tran_index);
+    tl_reservations++;
 
     return manager;
+  }
+
+  int worker_manager::get_reservations_of_thread ()
+  {
+    return tl_reservations;
   }
 
   void worker_manager::release_workers ()
@@ -95,6 +102,7 @@ namespace parallel_query
 
     worker_manager_global::get_manager().release_workers (m_reserved_workers);
     m_reserved_workers = 0;
+    tl_reservations--;
 
     THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
     assert (thread_p != nullptr);

@@ -38,7 +38,9 @@
 #include "connection_sr.h"
 #include "critical_section.h"
 #include "event_log.h"
+#include "fault_injection.h"
 #include "log_impl.h"
+#include "log_manager.h"
 #include "memory_alloc.h"
 #include "message_catalog.h"
 #include "network.h"
@@ -57,6 +59,7 @@
 #endif
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
+#include "thread_task_exception.hpp"
 #include "session.h"
 #include "network_request_def.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -955,6 +958,70 @@ net_server_request_is_refused_when_prepared (THREAD_ENTRY * thread_p, int reques
 }
 
 /*
+ * net_server_end_request_after_exception () - answer the client of a request that an exception cut short. The exception
+ *   is the error of the thread
+ *   return: none
+ *   thread_p(in): this thread handle
+ *   rid(in): CSS request id
+ *   request(in): request constant
+ *   work_start(in): the transaction before the request
+ */
+static void
+net_server_end_request_after_exception (THREAD_ENTRY * thread_p, unsigned int rid, int request,
+					const LOG_WORK_START * work_start)
+{
+  LOG_TDES *tdes;
+  bool runs_alongside = net_server_request_runs_alongside (request);
+  bool has_written_log;
+  int error_code;
+
+  if (request == NET_SERVER_LOGWR_GET_LOG_PAGES)
+    {
+      /* the log flush would wait forever for the log writer entry of this request */
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "net_server_end_request_after_exception: an exception in a log writer");
+    }
+
+  /* a request that runs alongside is not the one that changes the transaction */
+  has_written_log = log_end_work_after_exception (thread_p, runs_alongside ? NULL : work_start);
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (!runs_alongside && tdes != NULL && tdes == work_start->tdes && tdes->trid != work_start->trid)
+    {
+      /* the request ended its transaction before the exception. an error would tell the client that its commit failed */
+      css_break_connection (thread_p->conn_entry);
+      return;
+    }
+
+  if (has_written_log)
+    {
+      /* neither the statement nor the client can undo a part of a request: return_error_to_client () aborts it all, and
+       * the client ends the connection at the abort message */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, thread_p->tran_index,
+	      tdes->client.get_db_user (), tdes->client.get_host_name (), tdes->client.process_id);
+    }
+
+  if (net_request_is_no_reply (request))
+    {
+      return;
+    }
+
+  /* *INDENT-OFF* */
+  error_code = cubmem::catch_alloc_error ([&] ()
+    {
+      return_error_to_client (thread_p, rid);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+    });
+  /* *INDENT-ON* */
+  if (error_code != NO_ERROR)
+    {
+      /* the abort of the transaction may have stopped anywhere, and the client would wait for its answer forever */
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "net_server_end_request_after_exception: no memory for the answer");
+    }
+}
+
+/*
  * net_server_request () - The main server request dispatch handler
  *   return: error status
  *   thrd(in): this thread handle
@@ -970,6 +1037,8 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
   int status = CSS_NO_ERRORS;
   int error_code;
   int lost_tran_index;
+  LOG_WORK_START work_start;
+  bool has_thrown = false;
   CSS_CONN_ENTRY *conn;
 
   conn = thread_p->conn_entry;
@@ -1099,7 +1168,23 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	{
 	  logtb_invalidate_snapshot_data (thread_p);
 	}
-      (*func) (thread_p, rid, buffer, size);
+
+      log_get_work_start (thread_p, &work_start);
+      /* *INDENT-OFF* */
+      (void) cubthread::catch_task_exception (*thread_p, [&] ()
+	{
+	  if ((request == NET_SERVER_QM_QUERY_EXECUTE || request == NET_SERVER_QM_QUERY_PREPARE_AND_EXECUTE)
+	      && FI_TEST (thread_p, FI_TEST_QUERY_REQUEST_BAD_ALLOC, 0) != NO_ERROR)
+	    {
+	      throw std::bad_alloc ();
+	    }
+	  (*func) (thread_p, rid, buffer, size);
+	}, &has_thrown);
+      /* *INDENT-ON* */
+      if (has_thrown)
+	{
+	  net_server_end_request_after_exception (thread_p, rid, request, &work_start);
+	}
 
       thread_p->pop_resource_tracks ();
 

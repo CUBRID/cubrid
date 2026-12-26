@@ -25,12 +25,14 @@
 #include "error_manager.h"
 #include "file_io.h"
 #include "list_file.h"
+#include "log_manager.h"
 #include "memory_alloc.h"
 #include "object_representation.h"
 #include "perf_monitor.h"
 #include "qfile_tuple_layout.h"
 #include "query_executor.h"
 #include "storage_common.h"
+#include "thread_task_exception.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -121,10 +123,10 @@ namespace parallel_query
 
       /* deviations from qexec_merge_list: the output list comes from the coordinator; each side starts at its
        * range start and ends at the next range's start; the merge loop gets the end check and the peer
-       * error/interrupt poll as hooks */
+       * error/interrupt poll as hooks. An exception comes to the same exit as an error, and sets has_thrown */
       int
       execute_range_merge (cubthread::entry &thread_ref, task_manager &task_mgr, merge_manager *m, int range_index,
-			   QFILE_LIST_ID *list_idp)
+			   QFILE_LIST_ID *list_idp, bool *has_thrown)
       {
 	THREAD_ENTRY *thread_p = &thread_ref;
 	QFILE_LIST_MERGE_INFO *merge_infop = m->m_merge_info;
@@ -176,10 +178,18 @@ namespace parallel_query
 	    goto exit_on_error;
 	  }
 
-	scan = position_side (thread_p, &outer, outer_start, outer_end);
-	if (scan == S_SUCCESS)
+	scan = S_ERROR;
+	(void) cubthread::catch_task_exception (thread_ref, [&] ()
+	{
+	  scan = position_side (thread_p, &outer, outer_start, outer_end);
+	  if (scan == S_SUCCESS)
+	    {
+	      scan = position_side (thread_p, &inner, inner_start, inner_end);
+	    }
+	}, has_thrown);
+	if (*has_thrown)
 	  {
-	    scan = position_side (thread_p, &inner, inner_start, inner_end);
+	    goto exit_on_error;
 	  }
 	if (scan == S_END)
 	  {
@@ -201,8 +211,12 @@ namespace parallel_query
 	hooks.should_stop = range_merge_should_stop;
 	hooks.arg = &ctx;
 
-	if (qexec_merge_inner_loop (thread_p, list_idp, merge_infop, &tplrec, &outer, &inner, m->m_compares, m->m_vd,
-				    &hooks) != NO_ERROR)
+	error = cubthread::catch_task_exception (thread_ref, [&] ()
+	{
+	  return qexec_merge_inner_loop (thread_p, list_idp, merge_infop, &tplrec, &outer, &inner, m->m_compares,
+					 m->m_vd, &hooks);
+	}, has_thrown);
+	if (error != NO_ERROR)
 	  {
 	    if (ctx.stopped)
 	      {
@@ -266,6 +280,7 @@ exit_on_stop:
 
       QFILE_LIST_ID *output = m_manager->m_outputs[m_range_index];
       int error = NO_ERROR;
+      bool has_thrown = false;
 
       assert (output != nullptr);
 
@@ -281,10 +296,14 @@ exit_on_stop:
 
       if (!m_task_manager.has_error () && !m_task_manager.check_interrupt (thread_ref))
 	{
-	  error = execute_range_merge (thread_ref, m_task_manager, m_manager, m_range_index, output);
+	  error = execute_range_merge (thread_ref, m_task_manager, m_manager, m_range_index, output, &has_thrown);
 	}
 
       qfile_close_list (&thread_ref, output);
+      if (has_thrown)
+	{
+	  (void) log_end_work_after_exception (&thread_ref, nullptr);
+	}
 
       thread_ref.m_px_stats = nullptr;
       thread_ref.m_uses_px_stats = false;

@@ -43,15 +43,15 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <algorithm>
 #include <vector>
 #include <memory>
 #include <mutex>
-#include <deque>
 #include <string>
-#include <system_error>
 #include <thread>
 #include <sstream>
 #include <cassert>
@@ -115,6 +115,7 @@ namespace cubthread
       // forward definition
       class core_impl;
       class wrapped_task;
+      class task_queue;
       class stats_base;
       class stats;
 
@@ -271,6 +272,40 @@ namespace cubthread
       cubperf::time_point time;
   };
 
+  // worker_pool_impl<Stats>::task_queue
+  //
+  // description
+  //    a FIFO queue of wrapped tasks. the tasks are linked through their own entries (task_queue_entry), so that no
+  //    operation allocates memory or fails.
+  //
+  template <stats_t Stats>
+  class worker_pool_impl<Stats>::task_queue
+  {
+    public:
+      task_queue ();
+      ~task_queue ();
+
+      task_queue (const task_queue &) = delete;
+      task_queue &operator= (const task_queue &) = delete;
+
+      bool empty (void) const;
+      std::size_t size (void) const;
+
+      void push_back (wrapped_task &&task_ref);
+      void push_front (wrapped_task &&task_ref);
+      wrapped_task pop_front (void);
+      // moves all tasks of the other queue behind the tasks of this one
+      void append (task_queue &other);
+
+      std::chrono::steady_clock::time_point get_front_submission_time (void) const;
+      bool has_lock_owner (void) const;
+
+    private:
+      task_type *m_head;
+      task_type *m_tail;
+      std::size_t m_size;
+  };
+
   // worker_pool_impl<Stats>::core
   //
   // description
@@ -306,7 +341,8 @@ namespace cubthread
 
       // notify workers to stop; if any of core's workers are still running, returns true
       bool stop_execution (void) override;
-      virtual std::deque<wrapped_task> take_queued_tasks (void);
+      // moves the queued tasks into the given queue
+      virtual void take_queued_tasks (task_queue &taken);
 
       // get a task or add worker to free active list (still running, but ready to execute another task)
       std::optional<wrapped_task> get_task_or_become_available (worker &worker_arg);
@@ -353,7 +389,7 @@ namespace cubthread
       mutable std::condition_variable m_workers_readers_cv;
 
       std::vector<worker *> m_available_workers;
-      std::deque<wrapped_task> m_task_queue;
+      task_queue m_task_queue;
 
       // guards the members in core
       mutable std::mutex m_core_mutex;
@@ -494,6 +530,8 @@ namespace cubthread
   template <stats_t Stats>
   class worker_pool_impl<Stats>::wrapped_task
   {
+      friend class task_queue;
+
     private:
       struct task_only
       {
@@ -522,7 +560,6 @@ namespace cubthread
       wrapped_task &operator= (wrapped_task &&other) = delete;
 
       cubperf::time_point &get_time (void);
-      std::chrono::steady_clock::time_point get_submission_time (void) const;
       task_admission get_admission (void) const;
       bool is_lock_owner (void) const;
 
@@ -531,6 +568,11 @@ namespace cubthread
       void retire (void);
 
     private:
+      // from the queue
+      explicit wrapped_task (task_type &queued_task);
+      // to the queue; the queue owns the task afterwards
+      task_type *move_to_queue_entry (void);
+
       inner_type m_inner;
       task_submission_options m_options;
       std::chrono::steady_clock::time_point m_submission_time;
@@ -588,6 +630,10 @@ namespace cubthread
   // use it as core count if the task execution must be highly tuned.
   // does not return 0
   std::size_t system_core_count (void);
+
+  // log that a task let out an exception
+  void wp_report_task_out_of_memory (const std::string &pool_name);
+  void wp_report_task_exception (const std::string &pool_name, const char *what);
 
   bool wp_is_thread_always_alive_forced ();
   void wp_set_force_thread_always_alive ();
@@ -780,17 +826,12 @@ namespace cubthread
 
     // all submissions admitted before the stop flag are now completely handed off or requeued. New submissions are
     // rejected before touching a core, so this is the only queue-drain pass required.
-    std::deque<wrapped_task> queued_tasks;
+    task_queue queued_tasks;
     for (const auto &it : m_cores)
       {
 	assert (dynamic_cast<core_impl *> (it.get ()));
 
-	std::deque<wrapped_task> core_tasks = static_cast<core_impl *> (it.get ())->take_queued_tasks ();
-	while (!core_tasks.empty ())
-	  {
-	    queued_tasks.push_back (std::move (core_tasks.front ()));
-	    core_tasks.pop_front ();
-	  }
+	static_cast<core_impl *> (it.get ())->take_queued_tasks (queued_tasks);
       }
 
     // publish worker stop requests before invoking arbitrary task retirement callbacks. slow callback must not delay
@@ -802,8 +843,7 @@ namespace cubthread
 
     while (!queued_tasks.empty ())
       {
-	wrapped_task queued_task = std::move (queued_tasks.front ());
-	queued_tasks.pop_front ();
+	wrapped_task queued_task = queued_tasks.pop_front ();
 	queued_task.retire ();
       }
 
@@ -1145,8 +1185,7 @@ namespace cubthread
 	    m_task_queue.push_back (std::move (task_ref));
 
 	    // dispatch the oldest queued task first
-	    wrapped_task queued_task = std::move (m_task_queue.front ());
-	    m_task_queue.pop_front ();
+	    wrapped_task queued_task = m_task_queue.pop_front ();
 
 	    ulock.unlock ();
 
@@ -1218,15 +1257,12 @@ namespace cubthread
   }
 
   template <stats_t Stats>
-  std::deque<typename worker_pool_impl<Stats>::wrapped_task>
-  worker_pool_impl<Stats>::core_impl::take_queued_tasks (void)
+  void
+  worker_pool_impl<Stats>::core_impl::take_queued_tasks (task_queue &taken)
   {
-    std::deque<wrapped_task> queued_tasks;
-
     std::lock_guard<std::mutex> lock (m_core_mutex);
 
-    queued_tasks.swap (m_task_queue);
-    return queued_tasks;
+    taken.append (m_task_queue);
   }
 
   template <stats_t Stats>
@@ -1237,8 +1273,7 @@ namespace cubthread
 
     if (m_parent_pool->is_running () && !m_task_queue.empty ())
       {
-	wrapped_task queued_task = std::move (m_task_queue.front ());
-	m_task_queue.pop_front ();
+	wrapped_task queued_task = m_task_queue.pop_front ();
 
 	return std::optional<wrapped_task> (std::in_place, std::move (queued_task));
       }
@@ -1478,11 +1513,25 @@ namespace cubthread
     if (unexecuted_task.has_value ())
       {
 	// failed to start new thread
-	std::lock_guard<std::mutex> lock (this->m_core_mutex);
+	std::unique_lock<std::mutex> ulock (this->m_core_mutex);
 	// requeue the task at the front to preserve FIFO order
 	m_task_queue.push_front (std::move (*unexecuted_task));
 	// return the worker back
 	m_available_workers.push_back (worker_p);
+
+	// a thread that became idle while the task was out of the queue did not see it, and waits to be notified
+	worker_p = static_cast<worker_impl *> (get_available_worker ());
+	if (!m_parent_pool->is_running () || !worker_p->has_thread ())
+	  {
+	    m_available_workers.push_back (worker_p);
+	    return;
+	  }
+
+	wrapped_task queued_task = m_task_queue.pop_front ();
+
+	ulock.unlock ();
+
+	try_execute_task (worker_p, std::move (queued_task));
       }
   }
 
@@ -1575,8 +1624,9 @@ namespace cubthread
 	thread = std::thread (&worker_impl::run_in_thread, this);
 	thread.detach ();
       }
-    catch (const std::system_error &e)
+    catch (const std::exception &e)
       {
+	// no thread (std::system_error), or no memory for its start (std::bad_alloc)
 	std::size_t previous = m_active_thread_count.fetch_sub (1, std::memory_order_acq_rel);
 	assert (previous > 0);
 	// er_set ( ... )
@@ -1859,7 +1909,24 @@ namespace cubthread
     publish_running_context ();
 
     // execute task
-    m_wrapped_task->execute (*m_context_p);
+    // a task must handle its own exceptions, since only the task can tell its submitter that it failed. the catch blocks
+    // keep the thread, and the task is retired as after a normal end
+    try
+      {
+	m_wrapped_task->execute (*m_context_p);
+      }
+    catch (const std::bad_alloc &)
+      {
+	wp_report_task_out_of_memory (m_parent_core->get_parent_pool ()->get_name ());
+      }
+    catch (const std::exception &e)
+      {
+	wp_report_task_exception (m_parent_core->get_parent_pool ()->get_name (), e.what ());
+      }
+    catch (...)
+      {
+	wp_report_task_exception (m_parent_core->get_parent_pool ()->get_name (), "unknown exception");
+      }
 
     // first, since the slot daemon reads the slot of a published context, which the next call takes away
     unpublish_running_context ();
@@ -2058,6 +2125,37 @@ namespace cubthread
   }
 
   template <stats_t Stats>
+  worker_pool_impl<Stats>::wrapped_task::wrapped_task (task_type &queued_task)
+    : m_options (queued_task.m_queue_entry.options)
+    , m_submission_time (queued_task.m_queue_entry.submission_time)
+  {
+    m_inner.task = &queued_task;
+    if constexpr (Stats == stats_t::on)
+      {
+	m_inner.time = queued_task.m_queue_entry.stats_time;
+      }
+  }
+
+  template <stats_t Stats>
+  typename worker_pool::task_type *
+  worker_pool_impl<Stats>::wrapped_task::move_to_queue_entry (void)
+  {
+    assert (m_inner.task != nullptr);
+
+    task_type *task_p = m_inner.task;
+
+    task_p->m_queue_entry.options = m_options;
+    task_p->m_queue_entry.submission_time = m_submission_time;
+    if constexpr (Stats == stats_t::on)
+      {
+	task_p->m_queue_entry.stats_time = m_inner.time;
+      }
+
+    m_inner.task = nullptr;
+    return task_p;
+  }
+
+  template <stats_t Stats>
   worker_pool_impl<Stats>::wrapped_task::~wrapped_task (void)
   {
     assert (m_inner.task == nullptr);
@@ -2075,13 +2173,6 @@ namespace cubthread
       {
 	m_inner.time = other.m_inner.time;
       }
-  }
-
-  template <stats_t Stats>
-  std::chrono::steady_clock::time_point
-  worker_pool_impl<Stats>::wrapped_task::get_submission_time (void) const
-  {
-    return m_submission_time;
   }
 
   template <stats_t Stats>
@@ -2124,6 +2215,138 @@ namespace cubthread
 
     m_inner.task->retire ();
     m_inner.task = nullptr;
+  }
+
+  //////////////////////////////////////////////////////////////////////////
+  // worker_pool_impl<Stats>::task_queue
+  //////////////////////////////////////////////////////////////////////////
+
+  template <stats_t Stats>
+  worker_pool_impl<Stats>::task_queue::task_queue (void)
+    : m_head (nullptr)
+    , m_tail (nullptr)
+    , m_size (0)
+  {
+  }
+
+  template <stats_t Stats>
+  worker_pool_impl<Stats>::task_queue::~task_queue (void)
+  {
+    assert (empty ());
+  }
+
+  template <stats_t Stats>
+  bool
+  worker_pool_impl<Stats>::task_queue::empty (void) const
+  {
+    return m_head == nullptr;
+  }
+
+  template <stats_t Stats>
+  std::size_t
+  worker_pool_impl<Stats>::task_queue::size (void) const
+  {
+    return m_size;
+  }
+
+  template <stats_t Stats>
+  void
+  worker_pool_impl<Stats>::task_queue::push_back (wrapped_task &&task_ref)
+  {
+    task_type *task_p = task_ref.move_to_queue_entry ();
+
+    task_p->m_queue_entry.next = nullptr;
+    if (m_tail == nullptr)
+      {
+	m_head = task_p;
+      }
+    else
+      {
+	m_tail->m_queue_entry.next = task_p;
+      }
+    m_tail = task_p;
+    ++m_size;
+  }
+
+  template <stats_t Stats>
+  void
+  worker_pool_impl<Stats>::task_queue::push_front (wrapped_task &&task_ref)
+  {
+    task_type *task_p = task_ref.move_to_queue_entry ();
+
+    task_p->m_queue_entry.next = m_head;
+    m_head = task_p;
+    if (m_tail == nullptr)
+      {
+	m_tail = task_p;
+      }
+    ++m_size;
+  }
+
+  template <stats_t Stats>
+  typename worker_pool_impl<Stats>::wrapped_task
+  worker_pool_impl<Stats>::task_queue::pop_front (void)
+  {
+    assert (!empty ());
+
+    task_type *task_p = m_head;
+
+    m_head = task_p->m_queue_entry.next;
+    if (m_head == nullptr)
+      {
+	m_tail = nullptr;
+      }
+    --m_size;
+
+    return wrapped_task (*task_p);
+  }
+
+  template <stats_t Stats>
+  void
+  worker_pool_impl<Stats>::task_queue::append (task_queue &other)
+  {
+    if (other.empty ())
+      {
+	return;
+      }
+
+    if (m_tail == nullptr)
+      {
+	m_head = other.m_head;
+      }
+    else
+      {
+	m_tail->m_queue_entry.next = other.m_head;
+      }
+    m_tail = other.m_tail;
+    m_size += other.m_size;
+
+    other.m_head = nullptr;
+    other.m_tail = nullptr;
+    other.m_size = 0;
+  }
+
+  template <stats_t Stats>
+  std::chrono::steady_clock::time_point
+  worker_pool_impl<Stats>::task_queue::get_front_submission_time (void) const
+  {
+    assert (!empty ());
+
+    return m_head->m_queue_entry.submission_time;
+  }
+
+  template <stats_t Stats>
+  bool
+  worker_pool_impl<Stats>::task_queue::has_lock_owner (void) const
+  {
+    for (const task_type *task_p = m_head; task_p != nullptr; task_p = task_p->m_queue_entry.next)
+      {
+	if (task_p->is_lock_owner ())
+	  {
+	    return true;
+	  }
+      }
+    return false;
   }
 
   //////////////////////////////////////////////////////////////////////////

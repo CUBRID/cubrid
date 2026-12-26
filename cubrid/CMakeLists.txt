@@ -66,6 +66,7 @@ set(THREAD_HEADERS
   ${THREAD_DIR}/thread_looper.hpp
   ${THREAD_DIR}/thread_manager.hpp
   ${THREAD_DIR}/thread_task.hpp
+  ${THREAD_DIR}/thread_task_exception.hpp
   ${THREAD_DIR}/thread_waiter.hpp
   ${THREAD_DIR}/thread_worker_pool.hpp
   ${THREAD_DIR}/thread_worker_pool_impl.hpp
@@ -164,6 +165,7 @@ set (BASE_HEADERS
   ${BASE_DIR}/lockfree_transaction_table.hpp
   ${BASE_DIR}/lockfree_transaction_system.hpp
   ${BASE_DIR}/mem_block.hpp
+  ${BASE_DIR}/alloc_error.hpp
   ${BASE_DIR}/memory_cwrapper.h
   ${BASE_DIR}/memory_wrapper.hpp
   ${BASE_DIR}/memory_monitor_common.hpp

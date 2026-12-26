@@ -33,8 +33,9 @@ namespace cubthread
       explicit worker_pool_task_capper (worker_pool *worker_pool);
       ~worker_pool_task_capper () = default;
 
+      // both return false when the task was not accepted, for want of a place or of memory; the caller still owns it
       bool try_task (task<entry> *task);
-      void push_task (task<entry> *task);
+      bool push_task (task<entry> *task);
       cubthread::worker_pool *get_worker_pool () const;
 
     private:
@@ -43,7 +44,7 @@ namespace cubthread
 
       void end_task ();
 
-      void execute (task<entry> *task); // function does not acquire m_mutex lock
+      bool execute (task<entry> *task); // function does not acquire m_mutex lock
 
       cubthread::worker_pool *m_worker_pool;
       size_t m_tasks_available;

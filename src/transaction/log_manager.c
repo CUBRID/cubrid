@@ -50,6 +50,7 @@
 
 #include "log_manager.h"
 #include "schema_system_catalog_constants.h"
+#include "alloc_error.hpp"
 
 #include "btree.h"
 #include "elo.h"
@@ -82,6 +83,7 @@
 #include "log_volids.hpp"
 #include "log_writer.h"
 #include "partition_sr.h"
+#include "px_worker_manager.hpp"
 #include "filter_pred_cache.h"
 #include "heap_file.h"
 #include "heap_oos.hpp"
@@ -4569,6 +4571,130 @@ log_sysop_abort_and_defer_wake (THREAD_ENTRY * thread_p, const LOG_LSA * start_l
       lock_deferred_wake_mark (thread_p, tdes->tran_index);
     }
 }
+
+#if defined (SERVER_MODE)
+/*
+ * log_get_work_start () - Note the transaction before a request or a task of it runs, for
+ *			   log_end_work_after_exception ()
+ *
+ * return	 : Void.
+ * thread_p (in) : Thread entry.
+ * start (out)   : The transaction as it is now.
+ */
+void
+log_get_work_start (THREAD_ENTRY * thread_p, LOG_WORK_START * start)
+{
+  const LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  start->tdes = tdes;
+  start->trid = (tdes != NULL) ? tdes->trid : NULL_TRANID;
+  start->state = (tdes != NULL) ? tdes->state : TRAN_ACTIVE;
+  start->tail_lsa = (tdes != NULL) ? tdes->tail_lsa : NULL_LSA;
+  start->topops_last = (tdes != NULL) ? tdes->topops.last : -1;
+}
+
+/*
+ * log_check_state_after_exception () - End the server at once, without a flush, if an exception left a state that the
+ *					server cannot go on from. Restart brings a consistent database back
+ *
+ * return	     : Void.
+ * thread_p (in)     : Thread entry.
+ * reservations (in) : parallel_query::worker_manager::get_reservations_of_thread () before the work
+ *
+ * Note: what cannot be seen here is a mutex, or a critical section entered as a reader, that a C function left locked.
+ */
+void
+log_check_state_after_exception (THREAD_ENTRY * thread_p, int reservations)
+{
+  const char *reason = NULL;
+  int i;
+
+  for (i = 0; i < CRITICAL_SECTION_COUNT; i++)
+    {
+      if (csect_check_own (thread_p, i) == 1)
+	{
+	  reason = "in a critical section";
+	}
+    }
+  if (pgbuf_is_permanent_page_latched_for_write (thread_p))
+    {
+      reason = "in the change of a page";
+    }
+  /* *INDENT-OFF* */
+  if (parallel_query::worker_manager::get_reservations_of_thread () > reservations)
+    {
+      /* the workers use the memory of the functions that the exception left */
+      reason = "in the leader of parallel workers";
+    }
+  /* *INDENT-ON* */
+
+  if (reason != NULL)
+    {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "log_check_state_after_exception: an exception %s", reason);
+    }
+}
+
+/*
+ * log_end_work_after_exception () - Bring back a state that the server can go on from, after an exception cut a request
+ *				     or a task short: give back the pages it left latched and abort the system
+ *				     operations it left open. Where that is not possible the server ends
+ *
+ * return	 : true if the transaction wrote log since the start. The caller has to abort it then: a part of the work
+ *		   may be done.
+ * thread_p (in) : Thread entry.
+ * start (in)    : The transaction before the work, or NULL if the transaction is another thread's to end.
+ */
+bool
+log_end_work_after_exception (THREAD_ENTRY * thread_p, const LOG_WORK_START * start)
+{
+  LOG_TDES *tdes = (start != NULL) ? LOG_FIND_CURRENT_TDES (thread_p) : NULL;
+  LOG_WORK_START begin = { tdes, NULL_TRANID, TRAN_ACTIVE, NULL_LSA, -1 };
+  int error_code = NO_ERROR;
+
+  log_check_state_after_exception (thread_p, 0);
+
+  if (tdes != NULL && tdes->is_system_main_transaction ())
+    {
+      /* not a transaction of the request: it only had none yet */
+      tdes = NULL;
+    }
+  if (tdes == NULL)
+    {
+      pgbuf_unfix_all_after_exception (thread_p);
+      return false;
+    }
+
+  if (tdes == start->tdes && tdes->trid == start->trid)
+    {
+      begin = *start;
+    }
+  if (tdes->state != begin.state)
+    {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "log_end_work_after_exception: an exception in the end of a transaction");
+    }
+
+  pgbuf_unfix_all_after_exception (thread_p);
+
+  /* *INDENT-OFF* */
+  error_code = cubmem::catch_alloc_error ([&] ()
+    {
+      while (tdes->topops.last > begin.topops_last)
+	{
+	  log_sysop_abort (thread_p);
+	}
+    });
+  /* *INDENT-ON* */
+  if (error_code != NO_ERROR)
+    {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "log_end_work_after_exception: no memory to abort a system operation");
+    }
+
+  return !LSA_EQ (&tdes->tail_lsa, &begin.tail_lsa);
+}
+#endif /* SERVER_MODE */
 
 /*
  * log_sysop_attach_to_outer () - Attach system operation to its immediate parent (another system operation or, if this

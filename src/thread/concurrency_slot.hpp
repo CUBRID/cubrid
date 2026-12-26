@@ -34,7 +34,6 @@
 #include <chrono>
 #include <vector>
 #include <list>
-#include <queue>
 #include <memory>
 #include <mutex>
 
@@ -92,6 +91,7 @@ namespace cubthread
   class concurrency_slot
   {
       friend class concurrency_slot_pool;
+      friend class concurrency_slot_queue;
 
     public:
       ~concurrency_slot ();
@@ -121,7 +121,32 @@ namespace cubthread
       bool m_steal_on_demand; // the wait gives the slot up only while a core of the worker pool needs one
       std::chrono::time_point<std::chrono::steady_clock> m_wait_since;
 
+      concurrency_slot *m_next_free; // used by concurrency_slot_queue
+
       // guarded by the holder pool mutex (core mutex)
+  };
+
+  // free slots, first in first out. they are linked through the slots, so giving a slot back needs no memory and cannot
+  // fail
+  class concurrency_slot_queue
+  {
+    public:
+      concurrency_slot_queue ();
+      ~concurrency_slot_queue ();
+
+      concurrency_slot_queue (const concurrency_slot_queue &) = delete;
+      concurrency_slot_queue &operator= (const concurrency_slot_queue &) = delete;
+
+      bool empty () const;
+      std::size_t size () const;
+
+      void push (std::unique_ptr<concurrency_slot> slot);
+      std::unique_ptr<concurrency_slot> pop ();
+
+    private:
+      concurrency_slot *m_head;
+      concurrency_slot *m_tail;
+      std::size_t m_size;
   };
 
   class concurrency_slot_pool : public concurrency_slot_subscriber
@@ -132,18 +157,21 @@ namespace cubthread
 
       virtual void initialize (void *identifier, std::size_t concurrency);
 
-      void adjust_concurrency (std::size_t concurrency);
-      void adjust_concurrency (std::size_t concurrency, std::unique_lock<std::mutex> &ulock);
+      // return false when there is no memory for all the slots that are missing. the pool then goes on with fewer
+      bool adjust_concurrency (std::size_t concurrency);
+      bool adjust_concurrency (std::size_t concurrency, std::unique_lock<std::mutex> &ulock);
 
       // for worker
       std::unique_ptr<concurrency_slot> try_acquire_slot ();
       std::unique_ptr<concurrency_slot> try_acquire_slot (std::unique_lock<std::mutex> &ulock);
+      // returns nullptr when there is no memory for the slot
       std::unique_ptr<concurrency_slot> acquire_temporary_slot (std::unique_lock<std::mutex> &ulock);
 
       bool acquire_slot (cubthread::entry *thread_p);
       // wait path may return with ulock unlocked
       bool acquire_slot (cubthread::entry *thread_p, std::unique_lock<std::mutex> &ulock);
-      // goes over the concurrency target when the core has no free slot; release_slot () removes the excess
+      // goes over the concurrency target when the core has no free slot; release_slot () removes the excess.
+      // without memory for the slot, the entry goes on without one
       void acquire_slot_without_wait (cubthread::entry *thread_p);
 
       void release_slot (std::unique_ptr<concurrency_slot> slot);
@@ -183,7 +211,7 @@ namespace cubthread
 
       const void *m_parent;
 
-      std::queue<std::unique_ptr<concurrency_slot>> m_available_slots;
+      concurrency_slot_queue m_available_slots;
 
       bool m_surplus;
       std::chrono::time_point<std::chrono::steady_clock> m_surplus_since;

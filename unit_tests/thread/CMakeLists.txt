@@ -71,5 +71,19 @@ endif ()
 add_test(NAME test_thread_wakeup COMMAND test_thread_wakeup)
 set_tests_properties(test_thread_wakeup PROPERTIES TIMEOUT 60)
 
+# Worker pools must take every task, and keep their threads, when memory runs out. A separate executable because it
+# replaces operator new.
+set_source_files_properties(test_worker_pool.cpp PROPERTIES LANGUAGE CXX)
+add_executable(test_thread_worker_pool test_worker_pool.cpp)
+target_compile_definitions(test_thread_worker_pool PRIVATE ${COMMON_DEFS})
+target_include_directories(test_thread_worker_pool PRIVATE ${TEST_INCLUDES})
+if(UNIX)
+  target_link_libraries(test_thread_worker_pool LINK_PRIVATE cubrid)
+elseif(WIN32)
+  target_link_libraries(test_thread_worker_pool LINK_PRIVATE cubrid-win-lib)
+endif ()
+add_test(NAME test_thread_worker_pool COMMAND test_thread_worker_pool)
+set_tests_properties(test_thread_worker_pool PROPERTIES TIMEOUT 300)
+
 add_test(NAME test_thread COMMAND test_thread)
 set_tests_properties(test_thread PROPERTIES TIMEOUT 60)

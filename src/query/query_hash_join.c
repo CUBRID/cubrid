@@ -60,6 +60,7 @@
 #include "xasl_predicate.hpp"
 
 #if defined (SERVER_MODE)
+#include "log_manager.h"
 #include "partition_sr.h"
 #include "px_interrupt.hpp"
 #include "px_parallel.hpp"
@@ -69,6 +70,7 @@
 #include "px_worker_manager.hpp"
 #include "scope_exit.hpp"
 #include "stream_to_xasl.h"
+#include "thread_task_exception.hpp"
 #include "xasl_cache.h"
 #include "xasl_iteration.hpp"
 #include "xasl_unpack_info.hpp"
@@ -3880,7 +3882,6 @@ public:
   }
   void execute (cubthread::entry & thread_ref) override
   {
-    (void) thread_ref;
     int n_lanes = m_ctx->bs->num_lanes;
     for (;;)
       {
@@ -3889,7 +3890,15 @@ public:
 	  {
 	    break;
 	  }
-	hjoin_ht0_build_run_lane (m_ctx, l);
+	/* the lane without its records must not count as built */
+	int err = cubthread::catch_task_exception (thread_ref, [&] ()
+	  {
+	    hjoin_ht0_build_run_lane (m_ctx, l);
+	  });
+	if (err != NO_ERROR)
+	  {
+	    m_ctx->outs[l].err = err;
+	  }
       }
   }
   void retire () override
@@ -7736,6 +7745,8 @@ public:
       m_ovf_buf (nullptr),
       m_ovf_cap (0),
       m_handlers_initialized (false),
+      m_has_thrown (false),
+      m_is_finalized (false),
       m_local_reversed (false),
       m_local_probe_rows (0),
       m_local_matched_rows (0),
@@ -7771,7 +7782,10 @@ public:
 					   }
 				       });
 
-    int err_code = initialize (thread_ref);
+    int err_code = cubthread::catch_task_exception (thread_ref, [&] ()
+						    {
+						      return initialize (thread_ref);
+						    }, &m_has_thrown);
     {
       std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
       if (err_code != NO_ERROR)
@@ -7796,7 +7810,7 @@ public:
 	wave_loop (thread_ref);
       }
 
-    finalize (thread_ref);
+    end_work (thread_ref);
   }
 
 private:
@@ -7804,6 +7818,50 @@ private:
   {
     m_ctx->err_messages.move_top_error_message_to_this ();
     m_ctx->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+  }
+
+  void write_finalize (cubthread::entry & thread_ref)
+  {
+    if (m_ctx->is_buildvalue)
+      {
+	m_ctx->bv_rh->write_finalize (&thread_ref);
+      }
+    else
+      {
+	m_ctx->list_rh->write_finalize (&thread_ref);
+      }
+  }
+
+  void abandon_write ()
+  {
+    if (!m_ctx->is_buildvalue)
+      {
+	m_ctx->list_rh->abandon_write ();
+      }
+  }
+
+  /* once, after the last wave or after the wave that an exception cut short */
+  void end_work (cubthread::entry & thread_ref)
+  {
+    if (m_is_finalized)
+      {
+	return;
+      }
+    m_is_finalized = true;
+
+    if (m_has_thrown)
+      {
+	abandon_write ();
+      }
+    if (cubthread::catch_task_exception (thread_ref, [&] () { finalize (thread_ref); }) != NO_ERROR)
+      {
+	set_worker_error ();
+	m_has_thrown = true;
+      }
+    if (m_has_thrown)
+      {
+	(void) log_end_work_after_exception (&thread_ref, nullptr);
+      }
   }
 
   int clone_xasl (cubthread::entry & thread_ref)
@@ -7935,6 +7993,8 @@ private:
 
     qexec_nl_batch_arm_phase2 (&thread_ref, m_xasl, m_stage_xasl);
 
+    /* before write_initialize (): write_finalize () releases what an exception leaves of it */
+    m_handlers_initialized = true;
     if (m_ctx->is_buildvalue)
       {
 	m_ctx->bv_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list, m_vd,
@@ -7944,7 +8004,6 @@ private:
       {
 	m_ctx->list_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl, m_vd);
       }
-    m_handlers_initialized = true;
 
     if (er_errid () != NO_ERROR)
       {
@@ -8848,11 +8907,27 @@ private:
 	  my_gen = m_ctx->wave_gen;
 	}
 
-	HJOIN_TRACE_MARK mark;
-	hjoin_trace_mark (&thread_ref, &mark);
-	run_one_wave (thread_ref);
-	hjoin_trace_add (&thread_ref, &mark, &m_own, 1);
-	release_chain_pages (thread_ref);
+	/* after an exception this worker has nothing to run on, but the leader counts it in every wave */
+	if (!m_is_finalized)
+	  {
+	    HJOIN_TRACE_MARK mark;
+	    hjoin_trace_mark (&thread_ref, &mark);
+	    int err_code = cubthread::catch_task_exception (thread_ref, [&] ()
+							    {
+							      run_one_wave (thread_ref);
+							    }, &m_has_thrown);
+	    if (err_code == NO_ERROR)
+	      {
+		hjoin_trace_add (&thread_ref, &mark, &m_own, 1);
+		release_chain_pages (thread_ref);
+	      }
+	    else
+	      {
+		/* before the barrier, for the pages it holds (release_chain_pages ()) */
+		set_worker_error ();
+		end_work (thread_ref);
+	      }
+	  }
 
 	{
 	  std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
@@ -8877,16 +8952,13 @@ private:
 	db_private_free_and_init (&thread_ref, m_scan_func_ptr);
       }
 
-    if (m_handlers_initialized)
+    if (m_handlers_initialized
+	&& cubthread::catch_task_exception (thread_ref, [&] () { write_finalize (thread_ref); }) != NO_ERROR)
       {
-	if (m_ctx->is_buildvalue)
-	  {
-	    m_ctx->bv_rh->write_finalize (&thread_ref);
-	  }
-	else
-	  {
-	    m_ctx->list_rh->write_finalize (&thread_ref);
-	  }
+	set_worker_error ();
+	/* again, with the interrupt set: it only releases what is left */
+	abandon_write ();
+	write_finalize (thread_ref);
       }
 
     {
@@ -8935,6 +9007,12 @@ private:
 		BTID_COPY (&specp->indexptr->btid, &specp->btid);
 	      }
 	  }
+      }
+
+    if (m_has_thrown)
+      {
+	/* a subquery that the exception left kept its scans */
+	qexec_end_scans_after_exception (&thread_ref, m_xasl);
       }
 
     if (m_xasl_state != nullptr)
@@ -9004,6 +9082,8 @@ private:
   char *m_ovf_buf;
   size_t m_ovf_cap;
   bool m_handlers_initialized;
+  bool m_has_thrown;		/* an exception cut the task short: what it ran is not ended */
+  bool m_is_finalized;
   bool m_local_reversed;
   UINT64 m_local_probe_rows;
   UINT64 m_local_matched_rows;
@@ -9327,6 +9407,7 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 	    {
 	      cuberr::context::get_thread_local_error ().swap (*ctx->err_messages.m_error_messages[0]);
 	    }
+	  ctx->err_messages.set_error_if_message_lost ();
 	}
 	hjoin_p2_px_destroy (thread_p, ctx);
 	return ER_FAILED;
@@ -9477,6 +9558,7 @@ hjoin_p2_px_finish (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx, HJOIN_PROBE_
 	    {
 	      cuberr::context::get_thread_local_error ().swap (*ctx->err_messages.m_error_messages[0]);
 	    }
+	  ctx->err_messages.set_error_if_message_lost ();
 	  ret = ER_FAILED;
 	}
       else if (code == parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED)
@@ -9501,6 +9583,7 @@ hjoin_p2_px_finish (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx, HJOIN_PROBE_
 	  {
 	    cuberr::context::get_thread_local_error ().swap (*ctx->err_messages.m_error_messages[0]);
 	  }
+	ctx->err_messages.set_error_if_message_lost ();
       }
       ret = ER_FAILED;
     }
@@ -10866,7 +10949,8 @@ public:
   hjoin_exch_worker_task (THREAD_ENTRY * parent_thread_p, hjoin_px_exchange * exch)
     : m_parent_thread_p (parent_thread_p), m_exch (exch), m_xasl_tree (nullptr), m_xasl (nullptr),
       m_dist_xasl (nullptr), m_xasl_unpack_info (nullptr), m_xasl_cache_entry (nullptr), m_xasl_clone ({}),
-      m_xasl_state (nullptr), m_vd (nullptr), m_scan_func_ptr (nullptr), m_handlers_initialized (false)
+      m_xasl_state (nullptr), m_vd (nullptr), m_scan_func_ptr (nullptr), m_handlers_initialized (false),
+      m_has_thrown (false)
   {
     memset (&m_w_upstream, 0, sizeof (m_w_upstream));
   }
@@ -10881,21 +10965,33 @@ public:
 				       }
 				       });
 
-    int err = initialize (thread_ref);
+    int err = cubthread::catch_task_exception (thread_ref, [&] ()
+					       {
+						 return initialize (thread_ref);
+					       }, &m_has_thrown);
+    if (err == NO_ERROR)
+      {
+	err = cubthread::catch_task_exception (thread_ref, [&] () { loop (thread_ref); }, &m_has_thrown);
+      }
     if (err != NO_ERROR)
       {
 	/* Match px_scan_task::execute: an init failure before write_initialize() leaves active_results
 	 * un-decremented, so it must overwrite even INST_NUM_SATISFIED to unblock result_handler::read(). */
-	m_exch->err_messages.move_top_error_message_to_this ();
-	m_exch->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	m_exch->work_q->abort ();
-	m_exch->free_q->abort ();
-	finalize (thread_ref);
-	return;
+	set_worker_error ();
       }
-
-    loop (thread_ref);
-    finalize (thread_ref);
+    if (m_has_thrown)
+      {
+	abandon_write ();
+      }
+    if (cubthread::catch_task_exception (thread_ref, [&] () { finalize (thread_ref); }) != NO_ERROR)
+      {
+	set_worker_error ();
+	m_has_thrown = true;
+      }
+    if (m_has_thrown)
+      {
+	(void) log_end_work_after_exception (&thread_ref, nullptr);
+      }
   }
 
   void retire () override
@@ -10907,6 +11003,35 @@ public:
   }
 
 private:
+  /* the leader and the other workers may wait on the queues */
+  void set_worker_error ()
+  {
+    m_exch->err_messages.move_top_error_message_to_this ();
+    m_exch->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+    m_exch->work_q->abort ();
+    m_exch->free_q->abort ();
+  }
+
+  void write_finalize (cubthread::entry & thread_ref)
+  {
+    if (m_exch->is_buildvalue)
+      {
+	m_exch->bv_rh->write_finalize (&thread_ref);
+      }
+    else
+      {
+	m_exch->list_rh->write_finalize (&thread_ref);
+      }
+  }
+
+  void abandon_write ()
+  {
+    if (!m_exch->is_buildvalue)
+      {
+	m_exch->list_rh->abandon_write ();
+      }
+  }
+
   int clone_xasl (cubthread::entry & thread_ref)
   {
     THREAD_ENTRY *main_thread_p = thread_get_main_thread (m_parent_thread_p);
@@ -11030,6 +11155,8 @@ private:
       }
     memset (m_scan_func_ptr, 0, (size_t) (downstream_depth + 1) * sizeof (UINTPTR));
 
+    /* before write_initialize (): write_finalize () releases what an exception leaves of it */
+    m_handlers_initialized = true;
     if (m_exch->is_buildvalue)
       {
 	m_exch->bv_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list, m_vd,
@@ -11039,7 +11166,6 @@ private:
       {
 	m_exch->list_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl, m_vd);
       }
-    m_handlers_initialized = true;
 
     if (er_errid () != NO_ERROR)
       {
@@ -11189,16 +11315,13 @@ private:
 	db_private_free_and_init (&thread_ref, m_scan_func_ptr);
       }
 
-    if (m_handlers_initialized)
+    if (m_handlers_initialized
+	&& cubthread::catch_task_exception (thread_ref, [&] () { write_finalize (thread_ref); }) != NO_ERROR)
       {
-	if (m_exch->is_buildvalue)
-	  {
-	    m_exch->bv_rh->write_finalize (&thread_ref);
-	  }
-	else
-	  {
-	    m_exch->list_rh->write_finalize (&thread_ref);
-	  }
+	set_worker_error ();
+	/* again, with the interrupt set: it only releases what is left */
+	abandon_write ();
+	write_finalize (thread_ref);
       }
 
     hjoin_upstream_clear (&m_w_upstream);
@@ -11233,6 +11356,12 @@ private:
 		BTID_COPY (&specp->indexptr->btid, &specp->btid);
 	      }
 	  }
+      }
+
+    if (m_has_thrown)
+      {
+	/* a subquery that the exception left kept its scans */
+	qexec_end_scans_after_exception (&thread_ref, m_xasl);
       }
 
     if (m_xasl_state != nullptr)
@@ -11291,6 +11420,7 @@ private:
   UINTPTR *m_scan_func_ptr;
   HJOIN_UPSTREAM_TUPLE m_w_upstream;
   bool m_handlers_initialized;
+  bool m_has_thrown;		/* an exception cut the task short: what it ran is not ended */
   std::vector<parallel_scan::pre_execution_info::injected_precomp> m_injected_precomps;
   std::vector<parallel_scan::pre_execution_info::borrowed_cte> m_borrowed_ctes;
 };
@@ -11938,6 +12068,7 @@ hjoin_px_exchange_finish (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_S
 	    {
 	      cuberr::context::get_thread_local_error ().swap (*exch->err_messages.m_error_messages[0]);
 	    }
+	  exch->err_messages.set_error_if_message_lost ();
 	  return ER_FAILED;
 	}
 
@@ -11971,6 +12102,7 @@ hjoin_px_exchange_finish (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_S
       {
 	cuberr::context::get_thread_local_error ().swap (*exch->err_messages.m_error_messages[0]);
       }
+    exch->err_messages.set_error_if_message_lost ();
   }
   return ER_FAILED;
 }

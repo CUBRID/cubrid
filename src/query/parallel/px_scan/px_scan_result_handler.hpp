@@ -68,6 +68,7 @@ namespace parallel_scan
       void read_finalize (THREAD_ENTRY *thread_p);
       void write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list, XASL_NODE *curr_xasl, VAL_DESCR *vd);
       bool write (THREAD_ENTRY *thread_p, write_dest_type *src);
+      void abandon_write ();
       void write_finalize (THREAD_ENTRY *thread_p);
       void set_trace_handler (trace_handler *trace_handler_p);
       /* a page batch's hash GROUP BY node (qexec_batch_gby_consume ()): the list a dump of this worker's table
@@ -155,7 +156,8 @@ namespace parallel_scan
       AGGREGATE_HASH_STATE agg_hash_state;
       /* per-worker mirror of (xasl->topn_items != nullptr); avoids hot-path pointer chase on every row. */
       bool is_topn;
-      /* write_initialize () went through; write_finalize () may use xasl and the hash context. */
+      /* write_initialize () went through and no exception cut the worker short; write_finalize () may use xasl and the
+       * hash context. */
       bool write_initialized;
       /* once this worker has seen the atomic-draw quota exhausted, stop touching the shared counter. */
       bool instnum_quota_done = false;
@@ -286,6 +288,7 @@ namespace parallel_scan
       void write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list, write_dest_type *agg_list, VAL_DESCR *vd,
 			     xasl_node *xasl_p);
       bool write (THREAD_ENTRY *thread_p);
+      void abandon_write ();
       void write_finalize (THREAD_ENTRY *thread_p);
       void signal_worker_done ();
     private:

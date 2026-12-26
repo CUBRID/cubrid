@@ -713,7 +713,21 @@ client_support::css_receive_data_from_server_with_timeout (unsigned int eid, cha
   m_css_errno = css_receive_data (entry->conn, rid, buffer, size, timeout);
   if (m_css_errno == NO_ERRORS || m_css_errno == SERVER_ABORTED)
     {
-      css_test_for_server_errors (entry, eid);
+      int server_error = css_test_for_server_errors (entry, eid);
+
+      if (m_css_errno == SERVER_ABORTED)
+	{
+	  if (server_error == NO_ERROR)
+	    {
+	      /* the server gave no reason: an older error must not be taken for it */
+	      er_clear ();
+	    }
+	  /* no more data comes for this request, and a later one may get the same id */
+	  while (css_find_queue_entry (entry->conn->buffer_queue, rid) != NULL)
+	    {
+	      css_queue_find_and_remove_header_entry_ptr (entry->conn, rid);
+	    }
+	}
     }
 
   return m_css_errno == NO_ERRORS ? 0 : m_css_errno;

@@ -440,6 +440,10 @@ extern void pgbuf_force_to_check_for_interrupts (void);
 extern bool pgbuf_is_log_check_for_interrupts (THREAD_ENTRY * thread_p);
 extern int pgbuf_force_latch_wait (THREAD_ENTRY * thread_p);
 extern void pgbuf_unfix_all (THREAD_ENTRY * thread_p);
+#if defined (SERVER_MODE)
+extern bool pgbuf_is_permanent_page_latched_for_write (THREAD_ENTRY * thread_p);
+extern void pgbuf_unfix_all_after_exception (THREAD_ENTRY * thread_p);
+#endif /* SERVER_MODE */
 extern int pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count);
 extern bool pgbuf_has_unbuffered_page (const VPID * vpids, int count);
 extern void pgbuf_set_lsa_as_temporary (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);

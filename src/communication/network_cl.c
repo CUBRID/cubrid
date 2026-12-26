@@ -258,6 +258,11 @@ set_server_error (int error)
 	case ER_LOG_2PC_PREPARED_ONLY_END:
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, server_error, 0);
 	  return server_error;
+	case ER_OUT_OF_VIRTUAL_MEMORY:
+	case ER_FAILED_ASSERTION:
+	  /* an exception cut the request short, and the transaction goes on. the error is set. if the server had to
+	   * abort the transaction, the error is another one and the connection ends below */
+	  return server_error;
 	}
       [[fallthrough]];
     default:
