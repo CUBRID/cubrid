@@ -15761,10 +15761,6 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	_true = (op == PT_IS) ? 1 : 0;
 	_false = 1 - _true;
 
-	if ((o1 && o1->node_type != PT_VALUE) || (o2 && o2->node_type != PT_VALUE))
-	  {
-	    return 0;
-	  }
 	if (DB_IS_NULL (arg1))
 	  {
 	    if (DB_IS_NULL (arg2))
@@ -20644,7 +20640,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
   DB_VALUE dummy, dbval_res, *arg1, *arg2, *arg3;
   PT_OP_TYPE op;
   PT_NODE *expr_next;
-  int line, column, save_set_host_var;
+  int line, column, save_set_host_var, paren_type;
   short location;
   const char *alias_print;
   unsigned is_hidden_column;
@@ -20675,6 +20671,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 			       && PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_REMOVABLE)) ? 1 : save_set_host_var;
 
   location = expr->info.expr.location;
+  paren_type = expr->info.expr.paren_type;
 
   db_make_null (&dbval_res);
 
@@ -21528,6 +21525,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		   && op != PT_TO_TIMESTAMP && op != PT_TO_DATETIME && op != PT_NULLIF && op != PT_COALESCE
 		   && op != PT_NVL && op != PT_NVL2 && op != PT_DECODE && op != PT_IFNULL && op != PT_TO_DATETIME_TZ
 		   && op != PT_TO_TIMESTAMP_TZ
+		   /* x IS UNKNOWN depends on x, so IS folds only when both operands are values */
+		   && op != PT_IS && op != PT_IS_NOT
 		   /* CAST (NULL AS type) is kept as a typed NULL, the same as a CAST of any other value */
 		   && (op != PT_CAST || PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_CAST_SHOULD_FOLD)))
 	       || (opd2 && pt_is_null_fold_operand (expr, opd2)
@@ -21535,7 +21534,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		   && op != PT_TO_TIMESTAMP && op != PT_TO_DATETIME && op != PT_BETWEEN && op != PT_NOT_BETWEEN
 		   && op != PT_SYS_CONNECT_BY_PATH && op != PT_NULLIF && op != PT_COALESCE && op != PT_NVL
 		   && op != PT_NVL2 && op != PT_DECODE && op != PT_IFNULL && op != PT_IF
-		   && (op != PT_RANGE || !opd2->or_next) && op != PT_TO_DATETIME_TZ && op != PT_TO_TIMESTAMP_TZ)
+		   && (op != PT_RANGE || !opd2->or_next) && op != PT_TO_DATETIME_TZ && op != PT_TO_TIMESTAMP_TZ
+		   && op != PT_IS && op != PT_IS_NOT)
 	       || (opd3 && pt_is_null_fold_operand (expr, opd3)
 		   && op != PT_BETWEEN && op != PT_NOT_BETWEEN && op != PT_NVL2 && op != PT_IF)
 	       || (opd2 && opd3 && op == PT_IF && (opd2->type_enum == PT_TYPE_NA || opd2->type_enum == PT_TYPE_NULL)
@@ -21795,6 +21795,11 @@ end:
       if (result->node_type == PT_EXPR)
 	{
 	  result->info.expr.location = location;
+	  if (paren_type)
+	    {
+	      /* the operand left of (x OR FALSE) takes its place, parentheses included */
+	      result->info.expr.paren_type = paren_type;
+	    }
 	}
       else if (result->node_type == PT_VALUE)
 	{

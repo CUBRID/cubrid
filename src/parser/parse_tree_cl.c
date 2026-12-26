@@ -11330,6 +11330,22 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, " exists ");
       q = pt_append_varchar (parser, q, r1);
       break;
+    case PT_IS:
+    case PT_IS_NOT:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, pt_show_binopcode (p->info.expr.op));
+      if (p->info.expr.arg2->node_type == PT_VALUE && p->info.expr.arg2->type_enum == PT_TYPE_NULL)
+	{
+	  /* UNKNOWN is a NULL value, but IS NULL is another operator */
+	  q = pt_append_nulstring (parser, q, "unknown");
+	}
+      else
+	{
+	  r2 = pt_print_bytes (parser, p->info.expr.arg2);
+	  q = pt_append_varchar (parser, q, r2);
+	}
+      break;
     case PT_MODULUS:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
       r2 = pt_print_bytes (parser, p->info.expr.arg2);
