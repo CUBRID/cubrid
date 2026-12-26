@@ -54,7 +54,6 @@ static int domain_character_result (int opcode, const DOMAIN_OPERAND * operands,
 				    const TP_DOMAIN * compiled, RESOLVED_DOMAIN * result);
 static const TP_DOMAIN *domain_variable_string_value (const TP_DOMAIN * domain);
 
-static DB_TYPE domain_hash_type (DB_TYPE type);
 static bool domain_hashable (const TP_DOMAIN * first, const TP_DOMAIN * second);
 static bool domain_hashable_collections (const TP_DOMAIN * first, const TP_DOMAIN * second);
 static bool domain_hashable_elements (const TP_DOMAIN * base, int base_depth, const TP_DOMAIN * elements, int depth);
@@ -3391,7 +3390,7 @@ domain_hashable_resolve (const TP_DOMAIN * first, const TP_DOMAIN * second, cons
  *   Values of two types of one hash type hash alike when they compare equal, strings when they are also of one
  *   collation. domain_hashable () decides which pairs of one hash type hash as they are.
  */
-static DB_TYPE
+DB_TYPE
 domain_hash_type (DB_TYPE type)
 {
   switch (type)

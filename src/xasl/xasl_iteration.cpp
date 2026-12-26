@@ -24,6 +24,7 @@
 #include "porting.h"
 #include "query_dump.h"
 #include "thread_manager.hpp"
+#include "query_hash_lookup.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -505,6 +506,8 @@ extern "C" {
 	  dst_node->sq_cache->size_max += src_node->sq_cache->size_max;
 	  dst_node->sq_cache->enabled = dst_node->sq_cache->enabled ? true : src_node->sq_cache->enabled;
 	}
+
+      hash_lookup_merge_stats (dst_node, src_node);
 
       if (dst_node->spec_list != nullptr && dst_node->spec_list->s_id.status == S_CLOSED)
 	{
