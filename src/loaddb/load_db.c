@@ -122,6 +122,8 @@ static void ldr_append_table_name (std::string &query, const char *name);
 static int ldr_find_pk_owner (MOP parent_mop, MOP &owner_mop);
 static std::string ldr_make_alias (const char *base, SM_CLASS *child, SM_CLASS *parent);
 static int ldr_make_fk_check (SM_CLASS *child, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check);
+static int ldr_fetch_loaded_table (const load_args &args, const std::string &class_name, SM_CLASS *&class_);
+static int ldr_has_fk (const load_args &args, const std::string &class_name, bool &has_fk);
 static int ldr_collect_fk_checks (const load_args &args, const std::string &class_name,
 				  std::vector<ldr_fk_check> &checks);
 static int ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated);
@@ -136,6 +138,7 @@ static void ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num);
 static int ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args, bool * trigger_skipped);
 static void ldr_print_error_msg (int line, int base_line, const char *file_name);
 /* *INDENT-OFF* */
+static std::string ldr_lower_name (const std::string &name);
 static MOP ldr_find_table_of_partition_name (const std::string &name, std::string &rest);
 /* *INDENT-ON* */
 static int ldr_resolve_repartition_tables (load_args & args);
@@ -1565,6 +1568,20 @@ get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
 
 /* *INDENT-OFF* */
 /*
+ * ldr_lower_name - the name in lower case, as the database stores it
+ *    return: the name in lower case, which can be longer or shorter than the name
+ *    name(in): a class name
+ */
+static std::string
+ldr_lower_name (const std::string &name)
+{
+  std::string lower_name (intl_identifier_lower_string_size (name.c_str ()) + 1, '\0');
+  intl_identifier_lower (name.c_str (), &lower_name[0]);
+  lower_name.resize (strlen (lower_name.c_str ()));
+  return lower_name;
+}
+
+/*
  * ldr_find_table_of_partition_name - find the class of the table part of a missing class name
  *    return: the class of the longest part before a "__p__" that names a class, as the loaders find it in the lower
  *            case names of the object file, or NULL
@@ -1575,9 +1592,7 @@ static MOP
 ldr_find_table_of_partition_name (const std::string &name, std::string &rest)
 {
   static const char partition_infix[] = "__p__";
-  std::string lower_name (intl_identifier_lower_string_size (name.c_str ()), '\0');
-  intl_identifier_lower (name.c_str (), &lower_name[0]);
-  lower_name.resize (strlen (lower_name.c_str ()));
+  const std::string lower_name = ldr_lower_name (name);
   const std::size_t dot = lower_name.find ('.');
   const std::size_t name_offset = (dot != std::string::npos) ? dot + 1 : 0;
 
@@ -2414,23 +2429,33 @@ ldr_make_fk_check (SM_CLASS *child, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check
 }
 
 /*
- * ldr_collect_fk_checks - make the checks of the foreign keys of a loaded class
- *    return: error code
+ * ldr_fetch_loaded_table - fetch the table of a loaded class
+ *    return: error code, ER_LC_UNKNOWN_CLASSNAME when the database has no such class
  *    args(in):
  *    class_name(in): the name of the class
- *    checks(out):
- *
- * Note: a partition is checked as its whole table.
+ *    class_(out): the class, or its whole table when it is a partition
  */
 static int
-ldr_collect_fk_checks (const load_args &args, const std::string &class_name, std::vector<ldr_fk_check> &checks)
+ldr_fetch_loaded_table (const load_args &args, const std::string &class_name, SM_CLASS *&class_)
 {
-  MOP class_mop = db_find_class (class_name.c_str ());
+  /* A failed load may leave a name that it refused, and the schema manager expects the names it gets to be valid. The
+   * load looks at the length of the name in lower case, so look at that name and search for it. */
+  const std::string name = ldr_lower_name (class_name);
+  const std::size_t dot = name.find ('.');
+  const std::size_t name_offset = (dot != std::string::npos) ? dot + 1 : 0;
+  if (name_offset > DB_MAX_USER_LENGTH || name.length () - name_offset >= DB_MAX_CLASS_LENGTH
+      || name.find ('.', name_offset) != std::string::npos)
+    {
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_LC_UNKNOWN_CLASSNAME, 1, class_name.c_str ());
+      return ER_LC_UNKNOWN_CLASSNAME;
+    }
+
+  MOP class_mop = db_find_class (name.c_str ());
   if (class_mop == NULL && args.repartitioning && er_errid () == ER_LC_UNKNOWN_CLASSNAME)
     {
       /* the name of --table is that of a partition the database no longer has */
       std::string rest;
-      class_mop = ldr_find_table_of_partition_name (class_name, rest);
+      class_mop = ldr_find_table_of_partition_name (name, rest);
     }
   if (class_mop == NULL)
     {
@@ -2445,8 +2470,50 @@ ldr_collect_fk_checks (const load_args &args, const std::string &class_name, std
       return error;
     }
 
+  return au_fetch_class_force (root_mop != NULL ? root_mop : class_mop, &class_, AU_FETCH_READ);
+}
+
+/*
+ * ldr_has_fk - tell whether a loaded class has a foreign key
+ *    return: error code when the class could not be looked at, as of ldr_fetch_loaded_table ()
+ *    args(in):
+ *    class_name(in): the name of the class
+ *    has_fk(out): false on an error
+ */
+static int
+ldr_has_fk (const load_args &args, const std::string &class_name, bool &has_fk)
+{
+  has_fk = false;
+
   SM_CLASS *class_ = NULL;
-  error = au_fetch_class_force (root_mop != NULL ? root_mop : class_mop, &class_, AU_FETCH_READ);
+  const int error = ldr_fetch_loaded_table (args, class_name, class_);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  for (SM_CLASS_CONSTRAINT *cons = class_->constraints; cons != NULL && !has_fk; cons = cons->next)
+    {
+      has_fk = (cons->type == SM_CONSTRAINT_FOREIGN_KEY);
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * ldr_collect_fk_checks - make the checks of the foreign keys of a loaded class
+ *    return: error code
+ *    args(in):
+ *    class_name(in): the name of the class
+ *    checks(out):
+ *
+ * Note: a partition is checked as its whole table.
+ */
+static int
+ldr_collect_fk_checks (const load_args &args, const std::string &class_name, std::vector<ldr_fk_check> &checks)
+{
+  SM_CLASS *class_ = NULL;
+  int error = ldr_fetch_loaded_table (args, class_name, class_);
   if (error != NO_ERROR)
     {
       return error;
@@ -2604,14 +2671,7 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
 {
   std::vector<std::pair<std::string, std::string>> checked;	/* table and foreign key */
   int au_save = 0;
-
-  /* The transaction still has the BU locks of the load. Give them back: two loaddb that load the parent of each other
-   * would wait forever. */
-  int error = db_commit_transaction ();
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
+  int error = NO_ERROR;
 
   /* the handlers of the load do not stop a query */
   interrupt_query = false;
@@ -2628,24 +2688,45 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
    * waiting for long: give up, abort and try again, so that the other loaddb goes on. */
   const int old_wait_msecs = tran_reset_wait_times (LOAD_FK_CHECK_LOCK_WAIT_MSECS);
 
-  bool has_violation = false;
-  bool is_started = false;
-  bool is_waiting = false;
-  std::size_t i = 0;
-  while (i < loaded_classes.size () && error == NO_ERROR && !interrupt_query)
+  /* The transaction still has the BU locks of the load. When there is something to check, give them back: two loaddb
+   * that load the parent of each other would wait forever. Otherwise keep them for the index file, so that no other
+   * transaction changes the tables between the load and the indexes. A class that cannot be looked at now counts as one
+   * to check: the check below looks at it again, and waits for its lock or returns the error. */
+  std::vector<std::string> fk_classes;	/* each once */
+  for (std::size_t i = 0; i < loaded_classes.size (); i++)
     {
       if (std::find (loaded_classes.begin (), loaded_classes.begin () + i, loaded_classes[i])
 	  != loaded_classes.begin () + i)
 	{
-	  /* done already: do not look at it again, as it may have been dropped or renamed since then */
-	  i++;
 	  continue;
 	}
 
+      bool has_fk = false;
+      const bool is_unknown = (ldr_has_fk (args, loaded_classes[i], has_fk) != NO_ERROR);
+      if (is_unknown)
+	{
+	  er_clear ();
+	}
+      if (has_fk || is_unknown)
+	{
+	  fk_classes.push_back (loaded_classes[i]);
+	}
+    }
+  if (!fk_classes.empty ())
+    {
+      error = db_commit_transaction ();
+    }
+
+  bool has_violation = false;
+  bool is_started = false;
+  bool is_waiting = false;
+  std::size_t i = 0;
+  while (i < fk_classes.size () && error == NO_ERROR && !interrupt_query)
+    {
       /* The locks are given back after each foreign key, and the schema may change then: make the checks of the class
        * again and run the first one that is not done, in one transaction. */
       std::vector<ldr_fk_check> checks;
-      error = ldr_collect_fk_checks (args, loaded_classes[i], checks);
+      error = ldr_collect_fk_checks (args, fk_classes[i], checks);
 
       std::size_t next = 0;
       while (next < checks.size ()
@@ -2671,7 +2752,7 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
 	  if (!is_waiting)
 	    {
 	      print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_FK_WAITING),
-			     loaded_classes[i].c_str ());
+			     fk_classes[i].c_str ());
 	      is_waiting = true;
 	    }
 	  er_clear ();
@@ -2718,22 +2799,27 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
 static void
 ldr_report_unchecked_foreign_keys (const load_args &args, const std::vector<std::string> &loaded_classes)
 {
-  std::vector<ldr_fk_check> checks;
   int au_save = 0;
 
   /* the load has failed already: do not wait for long behind a transaction that changes the schema of a table */
   const int old_wait_msecs = tran_reset_wait_times (LOAD_FK_CHECK_LOCK_WAIT_MSECS);
   AU_SAVE_AND_DISABLE (au_save);
-  int error = NO_ERROR;
-  for (std::size_t i = 0; i < loaded_classes.size () && checks.empty () && error == NO_ERROR; i++)
+  bool is_unchecked = false;
+  for (std::size_t i = 0; i < loaded_classes.size () && !is_unchecked; i++)
     {
-      error = ldr_collect_fk_checks (args, loaded_classes[i], checks);
+      const int error = ldr_has_fk (args, loaded_classes[i], is_unchecked);
+      if (error != NO_ERROR)
+	{
+	  /* The load may have failed because the database has no such class. On another error, such as a lock that was
+	   * not given in time, the class may have foreign keys that were not seen. */
+	  is_unchecked = (error != ER_LC_UNKNOWN_CLASSNAME);
+	  er_clear ();
+	}
     }
   AU_RESTORE (au_save);
   (void) tran_reset_wait_times (old_wait_msecs);
 
-  /* on an error, such as a lock that was not given in time, the tables may have foreign keys that were not seen */
-  if (!checks.empty () || error != NO_ERROR)
+  if (is_unchecked)
     {
       print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_FK_NOT_CHECKED));
     }
