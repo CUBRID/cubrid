@@ -47,6 +47,7 @@ extern PT_NODE *mq_bump_correlation_level (PARSER_CONTEXT * parser, PT_NODE * no
 extern PT_UPDATABILITY mq_updatable (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 extern PT_NODE *mq_translate (PARSER_CONTEXT * parser, PT_NODE * volatile node);
+extern char *mq_print_merge_views (PARSER_CONTEXT * parser, const PT_NODE * merge_statement, unsigned int custom_print);
 
 extern PT_NODE *mq_make_derived_spec (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * subquery, int *idx,
 				      PT_NODE ** spec_ptr, PT_NODE ** attr_list_ptr);
@@ -113,7 +114,8 @@ extern int mq_evaluate_expression (PARSER_CONTEXT * parser, PT_NODE * expr, DB_V
 extern int mq_evaluate_expression_having_serial (PARSER_CONTEXT * parser, PT_NODE * expr, DB_VALUE * values,
 						 int values_count, DB_OBJECT * object, UINTPTR spec_id);
 
-extern int mq_evaluate_check_option (PARSER_CONTEXT * parser, PT_NODE * expr, DB_OBJECT * object, PT_NODE * view_class);
+extern int mq_evaluate_check_option (PARSER_CONTEXT * parser, PT_NODE * expr, DB_OBJECT * object, PT_NODE * view_class,
+				     bool call_functions);
 
 extern int mq_get_expression (DB_OBJECT * object, const char *expr, DB_VALUE * value);
 

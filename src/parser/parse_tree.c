@@ -1093,6 +1093,8 @@ parser_create_parser (void)
   parser->flag.is_auto_commit = 0;
   parser->flag.is_parsing_static_sql = 0;
   parser->flag.is_unloading_plcsql_def = 0;
+  parser->flag.is_evaluating_trigger_expression = 0;
+  parser->flag.is_evaluating_check_option = 0;
   parser->flag.is_parsing_trigger = 0;
 
   parser->external_into_label = NULL;

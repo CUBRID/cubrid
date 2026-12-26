@@ -2061,6 +2061,7 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
   DB_VALUE **src;
   int unhide1, unhide2;
   int server_info_bits;
+  bool save_is_evaluating;
 
   assert (parser != NULL && trigger_stmt != NULL && trigger_stmt->node_type == PT_SCOPE);
 
@@ -2161,7 +2162,14 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
   unhide1 = ws_hide_new_old_trigger_obj (object1);
   unhide2 = ws_hide_new_old_trigger_obj (object2);
 
+  /* mq_translate () leaves the queries of an EVALUATE and of a CALL as they are when the trigger is compiled */
+  node = tmp_trigger->info.scope.stmt;
+  node = node->node_type == PT_TRIGGER_ACTION ? node->info.trigger_action.expression : NULL;
+  save_is_evaluating = parser->flag.is_evaluating_trigger_expression;
+  parser->flag.is_evaluating_trigger_expression =
+    (node != NULL && (node->node_type == PT_EVALUATE || node->node_type == PT_METHOD_CALL));
   error = do_scope (parser, tmp_trigger);
+  parser->flag.is_evaluating_trigger_expression = save_is_evaluating;
   if (unhide1)
     {
       ws_unhide_new_old_trigger_obj (object1);
