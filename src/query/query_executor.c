@@ -966,8 +966,8 @@ static void qexec_clear_mainblock_iterations (THREAD_ENTRY * thread_p, XASL_NODE
 static int qexec_execute_analytic (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 				   ANALYTIC_EVAL_TYPE * analytic_eval, QFILE_TUPLE_RECORD * tplrec, bool is_last,
 				   bool is_skip_sort);
-static void qexec_update_btree_unique_stats_info (THREAD_ENTRY * thread_p, multi_index_unique_stats * info,
-						  const HEAP_SCANCACHE * scan_cache);
+static int qexec_update_btree_unique_stats_info (THREAD_ENTRY * thread_p, multi_index_unique_stats * info,
+						 const HEAP_SCANCACHE * scan_cache);
 static int qexec_prune_spec (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, VAL_DESCR * vd,
 			     SCAN_OPERATION_TYPE scan_op_type);
 static int qexec_process_partition_unique_stats (THREAD_ENTRY * thread_p, PRUNING_CONTEXT * pcontext);
@@ -21647,7 +21647,7 @@ exit_on_error:
  *   thread_p(in)   :
  *   info(in)     : structure to update
  */
-static void
+static int
 qexec_update_btree_unique_stats_info (THREAD_ENTRY * thread_p, multi_index_unique_stats * info,
 				      const HEAP_SCANCACHE * scan_cache)
 {
@@ -21655,8 +21655,9 @@ qexec_update_btree_unique_stats_info (THREAD_ENTRY * thread_p, multi_index_uniqu
 
   if (scan_cache->m_index_stats != NULL)
     {
-      (*info) += (*scan_cache->m_index_stats);
+      return info->add_stats (*scan_cache->m_index_stats);
     }
+  return NO_ERROR;
 }
 
 /*
@@ -21677,7 +21678,12 @@ qexec_process_unique_stats (THREAD_ENTRY * thread_p, const OID * class_oid, UPDD
   if (internal_class->m_inited_scancache)
     {
       /* Accumulate current statistics */
-      qexec_update_btree_unique_stats_info (thread_p, &internal_class->m_unique_stats, &internal_class->m_scancache);
+      error =
+	qexec_update_btree_unique_stats_info (thread_p, &internal_class->m_unique_stats, &internal_class->m_scancache);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 // *INDENT-OFF*
 for (const auto & it:internal_class->m_unique_stats.get_map ())
@@ -41200,8 +41206,13 @@ qexec_upddel_setup_current_class (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INFO * q
 	      /* In this case, consider class hierarchy as well as single class. Therefore, construct the local
 	       * statistical information by collecting the statistical information during scanning on each class of
 	       * class hierarchy. */
-	      qexec_update_btree_unique_stats_info (thread_p, &internal_class->m_unique_stats,
-						    &internal_class->m_scancache);
+	      error =
+		qexec_update_btree_unique_stats_info (thread_p, &internal_class->m_unique_stats,
+						      &internal_class->m_scancache);
+	      if (error != NO_ERROR)
+		{
+		  return error;
+		}
 	    }
 	  (void) locator_end_force_scan_cache (thread_p, &internal_class->m_scancache);
 	  internal_class->m_inited_scancache = false;

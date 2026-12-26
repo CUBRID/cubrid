@@ -21,6 +21,8 @@
 #include "error_manager.h"
 
 #include <cstdio>
+#include <new>
+#include <ostream>
 
 using test_restrack = cubbase::resource_tracker<unsigned>;
 const std::size_t DEFAULT_MAX_ITEMS = 8;
@@ -51,6 +53,7 @@ static void test_push_pop (void);
 static void test_leaks (void);
 static void test_amount (void);
 static void test_abort (void);
+static void test_out_of_memory (void);
 static void test_csect (void);
 
 int
@@ -74,6 +77,7 @@ main (int, char **)
   test_leaks ();
   test_amount ();
   test_abort ();
+  test_out_of_memory ();
   test_csect ();
 
   er_final (ER_ALL_FINAL);
@@ -268,6 +272,75 @@ test_abort (void)
     rt.pop_track ();
   }
   check_no_error ();
+}
+
+// a resource whose copy into the tracker runs out of memory
+struct test_failing_res
+{
+  static bool fail_copy;
+
+  unsigned id;
+
+  test_failing_res (unsigned id_arg)
+    : id (id_arg)
+  {
+  }
+  test_failing_res (const test_failing_res &other)
+    : id (other.id)
+  {
+    if (fail_copy)
+      {
+	throw std::bad_alloc ();
+      }
+  }
+
+  bool operator< (const test_failing_res &other) const
+  {
+    return id < other.id;
+  }
+};
+bool test_failing_res::fail_copy = false;
+
+static std::ostream &
+operator<< (std::ostream &os, const test_failing_res &res)
+{
+  return os << res.id;
+}
+
+void
+test_out_of_memory (void)
+{
+  // the tracker is aborted: no exception, and neither the untracked resource nor a leak is reported
+  bool is_thrown = false;
+  {
+    cubbase::resource_tracker<test_failing_res> rt (DEFAULT_CT_ARGS);
+    rt.push_track ();
+    rt.increment (ARG_FILE_LINE, 0);
+    test_failing_res::fail_copy = true;
+    try
+      {
+	rt.increment (ARG_FILE_LINE, 1);
+      }
+    catch (const std::bad_alloc &)
+      {
+	is_thrown = true;
+      }
+    test_failing_res::fail_copy = false;
+    rt.decrement (1);
+    rt.pop_track ();
+
+    // the next tracking works again
+    rt.push_track ();
+    rt.increment (ARG_FILE_LINE, 2);
+    rt.decrement (2);
+    rt.pop_track ();
+  }
+  check_no_error ();
+  if (is_thrown)
+    {
+      ++Failed_checks;
+      std::printf ("FAILED: line %d the tracker let std::bad_alloc out\n", __LINE__);
+    }
 }
 
 void

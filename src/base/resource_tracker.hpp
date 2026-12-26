@@ -63,7 +63,9 @@
 
 #include <map>
 #include <forward_list>
+#include <new>
 #include <sstream>
+#include <utility>
 
 #include <cassert>
 
@@ -232,8 +234,19 @@ namespace cubbase
     //
     // however, for now we have to use next piece of code I got from
     // https://en.cppreference.com/w/cpp/container/map/emplace
-    auto inserted = map.emplace (std::piecewise_construct, std::forward_as_tuple (res),
-				 std::forward_as_tuple (filename, line, use_count));
+    std::pair<typename map_type::iterator, bool> inserted;
+    try
+      {
+	inserted = map.emplace (std::piecewise_construct, std::forward_as_tuple (res),
+				std::forward_as_tuple (filename, line, use_count));
+      }
+    catch (const std::bad_alloc &)
+      {
+	// the caller has the resource already (a page latch, a critical section) and would leak it on an exception.
+	// without this entry the tracker would report false errors: abort it
+	abort ();
+	return;
+      }
     if (inserted.second)
       {
 	// did insert

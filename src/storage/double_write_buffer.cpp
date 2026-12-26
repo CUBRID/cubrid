@@ -41,6 +41,8 @@
 #include "perf_monitor.h"
 #include "porting_inline.hpp"
 #include "bit.h"
+#include "fault_injection.h"
+#include "alloc_error.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -4107,13 +4109,20 @@ dwb_file_sync_helper_execute (cubthread::entry &thread_ref)
  */
 REGISTER_DAEMON (dwb_flush_block);
 
-void
+int
 dwb_flush_block_daemon_init ()
 {
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (1));
-  dwb_flush_block_daemon_task *daemon_task = new dwb_flush_block_daemon_task ();
+  dwb_flush_block_daemon_task *daemon_task = cubmem::new_nothrow<dwb_flush_block_daemon_task> (ARG_FILE_LINE);
+  if (daemon_task == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
-  dwb_flush_block_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "dwb-flush-block");
+  return cubmem::catch_alloc_error ([&]
+  {
+    dwb_flush_block_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "dwb-flush-block");
+  }, sizeof (cubthread::daemon));
 }
 
 /*
@@ -4121,23 +4130,40 @@ dwb_flush_block_daemon_init ()
  */
 REGISTER_DAEMON (dwb_file_sync_helper);
 
-void
+int
 dwb_file_sync_helper_daemon_init ()
 {
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (10));
-  cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (dwb_file_sync_helper_execute);
+  if (FI_TEST (NULL, FI_TEST_FILE_IO_DWB_DAEMON_ALLOC_FAIL, 0) != NO_ERROR)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  cubthread::entry_callable_task *daemon_task =
+	  cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE, dwb_file_sync_helper_execute);
+  if (daemon_task == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
-  dwb_file_sync_helper_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "dwb-file-sync");
+  return cubmem::catch_alloc_error ([&]
+  {
+    dwb_file_sync_helper_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "dwb-file-sync");
+  }, sizeof (cubthread::daemon));
 }
 
 /*
  * dwb_daemons_init () - initialize DWB daemon threads
+ *   return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY; dwb_daemons_destroy () stops the daemon started before the error
  */
-void
+int
 dwb_daemons_init ()
 {
-  dwb_flush_block_daemon_init ();
-  dwb_file_sync_helper_daemon_init ();
+  int error_code = dwb_flush_block_daemon_init ();
+  if (error_code == NO_ERROR)
+    {
+      error_code = dwb_file_sync_helper_daemon_init ();
+    }
+  return error_code;
 }
 
 /*

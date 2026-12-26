@@ -19,6 +19,7 @@
 
 #include "internal_lob_dml_executor.hpp"
 
+#include "alloc_error.hpp"
 #include "cache_time.h"
 #include "error_manager.h"
 #include "internal_lob_dml_session.hpp"
@@ -239,8 +240,8 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
       return NULL;
     }
 
-  /* The slot table and the context constructors below allocate through std containers; a std::bad_alloc
-   * must not escape into the C request handler (it would terminate the server). */
+  /* The slot table allocates through std containers; a std::bad_alloc must not escape into the C request handler (it
+   * would terminate the server). */
   try
     {
       slot_configs.reserve (slot_count);
@@ -267,17 +268,16 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
 	  slot.class_oid = class_oid;
 	  slot_configs.push_back (slot);
 	}
-
-      context = new internal_lob_xasl_dml_context (slot_configs, xasl_id, dbval_count, ptr, dbval_data_size,
-	  query_flag, client_cache_time, query_timeout);
     }
   catch (std::bad_alloc &)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) slot_count * sizeof (internal_lob_dml_slot_config) + (size_t) dbval_data_size);
+	      (size_t) slot_count * sizeof (internal_lob_dml_slot_config));
       *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       return NULL;
     }
+  context = cubmem::new_nothrow<internal_lob_xasl_dml_context> (ARG_FILE_LINE, slot_configs, xasl_id, dbval_count, ptr,
+	    dbval_data_size, query_flag, client_cache_time, query_timeout);
   if (context == NULL)
     {
       *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -295,17 +295,10 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
       return NULL;
     }
 
-  /* new (and the stream_session base constructor) can throw std::bad_alloc; it must not escape into the C
-   * request handler, so allocate the session under the same guard as the context above. */
-  try
-    {
-      session = new internal_lob_dml_session ();
-    }
-  catch (std::bad_alloc &)
+  session = cubmem::new_nothrow<internal_lob_dml_session> (ARG_FILE_LINE);
+  if (session == NULL)
     {
       delete context;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) sizeof (internal_lob_dml_session));
       *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       return NULL;
     }

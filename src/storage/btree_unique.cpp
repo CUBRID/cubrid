@@ -22,8 +22,11 @@
 
 #include "btree_unique.hpp"
 
+#include "alloc_error.hpp"
+#include "fault_injection.h"
 #include "string_buffer.hpp"
 
+#include <new>
 #include <utility>
 #if 0
 // This file contains `placement new` being used within it, and there are
@@ -227,14 +230,22 @@ multi_index_unique_stats::operator= (multi_index_unique_stats &&other)
   return *this;
 }
 
-void
-multi_index_unique_stats::operator+= (const multi_index_unique_stats &other)
+int
+multi_index_unique_stats::add_stats (const multi_index_unique_stats &other)
 {
-  // collector all stats from other.m_stats_map
-  for (const auto &it : other.m_stats_map)
-    {
-      m_stats_map[it.first] += it.second;
-    }
+  // callers hold scan caches and a system operation, and release them when they get an error code
+  return cubmem::catch_alloc_error ([&]
+  {
+    // collector all stats from other.m_stats_map
+    for (const auto &it : other.m_stats_map)
+      {
+	m_stats_map[it.first] += it.second;
+      }
+    if (FI_TEST (NULL, FI_TEST_BTREE_UNIQUE_STATS_BAD_ALLOC, 0) != NO_ERROR)
+      {
+	throw std::bad_alloc ();
+      }
+  }, sizeof (container_type::value_type));
 }
 
 void

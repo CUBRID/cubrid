@@ -19,6 +19,7 @@
 
 #include "internal_lob_stream_session.hpp"
 
+#include "alloc_error.hpp"
 #include "error_manager.h"
 #include "internal_lob_file.hpp"
 #include "log_impl.h"
@@ -120,7 +121,7 @@ internal_lob_stream_session_create (THREAD_ENTRY *thread_p, const char *config, 
       return NULL;
     }
 
-  session = new internal_lob_stream_session ();
+  session = cubmem::new_nothrow<internal_lob_stream_session> (ARG_FILE_LINE);
   if (session == NULL)
     {
       *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -250,10 +251,9 @@ internal_lob_read_source_create (THREAD_ENTRY *thread_p, const char *config, int
     }
 #endif /* SERVER_MODE */
 
-  source = new internal_lob_read_source ();
+  source = cubmem::new_nothrow<internal_lob_read_source> (ARG_FILE_LINE);
   if (source == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (internal_lob_read_source));
       *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
     }
   else
