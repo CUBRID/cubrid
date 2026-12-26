@@ -636,7 +636,9 @@ server_ping_with_handshake (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 
   server_release = rel_release_string ();
 
-  if (reqlen > 0)
+  /* net_server_request () calls this before it checks min_request_size, so a request too short for the
+   * length word of the release string is taken as one without a release, and is answered with an error */
+  if (reqlen >= OR_INT_SIZE)
     {
       ptr = or_unpack_string_nocopy (request, &client_release);
       ptr = or_unpack_int (ptr, &client_capabilities);
@@ -1643,12 +1645,6 @@ slocator_repl_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   char *desc_ptr = NULL;
   int desc_size;
 
-  if (!net_check_request_remaining (request, reqlen, request, NET_COPY_AREA_SENDRECV_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
-
   ptr = or_unpack_int (request, &num_objs);
   ptr = or_unpack_int (ptr, &packed_desc_size);
   ptr = or_unpack_int (ptr, &content_size);
@@ -1848,13 +1844,6 @@ slocator_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int req
   int i, num_ignore_error_list;
   int ignore_error_list[-ER_LAST_ERROR];
 
-  /* num_objs, multi_update_flags, packed_desc_size, content_size and num_ignore_error_list */
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 5))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
-
   ptr = or_unpack_int (request, &num_objs);
   ptr = or_unpack_int (ptr, &multi_update_flags);
   ptr = or_unpack_int (ptr, &packed_desc_size);
@@ -2012,12 +2001,6 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   bool first_call;
   int num_objs;
   int send_size;
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = or_unpack_int (request, &packed_size);
 
@@ -2351,12 +2334,6 @@ slocator_reserve_classnames (THREAD_ENTRY *thread_p, unsigned int rid, char *req
   char *malloc_area;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = or_unpack_int (request, &num_classes);
 
@@ -3877,12 +3854,6 @@ stran_server_commit (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   int n_query_ids = 0, i = 0;
   QUERY_ID query_id;
 
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 3))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
-
   ptr = or_unpack_int (request, &xretain_lock);
   ptr = or_unpack_int (ptr, &row_count);
 
@@ -4361,12 +4332,6 @@ stran_server_2pc_recovery_prepared (THREAD_ENTRY *thread_p, unsigned int rid, ch
   const int max_size = (INT_MAX - OR_INT_SIZE) / OR_INT_SIZE;
   int reply_size;
   char *reply, *ptr;
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   (void) or_unpack_int (request, &size);
 
@@ -5272,12 +5237,6 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
   int index_status = 0;
   int ib_thread_count = 0;
 
-  if (!net_check_request_remaining (request, reqlen, request, OR_BTID_ALIGNED_SIZE + OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
-
   ptr = or_unpack_btid (request, &btid);
   ptr = or_unpack_string_nocopy (ptr, &bt_name);
   ptr = or_unpack_domain (ptr, &key_type, 0);
@@ -5652,12 +5611,6 @@ sbtree_find_multi_uniques (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   SCAN_OPERATION_TYPE op_type;
   int error = NO_ERROR;
   BTREE_SEARCH result = BTREE_KEY_FOUND;
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_OID_SIZE + OR_INT_SIZE * 3))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = or_unpack_oid (request, &class_oid);
   ptr = or_unpack_int (ptr, &needs_pruning);
@@ -6466,13 +6419,6 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   LOG_TDES *tdes;
   TRAN_STATE tran_state;
   bool is_tran_auto_commit;
-
-  /* XASL_ID, dbval_cnt, data_size, query_flag, cache time, query_timeout and the number of queries to end */
-  if (!net_check_request_remaining (request, reqlen, request, OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   if (net_exec_log_start (thread_p, &exec_log) != NO_ERROR)
     {
@@ -7362,12 +7308,6 @@ sqmgr_end_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int re
   char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = or_unpack_int (request, &n_query_ids);
   if (!net_check_request_count (request, reqlen, ptr, n_query_ids, INT_MAX, OR_PTR_SIZE, PTR_ALIGNMENT))
@@ -8272,8 +8212,7 @@ slocator_assign_oid_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   LC_OIDSET *oidset = NULL;
 
   /* the oid set is packed back into the request, so it must lie within the request */
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE)
-      || !net_check_packed_oid_set (request, reqlen, request + OR_INT_SIZE))
+  if (!net_check_packed_oid_set (request, reqlen, request + OR_INT_SIZE))
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
@@ -8360,12 +8299,6 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
 
   found_lockhint = NULL;
   copy_area = NULL;
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 3))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = or_unpack_int (request, &num_classes);
   ptr = or_unpack_int (ptr, &quit_on_errors);
@@ -8523,12 +8456,6 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
   int num_objs;
 
   int send_size;
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = or_unpack_int (request, &packed_size);
 
@@ -8972,12 +8899,6 @@ slog_2pc_resolve (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 8 + XIDDATASIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
-
   ptr = or_unpack_int (request, &op);
   ptr = or_unpack_int (ptr, &tran_index);
   ptr = or_unpack_int (ptr, &has_xid);
@@ -9036,12 +8957,6 @@ slog_2pc_check_heuristic (THREAD_ENTRY *thread_p, unsigned int rid, char *reques
   char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 4 + XIDDATASIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = or_unpack_int (request, &commit);
   ptr = net_unpack_2pc_xid (ptr, &xid);
@@ -10089,12 +10004,6 @@ slocator_check_fk_validity (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
-  if (!net_check_request_remaining (request, reqlen, request, OR_OID_SIZE + OR_HFID_SIZE + OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
-
   ptr = or_unpack_oid (request, &class_oid);
   ptr = or_unpack_hfid (ptr, &hfid);
   ptr = or_unpack_domain (ptr, &key_type, 0);
@@ -10230,12 +10139,6 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   OID last_processed_class_oid, last_processed_oid;
   int *total_objects = NULL, *failed_objects = NULL;
   int *modified_objects = NULL, *big_objects = NULL;
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = or_unpack_int (request, &n_classes);
   if (ptr == NULL)
@@ -11502,12 +11405,6 @@ ssession_set_session_variables (THREAD_ENTRY *thread_p, unsigned int rid, char *
   char *reply = NULL, *ptr = NULL, *data_request = NULL;
   DB_VALUE *values = NULL;
 
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
-
   /* Unpack count of variables from request */
   ptr = or_unpack_int (request, &count);
   if (count <= 0)
@@ -12061,12 +11958,6 @@ ssession_drop_session_variables (THREAD_ENTRY *thread_p, unsigned int rid, char 
   char *reply = NULL, *ptr = NULL, *data_request = NULL;
   DB_VALUE *values = NULL;
 
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
-
   /* Unpack count of variables from request */
   ptr = or_unpack_int (request, &count);
   if (count <= 0)
@@ -12425,12 +12316,6 @@ slocator_redistribute_partition_data (THREAD_ENTRY *thread_p, unsigned int rid, 
   int success = NO_ERROR;
   int i;
   OID class_oid;
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_OID_SIZE + OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = request;
   ptr = or_unpack_oid (ptr, &class_oid);
@@ -15133,12 +15018,6 @@ slob_create_dir (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int re
   int *attrid_arr = NULL;
   int attrid_arr_length = 0;
   int error = NO_ERROR;
-
-  if (!net_check_request_remaining (request, reqlen, request, OR_HFID_SIZE + OR_INT_SIZE))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   ptr = or_unpack_hfid (request, &hfid);
   ptr = or_unpack_int (ptr, &attrid_arr_length);

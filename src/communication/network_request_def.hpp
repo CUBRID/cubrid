@@ -44,6 +44,7 @@ struct net_request
 {
   int action_attribute; /* bitmask, see net_req_act */
   net_server_func processing_function;
+  int min_request_size;		/* the request is rejected before processing_function when shorter; 0 = no check */
 
   /* use get_net_request_name () */
   // const char *name;
