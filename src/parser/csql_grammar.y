@@ -24584,36 +24584,59 @@ parser_init_yydebug (void)
 }
 #endif
 
+/* what parser_main () changes and gives back at its end. yyparse () does not run inside itself, so one copy is enough. */
+static struct
+{
+  int yybuffer_pos;
+  int yyline_start_pos;
+  int yylineno_prev;
+  int yylineno;
+  int yytoken_start_line;
+  int yytoken_start_column;
+  YYLTYPE yylloc;
+  PARSER_CONTEXT *this_parser;
+} parser_main_save;
+
+static void
+parser_main_restore_position (void)
+{
+  // parser_main can be reentered while executing statements loaded by loaddb -s.
+  // During the loaddb -s, the yybuffer_pos must not be currupted.
+  yybuffer_pos = parser_main_save.yybuffer_pos;
+  yyline_start_pos = parser_main_save.yyline_start_pos;
+  yylineno_prev = parser_main_save.yylineno_prev;
+  csql_yyset_lineno(parser_main_save.yylineno);
+  csql_yylloc = parser_main_save.yylloc;
+  yytoken_start_line = parser_main_save.yytoken_start_line;
+  yytoken_start_column = parser_main_save.yytoken_start_column;
+}
+
 PT_NODE **
 parser_main (PARSER_CONTEXT * parser)
 {
   long desc_index = 0;
   long i, top;
-  int rv, yybuffer_pos_save, yyline_start_pos_save, yylineno_prev_save, yylineno_save; 
-  int yytoken_start_line_save, yytoken_start_column_save;
-  YYLTYPE yylloc_save;
-
-  PARSER_CONTEXT *this_parser_saved;
+  int rv;
 
   if (!parser)
     return 0;
 
   parser_output_host_index = parser_input_host_index = desc_index = 0;
 
-  this_parser_saved = this_parser;
+  parser_main_save.this_parser = this_parser;
 
   this_parser = parser;
 
   dbcs_start_input ();
    
-  yybuffer_pos_save = yybuffer_pos;
-  yyline_start_pos_save = yyline_start_pos; 
-  yylineno_prev_save = yylineno_prev;
-  yylineno_save = csql_yyget_lineno();
+  parser_main_save.yybuffer_pos = yybuffer_pos;
+  parser_main_save.yyline_start_pos = yyline_start_pos;
+  parser_main_save.yylineno_prev = yylineno_prev;
+  parser_main_save.yylineno = csql_yyget_lineno();
   yybuffer_pos=0;
-  yylloc_save = csql_yylloc; 
-  yytoken_start_line_save = yytoken_start_line;
-  yytoken_start_column_save = yytoken_start_column;
+  parser_main_save.yylloc = csql_yylloc;
+  parser_main_save.yytoken_start_line = yytoken_start_line;
+  parser_main_save.yytoken_start_column = yytoken_start_column;
 
   is_dblink_query_string = 0;
   expecting_pl_lang_spec = 0;
@@ -24631,15 +24654,7 @@ parser_main (PARSER_CONTEXT * parser)
 #endif
   rv = yyparse ();
 
-  // parser_main can be reentered while executing statements loaded by loaddb -s.
-  // During the loaddb -s, the yybuffer_pos must not be currupted.
-  yybuffer_pos = yybuffer_pos_save;
-  yyline_start_pos = yyline_start_pos_save;
-  yylineno_prev = yylineno_prev_save;
-  csql_yyset_lineno(yylineno_save);
-  csql_yylloc = yylloc_save;
-  yytoken_start_line = yytoken_start_line_save;
-  yytoken_start_column = yytoken_start_column_save;
+  parser_main_restore_position ();
 
   pt_cleanup_hint (parser, parser_hint_table);
 
@@ -24709,8 +24724,24 @@ parser_main (PARSER_CONTEXT * parser)
     }
 
 end:
-  this_parser = this_parser_saved;
+  this_parser = parser_main_save.this_parser;
   return parser->statements;
+}
+
+/*
+ * parser_main_abort () - give back the state of the lexer and the parser after an exception left parser_main ()
+ *   return: none
+ *   parser(in): parser context of that parser_main ()
+ *
+ * Note: the state is global. Without this, the next statement would begin in the rest of this one.
+ */
+void
+parser_main_abort (PARSER_CONTEXT * parser)
+{
+  csql_yyreset ();
+  parser_main_restore_position ();
+  pt_cleanup_hint (parser, parser_hint_table);
+  this_parser = parser_main_save.this_parser;
 }
 
 

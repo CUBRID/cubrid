@@ -125,11 +125,11 @@ struct pt_print_buffer
 
 /* A fresh print buffer owns no body; the first append allocates it.
  * A failed append reports the failure where it happens, like an arena OOM --
- * er_set, then a longjmp under an active jmp_env -- and leaves a negative size,
+ * er_set, then a throw if parser->alloc_throws is set -- and leaves a negative size,
  * which makes later appends do nothing and flush return NULL.
  *
  * The body is malloc'd and the parser context does not own it,
- * so an arena OOM under an active jmp_env longjmps past the code that frees it.
+ * so an arena OOM that throws passes the code that frees it.
  * Nothing reclaims it: reaching here means the process is already out of memory,
  * and what leaks is one statement's worth. */
 #define PT_PRINT_BUFFER_INITIALIZER { NULL, 0, 0 }
@@ -576,11 +576,11 @@ pt_print_buffer_append_bytes (PARSER_CONTEXT * parser, PT_PRINT_BUFFER * print_b
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_size);
 	  pt_print_buffer_disable (print_buf);
-	  if (parser->jmp_env_active)
+	  if (parser->alloc_throws)
 	    {
-	      /* to the setjmp in PT_SET_JMP_ENV, parse_tree.h;
-	       * print_buf must be disabled first -- the landing pad does not free it */
-	      longjmp (parser->jmp_env, 1);
+	      /* to PT_CATCH_ALLOC (), parse_tree.h;
+	       * print_buf must be disabled first -- nothing there frees it */
+	      throw std::bad_alloc ();
 	    }
 	  return;
 	}
@@ -590,11 +590,11 @@ pt_print_buffer_append_bytes (PARSER_CONTEXT * parser, PT_PRINT_BUFFER * print_b
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_size);
 	  pt_print_buffer_disable (print_buf);
-	  if (parser->jmp_env_active)
+	  if (parser->alloc_throws)
 	    {
-	      /* to the setjmp in PT_SET_JMP_ENV, parse_tree.h;
-	       * print_buf must be disabled first -- the landing pad does not free it */
-	      longjmp (parser->jmp_env, 1);
+	      /* to PT_CATCH_ALLOC (), parse_tree.h;
+	       * print_buf must be disabled first -- nothing there frees it */
+	      throw std::bad_alloc ();
 	    }
 	  return;
 	}
@@ -2090,6 +2090,29 @@ pt_top (PARSER_CONTEXT * parser)
 }
 
 /*
+ * pt_run_parser_main () - run parser_main (), and give back the state of the lexer when an exception ends it
+ *   return: result of parser_main ()
+ *   parser(in/out): the parser context
+ *
+ * Note: parser_main () and the lexer are compiled as C, so they cannot catch the exception themselves.
+ */
+static PT_NODE **
+pt_run_parser_main (PARSER_CONTEXT * parser)
+{
+  // *INDENT-OFF*
+  try
+    {
+      return parser_main (parser);
+    }
+  catch (const std::bad_alloc &)
+    {
+      parser_main_abort (parser);
+      throw;
+    }
+  // *INDENT-ON*
+}
+
+/*
  * parser_parse_string_use_sys_charset () - Parses a string and generates
  *					    parse tree. String constants will
  *					    use system charset if no charset
@@ -2180,13 +2203,12 @@ parser_parse_string_with_escapes (PARSER_CONTEXT * parser, const char *buffer, c
   parser->line = 1;
   parser->column = 0;
 
-  /* set up an environment for longjump to return to if there is an out of memory error in pt_memory.c. DO NOT RETURN
-   * unless PT_CLEAR_JMP_ENV is called to clear the environment. */
-  PT_SET_JMP_ENV (parser);
+  /* an out of memory error ends the work in PT_CATCH_ALLOC (), which returns NULL. DO NOT RETURN before it. */
+  PT_TRY_ALLOC (parser);
 
-  tree = parser_main (parser);
+  tree = pt_run_parser_main (parser);
 
-  PT_CLEAR_JMP_ENV (parser);
+  PT_CATCH_ALLOC (parser);
 
   return tree;
 }
@@ -2263,13 +2285,12 @@ parser_parse_binary (PARSER_CONTEXT * parser, const char *buffer, size_t size)
   parser->line = 1;
   parser->column = 0;
 
-  /* set up an environment for longjump to return to if there is an out of memory error in pt_memory.c. DO NOT RETURN
-   * unless PT_CLEAR_JMP_ENV is called to clear the environment. */
-  PT_SET_JMP_ENV (parser);
+  /* an out of memory error ends the work in PT_CATCH_ALLOC (), which returns NULL. DO NOT RETURN before it. */
+  PT_TRY_ALLOC (parser);
 
-  tree = parser_main (parser);
+  tree = pt_run_parser_main (parser);
 
-  PT_CLEAR_JMP_ENV (parser);
+  PT_CATCH_ALLOC (parser);
 
   return tree;
 }
@@ -2325,13 +2346,12 @@ parser_parse_file (PARSER_CONTEXT * parser, FILE * file)
   parser->line = 1;
   parser->column = 0;
 
-  /* set up an environment for longjump to return to if there is an out of memory error in pt_memory.c. DO NOT RETURN
-   * unless PT_CLEAR_JMP_ENV is called to clear the environment. */
-  PT_SET_JMP_ENV (parser);
+  /* an out of memory error ends the work in PT_CATCH_ALLOC (), which returns NULL. DO NOT RETURN before it. */
+  PT_TRY_ALLOC (parser);
 
-  tree = parser_main (parser);
+  tree = pt_run_parser_main (parser);
 
-  PT_CLEAR_JMP_ENV (parser);
+  PT_CATCH_ALLOC (parser);
 
   return tree;
 
