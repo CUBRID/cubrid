@@ -1993,7 +1993,17 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   /* the prepare record must follow the statistics record in the transaction's chain */
   assert (LSA_EQ (&tdes->tail_lsa, &stats_lsa));
 #endif
+  /* set before the append makes the state prepared, so that tranlist does not show this branch prepared without its
+   * time */
+  tdes->prepare_time = (INT64) time (NULL) * 1000;
+  tdes->prepare_restored = false;
   start_lsa = prior_lsa_next_record (thread_p, node, tdes);
+
+  {
+    /* lets a test run a checkpoint between the append of the prepare record and its flush */
+    int hold_seconds = 30;
+    (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_2PC_PREPARE_HOLD, &hold_seconds, FI_INIT_STATE);
+  }
 
   if (acq_locks.locks != NULL)
     {
@@ -2005,10 +2015,9 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    * the commitment of the transaction if the coordinator requests commit
    */
 
-  tdes->prepare_time = (INT64) time (NULL) * 1000;
-  tdes->prepare_restored = false;
-  tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
-  /* it holds its prepared slot until its decision */
+  /* prior_lsa_next_record set the state together with the append, so that no checkpoint sees one without the other.
+   * it holds its prepared slot until its decision */
+  assert (tdes->state == TRAN_UNACTIVE_2PC_PREPARE);
   logpb_flush_pages (thread_p, &start_lsa);
 
   return tdes->state;
@@ -2770,6 +2779,16 @@ log_2pc_recovery_analysis_record (THREAD_ENTRY * thread_p, LOG_RECTYPE record_ty
     case LOG_2PC_COMMIT_INFORM_PARTICPS:
     case LOG_2PC_ABORT_INFORM_PARTICPS:
       /* Skip over this log record types */
+      break;
+
+    case LOG_SYSOP_ATOMIC_START:
+    case LOG_DUMMY_OVF_RECORD:
+    case LOG_DUMMY_GENERIC:
+    case LOG_SUPPLEMENTAL_INFO:
+    case LOG_DUMMY_OOS_RECORD:
+    case LOG_DUMMY_WSET_LABEL:
+      /* Skip over these too. A prepared branch that crashed in the middle of its rollback has such records after its
+       * LOG_2PC_PREPARE: for instance, undoing a page allocation logs LOG_SYSOP_ATOMIC_START. */
       break;
 
     case LOG_UNDOREDO_DATA:
