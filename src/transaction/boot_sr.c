@@ -3421,6 +3421,11 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 
   sysprm_set_force (PRM_ID_SUPPRESS_FSYNC, "0");
 
+#if defined(SERVER_MODE)
+  /* from here on, the server ends if DWB keeps failing to flush a block that the shutdown waits for */
+  dwb_notify_shutdown ();
+#endif /* SERVER_MODE */
+
   /* Shutdown the system with the system transaction */
   logtb_set_to_system_tran_index (thread_p);
   log_abort_all_active_transaction (thread_p);
@@ -3489,7 +3494,13 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   log_final (thread_p);
 
   /* Since all pages were flushed, now it's safe to destroy DWB. */
-  (void) dwb_destroy (thread_p);
+  if (dwb_destroy (thread_p) != NO_ERROR)
+    {
+#if defined(SERVER_MODE)
+      /* DWB still holds pages, and its daemons must not write to the volumes that are dismounted below */
+      dwb_end_server ();
+#endif /* SERVER_MODE */
+    }
 
   if (is_er_final == ER_ALL_FINAL)
     {

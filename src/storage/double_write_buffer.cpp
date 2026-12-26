@@ -23,11 +23,13 @@
 #ident "$Id$"
 
 #include <assert.h>
+#include <chrono>
 
 #include "double_write_buffer.hpp"
 
 #include "system_parameter.h"
 #if defined (SERVER_MODE)
+#include "server_support.h"
 #include "thread_daemon.hpp"
 #endif
 #include "thread_entry_task.hpp"
@@ -53,6 +55,14 @@
 #define DWB_MAX_SIZE			    (32 * 1024 * 1024)
 #define DWB_MIN_BLOCKS			    1
 #define DWB_MAX_BLOCKS			    32
+
+/* The flush block daemon retries a block whose flush failed after an interval that doubles from the minimum up to the
+ * maximum. */
+#define DWB_FLUSH_RETRY_MIN_MSEC	    1
+#define DWB_FLUSH_RETRY_MAX_MSEC	    1000
+
+/* At shutdown, the flush block daemon ends the server when the flush of the same block keeps failing for this long. */
+#define DWB_SHUTDOWN_FLUSH_FAIL_LIMIT_MSEC  10000
 
 /* The total number of blocks. */
 #define DWB_NUM_TOTAL_BLOCKS	   (dwb_Global.num_blocks)
@@ -306,6 +316,11 @@ char dwb_Volume_name[PATH_MAX];
 /* DWB. */
 static DOUBLE_WRITE_BUFFER dwb_Global;
 
+#if defined (SERVER_MODE)
+/* The time of dwb_get_steady_msec () when the boot shutdown started; 0 if it did not start. */
+static volatile INT64 dwb_Shutdown_start_msec = 0;
+#endif /* SERVER_MODE */
+
 #define dwb_Log dwb_Global.logging_enabled
 
 #define dwb_check_logging() (dwb_Log = prm_get_bool_value (PRM_ID_DWB_LOGGING))
@@ -411,6 +426,10 @@ static bool dwb_file_sync_helper_daemon_is_running (void);
 
 static int dwb_file_sync_helper (THREAD_ENTRY *thread_p);
 static int dwb_flush_next_block (THREAD_ENTRY *thread_p);
+#if defined (SERVER_MODE)
+static INT64 dwb_get_steady_msec (void);
+static bool dwb_is_shutdown_flush_limit_reached (INT64 failed_since_msec);
+#endif /* SERVER_MODE */
 
 #if !defined (NDEBUG)
 static int dwb_debug_check_dwb (THREAD_ENTRY *thread_p, DWB_SLOT *p_dwb_ordered_slots, unsigned int num_pages);
@@ -895,6 +914,10 @@ dwb_starts_structure_modification (THREAD_ENTRY *thread_p, UINT64 *current_posit
 	      /* Something wrong happened. */
 	      dwb_log_error ("Can't flush block = %d having version %llu\n", block_no,
 			     (unsigned long long) dwb_Global.blocks[block_no].version);
+
+	      /* End the modification, or every later access to DWB waits for it forever. The flushes above changed the
+	       * position, so read it again. */
+	      dwb_ends_structure_modification (thread_p, ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
 
 	      return error_code;
 	    }
@@ -2336,8 +2359,7 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
   if (fileio_write_pages (thread_p, dwb_Global.vdes, block->write_buffer, 0, block->count_wb_pages,
 			  IO_PAGESIZE, FILEIO_WRITE_NO_COMPENSATE_WRITE) == NULL)
     {
-      /* Something wrong happened. */
-      assert (false);
+      /* The block keeps its pages, and the next flush of it writes them again. */
       error_code = ER_FAILED;
       goto end;
     }
@@ -2347,8 +2369,7 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
 
   if (fileio_synchronize (thread_p, dwb_Global.vdes, dwb_Volume_name, false) != dwb_Global.vdes)
     {
-      assert (false);
-      /* Something wrong happened. */
+      /* The block keeps its pages, and the next flush of it writes them again. */
       error_code = ER_FAILED;
       goto end;
     }
@@ -3552,6 +3573,14 @@ dwb_flush_force (THREAD_ENTRY *thread_p, bool *all_sync)
 
   *all_sync = false;
 
+#if defined (SERVER_MODE)
+  /* The waits below need the entry. In stand-alone mode they do nothing, and restoredb --list has no entry. */
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+#endif
+
 start:
   initial_position_with_flags = ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL);
   dwb_log ("dwb_flush_force: Started with initital position = %llu\n",
@@ -3744,6 +3773,17 @@ check_flushed_blocks:
 	}
 
       count_added_pages++;
+    }
+  else if (current_position_with_flags == prev_position_with_flags)
+    {
+      /* Nothing to add: the initial block waits for its flush. Do not spin, the flush may be failing. */
+      error_code = dwb_wait_for_block_completion (thread_p, initial_block_no);
+      if (error_code != NO_ERROR && error_code != ER_CSS_PTHREAD_COND_TIMEDOUT)
+	{
+	  dwb_log_error ("dwb_flush_force : Error %d while waiting for block completion = %llu\n",
+			 error_code, (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+	  return error_code;
+	}
     }
 
   prev_position_with_flags = current_position_with_flags;
@@ -4043,6 +4083,72 @@ dwb_read_page (THREAD_ENTRY *thread_p, const VPID *vpid, void *io_page, bool *su
 }
 
 #if defined(SERVER_MODE)
+/*
+ * dwb_get_steady_msec () - Get the time of a clock that never goes back.
+ *
+ * return   : The time in milliseconds.
+ */
+static INT64
+dwb_get_steady_msec (void)
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>
+	 (std::chrono::steady_clock::now ().time_since_epoch ()).count ();
+}
+
+/*
+ * dwb_notify_shutdown () - Tell DWB that the boot shutdown started.
+ *
+ * return   : Nothing.
+ */
+void
+dwb_notify_shutdown (void)
+{
+  if (dwb_Shutdown_start_msec == 0)
+    {
+      dwb_Shutdown_start_msec = dwb_get_steady_msec ();
+    }
+}
+
+/*
+ * dwb_is_shutdown_flush_limit_reached () - Check whether the server is shutting down and must not wait any longer for a
+ *					    block whose flush keeps failing.
+ *
+ * return   : True, if the server must end.
+ * failed_since_msec (in): When the flush of the block failed first.
+ *
+ *  Note: Before the boot shutdown, the log writers may still have to send the log to the standby servers. So the server
+ *	  ends there only after the shutdown timeout, as it does when its workers do not stop.
+ */
+static bool
+dwb_is_shutdown_flush_limit_reached (INT64 failed_since_msec)
+{
+  INT64 limit_msec = dwb_get_steady_msec () - DWB_SHUTDOWN_FLUSH_FAIL_LIMIT_MSEC;
+
+  if (failed_since_msec > limit_msec)
+    {
+      return false;
+    }
+
+  return ((dwb_Shutdown_start_msec != 0 && dwb_Shutdown_start_msec <= limit_msec)
+	  || css_is_shutdown_timeout_expired ());
+}
+
+/*
+ * dwb_end_server () - End the server that is shutting down, because DWB can't be flushed.
+ *
+ * return   : Does not return.
+ *
+ *  Note: The log is not marked as shut down cleanly, since the DWB flush did not succeed. The next start runs the
+ *	  recovery, as after a crash. Do not use logpb_fatal_error () here: it flushes DWB and would wait forever.
+ */
+void
+dwb_end_server (void)
+{
+  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_FATAL_ERROR, 1,
+	  "the double write buffer can't be flushed at shutdown; the server ends and the next start runs recovery");
+  _exit (EXIT_FAILURE);
+}
+
 // class dwb_flush_block_daemon_task
 //
 //  description:
@@ -4053,8 +4159,49 @@ class dwb_flush_block_daemon_task: public cubthread::entry_task
   private:
     PERF_UTIME_TRACKER m_perf_track;
 
+    /* the block whose last flush failed */
+    bool m_is_failed;
+    unsigned int m_failed_block_no;
+    UINT64 m_failed_version;
+    INT64 m_failed_since_msec;		// when the first flush of this version of the block failed
+    INT64 m_retry_interval_msec;
+    INT64 m_retry_at_msec;		// do not flush before this time
+
+    void handle_flush_failure ()
+    {
+      // no other thread flushes blocks while this daemon runs, so the block that failed is still the next one to flush
+      const unsigned int block_no = dwb_Global.next_block_to_flush;
+      const UINT64 version = dwb_Global.blocks[block_no].version;
+      const INT64 now_msec = dwb_get_steady_msec ();
+
+      if (!m_is_failed || m_failed_block_no != block_no || m_failed_version != version)
+	{
+	  m_is_failed = true;
+	  m_failed_block_no = block_no;
+	  m_failed_version = version;
+	  m_failed_since_msec = now_msec;
+	  m_retry_interval_msec = DWB_FLUSH_RETRY_MIN_MSEC;
+	}
+      else
+	{
+	  m_retry_interval_msec = MIN (m_retry_interval_msec * 2, DWB_FLUSH_RETRY_MAX_MSEC);
+	}
+      m_retry_at_msec = now_msec + m_retry_interval_msec;
+
+      if (dwb_is_shutdown_flush_limit_reached (m_failed_since_msec))
+	{
+	  dwb_end_server ();
+	}
+    }
+
   public:
     dwb_flush_block_daemon_task ()
+      : m_is_failed (false)
+      , m_failed_block_no (0)
+      , m_failed_version (0)
+      , m_failed_since_msec (0)
+      , m_retry_interval_msec (0)
+      , m_retry_at_msec (0)
     {
       PERF_UTIME_TRACKER_START (NULL, &m_perf_track);
     }
@@ -4066,6 +4213,12 @@ class dwb_flush_block_daemon_task: public cubthread::entry_task
 	  return;
 	}
 
+      if (m_is_failed && dwb_get_steady_msec () < m_retry_at_msec)
+	{
+	  /* too early to retry. do not sleep here: a structure modification waits while this daemon runs. */
+	  return;
+	}
+
       /* performance tracking */
       PERF_UTIME_TRACKER_TIME (NULL, &m_perf_track, PSTAT_DWB_FLUSH_BLOCK_COND_WAIT);
 
@@ -4074,7 +4227,12 @@ class dwb_flush_block_daemon_task: public cubthread::entry_task
 	{
 	  if (dwb_flush_next_block (&thread_ref) != NO_ERROR)
 	    {
-	      assert_release (false);
+	      /* the block stays full, and a later execution flushes it again */
+	      handle_flush_failure ();
+	    }
+	  else
+	    {
+	      m_is_failed = false;
 	    }
 	}
 
