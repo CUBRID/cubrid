@@ -6108,10 +6108,6 @@ exit:
  * subplan (in)   : the subplan that is verified at current step
  * sort_plan (in) : the subplan that refers to the table that has the order by
  *		    columns
- * is_outer (in)  : The position of sort plan relative to sub-plan in the join
- *		    chain. If true, sort plan must be position to the left in
- *		    the chain (is "outer-more"), otherwise it must be to the
- *		    right ("inner-more").
  *
  * NOTE:  The function checks the join conditions between sub-plan and
  *	  sort-plan. It is supposed that sort-plan is outer and sub-plan is
@@ -6122,7 +6118,7 @@ qo_check_subplan_join_cond_for_multi_range_opt (QO_PLAN * parent, QO_PLAN * subp
 {
   QO_ENV *env = NULL;
   QO_NODE *node_of_sort_table = NULL, *node_of_subplan = NULL;
-  BITSET_ITERATOR iter_t, iter_n, iter_segs;
+  BITSET_ITERATOR iter_n, iter_segs;
   QO_TERM *jt = NULL;
   QO_NODE *jn = NULL;
   int t, n, seg_idx, k, k_seg_idx;
@@ -6144,15 +6140,21 @@ qo_check_subplan_join_cond_for_multi_range_opt (QO_PLAN * parent, QO_PLAN * subp
   assert (node_of_sort_table != NULL && node_of_subplan != NULL);
 
   /*
-   * Scan all the parent's join terms: jt.
+   * Scan all the terms of the query: jt. The parent's join_terms do not hold the key terms of an index join.
    *   If jt is a valid join-term (is a join between sub-plan and sort plan),
    *   the segment that belong to the sort plan must be positioned in index
    *   before the first sort column and it must not be in a range term.
    */
-  for (t = bitset_iterate (&(parent->plan_un.join.join_terms), &iter_t); t != -1; t = bitset_next_member (&iter_t))
+  for (t = 0; t < env->nterms; t++)
     {
       jt = QO_ENV_TERM (env, t);
       assert (jt != NULL);
+
+      /* a dummy join term drops no row: it has no comparison, or one that the other terms imply */
+      if (QO_TERM_CLASS (jt) == QO_TC_DUMMY_JOIN)
+	{
+	  continue;
+	}
 
       is_jterm_relevant = false;
       for (n = bitset_iterate (&(jt->nodes), &iter_n); n != -1; n = bitset_next_member (&iter_n))
