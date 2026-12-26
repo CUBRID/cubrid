@@ -74,21 +74,14 @@ namespace parallel_scan
       {
 	/* the page bitmap the scan's open took after the statement's snapshot (scan_heap_scan_page_list ()), split
 	 * among the workers again at every open and rewind */
-	m_ftab_set.convert (page_list);
-	m_splited_ftab_set = m_ftab_set.split (parallelism);
+	m_splited_ftab_set = ftab_set::split (page_list, parallelism);
 	m_splited_ftab_set_idx.store (0);
-	m_ftab_set.clear ();
 	return NO_ERROR;
       }
 
     /* Partition the page bitmap into dynamic page-range granules (morsels) for fan-out hash probe driving scans
      * so workers balance both small driving tables (fewer sectors than workers) and skewed join expansion. */
-    size_t total_pages = 0;
-    for (int i = 0; i < page_list->nsects; i++)
-      {
-	total_pages += (size_t) bit64_count_ones (page_list->partsect_ftab[i].page_bitmap);
-      }
-
+    size_t total_pages = (size_t) page_list->npages;
     size_t target_granules = (size_t) MAX (parallelism, 1) * 4;
     size_t granule_pages = total_pages / target_granules;
     if (granule_pages < 1)

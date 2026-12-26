@@ -6043,7 +6043,6 @@ scan_heap_scan_page_list (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, cons
   unsigned int *keep_snapshot;
   int *keep_npages;
   int error_code;
-  int i;
 
   *page_list = NULL;
   *num_data_pages = -1;
@@ -6098,11 +6097,7 @@ scan_heap_scan_page_list (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, cons
 	  return error_code;
 	}
 
-      *keep_npages = 0;
-      for (i = 0; i < keep->nsects; i++)
-	{
-	  *keep_npages += bit64_count_ones (keep->partsect_ftab[i].page_bitmap);
-	}
+      *keep_npages = keep->npages;
       *keep_snapshot = snapshot->build_serial;
     }
 
