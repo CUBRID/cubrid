@@ -872,7 +872,7 @@ dblink_2pc_daemon_init (void)
   if (dblink_2pc_Daemon == NULL)
     {
 #if defined(NDEBUG)
-      exit (EXIT_FAILURE);
+      er_exit_on_fatal_error ();
 #else
       abort ();
 #endif

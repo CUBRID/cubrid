@@ -11737,7 +11737,7 @@ logpb_fatal_error_internal (THREAD_ENTRY * thread_p, bool log_exit, bool need_fl
 #endif /* SERVER_MODE */
 
 #if defined(NDEBUG)
-      exit (EXIT_FAILURE);
+      er_exit_on_fatal_error ();
 #else /* NDEBUG */
       /* debugging purpose */
       abort ();
