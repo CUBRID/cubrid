@@ -74,6 +74,9 @@ static int stats_compare_datetime (DB_DATETIME * datetime1_p, DB_DATETIME * date
 static int stats_compare_money (DB_MONETARY * mn1, DB_MONETARY * mn2);
 #endif
 static INT64 stats_double_to_int64 (double value);
+static unsigned int stats_get_next_time_stamp (unsigned int last);
+static unsigned int stats_get_visible_time_stamp (THREAD_ENTRY * thread_p, const OID * class_id_p,
+						  unsigned int time_stamp);
 static int stats_update_partitioned_statistics (THREAD_ENTRY * thread_p, OID * class_oid, OID * partitions, int count,
 						bool with_fullscan, CLASS_ATTR_NDV * class_attr_ndv);
 static int stats_update_statistics_internal (THREAD_ENTRY * thread_p, OID * class_id_p, bool with_fullscan,
@@ -451,7 +454,7 @@ stats_update_statistics_internal (THREAD_ENTRY * thread_p, OID * class_id_p, boo
       goto error;
     }
 
-  cls_info_p->ci_time_stamp = stats_get_time_stamp ();
+  cls_info_p->ci_time_stamp = stats_get_next_time_stamp (cls_info_p->ci_time_stamp);
   cls_info_p->ci_stats_strategy = with_fullscan ? CLS_STATS_FULLSCAN : CLS_STATS_SAMPLING;
 
   error_code = catalog_add_class_info (thread_p, class_id_p, cls_info_p, &catalog_access_info);
@@ -662,7 +665,7 @@ xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id_p, un
     }
   memset (start_p, 0, size);
 
-  OR_PUT_INT (buf_p, cls_info_p->ci_time_stamp);
+  OR_PUT_INT (buf_p, stats_get_visible_time_stamp (thread_p, class_id_p, cls_info_p->ci_time_stamp));
   buf_p += OR_INT_SIZE;
 
   assert (cls_info_p->ci_tot_objects >= 0);
@@ -985,6 +988,45 @@ stats_get_time_stamp (void)
   time_t tloc;
 
   return (unsigned int) time (&tloc);
+}
+
+/*
+ * stats_get_next_time_stamp () - the time stamp of class statistics that replace the ones of time stamp last
+ *
+ * Note: always greater than last: a client tells newer statistics by it, and two updates may fall in one second.
+ */
+static unsigned int
+stats_get_next_time_stamp (unsigned int last)
+{
+  return MAX (stats_get_time_stamp (), last + 1);
+}
+
+/*
+ * stats_get_visible_time_stamp () - the time stamp a client keeps class statistics and histograms under
+ *   return: time_stamp, or one less while another transaction that updated the statistics has not ended
+ *   class_id_p(in): class identifier
+ *   time_stamp(in): the time stamp read from the catalog, before this call
+ *
+ * Note: UPDATE STATISTICS makes the class statistics visible at once (catalog_end_access_with_dir_oid ()), while the
+ *	 rows of _db_histogram it writes next are visible after its commit. A client keeps the histograms it reads as
+ *	 long as the time stamp stays the same, so one that read them in between would keep the old ones for good. It
+ *	 is given a time stamp that is behind the catalog's, and fetches both again at its next compilation.
+ *	 A transaction that wrote the catalog entry holds IX on the virtual class of the class's directory until it
+ *	 ends: the X lock on the directory is released early, the intention lock it took is not. The locks of a
+ *	 transaction are released after its commit is visible, so when no lock is found, the histograms the client
+ *	 reads after this are the ones of time_stamp.
+ */
+static unsigned int
+stats_get_visible_time_stamp (THREAD_ENTRY * thread_p, const OID * class_id_p, unsigned int time_stamp)
+{
+  OID virtual_class_dir_oid;
+
+  OID_GET_VIRTUAL_CLASS_OF_DIR_OID (class_id_p, &virtual_class_dir_oid);
+  if (time_stamp > 1 && lock_class_has_conflicting_holder (thread_p, &virtual_class_dir_oid, S_LOCK))
+    {
+      return time_stamp - 1;
+    }
+  return time_stamp;
 }
 
 #if defined(CUBRID_DEBUG)
@@ -1594,7 +1636,7 @@ stats_update_partitioned_statistics (THREAD_ENTRY * thread_p, OID * class_id_p, 
       goto cleanup;
     }
 
-  cls_info_p->ci_time_stamp = stats_get_time_stamp ();
+  cls_info_p->ci_time_stamp = stats_get_next_time_stamp (cls_info_p->ci_time_stamp);
   cls_info_p->ci_stats_strategy = with_fullscan ? CLS_STATS_FULLSCAN : CLS_STATS_SAMPLING;
 
   error = catalog_add_class_info (thread_p, class_id_p, cls_info_p, &catalog_access_info);
