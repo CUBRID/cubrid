@@ -33,11 +33,12 @@ class internal_lob_upload_store
     internal_lob_upload_store ();
     ~internal_lob_upload_store ();
 
-    int begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT logical_length, INT64 &token);
+    int begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT logical_length, INT64 &token, INT64 owner = 0);
     int append (INT64 token, const char *data, int data_size);
     int end (INT64 token);
     int abort (INT64 token);
     int release (INT64 token);
+    void abort_owner (INT64 owner);
     int consume (THREAD_ENTRY *thread_p, INT64 token, const OID *class_oid, DB_TYPE expected_type,
 		 INTERNAL_LOB_LOCATOR &locator);
 
@@ -58,6 +59,7 @@ class internal_lob_upload_store
       DB_BIGINT logical_length = 0;
       DB_BIGINT received = 0;
       bool complete = false;
+      INT64 owner = 0;		/* the query a server function staged it for (no session limit), or 0 */
       int use_count = 0;	/* consume () calls currently reading this payload (a reused token may be
 				 * consumed by more than one row at once) */
       bool pending_erase = false;	/* abort () or release () arrived while use_count > 0; the

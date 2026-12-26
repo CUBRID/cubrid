@@ -786,7 +786,8 @@ static SCAN_CODE qexec_merge_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 static int qexec_setup_list_id (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static int qexec_init_upddel_ehash_files (THREAD_ENTRY * thread_p, XASL_NODE * buildlist);
 static void qexec_destroy_upddel_ehash_files (THREAD_ENTRY * thread_p, XASL_NODE * buildlist);
-static int qexec_execute_update (THREAD_ENTRY * thread_p, XASL_NODE * xasl, bool has_delete, XASL_STATE * xasl_state);
+static int qexec_execute_update (THREAD_ENTRY * thread_p, XASL_NODE * xasl, bool has_delete, XASL_STATE * xasl_state,
+				 bool * staged_lob_uploads);
 static int qexec_execute_delete (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_settle_row (THREAD_ENTRY * thread_p, QEXEC_SETTLE_STATE * settle,
 			     UPDDEL_CLASS_INFO_INTERNAL * internal_class, const OID * class_oid,
@@ -808,7 +809,8 @@ static int qexec_remote_merge_key_text (THREAD_ENTRY * thread_p, const MERGE_PRO
 static int qexec_check_remote_merge_duplicate_keys (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_remote_merge_source (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, bool skip_aptr);
-static void qexec_set_internal_lob_pending_insert (XASL_NODE * xasl);
+static bool qexec_set_internal_lob_pending_insert (XASL_NODE * xasl);
+static bool qexec_set_internal_lob_pending_update (XASL_NODE * xasl, bool has_delete);
 static int qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PROC_NODE * insert,
 					     HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state,
 					     const INSERT_DEFAULT_SLOT * slots, int num_slots);
@@ -1649,8 +1651,11 @@ qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 		}
 	    }
 
-	  if ((qdata_copy_valptr_list_to_tuple (thread_p, xasl->outptr_list, &xasl_state->vd, &xasl->list_id->type_list,
-						tplrec) != NO_ERROR))
+	  /* a BIG record: the descriptor holds the whole row, so it is not evaluated again (a CHAR_TO_CLOB staged once) */
+	  if ((tpldescr_status == QPROC_TPLDESCR_RETRY_BIG_REC
+	       ? qdata_copy_tuple_desc_to_tuple (thread_p, &xasl->list_id->tpl_descr, &xasl->list_id->type_list, tplrec)
+	       : qdata_copy_valptr_list_to_tuple (thread_p, xasl->outptr_list, &xasl_state->vd,
+						  &xasl->list_id->type_list, tplrec)) != NO_ERROR)
 	    {
 	      /* the columns after a SET-type value are computed here, not by the descriptor */
 	      if (!qexec_defer_update_row (thread_p, xasl))
@@ -20862,9 +20867,11 @@ exit_on_error:
  *   xasl_state(in):
  */
 static int
-qexec_execute_update (THREAD_ENTRY * thread_p, XASL_NODE * xasl, bool has_delete, XASL_STATE * xasl_state)
+qexec_execute_update (THREAD_ENTRY * thread_p, XASL_NODE * xasl, bool has_delete, XASL_STATE * xasl_state,
+		      bool * staged_lob_uploads)
 {
   UPDATE_PROC_NODE *update = &xasl->proc.update;
+  bool stages_lob_uploads = false;
   UPDDEL_CLASS_INFO *upd_cls = NULL;
   UPDATE_ASSIGNMENT *assign = NULL;
   SCAN_CODE xb_scan;
@@ -20971,6 +20978,13 @@ qexec_execute_update (THREAD_ENTRY * thread_p, XASL_NODE * xasl, bool has_delete
     {
       /* the force phase can compute the assignments again (prepare_mvcc_reev_data ()) */
       aptr->proc.buildlist.upd_deferred_rows = &deferred_rows;
+    }
+  stages_lob_uploads = qexec_set_internal_lob_pending_update (xasl, has_delete);
+  if (staged_lob_uploads != NULL)
+    {
+      /* MERGE drops them when its INSERT half has used its own as well */
+      *staged_lob_uploads = stages_lob_uploads;
+      stages_lob_uploads = false;
     }
   error = qexec_execute_mainblock (thread_p, aptr, xasl_state, p_class_instance_lock_info);
   if (aptr->type == BUILDLIST_PROC)
@@ -21634,6 +21648,10 @@ scan_targets:
       if (xtran_server_end_topop (thread_p, LOG_RESULT_TOPOP_ATTACH_TO_OUTER, &lsa) != TRAN_ACTIVE)
 	{
 	  qexec_failure_line (__LINE__, xasl_state);
+	  if (stages_lob_uploads)
+	    {
+	      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+	    }
 	  return ER_FAILED;
 	}
     }
@@ -21656,9 +21674,19 @@ scan_targets:
     }
 #endif
 
+  /* the uploads the select staged for its CHAR_TO_CLOB/BIT_TO_BLOB assignments, consumed or not */
+  if (stages_lob_uploads)
+    {
+      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+    }
+
   return NO_ERROR;
 
 exit_on_error:
+  if (stages_lob_uploads)
+    {
+      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+    }
   if (scan_open)
     {
       qexec_end_scan (thread_p, specp);
@@ -24580,6 +24608,7 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   int satisfies_constraints;
   HEAP_SCANCACHE scan_cache;
   bool scan_cache_inited = false;
+  bool stages_lob_uploads = false;
   int scan_cache_op_type = 0;
   int force_count = 0;
   int num_default_expr = 0;
@@ -24609,7 +24638,7 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 
   if (!skip_aptr && aptr)
     {
-      qexec_set_internal_lob_pending_insert (xasl);
+      stages_lob_uploads = qexec_set_internal_lob_pending_insert (xasl);
       if (QEXEC_IS_SUBQUERY_CACHE (aptr))
 	{
 	  if (qexec_execute_subquery_for_result_cache (thread_p, aptr, xasl_state) != NO_ERROR)
@@ -24621,6 +24650,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
       else if (qexec_execute_mainblock (thread_p, aptr, xasl_state, NULL) != NO_ERROR)
 	{
 	  qexec_failure_line (__LINE__, xasl_state);
+	  if (stages_lob_uploads)
+	    {
+	      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+	    }
 	  return ER_FAILED;
 	}
     }
@@ -24635,6 +24668,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   if (qexec_setup_list_id (thread_p, xasl) != NO_ERROR)
     {
       qexec_failure_line (__LINE__, xasl_state);
+      if (stages_lob_uploads)
+	{
+	  session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+	}
       return ER_FAILED;
     }
 
@@ -24654,6 +24691,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	  error = ER_FAILED;
 	}
       qexec_failure_line (__LINE__, xasl_state);
+      if (stages_lob_uploads)
+	{
+	  session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+	}
       return error;
     }
 
@@ -24663,6 +24704,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   if (xtran_server_start_topop (thread_p, &lsa) != NO_ERROR)
     {
       qexec_failure_line (__LINE__, xasl_state);
+      if (stages_lob_uploads)
+	{
+	  session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+	}
       return ER_FAILED;
     }
   savepoint_used = 1;
@@ -25334,9 +25379,19 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   /* the list of the generated keys keeps its last page fixed until it is closed */
   qfile_close_list (thread_p, xasl->list_id);
 
+  /* the uploads the select staged for its CHAR_TO_CLOB/BIT_TO_BLOB columns, consumed or not */
+  if (stages_lob_uploads)
+    {
+      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+    }
+
   return NO_ERROR;
 
 exit_on_error:
+  if (stages_lob_uploads)
+    {
+      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+    }
   (void) session_reset_cur_insert_id (thread_p);
   for (k = 0; k < num_default_expr; k++)
     {
@@ -27796,7 +27851,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	}
       else
 	{
-	  error = qexec_execute_update (thread_p, xasl, false, xasl_state);
+	  error = qexec_execute_update (thread_p, xasl, false, xasl_state, NULL);
 	}
 
       if (old_wait_msecs != XASL_WAIT_MSECS_NOCHANGE)
@@ -29374,17 +29429,20 @@ qexec_set_internal_lob_stream_output (xasl_node * xasl, bool to_client)
 /*
  * qexec_set_internal_lob_pending_insert () - Mark the BFILE_TO_BLOB/CFILE_TO_CLOB columns of an INSERT ... SELECT
  *   that go as they are into a BLOB/CLOB attribute: each hands the insert a pending marker naming its external file,
- *   which the heap streams into the chain, instead of a value bounded by the DB_VALUE length
+ *   which the heap streams into the chain, instead of a value bounded by the DB_VALUE length. A CHAR_TO_CLOB or
+ *   BIT_TO_BLOB column hands it the token of an upload it staged (fetch_stage_lob_upload) instead of the whole value.
+ *   return: true when a CHAR_TO_CLOB or BIT_TO_BLOB column is marked: the insert drops its uploads when it ends
  *   xasl(in): the INSERT_PROC whose aptr is about to run
  *
  * As qexec_set_internal_lob_stream_output (): a column the select still compares keeps its value, and so does one
- * whose list the subquery cache shares or a remote sink or ON DUPLICATE KEY UPDATE reads. The clone is reused by
- * later executions, so the mark is cleared as well as set.
+ * whose list the subquery cache shares or a remote sink reads. The clone is reused by later executions, so the mark is
+ * cleared as well as set.
  */
-static void
+static bool
 qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
 {
   INSERT_PROC_NODE *insert = &xasl->proc.insert;
+  bool stages_uploads = false;
   XASL_NODE *aptr = xasl->aptr_list;
   REGU_VARIABLE_LIST valp;
   SORT_LIST *sort;
@@ -29393,12 +29451,12 @@ qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
 
   if (aptr == NULL || aptr->outptr_list == NULL)
     {
-      return;
+      return false;
     }
 
   allowed = (xasl->spec_list != NULL && aptr->type == BUILDLIST_PROC && !QEXEC_IS_SUBQUERY_CACHE (aptr)
 	     && aptr->option != Q_DISTINCT && aptr->proc.buildlist.groupby_list == NULL
-	     && aptr->proc.buildlist.a_eval_list == NULL && !insert->sink.is_remote && insert->odku == NULL
+	     && aptr->proc.buildlist.a_eval_list == NULL && !insert->sink.is_remote
 	     && insert->att_domains != NULL && insert->value_types != NULL);
 
   for (valp = aptr->outptr_list->valptrp, pos = 0; valp != NULL; valp = valp->next, pos++)
@@ -29412,9 +29470,10 @@ qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
       if (mark)
 	{
 	  OPERATOR_TYPE opcode = regu->value.arithptr->opcode;
-	  DB_TYPE lob_type = (opcode == T_BFILE_TO_BLOB) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
+	  DB_TYPE lob_type = (opcode == T_BFILE_TO_BLOB || opcode == T_BIT_TO_BLOB) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
 
-	  mark = ((opcode == T_BFILE_TO_BLOB || opcode == T_CFILE_TO_CLOB) && insert->value_types[k] == lob_type
+	  mark = ((opcode == T_BFILE_TO_BLOB || opcode == T_CFILE_TO_CLOB || opcode == T_BIT_TO_BLOB
+		   || opcode == T_CHAR_TO_CLOB) && insert->value_types[k] == lob_type
 		  && TP_DOMAIN_TYPE (insert->att_domains[k]) == lob_type);
 	}
 
@@ -29429,12 +29488,119 @@ qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
       if (mark)
 	{
 	  REGU_VARIABLE_SET_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	  stages_uploads = (stages_uploads || regu->value.arithptr->opcode == T_BIT_TO_BLOB
+			    || regu->value.arithptr->opcode == T_CHAR_TO_CLOB);
 	}
       else
 	{
 	  REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
 	}
     }
+
+  return stages_uploads;
+}
+
+/*
+ * qexec_set_internal_lob_pending_update () - Mark the CHAR_TO_CLOB/BIT_TO_BLOB columns of an UPDATE's select that an
+ *   assignment stores as they are into a CLOB/BLOB attribute, as qexec_set_internal_lob_pending_insert () does
+ *   return: true when a column is marked: the uploads are dropped when the statement ends
+ *   xasl(in): the UPDATE_PROC whose aptr is about to run
+ *   has_delete(in): a MERGE with DELETE puts a should_delete column before the assigned values
+ *
+ * The select lists an OID and a class OID per updated class, then per reevaluated class that is not updated, then the
+ * values of the assignments without a constant in their order (qexec_execute_update ()). An UPDATE over a join groups
+ * its rows by the target OID and computes that list in its group output (g_outptr_list).
+ */
+static bool
+qexec_set_internal_lob_pending_update (XASL_NODE * xasl, bool has_delete)
+{
+  UPDATE_PROC_NODE *update = &xasl->proc.update;
+  XASL_NODE *aptr = xasl->aptr_list;
+  OUTPTR_LIST *out;
+  REGU_VARIABLE_LIST valp;
+  SORT_LIST *sort;
+  bool allowed;
+  bool stages_uploads = false;
+  int first, pos, vpos, i, k;
+
+  if (aptr == NULL || aptr->outptr_list == NULL || aptr->type != BUILDLIST_PROC)
+    {
+      return false;
+    }
+
+  /* an UPDATE over a join groups its rows by the target OID: the list it reads is the group output */
+  out = (aptr->proc.buildlist.groupby_list != NULL) ? aptr->proc.buildlist.g_outptr_list : aptr->outptr_list;
+  allowed = (out != NULL && !QEXEC_IS_SUBQUERY_CACHE (aptr) && aptr->option != Q_DISTINCT
+	     && aptr->proc.buildlist.a_eval_list == NULL);
+  if (out == NULL)
+    {
+      return false;
+    }
+  /* a reevaluated class adds its own pair only when it is not one of the updated classes */
+  first = 2 * update->num_classes + (has_delete ? 1 : 0);
+  for (i = 0; i < update->num_reev_classes; i++)
+    {
+      if (update->mvcc_reev_classes[i] >= update->num_classes)
+	{
+	  first += 2;
+	}
+    }
+
+  for (valp = out->valptrp, pos = 0, vpos = 0; valp != NULL; valp = valp->next, pos++)
+    {
+      REGU_VARIABLE *regu = &valp->value;
+      const UPDATE_ASSIGNMENT *assign = NULL;
+      bool hidden = REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_HIDDEN_COLUMN);
+      bool mark = (allowed && !hidden && vpos >= first && (regu->type == TYPE_INARITH || regu->type == TYPE_OUTARITH));
+
+      /* the assignment that reads this column: the (vpos - first)-th one without a constant */
+      for (i = 0, k = vpos - first; mark && i < update->num_assigns; i++)
+	{
+	  if (update->assigns[i].constant == NULL && k-- == 0)
+	    {
+	      assign = &update->assigns[i];
+	      break;
+	    }
+	}
+
+      if (mark && assign != NULL)
+	{
+	  OPERATOR_TYPE opcode = regu->value.arithptr->opcode;
+	  DB_TYPE lob_type = (opcode == T_BIT_TO_BLOB) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
+
+	  mark = ((opcode == T_BIT_TO_BLOB || opcode == T_CHAR_TO_CLOB) && assign->value_type == lob_type
+		  && assign->domain != NULL && TP_DOMAIN_TYPE (assign->domain) == lob_type);
+	}
+      else
+	{
+	  mark = false;
+	}
+
+      for (sort = aptr->orderby_list; mark && sort != NULL; sort = sort->next)
+	{
+	  if (sort->pos_descr.pos_no == pos)
+	    {
+	      mark = false;
+	    }
+	}
+
+      if (mark)
+	{
+	  REGU_VARIABLE_SET_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	  stages_uploads = true;
+	}
+      else
+	{
+	  REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	}
+
+      if (!hidden)
+	{
+	  vpos++;
+	}
+    }
+
+  return stages_uploads;
 }
 
 /*
@@ -34000,8 +34166,12 @@ qexec_gby_finalize_group (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, int 
 	      GOTO_EXIT_ON_ERROR;
 	    }
 	}
-      error_code = qdata_copy_valptr_list_to_tuple (thread_p, gbstate->g_outptr_list, &xasl_state->vd,
-						    &gbstate->output_file->type_list, gbstate->output_tplrec);
+      /* a BIG record: the descriptor holds the whole row, so it is not evaluated again (as qexec_end_one_iteration ()) */
+      error_code = (tpldescr_status == QPROC_TPLDESCR_RETRY_BIG_REC
+		    ? qdata_copy_tuple_desc_to_tuple (thread_p, &gbstate->output_file->tpl_descr,
+						      &gbstate->output_file->type_list, gbstate->output_tplrec)
+		    : qdata_copy_valptr_list_to_tuple (thread_p, gbstate->g_outptr_list, &xasl_state->vd,
+						       &gbstate->output_file->type_list, gbstate->output_tplrec));
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -41288,6 +41458,7 @@ qexec_upddel_setup_current_class (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INFO * q
 static int
 qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
+  bool stages_lob_uploads = false;
   int error = NO_ERROR;
   int savepoint_used = 0;
   LOG_LSA lsa;
@@ -41320,13 +41491,18 @@ qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xas
       XASL_NODE *xptr = xasl->proc.merge.insert_xasl;
       if (xptr && xptr->aptr_list)
 	{
+	  stages_lob_uploads = qexec_set_internal_lob_pending_insert (xptr);
 	  error = qexec_execute_mainblock (thread_p, xptr->aptr_list, xasl_state, NULL);
 	}
     }
   /* execute update */
   if (error == NO_ERROR && xasl->proc.merge.update_xasl)
     {
-      error = qexec_execute_update (thread_p, xasl->proc.merge.update_xasl, xasl->proc.merge.has_delete, xasl_state);
+      bool update_stages = false;
+
+      error = qexec_execute_update (thread_p, xasl->proc.merge.update_xasl, xasl->proc.merge.has_delete, xasl_state,
+				    &update_stages);
+      stages_lob_uploads = stages_lob_uploads || update_stages;
     }
   /* execute insert */
   if (error == NO_ERROR && xasl->proc.merge.insert_xasl)
@@ -41373,9 +41549,19 @@ qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xas
   /* the halves ran nested: nothing to give back */
   lock_transient_scope_end (thread_p, false);
 
+  /* the uploads both halves staged for their CHAR_TO_CLOB/BIT_TO_BLOB columns */
+  if (stages_lob_uploads)
+    {
+      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+    }
+
   return NO_ERROR;
 
 exit_on_error:
+  if (stages_lob_uploads)
+    {
+      session_internal_lob_upload_abort_owner (thread_p, (INT64) xasl_state->query_id);
+    }
 
   if (savepoint_used)
     {

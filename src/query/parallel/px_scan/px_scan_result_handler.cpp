@@ -1277,6 +1277,9 @@ namespace parallel_scan
 	  }
 	else if (unlikely (status == QPROC_TPLDESCR_RETRY_SET_TYPE || status == QPROC_TPLDESCR_RETRY_BIG_REC))
 	  {
+	    /* a BIG row keeps the values the descriptor collected, unless the top-n drain below writes through it */
+	    const bool reuse_desc = (status == QPROC_TPLDESCR_RETRY_BIG_REC && !tl.is_topn);
+
 	    /* RETRY path: tpldescr incomplete; drain residual heap to list before plain insertion. */
 	    if (tl.is_topn)
 	      {
@@ -1292,7 +1295,11 @@ namespace parallel_scan
 		tl.is_topn = false;
 		assert (tl.xasl->topn_items == nullptr);
 	      }
-	    err_code = qdata_copy_valptr_list_to_tuple (thread_p, input, tl.vd, &tl.writer_result_p->type_list, &tl.tpl_buf);
+	    err_code = (reuse_desc
+			? qdata_copy_tuple_desc_to_tuple (thread_p, &tl.writer_result_p->tpl_descr,
+			    &tl.writer_result_p->type_list, &tl.tpl_buf)
+			: qdata_copy_valptr_list_to_tuple (thread_p, input, tl.vd, &tl.writer_result_p->type_list,
+			    &tl.tpl_buf));
 	    if (err_code != NO_ERROR)
 	      {
 		m_err_messages_p->move_top_error_message_to_this();
