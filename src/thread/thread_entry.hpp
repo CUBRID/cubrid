@@ -285,6 +285,8 @@ namespace cubthread
       thread_resume_suspend_status resume_status;		/* resume status */
       int request_latch_mode;	/* for page latch support */
       int request_fix_count;
+      int flush_wait_error;	/* the result of the page flush this thread waited for (PGBUF_LATCH_FLUSH): NO_ERROR, or
+				 * the error of that flush. the thread that ends the flush sets it before the wakeup. */
       bool victim_request_fail;
       bool interrupted;		/* is this request/transaction interrupted ? */
       std::atomic_bool shutdown;		/* is server going down? */

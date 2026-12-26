@@ -7165,12 +7165,14 @@ heap_assign_address (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid
 
 /*
  * heap_flush () - Flush all dirty pages where the object resides
- *   return:
+ *   return: NO_ERROR, or an error if a page of the object could not be fixed or written (a page that was not written
+ *           stays dirty in the buffer). an invalid oid, or an object whose record cannot be read, gives NO_ERROR
+ *           without a flush, as before.
  *   oid(in): Object identifier
  *
  * Note: Flush all dirty pages where the object resides.
  */
-void
+int
 heap_flush (THREAD_ENTRY * thread_p, const OID * oid)
 {
   VPID vpid;			/* Volume and page identifiers */
@@ -7183,7 +7185,7 @@ heap_flush (THREAD_ENTRY * thread_p, const OID * oid)
 
   if (HEAP_ISVALID_OID (thread_p, oid) != DISK_VALID)
     {
-      return;
+      return NO_ERROR;
     }
 
   /*
@@ -7199,7 +7201,8 @@ heap_flush (THREAD_ENTRY * thread_p, const OID * oid)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, oid->volid, oid->pageid, oid->slotid);
 	}
       /* something went wrong, return */
-      return;
+      ASSERT_ERROR_AND_SET (ret);
+      return ret;
     }
 
 #if !defined (NDEBUG)
@@ -7213,7 +7216,11 @@ heap_flush (THREAD_ENTRY * thread_p, const OID * oid)
     }
 
   /* If this page is dirty flush it */
-  (void) pgbuf_flush_with_wal (thread_p, pgptr);
+  if (pgbuf_flush_with_wal (thread_p, pgptr) == NULL)
+    {
+      ASSERT_ERROR_AND_SET (ret);
+      goto end;
+    }
 
   switch (type)
     {
@@ -7248,14 +7255,18 @@ heap_flush (THREAD_ENTRY * thread_p, const OID * oid)
 		      forward_oid.pageid, forward_oid.slotid);
 	    }
 
-	  return;
+	  ASSERT_ERROR_AND_SET (ret);
+	  return ret;
 	}
 
 #if !defined (NDEBUG)
       (void) pgbuf_check_page_ptype (thread_p, pgptr, PAGE_HEAP);
 #endif /* !NDEBUG */
 
-      (void) pgbuf_flush_with_wal (thread_p, pgptr);
+      if (pgbuf_flush_with_wal (thread_p, pgptr) == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (ret);
+	}
       break;
 
     case REC_BIGONE:
@@ -7290,6 +7301,8 @@ end:
     {
       pgbuf_unfix_and_init (thread_p, pgptr);
     }
+
+  return ret;
 }
 
 /*
@@ -7725,7 +7738,7 @@ heap_ovf_delete (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * ovf_oid
 
 /*
  * heap_ovf_flush () - Flush all overflow dirty pages where the object resides
- *   return: NO_ERROR
+ *   return: NO_ERROR, or the error of overflow_flush
  *   ovf_oid(in): Overflow address
  *
  * Note: Flush all overflow dirty pages where the object resides.
@@ -7737,9 +7750,8 @@ heap_ovf_flush (THREAD_ENTRY * thread_p, const OID * ovf_oid)
 
   ovf_vpid.pageid = ovf_oid->pageid;
   ovf_vpid.volid = ovf_oid->volid;
-  overflow_flush (thread_p, &ovf_vpid);
 
-  return NO_ERROR;
+  return overflow_flush (thread_p, &ovf_vpid);
 }
 
 #if defined (ENABLE_UNUSED_FUNCTION)

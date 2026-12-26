@@ -683,13 +683,20 @@ exit_on_error:
 
 /*
  * overflow_flush () - Flush all overflow dirty pages where the object resides
- *   return: void
+ *   return: NO_ERROR, or an error if a page could not be fixed or written
  *   ovf_vpid(in): Overflow address
  */
-void
+int
 overflow_flush (THREAD_ENTRY * thread_p, const VPID * ovf_vpid)
 {
-  (void) overflow_traverse (thread_p, NULL, ovf_vpid, OVERFLOW_DO_FLUSH);
+  int error_code = NO_ERROR;
+
+  if (overflow_traverse (thread_p, NULL, ovf_vpid, OVERFLOW_DO_FLUSH) == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+    }
+
+  return error_code;
 }
 
 /*
