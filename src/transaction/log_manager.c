@@ -347,6 +347,7 @@ static LOG_PAGE *log_dump_record_supplemental_info (THREAD_ENTRY * thread_p, FIL
 						    LOG_PAGE * log_page_p);
 static LOG_PAGE *log_dump_record (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_RECTYPE record_type, LOG_LSA * lsa_p,
 				  LOG_PAGE * log_page_p, LOG_ZIP * log_zip_p);
+static bool log_rollback_wait_for_memory (int *wait_msecs);
 static char *log_rollback_alloc (size_t size);
 static void log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p,
 				 LOG_RCVINDEX rcvindex, VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes,
@@ -8204,20 +8205,39 @@ xlog_dump (THREAD_ENTRY * thread_p, FILE * out_fp, int isforward, LOG_PAGEID sta
  */
 
 /*
+ * log_rollback_wait_for_memory - wait before a rollback asks for memory again: it can not go on without
+ *
+ * return: false after about eight seconds; then the server ends, and the restart does the rollback
+ *
+ *   wait_msecs(in/out): 0 before the first wait. It doubles, so that the errors of the tries do not fill the error log.
+ */
+static bool
+log_rollback_wait_for_memory (int *wait_msecs)
+{
+  if (*wait_msecs >= 4096)
+    {
+      return false;
+    }
+  *wait_msecs = (*wait_msecs == 0) ? 1 : *wait_msecs * 2;
+  thread_sleep (*wait_msecs);
+  return true;
+}
+
+/*
  * log_rollback_alloc - memory for undo data larger than a page
  *
- * return: NULL when the system gives none for ten seconds; then the server ends, and the restart does the rollback
+ * return: NULL when the system gives none (log_rollback_wait_for_memory ())
  *
  *   size(in):
  */
 static char *
 log_rollback_alloc (size_t size)
 {
+  int wait_msecs = 0;
   char *area = (char *) malloc (size);
 
-  for (int i = 0; area == NULL && i < 10000; i++)
+  while (area == NULL && log_rollback_wait_for_memory (&wait_msecs))
     {
-      thread_sleep (1);
       area = (char *) malloc (size);
     }
   return area;
@@ -8541,6 +8561,8 @@ log_undo_rec_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RC
 {
   int num_retries = 0;		/* Avoid infinite loop */
   int error_code = NO_ERROR;
+  int wait_msecs = 0;
+  bool is_no_memory = false;
 
   do
     {
@@ -8552,10 +8574,33 @@ log_undo_rec_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RC
 			LOG_FIND_THREAD_TRAN_INDEX (thread_p), num_retries, error_code, rv_rcvindex_string (rcvindex));
 #endif /* CUBRID_DEBUG */
 	}
+
+      /* malloc can have room when the system gives no new memory to the heap of the thread */
+      const bool use_malloc = is_no_memory;
+      const HL_HEAPID heap_id = use_malloc ? db_change_private_heap (thread_p, 0) : 0;
+
       error_code = (*RV_fun[rcvindex].undofun) (thread_p, rcv);
+      if (use_malloc)
+	{
+	  (void) db_change_private_heap (thread_p, heap_id);
+	}
+      /* a long index key is read to find its entry */
+      is_no_memory = (error_code != NO_ERROR && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
     }
-  while (++num_retries <= LOG_REC_UNDO_MAX_ATTEMPTS
-	 && (error_code == ER_LK_PAGE_TIMEOUT || error_code == ER_LK_UNILATERALLY_ABORTED));
+  while ((is_no_memory && log_rollback_wait_for_memory (&wait_msecs))
+	 || (++num_retries <= LOG_REC_UNDO_MAX_ATTEMPTS
+	     && (error_code == ER_LK_PAGE_TIMEOUT || error_code == ER_LK_UNILATERALLY_ABORTED)));
+
+  if (is_no_memory)
+    {
+      /* a change that is not undone would stay for ever: the restart undoes it */
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_undo_rec_restartable: no memory to undo %s",
+			 rv_rcvindex_string (rcvindex));
+    }
+  if (error_code == NO_ERROR && wait_msecs > 0)
+    {
+      er_clear ();
+    }
 
   return error_code;
 }
@@ -8656,6 +8701,9 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
   log_pgptr = (LOG_PAGE *) aligned_log_pgbuf;
 
   isdone = false;
+
+  /* the caller still wants the error that it rolls back for */
+  er_stack_push ();
 
   while (!LSA_ISNULL (&prev_tranlsa) && !isdone)
     {
@@ -8916,6 +8964,15 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 	}			/* while */
 
     }				/* while */
+
+  if (er_errid () == NO_ERROR)
+    {
+      er_stack_pop ();
+    }
+  else
+    {
+      er_stack_pop_and_keep_error ();
+    }
 
   /* Remember the undo next lsa for partial rollbacks */
   LSA_COPY (&tdes->undo_nxlsa, &prev_tranlsa);

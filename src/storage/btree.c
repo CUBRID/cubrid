@@ -24029,7 +24029,7 @@ btree_rv_keyval_undo_insert (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   if (err != NO_ERROR)
     {
       ASSERT_ERROR ();
-      assert (err == ER_BTREE_UNKNOWN_KEY || err == NO_ERROR || err == ER_INTERRUPTED);
+      assert (err == ER_BTREE_UNKNOWN_KEY || err == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return err;
     }
 
@@ -24143,7 +24143,7 @@ btree_rv_keyval_undo_insert_mvcc_delid (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   if (err != NO_ERROR)
     {
       ASSERT_ERROR ();
-      assert (err == ER_BTREE_UNKNOWN_KEY || err == NO_ERROR || err == ER_INTERRUPTED);
+      assert (err == ER_BTREE_UNKNOWN_KEY || err == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return err;
     }
 
@@ -24192,7 +24192,8 @@ btree_rv_keyval_undo_delete (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
-      assert (error_code == ER_BTREE_DUPLICATE_OID || error_code == ER_INTERRUPTED);
+      assert (error_code == ER_BTREE_DUPLICATE_OID || error_code == ER_INTERRUPTED
+	      || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return error_code;
     }
 
