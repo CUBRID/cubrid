@@ -38868,8 +38868,11 @@ try
 						&reference.disk_length);
 	  if (err != NO_ERROR)
 	    {
+	      /* the parser reports nothing itself */
 	      oos_references.clear ();
-	      return err;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_BAD_INLINE_HEADER, 3,
+		      OID_AS_ARGS (&reference.ref.head_oid));
+	      return ER_HEAP_OOS_BAD_INLINE_HEADER;
 	    }
 	  /* The stub carries what the chain holds, so the reference is typed without consulting the
 	   * class representation at all. */
