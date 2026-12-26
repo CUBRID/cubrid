@@ -380,6 +380,7 @@ typedef struct uncorr_info
 {
   XASL_NODE *xasl;
   int level;
+  int root_corr;		/* correlation level of the query whose aptr list is built */
   PT_NODE *cte_list;		/* CTEs of the query whose aptr list is built; its aptr list runs them */
 } UNCORR_INFO;
 
@@ -19132,6 +19133,21 @@ pt_append_scan (const XASL_NODE * to, const XASL_NODE * from)
 }
 
 /*
+ * pt_uncorr_lands_with_root () - whether a query read by the query whose aptr list is built would go to the aptr
+ *   list that query goes to, where that query can be precomputed before it runs (qexec_execute_mainblock_internal ())
+ *   return:
+ *   info(in):
+ *   query(in): a derived table or set operand under the query whose aptr list is built
+ */
+static bool
+pt_uncorr_lands_with_root (const UNCORR_INFO * info, const PT_NODE * query)
+{
+  int corr = query->info.query.correlation_level;
+
+  return info->root_corr >= 2 && corr > info->level && corr - info->level == info->root_corr - 1;
+}
+
+/*
  * pt_uncorr_pre () - builds xasl list of locally correlated (level 1) queries
  *   return:
  *   parser(in):
@@ -19145,6 +19161,14 @@ pt_uncorr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
   UNCORR_INFO *info = (UNCORR_INFO *) arg;
 
   *continue_walk = PT_CONTINUE_WALK;
+
+  if (node->node_type == PT_SPEC && node->info.spec.derived_table_type == PT_IS_SUBQUERY
+      && node->info.spec.derived_table != NULL && PT_IS_QUERY (node->info.spec.derived_table)
+      && pt_uncorr_lands_with_root (info, node->info.spec.derived_table))
+    {
+      /* the query whose aptr list is built reads this derived table: keep it there */
+      node->info.spec.derived_table->info.query.correlation_level = info->level;
+    }
 
   if (!PT_IS_QUERY_NODE_TYPE (node->node_type) && node->node_type != PT_CTE)
     {
@@ -19212,6 +19236,11 @@ pt_uncorr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continu
 	       * parallel-executable status) before generating again */
 	      node->info.query.correlation_level = info->level;
 	      node->info.query.flag.uncorr_hoisted = 1;
+	    }
+	  else if (node->info.query.is_subquery == PT_IS_UNION_SUBQUERY && pt_uncorr_lands_with_root (info, node))
+	    {
+	      /* the query whose aptr list is built reads this set operand: keep it there */
+	      node->info.query.correlation_level = info->level;
 	    }
 	  else if (node->info.query.correlation_level > info->level && info->cte_list != NULL)
 	    {
@@ -19346,6 +19375,7 @@ pt_to_uncorr_subquery_list (PARSER_CONTEXT * parser, PT_NODE * node)
 
   info.xasl = NULL;
   info.level = 2;
+  info.root_corr = node->info.query.correlation_level;
   info.cte_list = node->info.query.with ? node->info.query.with->info.with_clause.cte_definition_list : NULL;
 
   node = parser_walk_leaves (parser, node, pt_uncorr_pre, &info, pt_uncorr_post, &info);
