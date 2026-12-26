@@ -6871,6 +6871,64 @@ mq_dblink_corr_term_has_outer_ref (PARSER_CONTEXT * parser, PT_NODE * term, PT_N
   return ctx.found;
 }
 
+typedef struct
+{
+  bool has_inst_num;
+  bool has_other;
+} MQ_DBLINK_INST_NUM_ARG;
+
+/*
+ * mq_dblink_corr_inst_num_pre () - mark inst_num () or ROWNUM in a term
+ *   Stops at OR, NOT, a query block or a method call, which a LIMIT or ROWNUM term does not have.
+ */
+static PT_NODE *
+mq_dblink_corr_inst_num_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  MQ_DBLINK_INST_NUM_ARG *ctx = (MQ_DBLINK_INST_NUM_ARG *) arg;
+
+  (void) parser;
+  if (PT_IS_INSTNUM (node))
+    {
+      ctx->has_inst_num = true;
+    }
+  else if (PT_IS_QUERY_NODE_TYPE (node->node_type) || node->node_type == PT_METHOD_CALL
+	   || (node->node_type == PT_EXPR && (node->info.expr.op == PT_OR || node->info.expr.op == PT_NOT)))
+    {
+      ctx->has_other = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * mq_dblink_corr_is_inst_num_term () - true if the term is a LIMIT or ROWNUM condition of the subquery
+ *   The check is not on the form of the comparison. The term has inst_num () or ROWNUM, and none of
+ *   OR, NOT, a query block, a method call or an outer reference. That set is the guard.
+ *   ROWNUM compared with or added to a column is rejected by the semantic check before this.
+ *   UPDATE, DELETE and MERGE translate the SELECT built for them again. By then the LIMIT 1 of EXISTS
+ *   and a user LIMIT are such a term, with a host variable.
+ *   The term is not sent to the remote server. It stays local, so it does not stop the push.
+ */
+static bool
+mq_dblink_corr_is_inst_num_term (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * subquery_from)
+{
+  MQ_DBLINK_INST_NUM_ARG ctx;
+  PT_NODE *save_next = term->next;
+  bool is_inst_num_term;
+
+  ctx.has_inst_num = false;
+  ctx.has_other = false;
+
+  /* Unlink ->next so the walks do not spill into sibling terms. */
+  term->next = NULL;
+  parser_walk_tree (parser, term, mq_dblink_corr_inst_num_pre, &ctx, NULL, NULL);
+  is_inst_num_term = (ctx.has_inst_num && !ctx.has_other
+		      && !mq_dblink_corr_term_has_outer_ref (parser, term, subquery_from));
+  term->next = save_next;
+
+  return is_inst_num_term;
+}
+
 /*
  * mq_detect_dblink_corr_eq () - find a single correlated equality (remote = outer) in subquery WHERE,
  *   and fill remote_out / outer_out when exactly one is found.
@@ -6880,6 +6938,8 @@ mq_dblink_corr_term_has_outer_ref (PARSER_CONTEXT * parser, PT_NODE * term, PT_N
  *     0   : no correlated equality found
  *     -1  : not applicable (host var, OR/NOT, query block, outer ref without corr eq, etc.)
  *     >=2 : more than one correlated equality (not yet supported; remote_out/outer_out cleared)
+ *
+ *   A LIMIT or ROWNUM term is skipped and does not decide the return value, see mq_dblink_corr_is_inst_num_term ().
  */
 static int
 mq_detect_dblink_corr_eq (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * dblink_spec,
@@ -6929,6 +6989,12 @@ mq_detect_dblink_corr_eq (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE *
       if (term->or_next != NULL)
 	{
 	  return -1;
+	}
+
+      /* A LIMIT or ROWNUM term stays local and does not stop the push. */
+      if (mq_dblink_corr_is_inst_num_term (parser, term, subquery_from))
+	{
+	  continue;
 	}
 
       /* Temporarily unlink ->next so parser_walk_tree does not spill into sibling terms. */
@@ -12186,6 +12252,12 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 
       if (node)
 	{
+	  /* UPDATE, DELETE and MERGE translate the SELECT built for them again, and that pass rewrites
+	   * the DBLink specs. INSERT has no such pass. */
+	  if (node->node_type == PT_INSERT)
+	    {
+	      node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_dblink_as_subquery, NULL);
+	    }
 	  node = mq_rewrite (parser, node);
 	  if (node->node_type == PT_MERGE && parser->flag.is_skip_auto_parameterize == 0)
 	    {
