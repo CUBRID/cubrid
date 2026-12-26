@@ -518,7 +518,9 @@ server_capabilities (void)
     }
   if (HA_GET_MODE () == HA_MODE_REPLICA)
     {
-      assert_release (css_ha_server_state () == HA_SERVER_STATE_STANDBY);
+      /* NET_CAP_HA_REPLICA depends only on ha_mode. A replica is not always in standby state; changemode can put it
+       * into maintenance or to-be-standby. Connections in those states are decided by NET_CAP_REMOTE_DISABLED above
+       * and by css_check_ha_server_state_for_client () in xboot_register_client (). */
       capabilities |= NET_CAP_HA_REPLICA;
     }
 
