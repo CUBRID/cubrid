@@ -843,6 +843,17 @@ extern int heap_get_btid_from_index_name (THREAD_ENTRY * thread_p, const OID * p
 
 extern int heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache,
 				       HEAP_CACHE_ATTRINFO * attr_info, OID * oid, const ATTR_ID att_id);
+/* Put a LOB this transaction created that a client workspace record carries outside the column directory of
+ * CLASS_OID (of its partitioned class when CLASS_OID is a partition) into that directory: a transient source,
+ * or a top-level ces source the locator entry still names, is moved; any other source is copied (CBRD-27892).
+ * heap_relocate_workspace_lob_values () changes only the values of ATTR_INFO, for a caller that rebuilds the record
+ * itself; heap_relocate_workspace_lobs () also rebuilds the record into PENDING. */
+extern int heap_relocate_workspace_lob_values (THREAD_ENTRY * thread_p, const OID * class_oid,
+					       HEAP_CACHE_ATTRINFO * attr_info, bool * relocated);
+extern int heap_relocate_workspace_lobs (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * source,
+					 heap_pending_record * pending, bool * relocated);
+extern int heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache,
+				      HEAP_CACHE_ATTRINFO * attr_info, OID * oid, bool * relocated);
 
 extern int heap_header_capacity_start_scan (THREAD_ENTRY * thread_p, int show_type, DB_VALUE ** arg_values, int arg_cnt,
 					    void **ptr);
