@@ -47,6 +47,11 @@
 //
 //        my_tracker.increment (__FILE__, __LINE__, my_res_to_track, use_count /* default 1 */)
 //
+//        to tell more about it when it leaks, give its size and what it is for:
+//
+//        my_tracker.increment (cubbase::resource_origin (__FILE__, __LINE__, __func__, "what it is for"), size, "kind",
+//                              my_res_to_track)
+//
 //    5. un-track resource; resource invalid free/retire may be detected:
 //
 //        my_tracker.decrement (my_res_to_track, use_count /* default 1 */);
@@ -59,11 +64,18 @@
 #ifndef _RESOURCE_TRACKER_HPP_
 #define _RESOURCE_TRACKER_HPP_
 
-#include "fileline_location.hpp"
+#include "resource_origin.hpp"
 
-#include <map>
+#include <algorithm>
+#include <cstdint>
 #include <forward_list>
+#include <map>
+#include <new>
 #include <sstream>
+#include <string>
+#include <tuple>
+#include <type_traits>
+#include <vector>
 
 #include <cassert>
 
@@ -76,10 +88,14 @@ namespace cubbase
   {
     public:
 
-      // ctor - file, line, initial reuse count
-      resource_tracker_item (const char *fn_arg, int l_arg, unsigned reuse);
+      resource_tracker_item (const resource_origin &origin, std::size_t size, const char *kind, std::uint64_t sequence,
+			     unsigned reuse);
 
-      fileline_location m_first_location;   // first increment location
+      resource_origin m_origin;             // first increment
+      resource_origin m_grown;              // where it was moved to its present size, if it was (resource_tracker::move ())
+      std::size_t m_size;                   // bytes, 0 when unknown
+      const char *m_kind;                   // the memory it is from
+      std::uint64_t m_sequence;             // the number of the increment in its tracker
       unsigned m_reuse_count;               // current reuse count
   };
   // printing a resource_tracker_item to output stream
@@ -109,18 +125,33 @@ namespace cubbase
       // if it is first use, file & line are saved.
       // detects if maximum uses is exceeded.
       void increment (const char *filename, const int line, const res_type &res, unsigned use_count = 1);
+      void increment (const resource_origin &origin, std::size_t size, const char *kind, const res_type &res,
+		      unsigned use_count = 1);
+      // the resource from is now the resource to, of the given size: a realloc. The first origin stays.
+      void move (const res_type &from, const res_type &to, const resource_origin &origin, std::size_t size);
+      // the resource to, tracked already, takes the place of from: it shows the first origin of from
+      void inherit_origin (const res_type &from, const res_type &to);
       // decrement "uses" for given resource.
       // if use count becomes 0, resource is removed from tracker
       // detects invalid free/retire (existing use count is less than given count)
       void decrement (const res_type &res, unsigned use_count = 1);
+      // decrement a resource that this tracker may not know: one taken by another thread or left out on purpose.
+      // looks on every level.
+      void decrement_if_tracked (const res_type &res);
 
       // tracking; is stackable (allows nested tracking).
       // push tracking; a new level of tracking is started
       void push_track (void);
       // pop tracking; finish last level of tacking. resource leaks are checked for last level
-      void pop_track (void);
+      // is_dumped: the leaks were written already (dump_leaks ())
+      void pop_track (bool is_dumped = false);
+      // write what the last level still holds, without stopping there: for an owner of several trackers, whose first
+      // pop_track () would stop the server before the others have told theirs
+      void dump_leaks (void) const;
       // clear all tracks.
       void clear_all (void);
+
+      bool is_empty (void) const;
 
     private:
 
@@ -128,8 +159,10 @@ namespace cubbase
 
       void abort (void);                    // abort tracking when maximum number of resources is exceeded
       void dump (void) const;               // dump all tracked resources on all levels
-      void dump_map (const map_type &map, std::ostream &out) const;   // dump one tracker level
+      void dump_map (const map_type &map, std::ostream &out) const;   // dump one tracker level, a line for each origin
       unsigned get_total_use_count (void) const;        // compute and return total use count
+
+      static const std::size_t MAX_DUMPED_ORIGINS = 40;
 
       const char *m_name;                   // tracker name; used for dumping
       const char *m_res_alias;              // resource alias; used for dumping
@@ -146,7 +179,12 @@ namespace cubbase
       // each map represents one level in tracker
       // list holds all levels
       std::forward_list<map_type> m_tracked_stack;
+      std::size_t m_lost_levels;            // levels on top of the list that found no memory; nothing is tracked in them
+#if !defined (NDEBUG)
+      std::uint64_t m_sequence;             // number of resources tracked so far
+#endif // !NDEBUG
   };
+
 
   //////////////////////////////////////////////////////////////////////////
   // other functions & stuff
@@ -170,6 +208,13 @@ namespace cubbase
 
   void restrack_log (const std::string &str);
 
+#if !defined (NDEBUG)
+  // what the owner of the trackers knows about the work of this thread, written at the head of every dump
+  using restrack_context_writer = void (*) (std::ostream &os);
+  void restrack_set_context_writer (restrack_context_writer writer);
+  void restrack_write_context (std::ostream &os);
+#endif // !NDEBUG
+
   //////////////////////////////////////////////////////////////////////////
   // template/inline implementation
   //////////////////////////////////////////////////////////////////////////
@@ -185,6 +230,10 @@ namespace cubbase
     , m_resource_count (0)
     , m_max_reuse (max_reuse)
     , m_tracked_stack ()
+    , m_lost_levels (0)
+#if !defined (NDEBUG)
+    , m_sequence (0)
+#endif // !NDEBUG
   {
     //
   }
@@ -203,6 +252,14 @@ namespace cubbase
   void
   resource_tracker<Res>::increment (const char *filename, const int line, const res_type &res,
 				    unsigned use_count /* = 1 */)
+  {
+    increment (resource_origin (filename, line), 0, "", res, use_count);
+  }
+
+  template <typename Res>
+  void
+  resource_tracker<Res>::increment (const resource_origin &origin, std::size_t size, const char *kind,
+				    const res_type &res, unsigned use_count /* = 1 */)
   {
     if (!m_enabled || m_is_aborted)
       {
@@ -228,12 +285,26 @@ namespace cubbase
     // it_insert_or_found is an iterator to pair <res_type, resource_tracker_item>
     //
     // as of c++17 we could just do:
-    // auto inserted = map.try_emplace (res, filename, line, use_count);
+    // auto inserted = map.try_emplace (res, origin, size, kind, sequence, use_count);
     //
     // however, for now we have to use next piece of code I got from
     // https://en.cppreference.com/w/cpp/container/map/emplace
-    auto inserted = map.emplace (std::piecewise_construct, std::forward_as_tuple (res),
-				 std::forward_as_tuple (filename, line, use_count));
+    std::uint64_t sequence = 0;
+#if !defined (NDEBUG)
+    sequence = ++m_sequence;
+#endif // !NDEBUG
+    std::pair<typename map_type::iterator, bool> inserted;
+    try
+      {
+	inserted = map.emplace (std::piecewise_construct, std::forward_as_tuple (res),
+				std::forward_as_tuple (origin, size, kind, sequence, use_count));
+      }
+    catch (const std::bad_alloc &)
+      {
+	// as abort (), which needs memory for its message
+	m_is_aborted = true;
+	return;
+      }
     if (inserted.second)
       {
 	// did insert
@@ -306,14 +377,96 @@ namespace cubbase
   }
 
   template <typename Res>
+  void
+  resource_tracker<Res>::decrement_if_tracked (const res_type &res)
+  {
+    for (auto &map : m_tracked_stack)
+      {
+	auto tracked = map.find (res);
+	if (tracked != map.end ())
+	  {
+	    if (--tracked->second.m_reuse_count == 0)
+	      {
+		map.erase (tracked);
+		m_resource_count--;
+	      }
+	    return;
+	  }
+      }
+  }
+
+  template <typename Res>
+  void
+  resource_tracker<Res>::move (const res_type &from, const res_type &to, const resource_origin &origin, std::size_t size)
+  {
+    if (!m_enabled || m_is_aborted || m_tracked_stack.empty ())
+      {
+	return;
+      }
+
+    map_type &map = get_current_map ();
+    auto tracked = map.find (from);
+    if (tracked == map.end ())
+      {
+	// not found; invalid realloc
+	restrack_assert (false);
+	return;
+      }
+    resource_tracker_item item = tracked->second;
+    map.erase (tracked);
+    item.m_grown = origin;
+    item.m_size = size;
+    bool is_added = false;
+    try
+      {
+	is_added = map.emplace (to, item).second;
+      }
+    catch (const std::bad_alloc &)
+      {
+	m_is_aborted = true;
+	m_resource_count--;
+	return;
+      }
+    restrack_assert (is_added);
+  }
+
+  template <typename Res>
+  void
+  resource_tracker<Res>::inherit_origin (const res_type &from, const res_type &to)
+  {
+    if (!m_enabled || m_is_aborted || m_tracked_stack.empty ())
+      {
+	return;
+      }
+
+    map_type &map = get_current_map ();
+    auto old_item = map.find (from);
+    auto new_item = map.find (to);
+    if (old_item == map.end () || new_item == map.end ())
+      {
+	restrack_assert (false);
+	return;
+      }
+    new_item->second.m_grown = new_item->second.m_origin;
+    new_item->second.m_origin = old_item->second.m_origin;
+  }
+
+  template <typename Res>
+  bool
+  resource_tracker<Res>::is_empty (void) const
+  {
+    return m_resource_count == 0;
+  }
+
+  template <typename Res>
   unsigned
   resource_tracker<Res>::get_total_use_count (void) const
   {
     // iterate through all resources and collect use count
     unsigned total = 0;
-    for (auto stack_it : m_tracked_stack)
+    for (const auto &stack_it : m_tracked_stack)
       {
-	for (auto map_it : stack_it)
+	for (const auto &map_it : stack_it)
 	  {
 	    total += map_it.second.m_reuse_count;
 	  }
@@ -345,20 +498,29 @@ namespace cubbase
   resource_tracker<Res>::abort (void)
   {
     m_is_aborted = true;
+#if !defined (NDEBUG)
+    std::stringstream out;
+    out << std::endl << "   +--- " << m_name << ": more than " << m_max_resources
+	<< " resources, no longer tracked until this work ends; its leaks are not looked for" << std::endl;
+    restrack_write_context (out);
+    restrack_log (out.str ());
+#endif // !NDEBUG
   }
 
   template <typename Res>
   void
   resource_tracker<Res>::dump (void) const
   {
+#if !defined (NDEBUG)
     std::stringstream out;
 
     out << std::endl;
     out << "   +--- " << m_name << std::endl;
+    restrack_write_context (out);
     out << "         +--- amount = " << get_total_use_count () << " (threshold = " << m_max_resources << ")" << std::endl;
 
     std::size_t level = 0;
-    for (auto stack_it : m_tracked_stack)
+    for (const auto &stack_it : m_tracked_stack)
       {
 	out << "         +--- stack_level = " << level << std::endl;
 	dump_map (stack_it, out);
@@ -366,19 +528,57 @@ namespace cubbase
       }
 
     restrack_log (out.str ());
+#endif // !NDEBUG
   }
 
   template <typename Res>
   void
   resource_tracker<Res>::dump_map (const map_type &map, std::ostream &out) const
   {
-    for (auto map_it : map)
+#if !defined (NDEBUG)
+    // a char * is an address here, not a string
+    using printed_type = typename std::conditional<std::is_pointer<res_type>::value, const void *, res_type>::type;
+
+    struct group
+    {
+      std::size_t count = 0;
+      std::size_t bytes = 0;
+      const typename map_type::value_type *first = nullptr;
+    };
+    std::map<std::pair<resource_origin, resource_origin>, group> groups;
+    for (const auto &map_it : map)
       {
-	out << "            +--- tracked " << m_res_alias << "=" << map_it.first;
-	out << " " << map_it.second;
-	out << std::endl;
+	group &g = groups[std::make_pair (map_it.second.m_origin, map_it.second.m_grown)];
+	g.count++;
+	g.bytes += map_it.second.m_size;
+	if (g.first == nullptr || map_it.second.m_sequence < g.first->second.m_sequence)
+	  {
+	    g.first = &map_it;
+	  }
       }
-    out << "            +--- tracked " << m_res_alias << " count = " << map.size () << std::endl;
+
+    std::vector<group> sorted;
+    for (const auto &it : groups)
+      {
+	sorted.push_back (it.second);
+      }
+    std::stable_sort (sorted.begin (), sorted.end (), [] (const group &a, const group &b)
+    {
+      return std::tie (a.bytes, a.count) > std::tie (b.bytes, b.count);
+    });
+
+    out << "            +--- tracked " << m_res_alias << " count = " << map.size () << " from " << sorted.size ()
+	<< " places" << std::endl;
+    for (std::size_t i = 0; i < sorted.size () && i < MAX_DUMPED_ORIGINS; i++)
+      {
+	out << "            +--- count=" << sorted[i].count << " bytes=" << sorted[i].bytes << " | " << sorted[i].first->second
+	    << " | first " << m_res_alias << "=" << static_cast<printed_type> (sorted[i].first->first) << std::endl;
+      }
+    if (sorted.size () > MAX_DUMPED_ORIGINS)
+      {
+	out << "            +--- and " << sorted.size () - MAX_DUMPED_ORIGINS << " more places" << std::endl;
+      }
+#endif // !NDEBUG
   }
 
   template <typename Res>
@@ -390,22 +590,50 @@ namespace cubbase
 	return;
       }
 
-    if (m_tracked_stack.empty ())
+    if (m_tracked_stack.empty () && m_lost_levels == 0)
       {
 	// fresh start. set abort as false
 	m_resource_count = 0;
 	m_is_aborted = false;
       }
 
-    m_tracked_stack.emplace_front ();
+    if (m_lost_levels == 0)
+      {
+	try
+	  {
+	    m_tracked_stack.emplace_front ();
+	    return;
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    m_is_aborted = true;
+	  }
+      }
+    m_lost_levels++;
   }
 
   template <typename Res>
   void
-  resource_tracker<Res>::pop_track (void)
+  resource_tracker<Res>::dump_leaks (void) const
+  {
+    if (m_enabled && !m_is_aborted && !m_tracked_stack.empty () && !m_tracked_stack.front ().empty ())
+      {
+	dump ();
+      }
+  }
+
+  template <typename Res>
+  void
+  resource_tracker<Res>::pop_track (bool is_dumped /* = false */)
   {
     if (!m_enabled)
       {
+	return;
+      }
+
+    if (m_lost_levels > 0)
+      {
+	m_lost_levels--;
 	return;
       }
 
@@ -422,7 +650,10 @@ namespace cubbase
 	if (!m_is_aborted)
 	  {
 	    // resources are leaked
-	    dump ();
+	    if (!is_dumped)
+	      {
+		dump ();
+	      }
 	    restrack_assert (false);
 	  }
 	else

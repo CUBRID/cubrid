@@ -51,10 +51,12 @@
 #include "db.h"
 #endif /* defined (SA_MODE) */
 #include "lock_free.h"
+#include "log_prior_inflight.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "dbtype.h"
 #include "string_opfunc.h"
+#include "runtime_memory.h"
 
 #if defined (SERVER_MODE)
 #include "thread_daemon.hpp"
@@ -70,6 +72,7 @@
 
 #include <openssl/crypto.h>
 
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -84,6 +87,10 @@ static int rv;
 
 #define SESSIONS_HASH_SIZE 1000
 #define MAX_SESSION_VARIABLES_COUNT 20
+
+/* Values up to this size are not checked against runtime_memory_limit: all variables of a session together stay below
+ * the 4 MiB a session must hold to be chosen. */
+#define SESSION_VARIABLE_UNCHECKED_BYTES ((size_t) (64 * 1024))
 #define MAX_PREPARED_STATEMENTS_COUNT 20
 
 typedef struct session_info SESSION_INFO;
@@ -98,6 +105,7 @@ struct session_variable
 {
   char *name;
   DB_VALUE *value;
+  size_t accounted_bytes;
   SESSION_VARIABLE *next;
 };
 
@@ -167,6 +175,10 @@ struct session_state
   PL_SESSION *pl_session_p;
   internal_lob_upload_store *internal_lob_upload_store_p;
   internal_lob_issued_locators *internal_lob_issued_p;	/* filled by a CAS that lets the client go */
+  rtmem_query_account_t *rtmem_account;	/* lazily allocated for session variables and holdable temp files */
+  int64_t rtmem_max_bytes;	/* the most runtime memory the session has held, its statement and its own together */
+  bool rtmem_limit_hit;		/* a statement of the session was ended for the runtime memory limit */
+  bool force_destroy;		/* set when killed by runtime memory hard limit for immediate teardown */
 
   // *INDENT-OFF*
   session_state ();
@@ -230,6 +242,7 @@ typedef struct active_sessions
 
 /* the active sessions storage */
 static ACTIVE_SESSIONS sessions;
+static uint32_t g_session_force_destroy_pending = 0U;
 
 static int session_remove_expired_sessions (THREAD_ENTRY * thread_p);
 
@@ -237,15 +250,18 @@ static int session_check_timeout (SESSION_STATE * session_p, SESSION_INFO * acti
 
 static void session_free_prepared_statement (PREPARED_STATEMENT * stmt_p);
 
-static int session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE * value);
+static rtmem_query_account_t *session_ensure_rtmem_account (SESSION_STATE * state_p, THREAD_ENTRY * thread_p);
+
+static int session_add_variable (THREAD_ENTRY * thread_p, SESSION_STATE * state_p, const DB_VALUE * name,
+				 DB_VALUE * value);
 
 static int session_drop_variable (SESSION_STATE * state_p, const DB_VALUE * name);
 
-static void free_session_variable (SESSION_VARIABLE * var);
+static void free_session_variable (SESSION_VARIABLE * var, rtmem_query_account_t * acc);
 
-static void update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value);
+static int update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value, rtmem_query_account_t * acc);
 
-static DB_VALUE *db_value_alloc_and_copy (const DB_VALUE * src);
+static DB_VALUE *db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, rtmem_query_account_t * acc);
 
 static int session_dump_session (SESSION_STATE * session);
 static void session_dump_variable (SESSION_VARIABLE * var);
@@ -371,6 +387,10 @@ session_state_init (void *st)
   session_p->stream_session_trid = NULL_TRANID;
   session_p->stream_user = NULL;
   session_p->internal_lob_issued_p = NULL;
+  session_p->rtmem_account = NULL;
+  session_p->rtmem_max_bytes = 0;
+  session_p->rtmem_limit_hit = false;
+  session_p->force_destroy = false;
   /* the entry's table, if an earlier session made one, was closed when that session ended */
   if (session_p->stream_handles_p != NULL)
     {
@@ -464,7 +484,7 @@ session_state_uninit (void *st)
   while (vcurent != NULL)
     {
       vnext = vcurent->next;
-      free_session_variable (vcurent);
+      free_session_variable (vcurent, session->rtmem_account);
       vcurent = vnext;
     }
   session->session_variables = NULL;
@@ -491,6 +511,17 @@ session_state_uninit (void *st)
       cnt++;
     }
   session->queries = NULL;
+
+  if (session->rtmem_account != NULL)
+    {
+      rtmem_session_account_destroy (session->rtmem_account);
+      session->rtmem_account = NULL;
+    }
+  if (session->force_destroy)
+    {
+      session->force_destroy = false;
+      __atomic_fetch_sub (&g_session_force_destroy_pending, 1U, __ATOMIC_RELEASE);
+    }
 
   if (session->session_parameters)
     {
@@ -657,16 +688,178 @@ session_free_prepared_statement (PREPARED_STATEMENT * stmt_p)
 
 // *INDENT-OFF*
 #if defined (SERVER_MODE)
+static SESSION_STATE *
+session_of_request (THREAD_ENTRY * thread_p)
+{
+  return (thread_p != NULL && thread_p->conn_entry != NULL) ? thread_p->conn_entry->session_p : NULL;
+}
+
+/*
+ * session_note_rtmem_use () - keep the most runtime memory the session of the request has held
+ *   return: what it holds now: the statement and what the session keeps itself
+ *   statement_bytes(in): what the statement holds
+ *   former_max(out): the most it had held before
+ *
+ * Note: Parallel workers of the statement may come at once. The value only tells how long to sleep near the limit, so one
+ *       of two updates may be lost.
+ */
+int64_t
+session_note_rtmem_use (THREAD_ENTRY * thread_p, int64_t statement_bytes, int64_t * former_max)
+{
+  SESSION_STATE *state_p = session_of_request (thread_p);
+  if (state_p == NULL)
+    {
+      *former_max = 0;
+      return statement_bytes;
+    }
+  rtmem_query_account_t *acc = __atomic_load_n (&state_p->rtmem_account, __ATOMIC_ACQUIRE);
+  int64_t now = statement_bytes + (int64_t) rtmem_account_get_used_bytes (acc);
+  *former_max = __atomic_load_n (&state_p->rtmem_max_bytes, __ATOMIC_RELAXED);
+  if (now > *former_max)
+    {
+      __atomic_store_n (&state_p->rtmem_max_bytes, now, __ATOMIC_RELAXED);
+    }
+  return now;
+}
+
+void
+session_set_rtmem_limit_hit (THREAD_ENTRY * thread_p)
+{
+  SESSION_STATE *state_p = session_of_request (thread_p);
+  if (state_p != NULL)
+    {
+      __atomic_store_n (&state_p->rtmem_limit_hit, true, __ATOMIC_RELAXED);
+    }
+}
+
+bool
+session_is_rtmem_limit_hit (THREAD_ENTRY * thread_p)
+{
+  SESSION_STATE *state_p = session_of_request (thread_p);
+  return state_p != NULL && __atomic_load_n (&state_p->rtmem_limit_hit, __ATOMIC_RELAXED);
+}
+
+#endif /* SERVER_MODE */
+
+/* Whether the statements of a client may be ended for the runtime memory limit: those of every application, the brokers of a
+ * standby server too, and of a csql that is not the administrator's. A utility, loaddb and the HA processes go on. */
+static bool
+session_is_tran_eligible_for_rtmem_limit (int tran_index, uint32_t session_id)
+{
+  if (tran_index == LOG_SYSTEM_TRAN_INDEX)
+    {
+      return false;
+    }
+  if (tran_index > 0)
+    {
+      int client_type = logtb_find_client_type (tran_index);
+      if (client_type >= 0)
+	{
+	  return (BOOT_NORMAL_CLIENT_TYPE (client_type) || BOOT_READ_ONLY_CLIENT_TYPE (client_type))
+	    && !BOOT_IS_LOADDB_CLIENT_TYPE (client_type);
+	}
+    }
+  return (session_id != DB_EMPTY_SESSION);
+}
+
+#if defined (SERVER_MODE)
+
+static void
+session_kill_for_rtmem_limit (THREAD_ENTRY * thread_p, const rtmem_pending_kill_t * pk)
+{
+  int tran_index = pk->tran_index;
+  uint32_t session_id = pk->session_id;
+
+  if (!rtmem_is_limit_enabled ())
+    {
+      return;
+    }
+
+  if (session_id != DB_EMPTY_SESSION && sessions.is_initialized)
+    {
+      SESSION_ID key_id = session_id;
+      SESSION_STATE *session_p = sessions.states_hashmap.find (thread_p, key_id);
+      if (session_p != NULL)
+	{
+	  if (!rtmem_is_limit_enabled ())
+	    {
+	      pthread_mutex_unlock (&session_p->mutex);
+	      return;
+	    }
+	  bool was_attached = (ATOMIC_INC_32 (&session_p->ref_count, 0) > 0);
+	  if (was_attached && tran_index < 0)
+	    {
+	      /* Chosen because no connection held it, but its client came back in the meantime. */
+	      rtmem_session_account_cancel_kill (session_p->rtmem_account);
+	      pthread_mutex_unlock (&session_p->mutex);
+	      return;
+	    }
+	  if (!session_p->force_destroy)
+	    {
+	      session_p->force_destroy = true;
+	      __atomic_fetch_add (&g_session_force_destroy_pending, 1U, __ATOMIC_RELEASE);
+	    }
+	  pthread_mutex_unlock (&session_p->mutex);
+
+	  /* Match only the connection still attached to this session_id; interrupt happens inside the conn lock. */
+	  if (was_attached)
+	    {
+	      (void) css_shutdown_conn_for_rtmem_limit (thread_p, session_id, -1, LOGTB_SLAM_NO_WAIT);
+	    }
+	}
+      return;
+    }
+
+  if (session_id == DB_EMPTY_SESSION && tran_index > 0 && tran_index != LOG_SYSTEM_TRAN_INDEX)
+    {
+      (void) css_shutdown_conn_for_rtmem_limit (thread_p, DB_EMPTY_SESSION, tran_index, LOGTB_SLAM_NO_WAIT);
+    }
+}
+
+static void
+session_drain_rtmem_kills (THREAD_ENTRY * thread_p)
+{
+  rtmem_pending_kill_t pending[RTMEM_KILL_QUEUE_CAP];
+  size_t n;
+
+  while ((n = rtmem_drain_pending_kills (pending, RTMEM_KILL_QUEUE_CAP)) > 0U)
+    {
+      for (size_t i = 0; i < n; i++)
+	{
+	  if (!rtmem_is_limit_enabled ())
+	    {
+	      return;
+	    }
+	  session_kill_for_rtmem_limit (thread_p, &pending[i]);
+	}
+    }
+}
+
 void
 session_control_daemon_execute (cubthread::entry & thread_ref)
 {
+  static uint32_t expire_ticks = 0U;
+
   if (!BO_IS_SERVER_RESTARTED ())
     {
       // wait for boot to finish
       return;
     }
 
-  session_remove_expired_sessions (&thread_ref);
+  session_drain_rtmem_kills (&thread_ref);
+  rtmem_periodic_check ();
+  log_prior_pool_trim ();
+  session_drain_rtmem_kills (&thread_ref);
+
+  bool need_expire = (++expire_ticks >= 60U);
+  if (need_expire)
+    {
+      expire_ticks = 0U;
+    }
+  if (need_expire || __atomic_load_n (&g_session_force_destroy_pending, __ATOMIC_ACQUIRE) > 0U)
+    {
+      session_remove_expired_sessions (&thread_ref);
+    }
 }
 
 /*
@@ -679,7 +872,7 @@ session_control_daemon_init ()
 {
   assert (session_Control_daemon == NULL);
 
-  cubthread::looper looper = cubthread::looper (std::chrono::seconds (60));
+  cubthread::looper looper = cubthread::looper (std::chrono::seconds (1));
   cubthread::entry_callable_task *daemon_task =
     new cubthread::entry_callable_task (std::bind (session_control_daemon_execute, std::placeholders::_1));
 
@@ -729,8 +922,11 @@ session_states_init (THREAD_ENTRY * thread_p)
   sessions.is_initialized = true;
 
 #if defined (SERVER_MODE)
+  rtmem_set_session_callbacks (session_is_tran_eligible_for_rtmem_limit, true);
   session_control_daemon_init ();
-#endif /* SERVER_MODE */
+#else
+  rtmem_set_session_callbacks (session_is_tran_eligible_for_rtmem_limit, false);
+#endif /* !SERVER_MODE */
   return NO_ERROR;
 }
 
@@ -745,6 +941,7 @@ session_states_init (THREAD_ENTRY * thread_p)
 void
 session_states_finalize (THREAD_ENTRY * thread_p)
 {
+  rtmem_set_session_callbacks (NULL, false);
 #if defined (SERVER_MODE)
   session_control_daemon_destroy ();
 #endif /* SERVER_MODE */
@@ -1031,6 +1228,13 @@ session_check_session (THREAD_ENTRY * thread_p, const SESSION_ID id, const char 
       return ER_SES_SESSION_EXPIRED;
     }
 
+  if (session_p->force_destroy)
+    {
+      pthread_mutex_unlock (&session_p->mutex);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SES_SESSION_EXPIRED, 0);
+      return ER_SES_SESSION_EXPIRED;
+    }
+
   if (CRYPTO_memcmp (session_p->secret, secret, SESSION_SECRET_SIZE) != 0)
     {
       pthread_mutex_unlock (&session_p->mutex);
@@ -1048,6 +1252,10 @@ session_check_session (THREAD_ENTRY * thread_p, const SESSION_ID id, const char 
   /* increase reference count of new session_p */
   session_state_increase_ref_count (thread_p, session_p);
   session_set_conn_entry_data (thread_p, session_p);
+  if (session_p->rtmem_account != NULL)
+    {
+      rtmem_session_account_set_tran (session_p->rtmem_account, LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+    }
 
   logtb_set_current_user_active (thread_p, true);
 #endif
@@ -1195,6 +1403,15 @@ session_check_timeout (SESSION_STATE * session_p, SESSION_INFO * active_sessions
 
   (*remove) = false;
 
+  if (session_p->force_destroy)
+    {
+      if (session_p->ref_count == 0)
+	{
+	  (*remove) = true;
+	}
+      return err;
+    }
+
   if ((curr_time - session_p->active_time) >= prm_get_integer_value (PRM_ID_SESSION_STATE_TIMEOUT))
     {
 #if defined (SERVER_MODE)
@@ -1237,13 +1454,73 @@ session_check_timeout (SESSION_STATE * session_p, SESSION_INFO * active_sessions
   return err;
 }
 
+static rtmem_query_account_t *
+session_ensure_rtmem_account (SESSION_STATE * state_p, THREAD_ENTRY * thread_p)
+{
+#if !defined (SERVER_MODE)
+  (void) state_p;
+  (void) thread_p;
+  return NULL;
+#else
+  if (state_p == NULL)
+    {
+      return NULL;
+    }
+  rtmem_query_account_t *acc = __atomic_load_n (&state_p->rtmem_account, __ATOMIC_ACQUIRE);
+  if (acc != NULL)
+    {
+      return acc;
+    }
+  int tran_index = (thread_p != NULL) ? LOG_FIND_THREAD_TRAN_INDEX (thread_p) : -1;
+  rtmem_query_account_t *fresh = rtmem_session_account_create (tran_index, state_p->id);
+  if (fresh == NULL)
+    {
+      return NULL;
+    }
+  rtmem_query_account_t *expected = NULL;
+  if (__atomic_compare_exchange_n (&state_p->rtmem_account, &expected, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    {
+      return fresh;
+    }
+  rtmem_session_account_destroy (fresh);
+  return expected;
+#endif
+}
+
+rtmem_query_account_t *
+session_get_or_create_rtmem_account (THREAD_ENTRY * thread_p)
+{
+#if !defined (SERVER_MODE)
+  (void) thread_p;
+  return NULL;
+#else
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  if (thread_p == NULL || thread_p->conn_entry == NULL || thread_p->conn_entry->session_p == NULL)
+    {
+      return NULL;
+    }
+  SESSION_STATE *state_p = thread_p->conn_entry->session_p;
+  rtmem_query_account_t *acc = session_ensure_rtmem_account (state_p, thread_p);
+  if (acc != NULL)
+    {
+      rtmem_session_account_set_tran (acc, LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+      rtmem_account_ref (acc);
+    }
+  return acc;
+#endif
+}
+
 /*
  * free_session_variable () - free memory allocated for a session variable
  * return : void
  * var (in) : session variable
+ * acc (in) : owning session runtime memory account, or NULL
  */
 static void
-free_session_variable (SESSION_VARIABLE * var)
+free_session_variable (SESSION_VARIABLE * var, rtmem_query_account_t * acc)
 {
   if (var == NULL)
     {
@@ -1257,7 +1534,12 @@ free_session_variable (SESSION_VARIABLE * var)
 
   if (var->value != NULL)
     {
-      if (QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (var->value)))
+      if (var->accounted_bytes > 0)
+	{
+	  rtmem_account_add_external_untunable (acc, -((int64_t) var->accounted_bytes));
+	  var->accounted_bytes = 0;
+	}
+      if (QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (var->value)) && var->value->data.ch.medium.buf != NULL)
 	{
 	  /* free allocated string */
 	  free_and_init (var->value->data.ch.medium.buf);
@@ -1271,18 +1553,29 @@ free_session_variable (SESSION_VARIABLE * var)
 /*
  * session_add_variable () - add a session variable to the list
  * return:   error code
+ * thread_p (in)  : worker thread
  * state_p (in)	  : session state object
  * name (in)	  : name of the variable
  * value (in)	  : variable value
  */
 static int
-session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE * value)
+session_add_variable (THREAD_ENTRY * thread_p, SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE * value)
 {
   SESSION_VARIABLE *var = NULL;
   SESSION_VARIABLE *current = NULL;
   int count = 0;
   size_t len;
   const char *name_str;
+  rtmem_query_account_t *acc = session_ensure_rtmem_account (state_p, thread_p);
+
+#if defined (SERVER_MODE)
+  if (acc == NULL)
+    {
+      /* the free would take the bytes of the value from an account made later, which never had them */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (rtmem_query_account_t));
+      return ER_FAILED;
+    }
+#endif /* SERVER_MODE */
 
   assert (DB_VALUE_DOMAIN_TYPE (name) == DB_TYPE_CHAR);
 
@@ -1322,8 +1615,7 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
       if (intl_identifier_casecmp (name_str, current->name) == 0)
 	{
 	  /* if it already exists, just update the value */
-	  update_session_variable (current, value);
-	  return NO_ERROR;
+	  return update_session_variable (current, value, acc);
 	}
 
       /* the variable of the broker must not take one of the variables the user may define */
@@ -1342,7 +1634,7 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
     }
 
   /* create a new session variable and add it to the list */
-  var = (SESSION_VARIABLE *) malloc (sizeof (SESSION_VARIABLE));
+  var = (SESSION_VARIABLE *) calloc (1, sizeof (SESSION_VARIABLE));
   if (var == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SESSION_VARIABLE));
@@ -1360,7 +1652,11 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
   memcpy (var->name, name_str, len);
   var->name[len] = 0;
 
-  var->value = db_value_alloc_and_copy (value);
+  var->value = db_value_alloc_and_copy (value, &var->accounted_bytes, acc);
+  if (var->value == NULL)
+    {
+      goto error;
+    }
 
   /* add new variable to the beginning of the list */
   var->next = state_p->session_variables;
@@ -1369,16 +1665,7 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
   return NO_ERROR;
 
 error:
-  if (var != NULL)
-    {
-      if (var->name)
-	{
-	  free_and_init (var->name);
-	}
-
-      pr_clear_value (var->value);
-      free_and_init (var);
-    }
+  free_session_variable (var, acc);
 
   return ER_FAILED;
 }
@@ -1387,16 +1674,26 @@ error:
  * db_value_alloc_and_copy () - create a DB_VALUE on the heap
  * return   : DB_VALUE or NULL
  * src (in) : value to copy
+ * accounted_bytes (in/out) : in, the bytes of the value this one replaces; out, bytes accounted into acc
+ * acc (in) : owning session runtime memory account, or NULL
  */
 static DB_VALUE *
-db_value_alloc_and_copy (const DB_VALUE * src)
+db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, rtmem_query_account_t * acc)
 {
   DB_TYPE src_dbtype;
   DB_VALUE *dest = NULL;
   DB_VALUE conv;
   int length = 0, precision = 0, scale = 0;
+  size_t alloc_bytes = 0;
   char *str = NULL;
   const char *src_str;
+  size_t replaced_bytes = 0;
+
+  if (accounted_bytes != NULL)
+    {
+      replaced_bytes = *accounted_bytes;
+      *accounted_bytes = 0;
+    }
 
   dest = (DB_VALUE *) malloc (sizeof (DB_VALUE));
   if (dest == NULL)
@@ -1429,13 +1726,22 @@ db_value_alloc_and_copy (const DB_VALUE * src)
       db_make_null (&conv);
       if (tp_value_cast (src, &conv, &domain, false) != DOMAIN_COMPATIBLE)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      free_and_init (dest);
+	      return NULL;
+	    }
 	  db_make_null (dest);
 	  return dest;
 	}
 
       src_dbtype = DB_TYPE_VARCHAR;
       free_and_init (dest);
-      dest = db_value_alloc_and_copy (&conv);
+      if (accounted_bytes != NULL)
+	{
+	  *accounted_bytes = replaced_bytes;
+	}
+      dest = db_value_alloc_and_copy (&conv, accounted_bytes, acc);
       pr_clear_value (&conv);
 
       return dest;
@@ -1443,11 +1749,26 @@ db_value_alloc_and_copy (const DB_VALUE * src)
 
   length = db_get_string_size (src);
   scale = 0;
-  str = (char *) malloc (length + 1);
+  alloc_bytes = (size_t) length + 1U;
+  /* SET runs no query on the server, so no abort of a query would stop a session chosen by Stage 2 from growing. */
+  if (alloc_bytes > MAX (replaced_bytes, SESSION_VARIABLE_UNCHECKED_BYTES)
+      && rtmem_session_account_is_chosen (acc, (int64_t) (alloc_bytes - replaced_bytes)))
+    {
+      free_and_init (dest);
+      rtmem_set_limit_error (ARG_FILE_LINE, alloc_bytes);
+      return NULL;
+    }
+  str = (char *) malloc (alloc_bytes);
   if (str == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (length + 1));
+      free_and_init (dest);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, alloc_bytes);
       return NULL;
+    }
+  rtmem_account_add_external_untunable (acc, (int64_t) alloc_bytes);
+  if (accounted_bytes != NULL)
+    {
+      *accounted_bytes = alloc_bytes;
     }
 
   src_str = db_get_string (src);
@@ -1475,6 +1796,13 @@ db_value_alloc_and_copy (const DB_VALUE * src)
       break;
     default:
       assert (false);
+      rtmem_account_add_external_untunable (acc, -((int64_t) alloc_bytes));
+      if (accounted_bytes != NULL)
+	{
+	  *accounted_bytes = 0;
+	}
+      free_and_init (str);
+      free_and_init (dest);
       return NULL;
     }
 
@@ -1483,16 +1811,23 @@ db_value_alloc_and_copy (const DB_VALUE * src)
 
 /*
  * update_session_variable () - update the value of a session variable
- * return : void
+ * return : error code or NO_ERROR
  * var (in/out)	  : the variable to update
  * new_value (in) : the new value
+ * acc (in)       : owning session runtime memory account, or NULL
  */
-static void
-update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value)
+static int
+update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value, rtmem_query_account_t * acc)
 {
-  DB_VALUE *value = db_value_alloc_and_copy (new_value);
+  size_t new_accounted = var->accounted_bytes;
+  DB_VALUE *value = db_value_alloc_and_copy (new_value, &new_accounted, acc);
+  if (value == NULL)
+    {
+      /* the variable keeps its value */
+      return ER_FAILED;
+    }
   const DB_TYPE type = var->value != NULL ? DB_VALUE_DOMAIN_TYPE (var->value) : DB_TYPE_NULL;
-  if (value != NULL && DB_IS_NULL (value) && type != DB_TYPE_NULL)
+  if (DB_IS_NULL (value) && type != DB_TYPE_NULL)
     {
       /* CBRD-27583: a session variable's type is its value's domain; assigning NULL keeps that type, as a NULL of it */
       db_value_domain_init (value, type, db_value_precision (var->value), db_value_scale (var->value));
@@ -1509,7 +1844,12 @@ update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value)
 
   if (var->value != NULL)
     {
-      if (QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (var->value)))
+      if (var->accounted_bytes > 0)
+	{
+	  rtmem_account_add_external_untunable (acc, -((int64_t) var->accounted_bytes));
+	  var->accounted_bytes = 0;
+	}
+      if (QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (var->value)) && var->value->data.ch.medium.buf != NULL)
 	{
 	  /* free allocated string */
 	  free_and_init (var->value->data.ch.medium.buf);
@@ -1518,6 +1858,9 @@ update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value)
     }
 
   var->value = value;
+  var->accounted_bytes = new_accounted;
+
+  return NO_ERROR;
 }
 
 /*
@@ -1550,7 +1893,7 @@ session_drop_variable (SESSION_STATE * state_p, const DB_VALUE * name)
       if (intl_identifier_casecmp (name_str, current->name) == 0)
 	{
 	  SESSION_VARIABLE *next = current->next;
-	  free_session_variable (current);
+	  free_session_variable (current, state_p->rtmem_account);
 	  if (prev == NULL)
 	    {
 	      state_p->session_variables = next;
@@ -2183,7 +2526,7 @@ session_set_session_variables (THREAD_ENTRY * thread_p, DB_VALUE * values, const
 
   for (i = 0; i < count; i += 2)
     {
-      if (session_add_variable (state_p, &values[i], &values[i + 1]) != NO_ERROR)
+      if (session_add_variable (thread_p, state_p, &values[i], &values[i + 1]) != NO_ERROR)
 	{
 	  return ER_FAILED;
 	}
@@ -2212,13 +2555,15 @@ session_define_variable (THREAD_ENTRY * thread_p, DB_VALUE * name, DB_VALUE * va
       return ER_FAILED;
     }
 
-  err = session_add_variable (state_p, name, value);
+  /* the result first: when it cannot be made, the variable keeps its value */
+  err = pr_clone_value (value, result);
   if (err == NO_ERROR)
     {
-      pr_clone_value (value, result);
+      err = session_add_variable (thread_p, state_p, name, value);
     }
-  else
+  if (err != NO_ERROR)
     {
+      pr_clear_value (result);
       db_make_null (result);
     }
 
@@ -2256,7 +2601,10 @@ session_get_variable (THREAD_ENTRY * thread_p, const DB_VALUE * name, DB_VALUE *
 
       if (intl_identifier_casecmp (var->name, name_str) == 0)
 	{
-	  pr_clone_value (var->value, result);
+	  if (pr_clone_value (var->value, result) != NO_ERROR)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	  break;
 	}
       var = var->next;
@@ -3173,6 +3521,7 @@ session_get_trace_stats (THREAD_ENTRY * thread_p, DB_VALUE * result)
   if (trace_str != NULL)
     {
       db_make_string (&temp_result, trace_str);
+      cubmem::no_refusal scope (strlen (trace_str) + 1);
       pr_clone_value (&temp_result, result);
       free_and_init (trace_str);
     }
@@ -3411,12 +3760,33 @@ session_state_decrease_ref_count (THREAD_ENTRY * thread_p, SESSION_STATE * state
       return ER_FAILED;
     }
 
-  ATOMIC_INC_32 (&state_p->ref_count, -1);
-
-  if (state_p->ref_count < 0)
+  /* Pin account across decrement so concurrent session_state_uninit cannot free it before tran_tag clears. */
+  rtmem_query_account_t *acc = __atomic_load_n (&state_p->rtmem_account, __ATOMIC_ACQUIRE);
+  uint32_t prev_tran_tag = 0U;
+  if (acc != NULL)
     {
-      assert (state_p->ref_count >= 0);
-      ATOMIC_TAS_32 (&state_p->ref_count, 0);
+      rtmem_account_ref (acc);
+      prev_tran_tag = rtmem_session_account_get_tran_tag (acc);
+    }
+
+  int new_ref = ATOMIC_INC_32 (&state_p->ref_count, -1);
+
+  if (new_ref <= 0)
+    {
+      if (new_ref < 0)
+	{
+	  assert (new_ref >= 0);
+	  ATOMIC_TAS_32 (&state_p->ref_count, 0);
+	}
+      if (acc != NULL && ATOMIC_INC_32 (&state_p->ref_count, 0) == 0)
+	{
+	  rtmem_session_account_clear_tran_if (acc, prev_tran_tag);
+	}
+    }
+
+  if (acc != NULL)
+    {
+      rtmem_account_unref (acc);
     }
 
   /* a connection leaves the session, also when it is cut off (CAS killed or crashed) without ending or keeping the
@@ -4041,6 +4411,21 @@ session_is_pl_session_running (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * session_end_pl_call_for_rtmem_limit () - a statement inside a PL call was ended for the runtime memory limit: the whole call
+ *   ends, or a handler in the routine would catch the error and go on taking memory. The session goes on.
+ *   bytes(in): for the message
+ */
+void
+session_end_pl_call_for_rtmem_limit (THREAD_ENTRY * thread_p, size_t bytes)
+{
+  if (session_is_pl_callback (thread_p))
+    {
+      session_get_session_state (thread_p)->pl_session_p->set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY,
+									 std::to_string (bytes));
+    }
+}
+
+/*
  * session_is_pl_callback () - whether the request of thread_p is a PL callback: the SQL of a PL call that another
  *   request of the session waits for
  */
@@ -4077,8 +4462,17 @@ session_get_pl_session (THREAD_ENTRY * thread_p, REFPTR (PL_SESSION, pl_session_
 	{
 	  // TODO: should this be an error?
 	  pl_session_ref_ptr = nullptr;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-	  error = ER_INTERRUPTED;
+	  if (state_p->pl_session_p->get_interrupt_id () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* the call ends for the runtime memory limit, and its statement says so */
+	      state_p->pl_session_p->set_local_error_for_interrupt ();
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	      error = ER_INTERRUPTED;
+	    }
 	}
 
       pl_session_ref_ptr = state_p->pl_session_p;

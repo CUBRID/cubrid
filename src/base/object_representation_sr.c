@@ -30,6 +30,7 @@
 #include "config.h"
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "set_object.h"
@@ -98,7 +99,6 @@ static void or_get_att_index (char *ptr, BTID * btid);
 static int or_get_default_value (OR_ATTRIBUTE * attr, char *ptr, int length);
 static int or_get_current_default_value (OR_ATTRIBUTE * attr, char *ptr, int length);
 static void or_free_auto_increment (OR_ATTRIBUTE * att);
-static int or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue);
 static void or_install_btids_foreign_key (const char *fkname, DB_SEQ * fk_seq, OR_INDEX * index);
 static void or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index);
 static void or_install_btids_prefix_length (DB_SEQ * prefix_seq, OR_INDEX * index, int num_attrs);
@@ -1355,6 +1355,8 @@ or_get_domain_and_cache (char *ptr)
 {
   TP_DOMAIN *domain;
 
+  /* the representation would be cached without the domain */
+  cubmem::no_refusal scope (SIZE_MAX);
   domain = or_get_domain_internal (ptr);
   if (domain != NULL)
     {
@@ -1511,7 +1513,7 @@ or_get_current_default_value (OR_ATTRIBUTE * attr, char *ptr, int length)
  *       probably what we should be doing anyway, it would make property list
  *       operations faster.
  */
-static int
+int
 or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue)
 {
   int error;
@@ -2636,7 +2638,11 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	  db_make_null (&properties_val);
 	  db_make_null (&def_expr);
 
-	  or_get_value (&buf, &properties_val, tp_domain_resolve_default (DB_TYPE_SEQUENCE), properties_val_len, true);
+	  if (or_get_value (&buf, &properties_val, tp_domain_resolve_default (DB_TYPE_SEQUENCE), properties_val_len,
+			    true) != NO_ERROR)
+	    {
+	      goto error_cleanup;
+	    }
 	  att_props = db_get_set (&properties_val);
 
 	  /* the original text of an expression DEFAULT */
@@ -2844,7 +2850,13 @@ or_get_current_representation (RECDES * record, int do_indexes)
       if (!OR_VAR_IS_NULL (record->data, ORC_PROPERTIES_INDEX))
 	{
 	  propptr = record->data + OR_VAR_OFFSET (record->data, ORC_PROPERTIES_INDEX);
+	  /* an index must not lose its filter or be left out: every session would use this representation */
+	  cubmem::no_refusal scope (SIZE_MAX);
 	  (void) or_unpack_setref (propptr, &props);
+	  if (props == NULL)
+	    {
+	      goto error_cleanup;
+	    }
 	  or_install_btids (rep, props);
 	  db_set_free (props);
 	}
@@ -3058,7 +3070,14 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
       if (!OR_VAR_IS_NULL (record->data, ORC_PROPERTIES_INDEX))
 	{
 	  propptr = record->data + OR_VAR_OFFSET (record->data, ORC_PROPERTIES_INDEX);
+	  /* an index must not lose its filter or be left out: every session would use this representation */
+	  cubmem::no_refusal scope (SIZE_MAX);
 	  (void) or_unpack_setref (propptr, &props);
+	  if (props == NULL)
+	    {
+	      or_free_classrep (rep);
+	      return NULL;
+	    }
 	  or_install_btids (rep, props);
 	  db_set_free (props);
 	}
@@ -3078,6 +3097,29 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
       rep->has_partition_info = 1;
     }
 
+  return rep;
+}
+
+/* a representation with an attribute without domain (a JSON schema that found no memory) is none: it would stay in the
+ * cache */
+static OR_CLASSREP *
+or_check_domains (OR_CLASSREP * rep)
+{
+  const OR_ATTRIBUTE *atts[] = { rep->attributes, rep->shared_attrs, rep->class_attrs };
+  const int counts[] = { rep->n_attributes, rep->n_shared_attrs, rep->n_class_attrs };
+
+  for (int k = 0; k < 3; k++)
+    {
+      for (int i = 0; atts[k] != NULL && i < counts[k]; i++)
+	{
+	  if (atts[k][i].domain == NULL)
+	    {
+	      ASSERT_ERROR ();
+	      or_free_classrep (rep);
+	      return NULL;
+	    }
+	}
+    }
   return rep;
 }
 
@@ -3256,7 +3298,13 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
 	  if (!OR_VAR_IS_NULL (record->data, ORC_PROPERTIES_INDEX))
 	    {
 	      propptr = record->data + OR_VAR_OFFSET (record->data, ORC_PROPERTIES_INDEX);
+	      /* an index must not lose its filter or be left out: every session would use this representation */
+	      cubmem::no_refusal scope (SIZE_MAX);
 	      (void) or_unpack_setref (propptr, &props);
+	      if (props == NULL)
+		{
+		  goto error;
+		}
 	      or_install_btids (rep, props);
 	      db_set_free (props);
 	    }
@@ -3274,6 +3322,15 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
       else
 	{
 	  rep->has_partition_info = 1;
+	}
+    }
+
+  for (i = 0; i < old_rep_count + 1; i++)
+    {
+      rep_arr[i] = or_check_domains (rep_arr[i]);
+      if (rep_arr[i] == NULL)
+	{
+	  goto error;
 	}
     }
 
@@ -3332,7 +3389,7 @@ or_get_classrep (RECDES * record, int repid)
 	}
     }
 
-  return rep;
+  return rep != NULL ? or_check_domains (rep) : NULL;
 }
 
 /*
@@ -3367,7 +3424,7 @@ or_get_classrep_noindex (RECDES * record, int repid)
 	  rep = or_get_old_representation (record, repid, 0);
 	}
     }
-  return rep;
+  return rep != NULL ? or_check_domains (rep) : NULL;
 }
 
 /*

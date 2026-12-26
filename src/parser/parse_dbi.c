@@ -651,7 +651,12 @@ pt_dbval_to_value (PARSER_CONTEXT * parser, const DB_VALUE * val)
     }
 
   /* copy the db_value */
-  db_value_clone ((DB_VALUE *) val, &result->info.value.db_value);
+  if (db_value_clone ((DB_VALUE *) val, &result->info.value.db_value) != NO_ERROR)
+    {
+      PT_ERRORc (parser, NULL, er_msg ());
+      parser_free_node (parser, result);
+      return NULL;
+    }
   result->info.value.db_value_is_initialized = true;
   result->info.value.db_value_is_in_workspace = true;
 
@@ -699,6 +704,13 @@ pt_dbval_to_value (PARSER_CONTEXT * parser, const DB_VALUE * val)
 	{
 	  result->data_type->type_enum = result->type_enum;
 	  json_body = db_get_json_raw_body (val);
+	  if (json_body == NULL)
+	    {
+	      parser_free_node (parser, result);
+	      PT_INTERNAL_ERROR (parser, "allocate new node");
+	      result = NULL;
+	      break;
+	    }
 	  result->info.value.data_value.str = pt_append_nulstring (parser, (PARSER_VARCHAR *) NULL, json_body);
 	  db_private_free (NULL, json_body);
 	  if (db_get_json_schema (val) != NULL)
@@ -706,7 +718,7 @@ pt_dbval_to_value (PARSER_CONTEXT * parser, const DB_VALUE * val)
 	      /* check valid schema */
 	      if (db_json_validate_json (db_get_json_schema (val)) != NO_ERROR)
 		{
-		  assert (false);
+		  assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 		  parser_free_node (parser, result);
 		  PT_INTERNAL_ERROR (parser, "invalid json schema");
 		  result = NULL;
@@ -2011,6 +2023,11 @@ pt_data_type_to_db_domain (PARSER_CONTEXT * parser, PT_NODE * dt, const char *cl
 	  if (error_code != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
+	      if (error_code == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  /* callers read NULL as "no domain is known" */
+		  PT_ERRORc (parser, dt, er_msg ());
+		}
 	      return NULL;
 	    }
 	  break;
@@ -2264,6 +2281,11 @@ pt_node_data_type_to_db_domain (PARSER_CONTEXT * parser, PT_NODE * dt, PT_TYPE_E
 	  if (error_code != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
+	      if (error_code == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  /* callers read NULL as "no domain is known" */
+		  PT_ERRORc (parser, dt, er_msg ());
+		}
 	      return NULL;
 	    }
 	  break;
@@ -3149,9 +3171,9 @@ pt_bind_helper (PARSER_CONTEXT * parser, PT_NODE * node, DB_VALUE * val, int *da
       if (dt)
 	{
 	  json_body = db_json_get_json_body_from_document (*val->data.json.document);
-	  if (db_json_validate_json (json_body) != NO_ERROR)
+	  if (json_body == NULL || db_json_validate_json (json_body) != NO_ERROR)
 	    {
-	      assert (false);
+	      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 	      parser_free_node (parser, dt);
 	      /* TODO: set a real error. */
 	      PT_INTERNAL_ERROR (parser, "json validation failed");
@@ -3347,7 +3369,9 @@ pt_host_var_coerce_error (PARSER_CONTEXT * parser, PT_NODE * node, TP_DOMAIN_STA
 {
   char name[256];
 
-  if (status == DOMAIN_ERROR && TP_IS_LOBFILE_TYPE (target_type) && ER_IS_ES_ERROR (er_errid ()))
+  if (status == DOMAIN_ERROR
+      && (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY
+	  || (TP_IS_LOBFILE_TYPE (target_type) && ER_IS_ES_ERROR (er_errid ()))))
     {
       PT_ERRORc (parser, node, er_msg ());
       return;
@@ -3410,7 +3434,11 @@ pt_set_derived_host_variable (PARSER_CONTEXT * parser, int index, const DB_VALUE
       /* as pt_set_host_variables: a VARCHAR value bound to a CHAR(n) keeps its original value once the cast accepts it;
        * a bind copy's position reads it padded, as the reduced CHAR comparison did */
       pr_clear_value (hv);
-      pr_clone_value (source, hv);
+      if (pr_clone_value (source, hv) != NO_ERROR)
+	{
+	  PT_ERRORc (parser, NULL, er_msg ());
+	  return ER_FAILED;
+	}
     }
   return NO_ERROR;
 }
@@ -3597,7 +3625,7 @@ pt_set_host_variables (PARSER_CONTEXT * parser, int count, DB_VALUE * values)
   DB_VALUE *val, *hv;
   DB_TYPE typ;
   TP_DOMAIN *hv_dom;
-  int i, is_ref = 0;
+  int i, is_ref = 0, error = NO_ERROR;
 
   if (parser == NULL || count <= 0 || values == NULL)
     {
@@ -3651,7 +3679,7 @@ pt_set_host_variables (PARSER_CONTEXT * parser, int count, DB_VALUE * values)
 	  /* CBRD-27583: a value-typed position compiled for another type: the plan of this value's signature is
 	   * another one (the caller recompiles); the value is not cast into this plan's domain */
 	  parser->flag.bind_signature_changed = 1;
-	  pr_clone_value (val, hv);
+	  error = pr_clone_value (val, hv);
 	}
       else if (pt_host_var_is_internal_lob_transport (val) && !TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (hv_dom)))
 	{
@@ -3664,7 +3692,7 @@ pt_set_host_variables (PARSER_CONTEXT * parser, int count, DB_VALUE * values)
 	}
       else if (TP_DOMAIN_TYPE (hv_dom) == DB_TYPE_UNKNOWN || hv_dom->type->id == DB_TYPE_ENUMERATION)
 	{
-	  pr_clone_value (val, hv);
+	  error = pr_clone_value (val, hv);
 	}
       else
 	{
@@ -3685,9 +3713,14 @@ pt_set_host_variables (PARSER_CONTEXT * parser, int count, DB_VALUE * values)
 		  /* the cast above only checked the value against CHAR(n): its converted copy is released before the
 		   * original VARCHAR value takes its place, or it leaks on every execution */
 		  pr_clear_value (hv);
-		  pr_clone_value (val, hv);
+		  error = pr_clone_value (val, hv);
 		}
 	    }
+	}
+      if (error != NO_ERROR)
+	{
+	  PT_ERRORc (parser, NULL, er_msg ());
+	  return;
 	}
       if (DB_VALUE_DOMAIN_TYPE (hv) == DB_TYPE_BIT && parser->host_var_compiled_domains != NULL
 	  && parser->host_var_compiled_domains[i] != NULL
@@ -4291,6 +4324,11 @@ pt_db_value_initialize (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * db_
       if (db_json_get_json_from_str (json_body, db_value->data.json.document,
 				     value->info.value.data_value.str->length) != NO_ERROR)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      PT_ERRORc (parser, value, er_msg ());
+	      return (DB_VALUE *) NULL;
+	    }
 	  PT_ERRORmf (parser, value, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_INVALID_JSON,
 		      value->info.value.data_value.str->bytes);
 	  return (DB_VALUE *) NULL;

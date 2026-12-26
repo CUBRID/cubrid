@@ -59,6 +59,9 @@ struct binary_heap;
 #endif // SERVER_MODE || SA_MODE
 
 #define UNPACK_SCALE 3		// Assumed memory ratio when unpacking stream to XASL
+/* A buffer of the unpacking is not larger, stx_alloc_struct () takes the next when it is used up: a long stream mostly
+ * holds long constants, which unpack into few structures. Below the size of a block that may be refused. */
+#define UNPACK_BUFFER_MAX ((size_t) 1000 * 1024)
 
 struct xasl_node;
 typedef struct xasl_node XASL_NODE;

@@ -412,6 +412,7 @@ locator_initialize (THREAD_ENTRY * thread_p)
   OID class_oid;
   char *classname = NULL;
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   LOCATOR_CLASSNAME_ENTRY *entry;
 
   if (csect_enter (thread_p, CSECT_LOCATOR_SR_CLASSNAME_TABLE, INF_WAIT) != NO_ERROR)
@@ -458,8 +459,8 @@ locator_initialize (THREAD_ENTRY * thread_p)
 
   OID_SET_NULL (&class_oid);
 
-  while (heap_next (thread_p, &root_hfid, NULL, &class_oid, &peek, &scan_cache, PEEK,
-		    HEAP_RECDES_DONT_CONSUME_RAW_BYTES) == S_SUCCESS)
+  while ((scan = heap_next (thread_p, &root_hfid, NULL, &class_oid, &peek, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       assert (!OID_ISNULL (&class_oid));
 
@@ -491,11 +492,16 @@ locator_initialize (THREAD_ENTRY * thread_p)
 
       assert (locator_is_exist_class_name_entry (thread_p, entry));
 
-      (void) mht_put (locator_Mht_classnames, entry->e_name, entry);
+      if (mht_put (locator_Mht_classnames, entry->e_name, entry) == NULL)
+	{
+	  free_and_init (entry->e_name);
+	  free_and_init (entry);
+	  goto error;
+	}
     }
 
   /* End the scan cursor */
-  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR)
+  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR || scan == S_ERROR)
     {
       goto error;
     }
@@ -784,7 +790,13 @@ start:
 
       assert (locator_is_exist_class_name_entry (thread_p, entry) == false);
 
-      (void) mht_put (locator_Mht_classnames, entry->e_name, entry);
+      if (mht_put (locator_Mht_classnames, entry->e_name, entry) == NULL)
+	{
+	  free_and_init (entry->e_name);
+	  free_and_init (entry);
+	  csect_exit (thread_p, CSECT_LOCATOR_SR_CLASSNAME_TABLE);
+	  return LC_CLASSNAME_ERROR;
+	}
 
       locator_incr_num_transient_classnames (entry->e_tran_index);
     }
@@ -2091,6 +2103,7 @@ locator_check_class_names (THREAD_ENTRY * thread_p)
   OID class_oid;
   char *classname = NULL;
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
   LOCATOR_CLASSNAME_ENTRY *entry;
 
@@ -2131,8 +2144,8 @@ locator_check_class_names (THREAD_ENTRY * thread_p)
   class_oid.slotid = NULL_SLOTID;
 
   isvalid = DISK_VALID;
-  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
-		    HEAP_RECDES_DONT_CONSUME_RAW_BYTES) == S_SUCCESS)
+  while ((scan = heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       classname = or_class_name (&peek);
       assert (classname != NULL);
@@ -2163,7 +2176,7 @@ locator_check_class_names (THREAD_ENTRY * thread_p)
     }				/* while (...) */
 
   /* End the scan cursor */
-  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR)
+  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR || scan == S_ERROR)
     {
       isvalid = DISK_ERROR;
     }
@@ -4010,7 +4023,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
     }
 
   /* Use a chunky memory manager, for fewer mallocs of small stuff */
-  heap_id = db_create_fixed_heap (sizeof (struct ht_obj_info), LOCATOR_GUESS_HT_SIZE);
+  heap_id = db_create_ostk_heap (sizeof (struct ht_obj_info) * LOCATOR_GUESS_HT_SIZE);
   if (heap_id == HL_NULL_HEAPID)
     {
       goto error;
@@ -4257,7 +4270,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
 		}
 
 	      /* Put object in the hash table */
-	      ht_obj = (struct ht_obj_info *) db_fixed_alloc (heap_id, sizeof (*ht_obj));
+	      ht_obj = (struct ht_obj_info *) db_ostk_alloc (heap_id, sizeof (*ht_obj));
 	      if (ht_obj == NULL)
 		{
 		  if (quit_on_errors == false)
@@ -4304,7 +4317,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
     }
   free_and_init (stack);
   (void) heap_scancache_end (thread_p, &scan_cache);
-  db_destroy_fixed_heap (heap_id);
+  db_destroy_ostk_heap (heap_id);
   mht_destroy (lc_ht_permoids);
 
   /*
@@ -4363,7 +4376,7 @@ error:
     }
   if (heap_id != HL_NULL_HEAPID)
     {
-      db_destroy_fixed_heap (heap_id);
+      db_destroy_ostk_heap (heap_id);
     }
 
   return NULL;
@@ -5879,8 +5892,20 @@ locator_scan_fk_key (THREAD_ENTRY * thread_p, OR_FOREIGN_KEY * fkref, DB_VALUE *
       (void) heap_scancache_quick_start (&isid.scan_cache);
     }
   scan_init_index_scan (&isid, oid_list, &rs->snapshot);
-  pr_clone_value (key, &range.key1);
-  pr_clone_value (key, &range.key2);
+  db_make_null (&range.key2);
+  error_code = pr_clone_value (key, &range.key1);
+  if (error_code == NO_ERROR)
+    {
+      error_code = pr_clone_value (key, &range.key2);
+    }
+  if (error_code != NO_ERROR)
+    {
+      /* a NULL bound would be an open range: every child of the index */
+      pr_clear_value (&range.key1);
+      pr_clear_value (&range.key2);
+      (void) heap_scancache_end (thread_p, &isid.scan_cache);
+      return error_code;
+    }
   if (DB_VALUE_TYPE (key) == DB_TYPE_MIDXKEY)
     {
       range.key1.data.midxkey.domain = NULL;
@@ -6744,7 +6769,10 @@ locator_check_primary_key_delete (THREAD_ENTRY * thread_p, OR_INDEX * index, DB_
 			}
 		      else if (error_code != NO_ERROR)
 			{
-			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_CANT_DELETE_INSTANCE, 1, fkref->fkname);
+			  if (error_code != ER_OUT_OF_VIRTUAL_MEMORY)
+			    {
+			      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_CANT_DELETE_INSTANCE, 1, fkref->fkname);
+			    }
 			  goto error1;
 			}
 		    }
@@ -7413,6 +7441,11 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       /* insert due to redistribute partition data - set the correct representation id of the new class */
 
       rep = heap_get_class_repr_id (thread_p, &real_class_oid);
+      if (rep == 0)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto error2;
+	}
       (void) or_replace_rep_id (recdes, rep);
 
       /* Redistribution moves a row to another class, and an Internal LOB attribute of that row still names a
@@ -8425,7 +8458,7 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	    {
 	      ASSERT_ERROR_AND_SET (error_code);
 	      /* FIXME: better to make functions to return ER_INTERRUPTED rather than ER_FAILED for the case */
-	      assert (error_code == ER_INTERRUPTED);
+	      assert (error_code == ER_INTERRUPTED || error_code == ER_OUT_OF_VIRTUAL_MEMORY);
 	    }
 	  else
 	    {
@@ -8782,7 +8815,7 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		      er_log_debug (ARG_FILE_LINE, "locator_update_force: unknown oid ( %d|%d|%d )\n", oid->pageid,
 				    oid->slotid, oid->volid);
 		    }
-		  else if (error_code == ER_INTERRUPTED)
+		  else if (error_code == ER_INTERRUPTED || error_code == ER_OUT_OF_VIRTUAL_MEMORY)
 		    {
 		      // expected error
 		    }
@@ -8920,7 +8953,7 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	  if (error_code == ER_FAILED)
 	    {
 	      ASSERT_ERROR_AND_SET (error_code);
-	      assert (error_code == ER_INTERRUPTED);
+	      assert (error_code == ER_INTERRUPTED || error_code == ER_OUT_OF_VIRTUAL_MEMORY);
 	    }
 	  else
 	    {
@@ -10253,8 +10286,13 @@ locator_repl_prepare_force (THREAD_ENTRY * thread_p, LC_COPYAREA_ONEOBJ * obj, R
 
   if (LC_IS_FLUSH_INSERT (obj->operation) == false)
     {
-      if (xbtree_find_unique (thread_p, rkey_btid, scan_op_type, key_value, &obj->class_oid, &obj->oid, true) !=
-	  BTREE_KEY_FOUND)
+      BTREE_SEARCH found = xbtree_find_unique (thread_p, rkey_btid, scan_op_type, key_value, &obj->class_oid,
+					       &obj->oid, true);
+      if (found == BTREE_ERROR_OCCURRED && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      if (found != BTREE_KEY_FOUND)
 	{
 	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_OBJECT_NOT_FOUND, 0);
 	  return ER_OBJ_OBJECT_NOT_FOUND;
@@ -10613,6 +10651,11 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
       if (error_code == NO_ERROR)
 	{
 	  if (or_unpack_mem_value ((char *) key_bytes, &key_value) == NULL)
+	    {
+	      /* it may fail without an error set */
+	      error_code = (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY) ? ER_OUT_OF_VIRTUAL_MEMORY : ER_HA_GENERIC_ERROR;
+	    }
+	  if (error_code == ER_HA_GENERIC_ERROR)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
 		      "Invalid replication key value in data log.");
@@ -12313,7 +12356,7 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
 	{
 	  error_code =
 	    locator_eval_filter_predicate (thread_p, &index->btid, or_pred, class_oid, &inst_oid, 1, &recdes, &ev_res);
-	  if (error_code == ER_FAILED)
+	  if (error_code != NO_ERROR)
 	    {
 	      goto error;
 	    }
@@ -13090,7 +13133,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	  error_code =
 	    locator_eval_filter_predicate (thread_p, &index->btid, index->filter_predicate, class_oid, inst_oids, 2,
 					   recs, ev_results);
-	  if (error_code == ER_FAILED)
+	  if (error_code != NO_ERROR)
 	    {
 	      goto error;
 	    }
@@ -13423,7 +13466,11 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	{
 	  repl_old_key = pr_make_ext_value ();
 	  free_old_key = (repl_old_key != NULL);
-	  pr_clone_value (old_key, repl_old_key);
+	  error_code = pr_clone_value (old_key, repl_old_key);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto error;
+	    }
 	}
 
       if (new_key == &new_dbvalue)
@@ -13612,6 +13659,11 @@ xlocator_remove_class_from_index (THREAD_ENTRY * thread_p, OID * class_oid, BTID
 		   HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
       if (scan != S_SUCCESS)
 	{
+	  if (scan == S_ERROR)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      goto error;
+	    }
 	  if (scan != S_DOESNT_FIT)
 	    {
 	      break;
@@ -16464,6 +16516,7 @@ xlocator_check_fk_validity (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid,
   DB_VALUE *key_val, tmpval;
   char midxkey_buf[DBVAL_BUFSIZE + MAX_ALIGNMENT], *aligned_midxkey_buf;
   int error_code;
+  SCAN_CODE scan;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
 
   /* The parent learns of this foreign key only after this check, so keep its writers out until commit. This SIX does
@@ -16502,8 +16555,8 @@ xlocator_check_fk_validity (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid,
   oid.volid = hfid->vfid.volid;
 
   copy_recdes.data = NULL;
-  while (heap_next (thread_p, hfid, NULL, &oid, &copy_recdes, &scan_cache, COPY, HEAP_RECDES_DONT_CONSUME_RAW_BYTES) ==
-	 S_SUCCESS)
+  while ((scan = heap_next (thread_p, hfid, NULL, &oid, &copy_recdes, &scan_cache, COPY,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       key_val =
 	heap_attrinfo_generate_key (thread_p, n_attrs, attr_ids, NULL, &attr_info, &copy_recdes, &tmpval,
@@ -16526,6 +16579,10 @@ xlocator_check_fk_validity (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid,
 	{
 	  goto end;
 	}
+    }
+  if (scan == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
     }
 
 end:
@@ -16707,6 +16764,10 @@ xlocator_lock_and_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * 
 		  if (scan == S_DOESNT_FIT)
 		    {
 		      retry_current_oid = true;
+		      break;
+		    }
+		  if (scan == S_ERROR && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
 		      break;
 		    }
 		  (*nfailed_instance_locks)++;
@@ -17316,7 +17377,7 @@ xchksum_insert_repl_log_and_demote_table_lock (THREAD_ENTRY * thread_p, REPL_INF
   else
     {
       /* manually append repl info */
-      log_append_repl_info (thread_p, tdes, false);
+      log_append_repl_info (thread_p, tdes);
 
       log_sysop_commit (thread_p);
     }

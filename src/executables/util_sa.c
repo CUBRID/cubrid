@@ -817,7 +817,12 @@ createdb (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      util_log_write_errstr ("%s\n", db_error_string (3));
+      db_shutdown ();
+      goto error_exit;
+    }
 
   if (user_define_file != NULL)
     {
@@ -830,8 +835,14 @@ createdb (UTIL_FUNCTION_ARG * arg)
 	  goto error_exit;
 	}
       fclose (user_define_file);
+      user_define_file = NULL;
     }
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      db_shutdown ();
+      goto error_exit;
+    }
   db_shutdown ();
 
   if (output_file != stdout)
@@ -1258,11 +1269,13 @@ renamedb (UTIL_FUNCTION_ARG * arg)
 	  db_shutdown ();
 	  goto error_exit;
 	}
-      else
+      if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
-	  db_commit_transaction ();
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
 	  db_shutdown ();
+	  goto error_exit;
 	}
+      db_shutdown ();
     }
   return EXIT_SUCCESS;
 
@@ -1367,7 +1380,12 @@ installdb (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      db_shutdown ();
+      goto error_exit;
+    }
   db_shutdown ();
 
   cfg_free_directory (dir);
@@ -1732,7 +1750,11 @@ optimizedb (UTIL_FUNCTION_ARG * arg)
 	  goto error_exit_shutdown;
 	}
     }
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      goto error_exit_shutdown;
+    }
   db_shutdown ();
   free_and_init (names_buf);
   free_and_init (class_mops);
@@ -3222,9 +3244,13 @@ synccolldb (UTIL_FUNCTION_ARG * arg)
 		   "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SYNCCOLLDB, SYNCCOLLDB_MSG_SYNC_ABORT));
 	  goto exit;
 	}
+      else if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  status = EXIT_FAILURE;
+	}
       else
 	{
-	  db_commit_transaction ();
 	  fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SYNCCOLLDB, SYNCCOLLDB_MSG_SYNC_OK),
 		   CT_COLLATION_NAME);
 	}
@@ -5606,10 +5632,12 @@ gen_tz (UTIL_FUNCTION_ARG * arg)
 	      db_abort_transaction ();
 	      goto exit;
 	    }
-	  else
+	  /* write the new checksum in the database */
+	  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
-	      /* write the new checksum in the database */
-	      db_commit_transaction ();
+	      need_db_shutdown = true;
+	      exit_status = EXIT_FAILURE;
+	      goto exit;
 	    }
 	  db_shutdown ();
 	}

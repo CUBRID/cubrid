@@ -90,7 +90,6 @@ set(BASE_SOURCES
   ${BASE_DIR}/fault_injection.c
   ${BASE_DIR}/fileline_location.cpp
   ${BASE_DIR}/filesys_temp.cpp
-  ${BASE_DIR}/fixed_alloc.c
   ${BASE_DIR}/ini_parser.c
   ${BASE_DIR}/intl_support.c
   ${BASE_DIR}/json_builder.cpp
@@ -105,6 +104,8 @@ set(BASE_SOURCES
   ${BASE_DIR}/lockfree_transaction_system.cpp
   ${BASE_DIR}/mem_block.cpp
   ${BASE_DIR}/memory_alloc.c
+  ${BASE_DIR}/runtime_memory.c
+  ${BASE_DIR}/work_memory.c
   ${BASE_DIR}/memory_hash.c
   ${BASE_DIR}/memory_monitor_api.cpp
   ${BASE_DIR}/memory_monitor_sr.cpp
@@ -181,10 +182,10 @@ set (BASE_HEADERS
   ${BASE_DIR}/pinnable_buffer.hpp
   ${BASE_DIR}/porting_inline.hpp
   ${BASE_DIR}/process_util.h
+  ${BASE_DIR}/resource_origin.hpp
   ${BASE_DIR}/resource_tracker.hpp
   ${BASE_DIR}/scope_exit.hpp
   ${BASE_DIR}/string_buffer.hpp
-  ${BASE_DIR}/fixed_size_allocator.hpp
   ${BASE_DIR}/span.hpp
   ${BASE_DIR}/byte_span_writer.hpp
   ${BASE_DIR}/ifsys.hpp
@@ -201,11 +202,6 @@ set (BASE_HEADERS
 
 set(EXECUTABLE_SOURCES
   ${EXECUTABLES_DIR}/util_common.c
-  )
-
-set(HEAPLAYER_SOURCES
-  ${HEAPLAYERS_DIR}/customheaps.cpp
-  ${HEAPLAYERS_DIR}/lea_heap.c
   )
 
 set(CONNECTION_SOURCES
@@ -692,7 +688,6 @@ SET_SOURCE_FILES_PROPERTIES(
   ${CONNECTION_TCP_SOURCE}
   ${ES_SOURCES}
   ${EXECUTABLE_SOURCES}
-  ${HEAPLAYER_SOURCES}
   ${SP_SOURCES}
   ${METHOD_SOURCES}
   ${LOADDB_SOURCES}
@@ -718,7 +713,6 @@ set (CUBRID_LIB_SOURCES
   ${CONNECTION_TCP_SOURCE}
   ${ES_SOURCES}
   ${EXECUTABLE_SOURCES}
-  ${HEAPLAYER_SOURCES}
   ${SP_SOURCES}
   ${METHOD_SOURCES}
   ${LOADDB_SOURCES}
@@ -775,7 +769,6 @@ endif(WIN32)
 
 target_compile_definitions(cubrid PRIVATE SERVER_MODE EnableThreadMonitoring CUBRID_EXPORTING ${COMMON_DEFS})
 if(WIN32)
-  set_source_files_properties(${HEAPLAYERS_DIR}/customheaps.cpp PROPERTIES COMPILE_FLAGS -Od)
   set_source_files_properties(
     ${LOADER_GRAMMAR_OUTPUT}
     ${LOADER_LEXER_OUTPUT}
@@ -894,13 +887,6 @@ if(WIN32)
     FILES_MATCHING PATTERN "*.pdb"
     )
 endif(WIN32)
-
-# lea_heap.c includes the unmodified 3rd party dlmalloc (malloc_2_8_3.c), which uses
-# the GNU null pointer arithmetic extension. Do not edit that file; silence the
-# diagnostic for this one translation unit instead.
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set_source_files_properties(${HEAPLAYERS_DIR}/lea_heap.c PROPERTIES COMPILE_OPTIONS "-Wno-gnu-null-pointer-arithmetic")
-endif()
 
 # The Bison generated load_grammar.hpp declares a copy assignment operator for
 # stack_symbol_type without the matching copy constructor. Generated file, so

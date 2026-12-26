@@ -22,6 +22,7 @@
 #ifndef _CGROUP_HPP_
 #define _CGROUP_HPP_
 
+#include <cstdint>
 #include <set>
 #include <optional>
 #include <filesystem>
@@ -70,6 +71,13 @@ namespace os::cgroup
 
     /* dispatch: prefer cgroup v2 (unified), fall back to v1 (legacy / hybrid) */
     context quota ();
+  }
+
+  namespace memory
+  {
+    /* Effective memory limit in bytes from cgroup v2 (memory.max) or v1 (memory.limit_in_bytes).
+     * Returns std::nullopt when unlimited ("max") or unavailable. */
+    std::optional<std::uint64_t> limit ();
   }
 }
 

@@ -263,6 +263,10 @@ namespace cubmethod
 	      {
 		deserializator.unpack_string (attr_names[i]);
 		deserializator.unpack_db_value (db_values[i]);
+		if (deserializator.has_error ())
+		  {
+		    return;
+		  }
 	      }
 	  }
       }

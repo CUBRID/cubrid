@@ -29,6 +29,7 @@
 #include "config.h"
 
 #include <stdio.h>
+#include <stdint.h>
 
 #include "error_manager.h"
 #include "error_code.h"
@@ -602,8 +603,6 @@ enum param_id
 
   PRM_ID_LOG_COMMIT_BATCHING,
   PRM_ID_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
-  PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS,
-  PRM_ID_MALLOC_ARENA_MAX,
 
   PRM_ID_HA_WRITESET_MAX_KEYS,
 
@@ -611,8 +610,12 @@ enum param_id
 
   PRM_ID_HA_APPLY_WORKER_COUNT,
 
+  PRM_ID_RUNTIME_MEMORY_TARGET,
+  PRM_ID_RUNTIME_MEMORY_LIMIT,
+  PRM_ID_WORK_MEMORY_POLICY,
+
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_HA_APPLY_WORKER_COUNT
+  PRM_LAST_ID = PRM_ID_WORK_MEMORY_POLICY
 };
 typedef enum param_id PARAM_ID;
 
@@ -676,6 +679,10 @@ typedef enum
 
 #define SYSPRM_LOAD_IS_IGNORE_HA(flags) ((flags) & SYSPRM_IGNORE_HA)
 #define SYSPRM_LOAD_IS_IGNORE_INTL(flags) ((flags) & SYSPRM_IGNORE_INTL_PARAMS)
+
+#define PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES ((UINT64) 10ULL * 1024ULL * 1024ULL)
+#define PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES  ((UINT64) 64ULL * 1024ULL * 1024ULL)
+#define PRM_RUNTIME_MEMORY_LIMIT_AUTO       UINT64_MAX
 
 #ifdef __cplusplus
 extern "C"
@@ -867,6 +874,7 @@ extern "C"
   extern int sysprm_set_force (PARAM_ID param_id, const char *pvalue);
   extern int sysprm_set_to_default (PARAM_ID param_id, bool set_to_force);
   extern int sysprm_check_range (PARAM_ID param_id, void *value);
+  extern bool prm_is_default_val_used (PARAM_ID prm_id);
   extern int sysprm_get_range (PARAM_ID id, void *min, void *max);
   extern int prm_get_master_port_id (void);
   extern bool prm_get_commit_on_shutdown (void);

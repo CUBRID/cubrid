@@ -4996,7 +4996,10 @@ csession_get_last_insert_id (DB_VALUE * value, bool update_last_insert_id)
       goto cleanup;
     }
 
-  or_unpack_value (data_reply, value);
+  if (or_unpack_value (data_reply, value) == NULL)
+    {
+      req_error = er_errid ();
+    }
 
 cleanup:
   if (data_reply != NULL)
@@ -5835,7 +5838,10 @@ csession_get_variable (DB_VALUE * name, DB_VALUE * value)
       goto cleanup;
     }
 
-  or_unpack_db_value (reply, value);
+  if (or_unpack_db_value (reply, value) == NULL)
+    {
+      err = er_errid ();
+    }
 
 cleanup:
   if (request != NULL)
@@ -7895,6 +7901,24 @@ qmgr_server_db_values (THREAD_ENTRY * thread_p, int dbval_cnt, const DB_VALUE * 
 }
 #endif /* !CS_MODE */
 
+#if defined(CS_MODE)
+/*
+ * qmgr_give_up_result () - the client found no memory for the list id of a result: free the page that came with it, end
+ *   the query and leave the id that the server gives to a failed one
+ */
+static void
+qmgr_give_up_result (char *page, QUERY_ID * query_idp)
+{
+  ASSERT_ERROR ();
+  free (page);
+  if (!tran_was_latest_query_ended ())
+    {
+      (void) qmgr_end_query (*query_idp);
+    }
+  *query_idp = 0;
+}
+#endif /* CS_MODE */
+
 /*
  * qmgr_execute_query - Send a SERVER_QM_EXECUTE request to the server
  *
@@ -8094,13 +8118,16 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 
 	  tran_set_latest_query_status (end_query_result, tran_state, should_conn_reset);
 
-	  /* check if dblink transaction is aborted */
-	  if (tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
+	  /* the statement went through but its commit did not (a DBLink participant failed, or the server had no memory
+	   * for the commit records), and the transaction is rolled back: its result does not stand */
+	  if (tran_state == TRAN_UNACTIVE_ABORTED || tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
 	    {
 	      if (replydata_listid)
 		{
 		  free_and_init (replydata_listid);
 		}
+	      free (replydata_page);
+	      *query_idp = 0;
 
 	      return NULL;
 	    }
@@ -8110,14 +8137,14 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 	{
 	  /* unpack list file id of query result from the reply data */
 	  ptr = or_unpack_unbound_listid (replydata_listid, (void **) (&list_id));
-	  /* QFILE_LIST_ID shipped with last page */
-	  if (replydata_size_page)
+	  if (ptr == NULL)
 	    {
-	      list_id->last_pgptr = replydata_page;
+	      qmgr_give_up_result (replydata_page, query_idp);
 	    }
-	  else
+	  else if (replydata_size_page)
 	    {
-	      list_id->last_pgptr = NULL;
+	      /* QFILE_LIST_ID shipped with last page */
+	      list_id->last_pgptr = replydata_page;
 	    }
 	  free_and_init (replydata_listid);
 	}
@@ -8243,8 +8270,11 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
       if (replydata != NULL && size)
 	{
 	  ptr = or_unpack_unbound_listid (replydata, (void **) (&regu_result));
-	  regu_result->last_pgptr = NULL;
-	  if (page_size)
+	  if (ptr == NULL)
+	    {
+	      qmgr_give_up_result (page_ptr, query_idp);
+	    }
+	  else if (page_size)
 	    {
 	      regu_result->last_pgptr = page_ptr;
 	    }
@@ -10197,8 +10227,7 @@ btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
 
 	  /* an unpacked string may point into reply_data, which is freed below: keep a copy */
 	  db_make_null (&unpacked);
-	  (void) or_unpack_value (reply_data, &unpacked);
-	  error = pr_clone_value (&unpacked, key);
+	  error = or_unpack_value (reply_data, &unpacked) != NULL ? pr_clone_value (&unpacked, key) : er_errid ();
 	  pr_clear_value (&unpacked);
 	}
     }
@@ -10238,7 +10267,10 @@ btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
 
   if (buffer != NULL)
     {
-      (void) or_unpack_value (buffer, key);
+      if (or_unpack_value (buffer, key) == NULL)
+	{
+	  error = er_errid ();
+	}
       free (buffer);
     }
   return error;
@@ -12620,6 +12652,12 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 	if (data_reply_size > 0)
 	  {
 	    unpacker.unpack_all (result, out_args);
+	    if (unpacker.has_error ())
+	      {
+		pr_clear_value_vector (out_args);
+		free_and_init (data_reply);
+		return er_errid ();
+	      }
 	  }
       }
     else
@@ -12687,7 +12725,8 @@ error:
 	    err_msg.assign (er_msg ());
 	  }
 
-	if (req_error != ER_SM_INVALID_METHOD_ENV)	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	if (req_error != ER_SM_INVALID_METHOD_ENV	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	    && req_error != ER_OUT_OF_VIRTUAL_MEMORY)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	    req_error = ER_SP_EXECUTE_ERROR;
@@ -12708,6 +12747,11 @@ error:
     {
       db_make_null (&result);
       unpacker.unpack_all (result, out_args);
+      if (unpacker.has_error ())
+	{
+	  pr_clear_value_vector (out_args);
+	  req_error = er_errid ();
+	}
     }
   else
     {

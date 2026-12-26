@@ -1878,8 +1878,9 @@
 #define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1454
 
 #define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1455
+#define ER_RUNTIME_MEMORY_LIMIT_NOT_FIT             -1456
 
-#define ER_LAST_ERROR                               -1456
+#define ER_LAST_ERROR                               -1457
 
 /*
  * CAUTION!

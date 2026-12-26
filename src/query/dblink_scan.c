@@ -523,6 +523,10 @@ dblink_bind_dbval_to_param (int conn_handle, int stmt_handle, int param_index, D
       a_type = CCI_A_TYPE_STR;
       u_type = CCI_U_TYPE_JSON;
       json_body = db_get_json_raw_body (dbval);
+      if (json_body == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
       value = (void *) json_body;
       break;
     case DB_TYPE_SHORT:

@@ -367,10 +367,11 @@ void db_value_printer::describe_value (const db_value *value)
 
 	case DB_TYPE_JSON:
 	{
+	  cubmem::no_refusal scope (SIZE_MAX);
 	  char *json_body = db_get_json_raw_body (value);
 
 	  m_buf ("json '");
-	  for (const char *c = json_body; *c != '\0'; c++)
+	  for (const char *c = json_body; c != NULL && *c != '\0'; c++)
 	    {
 	      if (*c == '\'')
 		{
@@ -612,10 +613,16 @@ void db_value_printer::describe_data (const db_value *value)
       break;
 
     case DB_TYPE_JSON:
+    {
+      cubmem::no_refusal scope (SIZE_MAX);
       json_body = db_get_json_raw_body (value);
-      m_buf ("%s", json_body);
-      db_private_free (NULL, json_body);
-      break;
+      if (json_body != NULL)
+	{
+	  m_buf ("%s", json_body);
+	  db_private_free (NULL, json_body);
+	}
+    }
+    break;
 
     case DB_TYPE_MIDXKEY:
       midxkey = db_get_midxkey (value);

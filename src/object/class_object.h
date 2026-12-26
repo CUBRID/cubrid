@@ -1091,6 +1091,7 @@ extern int classobj_add_template_reference (SM_TEMPLATE * template_ptr, MOP obj)
 /* Class */
 extern SM_CLASS *classobj_make_class (const char *name);
 extern void classobj_free_class (SM_CLASS * class_);
+extern void classobj_detach_class (SM_CLASS * class_);
 extern int classobj_class_size (SM_CLASS * class_);
 
 extern int classobj_install_template (SM_CLASS * class_, SM_TEMPLATE * flat, int saverep);

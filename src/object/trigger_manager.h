@@ -389,6 +389,7 @@ extern TR_SCHEMA_CACHE *tr_copy_schema_cache (TR_SCHEMA_CACHE * cache, MOP filte
 extern int tr_merge_schema_cache (TR_SCHEMA_CACHE * destination, TR_SCHEMA_CACHE * source);
 extern int tr_empty_schema_cache (TR_SCHEMA_CACHE * cache);
 extern void tr_free_schema_cache (TR_SCHEMA_CACHE * cache);
+extern void tr_unlink_schema_cache (TR_SCHEMA_CACHE * cache);
 
 extern int tr_get_cache_objects (TR_SCHEMA_CACHE * cache, DB_OBJLIST ** list);
 extern int tr_validate_schema_cache (TR_SCHEMA_CACHE * cache, MOP class_mop);

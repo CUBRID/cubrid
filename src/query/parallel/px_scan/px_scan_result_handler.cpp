@@ -40,10 +40,12 @@
 #include "numeric_opfunc.h"	// SUM_ACC word accumulator
 #include "object_domain.h"
 #include "query_executor.h"
+#include "query_manager.h"
 #include "binaryheap.h"
 #include "px_scan_trace_handler.hpp"
 #include "px_worker_manager.hpp"
 #include "query_hash_join.h"
+#include "scope_exit.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -79,6 +81,17 @@ namespace parallel_scan
 	  }
       }
     return false;
+  }
+
+  template <RESULT_TYPE result_type>
+  void result_handler<result_type>::reserve_results ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	m_.writer_results.reserve (m_parallelism);
+	m_.hgby_results.reserve (m_parallelism);
+	m_.build_workers.reserve (m_parallelism);
+      }
   }
 
   template <RESULT_TYPE result_type>
@@ -336,6 +349,10 @@ namespace parallel_scan
 	    }
 	  list_id = qfile_open_list (thread_p, &type_list, NULL, m_query_id,
 				     QFILE_FLAG_ALL | QFILE_FLAG_NO_MEMBUF | XASL_LIST_BACKWARD_FLAG (curr_xasl), NULL);
+	  if (type_list.domp != nullptr)
+	    {
+	      db_private_free_and_init (thread_p, type_list.domp);
+	    }
 	  if (!list_id)
 	    {
 	      m_err_messages_p->move_top_error_message_to_this();
@@ -344,10 +361,6 @@ namespace parallel_scan
 	    }
 	  m_.writer_results.push_back (list_id);
 	  tl.writer_result_p = list_id;
-	  if (type_list.domp != nullptr)
-	    {
-	      db_private_free_and_init (thread_p, type_list.domp);
-	    }
 	  if (m_.instnum_mode == parallel_scan::instnum_mode::ATOMIC_DRAW && !m_.instnum_draw.limit_resolved)
 	    {
 	      /* resolve the rhs once under the mutex; all workers carry the same host variables. */
@@ -411,6 +424,12 @@ namespace parallel_scan
 	  {
 	    if (qexec_setup_topn_proc (thread_p, curr_xasl, vd) != NO_ERROR)
 	      {
+		if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		  {
+		    m_err_messages_p->move_top_error_message_to_this();
+		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		    return;
+		  }
 		/* clear stale error so subsequent worker handling reports its own. */
 		er_clear ();
 		assert (curr_xasl->topn_items == nullptr);
@@ -1390,6 +1409,14 @@ namespace parallel_scan
       }
   }
 
+  buildvalue_partial_entry::buildvalue_partial_entry ()
+  {
+    memset (&sum_acc, 0, sizeof (sum_acc));
+    db_make_null (&value);
+    db_make_null (&value2);
+    QFILE_CLEAR_LIST_ID (&list_id);
+  }
+
   result_handler<RESULT_TYPE::BUILDVALUE_OPT>::result_handler (QUERY_ID query_id, interrupt *interrupt_p,
       err_messages_with_lock *err_messages_p, int parallelism, AGGREGATE_TYPE *orig_agg_list)
   {
@@ -1399,10 +1426,12 @@ namespace parallel_scan
     m_interrupt_p = interrupt_p;
     m_err_messages_p = err_messages_p;
     m_orig_agg_list = orig_agg_list;
+    m_qctx = nullptr;
   }
 
   void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::read_initialize (THREAD_ENTRY *thread_p)
   {
+    m_qctx = qmgr_get_query_ctx (thread_p, m_query_id);
     for (AGGREGATE_TYPE *orig_agg_p = m_orig_agg_list; orig_agg_p != NULL; orig_agg_p = orig_agg_p->next)
       {
 	/* the leader's COUNT has its BIGINT accumulator domain from its setup before the scan */
@@ -1413,242 +1442,174 @@ namespace parallel_scan
       }
   }
 
-  /* Move an accumulator value's buffer between the coordinator's private heap and heap 0
-   * (malloc), or release it on heap 0. Worker merges force the private heap to 0, so the original
-   * accumulator must sit on heap 0 while workers are alive and back on the coordinator heap once
-   * they are gone; otherwise the buffer is released by the wrong allocator. A partitioned scan
-   * runs one pass per partition, so this happens on every pass.
-   * Runs on the coordinator thread with its own private heap active, while no worker can reach
-   * the value. */
-  static int rehome_agg_value (THREAD_ENTRY *thread_p, DB_VALUE *value, agg_rehome_dir dir)
+  void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::clear_partial_entry (THREAD_ENTRY *thread_p,
+      buildvalue_partial_entry &entry)
   {
-    if (value == NULL || DB_IS_NULL (value))
+    HL_HEAPID saved_heap = (m_qctx == nullptr) ? db_change_private_heap (thread_p, 0) : 0;
+    if (entry.has_list_id)
       {
-	return NO_ERROR;
+	qfile_destroy_list (thread_p, &entry.list_id);
+	entry.has_list_id = false;
       }
-
-    if (dir == agg_rehome_dir::DISCARD)
+    if (!DB_IS_NULL (&entry.value))
       {
-	HL_HEAPID coord_heap = db_change_private_heap (thread_p, 0);
-	pr_clear_value (value);
-	db_change_private_heap (thread_p, coord_heap);
-	return NO_ERROR;
+	pr_clear_value (&entry.value);
       }
-
-    DB_VALUE tmp;
-    db_make_null (&tmp);
-
-    /* clone on the destination heap */
-    bool to_heap0 = (dir == agg_rehome_dir::BORROW);
-    HL_HEAPID coord_heap = db_change_private_heap (thread_p, 0);
-    if (!to_heap0)
+    if (!DB_IS_NULL (&entry.value2))
       {
-	db_change_private_heap (thread_p, coord_heap);
+	pr_clear_value (&entry.value2);
       }
-
-    int error = pr_clone_value (value, &tmp);
-    if (error == NO_ERROR && DB_IS_NULL (&tmp))
+    entry.has_data = false;
+    if (m_qctx == nullptr)
       {
-	/* pr_clone_value () swallows the setval error: value is not NULL here, so a NULL clone means
-	 * the allocation on the destination heap failed and tmp was left domain-initialized. */
-	error = er_errid ();
-	if (error == NO_ERROR)
-	  {
-	    assert (false);
-	    error = ER_FAILED;
-	  }
+	db_change_private_heap (thread_p, saved_heap);
       }
-
-    /* Release the old buffer on the source heap even when the clone failed: the query is failing
-     * and the value is not needed, but leaving it where the caller no longer expects it would be
-     * released by the wrong allocator during teardown. A NULL clone owns nothing on any heap. */
-    db_change_private_heap (thread_p, to_heap0 ? coord_heap : 0);
-    pr_clear_value (value);
-    *value = tmp;
-    db_change_private_heap (thread_p, coord_heap);
-
-    return error;
   }
 
-  template <FUNC_CODE F>
-  SCAN_CODE result_handler<RESULT_TYPE::BUILDVALUE_OPT>::rehome_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p,
-      agg_rehome_dir dir)
+  void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::clear_partial_vec (THREAD_ENTRY *thread_p,
+      std::vector<buildvalue_partial_entry> &partials)
   {
-    /* COUNT_STAR already finalized upstream; COUNT needs curr_cnt→BIGINT, others need value clone. */
-    if constexpr (F == PT_COUNT_STAR)
+    for (buildvalue_partial_entry &entry : partials)
       {
-	return S_SUCCESS;
+	clear_partial_entry (thread_p, entry);
       }
-    else
+    partials.clear ();
+  }
+
+  void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::clear_worker_partials (THREAD_ENTRY *thread_p)
+  {
+    std::lock_guard<std::mutex> lock (m_partials_mutex);
+    for (auto &partials : m_worker_partials)
       {
-	if (xasl_aggregate_uses_list (orig_agg_p))
+	clear_partial_vec (thread_p, partials);
+      }
+    m_worker_partials.clear ();
+  }
+
+  SCAN_CODE result_handler<RESULT_TYPE::BUILDVALUE_OPT>::rehome_agg_list (THREAD_ENTRY *thread_p, agg_rehome_dir dir)
+  {
+    if (dir == agg_rehome_dir::DISCARD)
+      {
+	if (m_qctx != nullptr)
 	  {
-	    /* the result is produced later by qdata_finalize_aggregate_list from the connected list_id. The accumulator
-	     * value holds no result yet and value2 holds only metadata (the GROUP_CONCAT
-	     * separator), so they must not be re-homed here -- cloning value2 would leak
-	     * the separator buffer (mr_setval_char) on the transaction heap. */
-	    return S_SUCCESS;
+	    rtmem_qctx_adopt_detached_shards (m_qctx);
 	  }
-	if constexpr (F == PT_GROUP_CONCAT)
+	clear_worker_partials (thread_p);
+      }
+    return S_END;
+  }
+
+  bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::merge_partial_node (THREAD_ENTRY *thread_p,
+      AGGREGATE_TYPE *orig_agg_p, buildvalue_partial_entry &partial)
+  {
+    if (!partial.has_data)
+      {
+	return true;
+      }
+
+    if (partial.has_list_id)
+      {
+	if (orig_agg_p->function == PT_PERCENTILE_CONT || orig_agg_p->function == PT_PERCENTILE_DISC)
 	  {
-	    /* Non-order GROUP_CONCAT: re-home value only. value2 holds the separator
-	     * (metadata set on the main thread at init) and must NOT be re-homed --
-	     * cloning it leaks the separator buffer (mr_setval_char) on the txn heap. */
-	    /* the clone is sized to the string, and the freed buffer's address may come back */
-	    orig_agg_p->info.group_concat.capacity = 0;
-	    if (rehome_agg_value (thread_p, orig_agg_p->accumulator.value, dir) != NO_ERROR)
+	    orig_agg_p->info.percentile.cur_group_percentile = partial.percentile_ratio;
+	  }
+
+	if (orig_agg_p->list_id->tuple_cnt > 0)
+	  {
+	    QFILE_LIST_ID *list_id_p = (QFILE_LIST_ID *) malloc (sizeof (QFILE_LIST_ID));
+	    if (list_id_p == nullptr)
 	      {
-		return S_ERROR;
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			(size_t) sizeof (QFILE_LIST_ID));
+		return false;
 	      }
-	    return S_SUCCESS;
+	    if (qfile_copy_list_id (list_id_p, &partial.list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
+	      {
+		free_and_init (list_id_p);
+		return false;
+	      }
+	    er_clear ();
+	    if (qfile_connect_list (thread_p, orig_agg_p->list_id, list_id_p) != NO_ERROR)
+	      {
+		qfile_destroy_list (thread_p, list_id_p);
+		QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
+		qfile_clear_list_id (&partial.list_id);
+		partial.has_list_id = false;
+		return false;
+	      }
+	    qfile_clear_list_id (&partial.list_id);
+	    partial.has_list_id = false;
+	    return true;
 	  }
-	else if constexpr (F == PT_COUNT)
+
+	if (orig_agg_p->list_id->type_list.type_cnt > 0)
 	  {
-	    db_make_bigint (orig_agg_p->accumulator.value, (INT64) orig_agg_p->accumulator.curr_cnt);
-	    return S_SUCCESS;
-	  }
-	else if constexpr (F == PT_CUME_DIST || F == PT_PERCENT_RANK)
-	  {
-	    /* CUME_DIST / PERCENT_RANK: the final ratio is computed by
-	     * qdata_finalize_aggregate_list from the merged nlargers / curr_cnt counters.
-	     * accumulator.value holds no result yet, so do not re-home it here. */
-	    return S_SUCCESS;
+	    qfile_clear_list_id (orig_agg_p->list_id);
 	  }
 	else
 	  {
-	    if (rehome_agg_value (thread_p, orig_agg_p->accumulator.value, dir) != NO_ERROR)
-	      {
-		return S_ERROR;
-	      }
-	    /* value2 carries a real accumulated result only for STDDEV/VARIANCE (sum of
-	     * squares), so re-home it only for that family. */
-	    if constexpr (F == PT_STDDEV || F == PT_STDDEV_POP || F == PT_STDDEV_SAMP
-			  || F == PT_VARIANCE || F == PT_VAR_POP || F == PT_VAR_SAMP)
-	      {
-		if (rehome_agg_value (thread_p, orig_agg_p->accumulator.value2, dir) != NO_ERROR)
-		  {
-		    return S_ERROR;
-		  }
-	      }
-	    return S_SUCCESS;
+	    QFILE_CLEAR_LIST_ID (orig_agg_p->list_id);
 	  }
-      }
-  }
 
-  SCAN_CODE result_handler<RESULT_TYPE::BUILDVALUE_OPT>::rehome_dispatch (THREAD_ENTRY *thread_p,
-      AGGREGATE_TYPE *orig_agg_p, agg_rehome_dir dir)
-  {
-    SCAN_CODE rc;
-    switch (orig_agg_p->function)
-      {
-      case PT_COUNT_STAR:
-	rc = rehome_node<PT_COUNT_STAR> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_COUNT:
-	rc = rehome_node<PT_COUNT> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_MIN:
-	rc = rehome_node<PT_MIN> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_MAX:
-	rc = rehome_node<PT_MAX> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_SUM:
-	rc = rehome_node<PT_SUM> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_AVG:
-	rc = rehome_node<PT_AVG> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_STDDEV:
-	rc = rehome_node<PT_STDDEV> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_STDDEV_POP:
-	rc = rehome_node<PT_STDDEV_POP> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_STDDEV_SAMP:
-	rc = rehome_node<PT_STDDEV_SAMP> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_VARIANCE:
-	rc = rehome_node<PT_VARIANCE> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_VAR_POP:
-	rc = rehome_node<PT_VAR_POP> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_VAR_SAMP:
-	rc = rehome_node<PT_VAR_SAMP> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_AGG_BIT_AND:
-	rc = rehome_node<PT_AGG_BIT_AND> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_AGG_BIT_OR:
-	rc = rehome_node<PT_AGG_BIT_OR> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_AGG_BIT_XOR:
-	rc = rehome_node<PT_AGG_BIT_XOR> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_GROUP_CONCAT:
-	rc = rehome_node<PT_GROUP_CONCAT> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_MEDIAN:
-	rc = rehome_node<PT_MEDIAN> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_PERCENTILE_CONT:
-	rc = rehome_node<PT_PERCENTILE_CONT> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_PERCENTILE_DISC:
-	rc = rehome_node<PT_PERCENTILE_DISC> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_JSON_ARRAYAGG:
-	rc = rehome_node<PT_JSON_ARRAYAGG> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_JSON_OBJECTAGG:
-	rc = rehome_node<PT_JSON_OBJECTAGG> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_CUME_DIST:
-	rc = rehome_node<PT_CUME_DIST> (thread_p, orig_agg_p, dir);
-	break;
-      case PT_PERCENT_RANK:
-	rc = rehome_node<PT_PERCENT_RANK> (thread_p, orig_agg_p, dir);
-	break;
-      default:
-	assert (false);
-	rc = S_ERROR;
-	break;
-      }
-    return rc;
-  }
-
-  /* Re-home every accumulator in the original aggregate list. All three directions walk the same
-   * per-function dispatch, so what is borrowed before the workers start is exactly what is
-   * restored -- or discarded -- afterwards, and a value the merge never owned is never touched.
-   * See rehome_agg_value() for the heap-ownership contract.
-   * A failed move (allocation on the destination heap) leaves the earlier nodes on the destination
-   * heap and the failing node NULL, so they are moved back before returning: the caller only sees
-   * a list that is wholly on the heap it started from and can unwind without a heap switch. */
-  SCAN_CODE result_handler<RESULT_TYPE::BUILDVALUE_OPT>::rehome_agg_list (THREAD_ENTRY *thread_p, agg_rehome_dir dir)
-  {
-    for (AGGREGATE_TYPE *orig_agg_p = m_orig_agg_list; orig_agg_p != NULL; orig_agg_p = orig_agg_p->next)
-      {
-	if (rehome_dispatch (thread_p, orig_agg_p, dir) == S_ERROR)
+	if (qfile_copy_list_id (orig_agg_p->list_id, &partial.list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
 	  {
-	    /* DISCARD never fails, so the direction to undo is always a move. Undo up to and
-	     * including the failing node: its value is NULL and skipped, but for STDDEV/VARIANCE the
-	     * value may have moved before value2 failed. Best effort -- a node that fails to move back
-	     * is left NULL, which owns nothing on either heap. */
-	    assert (dir != agg_rehome_dir::DISCARD);
-	    agg_rehome_dir undo = (dir == agg_rehome_dir::BORROW) ? agg_rehome_dir::RESTORE : agg_rehome_dir::BORROW;
-	    for (AGGREGATE_TYPE *undo_p = m_orig_agg_list; undo_p != NULL; undo_p = undo_p->next)
-	      {
-		(void) rehome_dispatch (thread_p, undo_p, undo);
-		if (undo_p == orig_agg_p)
-		  {
-		    break;
-		  }
-	      }
-	    return S_ERROR;
+	    return false;
 	  }
+	qfile_clear_list_id (&partial.list_id);
+	partial.has_list_id = false;
+	return true;
       }
-    return S_END;
+
+    if (orig_agg_p->function == PT_COUNT_STAR || orig_agg_p->function == PT_COUNT)
+      {
+	orig_agg_p->accumulator.curr_cnt += partial.curr_cnt;
+	return true;
+      }
+
+    if (orig_agg_p->function == PT_CUME_DIST || orig_agg_p->function == PT_PERCENT_RANK)
+      {
+	orig_agg_p->info.dist_percent.nlargers += partial.nlargers;
+	orig_agg_p->accumulator.curr_cnt += partial.curr_cnt;
+	return true;
+      }
+
+    if (orig_agg_p->function == PT_GROUP_CONCAT)
+      {
+	if (orig_agg_p->accumulator.curr_cnt > 0)
+	  {
+	    if (qdata_group_concat_value (thread_p, NULL, orig_agg_p, &partial.value) != NO_ERROR)
+	      {
+		return false;
+	      }
+	  }
+	else
+	  {
+	    orig_agg_p->info.group_concat.capacity = 0;
+	    if (pr_clone_value (&partial.value, orig_agg_p->accumulator.value) != NO_ERROR)
+	      {
+		return false;
+	      }
+	  }
+	orig_agg_p->accumulator.curr_cnt += partial.curr_cnt;
+	return true;
+      }
+
+    /* Non-list aggregates merged directly on the coordinator's own private heap. */
+    AGGREGATE_ACCUMULATOR tmp_acc;
+    memset (&tmp_acc, 0, sizeof (tmp_acc));
+    tmp_acc.value = &partial.value;
+    tmp_acc.value2 = &partial.value2;
+    tmp_acc.curr_cnt = partial.curr_cnt;
+    tmp_acc.sum_acc = partial.sum_acc;
+
+    if (qdata_aggregate_accumulator_to_accumulator (thread_p, &orig_agg_p->accumulator,
+	&orig_agg_p->accumulator_domain, orig_agg_p->function,
+	orig_agg_p->domain, &tmp_acc) != NO_ERROR)
+      {
+	return false;
+      }
+
+    return true;
   }
 
   SCAN_CODE result_handler<RESULT_TYPE::BUILDVALUE_OPT>::read (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *dest)
@@ -1658,27 +1619,54 @@ namespace parallel_scan
       {
 	m_result_cv.wait_for (lock, std::chrono::microseconds (50));
       }
+    lock.unlock ();
 
-    if (m_interrupt_p->get_code() != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+    /* O(1) shard ownership transfer: all workers detached before signal_worker_done (),
+     * so adopting their query_ctx shards lets the coordinator free partial values locally. */
+    if (m_qctx != nullptr)
       {
-	/* Release what the merge allocated on heap 0, and nothing else. A blanket clear would also
-	 * release accumulator.value2 of GROUP_CONCAT, which is not a merge result but the separator
-	 * unpacked from the XASL: it is owned by another heap, and for a cached XASL clone it has to
-	 * survive until decache (qexec_clear_agg_list skips it while clear_value2_at_clone_decache
-	 * is set). */
-	(void) rehome_agg_list (thread_p, agg_rehome_dir::DISCARD);
+	rtmem_qctx_adopt_detached_shards (m_qctx);
+      }
+
+    if (m_interrupt_p->get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+      {
+	clear_worker_partials (thread_p);
 	return S_ERROR;
       }
 
-    if (rehome_agg_list (thread_p, agg_rehome_dir::RESTORE) == S_ERROR)
+    bool merge_ok = true;
+    {
+      std::lock_guard<std::mutex> plock (m_partials_mutex);
+      for (auto &partials : m_worker_partials)
+	{
+	  size_t idx = 0;
+	  for (AGGREGATE_TYPE *orig_agg_p = m_orig_agg_list;
+	       orig_agg_p != NULL && idx < partials.size () && merge_ok;
+	       orig_agg_p = orig_agg_p->next, idx++)
+	    {
+	      if (!merge_partial_node (thread_p, orig_agg_p, partials[idx]))
+		{
+		  merge_ok = false;
+		}
+	    }
+	  clear_partial_vec (thread_p, partials);
+	}
+      m_worker_partials.clear ();
+    }
+
+    if (!merge_ok)
       {
 	return S_ERROR;
       }
 
-    /* read_initialize () and the worker merge leave the lists closed, but a partitioned scan may scan its next
-     * partition serially on this thread and append to them. */
     for (AGGREGATE_TYPE *orig_agg_p = m_orig_agg_list; orig_agg_p != NULL; orig_agg_p = orig_agg_p->next)
       {
+	if (orig_agg_p->function == PT_COUNT && orig_agg_p->option != Q_DISTINCT)
+	  {
+	    db_make_bigint (orig_agg_p->accumulator.value, (INT64) orig_agg_p->accumulator.curr_cnt);
+	  }
+	/* read_initialize () and the merge leave the lists closed, but a partitioned scan may scan its next
+	 * partition serially on this thread and append to them. */
 	if (orig_agg_p->list_id != nullptr && orig_agg_p->list_id->tuple_cnt > 0
 	    && qfile_reopen_list_as_append_mode (thread_p, orig_agg_p->list_id) != NO_ERROR)
 	  {
@@ -1691,6 +1679,14 @@ namespace parallel_scan
 
   void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::read_finalize (THREAD_ENTRY *thread_p)
   {
+    if (!m_worker_partials.empty ())
+      {
+	if (m_qctx != nullptr)
+	  {
+	    rtmem_qctx_adopt_detached_shards (m_qctx);
+	  }
+	clear_worker_partials (thread_p);
+      }
   }
 
   bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::open_worker_list (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node)
@@ -1701,13 +1697,14 @@ namespace parallel_scan
     type_list.type_cnt = 1;
     type_list.domp = &domain;
 
-    agg_node->list_id = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
-    if (agg_node->list_id == nullptr)
+    QFILE_LIST_ID *opened = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
+    if (opened == nullptr)
       {
 	m_err_messages_p->move_top_error_message_to_this ();
 	m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 	return false;
       }
+    agg_node->list_id = opened;
     return true;
   }
 
@@ -2163,10 +2160,6 @@ namespace parallel_scan
 	    JSON_DOC *json_null_doc = db_json_allocate_doc ();
 	    if (json_null_doc == nullptr)
 	      {
-		/* db_json_allocate_doc goes through the noexcept allocator and returns NULL
-		 * on OOM without setting an error; db_make_json would otherwise wrap the
-		 * NULL document into a non-NULL DB_VALUE and crash the accumulate call. */
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
 		m_err_messages_p->move_top_error_message_to_this ();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		return false;
@@ -2301,10 +2294,6 @@ namespace parallel_scan
 		JSON_DOC *json_null_doc = db_json_allocate_doc ();
 		if (json_null_doc == nullptr)
 		  {
-		    /* db_json_allocate_doc goes through the noexcept allocator and returns NULL
-		     * on OOM without setting an error; db_make_json would otherwise wrap the
-		     * NULL document into a non-NULL DB_VALUE and crash the accumulate call. */
-		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
 		    m_err_messages_p->move_top_error_message_to_this ();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		    return false;
@@ -2405,273 +2394,212 @@ namespace parallel_scan
       }
     return true;
   }
-  /* connect the worker's list to the list of the main aggregate, which qdata_finalize_aggregate_list () sorts and reads */
-  void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::merge_worker_list (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p,
-      AGGREGATE_TYPE *cur_agg_p)
-  {
-    qfile_close_list (thread_p, cur_agg_p->list_id);
-    if (cur_agg_p->list_id->tuple_cnt == 0)
-      {
-	qfile_destroy_list (thread_p, cur_agg_p->list_id);
-	return;
-      }
-
-    /* Propagate the percentile ratio (set per-row on the worker clone) to the main agg
-     * so qdata_aggregate_interpolation uses the correct value. Only a worker that
-     * processed rows (tuple_cnt > 0) has a valid ratio. */
-    if (orig_agg_p->function == PT_PERCENTILE_CONT || orig_agg_p->function == PT_PERCENTILE_DISC)
-      {
-	orig_agg_p->info.percentile.cur_group_percentile = cur_agg_p->info.percentile.cur_group_percentile;
-      }
-
-    if (orig_agg_p->list_id->tuple_cnt > 0)
-      {
-	QFILE_LIST_ID *list_id_p = (QFILE_LIST_ID *) malloc (sizeof (QFILE_LIST_ID));
-	if (list_id_p == nullptr)
-	  {
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) sizeof (QFILE_LIST_ID));
-	    m_err_messages_p->move_top_error_message_to_this ();
-	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	    qfile_destroy_list (thread_p, cur_agg_p->list_id);
-	    return;
-	  }
-	if (qfile_copy_list_id (list_id_p, cur_agg_p->list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
-	  {
-	    free_and_init (list_id_p);
-	    m_err_messages_p->move_top_error_message_to_this ();
-	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	    qfile_destroy_list (thread_p, cur_agg_p->list_id);
-	    return;
-	  }
-	er_clear ();
-	if (qfile_connect_list (thread_p, orig_agg_p->list_id, list_id_p) != NO_ERROR)
-	  {
-	    m_err_messages_p->move_top_error_message_to_this ();
-	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	    /* the copy is counted in m_qlist_count and holds the worker's temp file, which nothing else destroys:
-	     * the clear of cur_agg_p->list_id below only drops the descriptor */
-	    qfile_destroy_list (thread_p, list_id_p);
-	    QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
-	  }
-	qfile_clear_list_id (cur_agg_p->list_id);
-	return;
-      }
-
-    if (orig_agg_p->list_id->type_list.type_cnt > 0)
-      {
-	qfile_clear_list_id (orig_agg_p->list_id);
-      }
-    else
-      {
-	QFILE_CLEAR_LIST_ID (orig_agg_p->list_id);
-      }
-    if (qfile_copy_list_id (orig_agg_p->list_id, cur_agg_p->list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
-      {
-	m_err_messages_p->move_top_error_message_to_this ();
-	m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-      }
-    qfile_clear_list_id (cur_agg_p->list_id);
-  }
-
-  template <FUNC_CODE F>
-  void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::finalize_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p,
-      AGGREGATE_TYPE *cur_agg_p)
-  {
-    if constexpr (F == PT_COUNT_STAR)
-      {
-	orig_agg_p->accumulator.curr_cnt += cur_agg_p->accumulator.curr_cnt;
-	cur_agg_p->accumulator.curr_cnt = 0;
-	return;
-      }
-
-    if (xasl_aggregate_uses_list (orig_agg_p))
-      {
-	merge_worker_list (thread_p, orig_agg_p, cur_agg_p);
-	return;
-      }
-
-    if constexpr (F == PT_GROUP_CONCAT)
-      {
-	/* GROUP_CONCAT (no ORDER BY): merge partial strings from worker into main */
-	if (cur_agg_p->accumulator.curr_cnt > 0)
-	  {
-	    HL_HEAPID prev_heap_id = db_change_private_heap (thread_p, 0);
-	    if (orig_agg_p->accumulator.curr_cnt > 0)
-	      {
-		if (qdata_group_concat_value (thread_p, tl_vd, orig_agg_p,
-					      cur_agg_p->accumulator.value) != NO_ERROR)
-		  {
-		    db_change_private_heap (thread_p, prev_heap_id);
-		    m_err_messages_p->move_top_error_message_to_this ();
-		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    return;
-		  }
-	      }
-	    else
-	      {
-		orig_agg_p->info.group_concat.capacity = 0;
-		if (pr_clone_value (cur_agg_p->accumulator.value, orig_agg_p->accumulator.value) != NO_ERROR)
-		  {
-		    db_change_private_heap (thread_p, prev_heap_id);
-		    m_err_messages_p->move_top_error_message_to_this ();
-		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    return;
-		  }
-	      }
-	    orig_agg_p->accumulator.curr_cnt += cur_agg_p->accumulator.curr_cnt;
-	    db_change_private_heap (thread_p, prev_heap_id);
-	  }
-	return;
-      }
-    else if constexpr (F == PT_COUNT)
-      {
-	orig_agg_p->accumulator.curr_cnt += cur_agg_p->accumulator.curr_cnt;
-	cur_agg_p->accumulator.curr_cnt = 0;
-	return;
-      }
-    else if constexpr (F == PT_CUME_DIST || F == PT_PERCENT_RANK)
-      {
-	/* CUME_DIST / PERCENT_RANK: sum the partial counters; qdata_finalize_aggregate_list
-	 * computes the final ratio from the merged nlargers / curr_cnt on the main agg. */
-	orig_agg_p->info.dist_percent.nlargers += cur_agg_p->info.dist_percent.nlargers;
-	orig_agg_p->accumulator.curr_cnt += cur_agg_p->accumulator.curr_cnt;
-	/* free the worker clone's const_array (the serial path frees it in finalize, which
-	 * does not run on the clone here). */
-	if (cur_agg_p->info.dist_percent.const_array != NULL)
-	  {
-	    db_private_free_and_init (thread_p, cur_agg_p->info.dist_percent.const_array);
-	    cur_agg_p->info.dist_percent.list_len = 0;
-	  }
-	return;
-      }
-    else
-      {
-	HL_HEAPID prev_heap_id = db_change_private_heap (thread_p, 0);
-	int err = qdata_aggregate_accumulator_to_accumulator (thread_p, &orig_agg_p->accumulator,
-		  &orig_agg_p->accumulator_domain, orig_agg_p->function, orig_agg_p->domain,
-		  &cur_agg_p->accumulator);
-	db_change_private_heap (thread_p, prev_heap_id);
-	if (err != NO_ERROR)
-	  {
-	    m_err_messages_p->move_top_error_message_to_this ();
-	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	  }
-	/* cur_agg_p accumulator cleanup is handled by qexec_clear_xasl on the cloned XASL. */
-	return;
-      }
-  }
-
   void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::write_finalize (THREAD_ENTRY *thread_p)
   {
-    {
-      std::lock_guard<std::mutex> lock (writer_results_mutex);
-      AGGREGATE_TYPE *orig_agg_p, *cur_agg_p = tl_xasl_p->proc.buildvalue.agg_list;
-      for (orig_agg_p = m_orig_agg_list; orig_agg_p != NULL; orig_agg_p = orig_agg_p->next)
-	{
-	  if (m_interrupt_p->get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
-	    {
-	      for (; cur_agg_p != NULL; cur_agg_p = cur_agg_p->next)
-		{
-		  if (xasl_aggregate_uses_list (cur_agg_p) && cur_agg_p->list_id != nullptr)
-		    {
-		      qfile_close_list (thread_p, cur_agg_p->list_id);
-		      qfile_destroy_list (thread_p, cur_agg_p->list_id);
-		    }
-		  if ((cur_agg_p->function == PT_CUME_DIST || cur_agg_p->function == PT_PERCENT_RANK)
-		      && cur_agg_p->info.dist_percent.const_array != NULL)
-		    {
-		      db_private_free_and_init (thread_p, cur_agg_p->info.dist_percent.const_array);
-		      cur_agg_p->info.dist_percent.list_len = 0;
-		    }
-		  /* The clone's accumulator values are released right after this by
-		   * qexec_clear_xasl () in task::finalize, which honours
-		   * clear_value_at_clone_decache / clear_value2_at_clone_decache. Releasing
-		   * them here as well aborted the server on an interrupted GROUP_CONCAT:
-		   * value2 is the separator that arrived with the clone, not something this
-		   * worker allocated, so freeing it here hands a foreign pointer to the
-		   * worker's allocator. */
-		}
-	      break;
-	    }
+    AGGREGATE_TYPE *cur_agg_p = tl_xasl_p->proc.buildvalue.agg_list;
 
-	  switch (orig_agg_p->function)
+    if (m_interrupt_p->get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+      {
+	for (; cur_agg_p != NULL; cur_agg_p = cur_agg_p->next)
+	  {
+	    if (xasl_aggregate_uses_list (cur_agg_p) && cur_agg_p->list_id != nullptr)
+	      {
+		qfile_close_list (thread_p, cur_agg_p->list_id);
+		qfile_destroy_list (thread_p, cur_agg_p->list_id);
+	      }
+	    if ((cur_agg_p->function == PT_CUME_DIST || cur_agg_p->function == PT_PERCENT_RANK)
+		&& cur_agg_p->info.dist_percent.const_array != NULL)
+	      {
+		db_private_free_and_init (thread_p, cur_agg_p->info.dist_percent.const_array);
+		cur_agg_p->info.dist_percent.list_len = 0;
+	      }
+	  }
+      }
+    else
+      {
+	std::vector<buildvalue_partial_entry> my_partials;
+	bool stash_ok = true;
+	if (m_qctx != nullptr)
+	  {
+	    rtmem_qctx_attach (m_qctx);
+	  }
+	/* Detach on every exit (including caught bad_alloc) before write_finalize () returns
+	 * so signal_worker_done () happens-after owner_tid == 0 for every worker shard. */
+	auto qctx_detach_guard = make_scope_exit ([this] ()
+	{
+	  if (m_qctx != nullptr)
 	    {
-	    case PT_COUNT_STAR:
-	      finalize_node<PT_COUNT_STAR> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_COUNT:
-	      finalize_node<PT_COUNT> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_MIN:
-	      finalize_node<PT_MIN> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_MAX:
-	      finalize_node<PT_MAX> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_SUM:
-	      finalize_node<PT_SUM> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_AVG:
-	      finalize_node<PT_AVG> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_STDDEV:
-	      finalize_node<PT_STDDEV> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_STDDEV_POP:
-	      finalize_node<PT_STDDEV_POP> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_STDDEV_SAMP:
-	      finalize_node<PT_STDDEV_SAMP> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_VARIANCE:
-	      finalize_node<PT_VARIANCE> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_VAR_POP:
-	      finalize_node<PT_VAR_POP> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_VAR_SAMP:
-	      finalize_node<PT_VAR_SAMP> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_AGG_BIT_AND:
-	      finalize_node<PT_AGG_BIT_AND> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_AGG_BIT_OR:
-	      finalize_node<PT_AGG_BIT_OR> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_AGG_BIT_XOR:
-	      finalize_node<PT_AGG_BIT_XOR> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_GROUP_CONCAT:
-	      finalize_node<PT_GROUP_CONCAT> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_MEDIAN:
-	      finalize_node<PT_MEDIAN> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_PERCENTILE_CONT:
-	      finalize_node<PT_PERCENTILE_CONT> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_PERCENTILE_DISC:
-	      finalize_node<PT_PERCENTILE_DISC> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_JSON_ARRAYAGG:
-	      finalize_node<PT_JSON_ARRAYAGG> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_JSON_OBJECTAGG:
-	      finalize_node<PT_JSON_OBJECTAGG> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_CUME_DIST:
-	      finalize_node<PT_CUME_DIST> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    case PT_PERCENT_RANK:
-	      finalize_node<PT_PERCENT_RANK> (thread_p, orig_agg_p, cur_agg_p);
-	      break;
-	    default:
-	      assert (false);
-	      break;
+	      rtmem_qctx_detach (m_qctx);
 	    }
-	  cur_agg_p = cur_agg_p->next;
-	}
-    }
+	});
+
+	for (AGGREGATE_TYPE *orig_agg_p = m_orig_agg_list;
+	     orig_agg_p != NULL && cur_agg_p != NULL;
+	     orig_agg_p = orig_agg_p->next, cur_agg_p = cur_agg_p->next)
+	  {
+	    buildvalue_partial_entry entry;
+	    FUNC_CODE func = orig_agg_p->function;
+
+	    if (!stash_ok)
+	      {
+		/* Clean up remaining worker lists / const_arrays on OOM */
+		if (xasl_aggregate_uses_list (orig_agg_p) && cur_agg_p->list_id != nullptr)
+		  {
+		    qfile_close_list (thread_p, cur_agg_p->list_id);
+		    qfile_destroy_list (thread_p, cur_agg_p->list_id);
+		  }
+		if ((func == PT_CUME_DIST || func == PT_PERCENT_RANK)
+		    && cur_agg_p->info.dist_percent.const_array != NULL)
+		  {
+		    db_private_free_and_init (thread_p, cur_agg_p->info.dist_percent.const_array);
+		    cur_agg_p->info.dist_percent.list_len = 0;
+		  }
+		continue;
+	      }
+
+	    if (xasl_aggregate_uses_list (orig_agg_p))
+	      {
+		qfile_close_list (thread_p, cur_agg_p->list_id);
+		if (cur_agg_p->list_id->tuple_cnt == 0)
+		  {
+		    qfile_destroy_list (thread_p, cur_agg_p->list_id);
+		  }
+		else
+		  {
+		    if (func == PT_PERCENTILE_CONT || func == PT_PERCENTILE_DISC)
+		      {
+			entry.percentile_ratio = cur_agg_p->info.percentile.cur_group_percentile;
+		      }
+		    if (qfile_copy_list_id (&entry.list_id, cur_agg_p->list_id, false,
+					    QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
+		      {
+			m_err_messages_p->move_top_error_message_to_this ();
+			m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+			qfile_destroy_list (thread_p, cur_agg_p->list_id);
+			stash_ok = false;
+		      }
+		    else
+		      {
+			qfile_clear_list_id (cur_agg_p->list_id);
+			entry.has_list_id = true;
+			entry.has_data = true;
+		      }
+		  }
+	      }
+	    else if (func == PT_COUNT_STAR || func == PT_COUNT)
+	      {
+		entry.curr_cnt = cur_agg_p->accumulator.curr_cnt;
+		cur_agg_p->accumulator.curr_cnt = 0;
+		entry.has_data = (entry.curr_cnt > 0);
+	      }
+	    else if (func == PT_CUME_DIST || func == PT_PERCENT_RANK)
+	      {
+		entry.nlargers = cur_agg_p->info.dist_percent.nlargers;
+		entry.curr_cnt = cur_agg_p->accumulator.curr_cnt;
+		entry.has_data = true;
+		if (cur_agg_p->info.dist_percent.const_array != NULL)
+		  {
+		    db_private_free_and_init (thread_p, cur_agg_p->info.dist_percent.const_array);
+		    cur_agg_p->info.dist_percent.list_len = 0;
+		  }
+	      }
+	    else if (cur_agg_p->accumulator.curr_cnt > 0)
+	      {
+		entry.curr_cnt = cur_agg_p->accumulator.curr_cnt;
+		entry.sum_acc = cur_agg_p->accumulator.sum_acc;
+		entry.has_data = true;
+
+		HL_HEAPID prev_heap = db_change_private_heap (thread_p,
+				      (m_qctx != nullptr) ? rtmem_qctx_to_heap_id (m_qctx) : 0);
+		if (cur_agg_p->accumulator.value != NULL && !DB_IS_NULL (cur_agg_p->accumulator.value))
+		  {
+		    int err = pr_clone_value (cur_agg_p->accumulator.value, &entry.value);
+		    if (err != NO_ERROR || DB_IS_NULL (&entry.value))
+		      {
+			if (er_errid () == NO_ERROR)
+			  {
+			    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+			  }
+			stash_ok = false;
+		      }
+		  }
+		if (stash_ok
+		    && (func == PT_STDDEV || func == PT_STDDEV_POP || func == PT_STDDEV_SAMP
+			|| func == PT_VARIANCE || func == PT_VAR_POP || func == PT_VAR_SAMP)
+		    && cur_agg_p->accumulator.value2 != NULL && !DB_IS_NULL (cur_agg_p->accumulator.value2))
+		  {
+		    int err = pr_clone_value (cur_agg_p->accumulator.value2, &entry.value2);
+		    if (err != NO_ERROR || DB_IS_NULL (&entry.value2))
+		      {
+			if (er_errid () == NO_ERROR)
+			  {
+			    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+			  }
+			stash_ok = false;
+		      }
+		  }
+		db_change_private_heap (thread_p, prev_heap);
+
+		if (!stash_ok)
+		  {
+		    if (!DB_IS_NULL (&entry.value))
+		      {
+			HL_HEAPID saved = (m_qctx == nullptr) ? db_change_private_heap (thread_p, 0) : 0;
+			pr_clear_value (&entry.value);
+			if (m_qctx == nullptr)
+			  {
+			    db_change_private_heap (thread_p, saved);
+			  }
+		      }
+		    m_err_messages_p->move_top_error_message_to_this ();
+		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		  }
+	      }
+
+	    if (stash_ok)
+	      {
+		try
+		  {
+		    my_partials.push_back (entry);
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    clear_partial_entry (thread_p, entry);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			    (size_t) sizeof (buildvalue_partial_entry));
+		    m_err_messages_p->move_top_error_message_to_this ();
+		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		    stash_ok = false;
+		  }
+	      }
+	  }
+
+	if (!stash_ok)
+	  {
+	    clear_partial_vec (thread_p, my_partials);
+	  }
+	if (stash_ok && !my_partials.empty ())
+	  {
+	    bool pub_ok = true;
+	    try
+	      {
+		std::lock_guard<std::mutex> lock (m_partials_mutex);
+		m_worker_partials.push_back (std::move (my_partials));
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		pub_ok = false;
+	      }
+	    if (!pub_ok)
+	      {
+		clear_partial_vec (thread_p, my_partials);
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			(size_t) sizeof (std::vector<buildvalue_partial_entry>));
+		m_err_messages_p->move_top_error_message_to_this ();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	      }
+	  }
+      }
 
     tl_outptr_list_p = nullptr;
     tl_agg_p = nullptr;

@@ -454,6 +454,7 @@ struct pgbuf_holder
   PGBUF_HOLDER *thrd_link;	/* the next BCB holder entry in the BCB holder list of thread */
   PGBUF_HOLDER *next_holder;	/* free BCB holder list of thread */
   PGBUF_HOLDER_STAT perf_stat;
+  bool is_new_page;		/* the thread allocated the page and has held it since */
 #if !defined(NDEBUG)
   char fixed_at[64 * 1024];
   int fixed_at_size;
@@ -2638,6 +2639,7 @@ try_again:
       assert (request_mode == PGBUF_LATCH_WRITE);
       CAST_BFPTR_TO_PGPTR (pgptr, bufptr);
       pgbuf_clear_page_contents (pgptr);
+      pgbuf_find_thrd_holder (thread_p, bufptr)->is_new_page = true;
     }
 
   /* In case of NO_ERROR, bufptr->mutex has been released. */
@@ -7021,6 +7023,7 @@ pgbuf_allocate_thrd_holder_entry (THREAD_ENTRY * thread_p)
     }
 
   holder->next_holder = NULL;	/* disconnect from free BCB holder list */
+  holder->is_new_page = false;
 
   /* connect the BCB holder entry at the head of thread's holder list */
   holder->thrd_link = thrd_holder_info->thrd_hold_list;
@@ -16635,6 +16638,30 @@ pgbuf_consistent_str (int consistent)
     }
 
   return consistent_str;
+}
+
+/*
+ * pgbuf_has_only_own_new_pages () - whether no other thread can wait for a page this thread holds
+ *
+ * True when it holds none, or only pages of temporary files that it allocated and has not let go since: the last page of
+ * the list it writes. No other thread knows such a page yet, and a flush passes by a page latched for writing. A page of a
+ * temporary file that is read may belong to a cached result, which other sessions read too.
+ */
+bool
+pgbuf_has_only_own_new_pages (THREAD_ENTRY * thread_p)
+{
+  if (thread_p->m_holder_anchor == NULL)
+    {
+      return true;
+    }
+  for (PGBUF_HOLDER * holder = thread_p->m_holder_anchor->thrd_hold_list; holder != NULL; holder = holder->thrd_link)
+    {
+      if (!holder->is_new_page || !pgbuf_is_temporary_volume (holder->bufptr->vpid.volid))
+	{
+	  return false;
+	}
+    }
+  return true;
 }
 
 /*

@@ -1093,6 +1093,10 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	  _er_log_debug (ARG_FILE_LINE, "net_server_request(): request %s\n", get_net_request_name (request));
 	}
 
+#if !defined (NDEBUG)
+      thread_p->work = cubthread::entry::work_info ();
+      thread_p->work.request = get_net_request_name (request);
+#endif
       thread_p->push_resource_tracks ();
 
       if (conn->invalidate_snapshot != 0)

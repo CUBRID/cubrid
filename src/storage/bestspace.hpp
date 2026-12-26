@@ -37,7 +37,6 @@
 #include <condition_variable>
 #include <mutex>
 #include <type_traits>
-#include <deque>
 
 namespace cubstorage
 {
@@ -78,6 +77,7 @@ namespace cubstorage
       static constexpr std::size_t L2_FANOUT = 8;
       static constexpr std::size_t ENTRIES_PER_SHARD = L3_FANOUT * L2_FANOUT;
       static constexpr std::size_t DEFAULT_SHARD_COUNT = 8;
+      static constexpr std::size_t MAX_SHARD_COUNT = 28;	// the upper limit of bestspace_shard_count
 
       enum class tier : std::int8_t
       {
@@ -337,6 +337,10 @@ namespace cubstorage
 			  std::uint16_t unfill_space, bestspace_map *map, bool map_inline, VPID *map_pages,
 			  std::size_t map_num_pages);
       ~bestspace ();
+      // false: no memory for the first shard, the bestspace cannot be used
+      bool has_first_shard () const;
+      // the bytes of this object, its map without the map's nodes, and its shards
+      std::size_t get_memory_size () const;
 
       int find (cubthread::entry &thread_ref, OID *class_oid, HFID *hfid, std::uint16_t size, bool is_newrec,
 		PGBUF_WATCHER &page_watcher);
@@ -455,7 +459,12 @@ namespace cubstorage
       std::size_t get_num_shards ();
 
     private:
-      std::deque<shard> m_shards;
+      // The first shard is made with the bestspace, another when an insert first comes to it: only while the shards
+      // before it are allocating, or when m_distributed_insert picks it. A null place is an empty shard to everyone
+      // else. A place is set once, by add_shard (), to a constructed shard, and keeps it as long as the bestspace lives:
+      // a pointer read from it needs no pin of its own
+      const std::size_t m_num_shards;
+      std::atomic<shard *> m_shards[MAX_SHARD_COUNT];
       bestspace_map *m_map;	// owned: freed with this object
       std::atomic<bool> m_absorbed;
       std::atomic<bool> m_orphan_suspect;
@@ -499,6 +508,11 @@ namespace cubstorage
       std::atomic<std::uint64_t> m_written_recs_sumlen;
 
       bool map_grow_page_slots ();	// under m_layout_mutex
+
+      shard *create_shard ();	// nullptr: out of memory (no error is set)
+      static void destroy_shard (shard *s);
+      shard *get_shard (std::size_t index) const;	// nullptr: not made yet
+      shard *add_shard (std::size_t index);	// the shard of the place, made if there is none; nullptr: out of memory
 
       int find_from_shards (cubthread::entry &thread_ref, OID *class_oid, HFID *hfid, std::size_t shard,
 			    std::uint16_t needed_size, std::uint16_t consume_size, std::size_t bias, bool is_newrec, PGBUF_WATCHER &page_watcher);
@@ -628,6 +642,9 @@ namespace cubstorage
 	bool refused;		// begin_work () refused the file meanwhile: end_quiesce () wakes the daemon
       };
       quiesced_file m_quiesced[MAX_QUIESCED];	// under m_mutex
+      // bytes destroy_entry () freed, not yet taken off the runtime memory: count_freed () does it without m_mutex, as
+      // it may look for the statements to stop
+      std::atomic<std::int64_t> m_freed_bytes;
       work *m_work;		// the background work in progress, under m_mutex
 
       alignas (64) std::atomic<uint64_t> m_generation;
@@ -640,6 +657,7 @@ namespace cubstorage
 
       void insert_entry (registry_entry *&head, registry_entry *entry);
       void destroy_entry (registry_entry *entry);
+      void count_freed ();
       void destroy_or_drop_entry (registry_entry *entry);	// under m_mutex
       void unpin_locked (registry_entry *entry);	// under m_mutex
       // under m_mutex

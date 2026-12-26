@@ -87,7 +87,7 @@ namespace cubpl
 
   struct pl_signature : public cubpacking::packable_object
   {
-    bool is_disposable;
+    bool is_disposable; /* false: kept with a cached XASL clone; set by the creator */
     int type; // PL_TYPE
     char *name;
     char *auth;
@@ -113,7 +113,7 @@ namespace cubpl
 
   struct pl_signature_array : public cubpacking::packable_object
   {
-    bool is_disposable;
+    bool is_disposable; /* false: kept with a cached XASL clone; set by the creator */
 
     int num_sigs;
     pl_signature *sigs;

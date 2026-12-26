@@ -52,6 +52,7 @@ static void test_leaks (void);
 static void test_amount (void);
 static void test_abort (void);
 static void test_csect (void);
+static void test_origin (void);
 
 int
 main (int, char **)
@@ -75,6 +76,7 @@ main (int, char **)
   test_amount ();
   test_abort ();
   test_csect ();
+  test_origin ();
 
   er_final (ER_ALL_FINAL);
 
@@ -423,4 +425,52 @@ test_csect (void)
     cst.stop ();
   }
   check_has_error ();
+}
+
+// where a resource was taken and what for
+void
+test_origin (void)
+{
+  const cubbase::resource_origin origin (ARG_FILE_LINE, __func__, "a purpose");
+
+  // a moved resource is the same resource under another name
+  {
+    test_restrack rt (DEFAULT_CT_ARGS);
+    rt.push_track ();
+    rt.increment (origin, 16, "kind", 0);
+    rt.move (0, 1, origin, 32);
+    rt.decrement (1);
+    rt.pop_track ();
+  }
+  check_no_error ();
+  // the old name is gone
+  {
+    test_restrack rt (DEFAULT_CT_ARGS);
+    rt.push_track ();
+    rt.increment (origin, 16, "kind", 0);
+    rt.move (0, 1, origin, 32);
+    rt.decrement (0);
+    rt.decrement (1);
+    rt.pop_track ();
+  }
+  check_has_error ();
+  // moving what is not tracked
+  {
+    test_restrack rt (DEFAULT_CT_ARGS);
+    rt.push_track ();
+    rt.move (0, 1, origin, 32);
+    rt.pop_track ();
+  }
+  check_has_error ();
+#if !defined (NDEBUG)
+  // the first caller counts while it lives
+  {
+    cubbase::restrack_caller outer (__FILE__, 1, __func__, "outer");
+    cubbase::restrack_caller inner (__FILE__, 2, __func__, "inner");
+    cubbase::restrack_set_error (cubbase::restrack_caller::get ().m_line != 1);
+  }
+  check_no_error ();
+  cubbase::restrack_set_error (cubbase::restrack_caller::get ().m_line != 0);
+  check_no_error ();
+#endif // !NDEBUG
 }

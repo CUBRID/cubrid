@@ -6757,7 +6757,12 @@ tzc_update_internal (const char *database_name)
   db_objlist_free (table_list);
   table_list = NULL;
 
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      printf ("Error while updating database %s\n", database_name);
+      goto free_resource_1;
+    }
   printf ("Finished updating database %s\n", database_name);
 
   printf ("Shutting down database %s...\n", database_name);

@@ -50,6 +50,7 @@
 #include "release_string.h"
 #include "perf_monitor.h"
 #include "transaction_cl.h"
+#include "work_space.h"
 #include "ddl_log.h"
 
 #include "cas.h"
@@ -3064,7 +3065,13 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
     {
       if (result != NULL)
 	{
-	  db_query_get_tuple_value (result, 0, ((DB_VALUE **) call_info->dbval_args)[0]);
+	  err_code = db_query_get_tuple_value (result, 0, ((DB_VALUE **) call_info->dbval_args)[0]);
+	  if (err_code != NO_ERROR)
+	    {
+	      db_query_end (result);
+	      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	      goto execute_error;
+	    }
 	}
       i++;
     }
@@ -3266,6 +3273,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 
       /* each query of the batch reports its own outcome */
       er_stmt_fail_next ();
+      ws_free_deferred_objects ();
 
       net_arg_get_str (&sql_stmt, &sql_size, argv[query_index]);
       cas_log_write_nonl (0, false, "batch %d : ", query_index + 1);
@@ -3372,9 +3380,6 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	  (void) db_query_set_copy_tplvalue (result, 0 /* peek */ );
 	}
 
-      net_buf_cp_byte (net_buf, stmt_type);
-      net_buf_cp_int (net_buf, res_count, NULL);
-
       db_make_null (&val);
       memset (&ins_oid, 0, sizeof (T_OBJECT));
 
@@ -3385,15 +3390,21 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	  dbobj_to_casobj (ins_obj_p, &ins_oid);
 	  db_value_clear (&val);
 	}
-      net_buf_cp_object (net_buf, &ins_oid);
 
       db_query_end (result);
       db_close_session (session);
+      session = NULL;
 
-      if (auto_commit_mode == TRUE)
+      /* before the reply: a query whose commit found no memory is rolled back */
+      if (auto_commit_mode == TRUE && db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
-	  db_commit_transaction ();
+	  goto batch_error;
 	}
+
+      net_buf_cp_byte (net_buf, stmt_type);
+      net_buf_cp_int (net_buf, res_count, NULL);
+      net_buf_cp_object (net_buf, &ins_oid);
+
       logddl_set_msg ("execute_batch %d%s", query_index + 1, auto_commit_mode == TRUE ? " auto_commit" : "");
       logddl_write ();
       continue;
@@ -3656,6 +3667,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 
       /* each row reports its own outcome */
       er_stmt_fail_next ();
+      ws_free_deferred_objects ();
 
       if (is_prepared == FALSE)
 	{
@@ -3797,16 +3809,17 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	  session = NULL;
 	}
 
+      /* before the reply: a row whose commit found no memory is rolled back */
+      if (srv_handle->auto_commit_mode == TRUE && db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  goto exec_db_error;
+	}
+
       net_buf_cp_int (net_buf, res_count, NULL);
       net_buf_cp_object (net_buf, &ins_oid);
 
       num_bind -= input_stride;
       first_value += input_stride;
-
-      if (srv_handle->auto_commit_mode == TRUE)
-	{
-	  db_commit_transaction ();
-	}
       continue;
 
     exec_db_error:
@@ -4427,8 +4440,13 @@ ux_col_get (DB_COLLECTION * col, char col_type, char ele_type, DB_DOMAIN * ele_d
     {
       for (i = 0; i < col_size; i++)
 	{
-	  if (db_col_get (col, i, &ele_val) < 0)
+	  int err_code = db_col_get (col, i, &ele_val);
+	  if (err_code < 0)
 	    {
+	      if (err_code == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  net_buf->err_code = CAS_ER_NO_MORE_MEMORY;	/* the reply becomes this error */
+		}
 	      db_make_null (&ele_val);
 	    }
 	  dbval_to_net_buf (&ele_val, net_buf, 1, 0, 0);
@@ -5921,11 +5939,17 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 
 	    if (type == CCI_U_TYPE_SEQUENCE)
 	      {
-		db_seq_insert (seq, seq_index++, &ele_val);
+		err_code = db_seq_insert (seq, seq_index++, &ele_val);
 	      }
 	    else
 	      {
-		db_set_add (set, &ele_val);
+		err_code = db_set_add (set, &ele_val);
+	      }
+	    if (err_code == ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+		db_value_clear (&ele_val);
+		db_set_free (seq != NULL ? seq : set);
+		return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	      }
 	  }
 
@@ -5997,7 +6021,12 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 
   if (desired_type == DB_TYPE_NULL || coercion_flag == FALSE)
     {
-      db_value_clone (&db_val, out_val);
+      err_code = db_value_clone (&db_val, out_val);
+      if (err_code < 0)
+	{
+	  db_value_clear (&db_val);
+	  return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	}
     }
   else
     {
@@ -6836,7 +6865,12 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
 	      {
 		for (i = 0; i < num_element; i++)
 		  {
-		    db_set_get (set, i, &(element[i]));
+		    if (db_set_get (set, i, &(element[i])) == ER_OUT_OF_VIRTUAL_MEMORY)
+		      {
+			net_buf->err_code = CAS_ER_NO_MORE_MEMORY;	/* the reply becomes this error */
+			err_flag = 1;
+			break;
+		      }
 		    set_dbtype = db_value_type (&(element[i]));
 		    charset = db_get_string_codeset (&(element[i]));
 		    if (i == 0 || cas_type == CCI_U_TYPE_NULL)
@@ -6937,6 +6971,11 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
 	int bytes_size = 0;
 
 	str = db_get_json_raw_body (val);
+	if (str == NULL)
+	  {
+	    net_buf->err_code = CAS_ER_NO_MORE_MEMORY;	/* the reply becomes this error */
+	    return 0;
+	  }
 	bytes_size = strlen (str);
 
 	/* no matter which column type is returned to client (JSON or STRING, depending on client version),

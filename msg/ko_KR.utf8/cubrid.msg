@@ -1611,7 +1611,9 @@ $ LOADDB
 
 1455 "%1$s"의 저장된 DEFAULT 식을 복원할 수 없습니다.
 
-1456 마지막 에러
+1456 질의가 쓰는 메모리의 한도(runtime_memory_limit)는 %1$zu 바이트입니다. 페이지 버퍼(data_buffer_size), 로그 버퍼(log_buffer_size), 플랜 캐시(max_plan_cache_entries)를 빼면 전체 %3$zu 바이트 중 %2$zu 바이트가 남습니다. 한도가 작으면 한도를 넘은 질의가 오류로 끝나고, 한도가 남은 메모리보다 크면 메모리가 부족해질 수 있으므로 위 파라미터를 줄이거나 runtime_memory_limit을 설정하십시오.
+
+1457 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):

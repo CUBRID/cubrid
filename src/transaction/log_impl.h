@@ -248,6 +248,29 @@ extern int db_Disable_modifications;
 
 #define MAX_NUM_EXEC_QUERY_HISTORY                      100
 
+/* What the event log of a lock wait or a deadlock can print of the bind values of a statement: the first bytes of each value
+ * and of all of them, not the values themselves. */
+#define LOG_BIND_VALUE_MAX_KEPT		1024
+#define LOG_BIND_STATEMENT_MAX_KEPT	(64 * 1024)
+
+/* One value, at a multiple of MAX_ALIGNMENT. A whole value (type DB_TYPE_NULL) is followed by its packed image, a cut
+ * string by its first bytes, and a longer value of another type by nothing. */
+typedef struct log_bind_value LOG_BIND_VALUE;
+struct log_bind_value
+{
+  int type;			/* DB_TYPE of a value that is not whole */
+  int codeset;			/* of a cut string */
+  int kept;			/* bytes that follow */
+  int full;			/* bytes of the value */
+};
+
+typedef struct log_bind_values LOG_BIND_VALUES;
+struct log_bind_values
+{
+  int count;			/* bind values of the statement */
+  int n_kept;			/* how many of them follow; of the others only the number is known */
+};
+
 /*CDC defines*/
 
 #define CDC_GET_TEMP_LOGPAGE(thread_p, process_lsa, log_page_p) \
@@ -596,6 +619,7 @@ struct log_tdes
   int append_repl_recidx;	/* index of append replication records */
   int fl_mark_repl_recidx;	/* index of flush marked replication record at first */
   struct log_repl *repl_records;	/* replication records */
+  struct log_prior_chunk *repl_chunks;	/* the data of those after the first ones, until the transaction ends */
   LOG_LSA repl_insert_lsa;	/* insert or mvcc update target lsa */
   LOG_LSA repl_update_lsa;	/* in-place update target lsa */
   LOG_LSA_QUEUE oos_insert_lsa_queue;	/* for oos replication log */
@@ -638,7 +662,10 @@ struct log_tdes
 
   /* bind values of executed queries in transaction */
   int num_exec_queries;
-  DB_VALUE_ARRAY bind_history[MAX_NUM_EXEC_QUERY_HISTORY];
+  LOG_BIND_VALUES *bind_history[MAX_NUM_EXEC_QUERY_HISTORY];	/* one block each; NULL: no values, or not kept */
+  INT64 bind_bytes;		/* of all blocks */
+  INT64 bind_bytes_counted;	/* the part that bind_account knows of */
+  struct rtmem_query_account *bind_account;	/* of the session, held while bind_bytes_counted > 0 */
 
   int num_log_records_written;	/* # of log records generated */
 
@@ -1327,6 +1354,7 @@ extern bool logtb_set_suppress_repl_on_transaction (THREAD_ENTRY * thread_p, int
 extern bool logtb_is_interrupted (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking);
 extern bool logtb_is_query_deadline_passed (const LOG_TDES * tdes, INT64 * now);
 extern bool logtb_is_interrupted_tran (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking, int tran_index);
+extern bool logtb_is_stop_requested (THREAD_ENTRY * thread_p);
 extern bool logtb_is_active (THREAD_ENTRY * thread_p, TRANID trid);
 extern bool logtb_is_current_active (THREAD_ENTRY * thread_p);
 extern void logtb_exec_begin (THREAD_ENTRY * thread_p);

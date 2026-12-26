@@ -39,6 +39,7 @@
 #include "heap_file.h"				/* heap_attrinfo_end */
 #include "file_manager.h"			/* file_get_num_user_pages */
 #include "system_parameter.h"			/* prm_get_integer_value */
+#include "runtime_memory.h"
 #include "thread_manager.hpp"			/* cubthread::system_core_count */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -1809,6 +1810,10 @@ namespace parallel_scan
 	}
       if (init_err != NO_ERROR)
 	{
+	  if constexpr (ST == SCAN_TYPE::INDEX)
+	    {
+	      m_input_handler->cleanup_keys (m_thread_p);
+	    }
 	  m_input_handler->~input_handler_t ();
 	  db_private_free_and_init (m_thread_p, m_input_handler);
 	  return ER_FAILED;
@@ -1877,9 +1882,12 @@ namespace parallel_scan
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
   int manager<result_type, ST>::start_tasks()
   {
+    assert (m_query_entry != nullptr && m_query_entry->qctx != nullptr);
+    rtmem_query_ctx_t *qctx = m_query_entry->qctx;
     for (int i = 0; i < m_parallelism; i++)
       {
-	task<result_type, ST> *task_p = (task<result_type, ST> *) malloc (sizeof (task<result_type, ST>));
+	task<result_type, ST> *task_p =
+		(task<result_type, ST> *) rtmem_qctx_alloc_for (qctx, sizeof (task<result_type, ST>), "task of a parallel scan");
 	if (task_p == nullptr)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (task<result_type, ST>));
@@ -1925,12 +1933,33 @@ namespace parallel_scan
 	 * instead of re-executing per worker. Every gather mode needs it, the row-by-row XASL_SNAPSHOT included: its
 	 * workers evaluate the scan predicate too, and a worker that finds no value re-executes the subquery
 	 * (CBRD-27588: NEXT_VALUE ran once per worker). */
-	m_pre_execution_info.capture_precomp_vals (m_xasl);
+	if (m_pre_execution_info.capture_precomp_vals (m_xasl) != NO_ERROR)
+	  {
+	    return S_ERROR;
+	  }
 	/* the CTEs the statement ran before this scan, whose results a subquery a worker runs again reads instead of
 	 * its clone's never-run copies (task::bind_cte_lists ()) */
 	if (m_orig_vd->xasl_state->xasl != nullptr)
 	  {
 	    m_pre_execution_info.capture_cte_lists (m_orig_vd->xasl_state->xasl);
+	  }
+
+	/* a worker adds one element to each of these when it starts or ends, where nothing catches a failed allocation */
+	try
+	  {
+	    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+	      {
+		m_result_handler->reserve_results ();
+	      }
+	    if (m_on_trace)
+	      {
+		m_trace_handler.m_stats.reserve (m_parallelism);
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, m_parallelism * sizeof (child_stats));
+	    return S_ERROR;
 	  }
 
 	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
@@ -2207,7 +2236,11 @@ namespace parallel_scan
 	m_worker_manager = nullptr;
       }
     err_code = merge_stats();
-    m_result_handler->read_finalize (m_thread_p);
+    if (m_result_handler != nullptr)
+      {
+	/* it is not there when reset () failed before open () made it again */
+	m_result_handler->read_finalize (m_thread_p);
+      }
     return err_code;
   }
 

@@ -388,6 +388,12 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
   MOP mop_p = jsp_find_stored_procedure (name, DB_AUTH_EXECUTE);
   if (mop_p == NULL)
     {
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the statement can find memory when it runs, and would run without the check */
+	  PT_ERRORc (parser, node, er_msg ());
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
       /* A missing procedure or EXECUTE privilege is reported when the statement runs. */
       er_clear ();
       return NO_ERROR;
@@ -474,7 +480,15 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
   db_value_clear (&args_val);
   if (unreadable)
     {
-      er_clear ();
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  PT_ERRORc (parser, node, er_msg ());
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      else
+	{
+	  er_clear ();
+	}
     }
 
   AU_RESTORE (save);
@@ -1191,9 +1205,9 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	      DB_VALUE &arg = args[i];
 	      DB_VALUE &out_arg = out_args[j++];
 
+	      /* moved, not copied: a copy can find no memory */
 	      db_value_clear (&arg);
-	      db_value_clone (&out_arg, &arg);
-	      db_value_clear (&out_arg);
+	      arg = out_arg;
 	    }
 	}
     }
@@ -1204,16 +1218,28 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
     {
       /* Save the method result and its domain */
       statement->etc = (void *) db_value_copy (&ret_value);
+      if (statement->etc == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	}
       statement = pt_bind_type_from_dbval (parser, statement, &ret_value);
 
       PT_NODE *into = statement->info.method_call.to_return_var;
 
       const char *into_label;
-      if (into != NULL && into->node_type == PT_NAME && (into_label = into->info.name.original) != NULL)
+      if (error == NO_ERROR && into != NULL && into->node_type == PT_NAME
+	  && (into_label = into->info.name.original) != NULL)
 	{
 	  /* create another DB_VALUE of the new instance for the label_table */
 	  DB_VALUE *ins_value = db_value_copy (&ret_value);
-	  error = pt_associate_label_with_value_check_reference (into_label, ins_value);
+	  if (ins_value == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	    }
+	  else
+	    {
+	      error = pt_associate_label_with_value_check_reference (into_label, ins_value);
+	    }
 	}
     }
 

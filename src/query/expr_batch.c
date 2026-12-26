@@ -69,6 +69,7 @@
 #include "fetch.h"
 #include "heap_file.h"
 #include "memory_alloc.h"
+#include "memory_private_allocator.hpp"
 #include "memory_hash.h"
 #include "numeric_opfunc.h"
 #include "object_primitive.h"
@@ -4578,6 +4579,8 @@ expr_batch_init (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
 
       if (col->max_bytes > 0)
 	{
+	  /* the rows go one by one without it, but a statement that was refused memory must fail */
+	  cubmem::no_refusal scope ((size_t) cap * (size_t) col->max_bytes);
 	  col->scratch = (char *) eb_arena_alloc (plan, (size_t) cap * (size_t) col->max_bytes);
 	  col->scratch_set = (unsigned char *) eb_arena_alloc (plan, (size_t) cap);
 	  if (col->scratch == NULL || col->scratch_set == NULL)

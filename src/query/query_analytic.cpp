@@ -289,7 +289,11 @@ qdata_evaluate_analytic_func (cubthread::entry *thread_p, ANALYTIC_TYPE *func_p,
 	  /* copy value if it's the first value OR if we're ignoring NULLs and we've only encountered NULL values so
 	   * far */
 	  (void) pr_clear_value (func_p->value);
-	  pr_clone_value (&dbval, func_p->value);
+	  error = pr_clone_value (&dbval, func_p->value);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
 	}
       break;
 
@@ -297,7 +301,11 @@ qdata_evaluate_analytic_func (cubthread::entry *thread_p, ANALYTIC_TYPE *func_p,
       if (!func_p->ignore_nulls || !DB_IS_NULL (&dbval))
 	{
 	  (void) pr_clear_value (func_p->value);
-	  pr_clone_value (&dbval, func_p->value);
+	  error = pr_clone_value (&dbval, func_p->value);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
 	}
       break;
 
@@ -306,7 +314,11 @@ qdata_evaluate_analytic_func (cubthread::entry *thread_p, ANALYTIC_TYPE *func_p,
     case PT_NTH_VALUE:
       /* just copy */
       (void) pr_clear_value (func_p->value);
-      pr_clone_value (&dbval, func_p->value);
+      error = pr_clone_value (&dbval, func_p->value);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
       break;
 
     case PT_MIN:
@@ -660,7 +672,11 @@ qdata_evaluate_analytic_func (cubthread::entry *thread_p, ANALYTIC_TYPE *func_p,
 	  goto exit;
 	}
 
-      pr_type_p->setval (func_p->value, opr_dbval_p, true);
+      error = pr_type_p->setval (func_p->value, opr_dbval_p, true);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
     }
 
   func_p->curr_cnt++;
@@ -774,6 +790,13 @@ qdata_finalize_analytic_func (cubthread::entry *thread_p, ANALYTIC_TYPE *func_p,
 	      while (true)
 		{
 		  scan_code = qfile_scan_list_next (thread_p, &scan_id, &tuple_record, PEEK);
+		  if (scan_code == S_ERROR)
+		    {
+		      qfile_close_scan (thread_p, &scan_id);
+		      qfile_close_list (thread_p, list_id_p);
+		      qfile_destroy_list (thread_p, list_id_p);
+		      return ER_FAILED;
+		    }
 		  if (scan_code != S_SUCCESS)
 		    {
 		      break;
@@ -875,7 +898,14 @@ qdata_finalize_analytic_func (cubthread::entry *thread_p, ANALYTIC_TYPE *func_p,
 			  tmp_pr_type->setval (func_p->value2, &sqr_val, true);
 			}
 
-		      tmp_pr_type->setval (func_p->value, &dbval, true);
+		      if (tmp_pr_type->setval (func_p->value, &dbval, true) != NO_ERROR)
+			{
+			  (void) pr_clear_value (&dbval);
+			  qfile_close_scan (thread_p, &scan_id);
+			  qfile_close_list (thread_p, list_id_p);
+			  qfile_destroy_list (thread_p, list_id_p);
+			  return ER_FAILED;
+			}
 		    }
 		  else
 		    {
@@ -953,7 +983,10 @@ qdata_finalize_analytic_func (cubthread::entry *thread_p, ANALYTIC_TYPE *func_p,
   if (is_same_group)
     {
       /* this is the end of a partition; save accumulator */
-      qdata_copy_db_value (&func_p->part_value, func_p->value);
+      if (!qdata_copy_db_value (&func_p->part_value, func_p->value))
+	{
+	  goto error;
+	}
     }
 
   /* compute averages */

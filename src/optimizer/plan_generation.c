@@ -3418,7 +3418,8 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
     }
   qo_hjoin_unmemoize_filter_target (xasl, probe_scan);
 
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
+  /* a constant that found no memory: the parser has the error */
+  assert (er_errid () == NO_ERROR || er_errid () == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 
 cleanup:
   if (build_val_pos != NULL)

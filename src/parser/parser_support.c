@@ -5608,15 +5608,11 @@ pt_rewrite_to_auto_param (PARSER_CONTEXT * parser, PT_NODE * value)
 
       /* Copy the DB_VALUE to parser->host_variables */
       host_var_val = parser->host_variables + host_var->info.host_var.index;
+      db_make_null (host_var_val);
       val = pt_value_to_db (parser, value);
-      /* TODO Is it ok to ignore errors here? */
-      if (val != NULL)
+      if (val != NULL && pr_clone_value (val, host_var_val) != NO_ERROR)
 	{
-	  (void) pr_clone_value (val, host_var_val);
-	}
-      else
-	{
-	  db_make_null (host_var_val);
+	  PT_ERRORc (parser, value, er_msg ());
 	}
     }
   parser_free_tree (parser, value);

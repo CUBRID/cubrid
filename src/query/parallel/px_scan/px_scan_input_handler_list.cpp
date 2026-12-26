@@ -93,6 +93,7 @@ namespace parallel_scan
   {
     out_page = nullptr;
     out_tfile = nullptr;
+    WORKMEM_PAY_GROWTH_DEBT (thread_p);
 
     while (true)
       {

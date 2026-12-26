@@ -55,23 +55,7 @@ LOG_PRIOR_LSA_LAST_APPEND_OFFSET ()
 static void log_prior_lsa_append_align ();
 static void log_prior_lsa_append_advance_when_doesnot_fit (size_t length);
 static void log_prior_lsa_append_add_align (size_t add);
-static int prior_lsa_gen_postpone_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LOG_RCVINDEX rcvindex,
-    LOG_DATA_ADDR *addr, int length, const char *data);
-static int prior_lsa_gen_dbout_redo_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LOG_RCVINDEX rcvindex,
-    int length, const char *data);
-static int prior_lsa_gen_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LOG_RECTYPE rec_type, int length,
-				 const char *data);
-static int prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node,
-    LOG_RCVINDEX rcvindex, LOG_DATA_ADDR *addr, int num_ucrumbs, const LOG_CRUMB *ucrumbs, int num_rcrumbs,
-    const LOG_CRUMB *rcrumbs, MVCCID explicit_mvccid);
-static int prior_lsa_gen_2pc_prepare_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, int gtran_length,
-    const char *gtran_data, int lock_length, const char *lock_data);
-static int prior_lsa_gen_end_chkpt_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, int tran_length,
-    const char *tran_data, int topop_length, const char *topop_data);
-static int prior_lsa_copy_undo_data_to_node (LOG_PRIOR_NODE *node, int length, const char *data);
-static int prior_lsa_copy_redo_data_to_node (LOG_PRIOR_NODE *node, int length, const char *data);
-static int prior_lsa_copy_undo_crumbs_to_node (LOG_PRIOR_NODE *node, int num_crumbs, const LOG_CRUMB *crumbs);
-static int prior_lsa_copy_redo_crumbs_to_node (LOG_PRIOR_NODE *node, int num_crumbs, const LOG_CRUMB *crumbs);
+static int prior_lsa_get_data_header_length (LOG_RECTYPE rec_type);
 static void prior_lsa_start_append (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LOG_TDES *tdes);
 static void prior_lsa_end_append (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node);
 static void prior_lsa_append_data (int length);
@@ -280,394 +264,160 @@ log_append_final_zip ()
 }
 
 /*
+ * prior_lsa_get_data_header_length - size of the data header of a record type; 0 when it has none
+ */
+static int
+prior_lsa_get_data_header_length (LOG_RECTYPE rec_type)
+{
+  switch (rec_type)
+    {
+    case LOG_MVCC_UNDO_DATA:
+      return sizeof (LOG_REC_MVCC_UNDO);
+    case LOG_UNDO_DATA:
+      return sizeof (LOG_REC_UNDO);
+    case LOG_MVCC_REDO_DATA:
+      return sizeof (LOG_REC_MVCC_REDO);
+    case LOG_REDO_DATA:
+    case LOG_POSTPONE:
+      return sizeof (LOG_REC_REDO);
+    case LOG_MVCC_UNDOREDO_DATA:
+    case LOG_MVCC_DIFF_UNDOREDO_DATA:
+      return sizeof (LOG_REC_MVCC_UNDOREDO);
+    case LOG_UNDOREDO_DATA:
+    case LOG_DIFF_UNDOREDO_DATA:
+      return sizeof (LOG_REC_UNDOREDO);
+    case LOG_DBEXTERN_REDO_DATA:
+      return sizeof (LOG_REC_DBOUT_REDO);
+    case LOG_2PC_PREPARE:
+      return sizeof (LOG_REC_2PC_PREPCOMMIT);
+    case LOG_2PC_START:
+      return sizeof (LOG_REC_2PC_START);
+    case LOG_END_CHKPT:
+      return sizeof (LOG_REC_CHKPT);
+    case LOG_RUN_POSTPONE:
+      return sizeof (LOG_REC_RUN_POSTPONE);
+    case LOG_COMPENSATE:
+      return sizeof (LOG_REC_COMPENSATE);
+    case LOG_DUMMY_HA_SERVER_STATE:
+      return sizeof (LOG_REC_HA_SERVER_STATE);
+    case LOG_DUMMY_WSET_LABEL:
+      return sizeof (LOG_REC_WSET_LABEL);
+    case LOG_SAVEPOINT:
+      return sizeof (LOG_REC_SAVEPT);
+    case LOG_COMMIT_WITH_POSTPONE:
+      return sizeof (LOG_REC_START_POSTPONE);
+    case LOG_COMMIT_WITH_POSTPONE_OBSOLETE:
+      return sizeof (LOG_REC_START_POSTPONE_OBSOLETE);
+    case LOG_SYSOP_START_POSTPONE:
+      return sizeof (LOG_REC_SYSOP_START_POSTPONE);
+    case LOG_COMMIT:
+    case LOG_ABORT:
+      return sizeof (LOG_REC_DONETIME);
+    case LOG_SYSOP_END:
+      return sizeof (LOG_REC_SYSOP_END);
+    case LOG_REPLICATION_DATA:
+    case LOG_REPLICATION_STATEMENT:
+      return sizeof (LOG_REC_REPLICATION);
+    case LOG_SUPPLEMENTAL_INFO:
+      return sizeof (LOG_REC_SUPPLEMENT);
+    default:
+      return 0;
+    }
+}
+
+/*
  * prior_lsa_alloc_and_copy_data -
  *
  * return: new node
  *
- *   rec_type(in):
- *   rcvindex(in):
- *   addr(in):
+ *   rec_type(in): any type but those of prior_lsa_alloc_and_copy_crumbs ()
+ *   rcvindex(in): of a postpone or an external redo
+ *   addr(in): of a postpone
  *   ulength(in):
  *   udata(in):
  *   rlength(in):
  *   rdata(in):
+ *   no_memory(in): what to do when there is no memory
  */
 LOG_PRIOR_NODE *
 prior_lsa_alloc_and_copy_data (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, LOG_RCVINDEX rcvindex,
-			       LOG_DATA_ADDR *addr, int ulength, const char *udata, int rlength, const char *rdata)
+			       LOG_DATA_ADDR *addr, int ulength, const char *udata, int rlength, const char *rdata,
+			       log_prior_no_memory no_memory)
 {
   LOG_PRIOR_NODE *node;
-  int error_code = NO_ERROR;
 
-  node = (LOG_PRIOR_NODE *) malloc (sizeof (LOG_PRIOR_NODE));
-  if (node == NULL)
+  if (LOG_IS_UNDO_RECORD_TYPE (rec_type) || LOG_IS_REDO_RECORD_TYPE (rec_type) || LOG_IS_UNDOREDO_RECORD_TYPE (rec_type))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_PRIOR_NODE));
-      return NULL;
-    }
-
-  node->log_header.type = rec_type;
-
-  node->tde_encrypted = false;
-  node->inflight_holder = NULL;
-
-  node->data_header_length = 0;
-  node->data_header = NULL;
-  node->ulength = 0;
-  node->udata = NULL;
-  node->rlength = 0;
-  node->rdata = NULL;
-  node->next = NULL;
-
-  switch (rec_type)
-    {
-    case LOG_UNDOREDO_DATA:
-    case LOG_DIFF_UNDOREDO_DATA:
-    case LOG_UNDO_DATA:
-    case LOG_REDO_DATA:
-    case LOG_MVCC_UNDOREDO_DATA:
-    case LOG_MVCC_DIFF_UNDOREDO_DATA:
-    case LOG_MVCC_REDO_DATA:
-    case LOG_MVCC_UNDO_DATA:
-      /* We shouldn't be here */
       /* Use prior_lsa_alloc_and_copy_crumbs instead */
       assert_release (false);
-      error_code = ER_FAILED;
-      break;
-
-    case LOG_DBEXTERN_REDO_DATA:
-      error_code = prior_lsa_gen_dbout_redo_record (thread_p, node, rcvindex, rlength, rdata);
-      break;
-
-    case LOG_POSTPONE:
-      assert (ulength == 0 && udata == NULL);
-
-      error_code = prior_lsa_gen_postpone_record (thread_p, node, rcvindex, addr, rlength, rdata);
-      break;
-
-    case LOG_2PC_PREPARE:
-      assert (addr == NULL);
-      error_code = prior_lsa_gen_2pc_prepare_record (thread_p, node, ulength, udata, rlength, rdata);
-      break;
-    case LOG_END_CHKPT:
-      assert (addr == NULL);
-      error_code = prior_lsa_gen_end_chkpt_record (thread_p, node, ulength, udata, rlength, rdata);
-      break;
-
-    case LOG_RUN_POSTPONE:
-    case LOG_COMPENSATE:
-    case LOG_SAVEPOINT:
-
-    case LOG_DUMMY_HEAD_POSTPONE:
-
-    case LOG_DUMMY_CRASH_RECOVERY:
-    case LOG_DUMMY_HA_SERVER_STATE:
-    case LOG_DUMMY_WSET_LABEL:
-    case LOG_DUMMY_OVF_RECORD:
-    case LOG_DUMMY_OOS_RECORD:
-    case LOG_DUMMY_GENERIC:
-    case LOG_SUPPLEMENTAL_INFO:
-
-    case LOG_2PC_COMMIT_DECISION:
-    case LOG_2PC_ABORT_DECISION:
-    case LOG_COMMIT_WITH_POSTPONE:
-    case LOG_COMMIT_WITH_POSTPONE_OBSOLETE:
-    case LOG_SYSOP_START_POSTPONE:
-    case LOG_COMMIT:
-    case LOG_ABORT:
-    case LOG_2PC_COMMIT_INFORM_PARTICPS:
-    case LOG_2PC_ABORT_INFORM_PARTICPS:
-    case LOG_SYSOP_END:
-    case LOG_REPLICATION_DATA:
-    case LOG_REPLICATION_STATEMENT:
-    case LOG_2PC_START:
-    case LOG_START_CHKPT:
-    case LOG_SYSOP_ATOMIC_START:
-      assert (rlength == 0 && rdata == NULL);
-
-      error_code = prior_lsa_gen_record (thread_p, node, rec_type, ulength, udata);
-      break;
-
-    default:
-      break;
-    }
-
-  if (error_code == NO_ERROR)
-    {
-      return node;
-    }
-  else
-    {
-      if (node != NULL)
-	{
-	  if (node->data_header != NULL)
-	    {
-	      free_and_init (node->data_header);
-	    }
-	  if (node->udata != NULL)
-	    {
-	      free_and_init (node->udata);
-	    }
-	  if (node->rdata != NULL)
-	    {
-	      free_and_init (node->rdata);
-	    }
-	  free_and_init (node);
-	}
-
       return NULL;
     }
-}
+  assert (rec_type != LOG_POSTPONE || (ulength == 0 && udata == NULL));
+  assert (rlength == 0 || rec_type == LOG_POSTPONE || rec_type == LOG_DBEXTERN_REDO_DATA || rec_type == LOG_2PC_PREPARE
+	  || rec_type == LOG_END_CHKPT);
 
-/*
- * prior_lsa_alloc_and_copy_crumbs -
- *
- * return: new node
- *
- *   rec_type(in):
- *   rcvindex(in):
- *   addr(in):
- *   num_ucrumbs(in):
- *   ucrumbs(in):
- *   num_rcrumbs(in):
- *   rcrumbs(in):
- */
-LOG_PRIOR_NODE *
-prior_lsa_alloc_and_copy_crumbs (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, LOG_RCVINDEX rcvindex,
-				 LOG_DATA_ADDR *addr, const int num_ucrumbs,
-				 const LOG_CRUMB *ucrumbs, const int num_rcrumbs, const LOG_CRUMB *rcrumbs,
-				 MVCCID explicit_mvccid)
-{
-  LOG_PRIOR_NODE *node;
-  int error = NO_ERROR;
-
-  node = (LOG_PRIOR_NODE *) malloc (sizeof (LOG_PRIOR_NODE));
+  node = log_prior_node_alloc (thread_p, rec_type, prior_lsa_get_data_header_length (rec_type),
+			       udata != NULL ? ulength : 0, rdata != NULL ? rlength : 0, no_memory);
   if (node == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_PRIOR_NODE));
       return NULL;
     }
 
-  node->log_header.type = rec_type;
-
-  node->tde_encrypted = false;
-  node->inflight_holder = NULL;
-
-  node->data_header_length = 0;
-  node->data_header = NULL;
-  node->ulength = 0;
-  node->udata = NULL;
-  node->rlength = 0;
-  node->rdata = NULL;
-  node->next = NULL;
-
-  switch (rec_type)
+  if (node->ulength > 0)
     {
-    case LOG_UNDOREDO_DATA:
-    case LOG_DIFF_UNDOREDO_DATA:
-    case LOG_UNDO_DATA:
-    case LOG_REDO_DATA:
-    case LOG_MVCC_UNDOREDO_DATA:
-    case LOG_MVCC_DIFF_UNDOREDO_DATA:
-    case LOG_MVCC_UNDO_DATA:
-    case LOG_MVCC_REDO_DATA:
-      error = prior_lsa_gen_undoredo_record_from_crumbs (thread_p, node, rcvindex, addr, num_ucrumbs, ucrumbs,
-	      num_rcrumbs, rcrumbs, explicit_mvccid);
-      break;
-
-    default:
-      /* Unhandled */
-      assert_release (false);
-      error = ER_FAILED;
-      break;
+      memcpy (node->udata, udata, node->ulength);
+    }
+  if (node->rlength > 0)
+    {
+      memcpy (node->rdata, rdata, node->rlength);
     }
 
-  if (error == NO_ERROR)
+  if (rec_type == LOG_POSTPONE)
     {
-      return node;
-    }
-  else
-    {
-      if (node != NULL)
+      LOG_REC_REDO *redo = (LOG_REC_REDO *) node->data_header;
+      VPID vpid = VPID_INITIALIZER;
+
+      if (addr->pgptr != NULL)
 	{
-	  if (node->data_header != NULL)
-	    {
-	      free_and_init (node->data_header);
-	    }
-	  if (node->udata != NULL)
-	    {
-	      free_and_init (node->udata);
-	    }
-	  if (node->rdata != NULL)
-	    {
-	      free_and_init (node->rdata);
-	    }
-	  free_and_init (node);
+	  vpid = *pgbuf_get_vpid_ptr (addr->pgptr);
 	}
-      return NULL;
+      redo->data.rcvindex = rcvindex;
+      redo->data.pageid = vpid.pageid;
+      redo->data.volid = vpid.volid;
+      redo->data.offset = addr->offset;
+      redo->length = rlength;
     }
+  else if (rec_type == LOG_DBEXTERN_REDO_DATA)
+    {
+      LOG_REC_DBOUT_REDO *dbout_redo = (LOG_REC_DBOUT_REDO *) node->data_header;
+
+      dbout_redo->rcvindex = rcvindex;
+      dbout_redo->length = rlength;
+    }
+
+  return node;
 }
 
-/*
- * prior_lsa_copy_undo_data_to_node -
- *
- * return: error code or NO_ERROR
- *
- *   node(in/out):
- *   length(in):
- *   data(in):
- */
-static int
-prior_lsa_copy_undo_data_to_node (LOG_PRIOR_NODE *node, int length, const char *data)
+/* prior_lsa_copy_crumbs - copy the pieces of an undo or a redo one after another */
+static void
+prior_lsa_copy_crumbs (char *ptr, int num_crumbs, const LOG_CRUMB *crumbs)
 {
-  if (length <= 0 || data == NULL)
+  for (int i = 0; i < num_crumbs; i++)
     {
-      return NO_ERROR;
-    }
-
-  node->udata = (char *) malloc (length);
-  if (node->udata == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  memcpy (node->udata, data, length);
-
-  node->ulength = length;
-
-  return NO_ERROR;
-}
-
-/*
- * prior_lsa_copy_redo_data_to_node -
- *
- * return: error code or NO_ERROR
- *
- *   node(in/out):
- *   length(in):
- *   data(in):
- */
-static int
-prior_lsa_copy_redo_data_to_node (LOG_PRIOR_NODE *node, int length, const char *data)
-{
-  if (length <= 0 || data == NULL)
-    {
-      return NO_ERROR;
-    }
-
-  node->rdata = (char *) malloc (length);
-  if (node->rdata == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  memcpy (node->rdata, data, length);
-
-  node->rlength = length;
-
-  return NO_ERROR;
-}
-
-/*
- * prior_lsa_copy_undo_crumbs_to_node -
- *
- * return: error code or NO_ERROR
- *
- *   node(in/out):
- *   num_crumbs(in):
- *   crumbs(in):
- */
-static int
-prior_lsa_copy_undo_crumbs_to_node (LOG_PRIOR_NODE *node, int num_crumbs, const LOG_CRUMB *crumbs)
-{
-  int i, length;
-  char *ptr;
-
-  /* Safe guard: either num_crumbs is 0 or crumbs array is not NULL */
-  assert (num_crumbs == 0 || crumbs != NULL);
-
-  for (i = 0, length = 0; i < num_crumbs; i++)
-    {
-      length += crumbs[i].length;
-    }
-
-  assert (node->udata == NULL);
-  if (length > 0)
-    {
-      node->udata = (char *) malloc (length);
-      if (node->udata == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-
-      ptr = node->udata;
-      for (i = 0; i < num_crumbs; i++)
+      if (crumbs[i].length > 0)
 	{
 	  memcpy (ptr, crumbs[i].data, crumbs[i].length);
 	  ptr += crumbs[i].length;
 	}
     }
-
-  node->ulength = length;
-  return NO_ERROR;
 }
 
 /*
- * prior_lsa_copy_redo_crumbs_to_node -
+ * prior_lsa_alloc_and_copy_crumbs () - Generate an undo, redo or undoredo log record, MVCC or not.
  *
- * return: error code or NO_ERROR
- *
- *   node(in/out):
- *   num_crumbs(in):
- *   crumbs(in):
- */
-static int
-prior_lsa_copy_redo_crumbs_to_node (LOG_PRIOR_NODE *node, int num_crumbs, const LOG_CRUMB *crumbs)
-{
-  int i, length;
-  char *ptr;
-
-  /* Safe guard: either num_crumbs is 0 or crumbs array is not NULL */
-  assert (num_crumbs == 0 || crumbs != NULL);
-
-  for (i = 0, length = 0; i < num_crumbs; i++)
-    {
-      length += crumbs[i].length;
-    }
-
-  assert (node->rdata == NULL);
-  if (length > 0)
-    {
-      node->rdata = (char *) malloc (length);
-      if (node->rdata == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-
-      ptr = node->rdata;
-      for (i = 0; i < num_crumbs; i++)
-	{
-	  memcpy (ptr, crumbs[i].data, crumbs[i].length);
-	  ptr += crumbs[i].length;
-	}
-    }
-
-  node->rlength = length;
-
-  return NO_ERROR;
-}
-
-/*
- * prior_lsa_gen_undoredo_record_from_crumbs () - Generate undoredo or MVCC
- *						  undoredo log record.
- *
- * return	    : Error code.
+ * return	    : new node
  * thread_p (in)    : Thread entry.
- * node (in)	    : Log prior node.
+ * rec_type (in)    : Record type; a diff type is chosen here.
  * rcvindex (in)    : Index of recovery function.
  * addr (in)	    : Logged data address.
  * num_ucrumbs (in) : Number of undo data crumbs.
@@ -675,12 +425,15 @@ prior_lsa_copy_redo_crumbs_to_node (LOG_PRIOR_NODE *node, int num_crumbs, const 
  * num_rcrumbs (in) : Number of redo data crumbs.
  * rcrumbs (in)	    : Redo data crumbs.
  * explicit_mvccid (in) : MVCCID of an MVCC record, or MVCCID_NULL to take the current transaction's.
+ * no_memory (in)   : what to do when there is no memory
  */
-static int
-prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LOG_RCVINDEX rcvindex,
-    LOG_DATA_ADDR *addr, int num_ucrumbs, const LOG_CRUMB *ucrumbs,
-    int num_rcrumbs, const LOG_CRUMB *rcrumbs, MVCCID explicit_mvccid)
+LOG_PRIOR_NODE *
+prior_lsa_alloc_and_copy_crumbs (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, LOG_RCVINDEX rcvindex,
+				 LOG_DATA_ADDR *addr, const int num_ucrumbs,
+				 const LOG_CRUMB *ucrumbs, const int num_rcrumbs, const LOG_CRUMB *rcrumbs,
+				 MVCCID explicit_mvccid, log_prior_no_memory no_memory)
 {
+  LOG_PRIOR_NODE *node;
   LOG_REC_REDO *redo_p = NULL;
   LOG_REC_UNDO *undo_p = NULL;
   LOG_REC_UNDOREDO *undoredo_p = NULL;
@@ -690,7 +443,6 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
   LOG_DATA *log_data_p = NULL;
   LOG_VACUUM_INFO *vacuum_info_p = NULL;
   VPID *vpid = NULL;
-  int error_code = NO_ERROR;
   int i;
   int ulength, rlength, *data_header_ulength_p = NULL, *data_header_rlength_p = NULL;
   int total_length;
@@ -699,13 +451,13 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
   char *data_ptr = NULL, *tmp_ptr = NULL;
   char *undo_data = NULL, *redo_data = NULL;
   LOG_ZIP *zip_undo = NULL, *zip_redo = NULL;
-  bool is_mvcc_op = LOG_IS_MVCC_OP_RECORD_TYPE (node->log_header.type);
+  bool is_mvcc_op = LOG_IS_MVCC_OP_RECORD_TYPE (rec_type);
   bool has_undo = false;
   bool has_redo = false;
   bool is_undo_zip = false, is_redo_zip = false, is_diff = false;
   bool can_zip = false;
 
-  assert (node->log_header.type != LOG_DIFF_UNDOREDO_DATA && node->log_header.type != LOG_MVCC_DIFF_UNDOREDO_DATA);
+  assert (rec_type != LOG_DIFF_UNDOREDO_DATA && rec_type != LOG_MVCC_DIFF_UNDOREDO_DATA);
   assert (num_ucrumbs == 0 || ucrumbs != NULL);
   assert (num_rcrumbs == 0 || rcrumbs != NULL);
 
@@ -727,13 +479,13 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
   assert (0 <= rlength);
 
   /* Check if we have undo or redo and if we can zip */
-  if (LOG_IS_UNDOREDO_RECORD_TYPE (node->log_header.type))
+  if (LOG_IS_UNDOREDO_RECORD_TYPE (rec_type))
     {
       has_undo = true;
       has_redo = true;
       can_zip = log_Zip_support && (zip_undo != NULL || ulength == 0) && (zip_redo != NULL || rlength == 0);
     }
-  else if (LOG_IS_REDO_RECORD_TYPE (node->log_header.type))
+  else if (LOG_IS_REDO_RECORD_TYPE (rec_type))
     {
       has_redo = true;
       can_zip = log_Zip_support && zip_redo;
@@ -741,7 +493,7 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
   else
     {
       /* UNDO type */
-      assert (LOG_IS_UNDO_RECORD_TYPE (node->log_header.type));
+      assert (LOG_IS_UNDO_RECORD_TYPE (rec_type));
       has_undo = true;
       can_zip = log_Zip_support && zip_undo;
     }
@@ -833,58 +585,24 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
       assert (has_redo && has_undo);
       if (is_mvcc_op)
 	{
-	  node->log_header.type = LOG_MVCC_DIFF_UNDOREDO_DATA;
+	  rec_type = LOG_MVCC_DIFF_UNDOREDO_DATA;
 	}
       else
 	{
-	  node->log_header.type = LOG_DIFF_UNDOREDO_DATA;
+	  rec_type = LOG_DIFF_UNDOREDO_DATA;
 	}
     }
 
-  /* Compute the length of data header */
-  switch (node->log_header.type)
+  node = log_prior_node_alloc (thread_p, rec_type, prior_lsa_get_data_header_length (rec_type),
+			       is_undo_zip ? zip_undo->data_length : has_undo ? ulength : 0,
+			       is_redo_zip ? zip_redo->data_length : has_redo ? rlength : 0, no_memory);
+  if (node == NULL)
     {
-    case LOG_MVCC_UNDO_DATA:
-      node->data_header_length = sizeof (LOG_REC_MVCC_UNDO);
-      break;
-    case LOG_UNDO_DATA:
-      node->data_header_length = sizeof (LOG_REC_UNDO);
-      break;
-    case LOG_MVCC_REDO_DATA:
-      node->data_header_length = sizeof (LOG_REC_MVCC_REDO);
-      break;
-    case LOG_REDO_DATA:
-      node->data_header_length = sizeof (LOG_REC_REDO);
-      break;
-    case LOG_MVCC_UNDOREDO_DATA:
-    case LOG_MVCC_DIFF_UNDOREDO_DATA:
-      node->data_header_length = sizeof (LOG_REC_MVCC_UNDOREDO);
-      break;
-    case LOG_UNDOREDO_DATA:
-    case LOG_DIFF_UNDOREDO_DATA:
-      node->data_header_length = sizeof (LOG_REC_UNDOREDO);
-      break;
-    default:
-      assert (0);
-      break;
+      return NULL;
     }
-
-  /* Allocate memory for data header */
-  node->data_header = (char *) malloc (node->data_header_length);
-  if (node->data_header == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_REC_UNDOREDO));
-      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
-      goto error;
-    }
-
-#if !defined (NDEBUG)
-  /* Suppress valgrind complaint. */
-  memset (node->data_header, 0, node->data_header_length);
-#endif // DEBUG
 
   /* Fill the data header fields */
-  switch (node->log_header.type)
+  switch (rec_type)
     {
     case LOG_MVCC_UNDO_DATA:
       /* Use undo data from MVCC undo structure */
@@ -898,7 +616,7 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 
       [[fallthrough]];
     case LOG_UNDO_DATA:
-      undo_p = (node->log_header.type == LOG_UNDO_DATA ? (LOG_REC_UNDO *) node->data_header : &mvcc_undo_p->undo);
+      undo_p = (rec_type == LOG_UNDO_DATA ? (LOG_REC_UNDO *) node->data_header : &mvcc_undo_p->undo);
 
       data_header_ulength_p = &undo_p->length;
       log_data_p = &undo_p->data;
@@ -913,7 +631,7 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 
       [[fallthrough]];
     case LOG_REDO_DATA:
-      redo_p = (node->log_header.type == LOG_REDO_DATA ? (LOG_REC_REDO *) node->data_header : &mvcc_redo_p->redo);
+      redo_p = (rec_type == LOG_REDO_DATA ? (LOG_REC_REDO *) node->data_header : &mvcc_redo_p->redo);
 
       data_header_rlength_p = &redo_p->length;
       log_data_p = &redo_p->data;
@@ -933,7 +651,7 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
       [[fallthrough]];
     case LOG_UNDOREDO_DATA:
     case LOG_DIFF_UNDOREDO_DATA:
-      undoredo_p = ((node->log_header.type == LOG_UNDOREDO_DATA || node->log_header.type == LOG_DIFF_UNDOREDO_DATA)
+      undoredo_p = ((rec_type == LOG_UNDOREDO_DATA || rec_type == LOG_DIFF_UNDOREDO_DATA)
 		    ? (LOG_REC_UNDOREDO *) node->data_header : &mvcc_undoredo_p->undoredo);
 
       data_header_ulength_p = &undoredo_p->ulength;
@@ -969,7 +687,7 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
       /* Fill mvccid field */
 
       /* Must be an MVCC operation */
-      assert (LOG_IS_MVCC_OP_RECORD_TYPE (node->log_header.type));
+      assert (LOG_IS_MVCC_OP_RECORD_TYPE (rec_type));
       assert (LOG_IS_MVCC_OPERATION (rcvindex));
 
       tdes = LOG_FIND_CURRENT_TDES (thread_p);
@@ -982,7 +700,6 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
       else if (tdes == NULL || !MVCCID_IS_VALID (tdes->mvccinfo.id))
 	{
 	  assert_release (false);
-	  error_code = ER_FAILED;
 	  goto error;
 	}
       else
@@ -1003,8 +720,8 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
       /* Fill vacuum info field */
 
       /* Must be an UNDO or UNDOREDO MVCC operation */
-      assert (node->log_header.type == LOG_MVCC_UNDO_DATA || node->log_header.type == LOG_MVCC_UNDOREDO_DATA
-	      || node->log_header.type == LOG_MVCC_DIFF_UNDOREDO_DATA);
+      assert (rec_type == LOG_MVCC_UNDO_DATA || rec_type == LOG_MVCC_UNDOREDO_DATA
+	      || rec_type == LOG_MVCC_DIFF_UNDOREDO_DATA);
       assert (LOG_IS_MVCC_OPERATION (rcvindex));
 
       if (addr->vfid != NULL)
@@ -1021,7 +738,6 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 	    {
 	      /* We require VFID for vacuum */
 	      assert_release (false);
-	      error_code = ER_FAILED;
 	      goto error;
 	    }
 	}
@@ -1032,329 +748,31 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 
   if (is_undo_zip)
     {
-      assert (has_undo && (data_header_ulength_p != NULL));
-
       *data_header_ulength_p = MAKE_ZIP_LEN (zip_undo->data_length);
-      error_code = prior_lsa_copy_undo_data_to_node (node, zip_undo->data_length, (char *) zip_undo->log_data);
+      memcpy (node->udata, zip_undo->log_data, zip_undo->data_length);
     }
   else if (has_undo)
     {
-      assert (data_header_ulength_p != NULL);
-
       *data_header_ulength_p = ulength;
-      error_code = prior_lsa_copy_undo_crumbs_to_node (node, num_ucrumbs, ucrumbs);
+      prior_lsa_copy_crumbs (node->udata, num_ucrumbs, ucrumbs);
     }
 
   if (is_redo_zip)
     {
-      assert (has_redo && (data_header_rlength_p != NULL));
-
       *data_header_rlength_p = MAKE_ZIP_LEN (zip_redo->data_length);
-      error_code = prior_lsa_copy_redo_data_to_node (node, zip_redo->data_length, (char *) zip_redo->log_data);
+      memcpy (node->rdata, zip_redo->log_data, zip_redo->data_length);
     }
   else if (has_redo)
     {
       *data_header_rlength_p = rlength;
-      error_code = prior_lsa_copy_redo_crumbs_to_node (node, num_rcrumbs, rcrumbs);
+      prior_lsa_copy_crumbs (node->rdata, num_rcrumbs, rcrumbs);
     }
 
-  if (error_code != NO_ERROR)
-    {
-      goto error;
-    }
-
-  return error_code;
+  return node;
 
 error:
-  if (node->data_header != NULL)
-    {
-      free_and_init (node->data_header);
-    }
-  if (node->udata != NULL)
-    {
-      free_and_init (node->udata);
-    }
-  if (node->rdata != NULL)
-    {
-      free_and_init (node->rdata);
-    }
-
-  return error_code;
-}
-
-/*
- * prior_lsa_gen_postpone_record -
- *
- * return: error code or NO_ERROR
- *
- *   node(in/out):
- *   rcvindex(in):
- *   addr(in):
- *   length(in):
- *   data(in):
- */
-static int
-prior_lsa_gen_postpone_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LOG_RCVINDEX rcvindex,
-			       LOG_DATA_ADDR *addr, int length, const char *data)
-{
-  LOG_REC_REDO *redo;
-  VPID *vpid;
-  int error_code = NO_ERROR;
-
-  node->data_header_length = sizeof (LOG_REC_REDO);
-  node->data_header = (char *) malloc (node->data_header_length);
-  if (node->data_header == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) node->data_header_length);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-  redo = (LOG_REC_REDO *) node->data_header;
-
-  redo->data.rcvindex = rcvindex;
-  if (addr->pgptr != NULL)
-    {
-      vpid = pgbuf_get_vpid_ptr (addr->pgptr);
-      redo->data.pageid = vpid->pageid;
-      redo->data.volid = vpid->volid;
-    }
-  else
-    {
-      redo->data.pageid = NULL_PAGEID;
-      redo->data.volid = NULL_VOLID;
-    }
-  redo->data.offset = addr->offset;
-
-  redo->length = length;
-  error_code = prior_lsa_copy_redo_data_to_node (node, redo->length, data);
-
-  return error_code;
-}
-
-/*
- * prior_lsa_gen_dbout_redo_record -
- *
- * return: error code or NO_ERROR
- *
- *   node(in/out):
- *   rcvindex(in):
- *   length(in):
- *   data(in):
- */
-static int
-prior_lsa_gen_dbout_redo_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LOG_RCVINDEX rcvindex, int length,
-				 const char *data)
-{
-  LOG_REC_DBOUT_REDO *dbout_redo;
-  int error_code = NO_ERROR;
-
-  node->data_header_length = sizeof (LOG_REC_DBOUT_REDO);
-  node->data_header = (char *) malloc (node->data_header_length);
-  if (node->data_header == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) node->data_header_length);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-  dbout_redo = (LOG_REC_DBOUT_REDO *) node->data_header;
-
-  dbout_redo->rcvindex = rcvindex;
-  dbout_redo->length = length;
-
-  error_code = prior_lsa_copy_redo_data_to_node (node, dbout_redo->length, data);
-
-  return error_code;
-}
-
-/*
- * prior_lsa_gen_2pc_prepare_record -
- *
- * return: error code or NO_ERROR
- *
- *   node(in/out):
- *   gtran_length(in):
- *   gtran_data(in):
- *   lock_length(in):
- *   lock_data(in):
- */
-static int
-prior_lsa_gen_2pc_prepare_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, int gtran_length,
-				  const char *gtran_data, int lock_length, const char *lock_data)
-{
-  int error_code = NO_ERROR;
-
-  node->data_header_length = sizeof (LOG_REC_2PC_PREPCOMMIT);
-  node->data_header = (char *) malloc (node->data_header_length);
-  if (node->data_header == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) node->data_header_length);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  if (gtran_length > 0)
-    {
-      error_code = prior_lsa_copy_undo_data_to_node (node, gtran_length, gtran_data);
-    }
-  if (lock_length > 0)
-    {
-      error_code = prior_lsa_copy_redo_data_to_node (node, lock_length, lock_data);
-    }
-
-  return error_code;
-}
-
-/*
- * prior_lsa_gen_end_chkpt_record -
- *
- * return: error code or NO_ERROR
- *
- *   node(in/out):
- *   tran_length(in):
- *   tran_data(in):
- *   topop_length(in):
- *   topop_data(in):
- */
-static int
-prior_lsa_gen_end_chkpt_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, int tran_length, const char *tran_data,
-				int topop_length, const char *topop_data)
-{
-  int error_code = NO_ERROR;
-
-  node->data_header_length = sizeof (LOG_REC_CHKPT);
-  node->data_header = (char *) malloc (node->data_header_length);
-  if (node->data_header == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) node->data_header_length);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  if (tran_length > 0)
-    {
-      error_code = prior_lsa_copy_undo_data_to_node (node, tran_length, tran_data);
-    }
-  if (topop_length > 0)
-    {
-      error_code = prior_lsa_copy_redo_data_to_node (node, topop_length, topop_data);
-    }
-
-  return error_code;
-}
-
-/*
- * prior_lsa_gen_record -
- *
- * return: error code or NO_ERROR
- *
- *   node(in/out):
- *   rec_type(in):
- *   length(in):
- *   data(in):
- */
-static int
-prior_lsa_gen_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LOG_RECTYPE rec_type, int length,
-		      const char *data)
-{
-  int error_code = NO_ERROR;
-
-  node->data_header_length = 0;
-  switch (rec_type)
-    {
-    case LOG_DUMMY_HEAD_POSTPONE:
-    case LOG_DUMMY_CRASH_RECOVERY:
-    case LOG_DUMMY_OVF_RECORD:
-    case LOG_DUMMY_OOS_RECORD:
-    case LOG_DUMMY_GENERIC:
-    case LOG_2PC_COMMIT_DECISION:
-    case LOG_2PC_ABORT_DECISION:
-    case LOG_2PC_COMMIT_INFORM_PARTICPS:
-    case LOG_2PC_ABORT_INFORM_PARTICPS:
-    case LOG_START_CHKPT:
-    case LOG_SYSOP_ATOMIC_START:
-      assert (length == 0 && data == NULL);
-      break;
-
-    case LOG_RUN_POSTPONE:
-      node->data_header_length = sizeof (LOG_REC_RUN_POSTPONE);
-      break;
-
-    case LOG_COMPENSATE:
-      node->data_header_length = sizeof (LOG_REC_COMPENSATE);
-      break;
-
-    case LOG_DUMMY_HA_SERVER_STATE:
-      assert (length == 0 && data == NULL);
-      node->data_header_length = sizeof (LOG_REC_HA_SERVER_STATE);
-      break;
-
-    case LOG_DUMMY_WSET_LABEL:
-      assert (length == 0 && data == NULL);
-      node->data_header_length = sizeof (LOG_REC_WSET_LABEL);
-      break;
-
-    case LOG_SAVEPOINT:
-      node->data_header_length = sizeof (LOG_REC_SAVEPT);
-      break;
-
-    case LOG_COMMIT_WITH_POSTPONE:
-      node->data_header_length = sizeof (LOG_REC_START_POSTPONE);
-      break;
-
-    case LOG_COMMIT_WITH_POSTPONE_OBSOLETE:
-      node->data_header_length = sizeof (LOG_REC_START_POSTPONE_OBSOLETE);
-      break;
-
-    case LOG_SYSOP_START_POSTPONE:
-      node->data_header_length = sizeof (LOG_REC_SYSOP_START_POSTPONE);
-      break;
-
-    case LOG_COMMIT:
-    case LOG_ABORT:
-      assert (length == 0 && data == NULL);
-      node->data_header_length = sizeof (LOG_REC_DONETIME);
-      break;
-
-    case LOG_SYSOP_END:
-      node->data_header_length = sizeof (LOG_REC_SYSOP_END);
-      break;
-
-    case LOG_REPLICATION_DATA:
-    case LOG_REPLICATION_STATEMENT:
-      node->data_header_length = sizeof (LOG_REC_REPLICATION);
-      break;
-
-    case LOG_2PC_START:
-      node->data_header_length = sizeof (LOG_REC_2PC_START);
-      break;
-
-    case LOG_END_CHKPT:
-      node->data_header_length = sizeof (LOG_REC_CHKPT);
-      break;
-    case LOG_SUPPLEMENTAL_INFO:
-      node->data_header_length = sizeof (LOG_REC_SUPPLEMENT);
-      break;
-    default:
-      break;
-    }
-
-  if (node->data_header_length > 0)
-    {
-      node->data_header = (char *) malloc (node->data_header_length);
-      if (node->data_header == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) node->data_header_length);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-
-#if !defined (NDEBUG)
-      /* Suppress valgrind complaint. */
-      memset (node->data_header, 0, node->data_header_length);
-#endif // DEBUG
-    }
-
-  if (length > 0)
-    {
-      error_code = prior_lsa_copy_undo_data_to_node (node, length, data);
-    }
-
-  return error_code;
+  logpb_free_prior_node (node);
+  return NULL;
 }
 
 /* is_explicit_mvccid: the record names an MVCCID given by its appender (RVOOS_NOTIFY_VACUUM, appended by a commit
@@ -1417,9 +835,6 @@ prior_lsa_next_record_internal (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LO
   LOG_REC_MVCC_UNDOREDO *mvcc_undoredo = NULL;
   LOG_VACUUM_INFO *vacuum_info = NULL;
   MVCCID mvccid = MVCCID_NULL;
-
-  /* The caller ran log_prior_inflight_prepare () on the node. Nothing can free the node between there and
-   * register (): the tail of this function always links it into the prior list. */
 
   if (with_lock == LOG_PRIOR_LSA_WITHOUT_LOCK)
     {
@@ -1580,8 +995,8 @@ prior_lsa_next_record_internal (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LO
       log_Gl.prior_info.prior_list_tail = node;
     }
 
-  /* list_size in bytes */
-  log_Gl.prior_info.list_size += (sizeof (LOG_PRIOR_NODE) + node->data_header_length + node->ulength + node->rlength);
+  /* list_size in bytes of the chunks the nodes are in */
+  log_Gl.prior_info.list_size += node->charge;
 
   if (with_lock == LOG_PRIOR_LSA_WITHOUT_LOCK)
     {
@@ -1632,15 +1047,12 @@ prior_lsa_wait_if_list_full (THREAD_ENTRY *thread_p, const LOG_LSA *last_lsa)
 LOG_LSA
 prior_lsa_next_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, log_tdes *tdes)
 {
-  /* Ahead of the mutex, so that all the append path holds it for is the ring push. */
-  log_prior_inflight_prepare (node);
   return prior_lsa_next_record_internal (thread_p, node, tdes, LOG_PRIOR_LSA_WITHOUT_LOCK);
 }
 
 LOG_LSA
 prior_lsa_next_record_with_lock (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, log_tdes *tdes)
 {
-  log_prior_inflight_prepare (node);
   return prior_lsa_next_record_internal (thread_p, node, tdes, LOG_PRIOR_LSA_WITH_LOCK);
 }
 
@@ -1650,8 +1062,7 @@ prior_lsa_next_record_with_lock (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, l
  *   list(in/out): the records, oldest first, linked through next; each goes into the prior list
  *   tdes(in/out):
  *
- * Note: As prior_lsa_next_record () does for one record, the in-flight holders are made ahead of the mutex,
- *       and the wait for a full prior list comes after it, once for the list.
+ * Note: The wait for a full prior list comes after the mutex, once for the list.
  */
 void
 prior_lsa_next_record_list (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *list, log_tdes *tdes)
@@ -1662,11 +1073,6 @@ prior_lsa_next_record_list (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *list, log_td
   if (list == NULL)
     {
       return;
-    }
-
-  for (node = list; node != NULL; node = node->next)
-    {
-      log_prior_inflight_prepare (node);
     }
 
   log_Gl.prior_info.prior_lsa_mutex.lock ();

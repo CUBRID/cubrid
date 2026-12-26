@@ -11740,10 +11740,12 @@ file_tracker_dump_all_capacities (THREAD_ENTRY * thread_p, FILE * fp)
   return NO_ERROR;
 }
 
-bool
-file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p)
+static int
+file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p, bool * is_valid)
 {
-  bool is_valid = true;
+  int error_code = NO_ERROR;
+
+  *is_valid = true;
 
   if (!OID_ISNULL (class_oid_p))
     {
@@ -11754,13 +11756,18 @@ file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p)
 
       if (heap_get_class_record (thread_p, class_oid_p, &recdes, &scan_cache, PEEK) != S_SUCCESS)
 	{
-	  is_valid = false;
+	  *is_valid = false;
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* the class can exist: its files must not be taken for files without a class */
+	      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
 
       heap_scancache_end (thread_p, &scan_cache);
     }
 
-  return is_valid;
+  return error_code;
 }
 
 /*
@@ -11848,7 +11855,15 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
 	      auto it = invalid_oids->find (*class_oid_p);
 	      if (it == invalid_oids->end ())
 		{
-		  if (file_is_valid_heap_file (thread_p, class_oid_p))
+		  bool is_valid;
+
+		  error_code = file_is_valid_heap_file (thread_p, class_oid_p, &is_valid);
+		  if (error_code != NO_ERROR)
+		    {
+		      pgbuf_unfix (thread_p, page_fhead);
+		      return error_code;
+		    }
+		  if (is_valid)
 		    {
 		      need_dump = false;
 
@@ -12025,7 +12040,15 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
 	  auto it = valid_oids->find (*class_oid_p);
 	  if (it == valid_oids->end ())
 	    {
-	      if (!file_is_valid_heap_file (thread_p, class_oid_p))
+	      bool is_valid;
+
+	      error_code = file_is_valid_heap_file (thread_p, class_oid_p, &is_valid);
+	      if (error_code != NO_ERROR)
+		{
+		  pgbuf_unfix (thread_p, page_fhead);
+		  return error_code;
+		}
+	      if (!is_valid)
 		{
 		  is_found = true;
 

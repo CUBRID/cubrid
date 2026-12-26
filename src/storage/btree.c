@@ -56,6 +56,7 @@
 #include "regu_var.hpp"
 #include "fault_injection.h"
 #include "memory_hash.h"
+#include "memory_private_allocator.hpp"
 #include "dbtype.h"
 #include "thread_manager.hpp"
 
@@ -5850,6 +5851,10 @@ btree_leaf_is_key_between_min_max (THREAD_ENTRY * thread_p, BTID_INT * btid_int,
 	}
       return NO_ERROR;
     }
+  else if (c == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   else if (c != DB_GT)
     {
       /* Not bigger than first key. */
@@ -5898,6 +5903,10 @@ btree_leaf_is_key_between_min_max (THREAD_ENTRY * thread_p, BTID_INT * btid_int,
 	  search_key->slotid = key_count;
 	}
       return NO_ERROR;
+    }
+  else if (c == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   else if (c != DB_LT)
     {
@@ -7191,7 +7200,7 @@ btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, DB_MIDX
       ret = pr_midxkey_get_element_nocopy (midxkey, i, &elem, &prev_i_index, &prev_i_ptr);
       if (ret != NO_ERROR)
 	{
-	  assert_release (false);
+	  assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 	  goto exit_on_error;
 	}
 
@@ -7204,11 +7213,15 @@ btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, DB_MIDX
 	      env->leaf_transitions[i]++;
 	    }
 	  pr_clear_value (&(env->pkeys_val[i]));	/* clear saved */
-	  pr_clone_value (&elem, &(env->pkeys_val[i]));	/* save */
+	  ret = pr_clone_value (&elem, &(env->pkeys_val[i]));	/* save */
 
 	  if (elem.need_clear == true)
 	    {
 	      pr_clear_value (&elem);
+	    }
+	  if (ret != NO_ERROR)
+	    {
+	      goto exit_on_error;
 	    }
 
 	  /* propagate to the following partial key-values */
@@ -7219,7 +7232,7 @@ btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, DB_MIDX
 	      ret = pr_midxkey_get_element_nocopy (midxkey, k, &elem, &prev_k_index, &prev_k_ptr);
 	      if (ret != NO_ERROR)
 		{
-		  assert_release (false);
+		  assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 		  goto exit_on_error;
 		}
 
@@ -7229,11 +7242,15 @@ btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, DB_MIDX
 		  env->leaf_transitions[k]++;
 		}
 	      pr_clear_value (&(env->pkeys_val[k]));	/* clear saved */
-	      pr_clone_value (&elem, &(env->pkeys_val[k]));	/* save */
+	      ret = pr_clone_value (&elem, &(env->pkeys_val[k]));	/* save */
 
 	      if (elem.need_clear == true)
 		{
 		  pr_clear_value (&elem);
+		}
+	      if (ret != NO_ERROR)
+		{
+		  goto exit_on_error;
 		}
 	    }
 
@@ -7757,7 +7774,7 @@ btree_get_stats_leaf_boundary_pair (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * e
 	  ret = pr_midxkey_get_element_nocopy (midxkey, i, &elem, &prev_i_index, &prev_i_ptr);
 	  if (ret != NO_ERROR)
 	    {
-	      assert_release (false);
+	      assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 	      goto exit_on_error;
 	    }
 	  if (tp_value_compare (&(env->pkeys_val[i]), &elem, 0, 1) != DB_EQ)
@@ -8708,6 +8725,11 @@ btree_check_page_key (THREAD_ENTRY * thread_p, const OID * class_oid_p, BTID_INT
 	  c = btree_compare_key (&key1, &key2, btid->key_type, 1, 1, NULL);
 	}
 
+      if (c == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  valid = DISK_ERROR;
+	  goto error;
+	}
       if (c != DB_LT)
 	{
 	  btree_dump_page (thread_p, stdout, class_oid_p, btid, btname, page_ptr, page_vpid, 2, 2);
@@ -10708,7 +10730,7 @@ btree_index_capacity_parallel (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CAPAC
   children = (VPID *) db_private_alloc (thread_p, sizeof (VPID) * key_cnt);
   if (children == NULL)
     {
-      /* db_private_alloc reports this itself via hl_lea_alloc, except under PRM_ID_USE_SYSTEM_MALLOC */
+      /* db_private_alloc reports this itself (rtmem_alloc ()) */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (VPID) * key_cnt);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       goto exit;
@@ -12277,6 +12299,10 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
     {
       merge_buf_size = total_size;
       merge_buf_ptr = (char *) db_private_alloc (thread_p, merge_buf_size);
+      if (merge_buf_ptr == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
 
   /***********************************************************
@@ -17315,7 +17341,7 @@ btree_get_prefix_separator (const DB_VALUE * key1, const DB_VALUE * key2, DB_VAL
 
   if (err != NO_ERROR)
     {
-      assert_release (false);
+      assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
     }
 
@@ -17759,7 +17785,10 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
   else
     {
       /* return the next_key */
-      pr_clone_value (next_key, prefix_key);
+      if (pr_clone_value (next_key, prefix_key) != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
   *clear_midkey = true;		/* we must always clear prefix keys */
@@ -18801,6 +18830,8 @@ btree_set_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_p
   NON_LEAF_REC nleaf_pnt;
   LEAF_REC leaf_pnt;
   BTREE_SEARCH_KEY_HELPER search_key = BTREE_SEARCH_KEY_HELPER_INITIALIZER;
+
+  cubmem::no_refusal scope (SIZE_MAX);	/* every failure below asserts */
 
   key_cnt = btree_node_number_of_keys (thread_p, page_ptr);
   if (key_cnt <= 0)
@@ -20792,7 +20823,7 @@ btree_coerce_key (DB_VALUE * keyp, int keysize, TP_DOMAIN * btree_domainp, int k
       err = ER_FAILED;
     }
 
-  if (err != NO_ERROR)
+  if (err != NO_ERROR && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
     }
@@ -22025,8 +22056,9 @@ btree_attrinfo_read_dbvalues (THREAD_ENTRY * thread_p, DB_VALUE * curr_key, BTRE
 error:
 
   attr_value = attr_info->values;
-  for (i = 0; i < attr_info->num_values; i++)
+  for (i = 0; i < attr_info->num_values; i++, attr_value++)
     {
+      pr_clear_value (&attr_value->dbvalue);
       attr_value->state = HEAP_UNINIT_ATTRVALUE;
     }
 
@@ -22342,12 +22374,17 @@ btree_get_next_key_info (THREAD_ENTRY * thread_p, BTID * btid, BTREE_SCAN * bts,
   if (bts->is_cur_key_compressed)
     {
       check_validate (bts);
-      pr_midxkey_add_prefix (key_info[BTREE_KEY_INFO_KEY], &(bts->common_prefix_key), &(bts->cur_key),
-			     bts->common_prefix_size);
+      error_code =
+	pr_midxkey_add_prefix (key_info[BTREE_KEY_INFO_KEY], &(bts->common_prefix_key), &(bts->cur_key),
+			       bts->common_prefix_size);
     }
   else
     {
-      pr_clone_value (&bts->cur_key, key_info[BTREE_KEY_INFO_KEY]);
+      error_code = pr_clone_value (&bts->cur_key, key_info[BTREE_KEY_INFO_KEY]);
+    }
+  if (error_code != NO_ERROR)
+    {
+      goto error;
     }
 
   /* Get overflow key and overflow oids */
@@ -22565,7 +22602,11 @@ btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VAL
 	       * key_value must keep that buffer until it is cleared. A compressed string is decompressed into
 	       * a buffer of first_value itself, which is cleared at the end. */
 	      midxkey_val = db_get_midxkey (&key_value);
-	      pr_midxkey_get_element_nocopy (midxkey_val, 0, &first_value, NULL, NULL);
+	      ret = pr_midxkey_get_element_nocopy (midxkey_val, 0, &first_value, NULL, NULL);
+	      if (ret != NO_ERROR)
+		{
+		  goto end;
+		}
 	      value_p = &first_value;
 	    }
 
@@ -22593,7 +22634,7 @@ btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VAL
 
   if (is_visible)
     {
-      (void) pr_clone_value (value_p, key);
+      ret = pr_clone_value (value_p, key);
     }
 
   btree_clear_key_value (&clear_key, &key_value);
@@ -22753,6 +22794,13 @@ btree_rv_save_keyval_for_undo (BTID_INT * btid, DB_VALUE * key, OID * cls_oid, O
 	  + BTREE_OBJECT_MAX_SIZE	/* Object OID and all its info. */
 	  + key_len		/* key length */
 	  + (2 * INT_ALIGNMENT));	/* extra space for alignment */
+
+  /* the caller changes no page before it has the undo data */
+  ret = log_prior_reserve_record (NULL, size);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
 
   /* Allocate enough memory to handle estimated size. */
   if (*data == NULL)
@@ -22958,6 +23006,13 @@ btree_rv_save_keyval_for_undo_two_objects (BTID_INT * btid, DB_VALUE * key, BTRE
     2 * OR_OID_SIZE +		/* second_version */
     key_len +			/* key_length */
     2 * INT_ALIGNMENT;		/* extra space for alignment */
+
+  /* the caller changes no page before it has the undo data */
+  error_code = log_prior_reserve_record (NULL, size);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
   /* Allocate enough memory to handle estimated size. */
   if (*data == NULL)
@@ -23974,7 +24029,7 @@ btree_rv_keyval_undo_insert (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   if (err != NO_ERROR)
     {
       ASSERT_ERROR ();
-      assert (err == ER_BTREE_UNKNOWN_KEY || err == NO_ERROR || err == ER_INTERRUPTED);
+      assert (err == ER_BTREE_UNKNOWN_KEY || err == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return err;
     }
 
@@ -24088,7 +24143,7 @@ btree_rv_keyval_undo_insert_mvcc_delid (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   if (err != NO_ERROR)
     {
       ASSERT_ERROR ();
-      assert (err == ER_BTREE_UNKNOWN_KEY || err == NO_ERROR || err == ER_INTERRUPTED);
+      assert (err == ER_BTREE_UNKNOWN_KEY || err == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return err;
     }
 
@@ -24137,7 +24192,8 @@ btree_rv_keyval_undo_delete (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
-      assert (error_code == ER_BTREE_DUPLICATE_OID || error_code == ER_INTERRUPTED);
+      assert (error_code == ER_BTREE_DUPLICATE_OID || error_code == ER_INTERRUPTED
+	      || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return error_code;
     }
 
@@ -25308,12 +25364,17 @@ btree_range_opt_check_add_index_key (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, 
       pr_clear_value (&(last_item->index_value));
       if (bts->is_cur_key_compressed)
 	{
-	  pr_midxkey_add_prefix (&(last_item->index_value), &(bts->common_prefix_key), &(bts->cur_key),
-				 bts->common_prefix_size);
+	  error =
+	    pr_midxkey_add_prefix (&(last_item->index_value), &(bts->common_prefix_key), &(bts->cur_key),
+				   bts->common_prefix_size);
 	}
       else
 	{
-	  pr_clone_value (&(bts->cur_key), &(last_item->index_value));
+	  error = pr_clone_value (&(bts->cur_key), &(last_item->index_value));
+	}
+      if (error != NO_ERROR)
+	{
+	  goto exit;
 	}
 
       COPY_OID (&(last_item->inst_oid), p_new_oid);
@@ -25334,12 +25395,19 @@ btree_range_opt_check_add_index_key (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, 
       multi_range_opt->top_n_items[multi_range_opt->cnt] = curr_item;
       if (bts->is_cur_key_compressed)
 	{
-	  pr_midxkey_add_prefix (&(curr_item->index_value), &(bts->common_prefix_key), &(bts->cur_key),
-				 bts->common_prefix_size);
+	  error =
+	    pr_midxkey_add_prefix (&(curr_item->index_value), &(bts->common_prefix_key), &(bts->cur_key),
+				   bts->common_prefix_size);
 	}
       else
 	{
-	  pr_clone_value (&(bts->cur_key), &(curr_item->index_value));
+	  error = pr_clone_value (&(bts->cur_key), &(curr_item->index_value));
+	}
+      if (error != NO_ERROR)
+	{
+	  multi_range_opt->top_n_items[multi_range_opt->cnt] = NULL;
+	  db_private_free (thread_p, curr_item);
+	  goto exit;
 	}
 
       COPY_OID (&(curr_item->inst_oid), p_new_oid);
@@ -26181,6 +26249,12 @@ btree_ils_adjust_range (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
   dom = curr_key->data.midxkey.domain->setdomain;
 
   /* copy prefix of current key into target key */
+  int error = NO_ERROR;
+  for (i = 0; i < curr_key->data.midxkey.ncolumns; i++)
+    {
+      db_make_null (&new_key_dbvals[i]);
+    }
+  db_make_null (&new_key);
   i = 0;
   if (bts->is_cur_key_compressed)
     {
@@ -26188,7 +26262,12 @@ btree_ils_adjust_range (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
       assert (bts->common_prefix_size > 0);
       while (i < prefix_len && i < bts->common_prefix_size)
 	{
-	  pr_midxkey_get_element_nocopy (&bts->common_prefix_key.data.midxkey, i, &new_key_dbvals[i], NULL, NULL);
+	  error =
+	    pr_midxkey_get_element_nocopy (&bts->common_prefix_key.data.midxkey, i, &new_key_dbvals[i], NULL, NULL);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
 	  dom = dom->next;	/* get to coerce domain */
 	  i++;
 	}
@@ -26196,20 +26275,18 @@ btree_ils_adjust_range (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
 
   while (i < prefix_len)
     {
-      pr_midxkey_get_element_nocopy (&curr_key->data.midxkey, i, &new_key_dbvals[i], NULL, NULL);
+      error = pr_midxkey_get_element_nocopy (&curr_key->data.midxkey, i, &new_key_dbvals[i], NULL, NULL);
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
       dom = dom->next;		/* get to coerce domain */
       i++;
     }
 
   if (prefix_len < curr_key->data.midxkey.ncolumns)
     {
-      /* build suffix */
-      for ( /*i = prefix_len */ ; i < curr_key->data.midxkey.ncolumns; i++)
-	{
-	  db_make_null (&new_key_dbvals[i]);
-	}
-
-      /* The data value is set to NULL, 
+      /* the suffix is NULL. The data value is set to NULL, 
        * But the minimum and maximum values of the actual meaning are set to min_max_val.type. */
       midxkey.min_max_val.position = prefix_len;
       if ((dom->is_desc && !use_desc_index) || (!dom->is_desc && use_desc_index))
@@ -26233,8 +26310,13 @@ btree_ils_adjust_range (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
   midxkey.size = 0;
   db_make_midxkey (&new_key, &midxkey);
   new_key.need_clear = true;
-  pr_midxkey_add_elements (&new_key, new_key_dbvals, curr_key->data.midxkey.ncolumns,
-			   curr_key->data.midxkey.domain->setdomain);
+  error =
+    pr_midxkey_add_elements (&new_key, new_key_dbvals, curr_key->data.midxkey.ncolumns,
+			     curr_key->data.midxkey.domain->setdomain);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
 
 #if !defined(NDEBUG)
   if (DB_IS_NULL (target_key))
@@ -26260,15 +26342,21 @@ btree_ils_adjust_range (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
 
   /* register key in range: a key of the index's own domain */
   pr_clear_value (target_key);
-  pr_clone_value (&new_key, target_key);
-  pr_clear_value (&new_key);
+  error = pr_clone_value (&new_key, target_key);
   *target_bound = NULL;
+
+end:
+  pr_clear_value (&new_key);
 
   for (i = 0; i < prefix_len; i++)
     {
       pr_clear_value (&new_key_dbvals[i]);	/* it might be alloced/copied */
     }
   db_private_free (thread_p, new_key_dbvals);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   /* all ok */
   return btree_scan_update_range (thread_p, bts, key_range);
@@ -26394,8 +26482,12 @@ btree_get_next_node_info (THREAD_ENTRY * thread_p, BTID * btid, BTREE_NODE_SCAN 
 	}
 
       pr_clear_value (node_info[BTREE_NODE_INFO_FIRST_KEY]);
-      pr_clone_value (&key_value, node_info[BTREE_NODE_INFO_FIRST_KEY]);
+      const int first_error = pr_clone_value (&key_value, node_info[BTREE_NODE_INFO_FIRST_KEY]);
       btree_clear_key_value (&clear_key, &key_value);
+      if (first_error != NO_ERROR)
+	{
+	  goto error;
+	}
 
       /* Get last key */
       if (spage_get_record (thread_p, btns->crt_page, key_cnt, &rec, PEEK) != S_SUCCESS)
@@ -26409,8 +26501,12 @@ btree_get_next_node_info (THREAD_ENTRY * thread_p, BTID * btid, BTREE_NODE_SCAN 
 	}
 
       pr_clear_value (node_info[BTREE_NODE_INFO_LAST_KEY]);
-      pr_clone_value (&key_value, node_info[BTREE_NODE_INFO_LAST_KEY]);
+      const int last_error = pr_clone_value (&key_value, node_info[BTREE_NODE_INFO_LAST_KEY]);
       btree_clear_key_value (&clear_key, &key_value);
+      if (last_error != NO_ERROR)
+	{
+	  goto error;
+	}
     }
   else
     {
@@ -42308,12 +42404,13 @@ page_key_boundary::~page_key_boundary ()
   pr_clear_value (&m_right_key);
 }
 
-void
+int
 page_key_boundary::set_value (DB_VALUE &dest_value, DB_VALUE &src_value, bool &clear_src_value)
 {
   pr_clear_value (&dest_value);
-  pr_clone_value (&src_value, &dest_value);
+  int error = pr_clone_value (&src_value, &dest_value);
   btree_clear_key_value (&clear_src_value, &src_value);
+  return error;
 }
 
 int
@@ -42349,10 +42446,10 @@ page_key_boundary::set_value (THREAD_ENTRY * thread_p, DB_VALUE &dest_value, BTI
       return ER_FAILED;
     }
 
-  pr_clone_value (&boundary_value, &dest_value);
+  int error = pr_clone_value (&boundary_value, &dest_value);
   btree_clear_key_value (&clear_boundary_value, &boundary_value);
 
-  return NO_ERROR;
+  return error;
 }
 
 /*
@@ -42376,7 +42473,11 @@ page_key_boundary::update_boundary_eq (THREAD_ENTRY * thread_p, BTID_INT * btid,
 
   /* value [subtree_slot - 1] < search_key <= subtree_value
    * search_key == subtree_value */
-  set_value (m_right_key, subtree_value, clear_subtree_value);
+  error = set_value (m_right_key, subtree_value, clear_subtree_value);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
   m_is_inf_right_key = false;
 
   /* update left value boundary only if there is a slot sitting left to current subtree entry */
@@ -42408,7 +42509,11 @@ page_key_boundary::update_boundary_lt (THREAD_ENTRY * thread_p, BTID_INT * btid,
   int error = NO_ERROR;
 
   /* value (left_subtree_rec) < search_key <= subtree_value */
-  set_value (m_right_key, subtree_value, clear_subtree_value);
+  error = set_value (m_right_key, subtree_value, clear_subtree_value);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
   m_is_inf_right_key = false;
 
   error = set_value (thread_p, m_left_key, btid, page_ptr, left_subtree_rec);
@@ -42439,7 +42544,11 @@ page_key_boundary::update_boundary_gt_or_eq (THREAD_ENTRY * thread_p, BTID_INT *
   int error = NO_ERROR;
 
   /* subtree_value <= search_key < value [subtree_slot + 1] */
-  set_value (m_left_key, subtree_value, clear_subtree_value);
+  error = set_value (m_left_key, subtree_value, clear_subtree_value);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
   m_is_inf_left_key = false;
 
   if (subtree_slot + 1 < key_cnt)
@@ -42563,6 +42672,8 @@ void btree_insert_list::prepare_list (void)
       return (result == DB_LT) ? true : false;
     };
 
+  // a comparison without an answer would leave the keys in a wrong order
+  cubmem::no_refusal scope (SIZE_MAX);
   std::sort (m_sorted_keys_oids.begin (), m_sorted_keys_oids.end (), compare_fn);
   m_use_sorted_bulk_insert = true;
   m_use_page_boundary_check = true;

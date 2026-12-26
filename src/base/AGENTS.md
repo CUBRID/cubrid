@@ -11,13 +11,12 @@ For engine-wide coding style, memory/exception handling, and error-code conventi
 | File | Description |
 |------|-------------|
 | `memory_alloc.c/h` | Core allocation: `db_private_alloc`/`free`/`realloc`, `free_and_init` macro, obstack heap wrappers |
+| `runtime_memory.c/h` | Thread heaps, the workspace heap of a client, query contexts, arenas of cached plans, and the memory limit |
 | `area_alloc.c/h` | Slab-like allocator for fixed-size objects (parse tree nodes, set elements); lock-free bitmap per block |
 | `mem_block.hpp/cpp` | C++ RAII memory blocks (`cubmem` namespace): `extensible_block`, `stack_block`, pluggable `block_allocator` |
 | `memory_private_allocator.hpp/cpp` | STL-compatible `cubmem::private_allocator<T>` backed by per-thread private heap |
 | `memory_wrapper.hpp` | **MUST be last `#include`** (CI-enforced). SERVER_MODE: overloads global new/delete for memory monitoring |
 | `memory_cwrapper.h` | C-compatible memory wrapper, **safe in headers**. SERVER_MODE: redefines malloc/free as tracked inline functions |
-| `fixed_alloc.c` | Thin wrapper around heaplayers fixed-size heap |
-| `fixed_size_allocator.hpp` | C++17 template fixed-size allocator with freelist, block growth |
 | `memory_hash.c/h` | General-purpose chaining hash table (`MHT_TABLE`) with LRU support; also `MHT_HLS_TABLE` for hash list scan |
 | `memory_reference_store.hpp` | Template `cubmem::reference_store<T>` for owned vs. borrowed pointer tracking |
 | `memory_monitor_*.cpp/hpp` | Memory monitoring subsystem: per-file:line allocation stats, 16-byte `MMON_METAINFO` metadata per block |
@@ -151,10 +150,10 @@ For engine-wide coding style, memory/exception handling, and error-code conventi
 
 ### Memory Allocation Hierarchy
 
-- `memory_wrapper.hpp` → `memory_cwrapper.h` → allocators (`db_private_alloc`, `area_alloc`, `fixed_alloc`)
+- `memory_wrapper.hpp` → `memory_cwrapper.h` → allocators (`db_private_alloc`, `area_alloc`)
 - `memory_wrapper.hpp`: SERVER_MODE only, overrides global `new`/`delete`, **MUST be last include**
 - `memory_cwrapper.h`: SERVER_MODE only, overrides `malloc`/`free`, safe in headers
-- `db_private_alloc`: per-thread LEA heap (SERVER), `db_ws_alloc` workspace (CS), conditional (SA)
+- `db_private_alloc`: per-thread heap (SERVER), `db_ws_alloc` workspace (CS), conditional (SA). Both heaps are of `runtime_memory.c`; the client library compiles only that part of it
 - `area_alloc`: slab allocator for parse nodes, set elements
 
 ### Lock-Free Structure Layers

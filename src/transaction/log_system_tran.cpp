@@ -27,12 +27,15 @@
 #include "thread_manager.hpp"
 
 #include <forward_list>
+#include <memory>
 #include <mutex>
+#include <new>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 std::mutex systb_Mutex;
 std::forward_list<log_tdes *> systb_Free_tdes_list;
+std::forward_list<log_tdes *> systb_Claimed_nodes;	// their list nodes: to give a tdes back needs no memory
 TRANID systb_Next_tranid = LOG_SYSTEM_WORKER_FIRST_TRANID;
 
 // recovery - simulate the system workers from runtime
@@ -41,9 +44,18 @@ std::map<TRANID, log_tdes *> systb_System_tdes;
 static log_tdes *
 systdes_create_tdes ()
 {
-  log_tdes *tdes = new log_tdes ();
-  logtb_initialize_tdes (tdes, LOG_SYSTEM_TRAN_INDEX);
-  return tdes;
+  std::unique_ptr<log_tdes> tdes (new log_tdes ());	// does not throw, see memory_wrapper.hpp
+  if (tdes == NULL)
+    {
+      throw std::bad_alloc ();
+    }
+  logtb_initialize_tdes (tdes.get (), LOG_SYSTEM_TRAN_INDEX);
+  if (tdes->log_upd_stats.unique_stats_hash == NULL || tdes->log_upd_stats.classes_cos_hash == NULL)
+    {
+      logtb_finalize_tdes (NULL, tdes.get ());
+      throw std::bad_alloc ();
+    }
+  return tdes.release ();
 }
 
 static void
@@ -67,7 +79,16 @@ systdes_retire_tdes (log_tdes *tdes)
   if (tdes != NULL)
     {
       logtb_clear_tdes (NULL, tdes);
-      systb_Free_tdes_list.push_front (tdes);
+      if (systb_Claimed_nodes.empty ())
+	{
+	  systb_Free_tdes_list.push_front (tdes);
+	}
+      else
+	{
+	  systb_Free_tdes_list.splice_after (systb_Free_tdes_list.before_begin (), systb_Claimed_nodes,
+					     systb_Claimed_nodes.before_begin ());
+	  systb_Free_tdes_list.front () = tdes;
+	}
 
       systdes_remove_tdes_from_map (tdes->trid);
       tdes = NULL;
@@ -84,19 +105,26 @@ systdes_claim_tdes ()
   if (systb_Free_tdes_list.empty ())
     {
       // generate new log_tdes
-      tdes = systdes_create_tdes ();
-      tdes->trid = systb_Next_tranid;
+      systb_Free_tdes_list.push_front (NULL);
+      try
+	{
+	  systb_Free_tdes_list.front () = systdes_create_tdes ();
+	}
+      catch (...)
+	{
+	  systb_Free_tdes_list.pop_front ();
+	  throw;
+	}
+      systb_Free_tdes_list.front ()->trid = systb_Next_tranid;
       systb_Next_tranid += LOG_SYSTEM_WORKER_INCR_TRANID;
     }
-  else
-    {
-      tdes = systb_Free_tdes_list.front ();
-      systb_Free_tdes_list.pop_front ();
-    }
+  tdes = systb_Free_tdes_list.front ();
   assert (tdes->trid < NULL_TRANID && tdes->trid > systb_Next_tranid);
 
+  systb_System_tdes[tdes->trid] = tdes;	// can throw: the tdes is still a free one
   tdes->state = TRAN_ACTIVE;
-  systb_System_tdes[tdes->trid] = tdes;
+  systb_Claimed_nodes.splice_after (systb_Claimed_nodes.before_begin (), systb_Free_tdes_list,
+				    systb_Free_tdes_list.before_begin ());
 
   return tdes;
 }

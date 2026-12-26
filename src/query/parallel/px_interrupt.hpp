@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <new>
 #include <vector>
 #include "error_context.hpp"
 namespace parallel_query
@@ -63,12 +64,25 @@ namespace parallel_query
       static constexpr bool s_no_logging = false;
       std::mutex m_mutex;
       std::vector<er_message *> m_error_messages;
+      er_message *m_first_message;	// made here: the error of the worker may be that there is no memory
       err_messages_with_lock()
 	:m_mutex (),
-	 m_error_messages ()
-      {}
+	 m_error_messages (),
+	 m_first_message (nullptr)
+      {
+	try
+	  {
+	    m_error_messages.reserve (1);
+	    m_first_message = new er_message (s_no_logging);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    // move_top_error_message_to_this () tries again
+	  }
+      }
       ~err_messages_with_lock()
       {
+	delete m_first_message;
 	for (auto *msg : m_error_messages)
 	  {
 	    delete msg;
@@ -83,8 +97,26 @@ namespace parallel_query
 	    return 0;
 	  }
 	std::lock_guard<std::mutex> lock (m_mutex);
-	m_error_messages.push_back (new cuberr::er_message (s_no_logging));
 	int err_id = err_level.err_id;
+	if (m_first_message != nullptr)
+	  {
+	    m_error_messages.push_back (m_first_message);
+	    m_first_message = nullptr;
+	  }
+	else
+	  {
+	    try
+	      {
+		m_error_messages.reserve (m_error_messages.size () + 1);
+		m_error_messages.push_back (new er_message (s_no_logging));
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		// the leader has the error of another worker
+		err_level.clear_error ();
+		return err_id;
+	      }
+	  }
 	m_error_messages.back()->swap (err_level);
 	return err_id;
       }

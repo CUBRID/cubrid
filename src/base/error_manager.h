@@ -306,6 +306,8 @@ extern "C"
 				int num_args, ...);
   extern void er_set_with_oserror (int severity, const char *file_name, const int line_no, int err_id, int num_args,
 				   ...);
+  extern void er_set_with_reason (int severity, const char *file_name, const int line_no, int err_id,
+				  const char *reason, int num_args, ...);
   typedef void (*er_log_handler_t) (unsigned int);
   extern er_log_handler_t er_register_log_handler (er_log_handler_t f);
 

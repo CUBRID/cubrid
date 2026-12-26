@@ -30,6 +30,7 @@
 #include "xasl.h"
 #include "px_scan_instnum.hpp"
 #include "px_scan_result_type.hpp"
+#include "runtime_memory.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -63,6 +64,8 @@ namespace parallel_scan
     public:
       result_handler (QUERY_ID query_id, interrupt *interrupt_p, err_messages_with_lock *err_messages_p, int parallelism,
 		      XASL_NODE *orig_xasl_tree_for_domain_resolve);
+      /* makes the room for what each worker adds, before the workers start */
+      void reserve_results ();
       void read_initialize (THREAD_ENTRY *thread_p);
       SCAN_CODE read (THREAD_ENTRY *thread_p, read_dest_type *dest);
       void read_finalize (THREAD_ENTRY *thread_p);
@@ -265,6 +268,23 @@ namespace parallel_scan
     DISCARD	/* release on heap 0 without cloning; the interrupt path */
   };
 
+  /* Per-aggregate partial snapshot stashed by a BUILDVALUE_OPT worker at write_finalize ()
+   * on its own query_ctx shard; merged by the coordinator after the worker barrier. */
+  struct buildvalue_partial_entry
+  {
+    bool has_data = false;
+    bool has_list_id = false;
+    INT64 curr_cnt = 0;
+    INT64 nlargers = 0;
+    double percentile_ratio = 0.0;
+    SUM_ACC sum_acc;
+    DB_VALUE value;
+    DB_VALUE value2;
+    QFILE_LIST_ID list_id;
+
+    buildvalue_partial_entry ();
+  };
+
   template <>
   class result_handler <RESULT_TYPE::BUILDVALUE_OPT>
   {
@@ -278,10 +298,9 @@ namespace parallel_scan
       void read_initialize (THREAD_ENTRY *thread_p);
       SCAN_CODE read (THREAD_ENTRY *thread_p, read_dest_type *dest);
       void read_finalize (THREAD_ENTRY *thread_p);
-      /* Move (or release) every original accumulator. BORROW is what the manager performs before
-       * it starts the workers; read () performs the matching RESTORE, or DISCARD when the pass was
-       * interrupted. All three walk the same per-function dispatch, so a value is only touched by
-       * the direction that owns it. */
+      /* Kept for caller compatibility: post-barrier merge keeps m_orig_agg_list on the
+       * coordinator's own private heap (BORROW/RESTORE are no-ops; DISCARD cleans stashed
+       * worker partials on early abort paths that skip read ()). */
       SCAN_CODE rehome_agg_list (THREAD_ENTRY *thread_p, agg_rehome_dir dir);
       void write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list, write_dest_type *agg_list, VAL_DESCR *vd,
 			     xasl_node *xasl_p);
@@ -293,16 +312,14 @@ namespace parallel_scan
        * ones that accumulate */
       bool open_worker_list (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node);
       bool add_to_worker_list (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node, DB_VALUE *db_value_p);
-      void merge_worker_list (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p, AGGREGATE_TYPE *cur_agg_p);
       template <FUNC_CODE F>
       bool initialize_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node);
       template <FUNC_CODE F>
       bool accumulate_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node, DB_VALUE *db_value_p);
-      template <FUNC_CODE F>
-      SCAN_CODE rehome_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p, agg_rehome_dir dir);
-      SCAN_CODE rehome_dispatch (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p, agg_rehome_dir dir);
-      template <FUNC_CODE F>
-      void finalize_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p, AGGREGATE_TYPE *cur_agg_p);
+      void clear_partial_entry (THREAD_ENTRY *thread_p, buildvalue_partial_entry &entry);
+      void clear_partial_vec (THREAD_ENTRY *thread_p, std::vector<buildvalue_partial_entry> &partials);
+      void clear_worker_partials (THREAD_ENTRY *thread_p);
+      bool merge_partial_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p, buildvalue_partial_entry &partial);
       int m_parallelism;
       std::mutex m_result_mutex;
       std::condition_variable m_result_cv;
@@ -311,7 +328,9 @@ namespace parallel_scan
       interrupt *m_interrupt_p;
       err_messages_with_lock *m_err_messages_p;
       AGGREGATE_TYPE *m_orig_agg_list;
-      std::mutex writer_results_mutex;
+      rtmem_query_ctx_t *m_qctx;
+      std::mutex m_partials_mutex;
+      std::vector<std::vector<buildvalue_partial_entry>> m_worker_partials;
       thread_local static AGGREGATE_TYPE *tl_agg_p;
       thread_local static OUTPTR_LIST *tl_outptr_list_p;
       thread_local static VAL_DESCR *tl_vd;

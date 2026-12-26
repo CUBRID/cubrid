@@ -661,8 +661,8 @@ pt_eval_value_path (PARSER_CONTEXT * parser, PT_NODE * path)
 	  tmp->line_number = path->line_number;
 	  tmp->column_number = path->column_number;
 	  /* NOTE node IS NO LONGER TYPE PT_NAME! */
-	  pr_clear_value (&val);
 	}
+      pr_clear_value (&val);
       return tmp;
     }
   else

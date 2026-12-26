@@ -410,6 +410,15 @@ tran_commit (bool retain_lock)
 	case TRAN_UNACTIVE_UNILATERALLY_ABORTED:
 	  /* The commit failed */
 	  ASSERT_ERROR_AND_SET (error_code);
+
+	  /* The workspace has what the server rolled back. A class would count as current again once another change of it
+	   * reaches the same cache coherency number. */
+#if defined(SA_MODE)
+	  ws_clear ();
+#else /* SA_MODE */
+	  ws_abort_mops (false);
+	  ws_filter_dirty ();
+#endif /* SA_MODE */
 #if defined(CUBRID_DEBUG)
 	  er_log_debug (ARG_FILE_LINE, "tran_commit: Unable to commit. Transaction was aborted\n");
 #endif /* CUBRID_DEBUG */
@@ -557,9 +566,8 @@ tran_abort (void)
   /* a statement failed before, e.g. by a BEFORE ROLLBACK trigger, has gone with the transaction */
   er_stmt_fail_note_tran_end ();
 
-  /* Clear any query cursor */
-  assert (!tran_was_latest_query_committed ());
-
+  /* Clear any query cursor. The server can have committed the latest query and the client failed on its result, e.g.
+   * without memory for the list id: the abort finds an empty transaction then. */
   if (tran_was_latest_query_ended ())
     {
       /* Query ended with latest executed query. No need to notify server. */
@@ -725,13 +733,9 @@ tran_abort_only_client (bool is_server_down)
       return NO_ERROR;
     }
 
-  /* Remove any dirty objects and close all open query cursors.
-   * The callers still hold the classes of the failed request while the server-down error unwinds,
-   * so keep the decached objects until ws_final () (at the next restart, or in db_shutdown_sub () of a sub-client). */
-  ws_set_defer_free (is_server_down);
+  /* Remove any dirty objects and close all open query cursors. */
   ws_abort_mops (true);
   ws_filter_dirty ();
-  ws_set_defer_free (false);
   db_clear_client_query_result (false, true);
 
   /* the server already aborted the transaction, and any open stream with it */

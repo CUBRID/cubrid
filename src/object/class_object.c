@@ -317,7 +317,7 @@ classobj_free_prop (DB_SEQ * properties)
  *    new value and a non-zero is returned from the function.
  *    If the property does not exist, it will be added to the end of the
  *    list.
- *   return: index of the replaced property, 0 if not found
+ *   return: index of the replaced property, 0 if not found, error code (< 0) if the property was not put
  *   properties(in): property list
  *   name(in): property name
  *   pvalue(in): new property value
@@ -373,21 +373,28 @@ classobj_put_prop (DB_SEQ * properties, const char *name, DB_VALUE * pvalue)
     {
       if (found)
 	{
-	  set_put_element (properties, found, pvalue);
+	  error = set_put_element (properties, found, pvalue);
 	}
       else
 	{
-	  /* start with the property value to avoid growing the array twice */
-	  set_put_element (properties, max + 1, pvalue);
-	  db_make_string (&value, name);
-	  set_put_element (properties, max, &value);
-	  pr_clear_value (&value);
+	  /* start with the property value to avoid growing the array twice; no name is put without its value */
+	  error = set_put_element (properties, max + 1, pvalue);
+	  if (error == NO_ERROR)
+	    {
+	      db_make_string (&value, name);
+	      error = set_put_element (properties, max, &value);
+	      pr_clear_value (&value);
+	    }
 	}
     }
 
   if (error != NO_ERROR)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      if (error != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	}
+      return error;
     }
 
   return (found);
@@ -706,6 +713,7 @@ error_condition:
   if (*new_properties != NULL)
     {
       classobj_free_prop (*new_properties);
+      *new_properties = NULL;
     }
 
   if (constraints != NULL)
@@ -1031,6 +1039,7 @@ classobj_put_index (DB_SEQ ** properties, SM_CLASS_CONSTRAINT * con, const BTID 
   char buf[128], *pbuf;
   int constraint_seq_index;
   int num_attrs = 0;
+  int error;
 
   db_make_null (&pvalue);
   db_make_null (&value);
@@ -1055,7 +1064,11 @@ classobj_put_index (DB_SEQ ** properties, SM_CLASS_CONSTRAINT * con, const BTID 
    */
   found = classobj_get_prop (*properties, prop_name, &pvalue);
 
-  if (found)
+  if (found < 0)
+    {
+      goto error;
+    }
+  else if (found)
     {
       unique_property = db_get_set (&pvalue);
     }
@@ -1283,18 +1296,22 @@ classobj_put_index (DB_SEQ ** properties, SM_CLASS_CONSTRAINT * con, const BTID 
   /* Append the constraint to the unique property sequence */
   db_make_sequence (&value, constraint);
   constraint = NULL;
-  classobj_put_prop (unique_property, con->name, &value);
+  error = classobj_put_prop (unique_property, con->name, &value);
   pr_clear_value (&value);
+  if (error < 0)
+    {
+      goto error;
+    }
 
   /* Put/Replace the unique property */
   db_make_sequence (&value, unique_property);
   unique_property = NULL;
-  classobj_put_prop (*properties, prop_name, &value);
+  error = classobj_put_prop (*properties, prop_name, &value);
   pr_clear_value (&value);
-
-  if (found)
+  db_make_null (&pvalue);	/* its sequence was unique_property */
+  if (error < 0)
     {
-      pr_clear_value (&pvalue);
+      goto error;
     }
 
   /* Just to be sure. */
@@ -1307,6 +1324,7 @@ error:
   if (is_new_created && *properties != NULL)
     {
       set_free (*properties);
+      *properties = NULL;
     }
 
   if (found)
@@ -1532,7 +1550,7 @@ classobj_put_foreign_key_ref (DB_SEQ ** properties, SM_FOREIGN_KEY_INFO * fk_inf
       goto end;
     }
 
-  if (classobj_put_prop (*properties, SM_PROPERTY_PRIMARY_KEY, &prop_val) == 0)
+  if (classobj_put_prop (*properties, SM_PROPERTY_PRIMARY_KEY, &prop_val) <= 0)
     {
       assert (er_errid () != NO_ERROR);
       err = er_errid ();
@@ -1708,7 +1726,7 @@ classobj_rename_foreign_key_ref (DB_SEQ ** properties, const BTID * btid, const 
       goto end;
     }
 
-  if (classobj_put_prop (*properties, SM_PROPERTY_PRIMARY_KEY, &prop_val) == 0)
+  if (classobj_put_prop (*properties, SM_PROPERTY_PRIMARY_KEY, &prop_val) <= 0)
     {
       err = (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
       goto end;
@@ -1863,7 +1881,7 @@ classobj_drop_foreign_key_ref (DB_SEQ ** properties, const BTID * btid, const ch
       goto end;
     }
 
-  if (classobj_put_prop (*properties, SM_PROPERTY_PRIMARY_KEY, &prop_val) == 0)
+  if (classobj_put_prop (*properties, SM_PROPERTY_PRIMARY_KEY, &prop_val) <= 0)
     {
       assert (er_errid () != NO_ERROR);
       err = er_errid ();
@@ -1899,7 +1917,8 @@ classobj_find_prop_constraint (DB_SEQ * properties, const char *prop_name, const
   int found = 0;
 
   db_make_null (&prop_val);
-  if (classobj_get_prop (properties, prop_name, &prop_val) > 0)
+  found = classobj_get_prop (properties, prop_name, &prop_val);
+  if (found > 0)
     {
       prop_seq = db_get_set (&prop_val);
       found = classobj_get_prop (prop_seq, cnstr_name, cnstr_val);
@@ -2004,6 +2023,11 @@ classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * c
   property_type = classobj_map_constraint_to_property (cons->type);
 
   found = classobj_get_prop (properties, property_type, &prop_val);
+  if (found < 0)
+    {
+      error = found;
+      goto end;
+    }
   if (found == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
@@ -2013,6 +2037,11 @@ classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * c
 
   prop_seq = db_get_set (&prop_val);
   found = classobj_get_prop (prop_seq, cons->name, &cnstr_val);
+  if (found < 0)
+    {
+      error = found;
+      goto end;
+    }
   if (found == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
@@ -2056,6 +2085,11 @@ classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * c
 
   db_make_sequence (&cnstr_val, idx_seq);
   found = classobj_put_prop (prop_seq, cons->name, &cnstr_val);
+  if (found < 0)
+    {
+      error = found;
+      goto end;
+    }
   if (found == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
@@ -2065,6 +2099,11 @@ classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * c
 
   db_make_sequence (&prop_val, prop_seq);
   found = classobj_put_prop (properties, property_type, &prop_val);
+  if (found < 0)
+    {
+      error = found;
+      goto end;
+    }
   if (found == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
@@ -2579,6 +2618,7 @@ classobj_cache_constraints (SM_CLASS * class_)
   SM_ATTRIBUTE *att;
   DB_VALUE un_value;
   DB_SEQ *un_seq;
+  int found;
   int i;
   bool ok = true;
   int num_constraint_types = NUM_CONSTRAINT_TYPES;
@@ -2605,7 +2645,12 @@ classobj_cache_constraints (SM_CLASS * class_)
 
   for (i = 0; i < num_constraint_types && ok; i++)
     {
-      if (classobj_get_prop (class_->properties, Constraint_properties[i], &un_value) > 0)
+      found = classobj_get_prop (class_->properties, Constraint_properties[i], &un_value);
+      if (found < 0)
+	{
+	  ok = 0;
+	}
+      else if (found > 0)
 	{
 	  if (DB_VALUE_TYPE (&un_value) == DB_TYPE_SEQUENCE)
 	    {
@@ -3203,7 +3248,7 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
   DB_SET *props, *info, *fk;
   DB_VALUE pvalue, uvalue, bvalue, avalue, fvalue, statusval;
   DB_VALUE index_type, options, cvalue, created_time, updated_time;
-  int i, j, k, e, len, info_len, att_cnt;
+  int i, j, k, e, len, info_len, att_cnt, found;
   int *asc_desc;
   int num_constraint_types = NUM_CONSTRAINT_TYPES;
 
@@ -3232,7 +3277,12 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
    */
   for (k = 0; k < num_constraint_types; k++)
     {
-      if (classobj_get_prop (class_props, Constraint_properties[k], &pvalue) > 0)
+      found = classobj_get_prop (class_props, Constraint_properties[k], &pvalue);
+      if (found < 0)
+	{
+	  goto other_error;
+	}
+      if (found > 0)
 	{
 	  /* get the sequence & its size */
 	  if (DB_VALUE_TYPE (&pvalue) != DB_TYPE_SEQUENCE)
@@ -6854,6 +6904,70 @@ classobj_make_class (const char *name)
 }
 
 /*
+ * classobj_detach_attributes() - classobj_detach_class () for a list of attributes
+ *   return: none
+ *   attributes(in/out): attributes of a class
+ */
+static void
+classobj_detach_attributes (SM_ATTRIBUTE * attributes)
+{
+  SM_ATTRIBUTE *att;
+  SETREF *ref, *own;
+  SETOBJ *set;
+
+  for (att = attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (att->triggers != NULL)
+	{
+	  tr_unlink_schema_cache (att->triggers);
+	}
+
+      /* a handle of a shared set that was given out is the reference of the class itself: the class gets one of its own */
+      if (DB_IS_NULL (&att->default_value.value) || !TP_IS_SET_TYPE (DB_VALUE_TYPE (&att->default_value.value)))
+	{
+	  continue;
+	}
+      ref = db_get_set (&att->default_value.value);
+      if (ref == NULL || ref->ref_count <= 1 || ref->set == NULL)
+	{
+	  continue;
+	}
+      set = ref->set;
+      setobj_release_references (set);
+      own = setobj_get_reference (set);
+      if (own == NULL)
+	{
+	  ref->set = set;
+	  set->references = ref;
+	  continue;
+	}
+      att->default_value.value.data.set = own;
+      set_free (ref);
+    }
+}
+
+/*
+ * classobj_detach_class() - What classobj_free_class () does outside the memory of a class, for one that is freed later:
+ *                           its trigger caches leave the global list, and a handle of a shared set loses the set
+ *   return: none
+ *   class(in/out): class structure
+ *
+ * Note: The authorization cache stays on its global list: the list reads and writes only the cache and the class, and
+ *       both live until classobj_free_class () takes the cache out.
+ */
+void
+classobj_detach_class (SM_CLASS * class_)
+{
+  if (class_->triggers != NULL)
+    {
+      tr_unlink_schema_cache (class_->triggers);
+    }
+  classobj_detach_attributes (class_->attributes);
+  classobj_detach_attributes (class_->shared);
+  classobj_detach_attributes (class_->class_attributes);
+}
+
+/*
  * classobj_free_class() - Frees a class and any associated memory.
  *   return: none
  *   class(in): class structure
@@ -9019,6 +9133,11 @@ classobj_change_constraint_status (DB_SEQ * properties, SM_CLASS_CONSTRAINT * co
   property_type = classobj_map_constraint_to_property (cons->type);
 
   found = classobj_get_prop (properties, property_type, &prop_val);
+  if (found < 0)
+    {
+      error = found;
+      goto end;
+    }
   if (found == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
@@ -9028,6 +9147,11 @@ classobj_change_constraint_status (DB_SEQ * properties, SM_CLASS_CONSTRAINT * co
 
   prop_seq = db_get_set (&prop_val);
   found = classobj_get_prop (prop_seq, cons->name, &cnstr_val);
+  if (found < 0)
+    {
+      error = found;
+      goto end;
+    }
   if (found == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
@@ -9070,6 +9194,11 @@ classobj_change_constraint_status (DB_SEQ * properties, SM_CLASS_CONSTRAINT * co
 
   db_make_sequence (&cnstr_val, idx_seq);
   found = classobj_put_prop (prop_seq, cons->name, &cnstr_val);
+  if (found < 0)
+    {
+      error = found;
+      goto end;
+    }
   if (found == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
@@ -9079,6 +9208,11 @@ classobj_change_constraint_status (DB_SEQ * properties, SM_CLASS_CONSTRAINT * co
 
   db_make_sequence (&prop_val, prop_seq);
   found = classobj_put_prop (properties, property_type, &prop_val);
+  if (found < 0)
+    {
+      error = found;
+      goto end;
+    }
   if (found == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);

@@ -73,6 +73,7 @@
 #include "network_interface_cl.h"
 #include "boot_cl.h"
 #include "transaction_cl.h"
+#include "work_space.h"
 
 #if defined(WINDOWS)
 #include "file_io.h"		/* needed for _wyield() */
@@ -2359,6 +2360,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	}
       er_stmt_fail_begin (&stmt_fail_saved);
       stmt_fail_scope = true;
+      ws_free_deferred_objects ();
 
       /* echo each statement right before its result, before the time of the statement starts */
       if (csql_Is_echo_on && echo_text != NULL && !csql_echo_statement (session, num_stmts) && num_stmts == 0
@@ -2683,6 +2685,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
     }
 
   db_close_session (session);
+  ws_free_deferred_objects ();
 
   if (csql_Query_trace == true)
     {
@@ -2729,6 +2732,7 @@ error:
     {
       db_close_session (session);
     }
+  ws_free_deferred_objects ();
 
   free_attr_spec (&attr_spec);
   if (csql_is_auto_commit_requested (csql_arg))
@@ -3156,8 +3160,27 @@ csql_exit_session (int error, bool exit_flag)
 
       if (commit_on_shutdown && db_commit_transaction () < 0)
 	{
+	  csql_Error_code = CSQL_ERR_SQL_ERROR;
 	  nonscr_display_error (csql_Scratch_text, SCRATCH_TEXT_LEN);
 	  error = 1;
+	}
+    }
+
+  /* a prepared transaction is left to its coordinator, as at the shutdown */
+  if (prm_commit_on_shutdown && db_commit_is_needed () && !tran_is_2pc_prepared ())
+    {
+      /* here, because db_shutdown () cannot tell that its commit found no memory and was rolled back. Another error can
+       * come after the commit, as of an AFTER COMMIT trigger. */
+      if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  csql_Error_code = CSQL_ERR_SQL_ERROR;
+	  nonscr_display_error (csql_Scratch_text, SCRATCH_TEXT_LEN);
+	  error = 1;
+	}
+      if (db_commit_is_needed ())
+	{
+	  /* a commit that failed before it reached the server is not tried again by db_shutdown () */
+	  db_abort_transaction ();
 	}
     }
 

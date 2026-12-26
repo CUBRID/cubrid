@@ -156,6 +156,8 @@ extern CSS_CONN_ENTRY *css_find_conn_by_tran_index (int tran_index);
 extern CSS_CONN_ENTRY *css_find_conn_from_fd (SOCKET fd);
 extern int css_get_session_ids_for_active_connections (SESSION_ID ** ids, int *count);
 extern int css_shutdown_conn_by_tran_index (int tran_index, int wait_time);
+extern int css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index,
+					      int wait_time);
 
 extern int css_read_header (CSS_CONN_ENTRY * conn, const NET_HEADER * local_header);
 extern int css_receive_request (CSS_CONN_ENTRY * conn, unsigned short *rid, int *request, int *buffer_size);

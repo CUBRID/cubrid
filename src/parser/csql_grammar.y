@@ -22638,6 +22638,10 @@ json_table_column_behavior_rule
         DB_VALUE * temp = pt_value_to_db (this_parser, default_value);
         $$.m_behavior = JSON_TABLE_DEFAULT_VALUE;
         $$.m_default_value = db_value_copy (temp);
+        if ($$.m_default_value == NULL && !pt_has_error (this_parser))
+          {
+            PT_ERRORc (this_parser, default_value, er_msg ());
+          }
 
         parser_free_node(this_parser, default_value);
       }}

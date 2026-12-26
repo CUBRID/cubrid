@@ -380,8 +380,8 @@ static int drop_foreign_key_ref_internal (MOP classop, SM_CLASS_CONSTRAINT * fla
 static bool is_index_owner (MOP classop, SM_CLASS_CONSTRAINT * con);
 static int inherit_constraint (MOP classop, SM_CLASS_CONSTRAINT * con);
 static int transfer_disk_structures (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat);
-static void save_previous_value (SM_ATTRIBUTE * old, SM_ATTRIBUTE * new_);
-static void check_inherited_attributes (MOP classmop, SM_CLASS * class_, SM_TEMPLATE * flat);
+static int save_previous_value (SM_ATTRIBUTE * old, SM_ATTRIBUTE * new_);
+static int check_inherited_attributes (MOP classmop, SM_CLASS * class_, SM_TEMPLATE * flat);
 static void invalidate_unused_triggers (MOP class_mop, SM_CLASS * class_, SM_TEMPLATE * flat);
 static int install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat);
 static int lock_supers (SM_TEMPLATE * def, DB_OBJLIST * current, DB_OBJLIST ** oldlist, DB_OBJLIST ** newlist);
@@ -9786,6 +9786,11 @@ flatten_properties (SM_TEMPLATE * def, SM_TEMPLATE * flat)
 	  cnstr_exists =
 	    classobj_find_prop_constraint (flat->properties, classobj_map_constraint_to_property (c->type), c->name,
 					   &cnstr_val);
+	  if (cnstr_exists < 0)
+	    {
+	      classobj_free_class_constraints (constraints);
+	      return cnstr_exists;
+	    }
 	  if (cnstr_exists)
 	    {
 	      DB_SEQ *local_property;
@@ -11600,7 +11605,8 @@ allocate_disk_structures_index (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRA
   /* Whether we allocated a BTID or not, always write the constraint info back out to the property list.
    * This is where the promotion of attribute name references to ids references happens.
    */
-  if (classobj_put_index (&(class_->properties), con, &(con->index_btid), con->fk_info, NULL, false) != NO_ERROR)
+  error = classobj_put_index (&(class_->properties), con, &(con->index_btid), con->fk_info, NULL, false);
+  if (error != NO_ERROR)
     {
       return error;
     }
@@ -12338,25 +12344,35 @@ end:
  * save_previous_value() - Transfer the value in the old attribute definition
  *    to the new attribute definition.
  *    Work function for check_inherited_attributes.
- *   return: none
+ *   return: NO_ERROR, or the error of a copy that found no memory
  *   old(in): old attribute definition
  *   new(out): new attribute definition
  */
 
-static void
+static int
 save_previous_value (SM_ATTRIBUTE * old, SM_ATTRIBUTE * new_)
 {
+  int error;
+
   pr_clear_value (&new_->default_value.value);
-  pr_clone_value (&old->default_value.value, &new_->default_value.value);
+  error = pr_clone_value (&old->default_value.value, &new_->default_value.value);
 
   pr_clear_value (&new_->default_value.original_value);
 
   /* Transfer the current value to the copied definition. Note that older code copied old->value into
    * new->original_value, I don't think thats, right, I changed it to copy the old->original_value */
-  pr_clone_value (&old->default_value.original_value, &new_->default_value.original_value);
+  if (error == NO_ERROR)
+    {
+      error = pr_clone_value (&old->default_value.original_value, &new_->default_value.original_value);
+    }
+  if (error != NO_ERROR)
+    {
+      return error;		/* the template keeps its own expression: it is freed, and the class is not */
+    }
 
   new_->default_value.default_expr = old->default_value.default_expr;
   new_->on_update_default_expr = old->on_update_default_expr;
+  return NO_ERROR;
 }
 
 /*
@@ -12367,20 +12383,21 @@ save_previous_value (SM_ATTRIBUTE * old, SM_ATTRIBUTE * new_)
  *    remember to use the value of the class/shared attribute that is
  *    currently stored in the class NOT the value that came from the
  *    inherited definitions.
- *   return: none
+ *   return: NO_ERROR, or the error of a copy that found no memory
  *   classmop(in): class object
  *   class(in): class structure
  *   flat(in): flattened template
  */
 
-static void
+static int
 check_inherited_attributes (MOP classmop, SM_CLASS * class_, SM_TEMPLATE * flat)
 {
   SM_ATTRIBUTE *old, *att, *new_attr;
+  int error = NO_ERROR;
 
   if (flat != NULL)
     {
-      for (old = class_->shared; old != NULL; old = (SM_ATTRIBUTE *) old->header.next)
+      for (old = class_->shared; old != NULL && error == NO_ERROR; old = (SM_ATTRIBUTE *) old->header.next)
 	{
 	  new_attr = NULL;
 	  for (att = flat->attributes; att != NULL && new_attr == NULL; att = (SM_ATTRIBUTE *) att->header.next)
@@ -12395,11 +12412,11 @@ check_inherited_attributes (MOP classmop, SM_CLASS * class_, SM_TEMPLATE * flat)
 	    }
 	  if (new_attr != NULL)
 	    {
-	      save_previous_value (old, new_attr);
+	      error = save_previous_value (old, new_attr);
 	    }
 	}
 
-      for (old = class_->class_attributes; old != NULL; old = (SM_ATTRIBUTE *) old->header.next)
+      for (old = class_->class_attributes; old != NULL && error == NO_ERROR; old = (SM_ATTRIBUTE *) old->header.next)
 	{
 	  new_attr = NULL;
 	  for (att = flat->class_attributes; att != NULL && new_attr == NULL; att = (SM_ATTRIBUTE *) att->header.next)
@@ -12414,10 +12431,11 @@ check_inherited_attributes (MOP classmop, SM_CLASS * class_, SM_TEMPLATE * flat)
 
 	  if (new_attr != NULL)
 	    {
-	      save_previous_value (old, new_attr);
+	      error = save_previous_value (old, new_attr);
 	    }
 	}
     }
+  return error;
 }
 
 /*
@@ -12537,7 +12555,11 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
   fixup_self_reference_domains (classop, flat);
 
   /* check for inherited class and shared attributes and make sure we maintain the current value */
-  check_inherited_attributes (classop, class_, flat);
+  error = check_inherited_attributes (classop, class_, flat);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   /* assign attribute ids and check for structural representation changes */
   needrep = build_storage_order (class_, flat);
@@ -12647,6 +12669,7 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
   sm_reset_descriptors (classop);
 
   /* install the template, the dirty bit must be on at this point */
+  ws_free_deferred_instances (class_);
   error = classobj_install_template (class_, flat, newrep);
   if (error != NO_ERROR)
     {
@@ -16566,6 +16589,11 @@ filter_local_constraints (SM_TEMPLATE * template_, SM_CLASS * super_class)
 	{
 	  /* drop this constraint from the template since it was dropped from the superclass */
 	  found = classobj_get_prop (template_->properties, classobj_map_constraint_to_property (c->type), &oldval);
+	  if (found < 0)
+	    {
+	      error = found;
+	      goto cleanup;
+	    }
 	  if (found == 0)
 	    {
 	      ERROR1 (error, ER_SM_CONSTRAINT_NOT_FOUND, c->name);
@@ -16585,7 +16613,13 @@ filter_local_constraints (SM_TEMPLATE * template_, SM_CLASS * super_class)
 
 	  db_make_sequence (&newval, seq);
 
-	  classobj_put_prop (template_->properties, classobj_map_constraint_to_property (c->type), &newval);
+	  found = classobj_put_prop (template_->properties, classobj_map_constraint_to_property (c->type), &newval);
+	  if (found < 0)
+	    {
+	      error = found;
+	      db_make_null (&oldval);	/* its sequence is in newval */
+	      goto cleanup;
+	    }
 
 	  pr_clear_value (&oldval);
 	  pr_clear_value (&newval);

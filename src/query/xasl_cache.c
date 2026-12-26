@@ -33,6 +33,7 @@
 #include "list_file.h"
 #include "perf_monitor.h"
 #include "query_executor.h"
+#include "runtime_memory.h"
 #include "query_manager.h"
 #include "statistics_sr.h"
 #include "stream_to_xasl.h"
@@ -46,6 +47,9 @@
 #include <algorithm>
 #include <assert.h>
 #include <time.h>
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_tracker.hpp"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -125,7 +129,7 @@ typedef struct xcache_cleanup_candidate XCACHE_CLEANUP_CANDIDATE;
 struct xcache_cleanup_candidate
 {
   XASL_ID xid;
-  XASL_CACHE_ENTRY *xcache;
+  struct timeval time_last_used;
 };
 
 // *INDENT-OFF*
@@ -153,6 +157,7 @@ struct xcache
   int max_plan_size;
   INT32 memory_usage_cache;
   INT32 memory_usage_clone;
+  INT64 charged_bytes;		/* what the running clones count in the accounts of their queries */
   XCACHE_STATS stats;		/* counted by threads that have no slot, and the counts of freed slots */
   XCACHE_STATS_SLOT *stats_slots;	/* one per thread entry index (SERVER_MODE only) */
   int n_stats_slots;		/* 0 counts everything in stats */
@@ -175,6 +180,7 @@ struct xcache
     , max_plan_size (0)
     , memory_usage_cache (0)
     , memory_usage_clone (0)
+    , charged_bytes (0)
     , stats XCACHE_STATS_INITIALIZER
     , stats_slots (NULL)
     , n_stats_slots (0)
@@ -193,6 +199,7 @@ XCACHE xcache_Global;
 #define xcache_Max_plan_size xcache_Global.max_plan_size
 #define xcache_Memory_usage_cache xcache_Global.memory_usage_cache
 #define xcache_Memory_usage_clone xcache_Global.memory_usage_clone
+#define xcache_Charged_bytes xcache_Global.charged_bytes
 #define xcache_Time_threshold xcache_Global.time_threshold
 #define xcache_Last_cleaned_time xcache_Global.last_cleaned_time
 #define xcache_Hashmap xcache_Global.hashmap
@@ -202,6 +209,18 @@ XCACHE xcache_Global;
 #define xcache_Cleanup_flag xcache_Global.cleanup_flag
 #define xcache_Cleanup_bh xcache_Global.cleanup_bh
 #define xcache_Cleanup_array xcache_Global.cleanup_array
+
+/* A fix that no one gives back keeps the entry for ever: the debug build looks for one at the end of each request. */
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#define XCACHE_TRACK_FIX(xid) \
+  thread_get_thread_entry_info ()->get_element_tracker ().increment (cubbase::restrack_caller::get (), 0, "plan cache fix", \
+								     (xid))
+#define XCACHE_TRACK_UNFIX(xid) \
+  thread_get_thread_entry_info ()->get_element_tracker ().decrement_if_tracked (xid)
+#else
+#define XCACHE_TRACK_FIX(xid)
+#define XCACHE_TRACK_UNFIX(xid)
+#endif
 
 /* Statistics */
 #define XCACHE_STAT_GET(name) xcache_stat_get (offsetof (XCACHE_STATS, name))
@@ -258,6 +277,11 @@ static LF_ENTRY_DESCRIPTOR xcache_Entry_descriptor = {
 #define XCACHE_ATOMIC_CAS_CACHE_FLAG(xid, oldcf, newcf) (ATOMIC_CAS_32 (&(xid)->cache_flag, oldcf, newcf))
 
 /* Cleanup */
+/* what the limits allow for a plan with one clone; max_plan_cache_entries, at most 10,000, times it is within INT32 */
+#define XCACHE_ENTRY_MEMORY_SIZE (176 * 1024)
+/* The pool of the plans grows by segments of 512 KB, and a few plans can hold several of them. A limit of a few plans is
+ * less than that: the pool would always be over it, however many plans the cleanup removes. */
+#define XCACHE_MIN_POOL_LIMIT (4 * 1024 * 1024)
 #define XCACHE_CLEANUP_RATIO 0.2
 #define XCACHE_CLEANUP_MIN_NUM_ENTRIES 20
 #define XCACHE_CLEANUP_NUM_ENTRIES(capacity) \
@@ -344,18 +368,32 @@ static bool xcache_remove_query (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xca
 static void xcache_invalidate_entries (THREAD_ENTRY * thread_p,
 				       bool (*invalidate_check) (XASL_CACHE_ENTRY *, const void *), const void *arg);
 static INT32 xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry);
-static INT32 xcache_entry_get_clonesize (XASL_CACHE_ENTRY * xcache_entry);
+static INT64 xcache_entry_get_clonesize (XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_entry_add_mem_size (XASL_CACHE_ENTRY * xcache_entry, INT32 size);
+static void xcache_free_deleted_stream (XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_entry_sub_mem_size (XASL_CACHE_ENTRY * xcache_entry);
 static void xcache_stat_entry_deleted (THREAD_ENTRY * thread_p, bool at_cleanup);
 static void xcache_stats_slots_alloc (void);
 static void xcache_stats_slots_free (void);
 STATIC_INLINE XCACHE_STATS *xcache_own_stats (THREAD_ENTRY * thread_p) __attribute__ ((ALWAYS_INLINE));
 static INT64 xcache_stat_get (size_t offset);
-static INT32 xcache_entry_get_one_clonesize (XASL_CACHE_ENTRY * xcache_entry);
 static bool xcache_entry_is_related_to_oid (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
 static bool xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
 static XCACHE_CLEANUP_REASON xcache_need_cleanup (void);
+
+/*
+ * xcache_get_max_memory_size () - the memory the plan cache may keep in bytes, 0 when it is disabled
+ *
+ * Note: Computed from the parameter, which does not change while the server runs, so it is the same before
+ *	 xcache_initialize ().
+ */
+size_t
+xcache_get_max_memory_size (void)
+{
+  size_t max_entries = (size_t) MAX (prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_ENTRIES), 0);
+
+  return max_entries * XCACHE_ENTRY_MEMORY_SIZE;
+}
 
 /*
  * xcache_initialize () - Initialize XASL cache.
@@ -376,18 +414,22 @@ xcache_initialize (THREAD_ENTRY * thread_p)
   xcache_Soft_capacity = prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_ENTRIES);
   xcache_Time_threshold = prm_get_integer_value (PRM_ID_XASL_CACHE_TIME_THRESHOLD_IN_MINUTES) * 60;
 
-  xcache_Hard_limit = xcache_Soft_capacity * 1024 * 128;
+  xcache_Hard_limit = (INT32) xcache_get_max_memory_size ();
   xcache_Soft_limit = xcache_Hard_limit * 0.8;
 
   xcache_Memory_usage_cache = 0;
   xcache_Memory_usage_clone = 0;
-  xcache_Max_plan_size = (xcache_Hard_limit - xcache_Soft_limit) / (UNPACK_SCALE);
+  xcache_Max_plan_size = xcache_Hard_limit / 4;
 
   if (xcache_Soft_capacity <= 0)
     {
       xcache_log ("disabled.\n");
       return NO_ERROR;
     }
+
+#if defined (SERVER_MODE)
+  rtmem_set_pool_limit (xcache_Hard_limit);
+#endif /* SERVER_MODE */
 
   xcache_Max_clones = prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_CLONES);
   const int freelist_block_count = 2;
@@ -625,6 +667,7 @@ xasl_cache_ent::init_clone_cache ()
   one_clone.xasl_buf = NULL;
   cache_clones_capacity = 1;
   n_cache_clones = 0;
+  last_clone_size = 0;
 }
 // *INDENT-ON*
 
@@ -710,6 +753,109 @@ xcache_entry_init (void *entry)
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
+/* In front of a block in the plan pool. */
+struct alignas (16) xcache_block_head
+{
+  rtmem_arena_t *arena;
+};
+#endif /* SERVER_MODE */
+
+/*
+ * xcache_alloc_block () - memory for what a cached plan keeps beside its clones: on the server it is of the plan pool
+ */
+char *
+xcache_alloc_block (size_t size)
+{
+#if defined (SERVER_MODE)
+  size_t block_size = size + sizeof (xcache_block_head);
+  if (!xcache_Enabled)
+    {
+      /* it goes with the request */
+      xcache_block_head *head = (xcache_block_head *) malloc (block_size);
+      if (head == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, block_size);
+	  return NULL;
+	}
+      head->arena = NULL;
+      return (char *) (head + 1);
+    }
+  /* a block over an extent of the pool gets a mapping of its own */
+  rtmem_arena_t *arena =
+    rtmem_arena_create ((block_size <= RTMEM_ARENA_MAX_POOL_BLOCK) ? RTMEM_ARENA_HEAD_BYTES + block_size : 0);
+  if (arena == NULL)
+    {
+      return NULL;
+    }
+  xcache_block_head *head = (xcache_block_head *) rtmem_arena_alloc (arena, block_size, 16);
+  if (head == NULL)
+    {
+      rtmem_arena_destroy (arena);
+      return NULL;
+    }
+  rtmem_arena_close (arena);
+  head->arena = arena;
+  return (char *) (head + 1);
+#else /* !SERVER_MODE */
+  char *block = (char *) malloc (size);
+  if (block == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+    }
+  return block;
+#endif /* !SERVER_MODE */
+}
+
+void
+xcache_free_block (char *block)
+{
+#if defined (SERVER_MODE)
+  if (block == NULL)
+    {
+      return;
+    }
+  xcache_block_head *head = (xcache_block_head *) block - 1;
+  if (head->arena != NULL)
+    {
+      rtmem_arena_destroy (head->arena);
+    }
+  else
+    {
+      free (head);
+    }
+#else /* !SERVER_MODE */
+  free (block);
+#endif /* !SERVER_MODE */
+}
+
+/* What a block took from the pool. */
+static INT32
+xcache_get_block_memory (const char *block, size_t size)
+{
+#if defined (SERVER_MODE)
+  return (INT32) rtmem_arena_get_held_bytes (((const xcache_block_head *) block - 1)->arena);
+#else /* !SERVER_MODE */
+  return (INT32) size;
+#endif /* !SERVER_MODE */
+}
+
+/*
+ * xcache_free_deleted_stream () - give back the stream of an entry only this thread can delete, before the entry leaves
+ *				   the hash: the hash frees what a thread deleted last at the thread's next delete
+ *
+ * Note: who has not fixed the entry may read its key, its texts and its related objects until the hash frees it, but
+ *	 never the stream.
+ */
+static void
+xcache_free_deleted_stream (XASL_CACHE_ENTRY * xcache_entry)
+{
+  char *buffer = xcache_entry->stream.buffer;
+
+  xcache_entry->stream.buffer = NULL;
+  xcache_free_block (buffer);
+}
+
 /*
  * xcache_entry_add_mem_size () - Add bytes to this entry's memory size and to the global cache memory counter.
  *
@@ -792,15 +938,10 @@ xcache_entry_uninit (void *entry)
 		  XCACHE_LOG_ENTRY_TEXT ("xasl cache entry") XCACHE_LOG_TRAN_TEXT,
 		  XCACHE_LOG_ENTRY_ARGS (xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
 
-      if (xcache_entry->related_objects != NULL)
-	{
-	  free_and_init (xcache_entry->related_objects);
-	}
-
-      if (xcache_entry->sql_info.sql_hash_text != NULL)
-	{
-	  free_and_init (xcache_entry->sql_info.sql_hash_text);
-	}
+      /* the texts and the related objects are one block */
+      xcache_free_block (xcache_entry->sql_info.sql_hash_text);
+      xcache_entry->sql_info.sql_hash_text = NULL;
+      xcache_entry->related_objects = NULL;
 
       XASL_ID_SET_NULL (&xcache_entry->xasl_id);
 
@@ -824,7 +965,8 @@ xcache_entry_uninit (void *entry)
 	}
       if (xcache_entry->stream.buffer != NULL)
 	{
-	  free_and_init (xcache_entry->stream.buffer);
+	  xcache_free_block (xcache_entry->stream.buffer);
+	  xcache_entry->stream.buffer = NULL;
 	}
     }
   else
@@ -1017,6 +1159,7 @@ xcache_compare_key (void *key1, void *key2)
 
   /* Successfully marked as reader. */
   XCACHE_STAT_INC (NULL, fix);
+  XCACHE_TRACK_FIX (entry_key);
 
   xcache_log ("compare keys: key matched and fixed %s\n"
 	      "\t\t lookup key: \n" XCACHE_LOG_SHA1_TEXT
@@ -1336,6 +1479,20 @@ error:
 }
 
 /*
+ * xcache_get_clone_size () - the memory a clone holds
+ */
+static INT32
+xcache_get_clone_size (XASL_CACHE_ENTRY * xcache_entry, const XASL_CLONE * xclone)
+{
+#if defined (SERVER_MODE)
+  return (INT32) rtmem_arena_get_held_bytes (xclone->xasl_buf->clone_arena);
+#else /* !SERVER_MODE */
+  return (INT32) MIN (sizeof (xasl_unpack_info) + sizeof (XASL_NODE)
+		      + (size_t) UNPACK_SCALE * xcache_entry->stream.buffer_size, INT_MAX);
+#endif /* !SERVER_MODE */
+}
+
+/*
  * xcache_get_clone () - Get a clone of a fixed XASL cache entry: a cached one, or one unpacked from its stream.
  *
  * return	     : Error code; the entry stays fixed either way.
@@ -1349,6 +1506,9 @@ xcache_get_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL
   int error_code = NO_ERROR;
   HL_HEAPID save_heapid = 0;
   bool use_xasl_clone = false;
+#if defined (SERVER_MODE)
+  rtmem_arena_t *arena = NULL;
+#endif /* SERVER_MODE */
 
   if (xcache_uses_clones ())
     {
@@ -1367,7 +1527,7 @@ xcache_get_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL
 	    {
 	      /* A clone is available. */
 	      *xclone = xcache_entry->cache_clones[--xcache_entry->n_cache_clones];
-	      ATOMIC_INC_32 (&xcache_Memory_usage_clone, -xcache_entry_get_one_clonesize (xcache_entry));
+	      ATOMIC_INC_32 (&xcache_Memory_usage_clone, -xcache_get_clone_size (xcache_entry, xclone));
 	      (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
 
 	      assert (xclone->xasl != NULL && xclone->xasl_buf != NULL);
@@ -1383,9 +1543,20 @@ xcache_get_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL
 	  (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
 	}
       /* Clone not found. */
-      /* When clones are activated, we use global heap to generate the XASL's; this way, other threads can use the
-       * clone. */
+      /* When clones are activated, the XASL is generated in memory of its own; this way, other threads can use the
+       * clone and drop it. The clones of an entry are alike: the last one tells what this one needs. */
+#if defined (SERVER_MODE)
+      arena = rtmem_arena_create ((xcache_entry->last_clone_size > 0) ? (size_t) xcache_entry->last_clone_size - 1
+				  : (size_t) xcache_entry->stream.buffer_size * 2);
+      if (arena == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  return error_code;
+	}
+      save_heapid = db_change_private_heap (thread_p, rtmem_arena_to_heap_id (arena));
+#else /* !SERVER_MODE */
       save_heapid = db_change_private_heap (thread_p, 0);
+#endif /* !SERVER_MODE */
     }
   error_code =
     stx_map_stream_to_xasl (thread_p, &xclone->xasl, use_xasl_clone, xcache_entry->stream.buffer,
@@ -1399,10 +1570,24 @@ xcache_get_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
+#if defined (SERVER_MODE)
+      if (arena != NULL)
+	{
+	  rtmem_arena_destroy (arena);
+	}
+#endif /* SERVER_MODE */
       assert (xclone->xasl == NULL && xclone->xasl_buf == NULL);
       return error_code;
     }
   assert (xclone->xasl != NULL && xclone->xasl_buf != NULL);
+#if defined (SERVER_MODE)
+  if (arena != NULL)
+    {
+      xclone->xasl_buf->clone_arena = arena;
+      rtmem_arena_close (arena);
+      xcache_entry->last_clone_size = xcache_get_clone_size (xcache_entry, xclone);
+    }
+#endif /* SERVER_MODE */
 
   xcache_log ("loaded xasl clone: \n"
 	      XCACHE_LOG_ENTRY_TEXT ("entry")
@@ -1412,6 +1597,73 @@ xcache_get_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL
 
   return NO_ERROR;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * xcache_charge_clone () - Count a running clone as memory of its query, as far as the pool of the plans is over the
+ *			    limit of the plan cache.
+ *
+ * thread_p (in) : Thread entry; the account of the query is bound to its private heap.
+ * xclone (in)	 : The clone the thread is going to execute.
+ *
+ * Note: The room set aside for the plan cache covers the pool up to that limit. Running clones are not part of the plan
+ *	 cache's own limit, and one of a long IN list takes tens of MB, so many of them can pass it. A query is never
+ *	 charged more than its clone holds. xcache_retire_clone () takes the charge back.
+ */
+void
+xcache_charge_clone (THREAD_ENTRY * thread_p, XASL_CLONE * xclone)
+{
+  XASL_UNPACK_INFO *info = xclone->xasl_buf;
+  size_t free_bytes;
+  INT64 over, bytes;
+
+  if (info == NULL || info->clone_arena == NULL)
+    {
+      /* not a cached clone: it is in the private heap, which is counted */
+      return;
+    }
+  assert (info->charged_bytes == 0 && info->charged_account == NULL);
+
+  over = (INT64) rtmem_get_pool_bytes (&free_bytes) - xcache_Hard_limit;
+  if (over <= 0)
+    {
+      return;
+    }
+  bytes =
+    MIN (over - __atomic_load_n (&xcache_Charged_bytes, __ATOMIC_RELAXED),
+	 (INT64) rtmem_arena_get_held_bytes (info->clone_arena));
+  if (bytes <= 0)
+    {
+      return;
+    }
+  (void) ATOMIC_INC_64 (&xcache_Charged_bytes, bytes);
+  info->charged_bytes = bytes;
+  info->charged_account = rtmem_heap_get_account (thread_p->private_heap_id);
+  rtmem_account_ref (info->charged_account);
+  rtmem_account_add_external_untunable (info->charged_account, bytes);
+}
+
+/*
+ * xcache_uncharge_clone () - Take back what xcache_charge_clone () counted.
+ *
+ * xclone (in) : The clone, which no query executes any more.
+ */
+static void
+xcache_uncharge_clone (XASL_CLONE * xclone)
+{
+  XASL_UNPACK_INFO *info = xclone->xasl_buf;
+
+  if (info->charged_bytes == 0)
+    {
+      return;
+    }
+  (void) ATOMIC_INC_64 (&xcache_Charged_bytes, -info->charged_bytes);
+  rtmem_account_add_external_untunable (info->charged_account, -info->charged_bytes);
+  rtmem_account_unref (info->charged_account);
+  info->charged_account = NULL;
+  info->charged_bytes = 0;
+}
+#endif /* SERVER_MODE */
 
 /*
  * xcache_clone_fixed_entry () - Fix again the XASL cache entry a query is executing and get a clone of it, for a
@@ -1453,6 +1705,7 @@ xcache_clone_fixed_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_ent
   while (!XCACHE_ATOMIC_CAS_CACHE_FLAG (&xcache_entry->xasl_id, cache_flag, cache_flag + 1));
   /* counted as the lookup's fix is: the worker's xcache_unfix () counts its unfix */
   XCACHE_STAT_INC (thread_p, fix);
+  XCACHE_TRACK_FIX (&xcache_entry->xasl_id);
 
   error_code = xcache_get_clone (thread_p, xcache_entry, xclone);
   if (error_code != NO_ERROR)
@@ -1460,6 +1713,9 @@ xcache_clone_fixed_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_ent
       xcache_unfix (thread_p, xcache_entry);
       return error_code;
     }
+#if defined (SERVER_MODE)
+  xcache_charge_clone (thread_p, xclone);
+#endif /* SERVER_MODE */
 
   return NO_ERROR;
 }
@@ -1490,6 +1746,7 @@ xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
   ATOMIC_TAS (&xcache_entry->time_last_used.tv_sec, time_last_used.tv_sec);
 
   XCACHE_STAT_INC (thread_p, unfix);
+  XCACHE_TRACK_UNFIX (&xcache_entry->xasl_id);
   ATOMIC_INC_64 (&xcache_entry->ref_count, 1);
 
   /* Decrement the number of users. */
@@ -1557,6 +1814,7 @@ xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
 	  xcache_clone_decache (thread_p, &xcache_entry->cache_clones[--xcache_entry->n_cache_clones], xcache_entry);
 	}
       (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+      xcache_free_deleted_stream (xcache_entry);
 
       /* need to clear list-cache first */
       if (xcache_entry->list_ht_no >= 0)
@@ -1570,6 +1828,7 @@ xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  return;
 	}
+      xcache_Hashmap.reclaim (thread_p);
     }
 }
 
@@ -1640,7 +1899,32 @@ xcache_entry_mark_deleted (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_en
   (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
 
   /* The entry can be deleted if the only fixer is this transaction. */
-  return (new_cache_flag == XCACHE_ENTRY_DELETED_BY_ME);
+  if (new_cache_flag == XCACHE_ENTRY_DELETED_BY_ME)
+    {
+      xcache_free_deleted_stream (xcache_entry);
+      return true;
+    }
+  return false;
+}
+
+/*
+ * xcache_get_memory_usage () - what counts toward the limits: the entries and the kept clones; once the pool they live
+ *				in is larger than the limit, its free units too, so that room no plan fits in cannot make
+ *				the pool grow on
+ */
+static INT64
+xcache_get_memory_usage (void)
+{
+  INT64 usage = (INT64) xcache_Memory_usage_cache + xcache_Memory_usage_clone;
+#if defined (SERVER_MODE)
+  size_t free_bytes;
+
+  if (rtmem_get_pool_bytes (&free_bytes) > (size_t) MAX (xcache_Hard_limit, XCACHE_MIN_POOL_LIMIT))
+    {
+      usage += free_bytes;
+    }
+#endif /* SERVER_MODE */
+  return usage;
 }
 
 /*
@@ -1727,7 +2011,7 @@ static XCACHE_CLEANUP_REASON
 xcache_need_cleanup (void)
 {
   struct timeval current_time;
-  if (xcache_Soft_limit < xcache_Memory_usage_cache + xcache_Memory_usage_clone)
+  if (xcache_Soft_limit < xcache_get_memory_usage ())
     {
       return XCACHE_CLEANUP_FULL_MEMORY;
     }
@@ -1772,7 +2056,7 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
   char *sql_user_text = NULL;
   char *sql_plan_text = NULL;
   struct timeval time_stored;
-  size_t sql_hash_text_len = 0, sql_user_text_len = 0, sql_plan_text_len = 0;
+  size_t sql_hash_text_len = 0, sql_user_text_len = 0, sql_plan_text_len = 0, texts_len = 0;
   char *strbuf = NULL;
   assert (xcache_entry != NULL && *xcache_entry == NULL);
   assert (stream != NULL);
@@ -1790,18 +2074,45 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 
   XCACHE_STAT_INC (thread_p, inserts);
 
-  /* Allocate XASL cache entry data. */
+  /* Allocate XASL cache entry data: the texts, then the related objects. */
+  sql_hash_text_len = strlen (context->sql_hash_text) + 1;
+  if (context->sql_user_text != NULL)
+    {
+      sql_user_text_len = strlen (context->sql_user_text) + 1;
+    }
+  if (context->sql_plan_text != NULL)
+    {
+      sql_plan_text_len = strlen (context->sql_plan_text) + 1;
+    }
+  texts_len = DB_ALIGN (sql_hash_text_len + sql_user_text_len + sql_plan_text_len, MAX_ALIGNMENT);
+  strbuf = xcache_alloc_block (texts_len + n_oid * sizeof (XCACHE_RELATED_OBJECT));
+  if (strbuf == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      goto error;
+    }
+
+  memcpy (strbuf, context->sql_hash_text, sql_hash_text_len);
+  sql_hash_text = strbuf;
+  strbuf += sql_hash_text_len;
+
+  if (sql_user_text_len > 0)
+    {
+      memcpy (strbuf, context->sql_user_text, sql_user_text_len);
+      sql_user_text = strbuf;
+      strbuf += sql_user_text_len;
+    }
+
+  if (sql_plan_text_len > 0)
+    {
+      memcpy (strbuf, context->sql_plan_text, sql_plan_text_len);
+      sql_plan_text = strbuf;
+    }
+
   if (n_oid > 0)
     {
       int index;
-      related_objects = (XCACHE_RELATED_OBJECT *) malloc (n_oid * sizeof (XCACHE_RELATED_OBJECT));
-      if (related_objects == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  n_oid * sizeof (XCACHE_RELATED_OBJECT));
-	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto error;
-	}
+      related_objects = (XCACHE_RELATED_OBJECT *) (sql_hash_text + texts_len);
       for (index = 0; index < n_oid; index++)
 	{
 	  related_objects[index].oid = class_oids[index];
@@ -1821,41 +2132,6 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 		}
 	    }
 	}
-    }
-
-  sql_hash_text_len = strlen (context->sql_hash_text) + 1;
-  if (context->sql_user_text != NULL)
-    {
-      sql_user_text_len = strlen (context->sql_user_text) + 1;
-    }
-  if (context->sql_plan_text != NULL)
-    {
-      sql_plan_text_len = strlen (context->sql_plan_text) + 1;
-    }
-  strbuf = (char *) malloc (sql_hash_text_len + sql_user_text_len + sql_plan_text_len);
-  if (strbuf == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      sql_hash_text_len + sql_user_text_len + sql_plan_text_len);
-      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
-      goto error;
-    }
-
-  memcpy (strbuf, context->sql_hash_text, sql_hash_text_len);
-  sql_hash_text = strbuf;
-  strbuf += sql_hash_text_len;
-
-  if (sql_user_text_len > 0)
-    {
-      memcpy (strbuf, context->sql_user_text, sql_user_text_len);
-      sql_user_text = strbuf;
-      strbuf += sql_user_text_len;
-    }
-
-  if (sql_plan_text_len > 0)
-    {
-      memcpy (strbuf, context->sql_plan_text, sql_plan_text_len);
-      sql_plan_text = strbuf;
     }
 
   /* save stored time */
@@ -1914,6 +2190,7 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	{
 	  INT32 entry_size = xcache_entry_get_entrysize (*xcache_entry);
 
+	  XCACHE_TRACK_FIX (&(*xcache_entry)->xasl_id);
 	  (*xcache_entry)->free_data_on_uninit = true;
 	  xcache_entry_add_mem_size (*xcache_entry, entry_size);
 	  perfmon_inc_stat (thread_p, PSTAT_PC_NUM_ADD);
@@ -2071,15 +2348,9 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
   if (!inserted)
     {
       /* Free allocated resources. */
-      if (related_objects)
-	{
-	  free (related_objects);
-	}
-      if (sql_hash_text)
-	{
-	  free (sql_hash_text);
-	}
-      free_and_init (stream->buffer);
+      xcache_free_block (sql_hash_text);
+      xcache_free_block (stream->buffer);
+      stream->buffer = NULL;
     }
   else
     {
@@ -2105,6 +2376,9 @@ error:
       (void) xcache_entry_mark_deleted (thread_p, *xcache_entry);
       xcache_unfix (thread_p, *xcache_entry);
       *xcache_entry = NULL;
+      /* its memory goes with it */
+      sql_hash_text = NULL;
+      stream->buffer = NULL;
     }
   if (to_be_recompiled)
     {
@@ -2117,14 +2391,7 @@ error:
       while (!XCACHE_ATOMIC_CAS_CACHE_FLAG (&to_be_recompiled->xasl_id, cache_flag, new_cache_flag));
       xcache_unfix (thread_p, to_be_recompiled);
     }
-  if (related_objects)
-    {
-      free (related_objects);
-    }
-  if (sql_hash_text)
-    {
-      free (sql_hash_text);
-    }
+  xcache_free_block (sql_hash_text);
   return error_code;
 }
 
@@ -2271,42 +2538,28 @@ xcache_invalidate_entries (THREAD_ENTRY * thread_p, bool (*invalidate_check) (XA
 	}
       n_delete_xids = 0;
     }
+  xcache_Hashmap.reclaim (thread_p);
 
 #undef XCACHE_DELETE_XIDS_SIZE
 }
 
 /*
- * xcache_entry_get_entrysize () - Get the size of the XASL cache entry.
+ * xcache_entry_get_entrysize () - Get the size of an XASL cache entry that is being inserted, without its clones.
  *
- * return	     : Size of the XASL cache entry.
+ * return	     : Size of the XASL cache entry; from the insert on mem_size has it.
  * xcache_entry (in) : XASL cache entry.
  */
 static INT32
 xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry)
 {
-  INT32 entry_size = 0;
-  entry_size += sizeof (XASL_CACHE_ENTRY);
-  entry_size += sizeof (XCACHE_RELATED_OBJECT) * xcache_entry->n_related_objects;
-  /* clone size */
-  entry_size += sizeof (XASL_CLONE) * (xcache_entry->cache_clones_capacity);
-  /* xasl stream size */
-  entry_size += sizeof (XASL_ID);
-  entry_size += sizeof (XASL_NODE_HEADER);
-  entry_size += xcache_entry->stream.buffer_size;
-  /* sql info size */
-  if (xcache_entry->sql_info.sql_hash_text)
-    {
-      entry_size += strlen (xcache_entry->sql_info.sql_hash_text) + 1;
-    }
-  if (xcache_entry->sql_info.sql_user_text)
-    {
-      entry_size += strlen (xcache_entry->sql_info.sql_user_text) + 1;
-    }
-  if (xcache_entry->sql_info.sql_plan_text)
-    {
-      entry_size += strlen (xcache_entry->sql_info.sql_plan_text) + 1;
-    }
-  return entry_size;
+  const EXECUTION_INFO *info = &xcache_entry->sql_info;
+  size_t texts_size = strlen (info->sql_hash_text) + (info->sql_user_text != NULL ? strlen (info->sql_user_text) : 0)
+    + (info->sql_plan_text != NULL ? strlen (info->sql_plan_text) : 0);
+
+  return (INT32) (sizeof (XASL_CACHE_ENTRY) + sizeof (XASL_CLONE) * xcache_entry->cache_clones_capacity)
+    + xcache_get_block_memory (xcache_entry->stream.buffer, xcache_entry->stream.buffer_size)
+    + xcache_get_block_memory (info->sql_hash_text,
+			       texts_size + sizeof (XCACHE_RELATED_OBJECT) * xcache_entry->n_related_objects);
 }
 
 /*
@@ -2315,24 +2568,16 @@ xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry)
  * return	     : Size of the XASL cache entry.
  * xcache_entry (in) : XASL cache entry.
  */
-static INT32
+static INT64
 xcache_entry_get_clonesize (XASL_CACHE_ENTRY * xcache_entry)
 {
-  INT32 clone_size = sizeof (xasl_unpack_info) + sizeof (XASL_NODE) + UNPACK_SCALE * xcache_entry->stream.buffer_size;
+  INT64 clone_size = sizeof (xasl_unpack_info) + sizeof (XASL_NODE)
+    + (INT64) UNPACK_SCALE * xcache_entry->stream.buffer_size;
+  if (xcache_entry->last_clone_size > 0)
+    {
+      clone_size = xcache_entry->last_clone_size;	/* the clones of an entry are alike */
+    }
   clone_size *= xcache_entry->n_cache_clones;
-  return clone_size;
-}
-
-/*
- * xcache_entry_get_one_clonesize () - Get the size of the XASL cache entry. (estimated size)
- *
- * return	     : Size of the XASL cache entry.
- * xcache_entry (in) : XASL cache entry.
- */
-static INT32
-xcache_entry_get_one_clonesize (XASL_CACHE_ENTRY * xcache_entry)
-{
-  INT32 clone_size = sizeof (xasl_unpack_info) + sizeof (XASL_NODE) + UNPACK_SCALE * xcache_entry->stream.buffer_size;
   return clone_size;
 }
 
@@ -2750,7 +2995,7 @@ xcache_dump (THREAD_ENTRY * thread_p, FILE * fp)
 	       xcache_entry->xasl_id.time_stored.sec, xcache_entry->xasl_id.time_stored.usec);
       fprintf (fp, "            } \n");
       /* TODO :: Memory Usage */
-      entry_byte = xcache_entry_get_entrysize (xcache_entry);
+      entry_byte = xcache_entry->mem_size;
       entry_percent = (double) entry_byte / (xcache_Hard_limit) * 100.0;
       clone_byte = xcache_entry_get_clonesize (xcache_entry);
       clone_percent = (double) clone_byte / (xcache_Hard_limit) * 100.0;
@@ -2839,12 +3084,22 @@ static void
 xcache_clone_decache (THREAD_ENTRY * thread_p, XASL_CLONE * xclone, XASL_CACHE_ENTRY * xcache_entry)
 {
 
-  ATOMIC_INC_32 (&xcache_Memory_usage_clone, -xcache_entry_get_one_clonesize (xcache_entry));
+  ATOMIC_INC_32 (&xcache_Memory_usage_clone, -xcache_get_clone_size (xcache_entry, xclone));
 
+#if defined (SERVER_MODE)
+  /* the tree goes with its arena */
+  rtmem_arena_t *arena = xclone->xasl_buf->clone_arena;
+  HL_HEAPID save_heapid = db_change_private_heap (thread_p, rtmem_arena_to_heap_id (arena));
+  XASL_SET_FLAG (xclone->xasl, XASL_DECACHE_CLONE);
+  qexec_clear_xasl (thread_p, xclone->xasl, true, false);
+  rtmem_arena_destroy (arena);
+  xclone->xasl_buf = NULL;
+#else /* !SERVER_MODE */
   HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
   XASL_SET_FLAG (xclone->xasl, XASL_DECACHE_CLONE);
   qexec_clear_xasl (thread_p, xclone->xasl, true, false);
   free_xasl_unpack_info (thread_p, xclone->xasl_buf);
+#endif /* !SERVER_MODE */
   xclone->xasl = NULL;
   (void) db_change_private_heap (thread_p, save_heapid);
 }
@@ -2862,22 +3117,23 @@ xcache_retire_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, X
 {
   /* Free XASL. Be sure that was already cleared to avoid memory leaks. */
   assert (IS_XASL_INITIAL_STATUS (xclone->xasl->status));
-  INT32 xasl_entry_size = xcache_entry_get_entrysize (xcache_entry);
   if (xcache_uses_clones ())
     {
-      INT32 clone_size = xcache_entry_get_one_clonesize (xcache_entry);
+#if defined (SERVER_MODE)
+      xcache_uncharge_clone (xclone);
+#endif /* SERVER_MODE */
+      INT32 clone_size = xcache_get_clone_size (xcache_entry, xclone);
 
       pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
       /* Add the clone before reading the cache usage, so concurrent retirements and inserts cannot miss each other. */
-      INT32 memory_usage = ATOMIC_INC_32 (&xcache_Memory_usage_clone, clone_size);
-      memory_usage += xcache_Memory_usage_cache;
-      /* Limit the estimated memory of one entry's kept clones to (hard - soft).
-       * xcache_Max_plan_size is set to roughly fit one clone in (hard - soft). */
+      (void) ATOMIC_INC_32 (&xcache_Memory_usage_clone, clone_size);
+      /* The clones kept for one plan may take up to xcache_Max_plan_size. That of a statement that was refused memory is
+       * not kept: what it built on the first row (expr_compile.h) can be missing. */
       if (!(xcache_entry->xasl_id.cache_flag & XCACHE_ENTRY_MARK_DELETED)
-	  && xasl_entry_size < xcache_Max_plan_size
-	  && memory_usage < xcache_Soft_limit
+	  && !rtmem_heap_must_fail (thread_p->private_heap_id)
+	  && xcache_get_memory_usage () < xcache_Soft_limit
 	  && xcache_entry->n_cache_clones < xcache_Max_clones
-	  && ((xcache_entry->n_cache_clones + 1) * clone_size) <= (xcache_Hard_limit - xcache_Soft_limit))
+	  && ((INT64) (xcache_entry->n_cache_clones + 1) * clone_size) <= xcache_Max_plan_size)
 	{
 	  if (xcache_entry->n_cache_clones == xcache_entry->cache_clones_capacity
 	      && xcache_entry->cache_clones_capacity < xcache_Max_clones)
@@ -3000,12 +3256,12 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
        * 2. Remove collected candidates from hash. Entries must be unfix and no flags must be set.
        */
 
-      int memory_deleted = 0;
+      INT64 memory_deleted = 0;
       /* TODO :: erase soft capacity */
       int cleanup_count = 0;
       cleanup_memory =
-	(int) (XCACHE_CLEANUP_RATIO * xcache_Soft_limit) + (xcache_Memory_usage_cache + xcache_Memory_usage_clone -
-							    xcache_Soft_limit);
+	(int) MIN (XCACHE_CLEANUP_RATIO * xcache_Soft_limit + (xcache_get_memory_usage () - xcache_Soft_limit),
+		   INT_MAX);
 
       /* Start cleanup. */
       perfmon_inc_stat (thread_p, PSTAT_PC_NUM_FULL);
@@ -3014,7 +3270,7 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       /* Collect candidates for cleanup. */
       while ((xcache_entry = iter.iterate ()) != NULL && memory_deleted < cleanup_memory)
 	{
-	  memory_deleted += xcache_entry_get_entrysize (xcache_entry) + xcache_entry_get_clonesize (xcache_entry);
+	  memory_deleted += xcache_entry->mem_size + xcache_entry_get_clonesize (xcache_entry);
 	  cleanup_count++;
 	}
       /* the first loop may stop early with the iterator transaction open */
@@ -3041,9 +3297,11 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       else
 	{
 	  /* We need a larger binary heap. */
+	  HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
 	  bh =
 	    bh_create (thread_p, cleanup_count, sizeof (XCACHE_CLEANUP_CANDIDATE), xcache_compare_cleanup_candidates,
 		       NULL);
+	  (void) db_change_private_heap (thread_p, save_heapid);
 	  if (bh == NULL)
 	    {
 	      /* Not really expected */
@@ -3062,7 +3320,7 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       while ((xcache_entry = iter.iterate ()) != NULL)
 	{
 	  candidate.xid = xcache_entry->xasl_id;
-	  candidate.xcache = xcache_entry;
+	  candidate.time_last_used = xcache_entry->time_last_used;
 	  if (candidate.xid.cache_flag > 0 || (candidate.xid.cache_flag & XCACHE_ENTRY_FLAGS_MASK))
 	    {
 	      /* Either marked for delete or recompile, or already recompiled. Not a valid candidate. */
@@ -3082,10 +3340,10 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       while ((xcache_entry = iter.iterate ()) != NULL && count < xcache_Soft_capacity)
 	{
 	  candidate.xid = xcache_entry->xasl_id;
-	  candidate.xcache = xcache_entry;
+	  candidate.time_last_used = xcache_entry->time_last_used;
 	  if (candidate.xid.cache_flag > 0
 	      || (candidate.xid.cache_flag & XCACHE_ENTRY_FLAGS_MASK)
-	      || TIME_DIFF_SEC (current_time, candidate.xcache->time_last_used) <= xcache_Time_threshold)
+	      || TIME_DIFF_SEC (current_time, candidate.time_last_used) <= xcache_Time_threshold)
 	    {
 	      continue;
 	    }
@@ -3116,28 +3374,37 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       /* Set intention to cleanup the entry. */
       candidate.xid.cache_flag = XCACHE_ENTRY_CLEANUP;
 
-      /* clear list cache entries first */
-      if (candidate.xcache->list_ht_no >= 0)
+      /* The candidate may have been deleted since it was collected, and another entry may have its key now. Take the
+       * entry the key finds: the lookup marks it as deleted by us if nobody uses it. */
+      xcache_entry = xcache_Hashmap.find (thread_p, candidate.xid);
+      if (xcache_entry != NULL)
 	{
-	  (void) qfile_clear_list_cache (thread_p, candidate.xcache, true);
-	}
+	  xcache_Hashmap.end_tran (thread_p);
 
-      /* Try delete. if successed decache the clones here */
-      if (xcache_Hashmap.erase (thread_p, candidate.xid))
-	{
+	  xcache_stat_entry_deleted (thread_p, true);
+	  xcache_entry_sub_mem_size (xcache_entry);
+	  (void) pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
+	  while (xcache_entry->n_cache_clones > 0)
+	    {
+	      xcache_clone_decache (thread_p, &xcache_entry->cache_clones[--xcache_entry->n_cache_clones],
+				    xcache_entry);
+	    }
+	  (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+	  xcache_free_deleted_stream (xcache_entry);
+
+	  /* need to clear list-cache first */
+	  if (xcache_entry->list_ht_no >= 0)
+	    {
+	      (void) qfile_clear_list_cache (thread_p, xcache_entry, true);
+	    }
+	  if (!xcache_Hashmap.erase (thread_p, xcache_entry->xasl_id))
+	    {
+	      /* Failure is not expected. */
+	      assert (false);
+	    }
 	  xcache_log ("cleanup: candidate was removed from hash"
 		      XCACHE_LOG_XASL_ID_TEXT ("xasl id") XCACHE_LOG_TRAN_TEXT,
 		      XCACHE_LOG_XASL_ID_ARGS (&candidate.xid), XCACHE_LOG_TRAN_ARGS (thread_p));
-
-	  xcache_stat_entry_deleted (thread_p, true);
-	  xcache_entry_sub_mem_size (candidate.xcache);
-	  (void) pthread_mutex_lock (&candidate.xcache->cache_clones_mutex);
-	  while (candidate.xcache->n_cache_clones > 0)
-	    {
-	      xcache_clone_decache (thread_p, &candidate.xcache->cache_clones[--candidate.xcache->n_cache_clones],
-				    candidate.xcache);
-	    }
-	  (void) pthread_mutex_unlock (&candidate.xcache->cache_clones_mutex);
 	}
       else
 	{
@@ -3154,7 +3421,9 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       if (bh != xcache_Cleanup_bh)
 	{
 	  /* Destroy bh */
+	  HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
 	  bh_destroy (thread_p, bh);
+	  (void) db_change_private_heap (thread_p, save_heapid);
 	}
       else
 	{
@@ -3162,6 +3431,8 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
 	  xcache_Cleanup_bh->max_capacity = save_max_capacity;
 	}
     }
+
+  xcache_Hashmap.reclaim (thread_p);
 
   xcache_log ("cleanup finished: entries = %d, memory = %d \n"
 	      XCACHE_LOG_TRAN_TEXT, xcache_Entry_count, xcache_Memory_usage_cache, XCACHE_LOG_TRAN_ARGS (thread_p));
@@ -3190,8 +3461,8 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
 static BH_CMP_RESULT
 xcache_compare_cleanup_candidates (const void *left, const void *right, BH_CMP_ARG ignore_arg)
 {
-  struct timeval left_timeval = ((XCACHE_CLEANUP_CANDIDATE *) left)->xcache->time_last_used;
-  struct timeval right_timeval = ((XCACHE_CLEANUP_CANDIDATE *) right)->xcache->time_last_used;
+  struct timeval left_timeval = ((XCACHE_CLEANUP_CANDIDATE *) left)->time_last_used;
+  struct timeval right_timeval = ((XCACHE_CLEANUP_CANDIDATE *) right)->time_last_used;
 
   /* Lesser means placed in binary heap. So return BH_LT for older timeval. */
   if (left_timeval.tv_sec < right_timeval.tv_sec)

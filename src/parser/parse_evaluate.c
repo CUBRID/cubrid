@@ -335,7 +335,10 @@ pt_eval_path_expr (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * val)
 	  valp = pt_find_value_of_label (label);
 	  if (valp)
 	    {
-	      (void) db_value_clone (valp, val);
+	      if (db_value_clone (valp, val) != NO_ERROR)
+		{
+		  PT_ERRORc (parser, tree, er_msg ());
+		}
 	    }
 	  else
 	    {
@@ -389,7 +392,10 @@ pt_eval_path_expr (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * val)
 
 	    if (valp != NULL)
 	      {
-		(void) db_value_clone (valp, val);
+		if (db_value_clone (valp, val) != NO_ERROR)
+		  {
+		    PT_ERRORc (parser, tree, er_msg ());
+		  }
 	      }
 	    else
 	      {
@@ -431,6 +437,7 @@ pt_get_one_tuple_from_list_id (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE
   QFILE_LIST_ID *list_id;
   CURSOR_ID cursor_id;
   int result = 0;
+  int cursor_status;
   PT_NODE *select_list;
 
   assert (parser != NULL);
@@ -444,8 +451,8 @@ pt_get_one_tuple_from_list_id (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE
       /* succesfully opened a cursor */
       cursor_id.query_id = parser->query_id;
 
-      if (cursor_next_tuple (&cursor_id) != DB_CURSOR_SUCCESS
-	  || cursor_get_tuple_value_list (&cursor_id, cnt, vals) != NO_ERROR)
+      cursor_status = cursor_next_tuple (&cursor_id);
+      if (cursor_status != DB_CURSOR_SUCCESS || cursor_get_tuple_value_list (&cursor_id, cnt, vals) != NO_ERROR)
 	{
 	  /*
 	   * This isn't really an error condition, especially when we are in an
@@ -454,6 +461,11 @@ pt_get_one_tuple_from_list_id (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE
 	   * result, but don't report an error.
 	   */
 	  result = 0;
+	  if (cursor_status == DB_CURSOR_SUCCESS && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* there is a tuple, but a value of it found no memory */
+	      PT_ERRORc (parser, tree, er_msg ());
+	    }
 	}
       else if (cursor_next_tuple (&cursor_id) == DB_CURSOR_SUCCESS)
 	{
@@ -597,7 +609,16 @@ pt_associate_label_with_value (const char *label, DB_VALUE * val)
 int
 pt_associate_label_with_value_check_reference (const char *label, DB_VALUE * val)
 {
-  int is_ref = pt_is_reference_to_reusable_oid (val);
+  int is_ref;
+
+  if (val == NULL)
+    {
+      /* the copy that the caller made of the value found no memory */
+      ASSERT_ERROR_AND_SET (is_ref);
+      return is_ref;
+    }
+
+  is_ref = pt_is_reference_to_reusable_oid (val);
   if (is_ref < 0)
     {
       return is_ref;
@@ -1058,9 +1079,9 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
     case PT_HOST_VAR:
     case PT_VALUE:
       val = pt_value_to_db (parser, tree);
-      if (val)
+      if (val && db_value_clone (val, db_values) != NO_ERROR)
 	{
-	  (void) db_value_clone (val, db_values);
+	  PT_ERRORc (parser, tree, er_msg ());
 	}
       break;
 
@@ -1095,7 +1116,10 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
       if (tree->info.insert_value.is_evaluated)
 	{
 	  /* Node was already evaluated, just copy the stored value */
-	  (void) db_value_clone (&tree->info.insert_value.value, db_values);
+	  if (db_value_clone (&tree->info.insert_value.value, db_values) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, tree, er_msg ());
+	    }
 	}
       else
 	{
@@ -1348,6 +1372,14 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 	      domain = pt_type_enum_to_db_domain (common_type);
 	      domain = tp_domain_cache (domain);
 	    }
+	  if (domain == NULL && pt_has_error (parser))
+	    {
+	      /* the domain of a JSON schema that found no memory */
+	      pr_clear_value (&opd1);
+	      pr_clear_value (&opd2);
+	      pr_clear_value (&opd3);
+	      break;
+	    }
 
 	  /* PT_BETWEEN_xxxx, PT_ASSIGN, PT_LIKE_ESCAPE do not need to be evaluated and will return 0 from
 	   * 'pt_evaluate_db_value_expr()' */
@@ -1358,6 +1390,11 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 		{
 		  PT_ERRORmf (parser, tree, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
 			      pt_short_print (parser, tree));
+		}
+	      else if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  /* a comparison of JSON values found no memory: see pt_fold_const_expr () */
+		  PT_ERRORc (parser, tree, er_msg ());
 		}
 	    }
 
@@ -1476,6 +1513,7 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 	    {			/* do_call_method returns at most one value */
 	      if (db_value_clone (val, db_values) != NO_ERROR)
 		{
+		  PT_ERRORc (parser, tree, er_msg ());
 		  db_make_null (db_values);
 		}
 	      pr_free_ext_value (val);

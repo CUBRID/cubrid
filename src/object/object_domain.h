@@ -30,6 +30,9 @@
 #include "dbtype_def.h"
 
 #include <stdio.h>
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_origin.hpp"
+#endif
 
 #if defined (__cplusplus)
 class JSON_VALIDATOR;
@@ -524,6 +527,14 @@ extern "C"
 
   extern TP_DOMAIN_STATUS tp_value_cast (const DB_VALUE * src, DB_VALUE * dest, const TP_DOMAIN * desired_domain,
 					 bool implicit_coercion);
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* a leak names the caller of these, not the place inside that took the memory */
+#define tp_value_coerce(src, dest, desired_domain) \
+  (RESTRACK_HERE ("copy of " #src), tp_value_coerce (src, dest, desired_domain))
+#define tp_value_cast(src, dest, desired_domain, implicit_coercion) \
+  (RESTRACK_HERE ("copy of " #src), tp_value_cast (src, dest, desired_domain, implicit_coercion))
+#endif				/* SERVER_MODE && !NDEBUG */
+
 
   extern TP_DOMAIN_STATUS tp_value_cast_force (const DB_VALUE * src, DB_VALUE * dest,
 					       const TP_DOMAIN * desired_domain, bool implicit_coercion);

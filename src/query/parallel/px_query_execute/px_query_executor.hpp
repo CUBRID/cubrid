@@ -28,6 +28,7 @@
 #include "px_thread_safe_queue.hpp"
 #include "px_query_job.hpp"
 #include "px_interrupt.hpp"
+#include "runtime_memory.h"
 
 //forward definition
 struct xasl_state;
@@ -64,6 +65,7 @@ namespace parallel_query_execute
     private:
       /* from parent */
       THREAD_ENTRY *m_root_thread_p;
+      rtmem_query_account_t *m_rtmem_account;
       worker_manager *m_worker_manager_p;
       queue *m_job_execution_queue;
       wake_event *m_wake_event_p;

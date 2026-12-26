@@ -199,6 +199,31 @@ static int fhs_get_pseudo_key (THREAD_ENTRY * thread_p, RECDES * recdes_p, FHS_H
 /****************************************************************************/
 
 /*
+ * qdata_hash_scan_heap_bytes () - heap bytes held by an IN_MEM or HYBRID hash list scan table (excluding slots)
+ */
+UINT64
+qdata_hash_scan_heap_bytes (const QFILE_LIST_ID * list_id, HASH_METHOD method)
+{
+  UINT64 entries_size;
+
+  if (list_id == NULL || list_id->tuple_cnt <= 0)
+    {
+      return 0;
+    }
+
+  entries_size = (UINT64) list_id->tuple_cnt * sizeof (MHT_HLS_ENTRY);
+  if (method == HASH_METH_IN_MEM)
+    {
+      return entries_size + (UINT64) list_id->page_cnt * DB_PAGESIZE;
+    }
+  if (method == HASH_METH_HYBRID)
+    {
+      return entries_size + (UINT64) list_id->tuple_cnt * sizeof (QFILE_TUPLE_SIMPLE_POS);
+    }
+  return 0;
+}
+
+/*
  * qdata_hash_scan_method () - the method a hash table over a list's tuples takes within mem_limit
  *   returns: HASH_METH_IN_MEM (the tuples in memory), HASH_METH_HYBRID (their positions in memory),
  *	     HASH_METH_HASH_FILE (a hash file) or HASH_METH_NOT_USE (no list or no tuples)
@@ -209,7 +234,7 @@ HASH_METHOD
 qdata_hash_scan_method (const QFILE_LIST_ID * list_id, const UINT64 mem_limit)
 {
   INT64 tuple_cnt;
-  UINT64 slot_array_size, entries_size, payload_size, in_mem_size, hybrid_size;
+  UINT64 slot_array_size, in_mem_size, hybrid_size;
 
   if (list_id == NULL || list_id->tuple_cnt <= 0)
     {
@@ -225,15 +250,12 @@ qdata_hash_scan_method (const QFILE_LIST_ID * list_id, const UINT64 mem_limit)
     }
 
   slot_array_size = (UINT64) mht_hls_slot_count ((int) tuple_cnt) * sizeof (MHT_HLS_SLOT);
-  entries_size = (UINT64) tuple_cnt *sizeof (MHT_HLS_ENTRY);
 
   /* IN_MEM: slot array + one entry (header) per tuple + the list's pages, which hold the tuples */
-  payload_size = (UINT64) list_id->page_cnt * DB_PAGESIZE;
-  in_mem_size = slot_array_size + entries_size + payload_size;
+  in_mem_size = slot_array_size + qdata_hash_scan_heap_bytes (list_id, HASH_METH_IN_MEM);
 
   /* HYBRID: slot array + one entry (header) per tuple + a tuple position per tuple; tuples stay on the temp file */
-  payload_size = (UINT64) tuple_cnt *sizeof (QFILE_TUPLE_SIMPLE_POS);
-  hybrid_size = slot_array_size + entries_size + payload_size;
+  hybrid_size = slot_array_size + qdata_hash_scan_heap_bytes (list_id, HASH_METH_HYBRID);
 
   if (in_mem_size <= mem_limit)
     {

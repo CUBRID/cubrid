@@ -41,6 +41,8 @@ namespace cubsync
       void stop (void);
       void clear_all (void);
 
+      bool is_any_entered (void) const;
+      bool is_reader (int cs_index) const;		/* only while tracking is enabled */
       void on_enter_as_reader (int cs_index);
       void on_enter_as_writer (int cs_index);
       void on_promote (int cs_index);

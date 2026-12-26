@@ -29,11 +29,15 @@
 #include "xasl.h"
 #include "dbtype.h"
 #include "query_executor.h"
+#include "query_opfunc.h"
 #include "xasl_predicate.hpp"
 #include "regu_var.hpp"
 #include "object_representation.h"
 #include "system_parameter.h"
 #include "memory_alloc.h"
+#include "runtime_memory.h"
+#include "work_memory.h"
+#include "thread_manager.hpp"
 #include "list_file.h"
 
 #include "subquery_cache.h"
@@ -44,143 +48,31 @@
 
 /**************************************************************************************/
 
+#define SQ_CACHE_ENTRY_BLOCK_SIZE 4096
+
 /* Static functions for sq_cache hash table. */
 
-static SQ_VAL *sq_make_val (THREAD_ENTRY * thread_p, REGU_VARIABLE * val);
-static void sq_free_val (THREAD_ENTRY * thread_p, SQ_VAL * val);
-static void sq_unpack_val (SQ_VAL * val, REGU_VARIABLE * retp);
+static int sq_unpack_val (SQ_VAL * val, REGU_VARIABLE * retp);
 
 static unsigned int sq_hash_func (const void *key, unsigned int ht_size);
 static int sq_cmp_func (const void *key1, const void *key2);
-static int sq_rem_func (const void *key, void *data, void *args);
+static int sq_clear_entry (const void *key, void *data, void *args);
+
+/* An entry is one piece of the blocks of the cache: this head, the pointers of the key, the values of the key and the
+ * value of a scalar subquery. */
+typedef struct sq_entry SQ_ENTRY;
+struct sq_entry
+{
+  SQ_KEY key;
+  SQ_VAL val;
+  DB_VALUE *key_values[1];
+};
 
 /**************************************************************************************/
 
 /*
- * sq_make_key () - Creates a key for the scalar subquery cache.
- *   return: Pointer to a newly allocated SQ_KEY structure, or NULL when an allocation fails.
- *   xasl(in): The XASL node of the scalar subquery.
- *
- * Behavior:
- *   The key holds copies of the values the subquery's cache key points to (SQ_CACHE_KEY_STRUCT (xasl)->dbv_array).
- */
-SQ_KEY *
-sq_make_key (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
-{
-  SQ_KEY *keyp;
-  int i, cnt = 0;
-
-  keyp = (SQ_KEY *) db_private_alloc (thread_p, sizeof (SQ_KEY));
-  if (keyp == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, sizeof (SQ_KEY));
-      return NULL;
-    }
-  keyp->n_elements = SQ_CACHE_KEY_STRUCT (xasl)->n_elements;
-  keyp->dbv_array = (DB_VALUE **) db_private_alloc (thread_p, keyp->n_elements * sizeof (DB_VALUE *));
-  if (keyp->dbv_array == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, keyp->n_elements * sizeof (DB_VALUE *));
-      return NULL;
-    }
-  for (i = 0; i < keyp->n_elements; i++)
-    {
-      keyp->dbv_array[i] = db_value_copy (SQ_CACHE_KEY_STRUCT (xasl)->dbv_array[i]);
-    }
-
-  return keyp;
-}
-
-/*
- * sq_make_val () - Creates a value structure for the scalar subquery cache.
- *   return: Pointer to a newly created SQ_VAL structure.
- *   val(in): The REGU_VARIABLE for which to create the SQ_VAL structure.
- *
- * Allocates and initializes a new SQ_VAL structure based on the given REGU_VARIABLE. The function handles
- * different types of REGU_VARIABLE (e.g., TYPE_CONSTANT, TYPE_LIST_ID) appropriately by copying or cloning
- * the necessary data. It returns a pointer to the newly allocated and initialized SQ_VAL structure.
- */
-SQ_VAL *
-sq_make_val (THREAD_ENTRY * thread_p, REGU_VARIABLE * val)
-{
-  SQ_VAL *ret;
-  ret = (SQ_VAL *) db_private_alloc (thread_p, sizeof (SQ_VAL));
-
-  ret->type = val->type;
-
-  switch (ret->type)
-    {
-    case TYPE_CONSTANT:
-      ret->val.dbvalptr = db_value_copy (val->value.dbvalptr);
-      break;
-
-    case TYPE_LIST_ID:
-      if (val->value.srlist_id->list_id->tuple_cnt > 0)
-	{
-	  ret->val.exists = true;
-	}
-      else
-	{
-	  ret->val.exists = false;
-	}
-      break;
-
-    default:
-      /* Never happens. */
-      break;
-    }
-
-  return ret;
-}
-
-/*
- * sq_free_key () - Frees the memory allocated for a SQ_KEY structure.
- *   key(in): The SQ_KEY structure to be freed.
- *
- * This function releases the memory allocated for the DB_VAUE array within the SQ_KEY structure and then
- * frees the SQ_KEY structure itself.
- */
-void
-sq_free_key (THREAD_ENTRY * thread_p, SQ_KEY * key)
-{
-  int i;
-  for (i = 0; i < key->n_elements; i++)
-    {
-      pr_free_ext_value (key->dbv_array[i]);
-    }
-  db_private_free_and_init (thread_p, key->dbv_array);
-  db_private_free_and_init (thread_p, key);
-}
-
-/*
- * sq_free_val () - Frees the memory allocated for a SQ_VAL structure.
- *   v(in): The SQ_VAL structure to be freed.
- *
- * Depending on the type of the value in the SQ_VAL structure (e.g., TYPE_CONSTANT, TYPE_LIST_ID),
- * this function frees the associated resources and then the SQ_VAL structure itself.
- */
-void
-sq_free_val (THREAD_ENTRY * thread_p, SQ_VAL * v)
-{
-  switch (v->type)
-    {
-    case TYPE_CONSTANT:
-      pr_free_ext_value (v->val.dbvalptr);
-      break;
-
-    case TYPE_LIST_ID:
-      /* nothing to do */
-      break;
-
-    default:
-      /* Never happens */
-      break;
-    }
-  db_private_free_and_init (thread_p, v);
-}
-
-/*
  * sq_unpack_val () - Unpacks the value from a SQ_VAL structure into a REGU_VARIABLE.
+ *   return: NO_ERROR, or the error of a value that could not be copied
  *   v(in): The SQ_VAL structure containing the value to be unpacked.
  *   retp(out): The REGU_VARIABLE to store the unpacked value.
  *
@@ -188,7 +80,7 @@ sq_free_val (THREAD_ENTRY * thread_p, SQ_VAL * v)
  * it in the provided REGU_VARIABLE. The function handles different types appropriately, such as copying
  * DB_VALUE or cloning a LIST_ID.
  */
-void
+int
 sq_unpack_val (SQ_VAL * v, REGU_VARIABLE * retp)
 {
   switch (v->type)
@@ -197,11 +89,15 @@ sq_unpack_val (SQ_VAL * v, REGU_VARIABLE * retp)
       if (retp->value.dbvalptr)
 	{
 	  pr_clear_value (retp->value.dbvalptr);
-	  db_value_clone (v->val.dbvalptr, retp->value.dbvalptr);
+	  return db_value_clone (v->val.dbvalptr, retp->value.dbvalptr);
 	}
       else
 	{
 	  retp->value.dbvalptr = db_value_copy (v->val.dbvalptr);
+	  if (retp->value.dbvalptr == NULL)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
       break;
 
@@ -213,6 +109,7 @@ sq_unpack_val (SQ_VAL * v, REGU_VARIABLE * retp)
       /* Never happens */
       break;
     }
+  return NO_ERROR;
 }
 
 /*
@@ -284,21 +181,29 @@ sq_cmp_func (const void *key1, const void *key2)
 }
 
 /*
- * sq_rem_func () - Function to remove an entry from the scalar subquery cache.
- *   return: NO_ERROR on success.
- *   key(in): The key of the entry to remove.
- *   data(in): The data associated with the key.
- *   args(in): Additional arguments (unused).
+ * sq_clear_entry () - Frees what the values of an entry hold beside the entry itself.
+ *   return: NO_ERROR.
+ *   key(in): The key of the entry.
+ *   data(in): The value of the entry.
+ *   args(in): Unused.
  *
- * This function is called when an entry is removed from the scalar subquery cache. It frees the resources
- * allocated for the key and the data (SQ_VAL structure) using sq_free_key and sq_free_val functions.
+ * The room of the entry goes with the blocks of the cache.
  */
-int
-sq_rem_func (const void *key, void *data, void *args)
+static int
+sq_clear_entry (const void *key, void *data, void *args)
 {
-  THREAD_ENTRY *thread_p = (THREAD_ENTRY *) args;
-  sq_free_key (thread_p, (SQ_KEY *) key);
-  sq_free_val (thread_p, (SQ_VAL *) data);
+  const SQ_KEY *k = (const SQ_KEY *) key;
+  const SQ_VAL *v = (const SQ_VAL *) data;
+  int i;
+
+  for (i = 0; i < k->n_elements; i++)
+    {
+      pr_clear_value (k->dbv_array[i]);
+    }
+  if (v->type == TYPE_CONSTANT)
+    {
+      pr_clear_value (v->val.dbvalptr);
+    }
   return NO_ERROR;
 }
 
@@ -308,23 +213,52 @@ sq_rem_func (const void *key, void *data, void *args)
  *   xasl(in/out): The XASL node for which the cache is being initialized.
  *
  * This function creates a hash table for caching the results of the XASL node. It sets up initial values for cache hit and miss
- * counters and marks the cache as initialized. The function returns NO_ERROR upon successful initialization, or ER_FAILED if the
- * hash table could not be created.
+ * counters and marks the cache as initialized. The function returns NO_ERROR upon successful initialization, ER_FAILED if the
+ * work memory has no room for a cache, or ER_OUT_OF_VIRTUAL_MEMORY, with the error set, if an allocation failed.
  */
 int
 sq_cache_initialize (XASL_NODE * xasl)
 {
   UINT64 max_subquery_cache_size = (UINT64) prm_get_bigint_value (PRM_ID_MAX_SUBQUERY_CACHE_SIZE);
-  int sq_hm_entries = (int) max_subquery_cache_size / SQ_CACHE_EXPECTED_ENTRY_SIZE;	// default 4096 (4K)
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+  size_t grant_bytes;
+  int sq_hm_entries;
   int actual_entries;
 
-  SQ_CACHE_HT (xasl) = mht_create ("sq_cache", sq_hm_entries, sq_hash_func, sq_cmp_func);
-  if (!SQ_CACHE_HT (xasl))
+  memset (&xasl->sq_cache->wm_area, 0, sizeof (xasl->sq_cache->wm_area));
+  if (max_subquery_cache_size < SQ_CACHE_EXPECTED_ENTRY_SIZE)
     {
       return ER_FAILED;
     }
+
+  /* The keys, the values and the hash table are on the private heap, counted there. */
+  grant_bytes = workmem_area_acquire (&xasl->sq_cache->wm_area, true, false, 0, (size_t) max_subquery_cache_size, acc);
+  sq_hm_entries = (int) (grant_bytes / SQ_CACHE_EXPECTED_ENTRY_SIZE);
+  if (sq_hm_entries < 1)
+    {
+      workmem_area_release (&xasl->sq_cache->wm_area);
+      return ER_FAILED;
+    }
+
+  xasl->sq_cache->entry_heap = db_create_ostk_heap (SQ_CACHE_ENTRY_BLOCK_SIZE);
+  if (xasl->sq_cache->entry_heap == 0)
+    {
+      workmem_area_release (&xasl->sq_cache->wm_area);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  xasl->sq_cache->must_clear = false;
+
+  SQ_CACHE_HT (xasl) = mht_create_private ("sq_cache", sq_hm_entries, sq_hash_func, sq_cmp_func);
+  if (!SQ_CACHE_HT (xasl))
+    {
+      db_destroy_ostk_heap (xasl->sq_cache->entry_heap);
+      xasl->sq_cache->entry_heap = 0;
+      workmem_area_release (&xasl->sq_cache->wm_area);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   SQ_CACHE_ENABLED (xasl) = true;
-  SQ_CACHE_SIZE_MAX (xasl) = max_subquery_cache_size;
+  SQ_CACHE_SIZE_MAX (xasl) = (UINT64) grant_bytes;
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (SQ_CACHE);
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (MHT_TABLE);
   actual_entries = mht_calculate_htsize ((unsigned int) sq_hm_entries);
@@ -332,95 +266,126 @@ sq_cache_initialize (XASL_NODE * xasl)
   SQ_CACHE_SIZE (xasl) += (DB_SIZEOF (HENTRY_PTR) * actual_entries);
   SQ_CACHE_SIZE (xasl) += sizeof (SQ_KEY);
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (DB_VALUE *) * SQ_CACHE_KEY_STRUCT (xasl)->n_elements;
+  xasl->sq_cache->table_size = DB_SIZEOF (MHT_TABLE) + DB_SIZEOF (HENTRY_PTR) * (size_t) actual_entries;
+  (void) workmem_area_set_used (&xasl->sq_cache->wm_area, xasl->sq_cache->table_size);
 
   return NO_ERROR;
 }
 
 /*
- * sq_put () - Puts a value into the cache for a given XASL node.
- *   return: NO_ERROR if the value is successfully cached, ER_FAILED otherwise.
- *   xasl(in): The XASL node for which the value is being cached.
- *   regu_var(in): The regu variable containing the value to be cached.
- *
- * This function attempts to cache the result of a regu variable associated with a given XASL node. It generates a key based on
- * the XASL node's structure and creates a cache entry if such a key does not already exist in the cache. The function returns
- * NO_ERROR if the value is successfully cached, or ER_FAILED if the key could not be generated or the value could not be added
- * to the cache.
+ * sq_put () - Puts the result of a subquery into its cache.
+ *   return: NO_ERROR, also when the cache does not take the entry; an error code when there is no memory for it.
+ *   xasl(in): The XASL node of the subquery; the key is what its cache key points to now.
+ *   regu_var(in): The regu variable containing the result.
  */
 int
-sq_put (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE * regu_var)
+sq_put (THREAD_ENTRY * thread_p, XASL_NODE * xasl, REGU_VARIABLE * regu_var)
 {
-  SQ_VAL *val;
-  const void *ret;
-  UINT64 new_entry_size = 0;
+  const SQ_KEY *key = SQ_CACHE_KEY_STRUCT (xasl);
+  const int n = key->n_elements;
+  const bool has_value = (regu_var->type == TYPE_CONSTANT);
+  SQ_CACHE *sq_cache = xasl->sq_cache;
+  SQ_ENTRY *entry;
+  DB_VALUE *values;
+  UINT64 new_entry_size;
+  void *kept;
+  int error;
   int i;
 
-  val = sq_make_val (thread_p, regu_var);
-
-  if (!SQ_CACHE_HT (xasl))
+  if (!SQ_CACHE_HT (xasl) && (error = sq_cache_initialize (xasl)) != NO_ERROR)
     {
-      if (sq_cache_initialize (xasl) == ER_FAILED)
-	{
-	  XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
-	  return ER_FAILED;
-	}
+      XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
+      return (error == ER_OUT_OF_VIRTUAL_MEMORY) ? error : NO_ERROR;
     }
 
-  new_entry_size += DB_SIZEOF (HENTRY);
-
-  for (i = 0; i < key->n_elements; i++)
+  entry = (SQ_ENTRY *) db_ostk_alloc (sq_cache->entry_heap, offsetof (SQ_ENTRY, key_values) + sizeof (DB_VALUE *) * n
+				      + sizeof (DB_VALUE) * (n + (has_value ? 1 : 0)));
+  if (entry == NULL)
     {
-      new_entry_size += (UINT64) or_db_value_size (key->dbv_array[i]);
+      XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  new_entry_size += sizeof (SQ_KEY);
-  new_entry_size += DB_SIZEOF (DB_VALUE *) * key->n_elements;
+  values = (DB_VALUE *) (entry->key_values + n);
 
-  switch (val->type)
+  entry->key.dbv_array = entry->key_values;
+  entry->val.type = regu_var->type;
+  for (i = 0; i < n && qdata_clone_db_value (key->dbv_array[i], &values[i], &sq_cache->must_clear); i++)
     {
-    case TYPE_CONSTANT:
-      new_entry_size += (UINT64) or_db_value_size (val->val.dbvalptr) + sizeof (SQ_VAL);
-      break;
+      entry->key_values[i] = &values[i];
+    }
+  entry->key.n_elements = i;
+  if (has_value)
+    {
+      entry->val.val.dbvalptr = &values[n];
+      db_make_null (&values[n]);
+    }
+  else
+    {
+      assert (regu_var->type == TYPE_LIST_ID);
+      entry->val.val.exists = (regu_var->value.srlist_id->list_id->tuple_cnt > 0);
+    }
 
-    case TYPE_LIST_ID:
-      new_entry_size += sizeof (SQ_VAL);
-      break;
+  if (i < n || (has_value && !qdata_clone_db_value (regu_var->value.dbvalptr, &values[n], &sq_cache->must_clear)))
+    {
+      (void) sq_clear_entry (&entry->key, &entry->val, NULL);
+      XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
-    default:
-      break;
+  /* The size decides when the cache stops, so it is the estimate of the values on disk it has always been, not the
+   * memory of the entry. */
+  new_entry_size = DB_SIZEOF (HENTRY) + sizeof (SQ_KEY) + DB_SIZEOF (DB_VALUE *) * n + sizeof (SQ_VAL);
+  for (i = 0; i < n + (has_value ? 1 : 0); i++)
+    {
+      new_entry_size += (UINT64) or_db_value_size (&values[i]);
+    }
+
+  if (sq_cache->wm_area.registered)
+    {
+      SQ_CACHE_SIZE_MAX (xasl) = (UINT64) workmem_area_check_grant (&sq_cache->wm_area, sq_cache->table_size);
     }
 
   if (SQ_CACHE_SIZE_MAX (xasl) < SQ_CACHE_SIZE (xasl) + new_entry_size)
     {
+      (void) sq_clear_entry (&entry->key, &entry->val, NULL);
       SQ_CACHE_ENABLED (xasl) = false;
-      sq_free_val (thread_p, val);
-      return ER_FAILED;
+      workmem_area_finish_growth (&sq_cache->wm_area);
+      return NO_ERROR;
     }
 
-  ret = mht_put_if_not_exists (SQ_CACHE_HT (xasl), key, val);
-
-  if (!ret || ret != val)
+  kept = (void *) mht_put_if_not_exists (SQ_CACHE_HT (xasl), &entry->key, &entry->val);
+  if (kept != &entry->val)
     {
-      sq_free_val (thread_p, val);
-      return ER_FAILED;
+      (void) sq_clear_entry (&entry->key, &entry->val, NULL);
+      return (kept == NULL) ? ER_OUT_OF_VIRTUAL_MEMORY : NO_ERROR;
     }
+
   SQ_CACHE_SIZE (xasl) += new_entry_size;
+  if (sq_cache->wm_area.registered)
+    {
+      sq_cache->table_size += DB_SIZEOF (HENTRY);
+      (void) workmem_area_set_used (&sq_cache->wm_area, sq_cache->table_size);
+    }
   return NO_ERROR;
 }
 
 /*
  * sq_get () - Retrieves a value from the cache for a given XASL node.
- *   return: True if a cached value is found and retrieved, False otherwise.
+ *   return: NO_ERROR, or the error of a value that could not be copied
  *   xasl(in): The XASL node for which a cached value is being retrieved.
  *   regu_var(in/out): The regu variable where the retrieved value will be stored.
+ *   is_found(out): True if a cached value is found and retrieved, False otherwise.
  *
  * This function attempts to retrieve a value from the cache for a given XASL node. It generates a key based on the XASL node's
  * structure and looks up the cache for a matching value. If a cached value is found, it is unpacked into the specified regu
- * variable, and the function returns True. Otherwise, the function updates cache miss counters and returns False.
+ * variable, and is_found is True. Otherwise, the function updates cache miss counters and is_found is False.
  */
-bool
-sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE * regu_var)
+int
+sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE * regu_var, bool * is_found)
 {
   SQ_VAL *ret;
+
+  *is_found = false;
 
   if (SQ_CACHE_HT (xasl))
     {
@@ -434,33 +399,39 @@ sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
 	  if (SQ_CACHE_HIT (xasl) / SQ_CACHE_MISS (xasl) < SQ_CACHE_MIN_HIT_RATIO)
 	    {
 	      SQ_CACHE_ENABLED (xasl) = false;
-	      return false;
+	      return NO_ERROR;
 	    }
 	}
     }
 
   if (!SQ_CACHE_HT (xasl))
     {
-      if (sq_cache_initialize (xasl) == ER_FAILED)
+      int init_error = sq_cache_initialize (xasl);
+      if (init_error != NO_ERROR)
 	{
 	  XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
-	  return false;
+	  return (init_error == ER_OUT_OF_VIRTUAL_MEMORY) ? init_error : NO_ERROR;
 	}
       SQ_CACHE_MISS (xasl)++;
-      return false;
+      return NO_ERROR;
     }
 
   ret = (SQ_VAL *) mht_get (SQ_CACHE_HT (xasl), key);
   if (ret == NULL)
     {
       SQ_CACHE_MISS (xasl)++;
-      return false;
+      return NO_ERROR;
     }
 
-  sq_unpack_val (ret, regu_var);
+  int error = sq_unpack_val (ret, regu_var);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   SQ_CACHE_HIT (xasl)++;
-  return true;
+  *is_found = true;
+  return NO_ERROR;
 }
 
 /*
@@ -481,10 +452,16 @@ sq_cache_destroy (THREAD_ENTRY * thread_p, SQ_CACHE * sq_cache)
 	  er_log_debug (ARG_FILE_LINE,
 			"destroy sq_cache  %p\ncache info : \n\thit : %10d\n\tmiss: %10d\n\tsize: %10lu Bytes\n",
 			sq_cache, sq_cache->stats.hit, sq_cache->stats.miss, sq_cache->size);
-	  mht_clear (sq_cache->ht, sq_rem_func, (void *) thread_p);
+	  if (sq_cache->must_clear)
+	    {
+	      mht_clear (sq_cache->ht, sq_clear_entry, NULL);
+	    }
 	  mht_destroy (sq_cache->ht);
+	  db_destroy_ostk_heap (sq_cache->entry_heap);
+	  sq_cache->entry_heap = 0;
 	  sq_cache->ht = NULL;
 	}
+      workmem_area_release (&sq_cache->wm_area);
       sq_cache->size_max = 0;
       sq_cache->size = 0;
       sq_cache->enabled = false;

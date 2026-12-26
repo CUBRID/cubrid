@@ -632,10 +632,14 @@ tp_make_char_conversion (const TP_DOMAIN *desired_domain, const char *new_string
   pr_clear_value (&temp);
 }
 
+/* new_string, of the private heap, as target's value: the value itself where it fits as it is, else a copy coerced to
+ * the target; an empty one is copied, as it may be a NULL (oracle_style_empty_string) */
 static void
 tp_make_varchar_conversion (const TP_DOMAIN *desired_domain, const char *new_string, DB_VALUE *target,
 			    TP_DOMAIN_STATUS *status, DB_DATA_STATUS *data_stat)
 {
+  const int size = (int) strlen (new_string);
+  const int precision = DB_VALUE_PRECISION (target);
   DB_VALUE temp;
 
   assert (desired_domain->collation_flag == TP_DOMAIN_COLL_NORMAL
@@ -643,7 +647,17 @@ tp_make_varchar_conversion (const TP_DOMAIN *desired_domain, const char *new_str
 
   *status = DOMAIN_COMPATIBLE;
 
-  db_make_varchar (&temp, desired_domain->precision, new_string, strlen (new_string),
+  if (size > 0 && (precision == TP_FLOATING_PRECISION_VALUE || size <= precision)
+      && db_get_string_codeset (target) == TP_DOMAIN_CODESET (desired_domain))
+    {
+      *data_stat = DATA_STATUS_OK;
+      db_make_varchar (target, precision, new_string, size, db_get_string_codeset (target),
+		       db_get_string_collation (target));
+      target->need_clear = true;
+      return;
+    }
+
+  db_make_varchar (&temp, desired_domain->precision, new_string, size,
 		   TP_DOMAIN_CODESET (desired_domain), TP_DOMAIN_COLLATION (desired_domain));
 
   temp.need_clear = true;
@@ -2640,9 +2654,10 @@ tp_value_convert_vobj_to_vobj (const DB_VALUE *src, DB_VALUE *target, const TP_D
      * as success.
      */
     status = DOMAIN_COMPATIBLE;
-    {
-      pr_clone_value ((DB_VALUE *) src, target);
-    }
+    if (pr_clone_value ((DB_VALUE *) src, target) != NO_ERROR)
+      {
+	status = DOMAIN_ERROR;
+      }
   }
 
   return status;
@@ -3693,6 +3708,10 @@ tp_value_convert_json_to_varchar (const DB_VALUE *src, DB_VALUE *target, const T
     int len;
 
     json_str = db_json_get_raw_json_body_from_document (db_get_json_document (src));
+    if (json_str == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     len = strlen (json_str);
 
     if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE && db_value_precision (target) < len)
@@ -4481,6 +4500,10 @@ tp_value_convert_json_to_char (const DB_VALUE *src, DB_VALUE *target, const TP_D
     int len;
 
     json_str = db_json_get_raw_json_body_from_document (db_get_json_document (src));
+    if (json_str == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     len = strlen (json_str);
 
     if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE && db_value_precision (target) < len)
@@ -5572,6 +5595,10 @@ tp_value_convert_short_to_json (const DB_VALUE *src, DB_VALUE *target, const TP_
     JSON_DOC *doc = NULL;
 
     doc = db_json_allocate_doc ();
+    if (doc == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     db_json_set_int_to_doc (doc, db_get_short (src));
 
     if (status == DOMAIN_COMPATIBLE)
@@ -5600,6 +5627,10 @@ tp_value_convert_integer_to_json (const DB_VALUE *src, DB_VALUE *target, const T
     JSON_DOC *doc = NULL;
 
     doc = db_json_allocate_doc ();
+    if (doc == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     db_json_set_int_to_doc (doc, db_get_int (src));
 
     if (status == DOMAIN_COMPATIBLE)
@@ -5628,6 +5659,10 @@ tp_value_convert_bigint_to_json (const DB_VALUE *src, DB_VALUE *target, const TP
     JSON_DOC *doc = NULL;
 
     doc = db_json_allocate_doc ();
+    if (doc == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     db_json_set_bigint_to_doc (doc, db_get_bigint (src));
 
     if (status == DOMAIN_COMPATIBLE)
@@ -5659,6 +5694,10 @@ tp_value_convert_float_to_json (const DB_VALUE *src, DB_VALUE *target, const TP_
       DB_VALUE double_value;
 
       doc = db_json_allocate_doc ();
+      if (doc == NULL)
+	{
+	  return DOMAIN_ERROR;
+	}
       db_make_double (&double_value, 0);
       tp_value_convert_number < DB_TYPE_FLOAT, DB_TYPE_DOUBLE, DOMAIN_CONVERT_ASSIGN > (
 	      src, &double_value,
@@ -5694,6 +5733,10 @@ tp_value_convert_double_to_json (const DB_VALUE *src, DB_VALUE *target, const TP
     JSON_DOC *doc = NULL;
 
     doc = db_json_allocate_doc ();
+    if (doc == NULL)
+      {
+	return DOMAIN_ERROR;
+      }
     db_json_set_double_to_doc (doc, db_get_double (src));
 
     if (status == DOMAIN_COMPATIBLE)
@@ -5725,6 +5768,10 @@ tp_value_convert_numeric_to_json (const DB_VALUE *src, DB_VALUE *target, const T
       DB_VALUE double_value;
 
       doc = db_json_allocate_doc ();
+      if (doc == NULL)
+	{
+	  return DOMAIN_ERROR;
+	}
       db_make_double (&double_value, 0);
       tp_value_convert_number < DB_TYPE_NUMERIC, DB_TYPE_DOUBLE, DOMAIN_CONVERT_ASSIGN > (
 	      src, &double_value,
@@ -6765,13 +6812,14 @@ tp_value_convert_json_validate (const DB_VALUE *src, DB_VALUE *target, const TP_
     {
       return DOMAIN_ERROR;
     }
-  if (src != target)
+  if (src != target && pr_clone_value (src, target) != NO_ERROR)
     {
-      pr_clone_value (src, target);
+      return DOMAIN_ERROR;
     }
   return DOMAIN_COMPATIBLE;
 }
 
+/* false: src is not a scalar, or (ER_OUT_OF_VIRTUAL_MEMORY is set) its string could not be copied */
 bool
 tp_json_unwrap_scalar (const DB_VALUE *src, bool bool_as_string, DB_VALUE *scalar)
 {
@@ -6794,7 +6842,6 @@ tp_json_unwrap_scalar (const DB_VALUE *src, bool bool_as_string, DB_VALUE *scala
       if (bool_as_string)
 	{
 	  db_make_string (scalar, db_json_get_bool_as_str_from_document (src_doc));
-	  scalar->need_clear = true;
 
 	}
       else
@@ -6805,7 +6852,7 @@ tp_json_unwrap_scalar (const DB_VALUE *src, bool bool_as_string, DB_VALUE *scala
 	}
       break;
     case DB_JSON_STRING:
-      db_make_string_copy (scalar, db_json_get_string_from_document (src_doc));
+      use_replacement = (db_make_string_copy (scalar, db_json_get_string_from_document (src_doc)) == NO_ERROR);
       break;
     default:
       use_replacement = false;
@@ -6882,6 +6929,11 @@ tp_value_convert_json_scalar_to_char (const DB_VALUE *src, DB_VALUE *target, con
   db_make_null (&scalar);
   if (!tp_json_unwrap_scalar (src, true, &scalar))
     {
+      if (db_json_get_type (db_get_json_document (src)) == DB_JSON_STRING)
+	{
+	  /* no memory for the string: the JSON text would keep its quotes */
+	  return DOMAIN_ERROR;
+	}
       return tp_value_convert_json_to_char (src, target, desired_domain, error);
     }
   TP_DOMAIN_STATUS status = DOMAIN_INCOMPATIBLE;
@@ -6917,6 +6969,11 @@ tp_value_convert_json_scalar_to_varchar (const DB_VALUE *src, DB_VALUE *target, 
   db_make_null (&scalar);
   if (!tp_json_unwrap_scalar (src, true, &scalar))
     {
+      if (db_json_get_type (db_get_json_document (src)) == DB_JSON_STRING)
+	{
+	  /* no memory for the string: the JSON text would keep its quotes */
+	  return DOMAIN_ERROR;
+	}
       return tp_value_convert_json_to_varchar (src, target, desired_domain, error);
     }
   TP_DOMAIN_STATUS status = DOMAIN_INCOMPATIBLE;

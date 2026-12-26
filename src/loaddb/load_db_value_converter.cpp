@@ -561,21 +561,21 @@ namespace cubload
    *    then refuses it and reports what it refused, which is the message the loader has
    *    always printed for an element the collection cannot hold.
    */
-  void
+  int
   cast_elem_to_set_domain (const tp_domain *setdomain, db_value *val)
   {
     db_value cast_val;
 
     if (setdomain == NULL)
       {
-	return;
+	return NO_ERROR;
       }
 
     for (const tp_domain *d = setdomain; d != NULL; d = d->next)
       {
 	if (TP_DOMAIN_TYPE (d) == db_value_type (val))
 	  {
-	    return;
+	    return NO_ERROR;
 	  }
       }
 
@@ -585,17 +585,19 @@ namespace cubload
 			      setdomain->scale) != NO_ERROR)
       {
 	db_value_clear (&cast_val);
-	return;
+	return NO_ERROR;
       }
 
     if (tp_value_cast (val, &cast_val, const_cast<tp_domain *> (setdomain), false) != DOMAIN_COMPATIBLE)
       {
 	db_value_clear (&cast_val);
-	return;
+	/* any other failure is left to set_add_element () */
+	return er_errid () == ER_OUT_OF_VIRTUAL_MEMORY ? ER_OUT_OF_VIRTUAL_MEMORY : NO_ERROR;
       }
 
     db_value_clear (val);
     *val = cast_val;
+    return NO_ERROR;
   }
 
   int
@@ -1255,6 +1257,10 @@ namespace cubload
 	db_value_clear (val);
 	db_value_clear (&temp);
 
+	if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	  {
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
 	error_code = ER_OBJ_DOMAIN_CONFLICT;
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, attr->get_name ());
 
@@ -2306,8 +2312,10 @@ namespace cubload
 	int elem_error = binary_natural_value (elem, attr, binary_value_hint (collection_domain, elem.type), &elem_val);
 	if (elem_error == NO_ERROR)
 	  {
-	    cast_elem_to_set_domain (collection_domain->setdomain, &elem_val);
-
+	    elem_error = cast_elem_to_set_domain (collection_domain->setdomain, &elem_val);
+	  }
+	if (elem_error == NO_ERROR)
+	  {
 	    /* the element is cloned into the collection */
 	    elem_error = set_add_element (set, &elem_val);
 	  }

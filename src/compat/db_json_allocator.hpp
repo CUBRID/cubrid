@@ -32,4 +32,7 @@ class JSON_PRIVATE_ALLOCATOR
 
 typedef rapidjson::MemoryPoolAllocator <JSON_PRIVATE_ALLOCATOR> JSON_PRIVATE_MEMPOOL;
 
+// malloc for the stacks of the parser and of the writer, and for a JSON schema
+typedef rapidjson::CrtAllocator JSON_MALLOC_ALLOCATOR;
+
 #endif
