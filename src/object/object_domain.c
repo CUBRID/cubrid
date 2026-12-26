@@ -46,7 +46,6 @@
 #include "arithmetic.h"
 #include "tz_support.h"
 #include "db_date.h"
-#include "mprec.h"
 #include "memory_hash.h"
 #include "porting_inline.hpp"
 #include "set_object.h"

@@ -85,13 +85,6 @@
 #include "load_worker_manager.hpp"
 #include "connection_error.h"
 #endif
-
-#if !defined(SERVER_MODE)
-#define pthread_mutex_init(a, b)
-#define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
-#define pthread_mutex_unlock(a)
-#endif /* SERVER_MODE */
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 
 #if !defined (SERVER_MODE)
