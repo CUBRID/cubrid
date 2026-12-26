@@ -17900,13 +17900,13 @@ heap_lob_file_is_missing (const char *path)
   return stat (path, &st) != 0 && (errno == ENOENT || errno == ENOTDIR);
 }
 
-/* Whether PATH is under a top-level "ces*" directory of the LOB base path, which boot and shutdown
- * remove (fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD)). Files a client creates are there. */
+/* Whether PATH is under a top-level "ces_*" directory of the LOB base path (es_posix.h): "ces_temp_NNN", or "ces_NNN",
+ * where a client puts the file of a row (elo_copy ()) and where the files of older versions are. No DROP removes it. */
 static bool
-heap_lob_path_is_temporary (const char *path)
+heap_lob_path_is_top_level (const char *path)
 {
   const char *rel = heap_lob_path_relative (path);
-  return rel != NULL && strncmp (rel, BOOT_LOB_TEMP_DIR_KEYWORD, strlen (BOOT_LOB_TEMP_DIR_KEYWORD)) == 0;
+  return rel != NULL && strncmp (rel, ES_POSIX_DIR_PREFIX, strlen (ES_POSIX_DIR_PREFIX)) == 0;
 }
 
 /* The class whose column directories keep the LOBs of a row of CLASS_OID: the root of a partitioned class when
@@ -17959,7 +17959,7 @@ heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
 }
 
 /* CBRD-27892: a LOB a stored row points to must be in a column directory "<h>_<v>_<f>_<a>", which DROP and
- * TRUNCATE remove; a top-level "ces*" directory is removed at boot and shutdown. The server write path puts an
+ * TRUNCATE remove; nothing removes a file left in a top-level "ces_NNN" directory. The server write path puts an
  * assigned LOB in a column directory while it builds the row (heap_attrinfo_dbvalue_to_recdes ()); a client
  * workspace flush (the object template path of triggers, views, ...) sends a LOB still where the client created
  * it. Here, once the class of the row is known, put every LOB this transaction created outside the column
@@ -18038,7 +18038,7 @@ heap_relocate_workspace_lob_values (THREAD_ENTRY *thread_p, const OID *class_oid
       /* heap_lob_copy_to_column_dir () moves a deleted source here. Only when the entry still names the source itself:
        * a pinned object flushed again keeps a moved locator whose entry names the column directory copy. */
       bool move_source = false;
-      if (state == LOB_PERMANENT_CREATED && heap_lob_path_is_temporary (ES_POSIX_PATH_POS (elo->locator))
+      if (state == LOB_PERMANENT_CREATED && heap_lob_path_is_top_level (ES_POSIX_PATH_POS (elo->locator))
           && strcmp (real_locator, elo->locator) == 0)
         {
           error = lob_locator_change_state (elo->locator, NULL, LOB_PERMANENT_DELETED);
@@ -28936,6 +28936,11 @@ heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancac
 	{
 	  /* a file outside the LOB base path (loaddb of an absolute path) is in no column directory, so no DROP
 	   * TABLE removes it */
+	  continue;
+	}
+      if (heap_lob_path_is_top_level (ES_POSIX_PATH_POS (elo->locator)))
+	{
+	  /* so is a file of an older version ("ces_NNN"); a copy would leave the old file with nothing to remove it */
 	  continue;
 	}
       error = heap_lob_column_dir (&upd_scancache->node.hfid, value->attrid, column_dir, sizeof (column_dir));

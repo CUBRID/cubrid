@@ -1602,6 +1602,12 @@ lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count)
   assert (class_ != NULL);
   assert (old_att_count >= 0);
 
+  /* a class without a heap (e.g. a view) has no LOB directory */
+  if (HFID_IS_NULL (&class_->header.ch_heap))
+    {
+      return NO_ERROR;
+    }
+
   for (int i = old_att_count; i < class_->att_count; i++)
     {
       attr = &class_->attributes[i];
