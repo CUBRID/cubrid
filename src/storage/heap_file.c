@@ -1095,6 +1095,7 @@ static int heap_lob_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid,
 static const char *heap_lob_path_relative (const char *path);
 static bool heap_lob_path_is_under (const char *path, const char *dir);
 static bool heap_lob_path_is_top_level (const char *path);
+static bool heap_lob_is_same_top_level (DB_VALUE * value, DB_VALUE * other);
 static bool heap_lob_file_is_missing (const char *path);
 static int heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid,
 					DB_VALUE * dbvalue, bool move_deleted);
@@ -15957,6 +15958,13 @@ heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES
 	      pr_free_ext_value (save);
 	      goto exit_on_error;
 	    }
+	  if (heap_lob_is_same_top_level (save, &value->dbvalue))
+	    {
+	      /* SET b = b of a file of an older version: the row keeps it, so it is neither deleted nor copied */
+	      value->state = HEAP_WRITTEN_LOBFILE_ATTRVALUE;
+	      pr_free_ext_value (save);
+	      continue;
+	    }
 	  if (!db_value_is_null (&value->dbvalue))
 	    {
 	      DB_ELO *elo;
@@ -16607,16 +16615,16 @@ heap_lob_column_dir (const HFID * hfid, ATTR_ID attrid, char *dir, size_t size)
  *   class_oid(in): class whose column directory keeps the LOB
  *   attrid(in): LOB attribute
  *   dbvalue(in/out): LOB value; points to the copy on success
- *   move_deleted(in): move the file of a source that this transaction made and deleted, instead of copying it; only
- *                     for a source that no row refers to
+ *   move_deleted(in): take the file of a source that this transaction deleted, instead of copying it: move the file if
+ *                     this transaction made it, or keep its path if not; only for a source that no other row refers to
  *
  * Note: The column directory (heap_lob_column_dir ()) is under the LOB base path, which DROP and TRUNCATE remove.
  *       The copy is named after the class. elo_copy_with_prefix () moves a transient source instead of copying it.
- *       A source that is older than this transaction and deleted by it keeps its path only when that is safe: in
- *       this column directory (SET b = b), or where no DROP removes it, outside the LOB base path or in a top-level
- *       directory (a file of an older version, heap_lob_path_is_top_level ()). In the directory of another table
- *       (a trigger that archives old.b) it is copied, or DROP of that table would remove the file. A missing file
- *       cannot be copied and keeps its path, instead of failing the statement.
+ *       Without MOVE_DELETED, a source that is older than this transaction and deleted by it keeps its path only in
+ *       this column directory (SET b = b) or outside the LOB base path, where no DROP removes it. Under the directory
+ *       of another table or a top-level directory (a trigger that archives old.b) it is copied: DROP of that table
+ *       would remove the file, and no DROP removes a top-level one. A missing file cannot be copied and keeps its
+ *       path, instead of failing the statement.
  */
 static int
 heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid, DB_VALUE * dbvalue,
@@ -16664,7 +16672,7 @@ heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATT
     {
       const char *path = ES_POSIX_PATH_POS (elo_p->locator);
 
-      reuse_deleted = (heap_lob_path_relative (path) == NULL || heap_lob_path_is_top_level (path)
+      reuse_deleted = (move_deleted || heap_lob_path_relative (path) == NULL
 		       || heap_lob_path_is_under (path, lob_path_prefix) || heap_lob_file_is_missing (path));
     }
   save_meta_data = elo_p->meta_data;
@@ -17911,6 +17919,20 @@ heap_lob_path_is_top_level (const char *path)
   return rel != NULL && strncmp (rel, ES_POSIX_DIR_PREFIX, strlen (ES_POSIX_DIR_PREFIX)) == 0;
 }
 
+/* Whether two LOB values name the same file under a top-level directory (heap_lob_path_is_top_level ()). */
+static bool
+heap_lob_is_same_top_level (DB_VALUE *value, DB_VALUE *other)
+{
+  if (db_value_is_null (value) || db_value_is_null (other))
+    {
+      return false;
+    }
+  const DB_ELO *elo = db_get_elo (value), *other_elo = db_get_elo (other);
+  return (elo != NULL && other_elo != NULL && elo->locator != NULL && other_elo->locator != NULL
+          && es_get_type (elo->locator) == ES_POSIX && strcmp (elo->locator, other_elo->locator) == 0
+          && heap_lob_path_is_top_level (ES_POSIX_PATH_POS (elo->locator)));
+}
+
 /* The class whose column directories keep the LOBs of a row of CLASS_OID: the root of a partitioned class when
  * CLASS_OID is one of its partitions, as a server INSERT names them (qexec_execute_insert () transforms the row
  * with the root), so that a row moved to another partition keeps its LOBs when its old partition is dropped,
@@ -18037,7 +18059,8 @@ heap_relocate_workspace_lob_values (THREAD_ENTRY *thread_p, const OID *class_oid
           continue;
         }
 
-      /* heap_lob_copy_to_column_dir () moves a deleted source here. Only when the entry still names the source itself:
+      /* heap_lob_copy_to_column_dir () moves a deleted source here, or keeps the path of a file of an older version that
+       * the client bound to its own column again (elo_copy ()). Only when the entry still names the source itself:
        * a pinned object flushed again keeps a moved locator whose entry names the column directory copy. */
       bool move_source = false;
       if (state == LOB_PERMANENT_CREATED && heap_lob_path_is_top_level (ES_POSIX_PATH_POS (elo->locator))
