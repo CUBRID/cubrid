@@ -2173,7 +2173,7 @@ mq_substitute_spec_in_method_and_hints (PARSER_CONTEXT * parser, PT_NODE * node,
 static PT_NODE *
 pt_check_odku_refs_pre (PARSER_CONTEXT * parser, PT_NODE * odku, void *arg, int *continue_walk)
 {
-  PT_NODE *sel_spec = (PT_NODE *) arg;
+  PT_NODE *select = (PT_NODE *) arg;
   PT_NODE *spec;
 
   *continue_walk = PT_CONTINUE_WALK;
@@ -2183,10 +2183,11 @@ pt_check_odku_refs_pre (PARSER_CONTEXT * parser, PT_NODE * odku, void *arg, int 
       return odku;
     }
 
-  for (spec = sel_spec; spec; spec = spec->next)
+  for (spec = select->info.query.q.select.from; spec; spec = spec->next)
     {
       if (spec->info.spec.id == odku->info.name.spec_id)
 	{
+	  PT_SELECT_INFO_SET_FLAG (select, PT_SELECT_INFO_READ_BY_ODKU);
 	  spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_REFERENCED_AT_ODKU);
 	}
     }
@@ -2207,17 +2208,16 @@ pt_check_odku_refs_view (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   if (odku)
     {
-      PT_NODE *sel_spec, *values;
+      PT_NODE *values;
 
       values = statement->info.insert.value_clauses->info.node_list.list;
       while (values)
 	{
 	  if (values->node_type == PT_SELECT)
 	    {
-	      sel_spec = values->info.query.q.select.from;
 	      while (odku)
 		{
-		  (void) parser_walk_tree (parser, odku->info.expr.arg2, pt_check_odku_refs_pre, sel_spec, NULL, NULL);
+		  (void) parser_walk_tree (parser, odku->info.expr.arg2, pt_check_odku_refs_pre, values, NULL, NULL);
 		  odku = odku->next;
 		}
 	    }
@@ -12078,6 +12078,7 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
   PT_NODE *next;
   int err = NO_ERROR;
   bool strict = true;
+  bool is_statement_result;
 
   if (!node)
     {
@@ -12098,6 +12099,12 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
+      /* a subquery evaluated on its own, as for a trigger, and the query built for a DML statement come here too */
+      is_statement_result = (node->info.query.is_subquery == PT_MISC_NONE
+			     && !(node->node_type == PT_SELECT
+				  && PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_IS_MERGE_QUERY
+							       | PT_SELECT_INFO_IS_UPD_DEL_QUERY)));
+
       /* count the number of CTE references, except for the with clause. */
       node = parser_walk_tree (parser, node, mq_count_cte_references, NULL, pt_continue_walk, NULL);
       node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
@@ -12138,7 +12145,7 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 
 	  /* mq_optimize works for queries only. Queries generated for update, insert or delete will go thru this path
 	   * when mq_translate is called, so will still get this optimization step applied. */
-	  node = mq_rewrite (parser, node);
+	  node = mq_rewrite (parser, node, is_statement_result);
 
 	  /* repeat for constant folding */
 	  if (node)
@@ -12186,7 +12193,7 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 
       if (node)
 	{
-	  node = mq_rewrite (parser, node);
+	  node = mq_rewrite (parser, node, false);
 	  if (node->node_type == PT_MERGE && parser->flag.is_skip_auto_parameterize == 0)
 	    {
 	      mq_auto_param_merge_clauses (parser, node);

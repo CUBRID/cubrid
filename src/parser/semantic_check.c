@@ -13962,6 +13962,11 @@ pt_dblink_dml_translate_subq (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE *
       return NULL;
     }
 
+  if (subq != NULL)
+    {
+      /* the source SELECT of an INSERT or MERGE is not marked, and its rows are not the result of the statement */
+      subq->info.query.is_subquery = PT_IS_SUBQUERY;
+    }
   subq = mq_translate (parser, subq);
   if (subq == NULL && !pt_has_error (parser))
     {
@@ -14061,6 +14066,7 @@ pt_dblink_odku_carry_values_and_translate (PARSER_CONTEXT * parser, PT_NODE * no
 	  copy->flag.is_dblink_odku_value = 1;
 	  value->flag.is_dblink_odku_value = 1;
 	  subq->info.query.q.select.list = parser_append_node (copy, subq->info.query.q.select.list);
+	  PT_SELECT_INFO_SET_FLAG (subq, PT_SELECT_INFO_READ_BY_ODKU);
 	  num_copies++;
 	}
       len_before = pt_length_of_select_list (subq->info.query.q.select.list, INCLUDE_HIDDEN_COLUMNS);

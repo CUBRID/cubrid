@@ -216,7 +216,7 @@ extern bool qo_expr_rejects_null (PARSER_CONTEXT * parser, PT_NODE * expr, UINTP
 extern double qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * from, PT_NODE * where);
 extern bool qo_prefer_correlated_subquery (PARSER_CONTEXT * parser, double outer_cardinality,
 					   PT_NODE * subquery, PT_NODE * derived_table);
-extern PT_NODE *mq_rewrite (PARSER_CONTEXT * parser, PT_NODE * statement);
+extern PT_NODE *mq_rewrite (PARSER_CONTEXT * parser, PT_NODE * statement, bool is_statement_result);
 
 #if 0
 extern void *qo_malloc (QO_ENV *, unsigned, const char *, int);
