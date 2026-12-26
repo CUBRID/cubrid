@@ -31,7 +31,12 @@
 
 #include "statistics.h"
 
+#include "error_manager.h"
+#include "memory_alloc.h"
+
+#include <assert.h>
 #include <math.h>
+#include <stdlib.h>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -287,4 +292,48 @@ stats_analyze_mcv_list (const INT64 * mcv_counts, int num_candidates, double sta
     }
 
   return num_mcv;
+}
+
+/*
+ * stats_alloc_partition_ndv () - make room for the values of each partition of a partitioned class
+ *   return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ *   class_attr_ndv(in/out): part_cnt, part_oids and part_ndv are set
+ *   part_cnt(in): number of partitions (> 0)
+ *   attr_cnt(in): number of columns
+ */
+int
+stats_alloc_partition_ndv (CLASS_ATTR_NDV * class_attr_ndv, int part_cnt, int attr_cnt)
+{
+  const size_t ndv_size = (size_t) part_cnt * STATS_PARTITION_NDV_SIZE (attr_cnt) * sizeof (INT64);
+
+  assert (part_cnt > 0 && attr_cnt >= 0);
+
+  class_attr_ndv->part_cnt = part_cnt;
+  class_attr_ndv->part_oids = (OID *) malloc ((size_t) part_cnt * sizeof (OID));
+  class_attr_ndv->part_ndv = (INT64 *) malloc (ndv_size);
+  if (class_attr_ndv->part_oids == NULL || class_attr_ndv->part_ndv == NULL)
+    {
+      stats_free_partition_ndv (class_attr_ndv);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, ndv_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * stats_free_partition_ndv () - free what stats_alloc_partition_ndv () made
+ *   class_attr_ndv(in/out):
+ */
+void
+stats_free_partition_ndv (CLASS_ATTR_NDV * class_attr_ndv)
+{
+  if (class_attr_ndv->part_oids != NULL)
+    {
+      free_and_init (class_attr_ndv->part_oids);
+    }
+  if (class_attr_ndv->part_ndv != NULL)
+    {
+      free_and_init (class_attr_ndv->part_ndv);
+    }
+  class_attr_ndv->part_cnt = 0;
 }
