@@ -67,6 +67,7 @@
 #include "fault_injection.h"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
 #include "partition_sr.h"
+#include "alloc_error.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -11740,28 +11741,85 @@ file_tracker_dump_all_capacities (THREAD_ENTRY * thread_p, FILE * fp)
   return NO_ERROR;
 }
 
-bool
-file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p)
+/*
+ * file_is_valid_heap_file () - does the class that owns a file still exist?
+ *
+ * return           : NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ * thread_p (in)    : thread entry
+ * class_oid_p (in) : class OID in the file descriptor
+ * is_valid (out)   : false when the class record cannot be read
+ *
+ * Note: cleanfiledb destroys the files that are not valid, so a class record that could not be read for lack of memory
+ *	 is an error and not a missing class.
+ */
+static int
+file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p, bool * is_valid)
 {
-  bool is_valid = true;
+  int error_code = NO_ERROR;
+
+  *is_valid = true;
 
   if (!OID_ISNULL (class_oid_p))
     {
       RECDES recdes;
       HEAP_SCANCACHE scan_cache;
+      SCAN_CODE scan = S_ERROR;
 
       (void) heap_scancache_quick_start_root_hfid (thread_p, &scan_cache);
 
-      if (heap_get_class_record (thread_p, class_oid_p, &recdes, &scan_cache, PEEK) != S_SUCCESS)
+      if (FI_TEST (thread_p, FI_TEST_FILE_MANAGER_TRACKER_CLASS_READ_FAIL, 0) == NO_ERROR)
 	{
-	  is_valid = false;
+	  scan = heap_get_class_record (thread_p, class_oid_p, &recdes, &scan_cache, PEEK);
 	}
+      if (scan == S_ERROR && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      *is_valid = (scan == S_SUCCESS);
 
       heap_scancache_end (thread_p, &scan_cache);
     }
 
-  return is_valid;
+  return error_code;
 }
+
+/*
+ * file_tracker_item_bad_alloc_fi () - debug fault injection: fail an insert into the sets of a tracker walk the way an
+ *				       out-of-memory std::bad_alloc does
+ */
+static void
+file_tracker_item_bad_alloc_fi (THREAD_ENTRY * thread_p)
+{
+  if (FI_TEST (thread_p, FI_TEST_FILE_MANAGER_TRACKER_ITEM_BAD_ALLOC, 0) != NO_ERROR)
+    {
+      // *INDENT-OFF*
+      throw std::bad_alloc ();
+      // *INDENT-ON*
+    }
+}
+
+/*
+ * file_tracker_item_add_oid () - add a class OID to a set of a tracker walk
+ *
+ * return        : NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ * thread_p (in) : thread entry
+ * oids (in/out) : set
+ * oid (in)      : class OID
+ *
+ * Note: the walk calls this with the tracker pages latched, so an allocation failure comes back as an error code, and
+ *	 file_tracker_map () unfixes the pages.
+ */
+// *INDENT-OFF*
+static int
+file_tracker_item_add_oid (THREAD_ENTRY * thread_p, std::unordered_set<OID> *oids, const OID *oid)
+{
+  return cubmem::catch_alloc_error ([&]
+    {
+      file_tracker_item_bad_alloc_fi (thread_p);
+      oids->insert (*oid);
+    }, sizeof (OID));
+}
+// *INDENT-ON*
 
 /*
  * file_tracker_item_dump_file () - FILE_TRACK_ITEM_FUNC to dump file
@@ -11848,15 +11906,28 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
 	      auto it = invalid_oids->find (*class_oid_p);
 	      if (it == invalid_oids->end ())
 		{
-		  if (file_is_valid_heap_file (thread_p, class_oid_p))
+		  bool is_valid = false;
+
+		  error_code = file_is_valid_heap_file (thread_p, class_oid_p, &is_valid);
+		  if (error_code != NO_ERROR)
+		    {
+		      pgbuf_unfix (thread_p, page_fhead);
+		      return error_code;
+		    }
+		  if (is_valid)
 		    {
 		      need_dump = false;
 
-		      valid_oids->insert (*class_oid_p);
+		      error_code = file_tracker_item_add_oid (thread_p, valid_oids, class_oid_p);
 		    }
 		  else
 		    {
-		      invalid_oids->insert (*class_oid_p);
+		      error_code = file_tracker_item_add_oid (thread_p, invalid_oids, class_oid_p);
+		    }
+		  if (error_code != NO_ERROR)
+		    {
+		      pgbuf_unfix (thread_p, page_fhead);
+		      return error_code;
 		    }
 		}
 	    }
@@ -12025,15 +12096,28 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
 	  auto it = valid_oids->find (*class_oid_p);
 	  if (it == valid_oids->end ())
 	    {
-	      if (!file_is_valid_heap_file (thread_p, class_oid_p))
+	      bool is_valid = false;
+
+	      error_code = file_is_valid_heap_file (thread_p, class_oid_p, &is_valid);
+	      if (error_code != NO_ERROR)
+		{
+		  pgbuf_unfix (thread_p, page_fhead);
+		  return error_code;
+		}
+	      if (!is_valid)
 		{
 		  is_found = true;
 
-		  invalid_oids->insert (*class_oid_p);
+		  error_code = file_tracker_item_add_oid (thread_p, invalid_oids, class_oid_p);
 		}
 	      else
 		{
-		  valid_oids->insert (*class_oid_p);
+		  error_code = file_tracker_item_add_oid (thread_p, valid_oids, class_oid_p);
+		}
+	      if (error_code != NO_ERROR)
+		{
+		  pgbuf_unfix (thread_p, page_fhead);
+		  return error_code;
 		}
 	    }
 	}
@@ -12042,9 +12126,18 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
   if (is_found)
     {
 // *INDENT-OFF*
-      auto [it, inserted] = invalid_files->emplace (VFID{item->fileid, item->volid}, fhead->type);
+      error_code = cubmem::catch_alloc_error ([&]
+	{
+	  file_tracker_item_bad_alloc_fi (thread_p);
+	  auto [it, inserted] = invalid_files->emplace (VFID{item->fileid, item->volid}, fhead->type);
+	  assert (inserted && "Duplicate VFID insertion detected");
+	}, sizeof (VFID) + sizeof (FILE_TYPE));
 // *INDENT-ON*
-      assert (inserted && "Duplicate VFID insertion detected");
+      if (error_code != NO_ERROR)
+	{
+	  pgbuf_unfix (thread_p, page_fhead);
+	  return error_code;
+	}
     }
 
   pgbuf_unfix (thread_p, page_fhead);

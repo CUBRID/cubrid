@@ -70,6 +70,7 @@ typedef enum
   FI_TEST_FILE_IO_FORMAT = 100100,
   FI_TEST_FILE_IO_WRITE_PARTS1 = 100101,
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
+  FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL = 100103,	/* fail the allocation of the last backup read task */
   FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL = 100104,	/* fail the backup of the keys file after its header */
 
   /* PAGE BUFFER (100200 ~ 100299) */
@@ -85,6 +86,10 @@ typedef enum
   FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD = 200004,	/* hold a deallocation that wrote a new partial table
 								 * page over the merged table page it had deallocated,
 								 * its log flushed */
+  FI_TEST_FILE_MANAGER_TRACKER_ITEM_BAD_ALLOC = 200005,	/* throw std::bad_alloc where a file tracker walk adds an
+							 * item to its sets, the tracker pages latched */
+  FI_TEST_FILE_MANAGER_TRACKER_CLASS_READ_FAIL = 200040,	/* fail as out of memory the read of a class record that tells
+								 * whether a tracked file still has its class */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
@@ -142,6 +147,13 @@ typedef enum
   FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE = 900002,	/* as 900001, and the buffer replaces the pages let go
 							 * meanwhile: they come back in other frames, their LSAs
 							 * unchanged */
+  FI_TEST_HEAP_SCANCACHE_AREA_BAD_ALLOC = 900040,	/* throw std::bad_alloc where a scan cache reserves its area */
+  FI_TEST_HEAP_SCANCACHE_STATS_BAD_ALLOC = 900041,	/* throw std::bad_alloc after a scan cache for a multi-row change
+							 * added the statistics of the class's indexes */
+  FI_TEST_HEAP_ATTRINFO_TRANSFORM_BAD_ALLOC = 900042,	/* throw std::bad_alloc where attribute values are laid out as a
+							 * record without a pending record */
+  FI_TEST_HEAP_OOS_PAIR_ATTRID_BAD_ALLOC = 900043,	/* throw std::bad_alloc after the out-of-row values of a record were
+							 * inserted, where their OIDs are paired with attributes */
 
   /* OOS */
   FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT = 1000000,	/* the OOS reclaimer's fix of a chain head for its delete fails as

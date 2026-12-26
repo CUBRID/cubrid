@@ -103,6 +103,7 @@
 #include "ftab_set.hpp"
 #include "bit.h"		/* bit64_is_set */
 #include "fault_injection.h"
+#include "alloc_error.hpp"
 
 #include <algorithm>
 #if defined(CUBRID_UNIT_TEST_ENABLED)
@@ -1274,11 +1275,12 @@ static const cubmem::block_allocator HEAP_SCANCACHE_BLOCK_ALLOCATOR =
   { heap_scancache_block_allocate, heap_scancache_block_deallocate };
 // *INDENT-ON*
 
+static void heap_bad_alloc_fi (THREAD_ENTRY * thread_p, FI_TEST_CODE code);
+
 static int heap_get_page_with_watcher (THREAD_ENTRY * thread_p, const VPID * page_vpid, PGBUF_WATCHER * pg_watcher);
-// *INDENT-OFF*
 static int heap_unpack_append_pages_log_data (const LOG_RCV * recv, HFID * hfid, OID * class_oid,
-					      std::vector<VPID> &heap_pages_array);
-// *INDENT-ON*
+					      const char **packed_vpids, size_t * array_size);
+static void heap_get_append_pages_vpid (const char *packed_vpids, size_t index, VPID * vpid);
 static int heap_add_chain_links (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, const VPID * next_link,
 				 const VPID * prev_link, PGBUF_WATCHER * page_watcher, bool keep_page_fixed,
 				 bool is_page_watcher_inited);
@@ -8049,6 +8051,20 @@ heap_scancache_start (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, cons
 }
 
 /*
+ * heap_bad_alloc_fi () - debug fault injection: fail an allocation the way an out-of-memory std::bad_alloc does
+ */
+static void
+heap_bad_alloc_fi (THREAD_ENTRY * thread_p, FI_TEST_CODE code)
+{
+  if (FI_TEST (thread_p, code, 0) != NO_ERROR)
+    {
+      // *INDENT-OFF*
+      throw std::bad_alloc ();
+      // *INDENT-ON*
+    }
+}
+
+/*
  * heap_scancache_start_modify () - Start caching information for heap
  *                                modifications
  *   return: NO_ERROR
@@ -8114,16 +8130,38 @@ heap_scancache_start_modify (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cach
       if (scan_cache->num_btids > 0)
 	{
 	  delete scan_cache->m_index_stats;
-	  scan_cache->m_index_stats = new multi_index_unique_stats ();
-	  /* initialize the structure */
-	  for (i = 0; i < scan_cache->num_btids; i++)
+	  /* *INDENT-OFF* */
+	  scan_cache->m_index_stats = cubmem::new_nothrow<multi_index_unique_stats> (ARG_FILE_LINE);
+	  if (scan_cache->m_index_stats == NULL)
 	    {
-	      scan_cache->m_index_stats->add_empty (classrepr->indexes[i].btid);
+	      ret = ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
+	  else
+	    {
+	      /* initialize the structure */
+	      ret = cubmem::catch_alloc_error ([&]
+		{
+		  for (i = 0; i < scan_cache->num_btids; i++)
+		    {
+		      scan_cache->m_index_stats->add_empty (classrepr->indexes[i].btid);
+		    }
+		  heap_bad_alloc_fi (thread_p, FI_TEST_HEAP_SCANCACHE_STATS_BAD_ALLOC);
+		}, sizeof (btree_unique_stats));
+	    }
+	  /* *INDENT-ON* */
 	}
 
       /* free class representation */
       heap_classrepr_free_and_init (classrepr, &classrepr_cacheindex);
+
+      if (ret != NO_ERROR)
+	{
+	  /* not every caller ends a scan cache that failed to start */
+	  delete scan_cache->m_index_stats;
+	  scan_cache->m_index_stats = NULL;
+	  scan_cache->num_btids = 0;
+	  goto exit_on_error;
+	}
     }
 
   /* In case of SINGLE_ROW_INSERT, SINGLE_ROW_UPDATE, SINGLE_ROW_DELETE, or SINGLE_ROW_MODIFY, the 'num_btids' and
@@ -17646,7 +17684,16 @@ heap_attrinfo_insert_to_oos (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr
       goto cleanup;
     }
 
-  heap_attrinfo_track_oos_attrids (thread_p, oos_oid_start, &request_attrids);
+  if (cubmem::catch_alloc_error ([&]
+    {
+      heap_bad_alloc_fi (thread_p, FI_TEST_HEAP_OOS_PAIR_ATTRID_BAD_ALLOC);
+      heap_attrinfo_track_oos_attrids (thread_p, oos_oid_start, &request_attrids);
+    }, request_attrids.size () * sizeof (int)) != NO_ERROR)
+    {
+      /* The inserted values are undone with the statement. Do not leave their OIDs published without attributes. */
+      (void) heap_oos_begin_insert_publication (thread_p);
+      goto cleanup;
+    }
 
   scan_code = S_SUCCESS;
 
@@ -17769,6 +17816,30 @@ heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES
 /* *INDENT-ON* */
 
 /*
+ * heap_attrinfo_transform_to_disk_no_pending () - heap_attrinfo_transform_to_disk_internal () for a caller that has no
+ *			      pending record, with an allocation failure returned as S_ERROR
+ */
+static SCAN_CODE
+heap_attrinfo_transform_to_disk_no_pending (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
+					    RECDES * old_recdes, record_descriptor * new_recdes,
+					    int lobfile_create_flag, bool keep_form)
+{
+  SCAN_CODE status = S_ERROR;
+
+  /* *INDENT-OFF* */
+  (void) cubmem::catch_alloc_error ([&]
+    {
+      heap_bad_alloc_fi (thread_p, FI_TEST_HEAP_ATTRINFO_TRANSFORM_BAD_ALLOC);
+      status = heap_attrinfo_transform_to_disk_internal (thread_p, attr_info, old_recdes, new_recdes,
+							 lobfile_create_flag, nullptr, /* reuse_oos_stubs */ false,
+							 keep_form);
+    }, sizeof (heap_oos_column_plan));
+  /* *INDENT-ON* */
+
+  return status;
+}
+
+/*
  * heap_attrinfo_transform_to_disk () - Transform to disk an attribute information
  *                               kind of instance
  *   return: SCAN_CODE
@@ -17784,8 +17855,8 @@ SCAN_CODE
 heap_attrinfo_transform_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, RECDES * old_recdes,
 				 record_descriptor * new_recdes)
 {
-  return heap_attrinfo_transform_to_disk_internal (thread_p, attr_info, old_recdes, new_recdes,
-						   LOB_FLAG_INCLUDE_LOBFILE);
+  return heap_attrinfo_transform_to_disk_no_pending (thread_p, attr_info, old_recdes, new_recdes,
+						     LOB_FLAG_INCLUDE_LOBFILE, false);
 }
 
 /*
@@ -17805,8 +17876,8 @@ SCAN_CODE
 heap_attrinfo_transform_to_disk_except_lobfile (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
 						RECDES * old_recdes, record_descriptor * new_recdes)
 {
-  return heap_attrinfo_transform_to_disk_internal (thread_p, attr_info, old_recdes, new_recdes,
-						   LOB_FLAG_EXCLUDE_LOBFILE);
+  return heap_attrinfo_transform_to_disk_no_pending (thread_p, attr_info, old_recdes, new_recdes,
+						     LOB_FLAG_EXCLUDE_LOBFILE, false);
 }
 
 /*
@@ -17831,9 +17902,8 @@ heap_attrinfo_transform_to_disk_keep_form (THREAD_ENTRY * thread_p, HEAP_CACHE_A
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return S_ERROR;
     }
-  return heap_attrinfo_transform_to_disk_internal (thread_p, attr_info, old_recdes, new_recdes,
-						   LOB_FLAG_INCLUDE_LOBFILE, nullptr, /* reuse_oos_stubs */ false,
-						   /* keep_form */ true);
+  return heap_attrinfo_transform_to_disk_no_pending (thread_p, attr_info, old_recdes, new_recdes,
+						     LOB_FLAG_INCLUDE_LOBFILE, true);
 }
 
 /*
@@ -29772,7 +29842,11 @@ heap_get_record_info (THREAD_ENTRY * thread_p, const OID oid, RECDES * recdes, R
     case REC_HOME:
       if (scan_cache != NULL && ispeeking == COPY && recdes->data == NULL)
 	{
-	  scan_cache->assign_recdes_to_area (*recdes);
+	  if (scan_cache->assign_recdes_to_area (*recdes) != NO_ERROR)
+	    {
+	      pgbuf_ordered_unfix (thread_p, page_watcher);
+	      return S_ERROR;
+	    }
 	  /* The default allocated space is enough to save the instance. */
 	}
       if (scan_cache != NULL && scan_cache->cache_last_fix_page == true)
@@ -29818,13 +29892,20 @@ heap_get_record_info (THREAD_ENTRY * thread_p, const OID oid, RECDES * recdes, R
       if (scan_cache != NULL && (ispeeking == PEEK || recdes->data == NULL))
 	{
 	  /* It is guaranteed that scan_cache is not NULL. */
-	  scan_cache->assign_recdes_to_area (*recdes);
+	  if (scan_cache->assign_recdes_to_area (*recdes) != NO_ERROR)
+	    {
+	      return S_ERROR;
+	    }
 
 	  while ((scan = heap_ovf_get (thread_p, &forward_oid, recdes, NULL_CHN, NULL)) == S_DOESNT_FIT)
 	    {
 	      /* The object did not fit into such an area, reallocate a new area */
 	      assert (recdes->length < 0);
-	      scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length));
+	      if (scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length)) != NO_ERROR)
+		{
+		  scan = S_ERROR;
+		  break;
+		}
 	    }
 	  if (scan != S_SUCCESS)
 	    {
@@ -30084,7 +30165,10 @@ heap_get_bigone_content (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, b
   if (scan_cache != NULL
       && (ispeeking == PEEK || recdes->data == NULL || scan_cache->is_recdes_assigned_to_area (*recdes)))
     {
-      scan_cache->assign_recdes_to_area (*recdes);
+      if (scan_cache->assign_recdes_to_area (*recdes) != NO_ERROR)
+	{
+	  return S_ERROR;
+	}
 
       while ((scan = heap_ovf_get (thread_p, forward_oid, recdes, NULL_CHN, NULL)) == S_DOESNT_FIT)
 	{
@@ -30092,7 +30176,11 @@ heap_get_bigone_content (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, b
 	   * The object did not fit into such an area, reallocate a new area
 	   */
 	  assert (recdes->length < 0);
-	  scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length));
+	  if (scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length)) != NO_ERROR)
+	    {
+	      scan = S_ERROR;
+	      break;
+	    }
 	}
       if (scan != S_SUCCESS)
 	{
@@ -36646,9 +36734,9 @@ heap_get_visible_version_from_log (THREAD_ENTRY * thread_p, RECDES * recdes, LOG
       recdes->data = NULL;
     }
 
-  if (recdes->data == NULL)
+  if (recdes->data == NULL && scan_cache->assign_recdes_to_area (*recdes) != NO_ERROR)
     {
-      scan_cache->assign_recdes_to_area (*recdes);
+      return S_ERROR;
     }
 
   walk.held_page = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
@@ -36669,7 +36757,11 @@ heap_get_visible_version_from_log (THREAD_ENTRY * thread_p, RECDES * recdes, LOG
 	    {
 	      /* expand record area and try again */
 	      assert (recdes->length < 0);
-	      scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length));
+	      if (scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length)) != NO_ERROR)
+		{
+		  scan_code = S_ERROR;
+		  goto end;
+		}
 	      /* final try to get the undo record */
 	      continue;
 	    }
@@ -37563,8 +37655,7 @@ int
 heap_scan_cache_allocate_area (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache_p, int size)
 {
   assert (scan_cache_p != NULL && size > 0);
-  scan_cache_p->reserve_area ((size_t) size);
-  return NO_ERROR;
+  return scan_cache_p->reserve_area ((size_t) size);
 }
 
 /*
@@ -37581,8 +37672,7 @@ heap_scan_cache_allocate_recdes_data (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * 
 				      int size)
 {
   assert (scan_cache_p != NULL && recdes_p != NULL && size >= 0);
-  scan_cache_p->assign_recdes_to_area (*recdes_p, (size_t) size);
-  return NO_ERROR;
+  return scan_cache_p->assign_recdes_to_area (*recdes_p, (size_t) size);
 }
 
 /*
@@ -37755,48 +37845,61 @@ heap_scancache::start_area ()
 }
 
 void
-heap_scancache::alloc_area ()
-{
-  if (m_area == NULL)
-    {
-      m_area = new cubmem::single_block_allocator (HEAP_SCANCACHE_BLOCK_ALLOCATOR);
-    }
-}
-
-void
 heap_scancache::end_area ()
 {
   delete m_area;
   m_area = NULL;
 }
 
-void
+int
 heap_scancache::reserve_area (size_t size)
 {
-  alloc_area ();
-  m_area->reserve (size);
+  // callers hold the pages of the record they read, so a failure must come back as an error code
+  if (m_area == NULL)
+    {
+      m_area = cubmem::new_nothrow<cubmem::single_block_allocator> (ARG_FILE_LINE, HEAP_SCANCACHE_BLOCK_ALLOCATOR);
+      if (m_area == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+    }
+
+  int error_code = cubmem::catch_alloc_error ([&]
+    {
+      heap_bad_alloc_fi (NULL, FI_TEST_HEAP_SCANCACHE_AREA_BAD_ALLOC);
+      m_area->reserve (size);
+    }, size);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+  if (m_area->get_ptr () == NULL || m_area->get_size () < size)
+    {
+      // the block allocator failed without an exception
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  return NO_ERROR;
 }
 
-void
+int
 heap_scancache::assign_recdes_to_area (RECDES & recdes, size_t size /* = 0 */)
 {
-  reserve_area (size);
+  int error_code = reserve_area (size);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
   recdes.data = m_area->get_ptr ();
   recdes.area_size = (int) m_area->get_size ();
+  return NO_ERROR;
 }
 
 bool
 heap_scancache::is_recdes_assigned_to_area (const RECDES & recdes) const
 {
   return m_area != NULL && recdes.data == m_area->get_ptr ();
-}
-
-const cubmem::block_allocator &
-heap_scancache::get_area_block_allocator ()
-{
-  alloc_area ();
-  return m_area->get_block_allocator ();
 }
 
 int
@@ -38071,14 +38174,26 @@ heap_nonheader_page_capacity_for_page_size (PGLENGTH db_page_size)
   return spage_max_record_size_for_page_size (db_page_size) - sizeof (HEAP_CHAIN);
 }
 
-// *INDENT-OFF*
-static int
-heap_unpack_append_pages_log_data (const LOG_RCV * recv, HFID * hfid, OID * class_oid,
-				   std::vector<VPID> &heap_pages_array)
 // *INDENT-ON*
+
+/*
+ * heap_unpack_append_pages_log_data () - Check and unpack the log data of the postpones that append pages to a heap
+ *
+ * return             : error code
+ * recv (in)          : recovery data
+ * hfid (out)         : heap file
+ * class_oid (out)    : class of the heap
+ * packed_vpids (out) : the page identifiers, still packed in the log data; heap_get_append_pages_vpid () reads one
+ * array_size (out)   : number of pages
+ *
+ * Note: Nothing is allocated here. The caller of a postpone goes on after an error, which would leave the pages out of
+ *	 the heap, so the postpone must not fail for lack of memory.
+ */
+static int
+heap_unpack_append_pages_log_data (const LOG_RCV * recv, HFID * hfid, OID * class_oid, const char **packed_vpids,
+				   size_t * array_size)
 {
   size_t offset = 0;
-  size_t array_size;
   size_t recv_length;
   int unpack_int;
 
@@ -38118,27 +38233,23 @@ heap_unpack_append_pages_log_data (const LOG_RCV * recv, HFID * hfid, OID * clas
       return ER_FAILED;
     }
 
-  array_size = (size_t) unpack_int;
-  if (array_size > (recv_length - offset) / DISK_VPID_ALIGNED_SIZE
-      || offset + array_size * DISK_VPID_ALIGNED_SIZE != recv_length)
+  *array_size = (size_t) unpack_int;
+  if (*array_size > (recv_length - offset) / DISK_VPID_ALIGNED_SIZE
+      || offset + *array_size * DISK_VPID_ALIGNED_SIZE != recv_length)
     {
       assert_release (false);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return ER_FAILED;
     }
 
-  heap_pages_array.reserve (array_size);
-  for (size_t i = 0; i < array_size; i++)
-    {
-      VPID vpid;
-
-      OR_GET_VPID (recv->data + offset, &vpid);
-      offset += DISK_VPID_ALIGNED_SIZE;
-      heap_pages_array.push_back (vpid);
-    }
-
-  assert (offset == recv_length);
+  *packed_vpids = recv->data + offset;
   return NO_ERROR;
+}
+
+static void
+heap_get_append_pages_vpid (const char *packed_vpids, size_t index, VPID * vpid)
+{
+  OR_GET_VPID (packed_vpids + index * DISK_VPID_ALIGNED_SIZE, vpid);
 }
 
 /*
@@ -38159,26 +38270,23 @@ heap_rv_postpone_append_pages_to_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   PGBUF_WATCHER page_watcher;
   PGBUF_WATCHER heap_header_watcher;
   PGBUF_WATCHER heap_last_page_watcher;
-  VPID null_vpid;
   VPID heap_hdr_vpid;
   VPID heap_last_page_vpid;
   HEAP_HDR_STATS *heap_hdr = NULL;
   bool skip_last_page_links = false;
   VPID heap_header_next_vpid;
-  // *INDENT-OFF*
-  std::vector<VPID> heap_pages_array;
-  // *INDENT-ON*
+  const char *packed_vpids = NULL;
+  size_t array_size = 0;
+  VPID first_vpid, last_vpid;
   OID class_oid;
   HFID hfid;
 
-  error_code = heap_unpack_append_pages_log_data (recv, &hfid, &class_oid, heap_pages_array);
+  error_code = heap_unpack_append_pages_log_data (recv, &hfid, &class_oid, &packed_vpids, &array_size);
   if (error_code != NO_ERROR)
     {
       return error_code;
     }
-  const size_t array_size = heap_pages_array.size ();
 
-  VPID_SET_NULL (&null_vpid);
   VPID_SET_NULL (&heap_hdr_vpid);
   VPID_SET_NULL (&heap_last_page_vpid);
 
@@ -38199,10 +38307,16 @@ heap_rv_postpone_append_pages_to_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   // Safe-guards
   assert (!HFID_IS_NULL (&hfid));
 
+  heap_get_append_pages_vpid (packed_vpids, 0, &first_vpid);
+  heap_get_append_pages_vpid (packed_vpids, array_size - 1, &last_vpid);
+
   // Check every page is allocated
   for (size_t i = 0; i < array_size; i++)
     {
-      if (pgbuf_is_valid_page (thread_p, &heap_pages_array[i], false) != DISK_VALID)
+      VPID vpid;
+
+      heap_get_append_pages_vpid (packed_vpids, i, &vpid);
+      if (pgbuf_is_valid_page (thread_p, &vpid, false) != DISK_VALID)
 	{
 	  assert (false);
 	  return ER_FAILED;
@@ -38218,13 +38332,21 @@ heap_rv_postpone_append_pages_to_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv)
 
   for (size_t i = 0; i < array_size; i++)
     {
-      VPID next_vpid, prev_vpid;
+      VPID vpid, next_vpid, prev_vpid;
 
-      VPID_COPY (&prev_vpid, ((i == 0) ? (&null_vpid) : (&heap_pages_array[i - 1])));
-      VPID_COPY (&next_vpid, ((i == array_size - 1) ? (&null_vpid) : (&heap_pages_array[i + 1])));
+      heap_get_append_pages_vpid (packed_vpids, i, &vpid);
+      VPID_SET_NULL (&prev_vpid);
+      if (i > 0)
+	{
+	  heap_get_append_pages_vpid (packed_vpids, i - 1, &prev_vpid);
+	}
+      VPID_SET_NULL (&next_vpid);
+      if (i < array_size - 1)
+	{
+	  heap_get_append_pages_vpid (packed_vpids, i + 1, &next_vpid);
+	}
 
-      error_code = heap_add_chain_links (thread_p, &hfid, &heap_pages_array[i], &next_vpid, &prev_vpid,
-					 &page_watcher, false, false);
+      error_code = heap_add_chain_links (thread_p, &hfid, &vpid, &next_vpid, &prev_vpid, &page_watcher, false, false);
       if (error_code != NO_ERROR)
 	{
 	  // This should never happen.
@@ -38288,12 +38410,12 @@ heap_rv_postpone_append_pages_to_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv)
 
       skip_last_page_links = true;
       // First page of the new chain becomes the new next page of the heap header.
-      heap_header_next_vpid = heap_pages_array[0];
+      heap_header_next_vpid = first_vpid;
     }
 
   // Add new links to the first page of the chain.
-  error_code = heap_add_chain_links (thread_p, &hfid, &heap_pages_array[0], NULL, &heap_last_page_vpid,
-				     &page_watcher, false, false);
+  error_code = heap_add_chain_links (thread_p, &hfid, &first_vpid, NULL, &heap_last_page_vpid, &page_watcher, false,
+				     false);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -38303,7 +38425,7 @@ heap_rv_postpone_append_pages_to_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   // Add new links to the last page of the heap.
   if (!skip_last_page_links)
     {
-      error_code = heap_add_chain_links (thread_p, &hfid, &heap_last_page_vpid, &heap_pages_array[0], NULL,
+      error_code = heap_add_chain_links (thread_p, &hfid, &heap_last_page_vpid, &first_vpid, NULL,
 					 &heap_last_page_watcher, true, true);
       if (error_code != NO_ERROR)
 	{
@@ -38314,7 +38436,7 @@ heap_rv_postpone_append_pages_to_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv)
 
   // Now update the last page of the heap header.
   error_code = heap_update_and_log_header (thread_p, &hfid, heap_header_watcher, heap_hdr, heap_header_next_vpid,
-					   heap_pages_array[array_size - 1], array_size);
+					   last_vpid, array_size);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -38369,18 +38491,18 @@ heap_rv_postpone_mark_pages_in_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv)
 {
   int error_code;
   PGBUF_WATCHER page_watcher;
-  // *INDENT-OFF*
-  std::vector<VPID> heap_pages_array;
-  // *INDENT-ON*
+  const char *packed_vpids = NULL;
+  size_t array_size = 0;
+  VPID vpid;
   OID class_oid;
   HFID hfid;
 
-  error_code = heap_unpack_append_pages_log_data (recv, &hfid, &class_oid, heap_pages_array);
+  error_code = heap_unpack_append_pages_log_data (recv, &hfid, &class_oid, &packed_vpids, &array_size);
   if (error_code != NO_ERROR)
     {
       return error_code;
     }
-  if (heap_pages_array.empty ())
+  if (array_size == 0)
     {
       /* heap_log_postpone_heap_append_pages () never logs an empty array, so this cannot happen. Returning here also
        * skips log_sysop_end_logical_run_postpone (), which would leave the postpone action unrecorded. */
@@ -38392,9 +38514,10 @@ heap_rv_postpone_mark_pages_in_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   assert (!HFID_IS_NULL (&hfid));
 
   // Check every page is allocated. Bail out before starting the system operation, as in the append action.
-  for (size_t i = 0; i < heap_pages_array.size (); i++)
+  for (size_t i = 0; i < array_size; i++)
     {
-      if (pgbuf_is_valid_page (thread_p, &heap_pages_array[i], false) != DISK_VALID)
+      heap_get_append_pages_vpid (packed_vpids, i, &vpid);
+      if (pgbuf_is_valid_page (thread_p, &vpid, false) != DISK_VALID)
 	{
 	  /* The append action already linked these pages, so they must still be allocated. */
 	  assert (false);
@@ -38407,9 +38530,10 @@ heap_rv_postpone_mark_pages_in_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv)
 
   log_sysop_start_atomic (thread_p);
 
-  for (size_t i = 0; i < heap_pages_array.size (); i++)
+  for (size_t i = 0; i < array_size; i++)
     {
-      error_code = heap_mark_page_in_heap (thread_p, &hfid, &heap_pages_array[i], &page_watcher);
+      heap_get_append_pages_vpid (packed_vpids, i, &vpid);
+      error_code = heap_mark_page_in_heap (thread_p, &hfid, &vpid, &page_watcher);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
