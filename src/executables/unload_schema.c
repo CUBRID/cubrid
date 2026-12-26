@@ -282,6 +282,8 @@ static int extract_serial (extract_context & ctxt);
 static int extract_synonym (extract_context & ctxt);
 static int extract_procedure (extract_context & ctxt);
 static int extract_procedure_body (extract_context & ctxt);
+static int extract_package_file (extract_context & ctxt, const char *suffix,
+				 int (*emit) (extract_context &, print_output &));
 static int extract_package (extract_context & ctxt);
 static int extract_package_body (extract_context & ctxt);
 static int extract_server (extract_context & ctxt);
@@ -6082,8 +6084,14 @@ extract_procedure_body (extract_context & ctxt)
   return err;
 }
 
+/*
+ * extract_package_file - write a split schema file of the packages
+ *    return: NO_ERROR if successful, error code otherwise
+ *    suffix(in): the end of the file name
+ *    emit(in): the function that writes the content
+ */
 static int
-extract_package (extract_context & ctxt)
+extract_package_file (extract_context & ctxt, const char *suffix, int (*emit) (extract_context &, print_output &))
 {
   FILE *output_file = NULL;
   int err = NO_ERROR;
@@ -6091,7 +6099,7 @@ extract_package (extract_context & ctxt)
   char output_schema_info[PATH_MAX * 2] = { '\0' };
 
   if (create_filename
-      (ctxt.output_dirname, ctxt.output_prefix, SCHEMA_NAME, PACKAGE_SUFFIX, output_filename,
+      (ctxt.output_dirname, ctxt.output_prefix, SCHEMA_NAME, suffix, output_filename,
        sizeof (output_filename)) != 0)
     {
       util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
@@ -6100,7 +6108,7 @@ extract_package (extract_context & ctxt)
 
   if (snprintf
       (output_schema_info, sizeof (output_schema_info) - 1, "%s%s%s", ctxt.output_prefix, SCHEMA_NAME,
-       PACKAGE_SUFFIX) > 0)
+       suffix) > 0)
     {
       ctxt.schema_file_list.push_back (output_schema_info);
     }
@@ -6116,14 +6124,14 @@ extract_package (extract_context & ctxt)
 
   if (required_class_only == false)
     {
-      err = emit_package_specs (ctxt, output_ctx);
+      err = emit (ctxt, output_ctx);
     }
 
   fflush (output_file);
 
   if (ftell (output_file) == 0)
     {
-      /* file is empty (database has no package to be emitted) */
+      /* file is empty (database has no package, or no package body, to be emitted) */
       fclose (output_file);
       output_file = NULL;
       remove (output_filename);
@@ -6144,64 +6152,15 @@ extract_package (extract_context & ctxt)
 }
 
 static int
+extract_package (extract_context & ctxt)
+{
+  return extract_package_file (ctxt, PACKAGE_SUFFIX, emit_package_specs);
+}
+
+static int
 extract_package_body (extract_context & ctxt)
 {
-  FILE *output_file = NULL;
-  int err = NO_ERROR;
-  char output_filename[PATH_MAX * 2] = { '\0' };
-  char output_schema_info[PATH_MAX * 2] = { '\0' };
-
-  if (create_filename
-      (ctxt.output_dirname, ctxt.output_prefix, SCHEMA_NAME, PACKAGE_BODY_SUFFIX, output_filename,
-       sizeof (output_filename)) != 0)
-    {
-      util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
-      return ER_FAILED;
-    }
-
-  if (snprintf
-      (output_schema_info, sizeof (output_schema_info) - 1, "%s%s%s", ctxt.output_prefix, SCHEMA_NAME,
-       PACKAGE_BODY_SUFFIX) > 0)
-    {
-      ctxt.schema_file_list.push_back (output_schema_info);
-    }
-
-  output_file = fopen_ex (output_filename, "w");
-  if (output_file == NULL)
-    {
-      (void) fprintf (stderr, "%s: %s.\n\n", ctxt.exec_name, strerror (errno));
-      return ER_FAILED;
-    }
-
-  file_print_output output_ctx (output_file);
-
-  if (required_class_only == false)
-    {
-      err = emit_package_bodies (ctxt, output_ctx);
-    }
-
-  fflush (output_file);
-
-  if (ftell (output_file) == 0)
-    {
-      /* file is empty (database has no package body to be emitted) */
-      fclose (output_file);
-      output_file = NULL;
-      remove (output_filename);
-    }
-  else
-    {
-      /* not empty */
-      if (err == NO_ERROR)
-	{
-	  output_ctx ("\n");
-	  output_ctx ("COMMIT WORK;\n");
-	}
-      fclose (output_file);
-      output_file = NULL;
-    }
-
-  return err;
+  return extract_package_file (ctxt, PACKAGE_BODY_SUFFIX, emit_package_bodies);
 }
 
 static int
