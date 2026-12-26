@@ -1384,6 +1384,9 @@ net_server_start (const char *server_name)
       status = 2;
     }
 
+  /* it can set an error, which needs the thread entry */
+  er_event_final ();
+
   cubthread::finalize ();
 #if !defined(WINDOWS)
   mmon_finalize ();
