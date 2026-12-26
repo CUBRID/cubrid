@@ -4903,31 +4903,31 @@ exit:
 }
 
 /*
- * unload_package - a package to emit, with the values to sort the packages by
+ * unload_package - a package to emit, with its unique name to sort the packages by
  */
 struct unload_package
 {
   MOP pkg;
-  DB_DATETIME created_time;
     std::string unique_name;
 };
 
 /*
- * get_packages - get the packages to emit in the order of their created time
+ * get_packages - get the packages to emit in the order of their unique names
  *    return: 0 if success, error count otherwise
  *    pkg_list(out): all the _db_package objects. It keeps the MOPs in packages, and is freed by db_objlist_free ()
  *    packages(out): the packages to emit
  *
- * Note: The created time of a package is kept by CREATE OR REPLACE, so a package referred to by another one
- *       usually comes first. The system generated packages and, for a non-DBA user, the packages of the other
- *       users are not emitted.
+ * Note: A spec cannot refer to another package yet, and the bodies are loaded after all the specs, so the packages
+ *       can be loaded in any order. Once a spec can refer to another package (CBRD-27519), they have to be sorted
+ *       by their dependencies instead. The system generated packages and, for a non-DBA user, the packages of
+ *       the other users are not emitted.
  */
 static int
 get_packages (extract_context & ctxt, DB_OBJLIST ** pkg_list, std::vector < unload_package > &packages)
 {
   MOP cls;
   DB_OBJLIST *cur;
-  DB_VALUE flags_val, owner_val, owner_name_val, unique_name_val, created_time_val;
+  DB_VALUE flags_val, owner_val, owner_name_val, unique_name_val;
   int save;
   int err_count = 0;
 
@@ -4977,23 +4977,8 @@ get_packages (extract_context & ctxt, DB_OBJLIST ** pkg_list, std::vector < unlo
 	    }
 	}
 
-      if (db_get (cur->op, PKG_ATTR_CREATED_TIME, &created_time_val) != NO_ERROR)
-	{
-	  db_value_clear (&unique_name_val);
-	  err_count++;
-	  continue;
-	}
-
       unload_package p;
       p.pkg = cur->op;
-      if (DB_IS_NULL (&created_time_val))
-	{
-	  p.created_time.date = p.created_time.time = 0;
-	}
-      else
-	{
-	  p.created_time = *db_get_datetime (&created_time_val);
-	}
       p.unique_name = db_get_string (&unique_name_val);
       packages.push_back (p);
 
@@ -5004,12 +4989,6 @@ get_packages (extract_context & ctxt, DB_OBJLIST ** pkg_list, std::vector < unlo
 
   std::sort (packages.begin (), packages.end (),[](const unload_package & a, const unload_package & b)
 	     {
-	     if (a.created_time.date != b.created_time.date)
-	     {
-	     return a.created_time.date < b.created_time.date;}
-	     if (a.created_time.time != b.created_time.time)
-	     {
-	     return a.created_time.time < b.created_time.time;}
 	     return a.unique_name < b.unique_name;}
   );
 
