@@ -2581,7 +2581,12 @@ namespace cubstorage
     // the size reaches the count the list cannot be empty, hence get_tail_from_list () cannot return null here.
     if (TLS_cache.size < cache_count)
       {
-	cache = new registry_entry;
+	cache = new registry_entry;	// does not throw, see memory_wrapper.hpp
+	if (cache == nullptr)
+	  {
+	    // the next call looks in the global list again
+	    return entry;
+	  }
 	TLS_cache.size++;
       }
     else
