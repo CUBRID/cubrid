@@ -1347,6 +1347,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   load_args->ovf.pgptr = NULL;
   load_args->leaf_nleaf_recdes.data = NULL;
   load_args->ovf_recdes.data = NULL;
+  load_args->ovf_dir_entries = NULL;
   load_args->out_recdes = NULL;
   load_args->push_list = NULL;
   load_args->pop_list = NULL;
@@ -1456,7 +1457,10 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   sort_args->fk_refcls_oid = fk_refcls_oid;
   sort_args->fk_refcls_pk_btid = fk_refcls_pk_btid;
   sort_args->fk_name = fk_name;
+  sort_args->filter = NULL;
+  sort_args->filter_eval_func = NULL;
   sort_args->filter_index_info = NULL;
+  sort_args->func_index_info = NULL;
   if (pred_stream && pred_stream_size > 0)
     {
       if (stx_map_stream_to_filter_pred (thread_p, &filter_pred, pred_stream, pred_stream_size) != NO_ERROR)
@@ -1471,7 +1475,6 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
     }
   sort_args->filter = filter_pred;
   sort_args->filter_eval_func = (filter_pred) ? eval_fnc (thread_p, filter_pred->pred, &single_node_type) : NULL;
-  sort_args->func_index_info = NULL;
   if (func_pred_stream && func_pred_stream_size > 0)
     {
       func_index_info.expr_stream = func_pred_stream;

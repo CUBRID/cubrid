@@ -8244,6 +8244,8 @@ classobj_make_descriptor (MOP class_mop, SM_CLASS * classobj, SM_COMPONENT * com
   desc->next = NULL;
   desc->map = NULL;
   desc->class_mop = class_mop;
+  desc->name = NULL;
+  desc->valid = NULL;
 
   if (comp != NULL)
     {

@@ -1842,6 +1842,7 @@ or_install_btids_filter_pred (DB_SEQ * pred_seq, OR_INDEX * index)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_PREDICATE));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  filter_predicate->pred_stream = NULL;
 
   filter_predicate->pred_string = strdup (db_get_string (&val1));
   if (filter_predicate->pred_string == NULL)
@@ -4168,6 +4169,7 @@ or_install_btids_function_info (DB_SEQ * fi_seq, OR_INDEX * index)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_FUNCTION_INDEX));
       goto error;
     }
+  fi_info->expr_stream = NULL;
 
   fi_info->expr_string = strdup (db_get_string (&val1));
   if (fi_info->expr_string == NULL)

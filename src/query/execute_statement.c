@@ -19403,6 +19403,9 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   char *stmt_end = NULL;
   char *sbr_text = NULL;
 
+  /* freed at end, also when an error occurs before the parameters are printed */
+  repl_stmt.sys_prm_context = NULL;
+
   if (log_does_allow_replication () == false)
     {
       return NO_ERROR;
