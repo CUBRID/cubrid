@@ -101,6 +101,7 @@
 #include "sp_constants.hpp"
 #include "locator_cl.h"
 #include "execute_schema.h"
+#include "execute_statement.h"
 #include "internal_lob_marker.h"
 #include "internal_lob_stream_kind.h"	/* STREAM_KIND_INTERNAL_LOB_DML */
 #include "authenticate.h"
@@ -6556,12 +6557,15 @@ stats_log_update_progress (MOP classop, int phase, int state, int seq, int total
  *   with_fullscan(in): true iff WITH FULLSCAN
  *   print_summary(in): print the summary line here; true only for WITH NO HISTOGRAM, which skips the
  *                      histogram pass that normally prints it
+ *   parser(in):
+ *   each_class_stmt(in): the statement if it commits when a class is done (do_end_updated_class ()), else NULL
  *   run_start_msec(in): stats_progress_clock_msec () when the run started
  *
  * NOTE: the progress of each class goes to the server event log.
  */
 int
-stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_start_msec)
+stats_update_all_statistics (int with_fullscan, int print_summary, PARSER_CONTEXT * parser, PT_NODE * each_class_stmt,
+			     INT64 run_start_msec)
 {
   int error = NO_ERROR;
   MOP class_mop = NULL;
@@ -6595,6 +6599,14 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
 	    {
 	      n_cols++;
 	    }
+	  if (each_class_stmt != NULL)
+	    {
+	      error = do_end_updated_class (parser, each_class_stmt, class_mop, i == lmops->num - 1);
+	      if (error != NO_ERROR)
+		{
+		  break;
+		}
+	    }
 	}
     }
 
@@ -6620,6 +6632,8 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
  *   skip_mops(in): classes to leave out of the histogram build (optimizedb --no-histogram-classes). Their
  *                  statistics are still updated and their existing histograms are kept as they are. NULL if none
  *   n_skip(in): number of entries in skip_mops
+ *   parser(in):
+ *   each_class_stmt(in): the statement if it commits when a class is done (do_end_updated_class ()), else NULL
  *   run_start_msec(in): stats_progress_clock_msec () when the run started
  *
  * NOTE: each class is done once, the way UPDATE STATISTICS ON <class> does it: the histogram scan also updates
@@ -6628,7 +6642,8 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
  *       pair.
  */
 int
-update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip_mops, int n_skip, INT64 run_start_msec)
+update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip_mops, int n_skip,
+				  PARSER_CONTEXT * parser, PT_NODE * each_class_stmt, INT64 run_start_msec)
 {
   int error = NO_ERROR;
   MOP class_mop = NULL;
@@ -6738,6 +6753,17 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
       for (DB_ATTRIBUTE * att = db_get_attributes_force (obj); att != NULL; att = db_attribute_next (att))
 	{
 	  n_cols++;
+	}
+      if (each_class_stmt != NULL)
+	{
+	  /* no class is excluded here: only optimizedb excludes any, and it commits once */
+	  error = do_end_updated_class (parser, each_class_stmt, class_mop, i == lmops->num - 1);
+	  if (error != NO_ERROR)
+	    {
+	      AU_RESTORE (save);
+	      locator_free_list_mops (lmops);
+	      return error;
+	    }
 	}
     }
   AU_RESTORE (save);

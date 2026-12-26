@@ -150,6 +150,7 @@ extern int do_check_update_trigger (PARSER_CONTEXT * parser, PT_NODE * statement
 extern int do_check_merge_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUNC * do_func);
 
 extern int do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement);
+extern int do_end_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP class_mop, bool is_last);
 
 extern int do_statement (PARSER_CONTEXT * parser, PT_NODE * statement);
 #if defined(ENABLE_UNUSED_FUNCTION)

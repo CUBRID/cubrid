@@ -7738,6 +7738,10 @@ db_set_statement_auto_commit (DB_SESSION * session, bool auto_commit)
 
   /* Init statement auto commit. */
   statement->flag.use_auto_commit = 0;
+  if (statement->node_type == PT_UPDATE_STATS)
+    {
+      statement->info.update_stats.commit_each_class = false;
+    }
 
   /* a transaction that must not commit (see tran_set_rollback_required) is left to the client commit, which
    * rolls it back */
@@ -7783,7 +7787,13 @@ db_set_statement_auto_commit (DB_SESSION * session, bool auto_commit)
       return NO_ERROR;
     }
 
-  if (db_can_execute_statement_with_autocommit (session->parser, statement))
+  if (statement->node_type == PT_UPDATE_STATS)
+    {
+      /* a commit inside the statement needs the conditions above, too (no commit trigger to run for each class), and no
+       * statement before it whose changes it would commit: the broker commits the statements of a request together */
+      statement->info.update_stats.commit_each_class = (session->dimension == 1);
+    }
+  else if (db_can_execute_statement_with_autocommit (session->parser, statement))
     {
       statement->flag.use_auto_commit = 1;
     }

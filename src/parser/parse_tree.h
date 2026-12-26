@@ -3425,6 +3425,9 @@ struct pt_update_stats_info
   int no_histogram;		/* 1 iff WITH NO HISTOGRAM: refresh base statistics only */
   int drop_histogram;		/* 1 iff WITH DROP HISTOGRAM: drop histograms, then refresh base statistics */
   int bucket_count;		/* histogram bucket count from WITH n BUCKETS; 0 means the default */
+  bool commit_each_class;	/* the statement commits when it is done with each class: it runs in auto commit
+				 * (db_set_statement_auto_commit ()) */
+  bool is_replicated;		/* the replication log is written before the end (do_end_updated_class ()) */
 };
 
 /* GET STATISTICS INFO */
