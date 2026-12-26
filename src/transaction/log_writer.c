@@ -96,7 +96,9 @@ enum HEADER_FETCH_MODE
 
 #define logwr_er_log(...) if (prm_get_bool_value (PRM_ID_DEBUG_LOGWR)) _er_log_debug (ARG_FILE_LINE, __VA_ARGS__)
 
+#if defined (CS_MODE) || defined (SERVER_MODE)
 static int logwr_check_page_checksum (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr);
+#endif
 
 #if defined(CS_MODE)
 static log_header
@@ -1995,8 +1997,9 @@ logwr_copy_log_file (const char *db_name, const char *log_path, int mode, INT64 
 
 
 
+#if defined (CS_MODE) || defined (SERVER_MODE)
 /*
- * logwr_compute_page_checksum - Computes log page checksum.
+ * logwr_check_page_checksum - compute checksum of a log page and check
  * return: error code
  * thread_p (in) : thread entry
  * log_pgptr (in) : log page pointer
@@ -2059,6 +2062,7 @@ logwr_check_page_checksum (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr)
 
   return error_code;
 }
+#endif /* CS_MODE || SERVER_MODE */
 
 /*
  * logwr_log_ha_filestat_to_string() - return the string alias of enum value

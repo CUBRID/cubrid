@@ -83,15 +83,14 @@ static int ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATT
 static int ldr_compare_storage_order (FILE * schema_file);
 static void get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args);
 /* *INDENT-OFF* */
+#if !defined (SA_MODE)
 static void print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *status);
-/* *INDENT-ON* */
-
 static void ldr_server_load (load_args * args, int *exit_status, bool * interrupted);
 static void register_signal_handlers ();
-/* *INDENT-OFF* */
 static int load_has_authorization (const std::string & class_name, DB_AUTH au_type);
-/* *INDENT-ON* */
 static int load_object_file (load_args * args, int *exit_status);
+#endif /* !SA_MODE */
+/* *INDENT-ON* */
 static void print_er_msg ();
 
 static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (std::string & file_name, int &num_files, int &error_code);
@@ -134,6 +133,7 @@ print_log_msg (int verbose, const char *fmt, ...)
 }
 
 /* *INDENT-OFF* */
+#if !defined (SA_MODE)
 void
 print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *status)
 {
@@ -155,6 +155,7 @@ print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *
 	}
     }
 }
+#endif /* !SA_MODE */
 /* *INDENT-ON* */
 
 static void
@@ -1593,6 +1594,7 @@ ldr_resolve_repartition_tables (load_args & args)
   return NO_ERROR;
 }
 
+#if !defined (SA_MODE)
 static void
 ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 {
@@ -1857,6 +1859,7 @@ load_object_file (load_args * args, int *exit_status)
   // here we are sure that object_file exists since it was validated by loaddb_internal function
   return split (args->periodic_commit, args->object_file, c_handler, b_handler, args->syntax_check);
 }
+#endif /* !SA_MODE */
 
 static T_SCHEMA_FILE_LIST_INFO **
 ldr_check_file_list (std::string & file_name, int &num_files, int &error_code)

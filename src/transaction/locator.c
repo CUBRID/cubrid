@@ -46,11 +46,16 @@
 #include "memory_wrapper.hpp"
 
 #if !defined(SERVER_MODE) && !(defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
+static inline int
+locator_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	locator_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* !SERVER_MODE */
 
 #if defined(SERVER_MODE)
@@ -276,11 +281,8 @@ locator_allocate_packed (int packed_size)
 {
   char *packed_area = NULL;
   int i, tail;
-#if defined (SERVER_MODE)  || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
-  int rv;
-#endif /* SERVER_MODE */
 
-  rv = pthread_mutex_lock (&locator_Keep.packed_areas.lock);
+  pthread_mutex_lock (&locator_Keep.packed_areas.lock);
 
   for (i = 0; i < locator_Keep.packed_areas.number; i++)
     {
@@ -347,11 +349,8 @@ void
 locator_free_packed (char *packed_area, int packed_size)
 {
   int tail;
-#if defined (SERVER_MODE)  || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
-  int rv;
-#endif /* SERVER_MODE */
 
-  rv = pthread_mutex_lock (&locator_Keep.packed_areas.lock);
+  pthread_mutex_lock (&locator_Keep.packed_areas.lock);
 
   if (locator_Keep.packed_areas.number < LOCATOR_NKEEP_LIMIT)
     {
@@ -408,9 +407,6 @@ locator_allocate_copy_area_by_length (int min_length)
   LC_COPYAREA *copyarea = NULL;
   int network_pagesize;
   int i;
-#if defined (SERVER_MODE)  || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
-  int rv;
-#endif /* SERVER_MODE */
 
   /*
    * Make the min_length to be multiple of NETWORK_PAGESIZE since the
@@ -425,7 +421,7 @@ locator_allocate_copy_area_by_length (int min_length)
    * Do we have an area of given or larger length cached ?
    */
 
-  rv = pthread_mutex_lock (&locator_Keep.copy_areas.lock);
+  pthread_mutex_lock (&locator_Keep.copy_areas.lock);
 
   for (i = 0; i < locator_Keep.copy_areas.number; i++)
     {
@@ -532,17 +528,13 @@ locator_reallocate_copy_area_by_length (LC_COPYAREA * old_area, int new_length)
 void
 locator_free_copy_area (LC_COPYAREA * copyarea)
 {
-#if defined (SERVER_MODE)  || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
-  int rv;
-#endif /* SERVER_MODE */
-
   if (LOCATOR_CACHED_COPYAREA_SIZE_LIMIT < (size_t) copyarea->length)
     {
       free_and_init (copyarea);
       return;
     }
 
-  rv = pthread_mutex_lock (&locator_Keep.copy_areas.lock);
+  pthread_mutex_lock (&locator_Keep.copy_areas.lock);
   if (locator_Keep.copy_areas.number < LOCATOR_NKEEP_LIMIT)
     {
       /* Scramble the memory, so that the developer detects invalid references to free'd areas */
@@ -988,9 +980,6 @@ locator_allocate_lockset (int max_reqobjs, LOCK reqobj_inst_lock, LOCK reqobj_cl
   LC_LOCKSET *lockset = NULL;	/* Area for requested objects */
   int length;
   int i;
-#if defined (SERVER_MODE)  || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
-  int rv;
-#endif /* SERVER_MODE */
 
   length = (sizeof (*lockset) + (max_reqobjs * (sizeof (*(lockset->classes)) + sizeof (*(lockset->objects)))));
 
@@ -998,7 +987,7 @@ locator_allocate_lockset (int max_reqobjs, LOCK reqobj_inst_lock, LOCK reqobj_cl
    * Do we have an area cached, as big as the one needed ?
    */
 
-  rv = pthread_mutex_lock (&locator_Keep.lockset_areas.lock);
+  pthread_mutex_lock (&locator_Keep.lockset_areas.lock);
 
   for (i = 0; i < locator_Keep.lockset_areas.number; i++)
     {
@@ -1170,10 +1159,6 @@ locator_reallocate_lockset (LC_LOCKSET * lockset, int max_reqobjs)
 void
 locator_free_lockset (LC_LOCKSET * lockset)
 {
-#if defined (SERVER_MODE)  || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
-  int rv;
-#endif /* SERVER_MODE */
-
   if (lockset->packed)
     {
       locator_free_packed (lockset->packed, lockset->packed_size);
@@ -1181,7 +1166,7 @@ locator_free_lockset (LC_LOCKSET * lockset)
       lockset->packed_size = 0;
     }
 
-  rv = pthread_mutex_lock (&locator_Keep.lockset_areas.lock);
+  pthread_mutex_lock (&locator_Keep.lockset_areas.lock);
 
   if (locator_Keep.lockset_areas.number < LOCATOR_NKEEP_LIMIT)
     {
@@ -1662,15 +1647,12 @@ locator_allocate_lockhint (int max_classes, bool quit_on_errors)
   LC_LOCKHINT *lockhint = NULL;
   int length;
   int i;
-#if defined (SERVER_MODE)  || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
-  int rv;
-#endif /* SERVER_MODE */
 
   length = sizeof (*lockhint) + (max_classes * sizeof (*(lockhint->classes)));
 
   /* Do we have a lockhint area cached ? */
 
-  rv = pthread_mutex_lock (&locator_Keep.lockhint_areas.lock);
+  pthread_mutex_lock (&locator_Keep.lockhint_areas.lock);
 
   for (i = 0; i < locator_Keep.lockhint_areas.number; i++)
     {
@@ -1795,10 +1777,6 @@ locator_reallocate_lockhint (LC_LOCKHINT * lockhint, int max_classes)
 void
 locator_free_lockhint (LC_LOCKHINT * lockhint)
 {
-#if defined (SERVER_MODE)  || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
-  int rv;
-#endif /* SERVER_MODE */
-
   if (lockhint->packed)
     {
       locator_free_packed (lockhint->packed, lockhint->packed_size);
@@ -1806,7 +1784,7 @@ locator_free_lockhint (LC_LOCKHINT * lockhint)
       lockhint->packed_size = 0;
     }
 
-  rv = pthread_mutex_lock (&locator_Keep.lockhint_areas.lock);
+  pthread_mutex_lock (&locator_Keep.lockhint_areas.lock);
 
   if (locator_Keep.lockhint_areas.number < LOCATOR_NKEEP_LIMIT)
     {

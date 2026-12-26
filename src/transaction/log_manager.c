@@ -124,11 +124,16 @@
 
 #if !defined(SERVER_MODE)
 
+static inline int
+log_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	log_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* !SERVER_MODE */
 
 /*
@@ -273,8 +278,6 @@ static bool log_can_skip_undo_logging (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcv
 				       LOG_DATA_ADDR * addr);
 static bool log_can_skip_redo_logging (LOG_RCVINDEX rcvindex, const LOG_TDES * ignore_tdes, LOG_DATA_ADDR * addr);
 static void log_append_commit_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postpone_lsa);
-static void log_append_commit_postpone_obsolete (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
-						 LOG_LSA * start_postpone_lsa);
 static void log_append_sysop_start_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 					     LOG_REC_SYSOP_START_POSTPONE * sysop_start_postpone, int data_size,
 					     const char *data);
@@ -400,22 +403,29 @@ static void log_sysop_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG
 static int logtb_tran_update_stats_online_index_rb (THREAD_ENTRY * thread_p, void *data, void *args);
 static void log_build_full_path (const char *input_path, char *full_path);
 /*for CDC */
+#if defined (SERVER_MODE)
 static int cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENTRY * log_info_entry);
 static int cdc_rebuild_pending_dml_logs (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa);
+static int cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry);
+static int cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry);
+static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY * timer_entry);
+static int cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA lsa, int trid, char **user);
+static bool cdc_is_lob_file (THREAD_ENTRY * thread_p, const VFID * vfid);
+static void cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user);
+static void cdc_lob_out_set_dml_logs_from (const LOG_LSA * record_lsa, const LOG_LSA * lsa);
+static void cdc_lob_out_arm (const LOG_LSA * next_lsa, LOG_LSA * keep_lsa);
+static void cdc_lob_out_drop_unarmed (void);
+static bool cdc_lob_out_is_armed (void);
+static int cdc_lob_out_make_piece (THREAD_ENTRY * thread_p, CDC_LOGINFO_ENTRY * entry);
+#endif /* SERVER_MODE */
 static int cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES * recdes,
 				    LOG_LSA lsa, LOG_RCVINDEX rcvindex, bool is_redo);
 static int cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * process_lsa, int *length,
 				     char **data, LOG_RCVINDEX rcvindex, bool is_redo);
 static int cdc_find_primary_key (THREAD_ENTRY * thread_p, OID classoid, int repr_id, int *num_attr, int **pk_attr_id);
-static int cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry);
-static int cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry);
-static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY * timer_entry);
-static int cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA lsa, int trid, char **user);
 static int cdc_compare_undoredo_dbvalue (const db_value * new_value, const db_value * old_value);
 static int cdc_put_value_to_loginfo (db_value * new_value, char **ptr);
 static int cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr);
-static bool cdc_is_lob_file (THREAD_ENTRY * thread_p, const VFID * vfid);
-static void cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user);
 static void cdc_undo_tran_changes (const LOG_LSA * from_lsa);
 static void cdc_forget_tran_changes (const LOG_LSA * before_lsa);
 static const LOG_LSA cdc_Null_lsa = LSA_INITIALIZER;
@@ -424,19 +434,16 @@ static const LOG_LSA cdc_Null_lsa = LSA_INITIALIZER;
 /* *INDENT-OFF* */
 static std::unordered_map<INT64, bool> cdc_Lob_file_kinds;
 /* *INDENT-ON* */
-static void cdc_lob_out_set_dml_logs_from (const LOG_LSA * record_lsa, const LOG_LSA * lsa);
 static void cdc_lob_out_clear (void);
-static void cdc_lob_out_arm (const LOG_LSA * next_lsa, LOG_LSA * keep_lsa);
-static void cdc_lob_out_drop_unarmed (void);
-static bool cdc_lob_out_is_armed (void);
-static int cdc_lob_out_make_piece (THREAD_ENTRY * thread_p, CDC_LOGINFO_ENTRY * entry);
 
 static int cdc_get_start_point_from_file (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * ret_lsa, time_t * time,
 					  bool * is_found);
 static int cdc_get_lsa_with_start_point (THREAD_ENTRY * thread_p, time_t * time, LOG_LSA * start_lsa);
 
+#if defined (SERVER_MODE)
 static bool cdc_is_filtered_class (OID classoid);
 static bool cdc_is_filtered_user (char *user);
+#endif /* SERVER_MODE */
 
 static void cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p);
 
@@ -807,12 +814,8 @@ log_verify_dbcreation (THREAD_ENTRY * thread_p, VOLID volid, const INT64 * log_d
 int
 log_get_db_start_parameters (INT64 * db_creation, LOG_LSA * chkpt_lsa)
 {
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
-
   memcpy (db_creation, &log_Gl.hdr.db_creation, sizeof (*db_creation));
-  rv = pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
+  pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
   memcpy (chkpt_lsa, &log_Gl.hdr.chkpt_lsa, sizeof (*chkpt_lsa));
   pthread_mutex_unlock (&log_Gl.chkpt_lsa_lock);
 
@@ -4883,43 +4886,6 @@ log_append_commit_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * 
   (void) prior_lsa_next_record (thread_p, node, tdes);
 
   tdes->state = TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE;
-}
-
-/*
- * log_append_commit_postpone_obsolete - APPEND COMMIT WITH POSTPONE
- *
- * return: nothing
- *
- *   tdes(in/out): State structure of transaction being committed
- *   start_posplsa(in): Address where the first postpone log record start
- *
- * NOTE: The transaction is declared as committed with postpone actions.
- *       The transaction is not fully committed until all postpone actions are executed.
- *
- *       The postpone operations are not invoked by this function.
- */
-static void
-log_append_commit_postpone_obsolete (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postpone_lsa)
-{
-  LOG_REC_START_POSTPONE_OBSOLETE *start_posp;	/* Start postpone actions */
-  LOG_PRIOR_NODE *node;
-  LOG_LSA start_lsa;
-
-  node =
-    prior_lsa_alloc_and_copy_data (thread_p, LOG_COMMIT_WITH_POSTPONE_OBSOLETE, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
-  if (node == NULL)
-    {
-      return;
-    }
-
-  start_posp = (LOG_REC_START_POSTPONE_OBSOLETE *) node->data_header;
-  LSA_COPY (&start_posp->posp_lsa, start_postpone_lsa);
-
-  start_lsa = prior_lsa_next_record (thread_p, node, tdes);
-
-  tdes->state = TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE;
-
-  logpb_flush_pages (thread_p, &start_lsa);
 }
 
 /*
@@ -11890,6 +11856,7 @@ enum
   CDC_TRAN_IGNORE_REMOVED
 };
 
+#if defined (SERVER_MODE)
 /*
  * cdc_note_tran_change - Record a change to tran_user or tran_ignore that the log at lsa made
  *
@@ -11913,6 +11880,7 @@ cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user)
     }
   /* *INDENT-ON* */
 }
+#endif /* SERVER_MODE */
 
 /*
  * cdc_undo_tran_changes - Take back the changes the logs from from_lsa on made to tran_user and tran_ignore, newest
@@ -11983,6 +11951,7 @@ cdc_forget_tran_changes (const LOG_LSA * before_lsa)
   /* *INDENT-ON* */
 }
 
+#if defined (SERVER_MODE)
 /*
  * cdc_ends_pending_logs - Whether a supplemental record closes a DML or DDL. Everything cdc reads for a DML - its heap
  *                         record, the OOS values it logged and the supplemental records of their values - lies after
@@ -12796,17 +12765,11 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
   cdc_Gl.producer.state = CDC_PRODUCER_STATE_DEAD;
 
-end:
-
   thread_p->is_cdc_daemon = false;
 
-  return;
-
-error:
-
-  thread_p->is_cdc_daemon = false;
   return;
 }
+#endif /* SERVER_MODE */
 
 static int
 cdc_check_log_page (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * lsa)
@@ -14587,6 +14550,7 @@ class cdc_log_cursor
     LOG_PAGE *m_page;
 };
 
+#if defined (SERVER_MODE)
 /*
  * cdc_is_lob_file - Whether vfid is an Internal LOB file. A file that was dropped since, or cannot be looked up, is
  *                   taken for one: its logs are kept, until its transaction ends, rather than lost.
@@ -14740,6 +14704,7 @@ cdc_rebuild_pending_dml_logs (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa,
 
   return NO_ERROR;
 }
+#endif /* SERVER_MODE */
 
 /* how many bytes of an Internal LOB value one CDC_LOB_PIECE item carries, about: a piece of a chain the DML inserted
  * ends with a whole unit */
@@ -15635,6 +15600,7 @@ struct cdc_lob_out
 static cdc_lob_out cdc_Lob_out;
 /* *INDENT-ON* */
 
+#if defined (SERVER_MODE)
 /*
  * cdc_lob_out_set_dml_logs_from - Remember where the logs of the DML whose supplemental record cdc_log_extract is
  *                                 reading begin: its LOB copies lie after it
@@ -15655,6 +15621,7 @@ cdc_lob_out_set_dml_logs_from (const LOG_LSA * record_lsa, const LOG_LSA * lsa)
   LSA_COPY (&cdc_Lob_out.dml_record_lsa, record_lsa);
   LSA_COPY (&cdc_Lob_out.dml_logs_from, lsa);
 }
+#endif /* SERVER_MODE */
 
 /*
  * cdc_lob_out_clear - Forget the LOB values still to send, when the producer restarts elsewhere
@@ -15665,6 +15632,7 @@ cdc_lob_out_clear (void)
   cdc_Lob_out.clear ();
 }
 
+#if defined (SERVER_MODE)
 /*
  * cdc_lob_out_arm - Let the pieces of the values cdc_make_dml_loginfo () named follow the DML item about to be queued
  *
@@ -15973,6 +15941,7 @@ cdc_lob_out_make_piece (THREAD_ENTRY * thread_p, CDC_LOGINFO_ENTRY * entry)
 
   return NO_ERROR;
 }
+#endif /* SERVER_MODE */
 
 /*
  * cdc_put_lob_to_loginfo - Name an Internal LOB value in a CDC DML item (CDC_PACK_LOB); its bytes follow the item in
@@ -16586,6 +16555,7 @@ exit:
   return error_code;
 }
 
+#if defined (SERVER_MODE)
 static int
 cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry)
 {
@@ -16916,6 +16886,7 @@ cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA process_lsa, int trid, char **us
      trid);
   return ER_FAILED;
 }
+#endif /* SERVER_MODE */
 
 static int
 cdc_compare_undoredo_dbvalue (const db_value * new_value, const db_value * old_value)
@@ -20058,6 +20029,7 @@ cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **us
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
 static bool
 cdc_is_filtered_class (OID classoid)
 {
@@ -20101,6 +20073,7 @@ cdc_is_filtered_user (char *user)
 
   return false;
 }
+#endif /* SERVER_MODE */
 
 //
 // log critical section

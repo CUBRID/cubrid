@@ -2175,7 +2175,7 @@ tde_is_loaded (int *is_loaded)
     net_client_request (NET_SERVER_TDE_IS_LOADED, NULL, 0, reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
     {
-      (void *) or_unpack_int (reply, is_loaded);
+      (void) or_unpack_int (reply, is_loaded);
     }
 
   return NO_ERROR;
@@ -9855,6 +9855,7 @@ logtb_free_global_tran_info (GLOBAL_TRAN_INFO * info)
   free_and_init (info);
 }
 
+#if defined(CS_MODE)
 /*
  * log_2pc_pack_xid - pack an XID for NET_SERVER_LOG_2PC_RESOLVE and NET_SERVER_LOG_2PC_CHECK_HEURISTIC: formatID,
  *                    gtrid_length and bqual_length as ints, then the XIDDATASIZE bytes of data (zeros without one)
@@ -9877,6 +9878,7 @@ log_2pc_pack_xid (char *ptr, const XID * xid)
   memcpy (ptr, xid->data, XIDDATASIZE);
   return ptr + XIDDATASIZE;
 }
+#endif /* CS_MODE */
 
 /*
  * log_2pc_resolve - cubrid killtran on a distributed (2PC) transaction

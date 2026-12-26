@@ -38,7 +38,6 @@
   if (string != NULL) db_string_free((char *) (string))
 
 static int is_required_trigger (TR_TRIGGER *trigger, DB_OBJLIST *classes);
-static char *get_user_name (DB_OBJECT *user);
 static void dump_trigger_priority (print_output &output_ctx, double priority);
 
 trigger_description::trigger_description ()
@@ -587,47 +586,4 @@ dump_trigger_priority (print_output &output_ctx, double priority)
     }
 
   output_ctx ("  PRIORITY %.17g\n", priority);
-}
-
-/*
- * get_user_name() - Shorthand function for getting the user name out of a user object.
- *		     The name is stored in a static array so we don't have to worry about freeing it.
- *    return: user name
- *    user(in): user object
- */
-static char *
-get_user_name (DB_OBJECT *user)
-{
-#define MAX_USER_NAME 32	/* actually its 8 */
-
-  static char namebuf[MAX_USER_NAME];
-
-  DB_VALUE value;
-  const char *tmp;
-
-  if (db_get (user, "name", &value))
-    {
-      /* error */
-      strcpy (namebuf, "???");
-      return namebuf;
-    }
-
-  if (DB_VALUE_TYPE (&value) != DB_TYPE_STRING || DB_IS_NULL (&value) || db_get_string (&value) == NULL)
-    {
-      strcpy (namebuf, "???");
-    }
-  else
-    {
-      tmp = db_get_string (&value);
-      if (tmp)
-	{
-	  strncpy (namebuf, tmp, sizeof (namebuf) - 1);
-	}
-      namebuf[MAX_USER_NAME - 1] = '\0';
-    }
-  db_value_clear (&value);
-
-  return namebuf;
-
-#undef MAX_USER_NAME
 }

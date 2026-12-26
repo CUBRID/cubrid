@@ -116,9 +116,15 @@
 #include "memory_wrapper.hpp"
 
 #if !defined(SERVER_MODE)
+static inline int
+heap_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)   0
+#define pthread_mutex_lock(a)   heap_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
 static int rv;
@@ -686,7 +692,6 @@ struct heap_prev_version_walk
 #define HEAP_PREV_VERSION_HOLD_BYTES (32 * ONE_K)
 
 static int heap_Maxslotted_reclength;
-static int heap_Slotted_overhead = 4;	/* sizeof (SPAGE_SLOT) */
 
 static HEAP_CLASSREPR_CACHE *heap_Classrepr = NULL;
 
@@ -1258,8 +1263,6 @@ STATIC_INLINE int heap_copy_header_stats (THREAD_ENTRY * thread_p, PAGE_PTR page
   __attribute__ ((ALWAYS_INLINE));
 #endif /* ENABLE_UNUSED_FUNCTION */
 STATIC_INLINE HEAP_CHAIN *heap_get_chain_ptr (THREAD_ENTRY * thread_p, PAGE_PTR page_heap)
-  __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE int heap_copy_chain (THREAD_ENTRY * thread_p, PAGE_PTR page_heap, HEAP_CHAIN * chain)
   __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int heap_get_last_vpid (THREAD_ENTRY * thread_p, const HFID * hfid, VPID * last_vpid)
   __attribute__ ((ALWAYS_INLINE));
@@ -3350,28 +3353,6 @@ heap_get_chain_ptr (THREAD_ENTRY * thread_p, PAGE_PTR page_heap)
 }
 
 /*
- * heap_copy_chain () - Copy chain from heap page
- *
- * return	  : Error code
- * page_heap (in) : Heap page
- * chain (out)	  : Heap chain
- */
-STATIC_INLINE int
-heap_copy_chain (THREAD_ENTRY * thread_p, PAGE_PTR page_heap, HEAP_CHAIN * chain)
-{
-  RECDES recdes;
-
-  if (spage_get_record (thread_p, page_heap, HEAP_HEADER_AND_CHAIN_SLOTID, &recdes, PEEK) != S_SUCCESS)
-    {
-      assert_release (false);
-      return ER_FAILED;
-    }
-  assert (recdes.length >= (int) sizeof (*chain));
-  memcpy (chain, recdes.data, sizeof (*chain));
-  return NO_ERROR;
-}
-
-/*
  * heap_page_is_bestspace () - Check whether a heap page is a bestspace storage page.
  *
  * return	  : true if page has the bestspace page flag
@@ -4991,7 +4972,6 @@ heap_manager_initialize (void)
   int ret;
 
   heap_Maxslotted_reclength = heap_max_slotted_reclength_for_page_size (DB_PAGESIZE);
-  heap_Slotted_overhead = SPAGE_SLOT_SIZE;
 
   /* Initialize the class representation cache */
   ret = heap_chnguess_initialize ();

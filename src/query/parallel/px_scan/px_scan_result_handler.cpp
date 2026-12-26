@@ -148,7 +148,7 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
-  void result_handler<result_type>::set_trace_handler (trace_handler *trace_handler_p)
+  void result_handler<result_type>::set_trace_handler ([[maybe_unused]] trace_handler *trace_handler_p)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
@@ -157,7 +157,7 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
-  void result_handler<result_type>::set_orig_vd (VAL_DESCR *orig_vd)
+  void result_handler<result_type>::set_orig_vd ([[maybe_unused]] VAL_DESCR *orig_vd)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
@@ -166,7 +166,7 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
-  void result_handler<result_type>::set_worker_manager (void *worker_manager_p)
+  void result_handler<result_type>::set_worker_manager ([[maybe_unused]] void *worker_manager_p)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
@@ -185,7 +185,7 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
-  void result_handler<result_type>::set_instnum_seed (INT64 already_emitted)
+  void result_handler<result_type>::set_instnum_seed ([[maybe_unused]] INT64 already_emitted)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
@@ -286,7 +286,7 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
-  void result_handler<result_type>::write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list,
+  void result_handler<result_type>::write_initialize (THREAD_ENTRY *thread_p, [[maybe_unused]] OUTPTR_LIST *outptr_list,
       XASL_NODE *curr_xasl, VAL_DESCR *vd)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
@@ -1471,8 +1471,8 @@ namespace parallel_scan
   }
 
   template <FUNC_CODE F>
-  SCAN_CODE result_handler<RESULT_TYPE::BUILDVALUE_OPT>::rehome_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p,
-      agg_rehome_dir dir)
+  SCAN_CODE result_handler<RESULT_TYPE::BUILDVALUE_OPT>::rehome_node ([[maybe_unused]] THREAD_ENTRY *thread_p,
+      AGGREGATE_TYPE *orig_agg_p, [[maybe_unused]] agg_rehome_dir dir)
   {
     /* COUNT_STAR already finalized upstream; COUNT needs curr_cnt→BIGINT, others need value clone. */
     if constexpr (F == PT_COUNT_STAR)
@@ -1712,7 +1712,8 @@ namespace parallel_scan
   }
 
   template <FUNC_CODE F>
-  bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::initialize_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node)
+  bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::initialize_node ([[maybe_unused]] THREAD_ENTRY *thread_p,
+      AGGREGATE_TYPE *agg_node)
   {
     /* execution-only field, not part of the stream, so initialize it here */
     agg_node->accumulator.sum_acc.is_active = false;
@@ -1914,8 +1915,8 @@ namespace parallel_scan
   }
 
   template <FUNC_CODE F>
-  bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::accumulate_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node,
-      DB_VALUE *db_value_p)
+  bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::accumulate_node ([[maybe_unused]] THREAD_ENTRY *thread_p,
+      AGGREGATE_TYPE *agg_node, [[maybe_unused]] DB_VALUE *db_value_p)
   {
     AGGREGATE_ACCUMULATOR *acc = &agg_node->accumulator;
     AGGREGATE_ACCUMULATOR_DOMAIN *acc_dom = &agg_node->accumulator_domain;

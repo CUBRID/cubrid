@@ -904,6 +904,7 @@ btree_perf_ovf_oids_fix_time (THREAD_ENTRY * thread_p, PERF_UTIME_TRACKER * trac
   PERF_UTIME_TRACKER_TIME_AND_RESTART (thread_p, track, PSTAT_BT_FIX_OVF_OIDS);
 }
 
+#if defined (SERVER_MODE)
 static inline void
 btree_perf_unique_lock_time (THREAD_ENTRY * thread_p, PERF_UTIME_TRACKER * track, LOCK lock)
 {
@@ -916,6 +917,7 @@ btree_perf_unique_lock_time (THREAD_ENTRY * thread_p, PERF_UTIME_TRACKER * track
       PERF_UTIME_TRACKER_TIME_AND_RESTART (thread_p, track, PSTAT_BT_UNIQUE_WLOCKS);
     }
 }
+#endif /* SERVER_MODE */
 
 /* B-tree redo recovery flags. They are additional to
  * LOG_RV_RECORD_MODIFY_MASK.
@@ -1164,8 +1166,9 @@ typedef enum btree_rv_debug_id BTREE_RV_DEBUG_ID;
 const MVCCID BTREE_ONLINE_INDEX_NORMAL_FLAG_STATE = MVCCID_ALL_VISIBLE;
 const MVCCID BTREE_ONLINE_INDEX_INSERT_FLAG_STATE = 0x4000000000000000 | MVCCID_ALL_VISIBLE;
 const MVCCID BTREE_ONLINE_INDEX_DELETE_FLAG_STATE = 0x8000000000000000 | MVCCID_ALL_VISIBLE;
-const MVCCID BTREE_ONLINE_INDEX_FLAG_MASK = 0xC000000000000000;
+#if !defined (NDEBUG)
 const MVCCID BTREE_ONLINE_INDEX_MVCCID_MASK = ~0xC000000000000000;
+#endif
 
 typedef struct btree_helper BTREE_HELPER;
 struct btree_helper
@@ -1192,10 +1195,6 @@ STATIC_INLINE PAGE_PTR btree_fix_root_with_info (THREAD_ENTRY * thread_p, BTID *
 
 STATIC_INLINE bool btree_is_fence_key (PAGE_PTR leaf_page, PGSLOTID slotid) __attribute__ ((ALWAYS_INLINE));
 
-STATIC_INLINE int btree_count_oids (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * record, char *object_ptr,
-				    OID * oid, OID * class_oid, MVCC_REC_HEADER * mvcc_header, bool * stop, void *args)
-  __attribute__ ((ALWAYS_INLINE));
-
 static int btree_store_overflow_key (THREAD_ENTRY * thread_p, BTID_INT * btid, DB_VALUE * key, int size,
 				     BTREE_NODE_TYPE node_type, VPID * firstpg_vpid);
 static int btree_write_record_header (BTID_INT * btid, void *node_rec, BTREE_NODE_TYPE node_type, OID * class_oid,
@@ -1204,11 +1203,9 @@ static int btree_load_overflow_key (THREAD_ENTRY * thread_p, BTID_INT * btid, VP
 				    BTREE_NODE_TYPE node_type);
 static int btree_delete_overflow_key (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, INT16 slot_id,
 				      BTREE_NODE_TYPE node_type);
-static void btree_write_fixed_portion_of_non_leaf_record (RECDES * rec, NON_LEAF_REC * nlf_rec);
 static void btree_read_fixed_portion_of_non_leaf_record (RECDES * rec, NON_LEAF_REC * nlf_rec);
 static void btree_write_fixed_portion_of_non_leaf_record_to_orbuf (OR_BUF * buf, NON_LEAF_REC * nlf_rec);
 static int btree_read_fixed_portion_of_non_leaf_record_from_orbuf (OR_BUF * buf, NON_LEAF_REC * nlf_rec);
-static void btree_append_oid (RECDES * rec, OID * oid);
 STATIC_INLINE void btree_add_mvccid (RECDES * rec, int oid_offset, int mvccid_offset, MVCCID mvccid, short flag,
 				     char **rv_undo_data_ptr, char **rv_redo_data_ptr) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void btree_set_mvccid (RECDES * rec, int mvccid_offset, MVCCID * p_mvccid,
@@ -1241,7 +1238,7 @@ static int btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * e
 static int btree_get_stats_key (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, MVCC_SNAPSHOT * mvcc_snapshot);
 static int btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
 static int btree_get_stats_prefix_skip_scan_level (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, int level,
-						   bool * exhausted, int *count);
+						   int budget, bool * exhausted, int *count);
 static int btree_get_stats_leaf_boundary_pair (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, const VPID * leaf_vpid);
 static INT64 btree_get_stats_transition_estimate (BTREE_STATS_ENV * env, int level);
 static int btree_get_stats_prefix_skip_scan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
@@ -1333,7 +1330,6 @@ static int btree_verify_leaf_node (THREAD_ENTRY * thread_p, BTID_INT * btid_int,
 #endif
 
 static void btree_set_unknown_key_error (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, const char *debug_msg);
-static int btree_rv_write_log_record_for_key_insert (char *log_rec, int *log_length, INT16 key_len, RECDES * recp);
 
 static int btree_rv_write_log_record (char *log_rec, int *log_length, RECDES * recp, BTREE_NODE_TYPE node_type);
 
@@ -1359,8 +1355,6 @@ static int btree_record_get_last_object (THREAD_ENTRY * thread_p, BTID_INT * bti
 static void btree_record_remove_last_object (THREAD_ENTRY * thread_p, BTID_INT * btid, RECDES * recp,
 					     BTREE_NODE_TYPE node_type, int last_oid_mvcc_offset,
 					     char **rv_undo_data_ptr, char **rv_redo_data_ptr);
-static char *btree_leaf_get_nth_oid_ptr (BTID_INT * btid, RECDES * recp, BTREE_NODE_TYPE node_type, int oid_list_offset,
-					 int n);
 static void btree_leaf_set_flag (RECDES * recp, short record_flag);
 static void btree_leaf_clear_flag (RECDES * recp, short record_flag);
 static short btree_leaf_get_flag (RECDES * recp);
@@ -1510,7 +1504,6 @@ static SCAN_CODE btree_scan_for_show_index_header (THREAD_ENTRY * thread_p, DB_V
 						   const char *class_name, OR_INDEX * index_p, OID * class_oid_p);
 static SCAN_CODE btree_scan_for_show_index_capacity (THREAD_ENTRY * thread_p, DB_VALUE ** out_values, int out_cnt,
 						     const char *class_name, OR_INDEX * index_p);
-static bool btree_leaf_lsa_eq (THREAD_ENTRY * thread_p, LOG_LSA * a, LOG_LSA * b);
 
 #if !defined(NDEBUG)
 static int btree_get_node_level (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr);
@@ -1769,11 +1762,14 @@ STATIC_INLINE const char *btree_op_type_to_string (int op_type) __attribute__ ((
 
 static bool btree_is_class_oid_packed (BTID_INT * btid_int, RECDES * record, BTREE_NODE_TYPE node_type, bool is_first);
 static bool btree_is_fixed_size (BTID_INT * btid_int, RECDES * record, BTREE_NODE_TYPE node_type, bool is_first);
+#if !defined (NDEBUG)
 static bool btree_is_insert_data_purpose (BTREE_OP_PURPOSE purpose);
+#endif /* !NDEBUG */
 static bool btree_is_insert_object_purpose (BTREE_OP_PURPOSE purpose);
-static bool btree_is_insert_delid_purpose (BTREE_OP_PURPOSE purpose);
+#if !defined (NDEBUG)
 static bool btree_is_delete_data_purpose (BTREE_OP_PURPOSE purpose);
 static bool btree_is_delete_object_purpose (BTREE_OP_PURPOSE purpose);
+#endif /* !NDEBUG */
 static void btree_rv_log_delete_object (THREAD_ENTRY * thread_p, const BTREE_DELETE_HELPER & delete_helper,
 					LOG_DATA_ADDR & addr, int undo_length, int redo_length, const char *undo_data,
 					const char *redo_data);
@@ -1783,7 +1779,9 @@ static void btree_rv_log_insert_object (THREAD_ENTRY * thread_p, const BTREE_INS
 
 static inline void btree_online_index_check_state (MVCCID state);
 static inline bool btree_online_index_is_insert_flag_state (MVCCID state);
+#if !defined (NDEBUG)
 static inline bool btree_online_index_is_delete_flag_state (MVCCID state);
+#endif /* !NDEBUG */
 static inline bool btree_online_index_is_normal_state (MVCCID state);
 static inline void btree_online_index_set_insert_flag_state (MVCCID & state);
 static inline void btree_online_index_set_delete_flag_state (MVCCID & state);
@@ -1820,8 +1818,10 @@ static inline bool btree_is_online_index_loading (BTREE_OP_PURPOSE purpose);
 static bool btree_is_single_object_key (THREAD_ENTRY * thread_p, BTID_INT * btid_int, BTREE_NODE_TYPE node_type,
 					RECDES * record, int offset_after_key);
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
 static bool btree_check_locking_for_insert_unique (THREAD_ENTRY * thread_p, const BTREE_INSERT_HELPER * insert_helper);
 static bool btree_check_locking_for_delete_unique (THREAD_ENTRY * thread_p, const BTREE_DELETE_HELPER * delete_helper);
+#endif /* SERVER_MODE && !NDEBUG */
 
 static DISK_ISVALID btree_check_tree (THREAD_ENTRY * thread_p, const OID * class_oid_p, BTID * btid,
 				      const char *btname);
@@ -3211,95 +3211,6 @@ btree_leaf_record_handle_first_overflow (THREAD_ENTRY * thread_p, RECDES * recp,
 }
 
 /*
- * btree_leaf_get_nth_oid_ptr () - Advance to the nth object in b-tree key record data and return pointer.
- *
- * return		: Pointer to nth object in record data.
- * btid (in)		: B-tree data.
- * recp (in)		: Record data.
- * node_type (in)	: Node type (leaf or overflow).
- * oid_list_offset (in) : Offset to list of objects (for leaf it must skip the packed key).
- * n (in)		: Required object index.
- *
- * TODO: This function is no longer used due to changes in b-tree range scan.
- *	 However it may prove useful in the future, so better don't remove it.
- */
-static char *
-btree_leaf_get_nth_oid_ptr (BTID_INT * btid, RECDES * recp, BTREE_NODE_TYPE node_type, int oid_list_offset, int n)
-{
-  OR_BUF buf;
-  int fixed_size;
-  int oids_size;
-  int vpid_size;
-  int mvcc_info_size;
-  short mvcc_flags;
-  bool is_fixed_size;
-
-  assert (node_type == BTREE_LEAF_NODE || node_type == BTREE_OVERFLOW_NODE);
-
-  if (n == 0)
-    {
-      /* First object is always first in record data */
-      return recp->data;
-    }
-
-  vpid_size = (btree_leaf_is_flaged (recp, BTREE_LEAF_RECORD_OVERFLOW_OIDS)
-	       ? DB_ALIGN (DISK_VPID_SIZE, INT_ALIGNMENT) : 0);
-
-  if (BTREE_IS_UNIQUE (btid->unique_pk))
-    {
-      oids_size = 2 * OR_OID_SIZE;
-    }
-  else
-    {
-      oids_size = OR_OID_SIZE;
-    }
-
-  is_fixed_size = (node_type == BTREE_OVERFLOW_NODE || BTREE_IS_UNIQUE (btid->unique_pk));
-  if (is_fixed_size)
-    {
-      /* Each object has fixed size */
-      fixed_size = BTREE_OBJECT_FIXED_SIZE (btid);
-
-      if (node_type == BTREE_OVERFLOW_NODE)
-	{
-	  assert (oid_list_offset == 0);
-	  assert (n * fixed_size + vpid_size < recp->length);
-	  return recp->data + n * fixed_size;
-	}
-      else			/* node_type == BTREE_LEAF_NODE */
-	{
-	  assert ((oid_list_offset + (n - 1) * fixed_size + vpid_size) < recp->length);
-	  return recp->data + oid_list_offset + (n - 1) * fixed_size;
-	}
-    }
-  /* Not fixed size. */
-  assert (node_type == BTREE_LEAF_NODE);
-  /* Count objects after key (without first). */
-  n = n - 1;
-  BTREE_RECORD_OR_BUF_INIT (buf, recp);
-
-  while (n > 0)
-    {
-      /* Skip object */
-      mvcc_flags = btree_record_object_get_mvcc_flags (buf.ptr);
-      mvcc_info_size = BTREE_GET_MVCC_INFO_SIZE_FROM_FLAGS (mvcc_flags);
-
-      if (or_advance (&buf, oids_size + mvcc_info_size) != NO_ERROR)
-	{
-	  assert_release (false);
-	  return NULL;
-	}
-
-      n--;
-    }
-
-  /* buf.ptr points to nth object */
-  assert (buf.ptr < buf.endptr);
-
-  return buf.ptr;
-}
-
-/*
  * btree_record_get_last_object () - Get last object in record.
  *
  * return		       : Error code.
@@ -3596,31 +3507,6 @@ btree_record_object_clear_mvcc_flags (char *rec_data, short mvcc_flags)
 }
 
 /*
- * btree_write_fixed_portion_of_non_leaf_record () -
- *   return:
- *   rec(in):
- *   non_leaf_rec(in):
- *
- * Note: Writes the fixed portion (preamble) of a non leaf record.
- * rec must be long enough to hold the header info.
- */
-static void
-btree_write_fixed_portion_of_non_leaf_record (RECDES * rec, NON_LEAF_REC * non_leaf_rec)
-{
-  char *ptr = rec->data;
-
-  assert (!VPID_ISNULL (&(non_leaf_rec->pnt)));
-
-  OR_PUT_INT (ptr, non_leaf_rec->pnt.pageid);
-  ptr += OR_INT_SIZE;
-
-  OR_PUT_SHORT (ptr, non_leaf_rec->pnt.volid);
-  ptr += OR_SHORT_SIZE;
-
-  OR_PUT_SHORT (ptr, non_leaf_rec->key_len);
-}
-
-/*
  * btree_read_fixed_portion_of_non_leaf_record () -
  *   return:
  *   rec(in):
@@ -3691,26 +3577,6 @@ btree_read_fixed_portion_of_non_leaf_record_from_orbuf (OR_BUF * buf, NON_LEAF_R
     }
 
   return rc;
-}
-
-/*
- * btree_append_oid () -
- *   return:
- *   rec(in):
- *   oid(in):
- *
- * Note: Appends an OID onto the record.  rec is assumed to have room
- * for the new OID and rec.length points to the end of the record
- * where the new OID will go and is word aligned.
- */
-static void
-btree_append_oid (RECDES * rec, OID * oid)
-{
-  char *ptr;
-
-  ptr = rec->data + rec->length;
-  OR_PUT_OID (ptr, oid);
-  rec->length += OR_OID_SIZE;
 }
 
 /*
@@ -13141,22 +13007,6 @@ btree_key_append_object_to_overflow (THREAD_ENTRY * thread_p, BTID_INT * btid_in
 					      btid_int->sys_btid));
 
   pgbuf_set_dirty (thread_p, ovfl_page, DONT_FREE);
-
-  return NO_ERROR;
-}
-
-/*
- *
- */
-static int
-btree_rv_write_log_record_for_key_insert (char *log_rec, int *log_length, INT16 key_len, RECDES * recp)
-{
-  *(INT16 *) ((char *) log_rec + LOFFS1) = key_len;
-  *(INT16 *) ((char *) log_rec + LOFFS2) = BTREE_LEAF_NODE;
-  *(INT16 *) ((char *) log_rec + LOFFS3) = recp->type;
-  memcpy ((char *) log_rec + LOFFS4, recp->data, recp->length);
-
-  *log_length = recp->length + LOFFS4;
 
   return NO_ERROR;
 }
@@ -28442,19 +28292,6 @@ cleanup:
   return (error == NO_ERROR) ? S_SUCCESS : S_ERROR;
 }
 
-static bool
-btree_leaf_lsa_eq (THREAD_ENTRY * thread_p, LOG_LSA * a, LOG_LSA * b)
-{
-  assert (a != NULL);
-  assert (b != NULL);
-
-#if !defined(SERVER_MODE)
-  assert_release (LSA_EQ (a, b));
-#endif
-
-  return LSA_EQ (a, b) ? true : false;
-}
-
 /*
  * btree_key_find_first_visible_row_from_all_ovf () - MVCC find first visible row in OID overflow pages
  *   return: whether the visible row has been found
@@ -30497,32 +30334,6 @@ xbtree_find_unique_unlocked (THREAD_ENTRY * thread_p, BTID * btid, SCAN_OPERATIO
 {
   assert (scan_op_type == S_DELETE || scan_op_type == S_UPDATE);
   return btree_find_unique_internal (thread_p, btid, scan_op_type, key, class_oid, oid, is_all_class_srch, false);
-}
-
-/*
- * btree_count_oids () - BTREE_PROCESS_OBJECT_FUNCTION - Increment object counter.
- *
- * return	   : Error code.
- * thread_p (in)   : Thread entry.
- * btid_int (in)   : B-tree info.
- * record (in)	   : B-tree leaf/overflow record.
- * object_ptr (in) : Pointer to object in record data.
- * oid (in)	   : Object OID.
- * class_oid (in)  : Object class OID.
- * mvcc_info (in)  : Object MVCC info.
- * stop (out)	   : Set to true if index is unique and visible object is found and if this is not a debug build.
- * args (in/out)   : Integer object counter. Outputs incremented value.
- */
-STATIC_INLINE int
-btree_count_oids (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * record, char *object_ptr, OID * oid,
-		  OID * class_oid, MVCC_REC_HEADER * mvcc_header, bool * stop, void *args)
-{
-  /* Assert expected arguments. */
-  assert (args != NULL);
-
-  /* Increment counter. */
-  (*((int *) args))++;
-  return NO_ERROR;
 }
 
 /*
@@ -40020,11 +39831,13 @@ btree_online_index_is_insert_flag_state (MVCCID state)
   return state == BTREE_ONLINE_INDEX_INSERT_FLAG_STATE;
 }
 
+#if !defined (NDEBUG)
 static inline bool
 btree_online_index_is_delete_flag_state (MVCCID state)
 {
   return state == BTREE_ONLINE_INDEX_DELETE_FLAG_STATE;
 }
+#endif /* !NDEBUG */
 
 static inline bool
 btree_online_index_is_normal_state (MVCCID state)
@@ -41620,6 +41433,7 @@ btree_is_fixed_size (BTID_INT * btid_int, RECDES * record, BTREE_NODE_TYPE node_
 	  || (is_first && btree_leaf_is_flaged (record, BTREE_LEAF_RECORD_OVERFLOW_OIDS)));
 }
 
+#if !defined (NDEBUG)
 static bool
 btree_is_insert_data_purpose (BTREE_OP_PURPOSE purpose)
 {
@@ -41638,6 +41452,7 @@ btree_is_insert_data_purpose (BTREE_OP_PURPOSE purpose)
       return false;
     }
 }
+#endif /* !NDEBUG */
 
 static bool
 btree_is_insert_object_purpose (BTREE_OP_PURPOSE purpose)
@@ -41656,19 +41471,7 @@ btree_is_insert_object_purpose (BTREE_OP_PURPOSE purpose)
     }
 }
 
-static bool
-btree_is_insert_delid_purpose (BTREE_OP_PURPOSE purpose)
-{
-  switch (purpose)
-    {
-    case BTREE_OP_INSERT_MVCC_DELID:
-    case BTREE_OP_INSERT_MARK_DELETED:
-      return true;
-    default:
-      return false;
-    }
-}
-
+#if !defined (NDEBUG)
 static bool
 btree_is_delete_data_purpose (BTREE_OP_PURPOSE purpose)
 {
@@ -41708,6 +41511,7 @@ btree_is_delete_object_purpose (BTREE_OP_PURPOSE purpose)
       return false;
     }
 }
+#endif /* !NDEBUG */
 
 //
 // btree_rv_log_delete_object () - log b-tree delete operation according to purpose
@@ -42212,6 +42016,7 @@ btree_is_single_object_key (THREAD_ENTRY * thread_p, BTID_INT * btid_int, BTREE_
   return true;
 }
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
 static bool
 btree_check_locking_for_insert_unique (THREAD_ENTRY * thread_p, const BTREE_INSERT_HELPER * insert_helper)
 {
@@ -42292,6 +42097,7 @@ btree_check_locking_for_delete_unique (THREAD_ENTRY * thread_p, const BTREE_DELE
 
   return false;
 }
+#endif /* SERVER_MODE && !NDEBUG */
 
 // *INDENT-OFF*
 page_key_boundary::page_key_boundary ()

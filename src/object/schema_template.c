@@ -78,7 +78,7 @@ static int smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAIN
 					   const char *constraint_name, SM_ATTRIBUTE ** atts, const int *asc_desc,
 					   const int *attr_prefix_length, SM_FOREIGN_KEY_INFO * fk_info,
 					   char *shared_cons_name, SM_PREDICATE_INFO * filter_index,
-					   SM_FUNCTION_INFO * function_index, const char *comment,
+					   SM_FUNCTION_INFO * function_index, int options, const char *comment,
 					   SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
 					   const DB_DATETIME * updated_time);
 static void smt_set_attribute_orig_default_value (SM_ATTRIBUTE * att, DB_VALUE * new_orig_value);
