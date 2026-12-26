@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <charconv>
 
 #include "porting.h"
 #include "environment_variable.h"
@@ -66,6 +67,12 @@
 #define TXT_CONV_LINE_SIZE 512
 #define TXT_CONV_ITEM_GROW_COUNT 128
 
+#define LOCALE_C_FILE "locale.c"
+/* The numeric arrays of the library, as C source and as binary data. build_locale.sh chooses one by LOCALE_USE_INCBIN.
+ * On Windows the arrays are in LOCALE_C_FILE as C source */
+#define LOCALE_ARRAY_C_FILE "locale_array.c"
+#define LOCALE_ARRAY_BIN_FILE "locale_array.bin"
+
 #define LOC_CURRENT_COLL_TAIL(ld) (&(ld->collations[ld->coll_cnt].tail_coll))
 const char *const ldml_ref_day_names[] = { "sun", "mon", "tue", "wed", "thu", "fri", "sat" };
 
@@ -100,6 +107,15 @@ typedef struct
   void *data;
   LDML_CONTEXT ldml_context;
 } LOC_SHARED_DATA;
+
+/* files from which the locale library is built */
+typedef struct loclib_files LOCLIB_FILES;
+struct loclib_files
+{
+  FILE *fp;
+  FILE *array_c_fp;		/* same as fp on Windows */
+  FILE *array_bin_fp;		/* NULL on Windows */
+};
 
 static LOC_SHARED_DATA *shared_data = NULL;
 static int count_shared_data = 0;
@@ -181,18 +197,22 @@ static void print_debug_data_content (void *data, const char *msg, const int sta
 static int load_console_conv_data (LOCALE_DATA * ld, bool is_verbose);
 
 static int locale_save_to_C_file (LOCALE_FILE lf, LOCALE_DATA * ld);
-static int locale_save_calendar_to_C_file (FILE * fp, LOCALE_DATA * ld);
-static int locale_save_alphabets_to_C_file (FILE * fp, LOCALE_DATA * ld);
-static int locale_save_one_alphabet_to_C_file (FILE * fp, ALPHABET_DATA * a, bool save_w_identier_name,
-					       const char *alpha_suffix);
-static int locale_save_collation_data_to_C_file (FILE * fp, LOCALE_COLLATION * lc);
-static int locale_save_console_conv_to_C_file (FILE * fp, LOCALE_DATA * ld);
-static int locale_save_normalization_to_C_file (FILE * fp, LOCALE_DATA * ld);
+static int locale_save_calendar_to_C_file (LOCLIB_FILES * files, LOCALE_DATA * ld);
+static int locale_save_alphabets_to_C_file (LOCLIB_FILES * files, LOCALE_DATA * ld);
+static int locale_save_one_alphabet_to_C_file (LOCLIB_FILES * files, ALPHABET_DATA * a,
+					       bool save_w_identier_name, const char *alpha_suffix);
+static int locale_save_collation_data_to_C_file (LOCLIB_FILES * files, LOCALE_COLLATION * lc);
+static int locale_save_console_conv_to_C_file (LOCLIB_FILES * files, LOCALE_DATA * ld);
+static int locale_save_normalization_to_C_file (LOCLIB_FILES * files, LOCALE_DATA * ld);
 
 static void locale_destroy_collation_tailorings (const COLL_TAILORING * ct);
 static void locale_destroy_collation_data (const COLL_DATA * cd);
 static void locale_destroy_alphabet_tailoring (const ALPHABET_TAILORING * cd);
 static void locale_destroy_console_conversion (const TEXT_CONVERSION * tc);
+
+static FILE *open_loclib_file (const char *file_name, const char *mode);
+static int open_loclib_files (LOCLIB_FILES * files, const char *mode);
+static int close_loclib_files (LOCLIB_FILES * files);
 
 static int dump_locale_alphabet (ALPHABET_DATA * ad, int dl_settings, int lower_bound, int upper_bound);
 
@@ -280,31 +300,6 @@ static int str_pop_token (char *str_p, char **token_p, char **next_p);
 	  }								    \
 	else								    \
 	  {								    \
-	    fprintf(fp, "\n");						    \
-	  }								    \
-      }									    \
-    fprintf(fp, "};\n");						    \
-  } while (0);
-
-
-#define PRINT_NUM_ARRAY_TO_C_FILE(fp, vname, vtype, intf, arrcount, val, d) \
-  do {									    \
-    int i_arr, j_arr;							    \
-    fprintf(fp,								    \
-	    "\n" DLL_EXPORT_PREFIX "const " vtype " " vname "_%s[] = {\n", d);    \
-    j_arr = 1;								    \
-    for (i_arr = 0; i_arr < arrcount; i_arr++)				    \
-      {									    \
-	fprintf(fp, "\t");						    \
-	fprintf(fp, intf, val[i_arr]);					    \
-	if (i_arr < arrcount - 1)					    \
-	  {								    \
-	    fprintf(fp, ",");						    \
-	  }								    \
-	j_arr++;							    \
-	if (j_arr > PRINT_TO_C_FILE_MAX_INT_LINE)			    \
-	  {								    \
-	    j_arr = 1;							    \
 	    fprintf(fp, "\n");						    \
 	  }								    \
       }									    \
@@ -5183,29 +5178,191 @@ save_contraction_to_C_file (FILE * fp, COLL_CONTRACTION * c, bool use_expansion,
 }
 
 /*
+ * open_loclib_file () - opens a file that the locale library is built from
+ *   return: file pointer, or NULL on error
+ *   file_name(in): file name
+ *   mode(in): "w" to empty the file, "a" to append to it
+ */
+static FILE *
+open_loclib_file (const char *file_name, const char *mode)
+{
+  FILE *fp;
+  char path[PATH_MAX];
+  char err_msg[ERR_MSG_SIZE];
+
+  envvar_loclib_dir_file (path, sizeof (path), file_name);
+
+  fp = fopen_ex (path, mode);
+  if (fp == NULL)
+    {
+      snprintf_dots_truncate (err_msg, sizeof (err_msg) - 1, "Error opening file %s for %s.", path,
+			      mode[0] == 'a' ? "append" : "rewrite");
+      LOG_LOCALE_ERROR (err_msg, ER_LOC_GEN, true);
+    }
+
+  return fp;
+}
+
+/*
+ * open_loclib_files () - opens the files from which the locale library is built
+ *   return: error code
+ *   files(out): files from which the locale library is built
+ *   mode(in): "w" to empty the files, "a" to append to them
+ */
+static int
+open_loclib_files (LOCLIB_FILES * files, const char *mode)
+{
+  assert (files != NULL);
+
+  files->fp = open_loclib_file (LOCALE_C_FILE, mode);
+#if defined(WINDOWS)
+  files->array_c_fp = files->fp;
+  files->array_bin_fp = NULL;
+
+  return (files->fp == NULL) ? ER_GENERIC_ERROR : NO_ERROR;
+#else
+  files->array_c_fp = open_loclib_file (LOCALE_ARRAY_C_FILE, mode);
+  files->array_bin_fp = open_loclib_file (LOCALE_ARRAY_BIN_FILE, mode);
+  if (files->fp == NULL || files->array_c_fp == NULL || files->array_bin_fp == NULL)
+    {
+      (void) close_loclib_files (files);
+      return ER_GENERIC_ERROR;
+    }
+
+  /* ftell () gives the start of the next array, but append mode may open the file at position 0 */
+  fseek (files->array_bin_fp, 0, SEEK_END);
+
+  return NO_ERROR;
+#endif
+}
+
+/*
+ * close_loclib_files () - closes the files from which the locale library is built
+ *   return: error code, also for an earlier write that failed
+ *   files(in): files from which the locale library is built, NULL for a file that is not open
+ */
+static int
+close_loclib_files (LOCLIB_FILES * files)
+{
+  FILE *fps[] = { files->fp, files->array_c_fp, files->array_bin_fp };
+  bool is_error = false;
+  int i;
+
+  for (i = 0; i < 3; i++)
+    {
+      /* on Windows, array_c_fp is the same file as fp */
+      if (fps[i] == NULL || (i > 0 && fps[i] == files->fp))
+	{
+	  continue;
+	}
+
+      is_error = (ferror (fps[i]) != 0) || is_error;
+      is_error = (fclose (fps[i]) != 0) || is_error;
+    }
+
+  if (is_error)
+    {
+      LOG_LOCALE_ERROR ("Error writing the files of the locale library", ER_LOC_GEN, true);
+      return ER_GENERIC_ERROR;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * save_num_array_to_C_file () - saves a numeric array as C source and as binary data
+ *   return: void
+ *   files(in): files from which the locale library is built
+ *   name(in): name of the array, without suffix
+ *   type(in): C name of type T
+ *   count(in): number of elements
+ *   val(in): elements
+ *   suffix(in): suffix of the array name
+ *
+ * Behavior:
+ *   - A failed write is reported by close_loclib_files ().
+ *
+ * Steps:
+ *   Step 1: write the array as C source.
+ *   Step 2: write the directives that define the symbol over the binary data.
+ *   Step 3: append the binary data.
+ */
+/* *INDENT-OFF* */
+template <typename T>
+static void
+save_num_array_to_C_file (LOCLIB_FILES * files, const char *name, const char *type, const int count,
+			  const T * val, const char *suffix)
+{
+  const long size = (long) (count * sizeof (T));
+  char buf[32];
+  char *p;
+  int i;
+
+  assert (files != NULL);
+  assert (count >= 0 && (count == 0 || val != NULL));
+
+  /* Step 1: write the array as C source */
+  fprintf (files->array_c_fp, "\n" DLL_EXPORT_PREFIX "const %s %s_%s[] = {\n", type, name, suffix);
+  for (i = 0; i < count; i++)
+    {
+      /* fprintf is slow for the millions of elements of all arrays */
+      p = buf;
+      *p++ = '\t';
+      p = std::to_chars (p, buf + sizeof (buf), (long long) val[i]).ptr;
+      if (i < count - 1)
+	{
+	  *p++ = ',';
+	}
+      if ((i + 1) % PRINT_TO_C_FILE_MAX_INT_LINE == 0)
+	{
+	  *p++ = '\n';
+	}
+      fwrite (buf, 1, p - buf, files->array_c_fp);
+    }
+  fprintf (files->array_c_fp, "};\n");
+
+  if (files->array_bin_fp == NULL)
+    {
+      return;
+    }
+
+  /* Step 2: write the directives that define the symbol over the binary data */
+  fprintf (files->fp, "\n#if defined (LOCALE_USE_INCBIN)\n"
+	   "__asm__ (\".section .rodata\\n.balign 32\\n\"\n"
+	   "\".globl %s_%s\\n.type %s_%s, %%object\\n.size %s_%s, %ld\\n%s_%s:\\n\"\n",
+	   name, suffix, name, suffix, name, suffix, size, name, suffix);
+  if (size > 0)
+    {
+      /* .incbin takes a size of 0 as up to the end of the file */
+      fprintf (files->fp, "\".incbin \\\"" LOCALE_ARRAY_BIN_FILE "\\\", %ld, %ld\\n\"\n",
+	       ftell (files->array_bin_fp), size);
+    }
+  fprintf (files->fp, "\".previous\");\n#endif\n");
+
+  /* Step 3: append the binary data */
+  fwrite (val, 1, size, files->array_bin_fp);
+}
+/* *INDENT-ON* */
+
+/*
  * locale_prepare_C_file() - saves locale data to C source file, for
  *			    later use when generating the locale shared
  *			    library.
  *
  * return: error code
- * lf(in): locale file info
- * ld(in): locale data
- * c_file_path(in): the path to where to write the C file
  */
 int
 locale_prepare_C_file (void)
 {
+  LOCLIB_FILES files;
   FILE *fp;
-  char c_file_path[PATH_MAX];
-  char err_msg[ERR_MSG_SIZE];
 
-  envvar_loclib_dir_file (c_file_path, sizeof (c_file_path), "locale.c");
-
-  fp = fopen_ex (c_file_path, "w");
-  if (fp == NULL)
+  if (open_loclib_files (&files, "w") != NO_ERROR)
     {
-      goto error;
+      return ER_GENERIC_ERROR;
     }
+  fp = files.fp;
+
   fprintf (fp, "/* GENERATED FILE - DO NOT EDIT */\n");
 
 #if defined(WINDOWS)
@@ -5214,12 +5371,11 @@ locale_prepare_C_file (void)
   fprintf (fp, "#include <stddef.h>\n");
 #endif
   fprintf (fp, "#include \"locale_lib_common.h\"\n\n");
-  fclose (fp);
-  return 0;
-error:
-  snprintf_dots_truncate (err_msg, sizeof (err_msg) - 1, "Error opening file %s for rewrite.", c_file_path);
-  LOG_LOCALE_ERROR (err_msg, ER_LOC_GEN, true);
-  return ER_GENERIC_ERROR;
+#if !defined(WINDOWS)
+  fprintf (fp, "#if !defined (LOCALE_USE_INCBIN)\n#include \"" LOCALE_ARRAY_C_FILE "\"\n#endif\n\n");
+#endif
+
+  return close_loclib_files (&files);
 }
 
 /*
@@ -5234,31 +5390,29 @@ error:
 static int
 locale_save_to_C_file (LOCALE_FILE lf, LOCALE_DATA * ld)
 {
+  LOCLIB_FILES files;
   FILE *fp;
-  char c_file_path[PATH_MAX];
-  char err_msg[ERR_MSG_SIZE];
   int i;
 
   assert (ld != NULL);
 
-  envvar_loclib_dir_file (c_file_path, sizeof (c_file_path), "locale.c");
-
-  fp = fopen_ex (c_file_path, "a");
-  if (fp == NULL)
+  if (open_loclib_files (&files, "a") != NO_ERROR)
     {
-      goto error;
+      return ER_GENERIC_ERROR;
     }
+  fp = files.fp;
+
   fprintf (fp, "/*\n * %s - generated from %s \n *\n */\n", ld->locale_name, lf.ldml_file);
 
   PRINT_STRING_VAR_TO_C_FILE (fp, "locale_name", ld->locale_name, ld->locale_name);
 
-  locale_save_calendar_to_C_file (fp, ld);
+  locale_save_calendar_to_C_file (&files, ld);
 
   PRINT_VAR_TO_C_FILE (fp, "char", "number_decimal_sym", ld->number_decimal_sym, "'%c'", ld->locale_name);
   PRINT_VAR_TO_C_FILE (fp, "char", "number_group_sym", ld->number_group_sym, "'%c'", ld->locale_name);
   PRINT_VAR_TO_C_FILE (fp, "int", "default_currency_code", ld->default_currency_code, "%d", ld->locale_name);
 
-  locale_save_alphabets_to_C_file (fp, ld);
+  locale_save_alphabets_to_C_file (&files, ld);
 
   /* number of collation associated with this locale */
   PRINT_VAR_TO_C_FILE (fp, "int", "count_coll", ld->coll_cnt, "%d", ld->locale_name);
@@ -5279,22 +5433,16 @@ locale_save_to_C_file (LOCALE_FILE lf, LOCALE_DATA * ld)
 
       /* the collation data is decorated with the user defined name of the collation : coll_weights_utf8_es_ES = { ..
        * }; coll_weights_utf8_es_ES_ci = { .. }; */
-      locale_save_collation_data_to_C_file (fp, &(ld->collations[i]));
+      locale_save_collation_data_to_C_file (&files, &(ld->collations[i]));
     }
 
-  locale_save_console_conv_to_C_file (fp, ld);
+  locale_save_console_conv_to_C_file (&files, ld);
 
-  locale_save_normalization_to_C_file (fp, ld);
+  locale_save_normalization_to_C_file (&files, ld);
 
   PRINT_STRING_VAR_TO_C_FILE (fp, "locale_checksum", ld->checksum, ld->locale_name);
 
-  fclose (fp);
-  return 0;
-
-error:
-  snprintf_dots_truncate (err_msg, sizeof (err_msg) - 1, "Error opening file %s for append.", c_file_path);
-  LOG_LOCALE_ERROR (err_msg, ER_LOC_GEN, true);
-  return ER_GENERIC_ERROR;
+  return close_loclib_files (&files);
 }
 
 /*
@@ -5303,12 +5451,14 @@ error:
  *			    locale shared library.
  *
  * return: error code
- * fp(in): file pointer where to write the data
+ * files(in): files from which the locale library is built
  * ld(in): locale data
  */
 static int
-locale_save_calendar_to_C_file (FILE * fp, LOCALE_DATA * ld)
+locale_save_calendar_to_C_file (LOCLIB_FILES * files, LOCALE_DATA * ld)
 {
+  FILE *fp = files->fp;
+
   assert (ld != NULL);
   assert (fp != NULL);
 
@@ -5330,16 +5480,16 @@ locale_save_calendar_to_C_file (FILE * fp, LOCALE_DATA * ld)
   PRINT_STRING_ARRAY_TO_C_FILE (fp, "am_pm", CAL_AM_PM_COUNT, ld->am_pm, ld->locale_name);
 
   /* calendar parse order arrays */
-  PRINT_NUM_ARRAY_TO_C_FILE (fp, "day_names_abbr_parse_order", "char", "%u", CAL_DAY_COUNT,
-			     ld->day_names_abbr_parse_order, ld->locale_name);
-  PRINT_NUM_ARRAY_TO_C_FILE (fp, "day_names_wide_parse_order", "char", "%u", CAL_DAY_COUNT,
-			     ld->day_names_wide_parse_order, ld->locale_name);
-  PRINT_NUM_ARRAY_TO_C_FILE (fp, "month_names_abbr_parse_order", "char", "%u", CAL_MONTH_COUNT,
-			     ld->month_names_abbr_parse_order, ld->locale_name);
-  PRINT_NUM_ARRAY_TO_C_FILE (fp, "month_names_wide_parse_order", "char", "%u", CAL_MONTH_COUNT,
-			     ld->month_names_wide_parse_order, ld->locale_name);
-  PRINT_NUM_ARRAY_TO_C_FILE (fp, "am_pm_parse_order", "char", "%u", CAL_AM_PM_COUNT, ld->am_pm_parse_order,
-			     ld->locale_name);
+  save_num_array_to_C_file (files, "day_names_abbr_parse_order", "char", CAL_DAY_COUNT,
+			    ld->day_names_abbr_parse_order, ld->locale_name);
+  save_num_array_to_C_file (files, "day_names_wide_parse_order", "char", CAL_DAY_COUNT,
+			    ld->day_names_wide_parse_order, ld->locale_name);
+  save_num_array_to_C_file (files, "month_names_abbr_parse_order", "char", CAL_MONTH_COUNT,
+			    ld->month_names_abbr_parse_order, ld->locale_name);
+  save_num_array_to_C_file (files, "month_names_wide_parse_order", "char", CAL_MONTH_COUNT,
+			    ld->month_names_wide_parse_order, ld->locale_name);
+  save_num_array_to_C_file (files, "am_pm_parse_order", "char", CAL_AM_PM_COUNT, ld->am_pm_parse_order,
+			    ld->locale_name);
 
   return 0;
 }
@@ -5350,15 +5500,18 @@ locale_save_calendar_to_C_file (FILE * fp, LOCALE_DATA * ld)
  *			    when generating the locale shared library.
  *
  * return: error code
- * fp(in): file pointer where to write the data
+ * files(in): files from which the locale library is built
  * a(in): alphabet data
  * save_w_identier_name(in): true if alphabet is to be saved as "identifier"
  *			     name
  * alpha_suffix(in): suffix to be applied to variables names
  */
 static int
-locale_save_one_alphabet_to_C_file (FILE * fp, ALPHABET_DATA * a, bool save_w_identier_name, const char *alpha_suffix)
+locale_save_one_alphabet_to_C_file (LOCLIB_FILES * files, ALPHABET_DATA * a, bool save_w_identier_name,
+				    const char *alpha_suffix)
 {
+  FILE *fp = files->fp;
+
   assert (a != NULL);
   assert (fp != NULL);
 
@@ -5368,20 +5521,20 @@ locale_save_one_alphabet_to_C_file (FILE * fp, ALPHABET_DATA * a, bool save_w_id
 
       PRINT_VAR_TO_C_FILE (fp, "int", "ident_alphabet_lower_multiplier", a->lower_multiplier, "%d", alpha_suffix);
       PRINT_VAR_TO_C_FILE (fp, "int", "ident_alphabet_upper_multiplier", a->upper_multiplier, "%d", alpha_suffix);
-      PRINT_NUM_ARRAY_TO_C_FILE (fp, "ident_alphabet_lower_cp", "unsigned int", "%u", a->l_count * a->lower_multiplier,
-				 a->lower_cp, alpha_suffix);
-      PRINT_NUM_ARRAY_TO_C_FILE (fp, "ident_alphabet_upper_cp", "unsigned int", "%u", a->l_count * a->upper_multiplier,
-				 a->upper_cp, alpha_suffix);
+      save_num_array_to_C_file (files, "ident_alphabet_lower_cp", "unsigned int", a->l_count * a->lower_multiplier,
+				a->lower_cp, alpha_suffix);
+      save_num_array_to_C_file (files, "ident_alphabet_upper_cp", "unsigned int", a->l_count * a->upper_multiplier,
+				a->upper_cp, alpha_suffix);
     }
   else
     {
       PRINT_VAR_TO_C_FILE (fp, "int", "alphabet_l_count", a->l_count, "%d", alpha_suffix);
       PRINT_VAR_TO_C_FILE (fp, "int", "alphabet_lower_multiplier", a->lower_multiplier, "%d", alpha_suffix);
       PRINT_VAR_TO_C_FILE (fp, "int", "alphabet_upper_multiplier", a->upper_multiplier, "%d", alpha_suffix);
-      PRINT_NUM_ARRAY_TO_C_FILE (fp, "alphabet_lower_cp", "unsigned int", "%u", a->l_count * a->lower_multiplier,
-				 a->lower_cp, alpha_suffix);
-      PRINT_NUM_ARRAY_TO_C_FILE (fp, "alphabet_upper_cp", "unsigned int", "%u", a->l_count * a->upper_multiplier,
-				 a->upper_cp, alpha_suffix);
+      save_num_array_to_C_file (files, "alphabet_lower_cp", "unsigned int", a->l_count * a->lower_multiplier,
+				a->lower_cp, alpha_suffix);
+      save_num_array_to_C_file (files, "alphabet_upper_cp", "unsigned int", a->l_count * a->upper_multiplier,
+				a->upper_cp, alpha_suffix);
     }
 
   return 0;
@@ -5393,12 +5546,14 @@ locale_save_one_alphabet_to_C_file (FILE * fp, ALPHABET_DATA * a, bool save_w_id
  *			    when generating the locale shared library.
  *
  * return: error code
- * fp(in): file pointer where to write the data
+ * files(in): files from which the locale library is built
  * ld(in): locale data
  */
 static int
-locale_save_alphabets_to_C_file (FILE * fp, LOCALE_DATA * ld)
+locale_save_alphabets_to_C_file (LOCLIB_FILES * files, LOCALE_DATA * ld)
 {
+  FILE *fp = files->fp;
+
   assert (ld != NULL);
   assert (fp != NULL);
 
@@ -5422,7 +5577,7 @@ locale_save_alphabets_to_C_file (FILE * fp, LOCALE_DATA * ld)
 	  alpha_suffix = (const char *) (ld->locale_name);
 	}
 
-      (void) locale_save_one_alphabet_to_C_file (fp, &(ld->alphabet), false, alpha_suffix);
+      (void) locale_save_one_alphabet_to_C_file (files, &(ld->alphabet), false, alpha_suffix);
     }
 
   /* identifier alphabet data */
@@ -5447,7 +5602,7 @@ locale_save_alphabets_to_C_file (FILE * fp, LOCALE_DATA * ld)
 	  save_w_identif = true;
 	}
 
-      (void) locale_save_one_alphabet_to_C_file (fp, &(ld->identif_alphabet), save_w_identif, alpha_suffix);
+      (void) locale_save_one_alphabet_to_C_file (files, &(ld->identif_alphabet), save_w_identif, alpha_suffix);
     }
 
   return 0;
@@ -5459,12 +5614,13 @@ locale_save_alphabets_to_C_file (FILE * fp, LOCALE_DATA * ld)
  *			    the locale shared library.
  *
  * return: error code
- * fp(in): file pointer where to write the data
+ * files(in): files from which the locale library is built
  * cd(in): collation data
  */
 static int
-locale_save_collation_data_to_C_file (FILE * fp, LOCALE_COLLATION * lc)
+locale_save_collation_data_to_C_file (LOCLIB_FILES * files, LOCALE_COLLATION * lc)
 {
+  FILE *fp = files->fp;
   int i;
   COLL_DATA *cd = NULL;
 
@@ -5499,8 +5655,7 @@ locale_save_collation_data_to_C_file (FILE * fp, LOCALE_COLLATION * lc)
 	  if (*(lc->coll_ref.coll_weights_ref) == '\0')
 	    {
 	      sprintf (lc->coll_ref.coll_weights_ref, "coll_weights_%s", cd->coll_name);
-	      PRINT_NUM_ARRAY_TO_C_FILE (fp, "coll_weights", "unsigned int", "%u", cd->w_count, cd->weights,
-					 cd->coll_name);
+	      save_num_array_to_C_file (files, "coll_weights", "unsigned int", cd->w_count, cd->weights, cd->coll_name);
 	    }
 	  PRINT_STRING_VAR_TO_C_FILE (fp, "coll_weights_ref", lc->coll_ref.coll_weights_ref, cd->coll_name);
 	}
@@ -5511,8 +5666,8 @@ locale_save_collation_data_to_C_file (FILE * fp, LOCALE_COLLATION * lc)
 	  if (*(lc->coll_ref.coll_uca_w_l13_ref) == '\0')
 	    {
 	      sprintf (lc->coll_ref.coll_uca_w_l13_ref, "coll_uca_w_l13_%s", cd->coll_name);
-	      PRINT_NUM_ARRAY_TO_C_FILE (fp, "coll_uca_w_l13", "unsigned int", "%u", cd->uca_exp_num * cd->w_count,
-					 cd->uca_w_l13, cd->coll_name);
+	      save_num_array_to_C_file (files, "coll_uca_w_l13", "unsigned int", cd->uca_exp_num * cd->w_count,
+					cd->uca_w_l13, cd->coll_name);
 	    }
 	  PRINT_STRING_VAR_TO_C_FILE (fp, "coll_uca_w_l13_ref", lc->coll_ref.coll_uca_w_l13_ref, cd->coll_name);
 
@@ -5521,8 +5676,8 @@ locale_save_collation_data_to_C_file (FILE * fp, LOCALE_COLLATION * lc)
 	      if (*(lc->coll_ref.coll_uca_w_l4_ref) == '\0')
 		{
 		  sprintf (lc->coll_ref.coll_uca_w_l4_ref, "coll_uca_w_l4_%s", cd->coll_name);
-		  PRINT_NUM_ARRAY_TO_C_FILE (fp, "coll_uca_w_l4", "unsigned short", "%u", cd->uca_exp_num * cd->w_count,
-					     cd->uca_w_l4, cd->coll_name);
+		  save_num_array_to_C_file (files, "coll_uca_w_l4", "unsigned short", cd->uca_exp_num * cd->w_count,
+					    cd->uca_w_l4, cd->coll_name);
 		}
 	      PRINT_STRING_VAR_TO_C_FILE (fp, "coll_uca_w_l4_ref", lc->coll_ref.coll_uca_w_l4_ref, cd->coll_name);
 	    }
@@ -5530,7 +5685,7 @@ locale_save_collation_data_to_C_file (FILE * fp, LOCALE_COLLATION * lc)
 	  if (*(lc->coll_ref.coll_uca_num_ref) == '\0')
 	    {
 	      sprintf (lc->coll_ref.coll_uca_num_ref, "coll_uca_num_%s", cd->coll_name);
-	      PRINT_NUM_ARRAY_TO_C_FILE (fp, "coll_uca_num", "char", "%d", cd->w_count, cd->uca_num, cd->coll_name);
+	      save_num_array_to_C_file (files, "coll_uca_num", "char", cd->w_count, cd->uca_num, cd->coll_name);
 	    }
 	  PRINT_STRING_VAR_TO_C_FILE (fp, "coll_uca_num_ref", lc->coll_ref.coll_uca_num_ref, cd->coll_name);
 	}
@@ -5538,7 +5693,7 @@ locale_save_collation_data_to_C_file (FILE * fp, LOCALE_COLLATION * lc)
       if (*(lc->coll_ref.coll_next_cp_ref) == '\0')
 	{
 	  sprintf (lc->coll_ref.coll_next_cp_ref, "coll_next_cp_%s", cd->coll_name);
-	  PRINT_NUM_ARRAY_TO_C_FILE (fp, "coll_next_cp", "unsigned int", "%u", cd->w_count, cd->next_cp, cd->coll_name);
+	  save_num_array_to_C_file (files, "coll_next_cp", "unsigned int", cd->w_count, cd->next_cp, cd->coll_name);
 	}
       PRINT_STRING_VAR_TO_C_FILE (fp, "coll_next_cp_ref", lc->coll_ref.coll_next_cp_ref, cd->coll_name);
     }
@@ -5572,8 +5727,8 @@ locale_save_collation_data_to_C_file (FILE * fp, LOCALE_COLLATION * lc)
       if (*(lc->coll_ref.coll_cp_first_contr_array_ref) == '\0')
 	{
 	  sprintf (lc->coll_ref.coll_cp_first_contr_array_ref, "coll_cp_first_contr_array_%s", cd->coll_name);
-	  PRINT_NUM_ARRAY_TO_C_FILE (fp, "coll_cp_first_contr_array", "int", "%d", (int) cd->cp_first_contr_count,
-				     cd->cp_first_contr_array, cd->coll_name);
+	  save_num_array_to_C_file (files, "coll_cp_first_contr_array", "int", (int) cd->cp_first_contr_count,
+				    cd->cp_first_contr_array, cd->coll_name);
 	}
       PRINT_STRING_VAR_TO_C_FILE (fp, "coll_cp_first_contr_array_ref", lc->coll_ref.coll_cp_first_contr_array_ref,
 				  cd->coll_name);
@@ -5589,12 +5744,13 @@ locale_save_collation_data_to_C_file (FILE * fp, LOCALE_COLLATION * lc)
  *					  binary file
  *
  * return: zero if save is successful, non-zero otherwise
- * fp(in): file descriptor
+ * files(in): files from which the locale library is built
  * tc(in): console conversion info
  */
 static int
-locale_save_console_conv_to_C_file (FILE * fp, LOCALE_DATA * ld)
+locale_save_console_conv_to_C_file (LOCLIB_FILES * files, LOCALE_DATA * ld)
 {
+  FILE *fp = files->fp;
   int i;
 
   TEXT_CONVERSION *tc;
@@ -5612,7 +5768,7 @@ locale_save_console_conv_to_C_file (FILE * fp, LOCALE_DATA * ld)
       return 0;
     }
 
-  PRINT_NUM_ARRAY_TO_C_FILE (fp, "tc_is_lead_byte", "unsigned char", "%u", 256, tc->byte_flag, ld->locale_name);
+  save_num_array_to_C_file (files, "tc_is_lead_byte", "unsigned char", 256, tc->byte_flag, ld->locale_name);
   PRINT_VAR_TO_C_FILE (fp, "unsigned int", "tc_utf8_first_cp", tc->utf8_first_cp, "%u", ld->locale_name);
   PRINT_VAR_TO_C_FILE (fp, "unsigned int", "tc_utf8_last_cp", tc->utf8_last_cp, "%u", ld->locale_name);
   PRINT_VAR_TO_C_FILE (fp, "unsigned int", "tc_text_first_cp", tc->text_first_cp, "%u", ld->locale_name);
@@ -6740,12 +6896,13 @@ locale_destroy_normalization_data (UNICODE_NORMALIZATION * norm)
  *			    when generating the locale shared library.
  *
  * return: error code
- * fp(in): file pointer where to write the data
+ * files(in): files from which the locale library is built
  * ld(in): locale data
  */
 static int
-locale_save_normalization_to_C_file (FILE * fp, LOCALE_DATA * ld)
+locale_save_normalization_to_C_file (LOCLIB_FILES * files, LOCALE_DATA * ld)
 {
+  FILE *fp = files->fp;
   int i;
   UNICODE_MAPPING *um;
   UNICODE_NORMALIZATION *norm;
@@ -6763,10 +6920,10 @@ locale_save_normalization_to_C_file (FILE * fp, LOCALE_DATA * ld)
   PRINT_VAR_TO_C_FILE (fp, "int", "unicode_mappings_count", norm->unicode_mappings_count, "%d",
 		       UNICODE_NORMALIZATION_DECORATOR);
 
-  PRINT_NUM_ARRAY_TO_C_FILE (fp, "unicode_mapping_index", "int", "%d", MAX_UNICODE_CHARS, norm->unicode_mapping_index,
-			     UNICODE_NORMALIZATION_DECORATOR);
-  PRINT_NUM_ARRAY_TO_C_FILE (fp, "list_full_decomp", "int", "%d", MAX_UNICODE_CHARS, norm->list_full_decomp,
-			     UNICODE_NORMALIZATION_DECORATOR);
+  save_num_array_to_C_file (files, "unicode_mapping_index", "int", MAX_UNICODE_CHARS, norm->unicode_mapping_index,
+			    UNICODE_NORMALIZATION_DECORATOR);
+  save_num_array_to_C_file (files, "list_full_decomp", "int", MAX_UNICODE_CHARS, norm->list_full_decomp,
+			    UNICODE_NORMALIZATION_DECORATOR);
 
   fprintf (fp, "" DLL_EXPORT_PREFIX "const UNICODE_MAPPING unicode_mappings_%s[] = {", UNICODE_NORMALIZATION_DECORATOR);
   for (i = 0; i < norm->unicode_mappings_count; i++)
