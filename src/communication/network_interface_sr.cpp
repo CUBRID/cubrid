@@ -2584,6 +2584,87 @@ sqst_server_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 }
 
 /*
+ * sqst_get_histograms - server handler: read the _db_histogram rows of the columns of a class, see
+ *			 xstats_get_histograms ()
+ */
+void
+sqst_get_histograms (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OID class_oid;
+  BTID btid;
+  ATTR_ID attr_ids[STATS_HISTOGRAM_N_VALUES];
+  DB_VALUE *keys = NULL;
+  char *ptr, *buffer = NULL;
+  int n_keys = 0, n_unpacked = 0, length = 0, i;
+  int error = NO_ERROR;
+  OR_ALIGNED_BUF (2 * OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (!net_check_request_remaining (request, reqlen, request,
+				    OR_OID_SIZE + OR_BTID_ALIGNED_SIZE + OR_INT_SIZE * (STATS_HISTOGRAM_N_VALUES + 1)))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  ptr = or_unpack_oid (request, &class_oid);
+  ptr = or_unpack_btid (ptr, &btid);
+  for (i = 0; i < STATS_HISTOGRAM_N_VALUES; i++)
+    {
+      int attr_id;
+
+      ptr = or_unpack_int (ptr, &attr_id);
+      attr_ids[i] = (ATTR_ID) attr_id;
+    }
+  ptr = or_unpack_int (ptr, &n_keys);
+  if (n_keys <= 0 || !net_check_request_count (request, reqlen, ptr, n_keys, INT_MAX, OR_INT_SIZE, 1))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  keys = (DB_VALUE *) db_private_alloc (thread_p, n_keys * sizeof (DB_VALUE));
+  if (keys == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  else
+    {
+      for (n_unpacked = 0; n_unpacked < n_keys; n_unpacked++)
+	{
+	  ptr = or_unpack_db_value (ptr, &keys[n_unpacked]);
+	}
+      error = xstats_get_histograms (thread_p, &class_oid, &btid, keys, n_keys, attr_ids, &buffer, &length);
+    }
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  if (keys != NULL)
+    {
+      for (i = 0; i < n_unpacked; i++)
+	{
+	  pr_clear_value (&keys[i]);
+	}
+      db_private_free (thread_p, keys);
+    }
+
+  ptr = or_pack_int (reply, length);
+  (void) or_pack_int (ptr, error);
+
+  auto deleter = [buffer]() noexcept
+  {
+    if (buffer != NULL)
+      {
+	free (buffer);
+      }
+  };
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), buffer, length,
+				     std::move (deleter));
+}
+
+/*
  * sqst_histogram_build_by_reservoir - server handler: build a column histogram by a
  *   single full heap scan + reservoir sampling, returning the blob + exact null frequency.
  */

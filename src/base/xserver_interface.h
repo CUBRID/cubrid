@@ -208,6 +208,8 @@ extern int xehash_destroy (THREAD_ENTRY * thread_p, EHID * ehid);
 
 extern char *xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id, unsigned int timestamp,
 						int *length);
+extern int xstats_get_histograms (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid, DB_VALUE * keys, int n_keys,
+				  const ATTR_ID * attr_ids, char **buffer, int *length);
 extern int xstats_update_statistics (THREAD_ENTRY * thread_p, OID * classoid, bool with_fullscan,
 				     CLASS_ATTR_NDV * class_attr_ndv);
 

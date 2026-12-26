@@ -133,6 +133,14 @@ struct hist_stats
 
 #define STATS_CLASS_TIME_STAMP(stats) ((stats) != NULL ? (stats)->time_stamp : 0)
 
+/* the columns of _db_histogram one QST_GET_HISTOGRAMS request reads of each row, in this order */
+enum
+{
+  STATS_HISTOGRAM_NULL_FREQUENCY,
+  STATS_HISTOGRAM_VALUES,
+  STATS_HISTOGRAM_N_VALUES
+};
+
 /* Statistical Information about the attribute NDV */
 typedef struct attr_ndv ATTR_NDV;
 struct attr_ndv

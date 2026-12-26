@@ -3819,6 +3819,10 @@ obj_make_key_value (DB_VALUE * key, const DB_VALUE * values[], int size)
   return key;
 }
 
+static int make_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VALUE * values[], int n_keys,
+			      SM_CLASS ** class_p, BTID * btid, DB_VALUE ** keys_p);
+static void free_catalog_keys (DB_VALUE * keys, int n_keys);
+
 /*
  * obj_find_multi_attr_internal - Work function of obj_find_multi_attr (),
  *                                obj_find_multi_attr_catalog () and
@@ -4053,9 +4057,11 @@ obj_find_multi_attr (MOP op, int size, const char *attr_names[], const DB_VALUE 
  *       reads under its own catalog read snapshot: the rows committed when it
  *       runs plus this transaction's own changes, with the transaction
  *       snapshot left alone. A copy this transaction locked or changed is read
- *       from the workspace instead. It is for the optimizer's histograms and
- *       for the _db_class and _db_attribute rows a sensitivity label refers
- *       to; the returned object must not be used as the base of an update.
+ *       from the workspace instead. It is for the check whether a column has a
+ *       histogram and for the _db_class and _db_attribute rows a sensitivity
+ *       label refers to; the returned object must not be used as the base of
+ *       an update. The optimizer reads the histograms of all the columns of a
+ *       table together (obj_get_histograms ()).
  *       _db_histogram is the one class btree_find_unique_internal () looks up
  *       under a catalog read snapshot; it looks up the other two without a
  *       lock in their dirty version, which the class lock of the DDL that
@@ -4091,44 +4097,34 @@ obj_find_multi_attr_for_update (MOP op, int size, const char *attr_names[], cons
 }
 
 /*
- * obj_count_catalog_keys - count the keys of a list that a unique index of a catalog class has, with one request
- *                          to the server for the whole list
+ * make_catalog_keys () - make the keys of a unique index of a catalog class for a list of lookups in one request
  *   return : error code
  *   op(in): class pointer
  *   size(in): number of attributes of the unique index
  *   attr_names(in): array of the attribute names of the unique index
  *   values(in): n_keys * size values, the values of one key after those of another
- *   n_keys(in): number of keys to look for
- *   n_found(out): number of the keys found
+ *   n_keys(in): number of keys
+ *   class_p(out): the class structure of op
+ *   btid(out): the unique index
+ *   keys_p(out): n_keys keys, to free with free_catalog_keys (); NULL after an error
  *
- * Note: a caller that looked each key up on its own sent the server a request per key even when no key was there
- *       (CBRD-28750: DROP TABLE of a table of 100 columns and 32 partitions sent about 3,300 requests, for no
- *       row). This is the lookup of obj_find_multi_attr_catalog () for many keys: S_SELECT, without a lock, under
- *       a catalog read snapshot. It neither fetches nor locks the instances and does not tell which keys were
- *       found: a caller that changes them looks them up one by one, with their own locks, when the count is not 0.
- *       No partition pruning is done: it is meant for catalog classes such as _db_histogram.
+ * Note: the changed instances of the class are flushed, so that the server finds them.
  */
-int
-obj_count_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VALUE * values[], int n_keys, int *n_found)
+static int
+make_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VALUE * values[], int n_keys,
+		   SM_CLASS ** class_p, BTID * btid, DB_VALUE ** keys_p)
 {
   int error = NO_ERROR;
   SM_CLASS_CONSTRAINT *cons;
   SM_ATTRIBUTE **attp;
   const char **namep;
   SM_CLASS *class_ = NULL;
-  BTID *btids = NULL;
   DB_VALUE *keys = NULL;
-  OID *found_oids = NULL;
-  int found_count = 0;
   int n_made = 0;
   int i, k;
-  BTREE_SEARCH result;
 
-  if (n_found != NULL)
-    {
-      *n_found = 0;
-    }
-  if (op == NULL || attr_names == NULL || values == NULL || size < 1 || n_keys < 1 || n_found == NULL)
+  *keys_p = NULL;
+  if (op == NULL || attr_names == NULL || values == NULL || size < 1 || n_keys < 1)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       return ER_OBJ_INVALID_ARGUMENTS;
@@ -4175,13 +4171,11 @@ obj_count_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VAL
       return ER_OBJ_INVALID_ARGUMENTS;
     }
 
-  btids = (BTID *) malloc (n_keys * sizeof (BTID));
   keys = (DB_VALUE *) malloc (n_keys * sizeof (DB_VALUE));
-  if (btids == NULL || keys == NULL)
+  if (keys == NULL)
     {
-      error = ER_OUT_OF_VIRTUAL_MEMORY;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) n_keys * (sizeof (BTID) + sizeof (DB_VALUE)));
-      goto end;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) n_keys * sizeof (DB_VALUE));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
   for (k = 0; k < n_keys; k++)
@@ -4195,7 +4189,7 @@ obj_count_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VAL
 	    {
 	      error = ER_OBJ_INVALID_ARGUMENTS;
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-	      goto end;
+	      goto error_exit;
 	    }
 	  /* a temporary OID has no key in the index yet: flush it as obj_find_multi_attr_internal () does */
 	  if (DB_VALUE_TYPE (key_values[i]) == DB_TYPE_OBJECT)
@@ -4205,24 +4199,104 @@ obj_count_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VAL
 		{
 		  error = ER_OBJ_INVALID_ARGUMENTS;
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-		  goto end;
+		  goto error_exit;
 		}
 	      else if (temp_oid_result == TEMPOID_FLUSH_FAIL)
 		{
 		  ASSERT_ERROR_AND_SET (error);
-		  goto end;
+		  goto error_exit;
 		}
 	    }
 	}
 
-      BTID_COPY (&btids[k], &cons->index_btid);
       db_make_null (&keys[k]);
       error = do_create_midxkey_from_values (key_values, size, cons, &keys[k]);
       if (error != NO_ERROR)
 	{
-	  goto end;
+	  goto error_exit;
 	}
       n_made++;
+    }
+
+  BTID_COPY (btid, &cons->index_btid);
+  *class_p = class_;
+  *keys_p = keys;
+  return NO_ERROR;
+
+error_exit:
+  free_catalog_keys (keys, n_made);
+  return error;
+}
+
+/*
+ * free_catalog_keys () - free the keys make_catalog_keys () made
+ */
+static void
+free_catalog_keys (DB_VALUE * keys, int n_keys)
+{
+  int k;
+
+  for (k = 0; k < n_keys; k++)
+    {
+      db_value_clear (&keys[k]);
+    }
+  free (keys);
+}
+
+/*
+ * obj_count_catalog_keys - count the keys of a list that a unique index of a catalog class has, with one request
+ *                          to the server for the whole list
+ *   return : error code
+ *   op(in): class pointer
+ *   size(in): number of attributes of the unique index
+ *   attr_names(in): array of the attribute names of the unique index
+ *   values(in): n_keys * size values, the values of one key after those of another
+ *   n_keys(in): number of keys to look for
+ *   n_found(out): number of the keys found
+ *
+ * Note: a caller that looked each key up on its own sent the server a request per key even when no key was there
+ *       (CBRD-28750: DROP TABLE of a table of 100 columns and 32 partitions sent about 3,300 requests, for no
+ *       row). This is the lookup of obj_find_multi_attr_catalog () for many keys: S_SELECT, without a lock, under
+ *       a catalog read snapshot. It neither fetches nor locks the instances and does not tell which keys were
+ *       found: a caller that changes them looks them up one by one, with their own locks, when the count is not 0.
+ *       No partition pruning is done: it is meant for catalog classes such as _db_histogram.
+ */
+int
+obj_count_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VALUE * values[], int n_keys, int *n_found)
+{
+  int error = NO_ERROR;
+  SM_CLASS *class_ = NULL;
+  BTID btid;
+  BTID *btids = NULL;
+  DB_VALUE *keys = NULL;
+  OID *found_oids = NULL;
+  int found_count = 0;
+  int k;
+  BTREE_SEARCH result;
+
+  if (n_found == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+  *n_found = 0;
+
+  error = make_catalog_keys (op, size, attr_names, values, n_keys, &class_, &btid, &keys);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  btids = (BTID *) malloc (n_keys * sizeof (BTID));
+  if (btids == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) n_keys * sizeof (BTID));
+      goto end;
+    }
+  for (k = 0; k < n_keys; k++)
+    {
+      BTID_COPY (&btids[k], &btid);
     }
 
   result =
@@ -4239,14 +4313,7 @@ obj_count_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VAL
     }
 
 end:
-  for (k = 0; k < n_made; k++)
-    {
-      db_value_clear (&keys[k]);
-    }
-  if (keys != NULL)
-    {
-      free_and_init (keys);
-    }
+  free_catalog_keys (keys, n_keys);
   if (btids != NULL)
     {
       free_and_init (btids);
@@ -4256,6 +4323,68 @@ end:
       free_and_init (found_oids);
     }
 
+  return error;
+}
+
+/*
+ * obj_get_histograms - read the _db_histogram rows of a list of columns with one request to the server
+ *   return : error code
+ *   op(in): _db_histogram
+ *   values(in): n_keys * 2 values: the class and the column name of each row to read
+ *   n_keys(in): number of rows to read
+ *   found(out): for each key, 1 if it has a row, 0 if not
+ *   histograms(out): STATS_HISTOGRAM_N_VALUES values for each key; the caller clears them, after an error too
+ *
+ * Note: the lookup and the read of obj_find_multi_attr_catalog () for many keys: without a lock, under a catalog read
+ *       snapshot. The rows do not become objects of the workspace.
+ */
+int
+obj_get_histograms (MOP op, const DB_VALUE * values[], int n_keys, int *found, DB_VALUE * histograms)
+{
+  static const char *key_names[] = { "class_of", "key_attr" };
+  int error = NO_ERROR;
+  SM_CLASS *class_ = NULL;
+  SM_ATTRIBUTE *null_frequency, *histogram_values;
+  int attr_ids[STATS_HISTOGRAM_N_VALUES];
+  BTID btid;
+  DB_VALUE *keys = NULL;
+  int i;
+
+  for (i = 0; i < n_keys * STATS_HISTOGRAM_N_VALUES; i++)
+    {
+      db_make_null (&histograms[i]);
+    }
+
+  /* the server reads the rows, so a row this transaction changed must be there; make_catalog_keys () does not flush
+   * in this mode */
+  if (TM_TRAN_ASYNC_WS () && sm_flush_objects (op) != NO_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  error = make_catalog_keys (op, 2, key_names, values, n_keys, &class_, &btid, &keys);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  assert (strcmp (sm_ch_name ((MOBJ) class_), CT_HISTOGRAM_NAME) == 0);
+
+  null_frequency = classobj_find_attribute (class_, "null_frequency", 0);
+  histogram_values = classobj_find_attribute (class_, "histogram_values", 0);
+  if (null_frequency == NULL || histogram_values == NULL)
+    {
+      error = ER_BO_MISSING_OR_INVALID_CATALOG;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+    }
+  else
+    {
+      attr_ids[STATS_HISTOGRAM_NULL_FREQUENCY] = null_frequency->id;
+      attr_ids[STATS_HISTOGRAM_VALUES] = histogram_values->id;
+      error = stats_get_histograms_from_server (ws_oid (op), &btid, keys, n_keys, attr_ids, found, histograms);
+    }
+
+  free_catalog_keys (keys, n_keys);
   return error;
 }
 

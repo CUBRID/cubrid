@@ -34,11 +34,14 @@
 #include "heap_file.h"
 #include "histogram_sampler_sr.hpp"
 #include "boot_sr.h"
+#include "log_impl.h"
+#include "mvcc.h"
 #include "partition_sr.h"
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "thread_entry.hpp"
 #include "system_parameter.h"
+#include "xserver_interface.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -974,6 +977,194 @@ stats_compare_data (DB_DATA * data1_p, DB_DATA * data2_p, DB_TYPE type)
   return (status);
 }
 #endif
+
+/*
+ * xstats_get_histograms () - read the _db_histogram rows of a list of keys
+ *   return: NO_ERROR or an error code
+ *   class_oid(in): _db_histogram. The client names it: the class OIDs the server caches (oid.c) are not known yet while
+ *		    createdb runs
+ *   btid(in): its unique index on (class_of, key_attr)
+ *   keys(in): n_keys keys of that index, one for each column of a class
+ *   n_keys(in):
+ *   attr_ids(in): the STATS_HISTOGRAM_N_VALUES columns to read
+ *   buffer(out): malloc'ed; for each key whether it has a row (int), and the values of the row if it has
+ *   length(out): length of buffer
+ *
+ * Note: no lock is taken, so a compilation does not wait for an UPDATE STATISTICS that has not committed. The keys are
+ *	 looked up first, each under its own catalog read snapshot as btree_find_unique_internal () does for this class;
+ *	 the rows are then read under one, so the histograms of a table are of one point in time. A row that is gone by
+ *	 then counts as none.
+ */
+int
+xstats_get_histograms (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid, DB_VALUE * keys, int n_keys,
+		       const ATTR_ID * attr_ids, char **buffer, int *length)
+{
+  HFID hfid;
+  OID *oids = NULL;
+  HEAP_SCANCACHE scan_cache;
+  HEAP_CACHE_ATTRINFO attr_info;
+  MVCC_SNAPSHOT catalog_snapshot;
+  MVCC_SNAPSHOT dirty_snapshot;
+  MVCC_SNAPSHOT *snapshot = NULL;
+  bool holds_vacuum = false;
+  bool is_scan_started = false;
+  bool is_attrinfo_started = false;
+  char *area = NULL;
+  int area_size = 0, used = 0;
+  int n_found = 0;
+  int i, k;
+  int error = NO_ERROR;
+
+  *buffer = NULL;
+  *length = 0;
+
+  error = heap_get_class_hfid (thread_p, class_oid, &hfid, NULL);
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error;
+    }
+
+  oids = (OID *) db_private_alloc (thread_p, n_keys * sizeof (OID));
+  if (oids == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  for (i = 0; i < n_keys; i++)
+    {
+      BTREE_SEARCH found = xbtree_find_unique (thread_p, btid, S_SELECT, &keys[i], class_oid, &oids[i], false);
+
+      if (found == BTREE_ERROR_OCCURRED)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto cleanup;
+	}
+      if (found == BTREE_KEY_FOUND)
+	{
+	  n_found++;
+	}
+      else
+	{
+	  OID_SET_NULL (&oids[i]);
+	}
+    }
+
+  /* a table without histograms, one never analyzed for example, has no row to read */
+  if (n_found > 0)
+    {
+      snapshot = logtb_get_catalog_read_snapshot (thread_p, &catalog_snapshot, &holds_vacuum);
+      assert (snapshot != NULL);
+      if (snapshot == NULL)
+	{
+	  /* a system transaction gets none: read as btree_find_unique_internal () does then */
+	  dirty_snapshot.snapshot_fnc = mvcc_satisfies_dirty;
+	  snapshot = &dirty_snapshot;
+	}
+
+      error = heap_scancache_start (thread_p, &scan_cache, &hfid, class_oid, true, snapshot);
+      if (error != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      is_scan_started = true;
+
+      error = heap_attrinfo_start (thread_p, class_oid, STATS_HISTOGRAM_N_VALUES, attr_ids, &attr_info);
+      if (error != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      is_attrinfo_started = true;
+    }
+
+  for (i = 0; i < n_keys; i++)
+    {
+      RECDES recdes = RECDES_INITIALIZER;
+      SCAN_CODE scan = S_DOESNT_EXIST;
+      DB_VALUE *values[STATS_HISTOGRAM_N_VALUES] = { NULL, NULL };
+      int needed = OR_INT_SIZE;
+      char *ptr;
+
+      if (!OID_ISNULL (&oids[i]))
+	{
+	  scan = heap_get_visible_version (thread_p, &oids[i], class_oid, &recdes, &scan_cache, PEEK, NULL_CHN,
+					   HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+	  if (scan == S_SUCCESS)
+	    {
+	      error = heap_attrinfo_read_dbvalues (thread_p, &oids[i], &recdes, &attr_info);
+	      if (error != NO_ERROR)
+		{
+		  goto cleanup;
+		}
+	      for (k = 0; k < STATS_HISTOGRAM_N_VALUES; k++)
+		{
+		  values[k] = heap_attrinfo_access (attr_ids[k], &attr_info);
+		  if (values[k] == NULL)
+		    {
+		      ASSERT_ERROR_AND_SET (error);
+		      goto cleanup;
+		    }
+		  needed += OR_VALUE_ALIGNED_SIZE (values[k]);
+		}
+	    }
+	  else if (scan == S_ERROR)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      goto cleanup;
+	    }
+	}
+
+      if (used + (int) MAX_ALIGNMENT + needed > area_size)
+	{
+	  int new_size = MAX (2 * area_size, used + (int) MAX_ALIGNMENT + needed + (n_keys - i) * OR_INT_SIZE);
+	  char *new_area = (char *) realloc (area, new_size);
+
+	  if (new_area == NULL)
+	    {
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) new_size);
+	      goto cleanup;
+	    }
+	  /* what the packing skips for alignment is sent too */
+	  memset (new_area + used, 0, new_size - used);
+	  area = new_area;
+	  area_size = new_size;
+	}
+
+      ptr = or_pack_int (PTR_ALIGN (area + used, INT_ALIGNMENT), scan == S_SUCCESS ? 1 : 0);
+      if (scan == S_SUCCESS)
+	{
+	  for (k = 0; k < STATS_HISTOGRAM_N_VALUES; k++)
+	    {
+	      ptr = or_pack_value (ptr, values[k]);
+	    }
+	}
+      used = CAST_BUFLEN (ptr - area);
+    }
+
+  *buffer = area;
+  *length = used;
+  area = NULL;
+
+cleanup:
+  if (is_attrinfo_started)
+    {
+      heap_attrinfo_end (thread_p, &attr_info);
+    }
+  if (is_scan_started)
+    {
+      (void) heap_scancache_end (thread_p, &scan_cache);
+    }
+  if (holds_vacuum)
+    {
+      logtb_release_catalog_read_snapshot (thread_p, &catalog_snapshot);
+    }
+  if (area != NULL)
+    {
+      free (area);
+    }
+  db_private_free (thread_p, oids);
+  return error;
+}
 
 /*
  * stats_get_time_stamp () - returns the current system time
