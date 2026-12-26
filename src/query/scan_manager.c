@@ -3019,6 +3019,29 @@ scan_open_class_attr_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 }
 
 /*
+ * scan_init_closed_index_scan () - set what an index scan is opened with later, on one partition after another
+ *   return: void
+ *   scan_id(out): Scan identifier, left closed
+ *   others(in): see scan_open_index_scan ()
+ *
+ * Note: qexec_init_next_partition () reads them from the scan of the partition before.
+ */
+void
+scan_init_closed_index_scan (SCAN_ID * scan_id, bool mvcc_select_lock_needed, bool upddel_target_scan,
+			     bool click_counter_scan, SCAN_OPERATION_TYPE scan_op_type, int fixed, int grouped,
+			     QPROC_SINGLE_FETCH single_fetch, DB_VALUE * join_dbval, val_list_node * val_list,
+			     VAL_DESCR * vd, bool iscan_oid_order)
+{
+  scan_id->type = S_INDX_SCAN;
+  scan_init_scan_id (scan_id, mvcc_select_lock_needed, scan_op_type, fixed, grouped, single_fetch, join_dbval, val_list,
+		     vd);
+  scan_id->upddel_target_scan = upddel_target_scan;
+  scan_id->click_counter_scan = click_counter_scan;
+  scan_id->status = S_CLOSED;
+  scan_id->s.isid.iscan_oid_order = iscan_oid_order;
+}
+
+/*
  * scan_get_index_root_info () - B-tree data of an index, read from its root page unless the plan keeps it
  *   return: NO_ERROR, or error code
  *   thread_p(in):

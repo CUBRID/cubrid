@@ -1498,6 +1498,13 @@ typedef struct _ha_config
 #define LOAD_REPARTITIONING_S                   11828
 #define LOAD_REPARTITIONING_L                   "repartitioning"
 
+/*
+ * A line of a schema, index or trigger file of unloaddb that has BLOB or CLOB in it: they are the types stored in the
+ * database. A file of a version before CBRD-26929 does not have the line, and loaddb reads its BLOB and CLOB, which were
+ * stored in external files, as BFILE and CFILE.
+ */
+#define UNLOADDB_INTERNAL_LOB_MARK              "-- !INTERNAL_LOB!"
+
 /* unloaddb option list */
 #define UNLOAD_INPUT_CLASS_FILE_S               'i'
 #define UNLOAD_INPUT_CLASS_FILE_L               "input-class-file"

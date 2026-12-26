@@ -18326,6 +18326,121 @@ pt_trigger_text_depends_on_parameters (const PT_STATIC_SQL_EDIT_LIST * list)
 }
 
 /*
+ * pt_external_lob_function_name () - the function of BFILE/CFILE that a function of BLOB/CLOB was before CBRD-26929
+ *   return: name of the function, or NULL if the name is not one of them
+ *   name(in):
+ *   length(in): length of the name
+ */
+const char *
+pt_external_lob_function_name (const char *name, int length)
+{
+  static const char *const names[][2] = {
+    {"bit_to_blob", "bit_to_bfile"},
+    {"blob_from_file", "bfile_from_file"},
+    {"blob_length", "bfile_length"},
+    {"blob_to_bit", "bfile_to_bit"},
+    {"char_to_blob", "char_to_bfile"},
+    {"char_to_clob", "char_to_cfile"},
+    {"clob_from_file", "cfile_from_file"},
+    {"clob_length", "cfile_length"},
+    {"clob_to_char", "cfile_to_char"}
+  };
+
+  for (size_t i = 0; i < sizeof (names) / sizeof (names[0]); i++)
+    {
+      if (pt_static_sql_token_equals (name, 0, length, names[i][0]))
+	{
+	  return names[i][1];
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * pt_text_with_external_lob_names () - the text of a PL/CSQL block with BLOB, CLOB and their functions as BFILE, CFILE
+ *                                      and theirs (see read_blob_clob_as_external)
+ *   return: the text, or NULL if out of memory
+ *   parser(in):
+ *   text(in):
+ *
+ * Note: only a call of a function and the type of a CAST are changed. A string literal is not, even when it is a
+ *       dynamic SQL.
+ */
+char *
+pt_text_with_external_lob_names (PARSER_CONTEXT * parser, const char *text)
+{
+  PT_STATIC_SQL_EDIT_LIST list;
+  char *result, *p;
+  int i, copied = 0;
+
+  /* the lexical options are those of the lexer of PL/CSQL */
+  memset (&list, 0, sizeof (list));
+  list.text = text;
+  list.text_len = (int) strlen (text);
+  list.backslash_escapes = false;
+  list.ansi_quotes = true;
+
+  if (!pt_static_sql_tokenize (parser, &list))
+    {
+      return NULL;
+    }
+
+  /* a name gets longer by one character */
+  result = (char *) parser_alloc (parser, list.text_len + list.token_count + 1);
+  if (result == NULL)
+    {
+      return NULL;
+    }
+
+  p = result;
+  for (i = 0; i < list.token_count; i++)
+    {
+      const PT_STATIC_SQL_TOKEN *token = &list.tokens[i];
+      const char *name = NULL;
+
+      if (token->kind == PT_SS_TOKEN_PUNCT || text[token->start] == '\'')
+	{
+	  continue;
+	}
+
+      if (pt_static_sql_token_is (&list, i + 1, '('))
+	{
+	  if (!pt_static_sql_token_is (&list, i - 1, '.'))
+	    {
+	      name = pt_external_lob_function_name (text + token->start, token->end - token->start);
+	    }
+	}
+      else if (token->kind == PT_SS_TOKEN_IDENT && pt_static_sql_token_is (&list, i + 1, ')')
+	       && i > 0 && token[-1].kind == PT_SS_TOKEN_IDENT
+	       && pt_static_sql_token_equals (text, token[-1].start, token[-1].end, "as"))
+	{
+	  if (pt_static_sql_token_equals (text, token->start, token->end, "blob"))
+	    {
+	      name = "bfile";
+	    }
+	  else if (pt_static_sql_token_equals (text, token->start, token->end, "clob"))
+	    {
+	      name = "cfile";
+	    }
+	}
+
+      if (name != NULL)
+	{
+	  memcpy (p, text + copied, token->start - copied);
+	  p += token->start - copied;
+	  strcpy (p, name);
+	  p += strlen (name);
+	  copied = token->end;
+	  parser->flag.has_blob_clob_as_external = 1;
+	}
+    }
+  strcpy (p, text + copied);
+
+  return result;
+}
+
+/*
  * pt_trigger_text_as_written () - the text of a trigger condition or action as it is written,
  *                                 with each name that has an owner as [<owner>.<name>]
  *   return: the text, or NULL when the text printed from the tree is to be kept instead
