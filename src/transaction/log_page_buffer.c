@@ -11696,9 +11696,8 @@ logpb_fatal_error_internal (THREAD_ENTRY * thread_p, bool log_exit, bool need_fl
 
 #if defined(CUBRID_DEBUG)
   fprintf (stderr, "\n--->>>\n*** LOG FATAL ERROR *** file %s - line %d\n", file_name, lineno);
-  /* Print out remainder of message */
-  vfprintf (stderr, fmt, ap);
-  fprintf (stderr, "\n");
+  /* vsnprintf () above used up the arguments */
+  fprintf (stderr, "%s\n", msg);
 #else /* CUBRID_DEBUG */
   fprintf (stderr, "\n--->>>\n*** FATAL ERROR *** \n");
 #endif /* CUBRID_DEBUG */

@@ -42,9 +42,7 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 
-#if defined (__cplusplus)
 #include <cmath>
-#endif
 
 #include "dbtype.h"
 
