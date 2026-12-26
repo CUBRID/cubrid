@@ -12,6 +12,7 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 | `log_commit_batch/`, `log_prior_inflight/`, `memory_alloc/`, `monitor/`, `object_factory/`, `packing/`, `resource_tracker/`, `string_buffer/` | own `main` | `test_<module>` |
 | `thread/` | own `main` | `test_thread`, `test_thread_wakeup` |
 | `lockfree/` | own `main` | `test_lockfree_cqueue`, `test_lockfree_freelist`, `test_lockfree_hashmap` (`hashmap short`); run `test_lockfree hashmap functional` (the long form), `hashmap performance`, `adv_func` and `adv_perf` by hand |
+| `utility_map/` | own `main` | `test_utility_map_sa`, `test_utility_map_cs`, `test_utility_map_cs_mc` |
 | `oos/` | GoogleTest | per case, see [oos/AGENTS.md](oos/AGENTS.md) |
 | `system_catalog/` | GoogleTest | `test_catalog_record_gaps` with DB fixtures |
 

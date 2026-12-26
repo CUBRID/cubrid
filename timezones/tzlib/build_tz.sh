@@ -34,6 +34,7 @@ else
 	exit 1
 fi
 
+# timezones.c must be compiled as C: a C++ compiler does not export its const objects, which CUBRID finds by name
 SYS=`uname -s`
 if [ "x$SYS" = "xAIX" ]; then
 	GCC32="gcc -maix32"

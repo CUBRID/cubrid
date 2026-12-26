@@ -44,7 +44,9 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E make_directory tzlib
   COMMAND gen_timezone ${CMAKE_CURRENT_SOURCE_DIR}/tzdata tzlib/timezones.c
 )
-set_source_files_properties(tzlib/timezones.c PROPERTIES GENERATED true)
+# timezones.c must be compiled as C: tz_support.c finds its const objects with dlsym (), and in C++ a const object at
+# file scope has internal linkage, so the library would export none of them
+set_source_files_properties(tzlib/timezones.c PROPERTIES GENERATED true LANGUAGE C)
 
 # create library
 message (STATUS ".... cubrid_timezones lib")
