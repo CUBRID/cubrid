@@ -3045,6 +3045,8 @@ struct pt_name_info
 							 * a host variable after the alias resolution */
 #define PT_NAME_INFO_DBLINK_PLACEHOLDER 262144	/* the column a DBLink spec is given when the statement references none of
 						 * the remote table's columns. no name in the statement binds to it */
+#define PT_NAME_INFO_GROUP_HAVING_ALIAS 524288	/* name in group by/having/order by with the same name as an alias of
+						 * the select list. it is not looked for in the scopes of outer queries */
 
   int flag;
 #define PT_NAME_INFO_IS_FLAGED(e, f)    ((e)->info.name.flag & (int) (f))
