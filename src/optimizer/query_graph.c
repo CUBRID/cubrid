@@ -1543,28 +1543,44 @@ qo_add_node (PT_NODE * entity, QO_ENV * env)
     }
   else
     {
+      PT_NODE *query = NULL, *cte;
+
       QO_NODE_NCARD (node) = 5;	/* just guess */
       QO_NODE_TCARD (node) = 1;	/* just guess */
 
-      /* recalculate derived table size */
       if (PT_SPEC_IS_DERIVED (entity))
+	{
+	  query = entity->info.spec.derived_table;
+	}
+      else if (PT_SPEC_IS_CTE (entity))
+	{
+	  /* a CTE that has a recursive part keeps the guess */
+	  cte = entity->info.spec.cte_pointer->info.pointer.node;
+	  if (cte->info.cte.recursive_part == NULL)
+	    {
+	      query = cte->info.cte.non_recursive_part;
+	    }
+	}
+
+      /* recalculate derived table or CTE size */
+      if (query != NULL)
 	{
 	  XASL_NODE *xasl;
 	  DB_BIGINT limit_val = 0;
 
-	  switch (entity->info.spec.derived_table->node_type)
+	  switch (query->node_type)
 	    {
 	    case PT_SELECT:
 	    case PT_UNION:
 	    case PT_DIFFERENCE:
 	    case PT_INTERSECTION:
-	      xasl = (XASL_NODE *) entity->info.spec.derived_table->info.query.xasl;
+	      xasl = (XASL_NODE *) query->info.query.xasl;
 	      if (xasl)
 		{
 		  QO_NODE_NCARD (node) = (unsigned long) xasl->cardinality;
 
 		  /* check limit value */
-		  limit_val = pt_get_query_limit_from_query (env->parser, entity->info.spec.derived_table);
+		  limit_val = pt_get_query_limit_from_query (env->parser, query);
 		  if (limit_val > 0 && (unsigned long) limit_val < QO_NODE_NCARD (node))
 		    {
 		      QO_NODE_NCARD (node) = (unsigned long) limit_val;
