@@ -197,6 +197,7 @@ extern bool qo_plan_skip_groupby (QO_PLAN * plan);
  * lose at 1 row per group, tie at 2-3 and win from 5 */
 #define QO_PARALLEL_GROUPBY_SKIP_MIN_ROWS_PER_GROUP 3.0
 
+extern bool qo_hjoin_should_swap (QO_PLAN * plan);
 extern double qo_groupby_skip_rows_per_group (QO_PLAN * plan, PT_NODE * select);
 extern bool qo_is_index_covering_scan (QO_PLAN * plan);
 extern bool qo_is_index_iss_scan (QO_PLAN * plan);

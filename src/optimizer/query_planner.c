@@ -445,6 +445,7 @@ static bool qo_plan_runs_parallel (QO_PLAN * plan);
 static QO_PARALLEL_MARK qo_plan_child_parallel_mark (QO_PLAN * parent, QO_PLAN * child);
 static double qo_parallel_cost_divisor (QO_PLAN * join);
 static double qo_join_input_factor (QO_PLAN * input, double divisor);
+static bool qo_nl_workers_hash_inner (QO_PLAN * join);
 static QO_PLAN_COMPARE_RESULT qo_plan_cmp (QO_PLAN *, QO_PLAN *);
 static QO_PLAN_COMPARE_RESULT qo_plan_cmp_parallel_drive (QO_PLAN *, QO_PLAN *, QO_PLAN_COMPARE_RESULT);
 static QO_PLAN *qo_find_best_parallel_driving_plan_on_info (QO_INFO *);
@@ -1952,8 +1953,8 @@ qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double
  *   projected_size(in): the size of a row of the derived table
  *
  * Note: costed as qo_sort_cost () writes a list file, qo_nljoin_cost () scans it for each outer row and
- *   qo_hjoin_cost () builds on it, without the partitions of a hash join larger than memory.  Keep it in sync with
- *   them.
+ *   qo_hjoin_cost () builds on it, without the hash tables of a parallel nested loop's workers and the partitions of
+ *   a hash join larger than memory.  Keep it in sync with them.
  */
 static double
 qo_plan_compute_derived_join_cost (double outer_cardinality, double derived_cardinality, int projected_size)
@@ -8676,6 +8677,60 @@ qo_nl_outer_key_ndv (QO_PLAN * planp, QO_NODE * inner_node, double rows)
 }
 
 /*
+ * qo_nl_workers_hash_inner () - does each worker of a parallel nested loop build a hash table of the inner rows?
+ *   return: true if the executor splits the driving scan of the chain among workers and looks the inner up in a hash
+ *	     table built from a list file (check_hash_list_scan ())
+ *   join(in): the nested loop
+ *
+ * Note: only the result of a subquery is hashed: a CTE scan gets no hash key, and a subquery that reads the outer
+ *	 rows has no result yet when its scan is opened. The workers build their tables however few rows the driving
+ *	 scan returns, so this does not follow parallel_driven. A hash join hands its rows to the chain as it probes, so
+ *	 its probe input drives the chain. NO_PARALLEL_HASH_JOIN is taken as no: the hash join to compare with then reads
+ *	 its inputs serially, which its cost does not tell.
+ */
+static bool
+qo_nl_workers_hash_inner (QO_PLAN * join)
+{
+  QO_PLAN *inner = join->plan_un.join.inner;
+  QO_PLAN *driving = join->plan_un.join.outer;
+  QO_NODE *node;
+
+  if (!qo_is_seq_scan (inner))
+    {
+      return false;
+    }
+
+  node = inner->plan_un.scan.node;
+  if (!PT_SPEC_IS_DERIVED (QO_NODE_ENTITY_SPEC (node))
+      || QO_NODE_ENTITY_SPEC (node)->info.spec.derived_table_type != PT_IS_SUBQUERY
+      || !bitset_is_empty (&(QO_NODE_DEP_SET (node))))
+    {
+      return false;
+    }
+
+  if (!qo_can_hash_terms (join->info->env, &(join->plan_un.join.hash_terms))
+      || (qo_plan_select_hint (join) & (PT_HINT_NO_HASH_LIST_SCAN | PT_HINT_NO_PARALLEL_HASH_JOIN))
+      || prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE) == 0)
+    {
+      return false;
+    }
+
+  while (driving->plan_type == QO_PLANTYPE_JOIN && driving->plan_un.join.join_method != QO_JOINMETHOD_MERGE_JOIN)
+    {
+      if (driving->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN && qo_hjoin_should_swap (driving))
+	{
+	  driving = driving->plan_un.join.inner;
+	}
+      else
+	{
+	  driving = driving->plan_un.join.outer;
+	}
+    }
+
+  return driving->plan_type == QO_PLANTYPE_SCAN ? qo_scan_runs_parallel (driving) : qo_plan_drives_parallel (driving);
+}
+
+/*
  * qo_nljoin_cost () -
  *   return:
  *   planp(in):
@@ -8936,6 +8991,16 @@ qo_nljoin_cost (QO_PLAN * planp)
     {
       outer_cpu_cost /= divisor;
       outer_io_cost /= divisor;
+    }
+
+  /* each worker puts all the inner rows in a hash table of its own before its first probe: the build of a hash join
+   * (qo_hjoin_cost ()), once and not divided, as the workers build at the same time. A serial nested loop is left as
+   * it is: its inner is already charged a whole scan per outer row, though each only probes the table, and the build
+   * on top of that would favor rescanning a small heap instead */
+  if (divisor > 1.0 && qo_nl_workers_hash_inner (planp))
+    {
+      planp->fixed_cpu_cost += (double) QO_NODE_NCARD (inner->plan_un.scan.node) * QO_CPU_WEIGHT
+	* HJ_BUILD_CPU_OVERHEAD_FACTOR;
     }
 
   /* CPU and IO costs which are variable according to the join plan */
@@ -12305,6 +12370,7 @@ qo_find_best_nljoin_inner_plan_on_info (QO_PLAN * outer, QO_INFO * info, JOIN_TY
   temp->plan_un.join.join_type = join_type;	/* set nl-join type */
   temp->plan_un.join.join_method = QO_JOINMETHOD_NL_JOIN;
   temp->plan_un.join.outer = outer;	/* set outer */
+  bitset_init (&(temp->plan_un.join.hash_terms), info->env);
 
   temp->multi_range_opt_use = PLAN_MULTI_RANGE_OPT_NO;
 
