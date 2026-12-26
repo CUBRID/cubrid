@@ -551,6 +551,7 @@ static void mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
 static PT_NODE *mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *mq_rewrite_set_operands_with_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * query);
 static void mq_check_cte_inline_or_materialize (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *mq_check_removable_expr_for_cte (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 						 int *continue_walk);
@@ -8062,6 +8063,58 @@ exit_on_error:
 }
 
 /*
+ * mq_rewrite_set_operands_with_cte_as_derived () - keep the WITH clause of a set operand in a derived table
+ *   return: query, or NULL on error
+ *   parser(in):
+ *   query(in/out): the query spec of a view
+ *
+ * Note: The WITH clause of a set operand (e.g. a view spec printed as "(with ... (select ... union select ...))
+ *       except ...", see pt_print_set_operand ()) is lost when mq_substitute_subquery_in_statement () substitutes the
+ *       operands of the set operation into a statement one by one. Rewrite such an operand as a derived table, as
+ *       is done for the WITH clause of the query spec itself.
+ */
+static PT_NODE *
+mq_rewrite_set_operands_with_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE **arg, **args[2];
+  int i;
+
+  if (query == NULL
+      || (query->node_type != PT_UNION && query->node_type != PT_DIFFERENCE && query->node_type != PT_INTERSECTION))
+    {
+      return query;
+    }
+
+  args[0] = &query->info.query.q.union_.arg1;
+  args[1] = &query->info.query.q.union_.arg2;
+
+  for (i = 0; i < 2; i++)
+    {
+      arg = args[i];
+      if (*arg == NULL)
+	{
+	  continue;
+	}
+
+      if ((*arg)->info.query.with != NULL)
+	{
+	  *arg = mq_rewrite_query_as_derived (parser, *arg);
+	}
+      else
+	{
+	  *arg = mq_rewrite_set_operands_with_cte_as_derived (parser, *arg);
+	}
+
+      if (*arg == NULL)
+	{
+	  return NULL;
+	}
+    }
+
+  return query;
+}
+
+/*
  * mq_rewrite_cte_as_derived () -
  *   return:
  *   parser(in):
@@ -11219,6 +11272,14 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
       if (query_spec->info.query.with != NULL)
 	{
 	  query_spec = mq_rewrite_query_as_derived (parser, query_spec);
+	  if (query_spec == NULL)
+	    {
+	      return NULL;
+	    }
+	}
+      else
+	{
+	  query_spec = mq_rewrite_set_operands_with_cte_as_derived (parser, query_spec);
 	  if (query_spec == NULL)
 	    {
 	      return NULL;
