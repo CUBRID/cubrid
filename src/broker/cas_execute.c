@@ -2559,6 +2559,18 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
   hm_qresult_end (srv_handle, FALSE);
 
+  /* The result slots of the previous execution are rebuilt below: the array shrinks to one slot at the first
+   * statement and every slot that is not prepared is cleared.  Release their column information first, or it
+   * is lost on each execution of the handle.  The slot of a prepared first statement keeps the column
+   * information that ux_prepare () set and the client already holds. */
+  if (srv_handle->q_result != NULL)
+    {
+      for (i = (is_prepared == TRUE) ? 1 : 0; i < srv_handle->num_q_result; i++)
+	{
+	  hm_qresult_free_column_list_info (&(srv_handle->q_result[i]));
+	}
+    }
+
   if (is_prepared == TRUE)
     {
       session = (DB_SESSION *) srv_handle->session;
