@@ -364,21 +364,9 @@ stats_update_statistics_internal (THREAD_ENTRY * thread_p, OID * class_id_p, boo
 
       if (use_provided_ndv)
 	{
-	  /* exact row count rides along with the provided NDV (from the histogram full scan);
-	   * fall back to heap metadata only if it was not supplied */
-	  if (class_attr_ndv->total_rows > 0)
-	    {
-	      rs_total_rows = class_attr_ndv->total_rows;
-	    }
-	  else
-	    {
-	      int hp = 0, ha = 0;
-	      INT64 ho = 0;
-	      if (heap_get_num_objects (thread_p, &(cls_info_p->ci_hfid), &hp, &ho, &ha) == NO_ERROR)
-		{
-		  rs_total_rows = ho;
-		}
-	    }
+	  /* the row count rides along with the provided NDV: the scan that counted the one counted the other, so 0 is a
+	   * table without rows, not a missing count */
+	  rs_total_rows = class_attr_ndv->total_rows;
 	  cls_info_p->ci_tot_objects = rs_total_rows;
 	}
       else

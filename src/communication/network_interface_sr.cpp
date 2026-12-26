@@ -5093,7 +5093,7 @@ sqst_update_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
       ptr = or_unpack_int (ptr, &class_attr_ndv.attr_ndv[i].id);
       ptr = or_unpack_int64 (ptr, &class_attr_ndv.attr_ndv[i].ndv);
     }
-  /* the trailing sentinel entry's ndv carries the caller-provided exact row count (0 if none) */
+  /* the trailing sentinel entry's ndv carries the row count of the caller's scan */
   class_attr_ndv.total_rows = class_attr_ndv.attr_ndv[class_attr_ndv.attr_cnt].ndv;
   ptr = or_unpack_oid (ptr, &classoid);
   ptr = or_unpack_int (ptr, &with_fullscan);
