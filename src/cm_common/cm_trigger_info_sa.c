@@ -25,6 +25,8 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <errno.h>
 
 #if defined(WINDOWS)
 #include <winsock2.h>
@@ -53,6 +55,7 @@ main (int argc, char *argv[])
   DB_OBJLIST *trigger_list, *temp;
   DB_OBJECT *trigger_obj;
   int errcode;
+  char err_msg[1024];
 
   if (argc < 6)
     {
@@ -76,14 +79,16 @@ main (int argc, char *argv[])
   if (db_restart (argv[0], 0, dbname) < 0)
     {
       write_err_msg (errfile, (char *) db_error_string (1));
-      return 0;
+      return 1;
     }
 
   fp = fopen (outfile, "w+");
   if (fp == NULL)
     {
+      snprintf (err_msg, sizeof (err_msg), "Cannot open the result file. (%s)", strerror (errno));
+      write_err_msg (errfile, err_msg);
       db_shutdown ();
-      return 0;
+      return 1;
     }
 
   errcode = db_find_all_triggers (&trigger_list);
@@ -95,7 +100,7 @@ main (int argc, char *argv[])
 	{
 	  fclose (fp);
 	}
-      return 0;
+      return 1;
     }
 
   fprintf (fp, MSGFMT, "open", "triggerlist");
@@ -142,7 +147,6 @@ get_trigger_information (FILE * fp, DB_OBJECT * triggerobj)
   DB_TRIGGER_ACTION action_type;
   DB_TRIGGER_STATUS status;
   double priority;
-  char pri_string[10];
 
   trigger_name = action = comment = NULL;
 
@@ -245,6 +249,7 @@ get_trigger_information (FILE * fp, DB_OBJECT * triggerobj)
   db_trigger_condition (triggerobj, &condition);
   if (condition != NULL)
     {
+      replace_line_breaks (condition);
       fprintf (fp, MSGFMT, "condition", condition);
       db_string_free ((char *) condition);
     }
@@ -282,8 +287,7 @@ get_trigger_information (FILE * fp, DB_OBJECT * triggerobj)
 
   /* priority */
   db_trigger_priority (triggerobj, &priority);
-  sprintf (pri_string, "%4.5f", priority);
-  fprintf (fp, MSGFMT, "priority", pri_string);
+  fprintf (fp, "%s:%4.5f\n", "priority", priority);
 
   /* comment */
   db_trigger_comment (triggerobj, &comment);
@@ -300,7 +304,7 @@ get_trigger_information (FILE * fp, DB_OBJECT * triggerobj)
  *   value(in/out): the value to write, or NULL
  *
  * nv_readfrom () reads one name:value pair per line.
- * A PL/CSQL block action or a comment can have many lines.
+ * A condition, a PL/CSQL block action or a comment can have many lines.
  */
 static void
 replace_line_breaks (char *value)
