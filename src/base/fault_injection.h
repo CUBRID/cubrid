@@ -161,6 +161,12 @@ typedef enum
 							 * holds an UNREGISTER_SERVER job until the main thread stops
 							 * the monitor thread */
 
+  /* CDC */
+  FI_TEST_CDC_PRODUCER_PAUSE_WAIT_HOLD = 1300000,	/* hold the CDC producer right before it locks to wait in its
+							 * pause branch */
+  FI_TEST_CDC_PRODUCER_QUEUE_FULL_WAIT_HOLD = 1300001,	/* hold the CDC producer right before it locks to wait in
+							 * its queue-full branch */
+
   /* etc .... */
 
 } FI_TEST_CODE;

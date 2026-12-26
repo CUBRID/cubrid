@@ -12533,6 +12533,25 @@ error:
   return error;
 }
 
+#if !defined (NDEBUG)
+/*
+ * cdc_producer_fi_hold () - let a test hold the CDC producer right before it locks to wait, where a wakeup used to
+ *                           be lost (CBRD-28515)
+ */
+static void
+cdc_producer_fi_hold (cubthread::entry * thread_p, FI_TEST_CODE code)
+{
+  if (FI_INSERTED (code))
+    {
+      int hold_seconds = 10;
+
+      _er_log_debug (ARG_FILE_LINE, "CDC: fault injection %d holds the producer for %d seconds\n", (int) code,
+		     hold_seconds);
+      (void) FI_TEST_ARG (thread_p, code, &hold_seconds, FI_INIT_STATE);
+    }
+}
+#endif /* !NDEBUG */
+
 static void
 cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 {
@@ -12556,13 +12575,21 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	{
 	  cdc_log ("cdc_loginfo_producer_execute : cdc_Gl.producer.state is in CDC_PRODUCER_STATE_WAIT ");
 
-	  cdc_Gl.producer.state = CDC_PRODUCER_STATE_WAIT;
-
+	  /* Publish WAIT and re-check the request under the lock.  cdc_wakeup_producer () changes the request
+	   * under the same lock, so a wakeup sent between the request check above and the wait cannot be lost.
+	   * WAIT is published again on every round because the waker sets the state to RUN, and a new pause
+	   * request may arrive before this thread runs again. */
+#if !defined (NDEBUG)
+	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_PAUSE_WAIT_HOLD);
+#endif /* !NDEBUG */
 	  pthread_mutex_lock (&cdc_Gl.producer.lock);
-	  pthread_cond_wait (&cdc_Gl.producer.wait_cond, &cdc_Gl.producer.lock);
-	  pthread_mutex_unlock (&cdc_Gl.producer.lock);
-
+	  while (cdc_Gl.producer.request == CDC_REQUEST_PRODUCER_TO_WAIT)
+	    {
+	      cdc_Gl.producer.state = CDC_PRODUCER_STATE_WAIT;
+	      pthread_cond_wait (&cdc_Gl.producer.wait_cond, &cdc_Gl.producer.lock);
+	    }
 	  cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
+	  pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
 	  cdc_log ("cdc_loginfo_producer_execute : cdc_Gl.producer.state is in CDC_PRODUCER_STATE_RUN ");
 	  continue;
@@ -12572,15 +12599,27 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	{
 	  cdc_log ("cdc_loginfo_producer_execute : produced queue size is over the limit");
 
+	  unsigned int wakeup_seq;
+
+	  /* Take the wakeup sequence, publish WAIT and pause the consumer in one section under the lock.  Every
+	   * wakeup bumps the sequence under the same lock, so one sent after the sequence was taken cannot be lost
+	   * even when it comes before pthread_cond_wait (); one meant for an earlier wait only ends this wait
+	   * early. */
+#if !defined (NDEBUG)
+	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_QUEUE_FULL_WAIT_HOLD);
+#endif /* !NDEBUG */
+	  pthread_mutex_lock (&cdc_Gl.producer.lock);
+	  wakeup_seq = cdc_Gl.producer.wakeup_seq;
 	  cdc_Gl.producer.state = CDC_PRODUCER_STATE_WAIT;
 
 	  cdc_pause_consumer ();
 
-	  pthread_mutex_lock (&cdc_Gl.producer.lock);
-	  pthread_cond_wait (&cdc_Gl.producer.wait_cond, &cdc_Gl.producer.lock);
-	  pthread_mutex_unlock (&cdc_Gl.producer.lock);
-
+	  while (cdc_Gl.producer.wakeup_seq == wakeup_seq && cdc_Gl.producer.request != CDC_REQUEST_PRODUCER_TO_BE_DEAD)
+	    {
+	      pthread_cond_wait (&cdc_Gl.producer.wait_cond, &cdc_Gl.producer.lock);
+	    }
 	  cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
+	  pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
 	  cdc_log ("cdc_loginfo_producer_execute : cdc_Gl.producer.state is in CDC_PRODUCER_STATE_RUN ");
 
@@ -17688,7 +17727,11 @@ cdc_pause_producer ()
 {
   cdc_log ("cdc_pause_producer : consumer request the producer to pause");
 
+  /* Write the request under the producer lock, so that it is ordered against the wakeups and the producer's
+   * re-check under the same lock.  A later cdc_wakeup_producer () still replaces it. */
+  pthread_mutex_lock (&cdc_Gl.producer.lock);
   cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_TO_WAIT;
+  pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
   while (cdc_Gl.producer.state != CDC_PRODUCER_STATE_WAIT)
     {
@@ -17703,9 +17746,19 @@ cdc_wakeup_producer ()
 {
   cdc_log ("cdc_wakeup_producer : consumer request the producer to wakeup");
 
+  /* Change the request and the wakeup sequence under the producer lock so that the producer, which checks
+   * them under the same lock before waiting, cannot miss this wakeup.  Set the state to RUN here as well:
+   * a caller that checks the state right after this (e.g. cdc_cleanup ()) must not take a woken producer
+   * for a waiting one. */
+  pthread_mutex_lock (&cdc_Gl.producer.lock);
   cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_NONE;
-
+  cdc_Gl.producer.wakeup_seq++;
+  if (cdc_Gl.producer.state == CDC_PRODUCER_STATE_WAIT)
+    {
+      cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
+    }
   pthread_cond_signal (&cdc_Gl.producer.wait_cond);
+  pthread_mutex_unlock (&cdc_Gl.producer.lock);
 }
 
 void
@@ -17716,7 +17769,11 @@ cdc_kill_producer ()
 
   while (cdc_Gl.producer.state != CDC_PRODUCER_STATE_DEAD)
     {
+      /* Set the request again on every round: a concurrent cdc_wakeup_producer () may have reset it. */
+      pthread_mutex_lock (&cdc_Gl.producer.lock);
+      cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_TO_BE_DEAD;
       pthread_cond_signal (&cdc_Gl.producer.wait_cond);
+      pthread_mutex_unlock (&cdc_Gl.producer.lock);
       sleep (1);
     }
 
@@ -19796,9 +19853,13 @@ end:
     {
       cdc_log ("cdc_make_loginfo : consumer is requested to wait");
 
-      while (cdc_Gl.consumer.consumed_queue_size != 0)
+      /* The producer lets the consumer go right after it takes the consumed size.  What is consumed between the two
+       * stays counted until the queue is full again: do not wait for that size once the pause is over. */
+      while (cdc_Gl.consumer.request == CDC_REQUEST_CONSUMER_TO_WAIT && cdc_Gl.consumer.consumed_queue_size != 0)
 	{
 	  cdc_wakeup_producer ();
+	  /* give the woken producer a chance to take the lock */
+	  std::this_thread::yield ();
 	}
     }
 
