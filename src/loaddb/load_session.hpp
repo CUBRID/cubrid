@@ -72,8 +72,8 @@ namespace cubload
    *
    *    or
    *
-   *    cubload::batch batch = "<batch>"; // get batch from client
-   *    session.load_batch (*thread_p, batch);
+   *    cubload::batch *batch = new cubload::batch (); // unpack the batch from client into it
+   *    session.load_batch (*thread_p, batch, false, is_batch_accepted, status); // the session frees the batch
    */
   class session
   {
@@ -101,7 +101,8 @@ namespace cubload
        *
        *    return: NO_ERROR in case of success or a error code in case of failure.
        *    thread_ref(in): thread entry
-       *    batch(in)     : a batch from loaddb object
+       *    batch(in)     : a batch from loaddb object, allocated with new; the session takes it and frees it
+       *                    even when the load fails (NULL when use_temp_batch)
        */
       int load_batch (cubthread::entry &thread_ref, const batch *batch, bool use_temp_batch, bool &is_batch_accepted,
 		      load_status &status);
@@ -154,6 +155,8 @@ namespace cubload
       void append_log_msg (MSGCAT_LOADDB_MSG msg_id, Args &&... args);
 
     private:
+      void discard_temp_task ();
+
       void notify_waiting_threads ();
       bool is_completed ();
       void collect_stats ();

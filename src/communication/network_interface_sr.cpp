@@ -159,6 +159,9 @@ static bool net_check_request_count (const char *request, int reqlen, const char
 static bool net_check_packed_lockset (const char *packed, int packed_size);
 static bool net_check_packed_lockhint (const char *packed, int packed_size);
 static bool net_check_packed_oid_set (const char *request, int reqlen, const char *ptr);
+static int net_prepare_copy_area (THREAD_ENTRY *thread_p, unsigned int rid, LC_COPYAREA **copy_area,
+				  char **content_ptr, int *content_size, char **desc_ptr, int *desc_size,
+				  bool encode_endian, bool error_sent, int *num_objs);
 static bool net_check_copyarea_sizes (int num_objs, int packed_desc_size, int content_size,
 				      int extra_size_per_obj);
 static bool auth_may_switch_user (THREAD_ENTRY *thread_p, const char *user_name);
@@ -727,6 +730,47 @@ server_ping_with_handshake (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 }
 
 /*
+ * net_prepare_copy_area - get the parts of a copy area to send as the data of a reply
+ *
+ * return: error code
+ *
+ *   rid(in):
+ *   copy_area(in/out): freed and set to NULL on an error
+ *   content_ptr(out):
+ *   content_size(out):
+ *   desc_ptr(out): to be freed by the caller when encode_endian is true
+ *   desc_size(out):
+ *   encode_endian(in):
+ *   error_sent(in): the error packet of this reply was sent already
+ *   num_objs(out): number of objects in the copy area
+ *
+ * NOTE: On an error the error packet is sent here and the outputs are empty. The caller must reply with a failure:
+ *       the client takes a successful reply without objects to mean that its cached object is up to date.
+ */
+static int
+net_prepare_copy_area (THREAD_ENTRY *thread_p, unsigned int rid, LC_COPYAREA **copy_area, char **content_ptr,
+		       int *content_size, char **desc_ptr, int *desc_size, bool encode_endian, bool error_sent,
+		       int *num_objs)
+{
+  *num_objs = locator_send_copy_area (*copy_area, content_ptr, content_size, desc_ptr, desc_size, encode_endian);
+  if (*desc_ptr != NULL)
+    {
+      return NO_ERROR;
+    }
+
+  if (!error_sent)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+  locator_free_copy_area (*copy_area);
+  *copy_area = NULL;
+  *content_ptr = NULL;
+  *content_size = 0;
+
+  return ER_OUT_OF_VIRTUAL_MEMORY;
+}
+
+/*
  * slocator_fetch -
  *
  * return:
@@ -779,7 +823,11 @@ slocator_fetch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int req
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 success != NO_ERROR, &num_objs) != NO_ERROR)
+	{
+	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   else
     {
@@ -877,7 +925,11 @@ slocator_get_class (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 success != NO_ERROR, &num_objs) != NO_ERROR)
+	{
+	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   else
     {
@@ -1018,8 +1070,12 @@ slocator_fetch_all (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   if (copy_area != NULL)
     {
-      num_objs =
-	      locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, (bool) encode_endian);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size,
+				 (bool) encode_endian,
+				 success != NO_ERROR, &num_objs) != NO_ERROR)
+	{
+	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   else
     {
@@ -1136,7 +1192,11 @@ slocator_does_exist (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 doesexist == LC_ERROR, &num_objs) != NO_ERROR)
+	{
+	  doesexist = LC_ERROR;
+	}
     }
   else
     {
@@ -1207,7 +1267,7 @@ slocator_notify_isolation_incons (THREAD_ENTRY *thread_p, unsigned int rid, char
 {
   LC_COPYAREA *copy_area;
   char *ptr;
-  int success;
+  int more_synch;
   OR_ALIGNED_BUF (NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *desc_ptr = NULL;
@@ -1217,15 +1277,16 @@ slocator_notify_isolation_incons (THREAD_ENTRY *thread_p, unsigned int rid, char
   int num_objs = 0;
 
   copy_area = NULL;
-  success = xlocator_notify_isolation_incons (thread_p, &copy_area);
-  if (success != NO_ERROR)
-    {
-      (void) return_error_to_client (thread_p, rid);
-    }
+  /* this is not an error code: there may be more objects to notify of */
+  more_synch = xlocator_notify_isolation_incons (thread_p, &copy_area) ? 1 : 0;
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 false, &num_objs) != NO_ERROR)
+	{
+	  more_synch = 0;
+	}
     }
   else
     {
@@ -1241,7 +1302,7 @@ slocator_notify_isolation_incons (THREAD_ENTRY *thread_p, unsigned int rid, char
   ptr = or_pack_int (ptr, desc_size);
   ptr = or_pack_int (ptr, content_size);
 
-  ptr = or_pack_int (ptr, success);
+  ptr = or_pack_int (ptr, more_synch);
 
   if (copy_area == NULL)
     {
@@ -1627,7 +1688,7 @@ void
 slocator_repl_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   int size = 0, packed_size = 0;
-  int success;
+  int success = NO_ERROR;
   LC_COPYAREA *copy_area = NULL, *reply_copy_area = NULL;
   char *ptr;
   int csserror;
@@ -1669,133 +1730,132 @@ slocator_repl_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       return;
     }
 
-  csserror = 0;
+  /* receive the descriptor and the content before allocating the copy area, so that a failed allocation leaves no
+   * packet of this request unread and can be replied with an error */
+  csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &packed_desc, &packed_size);
+  if (csserror)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto end;
+    }
+  if (packed_size != packed_desc_size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, packed_desc_size, packed_size);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto end;
+    }
+
+  csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &new_content_ptr, &size);
+  if (csserror)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto end;
+    }
+  if (size != content_size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, content_size, size);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto end;
+    }
 
   copy_area = locator_recv_allocate_copyarea (num_objs, &content_ptr, content_size);
-  if (copy_area)
+  if (copy_area == NULL)
     {
-      if (num_objs > 0)
-	{
-	  csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &packed_desc, &packed_size);
-	}
-
-      if (csserror)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
-	  css_send_abort_to_client (thread_p->conn_entry, rid);
-	  goto exit_on_error;
-	}
-      else if (packed_size != packed_desc_size)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, packed_desc_size, packed_size);
-	  css_send_abort_to_client (thread_p->conn_entry, rid);
-	  goto exit_on_error;
-	}
-      else
-	{
-	  locator_unpack_copy_area_descriptor (num_objs, copy_area, packed_desc, -1);
-	  mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copy_area);
-
-	  if (content_size > 0)
-	    {
-	      csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &new_content_ptr, &size);
-
-	      if (new_content_ptr != NULL)
-		{
-		  /* the copy area has room for content_size bytes only */
-		  if (!csserror && size == content_size)
-		    {
-		      memcpy (content_ptr, new_content_ptr, size);
-		    }
-		  thread_p->release_packet (new_content_ptr);
-		  new_content_ptr = NULL;
-		}
-
-	      if (csserror)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  goto exit_on_error;
-		}
-
-	      if (size != content_size)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, content_size, size);
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  goto exit_on_error;
-		}
-
-	      /* make copy_area (estimated size) to report errors */
-	      reply_copy_area =
-		      locator_recv_allocate_copyarea (num_objs, &reply_content_ptr, content_size + OR_INT_SIZE * num_objs);
-	      if (reply_copy_area == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  goto exit_on_error;
-		}
-	      reply_mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (reply_copy_area);
-	      reply_mobjs->num_objs = 0;
-	    }
-
-	  success = xlocator_repl_force (thread_p, copy_area, &reply_copy_area);
-
-	  /*
-	   * Send the descriptor and content to handle errors
-	   */
-
-	  num_objs =
-		  locator_send_copy_area (reply_copy_area, &reply_content_ptr, &content_size, &desc_ptr, &desc_size, true);
-
-	  ptr = or_pack_int (reply, num_objs);
-	  ptr = or_pack_int (ptr, desc_size);
-	  ptr = or_pack_int (ptr, content_size);
-	  ptr = or_pack_int (ptr, success);
-
-	  if (success != NO_ERROR && success != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
-	    {
-	      (void) return_error_to_client (thread_p, rid);
-	    }
-
-	  if (!desc_size && desc_ptr)
-	    {
-	      free_and_init (desc_ptr);
-	    }
-	  if (!content_size && reply_copy_area)
-	    {
-	      locator_free_copy_area (reply_copy_area);
-	      reply_copy_area = NULL;
-	      reply_content_ptr = NULL;
-	    }
-
-	  auto deleter = [desc_ptr, reply_copy_area]() noexcept
-	  {
-	    if (reply_copy_area)
-	      {
-		locator_free_copy_area (reply_copy_area);
-	      }
-	    if (desc_ptr)
-	      {
-		free (desc_ptr);
-	      }
-	  };
-	  css_send_reply_and_2_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-					       desc_ptr, desc_size, reply_content_ptr, content_size, std::move (deleter));
-	}
+      goto reply_error;
     }
 
-  if (packed_desc)
-    {
-      thread_p->release_packet (packed_desc);
-      packed_desc = NULL;
-    }
-  if (copy_area != NULL)
-    {
-      locator_free_copy_area (copy_area);
-    }
-  return ;
+  /* the copy area has room for content_size bytes, and size is content_size */
+  memcpy (content_ptr, new_content_ptr, size);
+  thread_p->release_packet (new_content_ptr);
+  new_content_ptr = NULL;
 
-exit_on_error:
+  locator_unpack_copy_area_descriptor (num_objs, copy_area, packed_desc, -1);
+  mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copy_area);
+
+  /* make copy_area (estimated size) to report errors */
+  reply_copy_area = locator_recv_allocate_copyarea (num_objs, &reply_content_ptr, content_size + OR_INT_SIZE * num_objs);
+  if (reply_copy_area == NULL)
+    {
+      goto reply_error;
+    }
+  reply_mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (reply_copy_area);
+  reply_mobjs->num_objs = 0;
+
+  success = xlocator_repl_force (thread_p, copy_area, &reply_copy_area);
+
+  /*
+   * Send the descriptor and content to handle errors
+   */
+
+  num_objs = locator_send_copy_area (reply_copy_area, &reply_content_ptr, &content_size, &desc_ptr, &desc_size, true);
+  if (desc_ptr == NULL)
+    {
+      goto reply_error;
+    }
+
+  ptr = or_pack_int (reply, num_objs);
+  ptr = or_pack_int (ptr, desc_size);
+  ptr = or_pack_int (ptr, content_size);
+  ptr = or_pack_int (ptr, success);
+
+  if (success != NO_ERROR && success != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  if (!desc_size && desc_ptr)
+    {
+      free_and_init (desc_ptr);
+    }
+  if (!content_size && reply_copy_area)
+    {
+      locator_free_copy_area (reply_copy_area);
+      reply_copy_area = NULL;
+      reply_content_ptr = NULL;
+    }
+
+  {
+    auto deleter = [desc_ptr, reply_copy_area]() noexcept
+    {
+      if (reply_copy_area)
+	{
+	  locator_free_copy_area (reply_copy_area);
+	}
+      if (desc_ptr)
+	{
+	  free (desc_ptr);
+	}
+    };
+    css_send_reply_and_2_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+					 desc_ptr, desc_size, reply_content_ptr, content_size, std::move (deleter));
+  }
+  /* the deleter owns them now */
+  reply_copy_area = NULL;
+  desc_ptr = NULL;
+  goto end;
+
+reply_error:
+  /* every packet of this request was read; a failed allocation has set the error */
+  assert (er_errid () != NO_ERROR);
+  if (success == NO_ERROR || success == ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+    {
+      success = er_errid ();
+    }
+  ptr = or_pack_int (reply, 0);
+  ptr = or_pack_int (ptr, 0);
+  ptr = or_pack_int (ptr, 0);
+  ptr = or_pack_int (ptr, success);
+  (void) return_error_to_client (thread_p, rid);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+
+end:
+  if (new_content_ptr != NULL)
+    {
+      thread_p->release_packet (new_content_ptr);
+      new_content_ptr = NULL;
+    }
   if (packed_desc)
     {
       thread_p->release_packet (packed_desc);
@@ -1813,8 +1873,6 @@ exit_on_error:
     {
       free_and_init (desc_ptr);
     }
-
-  return;
 }
 
 /*
@@ -1875,105 +1933,112 @@ slocator_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int req
 
   csserror = 0;
 
-  copy_area = locator_recv_allocate_copyarea (num_objs, &content_ptr, content_size);
-  if (copy_area)
+  /* receive the descriptor and the content before allocating the copy area, so that a failed allocation leaves no
+   * packet of this request unread and can be replied with an error */
+  if (num_objs > 0)
     {
-      if (num_objs > 0)
-	{
-	  csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &packed_desc, &packed_size);
-	}
-
+      csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &packed_desc, &packed_size);
       if (csserror)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  goto end;
 	}
-      else if (packed_size != packed_desc_size)
+    }
+  if (packed_size != packed_desc_size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, packed_desc_size, packed_size);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto end;
+    }
+
+  if (content_size > 0)
+    {
+      csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &new_content_ptr, &received_size);
+      if (csserror)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, packed_desc_size, packed_size);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  goto end;
 	}
-      else
+      if (received_size != content_size)
 	{
-	  locator_unpack_copy_area_descriptor (num_objs, copy_area, packed_desc, -1);
-	  mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copy_area);
-	  mobjs->multi_update_flags = multi_update_flags;
-
-	  if (content_size > 0)
-	    {
-	      csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &new_content_ptr, &received_size);
-
-	      if (new_content_ptr != NULL)
-		{
-		  /* the copy area has room for content_size bytes only */
-		  if (!csserror && received_size == content_size)
-		    {
-		      memcpy (content_ptr, new_content_ptr, received_size);
-		    }
-		  thread_p->release_packet (new_content_ptr);
-		  new_content_ptr = NULL;
-		}
-
-	      if (csserror)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  goto end;
-		}
-
-	      if (received_size != content_size)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, content_size, received_size);
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  goto end;
-		}
-	    }
-
-	  success = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);
-
-	  /*
-	   * Send the descriptor part since some information about the objects
-	   * (e.g., OIDs) may be send back to client.
-	   * Don't need to send the content since it is not updated.
-	   */
-
-	  locator_pack_copy_area_descriptor (num_objs, copy_area, packed_desc, packed_desc_size);
-	  ptr = or_pack_int (reply, success);
-	  ptr = or_pack_int (ptr, packed_desc_size);
-	  ptr = or_pack_int (ptr, 0);
-
-	  if (success != NO_ERROR && success != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
-	    {
-	      (void) return_error_to_client (thread_p, rid);
-	    }
-
-	  if (!packed_desc_size && packed_desc)
-	    {
-	      thread_p->conn_entry->release_packet (packed_desc);
-	      packed_desc = NULL;
-	    }
-
-	  auto deleter = [conn = thread_p->conn_entry, packed_desc]() noexcept
-	  {
-	    if (packed_desc)
-	      {
-		conn->release_packet (packed_desc);
-	      }
-	  };
-	  css_send_reply_and_2_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-					       packed_desc, packed_desc_size, NULL, 0, std::move (deleter));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, content_size, received_size);
+	  css_send_abort_to_client (thread_p->conn_entry, rid);
+	  goto end;
 	}
     }
 
-  if (copy_area != NULL)
+  copy_area = locator_recv_allocate_copyarea (num_objs, &content_ptr, content_size);
+  if (copy_area == NULL)
     {
-      locator_free_copy_area (copy_area);
+      /* every packet of this request was read; the failed allocation has set the error */
+      assert (er_errid () != NO_ERROR);
+      success = er_errid ();
+      ptr = or_pack_int (reply, success);
+      ptr = or_pack_int (ptr, 0);
+      ptr = or_pack_int (ptr, 0);
+      (void) return_error_to_client (thread_p, rid);
+      css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+      goto end;
     }
-  return ;
+
+  if (new_content_ptr != NULL)
+    {
+      /* the copy area has room for content_size bytes, and received_size is content_size */
+      memcpy (content_ptr, new_content_ptr, received_size);
+      thread_p->release_packet (new_content_ptr);
+      new_content_ptr = NULL;
+    }
+
+  locator_unpack_copy_area_descriptor (num_objs, copy_area, packed_desc, -1);
+  mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copy_area);
+  mobjs->multi_update_flags = multi_update_flags;
+
+  success = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);
+
+  /*
+   * Send the descriptor part since some information about the objects
+   * (e.g., OIDs) may be send back to client.
+   * Don't need to send the content since it is not updated.
+   */
+
+  locator_pack_copy_area_descriptor (num_objs, copy_area, packed_desc, packed_desc_size);
+  ptr = or_pack_int (reply, success);
+  ptr = or_pack_int (ptr, packed_desc_size);
+  ptr = or_pack_int (ptr, 0);
+
+  if (success != NO_ERROR && success != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  if (!packed_desc_size && packed_desc)
+    {
+      thread_p->conn_entry->release_packet (packed_desc);
+      packed_desc = NULL;
+    }
+
+  {
+    auto deleter = [conn = thread_p->conn_entry, packed_desc]() noexcept
+    {
+      if (packed_desc)
+	{
+	  conn->release_packet (packed_desc);
+	}
+    };
+    css_send_reply_and_2_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+					 packed_desc, packed_desc_size, NULL, 0, std::move (deleter));
+  }
+  /* the deleter owns it now */
+  packed_desc = NULL;
 
 end:
+  if (new_content_ptr != NULL)
+    {
+      thread_p->release_packet (new_content_ptr);
+      new_content_ptr = NULL;
+    }
   if (packed_desc)
     {
       thread_p->release_packet (packed_desc);
@@ -2074,7 +2139,11 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 
       if (copy_area != NULL)
 	{
-	  num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+	  if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				     success != NO_ERROR, &num_objs) != NO_ERROR)
+	    {
+	      success = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
       else
 	{
@@ -2087,6 +2156,35 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
       /* Send sizes of databuffer and copy area (descriptor + content) */
 
       send_size = locator_pack_lockset (lockset, first_call, false);
+      if (send_size == 0)
+	{
+	  /* the client cannot see its progress without the lockset and would wait for more replies */
+	  if (success == NO_ERROR)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	      success = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  if (lockset->packed != NULL)
+	    {
+	      locator_free_packed (lockset->packed, lockset->packed_size);
+	      lockset->packed = NULL;
+	      lockset->packed_size = 0;
+	    }
+	  /* the client does not expect objects in a failed reply */
+	  if (copy_area != NULL)
+	    {
+	      locator_free_copy_area (copy_area);
+	      copy_area = NULL;
+	    }
+	  if (desc_ptr != NULL)
+	    {
+	      free_and_init (desc_ptr);
+	    }
+	  num_objs = 0;
+	  desc_size = 0;
+	  content_ptr = NULL;
+	  content_size = 0;
+	}
 
       packed = lockset->packed;
       packed_size = lockset->packed_size;
@@ -2146,7 +2244,7 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 	}
       first_call = false;
     }
-  while (copy_area && lockset
+  while (success == NO_ERROR && copy_area && lockset
 	 && ((lockset->num_classes_of_reqobjs > lockset->num_classes_of_reqobjs_processed)
 	     || (lockset->num_reqobjs > lockset->num_reqobjs_processed)));
   if (lockset)
@@ -2220,14 +2318,27 @@ slocator_fetch_all_reference_lockset (THREAD_ENTRY *thread_p, unsigned int rid, 
 
       if (!packed)
 	{
-	  (void) return_error_to_client (thread_p, rid);
+	  if (success == NO_ERROR)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	    }
 	  success = ER_FAILED;
+	  /* the client does not expect objects in a failed reply */
+	  if (copy_area != NULL)
+	    {
+	      locator_free_copy_area (copy_area);
+	      copy_area = NULL;
+	    }
 	}
     }
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 success != NO_ERROR, &num_objs) != NO_ERROR)
+	{
+	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   else
     {
@@ -2514,7 +2625,7 @@ slocator_assign_oid (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 {
   HFID hfid;
   int expected_length;
-  OID class_oid, perm_oid;
+  OID class_oid, perm_oid = OID_INITIALIZER;
   char *classname;
   int success;
   char *ptr;
@@ -3065,8 +3176,7 @@ void
 slog_find_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   char *locator;
-  /*ES_URI real_locator;*/
-  std::byte *real_locator;
+  char real_locator[ES_MAX_URI_LEN + 1];
   int real_loc_size;
   LOB_LOCATOR_STATE state;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
@@ -3075,23 +3185,16 @@ slog_find_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 
   (void) or_unpack_string_nocopy (request, &locator);
 
-  real_locator = new std::byte[ES_MAX_URI_LEN + 1];
-  state = xtx_find_lob_locator (thread_p, locator, (char *) real_locator);
-  real_loc_size = strlen ((char *) real_locator) + 1;
+  real_locator[0] = '\0';
+  state = xtx_find_lob_locator (thread_p, locator, real_locator);
+  real_loc_size = strlen (real_locator) + 1;
 
   ptr = or_pack_int (reply, real_loc_size);
   (void) or_pack_int (ptr, (int) state);
 
-  auto deleter = [real_locator]() noexcept
-  {
-    if (real_locator != NULL)
-      {
-	delete[] real_locator;
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-				     (char *) real_locator,
-				     real_loc_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), real_locator,
+				     real_loc_size, std::function<void ()> ());
 }
 
 /*
@@ -3234,6 +3337,8 @@ slog_supplement_statement (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       if (supplemental_data == NULL)
 	{
 	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, success, 1, (size_t) (data_len + MAX_ALIGNMENT));
+	  (void) return_error_to_client (thread_p, rid);
 	  goto end;
 	}
 
@@ -3675,10 +3780,11 @@ stde_get_data_keys (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   if (!tde_is_loaded ())
     {
+      err = ER_TDE_CIPHER_IS_NOT_LOADED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
       (void) return_error_to_client (thread_p, rid);
       area = NULL;
       area_size = 0;
-      err = ER_TDE_CIPHER_IS_NOT_LOADED;
     }
   else
     {
@@ -3687,6 +3793,8 @@ stde_get_data_keys (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
       area = (char *) malloc (area_size);
       if (area == NULL)
 	{
+	  err = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, (size_t) area_size);
 	  (void) return_error_to_client (thread_p, rid);
 	  area_size = 0;
 	}
@@ -3764,6 +3872,8 @@ stde_get_mk_file_path (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   area = (char *) malloc (area_size);
   if (area == NULL)
     {
+      err = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, (size_t) area_size);
       (void) return_error_to_client (thread_p, rid);
       area_size = 0;
     }
@@ -3802,8 +3912,8 @@ stde_get_mk_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
 {
   int error;
   char *ptr;
-  int mk_index;
-  time_t created_time, set_time;
+  int mk_index = 0;
+  time_t created_time = 0, set_time = 0;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE + OR_BIGINT_SIZE + OR_BIGINT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -4255,7 +4365,8 @@ stran_server_get_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, cha
   ptr = or_unpack_int (request, &gtrid);
   ptr = or_unpack_int (ptr, &size);
 
-  buffer = malloc (size);
+  /* the info may be shorter than size, and the whole buffer is sent */
+  buffer = calloc (1, size);
   if (buffer == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
@@ -4588,6 +4699,7 @@ sboot_register_client (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
       area = (char *) malloc (area_size);
       if (area == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size);
 	  (void) return_error_to_client (thread_p, rid);
 	  area_size = 0;
 	}
@@ -4833,6 +4945,8 @@ sboot_check_db_consistency (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
       oids = (OID *) malloc (sizeof (OID) * num);
       if (oids == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OID) * num);
+	  (void) return_error_to_client (thread_p, rid);
 	  success = ER_FAILED;
 	  goto function_exit;
 	}
@@ -5259,7 +5373,7 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
   int n_classes, n_attrs, *attr_ids = NULL;
   int *attr_prefix_lengths = NULL;
   TP_DOMAIN *key_type;
-  char *ptr;
+  char *ptr, *array_ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE * 2 + OR_BTID_ALIGNED_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *pred_stream = NULL;
@@ -5313,35 +5427,13 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
       return;
     }
 
-  ptr = or_unpack_oid_array (ptr, n_classes, &class_oids);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      goto end;
-    }
-
-  ptr = or_unpack_int_array (ptr, (n_classes * n_attrs), &attr_ids);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      goto end;
-    }
-
+  /* Skip the arrays here and unpack them after the predicate or expression stream is received. If their allocation
+   * failed before that, the stream would stay queued in the connection under this request id. */
+  array_ptr = ptr;
+  ptr += n_classes * (OR_OID_SIZE + n_attrs * OR_INT_SIZE + OR_HFID_SIZE);
   if (n_classes == 1)
     {
-      ptr = or_unpack_int_array (ptr, n_attrs, &attr_prefix_lengths);
-      if (ptr == NULL)
-	{
-	  (void) return_error_to_client (thread_p, rid);
-	  goto end;
-	}
-    }
-
-  ptr = or_unpack_hfid_array (ptr, n_classes, &hfids);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      goto end;
+      ptr += n_attrs * OR_INT_SIZE;
     }
 
   ptr = or_unpack_int (ptr, &unique_pk);
@@ -5378,7 +5470,7 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
 	      css_send_abort_to_client (thread_p->conn_entry, rid);
-	      goto end;
+	      goto free_and_return;	/* the abort is the reply */
 	    }
 	  if (pred_stream_received != pred_stream_size)
 	    {
@@ -5404,7 +5496,7 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
 	      css_send_abort_to_client (thread_p->conn_entry, rid);
-	      goto end;
+	      goto free_and_return;	/* the abort is the reply */
 	    }
 	  if (expr_stream_received != expr_stream_size)
 	    {
@@ -5419,6 +5511,37 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
       break;
     default:
       break;
+    }
+
+  array_ptr = or_unpack_oid_array (array_ptr, n_classes, &class_oids);
+  if (array_ptr == NULL)
+    {
+      (void) return_error_to_client (thread_p, rid);
+      goto end;
+    }
+
+  array_ptr = or_unpack_int_array (array_ptr, (n_classes * n_attrs), &attr_ids);
+  if (array_ptr == NULL)
+    {
+      (void) return_error_to_client (thread_p, rid);
+      goto end;
+    }
+
+  if (n_classes == 1)
+    {
+      array_ptr = or_unpack_int_array (array_ptr, n_attrs, &attr_prefix_lengths);
+      if (array_ptr == NULL)
+	{
+	  (void) return_error_to_client (thread_p, rid);
+	  goto end;
+	}
+    }
+
+  array_ptr = or_unpack_hfid_array (array_ptr, n_classes, &hfids);
+  if (array_ptr == NULL)
+    {
+      (void) return_error_to_client (thread_p, rid);
+      goto end;
     }
 
   ptr = or_unpack_int (ptr, &index_status);	/* Get index status. */
@@ -5480,6 +5603,7 @@ end:
   ptr = or_pack_btid (ptr, &btid);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
+free_and_return:
   if (class_oids != NULL)
     {
       db_private_free_and_init (thread_p, class_oids);
@@ -5667,9 +5791,10 @@ sbtree_find_multi_uniques (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 
   if (count <= 0)
     {
+      /* a malformed request, as below */
       assert_release (count > 0);
-      error = ER_FAILED;
-      goto cleanup;
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
     }
 
   /* count BTIDs and count values follow. A packed value takes at least one int, and or_unpack_db_value () must still
@@ -5715,6 +5840,7 @@ sbtree_find_multi_uniques (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       area = (char *) malloc (area_size);
       if (area == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size);
 	  error = ER_FAILED;
 	  goto cleanup;
 	}
@@ -5945,6 +6071,7 @@ sdk_remarks (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen
       area = (char *) malloc (area_length);
       if (area == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_length);
 	  (void) return_error_to_client (thread_p, rid);
 	  area_length = 0;
 	}
@@ -6008,6 +6135,7 @@ sdk_vlabel (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
       area = (char *) malloc (area_length);
       if (area == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_length);
 	  (void) return_error_to_client (thread_p, rid);
 	  area_length = 0;
 	}
@@ -6055,6 +6183,16 @@ sqfile_get_list_file_page (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   int error = NO_ERROR;
 
   aligned_page_buf = (char *) malloc (IO_MAX_PAGE_SIZE);
+  if (aligned_page_buf == NULL)
+    {
+      /* the client reads no page when the page size is 0 */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_MAX_PAGE_SIZE);
+      (void) return_error_to_client (thread_p, rid);
+      ptr = or_pack_int (reply, 0);
+      ptr = or_pack_int (ptr, ER_OUT_OF_VIRTUAL_MEMORY);
+      css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+      return;
+    }
   // cppcheck-suppress uninitdata
   deleter = [aligned_page_buf]() noexcept
   {
@@ -6192,7 +6330,16 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	  return;
 	}
       stream.buffer = (char *) malloc (stream.buffer_size);
-      memcpy (stream.buffer, buffer, stream.buffer_size);
+      if (stream.buffer == NULL)
+	{
+	  /* the stream is read, so the failure is replied below like a failed prepare */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) stream.buffer_size);
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      else
+	{
+	  memcpy (stream.buffer, buffer, stream.buffer_size);
+	}
 
       thread_p->release_packet (buffer);
     }
@@ -6209,7 +6356,10 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
    */
   was_recompile_xasl = context.recompile_xasl;
 
-  error = xqmgr_prepare_query (thread_p, &context, &stream);
+  if (error == NO_ERROR)
+    {
+      error = xqmgr_prepare_query (thread_p, &context, &stream);
+    }
   if (stream.buffer)
     {
       free_and_init (stream.buffer);
@@ -6241,9 +6391,10 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	  reply_buffer = (char *) malloc (reply_buffer_size);
 	  if (reply_buffer == NULL)
 	    {
-	      reply_buffer_size = 0;
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) reply_buffer_size);
 	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      (void) return_error_to_client (thread_p, rid);
+	      reply_buffer_size = 0;
 	    }
 	  else
 	    {
@@ -6265,7 +6416,7 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	}
 
       ptr = or_pack_int (reply, reply_buffer_size);
-      ptr = or_pack_int (ptr, NO_ERROR);
+      ptr = or_pack_int (ptr, error);
       /* pack XASL file id as a reply */
       OR_PACK_XASL_ID (ptr, stream.xasl_id);
     }
@@ -6463,6 +6614,7 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   QUERY_ID net_Deferred_end_queries[NET_DEFER_END_QUERIES_MAX], *p_net_Deferred_end_queries = net_Deferred_end_queries;
   int n_query_ids = 0, i = 0;
   bool end_query_allowed, should_conn_reset;
+  bool error_sent = false;	/* the first page check sent the error packet of this request */
   LOG_TDES *tdes;
   TRAN_STATE tran_state;
   bool is_tran_auto_commit;
@@ -6629,14 +6781,26 @@ null_list:
 		}
 
 	      aligned_page_buf = (char *) malloc (page_size);
-	      memcpy (aligned_page_buf, page_ptr, page_size);
+	      if (aligned_page_buf != NULL)
+		{
+		  memcpy (aligned_page_buf, page_ptr, page_size);
+		}
 	      qmgr_free_old_page_and_init (thread_p, page_ptr, list_id->tfile_vfid);
 	      page_ptr = aligned_page_buf;
 
+	      if (page_ptr == NULL)
+		{
+		  /* reply without the first page, as for a list file with many pages: the query must not end here
+		   * (end_query_allowed starts true for a query executed with commit), so that the client can fetch
+		   * the page */
+		  page_size = 0;
+		  end_query_allowed = false;
+		}
 	      /* for now, allow end query if there is only one page and more ... */
-	      if (stran_can_end_after_query_execution (thread_p, query_flag, list_id, &end_query_allowed) != NO_ERROR)
+	      else if (stran_can_end_after_query_execution (thread_p, query_flag, list_id, &end_query_allowed) != NO_ERROR)
 		{
 		  (void) return_error_to_client (thread_p, rid);
+		  error_sent = true;
 		}
 
 	      // When !end_query_allowed, it means this execution request is followed by fetch request(s).
@@ -6663,8 +6827,21 @@ null_list:
 	}
       else
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) replydata_size);
 	  replydata_size = 0;
-	  (void) return_error_to_client (thread_p, rid);
+	  /* the client takes the first page only with a list id; without one it would leak it */
+	  if (page_ptr != NULL)
+	    {
+	      free_and_init (page_ptr);
+	    }
+	  page_size = 0;
+	  /* the client sees a failed query, so the query must not be committed here */
+	  end_query_allowed = false;
+	  if (!error_sent)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	      error_sent = true;
+	    }
 	}
     }
 
@@ -6672,11 +6849,13 @@ null_list:
    * the case will cause defects. */
   if (tran_abort == false)
     {
-      if (net_exec_log_end (thread_p, &exec_log, &info, &queryinfo_string, &queryinfo_string_length) != NO_ERROR)
-	{
-	  css_send_abort_to_client (thread_p->conn_entry, rid);
-	  goto exit;
-	}
+      /* the query is done and its reply is ready; without memory for the statistics only the logs are skipped */
+      (void) net_exec_log_end (thread_p, &exec_log, &info, &queryinfo_string, &queryinfo_string_length);
+    }
+  else if (exec_log.base_stats != NULL)
+    {
+      /* net_exec_log_start () started the watch, and net_exec_log_end () is not called to stop it */
+      perfmon_stop_watch (thread_p);
     }
 
   if (xasl_cache_entry_p != NULL)
@@ -6820,6 +6999,7 @@ net_exec_log_start (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log)
       exec_log->base_stats = perfmon_allocate_values ();
       if (exec_log->base_stats == NULL)
 	{
+	  perfmon_stop_watch (thread_p);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
       if (exec_log->trace_level != TRACE_LOG_LEVEL_OFF)
@@ -6885,6 +7065,7 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
   int response_time;
   UINT64 *current_stats;
   UINT64 *diff_stats;
+  int error = NO_ERROR;
 
   if (exec_log->trace_slow_msec >= 0 || exec_log->trace_ioreads > 0)
     {
@@ -6895,13 +7076,18 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
       current_stats = perfmon_allocate_values ();
       if (current_stats == NULL)
 	{
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	  /* without memory for the statistics only the slow query and many ioreads logs are skipped */
+	  perfmon_stop_watch (thread_p);
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto log_extend_pages;
 	}
       diff_stats = perfmon_allocate_values ();
       if (diff_stats == NULL)
 	{
 	  free_and_init (current_stats);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	  perfmon_stop_watch (thread_p);
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto log_extend_pages;
 	}
 
       if (exec_log->trace_level != TRACE_LOG_LEVEL_OFF)
@@ -6921,9 +7107,17 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
       if (response_time >= exec_log->trace_slow_msec)
 	{
 	  *queryinfo_string = (char *) malloc (QUERY_INFO_BUF_SIZE);
-	  *queryinfo_string_length =
-		  trace_log_slow_query (thread_p, info, response_time, diff_stats, *queryinfo_string,
-					exec_log->trace_level);
+	  if (*queryinfo_string != NULL)
+	    {
+	      *queryinfo_string_length =
+		      trace_log_slow_query (thread_p, info, response_time, diff_stats, *queryinfo_string,
+					    exec_log->trace_level);
+	      if (*queryinfo_string_length == 0)
+		{
+		  /* the slow query was not logged; a buffer of size 0 must not be sent */
+		  free_and_init (*queryinfo_string);
+		}
+	    }
 	}
 
       if (exec_log->trace_ioreads > 0
@@ -6937,12 +7131,13 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
       free_and_init (diff_stats);
     }
 
+log_extend_pages:
   if (thread_p->event_stats.extend_pages > 0)
     {
       event_log_extend_pages (thread_p, info);
     }
 
-  return NO_ERROR;
+  return error;
 }
 
 /*
@@ -7006,6 +7201,10 @@ trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UI
   log_fp = trace_log_start (thread_p, title);
   if (log_fp == NULL)
     {
+      if (sql_id != NULL)
+	{
+	  free (sql_id);
+	}
       return 0;
     }
 
@@ -7249,9 +7448,23 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	      page_size = (offset + QFILE_GET_TUPLE_LENGTH (page_ptr + offset));
 	    }
 
+	  if ((page_size > DB_PAGESIZE) || (page_size < 0))
+	    {
+	      /* reply without the first page; a buffer of size 0 must not be sent */
+	      page_size = 0;
+	    }
+
 	  /* to free page_ptr early */
-	  aligned_page_buf = (char *) malloc (page_size);
-	  memcpy (aligned_page_buf, page_ptr, page_size);
+	  aligned_page_buf = (page_size > 0) ? (char *) malloc (page_size) : NULL;
+	  if (aligned_page_buf != NULL)
+	    {
+	      memcpy (aligned_page_buf, page_ptr, page_size);
+	    }
+	  else
+	    {
+	      /* reply without the first page; the client fetches it */
+	      page_size = 0;
+	    }
 	  qmgr_free_old_page_and_init (thread_p, page_ptr, q_result->tfile_vfid);
 	}
       else
@@ -7270,17 +7483,16 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	  /* if query type is not select, page ptr can be null */
 	}
 
-      if ((page_size > DB_PAGESIZE) || (page_size < 0))
-	{
-	  page_size = 0;
-	}
-
       if (listid_length > 0)
 	{
 	  list_data = (char *) malloc (listid_length);
 	  if (list_data == NULL)
 	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) listid_length);
+	      (void) return_error_to_client (thread_p, rid);
+	      /* the client takes the first page only with a list id; without one it would leak it */
 	      listid_length = 0;
+	      page_size = 0;
 	    }
 	}
 
@@ -7320,7 +7532,8 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
       }
   };
   css_send_reply_and_2_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), list_data,
-				       listid_length, aligned_page_buf, page_size, std::move (deleter));
+				       listid_length, page_size > 0 ? aligned_page_buf : NULL, page_size,
+				       std::move (deleter));
 
 cleanup:
   if (xasl_stream)
@@ -7805,30 +8018,6 @@ sqmgr_dump_query_cache (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 }
 
 /*
- * sqp_get_sys_timestamp -
- *
- * return:
- *
- *   rid(in):
- *
- * NOTE:
- */
-void
-sqp_get_sys_timestamp (THREAD_ENTRY *thread_p, unsigned int rid, char *request_ignore, int reqlen_ignore)
-{
-#if defined(ENABLE_UNUSED_FUNCTION)
-  OR_ALIGNED_BUF (OR_UTIME_SIZE) a_reply;
-  char *reply = OR_ALIGNED_BUF_START (a_reply);
-
-  DB_VALUE sys_timestamp;
-
-  db_sys_timestamp (&sys_timestamp);
-  (void) or_pack_utime (reply, * (DB_TIMESTAMP *) db_get_timestamp (&sys_timestamp));
-  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
-#endif /* ENABLE_UNUSED_FUNCTION */
-}
-
-/*
  * sserial_get_current_value -
  *
  * return:
@@ -7869,6 +8058,7 @@ sserial_get_current_value (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       buffer = (char *) malloc (buffer_length);
       if (buffer == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buffer_length);
 	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
 	  buffer_length = 0;
 	}
@@ -7943,6 +8133,7 @@ sserial_get_next_value (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
       buffer = (char *) malloc (buffer_length);
       if (buffer == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buffer_length);
 	  buffer_length = 0;
 	  errid = ER_OUT_OF_VIRTUAL_MEMORY;
 	}
@@ -8283,7 +8474,11 @@ slocator_assign_oid_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   oidset = locator_unpack_oid_set_to_new (thread_p, request + OR_INT_SIZE);
   if (oidset == NULL)
     {
+      /* the client waits for the reply even when the error arrives first */
+      ASSERT_ERROR_AND_SET (success);
+      or_pack_int (request, success);
       (void) return_error_to_client (thread_p, rid);
+      css_send_data_to_client (thread_p->conn_entry, rid, request, reqlen);
       return;
     }
 
@@ -8412,12 +8607,12 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
       (void) return_error_to_client (thread_p, rid);
     }
 
-  if ((LOCK) lock_rr_tran != NULL_LOCK)
+  /* the client takes only LC_CLASSNAME_EXIST to mean that it holds this lock, and asks again after another result */
+  if (allfind == LC_CLASSNAME_EXIST && (LOCK) lock_rr_tran != NULL_LOCK)
     {
       /* lock the object common for RR transactions. This is used in ALTER TABLE ADD COLUMN NOT NULL scenarios */
       if (xtran_lock_rep_read (thread_p, (LOCK) lock_rr_tran) != NO_ERROR)
 	{
-	  /* the client takes LC_CLASSNAME_EXIST to mean that it holds this lock */
 	  allfind = LC_CLASSNAME_ERROR;
 	  (void) return_error_to_client (thread_p, rid);
 	}
@@ -8432,14 +8627,21 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
 
       if (!packed)
 	{
-	  (void) return_error_to_client (thread_p, rid);
+	  if (allfind == LC_CLASSNAME_EXIST)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	    }
 	  allfind = LC_CLASSNAME_ERROR;
 	}
     }
 
   if (copy_area != NULL)
     {
-      num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+      if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				 allfind != LC_CLASSNAME_EXIST, &num_objs) != NO_ERROR)
+	{
+	  allfind = LC_CLASSNAME_ERROR;
+	}
     }
   else
     {
@@ -8584,7 +8786,11 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
 
       if (copy_area != NULL)
 	{
-	  num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
+	  if (net_prepare_copy_area (thread_p, rid, &copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true,
+				     success != NO_ERROR, &num_objs) != NO_ERROR)
+	    {
+	      success = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
       else
 	{
@@ -8597,6 +8803,35 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
       /* Send sizes of databuffer and copy area (descriptor + content) */
 
       send_size = locator_pack_lockhint (lockhint, first_call);
+      if (send_size == 0)
+	{
+	  /* the client cannot see its progress without the lockhint and would wait for more replies */
+	  if (success == NO_ERROR)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	      success = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  if (lockhint->packed != NULL)
+	    {
+	      locator_free_packed (lockhint->packed, lockhint->packed_size);
+	      lockhint->packed = NULL;
+	      lockhint->packed_size = 0;
+	    }
+	  /* the client does not expect objects in a failed reply */
+	  if (copy_area != NULL)
+	    {
+	      locator_free_copy_area (copy_area);
+	      copy_area = NULL;
+	    }
+	  if (desc_ptr != NULL)
+	    {
+	      free_and_init (desc_ptr);
+	    }
+	  num_objs = 0;
+	  desc_size = 0;
+	  content_ptr = NULL;
+	  content_size = 0;
+	}
 
       packed = lockhint->packed;
       packed_size = lockhint->packed_size;
@@ -8637,7 +8872,7 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	}
       first_call = false;
     }
-  while (copy_area && lockhint && ((lockhint->num_classes > lockhint->num_classes_processed)));
+  while (success == NO_ERROR && copy_area && lockhint && ((lockhint->num_classes > lockhint->num_classes_processed)));
 
   if (lockhint)
     {
@@ -9364,7 +9599,7 @@ void
 shf_get_class_num_objs_and_pages (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   HFID hfid;
-  int success, approximation, nobjs, npages;
+  int success, approximation, nobjs = 0, npages = 0;
   OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
@@ -9540,6 +9775,7 @@ sbtree_get_key_type (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) reply_data_size);
+	  (void) return_error_to_client (thread_p, rid);
 	  reply_data_size = 0;
 	}
       else
@@ -9621,6 +9857,7 @@ sqp_get_server_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   buffer = (char *) malloc (buffer_length);
   if (buffer == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buffer_length);
       success = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error_exit;
     }
@@ -9740,13 +9977,19 @@ sprm_server_get_force_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char
   if (area == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size);
-      (void) return_error_to_client (thread_p, rid);
+      if (change_values != NULL)
+	{
+	  (void) return_error_to_client (thread_p, rid);
+	}
       area_size = 0;
     }
   ptr = or_pack_int (reply, area_size);
   ptr = or_pack_int (ptr, er_errid ());
 
-  (void) sysprm_pack_assign_values (area, change_values);
+  if (area != NULL)
+    {
+      (void) sysprm_pack_assign_values (area, change_values);
+    }
 
   auto deleter = [buffer = area]() noexcept
   {
@@ -10227,7 +10470,7 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   char *ptr = NULL;
   int space_to_process = 0, instance_lock_timeout = 0, delete_old_repr = 0;
   int class_lock_timeout = 0;
-  OID last_processed_class_oid, last_processed_oid;
+  OID last_processed_class_oid = OID_INITIALIZER, last_processed_oid = OID_INITIALIZER;
   int *total_objects = NULL, *failed_objects = NULL;
   int *modified_objects = NULL, *big_objects = NULL;
 
@@ -10256,85 +10499,57 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   ptr = or_unpack_oid_array (ptr, n_classes, &class_oids);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
+  /* within the checked length, a scalar unpack cannot fail */
   ptr = or_unpack_int (ptr, &space_to_process);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      return;
-    }
-
   ptr = or_unpack_int (ptr, &instance_lock_timeout);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      return;
-    }
-
   ptr = or_unpack_int (ptr, &class_lock_timeout);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      return;
-    }
-
   ptr = or_unpack_int (ptr, &delete_old_repr);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      return;
-    }
-
   ptr = or_unpack_oid (ptr, &last_processed_class_oid);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      return;
-    }
-
   ptr = or_unpack_oid (ptr, &last_processed_oid);
-  if (ptr == NULL)
-    {
-      (void) return_error_to_client (thread_p, rid);
-      return;
-    }
 
   ptr = or_unpack_int_array (ptr, n_classes, &total_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &failed_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &modified_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &big_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &ids_repr);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   success =
@@ -10342,23 +10557,19 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
 			    (bool) delete_old_repr, &last_processed_class_oid, &last_processed_oid, total_objects,
 			    failed_objects, modified_objects, big_objects, ids_repr);
 
+reply_error:
   if (success != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
     }
 
+  /* the client reads a reply of this size even for an error; the counts of an array not received are 0 */
   reply_size = OR_OID_SIZE * 2 + OR_INT_SIZE * (5 * n_classes + 1);
   reply = (char *) db_private_alloc (thread_p, reply_size);
   if (reply == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
-      db_private_free_and_init (thread_p, class_oids);
-      db_private_free_and_init (thread_p, ids_repr);
-      db_private_free_and_init (thread_p, failed_objects);
-      db_private_free_and_init (thread_p, modified_objects);
-      db_private_free_and_init (thread_p, big_objects);
-      db_private_free_and_init (thread_p, total_objects);
-      return;
+      goto free_and_return;
     }
 
   ptr = or_pack_int (reply, success);
@@ -10367,27 +10578,27 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
 
   for (i = 0; i < n_classes; i++)
     {
-      ptr = or_pack_int (ptr, total_objects[i]);
+      ptr = or_pack_int (ptr, (total_objects != NULL) ? total_objects[i] : 0);
     }
 
   for (i = 0; i < n_classes; i++)
     {
-      ptr = or_pack_int (ptr, failed_objects[i]);
+      ptr = or_pack_int (ptr, (failed_objects != NULL) ? failed_objects[i] : 0);
     }
 
   for (i = 0; i < n_classes; i++)
     {
-      ptr = or_pack_int (ptr, modified_objects[i]);
+      ptr = or_pack_int (ptr, (modified_objects != NULL) ? modified_objects[i] : 0);
     }
 
   for (i = 0; i < n_classes; i++)
     {
-      ptr = or_pack_int (ptr, big_objects[i]);
+      ptr = or_pack_int (ptr, (big_objects != NULL) ? big_objects[i] : 0);
     }
 
   for (i = 0; i < n_classes; i++)
     {
-      ptr = or_pack_int (ptr, ids_repr[i]);
+      ptr = or_pack_int (ptr, (ids_repr != NULL) ? ids_repr[i] : 0);
     }
 
   if (css_send_data_to_client (thread_p->conn_entry, rid, reply, reply_size) != NO_ERROR)
@@ -10395,6 +10606,7 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
       boot_compact_stop (thread_p);
     }
 
+free_and_return:
   db_private_free_and_init (thread_p, class_oids);
   db_private_free_and_init (thread_p, ids_repr);
   db_private_free_and_init (thread_p, failed_objects);
@@ -10518,19 +10730,17 @@ sboot_compact_stop (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 void
 ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
-  char *new_path;
+  char new_path[PATH_MAX];
   int path_size = 0, ret;
   OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
 
-  new_path = (char *) malloc (PATH_MAX);
   ret = xes_posix_create_file (new_path);
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
       /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
-      free_and_init (new_path);
     }
   else
     {
@@ -10540,15 +10750,9 @@ ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_pack_int (reply, path_size);
   ptr = or_pack_int (ptr, ret);
 
-  auto deleter = [buffer = new_path]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), new_path,
-				     path_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     path_size > 0 ? new_path : NULL, path_size, std::function<void ()> ());
 }
 
 /*
@@ -10590,7 +10794,8 @@ ses_posix_write_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   else
     {
       ret = xes_posix_write_file (path, buf, count, offset);
-      if (ret != NO_ERROR)
+      /* a success returns the bytes written; only a negative value is an error */
+      if (ret < 0)
 	{
 	  (void) return_error_to_client (thread_p, rid);
 	}
@@ -10633,7 +10838,8 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_unpack_int64 (ptr, &tmp_int64);
   count = (size_t) tmp_int64;
 
-  buf = (char *) malloc (count);
+  /* the client does not request 0 bytes; data of size 0 cannot be sent as the data it waits for */
+  buf = (count > 0) ? (char *) malloc (count) : NULL;
   if (buf == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
@@ -10641,9 +10847,17 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   else
     {
       ret = xes_posix_read_file (path, buf, count, offset);
-      if (ret != NO_ERROR)
+      /* a success returns the bytes read; only a negative value is an error */
+      if (ret < 0)
 	{
 	  (void) return_error_to_client (thread_p, rid);
+	}
+
+      /* the client expects count bytes, so do not send what was not read from the file */
+      if (ret < (INT64) count)
+	{
+	  size_t read_bytes = (ret > 0) ? (size_t) ret : 0;
+	  memset ((char *) buf + read_bytes, 0, count - read_bytes);
 	}
 
       ptr = or_pack_int64 (reply, (INT64) ret);
@@ -10706,7 +10920,8 @@ ses_posix_delete_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 void
 ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
-  char *src_path, *metaname, *new_path;
+  char *src_path, *metaname;
+  char new_path[PATH_MAX];
   int path_size = 0, ret;
   OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
@@ -10715,13 +10930,11 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_unpack_string_nocopy (request, &src_path);
   ptr = or_unpack_string_nocopy (ptr, &metaname);
 
-  new_path = (char *) malloc (PATH_MAX);
   ret = xes_posix_copy_file (src_path, metaname, new_path);
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
       /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
-      free_and_init (new_path);
     }
   else
     {
@@ -10731,15 +10944,9 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_pack_int (reply, path_size);
   ptr = or_pack_int (ptr, ret);
 
-  auto deleter = [buffer = new_path]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), new_path,
-				     path_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     path_size > 0 ? new_path : NULL, path_size, std::function<void ()> ());
 }
 
 /*
@@ -10756,7 +10963,8 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 void
 ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
-  char *src_path, *metaname, *new_path;
+  char *src_path, *metaname;
+  char new_path[PATH_MAX];
   int path_size = 0, ret;
   OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
@@ -10765,13 +10973,11 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_unpack_string_nocopy (request, &src_path);
   ptr = or_unpack_string_nocopy (ptr, &metaname);
 
-  new_path = (char *) malloc (PATH_MAX);
   ret = xes_posix_rename_file (src_path, metaname, new_path);
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
       /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
-      free_and_init (new_path);
     }
   else
     {
@@ -10781,15 +10987,9 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_pack_int (reply, path_size);
   ptr = or_pack_int (ptr, ret);
 
-  auto deleter = [buffer = new_path]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), new_path,
-				     path_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     path_size > 0 ? new_path : NULL, path_size, std::function<void ()> ());
 }
 
 /*
@@ -10922,6 +11122,12 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	  error = sysprm_set_error ((SYSPRM_ERR) error, NULL);
 	  (void) return_error_to_client (thread_p, rid);
 	}
+    }
+
+  if (error != NO_ERROR)
+    {
+      /* the session state took the parameters only if both the session and its parameters were set */
+      sysprm_free_session_parameters (&session_params);
     }
 
   area_size = 0;
@@ -11154,6 +11360,7 @@ ssession_get_last_insert_id (THREAD_ENTRY *thread_p, unsigned int rid, char *req
   data_reply = (char *) malloc (data_size);
   if (data_reply == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) data_size);
       (void) return_error_to_client (thread_p, rid);
       err = ER_FAILED;
       data_size = 0;
@@ -11234,7 +11441,7 @@ ssession_create_prepared_statement (THREAD_ENTRY *thread_p, unsigned int rid, ch
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
       css_send_abort_to_client (thread_p->conn_entry, rid);
-      goto error;
+      goto free_and_return;	/* the abort is the reply */
     }
   if (alias_print != NULL)
     {
@@ -11247,7 +11454,7 @@ ssession_create_prepared_statement (THREAD_ENTRY *thread_p, unsigned int rid, ch
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
       css_send_abort_to_client (thread_p->conn_entry, rid);
-      goto error;
+      goto free_and_return;	/* the abort is the reply */
     }
 
   /* For prepared statements, on the server side, we only use the user OID, the statement name and the alias print.
@@ -11257,6 +11464,7 @@ ssession_create_prepared_statement (THREAD_ENTRY *thread_p, unsigned int rid, ch
   if (info == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) data_size);
+      err = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error;
     }
   memcpy (info, data_request, data_size);
@@ -11283,6 +11491,7 @@ error:
   or_pack_int (reply, err);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
+free_and_return:
   /* free data */
   if (data_request != NULL)
     {
@@ -11529,7 +11738,7 @@ ssession_set_session_variables (THREAD_ENTRY *thread_p, unsigned int rid, char *
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
       css_send_abort_to_client (thread_p->conn_entry, rid);
-      goto cleanup;
+      return;			/* the abort is the reply */
     }
 
   /* a packed value takes at least one int, and or_unpack_db_value () must still bound each value by itself */
@@ -12080,7 +12289,7 @@ ssession_drop_session_variables (THREAD_ENTRY *thread_p, unsigned int rid, char 
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
       css_send_abort_to_client (thread_p->conn_entry, rid);
-      goto cleanup;
+      return;			/* the abort is the reply */
     }
 
   /* a packed value takes at least one int, and or_unpack_db_value () must still bound each value by itself */
@@ -12545,10 +12754,19 @@ netsr_spacedb (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
       /* success. pack space info */
       data_reply_length = or_packed_spacedb_size (all, vols, filesp);
       data_reply = (char *) malloc (data_reply_length);
-      ptr = or_pack_spacedb (data_reply, all, vols, filesp);
-      assert (ptr - data_reply == data_reply_length);
+      if (data_reply == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) data_reply_length);
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  data_reply_length = 0;
+	}
+      else
+	{
+	  ptr = or_pack_spacedb (data_reply, all, vols, filesp);
+	  assert (ptr - data_reply == data_reply_length);
+	}
     }
-  else
+  if (error_code != NO_ERROR)
     {
       /* error */
       (void) return_error_to_client (thread_p, rid);
@@ -12606,13 +12824,28 @@ sloaddb_init (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
 
   args.unpack (unpacker);
 
+  int error_code;
+  /* new returns NULL on a server build (memory_wrapper.hpp) */
   load_session *session = new load_session (args);
-  session->set_client_type (thread_p->conn_entry->client_type);
+  if (session == NULL)
+    {
+      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, sizeof (load_session));
+    }
+  else
+    {
+      session->set_client_type (thread_p->conn_entry->client_type);
 
-  int error_code = session_set_load_session (thread_p, session);
+      error_code = session_set_load_session (thread_p, session);
+      if (error_code != NO_ERROR)
+	{
+	  delete session;
+	}
+    }
+
   if (error_code != NO_ERROR)
     {
-      delete session;
+      (void) return_error_to_client (thread_p, rid);
     }
 
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
@@ -12659,23 +12892,9 @@ sloaddb_install_class (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_pack_int (ptr, error_code);
   ptr = or_pack_int (ptr, (is_ignored ? 1 : 0));
 
-  char *mem_cls_name = NULL;
-
-  if (buf_sz > 0)
-    {
-      mem_cls_name = (char *) malloc (cls_name.length () + 1);
-      std::memcpy (mem_cls_name, (char *) cls_name.c_str (), cls_name.length () + 1);
-    }
-
-  auto deleter = [buffer = mem_cls_name]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
+  /* send without a deleter: the send copies what it cannot write at once, so the buffer need not outlive it */
   css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-				     (char *) mem_cls_name, buf_sz, std::move (deleter));
+				     buf_sz > 0 ? (char *) cls_name.c_str () : NULL, buf_sz, std::function<void ()> ());
 }
 
 void
@@ -12690,30 +12909,53 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   char *reply_data = NULL;
   int reply_data_size = 0;
 
+  int error_code = NO_ERROR;
   bool use_temp_batch = false;
   unpacker.unpack_bool (use_temp_batch);
   if (!use_temp_batch)
     {
       batch = new cubload::batch ();
-      batch->unpack (unpacker);
+      if (batch == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cubload::batch));
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      else
+	{
+	  batch->unpack (unpacker);
+	}
     }
 
   bool is_batch_accepted = false;
   load_session *session = NULL;
 
-  int error_code = session_get_load_session (thread_p, session);
+  if (error_code == NO_ERROR)
+    {
+      error_code = session_get_load_session (thread_p, session);
+    }
   if (error_code == NO_ERROR)
     {
       assert (session != NULL);
       error_code = session->load_batch (*thread_p, batch, use_temp_batch, is_batch_accepted, status);
+      if (error_code == NO_ERROR)
+	{
+	  packer.set_buffer_and_pack_all (eb, status);
 
-      packer.set_buffer_and_pack_all (eb, status);
-
-      reply_data = eb.get_ptr ();
-      reply_data_size = (int) packer.get_current_size ();
+	  reply_data = eb.get_ptr ();
+	  reply_data_size = (int) packer.get_current_size ();
+	}
+      else if (er_errid () != NO_ERROR && er_has_error ())
+	{
+	  /* the client drops the reply data on an error, so send why load_batch () failed (e.g. no memory for a task) */
+	  return_error_to_client (thread_p, rid);
+	}
     }
   else
     {
+      /* load_batch () did not take the batch */
+      delete batch;
+      batch = NULL;
+
       if (er_errid () == NO_ERROR || !er_has_error ())
 	{
 	  error_code = ER_LDR_INVALID_STATE;
@@ -12730,22 +12972,9 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   ptr = or_pack_int (ptr, error_code);
   or_pack_int (ptr, (is_batch_accepted ? 1 : 0));
 
-  char *mem_reply = NULL;
-
-  if (reply_data_size > 0)
-    {
-      mem_reply = (char *) malloc (reply_data_size);
-      std::memcpy (mem_reply, reply_data, reply_data_size);
-    }
-  auto deleter = [buffer = mem_reply]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), mem_reply,
-				     reply_data_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once, so the buffer need not outlive it */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     reply_data_size > 0 ? reply_data : NULL, reply_data_size, std::function<void ()> ());
 }
 
 void
@@ -12781,24 +13010,12 @@ sloaddb_fetch_status (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
 
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *mem_buffer = NULL;
 
   or_pack_int (reply, buffer_size);
 
-  if (buffer_size > 0)
-    {
-      mem_buffer = (char *) malloc (buffer_size);
-      std::memcpy (mem_buffer, buffer, buffer_size);
-    }
-  auto deleter = [buffer = mem_buffer]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), mem_buffer,
-				     buffer_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once, so the buffer need not outlive it */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     buffer_size > 0 ? buffer : NULL, buffer_size, std::function<void ()> ());
 }
 
 void
@@ -12913,6 +13130,13 @@ sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
     }
 
 end:
+  if (error_code != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+      /* the client waits for a data packet when the size is not 0 */
+      buffer_size = 0;
+    }
+
   char *ptr2 = or_pack_int (reply, buffer_size);
   ptr2 = or_pack_int (ptr2, error_code);
 
@@ -13054,23 +13278,9 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   //    top_on_stack->end ();
   //  }
 
-  char *mem_reply = NULL;
-
-  if (reply_data_size > 0)
-    {
-      mem_reply = (char *) malloc (reply_data_size);
-      std::memcpy (mem_reply, reply_data, reply_data_size);
-    }
-
-  auto deleter = [buffer = mem_reply]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), mem_reply,
-				     reply_data_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once, so the buffer need not outlive it */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     reply_data_size > 0 ? reply_data : NULL, reply_data_size, std::function<void ()> ());
 
   /*
     if (top_on_stack)
@@ -14553,36 +14763,24 @@ error:
       ptr = or_pack_int (reply, strlen (classname));
       or_pack_int (ptr, error_code);
 
-      char *mem_classname = (char *) malloc (strlen (classname) + 1);
-      std::memcpy (mem_classname, classname, strlen (classname) + 1);
-      deleter = [buffer = mem_classname]() noexcept
-      {
-	if (buffer != NULL)
-	  {
-	    free (buffer);
-	  }
-      };
-      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), mem_classname,
-					 strlen (classname), std::move (deleter));
+      /* send without a deleter: the send copies what it cannot write at once */
+      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+					 strlen (classname) > 0 ? (char *) classname : NULL, strlen (classname),
+					 std::function<void ()> ());
     }
   else if (error_code == ER_FLASHBACK_INVALID_TIME)
     {
-      area = (char *) malloc (OR_INT64_SIZE);
+      OR_ALIGNED_BUF (OR_INT64_SIZE) a_creation;
+      char *creation = OR_ALIGNED_BUF_START (a_creation);
 
       ptr = or_pack_int (reply, OR_INT64_SIZE);
       or_pack_int (ptr, error_code);
 
-      or_pack_int64 (area, log_Gl.hdr.db_creation);
+      or_pack_int64 (creation, log_Gl.hdr.db_creation);
 
-      deleter = [buffer = area]() noexcept
-      {
-	if (buffer != NULL)
-	  {
-	    free (buffer);
-	  }
-      };
-      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), area,
-					 OR_INT64_SIZE, std::move (deleter));
+      /* send without a deleter: the send copies what it cannot write at once */
+      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), creation,
+					 OR_INT64_SIZE, std::function<void ()> ());
     }
   else
     {
@@ -14800,21 +14998,16 @@ error:
 
   if (error_code == ER_FLASHBACK_SCHEMA_CHANGED)
     {
-      area = (char *) malloc (OR_OID_SIZE);
+      OR_ALIGNED_BUF (OR_OID_SIZE) a_invalid_class;
+      char *invalid_class = OR_ALIGNED_BUF_START (a_invalid_class);
 
       ptr = or_pack_int (reply, OR_OID_SIZE);
       or_pack_int (ptr, error_code);
-      or_pack_oid (area, &context.invalid_class);
+      or_pack_oid (invalid_class, &context.invalid_class);
 
-      deleter = [buffer = area]() noexcept
-      {
-	if (buffer != NULL)
-	  {
-	    free (buffer);
-	  }
-      };
-      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), area,
-					 OR_OID_SIZE, std::move (deleter));
+      /* send without a deleter: the send copies what it cannot write at once */
+      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+					 invalid_class, OR_OID_SIZE, std::function<void ()> ());
     }
   else
     {
@@ -14862,21 +15055,10 @@ splcsql_transfer_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_pack_int (ptr, ext_blk.get_size ());
   ptr = or_pack_int (ptr, error);
 
-  char *mem_ext_blk = NULL;
-  if (ext_blk.get_size () > 0)
-    {
-      mem_ext_blk = (char *) malloc (ext_blk.get_size ());
-      std::memcpy (mem_ext_blk, ext_blk.get_ptr (), ext_blk.get_size ());
-    }
-  auto deleter = [buffer = mem_ext_blk]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
+  /* send without a deleter: the send copies what it cannot write at once, so the buffer need not outlive it */
   css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-				     mem_ext_blk, ext_blk.get_size (), std::move (deleter));
+				     ext_blk.get_size () > 0 ? ext_blk.get_ptr () : NULL, (int) ext_blk.get_size (),
+				     std::function<void ()> ());
 }
 
 /*
