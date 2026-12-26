@@ -2134,7 +2134,7 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.bi = 1024 * 1024}},
    {false, {.bi = 1024 * 1024}},
    {false, {.bi = 32 * 1024 * 1024}},
-   {false, {.bi = 64}},
+   {false, {.bi = PRM_STRING_MAX_SIZE_BYTES_LOWER}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},

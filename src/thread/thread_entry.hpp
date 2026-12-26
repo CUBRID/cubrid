@@ -232,6 +232,8 @@ namespace cubthread
       entry ();
       ~entry ();
 
+      void create_private_heap (void *area);
+
       // enumerations
       enum class status
       {

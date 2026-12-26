@@ -716,14 +716,15 @@ struct scan_id_struct
   bool click_counter_scan;	/* a click counter's scan, which changes no row.  Kept across a partition switch. */
   SCAN_OPERATION_TYPE scan_op_type;	/* SELECT, DELETE, UPDATE */
 
-  int fixed;			/* if true, pages containing scan items in a group keep fixed */
+  bool fixed;			/* if true, pages containing scan items in a group keep fixed */
   bool cached_scan;		/* cached (copy-to-local-cache) scan activation; persists across partition reopens */
-  int grouped;			/* if true, the scan items are accessed group by group, instead of a whole single scan
+  bool grouped;			/* if true, the scan items are accessed group by group, instead of a whole single scan
 				 * from beginning to end. */
-  int qualified_block;		/* scan block has qualified items, initially set to true */
+  bool qualified_block;		/* scan block has qualified items, initially set to true */
+  bool single_fetched;		/* if true, first qualified scan item already fetched. */
+  bool null_fetched;		/* if true, null-padding scan item already fetched. used in outer join */
+  bool scan_immediately_stop;
   QPROC_SINGLE_FETCH single_fetch;	/* scan fetch mode */
-  int single_fetched;		/* if true, first qualified scan item already fetched. */
-  int null_fetched;		/* if true, null-padding scan item already fetched. used in outer join */
   QPROC_QUALIFICATION qualification;	/* see QPROC_QUALIFICATION; used for both input and output parameter */
   DB_VALUE *join_dbval;		/* A dbval from another table for simple JOIN terms. if set, and unbound, no rows can
 				 * match. row or end of scan will be returned with no actual SCAN. */
@@ -749,7 +750,6 @@ struct scan_id_struct
 
   SCAN_STATS scan_stats;
   SCAN_STATS *partition_stats;
-  bool scan_immediately_stop;
 };				/* Scan Identifier */
 
 #define SCAN_IS_INDEX_COVERED(iscan_id_p) \

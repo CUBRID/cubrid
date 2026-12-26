@@ -29382,6 +29382,45 @@ qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
 }
 
 /*
+ * qexec_get_local_datetime () - the local date and time of a second, for SYSDATE and the like
+ *   return: NO_ERROR, or ER_code
+ *   sec(in): seconds since the epoch
+ *   datetime(out): its local date and time, with no milliseconds
+ *
+ * Note: Each query starts with this, whether it uses the time or not. localtime_r () parses the rule of the time zone
+ *	 and takes a lock of the process each time, so a thread keeps the last second it converted.
+ */
+static int
+qexec_get_local_datetime (time_t sec, DB_DATETIME * datetime)
+{
+  static thread_local time_t last_sec = -1;
+  static thread_local DB_DATETIME last_datetime;
+
+  if (sec != last_sec)
+    {
+      struct tm tm_val;
+      int error;
+
+      if (localtime_r (&sec, &tm_val) == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DATE_CONVERSION, 0);
+	  return ER_DATE_CONVERSION;
+	}
+      error = db_datetime_encode (&last_datetime, tm_val.tm_mon + 1, tm_val.tm_mday, tm_val.tm_year + 1900,
+				  tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, 0);
+      if (error != NO_ERROR)
+	{
+	  last_sec = -1;
+	  return error;
+	}
+      last_sec = sec;
+    }
+
+  *datetime = last_datetime;
+  return NO_ERROR;
+}
+
+/*
  * qexec_execute_query () -
  *   return: Query result list file identifier, or NULL
  *   xasl(in)   : XASL Tree pointer
@@ -29412,10 +29451,10 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   QFILE_LIST_ID *list_id = NULL;
   XASL_STATE xasl_state;
   QFILE_LIST_CACHE_HOLDER *sub_cache_holders = NULL;
-  struct tm *c_time_struct, tm_val;
   int tran_index;
 
 #if defined(CUBRID_DEBUG)
+  struct tm tm_val;
   static int trace = -1;
   static FILE *fp = NULL;
 
@@ -29549,28 +29588,18 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   time_t sec;
   int millisec;
   util_get_second_and_ms_since_epoch (&sec, &millisec);
-  c_time_struct = localtime_r (&sec, &tm_val);
 
   xasl_state.vd.sys_epochtime = (DB_TIMESTAMP) sec;
   xasl_state.vd.sys_tz_offset_mins = 0;
   xasl_state.vd.sys_tz_offset_set = false;
 
-  if (c_time_struct == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DATE_CONVERSION, 0);
-      qexec_failure_line (__LINE__, &xasl_state);
-      stat = ER_DATE_CONVERSION;
-      goto query_error;
-    }
-
-  stat = db_datetime_encode (&xasl_state.vd.sys_datetime, c_time_struct->tm_mon + 1, c_time_struct->tm_mday,
-			     c_time_struct->tm_year + 1900, c_time_struct->tm_hour, c_time_struct->tm_min,
-			     c_time_struct->tm_sec, millisec);
+  stat = qexec_get_local_datetime (sec, &xasl_state.vd.sys_datetime);
   if (stat != NO_ERROR)
     {
       qexec_failure_line (__LINE__, &xasl_state);
       goto query_error;
     }
+  xasl_state.vd.sys_datetime.time += millisec;
 
   rand_buf_p = qmgr_get_rand_buf (thread_p);
   lrand48_r (rand_buf_p, &xasl_state.vd.lrand);

@@ -304,8 +304,11 @@ typedef enum
 #define PGBUF_SHOULD_IGNORE_UNFIX(th, buf) false
 #endif
 
-#define HASH_SIZE_BITS 20
-#define PGBUF_HASH_SIZE (1 << HASH_SIZE_BITS)
+/* the buffer hash table has PGBUF_HASH_BUCKETS_PER_BUFFER buckets for each buffer, as a power of two within these bits.
+ * The largest table serves the buffers from 2 GB on (16 KB pages). */
+#define PGBUF_HASH_MAX_SIZE_BITS 20
+#define PGBUF_HASH_MIN_SIZE_BITS 12
+#define PGBUF_HASH_BUCKETS_PER_BUFFER 8
 
 #define UINT16MAX 65534
 
@@ -504,8 +507,8 @@ struct pgbuf_bcb
   int owner_mutex;		/* mutex owner */
 #endif				/* SERVER_MODE */
   VPID vpid;			/* Volume and page identifier of resident page */
-  PGBUF_ATOMIC_LATCH atomic_latch;	/* atomic latch */
   volatile int flags;
+  PGBUF_ATOMIC_LATCH atomic_latch;	/* atomic latch */
 #if defined(SERVER_MODE)
   THREAD_ENTRY *next_wait_thrd;	/* BCB waiting queue */
 #endif				/* SERVER_MODE */
@@ -793,6 +796,8 @@ struct pgbuf_buffer_pool
 
   PGBUF_BCB *BCB_table;		/* BCB table */
   PGBUF_BUFFER_HASH *buf_hash_table;	/* buffer hash table */
+  unsigned int buf_hash_mask;	/* number of its buckets, a power of two, minus 1 */
+  int buf_hash_volid_shift;	/* PGBUF_HASH_MAX_SIZE_BITS minus the bits of the mask */
   PGBUF_BUFFER_LOCK *buf_lock_table;	/* buffer lock table */
   PGBUF_IOPAGE_BUFFER *iopage_table;	/* IO page table */
   int num_LRU_list;		/* number of shared LRU lists */
@@ -1613,34 +1618,20 @@ pgbuf_thread_variables_init (THREAD_ENTRY * thread_p)
 STATIC_INLINE unsigned int
 pgbuf_hash_func_mirror (const VPID * vpid)
 {
-#define VOLID_LSB_BITS 8
-  int i;
   unsigned int hash_val;
-  unsigned int volid_lsb;
-  unsigned int reversed_volid_lsb = 0;
-  unsigned int lsb_mask;
-  unsigned int reverse_mask;
+  unsigned int volid_lsb = vpid->volid & 0xFF;
+  unsigned int reversed_volid_lsb;
 
-  volid_lsb = vpid->volid;
+  /* reverse the 8 bits: the first product and mask spread them, the second product gathers them in bits 32 to 39 */
+  reversed_volid_lsb =
+    (unsigned int) (((((UINT64) volid_lsb * 0x80200802ULL) & 0x0884422110ULL) * 0x0101010101ULL) >> 32) & 0xFF;
+  reversed_volid_lsb <<= PGBUF_HASH_MAX_SIZE_BITS - 8;
 
-  lsb_mask = 1;
-  reverse_mask = 1 << (HASH_SIZE_BITS - 1);
-
-  for (i = VOLID_LSB_BITS; i > 0; i--)
-    {
-      if (volid_lsb & lsb_mask)
-	{
-	  reversed_volid_lsb |= reverse_mask;
-	}
-      reverse_mask = reverse_mask >> 1;
-      lsb_mask = lsb_mask << 1;
-    }
-
-  hash_val = vpid->pageid ^ reversed_volid_lsb;
-  hash_val = hash_val & ((1 << HASH_SIZE_BITS) - 1);
+  /* the volume bits, reversed, are the highest bits of the bucket number whatever the size of the table is */
+  hash_val = vpid->pageid ^ (reversed_volid_lsb >> pgbuf_Pool.buf_hash_volid_shift);
+  hash_val = hash_val & pgbuf_Pool.buf_hash_mask;
 
   return hash_val;
-#undef VOLID_LSB_BITS
 }
 
 /*
@@ -1977,7 +1968,7 @@ pgbuf_finalize (void)
   /* final task for buffer hash table */
   if (pgbuf_Pool.buf_hash_table != NULL)
     {
-      hash_size = PGBUF_HASH_SIZE;
+      hash_size = (size_t) pgbuf_Pool.buf_hash_mask + 1;
       for (j = 0; j < hash_size; j++)
 	{
 	  pthread_mutex_destroy (&pgbuf_Pool.buf_hash_table[j].hash_mutex);
@@ -6580,9 +6571,18 @@ static int
 pgbuf_initialize_hash_table (void)
 {
   size_t hashsize, i;
+  int bits = PGBUF_HASH_MIN_SIZE_BITS;
+
+  while (bits < PGBUF_HASH_MAX_SIZE_BITS
+	 && ((size_t) 1 << bits) < (size_t) pgbuf_Pool.num_buffers * PGBUF_HASH_BUCKETS_PER_BUFFER)
+    {
+      bits++;
+    }
 
   /* allocate space for the buffer hash table */
-  hashsize = PGBUF_HASH_SIZE;
+  hashsize = (size_t) 1 << bits;
+  pgbuf_Pool.buf_hash_mask = (unsigned int) (hashsize - 1);
+  pgbuf_Pool.buf_hash_volid_shift = PGBUF_HASH_MAX_SIZE_BITS - bits;
   pgbuf_Pool.buf_hash_table = (PGBUF_BUFFER_HASH *) malloc (hashsize * PGBUF_BUFFER_HASH_SIZEOF);
   if (pgbuf_Pool.buf_hash_table == NULL)
     {

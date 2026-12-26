@@ -130,27 +130,27 @@ struct indx_info
   OID class_oid;
   RANGE_TYPE range_type;	/* range type */
   KEY_INFO key_info;		/* key information */
-  int orderby_desc;		/* first column of the order by is desc */
-  int groupby_desc;		/* first column of the group by is desc */
-  int use_desc_index;		/* using descending index */
-  int orderby_skip;		/* order by skip information */
-  int groupby_skip;		/* group by skip information */
+  bool orderby_desc;		/* first column of the order by is desc */
+  bool groupby_desc;		/* first column of the group by is desc */
+  bool use_desc_index;		/* using descending index */
+  bool orderby_skip;		/* order by skip information */
+  bool groupby_skip;		/* group by skip information */
+  bool use_iss;			/* flag set if using index skip scan */
   int analytic_sort_cols;	/* number of the leading columns an analytic sort skipped by this scan covers, 0 if none */
   int analytic_desc_cols;	/* bit i: that sort is descending on the i-th of them; the keys of a key list are
 				 * read in that order (scan_get_index_oidset) */
-  int use_iss;			/* flag set if using index skip scan */
   int func_idx_col_id;		/* function expression column position, if the index is a function index */
   KEY_RANGE iss_range;		/* placeholder range used for ISS; must be created on the broker */
-  int ils_prefix_len;		/* index loose scan prefix length */
   int num_key_attrs;		/* number of attributes of the index key */
-  int *key_attr_ids;		/* their ids */
   int key_prefix_length;	/* prefix length of a single column prefix index, 0 if none */
+  int *key_attr_ids;		/* their ids */
   tp_domain *key_type;		/* the B-tree's key domain, its root header's */
   /* CBRD-27583: the comparisons of the scan's search key bounds, decided by XASL generation
    * (pt_decide_key_compares): each distinct bound's with the index keys, which the key ranges point to, and those of
    * two bounds */
   DOMAIN_KEY_BOUND *key_bounds;
   int n_key_bounds;
+  int ils_prefix_len;		/* index loose scan prefix length */
   const DOMAIN_KEY_RANGES *key_ranges_compares;
   INDX_ROOT_INFO root_info;	/* server only */
 };				/* index information structure */

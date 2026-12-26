@@ -774,6 +774,12 @@ if(WIN32)
 endif(WIN32)
 
 target_compile_definitions(cubrid PRIVATE SERVER_MODE EnableThreadMonitoring CUBRID_EXPORTING ${COMMON_DEFS})
+if(UNIX)
+  # Only cub_server and the unit tests link this library, and nothing loads it with dlopen (), so its thread locals are
+  # in the static TLS block: read them there instead of calling __tls_get_addr () each time. Unlike this one,
+  # libcubridcs and libcubridsa are loaded with dlopen ().
+  target_compile_options(cubrid PRIVATE -ftls-model=initial-exec)
+endif(UNIX)
 if(WIN32)
   set_source_files_properties(${HEAPLAYERS_DIR}/customheaps.cpp PROPERTIES COMPILE_FLAGS -Od)
   set_source_files_properties(

@@ -157,24 +157,24 @@ struct SUBKEY_INFO
    * one of those guys, at no particularly great cost in performance,
    * and a big win in maintainability.
    */
-  int is_desc;
+  bool is_desc;
 
-  int is_nulls_first;
+  bool is_nulls_first;
 
   bool use_cmp_dom;		/* when true, use cmp_dom to make comparing */
 
   /* the normalized key (CBRD-28357): how this key is encoded in it (QFILE_SORT_NK_*, 0 = cannot be), and for a string
    * key its collation (LANG_COLLATION *), the collation's LANG_SORT_KEY_KIND and the trailing space flag of sort_f */
-  int nk_kind;
-  const void *nk_coll;
-  int nk_lang_kind;
   bool nk_ti;
+  int nk_kind;
+  int nk_lang_kind;
+  const void *nk_coll;
 };
 
 struct SORTKEY_INFO
 {
   int nkeys;			/* The number of columns in use today. */
-  int use_original;		/* False iff the sort keys consist of all of the input record fields, i.e., if we'll
+  bool use_original;		/* False iff the sort keys consist of all of the input record fields, i.e., if we'll
 				 * reconstruct the input records from the keys rather than look them up again in the
 				 * original file. */
   SUBKEY_INFO *key;		/* Points to `default_keys' if `nkeys' <= 8; otherwise it points to malloc'ed space. */

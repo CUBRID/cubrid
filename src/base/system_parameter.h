@@ -766,6 +766,11 @@ extern "C"
 #define PRM_SERVER_SESSION(id)  (((GET_PRM (id))->static_flag & SERVER_SESSION_MASK) == SERVER_SESSION_CHCK)
 
 /*
+ * for PRM_ID_STRING_MAX_SIZE_BYTES
+ */
+#define PRM_STRING_MAX_SIZE_BYTES_LOWER	64	/* lower limit */
+
+/*
  * for PRM_ID_PARALLELISM
  */
 #define PRM_MAX_PARALLELISM	32	/* Limit set to 32 for flexibility; efficiency is low beyond 16. */

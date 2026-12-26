@@ -2405,6 +2405,7 @@ stx_build_xasl_header (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE_HEADER * xa
 static char *
 stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
 {
+  int flag_value;
   xasl->limit_compare = NULL;
   int offset;
   int tmp, i;
@@ -2606,7 +2607,8 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
 	}
     }
 
-  ptr = or_unpack_int (ptr, &xasl->is_single_tuple);
+  ptr = or_unpack_int (ptr, &flag_value);
+  xasl->is_single_tuple = (flag_value != 0);
 
   /* owning predicate-operand regu of an uncorrelated scalar subquery (offset 0 = none);
    * offset-dedup aliasing restores the exact predicate regu. */
@@ -3561,6 +3563,7 @@ stx_build_fetch_proc (THREAD_ENTRY * thread_p, char *ptr, FETCH_PROC_NODE * obj_
 static char *
 stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NODE * stx_build_list_proc)
 {
+  int flag_value;
   int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -3712,7 +3715,8 @@ stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NOD
       assert (stx_build_list_proc->g_grbynum_val->need_clear == false);
     }
 
-  ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_hash_eligible);
+  ptr = or_unpack_int (ptr, &flag_value);
+  stx_build_list_proc->g_hash_eligible = (flag_value != 0);
   stx_build_list_proc->agg_hash_context =
     (AGGREGATE_HASH_CONTEXT *) stx_alloc_struct (thread_p, sizeof (*stx_build_list_proc->agg_hash_context));
   std::memset (stx_build_list_proc->agg_hash_context, 0, sizeof (*stx_build_list_proc->agg_hash_context));
@@ -3789,7 +3793,8 @@ stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NOD
 
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_func_count);
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_grbynum_flag);
-  ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_with_rollup);
+  ptr = or_unpack_int (ptr, &flag_value);
+  stx_build_list_proc->g_with_rollup = (flag_value != 0);
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
@@ -3976,6 +3981,7 @@ stx_attach_agg_prog_image (THREAD_ENTRY * thread_p, int offset, AGGREGATE_TYPE *
 static char *
 stx_build_buildvalue_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDVALUE_PROC_NODE * stx_build_value_proc)
 {
+  int flag_value;
   int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -4046,7 +4052,8 @@ stx_build_buildvalue_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDVALUE_PROC_N
 	}
     }
 
-  ptr = or_unpack_int (ptr, &stx_build_value_proc->is_always_false);
+  ptr = or_unpack_int (ptr, &flag_value);
+  stx_build_value_proc->is_always_false = (flag_value != 0);
 
   /* the copy of the last aggregated row lives with one execution (qexec_keep_last_row ()) */
   stx_build_value_proc->last_row = NULL;
@@ -4803,6 +4810,7 @@ stx_restore_odku_info (THREAD_ENTRY * thread_p, char *ptr)
 static char *
 stx_build_update_proc (THREAD_ENTRY * thread_p, char *ptr, UPDATE_PROC_NODE * update_info)
 {
+  int flag_value;
   int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -4859,8 +4867,10 @@ stx_build_update_proc (THREAD_ENTRY * thread_p, char *ptr, UPDATE_PROC_NODE * up
     }
 
   ptr = or_unpack_int (ptr, &update_info->wait_msecs);
-  ptr = or_unpack_int (ptr, &update_info->no_logging);
-  ptr = or_unpack_int (ptr, &update_info->no_supplemental_log);
+  ptr = or_unpack_int (ptr, &flag_value);
+  update_info->no_logging = (flag_value != 0);
+  ptr = or_unpack_int (ptr, &flag_value);
+  update_info->no_supplemental_log = (flag_value != 0);
   ptr = or_unpack_int (ptr, &update_info->num_orderby_keys);
 
   /* restore MVCC condition reevaluation data */
@@ -4979,6 +4989,7 @@ error:
 static char *
 stx_build_insert_proc (THREAD_ENTRY * thread_p, char *ptr, INSERT_PROC_NODE * insert_info)
 {
+  int flag_value;
   int offset;
   int i;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
@@ -5034,10 +5045,13 @@ stx_build_insert_proc (THREAD_ENTRY * thread_p, char *ptr, INSERT_PROC_NODE * in
 	}
     }
 
-  ptr = or_unpack_int (ptr, &insert_info->has_uniques);
+  ptr = or_unpack_int (ptr, &flag_value);
+  insert_info->has_uniques = (flag_value != 0);
   ptr = or_unpack_int (ptr, &insert_info->wait_msecs);
-  ptr = or_unpack_int (ptr, &insert_info->no_logging);
-  ptr = or_unpack_int (ptr, &insert_info->do_replace);
+  ptr = or_unpack_int (ptr, &flag_value);
+  insert_info->no_logging = (flag_value != 0);
+  ptr = or_unpack_int (ptr, &flag_value);
+  insert_info->do_replace = (flag_value != 0);
   ptr = or_unpack_int (ptr, &insert_info->pruning_type);
 
   ptr = or_unpack_int (ptr, &offset);
@@ -6669,6 +6683,7 @@ stx_build_key_compares (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_inf
 static char *
 stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
 {
+  int flag_value;
   int tmp, offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -6685,21 +6700,27 @@ stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
       return NULL;
     }
 
-  ptr = or_unpack_int (ptr, &indx_info->orderby_desc);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->orderby_desc = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->groupby_desc);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->groupby_desc = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->use_desc_index);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->use_desc_index = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->orderby_skip);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->orderby_skip = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->groupby_skip);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->groupby_skip = (flag_value != 0);
 
   ptr = or_unpack_int (ptr, &indx_info->analytic_sort_cols);
 
   ptr = or_unpack_int (ptr, &indx_info->analytic_desc_cols);
 
-  ptr = or_unpack_int (ptr, &indx_info->use_iss);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->use_iss = (flag_value != 0);
 
   ptr = or_unpack_int (ptr, &indx_info->ils_prefix_len);
 
