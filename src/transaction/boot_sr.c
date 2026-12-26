@@ -3600,6 +3600,37 @@ boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * c
 }
 #endif /* SERVER_MODE */
 
+#if defined(SERVER_MODE)
+/*
+ * boot_recheck_ha_state_after_release () - recheck HA to-be-standby transition
+ *   after a normal client's transaction index has been released
+ *   return: void
+ *   thread_p(in): worker thread entry
+ *   preserve_error(in): preserve caller error stack around state change logging
+ */
+static void
+boot_recheck_ha_state_after_release (THREAD_ENTRY * thread_p, bool preserve_error)
+{
+  int save_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  if (preserve_error)
+    {
+      er_stack_push ();
+    }
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, LOG_SYSTEM_TRAN_INDEX);
+  if (css_check_ha_server_state_for_client (thread_p, CSS_HA_STATE_CHECK_UNREGISTER_CLIENT) != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE,
+		    "boot_recheck_ha_state_after_release: css_check_ha_server_state_for_client() error\n");
+    }
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_index);
+  if (preserve_error)
+    {
+      er_stack_pop ();
+    }
+}
+#endif /* SERVER_MODE */
+
 /*
  * xboot_register_client () - register a client
  *
@@ -3728,8 +3759,15 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
   if (thread_p->conn_entry->status != CONN_OPEN)
     {
       /* the connection is going down. stop it */
-      logtb_release_tran_index (thread_p, tran_index);
-      tran_index = NULL_TRAN_INDEX;
+      if (tran_index != NULL_TRAN_INDEX)
+	{
+	  logtb_release_tran_index (thread_p, tran_index);
+	  if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
+	    {
+	      boot_recheck_ha_state_after_release (thread_p, true);
+	    }
+	  tran_index = NULL_TRAN_INDEX;
+	}
     }
   else if (tran_index != NULL_TRAN_INDEX && !thread_p->conn_entry->claim_tran_index (tran_index))
     {
@@ -3737,6 +3775,10 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
        * registration on this connection, run at the same time, passed the check
        * above too and got its index in first: give this one back */
       logtb_release_tran_index (thread_p, tran_index);
+      if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
+	{
+	  boot_recheck_ha_state_after_release (thread_p, true);
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       *tran_state = TRAN_UNACTIVE_UNKNOWN;
       tran_index = NULL_TRAN_INDEX;
@@ -3773,9 +3815,10 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
       /* Check the server's state for HA action for this client */
       if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
 	{
-	  if (css_check_ha_server_state_for_client (thread_p, 1) != NO_ERROR)
+	  if (css_check_ha_server_state_for_client (thread_p, CSS_HA_STATE_CHECK_REGISTER_CLIENT) != NO_ERROR)
 	    {
 	      logtb_release_tran_index (thread_p, tran_index);
+	      boot_recheck_ha_state_after_release (thread_p, true);
 	      er_log_debug (ARG_FILE_LINE, "xboot_register_client: css_check_ha_server_state_for_client() error\n");
 	      *tran_state = TRAN_UNACTIVE_UNKNOWN;
 	      client_credential->db_user = db_user_save;
@@ -3823,6 +3866,7 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 #if defined(SERVER_MODE)
   int client_id;
   CSS_CONN_ENTRY *conn;
+  bool is_normal_client = false;
 #endif /* SERVER_MODE */
 
   if (BO_IS_SERVER_RESTARTED () && tran_index != NULL_TRAN_INDEX)
@@ -3850,14 +3894,8 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 	{
 	  css_notify_ha_log_applier_state (thread_p, HA_LOG_APPLIER_STATE_UNREGISTERED);
 	}
-      /* Check the server's state for HA action for this client */
-      if (BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type))
-	{
-	  if (css_check_ha_server_state_for_client (thread_p, 2) != NO_ERROR)
-	    {
-	      er_log_debug (ARG_FILE_LINE, "xboot_unregister_client: css_check_ha_server_state_for_client() error\n");
-	    }
-	}
+      /* Check the server's state for HA action for this client after releasing tran_index */
+      is_normal_client = BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type);
 #else
       if (tdes == NULL)
 	{
@@ -3904,6 +3942,13 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 
       /* Release the transaction index */
       logtb_release_tran_index (thread_p, tran_index);
+
+#if defined(SERVER_MODE)
+      if (is_normal_client)
+	{
+	  boot_recheck_ha_state_after_release (thread_p, false);
+	}
+#endif /* SERVER_MODE */
 
       LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_index);
     }

@@ -2269,6 +2269,9 @@ logtb_count_clients_with_type (THREAD_ENTRY * thread_p, int client_type)
 /*
  * logtb_count_clients - count number of transaction indices
  *   return: number of clients
+ *
+ * Note: a loose end is not counted (for example, a 2PC prepared transaction
+ *       left by a disconnected client); it has no connection left to drain.
  */
 int
 logtb_count_clients (THREAD_ENTRY * thread_p)
@@ -2282,7 +2285,7 @@ logtb_count_clients (THREAD_ENTRY * thread_p)
   for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes != NULL && tdes->trid != NULL_TRANID)
+      if (tdes != NULL && tdes->trid != NULL_TRANID && !tdes->isloose_end)
 	{
 	  if (BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type))
 	    {
