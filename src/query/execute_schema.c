@@ -12721,7 +12721,9 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 		}
 	      else if (!prm_get_bool_value (PRM_ID_ALTER_TABLE_CHANGE_TYPE_STRICT))
 		{
-		  char query[SM_MAX_IDENTIFIER_LENGTH * 4 + 36] = { 0 };
+		  /* Three names, the fixed text with the NO_SUPPLEMENTAL_LOG hint (61) and the longest hard
+		   * default (37) fit in the extra name and 64 */
+		  char query[SM_MAX_IDENTIFIER_LENGTH * 4 + 64] = { 0 };
 		  const char *class_name = NULL;
 		  const char *hard_default =
 		    get_hard_default_for_type (alter->info.alter.alter_clause.attr_mthd.attr_def_list->type_enum);
@@ -12737,8 +12739,20 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 
 		  assert (class_name != NULL && att_name != NULL && hard_default != NULL);
 
-		  snprintf (query, SM_MAX_IDENTIFIER_LENGTH * 4 + 30, "UPDATE [%s] SET [%s]=%s WHERE [%s] IS NULL",
-			    class_name, att_name, hard_default, att_name);
+		  /* When CDC gets the ALTER as its DDL item, the rows are not logged for it.
+		   * do_supplemental_statement () logs no DDL item with supplemental_log=2, without the text of the
+		   * statement (loaddb -s, csql --no-single-line) or in stand-alone mode; then the rows are all that CDC
+		   * gets */
+#if defined (SA_MODE)
+		  const bool has_ddl_item = false;
+#else
+		  const bool has_ddl_item = prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) == 1
+		    && alter->sql_user_text != NULL;
+#endif
+		  const char *hint = has_ddl_item ? "/*+ NO_SUPPLEMENTAL_LOG */ " : "";
+
+		  snprintf (query, sizeof (query), "UPDATE %s[%s] SET [%s]=%s WHERE [%s] IS NULL", hint, class_name,
+			    att_name, hard_default, att_name);
 		  error = do_run_update_query_for_class (query, class_mop, &update_rows_count);
 		  if (error != NO_ERROR)
 		    {
@@ -17911,14 +17925,23 @@ do_run_update_query_for_class (char *query, MOP class_mop, int *row_count)
   int error = NO_ERROR;
   DB_SESSION *session = NULL;
   int stmt_id = 0;
-  bool save_tr_state = tr_get_execution_state ();
-  bool check_tr_state = false;
+  bool save_tr_state;
 
   assert (query != NULL);
   assert (class_mop != NULL);
   assert (row_count != NULL);
 
   *row_count = -1;
+
+  /*
+   * We are going to perform an UPDATE on the table. We need to disable
+   * the triggers because these are not UPDATES that the user required
+   * explicitly. Disable them before the compilation: if the table has an
+   * active row-level UPDATE trigger, the compilation chooses to update the
+   * rows one by one from the client, and then the server does not get the
+   * NO_SUPPLEMENTAL_LOG hint of the query.
+   */
+  save_tr_state = tr_set_execution_state (false);
 
   lang_set_parser_use_client_charset (false);
   session = db_open_buffer (query);
@@ -17943,15 +17966,6 @@ do_run_update_query_for_class (char *query, MOP class_mop, int *row_count)
       error = er_errid ();
       goto end;
     }
-
-  /*
-   * We are going to perform an UPDATE on the table. We need to disable
-   * the triggers because these are not UPDATES that the user required
-   * explicitly.
-   */
-
-  check_tr_state = tr_set_execution_state (false);
-  assert (check_tr_state == save_tr_state);
 
   error = db_execute_statement_local (session, stmt_id, NULL);
   if (error < 0)

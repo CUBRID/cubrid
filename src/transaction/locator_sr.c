@@ -17007,7 +17007,18 @@ xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int
 	    }
 	  else
 	    {
+	      bool save_no_supplemental_log = thread_p->no_supplemental_log;
+
+	      /* No supplemental log for the rewritten row with supplemental_log=1: CDC gets the ALTER as its DDL
+	       * item, unless the client logs none (loaddb -s, csql --no-single-line, stand-alone), which is not known
+	       * here. The item of the row would have no column values, as its undo image is of an older representation
+	       * (cdc_make_dml_loginfo ()). With 2, the ALTER has no DDL item and the item of the row is kept */
+	      if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) == 1)
+		{
+		  thread_p->no_supplemental_log = true;
+		}
 	      error = heap_object_upgrade_domain (thread_p, &upd_scancache, &attr_info, &obj->oid, att_id);
+	      thread_p->no_supplemental_log = save_no_supplemental_log;
 	    }
 
 	  if (error != NO_ERROR)
