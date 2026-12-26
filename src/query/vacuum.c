@@ -69,6 +69,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <new>
 #include <stack>
 #include <type_traits>
 #include <vector>
@@ -822,9 +823,6 @@ vacuum_init_thread_context (cubthread::entry &context, thread_type type, VACUUM_
   context.type = type;
   context.vacuum_worker = worker;
   context.check_interrupt = false;
-
-  assert (context.get_system_tdes () == NULL);
-  context.claim_system_worker ();
 }
 
 // class vacuum_master_entry_manager
@@ -842,6 +840,8 @@ class vacuum_master_entry_manager : public cubthread::daemon_entry_manager
       vacuum_Master.state = VACUUM_WORKER_STATE_EXECUTE;
 
       vacuum_init_thread_context (context, TT_VACUUM_MASTER, &vacuum_Master);
+      assert (context.get_system_tdes () == NULL);
+      context.claim_system_worker ();
     }
 
     void on_daemon_retire (cubthread::entry &context) final
@@ -920,12 +920,8 @@ class vacuum_worker_entry_manager : public cubthread::entry_manager
     {
       context.tran_index = 0;
 
+      /* what needs memory is taken by the first job, which can end without it */
       vacuum_init_thread_context (context, TT_VACUUM_WORKER, m_pool->claim ());
-
-      if (vacuum_worker_allocate_resources (&context, context.vacuum_worker) != NO_ERROR)
-	{
-	  assert (false);
-	}
 
       // get private LRU index
       context.private_lru_index = context.vacuum_worker->private_lru_index;
@@ -3914,10 +3910,7 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
       return NO_ERROR;
     }
   assert (thread_p != NULL);
-  assert (thread_p->get_system_tdes () != NULL);
-
   assert (worker != NULL);
-  assert (!LOG_FIND_CURRENT_TDES (thread_p)->is_under_sysop ());
 
   PERF_UTIME_TRACKER_START (thread_p, &perf_tracker);
   PERF_UTIME_TRACKER_START (thread_p, &job_time_tracker);
@@ -3941,18 +3934,22 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 		 "vacuum_process_log_block (): " VACUUM_LOG_DATA_ENTRY_MSG ("block"),
 		 VACUUM_LOG_DATA_ENTRY_AS_ARGS (data));
 
-  if (!sa_mode_partial_block)
+  error_code = vacuum_worker_allocate_resources (thread_p, worker);
+  if (error_code == NO_ERROR && !sa_mode_partial_block)
     {
+      // a partial block is not entirely logged and we cannot prefetch it.
       error_code = vacuum_log_prefetch_vacuum_block (thread_p, data);
-      if (error_code != NO_ERROR)
-	{
-	  return error_code;
-	}
     }
-  else
+  if (error_code != NO_ERROR)
     {
-      // block is not entirely logged and we cannot prefetch it.
+      if (!sa_mode_partial_block)
+	{
+	  /* a later run does the block */
+	  vacuum_finished_block_vacuum (thread_p, data, false);
+	}
+      return error_code;
     }
+  assert (!LOG_FIND_CURRENT_TDES (thread_p)->is_under_sysop ());
 
   /* Initialize stored heap objects. */
   worker->n_heap_objects = 0;
@@ -4314,74 +4311,59 @@ end:
 }
 
 /*
- * vacuum_worker_allocate_resources () - Assign a vacuum worker to current thread.
+ * vacuum_worker_allocate_resources () - take what a vacuum worker needs for its jobs, if it does not have it yet
  *
- * return	 : Error code.
+ * return	 : NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY; then the worker has nothing and the next job tries again.
  * thread_p (in) : Thread entry.
- *
- * NOTE: This is protected by vacuum data lock.
+ * worker (in)	 : Vacuum worker.
  */
 static int
 vacuum_worker_allocate_resources (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker)
 {
-  size_t size_worker_prefetch_log_buffer;
+  const size_t prefetch_size = VACUUM_PREFETCH_LOG_BLOCK_BUFFER_PAGES * LOG_PAGESIZE;
+  const size_t heap_objects_size = VACUUM_DEFAULT_HEAP_OBJECT_BUFFER_SIZE * sizeof (VACUUM_HEAP_OBJECT);
 
   assert (worker->state == VACUUM_WORKER_STATE::VACUUM_WORKER_STATE_INACTIVE);
+
+  if (thread_p->get_system_tdes () == NULL)
+    {
+      /* *INDENT-OFF* */
+      try
+	{
+	  thread_p->claim_system_worker ();
+	}
+      catch (const std::bad_alloc &)
+	{
+	}
+      if (thread_p->get_system_tdes () == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_TDES));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      /* *INDENT-ON* */
+    }
 
   if (worker->allocated_resources)
     {
       return NO_ERROR;
     }
 
-  /* Allocate log_zip */
   worker->log_zip_p = log_zip_alloc (IO_PAGESIZE);
-  if (worker->log_zip_p == NULL)
-    {
-      vacuum_er_log_error (VACUUM_ER_LOG_WORKER, "%s", "Could not allocate log zip.");
-      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_worker_allocate_resources");
-      return ER_FAILED;
-    }
-
-  /* Allocate heap objects buffer */
-  worker->heap_objects_capacity = VACUUM_DEFAULT_HEAP_OBJECT_BUFFER_SIZE;
-  worker->heap_objects = (VACUUM_HEAP_OBJECT *) malloc (worker->heap_objects_capacity * sizeof (VACUUM_HEAP_OBJECT));
-  if (worker->heap_objects == NULL)
-    {
-      vacuum_er_log_error (VACUUM_ER_LOG_WORKER, "%s", "Could not allocate files and objects buffer.");
-      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_worker_allocate_resources");
-      goto error;
-    }
-
-  /* Allocate undo data buffer */
+  worker->heap_objects = (VACUUM_HEAP_OBJECT *) malloc (heap_objects_size);
   worker->undo_data_buffer = (char *) malloc (IO_PAGESIZE);
-  if (worker->undo_data_buffer == NULL)
+  worker->prefetch_log_buffer = (char *) malloc (prefetch_size);
+  if (worker->log_zip_p == NULL || worker->heap_objects == NULL || worker->undo_data_buffer == NULL
+      || worker->prefetch_log_buffer == NULL)
     {
-      vacuum_er_log_error (VACUUM_ER_LOG_WORKER, "%s", "Could not allocate undo data buffer.");
-      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_worker_allocate_resources");
-      goto error;
+      vacuum_finalize_worker (thread_p, worker);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, prefetch_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  worker->heap_objects_capacity = VACUUM_DEFAULT_HEAP_OBJECT_BUFFER_SIZE;
   worker->undo_data_buffer_capacity = IO_PAGESIZE;
-
-  size_worker_prefetch_log_buffer = VACUUM_PREFETCH_LOG_BLOCK_BUFFER_PAGES * LOG_PAGESIZE;
-  worker->prefetch_log_buffer = (char *) malloc (size_worker_prefetch_log_buffer);
-  if (worker->prefetch_log_buffer == NULL)
-    {
-      vacuum_er_log_error (VACUUM_ER_LOG_WORKER, "%s", "Could not allocate prefetch buffer.");
-      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_worker_allocate_resources");
-      goto error;
-    }
-
-  /* Safe guard - it is assumed that transaction descriptor is already initialized. */
-  assert (logtb_get_system_tdes (thread_p) != NULL);
-
   worker->allocated_resources = true;
 
   return NO_ERROR;
-
-error:
-  /* Free worker resources. */
-  vacuum_finalize_worker (thread_p, worker);
-  return ER_FAILED;
 }
 
 /*
@@ -9159,10 +9141,6 @@ vacuum_convert_thread_to_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker
   save_type = thread_p->type;
   thread_p->type = TT_VACUUM_WORKER;
   thread_p->vacuum_worker = worker;
-  if (vacuum_worker_allocate_resources (thread_p, thread_p->vacuum_worker) != NO_ERROR)
-    {
-      assert_release (false);
-    }
   if (thread_p->get_system_tdes () == NULL)
     {
       thread_p->claim_system_worker ();
