@@ -30,7 +30,9 @@
 #include "thread_manager.hpp"
 #endif // SERVER_MODE
 
+#include <algorithm>
 #include <cstring>
+#include <new>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -210,6 +212,7 @@ namespace cuberr
   context::context (bool automatic_registration, bool logging)
     : m_base_level (m_logging)
     , m_stack ()
+    , m_reserved_push_count (0)
     , m_automatic_registration (automatic_registration)
     , m_logging (LOG_ME && logging)
     , m_destroyed (false)
@@ -236,7 +239,11 @@ namespace cuberr
   er_message &
   context::get_current_error_level (void)
   {
-    if (m_stack.empty ())
+    if (m_reserved_push_count > 0)
+      {
+	return m_reserved_levels[std::min (m_reserved_push_count, ER_RESERVED_LEVELS) - 1];
+      }
+    else if (m_stack.empty ())
       {
 	return m_base_level;
       }
@@ -259,7 +266,7 @@ namespace cuberr
 #if defined (SERVER_MODE)
     // safe-guard that stacks are not "leaked"
     // ignore it for client (this is too late anyway)
-    assert (m_stack.empty ());
+    assert (!has_error_stack ());
 #endif // SERVER_MODE
 
     clear_all_levels ();
@@ -277,12 +284,40 @@ namespace cuberr
   void
   context::push_error_stack (void)
   {
-    m_stack.emplace (m_logging);
+    // the levels must be popped in the reverse order of the pushes, so m_stack does not grow while a reserved level is
+    // in use
+    if (m_reserved_push_count == 0)
+      {
+	try
+	  {
+	    m_stack.emplace (m_logging);
+	    return;
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    // use a reserved level
+	  }
+      }
+    m_reserved_push_count++;
   }
 
   void
   context::pop_error_stack (er_message &popped)
   {
+    if (m_reserved_push_count > 0)
+      {
+	if (m_reserved_push_count <= ER_RESERVED_LEVELS)
+	  {
+	    popped.swap (get_current_error_level ());
+	  }
+	else
+	  {
+	    // the level is still used by the push that owns it
+	  }
+	m_reserved_push_count--;
+	return;
+      }
+
     if (m_stack.empty ())
       {
 	assert (false);
@@ -304,7 +339,7 @@ namespace cuberr
   bool
   context::has_error_stack (void)
   {
-    return !m_stack.empty ();
+    return m_reserved_push_count > 0 || !m_stack.empty ();
   }
 
   const bool &
@@ -324,8 +359,10 @@ namespace cuberr
   void
   context::clear_stack (void)
   {
-    // clear stack by swapping; I hope this works
-    std::stack<er_message> ().swap (m_stack);
+    while (has_error_stack ())
+      {
+	pop_error_stack_and_destroy ();
+      }
   }
 
   cuberr::context &
