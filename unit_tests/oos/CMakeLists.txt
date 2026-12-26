@@ -736,6 +736,15 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED OOS_SERVER_CRASH_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
+# Partition redistribution copies the MVCC header of a row (CBRD-28463): recovery must rebuild the flags, INSID, and
+# DELID that the insert stored, also when the source header had flags without a value.
+add_test(NAME test_heap_server_redistribute_crash_recovery COMMAND test_oos_server_crash_recovery
+  --gtest_filter=HeapServerRedistributeCrashRecovery.*)
+set_tests_properties(
+  test_heap_server_redistribute_crash_recovery
+  PROPERTIES FIXTURES_REQUIRED OOS_SERVER_CRASH_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
 # Note: add_test vs. gtest_discover_tests
 # - Prefer add_test if you want to share global setup/teardown, which speeds up test
 # - Prefer gtest_discover_tests for isolation between tests, at the cost of test speed

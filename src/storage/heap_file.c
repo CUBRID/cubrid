@@ -31105,9 +31105,31 @@ heap_insert_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
 	  record_size -= (curr_header_size - new_header_size);
 	}
     }
-  else if (MVCC_IS_HEADER_DELID_VALID (&mvcc_rec_header))
+  else
     {
-      insert_context->is_redistribute_insert_with_delid = true;
+      /* Partition redistribution keeps the header of the source record. A header that was once set to the maximum size
+       * for a multipage record can have flags without a value: INSID = MVCCID_ALL_VISIBLE and DELID = MVCCID_NULL.
+       * Drop these flags, visibility does not change. The insert log records do not store the INSID, so redo would
+       * replace MVCCID_ALL_VISIBLE with the MVCCID of the redistributing transaction, and redo of RVHF_MVCC_INSERT
+       * does not accept the DELID flag. A multipage record gets the maximum size header again below; that is safe,
+       * because the header is in the overflow pages and the insert log record of its home slot does not have it. */
+      if (MVCC_IS_FLAG_SET (&mvcc_rec_header, OR_MVCC_FLAG_VALID_INSID)
+	  && MVCC_GET_INSID (&mvcc_rec_header) == MVCCID_ALL_VISIBLE)
+	{
+	  MVCC_CLEAR_FLAG_BITS (&mvcc_rec_header, OR_MVCC_FLAG_VALID_INSID);
+	  record_size -= OR_MVCCID_SIZE;
+	}
+      if (MVCC_IS_FLAG_SET (&mvcc_rec_header, OR_MVCC_FLAG_VALID_DELID)
+	  && MVCC_GET_DELID (&mvcc_rec_header) == MVCCID_NULL)
+	{
+	  MVCC_CLEAR_FLAG_BITS (&mvcc_rec_header, OR_MVCC_FLAG_VALID_DELID);
+	  record_size -= OR_MVCCID_SIZE;
+	}
+
+      if (MVCC_IS_HEADER_DELID_VALID (&mvcc_rec_header))
+	{
+	  insert_context->is_redistribute_insert_with_delid = true;
+	}
     }
 
   MVCC_CLEAR_FLAG_BITS (&mvcc_rec_header, OR_MVCC_FLAG_VALID_PREV_VERSION);
