@@ -6728,10 +6728,15 @@ static void
 emit_internal_lob_mark (print_output & output_ctx, const char *output_filename)
 {
   static const char word[] = "lob";
-  FILE *file;
+  FILE *file = NULL;
+  struct stat file_stat;
   int c, prev = 0, matched = 0;
 
-  file = fopen_ex (output_filename, "r");
+  /* only a regular file can be read again: a FIFO would wait for its own output */
+  if (stat (output_filename, &file_stat) == 0 && S_ISREG (file_stat.st_mode))
+    {
+      file = fopen_ex (output_filename, "r");
+    }
   if (file == NULL)
     {
       /* can not tell */
