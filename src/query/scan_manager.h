@@ -971,6 +971,8 @@ constexpr int SCAN_BITMAP_WORDS = 10;       /* slot bits of a page entry: 640 */
 constexpr int SCAN_BITMAP_BATCH = 4096;     /* records gathered before they are written */
 constexpr std::uint32_t SCAN_BITMAP_MAX_PARTITIONS = 256;
 constexpr int SCAN_BITMAP_CHUNK = DISK_SECTOR_NPAGES;	/* pages of a loaded part a worker takes at a time */
+constexpr int SCAN_BITMAP_COPY_MIN_ROWS = 4;	/* marked rows from which one copy of a page costs less than a fix for
+						 * each row, measured with 16 KB pages */
 
 struct scan_bitmap_record
 {
@@ -985,6 +987,24 @@ struct scan_bitmap_entry
   std::uint32_t unused;
   std::uint64_t w[SCAN_BITMAP_WORDS];
 };
+/* whether a heap step that keeps no page between its rows copies the page with these marks, or fixes it for each row */
+inline bool
+scan_bitmap_copies_page (const std::uint64_t *words)
+{
+  int rows = 0;
+
+  for (int k = 0; k < SCAN_BITMAP_WORDS; k++)
+    {
+      for (std::uint64_t word = words[k]; word != 0; word &= word - 1)
+	{
+	  if (++rows >= SCAN_BITMAP_COPY_MIN_ROWS)
+	    {
+	      return true;
+	    }
+	}
+    }
+  return false;
+}
 struct scan_bitmap_table
 {
   scan_bitmap_entry *e;

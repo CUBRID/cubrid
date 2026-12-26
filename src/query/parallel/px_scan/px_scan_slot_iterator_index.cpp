@@ -144,11 +144,11 @@ namespace parallel_scan
 	m_bm_page_on = false;
 	return error_code;
       }
-    if (m_bm_page_on && !m_slot_walker.keeps_bitmap_page ())
+    if (m_bm_page_on && !m_slot_walker.keeps_bitmap_page () && (words == nullptr || scan_bitmap_copies_page (words)))
       {
 	/* a scan that keeps no page between its rows copies the page once and lets it go: the REC_HOME rows the
 	 * snapshot sees come from the copy, any other is looked up on the page fixed again (CBRD-28805); out of memory
-	 * leaves every row looked up on the page */
+	 * leaves every row looked up on the page, as does a page with few marked rows */
 	if (m_bm_copy == nullptr)
 	  {
 	    m_bm_copy = pgbuf_copy_buffer_alloc ();
