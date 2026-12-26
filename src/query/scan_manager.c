@@ -672,6 +672,7 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
   /* prepare for range search */
   isidp->iss.current_op = ISS_OP_DO_RANGE_SEARCH;
   isidp->curr_keyno = -1;
+  scan_id->scan_stats.iss_skips++;
 
   return S_SUCCESS;
 }
@@ -3264,6 +3265,7 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
     }
 
   scan_id->scan_stats.loose_index_scan = indx_info->ils_prefix_len > 0;
+  scan_id->scan_stats.index_skip_scan = indx_info->use_iss != 0;
 
   /* is a single range? */
   isidp->one_range = false;
@@ -5918,6 +5920,7 @@ scan_next_scan_local (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      scan_id->partition_stats->read_keys += scan_id->scan_stats.read_keys - old_scan_stats.read_keys;
 	      scan_id->partition_stats->read_ahead_pages +=
 		scan_id->scan_stats.read_ahead_pages - old_scan_stats.read_ahead_pages;
+	      scan_id->partition_stats->iss_skips += scan_id->scan_stats.iss_skips - old_scan_stats.iss_skips;
 	      scan_id->partition_stats->qualified_keys +=
 		scan_id->scan_stats.qualified_keys - old_scan_stats.qualified_keys;
 	      scan_id->partition_stats->key_qualified_rows +=
@@ -11895,6 +11898,7 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
       if (scan_id->scan_stats.index_skip_scan == true)
 	{
 	  trace_json_object_set_new (scan_stats, "iss", trace_json_true ());
+	  trace_json_object_set_new (scan_stats, "skips", trace_json_integer (scan_id->scan_stats.iss_skips));
 	}
 
       if (scan_id->scan_stats.loose_index_scan == true)
@@ -12136,7 +12140,7 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
 
       if (scan_id->scan_stats.index_skip_scan == true)
 	{
-	  fprintf (fp, ", iss: true");
+	  fprintf (fp, ", iss: true, skips: %llu", (unsigned long long int) scan_id->scan_stats.iss_skips);
 	}
 
       if (scan_id->scan_stats.loose_index_scan == true)
