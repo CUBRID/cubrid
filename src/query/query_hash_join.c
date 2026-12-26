@@ -28,6 +28,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <vector>
@@ -2834,6 +2835,19 @@ hjoin_rtf_entry_sample (HJOIN_RTF_LIST * list, int at)
     }
 }
 
+/* Whether to judge filter at, which has gone from prev rows to entry->rows. One that evaluates an expression for each row
+ * is judged again whenever they double, and early if no filter behind it is on: its judgment decides on those too. */
+static bool
+hjoin_rtf_entry_due (const HJOIN_RTF_LIST * list, int at, INT64 prev)
+{
+  const HJOIN_RTF_ENTRY *entry = &list->entries[at];
+  const bool evals_rows = entry->has_expr && !(entry->in_batch && entry->batch_ints);
+  const bool last = std::none_of (entry + 1, list->entries + list->count, std::mem_fn (&HJOIN_RTF_ENTRY::active));
+  const int sample = (evals_rows && last) ? HJOIN_RTF_PROBE_SAMPLE_LAST : HJOIN_RTF_PROBE_SAMPLE;
+
+  return entry->rows >= sample && (evals_rows ? (entry->rows ^ prev) > prev : prev < sample);
+}
+
 /* A row failed to evaluate or convert a key of entry from. Only the probe may raise the error, if the row
  * reaches it, so no later expression filter may drop such a row; the scan's other rows are likely to fail too. */
 static void
@@ -2891,7 +2905,7 @@ hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 
 	{
 	  e->off_at = e->rows;	/* a row of this chunk turned it off (a parallel scan passes them on first) */
 	}
-      if (prev < HJOIN_RTF_PROBE_SAMPLE && e->rows >= HJOIN_RTF_PROBE_SAMPLE)
+      if (hjoin_rtf_entry_due (list, i, prev))
 	{
 	  hjoin_rtf_entry_sample (list, i);
 	}
@@ -2993,7 +3007,8 @@ hjoin_rtf_list_pass_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, VAL_DESCR * 
 	  hjoin_rtf_list_off_exprs (list, i);
 	}
       /* an entry that left the batch after its sample evaluates its key for each row from here on */
-      if (e->rows == HJOIN_RTF_PROBE_SAMPLE || (e->batch_ints && !e->in_batch && e->rows > HJOIN_RTF_PROBE_SAMPLE))
+      if (hjoin_rtf_entry_due (list, i, e->rows - 1)
+	  || (e->batch_ints && !e->in_batch && e->rows > HJOIN_RTF_PROBE_SAMPLE))
 	{
 	  e->batch_ints &= e->in_batch;
 	  hjoin_rtf_entry_sample (list, i);
