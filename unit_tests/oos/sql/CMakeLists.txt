@@ -103,6 +103,7 @@ add_test(NAME test_oos_sql_deferred_write_scratch COMMAND test_oos_sql_deferred_
 add_test(NAME test_oos_sql_visible_version COMMAND test_oos_sql_visible_version)
 add_test(NAME test_oos_sql_ownership COMMAND test_oos_sql_ownership)
 add_test(NAME test_oos_sql_workspace_bytes COMMAND test_oos_sql_workspace_bytes)
+add_test(NAME test_oos_sql_record_padding COMMAND test_oos_sql_record_padding)
 
 set_tests_properties(
   test_oos_sql_crud test_oos_sql_ddl test_oos_sql_delete
@@ -117,6 +118,7 @@ set_tests_properties(
   test_oos_sql_visible_version
   test_oos_sql_ownership
   test_oos_sql_workspace_bytes
+  test_oos_sql_record_padding
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 30
 )
 
