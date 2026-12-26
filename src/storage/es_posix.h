@@ -36,6 +36,19 @@
 #define ES_POSIX_HASH1		(769)
 #define ES_POSIX_HASH2		(381)
 
+/*
+ * Directory layout under the lob base path:
+ *   ces_temp_NNN/ces_temp.<key>              new files; swept at boot/shutdown
+ *   <h>_<v>_<f>_<attr>/ces_NNN/<meta>.<key>  files written through the server heap path (per table attribute)
+ *   ces_NNN/<meta>.<key>                     permanent files written through the client (e.g. a table with a trigger)
+ *                                            or migrated from older versions
+ * The transient dir prefix must not be a prefix of any permanent dir name, because the sweep removes every
+ * base-level dir that starts with it.
+ */
+#define ES_POSIX_TEMP_DIR_PREFIX	"ces_temp_"
+#define ES_POSIX_TEMP_FILE_PREFIX	"ces_temp"
+#define ES_POSIX_DIR_PREFIX		"ces_"
+
 extern int es_posix_init (const char *base_path);
 extern void es_posix_final (void);
 

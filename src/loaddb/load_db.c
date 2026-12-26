@@ -79,7 +79,9 @@ static bool ldr_skip_failed_trigger (int *skipped_trigger_cnt, int stmt_type, in
 static bool ldr_report_skipped_triggers (int skipped_trigger_cnt);
 static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
 				     int *skipped_trigger_cnt);
-static int ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * attribute);
+static int ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * attribute,
+					    bool has_external_blob_clob);
+static bool ldr_has_external_blob_clob (FILE * input_stream);
 static int ldr_compare_storage_order (FILE * schema_file);
 static void get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args);
 /* *INDENT-OFF* */
@@ -355,9 +357,13 @@ ldr_get_token (char *str, char **out_str, char start, char end)
 /*
  * ldr_compare_attribute_with_meta -
  *    return: NO_ERROR if successful, ER_FAILED otherwise
+ *    table_name(in):
+ *    meta(in): meta information of the attribute
+ *    attribute(in):
+ *    has_external_blob_clob(in): BLOB and CLOB of the file were loaded as BFILE and CFILE
  */
 static int
-ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * attribute)
+ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * attribute, bool has_external_blob_clob)
 {
   int error = NO_ERROR;
   char *p, *name_str, *type_str, *order_str, *storage_order_str, *shared_str;
@@ -389,6 +395,15 @@ ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * at
       goto compare_end;
     }
   shared = shared_str[0] == 'S';
+
+  if (has_external_blob_clob && type == DB_TYPE_BLOB)
+    {
+      type = DB_TYPE_BFILE;
+    }
+  else if (has_external_blob_clob && type == DB_TYPE_CLOB)
+    {
+      type = DB_TYPE_CFILE;
+    }
 
   if (type != db_attribute_type (attribute))
     {
@@ -445,11 +460,14 @@ ldr_compare_storage_order (FILE * schema_file)
   char line[LINE_MAX * 100];
   size_t line_size = LINE_MAX * 100;
   int error = NO_ERROR;
+  bool has_external_blob_clob;
 
   if (schema_file == NULL)
     {
       return error;
     }
+
+  has_external_blob_clob = ldr_has_external_blob_clob (schema_file);
 
   if (fseek (schema_file, 0, SEEK_SET) == -1)
     {
@@ -503,7 +521,7 @@ ldr_compare_storage_order (FILE * schema_file)
 	    {
 	      *comma = '\0';
 	    }
-	  if (ldr_compare_attribute_with_meta (table_name, p, attribute) != NO_ERROR)
+	  if (ldr_compare_attribute_with_meta (table_name, p, attribute, has_external_blob_clob) != NO_ERROR)
 	    {
 	      print_log_msg (1,
 			     "\nThe table %s is not suitable to be"
@@ -1122,6 +1140,50 @@ ldr_report_skipped_triggers (int skipped_trigger_cnt)
 }
 
 /*
+ * ldr_has_external_blob_clob - check if BLOB and CLOB of a file are those of a version before CBRD-26929
+ *    return: true if the file does not have UNLOADDB_INTERNAL_LOB_MARK
+ *    input_stream(in): the file; its position does not change
+ *
+ * Note: a file that can not be read twice, such as a pipe, is not checked. Its BLOB and CLOB stay as they are: loading
+ *       old data into them fails, while turning new ones into BFILE and CFILE would go unnoticed.
+ */
+static bool
+ldr_has_external_blob_clob (FILE * input_stream)
+{
+  const size_t mark_length = strlen (UNLOADDB_INTERNAL_LOB_MARK);
+  size_t matched = 0;		/* characters of the mark found from the start of the line */
+  bool on_mark = true;		/* the line is the mark so far */
+  bool found = false;
+  int c;
+  long position = ftell (input_stream);
+
+  if (position < 0 || fseek (input_stream, 0, SEEK_SET) != 0)
+    {
+      clearerr (input_stream);
+      return false;
+    }
+
+  while (!found && (c = fgetc (input_stream)) != EOF)
+    {
+      if (c == '\n')
+	{
+	  matched = 0;
+	  on_mark = true;
+	}
+      else if (on_mark)
+	{
+	  on_mark = (c == UNLOADDB_INTERNAL_LOB_MARK[matched]);
+	  found = (on_mark && ++matched == mark_length);
+	}
+    }
+
+  clearerr (input_stream);
+  (void) fseek (input_stream, position, SEEK_SET);
+
+  return !found;
+}
+
+/*
  * ldr_exec_query_from_file - execute queries from file
  *    return: 0 if successful, non-zero otherwise
  *    file_name(in): file path
@@ -1145,6 +1207,8 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
   int client_type;
   int save_client_type = DB_CLIENT_TYPE_LOADDB_UTILITY;	/* prevents compat check in 'end' on early goto */
   bool had_changes = false;	/* before the CREATE TRIGGER being executed */
+  bool has_external_blob_clob = ldr_has_external_blob_clob (input_stream);
+  bool is_blob_clob_reported = false;
 
   if ((*start_line) > 1)
     {
@@ -1177,6 +1241,7 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
       error = er_errid ();
       goto end;
     }
+  session->parser->flag.read_blob_clob_as_external = has_external_blob_clob;
 
   util_arm_signal_handlers (&ldr_exec_query_interrupt_handler, &ldr_exec_query_interrupt_handler);
 
@@ -1199,7 +1264,14 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 
       CUBRID_STMT_TYPE statement_type = CUBRID_STMT_NONE;
 
+      session->parser->flag.has_blob_clob_as_external = 0;
       stmt_cnt = db_parse_one_statement (session);
+      if (session->parser->flag.has_blob_clob_as_external && !is_blob_clob_reported)
+	{
+	  print_log_msg (1, "The file has no \"%s\" line: its BLOB and CLOB are loaded as BFILE and CFILE.\n",
+			 UNLOADDB_INTERNAL_LOB_MARK);
+	  is_blob_clob_reported = true;
+	}
       if (stmt_cnt > 0)
 	{
 	  assert (stmt_cnt == 1);

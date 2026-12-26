@@ -71,6 +71,14 @@ Start at:
 POSIX paths use generated names, hashed directory components, absolute-path conversion, and platform-specific open flags.
 Check path length and directory-creation error paths carefully.
 
+Directories under the LOB base path, named in [es_posix.h](../es_posix.h):
+
+| Path | Content |
+|------|---------|
+| `ces_temp_NNN/ces_temp.<key>` | New files. Server start and shutdown remove these directories. |
+| `<h>_<v>_<f>_<attr>/ces_NNN/<meta>.<key>` | Files of one table attribute. |
+| `ces_NNN/<meta>.<key>` | Permanent files outside a table directory, such as those of 11.4 and older. Neither a restart nor DROP TABLE removes them. |
+
 ## OWFS Backend
 
 When enabled, start at:
