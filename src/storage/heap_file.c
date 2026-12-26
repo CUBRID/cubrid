@@ -95,6 +95,7 @@
 #include "log_append.hpp"
 #include "string_buffer.hpp"
 #include "tde.h"
+#include "alloc_error.hpp"
 
 /* Headers for the parallel SHOW HEAP CAPACITY */
 #include "px_worker_manager.hpp"
@@ -11631,7 +11632,13 @@ heap_capacity_parallel_worker (cubthread::entry & thread_ref, HEAP_CAPACITY_WORK
 	      continue;
 	    }
 
-	  error_code = heap_capacity_accumulate_one_page (&thread_ref, page, arg->accum, NULL);
+	  /* an exception out of this worker would leave the page latched */
+	  // *INDENT-OFF*
+	  error_code = cubmem::catch_alloc_error ([&] {
+	      parallel_query::throw_bad_alloc_fi (&thread_ref, FI_TEST_HEAP_CAPACITY_WORKER_BAD_ALLOC);
+	      return heap_capacity_accumulate_one_page (&thread_ref, page, arg->accum, NULL);
+	    });
+	  // *INDENT-ON*
 	  if (error_code != NO_ERROR)
 	    {
 	      /* capture the errid before anything else runs; the callee may have flattened it to
@@ -11796,9 +11803,6 @@ heap_get_capacity_parallel (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAP
     }
 
   {
-    ftab_set fs;
-    fs.convert (&collector);
-
     /* The page serial leaves out of avg_freespace_nolast is the last one it walks to, so take the
      * tail from the heap header: the largest VPID is not the tail, because removing the tail moves
      * last_vpid back and file_alloc may reuse a lower page. It must also be one of the pages the
@@ -11826,12 +11830,23 @@ heap_get_capacity_parallel (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAP
       }
 
 // *INDENT-OFF*
-    std::vector < ftab_set > slices = fs.split (n_workers);
-    fs.clear ();
+    std::vector < ftab_set > slices;
+    std::vector < HEAP_CAPACITY_ACCUM > accums;
+    std::vector < HEAP_CAPACITY_WORKER_ARG > args;
 
-    std::vector < HEAP_CAPACITY_ACCUM > accums ((size_t) n_workers);	/* value-initialized to 0 */
-    std::vector < HEAP_CAPACITY_WORKER_ARG > args ((size_t) n_workers);
+    error_code = cubmem::catch_alloc_error ([&] {
+	parallel_query::throw_bad_alloc_fi (thread_p, FI_TEST_HEAP_CAPACITY_SLICE_BAD_ALLOC);
+	ftab_set fs;
+	fs.convert (&collector);
+	slices = fs.split (n_workers);
+	accums.resize ((size_t) n_workers);	/* value-initialized to 0 */
+	args.resize ((size_t) n_workers);
+      });
 // *INDENT-ON*
+    if (error_code != NO_ERROR)
+      {
+	goto exit;
+      }
 
     /* 4. launch one worker per slice */
     for (int i = 0; i < n_workers; i++)
@@ -11843,23 +11858,14 @@ heap_get_capacity_parallel (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAP
 	args[i].failed = &failed;
 	args[i].fail_errid = &fail_errid;
 	args[i].completed = &completed;
-
-	parallel_query::callable_task * task =
-	  new parallel_query::callable_task (wm,
-					     std::bind (heap_capacity_parallel_worker, std::placeholders::_1,
-							&args[i]));
-	if (task == NULL)
-	  {
-	    /* operator new is a noexcept malloc wrapper, so OOM yields NULL. The tasks already pushed
-	     * reference this scope's args/accums/slices, which the goto destroys, so join here --
-	     * release_workers waits, and it frees the manager, hence the NULL for "exit". */
-	    wm->release_workers ();
-	    wm = NULL;
-	    /* the workers that ran handed over their statistics into args, which the goto destroys too */
-	    heap_capacity_merge_worker_stats (thread_p, args.data (), n_workers);
-	    goto exit;
-	  }
-	wm->push_task (task);
+      }
+    error_code =
+      parallel_query::push_worker_tasks (wm, n_workers, heap_capacity_parallel_worker, args.data (),
+					 FI_TEST_HEAP_CAPACITY_TASK_ALLOC_FAIL);
+    if (error_code != NO_ERROR)
+      {
+	/* no worker runs, so args and the other vectors may go */
+	goto exit;
       }
 
     wm->wait_workers ();

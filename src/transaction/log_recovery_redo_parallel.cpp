@@ -19,6 +19,7 @@
 #include "log_recovery_redo_parallel.hpp"
 
 #include "log_manager.h"
+#include "thread_task_exception.hpp"
 #include "vpid.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -128,6 +129,8 @@ namespace cublog
       inline log_lsa get_unapplied_log_lsa () const;
 
     private:
+      void execute_jobs (context_type &context);
+
       inline void pop_jobs (redo_job_vector_t &a_out_job_vec, bool &a_out_adding_finished);
 
       inline void set_unapplied_log_lsa_from_push (const log_lsa &a_log_lsa,
@@ -219,6 +222,22 @@ namespace cublog
 
   void
   redo_parallel::redo_task::execute (context_type &context)
+  {
+    bool has_thrown = false;
+
+    (void) cubthread::catch_task_exception (context, [&] ()
+    {
+      execute_jobs (context);
+    }, &has_thrown);
+    if (has_thrown)
+      {
+	// recovery cannot go on without the record. no flush: the page of the record may be half changed
+	logpb_fatal_error_exit_immediately_wo_flush (&context, ARG_FILE_LINE, "redo_task: a log record was not redone");
+      }
+  }
+
+  void
+  redo_parallel::redo_task::execute_jobs (context_type &context)
   {
     redo_job_vector_t jobs_vec;
     // according to spec, reserved size survives clearing of the vector

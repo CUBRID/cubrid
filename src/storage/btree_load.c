@@ -31,6 +31,7 @@
 
 #include "btree_load.h"
 
+#include "alloc_error.hpp"
 #include "btree.h"
 
 #include "btree_sort.h"
@@ -320,7 +321,8 @@ class index_builder_loader_task: public cubthread::entry_task
     {
       BATCH_EMPTY,
       BATCH_CONTINUE,
-      BATCH_FULL
+      BATCH_FULL,
+      BATCH_ERROR		// the key was not added; the error is set
     };
 
     index_builder_loader_task () = delete;
@@ -334,7 +336,8 @@ class index_builder_loader_task: public cubthread::entry_task
     batch_key_status add_key (const DB_VALUE *key, const OID &oid);
     bool has_keys () const;
 
-    void execute (cubthread::entry &thread_ref);
+    // noexcept: the builder waits until every task is counted, so an exception that would pass the count ends the server
+    void execute (cubthread::entry &thread_ref) noexcept;
 
   private:
     void clear_keys ();
@@ -7791,6 +7794,7 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
   int attr_offset;
   DB_VALUE *p_dbvalue;
   int *p_prefix_length;
+  index_builder_loader_task::batch_key_status batch_status;
   uint64_t tasks_started = 0;
   char midxkey_buf[DBVAL_BUFSIZE + MAX_ALIGNMENT], *aligned_midxkey_buf;
   index_builder_loader_context load_context;
@@ -7802,8 +7806,21 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
   assert (ib_thread_count <= 16);
 
   // a worker pool is built only of loading is done in parallel
-  worker_pool_type<> *ib_workpool =
-    is_parallel ? thread_create_worker_pool (ib_thread_count, 1, "online-index", load_context) : NULL;
+  worker_pool_type<> *ib_workpool = NULL;
+  if (is_parallel)
+    {
+      ret = cubmem::catch_alloc_error ([&] {
+	  if (FI_TEST (thread_p, FI_TEST_BTREE_LOAD_ONLINE_POOL_BAD_ALLOC, 0) != NO_ERROR)
+	    {
+	      throw std::bad_alloc ();
+	    }
+	  ib_workpool = thread_create_worker_pool (ib_thread_count, 1, "online-index", load_context);
+	});
+      if (ret != NO_ERROR)
+	{
+	  return ret;
+	}
+    }
 
   aligned_midxkey_buf = PTR_ALIGN (midxkey_buf, MAX_ALIGNMENT);
   p_func_idx_info = func_idx_info.expr ? &func_idx_info : NULL;
@@ -7892,10 +7909,15 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
       if (load_task == NULL)
         {
           // create a new task
-	  load_task.reset (new index_builder_loader_task (btid_int->sys_btid, &class_oids[cur_class], unique_pk,
-							  load_context, num_keys, num_oids, num_nulls));
+	  if (tasks_started == 0 || FI_TEST (thread_p, FI_TEST_BTREE_LOAD_ONLINE_TASK_ALLOC_FAIL, 0) == NO_ERROR)
+	    {
+	      load_task.reset (cubmem::new_nothrow<index_builder_loader_task> (ARG_FILE_LINE, btid_int->sys_btid,
+			       &class_oids[cur_class], unique_pk, load_context, num_keys, num_oids, num_nulls));
+	    }
         }
-      if (load_task->add_key (p_dbvalue, cur_oid) == index_builder_loader_task::BATCH_FULL)
+      batch_status =
+	load_task != NULL ? load_task->add_key (p_dbvalue, cur_oid) : index_builder_loader_task::BATCH_ERROR;
+      if (batch_status == index_builder_loader_task::BATCH_FULL)
         {
           // send task to worker pool for execution
 	  thread_get_manager ()->push_task (ib_workpool, load_task.release ());
@@ -7905,6 +7927,13 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 
       /* Clear index key. */
       pr_clear_value (p_dbvalue);
+
+      if (batch_status == index_builder_loader_task::BATCH_ERROR)
+	{
+	  /* the pool is destroyed below, which waits for the running tasks; then the caller promotes the class lock */
+	  ASSERT_ERROR_AND_SET (ret);
+	  break;
+	}
 
       /* Check for possible errors. */
       if (load_context.m_has_error)
@@ -8034,6 +8063,10 @@ index_builder_loader_task::add_key (const DB_VALUE *key, const OID &oid)
     }
 
   size_t entry_size = m_insert_list.add_key (key, oid);
+  if (entry_size == 0)
+    {
+      return BATCH_ERROR;
+    }
 
   m_memsize += entry_size;
 
@@ -8056,7 +8089,7 @@ index_builder_loader_task::clear_keys ()
 }
 
 void
-index_builder_loader_task::execute (cubthread::entry &thread_ref)
+index_builder_loader_task::execute (cubthread::entry &thread_ref) noexcept
 {
   int ret = NO_ERROR;
   size_t key_count = 0;
@@ -8065,6 +8098,7 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
   /* Check for possible errors set by the other threads. */
   if (m_load_context.m_has_error)
     {
+      m_load_context.m_tasks_executed++;
       return;
     }
 
@@ -8074,17 +8108,30 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
   PERF_UTIME_TRACKER time_prepare_task = PERF_UTIME_TRACKER_INITIALIZER;
   PERF_UTIME_TRACKER_START (&thread_ref, &time_prepare_task);
 
-  m_insert_list.prepare_list ();
+  /* the builder waits until every task is counted: an exception must not pass the count at the end */
+  ret = cubmem::catch_alloc_error ([&] {
+      if (FI_TEST (&thread_ref, FI_TEST_BTREE_LOAD_ONLINE_PREPARE_BAD_ALLOC, 0) != NO_ERROR)
+	{
+	  throw std::bad_alloc ();
+	}
+      m_insert_list.prepare_list ();
+    });
+  if (ret != NO_ERROR)
+    {
+      m_load_context.m_has_error = true;
+    }
 
   PERF_UTIME_TRACKER_TIME (&thread_ref, &time_prepare_task, PSTAT_BT_ONLINE_PREPARE_TASK);
 
-  while (m_insert_list.m_curr_pos < (int) m_insert_list.m_sorted_keys_oids.size ())
+  while (ret == NO_ERROR && m_insert_list.m_curr_pos < (int) m_insert_list.m_sorted_keys_oids.size ())
     {
       ret = FI_TEST (&thread_ref, FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL, 0);
       if (ret == NO_ERROR)
 	{
-	  ret = btree_online_index_list_dispatcher (&thread_ref, &m_btid, &m_class_oid, &m_insert_list,
-						    m_unique_pk, BTREE_OP_ONLINE_INDEX_IB_INSERT, NULL);
+	  ret = cubmem::catch_alloc_error ([&] {
+	      return btree_online_index_list_dispatcher (&thread_ref, &m_btid, &m_class_oid, &m_insert_list,
+							 m_unique_pk, BTREE_OP_ONLINE_INDEX_IB_INSERT, NULL);
+	    });
 	}
 
       if (ret != NO_ERROR)

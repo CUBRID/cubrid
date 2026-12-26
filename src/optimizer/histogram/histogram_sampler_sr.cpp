@@ -55,10 +55,12 @@
 #include "thread_entry.hpp"
 #include <atomic>
 #if defined (SERVER_MODE)
+#include "log_manager.h"
 #include "px_parallel.hpp"
 #include "px_worker_manager.hpp"
 #include "thread_entry_task.hpp"
 #include "thread_manager.hpp"
+#include "thread_task_exception.hpp"
 #endif /* SERVER_MODE */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -1554,8 +1556,16 @@ cleanup:
 	thread_ref.tran_index = m_parent->tran_index;
 	thread_ref.on_trace = false;
 
-	m_result->error = scan_ftab_partition_multi (&thread_ref, &m_class_oid, &m_hfid, m_attr_ids, m_attr_cnt,
-			  m_snapshot, m_part, m_result->collectors, &m_result->total_rows, m_abort);
+	bool has_thrown = false;
+	m_result->error = cubthread::catch_task_exception (thread_ref, [&] ()
+	{
+	  return scan_ftab_partition_multi (&thread_ref, &m_class_oid, &m_hfid, m_attr_ids, m_attr_cnt, m_snapshot, m_part,
+					    m_result->collectors, &m_result->total_rows, m_abort);
+	}, &has_thrown);
+	if (has_thrown)
+	  {
+	    (void) log_end_work_after_exception (&thread_ref, nullptr);
+	  }
 	m_result->pages_seen = m_part.pages_seen ();
 	m_result->pages_kept = m_part.pages_kept ();
 	if (m_result->error != NO_ERROR)

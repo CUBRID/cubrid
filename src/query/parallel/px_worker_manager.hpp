@@ -48,6 +48,8 @@ namespace parallel_query
       {
 	return m_reserved_workers;
       }
+      /* how many managers this thread has reserved and not released: their workers may run, and use what it owns */
+      static int get_reservations_of_thread ();
 
     private:
       std::atomic<int> m_active_tasks;

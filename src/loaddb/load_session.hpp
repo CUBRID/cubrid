@@ -178,6 +178,7 @@ namespace cubload
       stats m_stats; // load db stats
       bool m_is_failed;
       std::vector<stats> m_collected_stats;
+      bool m_has_uncollected_stats;	// there was no memory to collect them
 
       driver *m_driver;
 

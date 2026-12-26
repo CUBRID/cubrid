@@ -20,6 +20,7 @@
  */
 
 #include "px_scan_result_handler.hpp"
+#include "alloc_error.hpp"
 #include "error_code.h"
 #include "error_manager.h"
 #include "memory_alloc.h"
@@ -93,6 +94,10 @@ namespace parallel_scan
       {
 	m_.orig_xasl = orig_xasl_tree_for_domain_resolve;
 	m_.active_results = parallelism;
+	/* the workers hand their lists over without an allocation */
+	m_.writer_results.reserve (parallelism);
+	m_.hgby_results.reserve (parallelism);
+	m_.build_workers.reserve (parallelism);
 	m_.is_hashbuild = (orig_xasl_tree_for_domain_resolve != nullptr
 			   && orig_xasl_tree_for_domain_resolve->type == HASHBUILD_PROC);
 	if (m_.is_hashbuild)
@@ -483,6 +488,23 @@ namespace parallel_scan
     return nullptr;
   }
 
+  /* An exception cut the worker short, and the interrupt is set: write_finalize () only releases what the worker holds.
+   * Its hash table, its top-N heap and its group by state may be half changed; qexec_clear_xasl () frees them. */
+  template <RESULT_TYPE result_type>
+  void result_handler<result_type>::abandon_write ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	/* the reader sees the interrupt and does not wait for this worker's result; the finish of a hash build worker
+	 * looks at the interrupt itself */
+	if (!m_.is_hashbuild)
+	  {
+	    tl.write_initialized = false;
+	    tl.is_topn = false;
+	  }
+      }
+  }
+
   template <RESULT_TYPE result_type>
   void result_handler<result_type>::write_finalize (THREAD_ENTRY *thread_p)
   {
@@ -517,8 +539,9 @@ namespace parallel_scan
 	  }
 	if (!tl.write_initialized)
 	  {
-	    /* write_initialize () stopped at an error and set the interrupt, so the reader no longer waits
-	     * for this worker; release only what it got, since tl.xasl and the hash context may be unset */
+	    /* write_initialize () stopped at an error, or an exception cut the worker short (abandon_write ()). The
+	     * interrupt is set, so the reader no longer waits for this worker; release only what it got, since tl.xasl
+	     * and the hash context may be unset or half changed */
 	    if (tl.writer_result_p != nullptr)
 	      {
 		qfile_close_list (thread_p, tl.writer_result_p);
@@ -621,8 +644,24 @@ namespace parallel_scan
 	    }
 	  if (gby_append)
 	    {
-	      m_.gby_runs.insert (m_.gby_runs.end (), gby_runs, gby_runs + gby_run_cnt);
-	      m_.gby_rows += gby_rows;
+	      int err_code = cubmem::catch_alloc_error ([&] ()
+	      {
+		m_.gby_runs.insert (m_.gby_runs.end (), gby_runs, gby_runs + gby_run_cnt);
+	      });
+	      if (err_code == NO_ERROR)
+		{
+		  m_.gby_rows += gby_rows;
+		}
+	      else
+		{
+		  for (int i = 0; i < gby_run_cnt; i++)
+		    {
+		      qfile_destroy_list (thread_p, gby_runs[i]);
+		      QFILE_FREE_AND_INIT_LIST_ID (gby_runs[i]);
+		    }
+		  m_err_messages_p->move_top_error_message_to_this ();
+		  m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		}
 	    }
 
 	  m_.active_results--;
@@ -1336,17 +1375,35 @@ namespace parallel_scan
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		return false;
 	      }
-	    tl_list_id_header->m_type_cnt = type_list.type_cnt;
-	    tl_list_id_header->m_type_list.resize (type_list.type_cnt);
-	    for (int i = 0; i < type_list.type_cnt; i++)
-	      {
-		tl_list_id_header->m_type_list[i] = new std::atomic<TP_DOMAIN *>();
-		tl_list_id_header->m_type_list[i]->store ((TP_DOMAIN *)type_list.domp[i], std::memory_order_release);
-	      }
+	    err_code = cubmem::catch_alloc_error ([&] () -> int
+	    {
+	      tl_list_id_header->m_type_list.resize (type_list.type_cnt);
+	      for (int i = 0; i < type_list.type_cnt; i++)
+		{
+		  tl_list_id_header->m_type_list[i] =
+		  cubmem::new_nothrow<std::atomic<TP_DOMAIN *>> (ARG_FILE_LINE, (TP_DOMAIN *) type_list.domp[i]);
+		  if (tl_list_id_header->m_type_list[i] == nullptr)
+		    {
+		      return ER_OUT_OF_VIRTUAL_MEMORY;
+		    }
+		}
+	      return NO_ERROR;
+	    });
 	    if (type_list.domp != nullptr)
 	      {
 		free (type_list.domp);
 	      }
+	    if (err_code != NO_ERROR)
+	      {
+		/* no reader may see a list without its types */
+		qfile_close_list (thread_p, tl_list_id_header->m_list_id_p);
+		qfile_destroy_list (thread_p, tl_list_id_header->m_list_id_p);
+		QFILE_FREE_AND_INIT_LIST_ID (tl_list_id_header->m_list_id_p);
+		m_err_messages_p->move_top_error_message_to_this();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		return false;
+	      }
+	    tl_list_id_header->m_type_cnt = type_list.type_cnt;
 	  }
 	list_id_p = tl_list_id_header->m_list_id_p;
 	err_code = qdata_copy_val_list_to_tuple (thread_p, input, &list_id_p->type_list, &tl_tpl_buf);
@@ -2559,6 +2616,11 @@ namespace parallel_scan
 	/* cur_agg_p accumulator cleanup is handled by qexec_clear_xasl on the cloned XASL. */
 	return;
       }
+  }
+
+  /* with the interrupt set, write_finalize () merges nothing: it releases this worker's lists */
+  void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::abandon_write ()
+  {
   }
 
   void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::write_finalize (THREAD_ENTRY *thread_p)

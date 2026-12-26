@@ -170,8 +170,12 @@ namespace parallel_query_execute
       {
 	task *new_task = new task (m_root_thread_p, m_job_execution_queue, m_wake_event_p, m_error_messages_p,
 				   m_interrupt_p, m_worker_manager_p);
-	*m_is_task_running_p = true;
-	m_worker_manager_p->push_task (new_task);
+	/* without memory for the task this thread runs every job (step 4) */
+	if (new_task != nullptr)
+	  {
+	    *m_is_task_running_p = true;
+	    m_worker_manager_p->push_task (new_task);
+	  }
       }
     /* 3. execute the job pre-popped */
     if (m_has_job)
@@ -271,6 +275,7 @@ namespace parallel_query_execute
 	      {
 		cuberr::context::get_thread_local_context ().get_current_error_level ().swap (*fallback_msg);
 	      }
+	    m_error_messages_p->set_error_if_message_lost ();
 	    err_code = ER_FAILED;
 	  }
 	  break;

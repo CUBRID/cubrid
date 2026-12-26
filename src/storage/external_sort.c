@@ -30,7 +30,9 @@
 #include <stdlib.h>
 #include <math.h>
 
+#include "alloc_error.hpp"
 #include "error_manager.h"
+#include "fault_injection.h"
 #include "system_parameter.h"
 #include "memory_alloc.h"
 #include "external_sort.h"
@@ -4215,7 +4217,13 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
 	}
 
       /* execute parallel sort */
-      SORT_EXECUTE_PARALLEL (sort_param->px_parallel_num, px_sort_param, sort_listfile_execute);
+      error =
+	parallel_query::push_worker_tasks (sort_param->px_worker_manager, sort_param->px_parallel_num,
+					   sort_listfile_execute, px_sort_param, FI_TEST_SORT_RUN_TASK_ALLOC_FAIL);
+      if (error != NO_ERROR)
+	{
+	  goto cleanup;
+	}
 
       /* wait for threads */
       SORT_WAIT_PARALLEL (sort_param->px_parallel_num, sort_param, px_sort_param);
@@ -4317,6 +4325,7 @@ sort_listfile_execute (cubthread::entry & thread_ref, SORT_PARAM * sort_param)
   TSCTIMEVAL tv_diff;
   THREAD_ENTRY *thread_p = &thread_ref;
   PX_STATUS px_status;
+  int error;
 
   thread_p->push_resource_tracks ();
 
@@ -4346,7 +4355,14 @@ sort_listfile_execute (cubthread::entry & thread_ref, SORT_PARAM * sort_param)
       goto cleanup;
     }
 
-  if (sort_listfile_internal (&thread_ref, sort_param) != NO_ERROR)
+  /* the main thread waits for px_status: an exception must not pass its update below */
+  // *INDENT-OFF*
+  error = cubmem::catch_alloc_error ([&] {
+      parallel_query::throw_bad_alloc_fi (thread_p, FI_TEST_SORT_RUN_WORKER_BAD_ALLOC);
+      return sort_listfile_internal (thread_p, sort_param);
+    });
+  // *INDENT-ON*
+  if (error != NO_ERROR)
     {
       px_status = PX_ERR_FAILED;
       goto cleanup;
@@ -7917,7 +7933,8 @@ static int
 sort_merge_queue_run (THREAD_ENTRY * thread_p, SORT_MERGE_QUEUE_CTX * qctx)
 {
   pthread_mutex_lock (&qctx->mtx);
-  while (qctx->queue_size >= 2 && qctx->queue_size + qctx->in_flight > qctx->target_runs)
+  /* a dispatch that fails leaves its runs in the queue and sets has_error */
+  while (!qctx->has_error && qctx->queue_size >= 2 && qctx->queue_size + qctx->in_flight > qctx->target_runs)
     {
       sort_merge_queue_try_dispatch (qctx);
     }
@@ -7987,7 +8004,8 @@ sort_merge_queue_try_dispatch (SORT_MERGE_QUEUE_CTX * qctx)
   int k, j;
   int pool_idx;
   SORT_PARAM *ctx;
-  parallel_query::callable_task * task;
+  parallel_query::callable_task * task = NULL;
+  bool in_worker;
 
   if (qctx->has_error)
     {
@@ -8000,6 +8018,43 @@ sort_merge_queue_try_dispatch (SORT_MERGE_QUEUE_CTX * qctx)
 
   if (qctx->queue_size >= 2 && qctx->queue_size + qctx->in_flight > qctx->target_runs)
     {
+      pool_idx = sort_merge_queue_acquire_ctx (qctx);
+      /* pool_size = parallel_num/SORT_PX_MERGE_FILES + 1 bounds simultaneous
+       * merges, so acquire_ctx should never fail under the current invariant. */
+      assert (pool_idx >= 0);
+      ctx = &qctx->px_sort_param[pool_idx];
+
+      /* Create the task before its runs leave the queue and in_flight counts it: after a failure
+       * sort_merge_queue_run () retires the runs, which are all in the queue, and waits only for
+       * the merges that did start. */
+      in_worker = (ctx->main_error_context != &cuberr::context::get_thread_local_context ());
+      if ((!in_worker && qctx->in_flight == 0)
+	  || FI_TEST (NULL, in_worker ? FI_TEST_SORT_MERGE_TASK_ALLOC_FAIL_IN_WORKER :
+		      FI_TEST_SORT_MERGE_TASK_ALLOC_FAIL, 0) == NO_ERROR)
+	{
+	  // *INDENT-OFF*
+	  task = cubmem::new_nothrow<parallel_query::callable_task> (ARG_FILE_LINE, qctx->sort_param->px_worker_manager,
+	    [ctx, qctx] (cubthread::entry &thread_ref)
+	    {
+	      sort_merge_nruns_queue_cb (thread_ref, ctx, qctx);
+	    });
+	  // *INDENT-ON*
+	}
+      if (task == NULL)
+	{
+	  sort_merge_queue_release_ctx (qctx, pool_idx);
+	  qctx->has_error = true;
+	  if (in_worker)
+	    {
+	      ctx->main_error_context->get_current_error_level ().swap (cuberr::context::get_thread_local_error ());
+	    }
+	  if (qctx->in_flight == 0)
+	    {
+	      pthread_cond_signal (&qctx->done_cond);
+	    }
+	  return;
+	}
+
       /* Greedy k-way: consume up to SORT_PX_MERGE_FILES runs per merge to
        * minimize merge-tree depth (= fan-in I/O). k=2 is the smallest valid
        * merge and is used whenever the queue currently holds fewer than K.
@@ -8010,16 +8065,8 @@ sort_merge_queue_try_dispatch (SORT_MERGE_QUEUE_CTX * qctx)
 	{
 	  runs[j] = sort_merge_queue_dequeue (qctx);
 	}
-      pool_idx = sort_merge_queue_acquire_ctx (qctx);
-      /* pool_size = parallel_num/SORT_PX_MERGE_FILES + 1 bounds simultaneous
-       * merges, so acquire_ctx should never fail under the current invariant. */
-      assert (pool_idx >= 0);
       sort_merge_queue_setup_ctx (pool_idx, qctx, runs, k);
       qctx->in_flight++;
-      ctx = &qctx->px_sort_param[pool_idx];
-      task = new parallel_query::callable_task (qctx->sort_param->px_worker_manager,
-						std::bind (sort_merge_nruns_queue_cb,
-							   std::placeholders::_1, ctx, qctx));
       qctx->sort_param->px_worker_manager->push_task (task);
     }
   else if (qctx->in_flight == 0)
@@ -8131,7 +8178,13 @@ sort_merge_run_for_parallel (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param
 
   sort_split_last_run (thread_p, px_sort_param, sort_param, parallel_num);
 
-  SORT_EXECUTE_PARALLEL (parallel_num, px_sort_param, sort_put_result_for_parallel);
+  error =
+    parallel_query::push_worker_tasks (sort_param->px_worker_manager, parallel_num, sort_put_result_for_parallel,
+				       px_sort_param, FI_TEST_SORT_PUT_TASK_ALLOC_FAIL);
+  if (error != NO_ERROR)
+    {
+      goto cleanup;
+    }
   SORT_WAIT_PARALLEL (parallel_num, sort_param, px_sort_param);
   if (error != NO_ERROR)
     {
@@ -8200,17 +8253,17 @@ cleanup:
 }
 
 /*
- * sort_merge_nruns () - merge n run
- *   return: NO_ERROR
- *   px_sort_param(in):
+ * sort_merge_nruns_to_new_files () - create the output files and merge the n runs into them
+ *   return: NO_ERROR or error code
  *   sort_param(in):
- *   parallel_num(in):
+ *
+ * Note: The caller retires the files of sort_param, on an error too.
  */
-int
-sort_merge_nruns (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
+static int
+sort_merge_nruns_to_new_files (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
 {
   int error = NO_ERROR;
-  int i = 0, idx = 0, file_pg_cnt_est;
+  int i, file_pg_cnt_est;
 
   /* Create output temporary files make file and temporary volume page count estimates */
   file_pg_cnt_est = sort_get_avg_numpages_of_nonempty_tmpfile (sort_param);
@@ -8223,7 +8276,7 @@ sort_merge_nruns (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
 			   sort_param->tde_encrypted);
       if (error != NO_ERROR)
 	{
-	  goto retire_all_on_error;
+	  return error;
 	}
     }
 
@@ -8238,6 +8291,29 @@ sort_merge_nruns (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
       error = sort_exphase_merge (thread_p, sort_param);
     }
 
+  return error;
+}
+
+/*
+ * sort_merge_nruns () - merge n run
+ *   return: NO_ERROR
+ *   px_sort_param(in):
+ *   sort_param(in):
+ *   parallel_num(in):
+ */
+int
+sort_merge_nruns (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
+{
+  int error = NO_ERROR;
+  int i = 0;
+
+  /* the callback that runs this merge must reach its in_flight update: let no exception out */
+  // *INDENT-OFF*
+  error = cubmem::catch_alloc_error ([&] {
+      parallel_query::throw_bad_alloc_fi (thread_p, FI_TEST_SORT_MERGE_WORKER_BAD_ALLOC);
+      return sort_merge_nruns_to_new_files (thread_p, sort_param);
+    });
+  // *INDENT-ON*
   if (error != NO_ERROR)
     {
       goto retire_all_on_error;
@@ -8380,6 +8456,7 @@ sort_put_result_for_parallel (cubthread::entry & thread_ref, SORT_PARAM * sort_p
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL tv_diff;
   PX_STATUS px_status;
+  int error;
 
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
@@ -8407,16 +8484,28 @@ sort_put_result_for_parallel (cubthread::entry & thread_ref, SORT_PARAM * sort_p
 	  /* first file : use origin output temp file */
 	  sort_info_p->output_file = ori_sort_info_p->output_file;
 	}
-      else
+    }
+
+  /* the main thread waits for px_status: an exception must not pass its update below */
+  // *INDENT-OFF*
+  error = cubmem::catch_alloc_error ([&] {
+      if (sort_param->px_type == SORT_ORDER_BY && sort_param->file_contents[0].start_index != 0)
 	{
 	  sort_info_p->output_file =
 	    qfile_open_list (thread_p, &ori_sort_info_p->input_file->type_list, ori_sort_info_p->sort_list_p,
 			     ori_sort_info_p->input_file->query_id, ori_sort_info_p->flag | QFILE_FLAG_NO_MEMBUF, NULL);
+	  if (sort_info_p->output_file == NULL)
+	    {
+	      return ER_FAILED;
+	    }
 	}
-    }
+      parallel_query::throw_bad_alloc_fi (thread_p, FI_TEST_SORT_PUT_WORKER_BAD_ALLOC);
 
-  /* write last temp file */
-  if (sort_put_result_from_tmpfile (thread_p, sort_param, sort_param->file_contents[0].start_index) != NO_ERROR)
+      /* write last temp file */
+      return sort_put_result_from_tmpfile (thread_p, sort_param, sort_param->file_contents[0].start_index);
+    });
+  // *INDENT-ON*
+  if (error != NO_ERROR)
     {
       px_status = PX_ERR_FAILED;
     }

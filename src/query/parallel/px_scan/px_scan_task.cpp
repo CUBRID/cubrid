@@ -23,7 +23,9 @@
 #include "error_code.h"
 #include "error_manager.h"
 #include "expr_batch.h"
+#include "fault_injection.h"
 #include "heap_file.h"
+#include "log_manager.h"
 #include "storage_common.h"
 #include "xasl.h"
 #include "xasl_cache.h"
@@ -40,6 +42,9 @@
 #include "query_opfunc.h"
 #include "scope_exit.hpp"
 #include "page_buffer.h"
+#include "thread_task_exception.hpp"
+
+#include <new>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -57,17 +62,49 @@ namespace parallel_scan
 	  m_result_handler->signal_worker_done ();
 	}
     });
-    err_code = initialize (thread_ref);
+    err_code = cubthread::catch_task_exception (thread_ref, [&] ()
+    {
+      return initialize (thread_ref);
+    }, &m_has_thrown);
+    if (err_code == NO_ERROR)
+      {
+	err_code = cubthread::catch_task_exception (thread_ref, [&] ()
+	{
+	  loop (thread_ref);
+	}, &m_has_thrown);
+      }
     if (err_code != NO_ERROR)
       {
-	m_err_messages->move_top_error_message_to_this();
-	m_interrupt->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	/* release what initialize () already acquired: the XASL clone and its cache entry fix above all */
-	finalize (thread_ref);
-	return;
+	raise_error ();
       }
-    loop (thread_ref);
-    finalize (thread_ref);
+    if (m_has_thrown)
+      {
+	m_result_handler->abandon_write ();
+      }
+    /* after an error too: it releases what initialize () already acquired, the XASL clone and its cache entry fix
+     * above all */
+    err_code = cubthread::catch_task_exception (thread_ref, [&] ()
+    {
+      finalize (thread_ref);
+    });
+    if (err_code != NO_ERROR)
+      {
+	raise_error ();
+	m_has_thrown = true;
+      }
+    if (m_has_thrown)
+      {
+	/* the pages of the functions that the exception left; the scans gave theirs back in finalize () */
+	(void) log_end_work_after_exception (&thread_ref, nullptr);
+      }
+  }
+
+  /* the error of this thread goes to the leader, and the interrupt tells it and the other workers to stop */
+  template <RESULT_TYPE result_type, SCAN_TYPE ST>
+  void task<result_type, ST>::raise_error ()
+  {
+    m_err_messages->move_top_error_message_to_this ();
+    m_interrupt->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
   }
 
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
@@ -309,6 +346,11 @@ namespace parallel_scan
       {
 	m_input_handler->initialize (&thread_ref, &hsidp->hfid, m_scan_id);
       }
+    /* set before write_initialize () and the er_errid () check on purpose: an error still pending there (left by a
+     * callee whose return code is not checked), or an exception from the calls below, comes after the handlers were
+     * initialized, and finalize () must still run their finalizers. write_initialize () moves its own errors out, and
+     * write_finalize () releases what an unfinished one got. */
+    m_handlers_initialized = true;
     if constexpr (result_type == RESULT_TYPE::BUILDVALUE_OPT)
       {
 	m_result_handler->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list, m_vd, m_xasl);
@@ -400,11 +442,6 @@ namespace parallel_scan
 	      }
 	  }
       }
-    /* set before the er_errid () check on purpose: an error still pending here (left by a callee whose
-     * return code is not checked) is detected only after the handlers were initialized, and finalize ()
-     * must still run their finalizers. write_initialize () moves its own errors out, so its early
-     * returns do not depend on this order. */
-    m_handlers_initialized = true;
     if (er_errid () != NO_ERROR)
       {
 	return er_errid ();
@@ -441,14 +478,21 @@ namespace parallel_scan
 	tsc_getticks (&end_tick);
 	tsc_elapsed_time_usec (&tv_diff, end_tick, m_start_tick);
 	TSC_ADD_TIMEVAL (elapsed_time, tv_diff);
-	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
+	int err_code = cubthread::catch_task_exception (thread_ref, [&] ()
+	{
+	  if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
+	    {
+	      m_trace_handler->m_trace_storage_for_sibling_xasl.merge_xasl_tree (m_xasl);
+	    }
+	  /* this clone's compiled programs are still alive here (qexec_clear_xasl () below frees them) */
+	  m_trace_handler->add_expr_compile_dump (m_xasl, m_scan_id);
+	  m_trace_handler->add_trace (m_scan_fixes.fetches, m_scan_fixes.ioreads, m_scan_fixes.fetch_time,
+				      m_scan_fixes.oos_reads, m_scan_id, elapsed_time);
+	});
+	if (err_code != NO_ERROR)
 	  {
-	    m_trace_handler->m_trace_storage_for_sibling_xasl.merge_xasl_tree (m_xasl);
+	    raise_error ();
 	  }
-	/* this clone's compiled programs are still alive here (qexec_clear_xasl () below frees them) */
-	m_trace_handler->add_expr_compile_dump (m_xasl, m_scan_id);
-	m_trace_handler->add_trace (m_scan_fixes.fetches, m_scan_fixes.ioreads, m_scan_fixes.fetch_time,
-				    m_scan_fixes.oos_reads, m_scan_id, elapsed_time);
       }
     /* read before write_finalize () lets the leader go on: once every worker is through it the leader ends the job
      * (JOB_ENDED), and a worker that read the code after that would take the end for an error and drop the probe
@@ -459,7 +503,17 @@ namespace parallel_scan
 
     if (m_handlers_initialized)
       {
-	m_result_handler->write_finalize (&thread_ref);
+	int err_code = cubthread::catch_task_exception (thread_ref, [&] ()
+	{
+	  m_result_handler->write_finalize (&thread_ref);
+	});
+	if (err_code != NO_ERROR)
+	  {
+	    raise_error ();
+	    /* again, with the interrupt set: it only releases what is left */
+	    m_result_handler->abandon_write ();
+	    m_result_handler->write_finalize (&thread_ref);
+	  }
 	m_input_handler->finalize (&thread_ref);
 	m_slot_iterator.finalize (&thread_ref);
       }
@@ -513,6 +567,12 @@ namespace parallel_scan
 	    scan_end_scan (&thread_ref, m_scan_id);
 	    scan_close_scan (&thread_ref, m_scan_id);
 	  }
+      }
+
+    if (m_has_thrown)
+      {
+	/* a subquery that the exception left kept its scans */
+	qexec_end_scans_after_exception (&thread_ref, m_xasl);
       }
 
     /* restore injected table-subquery lists and reset injected subquery state before clone clear/retire */
@@ -1246,6 +1306,10 @@ namespace parallel_scan
 		  }
 	      }
 	    break;
+	  }
+	if (FI_TEST (&thread_ref, FI_TEST_QUERY_PARALLEL_SCAN_WORKER_BAD_ALLOC, 0) != NO_ERROR)
+	  {
+	    throw std::bad_alloc ();
 	  }
 	/* drain_slot_oids returns S_END at completion or S_ERROR with stop=true on terminal failure. */
 	(void) drain_slot_oids (thread_ref, stop);

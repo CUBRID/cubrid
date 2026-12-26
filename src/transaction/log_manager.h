@@ -49,6 +49,18 @@ struct bo_restart_arg;
 
 #define LOG_TOPOP_STACK_INIT_SIZE 1024
 
+/* The transaction of a request or a task as it was before the request or the task ran. It may run inside another one of
+ * the same transaction, whose system operations are not its own. */
+typedef struct log_work_start LOG_WORK_START;
+struct log_work_start
+{
+  const LOG_TDES *tdes;		/* NULL if there was no transaction */
+  TRANID trid;
+  TRAN_STATE state;
+  LOG_LSA tail_lsa;
+  int topops_last;
+};
+
 typedef struct log_topop_range LOG_TOPOP_RANGE;
 struct log_topop_range
 {
@@ -220,6 +232,11 @@ extern void log_sysop_start (THREAD_ENTRY * thread_p);
 extern void log_sysop_start_atomic (THREAD_ENTRY * thread_p);
 extern void log_sysop_abort (THREAD_ENTRY * thread_p);
 extern void log_sysop_abort_and_defer_wake (THREAD_ENTRY * thread_p, const LOG_LSA * start_lsa);
+#if defined (SERVER_MODE)
+extern void log_get_work_start (THREAD_ENTRY * thread_p, LOG_WORK_START * start);
+extern void log_check_state_after_exception (THREAD_ENTRY * thread_p, int reservations);
+extern bool log_end_work_after_exception (THREAD_ENTRY * thread_p, const LOG_WORK_START * start);
+#endif /* SERVER_MODE */
 extern void log_sysop_attach_to_outer (THREAD_ENTRY * thread_p);
 extern void log_sysop_commit (THREAD_ENTRY * thread_p);
 /* Releases the page latches the caller held to keep its system operation undoable. A crash before
