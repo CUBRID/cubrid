@@ -217,8 +217,6 @@ extern void hm_col_update_info_free (T_QUERY_RESULT * q_result);
 extern void hm_srv_handle_set_pooled (void);
 #endif
 
-extern void hm_set_current_srv_handle (int h_id);
-
 extern int hm_srv_handle_get_current_count (void);
 extern void hm_srv_handle_unset_prepare_flag_all (void);
 extern void hm_free_result (void *res);

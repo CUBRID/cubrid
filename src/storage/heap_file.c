@@ -116,9 +116,15 @@
 #include "memory_wrapper.hpp"
 
 #if !defined(SERVER_MODE)
+static inline int
+heap_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)   0
+#define pthread_mutex_lock(a)   heap_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
 static int rv;
@@ -686,7 +692,6 @@ struct heap_prev_version_walk
 #define HEAP_PREV_VERSION_HOLD_BYTES (32 * ONE_K)
 
 static int heap_Maxslotted_reclength;
-static int heap_Slotted_overhead = 4;	/* sizeof (SPAGE_SLOT) */
 
 static HEAP_CLASSREPR_CACHE *heap_Classrepr = NULL;
 
@@ -4991,7 +4996,6 @@ heap_manager_initialize (void)
   int ret;
 
   heap_Maxslotted_reclength = heap_max_slotted_reclength_for_page_size (DB_PAGESIZE);
-  heap_Slotted_overhead = SPAGE_SLOT_SIZE;
 
   /* Initialize the class representation cache */
   ret = heap_chnguess_initialize ();

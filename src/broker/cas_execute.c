@@ -2309,9 +2309,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       goto execute_error;
     }
 
-  hm_set_current_srv_handle (srv_handle->id);
   n = db_execute_and_keep_statement (session, stmt_id, &result);
-  hm_set_current_srv_handle (-1);
 
   stmt_type = db_get_statement_type (session, stmt_id);
   update_query_execution_count (as_info, stmt_type);
@@ -2712,11 +2710,9 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	  goto execute_all_error;
 	}
 
-      hm_set_current_srv_handle (srv_handle->id);
       SQL_LOG2_EXEC_BEGIN (as_info->cur_sql_log2, stmt_id);
       n = db_execute_and_keep_statement (session, stmt_id, &result);
       SQL_LOG2_EXEC_END (as_info->cur_sql_log2, stmt_id, n);
-      hm_set_current_srv_handle (-1);
 
       update_query_execution_count (as_info, stmt_type);
       ux_note_executed (stmt_type);
@@ -3035,11 +3031,9 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 
   stmt_id = srv_handle->q_result->stmt_id;
 
-  hm_set_current_srv_handle (srv_handle->id);
   jsp_set_prepare_call ();
   n = db_execute_and_keep_statement (session, stmt_id, &result);
   jsp_unset_prepare_call ();
-  hm_set_current_srv_handle (-1);
 
 
   stmt_type = db_get_statement_type (session, stmt_id);
@@ -3720,13 +3714,9 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	  goto exec_db_error;
 	}
 
-      hm_set_current_srv_handle (srv_handle->id);
-
       SQL_LOG2_EXEC_BEGIN (as_info->cur_sql_log2, stmt_id);
       res_count = db_execute_and_keep_statement (session, stmt_id, &result);
       SQL_LOG2_EXEC_END (as_info->cur_sql_log2, stmt_id, res_count);
-
-      hm_set_current_srv_handle (-1);
 
       if (er_stmt_fail_get () != NO_ERROR)
 	{

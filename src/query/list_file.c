@@ -7973,9 +7973,8 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
     }
 
 #if defined(SERVER_MODE)
-  tran_index =
+  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 #endif
-    LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 
   /* look up the hash table with the key */
   lent = (QFILE_LIST_CACHE_ENTRY *) mht_get (qfile_List_cache.list_hts[xasl->list_ht_no], params);

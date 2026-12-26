@@ -124,11 +124,16 @@
 
 #if !defined(SERVER_MODE)
 
+static inline int
+log_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	log_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* !SERVER_MODE */
 
 /*
@@ -807,12 +812,8 @@ log_verify_dbcreation (THREAD_ENTRY * thread_p, VOLID volid, const INT64 * log_d
 int
 log_get_db_start_parameters (INT64 * db_creation, LOG_LSA * chkpt_lsa)
 {
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
-
   memcpy (db_creation, &log_Gl.hdr.db_creation, sizeof (*db_creation));
-  rv = pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
+  pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
   memcpy (chkpt_lsa, &log_Gl.hdr.chkpt_lsa, sizeof (*chkpt_lsa));
   pthread_mutex_unlock (&log_Gl.chkpt_lsa_lock);
 
@@ -12796,15 +12797,8 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
   cdc_Gl.producer.state = CDC_PRODUCER_STATE_DEAD;
 
-end:
-
   thread_p->is_cdc_daemon = false;
 
-  return;
-
-error:
-
-  thread_p->is_cdc_daemon = false;
   return;
 }
 

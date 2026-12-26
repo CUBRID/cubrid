@@ -120,11 +120,16 @@
 #endif
 
 #if !defined(SERVER_MODE)
+static inline int
+logpb_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	logpb_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
-static int rv;
 #undef  COND_INIT
 #define COND_INIT(a)
 #undef  COND_BROADCAST
@@ -2550,9 +2555,6 @@ logpb_fetch_start_append_page (THREAD_ENTRY * thread_p)
   LOG_FLUSH_INFO *flush_info = &log_Gl.flush_info;
   PAGE_FETCH_MODE flag = OLD_PAGE;
   bool need_flush;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
 
   assert (LOG_CS_OWN_WRITE_MODE (thread_p));
 
@@ -2600,7 +2602,7 @@ logpb_fetch_start_append_page (THREAD_ENTRY * thread_p)
 
   need_flush = false;
 
-  rv = pthread_mutex_lock (&flush_info->flush_mutex);
+  pthread_mutex_lock (&flush_info->flush_mutex);
 
   flush_info->toflush[flush_info->num_toflush] = log_Gl.append.log_pgptr;
   flush_info->num_toflush++;
@@ -2678,9 +2680,6 @@ logpb_next_append_page (THREAD_ENTRY * thread_p, LOG_SETDIRTY current_setdirty)
 {
   LOG_FLUSH_INFO *flush_info = &log_Gl.flush_info;
   bool need_flush;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
 #if defined(CUBRID_DEBUG)
   long commit_count = 0;
   static struct timeval start_append_time = { 0, 0 };
@@ -2768,7 +2767,7 @@ logpb_next_append_page (THREAD_ENTRY * thread_p, LOG_SETDIRTY current_setdirty)
    * and need to be flushed.
    */
 
-  rv = pthread_mutex_lock (&flush_info->flush_mutex);
+  pthread_mutex_lock (&flush_info->flush_mutex);
 
   flush_info->toflush[flush_info->num_toflush] = log_Gl.append.log_pgptr;
   flush_info->num_toflush++;
@@ -4289,9 +4288,6 @@ void
 logpb_invalid_all_append_pages (THREAD_ENTRY * thread_p)
 {
   LOG_FLUSH_INFO *flush_info = &log_Gl.flush_info;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
 
   assert (LOG_CS_OWN_WRITE_MODE (thread_p));
 
@@ -4307,7 +4303,7 @@ logpb_invalid_all_append_pages (THREAD_ENTRY * thread_p)
       log_Gl.append.log_pgptr = NULL;
     }
 
-  rv = pthread_mutex_lock (&flush_info->flush_mutex);
+  pthread_mutex_lock (&flush_info->flush_mutex);
 
   flush_info->num_toflush = 0;
   flush_info->toflush[flush_info->num_toflush] = NULL;
@@ -8376,7 +8372,6 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   int last_arv_needed = -1;	/* last archive of the frozen set */
 
 #if defined(SERVER_MODE)
-  int rv;
   time_t wait_checkpoint_begin_time;
   bool print_backupdb_waiting_reason = false;
 #endif /* SERVER_MODE */
@@ -8506,7 +8501,7 @@ loop:
 #endif /* SERVER_MODE */
 
   /* Get the current checkpoint address */
-  rv = pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
+  pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
   LSA_COPY (&chkpt_lsa, &log_Gl.hdr.chkpt_lsa);
   pthread_mutex_unlock (&log_Gl.chkpt_lsa_lock);
 
@@ -11930,14 +11925,11 @@ logpb_initialize_flush_info (void)
 static void
 logpb_finalize_flush_info (void)
 {
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
   LOG_FLUSH_INFO *flush_info = &log_Gl.flush_info;
 
   if (flush_info->toflush != NULL)
     {
-      rv = pthread_mutex_lock (&flush_info->flush_mutex);
+      pthread_mutex_lock (&flush_info->flush_mutex);
       free_and_init (flush_info->toflush);
 
       flush_info->max_toflush = 0;
@@ -11960,15 +11952,12 @@ logpb_finalize_flush_info (void)
 static void
 logpb_finalize_writer_info (void)
 {
-#if defined (SERVER_MODE)
-  int rv;
-#endif
   LOGWR_ENTRY *entry, *next_entry;
   LOGWR_INFO *writer_info = log_Gl.writer_info;
 
   if (writer_info->is_init == true)
     {
-      rv = pthread_mutex_lock (&writer_info->wr_list_mutex);
+      pthread_mutex_lock (&writer_info->wr_list_mutex);
       entry = writer_info->writer_list;
       while (entry)
 	{

@@ -58,7 +58,6 @@ static const std::string STATIC_PATH = JAVA_STATIC_DIR;
 
 static fs::path Root;
 static std::string Path;
-static char *Program_name = NULL;
 static char *Dbname = NULL;
 std::string Src_class;
 std::regex Java_package_reg (JAVA_PACKAGE_PATTERN, ECMAScript | icase | optimize);
@@ -148,7 +147,6 @@ parse_argument (int argc, char *argv[])
 exit:
   if (error == NO_ERROR)
     {
-      Program_name = argv[0];
       // e.g. $CUBRID/demodb/java or e.g. $CUBRID/demodb/java_static
       if (Path.empty())
 	{

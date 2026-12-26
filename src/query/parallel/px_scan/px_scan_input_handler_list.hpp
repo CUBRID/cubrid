@@ -37,9 +37,7 @@ namespace parallel_scan
     public:
       input_handler_list (interrupt *interrupt_p, err_messages_with_lock *err_messages_p)
 	: m_sector_scan (),
-	  m_list_id (nullptr),
-	  m_interrupt_p (interrupt_p),
-	  m_err_messages_p (err_messages_p)
+	  m_list_id (nullptr)
       {
       }
 
@@ -65,8 +63,6 @@ namespace parallel_scan
       QFILE_LIST_SECTOR_SCAN_INFO m_sector_scan;
 
       QFILE_LIST_ID *m_list_id;
-      interrupt *m_interrupt_p;
-      err_messages_with_lock *m_err_messages_p;
 
       thread_local static UINT64 m_tl_bitmap;
       thread_local static VSID m_tl_vsid;

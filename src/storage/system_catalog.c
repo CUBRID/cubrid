@@ -49,9 +49,15 @@
 #include "memory_wrapper.hpp"
 
 #if !defined(SERVER_MODE)
+static inline int
+catalog_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	catalog_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
 static int rv;
@@ -272,7 +278,6 @@ struct catalog_repr_item
   { { NULL_PAGEID, NULL_VOLID }, NULL_REPRID, NULL_SLOTID }
 
 CTID catalog_Id;		/* global catalog identifier */
-static PGLENGTH catalog_Max_record_size;	/* Maximum Record Size */
 
 /*
  * Note: Catalog memory hash table operations are NOT done in CRITICAL
@@ -2625,9 +2630,6 @@ catalog_initialize (CTID * catalog_id_p)
     {
       return error_code;
     }
-
-  catalog_Max_record_size =
-    spage_max_record_size () - CATALOG_PAGE_HEADER_SIZE - CATALOG_MAX_SLOT_ID_SIZE - CATALOG_MAX_SLOT_ID_SIZE;
 
   if (catalog_is_header_initialized == false)
     {

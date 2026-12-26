@@ -1499,7 +1499,9 @@ log_2pc_attach_global_tran (THREAD_ENTRY * thread_p, int gtrid)
     }
 #endif
 
+#if !defined (CCI_XA)
 error:
+#endif
 
   TR_TABLE_CS_EXIT (thread_p);
 

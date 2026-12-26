@@ -4533,14 +4533,14 @@ do_check_subquery_cache (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   if (statement->flag.do_not_use_subquery_cache)
     {
-      (void *) parser_walk_tree (parser, statement, do_clear_subquery_cache_flag, NULL, NULL, NULL);
+      (void) parser_walk_tree (parser, statement, do_clear_subquery_cache_flag, NULL, NULL, NULL);
       return NO_ERROR;
     }
 
   /* All CTE and sub-queries included in the query must be prepared first. */
   if (pt_is_allowed_result_cache ())
     {
-      (void *) parser_walk_tree (parser, statement, do_prepare_subquery_pre, &err, NULL, NULL);
+      (void) parser_walk_tree (parser, statement, do_prepare_subquery_pre, &err, NULL, NULL);
     }
 
   return err;
@@ -4648,7 +4648,6 @@ do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
   parser->flag.may_defer_plan = 0;
 
-err_exit:
   return ((err == ER_FAILED && (err = er_errid ()) == NO_ERROR) ? ER_GENERIC_ERROR : err);
 }				/* do_prepare_statement_internal() */
 
