@@ -80,7 +80,7 @@ enum LOG_HA_FILESTAT
 };
 
 #if !defined (NDEBUG) && !defined (WINDOWS)
-extern int logtb_collect_local_clients (int **local_client_pids);
+extern void logtb_kill_local_clients (int signo);
 #endif /* !defined (NDEBUG) && !defined (WINDOWS) */
 
 extern void logpb_strip_cdc_arv_num_from_header_page (void *page_ptr);

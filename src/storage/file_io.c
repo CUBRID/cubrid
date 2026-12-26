@@ -90,6 +90,7 @@
 #endif /* WINDOWS */
 
 #if !defined (CS_MODE)
+#include "boot_sr.h"
 #include "double_write_buffer.hpp"
 #include "page_buffer.h"
 #include "log_manager.h"
@@ -1855,6 +1856,14 @@ fileio_initialize_pages (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_p
 	    {
 	      return NULL;
 	    }
+#if defined (SA_MODE)
+	  /* createdb formats its first volumes before there is a transaction to interrupt */
+	  if (boot_is_init_server_canceled ())
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	      return NULL;
+	    }
+#endif /* SA_MODE */
 	}
 #endif /* !CS_MODE */
 

@@ -450,7 +450,7 @@ process_slave_kill (CSS_CONN_ENTRY * conn, char *slave_name, int minutes, int pi
 
       if (pid > 0)
 	{
-	  master_util_wait_proc_terminate (pid);
+	  master_util_wait_proc_terminate (pid, NULL);
 	}
     }
   if (reply_buffer != NULL)
