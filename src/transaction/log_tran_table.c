@@ -7610,6 +7610,9 @@ log_tdes::on_sysop_end ()
       LSA_SET_NULL (&undo_nxlsa);
       LSA_SET_NULL (&tail_topresult_lsa);
       assert (commit_abort_lsa.is_null ());
+
+      // a system worker may never be cleared, and the cache stays off after it was full or had no memory
+      m_log_postpone_cache.reset ();
     }
 }
 

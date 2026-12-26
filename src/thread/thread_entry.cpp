@@ -41,6 +41,8 @@
 
 #include <chrono>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <sstream>
 
 #if !defined (WINDOWS)
@@ -463,12 +465,26 @@ namespace cubthread
     m_csect_tracker.stop ();
   }
 
-  void
+  int
   entry::claim_system_worker ()
   {
     assert (m_systdes == NULL);
-    m_systdes = new log_system_tdes ();
+    try
+      {
+	if (FI_INSERTED (FI_TEST_LOG_MANAGER_SYSTEM_WORKER_BAD_ALLOC))
+	  {
+	    throw std::bad_alloc ();
+	  }
+	// not new, which returns NULL in SERVER_MODE
+	m_systdes = std::make_unique<log_system_tdes> ().release ();
+      }
+    catch (const std::bad_alloc &)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (log_tdes));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
     tran_index = LOG_SYSTEM_TRAN_INDEX;
+    return NO_ERROR;
   }
 
   void

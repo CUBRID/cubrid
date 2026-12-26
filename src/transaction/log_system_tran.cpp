@@ -26,13 +26,16 @@
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
 
-#include <forward_list>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <new>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 std::mutex systb_Mutex;
-std::forward_list<log_tdes *> systb_Free_tdes_list;
+// the free and the used tdes's. The map node of a tdes moves between them, so only a new tdes needs memory
+std::map<TRANID, log_tdes *> systb_Free_tdes;
 TRANID systb_Next_tranid = LOG_SYSTEM_WORKER_FIRST_TRANID;
 
 // recovery - simulate the system workers from runtime
@@ -41,23 +44,16 @@ std::map<TRANID, log_tdes *> systb_System_tdes;
 static log_tdes *
 systdes_create_tdes ()
 {
-  log_tdes *tdes = new log_tdes ();
+  // not new, which returns NULL in SERVER_MODE
+  log_tdes *tdes = std::make_unique<log_tdes> ().release ();
   logtb_initialize_tdes (tdes, LOG_SYSTEM_TRAN_INDEX);
+  if (tdes->log_upd_stats.unique_stats_hash == NULL || tdes->log_upd_stats.classes_cos_hash == NULL)
+    {
+      logtb_finalize_tdes (NULL, tdes);
+      delete tdes;
+      throw std::bad_alloc ();
+    }
   return tdes;
-}
-
-static void
-systdes_remove_tdes_from_map (TRANID trid)
-{
-  auto it = systb_System_tdes.find (trid);
-  if (it != systb_System_tdes.end ())
-    {
-      (void) systb_System_tdes.erase (it);
-    }
-  else
-    {
-      assert (false);
-    }
 }
 
 static void
@@ -67,9 +63,10 @@ systdes_retire_tdes (log_tdes *tdes)
   if (tdes != NULL)
     {
       logtb_clear_tdes (NULL, tdes);
-      systb_Free_tdes_list.push_front (tdes);
 
-      systdes_remove_tdes_from_map (tdes->trid);
+      auto node = systb_System_tdes.extract (tdes->trid);
+      assert (!node.empty ());
+      systb_Free_tdes.insert (std::move (node));
       tdes = NULL;
     }
 }
@@ -81,22 +78,32 @@ systdes_claim_tdes ()
   std::unique_lock<std::mutex> ulock (systb_Mutex);
   log_tdes *tdes = NULL;
 
-  if (systb_Free_tdes_list.empty ())
+  if (systb_Free_tdes.empty ())
     {
       // generate new log_tdes
       tdes = systdes_create_tdes ();
       tdes->trid = systb_Next_tranid;
+      try
+	{
+	  systb_System_tdes[tdes->trid] = tdes;
+	}
+      catch (const std::bad_alloc &)
+	{
+	  logtb_finalize_tdes (NULL, tdes);
+	  delete tdes;
+	  throw;
+	}
       systb_Next_tranid += LOG_SYSTEM_WORKER_INCR_TRANID;
     }
   else
     {
-      tdes = systb_Free_tdes_list.front ();
-      systb_Free_tdes_list.pop_front ();
+      auto node = systb_Free_tdes.extract (systb_Free_tdes.begin ());
+      tdes = node.mapped ();
+      systb_System_tdes.insert (std::move (node));
     }
   assert (tdes->trid < NULL_TRANID && tdes->trid > systb_Next_tranid);
 
   tdes->state = TRAN_ACTIVE;
-  systb_System_tdes[tdes->trid] = tdes;
 
   return tdes;
 }
@@ -201,17 +208,14 @@ log_system_tdes::init_system_transations ()
 void
 log_system_tdes::destroy_system_transactions ()
 {
-  log_tdes *tdes;
   std::lock_guard<std::mutex> lg (systb_Mutex);
 
-  while (!systb_Free_tdes_list.empty ())
+  for (auto &el : systb_Free_tdes)
     {
-      tdes = systb_Free_tdes_list.front ();
-      systb_Free_tdes_list.pop_front ();
-
-      logtb_finalize_tdes (NULL, tdes);
-      delete tdes;
+      logtb_finalize_tdes (NULL, el.second);
+      delete el.second;
     }
+  systb_Free_tdes.clear ();
   assert (systb_System_tdes.empty ());
 }
 

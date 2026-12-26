@@ -102,6 +102,12 @@ typedef enum
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP = 500001,
   FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD = 500002,	/* hold a checkpoint after its start LSA is fixed */
+  FI_TEST_LOG_MANAGER_POSTPONE_CACHE_ADD_BAD_ALLOC = 500020,	/* (FI_INSERTED only) no memory to cache a postpone */
+  FI_TEST_LOG_MANAGER_POSTPONE_CACHE_RUN_BAD_ALLOC = 500021,	/* (FI_INSERTED only) no memory to run the cached
+								 * postpones */
+  FI_TEST_LOG_MANAGER_MODIFIED_CLASS_BAD_ALLOC = 500022,	/* (FI_INSERTED only) no memory to add a class to the
+								 * modified classes of the transaction */
+  FI_TEST_LOG_MANAGER_SYSTEM_WORKER_BAD_ALLOC = 500023,	/* (FI_INSERTED only) no memory to claim a system worker */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */

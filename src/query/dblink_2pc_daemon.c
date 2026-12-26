@@ -406,7 +406,11 @@ dblink_2pc_daemon_execute (cubthread::entry & thread_ref)
 	{
 	  return;
 	}
-      thread_ref.claim_system_worker ();
+      if (thread_ref.claim_system_worker () != NO_ERROR)
+	{
+	  /* the entries stay in the queue: retried by looper */
+	  return;
+	}
     }
 
   while (true)
