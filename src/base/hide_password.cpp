@@ -695,6 +695,18 @@ hide_password::get_password_string (char *qryptr, int *pwd_info_ptr)
     }
 }
 
+/*
+ * append_string () - append a string to msg, which holds length characters
+ *   return: the new length of msg; at most size - 1, when the string is truncated
+ */
+static int
+append_string (char *msg, int size, int length, const char *str)
+{
+  int n = snprintf (msg + length, size - length, "%s", str);
+
+  return (n < size - length) ? length + n : size - 1;
+}
+
 int
 hide_password::snprint_password (char *msg, int size, char *query, HIDE_PWD_INFO_PTR hide_pwd_ptr)
 {
@@ -704,6 +716,7 @@ hide_password::snprint_password (char *msg, int size, char *query, HIDE_PWD_INFO
   int length = 0;
 
   assert (hide_pwd_ptr);
+  assert (size > 0);
   int *pwd_info_ptr = hide_pwd_ptr->pwd_info_ptr;
 
   for (int x = 0; x < hide_pwd_ptr->used; x += 2)
@@ -712,8 +725,8 @@ hide_password::snprint_password (char *msg, int size, char *query, HIDE_PWD_INFO
       chbk = query[pos];
       query[pos] = '\0';
 
-      length += snprintf (msg + length, size - length, "%s", qryptr);
-      length += snprintf (msg + length, size - length, "%s", get_password_string (qryptr, pwd_info_ptr + x));
+      length = append_string (msg, size, length, qryptr);
+      length = append_string (msg, size, length, get_password_string (qryptr, pwd_info_ptr + x));
 
       query[pos] = chbk;
       qryptr = query + GET_END_PWD_OFFSET (pwd_info_ptr + x);
@@ -721,7 +734,7 @@ hide_password::snprint_password (char *msg, int size, char *query, HIDE_PWD_INFO
 
   if (*qryptr)
     {
-      length += snprintf (msg + length, size - length, "%s", qryptr);
+      length = append_string (msg, size, length, qryptr);
     }
 
   return length;
