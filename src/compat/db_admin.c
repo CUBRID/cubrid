@@ -2371,6 +2371,14 @@ db_get_object_type (MOP obj_)
 	{
 	  ret_val = DB_OBJECT_PROCEDURE;
 	}
+      else
+	{
+	  MOP pkg_class_mop = sm_find_class (CT_PACKAGE_NAME);
+	  if (pkg_class_mop && OID_EQ (mop, WS_OID (pkg_class_mop)))
+	    {
+	      ret_val = DB_OBJECT_PACKAGE;
+	    }
+	}
     }
 
   return ret_val;
