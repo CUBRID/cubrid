@@ -3194,11 +3194,12 @@ xcache_compare_cleanup_candidates (const void *left, const void *right, BH_CMP_A
   struct timeval right_timeval = ((XCACHE_CLEANUP_CANDIDATE *) right)->xcache->time_last_used;
 
   /* Lesser means placed in binary heap. So return BH_LT for older timeval. */
-  if (left_timeval.tv_sec < right_timeval.tv_sec)
+  if (left_timeval.tv_sec < right_timeval.tv_sec
+      || (left_timeval.tv_sec == right_timeval.tv_sec && left_timeval.tv_usec < right_timeval.tv_usec))
     {
       return BH_LT;
     }
-  else if (left_timeval.tv_sec == right_timeval.tv_sec)
+  else if (left_timeval.tv_sec == right_timeval.tv_sec && left_timeval.tv_usec == right_timeval.tv_usec)
     {
       return BH_EQ;
     }

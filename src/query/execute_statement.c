@@ -234,6 +234,7 @@ static void do_auto_parameterize_internal_lob_assignments (PARSER_CONTEXT * pars
 static int do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
 static bool do_leaves_plan_to_first_execution (PARSER_CONTEXT * parser, PT_NODE * statement, bool may_defer_plan,
 					       int *err);
+static int do_execute_subquery_internal (PARSER_CONTEXT * parser, PT_NODE * stmt);
 static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * statement,
 			       const char **savepoint_name, int *row_count_ptr);
 static void init_compile_context (PARSER_CONTEXT * parser);
@@ -18164,6 +18165,47 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
  */
 int
 do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
+{
+  int err = do_execute_subquery_internal (parser, stmt);
+
+  if (err == ER_QPROC_INVALID_XASLNODE)
+    {
+      /* the subquery's XASL left the cache after its prepare: prepare it again and retry once, unless a schema change
+       * removed it, since the kept tree still has the old types and the caller has to compile the statement again */
+      DB_CLASS_MODIFICATION_STATUS cls_status = pt_has_modified_kept_class (parser, stmt);
+
+      if (cls_status == DB_CLASS_MODIFIED)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	  return err;
+	}
+      else if (cls_status == DB_CLASS_ERROR)
+	{
+	  assert (er_errid () != NO_ERROR);
+	  return er_errid ();
+	}
+
+      er_clear ();
+      pt_reset_error (parser);
+      pt_free_statement_xasl_id (stmt);
+      err = do_prepare_subquery (parser, stmt);
+      if (err == NO_ERROR)
+	{
+	  err = do_execute_subquery_internal (parser, stmt);
+	}
+    }
+
+  return err;
+}
+
+/*
+ * do_execute_subquery_internal () - CBRD-28927: execute subquery statements for subquery cache once, without the retry
+ *   return: Error code
+ *   parser(in): Parser context
+ *   stmt(in/out): Parse tree of a statement
+ */
+static int
+do_execute_subquery_internal (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
   QUERY_ID query_id = NULL_QUERY_ID;
   QFILE_LIST_ID *list_id;
