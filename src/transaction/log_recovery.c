@@ -41,11 +41,21 @@
 #include "page_buffer.h"
 #include "porting_inline.hpp"
 #include "recovery.h"
+#include "scope_exit.hpp"
 #include "slotted_page.h"
 #include "system_parameter.h"
 #include "thread_manager.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+/* The directory restoredb -u (newvolpath) restores the database volumes to, filled by logpb_restore () through
+ * log_recovery_set_volume_relocation () before log_recovery () runs.  The log names a volume by the full path it had
+ * when the record was written, so media recovery uses it to put a volume added after the backup in the same
+ * directory as the restored ones.  log_Rcv_is_volume_relocation tells whether it applies: the directory is empty
+ * for a database in the root directory, as for the volumes of the backup (fileio_get_next_restore_file).  Both are
+ * cleared when log_recovery () returns. */
+static bool log_Rcv_is_volume_relocation = false;
+static char log_Rcv_volume_relocation_dir[PATH_MAX] = "";
 
 static void log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p,
 				LOG_RCVINDEX rcvindex, const VPID * rcv_vpid, LOG_RCV * rcv,
@@ -781,6 +791,14 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 
   assert (LOG_CS_OWN_WRITE_MODE (thread_p));
 
+  /* Cleared on every path out of this function. */
+  // *INDENT-OFF*
+  scope_exit reset_rcv_volume_relocation {[] {
+    log_Rcv_is_volume_relocation = false;
+    log_Rcv_volume_relocation_dir[0] = '\0';
+  }};
+  // *INDENT-ON*
+
   /* Save the transaction index and find the transaction descriptor */
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
@@ -1017,8 +1035,13 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 	  // dead-ended. not reach here
 	  return false;
 	}
-      /* the restored volumes are now on disk with the log replayed */
-      log_Gl.hdr.is_restore_incomplete = 0;
+      /* the restored volumes are now on disk with the log replayed. without the checkpoint, a restart would redo the
+       * log again at the logged paths, not in the directory restoredb -u moved the volumes to: keep the mark until
+       * log_run_deferred_restart_checkpoint () or log_final () moves the redo point */
+      if (chkpt_done || !log_Rcv_is_volume_relocation)
+	{
+	  log_Gl.hdr.is_restore_incomplete = 0;
+	}
     }
   logpb_flush_header (thread_p);
 
@@ -3414,6 +3437,56 @@ log_recovery_2pc_reactivate_mvccids (THREAD_ENTRY * thread_p)
       log_Gl.mvcc_table.rv_reactivate_mvccid (next);
       last_added = next;
     }
+}
+
+/*
+ * log_recovery_set_volume_relocation () - make media recovery put the volumes it names in the directory of the
+ *   given database, as restoredb -u does with the volumes of the backup.  Called by logpb_restore () before
+ *   log_recovery () runs.
+ *
+ * return: nothing
+ * db_fullname(in): full name of the database in the database location file
+ */
+void
+log_recovery_set_volume_relocation (const char *db_fullname)
+{
+  /* an empty directory is the root directory: the name becomes "/" followed by the file name */
+  (void) fileio_get_directory_path (log_Rcv_volume_relocation_dir, db_fullname);
+  log_Rcv_is_volume_relocation = true;
+}
+
+/*
+ * log_recovery_relocate_volume_label () - the name media recovery uses for a volume the log names by logged_label
+ *
+ * return: logged_label when the volumes keep their logged paths or the label is empty, buf with the label moved to
+ *         the relocation directory otherwise, NULL (error set) when that name does not fit PATH_MAX
+ * logged_label(in): full volume name written in a log record
+ * buf(out): buffer of PATH_MAX bytes
+ *
+ * Note: The relocated name keeps the file name and takes the directory of the restored database, the rule restoredb
+ *       -u uses for the volumes in the backup (fileio_get_next_restore_file).
+ */
+const char *
+log_recovery_relocate_volume_label (const char *logged_label, char *buf)
+{
+  const char *file_name;
+  int length;
+
+  if (!log_Rcv_is_volume_relocation || logged_label == NULL || logged_label[0] == '\0')
+    {
+      return logged_label;
+    }
+
+  file_name = fileio_get_base_file_name (logged_label);
+  length = snprintf (buf, PATH_MAX, "%s%c%s", log_Rcv_volume_relocation_dir, PATH_SEPARATOR, file_name);
+  if (length < 0 || length >= PATH_MAX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG, 4, log_Rcv_volume_relocation_dir,
+	      file_name, length, PATH_MAX);
+      return NULL;
+    }
+
+  return buf;
 }
 
 /*
