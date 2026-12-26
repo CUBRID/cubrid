@@ -2808,7 +2808,7 @@ hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
 
 /* Turn a filter off that did not drop enough of its first rows to pay for itself. One that evaluates an expression for
  * each row also goes off behind a condition or join that may drop most of the rows before their evaluation
- * (behind_join), which a join becomes when its own filter goes off. */
+ * (behind_join), which a join becomes when its own filter goes off: a later filter past its sample goes off with it. */
 static void
 hjoin_rtf_entry_sample (HJOIN_RTF_LIST * list, int at)
 {
@@ -2822,7 +2822,14 @@ hjoin_rtf_entry_sample (HJOIN_RTF_LIST * list, int at)
       entry->off_at = entry->rows;
       for (int i = at + 1; i < list->count; i++)
 	{
-	  list->entries[i].behind_join |= entry->dropped * 8 >= entry->rows * HJOIN_RTF_MIN_DROP;
+	  HJOIN_RTF_ENTRY *later = &list->entries[i];
+
+	  later->behind_join |= entry->dropped * 8 >= entry->rows * HJOIN_RTF_MIN_DROP;
+	  if (later->behind_join && later->rows >= HJOIN_RTF_PROBE_SAMPLE
+	      && later->has_expr && !(later->in_batch && later->batch_ints))
+	    {
+	      hjoin_rtf_entry_sample (list, i);
+	    }
 	}
     }
 }
@@ -2872,7 +2879,7 @@ hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 
   for (int i = 0; i < list->count; i++)
     {
       HJOIN_RTF_ENTRY *e = &list->entries[i];
-      if (!e->in_batch || !e->active || rows[i] == 0)
+      if (!e->in_batch || rows[i] == 0)
 	{
 	  continue;
 	}
@@ -2880,6 +2887,10 @@ hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 
       e->applied = true;
       e->rows += rows[i];
       e->dropped += dropped[i];
+      if (!e->active)
+	{
+	  e->off_at = e->rows;	/* a row of this chunk turned it off (a parallel scan passes them on first) */
+	}
       if (prev < HJOIN_RTF_PROBE_SAMPLE && e->rows >= HJOIN_RTF_PROBE_SAMPLE)
 	{
 	  hjoin_rtf_entry_sample (list, i);
