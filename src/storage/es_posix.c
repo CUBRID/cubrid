@@ -868,6 +868,27 @@ xes_posix_rename_file (const char *src_path, const char *metaname, char *new_pat
 }
 
 /*
+ * xes_posix_move_file - move an external file to the given path
+ *
+ * return: error code, ER_ES_GENERAL or NO_ERROR
+ * src_path(in): path of the file to move
+ * dest_path(in): path to move the file to; its directory must exist
+ */
+int
+xes_posix_move_file (const char *src_path, const char *dest_path)
+{
+  es_log ("xes_posix_move_file(%s): %s\n", src_path, dest_path);
+
+  if (es_os_rename_file_abs (src_path, dest_path) != NO_ERROR)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", src_path);
+      return ER_ES_GENERAL;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * xes_posix_move_file_with_prefix - Moves a LOB file from the source path to a destination directory defined by the prefix.
  *
  * return: error code

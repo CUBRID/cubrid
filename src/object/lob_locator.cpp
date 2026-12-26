@@ -35,23 +35,6 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-bool
-lob_locator_is_valid (const char *locator)
-{
-  if (locator == NULL)
-    {
-      return false;
-    }
-  const char *key = lob_locator_key (locator);
-  const char *meta = lob_locator_meta (locator);
-  if (key == NULL || meta == NULL || key - 1 <= meta)
-    {
-      return false;
-    }
-  // is valid
-  return true;
-}
-
 const char *
 lob_locator_key (const char *locator)
 {
@@ -59,12 +42,6 @@ lob_locator_key (const char *locator)
 
   // a locator not made by CUBRID (e.g. one loaded by loaddb) may have no '.', or nothing after its last '.'
   return (dot != NULL && dot[1] != '\0') ? dot + 1 : NULL;
-}
-
-const char *
-lob_locator_meta (const char *locator)
-{
-  return std::strrchr (locator, PATH_SEPARATOR);
 }
 
 /*

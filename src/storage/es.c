@@ -537,6 +537,52 @@ es_rename_file (const char *in_uri, const char *metaname, char *out_uri)
 }
 
 /*
+ * es_move_file - move a LOB file to the given locator
+ *
+ * return: error code
+ * src_uri(in): current locator of the file
+ * dest_uri(in): locator to move the file to; its directory must exist
+ *
+ * Note: es_rename_file () and es_move_file_with_prefix () make a new name. This function takes the whole name, so that
+ *       a rollback can give a file its previous name back.
+ *       CUBRID supports only the ES_POSIX type, so only the ES_POSIX case is handled.
+ */
+int
+es_move_file (const char *src_uri, const char *dest_uri)
+{
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  int ret;
+
+  assert (src_uri != NULL);
+  assert (dest_uri != NULL);
+
+  if (es_initialized_type == ES_NONE)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
+    }
+
+  if (es_get_type (src_uri) != ES_POSIX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src_uri);
+      return ER_ES_INVALID_PATH;
+    }
+  if (es_get_type (dest_uri) != ES_POSIX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, dest_uri);
+      return ER_ES_INVALID_PATH;
+    }
+
+  ret = xes_posix_move_file (ES_POSIX_PATH_POS (src_uri), ES_POSIX_PATH_POS (dest_uri));
+  es_log ("es_move_file: xes_posix_move_file(%s) -> %s: %d\n", src_uri, dest_uri, ret);
+
+  return ret;
+#else /* SERVER_MODE || SA_MODE */
+  return ER_FAILED;		/* Not supported in CS_MODE because it handles server-side external storage. */
+#endif
+}
+
+/*
  * es_move_file_with_prefix - Moves a LOB file from the source path to a destination directory defined by the prefix.
  *
  * return: error code

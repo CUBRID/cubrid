@@ -49,6 +49,7 @@ extern int xes_posix_delete_file (const char *path);
 extern int xes_posix_copy_file (const char *src_path, char *metaname, char *new_path);
 extern int xes_posix_copy_file_with_prefix (const char *src_path, char *metaname, const char *prefix, char *new_path);
 extern int xes_posix_rename_file (const char *src_path, const char *metaname, char *new_path);
+extern int xes_posix_move_file (const char *src_path, const char *dest_path);
 extern int xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, const char *prefix,
 					    char *new_path);
 extern int es_make_lob_dir_name (char *buf, size_t size, int hpgid, int volid, int fileid, int attrid);
