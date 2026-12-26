@@ -30,6 +30,7 @@
 
 #include "thread_compat.hpp"
 #include "storage_common.h"
+#include "crypt_opfunc.h"
 
 #ifdef CCI_XA
 
@@ -41,7 +42,7 @@ struct dblink_global_tran_row
   int bqual;
   char conn_url[MAX_LEN_CONNECTION_URL + 1];
   char user_name[DB_MAX_USER_LENGTH + 1];
-  char password[DB_MAX_PASSWORD_LENGTH + 1];
+  char password[DBLINK_PASSWORD_MAX_LENGTH + 1];	/* decrypted: as long as CREATE SERVER takes it */
   char state;			/* 'P', 'A', 'C' */
   MVCCID insert_mvccid;		/* the transaction that wrote this version of the row */
   OID oid;			/* the row, for dblink_global_tran_update_state () and dblink_global_tran_delete_row () */
