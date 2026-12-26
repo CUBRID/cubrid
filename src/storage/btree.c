@@ -22795,6 +22795,13 @@ btree_rv_save_keyval_for_undo (BTID_INT * btid, DB_VALUE * key, OID * cls_oid, O
 	  + key_len		/* key length */
 	  + (2 * INT_ALIGNMENT));	/* extra space for alignment */
 
+  /* the caller changes no page before it has the undo data */
+  ret = log_prior_reserve_record (NULL, size);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
+
   /* Allocate enough memory to handle estimated size. */
   if (*data == NULL)
     {
@@ -22999,6 +23006,13 @@ btree_rv_save_keyval_for_undo_two_objects (BTID_INT * btid, DB_VALUE * key, BTRE
     2 * OR_OID_SIZE +		/* second_version */
     key_len +			/* key_length */
     2 * INT_ALIGNMENT;		/* extra space for alignment */
+
+  /* the caller changes no page before it has the undo data */
+  error_code = log_prior_reserve_record (NULL, size);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
   /* Allocate enough memory to handle estimated size. */
   if (*data == NULL)

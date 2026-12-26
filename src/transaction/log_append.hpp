@@ -101,6 +101,15 @@ struct log_append_info
   void set_copied_lsa (const LOG_LSA &copied);
 };
 
+/* What a thread does for a log record when the system has no memory. It drains the prior list, whose records come back as
+ * free memory, except when the drain is not possible. */
+enum log_prior_no_memory
+{
+  LOG_PRIOR_WAIT_OR_STOP,	/* never without a record: at the very end the server stops, and the recovery undoes the change */
+  LOG_PRIOR_WAIT_OR_FAIL,	/* after a short wait NULL and an error */
+  LOG_PRIOR_FAIL		/* NULL and an error at once, for a caller that holds prior_lsa_mutex or LOG_CS */
+};
+
 typedef struct log_prior_node LOG_PRIOR_NODE;
 struct log_prior_node
 {
@@ -172,12 +181,15 @@ char *LOG_APPEND_PTR ();
 
 bool log_prior_has_worker_log_records (THREAD_ENTRY *thread_p);
 LOG_PRIOR_NODE *prior_lsa_alloc_and_copy_data (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, LOG_RCVINDEX rcvindex,
-    LOG_DATA_ADDR *addr, int ulength, const char *udata, int rlength, const char *rdata);
+    LOG_DATA_ADDR *addr, int ulength, const char *udata, int rlength, const char *rdata,
+    log_prior_no_memory no_memory = LOG_PRIOR_WAIT_OR_STOP);
 /* explicit_mvccid: when valid, an MVCC record carries it instead of the current transaction's MVCCID.
  * Only a record appended after its transaction's MVCC info is complete needs it (RVOOS_NOTIFY_VACUUM). */
 LOG_PRIOR_NODE *prior_lsa_alloc_and_copy_crumbs (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, LOG_RCVINDEX rcvindex,
     LOG_DATA_ADDR *addr, const int num_ucrumbs, const LOG_CRUMB *ucrumbs, const int num_rcrumbs,
-    const LOG_CRUMB *rcrumbs, MVCCID explicit_mvccid = MVCCID_NULL);
+    const LOG_CRUMB *rcrumbs, MVCCID explicit_mvccid = MVCCID_NULL,
+    log_prior_no_memory no_memory = LOG_PRIOR_WAIT_OR_STOP);
+int log_prior_reserve_record (THREAD_ENTRY *thread_p, int length);
 LOG_LSA prior_lsa_next_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, log_tdes *tdes);
 LOG_LSA prior_lsa_next_record_with_lock (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, log_tdes *tdes);
 void prior_lsa_next_record_list (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *list, log_tdes *tdes);

@@ -337,10 +337,12 @@ prior_lsa_get_data_header_length (LOG_RECTYPE rec_type)
  *   udata(in):
  *   rlength(in):
  *   rdata(in):
+ *   no_memory(in): what to do when there is no memory
  */
 LOG_PRIOR_NODE *
 prior_lsa_alloc_and_copy_data (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, LOG_RCVINDEX rcvindex,
-			       LOG_DATA_ADDR *addr, int ulength, const char *udata, int rlength, const char *rdata)
+			       LOG_DATA_ADDR *addr, int ulength, const char *udata, int rlength, const char *rdata,
+			       log_prior_no_memory no_memory)
 {
   LOG_PRIOR_NODE *node;
 
@@ -355,7 +357,7 @@ prior_lsa_alloc_and_copy_data (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, LOG
 	  || rec_type == LOG_END_CHKPT);
 
   node = log_prior_node_alloc (thread_p, rec_type, prior_lsa_get_data_header_length (rec_type),
-			       udata != NULL ? ulength : 0, rdata != NULL ? rlength : 0);
+			       udata != NULL ? ulength : 0, rdata != NULL ? rlength : 0, no_memory);
   if (node == NULL)
     {
       return NULL;
@@ -423,12 +425,13 @@ prior_lsa_copy_crumbs (char *ptr, int num_crumbs, const LOG_CRUMB *crumbs)
  * num_rcrumbs (in) : Number of redo data crumbs.
  * rcrumbs (in)	    : Redo data crumbs.
  * explicit_mvccid (in) : MVCCID of an MVCC record, or MVCCID_NULL to take the current transaction's.
+ * no_memory (in)   : what to do when there is no memory
  */
 LOG_PRIOR_NODE *
 prior_lsa_alloc_and_copy_crumbs (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, LOG_RCVINDEX rcvindex,
 				 LOG_DATA_ADDR *addr, const int num_ucrumbs,
 				 const LOG_CRUMB *ucrumbs, const int num_rcrumbs, const LOG_CRUMB *rcrumbs,
-				 MVCCID explicit_mvccid)
+				 MVCCID explicit_mvccid, log_prior_no_memory no_memory)
 {
   LOG_PRIOR_NODE *node;
   LOG_REC_REDO *redo_p = NULL;
@@ -592,7 +595,7 @@ prior_lsa_alloc_and_copy_crumbs (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, L
 
   node = log_prior_node_alloc (thread_p, rec_type, prior_lsa_get_data_header_length (rec_type),
 			       is_undo_zip ? zip_undo->data_length : has_undo ? ulength : 0,
-			       is_redo_zip ? zip_redo->data_length : has_redo ? rlength : 0);
+			       is_redo_zip ? zip_redo->data_length : has_redo ? rlength : 0, no_memory);
   if (node == NULL)
     {
       return NULL;

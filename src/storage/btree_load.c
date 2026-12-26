@@ -2721,7 +2721,8 @@ bt_load_make_log_record (THREAD_ENTRY * thread_p, LOG_RECTYPE rectype, LOG_RCVIN
   crumb.data = data;
   /* prior_lsa_alloc_and_copy_data () takes no LOG_REDO_DATA; the one crumb is the redo of a redo record and the
    * undo of an undo record */
-  node = prior_lsa_alloc_and_copy_crumbs (thread_p, rectype, rcvindex, &addr, 1 - n_redo, &crumb, n_redo, &crumb);
+  node = prior_lsa_alloc_and_copy_crumbs (thread_p, rectype, rcvindex, &addr, 1 - n_redo, &crumb, n_redo, &crumb,
+					  MVCCID_NULL, LOG_PRIOR_WAIT_OR_FAIL);
   if (node == NULL)
     {
       goto error;

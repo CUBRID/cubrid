@@ -32165,8 +32165,12 @@ heap_delete_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, b
 	  return rc;
 	}
 
-      log_append_supplemental_undo_record (thread_p, &ovf_recdes,
-					   pgbuf_get_tde_algorithm (context->home_page_watcher_p->pgptr));
+      rc = log_append_supplemental_undo_record (thread_p, &ovf_recdes,
+						pgbuf_get_tde_algorithm (context->home_page_watcher_p->pgptr));
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
 
       LSA_COPY (&context->supp_undo_lsa, &tdes->tail_lsa);
     }

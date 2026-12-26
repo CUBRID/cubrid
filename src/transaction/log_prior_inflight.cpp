@@ -34,21 +34,29 @@
 
 #include "log_prior_inflight.hpp"
 
+#include "critical_section.h"
+#include "critical_section_tracker.hpp"
 #include "error_manager.h"
 #include "lockfree_transaction_descriptor.hpp"
 #include "lockfree_transaction_reclaimable.hpp"
 #include "lockfree_transaction_system.hpp"
 #include "lockfree_transaction_table.hpp"
 #include "log_impl.h"
+#include "log_manager.h"
 #include "log_prior_inflight_ring.hpp"
 #include "runtime_memory.h"
 #include "thread_entry.hpp"
 #include "thread_lockfree_hash_map.hpp"
 #include "thread_manager.hpp"
 
+#include <chrono>
 #include <mutex>
 #include <new>
 #include <sys/mman.h>
+#if !defined (NDEBUG)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <thread>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -94,6 +102,9 @@ namespace
   }
 }
 
+static void log_prior_pool_reclaim_all ();
+static void log_prior_pool_unmap_free (bool is_all);
+
 /* The first bytes of a chunk. What the owner writes for each node and what the drain writes lie on different lines. */
 struct log_prior_chunk
 {
@@ -124,6 +135,12 @@ namespace
   static_assert (LOG_PRIOR_CHUNK_CLASSES == log_prior_need::CLASSES, "one count per class");
   /* free chunks of class 0 that the trim leaves: 1 MiB, what a runtime heap keeps between requests */
   constexpr int LOG_PRIOR_KEPT_CHUNKS = 16;
+  /* Free chunks of class 0, mapped at the start, that only a thread which waits for a chunk takes. It cuts one record and
+   * closes the chunk, so the next drain brings it back: with one of them there is always progress. */
+  constexpr int LOG_PRIOR_SPARE_CHUNKS = 8;
+  /* A thread that waits drains the prior list this many times, 1 ms apart, before it stops the server or fails. */
+  constexpr int LOG_PRIOR_DRAINS_TO_STOP = 10000;
+  constexpr int LOG_PRIOR_DRAINS_TO_FAIL = 100;
   /* so many chunks wait for readers before a put looks at the readers: the look reads a line of every thread */
   constexpr int LOG_PRIOR_LIMBO_CHUNKS = 16;
   /* most chunks one hold of the pool mutex moves */
@@ -157,6 +174,13 @@ namespace
     return LOG_PRIOR_CHUNK_SIZE << size_class;
   }
 
+  /* free chunks of the class that stay for the threads that wait */
+  int
+  log_prior_spare_count (int size_class)
+  {
+    return (size_class == 0) ? LOG_PRIOR_SPARE_CHUNKS : 0;
+  }
+
   /* Under the pool mutex. */
   void
   log_prior_pool_push_free (log_prior_chunk *chunk)
@@ -168,19 +192,22 @@ namespace
     idle.count++;
   }
 
-  /* Under the pool mutex. NULL when there is none. */
+  /* Under the pool mutex. NULL when there are no more than n_spare. */
   log_prior_chunk *
-  log_prior_pool_pop_free (int size_class)
+  log_prior_pool_pop_free (int size_class, int n_spare)
   {
     auto &idle = log_Prior_pool.idle[size_class];
+
+    if (idle.count <= n_spare)
+      {
+	return NULL;
+      }
+
     log_prior_chunk *chunk = idle.list;
 
-    if (chunk != NULL)
-      {
-	idle.list = chunk->next;
-	idle.count--;
-	idle.low = MIN (idle.low, idle.count);
-      }
+    idle.list = chunk->next;
+    idle.count--;
+    idle.low = MIN (idle.low, idle.count);
     return chunk;
   }
 
@@ -269,28 +296,38 @@ namespace
     log_prior_pool_reclaim (limit);
   }
 
-  /* A free chunk, or a new one. NULL, without an error set, when the system has no memory. */
+  /* NULL, without an error set, when the system has no memory. */
   log_prior_chunk *
-  log_prior_chunk_get (int size_class)
+  log_prior_chunk_map (int size_class)
+  {
+    const size_t size = log_prior_chunk_bytes (size_class);
+    void *base = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (base == MAP_FAILED)
+      {
+	return NULL;
+      }
+
+    log_prior_chunk *chunk = (log_prior_chunk *) base;
+
+    chunk->size_class = size_class;
+    log_Prior_pool.mapped.fetch_add (size, std::memory_order_relaxed);
+    return chunk;
+  }
+
+  /* A free chunk beyond n_spare, or a new one. NULL, without an error set, when the system has no memory. */
+  log_prior_chunk *
+  log_prior_chunk_get (int size_class, int n_spare)
   {
     log_prior_chunk *chunk;
 
     {
       std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
-      chunk = log_prior_pool_pop_free (size_class);
+      chunk = log_prior_pool_pop_free (size_class, n_spare);
     }
     if (chunk == NULL)
       {
-	const size_t size = log_prior_chunk_bytes (size_class);
-	void *base = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-	if (base == MAP_FAILED)
-	  {
-	    return NULL;
-	  }
-	chunk = (log_prior_chunk *) base;
-	chunk->size_class = size_class;
-	log_Prior_pool.mapped.fetch_add (size, std::memory_order_relaxed);
+	chunk = log_prior_chunk_map (size_class);
       }
 #if !defined (NDEBUG)
     else if (size_class == 0)
@@ -302,32 +339,164 @@ namespace
     return chunk;
   }
 
-  log_prior_chunk *
-  log_prior_chunk_open (THREAD_ENTRY *thread_p, int size_class)
+#if !defined (NDEBUG)
+  /* A thread that waits for what it holds itself waits for ever. Page latches are no such thing: a flush of a data page
+   * needs LOG_CS with a latch held, too. */
+  void
+  log_prior_check_can_drain (THREAD_ENTRY *thread_p)
   {
-    log_prior_chunk *chunk = log_prior_chunk_get (size_class);
+    const lockfree::tran::descriptor *tdes = log_inflight_descriptor (thread_p);
+
+    /* a chunk whose record this thread reads does not come back */
+    assert (tdes == NULL || !tdes->is_tran_started ());
+#if defined (SERVER_MODE)
+    assert (!thread_p->get_csect_tracker ().is_reader (CSECT_LOG));
+    assert (csect_check_own (thread_p, CSECT_LOG_ARCHIVE) != 1);
+    /* in the middle of a drain */
+    assert (!LOG_CS_OWN_WRITE_MODE (thread_p) || log_Gl.prior_info.prior_flush_list_header == NULL);
+#if defined (__GLIBC__)
+    assert (log_Gl.prior_info.prior_lsa_mutex.native_handle ()->__data.__owner != (int) syscall (SYS_gettid));
+#endif
+#endif
+  }
+#endif
+
+  /* The system gave no chunk: drains the prior list, whose records hold the others, and looks again. noexcept: a caller
+   * that catches std::bad_alloc must not go on with LOG_CS held and a record half copied. */
+  log_prior_chunk *
+  log_prior_chunk_drain_and_get (THREAD_ENTRY *thread_p, int size_class) noexcept
+  {
+    /* entered once, a flush in the drain can still let the log writers in (LOG_CS_DEMOTE) */
+    const bool is_owner = LOG_CS_OWN_WRITE_MODE (thread_p);
+
+    if (!is_owner)
+      {
+	LOG_CS_ENTER (thread_p);
+      }
+    logpb_prior_lsa_append_all_list (thread_p);
+    if (!is_owner)
+      {
+	LOG_CS_EXIT (thread_p);
+      }
+    log_prior_pool_reclaim_all ();
+
+    log_prior_chunk *chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
 
     if (chunk == NULL)
       {
-	/* what log_prior_reserve () set aside for the commit of this thread */
-	log_prior_chunk **link = &thread_p->log_chunk_reserve;
+	/* the free chunks of the other classes are room for this one */
+	log_prior_pool_unmap_free (true);
+	chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+      }
+    return chunk;
+  }
 
-	while (*link != NULL && (*link)->size_class != size_class)
+  /* is_spare: NULL, or where to say that the chunk is for one record. NULL, without an error set, when n_drains bring no
+   * chunk back. */
+  log_prior_chunk *
+  log_prior_chunk_wait (THREAD_ENTRY *thread_p, int size_class, int n_drains, bool *is_spare)
+  {
+#if !defined (NDEBUG)
+    log_prior_check_can_drain (thread_p);
+#endif
+    for (int i = 0; i < n_drains; i++)
+      {
+	log_prior_chunk *chunk = log_prior_chunk_drain_and_get (thread_p, size_class);
+
+	if (chunk == NULL && size_class == 0 && is_spare != NULL)
 	  {
-	    link = & (*link)->next;
+	    chunk = log_prior_chunk_get (size_class, 0);
+	    *is_spare = (chunk != NULL);
 	  }
-	chunk = *link;
+	if (chunk != NULL)
+	  {
+	    return chunk;
+	  }
+	std::this_thread::sleep_for (std::chrono::milliseconds (1));
+      }
+    return NULL;
+  }
+
+  /* A free chunk, a new one, or one that comes back after a short wait. NULL, without an error set, when there is none. */
+  log_prior_chunk *
+  log_prior_chunk_get_or_wait (THREAD_ENTRY *thread_p, int size_class)
+  {
+    log_prior_chunk *chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+
+    return (chunk != NULL) ? chunk : log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_FAIL, NULL);
+  }
+
+  /* What log_prior_reserve () or log_prior_reserve_record () set aside for this thread, or NULL. The smallest one that fits:
+   * the others were set aside for larger records. A record of the common size takes no large one. */
+  log_prior_chunk *
+  log_prior_chunk_take_reserved (THREAD_ENTRY *thread_p, int size_class)
+  {
+    log_prior_chunk **best = NULL;
+
+    for (log_prior_chunk **link = &thread_p->log_chunk_reserve; *link != NULL; link = & (*link)->next)
+      {
+	if ((*link)->size_class == size_class)
+	  {
+	    best = link;
+	    break;
+	  }
+	if (size_class > 0 && (*link)->size_class > size_class
+	    && (best == NULL || (*link)->size_class < (*best)->size_class))
+	  {
+	    best = link;
+	  }
+      }
+    if (best == NULL)
+      {
+	return NULL;
+      }
+
+    log_prior_chunk *chunk = *best;
+
+    *best = chunk->next;
+    return chunk;
+  }
+
+  log_prior_chunk *
+  log_prior_chunk_open (THREAD_ENTRY *thread_p, int size_class, log_prior_no_memory no_memory, bool &is_spare)
+  {
+    /* a large chunk was set aside for this very record */
+    log_prior_chunk *chunk = (size_class > 0) ? log_prior_chunk_take_reserved (thread_p, size_class) : NULL;
+
+    if (chunk == NULL)
+      {
+	chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+      }
+    if (chunk == NULL)
+      {
+	if (size_class == 0)
+	  {
+	    chunk = log_prior_chunk_take_reserved (thread_p, size_class);
+	  }
+	if (chunk == NULL && no_memory == LOG_PRIOR_WAIT_OR_FAIL)
+	  {
+	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_FAIL, NULL);
+	  }
+	else if (chunk == NULL && no_memory == LOG_PRIOR_WAIT_OR_STOP)
+	  {
+	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_STOP, &is_spare);
+	    if (chunk == NULL)
+	      {
+		/* a page has a change without its record, or is about to: nothing of it may reach the disk */
+		logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+		    "no memory for a log record of %zu bytes", log_prior_chunk_bytes (size_class));
+	      }
+	  }
 	if (chunk == NULL)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
 	    return NULL;
 	  }
-	*link = chunk->next;
       }
 
     chunk->refs.store (CHUNK_BIAS, std::memory_order_relaxed);
     chunk->pos = (char *) chunk + LOG_PRIOR_CHUNK_HEAD;
-    chunk->end = (char *) chunk + log_prior_chunk_bytes (size_class);
+    chunk->end = (char *) chunk + log_prior_chunk_bytes (chunk->size_class);
     chunk->n_nodes = 0;
     return chunk;
   }
@@ -430,7 +599,7 @@ log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need)
     {
       for (; missing[size_class] > 0; missing[size_class]--)
 	{
-	  log_prior_chunk *chunk = log_prior_chunk_get (size_class);
+	  log_prior_chunk *chunk = log_prior_chunk_get_or_wait (thread_p, size_class);
 
 	  if (chunk == NULL)
 	    {
@@ -444,6 +613,46 @@ log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need)
 	}
     }
   return true;
+}
+
+/*
+ * log_prior_reserve_record - set memory aside for a record too large for the common chunk, while its caller can still fail
+ *
+ * return: error code
+ *
+ *   length(in): of the undo; the redo of such a record is a part of a page
+ *
+ * NOTE: Called before the page is changed. A record of the common size needs no such call: the server keeps chunks for it.
+ */
+int
+log_prior_reserve_record (THREAD_ENTRY *thread_p, int length)
+{
+  const int size_class = log_prior_size_class (log_prior_node_size (sizeof (LOG_REC_SYSOP_END), length,
+			 IO_MAX_PAGE_SIZE));
+
+  if (size_class == 0)
+    {
+      return NO_ERROR;
+    }
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+
+  log_prior_chunk *chunk = log_prior_chunk_take_reserved (thread_p, size_class);
+
+  if (chunk == NULL)
+    {
+      chunk = log_prior_chunk_get_or_wait (thread_p, size_class);
+    }
+  if (chunk == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  chunk->next = thread_p->log_chunk_reserve;
+  thread_p->log_chunk_reserve = chunk;
+  return NO_ERROR;
 }
 
 void
@@ -478,7 +687,7 @@ log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size)
   if (list == NULL || (size_t) (list->end - list->pos) < size)
     {
       const int size_class = log_prior_size_class (size);
-      log_prior_chunk *chunk = log_prior_chunk_get (size_class);
+      log_prior_chunk *chunk = log_prior_chunk_get_or_wait (thread_get_thread_entry_info (), size_class);
 
       if (chunk == NULL)
 	{
@@ -514,7 +723,8 @@ log_prior_chunk_list_free (log_prior_chunk *&list)
 }
 
 LOG_PRIOR_NODE *
-log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_header_length, int ulength, int rlength)
+log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_header_length, int ulength, int rlength,
+		      log_prior_no_memory no_memory)
 {
   const size_t header_at = LOG_PRIOR_NODE_HEAD;
   const size_t undo_at = header_at + DB_ALIGN ((size_t) data_header_length, MAX_ALIGNMENT);
@@ -542,11 +752,19 @@ log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_hea
       /* the rest of the old chunk and the head of the new one go to the account of this node, so that the nodes of the
        * prior list add up to the bytes of its chunks */
       charge += LOG_PRIOR_CHUNK_HEAD;
-      *open = log_prior_chunk_open (thread_p, size_class);
-      if (*open == NULL)
+
+      bool is_spare = false;
+      log_prior_chunk *const fresh = log_prior_chunk_open (thread_p, size_class, no_memory, is_spare);
+
+      if (fresh == NULL)
 	{
 	  return NULL;
 	}
+      if (is_spare)
+	{
+	  open = &own;
+	}
+      *open = fresh;
     }
 
   log_prior_chunk *chunk = *open;
@@ -575,8 +793,9 @@ log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_hea
   return node;
 }
 
-void
-log_prior_pool_trim ()
+/* Every chunk that no reader can hold a node of becomes free, unless another thread is at it. */
+static void
+log_prior_pool_reclaim_all ()
 {
   lockfree::tran::id limit;
   bool is_claimed;
@@ -589,16 +808,22 @@ log_prior_pool_trim ()
     {
       log_prior_pool_reclaim (limit);
     }
+}
 
+/* is_all: not only those that no thread needed since the last call; the spare ones stay */
+static void
+log_prior_pool_unmap_free (bool is_all)
+{
   for (int size_class = 0; size_class < LOG_PRIOR_CHUNK_CLASSES; size_class++)
     {
       auto &idle = log_Prior_pool.idle[size_class];
-      const int kept = (size_class == 0) ? LOG_PRIOR_KEPT_CHUNKS : 0;
+      const int n_spare = log_prior_spare_count (size_class);
+      const int kept = (size_class == 0) ? LOG_PRIOR_KEPT_CHUNKS + n_spare : 0;
       int surplus;
 
       {
 	std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
-	surplus = rtmem_is_under_pressure () ? idle.count : idle.low - kept;
+	surplus = is_all ? idle.count - n_spare : idle.low - kept;
 	idle.low = idle.count;
       }
       while (surplus > 0)
@@ -609,7 +834,7 @@ log_prior_pool_trim ()
 	    std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
 	    for (int i = 0; i < LOG_PRIOR_MOVES_PER_HOLD && surplus > 0; i++, surplus--)
 	      {
-		log_prior_chunk *chunk = log_prior_pool_pop_free (size_class);
+		log_prior_chunk *chunk = log_prior_pool_pop_free (size_class, n_spare);
 
 		if (chunk == NULL)
 		  {
@@ -639,6 +864,32 @@ log_prior_pool_trim ()
 	    }
 	}
     }
+}
+
+void
+log_prior_pool_trim ()
+{
+  log_prior_pool_reclaim_all ();
+  log_prior_pool_unmap_free (rtmem_is_under_pressure ());
+}
+
+int
+log_prior_pool_initialize ()
+{
+  std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+
+  while (log_Prior_pool.idle[0].count < LOG_PRIOR_SPARE_CHUNKS)
+    {
+      log_prior_chunk *chunk = log_prior_chunk_map (0);
+
+      if (chunk == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (0));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      log_prior_pool_push_free (chunk);
+    }
+  return NO_ERROR;
 }
 
 size_t

@@ -644,6 +644,12 @@ logpb_initialize_pool (THREAD_ENTRY * thread_p)
       goto error;
     }
 
+  error_code = log_prior_pool_initialize ();
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+
   /* Initialize partial append */
   log_Pb.partial_append.status = LOGPB_APPENDREC_SUCCESS;
   log_Pb.partial_append.log_page_record_header =
@@ -7576,8 +7582,9 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   logpb_flush_pages_direct (thread_p);
 
-  /* MARK THE CHECKPOINT PROCESS */
-  node = prior_lsa_alloc_and_copy_data (thread_p, LOG_START_CHKPT, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
+  /* MARK THE CHECKPOINT PROCESS; without memory the next checkpoint tries again */
+  node =
+    prior_lsa_alloc_and_copy_data (thread_p, LOG_START_CHKPT, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL, LOG_PRIOR_FAIL);
   if (node == NULL)
     {
       goto error_cannot_chkpt;
@@ -7791,7 +7798,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   node =
     prior_lsa_alloc_and_copy_data (thread_p, LOG_END_CHKPT, RV_NOT_DEFINED, NULL, length_all_chkpt_trans,
-				   (char *) chkpt_trans, (int) length_all_tops, (char *) chkpt_topops);
+				   (char *) chkpt_trans, (int) length_all_tops, (char *) chkpt_topops, LOG_PRIOR_FAIL);
   if (node == NULL)
     {
       free_and_init (chkpt_trans);

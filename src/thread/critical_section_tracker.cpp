@@ -56,6 +56,12 @@ namespace cubsync
     //
   }
 
+  bool
+  critical_section_tracker::is_reader (int cs_index) const
+  {
+    return m_cstrack_array[cs_index].m_enter_count > 0 && !m_cstrack_array[cs_index].m_is_writer;
+  }
+
   void
   critical_section_tracker::on_enter_as_reader (int cs_index)
   {

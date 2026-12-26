@@ -4479,7 +4479,7 @@ logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
       redo_crumb.data = data;
       redo_crumb.length = length;
       node = prior_lsa_alloc_and_copy_crumbs (thread_p, LOG_REDO_DATA, RVBT_2PC_UNIQUE_STATS, &addr, 0, NULL, 1,
-					      &redo_crumb);
+					      &redo_crumb, MVCCID_NULL, LOG_PRIOR_WAIT_OR_FAIL);
       if (node == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);

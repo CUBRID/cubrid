@@ -5154,9 +5154,9 @@ log_is_repl_record_due (const LOG_REPL_RECORD * repl_rec, bool is_commit)
  *
  * return: error code; the caller rolls the transaction back
  *
- * NOTE: Without its commit record a transaction told to be committed is lost at a crash, and without a replication
- *	 record the slave differs from then on. Once the transaction is committed neither can be answered with an error.
- *	 A prepared transaction can no longer choose, so nothing is refused to it.
+ * NOTE: Without a replication record the slave differs from then on, and once the transaction is committed that cannot be
+ *	 answered with an error. The records are made as a list, which cannot wait for memory in the middle; a commit
+ *	 record alone can. A prepared transaction can no longer choose, so nothing is refused to it.
  */
 int
 log_reserve_commit_records (THREAD_ENTRY * thread_p)
@@ -5164,7 +5164,8 @@ log_reserve_commit_records (THREAD_ENTRY * thread_p)
   LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
   log_prior_need need;
 
-  if (tdes == NULL || !LOG_ISTRAN_ACTIVE (tdes) || LSA_ISNULL (&tdes->tail_lsa))
+  if (tdes == NULL || !LOG_ISTRAN_ACTIVE (tdes) || LSA_ISNULL (&tdes->tail_lsa) || LOG_CHECK_LOG_APPLIER (thread_p)
+      || !log_does_allow_replication ())
     {
       return NO_ERROR;
     }
@@ -5384,13 +5385,6 @@ log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA 
   node = prior_lsa_alloc_and_copy_data (thread_p, iscommitted, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
   if (node == NULL)
     {
-      if (iscommitted == LOG_ABORT)
-	{
-	  /* its changes are undone and the undo is logged: a restart that finds no end record has nothing left to undo */
-	  LSA_COPY (eot_lsa, &tdes->tail_lsa);
-	  return;
-	}
-      /* a commit has its chunk (log_reserve_commit_records ()) unless it was prepared; restart ends the transaction */
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "cannot prepare the end record of a transaction");
       return;
     }
@@ -5680,6 +5674,11 @@ log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recd
   assert (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) > 0);
 
   int length = undo_recdes->length + sizeof (undo_recdes->type);
+  int error_code = log_prior_reserve_record (thread_p, length);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
   char *data = (char *) malloc (length);
   if (data == NULL)

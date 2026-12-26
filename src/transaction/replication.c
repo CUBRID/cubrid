@@ -216,6 +216,12 @@ repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec)
   repl_rec->is_in_chunk = tdes->cur_repl_record >= REPL_LOG_INFO_ALLOC_SIZE;
   repl_rec->repl_data = (repl_rec->is_in_chunk ? log_prior_chunk_list_alloc (tdes->repl_chunks, repl_rec->length)
 			 : (char *) malloc (repl_rec->length));
+  /* in a flush mark the log record is written at the end of the system operation, where nothing can fail */
+  if (repl_rec->repl_data != NULL && tdes->fl_mark_repl_recidx != -1
+      && log_prior_reserve_record (NULL, repl_rec->length) != NO_ERROR)
+    {
+      repl_free_data (repl_rec);
+    }
   if (repl_rec->repl_data == NULL)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");

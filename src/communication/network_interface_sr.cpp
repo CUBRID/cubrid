@@ -3249,6 +3249,13 @@ slog_supplement_statement (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 
       data_len = ptr - start_ptr;
 
+      success = log_prior_reserve_record (thread_p, data_len);
+      if (success != NO_ERROR)
+	{
+	  free_and_init (supplemental_data);
+	  goto end;
+	}
+
       tdes = LOG_FIND_CURRENT_TDES (thread_p);
 
       if (!tdes->has_supplemental_log)

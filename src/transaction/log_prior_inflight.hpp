@@ -85,11 +85,14 @@ LOG_PRIOR_NODE *log_prior_inflight_pin_lookup (THREAD_ENTRY *thread_p, const LOG
     LOG_PRIOR_INFLIGHT_PIN &pin);
 void log_prior_inflight_unpin (LOG_PRIOR_INFLIGHT_PIN &pin);
 
-/* A node with room for its data header, undo and redo, cut from the chunk the thread has open. Never waits for the
- * drain and is never refused by a memory limit: a rollback makes log records too. NULL with an error set when the
- * system has no memory. */
+/* Maps the chunks that let a thread go on when the system has no memory; before the first record. */
+int log_prior_pool_initialize ();
+
+/* A node with room for its data header, undo and redo, cut from the chunk the thread has open. Never refused by a memory
+ * limit: a rollback makes log records too. NULL with an error set only when no_memory lets it fail. With
+ * LOG_PRIOR_WAIT_OR_STOP the node is appended before the thread asks for another. */
 LOG_PRIOR_NODE *log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_header_length, int ulength,
-				      int rlength);
+				      int rlength, log_prior_no_memory no_memory);
 
 /* Gives nodes back; neighbours of one chunk cost one atomic operation. A node may not be touched after add (). */
 class log_prior_node_batch
@@ -136,8 +139,9 @@ class log_prior_need
 };
 
 /* Sets chunks aside for the records of a commit while the transaction can still roll back. This thread takes them when the
- * system has no memory for another chunk. false with an error set, and nothing set aside, when it has none now.
- * keep_one leaves a single chunk of the common size with the thread, so that a short commit does not visit the pool. */
+ * system has no memory for another chunk; log_prior_reserve_record () does it for one large record. false with an error
+ * set, and nothing set aside, when it has none now. keep_one leaves a single chunk of the common size with the
+ * thread, so that a short commit does not visit the pool. */
 bool log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need);
 void log_prior_release_reserve (THREAD_ENTRY *thread_p, bool keep_one);
 
