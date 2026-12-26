@@ -128,9 +128,11 @@ static QDUMP_XASL_CHECK_NODE *qdump_find_check_node_for (XASL_NODE * xasl,
 static void qdump_check_node (XASL_NODE * xasl, QDUMP_XASL_CHECK_NODE * chk_nodes[HASH_NUMBER]);
 static int qdump_print_inconsistencies (QDUMP_XASL_CHECK_NODE * chk_nodes[HASH_NUMBER]);
 #endif /* CUBRID_DEBUG */
+#if defined (SERVER_MODE)
 static void qdump_print_px_subquery_stats_json (parallel_query_execute::query_executor * px_executor,
 						trace_json_t * parent);
 static void qdump_print_px_subquery_stats_text (FILE * fp, parallel_query_execute::query_executor * px_executor);
+#endif /* SERVER_MODE */
 
 /*
  * qdump_print_xasl_type () -
@@ -3481,8 +3483,8 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 
 	  if ((spec->parts != NULL) && (spec->s_id.scan_stats.agl == NULL))
 	    {
-	      PARTITION_SPEC_TYPE *curr_part = NULL, *prev_part = NULL;
-	      SCAN_STATS *scan_stats, *curr_stats, *prev_stats;
+	      PARTITION_SPEC_TYPE *curr_part = NULL;
+	      SCAN_STATS *scan_stats, *curr_stats;
 	      SCAN_STATS save_stats;
 	      const char *save_why_not = NULL;
 
@@ -3497,7 +3499,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 
 	      part_scan_array = trace_json_array ();
 
-	      for (curr_part = spec->parts; curr_part != NULL; prev_part = curr_part, curr_part = curr_part->next)
+	      for (curr_part = spec->parts; curr_part != NULL; curr_part = curr_part->next)
 		{
 		  curr_stats = &curr_part->scan_stats;
 
@@ -4328,8 +4330,8 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 
 	  if ((spec->parts != NULL) && (spec->s_id.scan_stats.agl == NULL))
 	    {
-	      PARTITION_SPEC_TYPE *curr_part = NULL, *prev_part = NULL;
-	      SCAN_STATS *scan_stats, *curr_stats, *prev_stats;
+	      PARTITION_SPEC_TYPE *curr_part = NULL;
+	      SCAN_STATS *scan_stats, *curr_stats;
 	      SCAN_STATS save_stats;
 	      const char *save_why_not = NULL;
 
@@ -4342,7 +4344,7 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 		  save_why_not = spec->s_id.s.hsid.batch_why_not;
 		}
 
-	      for (curr_part = spec->parts; curr_part != NULL; prev_part = curr_part, curr_part = curr_part->next)
+	      for (curr_part = spec->parts; curr_part != NULL; curr_part = curr_part->next)
 		{
 		  curr_stats = &curr_part->scan_stats;
 

@@ -31,7 +31,9 @@ namespace cublog
    *********************************************************************/
 
   redo_parallel::task_active_state_bookkeeping::task_active_state_bookkeeping (std::size_t a_size)
+#if !defined (NDEBUG)
     : m_size { a_size }
+#endif
   {
     assert (a_size < BITSET_MAX_SIZE);
   }
@@ -429,6 +431,7 @@ namespace cublog
     // -or-equal because the value was set once to a valid log_lsa in the pop function, while the execute
     //    function will once again attempt to set the value for the first job in the newly popped vector
     assert (snapshot_unapplied_log_lsa <= a_log_lsa);
+    (void) snapshot_unapplied_log_lsa;
 
     m_unapplied_log_lsa.store (a_log_lsa);
   }
@@ -616,10 +619,12 @@ namespace cublog
   {
     assert (!m_task_state_bookkeeping.is_any_active ());
     assert (m_worker_pool == nullptr);
+#if !defined (NDEBUG)
     for (auto &redo_task: m_redo_tasks)
       {
 	assert (redo_task->is_idle ());
       }
+#endif /* !NDEBUG */
   }
 
   void
@@ -642,10 +647,12 @@ namespace cublog
     // blocking call
     m_task_state_bookkeeping.wait_for_termination ();
 
+#if !defined (NDEBUG)
     for (auto &redo_task: m_redo_tasks)
       {
 	assert (redo_task->is_idle ());
       }
+#endif /* !NDEBUG */
 
     m_worker_pool->stop_execution ();
     cubthread::manager *thread_manager = cubthread::get_manager ();

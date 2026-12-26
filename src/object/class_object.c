@@ -101,7 +101,9 @@ static const char *Constraint_properties[] = {
 
 static CUB_THREAD_LOCAL AREA *Template_area = NULL;
 
+#if defined (CUBRID_DEBUG)
 static void classobj_print_props (DB_SEQ * properties);
+#endif /* CUBRID_DEBUG */
 static DB_SEQ *classobj_make_foreign_key_info_seq (SM_FOREIGN_KEY_INFO * fk_info);
 static DB_SEQ *classobj_make_foreign_key_ref_seq (SM_FOREIGN_KEY_INFO * fk_info);
 static DB_SEQ *classobj_make_index_attr_prefix_seq (int num_attrs, const int *attrs_prefix_length);
@@ -462,6 +464,7 @@ error:
   return (dropped);
 }
 
+#if defined (CUBRID_DEBUG)
 /*
  * classobj_print_props() - Debug function to dump a property list to standard out.
  *   return: none
@@ -500,6 +503,7 @@ classobj_print_props (DB_SEQ * properties)
 
 #endif /* 0 */
 }
+#endif /* CUBRID_DEBUG */
 
 
 /*
@@ -5677,7 +5681,7 @@ classobj_find_resolution (SM_RESOLUTION * reslist, MOP class_mop, const char *na
 {
   SM_RESOLUTION *res, *found = NULL;
 
-  for (res = reslist, found; res != NULL && found == NULL; res = res->next)
+  for (res = reslist; res != NULL && found == NULL; res = res->next)
     {
       if ((name_space == ID_NULL || name_space == res->name_space) && (class_mop == res->class_mop)
 	  && (strcmp (res->name, name) == 0))
@@ -8346,8 +8350,6 @@ static SM_CONSTRAINT_COMPATIBILITY
 classobj_check_index_compatibility (SM_CLASS_CONSTRAINT * constraints, const DB_CONSTRAINT_TYPE constraint_type,
 				    const SM_CLASS_CONSTRAINT * existing_con, SM_CLASS_CONSTRAINT ** primary_con)
 {
-  SM_CONSTRAINT_COMPATIBILITY ret;
-
   /* only one primary key is allowed in a table. */
   if (constraint_type == DB_CONSTRAINT_PRIMARY_KEY)
     {

@@ -337,12 +337,6 @@ static void lang_free_collations (void);
 static unsigned int lang_upper_EN[LANG_CHAR_COUNT_EN];
 static unsigned int lang_lower_EN[LANG_CHAR_COUNT_EN];
 
-#if !defined(LANG_W_MAP_COUNT_EN)
-#define	LANG_W_MAP_COUNT_EN 256
-#endif
-static int lang_w_map_EN[LANG_W_MAP_COUNT_EN];
-
-
 static void lang_initloc_en_iso88591 (LANG_LOCALE_DATA * ld);
 
 static void lang_initloc_en_binary (LANG_LOCALE_DATA * ld);
@@ -1946,6 +1940,7 @@ register_lang_locale_data (LANG_LOCALE_DATA * lld)
   found_lang_locale = find_lang_locale_data (lld->lang_name, lld->codeset, &last_lang_locale);
 
   assert (found_lang_locale == NULL);
+  (void) found_lang_locale;
 
   if (!lld->is_user_data)
     {

@@ -10478,8 +10478,10 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
   {
 /* *INDENT-OFF* */
     std::vector<hjoin_p2_part> active_parts;
+#if defined (SERVER_MODE)
     UINT64 total_p2_probe_pages = 0;
     UINT64 total_p2_build_pages = 0;
+#endif /* SERVER_MODE */
 
     for (int p = 0; p < bs->num_parts && err == NO_ERROR; p++)
       {
@@ -10534,8 +10536,10 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 	    item.reversed = true;
 	  }
 
+#if defined (SERVER_MODE)
 	total_p2_probe_pages += MAX (item.probe_part.total_pages, 1ULL);
 	total_p2_build_pages += item.build_part.total_pages;
+#endif /* SERVER_MODE */
 
 	try
 	  {

@@ -1737,7 +1737,6 @@ do_create_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   int error = NO_ERROR;
   int save;
   bool au_disable_flag = false;
-  size_t name_size;
   const char *comment = NULL;
 
   CHECK_MODIFICATION_ERROR ();
@@ -4533,14 +4532,14 @@ do_check_subquery_cache (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   if (statement->flag.do_not_use_subquery_cache)
     {
-      (void *) parser_walk_tree (parser, statement, do_clear_subquery_cache_flag, NULL, NULL, NULL);
+      (void) parser_walk_tree (parser, statement, do_clear_subquery_cache_flag, NULL, NULL, NULL);
       return NO_ERROR;
     }
 
   /* All CTE and sub-queries included in the query must be prepared first. */
   if (pt_is_allowed_result_cache ())
     {
-      (void *) parser_walk_tree (parser, statement, do_prepare_subquery_pre, &err, NULL, NULL);
+      (void) parser_walk_tree (parser, statement, do_prepare_subquery_pre, &err, NULL, NULL);
     }
 
   return err;
@@ -4648,7 +4647,6 @@ do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
   parser->flag.may_defer_plan = 0;
 
-err_exit:
   return ((err == ER_FAILED && (err = er_errid ()) == NO_ERROR) ? ER_GENERIC_ERROR : err);
 }				/* do_prepare_statement_internal() */
 
@@ -6748,7 +6746,6 @@ static DB_TRIGGER_STATUS convert_misc_to_tr_status (const PT_MISC_TYPE pt_status
 static int convert_speclist_to_objlist (DB_OBJLIST ** triglist, PT_NODE * specnode);
 static int check_trigger (DB_TRIGGER_EVENT event, PT_DO_FUNC * do_func, PARSER_CONTEXT * parser, PT_NODE * statement);
 static int check_merge_trigger (PT_DO_FUNC * do_func, PARSER_CONTEXT * parser, PT_NODE * statement);
-static char **find_update_columns (int *count_ptr, PT_NODE * statement);
 static void get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char **source,
 			       PT_NODE * statement, PT_NODE * create, int text_start, int text_end);
 static char *append_block_text (PARSER_CONTEXT * parser, char *text, const char *tail);
@@ -7632,68 +7629,6 @@ do_check_insert_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 }
 
 /*
- * find_update_columns() -
- *   return: Attribute (column) name array
- *   count_ptr(out): Returned name count
- *   statement(in): Parse tree of a statement to examine
- *
- * Note:
- *    This is used to to find the attribute/column names referenced in
- *    the statement.  It builds a array of strings and returns the length of
- *    the array.
- */
-static char **
-find_update_columns (int *count_ptr, PT_NODE * statement)
-{
-  PT_NODE *assign;
-  char **columns;
-  int count, size, i;
-  PT_NODE *lhs, *att;
-
-  assign = statement->info.update.assignment;
-  for (count = 0; assign; assign = assign->next)
-    {
-      lhs = assign->info.expr.arg1;
-      if (PT_IS_N_COLUMN_UPDATE_EXPR (lhs))
-	{
-	  /* multicolumn update */
-	  count += pt_length_of_list (lhs->info.expr.arg1);
-	}
-      else
-	{
-	  count++;
-	}
-    }
-  size = sizeof (char *) * count;
-
-  columns = (char **) (malloc (size));
-  if (columns == NULL)
-    {
-      return NULL;
-    }
-
-  assign = statement->info.update.assignment;
-  for (i = 0; i < count; assign = assign->next)
-    {
-      lhs = assign->info.expr.arg1;
-      if (PT_IS_N_COLUMN_UPDATE_EXPR (lhs))
-	{
-	  for (att = lhs->info.expr.arg1; att; att = att->next)
-	    {
-	      columns[i++] = (char *) att->info.name.original;
-	    }
-	}
-      else
-	{
-	  columns[i++] = (char *) lhs->info.name.original;
-	}
-    }
-
-  *count_ptr = count;
-  return columns;
-}
-
-/*
  * do_check_update_trigger() -
  *   return: Error code
  *   parser(in): Parser context
@@ -8554,7 +8489,7 @@ do_alter_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
   TR_TRIGGER *trigger = NULL;
   int count;
   bool has_savepoint = false;
-  MOP trigger_mop = NULL, owner_mop = NULL;
+  MOP owner_mop = NULL;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -8969,8 +8904,6 @@ typedef enum
 /* It is used to generate unique savepoint names */
 static int update_savepoint_number = 0;
 
-static void unlink_list (PT_NODE * list);
-
 static QFILE_LIST_ID *get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * column_names,
 						 PT_NODE * column_values, PT_NODE * with, PT_NODE * where,
 						 PT_NODE * order_by, PT_NODE * orderby_for, PT_NODE * using_index,
@@ -8998,33 +8931,12 @@ static int update_check_for_constraints (PARSER_CONTEXT * parser, int *has_uniqu
 					 const PT_NODE * statement);
 static bool update_check_having_meta_attr (PARSER_CONTEXT * parser, PT_NODE * assignment);
 static int update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_started);
-static XASL_NODE *statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_null_attrs);
 static int do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
 static int do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
 static int is_server_update_allowed (PARSER_CONTEXT * parser, PT_NODE ** non_null_attrs, int *has_uniques,
 				     int *const server_allowed, const PT_NODE * statement);
 static int delete_object_tuple (DB_OBJECT * obj);
 static int has_unique_constraint (DB_OBJECT * mop);
-
-/*
- * unlink_list - Unlinks next pointer shortcut of lhs, rhs assignments
- *   return: None
- *   list(in): Node list to cut
- *
- * Note:
- */
-static void
-unlink_list (PT_NODE * list)
-{
-  PT_NODE *next;
-
-  while (list)
-    {
-      next = list->next;
-      list->next = NULL;
-      list = next;
-    }
-}
 
 /*
  * get_select_list_to_update -
@@ -10271,21 +10183,6 @@ update_class_attributes (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   return error;
-}
-
-/*
- * statement_to_update_xasl - Converts an update parse tree to
- * 			      an XASL graph for an update
- *   parser(in): Parser context
- *   statement(in): Parse tree of a update statement
- *   non_null_attrs(in):
- *
- * Note:
- */
-static XASL_NODE *
-statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_null_attrs)
-{
-  return pt_to_update_xasl (parser, statement, non_null_attrs);
 }
 
 /*
@@ -12821,7 +12718,9 @@ do_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
   int error = NO_ERROR;
   int result = NO_ERROR;
   int au_save = 0;
+#if defined(ENABLE_UNUSED_FUNCTION)
   PT_NODE *spec;
+#endif /* ENABLE_UNUSED_FUNCTION */
   const char *savepoint_name = NULL;
 
   CHECK_MODIFICATION_ERROR ();
@@ -12858,16 +12757,16 @@ do_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  break;
 	}
 
-      spec = statement->info.delete_.spec;
-
       if (pt_false_where (parser, statement))
 	{
 	  /* nothing to delete, where part is false */
 	}
 #if defined(ENABLE_UNUSED_FUNCTION)
-      else if (!spec)
+      else if (!statement->info.delete_.spec)
 	{
 	  /* this is an delete object if it has no spec */
+	  spec = statement->info.delete_.spec;
+	  (void) spec;
 	  error = delete_object_by_oid (parser, statement);
 	}
 #endif /* ENABLE_UNUSED_FUNCTION */
@@ -13669,9 +13568,6 @@ insert_object_attr (const PARSER_CONTEXT * parser, DB_OTMPL * otemplate, DB_VALU
   else if (!error)
     {
       /* the normal case */
-      SM_ATTRIBUTE *att;
-
-      att = db_get_attribute (otemplate->classobj, name->info.name.original);
       error = dbt_dput_internal (otemplate, attr_desc, value);
     }
 
@@ -14502,7 +14398,6 @@ do_create_midxkey_from_values (const DB_VALUE * values[], int value_count, SM_CL
   DB_MIDXKEY midxkey;
   SM_ATTRIBUTE **attr = NULL;
   int buf_size = 0, i, error = NO_ERROR, attr_count = 0;
-  unsigned char *bits;
   char *nullmap_ptr = NULL;
   OR_BUF buf;
   DB_VALUE *val = NULL;
@@ -16549,9 +16444,8 @@ do_prepare_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
   int error = NO_ERROR;
   PT_NODE *class_;
   PT_NODE *values = NULL;
-  PT_NODE *attr_list, *value_clauses, *query;
+  PT_NODE *value_clauses, *query;
   PT_NODE *update = NULL;
-  PT_NODE *with = NULL;
   int save_au;
 
   if (statement == NULL || statement->node_type != PT_INSERT || statement->info.insert.spec == NULL)
@@ -22121,7 +22015,6 @@ end:
 int
 do_create_synonym (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  DB_OBJECT *synonym_obj = NULL;
   DB_OBJECT *synonym_owner_obj = NULL;
   DB_OBJECT *target_owner_obj = NULL;
   char synonym_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
@@ -22434,7 +22327,6 @@ end:
 int
 do_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  DB_OBJECT *synonym_owner_obj = NULL;
   char synonym_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   int if_exists = FALSE;
   int error = NO_ERROR;
@@ -24902,12 +24794,6 @@ exit:
 #define SERVER_ATTR_OWNER       "owner"
 #define SERVER_ATTR_LINK_NAME_BUF_SIZE  (255)	// link_name varchar(255)
 
-static MOP
-do_get_server_obj_id (DB_IDENTIFIER * server_obj_id, DB_OBJECT * server_class_mop, const char *server_name)
-{
-  return do_get_obj_id (server_obj_id, server_class_mop, server_name, SERVER_ATTR_LINK_NAME);
-}
-
 int
 do_drop_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
@@ -25339,7 +25225,6 @@ do_alter_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int error = NO_ERROR;
   char *pt;
-  const char *server_name;
   DB_OBJECT *server_object = NULL;
   DB_VALUE value, passwd;
   PT_ALTER_SERVER_INFO *alter;
@@ -25349,7 +25234,6 @@ do_alter_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   db_make_null (&value);
   alter = &(statement->info.alter_server);
-  server_name = alter->server_name->info.name.original;
 
   server_object = server_find (alter->server_name, alter->current_owner_name);
   if (server_object == NULL)

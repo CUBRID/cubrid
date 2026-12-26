@@ -47,13 +47,11 @@
 static void srv_handle_content_free (T_SRV_HANDLE * srv_handle);
 static void srv_handle_release_internal_lob_uploads (int h_id, T_SRV_HANDLE * srv_handle);
 static void srv_handle_rm_tmp_file (int h_id, T_SRV_HANDLE * srv_handle);
-extern bool tran_is_in_libcas (void);
 
 static T_SRV_HANDLE **srv_handle_table = NULL;
 static int max_srv_handle = 0;
 static int max_handle_id = 0;
 static int current_handle_count = 0;
-static int current_handle_id = -1;	/* it is used for javasp */
 static int last_srv_handle_id = 0;	/* the id given last; the search for a free slot starts after it */
 static bool is_cgw_mode = false;
 static cgw_free_stmt_func_t cgw_free_stmt_func = NULL;
@@ -743,19 +741,6 @@ int
 hm_srv_handle_get_current_count (void)
 {
   return current_handle_count;
-}
-
-void
-hm_set_current_srv_handle (int h_id)
-{
-  if (tran_is_in_libcas ())
-    {
-      /* do nothing */
-    }
-  else
-    {
-      current_handle_id = h_id;
-    }
 }
 
 static void

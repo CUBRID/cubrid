@@ -564,7 +564,6 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
   char *eid_string;
   int err_number_execute;
   int arg_idx = 0;
-  char stmt_type = -1;
   char *plan = NULL;
 
   bind_value_index = 9;

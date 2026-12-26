@@ -900,12 +900,7 @@ static void determine_prec_scale (const char *int_digits, int int_len, const cha
 				  int *out_scale);
 static void determine_round (char *out_str, int *out_prec, int *out_scale, int tmp_int_len, int tmp_frac_len,
 			     int frac_zero_cnt, char next_digit);
-static void numeric_get_integral_part (const DB_C_NUMERIC num, const int src_prec, const int src_scale,
-				       const int dst_prec, DB_C_NUMERIC dest);
-static void numeric_get_fractional_part (const DB_C_NUMERIC num, const int src_scale, const int dst_prec,
-					 DB_C_NUMERIC dest);
 static bool numeric_is_fraction_part_zero (const DB_VALUE * num_value, const int scale);
-static bool numeric_is_longnum_value (DB_C_NUMERIC arg);
 static int get_significant_digit (DB_BIGINT i);
 static uint64_t float_numeric_mul_pow10 (uint64_t * dbv_buf, int calc_words, int calc_bytes, uint64_t multiplier);
 static uint64_t float_numeric_mul_normalize (uint64_t * dbv_buf, int calc_words, int calc_bytes, int exponent);
@@ -2198,31 +2193,6 @@ float_numeric_knuth_div (knuth_digit_t * dbv1_buf, knuth_digit_t * dbv2_buf, knu
     }
 }
 
-/*
- * numeric_is_longnum_value ()
- *   return:
- *   arg(in)   : DB_C_NUMERIC
- *
- * Note: This routine check whether the value numeric is long NUMERIC.
- *       Attention: the arg should be long NUMERIC.
- */
-static bool
-numeric_is_longnum_value (DB_C_NUMERIC arg)
-{
-  int total_nums = (DB_LONG_NUMERIC_MULTIPLIER - 1) * DB_NUMERIC_BUF_SIZE;
-  int i;
-
-  for (i = 0; i < total_nums; i++)
-    {
-      if (arg[i] != 0)
-	{
-	  return true;
-	}
-    }
-
-  return false;
-}
-
 
 /*
  * float_numeric_compare() - Compare two numeric values (byte-buffer form)
@@ -2235,7 +2205,6 @@ float_numeric_compare (uint8_t * arg1, uint8_t * arg2, int prec1, int scale1, in
   int common_prec, common_scale;
   int scale_adjust1, scale_adjust2;
   int needed_bytes, calc_words, calc_nbytes;
-  int pad;
   int cmp_rez = 0;
 
   /* this comparison function requires that arg1 and arg2 always have the same sign. */
@@ -3938,7 +3907,6 @@ numeric_coerce_int_to_num (int arg, DB_C_NUMERIC answer, bool * is_value_negativ
 void
 numeric_coerce_bigint_to_num (DB_BIGINT arg, DB_C_NUMERIC answer, bool * is_value_negative)
 {
-  uint64_t *digit;
   UINT64 tmp_arg;
 
   tmp_arg = (arg < 0) ? -(UINT64) arg : (UINT64) arg;

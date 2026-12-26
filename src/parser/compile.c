@@ -287,6 +287,7 @@ pt_add_oid_to_select_list (PARSER_CONTEXT * parser, PT_NODE * statement, VIEW_HA
 	{
 	  ord = p->info.sort_spec.expr;
 	  assert (ord->node_type == PT_VALUE);
+	  (void) ord;
 
 	  /* adjust value */
 	  p->info.sort_spec.pos_descr.pos_no += 1;

@@ -6461,8 +6461,12 @@ static void prm_tune_parameters (void);
 static int prm_compound_has_changed (SYSPRM_PARAM * prm, bool set_flag);
 static void prm_set_compound (SYSPRM_PARAM * param, const char **compound_param_values[], const int values_count,
 			      bool set_flag);
+#if !defined (SERVER_MODE)
 static int prm_get_next_param_value (char **data, char **prm, char **value);
+#endif
+#if defined (CS_MODE)
 static int sysprm_compare_values (SYSPRM_PARAM * prm);
+#endif
 static void sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM * prm);
 static SESSION_PARAM *sysprm_alloc_session_parameters (void);
 static SYSPRM_ERR sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check,
@@ -6491,6 +6495,8 @@ static void sysprm_free_replaced_values (void);
 
 #if defined (SERVER_MODE) || (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER))
 static SYSPRM_ERR sysprm_set_session_parameter_value (SESSION_PARAM * session_parameter, SYSPRM_VALUE value);
+#endif /* SERVER_MODE || (CS_MODE && MULTI_CONN_TO_A_SERVER) */
+#if defined (SERVER_MODE)
 static SYSPRM_ERR sysprm_set_session_parameter_default (SESSION_PARAM * session_parameter, PARAM_ID prm_id);
 #endif /* SERVER_MODE */
 #if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
@@ -11057,8 +11063,9 @@ prm_tune_parameters (void)
   SYSPRM_PARAM *query_cache_size_in_pages_prm;
   SYSPRM_PARAM *ha_mode_prm;
   SYSPRM_PARAM *ha_server_state_prm;
+#if !defined (SA_MODE) && !defined (WINDOWS)
   SYSPRM_PARAM *auto_restart_server_prm;
-  SYSPRM_PARAM *log_background_archiving_prm;
+#endif /* !SA_MODE && !WINDOWS */
   SYSPRM_PARAM *ha_node_list_prm;
   SYSPRM_PARAM *max_log_archives_prm;
   SYSPRM_PARAM *force_remove_log_archives_prm;
@@ -11098,8 +11105,9 @@ prm_tune_parameters (void)
 
   ha_mode_prm = GET_PRM (PRM_ID_HA_MODE);
   ha_server_state_prm = GET_PRM (PRM_ID_HA_SERVER_STATE);
+#if !defined (SA_MODE) && !defined (WINDOWS)
   auto_restart_server_prm = GET_PRM (PRM_ID_AUTO_RESTART_SERVER);
-  log_background_archiving_prm = GET_PRM (PRM_ID_LOG_BACKGROUND_ARCHIVING);
+#endif /* !SA_MODE && !WINDOWS */
   ha_node_list_prm = GET_PRM (PRM_ID_HA_NODE_LIST);
   max_log_archives_prm = GET_PRM (PRM_ID_LOG_MAX_ARCHIVES);
   force_remove_log_archives_prm = GET_PRM (PRM_ID_FORCE_REMOVE_LOG_ARCHIVES);
@@ -11373,9 +11381,6 @@ prm_tune_parameters (void)
   SYSPRM_PARAM *max_plan_cache_entries_prm;
   SYSPRM_PARAM *ha_node_list_prm;
   SYSPRM_PARAM *ha_mode_prm;
-  SYSPRM_PARAM *ha_process_dereg_confirm_interval_in_msecs_prm;
-  SYSPRM_PARAM *ha_max_process_dereg_confirm_prm;
-  SYSPRM_PARAM *shutdown_wait_time_in_secs_prm;
   SYSPRM_PARAM *ha_copy_log_timeout_prm;
   SYSPRM_PARAM *ha_check_disk_failure_interval_prm;
   SYSPRM_PARAM *test_mode_prm;
@@ -11389,9 +11394,6 @@ prm_tune_parameters (void)
   ha_node_list_prm = GET_PRM (PRM_ID_HA_NODE_LIST);
 
   ha_mode_prm = GET_PRM (PRM_ID_HA_MODE);
-  ha_process_dereg_confirm_interval_in_msecs_prm = GET_PRM (PRM_ID_HA_PROCESS_DEREG_CONFIRM_INTERVAL_IN_MSECS);
-  ha_max_process_dereg_confirm_prm = GET_PRM (PRM_ID_HA_MAX_PROCESS_DEREG_CONFIRM);
-  shutdown_wait_time_in_secs_prm = GET_PRM (PRM_ID_SHUTDOWN_WAIT_TIME_IN_SECS);
   ha_copy_log_timeout_prm = GET_PRM (PRM_ID_HA_COPY_LOG_TIMEOUT);
   ha_check_disk_failure_interval_prm = GET_PRM (PRM_ID_HA_CHECK_DISK_FAILURE_INTERVAL_IN_SECS);
   test_mode_prm = GET_PRM (PRM_ID_TEST_MODE);
@@ -11535,6 +11537,7 @@ prm_set_compound (SYSPRM_PARAM * param, const char **compound_param_values[], co
     }
 }
 
+#if !defined (SERVER_MODE)
 /*
  * prm_get_next_param_value - get next param=value token from a string
  *			      containing a "param1=val1;param2=val2..." list
@@ -11657,6 +11660,7 @@ cleanup:
 
   return err;
 }
+#endif /* !SERVER_MODE */
 
 /*
  * prm_get_name () - returns the name of a parameter
@@ -13028,7 +13032,9 @@ sysprm_set_session_parameter_value (SESSION_PARAM * session_parameter, SYSPRM_VA
 
   return PRM_ERR_NO_ERROR;
 }
+#endif /* SERVER_MODE || (CS_MODE && MULTI_CONN_TO_A_SERVER) */
 
+#if defined (SERVER_MODE)
 /*
  * sysprm_set_session_parameter_default - set session parameter value to default
  *
@@ -13080,8 +13086,9 @@ sysprm_set_session_parameter_default (SESSION_PARAM * session_parameter, PARAM_I
 
   return PRM_ERR_NO_ERROR;
 }
-#endif /* SERVER_MODE || (CS_MODE && MULTI_CONN_TO_A_SERVER) */
+#endif /* SERVER_MODE */
 
+#if defined (CS_MODE)
 /*
  * sysprm_compare_values () - compare two system parameter values
  *
@@ -13173,6 +13180,7 @@ sysprm_compare_values (SYSPRM_PARAM * prm)
 
   return 0;
 }
+#endif /* CS_MODE */
 
 /*
  * sysprm_set_sysprm_value_from_parameter () - set the value of sysprm_value

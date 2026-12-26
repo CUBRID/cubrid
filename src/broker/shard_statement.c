@@ -147,7 +147,6 @@ static int *
 shard_stmt_pos_srv_h_id (T_SHARD_STMT * stmt_p, int shard_id, int cas_id)
 {
   int pos;
-  int srv_h_id;
 
   if ((shard_id < 0 || shard_Stmt.max_num_shard <= shard_id) || (cas_id < 0 || shard_Stmt.num_cas_per_shard <= cas_id))
     {
@@ -160,7 +159,6 @@ shard_stmt_pos_srv_h_id (T_SHARD_STMT * stmt_p, int shard_id, int cas_id)
     }
 
   pos = (shard_id * shard_Stmt.num_cas_per_shard) + cas_id;
-  srv_h_id = stmt_p->srv_h_id_ent[pos];
 
   return &(stmt_p->srv_h_id_ent[pos]);
 }

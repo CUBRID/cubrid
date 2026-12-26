@@ -2966,10 +2966,9 @@ pt_print_node_value (PARSER_CONTEXT * parser, const PT_NODE * val)
 PARSER_VARCHAR *
 pt_print_db_value (PARSER_CONTEXT * parser, const struct db_value * val)
 {
-  PARSER_VARCHAR *temp = NULL, *result = NULL;
+  PARSER_VARCHAR *result = NULL;
   int i, size = 0;
   DB_VALUE element;
-  int error = NO_ERROR;
   unsigned int save_custom = parser->custom_print;
 
   parser_block_allocator alloc (parser);
@@ -2995,11 +2994,11 @@ pt_print_db_value (PARSER_CONTEXT * parser, const struct db_value * val)
       size = db_set_size (db_get_set ((DB_VALUE *) val));
       if (size > 0)
 	{
-	  error = db_set_get (db_get_set ((DB_VALUE *) val), 0, &element);
+	  (void) db_set_get (db_get_set ((DB_VALUE *) val), 0, &element);
 	  printer.describe_value (&element);
 	  for (i = 1; i < size; i++)
 	    {
-	      error = db_set_get (db_get_set ((DB_VALUE *) val), i, &element);
+	      (void) db_set_get (db_get_set ((DB_VALUE *) val), i, &element);
 	      sb (", ");
 	      printer.describe_value (&element);
 	    }
@@ -14735,7 +14734,7 @@ pt_print_insert (PARSER_CONTEXT * parser, PT_NODE * p)
   if (parser->flag.is_parsing_static_sql || parser->flag.is_parsing_trigger)
     {
       parser->custom_print |= PT_SUPPRESS_RESOLVED;
-      parser->custom_print & ~PT_PRINT_ALIAS;
+      parser->custom_print &= ~PT_PRINT_ALIAS;
     }
 
   if (p->info.insert.default_values != NULL && (parser->custom_print & PT_PRINT_HOST_VAR_COUNT) == 0)
@@ -22170,6 +22169,7 @@ pt_print_alter_server (PARSER_CONTEXT * parser, PT_NODE * p)
       assert (alter->host && (alter->host->node_type == PT_VALUE));
       pt = (char *) PT_VALUE_GET_BYTES (alter->host);
       assert (pt && *pt);
+      (void) pt;
 
       if (is_delimiter)
 	{

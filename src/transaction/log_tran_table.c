@@ -102,9 +102,15 @@
 #define NUM_TOTAL_TRAN_INDICES log_Gl.trantable.num_total_indices
 
 #if !defined(SERVER_MODE)
+static inline int
+logtb_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)   0
+#define pthread_mutex_lock(a)   logtb_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
 #endif /* not SERVER_MODE */
@@ -1150,7 +1156,6 @@ logtb_allocate_tran_index (THREAD_ENTRY * thread_p, TRANID trid, TRAN_STATE stat
   int visited_loop_start_pos;
   LOG_TDES *tdes;		/* Transaction descriptor */
   int tran_index;		/* The assigned index */
-  int save_tran_index;		/* Save as a good index to assign */
 
 #if defined(SERVER_MODE)
   if (thread_p == NULL)
@@ -1159,7 +1164,7 @@ logtb_allocate_tran_index (THREAD_ENTRY * thread_p, TRANID trid, TRAN_STATE stat
     }
 #endif /* SERVER_MODE */
 
-  save_tran_index = tran_index = NULL_TRAN_INDEX;
+  tran_index = NULL_TRAN_INDEX;
 
   /* Is there any free index ? */
   if (NUM_ASSIGNED_TRAN_INDICES >= NUM_TOTAL_TRAN_INDICES)
@@ -1941,6 +1946,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
 
   r = rmutex_initialize (&tdes->rmutex_topop, RMUTEX_NAME_TDES_TOPOP);
   assert (r == NO_ERROR);
+  (void) r;
 
   tdes->topops.stack = NULL;
   tdes->topops.last = -1;
@@ -2044,6 +2050,7 @@ logtb_finalize_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 
   r = rmutex_finalize (&tdes->rmutex_topop);
   assert (r == NO_ERROR);
+  (void) r;
 
   if (tdes->topops.max != 0)
     {
@@ -2727,6 +2734,7 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
     }
 
   assert (num_clients_packed == num_clients);
+  (void) num_clients_packed;
   assert (num_total_indices == NUM_TOTAL_TRAN_INDICES);
   assert (ptr <= buffer + size);
 
@@ -3039,7 +3047,6 @@ logtb_find_log_records_count (int tran_index)
 int
 xlogtb_reset_isolation (THREAD_ENTRY * thread_p, TRAN_ISOLATION isolation)
 {
-  TRAN_ISOLATION old_isolation;
   int error_code = NO_ERROR;
   LOG_TDES *tdes;		/* Transaction descriptor */
   int tran_index;
@@ -3049,7 +3056,6 @@ xlogtb_reset_isolation (THREAD_ENTRY * thread_p, TRAN_ISOLATION isolation)
 
   if (IS_VALID_ISOLATION_LEVEL (isolation) && tdes != NULL)
     {
-      old_isolation = tdes->isolation;
       tdes->isolation = isolation;
     }
   else
@@ -4178,14 +4184,10 @@ logtb_tran_update_unique_stats (THREAD_ENTRY * thread_p, const BTID * btid, long
     {
       /* log statistics */
       char undo_rec_buf[3 * OR_BIGINT_SIZE + OR_BTID_ALIGNED_SIZE + MAX_ALIGNMENT];
-      char redo_rec_buf[3 * OR_BIGINT_SIZE + OR_BTID_ALIGNED_SIZE + MAX_ALIGNMENT];
-      RECDES undo_rec, redo_rec;
+      RECDES undo_rec;
 
       undo_rec.area_size = ((3 * OR_BIGINT_SIZE) + OR_BTID_ALIGNED_SIZE);
       undo_rec.data = PTR_ALIGN (undo_rec_buf, MAX_ALIGNMENT);
-
-      redo_rec.area_size = ((3 * OR_BIGINT_SIZE) + OR_BTID_ALIGNED_SIZE);
-      redo_rec.data = PTR_ALIGN (redo_rec_buf, MAX_ALIGNMENT);
 
       btree_rv_mvcc_save_increments (btid, -n_keys, -n_oids, -n_nulls, &undo_rec);
 
@@ -7234,11 +7236,10 @@ xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_index, bool int
 #if defined (SERVER_MODE)
   LOG_TDES *tdes;
 #endif
-  bool interrupt, has_authorization;
+  bool has_authorization;
   bool is_trx_exists;
   KILLSTMT_TYPE kill_type;
   int error;
-  size_t i;
 
   if (tran_index == LOG_SYSTEM_TRAN_INDEX)
     {
@@ -7545,6 +7546,8 @@ log_tdes::lock_topop ()
 #endif
       int r = rmutex_lock (thread_p, &rmutex_topop);
       assert (r == NO_ERROR);
+      (void) thread_p;
+      (void) r;
     }
 }
 
@@ -7569,6 +7572,8 @@ log_tdes::unlock_topop ()
 #endif
       int r = rmutex_unlock (thread_p, &rmutex_topop);
       assert (r == NO_ERROR);
+      (void) thread_p;
+      (void) r;
     }
 }
 

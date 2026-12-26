@@ -163,6 +163,7 @@ static int sigusr1_saved_stdout_fd = -1;
 static FILE *sigusr1_dump_outfp = NULL;
 #endif /* CS_MODE && !WINDOWS */
 
+#if defined (CS_MODE)
 static int tranlist_Sort_column = 0;
 static bool tranlist_Sort_desc = false;
 
@@ -172,20 +173,24 @@ static BOOL WINAPI intr_handler (int sig_no);
 #else
 static void intr_handler (int sig_no);
 #endif
+#endif /* CS_MODE */
 
 typedef int (*REPL_CONSTRAINT_CHECK_FUNC) (MOP classop, FILE * fp);
 
+#if defined (CS_MODE) && !defined (WINDOWS)
 static void crash_handler (int sig_no);
+#endif
 static void backupdb_sig_interrupt_handler (int sig_no);
 STATIC_INLINE char *spacedb_get_size_str (char *buf, UINT64 num_pages, T_SPACEDB_SIZE_UNIT size_unit);
+#if defined (CS_MODE)
 static void print_timestamp (FILE * outfp);
 static int print_tran_entry (const ONE_TRAN_INFO * tran_info, TRANDUMP_LEVEL dump_level, bool full_sqltext);
 static int tranlist_cmp_f (const void *p1, const void *p2);
+#endif
 static OID *util_get_class_oids_and_index_btid (dynamic_array * darray, const char *index_name, BTID * index_btid);
 static char *generate_violation_list_file_name (char *out, char *database_name, const char *util_name);
 static FILE *open_violation_list_file (const char *database_name, const char *util_name, char *file_path,
 				       size_t file_path_size);
-static int get_print_flags (UTIL_ARG_MAP * arg_map);
 static int check_rk_constraint (MOP classop, FILE * fp);
 static int check_fk_constraint (MOP classop, FILE * fp);
 static int check_repl_constraint_violations (DB_OBJLIST * classes, FILE * fp, REPL_CONSTRAINT_CHECK_FUNC check_func,
@@ -1423,6 +1428,7 @@ error_exit:
 #endif /* !CS_MODE */
 }
 
+#if defined (CS_MODE)
 /*
  * isvalid_transaction() - test if transaction is valid
  *   return: non-zero if valid transaction
@@ -2295,6 +2301,7 @@ print_tran_entry (const ONE_TRAN_INFO * tran_info, TRANDUMP_LEVEL dump_level, bo
 
   return NO_ERROR;
 }
+#endif /* CS_MODE */
 
 
 /*
@@ -2311,11 +2318,11 @@ tranlist (UTIL_FUNCTION_ARG * arg)
 #if defined(NEED_PRIVILEGE_PASSWORD)
   const char *username;
   const char *password;
-#endif
   char *passbuf = NULL;
+  int error;
+#endif
   TRANS_INFO *info = NULL;
   GLOBAL_TRAN_INFO *global_info = NULL;
-  int error;
   bool is_summary, include_query_info, full_sqltext = false, is_global;
   TRANDUMP_LEVEL dump_level = TRANDUMP_FULL_INFO;
   const char *dba_password = NULL;
@@ -2973,7 +2980,9 @@ paramdump (UTIL_FUNCTION_ARG * arg)
   char er_msg_file[PATH_MAX];
   const char *database_name;
   const char *output_file = NULL;
+#if !defined(SA_MODE)
   bool both_flag = false;
+#endif
   bool ha_only_flag = false;
   bool exclude_ha_flag = false;
   bool for_cm_flag = false;
@@ -2994,7 +3003,9 @@ paramdump (UTIL_FUNCTION_ARG * arg)
     }
 
   output_file = utility_get_option_string_value (arg_map, PARAMDUMP_OUTPUT_FILE_S, 0);
+#if !defined(SA_MODE)
   both_flag = utility_get_option_bool_value (arg_map, PARAMDUMP_BOTH_S);
+#endif
   ha_only_flag = utility_get_option_bool_value (arg_map, PARAMDUMP_HA_ONLY_S);
   exclude_ha_flag = utility_get_option_bool_value (arg_map, PARAMDUMP_EXCLUDE_HA_S);
   dba_password = utility_get_option_string_value (arg_map, PARAMDUMP_DBA_PASSWORD_S, 0);
@@ -3132,6 +3143,7 @@ error_exit:
   return EXIT_FAILURE;
 }
 
+#if defined (CS_MODE)
 static void
 print_timestamp (FILE * outfp)
 {
@@ -3144,6 +3156,7 @@ print_timestamp (FILE * outfp)
   strftime (str, 80, "%a %B %d %H:%M:%S %Z %Y", &tmloc);
   fprintf (outfp, "\n\t%s\n", str);
 }
+#endif /* CS_MODE */
 
 /*
  * statdump() - statdump main routine
@@ -4320,7 +4333,7 @@ applylogdb (UTIL_FUNCTION_ARG * arg)
   char *log_path_base;
   int max_mem_size = 0;
   int error = NO_ERROR;
-  int retried = 0, sleep_nsecs = 1;
+  int sleep_nsecs = 1;
   bool need_er_reinit = false;
   char *replica_time_bound_str;
 #if !defined(WINDOWS)
@@ -4526,7 +4539,6 @@ error_exit:
 	  sleep_nsecs = 1;
 	}
       need_er_reinit = true;
-      ++retried;
       goto retry;
     }
 
@@ -4536,7 +4548,6 @@ error_exit:
   PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_APPLYLOGDB,
 					 APPLYLOGDB_MSG_NOT_IN_STANDALONE), basename (arg->argv0));
 
-error_exit:
   return EXIT_FAILURE;
 #endif /* !CS_MODE */
 #endif /* !WINDOWS */
@@ -4627,7 +4638,6 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
   bool verbose;
   bool print_parallel_info;
   const char *log_path;
-  char log_path_buf[PATH_MAX];
   int error = NO_ERROR;
   INT64 pageid = 0;
   int interval;
@@ -4924,6 +4934,7 @@ print_applyinfo_usage:
 #endif /* !WINDOWS */
 }
 
+#if defined (CS_MODE)
 /*
  * intr_handler() - Interrupt handler for utility
  *   return: none
@@ -4947,7 +4958,9 @@ intr_handler (int sig_no)
   return FALSE;
 #endif /* WINDOWS */
 }
+#endif /* CS_MODE */
 
+#if defined (CS_MODE) && !defined (WINDOWS)
 /*
  * crash_handler() - print call stack for occurring crash
  *    return: none
@@ -4963,7 +4976,9 @@ crash_handler (int sig_no)
 
   er_print_crash_callstack (sig_no);
 }
+#endif /* CS_MODE && !WINDOWS */
 
+#if defined (CS_MODE)
 /*
  * tranlist_cmp_f() - qsort compare function used in tranlist().
  *   return:
@@ -5089,6 +5104,7 @@ tranlist_cmp_f (const void *p1, const void *p2)
 
   return ret;
 }
+#endif /* CS_MODE */
 
 /*
  * vacuumdb() - vacuumdb main routine
@@ -5530,6 +5546,7 @@ error_exit:
   return EXIT_FAILURE;
 }
 
+#if defined (CS_MODE)
 static void
 clean_stdin ()
 {
@@ -5575,6 +5592,7 @@ parse_date_string_to_time (char *date_string)
 
   return result < 0 ? 0 : result;
 }
+#endif /* CS_MODE */
 
 int
 flashback (UTIL_FUNCTION_ARG * arg)

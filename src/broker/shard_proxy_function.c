@@ -897,10 +897,6 @@ fn_proxy_client_prepare (T_PROXY_CONTEXT * ctx_p, T_PROXY_EVENT * event_p, int a
   char *organized_sql_stmt = NULL;
   int sql_size;
 
-  /* argv */
-  char flag;
-  char auto_commit_mode;
-
   /* io/statement entries */
   T_CAS_IO *cas_io_p;
   T_SHARD_STMT *stmt_p;
@@ -927,6 +923,7 @@ fn_proxy_client_prepare (T_PROXY_CONTEXT * ctx_p, T_PROXY_EVENT * event_p, int a
 
   request_p = event_p->buffer.data;
   assert (request_p);		// __FOR_DEBUG
+  (void) request_p;
 
   if (ctx_p->waiting_event)
     {
@@ -952,10 +949,8 @@ fn_proxy_client_prepare (T_PROXY_CONTEXT * ctx_p, T_PROXY_EVENT * event_p, int a
     }
 
   net_arg_get_str (&sql_stmt, &sql_size, argv[0]);
-  net_arg_get_char (flag, argv[1]);
   if (argc > 2)
     {
-      net_arg_get_char (auto_commit_mode, argv[2]);
       for (i = 3; i < argc; i++)
 	{
 	  int deferred_close_handle;
@@ -963,10 +958,6 @@ fn_proxy_client_prepare (T_PROXY_CONTEXT * ctx_p, T_PROXY_EVENT * event_p, int a
 
 	  /* SHARD TODO : what to do for deferred close handle? */
 	}
-    }
-  else
-    {
-      auto_commit_mode = FALSE;
     }
 
   PROXY_DEBUG_LOG ("Process requested prepare sql statement. " "(sql_stmt:[%s]). context(%s).",
@@ -1358,6 +1349,7 @@ proxy_client_execute_internal (T_PROXY_CONTEXT * ctx_p, T_PROXY_EVENT * event_p,
 
   request_p = event_p->buffer.data;
   assert (request_p);		// __FOR_DEBUG
+  (void) request_p;
 
   if (ctx_p->waiting_event)
     {
@@ -2413,8 +2405,6 @@ int
 fn_proxy_client_get_db_version (T_PROXY_CONTEXT * ctx_p, T_PROXY_EVENT * event_p, int argc, char **argv)
 {
   int error = 0;
-  char *db_version = NULL;
-  char auto_commit_mode;
 
   ENTER_FUNC ();
 
@@ -2429,10 +2419,6 @@ fn_proxy_client_get_db_version (T_PROXY_CONTEXT * ctx_p, T_PROXY_EVENT * event_p
       EXIT_FUNC ();
       return -1;
     }
-
-  /* arg0 */
-  net_arg_get_char (auto_commit_mode, argv[0]);
-
 
   error =
     proxy_send_response_to_client_with_new_event (ctx_p, PROXY_EVENT_IO_WRITE, PROXY_EVENT_FROM_CLIENT,
@@ -2639,8 +2625,6 @@ fn_proxy_client_prepare_and_execute (T_PROXY_CONTEXT * ctx_p, T_PROXY_EVENT * ev
   int sql_size = 0;
 
   /* argv */
-  char flag = 0;
-  char auto_commit_mode = FALSE;
   char func_code = CAS_FC_PREPARE_AND_EXECUTE;
 
   T_CAS_IO *cas_io_p;
@@ -2659,6 +2643,7 @@ fn_proxy_client_prepare_and_execute (T_PROXY_CONTEXT * ctx_p, T_PROXY_EVENT * ev
 
   request_p = event_p->buffer.data;
   assert (request_p);		// __FOR_DEBUG
+  (void) request_p;
 
   if (ctx_p->waiting_event)
     {
@@ -2686,8 +2671,6 @@ fn_proxy_client_prepare_and_execute (T_PROXY_CONTEXT * ctx_p, T_PROXY_EVENT * ev
 
   net_arg_get_int (&prepare_argc_count, argv[0]);
   net_arg_get_str (&sql_stmt, &sql_size, argv[1]);
-  net_arg_get_char (flag, argv[2]);
-  net_arg_get_char (auto_commit_mode, argv[3]);
   for (i = 4; i < prepare_argc_count + 1; i++)
     {
       int deferred_close_handle;

@@ -358,7 +358,7 @@ net_write_header (SOCKET sock_fd, MSG_HEADER * header)
   *(header->msg_body_size_ptr) = htonl (*(header->msg_body_size_ptr));
   retval = net_write_stream (sock_fd, header->buf, MSG_HEADER_SIZE);
 
-  return 0;
+  return retval;
 }
 
 void
@@ -532,7 +532,6 @@ static int
 read_buffer (SOCKET sock_fd, char *buf, int size)
 {
   int read_len = -1;
-  bool ssl_data_ready = false;
 #if defined(ASYNC_MODE)
   struct pollfd po[2] = { {0, 0, 0}, {0, 0, 0} };
   int timeout, po_size, n;

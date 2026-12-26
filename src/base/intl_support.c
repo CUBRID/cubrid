@@ -6072,7 +6072,6 @@ intl_binary_to_utf8 (const unsigned char *in_buf, const int in_size, unsigned ch
 {
   const unsigned char *p = in_buf;
   const unsigned char *p_end = NULL;
-  const unsigned char *curr_char = NULL;
   unsigned char *p_out = NULL;
 
   p_out = (unsigned char *) *out_buf;
@@ -6080,8 +6079,6 @@ intl_binary_to_utf8 (const unsigned char *in_buf, const int in_size, unsigned ch
 
   while (p < p_end)
     {
-      curr_char = p;
-
       if (*p < 0x80)
 	{
 	  *p_out++ = *p++;
@@ -6378,7 +6375,6 @@ intl_binary_to_euckr (const unsigned char *in_buf, const int in_size, unsigned c
 {
   const unsigned char *p = in_buf;
   const unsigned char *p_end = NULL;
-  const unsigned char *curr_char = NULL;
   unsigned char *p_out = NULL;
 
   p_out = (unsigned char *) *out_buf;
@@ -6386,8 +6382,6 @@ intl_binary_to_euckr (const unsigned char *in_buf, const int in_size, unsigned c
 
   while (p < p_end)
     {
-      curr_char = p;
-
       if (*p < 0x80)
 	{
 	  *p_out++ = *p++;

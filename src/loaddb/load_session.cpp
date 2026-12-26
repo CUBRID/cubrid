@@ -694,6 +694,7 @@ namespace cubload
     std::unique_lock<std::mutex> ulock (m_mutex);
     auto ret = m_tran_indexes.insert (tran_index);
     assert (ret.second);    // it means it was inserted
+    (void) ret;
   }
 
   void

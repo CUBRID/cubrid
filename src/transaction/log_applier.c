@@ -693,7 +693,9 @@ static pthread_mutex_t la_Apply_info_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* the thread waits on it with a deadline on CLOCK_MONOTONIC, as the other applier waits do, so a change of the system
  * time does not stretch or cut its store interval (la_cond_init_monotonic in la_apply_info_thread_start) */
 static pthread_cond_t la_Apply_info_cond = PTHREAD_COND_INITIALIZER;
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 static bool la_Apply_info_cond_monotonic = false;
+#endif
 static LA_APPLY_INFO_VALUES la_Apply_info_values;	/* the latest values the coordinator published */
 static UINT64 la_Apply_info_publish_count = 0;	/* bumped by every publish */
 static unsigned long la_Apply_info_store_failures = 0;	/* stores that failed; stored with fail_counter */
@@ -731,7 +733,6 @@ static void la_shutdown_by_signal (int);
 static void la_init_ha_apply_info (LA_HA_APPLY_INFO * ha_apply_info);
 
 static LOG_PHY_PAGEID la_log_phypageid (LOG_PAGEID logical_pageid);
-static int la_log_io_open (const char *vlabel, int flags, int mode);
 static int la_log_io_read (char *vname, int vdes, void *io_pgptr, LOG_PHY_PAGEID pageid, int pagesize);
 static int la_log_io_read_with_max_retries (char *vname, int vdes, void *io_pgptr, LOG_PHY_PAGEID pageid, int pagesize,
 					    int retries);
@@ -811,7 +812,6 @@ static void la_return_items_flush (void);
 static void la_free_returned_items (void);
 static void la_free_all_repl_items_except_head (LA_APPLY * apply);
 static void la_free_all_repl_items (LA_APPLY * apply);
-static void la_free_and_add_next_repl_item (LA_APPLY * apply, LA_ITEM * next_item, LOG_LSA * lsa);
 static void la_clear_applied_info (LA_APPLY * apply);
 static void la_clear_all_repl_lists (void);
 
@@ -946,7 +946,9 @@ static void la_apply_info_publish (void);
 static void la_apply_info_thread_start (void);
 static void la_apply_info_thread_stop (void);
 static int la_apply_info_thread_get_error (void);
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 static void *la_apply_info_thread_main (void *arg);
+#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 static void la_coordinator_release_apply_slot (LA_INFLIGHT_ENTRY * entry);
 static void la_coordinator_add_result_stats (const LA_RESULT * result);
 static int la_coordinator_store_requested_apply_info (void);
@@ -2168,6 +2170,7 @@ la_apply_info_thread_stop (void)
   la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_NONE;
 }
 
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 /*
  * la_apply_info_thread_main() - thread body: store the published apply info once per interval when it changed
  *   arg(in): unused
@@ -2242,6 +2245,7 @@ la_apply_info_thread_main (void *arg)
 
   return NULL;
 }
+#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 
 /*
  * la_stat_describe_applier() - what the statistics rows show about this applier now
@@ -6360,37 +6364,6 @@ la_free_all_repl_items_except_head (LA_APPLY * apply)
 }
 
 static void
-la_free_and_add_next_repl_item (LA_APPLY * apply, LA_ITEM * last_item, LOG_LSA * commit_lsa)
-{
-  LA_ITEM *item, *next_item;
-
-  assert (apply);
-  assert (!LSA_ISNULL (commit_lsa));
-
-  if (apply->is_long_trans)
-    {
-      if (apply->head == NULL && last_item != NULL)
-	{
-	  la_add_repl_item (apply, last_item);
-	}
-    }
-  else
-    {
-      for (item = apply->head; (item != NULL) && (LSA_LT (&item->lsa, commit_lsa)); item = next_item)
-	{
-	  next_item = item->next;
-
-	  la_free_repl_item (apply, item);
-	  item = NULL;
-	}
-
-      apply->head = item;
-    }
-
-  return;
-}
-
-static void
 la_free_all_repl_items (LA_APPLY * apply)
 {
   assert (apply);
@@ -7805,6 +7778,7 @@ la_make_room_for_mvcc_insid (RECDES * recdes)
 
   assert (mvcc_flag != 0);
   assert (!(mvcc_flag & OR_MVCC_FLAG_VALID_DELID));
+  (void) mvcc_flag;
 
   assert (recdes->area_size >= recdes->length + OR_MVCCID_SIZE);
 
@@ -11722,7 +11696,6 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
   int error = NO_ERROR;
   LOG_REC_HA_SERVER_STATE *ha_server_state;
   char buffer[256];
-  time_t eot_time;
 
   if (lrec->trid == NULL_TRANID || LSA_GT (&lrec->prev_tranlsa, final) || LSA_GT (&lrec->back_lsa, final))
     {
@@ -12792,8 +12765,6 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER *
 static void
 la_init (const char *log_path, const int max_mem_size)
 {
-  int i;
-
   memset (&la_Info, 0, sizeof (la_Info));
 
   strncpy (la_Info.log_path, log_path, PATH_MAX - 1);

@@ -171,9 +171,7 @@ hide_password::find_end_of_quot (char *ps)
 char *
 hide_password::get_token (char *&in, int &len)
 {
-  char *ps, check_char;
-  int quoted_single = 0;
-  int quoted_double = 0;
+  char *ps;
 
   SKIP_SPACE_CHARACTERS (in);
   while ((in[0] == '-' && in[1] == '-') || (in[0] == '/' && (in[1] == '/' || in[1] == '*')))
@@ -341,7 +339,6 @@ hide_password::get_passowrd_pos_n_len (char *query, bool is_create, bool is_serv
   char *ps = query;
   char *token, *prev;
   int len, tlen = 0;
-  bool is_open = false;
 
   /* pattern cases to consider)
   * CREATE SERVER srv1 (HOST='localhost', PORT=3300, DBNAME=demodb, USER=dev1, PASSWORD='password_string')
@@ -484,7 +481,7 @@ bool hide_password::check_lead_string_in_query (char **query, char **method_name
   int *len_ptr = NULL;
   char **str_ptr = NULL;
 
-  char *token, *ps;
+  char *token;
   int len, i;
 
   *is_create = false;

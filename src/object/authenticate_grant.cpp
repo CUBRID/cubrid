@@ -1473,7 +1473,7 @@ get_grants (MOP auth, DB_SET **grant_ptr, int filter)
   int error = NO_ERROR;
   DB_VALUE value;
   DB_SET *grants = NULL;
-  MOP grantor, gowner, gtype, obj_;
+  MOP grantor, gowner, obj_;
   int gsize, i, j, existing, cache, obj_type;
   bool need_pop_er_stack = false;
 

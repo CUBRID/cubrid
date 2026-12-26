@@ -292,8 +292,8 @@ static int process_gateway (int command_type, int argc, const char **argv, bool 
 static int process_manager (int command_type, bool process_window_service);
 static int process_pl (int command_type, int argc, const char **argv, bool show_usage, bool suppress_message,
 		       bool process_window_service, bool ha_mode);
-static int process_pl_restart (const char *db_name, bool suppress_message, bool process_window_service);
-static int process_pl_status (const char *db_name, bool suppress_message);
+static int process_pl_restart (const char *db_name, bool suppress_message);
+static int process_pl_status (const char *db_name);
 static int process_heartbeat (int command_type, int argc, const char **argv);
 static int process_heartbeat_start (HA_CONF * ha_conf, int argc, const char **argv);
 static int process_heartbeat_stop (HA_CONF * ha_conf, int argc, const char **argv);
@@ -1493,7 +1493,6 @@ get_server_names (const char *type, char **name_buffer)
       return;
     }
 
-  int offset = 0;
   /* *INDENT-OFF* */
   std::string delimiter = " ";
   std::string result;
@@ -2894,7 +2893,6 @@ static UTIL_PL_SERVER_STATUS_E
 is_pl_running (const char *server_name)
 {
   static const char PING_CMD[] = " ping ";
-  static const int PING_CMD_LEN = sizeof (PING_CMD);
 
   FILE *input = NULL;
   char buf[PATH_MAX] = { 0 };
@@ -5301,7 +5299,6 @@ process_heartbeat (int command_type, int argc, const char **argv)
       break;
     }
 
-ret:
   util_free_ha_conf (&ha_conf);
   return status;
 #else /* !WINDOWS */
@@ -5355,7 +5352,6 @@ load_properties (void)
   bool gateway_flag = false;
   bool manager_flag = false;
   bool heartbeat_flag = false;
-  bool pl_flag = false;
 
   char *value = NULL;
 

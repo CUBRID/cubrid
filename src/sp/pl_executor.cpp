@@ -611,7 +611,6 @@ exit:
       }
 
     int error = NO_ERROR;
-    int code = METHOD_CALLBACK_GET_DB_PARAMETER;
 
     db_parameter_info *parameter_info = pl_session->get_db_parameter_info ();
     if (parameter_info == nullptr)
@@ -744,7 +743,6 @@ exit:
   executor::callback_fetch (cubthread::entry &thread_ref, packing_unpacker &unpacker)
   {
     int error = NO_ERROR;
-    int code = METHOD_CALLBACK_FETCH;
     std::uint64_t qid;
     int pos;
     int fetch_count;
@@ -996,7 +994,6 @@ exit:
   executor::callback_get_code_attr (cubthread::entry &thread_ref, packing_unpacker &unpacker)
   {
     int error = NO_ERROR;
-    int code = METHOD_CALLBACK_GET_CODE_ATTR;
 
     std::string attr_name;
 
@@ -1046,7 +1043,6 @@ exit:
       }
 
     int error = NO_ERROR;
-    int code = METHOD_CALLBACK_SET_PL_SESSION_PARAM;
 
     std::vector<sys_param> params;
     unpacker.unpack_all (params);

@@ -2084,6 +2084,7 @@ proxy_process_cas_register (T_SOCKET_IO * sock_io_p)
 
   length = get_msg_length (read_buffer->data);
   assert (read_buffer->offset == length);
+  (void) length;
 
   /* func code */
   p = (char *) (read_buffer->data + MSG_HEADER_SIZE);

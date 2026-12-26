@@ -116,7 +116,6 @@ namespace cubmethod
   {
     int error = NO_ERROR;
     SESSION_ID s_id;
-    TRANID t_id;
 
     cubpl::session *pl_session = cubpl::get_session ();
     if (!pl_session)
@@ -126,7 +125,6 @@ namespace cubmethod
 
     m_stack = pl_session->create_and_push_stack (nullptr);
     s_id =  pl_session->get_id ();
-    t_id = m_stack->get_tran_id ();
 
     // prepare args
     error = prepare (arg_base);

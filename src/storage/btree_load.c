@@ -408,7 +408,6 @@ static int online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, H
 				 PRED_EXPR_WITH_CONTEXT * filter_pred, int *attrs_prefix_length,
 				 HEAP_CACHE_ATTRINFO * attr_info, HEAP_SCANCACHE * scancache, int unique_pk,
 				 int ib_thread_count, TP_DOMAIN * key_type);
-static bool btree_is_worker_pool_logging_true ();
 
 typedef struct
 {
@@ -852,7 +851,6 @@ btree_change_root_header_delta (THREAD_ENTRY * thread_p, VFID * vfid, PAGE_PTR p
   RECDES rec, delta_rec;
   char delta_rec_buf[(3 * OR_BIGINT_SIZE) + BTREE_MAX_ALIGN];
   BTREE_ROOT_HEADER *root_header = NULL;
-  int old_version;
 
   delta_rec.data = NULL;
   delta_rec.area_size = 3 * OR_BIGINT_SIZE;
@@ -3955,11 +3953,6 @@ btree_proceed_leaf (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
   VPID new_leafpgid;
   PAGE_PTR new_leafpgptr = NULL;
   BTREE_NODE_HEADER new_leafhdr, *header = NULL;
-  RECDES temp_recdes;		/* Temporary record descriptor; */
-  OR_ALIGNED_BUF (sizeof (BTREE_NODE_HEADER)) a_temp_data;
-
-  temp_recdes.data = OR_ALIGNED_BUF_START (a_temp_data);
-  temp_recdes.area_size = sizeof (BTREE_NODE_HEADER);
 
   /* Allocate the new leaf page */
   if ((*load_args->new_page_fn) (thread_p, load_args, &new_leafhdr, 1, &new_leafpgid, &new_leafpgptr) != NO_ERROR)
@@ -6782,7 +6775,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
   INDX_SCAN_ID pk_isid;
   BTREE_SCAN pk_bt_scan;
   INT16 fk_slot_id = -1;
-  bool found = false, pk_has_slot_visible = false, fk_has_visible = false;
+  bool found = false, pk_has_slot_visible = false;
   char *val_print = NULL;
   bool is_fk_scan_desc = false;
   MVCC_SNAPSHOT mvcc_snapshot_dirty;
@@ -7468,9 +7461,7 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
   BTID_INT btid_int;
   PRED_EXPR_WITH_CONTEXT *filter_pred = NULL;
   FUNCTION_INDEX_INFO func_index_info;
-  DB_TYPE single_node_type = DB_TYPE_NULL;
   XASL_UNPACK_INFO *func_unpack_info = NULL;
-  bool is_sysop_started = false;
   MVCC_SNAPSHOT *builder_snapshot = NULL;
   HEAP_SCANCACHE scan_cache;
   HEAP_CACHE_ATTRINFO attr_info;
@@ -7970,12 +7961,6 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
     }
 
   return ret;
-}
-
-static bool
-btree_is_worker_pool_logging_true ()
-{
-  return cubthread::is_logging_configured (cubthread::LOG_WORKER_POOL_INDEX_BUILDER);
 }
 
 void

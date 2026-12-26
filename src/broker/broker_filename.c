@@ -346,7 +346,9 @@ int
 make_abs_path (char *dest, const char *subdir, const char *path, size_t dest_len)
 {
   int ret = 0;
+#if defined (WINDOWS)
   char buf[BROKER_PATH_MAX * 4];
+#endif
   char new_path[BROKER_PATH_MAX * 4];
   int path_len;
 

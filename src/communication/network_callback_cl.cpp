@@ -21,8 +21,10 @@
 #include "network_interface_cl.h" /* net_client_send_data */
 #include "method_callback.hpp"
 
+#if defined (CS_MODE)
 // +1 (one more slot): method_error need this when ER_SP_TOO_MANY_NESTED_CALL occurs in method_dispatch
 static unsigned int xs_method_eid [METHOD_MAX_RECURSION_DEPTH + 1];
+#endif
 
 std::queue <cubmem::extensible_block> &
 xs_get_data_queue ()

@@ -146,8 +146,10 @@ static PT_NODE *pt_make_pred_name_int_val (PARSER_CONTEXT * parser, PT_OP_TYPE o
 					   const int int_value);
 static PT_NODE *pt_make_pred_name_string_val (PARSER_CONTEXT * parser, PT_OP_TYPE op_type, const char *identifier_str,
 					      const char *str_value);
+#if defined(ENABLE_UNUSED_FUNCTION)
 static PT_NODE *pt_make_pred_with_identifiers (PARSER_CONTEXT * parser, PT_OP_TYPE op_type, const char *lhs_identifier,
 					       const char *rhs_identifier);
+#endif /* ENABLE_UNUSED_FUNCTION */
 static PT_NODE *pt_make_if_with_expressions (PARSER_CONTEXT * parser, PT_NODE * pred, PT_NODE * expr1, PT_NODE * expr2,
 					     const char *alias);
 static PT_NODE *pt_make_if_with_strings (PARSER_CONTEXT * parser, PT_NODE * pred, const char *string1,
@@ -155,7 +157,6 @@ static PT_NODE *pt_make_if_with_strings (PARSER_CONTEXT * parser, PT_NODE * pred
 static PT_NODE *pt_make_like_col_expr (PARSER_CONTEXT * parser, PT_NODE * rhs_expr, const char *col_name);
 static PT_NODE *pt_make_outer_select_for_show_stmt (PARSER_CONTEXT * parser, PT_NODE * inner_select,
 						    const char *select_alias);
-static PT_NODE *pt_make_field_type_expr_node (PARSER_CONTEXT * parser);
 static PT_NODE *pt_make_select_count_star (PARSER_CONTEXT * parser);
 #if defined(ENABLE_UNUSED_FUNCTION)
 static PT_NODE *pt_make_field_extra_expr_node (PARSER_CONTEXT * parser);
@@ -168,7 +169,6 @@ static PT_NODE *pt_make_sort_spec_with_number (PARSER_CONTEXT * parser, const in
 static PT_NODE *pt_make_collection_type_subquery_node (PARSER_CONTEXT * parser, const char *table_name);
 #endif /* ENABLE_UNUSED_FUNCTION */
 static PT_NODE *pt_make_dummy_query_check_table (PARSER_CONTEXT * parser, const char *table_name);
-static PT_NODE *pt_make_query_user_groups (PARSER_CONTEXT * parser, const char *user_name);
 static void pt_help_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name, string_buffer & strbuf);
 static bool pt_is_limit_bound_arith (PT_NODE * node);
 static int pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_for, DB_VALUE * upper_limit,
@@ -3909,7 +3909,7 @@ bool
 pt_has_inst_or_orderby_num_in_where (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   bool has_inst_orderby_num = false;
-  PT_NODE *where, *select_list, *orderby_for, *having;
+  PT_NODE *where, *orderby_for, *having;
 
   switch (node->node_type)
     {
@@ -7206,6 +7206,7 @@ pt_make_pred_name_string_val (PARSER_CONTEXT * parser, PT_OP_TYPE op_type, const
   return pred;
 }
 
+#if defined(ENABLE_UNUSED_FUNCTION)
 /*
  * pt_make_pred_with_identifiers() - builds a predicate node (PT_EXPR) using
  *			    an identifier on LHS and another identifier on
@@ -7235,6 +7236,7 @@ pt_make_pred_with_identifiers (PARSER_CONTEXT * parser, PT_OP_TYPE op_type, cons
 
   return pred;
 }
+#endif /* ENABLE_UNUSED_FUNCTION */
 
 /*
  * pt_make_if_with_expressions() - builds an IF (pred, expr_true, expr_false)
@@ -8031,7 +8033,6 @@ static PT_NODE *
 pt_make_dummy_query_check_table (PARSER_CONTEXT * parser, const char *table_name)
 {
   PT_NODE *limit_item = NULL;
-  PT_NODE *from_item = NULL;
   PT_NODE *query = NULL;
 
   assert (table_name != NULL);
@@ -8048,7 +8049,7 @@ pt_make_dummy_query_check_table (PARSER_CONTEXT * parser, const char *table_name
     {
       return NULL;
     }
-  from_item = pt_add_table_name_to_from_list (parser, query, table_name, "DUMMY", DB_AUTH_NONE);
+  (void) pt_add_table_name_to_from_list (parser, query, table_name, "DUMMY", DB_AUTH_NONE);
 
   limit_item = pt_make_integer_value (parser, 1);
   query->info.query.limit = limit_item;
@@ -8082,7 +8083,6 @@ pt_make_query_show_table (PARSER_CONTEXT * parser, bool is_full_syntax, int like
 {
   PT_NODE *node = NULL;
   PT_NODE *sub_query = NULL;
-  PT_NODE *from_item = NULL;
   PT_NODE *where_item = NULL;
   char tables_col_name[SM_MAX_IDENTIFIER_LENGTH] = { 0 };
 
@@ -8114,7 +8114,7 @@ pt_make_query_show_table (PARSER_CONTEXT * parser, bool is_full_syntax, int like
   /* ------ SELECT ... FROM ------- */
   /* db_class is a view on the _db_class table; we are selecting from the view, to avoid checking the authorization as
    * this check is already performed by the view */
-  from_item = pt_add_table_name_to_from_list (parser, sub_query, "db_class", "C", DB_AUTH_SELECT);
+  (void) pt_add_table_name_to_from_list (parser, sub_query, "db_class", "C", DB_AUTH_SELECT);
 
   /* ------ SELECT ... WHERE ------- */
   /* create item for "WHERE is_system_class = 'NO'" */
@@ -8929,7 +8929,6 @@ PT_NODE *
 pt_make_query_show_create_view (PARSER_CONTEXT * parser, PT_NODE * view_identifier)
 {
   PT_NODE *node = NULL;
-  PT_NODE *from_item = NULL;
   char lower_view_name[DB_MAX_IDENTIFIER_LENGTH];
   char owner_name[DB_MAX_USER_LENGTH];
   char upper_owner_name[DB_MAX_USER_LENGTH];
@@ -9021,7 +9020,7 @@ pt_make_query_show_create_view (PARSER_CONTEXT * parser, PT_NODE * view_identifi
   }
 
   /* ------ SELECT ... FROM ------- */
-  from_item = pt_add_table_name_to_from_list (parser, node, "db_vclass", "VC", DB_AUTH_SELECT);
+  (void) pt_add_table_name_to_from_list (parser, node, "db_vclass", "VC", DB_AUTH_SELECT);
 
   /* ------ SELECT ... WHERE ------- */
   {
@@ -9073,6 +9072,7 @@ pt_make_query_show_exec_stats (PARSER_CONTEXT * parser)
 
   show_node = pt_pop (parser);
   assert (show_node == node[0]);
+  (void) show_node;
 
   return node[0];
 }
@@ -9159,111 +9159,10 @@ pt_make_query_show_exec_stats_all (PARSER_CONTEXT * parser)
 
   show_node = pt_pop (parser);
   assert (show_node == node[0]);
+  (void) show_node;
   parser->flag.dont_collect_exec_stats = 1;
 
   return node[0];
-}
-
-/*
- * pt_make_query_user_groups() - builds the query to return the SET of DB
- *				 groups to which a DB user belongs to.
- *
- *    SELECT SUM(SET{t.g.name})
- *    FROM _db_user U, TABLE(groups) AS t(g)
- *    WHERE U.name=<user_name>
- *
- *
- *   return: newly build node (PT_NODE), NULL if construnction fails
- *   parser(in): Parser context
- *   user_name(in): DB user name
- */
-static PT_NODE *
-pt_make_query_user_groups (PARSER_CONTEXT * parser, const char *user_name)
-{
-  PT_NODE *query = NULL;
-  PT_NODE *sel_item = NULL;
-  PT_NODE *from_item = NULL;
-
-  assert (user_name != NULL);
-
-  query = parser_new_node (parser, PT_SELECT);
-  if (query == NULL)
-    {
-      return NULL;
-    }
-
-  /* SELECT list : */
-  /* SUM(SET{t.g.name}) */
-  {
-    PT_NODE *group_name_identifier = NULL;
-    PT_NODE *set_of_group_name = NULL;
-
-    group_name_identifier = pt_make_dotted_identifier (parser, "t.g.name");
-    set_of_group_name = parser_new_node (parser, PT_VALUE);
-    if (set_of_group_name == NULL)
-      {
-	return NULL;
-      }
-    set_of_group_name->info.value.data_value.set = group_name_identifier;
-    set_of_group_name->type_enum = PT_TYPE_SET;
-
-    sel_item = parser_new_node (parser, PT_FUNCTION);
-    if (sel_item == NULL)
-      {
-	return NULL;
-      }
-
-    sel_item->info.function.function_type = PT_SUM;
-    sel_item->info.function.all_or_distinct = PT_ALL;
-    sel_item->info.function.arg_list = parser_append_node (set_of_group_name, sel_item->info.function.arg_list);
-  }
-  query->info.query.q.select.list = parser_append_node (sel_item, query->info.query.q.select.list);
-
-  /* FROM : */
-  /* _db_user U */
-  from_item = pt_add_table_name_to_from_list (parser, query, CT_USER_NAME, "U", DB_AUTH_SELECT);
-
-
-  {
-    /* TABLE(groups) AS t(g) */
-    PT_NODE *table_col = NULL;
-    PT_NODE *alias_table = NULL;
-    PT_NODE *alias_col = NULL;
-
-    from_item = pt_add_table_name_to_from_list (parser, query, NULL, NULL, DB_AUTH_SELECT);
-
-    if (from_item == NULL)
-      {
-	return NULL;
-      }
-    table_col = pt_name (parser, "groups");
-    alias_table = pt_name (parser, "t");
-    alias_col = pt_name (parser, "g");
-    if (table_col == NULL || alias_table == NULL || alias_col == NULL)
-      {
-	return NULL;
-      }
-    table_col->info.name.meta_class = PT_NORMAL;
-
-    from_item->info.spec.derived_table = table_col;
-    from_item->info.spec.meta_class = PT_MISC_NONE;
-    from_item->info.spec.range_var = alias_table;
-    from_item->info.spec.as_attr_list = alias_col;
-    from_item->info.spec.derived_table_type = PT_IS_SET_EXPR;
-    from_item->info.spec.join_type = PT_JOIN_NONE;
-  }
-  /* WHERE : */
-  {
-    /* U.name = <user_name> */
-    PT_NODE *where_item = NULL;
-
-    where_item = pt_make_pred_name_string_val (parser, PT_EQ, "U.name", user_name);
-    /* WHERE list should be empty */
-    assert (query->info.query.q.select.where == NULL);
-    query->info.query.q.select.where = parser_append_node (where_item, query->info.query.q.select.where);
-  }
-
-  return query;
 }
 
 /*
@@ -9445,6 +9344,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
 
   int n = au_make_system_object_when_clauses (system_object_when_clauses, sizeof (system_object_when_clauses));
   assert (n > 0);
+  (void) n;
 
   snprintf (buffer, buffer_size, query, user_name, system_object_when_clauses);
 
@@ -10536,17 +10436,15 @@ void
 pt_mark_spec_list_for_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   PT_NODE *lhs, *node_tmp, *node, *resolved;
-  PT_NODE *assignments = NULL, *spec_list = NULL;
+  PT_NODE *assignments = NULL;
 
   if (statement->node_type == PT_UPDATE)
     {
       assignments = statement->info.update.assignment;
-      spec_list = statement->info.update.spec;
     }
   else if (statement->node_type == PT_MERGE)
     {
       assignments = statement->info.merge.update.assignment;
-      spec_list = statement->info.merge.into;
     }
 
   /* set flags for updatable specs */
@@ -11552,7 +11450,6 @@ pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_
 				     bool * has_limit)
 {
   int op;
-  PT_NODE *arg_ordby_num = NULL;
   PT_NODE *rhs = NULL;
   PT_NODE *arg1 = NULL, *arg2 = NULL;
   PT_NODE *save_next = NULL;
@@ -11612,12 +11509,10 @@ pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_
   /* look for orderby_for argument */
   if (PT_IS_EXPR_NODE (arg1) && arg1->info.expr.op == PT_ORDERBY_NUM)
     {
-      arg_ordby_num = arg1;
       rhs = arg2;
     }
   else if (PT_IS_EXPR_NODE (arg2) && arg2->info.expr.op == PT_ORDERBY_NUM)
     {
-      arg_ordby_num = arg2;
       rhs = arg1;
       /* ORDERBY_NUM () is on the right: mirror the operator, n >= ORDERBY_NUM () is ORDERBY_NUM () <= n */
       switch (op)
@@ -13259,7 +13154,6 @@ pt_has_name_oid (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *contin
 PT_NODE *
 pt_set_user_specified_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  const char *dot = NULL;
   const char *original_name = NULL;
   const char *resolved_name = NULL;
   char downcase_resolved_name[DB_MAX_USER_LENGTH] = { '\0' };
@@ -13595,7 +13489,6 @@ pt_set_user_specified_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
 const char *
 pt_get_qualifier_name (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-  const char *name = NULL;
   char qualifier_name[DB_MAX_USER_LENGTH] = { '\0' };
 
   if (parser == NULL || node == NULL)
@@ -13700,7 +13593,6 @@ pt_get_name_without_current_user_name (const char *name)
   int qualifier_name_len;
   const char *current_schema_name = NULL;
   const char *object_name = NULL;
-  int error = NO_ERROR;
 
   if (name == NULL || name[0] == '\0')
     {
@@ -13761,7 +13653,6 @@ pt_mk_spec_derived_dblink_table (PARSER_CONTEXT * parser, PT_NODE * from_tbl)
   PT_SPEC_INFO *class_spec_info = &from_tbl->info.spec;
   PT_NODE *derived_spec;
   PT_NODE *new_range_var;
-  PT_NODE *dbl_col = NULL;
 
   if ((derived_spec = parser_new_node (parser, PT_DBLINK_TABLE)) == NULL)
     {
@@ -14259,7 +14150,7 @@ pt_check_update_set (PARSER_CONTEXT * parser, PT_NODE * statement, int *local_up
   int i;
 
   PT_ASSIGNMENTS_HELPER ea;
-  PT_NODE *node = NULL, *assignments, *spec;
+  PT_NODE *assignments, *spec;
 
   assignments = statement->info.update.assignment;
   spec = statement->info.update.spec;
@@ -16630,7 +16521,6 @@ pt_convert_dblink_select_query (PARSER_CONTEXT * parser, PT_NODE * query_stmt, S
 {
   bool has_dblink = false;
 
-  PT_QUERY_INFO *query = &query_stmt->info.query;
   PT_NODE *from_tbl = query_stmt->info.query.q.select.from;
 
   parser_walk_tree (parser, query_stmt, pt_convert_dblink_synonym, NULL, NULL, NULL);
@@ -16717,8 +16607,6 @@ pt_convert_dml (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continu
 static PT_NODE *
 pt_set_print_in_value_for_dblink (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_NODE *spec = (PT_NODE *) arg;
-
   if (node->node_type == PT_EXPR && (node->info.expr.op == PT_IS_IN || node->info.expr.op == PT_IS_NOT_IN))
     {
       node->info.expr.arg2->flag.print_in_value_for_dblink = 1;

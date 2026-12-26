@@ -40,8 +40,6 @@
 
 namespace cubpl
 {
-  static const char *EMPTY_STRING = "";
-
   pl_arg::pl_arg ()
     : pl_arg (0)
   {}
@@ -291,11 +289,6 @@ namespace cubpl
   void
   pl_signature::unpack (cubpacking::unpacker &deserializator)
   {
-#if defined(SERVER_MODE)
-    size_t len = 0;
-    char *ptr = NULL;
-#endif
-
     deserializator.unpack_int (type);
 
     cubmem::extensible_block name_blk { cubmem::PRIVATE_BLOCK_ALLOCATOR };

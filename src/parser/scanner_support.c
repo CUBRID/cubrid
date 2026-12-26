@@ -219,7 +219,7 @@ pt_makename (const char *name)
 static char *
 pt_makename_trim_as_identifier (char *name)
 {
-  char *tmp_name, *pnew, chBk;
+  char *pnew, chBk;
   size_t len;
 
   len = strlen (name);
@@ -326,6 +326,7 @@ pt_initialize_hint (PARSER_CONTEXT * parser, PT_HINT hint_table[])
     return true;
   }
   (hint_table);
+  (void) was_initialized;
 }
 
 /*
@@ -1078,7 +1079,6 @@ static int
 find_hint_token (PT_HINT hint_table[], unsigned char *string)
 {
   int i, len, matched_idx;
-  char cBk;
   int cmp;
 
   if (!string || string[0] == '\0')
@@ -1277,7 +1277,6 @@ read_hint_args (unsigned char *instr, PT_HINT hint_table[], int hint_idx, PT_HIN
 void
 pt_check_hint (const char *text, PT_HINT hint_table[], PT_HINT_ENUM * result_hint)
 {
-  unsigned char *hint_p;
   int hint_idx;
   bool start_flag = true;
   unsigned char *h_str = (unsigned char *) text + 1;	// skip '+'

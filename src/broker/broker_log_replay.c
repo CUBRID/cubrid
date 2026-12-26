@@ -1129,13 +1129,13 @@ make_sql_info (char *sql_info, char *start_p, int diff_time, int buf_size)
   char *endp, *p;
   char *sql = NULL, *rewrite_sql = NULL;
   char *bind_str = NULL;
-  int res, offset = 0;
+  int offset = 0;
   int sql_log_time, exec_time;
 
-  res = str_to_int32 (&exec_time, &endp, start_p, 10);
+  (void) str_to_int32 (&exec_time, &endp, start_p, 10);
 
   p = endp + 1;
-  res = str_to_int32 (&sql_log_time, &endp, p, 10);
+  (void) str_to_int32 (&sql_log_time, &endp, p, 10);
 
   sql = endp + 1;
   p = strstr (sql, "REWRITE:");

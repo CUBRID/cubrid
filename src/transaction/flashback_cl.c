@@ -647,7 +647,6 @@ flashback_print_update (char **loginfo, int trid, char *user, const char *classn
   char *original_sql = NULL;
   int max_original_size = 1024;
 
-  char *start_ptr;
   char *ptr;
 
   int num_change_col;
@@ -674,7 +673,7 @@ flashback_print_update (char **loginfo, int trid, char *user, const char *classn
       goto error;
     }
 
-  start_ptr = ptr = *loginfo;
+  ptr = *loginfo;
 
   classop = sm_find_class (classname);
   error = au_fetch_class (classop, &class_, AU_FETCH_READ, AU_SELECT);

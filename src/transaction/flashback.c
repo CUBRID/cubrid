@@ -313,9 +313,6 @@ flashback_fill_dml_summary (FLASHBACK_SUMMARY_ENTRY * summary_entry, OID classoi
 {
   assert (summary_entry != NULL);
 
-  bool found = false;
-  int i = 0;
-
   /* fill in the summary_entry info entry
    * 1. number of class and put the classoid into the classlist
    * 2. number of DML operation */
@@ -372,7 +369,6 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
   time_t current_time = 0;
 
   FLASHBACK_SUMMARY_ENTRY *summary_entry;
-  bool found = false;
 
   int error = NO_ERROR;
 

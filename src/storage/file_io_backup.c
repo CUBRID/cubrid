@@ -305,7 +305,9 @@ static FILEIO_NODE *fileio_append_queue (FILEIO_QUEUE * qp, FILEIO_NODE * node);
 
 static void fileio_page_bitmap_set (FILEIO_RESTORE_PAGE_BITMAP * page_bitmap, int page_id);
 static bool fileio_page_bitmap_is_set (FILEIO_RESTORE_PAGE_BITMAP * page_bitmap, int page_id);
+#if defined(CUBRID_DEBUG)
 static void fileio_page_bitmap_dump (FILE * out_fp, const FILEIO_RESTORE_PAGE_BITMAP * page_bitmap);
+#endif /* CUBRID_DEBUG */
 
 /*
  * fileio_create_backup_volume () - CREATE A BACKUP VOLUME (INSURE ENOUGH SPACE EXISTS)
@@ -1697,7 +1699,6 @@ fileio_read_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * sess
   FILEIO_THREAD_INFO *thread_info_p;
   FILEIO_QUEUE *queue_p;
   FILEIO_NODE *node_p = NULL;
-  int rv;
   bool need_unlock = false;
   FILEIO_BACKUP_HEADER *backup_header_p;
   FILEIO_BACKUP_PAGE *save_area_p;
@@ -1727,7 +1728,7 @@ fileio_read_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * sess
   node_p = NULL;		/* init */
   while (1)
     {
-      rv = pthread_mutex_lock (&thread_info_p->mtx);
+      pthread_mutex_lock (&thread_info_p->mtx);
       while (thread_info_p->io_type == FILEIO_WRITE)
 	{
 	  pthread_cond_wait (&thread_info_p->rcv, &thread_info_p->mtx);
@@ -1858,7 +1859,7 @@ fileio_read_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * sess
 	      && fileio_compress_backup_node (node_p, backup_header_p) != NO_ERROR)
 	    {
 	      /* the node is already in the queue and is freed with it, so do not free it here */
-	      rv = pthread_mutex_lock (&thread_info_p->mtx);
+	      pthread_mutex_lock (&thread_info_p->mtx);
 	      thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
 	      need_unlock = true;
 	      node_p = NULL;
@@ -1913,7 +1914,6 @@ fileio_write_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
   FILEIO_QUEUE *queue_p;
   FILEIO_NODE *node_p;
   int rv;
-  bool need_unlock = false;
   FILEIO_BACKUP_HEADER *backup_header_p;
   FILEIO_BACKUP_PAGE *save_area_p;
 
@@ -1928,7 +1928,7 @@ fileio_write_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
   fprintf (stdout, "start io_backup_volume_write\n");
 #endif /* CUBRID_DEBUG */
   backup_header_p = session_p->bkup.bkuphdr;
-  rv = pthread_mutex_lock (&thread_info_p->mtx);
+  pthread_mutex_lock (&thread_info_p->mtx);
   while (1)
     {
       while (thread_info_p->io_type == FILEIO_READ)
@@ -1938,7 +1938,6 @@ fileio_write_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
 
       if (thread_info_p->io_type == FILEIO_ERROR_INTERRUPT)
 	{
-	  need_unlock = true;
 	  goto exit_on_error;
 	}
 
@@ -1987,7 +1986,6 @@ fileio_write_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
 
 	  if (thread_info_p->io_type == FILEIO_ERROR_INTERRUPT)
 	    {
-	      need_unlock = true;
 	      goto exit_on_error;
 	    }
 	}
@@ -2058,7 +2056,6 @@ fileio_start_backup_thread (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
 			    FILEIO_THREAD_INFO * thread_info_p, int from_npages, bool is_only_updated_pages,
 			    int check_ratio, int check_npages, FILEIO_QUEUE * queue_p)
 {
-  CSS_CONN_ENTRY *conn_p;
   int i;
 
   /* Initialize global MT variables */
@@ -2072,7 +2069,6 @@ fileio_start_backup_thread (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
   thread_info_p->check_npages = check_npages;
   thread_info_p->tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   /* start read threads */
-  conn_p = css_get_current_conn_entry ();
   for (i = 1; i <= thread_info_p->act_r_threads; i++)
     {
       // *INDENT-OFF
@@ -3278,7 +3274,6 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
   int unit_num = FILEIO_INITIAL_BACKUP_UNITS;
   PAGEID expect_page_id;
   bool is_need_retry;
-  bool is_original_header = true;
   char *error_message_p = NULL;
   struct stat stbuf;
   const char *db_nopath_name_p;
@@ -3551,7 +3546,6 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
       /* Passed all tests above */
       break;
     retry_newvol:
-      is_original_header = false;
       /* close it, in case it was opened previously */
       if (session_p->bkup.vdes != NULL_VOLDES)
 	{
@@ -5723,6 +5717,7 @@ fileio_page_bitmap_is_set (FILEIO_RESTORE_PAGE_BITMAP * page_bitmap, int page_id
   return is_set;
 }
 
+#if defined(CUBRID_DEBUG)
 /*
  * fileio_page_bitmap_dump - dump a page bitmap
  *   return: void
@@ -5761,3 +5756,4 @@ fileio_page_bitmap_dump (FILE * out_fp, const FILEIO_RESTORE_PAGE_BITMAP * page_
     }
   fprintf (out_fp, "\n");
 }
+#endif /* CUBRID_DEBUG */

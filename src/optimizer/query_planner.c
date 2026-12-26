@@ -274,7 +274,6 @@ static int qo_plans_deallocated;
 static int qo_plans_malloced;
 static int qo_plans_demalloced;
 static int qo_accumulating_plans;
-static int qo_next_tmpfile;
 
 static QO_PLAN *qo_plan_free_list;
 
@@ -366,8 +365,6 @@ static double qo_get_group_ndv (QO_PLAN *, SORT_TYPE, double);
 static double qo_estimate_ndv (double N, double p, double n);
 
 static QO_PLAN *qo_top_plan_new (QO_PLAN *);
-
-static double log3 (double);
 
 static void qo_init_planvec (QO_PLANVEC *);
 static void qo_uninit_planvec (QO_PLANVEC *);
@@ -472,7 +469,6 @@ static QO_PLAN *qo_join_new (QO_INFO *, JOIN_TYPE, QO_JOINMETHOD, QO_PLAN *, QO_
 static QO_PLAN *qo_sort_new (QO_PLAN *, QO_EQCLASS *, SORT_TYPE);
 static QO_PLAN *qo_seq_scan_new (QO_INFO *, QO_NODE *);
 static QO_PLAN *qo_index_scan_new (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *, QO_SCANMETHOD, BITSET *, BITSET *);
-static int qo_has_is_not_null_term (QO_NODE * node);
 
 static bool qo_validate_index_term_notnull (QO_ENV * env, QO_INDEX_ENTRY * index_entryp, int seg_idx);
 static bool qo_validate_index_attr_notnull (QO_ENV * env, QO_INDEX_ENTRY * index_entryp, PT_NODE * col);
@@ -507,8 +503,10 @@ static PT_NODE *qo_search_isnull_key_expr (PARSER_CONTEXT * parser, PT_NODE * tr
 static PT_NODE *qo_get_col_product_ndv (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *qo_check_next_value (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *qo_check_serial_block_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+#if !defined (SA_MODE)
 static PT_NODE *qo_check_session_state_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *qo_check_serial_subquery (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+#endif /* !SA_MODE */
 static PT_NODE *qo_check_hjoin_term_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *qo_skip_subquery (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static int qo_query_serial_level (QO_ENV * env);
@@ -707,19 +705,6 @@ static double qo_rlike_selectivity (QO_ENV * env, PT_NODE * pt_expr);
 
 static INT64 qo_index_cardinality (QO_ENV * env, PT_NODE * attr);
 static INT64 qo_index_cardinality_with_dedup (QO_ENV * env, PT_NODE * attr, BITSET * seg_bitset);
-
-/*
- * log3 () -
- *   return:
- *   n(in):
- */
-static double
-log3 (double n)
-{
-  // C++11 and later: Thread-safe initialization for local static variables is guaranteed by the compiler, called "Magic Statics"
-  static double ln3_value = log (3.0);
-  return log (n) / ln3_value;
-}
 
 /*
  * qo_plan_malloc () -
@@ -7707,6 +7692,7 @@ qo_skip_subquery (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *conti
   return tree;
 }
 
+#if !defined (SA_MODE)
 /*
  * qo_check_session_state_expr () - parser_walk_tree callback looking for a session variable
  *   return:
@@ -7763,6 +7749,7 @@ qo_check_serial_subquery (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, in
 
   return tree;
 }
+#endif /* !SA_MODE */
 
 /*
  * qo_check_serial_block_expr () - parser_walk_tree callback looking for an expression of the
@@ -7859,6 +7846,7 @@ qo_check_serial_block_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, 
   return tree;
 }
 
+#if !defined (SA_MODE)
 /*
  * qo_check_serial_select_list_expr () - qo_check_serial_block_expr () for the select list
  *   return:
@@ -7883,6 +7871,7 @@ qo_check_serial_select_list_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void 
 
   return qo_check_serial_block_expr (parser, tree, arg, continue_walk);
 }
+#endif /* !SA_MODE */
 
 /*
  * qo_check_hjoin_term_expr () - qo_check_serial_block_expr () for a hash join term
@@ -11015,7 +11004,6 @@ qo_plans_init (QO_ENV * env)
   qo_plans_malloced = 0;
   qo_plans_demalloced = 0;
   qo_accumulating_plans = false /* true */ ;
-  qo_next_tmpfile = 0;
 }
 
 /*
@@ -16187,17 +16175,11 @@ qo_node_using_index_forced (QO_NODE * nodep)
 static void
 qo_generate_seq_scan (QO_INFO * infop, QO_NODE * nodep)
 {
-  int n;
   QO_PLAN *planp;
-  bool plan_created = false;
 
   planp = qo_seq_scan_new (infop, nodep);
 
-  n = qo_check_plan_on_info (infop, planp);
-  if (n)
-    {
-      plan_created = true;
-    }
+  (void) qo_check_plan_on_info (infop, planp);
 }
 
 /*
@@ -16437,69 +16419,6 @@ qo_generate_sort_limit_plan (QO_ENV * env, QO_INFO * infop, QO_PLAN * subplan)
     }
   n = qo_check_plan_on_info (infop, plan);
   return n;
-}
-
-/*
- * qo_has_is_not_null_term () - Check if whether a given node has sarg term
- *                              with not null operation
- *   return: 1 if it is found, otherwise 0
- *   node(in): pointer to QO_NODE
- */
-static int
-qo_has_is_not_null_term (QO_NODE * node)
-{
-  QO_ENV *env;
-  QO_TERM *term;
-  PT_NODE *expr;
-  int i;
-  bool found;
-
-  assert (node != NULL && node->env != NULL);
-  if (node == NULL || node->env == NULL)
-    {
-      return 0;
-    }
-
-  env = QO_NODE_ENV (node);
-  for (i = 0; i < env->nterms; i++)
-    {
-      term = QO_ENV_TERM (env, i);
-
-      /* term should belong to the given node */
-      if (!bitset_intersects (&(QO_TERM_SEGS (term)), &(QO_NODE_SEGS (node))))
-	{
-	  continue;
-	}
-
-      expr = QO_TERM_PT_EXPR (term);
-      if (!PT_IS_EXPR_NODE (expr))
-	{
-	  continue;
-	}
-
-      found = false;
-      while (expr)
-	{
-	  if (expr->info.expr.op == PT_IS_NOT_NULL)
-	    {
-	      found = true;
-	    }
-	  else if (expr->info.expr.op == PT_IS_NULL)
-	    {
-	      found = false;
-	      break;
-	    }
-
-	  expr = expr->or_next;
-	}
-
-      /* return if one of sarg term has not null operation */
-      if (found)
-	{
-	  return 1;
-	}
-    }
-  return 0;
 }
 
 /*
@@ -18692,12 +18611,11 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 static double
 qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 {
-  PT_NODE *lhs, *rhs, *multi_attr;
+  PT_NODE *lhs, *rhs;
   PRED_CLASS pc_lhs, pc_rhs;
   DB_VALUE *rhs_db_value;
   DB_VALUE *lhs_db_value;
   DB_VALUE value_buf;
-  INT64 lhs_icard, rhs_icard, icard;
   double selectivity;
 
   /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
@@ -19902,7 +19820,6 @@ qo_validate_index_term_notnull (QO_ENV * env, QO_INDEX_ENTRY * index_entryp, int
   bool term_notnull = false;	/* init */
   PT_NODE *node;
   const char *node_name;
-  QO_CLASS_INFO_ENTRY *index_class;
   int t;
   QO_TERM *termp;
   int iseg;
@@ -19911,8 +19828,6 @@ qo_validate_index_term_notnull (QO_ENV * env, QO_INDEX_ENTRY * index_entryp, int
   assert (env != NULL);
   assert (index_entryp != NULL);
   assert (index_entryp->class_ != NULL);
-
-  index_class = index_entryp->class_;
 
   /* do a check on the given key segment - it should be present in the where clause check if exists a simple
    * expression with PT_IS_NOT_NULL on that key this should not contain OR operator and the PT_IS_NOT_NULL should
@@ -20670,7 +20585,6 @@ static QO_PLAN_COMPARE_RESULT
 qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b)
 {
   QO_NODE_INDEX_ENTRY *a_ni, *b_ni;
-  QO_INDEX_ENTRY *a_ent, *b_ent;
   QO_ATTR_CUM_STATS *a_cum, *b_cum;
   int a_range, b_range;		/* num iscan range terms */
   int a_filter, b_filter;	/* num iscan filter terms */
@@ -20690,7 +20604,6 @@ qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b)
 
   /* index entry of spec 'a' */
   a_ni = a->plan_un.scan.index;
-  a_ent = (a_ni)->head;
   a_cum = &(a_ni)->cum_stats;
   assert (a_cum != NULL);
 
@@ -20706,7 +20619,6 @@ qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b)
 
   /* index entry of spec 'b' */
   b_ni = b->plan_un.scan.index;
-  b_ent = (b_ni)->head;
   b_cum = &(b_ni)->cum_stats;
   assert (b_cum != NULL);
 

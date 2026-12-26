@@ -420,7 +420,6 @@ namespace
 	if (vacuum_get_log_blockid (log_Gl.prior_info.prior_lsa.load ().pageid) <= start_block + 2)
 	  {
 	    RECDES filler {};
-	    OID dummy = OID_INITIALIZER;
 	    if (build_plain_heap_recdes (4096, filler) != NO_ERROR)
 	      {
 		std::_Exit (EXIT_SETUP_FAILED);

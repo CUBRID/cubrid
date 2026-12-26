@@ -296,7 +296,6 @@ static void pt_set_attr_list_types (PARSER_CONTEXT * parser, PT_NODE * as_attr_l
 static PT_NODE *pt_count_with_clauses (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 static int pt_resolve_dblink_server_name (PARSER_CONTEXT * parser, PT_NODE * node, char **server_owner_name);
-static int pt_resolve_dblink_check_owner_name (PARSER_CONTEXT * parser, PT_NODE * node, char **server_owner_name);
 
 static void pt_gather_dblink_colums (PARSER_CONTEXT * parser, PT_NODE * query_stmt);
 static PT_NODE *pt_dblink_remove_invisible_attrs (PARSER_CONTEXT * parser, PT_NODE * attr_list);
@@ -1892,9 +1891,6 @@ pt_check_Oracle_outerjoin (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 static PT_NODE *
 pt_clear_Oracle_outerjoin_spec_id (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_BIND_NAMES_ARG *bind_arg = (PT_BIND_NAMES_ARG *) arg;
-  SEMANTIC_CHK_INFO *sc_info;
-
   if (!node)
     {
       return node;
@@ -1903,8 +1899,6 @@ pt_clear_Oracle_outerjoin_spec_id (PARSER_CONTEXT * parser, PT_NODE * node, void
   switch (node->node_type)
     {
     case PT_NAME:
-      sc_info = bind_arg->sc_info;
-
       /* found node which is bound to the specified spec */
       if (node->node_type == PT_NAME)
 	{
@@ -6468,8 +6462,6 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
 
   if (table_name)
     {
-      PARSER_VARCHAR *var_buf = 0;
-
       /* all attr's from "SELECT * FROM" */
       rmt_tbl_cols->set_select_star ();
 
@@ -7699,9 +7691,9 @@ pt_expand_external_path (PARSER_CONTEXT * parser, PT_NODE * in_node, PT_NODE ** 
 {
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
   PT_NODE *dot, *domain, *unique_entity;
+  DB_ATTRIBUTE *attr_obj;
 #endif /* ENABLE_UNUSED_FUNCTION */
   PT_NODE *attr, *entity;
-  DB_ATTRIBUTE *attr_obj;
 
   /* if in_node is a path expr, get last attr in the in_node */
   attr = ((PT_IS_DOT_NODE (in_node)) ? in_node->info.dot.arg2 : in_node);
@@ -7715,8 +7707,8 @@ pt_expand_external_path (PARSER_CONTEXT * parser, PT_NODE * in_node, PT_NODE ** 
       entity = ((*p_entity) ? (*p_entity)->info.spec.entity_name : NULL);
       if (entity && entity->node_type == PT_NAME && entity->info.name.db_object)
 	{
-	  attr_obj = (DB_ATTRIBUTE *) db_get_attribute_force (entity->info.name.db_object, attr->info.name.original);
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
+	  attr_obj = (DB_ATTRIBUTE *) db_get_attribute_force (entity->info.name.db_object, attr->info.name.original);
 	  /* check if the last attr is TEXT type */
 	  if (attr_obj && sm_has_text_domain (attr_obj, 0))
 	    {
@@ -8287,7 +8279,6 @@ pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_
   PT_NODE *temp, *temp1, *temp2, *name;
   DB_OBJECT *db;		/* a temp for class object */
   const char *class_name = NULL;	/* a temp to extract name from class */
-  const char *obj_class_name = NULL;
   PT_NODE *e_node;
   DB_AUTH type;
   AU_FETCHMODE fetchmode;
@@ -8857,13 +8848,13 @@ pt_resolve_star (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * attr)
 	  /* expand "attr" into "attr.tdata" if the attr is TEXT */
 	  if (attr_name->type_enum == PT_TYPE_OBJECT && !PT_NAME_INFO_IS_FLAGED (attr_name, PT_NAME_INFO_EXTERNAL))
 	    {
+#if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 	      DB_ATTRIBUTE *att = NULL;
 	      PT_NODE *entity_name = spec->info.spec.entity_name;
 	      if (entity_name && entity_name->node_type == PT_NAME && entity_name->info.name.db_object)
 		{
 		  att = db_get_attribute (entity_name->info.name.db_object, attr_name->info.name.original);
 		}
-#if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 	      if (att && sm_has_text_domain (att, 0))
 		{
 		  PT_NODE *prev_entity;
@@ -13889,55 +13880,6 @@ pt_resolve_dblink_server_name (PARSER_CONTEXT * parser, PT_NODE * node, char **s
   pr_clear_value (&(values[1]));
   pr_clear_value (&(values[2]));
   pr_clear_value (&(values[3]));
-
-  return NO_ERROR;
-}
-
-static int
-pt_resolve_dblink_check_owner_name (PARSER_CONTEXT * parser, PT_NODE * node, char **server_owner_name)
-{
-  DB_VALUE value;
-  int i, error;
-
-  assert (node->node_type == PT_NAME);
-
-  db_make_null (&value);
-
-  error = get_dblink_owner_name_from_dbserver (parser, node, node->next, &value);
-  if (error != NO_ERROR)
-    {
-      // TODO: error handling
-      if (er_errid_if_has_error () != NO_ERROR)
-	{
-	  PT_ERROR (parser, node, (char *) er_msg ());
-	}
-      else if (!pt_has_error (parser))
-	{
-	  if (node->next)
-	    {
-	      PT_ERRORf3 (parser, node, "Failed to obtain server information for [%s].[%s]. error=%d",
-			  node->next->info.name.original, node->info.name.original, error);
-	    }
-	  else
-	    {
-	      PT_ERRORf2 (parser, node, "Failed to obtain server information for [%s]. error=%d",
-			  node->info.name.original, error);
-	    }
-	}
-
-      pr_clear_value (&value);
-      return error;
-    }
-
-  if (server_owner_name)
-    {
-      PARSER_VARCHAR *vc;
-      char *ownername = (char *) db_get_string (&value);
-      vc = pt_append_nulstring (parser, NULL, ownername);
-      *server_owner_name = (char *) vc->bytes;
-    }
-
-  pr_clear_value (&value);
 
   return NO_ERROR;
 }

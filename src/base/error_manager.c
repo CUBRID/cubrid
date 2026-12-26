@@ -291,7 +291,9 @@ static FILE *er_Msglog_fh = NULL;
 
 /* Error log message file related */
 #define ER_ACCESS_LOG_FILE_SUFFIX ".access"
+#if defined (SERVER_MODE) || defined (SA_MODE)
 static char er_Accesslog_filename_buff[PATH_MAX];
+#endif
 static const char *er_Accesslog_filename = NULL;
 static FILE *er_Accesslog_fh = NULL;
 
@@ -321,7 +323,7 @@ static int er_Print_to_console = ER_DO_NOT_PRINT;
  * multithreaded client processes which start+end database (and error module) in a loop, may need to log errors on
  * other threads (while error module is stopped); this flag prevents assertion failure of error module initialization
 *  for such case */
-#if defined (CS_MODE)
+#if defined (CS_MODE) && !defined (NDEBUG)
 static bool er_Ignore_uninit = false;
 #endif
 
@@ -1173,7 +1175,6 @@ er_file_backup (FILE * fp, const char *path)
 void
 er_file_create_link_to_current_log_file (const char *log_file_path, const char *suffix)
 {
-  FILE *fp;
   char link_path[PATH_MAX];
   char link_dir_path[PATH_MAX];
   const char *db_name;
@@ -1745,19 +1746,25 @@ er_log (int err_id)
   int ret;
   char more_info[CUB_MAXHOSTNAMELEN + PATH_MAX + 64];
   const char *log_file_name;
+#if !defined (WINDOWS) && defined (SERVER_MODE)
   const char *log_file_suffix;
+#endif
   FILE **log_fh;
 
   if (er_Accesslog_filename != NULL && err_id == ER_BO_CLIENT_CONNECTED)
     {
       log_file_name = er_Accesslog_filename;
+#if !defined (WINDOWS) && defined (SERVER_MODE)
       log_file_suffix = ER_ACCESS_LOG_FILE_SUFFIX;
+#endif
       log_fh = &er_Accesslog_fh;
     }
   else
     {
       log_file_name = er_Msglog_filename;
+#if !defined (WINDOWS) && defined (SERVER_MODE)
       log_file_suffix = ER_MSG_LOG_FILE_SUFFIX;
+#endif
       log_fh = &er_Msglog_fh;
     }
 
@@ -3905,7 +3912,11 @@ er_is_error_severity (er_severity severity)
 void
 er_set_ignore_uninit (bool ignore)
 {
+#if !defined (NDEBUG)
   er_Ignore_uninit = ignore;
+#else
+  (void) ignore;
+#endif
 }
 #endif
 

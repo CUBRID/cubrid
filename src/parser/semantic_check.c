@@ -121,10 +121,10 @@ static PT_NODE *pt_to_compatible_cast (PARSER_CONTEXT * parser, PT_NODE * node, 
 static void pt_get_compatible_info_from_node (const PT_NODE * att, SEMAN_COMPATIBLE_INFO * cinfo);
 static PT_NODE *pt_get_common_type_for_union (PARSER_CONTEXT * parser, PT_NODE * att1, PT_NODE * att2,
 					      SEMAN_COMPATIBLE_INFO * cinfo, int idx, bool * need_cast);
+#if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 static PT_NODE *pt_append_statements_on_add_attribute (PARSER_CONTEXT * parser, PT_NODE * statement_list,
 						       PT_NODE * stmt_node, const char *class_name,
 						       const char *attr_name, PT_NODE * attr);
-#if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 static PT_NODE *pt_append_statements_on_change_default (PARSER_CONTEXT * parser, PT_NODE * statement_list,
 							PT_NODE * stmt_node, const char *class_name,
 							const char *attr_name, PT_NODE * value);
@@ -216,9 +216,6 @@ static int db_value_list_find (const DB_VALUE_PLIST * phead, const DB_VALUE * va
 static int db_value_list_finddel (DB_VALUE_PLIST ** phead, DB_VALUE * val);
 static void pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bool has_host_var);
 static bool pt_attr_refers_to_self (PARSER_CONTEXT * parser, PT_NODE * attr, const char *self);
-static bool pt_is_compatible_type (const PT_TYPE_ENUM arg1_type, const PT_TYPE_ENUM arg2_type);
-static PT_UNION_COMPATIBLE pt_check_vclass_attr_qspec_compatible (PARSER_CONTEXT * parser, PT_NODE * attr,
-								  PT_NODE * col);
 static PT_NODE *pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, const char *self,
 					    const bool do_semantic_check, PT_NODE ** reached);
 static PT_NODE *pt_type_cast_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs);
@@ -2733,11 +2730,7 @@ pt_is_compatible_without_cast (PARSER_CONTEXT * parser, SEMAN_COMPATIBLE_INFO * 
     {
       if (src->data_type != NULL && src->data_type->info.data_type.collation_id != dest_sci->coll_infer.coll_id)
 	{
-	  INTL_CODESET att_cs;
-
-	  att_cs = (INTL_CODESET) src->data_type->info.data_type.units;
-
-	  if (!INTL_CAN_COERCE_CS (att_cs, dest_sci->coll_infer.codeset))
+	  if (!INTL_CAN_COERCE_CS ((INTL_CODESET) src->data_type->info.data_type.units, dest_sci->coll_infer.codeset))
 	    {
 	      *is_cast_allowed = false;
 	    }
@@ -3003,12 +2996,8 @@ static PT_NODE *
 pt_get_common_type_for_union (PARSER_CONTEXT * parser, PT_NODE * att1, PT_NODE * att2, SEMAN_COMPATIBLE_INFO * cinfo,
 			      int idx, bool * need_cast)
 {
-  PT_NODE *dt1, *dt2;
   PT_TYPE_ENUM common_type;
   bool is_compatible = false;
-
-  dt1 = att1->data_type;
-  dt2 = att2->data_type;
 
   if ((att1->type_enum == PT_TYPE_NULL) != (att2->type_enum == PT_TYPE_NULL))
     {
@@ -4380,7 +4369,9 @@ pt_resolve_default_external (PARSER_CONTEXT * parser, PT_NODE * alter)
   PT_NODE *a, *v;
   PT_NODE *entity_name;
   DB_OBJECT *class_;
+#if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
   DB_ATTRIBUTE *attr;
+#endif /* ENABLE_UNUSED_FUNCTION */
   const char *class_name;
 
   attr_name_list = alter->info.alter.alter_clause.ch_attr_def.attr_name_list;
@@ -4393,8 +4384,8 @@ pt_resolve_default_external (PARSER_CONTEXT * parser, PT_NODE * alter)
       stmt_list = alter->info.alter.internal_stmts;
       for (a = attr_name_list, v = data_default_list; a != NULL && v != NULL; a = a->next, v = v->next)
 	{
-	  attr = db_get_attribute (class_, a->info.name.original);
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
+	  attr = db_get_attribute (class_, a->info.name.original);
 	  if (attr && sm_has_text_domain (attr, 0))
 	    {
 	      stmt_list =
@@ -8498,77 +8489,6 @@ pt_attr_refers_to_self (PARSER_CONTEXT * parser, PT_NODE * attr, const char *sel
 }
 
 /*
- * pt_is_compatible_type () -
- *   return:  true on compatible type
- *   arg1_type(in):
- *   arg2_type(in):
- */
-static bool
-pt_is_compatible_type (const PT_TYPE_ENUM arg1_type, const PT_TYPE_ENUM arg2_type)
-{
-  bool is_compatible = false;
-  if (arg1_type == arg2_type)
-    {
-      is_compatible = true;
-    }
-  else
-    switch (arg1_type)
-      {
-      case PT_TYPE_SMALLINT:
-      case PT_TYPE_INTEGER:
-      case PT_TYPE_BIGINT:
-      case PT_TYPE_FLOAT:
-      case PT_TYPE_DOUBLE:
-      case PT_TYPE_NUMERIC:
-      case PT_TYPE_MONETARY:
-	switch (arg2_type)
-	  {
-	  case PT_TYPE_SMALLINT:
-	  case PT_TYPE_INTEGER:
-	  case PT_TYPE_BIGINT:
-	  case PT_TYPE_FLOAT:
-	  case PT_TYPE_DOUBLE:
-	  case PT_TYPE_NUMERIC:
-	  case PT_TYPE_MONETARY:
-	  case PT_TYPE_LOGICAL:	/* logical is compatible with these types */
-	    is_compatible = true;
-	    break;
-	  default:
-	    break;
-	  }
-	break;
-      case PT_TYPE_CHAR:
-      case PT_TYPE_VARCHAR:
-	switch (arg2_type)
-	  {
-	  case PT_TYPE_CHAR:
-	  case PT_TYPE_VARCHAR:
-	    is_compatible = true;
-	    break;
-	  default:
-	    break;
-	  }
-	break;
-      case PT_TYPE_BIT:
-      case PT_TYPE_VARBIT:
-	switch (arg2_type)
-	  {
-	  case PT_TYPE_BIT:
-	  case PT_TYPE_VARBIT:
-	    is_compatible = true;
-	    break;
-	  default:
-	    break;
-	  }
-	break;
-      default:
-	break;
-      }
-
-  return is_compatible;
-}
-
-/*
  * pt_check_vclass_union_spec () -
  *   return:
  *   parser(in):
@@ -9845,8 +9765,8 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	    {
 	      bool has_cache_hint = false;
 
-	      (void *) parser_walk_tree (parser, select, pt_check_query_cache_in_create_entity, &has_cache_hint, NULL,
-					 NULL);
+	      (void) parser_walk_tree (parser, select, pt_check_query_cache_in_create_entity, &has_cache_hint, NULL,
+				       NULL);
 
 	      if (has_cache_hint)
 		{
@@ -10796,10 +10716,6 @@ pt_check_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   int error = NO_ERROR;
   PT_NODE *param = NULL;
-  PT_NODE *default_value_node = NULL;
-  PT_NODE *default_value = NULL;
-  PT_NODE *initial_def_val = NULL;
-  int param_count = 0;
   bool has_default_value = false;
   bool is_plcsql = (node->info.sp.body->info.sp_body.lang == SP_LANG_PLCSQL);
 
@@ -17527,6 +17443,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 
 		  /* sorting node should be either an existing select node or an hidden column added by system */
 		  assert (n <= select_list_len || col->flag.is_hidden_column);
+		  (void) select_list_len;
 
 		  if (col->node_type == PT_EXPR && col->info.expr.op == PT_ORDERBY_NUM)
 		    {
@@ -20013,13 +19930,11 @@ pt_check_filter_index_expr (PARSER_CONTEXT * parser, PT_NODE * atts, PT_NODE * n
       PT_NODE *attr = NULL, *p_nam = NULL;
       SM_CLASS *smclass = NULL;
       SM_ATTRIBUTE *smatt = NULL;
-      int i;
       bool has_not_null_constraint;
 
       /* search for null constraints */
-      i = 0;
       has_not_null_constraint = false;
-      for (attr = info.atts; attr != NULL && has_not_null_constraint == false; attr = attr->next, i++)
+      for (attr = info.atts; attr != NULL && has_not_null_constraint == false; attr = attr->next)
 	{
 	  if (attr->node_type == PT_SORT_SPEC)
 	    {

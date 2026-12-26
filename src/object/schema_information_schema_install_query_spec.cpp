@@ -55,6 +55,7 @@ sm_define_view_column_privileges_spec (void)
     CT_DUAL_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -218,6 +219,7 @@ sm_define_view_columns_spec (void)
     CT_INDEX_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -263,6 +265,7 @@ sm_define_view_domains_spec (void)
     CT_DUAL_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -298,6 +301,7 @@ sm_define_view_foreign_servers_spec (void)
     CT_SERVER_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -345,6 +349,7 @@ sm_define_view_key_column_usage_spec (void)
     CT_INDEXKEY_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -401,6 +406,7 @@ sm_define_view_parameters_spec (void)
     CT_DATATYPE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -453,6 +459,7 @@ sm_define_view_partitions_spec (void)
     CT_CLASS_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -505,6 +512,7 @@ sm_define_view_referential_constraints_spec (void)
     CT_INDEX_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -541,6 +549,7 @@ sm_define_view_routine_privileges_spec (void)
     DB_OBJECT_PROCEDURE);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -645,6 +654,7 @@ sm_define_view_routines_spec (void)
     CT_CHARSET_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -681,6 +691,7 @@ sm_define_view_schemata_spec (void)
     CT_CHARSET_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -715,6 +726,7 @@ sm_define_view_sensitivity_labels_spec (void)
     DB_OBJECT_SENSITIVITY_LABEL);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -755,6 +767,7 @@ sm_define_view_sequences_spec (void)
     CT_SERIAL_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -816,6 +829,7 @@ sm_define_view_statistics_spec (void)
     CT_ATTRIBUTE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -848,6 +862,7 @@ sm_define_view_synonyms_spec (void)
     CT_SYNONYM_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -884,6 +899,7 @@ sm_define_view_table_constraints_spec (void)
     CT_INDEX_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -917,6 +933,7 @@ sm_define_view_table_privileges_spec (void)
     DB_OBJECT_CLASS);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -995,6 +1012,7 @@ sm_define_view_tables_spec (void)
     CT_SERIAL_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1069,6 +1087,7 @@ sm_define_view_triggers_spec (void)
     TR_EVENT_UPDATE, TR_EVENT_STATEMENT_INSERT);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1107,6 +1126,7 @@ sm_define_view_views_spec (void)
     CT_QUERYSPEC_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }

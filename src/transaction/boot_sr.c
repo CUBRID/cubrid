@@ -224,8 +224,6 @@ STATIC_INLINE int boot_db_parm_update_heap (THREAD_ENTRY * thread_p) __attribute
 
 static int boot_after_copydb (THREAD_ENTRY * thread_p);
 
-static int boot_generate_tde_keys (THREAD_ENTRY * thread_p);
-
 /*
  * bo_server) -set server's status, UP or DOWN
  *   return: void
@@ -2147,6 +2145,7 @@ boot_memory_trim_execute (void)
 #endif /* SERVER_MODE */
 // *INDENT-ON*
 
+#if defined (SERVER_MODE)
 /*
  * boot_tune_memory_allocator () - CBRD-28844: bound the malloc arenas by malloc_arena_max
  *
@@ -2160,15 +2159,16 @@ boot_memory_trim_execute (void)
 static void
 boot_tune_memory_allocator (void)
 {
-#if defined (SERVER_MODE) && defined (__GLIBC__)
+#if defined (__GLIBC__)
   int arena_max = prm_get_integer_value (PRM_ID_MALLOC_ARENA_MAX);
 
   if (arena_max > 0)
     {
       (void) mallopt (M_ARENA_MAX, arena_max);
     }
-#endif /* SERVER_MODE && __GLIBC__ */
+#endif /* __GLIBC__ */
 }
+#endif /* SERVER_MODE */
 
 /*
  * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, which every
@@ -2256,7 +2256,6 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
   char db_lang[LANG_MAX_LANGNAME + 1];
   char timezone_checksum[32 + 1];
   const TZ_DATA *tzd;
-  char *mk_path;
 
   /* language data is loaded in context of server */
   if (lang_init () != NO_ERROR)
@@ -3631,8 +3630,8 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
   int tran_index;
   std::string db_user_save;
   char db_user_upper[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
-  bool skip_vacuum = false;
 #if defined(SA_MODE)
+  bool skip_vacuum = false;
   std::string adm_prg_file_name;
   CHECK_ARGS check_coll_and_timezone = { true, true };
 #endif /* SA_MODE */
@@ -5403,7 +5402,6 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
   VOLID db_volid = NULL_VOLID;
   RECDES recdes;
   int error_code;
-  DBDEF_VOL_EXT_INFO ext_info;
   HEAP_OPERATION_CONTEXT heapop_context;
 
   assert (client_credential != NULL);
@@ -5441,13 +5439,6 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
     {
       goto error;
     }
-
-  ext_info.name = boot_Db_full_name;
-  ext_info.comments = db_comments;
-  ext_info.max_npages = db_npages;
-  ext_info.max_writesize_in_sec = 0;
-  ext_info.purpose = DB_PERMANENT_DATA_PURPOSE;
-  ext_info.extend_npages = db_npages;
 
   /* Create double write buffer if not already created. DWB creation must be done before first volume.
    * DWB file is created on log_path.

@@ -1045,8 +1045,8 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
 
   /* for parallel sort */
   BTSORT_PARAM *px_sort_param = NULL;
-  bool px_runs_handed_over = false;
 #if defined(SERVER_MODE)
+  bool px_runs_handed_over = false;
   pthread_mutex_t px_mtx;	/* px_status mutex */
   pthread_cond_t complete_cond;	/* complete condition */
 #endif
@@ -1473,12 +1473,7 @@ btsort_inphase_sort (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, BTSORT_
   const char *sorted_rec;	/* from next () */
   int room;			/* bytes writable at rec_ptr */
   BTSORT_REC_HEADER *header;
-  int i;
   int error = NO_ERROR;
-
-#if defined (SERVER_MODE)
-  int rv = NO_ERROR;
-#endif /* SERVER_MODE */
 
   /* the current page of every temp file starts at 0 */
   cur_page = (int *) calloc ((size_t) sort_param->half_files, sizeof (int));
@@ -3565,6 +3560,7 @@ btsort_merge_run_for_parallel_index_leaf_build (THREAD_ENTRY * thread_p, BTSORT_
    * btree_sort() does -- xbtree_load_index attaches it to the outer transaction once the tree is fully
    * built. */
   assert (!bt_load_parallel_enabled (load_args_p));
+  (void) load_args_p;
   log_sysop_start (thread_p);
   if (btree_create_file
       (thread_p, &sort_args_p->class_ids[0], sort_args_p->attr_ids[0], sort_args_p->btid->sys_btid) != NO_ERROR)
@@ -4077,7 +4073,10 @@ btsort_px_select_splitters (THREAD_ENTRY * thread_p, VFID * run_temp, const int 
   /* Pass 2 -- boundary emission.  Invariant m + F <= B reserves budget so every forced boundary is emitted
    * (no silent partial isolation); every group's mass is attributed exactly once regardless of emission. */
   {
-    int last_j = -1, F = used, attributed = 0, S = parallel_num - n_iso;
+#if !defined (NDEBUG)
+    int last_j = -1;
+#endif /* !NDEBUG */
+    int F = used, attributed = 0, S = parallel_num - n_iso;
     INT64 M = W - iso_mass, acc = 0, consumed = 0;
 
     for (int j = 1; j < k; j++)
@@ -4110,7 +4109,9 @@ btsort_px_select_splitters (THREAD_ENTRY * thread_p, VFID * run_temp, const int 
 	splitters[m] = cand[grp[j].cand_idx].key;	/* struct move -- source is never referenced again */
 	cand[grp[j].cand_idx].moved = true;
 	m++;
+#if !defined (NDEBUG)
 	last_j = j;
+#endif /* !NDEBUG */
 	if (take_f)
 	  {
 	    F--;
@@ -4132,6 +4133,8 @@ btsort_px_select_splitters (THREAD_ENTRY * thread_p, VFID * run_temp, const int 
     assert (m <= B);
     assert (attributed == k);	/* every group attributed exactly once */
     assert (consumed + acc + (iso[k - 1] ? 0 : grp[k - 1].weight) + iso_mass == W);	/* mass conservation */
+    (void) attributed;
+    (void) consumed;
   }
 
   /* m == 0 (no usable splitter: every sampled candidate fell into one key group) -> caller demotes to the legacy

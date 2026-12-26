@@ -1620,8 +1620,6 @@ end:
 static char *
 xts_process_sub_xasl_id (char *ptr, const XASL_ID * sub_xasl_id)
 {
-  int i;
-
   ptr = or_pack_sha1 (ptr, &sub_xasl_id->sha1);
 
   OR_PUT_INT (ptr, sub_xasl_id->cache_flag);
@@ -1637,9 +1635,8 @@ xts_process_sub_xasl_id (char *ptr, const XASL_ID * sub_xasl_id)
 static int
 xts_save_sub_xasl_id (const XASL_ID * sub_xasl_id)
 {
-  int offset, i;
+  int offset;
   int size;
-  char *ptr;
 
   OR_ALIGNED_BUF (sizeof (*sub_xasl_id)) a_buf;
   char *buf = OR_ALIGNED_BUF_START (a_buf);

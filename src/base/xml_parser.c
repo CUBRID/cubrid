@@ -1003,7 +1003,6 @@ xml_destroy_parser (void *data)
 XML_PARSER_DATA *
 xml_create_subparser (XML_PARSER_DATA * pd, char *new_file)
 {
-  XML_Parser p = NULL;
   XML_PARSER_DATA *new_pd = NULL;
   bool is_success = true;
 
@@ -1024,7 +1023,7 @@ xml_create_subparser (XML_PARSER_DATA * pd, char *new_file)
   memset (new_pd, 0, sizeof (XML_PARSER_DATA));
   new_pd->ud = pd->ud;
 
-  p = xml_init_parser_common (new_pd, new_file, pd->encoding);
+  (void) xml_init_parser_common (new_pd, new_file, pd->encoding);
   if (new_pd->xml_error != XML_CUB_NO_ERROR)
     {
       pd->xml_error = new_pd->xml_error;

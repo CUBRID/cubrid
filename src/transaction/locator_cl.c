@@ -162,7 +162,9 @@ static bool locator_mem_has_lob_upload (SM_CLASS * class_, MOBJ object);
 static void locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument);
 static void locator_keep_mops (MOP mop, MOBJ object, void *kmops);
 static int locator_instance_decache (MOP mop, void *ignore);
+#if defined (ENABLE_UNUSED_FUNCTION)
 static int locator_save_nested_mops (LC_LOCKSET * lockset, void *save_mops);
+#endif
 static LC_FIND_CLASSNAME locator_find_class_by_oid (MOP * class_mop, const char *classname, OID * class_oid, LOCK lock);
 static LIST_MOPS *locator_fun_get_all_mops (MOP class_mop, DB_FETCH_MODE purpose, int (*fun) (MOBJ class_obj),
 					    LC_FETCH_VERSION_TYPE * force_fetch_version_type);
@@ -2912,6 +2914,7 @@ locator_get_all_class_mops (DB_FETCH_MODE purpose, int (*fun) (MOBJ class_obj))
   return locator_fun_get_all_mops (sm_Root_class_mop, purpose, fun, NULL);
 }
 
+#if defined (ENABLE_UNUSED_FUNCTION)
 /*
  * locator_save_nested_mops () - Construct list of nested references
  *
@@ -2954,7 +2957,6 @@ locator_save_nested_mops (LC_LOCKSET * lockset, void *save_mops)
   return NO_ERROR;
 }
 
-#if defined (ENABLE_UNUSED_FUNCTION)
 /*
  * locator_get_all_nested_mops () - Get all nested mops of the given mop object
  *

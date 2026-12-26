@@ -138,10 +138,12 @@ static const char *boot_Client_no_user_string = "(nouser)";
 static const char *boot_Client_id_unknown_string = "(unknown)";
 
 static char boot_Client_id_buffer[L_cuserid + 1];
+#if defined(SA_MODE)
 static char boot_Db_path_buf[PATH_MAX];
 static char boot_Log_path_buf[PATH_MAX];
 static char boot_Lob_path_buf[PATH_MAX];
 static char boot_Db_host_buf[CUB_MAXHOSTNAMELEN + 1];
+#endif /* SA_MODE */
 
 /* Volume assigned for new files/objects (e.g., heap files) */
 VOLID boot_User_volid = 0;	/* todo: boot_User_volid looks deprecated */
@@ -152,7 +154,9 @@ char boot_Host_connected[CUB_MAXHOSTNAMELEN] = "";
 char boot_Host_name[CUB_MAXHOSTNAMELEN] = "";
 char boot_Ip_address[16] = { 0 };
 
+#if defined(SA_MODE)
 static char boot_Volume_label[PATH_MAX] = " ";
+#endif /* SA_MODE */
 static bool boot_Is_client_all_final = true;
 #if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 /* true while the current thread holds a sub-client started by boot_restart_client_sub () */
@@ -162,7 +166,9 @@ static bool boot_Set_client_at_exit = false;
 static int boot_Process_id = -1;
 
 static int boot_client (int tran_index, int lock_wait, TRAN_ISOLATION tran_isolation);
+#if defined(SA_MODE)
 static int install_system_metadata (void);
+#endif /* SA_MODE */
 static void boot_shutdown_client_at_exit (void);
 static int boot_shutdown_client_internal (bool is_er_final, bool finalize_modules);
 static bool boot_finish_client_transaction (void);
@@ -192,10 +198,14 @@ static void boot_restart_failure_cleanup (DB_INFO * db,
 					  bool dl_initialized,
 #endif
 					  bool is_createdb);
+#if defined(CS_MODE)
 static int boot_connect_to_server (BOOT_CLIENT_CREDENTIAL * client_credential, DB_INFO * db);
+#endif /* CS_MODE */
 
+#if defined(SA_MODE)
 static int boot_check_and_fill_db_path_info (BOOT_CLIENT_CREDENTIAL * client_credential,
 					     BOOT_DB_PATH_INFO * db_path_info);
+#endif /* SA_MODE */
 static void boot_check_and_fill_connection_info (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_createdb);
 static DB_INFO *boot_build_db_info (BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH_INFO * db_path_info,
 				    int *ret_error_code);
@@ -228,6 +238,7 @@ boot_client (int tran_index, int lock_wait, TRAN_ISOLATION tran_isolation)
   return NO_ERROR;
 }
 
+#if defined(SA_MODE)
 static int
 install_system_metadata (void)
 {
@@ -258,7 +269,7 @@ install_system_metadata (void)
 
   return error;
 }
-
+#endif /* SA_MODE */
 
 static int
 boot_client_common (BOOT_CLIENT_CREDENTIAL * client_credential, const char *lang_charset, bool is_createdb)
@@ -393,6 +404,7 @@ boot_client_common (BOOT_CLIENT_CREDENTIAL * client_credential, const char *lang
   return NO_ERROR;
 }
 
+#if defined(SA_MODE)
 static int
 boot_check_and_fill_db_path_info (BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH_INFO * db_path_info)
 {
@@ -464,6 +476,7 @@ boot_check_and_fill_db_path_info (BOOT_CLIENT_CREDENTIAL * client_credential, BO
 
   return NO_ERROR;
 }
+#endif /* SA_MODE */
 
 static void
 boot_check_and_fill_connection_info (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_createdb)
@@ -721,7 +734,6 @@ boot_connect_to_server (BOOT_CLIENT_CREDENTIAL * client_credential, DB_INFO * db
 {
   int error_code = NO_ERROR;
   int i, optional_cap;
-  char *ha_node_list = NULL;
   bool check_capabilities;
   bool skip_preferred_hosts = false;
   bool skip_db_info = false;

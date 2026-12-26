@@ -90,8 +90,7 @@ namespace cubload
   // class_entry
   class_entry::class_entry (std::string &class_name, OID &class_oid, class_id clsid,
 			    std::vector<const attribute *> &attributes, const OID &first_partition_oid)
-    : m_clsid (clsid)
-    , m_class_oid (class_oid)
+    : m_class_oid (class_oid)
     , m_first_partition_oid (first_partition_oid)
     , m_class_name (std::move (class_name))
     , m_attributes (attributes.size ())
@@ -101,8 +100,7 @@ namespace cubload
   }
 
   class_entry::class_entry (std::string &class_name, class_id clsid, bool is_ignored)
-    : m_clsid (clsid)
-    , m_class_oid (OID_INITIALIZER)
+    : m_class_oid (OID_INITIALIZER)
     , m_first_partition_oid (OID_INITIALIZER)
     , m_class_name (class_name)
     , m_is_ignored (is_ignored)

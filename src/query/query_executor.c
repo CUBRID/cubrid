@@ -3446,7 +3446,6 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
   int pg_cnt;
   int query_save_state;
   unsigned int decache_clone_flag = 0;
-  XASL_STATUS status;
   pg_cnt = 0;
   if (xasl == NULL)
     {
@@ -7500,7 +7499,6 @@ static int
 qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_MTABLE * t,
 			  QFILE_LIST_ID * partials, UINT64 limit, INT64 * n_read, bool * over)
 {
-  VAL_DESCR *vd = &rd->xasl_state->vd;
   QFILE_LIST_SCAN_ID scan;
   QFILE_TUPLE_RECORD tpl = QFILE_TUPLE_RECORD_INITIALIZER;
   SCAN_CODE sc;
@@ -9197,6 +9195,7 @@ qexec_gby_merge_leaf_collapse (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * jo
 				   job->to_sort_partials);
 }
 
+#if defined (SERVER_MODE)
 /*
  * qexec_gby_sort_takes_workers () - whether the GROUP BY sort of a list asks for workers
  *   return: true when the sort would run in parallel, as far as the sizes decide it
@@ -9210,7 +9209,6 @@ qexec_gby_merge_leaf_collapse (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * jo
 static bool
 qexec_gby_sort_takes_workers (const QFILE_LIST_ID * list, int parallelism)
 {
-#if defined (SERVER_MODE)
   int degree;
 
   if (list == NULL || list->tuple_cnt == 0)
@@ -9220,10 +9218,8 @@ qexec_gby_sort_takes_workers (const QFILE_LIST_ID * list, int parallelism)
   degree = (int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::SORT,
 							  (UINT64) list->page_cnt, parallelism);
   return degree >= 2 && list->tuple_cnt >= degree && list->page_cnt >= degree;
-#else /* SERVER_MODE */
-  return false;
-#endif /* SERVER_MODE */
 }
+#endif /* SERVER_MODE */
 
 /*
  * qexec_gby_hash_merge () - finish a hash GROUP BY's leftovers by hashing them (see above)
@@ -12509,13 +12505,17 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
       {
 	/* open a list file scan */
 	QFILE_LIST_ID *list_id = NULL;
+#if SERVER_MODE && !WINDOWS
 	bool is_connect_by_list = false;
+#endif
 
 	if (ACCESS_SPEC_XASL_NODE (curr_spec) && ACCESS_SPEC_XASL_NODE (curr_spec)->spec_list == curr_spec)
 	  {
 	    /* if XASL of access spec for list scan is itself then this is for HQ */
 	    list_id = ACCESS_SPEC_CONNECT_BY_LIST_ID (curr_spec);
+#if SERVER_MODE && !WINDOWS
 	    is_connect_by_list = true;
+#endif
 	  }
 	else
 	  {
@@ -15243,7 +15243,7 @@ qexec_execute_scan_row_body (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   int qualified;
   SCAN_OPERATION_TYPE scan_operation_type;
   int memoize_err_code;
-  bool memoize_success = true, memoize_key_ended, memoize_put_success;
+  bool memoize_success = true, memoize_put_success;
   bool memoize_held = false;
   QEXEC_SQ_BATCH *sq = (may_hold && xasl->nl_batch != NULL) ? xasl->nl_batch->sq : NULL;
 
@@ -17554,7 +17554,9 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 	  {
 	  case ACCESS_METHOD_SEQUENTIAL:
 	    {
+#if SERVER_MODE && !WINDOWS
 	      QUERY_ID query_id = spec->s_id.vd->xasl_state->query_id;
+#endif
 	      HEAP_SCAN_ID *hsidp = &spec->s_id.s.hsid;
 	      const FILE_FTAB_COLLECTOR *page_list;
 	      int num_data_pages;
@@ -22167,6 +22169,7 @@ scan_targets:
 
 			  (void) FI_TEST_ARG (thread_p, FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD, &hold_seconds,
 					      FI_INIT_STATE);
+			  (void) hold_seconds;
 			}
 		      error = heap_attrinfo_read_dbvalues (thread_p, oid, &recdes, &crt_del_lobfile_info->attr_info);
 		      if (error != NO_ERROR)
@@ -27663,7 +27666,9 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
   ACCESS_SPEC_TYPE *spec_ptr[2];
   ACCESS_SPEC_TYPE *specp;
   XASL_SCAN_FNC_PTR func_vector = (XASL_SCAN_FNC_PTR) NULL;
+#if defined (ENABLE_COMPOSITE_LOCK)
   int multi_upddel = false;
+#endif /* defined (ENABLE_COMPOSITE_LOCK) */
   QFILE_LIST_MERGE_INFO *merge_infop;
   XASL_NODE *outer_xasl = NULL, *inner_xasl = NULL;
   XASL_NODE *fixed_scan_xasl = NULL;
@@ -27938,8 +27943,6 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 
       if (xasl->type == BUILDLIST_PROC)
 	{
-	  AGGREGATE_TYPE *agg_p;
-
 	  /* prepare hash table for aggregate evaluation */
 	  if (xasl->proc.buildlist.g_hash_eligible)
 	    {
@@ -27986,8 +27989,8 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	    }
 	}
 
-      multi_upddel = QEXEC_IS_MULTI_TABLE_UPDATE_DELETE (xasl);
 #if defined (ENABLE_COMPOSITE_LOCK)
+      multi_upddel = QEXEC_IS_MULTI_TABLE_UPDATE_DELETE (xasl);
       if (COMPOSITE_LOCK (xasl->scan_op_type) || multi_upddel)
 	{
 	  if (lock_initialize_composite_lock (thread_p, &xasl->composite_lock) != NO_ERROR)
@@ -40074,7 +40077,7 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
 	  min = ordered_names[i];
 	  for (j = i + 1; j < count_names; j++)
 	    {
-	      if (strcmp (ordered_names[i], ordered_names[j]) > 0)
+	      if (strcmp (min, ordered_names[j]) > 0)
 		{
 		  min = ordered_names[j];
 		  idx_min = j;

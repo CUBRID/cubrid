@@ -102,11 +102,15 @@ extern bool tran_is_in_no_reply_callback (void);
 #endif
 
 #if !defined (SERVER_MODE)
+inline int
+css_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(b) 0
+#define pthread_mutex_lock(b) css_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* !SERVER_MODE */
 
 #define INITIAL_IP_NUM 16
@@ -115,7 +119,6 @@ static int rv;
 typedef char *caddr_t;
 #endif /* WINDOWS */
 
-static const int CSS_TCP_MIN_NUM_RETRIES = 3;
 #define CSS_TRUNCATE_BUFFER_SIZE    512
 
 #if !defined (SERVER_MODE)
@@ -143,7 +146,9 @@ static char css_Vector_buffer[CSS_VECTOR_SIZE];
 #endif /* SERVER_MODE */
 #endif /* WINDOWS */
 
+#if !defined(SERVER_MODE) || defined(WINDOWS)
 static int css_sprintf_conn_infoids (SOCKET fd, char *client_user_name, char *client_host_name, int *client_pid);
+#endif /* !SERVER_MODE || WINDOWS */
 static int css_send_io_vector (CSS_CONN_ENTRY *conn, struct iovec *vec_p, ssize_t total_len, int vector_length,
 			       int timeout);
 
@@ -170,9 +175,9 @@ static int css_make_access_status_exist_user (THREAD_ENTRY *thread_p, OID *class
 
 static LAST_ACCESS_STATUS *css_get_access_status_with_name (LAST_ACCESS_STATUS **access_status_array, int num_user,
     const char *user_name);
-static LAST_ACCESS_STATUS *css_get_unused_access_status (LAST_ACCESS_STATUS **access_status_array, int num_user);
 
 #if defined (SERVER_MODE)
+static LAST_ACCESS_STATUS *css_get_unused_access_status (LAST_ACCESS_STATUS **access_status_array, int num_user);
 static int css_send_request_with_data_buffer (CSS_CONN_ENTRY *conn, int request, unsigned short *request_id,
     const char *arg_buffer, int arg_size, char *reply_buffer, int reply_size);
 #endif
@@ -2602,6 +2607,7 @@ css_get_access_status_with_name (LAST_ACCESS_STATUS **access_status_array, int n
   return access_status;
 }
 
+#if defined (SERVER_MODE)
 /*
  * css_get_unused_access_status () - return unused access status from array
  *   return: address of found access status or NULL
@@ -2633,6 +2639,7 @@ css_get_unused_access_status (LAST_ACCESS_STATUS **access_status_array, int num_
 
   return access_status;
 }
+#endif /* SERVER_MODE */
 #endif /* CS_MODE */
 
 int

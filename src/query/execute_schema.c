@@ -486,7 +486,6 @@ static void do_supplemental_create_select_index (PARSER_CONTEXT * parser, PT_NOD
 
 static int do_set_auto_increment (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, const char *attr_name,
 				  PT_NODE * attribute, SM_ATTRIBUTE ** attr);
-static int do_find_auto_increment_serial (MOP * auto_increment_obj, const char *class_name, const char *attr_name);
 static int do_check_fk_constraints_internal (DB_CTMPL * ctemplate, PT_NODE * constraints, bool is_partitioned);
 
 static int get_index_type_qualifiers (MOP obj, bool * is_reverse, bool * is_unique, const char *index_name);
@@ -689,13 +688,7 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 #endif
       {
 	SM_CLASS *class_ = ctemplate->current;
-	SM_ATTRIBUTE *attr;
-	int new_att_count = 0;
 	int old_att_count = class_->att_count;
-	int type_id = 0;
-	int lob_attrid_arr_length = 0;
-	int *lob_alloc_attrid_arr = NULL;
-	int lob_local_attrid_arr[2];
 
 	error = tran_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
 	if (error == NO_ERROR)
@@ -1846,6 +1839,7 @@ do_alter_clause_rename_entity (PARSER_CONTEXT * const parser, PT_NODE * const al
   PT_NODE *tmp_clause = NULL;
 
   assert (alter_code == PT_RENAME_ENTITY);
+  (void) alter_code;
   assert (alter->info.alter.super.resolution_list == NULL);
 
   const char *old_qualifier_name = pt_get_qualifier_name (parser, alter->info.alter.entity_name);
@@ -1947,6 +1941,7 @@ do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter
   bool is_unique;
 
   assert (alter_code == PT_DROP_INDEX_CLAUSE);
+  (void) alter_code;
   assert (alter->info.alter.constraint_list != NULL);
   assert (alter->info.alter.constraint_list->next == NULL);
   assert (alter->info.alter.constraint_list->node_type == PT_NAME);
@@ -2538,7 +2533,7 @@ do_revoke (const PARSER_CONTEXT * parser, const PT_NODE * statement)
   DB_OBJECT *user_obj, *class_mop;
   PT_NODE *auth_cmd_list, *auth_list, *auth;
   DB_AUTH db_auth;
-  PT_NODE *spec_list, *s_list, *spec;
+  PT_NODE *spec_list;
   PT_NODE *entity_list, *entity;
   bool set_savepoint = false;
 
@@ -4365,10 +4360,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   if (idx->filter_predicate)
     {
-      int pred_str_len;
       assert (idx->filter_predicate->pred_string != NULL && idx->filter_predicate->pred_stream != NULL);
-
-      pred_str_len = strlen (idx->filter_predicate->pred_string);
 
       pred_index_info.pred_string = strdup (idx->filter_predicate->pred_string);
       if (pred_index_info.pred_string == NULL)
@@ -4972,7 +4964,6 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
   int bucket_count, bucket_count_min, bucket_count_max;
   bool with_fullscan = false;
   char *attname = NULL;
-  int is_partition = DB_NOT_PARTITIONED_CLASS;
   DB_TYPE attr_type = DB_TYPE_NULL;
 
   /* every caller asks for all the columns of the class; there is no per-column request */
@@ -6508,53 +6499,6 @@ do_set_auto_increment (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, const char
       (*attr)->flags |= SM_ATTFLAG_AUTO_INCREMENT;
     }
 
-  return error;
-}
-
-/*
- * do_find_auto_increment_serial() -
- *   return: Error code
- *   auto_increment_obj(out):
- *   class_name(in):
- *   atrr_name(in):
- *
- * Note:
- */
-static int
-do_find_auto_increment_serial (MOP * auto_increment_obj, const char *class_name, const char *attr_name)
-{
-  MOP serial_class = NULL;
-  char serial_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
-  DB_IDENTIFIER serial_obj_id;
-  int error = NO_ERROR;
-
-  assert (class_name != NULL && attr_name != NULL);
-
-  *auto_increment_obj = NULL;
-
-  serial_class = sm_find_class (CT_SERIAL_NAME);
-  if (serial_class == NULL)
-    {
-      error = ER_QPROC_DB_SERIAL_NOT_FOUND;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-      goto end;
-    }
-
-  error = set_auto_increment_serial_name (serial_name, class_name, attr_name);
-  if (error != NO_ERROR)
-    {
-      goto end;
-    }
-
-  *auto_increment_obj = do_get_serial_obj_id (&serial_obj_id, serial_class, serial_name);
-  if (*auto_increment_obj == NULL)
-    {
-      error = ER_QPROC_SERIAL_NOT_FOUND;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, serial_name);
-      goto end;
-    }
-
-end:
   return error;
 }
 
@@ -8998,7 +8942,6 @@ do_add_attribute (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * attri
   DB_DEFAULT_EXPR_TYPE on_update_expr = DB_DEFAULT_NONE;
   int error = NO_ERROR;
   TP_DOMAIN *attr_db_domain;
-  MOP auto_increment_obj = NULL;
   SM_ATTRIBUTE *att = NULL;
   SM_NAME_SPACE name_space = ID_NULL;
   int oos_flag = 0;
@@ -9635,7 +9578,7 @@ add_foreign_key (DB_CTMPL * ctemplate, const PT_NODE * cnstr, const char **att_n
   PT_FOREIGN_KEY_INFO *fk_info;
   const char *constraint_name = NULL;
   char **ref_attrs = NULL;
-  int i, n_atts, n_ref_atts;
+  int i, n_ref_atts;
   PT_NODE *p;
   int error = NO_ERROR;
   const char *comment = NULL;
@@ -9643,7 +9586,6 @@ add_foreign_key (DB_CTMPL * ctemplate, const PT_NODE * cnstr, const char **att_n
 
   fk_info = (PT_FOREIGN_KEY_INFO *) (&cnstr->info.constraint.un.foreign_key);
 
-  n_atts = pt_length_of_list (fk_info->attrs);
   i = 0;
   for (p = fk_info->attrs; p; p = p->next)
     {
@@ -12378,6 +12320,7 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
   int att_id = -1;
 
   assert (alter_code == PT_CHANGE_ATTR);
+  (void) alter_code;
   assert (alter->info.alter.super.resolution_list == NULL);
 
   OID_SET_NULL (&class_oid);
@@ -13198,11 +13141,11 @@ do_alter_change_col_comment (PARSER_CONTEXT * const parser, PT_NODE * const alte
   PARSER_VARCHAR *comment_str = NULL;
   DB_OBJECT *class_obj = NULL;
   DB_CTMPL *ctemplate = NULL;
-  MOP class_mop = NULL;
   OID class_oid;
   bool tran_saved = false;
 
   assert (alter_code == PT_CHANGE_COLUMN_COMMENT);
+  (void) alter_code;
 
   OID_SET_NULL (&class_oid);
 
@@ -13291,9 +13234,6 @@ do_alter_change_col_comment (PARSER_CONTEXT * const parser, PT_NODE * const alte
 
       attr_node = attr_node->next;
     }
-
-  /* save class MOP */
-  class_mop = ctemplate->op;
 
   /* force schema update to server */
   class_obj = dbt_finish_class (ctemplate);
@@ -15444,12 +15384,10 @@ build_att_coll_change_map (TP_DOMAIN * curr_domain, TP_DOMAIN * req_domain, SM_A
     {
       const int curr_coll_id = TP_DOMAIN_COLLATION (curr_domain);
       const int req_coll_id = TP_DOMAIN_COLLATION (req_domain);
-      const INTL_CODESET curr_cs = TP_DOMAIN_CODESET (curr_domain);
-      const INTL_CODESET req_cs = TP_DOMAIN_CODESET (req_domain);
 
       if (curr_coll_id != req_coll_id)
 	{
-	  if (!INTL_CAN_COERCE_CS (curr_cs, req_cs))
+	  if (!INTL_CAN_COERCE_CS (TP_DOMAIN_CODESET (curr_domain), TP_DOMAIN_CODESET (req_domain)))
 	    {
 	      /* change of codeset not supported */
 	      attr_chg_properties->p[P_TYPE] |= ATT_CHG_TYPE_NOT_SUPPORTED;
@@ -15476,7 +15414,7 @@ build_att_coll_change_map (TP_DOMAIN * curr_domain, TP_DOMAIN * req_domain, SM_A
       else
 	{
 	  /* collation and codeset unchanged */
-	  assert (curr_cs == req_cs);
+	  assert (TP_DOMAIN_CODESET (curr_domain) == TP_DOMAIN_CODESET (req_domain));
 	}
     }
 
@@ -17912,7 +17850,6 @@ do_run_update_query_for_class (char *query, MOP class_mop, int *row_count)
   DB_SESSION *session = NULL;
   int stmt_id = 0;
   bool save_tr_state = tr_get_execution_state ();
-  bool check_tr_state = false;
 
   assert (query != NULL);
   assert (class_mop != NULL);
@@ -17950,8 +17887,11 @@ do_run_update_query_for_class (char *query, MOP class_mop, int *row_count)
    * explicitly.
    */
 
-  check_tr_state = tr_set_execution_state (false);
-  assert (check_tr_state == save_tr_state);
+  {
+    bool check_tr_state = tr_set_execution_state (false);
+    assert (check_tr_state == save_tr_state);
+    (void) check_tr_state;
+  }
 
   error = db_execute_statement_local (session, stmt_id, NULL);
   if (error < 0)
@@ -18003,7 +17943,6 @@ pt_node_to_function_index (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * no
   char *expr_str = NULL;
   TP_DOMAIN *d = NULL;
   unsigned int save_custom;
-  int error = NO_ERROR;
 
   if (node->node_type == PT_SORT_SPEC)
     {
@@ -18050,7 +17989,6 @@ pt_node_to_function_index (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * no
 
   if (expr_str && (strlen (expr_str) >= MAX_FUNCTION_EXPRESSION_STRING_LENGTH))
     {
-      error = ER_SM_INVALID_FILTER_PREDICATE_LENGTH;
       PT_ERRORmf ((PARSER_CONTEXT *) parser, node, MSGCAT_SET_ERROR, -(ER_SM_INVALID_FUNCTION_EXPRESSION_LENGTH),
 		  MAX_FUNCTION_EXPRESSION_STRING_LENGTH);
       goto error_exit;

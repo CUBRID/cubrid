@@ -263,7 +263,6 @@ ut_get_line (FILE * fp, T_STRING * t_str, char **out_str, int *lineno)
 
       if (bind_with_size)
 	{
-	  size_t rlen;
 	  char *value = NULL;
 
 	  value = (char *) MALLOC (info_size + tot_val_size + 1);
@@ -273,7 +272,7 @@ ut_get_line (FILE * fp, T_STRING * t_str, char **out_str, int *lineno)
 	      return -1;
 	    }
 	  fseek (fp, position, SEEK_SET);
-	  rlen = fread ((void *) value, sizeof (char), info_size + tot_val_size, fp);
+	  (void) fread ((void *) value, sizeof (char), info_size + tot_val_size, fp);
 	  if (t_bind_string_add (t_str, value, info_size + tot_val_size, tot_val_size) < 0)
 	    {
 	      fprintf (stderr, "memory allocation error.\n");

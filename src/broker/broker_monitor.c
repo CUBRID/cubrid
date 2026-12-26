@@ -356,7 +356,9 @@ static int get_num_monitor_items (MONITOR_TYPE mnt_type, T_SHM_PROXY * shm_proxy
 static const char *get_access_mode_string (T_ACCESS_MODE_VALUE mode, int replica_only_flag);
 static const char *get_sql_log_mode_string (T_SQL_LOG_MODE_VALUE mode);
 static const char *get_status_string (char uts_status, char con_status, const char *log_msg, char appl_server);
+#if defined (GET_PSINFO) || defined (WINDOWS)
 static void get_cpu_usage_string (char *buf_p, float usage);
+#endif
 
 
 static void move (int x, int y);
@@ -982,7 +984,6 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
 {
   UINT64 qps;
   UINT64 lqs;
-  int col_len;
   time_t tran_start_time;
   char ip_str[16];
   int as_id;
@@ -1037,8 +1038,6 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
 	  return;
 	}
     }
-
-  col_len = 0;
 
   if (shard_flag == ON)
     {
@@ -3257,6 +3256,7 @@ get_status_string (char uts_status, char con_status, const char *log_msg, char a
   return NULL;
 }
 
+#if defined (GET_PSINFO) || defined (WINDOWS)
 static void
 get_cpu_usage_string (char *buf_p, float usage)
 {
@@ -3271,3 +3271,4 @@ get_cpu_usage_string (char *buf_p, float usage)
       sprintf (buf_p, " - ");
     }
 }
+#endif

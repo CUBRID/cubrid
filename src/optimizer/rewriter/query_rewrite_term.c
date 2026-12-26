@@ -2915,7 +2915,6 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
   int i, num_check, idx;
   PT_NODE *save_where_next;
   bool copy_arg2;
-  PT_NODE *dt1, *dt2;
   bool cut_off;
   PT_NODE *expr_prev = NULL;
   PT_NODE *opd1, *opd2;
@@ -5706,14 +5705,14 @@ qo_rewrite_like_terms (PARSER_CONTEXT * parser, PT_NODE ** cnf_list)
 		{
 		  bool like_expression_not_safe = false;
 
-		  (void *) parser_walk_tree (parser, pattern, qo_check_like_expression_pre, &like_expression_not_safe,
-					     NULL, NULL);
+		  (void) parser_walk_tree (parser, pattern, qo_check_like_expression_pre, &like_expression_not_safe,
+					   NULL, NULL);
 		  if (like_expression_not_safe)
 		    {
 		      continue;
 		    }
-		  (void *) parser_walk_tree (parser, escape, qo_check_like_expression_pre, &like_expression_not_safe,
-					     NULL, NULL);
+		  (void) parser_walk_tree (parser, escape, qo_check_like_expression_pre, &like_expression_not_safe,
+					   NULL, NULL);
 		  if (like_expression_not_safe)
 		    {
 		      continue;

@@ -153,6 +153,7 @@ TEST (OosBestspaceTest, BestspaceFullPageAllocsNew)
 
   int free_after_large = test_oos_utils::get_free_space_of_oid_page (thread_p, oid_large);
   test_oos_debug ("free_after_large=%d", free_after_large);
+  (void) free_after_large;
 
   // Insert another record of similar size — should go to a different page
   auto large_data2 = test_oos_utils::make_repeated_pattern_string (max_chunk - 10);
@@ -1405,6 +1406,7 @@ TEST (OosBestspaceTest, BestspaceSyncRefillsCache)
   // Run sync to repopulate
   int found = bridge_oos_stats_sync_bestspace (thread_p, &oos_vfid, oos_hdr, &hdr_vpid, true);
   test_oos_debug ("sync_bestspace found %d pages with good free space", found);
+  (void) found;
 
   pgbuf_unfix_and_init (thread_p, hdr_page);
 
@@ -1589,6 +1591,7 @@ TEST (OosBestspaceTest, BestspaceExactMaxChunkBoundary)
   // The page should be nearly full after this insert
   int free_after = test_oos_utils::get_free_space_of_oid_page (thread_p, oid_exact);
   test_oos_debug ("free space after exact max_chunk insert: %d", free_after);
+  (void) free_after;
 
   // A second record of the same size should go to a different page
   auto exact_data2 = test_oos_utils::make_repeated_pattern_string (max_chunk);

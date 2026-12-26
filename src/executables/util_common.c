@@ -70,7 +70,6 @@ static char **util_split_ha_sync (const char *str);
 static int util_get_ha_parameters (char **ha_node_list_p, char **ha_db_list_p, char **ha_sync_mode_p,
 				   const char **ha_copy_log_base_p, int *ha_max_mem_size_p);
 static bool util_is_replica_node (void);
-static int utility_system_class_def_compare (const void *a, const void *b);
 
 /*
  * utility_initialize() - initialize cubrid library
@@ -1610,7 +1609,7 @@ util_print_deprecated (const char *option)
 int
 util_get_table_list_from_file (char *fname, dynamic_array * darray)
 {
-  int c, i, p;
+  int c, p;
   char name[SM_MAX_IDENTIFIER_LENGTH];
   FILE *fp = fopen (fname, "r");
 
@@ -1620,7 +1619,7 @@ util_get_table_list_from_file (char *fname, dynamic_array * darray)
       return ER_GENERIC_ERROR;
     }
 
-  i = p = 0;
+  p = 0;
   while (1)
     {
       c = fgetc (fp);
@@ -1643,7 +1642,6 @@ util_get_table_list_from_file (char *fname, dynamic_array * darray)
 		  util_log_write_errid (MSGCAT_UTIL_GENERIC_NO_MEM);
 		  return ER_GENERIC_ERROR;
 		}
-	      i++;
 	      p = 0;
 	    }
 	  if (c == EOF)

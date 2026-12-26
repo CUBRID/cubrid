@@ -983,7 +983,6 @@ int
 cm_get_db_exec_stat (const char *db_name, T_CM_DB_EXEC_STAT * exec_stat, T_CM_ERROR * err_buf)
 {
   T_CM_DB_EXEC_STAT *p = NULL;
-  char *root_env = NULL;
   char exec_path[PATH_MAX];
   /* cubrid statdump dbname */
   const char *argv[] = {

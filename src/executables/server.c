@@ -75,24 +75,6 @@ static char executable_path[PATH_MAX];
 
 #if !defined(WINDOWS)
 /*
- * unmask_signal(): unmask the given signal
- *
- *   returns: 0 for SUCCESS, -1 for otherwise
- *   signo(IN): signo to handle
- *
- */
-
-static int
-unmask_signal (int signo)
-{
-  sigset_t sigset;
-
-  sigemptyset (&sigset);
-  sigaddset (&sigset, signo);
-  return sigprocmask (SIG_UNBLOCK, &sigset, NULL);
-}
-
-/*
  * register_fatal_signal_hander(): register the handler of the given signal
  *
  *   returns: none

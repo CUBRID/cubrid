@@ -101,8 +101,6 @@
 
 #define GAUGE_INTERVAL	1
 
-static int output_number = 0;
-
 static FH_TABLE *obj_table = NULL;
 static FH_TABLE *cl_table = NULL;
 
@@ -480,8 +478,8 @@ static void print_monitoring_info (const char *class_name, int nthreads);
 static int unload_fetchers_start (int nfetchers);
 static void unload_fetchers_stop (void);
 static void unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type, int nfetchers);
-#endif
 static int unload_max_fetchers (int nthreads, int data_format, int max_npages);
+#endif
 static void unload_plan_class (int nthreads, int data_format, int npages, int *nconverters, int *nfetchers);
 
 /*
@@ -1698,7 +1696,6 @@ unload_extractor_thread (void *param)
 {
   UNLD_THR_PARAM *parg = (UNLD_THR_PARAM *) param;
   int thr_ret = NO_ERROR;
-  pthread_t tid = pthread_self ();
   TEXT_OUTPUT *obj_out = &(parg->text_output);
   DESC_OBJ *desc_obj = make_desc_obj (g_uci->class_ptr, g_pre_alloc_varchar_size);
 
@@ -1899,6 +1896,7 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
   return error;
 }
 
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 /*
  * unload_max_fetchers () - the most fetchers a class takes, for the connections made at the start
  *    return: 1 when the main client fetches every class
@@ -1933,6 +1931,7 @@ unload_max_fetchers (int nthreads, int data_format, int max_npages)
 
   return MAX (nfetchers, 1);
 }
+#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 
 /*
  * unload_plan_class () - share the threads of -t out for a class
@@ -3648,7 +3647,6 @@ static bool
 open_object_file (extract_context & ctxt, const char *output_dirname, const char *class_name)
 {
   char out_fname[PATH_MAX];
-  char tmp_name[DB_MAX_IDENTIFIER_LENGTH * 2];
   char *name_ptr = (char *) class_name;
 
   out_fname[0] = '\0';

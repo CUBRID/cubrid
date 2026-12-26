@@ -553,10 +553,9 @@ fhs_dump_bucket (THREAD_ENTRY * thread_p, PAGE_PTR bucket_page_p)
   char *bucket_record_p;
   RECDES recdes;
   PGSLOTID slot_id, first_slot_id = -1;
-  int key_size;
   TFTID assoc_value;
   int num_records;
-  int i, key;
+  int key;
   short flag;
 
   (void) spage_next_record (bucket_page_p, &first_slot_id, &recdes, PEEK);

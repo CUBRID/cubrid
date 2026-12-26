@@ -4167,7 +4167,6 @@ or_packed_set_length (setobj * set, int include_domain)
   int set_size;
   TP_DOMAIN *set_domain;
   DB_TYPE set_type;
-  int error;
 
   len = 0;
   if (set == NULL)
@@ -4212,7 +4211,7 @@ or_packed_set_length (setobj * set, int include_domain)
 
       for (i = 0; i < set_size; i++)
 	{
-	  error = setobj_get_element_ptr (set, i, &value);
+	  (void) setobj_get_element_ptr (set, i, &value);
 
 	  /* Second argument indicates whether to "collapse_null" values into nothing.  - can do this only if there is
 	   * an offset table. Third argument indicates whether or not to include the domain which - we do if the values
@@ -4259,7 +4258,6 @@ or_put_set (OR_BUF * buf, setobj * set, int include_domain)
   TP_DOMAIN *set_domain;
   DB_TYPE set_type;
   int set_size;
-  int error;
 
   if (set == NULL)
     {
@@ -4321,7 +4319,7 @@ or_put_set (OR_BUF * buf, setobj * set, int include_domain)
       /* iterate over the values */
       for (i = 0; i < set_size; i++)
 	{
-	  error = setobj_get_element_ptr (set, i, &value);
+	  (void) setobj_get_element_ptr (set, i, &value);
 
 	  /*
 	   * make an entry in the offset table or bound bit array if we

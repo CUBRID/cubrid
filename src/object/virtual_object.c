@@ -1294,7 +1294,6 @@ vid_getall_mops (MOP class_mop, SM_CLASS * class_p, DB_FETCH_MODE purpose)
   int t, tuple_cnt;
   DB_VALUE value;
   MOP mop;
-  SM_CLASS_TYPE class_type;
 
   /* make sure we have reasonable arguments */
   if (!class_mop || !class_p)
@@ -1309,7 +1308,6 @@ vid_getall_mops (MOP class_mop, SM_CLASS * class_p, DB_FETCH_MODE purpose)
     }
 
   /* put together a query to get all instances of class_p */
-  class_type = sm_get_class_type (class_p);
   class_name = db_get_class_name (class_mop);
   snprintf (query, sizeof (query) - 1, "SELECT [%s] FROM [%s]", class_name, class_name);
 

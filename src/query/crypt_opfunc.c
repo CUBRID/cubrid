@@ -152,8 +152,6 @@ str_to_hex (THREAD_ENTRY * thread_p, const char *src, int src_len, char **dest_p
 	    HEX_LETTERCASE lettercase)
 {
   int dest_len = 2 * src_len + 1;
-  int i = 0;
-  unsigned char item_num = 0;
   char *dest;
 
   assert (src != NULL);
@@ -485,7 +483,6 @@ crypt_default_encrypt (THREAD_ENTRY * thread_p, const char *src, int src_len, co
   int ciphertext_len = 0;
   char *padding_src = NULL;
   char *dest = NULL;
-  int error_status = NO_ERROR;
 
   assert (src != NULL);
   assert (key != NULL);
@@ -1106,6 +1103,7 @@ crypt_dblink_encrypt (const unsigned char *str, int str_len, unsigned char *ciph
   // CTR_MODE is stream mode so that there is no need to check,
   // but check it for safe.
   assert (cipher_len == str_len);
+  (void) cipher_len;
 
 cleanup:
   EVP_CIPHER_CTX_free (ctx);
@@ -1166,6 +1164,7 @@ crypt_dblink_decrypt (const unsigned char *cipher, int cipher_len, unsigned char
   // CTR_MODE is stream mode so that there is no need to check,
   // but check it for safe.
   assert (str_len == cipher_len);
+  (void) str_len;
 
 cleanup:
   EVP_CIPHER_CTX_free (ctx);
