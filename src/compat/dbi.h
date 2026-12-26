@@ -784,7 +784,7 @@ extern "C"
   extern void db_clear_host_connected (void);
   extern char *db_get_database_version (void);
 
-  extern DB_OBJECT_TYPE db_get_object_type (DB_OBJECT * obj_);
+  extern DB_OBJECT_TYPE db_get_grantable_object_type (DB_OBJECT * obj_);
 #ifdef __cplusplus
 }
 #endif

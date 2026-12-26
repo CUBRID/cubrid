@@ -2344,14 +2344,14 @@ db_set_user_comment (DB_OBJECT * user, const char *comment)
 }
 
 /*
- * db_get_object_type() - This returns database object type of given MOP
- * return    : DB_OBJECT_TYPE
+ * db_get_grantable_object_type() - This returns the type of an object that GRANT can be given on
+ * return    : DB_OBJECT_CLASS, DB_OBJECT_PROCEDURE or DB_OBJECT_PACKAGE, or DB_OBJECT_UNKNOWN for any other object
  * obj_(in) : an object
  *
  */
 // TODO: find better solution
 DB_OBJECT_TYPE
-db_get_object_type (MOP obj_)
+db_get_grantable_object_type (MOP obj_)
 {
   DB_OBJECT_TYPE ret_val = DB_OBJECT_UNKNOWN;
 
@@ -2409,7 +2409,7 @@ db_grant (MOP user, MOP obj_, AU_TYPE auth, int grant_option)
   CHECK_2ARGS_ERROR (user, obj_);
   CHECK_MODIFICATION_ERROR ();
 
-  object_type = db_get_object_type (obj_);
+  object_type = db_get_grantable_object_type (obj_);
   if (object_type == DB_OBJECT_CLASS)
     {
       retval = do_check_partitioned_class (obj_, CHECK_PARTITION_SUBS, NULL);
@@ -2480,7 +2480,7 @@ db_revoke (MOP user, MOP obj_, AU_TYPE auth)
   CHECK_2ARGS_ERROR (user, obj_);
   CHECK_MODIFICATION_ERROR ();
 
-  object_type = db_get_object_type (obj_);
+  object_type = db_get_grantable_object_type (obj_);
   if (object_type == DB_OBJECT_CLASS)
     {
       retval = do_check_partitioned_class (obj_, CHECK_PARTITION_SUBS, NULL);
