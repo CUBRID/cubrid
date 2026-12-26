@@ -4276,6 +4276,13 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
       *why_not = "no filter or aggregate";
       return NULL;
     }
+  if (in->agg_list == NULL && !in->has_filter && (in->rtf_list == NULL || in->rtf_list->count <= 0)
+      && in->hbuild == NULL && in->proj->eval_prog_state != 1)
+    {
+      /* a plain "SELECT columns" scan: the check of what a projection gains from, below, turns it down in any case */
+      *why_not = "no vectorizable filter term";
+      return NULL;
+    }
   plan = (EXPR_BATCH_PLAN *) db_private_alloc (thread_p, sizeof (EXPR_BATCH_PLAN));
   if (plan == NULL)
     {
