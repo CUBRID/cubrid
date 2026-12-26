@@ -1366,6 +1366,60 @@ log_2pc_attach_client (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_TDES * clie
 }
 
 /*
+ * log_2pc_check_attach - refuse an attach before the current transaction is ended for it
+ *
+ * return: NO_ERROR, or the error (set) of an attach that log_2pc_attach_global_tran () would refuse
+ *
+ *   gtrid(in): global transaction identifier of the prepared transaction to attach to
+ *   is_current(out): the current transaction is that prepared transaction itself: there is nothing to end
+ *
+ * NOTE: The attach ends the current transaction. Its caller ends it first, as ROLLBACK does, outside the transaction
+ *       table (xtran_server_2pc_attach_global_tran ()). Refusing here before keeps an attach that cannot succeed from
+ *       rolling the current transaction back. One can still fail after it, when the prepared transaction is busy or
+ *       has ended meanwhile.
+ */
+int
+log_2pc_check_attach (THREAD_ENTRY * thread_p, int gtrid, bool * is_current)
+{
+  LOG_TDES *client_tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  bool is_found;
+
+  *is_current = false;
+
+  if (client_tdes == NULL)
+    {
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1,
+	      LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+      return ER_LOG_UNKNOWN_TRANINDEX;
+    }
+
+  if (LOG_ISTRAN_2PC (client_tdes))
+    {
+#ifdef CCI_XA
+      if (client_tdes->gtrid == gtrid)
+	{
+	  *is_current = true;
+	  return NO_ERROR;
+	}
+#endif
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_CANNOT_ATTACH, 2, client_tdes->trid, gtrid);
+      return ER_LOG_2PC_CANNOT_ATTACH;
+    }
+
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+  is_found = (log_2pc_find_tran_descriptor (gtrid) != NULL);
+  TR_TABLE_CS_EXIT (thread_p);
+
+  if (!is_found)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_UNKNOWN_GTID, 1, gtrid);
+      return ER_LOG_2PC_UNKNOWN_GTID;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * log_2pc_attach_global_tran - Join coordinator to 2pc transaction
  *
  * return:  New transaction index..
@@ -1406,19 +1460,18 @@ log_2pc_attach_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   if (LOG_ISTRAN_2PC (client_tdes))
     {
 #ifdef CCI_XA
-      /*
-       * The current transaction is in the middle of the 2PC protocol, we
-       * don't need to attach it.
-       */
-      return tran_index;
-#else
+      if (client_tdes->gtrid == gtrid)
+	{
+	  /* the current transaction is the one to attach to (the CAS that prepared an XA branch ends it) */
+	  return tran_index;
+	}
+#endif
       /*
        * The current transaction is in the middle of the 2PC protocol, we
        * cannot attach at this moment
        */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_CANNOT_ATTACH, 2, client_tdes->trid, gtrid);
       return NULL_TRAN_INDEX;
-#endif
     }
 
   TR_TABLE_CS_ENTER (thread_p);

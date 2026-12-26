@@ -83,6 +83,7 @@ int log_2pc_get_global_tran_info (THREAD_ENTRY * thread_p, int gtrid, void *buff
 int log_2pc_start (THREAD_ENTRY * thread_p);
 TRAN_STATE log_2pc_prepare (THREAD_ENTRY * thread_p);
 int log_2pc_recovery_prepared (THREAD_ENTRY * thread_p, int gtrids[], int size);
+int log_2pc_check_attach (THREAD_ENTRY * thread_p, int gtrid, bool * is_current);
 int log_2pc_attach_global_tran (THREAD_ENTRY * thread_p, int gtrid);
 
 TRAN_STATE log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid);
