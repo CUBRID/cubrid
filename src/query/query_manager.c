@@ -121,6 +121,9 @@ struct qmgr_tran_entry
 				 * support, so its whole remote transaction (including work done by earlier
 				 * statements) was rolled back. Committing would silently confirm that loss,
 				 * so the local transaction must be refused at commit time. */
+  int dblink_request_conn;	/* the DBLink connection a request of this transaction waits on, -1 if none.
+				 * Read and written under mutex, so that a cancel never reaches the handle
+				 * after the request is over and the handle is closed or reused. */
 };
 
 typedef struct qmgr_temp_file_list QMGR_TEMP_FILE_LIST;
@@ -770,6 +773,7 @@ qmgr_initialize_tran_entry (QMGR_TRAN_ENTRY * tran_entry_p)
   tran_entry_p->modified_classes_p = NULL;
   tran_entry_p->is_dblink_autocommit = true;
   tran_entry_p->is_dblink_sink_aborted = false;
+  tran_entry_p->dblink_request_conn = -1;
   pthread_mutex_init (&tran_entry_p->mutex, NULL);
 }
 
@@ -4607,4 +4611,61 @@ qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p)
     }
 
   return false;
+}
+
+/*
+ * qmgr_dblink_set_request_conn () - record the DBLink connection a request of the current transaction is about
+ *				      to wait on, or that the wait is over
+ *   return: void
+ *   thread_p(in):
+ *   conn_handle(in): the connection, -1 when the request has returned
+ *
+ * Note: A request to the remote waits for its answer without looking at the interrupt of the transaction, and
+ *       the remote can keep it waiting for long (a row lock held by an in doubt transaction there, a participant
+ *       that does not answer an XA prepare). qmgr_dblink_cancel_request () reads it to cancel that request.
+ */
+void
+qmgr_dblink_set_request_conn (THREAD_ENTRY * thread_p, int conn_handle)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  QMGR_TRAN_ENTRY *tran_entry_p;
+
+  if (tran_index < 0 || tran_index >= qmgr_Query_table.num_trans)
+    {
+      return;
+    }
+
+  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  tran_entry_p->dblink_request_conn = conn_handle;
+  pthread_mutex_unlock (&tran_entry_p->mutex);
+}
+
+/*
+ * qmgr_dblink_cancel_request () - cancel the DBLink request the transaction waits on, if any
+ *   return: void
+ *   tran_index(in): the transaction that is interrupted or killed
+ *
+ * Note: Called by the thread that interrupts or kills the transaction, not by the one that waits. The cancel
+ *       asks the remote broker to stop the statement its CAS runs for the connection, and the request then
+ *       returns with the remote's error. It cannot help when the CAS itself does not get an answer from its
+ *       server: the request still waits for the CAS.
+ */
+void
+qmgr_dblink_cancel_request (int tran_index)
+{
+  QMGR_TRAN_ENTRY *tran_entry_p;
+
+  if (qmgr_Query_table.tran_entries_p == NULL || tran_index < 0 || tran_index >= qmgr_Query_table.num_trans)
+    {
+      return;
+    }
+
+  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  if (tran_entry_p->dblink_request_conn >= 0)
+    {
+      dblink_cancel_request (tran_entry_p->dblink_request_conn);
+    }
+  pthread_mutex_unlock (&tran_entry_p->mutex);
 }

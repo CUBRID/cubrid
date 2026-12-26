@@ -203,4 +203,6 @@ extern void qmgr_dblink_partial_abort (THREAD_ENTRY * thread_p, const LOG_LSA * 
 extern bool qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p);
 extern void qmgr_dblink_set_conn_dml (THREAD_ENTRY * thread_p, int conn_handle, bool has_dml);
 extern bool qmgr_dblink_conn_has_dml (THREAD_ENTRY * thread_p, int conn_handle);
+extern void qmgr_dblink_set_request_conn (THREAD_ENTRY * thread_p, int conn_handle);
+extern void qmgr_dblink_cancel_request (int tran_index);
 #endif /* _QUERY_MANAGER_H_ */

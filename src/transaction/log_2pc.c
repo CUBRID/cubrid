@@ -576,6 +576,32 @@ log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int g
 }
 #endif /* CCI_XA */
 
+#ifdef CCI_XA
+/*
+ * log_2pc_dblink_abort_after_prepare - abort a transaction whose first phase failed after its XA prepares went out
+ *
+ * return: state of the transaction after the local abort
+ *
+ *   tdes(in/out): the coordinator transaction
+ *   participants(in): its participants
+ *
+ * NOTE: Some participants may have prepared, and only the decision delivered to them ends their branches: their
+ *       rows of _db_global_tran are on disk at 'P' (the local abort undoes an update of this transaction), which
+ *       only a restart of this server would read. An interrupt (cubrid killtran, the client's cancel) gets here
+ *       too, by failing the page fix of the update of the rows. Hand the abort to the 2PC daemon now, as the
+ *       ordinary abort does, so that the participants do not stay in doubt, holding their locks, until a restart.
+ */
+static TRAN_STATE
+log_2pc_dblink_abort_after_prepare (THREAD_ENTRY * thread_p, LOG_TDES * tdes, DBLINK_CONN_INFO * participants)
+{
+  TRAN_STATE state = log_abort_local (thread_p, tdes, false);
+
+  log_2pc_dblink_deliver_decision (thread_p, tdes, tdes->gtrid, false, tdes->coord->num_particps, participants);
+
+  return state;
+}
+#endif /* CCI_XA */
+
 /*
  * log_2pc_commit_first_phase
  *
@@ -710,7 +736,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	  if (error != NO_ERROR)
 	    {
 	      log_sysop_abort (thread_p);
-	      *state = log_abort_local (thread_p, tdes, false);
+	      *state = log_2pc_dblink_abort_after_prepare (thread_p, tdes, participants);
 	      return error;
 	    }
 	}
@@ -730,7 +756,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 						   participants[i].conn_handle, new_state);
 	  if (error != NO_ERROR)
 	    {
-	      *state = log_abort_local (thread_p, tdes, false);
+	      *state = log_2pc_dblink_abort_after_prepare (thread_p, tdes, participants);
 	      return error;
 	    }
 	}
@@ -1786,6 +1812,46 @@ log_2pc_log_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 }
 
 /*
+ * log_2pc_prepare_global_tran_fail - end a PREPARE TO COMMIT that failed locally
+ *
+ * return: state of the transaction
+ *
+ *   tdes(in/out): the transaction
+ *   has_prepared_particps(in): its DBLink participants were prepared by the nested 2PC
+ *
+ * NOTE: Without prepared participants the transaction stays active. With them it cannot: their connections are
+ *       gone, so a retried PREPARE TO COMMIT cannot prepare them again, and a commit of new work would leave them in
+ *       doubt, holding their locks, while it commits the rest. Abort the transaction, and hand the abort to the 2PC
+ *       daemon (log_2pc_dblink_abort_after_prepare ()).
+ */
+static TRAN_STATE
+log_2pc_prepare_global_tran_fail (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool has_prepared_particps)
+{
+  TRAN_STATE state = TRAN_UNACTIVE_UNKNOWN;
+
+#ifdef CCI_XA
+  if (has_prepared_particps)
+    {
+      (void) log_2pc_dblink_abort_after_prepare (thread_p, tdes, (DBLINK_CONN_INFO *) tdes->coord->block_particps_ids);
+      /* the nested 2PC left the transaction to this function: complete it as log_abort () does */
+      state = log_complete (thread_p, tdes, LOG_ABORT, LOG_NEED_NEWTRID, LOG_NEED_TO_WRITE_EOT_LOG);
+      /* the client is told that the whole transaction is gone, not only that the statement failed */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1,
+	      "PREPARE TO COMMIT failed after the remote participants prepared, so the transaction was rolled back");
+    }
+#else
+  assert (!has_prepared_particps);
+#endif /* CCI_XA */
+
+  if (tdes->prepared_slot != LOG_2PC_NO_PREPARED_SLOT)
+    {
+      log_2pc_release_prepared_slot (thread_p, tdes);
+    }
+
+  return state;
+}
+
+/*
  * log_2pc_prepare_global_tran - Prepare the transaction to commit
  *
  * return: TRAN_STATE
@@ -1821,6 +1887,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   LOG_PRIOR_NODE *node;
   LOG_LSA start_lsa;
   int error_code;
+  bool has_prepared_particps = false;	/* its DBLink participants are prepared */
 #if !defined (NDEBUG)
   LOG_LSA stats_lsa;
 #endif
@@ -1920,12 +1987,12 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	  return state;
 	}
 
-      /* Now proceed as participant of the distributed transaction. From here a failure leaves the transaction active
-       * with its DBLink participants prepared: its commit or rollback hands them the outcome
-       * (log_2pc_dblink_collect_prepared ()). */
+      /* Now proceed as participant of the distributed transaction. The DBLink participants are prepared, and their
+       * connections are gone: from here a failure aborts the transaction (log_2pc_prepare_global_tran_fail ()). */
+      has_prepared_particps = true;
       if (FI_TEST (thread_p, FI_TEST_DBLINK_2PC_PREPARE_LOCAL_FAIL, 0) != NO_ERROR)
 	{
-	  return TRAN_UNACTIVE_UNKNOWN;
+	  return log_2pc_prepare_global_tran_fail (thread_p, tdes, has_prepared_particps);
 	}
     }
 
@@ -1933,7 +2000,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    * when the transaction logs no statistics. */
   if (log_2pc_log_saved_spaces (thread_p, tdes) != NO_ERROR)
     {
-      return TRAN_UNACTIVE_UNKNOWN;
+      return log_2pc_prepare_global_tran_fail (thread_p, tdes, has_prepared_particps);
     }
 
   /* The commit applies the unique statistics the transaction collected in memory. Restart reads them back from this
@@ -1942,7 +2009,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    * logs nothing. Logging before the release keeps the shared locks when it fails. */
   if (logtb_tran_log_unique_stats_for_2pc (thread_p, tdes) != NO_ERROR)
     {
-      return TRAN_UNACTIVE_UNKNOWN;
+      return log_2pc_prepare_global_tran_fail (thread_p, tdes, has_prepared_particps);
     }
 #if !defined (NDEBUG)
   stats_lsa = tdes->tail_lsa;
@@ -1974,8 +2041,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	  free_and_init (acq_locks.locks);
 	}
 
-      log_2pc_release_prepared_slot (thread_p, tdes);
-      return TRAN_UNACTIVE_UNKNOWN;
+      return log_2pc_prepare_global_tran_fail (thread_p, tdes, has_prepared_particps);
     }
 
   prepared = (LOG_REC_2PC_PREPCOMMIT *) node->data_header;

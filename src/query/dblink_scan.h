@@ -214,4 +214,23 @@ extern int dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * sta
 extern void dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state);
 extern void dblink_dml_close (DBLINK_DML_STATE * state);
 
+extern void dblink_cancel_request (int conn_handle);
+
+/* Records, for as long as it lives, that the current transaction waits on a request of the DBLink connection,
+ * so that an interrupt or a kill of the transaction can cancel the request (qmgr_dblink_cancel_request). */
+// *INDENT-OFF*
+class dblink_request_scope
+{
+  public:
+    dblink_request_scope (THREAD_ENTRY * thread_p, int conn_handle);
+    ~dblink_request_scope ();
+
+    dblink_request_scope (const dblink_request_scope &) = delete;
+    dblink_request_scope & operator= (const dblink_request_scope &) = delete;
+
+  private:
+    THREAD_ENTRY *m_thread_p;
+};
+// *INDENT-ON*
+
 #endif

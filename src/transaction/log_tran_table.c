@@ -3115,7 +3115,14 @@ logtb_find_current_isolation (THREAD_ENTRY * thread_p)
 void
 xlogtb_set_interrupt (THREAD_ENTRY * thread_p, int set)
 {
-  logtb_set_tran_index_interrupt (thread_p, LOG_FIND_THREAD_TRAN_INDEX (thread_p), set);
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  logtb_set_tran_index_interrupt (thread_p, tran_index, set);
+  if (set)
+    {
+      /* a statement waiting on a DBLink request does not look at the flag until the remote answers */
+      qmgr_dblink_cancel_request (tran_index);
+    }
 }
 
 #if defined (SERVER_MODE)
@@ -7088,6 +7095,12 @@ logtb_slam_transaction (THREAD_ENTRY * thread_p, int tran_index, int wait_second
 #if defined (SERVER_MODE)
   /* closing the connection needs TR_TABLE_CS: a writer of it must not wait here */
   assert (wait_seconds == LOGTB_SLAM_NO_WAIT || csect_check_own (thread_p, CSECT_TRAN_TABLE) != 1);
+  if (wait_seconds != LOGTB_SLAM_NO_WAIT)
+    {
+      /* a DBLink request does not see the interrupt until the remote answers; the cancel goes over the network,
+       * so not for a caller that holds TR_TABLE_CS */
+      qmgr_dblink_cancel_request (tran_index);
+    }
   css_shutdown_conn_by_tran_index (tran_index, wait_seconds);
 #endif // SERVER_MODE
 }
@@ -7274,6 +7287,8 @@ xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_index, bool int
 	    }
 	}
 
+      /* a statement waiting on a DBLink request does not see the interrupt until the remote answers */
+      qmgr_dblink_cancel_request (tran_index);
       if (css_shutdown_conn_by_tran_index (tran_index, LOGTB_SLAM_WAIT_SECONDS) != NO_ERROR)
 	{
 	  return ER_FAILED;
@@ -7285,6 +7300,7 @@ xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_index, bool int
   else
     {
       is_trx_exists = logtb_set_tran_index_interrupt (thread_p, tran_index, true);
+      qmgr_dblink_cancel_request (tran_index);
     }
 
   thread_sleep_for (std::chrono::seconds (1));
