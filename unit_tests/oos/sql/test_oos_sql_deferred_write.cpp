@@ -1905,7 +1905,8 @@ TEST_F (OosSqlDeferredWrite, UpdateMovementAllocatesOnlyAtDestination)
 
 TEST_F (OosSqlDeferredWrite, UpdateOnDuplicateKeyWritesInternalLobInPartition)
 {
-  auto owns_lob_file = [] (const char *table_name)
+  /* chunk records in the table's LOB file, -1 if it has no LOB file; each value here fits in one chunk */
+  auto lob_file_recs = [] (const char *table_name)
   {
     THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
     DB_OBJECT *cls = db_find_class (table_name);
@@ -1914,7 +1915,13 @@ TEST_F (OosSqlDeferredWrite, UpdateOnDuplicateKeyWritesInternalLobInPartition)
     EXPECT_NE (cls, nullptr) << table_name;
     EXPECT_EQ (heap_get_class_hfid (thread_p, db_identifier (cls), &hfid, nullptr), NO_ERROR) << table_name;
     EXPECT_TRUE (heap_oos_find_vfid_by_type (thread_p, &hfid, FILE_INTERNAL_LOB, &lob_vfid, false)) << table_name;
-    return !VFID_ISNULL (&lob_vfid);
+    if (VFID_ISNULL (&lob_vfid))
+      {
+	return -1;
+      }
+    OOS_STATS_INFO info;
+    EXPECT_EQ (oos_get_stats_by_vfid (thread_p, lob_vfid, &info), NO_ERROR) << table_name;
+    return info.num_recs;
   };
 
   /* the fixture does not know the promoted tables */
@@ -1940,12 +1947,13 @@ TEST_F (OosSqlDeferredWrite, UpdateOnDuplicateKeyWritesInternalLobInPartition)
   ASSERT_EQ (exec_sql ("INSERT INTO t_oos_show_part VALUES(1, 0, NULL) ON DUPLICATE KEY UPDATE n = n + 1"), 2);
   ASSERT_EQ (exec_sql ("INSERT INTO t_oos_show_part VALUES(2, 0, NULL) "
 		       "ON DUPLICATE KEY UPDATE c = REPEAT('d', 50000)"), 2);
-  EXPECT_FALSE (owns_lob_file ("t_oos_show_part__p__p1"));
+  EXPECT_EQ (lob_file_recs ("t_oos_show_part__p__p1"), -1);
   ASSERT_EQ (exec_sql ("INSERT INTO t_oos_show_part VALUES(3, 0, NULL) ON DUPLICATE KEY UPDATE id = 13"), 2);
   ASSERT_EQ (db_commit_transaction (), NO_ERROR);
-  EXPECT_FALSE (owns_lob_file ("t_oos_show_part"));
-  EXPECT_TRUE (owns_lob_file ("t_oos_show_part__p__p0"));
-  EXPECT_TRUE (owns_lob_file ("t_oos_show_part__p__p1"));
+  EXPECT_EQ (lob_file_recs ("t_oos_show_part"), -1);
+  /* only rows 1 and 2: the move leaves neither the old value nor its intermediate copy in p0 */
+  EXPECT_EQ (lob_file_recs ("t_oos_show_part__p__p0"), 2);
+  EXPECT_EQ (lob_file_recs ("t_oos_show_part__p__p1"), 1);
 
   /* the promoted tables keep their values after the partitioned table is gone */
   ASSERT_GE (exec_sql ("ALTER TABLE t_oos_show_part PROMOTE PARTITION p0, p1"), 0);
