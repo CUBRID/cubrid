@@ -2934,12 +2934,13 @@ fetch_op_clob_to_char (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
 
 /*
- * fetch_stage_lob_upload () - Stage the bytes of a CHAR_TO_CLOB or BIT_TO_BLOB that an INSERT ... SELECT stores as it
- *   is in a temp file of the session, so that the row carries only the upload's token instead of the whole value
+ * fetch_stage_lob_upload () - Stage the bytes of a CHAR_TO_CLOB or BIT_TO_BLOB that an INSERT ... SELECT, UPDATE or
+ *   MERGE stores as it is in a temp file of the session, so that the row carries only the upload's token
  *   return: NO_ERROR, or error code
  *   staged(out): false for a value under a sector, which the caller converts in memory
  *
- * The query owns the upload: qexec_execute_insert () drops it when the statement ends.
+ * The query owns the upload: qexec_execute_insert (), qexec_execute_update () or qexec_execute_merge () drops it when
+ * the statement ends.
  */
 static int
 fetch_stage_lob_upload (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a, DB_TYPE lob_type, bool * staged)

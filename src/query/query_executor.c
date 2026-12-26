@@ -29344,8 +29344,8 @@ qexec_set_internal_lob_stream_output (xasl_node * xasl, bool to_client)
  *   xasl(in): the INSERT_PROC whose aptr is about to run
  *
  * As qexec_set_internal_lob_stream_output (): a column the select still compares keeps its value, and so does one
- * whose list the subquery cache shares or a remote sink or ON DUPLICATE KEY UPDATE reads. The clone is reused by
- * later executions, so the mark is cleared as well as set.
+ * whose list the subquery cache shares or a remote sink reads. The clone is reused by later executions, so the mark is
+ * cleared as well as set.
  */
 static bool
 qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
