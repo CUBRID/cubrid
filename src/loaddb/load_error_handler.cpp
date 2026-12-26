@@ -103,9 +103,26 @@ namespace cubload
   }
 
   void
+  error_handler::clear_deferred_message ()
+  {
+    m_deferred_message.clear ();
+  }
+
+  void
   error_handler::log_error_message (std::string &err_msg, bool fail, bool is_syntax_error)
   {
 #if defined (SERVER_MODE)
+    if (!m_deferred_message.empty ())
+      {
+	/* the literal a date or time conversion failed on, named in front of the failure itself */
+	if (m_deferred_message.back () != '\n')
+	  {
+	    m_deferred_message.append ("\n");
+	  }
+	err_msg.insert (0, m_deferred_message);
+	m_deferred_message.clear ();
+      }
+
     if (er_errid () != NO_ERROR && (er_has_error () || er_get_severity () == ER_WARNING_SEVERITY))
       {
 	// if there is an error set via er_set then report it as well
@@ -189,6 +206,8 @@ namespace cubload
       {
 	er_clear ();
 	set_error_on_current_line (true);
+	// nothing is said about an ignored error, so neither is the literal it was raised for
+	clear_deferred_message ();
       }
 
     return is_filtered;

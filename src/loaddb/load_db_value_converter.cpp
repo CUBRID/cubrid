@@ -94,6 +94,8 @@ namespace cubload
   int to_elem_null (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   template <data_type LDR>
   int to_db_fallback (const char *str, const size_t str_size, const attribute *attr, db_value *val);
+  template <conv_func NATURAL>
+  int to_db_cast_as_template (const char *str, const size_t str_size, const attribute *attr, db_value *val);
 
   using conv_setters = std::array<std::array<conv_func, NUM_LDR_TYPES>, NUM_DB_TYPES>;
   using elem_conv_setters = std::array<conv_func, NUM_LDR_TYPES>;
@@ -202,14 +204,23 @@ namespace cubload
      */
     setters_[DB_TYPE_MONETARY][LDR_MONETARY] = &to_db_monetary;
 
-    setters_[DB_TYPE_DATE][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_TIME][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_DATETIME][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_DATETIMETZ][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_DATETIMELTZ][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_TIMESTAMP][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_TIMESTAMPTZ][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_TIMESTAMPLTZ][LDR_STR] = &to_db_string;
+    /*
+     * A string into a date or time column, and an integer or a string into an
+     * enumeration, used to leave here uncast, so the store did the cast: the SA
+     * loader's object template, which says the parse error ('aaa' into a TIMESTAMP is
+     * -788) or a domain conflict (an index the enumeration does not have is -214), and
+     * the server's heap_attrinfo_set (), which says -181 for both. --error-control-file
+     * names codes, so one file could not skip the same row in both modes. The value is
+     * built as before and cast here, refused the way the object template refuses it.
+     */
+    setters_[DB_TYPE_DATE][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_TIME][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_DATETIME][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_DATETIMETZ][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_DATETIMELTZ][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_TIMESTAMP][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_TIMESTAMPTZ][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_TIMESTAMPLTZ][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
 
     setters_[DB_TYPE_DATE][LDR_DATE] = &to_db_date;
     setters_[DB_TYPE_TIME][LDR_TIME] = &to_db_time;
@@ -220,8 +231,8 @@ namespace cubload
     setters_[DB_TYPE_TIMESTAMPTZ][LDR_TIMESTAMPTZ] = &to_db_timestamptz;
     setters_[DB_TYPE_TIMESTAMPLTZ][LDR_TIMESTAMPLTZ] = &to_db_timestampltz;
 
-    setters_[DB_TYPE_ENUMERATION][LDR_INT] = &to_db_int;
-    setters_[DB_TYPE_ENUMERATION][LDR_STR] = &to_db_string;
+    setters_[DB_TYPE_ENUMERATION][LDR_INT] = &to_db_cast_as_template<&to_db_int>;
+    setters_[DB_TYPE_ENUMERATION][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
 
     return setters_;
   }
@@ -348,7 +359,8 @@ namespace cubload
    *    The value is built with the literal's natural type and handed to tp_value_cast() against the attribute domain.
    *    The same cast SQL INSERT performs on the same literal.
    */
-  static int cast_to_attr_domain (db_value *natural, const attribute *attr, db_value *val);
+  static int cast_to_attr_domain (db_value *natural, const attribute *attr, db_value *val,
+				  bool keep_cast_error = false);
 
   static int
   fallback_convert (const data_type ldr_type, const char *str, const size_t str_size, const attribute *attr,
@@ -395,9 +407,13 @@ namespace cubload
    *    The second half of fallback_convert (), shared with the binary section reader
    *    (binary_to_db_value ()), so a value read from either form of the object file is refused
    *    with the same error code and an --error-control-file names it the same way.
+   *
+   *    keep_cast_error(in): a cast that failed with an error of its own keeps that error,
+   *    as the SA loader's object template (obt_check_assignment ()) keeps it, instead of
+   *    the engine's ER_TP_CANT_COERCE. See to_db_cast_as_template ().
    */
   static int
-  cast_to_attr_domain (db_value *natural, const attribute *attr, db_value *val)
+  cast_to_attr_domain (db_value *natural, const attribute *attr, db_value *val, bool keep_cast_error)
   {
     const tp_domain &domain = attr->get_domain ();
     int error_code;
@@ -428,6 +444,11 @@ namespace cubload
 	    error_code = ER_OBJ_DOMAIN_CONFLICT;
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, attr->get_name ());
 	  }
+	else if (status == DOMAIN_ERROR && keep_cast_error && er_errid () != NO_ERROR)
+	  {
+	    /* the cast said why itself - the parse of 'aaa' as a TIMESTAMP says ER_TIMESTAMP_CONVERSION */
+	    error_code = er_errid ();
+	  }
 	else
 	  {
 	    /*
@@ -456,6 +477,40 @@ namespace cubload
   to_db_fallback (const char *str, const size_t str_size, const attribute *attr, db_value *val)
   {
     return fallback_convert (LDR, str, str_size, attr, val);
+  }
+
+  /*
+   * to_db_cast_as_template - build the value as NATURAL does, then cast it the way the object template would
+   *    return: NO_ERROR or an error code
+   *    str(in), str_size(in): the token
+   *    attr(in): attribute being set
+   *    val(out): value in the attribute's domain
+   * Note:
+   *    For a pair whose value used to reach the store uncast (see init_setters ()). The SA
+   *    loader's object template then cast it and said the cast's own error, or
+   *    ER_OBJ_DOMAIN_CONFLICT for a value the domain cannot take; the server loader's
+   *    heap_attrinfo_set () said ER_TP_CANT_COERCE for both. Casting here with the object
+   *    template's rules leaves the SA loader's codes as they were and gives the server
+   *    loader the same ones. NATURAL is the function the pair held before, so the value
+   *    handed to the cast is the one the store used to get.
+   */
+  template <conv_func NATURAL>
+  int
+  to_db_cast_as_template (const char *str, const size_t str_size, const attribute *attr, db_value *val)
+  {
+    db_value natural;
+
+    db_make_null (&natural);
+    db_make_null (val);
+
+    int error_code = NATURAL (str, str_size, attr, &natural);
+    if (error_code != NO_ERROR)
+      {
+	db_value_clear (&natural);
+	return error_code;
+      }
+
+    return cast_to_attr_domain (&natural, attr, val, true);
   }
 
   /*

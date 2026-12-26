@@ -70,8 +70,16 @@ namespace cubload
       template<typename... Args>
       void on_failure_with_line (int lineno, MSGCAT_LOADDB_MSG msg_id, Args &&... args);
 
+      /*
+       * Name a date or time literal that would not parse, with the failure that follows: the line is held
+       * and said in front of the error the row is reported with, so the row is one failure, and dropped
+       * if --error-control-file ignores that error. See log_error_message ().
+       */
       template<typename... Args>
-      void log_date_time_conversion_error (Args &&... args);
+      void defer_date_time_conversion_error (Args &&... args);
+
+      // forget a line held by defer_date_time_conversion_error () that no failure was reported after
+      void clear_deferred_message ();
 
       template<typename... Args>
       static std::string format_log_msg (MSGCAT_LOADDB_MSG msg_id, Args &&... args);
@@ -106,6 +114,7 @@ namespace cubload
       bool is_last_error_filtered ();
 
       bool m_current_line_has_error;
+      std::string m_deferred_message;	// said in front of the next failure, see defer_date_time_conversion_error ()
 
 #if defined (SERVER_MODE)
       session &m_session;
@@ -229,14 +238,16 @@ namespace cubload
 
   template<typename... Args>
   void
-  error_handler::log_date_time_conversion_error (Args &&... args)
+  error_handler::defer_date_time_conversion_error (Args &&... args)
   {
-    std::string err_msg;
-
-    err_msg.append (format (get_message_from_catalog (LOADDB_MSG_LINE), get_driver_lineno ()));
-    err_msg.append (format (get_message_from_catalog (LOADDB_MSG_CONVERSION_ERROR), std::forward<Args> (args)...));
-
-    log_error_message (err_msg, false);
+    /*
+     * Not logged here. Logging says er_msg () and clears it, so the failure reported for the row
+     * next found no error to match against --error-control-file: the row could not be skipped,
+     * and the session counted it twice, once for each message.
+     */
+    m_deferred_message = format (get_message_from_catalog (LOADDB_MSG_LINE), get_driver_lineno ());
+    m_deferred_message.append (format (get_message_from_catalog (LOADDB_MSG_CONVERSION_ERROR),
+				       std::forward<Args> (args)...));
   }
 
   template<typename... Args>
