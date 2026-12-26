@@ -32,4 +32,5 @@ The `cubrid loaddb` utility: a Bison/Flex grammar for the loaddb object-file for
 
 - The build generates C++ from the grammar: `load_grammar.yy` → `${CMAKE_BINARY_DIR}/load_grammar.cpp` and `load_lexer.l` → `load_lexer.cpp` (targets `gen_loader_grammar` and `gen_loader_lexer`, root `CMakeLists.txt`). Edit only the `.yy`/`.l` sources. The outputs are in the build directory and are not committed.
 - The server loader does not use the SQL `INSERT` path. It calls `locator_insert_force ()` / `locator_multi_insert_force ()` directly.
+- Neither loader checks foreign keys row by row, as a parent may come later in the object file. The client checks them with SQL after the load: `ldr_check_foreign_keys ()` in `load_db.c`, for both modes. The rows are committed by then and are kept.
 - The `unit_tests/loaddb/` module is disabled; see [unit_tests/AGENTS.md](../../unit_tests/AGENTS.md) before you enable it.

@@ -4676,6 +4676,13 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
   bool values_read = false;
   OID pk_root_oid;
 
+  if (LOG_CHECK_LOG_APPLIER (thread_p))
+    {
+      /* the master has committed the row, and may have done so without its parent (loaddb): apply it as it is. An error
+       * here would drop the row and leave the slave different from the master */
+      return NO_ERROR;
+    }
+
   db_make_null (&dbvalue);
   OID_SET_NULL (&pk_root_oid);
 
@@ -4830,11 +4837,6 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 	      if (key_dbvalue == &dbvalue)
 		{
 		  pr_clear_value (&dbvalue);
-		}
-
-	      if (LOG_CHECK_LOG_APPLIER (thread_p))
-		{
-		  continue;
 		}
 
 	      goto error;
