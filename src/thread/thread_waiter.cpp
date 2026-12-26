@@ -145,13 +145,16 @@ namespace cubthread
   }
 
   void
-  waiter::wait_inf (void)
+  waiter::wait_inf (const work_function &has_work)
   {
     std::unique_lock<std::mutex> lock (m_mutex);    /* mutex is also locked */
     goto_sleep ();
 
     // wait
-    m_condvar.wait (lock, [this] { return m_status == AWAKENING; });
+    if (!has_work || !has_work ())
+      {
+	m_condvar.wait (lock, [this] { return m_status == AWAKENING; });
+      }
 
     run ();
 
@@ -198,7 +201,7 @@ namespace cubthread
   }
 
   bool
-  waiter::wait_for (const std::chrono::system_clock::duration &delta)
+  waiter::wait_for (const std::chrono::system_clock::duration &delta, const work_function &has_work)
   {
     if (delta == std::chrono::microseconds (0))
       {
@@ -211,7 +214,7 @@ namespace cubthread
     std::unique_lock<std::mutex> lock (m_mutex);    // mutex is also locked
     goto_sleep ();
 
-    ret = m_condvar.wait_for (lock, delta, [this] { return m_status == AWAKENING; });
+    ret = (has_work && has_work ()) || m_condvar.wait_for (lock, delta, [this] { return m_status == AWAKENING; });
     if (!ret)
       {
 	Waiter_statistics.increment (m_stats, STAT_TIMEOUT_COUNT);
