@@ -33,6 +33,7 @@
 #include "tsc_timer.h"
 
 /* Forward declarations */
+class regu_variable_node;
 typedef struct val_descr VAL_DESCR;
 typedef struct val_list_node VAL_LIST;
 typedef struct xasl_node XASL_NODE;
@@ -46,6 +47,10 @@ struct xasl_state;
 #define HJOIN_RTF_MAX_KEYS		8
 #define HJOIN_RTF_MAX_PER_SCAN		8
 #define HJOIN_RTF_PROBE_SAMPLE		4096
+#define HJOIN_RTF_PROBE_SAMPLE_EARLY	256	/* ... with no filter on behind it, when a key is evaluated row by row */
+/* the least share of the sampled rows, in eighths, a filter has to drop to stay on */
+#define HJOIN_RTF_MIN_DROP		1
+#define HJOIN_RTF_MIN_DROP_EVAL		6	/* ... when a key of it is evaluated row by row (HJOIN_RTF_ENTRY.has_expr) */
 
 /*
  * 64-bit avalanche mixer (SplitMix64 finalizer) applied to the 32-bit canonical key hash.
@@ -191,7 +196,9 @@ struct hjoin_rtf_entry
   const HJOIN_RUNTIME_FILTER *rtf;	/* owned by build_xasl->proc.hashbuild.build_state */
   XASL_NODE *build_xasl;	/* owner HASHBUILD_PROC for trace stats */
   int key_cnt;			/* 1 .. HJOIN_RTF_MAX_KEYS */
-  DB_VALUE *key_vals[HJOIN_RTF_MAX_KEYS];	/* probe key DB_VALUE slots (target or outer stage val_list) */
+  DB_VALUE *key_vals[HJOIN_RTF_MAX_KEYS];	/* probe key DB_VALUE slots (target or outer stage val_list), or NULL */
+  regu_variable_node *key_regus[HJOIN_RTF_MAX_KEYS];	/* a key that is an expression over the target's columns, or NULL */
+  XASL_NODE *probe_xasl;	/* the stage whose probe_key_list key_regus point into */
   bool key_is_outer[HJOIN_RTF_MAX_KEYS];	/* true iff key_vals[k] belongs to a stage strictly outer to target */
   const HJOIN_KEY_DOMAIN *key_domains;	/* [key_cnt] borrowed from probe_spec */
   INT64 rows;
@@ -200,6 +207,9 @@ struct hjoin_rtf_entry
   bool applied;
   bool active;			/* false after adaptive disable */
   bool in_batch;		/* true while expr_batch evaluates this entry on heap pages */
+  bool has_expr;		/* a key is an expression: a row that passes computes it once more in the probe */
+  bool batch_ints;		/* with in_batch: the batch computes every expression key as integer vectors */
+  bool behind_join;		/* a condition or join before probe_xasl may drop rows that no filter on this scan drops */
 };
 
 typedef struct hjoin_rtf_list HJOIN_RTF_LIST;
@@ -221,10 +231,10 @@ extern bool hjoin_chain_defers_rows (const XASL_NODE * xasl);
 extern void hjoin_build_stats_reset (HASHBUILD_STATS * stats);
 
 /* Multi-stage Blocked Bloom RTF runtime helpers */
-extern bool hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry);
 extern void hjoin_rtf_list_mark_applied (XASL_NODE * xasl);
-extern unsigned int hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 * dropped);
-extern bool hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int *disabled_mask_out);
+extern void hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 * dropped);
+extern bool hjoin_rtf_list_pass_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, VAL_DESCR * vd,
+				     bool skip_batch_entries);
 extern int hjoin_rtf_hash_probe_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT64 * out_hash64);
 extern int hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NODE * orig);
 extern void hjoin_rtf_unbind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, XASL_NODE * orig);

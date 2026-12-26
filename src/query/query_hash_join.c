@@ -552,6 +552,7 @@ struct hjoin_build_state
   hjoin_build_lane *lanes;	/* [num_lanes] */
 
   bool want_rtf;
+  bool rtf_has_expr;
   bool rtf_live_during_spill;
   bool px_rtf_aborted;
   HJOIN_RUNTIME_FILTER *rtf;
@@ -2460,9 +2461,83 @@ hjoin_val_in_val_list (const VAL_LIST * val_list, const DB_VALUE * target)
   return false;
 }
 
+/* the stage of [root_xasl, probe_xasl) whose value list holds val, its position in *depth_out; NULL when none does */
+static XASL_NODE *
+hjoin_find_val_stage (XASL_NODE * root_xasl, const XASL_NODE * probe_xasl, const DB_VALUE * val, int *depth_out)
+{
+  int depth = 0;
+
+  for (XASL_NODE * s = root_xasl; s != NULL && s != probe_xasl; s = s->scan_ptr, depth++)
+    {
+      if (hjoin_val_in_val_list (s->val_list, val))
+	{
+	  *depth_out = depth;
+	  return s;
+	}
+    }
+  return NULL;
+}
+
+/* Can a scan evaluate regu ahead of the probe: operators whose value depends on their operands alone, over constants
+ * and the columns of one stage (*stage_out, NULL until the first column)? */
+static bool
+hjoin_rtf_key_expr_stage (const REGU_VARIABLE * regu, XASL_NODE * root_xasl, const XASL_NODE * probe_xasl,
+			  XASL_NODE ** stage_out, int *depth_out)
+{
+  /* reading a LOB costs more than the probe, and an interrupt of the read would be cleared with its other errors */
+  if (regu->xasl != NULL || (regu->domain != NULL && TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (regu->domain))))
+    {
+      return false;
+    }
+  if (regu->type == TYPE_INARITH)
+    {
+      const ARITH_TYPE *arith = regu->value.arithptr;
+
+      if (arith == NULL || arith->pred != NULL || !fetch_opcode_caches (arith->opcode)
+	  || regu_opcode_may_wait (arith->opcode))
+	{
+	  return false;
+	}
+      const REGU_VARIABLE *operands[] = { arith->leftptr, arith->rightptr, arith->thirdptr };
+    for (const REGU_VARIABLE * operand:operands)
+	{
+	  if (operand != NULL && !hjoin_rtf_key_expr_stage (operand, root_xasl, probe_xasl, stage_out, depth_out))
+	    {
+	      return false;
+	    }
+	}
+      return true;
+    }
+
+  /* a COLLATE on a leaf is written into the leaf's own value (fetch_peek_dbval ()), which the stages before the probe
+   * would then read */
+  if (REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_APPLY_COLLATION))
+    {
+      return false;
+    }
+  if (regu->type == TYPE_DBVAL || regu->type == TYPE_POS_VALUE)
+    {
+      return true;
+    }
+  if (regu->type != TYPE_CONSTANT || regu->value.dbvalptr == NULL)
+    {
+      return false;
+    }
+
+  int depth = 0;
+  XASL_NODE *stage = hjoin_find_val_stage (root_xasl, probe_xasl, regu->value.dbvalptr, &depth);
+  if (stage == NULL || (*stage_out != NULL && *stage_out != stage))
+    {
+      return false;
+    }
+  *stage_out = stage;
+  *depth_out = depth;
+  return true;
+}
+
 static XASL_NODE *
 hjoin_find_rtf_target_stage (XASL_NODE * root_xasl, XASL_NODE * probe_xasl, const HASH_PROBE_SPEC_TYPE * spec,
-			     DB_VALUE ** out_key_vals, bool * out_key_is_outer)
+			     DB_VALUE ** out_key_vals, REGU_VARIABLE ** out_key_regus, bool * out_key_is_outer)
 {
   if (root_xasl == NULL || probe_xasl == NULL || root_xasl->spec_list == NULL || root_xasl->val_list == NULL)
     {
@@ -2481,31 +2556,18 @@ hjoin_find_rtf_target_stage (XASL_NODE * root_xasl, XASL_NODE * probe_xasl, cons
   XASL_NODE *target = root_xasl;
   int target_depth = 0;
   int key_depths[HJOIN_RTF_MAX_KEYS];
+  bool key_is_expr[HJOIN_RTF_MAX_KEYS];
   REGU_VARIABLE_LIST pnode = spec->probe_key_list;
   for (int i = 0; i < spec->key_cnt; i++, pnode = pnode->next)
     {
-      if (pnode == NULL || pnode->value.type != TYPE_CONSTANT || pnode->value.xasl != NULL
-	  || pnode->value.conv != NULL || REGU_VARIABLE_IS_FLAGED (&pnode->value, REGU_VARIABLE_APPLY_COLLATION)
-	  || pnode->value.value.dbvalptr == NULL)
-	{
-	  return NULL;
-	}
       int found_depth = -1;
       XASL_NODE *found_stage = NULL;
-      int depth = 0;
-      for (XASL_NODE * s = root_xasl; s != NULL && s != probe_xasl; s = s->scan_ptr, depth++)
-	{
-	  if (hjoin_val_in_val_list (s->val_list, pnode->value.value.dbvalptr))
-	    {
-	      found_depth = depth;
-	      found_stage = s;
-	      break;
-	    }
-	}
-      if (found_stage == NULL)
+      if (pnode == NULL || !hjoin_rtf_key_expr_stage (&pnode->value, root_xasl, probe_xasl, &found_stage, &found_depth)
+	  || found_stage == NULL)
 	{
 	  return NULL;
 	}
+      key_is_expr[i] = (pnode->value.type != TYPE_CONSTANT || pnode->value.conv != NULL);
       key_depths[i] = found_depth;
       if (found_depth > target_depth)
 	{
@@ -2514,7 +2576,11 @@ hjoin_find_rtf_target_stage (XASL_NODE * root_xasl, XASL_NODE * probe_xasl, cons
 	}
       if (out_key_vals != NULL)
 	{
-	  out_key_vals[i] = pnode->value.value.dbvalptr;
+	  out_key_vals[i] = key_is_expr[i] ? NULL : pnode->value.value.dbvalptr;
+	}
+      if (out_key_regus != NULL)
+	{
+	  out_key_regus[i] = key_is_expr[i] ? &pnode->value : NULL;
 	}
     }
 
@@ -2528,6 +2594,10 @@ hjoin_find_rtf_target_stage (XASL_NODE * root_xasl, XASL_NODE * probe_xasl, cons
 	}
       if (is_outer)
 	{
+	  if (key_is_expr[i])
+	    {
+	      return NULL;	/* shortcut: an expression over an outer stage's columns gets no filter */
+	    }
 	  has_outer_key = true;
 	}
     }
@@ -2598,8 +2668,15 @@ hjoin_prepare_chain_before_aptrs (XASL_NODE * root_xasl)
       if (spec->build_xasl != NULL && spec->build_xasl->type == HASHBUILD_PROC)
 	{
 	  spec->build_xasl->proc.hashbuild.key_domains = spec->key_domains;
+	  REGU_VARIABLE *key_regus[HJOIN_RTF_MAX_KEYS] = { NULL };
+
 	  spec->build_xasl->proc.hashbuild.want_rtf =
-	    rtf_enabled && (hjoin_find_rtf_target_stage (root_xasl, x, spec, NULL, NULL) != NULL);
+	    rtf_enabled && (hjoin_find_rtf_target_stage (root_xasl, x, spec, NULL, key_regus, NULL) != NULL);
+	  spec->build_xasl->proc.hashbuild.rtf_has_expr = false;
+	  for (int k = 0; k < HJOIN_RTF_MAX_KEYS; k++)
+	    {
+	      spec->build_xasl->proc.hashbuild.rtf_has_expr |= (key_regus[k] != NULL);
+	    }
 	  hjoin_build_stats_reset (&spec->build_xasl->proc.hashbuild.stats);
 	}
       memset (&spec->stats, 0, sizeof (HASHPROBE_STATS));
@@ -2645,7 +2722,8 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 	{
 	  DB_VALUE *key_vals[HJOIN_RTF_MAX_KEYS];
 	  bool key_is_outer[HJOIN_RTF_MAX_KEYS] = { false };
-	  XASL_NODE *target = hjoin_find_rtf_target_stage (root_xasl, x, spec, key_vals, key_is_outer);
+	  REGU_VARIABLE *key_regus[HJOIN_RTF_MAX_KEYS];
+	  XASL_NODE *target = hjoin_find_rtf_target_stage (root_xasl, x, spec, key_vals, key_regus, key_is_outer);
 	  if (target != NULL)
 	    {
 	      if (target->rtf_list == NULL)
@@ -2657,9 +2735,29 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 		      return ER_OUT_OF_VIRTUAL_MEMORY;
 		    }
 		}
-	      if (target->rtf_list->count < HJOIN_RTF_MAX_PER_SCAN)
+	      HJOIN_RTF_LIST *list = target->rtf_list;
+	      int at = list->count;
+	      int stages = 0;
+	      bool behind_join = false;
+
+	      for (XASL_NODE * s = target; s != x; s = s->scan_ptr)
 		{
-		  HJOIN_RTF_ENTRY *e = &target->rtf_list->entries[target->rtf_list->count++];
+		  stages++;
+		  behind_join |= (s->during_join_pred != NULL || s->after_join_pred != NULL || s->if_pred != NULL
+				  || s->bptr_list != NULL || s->fptr_list != NULL);
+		}
+	      behind_join |= list->count + 1 < stages;
+
+	      /* a column key costs a hash, an expression its evaluation: column keys go first and keep the slots */
+	      while (!bx->proc.hashbuild.rtf_has_expr && at > 0 && list->entries[at - 1].has_expr)
+		{
+		  at--;
+		}
+	      if (at < HJOIN_RTF_MAX_PER_SCAN)
+		{
+		  HJOIN_RTF_ENTRY *e = &list->entries[at];
+		  list->count = MIN (list->count + 1, HJOIN_RTF_MAX_PER_SCAN);
+		  memmove (e + 1, e, (list->count - 1 - at) * sizeof (*e));
 		  memset (e, 0, sizeof (*e));
 		  e->rtf = bs->rtf;
 		  e->build_xasl = bx;
@@ -2667,8 +2765,12 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 		  for (int k = 0; k < spec->key_cnt; k++)
 		    {
 		      e->key_vals[k] = key_vals[k];
+		      e->key_regus[k] = key_regus[k];
+		      e->has_expr |= (key_regus[k] != NULL);
 		      e->key_is_outer[k] = key_is_outer[k];
 		    }
+		  e->probe_xasl = x;
+		  e->behind_join = behind_join;
 		  e->key_domains = spec->key_domains;
 		  e->active = true;
 		}
@@ -2704,16 +2806,68 @@ hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
     }
 }
 
-bool
-hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry)
+/* Whether the filter is on and evaluates an expression for each row: the batch does not compute its keys as integers. */
+static bool
+hjoin_rtf_entry_evals_rows (const HJOIN_RTF_ENTRY & entry)
 {
-  if (entry != NULL && entry->active && entry->dropped * 8 < entry->rows)
+  return entry.active && entry.has_expr && !(entry.in_batch && entry.batch_ints);
+}
+
+/* Turn a filter off that did not drop enough of its first rows to pay for itself. One that evaluates an expression for
+ * each row also goes off behind a condition or join that may drop most of the rows before their evaluation
+ * (behind_join), which a join becomes when its own filter goes off: a later filter past its sample goes off with it. */
+static void
+hjoin_rtf_entry_sample (HJOIN_RTF_LIST * list, int at)
+{
+  HJOIN_RTF_ENTRY *entry = &list->entries[at];
+  const bool evals_rows = hjoin_rtf_entry_evals_rows (*entry);
+  const int min_drop = evals_rows ? HJOIN_RTF_MIN_DROP_EVAL : HJOIN_RTF_MIN_DROP;
+
+  if (entry->active && ((evals_rows && entry->behind_join) || entry->dropped * 8 < entry->rows * min_drop))
     {
       entry->active = false;
       entry->off_at = entry->rows;
-      return true;
+      for (int i = at + 1; i < list->count; i++)
+	{
+	  HJOIN_RTF_ENTRY *later = &list->entries[i];
+
+	  later->behind_join |= entry->dropped * 8 >= entry->rows * HJOIN_RTF_MIN_DROP;
+	  if (later->behind_join && later->rows >= HJOIN_RTF_PROBE_SAMPLE && hjoin_rtf_entry_evals_rows (*later))
+	    {
+	      hjoin_rtf_entry_sample (list, i);
+	    }
+	}
     }
-  return false;
+}
+
+/* Whether to judge the filter, which has gone from prev rows to entry->rows. One that evaluates an expression for each
+ * row is judged again whenever they double, and early if no such filter is behind it: it decides on those too. */
+static bool
+hjoin_rtf_entry_due (const HJOIN_RTF_LIST * list, const HJOIN_RTF_ENTRY * entry, INT64 prev)
+{
+  const bool evals_rows = hjoin_rtf_entry_evals_rows (*entry);
+  const bool early = evals_rows && entry->rows < HJOIN_RTF_PROBE_SAMPLE
+    && std::none_of (entry + 1, list->entries + list->count, hjoin_rtf_entry_evals_rows);
+
+  return entry->rows >= (early ? HJOIN_RTF_PROBE_SAMPLE_EARLY : HJOIN_RTF_PROBE_SAMPLE)
+    && (evals_rows ? (entry->rows ^ prev) > prev : prev < HJOIN_RTF_PROBE_SAMPLE);
+}
+
+/* A row failed to evaluate or convert a key of entry from. Only the probe may raise the error, if the row
+ * reaches it, so no later expression filter may drop such a row; the scan's other rows are likely to fail too. */
+static void
+hjoin_rtf_list_off_exprs (HJOIN_RTF_LIST * list, int from)
+{
+  for (int i = from; i < list->count; i++)
+    {
+      HJOIN_RTF_ENTRY *e = &list->entries[i];
+
+      if (e->has_expr && e->active)
+	{
+	  e->active = false;
+	  e->off_at = MAX (e->rows, 1);
+	}
+    }
 }
 
 void
@@ -2732,21 +2886,19 @@ hjoin_rtf_list_mark_applied (XASL_NODE * xasl)
     }
 }
 
-unsigned int
+void
 hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 * dropped)
 {
-  unsigned int disabled_mask = 0;
-
   if (xasl == NULL || xasl->rtf_list == NULL || rows == NULL || dropped == NULL)
     {
-      return 0;
+      return;
     }
 
   HJOIN_RTF_LIST *list = xasl->rtf_list;
   for (int i = 0; i < list->count; i++)
     {
       HJOIN_RTF_ENTRY *e = &list->entries[i];
-      if (!e->in_batch || !e->active || rows[i] == 0)
+      if (!e->in_batch || rows[i] == 0)
 	{
 	  continue;
 	}
@@ -2754,12 +2906,15 @@ hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 
       e->applied = true;
       e->rows += rows[i];
       e->dropped += dropped[i];
-      if (prev < HJOIN_RTF_PROBE_SAMPLE && e->rows >= HJOIN_RTF_PROBE_SAMPLE && hjoin_rtf_entry_sample (e))
+      if (!e->active)
 	{
-	  disabled_mask |= (1u << i);
+	  e->off_at = e->rows;	/* a row of this chunk turned it off (a parallel scan passes them on first) */
+	}
+      if (hjoin_rtf_entry_due (list, e, prev))
+	{
+	  hjoin_rtf_entry_sample (list, i);
 	}
     }
-  return disabled_mask;
 }
 
 /* The hash of one probe key of a runtime filter, in the domain the build side hashes it (mht_valhash64 ()).
@@ -2799,12 +2954,8 @@ hjoin_rtf_hash_probe_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UIN
 }
 
 bool
-hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int *disabled_mask_out)
+hjoin_rtf_list_pass_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, VAL_DESCR * vd, bool skip_batch_entries)
 {
-  if (disabled_mask_out != NULL)
-    {
-      *disabled_mask_out = 0;
-    }
   if (xasl == NULL || xasl->rtf_list == NULL)
     {
       return true;
@@ -2830,8 +2981,16 @@ hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int
       for (int k = 0; k < e->key_cnt; k++)
 	{
 	  UINT64 key_h64 = 0;
+	  DB_VALUE *key_val = e->key_vals[k];
 
-	  rc = hjoin_rtf_hash_probe_key (&e->key_domains[k], e->key_vals[k], &key_h64);
+	  if (e->key_regus[k] != NULL
+	      && fetch_peek_dbval (thread_p, e->key_regus[k], vd, NULL, NULL, NULL, &key_val) != NO_ERROR)
+	    {
+	      er_clear ();
+	      rc = -1;
+	      break;
+	    }
+	  rc = hjoin_rtf_hash_probe_key (&e->key_domains[k], key_val, &key_h64);
 	  if (rc <= 0)
 	    {
 	      break;
@@ -2839,8 +2998,8 @@ hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int
 	  h64 = mht_combinehash64 (h64, key_h64);
 	}
 
-      /* a NULL key never matches an INNER/SEMI join: the row drops. A key that fails to convert passes the row, so that
-       * the probe raises the error. Otherwise the keys' hash as hjoin_hash_key_values () gives it. */
+      /* a NULL key never matches an INNER/SEMI join: the row drops. A key that fails to evaluate or convert passes
+       * the row, so that the probe raises the error. Otherwise the keys' hash as hjoin_hash_key_values () gives it. */
       bool pass = (rc > 0) ? hjoin_rtf_test_hash64 (e->rtf, hjoin_mix64 (mht_foldhash64_to_32 (h64))) : (rc < 0);
 
       e->rows++;
@@ -2848,12 +3007,16 @@ hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int
 	{
 	  e->dropped++;
 	}
-      if (e->rows == HJOIN_RTF_PROBE_SAMPLE && hjoin_rtf_entry_sample (e))
+      if (rc < 0)
 	{
-	  if (disabled_mask_out != NULL)
-	    {
-	      *disabled_mask_out |= (1u << i);
-	    }
+	  hjoin_rtf_list_off_exprs (list, i);
+	}
+      /* an entry that left the batch after its sample evaluates its key for each row from here on */
+      if (hjoin_rtf_entry_due (list, e, e->rows - 1)
+	  || (e->batch_ints && !e->in_batch && e->rows > HJOIN_RTF_PROBE_SAMPLE))
+	{
+	  e->batch_ints &= e->in_batch;
+	  hjoin_rtf_entry_sample (list, i);
 	}
       if (!pass)
 	{
@@ -2900,6 +3063,18 @@ hjoin_map_val_across_chain (const XASL_NODE * orig_root, const XASL_NODE * orig_
   return NULL;
 }
 
+/* the clone's copy of a stage of orig_root's chain */
+static XASL_NODE *
+hjoin_map_stage_across_chain (const XASL_NODE * orig_root, XASL_NODE * clone_root, const XASL_NODE * stage)
+{
+  while (orig_root != NULL && clone_root != NULL && orig_root != stage)
+    {
+      orig_root = orig_root->scan_ptr;
+      clone_root = clone_root->scan_ptr;
+    }
+  return (orig_root != NULL) ? clone_root : NULL;
+}
+
 int
 hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NODE * orig)
 {
@@ -2942,12 +3117,27 @@ hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NOD
 	  e.build_xasl = src->build_xasl;
 	  e.key_cnt = src->key_cnt;
 	  e.key_domains = src->key_domains;
+	  e.behind_join = src->behind_join;
 	  e.active = true;
 	  e.in_batch = false;
 
-	  bool ok = true;
-	  for (int k = 0; k < src->key_cnt; k++)
+	  e.probe_xasl = hjoin_map_stage_across_chain (orig, clone, src->probe_xasl);
+	  if (e.probe_xasl == NULL)
 	    {
+	      continue;
+	    }
+
+	  bool ok = true;
+	  REGU_VARIABLE_LIST pnode = ACCESS_SPEC_HASH_PROBE_SPEC (e.probe_xasl->spec_list).probe_key_list;
+	  for (int k = 0; k < src->key_cnt; k++, pnode = pnode->next)
+	    {
+	      if (src->key_regus[k] != NULL)
+		{
+		  /* the clone's own copy: evaluating it writes the result into the node */
+		  e.key_regus[k] = &pnode->value;
+		  e.has_expr = true;
+		  continue;
+		}
 	      DB_VALUE *mapped = hjoin_map_val_across_chain (orig, os, clone, src->key_vals[k]);
 	      if (mapped == NULL)
 		{
@@ -3093,9 +3283,10 @@ hjoin_build_ensure_s2_bloom (HJOIN_BUILD_STATE * bs, bool force_no_rtf)
     }
   bs->s2_tried = true;
 
-  /* Allocate Stage 2 per-partition Blocked Bloom only when spilling and Stage 1 does not already filter this join. */
-  bool want_s2 = (force_no_rtf || !bs->want_rtf || bs->join_type == JOIN_LEFT || bs->join_type == JOIN_ANTI
-		  || bs->est_build_keys > HJOIN_RTF_MAX_BUILD_KEYS);
+  /* Allocate Stage 2 per-partition Blocked Bloom only when spilling and Stage 1 does not already filter this join. A
+   * Stage 1 over an expression may turn itself off where Stage 2, which tests the hash the probe has, still pays. */
+  bool want_s2 = (force_no_rtf || !bs->want_rtf || bs->rtf_has_expr || bs->join_type == JOIN_LEFT
+		  || bs->join_type == JOIN_ANTI || bs->est_build_keys > HJOIN_RTF_MAX_BUILD_KEYS);
   if (!want_s2 || bs->mem_limit == 0)
     {
       return;
@@ -3516,6 +3707,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   bs->dedup_keys = ((node->join_type == JOIN_SEMI || node->join_type == JOIN_ANTI) && !node->has_during_join_pred);
   bs->has_nested_probe = hjoin_chain_has_hash_probe (build_xasl);
   bs->want_rtf = node->want_rtf;
+  bs->rtf_has_expr = node->rtf_has_expr;
   bs->rtf_live_during_spill = false;
   bs->px_rtf_aborted = false;
   bs->rtf = NULL;
@@ -4151,7 +4343,8 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
     }
 
   /* If Stage 1 RTF survived for INNER/SEMI, discard Stage 2 Bloom to avoid duplicating filter memory. */
-  if (bs->s2_bloom != NULL && bs->rtf != NULL && (bs->join_type == JOIN_INNER || bs->join_type == JOIN_SEMI))
+  if (bs->s2_bloom != NULL && bs->rtf != NULL && !bs->rtf_has_expr
+      && (bs->join_type == JOIN_INNER || bs->join_type == JOIN_SEMI))
     {
       hjoin_s2_bloom_destroy (bs->s2_bloom);
       bs->s2_bloom = NULL;
@@ -7069,14 +7262,18 @@ hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	      /* Stage 2 per-partition Blocked Bloom check immediately before spilling. */
 	      if (ps->s2_active && bs->s2_bloom != NULL)
 		{
+		  const bool may_match = hjoin_s2_bloom_test (bs->s2_bloom, p, h32);
+
 		  ps->s2_probed++;
-		  if (!hjoin_s2_bloom_test (bs->s2_bloom, p, h32))
+		  ps->s2_dropped += may_match ? 0 : 1;
+		  /* Stage 1 over an expression hides the rows it drops from this sample and may turn itself off later */
+		  if (!bs->rtf_has_expr && ps->s2_probed == HJOIN_S2_BLOOM_SAMPLE
+		      && ps->s2_dropped * 10ULL < ps->s2_probed)
 		    {
-		      ps->s2_dropped++;
-		      if (ps->s2_probed == HJOIN_S2_BLOOM_SAMPLE && ps->s2_dropped * 10ULL < ps->s2_probed)
-			{
-			  ps->s2_active = false;
-			}
+		      ps->s2_active = false;
+		    }
+		  if (!may_match)
+		    {
 		      ps->state = HJOIN_PROBE_DONE;
 		      if (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_ANTI)
 			{
@@ -7094,10 +7291,6 @@ hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 			  return hjoin_probe_emit_downstream (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
 			}
 		      return S_END;
-		    }
-		  if (ps->s2_probed == HJOIN_S2_BLOOM_SAMPLE && ps->s2_dropped * 10ULL < ps->s2_probed)
-		    {
-		      ps->s2_active = false;
 		    }
 		}
 

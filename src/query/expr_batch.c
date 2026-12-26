@@ -126,6 +126,7 @@ enum eb_op
   EB_OP_ADD = 0,
   EB_OP_SUB,
   EB_OP_MUL,
+  EB_OP_MOD,			/* integers only; a zero divisor gives the dividend (db_mod_dbval ()) */
   EB_OP_INT2NUM,		/* int64 -> NUMERIC word, scale 0 (an integer wrapped for a NUMERIC operator) */
   EB_OP_I2F,			/* int64 -> double (an integer widened for a DOUBLE tree) */
   EB_OP_MASK_PUSH,		/* rows whose in1 is NULL leave the mask until the matching pop */
@@ -138,13 +139,22 @@ enum eb_op
 /* kid_leaf: runtime filter slot s is encoded as EB_KID_RTF_BASE - s (i.e. -2, -3, ...) */
 #define EB_KID_RTF_BASE (-2)
 
+/* the type group of a fused operand tree (eb_fused_tree ()) */
+enum eb_group
+{
+  EB_GROUP_INT = 1,
+  EB_GROUP_DOUBLE,
+  EB_GROUP_NUMERIC
+};
+
 typedef enum eb_rtf_key_mode
 {
   EB_RTF_KEY_INT64 = 0,		/* EB_I64 -> SMALLINT, INTEGER, BIGINT or DATE */
   EB_RTF_KEY_NUM,		/* EB_N64 / EB_NUM -> NUMERIC (value hash, independent of precision/scale) */
   EB_RTF_KEY_DOUBLE,		/* EB_F64 -> FLOAT or DOUBLE, EB_I64 -> DOUBLE (canon -0.0/NaN) */
   EB_RTF_KEY_STR,		/* EB_STR -> CHAR / VARCHAR same codeset, target_collation */
-  EB_RTF_KEY_OUTER_VAL		/* invariant outer-stage DB_VALUE hashed once per batch */
+  EB_RTF_KEY_OUTER_VAL,		/* invariant outer-stage DB_VALUE hashed once per batch */
+  EB_RTF_KEY_EXPR		/* an expression evaluated per row over the columns in EB_RTF_SLOT.args */
 } EB_RTF_KEY_MODE;
 
 typedef struct eb_rtf_key EB_RTF_KEY;
@@ -155,7 +165,20 @@ struct eb_rtf_key
   EB_RTF_KEY_MODE mode;
   int target_collation;
   const DB_VALUE *outer_val;
-  const HJOIN_KEY_DOMAIN *outer_kd;
+  const HJOIN_KEY_DOMAIN *outer_kd;	/* EB_RTF_KEY_OUTER_VAL, EB_RTF_KEY_EXPR */
+  REGU_VARIABLE *regu;		/* EB_RTF_KEY_EXPR */
+};
+
+#define EB_RTF_MAX_ARGS (16)
+
+/* a column the slot's expression keys read */
+typedef struct eb_rtf_arg EB_RTF_ARG;
+struct eb_rtf_arg
+{
+  int vec;
+  int col;
+  DB_VALUE *slot;		/* the value-list slot the expression reads it from */
+  bool per_row;			/* an EB_RTF_KEY_EXPR key reads it: its slot is written for each row */
 };
 
 typedef struct eb_rtf_slot EB_RTF_SLOT;
@@ -164,8 +187,12 @@ struct eb_rtf_slot
   const HJOIN_RUNTIME_FILTER *rtf;
   int entry_idx;		/* index in HJOIN_RTF_LIST::entries[] */
   int key_cnt;
-  bool active;
+  HJOIN_RTF_ENTRY *entry;	/* its active: the row path and the chunks' counts turn the filter off */
   EB_RTF_KEY keys[HJOIN_RTF_MAX_KEYS];
+  EB_RTF_ARG args[EB_RTF_MAX_ARGS];
+  int n_args;
+  int step_from;		/* plan->steps [step_from, step_to) compute its integer expression keys */
+  int step_to;
 };
 
 typedef struct eb_hbuild_col EB_HBUILD_COL;
@@ -474,6 +501,8 @@ struct expr_batch_plan
   /* Multi-stage Blocked Bloom runtime filters evaluated as trailing AND terms. */
   EB_RTF_SLOT rtfs[HJOIN_RTF_MAX_PER_SCAN];
   int n_rtfs;
+  int n_rtf_steps;		/* the first steps are the runtime filters' keys, run with the filter, ... */
+  int n_rtf_vecs;		/* ... and their scalars are among the first vectors */
   HEAP_CACHE_ATTRINFO *pred_attr_cache;	/* armed per surviving row for the per-row terms */
   bool arm_pred_cache;
 
@@ -562,14 +591,14 @@ static int eb_decline (EB_BUILD * b, const char *why);
 
 static void *eb_arena_alloc (EXPR_BATCH_PLAN * plan, size_t bytes);
 static int eb_fallback (EXPR_BATCH_PLAN * plan, const char *why);
-static int eb_load_scalars (EXPR_BATCH_PLAN * plan);
+static int eb_load_scalars (EXPR_BATCH_PLAN * plan, int from, int to);
 static int eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct val_descr *vd);
 static int eb_extract (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const int *rows, int n, int only_col);
 static int eb_num_leaf_constant (EB_LEAF * leaf, const DB_VALUE * k, int col_scale);
 static int eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, struct val_descr *vd);
 static int eb_layout_rows (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch);
 static void eb_choose_pointed (EXPR_BATCH_PLAN * plan);
-static int eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch);
+static int eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int from, int to);
 static void eb_pack_dbv (const EXPR_BATCH_PLAN * plan, const EB_VEC * vec, int r, DB_VALUE * out);
 
 /* a shared NUMERIC element read from a floating NUMERIC (domain precision DB_DEFAULT_NUMERIC_PRECISION, its own
@@ -2564,11 +2593,144 @@ eb_bind_key_hash_mode (const EXPR_BATCH_PLAN * plan, int vec, int col, const TP_
     }
 }
 
+/* the type of a leaf of an integer expression: a column's as stored, a constant's own; DB_TYPE_UNKNOWN when it has none */
+static DB_TYPE
+eb_int_leaf_type (const EB_BUILD * b, const REGU_VARIABLE * regu)
+{
+  if (regu->type == TYPE_CONSTANT)
+    {
+      ATTR_ID attrid;
+      HEAP_CACHE_ATTRINFO *attr_cache;
+      HEAP_RAW_LOCATOR loc;
+
+      return (eb_slot_lookup (b, regu->value.dbvalptr, &attrid, &attr_cache) && attr_cache != NULL
+	      && heap_attrinfo_raw_locator (attr_cache, attrid,
+					    &loc) == NO_ERROR) ? (DB_TYPE) loc.type : DB_TYPE_UNKNOWN;
+    }
+
+  const DB_VALUE *value = expr_raw_const_value (regu, b->in->vd);
+
+  return (value != NULL && !DB_IS_NULL (value)) ? DB_VALUE_DOMAIN_TYPE (value) : DB_TYPE_UNKNOWN;
+}
+
+/* the type of an integer expression the batch computes as vectors, DB_TYPE_UNKNOWN for any other: each operator's
+ * result is of its wider operand's type, as the row path computes and overflows it */
+static DB_TYPE
+eb_int_expr_type (const EB_BUILD * b, const REGU_VARIABLE * regu)
+{
+  DB_TYPE type;
+
+  if (regu->conv != NULL || regu->xasl != NULL)
+    {
+      return DB_TYPE_UNKNOWN;
+    }
+  if (regu->type != TYPE_INARITH)
+    {
+      type = eb_int_leaf_type (b, regu);
+      return (type == DB_TYPE_SHORT || type == DB_TYPE_INTEGER || type == DB_TYPE_BIGINT) ? type : DB_TYPE_UNKNOWN;
+    }
+
+  const ARITH_TYPE *arith = regu->value.arithptr;
+  if (arith->opcode != T_ADD && arith->opcode != T_SUB && arith->opcode != T_MUL && arith->opcode != T_MOD)
+    {
+      return DB_TYPE_UNKNOWN;
+    }
+
+  DB_TYPE left = eb_int_expr_type (b, arith->leftptr);
+  DB_TYPE right = eb_int_expr_type (b, arith->rightptr);
+  if (left == DB_TYPE_UNKNOWN || right == DB_TYPE_UNKNOWN || (arith->opcode == T_MOD && left != right))
+    {
+      return DB_TYPE_UNKNOWN;
+    }
+  if (left == DB_TYPE_BIGINT || right == DB_TYPE_BIGINT)
+    {
+      type = DB_TYPE_BIGINT;
+    }
+  else
+    {
+      type = (left == DB_TYPE_INTEGER || right == DB_TYPE_INTEGER) ? DB_TYPE_INTEGER : DB_TYPE_SHORT;
+    }
+  return (regu->domain != NULL && TP_DOMAIN_TYPE (regu->domain) == type) ? type : DB_TYPE_UNKNOWN;
+}
+
+/* the columns an expression key reads into slot->args; false when the batch cannot decode one */
+static bool
+eb_add_rtf_args (EB_BUILD * b, EB_RTF_SLOT * slot, const REGU_VARIABLE * regu, bool per_row)
+{
+  if (regu->type == TYPE_INARITH)
+    {
+      const ARITH_TYPE *arith = regu->value.arithptr;
+
+      return ((arith->leftptr == NULL || eb_add_rtf_args (b, slot, arith->leftptr, per_row))
+	      && (arith->rightptr == NULL || eb_add_rtf_args (b, slot, arith->rightptr, per_row))
+	      && (arith->thirdptr == NULL || eb_add_rtf_args (b, slot, arith->thirdptr, per_row)));
+    }
+  if (regu->type != TYPE_CONSTANT)
+    {
+      return true;
+    }
+  for (int i = 0; i < slot->n_args; i++)
+    {
+      if (slot->args[i].slot == regu->value.dbvalptr)
+	{
+	  slot->args[i].per_row |= per_row;
+	  return true;
+	}
+    }
+
+  ATTR_ID attrid;
+  HEAP_CACHE_ATTRINFO *attr_cache;
+  if (slot->n_args >= EB_RTF_MAX_ARGS || !eb_slot_lookup (b, regu->value.dbvalptr, &attrid, &attr_cache))
+    {
+      return false;
+    }
+  EB_RTF_ARG *arg = &slot->args[slot->n_args];
+  bool saved_allow_str = b->allow_str;
+  b->allow_str = true;
+  arg->vec = eb_new_col_vec (b, attr_cache, attrid);
+  b->allow_str = saved_allow_str;
+  if (arg->vec < 0)
+    {
+      b->why_not = NULL;
+      return false;
+    }
+  arg->col = eb_col_of_vec (b->plan, arg->vec);
+  arg->slot = regu->value.dbvalptr;
+  arg->per_row = per_row;
+  slot->n_args++;
+  return arg->col >= 0;
+}
+
+/* an expression key: integer steps when every operator has a kernel, else its regu evaluated per row; false when the
+ * batch cannot read a column of it */
+static bool
+eb_build_rtf_expr_key (EB_BUILD * b, EB_RTF_SLOT * slot, REGU_VARIABLE * regu, const HJOIN_KEY_DOMAIN * kd,
+		       const TP_DOMAIN * target_dom, EB_RTF_KEY * rk)
+{
+  DB_TYPE type = eb_int_expr_type (b, regu);
+
+  if (type != DB_TYPE_UNKNOWN && (type == TP_DOMAIN_TYPE (target_dom) || TP_DOMAIN_TYPE (target_dom) == DB_TYPE_DOUBLE))
+    {
+      int vec;
+
+      return (eb_add_rtf_args (b, slot, regu, false) && eb_fused_tree (b, regu, EB_GROUP_INT, &vec) == NO_ERROR
+	      && eb_bind_key_hash_mode (b->plan, vec, -1, target_dom, rk));
+    }
+
+  rk->vec = -1;
+  rk->col = -1;
+  rk->mode = EB_RTF_KEY_EXPR;
+  rk->outer_kd = kd;
+  rk->regu = regu;
+  return eb_add_rtf_args (b, slot, regu, true);
+}
+
 static int
 eb_build_rtf_leaf (EB_BUILD * b)
 {
   EXPR_BATCH_PLAN *plan = b->plan;
   HJOIN_RTF_LIST *list = b->in->rtf_list;
+  bool row_path = false;
 
   if (list == NULL || list->count <= 0)
     {
@@ -2591,9 +2753,11 @@ eb_build_rtf_leaf (EB_BUILD * b)
       slot.rtf = e->rtf;
       slot.entry_idx = i;
       slot.key_cnt = e->key_cnt;
-      slot.active = true;
+      slot.entry = e;
+      slot.step_from = plan->n_steps;
 
       bool ok = true;
+      bool evals_rows = false;
       int local_keys = 0;
       for (int k = 0; k < e->key_cnt; k++)
 	{
@@ -2602,10 +2766,22 @@ eb_build_rtf_leaf (EB_BUILD * b)
 	  const HJOIN_KEY_DOMAIN *kd = &e->key_domains[k];
 	  const TP_DOMAIN *target_dom = (kd->common_dom != NULL) ? kd->common_dom : kd->probe_dom;
 
-	  if (e->key_vals[k] == NULL || target_dom == NULL)
+	  if ((e->key_vals[k] == NULL && e->key_regus[k] == NULL) || target_dom == NULL)
 	    {
 	      ok = false;
 	      break;
+	    }
+
+	  if (e->key_regus[k] != NULL)
+	    {
+	      ok = eb_build_rtf_expr_key (b, &slot, e->key_regus[k], kd, target_dom, &slot.keys[k]);
+	      if (!ok)
+		{
+		  break;
+		}
+	      evals_rows |= (slot.keys[k].mode == EB_RTF_KEY_EXPR);
+	      local_keys++;
+	      continue;
 	    }
 
 	  if (!eb_slot_lookup (b, e->key_vals[k], &attrid, &attr_cache))
@@ -2658,10 +2834,14 @@ eb_build_rtf_leaf (EB_BUILD * b)
 	    }
 	}
 
-      if (!ok || local_keys == 0)
+      /* the batch runs before the row path: an expression evaluated per row stays behind an earlier key left there */
+      if (!ok || local_keys == 0 || (evals_rows && row_path))
 	{
+	  row_path = true;
+	  plan->n_steps = slot.step_from;
 	  continue;
 	}
+      slot.step_to = plan->n_steps;
 
       int *kids = (plan->kid_leaf == NULL)
 	? (int *) db_private_alloc (b->thread_p, sizeof (int) * (plan->n_kids + 1))
@@ -2675,8 +2855,11 @@ eb_build_rtf_leaf (EB_BUILD * b)
       plan->kid_leaf = kids;
       plan->kid_leaf[plan->n_kids++] = EB_KID_RTF_BASE - slot_idx;
       e->in_batch = true;
+      e->batch_ints = !evals_rows;
     }
 
+  plan->n_rtf_steps = plan->n_steps;
+  plan->n_rtf_vecs = plan->n_vecs;
   return NO_ERROR;
 }
 
@@ -3120,6 +3303,10 @@ eb_choose_pointed (EXPR_BATCH_PLAN * plan)
 		    }
 		}
 	    }
+	  for (int k = 0; k < plan->rtfs[i].n_args; k++)
+	    {
+	      other_uses += (plan->rtfs[i].args[k].vec == col->vec);
+	    }
 	}
       for (i = 0; i < plan->n_steps; i++)
 	{
@@ -3520,13 +3707,6 @@ eb_build_program (EB_BUILD * b)
 /* a fused aggregate operand tree (REGU_VARIABLE_AGG_OPERAND, fetch_agg_expr_eval_* in fetch.c):
  * the same walk, each leaf a vector and each operator a step of the tree's type group */
 
-enum eb_group
-{
-  EB_GROUP_INT = 1,
-  EB_GROUP_DOUBLE,
-  EB_GROUP_NUMERIC
-};
-
 static int
 eb_group_of (const REGU_VARIABLE * regu)
 {
@@ -3570,12 +3750,12 @@ eb_fused_leaf (EB_BUILD * b, const REGU_VARIABLE * regu, int group, bool wrapped
 	  return EXPR_BATCH_FALLBACK;
 	}
     }
-  else if (regu->type == TYPE_DBVAL)
+  else if (regu->type == TYPE_DBVAL || regu->type == TYPE_POS_VALUE)
     {
       int etype;
-      const DB_VALUE *v = &regu->value.dbval;
+      const DB_VALUE *v = expr_raw_const_value (regu, b->in->vd);
 
-      if (DB_IS_NULL (v) || !eb_etype_of (DB_VALUE_DOMAIN_TYPE (v), &etype))
+      if (v == NULL || DB_IS_NULL (v) || !eb_etype_of (DB_VALUE_DOMAIN_TYPE (v), &etype))
 	{
 	  return eb_decline (b, "unsupported operand literal");
 	}
@@ -3665,6 +3845,13 @@ eb_fused_tree (EB_BUILD * b, const REGU_VARIABLE * regu, int group, int *out_vec
       break;
     case T_MUL:
       op = EB_OP_MUL;
+      break;
+    case T_MOD:
+      if (group != EB_GROUP_INT)
+	{
+	  return eb_decline (b, "unsupported operator");
+	}
+      op = EB_OP_MOD;
       break;
     default:
       /* division: the zero test and the rounding are the row path's */
@@ -4630,11 +4817,11 @@ eb_fallback (EXPR_BATCH_PLAN * plan, const char *why)
 
 /* the scalars: a literal is the same every page, a program cell may change per execution */
 static int
-eb_load_scalars (EXPR_BATCH_PLAN * plan)
+eb_load_scalars (EXPR_BATCH_PLAN * plan, int from, int to)
 {
   int i;
 
-  for (i = 0; i < plan->n_vecs; i++)
+  for (i = from; i < to; i++)
     {
       EB_VEC *v = &plan->vecs[i];
       const EB_VEC_SRC *vs = &plan->vsrc[i];
@@ -5709,9 +5896,75 @@ eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, con
       }
 
     case EB_RTF_KEY_OUTER_VAL:
+    case EB_RTF_KEY_EXPR:
       return -1;
     }
   return -1;
+}
+
+/* the row's columns into the value-list slots the slot's expressions read them from; false: one does not decode */
+static bool
+eb_rtf_load_args (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const EB_RTF_SLOT * slot, int r)
+{
+  for (int i = 0; i < slot->n_args; i++)
+    {
+      const EB_RTF_ARG *arg = &slot->args[i];
+      const EB_VEC *v = &plan->vecs[arg->vec];
+
+      if (!arg->per_row)
+	{
+	  continue;
+	}
+      pr_clear_value (arg->slot);
+      if (v->etype == EB_STR)
+	{
+	  const EB_COL *col = &plan->cols[arg->col];
+	  const int precision = plan->vsrc[arg->vec].precision;
+	  const char *str = NULL;
+	  int len = 0;
+	  int got = eb_cell_str (col, r, eb_col_loc (plan, batch, arg->col, r), &batch->layout[r], &str, &len);
+
+	  if (got < 0)
+	    {
+	      return false;
+	    }
+	  if (got == 0)
+	    {
+	      db_make_null (arg->slot);
+	    }
+	  else if (v->dbtype == DB_TYPE_CHAR)
+	    {
+	      db_make_char (arg->slot, precision, str, len, col->codeset, col->collation);
+	    }
+	  else
+	    {
+	      db_make_varchar (arg->slot, precision, str, len, col->codeset, col->collation);
+	    }
+	}
+      else if (v->isnull[r])
+	{
+	  db_make_null (arg->slot);
+	}
+      else
+	{
+	  eb_pack_dbv (plan, v, r, arg->slot);
+	}
+    }
+  return true;
+}
+
+/* the hash of an expression key, its columns in their value-list slots (eb_rtf_load_args ()): as eb_rtf_hash_one_key () */
+static int
+eb_rtf_hash_expr_key (THREAD_ENTRY * thread_p, struct val_descr *vd, const EB_RTF_KEY * rk, UINT64 * tmp_out)
+{
+  DB_VALUE *val = NULL;
+
+  if (fetch_peek_dbval (thread_p, rk->regu, vd, NULL, NULL, NULL, &val) != NO_ERROR)
+    {
+      er_clear ();		/* the row path passes the row on to the probe, which raises it */
+      return -1;
+    }
+  return hjoin_rtf_hash_probe_key (rk->outer_kd, val, tmp_out);
 }
 
 /* the filter's test of the keys' combined hash, folded and mixed as hjoin_rtf_list_pass_row () tests it */
@@ -5735,7 +5988,7 @@ eb_rtf_read_i64_ptr (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int
  * the filter with such a row -- and leaves with the chain's end.  The chunk's counts are committed only once the
  * whole selection went through: a chunk the row path re-runs is counted there. */
 static int
-eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
+eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, struct val_descr *vd, int slot_idx)
 {
   const EB_RTF_SLOT *slot = &plan->rtfs[slot_idx];
   const HJOIN_RUNTIME_FILTER *rtf = slot->rtf;
@@ -5924,6 +6177,12 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	    }
 	  UINT64 h64 = 0;
 	  bool is_null = false;
+	  if (slot->n_args > 0 && !eb_rtf_load_args (plan, batch, slot, r))
+	    {
+	      /* only this filter goes to the row path from here on, the other terms stay in the batch */
+	      slot->entry->in_batch = false;
+	      return eb_fallback (plan, "undecodable runtime filter key");
+	    }
 	  for (int k = 0; k < slot->key_cnt; k++)
 	    {
 	      UINT64 tmp = 0;
@@ -5933,7 +6192,9 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 		}
 	      else
 		{
-		  int got = eb_rtf_hash_one_key (plan, batch, &slot->keys[k], r, &tmp);
+		  int got = (slot->keys[k].mode == EB_RTF_KEY_EXPR)
+		    ? eb_rtf_hash_expr_key (thread_p, vd, &slot->keys[k], &tmp)
+		    : eb_rtf_hash_one_key (plan, batch, &slot->keys[k], r, &tmp);
 		  if (got < 0)
 		    {
 		      return eb_fallback (plan, "undecodable runtime filter key");
@@ -5961,10 +6222,39 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
   return NO_ERROR;
 }
 
+/* the columns the slot's expression keys read, and the vectors of the integer ones */
+static int
+eb_rtf_prepare_exprs (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_RTF_SLOT * slot)
+{
+  int rc;
+
+  for (int i = 0; i < slot->n_args; i++)
+    {
+      const EB_RTF_ARG *arg = &slot->args[i];
+
+      if (plan->vecs[arg->vec].kind != EB_VK_PTR && !plan->cols[arg->col].decoded)
+	{
+	  rc = eb_extract (plan, batch, batch->sel, batch->n_sel, arg->col);
+	  if (rc != NO_ERROR)
+	    {
+	      return rc;
+	    }
+	}
+    }
+  if (slot->step_from == slot->step_to)
+    {
+      return NO_ERROR;
+    }
+
+  rc = eb_load_scalars (plan, 0, plan->n_rtf_vecs);
+  return (rc != NO_ERROR) ? rc : eb_run_steps (plan, batch, slot->step_from, slot->step_to);
+}
+
 static int
 eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, struct val_descr *vd)
 {
   int i, j, n;
+  bool row_path = false;
 
   batch->n_sel = batch->n_rows;
   for (i = 0; i < batch->n_rows; i++)
@@ -5986,8 +6276,15 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
 	  const EB_RTF_SLOT *slot = &plan->rtfs[slot_idx];
 	  int rc;
 
-	  if (!slot->active)
+	  if (!slot->entry->active)
 	    {
+	      continue;
+	    }
+	  /* as in eb_build_rtf_leaf (), behind a filter that left the batch */
+	  slot->entry->in_batch &= !(row_path && !slot->entry->batch_ints);
+	  if (!slot->entry->in_batch)
+	    {
+	      row_path = true;
 	      continue;
 	    }
 	  if (batch->n_sel == 0)
@@ -5998,7 +6295,7 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
 	    {
 	      int vec = slot->keys[k].vec;
 	      int col = slot->keys[k].col;
-	      if (vec >= 0 && plan->vecs[vec].kind != EB_VK_PTR && !plan->cols[col].decoded)
+	      if (col >= 0 && plan->vecs[vec].kind != EB_VK_PTR && !plan->cols[col].decoded)
 		{
 		  rc = eb_extract (plan, batch, batch->sel, batch->n_sel, col);
 		  if (rc != NO_ERROR)
@@ -6007,7 +6304,17 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
 		    }
 		}
 	    }
-	  rc = eb_rtf_kid (plan, batch, slot_idx);
+	  if (slot->n_args > 0)
+	    {
+	      rc = eb_rtf_prepare_exprs (plan, batch, slot);
+	      if (rc != NO_ERROR)
+		{
+		  /* as in eb_rtf_kid (); a row of an UNKNOWN condition may be what overflows, and each chunk may have one */
+		  slot->entry->in_batch = false;
+		  return rc;
+		}
+	    }
+	  rc = eb_rtf_kid (plan, batch, thread_p, vd, slot_idx);
 	  if (rc != NO_ERROR)
 	    {
 	      return rc;
@@ -6199,14 +6506,14 @@ eb_share_snapshot (EXPR_BATCH_PLAN * plan, int kid, int r, DB_LOGICAL ev)
 
 /* the operand steps over the selection; every typed loop mirrors its row kernel's checks */
 static int
-eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
+eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int from, int to)
 {
   int s, j;
   const int *sel = batch->sel;
   const int n = batch->n_sel;
 
   plan->mask_depth = 0;
-  for (s = 0; s < plan->n_steps; s++)
+  for (s = from; s < to; s++)
     {
       const EB_STEP *step = &plan->steps[s];
       const unsigned char *mask = (plan->mask_depth > 0) ? plan->mask[plan->mask_depth - 1] : NULL;
@@ -6383,6 +6690,12 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
 		  else if (step->op == EB_OP_SUB)
 		    {
 		      EB_I64_STEP_LOOP (__builtin_sub_overflow (ad[r & am], cd[r & cm], &z));
+		    }
+		  else if (step->op == EB_OP_MOD)
+		    {
+		      /* -1 apart: the lowest BIGINT divided by it traps */
+		      EB_I64_STEP_LOOP ((z = (cd[r & cm] == 0) ? ad[r & am] : (cd[r & cm] == -1) ? 0
+					 : ad[r & am] % cd[r & cm], false));
 		    }
 		  else
 		    {
@@ -6651,7 +6964,7 @@ eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_
 	  return rc;
 	}
     }
-  rc = eb_load_scalars (plan);
+  rc = eb_load_scalars (plan, plan->n_rtf_vecs, plan->n_vecs);
   if (rc != NO_ERROR)
     {
       return rc;
@@ -6661,7 +6974,7 @@ eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_
     {
       return rc;
     }
-  rc = eb_run_steps (plan, batch);
+  rc = eb_run_steps (plan, batch, plan->n_rtf_steps, plan->n_steps);
   if (rc != NO_ERROR)
     {
       return rc;
@@ -8083,20 +8396,4 @@ expr_batch_plan_rebind_rtfs (EXPR_BATCH_PLAN * plan, struct hjoin_rtf_list *rtf_
   /* Plans with runtime filters are rebuilt per open so entry->in_batch flags, domains, and filter pointers
    * always match the active execution cleanly. */
   return false;
-}
-
-void
-expr_batch_plan_rtf_off_mask (EXPR_BATCH_PLAN * plan, unsigned int disabled_mask)
-{
-  if (plan == NULL || disabled_mask == 0)
-    {
-      return;
-    }
-  for (int s = 0; s < plan->n_rtfs; s++)
-    {
-      if ((disabled_mask & (1u << plan->rtfs[s].entry_idx)) != 0)
-	{
-	  plan->rtfs[s].active = false;
-	}
-    }
 }

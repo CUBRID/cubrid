@@ -416,6 +416,7 @@ struct hashbuild_proc_node
   struct hjoin_build_state *build_state;	/* runtime HT[0] + spill lists + Blocked Bloom RTF (owned) */
   struct hjoin_key_domain *key_domains;	/* [key_cnt] borrowed from probe_spec (not owned) */
   bool want_rtf;		/* true when probe keys can push a runtime filter to driving scan */
+  bool rtf_has_expr;		/* a key of that filter is an expression: the filter may turn itself off early */
   HASHBUILD_STATS stats;	/* trace counters */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };

@@ -15607,7 +15607,7 @@ memoize_lookup:
 	{
 	  bool skip_batch = (xasl->curr_spec != NULL && xasl->curr_spec->s_id.type == S_HEAP_SCAN
 			     && xasl->curr_spec->s_id.s.hsid.batch_iter && !xasl->curr_spec->s_id.s.hsid.batch_rowmode);
-	  if (!hjoin_rtf_list_pass_row (xasl, skip_batch, NULL))
+	  if (!hjoin_rtf_list_pass_row (thread_p, xasl, &xasl_state->vd, skip_batch))
 	    {
 	      continue;
 	    }
@@ -19975,7 +19975,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	      bool skip_batch = (xasl->curr_spec != NULL && xasl->curr_spec->s_id.type == S_HEAP_SCAN
 				 && xasl->curr_spec->s_id.s.hsid.batch_iter
 				 && !xasl->curr_spec->s_id.s.hsid.batch_rowmode);
-	      if (!hjoin_rtf_list_pass_row (xasl, skip_batch, NULL))
+	      if (!hjoin_rtf_list_pass_row (thread_p, xasl, &xasl_state->vd, skip_batch))
 		{
 		  continue;
 		}

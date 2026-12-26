@@ -337,6 +337,5 @@ extern void expr_batch_reset (EXPR_BATCH * batch);
 extern void expr_batch_plan_reset_scan (EXPR_BATCH_PLAN * plan);
 extern void expr_batch_plan_reset_consts (EXPR_BATCH_PLAN * plan);
 extern bool expr_batch_plan_rebind_rtfs (EXPR_BATCH_PLAN * plan, struct hjoin_rtf_list *rtf_list);
-extern void expr_batch_plan_rtf_off_mask (EXPR_BATCH_PLAN * plan, unsigned int disabled_mask);
 
 #endif /* _EXPR_BATCH_H_ */

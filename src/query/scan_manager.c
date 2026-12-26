@@ -11052,12 +11052,7 @@ scan_batch_iter_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      scan_id->scan_stats.qualified_rows += batch->n_sel;
 	      if (hsidp->batch_rtf_xasl != NULL && hsidp->batch_rtf_xasl->rtf_list != NULL)
 		{
-		  unsigned int off_mask =
-		    hjoin_rtf_list_account_batch (hsidp->batch_rtf_xasl, batch->rtf_rows, batch->rtf_dropped);
-		  if (off_mask != 0)
-		    {
-		      expr_batch_plan_rtf_off_mask (hsidp->batch_plan, off_mask);
-		    }
+		  hjoin_rtf_list_account_batch (hsidp->batch_rtf_xasl, batch->rtf_rows, batch->rtf_dropped);
 		}
 	    }
 	  else if (rc == EXPR_BATCH_FALLBACK)
