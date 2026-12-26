@@ -3768,7 +3768,7 @@ qmgr_free_list_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP_
 	  free_and_init (tfile_vfid_p);
 	}
     }
-  return NO_ERROR;
+  return rc;
 }
 
 #if defined (SERVER_MODE)

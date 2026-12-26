@@ -358,7 +358,7 @@ net_write_header (SOCKET sock_fd, MSG_HEADER * header)
   *(header->msg_body_size_ptr) = htonl (*(header->msg_body_size_ptr));
   retval = net_write_stream (sock_fd, header->buf, MSG_HEADER_SIZE);
 
-  return 0;
+  return retval;
 }
 
 void
