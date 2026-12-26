@@ -11640,6 +11640,15 @@ logpb_fatal_error_internal (THREAD_ENTRY * thread_p, bool log_exit, bool need_fl
    * committed.
    */
 
+#if defined (SERVER_MODE)
+  if (csect_check_own (thread_p, CSECT_LOG) >= 1)
+    {
+      /* A thread that holds a page can wait for the log: to wait for its page here is to wait for ever. The check is also
+       * true while another thread reads the log. The restart brings the pages back from the log. */
+      need_flush = false;
+    }
+#endif /* SERVER_MODE */
+
   if (log_exit == true && need_flush == true && log_Gl.append.log_pgptr != NULL)
     {
       /* Flush up to the smaller of the previous LSA record or the previous flushed append page. */
