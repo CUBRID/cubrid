@@ -491,6 +491,7 @@ static XASL_NODE *pt_gen_optimized_plan (PARSER_CONTEXT * parser, PT_NODE * sele
 static XASL_NODE *pt_gen_simple_plan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * plan, XASL_NODE * xasl);
 static XASL_NODE *pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * qo_plan);
 static void pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl, UNBOX unbox);
+static void pt_move_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * spec);
 static XASL_NODE *pt_to_buildschema_proc (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static bool pt_buildvalue_output_reads_scan (XASL_NODE * xasl);
 static XASL_NODE *pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * qo_plan);
@@ -684,6 +685,8 @@ static int pt_split_pred_regu_list (PARSER_CONTEXT * parser, const VAL_LIST * va
 static void pt_add_regu_var_to_list (REGU_VARIABLE_LIST * destination, REGU_VARIABLE_LIST source);
 static void pt_merge_regu_var_lists (REGU_VARIABLE_LIST * destination, REGU_VARIABLE_LIST source);
 static int pt_append_pos_regu_to_list (REGU_VARIABLE_LIST * head, TP_DOMAIN * dom, DB_VALUE * fetch_to, int pos_no);
+static QPROC_DB_VALUE_LIST pt_qproc_val_list_tail (QPROC_DB_VALUE_LIST valp);
+static int pt_order_siblings_base_val_pos (REGU_VARIABLE * regu, VAL_LIST * val_list, int base_cnt);
 
 static PRED_REGU_VARIABLE_P_LIST pt_get_pred_regu_variable_p_list (const PRED_EXPR * pred, int *err);
 
@@ -4275,6 +4278,9 @@ pt_table_info_alloc (void)
       table_info->attribute_list = NULL;
       table_info->value_list = NULL;
       table_info->is_fetch = 0;
+      table_info->ordby_post_items = NULL;
+      table_info->ordby_post_regu_list = NULL;
+      table_info->ordby_post_dptr_list = NULL;
     }
 
   return table_info;
@@ -14540,6 +14546,17 @@ pt_attribute_to_regu (PARSER_CONTEXT * parser, PT_NODE * attr)
 		  regu = pt_make_position_regu_variable (parser, attr, list_index);
 		}
 	    }
+	  else if (table_info->ordby_post_items != NULL
+		   && (list_index = pt_find_attribute (parser, attr, table_info->attribute_list)) >= 0
+		   && table_info->ordby_post_items[list_index] != NULL)
+	    {
+	      /* the derived table left the item to this query */
+	      regu_alloc (regu);
+	      if (regu)
+		{
+		  *regu = *table_info->ordby_post_items[list_index];
+		}
+	    }
 	  else
 	    {
 	      /* Here, we are determining attribute reference information relative to the list of attribute
@@ -14624,6 +14641,8 @@ pt_attribute_to_regu (PARSER_CONTEXT * parser, PT_NODE * attr)
 			}
 
 		      const int index = pt_find_attribute (parser, attr, table_info->attribute_list);
+		      assert (table_info->ordby_post_items == NULL || index < 0
+			      || table_info->ordby_post_items[index] == NULL);
 		      regu->type = TYPE_CONSTANT;
 		      /* CBRD-27583: the enclosing block made its derived tables before this subquery */
 		      regu->domain = pt_list_reader_domain (parser, table_info->class_spec, index, attr);
@@ -18213,6 +18232,8 @@ pt_to_subquery_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE
   pt_share_producer_positions (parser, spec, &regu_attributes_rest);
   pt_set_list_position_domains (regu_attributes_pred, tbl_info->value_list, subquery_proc, NULL);
   pt_set_list_position_domains (regu_attributes_rest, tbl_info->value_list, subquery_proc, NULL);
+  /* the columns read by the items this query evaluates */
+  pt_merge_regu_var_lists (&regu_attributes_rest, tbl_info->ordby_post_regu_list);
 
   parser_free_tree (parser, pred_attrs);
   parser_free_tree (parser, rest_attrs);
@@ -22032,6 +22053,7 @@ typedef struct pt_ordby_post_item PT_ORDBY_POST_ITEM;
 struct pt_ordby_post_item
 {
   PT_NODE *from;		/* the block's specs */
+  bool is_moved;		/* the outer query evaluates the item, not the block */
   int query_depth;		/* subqueries of the item entered by the walk */
   bool has_corr_subquery;	/* the item holds a subquery correlated to the block */
   bool refused;			/* the item holds what must be evaluated at the row */
@@ -22066,6 +22088,11 @@ pt_ordby_post_item_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
       if (item->query_depth == 0 && node->info.query.correlation_level == 1)
 	{
 	  item->has_corr_subquery = true;
+	}
+      else if (item->is_moved && (item->query_depth == 0 || node->info.query.correlation_level > item->query_depth + 1))
+	{
+	  /* not correlated to the block: it is in the block's aptr_list, which runs with the block */
+	  item->refused = true;
 	}
       item->query_depth++;
       break;
@@ -22112,6 +22139,14 @@ pt_ordby_post_item_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
 	}
       break;
 
+    case PT_FUNCTION:
+      /* the analytic functions of the block itself are computed before its ORDER BY */
+      if (item->query_depth == 0 && PT_IS_ANALYTIC_NODE (node))
+	{
+	  item->refused = true;
+	}
+      break;
+
     default:
       break;
     }
@@ -22141,6 +22176,140 @@ pt_ordby_post_item_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 }
 
 /*
+ * pt_find_analytic_item_pos () - finds the item the scan evaluates for an output column of a block with analytic
+ *   functions
+ *   return: its position in the lists of the scan, or -1 when the scan does not evaluate the column as it is, or an
+ *	     analytic function sorts by it
+ *   buildlist (in): the block
+ *   regu (in): the column in the block's final output list
+ */
+static int
+pt_find_analytic_item_pos (BUILDLIST_PROC_NODE * buildlist, REGU_VARIABLE * regu)
+{
+  REGU_VARIABLE_LIST col;
+  ANALYTIC_EVAL_TYPE *eval;
+  SORT_LIST *sort;
+  int pos, i;
+
+  /* not only for ORDER SIBLINGS BY: it finds the value a regu reads in a val_list */
+  pos = pt_order_siblings_base_val_pos (regu, buildlist->a_val_list, buildlist->a_val_list->val_cnt);
+  if (pos < 0)
+    {
+      return -1;
+    }
+
+  for (col = buildlist->a_outptr_list_ex->valptrp, i = 0; col != NULL && i < pos; col = col->next, i++)
+    ;
+  if (col == NULL || col->value.domain == NULL || TP_DOMAIN_TYPE (col->value.domain) == DB_TYPE_VARIABLE
+      || TP_DOMAIN_TYPE (col->value.domain) == DB_TYPE_NULL)
+    {
+      return -1;
+    }
+
+  /* a sort key is read by the sort */
+  for (eval = buildlist->a_eval_list; eval != NULL; eval = eval->next)
+    {
+      for (sort = eval->sort_list; sort != NULL && sort->pos_descr.pos_no != pos; sort = sort->next)
+	;
+      if (sort != NULL)
+	{
+	  return -1;
+	}
+    }
+
+  return pos;
+}
+
+/*
+ * pt_replace_analytic_item () - replaces an item in the lists of the scan of a block with analytic functions by a NULL
+ *   buildlist (in/out): the block
+ *   pos (in): position of the item (pt_find_analytic_item_pos ())
+ *   null_regu (in/out): the NULL, which gets the domain of the item
+ *   item_regu (out): what evaluated the item
+ */
+static void
+pt_replace_analytic_item (BUILDLIST_PROC_NODE * buildlist, int pos, REGU_VARIABLE * null_regu,
+			  REGU_VARIABLE * item_regu)
+{
+  REGU_VARIABLE_LIST col;
+  int i;
+
+  /* the list the scan writes */
+  for (col = buildlist->a_outptr_list_ex->valptrp, i = 0; i < pos; col = col->next, i++)
+    ;
+  null_regu->domain = col->value.domain;
+  *item_regu = col->value;
+  col->value = *null_regu;
+
+  /* the list the scan reads for the analytic functions */
+  for (col = buildlist->a_scan_regu_list, i = 0; col != NULL && i < pos; col = col->next, i++)
+    ;
+  if (col != NULL)
+    {
+      null_regu->vfetch_to = col->value.vfetch_to;
+      col->value = *null_regu;
+    }
+}
+
+/*
+ * pt_add_analytic_column () - adds a column of the scans to the lists of a block's analytic functions
+ *   return: NO_ERROR or ER_FAILED
+ *   parser (in):
+ *   buildlist (in/out): the block
+ *   name (in): the column
+ *   column (in): what reads it at the scan
+ *   final_regu (out): what reads it for the block's final output list
+ */
+static int
+pt_add_analytic_column (PARSER_CONTEXT * parser, BUILDLIST_PROC_NODE * buildlist, PT_NODE * name,
+			REGU_VARIABLE * column, REGU_VARIABLE * final_regu)
+{
+  const int pos = buildlist->a_outptr_list_ex->valptr_cnt;
+  PT_NODE *save_next;
+  VAL_LIST *val_list;
+  REGU_VARIABLE_LIST scan_col, interm_col;
+
+  assert (pos > 0 && pos == buildlist->a_val_list->val_cnt && pos == buildlist->a_outptr_list_interm->valptr_cnt);
+
+  /* save and cut-off node link */
+  save_next = name->next;
+  name->next = NULL;
+  val_list = pt_make_val_list (parser, name);
+  name->next = save_next;
+
+  regu_alloc (scan_col);
+  regu_alloc (interm_col);
+  if (val_list == NULL || scan_col == NULL || interm_col == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  val_list->valp->dom = column->domain;
+  pt_qproc_val_list_tail (buildlist->a_val_list->valp)->next = val_list->valp;
+  buildlist->a_val_list->val_cnt++;
+
+  scan_col->value = *column;
+  pt_add_regu_var_to_list (&buildlist->a_outptr_list_ex->valptrp, scan_col);
+  buildlist->a_outptr_list_ex->valptr_cnt++;
+
+  if (pt_append_pos_regu_to_list (&buildlist->a_regu_list, column->domain, val_list->valp->val, pos) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  interm_col->value.type = TYPE_CONSTANT;
+  interm_col->value.domain = column->domain;
+  interm_col->value.value.dbvalptr = val_list->valp->val;
+  *final_regu = interm_col->value;
+
+  REGU_VARIABLE_SET_FLAG (&interm_col->value, REGU_VARIABLE_ANALYTIC_WINDOW);
+  pt_add_regu_var_to_list (&buildlist->a_outptr_list_interm->valptrp, interm_col);
+  buildlist->a_outptr_list_interm->valptr_cnt++;
+
+  return NO_ERROR;
+}
+
+/*
  * pt_set_ordby_post_output () - CBRD-28839: keeps the output items of an ORDER BY block that hold a correlated
  *   subquery away from its sort when the block has a row limit, so that the subqueries run for the rows the
  *   limit leaves and not for every row sorted
@@ -22155,6 +22324,8 @@ pt_ordby_post_item_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
  *   those slots and into the ones the items kept away (and their subqueries) read their columns from, which are
  *   the slots of the scans. The server writes the block's list with them after the sort
  *   (qexec_orderby_post_output ()). Nothing is changed when the block or its items do not qualify.
+ *   A derived table with analytic functions whose rows the outer query filters does so as well, and the
+ *   outer query evaluates the items (pt_move_ordby_post_output ()).
  */
 static void
 pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl, UNBOX unbox)
@@ -22163,6 +22334,9 @@ pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_N
   PT_NODE *select_list = select_node->info.query.q.select.list;
   PT_NODE *from = select_node->info.query.q.select.from;
   PT_NODE *spec, *node, *next;
+  const bool is_analytic_filtered = PT_SELECT_INFO_IS_FLAGED (select_node, PT_SELECT_INFO_ANALYTIC_FILTERED);
+  BUILDLIST_PROC_NODE *buildlist = &xasl->proc.buildlist;
+  OUTPTR_LIST *outptr_list;	/* the output list of the block */
   PT_ORDBY_POST_ITEM item;
   PT_NODE **names = NULL;	/* the columns the items kept away read, one per slot */
   DB_VALUE **slots = NULL;
@@ -22178,19 +22352,35 @@ pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_N
   item.names = NULL;
   item.max_names = 0;
 
-  /* the block: a sort with a row limit, whose rows come as the scans give them */
-  if (xasl->type != BUILDLIST_PROC || xasl->outptr_list == NULL || xasl->orderby_list == NULL
-      || xasl->ordbynum_pred == NULL || xasl->option == Q_DISTINCT || xasl->selected_upd_list != NULL
-      || xasl->proc.buildlist.groupby_list != NULL || xasl->proc.buildlist.a_eval_list != NULL
+  /* the block: a sort with a row limit or analytic functions with a filter, whose rows come as the scans give them */
+  if (xasl->type != BUILDLIST_PROC || xasl->outptr_list == NULL || xasl->option == Q_DISTINCT
+      || xasl->selected_upd_list != NULL || xasl->proc.buildlist.groupby_list != NULL
       || xasl->proc.buildlist.g_agg_list != NULL || select_node->info.query.q.select.group_by != NULL
       || select_node->info.query.q.select.connect_by != NULL || select_node->info.query.scan_op_type != S_SELECT
       || PT_SELECT_INFO_IS_FLAGED (select_node,
 				   PT_SELECT_INFO_FOR_UPDATE | PT_SELECT_INFO_IS_MERGE_QUERY
 				   | PT_SELECT_INFO_MULTI_UPDATE_AGG | PT_SELECT_INFO_LIST_PUSHER)
-      || pt_has_aggregate (parser, select_node) || pt_has_analytic (parser, select_node)
-      || symbols == NULL || symbols->current_listfile != NULL)
+      || pt_has_aggregate (parser, select_node) || symbols == NULL || symbols->current_listfile != NULL)
     {
       return;
+    }
+  if (is_analytic_filtered)
+    {
+      /* an inst_num () the scan writes for the final list is a column of the scan's list only */
+      if (buildlist->a_eval_list == NULL || buildlist->a_outptr_list_ex->valptr_cnt != buildlist->a_val_list->val_cnt)
+	{
+	  return;
+	}
+      outptr_list = buildlist->a_outptr_list;
+    }
+  else
+    {
+      if (xasl->orderby_list == NULL || xasl->ordbynum_pred == NULL || buildlist->a_eval_list != NULL
+	  || pt_has_analytic (parser, select_node))
+	{
+	  return;
+	}
+      outptr_list = xasl->outptr_list;
     }
   for (spec = from; spec != NULL; spec = spec->next)
     {
@@ -22201,12 +22391,12 @@ pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_N
     }
 
   /* the output list: one column for each select list item, each of a decided type */
-  n_cols = xasl->outptr_list->valptr_cnt;
+  n_cols = outptr_list->valptr_cnt;
   if (n_cols <= 0 || pt_length_of_list (select_list) != n_cols)
     {
       return;
     }
-  for (col = xasl->outptr_list->valptrp, i = 0; col != NULL; col = col->next, i++)
+  for (col = outptr_list->valptrp, i = 0; col != NULL; col = col->next, i++)
     {
       if (REGU_VARIABLE_IS_FLAGED (&col->value, REGU_VARIABLE_HIDDEN_COLUMN) || col->value.domain == NULL
 	  || TP_DOMAIN_TYPE (col->value.domain) == DB_TYPE_VARIABLE
@@ -22227,7 +22417,7 @@ pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_N
     }
 
   /* the items to keep away from the sort */
-  for (node = select_list, i = 0; node != NULL; node = node->next, i++)
+  for (node = select_list, col = outptr_list->valptrp, i = 0; node != NULL; node = node->next, col = col->next, i++)
     {
       if (node->flag.is_hidden_column)
 	{
@@ -22248,6 +22438,7 @@ pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_N
 	}
 
       item.from = from;
+      item.is_moved = is_analytic_filtered;
       item.query_depth = 0;
       item.has_corr_subquery = false;
       item.refused = false;
@@ -22313,6 +22504,10 @@ pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_N
 	  /* a column without a slot: the item stays at the row, and the slots it added are dropped */
 	  continue;
 	}
+      if (is_analytic_filtered && pt_find_analytic_item_pos (buildlist, &col->value) < 0)
+	{
+	  continue;
+	}
       n_slots = k;
       post[i] = true;
       n_post++;
@@ -22359,8 +22554,8 @@ pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_N
     }
   post_col = &post_outptr_list->valptrp;
   regu_tail = &post_regu_list;
-  output_tail = &xasl->outptr_list->valptrp;
-  for (col = xasl->outptr_list->valptrp, i = 0; col != NULL; col = col->next, i++)
+  output_tail = &outptr_list->valptrp;
+  for (col = outptr_list->valptrp, i = 0; col != NULL; col = col->next, i++)
     {
       TP_DOMAIN *domain = col->value.domain;
 
@@ -22386,8 +22581,16 @@ pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_N
 	  null_regu->domain = domain;
 	  db_make_null (&null_regu->value.dbval);
 
-	  (*post_col)->value = col->value;
-	  col->value = *null_regu;
+	  if (is_analytic_filtered)
+	    {
+	      pt_replace_analytic_item (buildlist, pt_find_analytic_item_pos (buildlist, &col->value), null_regu,
+					&(*post_col)->value);
+	    }
+	  else
+	    {
+	      (*post_col)->value = col->value;
+	      col->value = *null_regu;
+	    }
 	}
       else
 	{
@@ -22429,7 +22632,18 @@ pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_N
 	  PT_INTERNAL_ERROR (parser, "allocate new node");
 	  goto end;
 	}
-      (*output_tail)->value = *slot_regus[k];
+      if (is_analytic_filtered)
+	{
+	  if (pt_add_analytic_column (parser, buildlist, names[k], slot_regus[k], &(*output_tail)->value) != NO_ERROR)
+	    {
+	      PT_INTERNAL_ERROR (parser, "allocate new node");
+	      goto end;
+	    }
+	}
+      else
+	{
+	  (*output_tail)->value = *slot_regus[k];
+	}
       output_tail = &(*output_tail)->next;
 
       (*regu_tail)->value.type = TYPE_POSITION;
@@ -22439,7 +22653,7 @@ pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_N
       (*regu_tail)->value.value.pos_descr.dom = slot_regus[k]->domain;
       regu_tail = &(*regu_tail)->next;
     }
-  xasl->outptr_list->valptr_cnt = n_cols + n_slots;
+  outptr_list->valptr_cnt = n_cols + n_slots;
 
   xasl->ordby_post_outptr_list = post_outptr_list;
   xasl->ordby_post_regu_list = post_regu_list;
@@ -22468,6 +22682,111 @@ end:
 }
 
 /*
+ * pt_remove_corr_subquery_pre () - removes the XASL of the subqueries of an item from the dptr lists of its block
+ */
+static PT_NODE *
+pt_remove_corr_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  XASL_NODE *xasl;
+
+  if (PT_IS_QUERY (node))
+    {
+      for (xasl = (XASL_NODE *) arg; xasl != NULL; xasl = xasl->scan_ptr)
+	{
+	  xasl->dptr_list = pt_remove_xasl (xasl->dptr_list, (XASL_NODE *) node->info.query.xasl);
+	}
+      *continue_walk = PT_LIST_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_move_ordby_post_output () - lets the outer query evaluate the output items a derived table with
+ *   analytic functions keeps away (pt_set_ordby_post_output ())
+ *   parser (in): parser context, in the scope of the outer query
+ *   spec (in): the derived table, its XASL made
+ *
+ * Note: the outer query's scan reads the columns the items read into their slots, for the rows its predicate accepts.
+ */
+static void
+pt_move_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * spec)
+{
+  PT_NODE *derived_table = spec->info.spec.derived_table;
+  XASL_NODE *xasl = (XASL_NODE *) derived_table->info.query.xasl;
+  TABLE_INFO *table_info = pt_find_table_info (spec->info.spec.id, parser->symbols->table_info);
+  PT_NODE *node, *next;
+  REGU_VARIABLE **items;
+  REGU_VARIABLE_LIST col, regu_list;
+  QPROC_DB_VALUE_LIST dbval_list, *dbval_list_tail;
+  int n_cols, i;
+
+  if (xasl == NULL || xasl->ordby_post_outptr_list == NULL)
+    {
+      return;
+    }
+
+  n_cols = xasl->ordby_post_outptr_list->valptr_cnt;
+  regu_array_alloc (&items, n_cols);
+  if (table_info == NULL || table_info->value_list == NULL || table_info->value_list->val_cnt > n_cols || items == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "move output items of a derived table");
+      return;
+    }
+
+  /* the items kept away: those ordby_post_regu_list does not read back */
+  regu_list = xasl->ordby_post_regu_list;
+  node = derived_table->info.query.q.select.list;
+  for (col = xasl->ordby_post_outptr_list->valptrp, i = 0; col != NULL && node != NULL; col = col->next, i++)
+    {
+      next = node->next;
+      if (regu_list != NULL && regu_list->value.value.pos_descr.pos_no == i)
+	{
+	  regu_list = regu_list->next;
+	}
+      else
+	{
+	  items[i] = &col->value;
+
+	  node->next = NULL;
+	  (void) parser_walk_tree (parser, node, pt_remove_corr_subquery_pre, xasl, NULL, NULL);
+	  table_info->ordby_post_dptr_list =
+	    pt_append_xasl (table_info->ordby_post_dptr_list, pt_to_corr_subquery_list (parser, node, MATCH_ALL));
+	  node->next = next;
+	}
+      node = next;
+    }
+
+  /* the columns the items read: values of the outer query's scan like its attributes */
+  table_info->ordby_post_regu_list = regu_list;
+  for (dbval_list_tail = &table_info->value_list->valp; *dbval_list_tail != NULL;
+       dbval_list_tail = &(*dbval_list_tail)->next)
+    {
+      ;
+    }
+  for (; regu_list != NULL; regu_list = regu_list->next)
+    {
+      regu_alloc (dbval_list);
+      if (dbval_list == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return;
+	}
+      dbval_list->val = regu_list->value.vfetch_to;
+      dbval_list->dom = regu_list->value.domain;
+      dbval_list->next = NULL;
+
+      table_info->value_list->val_cnt++;
+      (*dbval_list_tail) = dbval_list;
+      dbval_list_tail = &dbval_list->next;
+    }
+
+  table_info->ordby_post_items = items;
+  xasl->ordby_post_outptr_list = NULL;
+  xasl->ordby_post_regu_list = NULL;
+}
+
+/*
  * pt_to_buildlist_proc () - Translate a PT_SELECT node to
  *                           a XASL buildlist proc
  *   return:
@@ -22492,6 +22811,7 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
   BUILDLIST_PROC_NODE *buildlist;
   int i;
   REGU_VARIABLE_LIST regu_var_p;
+  TABLE_INFO *table_info;
   PT_FUNC_INDEX_COVER *saved_func_idx_cover = NULL;
 
   assert (parser != NULL);
@@ -23416,6 +23736,14 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 
       /* mark as simple plan generation */
       qo_plan = NULL;
+    }
+
+  /* the subqueries of the items a derived table left to this query run for each of its rows */
+  table_info = pt_find_table_info (select_node->info.query.q.select.from->info.spec.id, symbols->table_info);
+  if (table_info != NULL && table_info->ordby_post_dptr_list != NULL)
+    {
+      assert (xasl->scan_ptr == NULL);
+      xasl->dptr_list = pt_append_xasl (xasl->dptr_list, table_info->ordby_post_dptr_list);
     }
 
   if (xasl->outptr_list)
@@ -31360,9 +31688,23 @@ pt_generate_ctes_and_derived_tables (PARSER_CONTEXT * parser, PT_NODE * query)
 	}
       else if (spec->info.spec.derived_table_type == PT_IS_SUBQUERY && spec->info.spec.derived_table != NULL)
 	{
+	  const bool is_filtered = mq_is_filtered_analytic_subquery (parser, query, spec);
+
+	  if (is_filtered)
+	    {
+	      PT_SELECT_INFO_SET_FLAG (spec->info.spec.derived_table, PT_SELECT_INFO_ANALYTIC_FILTERED);
+	    }
 	  spec->info.spec.derived_table =
 	    parser_walk_tree (parser, spec->info.spec.derived_table, parser_generate_xasl_pre, NULL,
 			      parser_generate_xasl_post, &xasl_Supp_info);
+	  if (is_filtered)
+	    {
+	      PT_SELECT_INFO_CLEAR_FLAG (spec->info.spec.derived_table, PT_SELECT_INFO_ANALYTIC_FILTERED);
+	      if (!pt_has_error (parser))
+		{
+		  pt_move_ordby_post_output (parser, spec);
+		}
+	    }
 	}
     }
 }

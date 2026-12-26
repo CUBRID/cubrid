@@ -3224,6 +3224,8 @@ struct pt_select_info
 							 * (CBRD-28181) */
 #define PT_SELECT_INFO_ORDERBY_BY_GROUPBY 0x200000	/* the ORDER BY the GROUP BY covers was dropped: the order of
 							 * the groups is the order it asked */
+#define PT_SELECT_INFO_ANALYTIC_FILTERED  0x400000	/* the outer query filters the rows of a derived table with
+							 * analytic functions (CBRD-28847) */
 
 #define PT_SELECT_INFO_IS_FLAGED(s, f)  \
           ((s)->info.query.q.select.flag & (f))
