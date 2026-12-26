@@ -42,6 +42,8 @@ namespace cubmem
 #endif // not SERVER_MODE
   }
 
+  static void private_block_deallocate (block &b);
+
   void
   private_block_allocate (block &b, size_t size)
   {
@@ -50,7 +52,7 @@ namespace cubmem
     if (b.ptr == NULL || b.dim == 0)
       {
 	b.ptr = (char *) db_private_alloc (NULL, (int) size);
-	b.dim = size;
+	b.dim = (b.ptr != NULL) ? size : 0;
       }
     else if (size <= b.dim)
       {
@@ -71,7 +73,8 @@ namespace cubmem
 	  }
 	else
 	  {
-	    assert (false);
+	    /* no block at all: a caller that does not look would write past the end of the old one */
+	    private_block_deallocate (b);
 	  }
       }
   }

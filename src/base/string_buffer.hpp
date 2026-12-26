@@ -67,8 +67,10 @@ class string_buffer
     string_buffer (const cubmem::block_allocator &alloc, size_t initial_size)
       : string_buffer (alloc)
     {
-      m_ext_block.extend_to (initial_size);
-      m_ext_block.get_ptr ()[m_len] = '\0';
+      if (reserve (initial_size))
+	{
+	  m_ext_block.get_ptr ()[m_len] = '\0';
+	}
     }
 
     const char *get_buffer () const
@@ -112,24 +114,38 @@ class string_buffer
     void operator= (const string_buffer &) = delete;              //copy assign
     void operator= (string_buffer &&) = delete;                   //move assign
 
+    //false without memory (PRIVATE_BLOCK_ALLOCATOR; the others throw): the text is lost then, and get_buffer () is NULL
+    inline bool reserve (size_t size);
+
     size_t m_len;                                                 //current content length not including ending '\0'
+    bool m_is_lost = false;                                       //what comes after a lost part is not kept either
     cubmem::extensible_block m_ext_block;
 };
 
 //implementation for small (inline) methods
 
+bool string_buffer::reserve (size_t size)
+{
+  if (!m_is_lost)
+    {
+      m_ext_block.extend_to (size);
+      if (m_ext_block.get_ptr () == NULL)
+	{
+	  m_len = 0;
+	  m_is_lost = true;
+	}
+    }
+  return !m_is_lost;
+}
+
 void string_buffer::operator+= (const char ch)
 {
-  if (m_ext_block.get_size () == 0)
-    {
-      m_ext_block.extend_to (2); // 2 new bytes needed: ch + '\0'
-    }
-  else
-    {
-      assert (m_ext_block.get_ptr ()[m_len] == '\0');
+  assert (m_ext_block.get_size () == 0 || m_ext_block.get_ptr ()[m_len] == '\0');
 
-      // (m_len + 1) is the current number of chars including ending '\0'
-      m_ext_block.extend_to (m_len + 2);
+  // 2 bytes after the current content: ch + '\0'
+  if (!reserve (m_len + 2))
+    {
+      return;
     }
 
   m_ext_block.get_ptr ()[m_len] = ch;
@@ -144,7 +160,10 @@ template<typename... Args> int string_buffer::operator() (Args &&... args)
 
   assert (len >= 0);
 
-  m_ext_block.extend_to (m_len + size_t (len) + 2);
+  if (!reserve (m_len + size_t (len) + 2))
+    {
+      return 0;
+    }
 
   snprintf (m_ext_block.get_ptr () + m_len, m_ext_block.get_size () - m_len, std::forward<Args> (args)...);
 #pragma GCC diagnostic pop
