@@ -13760,12 +13760,13 @@ sau_response (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
 void
 scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
   int error_code;
   int max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class;
   int client_capabilities = 0;
+  bool partial_rollback;
   uint64_t *extraction_classoids = NULL;
   char **extraction_user = NULL;
 
@@ -13905,16 +13906,19 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	}
     }
 
-  /* A client library that puts Internal LOB values together from CDC_LOB_PIECE items says so last; an older one
-   * stops before, and gets each value whole in the DML item. */
+  /* What the client library can do (CDC_CLIENT_*) comes last. One that puts Internal LOB values together from
+   * CDC_LOB_PIECE items says so; an older one stops before, and gets each value whole in the DML item. */
   if (reqlen - (int) (PTR_ALIGN (ptr, INT_ALIGNMENT) - request) >= OR_INT_SIZE)
     {
       ptr = or_unpack_int (ptr, &client_capabilities);
     }
+  partial_rollback = (client_capabilities & CDC_CLIENT_PARTIAL_ROLLBACK) != 0;
 
   cdc_log
-  ("%s : max_log_item (%d), extraction_timeout (%d), all_in_cond (%d), num_extraction_user (%d), num_extraction_class (%d)",
-   __func__, max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class);
+  ("%s : max_log_item (%d), extraction_timeout (%d), all_in_cond (%d), num_extraction_user (%d), "
+   "num_extraction_class (%d), client_capabilities (%d)",
+   __func__, max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class,
+   client_capabilities);
 
   /* Only now, fully validated, do we affect *other* connections: take the session
    * (checked by log_extract_owner_is_owner () for every other CDC opcode) and close
@@ -13968,12 +13972,14 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	}
 
       LSA_SET_NULL (&cdc_Gl.consumer.next_lsa);
+      /* nor is the last bundle of the previous session sent again: it has the form that session asked for */
+      LSA_SET_NULL (&cdc_Gl.consumer.start_lsa);
     }
 
   error_code =
 	  cdc_set_configuration (max_log_item, extraction_timeout, all_in_cond, extraction_user, num_extraction_user,
 				 extraction_classoids, num_extraction_class,
-				 (client_capabilities & CDC_CLIENT_LOB_IN_PIECES) != 0);
+				 (client_capabilities & CDC_CLIENT_LOB_IN_PIECES) != 0, partial_rollback);
   if (error_code != NO_ERROR)
     {
       goto error;
@@ -13982,9 +13988,14 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   log_extract_owner_end_request (&cdc_Session_owner, thread_p);
   cdc_session_unlock ();
 
-  or_pack_int (reply, error_code);
+  ptr = or_pack_int (reply, error_code);
+  if (partial_rollback)
+    {
+      /* only a client that asked for it knows the second field */
+      ptr = or_pack_int (ptr, CDC_CLIENT_PARTIAL_ROLLBACK);
+    }
 
-  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, (int) (ptr - reply));
 
   return;
 
@@ -14016,9 +14027,10 @@ error:
       free_and_init (extraction_classoids);
     }
 
+  /* a failure answers with the error code only, whatever the client asked for */
   or_pack_int (reply, error_code);
 
-  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_INT_SIZE);
 
   return;
 }
@@ -14083,7 +14095,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
        * in between. */
       cdc_update_arv_num_to_keep (thread_p, &start_lsa);
 
-      cdc_reinitialize_queue (&start_lsa);
+      cdc_reinitialize_queue ();
 
       cdc_wakeup_producer ();
       cdc_session_unlock ();
@@ -14180,7 +14192,7 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       /* Same window as in scdc_find_lsa(): record the volume before the first bundle is attempted. */
       cdc_update_arv_num_to_keep (thread_p, &start_lsa);
 
-      cdc_reinitialize_queue (&start_lsa);
+      cdc_reinitialize_queue ();
 
       cdc_wakeup_producer ();
     }
@@ -14228,7 +14240,8 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
     }
   else if (cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
     {
-      /* the client failed in the middle of a LOB value and asks for its extraction call again */
+      /* the client failed in the middle of a LOB value, or took the session over and found another position first, and
+       * asks for its extraction call again */
       error_code = cdc_make_loginfo (thread_p, &start_lsa);
       if (error_code != NO_ERROR)
 	{
@@ -14625,7 +14638,7 @@ sflashback_get_loginfo (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   bool request_begun = false;
 
   FLASHBACK_LOGINFO_CONTEXT context = { -1, NULL, LSA_INITIALIZER, LSA_INITIALIZER, 0, 0, false, 0, OID_INITIALIZER,
-					{}, {},
+					{}, {}, {},
 				      };
 
   /* request : trid | user | num_class | table oid list | start_lsa | end_lsa | num_item | forward/backward */

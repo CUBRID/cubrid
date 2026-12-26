@@ -43,6 +43,9 @@
 #include "thread_compat.hpp"
 
 #include <time.h>
+#include <deque>
+#include <utility>
+#include <vector>
 
 // forward declarations
 struct bo_restart_arg;
@@ -188,6 +191,7 @@ extern int log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES 
 extern void log_append_supplemental_oos_copy (THREAD_ENTRY * thread_p, int length, const void *data,
 					      TDE_ALGORITHM tde_algo);
 
+extern void log_note_supplemental_serial_created (THREAD_ENTRY * thread_p, const OID * serial_oid);
 extern int log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name, int cached_num,
 					   OID * classoid, const OID * serial_oid);
 /*
@@ -327,7 +331,7 @@ extern int cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, c
 extern bool cdc_get_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *password, int password_size,
 			       bool * is_dba_group);
 extern int cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **user, int num_user,
-				  uint64_t * classoids, int num_class, bool lob_in_pieces);
+				  uint64_t * classoids, int num_class, bool lob_in_pieces, bool partial_rollback);
 extern int cdc_get_logitem_info (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, int *total_length, int *num_log_info);
 extern int cdc_initialize ();
 extern int cdc_finalize ();
@@ -340,7 +344,7 @@ extern int cdc_get_loginfo_metadata (LOG_LSA * lsa, int *length, int *num_log_in
 
 extern int cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
 extern int cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes);
-extern void cdc_reinitialize_queue (LOG_LSA * start_lsa);
+extern void cdc_reinitialize_queue ();
 extern int cdc_restart_call (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
 extern void cdc_session_lock (void);
 extern void cdc_session_unlock (void);
@@ -353,8 +357,78 @@ extern void cdc_kill_producer ();
 extern void cdc_pause_consumer ();
 extern void cdc_wakeup_consumer ();
 
+// *INDENT-OFF*
+/*
+ * cdc_rollback_ranges - the log ranges of one transaction that its partial rollbacks undid
+ *
+ * A LOG_SUPPLEMENT_ROLLBACK_TO record at END LSA that carries START LSA undid every record of the transaction between
+ * them, (START LSA, END LSA), except the committed system operations it skipped (the kept ranges). Partial rollbacks
+ * end in reverse order of their starts, so two ranges are either disjoint or one holds the other. Ranges can be added
+ * in any order; flashback adds them while walking the log backward.
+ *
+ * Only the item records (the DML and DDL supplemental records) are judged by is_undone. LOG_SUPPLEMENT_TRAN_USER is
+ * logged once before the first item of the transaction and names the user of the later items too, so it stays.
+ */
+/*
+ * nested_lsa_ranges - log ranges that are disjoint or nested, to find the innermost one that holds an lsa
+ *
+ * They are sorted by start, and a range comes before the ones it holds (a longer one first at the same start), so the
+ * range that holds another comes before it. innermost_holding looks at the last range that starts before the lsa and,
+ * when it does not hold the lsa, goes to the range that holds it: a range before it that holds the lsa holds it too.
+ */
+class nested_lsa_ranges
+{
+  public:
+    void insert (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa);
+    /* index of the innermost range that holds lsa (start < lsa < end), or -1 */
+    int innermost_holding (const LOG_LSA &lsa) const;
+    const log_lsa_range &operator[] (int i) const
+    {
+      return m_ranges[i];
+    }
+    void clear ()
+    {
+      m_ranges.clear ();
+      m_parents.clear ();
+      m_open.clear ();
+      m_parents_valid = true;
+    }
+
+  private:
+    void link_parents () const;
+
+    std::deque<log_lsa_range> m_ranges;	/* flashback adds them backward, mostly at the front */
+    /* index of the range that holds each one, or -1; made when first needed after an insert */
+    mutable std::vector<int> m_parents;
+    mutable std::vector<int> m_open;	/* link_parents' stack of the ranges that may hold the next one */
+    mutable bool m_parents_valid = true;
+};
+
+class cdc_rollback_ranges
+{
+  public:
+    int add_rollback_to (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa,
+			 const std::vector<log_lsa_range> &kept);
+    bool is_undone (const LOG_LSA &lsa) const;
+    void clear ()
+    {
+      m_ranges.clear ();
+      m_kept.clear ();
+    }
+
+  private:
+    nested_lsa_ranges m_ranges;	/* (start, end) of the partial rollbacks */
+    /* committed system operations the partial rollbacks skipped (system operations nest too) */
+    nested_lsa_ranges m_kept;
+};
+// *INDENT-ON*
+
 extern SCAN_CODE cdc_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa,
 				      RECDES * undo_recdes);
+extern int cdc_parse_rollback_to (const char *data, int length, const LOG_LSA * lsa, LOG_LSA * start_lsa,
+				  std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept);
+extern int cdc_get_rollback_to (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa, LOG_LSA * start_lsa,
+				std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept);
 
 extern int cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recdes, LOG_LSA * redo_lsa,
 			   RECDES * redo_recdes, bool is_flashback);

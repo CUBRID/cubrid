@@ -67,6 +67,7 @@
 #include <unordered_set>
 #include <deque>
 #include <unordered_map>
+#include <utility>
 #include <queue>
 #include <vector>
 #include <assert.h>
@@ -516,6 +517,11 @@ typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
 
 #define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
 
+// *INDENT-OFF*
+/* (start, end) of a log range */
+using log_lsa_range = std::pair<LOG_LSA, LOG_LSA>;
+// *INDENT-ON*
+
 /* a _db_serial row the transaction inserted or updated (serial_note_row_write ()) */
 typedef struct log_written_serial LOG_WRITTEN_SERIAL;
 struct log_written_serial
@@ -663,6 +669,19 @@ struct log_tdes
   log_postpone_cache m_log_postpone_cache;
 
   bool has_supplemental_log;	/* Checks if supplemental log has been appended within the transaction */
+  LOG_LSA last_supp_item_lsa;	/* LSA of the last DML or DDL supplemental record of the transaction; a partial
+				 * rollback that starts before it appends LOG_SUPPLEMENT_ROLLBACK_TO */
+  // *INDENT-OFF*
+  /* (lastparent, end) of the committed system operations with DML or DDL supplemental records in them: a partial
+   * rollback skips them (log_rollback), so LOG_SUPPLEMENT_ROLLBACK_TO tells their items stay */
+  std::vector<log_lsa_range> supp_kept_ranges;
+  /* a range could not be kept for lack of memory: the partial rollbacks of the transaction append no
+   * LOG_SUPPLEMENT_ROLLBACK_TO, as without the range they would undo a change that stays */
+  bool supp_kept_ranges_lost;
+  /* (serial OID, an lsa just after its insert) of the serials the transaction created: a serial value record carries
+   * the lsa, as its item goes with the serial when a partial rollback undoes the create */
+  std::vector<std::pair<OID, LOG_LSA>> supp_created_serials;
+  // *INDENT-ON*
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
   INT64 ddl_start_time;		/* query_start_time of the DDL, given back when a query run by the DDL ends */
@@ -932,6 +951,9 @@ typedef struct cdc_loginfo_entry
   /* Oldest log a resume from next_lsa reads: next_lsa, or the first pending log (dml_pending_lsa) of a transaction
    * whose next DML is logged after next_lsa. */
   LOG_LSA keep_lsa;
+  /* the lsa a partial rollback undoes the entry by: the log record the entry was made from, the create of the serial
+   * for a serial value, or null for a value that always stays */
+  LOG_LSA item_lsa;
   int length;
   char *log_info;
   bool is_lob_piece;		/* a CDC_LOB_PIECE item, which the client does not count as an item */
@@ -972,7 +994,7 @@ typedef struct cdc_producer
 
 /* *INDENT-OFF* */
   std::unordered_map <TRANID, char *> tran_user; /*to clear when log producer ends suddenly */
-  std::unordered_map<TRANID, int > tran_ignore;
+  std::unordered_map<TRANID, LOG_LSA> tran_ignore;	/* the log it is ignored from */
   /* For each transaction, its first log since its last DML or DDL supplemental record: the oldest log cdc may read
    * for the next DML of the transaction (its heap record, its OOS values and the supplemental copies of them). */
   std::unordered_map<TRANID, LOG_LSA> dml_pending_lsa;
@@ -980,15 +1002,20 @@ typedef struct cdc_producer
    * whose chain it wrote before its previous DML, such as an Internal LOB a driver sent ahead of the row. */
   std::unordered_map<TRANID, LOG_LSA> oos_insert_lsa;
   /* The changes to tran_user and tran_ignore, with the log that made them, oldest first: producing again from a position
-   * (cdc_restart_call) takes back those of the logs after it. A user taken out of tran_user is kept here. */
+   * (cdc_set_extraction_lsa) takes back those of the logs after it. The user is kept here while tran_user does not
+   * have it. */
   struct tran_change
   {
     LOG_LSA lsa;
     TRANID trid;
     int kind;
     char *user;
+    LOG_LSA ignored_from_lsa;	/* for a transaction no longer ignored: its value in tran_ignore */
   };
   std::deque<tran_change> tran_changes;
+  /* The changes taken back, whose logs the producer has not read again yet, oldest first: a position after them makes
+   * them again, as the producer does not read their logs then. */
+  std::deque<tran_change> undone_tran_changes;
   /* *INDENT-ON* */
   /* When the producer restarts at pending_rebuild_to_lsa, it re-reads the log from pending_rebuild_from_lsa to fill
    * dml_pending_lsa again. NULL when what was pending there is not known. */
@@ -1013,6 +1040,8 @@ typedef struct cdc_consumer
   LOG_LSA start_lsa;		/* first LSA of log info that should be sent */
   LOG_LSA next_lsa;		/* next LSA to be sent to client */
 
+  bool partial_rollback;	/* the client asked for the item positions and the partial rollbacks */
+
   /* A client that puts LOB values together asks again while the last bundle ended inside one, and returns to its
    * caller only after that: one extraction call. The call starts at call_start_lsa, where the client asks again when
    * the call fails, and its items are counted against max_log_item. */
@@ -1031,9 +1060,6 @@ typedef struct cdc_global
   /* *INDENT-OFF* */
   lockfree::circular_queue<CDC_LOGINFO_ENTRY *> *loginfo_queue;
   /* *INDENT-ON* */
-
-  LOG_LSA first_loginfo_queue_lsa;
-  LOG_LSA last_loginfo_queue_lsa;
 
   /* First LSA of the last log info bundle handed to a client. Unlike consumer.start_lsa it outlives the
    * connection, so archive removal can still resolve the exact volume after a client has gone without
@@ -1075,7 +1101,8 @@ typedef enum cdc_dataitem_type
 typedef enum cdc_dcl_type
 {
   CDC_COMMIT = 0,
-  CDC_ABORT
+  CDC_ABORT,
+  CDC_ROLLBACK_TO		/* CUBRID_LOG_DCL_ROLLBACK_TO */
 } CDC_DCL_TYPE;
 
 typedef enum cdc_dml_type

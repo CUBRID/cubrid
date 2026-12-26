@@ -44,6 +44,7 @@
 
 #include <cstdint>
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <vector>
@@ -281,8 +282,11 @@ static void log_append_sysop_start_postpone (THREAD_ENTRY * thread_p, LOG_TDES *
 static LOG_PRIOR_NODE *log_prepare_sysop_end_node (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * sysop_end,
 						   int data_size, const char *data);
 static void log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit, int with_lock);
-static void log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
-						   const void *data, TDE_ALGORITHM tde_algo);
+static LOG_LSA log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
+						      SUPPLEMENT_REC_TYPE rec_type, int length, const void *data,
+						      TDE_ALGORITHM tde_algo);
+static void log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * start_lsa);
+static void log_note_supplemental_kept_range (LOG_TDES * tdes, const LOG_REC_SYSOP_END * sysop_end);
 static void log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
 static void log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
 static void log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
@@ -400,6 +404,7 @@ static void log_sysop_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG
 static int logtb_tran_update_stats_online_index_rb (THREAD_ENTRY * thread_p, void *data, void *args);
 static void log_build_full_path (const char *input_path, char *full_path);
 /*for CDC */
+static bool cdc_ends_pending_logs (SUPPLEMENT_REC_TYPE rec_type);
 static int cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENTRY * log_info_entry);
 static int cdc_rebuild_pending_dml_logs (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa);
 static int cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES * recdes,
@@ -407,16 +412,25 @@ static int cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page
 static int cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * process_lsa, int *length,
 				     char **data, LOG_RCVINDEX rcvindex, bool is_redo);
 static int cdc_find_primary_key (THREAD_ENTRY * thread_p, OID classoid, int repr_id, int *num_attr, int **pk_attr_id);
-static int cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry);
+static int cdc_make_ddl_loginfo (char *supplement_data, int supplement_length, int trid, const char *user,
+				 CDC_LOGINFO_ENTRY * ddl_entry);
+static int cdc_dcl_header_length (char *user);
+static char *cdc_pack_dcl_header (char *ptr, int trid, char *user, CDC_DCL_TYPE dcl_type, INT64 at_time);
 static int cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry);
 static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY * timer_entry);
+// *INDENT-OFF*
+static int cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_start_lsa,
+					 const std::vector<log_lsa_range> &kept,
+					 CDC_LOGINFO_ENTRY * dcl_entry);
+// *INDENT-ON*
 static int cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA lsa, int trid, char **user);
 static int cdc_compare_undoredo_dbvalue (const db_value * new_value, const db_value * old_value);
 static int cdc_put_value_to_loginfo (db_value * new_value, char **ptr);
 static int cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr);
 static bool cdc_is_lob_file (THREAD_ENTRY * thread_p, const VFID * vfid);
-static void cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user);
-static void cdc_undo_tran_changes (const LOG_LSA * from_lsa);
+static void cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user,
+				  const LOG_LSA * ignored_from_lsa);
+static void cdc_move_tran_changes (const LOG_LSA * lsa);
 static void cdc_forget_tran_changes (const LOG_LSA * before_lsa);
 static const LOG_LSA cdc_Null_lsa = LSA_INITIALIZER;
 /* Whether a file the producer met in an RVOOS_INSERT is an Internal LOB file, by its volid and fileid. Only the producer
@@ -4300,6 +4314,11 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
 
   repl_finish_sysop (thread_p, tdes, log_record, data_size, data, append_end, &repl_info);
 
+  if (append_end)
+    {
+      log_note_supplemental_kept_range (tdes, log_record);
+    }
+
   /* a system operation without postpones becomes final here */
   log_sysop_release_now (thread_p, release);
 
@@ -4540,6 +4559,8 @@ log_sysop_abort (THREAD_ENTRY * thread_p)
 
       /* Restore transaction state. */
       tdes->state = save_state;
+
+      log_append_supplemental_rollback_to (thread_p, tdes, &sysop_end.lastparent_lsa);
     }
 
   log_sysop_end_final (thread_p, tdes);
@@ -5507,41 +5528,40 @@ log_append_abort_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * abort_
 void
 log_append_supplemental_info (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length, const void *data)
 {
-  log_append_supplemental_info_internal (thread_p, rec_type, length, data, TDE_ALGORITHM_NONE);
+  log_append_supplemental_info_internal (thread_p, NULL, rec_type, length, data, TDE_ALGORITHM_NONE);
 }
 
 /*
  * log_append_supplemental_info_internal - append supplemental log record
  *
- * return: nothing
+ * return: the lsa of the record, or NULL lsa if it could not be appended
  *
+ *   tdes (in): the transaction to append to; NULL for the transaction of the thread
  *   rec_type (in): type of supplemental log record .
  *   length (in) : length of supplemental data length.
  *   data (in) : supplemental data
  *   tde_algo (in) : TDE algorithm of the table the data comes from. The log record is encrypted unless it is
  *                   TDE_ALGORITHM_NONE.
  */
-static void
-log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
-				       const void *data, TDE_ALGORITHM tde_algo)
+static LOG_LSA
+log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, SUPPLEMENT_REC_TYPE rec_type,
+				       int length, const void *data, TDE_ALGORITHM tde_algo)
 {
   assert (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) > 0);
 
   LOG_PRIOR_NODE *node;
   LOG_REC_SUPPLEMENT *supplement;
 
-  LOG_TDES *tdes;
-  int tran_index;
-
   LOG_ZIP *zip_undo = NULL;
   bool is_zipped = false;
+  LOG_LSA lsa = LSA_INITIALIZER;
 
   if (length >= log_Zip_min_size_to_compress && log_Zip_support)
     {
       zip_undo = log_append_get_zip_undo (thread_p);
       if (zip_undo == NULL)
 	{
-	  return;
+	  return lsa;
 	}
 
       log_zip (zip_undo, length, data);
@@ -5551,8 +5571,10 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_T
       is_zipped = true;
     }
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-  tdes = LOG_FIND_TDES (tran_index);
+  if (tdes == NULL)
+    {
+      tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+    }
 
   /* supplement data will be stored at undo data */
   node =
@@ -5560,7 +5582,7 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_T
 				   NULL);
   if (node == NULL)
     {
-      return;
+      return lsa;
     }
 
   if (tde_algo != TDE_ALGORITHM_NONE)
@@ -5568,7 +5590,7 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_T
       if (prior_set_tde_encrypted (node, RV_NOT_DEFINED) != NO_ERROR)
 	{
 	  assert (false);
-	  return;
+	  return lsa;
 	}
     }
 
@@ -5583,7 +5605,171 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_T
       supplement->length = length;
     }
 
-  prior_lsa_next_record (thread_p, node, tdes);
+  lsa = prior_lsa_next_record (thread_p, node, tdes);
+
+  if (cdc_ends_pending_logs (rec_type))
+    {
+      /* the records cdc and flashback make an item of */
+      tdes->last_supp_item_lsa = lsa;
+    }
+
+  return lsa;
+}
+
+/*
+ * log_append_supplemental_rollback_to - tell cdc and flashback that a partial rollback undid the changes the
+ *                                       transaction logged after start_lsa
+ *
+ * return: nothing
+ *
+ *   tdes (in): the transaction that rolled back
+ *   start_lsa (in): the lsa the partial rollback went back to (the last parent lsa of the aborted system operation)
+ *
+ * Note: Called right after the LOG_SYSOP_END_ABORT that ends the partial rollback. Without this record cdc and
+ *       flashback give the undone changes as committed ones.
+ */
+static void
+log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * start_lsa)
+{
+  LOG_LSA lsa;
+  int num_kept = 0;
+  int length;
+  char *data, *ptr;
+
+  if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) <= 0 || LSA_ISNULL (&tdes->last_supp_item_lsa)
+      || !LSA_GT (&tdes->last_supp_item_lsa, start_lsa))
+    {
+      /* No item of cdc and flashback was undone. */
+      return;
+    }
+
+  if (tdes->supp_kept_ranges_lost)
+    {
+      /* The undone changes are given as committed ones, as before this record; better than undoing a change that
+       * stays. */
+      return;
+    }
+
+  /* | start_lsa | num_kept | (kept start, kept end) * num_kept |: the committed system operations the rollback
+   * skipped. The ones that end before start_lsa are out of the rollback. The ranges are in the order of their ends
+   * (log_note_supplemental_kept_range appends them at their end records), so the ones in the rollback come last. */
+  // *INDENT-OFF*
+  auto &ranges = tdes->supp_kept_ranges;
+  assert (std::is_sorted (ranges.begin (), ranges.end (),
+                          [] (const log_lsa_range &a, const log_lsa_range &b) { return a.second < b.second; }));
+  const auto first_kept = std::partition_point (ranges.begin (), ranges.end (),
+                                                [start_lsa] (const log_lsa_range &kept)
+                                                {
+                                                  return !(*start_lsa < kept.second);
+                                                });
+  const size_t first_kept_index = (size_t) (first_kept - ranges.begin ());
+  // *INDENT-ON*
+  num_kept = (int) (ranges.end () - first_kept);
+
+  /* keep the error that made the transaction roll back for its caller */
+  er_stack_push ();
+
+  length = sizeof (LOG_LSA) + sizeof (int) + num_kept * 2 * sizeof (LOG_LSA);
+  data = (char *) malloc (length);
+  if (data == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
+      er_stack_pop ();
+      /* The undone changes would be given as committed ones. */
+      assert_release (false);
+      return;
+    }
+
+  ptr = data;
+  memcpy (ptr, start_lsa, sizeof (LOG_LSA));
+  ptr += sizeof (LOG_LSA);
+  memcpy (ptr, &num_kept, sizeof (int));
+  ptr += sizeof (int);
+  // *INDENT-OFF*
+  for (auto it = first_kept; it != ranges.end (); ++it)
+    {
+      memcpy (ptr, &it->first, sizeof (LOG_LSA));
+      ptr += sizeof (LOG_LSA);
+      memcpy (ptr, &it->second, sizeof (LOG_LSA));
+      ptr += sizeof (LOG_LSA);
+    }
+  // *INDENT-ON*
+
+  lsa = log_append_supplemental_info_internal (thread_p, tdes, LOG_SUPPLEMENT_ROLLBACK_TO, length, data,
+					       TDE_ALGORITHM_NONE);
+  free_and_init (data);
+  er_stack_pop ();
+  if (LSA_ISNULL (&lsa))
+    {
+      /* The undone changes would be given as committed ones. */
+      assert_release (false);
+      return;
+    }
+
+  /* This record has told the kept ranges in its rollback. An outer rollback need not tell them again: an item in
+   * them lies in the span of this record, the innermost one that holds it, and this record decides it. Without this,
+   * a rollback repeated to the same savepoint would log the same ranges each time. */
+  ranges.resize (first_kept_index);
+}
+
+/*
+ * log_note_supplemental_kept_range - keep track of the system operations a partial rollback will skip
+ *
+ *   sysop_end (in): the end record just appended (tdes->tail_lsa)
+ *
+ * NOTE: log_rollback skips a committed system operation and undoes a logical one. The items of cdc and flashback
+ *       logged in a committed one stay after a partial rollback; the ones in a logical one are undone.
+ */
+static void
+log_note_supplemental_kept_range (LOG_TDES * tdes, const LOG_REC_SYSOP_END * sysop_end)
+{
+  if (LSA_ISNULL (&tdes->last_supp_item_lsa))
+    {
+      return;
+    }
+
+  switch (sysop_end->type)
+    {
+    case LOG_SYSOP_END_COMMIT:
+      if (LSA_GT (&tdes->last_supp_item_lsa, &sysop_end->lastparent_lsa))
+	{
+	  // *INDENT-OFF*
+	  try
+	    {
+	      tdes->supp_kept_ranges.emplace_back (sysop_end->lastparent_lsa, tdes->tail_lsa);
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      /* Without the range a later partial rollback would give the items of this committed system operation as
+	       * undone, so the transaction gives up telling its partial rollbacks. The system operation itself has
+	       * ended, so the error goes only to the error log. */
+	      tdes->supp_kept_ranges_lost = true;
+	      er_stack_push ();
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_LSA) * 2);
+	      er_stack_pop ();
+	      assert_release (false);
+	    }
+	  // *INDENT-ON*
+	}
+      break;
+
+    case LOG_SYSOP_END_LOGICAL_UNDO:
+    case LOG_SYSOP_END_LOGICAL_MVCC_UNDO:
+      {
+	/* The ranges in this system operation are undone with it. They are the last ones: the ranges are in the
+	 * order of their ends and system operations nest, so the ones that end in it also start in it. */
+	auto & ranges = tdes->supp_kept_ranges;
+	while (!ranges.empty () && !(ranges.back ().first < sysop_end->lastparent_lsa))
+	  {
+	    ranges.pop_back ();
+	  }
+	assert (ranges.empty () || !(sysop_end->lastparent_lsa < ranges.back ().second));
+      }
+      break;
+
+    default:
+      break;
+    }
 }
 
 int
@@ -5667,7 +5853,7 @@ log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recd
   memcpy (data, &undo_recdes->type, sizeof (undo_recdes->type));
   memcpy (data + sizeof (undo_recdes->type), undo_recdes->data, undo_recdes->length);
 
-  log_append_supplemental_info_internal (thread_p, LOG_SUPPLEMENT_UNDO_RECORD, length, data, tde_algo);
+  log_append_supplemental_info_internal (thread_p, NULL, LOG_SUPPLEMENT_UNDO_RECORD, length, data, tde_algo);
 
   free_and_init (data);
 
@@ -5686,7 +5872,7 @@ log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recd
 void
 log_append_supplemental_oos_copy (THREAD_ENTRY * thread_p, int length, const void *data, TDE_ALGORITHM tde_algo)
 {
-  log_append_supplemental_info_internal (thread_p, LOG_SUPPLEMENT_OOS_COPY, length, data, tde_algo);
+  log_append_supplemental_info_internal (thread_p, NULL, LOG_SUPPLEMENT_OOS_COPY, length, data, tde_algo);
 }
 
 int
@@ -5711,7 +5897,26 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
 
   sprintf (stmt, "SELECT SERIAL_NEXT_VALUE(%s, %d);", serial_name, cached_num);
 
-  data_len = OR_INT_SIZE + OR_INT_SIZE + OR_OID_SIZE + OR_OID_SIZE + OR_INT_SIZE + or_packed_string_length (stmt, NULL);
+  /* A serial value stays when a partial rollback undoes it: the write is redo-only (serial_update_serial_object), and
+   * undoing an ALTER keeps the values issued since (serial_rv_undo_ddl_update). Only undoing the create takes the
+   * serial away, so the record carries the lsa of the create when this transaction made the serial, or null. */
+  LOG_LSA created_lsa = LSA_INITIALIZER;
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (tdes != NULL && serial_oid != NULL)
+    {
+      for (auto it = tdes->supp_created_serials.rbegin (); it != tdes->supp_created_serials.rend (); ++it)
+	{
+	  if (OID_EQ (&it->first, serial_oid))
+	    {
+	      LSA_COPY (&created_lsa, &it->second);
+	      break;
+	    }
+	}
+    }
+
+  data_len = OR_INT_SIZE + OR_INT_SIZE + OR_OID_SIZE + OR_OID_SIZE + OR_INT_SIZE + or_packed_string_length (stmt, NULL)
+    + OR_LOG_LSA_ALIGNED_SIZE;
 
   supplemental_data = (char *) malloc (data_len + MAX_ALIGNMENT);
   if (supplemental_data == NULL)
@@ -5728,6 +5933,8 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
   ptr = or_pack_oid (ptr, serial_oid);
   ptr = or_pack_int (ptr, strlen (stmt));
   ptr = or_pack_string (ptr, stmt);
+  /* only a serial value record has it after the statement (cdc_make_ddl_loginfo) */
+  ptr = or_pack_log_lsa (ptr, &created_lsa);
 
   data_len = ptr - start_ptr;
 
@@ -5736,6 +5943,39 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
   free_and_init (supplemental_data);
 
   return NO_ERROR;
+}
+
+/*
+ * log_note_supplemental_serial_created () - remember where the transaction created a serial, for the serial value
+ *                                           records of it (log_append_supplemental_serial)
+ *
+ *   serial_oid(in): the _db_serial row just inserted
+ */
+void
+log_note_supplemental_serial_created (THREAD_ENTRY * thread_p, const OID * serial_oid)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes == NULL || LSA_ISNULL (&tdes->tail_lsa) || prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) <= 0)
+    {
+      return;
+    }
+
+  /* *INDENT-OFF* */
+  try
+    {
+      tdes->supp_created_serials.emplace_back (*serial_oid, tdes->tail_lsa);
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* The values of the serial would stay in cdc when a partial rollback undoes its create. The
+       * insert of the serial has been done, so the error goes only to the error log. */
+      er_stack_push ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OID) + sizeof (LOG_LSA));
+      er_stack_pop ();
+      assert_release (false);
+    }
+  /* *INDENT-ON* */
 }
 
 /*
@@ -11891,17 +12131,41 @@ enum
 };
 
 /*
+ * cdc_drop_first_tran_change - Drop the first change of the list
+ */
+/* *INDENT-OFF* */
+static void
+cdc_drop_first_tran_change (std::deque<CDC_PRODUCER::tran_change> &changes)
+{
+  if (changes.front ().user != NULL)
+    {
+      free (changes.front ().user);
+    }
+  changes.pop_front ();
+}
+/* *INDENT-ON* */
+
+/*
  * cdc_note_tran_change - Record a change to tran_user or tran_ignore that the log at lsa made
  *
  *   user(in): for CDC_TRAN_USER_REMOVED, the user taken out, which the change now owns
+ *   ignored_from_lsa(in): for CDC_TRAN_IGNORE_REMOVED, the log the transaction was ignored from
  */
 static void
-cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user)
+cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user, const LOG_LSA * ignored_from_lsa)
 {
   /* *INDENT-OFF* */
+  auto &undone = cdc_Gl.producer.undone_tran_changes;
+
+  /* the logs up to this one have been read again */
+  while (!undone.empty () && LSA_LE (&undone.front ().lsa, lsa))
+    {
+      cdc_drop_first_tran_change (undone);
+    }
+
   try
     {
-      cdc_Gl.producer.tran_changes.push_back ({ *lsa, trid, kind, user });
+      cdc_Gl.producer.tran_changes.push_back ({ *lsa, trid, kind, user, *ignored_from_lsa });
     }
   catch (const std::bad_alloc &)
     {
@@ -11915,70 +12179,126 @@ cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user)
 }
 
 /*
- * cdc_undo_tran_changes - Take back the changes the logs from from_lsa on made to tran_user and tran_ignore, newest
- *                         first, for a producer that is to read those logs again. Called with the producer paused.
+ * cdc_apply_tran_change - Make a change to tran_user or tran_ignore again, or take it back
+ *
+ *   change(in/out): the change. It owns the user when tran_user does not have it.
+ *   undo(in): whether to take it back
+ *   lsa(in): the position the producer goes on from
  */
+/* *INDENT-OFF* */
 static void
-cdc_undo_tran_changes (const LOG_LSA * from_lsa)
+cdc_apply_tran_change (CDC_PRODUCER::tran_change &change, bool undo, const LOG_LSA *lsa)
 {
-  /* *INDENT-OFF* */
-  auto &changes = cdc_Gl.producer.tran_changes;
+  auto &users = cdc_Gl.producer.tran_user;
+  auto &ignored = cdc_Gl.producer.tran_ignore;
+  const bool is_user = change.kind == CDC_TRAN_USER_ADDED || change.kind == CDC_TRAN_USER_REMOVED;
+  const bool is_added = change.kind == CDC_TRAN_USER_ADDED || change.kind == CDC_TRAN_IGNORE_ADDED;
 
-  while (!changes.empty () && LSA_GE (&changes.back ().lsa, from_lsa))
+  if (is_added != undo)
     {
-      CDC_PRODUCER::tran_change change = changes.back ();
-      changes.pop_back ();
-
-      switch (change.kind)
+      if (!is_user)
         {
-        case CDC_TRAN_USER_ADDED:
-          {
-            auto found = cdc_Gl.producer.tran_user.find (change.trid);
-            if (found != cdc_Gl.producer.tran_user.end ())
-              {
-                free (found->second);
-                cdc_Gl.producer.tran_user.erase (found);
-              }
-          }
-          break;
-        case CDC_TRAN_USER_REMOVED:
-          if (cdc_Gl.producer.tran_user.count (change.trid) == 0)
+          /* Ignored only after the log that did not find the user: the producer finds the user when it starts from
+           * before the logs that name it, and may have found it since. */
+          const LOG_LSA &from_lsa = undo ? change.ignored_from_lsa : change.lsa;
+          if (LSA_LT (&from_lsa, lsa) && users.count (change.trid) == 0)
             {
-              cdc_Gl.producer.tran_user.emplace (change.trid, change.user);
+              ignored.emplace (change.trid, from_lsa);
             }
-          else
+        }
+      else if (change.user != NULL && users.emplace (change.trid, change.user).second)
+        {
+          change.user = NULL;
+        }
+    }
+  else if (!is_user)
+    {
+      ignored.erase (change.trid);
+    }
+  else
+    {
+      auto found = users.find (change.trid);
+      if (found != users.end ())
+        {
+          if (change.user != NULL)
             {
               free (change.user);
             }
-          break;
-        case CDC_TRAN_IGNORE_ADDED:
-          cdc_Gl.producer.tran_ignore.erase (change.trid);
-          break;
-        case CDC_TRAN_IGNORE_REMOVED:
-          cdc_Gl.producer.tran_ignore.emplace (change.trid, 1);
-          break;
+          change.user = found->second;
+          users.erase (found);
         }
+    }
+}
+/* *INDENT-ON* */
+
+/*
+ * cdc_move_tran_changes - Bring tran_user and tran_ignore to what they were at lsa, as far as the producer has read
+ *                         the logs: take back the changes of the logs from lsa on, newest first, or make again the
+ *                         ones taken back before that lie before lsa. Called with the producer paused, before
+ *                         next_extraction_lsa moves to lsa.
+ */
+static void
+cdc_move_tran_changes (const LOG_LSA * lsa)
+{
+  /* *INDENT-OFF* */
+  auto &changes = cdc_Gl.producer.tran_changes;
+  auto &undone = cdc_Gl.producer.undone_tran_changes;
+
+  /* the producer has read these logs again */
+  while (!undone.empty () && LSA_LT (&undone.front ().lsa, &cdc_Gl.producer.next_extraction_lsa))
+    {
+      cdc_drop_first_tran_change (undone);
+    }
+
+  try
+    {
+      while (!changes.empty () && LSA_GE (&changes.back ().lsa, lsa))
+        {
+          undone.push_front (changes.back ());
+          changes.pop_back ();
+          cdc_apply_tran_change (undone.front (), true, lsa);
+        }
+      while (!undone.empty () && LSA_LT (&undone.front ().lsa, lsa))
+        {
+          changes.push_back (undone.front ());
+          undone.pop_front ();
+          cdc_apply_tran_change (changes.back (), false, lsa);
+        }
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* the changes left are not made, and none is kept, so that the lists stay in log order: the end of a transaction
+       * may give no item, as before the changes were kept */
+      cdc_forget_tran_changes (&cdc_Null_lsa);
+      cdc_log ("cdc_move_tran_changes : out of memory at LOG_LSA (%lld | %d)", LSA_AS_ARGS (lsa));
+    }
+
+  /* the change that ignored a transaction may be dropped already (cdc_forget_tran_changes) */
+  for (auto it = cdc_Gl.producer.tran_ignore.begin (); it != cdc_Gl.producer.tran_ignore.end ();)
+    {
+      it = LSA_GE (&it->second, lsa) ? cdc_Gl.producer.tran_ignore.erase (it) : std::next (it);
     }
   /* *INDENT-ON* */
 }
 
 /*
  * cdc_forget_tran_changes - Drop the changes older than before_lsa, which no restart goes back to; a NULL position
- *                           drops them all
+ *                           drops them all, also the ones taken back
  */
 static void
 cdc_forget_tran_changes (const LOG_LSA * before_lsa)
 {
   /* *INDENT-OFF* */
   auto &changes = cdc_Gl.producer.tran_changes;
+  auto &undone = cdc_Gl.producer.undone_tran_changes;
 
   while (!changes.empty () && (LSA_ISNULL (before_lsa) || LSA_LT (&changes.front ().lsa, before_lsa)))
     {
-      if (changes.front ().user != NULL)
-        {
-          free (changes.front ().user);
-        }
-      changes.pop_front ();
+      cdc_drop_first_tran_change (changes);
+    }
+  while (LSA_ISNULL (before_lsa) && !undone.empty ())
+    {
+      cdc_drop_first_tran_change (undone);
     }
   /* *INDENT-ON* */
 }
@@ -12059,6 +12379,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
   RECDES redo_recdes = RECDES_INITIALIZER;
 
   LSA_COPY (&cur_log_rec_lsa, process_lsa);
+  LSA_COPY (&log_info_entry->item_lsa, process_lsa);
 
   log_page_p = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
 
@@ -12118,8 +12439,10 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
       if (cdc_Gl.producer.tran_ignore.count (trid) != 0)
 	{
+	  const LOG_LSA ignored_from_lsa = cdc_Gl.producer.tran_ignore.at (trid);
+
 	  cdc_Gl.producer.tran_ignore.erase (trid);
-	  cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_IGNORE_REMOVED, NULL);
+	  cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_IGNORE_REMOVED, NULL, &ignored_from_lsa);
 	  break;
 	}
 
@@ -12148,9 +12471,9 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	  goto error;
 	}
 
-      /* kept for a restart that reads this log again (cdc_undo_tran_changes) */
+      /* kept for a restart that reads this log again (cdc_move_tran_changes) */
       cdc_Gl.producer.tran_user.erase (trid);
-      cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_REMOVED, tran_user);
+      cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_REMOVED, tran_user, &cdc_Null_lsa);
       tran_user = NULL;
 
       break;
@@ -12295,13 +12618,13 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 		if ((error = cdc_find_user (thread_p, cur_log_rec_lsa, trid, &tran_user)) == NO_ERROR)
 		  {
 		    cdc_Gl.producer.tran_user.insert (std::make_pair (trid, tran_user));
-		    cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_ADDED, NULL);
+		    cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_ADDED, NULL, &cdc_Null_lsa);
 		  }
 		else if (error == ER_CDC_IGNORE_TRANSACTION)
 		  {
 		    /* can not find user. It meets abort log. So, ignore the logs from this transaction */
-		    cdc_Gl.producer.tran_ignore.insert (std::make_pair (trid, 1));
-		    cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_IGNORE_ADDED, NULL);
+		    cdc_Gl.producer.tran_ignore.insert (std::make_pair (trid, cur_log_rec_lsa));
+		    cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_IGNORE_ADDED, NULL, &cdc_Null_lsa);
 
 		    goto end;
 		  }
@@ -12342,7 +12665,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 		tran_user[supplement_length] = '\0';
 
 		cdc_Gl.producer.tran_user.insert (std::make_pair (trid, tran_user));
-		cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_ADDED, NULL);
+		cdc_note_tran_change (&cur_log_rec_lsa, trid, CDC_TRAN_USER_ADDED, NULL, &cdc_Null_lsa);
 
 		break;
 	      }
@@ -12462,7 +12785,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
 	    break;
 	  case LOG_SUPPLEMENT_DDL:
-	    error = cdc_make_ddl_loginfo (supplement_data, trid, tran_user, log_info_entry);
+	    error = cdc_make_ddl_loginfo (supplement_data, supplement_length, trid, tran_user, log_info_entry);
 
 	    if (error == ER_CDC_IGNORE_LOG_INFO)
 	      {
@@ -12474,6 +12797,34 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	      }
 
 	    break;
+
+	  case LOG_SUPPLEMENT_ROLLBACK_TO:
+	    {
+	      LOG_LSA rollback_start_lsa;
+	      // *INDENT-OFF*
+	      std::vector<log_lsa_range> kept;
+	      // *INDENT-ON*
+
+	      if (!cdc_Gl.consumer.partial_rollback)
+		{
+		  /* The client does not know the item. Made and dropped later, it could answer a request alone, with no
+		   * item at all, where the request waits for one. */
+		  break;
+		}
+
+	      error = cdc_parse_rollback_to (supplement_data, supplement_length, &cur_log_rec_lsa, &rollback_start_lsa,
+					     &kept);
+	      if (error != NO_ERROR)
+		{
+		  goto error;
+		}
+	      error = cdc_make_rollback_to_loginfo (trid, tran_user, &rollback_start_lsa, kept, log_info_entry);
+	      if (error != ER_CDC_LOGINFO_ENTRY_GENERATED)
+		{
+		  goto error;
+		}
+	      break;
+	    }
 
 	  default:
 	    break;
@@ -12592,11 +12943,22 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  continue;
 	}
 
-      /* a client call is restarted only from its start (cdc_restart_call) */
-      if (!LSA_ISNULL (&cdc_Gl.consumer.call_start_lsa))
+      /* A client goes back to the start of its extraction call at most (cdc_restart_call), or, until its first call
+       * after it set an earlier position, to that position. That call moves call_start_lsa to the position before it
+       * moves next_lsa on, so next_lsa is read first: an old call_start_lsa then never comes with a next_lsa already
+       * moved. */
+      LOG_LSA oldest_lsa = cdc_Gl.consumer.next_lsa;
+      /* *INDENT-OFF* */
+      std::atomic_thread_fence (std::memory_order_acquire);
+      /* *INDENT-ON* */
+      const LOG_LSA call_start_lsa = cdc_Gl.consumer.call_start_lsa;
+      if (!LSA_ISNULL (&call_start_lsa))
 	{
-	  const LOG_LSA call_start_lsa = cdc_Gl.consumer.call_start_lsa;
-	  cdc_forget_tran_changes (&call_start_lsa);
+	  if (LSA_ISNULL (&oldest_lsa) || LSA_LT (&call_start_lsa, &oldest_lsa))
+	    {
+	      oldest_lsa = call_start_lsa;
+	    }
+	  cdc_forget_tran_changes (&oldest_lsa);
 	}
 
       /* the bytes of the LOB values the last DML item named come right after it, a piece at a time */
@@ -12651,6 +13013,7 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
       log_info_entry.length = 0;
       LSA_SET_NULL (&log_info_entry.next_lsa);
+      LSA_SET_NULL (&log_info_entry.item_lsa);
       log_info_entry.log_info = NULL;
 
       /* Re-sync to the requested extraction LSA.  When a new extraction LSA is
@@ -12666,8 +13029,6 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  cdc_Gl.producer.dml_pending_lsa.clear ();
 	  cdc_Gl.producer.oos_insert_lsa.clear ();
 	  cdc_Lob_file_kinds.clear ();
-	  /* a restart took back what it reads again (cdc_undo_tran_changes); the rest is before the new position */
-	  cdc_forget_tran_changes (&cdc_Null_lsa);
 	  if (LSA_EQ (&cdc_Gl.producer.pending_rebuild_to_lsa, &cdc_Gl.producer.next_extraction_lsa))
 	    {
 	      rebuild_from_lsa = cdc_Gl.producer.pending_rebuild_from_lsa;
@@ -12772,6 +13133,7 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
 	  tmp->length = log_info_entry.length;
 	  tmp->log_info = log_info_entry.log_info;
+	  LSA_COPY (&tmp->item_lsa, &log_info_entry.item_lsa);
 	  LSA_COPY (&tmp->next_lsa, &process_lsa);
 	  LSA_COPY (&tmp->keep_lsa, &process_lsa);
 	  cdc_keep_pending_logs (&tmp->keep_lsa);
@@ -12786,8 +13148,6 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  cdc_Gl.loginfo_queue->produce (tmp);
           /* *INDENT-ON* */
 	  cdc_Gl.producer.produced_queue_size += tmp->length;
-
-	  LSA_COPY (&cdc_Gl.last_loginfo_queue_lsa, &cur_log_rec_lsa);
 
 	  cdc_log ("cdc_loginfo_producer_execute : log info is produced on LOG_LSA (%lld | %d)",
 		   LSA_AS_ARGS (&process_lsa));
@@ -12820,6 +13180,244 @@ cdc_check_log_page (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * ls
     }
 
   return NO_ERROR;
+}
+
+// *INDENT-OFF*
+void
+nested_lsa_ranges::insert (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa)
+{
+  assert (start_lsa < end_lsa);
+
+  /* by start, and the longer one first at the same start */
+  auto it = std::lower_bound (m_ranges.begin (), m_ranges.end (), log_lsa_range (start_lsa, end_lsa),
+                              [] (const log_lsa_range &a, const log_lsa_range &b)
+                              {
+                                return a.first < b.first || (a.first == b.first && b.second < a.second);
+                              });
+  if (it != m_ranges.end () && it->first == start_lsa && it->second == end_lsa)
+    {
+      return;
+    }
+  /* link_parents runs on the read side (is_undone), where nobody catches std::bad_alloc: allocate what it uses here,
+   * where add_rollback_to catches it, so that it only fills the reserved space */
+  size_t count = m_ranges.size () + 1;
+  if (m_parents.capacity () < count)
+    {
+      /* double it, as push_back would: reserving one more each time copies the vector on every insert */
+      m_parents.reserve (std::max (count, 2 * m_parents.capacity ()));
+    }
+  if (m_open.capacity () < count)
+    {
+      m_open.reserve (std::max (count, 2 * m_open.capacity ()));
+    }
+  m_ranges.insert (it, log_lsa_range (start_lsa, end_lsa));
+  m_parents_valid = false;
+}
+
+/* does not allocate: insert reserved m_parents and m_open for every range */
+void
+nested_lsa_ranges::link_parents () const
+{
+  assert (m_parents.capacity () >= m_ranges.size () && m_open.capacity () >= m_ranges.size ());
+
+  m_open.clear ();
+  m_parents.resize (m_ranges.size ());
+  for (int i = 0; i < (int) m_ranges.size (); i++)
+    {
+      while (!m_open.empty () && !(m_ranges[i].second <= m_ranges[m_open.back ()].second))
+	{
+	  m_open.pop_back ();
+	}
+      m_parents[i] = m_open.empty () ? -1 : m_open.back ();
+      m_open.push_back (i);
+    }
+  m_parents_valid = true;
+}
+
+int
+nested_lsa_ranges::innermost_holding (const LOG_LSA &lsa) const
+{
+  auto it = std::partition_point (m_ranges.begin (), m_ranges.end (),
+                                  [&lsa] (const log_lsa_range &range)
+                                  {
+                                    return range.first < lsa;
+                                  });
+  int i = (int) (it - m_ranges.begin ()) - 1;
+
+  if (i < 0 || lsa < m_ranges[i].second)
+    {
+      /* flashback walking backward judges a record before the ranges that end before it are added: no parent */
+      return i;
+    }
+  if (!m_parents_valid)
+    {
+      link_parents ();
+    }
+  while (i >= 0 && !(lsa < m_ranges[i].second))
+    {
+      i = m_parents[i];
+    }
+  return i;
+}
+
+/*
+ * add_rollback_to - add what the LOG_SUPPLEMENT_ROLLBACK_TO record at end_lsa undid
+ *
+ * return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ */
+int
+cdc_rollback_ranges::add_rollback_to (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa,
+				      const std::vector<log_lsa_range> &kept)
+{
+  try
+    {
+      m_ranges.insert (start_lsa, end_lsa);
+      for (const auto &range : kept)
+	{
+	  m_kept.insert (range.first, range.second);
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (kept.size () + 1) * sizeof (kept[0]));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * is_undone - did the partial rollbacks undo the record at lsa?
+ *
+ * The innermost range that holds lsa decides, as log_rollback does: a committed system operation inside a partial
+ * rollback stays, and a partial rollback inside a committed system operation undid its part of it.
+ */
+bool
+cdc_rollback_ranges::is_undone (const LOG_LSA &lsa) const
+{
+  int r = m_ranges.innermost_holding (lsa);
+
+  if (r < 0)
+    {
+      return false;
+    }
+
+  /* A kept range inside the range stays; one that holds the range is a system operation the rollback was inside of.
+   * The kept ranges that hold lsa nest, so if the innermost one is not inside the range, none is. A kept range may
+   * start right at the start of the range, so compare the ends. */
+  int k = m_kept.innermost_holding (lsa);
+  if (k >= 0 && !(m_kept[k].first < m_ranges[r].first) && m_kept[k].second < m_ranges[r].second)
+    {
+      return false;
+    }
+  return true;
+}
+// *INDENT-ON*
+
+/*
+ * cdc_parse_rollback_to - read the data of a LOG_SUPPLEMENT_ROLLBACK_TO record
+ *
+ * return: NO_ERROR, ER_LOG_PAGE_CORRUPTED if the data is not of the record, or ER_OUT_OF_VIRTUAL_MEMORY
+ *
+ *   data, length (in): the supplemental data
+ *   lsa (in): lsa of the LOG_SUPPLEMENTAL_INFO record, for the error
+ *   start_lsa (out): the lsa the partial rollback went back to
+ *   kept (out): (start, end) of the committed system operations it skipped
+ */
+int
+cdc_parse_rollback_to (const char *data, int length, const LOG_LSA * lsa, LOG_LSA * start_lsa,
+		       std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept)
+{
+  int num_kept = -1;
+
+  kept->clear ();
+
+  if (length >= (int) (sizeof (LOG_LSA) + sizeof (int)))
+    {
+      memcpy (start_lsa, data, sizeof (LOG_LSA));
+      data += sizeof (LOG_LSA);
+      memcpy (&num_kept, data, sizeof (int));
+      data += sizeof (int);
+    }
+
+  if (num_kept < 0 || num_kept > length / (int) (2 * sizeof (LOG_LSA))
+      || length != (int) (sizeof (LOG_LSA) + sizeof (int) + num_kept * 2 * sizeof (LOG_LSA)))
+    {
+      assert (false);
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, lsa->pageid);
+      return ER_LOG_PAGE_CORRUPTED;
+    }
+
+  // *INDENT-OFF*
+  try
+    {
+      kept->reserve (num_kept);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_kept * sizeof (kept->front ()));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  // *INDENT-ON*
+
+  for (int i = 0; i < num_kept; i++)
+    {
+      LOG_LSA kept_start, kept_end;
+
+      memcpy (&kept_start, data, sizeof (LOG_LSA));
+      data += sizeof (LOG_LSA);
+      memcpy (&kept_end, data, sizeof (LOG_LSA));
+      data += sizeof (LOG_LSA);
+      kept->emplace_back (kept_start, kept_end);	/* does not throw after reserve */
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * cdc_get_rollback_to - read a LOG_SUPPLEMENT_ROLLBACK_TO record
+ *
+ * return: NO_ERROR or error code
+ *
+ *   log_page_p (in/out): log page buffer
+ *   lsa (in): lsa of the LOG_SUPPLEMENTAL_INFO record
+ *   start_lsa (out): the lsa the partial rollback went back to
+ *   kept (out): (start, end) of the committed system operations it skipped
+ */
+int
+cdc_get_rollback_to (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa, LOG_LSA * start_lsa,
+		     std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept)
+{
+  RECDES recdes = RECDES_INITIALIZER;
+  char *data;
+  int length;
+  int error;
+
+  if (cdc_get_undo_record (thread_p, log_page_p, lsa, &recdes) != S_SUCCESS)
+    {
+      if (recdes.data != NULL)
+	{
+	  free_and_init (recdes.data);
+	}
+      return ER_FAILED;
+    }
+
+  length = sizeof (recdes.type) + recdes.length;
+  data = (char *) malloc (length);
+  if (data == NULL)
+    {
+      free_and_init (recdes.data);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  CDC_MAKE_SUPPLEMENT_DATA (data, recdes);
+  free_and_init (recdes.data);
+
+  error = cdc_parse_rollback_to (data, length, &lsa, start_lsa, kept);
+  free_and_init (data);
+
+  return error;
 }
 
 SCAN_CODE
@@ -15956,6 +16554,7 @@ cdc_lob_out_make_piece (THREAD_ENTRY * thread_p, CDC_LOGINFO_ENTRY * entry)
     }
   LSA_COPY (&entry->next_lsa, &out.next_lsa);
   LSA_COPY (&entry->keep_lsa, &out.keep_lsa);
+  LSA_SET_NULL (&entry->item_lsa);	/* not sent: the position of the DML item is the one of its LOB values too */
   entry->is_lob_piece = true;
   entry->lob_failed = (out.ready_flags & CDC_LOB_PIECE_ERROR) != 0;
 
@@ -16587,9 +17186,11 @@ exit:
 }
 
 static int
-cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry)
+cdc_make_ddl_loginfo (char *supplement_data, int supplement_length, int trid, const char *user,
+		      CDC_LOGINFO_ENTRY * ddl_entry)
 {
-  /* supplemental data : | ddl type | obj type | class OID | object OID | statement length | statement | */
+  /* supplemental data : | ddl type | obj type | class OID | object OID | statement length | statement |
+   * and for a serial value (log_append_supplemental_serial) | lsa of the create of the serial, or null | */
 
   char *ptr, *start_ptr;
   int ddl_type, object_type;
@@ -16627,6 +17228,14 @@ cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOG
   ptr = or_unpack_oid (ptr, &oid);
   ptr = or_unpack_int (ptr, &statement_length);
   ptr = or_unpack_string_nocopy (ptr, &statement);
+
+  /* Only a serial value record carries an lsa after the statement (log_append_supplemental_serial); the other DDL
+   * records end at the statement, so the length left tells whether it is there. */
+  if (ptr - PTR_ALIGN (supplement_data, MAX_ALIGNMENT) + OR_LOG_LSA_ALIGNED_SIZE <= supplement_length)
+    {
+      /* a serial value goes only with the create of its serial */
+      ptr = or_unpack_log_lsa (ptr, &ddl_entry->item_lsa);
+    }
 
   cdc_log
     ("cdc_make_ddl_loginfo : started with trid:%d, transaction user:%s, class oid:(%d|%d|%d), ddl type:%d, object type:%d",
@@ -16690,10 +17299,36 @@ error:
   return error_code;
 }
 
+/*
+ * cdc_dcl_header_length - length of what cdc_pack_dcl_header packs, without the alignment padding
+ */
+static int
+cdc_dcl_header_length (char *user)
+{
+  return OR_INT_SIZE + OR_INT_SIZE + or_packed_string_length (user, NULL) + OR_INT_SIZE + OR_INT_SIZE + OR_BIGINT_SIZE;
+}
+
+/*
+ * cdc_pack_dcl_header - pack the head every dcl log info starts with
+ *
+ * return: the position after the head
+ *
+ * NOTE: | length (0 here, the caller fills it when it knows the whole) | trid | user | CDC_DCL | dcl_type | at_time |
+ */
+static char *
+cdc_pack_dcl_header (char *ptr, int trid, char *user, CDC_DCL_TYPE dcl_type, INT64 at_time)
+{
+  ptr = or_pack_int (ptr, 0);
+  ptr = or_pack_int (ptr, trid);
+  ptr = or_pack_string (ptr, user);
+  ptr = or_pack_int (ptr, CDC_DCL);
+  ptr = or_pack_int (ptr, dcl_type);
+  return or_pack_int64 (ptr, at_time);
+}
+
 static int
 cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry)
 {
-  CDC_DATAITEM_TYPE dataitem_type = CDC_DCL;
   CDC_DCL_TYPE dcl_type;
   char *ptr, *start_ptr;
   int length = 0;
@@ -16715,8 +17350,7 @@ cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LO
     }
 
   cdc_log ("cdc_make_dcl_loginfo : started with trid:%d, transaction user:%s, dcl type:%d", trid, user, dcl_type);
-  length =
-    (OR_INT_SIZE + OR_INT_SIZE + or_packed_string_length (user, NULL) + OR_INT_SIZE + OR_INT_SIZE + OR_BIGINT_SIZE);
+  length = cdc_dcl_header_length (user);
 
   loginfo_buf = (char *) malloc (length * 2 + MAX_ALIGNMENT);
   if (loginfo_buf == NULL)
@@ -16727,12 +17361,7 @@ cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LO
     }
 
   ptr = start_ptr = PTR_ALIGN (loginfo_buf, MAX_ALIGNMENT);
-  ptr = or_pack_int (ptr, dcl_entry->length);
-  ptr = or_pack_int (ptr, trid);
-  ptr = or_pack_string (ptr, user);
-  ptr = or_pack_int (ptr, dataitem_type);
-  ptr = or_pack_int (ptr, dcl_type);
-  ptr = or_pack_int64 (ptr, at_time);
+  ptr = cdc_pack_dcl_header (ptr, trid, user, dcl_type, (INT64) at_time);
   dcl_entry->length = ptr - start_ptr;
   or_pack_int (start_ptr, dcl_entry->length);
 
@@ -16817,6 +17446,71 @@ error:
     }
 
   return error_code;
+}
+
+/*
+ * cdc_make_rollback_to_loginfo - make the dcl log info that tells a partial rollback of the transaction
+ *
+ * return: ER_CDC_LOGINFO_ENTRY_GENERATED or error code
+ *
+ *   rollback_start_lsa (in): the partial rollback undid what the transaction logged after this lsa
+ *
+ * NOTE: | dcl header (CDC_ROLLBACK_TO, no time is logged for it: 0) | rollback_start_lsa | num_kept |
+ *       (kept start, kept end) * num_kept |. The receiver drops the items of the transaction whose lsa is between
+ *       rollback_start_lsa and the lsa of this item, but the ones in a kept range of the innermost such span. An
+ *       outer partial rollback does not carry the kept ranges an inner one has told, so the receiver keeps every
+ *       ROLLBACK_TO of the transaction until its end.
+ */
+// *INDENT-OFF*
+static int
+cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_start_lsa,
+			      const std::vector<log_lsa_range> &kept, CDC_LOGINFO_ENTRY * dcl_entry)
+// *INDENT-ON*
+{
+  char *ptr, *start_ptr;
+  int length;
+  char *loginfo_buf = NULL;
+
+  /* the int64 timestamp aligns to MAX_ALIGNMENT */
+  length = cdc_dcl_header_length (user) + OR_LOG_LSA_ALIGNED_SIZE + OR_INT_SIZE
+    + (int) kept.size () * 2 * OR_LOG_LSA_ALIGNED_SIZE;
+
+  loginfo_buf = (char *) malloc (length + MAX_ALIGNMENT * 2);
+  if (loginfo_buf == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length + MAX_ALIGNMENT * 2);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  ptr = start_ptr = PTR_ALIGN (loginfo_buf, MAX_ALIGNMENT);
+  ptr = cdc_pack_dcl_header (ptr, trid, user, CDC_ROLLBACK_TO, 0);
+  ptr = or_pack_log_lsa (ptr, rollback_start_lsa);
+  ptr = or_pack_int (ptr, (int) kept.size ());
+  // *INDENT-OFF*
+  for (const auto &range : kept)
+    {
+      ptr = or_pack_log_lsa (ptr, &range.first);
+      ptr = or_pack_log_lsa (ptr, &range.second);
+    }
+  // *INDENT-ON*
+  dcl_entry->length = ptr - start_ptr;
+  or_pack_int (start_ptr, dcl_entry->length);
+
+  dcl_entry->log_info = (char *) malloc (dcl_entry->length);
+  if (dcl_entry->log_info == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, dcl_entry->length);
+      free_and_init (loginfo_buf);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  memcpy (dcl_entry->log_info, start_ptr, dcl_entry->length);
+  free_and_init (loginfo_buf);
+
+  cdc_log ("cdc_make_rollback_to_loginfo : trid:%d, rollback start lsa:(%lld | %d)", trid,
+	   LSA_AS_ARGS (rollback_start_lsa));
+
+  return ER_CDC_LOGINFO_ENTRY_GENERATED;
 }
 
 /*
@@ -19099,10 +19793,24 @@ cdc_first_lsa_of_archive (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * first_
   return LSA_ISNULL (first_lsa) ? ER_FAILED : NO_ERROR;
 }
 
+/*
+ * cdc_set_extraction_lsa - Set the position the producer goes on from. Called with the producer paused.
+ *
+ * return: NO_ERROR
+ *
+ *   lsa(in): the position
+ *   resumes(in): whether it is a position the client stored, not one found by time
+ */
 int
 cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
 {
   LOG_LSA kept_from = LSA_INITIALIZER;
+
+  /* The logs read again find the users and the ignored transactions as they were the first time: without the user, the
+   * end of a transaction the producer already passed would give no item. The older changes stay for a client that asks
+   * for the start of its extraction call next (cdc_restart_call), and the ones taken back for one that goes on from a
+   * later position before the producer reads their logs again. */
+  cdc_move_tran_changes (lsa);
 
   /* After a restart nothing tells what was pending at lsa, but the active log header still names the archive the
    * last session kept, which holds every log pending there. Read the logs again from the start of that archive and
@@ -19146,7 +19854,8 @@ cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
 
 /*
  * cdc_restart_call - Produce again from the start of the client's extraction call, which the client asks for again
- *                    after the call failed in the middle of a LOB value
+ *                    after the call failed in the middle of a LOB value, or after it took the session
+ *                    over and found another position first
  *
  * return: NO_ERROR, ER_CDC_INVALID_LOG_LSA when lsa is not that start, or the error of cdc_validate_lsa ()
  *
@@ -19179,87 +19888,46 @@ cdc_restart_call (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
       cdc_pause_producer ();
     }
 
-  /* the logs read again find the users and the ignored transactions as they were the first time */
-  cdc_undo_tran_changes (lsa);
-
   cdc_set_extraction_lsa (lsa, true);
   cdc_update_arv_num_to_keep (thread_p, lsa);
-  cdc_reinitialize_queue (lsa);
+  cdc_reinitialize_queue ();
   cdc_wakeup_producer ();
 
   return NO_ERROR;
 }
 
 void
-cdc_reinitialize_queue (LOG_LSA * start_lsa)
+cdc_reinitialize_queue ()
 {
   assert (cdc_Gl.loginfo_queue != NULL);
   CDC_LOGINFO_ENTRY *consume = NULL;
 
-  /* With LOB pieces, the queue is never kept in part: the pieces of a DML item carry its next_lsa, so cutting at
-   * start_lsa could keep them without the item, and the producer may be in the middle of a value. */
-  if (cdc_Gl.producer.produced_queue_size == 0 && !cdc_Gl.producer.lob_in_pieces)
-    {
-      cdc_log ("cdc_reinitialize_queue : don't need to be reinitialized");
-      goto end;
-    }
+  /* No part of the queue is kept: the client may go back to before its first item, the pieces of a DML item carry the
+   * next_lsa of the item, and the items may have the form another session asked for. An empty queue is initialized too:
+   * the producer may have gone on past the position of the client, or hold LOB pieces to send. */
+  cdc_log ("cdc_reinitialize_queue : initialize the whole log infos in the queue");
 
-  if (!cdc_Gl.producer.lob_in_pieces && LSA_LT (&cdc_Gl.first_loginfo_queue_lsa, start_lsa)
-      && LSA_GE (&cdc_Gl.last_loginfo_queue_lsa, start_lsa))
+  while (!cdc_Gl.loginfo_queue->is_empty ())
     {
-      cdc_log
-	("cdc_reinitialize_queue : reconstruct existing log info queue to remove the log infos before the LOG_LSA (%lld | %d)",
-	 LSA_AS_ARGS (start_lsa));
-
-      LOG_LSA next_consume_lsa = LSA_INITIALIZER;
-      LSA_COPY (&next_consume_lsa, &cdc_Gl.first_loginfo_queue_lsa);
-      while (LSA_LT (&next_consume_lsa, start_lsa))
+      cdc_Gl.loginfo_queue->consume (consume);
+      // TODO: please check consume is NULL
+      if (consume->log_info != NULL)
 	{
-	  cdc_Gl.loginfo_queue->consume (consume);
-	  // TODO: please check consume is NULL
-	  cdc_Gl.consumer.consumed_queue_size += consume->length;
-	  LSA_COPY (&next_consume_lsa, &consume->next_lsa);
-
-	  if (consume->log_info != NULL)
-	    {
-	      free_and_init (consume->log_info);
-	    }
-
-	  free_and_init (consume);
+	  free_and_init (consume->log_info);
 	}
 
-      LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &next_consume_lsa);
-      cdc_Gl.producer.produced_queue_size -= cdc_Gl.consumer.consumed_queue_size;
-      cdc_Gl.consumer.consumed_queue_size = 0;
+      free_and_init (consume);
     }
-  else
-    {
-      cdc_log ("cdc_reinitialize_queue : initialize the whole log infos in the queue");
+  cdc_Gl.producer.produced_queue_size = 0;
+  cdc_Gl.consumer.consumed_queue_size = 0;
+  cdc_Gl.producer.is_reset_process_lsa = true;
+  /* the producer is paused here: the pieces it had still to send go with the queue */
+  cdc_lob_out_clear ();
 
-      while (!cdc_Gl.loginfo_queue->is_empty ())
-	{
-	  cdc_Gl.loginfo_queue->consume (consume);
-	  // TODO: please check consume is NULL
-	  if (consume->log_info != NULL)
-	    {
-	      free_and_init (consume->log_info);
-	    }
-
-	  free_and_init (consume);
-	}
-      cdc_Gl.producer.produced_queue_size = 0;
-      cdc_Gl.consumer.consumed_queue_size = 0;
-      cdc_Gl.producer.is_reset_process_lsa = true;
-      /* the producer is paused here: the pieces it had still to send go with the queue */
-      cdc_lob_out_clear ();
-
-          /* *INDENT-OFF* */
-    delete cdc_Gl.loginfo_queue;
-    cdc_Gl.loginfo_queue = new lockfree::circular_queue <CDC_LOGINFO_ENTRY *> (MAX_CDC_LOGINFO_QUEUE_ENTRY);
-          /* *INDENT-ON* */
-    }
-
-end:
+  /* *INDENT-OFF* */
+  delete cdc_Gl.loginfo_queue;
+  cdc_Gl.loginfo_queue = new lockfree::circular_queue <CDC_LOGINFO_ENTRY *> (MAX_CDC_LOGINFO_QUEUE_ENTRY);
+  /* *INDENT-ON* */
 
   cdc_log ("cdc_reinitialize_queue : reinitialize end");
 }
@@ -19654,6 +20322,7 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   int num_log_info = 0;
   int total_length = 0;
+  bool with_item_lsa;
 
   char ctime_buf[CTIME_MAX];
 
@@ -19712,6 +20381,8 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
   log_infos = cdc_Gl.consumer.log_info;
   memset (log_infos, 0, cdc_Gl.consumer.log_info_size);
 
+  with_item_lsa = cdc_Gl.consumer.partial_rollback;
+
   while (cdc_Gl.loginfo_queue->is_empty () == false && (num_log_info < cdc_Gl.consumer.max_log_item))
     {
       /* *INDENT-OFF* */
@@ -19724,9 +20395,14 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
       if (LSA_GE (&consume->next_lsa, start_lsa))
 	{
-	  if ((int) (total_length + consume->length + MAX_ALIGNMENT) > cdc_Gl.consumer.log_info_size)
+	  /* an item lsa follows the item at the next aligned position; a LOB piece is part of the item before it */
+	  const bool add_item_lsa = with_item_lsa && !consume->is_lob_piece;
+	  const int item_lsa_length = add_item_lsa ? (MAX_ALIGNMENT + OR_LOG_LSA_ALIGNED_SIZE) : 0;
+
+	  if ((int) (total_length + consume->length + MAX_ALIGNMENT + item_lsa_length) > cdc_Gl.consumer.log_info_size)
 	    {
-	      temp_log_infos = (char *) realloc (log_infos, total_length + consume->length + MAX_ALIGNMENT);
+	      temp_log_infos =
+		(char *) realloc (log_infos, total_length + consume->length + MAX_ALIGNMENT + item_lsa_length);
 	      if (temp_log_infos == NULL)
 		{
 		  goto end;
@@ -19743,9 +20419,18 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	    (PTR_ALIGN (log_infos + total_length, MAX_ALIGNMENT) + consume->length) - PTR_ALIGN (log_infos,
 												 MAX_ALIGNMENT);
 
+	  if (add_item_lsa)
+	    {
+	      char *item_end;
+
+	      item_end =
+		or_pack_log_lsa (PTR_ALIGN (PTR_ALIGN (log_infos, MAX_ALIGNMENT) + total_length, MAX_ALIGNMENT),
+				 &consume->item_lsa);
+	      total_length = item_end - PTR_ALIGN (log_infos, MAX_ALIGNMENT);
+	    }
+
 	  num_log_info++;
 
-	  LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &consume->next_lsa);
 	  LSA_COPY (start_lsa, &consume->next_lsa);
 	  LSA_COPY (&cdc_Gl.resume_lsa, &consume->next_lsa);
 	  LSA_COPY (&cdc_Gl.resume_keep_lsa, &consume->keep_lsa);
@@ -19831,8 +20516,6 @@ cdc_initialize ()
   cdc_Gl.consumer.consumed_queue_size = 0;
   cdc_Gl.producer.produced_queue_size = 0;
 
-  LSA_SET_NULL (&cdc_Gl.first_loginfo_queue_lsa);
-  LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
   LSA_SET_NULL (&cdc_Gl.resume_lsa);
   LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
@@ -19937,9 +20620,6 @@ cdc_cleanup (THREAD_ENTRY * thread_p)
   cdc_Gl.consumer.consumed_queue_size = 0;
   cdc_Gl.producer.produced_queue_size = 0;
 
-  LSA_SET_NULL (&cdc_Gl.first_loginfo_queue_lsa);
-  LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
-
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
   LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
@@ -20028,9 +20708,6 @@ cdc_finalize ()
   LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_to_lsa);
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
-  LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
-  LSA_SET_NULL (&cdc_Gl.first_loginfo_queue_lsa);
-
   cdc_log ("cdc_finalize () : finalize end");
 
   return NO_ERROR;
@@ -20038,7 +20715,7 @@ cdc_finalize ()
 
 int
 cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **user, int num_user,
-		       uint64_t * classoids, int num_class, bool lob_in_pieces)
+		       uint64_t * classoids, int num_class, bool lob_in_pieces, bool partial_rollback)
 {
   /* if CDC client exits abnomaly, extraction user and classoids are not freed. 
    * So, reconnection requires these variables to be reset */
@@ -20046,6 +20723,7 @@ cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **us
 
   cdc_Gl.consumer.extraction_timeout = timeout;
   cdc_Gl.consumer.max_log_item = max_log_item;
+  cdc_Gl.consumer.partial_rollback = partial_rollback;
   cdc_Gl.producer.all_in_cond = all_in_cond;
   cdc_Gl.producer.lob_in_pieces = lob_in_pieces;
 

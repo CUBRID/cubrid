@@ -28,6 +28,8 @@
 #include <stdint.h>
 #include <time.h>
 
+#define CUBRID_LOG_UNSUPPORTED_PARTIAL_ROLLBACK  (-36)
+#define CUBRID_LOG_INVALID_PARTIAL_ROLLBACK     (-35)
 #define CUBRID_LOG_UNAVAILABLE_CDC_SERVER        (-34)
 #define CUBRID_LOG_FAILED_LOGIN                 (-33)
 #define CUBRID_LOG_INVALID_PASSWORD             (-32)
@@ -68,6 +70,11 @@
 
 #define CUBRID_LOG_MAX_DBNAME_LEN  64
 
+/* dcl_type of DCL */
+#define CUBRID_LOG_DCL_COMMIT       0
+#define CUBRID_LOG_DCL_ABORT        1
+#define CUBRID_LOG_DCL_ROLLBACK_TO  2	/* only with cubrid_log_set_partial_rollback (1) */
+
 typedef struct ddl DDL;
 struct ddl
 {
@@ -98,7 +105,18 @@ typedef struct dcl DCL;
 struct dcl
 {
   int dcl_type;
-  time_t timestamp;
+  time_t timestamp;		/* 0 for CUBRID_LOG_DCL_ROLLBACK_TO */
+  /* CUBRID_LOG_DCL_ROLLBACK_TO: the transaction undid the items it made after this position (rollback_start_lsa <
+   * item position < the position of this item; positions from cubrid_log_get_item_position): drop them, but the ones
+   * in a kept range (start < item position < end) inside that span - a change committed on its own, like INCR,
+   * stays. When the spans of several CUBRID_LOG_DCL_ROLLBACK_TO of the transaction hold an item, the one that comes
+   * first decides with its kept ranges, as the server undoes, and a later one does not change it: a later one does not
+   * carry the kept ranges an earlier one has given. The first one is the innermost one; two can have the same
+   * rollback_start_lsa (ROLLBACK TO one savepoint twice), and then the earlier one is inside the later one. Compare
+   * as integers; 0 is the start of the transaction. */
+  uint64_t rollback_start_lsa;
+  int num_kept_ranges;
+  uint64_t *kept_ranges;	/* start and end of each kept range: 2 * num_kept_ranges values */
 };
 
 typedef struct timer TIMER;
@@ -138,6 +156,7 @@ extern "C"
   extern int cubrid_log_set_all_in_cond (int retrieve_all);
   extern int cubrid_log_set_extraction_table (uint64_t * classoid_arr, int arr_size);
   extern int cubrid_log_set_extraction_user (char **user_arr, int arr_size);
+  extern int cubrid_log_set_partial_rollback (int notify);
 
 /* API for the preparation step */
   extern int cubrid_log_connect_server (char *host, int port, char *dbname, char *id, char *password);
@@ -145,6 +164,7 @@ extern "C"
 
 /* API for the extraction step */
   extern int cubrid_log_extract (uint64_t * lsa, CUBRID_LOG_ITEM ** log_item_list, int *list_size);
+  extern int cubrid_log_get_item_position (CUBRID_LOG_ITEM * log_item, uint64_t * position);
   extern int cubrid_log_clear_log_item (CUBRID_LOG_ITEM * log_item_list);
 /* The length in bytes of column value index of a DML item, of its changed columns or of its condition columns. A value
  * over INT_MAX bytes, an Internal LOB, has -1 as its data length in the item. */

@@ -370,6 +370,10 @@ enum net_server_request
  * LOB_IN_PIECES: it puts an Internal LOB value together from the CDC_LOB_PIECE items after the DML item that names
  * it (pack code CDC_PACK_LOB), so the server never builds the value whole. */
 #define CDC_CLIENT_LOB_IN_PIECES	0x00000001
+/* PARTIAL_ROLLBACK: the application asked for the position of each item and the partial rollbacks of the transactions
+ * (cubrid_log_set_partial_rollback). A server that can tell them answers with this bit after the error code; an older
+ * one answers with the error code only. */
+#define CDC_CLIENT_PARTIAL_ROLLBACK	0x00000002
 
 /* The pack code of such a value in a DML item: | CDC_PACK_LOB | 0 CLOB, 1 BLOB (int) | logical length (int64, bits for
  * BLOB) |. Its bytes follow in the CDC_LOB_PIECE items right after the DML item, in the order the item names them:

@@ -1858,6 +1858,15 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   LSA_SET_NULL (&tdes->wset_gap_lsa);
   tdes->m_log_postpone_cache.reset ();
   tdes->has_supplemental_log = false;
+  LSA_SET_NULL (&tdes->last_supp_item_lsa);
+  tdes->supp_kept_ranges.clear ();
+  if (tdes->supp_kept_ranges.capacity () > 1024)
+    {
+      /* a long transaction with many INCR statements; do not keep its memory in the slot */
+      tdes->supp_kept_ranges.shrink_to_fit ();
+    }
+  tdes->supp_kept_ranges_lost = false;
+  tdes->supp_created_serials.clear ();
   if (tdes->ddl_sql_user_text != NULL)
     {
       char *old_text;
@@ -2016,6 +2025,10 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->snapshot_exporter_trid = NULL_TRANID;
 
   tdes->has_supplemental_log = false;
+  LSA_SET_NULL (&tdes->last_supp_item_lsa);
+  tdes->supp_kept_ranges.clear ();
+  tdes->supp_kept_ranges_lost = false;
+  tdes->supp_created_serials.clear ();
 
   LSA_SET_NULL (&tdes->rcv.tran_start_postpone_lsa);
   LSA_SET_NULL (&tdes->rcv.sysop_start_postpone_lsa);
@@ -7716,5 +7729,19 @@ log_tdes::copy_to (LOG_TDES & dest) const
   this->m_log_postpone_cache.copy_to (dest.m_log_postpone_cache);	// log_postpone_cache
 
   REPLACE_COPY_2_DEST (dest, has_supplemental_log);
+  REPLACE_COPY_2_DEST (dest, last_supp_item_lsa);
+  REPLACE_COPY_2_DEST (dest, supp_kept_ranges_lost);
+  try
+    {
+      dest.supp_kept_ranges = supp_kept_ranges;
+      dest.supp_created_serials = supp_created_serials;
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* only log_complete copies a tdes, for a transaction that has committed or aborted: it has no partial rollback
+       * left to read them */
+      dest.supp_kept_ranges.clear ();
+      dest.supp_created_serials.clear ();
+    }
 }
 // *INDENT-ON*
