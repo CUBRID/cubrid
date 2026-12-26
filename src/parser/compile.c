@@ -849,6 +849,11 @@ pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
     {
       classes = node->info.query.q.select.fk_reduced_classes;
     }
+  else if (node->node_type == PT_DELETE && node->info.delete_.del_stmt_list != NULL)
+    {
+      /* the tree walk does not reach the DELETEs split off this one, whose classes pt_has_modified_class () checks */
+      (void) parser_walk_tree (parser, node->info.delete_.del_stmt_list, pt_set_class_chn, NULL, NULL, NULL);
+    }
 
   if (classes != NULL)
     {
@@ -907,6 +912,13 @@ pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   parser_walk_tree (parser, statement, pt_has_modified_class_helper, &status, NULL, NULL);
 
+  if (statement->node_type == PT_DELETE)
+    {
+      /* the walk above does not reach the DELETEs split off this one */
+      parser_walk_tree (parser, statement->info.delete_.del_stmt_list, pt_has_modified_kept_class_helper, &status,
+			NULL, NULL);
+    }
+
   return status;
 }
 
@@ -928,6 +940,44 @@ pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
 
   parser_walk_tree (parser, statement, pt_has_modified_kept_class_helper, &status, NULL, NULL);
+
+  if (statement->node_type == PT_DELETE)
+    {
+      parser_walk_tree (parser, statement->info.delete_.del_stmt_list, pt_has_modified_kept_class_helper, &status,
+			NULL, NULL);
+    }
+
+  return status;
+}
+
+/*
+ * pt_has_modified_split_delete_class () - check whether a class of the DELETEs split off a DELETE has changed
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
+ *
+ *   del_stmt_list(in/out): the split-off DELETEs (del_stmt_list of the DELETE they were split from)
+ *
+ * Note: For the execution of the split-off DELETEs, once their classes are locked. Unlike
+ *       pt_has_modified_class () it compares the CHNs only: a rollback in a transaction that has changed any class is
+ *       no reason to reject a statement about to run.
+ */
+DB_CLASS_MODIFICATION_STATUS
+pt_has_modified_split_delete_class (PT_NODE * del_stmt_list)
+{
+  PT_NODE *del_stmt, *class_;
+  DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
+
+  for (del_stmt = del_stmt_list; del_stmt != NULL && status == DB_CLASS_NOT_MODIFIED; del_stmt = del_stmt->next)
+    {
+      for (class_ = del_stmt->info.delete_.spec->info.spec.flat_entity_list;
+	   class_ != NULL && status == DB_CLASS_NOT_MODIFIED; class_ = class_->next)
+	{
+	  status = pt_check_class_chn (class_->info.name.db_object, &class_->info.name.db_object_chn, true);
+	  if (status == DB_CLASS_NOT_MODIFIED && class_->info.name.virt_object != NULL)
+	    {
+	      status = pt_check_class_chn (class_->info.name.virt_object, &class_->info.name.virt_object_chn, true);
+	    }
+	}
+    }
 
   return status;
 }
