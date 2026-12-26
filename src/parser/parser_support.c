@@ -12097,6 +12097,35 @@ pt_recompile_for_limit_optimizations (PARSER_CONTEXT * parser, PT_NODE * stateme
 }
 
 /*
+ * pt_is_limit_unseen () - whether the LIMIT or ORDERBY_NUM () bound of a query is a host variable whose value this
+ *			   compilation does not have, as at the prepare of a driver
+ * return : true/false
+ * parser (in) : parser context
+ * statement (in) : statement
+ */
+bool
+pt_is_limit_unseen (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  DB_VALUE limit_val;
+  bool unseen;
+
+  if (parser->flag.set_host_var || parser->host_var_count == 0)
+    {
+      return false;
+    }
+
+  /* a host variable without a value reads as NULL (pt_get_query_limit_from_limit ()); so does LIMIT NULL, for which
+   * the check of the first execution gives the answer the prepare would */
+  if (pt_get_query_limit_value (parser, statement, &limit_val, true) != NO_ERROR)
+    {
+      return false;
+    }
+  unseen = DB_IS_NULL (&limit_val);
+  pr_clear_value (&limit_val);
+  return unseen;
+}
+
+/*
  * pt_make_query_show_trace () -
  *   return: node
  */

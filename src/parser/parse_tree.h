@@ -4242,6 +4242,9 @@ struct parser_node
 					 * is not reached by CCI/JDBC prepared statements. */
     unsigned limit_guess_unpeeked:1;	/* CBRD-28454: the plan carries LIMIT_GUESS_UNPEEKED: one of the reasons
 					 * for hv_pred_plan_unpeeked is a LIMIT priced by its guess */
+    unsigned limit_opt_unchecked:1;	/* the plan of the XASL cache was made for a LIMIT (MRO or SORT-LIMIT) and the
+					 * prepare took it without seeing the LIMIT of this session: the first
+					 * execution checks its value */
     unsigned plan_deferred:1;	/* CBRD-28656: the prepare found no plan in the XASL cache and made none: a
 				 * histogram prices one of the statement's host variable predicates, so the
 				 * plan the prepare would make is the one the first execution replaces. The

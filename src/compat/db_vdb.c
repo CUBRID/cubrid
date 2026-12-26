@@ -4267,6 +4267,24 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	  statement->flag.hv_pred_plan_unpeeked = 0;
 	}
 
+      if (statement->flag.limit_opt_unchecked && parser->flag.set_host_var)
+	{
+	  /* the prepare took a plan made for a LIMIT without seeing this session's; a plan made above for these
+	   * values has its own flags and passes */
+	  statement->flag.limit_opt_unchecked = 0;
+	  if (statement->xasl_id != NULL && PT_IS_QUERY (statement)
+	      && pt_recompile_for_limit_optimizations (parser, statement, statement->info.query.limit_opt_flags))
+	    {
+	      err = do_replan_statement_with_bind_peek (parser, statement);
+	      if (err != NO_ERROR)
+		{
+		  update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
+		  assert (result == NULL || *result == NULL);
+		  return err;
+		}
+	    }
+	}
+
       if (statement->flag.plan_deferred && statement->xasl_id == NULL)
 	{
 	  /* CBRD-28656: the prepare left the plan to this execution and the watch above did not make it: no value
@@ -5787,8 +5805,9 @@ exit:
 /*
  * do_replan_statement_with_bind_peek () - regenerate plan selection and XASL from an
  *   already-compiled statement with the CURRENT bind values in place, so the optimizer's
- *   histogram probes price the predicates with the actual values. Only called when the
- *   statement has a host-variable predicate the histogram can use (see the call sites).
+ *   histogram probes price the predicates with the actual values. Called for a host-variable
+ *   predicate the histogram can use, and for a cached plan made for a LIMIT that the LIMIT of
+ *   this execution does not allow, with or without a histogram (see the call sites).
  *   The values only price the plan: the host variables keep their compiled domains.
  * return : error code
  * parser (in)    : parser holding the compiled statement and the bound values
