@@ -4248,10 +4248,7 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
   error_code = vacuum_heap (thread_p, worker, threshold_mvccid, was_interrupted, &run_deferred_heaps, &can_narrow);
   if (error_code != NO_ERROR)
     {
-      if (error_code != ER_OUT_OF_VIRTUAL_MEMORY)
-	{
-	  vacuum_check_shutdown_interruption (thread_p, error_code);
-	}
+      vacuum_check_shutdown_interruption (thread_p, error_code);
       goto end;
     }
   assert (worker->state == VACUUM_WORKER_STATE_EXECUTE);
@@ -4806,9 +4803,9 @@ vacuum_process_log_record (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, LOG_
 	  new_undo_data_buffer = (char *) realloc (worker->undo_data_buffer, *undo_data_size);
 	  if (new_undo_data_buffer == NULL)
 	    {
-	      vacuum_er_log_error (VACUUM_ER_LOG_WORKER, "Could not expand undo data buffer to %d.", *undo_data_size);
-	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_process_log_record");
-	      return ER_FAILED;
+	      /* the block stays unfinished */
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) * undo_data_size);
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
 	  /* Expand was successful, update worker. */
 	  worker->undo_data_buffer = new_undo_data_buffer;
@@ -4829,6 +4826,11 @@ vacuum_process_log_record (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, LOG_
 	  /* Update undo data pointer and size after unzipping. */
 	  *undo_data_size = (int) worker->log_zip_p->data_length;
 	  *undo_data_ptr = (char *) worker->log_zip_p->log_data;
+	}
+      else if (worker->log_zip_p->log_data == NULL)
+	{
+	  /* no memory: the block stays unfinished */
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
       else
 	{
@@ -9241,8 +9243,9 @@ vacuum_check_shutdown_interruption (const THREAD_ENTRY * thread_p, int error_cod
   // 1. this is an active worker thread
   // 2. or server is shutting down
   // 3. or an OOS lookup is deferred (ER_VACUUM_OOS_LOOKUP_DEFERRED)
+  // 4. or the system gave no memory
   assert (!vacuum_is_thread_vacuum_worker (thread_p) || (thread_p->shutdown && error_code == ER_INTERRUPTED)
-	  || vacuum_is_oos_deferral (error_code));
+	  || vacuum_is_oos_deferral (error_code) || error_code == ER_OUT_OF_VIRTUAL_MEMORY);
 }
 
 //
