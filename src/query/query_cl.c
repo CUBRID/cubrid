@@ -1150,7 +1150,7 @@ query_set_one_shot_plan_key (COMPILE_CONTEXT * context)
   static CUB_THREAD_LOCAL unsigned int one_shot_count = 0;
   static CUB_THREAD_LOCAL char hash_text[64];
 
-  snprintf (hash_text, sizeof (hash_text), "LOB one-shot DML %d %u", tm_Tran_index, ++one_shot_count);
+  snprintf (hash_text, sizeof (hash_text), LOB_ONE_SHOT_PLAN_KEY_FORMAT "%u", tm_Tran_index, ++one_shot_count);
   context->sql_hash_text = hash_text;
   /* insert even if the key were taken: never run another statement's plan */
   context->recompile_xasl = true;

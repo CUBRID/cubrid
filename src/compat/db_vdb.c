@@ -106,7 +106,6 @@ static int db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE 
 static int db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * values);
 static int db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
 static int db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
-static void db_drop_auto_params (PARSER_CONTEXT * parser, int count_before);
 static int db_keep_text_values (DB_SESSION * session, int count, const DB_VALUE * values);
 static void db_forget_text_values (DB_SESSION * session);
 static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
@@ -3898,7 +3897,7 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
  *   execution, and so do these parameters: kept, each execution added a value to the host variables, which every later
  *   execution sends to the server, and an element to each array sized by them (CBRD-27976).
  */
-static void
+void
 db_drop_auto_params (PARSER_CONTEXT * parser, int count_before)
 {
   int i;

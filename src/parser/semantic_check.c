@@ -411,6 +411,7 @@ pt_mark_direct_internal_lob_values (PARSER_CONTEXT * parser, PT_NODE * attr_list
 typedef struct internal_lob_prepare_check INTERNAL_LOB_PREPARE_CHECK;
 struct internal_lob_prepare_check
 {
+  int insert_depth;		/* more than 1 inside an INSERT that is a value of another INSERT */
   int direct_source_depth;
   bool saw_file_source;
   bool saw_uncovered_file_source;
@@ -422,6 +423,10 @@ pt_check_internal_lob_prepare_pre (PARSER_CONTEXT * parser, PT_NODE * node, void
   INTERNAL_LOB_PREPARE_CHECK *check = (INTERNAL_LOB_PREPARE_CHECK *) arg;
 
   *continue_walk = PT_CONTINUE_WALK;
+  if (node->node_type == PT_INSERT)
+    {
+      check->insert_depth++;
+    }
   if (pt_is_internal_lob_direct_source_expr (node))
     {
       check->direct_source_depth++;
@@ -430,7 +435,8 @@ pt_check_internal_lob_prepare_pre (PARSER_CONTEXT * parser, PT_NODE * node, void
   if (pt_is_internal_lob_file_source_expr (node))
     {
       check->saw_file_source = true;
-      if (check->direct_source_depth == 0)
+      /* the values of an inner INSERT are not streamed to a prepared plan; do_insert_at_server () uploads them */
+      if (check->direct_source_depth == 0 || check->insert_depth > 1)
 	{
 	  check->saw_uncovered_file_source = true;
 	}
@@ -443,6 +449,10 @@ pt_check_internal_lob_prepare_post (PARSER_CONTEXT * parser, PT_NODE * node, voi
 {
   INTERNAL_LOB_PREPARE_CHECK *check = (INTERNAL_LOB_PREPARE_CHECK *) arg;
 
+  if (node->node_type == PT_INSERT)
+    {
+      check->insert_depth--;
+    }
   if (pt_is_internal_lob_direct_source_expr (node))
     {
       check->direct_source_depth--;
@@ -453,7 +463,7 @@ pt_check_internal_lob_prepare_post (PARSER_CONTEXT * parser, PT_NODE * node, voi
 static void
 pt_allow_direct_internal_lob_file_dml_prepare (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  INTERNAL_LOB_PREPARE_CHECK check = { 0, false, false };
+  INTERNAL_LOB_PREPARE_CHECK check = { 0, 0, false, false };
 
   if (statement == NULL || !statement->flag.cannot_prepare_only_internal_lob_file)
     {

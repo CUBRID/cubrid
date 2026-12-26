@@ -12326,7 +12326,7 @@ delete_object_tuple (DB_OBJECT * object)
 	    }
 	  if (error != NO_ERROR)
 	    {
-	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
+	      /* db_get () or db_elo_delete () has set the error with its arguments */
 	      return error;
 	    }
 	}
@@ -13979,6 +13979,88 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
   return NO_ERROR;
 }
 
+#if defined(CS_MODE)
+/*
+ * do_fold_insert_lob_files () - parser_walk_tree function: turn each file source that is the value of a LOB column of
+ *				 an INSERT, also of one inside its VALUES, into a host variable
+ *   arg(in/out): error code
+ */
+static PT_NODE *
+do_fold_insert_lob_files (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  int *error = (int *) arg;
+  PT_NODE *value_clause, **link, *next;
+
+  if (node->node_type != PT_INSERT)
+    {
+      return node;
+    }
+
+  for (value_clause = node->info.insert.value_clauses; value_clause != NULL; value_clause = value_clause->next)
+    {
+      if (value_clause->info.node_list.list_type != PT_IS_VALUE)
+	{
+	  continue;
+	}
+      for (link = &value_clause->info.node_list.list; *link != NULL; link = &(*link)->next)
+	{
+	  if (!pt_is_internal_lob_direct_source_expr (*link) || (*link)->info.expr.op == PT_BIT_TO_BLOB
+	      || (*link)->info.expr.op == PT_CHAR_TO_BLOB || (*link)->info.expr.op == PT_CHAR_TO_CLOB)
+	    {
+	      continue;
+	    }
+	  next = (*link)->next;
+	  (*link)->next = NULL;
+	  *error = pt_fold_internal_lob_direct_source_values (parser, link);
+	  (*link)->next = next;
+	  if (*error != NO_ERROR)
+	    {
+	      *continue_walk = PT_STOP_WALK;
+	      return node;
+	    }
+	}
+    }
+
+  return node;
+}
+
+/*
+ * do_upload_insert_lob_files () - Upload the files an INSERT that was not prepared stores in LOB columns
+ *   return: error code
+ *   uploads(out): what query_end_client_internal_lob_dml_params () restores and releases
+ *
+ * Left in the XASL, a file source is a path that the server would open on its own host.
+ */
+static int
+do_upload_insert_lob_files (PARSER_CONTEXT * parser, PT_NODE * statement, QUERY_CLIENT_LOB_UPLOADS * uploads)
+{
+  int error = NO_ERROR;
+  bool *used_vars = NULL;
+  bool has_file = false;
+  int i;
+
+  (void) parser_walk_tree (parser, statement, do_fold_insert_lob_files, &error, NULL, NULL);
+  if (error == NO_ERROR)
+    {
+      error = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+    }
+  if (error == NO_ERROR && used_vars != NULL)
+    {
+      for (i = 0; i < parser->host_var_count + parser->auto_param_count && !has_file; i++)
+	{
+	  has_file = used_vars[i] && query_is_internal_lob_file_source (&parser->host_variables[i]);
+	}
+      if (has_file)
+	{
+	  error = query_upload_client_internal_lob_dml_params (parser->host_var_count + parser->auto_param_count,
+							       parser->host_variables, used_vars, uploads);
+	}
+    }
+  free_and_init (used_vars);
+  return error;
+}
+#endif /* CS_MODE */
+
 /*
  * do_insert_at_server () - Builds an xasl tree for a server insert and
  *			    executes it.
@@ -14019,6 +14101,20 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       return ER_GENERIC_ERROR;
     }
+
+#if defined(CS_MODE)
+  QUERY_CLIENT_LOB_UPLOADS lob_uploads;
+
+  memset (&lob_uploads, 0, sizeof (lob_uploads));
+  if (statement->info.insert.spec->info.spec.remote_server_name == NULL)
+    {
+      error = do_upload_insert_lob_files (parser, statement, &lob_uploads);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+#endif /* CS_MODE */
 
   /* mark the beginning of another level of xasl packing */
   pt_enter_packing_buf ();
@@ -14110,6 +14206,11 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   /* mark the end of another level of xasl packing */
   pt_exit_packing_buf ();
+
+#if defined(CS_MODE)
+  /* ER_FAILED: only release them. The server has stored the rows, so there is no object to flush first. */
+  (void) query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, ER_FAILED);
+#endif /* CS_MODE */
 
   if (error >= NO_ERROR)
     {

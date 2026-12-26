@@ -279,14 +279,32 @@ es_read_file (const char *uri, void *buf, size_t count, off_t offset)
       ret = es_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
       es_log ("es_read_file: es_posix_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
 	      (unsigned long long) count, (long long) offset, (long long) ret);
-#else /* CS_MODE */
+#elif defined (SERVER_MODE)
+      {
+	char io_path[PATH_MAX];
+
+	/* the locator comes from a value a client may make: a host variable, a row, a loaddb input */
+	ret = es_posix_check_client_path (ES_POSIX_PATH_POS (uri), io_path);
+	if (ret == NO_ERROR)
+	  {
+	    ret = xes_posix_read_file (io_path, buf, count, offset);
+	  }
+      }
+      es_log ("es_read_file: xes_posix_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
+#else /* SA_MODE */
       ret = xes_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
       es_log ("es_read_file: xes_posix_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
 	      (unsigned long long) count, (long long) offset, (long long) ret);
-#endif /* SERVER_MODE || SA_MODE */
+#endif /* SA_MODE */
     }
   else if (es_type == ES_LOCAL)
     {
+#if defined (SERVER_MODE)
+      /* a local file is a file of the client host; the server would open one of its own host */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, uri);
+      return ER_ES_INVALID_PATH;
+#endif /* SERVER_MODE */
       ret = es_local_read_file (ES_LOCAL_PATH_POS (uri), buf, count, offset);
       es_log ("es_read_file: es_local_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
 	      (unsigned long long) count, (long long) offset, (long long) ret);
@@ -336,10 +354,19 @@ es_delete_file (const char *uri)
 #if defined (CS_MODE)
       ret = es_posix_delete_file (ES_POSIX_PATH_POS (uri));
       es_log ("es_delete_file: es_posix_delete_file(%s) -> %d\n", uri, ret);
-#else /* CS_MODE */
+#elif defined (SERVER_MODE)
+      /* the locator of a deleted row comes from a value a client may make, as in es_read_file. unlink does not
+       * follow a link in the last component, so the path is judged as a registered locator is */
+      ret = es_posix_check_client_locator_path (ES_POSIX_PATH_POS (uri));
+      if (ret == NO_ERROR)
+	{
+	  ret = xes_posix_delete_file (ES_POSIX_PATH_POS (uri));
+	}
+      es_log ("es_delete_file: xes_posix_delete_file(%s) -> %d\n", uri, ret);
+#else /* SA_MODE */
       ret = xes_posix_delete_file (ES_POSIX_PATH_POS (uri));
       es_log ("es_delete_file: xes_posix_delete_file(%s) -> %d\n", uri, ret);
-#endif /* SERVER_MODE || SA_MODE */
+#endif /* SA_MODE */
     }
   else
     {
@@ -400,10 +427,22 @@ es_copy_file (const char *in_uri, const char *metaname, char *out_uri)
 #if defined (CS_MODE)
       ret = es_posix_copy_file (ES_POSIX_PATH_POS (in_uri), metaname, ES_POSIX_PATH_POS (out_uri));
       es_log ("es_copy_file: es_posix_copy_file(%s) -> %s: %d\n", in_uri, out_uri, ret);
-#else /* CS_MODE */
+#elif defined (SERVER_MODE)
+      {
+	char io_path[PATH_MAX];
+
+	/* the source locator comes from a value a client may make, as in es_read_file */
+	ret = es_posix_check_client_path (ES_POSIX_PATH_POS (in_uri), io_path);
+	if (ret == NO_ERROR)
+	  {
+	    ret = xes_posix_copy_file (io_path, (char *) metaname, ES_POSIX_PATH_POS (out_uri));
+	  }
+      }
+      es_log ("es_copy_file: xes_posix_copy_file(%s) -> %s: %d\n", in_uri, out_uri, ret);
+#else /* SA_MODE */
       ret = xes_posix_copy_file (ES_POSIX_PATH_POS (in_uri), (char *) metaname, ES_POSIX_PATH_POS (out_uri));
       es_log ("es_copy_file: xes_posix_copy_file(%s) -> %s: %d\n", in_uri, out_uri, ret);
-#endif /* SERVER_MODE || SA_MODE */
+#endif /* SA_MODE */
     }
   else
     {
@@ -455,9 +494,22 @@ es_copy_file_with_prefix (const char *in_uri, const char *metaname, const char *
     {
       memcpy (out_uri, ES_POSIX_PATH_PREFIX, sizeof (ES_POSIX_PATH_PREFIX));
 
+#if defined (SERVER_MODE)
+      {
+	char io_path[PATH_MAX];
+
+	/* the source locator comes from a value a client may make, as in es_read_file */
+	ret = es_posix_check_client_path (ES_POSIX_PATH_POS (in_uri), io_path);
+	if (ret == NO_ERROR)
+	  {
+	    ret = xes_posix_copy_file_with_prefix (io_path, (char *) metaname, prefix, ES_POSIX_PATH_POS (out_uri));
+	  }
+      }
+#else /* SERVER_MODE */
       ret =
 	xes_posix_copy_file_with_prefix (ES_POSIX_PATH_POS (in_uri), (char *) metaname, prefix,
 					 ES_POSIX_PATH_POS (out_uri));
+#endif /* SA_MODE */
       es_log ("es_copy_file_with_prefix: xes_posix_copy_file_with_prefix(%s) -> %s: %d\n", in_uri, out_uri, ret);
     }
   else
@@ -578,8 +630,22 @@ es_move_file_with_prefix (const char *src_path, const char *metaname, const char
     {
       memcpy (new_path, ES_POSIX_PATH_PREFIX, sizeof (ES_POSIX_PATH_PREFIX));
 
+#if defined (SERVER_MODE)
+      {
+	char io_path[PATH_MAX];
+
+	/* the source may be a locator a client registered. rename moves a link itself, and the new locator is under
+	 * lob_base_path, where the links are not resolved any more, so move the file the link leads to */
+	ret = es_posix_check_client_path (ES_POSIX_PATH_POS (src_path), io_path);
+	if (ret == NO_ERROR)
+	  {
+	    ret = xes_posix_move_file_with_prefix (io_path, metaname, prefix, ES_POSIX_PATH_POS (new_path));
+	  }
+      }
+#else /* SA_MODE */
       ret =
 	xes_posix_move_file_with_prefix (ES_POSIX_PATH_POS (src_path), metaname, prefix, ES_POSIX_PATH_POS (new_path));
+#endif /* SA_MODE */
       es_log ("es_move_file_with_prefix: xes_posix_move_file_with_prefix(%s) -> %s: %d\n", src_path, new_path, ret);
     }
   else
@@ -605,6 +671,9 @@ es_get_file_size (const char *uri)
 {
   off_t ret;
   ES_TYPE es_type;
+#if defined (SERVER_MODE)
+  char io_path[PATH_MAX];
+#endif /* SERVER_MODE */
 
   assert (uri != NULL);
 
@@ -630,13 +699,29 @@ es_get_file_size (const char *uri)
 #if defined (CS_MODE)
       ret = es_posix_get_file_size (ES_POSIX_PATH_POS (uri));
       es_log ("es_copy_file: es_posix_get_file_size(%s) -> %lld\n", uri, (long long) ret);
-#else /* CS_MODE */
+#elif defined (SERVER_MODE)
+      /* the locator comes from a value a client may make, as in es_read_file */
+      if (es_posix_check_client_path (ES_POSIX_PATH_POS (uri), io_path) == NO_ERROR)
+	{
+	  ret = xes_posix_get_file_size (io_path);
+	}
+      else
+	{
+	  ret = -1;
+	}
+      es_log ("es_copy_file: xes_posix_get_file_size(%s) -> %lld\n", uri, (long long) ret);
+#else /* SA_MODE */
       ret = xes_posix_get_file_size (ES_POSIX_PATH_POS (uri));
       es_log ("es_copy_file: xes_posix_get_file_size(%s) -> %lld\n", uri, (long long) ret);
-#endif /* SERVER_MODE || SA_MODE */
+#endif /* SA_MODE */
     }
   else if (es_type == ES_LOCAL)
     {
+#if defined (SERVER_MODE)
+      /* a local file is a file of the client host, as in es_read_file */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, uri);
+      return -1;
+#endif /* SERVER_MODE */
       ret = es_local_get_file_size (ES_LOCAL_PATH_POS (uri));
       es_log ("es_copy_file: es_local_get_file_size(%s) -> %lld\n", uri, (long long) ret);
     }

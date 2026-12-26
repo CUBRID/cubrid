@@ -25,6 +25,8 @@
 #include "db_date.h"
 #include "db_json.hpp"
 #include "dbtype.h"
+#include "es_common.h"
+#include "es_posix.h"
 #include "language_support.h"
 #include "load_class_registry.hpp"
 #include "numeric_opfunc.h"
@@ -1506,6 +1508,21 @@ namespace cubload
 
     std::memcpy (locator, locator_start_ptr, locator_size);
     locator[locator_size] = '\0';
+
+#if defined (SERVER_MODE)
+    /* a later transaction that deletes the row deletes the file of the locator, so a user other
+     * than DBA names only a LOB file here, as a locator registered over the network does */
+    if (es_get_type (locator) == ES_POSIX)
+      {
+	error_code = es_posix_check_client_locator_path (ES_POSIX_PATH_POS (locator));
+	if (error_code != NO_ERROR)
+	  {
+	    db_private_free_and_init (NULL, locator);
+
+	    return error_code;
+	  }
+      }
+#endif /* SERVER_MODE */
 
     size_t meta_data_size = meta_end_ptr - meta_start_ptr;
     if (meta_data_size > 0)
