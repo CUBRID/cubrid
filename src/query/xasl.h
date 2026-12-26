@@ -1302,7 +1302,8 @@ struct groupby_stat
   int groupby_hash_merge_levels;	/* 2 when a partition of the merge was split once more, else 1 */
   int groupby_hash_merge_sorted;	/* the partitions of the merge left to the sort as they were */
   const char *groupby_hash_merge_skip;	/* why the hash merge left the leftovers to the sort (qexec_gby_hash_merge ():
-					 * the decision its estimate of the groups made), or NULL -- a static string */
+					 * the decision its estimate of the groups or its first partition made), or NULL
+					 * -- a static string */
   int groupby_hash_merge_workers;	/* the workers that merged the partitions (qexec_gby_px_merge ()), or 0: printed
 					 * with the partition count; parallel_num counts the same workers then */
   const char *groupby_hash_merge_why;	/* why no worker merged them, when they were to */
