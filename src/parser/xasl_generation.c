@@ -31425,6 +31425,7 @@ pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node)
 {
   PT_NODE *group, *order, *item;
   QFILE_TUPLE_VALUE_POSITION pos;
+  const char *function_str;
   int i;
 
   if (select_node->info.query.order_by == NULL || select_node->info.query.q.select.group_by == NULL
@@ -31440,14 +31441,25 @@ pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	{
 	  return false;
 	}
-      pt_to_pos_descr (parser, &pos, group->info.sort_spec.expr, select_node, NULL, false);
-      if (pos.pos_no <= 0)
+      /* pt_to_pos_descr () does not compare functions, e.g. a set constructor: pt_check_group_by () would take the
+       * position and drop the ORDER BY, but the output evaluates a random () in a set again. Here the ORDER BY stays. */
+      function_str = NULL;
+      if (group->info.sort_spec.expr->node_type == PT_FUNCTION)
 	{
-	  return false;
+	  function_str = parser_print_tree (parser, group->info.sort_spec.expr);
 	}
-      for (item = select_node->info.query.q.select.list, i = 1; item != NULL && i < pos.pos_no; item = item->next, i++)
+      else
 	{
-	  ;
+	  pt_to_pos_descr (parser, &pos, group->info.sort_spec.expr, select_node, NULL, false);
+	}
+      for (item = select_node->info.query.q.select.list, i = 1; item != NULL; item = item->next, i++)
+	{
+	  if (function_str == NULL ? i == pos.pos_no
+	      : (item->node_type == PT_FUNCTION
+		 && pt_str_compare_print (function_str, parser_print_tree (parser, item)) == 0))
+	    {
+	      break;
+	    }
 	}
       if (item == NULL || (item->node_type == PT_EXPR && item->info.expr.op == PT_CAST))
 	{
@@ -31455,7 +31467,7 @@ pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	}
       for (order = select_node->info.query.order_by; order != NULL; order = order->next)
 	{
-	  if (order->node_type == PT_SORT_SPEC && order->info.sort_spec.pos_descr.pos_no == pos.pos_no)
+	  if (order->node_type == PT_SORT_SPEC && order->info.sort_spec.pos_descr.pos_no == i)
 	    {
 	      break;
 	    }
