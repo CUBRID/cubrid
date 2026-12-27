@@ -2485,7 +2485,7 @@ hjoin_rtf_key_expr_stage (const REGU_VARIABLE * regu, XASL_NODE * root_xasl, con
 			  XASL_NODE ** stage_out, int *depth_out)
 {
   /* reading a LOB costs more than the probe, and an interrupt of the read would be cleared with its other errors */
-  if (regu->xasl != NULL || (regu->domain != NULL && TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (regu->domain))))
+  if (regu->xasl != NULL || (regu->domain != NULL && TP_IS_LOB_FAMILY_TYPE (TP_DOMAIN_TYPE (regu->domain))))
     {
       return false;
     }
