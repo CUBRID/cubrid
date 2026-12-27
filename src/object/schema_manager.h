@@ -98,7 +98,7 @@ extern int sm_update_class (SM_TEMPLATE * template_, MOP * classmop);
 extern int sm_update_class_with_auth (SM_TEMPLATE * template_, MOP * classmop, DB_AUTH auth, bool lock_hierarchy);
 extern int sm_update_class_auto (SM_TEMPLATE * template_, MOP * classmop);
 extern int sm_delete_class_mop (MOP op, bool is_cascade_constraints);
-extern int ib_get_thread_count ();
+extern int ib_get_thread_count (bool is_online);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern int sm_delete_class (const char *name);
 #endif
@@ -247,6 +247,7 @@ extern int sm_att_default_value (MOP classop, const char *name, DB_VALUE * value
 				 DB_DEFAULT_EXPR_TYPE ** on_update_expr);
 
 extern int sm_class_check_uniques (MOP classop);
+extern INT64 sm_min_record_size (SM_ATTRIBUTE * attributes);
 extern BTID *sm_find_index (MOP classop, char **att_names, int num_atts, bool unique_index_only,
 			    bool skip_prefix_length_index, BTID * btid);
 

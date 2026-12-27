@@ -26,6 +26,7 @@
 #include "thread_manager.hpp"
 #include "query_manager.h"
 #include "dblink_scan.h"
+#include "log_impl.h"
 
 #include "xasl.h"
 
@@ -685,6 +686,18 @@ dblink_bind_param (int conn_handle, int stmt_handle, VAL_DESCR * vd, DBLINK_HOST
   return NO_ERROR;
 }
 
+/*
+ * dblink_free_conn_entry () - free a connection entry and its savepoint list
+ *   return: void
+ *   dblink(in): entry already unlinked from its list
+ */
+void
+dblink_free_conn_entry (DBLINK_CONN_ENTRY * dblink)
+{
+  free (dblink->stmt_sp);
+  free (dblink);
+}
+
 int
 dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort)
 {
@@ -712,7 +725,7 @@ dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort)
       prev = dblink;
       dblink = dblink->next;
 
-      free (prev);
+      dblink_free_conn_entry (prev);
     }
 
   return (tran_error == NO_ERROR) ? rc : tran_error;
@@ -796,7 +809,7 @@ typedef enum
  *                     site is identifiable.
  *   conn_handle_out : set to the acquired CCI connection handle on success, -1 on failure.
  *
- * Note: the caller still performs cci_prepare, col_info population, and any cursor-specific
+ * Note: the caller still performs cci_prepare, col_cnt population, and any cursor-specific
  *   autocommit adjustment.
  */
 static int
@@ -868,6 +881,166 @@ dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char
   return NO_ERROR;
 }
 
+/*
+ * dblink_stmt_sp_name () - name of the remote savepoint that mirrors the local savepoint at lsa
+ *   return: void
+ *   lsa(in): LSA of the local savepoint
+ *   buf(out):
+ *   size(in): size of buf
+ */
+static void
+dblink_stmt_sp_name (const LOG_LSA * lsa, char *buf, size_t size)
+{
+  snprintf (buf, size, "cub_dblink_lsa_%lld_%d", (long long) lsa->pageid, (int) lsa->offset);
+}
+
+/*
+ * dblink_set_unmirrored () - record that the remote DML run after a local savepoint has no remote savepoint
+ *   return: void
+ *   dblink(in/out): connection entry
+ *   savept_lsa(in): LSA of the local savepoint
+ *   err_buf(in): the remote's error from the failed savepoint request, or NULL when the savepoint list
+ *                could not grow
+ *
+ * Note: A gateway answers a savepoint request with CAS_ER_NOT_IMPLEMENTED. Its message names no
+ *       savepoint, so a fixed sentence says why instead.
+ */
+static void
+dblink_set_unmirrored (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa, const T_CCI_ERROR * err_buf)
+{
+  LSA_COPY (&dblink->unmirrored_lsa, savept_lsa);
+  if (err_buf == NULL)
+    {
+      strncpy_bufsize (dblink->unmirrored_cause, "out of memory for the remote savepoint list");
+    }
+  else if (err_buf->err_code == CAS_ER_NOT_IMPLEMENTED)
+    {
+      strncpy_bufsize (dblink->unmirrored_cause, "the remote does not support savepoints");
+    }
+  else
+    {
+      const char *prefix = "remote error: ";
+      /* cut a long remote message to what is left of the buffer */
+      snprintf (dblink->unmirrored_cause, sizeof (dblink->unmirrored_cause), "%s%.*s", prefix,
+		(int) (sizeof (dblink->unmirrored_cause) - strlen (prefix) - 1),
+		err_buf->err_msg[0] != '\0' ? err_buf->err_msg : "no message from the remote");
+    }
+  er_log_debug (ARG_FILE_LINE, "dblink: remote DML after a savepoint cannot be undone (remote: %s, %s)\n",
+		dblink->conn_info.conn_url, err_buf != NULL ? err_buf->err_msg : dblink->unmirrored_cause);
+}
+
+/*
+ * dblink_take_stmt_savepoint () - mirror the latest local savepoint on the remote before a remote DML
+ *   return: void
+ *   thread_p(in):
+ *   conn_handle(in): connection the DML is about to run on
+ *
+ * Note: A partial abort always goes back to a local savepoint. So one remote savepoint per local
+ *       savepoint is enough, and none is needed while the transaction has no savepoint.
+ *       A failure is not an error. The DML runs without the savepoint, and unmirrored_lsa keeps the
+ *       local one. No more are then taken until a partial abort rolls the remote back, so the DML
+ *       without a savepoint always comes after every savepoint in the list.
+ */
+static void
+dblink_take_stmt_savepoint (THREAD_ENTRY * thread_p, int conn_handle)
+{
+  bool is_autocommit;
+  DBLINK_CONN_ENTRY *dblink = qmgr_dblink_get_conn_entry (thread_p, &is_autocommit);
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  T_CCI_ERROR err_buf;
+  char name[64];
+
+  while (dblink != NULL && dblink->conn_info.conn_handle != conn_handle)
+    {
+      dblink = dblink->next;
+    }
+  if (dblink == NULL || tdes == NULL || LSA_ISNULL (&tdes->savept_lsa))
+    {
+      return;
+    }
+  if (!LSA_ISNULL (&dblink->unmirrored_lsa))
+    {
+      LSA_COPY (&dblink->unmirrored_lsa, &tdes->savept_lsa);
+      return;
+    }
+  if (dblink->stmt_sp_count > 0 && LSA_EQ (&dblink->stmt_sp[dblink->stmt_sp_count - 1].lsa, &tdes->savept_lsa))
+    {
+      return;
+    }
+
+  if (dblink->stmt_sp_count == dblink->stmt_sp_capacity)
+    {
+      int capacity = (dblink->stmt_sp_capacity == 0) ? 16 : dblink->stmt_sp_capacity * 2;
+      DBLINK_STMT_SP *stmt_sp = (DBLINK_STMT_SP *) realloc (dblink->stmt_sp, capacity * sizeof (DBLINK_STMT_SP));
+
+      if (stmt_sp == NULL)
+	{
+	  dblink_set_unmirrored (dblink, &tdes->savept_lsa, NULL);
+	  return;
+	}
+      dblink->stmt_sp = stmt_sp;
+      dblink->stmt_sp_capacity = capacity;
+    }
+
+  dblink_stmt_sp_name (&tdes->savept_lsa, name, sizeof (name));
+  if (cci_savepoint (conn_handle, CCI_SP_SET, name, &err_buf) < 0)
+    {
+      dblink_set_unmirrored (dblink, &tdes->savept_lsa, &err_buf);
+      return;
+    }
+  LSA_COPY (&dblink->stmt_sp[dblink->stmt_sp_count].lsa, &tdes->savept_lsa);
+  dblink->stmt_sp[dblink->stmt_sp_count].had_dml = dblink->has_uncommitted_dml;
+  dblink->stmt_sp_count++;
+}
+
+/*
+ * dblink_rollback_to_stmt_savepoint () - undo the remote DML run after a local savepoint
+ *   return: void
+ *   dblink(in/out): connection entry. is_partial_abort_kept is set when the DML cannot be undone
+ *   savept_lsa(in): LSA of the savepoint the local transaction went back to
+ *
+ * Note: The local savepoint is not mirrored when no remote DML followed it directly. The first
+ *       remote savepoint after it then bounds the same remote work.
+ *       A rollback to any savepoint in the list also undoes the DML run without one, and the DML an
+ *       earlier partial abort could not undo.
+ */
+void
+dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa)
+{
+  T_CCI_ERROR err_buf;
+  char name[64];
+  int i;
+
+  for (i = 0; i < dblink->stmt_sp_count; i++)
+    {
+      if (LSA_GE (&dblink->stmt_sp[i].lsa, savept_lsa))
+	{
+	  break;
+	}
+    }
+  if (i < dblink->stmt_sp_count)
+    {
+      dblink->stmt_sp_count = i;
+      dblink_stmt_sp_name (&dblink->stmt_sp[i].lsa, name, sizeof (name));
+      if (cci_savepoint (dblink->conn_info.conn_handle, CCI_SP_ROLLBACK, name, &err_buf) >= 0)
+	{
+	  /* Only the DML before the savepoint is left on the connection. */
+	  dblink->has_uncommitted_dml = dblink->stmt_sp[i].had_dml;
+	  LSA_SET_NULL (&dblink->unmirrored_lsa);
+	  dblink->unmirrored_cause[0] = '\0';
+	  dblink->is_partial_abort_kept = false;
+	  return;
+	}
+      /* The DML is left on the connection, and from now on has no remote savepoint. */
+      dblink_set_unmirrored (dblink, savept_lsa, &err_buf);
+    }
+
+  if (!LSA_ISNULL (&dblink->unmirrored_lsa) && LSA_GE (&dblink->unmirrored_lsa, savept_lsa))
+    {
+      dblink->is_partial_abort_kept = true;
+    }
+}
+
 int
 dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VAL_DESCR * vd,
 		      DBLINK_HOST_VARS * host_vars)
@@ -901,6 +1074,11 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
 	{
 	  goto error_exit;
 	}
+    }
+
+  if (!dblink_auto_commit)
+    {
+      dblink_take_stmt_savepoint (thread_p, conn_handle);
     }
 
   result = cci_execute (stmt_handle, 0, 0, &err_buf);
@@ -943,10 +1121,10 @@ error_exit:
 
 /*
  * dblink_connect_and_prepare () - shared helper: acquire conn_handle, save/force-false autocommit,
- *   cci_prepare, and populate col_info/col_cnt.  On error every resource acquired here is released.
+ *   cci_prepare, and populate col_cnt.  On error every resource acquired here is released.
  *
- * col_info is valid after a successful cci_prepare (column metadata is fixed at prepare time) so
- * callers that subsequently call cci_execute do not need to re-query cci_get_result_info.
+ * The columns' info stays with CCI. A later cci_execute can free it by preparing again, on a reconnect
+ * or when the remote dropped the plan. So only the count is kept here. dblink_plan_columns copies what the rows read.
  */
 static int
 dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DBLINK_SCAN_INFO * scan_info)
@@ -997,9 +1175,8 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
       return ER_DBLINK;
     }
 
-  /* col_info is determined at prepare time; no need to re-query after cci_execute. */
-  scan_info->col_info = (void *) cci_get_result_info (scan_info->stmt_handle, &stmt_type, &scan_info->col_cnt);
-  if (scan_info->col_info == NULL)
+  /* not kept. A later cci_execute can free it. */
+  if (cci_get_result_info (scan_info->stmt_handle, &stmt_type, &scan_info->col_cnt) == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "unknown error");
       (void) cci_close_req_handle (scan_info->stmt_handle);
@@ -1080,7 +1257,6 @@ dblink_corr_execute (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, VAL_
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       return ER_DBLINK;
     }
-  /* col_info/col_cnt set once at prepare time (dblink_corr_prepare → dblink_connect_and_prepare). */
   scan_info->cursor = CCI_CURSOR_FIRST;
 
   return NO_ERROR;
@@ -1161,6 +1337,9 @@ dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct 
 typedef struct dblink_column_plan DBLINK_COLUMN_PLAN;
 struct dblink_column_plan
 {
+  T_CCI_U_TYPE utype;		/* the column's basic driver type (dblink_get_basic_utype) */
+  int precision;		/* the column's precision, as the driver gave it */
+  int charset;			/* the column's codeset at the remote, as the driver gave it */
   DB_TYPE src_type;		/* the type of the value the row builds from the driver's (DB_TYPE_NULL: none) */
   TP_DOMAIN *domain;		/* the declared column's domain */
   TP_VALUE_CONVERTER conv;	/* src_type into domain (ASSIGN); NULL: nothing to convert */
@@ -1223,8 +1402,10 @@ dblink_value_type (T_CCI_U_TYPE utype)
 
 /*
  * dblink_plan_columns () - CBRD-27583: each column's conversion of the remote value into the declared column,
- *   from the column's driver type (col_info, fixed at the prepare) and the output value's domain, which the rows
+ *   from the column's driver type (read from CCI here) and the output value's domain, which the rows
  *   read every time before: the rows convert with it and look nothing up
+ *   The rows read the column's driver type, precision and charset from the plan too, not from CCI's info.
+ *   CCI can free that info at a cci_execute that prepares again, so it is read here and copied.
  *   return: NO_ERROR or an error code
  *   scan_info(in/out): an opened scan's; planned already (a cursor rewind or a correlated reopen) is kept
  *   val_list(in): the scan's output values; a count other than the columns' is the row's error, so no plan
@@ -1232,11 +1413,24 @@ dblink_value_type (T_CCI_U_TYPE utype)
 int
 dblink_plan_columns (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 {
-  T_CCI_COL_INFO *col_info = (T_CCI_COL_INFO *) scan_info->col_info;
+  T_CCI_CUBRID_STMT stmt_type;
+  T_CCI_COL_INFO *col_info;
   QPROC_DB_VALUE_LIST valptrp;
   int col_no, error;
 
-  if (scan_info->col_plan != NULL || col_info == NULL || val_list == NULL || val_list->val_cnt != scan_info->col_cnt)
+  if (scan_info->col_plan != NULL || val_list == NULL || val_list->val_cnt != scan_info->col_cnt)
+    {
+      return NO_ERROR;
+    }
+
+  /* read here, not at the prepare. The first cci_execute may have freed that one. */
+  col_info = cci_get_result_info (scan_info->stmt_handle, &stmt_type, &scan_info->col_cnt);
+  if (col_info == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "unknown error");
+      return ER_DBLINK;
+    }
+  if (val_list->val_cnt != scan_info->col_cnt)
     {
       return NO_ERROR;
     }
@@ -1255,7 +1449,10 @@ dblink_plan_columns (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
       DBLINK_COLUMN_PLAN *plan = &scan_info->col_plan[col_no];
       const DB_TYPE declared = (DB_TYPE) db_value_domain_type (valptrp->val);
 
-      plan->src_type = dblink_value_type (dblink_get_basic_utype (CCI_GET_RESULT_INFO_TYPE (col_info, col_no + 1)));
+      plan->utype = dblink_get_basic_utype (CCI_GET_RESULT_INFO_TYPE (col_info, col_no + 1));
+      plan->precision = col_info[col_no].precision;
+      plan->charset = col_info[col_no].charset;
+      plan->src_type = dblink_value_type (plan->utype);
       /* the declared column: the output value's type, precision, scale and collation, as the rows read them */
       plan->domain =
 	tp_domain_resolve (declared, NULL, db_value_precision (valptrp->val), db_value_scale (valptrp->val), NULL,
@@ -1366,7 +1563,7 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
   void *value;			/* for any other type */
   DB_VALUE cci_value = { };	/* from cci interface */
   QPROC_DB_VALUE_LIST valptrp;
-  T_CCI_COL_INFO *col_info = (T_CCI_COL_INFO *) scan_info->col_info;
+  const DBLINK_COLUMN_PLAN *plan;
 
   int codeset;
 
@@ -1401,7 +1598,6 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
       goto close_exit;
     }
 
-  assert (col_info);
   assert (val_list->valp);
 
   if (val_list->val_cnt != col_cnt)
@@ -1410,18 +1606,24 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
       goto close_exit;
     }
 
+  /* CBRD-27583: the columns' plan made at the open (dblink_plan_columns) */
+  assert (scan_info->col_plan != NULL);
+
   for (valptrp = val_list->valp, col_no = 1; col_no <= col_cnt; col_no++, valptrp = valptrp->next)
     {
       DB_DATA cci_data;
-      int prec = col_info[col_no - 1].precision;
+      int prec;
+
+      plan = &scan_info->col_plan[col_no - 1];
+      prec = plan->precision;
 
       pr_clear_value (valptrp->val);
 
       valptrp->val->domain.general_info.is_null = 0;
-      utype = dblink_get_basic_utype (CCI_GET_RESULT_INFO_TYPE (col_info, col_no));
+      utype = plan->utype;
       value = &cci_data;
 
-      codeset = col_info[col_no - 1].charset;
+      codeset = plan->charset;
 
       switch (utype)
 	{
@@ -1541,18 +1743,15 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 	{
 	  /* DBLINK CODESET CONVERSION (remote -> local):
 	   * cci_value holds the value in the REMOTE codeset (it was built with
-	   * col_info[].charset above). The cast below coerces it into the output
+	   * the plan's charset above). The cast below coerces it into the output
 	   * slot's domain, which carries the LOCAL DB codeset -- so the run-time
 	   * value's codeset is CHANGED here from remote to local.
 	   * INVARIANT: the parse-tree column type (pt_dblink_table_fill_attr_def in
 	   * name_resolution.c) must be declared with this SAME local codeset/collation,
 	   * or compile-time type/collation checks diverge from this run-time value. */
-	  const DBLINK_COLUMN_PLAN *plan;
 	  TP_DOMAIN_STATUS status;
 
 	  /* CBRD-27583: the column's conversion planned at the open (dblink_plan_columns) */
-	  assert (scan_info->col_plan != NULL);
-	  plan = &scan_info->col_plan[col_no - 1];
 	  status = tp_value_cast_with_converter (&cci_value, valptrp->val, plan->domain, false, plan->src_type,
 						 plan->conv);
 	  if (status != DOMAIN_COMPATIBLE)
@@ -2393,6 +2592,10 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
     {
       return NO_ERROR;
     }
+
+  /* Before the statement's own savepoint. When the statement fails, the rollback to its own savepoint
+   * would discard one taken after it. */
+  dblink_take_stmt_savepoint (thread_p, state->conn_handle);
 
   /* Take this statement's remote savepoint. Everything that can fail before the first row is behind
    * us, so the savepoint covers exactly this statement's remote work. A remote that does not support

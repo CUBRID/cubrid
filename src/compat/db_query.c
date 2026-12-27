@@ -432,6 +432,8 @@ db_init_prepare_info (DB_PREPARE_INFO * info)
   info->host_var_format_classes = NULL;
   info->auto_param_count = 0;
   info->recompile = 0;
+  /* filled only for a SELECT (do_process_prepare_statement ()); any other statement packs it as is */
+  info->do_cache = 0;
   info->oids_included = 0;
   info->is_click_counter = 0;
   info->is_method_on_target = 0;
