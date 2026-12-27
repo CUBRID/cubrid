@@ -479,7 +479,7 @@ es_is_lob_file_path (const char *path)
  *       carry it to a database whose lob_base_path is another directory. When resolve_link
  *       is true, such a path must still have that form once its links are resolved; a path
  *       that does not exist passes, and opening it fails as before the check.
- *       A session of DBA passes any path, as before the check.
+ *       A session of DBA passes any path, as before the check, except where need_base_dir refuses it.
  */
 static int
 es_posix_check_client_path_internal (const char *path, bool resolve_link, bool need_base_dir, char *io_path)
@@ -517,8 +517,14 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, bool n
 
   if (!IS_ABS_PATH (path))
     {
+      if (need_base_dir && es_base_dir[0] == '\0')
+	{
+	  /* the path would lead to the root directory, for DBA too */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, path);
+	  return ER_ES_INVALID_PATH;
+	}
       /* es_make_abs_path cuts a longer path at PATH_MAX, and what is left may name another file */
-      if ((need_base_dir && es_base_dir[0] == '\0') || strlen (es_base_dir) + 1 + strlen (path) >= PATH_MAX)
+      if (strlen (es_base_dir) + 1 + strlen (path) >= PATH_MAX)
 	{
 	  goto invalid;
 	}
