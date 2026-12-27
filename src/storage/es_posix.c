@@ -615,7 +615,8 @@ es_posix_check_client_path (const char *path, char *io_path)
  * NOTE: the server only unlinks or renames a locator file at the end of the transaction, and
  *       neither follows a link in the last component. The file may be gone already: deleting
  *       a row whose LOB file was removed registers the locator of that file. A server without
- *       lob_base_path does not touch the file (es_delete_file), and its rows can still be deleted.
+ *       lob_base_path passes a relative locator, so that its rows can still be deleted;
+ *       es_delete_file and es_rename_file do not touch the file there.
  */
 int
 es_posix_check_client_locator_path (const char *path)

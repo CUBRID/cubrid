@@ -356,8 +356,9 @@ es_delete_file (const char *uri)
       es_log ("es_delete_file: es_posix_delete_file(%s) -> %d\n", uri, ret);
 #elif defined (SERVER_MODE)
       /* the locator of a deleted row comes from a value a client may make, as in es_read_file. unlink does not
-       * follow a link in the last component, so the path is judged as a registered locator is */
-      ret = es_posix_check_client_locator_path (ES_POSIX_PATH_POS (uri));
+       * follow a link in the last component, so the links are not resolved. A registered locator may be relative with
+       * an empty lob_base_path ("file:"), and must not lead to the root directory here */
+      ret = es_posix_check_client_path (ES_POSIX_PATH_POS (uri), NULL);
       if (ret == NO_ERROR)
 	{
 	  ret = xes_posix_delete_file (ES_POSIX_PATH_POS (uri));
@@ -574,10 +575,18 @@ es_rename_file (const char *in_uri, const char *metaname, char *out_uri)
 #if defined (CS_MODE)
       ret = es_posix_rename_file (ES_POSIX_PATH_POS (in_uri), metaname, ES_POSIX_PATH_POS (out_uri));
       es_log ("es_rename_file: es_posix_rename_file(%s) -> %s: %d\n", in_uri, out_uri, ret);
-#else /* CS_MODE */
+#elif defined (SERVER_MODE)
+      /* the same check as in es_delete_file: rename does not follow a link in the last component either */
+      ret = es_posix_check_client_path (ES_POSIX_PATH_POS (in_uri), NULL);
+      if (ret == NO_ERROR)
+	{
+	  ret = xes_posix_rename_file (ES_POSIX_PATH_POS (in_uri), metaname, ES_POSIX_PATH_POS (out_uri));
+	}
+      es_log ("es_rename_file: xes_posix_rename_file(%s) -> %s: %d\n", in_uri, out_uri, ret);
+#else /* SA_MODE */
       ret = xes_posix_rename_file (ES_POSIX_PATH_POS (in_uri), metaname, ES_POSIX_PATH_POS (out_uri));
       es_log ("es_rename_file: xes_posix_rename_file(%s) -> %s: %d\n", in_uri, out_uri, ret);
-#endif /* SERVER_MODE || SA_MODE */
+#endif /* SA_MODE */
     }
   else
     {
