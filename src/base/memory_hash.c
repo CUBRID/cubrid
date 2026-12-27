@@ -1305,15 +1305,12 @@ mht_create (const char *name, int est_size, unsigned int (*hash_func) (const voi
   ht->table = hvector;
   ht->act_head = NULL;
   ht->act_tail = NULL;
-  ht->lru_head = NULL;
-  ht->lru_tail = NULL;
   ht->prealloc_entries = NULL;
   ht->size = ht_estsize;
   ht->rehash_at = (unsigned int) (ht_estsize * MHT_REHASH_TRESHOLD);
   ht->nentries = 0;
   ht->nprealloc_entries = 0;
   ht->ncollisions = 0;
-  ht->build_lru_list = false;
 
   /* Initialize each of the hash entries */
   for (; ht_estsize > 0; ht_estsize--)
@@ -1384,7 +1381,6 @@ mht_create_hls (const char *name, int est_size, unsigned int (*hash_func) (const
   ht->size = ht_estsize;
   ht->nentries = 0;
   ht->ncollisions = 0;
-  ht->build_lru_list = false;
 
   return ht;
 }
@@ -1560,8 +1556,6 @@ mht_clear (MHT_TABLE * ht, int (*rem_func) (const void *key, void *data, void *a
 
   ht->act_head = NULL;
   ht->act_tail = NULL;
-  ht->lru_head = NULL;
-  ht->lru_tail = NULL;
   ht->ncollisions = 0;
   ht->nentries = 0;
 
@@ -1736,47 +1730,11 @@ mht_get (MHT_TABLE * ht, const void *key)
     {
       if (hentry->key == key || (*ht->cmp_func) (hentry->key, key))
 	{
-	  mht_adjust_lru_list (ht, hentry);
-
 	  /* return value */
 	  return hentry->data;
 	}
     }
   return NULL;
-}
-
-/*
- * mht_adjust_lru_list -
- *   ht(in): hash table
- *   hentry(in): hash entry
- */
-int
-mht_adjust_lru_list (MHT_TABLE * ht, HENTRY_PTR hentry)
-{
-  assert (ht && hentry);
-
-  if (ht && hentry && ht->build_lru_list && ht->lru_tail != hentry)
-    {
-      if (ht->lru_head == hentry)
-	{
-	  ht->lru_head = hentry->lru_next;
-	}
-
-      /* unlink */
-      hentry->lru_next->lru_prev = hentry->lru_prev;
-      if (hentry->lru_prev)
-	{
-	  hentry->lru_prev->lru_next = hentry->lru_next;
-	}
-
-      /* add at end */
-      ht->lru_tail->lru_next = hentry;
-      hentry->lru_prev = ht->lru_tail;
-      hentry->lru_next = NULL;
-      ht->lru_tail = hentry;
-    }
-
-  return NO_ERROR;
 }
 
 /*
@@ -1786,8 +1744,6 @@ mht_adjust_lru_list (MHT_TABLE * ht, HENTRY_PTR hentry)
  *   ht(in):
  *   key(in):
  *   last(in/out):
- *
- * NOTE: This call does not affect the LRU list.
  */
 void *
 mht_get2 (const MHT_TABLE * ht, const void *key, void **last)
@@ -1995,22 +1951,6 @@ mht_put_internal (MHT_TABLE * ht, const void *key, void *data, MHT_PUT_OPT opt)
 	}
     }
 
-  if (ht->build_lru_list)
-    {
-      /* link new entry to LRU list */
-      hentry->lru_next = NULL;
-      hentry->lru_prev = ht->lru_tail;
-      if (ht->lru_tail)
-	{
-	  ht->lru_tail->lru_next = hentry;
-	}
-      ht->lru_tail = hentry;
-      if (ht->lru_head == NULL)
-	{
-	  ht->lru_head = hentry;
-	}
-    }
-
   /*
    * Link the new entry to the double link list of active entries and the
    * hash itself. The previous entry should point to new one.
@@ -2187,22 +2127,6 @@ mht_put2_internal (MHT_TABLE * ht, const void *key, void *data, MHT_PUT_OPT opt)
 	}
     }
 
-  if (ht->build_lru_list)
-    {
-      /* link new entry to LRU list */
-      hentry->lru_next = NULL;
-      hentry->lru_prev = ht->lru_tail;
-      if (ht->lru_tail)
-	{
-	  ht->lru_tail->lru_next = hentry;
-	}
-      ht->lru_tail = hentry;
-      if (ht->lru_head == NULL)
-	{
-	  ht->lru_head = hentry;
-	}
-    }
-
   /* link the new entry to the double link list of active entries */
   hentry->key = key;
   hentry->data = data;
@@ -2326,30 +2250,6 @@ mht_rem (MHT_TABLE * ht, const void *key, int (*rem_func) (const void *key, void
 		}
 	    }
 
-	  if (ht->build_lru_list)
-	    {
-	      /* remove from LRU list */
-	      if (ht->lru_head == ht->lru_tail)
-		{
-		  ht->lru_head = ht->lru_tail = NULL;
-		}
-	      else if (ht->lru_head == hentry)
-		{
-		  ht->lru_head = hentry->lru_next;
-		  hentry->lru_next->lru_prev = NULL;
-		}
-	      else if (ht->lru_tail == hentry)
-		{
-		  ht->lru_tail = hentry->lru_prev;
-		  hentry->lru_prev->lru_next = NULL;
-		}
-	      else
-		{
-		  hentry->lru_prev->lru_next = hentry->lru_next;
-		  hentry->lru_next->lru_prev = hentry->lru_prev;
-		}
-	    }
-
 	  /* Remove from double link list of active entries */
 	  if (ht->act_head == ht->act_tail)
 	    {
@@ -2446,30 +2346,6 @@ mht_rem2 (MHT_TABLE * ht, const void *key, const void *data, int (*rem_func) (co
 	      if (error_code != NO_ERROR)
 		{
 		  return error_code;
-		}
-	    }
-
-	  if (ht->build_lru_list)
-	    {
-	      /* remove from LRU list */
-	      if (ht->lru_head == ht->lru_tail)
-		{
-		  ht->lru_head = ht->lru_tail = NULL;
-		}
-	      else if (ht->lru_head == hentry)
-		{
-		  ht->lru_head = hentry->lru_next;
-		  hentry->lru_next->lru_prev = NULL;
-		}
-	      else if (ht->lru_tail == hentry)
-		{
-		  ht->lru_tail = hentry->lru_prev;
-		  hentry->lru_prev->lru_next = NULL;
-		}
-	      else
-		{
-		  hentry->lru_prev->lru_next = hentry->lru_next;
-		  hentry->lru_next->lru_prev = hentry->lru_prev;
 		}
 	    }
 
