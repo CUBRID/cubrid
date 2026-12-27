@@ -1330,6 +1330,10 @@ namespace cubmethod
     DB_CLASS_MODIFICATION_STATUS cls_status;
     int stmt_id;
 
+    /* as set_host_variables () of the CAS does: a timeout that an earlier statement of the routine left would stand for a
+     * bind error of these values (pt_report_to_ersys ()) */
+    er_clear ();
+
     err_code = db_push_values (m_session, num_bind, in_values);
     if (err_code != NO_ERROR)
       {

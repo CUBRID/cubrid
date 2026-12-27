@@ -3582,6 +3582,10 @@ db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * val
   DB_SESSION *typed = NULL;
   int err = NO_ERROR;
 
+  /* as db_compile_statement () does: a timeout or an interrupt that an earlier request left would stand for an error of
+   * this compilation (pt_report_to_ersys ()) */
+  er_clear ();
+
   assert (session->dimension == 1);
   if (statement->sql_user_text == NULL || statement->sql_user_text_len <= 0)
     {
