@@ -9931,6 +9931,7 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
   int vdes;
   LOG_LSA init_nontemp_lsa;
   bool is_volinfo_written = true;
+  DKNPAGES npages;
   DKNPAGES num_unread_pages;
   int ret = NO_ERROR;
 
@@ -9995,8 +9996,12 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
 
       if (vol_purpose != DB_TEMPORARY_DATA_PURPOSE)
 	{
-	  ret = fileio_reset_volume (thread_p, vdes, vlabel, DISK_SECTS_NPAGES (space_info.n_total_sects),
-				     &init_nontemp_lsa, &num_unread_pages);
+	  /* The header of a volume can be behind its file: the file grows as soon as the growth is in the log, and the
+	   * page of the header is written later. Without that log, the pages past the size in the header keep their
+	   * LSAs, and the volume grows into them again. */
+	  npages =
+	    MAX (DISK_SECTS_NPAGES (space_info.n_total_sects), fileio_get_number_of_volume_pages (vdes, IO_PAGESIZE));
+	  ret = fileio_reset_volume (thread_p, vdes, vlabel, npages, &init_nontemp_lsa, &num_unread_pages);
 	  if (ret != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
