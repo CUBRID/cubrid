@@ -294,6 +294,9 @@ LOG_PB_GLOBAL_DATA log_Pb;
 LOG_LOGGING_STAT log_Stat;
 static ARV_LOG_PAGE_INFO_TABLE logpb_Arv_page_info_table;
 
+/* where a restore without an active log starts to look for the archive of a log page, or -1 */
+static int logpb_Restore_arv_num = -1;
+
 static bool logpb_Initialized = false;
 static bool logpb_Logging = false;
 
@@ -1703,6 +1706,7 @@ logpb_is_log_active_from_backup_useful (THREAD_ENTRY * thread_p, const char *act
       // if the next archive exists, regard the backuped log active is older and useless.
       er_log_debug (ARG_FILE_LINE, "log active from backup is older than available archive (%s).\n",
 		    next_archive_file_path);
+      logpb_Restore_arv_num = hdr.nxarv_num;
       return false;
     }
 
@@ -4794,7 +4798,20 @@ logpb_get_guess_archive_num (THREAD_ENTRY * thread_p, LOG_PAGEID pageid)
        */
       if (log_Gl.append.vdes != NULL_VOLDES)
 	{
-	  arv_num = (int) (pageid / LOGPB_ACTIVE_NPAGES);
+	  /* The log information lacks the archives from before an emergency_patchlog -r: ask the archives themselves.
+	   * One that cannot be read is not an error of this guess. */
+	  er_stack_push ();
+	  arv_num = logpb_get_archive_num_for_pageid (thread_p, pageid);
+	  er_stack_pop ();
+	  if (arv_num == -1)
+	    {
+	      arv_num = (int) (pageid / LOGPB_ACTIVE_NPAGES);
+	    }
+	}
+      else if (logpb_Restore_arv_num != -1)
+	{
+	  /* the first archives may have been removed after the backup */
+	  arv_num = logpb_Restore_arv_num;
 	}
       else
 	{
@@ -9432,6 +9449,8 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
   memset (tmp_logfiles_from_backup, 0, PATH_MAX);
 
   LOG_CS_ENTER (thread_p);
+
+  logpb_Restore_arv_num = -1;
 
   if (logpb_find_header_parameters (thread_p, true, db_fullname, logpath, prefix_logname, &db_iopagesize,
 				    &log_page_size, &db_creation, &db_compatibility, &dummy) == -1)
