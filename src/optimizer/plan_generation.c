@@ -1405,6 +1405,9 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
 	  if ((qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
 	      && (subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_USE
 		  || subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE) && xasl->spec_list->where_pred == NULL
+	      /* an index skip scan repeats its key ranges for each value of the first column: keep the sort */
+	      && !(xasl->spec_list->indexptr->use_iss && (xasl->spec_list->indexptr->range_type == R_KEYLIST
+							  || xasl->spec_list->indexptr->range_type == R_RANGELIST))
 	      && xasl->if_pred == NULL)
 	    {
 	      assert (xasl->instnum_pred == NULL);
@@ -1425,6 +1428,11 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
 	      key_infop->key_limit_l = limit_infop->lower;
 	      key_infop->key_limit_u = limit_infop->upper;
 	      key_infop->key_limit_reset = false;
+
+	      /* the scan replaces the sort, so it reads the key ranges in ORDER BY order too (see scan_get_index_oidset ()) */
+	      xasl->spec_list->indexptr->orderby_skip = 1;
+	      xasl->spec_list->indexptr->orderby_desc =
+		(query->info.query.order_by->info.sort_spec.asc_or_desc == PT_DESC) ? 1 : 0;
 
 	      XASL_SET_FLAG (xasl, XASL_SKIP_ORDERBY_LIST);
 	    }
