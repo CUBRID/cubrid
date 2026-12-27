@@ -79,6 +79,9 @@
  * runtime), while the text printed for a plan or a column name is only shown */
 #define PT_PRINT_TO_PARSE_AGAIN(parser) \
   ((((parser)->custom_print & PT_PRINT_QUOTES) != 0) || PT_IS_FOR_PL_COMPILE (parser))
+/* a text printed with quotes that is not sent to a remote server, such as the text of a trigger or a view */
+#define PT_PRINT_LOCAL_TEXT_WITH_QUOTES(parser) \
+  (((parser)->custom_print & (PT_PRINT_QUOTES | PT_PRINT_SUPPRESS_FOR_DBLINK)) == PT_PRINT_QUOTES)
 
 #define PT_APPLY_WALK(parser, ptr, arg) do { \
          if((ptr))                           \
@@ -454,6 +457,7 @@ static PARSER_VARCHAR *pt_print_union_stmt (PARSER_CONTEXT * parser, PT_NODE * p
 static bool pt_select_prints_paren (PT_NODE * p);
 static bool pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand);
+static PARSER_VARCHAR *pt_append_set_operation_alias (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE * p);
 static bool pt_select_prints_limit_for_orderby_for (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_update (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_update_stats (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -10030,7 +10034,7 @@ pt_print_difference (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, ")");
     }
 
-  return q;
+  return pt_append_set_operation_alias (parser, q, p);
 }
 
 /* DOT */
@@ -10674,7 +10678,18 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 	}
       else
 	{
+	  /* Before name resolution the columns of a subquery without a column list are named only by the aliases
+	   * in its select list, and a text that is parsed again needs them. Other texts are left as they were,
+	   * because the parser compares a sort key with the select list by its text. So is the text sent to a remote
+	   * server. */
+	  save_custom = parser->custom_print;
+	  if (p->info.spec.derived_table_type == PT_IS_SUBQUERY && p->info.spec.as_attr_list == NULL
+	      && PT_PRINT_LOCAL_TEXT_WITH_QUOTES (parser))
+	    {
+	      parser->custom_print |= PT_PRINT_ALIAS;
+	    }
 	  r1 = pt_print_bytes_l (parser, p->info.spec.derived_table);
+	  parser->custom_print = save_custom;
 	}
 
       if (r1 != NULL)
@@ -12919,7 +12934,9 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 	}
       else
 	{
-	  if (parser->flag.is_parsing_trigger && p->info.expr.flag)
+	  /* A cast added by the type check is not printed. A cast written in the statement can have other flags. */
+	  if (parser->flag.is_parsing_trigger
+	      && (p->info.expr.flag & (PT_EXPR_INFO_CAST_WRAP | PT_EXPR_INFO_CAST_SHOULD_FOLD)))
 	    {
 	      q = pt_append_varchar (parser, q, r1);
 	      break;
@@ -15059,7 +15076,7 @@ pt_print_intersection (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, ")");
     }
 
-  return q;
+  return pt_append_set_operation_alias (parser, q, p);
 }
 
 /* AUTO INCREMENT */
@@ -17178,8 +17195,22 @@ static PARSER_VARCHAR *
 pt_print_sort_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *q = 0, *r1;
+  PT_NODE *expr = p->info.sort_spec.expr;
+  const char *save_alias = NULL;
+  bool hide_alias = expr != NULL && PT_PRINT_LOCAL_TEXT_WITH_QUOTES (parser);
 
-  r1 = pt_print_bytes (parser, p->info.sort_spec.expr);
+  /* A sort key can be a copy of an item in the select list. Its own alias cannot be parsed again here, but the
+   * aliases inside its subqueries are needed. */
+  if (hide_alias)
+    {
+      save_alias = expr->alias_print;
+      expr->alias_print = NULL;
+    }
+  r1 = pt_print_bytes (parser, expr);
+  if (hide_alias)
+    {
+      expr->alias_print = save_alias;
+    }
   q = pt_append_varchar (parser, q, r1);
   if (p->info.sort_spec.asc_or_desc == PT_DESC)
     {
@@ -17446,7 +17477,7 @@ pt_print_union_stmt (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, ")");
     }
 
-  return q;
+  return pt_append_set_operation_alias (parser, q, p);
 }
 
 /*
@@ -17488,6 +17519,28 @@ pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p)
 
   return (p->info.query.order_by != NULL || p->info.query.orderby_for != NULL
 	  || (p->info.query.limit != NULL && PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit)));
+}
+
+/*
+ * pt_append_set_operation_alias () - append the alias of a set operation
+ *   return:
+ *   parser(in):
+ *   q(in): printed text of the set operation
+ *   p(in): PT_UNION, PT_DIFFERENCE or PT_INTERSECTION node
+ *
+ * Note: Only a text printed with quotes gets the alias. The text sent to a remote server is left without it.
+ */
+static PARSER_VARCHAR *
+pt_append_set_operation_alias (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE * p)
+{
+  if ((parser->custom_print & PT_PRINT_ALIAS) && PT_PRINT_LOCAL_TEXT_WITH_QUOTES (parser) && p->alias_print != NULL)
+    {
+      q = pt_append_nulstring (parser, q, " as [");
+      q = pt_append_nulstring (parser, q, p->alias_print);
+      q = pt_append_nulstring (parser, q, "]");
+    }
+
+  return q;
 }
 
 /*
