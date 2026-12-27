@@ -17750,8 +17750,8 @@ pt_check_group_by (PARSER_CONTEXT * parser, PT_NODE * node)
       PT_AGG_CHECK_INFO info;
       PT_NODE *r;
       QFILE_TUPLE_VALUE_POSITION pos;
-      PT_NODE *referred_node;
-      int max_position;
+      PT_NODE *referred_node, *col;
+      int max_position, i;
 
       /* STEP 1: init agg info */
       info.from = node->info.query.q.select.from;
@@ -17805,6 +17805,25 @@ pt_check_group_by (PARSER_CONTEXT * parser, PT_NODE * node)
 
 	  /* check for after group by position */
 	  pt_to_pos_descr (parser, &pos, r, node, &referred_node, false);
+	  if (pos.pos_no == -1 && r->alias_print != NULL)
+	    {
+	      /* GROUP BY <alias> is a copy of the select item by now, and pt_to_pos_descr () does not compare the items of
+	       * every node type (e.g. a constant). Only here an equal alias means the same item: view merging gives a
+	       * column of the outer query the alias it has in the view. */
+	      for (col = node->info.query.q.select.list, i = 1; col != NULL; col = col->next, i++)
+		{
+		  if (col->alias_print != NULL
+		      && pt_str_compare (r->alias_print, col->alias_print, CASE_INSENSITIVE) == 0)
+		    {
+		      if (col->type_enum != PT_TYPE_NONE && col->type_enum != PT_TYPE_MAYBE)
+			{	/* is resolved */
+			  pos.pos_no = i;
+			  pos.dom = pt_xasl_node_to_domain (parser, col);
+			}
+		      break;
+		    }
+		}
+	    }
 	  if (pos.pos_no > 0)
 	    {
 	      /* set after group by position num, domain info */
