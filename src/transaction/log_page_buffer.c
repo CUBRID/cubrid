@@ -1427,6 +1427,7 @@ logpb_initialize_header (THREAD_ENTRY * thread_p, LOG_HEADER * loghdr, const cha
   /* vacuum has processed no block of a new log, not even block 0 */
   loghdr->vacuum_last_blockid = VACUUM_NULL_LOG_BLOCKID;
   loghdr->is_restore_incomplete = 0;
+  LOG_HDR_RECREATE_RESET (loghdr);
 
   for (i = 0; i < FILEIO_BACKUP_UNDEFINED_LEVEL; i++)
     {
@@ -9229,6 +9230,33 @@ logpb_check_stop_at_time (FILEIO_BACKUP_SESSION * session, time_t stop_at, time_
 }
 
 using namespace std;
+
+/*
+ * logpb_is_recreate_incomplete - does the header of an active log say that its recreation has not ended?
+ *
+ * return: true if emergency_patchlog -r made the log and has not ended. false if not, or if there is no header to read
+ *
+ *   vdes(in): the active log. The caller holds the lock of the file through it: another descriptor of the same file
+ *             would drop the lock when it is closed.
+ */
+bool
+logpb_is_recreate_incomplete (THREAD_ENTRY * thread_p, int vdes)
+{
+  char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  LOG_PAGE *log_pgptr = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
+  bool is_incomplete = false;
+
+  er_stack_push ();
+  if (fileio_get_number_of_volume_pages (vdes, LOG_PAGESIZE) > 0
+      && fileio_read (thread_p, vdes, log_pgptr, LOGPB_PHYSICAL_HEADER_PAGE_ID, LOG_PAGESIZE) != NULL
+      && log_pgptr->hdr.logical_pageid == LOGPB_HEADER_PAGE_ID && log_pgptr->hdr.offset == NULL_OFFSET)
+    {
+      is_incomplete = LOG_HDR_RECREATE_IS_INCOMPLETE ((LOG_HEADER *) log_pgptr->area);
+    }
+  er_stack_pop ();
+
+  return is_incomplete;
+}
 
 /*
  * logpb_mark_restore_incomplete - mark the header of an active log as a restore that has not ended

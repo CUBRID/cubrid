@@ -3207,6 +3207,8 @@ logwr_dump_log_header (FILE * out, const LOG_HEADER * hdr, int indent)
 	   hdr->has_logging_been_skipped ? "true" : "false");
   fprintf (out, "%*s\"vacuum_last_blockid\": %lld,\n", indent + 2, "", (long long) hdr->vacuum_last_blockid);
   fprintf (out, "%*s\"is_restore_incomplete\": %s,\n", indent + 2, "", hdr->is_restore_incomplete ? "true" : "false");
+  fprintf (out, "%*s\"is_recreate_incomplete\": %s,\n", indent + 2, "",
+	   LOG_HDR_RECREATE_IS_INCOMPLETE (hdr) ? "true" : "false");
   logwr_dump_json_string_field (out, indent + 2, "ha_server_state", ha_server_state, true);
   logwr_dump_json_string_field (out, indent + 2, "ha_file_status", ha_file_status, true);
 

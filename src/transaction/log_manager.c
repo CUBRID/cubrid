@@ -241,6 +241,9 @@ static const int LOG_REC_UNDO_MAX_ATTEMPTS = 3;
 /* true: Skip logging, false: Don't skip logging */
 static bool log_No_logging = false;
 
+/* diagdb --emergency: open a database even if emergency_patchlog -r has not ended. No other utility may set it */
+bool log_Diagnose_recreate_incomplete = false;
+
 /* the checkpoint at the end of restart recovery did not complete: log_run_deferred_restart_checkpoint () runs it */
 static bool log_Restart_chkpt_deferred = false;
 
@@ -257,7 +260,7 @@ std::atomic<std::int64_t> log_Clock_msec = {0};
 
 static bool log_verify_dbcreation (THREAD_ENTRY * thread_p, VOLID volid, const INT64 * log_dbcreation);
 static int log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
-				const char *prefix_logname, DKNPAGES npages, INT64 * db_creation,
+				const char *prefix_logname, DKNPAGES npages, INT64 * db_creation, bool is_recreate,
 				bool * is_volinfo_written);
 static int log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 				    const char *prefix_logname, bool ismedia_crash, BO_RESTART_ARG * r_args,
@@ -899,7 +902,7 @@ log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpat
       return error_code;
     }
 
-  error_code = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, npages, &db_creation, NULL);
+  error_code = log_create_internal (thread_p, db_fullname, logpath, prefix_logname, npages, &db_creation, false, NULL);
   if (error_code != NO_ERROR)
     {
       return error_code;
@@ -918,6 +921,7 @@ log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpat
  *   prefix_logname(in):
  *   npages(in):
  *   db_creation(in):
+ *   is_recreate(in): true to mark the new log as a recreation that has not ended (see log_recreate ())
  *   is_volinfo_written(out): NULL to fail when the volume information cannot be written, as the creation of a database
  *                            does. Otherwise go on, and set whether every entry is written.
  *
@@ -925,7 +929,7 @@ log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpat
  */
 static int
 log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath, const char *prefix_logname,
-		     DKNPAGES npages, INT64 * db_creation, bool * is_volinfo_written)
+		     DKNPAGES npages, INT64 * db_creation, bool is_recreate, bool * is_volinfo_written)
 {
   LOG_PAGE *loghdr_pgptr;	/* Pointer to log header */
   const char *catmsg;
@@ -967,6 +971,10 @@ log_create_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const cha
   if (error_code != NO_ERROR)
     {
       goto error;
+    }
+  if (is_recreate)
+    {
+      LOG_HDR_RECREATE_SET_INCOMPLETE (&log_Gl.hdr);
     }
 
   loghdr_pgptr = logpb_create_header_page (thread_p);
@@ -1565,12 +1573,8 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
 
   log_Gl.mvcc_table.reset_start_mvccid ();
 
-  if (prm_get_bool_value (PRM_ID_FORCE_RESTART_TO_SKIP_RECOVERY))
-    {
-      init_emergency = true;
-    }
-
-  if (log_Gl.hdr.is_restore_incomplete != 0 && ismedia_crash == false && init_emergency == false)
+  if (log_Gl.hdr.is_restore_incomplete != 0 && ismedia_crash == false && init_emergency == false
+      && !prm_get_bool_value (PRM_ID_FORCE_RESTART_TO_SKIP_RECOVERY))
     {
       /* The volumes hold a backup with at most part of the log replayed, and the log goes on past them. A restart
        * would not run a media recovery and would lose the committed work that the log holds. */
@@ -1578,6 +1582,23 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_RESTORE_INCOMPLETE, 1, db_fullname);
       error_code = ER_LOG_RESTORE_INCOMPLETE;
       goto error;
+    }
+
+  if (LOG_HDR_RECREATE_IS_INCOMPLETE (&log_Gl.hdr) && ismedia_crash == false && init_emergency == false
+      && !log_Diagnose_recreate_incomplete)
+    {
+      /* Pages of the volumes may keep LSAs of the old log. A crash recovery would skip the redo of such a page and lose
+       * the work that is committed from now on. force_restart_to_skip_recovery does not get past this: a restore and
+       * another emergency_patchlog -r drop a log with the mark, and with it the work of such a start. */
+      logtb_undefine_trantable (thread_p);
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_RECREATE_INCOMPLETE, 1, db_fullname);
+      error_code = ER_LOG_RECREATE_INCOMPLETE;
+      goto error;
+    }
+
+  if (prm_get_bool_value (PRM_ID_FORCE_RESTART_TO_SKIP_RECOVERY))
+    {
+      init_emergency = true;
     }
 
   /*
@@ -9843,6 +9864,14 @@ log_is_active_log_sane (THREAD_ENTRY * thread_p, const char *db_fullname, const 
       return false;
     }
 
+  /* With is_restore_incomplete, a restore that has not ended wrote over the volumes. Only another restore can complete
+   * them: a new log would let the database start with a part of the backup. */
+  if (LOG_HDR_RECREATE_IS_INCOMPLETE (&hdr) && hdr.is_restore_incomplete == 0)
+    {
+      _er_log_debug (ARG_FILE_LINE, "The active log volume (%s) is insane: its recreation has not ended.\n", logpath);
+      return false;
+    }
+
   return true;
 }
 
@@ -9885,6 +9914,10 @@ log_is_active_log_sane (THREAD_ENTRY * thread_p, const char *db_fullname, const 
  *
  *        This function must be run offline. That is, it should not be
  *              run when there are multiusers in the system.
+ *
+ *        The header of the new log has recreate_incomplete_mark from its
+ *              first write on. Until the caller clears it, a restart refuses
+ *              the log, and log_recreate () can run again.
  */
 int
 log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath, const char *prefix_logname,
@@ -9907,10 +9940,11 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
     }
 
   /* Once the new log is on disk, this function must go on to the reset of the LSAs of the data pages: they are of the old
-   * log, and recovery would skip the redo of a page whose LSA is ahead of the new log. It cannot run again either, since
-   * the new log is sane. So a failure to write the volume information does not stop it. */
+   * log, and recovery would skip the redo of a page whose LSA is ahead of the new log. So a failure to write the volume
+   * information does not stop it. */
   ret =
-    log_create_internal (thread_p, db_fullname, logpath, prefix_logname, log_npages, &db_creation, &is_volinfo_written);
+    log_create_internal (thread_p, db_fullname, logpath, prefix_logname, log_npages, &db_creation, true,
+			 &is_volinfo_written);
   if (ret != NO_ERROR)
     {
       return ret;

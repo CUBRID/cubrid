@@ -152,7 +152,8 @@ struct log_header
   VACUUM_LOG_BLOCKID vacuum_last_blockid;	/* Last processed blockid needed for vacuum. */
   int is_restore_incomplete;	/* a restore wrote volumes and its media recovery has not ended: the volumes do not
 				 * match the log. The int that the obsolete permanent status left, 0 in older logs. */
-  /* Here exists 4 bytes */
+  int recreate_incomplete_mark;	/* emergency_patchlog -r made this log and has not ended: pages of the volumes may keep
+				 * LSAs of the old log, and recovery would skip their redo. Use LOG_HDR_RECREATE_*. */
   LOG_HDR_BKUP_LEVEL_INFO bkinfo[FILEIO_BACKUP_UNDEFINED_LEVEL];
   /* backup specific info for future growth */
 
@@ -206,6 +207,7 @@ struct log_header
     , has_logging_been_skipped (false)
     , vacuum_last_blockid (0)
     , is_restore_incomplete (0)
+    , recreate_incomplete_mark (0)
     , bkinfo {{0, 0, 0, 0, 0}}
   , ha_server_state (0)
   , ha_file_status (0)
@@ -232,6 +234,13 @@ struct log_header
 #define LOG_HDR_CDC_ARV_NUM_GET(hdr)    ((hdr)->cdc_arv_num_to_keep - 1)
 #define LOG_HDR_CDC_ARV_NUM_SET(hdr, arv_num) ((hdr)->cdc_arv_num_to_keep = (arv_num) + 1)
 #define LOG_HDR_CDC_ARV_NUM_RESET(hdr)  ((hdr)->cdc_arv_num_to_keep = LOG_HDR_CDC_ARV_NUM_NONE)
+
+/* recreate_incomplete_mark took over a padding field too, and copydb left the padding of its header uninitialized. So
+ * the log of a healthy database may have any value there: only this one is the mark. */
+#define LOG_HDR_RECREATE_INCOMPLETE_MARK 0x1C0FFEE1
+#define LOG_HDR_RECREATE_IS_INCOMPLETE(hdr) ((hdr)->recreate_incomplete_mark == LOG_HDR_RECREATE_INCOMPLETE_MARK)
+#define LOG_HDR_RECREATE_SET_INCOMPLETE(hdr) ((hdr)->recreate_incomplete_mark = LOG_HDR_RECREATE_INCOMPLETE_MARK)
+#define LOG_HDR_RECREATE_RESET(hdr) ((hdr)->recreate_incomplete_mark = 0)
 
 
 typedef struct log_arv_header LOG_ARV_HEADER;

@@ -5785,6 +5785,15 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 	}
     }
 
+  if (recreate_log == false && logpb_is_recreate_incomplete (thread_p, log_Gl.append.vdes))
+    {
+      /* log_get_io_page_size () left the active log mounted. Pages of the volumes may keep LSAs of the old log, and a
+       * patch that only skips the recovery does not reset them: do not end as if the database could be used. */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_RECREATE_INCOMPLETE, 1, boot_Db_full_name);
+      error_code = ER_LOG_RECREATE_INCOMPLETE;
+      goto error_exit;
+    }
+
   /* Initialize the transaction table */
   logtb_define_trantable (thread_p, -1, -1);
 
@@ -5974,12 +5983,24 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 	}
 
       /* the blocks in vacuum data name pages of the old log, and the entries of dropped files hold its MVCC IDs; empty
-       * both even when vacuum is disabled now, as a later restart may enable it. the new log is already there, so the
-       * patch could not run again: a failure leaves them as they were, and the error stays in the error log */
+       * both even when vacuum is disabled now, as a later restart may enable it. another run of the patch would fail
+       * here again: a failure leaves them as they were, and the error stays in the error log */
       if (vacuum_reset_data_after_log_recreate (thread_p, &boot_Db_parm->vacuum_data_vfid,
 						&boot_Db_parm->dropped_files_vfid) != NO_ERROR)
 	{
 	  er_clear ();
+	}
+
+      /* the patch is complete: the volumes match the new log, and that log has the reset of vacuum. write this to disk
+       * before the shutdown below writes the pages of the reset: after a crash in between, a restart replays the log,
+       * while another run of the patch would drop it and free the same pages again */
+      LOG_HDR_RECREATE_RESET (&log_Gl.hdr);
+      logpb_force_flush_header_and_pages (thread_p);
+      if (fileio_synchronize (thread_p, log_Gl.append.vdes, log_Name_active, false) == NULL_VOLDES)
+	{
+	  /* end without the shutdown: the pages of the reset must not be on disk while the mark may still be there */
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto error_exit;
 	}
     }
 
