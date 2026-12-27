@@ -2336,24 +2336,20 @@ qo_set_sort_limit_use_desc (QO_PLAN * plan)
 
     case QO_PLANTYPE_SORT:
       subplan = plan->plan_un.sort.subplan;
-      if (plan->plan_un.sort.sort_type == SORT_LIMIT && (qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
-	  && (subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_USE
-	      || subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE))
-	{
-	  sort_list = qo_plan_compute_iscan_sort_list (subplan, NULL, &is_index_w_prefix, false);
-	  if (sort_list != NULL)
-	    {
-	      if (!pt_sort_spec_cover (sort_list, QO_ENV_PT_TREE (env)->info.query.order_by))
-		{
-		  subplan->plan_un.scan.index->head->use_descending = true;
-		}
-	      parser_free_tree (QO_ENV_PARSER (env), sort_list);
-	    }
-	}
-      else
+      if (plan->plan_un.sort.sort_type != SORT_LIMIT || !(qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
+	  || (subplan->skip_orderby_opt != QO_PLAN_SKIP_ORDERBY_USE
+	      && subplan->skip_orderby_opt != QO_PLAN_SKIP_ORDERBY_CAN_USE))
 	{
 	  qo_set_sort_limit_use_desc (subplan);
+	  break;
 	}
+
+      sort_list = qo_plan_compute_iscan_sort_list (subplan, NULL, &is_index_w_prefix, false);
+      if (sort_list != NULL && !pt_sort_spec_cover (sort_list, QO_ENV_PT_TREE (env)->info.query.order_by))
+	{
+	  subplan->plan_un.scan.index->head->use_descending = true;
+	}
+      parser_free_tree (QO_ENV_PARSER (env), sort_list);
       break;
 
     default:
