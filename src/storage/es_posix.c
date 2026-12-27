@@ -429,18 +429,32 @@ es_is_lob_file_path (const char *path)
       /* the servers before es_make_meta_component cut the name of a long meta name at NAME_MAX */
       return true;
     }
-  if (name_len < ES_POSIX_UNIQUE_SUFFIX_LEN)
+  tail = name + name_len;
+  for (i = 0; tail > name && isdigit ((unsigned char) *(tail - 1)); i++)
+    {
+      tail--;
+    }
+  if (tail > name && *(tail - 1) == '-')
+    {
+      /* the Windows servers before CBRD-26028 wrote a negative number with %04d: "-016", "-7166" */
+      tail--;
+      if (i != 3 && i != 4)
+	{
+	  return false;
+	}
+    }
+  else if (i != 4)
     {
       return false;
     }
-  tail = name + name_len - ES_POSIX_UNIQUE_SUFFIX_LEN;
-  if (tail[0] != '.' || tail[21] != '_')
+  /* what is left before the last number: ".<20 digits>_" */
+  if (tail - name < 1 + 20 + 1 || *(tail - 1) != '_' || *(tail - 22) != '.')
     {
       return false;
     }
-  for (i = 1; i < ES_POSIX_UNIQUE_SUFFIX_LEN; i++)
+  for (i = 2; i <= 21; i++)
     {
-      if (i != 21 && !isdigit ((unsigned char) tail[i]))
+      if (!isdigit ((unsigned char) *(tail - i)))
 	{
 	  return false;
 	}
@@ -455,6 +469,7 @@ es_is_lob_file_path (const char *path)
  * return: NO_ERROR, ER_ES_INVALID_PATH, or ER_ES_GENERAL when the links cannot be resolved
  * path(in): path from the request
  * resolve_link(in): resolve the links of an absolute path outside lob_base_path
+ * need_base_dir(in): refuse a relative path when the server has no lob_base_path to resolve it under
  * io_path(out): PATH_MAX bytes or NULL, see es_posix_check_client_path
  *
  * NOTE: every path must end with a LOB file name es_is_lob_file_path accepts.
@@ -467,7 +482,7 @@ es_is_lob_file_path (const char *path)
  *       A session of DBA passes any path, as before the check.
  */
 static int
-es_posix_check_client_path_internal (const char *path, bool resolve_link, char *io_path)
+es_posix_check_client_path_internal (const char *path, bool resolve_link, bool need_base_dir, char *io_path)
 {
   const char *p, *e;
   size_t base_len;
@@ -503,7 +518,7 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, char *
   if (!IS_ABS_PATH (path))
     {
       /* es_make_abs_path cuts a longer path at PATH_MAX, and what is left may name another file */
-      if (es_base_dir[0] == '\0' || strlen (es_base_dir) + 1 + strlen (path) >= PATH_MAX)
+      if ((need_base_dir && es_base_dir[0] == '\0') || strlen (es_base_dir) + 1 + strlen (path) >= PATH_MAX)
 	{
 	  goto invalid;
 	}
@@ -588,7 +603,7 @@ invalid:
 int
 es_posix_check_client_path (const char *path, char *io_path)
 {
-  return es_posix_check_client_path_internal (path, io_path != NULL, io_path);
+  return es_posix_check_client_path_internal (path, io_path != NULL, true, io_path);
 }
 
 /*
@@ -599,12 +614,13 @@ es_posix_check_client_path (const char *path, char *io_path)
  *
  * NOTE: the server only unlinks or renames a locator file at the end of the transaction, and
  *       neither follows a link in the last component. The file may be gone already: deleting
- *       a row whose LOB file was removed registers the locator of that file.
+ *       a row whose LOB file was removed registers the locator of that file. A server without
+ *       lob_base_path does not touch the file (es_delete_file), and its rows can still be deleted.
  */
 int
 es_posix_check_client_locator_path (const char *path)
 {
-  return es_posix_check_client_path_internal (path, false, NULL);
+  return es_posix_check_client_path_internal (path, false, false, NULL);
 }
 #endif /* SA_MODE || SERVER_MODE */
 
