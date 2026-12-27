@@ -371,10 +371,11 @@ es_make_meta_component (char *dst, size_t size, const char *metaname)
 }
 
 /*
- * es_is_lob_file_path - is the end of the path "ces_<digits>/<meta>.<20 digits>_<4 digits>"
+ * es_is_lob_file_path - is the end of the path "ces_<digits>/<meta>.<20 digits>_<4 digits>", or the same name
+ *                       under "ces_temp_<digits>"
  *
  * return: true if the last two components have the form es_posix_create_file and
- *         xes_posix_copy_file make, or are a ces_<digits> directory and a name of
+ *         xes_posix_copy_file make, or are such a directory and a name of
  *         NAME_MAX - 1 bytes, which is what older servers left for a long meta name
  * path(in): file path
  */
@@ -396,14 +397,26 @@ es_is_lob_file_path (const char *path)
     }
   name++;
 
-  /* directory: ces_<digits> */
-  if (strncmp (dir, "ces_", 4) != 0 || dir + 4 == name - 1)
+  /* directory: ces_temp_<digits> or ces_<digits>; the longer prefix first, since it starts with the other */
+  if (strncmp (dir, ES_POSIX_TEMP_DIR_PREFIX, strlen (ES_POSIX_TEMP_DIR_PREFIX)) == 0)
+    {
+      dir += strlen (ES_POSIX_TEMP_DIR_PREFIX);
+    }
+  else if (strncmp (dir, ES_POSIX_DIR_PREFIX, strlen (ES_POSIX_DIR_PREFIX)) == 0)
+    {
+      dir += strlen (ES_POSIX_DIR_PREFIX);
+    }
+  else
     {
       return false;
     }
-  for (i = 4; dir + i < name - 1; i++)
+  if (dir == name - 1)
     {
-      if (!isdigit ((unsigned char) dir[i]))
+      return false;
+    }
+  for (; dir < name - 1; dir++)
+    {
+      if (!isdigit ((unsigned char) *dir))
 	{
 	  return false;
 	}
