@@ -3882,8 +3882,7 @@ typedef struct pt_dblink_info
   const char *corr_key_col_names[PT_DBLINK_MAX_CORR_KEYS];
 
   /* true once mq_dblink_append_corr_pred_sql has written "col = ?" into rewritten.
-   * Replaces the rewritten==NULL sentinel so the pure-corr check in
-   * mq_copypush_sargable_terms_helper does not depend on rewritten's NULL-ness. */
+   * mq_dblink_push_corr_key () reads it so a SELECT planned again does not append twice. */
   bool corr_sql_built;
 
   /* true when pt_copypush_terms successfully appended " WHERE pushed_pred" to rewritten.
