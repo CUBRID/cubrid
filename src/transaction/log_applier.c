@@ -581,7 +581,9 @@ static bool la_applier_need_shutdown = false;
 static bool la_applier_stop_by_worker = false;
 static volatile int la_Worker_exit_error = NO_ERROR;
 /* the server refused a replicated change as it is active (ER_HA_REPL_REFUSED_ON_ACTIVE); see la_wait_while_refused */
+/* *INDENT-OFF* */
 static std::atomic<bool> la_Refused_on_active (false);
+/* *INDENT-ON* */
 static thread_local LA_PINNED_PAGE_BUFFER *la_Pinned_page_buffers = NULL;
 static thread_local int la_Pinned_page_buffer_count = 0;
 
