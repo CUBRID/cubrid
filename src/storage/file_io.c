@@ -2787,15 +2787,22 @@ error:
  *   vlabel(in): Volume label
  *   npages(in): Number of pages of volume to reset
  *   reset_lsa(in): The reset recovery information LSA
+ *   num_unread_pages(out): NULL to fail at a page that cannot be read. Otherwise skip it, and set the number of the
+ *                          skipped pages.
  */
 int
 fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DKNPAGES npages,
-		     const LOG_LSA * reset_lsa_p)
+		     const LOG_LSA * reset_lsa_p, DKNPAGES * num_unread_pages)
 {
   PAGEID page_id;
   FILEIO_PAGE *malloc_io_page_p;
   int success = NO_ERROR;
   bool skip_flush = false;
+
+  if (num_unread_pages != NULL)
+    {
+      *num_unread_pages = 0;
+    }
 
   malloc_io_page_p = (FILEIO_PAGE *) malloc (IO_PAGESIZE);
   if (malloc_io_page_p == NULL)
@@ -2816,10 +2823,20 @@ fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DK
 	      break;
 	    }
 	}
-      else
+      else if (num_unread_pages == NULL)
 	{
 	  success = ER_FAILED;
 	  break;
+	}
+      else if (er_errid () == ER_PB_BAD_PAGEID)
+	{
+	  /* the file ends before this page: there is nothing to read after it either */
+	  *num_unread_pages += npages - page_id;
+	  break;
+	}
+      else
+	{
+	  (*num_unread_pages)++;
 	}
     }
   free_and_init (malloc_io_page_p);

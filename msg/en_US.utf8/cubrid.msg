@@ -2475,6 +2475,8 @@ including those from the current backup level and higher.\n
    Database Volume: %1$s\n\
     Database Volid: %2$d\n\
 ** WARNING: Do not use the database until an error-free restore is achieved.\n
+33 ** WARNING: %1$d page(s) of volume %2$s could not be read and were skipped. A crash recovery can lose later changes\n\
+of a skipped page. The error log has the numbers of the pages, but only the first one if the file ends before them.\n
 $set 17 MSGCAT_SET_GLOSSARY
 1 class
 2 trigger

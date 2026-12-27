@@ -9931,6 +9931,7 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
   int vdes;
   LOG_LSA init_nontemp_lsa;
   bool is_volinfo_written = true;
+  DKNPAGES num_unread_pages;
   int ret = NO_ERROR;
 
   ret = disk_get_db_creation (thread_p, LOG_DBFIRST_VOLID, &db_creation);
@@ -9939,9 +9940,9 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
       return ret;
     }
 
-  /* Once the new log is on disk, this function must go on to the reset of the LSAs of the data pages: they are of the old
-   * log, and recovery would skip the redo of a page whose LSA is ahead of the new log. So a failure to write the volume
-   * information does not stop it. */
+  /* The LSAs of the data pages are of the old log, and recovery would skip the redo of a page whose LSA is ahead of the
+   * new log. So this function succeeds only if it resets them, while a failure to write the volume information does not
+   * stop it: restart can recreate that file. */
   ret =
     log_create_internal (thread_p, db_fullname, logpath, prefix_logname, log_npages, &db_creation, true,
 			 &is_volinfo_written);
@@ -9950,7 +9951,11 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
       return ret;
     }
 
-  (void) log_initialize_internal (thread_p, db_fullname, logpath, prefix_logname, false, NULL, true);
+  ret = log_initialize_internal (thread_p, db_fullname, logpath, prefix_logname, false, NULL, true);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
 
   /*
    * RESET RECOVERY INFORMATION ON ALL DATA VOLUMES
@@ -9966,10 +9971,11 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
 
       /* Find the current pages of the volume and its descriptor */
 
-      if (xdisk_get_purpose_and_space_info (thread_p, volid, &vol_purpose, &space_info) != NO_ERROR)
+      ret = xdisk_get_purpose_and_space_info (thread_p, volid, &vol_purpose, &space_info);
+      if (ret != NO_ERROR)
 	{
-	  /* we just give up? */
-	  continue;
+	  ASSERT_ERROR ();
+	  return ret;
 	}
 
       vdes = fileio_get_volume_descriptor (volid);
@@ -9989,8 +9995,21 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
 
       if (vol_purpose != DB_TEMPORARY_DATA_PURPOSE)
 	{
-	  (void) fileio_reset_volume (thread_p, vdes, vlabel, DISK_SECTS_NPAGES (space_info.n_total_sects),
-				      &init_nontemp_lsa);
+	  ret = fileio_reset_volume (thread_p, vdes, vlabel, DISK_SECTS_NPAGES (space_info.n_total_sects),
+				     &init_nontemp_lsa, &num_unread_pages);
+	  if (ret != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return ret;
+	    }
+	  if (num_unread_pages > 0)
+	    {
+	      /* This is the last resort for a database without its log: do not refuse the pages that can be read because
+	       * of those that cannot. */
+	      fprintf (stderr, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_RECREATE_UNREAD_PAGES),
+		       num_unread_pages, vlabel);
+	      er_clear ();
+	    }
 	}
 
       (void) disk_set_creation (thread_p, volid, vlabel, &log_Gl.hdr.db_creation, &log_Gl.hdr.chkpt_lsa, false,
@@ -10025,8 +10044,12 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
       fileio_unformat (thread_p, log_Name_volinfo);
     }
 
-  (void) pgbuf_flush_all (thread_p, NULL_VOLID);
-  (void) fileio_synchronize_all (thread_p);
+  if (pgbuf_flush_all (thread_p, NULL_VOLID) != NO_ERROR || fileio_synchronize_all (thread_p) != NO_ERROR)
+    {
+      /* the volumes may not be on disk */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_RECREATE_INCOMPLETE, 1, db_fullname);
+      return ER_LOG_RECREATE_INCOMPLETE;
+    }
   (void) log_commit (thread_p, NULL_TRAN_INDEX, false);
 
   return ret;
