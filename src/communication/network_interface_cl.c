@@ -11775,8 +11775,8 @@ locator_upgrade_instances_domain (OID * class_oid, int attribute_id, bool check_
 }
 
 /*
- * locator_relocate_lobs () - put the LOBs of the rows of a class that are outside the column directories of the
- *			      class there
+ * locator_relocate_lobs () - put the LOBs of every row of a class that are in the column directories of another class
+ *			      into those of the class
  * return : NO_ERROR if all OK, error status otherwise
  * class_oid(in) : class whose rows are rewritten
  *
