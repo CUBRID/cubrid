@@ -22,6 +22,7 @@
 #include "px_task_manager.hpp"
 
 #include "error_manager.h"		/* er_errid, er_set, ER_INTERRUPTED, ... */
+#include "lock_manager.h"		/* lock_group_keep_interrupt */
 #include "log_impl.h"			/* logtb_get_check_interrupt, logtb_is_interrupted_tran, ... */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -113,7 +114,13 @@ namespace parallel_query
   void
   task_manager::clear_interrupt (cubthread::entry &thread_ref)
   {
-    /* not logtb_is_interrupted_tran (), which leaves it set while the workers are reserved */
+    /* an error of a task raised it for the other tasks, which are done. A cancel is also for the threads of an outer
+     * section: it stays set until the last section closes (lock_group::section_end ()) */
+    if (m_main_error_context.get_current_error_level ().err_id == ER_INTERRUPTED
+	&& lock_group_keep_interrupt (thread_ref.tran_index))
+      {
+	return;
+      }
     logtb_set_tran_index_interrupt (&thread_ref, thread_ref.tran_index, false);
   }
 } /* namespace parallel_query */

@@ -21,6 +21,8 @@
 
 #include "px_query_executor.hpp"
 #include "error_manager.h"
+#include "lock_manager.h"		/* lock_group_keep_interrupt */
+#include "log_impl.h"			/* logtb_set_tran_index_interrupt */
 #include "xasl.h"
 #include "xasl_cache.h"
 #include "xasl_iteration.hpp"
@@ -227,9 +229,6 @@ namespace parallel_query_execute
 	  {
 	    if (m_is_root_executor)
 	      {
-		/* this function set interrupt when session got pl_session, so we need to clear interrupt before set error,
-		 * as task_manager::clear_interrupt () does */
-		logtb_set_tran_index_interrupt (thread_p, thread_p->tran_index, false);
 		if (m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD
 		    || m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD)
 		  {
@@ -264,6 +263,12 @@ namespace parallel_query_execute
 	    if (!found_error && fallback_msg != nullptr)
 	      {
 		cuberr::context::get_thread_local_context ().get_current_error_level ().swap (*fallback_msg);
+	      }
+	    /* an error of a job raised the interrupt for the other jobs, which are done. A cancel stays set while an outer
+	     * section is open, as in task_manager::clear_interrupt () */
+	    if (m_is_root_executor && (found_error || !lock_group_keep_interrupt (thread_p->tran_index)))
+	      {
+		logtb_set_tran_index_interrupt (thread_p, thread_p->tran_index, false);
 	      }
 	    err_code = ER_FAILED;
 	  }
