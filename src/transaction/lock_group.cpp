@@ -312,19 +312,30 @@ lock_group::wait_guest_locked ()
 }
 
 /*
- * an interrupt for the siblings: the deadlock detector clears the transaction's own as it wakes one sleeping thread
- * (lock_force_timeout_expired_wait_transactions ()). Kept until the sections close.
+ * keep_interrupt () - a thread of the transaction found it interrupted
+ *   return: true if the interrupt is kept for the siblings, false if no section is open: the finder clears it
+ *
+ * Note: one interrupt is for every thread of the section, so none of them clears it. The opener does as the last
+ *	 section closes, its workers joined (section_end ()).
  */
-void
+bool
 lock_group::keep_interrupt ()
 {
+  bool kept;
+
+  if (!in_section ())
+    {
+      return false;
+    }
   pthread_mutex_lock (&m_mutex);
-  if (in_section ())
+  kept = in_section ();
+  if (kept)
     {
       m_interrupted.store (true, std::memory_order_release);
       pthread_cond_broadcast (&m_cond);
     }
   pthread_mutex_unlock (&m_mutex);
+  return kept;
 }
 
 /*
@@ -488,7 +499,7 @@ lock_group::wakes (const THREAD_ENTRY *thread_p, bool interrupted)
     }
   if (interrupted)
     {
-      keep_interrupt ();
+      (void) keep_interrupt ();
     }
 }
 
@@ -602,9 +613,13 @@ lock_group::section_end ()
   pthread_mutex_lock (&m_mutex);
   sections = m_sections.fetch_sub (1, std::memory_order_seq_cst) - 1;
   assert (sections >= 0);
-  if (sections == 0)
+  if (sections == 0 && m_interrupted.exchange (false, std::memory_order_acq_rel) && er_errid () != NO_ERROR
+      && !LOG_FIND_TDES (m_tran_index)->abort_deferred.load (std::memory_order_acquire))
     {
-      m_interrupted.store (false, std::memory_order_release);
+      /* the threads that found the interrupt left it set (keep_interrupt ()), and the opener has the error to report.
+       * With none, as when it had its rows and ended the scan, the interrupt is still to stop the statement; so is the
+       * one of a deferred abort (defer_abort ()). */
+      logtb_set_tran_index_interrupt (thread_get_thread_entry_info (), m_tran_index, false);
     }
   pthread_mutex_unlock (&m_mutex);
 }
@@ -981,6 +996,21 @@ lock_group_check_sections_closed (void)
     }
 }
 #endif /* SERVER_MODE */
+
+/*
+ * lock_group_keep_interrupt () - a check of the transaction's interrupt found it set
+ *   return: true if a parallel section is open: the interrupt stays set for its other threads until it closes.
+ *	     false if not: the caller clears it
+ */
+bool
+lock_group_keep_interrupt (int tran_index)
+{
+#if defined (SERVER_MODE)
+  return tran_index > LOG_SYSTEM_TRAN_INDEX && lock_get_tran_group (tran_index)->keep_interrupt ();
+#else /* SERVER_MODE */
+  return false;
+#endif /* SERVER_MODE */
+}
 
 /*
  * lock_group_clear () - no thread of the transaction index is left: its client unregisters, or the index is given

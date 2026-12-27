@@ -113,10 +113,7 @@ namespace parallel_query
   void
   task_manager::clear_interrupt (cubthread::entry &thread_ref)
   {
-    bool dummy = false;
-    if (logtb_get_check_interrupt (&thread_ref))
-      {
-	(void) logtb_is_interrupted_tran (&thread_ref, true, &dummy, thread_ref.tran_index);
-      }
+    /* not logtb_is_interrupted_tran (), which leaves it set while the workers are reserved */
+    logtb_set_tran_index_interrupt (&thread_ref, thread_ref.tran_index, false);
   }
 } /* namespace parallel_query */

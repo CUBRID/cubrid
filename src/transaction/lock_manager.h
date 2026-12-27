@@ -332,6 +332,7 @@ extern const char *lock_wait_state_to_string (int state);
 extern void lock_force_thread_timeout_lock (THREAD_ENTRY * thread_p);
 extern void lock_group_section_begin (int tran_index);
 extern void lock_group_section_end (int tran_index);
+extern bool lock_group_keep_interrupt (int tran_index);
 extern void lock_group_clear (int tran_index);
 extern bool lock_group_has_open_section (int tran_index);
 extern bool lock_group_defer_abort (THREAD_ENTRY * thread_p, int tran_index);
