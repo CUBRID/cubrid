@@ -87,13 +87,14 @@ namespace cubquery
     DB_TYPE type;
     int size;
     int unpacked_size;		/* the string's own size when str is its compressed form, else 0 */
-    const char *str;		/* the size bytes of a string in the record, or NULL */
-    const char *disk;		/* the string's column in the record, its disk_size bytes */
+    const char *str;		/* the size bytes of a string or a NUMERIC in the record, or NULL */
+    bool stored;		/* str is the stored form of the value: a compressed string, a NUMERIC with its header */
+    const char *disk;		/* the column of str in the record, its disk_size bytes */
     int disk_size;
-    const tp_domain *domain;	/* the string's */
+    const tp_domain *domain;	/* of str */
     agg_key_cell cell;		/* of a type in a cell */
     db_value value;		/* of any other column without str */
-    UINT64 hash;		/* mht_valhash64 () of the value; of a compressed string, of its bytes */
+    UINT64 hash;		/* mht_valhash64 () of the value, or with stored a hash of str */
   };
 
   /* A group in the table's slab: this header, its key's cells and values, then the accumulators, the values and the
@@ -134,7 +135,7 @@ namespace cubquery
     unsigned int free_gid1;	/* the first free number + 1, or 0 */
     unsigned int hand;		/* the number the eviction looks at next */
     UINT64 own_bytes;		/* what the groups hold outside their blocks */
-    agg_slot *packed;		/* by the bytes of keys with a compressed string, groups that may have them, or NULL;
+    agg_slot *packed;		/* by the bytes of keys with a stored column, groups that may have them, or NULL;
 				 * nothing is taken out when a group goes, so an entry is checked against its group */
     unsigned int packed_mask;	/* its slots less one */
   };
@@ -294,7 +295,7 @@ cubquery::agg_group *qdata_group_table_find (const cubquery::agg_group_table *ta
     const cubquery::aggregate_hash_key *key);
 cubquery::agg_group *qdata_group_table_find_columns (const cubquery::agg_group_table *table,
     const cubquery::agg_key_column *cols, unsigned int hash);
-/* the look-up of a key with a compressed string before it is decompressed */
+/* the look-up of a key with a stored column (agg_key_column) before it is read as a value */
 int qdata_group_table_packed_init (cubthread::entry *thread_p, cubquery::agg_group_table *table, UINT64 budget);
 cubquery::agg_group *qdata_group_table_packed_find (const cubquery::agg_group_table *table,
     const cubquery::agg_key_column *cols, unsigned int hash);

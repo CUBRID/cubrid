@@ -4417,7 +4417,7 @@ qdata_group_key_string_same (const agg_group_slab *slab, agg_group *group, int k
   const DB_VALUE *mine = qdata_group_key_value (slab, group, k);
   DB_VALUE value;
 
-  assert (col->unpacked_size == 0);
+  assert (!col->stored);
 #if defined (NDEBUG)
   if (!DB_IS_NULL (mine) && DB_VALUE_DOMAIN_TYPE (mine) == col->type && mine->data.ch.medium.size == col->size
       && memcmp (mine->data.ch.medium.buf, col->str, col->size) == 0)
@@ -4548,7 +4548,26 @@ qdata_group_table_find_columns (const agg_group_table *table, const agg_key_colu
 }
 
 /*
- * qdata_group_table_packed_init () - make the slots of the keys with a compressed string, if the budget has the room
+ * qdata_group_key_numeric_same () - whether a group's key value is the one a stored NUMERIC reads as
+ *   return: false also for an equal value of another precision or scale
+ *   mine(in): the group's key value
+ *   col(in): the NUMERIC's column
+ */
+static inline bool
+qdata_group_key_numeric_same (const DB_VALUE *mine, const agg_key_column *col)
+{
+  const unsigned char *header = (const unsigned char *) col->str;
+  const int n = col->size - NUMERIC_HEADER_SIZE;
+  const int scale = (header[1] & NUMERIC_HEADER_SCALE_SIGN_BIT_MASK) ? - (int) header[2] : (int) header[2];
+
+  return !DB_IS_NULL (mine) && DB_VALUE_DOMAIN_TYPE (mine) == DB_TYPE_NUMERIC
+	 && mine->domain.numeric_info.is_value_negative == ((header[0] & NUMERIC_VALUE_SIGN_BIT_MASK) != 0)
+	 && mine->data.num.header.precision == (header[1] & 0x7F) && mine->data.num.header.scale == scale
+	 && memcmp (mine->data.num.d.buf + DB_NUMERIC_BUF_SIZE - n, header + NUMERIC_HEADER_SIZE, n) == 0;
+}
+
+/*
+ * qdata_group_table_packed_init () - make the slots of the keys with a stored column, if the budget has the room
  *   return: NO_ERROR, or an error
  *   table(in): the table
  *   budget(in): the bytes the table may take
@@ -4578,7 +4597,7 @@ qdata_group_table_packed_init (cubthread::entry *thread_p, agg_group_table *tabl
 }
 
 /*
- * qdata_group_table_packed_find () - look up a key with a compressed string by its bytes in the record
+ * qdata_group_table_packed_find () - look up a key with a stored column by its bytes in the record
  *   return: its group, or NULL when the key is to be looked up by its values
  *   table(in): the table
  *   cols(in): the key's columns
@@ -4635,9 +4654,16 @@ qdata_group_table_packed_find (const agg_group_table *table, const agg_key_colum
 	      return NULL;
 	    }
 	}
-      else if (col->unpacked_size == 0)
+      else if (!col->stored)
 	{
 	  if (!qdata_group_key_string_same (slab, group, k, col))
+	    {
+	      return NULL;
+	    }
+	}
+      else if (col->type == DB_TYPE_NUMERIC)
+	{
+	  if (!qdata_group_key_numeric_same (qdata_group_key_value (slab, group, k), col))
 	    {
 	      return NULL;
 	    }

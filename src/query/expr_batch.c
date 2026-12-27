@@ -4319,7 +4319,7 @@ eb_key_clear (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * cols, int
  *	     marker
  *   p(in): the column's bytes in the record
  *   len(in): how many
- *   col(out): str, size and unpacked_size
+ *   col(out): str, size, unpacked_size and stored
  */
 static inline bool
 eb_key_string (const char *p, int len, cubquery::agg_key_column * col)
@@ -4355,12 +4355,13 @@ eb_key_string (const char *p, int len, cubquery::agg_key_column * col)
 	    }
 	}
     }
+  col->stored = (col->unpacked_size > 0);
   return col->size > 0 && col->size <= len - (int) (col->str - p);
 }
 
 /*
  * eb_key_hash () - the hash of a key from its columns'
- *   return: qdata_hash_agg_hkey () of the key when no column is a compressed string
+ *   return: qdata_hash_agg_hkey () of the key when no column is stored (agg_key_column)
  *   plan(in): the plan
  *   cols(in): the key's columns
  */
@@ -4384,7 +4385,7 @@ eb_key_hash (const EXPR_BATCH_PLAN * plan, const cubquery::agg_key_column * cols
  *   r(in): the row
  *   cols(out): the key's columns
  *   hash(out): qdata_hash_agg_hkey () of them, or with packed a hash of their bytes
- *   packed(out): a column is a compressed string
+ *   packed(out): a column is stored (agg_key_column)
  */
 int
 expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, cubquery::agg_key_column * cols,
@@ -4420,16 +4421,30 @@ expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int
 	}
       if (TP_IS_CHAR_TYPE (key->type) && eb_key_string (p, len, col))
 	{
-	  const bool compressed = (col->unpacked_size > 0);
-
 	  col->disk = p;
 	  col->disk_size = len;
 	  col->domain = key->domain;
-	  *packed |= compressed;
+	  *packed |= col->stored;
 	  /* as mht_valhash64 () hashes the string */
-	  col->hash = mht_mixhash64 (MHT2STR_COLL (compressed ? LANG_COLL_BINARY : key->collation,
+	  col->hash = mht_mixhash64 (MHT2STR_COLL (col->stored ? LANG_COLL_BINARY : key->collation,
 						   (unsigned char *) col->str, col->size));
 	  continue;
+	}
+      if (key->type == DB_TYPE_NUMERIC && key->domain->precision > 0)
+	{
+	  const int size = p[0] & 0x7F;
+
+	  if (size > NUMERIC_HEADER_SIZE && size <= NUMERIC_HEADER_SIZE + DB_NUMERIC_BUF_SIZE && size <= len)
+	    {
+	      col->str = col->disk = p;
+	      col->size = size;
+	      col->disk_size = len;
+	      col->domain = key->domain;
+	      col->stored = true;
+	      *packed = true;
+	      col->hash = mht_mixhash64 (MHT2STR_COLL (LANG_COLL_BINARY, (unsigned char *) p, size));
+	      continue;
+	    }
 	}
       col->str = NULL;
       or_init (&buf, (char *) p, len);
@@ -4447,7 +4462,7 @@ expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int
 }
 
 /*
- * expr_batch_key_unpack () - read the compressed strings of a loaded key as values
+ * expr_batch_key_unpack () - read the stored columns of a loaded key as values
  *   return: NO_ERROR, or the error a read raises
  *   plan(in): the plan
  *   cols(in/out): the key's columns
@@ -4464,7 +4479,7 @@ expr_batch_key_unpack (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * 
       cubquery::agg_key_column * col = &cols[k];
       OR_BUF buf;
 
-      if (key->in_cell || col->str == NULL || col->unpacked_size == 0)
+      if (key->in_cell || col->str == NULL || !col->stored)
 	{
 	  continue;
 	}

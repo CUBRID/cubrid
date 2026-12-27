@@ -242,10 +242,10 @@ extern int expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATC
 				   int function, const int *rows, cubxasl::aggregate_accumulator * const *accs,
 				   int cell, int n, int *pos, unsigned char *grown);
 /* The GROUP BY key of row r of the chunk, equal to the values the row path reads, and its hash
- * (qdata_hash_agg_hkey ()).  A string stays in the record; other values that are not in a cell are read.  With a
- * compressed string (packed), the hash is of the bytes until expr_batch_key_unpack () reads it as a value too.  A key
- * that may hold memory of its own (expr_batch_keys_need_clear ()) is cleared after use.  NO_ERROR, or the error a read
- * raises, which leaves nothing to clear. */
+ * (qdata_hash_agg_hkey ()).  A string or a NUMERIC stays in the record; other values that are not in a cell are read.
+ * With a compressed string or a NUMERIC (packed), the hash is of the bytes until expr_batch_key_unpack () reads it as
+ * a value too.  A key that may hold memory of its own (expr_batch_keys_need_clear ()) is cleared after use.  NO_ERROR,
+ * or the error a read raises, which leaves nothing to clear. */
 extern int expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r,
 				cubquery::agg_key_column * cols, unsigned int *hash, bool * packed);
 extern int expr_batch_key_unpack (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * cols, unsigned int *hash);
