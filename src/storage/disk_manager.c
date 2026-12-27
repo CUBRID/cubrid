@@ -3456,7 +3456,8 @@ disk_rv_finish_pending_delete_volume (THREAD_ENTRY * thread_p, VOLID volid)
  * thread_p (in) : thread entry
  *
  * note: a noted volume that boot_Db_parm still has after redo is in use: its deletion was rolled back earlier in the
- *       log. if undo rolls a deletion back, disk_delete_volume_rollback caches the volume again.
+ *       log. if undo rolls a deletion back, the volume stays out of disk cache until undo ends; then
+ *       disk_rv_complete_delete_volume puts it back (disk_delete_volume_rollback).
  */
 void
 disk_rv_exclude_pending_delete_volume (THREAD_ENTRY * thread_p)
@@ -3470,7 +3471,12 @@ disk_rv_exclude_pending_delete_volume (THREAD_ENTRY * thread_p)
     }
 
   /* redo may have changed the heap record */
-  (void) boot_reset_db_parm (thread_p);
+  if (boot_reset_db_parm (thread_p) != NO_ERROR)
+    {
+      /* the copy from before redo may still count the noted volumes, and then they stay in disk cache */
+      _er_log_debug (ARG_FILE_LINE, "disk_rv_exclude_pending_delete_volume: cannot read boot_Db_parm after redo; "
+		     "%d noted volume(s) may stay in disk cache\n", disk_Delvol_pending_count);
+    }
   last_volid = xboot_find_last_permanent (thread_p);
 
   /* the largest id first: a volume leaves the disk cache only as the last permanent one */
