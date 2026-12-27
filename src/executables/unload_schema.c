@@ -4997,11 +4997,12 @@ get_packages (extract_context & ctxt, DB_OBJLIST ** pkg_list, std::vector < unlo
 
   AU_RESTORE (save);
 
-  std::sort (packages.begin (), packages.end (),[](const unload_package & a, const unload_package & b)
-	     {
-	     return a.unique_name < b.unique_name;
-	     }
-  );
+  // *INDENT-OFF*
+  std::sort (packages.begin (), packages.end (), [] (const unload_package & a, const unload_package & b)
+    {
+      return a.unique_name < b.unique_name;
+    });
+  // *INDENT-ON*
 
   return err_count;
 }
