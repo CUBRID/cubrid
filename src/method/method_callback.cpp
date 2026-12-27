@@ -415,7 +415,9 @@ send:
 	     && h->is_in_only_bind () == in_only_bind;
     });
 
-    if (handler != nullptr && handler->is_execute_prepare () && handler->prepare_in_new_session (flag) != NO_ERROR)
+    /* an EXECUTE statement, or a CALL compiled before a stored routine DDL, is compiled again */
+    if (handler != nullptr && (handler->is_execute_prepare () || handler->is_call_before_sp_ddl ())
+	&& handler->prepare_in_new_session (flag) != NO_ERROR)
       {
 	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
 	logddl_set_callback_stmt (handler->get_statement_type (), (char *) sql.c_str (), sql.size (),

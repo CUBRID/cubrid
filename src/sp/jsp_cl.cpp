@@ -126,6 +126,10 @@ static int server_port = -1;
 static int call_cnt = 0;
 static bool is_prepare_call[MAX_CALL_COUNT] = { false, };
 
+/* Counts the stored routine DDL of this client, committed or not.
+ * A CALL compiled at another count may hold the old parameter modes. */
+static unsigned int sp_ddl_version = 0;
+
 static SP_TYPE_ENUM jsp_map_pt_misc_to_sp_type (PT_MISC_TYPE pt_enum);
 static SP_MODE_ENUM jsp_map_pt_misc_to_sp_mode (PT_MISC_TYPE pt_enum);
 static PT_MISC_TYPE jsp_map_sp_type_to_pt_misc (SP_TYPE_ENUM sp_type);
@@ -151,6 +155,28 @@ static int check_execute_authorization (const MOP sp_obj, const DB_AUTH au_type)
 static const char *jsp_pl_call_name (PARSER_CONTEXT *parser, PT_NODE *node);
 
 extern bool ssl_client;
+
+/*
+ * jsp_sp_ddl_version
+ *   return: the count of the stored routine DDL of this client
+ */
+unsigned int
+jsp_sp_ddl_version (void)
+{
+  return sp_ddl_version;
+}
+
+/*
+ * jsp_bump_sp_ddl_version
+ *
+ * Note: called before the change, so a failed or rolled back DDL also counts.
+ *       A handler compiled before it is then only compiled once more.
+ */
+void
+jsp_bump_sp_ddl_version (void)
+{
+  sp_ddl_version++;
+}
 
 /*
  * jsp_is_exist_stored_procedure
@@ -1507,6 +1533,8 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
       return ER_BLOCK_DDL_STMT;
     }
 
+  jsp_bump_sp_ddl_version ();
+
   sp_info.is_system_generated = is_system_generated;
 
   // check PL/CSQL's AUTHID with CURRENT_USER
@@ -1817,6 +1845,8 @@ jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
       return ER_BLOCK_DDL_STMT;
     }
 
+  jsp_bump_sp_ddl_version ();
+
   db_make_null (&user_val);
   db_make_null (&sp_type_val);
   db_make_null (&sp_lang_val);
@@ -2099,6 +2129,8 @@ drop_stored_procedure (const char *name, SP_TYPE_ENUM expected_type, bool allow_
   int err;
   char unique_name[DB_MAX_IDENTIFIER_LENGTH + 1];
   unique_name[0] = '\0';
+
+  jsp_bump_sp_ddl_version ();
 
   AU_SAVE_AND_DISABLE (save);
 

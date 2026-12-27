@@ -27,13 +27,10 @@
 #include "dbtype.h"
 #include "method_query_util.hpp"
 #include "method_schema_info.hpp"
+#include "jsp_cl.h"
 #include "object_primitive.h"
 #include "optimizer.h" /* qo_get_optimization_param, qo_set_optimization_param */
 #include "sp_context_rules.hpp"
-
-/* from jsp_cl.c */
-extern void jsp_set_prepare_call ();
-extern void jsp_unset_prepare_call ();
 
 namespace cubmethod
 {
@@ -101,6 +98,7 @@ namespace cubmethod
     , m_is_occupied (false)
     , m_query_id (-1)
     , m_column_signature (0)
+    , m_sp_ddl_version (0)
     , m_prepare_info ()
     , m_execute_info ()
     , m_prepare_call_info ()
@@ -178,6 +176,17 @@ namespace cubmethod
 			       m_query_result.stmt_id - 1) : NULL;
 
     return statement != NULL && statement->node_type == PT_EXECUTE_PREPARE;
+  }
+
+  /* A CALL checks the modes of its arguments when it is compiled.
+   * After a stored routine DDL the modes may differ, so the compilation is not reused as it is. */
+  bool
+  query_handler::is_call_before_sp_ddl () const
+  {
+    const PT_NODE *statement = (m_is_prepared && m_session != NULL) ? db_get_statement (m_session,
+			       m_query_result.stmt_id - 1) : NULL;
+
+    return statement != NULL && statement->node_type == PT_METHOD_CALL && m_sp_ddl_version != jsp_sp_ddl_version ();
   }
 
   uint64_t
@@ -288,6 +297,7 @@ namespace cubmethod
   {
     m_sql_stmt.assign (sql);
     m_prepare_flag = flag;
+    m_sp_ddl_version = jsp_sp_ddl_version ();
 
     int error = NO_ERROR;
     if (kept != NULL)
