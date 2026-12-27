@@ -1341,6 +1341,12 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
 
   /* Mount the active log and read the log header */
   log_Gl.append.vdes = fileio_mount (thread_p, db_fullname, log_Name_active, LOG_DBLOG_ACTIVE_VOLID, true, false);
+  if (ismedia_crash && log_Gl.append.vdes != NULL_VOLDES && logpb_is_recreate_incomplete (thread_p, log_Gl.append.vdes))
+    {
+      /* Recover from the archives, as without an active log. The file stays mounted, because the lock of the database is
+       * on it: log_recovery_resetlog () makes the new log over it. */
+      log_Gl.append.vdes = NULL_VOLDES;
+    }
   if (log_Gl.append.vdes == NULL_VOLDES)
     {
       if (ismedia_crash != false)

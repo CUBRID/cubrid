@@ -9232,6 +9232,32 @@ logpb_check_stop_at_time (FILEIO_BACKUP_SESSION * session, time_t stop_at, time_
 using namespace std;
 
 /*
+ * logpb_is_same_file - do two path names lead to the same file?
+ *
+ * return: true if they do
+ *
+ *   path1(in): path name of a file
+ *   path2(in): path name of a file
+ *
+ * NOTE: A directory can have more than one name, for instance through a symbolic link.
+ */
+static bool
+logpb_is_same_file (const char *path1, const char *path2)
+{
+#if !defined (WINDOWS)
+  struct stat stat1, stat2;
+
+  if (stat (path1, &stat1) == 0 && stat (path2, &stat2) == 0)
+    {
+      return stat1.st_dev == stat2.st_dev && stat1.st_ino == stat2.st_ino;
+    }
+#endif /* !WINDOWS */
+
+  /* on Windows st_ino does not tell files apart */
+  return util_compare_filepath (path1, path2) == 0;
+}
+
+/*
  * logpb_is_recreate_incomplete - does the header of an active log say that its recreation has not ended?
  *
  * return: true if emergency_patchlog -r made the log and has not ended. false if not, or if there is no header to read
@@ -9378,6 +9404,7 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
   bool error_expected = false;
   bool restore_in_progress = false;	/* true if any vols restored */
   bool is_restore_marked = false;	/* true once the active log is marked as an incomplete restore */
+  bool is_recreate_incomplete = false;	/* true while the active log is one that emergency_patchlog -r did not finish */
   int lgat_vdes = NULL_VOLDES;
   time_t restore_start_time, restore_end_time;
   char time_val[CTIME_MAX];
@@ -9430,6 +9457,8 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 	  LOG_CS_EXIT (thread_p);
 	  goto error;
 	}
+
+      is_recreate_incomplete = logpb_is_recreate_incomplete (thread_p, lgat_vdes);
     }
 
   nopath_name = fileio_get_base_file_name (db_fullname);
@@ -9783,8 +9812,15 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 		  // when an archive exists, always respect it.
 		  // when the active exists and the next archive of it does not, use it to restore.
 		  bool is_backup_log_useful = false;
+		  // the mark is of log_Name_active. the backup may name another path (no -u, and the log has moved): an active
+		  // log there has no mark, and may be the only one with the work after the backup.
+		  bool is_log_marked = (to_volid == LOG_DBLOG_ACTIVE_VOLID && is_recreate_incomplete
+					&& logpb_is_same_file (to_volname, log_Name_active));
+		  bool is_log_missing = (stat (to_volname, &stat_buf) != 0 || is_log_marked);
+		  // to_volname can be a symbolic link to the log with the mark: a rename to it would replace the link.
+		  const char *new_log_name = is_log_marked ? log_Name_active : to_volname;
 
-		  if (stat (to_volname, &stat_buf) != 0 && stat (tmp_logfiles_from_backup, &stat_buf) == 0)
+		  if (is_log_missing && stat (tmp_logfiles_from_backup, &stat_buf) == 0)
 		    {
 		      is_backup_log_useful = true;
 
@@ -9830,7 +9866,15 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 			  lgat_vdes = NULL_VOLDES;
 			}
 
-		      os_rename_file (tmp_logfiles_from_backup, to_volname);
+		      if (os_rename_file (tmp_logfiles_from_backup, new_log_name) != 0)
+			{
+			  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_RENAME_FAIL, 2,
+					       tmp_logfiles_from_backup, new_log_name);
+			  error_code = ER_IO_RENAME_FAIL;
+			  success = ER_FAILED;
+			  LOG_CS_EXIT (thread_p);
+			  goto error;
+			}
 
 		      if (to_volid == LOG_DBLOG_ACTIVE_VOLID)
 			{
@@ -9845,6 +9889,12 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 					    "logpb_restore: could not lock %s; restore continues unlocked\n",
 					    to_volname);
 			      er_clear ();
+			    }
+			  if (is_recreate_incomplete)
+			    {
+			      /* log_Gl.append.vdes was of the log that the one of the backup has just replaced */
+			      log_Gl.append.vdes = lgat_vdes;
+			      is_recreate_incomplete = false;
 			    }
 			}
 		    }
