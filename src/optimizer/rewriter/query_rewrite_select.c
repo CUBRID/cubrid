@@ -8309,40 +8309,6 @@ qo_select_ignores_input_order (PARSER_CONTEXT * parser, PT_NODE * select, bool i
 }
 
 /*
- * qo_has_hidden_column_not_for_order_by () - whether a hidden column of a query is not a key of its ORDER BY
- *   return: true if a hidden column serves something else, such as an analytic function
- *   parser(in):
- *   query(in):
- */
-static bool
-qo_has_hidden_column_not_for_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
-{
-  PT_NODE *col, *order;
-  int pos;
-
-  for (col = pt_get_select_list (parser, query), pos = 1; col != NULL; col = col->next, pos++)
-    {
-      if (!col->flag.is_hidden_column)
-	{
-	  continue;
-	}
-      for (order = query->info.query.order_by; order != NULL; order = order->next)
-	{
-	  if (order->node_type == PT_SORT_SPEC && order->info.sort_spec.pos_descr.pos_no == pos)
-	    {
-	      break;
-	    }
-	}
-      if (order == NULL)
-	{
-	  return true;
-	}
-    }
-
-  return false;
-}
-
-/*
  * qo_remove_unobservable_derived_order_by () - remove the ORDER BY of the derived tables of a SELECT whose result
  *						 does not depend on the order of the rows they hand over
  *   return: void
@@ -8387,9 +8353,9 @@ qo_remove_unobservable_derived_order_by (PARSER_CONTEXT * parser, PT_NODE * sele
 	  continue;
 	}
 
-      /* its ORDER BY can choose the index, and so the order, its rows are read by. pt_try_remove_order_by () drops
-       * every hidden column. */
-      if (qo_uses_input_order (parser, derived) || qo_has_hidden_column_not_for_order_by (parser, derived))
+      /* its ORDER BY can choose the index, and so the order, its rows are read by. An analytic function also needs its
+       * hidden sort keys, which pt_try_remove_order_by () drops. */
+      if (qo_uses_input_order (parser, derived))
 	{
 	  continue;
 	}
