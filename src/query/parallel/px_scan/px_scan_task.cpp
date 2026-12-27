@@ -707,7 +707,10 @@ namespace parallel_scan
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
 	/* as the row loop: a failing write () moves its error out and raises the interrupt itself */
-	(void) self->m_result_handler->write (thread_p, self->m_xasl->outptr_list);
+	if (!self->m_result_handler->write (thread_p, self->m_xasl->outptr_list))
+	  {
+	    return ER_FAILED;
+	  }
       }
     return NO_ERROR;
   }
@@ -909,7 +912,12 @@ namespace parallel_scan
       {
 	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
 	  {
-	    result_handler_p->write (&thread_ref, m_xasl->outptr_list);
+	    /* a failing write () moves its error out and raises the interrupt itself */
+	    if (!result_handler_p->write (&thread_ref, m_xasl->outptr_list))
+	      {
+		stop = true;
+		return S_ERROR;
+	      }
 	  }
 	else if constexpr (result_type == RESULT_TYPE::BUILDVALUE_OPT)
 	  {
@@ -1046,7 +1054,11 @@ namespace parallel_scan
 	  {
 	    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
 	      {
-		result_handler_p->write (&thread_ref, m_xasl->outptr_list);
+		if (!result_handler_p->write (&thread_ref, m_xasl->outptr_list))
+		  {
+		    stop = true;
+		    return S_ERROR;
+		  }
 	      }
 	    else if constexpr (result_type == RESULT_TYPE::BUILDVALUE_OPT)
 	      {
@@ -1068,7 +1080,11 @@ namespace parallel_scan
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
-	result_handler_p->write (&thread_ref, m_xasl->val_list);
+	if (!result_handler_p->write (&thread_ref, m_xasl->val_list))
+	  {
+	    stop = true;
+	    return S_ERROR;
+	  }
       }
 
     qexec_clear_scan_all_lists (&thread_ref, m_xasl);
