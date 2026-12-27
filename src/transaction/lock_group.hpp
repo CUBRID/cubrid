@@ -121,6 +121,7 @@ class lock_group
     void wakes (const THREAD_ENTRY *thread_p, bool interrupted);
     void wait_for_guest ();
     bool keep_interrupt ();
+    void clear_interrupt (THREAD_ENTRY *thread_p);
     int step_out (THREAD_ENTRY *thread_p);
     void step_back (THREAD_ENTRY *thread_p, int depth);
 

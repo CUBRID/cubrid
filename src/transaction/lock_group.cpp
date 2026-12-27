@@ -339,6 +339,24 @@ lock_group::keep_interrupt ()
 }
 
 /*
+ * clear_interrupt () - the interrupt is answered while an outer section may be open: its mark goes with it, or each
+ *			lock request of the transaction would be refused until that section closes
+ *
+ * Note: the mark of an abort stays, for the detector to wake the siblings with (holds_interrupt ()).
+ */
+void
+lock_group::clear_interrupt (THREAD_ENTRY *thread_p)
+{
+  pthread_mutex_lock (&m_mutex);
+  if (abort_reason () != ER_LK_UNILATERALLY_ABORTED)
+    {
+      m_interrupted.store (false, std::memory_order_release);
+    }
+  logtb_set_tran_index_interrupt (thread_p, m_tran_index, false);
+  pthread_mutex_unlock (&m_mutex);
+}
+
+/*
  * the owner wakes to the transaction's state only once the guest has left. This wait closes no cycle: the guest never
  * waits for the owner, and the only page it may fix in here, the root class heap page it reads for a lock timeout
  * message (lock_set_error_for_timeout ()), it reads with a read latch released before it returns; the owner holds no
@@ -1010,6 +1028,22 @@ lock_group_keep_interrupt (int tran_index)
 #else /* SERVER_MODE */
   return false;
 #endif /* SERVER_MODE */
+}
+
+/*
+ * lock_group_clear_interrupt () - clear the transaction's interrupt and what its open section keeps of it
+ */
+void
+lock_group_clear_interrupt (THREAD_ENTRY *thread_p, int tran_index)
+{
+#if defined (SERVER_MODE)
+  if (tran_index > LOG_SYSTEM_TRAN_INDEX)
+    {
+      lock_get_tran_group (tran_index)->clear_interrupt (thread_p);
+      return;
+    }
+#endif /* SERVER_MODE */
+  logtb_set_tran_index_interrupt (thread_p, tran_index, false);
 }
 
 /*

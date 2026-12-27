@@ -29681,7 +29681,7 @@ query_error:
 	   * A statement of a function that runs while a parallel section of its caller is open leaves it set for the
 	   * threads of the section, and only this thread's checks are off.
 	   */
-	  if (lock_group_keep_interrupt (LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
+	  if (lock_group_has_open_section (LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
 	    {
 	      check_interrupt = logtb_set_check_interrupt (thread_p, false);
 	    }

@@ -21,8 +21,7 @@
 
 #include "px_query_executor.hpp"
 #include "error_manager.h"
-#include "lock_manager.h"		/* lock_group_keep_interrupt */
-#include "log_impl.h"			/* logtb_set_tran_index_interrupt */
+#include "lock_manager.h"		/* lock_group_has_open_section, lock_group_clear_interrupt */
 #include "xasl.h"
 #include "xasl_cache.h"
 #include "xasl_iteration.hpp"
@@ -106,7 +105,7 @@ namespace parallel_query_execute
 	  {
 	    /* a CTE or late child executor raised a px-internal error without the root's run_jobs () clearing
 	     * the tran/pl_session interrupt: clear it, as in step 6 of run_jobs () */
-	    logtb_set_tran_index_interrupt (m_root_thread_p, m_root_thread_p->tran_index, false);
+	    lock_group_clear_interrupt (m_root_thread_p, m_root_thread_p->tran_index);
 	    session_clear_pl_session_interrupt (m_root_thread_p);
 	  }
 	m_job_execution_queue->push_last();
@@ -266,9 +265,9 @@ namespace parallel_query_execute
 	      }
 	    /* an error of a job raised the interrupt for the other jobs, which are done. A cancel stays set while an outer
 	     * section is open, as in task_manager::clear_interrupt () */
-	    if (m_is_root_executor && (found_error || !lock_group_keep_interrupt (thread_p->tran_index)))
+	    if (m_is_root_executor && (found_error || !lock_group_has_open_section (thread_p->tran_index)))
 	      {
-		logtb_set_tran_index_interrupt (thread_p, thread_p->tran_index, false);
+		lock_group_clear_interrupt (thread_p, thread_p->tran_index);
 	      }
 	    err_code = ER_FAILED;
 	  }
