@@ -30,6 +30,7 @@
 
 package com.cubrid.plcsql.compiler.ast;
 
+import com.cubrid.plcsql.compiler.antlrgen.PlcParser.Default_value_partContext;
 import com.cubrid.plcsql.compiler.serverapi.ServerConstants;
 import com.cubrid.plcsql.compiler.visitor.AstVisitor;
 import org.antlr.v4.runtime.ParserRuleContext;
@@ -105,8 +106,16 @@ public class DeclParamIn extends DeclParam {
         }
 
         // the text as written, which the server parses and evaluates as an SQL expression
-        // (getText () would join the tokens without the spaces between them)
+        // (getText () would join the tokens without the spaces between them). A parenthesized
+        // DEFAULT is visited as the expression in the parentheses (see visitParen_exp), but the
+        // parentheses are a part of it: the server evaluates it at each call only with them.
         ParserRuleContext c = defaultVal.ctx;
+        for (ParserRuleContext p = c; p != null; p = p.getParent()) {
+            if (p.getParent() instanceof Default_value_partContext) {
+                c = p;
+                break;
+            }
+        }
         return c.start
                 .getInputStream()
                 .getText(Interval.of(c.start.getStartIndex(), c.stop.getStopIndex()));

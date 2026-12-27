@@ -72,6 +72,14 @@ public class CatalogClassLoaderRelay extends ClassLoader {
                 || mainClassName.startsWith("Pckg_"));
 
         String className = JavaCodeWriter.JAVA_PKG_OF_GENERATED + "." + mainClassName;
+
+        // Every call of a routine comes here. The class loader of the current compileId, once
+        // put, is found without the lock (CBRD-28853).
+        CatalogClassLoader loaded = unitClassLoaders.get(mainClassName);
+        if (loaded != null && compileId.equals(loaded.codeSet.compileId)) {
+            return loaded.findClass(className);
+        }
+
         synchronized (getClassLoadingLock(className)) {
             CatalogClassLoader classLoader = unitClassLoaders.get(mainClassName);
             if (classLoader == null || !compileId.equals(classLoader.codeSet.compileId)) {
@@ -96,6 +104,13 @@ public class CatalogClassLoaderRelay extends ClassLoader {
             throws ClassNotFoundException {
 
         String className = JavaCodeWriter.JAVA_PKG_OF_GENERATED + "." + mainClassName;
+
+        // Every direct call comes here: found without the lock, as in findClassWithCompileId()
+        CatalogClassLoader loaded = unitClassLoaders.get(mainClassName);
+        if (loaded != null && (compileId.isEmpty() || compileId.equals(loaded.codeSet.compileId))) {
+            return loaded.findClass(className);
+        }
+
         synchronized (getClassLoadingLock(className)) {
             // An empty compileId means it could not be read (see get_routine_compile_id () on the
             // client), and then the loaded class, if any, is used.

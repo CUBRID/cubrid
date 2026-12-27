@@ -239,7 +239,9 @@ function do_unloaddb ()
 	local unloaddb_log=$prefix"_unloaddb.log"
 	local current_dir=$(pwd)
 	local file=$log_prefix".files"
-	local unloaddb_opts="$user $pass --output-prefix=$prefix -d --input-class-only"
+	# One thread per process, as before unloaddb took its thread count from the CPUs when
+	# --thread-count is not given: the processes run at once, so each would take the CPUs as its own.
+	local unloaddb_opts="$user $pass --output-prefix=$prefix -d --input-class-only --thread-count=1"
 	local opts="$user $pass -s "
 	local do_schema_unload=0
 	local do_data_unload=0

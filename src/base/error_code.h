@@ -1813,7 +1813,7 @@
 
 #define ER_LDR_CORRUPTED_BINARY_RECORD              -1403
 
-#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404
+#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404	/* not used */
 
 #define ER_SP_TCL_DDL_IN_QUERY                      -1405
 #define ER_SP_TCL_DDL_IN_TRIGGER                    -1406
@@ -1841,7 +1841,7 @@
 #define ER_LOG_RESTORE_INCOMPLETE                   -1423
 #define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
 #define ER_VACUUM_OOS_RECLAIM_DEFERRED              -1425
-#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426
+#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426	/* not used */
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
 
@@ -1876,26 +1876,28 @@
 #define ER_LOG_2PC_FORGET_AMBIGUOUS                 -1453
 #define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1454
 
-#define ER_PKG_ALREADY_EXIST                        -1455
-#define ER_PKG_BODY_ALREADY_EXIST                   -1456
-#define ER_PKG_NOT_EXIST                            -1457
-#define ER_PKG_BODY_NOT_EXIST                       -1458
-#define ER_PKG_COMPILE_ERROR                        -1459
-#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1460
-#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1461
-#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1462
-#define ER_PKG_DUPLICATE_NAME                       -1463
+#define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1455
 
-#define ER_SP_NOT_EXIST_2                           -1464
+#define ER_PKG_ALREADY_EXIST                        -1456
+#define ER_PKG_BODY_ALREADY_EXIST                   -1457
+#define ER_PKG_NOT_EXIST                            -1458
+#define ER_PKG_BODY_NOT_EXIST                       -1459
+#define ER_PKG_COMPILE_ERROR                        -1460
+#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1461
+#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1462
+#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1463
+#define ER_PKG_DUPLICATE_NAME                       -1464
 
-#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1465
-#define ER_SP_AMBIGUOUS_NAME                        -1466
-#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1467
-#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1468
+#define ER_SP_NOT_EXIST_2                           -1465
 
-#define ER_SP_EXECUTE_AUTH_FAILURE                  -1469
+#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1466
+#define ER_SP_AMBIGUOUS_NAME                        -1467
+#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1468
+#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1469
 
-#define ER_LAST_ERROR                               -1470
+#define ER_SP_EXECUTE_AUTH_FAILURE                  -1470
+
+#define ER_LAST_ERROR                               -1471
 
 /*
  * CAUTION!

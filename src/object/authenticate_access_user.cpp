@@ -978,6 +978,9 @@ au_compute_groups (MOP member, const char *name)
 	}
     }
 
+  /* the groups of the users changed, so their privileges are computed again */
+  au_reset_authorization_caches ();
+
 ret:
   if (result)
     {
@@ -1524,6 +1527,8 @@ au_drop_user (MOP user)
   if (error == NO_ERROR)
     {
       Au_cache.remove_user_cache (user);
+      /* the members lost the privileges of the dropped user */
+      au_reset_authorization_caches ();
     }
 
 error:

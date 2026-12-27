@@ -901,8 +901,7 @@ au_revoke_proc_or_pkg (DB_OBJECT_TYPE obj_type, MOP user, MOP obj_mop, DB_AUTH t
 		       * to make sure we recalculate it the next time
 		       * it is referenced
 		       */
-		      // TODO: CBRD-24912
-		      // reset_cache_for_user_and_proc_or_pkg (obj_mop);
+		      Au_cache.reset_cache_for_user_and_proc_or_pkg (obj_mop);
 
 #if defined(SA_MODE)
 		      if (catcls_Enable == true)

@@ -338,7 +338,6 @@ extern void stats_log_update_progress (MOP classop, int phase, int state, int se
 				       INT64 run_start_msec, int error);
 
 extern int btree_add_index (BTID * btid, TP_DOMAIN * key_type, OID * class_oid, int attr_id, int unique_pk);
-extern void btree_set_no_logging_index (bool no_logging_index);
 extern int btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * class_oids, int n_classes,
 			     int n_attrs, int *attr_ids, int *attrs_prefix_length, HFID * hfids, int unique_pk,
 			     int not_null_flag, OID * fk_refcls_oid, BTID * fk_refcls_pk_btid, const char *fk_name,
@@ -534,6 +533,9 @@ extern int internal_lob_read_from_open (const char *locator, int locator_len, IN
 					int flags, INT64 * handle, char *buf, int *nread, int *reply_flags);
 extern int internal_lob_read_from_read (INT64 handle, char *buf, int max, int flags, int *nread, int *reply_flags);
 extern int internal_lob_read_from_release (INT64 handle);
+/* small internal LOB values read whole, many in one request and with no stream */
+extern int internal_lob_read_values (int count, const char *const *locators, const int *locator_lens, char **contents,
+				     int *sizes);
 
 /* who may use an internal LOB locator: one the server sent this client, or one whose table the user may read */
 extern void internal_lob_locator_note_issued (const char *locator, int size);

@@ -1204,6 +1204,15 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
       return false;
     }
 
+  if (reader.total_rows () > 0 && reader.null_frequency () < 1.0 && reader.mcv_count () == 0
+      && reader.bucket_count () == 0)
+    {
+      /* the column has non-null rows but the blob holds no value of them: every one was too long to be sampled
+       * (HISTOGRAM_MAX_SAMPLE_VALUE_BYTES). It tells nothing about the values, so the caller takes the estimate it
+       * takes for a column without a histogram. */
+      return false;
+    }
+
   return true;
 }
 

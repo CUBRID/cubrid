@@ -1712,6 +1712,16 @@ tran_set_schema_changed (void)
 }
 
 /*
+ * tran_has_schema_changed () - whether the transaction has changed a class, even if a partial rollback undid the change
+ *   return: true if it has
+ */
+bool
+tran_has_schema_changed (void)
+{
+  return tm_Tran_has_schema_change;
+}
+
+/*
  * tran_count_schema_undo () - count a rollback of the transaction if it may have undone a change of a class
  *   return: void
  */

@@ -1557,7 +1557,6 @@ $ LOADDB
 
 1425 Vacuum 이 heap 파일 %1$d|%2$d 의 UPDATE 가 버린 OOS chain 을 끝까지 회수하지 못했습니다(OOS 파일 %3$d|%4$d, 오류 %5$d). 남은 부분은 현재 로그 블록을 다시 실행할 때 회수합니다.
 
-$ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십시오.
 1426 이 백업과 로그 체인은 loaddb의 no-logging 인덱스 빌드 구간을 포함하여 그 지점을 넘어 재생할 수 없습니다. loaddb 이후에 받은 백업으로 복구하거나, 그 이전 시점까지만(-d) 복구하십시오. 데이터베이스 %1$s의 복구는 데이터베이스를 바꾸기 전에 멈췄습니다(barrier 레코드 LSA = %2$s).
 
 1427 힙 파일 %1$d|%2$d(헤더 페이지 %3$d)의 bestspace 맵: 페이지 %5$d장 중 %4$d장 낮게 기록, %6$d장 누락, %7$d장 미검증%8$s.
@@ -1609,26 +1608,28 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 
 1454 고정 길이 컬럼만으로 모든 레코드가 최소 %2$d 바이트가 되어 최대 레코드 크기(%3$d 바이트)를 넘으므로 클래스 %1$s 를 정의할 수 없습니다. 레코드는 한 페이지에 들어가야 하며, 고정 길이 컬럼은 NULL이어도 전체 크기를 차지하고 out-of-row 저장소(OOS)로 옮길 수 없습니다. 고정 길이 컬럼의 크기나 개수를 줄이십시오.
 
-1455 패키지 '%1$s' 가 이미 존재합니다.
-1456 패키지 바디 '%1$s' 가 이미 존재합니다.
-1457 패키지 '%1$s' 가 존재하지 않습니다.
-1458 패키지 바디 '%1$s' 가 존재하지 않습니다.
-1459 Package compile error: %1$s
-1460 소유자나 DBA 그룹의 멤버만이 대상 패키지를 %1$s할 수 있습니다.
-1461 시스템 생성 패키지는 삭제(drop)할 수 없습니다.
-1462 패키지 프로시저의 고유 이름은 255바이트보다 짧아야 합니다.
-1463 이름 목록에 중복된 패키지 이름 '%1$s'이(가) 있습니다.
+1455 "%1$s"의 저장된 DEFAULT 식을 복원할 수 없습니다.
 
-1464 저장 %1$s '%2$s'나 패키지 %3$s '%4$s'가 존재하지 않습니다.
+1456 패키지 '%1$s' 가 이미 존재합니다.
+1457 패키지 바디 '%1$s' 가 이미 존재합니다.
+1458 패키지 '%1$s' 가 존재하지 않습니다.
+1459 패키지 바디 '%1$s' 가 존재하지 않습니다.
+1460 Package compile error: %1$s
+1461 소유자나 DBA 그룹의 멤버만이 대상 패키지를 %1$s할 수 있습니다.
+1462 시스템 생성 패키지는 삭제(drop)할 수 없습니다.
+1463 패키지 프로시저의 고유 이름은 255바이트보다 짧아야 합니다.
+1464 이름 목록에 중복된 패키지 이름 '%1$s'이(가) 있습니다.
 
-1465 패키지 루틴 '%2$s'에는 %1$s을(를) 적용할 수 없습니다.
-1466 모호함: '%1$s'은(는) <user>.<name> 형식과 <package>.<name> 형식에 모두 해당합니다.
-1467 시스템 생성 패키지나 그 패키지 바디는 생성할 수 없습니다.
-1468 시스템 생성 패키지는 변경(alter)할 수 없습니다.
+1465 저장 %1$s '%2$s'나 패키지 %3$s '%4$s'가 존재하지 않습니다.
 
-1469 %1$s '%2$s'에 대한 EXECUTE 권한이 없습니다.
+1466 패키지 루틴 '%2$s'에는 %1$s을(를) 적용할 수 없습니다.
+1467 모호함: '%1$s'은(는) <user>.<name> 형식과 <package>.<name> 형식에 모두 해당합니다.
+1468 시스템 생성 패키지나 그 패키지 바디는 생성할 수 없습니다.
+1469 시스템 생성 패키지는 변경(alter)할 수 없습니다.
 
-1470 마지막 에러
+1470 %1$s '%2$s'에 대한 EXECUTE 권한이 없습니다.
+
+1471 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -1798,9 +1799,10 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 140 FILL_FACTOR 인자 값은 %1$d에서 %2$d까지 허용됩니다.
 141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
 142 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
-143 잘못된 형식의 create package 구문입니다.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
-144 END 와 짝이 맞는 BEGIN, IF, LOOP, CASE 가 없습니다.
-145 잘못된 형식의 create package body 구문입니다.\n  CREATE [OR REPLACE] PACKAGE BODY [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>]
+143 PARALLEL n은 오프라인 인덱스 빌드에만 쓸 수 있습니다. 온라인 인덱스에는 WITH ONLINE PARALLEL n을 사용하십시오.
+144 잘못된 형식의 create package 구문입니다.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
+145 END 와 짝이 맞는 BEGIN, IF, LOOP, CASE 가 없습니다.
+146 잘못된 형식의 create package body 구문입니다.\n  CREATE [OR REPLACE] PACKAGE BODY [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>]
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다
@@ -2029,7 +2031,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 224 INDEX NONE 절에서는 KEYLIMIT을 사용할 수 없습니다.
 225 이 구문에서는 세션 변수를 사용할 수 없습니다.
 226 '%1$s'와 '%2$s'의 인덱스 힌트가 충돌합니다.
-227 DEFAULT 절에 '%1$s' 함수를 사용할 수 없습니다.
+227 DEFAULT 절에 '%1$s'을(를) 사용할 수 없습니다.
 228 derived table을 업데이트할 수 없습니다.
 229 같은 문장에서 클래스 애트리뷰트와 인스턴스 애트리뷰트를 함께 업데이트할 수 없습니다.
 230 가상 클래스 계층을 업데이트할 수 없습니다.
@@ -2135,7 +2137,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 328 오직 후행 기본 인수만 허용합니다: '%1$s' 에서 유효하지 않음.
 329 %1$s에 대해 GRANT 옵션을 부여할 수 없습니다.
 
-330 저장 프로시저/함수 인자 디폴트 값의 문자열 표현은 %1$d자를 넘을 수 없습니다.
+330 디폴트 값의 문자열 표현은 %1$d자를 넘을 수 없습니다.
 331 Static SQL에 사용된 호스트 표현식은 변수나 레코드 필드이어야 합니다: '%1$s'.
 332 Stored Procedure는 CALL 문에서만 호출할 수 있습니다.
 333 Stored Procedure를 호출하는 CALL 문은 INTO 절을 가질 수 없습니다.
@@ -2161,9 +2163,10 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 352 sensitivity label에 "%2$s"의 컬럼 "%1$s"이(가) 두 번 이상 지정되었습니다.
 353 CLOB 리터럴은 1GiB를 넘을 수 없습니다. 1GiB를 넘는 값은 CLOB_FROM_FILE 또는 CFILE_TO_CLOB으로 넣을 수 있습니다(최대 4GiB).
 354 BLOB 리터럴은 128MiB를 넘을 수 없습니다. 128MiB를 넘는 값은 BLOB_FROM_FILE 또는 BFILE_TO_BLOB으로 넣을 수 있습니다(최대 4GiB).
+355 유효하지 않은 DEFAULT 절: 괄호 없는 식은 DDL 시점의 값으로 저장되므로 '%1$s'을(를) 쓸 수 없습니다. 매번 평가하려면 식을 괄호로 감싸십시오. 예: DEFAULT (...).
 
-355 패키지 "%1$s"이(가) 존재하지 않습니다.
-356 잘못된 %1$s 이름 "%2$s".\n  시스템 클래스/뷰 이름은 %1$s 이름이 될 수 없습니다.
+356 패키지 "%1$s"이(가) 존재하지 않습니다.
+357 잘못된 %1$s 이름 "%2$s".\n  시스템 클래스/뷰 이름은 %1$s 이름이 될 수 없습니다.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME
@@ -2457,8 +2460,6 @@ $set 16 MSGCAT_SET_LOG
 29 COMMENT: 보관 로그 %1$s는 로그 페이지 %2$lld 이전까지만 포함되어 HA 유틸리티에서 더 이상 사용되지 않습니다.
 30 보관 로그의 개수가 허용 최대치를 초과했습니다.
 
-$ 31은 MSGCAT_SET_ERROR 1426의 앞 두 문장과 같습니다. 함께 바꾸십시오.
-31 이 백업과 로그 체인은 loaddb의 no-logging 인덱스 빌드 구간을 포함하여 그 지점을 넘어 재생할 수 없습니다. loaddb 이후에 받은 백업으로 복구하거나, 그 이전 시점까지만(-d) 복구하십시오.
 32 데이터베이스를 복구하는 도중, 어느 백업 레벨에도 없는 페이지를 포맷하다가 에러가 발생하였습니다\n\
    Database Volume: %1$s\n\
     Database Volid: %2$d\n\
