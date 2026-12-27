@@ -492,6 +492,13 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, bool n
       goto invalid;
     }
 
+  if (need_base_dir && es_base_dir[0] == '\0' && !IS_ABS_PATH (path))
+    {
+      /* the path would lead to the root directory, for DBA too and whatever its name is */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, path);
+      return ER_ES_INVALID_PATH;
+    }
+
   for (p = path; *p != '\0'; p = (*e == '\0') ? e : e + 1)
     {
       for (e = p; *e != '\0' && !IS_PATH_SEPARATOR (*e); e++)
@@ -517,12 +524,6 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, bool n
 
   if (!IS_ABS_PATH (path))
     {
-      if (need_base_dir && es_base_dir[0] == '\0')
-	{
-	  /* the path would lead to the root directory, for DBA too */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, path);
-	  return ER_ES_INVALID_PATH;
-	}
       /* es_make_abs_path cuts a longer path at PATH_MAX, and what is left may name another file */
       if (strlen (es_base_dir) + 1 + strlen (path) >= PATH_MAX)
 	{
