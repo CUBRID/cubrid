@@ -54,6 +54,7 @@
 #define WORKMEM_MIN_TARGET_BYTES    ((size_t) 32U * 1024U * 1024U)	/* 32 MiB minimum target */
 #define WORKMEM_SET_USED_BATCH      ((int64_t) 4096)	/* flush delta to global/account atomics per 4 KiB */
 #define WORKMEM_MIN_RESERVE_STEP	((size_t) 256U * 1024U)
+#define WORKMEM_BOUND_ROUNDS	8	/* of one maker of the bound */
 #define WORKMEM_BOUND_UNTUN_DRIFT   ((int64_t) 1U * 1024U * 1024U)	/* recompute bound on 1 MiB untunable drift */
 
 /* Read-mostly configuration (packed into one 64B cache line) */
@@ -82,12 +83,13 @@ struct alignas (64) wm_bound_line
   size_t global_bound;
   int64_t last_active;
   int64_t last_untunable;
+  alignas (64) int64_t marks;	/* who makes the bound, and who came meanwhile */
 };
 
 /* one change of the parameters is applied at a time, so that the last one stays */
 static pthread_mutex_t g_wm_config_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static wm_bound_line g_wm_bound = { 256ULL * 1024ULL * 1024ULL, 0, 0 };
+static wm_bound_line g_wm_bound = { 256ULL * 1024ULL * 1024ULL, 0, 0, 0 };
 
 /* How often and how long threads slept for the memory they took near the limit. */
 static uint64_t g_wm_sleeps = 0;
@@ -156,7 +158,7 @@ static void
 workmem_maybe_recompute_bound (int64_t active, int64_t untunable, bool force)
 {
   size_t target = __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
-  if (!force)
+  if (!force && __atomic_load_n (&g_wm_bound.marks, __ATOMIC_SEQ_CST) == 0)
     {
       int64_t prev_a = __atomic_load_n (&g_wm_bound.last_active, __ATOMIC_RELAXED);
       int64_t prev_u = __atomic_load_n (&g_wm_bound.last_untunable, __ATOMIC_RELAXED);
@@ -178,12 +180,30 @@ workmem_maybe_recompute_bound (int64_t active, int64_t untunable, bool force)
 	}
     }
 
-  size_t auto_target = (untunable >= 0 && target > (size_t) untunable) ? (target - (size_t) untunable) : 0;
-  int64_t nactive = (active > 0) ? active : 1;
-  size_t bound = (auto_target > 0) ? (auto_target / (size_t) nactive) : 0;
-  __atomic_store_n (&g_wm_bound.last_active, active, __ATOMIC_RELAXED);
-  __atomic_store_n (&g_wm_bound.last_untunable, untunable, __ATOMIC_RELAXED);
-  __atomic_store_n (&g_wm_bound.global_bound, bound, __ATOMIC_RELEASE);
+  /* One thread at a time makes the bound, else one that comes late would put an older one over it. A later thread leaves a mark
+   * and goes on; the owner cannot leave when a mark has come, and looks again. After some rounds it leaves last_active without a
+   * meaning, so that the next call makes the bound. */
+  int64_t marks = __atomic_add_fetch (&g_wm_bound.marks, 1, __ATOMIC_SEQ_CST);
+  if (marks != 1)
+    {
+      return;
+    }
+  for (int round = 0; round < WORKMEM_BOUND_ROUNDS; round++)
+    {
+      target = __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_SEQ_CST);
+      active = __atomic_load_n (&g_wm_grant.active_workareas, __ATOMIC_SEQ_CST);
+      untunable = workmem_get_non_workarea_untunable_bytes ();
+      size_t auto_target = (target > (size_t) untunable) ? (target - (size_t) untunable) : 0;
+      __atomic_store_n (&g_wm_bound.last_active, active, __ATOMIC_RELAXED);
+      __atomic_store_n (&g_wm_bound.last_untunable, untunable, __ATOMIC_RELAXED);
+      __atomic_store_n (&g_wm_bound.global_bound, auto_target / (size_t) MAX (active, 1), __ATOMIC_RELEASE);
+      if (__atomic_compare_exchange_n (&g_wm_bound.marks, &marks, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+	{
+	  return;
+	}
+    }
+  __atomic_store_n (&g_wm_bound.last_active, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n (&g_wm_bound.marks, 0, __ATOMIC_SEQ_CST);
 }
 
 static void
@@ -401,7 +421,7 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, bool reserve_a
       return op_max_bytes;
     }
 
-  int64_t n_new = __atomic_fetch_add (&g_wm_grant.active_workareas, 1, __ATOMIC_RELAXED) + 1;
+  int64_t n_new = __atomic_fetch_add (&g_wm_grant.active_workareas, 1, __ATOMIC_SEQ_CST) + 1;
   int64_t untunable = workmem_get_non_workarea_untunable_bytes ();
   size_t auto_target = (untunable >= 0 && target > (size_t) untunable) ? (target - (size_t) untunable) : 0;
   size_t b = manual ? op_max_bytes : (auto_target > 0) ? (auto_target / (size_t) n_new) : floor_bytes;
@@ -549,7 +569,7 @@ workmem_area_finish_growth (workmem_area_t * area)
       __atomic_store_n (&area->reserved_bytes, used, __ATOMIC_RELEASE);
       workmem_unreserve (reserved - used);
     }
-  int64_t n_after = __atomic_fetch_sub (&g_wm_grant.active_workareas, 1, __ATOMIC_RELAXED) - 1;
+  int64_t n_after = __atomic_fetch_sub (&g_wm_grant.active_workareas, 1, __ATOMIC_SEQ_CST) - 1;
   assert (n_after >= 0);
   workmem_maybe_recompute_bound (n_after, workmem_get_non_workarea_untunable_bytes (), false);
 }
@@ -691,7 +711,7 @@ workmem_area_release (workmem_area_t * area)
 
   if (area->counted)
     {
-      int64_t n_after = __atomic_fetch_sub (&g_wm_grant.active_workareas, area->growing ? 1 : 0, __ATOMIC_RELAXED)
+      int64_t n_after = __atomic_fetch_sub (&g_wm_grant.active_workareas, area->growing ? 1 : 0, __ATOMIC_SEQ_CST)
 	- (area->growing ? 1 : 0);
       workmem_unreserve (__atomic_load_n (&area->reserved_bytes, __ATOMIC_ACQUIRE));
       workmem_maybe_recompute_bound ((n_after > 0) ? n_after : 0, workmem_get_non_workarea_untunable_bytes (), false);
