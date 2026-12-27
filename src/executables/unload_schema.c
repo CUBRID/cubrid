@@ -4999,7 +4999,8 @@ get_packages (extract_context & ctxt, DB_OBJLIST ** pkg_list, std::vector < unlo
 
   std::sort (packages.begin (), packages.end (),[](const unload_package & a, const unload_package & b)
 	     {
-	     return a.unique_name < b.unique_name;}
+	     return a.unique_name < b.unique_name;
+	     }
   );
 
   return err_count;
@@ -6090,16 +6091,14 @@ extract_package_file (extract_context & ctxt, const char *suffix, int (*emit) (e
   char output_schema_info[PATH_MAX * 2] = { '\0' };
 
   if (create_filename
-      (ctxt.output_dirname, ctxt.output_prefix, SCHEMA_NAME, suffix, output_filename,
-       sizeof (output_filename)) != 0)
+      (ctxt.output_dirname, ctxt.output_prefix, SCHEMA_NAME, suffix, output_filename, sizeof (output_filename)) != 0)
     {
       util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
       return ER_FAILED;
     }
 
   if (snprintf
-      (output_schema_info, sizeof (output_schema_info) - 1, "%s%s%s", ctxt.output_prefix, SCHEMA_NAME,
-       suffix) > 0)
+      (output_schema_info, sizeof (output_schema_info) - 1, "%s%s%s", ctxt.output_prefix, SCHEMA_NAME, suffix) > 0)
     {
       ctxt.schema_file_list.push_back (output_schema_info);
     }

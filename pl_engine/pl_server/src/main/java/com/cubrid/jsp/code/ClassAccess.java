@@ -171,8 +171,8 @@ public class ClassAccess {
         }
     }
 
-    private static byte[] getObjectCodeBytesWithName(
-            String mainClassName, String[] compileIdRef) throws IOException {
+    private static byte[] getObjectCodeBytesWithName(String mainClassName, String[] compileIdRef)
+            throws IOException {
         // Ask the server (via a dedicated protocol) for the ocode of the SP/package whose generated
         // class name is mainClassName. The server reads the catalog with authorization disabled, so
         // this works even when the referenced unit is owned by another user.

@@ -305,10 +305,13 @@ public abstract class DeclRoutine extends Decl {
 
     // whether the header of this routine in the package body matches that of spec in the package
     // specification. As in Oracle, the parameter names, modes and types and the return type must be
-    // the same, while the IN mode may be implicit, IN OUT and INOUT are the same, and := and DEFAULT
+    // the same, while the IN mode may be implicit, IN OUT and INOUT are the same, and := and
+    // DEFAULT
     // are the same. The default values, AUTHID, DETERMINISTIC and PARALLEL_ENABLE may be given only
-    // in the specification, and the body takes them from it (see givesBodyOf), but if the body gives
-    // them, they must mean the same as in the specification (AUTHID OWNER and AUTHID DEFINER are the
+    // in the specification, and the body takes them from it (see givesBodyOf), but if the body
+    // gives
+    // them, they must mean the same as in the specification (AUTHID OWNER and AUTHID DEFINER are
+    // the
     // same, as are AUTHID CALLER and AUTHID CURRENT_USER). Comments of the routine and of its
     // parameters need not match.
     private boolean headerMatches(DeclRoutine spec) {
