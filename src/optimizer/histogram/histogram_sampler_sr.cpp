@@ -1715,7 +1715,6 @@ cleanup:
 	wm->push_task (task);
       }
     wm->wait_workers ();
-    wm->release_workers ();
 
     int error = NO_ERROR;
     int failed_w = -1;
@@ -1765,6 +1764,7 @@ cleanup:
 		results[w].collectors[c] = NULL;
 	      }
 	  }
+	wm->release_workers ();	/* the full scan reserves its own */
 	return parallel_scan_merge_multi (thread_p, class_oid, hfid, attr_ids, attr_types, attr_unique, attr_cnt,
 					  sample_size, true /* with_fullscan */, sample_seed, merged, out_total_rows,
 					  out_sample_fraction, did_parallel, out_pages_seen, out_pages_kept);
@@ -1786,6 +1786,8 @@ cleanup:
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  }
       }
+    /* once the error is this thread's: the section's end clears an interrupt that has been answered by one */
+    wm->release_workers ();
 
     if (error == NO_ERROR)
       {
