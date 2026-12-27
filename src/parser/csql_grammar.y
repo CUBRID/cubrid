@@ -24584,8 +24584,11 @@ parser_init_yydebug (void)
 }
 #endif
 
-/* what parser_main () changes and gives back at its end. yyparse () does not run inside itself, so one copy is enough. */
-static struct
+/* The action of a SHOW statement parses the query that it makes, so parser_main () can run once inside itself. */
+#define PARSER_MAIN_MAX_DEPTH 2
+
+/* what each running parser_main () changes and gives back at its end */
+static struct parser_main_save
 {
   int yybuffer_pos;
   int yyline_start_pos;
@@ -24595,20 +24598,23 @@ static struct
   int yytoken_start_column;
   YYLTYPE yylloc;
   PARSER_CONTEXT *this_parser;
-} parser_main_save;
+} parser_main_saves[PARSER_MAIN_MAX_DEPTH];
+static int parser_main_depth = 0;
 
 static void
 parser_main_restore_position (void)
 {
+  const struct parser_main_save *save = &parser_main_saves[parser_main_depth - 1];
+
   // parser_main can be reentered while executing statements loaded by loaddb -s.
   // During the loaddb -s, the yybuffer_pos must not be currupted.
-  yybuffer_pos = parser_main_save.yybuffer_pos;
-  yyline_start_pos = parser_main_save.yyline_start_pos;
-  yylineno_prev = parser_main_save.yylineno_prev;
-  csql_yyset_lineno(parser_main_save.yylineno);
-  csql_yylloc = parser_main_save.yylloc;
-  yytoken_start_line = parser_main_save.yytoken_start_line;
-  yytoken_start_column = parser_main_save.yytoken_start_column;
+  yybuffer_pos = save->yybuffer_pos;
+  yyline_start_pos = save->yyline_start_pos;
+  yylineno_prev = save->yylineno_prev;
+  csql_yyset_lineno(save->yylineno);
+  csql_yylloc = save->yylloc;
+  yytoken_start_line = save->yytoken_start_line;
+  yytoken_start_column = save->yytoken_start_column;
 }
 
 PT_NODE **
@@ -24617,26 +24623,34 @@ parser_main (PARSER_CONTEXT * parser)
   long desc_index = 0;
   long i, top;
   int rv;
+  struct parser_main_save *save;
 
   if (!parser)
     return 0;
 
+  if (parser_main_depth >= PARSER_MAIN_MAX_DEPTH)
+    {
+      assert (false);
+      return 0;
+    }
+  save = &parser_main_saves[parser_main_depth++];
+
   parser_output_host_index = parser_input_host_index = desc_index = 0;
 
-  parser_main_save.this_parser = this_parser;
+  save->this_parser = this_parser;
 
   this_parser = parser;
 
   dbcs_start_input ();
    
-  parser_main_save.yybuffer_pos = yybuffer_pos;
-  parser_main_save.yyline_start_pos = yyline_start_pos;
-  parser_main_save.yylineno_prev = yylineno_prev;
-  parser_main_save.yylineno = csql_yyget_lineno();
+  save->yybuffer_pos = yybuffer_pos;
+  save->yyline_start_pos = yyline_start_pos;
+  save->yylineno_prev = yylineno_prev;
+  save->yylineno = csql_yyget_lineno();
   yybuffer_pos=0;
-  parser_main_save.yylloc = csql_yylloc;
-  parser_main_save.yytoken_start_line = yytoken_start_line;
-  parser_main_save.yytoken_start_column = yytoken_start_column;
+  save->yylloc = csql_yylloc;
+  save->yytoken_start_line = yytoken_start_line;
+  save->yytoken_start_column = yytoken_start_column;
 
   is_dblink_query_string = 0;
   expecting_pl_lang_spec = 0;
@@ -24724,7 +24738,8 @@ parser_main (PARSER_CONTEXT * parser)
     }
 
 end:
-  this_parser = parser_main_save.this_parser;
+  this_parser = save->this_parser;
+  parser_main_depth--;
   return parser->statements;
 }
 
@@ -24741,7 +24756,7 @@ parser_main_abort (PARSER_CONTEXT * parser)
   csql_yyreset ();
   parser_main_restore_position ();
   pt_cleanup_hint (parser, parser_hint_table);
-  this_parser = parser_main_save.this_parser;
+  this_parser = parser_main_saves[--parser_main_depth].this_parser;
 }
 
 
