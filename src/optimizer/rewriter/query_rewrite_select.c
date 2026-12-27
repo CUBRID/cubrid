@@ -8183,7 +8183,8 @@ struct qo_ungrouped_name_info
 };
 
 /*
- * qo_find_ungrouped_name () - find a column of a SELECT that is neither a GROUP BY key nor inside an aggregate function
+ * qo_find_ungrouped_name () - find a column of a SELECT that is neither a GROUP BY key nor inside an aggregate function,
+ *			       or a SUM that can concatenate sequences in the order of the rows
  *   return: node
  *   parser(in):
  *   node(in):
@@ -8194,10 +8195,19 @@ static PT_NODE *
 qo_find_ungrouped_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   QO_UNGROUPED_NAME_INFO *info = (QO_UNGROUPED_NAME_INFO *) arg;
-  PT_NODE *key;
+  PT_NODE *key, *arg_list;
 
   if (pt_is_aggregate_function (parser, node))
     {
+      arg_list = node->info.function.arg_list;
+      /* the type of an argument with a host variable is not known yet */
+      if (node->info.function.function_type == PT_SUM && arg_list != NULL
+	  && (arg_list->type_enum == PT_TYPE_SEQUENCE || arg_list->type_enum == PT_TYPE_MAYBE))
+	{
+	  info->found = true;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
       *continue_walk = PT_LIST_WALK;
       return node;
     }
