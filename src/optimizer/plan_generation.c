@@ -1363,6 +1363,7 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
       PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
       PT_NODE *query = QO_ENV_PT_TREE (env);
       PT_NODE *upper_bound = NULL, *save_next = NULL;
+      PT_NODE *order_by = query->info.query.order_by, *opposite;
       bool free_upper_bound = false;
 
       xasl->orderby_list = pt_to_orderby (parser, query->info.query.order_by, query);
@@ -1400,15 +1401,20 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
       limit_infop = qo_get_key_limit_from_ordbynum (parser, plan, xasl, false);
       if (limit_infop)
 	{
+	  /* find an ORDER BY item whose direction differs from that of the first one */
+	  for (opposite = order_by;
+	       opposite != NULL && opposite->info.sort_spec.asc_or_desc == order_by->info.sort_spec.asc_or_desc;
+	       opposite = opposite->next);
+
 	  /* a data filter drops rows after the keys are counted, so it keeps the limit in the sort
 	   * (where a < 2999 order by id limit 3 would read 3 keys and drop some of them) */
 	  if ((qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
 	      && (subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_USE
 		  || subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE) && xasl->spec_list->where_pred == NULL
-	      /* the key ranges of an index skip scan are on a later column, whose direction can differ: keep the sort */
-	      && !(xasl->spec_list->indexptr->use_iss && (xasl->spec_list->indexptr->range_type == R_KEYLIST
-							  || xasl->spec_list->indexptr->range_type == R_RANGELIST))
-	      && xasl->if_pred == NULL)
+	      /* an index skip scan has its key ranges on a later column but reads them in the first item's direction */
+	      && !(opposite != NULL && xasl->spec_list->indexptr->use_iss
+		   && (xasl->spec_list->indexptr->range_type == R_KEYLIST
+		       || xasl->spec_list->indexptr->range_type == R_RANGELIST)) && xasl->if_pred == NULL)
 	    {
 	      assert (xasl->instnum_pred == NULL);
 	      assert (xasl->ordbynum_pred != NULL);
@@ -1431,8 +1437,7 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
 
 	      /* the scan replaces the sort, so it reads the key ranges in ORDER BY order too (see scan_get_index_oidset ()) */
 	      xasl->spec_list->indexptr->orderby_skip = 1;
-	      xasl->spec_list->indexptr->orderby_desc =
-		(query->info.query.order_by->info.sort_spec.asc_or_desc == PT_DESC) ? 1 : 0;
+	      xasl->spec_list->indexptr->orderby_desc = (order_by->info.sort_spec.asc_or_desc == PT_DESC) ? 1 : 0;
 
 	      XASL_SET_FLAG (xasl, XASL_SKIP_ORDERBY_LIST);
 	    }
