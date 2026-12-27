@@ -2305,15 +2305,15 @@ qo_unset_multi_range_optimization (QO_PLAN * plan, void *arg)
 }
 
 /*
- * qo_set_sort_limit_use_desc () - set the index scan of a SORT-LIMIT plan under a hash join descending when only its
- *				   reversed key order covers the ORDER BY
+ * qo_set_sort_limit_use_desc () - set the index scan of a SORT-LIMIT plan descending when only its reversed key order
+ *				   covers the ORDER BY
  *
  * return: void
  * plan(in): the chosen plan
  *
- * note: qo_set_use_desc () decides the direction when the top plan reads its rows in the order of that scan. A hash
- *	 join keeps no order, so nothing above it decides, while the SORT-LIMIT plan below it still takes its first
- *	 rows in key order (make_sort_limit_proc ()).
+ * note: a SORT-LIMIT plan that skips its sort takes its first rows in key order wherever it stands in the plan
+ *	 (add_sort_spec ()). qo_set_use_desc () decides the direction only when the top plan reads its rows in the order
+ *	 of that scan.
  */
 static void
 qo_set_sort_limit_use_desc (QO_PLAN * plan)
@@ -2321,45 +2321,43 @@ qo_set_sort_limit_use_desc (QO_PLAN * plan)
   QO_ENV *env = plan->info->env;
   QO_PLAN *subplan;
   PT_NODE *sort_list;
-  bool below_hash_join = false;
   bool is_index_w_prefix;
 
-  while (plan != NULL)
+  switch (plan->plan_type)
     {
-      switch (plan->plan_type)
+    case QO_PLANTYPE_FOLLOW:
+      qo_set_sort_limit_use_desc (plan->plan_un.follow.head);
+      break;
+
+    case QO_PLANTYPE_JOIN:
+      qo_set_sort_limit_use_desc (plan->plan_un.join.outer);
+      qo_set_sort_limit_use_desc (plan->plan_un.join.inner);
+      break;
+
+    case QO_PLANTYPE_SORT:
+      subplan = plan->plan_un.sort.subplan;
+      if (plan->plan_un.sort.sort_type == SORT_LIMIT && (qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
+	  && (subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_USE
+	      || subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE))
 	{
-	case QO_PLANTYPE_FOLLOW:
-	  plan = plan->plan_un.follow.head;
-	  break;
-
-	case QO_PLANTYPE_JOIN:
-	  below_hash_join = below_hash_join || plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN;
-	  plan = plan->plan_un.join.outer;
-	  break;
-
-	case QO_PLANTYPE_SORT:
-	  subplan = plan->plan_un.sort.subplan;
-	  if (below_hash_join && plan->plan_un.sort.sort_type == SORT_LIMIT
-	      && (qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
-	      && subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE)
+	  sort_list = qo_plan_compute_iscan_sort_list (subplan, NULL, &is_index_w_prefix, false);
+	  if (sort_list != NULL)
 	    {
-	      sort_list = qo_plan_compute_iscan_sort_list (subplan, NULL, &is_index_w_prefix, false);
-	      if (sort_list != NULL)
+	      if (!pt_sort_spec_cover (sort_list, QO_ENV_PT_TREE (env)->info.query.order_by))
 		{
-		  if (!pt_sort_spec_cover (sort_list, QO_ENV_PT_TREE (env)->info.query.order_by))
-		    {
-		      subplan->plan_un.scan.index->head->use_descending = true;
-		    }
-		  parser_free_tree (QO_ENV_PARSER (env), sort_list);
+		  subplan->plan_un.scan.index->head->use_descending = true;
 		}
-	      return;
+	      parser_free_tree (QO_ENV_PARSER (env), sort_list);
 	    }
-	  plan = subplan;
-	  break;
-
-	default:
-	  return;
 	}
+      else
+	{
+	  qo_set_sort_limit_use_desc (subplan);
+	}
+      break;
+
+    default:
+      break;
     }
 }
 

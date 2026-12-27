@@ -1405,7 +1405,7 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
 	  if ((qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
 	      && (subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_USE
 		  || subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE) && xasl->spec_list->where_pred == NULL
-	      /* an index skip scan repeats its key ranges for each value of the first column: keep the sort */
+	      /* the key ranges of an index skip scan are on a later column, whose direction can differ: keep the sort */
 	      && !(xasl->spec_list->indexptr->use_iss && (xasl->spec_list->indexptr->range_type == R_KEYLIST
 							  || xasl->spec_list->indexptr->range_type == R_RANGELIST))
 	      && xasl->if_pred == NULL)
