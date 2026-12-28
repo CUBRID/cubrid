@@ -5211,7 +5211,9 @@ retry:
 		  if (mflush.mobjs->num_objs != 0)
 		    {
 		      error_code = locator_mflush_force (&mflush);
-		      if (error_code == NO_ERROR && chn != CHN_UNKNOWN_ATCLIENT && chn == WS_CHN (inst))
+		      /* a flush that decached the instance has freed inst */
+		      if (error_code == NO_ERROR && chn != CHN_UNKNOWN_ATCLIENT && inst_mop->object == inst
+			  && chn == WS_CHN (inst))
 			{
 			  locator_mflush_end (&mflush);
 			  /*
