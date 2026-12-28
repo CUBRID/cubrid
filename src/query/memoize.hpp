@@ -18,20 +18,118 @@
 #ifndef _MEMOIZE_HPP_
 #define _MEMOIZE_HPP_
 
+#include "memory_alloc.h"
 #include "thread_compat.hpp"
-#include "memory_private_allocator.hpp"
+#include "runtime_memory.h"
 #include "xasl.h"
 #include "xasl_predicate.hpp"
 #include "tsc_timer.h"
+#include "work_memory.h"
 #include <unordered_map>
-#include "fixed_size_allocator.hpp"
+#include <new>
+#include <vector>
 
 namespace memoize
 {
   constexpr double MEMOIZE_HIT_RATIO_THRESHOLD = 0.5;
+  /* many a storage keeps a few entries only, so the blocks they are carved from start small */
+  constexpr int ENTRY_BLOCK_MIN_SIZE = 4096;
+  constexpr int ENTRY_BLOCK_MAX_SIZE = 32768;
 
+  /* the containers of a storage use the heap the storage lives in, whichever thread's heap is current */
   template <typename T>
-  using fixed_allocator = cubmem::fixed_size_alloc::allocator<T, false>;
+  class heap_allocator
+  {
+    public:
+      typedef T value_type;
+
+      explicit heap_allocator (HL_HEAPID heap_id)
+	: m_heap_id (heap_id)
+      {
+      }
+      template <typename U>
+      heap_allocator (const heap_allocator<U> &other)
+	: m_heap_id (other.m_heap_id)
+      {
+      }
+      T *allocate (size_t n)
+      {
+	T *p = (T *) rtmem_alloc (m_heap_id, n * sizeof (T));
+	if (p == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
+	return p;
+      }
+      void deallocate (T *p, size_t)
+      {
+	(void) rtmem_free (m_heap_id, p);
+      }
+      template <typename U>
+      bool operator== (const heap_allocator<U> &other) const
+      {
+	return m_heap_id == other.m_heap_id;
+      }
+      template <typename U>
+      bool operator!= (const heap_allocator<U> &other) const
+      {
+	return m_heap_id != other.m_heap_id;
+      }
+
+      HL_HEAPID m_heap_id;
+  };
+  template <typename T>
+  using heap_vector = std::vector<T, heap_allocator<T>>;
+
+  /* the hash table's: a node comes from the blocks of the storage's entries and goes with them, the bucket array from
+   * the heap of the storage */
+  template <typename T>
+  class node_allocator
+  {
+    public:
+      typedef T value_type;
+
+      node_allocator (HL_HEAPID heap_id, HL_HEAPID entry_heap_id)
+	: m_heap_id (heap_id)
+	, m_entry_heap_id (entry_heap_id)
+      {
+      }
+      template <typename U>
+      node_allocator (const node_allocator<U> &other)
+	: m_heap_id (other.m_heap_id)
+	, m_entry_heap_id (other.m_entry_heap_id)
+      {
+      }
+      T *allocate (size_t n)
+      {
+	T *p = (T *) (n == 1 ? db_ostk_alloc (m_entry_heap_id, sizeof (T)) : rtmem_alloc (m_heap_id, n * sizeof (T)));
+	if (p == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
+	return p;
+      }
+      void deallocate (T *p, size_t n)
+      {
+	if (n != 1)
+	  {
+	    (void) rtmem_free (m_heap_id, p);
+	  }
+      }
+      template <typename U>
+      bool operator== (const node_allocator<U> &other) const
+      {
+	return m_heap_id == other.m_heap_id && m_entry_heap_id == other.m_entry_heap_id;
+      }
+      template <typename U>
+      bool operator!= (const node_allocator<U> &other) const
+      {
+	return ! (*this == other);
+      }
+
+      HL_HEAPID m_heap_id;
+      HL_HEAPID m_entry_heap_id;
+  };
 
   enum class result_code
   {
@@ -42,47 +140,49 @@ namespace memoize
     ERROR = 4,
   };
 
-  class key
+  /* A key is an array of DB_VALUEs, and so are the values of an inner row, behind the link to the next row of the key. All
+   * keys of a storage have the same count, and all rows, and they live in the same blocks and go together: counts, heap
+   * and blocks are the storage's, since a storage can hold millions of rows. */
+  struct row
   {
-    public:
-      key ();
-      ~key ();
+    row *next;
 
-      std::vector<DB_VALUE> m_values;
-      size_t m_size;
-      size_t get_size ();
-
-      struct hash
-      {
-	size_t operator() (const key *k) const;
-      };
-      struct equal
-      {
-	bool operator() (const key *k1, const key *k2) const;
-      };
+    DB_VALUE *values ()
+    {
+      return reinterpret_cast<DB_VALUE *> (this + 1);
+    }
   };
 
-  struct value
+  struct key_hash_function
   {
-    public:
-      value ();
-      ~value ();
+    int m_cnt;
 
-      size_t get_size ();
+    size_t operator() (const DB_VALUE *key) const;
+  };
+  struct key_equal_function
+  {
+    int m_cnt;
 
-      std::vector<DB_VALUE> m_values;
-      size_t m_size;
+    bool operator() (const DB_VALUE *key1, const DB_VALUE *key2) const;
   };
 
-  constexpr size_t hash_entry_sz = sizeof (std::pair<key *const, value *>) + sizeof (void *)*3;
+  /* a node of the hash table: the link, the pointers to the key and to its first row, the hash */
+  constexpr size_t hash_entry_sz = sizeof (std::pair<DB_VALUE *const, row *>) + sizeof (void *) * 2;
 
   class storage
   {
     public:
-      storage (THREAD_ENTRY *thread_p, size_t max_storage_size, int key_cnt, int value_cnt, VAL_LIST *val_list,
-	       bool match_only);
+      storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, rtmem_query_ctx_t *qctx, HL_HEAPID entry_heap_id,
+	       size_t max_storage_size, int key_cnt, int value_cnt, VAL_LIST *val_list, bool match_only);
       ~storage();
-      static storage *new_storage (THREAD_ENTRY *thread_p, size_t max_storage_size, xasl_node *xasl, bool match_only);
+      static storage *new_storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, size_t max_storage_size, xasl_node *xasl,
+				   bool match_only);
+      static void delete_storage (storage *storage_p);
+      QUERY_ID get_query_id () const
+      {
+	return m_query_id;
+      }
+      /* throws std::bad_alloc */
       void init (std::vector<DB_VALUE *> &key_ptr_src);
       result_code get ();
       /* is the key of the current outer row stored? Nothing is replayed and no hit or miss is counted */
@@ -131,31 +231,52 @@ namespace memoize
       size_t miss;
       struct timeval m_elapsed_time;
     private:
-      key *get_key();
-      value *get_value();
-      result_code set_value (value *value);
+      /* the context of the query, held until the storage goes: the storage and all it stores live there, and a worker
+       * or the main thread may free what another thread stored. nullptr: malloc */
+      rtmem_query_ctx_t *m_qctx;
+      const HL_HEAPID m_heap_id;
+      const QUERY_ID m_query_id;
+
+      /* the current outer row's key, for a lookup: the values stay the row's own */
+      DB_VALUE *lookup_key ();
+      bool clone_values (DB_VALUE *values, int cnt, bool is_key);
+      result_code store_key (row *r);
+      row *new_row ();
+      void clear_values (DB_VALUE *values, int cnt);
+      size_t clear_rows (row *r);
+      static size_t get_size (const DB_VALUE *values, int cnt);
+      result_code set_value (row *r);
       bool can_insert ();
       void stop_insert ();
 
-      const size_t m_max_storage_size;
+      size_t m_max_storage_size;
+      workmem_area_t m_wm_area;
       const int m_key_cnt;
       const int m_value_cnt;
       /* match-only: remember per key only whether an inner row matched (NL semi/anti inner). put() stores
        * &m_matched instead of cloning val_list, get() replays it without touching val_list; nullptr still
        * means "no match". The storage does not know the join type; the executor interprets the two. */
       const bool m_match_only;
-      value m_matched;
+      row m_matched;
       THREAD_ENTRY *m_thread_p;
       VAL_LIST *m_val_list;
 
-      fixed_allocator<key> m_key_fixed_allocator;
       size_t m_key_sz;
       size_t m_value_sz;
       size_t m_hash_sz;
-      key *m_last_key;
-      std::vector<DB_VALUE *> m_keyptr_src;
-      std::unordered_multimap<key *, value *, key::hash, key::equal> m_key_value_map;
-      std::vector<value *> m_current_value_list;
+      heap_vector<DB_VALUE *> m_keyptr_src;
+      heap_vector<DB_VALUE> m_lookup_key;
+      /* the blocks the entries and the nodes of the hash table are carved from, freed at once with the storage */
+      const HL_HEAPID m_entry_heap_id;
+      /* a stored value has memory of its own */
+      bool m_must_clear;
+      /* a key and its first row, nullptr when the inner has none for it; its rows are linked in the order they came */
+      std::unordered_map<DB_VALUE *, row *, key_hash_function, key_equal_function,
+	  node_allocator<std::pair<DB_VALUE *const, row *>>> m_key_value_map;
+      /* the last row of the key being filled, while current_key_joined */
+      row *m_last_row;
+      /* the row get () returns next, while has_range */
+      row *m_next_row;
       bool disabled;
       /* the budget is used up: lookups go on, nothing more is inserted */
       bool insert_stopped;
@@ -173,7 +294,7 @@ namespace memoize
 
 extern "C"
 {
-  int new_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl, bool match_only);
+  int new_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl, QUERY_ID query_id, bool match_only);
 #if !defined (NDEBUG)
   void memoize_check_key (xasl_node *head, xasl_node *inner);
 #endif
