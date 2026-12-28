@@ -1027,7 +1027,7 @@ parser_draw_rand_values (PARSER_CONTEXT * parser)
 
       /* the address tells apart the processes and threads that come here in the same microsecond */
       gettimeofday (&t, NULL);
-      srand48_r (((long) t.tv_sec * 1000000 + t.tv_usec) ^ (long) (intptr_t) & rand_buf, &rand_buf);
+      srand48_r (((long) t.tv_sec * 1000000 + t.tv_usec) ^ (long) &rand_buf, &rand_buf);
       is_seeded = true;
     }
 
