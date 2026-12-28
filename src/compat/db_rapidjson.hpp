@@ -29,6 +29,26 @@
 #pragma GCC system_header
 #endif
 
+#include <cstdlib>
+
+// rapidjson uses what its allocators return without a check. They throw std::bad_alloc, with the error set, when there is no
+// memory: JSON_PRIVATE_ALLOCATOR, and by these macros rapidjson::CrtAllocator, which rapidjson also takes by itself (the
+// paths of a schema). The functions of db_json.hpp catch it: it never leaves the JSON module.
+[[noreturn]] void json_throw_no_memory (size_t size);
+
+inline void *
+json_check_memory (void *ptr, size_t size)
+{
+  if (ptr == NULL)
+    {
+      json_throw_no_memory (size);
+    }
+  return ptr;
+}
+
+#define RAPIDJSON_MALLOC(size) json_check_memory (malloc (size), size)
+#define RAPIDJSON_REALLOC(ptr, new_size) json_check_memory (realloc (ptr, new_size), new_size)
+
 #include "rapidjson/allocators.h"
 #include "rapidjson/document.h"
 #include "rapidjson/encodings.h"

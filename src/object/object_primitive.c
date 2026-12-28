@@ -71,6 +71,11 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#undef pr_copy_value
+#undef pr_clone_value
+#endif /* SERVER_MODE && !NDEBUG */
+
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
@@ -1941,8 +1946,7 @@ pr_area_final (void)
  *    The value is allocated within the main workspace blocks so that
  *    it will not serve as a root for the garbage collector.
  */
-DB_VALUE *
-pr_make_value (void)
+DB_VALUE *(pr_make_value) (void)
 {
   DB_VALUE *value;
 
@@ -2265,7 +2269,7 @@ pr_clone_value (const DB_VALUE * src, DB_VALUE * dest)
 		   * destination domain.  No need to do it twice.
 		   * Make sure the COPY flag is set in the setval call.
 		   */
-		  type->setval (dest, src, true);
+		  return type->setval (dest, src, true);
 		}
 	      else
 		{
@@ -7040,6 +7044,7 @@ mr_setval_set_internal (DB_VALUE * dest, const DB_VALUE * src, bool copy, DB_TYP
 		  ref->disk_set = (char *) db_private_alloc (NULL, src_ref->disk_size);
 		  if (ref->disk_set == NULL)
 		    {
+		      set_free (ref);
 		      goto err_set;
 		    }
 		  else
@@ -7283,12 +7288,14 @@ mr_data_readmem_set (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
 	}
       else
 	{
+	  char *start = buf->ptr;
 	  set = or_get_set (buf, domain);
-	  if (set != NULL)
+	  *mem = set;
+	  if (set == NULL && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
-	      *mem = set;
+	      buf->ptr = (size > 0) ? start + size : buf->ptr;	/* the next attribute */
 	    }
-	  else
+	  else if (set == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_CORRUPTED, 0);
 	      assert (false);
@@ -7318,7 +7325,8 @@ mr_data_readval_set (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 	    }
 	  else
 	    {
-	      return ER_FAILED;
+	      ASSERT_ERROR_AND_SET (rc);
+	      return rc;
 	    }
 	}
       else
@@ -7349,17 +7357,21 @@ mr_data_readval_set (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 	}
       else if (copy)
 	{
+	  char *start = buf->ptr;
 	  set = or_get_set (buf, domain);
 	  if (set == NULL)
 	    {
-	      return ER_FAILED;
+	      ASSERT_ERROR_AND_SET (rc);
+	      buf->ptr = (size > 0) ? start + size : buf->ptr;	/* the next attribute */
+	      return rc;
 	    }
 	  else
 	    {
 	      ref = setobj_get_reference (set);
 	      if (ref == NULL)
 		{
-		  return ER_FAILED;
+		  ASSERT_ERROR_AND_SET (rc);
+		  return rc;
 		}
 	      else
 		{
@@ -7386,7 +7398,8 @@ mr_data_readval_set (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 	  ref = set_make_reference ();
 	  if (ref == NULL)
 	    {
-	      return ER_FAILED;
+	      ASSERT_ERROR_AND_SET (rc);
+	      return rc;
 	    }
 	  else
 	    {
@@ -7469,11 +7482,15 @@ mr_data_cmpdisk_set (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion
   /* is not index type */
   assert (!domain->is_desc && !tp_valid_indextype (TP_DOMAIN_TYPE (domain)));
 
+  /* the sorts take the answer for an order: there must be one */
+  cubmem::no_refusal scope (SIZE_MAX);
   mem1 = or_unpack_set ((char *) mem1, &set1, domain);
   mem2 = or_unpack_set ((char *) mem2, &set2, domain);
 
   if (set1 == NULL || set2 == NULL)
     {
+      setobj_free (set1);
+      setobj_free (set2);
       return DB_UNK;
     }
 
@@ -7603,11 +7620,14 @@ mr_data_cmpdisk_sequence (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coe
   /* is not index type */
   assert (!domain->is_desc && !tp_valid_indextype (TP_DOMAIN_TYPE (domain)));
 
+  cubmem::no_refusal scope (SIZE_MAX);
   mem1 = or_unpack_set ((char *) mem1, &seq1, domain);
   mem2 = or_unpack_set ((char *) mem2, &seq2, domain);
 
   if (seq1 == NULL || seq2 == NULL)
     {
+      setobj_free (seq1);
+      setobj_free (seq2);
       return DB_UNK;
     }
 
@@ -7840,6 +7860,12 @@ pr_midxkey_compare_element (char *mem1, char *mem2, TP_DOMAIN * dom1, TP_DOMAIN 
   db_make_null (&val1);
   db_make_null (&val2);
 
+  /* only a compressed string takes memory here */
+  cubmem::no_refusal scope ((TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (dom1)) && TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (dom2))
+			     && OR_GET_BYTE (mem1) != OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION
+			     && OR_GET_BYTE (mem2) != OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+			    || (TP_IS_NUMERIC_TYPE (TP_DOMAIN_TYPE (dom1))
+				&& TP_IS_NUMERIC_TYPE (TP_DOMAIN_TYPE (dom2))) ? 0 : SIZE_MAX);
   if (dom1->type->index_readval (&buf_val1, &val1, dom1, -1, false, NULL, 0) != NO_ERROR)
     {
       error = true;
@@ -8455,11 +8481,14 @@ mr_data_cmpdisk_vobj (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercio
   /* is not index type */
   assert (!domain->is_desc && !tp_valid_indextype (TP_DOMAIN_TYPE (domain)));
 
+  cubmem::no_refusal scope (SIZE_MAX);
   mem1 = or_unpack_set ((char *) mem1, &seq1, domain);
   mem2 = or_unpack_set ((char *) mem2, &seq2, domain);
 
   if (seq1 == NULL || seq2 == NULL)
     {
+      setobj_free (seq1);
+      setobj_free (seq2);
       return DB_UNK;
     }
 
@@ -9931,7 +9960,7 @@ pr_midxkey_unique_prefix (const DB_VALUE * db_midxkey1, const DB_VALUE * db_midx
       || or_multi_is_null (midxkey1->buf, diff_column + 1) || or_multi_is_null (midxkey2->buf, diff_column + 1))
     {
       /* not found separator: give up */
-      pr_clone_value (db_midxkey2, db_result);
+      return pr_clone_value (db_midxkey2, db_result);
     }
   else
     {
@@ -11782,6 +11811,8 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
       compressed_string = (char *) db_private_alloc (NULL, compressed_size + 1);
       if (compressed_string == NULL)
 	{
+	  /* the value must not keep the string that goes back */
+	  db_value_domain_init (value, type, precision, 0);
 	  rc = ER_OUT_OF_VIRTUAL_MEMORY;
 	  goto cleanup;
 	}
@@ -12109,6 +12140,8 @@ mr_data_cmpdisk_string (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coerc
 	  goto cleanup;
 	}
 
+      /* a comparison without an answer would be taken for an order by the sorts */
+      cubmem::no_refusal scope (str1_decompressed_length + 1);
       string1 = (char *) db_private_alloc (NULL, str1_decompressed_length + 1);
       if (string1 == NULL)
 	{
@@ -12151,6 +12184,7 @@ mr_data_cmpdisk_string (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coerc
 	  goto cleanup;
 	}
 
+      cubmem::no_refusal scope (str2_decompressed_length + 1);
       string2 = (char *) db_private_alloc (NULL, str2_decompressed_length + 1);
       if (string2 == NULL)
 	{
@@ -13114,6 +13148,8 @@ mr_readval_char_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, in
       compressed_string = (char *) db_private_alloc (NULL, compressed_size + 1);
       if (compressed_string == NULL)
 	{
+	  /* the value must not keep the string that goes back */
+	  db_value_domain_init (value, DB_TYPE_CHAR, precision, 0);
 	  rc = ER_OUT_OF_VIRTUAL_MEMORY;
 	  goto cleanup;
 	}
@@ -13237,6 +13273,8 @@ mr_cmpdisk_char_internal (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coe
 	  goto cleanup;
 	}
 
+      /* a comparison without an answer would be taken for an order by the sorts */
+      cubmem::no_refusal scope (str1_decompressed_length + 1);
       string1 = (char *) db_private_alloc (NULL, str1_decompressed_length + 1);
       if (string1 == NULL)
 	{
@@ -13277,6 +13315,7 @@ mr_cmpdisk_char_internal (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coe
 	  goto cleanup;
 	}
 
+      cubmem::no_refusal scope (str2_decompressed_length + 1);
       string2 = (char *) db_private_alloc (NULL, str2_decompressed_length + 1);
       if (string2 == NULL)
 	{
@@ -13436,6 +13475,8 @@ pr_pad_char_to_precision (DB_VALUE * value, const char *src, int src_size, int c
   pad_chars = precision - char_count;
   new_size = src_size + pad_chars;
 
+  /* the function that tells the length of the value on disk cannot report a failure */
+  cubmem::no_refusal scope (new_size + 1);
   padded = (char *) db_private_alloc (NULL, new_size + 1);
   if (padded == NULL)
     {
@@ -15758,9 +15799,13 @@ pr_do_db_value_string_compression (DB_VALUE * value)
   // *INDENT-OFF*
   compressed_size = cubcompress::bound<cubcompress::LZ4> (src_size);
   // *INDENT-ON*
+  /* the functions that ask for a length cannot tell an error */
+  cubmem::no_refusal scope (compressed_size);
   compressed_string = (char *) db_private_alloc (NULL, compressed_size);
   if (compressed_string == NULL)
     {
+      /* a second try could succeed, and the value would be written in another size than the one it was given */
+      db_set_compressed_string (value, NULL, DB_UNCOMPRESSABLE, false);
       rc = ER_OUT_OF_VIRTUAL_MEMORY;
       return rc;
     }
@@ -15992,10 +16037,12 @@ mr_data_readmem_json (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
       return;
     }
 
+  char *start = buf->ptr;
   rc = db_json_deserialize (buf, json->document);
   if (rc != NO_ERROR)
     {
       ASSERT_ERROR ();
+      buf->ptr = start + size;	/* the next attribute */
       db_json_delete_doc (json->document);
     }
 }
@@ -16053,6 +16100,12 @@ mr_setval_json (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 	  dest->data.json.document = db_json_get_copy_of_doc (src->data.json.document);
 	  dest->data.json.schema_raw = db_private_strdup (NULL, src->data.json.schema_raw);
 	  dest->need_clear = true;
+	  if (dest->data.json.document == NULL
+	      || (dest->data.json.schema_raw == NULL && src->data.json.schema_raw != NULL))
+	    {
+	      pr_clear_value (dest);
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
       else
 	{
@@ -16128,10 +16181,12 @@ mr_data_readval_json (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int si
       return NO_ERROR;
     }
 
+  char *start = buf->ptr;
   rc = db_json_deserialize (buf, doc);
   if (rc != NO_ERROR)
     {
       ASSERT_ERROR ();
+      buf->ptr = (size > 0) ? start + size : buf->ptr;	/* the next attribute */
       return rc;
     }
 
@@ -16157,17 +16212,15 @@ mr_data_cmpdisk_json (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercio
   or_init (&second_buf, second, 0);
 
   rc = db_json_deserialize (&first_buf, doc1);
-  if (rc != NO_ERROR)
+  if (rc == NO_ERROR)
     {
-      ASSERT_ERROR ();
-      return res;
+      rc = db_json_deserialize (&second_buf, doc2);
     }
-
-  rc = db_json_deserialize (&second_buf, doc2);
   if (rc != NO_ERROR)
     {
       ASSERT_ERROR ();
-      return res;
+      db_json_delete_doc (doc1);
+      return total_order ? DB_EQ : DB_UNK;	/* as in mr_cmpval_json () */
     }
 
   db_make_json (&json1, doc1, true);
@@ -16232,8 +16285,16 @@ mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
       /* force string comp */
       char *str1 = NULL, *str2 = NULL;
 
+      cubmem::no_refusal scope (SIZE_MAX);
       str1 = db_json_get_json_body_from_document (*doc1);
       str2 = db_json_get_json_body_from_document (*doc2);
+      if (str1 == NULL || str2 == NULL)
+	{
+	  /* no memory: the statement ends with that error. Until then a sort needs one answer for both directions */
+	  db_private_free (NULL, str1);
+	  db_private_free (NULL, str2);
+	  return total_order ? DB_EQ : DB_UNK;
+	}
 
       db_make_string (&scalar_value1, str1);
       db_make_string (&scalar_value2, str2);
@@ -17027,6 +17088,8 @@ mr_readval_clob_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, in
       compressed_string = (char *) db_private_alloc (NULL, compressed_size + 1);
       if (compressed_string == NULL)
 	{
+	  /* the value must not keep the string that goes back */
+	  db_value_domain_init (value, DB_TYPE_CLOB, precision, 0);
 	  rc = ER_OUT_OF_VIRTUAL_MEMORY;
 	  goto cleanup;
 	}
@@ -17253,6 +17316,8 @@ mr_data_cmpdisk_clob (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercio
 	{
 	  goto cleanup;
 	}
+      /* a comparison without an answer would be taken for an order by the sorts */
+      cubmem::no_refusal scope (str1_decompressed_length + 1);
       string1 = (char *) db_private_alloc (NULL, str1_decompressed_length + 1);
       if (string1 == NULL)
 	{
@@ -17280,6 +17345,7 @@ mr_data_cmpdisk_clob (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercio
 	{
 	  goto cleanup;
 	}
+      cubmem::no_refusal scope (str2_decompressed_length + 1);
       string2 = (char *) db_private_alloc (NULL, str2_decompressed_length + 1);
       if (string2 == NULL)
 	{

@@ -1177,6 +1177,9 @@ _[uU][tT][fF]8[']		{
                                         for (i = 0; i < len - 1 && IS_BLANK_CHAR (yytext[i]); i++)
                                            ;
 
+                                        /* the name starts after the blanks that follow the dot */
+                                        csql_yylloc.buffer_pos_start = yybuffer_pos - csql_yyleng + i;
+
                                         csql_yylval.cptr = pt_makename(&yytext[i]);
 
                                         /* Distinguish some special words/tokens from normal identifiers (IdName).
@@ -2288,6 +2291,7 @@ parser_yy_user_action (void)
     {
       yytoken_start_line = csql_yylloc.first_line = csql_yylloc.start_line = yylineno;
       yytoken_start_column = csql_yylloc.first_column = parser_column_position();
+      csql_yylloc.buffer_pos_start = yybuffer_pos;
     }
 
   if (yylineno_prev < yylineno)
