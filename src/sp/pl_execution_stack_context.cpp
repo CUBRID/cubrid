@@ -297,6 +297,13 @@ namespace cubpl
   }
 
   int
+  execution_stack::check_memory_limit ()
+  {
+    session *sess = get_session ();
+    return (sess != nullptr && sess->get_interrupt_id () == ER_OUT_OF_VIRTUAL_MEMORY) ? interrupt_handler () : NO_ERROR;
+  }
+
+  int
   execution_stack::interrupt_handler ()
   {
     bool dummy_continue;

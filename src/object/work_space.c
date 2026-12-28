@@ -120,10 +120,10 @@ static CUB_THREAD_LOCAL bool Ws_dirty;
 
 /*
  * Deferred free
- *    While a transaction aborted only at the client unwinds through its callers,
- *    the callers may still hold SM_CLASS, constraint and attribute pointers of the
- *    objects decached by ws_abort_mops (). During that time ws_decache () only
- *    detaches the object from its MOP and keeps the memory in these lists.
+ *    A rollback, also one to a savepoint, can be deep in a call chain whose
+ *    callers still hold SM_CLASS, constraint and attribute pointers of the
+ *    objects that it decaches. So ws_decache () then only detaches the object
+ *    from its MOP and keeps the memory in these lists until the statement ends.
  *    Instances keep their class so that they are freed before the class.
  */
 typedef struct ws_deferred_free WS_DEFERRED_FREE;
@@ -132,13 +132,15 @@ struct ws_deferred_free
   WS_DEFERRED_FREE *next;
   MOBJ obj;
   SM_CLASS *class_;		/* class of an instance, NULL if obj is a class */
+  unsigned int request_no;	/* cached_request_no of its MOP */
 };
 
 /* Per thread like the other workspace state (ws_Mop_table, Ws_dirty, ...): with MULTI_CONN_TO_A_SERVER each
  * sub-client thread aborts and frees only the objects of its own workspace. */
-static CUB_THREAD_LOCAL bool ws_Defer_free = false;
+static CUB_THREAD_LOCAL int ws_Defer_free = 0;	/* > 0 while the workspace is cleared for a rollback */
 static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
 static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
+static CUB_THREAD_LOCAL unsigned int ws_Request_no = 0;	/* number of the last request that can call back */
 
 /*
  * Null_object
@@ -198,11 +200,9 @@ static int add_class_object (MOP class_mop, MOP obj);
 static void remove_class_object (MOP class_mop, MOP obj);
 static int mark_instance_deleted (MOP op, void *args);
 static void ws_clear_internal (bool clear_vmop_keys);
-static bool ws_defer_free (MOBJ obj, SM_CLASS * class_);
-static void ws_free_deferred_instances (SM_CLASS * class_);
-static void ws_free_instance_memory (SM_CLASS * class_, MOBJ obj);
-static void ws_free_class_memory (SM_CLASS * class_);
-static void ws_free_deferred_objects (void);
+static bool ws_defer_free (MOBJ obj, SM_CLASS * class_, unsigned int request_no);
+static void ws_free_instance_memory (MOP mop);
+static void ws_free_class_memory (MOP mop);
 static void ws_print_oid (OID * oid);
 #if defined (CUBRID_DEBUG)
 static int ws_describe_mop (MOP mop, void *args);
@@ -268,6 +268,7 @@ ws_make_mop (const OID * oid)
     {
       op->class_mop = NULL;
       op->object = NULL;
+      op->cached_request_no = 0;
       op->class_link = NULL;
       op->dirty_link = NULL;
       op->dirty = 0;
@@ -993,7 +994,13 @@ ws_rehash_vmop (MOP mop, MOBJ classobj, DB_VALUE * newkey)
     {
       for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
 	{
-	  if ((att->flags & SM_ATTFLAG_VID) && (classobj_get_prop (att->properties, SM_PROPERTY_VID_KEY, &val)))
+	  int prop_index =
+	    (att->flags & SM_ATTFLAG_VID) ? classobj_get_prop (att->properties, SM_PROPERTY_VID_KEY, &val) : 0;
+	  if (prop_index < 0)
+	    {
+	      return false;
+	    }
+	  if (prop_index > 0)
 	    {
 	      att_seq_val = db_get_int (&val);
 	      if (att_seq_val == key_index)
@@ -2523,7 +2530,7 @@ ws_final (bool is_sub)
       tr_final ();
     }
 
-  /* No call chain holds the objects detached by a server-down abort any more. After the server goes down,
+  /* No call chain holds the objects detached by a rollback any more. After the server goes down,
    * db_shutdown () of the main client does nothing, so this runs at the next restart (boot_client_common ()); a
    * client that exits without restarting leaves them to the process exit. A sub-client still reaches here through
    * db_shutdown_sub () after the server goes down. */
@@ -2543,6 +2550,7 @@ ws_final (bool is_sub)
     }
   __gv_loc_repl.ws_clear_all_repl_errors_of_error_link ();
   ws_clear ();
+  ws_free_deferred_objects ();
 
   /* destroy the classname cache */
   if (Classname_cache != NULL)
@@ -2605,6 +2613,8 @@ ws_clear_internal (bool clear_vmop_keys)
   MOP mop;
   unsigned int slot;
 
+  /* a rollback can be deep in a call chain that holds classes and instances */
+  ws_Defer_free++;
   for (slot = 0; slot < ws_Mop_table_size; slot++)
     {
       for (mop = ws_Mop_table[slot].head; mop != NULL; mop = mop->hash_link)
@@ -2622,6 +2632,8 @@ ws_clear_internal (bool clear_vmop_keys)
 	  mop->commit_link = NULL;
 	}
     }
+
+  ws_Defer_free--;
 
   ws_Commit_mops = NULL;
   ws_filter_dirty ();
@@ -2701,9 +2713,10 @@ ws_cache (MOBJ obj, MOP mop, MOP class_mop)
 	  /* remove information for existing class */
 	  ws_drop_classname ((MOBJ) mop->object);
 	  ws_decache_all_instances (mop);
-	  ws_free_class_memory ((SM_CLASS *) mop->object);
+	  ws_free_class_memory (mop);
 	}
       mop->object = obj;
+      mop->cached_request_no = ws_Request_no;
       mop->class_mop = class_mop;
 
       /*
@@ -2750,6 +2763,7 @@ ws_cache (MOBJ obj, MOP mop, MOP class_mop)
 	}
 
       mop->object = obj;
+      mop->cached_request_no = ws_Request_no;
       ws_class_has_object_dependencies (class_mop);
 
       if (mop->class_mop != class_mop)
@@ -2835,7 +2849,7 @@ ws_decache (MOP mop)
 	    }
 	  else
 	    {
-	      ws_free_instance_memory ((SM_CLASS *) mop->class_mop->object, (MOBJ) mop->object);
+	      ws_free_instance_memory (mop);
 	      if (WS_IS_DELETED (mop))
 		{
 		  remove_class_object (mop->class_mop, mop);
@@ -2857,7 +2871,7 @@ ws_decache (MOP mop)
 	  ws_drop_classname ((MOBJ) mop->object);
 
 	  ws_decache_all_instances (mop);
-	  ws_free_class_memory ((SM_CLASS *) mop->object);
+	  ws_free_class_memory (mop);
 	}
     }
 
@@ -2874,13 +2888,16 @@ ws_decache (MOP mop)
  *    return: true if deferred, false if the caller must free it now
  *    obj(in): memory representation of the object
  *    class_(in): class of obj if obj is an instance, NULL if obj is a class
+ *    request_no(in): cached_request_no of its MOP
+ *
+ * Note: Only the memory waits. What the free does outside of it is done now: the workspace goes on without the object.
  */
 static bool
-ws_defer_free (MOBJ obj, SM_CLASS * class_)
+ws_defer_free (MOBJ obj, SM_CLASS * class_, unsigned int request_no)
 {
   WS_DEFERRED_FREE *node;
 
-  if (!ws_Defer_free)
+  if (ws_Defer_free == 0)
     {
       return false;
     }
@@ -2894,13 +2911,16 @@ ws_defer_free (MOBJ obj, SM_CLASS * class_)
 
   node->obj = obj;
   node->class_ = class_;
+  node->request_no = request_no;
   if (class_ != NULL)
     {
+      obj_detach_memory (class_, obj);
       node->next = ws_Deferred_instances;
       ws_Deferred_instances = node;
     }
   else
     {
+      classobj_detach_class ((SM_CLASS *) obj);
       node->next = ws_Deferred_classes;
       ws_Deferred_classes = node;
     }
@@ -2912,8 +2932,10 @@ ws_defer_free (MOBJ obj, SM_CLASS * class_)
  * ws_free_deferred_instances - Free the deferred instances of a class.
  *    return: void
  *    class_(in): class of the instances to free, NULL for all instances
+ *
+ * Note: The attributes of the class tell what an instance holds, so this comes before a change of them.
  */
-static void
+void
 ws_free_deferred_instances (SM_CLASS * class_)
 {
   WS_DEFERRED_FREE **link = &ws_Deferred_instances;
@@ -2937,13 +2959,15 @@ ws_free_deferred_instances (SM_CLASS * class_)
 /*
  * ws_free_instance_memory - Free or defer the memory of a decached instance.
  *    return: void
- *    class_(in): class of the instance
- *    obj(in): memory representation of the instance
+ *    mop(in): the instance; its class is cached
  */
 static void
-ws_free_instance_memory (SM_CLASS * class_, MOBJ obj)
+ws_free_instance_memory (MOP mop)
 {
-  if (!ws_defer_free (obj, class_))
+  SM_CLASS *class_ = (SM_CLASS *) mop->class_mop->object;
+  MOBJ obj = (MOBJ) mop->object;
+
+  if (!ws_defer_free (obj, class_, mop->cached_request_no))
     {
       obj_free_memory (class_, obj);
     }
@@ -2952,12 +2976,14 @@ ws_free_instance_memory (SM_CLASS * class_, MOBJ obj)
 /*
  * ws_free_class_memory - Free or defer the memory of a decached class.
  *    return: void
- *    class_(in): class structure
+ *    mop(in): the class
  */
 static void
-ws_free_class_memory (SM_CLASS * class_)
+ws_free_class_memory (MOP mop)
 {
-  if (ws_defer_free ((MOBJ) class_, NULL))
+  SM_CLASS *class_ = (SM_CLASS *) mop->object;
+
+  if (ws_defer_free ((MOBJ) class_, NULL, mop->cached_request_no))
     {
       return;
     }
@@ -2968,23 +2994,13 @@ ws_free_class_memory (SM_CLASS * class_)
 }
 
 /*
- * ws_set_defer_free - Turn on or off the deferred free of decached objects.
- *    return: void
- *    defer(in): true to keep the memory of decached objects until ws_free_deferred_objects ()
- */
-void
-ws_set_defer_free (bool defer)
-{
-  ws_Defer_free = defer;
-}
-
-/*
- * ws_free_deferred_objects - Free the objects kept by the deferred free.
+ * ws_free_deferred_objects - Free the objects kept by the deferred free, and give back the free memory of the workspace.
  *    return: void
  *
- * Note: Must be called where no call chain holds a pointer into the workspace objects.
+ * Note: Must be called where no call chain holds a pointer into the workspace objects: before a statement or a request
+ *       of a driver that is not nested in another one, and after the end of a transaction that the client asked for.
  */
-static void
+void
 ws_free_deferred_objects (void)
 {
   WS_DEFERRED_FREE *node;
@@ -2995,6 +3011,59 @@ ws_free_deferred_objects (void)
   while ((node = ws_Deferred_classes) != NULL)
     {
       ws_Deferred_classes = node->next;
+      classobj_free_class ((SM_CLASS *) node->obj);
+      free_and_init (node);
+    }
+
+  db_trim_workspace_heap ();
+}
+
+/*
+ * ws_begin_request - Number a request to the server that can call back.
+ *    return: the number, for ws_free_deferred_since ()
+ */
+unsigned int
+ws_begin_request (void)
+{
+  return ++ws_Request_no;
+}
+
+/*
+ * ws_free_deferred_since - Free the objects kept by the deferred free that were cached after a request was sent.
+ *    return: void
+ *    request_no(in): ws_begin_request () of the request
+ *
+ * Note: Must be called at the end of a callback of the request. The caller of the request waits for it, so it cannot
+ *       hold an object that was cached since, and the callback is over. Without this a procedure that catches the errors
+ *       of its statements in a loop keeps the objects of each rollback until the outer statement ends.
+ */
+void
+ws_free_deferred_since (unsigned int request_no)
+{
+  WS_DEFERRED_FREE **link, *node;
+
+  /* the difference stays right when the number wraps around */
+  for (link = &ws_Deferred_instances; (node = *link) != NULL;)
+    {
+      if ((int) (node->request_no - request_no) < 0)
+	{
+	  link = &node->next;
+	  continue;
+	}
+      *link = node->next;
+      obj_free_memory (node->class_, node->obj);
+      free_and_init (node);
+    }
+
+  for (link = &ws_Deferred_classes; (node = *link) != NULL;)
+    {
+      if ((int) (node->request_no - request_no) < 0)
+	{
+	  link = &node->next;
+	  continue;
+	}
+      *link = node->next;
+      ws_free_deferred_instances ((SM_CLASS *) node->obj);
       classobj_free_class ((SM_CLASS *) node->obj);
       free_and_init (node);
     }
@@ -3622,6 +3691,9 @@ ws_abort_mops (bool only_unpinned)
 
   au_reset_authorization_caches ();
 
+  /* a rollback can be deep in a call chain that holds classes and instances */
+  ws_Defer_free++;
+
   mop = ws_Commit_mops;
   while (mop)
     {
@@ -3662,6 +3734,8 @@ ws_abort_mops (bool only_unpinned)
 	}
     }
 
+  ws_Defer_free--;
+
   ws_Commit_mops = NULL;
   ws_Num_dirty_mop = 0;
 
@@ -3699,6 +3773,9 @@ ws_decache_allxlockmops_but_norealclasses (void)
 
   au_reset_authorization_caches ();
 
+  /* a rollback can be deep in a call chain that holds classes and instances */
+  ws_Defer_free++;
+
   for (slot = 0; slot < ws_Mop_table_size; slot++)
     {
       for (mop = ws_Mop_table[slot].head; mop != NULL; mop = save_hash_link)
@@ -3731,6 +3808,8 @@ ws_decache_allxlockmops_but_norealclasses (void)
 	  ws_clear_hints (mop, false);
 	}
     }
+
+  ws_Defer_free--;
 }
 
 /*

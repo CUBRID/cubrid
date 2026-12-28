@@ -33,6 +33,9 @@
 #include "storage_common.h"
 #include "string_opfunc.h"
 #include "thread_compat.hpp"
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_origin.hpp"
+#endif
 
 // forward definitions
 namespace cubxasl
@@ -63,6 +66,15 @@ typedef enum
 
 extern void qdata_set_value_list_to_null (val_list_node * val_list);
 extern bool qdata_copy_db_value (DB_VALUE * dbval1, const DB_VALUE * dbval2);
+extern bool qdata_clone_db_value (const DB_VALUE * src, DB_VALUE * dest, bool * must_clear);
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* a leak names the caller of these, not the place inside that took the memory */
+#define qdata_copy_db_value(dest, src) \
+  (RESTRACK_HERE ("copy of " #src), qdata_copy_db_value (dest, src))
+#define qdata_clone_db_value(src, dest, must_clear) \
+  (RESTRACK_HERE ("copy of " #src), qdata_clone_db_value (src, dest, must_clear))
+#endif /* SERVER_MODE && !NDEBUG */
+
 
 extern int qdata_copy_valptr_list_to_tuple (THREAD_ENTRY * thread_p, valptr_list_node * valptr_list, val_descr * vd,
 					    qfile_tuple_value_type_list * type_list, qfile_tuple_record * tplrec);
@@ -95,7 +107,7 @@ extern int qdata_unary_minus_dbval (DB_VALUE * res, DB_VALUE * dbval1);
 extern int qdata_extract_dbval (const MISC_OPERAND extr_operand, DB_VALUE * dbval, DB_VALUE * res, tp_domain * domain);
 /* CBRD-27583: planned = the type the concatenation's value has, result_conv its converter into domain_p */
 extern int qdata_strcat_dbval (DB_VALUE * dbval1, DB_VALUE * dbval2, DB_VALUE * res, tp_domain * domain_p,
-			       DB_TYPE planned, TP_VALUE_CONVERTER result_conv, const ARITH_TYPE * arith);
+			       DB_TYPE planned, TP_VALUE_CONVERTER result_conv, ARITH_TYPE * arith);
 /* The error of an operand coercion that fails, as tp_value_auto_cast sets it */
 extern int qdata_operand_coercion_error (TP_DOMAIN_STATUS status, const DB_VALUE * value, const TP_DOMAIN * target);
 /* T_ADD, T_SUB, T_MUL or T_DIV over its operands' operand coercion, resolved before any row

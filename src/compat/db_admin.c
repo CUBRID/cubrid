@@ -74,6 +74,7 @@
 #include "sp_context_rules.hpp"
 #include "filesys_temp.hpp"
 #include "transaction_cl.h"
+#include "work_space.h"
 #include "xa_xid.h"
 
 #if !defined(WINDOWS)
@@ -1182,7 +1183,7 @@ db_restart_sub (int sub_index)
     }
 
   /*
-   * A sub-client does not create its own workspace heap (ws_init (true)) and the lea heap of the main client is
+   * A sub-client does not create its own workspace heap (ws_init (true)) and that of the main client is
    * not thread-safe. Let the threads other than the heap owner use malloc/free instead (see db_ws_alloc ()).
    * It must be set before any workspace allocation in this thread.
    */
@@ -1536,6 +1537,21 @@ db_get_variable (DB_VALUE * name, DB_VALUE * value)
  */
 
 /*
+ * db_free_rolled_back_objects() - free the classes and instances that rollbacks took out of the workspace
+ * return : none
+ *
+ * note : a procedure can end the transaction while a statement of this client waits for it and holds them
+ */
+static void
+db_free_rolled_back_objects (void)
+{
+  if (!tran_is_in_libcas ())
+    {
+      ws_free_deferred_objects ();
+    }
+}
+
+/*
  * db_commit_transaction() - Commits the current transaction.
  *    You must call this function if you want changes to be made permanent.
  * return : error code.
@@ -1561,6 +1577,7 @@ db_commit_transaction (void)
   retval = tran_commit (false);
 
   cubmethod::get_callback_handler ()->free_query_handle_all (true);
+  db_free_rolled_back_objects ();
 
   return (retval);
 }
@@ -1591,6 +1608,7 @@ db_abort_transaction (void)
   error = tran_abort ();
 
   cubmethod::get_callback_handler ()->free_query_handle_all (true);
+  db_free_rolled_back_objects ();
 
   return (error);
 }
