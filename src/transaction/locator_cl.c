@@ -4101,6 +4101,13 @@ locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
       return;
     }
 
+  if (OID_ISTEMP (ws_oid (mop)))
+    {
+      /* locator_mflush () may have dropped the lock, but the server cannot lock an instance it did not insert:
+       * cache X_LOCK again, as locator_add_instance () does */
+      ws_set_lock (mop, X_LOCK);
+    }
+
   /* the changes of the object are not counted as flushed, so it keeps the trigger bit of its changes */
   ws_dirty_keep_trigger_involved (mop);
 }
@@ -4936,10 +4943,11 @@ locator_mflush (MOP mop, void *mf)
   if (mflush->decache || operation == LC_FLUSH_DELETE || decache_upload || decache_lob)
     {
       ws_decache (mop);
-      if (decache_upload || (decache_lob && LC_IS_FLUSH_INSERT (operation)))
+      if (decache_upload || decache_lob)
 	{
-	  /* the server holds no lock on an instance it inserts, but locator_add_instance () cached X_LOCK on the mop;
-	   * once the object is decached that lock would make the next fetch ask for the dirty version without a lock */
+	  /* the server may hold no lock on the row this flush leaves: it takes none on a row it inserts, which an update
+	   * that moves a row to another partition does too. With the X_LOCK cached on the mop, the next fetch would ask
+	   * for the dirty version without a lock: drop it, so that the fetch asks for the lock it needs */
 	  ws_set_lock (mop, NULL_LOCK);
 	}
     }

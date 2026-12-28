@@ -2623,17 +2623,19 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 	  else
 	    {
 	      bool was_dirty = WS_ISDIRTY (OBT_BASE_OBJECT (template_ptr));
-	      bool cleaned = false;
+	      bool refetch = false;
 
 	      /* lock the object first, then evaluate the triggers */
 	      if (!(error = access_object (template_ptr, &object, &mobj)))
 		{
-		  /* the row is not changed yet: a flush in a BEFORE trigger need not write it */
-		  if (!was_dirty && template_ptr->base_object == NULL && !object->is_vid
-		      && !template_ptr->is_class_update)
+		  if (template_ptr->base_object == NULL && !object->is_vid && !template_ptr->is_class_update)
 		    {
-		      ws_clean (object);
-		      cleaned = true;
+		      if (!was_dirty)
+			{
+			  /* the row is not changed yet: a flush in a BEFORE trigger need not write it */
+			  ws_clean (object);
+			}
+		      refetch = true;
 		    }
 		  if ((error = tr_before_object (trstate, object, temp)))
 		    {
@@ -2642,12 +2644,13 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		}
 
 	      /* in some cases, the object has been decached in before trigger. we need fetch it again. */
-	      /* a cleaned row is fetched again too, to mark it dirty before it changes */
+	      /* a row is always fetched again, to lock it and mark it dirty before it changes: it was cleaned above, or a
+	       * trigger flushed it and read it again, possibly into the same memory */
 	      /* a trigger that flushed and decached the row, then read it again, leaves decached reset by ws_mop ()
 	       * but mobj freed: the memory pointer of the object tells it (a class update has no mobj) */
 	      if (error == NO_ERROR
 		  && (object->decached || (mobj != NULL && object->object != mobj)
-		      || (cleaned && !WS_IS_DELETED (object))))
+		      || (refetch && !WS_IS_DELETED (object))))
 		{
 		  error = au_fetch_instance_force (object, &mobj, AU_FETCH_UPDATE, LC_FETCH_MVCC_VERSION);
 		  object->pruning_type = template_ptr->pruning_type;
