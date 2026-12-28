@@ -4101,7 +4101,7 @@ locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
       return;
     }
 
-  if (OID_ISTEMP (ws_oid (mop)))
+  if (ws_class_mop (mop) != sm_Root_class_mop && OID_ISTEMP (ws_oid (mop)))
     {
       /* locator_mflush () may have dropped the lock, but the server cannot lock an instance it did not insert:
        * cache X_LOCK again, as locator_add_instance () does */

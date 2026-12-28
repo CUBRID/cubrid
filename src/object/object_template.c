@@ -2644,8 +2644,8 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		}
 
 	      /* in some cases, the object has been decached in before trigger. we need fetch it again. */
-	      /* a row is always fetched again, to lock it and mark it dirty before it changes: it was cleaned above, or a
-	       * trigger flushed it and read it again, possibly into the same memory */
+	      /* a row updated through its own table is fetched again too, to mark it dirty before it changes: it was
+	       * cleaned above, or a trigger flushed it and read it again, possibly into the same memory */
 	      /* a trigger that flushed and decached the row, then read it again, leaves decached reset by ws_mop ()
 	       * but mobj freed: the memory pointer of the object tells it (a class update has no mobj) */
 	      if (error == NO_ERROR
