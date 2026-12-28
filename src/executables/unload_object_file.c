@@ -99,6 +99,8 @@ static int write_object_file (TEXT_BUFFER_BLK * head);
 static int binary_compress_output (TEXT_BUFFER_BLK * head, TEXT_BUFFER_BLK ** compressed);
 
 static FILE *internal_lob_unload_fp = NULL;
+static char internal_lob_unload_path[PATH_MAX];
+static bool internal_lob_unload_failed = false;	/* a write error of this file was reported */
 static off_t internal_lob_unload_end = 0;	/* end of the last whole entry: a failed one is cut back to it */
 static pthread_mutex_t internal_lob_unload_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -801,10 +803,28 @@ need_append_dot (const char *val)
   return true;
 }
 
+/* a write to the LOB file failed: say why, as write_object_file () does, once for the file */
+static int
+internal_lob_unload_sidecar_write_error (void)
+{
+  const char *cause = strerror (errno);
+
+  if (!internal_lob_unload_failed)
+    {
+      internal_lob_unload_failed = true;
+      /* the newline ends a progress line of -v on the screen */
+      fprintf (stderr, "\n");
+      PRINT_AND_LOG_ERR_MSG ("%s: %s.\n", internal_lob_unload_path, cause);
+      fflush (stderr);
+    }
+  /* the cause is printed above; an older error must not pass for it */
+  er_clear ();
+  return ER_IO_WRITE;
+}
+
 int
 internal_lob_unload_sidecar_open (const char *output_dirname, const char *output_prefix)
 {
-  char path[PATH_MAX];
   int written;
 
   if (output_dirname == NULL)
@@ -816,20 +836,21 @@ internal_lob_unload_sidecar_open (const char *output_dirname, const char *output
       output_prefix = "";
     }
 
-  internal_lob_unload_sidecar_close ();
+  (void) internal_lob_unload_sidecar_close ();
+  internal_lob_unload_failed = false;
 
-  written = snprintf (path, sizeof (path), "%s/%s%s", output_dirname, output_prefix, INTERNAL_LOB_SIDECAR_SUFFIX);
-  if (written < 0 || written >= (int) sizeof (path))
+  written = snprintf (internal_lob_unload_path, sizeof (internal_lob_unload_path), "%s/%s%s", output_dirname,
+		      output_prefix, INTERNAL_LOB_SIDECAR_SUFFIX);
+  if (written < 0 || written >= (int) sizeof (internal_lob_unload_path))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
       return ER_FAILED;
     }
 
-  internal_lob_unload_fp = fopen (path, "wb");
+  internal_lob_unload_fp = fopen (internal_lob_unload_path, "wb");
   if (internal_lob_unload_fp == NULL)
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      return ER_FAILED;
+      return internal_lob_unload_sidecar_write_error ();
     }
 
   /* CLOB / BLOB carry no per-value charset or collation; the bytes are interpreted with the
@@ -839,22 +860,31 @@ internal_lob_unload_sidecar_open (const char *output_dirname, const char *output
 	       lang_charset_name (LANG_SYS_CODESET), lang_get_collation_name (LANG_SYS_COLLATION)) < 0
       || (internal_lob_unload_end = ftello (internal_lob_unload_fp)) < 0)
     {
-      internal_lob_unload_sidecar_close ();
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      return ER_FAILED;
+      int error = internal_lob_unload_sidecar_write_error ();
+
+      (void) internal_lob_unload_sidecar_close ();
+      return error;
     }
 
   return NO_ERROR;
 }
 
-void
+/* return: an error when any write to the file failed; the last buffered bytes are written only here */
+int
 internal_lob_unload_sidecar_close (void)
 {
+  int error = NO_ERROR;
+
   if (internal_lob_unload_fp != NULL)
     {
-      fclose (internal_lob_unload_fp);
+      if (fclose (internal_lob_unload_fp) != 0)
+	{
+	  (void) internal_lob_unload_sidecar_write_error ();
+	}
       internal_lob_unload_fp = NULL;
+      error = internal_lob_unload_failed ? ER_IO_WRITE : NO_ERROR;
     }
+  return error;
 }
 
 /* compress one block and make its header (INTERNAL_LOB_SIDECAR_BLOCK_HEADER_SIZE bytes) */
@@ -887,7 +917,7 @@ internal_lob_unload_sidecar_drop_entry (void)
       || ftruncate (fileno (internal_lob_unload_fp), internal_lob_unload_end) != 0
       || fseeko (internal_lob_unload_fp, internal_lob_unload_end, SEEK_SET) != 0)
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
+      (void) internal_lob_unload_sidecar_write_error ();
     }
 }
 
@@ -907,8 +937,7 @@ internal_lob_unload_sidecar_write_block (FILE * fp, const char *data, int len, c
   if (fwrite (header, 1, sizeof (header), fp) != sizeof (header)
       || fwrite (comp_buffer, 1, (size_t) compressed_size, fp) != (size_t) compressed_size)
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      return ER_FAILED;
+      return internal_lob_unload_sidecar_write_error ();
     }
 
   *stored_len += (DB_BIGINT) (INTERNAL_LOB_SIDECAR_BLOCK_HEADER_SIZE + compressed_size);
@@ -1049,8 +1078,7 @@ internal_lob_unload_sidecar_write_small (char lob_type, const char *key, int key
 	      || fwrite (comp_buffer, 1, (size_t) compressed_size, internal_lob_unload_fp) != (size_t) compressed_size))
       || fputc ('\n', internal_lob_unload_fp) == EOF)
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      error = ER_FAILED;
+      error = internal_lob_unload_sidecar_write_error ();
       internal_lob_unload_sidecar_drop_entry ();
     }
   else
@@ -1157,8 +1185,7 @@ internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int ke
   if (fprintf (internal_lob_unload_fp, "%c\t%d\t", lob_type, key_len) < 0
       || fwrite (key, 1, (size_t) key_len, internal_lob_unload_fp) != (size_t) key_len)
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      error = ER_FAILED;
+      error = internal_lob_unload_sidecar_write_error ();
       goto exit;
     }
   /* The stored size is only known after compressing, so reserve a fixed-width field and
@@ -1166,8 +1193,7 @@ internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int ke
   stored_len_pos = ftello (internal_lob_unload_fp);
   if (stored_len_pos < 0 || internal_lob_unload_sidecar_print_sizes (data_len, bit_length, 0) < 0)
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      error = ER_FAILED;
+      error = internal_lob_unload_sidecar_write_error ();
       goto exit;
     }
 
@@ -1209,8 +1235,7 @@ internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int ke
 
   if (fputc ('\n', internal_lob_unload_fp) == EOF)
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      error = ER_FAILED;
+      error = internal_lob_unload_sidecar_write_error ();
       goto exit;
     }
 
@@ -1222,8 +1247,7 @@ internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int ke
 	|| internal_lob_unload_sidecar_print_sizes (data_len, bit_length, stored_len) < 0
 	|| fseeko (internal_lob_unload_fp, end_pos, SEEK_SET) != 0)
       {
-	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-	error = ER_FAILED;
+	error = internal_lob_unload_sidecar_write_error ();
       }
     else
       {
