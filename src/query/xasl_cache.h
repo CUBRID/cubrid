@@ -124,6 +124,7 @@ struct xasl_cache_ent
   XASL_CLONE one_clone;
   int n_cache_clones;
   int cache_clones_capacity;
+  INT32 last_clone_size;	/* memory of the clone built last, 0 before the first */
   pthread_mutex_t cache_clones_mutex;
 
   /* RT check */
@@ -163,6 +164,7 @@ enum xasl_cache_rt_check_result
 };
 
 extern int xcache_initialize (THREAD_ENTRY * thread_p);
+extern size_t xcache_get_max_memory_size (void);
 extern void xcache_finalize (THREAD_ENTRY * thread_p);
 
 extern int xcache_find_sha1 (THREAD_ENTRY * thread_p, const SHA1Hash * sha1, const XASL_CACHE_SEARCH_MODE search_mode,
@@ -171,6 +173,8 @@ extern int xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_
 					    XASL_CACHE_ENTRY ** xcache_entry, XASL_CLONE * xclone);
 extern int xcache_clone_fixed_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL_CLONE * xclone);
 extern void xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
+extern char *xcache_alloc_block (size_t size);
+extern void xcache_free_block (char *block);
 extern int xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_STREAM * stream,
 			  int n_oid, const OID * class_oids, const int *class_locks,
 			  const int *tcards, XASL_CACHE_ENTRY ** xcache_entry);
@@ -182,6 +186,9 @@ extern void xcache_dump (THREAD_ENTRY * thread_p, FILE * fp);
 
 extern bool xcache_can_entry_cache_list (XASL_CACHE_ENTRY * xcache_entry);
 
+#if defined (SERVER_MODE)
+extern void xcache_charge_clone (THREAD_ENTRY * thread_p, XASL_CLONE * xclone);
+#endif /* SERVER_MODE */
 extern void xcache_retire_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL_CLONE * xclone);
 extern int xcache_get_entry_count (void);
 extern bool xcache_uses_clones (void);
