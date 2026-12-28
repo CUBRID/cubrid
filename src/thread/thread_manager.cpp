@@ -37,6 +37,7 @@
 #endif // SERVER_MODE
 
 // project includes
+#include "customheaps.h"
 #include "error_manager.h"
 #include "log_impl.h"
 #include "lock_free.h"
@@ -52,7 +53,7 @@
 
 namespace cubthread
 {
-  thread_local entry *tl_Entry_p = NULL;
+  THREAD_LOCAL_TRIVIAL entry *tl_Entry_p = NULL;
 
   manager::manager (void)
     : m_max_threads (0)
@@ -60,6 +61,7 @@ namespace cubthread
     , m_worker_pools ()
     , m_daemons ()
     , m_all_entries (NULL)
+    , m_private_heap_area (NULL)
     , m_entry_dispatcher (NULL)
     , m_available_entries_count (0)
     , m_lf_tran_sys (NULL)
@@ -76,6 +78,7 @@ namespace cubthread
 
     delete m_entry_dispatcher;
     delete [] m_all_entries;
+    free (m_private_heap_area);	// after the entries, whose private heaps are in it
     delete m_lf_tran_sys;
   }
 
@@ -95,6 +98,14 @@ namespace cubthread
     // entry::index is an int. The cast tells GCC 14 that the array size cannot overflow (-Walloc-size-larger-than)
     assert (m_max_threads < (std::size_t) std::numeric_limits<int>::max ());
     m_all_entries = new entry[static_cast<unsigned int> (m_max_threads)];
+    // The pool is sized for the most threads the server may ever start, and most of its entries are never claimed. Each
+    // entry gets its private heap when a thread first claims it (claim_entry ()). The memory is one block, of which the
+    // system gives only the pages in use, and not malloc () in the claiming thread, which would make an arena for it.
+    m_private_heap_area = (char *) malloc (m_max_threads * LEA_HEAP_BASE_SIZE);
+    if (m_private_heap_area == NULL)
+      {
+	throw std::bad_alloc ();
+      }
     m_entry_dispatcher = new entry_dispatcher (m_all_entries, m_max_threads);
 #endif // not SA_MODE = SERVER_MODE
   }
@@ -239,6 +250,10 @@ namespace cubthread
   manager::claim_entry (void)
   {
     tl_Entry_p = m_entry_dispatcher->claim ();
+    if (tl_Entry_p->private_heap_id == 0)
+      {
+	tl_Entry_p->create_private_heap (m_private_heap_area + (tl_Entry_p - m_all_entries) * LEA_HEAP_BASE_SIZE);
+      }
 
     return tl_Entry_p;
   }
@@ -283,6 +298,11 @@ namespace cubthread
   void
   manager::return_lock_free_transaction_entries (void)
   {
+    if (m_lf_tran_sys == NULL)
+      {
+	// the boot failed before the entries got their transactions (initialize_thread_entries ())
+	return;
+      }
     for (std::size_t index = 0; index < m_max_threads; index++)
       {
 	m_all_entries[index].return_lock_free_transaction_entries ();
@@ -334,6 +354,7 @@ namespace cubthread
     // init main entry
     assert (Main_entry_p == NULL);
     Main_entry_p = new entry ();
+    Main_entry_p->create_private_heap (NULL);
     Main_entry_p->type = TT_MASTER;
     Main_entry_p->index = 0;
     Main_entry_p->register_id ();
@@ -391,7 +412,16 @@ namespace cubthread
     assert (Manager != NULL);
 
     Manager->set_max_thread_count_from_config ();
-    Manager->alloc_entries ();
+    try
+      {
+	Manager->alloc_entries ();
+      }
+    catch (const std::bad_alloc &)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		(size_t) get_max_thread_count () * (sizeof (entry) + LEA_HEAP_BASE_SIZE));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
 #endif // SERVER_MODE
 
     // note: even though SA_MODE does not really need to synchronize access on lock-free structures, it is better to
@@ -437,17 +467,6 @@ namespace cubthread
     // the main/system thread entry; lives outside manager::get_all_entries (). may be NULL before initialize ()
     // or after finalize (). in SA_MODE this is the only entry (get_all_entries () is empty).
     return Main_entry_p;
-  }
-
-  entry &
-  get_entry (void)
-  {
-    // shouldn't be called
-    // todo: add thread_p to error manager; or something
-    // er_print_callstack (ARG_FILE_LINE, "warning: manager::get_entry is called");
-    // todo
-    assert (tl_Entry_p != NULL);
-    return *tl_Entry_p;
   }
 
   void

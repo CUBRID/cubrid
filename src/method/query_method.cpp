@@ -369,8 +369,8 @@ method_invoke_builtin_internal (DB_VALUE & result, std::vector<DB_VALUE> &args, 
   int error = NO_ERROR;
   int turn_on_auth = 1;
 
-  /* The first position # is for the object ID */
-  int num_args = sig.arg.arg_size + 1;
+  /* arg_size counts the object ID, at the first position, too (see jsp_make_pl_signature ()) */
+  int num_args = sig.arg.arg_size;
 
   // *INDENT-OFF*
   std::vector <DB_VALUE *> arg_val_p (num_args + 1, NULL);

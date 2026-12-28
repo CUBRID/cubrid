@@ -2152,6 +2152,13 @@ db_compile_statement_local_internal (DB_SESSION * session)
 	}
     }
 
+  pt_prelock_cached_classes (parser, statement);
+  if (pt_has_error (parser))
+    {
+      pt_report_to_ersys_with_statement (parser, PT_SYNTAX, statement);
+      return er_errid ();
+    }
+
   /*
      pt_rewrite_for_dblink:
      the dblink with remote-table-name@server-name should be converted as
@@ -7466,6 +7473,28 @@ PARSER_CONTEXT *
 db_get_parser (DB_SESSION * session)
 {
   return session->parser;
+}
+
+/*
+ * db_check_internal_lob_content_bind () - Refuse a BLOB/CLOB a driver binds with its content anywhere but as a LOB
+ *   column value (do_check_internal_lob_content_host_var ())
+ *   return: NO_ERROR or error code
+ *   session(in): compilation session
+ *   stmt(in): statement number of compiled statement
+ *   index(in): the host variable
+ */
+int
+db_check_internal_lob_content_bind (DB_SESSION * session, int stmt, int index)
+{
+  PT_NODE *statement;
+
+  if (session == NULL || session->parser == NULL || session->statements == NULL || stmt < 1
+      || stmt > session->dimension || (statement = session->statements[stmt - 1]) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+  return do_check_internal_lob_content_host_var (session->parser, statement, index);
 }
 #endif /* !defined (SERVER_MODE) */
 
