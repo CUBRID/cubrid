@@ -210,6 +210,7 @@ namespace memoize
   {
     std::vector<DB_VALUE *> m_outer_slots;
     std::vector<regu_variable_node *> m_regus;
+    std::vector<XASL_NODE *> m_visited;
 
     void collect (regu_variable_node *regu)
     {
@@ -331,6 +332,13 @@ namespace memoize
     /* a node of a subquery the inner's predicates read */
     void collect_node (XASL_NODE *node)
     {
+      /* PRIOR, CONNECT_BY_ROOT and SYS_CONNECT_BY_PATH hold a pointer to the block they are in */
+      if (std::find (m_visited.begin (), m_visited.end (), node) != m_visited.end ())
+	{
+	  return;
+	}
+      m_visited.push_back (node);
+
       for (ACCESS_SPEC_TYPE *spec = node->spec_list; spec != nullptr; spec = spec->next)
 	{
 	  collect_spec (spec);

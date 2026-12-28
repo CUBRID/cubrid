@@ -3045,6 +3045,8 @@ struct pt_name_info
 							 * a host variable after the alias resolution */
 #define PT_NAME_INFO_DBLINK_PLACEHOLDER 262144	/* the column a DBLink spec is given when the statement references none of
 						 * the remote table's columns. no name in the statement binds to it */
+#define PT_NAME_INFO_GROUP_HAVING_ALIAS 524288	/* name in group by/having/order by with the same name as an alias of
+						 * the select list. it is not looked for in the scopes of outer queries */
 
   int flag;
 #define PT_NAME_INFO_IS_FLAGED(e, f)    ((e)->info.name.flag & (int) (f))
@@ -4588,6 +4590,10 @@ struct parser_context
     unsigned print_dblink_src_as_written:1;	/* print a remote table a statement reads as
 						 * <table>@<server>, not as the derived table it is rewritten
 						 * into: the text of a trigger, which is compiled again */
+    unsigned read_blob_clob_as_external:1;	/* CBRD-28540: BLOB, CLOB and their functions are those of a version
+						 * before CBRD-26929: the grammar makes BFILE, CFILE and theirs.
+						 * loaddb sets it for a file without UNLOADDB_INTERNAL_LOB_MARK */
+    unsigned has_blob_clob_as_external:1;	/* the grammar did so in the statement being parsed */
   } flag;
 };
 

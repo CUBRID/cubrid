@@ -60,6 +60,7 @@ set(SA_MODE_TESTS
   test_oos_workspace
   test_oos_spacedb
   test_oos_vacuum_retry_filter
+  test_vacuum_sa_interrupt
 )
 
 foreach(test_name ${SA_MODE_TESTS})
@@ -201,6 +202,29 @@ add_test(NAME oos_cleanup_no_logging_db
 )
 set_tests_properties(oos_cleanup_no_logging_db
   PROPERTIES FIXTURES_CLEANUP OOS_NO_LOGGING_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
+)
+
+# test_vacuum_sa_interrupt needs log blocks that only its own VACUUM statements may consume.
+add_test(NAME oos_setup_vacuum_interrupt_db
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "CUBRID_DATABASES=$ENV{CUBRID_DATABASES}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/setup_isolated_db.sh" vacintrdb
+)
+set_tests_properties(oos_setup_vacuum_interrupt_db
+  PROPERTIES FIXTURES_SETUP VACUUM_INTERRUPT_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
+)
+
+add_test(NAME oos_cleanup_vacuum_interrupt_db
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "CUBRID_DATABASES=$ENV{CUBRID_DATABASES}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cleanup_isolated_db.sh" vacintrdb
+)
+set_tests_properties(oos_cleanup_vacuum_interrupt_db
+  PROPERTIES FIXTURES_CLEANUP VACUUM_INTERRUPT_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
 )
 
 # test_oos_corrupted_slot corrupts a slot of a buffered OOS page without logging the change; a process that
@@ -401,6 +425,11 @@ add_test(NAME test_oos_no_logging COMMAND test_oos_no_logging)
 set_tests_properties(test_oos_no_logging
   PROPERTIES FIXTURES_REQUIRED OOS_NO_LOGGING_DB RUN_SERIAL TRUE TIMEOUT 60
 )
+# a stand-alone VACUUM statement that is interrupted between log blocks fails, and the next one completes (CBRD-28428).
+add_test(NAME test_vacuum_sa_interrupt COMMAND test_vacuum_sa_interrupt)
+set_tests_properties(test_vacuum_sa_interrupt
+  PROPERTIES FIXTURES_REQUIRED VACUUM_INTERRUPT_DB RESOURCE_LOCK VACUUM_INTERRUPT_DB TIMEOUT 60
+)
 add_test(NAME test_oos_remove_file COMMAND test_oos_remove_file)
 add_test(NAME test_oos_bestspace COMMAND test_oos_bestspace)
 # growth-gate incremental sweep: delete bursts must not grow the OOS file on re-insert (CBRD-26786).
@@ -511,6 +540,7 @@ string(CONCAT oos_real_vacuum_latch_timeout_filter
   "OosRealVacuumHeaderHeld.RelocatedRowOosReclaimedAfterHeaderLookupFailure:"
   "OosRealVacuumHeaderHeld.UnrelatedHeapVacuumedWhileHeaderLookupKeepsFailing:"
   "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHeaderLookupKeepsFailing:"
+  "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHomePageFixTimesOut:"
   "OosRealVacuumHeaderHeld.LiveOosRowInsidVacuumDoesNotWaitForHeldHeapHeader"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout
@@ -518,6 +548,7 @@ add_test(NAME test_oos_real_vacuum_latch_timeout
 )
 string(CONCAT oos_real_vacuum_latch_timeout_retry_filter
   "OosRealVacuumHeaderHeld.FailingHeapCostsOneLookupPerRun:"
+  "OosRealVacuumHeaderHeld.SkippedPageIsVacuumedWhileHeaderLookupOfAnotherHeapKeepsFailing:"
   "OosRealVacuumHeaderHeld.ShortFailureLeavesTheBlockToARunOneSecondLater"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout_retry
