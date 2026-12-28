@@ -738,6 +738,7 @@ xcache_entry_init (void *entry)
   xcache_entry->sql_info.sql_hash_text = NULL;
   xcache_entry->sql_info.sql_user_text = NULL;
   xcache_entry->sql_info.sql_plan_text = NULL;
+  xcache_entry->sql_text_size = 0;
 
   XASL_ID_SET_NULL (&xcache_entry->xasl_id);
   xcache_entry->stream.xasl_id = NULL;
@@ -2171,6 +2172,7 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
       (*xcache_entry)->sql_info.sql_hash_text = sql_hash_text;
       (*xcache_entry)->sql_info.sql_user_text = sql_user_text;
       (*xcache_entry)->sql_info.sql_plan_text = sql_plan_text;
+      (*xcache_entry)->sql_text_size = (int) (sql_hash_text_len + sql_user_text_len + sql_plan_text_len);
       (*xcache_entry)->stream = *stream;
       (*xcache_entry)->time_last_rt_check = (INT64) time_stored.tv_sec;
       (*xcache_entry)->time_last_used = time_stored;
@@ -2553,13 +2555,12 @@ static INT32
 xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry)
 {
   const EXECUTION_INFO *info = &xcache_entry->sql_info;
-  size_t texts_size = strlen (info->sql_hash_text) + (info->sql_user_text != NULL ? strlen (info->sql_user_text) : 0)
-    + (info->sql_plan_text != NULL ? strlen (info->sql_plan_text) : 0);
 
   return (INT32) (sizeof (XASL_CACHE_ENTRY) + sizeof (XASL_CLONE) * xcache_entry->cache_clones_capacity)
     + xcache_get_block_memory (xcache_entry->stream.buffer, xcache_entry->stream.buffer_size)
     + xcache_get_block_memory (info->sql_hash_text,
-			       texts_size + sizeof (XCACHE_RELATED_OBJECT) * xcache_entry->n_related_objects);
+			       xcache_entry->sql_text_size
+			       + sizeof (XCACHE_RELATED_OBJECT) * xcache_entry->n_related_objects);
 }
 
 /*
