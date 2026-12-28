@@ -2401,6 +2401,9 @@ rtmem_account_must_end (rtmem_query_account_t * acc)
     {
       return true;
     }
+  /* Without the lock of the bucket. A request is published by the exchange of abort_req (ACQ_REL), after its size (RELEASE in
+   * flags); who saw it (ACQUIRE) compared with that size or a newer one. A newer request that comes after the comparison is
+   * taken back too: abort_since_sec stays, so the next scan asks again. */
   rtmem_account_clear_abort_req (acc);
   return false;
 }
