@@ -3397,7 +3397,12 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
     }
   else if (interrupt == true)
     {
-      if (clear)
+      if (clear && lock_group_keep_interrupt (tdes->tran_index))
+	{
+	  /* the other threads of the parallel section have to find it too: it is cleared as the section closes */
+	  *continue_checking = true;
+	}
+      else if (clear)
 	{
 	  tdes->interrupt = false;
 #if !defined (HAVE_ATOMIC_BUILTINS)
