@@ -415,13 +415,20 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, bool reserve_a
 
   bool manual = (workmem_get_policy () == WORKMEM_POLICY_MANUAL);
   size_t target = workmem_get_reservable_bytes ();
-  if (!__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE) || target == 0)
+  if (!__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE))
     {
       __atomic_store_n (&area->grant_bytes, op_max_bytes, __ATOMIC_RELEASE);
       return op_max_bytes;
     }
 
   int64_t n_new = __atomic_fetch_add (&g_wm_grant.active_workareas, 1, __ATOMIC_SEQ_CST) + 1;
+  if (target == 0)
+    {
+      /* no limit now; counted, so that the area obeys one that is set while it grows */
+      __atomic_store_n (&area->grant_bytes, op_max_bytes, __ATOMIC_RELEASE);
+      area->counted = true;
+      return op_max_bytes;
+    }
   int64_t untunable = workmem_get_non_workarea_untunable_bytes ();
   size_t auto_target = (untunable >= 0 && target > (size_t) untunable) ? (target - (size_t) untunable) : 0;
   size_t b = manual ? op_max_bytes : (auto_target > 0) ? (auto_target / (size_t) n_new) : floor_bytes;
