@@ -16244,7 +16244,8 @@ reserved_func
 
 			if (node_unit)
 			  {
-			    node_unit->info.expr.qualifier = $8;
+			    /* the unit is the value of an INTEGER constant */
+			    node_unit->info.value.data_value.i = $8;
 			    node_unit->type_enum = PT_TYPE_INTEGER;
 			  }
 
@@ -16273,7 +16274,8 @@ reserved_func
 
 			if (node_unit)
 			  {
-			    node_unit->info.expr.qualifier = $8;
+			    /* the unit is the value of an INTEGER constant */
+			    node_unit->info.value.data_value.i = $8;
 			    node_unit->type_enum = PT_TYPE_INTEGER;
 			  }
 
@@ -16449,7 +16451,13 @@ reserved_func
 	  '(' expression_ opt_using_charset ')'
 		{ pop_msg(); }
 		{{
-			PT_NODE *node = parser_make_expression (this_parser, PT_CLOB_TO_CHAR, $4, $5, NULL);
+			PT_OP_TYPE op = PT_CLOB_TO_CHAR;
+			if (this_parser->flag.read_blob_clob_as_external)
+			  {
+			    this_parser->flag.has_blob_clob_as_external = 1;
+			    op = PT_CFILE_TO_CHAR;
+			  }
+			PT_NODE *node = parser_make_expression (this_parser, op, $4, $5, NULL);
 			PICE (node);
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
@@ -19783,13 +19791,21 @@ primitive_type
 			 * codeset / collation slots are not used — mirrors BFILE/CFILE.
 			 * Server uses LANG_SYS_CODESET (createdb codeset) at runtime. */
 			container_2 ctn;
-			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
-			if (dt)
+			if (this_parser->flag.read_blob_clob_as_external)
 			  {
-			    dt->type_enum = PT_TYPE_BLOB;
-			    dt->info.data_type.precision = DB_MAX_LOB_PRECISION;
+			    this_parser->flag.has_blob_clob_as_external = 1;
+			    SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_BFILE), NULL);
 			  }
-			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_BLOB), dt);
+			else
+			  {
+			    PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
+			    if (dt)
+			      {
+				dt->type_enum = PT_TYPE_BLOB;
+				dt->info.data_type.precision = DB_MAX_LOB_PRECISION;
+			      }
+			    SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_BLOB), dt);
+			  }
 			$$ = ctn;
 		}}
 	| CLOB_
@@ -19799,13 +19815,21 @@ primitive_type
 			 * codeset / collation slots are not used — mirrors BFILE/CFILE.
 			 * Server uses LANG_SYS_CODESET (createdb codeset) at runtime. */
 			container_2 ctn;
-			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
-			if (dt)
+			if (this_parser->flag.read_blob_clob_as_external)
 			  {
-			    dt->type_enum = PT_TYPE_CLOB;
-			    dt->info.data_type.precision = DB_MAX_LOB_PRECISION;
+			    this_parser->flag.has_blob_clob_as_external = 1;
+			    SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CFILE), NULL);
 			  }
-			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CLOB), dt);
+			else
+			  {
+			    PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
+			    if (dt)
+			      {
+				dt->type_enum = PT_TYPE_CLOB;
+				dt->info.data_type.precision = DB_MAX_LOB_PRECISION;
+			      }
+			    SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CLOB), dt);
+			  }
 			$$ = ctn;
 		}}
 	| class_name opt_identity
@@ -23486,16 +23510,10 @@ parser_make_expression (PARSER_CONTEXT * parser, PT_OP_TYPE OP, PT_NODE * arg1, 
 	  parser_cannot_cache = true;
 	}
 
-      if (OP == PT_SYS_TIME || OP == PT_CURRENT_TIME || OP == PT_SYS_DATE
-	  || OP == PT_CURRENT_DATE || OP == PT_SYS_DATETIME
-	  || OP == PT_CURRENT_DATETIME || OP == PT_SYS_TIMESTAMP
-	  || OP == PT_CURRENT_TIMESTAMP || OP == PT_UTC_TIME
-	  || OP == PT_UTC_DATE || OP == PT_UNIX_TIMESTAMP
-	  || OP == PT_TZ_OFFSET || OP == PT_UTC_TIMESTAMP
-	  || OP == PT_UUID)
+      /* the arguments are not evaluated yet, so the conservative answer is taken: UUID(4) needs no clock but
+       * its version is only known at evaluation */
+      if (pt_op_reads_statement_clock (OP, NULL) || OP == PT_UUID)
 	{
-	  /* UUID(4) does not need si_datetime. 
-	   * but we cant evaluate argument now, so UUID(4) has unnecessary overhead */
 	  parser_si_datetime = true;
 	  parser_cannot_cache = true;
 	}
@@ -24843,6 +24861,15 @@ parser_keyword_func (const char *name, PT_NODE * args)
 
   parser_function_code = PT_EMPTY;
   c = parser_count_list (args);
+  if (this_parser->flag.read_blob_clob_as_external)
+    {
+      const char *external_name = pt_external_lob_function_name (name, (int) strlen (name));
+      if (external_name != NULL)
+	{
+	  this_parser->flag.has_blob_clob_as_external = 1;
+	  name = external_name;
+	}
+    }
   key = pt_find_function_name (name);
   if (key == NULL)
     return NULL;
@@ -27014,6 +27041,23 @@ pt_set_plcsql_body_impl(PT_NODE* node, PT_NODE* body, int start, int spec_start,
     }
 
     char* impl = buff + (spec_start - start);
+
+    if (this_parser->flag.read_blob_clob_as_external) {
+        // the block is compiled from its text, by parsers that do not have the flag
+        char* text = pt_text_with_external_lob_names(this_parser, buff);
+
+        impl[spec_end - spec_start] = '\0';
+        impl = pt_text_with_external_lob_names(this_parser, impl);
+        if (text == NULL || impl == NULL) {
+            return -1;
+        }
+
+        node->sql_user_text = text;
+        node->sql_user_text_len = (int) strlen(text);
+        body->info.sp_body.impl = pt_create_string_literal_node_w_charset_coll(impl, (int) strlen(impl));
+
+        return 0;
+    }
 
     node->sql_user_text = buff;
     node->sql_user_text_len = read_sz;

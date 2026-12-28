@@ -303,9 +303,10 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
 	    {
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE,
 				 "log_rv_undo_record: Error applying compensation at log_lsa=(%lld, %d), "
-				 "rcv = {mvccid=%llu, offset = %d, data_length = %d}",
+				 "rcv = {mvccid=%llu, offset = %d, data_length = %d}, error %d: %s",
 				 (long long int) rcv_undo_lsa->pageid, (int) rcv_undo_lsa->offset,
-				 (unsigned long long int) rcv->mvcc_id, (int) rcv->offset, (int) rcv->length);
+				 (unsigned long long int) rcv->mvcc_id, (int) rcv->offset, (int) rcv->length,
+				 error_code, er_msg ());
 	    }
 	  else if (RCV_IS_BTREE_LOGICAL_LOG (rcvindex) && prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
 	    {
@@ -339,10 +340,10 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
 
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE,
 				 "log_rv_undo_record: Error applying compensation at log_lsa=(%lld, %d), "
-				 "rcv = {mvccid=%llu, vpid=(%d, %d), offset = %d, data_length = %d}",
+				 "rcv = {mvccid=%llu, vpid=(%d, %d), offset = %d, data_length = %d}, error %d: %s",
 				 (long long int) rcv_undo_lsa->pageid, (int) rcv_undo_lsa->offset,
 				 (unsigned long long int) rcv->mvcc_id, (int) vpid.pageid, (int) vpid.volid,
-				 (int) rcv->offset, (int) rcv->length);
+				 (int) rcv->offset, (int) rcv->length, error_code, er_msg ());
 	      goto end;
 	    }
 	}
@@ -477,10 +478,10 @@ log_rv_redo_record (THREAD_ENTRY * thread_p, log_reader & log_pgptr_reader,
 
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE,
 			     "log_rv_redo_record: Error applying redo record at log_lsa=(%lld, %d), "
-			     "rcv = {mvccid=%llu, vpid=(%d, %d), offset = %d, data_length = %d}",
+			     "rcv = {mvccid=%llu, vpid=(%d, %d), offset = %d, data_length = %d}, error %d: %s",
 			     (long long int) rcv_lsa_ptr->pageid, (int) rcv_lsa_ptr->offset,
 			     (long long int) rcv->mvcc_id, (int) vpid.pageid, (int) vpid.volid, (int) rcv->offset,
-			     (int) rcv->length);
+			     (int) rcv->length, error_code, er_msg ());
 	}
     }
   else
@@ -1745,7 +1746,10 @@ log_rv_analysis_sysop_end (THREAD_ENTRY * thread_p, int tran_id, LOG_LSA * log_l
       break;
 
     case LOG_SYSOP_END_COMMIT:
-      assert (tdes->state != TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE);
+      /* during the transaction postpone phase, a system operation may commit only if it started after the commit
+       * with postpone (see log_sysop_commit_internal); that it is not nested is checked only at run time */
+      assert (tdes->state != TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE
+	      || LSA_GE (&sysop_end->lastparent_lsa, &tdes->rcv.tran_start_postpone_lsa));
     case LOG_SYSOP_END_LOGICAL_UNDO:
     case LOG_SYSOP_END_LOGICAL_MVCC_UNDO:
       /* todo: I think it will be safer to save previous states in nested system operations, rather than rely on context

@@ -148,8 +148,21 @@ struct class_attr_ndv
   ATTR_NDV *attr_ndv;		/* Number of Distinct Values of column */
   INT64 total_rows;		/* exact row count when caller-provided (0 => server counts itself); on the
 				 * wire it rides in the trailing sentinel ATTR_NDV entry's ndv field */
+
+  /* what the same scan counted in each partition, for a partitioned class; none (0, NULL, NULL) when the scan did not
+   * count them (a page sample). Both arrays are malloc'ed: stats_free_partition_ndv () */
+  int part_cnt;
+  OID *part_oids;		/* [part_cnt] */
+  INT64 *part_ndv;		/* STATS_PARTITION_NDV_SIZE () values for each partition: its row count, then the NDV of
+				 * each column in the order of attr_ndv */
 };
-#define CLASS_ATTR_NDV_INITIALIZER	{0, NULL, 0}
+#define CLASS_ATTR_NDV_INITIALIZER	{0, NULL, 0, 0, NULL, NULL}
+
+/* number of values part_ndv holds for one partition */
+#define STATS_PARTITION_NDV_SIZE(attr_cnt)	(1 + (attr_cnt))
+
+extern int stats_alloc_partition_ndv (CLASS_ATTR_NDV * class_attr_ndv, int part_cnt, int attr_cnt);
+extern void stats_free_partition_ndv (CLASS_ATTR_NDV * class_attr_ndv);
 
 /* Sample statistics fed to the NDV estimator (CBRD-26667). Population NDV is
  * extrapolated from a uniform sample's distinct/singleton counts. */

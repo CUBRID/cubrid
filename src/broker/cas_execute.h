@@ -70,6 +70,7 @@ extern int ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_siz
 extern int ux_execute_array (T_SRV_HANDLE * srv_h_id, int argc, void **argv, T_NET_BUF * net_buf,
 			     T_REQ_INFO * req_info);
 extern int ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info, char auto_commit_mode);
+extern void ux_log_unexecuted_statements (T_SRV_HANDLE * srv_handle, const char *func_name, int ret_code);
 extern int ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **argv, T_NET_BUF * net_buf);
 extern void ux_cursor_close (T_SRV_HANDLE * srv_handle);
 extern int ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf);
@@ -119,6 +120,8 @@ extern int ux_stream_read_open (int stream_kind, char *config, int config_len, i
 				T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 extern int ux_stream_read (INT64 handle, int max, char flags, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 extern int ux_stream_release (INT64 handle, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
+extern int ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BUF * net_buf,
+				 T_REQ_INFO * req_info);
 extern void ux_stream_result_set_commit (T_REQ_INFO * req_info);
 
 extern int get_tuple_count (T_SRV_HANDLE * srv_handle);

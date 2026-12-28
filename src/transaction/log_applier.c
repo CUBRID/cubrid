@@ -655,8 +655,9 @@ static thread_local int la_sql_compile_depth = 0;
  * it. The coordinator only copies what the row is to hold into la_Apply_info_values (la_apply_info_publish), as it
  * retires tasks and at the interval of its main loop; the thread stores the latest copy once per
  * ha_applylogdb_max_commit_interval_in_msecs when it changed. The coordinator still stores by itself where it must
- * know the row is stored before it goes on (la_log_commit: a change of state, a server state record, the final
- * store), and whenever the thread is not running. A store holds la_sql_compile_mutex for its whole transaction
+ * know the row is stored before it goes on (la_log_commit: a change of state; the final store). When the thread is not
+ * running, a retire and the interval of the main loop only request a store, and the top of the main loop makes it
+ * (la_coordinator_store_requested_apply_info). A store holds la_sql_compile_mutex for its whole transaction
  * (la_coordinator_tran_begin), so one transaction at a time writes the row and the statistics. */
 typedef struct la_apply_info_values LA_APPLY_INFO_VALUES;
 struct la_apply_info_values
@@ -695,13 +696,17 @@ static pthread_cond_t la_Apply_info_cond = PTHREAD_COND_INITIALIZER;
 static bool la_Apply_info_cond_monotonic = false;
 static LA_APPLY_INFO_VALUES la_Apply_info_values;	/* the latest values the coordinator published */
 static UINT64 la_Apply_info_publish_count = 0;	/* bumped by every publish */
-static unsigned long la_Apply_info_store_failures = 0;	/* stores that failed; published with fail_counter */
+static unsigned long la_Apply_info_store_failures = 0;	/* stores that failed; stored with fail_counter */
 static bool la_Apply_info_thread_stop = false;
 static la_apply_info_thread_state la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_NONE;
 static int la_Apply_info_thread_error = NO_ERROR;	/* the server went down while the thread stored */
 /* the coordinator's own: whether the thread runs and stores what is published */
 static bool la_Apply_info_thread_running = false;
 static pthread_t la_Apply_info_thread;
+/* the coordinator's own, used while the thread does not run: progress waits for the main loop to store it, and when
+ * the coordinator last tried to store, whether it succeeded or not */
+static bool la_Apply_info_store_requested = false;
+static UINT64 la_Apply_info_store_attempt_ns = 0;
 
 /* another bounded delete of markers is needed even when no new task retires; set by the store, read by the
  * coordinator's main loop */
@@ -944,7 +949,7 @@ static int la_apply_info_thread_get_error (void);
 static void *la_apply_info_thread_main (void *arg);
 static void la_coordinator_release_apply_slot (LA_INFLIGHT_ENTRY * entry);
 static void la_coordinator_add_result_stats (const LA_RESULT * result);
-static int la_coordinator_store_apply_info_at_interval (void);
+static int la_coordinator_store_requested_apply_info (void);
 static int la_coordinator_before_dispatch (void *context, const LA_TASK * task);
 static void la_coordinator_discard_task (void *context, LA_TASK * task);
 static void la_coordinator_retire_entry (void *context, LA_INFLIGHT_ENTRY * entry, const LOG_LSA * frontier);
@@ -1163,50 +1168,59 @@ la_coordinator_add_result_stats (const LA_RESULT * result)
 }
 
 /*
- * la_coordinator_store_apply_info_at_interval() - store _db_ha_apply_info at most once per
- *   ha_applylogdb_max_commit_interval_in_msecs
- *   return: NO_ERROR, or an error from storing the apply info, or the server error the apply info thread met
+ * la_coordinator_store_requested_apply_info() - store the progress requested while the apply info thread does not run
+ *   return: NO_ERROR, or ER_NET_CANT_CONNECT_SERVER when the server is down
  *
  * Note:
- *   Storing on every retire makes each retire a commit on this server. In a mutual HA pair the peer applier
- *   retires it as an empty commit and stores again, and the two appliers feed each other empty transactions
- *   without end. While the apply info thread runs, each retire only publishes the progress and the thread stores
- *   it at that interval, also after the last retire. Without the thread, progress retired within an interval is
- *   stored by the first retire after it, or, when no task retires any more, by the main loop's periodic commit
- *   (la_log_commit).
+ *   Called where the coordinator waits for more to do: at the top of the main loop, which every wait for the log comes
+ *   back to, and while a replica delay or time bound holds a transaction. The last progress is therefore stored also after the
+ *   master has gone idle. Tries at most once per ha_applylogdb_max_commit_interval_in_msecs, counted from the last try:
+ *   storing on every retire makes each retire a commit on this server, and in a mutual HA pair the two appliers would
+ *   feed each other empty transactions without end. A store that fails keeps the request for the next interval.
  */
 static int
-la_coordinator_store_apply_info_at_interval (void)
+la_coordinator_store_requested_apply_info (void)
 {
-  static UINT64 last_store_ns = 0;
-  UINT64 now_ns;
   UINT64 interval_ns;
+  int error;
 
-  if (la_Apply_info_thread_running)
-    {
-      la_apply_info_publish ();
-
-      return la_apply_info_thread_get_error ();
-    }
-
-  now_ns = la_monotonic_now_ns ();
-  interval_ns = (UINT64) prm_get_integer_value (PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS) * 1000000ULL;
-  if (now_ns - last_store_ns < interval_ns)
+  if (la_Apply_info_thread_running || !la_Apply_info_store_requested)
     {
       return NO_ERROR;
     }
 
-  last_store_ns = now_ns;
+  interval_ns = (UINT64) prm_get_integer_value (PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS) * 1000000ULL;
+  if (la_monotonic_now_ns () - la_Apply_info_store_attempt_ns < interval_ns)
+    {
+      return NO_ERROR;
+    }
 
-  return la_coordinator_commit_apply_info (false);
+  error = la_coordinator_commit_apply_info (false);
+
+  return ER_IS_SERVER_DOWN_ERROR (error) ? error : NO_ERROR;
 }
 
+/*
+ * la_coordinator_store_progress() - hand the retired progress over to be stored
+ *   return: NO_ERROR, or the server error the apply info thread met
+ *   context(in): unused
+ *
+ * Note: a retire also runs in the middle of a hand-over, so it does no database work itself.
+ */
 static int
 la_coordinator_store_progress (void *context)
 {
   (void) context;
 
-  return la_coordinator_store_apply_info_at_interval ();
+  if (!la_Apply_info_thread_running)
+    {
+      la_Apply_info_store_requested = true;
+      return NO_ERROR;
+    }
+
+  la_apply_info_publish ();
+
+  return la_apply_info_thread_get_error ();
 }
 
 static bool
@@ -1818,16 +1832,24 @@ la_stop_apply_workers (void)
  *   final_store(in): the applier is stopping; store the statistics regardless of their interval, so the last
  *                    second of them is not lost
  *
- * Note: runs on the coordinator, for the stores it must see done before it goes on (see la_Apply_info_values).
+ * Note:
+ *   Runs on the coordinator, for the stores it must see done before it goes on (see la_Apply_info_values) and for the
+ *   ones requested while the thread does not run. A row that was not stored is stored again at the next interval: by
+ *   the thread, as the publish here is newer than what it stored, or by la_coordinator_store_requested_apply_info.
  */
 static int
 la_coordinator_commit_apply_info (bool final_store)
 {
   bool stored;
+  int error;
 
+  la_Apply_info_store_attempt_ns = la_monotonic_now_ns ();
   la_apply_info_publish ();
 
-  return la_apply_info_store (final_store, &stored);
+  error = la_apply_info_store (final_store, &stored);
+  la_Apply_info_store_requested = !stored && !la_Apply_info_thread_running;
+
+  return error;
 }
 
 /*
@@ -1869,7 +1891,8 @@ la_apply_info_delete_markers (const LOG_LSA * upto_lsa)
  * la_apply_info_store() - store the latest published values in _db_ha_apply_info and commit
  *   return: NO_ERROR, or the commit error, or ER_NET_CANT_CONNECT_SERVER when the server is down
  *   final_store(in): store the statistics regardless of their interval
- *   stored(out): whether the row was stored; a failed update is reported and counted but returns NO_ERROR
+ *   stored(out): whether the row was stored; a failed update is reported and counted but returns NO_ERROR, a failed
+ *                commit is reported and counted and returns its error
  *
  * Note:
  *   Runs on the apply info thread, or on the coordinator (la_coordinator_commit_apply_info). The values are taken
@@ -1885,8 +1908,10 @@ la_apply_info_delete_markers (const LOG_LSA * upto_lsa)
  *   archives a restart still needs. A delete that fails only leaves the markers for the next store; the markers it
  *   would delete are at or below a position already stored.
  *   A failed update is counted and reported but does not stop the applier unless the server is down, as
- *   in the serial applier. The positions stay at their last stored values until the next store succeeds; a
- *   restart reads that range again and skips the commits marked as applied.
+ *   in the serial applier. A failed commit is too, and its error is returned for a caller that must not go on without
+ *   the row (la_change_state); a store made at an interval ignores it and is tried again. The positions stay at
+ *   their last stored values until the next store succeeds; a restart reads that range again and skips the commits
+ *   marked as applied.
  *   The transaction runs in a coordinator section and always ends with a commit or an abort in it, so it holds no
  *   lock when it leaves the section (see la_sql_compile_mutex).
  */
@@ -1897,8 +1922,9 @@ la_apply_info_store (bool final_store, bool * stored)
   int save_wait_msecs;
   int res;
   static UINT64 last_stat_store_ns = 0, last_marker_delete_ns = 0;
-  UINT64 now_ns;
+  UINT64 now_ns, updated_ns, stat_ns, committed_ns;
   bool do_stat_store, do_marker_delete;
+  int commit_error = NO_ERROR;
 
   *stored = false;
 
@@ -1906,6 +1932,8 @@ la_apply_info_store (bool final_store, bool * stored)
 
   pthread_mutex_lock (&la_Apply_info_mutex);
   values = la_Apply_info_values;
+  /* added here, not when the values are published: a store tried again without a new publish counts its failures */
+  values.fail_counter += la_Apply_info_store_failures;
   pthread_mutex_unlock (&la_Apply_info_mutex);
 
   /* the statistics and the marker delete cost a statement each; the stored position alone bounds what a restart
@@ -1916,6 +1944,7 @@ la_apply_info_store (bool final_store, bool * stored)
 		      || la_Marker_cleanup_pending);
 
   res = la_update_ha_last_applied_info (&values);
+  updated_ns = la_monotonic_now_ns ();
   if (res > 0)
     {
       if (do_stat_store)
@@ -1927,9 +1956,11 @@ la_apply_info_store (bool final_store, bool * stored)
 	{
 	  res = NO_ERROR;
 	}
+      stat_ns = la_monotonic_now_ns ();
       if (res == NO_ERROR)
 	{
-	  res = db_commit_transaction ();
+	  res = commit_error = db_commit_transaction ();
+	  committed_ns = la_monotonic_now_ns ();
 	  if (res == NO_ERROR)
 	    {
 	      /* a restart now starts from here; la_remove_archive_logs keeps the archives from it on */
@@ -1943,25 +1974,39 @@ la_apply_info_store (bool final_store, bool * stored)
 		  la_apply_info_delete_markers (&values.committed_lsa);
 		  last_marker_delete_ns = now_ns;
 		}
+
+	      la_coordinator_tran_end (save_wait_msecs);
+
+	      LA_WSET_TRACE (1, "store_apply_info committed_lsa=%lld|%d usec update=%llu stat=%llu commit=%llu "
+			     "marker_delete=%llu\n", LSA_AS_ARGS (&values.committed_lsa),
+			     (unsigned long long) (updated_ns - now_ns) / 1000,
+			     (unsigned long long) (stat_ns - updated_ns) / 1000,
+			     (unsigned long long) (committed_ns - stat_ns) / 1000,
+			     (unsigned long long) (la_monotonic_now_ns () - committed_ns) / 1000);
+
+	      return NO_ERROR;
 	    }
 
-	  la_coordinator_tran_end (save_wait_msecs);
-
-	  return res;
+	  if (do_stat_store)
+	    {
+	      /* the statistics are lost with the commit: the next store writes them again, whatever their interval */
+	      la_stat_store_rolled_back (&values.applier);
+	      last_stat_store_ns = 0;
+	    }
 	}
     }
 
-  /* The apply info update (a lock wait may have timed out) or the statistics failed. Abort also when the update
-   * failed alone, or the transaction would leave the section holding its locks. The markers stay: a restart reads
-   * that range again from the stored position and needs them to skip the commits already applied. */
+  /* The apply info update (a lock wait may have timed out), the statistics or the commit failed. Abort also when the
+   * update failed alone, or the transaction would leave the section holding its locks. The markers stay: a restart
+   * reads that range again from the stored position and needs them to skip the commits already applied. */
   (void) db_abort_transaction ();
   la_coordinator_tran_end (save_wait_msecs);
 
   pthread_mutex_lock (&la_Apply_info_mutex);
   la_Apply_info_store_failures++;
   pthread_mutex_unlock (&la_Apply_info_mutex);
-  er_log_debug (ARG_FILE_LINE, "log applied but cannot update last committed LSA (%lld|%d)",
-		LSA_AS_ARGS (&values.committed_lsa));
+  er_log_debug (ARG_FILE_LINE, "log applied but cannot update last committed LSA (%lld|%d) (error %d)",
+		LSA_AS_ARGS (&values.committed_lsa), res);
 
   if (ER_IS_SERVER_DOWN_ERROR (res))
     {
@@ -1970,14 +2015,14 @@ la_apply_info_store (bool final_store, bool * stored)
 
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "failed to update _db_ha_apply_info");
 
-  return NO_ERROR;
+  return commit_error;
 }
 
 /*
  * la_apply_info_collect() - copy from la_Info what the apply info row is to hold
  *   values(out): the values
  *
- * Note: runs on the coordinator, which owns la_Info, with la_Apply_info_mutex held (for the failed stores).
+ * Note: runs on the coordinator, which owns la_Info. The stores that failed are added to fail_counter by the store.
  */
 static void
 la_apply_info_collect (LA_APPLY_INFO_VALUES * values)
@@ -2010,7 +2055,7 @@ la_apply_info_collect (LA_APPLY_INFO_VALUES * values)
   values->delete_counter = la_Info.delete_counter;
   values->schema_counter = la_Info.schema_counter;
   values->commit_counter = la_Info.commit_counter;
-  values->fail_counter = la_Info.fail_counter + la_Apply_info_store_failures;
+  values->fail_counter = la_Info.fail_counter;
   la_stat_describe_applier (&values->applier);
 }
 
@@ -2046,7 +2091,7 @@ la_apply_info_thread_get_error (void)
  *
  * Note:
  *   Called once the workers have started. When the thread cannot run (no sub-client connections in this build,
- *   or its connection does not open), the coordinator goes on storing the apply info by itself.
+ *   or its connection does not open), the coordinator stores the apply info by itself, in its main loop.
  */
 static void
 la_apply_info_thread_start (void)
@@ -2130,7 +2175,7 @@ la_apply_info_thread_stop (void)
  * Note:
  *   The thread opens its own client connection as a worker does (la_worker_start_session); the main client must
  *   not run statements from two threads. A failed store is retried at the next interval even when nothing new is
- *   published, so the last progress is stored also after the applier has gone idle. When the server goes down
+ *   published, so the last progress is stored also after the applier has gone idle. Only when the server goes down
  *   the thread leaves the error for the coordinator (la_apply_info_thread_get_error) and ends.
  */
 static void *
@@ -2174,6 +2219,11 @@ la_apply_info_thread_main (void *arg)
       pthread_mutex_unlock (&la_Apply_info_mutex);
 
       error = la_apply_info_store (false, &stored);
+      if (!ER_IS_SERVER_DOWN_ERROR (error))
+	{
+	  /* a failed commit was aborted and counted; stored_count stays behind, so the next interval stores again */
+	  error = NO_ERROR;
+	}
 
       pthread_mutex_lock (&la_Apply_info_mutex);
       if (stored)
@@ -10206,7 +10256,22 @@ end:
       /* An ordinary OOS record must be forced with the heap record that refers to it (the server fills the
        * placeholder with the OID the same call produced). An internal LOB chunk must not hold the flush back:
        * the chain has any length, the slave rebuilds it across calls, and holding it would keep it in memory. */
-      la_oos_pending_flush = (item->item_type != RVREPL_INTERNAL_LOB_INSERT);
+      if (item->item_type != RVREPL_INTERNAL_LOB_INSERT)
+	{
+	  la_oos_pending_flush = true;
+	}
+      else
+	{
+	  error = la_flush_repl_items (false, stats, NULL);
+	  /* a flush takes objects from the head of the list even when it fails: of this row's chunks, added last,
+	   * only the ones still in the list wait for the row */
+	  la_oos_unpaired_count = MIN (la_oos_unpaired_count, __gv_loc_repl.ws_get_repl_obj_count ());
+	  if (error == NO_ERROR && __gv_loc_repl.ws_get_repl_obj_count () == 0)
+	    {
+	      /* the flushed chunks no longer refer to the pool's records */
+	      la_release_oversized_recdes (context);
+	    }
+	}
     }
 
   if (old_pageid != NULL_PAGEID)
@@ -11833,7 +11898,7 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
 	       * still hold units read before it. Its time shows when they are applied, at once when none is left
 	       * (la_coordinator_show_applied_record_time). The apply info thread stores it: a commit here would stop
 	       * the coordinator for the server's log flush each time the master writes this record, while the
-	       * workers drain their queues. Without the thread, la_log_commit_in_background stores it now. */
+	       * workers drain their queues. Without the thread, the main loop stores it. */
 	      la_gate_defer_record_time (final, ha_server_state->at_time);
 	      la_coordinator_show_applied_record_time ();
 	      error = la_log_commit_in_background (true);
@@ -12308,23 +12373,17 @@ la_coordinator_wait_caught_up (void)
 
 /*
  * la_log_commit_in_background() - have the apply info thread store the apply info at its next interval
- *   return: NO_ERROR, or the server error the thread met, or the error of storing it now
+ *   return: NO_ERROR, or the server error the thread met
  *   update_commit_time(in): also set log_commit_time to now
  *
- * Note: without the thread, it stores now as la_log_commit does.
+ * Note: without the thread, the main loop stores it at that interval (la_coordinator_store_requested_apply_info).
  */
 static int
 la_log_commit_in_background (bool update_commit_time)
 {
-  if (!la_Apply_info_thread_running)
-    {
-      return la_log_commit (update_commit_time);
-    }
-
   la_log_commit_prepare (update_commit_time);
-  la_apply_info_publish ();
 
-  return la_apply_info_thread_get_error ();
+  return la_coordinator_store_progress (NULL);
 }
 
 /*
@@ -12539,7 +12598,7 @@ la_check_time_commit (struct timeval *time_commit, unsigned int threshold)
 	  error = la_log_commit_in_background (need_commit);
 	  if (error == NO_ERROR)
 	    {
-	      /* sync with new one */
+	      /* handed over: the thread or the main loop tries until it is stored */
 	      la_Info.prev_total_rows = la_Info.total_rows;
 	      la_Info.is_apply_info_updated = false;
 	    }
@@ -12809,6 +12868,8 @@ la_init (const char *log_path, const int max_mem_size)
    * not counted on top of it, as in the serial applier, which keeps such a failure only in memory. The apply info
    * thread is not running here. */
   la_Apply_info_store_failures = 0;
+  la_Apply_info_store_requested = false;
+  la_Apply_info_store_attempt_ns = 0;
 
   la_Info.last_time_archive_deleted = la_Info.start_time;
 
@@ -14322,6 +14383,10 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 
 	  /* a slice at a time: a worker's whole commit retired here at once kept the workers waiting for tasks */
 	  error = la_coordinator_collect_and_retire_some ();
+	  if (error == NO_ERROR)
+	    {
+	      error = la_coordinator_store_requested_apply_info ();
+	    }
 	  if (error != NO_ERROR)
 	    {
 	      la_coordinator_exit ("collect_and_retire", error);
@@ -15040,6 +15105,12 @@ la_delay_replica (time_t eot_time)
 	      /* This COMMIT is outside the bound; a signal must not let it fall through to submission. */
 	      while (!la_applier_need_shutdown)
 		{
+		  /* the store above may have failed, and the main loop does not run while this waits */
+		  error = la_coordinator_store_requested_apply_info ();
+		  if (error != NO_ERROR)
+		    {
+		      return error;
+		    }
 		  LA_SLEEP (0, 100 * 1000);
 		}
 	      return ER_INTERRUPTED;
@@ -15054,6 +15125,10 @@ la_delay_replica (time_t eot_time)
 		  return ER_INTERRUPTED;
 		}
 	      error = la_coordinator_collect_and_retire ();
+	      if (error == NO_ERROR)
+		{
+		  error = la_coordinator_store_requested_apply_info ();
+		}
 	      if (error != NO_ERROR)
 		{
 		  return error;
