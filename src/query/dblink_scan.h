@@ -31,6 +31,7 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include "dbtype_def.h"
+#include "log_lsa.hpp"
 #include "storage_common.h"
 #include "thread_compat.hpp"
 
@@ -67,7 +68,6 @@ struct dblink_scan_info
   int stmt_handle;		/* statement handle for dblink */
   int col_cnt;			/* column count of dblink query result */
   char cursor;			/* cursor position T_CCI_CURSOR_POS */
-  void *col_info;		/* column information T_CCI_COL_INFO */
   bool cursor_rewind;		/* set from XASL_DBLINK_CURSOR_REWIND flag:
 				 * on each outer-row open, rewind CCI cursor to FIRST
 				 * instead of re-issuing cci_execute;
@@ -77,7 +77,9 @@ struct dblink_scan_info
   struct regu_variable_list_node *corr_key_regu_list;	/* non-owning; same chain as in access spec */
   bool corr_skip_result_fetch;	/* corr key NULL — no cci_execute; scan_next returns S_END */
   struct dblink_column_plan *col_plan;	/* CBRD-27583: each column's conversion, planned at the open
-					 * (dblink_plan_columns); NULL until then, freed with the statement */
+					 * (dblink_plan_columns); NULL until then, freed with the statement.
+					 * It keeps each column's driver type, precision and charset too.
+					 * CCI's info can be freed at an execute that prepares again. */
 };
 
 #define MAX_LEN_CONNECTION_URL 512
@@ -106,6 +108,16 @@ struct dblink_conn_info
 };
 
 /*
+ * A remote savepoint taken on a dblink connection
+ */
+typedef struct dblink_stmt_sp DBLINK_STMT_SP;
+struct dblink_stmt_sp
+{
+  LOG_LSA lsa;			/* LSA of the local savepoint this remote savepoint mirrors */
+  bool had_dml;			/* has_uncommitted_dml of the connection when it was taken */
+};
+
+/*
  * This data structure is the connection interface for dblink
  */
 typedef struct dblink_conn_entry DBLINK_CONN_ENTRY;
@@ -117,11 +129,30 @@ struct dblink_conn_entry
 				 * connection and is not committed yet. Rolling the connection's remote
 				 * transaction back would therefore lose work the transaction still
 				 * expects to commit. */
+  /* Remote savepoints that mirror the local ones. One is taken before the first remote DML after a
+   * local savepoint, and is named after the LSA of that local savepoint. A partial abort rolls the
+   * remote back to the first one at or after the savepoint it goes back to. */
+  DBLINK_STMT_SP *stmt_sp;	/* in ascending order of LSA, grown on demand */
+  int stmt_sp_count;
+  int stmt_sp_capacity;
+  LOG_LSA unmirrored_lsa;	/* latest local savepoint that remote DML followed without a usable
+				 * remote savepoint (e.g. gateway). NULL when there is none. A partial
+				 * abort to a savepoint at or before it cannot undo that DML, unless
+				 * stmt_sp has one to roll back to. */
+  char unmirrored_cause[512];	/* why the remote savepoint at unmirrored_lsa is missing. The refused
+				 * commit reports it. A longer remote message is truncated here; the
+				 * er_log_debug () line where it failed keeps it whole. */
+  bool is_partial_abort_kept;	/* a partial abort undid local work but could not undo the remote DML
+				 * run after the savepoint. Committing would keep only the remote
+				 * half, so the commit is refused. A later partial abort that rolls
+				 * the remote back undoes that DML too and clears the mark. */
 
   DBLINK_CONN_ENTRY *next;
 };
 
+extern void dblink_free_conn_entry (DBLINK_CONN_ENTRY * dblink);
 extern int dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort);
+extern void dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa);
 extern int dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VAL_DESCR * vd,
 				 DBLINK_HOST_VARS * host_vars);
 extern int dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct access_spec_node *spec,

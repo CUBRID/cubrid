@@ -786,8 +786,11 @@ enum
   LIMIT_GUESS_UNPEEKED = 0x1 << 21,	/* CBRD-28454: with HV_PRED_PLAN_UNPEEKED, the plan was charged by a LIMIT
 					 * the compilation saw no value of; the first execution replans under
 					 * the actual values even when no histogram prices them */
-  INTERNAL_LOB_STREAM_TO_CLIENT = 0x1 << 22	/* the rows go straight to the client: a LOB conversion in the
+  INTERNAL_LOB_STREAM_TO_CLIENT = 0x1 << 22,	/* the rows go straight to the client: a LOB conversion in the
 						 * output list may come as a stream marker the client reads */
+  SUBQUERY_CACHE_PRE_EXECUTION = 0x1 << 23	/* CBRD-29020: the client runs a cached subquery before its statement
+						 * only to store the result: the server does not run it when it
+						 * would not store the result, the statement runs it then */
 };
 
 /* the plan choices a LIMIT value decides (pt_recompile_for_limit_optimizations) */

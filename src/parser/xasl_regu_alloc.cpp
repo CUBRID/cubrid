@@ -256,6 +256,10 @@ regu_init (indx_info &ii)
   ii.iss_bound.key1_bound = NULL;
   ii.iss_bound.key2_bound = NULL;
   ii.iss_seq_filter = NULL;
+  ii.num_key_attrs = 0;
+  ii.key_attr_ids = NULL;
+  ii.key_prefix_length = 0;
+  BTID_SET_NULL (&ii.root_info.btid);
   ii.key_type = NULL;
   ii.key_bounds = NULL;
   ii.n_key_bounds = 0;
@@ -326,6 +330,7 @@ regu_init (cubxasl::sp_node &sp)
 {
   sp.args = NULL;
   sp.sig = NULL;
+  sp.num_default_args = 0;
 
   regu_alloc (sp.value);
 
@@ -394,6 +399,7 @@ regu_init (cubxasl::aggregate_list_node &agg)
   agg.operand_prog_base = -1;
   agg.operand_prog_share_spec = NULL;
   agg.operand_prog_link_stamp = 0;
+  agg.is_answered = false;
 #endif
 
   regu_alloc (agg.accumulator.value);

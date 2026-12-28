@@ -25,11 +25,14 @@
 
 
 #include "dbtype_def.h"
+#include "db_function.hpp"
 #include "query_sum_accumulator.h"
 #include "storage_common.h"
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "domain_rules.h"
 #endif
+
+#include <cassert>
 
 // forward definitions
 struct qfile_list_id;
@@ -171,13 +174,17 @@ namespace cubxasl
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
     struct
     {
-      bool agg_optimized;	/* true, if the aggregate is optimized */
+      bool agg_optimized;	/* the plan's choice, which no execution changes: take the value from the statistics or
+				 * the bound of an index (is_answered tells whether an execution did) */
       bool min_max_optimized;	/* true, if the aggregate is min/max optimized */
       bool part_key_descending;	/* true, if the aggregate is part key descending */
       bool dummy; /* for alignment, free space for future use */
     } flag;
     int is_ended;		/* true, if the aggregate is ended */
 #if defined (SERVER_MODE) || defined (SA_MODE)
+    bool is_answered;		/* this execution takes the value of an agg_optimized aggregate without its rows: set to
+				 * the plan's choice when the block starts, cleared when the execution gives it up and
+				 * reads the rows; false in a parallel worker, which reads them */
     /* CBRD-28181: a sort GROUP BY's COUNT (DISTINCT) keeps a group's distinct values in memory up to
      * QDATA_DISTINCT_MEM_MAX of them, instead of a list file it sorts at the group's end (qdata_distinct_mem_add ());
      * runtime only, set by qexec_groupby () for the run */
@@ -199,5 +206,29 @@ using AGGREGATE_TYPE = cubxasl::aggregate_list_node;
 using AGGREGATE_DIST_PERCENT_INFO = cubxasl::aggregate_dist_percent_info;
 using AGGREGATE_ACCUMULATOR_DOMAIN = cubxasl::aggregate_accumulator_domain;
 #endif // server or SA mode
+
+/*
+ * xasl_aggregate_uses_list () - does the aggregate add its values to its list (agg_p->list_id), which
+ *   qdata_finalize_aggregate_list () makes the result of, and not to its accumulator?
+ *
+ * Note: The serial aggregation and the workers of a parallel scan both ask this function, so that a list the workers
+ *	 fill is always the list the finalization reads and frees. MIN and MAX are the same with DISTINCT as without, and
+ *	 CUME_DIST and PERCENT_RANK count the rows that sort before their arguments.
+ */
+inline bool
+xasl_aggregate_uses_list (const AGGREGATE_TYPE *agg_p)
+{
+  if (agg_p->function == PT_MIN || agg_p->function == PT_MAX || agg_p->function == PT_CUME_DIST
+      || agg_p->function == PT_PERCENT_RANK)
+    {
+      return false;
+    }
+
+  /* XASL generation gives every MEDIAN and PERCENTILE a sort list (pt_to_aggregate_node ()) */
+  assert ((agg_p->function != PT_MEDIAN && agg_p->function != PT_PERCENTILE_CONT
+	   && agg_p->function != PT_PERCENTILE_DISC) || agg_p->sort_list != NULL);
+
+  return agg_p->option == Q_DISTINCT || agg_p->sort_list != NULL;
+}
 
 #endif // _XASL_AGGREGATE_HPP_

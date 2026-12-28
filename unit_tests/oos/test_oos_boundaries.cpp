@@ -18,7 +18,12 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstring>
+#include <initializer_list>
+#include <string>
 #include <vector>
+
+#include <sys/resource.h>
 
 #include "heap_oos.hpp"
 #include "object_representation.h"
@@ -56,6 +61,29 @@ namespace
     or_put_offset_internal (&table, OR_SET_VAR_LAST_ELEMENT (end_offset), width);
     OR_BUF stub;
     or_init (&stub, bytes.data () + header + end_offset - field_width, 24);
+    const OID head = { 4242, 7, 3 };
+    or_put_oid (&stub, &head);
+    or_put_bigint (&stub, length);
+    or_put_bigint (&stub, oos_pack_identity_stamp (LOG_LSA (99, 12)));
+    return bytes;
+  }
+
+  // A record with an 8-byte header and the given raw 4-byte offset table entries (flags included), its other
+  // bytes filled so that a stub at 'stub_offset' is well formed. The buffer is longer than any length the tests
+  // give the record, so an accepted out-of-record stub could not be told apart by a short allocation.
+  std::vector<char> four_byte_vot_record (std::initializer_list<int> entries, int stub_offset, DB_BIGINT length)
+  {
+    std::vector<char> bytes (128, '\x5a');
+    OR_PUT_INT (bytes.data (), OR_OFFSET_SIZE_4BYTE | (OR_RECORD_FLAG_HAS_OOS << OR_RECORD_FLAG_SHIFT_BITS));
+    OR_PUT_INT (bytes.data () + 4, 0);
+    int at = OR_NON_MVCC_HEADER_SIZE;
+    for (int entry : entries)
+      {
+	OR_PUT_INT (bytes.data () + at, entry);
+	at += OR_INT_SIZE;
+      }
+    OR_BUF stub;
+    or_init (&stub, bytes.data () + OR_NON_MVCC_HEADER_SIZE + stub_offset, OR_OOS_INLINE_SIZE);
     const OID head = { 4242, 7, 3 };
     or_put_oid (&stub, &head);
     or_put_bigint (&stub, length);
@@ -247,6 +275,125 @@ TEST (OosBoundaries, EveryVotWidthRequiresExactlyOneStubWithinFieldAndRecord)
 	    }
 	}
     }
+}
+
+TEST (OosBoundaries, CorruptedFourByteOffsetsNearIntMaxDoNotLocateAStubOutsideTheRecord)
+{
+  struct input
+  {
+    const char *name;
+    int this_offset;
+    int next_offset;
+    int length;
+    bool accepted;
+  };
+  // Offsets are relative to the end of the 8-byte header; the two table entries end at offset 8.
+  const input inputs[] =
+  {
+    { "one stub inside the record", 8, 32, 40, true },
+    { "stub one byte past the record", 8, 32, 39, false },
+    // header_size + next_offset overflows and looks shorter than the record (CBRD-29074 case 1).
+    { "end offset near INT_MAX", 2147483620, 2147483644, 16, false },
+    // next_offset - this_offset overflows to exactly one stub (CBRD-29074 case 2).
+    { "end offset wrapped negative", 2147483644, -2147483628, 16, false },
+    // this_offset + 24 wraps, so the stored end is the wrapped value.
+    { "start offset whose end wraps", 2147483640, -2147483632, 16, false },
+  };
+  for (const input &in : inputs)
+    {
+      SCOPED_TRACE (in.name);
+      auto bytes = four_byte_vot_record ({ OR_SET_VAR_OOS (in.this_offset), OR_SET_VAR_LAST_ELEMENT (in.next_offset) },
+					 8, 71);
+      const auto before = bytes;
+      RECDES record = { (int) bytes.size (), in.length, REC_HOME, bytes.data () };
+      char *stub = bytes.data ();
+      // Check the located address before anything dereferences it: an out-of-record stub must fail here, not crash.
+      ASSERT_EQ (heap_recdes_get_oos_inline_stub (&record, 0, &stub), in.accepted ? NO_ERROR : ER_FAILED);
+      // Compare addresses, not strings: gtest would print a failing char * by reading through it.
+      ASSERT_EQ ((const void *) stub,
+		 (const void *) (in.accepted ? bytes.data () + OR_NON_MVCC_HEADER_SIZE + in.this_offset : nullptr));
+
+      oos_chain_ref ref;
+      DB_BIGINT length = -1;
+      er_clear ();
+      EXPECT_EQ (heap_oos_parse_inline_ref (&record, 0, &ref, &length),
+		 in.accepted ? NO_ERROR : ER_HEAP_OOS_BAD_INLINE_HEADER);
+      if (in.accepted)
+	{
+	  EXPECT_EQ (length, 71);
+	}
+      EXPECT_EQ (bytes, before);
+    }
+}
+
+TEST (OosBoundaries, ExpandRejectsCorruptedFourByteOffsetsInsideTheRecord)
+{
+  // Two variable attributes: an OOS stub at offset 12 and a 4-byte value at offset 36, ending at offset 40.
+  constexpr int length = OR_NON_MVCC_HEADER_SIZE + 40;
+  constexpr int value_length = 1;
+  int fetches = 0;
+  const heap_oos_value_fetch fetch = [&fetches] (const oos_chain_ref &, DB_BIGINT size, std::vector<char> &value)
+  {
+    ++fetches;
+    value.assign ((std::size_t) size, 'v');
+    return NO_ERROR;
+  };
+  auto record_with = [] (int stub_entry, int last_entry)
+  {
+    auto bytes = four_byte_vot_record ({ stub_entry, 36, last_entry }, 12, value_length);
+    std::memcpy (bytes.data () + OR_NON_MVCC_HEADER_SIZE + 36, "abcd", 4);
+    return bytes;
+  };
+
+  auto bytes = record_with (OR_SET_VAR_OOS (12), OR_SET_VAR_LAST_ELEMENT (40));
+  RECDES record = { (int) bytes.size (), length, REC_HOME, bytes.data () };
+  std::vector<char> expanded;
+  ASSERT_EQ (heap_oos_expand_record_with (&record, fetch, expanded), NO_ERROR);
+  EXPECT_EQ (fetches, 1);
+  ASSERT_EQ (expanded.size (), (std::size_t) (OR_NON_MVCC_HEADER_SIZE + 12 + value_length + 4));
+  EXPECT_EQ (std::string (expanded.end () - 4 - value_length, expanded.end ()), std::string ("vabcd"));
+
+  // A stub offset far below the record is rejected before any byte of the stub is read.
+  bytes = record_with (OR_SET_VAR_OOS (INT_MIN), OR_SET_VAR_LAST_ELEMENT (40));
+  record.data = bytes.data ();
+  fetches = 0;
+  er_clear ();
+  EXPECT_EQ (heap_oos_expand_record_with (&record, fetch, expanded), ER_HEAP_OOS_BAD_INLINE_HEADER);
+  EXPECT_EQ (er_errid (), ER_HEAP_OOS_BAD_INLINE_HEADER);
+  EXPECT_EQ (fetches, 0);
+
+  // The layout check rejects through assert_release, so an assert-enabled build dies with its message.
+  auto expect_layout_rejected = [&] (const char *assert_text)
+  {
+#if defined (NDEBUG)
+    (void) assert_text;
+    EXPECT_EQ (heap_oos_expand_record_with (&record, fetch, expanded), ER_FAILED);
+#else
+    auto expand_without_core = [&] ()
+    {
+      struct rlimit no_core = { 0, 0 };
+      (void) setrlimit (RLIMIT_CORE, &no_core);
+      return heap_oos_expand_record_with (&record, fetch, expanded);
+    };
+    EXPECT_DEATH (expand_without_core (), assert_text);
+#endif
+  };
+
+  // An end offset near INT_MAX after a valid stub overflowed header_size + next_offset and sized a ~2GiB copy
+  // from past the record. The layout check now rejects it.
+  bytes = record_with (OR_SET_VAR_OOS (12), OR_SET_VAR_LAST_ELEMENT (2147483644));
+  record.data = bytes.data ();
+  expect_layout_rejected ("VOT offsets out of order or past record");
+
+  // A first offset inside the offset table, ahead of a valid stub at location 1. The stub locator accepts that
+  // stub, so only the layout's first-offset check can reject the record.
+  bytes = four_byte_vot_record ({ 4, OR_SET_VAR_OOS (12), OR_SET_VAR_LAST_ELEMENT (36) }, 12, value_length);
+  record.data = bytes.data ();
+  record.length = OR_NON_MVCC_HEADER_SIZE + 36;
+  char *stub = NULL;
+  ASSERT_EQ (heap_recdes_get_oos_inline_stub (&record, 1, &stub), NO_ERROR);
+  ASSERT_EQ ((const void *) stub, (const void *) (bytes.data () + OR_NON_MVCC_HEADER_SIZE + 12));
+  expect_layout_rejected ("first VOT offset inside the offset table");
 }
 
 TEST (OosBoundaries, StubWriterUsesValueCursorAndRetriesAtExactCapacity)

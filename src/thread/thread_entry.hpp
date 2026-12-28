@@ -408,7 +408,14 @@ namespace cubthread
 
       /* OOS value chains of the row version the current UPDATE or DELETE replaces, and the row they belong to.
        * The supplemental log of that DML copies their values (LOG_SUPPLEMENT_OOS_COPY). */
-      std::vector<oos_published_ref> supp_oos_old_refs;
+      struct supp_oos_old_ref
+      {
+	OID oid;
+	LOG_LSA identity_stamp;
+	int lob_type = 0;		/* DB_TYPE_BLOB or DB_TYPE_CLOB for an Internal LOB, else 0 (DB_TYPE_NULL) */
+	INT64 lob_length = 0;		/* an Internal LOB's logical length: bytes for CLOB, bits for BLOB */
+      };
+      std::vector<supp_oos_old_ref> supp_oos_old_refs;
       OID supp_oos_old_owner = OID_INITIALIZER;
 
       /* Reusable per-thread scratch buffers leased by a single scoped heap_pending_record on server
