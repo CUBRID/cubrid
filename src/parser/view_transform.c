@@ -3862,12 +3862,14 @@ mq_substitute_subquery_in_statement (PARSER_CONTEXT * parser, PT_NODE * statemen
 					derived_table->info.query.orderby_for);
 		}
 
-	      /* CBRD-29396: LIMIT of a query with GROUP BY and without ORDER BY is rewritten to GROUPBY_NUM () terms of
-	       * HAVING, which mq_class_lambda () copies. With ROLLUP, a static SQL has to print them as LIMIT to be
-	       * parsed again (see pt_select_groupby_num_limit_term ()), so keep LIMIT next to them, as in the query of
-	       * the view. It is not only for a static SQL, because the query of a view over this one is cached. */
+	      /* CBRD-29396: LIMIT of a query with GROUP BY and without ORDER BY (or with ORDER SIBLINGS BY) is rewritten to
+	       * GROUPBY_NUM () terms of HAVING (see pt_rewrite_select_limit ()), which mq_class_lambda () copies. With
+	       * ROLLUP, a static SQL has to print them as LIMIT to be parsed again (see
+	       * pt_select_groupby_num_limit_term ()), so keep LIMIT next to them, as in the query of the view. It is not
+	       * only for a static SQL, because the query of a view over this one is cached. */
 	      if (query_spec->info.query.limit != NULL && !query_spec->info.query.flag.rewrite_limit
-		  && query_spec->info.query.order_by == NULL && query_spec->info.query.q.select.group_by != NULL
+		  && (query_spec->info.query.order_by == NULL || query_spec->info.query.flag.order_siblings)
+		  && query_spec->info.query.q.select.group_by != NULL
 		  && query_spec->info.query.q.select.group_by->flag.with_rollup)
 		{
 		  derived_table->info.query.limit = parser_copy_tree_list (parser, query_spec->info.query.limit);
