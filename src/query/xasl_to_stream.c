@@ -5358,6 +5358,17 @@ xts_process_indx_info (char *ptr, const INDX_INFO * indx_info)
 
   ptr = or_pack_int (ptr, indx_info->func_idx_col_id);
 
+  ptr = or_pack_int (ptr, indx_info->num_key_attrs);
+
+  offset = xts_save_int_array (indx_info->key_attr_ids, indx_info->num_key_attrs);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  ptr = or_pack_int (ptr, indx_info->key_prefix_length);
+
   /* the B-tree's key domain: the server matches it with the root header's, which keeps an OBJECT key as OBJECT (its
    * key values are OIDs) - so no OBJECT-to-OID packing here */
   ptr = or_pack_domain (ptr, indx_info->key_type, 0, 0);
@@ -7838,6 +7849,9 @@ xts_sizeof_indx_info (const INDX_INFO * indx_info)
 	   + OR_INT_SIZE	/* use_iss boolean (int) */
 	   + OR_INT_SIZE	/* ils_prefix_len (int) */
 	   + OR_INT_SIZE	/* func_idx_col_id (int) */
+	   + OR_INT_SIZE	/* num_key_attrs */
+	   + PTR_SIZE		/* key_attr_ids */
+	   + OR_INT_SIZE	/* key_prefix_length */
 	   + OR_INT_SIZE	/* iss_range's range */
 	   + PTR_SIZE);		/* iss_range's key1 */
 

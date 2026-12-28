@@ -540,6 +540,7 @@ string(CONCAT oos_real_vacuum_latch_timeout_filter
   "OosRealVacuumHeaderHeld.RelocatedRowOosReclaimedAfterHeaderLookupFailure:"
   "OosRealVacuumHeaderHeld.UnrelatedHeapVacuumedWhileHeaderLookupKeepsFailing:"
   "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHeaderLookupKeepsFailing:"
+  "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHomePageFixTimesOut:"
   "OosRealVacuumHeaderHeld.LiveOosRowInsidVacuumDoesNotWaitForHeldHeapHeader"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout
@@ -547,6 +548,7 @@ add_test(NAME test_oos_real_vacuum_latch_timeout
 )
 string(CONCAT oos_real_vacuum_latch_timeout_retry_filter
   "OosRealVacuumHeaderHeld.FailingHeapCostsOneLookupPerRun:"
+  "OosRealVacuumHeaderHeld.SkippedPageIsVacuumedWhileHeaderLookupOfAnotherHeapKeepsFailing:"
   "OosRealVacuumHeaderHeld.ShortFailureLeavesTheBlockToARunOneSecondLater"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout_retry

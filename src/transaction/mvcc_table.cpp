@@ -557,30 +557,22 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
 			 oldest_active_event::COMPLETE_MVCC);
     }
 
-  ulock.unlock ();
-
-  // update lowest active in current transactions status. can be done outside lock
-  // this doesn't have to be 100% accurate; it is used as indicative by vacuum to clean up the database. however, it
-  // shouldn't be left too much behind, or vacuum can't advance
-  // so we try to limit recalculation when mvccid matches current global_lowest_active; since we are not locked, it is
-  // not guaranteed to be always updated; therefore we add the second condition to go below trans status
-  // bit area starting MVCCID; the recalculation will happen on each iteration if there are long transactions.
-  MVCCID global_lowest_active = m_current_status_lowest_active_mvccid;
-  if (global_lowest_active == mvccid
-      || MVCC_ID_PRECEDES (mvccid, next_status.m_active_mvccs.get_bit_area_start_mvccid ()))
+  // the global lowest active must not stay at a completed MVCCID, or vacuum can't advance. update it before another
+  // transaction can complete: if it were stored after unlock, the transaction it names could complete first, find that
+  // its MVCCID is not the global lowest active yet and leave it there.
+  // it is always the lowest active, so only the completion of that MVCCID changes it. it moves past mvccid only here,
+  // after the transaction's lowest visible above is set to hold vacuum back.
+  if (m_current_status_lowest_active_mvccid.load () == mvccid)
     {
-      MVCCID new_lowest_active = next_status.m_active_mvccs.compute_lowest_active_mvccid ();
+      MVCCID new_lowest_active = m_current_trans_status.m_active_mvccs.compute_lowest_active_mvccid ();
 #if !defined (NDEBUG)
       oldest_active_add_event (new_lowest_active, (int) next_index, oldest_active_event::GET_LOWEST_ACTIVE,
 			       oldest_active_event::COMPLETE_MVCC);
 #endif // !NDEBUG
-      // we need to recheck version to validate result
-      if (next_status.m_version.load () == next_version)
-	{
-	  // advance
-	  advance_oldest_active (new_lowest_active);
-	}
+      advance_oldest_active (new_lowest_active);
     }
+
+  ulock.unlock ();
 }
 
 void

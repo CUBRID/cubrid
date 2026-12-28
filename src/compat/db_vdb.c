@@ -2152,6 +2152,13 @@ db_compile_statement_local_internal (DB_SESSION * session)
 	}
     }
 
+  pt_prelock_cached_classes (parser, statement);
+  if (pt_has_error (parser))
+    {
+      pt_report_to_ersys_with_statement (parser, PT_SYNTAX, statement);
+      return er_errid ();
+    }
+
   /*
      pt_rewrite_for_dblink:
      the dblink with remote-table-name@server-name should be converted as

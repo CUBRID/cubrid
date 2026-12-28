@@ -731,10 +731,6 @@ struct cte_proc_node
    || ((func_p)->function == PT_PERCENTILE_CONT) \
    || ((func_p)->function == PT_PERCENTILE_DISC))
 
-#define QPROC_IS_CONTINUOUS_INTERPOLATION_FUNC(func_p) \
-  (((func_p)->function == PT_MEDIAN) \
-   || ((func_p)->function == PT_PERCENTILE_CONT))
-
 /*
  * CBRD-27583: the terms an ORDERBY_NUM predicate's upper bound comes from (qexec_get_orderbynum_upper_bound):
  * the comparisons of its AND tree's leaves of ORDERBY_NUM () (a constant) with a value, a host variable or an
