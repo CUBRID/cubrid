@@ -3376,6 +3376,7 @@ slog_supplement_statement (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       success = log_prior_reserve_record (thread_p, data_len);
       if (success != NO_ERROR)
 	{
+	  (void) return_error_to_client (thread_p, rid);
 	  free_and_init (supplemental_data);
 	  goto end;
 	}
@@ -11916,7 +11917,10 @@ ssession_get_session_variable (THREAD_ENTRY *thread_p, unsigned int rid, char *r
   else
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
-      (void) return_error_to_client (thread_p, rid);
+      if (err == NO_ERROR)
+	{
+	  (void) return_error_to_client (thread_p, rid);
+	}
       size = 0;
       err = ER_FAILED;
     }
