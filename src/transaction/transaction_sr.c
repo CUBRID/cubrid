@@ -697,8 +697,9 @@ xtran_server_2pc_attach_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 
   if (!is_current)
     {
-      /* is there work that the rollback loses? */
-      has_work = logtb_has_updated (thread_p) || log_2pc_is_tran_distributed (LOG_FIND_TDES (tran_index));
+      /* is there work, or a row locked for update (no log record), that the rollback loses? */
+      has_work = (logtb_has_updated (thread_p) || lock_has_xlock (thread_p)
+		  || log_2pc_is_tran_distributed (LOG_FIND_TDES (tran_index)));
 
       /* End the current transaction as ROLLBACK does: its DBLink connections too, and its DBLink participants get the
        * decision. The attach would abort it in the transaction table (log_2pc_attach_client ()), where a participant
