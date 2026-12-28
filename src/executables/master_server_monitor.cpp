@@ -90,13 +90,18 @@ server_monitor::stop_monitoring_thread ()
 
   /* The thread ends without the jobs left in the queue. A stop request among them must still stop a server that is
    * being revived: it would finish its boot (recovery included) before it finds that it cannot register. Process
-   * the registrations and stop requests in their order; do not revive or wait for a server any more. */
-  std::lock_guard<std::mutex> lock (m_server_monitor_mutex);
-  while (!m_job_queue.empty ())
+   * the registrations and stop requests in their order; do not revive or wait for a server any more.
+   * Take the jobs out under the lock and process them without it, because processing a job may lock it. */
+  std::queue<job> remaining_jobs;
+  {
+    std::lock_guard<std::mutex> lock (m_server_monitor_mutex);
+    remaining_jobs.swap (m_job_queue);
+  }
+  while (!remaining_jobs.empty ())
     {
-      job job;
+      job job = std::move (remaining_jobs.front ());
 
-      consume_job (job);
+      remaining_jobs.pop ();
       if (job.get_job_type () == job_type::REGISTER_SERVER || job.get_job_type () == job_type::UNREGISTER_SERVER)
 	{
 	  process_job (job);
