@@ -295,7 +295,9 @@ method_invoke_builtin (packing_unpacker &unpacker, DB_VALUE &result)
     }
   else
     {
-      error = ER_GENERIC_ERROR;
+      /* method_prepare_arguments () found no memory for them, and its error was cleared before this request */
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (DB_VALUE));
     }
 
   return error;
@@ -316,6 +318,12 @@ method_prepare_arguments (packing_unpacker &unpacker)
   unpacker.unpack_all (id, arguments);
 
   method_erase_runtime_arguments (id);
+  if (unpacker.has_error ())
+    {
+      /* the server waits for no answer to this request: the call that follows it finds no arguments and fails */
+      pr_clear_value_vector (arguments);
+      return NO_ERROR;
+    }
   method_set_runtime_arguments (id, arguments);
 
   return NO_ERROR;
@@ -369,8 +377,8 @@ method_invoke_builtin_internal (DB_VALUE & result, std::vector<DB_VALUE> &args, 
   int error = NO_ERROR;
   int turn_on_auth = 1;
 
-  /* The first position # is for the object ID */
-  int num_args = sig.arg.arg_size + 1;
+  /* arg_size counts the object ID, at the first position, too (see jsp_make_pl_signature ()) */
+  int num_args = sig.arg.arg_size;
 
   // *INDENT-OFF*
   std::vector <DB_VALUE *> arg_val_p (num_args + 1, NULL);

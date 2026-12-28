@@ -93,6 +93,7 @@ struct log_repl
   int length;
   LOG_REPL_FLUSH must_flush;
   bool tde_encrypted;		/* if it contains user data of tde-class */
+  bool is_in_chunk;		/* repl_data is in tdes->repl_chunks, not a block of its own */
 };
 #endif
 
@@ -123,10 +124,24 @@ extern int repl_log_insert_oos (THREAD_ENTRY * thread_p, const OID * class_oid, 
 				LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const struct or_index *index,
 				REPL_INFO_TYPE repl_type, int attrid);
 extern int repl_log_insert_statement (THREAD_ENTRY * thread_p, REPL_INFO_SBR * repl_info);
+/* Replication records observed before SYSOP postpone processing; policy is resolved at its end. */
+struct repl_sysop_info
+{
+  int item_count;
+  int flushed_item_count;
+  bool leftover;
+  const char *source;		/* replication-item source, for trace only */
+};
+typedef struct repl_sysop_info REPL_SYSOP_INFO;
+
+extern void repl_prepare_sysop (THREAD_ENTRY * thread_p, LOG_TDES * tdes, REPL_SYSOP_INFO * info);
+extern void repl_finish_sysop (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
+			       int data_size, const char *data, bool append_end, const REPL_SYSOP_INFO * info);
 extern void repl_start_flush_mark (THREAD_ENTRY * thread_p);
 extern void repl_end_flush_mark (THREAD_ENTRY * thread_p, bool need_undo);
 extern int repl_log_abort_after_lsa (LOG_TDES * tdes, LOG_LSA * start_lsa);
 extern int repl_get_record_count (THREAD_ENTRY * thread_p);
+extern void repl_clear_records (LOG_TDES * tdes);
 extern void repl_cancel_unfilled_update (THREAD_ENTRY * thread_p, int from);
 #if !defined (NDEBUG)
 extern void repl_assert_oos_items_follow_row (const LOG_TDES * tdes, int from, bool row_may_follow);

@@ -823,8 +823,15 @@ cm_get_proc_stat (T_CM_PROC_STAT * stat, int pid)
       return -1;
     }
 
-  fscanf (cpufp, "%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%lu%lu", &stat->cpu_user, &stat->cpu_kernel);
-  fscanf (memfp, "%lu%lu", &vmem_pages, &rmem_pages);	/* 'size' and 'resident' in stat file */
+  /* the process may exit between fopen () and fscanf () */
+  if (fscanf (cpufp, "%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%lu%lu", &stat->cpu_user, &stat->cpu_kernel) != 2)
+    {
+      goto read_error;
+    }
+  if (fscanf (memfp, "%lu%lu", &vmem_pages, &rmem_pages) != 2)	/* 'size' and 'resident' in stat file */
+    {
+      goto read_error;
+    }
   stat->mem_virtual = vmem_pages * get_pagesize ();
   stat->mem_physical = rmem_pages * get_pagesize ();
 
@@ -832,6 +839,12 @@ cm_get_proc_stat (T_CM_PROC_STAT * stat, int pid)
   fclose (memfp);
 
   return 0;
+
+read_error:
+  fclose (cpufp);
+  fclose (memfp);
+
+  return -1;
 }
 
 int
@@ -840,8 +853,8 @@ cm_get_host_stat (T_CM_HOST_STAT * stat, T_CM_ERROR * err_buf)
   char linebuf[LINE_MAX];
   char prefix[50];
   uint64_t nice;
-  uint64_t buffers;
-  uint64_t cached;
+  uint64_t buffers = 0;		/* stays 0 when /proc/meminfo has no Buffers: */
+  uint64_t cached = 0;		/* stays 0 when /proc/meminfo has no Cached: */
   FILE *cpufp = NULL;
   FILE *memfp = NULL;
   int n_cpuitem = 0;

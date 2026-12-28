@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -525,6 +524,14 @@ class internal_lob_issued_locators
     std::unordered_set<std::uint64_t> m_keys[2];	/* [0] the latest, [1] the ones before */
 };
 // *INDENT-ON*
+
+/* A LOB value of at most this many bytes goes over the network as a VARCHAR or VARBIT of its size does, not as a
+ * stream: the result of CLOB_TO_CHAR ()/BLOB_TO_BIT (), a value read by its locator, a DML parameter. */
+#define INTERNAL_LOB_NO_STREAM_MAX (64 * 1024)
+
+/* bounds of one NET_SERVER_INTERNAL_LOB_READ: locators it names, content bytes it returns */
+#define INTERNAL_LOB_READ_MAX_COUNT 1024
+#define INTERNAL_LOB_READ_MAX_BYTES (1024 * 1024)
 
 /* NET_SERVER_INTERNAL_LOB_ISSUED operations */
 #define INTERNAL_LOB_ISSUED_KEEP 0	/* add the keys to the session's copy */

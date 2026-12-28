@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,6 +24,7 @@
 #include "db_function.hpp"
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "language_support.h"
 #include "memory_alloc.h"
 #include "memory_hash.h"
@@ -1057,8 +1057,7 @@ domain_coercion_of_plan (const DOMAIN_COERCION_PLAN * plan, DOMAIN_OPERAND_COERC
 }
 
 /* The cached domain tp_domain_resolve (type, NULL, precision, 0, NULL, collation_id) gives a string (the collation's
- * codeset) or a bit string, found without the transient domain tp_domain_resolve makes and frees; a domain not
- * cached yet, and one of another type, are tp_domain_resolve's. */
+ * codeset) or a bit string; a domain not cached yet, and one of another type, are tp_domain_resolve's. */
 static const TP_DOMAIN *
 domain_character_domain (DB_TYPE type, int precision, int collation_id)
 {
@@ -1917,6 +1916,14 @@ domain_compare_conversion_failed (const DOMAIN_COMPARE * compare, bool first_con
     {
       type[compare->first] = (DB_TYPE) compare->converted_first;
     }
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      if (can_compare != NULL)
+	{
+	  *can_compare = false;
+	}
+      return DB_UNK;
+    }
   if (can_compare != NULL)
     {
       *can_compare = false;
@@ -1938,6 +1945,8 @@ domain_compare_converted (const DOMAIN_COMPARE * compare, const DB_VALUE * value
   DB_VALUE converted[2], codeset_value;
   int used = 0;			/* bit i: converted[i] holds a value, bit 2: codeset_value */
   DB_VALUE_COMPARE_RESULT result;
+  /* a caller that does not ask whether the values compare takes the answer for an order */
+  cubmem::no_refusal scope ((can_compare == NULL) ? SIZE_MAX : 0);
 
   for (int k = 0; k < 2; k++)
     {
@@ -1965,6 +1974,10 @@ domain_compare_converted (const DOMAIN_COMPARE * compare, const DB_VALUE * value
 				      compare->collation);
       if (db_char_string_coerce (text, &codeset_value, &data_status) != NO_ERROR)
 	{
+	  if (can_compare != NULL && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      *can_compare = false;
+	    }
 	  result = DB_UNK;
 	  goto end;
 	}
@@ -3691,29 +3704,34 @@ domain_compare_by_type_pair (const DB_VALUE * value1, const DB_VALUE * value2, i
       /* an object side: tp_value_compare_with_error, which meets OIDs on the server */
       return tp_value_compare_with_error (value1, value2, do_coercion, total_order, can_compare);
     }
+  /* a caller that does not ask whether the values compare takes the answer for an order, or for "not equal" */
+  cubmem::no_refusal scope ((can_compare == NULL) ? SIZE_MAX : 0);
   const DB_VALUE_COMPARE_RESULT result = domain_compare_values (compare, value1, value2, total_order, can_compare);
 #if !defined (NDEBUG)
-  {
-    /* debug cross-check (optdebug): tp_value_compare_with_error on the same values gives the table's result,
-     * comparability and error */
-    const bool comparable = can_compare != NULL ? *can_compare : true;
-    const int error = comparable ? NO_ERROR : er_errid ();
-    bool expected_comparable = true;
-    bool *const expected_comparable_p = can_compare != NULL ? &expected_comparable : NULL;
-    er_stack_push ();
-    const DB_VALUE_COMPARE_RESULT expected =
-      tp_value_compare_with_error (value1, value2, do_coercion, total_order, expected_comparable_p);
-    const int expected_error = expected_comparable ? NO_ERROR : er_errid ();
-    er_stack_pop ();
-    if (expected != result || expected_comparable != comparable || expected_error != error)
-      {
-	fprintf (stderr, "key pair comparison: types %d/%d collations %d/%d coercion=%d kernel=%d result=%d/%d "
-		 "comparable=%d/%d error=%d/%d\n", (int) key[0].type, (int) key[1].type, key[0].collation,
-		 key[1].collation, do_coercion, (int) compare->method, (int) result, (int) expected, (int) comparable,
-		 (int) expected_comparable, error, expected_error);
-      }
-    assert (expected == result && expected_comparable == comparable && expected_error == error);
-  }
+  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      /* only one of the two could find no memory */
+      cubmem::no_refusal check_scope (SIZE_MAX);
+      /* debug cross-check (optdebug): tp_value_compare_with_error on the same values gives the table's result,
+       * comparability and error */
+      const bool comparable = can_compare != NULL ? *can_compare : true;
+      const int error = comparable ? NO_ERROR : er_errid ();
+      bool expected_comparable = true;
+      bool *const expected_comparable_p = can_compare != NULL ? &expected_comparable : NULL;
+      er_stack_push ();
+      const DB_VALUE_COMPARE_RESULT expected =
+	tp_value_compare_with_error (value1, value2, do_coercion, total_order, expected_comparable_p);
+      const int expected_error = expected_comparable ? NO_ERROR : er_errid ();
+      er_stack_pop ();
+      if (expected != result || expected_comparable != comparable || expected_error != error)
+	{
+	  fprintf (stderr, "key pair comparison: types %d/%d collations %d/%d coercion=%d kernel=%d result=%d/%d "
+		   "comparable=%d/%d error=%d/%d\n", (int) key[0].type, (int) key[1].type, key[0].collation,
+		   key[1].collation, do_coercion, (int) compare->method, (int) result, (int) expected, (int) comparable,
+		   (int) expected_comparable, error, expected_error);
+	}
+      assert (expected == result && expected_comparable == comparable && expected_error == error);
+    }
 #endif
   return result;
 }
@@ -3914,6 +3932,11 @@ domain_list_column_source (const XASL_NODE * xasl, int *pos, XASL_NODE * branch[
       if (xasl->proc.buildlist.groupby_list != NULL && xasl->proc.buildlist.g_outptr_list != NULL)
 	{
 	  return domain_output_regu (xasl->proc.buildlist.g_outptr_list, *pos);
+	}
+      /* CBRD-28839: or the output evaluated after the sort */
+      if (xasl->ordby_post_outptr_list != NULL)
+	{
+	  return domain_output_regu (xasl->ordby_post_outptr_list, *pos);
 	}
       return domain_output_regu (xasl->outptr_list, *pos);
     default:

@@ -120,7 +120,7 @@ namespace cubmethod
       {
 	this->is_non_null = 1;
       }
-    else if (is_non_null < 0)
+    else
       {
 	this->is_non_null = 0;
       }
@@ -593,6 +593,10 @@ namespace cubmethod
 	    else if (has_parameter == 1)
 	      {
 		deserializator.unpack_db_value (param_values[i]);
+		if (deserializator.has_error ())
+		  {
+		    return;
+		  }
 	      }
 	    deserializator.unpack_int (param_modes[i]);
 	  }

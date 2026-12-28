@@ -85,6 +85,8 @@
 #include "log_manager.h"
 #include "catalog_class.h"
 #include "system_metadata_version.h"
+#include "work_memory.h"
+#include "es_posix.h"
 
 #if defined(SERVER_MODE)
 #include "connection_sr.h"
@@ -117,8 +119,9 @@
 #define BOOT_FORMAT_MAX_LENGTH	500
 #define BOOTSR_MAX_LINE	 500
 
-/* ends in '_' so that fileio_lob_remove_matching_dir () matches it as a prefix (ces_NNN) */
-#define BOOT_LOB_TEMP_DIR_KEYWORD "ces_"
+/* Only the transient dirs (ces_temp_NNN) are swept: base-level ces_NNN dirs hold permanent files (e.g. migrated from
+ * older versions). The trailing '_' makes it a prefix match. */
+#define BOOT_LOB_TEMP_DIR_KEYWORD ES_POSIX_TEMP_DIR_PREFIX
 
 typedef struct boot_dbparm BOOT_DB_PARM;
 struct boot_dbparm
@@ -312,7 +315,7 @@ boot_get_db_parm (THREAD_ENTRY * thread_p, BOOT_DB_PARM * dbparm, OID * dbparm_o
 
   if (scan != S_SUCCESS)
     {
-      assert (false);
+      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
     }
 
@@ -1105,7 +1108,7 @@ boot_find_rest_permanent_volumes (THREAD_ENTRY * thread_p, bool newvolpath, bool
       if (use_volinfo == true)
 	{
 	  /* The volume info was not found.. Recreate it with the current information */
-	  (void) logpb_recreate_volume_info (thread_p);
+	  (void) logpb_recreate_volume_info (thread_p, false);
 	}
     }
   else
@@ -1127,7 +1130,7 @@ boot_find_rest_permanent_volumes (THREAD_ENTRY * thread_p, bool newvolpath, bool
 	      return error_code;
 	    }
 
-	  (void) logpb_recreate_volume_info (thread_p);
+	  (void) logpb_recreate_volume_info (thread_p, false);
 	  return NO_ERROR;
 	}
     }
@@ -2541,6 +2544,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
+  workmem_initialize ();
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
       error_code = ER_FAILED;
@@ -2644,7 +2648,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 	  goto error;
 	}
 
-      /* remove lob ces temp dir */
+      /* remove lob transient dirs */
       error_code = fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
 
       if (error_code != NO_ERROR)
@@ -2860,6 +2864,17 @@ error:
   log_stop_checkpoint_daemon ();
   /* its system worker must be retired before log_final () */
   heap_bestspace_daemon_destroy ();
+#if defined (SA_MODE)
+  if (vacuum_is_booted ())
+    {
+      /* a server saves the log blocks of the block buffer to vacuum data when its vacuum master stops; a stand-alone
+       * process has no vacuum master. save them as its shutdown does, before log_final () writes a log header that no
+       * longer caches the block the log left, and before vacuum_stop_master () ends the booted state. log them as the
+       * system transaction: the transaction index of the boot is freed above. */
+      logtb_set_to_system_tran_index (thread_p);
+      vacuum_sa_reflect_last_blockid (thread_p);
+    }
+#endif /* SA_MODE */
   vacuum_stop_master (thread_p);
 
 #if defined(SERVER_MODE)
@@ -3194,7 +3209,7 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 
   (void) boot_remove_all_temp_volumes (thread_p, REMOVE_TEMP_VOL_DEFAULT_ACTION);
 
-  /* remove lob ces temp dir */
+  /* remove lob transient dirs */
   (void) fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
 
 #if defined (SA_MODE)
@@ -4119,6 +4134,7 @@ boot_server_all_finalize (THREAD_ENTRY * thread_p, ER_FINAL_CODE is_er_final,
   spage_finalize (thread_p);
   catalog_finalize ();
   qmgr_finalize (thread_p);
+  workmem_finalize ();
   (void) heap_manager_finalize ();
   fileio_dismount_all (thread_p);
   disk_manager_final ();
@@ -5394,6 +5410,7 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
       goto error;
     }
 
+  workmem_initialize ();
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
       goto error;
@@ -5582,7 +5599,7 @@ boot_remove_all_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const
       boot_server_status (BOOT_SERVER_UP);
       log_final (thread_p);
 
-      /* remove lob ces temp dir */
+      /* remove lob transient dirs */
       error_code = fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
       if (error_code != NO_ERROR)
 	{
@@ -5968,7 +5985,10 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 
   boot_server_status (BOOT_SERVER_UP);
 
-  (void) xtran_server_commit (thread_p, false);
+  if (xtran_server_commit (thread_p, false) != TRAN_UNACTIVE_COMMITTED)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+    }
   (void) xboot_shutdown_server (thread_p, ER_ALL_FINAL);
 
   return error_code;

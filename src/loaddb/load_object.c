@@ -62,6 +62,11 @@
 #define MIGRATION_CHUNK 4096
 static char migration_buffer[MIGRATION_CHUNK];
 
+static int desc_value_disk_size (DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value);
+static void desc_value_write (OR_BUF * buf, DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value);
+static int object_disk_size (DESC_OBJ * obj, int *offset_size_ptr);
+static void put_varinfo (OR_BUF * buf, DESC_OBJ * obj, int offset_size);
+static void put_attributes (OR_BUF * buf, DESC_OBJ * obj);
 static void get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit_flag, int offset_size,
 			      DESC_OOS_POLICY oos_policy);
 static SM_ATTRIBUTE *find_current_attribute (SM_CLASS * class_, int id);
@@ -73,6 +78,7 @@ static void default_clear_err_filter (void);
 static int desc_get_var_table_raw_offset (char *var_table, int index, int offset_size);
 static void desc_read_var_table (OR_BUF * buf, int count, int offset_size, int *vars, int *raw_vars);
 static int desc_keep_oos_stub (OR_BUF * buf, DESC_OBJ * obj, int value_index);
+static bool desc_obj_has_oos_stub (const DESC_OBJ * obj);
 
 #if (MAJOR_VERSION >= 11) || (MAJOR_VERSION == 10 && MINOR_VERSION >= 1)
 extern int data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
@@ -157,6 +163,33 @@ desc_keep_oos_stub (OR_BUF * buf, DESC_OBJ * obj, int value_index)
   db_make_null (&obj->values[value_index]);
 
   return NO_ERROR;
+}
+
+/*
+ * desc_obj_has_oos_stub () - Does this object carry at least one stored OOS inline stub?
+ *
+ * return   : true when the record to be written needs the record-level OOS flag
+ * obj (in) : object descriptor
+ */
+static bool
+desc_obj_has_oos_stub (const DESC_OBJ * obj)
+{
+  int i;
+
+  if (obj->oos_stub_valid == NULL)
+    {
+      return false;
+    }
+
+  for (i = 0; i < obj->count; i++)
+    {
+      if (obj->oos_stub_valid[i])
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }
 
 /*
@@ -316,6 +349,411 @@ desc_free (DESC_OBJ * obj)
     }
 
   free_and_init (obj);
+}
+
+/*
+ * desc_value_disk_size - The disk size of a variable attribute value. A NUMERIC of a _db_serial instance takes its
+ *			  declared size, as the server writes it (heap_attrvalue_serial_declared_size ())
+ *    return: size in bytes
+ *    obj(in): object descriptor
+ *    att(in): attribute
+ *    value(in): its value
+ */
+static int
+desc_value_disk_size (DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value)
+{
+  if (TP_DOMAIN_TYPE (att->domain) == DB_TYPE_NUMERIC && !DB_IS_NULL (value) && oid_is_serial (WS_OID (obj->classop)))
+    {
+      return pr_numeric_declared_size (att->domain);
+    }
+  return pr_data_writeval_disk_size (value);
+}
+
+/*
+ * desc_value_write - Write a variable attribute value in desc_value_disk_size () bytes
+ *    return: void
+ *    buf(out): transformer buffer
+ *    obj(in): object descriptor
+ *    att(in): attribute
+ *    value(in): its value, not NULL
+ */
+static void
+desc_value_write (OR_BUF * buf, DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value)
+{
+  if (TP_DOMAIN_TYPE (att->domain) == DB_TYPE_NUMERIC)
+    {
+      (void) pr_numeric_writeval_sized (buf, value, desc_value_disk_size (obj, att, value));
+    }
+  else
+    {
+      pr_data_writeval (buf, value);
+    }
+}
+
+/*
+ * object_disk_size - Calculates the total number of bytes required for the
+ * storage of an object as defined with an object descriptor structure.
+ *    return: size in bytes
+ *    obj(in): object descriptor
+ */
+static int
+object_disk_size (DESC_OBJ * obj, int *offset_size_ptr)
+{
+  SM_ATTRIBUTE *att;
+  SM_CLASS *class_;
+  int a, i;
+  int size;
+  *offset_size_ptr = OR_BYTE_SIZE;
+  class_ = obj->class_;
+re_check:
+  size = OR_MVCC_INSERT_HEADER_SIZE + class_->fixed_size + OR_BOUND_BIT_BYTES (class_->fixed_count);
+  if (class_->variable_count)
+    {
+      size += OR_VAR_TABLE_SIZE_INTERNAL (class_->variable_count, *offset_size_ptr);
+      for (a = class_->fixed_count; a < class_->att_count; a++)
+	{
+	  att = &class_->attributes[a];
+	  for (i = 0; i < obj->count; i++)
+	    {
+	      if (obj->atts[i] == att)
+		{
+		  break;
+		}
+	    }
+	  if (i < obj->count)
+	    {
+	      if (obj->oos_stub_valid != NULL && obj->oos_stub_valid[i])
+		{
+		  /* written back as the stored stub, not as a value */
+		  size += OR_OOS_INLINE_SIZE;
+		}
+	      else if (att->type->variable_p)
+		{
+		  size += desc_value_disk_size (obj, att, &obj->values[i]);
+		}
+	      else
+		{
+		  size += tp_domain_disk_size (att->domain);
+		}
+	    }
+	  else
+	    {
+	      if (att->type->variable_p)
+		{
+		  if (!DB_IS_NULL (&att->default_value.value))
+		    {
+		      size += desc_value_disk_size (obj, att, &att->default_value.value);
+		    }
+		}
+	      else
+		{
+		  size += tp_domain_disk_size (att->domain);
+		}
+	    }
+	}
+    }
+
+  if (*offset_size_ptr == OR_BYTE_SIZE && size > OR_MAX_BYTE)
+    {
+      *offset_size_ptr = OR_SHORT_SIZE;	/* 2byte */
+      goto re_check;
+    }
+  if (*offset_size_ptr == OR_SHORT_SIZE && size > OR_MAX_SHORT)
+    {
+      *offset_size_ptr = BIG_VAR_OFFSET_SIZE;	/* 4byte */
+      goto re_check;
+    }
+  return (size);
+}
+
+/*
+ * put_varinfo - Writes the variable offset table for an object defined by
+ * an object descriptor structure.
+ *    return: void
+ *    buf(out): transformer buffer
+ *    obj(in): object
+ */
+static void
+put_varinfo (OR_BUF * buf, DESC_OBJ * obj, int offset_size)
+{
+  SM_ATTRIBUTE *att;
+  SM_CLASS *class_;
+  int a, offset, len, i;
+  class_ = obj->class_;
+  if (class_->variable_count)
+    {
+      /* compute the variable offsets relative to the end of the header (beginning of variable table) */
+      offset =
+	OR_VAR_TABLE_SIZE_INTERNAL (class_->variable_count,
+				    offset_size) + class_->fixed_size + OR_BOUND_BIT_BYTES (class_->fixed_count);
+      for (a = class_->fixed_count; a < class_->att_count; a++)
+	{
+	  att = &class_->attributes[a];
+	  for (i = 0; i < obj->count; i++)
+	    {
+	      if (obj->atts[i] == att)
+		{
+		  break;
+		}
+	    }
+	  len = 0;
+	  bool is_oos_stub = (i < obj->count && obj->oos_stub_valid != NULL && obj->oos_stub_valid[i]);
+	  if (i < obj->count)
+	    {
+	      if (is_oos_stub)
+		{
+		  len = OR_OOS_INLINE_SIZE;
+		}
+	      else if (att->type->variable_p)
+		{
+		  len = desc_value_disk_size (obj, att, &obj->values[i]);
+		}
+	      else
+		{
+		  len = tp_domain_disk_size (att->domain);
+		}
+	    }
+	  else
+	    {
+	      if (att->type->variable_p)
+		{
+		  if (!DB_IS_NULL (&att->default_value.value))
+		    {
+		      len = desc_value_disk_size (obj, att, &att->default_value.value);
+		    }
+		}
+	      else
+		{
+		  len = tp_domain_disk_size (att->domain);
+		}
+	    }
+	  /* the low 2 bits of a VOT offset are flags (OR_VAR_FLAG_MASK): an unaligned offset would be read as one */
+	  assert ((offset & OR_VAR_FLAG_MASK) == 0);
+	  /* The stub is identified by OR_VAR_BIT_OOS on its own offset entry, exactly as the server
+	   * stores it; readers mask the flag off with OR_GET_VAR_OFFSET. */
+	  or_put_offset_internal (buf, is_oos_stub ? OR_SET_VAR_OOS (offset) : offset, offset_size);
+	  offset += len;
+	}
+      assert ((offset & OR_VAR_FLAG_MASK) == 0);
+      or_put_offset_internal (buf, OR_SET_VAR_LAST_ELEMENT (offset), offset_size);
+      buf->ptr = PTR_ALIGN (buf->ptr, INT_ALIGNMENT);
+    }
+}
+
+/*
+ * put_attributes - Writes the attribute values for an object defined by
+ * an object descriptor structure.
+ *    return: void
+ *    buf(out): transformer buffer
+ *    obj(in): object descriptor
+ */
+static void
+put_attributes (OR_BUF * buf, DESC_OBJ * obj)
+{
+  SM_ATTRIBUTE *att;
+  int i, bsize, pad;
+  char *bits, *start;
+  /* allocate bound bit array */
+  bits = NULL;
+  bsize = OR_BOUND_BIT_BYTES (obj->class_->fixed_count);
+  if (bsize)
+    {
+      bits = (char *) malloc (bsize);
+      if (bits == NULL)
+	{
+	  goto error;
+	}
+      else
+	{
+	  memset (bits, 0, bsize);
+	}
+    }
+
+  /*
+   * Write fixed attribute values, if unbound, leave zero or garbage
+   * it doesn't matter, if the attribute is bound, set the appropriate
+   * bit in the bound bit array
+   */
+  start = buf->ptr;
+  for (att = obj->class_->attributes; att != NULL && !att->type->variable_p; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      for (i = 0; i < obj->count && obj->atts[i] != att; i++);
+      if (i < obj->count)
+	{
+	  if (DB_IS_NULL (&obj->values[i]))
+	    {
+	      or_pad (buf, tp_domain_disk_size (att->domain));
+	    }
+	  else
+	    {
+	      pr_data_writeval (buf, &obj->values[i]);
+	      if (bits != NULL)
+		{
+		  OR_ENABLE_BOUND_BIT (bits, att->storage_order);
+		}
+	    }
+	}
+      else
+	{
+	  /* no value, use default if one exists */
+	  if (DB_IS_NULL (&att->default_value.value))
+	    {
+	      or_pad (buf, tp_domain_disk_size (att->domain));
+	    }
+	  else
+	    {
+	      pr_data_writeval (buf, &att->default_value.value);
+	      if (bits != NULL)
+		{
+		  OR_ENABLE_BOUND_BIT (bits, att->storage_order);
+		}
+	    }
+	}
+    }
+
+  /* bring the end of the fixed width block up to proper alignment */
+  pad = (int) (buf->ptr - start);
+  if (pad < obj->class_->fixed_size)
+    {
+      or_pad (buf, obj->class_->fixed_size - pad);
+    }
+  else if (pad > obj->class_->fixed_size)
+    {
+      /* mismatched fixed block calculations */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_CORRUPTED, 0);
+      goto error;
+    }
+
+  /* now write the bound bits if we have any */
+  if (bits != NULL)
+    {
+      or_put_data (buf, bits, bsize);
+      /*
+       * We do not need the bits array anymore, lets free it now.
+       * the pr_data_writeval() function can perform a longjmp()
+       * back to the calling function if we get an overflow,
+       * and bits will not be freed.
+       */
+      free_and_init (bits);
+    }
+
+  /* finaly do the variable width attributes */
+  for (; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      for (i = 0; i < obj->count && obj->atts[i] != att; i++);
+      if (i < obj->count)
+	{
+	  if (obj->oos_stub_valid != NULL && obj->oos_stub_valid[i])
+	    {
+	      or_put_data (buf, obj->oos_stubs + (size_t) i * OR_OOS_INLINE_SIZE, OR_OOS_INLINE_SIZE);
+	    }
+	  else if (!DB_IS_NULL (&obj->values[i]))
+	    {
+	      desc_value_write (buf, obj, att, &obj->values[i]);
+	    }
+	}
+      else
+	{
+	  if (!DB_IS_NULL (&att->default_value.value))
+	    {
+	      desc_value_write (buf, obj, att, &att->default_value.value);
+	    }
+	}
+    }
+
+  return;
+error:
+  if (bits != NULL)
+    {
+      free_and_init (bits);
+    }
+}
+
+/*
+ * desc_obj_to_disk - transforms the object into a disk record for eventual
+ * storage.
+ *    return: size in bytes (negative if buffer overflow)
+ *    obj(in): object descriptor
+ *    record(out): disk record
+ *    index_flag(in): set to non-zero if object has indexed attributes
+ * Note:
+ *    This is functionally similar to tf_mem_to_disk except that
+ *    the object is defined using an object descriptor rather than
+ *    a workspace object.
+ *    If it returns a number less than zero, there was not enough room
+ *    in the buffer and the transformation was aborted.
+ */
+int
+desc_obj_to_disk (DESC_OBJ * obj, RECDES * record, bool * index_flag)
+{
+  OR_BUF orep, *buf;
+  int error, status;
+  bool has_index = false;
+  unsigned int repid_bits;
+  int expected_disk_size;
+  int offset_size;
+  buf = &orep;
+  or_init (buf, record->data, record->area_size);
+
+  /* expected disk size perfectly fits the size of the object , no need to check overflow */
+  expected_disk_size = object_disk_size (obj, &offset_size);
+  if (record->area_size < (expected_disk_size + (OR_MVCC_MAX_HEADER_SIZE - OR_MVCC_INSERT_HEADER_SIZE)))
+    {
+      record->length = -expected_disk_size;
+      *index_flag = false;
+      return (1);
+    }
+
+  if (OID_ISTEMP (WS_OID (obj->classop)))
+    {
+      fprintf (stderr, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MIGDB, MIGDB_MSG_TEMPORARY_CLASS_OID));
+      return (1);
+    }
+
+  /* header */
+  repid_bits = obj->class_->repid;
+  if (obj->class_->fixed_count)
+    {
+      repid_bits |= OR_BOUND_BIT_FLAG;
+    }
+
+  /* offset size */
+  OR_SET_VAR_OFFSET_SIZE (repid_bits, offset_size);
+  repid_bits |= (OR_MVCC_FLAG_VALID_INSID << OR_RECORD_FLAG_SHIFT_BITS);
+  if (desc_obj_has_oos_stub (obj))
+    {
+      /* the record-level summary flag the OOS readers test with OR_RECORD_HAS_OOS */
+      repid_bits |= (OR_RECORD_FLAG_HAS_OOS << OR_RECORD_FLAG_SHIFT_BITS);
+    }
+  or_put_int (buf, repid_bits);
+  or_put_int (buf, 0);		/* CHN, fixed size */
+  or_put_bigint (buf, MVCCID_NULL);	/* MVCC insert id */
+  /* variable info block */
+  put_varinfo (buf, obj, offset_size);
+  /* attributes, fixed followed by bound bits, followed by variable */
+  put_attributes (buf, obj);
+  record->length = (int) (buf->ptr - buf->buffer);
+  /* see if there are any indexes */
+  has_index = classobj_class_has_indexes (obj->class_);
+
+  if (buf->ptr > buf->endptr)
+    {
+      assert (false);		/* impossible case */
+      /*
+       * error, currently can only be from buffer overflow
+       * might be nice to store the "size guess" from the class
+       * SHOULD BE USING TF_STATUS LIKE tf_mem_to_disk, need to
+       * merge these two programs !
+       */
+      record->length = -expected_disk_size;
+      *index_flag = false;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TF_BUFFER_UNDERFLOW, 0);
+      return (1);
+    }
+
+  *index_flag = has_index;
+  return NO_ERROR;
 }
 
 /*
@@ -954,7 +1392,8 @@ clear_errid:
 void
 get_ignored_errors (std::vector<int> &vec)
 {
-  for (int i = 0; i < -ER_LAST_ERROR; i++)
+  /* index 0 is not an error code but the flag to ignore warnings (er_filter_errid ()), as in er_filter_fileset () */
+  for (int i = 1; i < -ER_LAST_ERROR; i++)
     {
       if (filter_ignore_errors[i])
 	{

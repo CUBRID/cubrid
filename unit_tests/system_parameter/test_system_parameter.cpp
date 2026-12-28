@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -107,6 +106,22 @@ TEST_CASE ("a value out of the limits is refused", "[sysprm]")
   REQUIRE (check_one (PRM_ID_LK_TIMEOUT, int_value (-2), &need_dba) == PRM_ERR_BAD_RANGE);
   /* unfill_factor: [0.0, 0.3] */
   REQUIRE (check_one (PRM_ID_HF_UNFILL_FACTOR, float_value (0.5f), &need_dba) == PRM_ERR_BAD_RANGE);
+}
+
+TEST_CASE ("a request concurrency or worker limit below the core count is accepted from 1", "[sysprm]")
+{
+  bool need_dba = false;
+  const PARAM_ID ids[] = { PRM_ID_MAX_REQUEST_CONCURRENCY, PRM_ID_MAX_REQUEST_WORKER };
+
+  /* [1, CSS_MAX_CLIENT_COUNT]: the server raises a value below the core count to the core count */
+  for (PARAM_ID id : ids)
+    {
+      REQUIRE (check_one (id, int_value (1), &need_dba) == PRM_ERR_NO_ERROR);
+      REQUIRE (check_one (id, int_value (4000), &need_dba) == PRM_ERR_NO_ERROR);
+      REQUIRE (check_one (id, int_value (0), &need_dba) == PRM_ERR_BAD_RANGE);
+      REQUIRE (check_one (id, int_value (-1), &need_dba) == PRM_ERR_BAD_RANGE);
+      REQUIRE (check_one (id, int_value (4001), &need_dba) == PRM_ERR_BAD_RANGE);
+    }
 }
 
 TEST_CASE ("a time value given by the client parser that does not fit in int is refused", "[sysprm]")

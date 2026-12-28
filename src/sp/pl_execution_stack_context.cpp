@@ -284,13 +284,23 @@ namespace cubpl
   int
   execution_stack::check_interrupt ()
   {
+    LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (m_thread_p);
+    INT64 now;
     session *sess = get_session ();
-    if (sess == nullptr || (!sess->is_call_deadline_passed () && !sess->is_interrupted ()))
+    if (sess == nullptr || (!sess->is_call_deadline_passed () && !sess->is_interrupted ()
+			    && (tdes == nullptr || !logtb_is_query_deadline_passed (tdes, &now))))
       {
 	return NO_ERROR;
       }
 
     return interrupt_handler ();
+  }
+
+  int
+  execution_stack::check_memory_limit ()
+  {
+    session *sess = get_session ();
+    return (sess != nullptr && sess->get_interrupt_id () == ER_OUT_OF_VIRTUAL_MEMORY) ? interrupt_handler () : NO_ERROR;
   }
 
   int

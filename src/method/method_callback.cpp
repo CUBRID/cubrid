@@ -47,14 +47,15 @@ using namespace cubpl;
 
 /*
  * make_static_sql_text () - apply the text edits of a PL/CSQL static SQL to its original text
- *   return: true if the edited text can be used as the rewritten query
+ *   return: true if the edited text is the rewritten query, false if it can not be made
  *   parser(in): parser that compiled the static SQL
  *   sql(in): original text
- *   text(out): edited text
+ *   text(out): edited text, or the error message if it can not be made
  *
  * Note: the edits are collected right after name resolution (see pt_collect_static_sql_edits ()).
  *       The edited text is compiled once more as a normal statement to make sure that it can be re-parsed at runtime
- *       with the same host variables. Otherwise the caller falls back to printing the compiled tree.
+ *       with the same host variables. A text that can not be made or compiled again is an internal error: the
+ *       compiled tree is not printed instead.
  */
 static bool
 make_static_sql_text (PARSER_CONTEXT *parser, const std::string &sql, std::string &text)
@@ -64,9 +65,23 @@ make_static_sql_text (PARSER_CONTEXT *parser, const std::string &sql, std::strin
 
   text.clear ();
 
-  if (parser->static_sql_edit_status != 1 || parser->original_buffer == NULL
-      || sql.compare (parser->original_buffer) != 0)
+  if (parser->original_buffer == NULL || sql.compare (parser->original_buffer) != 0)
     {
+      text = "internal error: the original text of the static SQL is not the text compiled";
+      return false;
+    }
+
+  if (parser->static_sql_edit_status == 0 && parser->host_var_count == 0)
+    {
+      /* a statement whose names are not resolved here (e.g. UPDATE STATISTICS, or a DML sent to a remote server as
+       * text) has no edits: the text is the one just compiled */
+      text = sql;
+      return true;
+    }
+
+  if (parser->static_sql_edit_status != 1)
+    {
+      text = "internal error: the text of the static SQL can not be made from its original text";
       return false;
     }
 
@@ -108,11 +123,25 @@ make_static_sql_text (PARSER_CONTEXT *parser, const std::string &sql, std::strin
 
       /* the host variables need no check here: the text has "?:N" for every index of the PL/CSQL variables, and the
        * caller checks that the compiled statement keeps all of them */
-      if (statement != NULL && !has_into && db_compile_statement (session) >= 0)
+      if (statement == NULL || has_into)
+	{
+	  text = std::string ("internal error: the text of the static SQL made from its original text ")
+		 + (statement == NULL ? "can not be parsed: " : "has an INTO clause: ") + text;
+	}
+      else if (db_compile_statement (session) < 0)
+	{
+	  text = std::string ("internal error: the text of the static SQL made from its original text can not be"
+			      " compiled: ") + (er_msg () != NULL ? er_msg () : "") + " " + text;
+	}
+      else
 	{
 	  ok = true;
 	}
       db_close_session (session);
+    }
+  else
+    {
+      text = "internal error: the text of the static SQL made from its original text can not be parsed: " + text;
     }
   er_stack_pop ();
 
@@ -400,13 +429,18 @@ send:
 
     bool in_only_bind = (flag & PREPARE_IN_ONLY_BIND) != 0;
 
+    /* CBRD-27976: the name is a copy for the caller to free; get it once for all the handlers compared below */
+    const char *current_user_name = au_get_current_user_name ();
+    std::string user_name = (current_user_name != NULL) ? current_user_name : "";
+    db_string_free ((char *) current_user_name);
+
     /* find in m_sql_handler_map */
     query_handler *handler = get_query_handler_by_sql (sql, [&] (query_handler *h)
     {
       /* Reuse only a handler compiled with the same IN-only mark, in either direction.
        * The check of OUT arguments depends on the mark. */
       return h->get_is_occupied() == false && (h->get_tran_id () == NULL_TRANID || h->get_tran_id() == tid)
-	     && h->get_user_name ().compare (au_get_current_user_name ()) == 0
+	     && h->get_user_name ().compare (user_name) == 0
 	     && h->is_in_only_bind () == in_only_bind;
     });
 
@@ -487,6 +521,11 @@ send:
   {
     execute_request request;
     request.unpack (unpacker);
+    if (unpacker.has_error ())
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	return xs_pack_and_queue (METHOD_RESPONSE_ERROR, m_error_ctx);
+      }
 
     query_handler *handler = get_query_handler_by_id (request.handler_id);
     if (handler == nullptr)
@@ -653,6 +692,11 @@ send:
   {
     oid_put_request request;
     request.unpack (unpacker);
+    if (unpacker.has_error ())
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	return xs_pack_and_queue (METHOD_RESPONSE_ERROR, m_error_ctx);
+      }
 
     int result = get_oid_handler()->oid_put (request.oid, request.attr_names, request.db_values);
     if (m_error_ctx.has_error())
@@ -697,6 +741,11 @@ send:
     // args
     collection_cmd_request request;
     request.unpack (unpacker);
+    if (unpacker.has_error ())
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	return xs_pack_and_queue (METHOD_RESPONSE_ERROR, m_error_ctx);
+      }
 
     int result = m_oid_handler->collection_cmd (request.oid, request.command, request.index, request.attr_name,
 		 request.value);
@@ -830,29 +879,19 @@ send:
 	    PARSER_CONTEXT *parser = db_get_parser (db_session);
 	    PT_NODE *stmt = db_get_statement (db_session, 0);
 
-	    /* the rewritten query is embedded verbatim in the compiled PL/CSQL class and re-parsed at runtime.
-	     * keep the original text with the text edits if possible; printing the compiled tree is the fallback */
+	    /* the rewritten query is embedded verbatim in the compiled PL/CSQL class and re-parsed at runtime:
+	     * the original text with a host variable for each PL/CSQL variable */
 	    std::string edited_text;
-	    /* a text with a host variable for each PL/CSQL variable, as the statement was before view translation */
-	    bool use_text_edits = make_static_sql_text (parser, s, edited_text);
 
-	    if (use_text_edits)
+	    if (make_static_sql_text (parser, s, edited_text))
 	      {
 		semantics.rewritten_query = edited_text;
 	      }
-	    else if (parser->static_sql_untranslated_text != NULL)
-	      {
-		/* the compiled tree can not be printed (see pt_keep_static_sql_tree ()) */
-		semantics.rewritten_query = parser->static_sql_untranslated_text;
-		use_text_edits = true;
-	      }
 	    else
 	      {
-		parser->custom_print |= PT_CONVERT_RANGE;
-		/* select-list aliases (e.g. "AS col1") must survive into rewritten_query: a client reading
-		 * column labels off the cursor needs them to still be there */
-		parser->custom_print |= PT_PRINT_ALIAS;
-		semantics.rewritten_query = parser_print_tree (parser, stmt);
+		error = ER_FAILED;
+		semantics.sql_type = error;
+		semantics.rewritten_query = edited_text;
 	      }
 
 	    has_table_access = false;
@@ -904,7 +943,7 @@ send:
 		marker = marker_save;
 
 		/* the text keeps the index of a PL/CSQL variable that a rewrite removed from the compiled statement */
-		semantics.hvs.resize (use_text_edits ? MAX (markers_cnt, max_index + 1) : markers_cnt);
+		semantics.hvs.resize (MAX (markers_cnt, max_index + 1));
 
 		do
 		  {
@@ -967,7 +1006,7 @@ send:
 		while (marker);
 	      }
 
-	    if (error == NO_ERROR && use_text_edits)
+	    if (error == NO_ERROR)
 	      {
 		/* the host variables in the text are "?:N" with the indexes of the PL/CSQL variables, and each of them
 		 * needs its value. a PL/CSQL variable removed from the compiled statement (e.g. with an ORDER BY of
@@ -998,8 +1037,9 @@ send:
 		  }
 		else
 		  {
-		    parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;
-		    semantics.rewritten_query = parser_print_tree (parser, stmt);
+		    error = ER_FAILED;
+		    semantics.sql_type = error;
+		    semantics.rewritten_query = "internal error: a host variable of the static SQL is not bound";
 		  }
 	      }
 	  }
@@ -1119,12 +1159,13 @@ send:
 		  if (err == NO_ERROR)
 		    {
 		      param_info.type = db_get_int (&arg_type);
-		      err = db_get (arg_mop_p, SP_ARG_ATTR_DEFAULT_VALUE, &has_default);
+		      // a NULL default_value is DEFAULT NULL when the argument is optional
+		      err = db_get (arg_mop_p, SP_ARG_ATTR_IS_OPTIONAL, &has_default);
 		    }
 
 		  if (err == NO_ERROR)
 		    {
-		      param_info.has_default = DB_IS_NULL (&has_default) ? 0 : 1;
+		      param_info.has_default = (!DB_IS_NULL (&has_default) && db_get_int (&has_default) == 1) ? 1 : 0;
 		    }
 
 		  pr_clear_value (&mode);

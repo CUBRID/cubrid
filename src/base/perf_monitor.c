@@ -3321,13 +3321,14 @@ perfmon_initialize (int num_trans)
       goto error;
     }
   memsize = pstat_Global.n_trans * PERFMON_VALUES_MEMSIZE;
-  pstat_Global.tran_stats[0] = (UINT64 *) malloc (memsize);
+  /* calloc, not a memset: only a transaction index someone watches or traces writes its values, and the zero pages
+   * of the others take no memory */
+  pstat_Global.tran_stats[0] = (UINT64 *) calloc (1, memsize);
   if (pstat_Global.tran_stats[0] == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
       goto error;
     }
-  memset (pstat_Global.tran_stats[0], 0, memsize);
 
   perfmon_layout_tran_stats (pstat_Global.tran_stats, pstat_Global.tran_stats[0], pstat_Global.n_trans);
 

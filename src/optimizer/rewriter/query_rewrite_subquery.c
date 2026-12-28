@@ -211,6 +211,12 @@ qo_is_unnestable_subquery (PARSER_CONTEXT * parser, PT_NODE * subq, PT_HINT_ENUM
       return false;
     }
 
+  /* RANDOM () or a serial gives another value for each evaluation, and the ON is evaluated for each pair of rows */
+  if (!pt_is_result_reuse_safe (parser, subq))
+    {
+      return false;
+    }
+
   return true;
 }
 
@@ -450,6 +456,12 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
 	  return false;
 	}
 
+      /* the nested subquery compares one value of the lhs per outer row; the ON would compute it for each inner row */
+      if (!pt_is_result_reuse_safe (parser, lhs))
+	{
+	  return false;
+	}
+
       /* ANTI JOIN keeps a row whose key is NULL where NOT IN drops it.  The item side reads the
        * subquery's own WHERE: the synthesized equality joins 'on_cond' below and would answer for itself. */
       if (info->is_anti
@@ -569,6 +581,36 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
   if (!has_direct_join)
     {
       goto exit;
+    }
+
+  if (info->is_derived)
+    {
+      /* the derived table runs once, so a conjunct that stays inside it, one that does not name the outer spec, must
+       * read the tables of the subquery alone */
+      for (cnf = subq->info.query.q.select.where; cnf != NULL; cnf = cnf->next)
+	{
+	  PT_SEMI_ANTI_CONJUNCT_INFO conjunct_info;
+
+	  /* the outer spec takes the place of the inner and the FROM of the subquery that of the local from-list:
+	   * found_inner says the conjunct names the outer spec, found_other that it names a table further out */
+	  conjunct_info.inner_id = info->outer_spec->info.spec.id;
+	  conjunct_info.from_list = inner_spec;
+	  conjunct_info.found_inner = false;
+	  conjunct_info.has_nested = false;
+	  conjunct_info.outer_id = 0;
+	  conjunct_info.multi_outer = false;
+	  conjunct_info.found_other = false;
+
+	  /* detach ->next so the walk stays on this conjunct */
+	  save_next = cnf->next;
+	  cnf->next = NULL;
+	  (void) parser_walk_tree (parser, cnf, pt_semi_anti_conjunct_pre, &conjunct_info, NULL, NULL);
+	  cnf->next = save_next;
+	  if (!conjunct_info.found_inner && conjunct_info.found_other)
+	    {
+	      goto exit;
+	    }
+	}
     }
 
   info->subq = subq;
@@ -1062,6 +1104,12 @@ qo_check_eq_term_on_column (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * 
 	  continue;
 	}
 
+      /* RANDOM () or a serial gives another value for each inner row, so one outer row can match two key values */
+      if (!pt_is_result_reuse_safe (parser, other))
+	{
+	  continue;
+	}
+
       /* the other side must not read the spec, or the equality fixes nothing */
       ref = spec->info.spec.id;
       (void) parser_walk_tree (parser, other, pt_is_spec_referenced, &ref, pt_continue_walk, NULL);
@@ -1453,6 +1501,47 @@ qo_rewrite_subqueries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 }
 
 /*
+ * qo_rewrite_query_without_hidden_col () - Wrap a select that has a hidden column in a derived table that keeps
+ *					     only its visible columns
+ *   return: the derived query, or the select itself if it has no hidden column or the rewrite fails
+ *   parser(in):
+ *   node(in): PT_SELECT node
+ */
+static PT_NODE *
+qo_rewrite_query_without_hidden_col (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *t_node, *derived;
+
+  for (t_node = node->info.query.q.select.list; t_node; t_node = t_node->next)
+    {
+      if (t_node->flag.is_hidden_column)
+	{
+	  break;
+	}
+    }
+
+  if (t_node == NULL)
+    {
+      return node;
+    }
+
+  derived = mq_rewrite_query_as_derived (parser, node);
+  if (derived == NULL)
+    {
+      return node;
+    }
+
+  PT_NODE_MOVE_NUMBER_OUTERLINK (derived, node);
+  derived->info.query.q.select.flavor = node->info.query.q.select.flavor;
+  derived->info.query.is_subquery = node->info.query.is_subquery;
+  derived->type_enum = node->type_enum;
+
+  parser_free_tree (parser, node);
+
+  return derived;
+}
+
+/*
  * qo_rewrite_hidden_col_as_derived () - Rewrite subquery with ORDER BY
  *				      hidden column as derived one
  *   return: PT_NODE *
@@ -1465,7 +1554,7 @@ qo_rewrite_subqueries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 PT_NODE *
 qo_rewrite_hidden_col_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * parent_node)
 {
-  PT_NODE *t_node, *next, *derived;
+  PT_NODE *t_node, *next;
 
   switch (node->node_type)
     {
@@ -1558,30 +1647,14 @@ qo_rewrite_hidden_col_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_NO
 
 	      if (!skip_query_rewrite_as_derived)
 		{
-		  for (t_node = node->info.query.q.select.list; t_node; t_node = t_node->next)
-		    {
-		      if (t_node->flag.is_hidden_column)
-			{
-			  /* make derived query */
-			  derived = mq_rewrite_query_as_derived (parser, node);
-			  if (derived == NULL)
-			    {
-			      break;
-			    }
-
-			  PT_NODE_MOVE_NUMBER_OUTERLINK (derived, node);
-			  derived->info.query.q.select.flavor = node->info.query.q.select.flavor;
-			  derived->info.query.is_subquery = node->info.query.is_subquery;
-			  derived->type_enum = node->type_enum;
-
-			  /* free old composite query */
-			  parser_free_tree (parser, node);
-			  node = derived;
-			  break;
-			}
-		    }
+		  node = qo_rewrite_query_without_hidden_col (parser, node);
 		}
 	    }			/* else */
+	}
+      else if (parent_node == NULL && node->flag.is_click_counter)
+	{
+	  /* the hidden click counter column would make this UNION operand's list wider than the other's */
+	  node = qo_rewrite_query_without_hidden_col (parser, node);
 	}
       break;
 

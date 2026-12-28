@@ -61,6 +61,7 @@
 #include "network_interface_cl.h"
 #include "dbtype.h"
 #include "xasl.h"
+#include "px_scan_checker.hpp"
 
 /* figure out how many bytes a QO_USING_INDEX struct with n entries requires */
 #define SIZEOF_USING_INDEX(n) \
@@ -198,6 +199,7 @@ static PT_NODE *get_local_subqueries_pre (PARSER_CONTEXT * parser, PT_NODE * nod
 static void get_rank (QO_ENV * env);
 static PT_NODE *get_referenced_attrs (PT_NODE * entity);
 static bool expr_is_mergable (PT_NODE * pt_expr);
+static bool qo_is_transitive_equality (PT_NODE * pt_expr);
 static void add_hint (QO_ENV * env, PT_NODE * tree);
 static void add_using_index (QO_ENV * env, PT_NODE * using_index);
 static int get_opcode_rank (PT_OP_TYPE opcode);
@@ -259,6 +261,7 @@ static void qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes);
 static void qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BITSET * suppliers);
 static void qo_classify_outerjoin_terms (QO_ENV *);
 static void qo_classify_antijoin_terms (QO_ENV *);
+static void qo_classify_hashable_terms (QO_ENV *);
 static void qo_term_clear (QO_ENV *, int);
 static void qo_seg_clear (QO_ENV *, int);
 static void qo_node_clear (QO_ENV *, int);
@@ -811,6 +814,10 @@ qo_optimize_helper (QO_ENV * env)
    * one) will be pointing to the wrong term after they're rearranged.
    */
   qo_assign_eq_classes (env);
+
+  /* All terms must exist and their QO_TERM_MERGEABLE_EDGE flags be final: qo_generate_implied_join_terms () adds
+   * the last terms, and qo_discover_edges () is the last to clear the flag. */
+  qo_classify_hashable_terms (env);
 
   get_local_subqueries (env, tree);
   get_rank (env);
@@ -1407,6 +1414,8 @@ build_graph_for_entity (QO_ENV * env, PT_NODE * entity, QO_BUILD_STATUS status)
 
       /* create oid segment for the entity */
       seg = qo_insert_segment (node, NULL, attr, env, NULL);
+      /* CBRD-27976: no tree holds the name; it would stay in the parser after every planning */
+      QO_SEG_OWN_PT_NODE (seg) = true;
       QO_SEG_SET_VALUED (seg) = false;	/* oid segments aren't set valued */
       QO_SEG_CLASS_ATTR (seg) = false;	/* oid segments aren't class attrs */
       QO_SEG_SHARED_ATTR (seg) = false;	/* oid segments aren't shared attrs */
@@ -1500,6 +1509,7 @@ qo_add_node (PT_NODE * entity, QO_ENV * env)
   QO_NODE_NAME (node) = entity->info.spec.range_var->info.name.original;
   QO_NODE_IDX (node) = env->nnodes;
   QO_NODE_SORT_LIMIT_CANDIDATE (node) = false;
+  QO_NODE_ORDERED_LIST (node) = false;
   QO_NODE_SNAPSHOT_CARD (node) = -1;
 
   env->nnodes++;
@@ -1533,28 +1543,44 @@ qo_add_node (PT_NODE * entity, QO_ENV * env)
     }
   else
     {
+      PT_NODE *query = NULL, *cte;
+
       QO_NODE_NCARD (node) = 5;	/* just guess */
       QO_NODE_TCARD (node) = 1;	/* just guess */
 
-      /* recalculate derived table size */
       if (PT_SPEC_IS_DERIVED (entity))
+	{
+	  query = entity->info.spec.derived_table;
+	}
+      else if (PT_SPEC_IS_CTE (entity))
+	{
+	  /* a CTE that has a recursive part keeps the guess */
+	  cte = entity->info.spec.cte_pointer->info.pointer.node;
+	  if (cte->info.cte.recursive_part == NULL)
+	    {
+	      query = cte->info.cte.non_recursive_part;
+	    }
+	}
+
+      /* recalculate derived table or CTE size */
+      if (query != NULL)
 	{
 	  XASL_NODE *xasl;
 	  DB_BIGINT limit_val = 0;
 
-	  switch (entity->info.spec.derived_table->node_type)
+	  switch (query->node_type)
 	    {
 	    case PT_SELECT:
 	    case PT_UNION:
 	    case PT_DIFFERENCE:
 	    case PT_INTERSECTION:
-	      xasl = (XASL_NODE *) entity->info.spec.derived_table->info.query.xasl;
+	      xasl = (XASL_NODE *) query->info.query.xasl;
 	      if (xasl)
 		{
 		  QO_NODE_NCARD (node) = (unsigned long) xasl->cardinality;
 
 		  /* check limit value */
-		  limit_val = pt_get_query_limit_from_query (env->parser, entity->info.spec.derived_table);
+		  limit_val = pt_get_query_limit_from_query (env->parser, query);
 		  if (limit_val > 0 && (unsigned long) limit_val < QO_NODE_NCARD (node))
 		    {
 		      QO_NODE_NCARD (node) = (unsigned long) limit_val;
@@ -1566,6 +1592,8 @@ qo_add_node (PT_NODE * entity, QO_ENV * env)
 		    {
 		      QO_NODE_TCARD (node) = 1;
 		    }
+
+		  QO_NODE_ORDERED_LIST (node) = scan_is_ordered_list_source (xasl);
 		}
 	      break;
 	    case PT_DBLINK_TABLE:
@@ -3166,7 +3194,7 @@ qo_analyze_term (QO_TERM * term, int term_type)
 	}
       if (lhs_indexable
 	  && (pt_is_function_index_expr (parser, lhs_expr, false)
-	      || (lhs_expr && lhs_expr->info.expr.op == PT_PRIOR
+	      || (pt_is_expr_node (lhs_expr) && lhs_expr->info.expr.op == PT_PRIOR
 		  && pt_is_function_index_expr (parser, lhs_expr->info.expr.arg1, false))))
 	{
 	  /* we should be dealing with a function indexable expression, so we must check if a segment has been
@@ -3311,7 +3339,7 @@ qo_analyze_term (QO_TERM * term, int term_type)
 	}
       if (rhs_indexable
 	  && (pt_is_function_index_expr (term->env->parser, rhs_expr, false)
-	      || (rhs_expr && rhs_expr->info.expr.op == PT_PRIOR
+	      || (pt_is_expr_node (rhs_expr) && rhs_expr->info.expr.op == PT_PRIOR
 		  && pt_is_function_index_expr (term->env->parser, rhs_expr->info.expr.arg1, false))))
 	{
 	  /* we should be dealing with a function indexable expression, so we must check if a segment has been
@@ -3500,9 +3528,10 @@ qo_analyze_term (QO_TERM * term, int term_type)
 	  QO_TERM_OID_SEG (term) = tail_seg;
 
 	  /* The term might be a merge term (i.e., it uses '=' as the operator), but the expressions might not be
-	   * simple attribute references, and we mustn't try to establish equivalence classes in that case.
+	   * simple attribute references, and we mustn't try to establish equivalence classes in that case. Nor may we
+	   * when a third column equal to one side could still differ from the other side.
 	   */
-	  if (qo_is_equi_join_term (term)
+	  if (qo_is_equi_join_term (term) && qo_is_transitive_equality (pt_expr)
 	      && !QO_NODE_IS_SEMI_ANTI_JOIN (head_node) && !QO_NODE_IS_SEMI_ANTI_JOIN (tail_node))
 	    {
 	      qo_equivalence (head_seg, tail_seg);
@@ -3785,6 +3814,8 @@ set_seg_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_
     {
     case PT_SPEC:
       (void) parser_walk_tree (parser, tree->info.spec.derived_table, set_seg_expr, arg, pt_continue_walk, NULL);
+      /* the ON of a SEMI / ANTI JOIN that unnesting a subquery made can read an enclosing query */
+      (void) parser_walk_tree (parser, tree->info.spec.on_cond, set_seg_expr, arg, pt_continue_walk, NULL);
       *continue_walk = PT_LIST_WALK;
       break;
 
@@ -3897,6 +3928,57 @@ expr_is_mergable (PT_NODE * pt_expr)
     }
 
   return false;
+}
+
+/*
+ * qo_is_transitive_equality () - can the two columns of an equi-join term share an equivalence class?
+ *   return: bool
+ *   pt_expr(in): expression of a term that passes qo_is_equi_join_term ()
+ *
+ * Behavior:
+ *   - True only when a third column equal to one side is also equal to the other side: a = b and b = c imply a = c.
+ *
+ * Reason:
+ *   - Each pair of types converts its values its own way to compare them: with DOUBLE 0.1 = NUMERIC 0.1 and
+ *     NUMERIC 0.1 = FLOAT 0.1, DOUBLE 0.1 = FLOAT 0.1 is false.
+ *   - The accepted pairs split the types into groups that share no type, so judging each term alone keeps every
+ *     equivalence class within one value space.
+ *
+ * Steps:
+ *   Step 1: integers and NUMERIC share a class.
+ *   Step 2: other columns of different types do not.
+ *   Step 3: strings of the same type share a class only with the same collation.
+ *   Step 4: other columns of the same type share a class, except collections, JSON and PT_TYPE_MAYBE.
+ */
+static bool
+qo_is_transitive_equality (PT_NODE * pt_expr)
+{
+  PT_NODE *lhs = pt_expr->info.expr.arg1;
+  PT_NODE *rhs = pt_eq_right_part (pt_expr);
+
+  /* Step 1: an integer converts to NUMERIC without loss, and NUMERIC values compare exactly */
+  if ((PT_IS_DISCRETE_NUMBER_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_NUMERIC)
+      && (PT_IS_DISCRETE_NUMBER_TYPE (rhs->type_enum) || rhs->type_enum == PT_TYPE_NUMERIC))
+    {
+      return true;
+    }
+
+  /* Step 2: different types */
+  if (lhs->type_enum != rhs->type_enum)
+    {
+      return false;
+    }
+
+  /* Step 3: strings */
+  if (PT_IS_CHAR_STRING_TYPE (lhs->type_enum))
+    {
+      return (lhs->data_type != NULL && rhs->data_type != NULL
+	      && lhs->data_type->info.data_type.collation_id == rhs->data_type->info.data_type.collation_id);
+    }
+
+  /* Step 4: the values of these types can differ in type themselves, and each pair of them converts its own way: the
+   * JSON strings "1" and "1.0" both equal the JSON number 1 */
+  return !(PT_IS_COLLECTION_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_JSON || lhs->type_enum == PT_TYPE_MAYBE);
 }
 
 /*
@@ -7134,6 +7216,7 @@ qo_env_new (PARSER_CONTEXT * parser, PT_NODE * query)
   env->alt_planner = NULL;
   env->dump_enable = prm_get_bool_value (PRM_ID_QO_DUMP);
   env->serial_level = -1;
+  env->reads_list_in_order = -1;
   bitset_init (&(env->fake_terms), env);
   bitset_init (&QO_ENV_SORT_LIMIT_NODES (env), env);
   db_make_null (&QO_ENV_LIMIT_VALUE (env));
@@ -8130,6 +8213,30 @@ qo_classify_antijoin_terms (QO_ENV * env)
 }
 
 /*
+ * qo_classify_hashable_terms () - CBRD-28060: flag the mergeable terms whose operands hash alike (QO_TERM_HASHABLE)
+ *   return: nothing
+ *   env(in): the optimizer environment
+ *
+ * Reason:
+ *   A hash join is made only of mergeable terms, and whether a term hashes alike depends on the term alone, so it
+ *   is decided once here instead of for every join the enumeration examines.
+ */
+static void
+qo_classify_hashable_terms (QO_ENV * env)
+{
+  for (int t = 0; t < env->nterms; t++)
+    {
+      QO_TERM *term = QO_ENV_TERM (env, t);
+
+      if (QO_TERM_IS_FLAGED (term, QO_TERM_MERGEABLE_EDGE)
+	  && qo_is_hashable_expr (QO_ENV_PARSER (env), QO_TERM_PT_EXPR (term)))
+	{
+	  QO_TERM_SET_FLAG (term, QO_TERM_HASHABLE);
+	}
+    }
+}
+
+/*
  * qo_find_index_terms () - Find the terms which contain the passed segments
  *			    and terms which contain just the passed segments
  *   return:
@@ -8219,15 +8326,16 @@ qo_find_index_seg_terms (QO_ENV * env, QO_INDEX_ENTRY * index_entry, int idx, BI
 	  /* check for range list term; RANGE (r1, r2, ...) */
 	  if (QO_TERM_IS_FLAGED (qo_termp, QO_TERM_RANGELIST))
 	    {
-	      if (index_entry->rangelist_seg_idx != -1 && QO_TERM_IDX (qo_termp) != index_entry->rangelist_term_idx)
+	      if (index_entry->rangelist_seg_idx == -1)
+		{
+		  index_entry->rangelist_seg_idx = idx;
+		  index_entry->rangelist_term_idx = QO_TERM_IDX (qo_termp);
+		}
+	      else if (QO_TERM_IDX (qo_termp) != index_entry->rangelist_term_idx)
 		{
 		  /* (a,b) range (={..},..) if a is rangelist_seg_idx then b can scan using index */
 		  continue;	/* already found. give up */
 		}
-
-	      /* is the first time */
-	      index_entry->rangelist_seg_idx = idx;
-	      index_entry->rangelist_term_idx = QO_TERM_IDX (qo_termp);
 	    }
 
 	  /* collect this term */
@@ -10873,7 +10981,8 @@ qo_build_implied_seg_roots (QO_ENV * env, int *root_arr)
       PT_NODE *tpe;
       int r1, r2;
 
-      if (!QO_INNER_JOIN_TERM (jterm) || !qo_is_equi_join_term (jterm))
+      /* only the terms that qo_analyze_term () let into an equivalence class */
+      if (!QO_INNER_JOIN_TERM (jterm) || QO_TERM_NOMINAL_SEG (jterm) == NULL)
 	{
 	  continue;
 	}
@@ -10900,11 +11009,6 @@ qo_build_implied_seg_roots (QO_ENV * env, int *root_arr)
       s1 = QO_TERM_SEG (jterm);
       s2 = QO_TERM_OID_SEG (jterm);
       if (s1 == NULL || s2 == NULL)
-	{
-	  continue;
-	}
-
-      if (QO_NODE_IS_SEMI_ANTI_JOIN (QO_SEG_HEAD (s1)) || QO_NODE_IS_SEMI_ANTI_JOIN (QO_SEG_HEAD (s2)))
 	{
 	  continue;
 	}
@@ -11233,6 +11337,7 @@ qo_node_clear (QO_ENV * env, int idx)
   QO_NODE_INFO (node) = NULL;
   QO_NODE_NCARD (node) = 0;
   QO_NODE_TCARD (node) = 0;
+  QO_NODE_ORDERED_LIST (node) = false;
   QO_NODE_NAME (node) = NULL;
   QO_NODE_INDEXES (node) = NULL;
   QO_NODE_USING_INDEX (node) = NULL;
@@ -11751,6 +11856,7 @@ qo_seg_clear (QO_ENV * env, int idx)
   QO_SEG_IDX (seg) = idx;
   QO_SEG_FUNC_INDEX (seg) = false;
   QO_SEG_IS_NOT_NULL (seg) = false;
+  QO_SEG_OWN_PT_NODE (seg) = false;
   bitset_init (&(QO_SEG_INDEX_TERMS (seg)), env);
 }
 
@@ -11772,6 +11878,12 @@ qo_seg_free (QO_SEGMENT * seg)
 	      free_and_init (QO_SEG_NAME (seg));
 	    }
 	}
+    }
+  if (QO_SEG_OWN_PT_NODE (seg) && QO_SEG_PT_NODE (seg) != NULL)
+    {
+      parser_free_node (QO_ENV_PARSER (QO_SEG_ENV (seg)), QO_SEG_PT_NODE (seg));
+      QO_SEG_PT_NODE (seg) = NULL;
+      QO_SEG_OWN_PT_NODE (seg) = false;
     }
   bitset_delset (&(QO_SEG_INDEX_TERMS (seg)));
 }
@@ -12926,6 +13038,8 @@ qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * node, BITSET * order_
  *  4. There is a foreign key in the fk_node which references the pk_node's
  *     primary key and the join uses the same prefix of the foreign key as
  *     that the of the primary key.
+ *  5. pk_node is not joined by an anti join, which drops the fk_node rows
+ *     that find a pk_node row.
  */
 static bool
 qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
@@ -12935,6 +13049,12 @@ qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
   QO_INDEX_ENTRY *pk_idx = NULL, *fk_idx = NULL;
   QO_TERM *term;
   QO_SEGMENT *fk_seg, *pk_seg;
+
+  if (QO_NODE_PT_JOIN_TYPE (pk_node) == PT_JOIN_ANTI)
+    {
+      /* the join terms of an anti join are marked JOIN_INNER, so the check of the join type below lets them pass */
+      return false;
+    }
 
   node_indexp = QO_NODE_INDEXES (pk_node);
   if (node_indexp == NULL)

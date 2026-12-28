@@ -229,6 +229,32 @@ typedef enum
   N_TEXT
 } NUMBER_FORMAT;
 
+/* the integer digits a NUMERIC can have */
+#define TO_NUMBER_MAX_INTEGER_DIGITS (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE)
+/* the fraction digits a NUMERIC can have and the one the conversion rounds on */
+#define TO_NUMBER_MAX_FRACTION_DIGITS (DB_MAX_NUMERIC_SCALE + 1)
+/* the significant digits a NUMERIC can have and the one the conversion rounds on */
+#define TO_NUMBER_SIGNIFICANT_DIGITS (DB_MAX_NUMERIC_PRECISION + 1)
+#define TO_NUMBER_RESULT_SIZE (NUMERIC_MAX_STRING_SIZE + 2)
+/* an exponent this large makes any mantissa overflow or round to zero */
+#define TO_NUMBER_MAX_EXPONENT (1000000000)
+
+/* the number make_number reads from the source */
+typedef struct to_number_digits TO_NUMBER_DIGITS;
+struct to_number_digits
+{
+  bool is_negative;
+  bool has_digit;
+  bool has_point;
+  int integer_count;		/* integer digits after the leading zeros */
+  int fraction_count;		/* every fraction digit */
+  int leading_fraction_zeros;	/* fraction zeros before the first significant digit */
+  int significant_count;	/* digits from the first significant digit */
+  char integer_digits[TO_NUMBER_MAX_INTEGER_DIGITS];
+  char fraction_digits[TO_NUMBER_MAX_FRACTION_DIGITS];
+  char significant_digits[TO_NUMBER_SIGNIFICANT_DIGITS];
+};
+
 typedef enum
 {
   SDT_DAY = 0,
@@ -321,7 +347,7 @@ static int qstr_append (unsigned char *s1, int s1_length, int s1_precision, DB_T
 static int qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_precision, DB_TYPE s1_type,
 			     const unsigned char *s2, int s2_length, int s2_size, int s2_precision, DB_TYPE s2_type,
 			     INTL_CODESET codeset, unsigned char **result, int *result_length, int *result_size,
-			     DB_DATA_STATUS * data_status);
+			     DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept);
 static int qstr_bit_concatenate (const unsigned char *s1, int s1_length, int s1_precision, DB_TYPE s1_type,
 				 const unsigned char *s2, int s2_length, int s2_precision, DB_TYPE s2_type,
 				 unsigned char **result, int *result_length, int *result_size, DB_TYPE * result_type,
@@ -344,14 +370,13 @@ static int qstr_bit_position (const unsigned char *sub_string, int sub_length, c
 			      int src_length, int *position);
 static int shift_left (unsigned char *bit_string, int bit_string_size);
 static int qstr_substring (const unsigned char *src, int src_length, int start, int length, INTL_CODESET codeset,
-			   unsigned char **r, int *r_length, int *r_size);
+			   unsigned char **r, int *r_length, int *r_size, QSTR_KEPT_BUFFER * kept);
 static int qstr_bit_substring (const unsigned char *src, int src_length, int start, int length, unsigned char **r,
 			       int *r_length);
 static void left_nshift (const unsigned char *bit_string, int bit_string_size, int shift_amount, unsigned char *r,
 			 int r_size);
 static int qstr_ffs (int v);
 static int hextoi (char hex_char);
-static int adjust_precision (char *data, int precision, int scale);
 static int date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_VALUE * date_lang,
 			 DB_VALUE * result_str, const TP_DOMAIN * domain);
 static int number_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_VALUE * number_lang,
@@ -375,10 +400,19 @@ static int make_scientific_notation (char *src_string, int cipher);
 static int roundoff (const INTL_LANG lang, char *src_string, int flag, int *cipher, char *format);
 static int scientific_to_decimal_string (const INTL_LANG lang, char *src_string, char **scientific_str);
 static int to_number_next_state (const int previous_state, const int input_char, const INTL_LANG number_lang_id);
+static bool to_number_add_minus (TO_NUMBER_DIGITS * digits);
+static void to_number_add_digit (TO_NUMBER_DIGITS * digits, const char digit, const bool is_fraction);
+static bool to_number_put_char (char *buf, int *length, const char c);
+static bool to_number_put_zeros (char *buf, int *length, int count);
+static int to_number_write_plain (const TO_NUMBER_DIGITS * digits, int pad_scale, char *buf, int *length);
+static int to_number_write_scientific (const TO_NUMBER_DIGITS * digits, const int exponent, char *buf, int *length);
 static int make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *token_length, DB_VALUE * r,
-			const int precision, const int scale, const INTL_LANG number_lang_id);
+			const int scale, const bool is_scientific_format, const INTL_LANG number_lang_id);
 static int get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_position, char **next_fsp,
 			     INTL_CODESET codeset);
+static inline bool is_format_token (const char *format, const char *token);
+static inline void put_2_digits (char *buf, int n);
+static inline bool is_over_string_max_size (int size);
 static TIMESTAMP_FORMAT get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type,
 					 int *format_length, const char **next_pos);
 static int get_cur_year (void);
@@ -455,7 +489,9 @@ struct date_time_info
   TZ_ID tz_id;
   bool is_valid_tz;
 };
-static int get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat);
+static int get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat,
+			       bool with_tz);
+static bool has_tz_specifier (const DB_VALUE * format);
 static int put_date_time_info (DATE_TIME_INFO * dtzi, const DB_VALUE * format, INTL_LANG date_lang_id,
 			       const LANG_LOCALE_DATA * lld, bool dateformat, char **res_ptr);
 
@@ -1039,6 +1075,30 @@ db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string
 }
 #endif
 
+/* whether str is in the buffer an expression node keeps */
+static inline bool
+qstr_is_kept (const QSTR_KEPT_BUFFER * kept, const void *str)
+{
+  return kept != NULL && kept->buf != NULL && (const char *) str >= kept->buf
+    && (const char *) str < kept->buf + kept->max_size;
+}
+
+/* size bytes for a result: the kept buffer when they fit, which the first such result allocates, else a new block.
+ * NULL: the allocation failed and the error is set */
+static inline unsigned char *
+qstr_alloc_result (QSTR_KEPT_BUFFER * kept, size_t size)
+{
+  if (kept == NULL || size > (size_t) kept->max_size)
+    {
+      return (unsigned char *) db_private_alloc (NULL, size);
+    }
+  if (unlikely (kept->buf == NULL))
+    {
+      kept->buf = (char *) db_private_alloc (NULL, kept->max_size);
+    }
+  return (unsigned char *) kept->buf;
+}
+
 /*
  * db_string_concatenate () -
  *
@@ -1047,6 +1107,7 @@ db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string
  *          string2: Right string to concatenate.
  *           result: Result of concatenation of both strings.
  *      data_status: DB_DATA_STATUS which indicates if truncation occurred.
+ *             kept: buffer the result goes into when it fits; NULL: a new one, which the result owns.
  *
  * Returns: int
  *
@@ -1062,7 +1123,7 @@ db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string
 
 int
 db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VALUE * result,
-		       DB_DATA_STATUS * data_status)
+		       DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept)
 {
   QSTR_CATEGORY string1_code_set, string2_code_set;
   int error_status = NO_ERROR;
@@ -1111,11 +1172,11 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 	{
 	  if (DB_IS_NULL (string1) && QSTR_IS_ANY_CHAR_OR_BIT (string_type2))
 	    {
-	      pr_clone_value ((DB_VALUE *) string2, result);
+	      error_status = pr_clone_value ((DB_VALUE *) string2, result);
 	    }
 	  else if (DB_IS_NULL (string2) && QSTR_IS_ANY_CHAR_OR_BIT (string_type1))
 	    {
-	      pr_clone_value ((DB_VALUE *) string1, result);
+	      error_status = pr_clone_value ((DB_VALUE *) string1, result);
 	    }
 	  else
 	    {
@@ -1147,11 +1208,11 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 
       if (check_empty_string && DB_IS_NULL (string1) && QSTR_IS_ANY_CHAR_OR_BIT (string_type2))
 	{
-	  pr_clone_value ((DB_VALUE *) string2, result);
+	  error_status = pr_clone_value ((DB_VALUE *) string2, result);
 	}
       else if (check_empty_string && DB_IS_NULL (string2) && QSTR_IS_ANY_CHAR_OR_BIT (string_type1))
 	{
-	  pr_clone_value ((DB_VALUE *) string1, result);
+	  error_status = pr_clone_value ((DB_VALUE *) string1, result);
 	}
       else
 	{
@@ -1279,7 +1340,7 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 					   DB_GET_UCHAR (string2), (int) db_get_string_length ((DB_VALUE *) string2),
 					   (int) db_get_string_size (string2),
 					   (int) QSTR_VALUE_PRECISION (string2), DB_VALUE_DOMAIN_TYPE (string2),
-					   codeset, &r, &r_length, &r_size, data_status);
+					   codeset, &r, &r_length, &r_size, data_status, kept);
 
 	  pr_clear_value (&temp);
 
@@ -1306,7 +1367,7 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 				      common_coll);
 	      r[r_size] = 0;
 	      result->data.ch.medium.length = r_length;
-	      result->need_clear = true;
+	      result->need_clear = !qstr_is_kept (kept, r);
 	    }
 	}
     }
@@ -2123,6 +2184,7 @@ db_string_position (const DB_VALUE * sub_string, const DB_VALUE * src_string, DB
  *              start_pos: Character position to begin extraction from.
  *      extraction_length: Number of characters to extract (Optional).
  *             sub_string: Extracted subtring is returned here.
+ *                   kept: Buffer a character sub-string goes into when it fits, or NULL.
  *
  * Returns: int
  *
@@ -2138,7 +2200,7 @@ db_string_position (const DB_VALUE * sub_string, const DB_VALUE * src_string, DB
 
 int
 db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_string, const DB_VALUE * start_position,
-		     const DB_VALUE * extraction_length, DB_VALUE * sub_string)
+		     const DB_VALUE * extraction_length, DB_VALUE * sub_string, QSTR_KEPT_BUFFER * kept)
 {
   int error_status = NO_ERROR;
   int extraction_length_is_null = false;
@@ -2227,14 +2289,14 @@ db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_str
 		}
 
 	      error_status = qstr_substring (string, string_len, start_offset, extract_nchars,
-					     db_get_string_codeset (src_string), &sub, &sub_length, &sub_size);
+					     db_get_string_codeset (src_string), &sub, &sub_length, &sub_size, kept);
 	      if (error_status == NO_ERROR && sub != NULL)
 		{
 		  qstr_make_typed_string (result_type, sub_string, DB_VALUE_PRECISION (src_string), (char *) sub,
 					  sub_size, db_get_string_codeset (src_string),
 					  db_get_string_collation (src_string));
 		  sub[sub_size] = 0;
-		  sub_string->need_clear = true;
+		  sub_string->need_clear = !qstr_is_kept (kept, sub);
 		}
 	    }
 	  else
@@ -2275,6 +2337,14 @@ db_string_escape_char (char c)
     }
 }
 
+/* Whether a function that failed answers NULL (return_null_on_function_errors); not when memory was refused, which must
+ * end the statement. */
+static bool
+qstr_is_null_on_error (void)
+{
+  return er_errid () != ER_OUT_OF_VIRTUAL_MEMORY && prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS);
+}
+
 int
 db_string_escape_str (const char *src_str, size_t src_size, char **res_string, size_t * dest_size)
 {
@@ -2284,6 +2354,7 @@ db_string_escape_str (const char *src_str, size_t src_size, char **res_string, s
   // *INDENT-OFF*
   std::vector<size_t> special_idx;
   // *INDENT-ON*
+  *res_string = NULL;
   for (size_t i = 0; i < src_size; ++i)
     {
       unsigned char uc = (unsigned char) src_str[i];
@@ -2786,7 +2857,7 @@ db_string_substring_index (DB_VALUE * src_string, DB_VALUE * delim_string, const
 	  /* return the entire source string */
 
 	  error_status = pr_clone_value ((DB_VALUE *) src_string, result);
-	  if (src_type == DB_TYPE_CHAR)
+	  if (error_status == NO_ERROR && src_type == DB_TYPE_CHAR)
 	    {
 	      /* convert CHARACTER(N) to CHARACTER VARYING(N), keeping any compressed image */
 	      qstr_retype_char_to_varchar (result, DB_VALUE_PRECISION (result), db_get_string_size (result), src_cs,
@@ -3031,7 +3102,7 @@ db_string_aes_encrypt (DB_VALUE const *src, DB_VALUE const *key, DB_VALUE * resu
 
 error:
   db_make_null (result);
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -3106,7 +3177,7 @@ db_string_aes_decrypt (DB_VALUE const *src, DB_VALUE const *key, DB_VALUE * resu
 
 error:
   db_make_null (result);
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -5873,7 +5944,11 @@ exit_copy:
     error_status = NO_ERROR;
 
     const DB_VALUE *src = args[0];
-    pr_clone_value ((DB_VALUE *) src, result);
+    error_status = pr_clone_value ((DB_VALUE *) src, result);
+    if (error_status != NO_ERROR)
+      {
+	goto exit;
+      }
     DB_TYPE src_type = DB_VALUE_DOMAIN_TYPE (src);
     if (src_type == DB_TYPE_CHAR)
       {
@@ -5888,7 +5963,7 @@ exit:
   if (error_status != NO_ERROR)
     {
       db_make_null (result);
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (qstr_is_null_on_error ())
 	{
 	  /* we must not return an error code */
 	  er_clear ();
@@ -6105,7 +6180,7 @@ exit:
   if (error_status != NO_ERROR)
     {
       db_make_null (result);
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (qstr_is_null_on_error ())
 	{
 	  /* we must not return an error code */
 	  er_clear ();
@@ -6982,14 +7057,15 @@ qstr_replace (const unsigned char *src_buf, int src_len, int src_size, INTL_CODE
 	  if (repl_pos_array_cnt >= repl_pos_array_size)
 	    {
 	      repl_pos_array_size += REPL_POS_ARRAY_EXTENT;
-	      repl_pos_array =
+	      int *new_array =
 		(int *) db_private_realloc (NULL, repl_pos_array, 2 * sizeof (int) * repl_pos_array_size);
-	      if (repl_pos_array == NULL)
+	      if (new_array == NULL)
 		{
 		  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 1, 2 * sizeof (int) * repl_pos_array_size);
 		  goto exit;
 		}
+	      repl_pos_array = new_array;
 	    }
 	  repl_pos_array[repl_pos_array_cnt * 2] = CAST_BUFLEN (src_ptr - src_buf);
 	  repl_pos_array[repl_pos_array_cnt * 2 + 1] = matched_size;
@@ -9156,7 +9232,7 @@ qstr_grow_string (DB_VALUE * src_string, DB_VALUE * result, int new_size)
   result_size = MAX (result_size, new_size);
   result_size = MAX (result_size, src_size);
 
-  if (result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+  if (is_over_string_max_size (result_size))
     {
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2, (size_t) result_size,
 	      (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES));
@@ -9408,6 +9484,7 @@ qstr_append (unsigned char *s1, int s1_length, int s1_precision, DB_TYPE s1_type
  *  result_length: (OUT) Character length of <result>.
  *    result_size: (OUT) Byte size of <result>.
  *    result_type: (OUT) Domain type of <result>
+ *           kept: (IN)  Buffer a variable-length <result> goes into when it fits, or NULL.
  *
  * Returns:
  *
@@ -9419,7 +9496,7 @@ static int
 qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_precision, DB_TYPE s1_type,
 		  const unsigned char *s2, int s2_length, int s2_size, int s2_precision, DB_TYPE s2_type,
 		  INTL_CODESET codeset, unsigned char **result, int *result_length, int *result_size,
-		  DB_DATA_STATUS * data_status)
+		  DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept)
 {
   int copy_length, copy_size;
   int pad1_length, pad2_length;
@@ -9484,7 +9561,7 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_pr
 
       *result_size = s1_size + s2_size + missing_pad_size;
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
@@ -9544,13 +9621,14 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_pr
 
       *result_size = s1_size + s2_size + missing_pad_size;
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
 
       /* Allocate the result string */
-      *result = (unsigned char *) db_private_alloc (NULL, (size_t) (*result_size) + 1);
+      assert (!qstr_is_kept (kept, s1) && !qstr_is_kept (kept, s2));
+      *result = qstr_alloc_result (kept, (size_t) (*result_size) + 1);
       if (*result == NULL)
 	{
 	  goto mem_error;
@@ -9701,7 +9779,7 @@ qstr_bit_concatenate (const unsigned char *s1, int s1_length, int s1_precision, 
       *result_size = QSTR_NUM_BYTES (*result_length);
 
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
@@ -9767,7 +9845,7 @@ qstr_bit_concatenate (const unsigned char *s1, int s1_length, int s1_precision, 
 
       *result_size = QSTR_NUM_BYTES (*result_length);
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
@@ -10702,6 +10780,7 @@ shift_left (unsigned char *bit_string, int bit_string_size)
  *         start_position: Starting character position of sub-string.
  *      extraction_length: Length of sub-string.
  *             sub_string: Returned sub-string.
+ *                   kept: Buffer the sub-string goes into when it fits, or NULL.
  *
  * Returns: void
  *
@@ -10717,7 +10796,7 @@ shift_left (unsigned char *bit_string, int bit_string_size)
 
 static int
 qstr_substring (const unsigned char *src, int src_length, int start, int length, INTL_CODESET codeset,
-		unsigned char **r, int *r_length, int *r_size)
+		unsigned char **r, int *r_length, int *r_size, QSTR_KEPT_BUFFER * kept)
 {
   int error_status = NO_ERROR;
   const unsigned char *sub;
@@ -10764,7 +10843,8 @@ qstr_substring (const unsigned char *src, int src_length, int start, int length,
   sub = &(src[leading_bytes]);
   intl_char_size ((unsigned char *) sub, *r_length, codeset, r_size);
 
-  *r = (unsigned char *) db_private_alloc (NULL, (size_t) ((*r_size) + 1));
+  assert (!qstr_is_kept (kept, src));
+  *r = qstr_alloc_result (kept, (size_t) ((*r_size) + 1));
   if (*r == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -12364,7 +12444,7 @@ db_time_format (const DB_VALUE * time_value, const DB_VALUE * format, const DB_V
     }
 
   /* 1. Get time values */
-  error_status = get_date_time_info (&dtz_info, res_type, value_ptr, false);
+  error_status = get_date_time_info (&dtz_info, res_type, value_ptr, false, has_tz_specifier (format));
   if (error_status != NO_ERROR)
     {
       if (value_ptr == &new_time_value)
@@ -16452,156 +16532,252 @@ exit:
 
 
 /*
- * adjust_precision () - Change representation of 'data' as of
- *    'precision' and 'scale'.
- *                       When data has invalid format, just return
- * return : DOMAIN_INCOMPATIBLE, DOMAIN_OVERFLOW, NO_ERROR
+ * to_number_add_minus () - take a minus sign that make_number reads from the source
+ * return : false if the number already has one
+ */
+static bool
+to_number_add_minus (TO_NUMBER_DIGITS * digits)
+{
+  if (digits->is_negative)
+    {
+      return false;
+    }
+  digits->is_negative = true;
+  return true;
+}
+
+/*
+ * to_number_add_digit () - take a digit that make_number reads from the source
  *
- *  Note : This function is not localized in relation to fractional and digit
- *	   grouping symbols. It assumes the default symbols ('.' for fraction
- *	   symbol and ',' for digit grouping symbol)
+ *  Note : The integer part keeps no leading zero. The digits past the arrays are only counted. An integer part longer
+ *	   than the arrays overflows, and a fraction digit past them does not change the value the conversion rounds.
+ *	   The significant digits are kept for the scientific notation.
+ */
+static void
+to_number_add_digit (TO_NUMBER_DIGITS * digits, const char digit, const bool is_fraction)
+{
+  digits->has_digit = true;
+
+  if (is_fraction)
+    {
+      if (digits->fraction_count < TO_NUMBER_MAX_FRACTION_DIGITS)
+	{
+	  digits->fraction_digits[digits->fraction_count] = digit;
+	}
+      digits->fraction_count++;
+
+      if (digits->significant_count == 0 && digit == '0')
+	{
+	  digits->leading_fraction_zeros++;
+	  return;
+	}
+    }
+  else
+    {
+      if (digits->integer_count == 0 && digit == '0')
+	{
+	  return;
+	}
+      if (digits->integer_count < TO_NUMBER_MAX_INTEGER_DIGITS)
+	{
+	  digits->integer_digits[digits->integer_count] = digit;
+	}
+      digits->integer_count++;
+    }
+
+  if (digits->significant_count < TO_NUMBER_SIGNIFICANT_DIGITS)
+    {
+      digits->significant_digits[digits->significant_count] = digit;
+    }
+  digits->significant_count++;
+}
+
+/*
+ * to_number_put_char () - append a character to the string make_number gives to the conversion
+ * return : false if the buffer is full
+ */
+static bool
+to_number_put_char (char *buf, int *length, const char c)
+{
+  if (*length >= TO_NUMBER_RESULT_SIZE - 1)
+    {
+      assert (false);
+      return false;
+    }
+  buf[(*length)++] = c;
+  buf[*length] = '\0';
+  return true;
+}
+
+/*
+ * to_number_put_zeros () - append zeros to the string make_number gives to the conversion
+ * return : false if the buffer is full
+ */
+static bool
+to_number_put_zeros (char *buf, int *length, int count)
+{
+  for (; count > 0; count--)
+    {
+      if (!to_number_put_char (buf, length, '0'))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * to_number_write_plain () - write the digits as a decimal string
+ * return : NO_ERROR, ER_IT_DATA_OVERFLOW or ER_QSTR_MISMATCHING_ARGUMENTS
+ *   pad_scale(in) : fill the fraction with zeros up to this many digits
+ *
+ *  Note : A number with no digit does not match the format, as in the cast of a string to NUMERIC.
  */
 static int
-adjust_precision (char *data, int precision, int scale)
+to_number_write_plain (const TO_NUMBER_DIGITS * digits, int pad_scale, char *buf, int *length)
 {
-  char tmp_data[NUMERIC_MAX_STRING_SIZE];
-  int scale_counter = 0;
-  int i = 0;
-  int before_dec_point = 0;
-  int after_dec_point = 0;
-  int space_started = false;
-  int max_precision = (scale == 0) ? DB_MAX_NUMERIC_PRECISION : DB_MAX_FIXED_NUMERIC_PRECISION;
+  int i;
+  int fraction_kept = MIN (digits->fraction_count, TO_NUMBER_MAX_FRACTION_DIGITS);
 
-  if (data == NULL || precision < 0 ||
-      precision > (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE) ||
-      scale < DB_MIN_NUMERIC_SCALE || scale > DB_MAX_NUMERIC_SCALE)
+  if (!digits->has_digit)
     {
-      return DOMAIN_INCOMPATIBLE;
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+  if (digits->integer_count > TO_NUMBER_MAX_INTEGER_DIGITS)
+    {
+      return ER_IT_DATA_OVERFLOW;
     }
 
-  if (*data == '-')
+  if (digits->is_negative && !to_number_put_char (buf, length, '-'))
     {
-      tmp_data[0] = '-';
-      i++;
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
     }
-  else if (*data == '+')
+  if (digits->integer_count == 0 && !to_number_put_char (buf, length, '0'))
     {
-      i++;
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
     }
-
-  for (; i < max_precision && *(data + i) != '\0' && *(data + i) != '.'; i++)
+  for (i = 0; i < digits->integer_count; i++)
     {
-      if (char_isdigit (*(data + i)))
+      if (!to_number_put_char (buf, length, digits->integer_digits[i]))
 	{
-	  tmp_data[i] = *(data + i);
-	  before_dec_point++;
-	}
-      else if (char_isspace (*(data + i)))
-	{
-	  space_started = true;
-	  break;
-	}
-      else
-	{
-	  return DOMAIN_INCOMPATIBLE;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
     }
 
-  if (space_started != 0)
+  pad_scale = MIN (pad_scale, DB_MAX_NUMERIC_SCALE);
+  if (!digits->has_point && pad_scale == 0)
     {
-      int j = i;
-      while (char_isspace (*(data + j)))
+      return NO_ERROR;
+    }
+  if (!to_number_put_char (buf, length, '.'))
+    {
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+  for (i = 0; i < fraction_kept; i++)
+    {
+      if (!to_number_put_char (buf, length, digits->fraction_digits[i]))
 	{
-	  j++;
-	}
-
-      if (*(data + j) != '\0')
-	{
-	  return DOMAIN_INCOMPATIBLE;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
     }
-
-  if (*(data + i) == '.')
+  if (!to_number_put_zeros (buf, length, pad_scale - fraction_kept))
     {
-      tmp_data[i] = '.';
-      i++;
-      while (*(data + i) != '\0' && scale_counter < scale)
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * to_number_write_scientific () - write the mantissa times 10^exponent as a decimal string
+ * return : NO_ERROR, ER_IT_DATA_OVERFLOW or ER_QSTR_MISMATCHING_ARGUMENTS
+ *
+ *  Note : The string is the exact value up to the first TO_NUMBER_SIGNIFICANT_DIGITS significant digits, and a
+ *	   fraction of at most TO_NUMBER_MAX_FRACTION_DIGITS digits. The conversion rounds to fewer digits than either,
+ *	   so the value is the one of the whole expansion.
+ */
+static int
+to_number_write_scientific (const TO_NUMBER_DIGITS * digits, const int exponent, char *buf, int *length)
+{
+  int first_place;		/* the power of 10 of the first significant digit */
+  int scale = digits->fraction_count - exponent;
+  int kept = MIN (digits->significant_count, TO_NUMBER_SIGNIFICANT_DIGITS);
+  int fraction_written;
+  int i;
+
+  if (digits->significant_count == 0)
+    {
+      /* zero, with the fraction digits it has after the exponent */
+      if (!to_number_put_char (buf, length, '0') || !to_number_put_char (buf, length, '.')
+	  || !to_number_put_zeros (buf, length, MAX (0, MIN (scale, DB_MAX_NUMERIC_SCALE))))
 	{
-	  if (char_isdigit (*(data + i)))
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
+	}
+      return NO_ERROR;
+    }
+
+  first_place = (digits->integer_count > 0) ? digits->integer_count - 1 : -(digits->leading_fraction_zeros + 1);
+  first_place += exponent;
+
+  if (first_place >= TO_NUMBER_MAX_INTEGER_DIGITS)
+    {
+      return ER_IT_DATA_OVERFLOW;
+    }
+
+  if (first_place < -TO_NUMBER_MAX_FRACTION_DIGITS)
+    {
+      /* the first significant digit is below the digit the conversion rounds on, so the value is zero */
+      if (!to_number_put_char (buf, length, '0') || !to_number_put_char (buf, length, '.')
+	  || !to_number_put_zeros (buf, length, MIN (scale, DB_MAX_NUMERIC_SCALE)))
+	{
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
+	}
+      return NO_ERROR;
+    }
+
+  if (digits->is_negative && !to_number_put_char (buf, length, '-'))
+    {
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+
+  if (first_place >= 0)
+    {
+      /* the integer part, with zeros past the kept digits */
+      for (i = 0; i <= first_place; i++)
+	{
+	  if (!to_number_put_char (buf, length, (i < kept) ? digits->significant_digits[i] : '0'))
 	    {
-	      tmp_data[i] = *(data + i);
-	      after_dec_point++;
+	      return ER_QSTR_MISMATCHING_ARGUMENTS;
 	    }
-	  else if (char_isspace (*(data + i)))
-	    {
-	      space_started = true;
-	      break;
-	    }
-	  else
-	    {
-	      return DOMAIN_INCOMPATIBLE;
-	    }
-	  scale_counter++;
-	  i++;
 	}
-
-      if (space_started != 0)
+      if (kept <= first_place + 1)
 	{
-	  int j = i;
-	  while (char_isspace (*(data + j)))
-	    {
-	      j++;
-	    }
-
-	  if (*(data + j) != '\0')
-	    {
-	      return DOMAIN_INCOMPATIBLE;
-	    }
+	  return NO_ERROR;
 	}
-
-      while (scale_counter < scale)
+      if (!to_number_put_char (buf, length, '.'))
 	{
-	  tmp_data[i] = '0';
-	  scale_counter++;
-	  i++;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
-
-    }
-  else if (*(data + i) == '\0')
-    {
-      tmp_data[i] = '.';
-      i++;
-      while (scale_counter < scale)
-	{
-	  tmp_data[i] = '0';
-	  scale_counter++;
-	  i++;
-	}
-
+      fraction_written = 0;
+      i = first_place + 1;
     }
   else
     {
-      return DOMAIN_COMPATIBLE;
+      fraction_written = -first_place - 1;
+      if (!to_number_put_char (buf, length, '0') || !to_number_put_char (buf, length, '.')
+	  || !to_number_put_zeros (buf, length, fraction_written))
+	{
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
+	}
+      i = 0;
     }
 
-  if (after_dec_point == 0)
+  for (; i < kept && fraction_written < TO_NUMBER_MAX_FRACTION_DIGITS; i++, fraction_written++)
     {
-      if (before_dec_point > (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE))
+      if (!to_number_put_char (buf, length, digits->significant_digits[i]))
 	{
-	  return DOMAIN_OVERFLOW;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
     }
-  else
-    {
-      if (before_dec_point + after_dec_point > DB_MAX_FIXED_NUMERIC_PRECISION ||
-	  after_dec_point > DB_DEFAULT_NUMERIC_SCALE_FOR_TO_NUMBER || before_dec_point > precision - scale)
-	{
-	  return DOMAIN_OVERFLOW;
-	}
-    }
-
-  tmp_data[i] = '\0';
-  strcpy (data, tmp_data);
   return NO_ERROR;
 }
 
@@ -16631,17 +16807,19 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
   int count_format = 0;
   int cur_format;
 
-  int precision = 0;		/* retain precision of format_str */
-  int scale = 0;
-  int loopvar, met_decptr = 0;
-  int use_default_precision = 0;
+  int integer_digit_count;	/* 9 and 0 of the number token before its fraction symbol */
+  int scale;			/* 9 and 0 of the number token after it */
+  bool is_scientific_format;
+  bool met_fraction_symbol;
+  char *token_end;
+  char *format_char;
+  char *end_before_spaces;
 
   char *first_cs_for_error, *first_format_str_for_error;
 
   char stack_buf_str[64], stack_buf_format[64];
   char *initial_buf_str = NULL, *initial_buf_format = NULL;
   bool do_free_buf_str = false, do_free_buf_format = false;
-  char digit_grouping_symbol;
   char fraction_symbol;
   bool has_user_format;
   bool dummy;
@@ -16683,7 +16861,6 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
 
   assert (DB_VALUE_TYPE (number_lang) == DB_TYPE_INTEGER);
   number_lang_id = lang_get_lang_id_from_flag (db_get_int (number_lang), &has_user_format, &dummy);
-  digit_grouping_symbol = lang_digit_grouping_symbol (number_lang_id);
   fraction_symbol = lang_digit_fractional_symbol (number_lang_id);
 
   error_status =
@@ -16750,8 +16927,13 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
 	}
     }
 
-  last_cs = (char *) intl_backskip_spaces (cs, last_cs - 1, db_get_string_codeset (src_str));
-  last_cs = last_cs + 1;
+  /* intl_backskip_spaces () can give the end itself for a source that ends with spaces. Keep the end inside the
+   * string, so that the skipping below does not take the terminating null for a space. */
+  end_before_spaces = (char *) intl_backskip_spaces (cs, last_cs - 1, db_get_string_codeset (src_str)) + 1;
+  if (end_before_spaces < last_cs)
+    {
+      last_cs = end_before_spaces;
+    }
 
   /* Skip space, tab, CR */
   while (cs < last_cs && strchr (WHITE_CHARS, *cs))
@@ -16764,59 +16946,6 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
     }
   first_cs_for_error = cs;
   first_format_str_for_error = format_str_ptr;
-
-  /* get precision and scale of format_str */
-  for (loopvar = 0; format_str_ptr + loopvar < last_format; loopvar++)
-    {
-      switch (*(format_str_ptr + loopvar))
-	{
-	case '9':
-	case '0':
-	  precision++;
-	  if (met_decptr > 0)
-	    {
-	      scale++;
-	    }
-	  break;
-
-	case 'c':
-	case 'C':
-	case 's':
-	case 'S':
-	  break;
-
-	default:
-	  if (*(format_str_ptr + loopvar) == digit_grouping_symbol)
-	    {
-	      break;
-	    }
-	  else if (*(format_str_ptr + loopvar) == fraction_symbol)
-	    {
-	      met_decptr++;
-	      break;
-	    }
-	  precision = 0;
-	  scale = 0;
-	  use_default_precision = 1;
-	}
-
-      if ((scale == 0 && precision > (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE)) ||
-	  (scale != 0 && precision + scale > DB_MAX_FIXED_NUMERIC_PRECISION))
-	{
-	  domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (TP_DOMAIN_TYPE (domain)));
-	  error_status = ER_IT_DATA_OVERFLOW;
-	  goto exit;
-	}
-
-      if (use_default_precision == 1)
-	{
-	  /* scientific notation */
-	  precision = DB_MAX_FIXED_NUMERIC_PRECISION;
-	  scale = DB_DEFAULT_NUMERIC_SCALE_FOR_TO_NUMBER;
-	  break;
-	}
-    }
 
   /* Skip space, tab, CR */
   while (cs < last_cs)
@@ -16833,9 +16962,42 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
 	      goto exit;
 	    }
 
+	  /* the digits of the number token, counted with the symbols of the number language */
+	  integer_digit_count = 0;
+	  scale = 0;
+	  met_fraction_symbol = false;
+	  token_end = format_str_ptr + token_length;
+	  for (format_char = format_str_ptr; format_char < token_end; format_char++)
+	    {
+	      if (*format_char == '9' || *format_char == '0')
+		{
+		  if (met_fraction_symbol)
+		    {
+		      scale++;
+		    }
+		  else
+		    {
+		      integer_digit_count++;
+		    }
+		}
+	      else if (*format_char == fraction_symbol)
+		{
+		  met_fraction_symbol = true;
+		}
+	    }
+	  is_scientific_format = (token_length >= 4 && strncasecmp (token_end - 4, "eeee", 4) == 0);
+
+	  if (integer_digit_count > TO_NUMBER_MAX_INTEGER_DIGITS)
+	    {
+	      domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (TP_DOMAIN_TYPE (domain)));
+	      error_status = ER_IT_DATA_OVERFLOW;
+	      goto exit;
+	    }
+
 	  error_status =
 	    make_number (cs, last_cs, db_get_string_codeset (src_str), format_str_ptr, &token_length, result_num,
-			 precision, scale, number_lang_id);
+			 scale, is_scientific_format, number_lang_id);
 	  if (error_status == NO_ERROR)
 	    {
 	      count_format++;
@@ -16913,23 +17075,6 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
       goto format_mismatch;
     }
 
-  if (precision > DB_MAX_NUMERIC_PRECISION)
-    {
-      scale -= (precision - DB_MAX_NUMERIC_PRECISION);
-      precision = DB_MAX_NUMERIC_PRECISION;
-    }
-
-  if (result_num->domain.numeric_info.precision == DB_DEFAULT_NUMERIC_PRECISION)
-    {
-      result_num->data.num.header.precision = numeric_get_precision_digits (db_locate_numeric (result_num));
-      result_num->data.num.header.scale = scale;
-    }
-  else
-    {
-      result_num->domain.numeric_info.precision = precision;
-      result_num->domain.numeric_info.scale = scale;
-    }
-
   if (do_free_buf_str)
     {
       assert (initial_buf_str != NULL);
@@ -16944,7 +17089,7 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
   return error_status;
 
 format_mismatch:
-  while (strchr (WHITE_CHARS, *(last_cs - 1)))
+  while (last_cs > first_cs_for_error && strchr (WHITE_CHARS, *(last_cs - 1)))
     {
       last_cs--;
     }
@@ -17446,18 +17591,19 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 	      break;
 
 	    case DT_YYYY:
-	      sprintf (&result_buf[i], "%04d\n", year);
+	      put_2_digits (&result_buf[i], year / 100);
+	      put_2_digits (&result_buf[i + 2], year % 100);
 	      i += 4;
 	      break;
 
 	    case DT_YY:
 	      tmp_int = year - (year / 100) * 100;
-	      sprintf (&result_buf[i], "%02d\n", tmp_int);
+	      put_2_digits (&result_buf[i], tmp_int);
 	      i += 2;
 	      break;
 
 	    case DT_MM:
-	      sprintf (&result_buf[i], "%02d\n", month);
+	      put_2_digits (&result_buf[i], month);
 	      i += 2;
 	      break;
 
@@ -17514,7 +17660,7 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 	      break;
 
 	    case DT_DD:
-	      sprintf (&result_buf[i], "%02d\n", day);
+	      put_2_digits (&result_buf[i], day);
 	      i += 2;
 	      break;
 
@@ -17702,22 +17848,22 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 		{
 		  tmp_int = 12;
 		}
-	      sprintf (&result_buf[i], "%02d\n", tmp_int);
+	      put_2_digits (&result_buf[i], tmp_int);
 	      i += 2;
 	      break;
 
 	    case DT_HH24:
-	      sprintf (&result_buf[i], "%02d\n", hour);
+	      put_2_digits (&result_buf[i], hour);
 	      i += 2;
 	      break;
 
 	    case DT_MI:
-	      sprintf (&result_buf[i], "%02d\n", minute);
+	      put_2_digits (&result_buf[i], minute);
 	      i += 2;
 	      break;
 
 	    case DT_SS:
-	      sprintf (&result_buf[i], "%02d\n", second);
+	      put_2_digits (&result_buf[i], second);
 	      i += 2;
 	      break;
 
@@ -17774,7 +17920,7 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 	      break;
 
 	    case DT_TZM:
-	      sprintf (&result_buf[i], "%02d\n", ((tzm < 0) ? -tzm : tzm));
+	      put_2_digits (&result_buf[i], ((tzm < 0) ? -tzm : tzm));
 	      result_size--;
 	      i += 2;
 	      break;
@@ -19691,26 +19837,29 @@ to_number_next_state (const int previous_state, const int input_char, const INTL
 }
 
 /*
- * to_number_next_state () -
- * Note: assume precision and scale are correct
- *	 This function is localized in relation to fractional and digit
- *	 grouping symbols.
+ * make_number () - read the number of a format token from the source and convert it
+ * return : NO_ERROR, ER_IT_DATA_OVERFLOW or ER_QSTR_MISMATCHING_ARGUMENTS
+ *   scale(in) : the fraction digits of the token, which a number that is not in scientific notation is filled to
+ *   is_scientific_format(in) : the token ends with eeee
+ *
+ *  Note : The value is the one a string to NUMERIC cast gives for the decimal string of the number.
+ *	   This function is localized in relation to fractional and digit grouping symbols.
  */
 static int
 make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *token_length, DB_VALUE * r,
-	     const int precision, const int scale, const INTL_LANG number_lang_id)
+	     const int scale, const bool is_scientific_format, const INTL_LANG number_lang_id)
 {
   int error_status = NO_ERROR;
   int state = 1;
   int i, j, k;
-  char result_str[NUMERIC_MAX_STRING_SIZE + 2];
-  char *res_ptr;
+  TO_NUMBER_DIGITS digits;
+  char result_str[TO_NUMBER_RESULT_SIZE];
+  int result_length = 0;
   const char fraction_symbol = lang_digit_fractional_symbol (number_lang_id);
   const char digit_grouping_symbol = lang_digit_grouping_symbol (number_lang_id);
 
+  memset (&digits, 0, sizeof (digits));
   result_str[0] = '\0';
-  result_str[NUMERIC_MAX_STRING_SIZE] = '\0';
-  result_str[NUMERIC_MAX_STRING_SIZE + 1] = '\0';
   *token_length = 0;
 
   while (state != 7 && src < last_src)
@@ -19722,7 +19871,10 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	case 2:
 	  if (*src == '-')
 	    {
-	      strncat (result_str, src, 1);
+	      if (!to_number_add_minus (&digits))
+		{
+		  return ER_QSTR_MISMATCHING_ARGUMENTS;
+		}
 	      src++;
 	      (*token_length)++;
 	      token++;
@@ -19761,7 +19913,10 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	case 5:
 	  if (*src == '-')
 	    {
-	      strncat (result_str, src, 1);
+	      if (!to_number_add_minus (&digits))
+		{
+		  return ER_QSTR_MISMATCHING_ARGUMENTS;
+		}
 	      src++;
 	      (*token_length)++;
 	    }
@@ -19810,7 +19965,7 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	    {
 	      if (*src != digit_grouping_symbol)
 		{
-		  strncat (result_str, src, 1);
+		  to_number_add_digit (&digits, *src, false);
 		}
 	      (*token_length)++;
 	      src++;
@@ -19822,14 +19977,18 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	  token++;
 	  if (*src == fraction_symbol)
 	    {
-	      strncat (result_str, src, 1);
+	      if (digits.has_point)
+		{
+		  return ER_QSTR_MISMATCHING_ARGUMENTS;
+		}
+	      digits.has_point = true;
 	      src++;
 	      (*token_length)++;
 	      while (src < last_src && char_isdigit (*src))
 		{
 		  if (*token == '0' || *token == '9')
 		    {
-		      strncat (result_str, src, 1);
+		      to_number_add_digit (&digits, *src, true);
 		      token++;
 		      src++;
 		      (*token_length)++;
@@ -19855,76 +20014,62 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
     }				/* while */
 
   /* For Scientific notation */
-  if (strlen (token) >= 4 && strncasecmp (token, "eeee", 4) == 0 && char_tolower (*src) == 'e'
+  if (src < last_src && strlen (token) >= 4 && strncasecmp (token, "eeee", 4) == 0 && char_tolower (*src) == 'e'
       && (*(src + 1) == '+' || *(src + 1) == '-'))
     {
-      strncat (result_str, src, 2);
+      bool is_negative_exponent = (*(src + 1) == '-');
+      int exponent = 0;
+      char *exponent_start;
+
       src += 2;
       (*token_length) += 2;
+      exponent_start = src;
 
+      /* the exponent saturates far past the digits a source can have, so the arithmetic below cannot overflow */
       while (src < last_src && char_isdigit (*src))
 	{
-	  strncat (result_str, src, 1);
+	  if (exponent > (TO_NUMBER_MAX_EXPONENT - (*src - '0')) / 10)
+	    {
+	      exponent = TO_NUMBER_MAX_EXPONENT;
+	    }
+	  else
+	    {
+	      exponent = exponent * 10 + (*src - '0');
+	    }
 	  src += 1;
 	  (*token_length) += 1;
 	}
 
-      if (scientific_to_decimal_string (number_lang_id, result_str, &res_ptr) != NO_ERROR)
+      /* the exponent has a digit, and the mantissa has a digit, one integer digit at most and a fraction symbol */
+      if (src == exponent_start || !digits.has_digit || digits.integer_count > 1 || !digits.has_point)
 	{
 	  return ER_QSTR_MISMATCHING_ARGUMENTS;
-	  /* This line needs to be modified to reflect appropriate error */
 	}
 
-      /*
-       * modify result_str to contain correct string value with respect to
-       * the given precision and scale.
-       */
-      strncpy (result_str, res_ptr, sizeof (result_str) - 1);
-      db_private_free_and_init (NULL, res_ptr);
-
-      if (number_lang_id != INTL_LANG_ENGLISH)
-	{
-	  convert_locale_number (result_str, strlen (result_str), number_lang_id, INTL_LANG_ENGLISH);
-	}
-
-      error_status = adjust_precision (result_str, precision, scale);
-      if (error_status == DOMAIN_OVERFLOW)
-	{
-	  return ER_IT_DATA_OVERFLOW;
-	}
-
-      if (error_status != NO_ERROR
-	  || numeric_coerce_string_to_num (result_str, strlen (result_str), codeset, r) != NO_ERROR)
-	{
-	  /* patch for to_number('-1.23e+03','9.99eeee') */
-	  return ER_QSTR_MISMATCHING_ARGUMENTS;
-	}
-      /* old comment db_make_numeric(r,num,precision,scale); */
+      error_status =
+	to_number_write_scientific (&digits, is_negative_exponent ? -exponent : exponent, result_str, &result_length);
     }
   else
     {
-      if (number_lang_id != INTL_LANG_ENGLISH)
-	{
-	  convert_locale_number (result_str, strlen (result_str), number_lang_id, INTL_LANG_ENGLISH);
-	}
-      /*
-       * modify result_str to contain correct string value with respect to
-       * the given precision and scale.
-       */
-      error_status = adjust_precision (result_str, precision, scale);
-      if (error_status == DOMAIN_OVERFLOW)
-	{
-	  return ER_IT_DATA_OVERFLOW;
-	}
-
-      if (error_status != NO_ERROR
-	  || numeric_coerce_string_to_num (result_str, strlen (result_str), codeset, r) != NO_ERROR)
-	{
-	  return ER_QSTR_MISMATCHING_ARGUMENTS;
-	}
+      error_status = to_number_write_plain (&digits, is_scientific_format ? 0 : scale, result_str, &result_length);
     }
 
-  return error_status;
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  error_status = numeric_coerce_string_to_num_status (result_str, result_length, codeset, r);
+  if (error_status == ER_IT_DATA_OVERFLOW)
+    {
+      return ER_IT_DATA_OVERFLOW;
+    }
+  if (error_status != NO_ERROR)
+    {
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -19975,7 +20120,7 @@ get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_posit
 	}
 
       *next_fsp = &fsp[*length];
-      if (strlen (*next_fsp) >= 4 && !strncasecmp (*next_fsp, "eeee", 4))
+      if (is_format_token (*next_fsp, "eeee"))
 	{
 	  *length += 4;
 	  *next_fsp = &fsp[*length];
@@ -20029,7 +20174,7 @@ get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_posit
 	    }
 
 	  *next_fsp = &fsp[*length];
-	  if (strlen (*next_fsp) >= 4 && !strncasecmp (*next_fsp, "eeee", 4))
+	  if (is_format_token (*next_fsp, "eeee"))
 	    {
 	      *length += 4;
 	      *next_fsp = &fsp[*length];
@@ -20038,6 +20183,53 @@ get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_posit
 	}
       return N_INVALID;
     }
+}
+
+/*
+ * is_format_token () - whether a format begins with a token, in any case
+ *   return: true if it does
+ *   format(in): NUL terminated string
+ *   token(in): token in lower case
+ */
+static inline bool
+is_format_token (const char *format, const char *token)
+{
+  for (; *token != '\0'; format++, token++)
+    {
+      if (char_tolower (*format) != *token)
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * put_2_digits () - print a number from 0 to 99 as "%02d", without the NUL
+ *   buf(out): at least 2 bytes
+ *   n(in): number
+ */
+static inline void
+put_2_digits (char *buf, int n)
+{
+  assert (n >= 0 && n <= 99);
+
+  buf[0] = (char) ('0' + n / 10);
+  buf[1] = (char) ('0' + n % 10);
+}
+
+/*
+ * is_over_string_max_size () - whether a string size is over string_max_size_bytes
+ *   return: true if it is
+ *   size(in): size in bytes
+ *
+ * Note: The parameter belongs to the session, which costs more to find than most strings to make. It is never set below
+ *	 its lower limit, so a size up to that needs no look at it.
+ */
+static inline bool
+is_over_string_max_size (int size)
+{
+  return size > PRM_STRING_MAX_SIZE_BYTES_LOWER && size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES);
 }
 
 /*
@@ -20058,13 +20250,13 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "yyyy", 4) == 0)
+      if (is_format_token (sp, "yyyy"))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
 	  return DT_YYYY;
 	}
-      else if (strncasecmp (sp, "yy", 2) == 0)
+      else if (is_format_token (sp, "yy"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20081,19 +20273,19 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "dd", 2) == 0)
+      if (is_format_token (sp, "dd"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_DD;
 	}
-      else if (strncasecmp (sp, "dy", 2) == 0)
+      else if (is_format_token (sp, "dy"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_DY;
 	}
-      else if (strncasecmp (sp, "day", 3) == 0)
+      else if (is_format_token (sp, "day"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
@@ -20112,7 +20304,7 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "cc", 2) == 0)
+      if (is_format_token (sp, "cc"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20134,25 +20326,25 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
       return DT_Q;
 
     case 'm':
-      if (str_type != DB_TYPE_TIME && strncasecmp (sp, "mm", 2) == 0)
+      if (str_type != DB_TYPE_TIME && is_format_token (sp, "mm"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_MM;
 	}
-      else if (str_type != DB_TYPE_TIME && strncasecmp (sp, "month", 5) == 0)
+      else if (str_type != DB_TYPE_TIME && is_format_token (sp, "month"))
 	{
 	  *format_length += 5;
 	  *next_pos = sp + *format_length;
 	  return DT_MONTH;
 	}
-      else if (str_type != DB_TYPE_TIME && strncasecmp (sp, "mon", 3) == 0)
+      else if (str_type != DB_TYPE_TIME && is_format_token (sp, "mon"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_MON;
 	}
-      else if (str_type != DB_TYPE_DATE && strncasecmp (sp, "mi", 2) == 0)
+      else if (str_type != DB_TYPE_DATE && is_format_token (sp, "mi"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20169,13 +20361,13 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "am", 2) == 0)
+      if (is_format_token (sp, "am"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_AM;
 	}
-      else if (strncasecmp (sp, "a.m.", 4) == 0)
+      else if (is_format_token (sp, "a.m."))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
@@ -20192,13 +20384,13 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "pm", 2) == 0)
+      if (is_format_token (sp, "pm"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_PM;
 	}
-      else if (strncasecmp (sp, "p.m.", 4) == 0)
+      else if (is_format_token (sp, "p.m."))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
@@ -20215,25 +20407,25 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "hh24", 4) == 0)
+      if (is_format_token (sp, "hh24"))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
 	  return DT_HH24;
 	}
-      else if (strncasecmp (sp, "hh12", 4) == 0)
+      else if (is_format_token (sp, "hh12"))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
 	  return DT_HH12;
 	}
-      else if (strncasecmp (sp, "hh", 2) == 0)
+      else if (is_format_token (sp, "hh"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_HH;
 	}
-      else if (strncasecmp (sp, "h", 1) == 0)
+      else if (is_format_token (sp, "h"))
 	{
 	  *format_length += 1;
 	  *next_pos = sp + *format_length;
@@ -20250,7 +20442,7 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "ss", 2) == 0)
+      if (is_format_token (sp, "ss"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20263,7 +20455,7 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 
     case 'f':
       if ((str_type == DB_TYPE_DATETIME || str_type == DB_TYPE_DATETIMETZ || str_type == DB_TYPE_DATETIMELTZ)
-	  && strncasecmp (sp, "ff", 2) == 0)
+	  && is_format_token (sp, "ff"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20311,25 +20503,25 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "tzr", 3) == 0)
+      if (is_format_token (sp, "tzr"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_TZR;
 	}
-      else if (strncasecmp (sp, "tzd", 3) == 0)
+      else if (is_format_token (sp, "tzd"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_TZD;
 	}
-      else if (strncasecmp (sp, "tzh", 3) == 0)
+      else if (is_format_token (sp, "tzh"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_TZH;
 	}
-      else if (strncasecmp (sp, "tzm", 3) == 0)
+      else if (is_format_token (sp, "tzm"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
@@ -22416,8 +22608,30 @@ db_check_datetime_format (const DB_VALUE * value_ptr)
 }
 
 
+/*
+ * has_tz_specifier () - whether a format of DATE_FORMAT () or TIME_FORMAT () may print the time zone (%TZR, %TZD, %TZH,
+ *			 %TZM)
+ *   return: false if it surely does not
+ *   format(in): character string
+ */
+static bool
+has_tz_specifier (const DB_VALUE * format)
+{
+  const char *p = db_get_string (format);
+  const char *end = p + db_get_string_size (format);
+
+  for (; p + 2 < end; p++)
+    {
+      if (p[0] == '%' && p[1] == 'T' && p[2] == 'Z')
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
 static int
-get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat)
+get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat, bool with_tz)
 {
   int error_status = NO_ERROR;
   DB_TIME db_time;
@@ -22432,10 +22646,14 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
     case DB_TYPE_TIMESTAMP:
       {
 	DB_TIMESTAMP *ts_p = db_get_timestamp (value_ptr);
-	error_status = tz_create_session_tzid_for_timestamp (ts_p, &dtzi->tz_id);
-	if (error_status != NO_ERROR)
+	if (with_tz)
 	  {
-	    return error_status;
+	    error_status = tz_create_session_tzid_for_timestamp (ts_p, &dtzi->tz_id);
+	    if (error_status != NO_ERROR)
+	      {
+		return error_status;
+	      }
+	    dtzi->is_valid_tz = true;
 	  }
 
 	(void) db_timestamp_decode_ses (ts_p, date_ptr, &db_time);
@@ -22444,7 +22662,6 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 	  {
 	    db_date_decode (date_ptr, &dtzi->month, &dtzi->day, &dtzi->year);
 	  }
-	dtzi->is_valid_tz = true;
       }
       break;
 
@@ -22498,13 +22715,16 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
     case DB_TYPE_DATETIME:
       {
 	DB_DATETIME *dt_p = db_get_datetime (value_ptr);
-	error_status = tz_create_session_tzid_for_datetime (dt_p, true, &dtzi->tz_id);
-	if (error_status != NO_ERROR)
+	if (with_tz)
 	  {
-	    return error_status;
+	    error_status = tz_create_session_tzid_for_datetime (dt_p, true, &dtzi->tz_id);
+	    if (error_status != NO_ERROR)
+	      {
+		return error_status;
+	      }
+	    dtzi->is_valid_tz = true;
 	  }
 	db_datetime_decode (dt_p, &dtzi->month, &dtzi->day, &dtzi->year, &dtzi->h, &dtzi->mi, &dtzi->s, &dtzi->ms);
-	dtzi->is_valid_tz = true;
       }
       break;
 
@@ -22609,12 +22829,15 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 
 	  db_time_decode (db_get_time (&tm), &dtzi->h, &dtzi->mi, &dtzi->s);
 
-	  error_status = tz_create_session_tzid_for_time (db_get_time (&tm), true, &dtzi->tz_id);
-	  if (error_status != NO_ERROR)
+	  if (with_tz)
 	    {
-	      return error_status;
+	      error_status = tz_create_session_tzid_for_time (db_get_time (&tm), true, &dtzi->tz_id);
+	      if (error_status != NO_ERROR)
+		{
+		  return error_status;
+		}
+	      dtzi->is_valid_tz = true;
 	    }
-	  dtzi->is_valid_tz = true;
 	}
       }
       break;
@@ -22632,14 +22855,17 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 	{
 	  DB_TIME *t_p = db_get_time (value_ptr);
 
-	  error_status = tz_create_session_tzid_for_time (t_p, true, &dtzi->tz_id);
-	  if (error_status != NO_ERROR)
+	  if (with_tz)
 	    {
-	      return error_status;
+	      error_status = tz_create_session_tzid_for_time (t_p, true, &dtzi->tz_id);
+	      if (error_status != NO_ERROR)
+		{
+		  return error_status;
+		}
+	      dtzi->is_valid_tz = true;
 	    }
 
 	  db_time_decode (t_p, &dtzi->h, &dtzi->mi, &dtzi->s);
-	  dtzi->is_valid_tz = true;
 	  break;
 	}
       else
@@ -23183,7 +23409,7 @@ db_date_format (const DB_VALUE * date_value, const DB_VALUE * format, const DB_V
   res_type = DB_VALUE_DOMAIN_TYPE (date_value);
 
   /* 1. Get date values */
-  error_status = get_date_time_info (&dtz_info, res_type, date_value, true);
+  error_status = get_date_time_info (&dtz_info, res_type, date_value, true, has_tz_specifier (format));
   if (error_status != NO_ERROR)
     {
       return error_status;
@@ -24764,7 +24990,7 @@ db_from_unixtime (const DB_VALUE * src_value, const DB_VALUE * format, const DB_
 
 error:
   db_make_null (result);
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -26062,7 +26288,8 @@ internal_lob_copy_to_external (const DB_VALUE * src_value, DB_TYPE lob_type, DB_
  *   reads the content itself: a stream marker instead of the materialized value
  *   return: NO_ERROR or error code
  *   codeset_value(in): CLOB_TO_CHAR's codeset; NULL for a BLOB
- *   is_streamed(out): false when nothing was made; the caller converts the value itself
+ *   is_streamed(out): false when nothing was made; the caller converts the value itself, as it does a value of at most
+ *                     INTERNAL_LOB_NO_STREAM_MAX bytes
  */
 int
 db_internal_lob_to_scalar_stream (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value,
@@ -26070,11 +26297,17 @@ db_internal_lob_to_scalar_stream (const DB_VALUE * src_value, const DB_VALUE * c
 {
   INTERNAL_LOB_LOCATOR locator;
   DB_TYPE src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  DB_BIGINT max_length;
   int error;
 
   *is_streamed = false;
-  if ((src_type != DB_TYPE_CLOB && src_type != DB_TYPE_BLOB) || !internal_lob_db_value_is_locator (src_value, &locator)
-      || !internal_lob_scalar_stream_client_reads ())
+  if ((src_type != DB_TYPE_CLOB && src_type != DB_TYPE_BLOB) || !internal_lob_db_value_is_locator (src_value, &locator))
+    {
+      return NO_ERROR;
+    }
+  /* a locator's length is in bits for a BLOB */
+  max_length = (src_type == DB_TYPE_BLOB) ? (DB_BIGINT) INTERNAL_LOB_NO_STREAM_MAX *8 : INTERNAL_LOB_NO_STREAM_MAX;
+  if (locator.length <= max_length || !internal_lob_scalar_stream_client_reads ())
     {
       return NO_ERROR;
     }
@@ -28577,7 +28810,7 @@ error:
     {
       db_make_null (result);
     }
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -29270,7 +29503,7 @@ error:
     {
       db_make_null (result);
     }
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       if (er_errid () != NO_ERROR)
 	{
@@ -29619,7 +29852,7 @@ error:
     }
   db_make_null (result_numbered_ip);
 
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -30087,7 +30320,7 @@ db_string_to_base64 (DB_VALUE const *src, DB_VALUE * result)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
     }
 
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       db_make_null (result);
       er_clear ();		/* forget previous error */
@@ -30204,7 +30437,7 @@ db_string_from_base64 (DB_VALUE const *src, DB_VALUE * result)
 
 error_handling:
 
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       db_make_null (result);
       er_clear ();		/* forget previous error */

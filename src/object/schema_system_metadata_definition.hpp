@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -38,6 +37,7 @@ namespace cubschema
     COLUMN,
 
     /* for system class */
+    CLASS_ATTRIBUTE,
     CLASS_METHOD,
     METHOD,
 
@@ -62,6 +62,9 @@ namespace cubschema
     attribute (const std::string &name, const std::string &type, default_value_init_type dval_f = nullptr);
     attribute (const attribute_kind kind, const std::string &name, const std::string &type = "",
 	       const std::vector<std::string> &sig_domains = {});
+    // attribute_kind::CLASS_ATTRIBUTE with a default value
+    attribute (const attribute_kind kind, const std::string &name, const std::string &type,
+	       default_value_init_type dval_f);
   };
 
   // TODO: implement formatting utility function for std::string (like fmt library)

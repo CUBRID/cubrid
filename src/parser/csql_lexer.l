@@ -1032,6 +1032,8 @@ IDL       [a-zA-Z0-9_]
 [wW][oO][rR][kK][sS][pP][aA][cC][eE]					{ csql_yylval.cptr = pt_makename(yytext);
 									  return WORKSPACE; }
 [wW][rR][iI][tT][eE]							{ return WRITE; }
+[wW][rR][iI][tT][eE][sS][eE][tT]					{ csql_yylval.cptr = pt_makename(yytext);
+									  return WRITESET; }
 [xX][oO][rR]								{ return XOR; }
 [yY][eE][aA][rR]							{ return YEAR_; }
 [yY][eE][aA][rR]_[mM][oO][nN][tT][hH]      				{ return YEAR_MONTH; }
@@ -1174,6 +1176,9 @@ _[uU][tT][fF]8[']		{
 
                                         for (i = 0; i < len - 1 && IS_BLANK_CHAR (yytext[i]); i++)
                                            ;
+
+                                        /* the name starts after the blanks that follow the dot */
+                                        csql_yylloc.buffer_pos_start = yybuffer_pos - csql_yyleng + i;
 
                                         csql_yylval.cptr = pt_makename(&yytext[i]);
 
@@ -2286,6 +2291,7 @@ parser_yy_user_action (void)
     {
       yytoken_start_line = csql_yylloc.first_line = csql_yylloc.start_line = yylineno;
       yytoken_start_column = csql_yylloc.first_column = parser_column_position();
+      csql_yylloc.buffer_pos_start = yybuffer_pos;
     }
 
   if (yylineno_prev < yylineno)

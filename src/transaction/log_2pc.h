@@ -73,7 +73,8 @@ struct log_2pc_coordinator
 };
 
 void log_2pc_dump_participants (FILE * fp, int block_length, void *block_particps_ids);
-bool log_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, void *block_particps_ids);
+bool log_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, void *block_particps_ids,
+			   bool one_phase_allowed);
 void log_2pc_send_commit_decision (THREAD_ENTRY * thread_p, int gtrid, int num_particps, void *block_particps_ids);
 void log_2pc_send_abort_decision (THREAD_ENTRY * thread_p, int gtrid, int num_particps, void *block_particps_ids);
 TRAN_STATE log_2pc_commit (THREAD_ENTRY * thread_p, log_tdes * tdes, LOG_2PC_EXECUTE execute_2pc_type, bool * decision);
@@ -98,5 +99,23 @@ void log_2pc_recovery_analysis_info (THREAD_ENTRY * thread_p, log_tdes * tdes, L
 void log_2pc_recovery (THREAD_ENTRY * thread_p);
 bool log_2pc_is_tran_distributed (log_tdes * tdes);
 bool log_2pc_clear_and_is_tran_distributed (log_tdes * tdes);
+
+#if defined (CCI_XA)
+/* The DBLink participants of a prepared transaction, read from _db_global_tran before the transaction ends */
+typedef struct log_2pc_dblink_prepared LOG_2PC_DBLINK_PREPARED;
+struct log_2pc_dblink_prepared
+{
+  int gtrid;
+  int count;
+  int capacity;
+  int error;			/* set if a participant could not be added */
+  void *participants;		/* DBLINK_CONN_INFO[count] */
+};
+
+void log_2pc_dblink_collect_prepared (THREAD_ENTRY * thread_p, log_tdes * tdes, LOG_2PC_DBLINK_PREPARED * prepared);
+void log_2pc_dblink_end_prepared (THREAD_ENTRY * thread_p, log_tdes * tdes, LOG_2PC_DBLINK_PREPARED * prepared,
+				  TRAN_STATE state);
+bool log_2pc_is_prepared_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid);
+#endif /* CCI_XA */
 
 #endif // !_LOG_2PC_H_

@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,6 +34,15 @@ namespace cubschema
     , type {t}
     , dvalue_func {nullptr}
     , signature_domains {sig_domains}
+  {
+  }
+
+  attribute::attribute (const attribute_kind k, const std::string &n, const std::string &t,
+			default_value_init_type dval_f)
+    : kind {k}
+    , name {n}
+    , type {t}
+    , dvalue_func {dval_f}
   {
   }
 

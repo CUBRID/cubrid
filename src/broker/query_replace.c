@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -777,10 +776,10 @@ qr_rule_name_ok (const char *name)
   return true;
 }
 
-/* NOTE: the authoritative marker count for a prepare comes from CUBRID's
- * get_num_markers() (cas_common_execute.c) at CAS prepare time.  the broker stores query
- * strings + BIND_MAP and counts markers from its load-time parse only to validate a rule
- * (qr_check_replace_policy). */
+/* NOTE: the authoritative marker counts for a prepare are taken by the SQL parser at CAS
+ * prepare time (K_replace from the prepare, K_orig from qr_count_orig_markers).  the broker
+ * stores query strings + BIND_MAP and counts markers from its load-time parse only to
+ * validate a rule (qr_check_replace_policy). */
 
 #if !defined(WINDOWS)
 /* full memory barrier so a CAS reader never sees a hash-bucket head pointing at a
@@ -1236,7 +1235,7 @@ qr_parse_file (const char *path, const char *up_db, const char *up_user, T_QR_PA
     }
 
   /* record the BIND_MAP entries; the counts are validated at load time by
-   * qr_check_replace_policy and resolved at CAS prepare time (get_num_markers). */
+   * qr_check_replace_policy and resolved at CAS prepare time (qr_count_orig_markers). */
   p->bind_map_given = has_bind_map;
   if (qr_parse_bind_map (p, has_bind_map ? bind_map : NULL) < 0)
     {
@@ -3364,7 +3363,7 @@ static int qr_norm_buf_size = 0;
  * a rule's original/replacement texts and BIND_MAP are immutable once the slot
  * is published (slots are append-only), so a (k_orig, k_replace) pair that
  * passed qr_validate_markers once stays valid for the CAS lifetime; -1 = not
- * yet validated.  the authoritative k_orig count comes from get_num_markers here,
+ * yet validated.  the authoritative k_orig count comes from qr_count_orig_markers here,
  * not from the broker's load-time parse. */
 static int *qr_local_k_orig = NULL;
 static int *qr_local_k_replace = NULL;
@@ -3787,6 +3786,60 @@ qr_validate_markers (int rule_idx, int k_orig, int k_replace)
 #endif
 
   return valid;
+}
+
+/*
+ * qr_count_orig_markers () - count the input markers of a rule's original query
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY if the parse ran out of memory
+ *   rule_idx(in): rule slot index
+ *   k_orig(out): K_orig (>= 0), or -1 if the original query cannot be parsed here
+ *
+ * the text is parsed only (no compile, no schema access), with the same arguments as
+ * db_open_buffer (), so K_orig is counted on the same basis as K_replace, which comes from
+ * the prepare of the replacement query.  where a string literal ends, and so whether a '?'
+ * is inside it, follows no_backslash_escapes as this CAS session has it.  the load-time
+ * count in qr_check_replace_policy () follows the value of the process that loads the rule,
+ * which may differ (a db section of cubrid.conf, SET SYSTEM PARAMETERS); it is only a
+ * load-time check, and this count is the one the prepare uses.
+ *
+ * NOTE: running out of memory says nothing about the rule, so it is returned apart from a
+ *       text that does not parse: the caller fails only this request and keeps the rule.
+ */
+int
+qr_count_orig_markers (int rule_idx, int *k_orig)
+{
+  PARSER_CONTEXT *parser;
+  PT_NODE **tree;
+  int error = NO_ERROR;
+
+  assert (qr_shm != NULL && rule_idx >= 0 && rule_idx < qr_local_cap);
+  assert (k_orig != NULL);
+
+  *k_orig = -1;
+
+  /* the replacement query was prepared without an error: clear what is left, so that an error
+   * read after the parse is one of the parse */
+  er_clear ();
+
+  parser = parser_create_parser ();
+  if (parser == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  tree = parser_parse_string_with_escapes (parser, qr_get_orig_query (rule_idx), false);
+  if (tree != NULL && tree[0] != NULL && !pt_has_error (parser) && parser->statement_number == 1)
+    {
+      *k_orig = parser->host_var_count;
+    }
+  else if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  parser_free_parser (parser);
+
+  return error;
 }
 
 short *

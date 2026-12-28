@@ -59,6 +59,8 @@ set(SA_MODE_TESTS
   test_oos_boundaries
   test_oos_workspace
   test_oos_spacedb
+  test_oos_vacuum_retry_filter
+  test_vacuum_sa_interrupt
 )
 
 foreach(test_name ${SA_MODE_TESTS})
@@ -76,7 +78,7 @@ target_include_directories(test_oos_sql_log_cache PRIVATE ${TEST_INCLUDES})
 add_test(NAME test_oos_sql_log_cache COMMAND test_oos_sql_log_cache)
 set_tests_properties(test_oos_sql_log_cache PROPERTIES TIMEOUT 30)
 
-# applylogdb OOS row state on retry and skip (CBRD-28560); no database is connected.
+# applylogdb OOS row state on retry and skip (CBRD-28560), on an apply worker; no database is connected.
 add_executable(test_oos_repl_retry test_oos_repl_retry.cpp)
 target_link_libraries(test_oos_repl_retry PRIVATE ${EP_LIBS} cubridcs GTest::gtest)
 target_compile_definitions(test_oos_repl_retry PRIVATE ${COMMON_DEFS} CS_MODE)
@@ -97,6 +99,7 @@ set(SERVER_MODE_TESTS
   test_oos_server_crash_recovery
   test_oos_update_reuse_server
   test_pgbuf_conditional_latch_server
+  test_pgbuf_oldest_unflush_lsa_server
 )
 
 foreach(test_name ${SERVER_MODE_TESTS})
@@ -200,6 +203,29 @@ add_test(NAME oos_cleanup_no_logging_db
 )
 set_tests_properties(oos_cleanup_no_logging_db
   PROPERTIES FIXTURES_CLEANUP OOS_NO_LOGGING_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
+)
+
+# test_vacuum_sa_interrupt needs log blocks that only its own VACUUM statements may consume.
+add_test(NAME oos_setup_vacuum_interrupt_db
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "CUBRID_DATABASES=$ENV{CUBRID_DATABASES}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/setup_isolated_db.sh" vacintrdb
+)
+set_tests_properties(oos_setup_vacuum_interrupt_db
+  PROPERTIES FIXTURES_SETUP VACUUM_INTERRUPT_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
+)
+
+add_test(NAME oos_cleanup_vacuum_interrupt_db
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "CUBRID_DATABASES=$ENV{CUBRID_DATABASES}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cleanup_isolated_db.sh" vacintrdb
+)
+set_tests_properties(oos_cleanup_vacuum_interrupt_db
+  PROPERTIES FIXTURES_CLEANUP VACUUM_INTERRUPT_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
 )
 
 # test_oos_corrupted_slot corrupts a slot of a buffered OOS page without logging the change; a process that
@@ -400,6 +426,11 @@ add_test(NAME test_oos_no_logging COMMAND test_oos_no_logging)
 set_tests_properties(test_oos_no_logging
   PROPERTIES FIXTURES_REQUIRED OOS_NO_LOGGING_DB RUN_SERIAL TRUE TIMEOUT 60
 )
+# a stand-alone VACUUM statement that is interrupted between log blocks fails, and the next one completes (CBRD-28428).
+add_test(NAME test_vacuum_sa_interrupt COMMAND test_vacuum_sa_interrupt)
+set_tests_properties(test_vacuum_sa_interrupt
+  PROPERTIES FIXTURES_REQUIRED VACUUM_INTERRUPT_DB RESOURCE_LOCK VACUUM_INTERRUPT_DB TIMEOUT 60
+)
 add_test(NAME test_oos_remove_file COMMAND test_oos_remove_file)
 add_test(NAME test_oos_bestspace COMMAND test_oos_bestspace)
 # growth-gate incremental sweep: delete bursts must not grow the OOS file on re-insert (CBRD-26786).
@@ -419,8 +450,11 @@ add_test(NAME test_byte_span_writer COMMAND test_byte_span_writer)
 add_test(NAME test_oos_tde_gate COMMAND test_oos_tde_gate)
 # pure-logic test for the growing wait before vacuum runs an interrupted log block again (CBRD-28276); no DB fixture.
 add_test(NAME test_oos_vacuum_retry_schedule COMMAND test_oos_vacuum_retry_schedule)
+# pure-logic test for the per-block deferred-heap vacuum retry filter (CBRD-28819); no DB fixture.
+add_test(NAME test_oos_vacuum_retry_filter COMMAND test_oos_vacuum_retry_filter)
 set_tests_properties(test_oos_record_flags test_oos_read_time_bound test_byte_span_writer test_oos_tde_gate
-  test_oos_vacuum_retry_schedule PROPERTIES TIMEOUT 30)
+  test_oos_vacuum_retry_schedule test_oos_vacuum_retry_filter
+  PROPERTIES TIMEOUT 30)
 
 set_tests_properties(
   test_oos_delete test_oos_remove_file test_oos_bestspace test_oos_growth_sweep test_oos_spacedb
@@ -483,6 +517,15 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
+# Another page buffer test (CBRD-28528). The double write buffer is off, so that a page flush writes the volume itself
+# and the test can make that write fail.
+add_test(NAME test_pgbuf_oldest_unflush_lsa_server COMMAND test_pgbuf_oldest_unflush_lsa_server)
+set_tests_properties(
+  test_pgbuf_oldest_unflush_lsa_server
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_DOUBLE_WRITE_BUFFER_SIZE=0"
+)
+
 # A transaction older than a heap DROP must not write a heap that reuses the dropped file, or vacuum skips its
 # records as the dropped file's (CBRD-27982).
 add_test(NAME test_oos_real_vacuum_reused_heap COMMAND test_oos_real_vacuum_server
@@ -506,13 +549,16 @@ string(CONCAT oos_real_vacuum_latch_timeout_filter
   "OosRealVacuumHeaderHeld.HomeRowOosReclaimedAfterHeaderLookupFailure:"
   "OosRealVacuumHeaderHeld.RelocatedRowOosReclaimedAfterHeaderLookupFailure:"
   "OosRealVacuumHeaderHeld.UnrelatedHeapVacuumedWhileHeaderLookupKeepsFailing:"
-  "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHeaderLookupKeepsFailing"
+  "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHeaderLookupKeepsFailing:"
+  "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHomePageFixTimesOut:"
+  "OosRealVacuumHeaderHeld.LiveOosRowInsidVacuumDoesNotWaitForHeldHeapHeader"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout
   COMMAND test_oos_real_vacuum_server "--gtest_filter=${oos_real_vacuum_latch_timeout_filter}"
 )
 string(CONCAT oos_real_vacuum_latch_timeout_retry_filter
   "OosRealVacuumHeaderHeld.FailingHeapCostsOneLookupPerRun:"
+  "OosRealVacuumHeaderHeld.SkippedPageIsVacuumedWhileHeaderLookupOfAnotherHeapKeepsFailing:"
   "OosRealVacuumHeaderHeld.ShortFailureLeavesTheBlockToARunOneSecondLater"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout_retry
@@ -552,6 +598,43 @@ set_tests_properties(
 # it as skipped, not passed.
 set_tests_properties(test_oos_real_vacuum_latch_timeout_backoff PROPERTIES SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
 
+# Narrowed OOS-deferred block reruns skip completed B-tree vacuum and unrelated heaps (CBRD-28819); enable
+# VACUUM_ER_LOG_{ERROR,BTREE,HEAP,WORKER,JOBS} (4249) to observe per-run work directly in the server log.
+add_test(NAME test_oos_real_vacuum_narrow_retry_heap
+  COMMAND test_oos_real_vacuum_server
+    "--gtest_filter=OosRealVacuumHeaderHeld.DeferredHeapRerunSkipsUnrelatedHeapAndBtree"
+)
+add_test(NAME test_oos_real_vacuum_narrow_retry_notify
+  COMMAND test_oos_real_vacuum_server
+    "--gtest_filter=OosRealVacuumHeaderHeld.DeferredNotificationRerunSkipsUnrelatedHeapAndBtree"
+)
+add_test(NAME test_oos_real_vacuum_narrow_retry_two_heaps
+  COMMAND test_oos_real_vacuum_server
+    "--gtest_filter=OosRealVacuumHeaderHeld.TwoDeferredHeapsNarrowToRemainingHeapThenFinish"
+)
+add_test(NAME test_oos_real_vacuum_narrow_retry_dropped_heap
+  COMMAND test_oos_real_vacuum_server
+    "--gtest_filter=OosRealVacuumHeaderHeld.DroppedDeferredHeapCompletesBlockAndClearsFilter"
+)
+set_tests_properties(
+  test_oos_real_vacuum_narrow_retry_heap
+  test_oos_real_vacuum_narrow_retry_notify
+  test_oos_real_vacuum_narrow_retry_two_heaps
+  test_oos_real_vacuum_narrow_retry_dropped_heap
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "${OOS_HEADER_HELD_ENV};CUBRID_ER_LOG_VACUUM=4249"
+)
+
+add_test(NAME test_oos_real_vacuum_narrow_retry_reclaim_fault
+  COMMAND test_oos_real_vacuum_server
+    "--gtest_filter=OosRealVacuumReclaimFaultNarrow.ReclaimDeferralRerunSkipsUnrelatedHeapAndBtree"
+)
+set_tests_properties(
+  test_oos_real_vacuum_narrow_retry_reclaim_fault
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_VACUUM_WORKER_COUNT=1;CUBRID_ER_LOG_VACUUM=4249"
+)
+
 # A timed-out wait in vacuum's reclaim of a committed UPDATE's dropped chain leaves the log block for a later run
 # instead of stopping the server (CBRD-28377). The cases inject the failure through a unit-test hook, so they need
 # no fault injection list.
@@ -570,6 +653,19 @@ add_test(NAME test_oos_real_vacuum_reclaim_hold
 )
 set_tests_properties(test_oos_real_vacuum_reclaim_hold
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# When vacuum cannot log the OOS reclaim intent of a relocated row, the abort restores the row's forward record, and no
+# INSERT may have taken its slot (CBRD-28820, CBRD-27858). Fault injection 800002
+# (FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL) fails the intent once per vacuum worker, so the case uses one worker.
+add_test(NAME test_oos_real_vacuum_intent_fail
+  COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumIntentFail.*
+)
+# A release build has no fault injection and skips the case. ctest then reports it as skipped, not passed.
+set_tests_properties(test_oos_real_vacuum_intent_fail
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_FAULT_INJECTION_IDS=800002;CUBRID_VACUUM_WORKER_COUNT=1"
+    SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]"
 )
 
 # test_oos_update_reuse_server updates rows of user tables, which a SERVER_MODE binary booted without a client cannot

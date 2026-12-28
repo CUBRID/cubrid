@@ -247,6 +247,14 @@ typedef void (*PTR_FNERLOG) (int err_id);
   ((err) == ER_LK_UNILATERALLY_ABORTED \
    || (err) == ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED)
 
+/* an external storage (BFILE/CFILE file) error, e.g. the LOB directory could not be made */
+#define ER_IS_ES_ERROR(err) \
+  ((err) == ER_ES_GENERAL \
+   || (err) == ER_ES_INVALID_PATH \
+   || (err) == ER_ES_COPY_TO_DIFFERENT_TYPE \
+   || (err) == ER_ES_NO_LOBFILE_PATH \
+   || (err) == ER_ES_FILE_NOT_FOUND)
+
 #define ER_IS_SERVER_DOWN_ERROR(err) \
   ((err) == ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED \
    || (err) == ER_NET_SERVER_CRASHED \
@@ -298,6 +306,8 @@ extern "C"
 				int num_args, ...);
   extern void er_set_with_oserror (int severity, const char *file_name, const int line_no, int err_id, int num_args,
 				   ...);
+  extern void er_set_with_reason (int severity, const char *file_name, const int line_no, int err_id,
+				  const char *reason, int num_args, ...);
   typedef void (*er_log_handler_t) (unsigned int);
   extern er_log_handler_t er_register_log_handler (er_log_handler_t f);
 

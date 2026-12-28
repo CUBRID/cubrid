@@ -1176,7 +1176,7 @@ css_connect_to_master_server (int master_port_id, const char *server_name, int n
       if (!css_tcp_setup_server_datagram (pname.c_str (), &socket_fd))
 	{
 	  (void) unlink (pname.c_str ());
-	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
+	  css_set_server_connect_error (server_name);
 	  goto fail_end;
 	}
       if (css_send_data (conn, rid, pname.c_str (), pname.length () + 1) != NO_ERRORS)
@@ -1362,6 +1362,60 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
 	    {
 	      if (conn->status == CONN_OPEN)
 		{
+		  conn->status = CONN_CLOSING;
+
+		  css_request_shutdown_conn (conn,
+					     static_cast < uint8_t >
+					     (cubconn::connection::ignore_level::DONT_IGNORE), false, wait_time);
+
+		  error = NO_ERROR;
+		}
+	      break;
+	    }
+	}
+
+      END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+    }
+
+  return error;
+}
+
+/*
+ * css_shutdown_conn_for_rtmem_limit() - shutdown the connection still bound to the killed session
+ *                                       (or to a sessionless tran_index fallback) under the active conn lock
+ */
+int
+css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index,
+				   int wait_time)
+{
+  CSS_CONN_ENTRY *conn = NULL;
+  int error = ER_FAILED;
+  int r;
+
+  if (session_id == DB_EMPTY_SESSION && fallback_tran_index <= 0)
+    {
+      return ER_FAILED;
+    }
+
+  if (css_Active_conn_anchor != NULL)
+    {
+      START_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+
+      for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
+	{
+	  bool matched = (session_id != DB_EMPTY_SESSION)
+	    ? (conn->session_id == session_id)
+	    : (conn->get_tran_index () == fallback_tran_index && conn->session_id == DB_EMPTY_SESSION);
+	  if (matched)
+	    {
+	      if (conn->status == CONN_OPEN)
+		{
+		  /* Interrupt before shutdown while holding the conn anchor lock so a reused tran_index is never hit. */
+		  int ti = conn->get_tran_index ();
+		  if (ti > 0 && ti != LOG_SYSTEM_TRAN_INDEX)
+		    {
+		      logtb_set_tran_index_interrupt (thread_p, ti, true);
+		    }
 		  conn->status = CONN_CLOSING;
 
 		  css_request_shutdown_conn (conn,

@@ -138,6 +138,7 @@ static int delete_all_ha_apply_info (void);
 static int insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creation, INT64 pageid,
 				 int offset, INT64 committed_pageid, int committed_offset);
 static int keep_master_ha_apply_info (char *database_name, char *master_host_name, char *log_path, bool * master_found);
+static int delete_ha_applied_tx_markers (const char *keep_copied_log_path);
 
 static bool check_ha_db_and_node_list (char *database_name, char *source_host_name);
 
@@ -816,7 +817,12 @@ createdb (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      util_log_write_errstr ("%s\n", db_error_string (3));
+      db_shutdown ();
+      goto error_exit;
+    }
 
   if (user_define_file != NULL)
     {
@@ -829,8 +835,14 @@ createdb (UTIL_FUNCTION_ARG * arg)
 	  goto error_exit;
 	}
       fclose (user_define_file);
+      user_define_file = NULL;
     }
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      db_shutdown ();
+      goto error_exit;
+    }
   db_shutdown ();
 
   if (output_file != stdout)
@@ -1257,11 +1269,13 @@ renamedb (UTIL_FUNCTION_ARG * arg)
 	  db_shutdown ();
 	  goto error_exit;
 	}
-      else
+      if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
-	  db_commit_transaction ();
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
 	  db_shutdown ();
+	  goto error_exit;
 	}
+      db_shutdown ();
     }
   return EXIT_SUCCESS;
 
@@ -1366,7 +1380,12 @@ installdb (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      db_shutdown ();
+      goto error_exit;
+    }
   db_shutdown ();
 
   cfg_free_directory (dir);
@@ -1731,7 +1750,11 @@ optimizedb (UTIL_FUNCTION_ARG * arg)
 	  goto error_exit_shutdown;
 	}
     }
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      goto error_exit_shutdown;
+    }
   db_shutdown ();
   free_and_init (names_buf);
   free_and_init (class_mops);
@@ -2630,11 +2653,6 @@ genlocale (UTIL_FUNCTION_ARG * arg)
 
   arg_map = arg->arg_map;
 
-  if (!arg->valid_arg)
-    {
-      goto print_genlocale_usage;
-    }
-
   str_count = utility_get_option_string_table_size (arg_map);
   if (str_count == 0)
     {
@@ -2856,12 +2874,6 @@ dumplocale (UTIL_FUNCTION_ARG * arg)
 
   assert (arg != NULL);
   arg_map = arg->arg_map;
-
-  if (!arg->valid_arg)
-    {
-      util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
-      goto print_dumplocale_usage;
-    }
 
   str_count = utility_get_option_string_table_size (arg_map);
 
@@ -3232,9 +3244,13 @@ synccolldb (UTIL_FUNCTION_ARG * arg)
 		   "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SYNCCOLLDB, SYNCCOLLDB_MSG_SYNC_ABORT));
 	  goto exit;
 	}
+      else if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  status = EXIT_FAILURE;
+	}
       else
 	{
-	  db_commit_transaction ();
 	  fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SYNCCOLLDB, SYNCCOLLDB_MSG_SYNC_OK),
 		   CT_COLLATION_NAME);
 	}
@@ -4828,6 +4844,60 @@ get_copied_log_path (char *database_name, char *master_host_name, char *log_path
 }
 
 /*
+ * delete_ha_applied_tx_markers () - delete the applied-transaction markers of the copied logs whose apply info
+ *     restoreslave deletes, in the caller's transaction
+ *   return: number of deleted markers, or error code
+ *   keep_copied_log_path(in): copied log whose markers stay with its apply info, or NULL to delete all
+ *
+ * Note: restoreslave -s master deletes all the apply info and inserts the master's row anew, so it passes NULL.
+ *       -s slave and -s replica keep the apply info of the master's copied log from the backup, so they pass that
+ *       path and its markers stay as well. The markers only mean something next to the apply info of their copied
+ *       log: left without it, they would skip the commits of a new log stream at the same positions.
+ *       The caller disables authorization: a user cannot change the system catalog.
+ */
+static int
+delete_ha_applied_tx_markers (const char *keep_copied_log_path)
+{
+#define QUERY_BUF_SIZE		2048
+
+  int res;
+  DB_VALUE in_value;
+  DB_QUERY_RESULT *result;
+  DB_QUERY_ERROR query_error;
+  char query_buf[QUERY_BUF_SIZE];
+
+  if (keep_copied_log_path == NULL)
+    {
+      snprintf (query_buf, sizeof (query_buf), "DELETE FROM %s ;", CT_HA_APPLIED_TX_MARKER_NAME);
+      res = db_execute (query_buf, &result, &query_error);
+    }
+  else
+    {
+      snprintf (query_buf, sizeof (query_buf),
+		"DELETE FROM %s WHERE stream_id NOT IN "
+		"(SELECT stream_id FROM %s WHERE copied_log_path = ?)",
+		CT_HA_APPLIED_TX_MARKER_NAME, CT_HA_APPLY_INFO_NAME);
+      db_make_varchar (&in_value, 4096, keep_copied_log_path, strlen (keep_copied_log_path), LANG_SYS_CODESET,
+		       LANG_SYS_COLLATION);
+      res = db_execute_with_values (query_buf, &result, &query_error, 1, &in_value);
+    }
+
+  if (res >= 0)
+    {
+      int error;
+
+      error = db_query_end (result);
+      if (error != NO_ERROR)
+	{
+	  res = error;
+	}
+    }
+
+  return res;
+#undef QUERY_BUF_SIZE
+}
+
+/*
  * delete_all_ha_apply_info () - delete ha apply info
  *   return:
  */
@@ -4854,6 +4924,16 @@ delete_all_ha_apply_info (void)
       if (error != NO_ERROR)
 	{
 	  res = error;
+	}
+    }
+
+  if (res >= 0)
+    {
+      int deleted = delete_ha_applied_tx_markers (NULL);
+
+      if (deleted < 0)
+	{
+	  res = deleted;
 	}
     }
 
@@ -4910,8 +4990,8 @@ insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creati
 	    "  schema_counter, "	/* 23 */
 	    "  commit_counter, "	/* 24 */
 	    "  fail_counter, "	/* 25 */
-	    "  start_time ) "	/* 26 */
-	    " VALUES ( ?, "	/* 1. db_name */
+	    "  start_time, "	/* 26 */
+	    "  stream_id ) " " VALUES ( ?, "	/* 1. db_name */
 	    "   ?, "		/* 2. db_creation_time */
 	    "   ?, "		/* 3. copied_log_path */
 	    "   ?, "		/* 4. committed_lsa_pageid */
@@ -4936,8 +5016,8 @@ insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creati
 	    "   0, "		/* 23. schema_counter */
 	    "   0, "		/* 24. commit_counter */
 	    "   0, "		/* 25. fail_counter */
-	    "   NULL "		/* 26. start_time */
-	    "   ) ;", CT_HA_APPLY_INFO_NAME);
+	    "   NULL, "		/* 26. start_time */
+	    "   (SELECT last_stream_id FROM CLASS [%s]) " "   ) ;", CT_HA_APPLY_INFO_NAME, CT_HA_APPLY_INFO_NAME);
 
   in_value_idx = 0;
 
@@ -4966,7 +5046,16 @@ insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creati
 
   AU_SAVE_AND_DISABLE (au_save);
 
-  res = db_execute_with_values (query_buf, &result, &query_error, in_value_idx, &in_value[0]);
+  res = db_execute ("UPDATE CLASS [" CT_HA_APPLY_INFO_NAME "] "
+		    "SET last_stream_id = last_stream_id + 1;", &result, &query_error);
+  if (res >= 0)
+    {
+      res = db_query_end (result);
+    }
+  if (res >= 0)
+    {
+      res = db_execute_with_values (query_buf, &result, &query_error, in_value_idx, &in_value[0]);
+    }
   if (res >= 0)
     {
       int error;
@@ -5108,6 +5197,13 @@ keep_master_ha_apply_info (char *database_name, char *master_host_name, char *lo
 	  res = error;
 	  goto end;
 	}
+    }
+
+  /* the markers of the deleted ha apply info go with it; when no ha apply info is left, all of them go */
+  res = delete_ha_applied_tx_markers (log_path);
+  if (res < 0)
+    {
+      goto end;
     }
 
   *master_found = found;
@@ -5365,7 +5461,18 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
 						 RESTORESLAVE_MSG_NO_MASTER_APPLY_INFO), master_host_name);
 	}
     }
-  db_commit_transaction ();
+  error_code = db_commit_transaction ();
+  if (error_code != NO_ERROR)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      fprintf (stderr,
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_RESTORESLAVE,
+			       RESTORESLAVE_MSG_HA_CATALOG_FAIL), db_creation_time,
+	       restart_arg.restart_repl_lsa.pageid, restart_arg.restart_repl_lsa.offset);
+      (void) db_abort_transaction ();
+      db_shutdown ();
+      return EXIT_FAILURE;
+    }
   db_shutdown ();
 
   return EXIT_SUCCESS;
@@ -5525,10 +5632,12 @@ gen_tz (UTIL_FUNCTION_ARG * arg)
 	      db_abort_transaction ();
 	      goto exit;
 	    }
-	  else
+	  /* write the new checksum in the database */
+	  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
-	      /* write the new checksum in the database */
-	      db_commit_transaction ();
+	      need_db_shutdown = true;
+	      exit_status = EXIT_FAILURE;
+	      goto exit;
 	    }
 	  db_shutdown ();
 	}

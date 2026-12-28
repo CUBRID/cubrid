@@ -46,6 +46,7 @@
 #include "memory_alloc.h"
 #include "databases_file.h"
 #include "error_manager.h"
+#include "work_space.h"
 #include "system_parameter.h"
 #include "environment_variable.h"
 #include "boot_cl.h"
@@ -254,6 +255,9 @@ set_server_error (int error)
 	  return server_error;
 	case ER_AU_DBA_ONLY:
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, server_error, 1, "");
+	  return server_error;
+	case ER_LOG_2PC_PREPARED_ONLY_END:
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, server_error, 0);
 	  return server_error;
 	}
       [[fallthrough]];
@@ -1298,6 +1302,7 @@ net_client_request_with_callback (int request, char *argbuf, int argsize, char *
   char *reply = NULL, *replydata, *ptr;
   QUERY_SERVER_REQUEST server_request;
   int server_request_num;
+  const unsigned int request_no = ws_begin_request ();
 
   error = NO_ERROR;
   *replydata_listid = NULL;
@@ -1541,6 +1546,7 @@ net_client_request_with_callback (int request, char *argbuf, int argsize, char *
 			    er_stmt_fail_begin (&stmt_fail_saved);
 			    error = method_dispatch (rc, methoddata, methoddata_size);
 			    er_stmt_fail_end (&stmt_fail_saved);
+			    ws_free_deferred_since (request_no);
 			    free_and_init (methoddata);
 			  }
 
@@ -1889,6 +1895,7 @@ net_client_request_method_callback (int request, char *argbuf, int argsize, char
   int server_request_num;
   char *reply = NULL, *ptr = NULL, *replydata = NULL;
   int size, replydata_size = 0;
+  const unsigned int request_no = ws_begin_request ();
 
   error = NO_ERROR;
   *replydata_ptr = NULL;
@@ -1969,6 +1976,7 @@ net_client_request_method_callback (int request, char *argbuf, int argsize, char
 			er_stmt_fail_begin (&stmt_fail_saved);
 			error = method_dispatch (rc, methoddata, methoddata_size);
 			er_stmt_fail_end (&stmt_fail_saved);
+			ws_free_deferred_since (request_no);
 			free_and_init (methoddata);
 		      }
 
@@ -3644,6 +3652,8 @@ net_client_ping_server (int client_val, int *server_val, int timeout)
   error = __gv_cvar.css_receive_data_from_server_with_timeout (eid, &reply, &reply_size, timeout);
   if (error || reply == NULL)
     {
+      /* reply_buf is on this stack: do not leave it queued for a reply that may still come */
+      __gv_cvar.css_remove_receive_data_buffer (eid);
       COMPARE_AND_FREE_BUFFER (reply_buf, reply);
       error = ER_NET_SERVER_DATA_RECEIVE;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);

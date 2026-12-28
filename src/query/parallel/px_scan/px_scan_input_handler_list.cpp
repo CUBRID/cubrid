@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -94,6 +93,7 @@ namespace parallel_scan
   {
     out_page = nullptr;
     out_tfile = nullptr;
+    WORKMEM_PAY_GROWTH_DEBT (thread_p);
 
     while (true)
       {

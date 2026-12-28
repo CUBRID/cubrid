@@ -83,12 +83,14 @@ permissions: {}
 
 # push and dispatch key on the SHA: per ref, a third merge drops the second, and two force_build
 # dispatches would race the republish. Every /run of a PR shares one group: they post the same
-# statuses. A comment that asks for nothing lands alone, or it would cancel a running suite.
+# statuses. A comment that asks for nothing lands alone, or it would cancel a running suite. So does
+# a person's dispatch in CUBRID/cubrid: gate fails it, and it must not cancel the bot's run of that SHA.
 concurrency:
   group: >-
     gha-ci-${{ github.event_name == 'push'
     && format('push-{0}', github.sha)
     || github.event_name == 'workflow_dispatch'
+    && (github.repository != 'CUBRID/cubrid' || github.actor == 'github-actions[bot]')
     && format('dispatch-{0}', inputs.sha)
     || github.event.issue.pull_request != null
     && startsWith(github.event.comment.body, '/run')
@@ -171,14 +173,17 @@ env:
         echo "::warning::no node mirror at $2; fetching the whole history"
       fi
     }
-    # The build image's git predates merge-tree, so every job takes the merge job's commit from its bundle.
-    apply_merge() {
+    fetch_commit() {
       local i
       for i in 1 2 3 4 5; do
-        git -C "$1" fetch -q --no-tags "$6" "$3" && break
-        [ "$i" -lt 5 ] || { echo "::error::could not fetch $3 from $6"; return 1; }
+        git -C "$1" fetch -q --no-tags "$2" "$3" && return 0
+        [ "$i" -lt 5 ] || { echo "::error::could not fetch $3 from $2"; return 1; }
         sleep $((i * 10))
       done
+    }
+    # The build image's git predates merge-tree, so every job takes the merge job's commit from its bundle.
+    apply_merge() {
+      fetch_commit "$1" "$6" "$3" || return 1
       git -C "$1" fetch -q --no-tags "$5" refs/gha-ci/merge || { echo "::error::could not read $5"; return 1; }
       [ "$(git -C "$1" rev-parse FETCH_HEAD)" = "$4" ] || {
         echo "::error::$5 holds $(git -C "$1" rev-parse FETCH_HEAD), not $4"; return 1; }
@@ -298,6 +303,7 @@ jobs:
           IN_HEAD: ${{ inputs.head }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
         run: |
           emit() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
           par=''; limit=0; force=false; rerun=''; sab=none; tt=''
@@ -319,6 +325,11 @@ jobs:
               ;;
 
             workflow_dispatch)
+              # A re-run keeps the first run's actor, so a person can still re-run the bot's run.
+              if [ "$REPO" = CUBRID/cubrid ] && [ "$ACTOR" != 'github-actions[bot]' ]; then
+                echo "::error::gha-ci in CUBRID/cubrid runs dispatches from github-actions[bot] only (the nightly batch and the submodule bump), not from $ACTOR: a run started by hand holds the runners that /run waits for. To test a PR, comment /run on it. To run a bot's run again, use Re-run in the Actions UI"
+                exit 1
+              fi
               if [ "$IN_NIGHTLY" = true ] && [ -z "$IN_SHA" ]; then
                 emit run false
                 exit 0
@@ -491,11 +502,13 @@ jobs:
           echo "resolved: event=$EV sha=$sha pr=${pr:-none} base=$base suites=$suites test=$test_run namespace=$ns ccache_write=$cache_write status=$post_status${rerun:+ rerun_from=$rerun}${tt:+ testtools=$tt}${merge_base:+ merge_base=$merge_base} head_only=$head"
 
   # No cursor: the commit status is the record, so a missed night heals on the next.
+  # Not after gate, so it repeats gate's check on who dispatched.
   nightly:
     name: nightly batch
     if: >-
       ${{ (github.event_name == 'schedule' && github.repository == 'CUBRID/cubrid')
-      || (github.event_name == 'workflow_dispatch' && inputs.nightly && inputs.sha == '') }}
+      || (github.event_name == 'workflow_dispatch' && inputs.nightly && inputs.sha == ''
+      && (github.repository != 'CUBRID/cubrid' || github.actor == 'github-actions[bot]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -1407,7 +1420,8 @@ jobs:
             fi
 
             rc=0
-            ENGINE_COMMIT="$engine" TC_BRANCH="$tc_branch" BRANCH_TESTCASES="$want" BRANCH_TESTTOOLS="$ctp_want" \
+            # develop's prepare_tc, as in the merge job: a testtools= branch can predate prepare_tc.
+            ENGINE_COMMIT="$engine" TC_BRANCH="$tc_branch" BRANCH_TESTCASES="$want" BRANCH_TESTTOOLS=develop \
               /entrypoint.sh checkout "$suite" | tee /tmp/checkout.out || rc=$?
             if [ "$rc" -eq 75 ]; then
               echo "::error::the $BASE TC pin table has no row for $ENGINE. A commit from before the table, or the table is stopped; see the TC pin workflow"
@@ -1429,8 +1443,13 @@ jobs:
             done_repos="$done_repos $repo"
           done
 
-          # After the testcases: each of their checkouts resets CTP to ctp_want.
+          # After the testcases: each of their checkouts resets CTP to develop.
           ctp="$WORKDIR/cubrid-testtools"
+          if [ "$ctp_want" != develop ]; then
+            fetch_commit "$ctp" "$CTP_REPO" "$ctp_want" || exit 1
+            git -C "$ctp" reset -q --hard FETCH_HEAD
+            git -C "$ctp" clean -q -df
+          fi
           if [ -n "$ctp_line" ]; then
             ck_parse "$ctp_line"
             if [ -n "$ck_ours" ]; then
