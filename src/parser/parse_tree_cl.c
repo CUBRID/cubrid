@@ -172,6 +172,7 @@ static PT_NODE *pt_lambda_node_pre (PARSER_CONTEXT * parser, PT_NODE * tree_or_n
 static PT_NODE *pt_find_id_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *continue_walk);
 static bool pt_copy_string_member (PARSER_CONTEXT * parser, const char **str);
 static bool pt_copy_varchar_member (PARSER_CONTEXT * parser, PARSER_VARCHAR ** str);
+static bool pt_is_db_value_on_literal (const PT_NODE * value);
 static bool pt_copy_members_of_other_parser (PARSER_CONTEXT * parser, PT_NODE * new_node);
 static PT_NODE *copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, int *continue_walk);
 static PT_NODE *copy_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * new_node, void *arg, int *continue_walk);
@@ -1027,6 +1028,22 @@ pt_copy_varchar_member (PARSER_CONTEXT * parser, PARSER_VARCHAR ** str)
 }
 
 /*
+ * pt_is_db_value_on_literal () - does the db_value of a string constant point to the characters of its data_value
+ *   return:
+ *   value(in): PT_VALUE
+ */
+static bool
+pt_is_db_value_on_literal (const PT_NODE * value)
+{
+  const DB_VALUE *db_value = &value->info.value.db_value;
+
+  return (value->info.value.db_value_is_initialized && !value->info.value.db_value_is_in_workspace
+	  && !DB_IS_NULL (db_value) && TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (db_value))
+	  && value->info.value.data_value.str != NULL
+	  && db_value->data.ch.medium.buf == (const char *) value->info.value.data_value.str->bytes);
+}
+
+/*
  * pt_copy_members_of_other_parser () - give a node copied from another parser its own copy of what the tree walk of
  *                                      parser_copy_tree () does not copy
  *   return: false if there is no memory
@@ -1044,6 +1061,7 @@ pt_copy_members_of_other_parser (PARSER_CONTEXT * parser, PT_NODE * new_node)
 {
   PT_NODE *list;
   PT_TYPE_ENUM value_type;
+  bool is_on_literal;
 
   if (!pt_copy_string_member (parser, &new_node->alias_print)
       || !pt_copy_varchar_member (parser, &new_node->expr_before_const_folding))
@@ -1087,7 +1105,16 @@ pt_copy_members_of_other_parser (PARSER_CONTEXT * parser, PT_NODE * new_node)
 	case PT_TYPE_JSON:
 	case PT_TYPE_BLOB:
 	case PT_TYPE_CLOB:
-	  return pt_copy_varchar_member (parser, &new_node->info.value.data_value.str);
+	  is_on_literal = pt_is_db_value_on_literal (new_node);
+	  if (!pt_copy_varchar_member (parser, &new_node->info.value.data_value.str))
+	    {
+	      return false;
+	    }
+	  if (is_on_literal)
+	    {
+	      new_node->info.value.db_value.data.ch.medium.buf = (char *) new_node->info.value.data_value.str->bytes;
+	    }
+	  return true;
 	case PT_TYPE_ENUMERATION:
 	  return pt_copy_varchar_member (parser, &new_node->info.value.data_value.enumeration.str_val);
 	default:
@@ -1242,10 +1269,11 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
       return NULL;
     }
 
-  /* if we are operating in a context of db_values, copy it too. The value of a string constant is not in the workspace:
-   * it points to the characters of the constant, which belong to the parser of old_node */
+  /* if we are operating in a context of db_values, copy it too. The value of a string constant stays out of the
+   * workspace: it points to the characters that the copy has in the memory of its parser, and is freed with them */
   if (new_node->node_type == PT_VALUE && new_node->info.value.db_value_is_initialized
-      && (new_node->info.value.db_value_is_in_workspace || is_from_other_parser))
+      && (new_node->info.value.db_value_is_in_workspace
+	  || (is_from_other_parser && !pt_is_db_value_on_literal (new_node))))
     {
       if (db_value_clone (&old_node->info.value.db_value, &new_node->info.value.db_value) < 0)
 	{
