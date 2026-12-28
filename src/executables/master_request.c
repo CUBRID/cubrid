@@ -630,8 +630,9 @@ css_process_kill_immediate (CSS_CONN_ENTRY * conn, unsigned short request_id, ch
  *   server_name(in)
  *
  * Note: The monitor stops reviving the server, and sends SIGTERM to a revived server that has not connected yet.
- *       The reply is the pid of that revived server, or 0 if there is none, so that the client can wait for its end.
  *       A server that has connected to the master is sent a shutdown.
+ *       The reply is the pid of the server that is stopped, or 0 if there is none, so that the client can wait for its
+ *       end.
  */
 static void
 css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short request_id, char *server_name)
@@ -670,6 +671,8 @@ css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short requ
 	  /* Send a shutdown request to the specified cub_server with a timeout of 0.
 	   * Buffer will be unused in the receiving function (css_process_shutdown_request). */
 	  css_process_start_shutdown (temp, 0, buffer);
+	  /* it connected after the client looked for it */
+	  reply = htonl (temp->pid);
 	}
     }
 

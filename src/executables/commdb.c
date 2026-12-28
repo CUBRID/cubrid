@@ -1077,11 +1077,23 @@ process_ha_start_util_process (CSS_CONN_ENTRY * conn, char *args)
 static void
 process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, char *server_name)
 {
+  /* a cub_master of an older version does not reply */
+  const int reply_timeout_msecs = 5 * 1000;
   unsigned short rid;
-  int pid;
+  int *reply = NULL;
+  int size = 0;
+  int pid = 0;
 
   rid = send_request_one_arg (conn, SHUTDOWN_REVIVING_SERVER, server_name, (int) strlen (server_name) + 1);
-  pid = return_integer_data (conn, rid);
+  if (__gv_cvar.css_receive_data (conn, rid, (char **) &reply, &size, reply_timeout_msecs) == NO_ERRORS
+      && size == sizeof (int))
+    {
+      pid = ntohl (*reply);
+    }
+  if (reply != NULL)
+    {
+      free_and_init (reply);
+    }
 
 #if !defined(WINDOWS)
   const int wait_interval_msecs = 50;
