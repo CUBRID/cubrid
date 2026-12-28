@@ -3418,7 +3418,8 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
     }
   qo_hjoin_unmemoize_filter_target (xasl, probe_scan);
 
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
+  /* a constant that found no memory: the parser has the error */
+  assert (er_errid () == NO_ERROR || er_errid () == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 
 cleanup:
   if (build_val_pos != NULL)
@@ -5028,6 +5029,32 @@ qo_get_key_limit_from_ordbynum (PARSER_CONTEXT * parser, QO_PLAN * plan, xasl_no
   regu_ptr_list_free (lower);
 
   return limit_infop;
+}
+
+/*
+ * qo_is_instnum_upper_bound () - check if the instnum predicate gives no lower limit
+ *   return: true if there is no instnum predicate or it is only upper limits; false if it has a lower limit or a term
+ *	     that cannot be read as a limit
+ *   parser(in): the parser context
+ *   xasl(in): the full XASL node
+ */
+bool
+qo_is_instnum_upper_bound (PARSER_CONTEXT * parser, xasl_node * xasl)
+{
+  REGU_PTR_LIST lower = NULL, upper = NULL;
+  bool is_upper_bound;
+
+  if (xasl == NULL || xasl->instnum_pred == NULL)
+    {
+      return true;
+    }
+
+  is_upper_bound = (qo_get_limit_from_instnum_pred (parser, xasl->instnum_pred, &lower, &upper) && lower == NULL);
+
+  regu_ptr_list_free (lower);
+  regu_ptr_list_free (upper);
+
+  return is_upper_bound;
 }
 
 /*

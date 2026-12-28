@@ -4996,7 +4996,10 @@ csession_get_last_insert_id (DB_VALUE * value, bool update_last_insert_id)
       goto cleanup;
     }
 
-  or_unpack_value (data_reply, value);
+  if (or_unpack_value (data_reply, value) == NULL)
+    {
+      req_error = er_errid ();
+    }
 
 cleanup:
   if (data_reply != NULL)
@@ -5835,7 +5838,10 @@ csession_get_variable (DB_VALUE * name, DB_VALUE * value)
       goto cleanup;
     }
 
-  or_unpack_db_value (reply, value);
+  if (or_unpack_db_value (reply, value) == NULL)
+    {
+      err = er_errid ();
+    }
 
 cleanup:
   if (request != NULL)
@@ -6147,17 +6153,21 @@ histogram_build_by_reservoir_request (OID * class_oid, int attr_id, int attr_typ
  *   Sends all columns in one request; the server reads the heap once and returns one blob
  *   per column. Output arrays (sized attr_cnt) are filled by the caller's storage.
  *
- *   reply variable-data layout: total_rows / pages_seen / pages_kept (int64), attr_cnt NDV
- *   (int64), attr_cnt doubles (null_frequency), then attr_cnt ints (blob_length), then the
+ *   reply variable-data layout: total_rows / pages_seen / pages_kept / part_cnt (int64), attr_cnt
+ *   NDV (int64), STATS_PARTITION_NDV_SIZE (attr_cnt) values for each partition (int64), attr_cnt
+ *   doubles (null_frequency), part_cnt class OIDs, then attr_cnt ints (blob_length), then the
  *   blobs concatenated in column order. out_pages_seen / out_pages_kept (may be NULL) report
  *   the realized scan coverage: kept == seen means a full scan, kept < seen page sampling.
+ *   out_parts (may be NULL) receives the values of the partitions; the caller frees it with
+ *   stats_free_partition_ndv ().
  */
 int
 histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const int *attr_ids,
 					    const int *attr_types, const int *attr_unique, int max_buckets,
 					    int sample_size, int with_fullscan, UINT64 sample_seed,
 					    double *null_frequency, char **blob, int *blob_length, INT64 * out_ndv,
-					    INT64 * out_total_rows, INT64 * out_pages_seen, INT64 * out_pages_kept)
+					    INT64 * out_total_rows, INT64 * out_pages_seen, INT64 * out_pages_kept,
+					    CLASS_ATTR_NDV * out_parts)
 {
   int i;
 
@@ -6222,10 +6232,11 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
     {
       char *ap = area;
       INT64 tr = 0;
+      INT64 part_cnt = 0, value_cnt = 0;
       ptr = or_unpack_int (reply, &data_len);
       ptr = or_unpack_int (ptr, &status);
 
-      if (area_size < 3 * OR_INT64_SIZE + attr_cnt * (OR_INT64_SIZE + OR_DOUBLE_SIZE + OR_INT_SIZE))
+      if (area_size < 4 * OR_INT64_SIZE + attr_cnt * (OR_INT64_SIZE + OR_DOUBLE_SIZE + OR_INT_SIZE))
 	{
 	  /* truncated reply: unpacking the fixed part below would read past the buffer */
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
@@ -6248,17 +6259,54 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
 	    *out_pages_kept = pk;
 	  }
       }
+      ap = or_unpack_int64 (ap, &part_cnt);
+      value_cnt = part_cnt * STATS_PARTITION_NDV_SIZE ((INT64) attr_cnt);
+      if (part_cnt < 0
+	  || area_size < (4 + attr_cnt + value_cnt) * OR_INT64_SIZE + part_cnt * OR_OID_SIZE
+	  + attr_cnt * (OR_DOUBLE_SIZE + OR_INT_SIZE))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+	  free_and_init (area);
+	  return ER_NET_SERVER_DATA_RECEIVE;
+	}
+      if (part_cnt > 0 && out_parts != NULL)
+	{
+	  status = stats_alloc_partition_ndv (out_parts, (int) part_cnt, attr_cnt);
+	  if (status != NO_ERROR)
+	    {
+	      free_and_init (area);
+	      return status;
+	    }
+	}
       for (i = 0; i < attr_cnt; i++)
 	{
 	  INT64 nv = -1;
 	  ap = or_unpack_int64 (ap, &nv);
 	  out_ndv[i] = nv;
 	}
+      for (INT64 v = 0; v < value_cnt; v++)
+	{
+	  INT64 value = -1;
+	  ap = or_unpack_int64 (ap, &value);
+	  if (out_parts != NULL)
+	    {
+	      out_parts->part_ndv[v] = value;
+	    }
+	}
       for (i = 0; i < attr_cnt; i++)
 	{
 	  double nf = 0.0;
 	  ap = or_unpack_double (ap, &nf);
 	  null_frequency[i] = nf;
+	}
+      for (i = 0; i < (int) part_cnt; i++)
+	{
+	  OID part_oid;
+	  ap = or_unpack_oid (ap, &part_oid);
+	  if (out_parts != NULL)
+	    {
+	      out_parts->part_oids[i] = part_oid;
+	    }
 	}
       for (i = 0; i < attr_cnt; i++)
 	{
@@ -6326,7 +6374,7 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
 						  (const DB_TYPE *) attr_types, attr_unique, attr_cnt, max_buckets,
 						  sample_size, with_fullscan != 0, sample_seed, null_frequency,
 						  priv_blobs, blob_length, out_ndv, out_total_rows, out_pages_seen,
-						  out_pages_kept);
+						  out_pages_kept, out_parts);
   if (status == NO_ERROR)
     {
       for (i = 0; i < attr_cnt; i++)
@@ -6375,9 +6423,11 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
   /* provided_ndv (optional): per-column NDV already computed elsewhere (the histogram full scan).
    * When present the server reuses it and skips its own NDV scan; otherwise an empty placeholder
    * is sent and the server computes NDV itself. The wire format always carries attr_cnt+1 entries
-   * (a trailing sentinel), so populate that layout here. */
+   * (a trailing sentinel), so populate that layout here. What the scan counted in each partition of
+   * a partitioned class follows. */
   int provided_cnt = (provided_ndv != NULL && provided_ndv->attr_cnt > 0) ? provided_ndv->attr_cnt : 0;
   INT64 prov_rows = (provided_cnt > 0) ? provided_ndv->total_rows : 0;
+  int part_cnt = (provided_cnt > 0) ? provided_ndv->part_cnt : 0;
 #if defined(CS_MODE)
   int error = ER_NET_CLIENT_DATA_RECEIVE;
   int req_error;
@@ -6403,7 +6453,13 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
   class_attr_ndv.attr_ndv[provided_cnt].ndv = prov_rows;
   class_attr_ndv.total_rows = prov_rows;
 
-  request_size = OR_INT_SIZE + (sizeof (ATTR_NDV) * (class_attr_ndv.attr_cnt + 1)) + OR_INT_SIZE + OR_OID_SIZE;
+  request_size =
+    OR_INT_SIZE + (sizeof (ATTR_NDV) * (class_attr_ndv.attr_cnt + 1)) + OR_INT_SIZE + OR_OID_SIZE + OR_INT_SIZE;
+  if (part_cnt > 0)
+    {
+      request_size +=
+	part_cnt * OR_OID_SIZE + MAX_ALIGNMENT + part_cnt * STATS_PARTITION_NDV_SIZE (provided_cnt) * OR_INT64_SIZE;
+    }
   request = (char *) malloc (request_size);
   if (request == NULL)
     {
@@ -6422,6 +6478,15 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
     }
   ptr = or_pack_oid (ptr, WS_OID (classop));
   ptr = or_pack_int (ptr, with_fullscan);
+  ptr = or_pack_int (ptr, part_cnt);
+  for (int i = 0; i < part_cnt; i++)
+    {
+      ptr = or_pack_oid (ptr, &provided_ndv->part_oids[i]);
+    }
+  for (int i = 0; i < part_cnt * STATS_PARTITION_NDV_SIZE (provided_cnt); i++)
+    {
+      ptr = or_pack_int64 (ptr, provided_ndv->part_ndv[i]);
+    }
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -6464,6 +6529,13 @@ end:
   class_attr_ndv.attr_ndv[provided_cnt].id = -1;	/* trailing sentinel carries total_rows */
   class_attr_ndv.attr_ndv[provided_cnt].ndv = prov_rows;
   class_attr_ndv.total_rows = prov_rows;
+  if (part_cnt > 0)
+    {
+      /* only read there; they stay the caller's */
+      class_attr_ndv.part_cnt = part_cnt;
+      class_attr_ndv.part_oids = provided_ndv->part_oids;
+      class_attr_ndv.part_ndv = provided_ndv->part_ndv;
+    }
 
   thread_p = enter_server ();
   error = xstats_update_statistics (thread_p, WS_OID (classop), with_fullscan, &class_attr_ndv);
@@ -7895,6 +7967,24 @@ qmgr_server_db_values (THREAD_ENTRY * thread_p, int dbval_cnt, const DB_VALUE * 
 }
 #endif /* !CS_MODE */
 
+#if defined(CS_MODE)
+/*
+ * qmgr_give_up_result () - the client found no memory for the list id of a result: free the page that came with it, end
+ *   the query and leave the id that the server gives to a failed one
+ */
+static void
+qmgr_give_up_result (char *page, QUERY_ID * query_idp)
+{
+  ASSERT_ERROR ();
+  free (page);
+  if (!tran_was_latest_query_ended ())
+    {
+      (void) qmgr_end_query (*query_idp);
+    }
+  *query_idp = 0;
+}
+#endif /* CS_MODE */
+
 /*
  * qmgr_execute_query - Send a SERVER_QM_EXECUTE request to the server
  *
@@ -8094,13 +8184,16 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 
 	  tran_set_latest_query_status (end_query_result, tran_state, should_conn_reset);
 
-	  /* check if dblink transaction is aborted */
-	  if (tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
+	  /* the statement went through but its commit did not (a DBLink participant failed, or the server had no memory
+	   * for the commit records), and the transaction is rolled back: its result does not stand */
+	  if (tran_state == TRAN_UNACTIVE_ABORTED || tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
 	    {
 	      if (replydata_listid)
 		{
 		  free_and_init (replydata_listid);
 		}
+	      free (replydata_page);
+	      *query_idp = 0;
 
 	      return NULL;
 	    }
@@ -8110,14 +8203,14 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 	{
 	  /* unpack list file id of query result from the reply data */
 	  ptr = or_unpack_unbound_listid (replydata_listid, (void **) (&list_id));
-	  /* QFILE_LIST_ID shipped with last page */
-	  if (replydata_size_page)
+	  if (ptr == NULL)
 	    {
-	      list_id->last_pgptr = replydata_page;
+	      qmgr_give_up_result (replydata_page, query_idp);
 	    }
-	  else
+	  else if (replydata_size_page)
 	    {
-	      list_id->last_pgptr = NULL;
+	      /* QFILE_LIST_ID shipped with last page */
+	      list_id->last_pgptr = replydata_page;
 	    }
 	  free_and_init (replydata_listid);
 	}
@@ -8243,8 +8336,11 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
       if (replydata != NULL && size)
 	{
 	  ptr = or_unpack_unbound_listid (replydata, (void **) (&regu_result));
-	  regu_result->last_pgptr = NULL;
-	  if (page_size)
+	  if (ptr == NULL)
+	    {
+	      qmgr_give_up_result (page_ptr, query_idp);
+	    }
+	  else if (page_size)
 	    {
 	      regu_result->last_pgptr = page_ptr;
 	    }
@@ -10197,8 +10293,7 @@ btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
 
 	  /* an unpacked string may point into reply_data, which is freed below: keep a copy */
 	  db_make_null (&unpacked);
-	  (void) or_unpack_value (reply_data, &unpacked);
-	  error = pr_clone_value (&unpacked, key);
+	  error = or_unpack_value (reply_data, &unpacked) != NULL ? pr_clone_value (&unpacked, key) : er_errid ();
 	  pr_clear_value (&unpacked);
 	}
     }
@@ -10238,7 +10333,10 @@ btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
 
   if (buffer != NULL)
     {
-      (void) or_unpack_value (buffer, key);
+      if (or_unpack_value (buffer, key) == NULL)
+	{
+	  error = er_errid ();
+	}
       free (buffer);
     }
   return error;
@@ -12668,6 +12766,12 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 	if (data_reply_size > 0)
 	  {
 	    unpacker.unpack_all (result, out_args);
+	    if (unpacker.has_error ())
+	      {
+		pr_clear_value_vector (out_args);
+		free_and_init (data_reply);
+		return er_errid ();
+	      }
 	  }
       }
     else
@@ -12735,7 +12839,8 @@ error:
 	    err_msg.assign (er_msg ());
 	  }
 
-	if (req_error != ER_SM_INVALID_METHOD_ENV)	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	if (req_error != ER_SM_INVALID_METHOD_ENV	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	    && req_error != ER_OUT_OF_VIRTUAL_MEMORY)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	    req_error = ER_SP_EXECUTE_ERROR;
@@ -12756,6 +12861,11 @@ error:
     {
       db_make_null (&result);
       unpacker.unpack_all (result, out_args);
+      if (unpacker.has_error ())
+	{
+	  pr_clear_value_vector (out_args);
+	  req_error = er_errid ();
+	}
     }
   else
     {
