@@ -356,7 +356,7 @@ struct buildlist_proc_node
   VAL_LIST *a_val_list;		/* analytic value list */
   int g_grbynum_flag;		/* stop or continue grouping? */
   bool g_with_rollup;		/* WITH ROLLUP clause for GROUP BY */
-  int g_hash_eligible;		/* eligible for hash aggregate evaluation */
+  bool g_hash_eligible;		/* eligible for hash aggregate evaluation */
   int g_first_tuple;		/* XASL_G_FIRST_TUPLE_*: where a hash GROUP BY keeps each group's first row */
   int g_order_free;		/* XASL_G_ORDER_*: whether the order of the groups may reach the result */
   int g_hkey_size;		/* group by key size */
@@ -381,12 +381,12 @@ struct buildvalue_proc_node
   DB_VALUE *grbynum_val;	/* groupby_num() value result */
   AGGREGATE_TYPE *agg_list;	/* aggregate function list */
   ARITH_TYPE *outarith_list;	/* outside arithmetic list */
-  int is_always_false;		/* always-false agg-query? */
   /* XASL_OUTPUT_READS_SCAN: the scan columns of the last row the filters kept, copied as the row is aggregated
    * (qexec_keep_last_row ()) for the output list, which reads them after the scans are closed; not serialized */
   DB_VALUE *last_row;
   int last_row_cnt;
   bool last_row_kept;
+  bool is_always_false;		/* always-false agg-query? */
 };
 
 typedef struct mergelist_proc_node MERGELIST_PROC_NODE;
@@ -443,13 +443,13 @@ typedef struct update_proc_node UPDATE_PROC_NODE;
 struct update_proc_node
 {
   int num_classes;		/* total number of classes involved */
+  bool no_logging;		/* no logging */
+  bool no_supplemental_log;	/* no supplemental log */
   UPDDEL_CLASS_INFO *classes;	/* details for each class in the update list */
   PRED_EXPR *cons_pred;		/* constraint predicate */
   int num_assigns;		/* total no. of assignments */
   UPDATE_ASSIGNMENT *assigns;	/* assignments array */
   int wait_msecs;		/* lock timeout in milliseconds */
-  int no_logging;		/* no logging */
-  int no_supplemental_log;	/* no supplemental log */
   int num_orderby_keys;		/* no of keys for ORDER_BY */
   int num_assign_reev_classes;
   int num_reev_classes;		/* no of classes involved in mvcc condition and assignment reevaluation */
@@ -490,10 +490,10 @@ struct insert_proc_node
   DB_VALUE **vals;		/* values (array) */
   PRED_EXPR *cons_pred;		/* constraint predicate */
   ODKU_INFO *odku;		/* ON DUPLICATE KEY UPDATE assignments */
-  int has_uniques;		/* whether there are unique constraints */
+  bool has_uniques;		/* whether there are unique constraints */
+  bool no_logging;		/* no logging */
+  bool do_replace;		/* duplicate tuples should be replaced */
   int wait_msecs;		/* lock timeout in milliseconds */
-  int no_logging;		/* no logging */
-  int do_replace;		/* duplicate tuples should be replaced */
   int pruning_type;		/* DB_CLASS_PARTITION_TYPE indicating the way in which pruning should be performed */
   int num_val_lists;		/* number of value lists in values clause */
   VALPTR_LIST **valptr_lists;	/* OUTPTR lists for each list of values */
@@ -1478,6 +1478,7 @@ struct xasl_node
 						 * unpack from its domain; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
   int ordbynum_flag;		/* stop or continue ordering? */
+  QUERY_OPTIONS option;		/* UNIQUE option */
   /* CBRD-28839: an ORDER BY block with a row limit that keeps the output items holding a correlated subquery away
    * from its sort. outptr_list, what the scan writes and the sort reads, then holds a NULL in the place of each
    * such item and, after the block's own columns, the columns those items read. Once the sort and the limit are
@@ -1490,8 +1491,6 @@ struct xasl_node
 
   VAL_LIST *single_tuple;	/* single tuple result */
 
-  int is_single_tuple;		/* single tuple subquery? */
-
   /* predicate-operand regu owning this uncorrelated scalar subquery (NULL otherwise);
    * gates the precompute/inject/checker-relax path. */
   REGU_VARIABLE *precomp_owner_regu;
@@ -1499,7 +1498,6 @@ struct xasl_node
    * (e.g. HASHBUILD_PROC, MERGELIST_PROC input, derived table), set at compile time and serialized. */
   struct xasl_node *precomp_parent;
 
-  QUERY_OPTIONS option;		/* UNIQUE option */
   OUTPTR_LIST *outptr_list;	/* output pointer list */
   SELUPD_LIST *selected_upd_list;	/* click counter related */
   ACCESS_SPEC_TYPE *spec_list;	/* access spec. list */
@@ -1533,6 +1531,8 @@ struct xasl_node
 
   ACCESS_SPEC_TYPE *curr_spec;	/* current spec. node */
   int instnum_flag;		/* stop or continue scan? */
+  bool is_single_tuple;		/* single tuple subquery? */
+  bool iscan_oid_order;
   DB_BIGINT instnum_lower_bound;	/* instnum_pred is false up to this INST_NUM () (qexec_init_instnum_val) */
 
   SCAN_OPERATION_TYPE scan_op_type;	/* scan type */
@@ -1540,8 +1540,8 @@ struct xasl_node
 				 * DELETE in the generated SELECT statement) */
   int mvcc_reev_extra_cls_cnt;	/* number of extra OID - CLASS_OID pairs added to the select list in case of
 				 * UPDATE/DELETE in MVCC */
-  XASL_ID *sub_xasl_id;		/* for cached subquery */
   int sub_host_var_count;	/* for subquery's host variable count */
+  XASL_ID *sub_xasl_id;		/* for cached subquery */
   int *sub_host_var_index;	/* for subquery's host variable index */
   int sub_cache_ref_count;	/* for subquery's result-cache ref. count */
 
@@ -1569,23 +1569,22 @@ struct xasl_node
   /* XASL cache related information */
   OID creator_oid;		/* OID of the user who created this XASL */
   int n_oid_list;		/* size of the referenced OID list */
+  int n_read_oid_list;		/* size of read_class_oid_list */
   OID *class_oid_list;		/* list of class/serial OIDs referenced in the XASL */
   int *class_locks;		/* list of locks for class_oid_list. */
   int *tcard_list;		/* list of #pages of the class OIDs */
   int stmt_flags;		/* XASL_STMT_* */
   int n_write_oid_list;		/* size of write_class_oid_list */
   OID *write_class_oid_list;	/* classes the statement writes that class_locks does not mark IX */
-  int n_read_oid_list;		/* size of read_class_oid_list */
   OID *read_class_oid_list;	/* classes the statement reads that class_oid_list misses */
   const char *query_alias;
   int dbval_cnt;		/* number of host variables in this XASL */
-  bool iscan_oid_order;
+  int parallelism;		/* parallelism of the query */
 
   SQ_CACHE *sq_cache;
   /* an NL inner's memoize key: the slots of the outer scans' columns its terms read, chosen at XASL generation;
    * NULL: not memoized, n_elements 0: reads no outer value (CBRD-27993) */
   SQ_KEY *memoize_key;
-  int parallelism;		/* parallelism of the query */
 
 #if defined (CS_MODE) || defined (SA_MODE)
   int projected_size;		/* # of bytes per result tuple */
@@ -1609,17 +1608,21 @@ struct xasl_node
 
   XASL_STATUS status;		/* current status */
 
-  int query_in_progress;	/* flag which tells if the query is currently executing.  Used by
+  bool query_in_progress;	/* flag which tells if the query is currently executing.  Used by
 				 * qmgr_clear_trans_wakeup() to determine how much of the xasl tree to clean up. */
-  int next_scan_on;		/* next scan is initiated ? */
+  bool next_scan_on;		/* next scan is initiated ? */
+  bool next_scan_block_on;	/* next scan block is initiated ? */
+  bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
+				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
+				 * its block runs before the scans open is not counted. Decided when the block is
+				 * unpacked; not serialized */
   int nl_state;			/* a scan of a batched nested-loop join: its entry goes to the row path without
 				 * looking at its batch, and the outer rows left to go that way (QEXEC_NL_ROW_PATH_*,
 				 * run time) */
-  int next_scan_block_on;	/* next scan block is initiated ? */
   int max_iterations;		/* Number of maximum iterations (used during run-time for recursive CTE) */
+  int executed_parallelism;	/* parallelism of the query */
   // *INDENT-OFF*
   parallel_query_execute::query_executor *px_executor;
-  int executed_parallelism;	/* parallelism of the query */
   memoize::storage *memoize_storage;
   // *INDENT-ON*
   struct qexec_nl_batch *nl_batch;	/* outer rows a batched nested-loop join holds for this inner scan (run time) */
@@ -1627,10 +1630,6 @@ struct xasl_node
 					 * owned) */
   struct hjoin_rtf_list *rtf_list;	/* multi-stage Blocked Bloom runtime filters pushed onto this driving scan */
   struct hjoin_px_exchange *px_exchange;	/* runtime serial-to-parallel probe exchange state (when active) */
-  bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
-				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
-				 * its block runs before the scans open is not counted. Decided when the block is
-				 * unpacked; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

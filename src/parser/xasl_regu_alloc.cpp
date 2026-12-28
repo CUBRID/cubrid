@@ -240,7 +240,7 @@ regu_init (indx_info &ii)
   ii.use_desc_index = 0;
   ii.orderby_skip = 0;
   ii.groupby_skip = 0;
-  ii.use_iss = false;
+  ii.use_iss = 0;
   ii.iss_range.range = NA_NA;
   ii.iss_range.key1 = NULL;
   ii.iss_range.key2 = NULL;
