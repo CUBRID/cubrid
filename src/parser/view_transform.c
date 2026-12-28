@@ -2320,10 +2320,17 @@ mq_carry_odku_source_refs_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *vo
 static void
 mq_carry_odku_source_refs (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  PT_NODE *source = pt_get_subquery_of_insert_select (statement);
+  PT_NODE *source;
 
-  if (statement->info.insert.odku_assignments == NULL || source == NULL || !PT_IS_SELECT (source)
-      || statement->info.insert.odku_source_refs != NULL)
+  /* a statement that already has an error may have no query left in the place of its source */
+  if (statement->info.insert.odku_assignments == NULL || statement->info.insert.odku_source_refs != NULL
+      || pt_has_error (parser))
+    {
+      return;
+    }
+
+  source = pt_get_subquery_of_insert_select (statement);
+  if (source == NULL || !PT_IS_SELECT (source))
     {
       return;
     }
