@@ -44,6 +44,7 @@
 #include "fault_injection.h"
 
 #include <assert.h>
+#include <atomic>
 #include <chrono>
 #include <errno.h>
 #include <stddef.h>
@@ -108,6 +109,8 @@ private:
 
 static cubthread::daemon * dblink_2pc_Daemon[DBLINK_2PC_LANE_COUNT] = { NULL, NULL };
 static dblink_2pc_daemon_context_manager * dblink_2pc_Daemon_context_manager[DBLINK_2PC_LANE_COUNT] = { NULL, NULL };
+/* set when the server stops the daemons: a run takes no more decisions then (see dblink_2pc_daemon_deliver) */
+static std::atomic_bool dblink_2pc_Daemon_stopping (false);
 /* *INDENT-ON* */
 
 /*
@@ -487,6 +490,10 @@ dblink_2pc_daemon_delete_rows (THREAD_ENTRY * thread_p, const GLOBAL_TRAN_QUEUE_
  *   max_count(in): the most decisions to take
  *
  * Note: A decision that fails goes back on the queue for the retry lane, and the next one is delivered.
+ *       Once the server stops the daemons, no more decisions are taken: destroy_daemon () waits for the run to end,
+ *       and a run of the retry lane would otherwise try every queued decision of an unresponsive participant, each
+ *       until its connect or request timeout. The decisions left on the queue are settled by
+ *       dblink_2pc_daemon_stop (), and the next server start delivers them from _db_global_tran.
  */
 static int
 dblink_2pc_daemon_deliver (cubthread::entry & thread_ref, int lane, int max_count)
@@ -509,7 +516,7 @@ dblink_2pc_daemon_deliver (cubthread::entry & thread_ref, int lane, int max_coun
 	      (size_t) max_count * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
     }
 
-  while (num_taken < max_count && dblink_2pc_daemon_dequeue (&e, lane))
+  while (num_taken < max_count && !dblink_2pc_Daemon_stopping && dblink_2pc_daemon_dequeue (&e, lane))
     {
       num_taken++;
 
@@ -1017,6 +1024,7 @@ REGISTER_DAEMON (dblink_2pc_daemon);
 void
 dblink_2pc_daemon_init (void)
 {
+  dblink_2pc_Daemon_stopping = false;
   global_tran_queue_head = 0;
   global_tran_queue_tail = 0;
   global_tran_queue_count = 0;
@@ -1076,6 +1084,8 @@ void
 dblink_2pc_daemon_stop (void)
 {
   int i, lane;
+
+  dblink_2pc_Daemon_stopping = true;
 
   for (lane = 0; lane < DBLINK_2PC_LANE_COUNT; lane++)
     {
