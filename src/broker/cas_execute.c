@@ -68,6 +68,7 @@
 #include "trigger_manager.h"
 #include "system_parameter.h"
 #include "schema_manager.h"
+#include "locator_cl.h"
 #include "object_representation.h"
 #include "connection_cl.h"
 #include "db_set_function.h"
@@ -4584,6 +4585,8 @@ ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf)
   char attr_type;
   DB_VALUE *attr_val = NULL;
   DB_OTMPL *otmpl;
+  INT64 *upload_tokens = NULL;
+  int upload_count = 0, i;
 
   net_arg_get_dbobject (&obj, argv[0]);
   err_code = ux_check_object (obj, net_buf);
@@ -4594,6 +4597,13 @@ ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf)
 
   argc--;
   argv++;
+
+  upload_tokens = (INT64 *) MALLOC (sizeof (INT64) * (argc / 3 + 1));
+  if (upload_tokens == NULL)
+    {
+      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+      goto oid_put_error;
+    }
 
   otmpl = dbt_edit_object (obj);
   if (otmpl == NULL)
@@ -4622,6 +4632,12 @@ ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf)
 	  goto oid_put_error;
 	}
 
+      upload_tokens[upload_count] = internal_lob_upload_token (attr_val);
+      if (upload_tokens[upload_count] > 0)
+	{
+	  upload_count++;
+	}
+
       err_code = dbt_put (otmpl, attr_name, attr_val);
       if (err_code < 0)
 	{
@@ -4643,12 +4659,29 @@ ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf)
       goto oid_put_error;
     }
 
+  if (upload_count > 0)
+    {
+      /* no statement owns these uploads: the server takes them with the row now, and they can go */
+      err_code = locator_flush_instance (obj);
+      if (err_code < 0)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  goto oid_put_error;
+	}
+      for (i = 0; i < upload_count; i++)
+	{
+	  hm_internal_lob_upload_release (upload_tokens[i]);
+	}
+    }
+  FREE_MEM (upload_tokens);
+
   net_buf_cp_int (net_buf, 0, NULL);
 
   obj = NULL;
   return 0;
 
 oid_put_error:
+  FREE_MEM (upload_tokens);
   NET_BUF_ERR_SET (net_buf);
   errors_in_transaction++;
   obj = NULL;
