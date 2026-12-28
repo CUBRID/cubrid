@@ -1065,7 +1065,8 @@ using HEAP_OOS_REFERENCE_SMALL_VECTOR = oos_small_vector<HEAP_OOS_REFERENCE, 8>;
 extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_VECTOR & oos_refs);
 /* *INDENT-OFF* */
 extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_SMALL_VECTOR & oos_refs);
-/* The same references with the kind each stub holds (CLOB, BLOB or ordinary OOS) and its length. */
+/* The same references with the kind each stub holds (CLOB, BLOB or ordinary OOS) and its length; errors are reported
+ * as by heap_recdes_get_oos_refs. */
 /* skip_pending_stubs: the record is prepared, not finalized; its deferred values are left out. */
 extern int heap_recdes_get_oos_references (THREAD_ENTRY * thread_p, const RECDES * record,
 					   HEAP_OOS_REFERENCE_VECTOR & oos_references, bool skip_pending_stubs = false);

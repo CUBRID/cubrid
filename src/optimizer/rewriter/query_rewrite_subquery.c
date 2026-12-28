@@ -213,6 +213,12 @@ qo_is_unnestable_subquery (PARSER_CONTEXT * parser, PT_NODE * subq, PT_HINT_ENUM
       return false;
     }
 
+  /* RANDOM () or a serial gives another value for each evaluation, and the ON is evaluated for each pair of rows */
+  if (!pt_is_result_reuse_safe (parser, subq))
+    {
+      return false;
+    }
+
   return true;
 }
 
@@ -454,6 +460,12 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
 	  return false;
 	}
 
+      /* the nested subquery compares one value of the lhs per outer row; the ON would compute it for each inner row */
+      if (!pt_is_result_reuse_safe (parser, lhs))
+	{
+	  return false;
+	}
+
       /* ANTI JOIN keeps a row whose key is NULL where NOT IN drops it, and NOT IN drops every row once the
        * subquery returns a NULL; the caller adds a WHERE guard for each side that may be NULL
        * (qo_make_not_in_null_guards ()).  The item side reads the subquery's own WHERE: the synthesized
@@ -464,12 +476,8 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
 							node->info.query.q.select.where);
 	  info->item_nullable = !qo_operand_is_non_null (parser, item, inner_spec, subq->info.query.q.select.where);
 
-	  /* a guard evaluates a copy of the subquery once per query and the lhs once more: a correlated subquery would
-	   * answer per outer row, and a random value, serial or nondeterministic stored function could differ from the
-	   * one the join compares */
-	  if ((info->lhs_nullable || info->item_nullable)
-	      && (subq->info.query.correlation_level != 0 || !pt_is_result_reuse_safe (parser, subq)
-		  || !pt_is_result_reuse_safe (parser, lhs)))
+	  /* a guard evaluates a copy of the subquery once per query: a correlated subquery would answer per outer row */
+	  if ((info->lhs_nullable || info->item_nullable) && subq->info.query.correlation_level != 0)
 	    {
 	      return false;
 	    }

@@ -4674,6 +4674,7 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
   int classrepr_cacheindex = -1;
   BTREE_SEARCH ret;
   bool values_read = false;
+  bool has_fk = false, is_key_assigned = false;
   OID pk_root_oid;
 
   db_make_null (&dbvalue);
@@ -4681,10 +4682,34 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 
   aligned_buf = PTR_ALIGN (buf, MAX_ALIGNMENT);
 
-  num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &index_attrinfo, &idx_info);
+  /* Look before the attribute information of the indexes is made for this row: most classes have no foreign key, and an
+   * UPDATE that assigns neither a foreign key nor the primary key has nothing to check (see the loop below) */
+  classrepr = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &classrepr_cacheindex);
+  if (classrepr == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+  for (i = 0; i < classrepr->n_indexes; i++)
+    {
+      index = &classrepr->indexes[i];
+      if (index->type == BTREE_FOREIGN_KEY || index->type == BTREE_PRIMARY_KEY)
+	{
+	  has_fk = has_fk || index->type == BTREE_FOREIGN_KEY;
+	  is_key_assigned = is_key_assigned || locator_index_has_attr (index, att_id, n_att_id);
+	}
+    }
+  heap_classrepr_free_and_init (classrepr, &classrepr_cacheindex);
+  if (!has_fk || !is_key_assigned)
+    {
+      return NO_ERROR;
+    }
 
+  num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &index_attrinfo, &idx_info);
   if (num_found <= 0)
     {
+      /* a foreign key has a column to read, so this is a failure: the row cannot pass unchecked */
+      ASSERT_ERROR_AND_SET (error_code);
       return error_code;
     }
 
@@ -8834,8 +8859,8 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 
 	      if (moved_area != NULL)
 		{
-		  /* The chains this statement built in class_oid's LOB file (the partitioned root for a server-side
-		   * UPDATE) now have copies in the destination; drop them, as no row can lead vacuum to them. */
+		  /* The chains this statement built in the LOB file of class_oid, the partition the row leaves, now
+		   * have copies in the destination; drop them, as no row can lead vacuum to them. */
 		  error_code = locator_delete_moved_internal_lob_intermediates (thread_p, class_oid, hfid, oid, recdes,
 										local_scan_cache, pending != NULL);
 		  if (error_code != NO_ERROR)
@@ -11025,8 +11050,11 @@ xlocator_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, int num_ignor
 	    else if (resolved_area != NULL && thread_p->internal_lob_adopts_locators
 		     && heap_recdes_contains_oos (&resolved_recdes))
 	      {
-		/* standalone loaddb drops a row whose insert it ignores; the chains it adopted go with it */
+		/* standalone loaddb drops a row whose insert it ignores; the chains it adopted go with it. A failure to
+		 * collect them must not replace the insert error. */
+		er_stack_push ();
 		(void) heap_recdes_get_oos_references (thread_p, &resolved_recdes, orphan_refs);
+		er_stack_pop ();
 		COPY_OID (&orphan_class_oid, &lob_class_oid);
 	      }
 	  }
@@ -11478,7 +11506,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
       /* *INDENT-ON* */
 
       /* LC_FLUSH_UPDATE falls through into this case, and an update's attr_info holds only the assigned columns,
-       * so the partition key need not be there.  An update already runs with the row's own partition as its class. */
+       * so the partition key need not be there. */
       if (LC_IS_FLUSH_INSERT (operation) && pruning_type != DB_NOT_PARTITIONED_CLASS)
 	{
 	  /* The preparation below stores Internal LOB values in the files of attr_info's class (OOS values wait for the
@@ -11503,6 +11531,22 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	    }
 
 	  pending->set_internal_lob_class (part_class_oid);
+	}
+      else if (attr_info->last_classrepr->has_internal_lob && pruning_type != DB_NOT_PARTITIONED_CLASS
+	       && pcontext != NULL && OID_EQ (&class_oid, &pcontext->root_oid))
+	{
+	  /* An UPDATE runs with the row's own partition as its class, but ODKU on the partitioned table comes with the
+	   * root. Store the Internal LOB values where an UPDATE does: in the partition that holds the row. If the row
+	   * moves to another partition, locator_update_force () copies them there and drops these. */
+	  OID row_class_oid;
+
+	  if (heap_get_class_oid (thread_p, oid, &row_class_oid) != S_SUCCESS)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      break;
+	    }
+
+	  pending->set_internal_lob_class (row_class_oid);
 	}
 
       /* *INDENT-OFF* */

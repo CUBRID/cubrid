@@ -621,6 +621,8 @@ extern "C"
   extern bool pt_is_orderby_for_upper_bound (PT_NODE * orderby_for);
   extern bool pt_has_orderby_for_with_predicate (PARSER_CONTEXT * parser, PT_NODE * node);
   extern void pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern const char *pt_external_lob_function_name (const char *name, int length);
+  extern char *pt_text_with_external_lob_names (PARSER_CONTEXT * parser, const char *text);
   extern char *pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char *buffer,
 					   int buffer_base, int start, int end, bool resolved);
   extern bool pt_trigger_text_is_update_object (const char *text);
@@ -674,6 +676,7 @@ extern "C"
 
   extern PT_NODE *pt_limit_to_numbering_expr (PARSER_CONTEXT * parser, PT_NODE * limit, PT_OP_TYPE num_op,
 					      bool is_gby_num);
+  extern void pt_rewrite_select_limit (PARSER_CONTEXT * parser, PT_NODE * node);
   extern void pt_cast_limit_string_operands (PARSER_CONTEXT * parser, PT_NODE * limit);
   extern bool pt_cast_limit_rewritten_sum (PARSER_CONTEXT * parser, PT_NODE * sum);
   extern PT_NODE *pt_rewrite_to_auto_param (PARSER_CONTEXT * parser, PT_NODE * value);

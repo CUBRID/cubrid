@@ -157,6 +157,7 @@ struct hl_mspace_s
   void *base;
   size_t base_size;
   MMAP_TRACE_H header;
+  bool in_area;			/* made in the caller's memory (hl_register_lea_heap_in ()) */
 };
 
 /* Memory layout of HL_MSPACE
@@ -205,7 +206,23 @@ munmap_is_to_be_called (void *m, void *ptr, MMAP_TRACE_H * h)
 }
 
 /* EXPORTED FUNCTIONS */
-#define LEA_HEAP_BASE_SIZE (64U*1024U)
+/*
+ * hl_init_lea_heap - make a lea heap in LEA_HEAP_BASE_SIZE bytes
+ *    return: heap handle, 0 on failure
+ *    hms(in): the memory
+ *    in_area(in): the memory is the caller's
+ */
+static UINTPTR
+hl_init_lea_heap (HL_MSPACE * hms, bool in_area)
+{
+  hms->base = (char *) hms + ((sizeof (*hms) + 7U) & ~7U);
+  hms->base_size = LEA_HEAP_BASE_SIZE - (size_t) ((char *) hms->base - (char *) hms);
+  hms->in_area = in_area;
+  MMAP_TRACE_H_INIT (&hms->header, NULL);
+
+  hms->ms = (mstate) create_mspace_with_base (hms->base, hms->base_size, 0);
+  return hms->ms != NULL ? (UINTPTR) hms : 0;
+}
 
 /*
  * hl_register_lea_heap - register new lea heap instance
@@ -230,19 +247,30 @@ hl_register_lea_heap (void)
 	  return 0;
 	}
 
-      hms->base = (char *) hms + ((sizeof (*hms) + 7U) & ~7U);
-      hms->base_size = LEA_HEAP_BASE_SIZE - (size_t) ((char *) hms->base - (char *) hms);
-      MMAP_TRACE_H_INIT (&hms->header, NULL);
-
-      hms->ms = (mstate) create_mspace_with_base (hms->base, hms->base_size, 0);
-      if (hms->ms == NULL)
+      UINTPTR heap_id = hl_init_lea_heap (hms, false);
+      if (heap_id == 0)
 	{
 	  free (hms);
-	  return 0;
 	}
-
-      return ((UINTPTR) hms);
+      return heap_id;
     }
+}
+
+/*
+ * hl_register_lea_heap_in - register new lea heap instance in memory of the caller
+ *    return: heap handle
+ *    area(in): LEA_HEAP_BASE_SIZE bytes, aligned as malloc () aligns, freed by the caller after hl_unregister_lea_heap ()
+ */
+UINTPTR
+hl_register_lea_heap_in (void *area)
+{
+#if !defined (NDEBUG)
+  if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
+    {
+      return MOCK_LEA_HEAP_ID;
+    }
+#endif /* !NDEBUG */
+  return hl_init_lea_heap ((HL_MSPACE *) area, true);
 }
 
 /*
@@ -313,7 +341,10 @@ hl_unregister_lea_heap (UINTPTR heap_id)
       if (hms != NULL)
 	{
 	  destroy_mspace_internal (hms);
-	  free (hms);
+	  if (!hms->in_area)
+	    {
+	      free (hms);
+	    }
 	}
     }
 }
