@@ -1813,6 +1813,11 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       db_session_set_xasl_cache_pinned (session, true, false);
     }
 
+  if (flag & CCI_PREPARE_QUERY_INFO)
+    {
+      db_session_set_plan_info_requested (session, true);
+    }
+
   stmt_id = db_compile_statement (session);
 prepare_compiled:
   if (session->statements && session->statements[0])
@@ -2230,6 +2235,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	{
 	  cas_log_query_info_init (srv_handle->id, flag & CCI_EXEC_ONLY_QUERY_PLAN);
 	  srv_handle->query_info_flag = TRUE;
+	  db_session_set_plan_info_requested (session, true);
 	}
 
       if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
@@ -12859,6 +12865,7 @@ compile_original_with_values (T_SRV_HANDLE * srv_handle, int num_bind, DB_VALUE 
       db_session_set_xasl_cache_pinned (session, true, false);
     }
   db_session_set_return_generated_keys (session, (flag & CCI_EXEC_RETURN_GENERATED_KEYS) != 0);
+  db_session_set_plan_info_requested (session, srv_handle->query_info_flag == TRUE);
 
   stmt_id = set_host_variables (session, num_bind, value_list);
   if (stmt_id != NO_ERROR)
