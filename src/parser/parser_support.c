@@ -6383,7 +6383,7 @@ pt_assign_host_var_positions (PARSER_CONTEXT * parser, PT_NODE * statement, PT_N
 {
   PT_HOST_VAR_POSITION_WALK walk;
 
-  /* the semantic compilation of PL static SQL only prints the text again: its execution binds and derives */
+  /* the semantic compilation of PL static SQL only makes its text from the original: its execution binds and derives */
   if (statement == NULL || parser->host_var_count <= 0 || parser->host_variables == NULL
       || parser->host_var_expected_domains == NULL || pt_has_error (parser) || parser->flag.is_parsing_static_sql)
     {
