@@ -144,7 +144,6 @@ static THREAD_ENTRY *enter_server (void);
 static void exit_server_no_thread_entry (void);
 static void exit_server (const THREAD_ENTRY & thread_ref);
 #endif // SERVER_MODE
-static int is_top_level_class (MOBJ mobj);
 
 #if defined (SA_MODE)
 //
