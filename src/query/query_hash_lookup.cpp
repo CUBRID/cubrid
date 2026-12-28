@@ -52,6 +52,7 @@
 #include "runtime_memory.h"
 #include "system_parameter.h"
 #include "thread_manager.hpp"
+#include "work_memory.h"
 #include "xasl.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -66,6 +67,7 @@ struct hash_lookup_table
   struct hjoin_ht *hash_table;	/* copies of the list's tuples (hjoin_lookup_create ()); NULL: the lookups read the list
 				 * (a comparison or a value the table cannot take, or a list too large for memory) */
   bool has_null_key;		/* the list holds a NULL, a key the hash table leaves out */
+  workmem_area_t wm_area;	/* the hash table's part of the work memory */
   rtmem_query_ctx_t *qctx;	/* holds the hash table's memory, attached while the table lives; NULL: no hash table was
 				 * tried */
 };
@@ -79,7 +81,7 @@ static bool hash_lookup_comparable (const DOMAIN_COMPARE *compare);
 static int hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_LIST_ID *list_id,
 				     const DOMAIN_COMPARE *compare);
 static int hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_ID *list_id,
-			      const DOMAIN_COMPARE *compare, UINT64 mem_limit);
+			      const DOMAIN_COMPARE *compare);
 static void hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table);
 
 /*
@@ -231,8 +233,8 @@ hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value,
  * Behavior:
  *   - The table gets a hash table only for a list whose pages fit in memory and a comparison hash_lookup_comparable ()
  *     takes. Without one the lookups read the list.
- *   - A build that fails reads the list too, as a hash join falls back to a simpler method. Only an interrupt is an
- *     error.
+ *   - A build that fails reads the list too, as a hash join falls back to a simpler method. Only an interrupt, or memory
+ *     refused to the statement, is an error.
  *
  * Steps:
  *   Step 1: allocate the table, with no hash table.
@@ -254,7 +256,7 @@ static int
 hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_LIST_ID *list_id,
 			  const DOMAIN_COMPARE *compare)
 {
-  const UINT64 mem_limit = (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+  UINT64 mem_limit = (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
   HASH_LOOKUP_TABLE *table;
   int error = NO_ERROR;
 
@@ -288,13 +290,26 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
   table->qctx = qmgr_get_query_ctx (thread_p, list_id->query_id);
   assert (table->qctx != NULL);
   rtmem_qctx_attach (table->qctx);
+  mem_limit = workmem_area_acquire (&table->wm_area, true, false, 0, (size_t) mem_limit,
+				    rtmem_heap_get_account (thread_p->private_heap_id));
 
   if (on_trace)
     {
       tsc_getticks (&start_tick);
     }
 
-  error = hash_lookup_build (thread_p, table, list_id, compare, mem_limit);
+  if ((UINT64) list_id->page_cnt * DB_PAGESIZE <= mem_limit)
+    {
+      error = hash_lookup_build (thread_p, table, list_id, compare);
+    }
+  if (table->hash_table != NULL)
+    {
+      workmem_area_finish_growth (&table->wm_area);
+    }
+  else
+    {
+      workmem_area_release (&table->wm_area);
+    }
 
   if (on_trace)
     {
@@ -320,6 +335,11 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
 	{
 	  return ER_INTERRUPTED;
 	}
+      if (rtmem_heap_must_fail (thread_p->private_heap_id))
+	{
+	  /* the statement was refused memory */
+	  return error;
+	}
 
       /* the lookups read the list */
       er_clear ();
@@ -335,12 +355,11 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
  *   table(in/out): the table, with no hash table yet
  *   list_id(in): the subquery's list
  *   compare(in): the comparison of the lookup that makes the table
- *   mem_limit(in): the memory the hash table may take
  *
  * Behavior:
  *   - The hash table keeps a copy of each tuple (hjoin_lookup_insert ()).
  *   - The list's NULLs are not in the hash table; has_null_key records them.
- *   - The table keeps no hash table when a value has no hash, the hash table outgrows mem_limit or the build fails.
+ *   - The table keeps no hash table when a value has no hash, the hash table outgrows its work memory or the build fails.
  *
  * Steps:
  *   Step 1: open a scan of the list and create the hash table.
@@ -349,7 +368,7 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
  */
 static int
 hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_ID *list_id,
-		   const DOMAIN_COMPARE *compare, UINT64 mem_limit)
+		   const DOMAIN_COMPARE *compare)
 {
   QFILE_LIST_SCAN_ID list_scan;
   QFILE_TUPLE_RECORD tuple_record = QFILE_TUPLE_RECORD_INITIALIZER;
@@ -406,7 +425,7 @@ hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_
 	  break;
 	}
 
-      fits = (hjoin_lookup_resident_bytes (table->hash_table) <= mem_limit);
+      fits = workmem_area_set_used (&table->wm_area, hjoin_lookup_resident_bytes (table->hash_table));
       if (!fits)
 	{
 	  break;
@@ -444,6 +463,7 @@ hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table)
     {
       hjoin_lookup_destroy (table->hash_table);
     }
+  workmem_area_release (&table->wm_area);
   rtmem_qctx_detach (table->qctx);
   free_and_init (table);
 }
