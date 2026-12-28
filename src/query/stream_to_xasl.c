@@ -7641,7 +7641,9 @@ stx_unpack_regu_variable_value (THREAD_ENTRY * thread_p, char *ptr, REGU_VARIABL
 
     case TYPE_DBVAL:
       ptr = stx_build_db_value (thread_p, ptr, &regu_var->value.dbval);
-      if (xasl_unpack_info_p->use_xasl_clone && !db_value_is_null (&regu_var->value.dbval))
+      /* with oracle_style_empty_string an empty string is NULL, but it can have a buffer to free */
+      if (xasl_unpack_info_p->use_xasl_clone
+	  && (!db_value_is_null (&regu_var->value.dbval) || regu_var->value.dbval.need_clear))
 	{
 	  REGU_VARIABLE_SET_FLAG (regu_var, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
 	}
