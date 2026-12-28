@@ -64,7 +64,7 @@ internal_lob_set_value_gone (void)
  * internal_lob_physical_bytes () - stored byte count of a value with this logical length.
  *   CLOB: logical length is already a byte count.  BLOB: it is a bit count.
  */
-static int
+int
 internal_lob_physical_bytes (DB_TYPE lob_type, DB_BIGINT logical_length, DB_BIGINT &payload_bytes)
 {
   if (logical_length < 0)

@@ -22,6 +22,9 @@
 //    log page buffer yet. A reader chasing a previous version reads the undo image from the staged node
 //    instead of forcing a drain first.
 //
+//    And the memory of the nodes: chunks that a thread cuts its nodes from, that whoever drains the prior list
+//    gives back, and that are used again once no reader can hold a node of them.
+//
 //    The protocol and its memory ordering are in log_prior_inflight.cpp.
 //
 
@@ -69,29 +72,90 @@ log_prior_inflight_is_registrable (const LOG_PRIOR_NODE *node)
   return LOG_IS_MVCC_OP_UNDO_RECORD_TYPE (node->log_header.type);
 }
 
-/* A registered node is freed by epoch reclamation, not by the drain. */
-inline bool
-log_prior_inflight_is_registered (const LOG_PRIOR_NODE *node)
-{
-  return node->inflight_holder != NULL;
-}
-
-/* Append path, before prior_lsa_mutex. Allocates the retirement holder a registrable node will need, so
- * that register () under the mutex has only the ring push left to do. Leaves the node unprepared when it
- * is not registrable, when the window is down, when the ring is already full, or on OOM - each of which
- * register () tolerates, and a reader that wants an unregistered node drains. */
-void log_prior_inflight_prepare (LOG_PRIOR_NODE *node);
-
-/* Append path, under prior_lsa_mutex. Registers what prepare () made ready; does nothing otherwise. */
+/* Append path, under prior_lsa_mutex. Leaves the node out when it is not registrable, when the window is down
+ * and when the ring is full: a reader that wants it drains. */
 void log_prior_inflight_register (const LOG_LSA &start_lsa, LOG_PRIOR_NODE *node);
 
-/* Drain, in the LSA order register () used. Only for a node log_prior_inflight_is_registered () holds for. */
-void log_prior_inflight_retire (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node);
+/* Drain, in the LSA order register () used, before the node is given back. Only for a node with is_inflight. */
+void log_prior_inflight_unlink (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node);
 
 /* Reader. Returns the staged node at lsa, pinned, or NULL. A non-NULL result must be unpinned with the
  * pin this filled in. */
 LOG_PRIOR_NODE *log_prior_inflight_pin_lookup (THREAD_ENTRY *thread_p, const LOG_LSA &lsa,
     LOG_PRIOR_INFLIGHT_PIN &pin);
 void log_prior_inflight_unpin (LOG_PRIOR_INFLIGHT_PIN &pin);
+
+/* Maps the chunks that let a thread go on when the system has no memory; before the first record. */
+int log_prior_pool_initialize ();
+
+/* A node with room for its data header, undo and redo, cut from the chunk the thread has open. Never refused by a memory
+ * limit: a rollback makes log records too. NULL with an error set only when no_memory lets it fail. With
+ * LOG_PRIOR_WAIT_OR_STOP the node is appended before the thread asks for another. */
+LOG_PRIOR_NODE *log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_header_length, int ulength,
+				      int rlength, log_prior_no_memory no_memory);
+
+/* Gives nodes back; neighbours of one chunk cost one atomic operation. A node may not be touched after add (). */
+class log_prior_node_batch
+{
+  public:
+    log_prior_node_batch () = default;
+    ~log_prior_node_batch ()
+    {
+      send ();
+    }
+    log_prior_node_batch (const log_prior_node_batch &) = delete;
+    log_prior_node_batch &operator= (const log_prior_node_batch &) = delete;
+
+    void add (const LOG_PRIOR_NODE *node)
+    {
+      if (node->chunk != m_chunk)
+	{
+	  send ();
+	  m_chunk = node->chunk;
+	}
+      m_count++;
+    }
+
+  private:
+    void send ();
+
+    log_prior_chunk *m_chunk = NULL;
+    int m_count = 0;
+};
+
+/* The chunks that a row of nodes takes at most, in the order of add (). */
+class log_prior_need
+{
+  public:
+    static constexpr int CLASSES = 17;
+
+    void add (int data_header_length, int ulength, int rlength);
+
+  private:
+    friend bool log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need);
+
+    size_t m_room = 0;
+    int m_chunks[CLASSES] = {};
+};
+
+/* Sets chunks aside for the records of a commit while the transaction can still roll back. This thread takes them when the
+ * system has no memory for another chunk; log_prior_reserve_record () does it for one large record. false with an error
+ * set, and nothing set aside, when it has none now. keep_one leaves a single chunk of the common size with the
+ * thread, so that a short commit does not visit the pool. */
+bool log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need);
+void log_prior_release_reserve (THREAD_ENTRY *thread_p, bool keep_one);
+
+/* Memory of one owner in chunks of the same pool, given back as a whole. NULL with an error set without memory. */
+char *log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size);
+void log_prior_chunk_list_free (log_prior_chunk *&list);
+
+/* The thread cuts no more nodes from its open chunk, if it has one. */
+void log_prior_chunk_close (log_prior_chunk *&chunk);
+
+/* Once a second: unmaps the free chunks that no thread needed since the last call, all of them near the memory limit. */
+void log_prior_pool_trim ();
+
+/* Bytes of the chunks in use, and of the free ones. */
+size_t log_prior_pool_get_bytes (size_t &free_bytes);
 
 #endif // !_LOG_PRIOR_INFLIGHT_HPP_
