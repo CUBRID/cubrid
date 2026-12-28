@@ -83,13 +83,7 @@ make_static_sql_text (PARSER_CONTEXT *parser, const std::string &sql, std::strin
   /* an error of verifying the edited text is not an error of the static SQL: keep the error set before */
   er_stack_push ();
 
-  /* the text keeps the literals of the original: read them as the parser that compiled it did.
-   * assign the flags, not add to them: the text must be parsed as a normal statement, without
-   * PARSER_FOR_PLCSQL_STATIC_SQL */
-  const int saved_flags = g_open_buffer_control_flags;
-  g_open_buffer_control_flags = parser->flag.strings_have_no_escapes ? PARSER_STRINGS_HAVE_NO_ESCAPES : 0;
   DB_SESSION *session = db_open_buffer (text.c_str ());
-  g_open_buffer_control_flags = saved_flags;
   if (session != NULL)
     {
       /* the INTO clause must have been removed: a wrong one removed (e.g. INTO in a string literal) would leave it */
@@ -829,7 +823,7 @@ send:
 	er_clear ();
 	m_error_ctx.clear ();
 
-	error = handler->prepare_compile (s, m_static_sql_has_no_escapes);
+	error = handler->prepare_compile (s);
 	if (error == NO_ERROR && m_error_ctx.has_error () == false)
 	  {
 	    bool has_table_access;

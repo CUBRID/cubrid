@@ -1283,9 +1283,7 @@ db_open_buffer_local (const char *buffer)
 	  session->parser->flag.is_in_only_bind = 1;
 	}
 
-      session->statements =
-	parser_parse_string_with_escapes (session->parser, buffer,
-					  (g_open_buffer_control_flags & PARSER_STRINGS_HAVE_NO_ESCAPES) != 0);
+      session->statements = parser_parse_string_with_escapes (session->parser, buffer, false);
       if (session->statements)
 	{
 	  return initialize_session (session);
@@ -1327,9 +1325,7 @@ db_open_buffer_copy_local (const char *text, size_t len)
     {
       session->parser->flag.is_in_only_bind = 1;
     }
-  session->statements =
-    parser_parse_string_with_escapes (session->parser, copy,
-				      (g_open_buffer_control_flags & PARSER_STRINGS_HAVE_NO_ESCAPES) != 0);
+  session->statements = parser_parse_string_with_escapes (session->parser, copy, false);
   return session->statements != NULL ? initialize_session (session) : session;
 }
 
