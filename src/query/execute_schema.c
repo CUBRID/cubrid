@@ -5194,6 +5194,7 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
 	{
 	  free_and_init (ndv_info.attr_ndv);
 	}
+      stats_free_partition_ndv (&ndv_info);
       if (error != NO_ERROR)
 	{
 	  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
@@ -5770,7 +5771,11 @@ do_create_partition (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITION_ALTE
 
 	  parts->info.parts.name->info.name.db_object = newpci->obj;
 
-	  sm_set_class_collation (newpci->obj, smclass->collation_id);
+	  error = sm_set_class_collation (newpci->obj, smclass->collation_id);
+	  if (error != NO_ERROR)
+	    {
+	      goto end_create;
+	    }
 
 	  if (reuse_oid)
 	    {
@@ -6631,6 +6636,14 @@ adjust_partition_range (DB_OBJLIST * objs)
       new_range->class_obj = subs->op;
       new_range->min = db_value_copy (&minval);
       new_range->max = db_value_copy (&maxval);
+      if (new_range->min == NULL || new_range->max == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  db_value_free (new_range->min);
+	  db_value_free (new_range->max);
+	  free_and_init (new_range);
+	  break;
+	}
       new_range->next = NULL;
 
       if (ranges == NULL)
@@ -6665,7 +6678,7 @@ adjust_partition_range (DB_OBJLIST * objs)
 	}
     }
 
-  for (rfind = ranges, prev_range = NULL; rfind; rfind = rfind->next)
+  for (rfind = ranges, prev_range = NULL; rfind && error == NO_ERROR; rfind = rfind->next)
     {
       wrtval = NULL;
       if (prev_range == NULL)
@@ -6686,10 +6699,16 @@ adjust_partition_range (DB_OBJLIST * objs)
       if (wrtval != NULL)
 	{			/* adjust min value of range */
 	  dbc = set_create_sequence (0);
-	  if (dbc != NULL)
+	  if (dbc == NULL || set_add_element (dbc, wrtval) != NO_ERROR || set_add_element (dbc, rfind->max) != NO_ERROR)
 	    {
-	      set_add_element (dbc, wrtval);
-	      set_add_element (dbc, rfind->max);
+	      if (dbc != NULL)
+		{
+		  set_free (dbc);
+		}
+	      error = ER_FAILED;
+	    }
+	  else
+	    {
 	      db_make_sequence (&seqval, dbc);
 
 	      tmpl = dbt_edit_class (rfind->class_obj);
@@ -12138,7 +12157,6 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
   int error = NO_ERROR;
   const char **att_names = NULL;
   SM_CLASS_CONSTRAINT *c;
-  char *new_cons_name = NULL;
   SM_CONSTRAINT_INFO *index_save_info = NULL;
   DB_CONSTRAINT_TYPE constraint_type;
   int free_constraint = 0;
@@ -12167,7 +12185,6 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
 	}
 
       constraint_type = db_constraint_type (c);
-      new_cons_name = (char *) c->name;
 
       if (c->func_index_info || c->filter_predicate)
 	{
@@ -12209,7 +12226,7 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
 
       if (c->func_index_info || c->filter_predicate)
 	{
-	  error = sm_add_constraint (classmop, constraint_type, new_cons_name, att_names, index_save_info->asc_desc,
+	  error = sm_add_constraint (classmop, constraint_type, c->name, att_names, index_save_info->asc_desc,
 				     index_save_info->prefix_length, false, index_save_info->filter_predicate,
 				     index_save_info->func_index_info, index_save_info->comment,
 				     index_save_info->index_status);
@@ -12217,7 +12234,7 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
       else
 	{
 	  error =
-	    sm_add_constraint (classmop, constraint_type, new_cons_name, att_names, c->asc_desc, c->attrs_prefix_length,
+	    sm_add_constraint (classmop, constraint_type, c->name, att_names, c->asc_desc, c->attrs_prefix_length,
 			       false, c->filter_predicate, c->func_index_info, c->comment, c->index_status);
 	}
       if (error != NO_ERROR)
@@ -12226,11 +12243,6 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
 	}
 
       free_and_init (att_names);
-
-      if (new_cons_name != NULL && new_cons_name != c->name)
-	{
-	  free_and_init (new_cons_name);
-	}
 
       if (free_constraint)
 	{
@@ -12244,11 +12256,6 @@ do_copy_indexes (PARSER_CONTEXT * parser, MOP classmop, SM_CLASS * src_class)
 exit_on_error:
 
   free_and_init (att_names);
-
-  if (new_cons_name != NULL && new_cons_name != c->name)
-    {
-      free_and_init (new_cons_name);
-    }
 
   if (free_constraint)
     {
@@ -13059,7 +13066,7 @@ exit:
 
   if (error != NO_ERROR && tran_saved && error != ER_LK_UNILATERALLY_ABORTED)
     {
-      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_ATTR);
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_DEF_COLL);
     }
 
   return error;
@@ -16321,6 +16328,13 @@ exit:
 exit_on_coerce_error:
   if (pt_has_error (parser))
     {
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the value could be coerced */
+	  pt_report_to_ersys (parser, PT_SEMANTIC);
+	  error = er_errid ();
+	  goto exit;
+	}
       /* forget previous one to set the better error */
       pt_reset_error (parser);
     }
@@ -18762,6 +18776,7 @@ pt_node_to_partition_info (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * en
   char *query, *query_str = NULL, *p;
   DB_COLLECTION *dbc = NULL;
   size_t buf_size;
+  int error = NO_ERROR;
   SM_PARTITION *partition = NULL;
 
   partition = classobj_make_partition_info ();
@@ -18855,15 +18870,24 @@ pt_node_to_partition_info (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * en
 
       p = (char *) node->info.partition.keycol->info.name.original;
       db_make_varchar (&val, DB_MAX_IDENTIFIER_LENGTH, p, strlen (p), LANG_SYS_CODESET, LANG_SYS_COLLATION);
-      set_add_element (dbc, &val);
+      if (set_add_element (dbc, &val) != NO_ERROR)
+	{
+	  goto fail_return;
+	}
       if (node->info.partition.type == PT_PARTITION_HASH)
 	{
 	  hashsize = pt_value_to_db (parser, node->info.partition.hashsize);
-	  set_add_element (dbc, hashsize);
+	  if (set_add_element (dbc, hashsize) != NO_ERROR)
+	    {
+	      goto fail_return;
+	    }
 	}
       else
 	{
-	  set_add_element (dbc, minval);
+	  if (set_add_element (dbc, minval) != NO_ERROR)
+	    {
+	      goto fail_return;
+	    }
 	}
 
       /* Now compile the partition expression and add it to the end of the collection */
@@ -18879,13 +18903,17 @@ pt_node_to_partition_info (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * en
 	}
       db_make_varchar (&expr, part_expr->expr_stream_size, part_expr->expr_stream, part_expr->expr_stream_size,
 		       LANG_SYS_CODESET, LANG_SYS_COLLATION);
-      set_add_element (dbc, &expr);
+      error = set_add_element (dbc, &expr);
 
       /* Notice that we're not calling pr_clear_value on expr here because memory allocated for expr_stream is
        * deallocated by 'sm_free_function_index_info' */
       sm_free_function_index_info (part_expr);
       db_ws_free (part_expr);
       part_expr = NULL;
+      if (error != NO_ERROR)
+	{
+	  goto fail_return;
+	}
     }
   else
     {
@@ -18894,17 +18922,26 @@ pt_node_to_partition_info (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * en
 	  if (minval == NULL)
 	    {
 	      db_make_null (&val);
-	      set_add_element (dbc, &val);
+	      if (set_add_element (dbc, &val) != NO_ERROR)
+		{
+		  goto fail_return;
+		}
 	    }
 	  else
 	    {
-	      set_add_element (dbc, minval);
+	      if (set_add_element (dbc, minval) != NO_ERROR)
+		{
+		  goto fail_return;
+		}
 	    }
 	}
       if (node->info.parts.values == NULL)
 	{			/* RANGE-MAXVALUE */
 	  db_make_null (&val);
-	  set_add_element (dbc, &val);
+	  if (set_add_element (dbc, &val) != NO_ERROR)
+	    {
+	      goto fail_return;
+	    }
 	}
       else
 	{
@@ -18915,12 +18952,19 @@ pt_node_to_partition_info (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * en
 		{
 		  goto fail_return;
 		}
-	      set_add_element (dbc, ptval);
+	      if (set_add_element (dbc, ptval) != NO_ERROR)
+		{
+		  goto fail_return;
+		}
 	    }
 	}
     }
 
   partition->values = db_seq_copy (dbc);
+  if (partition->values == NULL)
+    {
+      goto fail_return;
+    }
 
   if (node->node_type != PT_PARTITION)
     {

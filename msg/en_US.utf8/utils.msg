@@ -562,6 +562,7 @@ $set 13 MSGCAT_UTIL_SET_UNLOADDB
 51 Maximum length of user name is %1$d bytes.\n
 52 Class %1$s not found.\n
 53 A row of class %1$s is %2$lld bytes, which is over the %3$lld bytes a row of the binary format can hold. Unload the class without --data-format.\n
+54 warning: the priority of trigger %1$s is infinity, which CREATE TRIGGER cannot express. It is unloaded as %2$.17g.\n
 60 \
 unloaddb: Export objects and schemas from the database.\n\
 usage: %1$s unloaddb [OPTION] database-name\n\
