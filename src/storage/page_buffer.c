@@ -457,6 +457,7 @@ struct pgbuf_holder
   PGBUF_HOLDER *thrd_link;	/* the next BCB holder entry in the BCB holder list of thread */
   PGBUF_HOLDER *next_holder;	/* free BCB holder list of thread */
   PGBUF_HOLDER_STAT perf_stat;
+  bool is_new_page;		/* the thread allocated the page and has held it since */
 #if !defined(NDEBUG)
   char fixed_at[64 * 1024];
   int fixed_at_size;
@@ -2629,6 +2630,7 @@ try_again:
       assert (request_mode == PGBUF_LATCH_WRITE);
       CAST_BFPTR_TO_PGPTR (pgptr, bufptr);
       pgbuf_clear_page_contents (pgptr);
+      pgbuf_find_thrd_holder (thread_p, bufptr)->is_new_page = true;
     }
 
   /* In case of NO_ERROR, bufptr->mutex has been released. */
@@ -5902,7 +5904,16 @@ pgbuf_set_lsa (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, const LOG_LSA * lsa_ptr)
 	    }
 
 	}
-      LSA_COPY (&bufptr->oldest_unflush_lsa, lsa_ptr);
+
+      /* A flush that started before we latched the page may still be writing it. If the write fails, the flush gives an
+       * older LSA back to the bcb under the bcb mutex (see pgbuf_bcb_flush_with_wal). Check again under the mutex, so
+       * that we do not replace that LSA. */
+      PGBUF_BCB_LOCK (bufptr);
+      if (LSA_ISNULL (&bufptr->oldest_unflush_lsa))
+	{
+	  LSA_COPY (&bufptr->oldest_unflush_lsa, lsa_ptr);
+	}
+      PGBUF_BCB_UNLOCK (bufptr);
     }
 
 #if defined (NDEBUG)
@@ -7021,6 +7032,7 @@ pgbuf_allocate_thrd_holder_entry (THREAD_ENTRY * thread_p)
     }
 
   holder->next_holder = NULL;	/* disconnect from free BCB holder list */
+  holder->is_new_page = false;
 
   /* connect the BCB holder entry at the head of thread's holder list */
   holder->thrd_link = thrd_holder_info->thrd_hold_list;
@@ -16638,6 +16650,30 @@ pgbuf_consistent_str (int consistent)
 }
 
 /*
+ * pgbuf_has_only_own_new_pages () - whether no other thread can wait for a page this thread holds
+ *
+ * True when it holds none, or only pages of temporary files that it allocated and has not let go since: the last page of
+ * the list it writes. No other thread knows such a page yet, and a flush passes by a page latched for writing. A page of a
+ * temporary file that is read may belong to a cached result, which other sessions read too.
+ */
+bool
+pgbuf_has_only_own_new_pages (THREAD_ENTRY * thread_p)
+{
+  if (thread_p->m_holder_anchor == NULL)
+    {
+      return true;
+    }
+  for (PGBUF_HOLDER * holder = thread_p->m_holder_anchor->thrd_hold_list; holder != NULL; holder = holder->thrd_link)
+    {
+      if (!holder->is_new_page || !pgbuf_is_temporary_volume (holder->bufptr->vpid.volid))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
  * pgbuf_get_fix_count () - Get page fix count.
  *
  * return     : Fix count.
@@ -19351,3 +19387,48 @@ exit_on_error:
 
   return error;
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED) && defined (SERVER_MODE)
+/*
+ * bridge_pgbuf_flush_unlatched_page () - flush a page as the page flush thread does: without a latch on it
+ *
+ * return        : error code of the flush
+ * thread_p (in) : thread entry
+ * pgptr (in)    : page that the caller does not hold and that is known to stay in the buffer
+ */
+int
+bridge_pgbuf_flush_unlatched_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
+{
+  PGBUF_BCB *bufptr;
+  bool is_bcb_locked;
+  int error;
+
+  CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
+  PGBUF_BCB_LOCK (bufptr);
+  error = pgbuf_bcb_flush_with_wal (thread_p, bufptr, false, &is_bcb_locked);
+  if (is_bcb_locked)
+    {
+      PGBUF_BCB_UNLOCK (bufptr);
+    }
+  return error;
+}
+
+/*
+ * bridge_pgbuf_get_oldest_unflush_lsa () - get the LSA of the oldest change of a page that is not on disk
+ *
+ * return     : oldest_unflush_lsa of the page
+ * pgptr (in) : page that is known to stay in the buffer
+ */
+LOG_LSA
+bridge_pgbuf_get_oldest_unflush_lsa (PAGE_PTR pgptr)
+{
+  PGBUF_BCB *bufptr;
+  LOG_LSA lsa;
+
+  CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
+  PGBUF_BCB_LOCK (bufptr);
+  LSA_COPY (&lsa, &bufptr->oldest_unflush_lsa);
+  PGBUF_BCB_UNLOCK (bufptr);
+  return lsa;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED && SERVER_MODE */
