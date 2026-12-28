@@ -30,7 +30,10 @@
 void string_buffer::add_bytes (size_t len, const char *bytes)
 {
   assert (bytes != NULL);
-  m_ext_block.extend_to (m_len + len + 2);
+  if (!reserve (m_len + len + 2))
+    {
+      return;
+    }
   memcpy (m_ext_block.get_ptr () + m_len, bytes, len);
   m_len += len;
   m_ext_block.get_ptr ()[m_len] = '\0';

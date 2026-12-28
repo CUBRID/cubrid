@@ -24,7 +24,15 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
+
+/* the one function that db_rapidjson.hpp takes from the engine */
+void
+json_throw_no_memory (size_t)
+{
+  throw std::bad_alloc ();
+}
 
 namespace
 {
