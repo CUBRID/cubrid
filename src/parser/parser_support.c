@@ -17745,13 +17745,15 @@ pt_trigger_text_is_update_object (const char *text)
  *
  * Note: an INSERT on a view is printed before view translation. The translated tree does not always print as a
  *	 statement that compiles again (the assignments of an ON DUPLICATE KEY UPDATE still name the view), and the
- *	 DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
+ *	 DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text. An INSERT ...
+ *	 SELECT with an ON DUPLICATE KEY UPDATE is printed before view translation too: the source columns its
+ *	 assignments read are added to the select list as hidden columns, which print as columns of the list.
  */
 void
 pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   unsigned int save_custom;
-  PT_NODE *entity;
+  PT_NODE *entity, *source;
 
   if (statement == NULL || statement->node_type != PT_INSERT || statement->info.insert.spec == NULL)
     {
@@ -17759,9 +17761,11 @@ pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   entity = statement->info.insert.spec->info.spec.entity_name;
+  source = pt_get_subquery_of_insert_select (statement);
   if (statement->info.insert.default_values != NULL
       || (entity != NULL && entity->node_type == PT_NAME && entity->info.name.db_object != NULL
-	  && db_is_vclass (entity->info.name.db_object) > 0))
+	  && (db_is_vclass (entity->info.name.db_object) > 0
+	      || (statement->info.insert.odku_assignments != NULL && source != NULL && PT_IS_SELECT (source)))))
     {
       save_custom = parser->custom_print;
       parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;
