@@ -5042,6 +5042,24 @@ histogram_bind_same_values (BIND_WATCH_STATE *ws, UINT64 value_hash)
   return false;
 }
 
+BIND_WATCH_STATE *
+histogram_bind_watch_state_alloc (PARSER_CONTEXT *parser)
+{
+  BIND_WATCH_STATE *ws = (BIND_WATCH_STATE *) parser_alloc (parser, sizeof (BIND_WATCH_STATE));
+
+  if (ws == NULL)
+    {
+      er_clear ();
+      return NULL;
+    }
+  memset (ws, 0, sizeof (BIND_WATCH_STATE));
+  ws->terms = -1;
+  ws->base_known = false;
+  ws->state = BIND_VARIANT_STATE_WATCH;
+  ws->cur_variant = -1;
+  return ws;
+}
+
 /*
  * histogram_bind_watch_check () - price the statement's predicates under the current bind
  *   values and compare each with the rows it was expected to scan when the plan was chosen:

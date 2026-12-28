@@ -283,29 +283,16 @@ static BIND_WATCH_STATE *
 db_stmt_bind_watch_state (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   BIND_WATCH_STATE **ws_p = db_stmt_bind_watch_ptr (statement);
-  BIND_WATCH_STATE *ws;
 
   if (ws_p == NULL)
     {
       return NULL;
     }
-  if (*ws_p != NULL)
+  if (*ws_p == NULL)
     {
-      return *ws_p;
+      *ws_p = histogram_bind_watch_state_alloc (parser);
     }
-  ws = (BIND_WATCH_STATE *) parser_alloc (parser, sizeof (BIND_WATCH_STATE));
-  if (ws == NULL)
-    {
-      er_clear ();
-      return NULL;
-    }
-  memset (ws, 0, sizeof (BIND_WATCH_STATE));
-  ws->terms = -1;
-  ws->base_known = false;
-  ws->state = BIND_VARIANT_STATE_WATCH;
-  ws->cur_variant = -1;
-  *ws_p = ws;
-  return ws;
+  return *ws_p;
 }
 
 /*
@@ -616,6 +603,7 @@ db_bind_variant_rebase (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
   int err, i;
 
   ws->base_known = false;
+  ws->dir_from_prepare = false;
   ws->state = BIND_VARIANT_STATE_WATCH;
   ws->n_records = 0;
   ws->cur_variant = -1;
@@ -687,8 +675,16 @@ db_bind_variant_choose (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (ws->state == BIND_VARIANT_STATE_DONE)
     {
       /* one plan, or nothing to choose by: the values are not looked at again, not even hashed */
+      if (ws->dir_from_prepare && ws->n_records > 0)
+	{
+	  /* the statement was prepared to the base entry, whose plan is not the one the query settled on:
+	   * every record reaches that one */
+	  ws->dir_from_prepare = false;
+	  return db_bind_variant_switch (parser, statement, ws, ws->records[0].variant, false);
+	}
       return NO_ERROR;
     }
+  ws->dir_from_prepare = false;
 
   value_hash = histogram_bind_value_hash (parser);
   if (histogram_bind_same_values (ws, value_hash) && ws->cur_variant >= 0)

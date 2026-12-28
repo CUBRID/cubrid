@@ -932,6 +932,7 @@ struct xasl_stream
   int buffer_size;
 
   struct xasl_stmt_info *stmt_info;	/* requested by prepare when not NULL (xasl_stream.hpp) */
+  struct bind_variant_directory *bind_dir;	/* requested by prepare when not NULL (bind_variant.h) */
 };
 
 #define XASL_STREAM_HEADER_PTR(stream) \

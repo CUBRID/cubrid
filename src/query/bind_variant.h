@@ -60,6 +60,11 @@
  * naming the same plans. Variant entries carry the base entry's creation time in their key, so a
  * new generation never reuses an old generation's plans.
  *
+ * The reply to a prepare that finds the base entry carries the directory, with the XASL_ID each
+ * variant was last cached under. A client that compiled the statement anew -- on a new connection,
+ * or because it left the statement cache -- then chooses its variant without asking for the
+ * directory and without preparing the variant (CBRD-29453).
+ *
  * A client learns that its generation is gone when it looks for an entry of it: the execution
  * fails to find the XASL_ID, or the variant it moves to is not in the cache. It then attaches to
  * the query's current base entry and chooses again (db_bind_variant_restart); if only that
@@ -81,6 +86,7 @@
 
 #include "cache_time.h"
 #include "sha1.h"
+#include "storage_common.h"
 
 /* predicates fingerprinted per statement, in tree order; a statement with more keeps the first
  * ones: the order is the same on every execution, so the comparison stays consistent */
@@ -185,6 +191,18 @@ struct bind_variant_reply
   int pending;			/* variants reserved but not registered yet */
   int n_records;
   BIND_VARIANT_RECORD records[BIND_VARIANT_MAX_COMPILES];
+};
+
+/* the directory as the reply to a prepare carries it */
+typedef struct bind_variant_directory BIND_VARIANT_DIRECTORY;
+struct bind_variant_directory
+{
+  bool found;			/* the query has a directory; nothing below is set otherwise */
+  int state;			/* BIND_VARIANT_STATE */
+  int plans;			/* distinct plans */
+  int n_records;
+  BIND_VARIANT_RECORD records[BIND_VARIANT_MAX_COMPILES];
+  XASL_ID variant_id[BIND_VARIANT_MAX_COMPILES];	/* per record: its variant's entry; null = not known */
 };
 
 #define OR_BIND_VARIANT_REQUEST_SIZE \

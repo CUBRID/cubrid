@@ -10312,6 +10312,97 @@ init_compile_context (PARSER_CONTEXT * parser)
 }
 
 /*
+ * do_bind_watch_ptr () - where a statement that can have plan variants keeps its bind-value state and variant key
+ * return	  : false for a statement type that has none
+ */
+static bool
+do_bind_watch_ptr (PT_NODE * statement, BIND_WATCH_STATE *** ws, const char **key)
+{
+  if (PT_IS_QUERY (statement))
+    {
+      *ws = &statement->info.query.bind_watch;
+      *key = statement->info.query.bind_variant_key;
+    }
+  else if (statement->node_type == PT_UPDATE)
+    {
+      *ws = &statement->info.update.bind_watch;
+      *key = statement->info.update.bind_variant_key;
+    }
+  else if (statement->node_type == PT_DELETE)
+    {
+      *ws = &statement->info.delete_.bind_watch;
+      *key = statement->info.delete_.bind_variant_key;
+    }
+  else
+    {
+      return false;
+    }
+  return true;
+}
+
+/*
+ * do_wants_bind_directory () - should the prepare of the statement bring the plan variants of the query with it?
+ * return	  : true for a statement with host variables that knows nothing of the variants yet
+ *
+ * A statement that already has a state got there by asking the server, or lost an entry of the generation it knew and
+ * starts over (db_bind_variant_rebase ()): it must not get back the XASL_ID that has just failed.
+ */
+static bool
+do_wants_bind_directory (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  BIND_WATCH_STATE **ws;
+  const char *key;
+
+  return (parser->host_var_count > 0 && prm_get_integer_value (PRM_ID_PLAN_CACHE_BIND_VARIANTS) > 0
+	  && do_bind_watch_ptr (statement, &ws, &key) && *ws == NULL && key == NULL);
+}
+
+/*
+ * do_keep_bind_directory () - give the statement the plan variants its prepare brought (bind_variant.h)
+ * parser (in)	  : parser context
+ * statement (in) : statement prepared to the base entry of its query
+ * xasl_id (in)	  : the base entry
+ * dir (in)	  : the directory
+ */
+static void
+do_keep_bind_directory (PARSER_CONTEXT * parser, PT_NODE * statement, const XASL_ID * xasl_id,
+			const BIND_VARIANT_DIRECTORY * dir)
+{
+  BIND_WATCH_STATE **ws_p, *ws;
+  const char *key;
+  int i, variant;
+
+  if (!dir->found || !do_bind_watch_ptr (statement, &ws_p, &key))
+    {
+      return;
+    }
+  ws = histogram_bind_watch_state_alloc (parser);
+  if (ws == NULL)
+    {
+      /* the first execution asks the server */
+      return;
+    }
+  ws->base_sha1 = xasl_id->sha1;
+  ws->base_time = xasl_id->time_stored;
+  ws->base_known = true;
+  ws->state = dir->state;
+  ws->plans = dir->plans;
+  ws->n_records = dir->n_records;
+  for (i = 0; i < dir->n_records; i++)
+    {
+      ws->records[i] = dir->records[i];
+      variant = dir->records[i].variant;
+      if (!XASL_ID_IS_NULL (&dir->variant_id[i]))
+	{
+	  XASL_ID_COPY (&ws->variant_id[variant], &dir->variant_id[i]);
+	  ws->id_known[variant] = true;
+	}
+    }
+  ws->dir_from_prepare = true;
+  *ws_p = ws;
+}
+
+/*
  * init_xasl_stream() - init XASL_STREAM
  *
  *   stream (in): initialized parameter
@@ -11005,6 +11096,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
       /* lives as long as stream: after an XASL cache miss, the second prepare_query () below sends the new plan
        * through the same stream, and qmgr_prepare_query () writes this header again (CBRD-27875) */
       XASL_NODE_HEADER xasl_header = { 0, 0 };
+      BIND_VARIANT_DIRECTORY bind_dir;
 
       contextp = &parser->context;
 
@@ -11188,6 +11280,8 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  if (statement->flag.recompile == 0)
 	    {
 	      stream.xasl_header = &xasl_header;
+	      bind_dir.found = false;
+	      stream.bind_dir = do_wants_bind_directory (parser, statement) ? &bind_dir : NULL;
 	      err = prepare_query (contextp, &stream);
 
 	      if (err != NO_ERROR)
@@ -11214,6 +11308,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 		{
 		  /* the cached plan passed target selection for bind-value plan variants */
 		  statement->flag.bind_watch_candidate = 1;
+		  do_keep_bind_directory (parser, statement, stream.xasl_id, &bind_dir);
 		}
 	    }
 
@@ -12945,6 +13040,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
       /* lives as long as stream: after an XASL cache miss, the second prepare_query () below sends the new plan
        * through the same stream, and qmgr_prepare_query () writes this header again (CBRD-27875) */
       XASL_NODE_HEADER xasl_header = { 0, 0 };
+      BIND_VARIANT_DIRECTORY bind_dir;
 
       contextp = &parser->context;
 
@@ -13087,6 +13183,8 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	  if (statement->flag.recompile == 0)
 	    {
 	      stream.xasl_header = &xasl_header;
+	      bind_dir.found = false;
+	      stream.bind_dir = do_wants_bind_directory (parser, statement) ? &bind_dir : NULL;
 	      err = prepare_query (contextp, &stream);
 	      if (err != NO_ERROR)
 		{
@@ -13112,6 +13210,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 		{
 		  /* the cached plan passed target selection for bind-value plan variants */
 		  statement->flag.bind_watch_candidate = 1;
+		  do_keep_bind_directory (parser, statement, stream.xasl_id, &bind_dir);
 		}
 	    }
 	  if (stream.xasl_id == NULL && err == NO_ERROR && contextp->recompile_xasl == false
@@ -17485,6 +17584,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   COMPILE_CONTEXT *contextp;
   XASL_STREAM stream;
   XASL_NODE_HEADER xasl_header = { 0, 0 };
+  BIND_VARIANT_DIRECTORY bind_dir;
 
   contextp = &parser->context;
 
@@ -17570,6 +17670,8 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (statement->flag.recompile == 0)
     {
       stream.xasl_header = &xasl_header;
+      bind_dir.found = false;
+      stream.bind_dir = do_wants_bind_directory (parser, statement) ? &bind_dir : NULL;
 
       err = prepare_query (contextp, &stream);
       if (err != NO_ERROR)
@@ -17622,6 +17724,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      /* the cached plan passed target selection for bind-value plan variants; record it so
 	       * the driver-neutral path chooses among the variants too */
 	      statement->flag.bind_watch_candidate = 1;
+	      do_keep_bind_directory (parser, statement, stream.xasl_id, &bind_dir);
 	    }
 	  statement->info.query.limit_opt_flags = stream.xasl_header->xasl_flag & XASL_LIMIT_OPT_FLAGS;
 	}

@@ -178,6 +178,7 @@ struct bind_watch_state
   /* the hash-text key of each variant of the generation, built once: a statement that moves
    * between variants on every execution would otherwise add a key to the parser arena each time */
   const char *variant_key[BIND_VARIANT_MAX_COMPILES];
+  bool dir_from_prepare;	/* the directory came with the prepare, and no execution has chosen from it yet */
   BIND_TERM_MEMO memo;
 };
 typedef struct bind_watch_state BIND_WATCH_STATE;
@@ -205,6 +206,9 @@ typedef struct bind_watch_state BIND_WATCH_STATE;
  * statement takes the answer of the plan it was prepared to last. Judged even when the
  * session has the feature off: the answer travels with the shared cached plan. */
 bool histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement);
+
+/* the bind-value state of a statement that has none yet, in the memory of parser; NULL when out of memory */
+BIND_WATCH_STATE *histogram_bind_watch_state_alloc (PARSER_CONTEXT *parser);
 
 /* the fingerprint of the statement under the values currently bound in parser.
  * return     : false when nothing in the statement can be priced by a histogram

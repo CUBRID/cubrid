@@ -1159,6 +1159,10 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
 		{
 		  xasl_stream_get_stmt_info (cache_entry_p->stream.buffer, *stream->stmt_info);
 		}
+	      if (stream->buffer == NULL && stream->bind_dir != NULL)
+		{
+		  xcache_get_bind_directory (cache_entry_p, stream->bind_dir);
+		}
 	      xcache_unfix (thread_p, cache_entry_p);
 	      goto exit_on_end;
 	    }
