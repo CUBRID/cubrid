@@ -31047,7 +31047,8 @@ pt_append_omitted_on_update_expr_assignments (PARSER_CONTEXT * parser, PT_NODE *
 	    }
 
 	  /* add attribute to default_expr_attrs list */
-	  new_lhs_of_assign = parser_new_node (parser, PT_NAME);
+	  /* copies: the tree of a prepared statement outlives the class, which a rollback takes out of the cache */
+	  new_lhs_of_assign = pt_name (parser, att->header.name);
 	  if (new_lhs_of_assign == NULL)
 	    {
 	      if (default_expr_attrs != NULL)
@@ -31057,8 +31058,7 @@ pt_append_omitted_on_update_expr_assignments (PARSER_CONTEXT * parser, PT_NODE *
 	      PT_INTERNAL_ERROR (parser, "allocate new node");
 	      return ER_FAILED;
 	    }
-	  new_lhs_of_assign->info.name.original = att->header.name;
-	  new_lhs_of_assign->info.name.resolved = cls->header.ch_name;
+	  new_lhs_of_assign->info.name.resolved = pt_append_string (parser, NULL, cls->header.ch_name);
 	  new_lhs_of_assign->info.name.spec_id = spec_id;
 
 	  PT_NODE *new_rhs_of_assign = pt_make_expression_default_expr (parser, NULL, att->on_update_default_expr);
