@@ -12477,6 +12477,25 @@ pt_for_update_prepare_query (PARSER_CONTEXT * parser, PT_NODE * query)
 }
 
 /*
+ * mq_find_row_count () - parser_walk_tree pre function: look for ROW_COUNT ()
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(out): bool, set to true when found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_find_row_count (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_ROW_COUNT))
+    {
+      *(bool *) arg = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
  * mq_translate() - expands each query against a view or virtual class
  *   return:
  *   parser(in):
@@ -12542,6 +12561,19 @@ mq_translate (PARSER_CONTEXT * parser, PT_NODE * volatile node)
       return_node->flag.cannot_prepare = 1;
     }
   parser->flag.view_has_sp_call |= save_view_has_sp_call;
+
+  /* the grammar marks a statement written with ROW_COUNT () not to be plan-cached, as each execution makes a plan with
+   * the count of its own; the text does not show the one a view brings in, wherever in the statement the view is */
+  if (return_node != NULL && parser->flag.expanded_vclass && !return_node->flag.cannot_prepare)
+    {
+      bool has_row_count = false;
+
+      (void) parser_walk_tree (parser, (PT_NODE *) return_node, mq_find_row_count, &has_row_count, NULL, NULL);
+      if (has_row_count)
+	{
+	  return_node->flag.cannot_prepare = 1;
+	}
+    }
 
   /* CBRD-27583: the rewrites are done; every session translating the text gets the same derived positions. The
    * compiled statement's are assigned by the walk its class prefetch makes next (pt_class_pre_fetch) */
