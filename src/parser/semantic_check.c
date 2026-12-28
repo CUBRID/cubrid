@@ -13045,15 +13045,22 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	    }
 	}
 
-      /* check for session variable assignments. pt_check_order_by () can move the select list into a derived table, which
-       * takes the flag set here */
+      /* check for session variable assignments: a loose index scan would skip rows that assign. pt_check_order_by () can move
+       * the clauses into a derived table, which takes the flag set here */
       {
+	PT_NODE *const clauses[] = {
+	  node->info.query.q.select.list, node->info.query.q.select.where, node->info.query.q.select.group_by,
+	  node->info.query.q.select.having, node->info.query.order_by
+	};
 	int arg[2];
 
 	arg[0] = PT_DEFINE_VARIABLE;	/* type */
 	arg[1] = 0;		/* found */
 
-	(void) parser_walk_tree (parser, node->info.query.q.select.list, pt_find_op_type_pre, arg, NULL, NULL);
+	for (size_t i = 0; i < DIM (clauses); i++)
+	  {
+	    (void) parser_walk_tree (parser, clauses[i], pt_find_op_type_pre, arg, NULL, NULL);
+	  }
 
 	if (arg[1])		/* an assignment was found */
 	  {
