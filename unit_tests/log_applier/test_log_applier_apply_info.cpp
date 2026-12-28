@@ -647,6 +647,87 @@ CATCH_TEST_CASE ("the skip past a cut goes on over a promotion of the source up 
   CATCH_CHECK (!la_Info.is_skipping_tail);
 }
 
+CATCH_TEST_CASE ("a restart the source had told before the cut does not end the skip", "[log_applier_apply_info]")
+{
+  char dir[] = "/tmp/cut_file_XXXXXX";
+  CATCH_REQUIRE (mkdtemp (dir) != NULL);
+  const std::string path = std::string (dir) + "/cut";
+
+  set_lost_source_with_cut (path);
+  strcpy (la_Info.log_path, dir);
+  la_Info.act_log.log_hdr->eof_lsa.store (LOG_LSA (100, 512));
+  const LOG_LSA cut_lsa (100, 8);
+  CATCH_REQUIRE (la_write_cut_lsa (&cut_lsa) == NO_ERROR);
+  la_Info.cut_active_seen = true;
+  CATCH_REQUIRE (la_save_cut_file () == NO_ERROR);
+
+  /* the source comes back and its eof moves, then the applier restarts: the eof at the cut is still known */
+  la_Info.act_log.log_hdr->eof_lsa.store (LOG_LSA (300, 8));
+  la_read_cut_lsa ();
+  CATCH_REQUIRE (la_Info.cut_lsa == cut_lsa);
+  la_Info.is_skipping_tail = true;
+
+  alignas (LOG_PAGE) char area[IO_MAX_PAGE_SIZE] = { 0 };
+  LOG_PAGE *page = (LOG_PAGE *) area;
+  page->hdr.logical_pageid = 100;
+
+  const auto skip_record = [&] (int offset, LOG_RECTYPE type)
+  {
+    la_Info.final_lsa = LOG_LSA (100, offset);
+    LOG_RECORD_HEADER *lrec = LOG_GET_LOG_RECORD_HEADER (page, &la_Info.final_lsa);
+    lrec->type = type;
+    lrec->forw_lsa = LOG_LSA (100, offset + 128);
+    ((LOG_REC_HA_SERVER_STATE *) (lrec + 1))->state = HA_SERVER_STATE_STANDBY;
+    return la_skip_tail_record (lrec, page);
+  };
+
+  CATCH_CHECK (skip_record (64, LOG_DUMMY_CRASH_RECOVERY) == LA_TAIL_SKIP);
+  CATCH_CHECK (la_Info.is_skipping_tail);
+  la_Info.is_skipping_tail = true;
+  CATCH_CHECK (skip_record (256, LOG_DUMMY_HA_SERVER_STATE) == LA_TAIL_SKIP);
+  CATCH_CHECK (la_Info.is_skipping_tail);
+
+  /* the restart after it was lost, at the eof it had told */
+  CATCH_CHECK (skip_record (512, LOG_DUMMY_CRASH_RECOVERY) == LA_TAIL_APPLY);
+  CATCH_CHECK (!la_Info.is_skipping_tail);
+
+  unlink (path.c_str ());
+  rmdir (dir);
+}
+
+CATCH_TEST_CASE ("the skip ends at the end of the log of a source that is standby", "[log_applier_apply_info]")
+{
+  set_lost_source_with_cut ("/nonexistent/cut");
+  strcpy (la_Info.log_path, "/nonexistent");
+  la_Info.cut_active_seen = true;
+  la_Info.is_skipping_tail = true;
+  la_Info.is_verdict_fresh = true;
+  la_Info.final_lsa = LOG_LSA (100, 64);
+  la_Info.act_log.log_hdr->eof_lsa.store (LOG_LSA (100, 64));
+  la_Info.act_log.log_hdr->ha_server_state = HA_SERVER_STATE_STANDBY;
+
+  alignas (LOG_PAGE) char area[IO_MAX_PAGE_SIZE] = { 0 };
+  LOG_PAGE *page = (LOG_PAGE *) area;
+  page->hdr.logical_pageid = 100;
+  LOG_RECORD_HEADER *lrec = LOG_GET_LOG_RECORD_HEADER (page, &la_Info.final_lsa);
+  lrec->type = LOG_END_OF_LOG;
+
+  /* more of its log is still to come */
+  CATCH_CHECK (la_skip_tail_record (lrec, page) == LA_TAIL_APPLY);
+  CATCH_CHECK (la_Info.is_skipping_tail);
+
+  /* a split-brain does not end as a skip */
+  la_Info.act_log.log_hdr->ha_file_status = LOG_HA_FILESTAT_SYNCHRONIZED;
+  la_Info.verdict.flags = HB_VERDICT_VALID_PROMOTION | HB_VERDICT_OTHER_MASTER_HEARD;
+  CATCH_CHECK (la_skip_tail_record (lrec, page) == LA_TAIL_APPLY);
+  CATCH_CHECK (la_Info.is_skipping_tail);
+
+  la_Info.verdict.flags = HB_VERDICT_VALID_PROMOTION;
+  CATCH_CHECK (la_skip_tail_record (lrec, page) == LA_TAIL_APPLY);
+  CATCH_CHECK (!la_Info.is_skipping_tail);
+  CATCH_CHECK (la_Info.cut_end_lsa == LOG_LSA (100, 64));
+}
+
 CATCH_TEST_CASE ("the notice of a forced promotion tells what becomes of the log not received",
 		 "[log_applier_apply_info]")
 {

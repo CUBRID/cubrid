@@ -455,6 +455,7 @@ struct la_info
   INT64 last_wait_warning_time;
   INT64 lost_connected_since;	/* since when the source is declared lost while its log is still received */
   LOG_LSA cut_lsa;		/* where the applier reported done on the received log of a lost source */
+  LOG_LSA cut_source_eof_lsa;	/* the eof of the source in the copied log header at the cut */
   HB_EPOCH cut_epoch;		/* the promotion of the local node in which cub_master declared the source lost */
   bool cut_active_seen;		/* the local server has been seen active since the cut */
   bool cut_done_sent;		/* done may have reached the local server at the cut: kept before it is reported */
@@ -977,6 +978,7 @@ static void la_init (const char *log_path, const int max_mem_size);
 
 static int la_check_duplicated (const char *logpath, const char *dbname, int *lockf_vdes, int *last_deleted_arv_num);
 static int la_lock_dbname (int *lockf_vdes, char *db_name, char *log_path);
+static void la_unlock_dbname_at_cut (void);
 static int la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER * stale_hdr,
 			     bool * ended_stale);
 
@@ -12429,13 +12431,14 @@ static int
 la_write_cut_lsa (const LOG_LSA * cut_lsa)
 {
   bool is_same_cut, is_active_kept;
-  LOG_LSA old_cut_lsa, old_cut_end_lsa;
+  LOG_LSA old_cut_lsa, old_cut_end_lsa, old_source_eof_lsa;
   HB_EPOCH old_epoch;
   bool old_active_seen, old_done_sent, old_skipping, old_halted, old_dirty;
 
   is_same_cut = !LSA_ISNULL (&la_Info.cut_lsa) && LSA_EQ (&la_Info.cut_lsa, cut_lsa);
   LSA_COPY (&old_cut_lsa, &la_Info.cut_lsa);
   LSA_COPY (&old_cut_end_lsa, &la_Info.cut_end_lsa);
+  LSA_COPY (&old_source_eof_lsa, &la_Info.cut_source_eof_lsa);
   old_epoch = la_Info.cut_epoch;
   old_active_seen = la_Info.cut_active_seen;
   old_done_sent = la_Info.cut_done_sent;
@@ -12449,6 +12452,7 @@ la_write_cut_lsa (const LOG_LSA * cut_lsa)
 
   LSA_COPY (&la_Info.cut_lsa, cut_lsa);
   LSA_SET_NULL (&la_Info.cut_end_lsa);
+  la_Info.cut_source_eof_lsa = la_Info.act_log.log_hdr->eof_lsa.load ();
   /* a report that fails may still have reached the server: the file says it may have, from before it is sent */
   la_Info.cut_done_sent = true;
   if (!is_active_kept)
@@ -12468,6 +12472,7 @@ la_write_cut_lsa (const LOG_LSA * cut_lsa)
       /* done is not reported: the next loop tries again */
       LSA_COPY (&la_Info.cut_lsa, &old_cut_lsa);
       LSA_COPY (&la_Info.cut_end_lsa, &old_cut_end_lsa);
+      LSA_COPY (&la_Info.cut_source_eof_lsa, &old_source_eof_lsa);
       la_Info.cut_epoch = old_epoch;
       la_Info.cut_active_seen = old_active_seen;
       la_Info.cut_done_sent = old_done_sent;
@@ -12487,7 +12492,7 @@ la_write_cut_lsa (const LOG_LSA * cut_lsa)
  *
  * Note: the fields are the creation time of the source database, the cut, the epoch, whether the local server was
  *       seen active since the cut, whether done was reported at it, whether the records past it stopped the
- *       applier, and where their skip ended (NULL while it has not).
+ *       applier, where their skip ended (NULL while it has not), and the eof the source had told at the cut.
  */
 static int
 la_save_cut_file (void)
@@ -12507,10 +12512,11 @@ la_save_cut_file (void)
   snprintf (tmp_path, sizeof (tmp_path), "%s.tmp", la_Info.cut_path);
   fp = fopen (tmp_path, "w");
   is_written = fp != NULL
-    && fprintf (fp, "%lld %lld %d %lld %d %d %d %d %lld %d\n", (long long int) la_Info.act_log.log_hdr->db_creation,
-		LSA_AS_ARGS (&file_cut_lsa), (long long int) la_Info.cut_epoch.start, la_Info.cut_epoch.seq,
-		la_Info.cut_active_seen ? 1 : 0, la_Info.cut_done_sent ? 1 : 0, la_Info.is_tail_halted ? 1 : 0,
-		LSA_AS_ARGS (&la_Info.cut_end_lsa)) >= 0 && fflush (fp) == 0 && fsync (fileno (fp)) == 0;
+    && fprintf (fp, "%lld %lld %d %lld %d %d %d %d %lld %d %lld %d\n",
+		(long long int) la_Info.act_log.log_hdr->db_creation, LSA_AS_ARGS (&file_cut_lsa),
+		(long long int) la_Info.cut_epoch.start, la_Info.cut_epoch.seq, la_Info.cut_active_seen ? 1 : 0,
+		la_Info.cut_done_sent ? 1 : 0, la_Info.is_tail_halted ? 1 : 0, LSA_AS_ARGS (&la_Info.cut_end_lsa),
+		LSA_AS_ARGS (&la_Info.cut_source_eof_lsa)) >= 0 && fflush (fp) == 0 && fsync (fileno (fp)) == 0;
   if (fp != NULL && fclose (fp) != 0)
     {
       is_written = false;
@@ -12561,12 +12567,15 @@ la_read_cut_lsa (void)
   int halted = 0;
   long long int end_pageid = NULL_PAGEID;
   int end_offset = NULL_OFFSET;
+  long long int source_eof_pageid = NULL_PAGEID;
+  int source_eof_offset = NULL_OFFSET;
   int count;
   char buffer[LINE_MAX];
 
   LSA_SET_NULL (&la_Info.cut_lsa);
   LSA_SET_NULL (&la_Info.cut_end_lsa);
   LSA_SET_NULL (&la_Info.ended_cut_lsa);
+  LSA_SET_NULL (&la_Info.cut_source_eof_lsa);
   la_Info.cut_epoch.start = 0;
   la_Info.cut_epoch.seq = 0;
   la_Info.cut_active_seen = false;
@@ -12588,11 +12597,12 @@ la_read_cut_lsa (void)
       return;
     }
 
-  count = fscanf (fp, "%lld %lld %d %lld %d %d %d %d %lld %d", &db_creation, &pageid, &offset, &epoch_start,
-		  &epoch_seq, &active_seen, &done_sent, &halted, &end_pageid, &end_offset);
+  count = fscanf (fp, "%lld %lld %d %lld %d %d %d %d %lld %d %lld %d", &db_creation, &pageid, &offset, &epoch_start,
+		  &epoch_seq, &active_seen, &done_sent, &halted, &end_pageid, &end_offset, &source_eof_pageid,
+		  &source_eof_offset);
   fclose (fp);
 
-  if (count != 10 || db_creation != (long long int) la_Info.act_log.log_hdr->db_creation)
+  if (count != 12 || db_creation != (long long int) la_Info.act_log.log_hdr->db_creation)
     {
       snprintf_dots_truncate (buffer, sizeof (buffer) - 1, "removed %s (%s@%s): it does not belong to the copied log",
 			      la_Info.cut_path, la_slave_db_name, la_peer_host);
@@ -12610,6 +12620,8 @@ la_read_cut_lsa (void)
   la_Info.is_tail_halted = halted != 0;
   la_Info.cut_end_lsa.pageid = end_pageid;
   la_Info.cut_end_lsa.offset = end_offset;
+  la_Info.cut_source_eof_lsa.pageid = source_eof_pageid;
+  la_Info.cut_source_eof_lsa.offset = source_eof_offset;
   if (la_Info.is_tail_halted)
     {
       snprintf_dots_truncate (buffer, sizeof (buffer) - 1,
@@ -12819,8 +12831,13 @@ la_start_tail_skip (void)
  *       recovery when it restarts, or the record of its state when it becomes standby or maintenance. An active
  *       server writes the record of its state every second (log_check_ha_delay_info_execute), so a state of active
  *       does not end the skip. Nor does a state of to-be-active: the source may have written it before it was
- *       lost, in the promotion whose log was not received. A source that was standby at the cut and is promoted later
- *       without a restart is not told from it, and stops the applier (below).
+ *       lost, in the promotion whose log was not received.
+ *       Nor does a restart or a standby record before the eof the source had told at the cut: the source wrote it
+ *       before it was lost (heartbeat restarts a server that died in the same node), and it was active again and
+ *       committed after it. A restart the source had not told yet when it was lost is not told from the one after.
+ *       The end of the log of a source that is standby and has sent all it wrote ends the skip too: what it writes
+ *       next is new. A source that was standby at the cut ends it so, and one that crashed before the eof it had
+ *       told was on its disk, whose restart record is before that eof.
  *       Past the end of the skip, it is a source again. The transactions unfinished at the cut never
  *       commit on the local server either. While skipping, a split-brain seen later stops the skip, and so does
  *       the end of the log of a source that is active and has sent all it wrote (synchronized): it may never have
@@ -12855,6 +12872,19 @@ la_skip_tail_record (const LOG_RECORD_HEADER * lrec, LOG_PAGE * pg_ptr)
 				  (long long int) la_Info.cut_epoch.start, la_Info.cut_epoch.seq,
 				  LSA_AS_ARGS (&la_Info.final_lsa));
 	  return la_halt_tail (buffer);
+	}
+
+      /* the source is standby now, not only in a record: all it wrote while it was active is skipped. a split-brain
+       * stops at the next record instead, so the verdict must be there to tell */
+      if (log_hdr->ha_server_state == HA_SERVER_STATE_STANDBY
+	  && log_hdr->ha_file_status == LOG_HA_FILESTAT_SYNCHRONIZED && LSA_EQ (&la_Info.final_lsa, &eof_lsa)
+	  && la_Info.is_verdict_fresh && !la_is_epoch_split_brain (&la_Info.cut_epoch))
+	{
+	  snprintf (buffer, sizeof (buffer),
+		    "skipped up to %lld|%d, the end of the log of the source, which is standby",
+		    LSA_AS_ARGS (&la_Info.final_lsa));
+	  la_end_tail_skip (buffer);
+	  return LA_TAIL_APPLY;
 	}
     }
 
@@ -12963,6 +12993,12 @@ la_skip_tail_record (const LOG_RECORD_HEADER * lrec, LOG_PAGE * pg_ptr)
 			      "standby", la_slave_db_name, la_peer_host, LSA_AS_ARGS (&la_Info.cut_lsa),
 			      (long long int) la_Info.cut_epoch.start, la_Info.cut_epoch.seq);
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+    }
+
+  /* the source wrote it before it was lost: a restart or a standby state here is not the one after the cut */
+  if (la_Info.final_lsa < la_Info.cut_source_eof_lsa)
+    {
+      return LA_TAIL_SKIP;
     }
 
   if (lrec->type == LOG_DUMMY_CRASH_RECOVERY)
@@ -13810,6 +13846,30 @@ la_lock_dbname (int *lockf_vdes, char *db_name, char *log_path)
 
 
 /*
+ * la_unlock_dbname_at_cut() - release the dbname lock after a done that kept a cut, without the minute of
+ *                             la_unlock_dbname ()
+ *
+ * Note: the applier of another lost source may need the lock to apply what it received, and the local server waits
+ *       for the done of both. This applier applies nothing until the local server is seen active, so it does not
+ *       take the lock back meanwhile. It stays in the main loop and in the done state: it goes on asking the local
+ *       server, and notices when that restarts. If the lock cannot be released, the next loop tries again.
+ */
+static void
+la_unlock_dbname_at_cut (void)
+{
+  if (la_Info.db_lockf_vdes == NULL_VOLDES || la_Info.apply_state != HA_LOG_APPLIER_STATE_DONE
+      || !la_Info.is_done_at_cut || !la_is_cut_active_pending ())
+    {
+      return;
+    }
+
+  if (fileio_unlock_la_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, true) != FILEIO_LOCKF)
+    {
+      la_Info.is_role_changed = false;
+    }
+}
+
+/*
  * la_unlock_dbname() - release the dbname lock; with clear_owner, give an applier of another source 60 s to take it
  *   return: NO_ERROR or ER_FAILED
  *   stale_hdr(out): if not NULL, the 60 s ends once the done the slave server holds is stale (la_needs_recovering),
@@ -13910,6 +13970,7 @@ la_init (const char *log_path, const int max_mem_size)
   LSA_SET_NULL (&la_Info.cut_lsa);
   LSA_SET_NULL (&la_Info.cut_end_lsa);
   LSA_SET_NULL (&la_Info.ended_cut_lsa);
+  LSA_SET_NULL (&la_Info.cut_source_eof_lsa);
   la_Info.cut_epoch.start = 0;
   la_Info.cut_epoch.seq = 0;
   la_Info.cut_active_seen = false;
@@ -15642,8 +15703,10 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		}
 	    }
 
-	  /* check log hdr's master state. releasing the dbname lock sleeps a minute: after a done that kept a cut, it
-	   * waits until the local server is seen active (la_check_lost_source () asks it once a second) */
+	  la_unlock_dbname_at_cut ();
+
+	  /* check log hdr's master state. releasing the dbname lock here sleeps a minute: after a done that kept a cut,
+	   * it waits until the local server is seen active (la_check_lost_source () asks it once a second) */
 	  if (la_Info.apply_state == HA_LOG_APPLIER_STATE_DONE
 	      && (final_log_hdr.ha_server_state != HA_SERVER_STATE_ACTIVE)
 	      && (final_log_hdr.ha_server_state != HA_SERVER_STATE_TO_BE_STANDBY) && !la_is_cut_active_pending ())
