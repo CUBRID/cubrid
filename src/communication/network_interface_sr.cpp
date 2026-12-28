@@ -141,7 +141,8 @@ STATIC_INLINE int stran_can_end_after_query_execution (THREAD_ENTRY *thread_p, i
     bool *can_end_transaction) __attribute__ ((ALWAYS_INLINE));
 
 static bool need_to_abort_tran (THREAD_ENTRY *thread_p, int *errid);
-static TRAN_STATE return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted);
+static TRAN_STATE return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted,
+    bool with_commit = false);
 static int server_capabilities (void);
 static int check_client_capabilities (THREAD_ENTRY *thread_p, int client_cap, int rel_compare,
 				      REL_COMPATIBILITY *compatibility, const char *client_host);
@@ -418,9 +419,10 @@ return_error_to_client (THREAD_ENTRY *thread_p, unsigned int rid)
  *
  *   rid(in):
  *   aborted(in): the request ended the transaction as an abort: one more would end the next transaction
+ *   with_commit(in): the request executes a query with a commit: the client learns of the abort from the reply
  */
 static TRAN_STATE
-return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted)
+return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted, bool with_commit)
 {
   LOG_TDES *tdes;
   int errid;
@@ -467,7 +469,9 @@ return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool 
        * still running on the session is waited for (session_take_stream_session). */
       session_end_stream_session (thread_p);
 
-      tran_state = tran_server_unilaterally_abort_tran (thread_p);
+      /* ER_DB_NO_MODIFICATIONS is an error of the statement for the client, which goes on reading its holdable results.
+       * It closes them for a deadlock victim, and for a query with a commit (tran_abort_only_client ()). */
+      tran_state = tran_server_unilaterally_abort_tran (thread_p, errid == ER_DB_NO_MODIFICATIONS && !with_commit);
       er_stack_pop ();
     }
 
@@ -6597,7 +6601,7 @@ null_list:
 	  has_updated = logtb_has_updated (thread_p);
 	}
 
-      tran_state = return_error_to_client (thread_p, rid);
+      tran_state = return_error_to_client_internal (thread_p, rid, false, IS_QUERY_EXECUTE_WITH_COMMIT (query_flag));
     }
 
   page_size = 0;

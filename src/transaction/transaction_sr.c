@@ -49,6 +49,7 @@
 static bool xtran_end_is_refused_or_aborted (THREAD_ENTRY * thread_p, int tran_index, const char *stmt_name,
 					     TRAN_STATE * state);
 static bool xtran_2pc_prepare_is_refused_by_dblink (THREAD_ENTRY * thread_p, int tran_index, TRAN_STATE * state);
+static TRAN_STATE tran_server_abort_internal (THREAD_ENTRY * thread_p, bool keep_holdable);
 #if defined (SERVER_MODE)
 static bool tran_defer_abort_to_pl_caller (THREAD_ENTRY * thread_p, int tran_index);
 #endif /* SERVER_MODE */
@@ -212,6 +213,20 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
 TRAN_STATE
 xtran_server_abort (THREAD_ENTRY * thread_p)
 {
+  return tran_server_abort_internal (thread_p, false);
+}
+
+/*
+ * tran_server_abort_internal - xtran_server_abort (), or an abort the client is not told of
+ *
+ * return: state of operation
+ *
+ *   thrd(in): this thread handle
+ *   keep_holdable(in): the client does not know of the abort and reads on its holdable results
+ */
+static TRAN_STATE
+tran_server_abort_internal (THREAD_ENTRY * thread_p, bool keep_holdable)
+{
   TRAN_STATE state;
   int tran_index;
 
@@ -232,7 +247,10 @@ xtran_server_abort (THREAD_ENTRY * thread_p)
   state = log_abort (thread_p, tran_index);
 
   /* after the abort: it ends the queries of the transaction, which may read a list of these */
-  session_end_holdable_queries_of_aborted_tran (thread_p);
+  if (!keep_holdable)
+    {
+      session_end_holdable_queries_of_aborted_tran (thread_p);
+    }
 
 #if defined(ENABLE_SYSTEMTAP)
   CUBRID_TRAN_ABORT (tran_index, state);
@@ -319,11 +337,13 @@ tran_defer_abort_to_pl_caller (THREAD_ENTRY * thread_p, int tran_index)
  *
  * return: state of operation
  *
+ *   keep_holdable(in): the client does not know of the abort and reads on its holdable results
+ *
  * NOTE:this function is used when pgbuf_fix() results in deadlock.
  * It is used by request handler functions to rollback gracefully,
  */
 TRAN_STATE
-tran_server_unilaterally_abort_tran (THREAD_ENTRY * thread_p)
+tran_server_unilaterally_abort_tran (THREAD_ENTRY * thread_p, bool keep_holdable)
 {
   if (thread_p == NULL)
     {
@@ -337,7 +357,7 @@ tran_server_unilaterally_abort_tran (THREAD_ENTRY * thread_p)
     {
       return TRAN_UNACTIVE_ABORTED;
     }
-  return xtran_server_abort (thread_p);
+  return tran_server_abort_internal (thread_p, keep_holdable);
 }
 #endif /* SERVER_MODE */
 

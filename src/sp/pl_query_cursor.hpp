@@ -47,6 +47,7 @@ namespace cubpl
 
       int open ();
       void close ();
+      void leave_query_to_client ();
 
       bool is_opened () const;
 

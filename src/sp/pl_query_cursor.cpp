@@ -118,6 +118,20 @@ namespace cubpl
       }
   }
 
+  /*
+   * leave_query_to_client () - close only the scan, before the cursor is destroyed: the client reads the query and ends it
+   */
+  void
+  query_cursor::leave_query_to_client ()
+  {
+    if (m_is_opened)
+      {
+	qfile_close_scan (m_thread, &m_scan_id);
+      }
+    m_is_opened = false;
+    m_ends_query_unopened = false;
+  }
+
   void
   query_cursor::set_ends_query_unopened ()
   {
@@ -219,6 +233,19 @@ namespace cubpl
     if (m_thread != nullptr && m_thread->get_id () == thread_p->get_id ())
       {
 	return;
+      }
+
+    if (m_thread != nullptr && LOG_FIND_THREAD_TRAN_INDEX (m_thread) != LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+      {
+	/* the request of the owner is over, and the thread has no transaction or serves another one. The end of the
+	 * request unfixed the page of the scan and cleared the memory of its tuple (net_server_request ()). */
+	if (m_is_opened)
+	  {
+	    m_scan_id.curr_pgptr = nullptr;
+	    m_scan_id.tplrec.tpl = nullptr;
+	    m_scan_id.tplrec.size = 0;
+	  }
+	m_thread = thread_p;
       }
 
     if (m_is_opened)

@@ -197,7 +197,7 @@ namespace cubpl
     session *sess = get_session ();
     if (sess)
       {
-	sess->add_session_cursor (m_thread_p, query_id);
+	sess->return_cursor (m_thread_p, query_id, m_id);
       }
 
     // remove from stack resource

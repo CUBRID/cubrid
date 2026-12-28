@@ -647,7 +647,9 @@ namespace cubpl
     auto search = m_cursor_map.find (query_id);
     if (search != m_cursor_map.end ())
       {
-	delete search->second;  // search->second cannot be null
+	// search->second cannot be null. Its owner may be the thread of a request that is over
+	search->second->change_owner (thread_p);
+	delete search->second;
 	m_cursor_map.erase (search);
       }
   }
@@ -695,6 +697,7 @@ namespace cubpl
 	query_cursor *cursor = it.second;
 	if (cursor)
 	  {
+	    cursor->change_owner (thread_get_thread_entry_info ());
 	    delete cursor;
 	  }
       }
@@ -703,11 +706,45 @@ namespace cubpl
   }
 
   /*
+   * return_cursor () - a function returns the cursor of a query to its caller
+   *   query_id(in):
+   *   sid(in): the stack of the function
+   *
+   * Note: a calling SP may receive the cursor later (execution_stack::get_cursor ()). The client, which called the
+   *	   outermost function, reads the query itself, and no SP receives the cursor any more: it is destroyed.
+   */
+  void
+  session::return_cursor (cubthread::entry *thread_p, QUERY_ID query_id, PL_STACK_ID sid)
+  {
+    bool is_outermost;
+    {
+      std::lock_guard<std::mutex> lock (m_mutex_stack);
+      is_outermost = m_stack_idx == 0 && m_exec_stack[0] == sid;
+    }
+
+    if (!is_outermost)
+      {
+	add_session_cursor (thread_p, query_id);
+	return;
+      }
+
+    std::lock_guard<std::mutex> lock (m_mutex_cursor);
+    m_session_cursors.erase (query_id);
+    auto search = m_cursor_map.find (query_id);
+    if (search != m_cursor_map.end ())
+      {
+	search->second->leave_query_to_client ();
+	delete search->second;
+	m_cursor_map.erase (search);
+      }
+  }
+
+  /*
    * leave_query_to_cursor () - whether a cursor of a running SP reads the query, which an abort would end otherwise
    *   return: true when the query is left to the cursor, which ends it when it is closed or destroyed
    *
-   * Note: a cursor the last call returned to the client stays in the map with no SP running. The abort closed its
-   *	   result on the client, so its query is not left.
+   * Note: with no SP running, a cursor still in the map is one a function returned and no caller received. The abort
+   *	   closed the results of the client, and its query is not left either.
    */
   bool
   session::leave_query_to_cursor (QUERY_ID query_id)
