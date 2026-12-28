@@ -714,6 +714,10 @@ net_server_init (void)
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sinternal_lob_upload_release;
 
+  req_p = &net_Requests[NET_SERVER_INTERNAL_LOB_READ];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sinternal_lob_read;
+
   req_p = &net_Requests[NET_SERVER_INTERNAL_LOB_ISSUED];
   req_p->processing_function = sinternal_lob_issued;
 
@@ -1089,6 +1093,10 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	  _er_log_debug (ARG_FILE_LINE, "net_server_request(): request %s\n", get_net_request_name (request));
 	}
 
+#if !defined (NDEBUG)
+      thread_p->work = cubthread::entry::work_info ();
+      thread_p->work.request = get_net_request_name (request);
+#endif
       thread_p->push_resource_tracks ();
 
       if (conn->invalidate_snapshot != 0)

@@ -32,6 +32,7 @@
 #include <vector>
 
 // forward def
+struct tp_domain;
 struct db_value;
 class regu_variable_node;
 
@@ -63,11 +64,15 @@ void stx_set_xasl_errcode (THREAD_ENTRY *thread_p, int errcode);
 int stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_stream_size);
 bool stx_check_stream_range (THREAD_ENTRY *thread_p, const char *ptr, INT64 size);
 void stx_set_invalid_stream (THREAD_ENTRY *thread_p);
+void stx_check_domain (THREAD_ENTRY *thread_p, tp_domain *&domain);
 
 int stx_mark_struct_visited (THREAD_ENTRY *thread_p, const void *ptr, void *str);
 void *stx_get_struct_visited_ptr (THREAD_ENTRY *thread_p, const void *ptr);
-void stx_free_visited_ptrs (THREAD_ENTRY *thread_p);
+int stx_own_part (THREAD_ENTRY *thread_p, void *ptr, void (*free_func) (void *ptr));
+int stx_own_db_value (THREAD_ENTRY *thread_p, db_value *value);
+void stx_free_visited_ptrs (THREAD_ENTRY *thread_p, bool is_tree_built);
 char *stx_alloc_struct (THREAD_ENTRY *thread_p, int size);
+char *stx_copy_prog_image (THREAD_ENTRY *thread_p, const char *image, int size);
 
 // all stx_build overloads
 char *stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::spec_node &jts);
@@ -165,17 +170,13 @@ stx_restore (THREAD_ENTRY *thread_p, char *&ptr, T *&target)
       target = (T *) stx_alloc_struct (thread_p, (int) sizeof (T));
       if (target == NULL)
 	{
-	  assert (false);
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
 	  return;
 	}
-      if (stx_mark_struct_visited (thread_p, bufptr, target) != NO_ERROR)
+      if (stx_mark_struct_visited (thread_p, bufptr, target) != NO_ERROR
+	  || stx_build (thread_p, bufptr, *target) == NULL)
 	{
-	  assert (false);
-	  return;
-	}
-      if (stx_build (thread_p, bufptr, *target) == NULL)
-	{
-	  assert (false);
+	  target = NULL;
 	}
     }
 #else // CS_MODE

@@ -1903,9 +1903,14 @@ db_keep_text_values (DB_SESSION * session, int count, const DB_VALUE * values)
     }
   for (int i = 0; i < count; i++)
     {
-      pr_clone_value (&values[i], &session->text_values[i]);
+      const int error = pr_clone_value (&values[i], &session->text_values[i]);
+      session->text_value_count = i + 1;
+      if (error != NO_ERROR)
+	{
+	  db_forget_text_values (session);
+	  return error;
+	}
     }
-  session->text_value_count = count;
   return NO_ERROR;
 }
 
@@ -1965,7 +1970,10 @@ db_forget_host_var_positions (DB_SESSION * session)
       if (i < session->text_value_count)
 	{
 	  pr_clear_value (&parser->host_variables[i]);
-	  pr_clone_value (&session->text_values[i], &parser->host_variables[i]);
+	  if (pr_clone_value (&session->text_values[i], &parser->host_variables[i]) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, NULL, er_msg ());
+	    }
 	}
     }
   if (parser->host_var_format_classes != NULL)
@@ -2150,6 +2158,13 @@ db_compile_statement_local_internal (DB_SESSION * session)
 	{
 	  return err;
 	}
+    }
+
+  pt_prelock_cached_classes (parser, statement);
+  if (pt_has_error (parser))
+    {
+      pt_report_to_ersys_with_statement (parser, PT_SYNTAX, statement);
+      return er_errid ();
     }
 
   /*
@@ -3554,6 +3569,11 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
       /* DML compiles with the values bound: a client-side trigger UPDATE evaluates them at compile */
       pt_set_host_variables (typed->parser, count, values);
       typed->parser->flag.set_host_var = 0;
+      if (pt_has_error (typed->parser) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the compilation would forget the error and read a value that was not copied */
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   typed->bind_domains_from = bind_domains_from;
   err = db_compile_statement_local (typed);
@@ -4746,7 +4766,7 @@ values_list_to_values_array (PARSER_CONTEXT * parser, PT_NODE * values_list, DB_
 	      err = er_errid ();
 	      goto error_exit;
 	    }
-	  pr_clone_value (&val, &values.vals[i]);
+	  err = pr_clone_value (&val, &values.vals[i]);
 	  pr_clear_value (&val);
 	}
       else
@@ -4756,11 +4776,18 @@ values_list_to_values_array (PARSER_CONTEXT * parser, PT_NODE * values_list, DB_
 	  db_val = pt_value_to_db (parser, current_value);
 	  if (db_val == NULL)
 	    {
-	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+	      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+		}
 	      err = er_errid ();
 	      goto error_exit;
 	    }
-	  pr_clone_value (db_val, &values.vals[i]);
+	  err = pr_clone_value (db_val, &values.vals[i]);
+	}
+      if (err != NO_ERROR)
+	{
+	  goto error_exit;
 	}
     }
 
@@ -7466,6 +7493,28 @@ PARSER_CONTEXT *
 db_get_parser (DB_SESSION * session)
 {
   return session->parser;
+}
+
+/*
+ * db_check_internal_lob_content_bind () - Refuse a BLOB/CLOB a driver binds with its content anywhere but as a LOB
+ *   column value (do_check_internal_lob_content_host_var ())
+ *   return: NO_ERROR or error code
+ *   session(in): compilation session
+ *   stmt(in): statement number of compiled statement
+ *   index(in): the host variable
+ */
+int
+db_check_internal_lob_content_bind (DB_SESSION * session, int stmt, int index)
+{
+  PT_NODE *statement;
+
+  if (session == NULL || session->parser == NULL || session->statements == NULL || stmt < 1
+      || stmt > session->dimension || (statement = session->statements[stmt - 1]) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+  return do_check_internal_lob_content_host_var (session->parser, statement, index);
 }
 #endif /* !defined (SERVER_MODE) */
 

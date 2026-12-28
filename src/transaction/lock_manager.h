@@ -124,6 +124,7 @@ struct lk_entry
   LK_ENTRY *next;		/* next entry */
   LK_ENTRY *tran_next;		/* list of locks that trans. holds */
   LK_ENTRY *tran_prev;		/* list of locks that trans. holds */
+  LK_ENTRY *holder_prev;	/* previous entry of the holder list; NULL at its head and off the list */
   LK_ENTRY *class_entry;	/* ptr. to class lk_entry */
   int ngranules;		/* number of finer granules */
   int bind_index_in_tran;

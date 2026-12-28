@@ -50,6 +50,7 @@
 #include "release_string.h"
 #include "perf_monitor.h"
 #include "transaction_cl.h"
+#include "work_space.h"
 #include "ddl_log.h"
 
 #include "cas.h"
@@ -193,6 +194,8 @@ static DB_DOMAIN *column_domain (DB_QUERY_TYPE * col, const T_QUERY_RESULT * q_r
 static bool column_types_vary (const T_QUERY_RESULT * q_result, T_BROKER_VERSION client_version);
 static void note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, int count);
 static void keep_internal_lob_uploads_for_retry (T_SRV_HANDLE * srv_handle);
+static int check_internal_lob_content_binds (DB_SESSION * session, int stmt_id, int num_bind, void **argv,
+					     DB_VALUE * values);
 static INT64 internal_lob_upload_token (DB_VALUE * value);
 static int cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitive_flag, DB_OBJECT * obj,
 		      T_NET_BUF * net_buf);
@@ -2274,6 +2277,15 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       stmt_id = srv_handle->q_result->stmt_id;
     }
 
+  if (num_bind > 0)
+    {
+      err_code = check_internal_lob_content_binds (session, stmt_id, num_bind, argv, value_list);
+      if (err_code < 0)
+	{
+	  goto execute_error;
+	}
+    }
+
   db_session_set_holdable ((DB_SESSION *) srv_handle->session, srv_handle->is_holdable);
   srv_handle->is_from_current_transaction = true;
 
@@ -2674,6 +2686,15 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	    }
 	}
 
+      if (num_bind > 0)
+	{
+	  err_code = check_internal_lob_content_binds (session, stmt_id, num_bind, argv, value_list);
+	  if (err_code < 0)
+	    {
+	      goto execute_all_error;
+	    }
+	}
+
       db_session_set_holdable ((DB_SESSION *) srv_handle->session, srv_handle->is_holdable);
       srv_handle->is_from_current_transaction = true;
 
@@ -3044,7 +3065,13 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
     {
       if (result != NULL)
 	{
-	  db_query_get_tuple_value (result, 0, ((DB_VALUE **) call_info->dbval_args)[0]);
+	  err_code = db_query_get_tuple_value (result, 0, ((DB_VALUE **) call_info->dbval_args)[0]);
+	  if (err_code != NO_ERROR)
+	    {
+	      db_query_end (result);
+	      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	      goto execute_error;
+	    }
 	}
       i++;
     }
@@ -3246,6 +3273,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 
       /* each query of the batch reports its own outcome */
       er_stmt_fail_next ();
+      ws_free_deferred_objects ();
 
       net_arg_get_str (&sql_stmt, &sql_size, argv[query_index]);
       cas_log_write_nonl (0, false, "batch %d : ", query_index + 1);
@@ -3352,9 +3380,6 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	  (void) db_query_set_copy_tplvalue (result, 0 /* peek */ );
 	}
 
-      net_buf_cp_byte (net_buf, stmt_type);
-      net_buf_cp_int (net_buf, res_count, NULL);
-
       db_make_null (&val);
       memset (&ins_oid, 0, sizeof (T_OBJECT));
 
@@ -3365,15 +3390,21 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	  dbobj_to_casobj (ins_obj_p, &ins_oid);
 	  db_value_clear (&val);
 	}
-      net_buf_cp_object (net_buf, &ins_oid);
 
       db_query_end (result);
       db_close_session (session);
+      session = NULL;
 
-      if (auto_commit_mode == TRUE)
+      /* before the reply: a query whose commit found no memory is rolled back */
+      if (auto_commit_mode == TRUE && db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
-	  db_commit_transaction ();
+	  goto batch_error;
 	}
+
+      net_buf_cp_byte (net_buf, stmt_type);
+      net_buf_cp_int (net_buf, res_count, NULL);
+      net_buf_cp_object (net_buf, &ins_oid);
+
       logddl_set_msg ("execute_batch %d%s", query_index + 1, auto_commit_mode == TRUE ? " auto_commit" : "");
       logddl_write ();
       continue;
@@ -3481,7 +3512,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
   DB_OBJECT *ins_obj_p;
   T_BROKER_VERSION client_version = req_info->client_version;
   int retried_query_num = 0;
-  void **remap_argv = NULL;	/* rewritten bind vector (query replace); freed after make_bind_value */
+  void **remap_argv = NULL;	/* rewritten bind vector (query replace); freed at the end, as argv may point to it */
   int failed_rows = 0;		/* rows that errored in this batch */
   int qr_rep_err = 0;		/* representative error: the first failed row's */
   int input_stride;		/* bind values consumed per row */
@@ -3620,8 +3651,8 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	}
     }
 
+  /* value_list now owns the bind values, but argv may be remap_argv: the bind check of each row reads its types */
   err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL, true);
-  FREE_MEM (remap_argv);	/* value_list now owns the bind values */
   if (err_code < 0)
     {
       goto execute_array_error;
@@ -3636,6 +3667,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 
       /* each row reports its own outcome */
       er_stmt_fail_next ();
+      ws_free_deferred_objects ();
 
       if (is_prepared == FALSE)
 	{
@@ -3684,6 +3716,13 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	    {
 	      goto exec_db_error;
 	    }
+	}
+
+      if (num_markers > 0
+	  && check_internal_lob_content_binds (session, stmt_id, num_markers, argv + 2 * first_value,
+					       &value_list[first_value]) < 0)
+	{
+	  goto exec_db_error;
 	}
 
       err_code = db_set_statement_auto_commit (session, srv_handle->auto_commit_mode);
@@ -3770,16 +3809,17 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	  session = NULL;
 	}
 
+      /* before the reply: a row whose commit found no memory is rolled back */
+      if (srv_handle->auto_commit_mode == TRUE && db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  goto exec_db_error;
+	}
+
       net_buf_cp_int (net_buf, res_count, NULL);
       net_buf_cp_object (net_buf, &ins_oid);
 
       num_bind -= input_stride;
       first_value += input_stride;
-
-      if (srv_handle->auto_commit_mode == TRUE)
-	{
-	  db_commit_transaction ();
-	}
       continue;
 
     exec_db_error:
@@ -3914,6 +3954,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	}
       FREE_MEM (value_list);
     }
+  FREE_MEM (remap_argv);
 
 return_success:
   if (DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V5))
@@ -3948,6 +3989,7 @@ execute_array_error:
 	}
       FREE_MEM (value_list);
     }
+  FREE_MEM (remap_argv);
   return err_code;
 }
 
@@ -4398,8 +4440,13 @@ ux_col_get (DB_COLLECTION * col, char col_type, char ele_type, DB_DOMAIN * ele_d
     {
       for (i = 0; i < col_size; i++)
 	{
-	  if (db_col_get (col, i, &ele_val) < 0)
+	  int err_code = db_col_get (col, i, &ele_val);
+	  if (err_code < 0)
 	    {
+	      if (err_code == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  net_buf->err_code = CAS_ER_NO_MORE_MEMORY;	/* the reply becomes this error */
+		}
 	      db_make_null (&ele_val);
 	    }
 	  dbval_to_net_buf (&ele_val, net_buf, 1, 0, 0);
@@ -4716,6 +4763,29 @@ note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, i
   /* a re-bind releases what this statement bound before; the uploads it still binds stay for re-execution */
   (void) hm_srv_handle_set_internal_lob_uploads (srv_handle, tokens, n_tokens);
   FREE_MEM (tokens);
+}
+
+/* A BLOB/CLOB bound with its content (CCI_U_TYPE_BLOB/CLOB) goes only to a LOB column, as an upload does */
+static int
+check_internal_lob_content_binds (DB_SESSION * session, int stmt_id, int num_bind, void **argv, DB_VALUE * values)
+{
+  char type;
+  int i, err;
+
+  for (i = 0; i < num_bind; i++)
+    {
+      net_arg_get_char (type, argv[2 * i]);
+      if ((type != CCI_U_TYPE_BLOB && type != CCI_U_TYPE_CLOB) || DB_IS_NULL (&values[i]))
+	{
+	  continue;
+	}
+      err = db_check_internal_lob_content_bind (session, stmt_id, i);
+      if (err != NO_ERROR)
+	{
+	  return ERROR_INFO_SET (err, DBMS_ERROR_INDICATOR);
+	}
+    }
+  return NO_ERROR;
 }
 
 /* On CAS_ER_STMT_POOLING the driver closes this statement and runs the same bindings on a re-prepared one: the
@@ -5534,6 +5604,31 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	  }
       }
       break;
+    case CCI_U_TYPE_BLOB:
+    case CCI_U_TYPE_CLOB:
+      {
+	/* the content itself, as a driver sends a small value; stored as it is, like an upload's bytes.  A NUL that
+	 * val_size counts follows it, as after a string: an argument of no bytes is a NULL */
+	char *value;
+	int val_size;
+
+	net_arg_get_str (&value, &val_size, net_value);
+	if (val_size <= 0 || val_size > INT_MAX / 8)
+	  {
+	    return ERROR_INFO_SET (CAS_ER_TYPE_CONVERSION, CAS_ERROR_INDICATOR);
+	  }
+	val_size--;
+	if (type == CCI_U_TYPE_BLOB)
+	  {
+	    err_code = db_make_blob (&db_val, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) value, val_size * 8);
+	  }
+	else
+	  {
+	    err_code = db_make_clob (&db_val, DB_MAX_LOB_PRECISION, value, val_size);
+	  }
+	coercion_flag = FALSE;
+      }
+      break;
     case CCI_U_TYPE_INTERNAL_BLOB_UPLOAD:
     case CCI_U_TYPE_INTERNAL_CLOB_UPLOAD:
       {
@@ -5844,11 +5939,17 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 
 	    if (type == CCI_U_TYPE_SEQUENCE)
 	      {
-		db_seq_insert (seq, seq_index++, &ele_val);
+		err_code = db_seq_insert (seq, seq_index++, &ele_val);
 	      }
 	    else
 	      {
-		db_set_add (set, &ele_val);
+		err_code = db_set_add (set, &ele_val);
+	      }
+	    if (err_code == ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+		db_value_clear (&ele_val);
+		db_set_free (seq != NULL ? seq : set);
+		return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	      }
 	  }
 
@@ -5920,7 +6021,12 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 
   if (desired_type == DB_TYPE_NULL || coercion_flag == FALSE)
     {
-      db_value_clone (&db_val, out_val);
+      err_code = db_value_clone (&db_val, out_val);
+      if (err_code < 0)
+	{
+	  db_value_clear (&db_val);
+	  return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	}
     }
   else
     {
@@ -6759,7 +6865,12 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
 	      {
 		for (i = 0; i < num_element; i++)
 		  {
-		    db_set_get (set, i, &(element[i]));
+		    if (db_set_get (set, i, &(element[i])) == ER_OUT_OF_VIRTUAL_MEMORY)
+		      {
+			net_buf->err_code = CAS_ER_NO_MORE_MEMORY;	/* the reply becomes this error */
+			err_flag = 1;
+			break;
+		      }
 		    set_dbtype = db_value_type (&(element[i]));
 		    charset = db_get_string_codeset (&(element[i]));
 		    if (i == 0 || cas_type == CCI_U_TYPE_NULL)
@@ -6860,6 +6971,11 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
 	int bytes_size = 0;
 
 	str = db_get_json_raw_body (val);
+	if (str == NULL)
+	  {
+	    net_buf->err_code = CAS_ER_NO_MORE_MEMORY;	/* the reply becomes this error */
+	    return 0;
+	  }
 	bytes_size = strlen (str);
 
 	/* no matter which column type is returned to client (JSON or STRING, depending on client version),
@@ -13230,6 +13346,7 @@ ux_stream_admits_request (int func_code)
     case CAS_FC_STREAM_READ_OPEN:
     case CAS_FC_STREAM_READ:
     case CAS_FC_STREAM_RELEASE:
+    case CAS_FC_INTERNAL_LOB_READ:
       /* uploads only dropped or marked; nothing runs */
     case CAS_FC_STREAM_UPLOAD_RELEASE:
     case CAS_FC_STREAM_UPLOAD_HOLD:
@@ -13715,6 +13832,77 @@ ux_stream_read_open (int stream_kind, char *config, int config_len, int first_ma
     }
 
   return 0;
+}
+
+/*
+ * ux_internal_lob_read () - Read small internal LOB values the driver names by their locators
+ *   locator_args(in): count request arguments, each a locator
+ *   reply: 0, then for each value its size (int) and bytes; -1 and no bytes for a value the driver must read with
+ *          STREAM_READ_OPEN (internal_lob_read_values ()), as for each past INTERNAL_LOB_READ_MAX_COUNT
+ */
+int
+ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  const char **locators = (const char **) MALLOC (count * sizeof (char *));
+  int *locator_lens = (int *) MALLOC (count * sizeof (int));
+  int *sizes = (int *) MALLOC (count * sizeof (int));
+  char *contents = NULL;
+  const char *content;
+  int err_code;
+
+  if (locators == NULL || locator_lens == NULL || sizes == NULL)
+    {
+      ux_stream_refused_before_server ();
+      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      goto end;
+    }
+  for (int i = 0; i < count; i++)
+    {
+      char *locator;
+
+      net_arg_get_str (&locator, &locator_lens[i], locator_args[i]);
+      locators[i] = locator;
+    }
+
+  /* as in ux_stream_read_open (): this reads in the transaction too */
+  if (stream_Status_before_upload != -1)
+    {
+      stream_Status_before_upload = CON_STATUS_IN_TRAN;
+    }
+
+  for (int i = INTERNAL_LOB_READ_MAX_COUNT; i < count; i++)
+    {
+      sizes[i] = -1;
+    }
+  err_code = internal_lob_read_values (MIN (count, INTERNAL_LOB_READ_MAX_COUNT), locators, locator_lens, &contents,
+				       sizes);
+  if (err_code < 0)
+    {
+      ux_stream_settle_release (auto_commit, err_code, req_info);
+      err_code = ux_stream_error (err_code, net_buf);
+      goto end;
+    }
+
+  net_buf_cp_int (net_buf, 0, NULL);
+  content = contents;
+  for (int i = 0; i < count; i++)
+    {
+      net_buf_cp_int (net_buf, sizes[i], NULL);
+      if (sizes[i] > 0)
+	{
+	  net_buf_cp_str (net_buf, content, sizes[i]);
+	  content += sizes[i];
+	}
+    }
+  ux_stream_settle_release (auto_commit, 0, req_info);
+
+end:
+  FREE_MEM (locators);
+  FREE_MEM (locator_lens);
+  FREE_MEM (sizes);
+  FREE_MEM (contents);
+  return err_code;
 }
 
 /*

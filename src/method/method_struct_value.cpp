@@ -192,6 +192,8 @@ namespace cubmethod
       case DB_TYPE_MULTISET:
       case DB_TYPE_SEQUENCE:
       {
+	// the size and the content are made one after the other, and neither can report a failure
+	cubmem::no_refusal scope (SIZE_MAX);
 	DB_SET *set = db_get_set (&v);
 	int ncol = set_size (set);
 
@@ -403,6 +405,8 @@ namespace cubmethod
       case DB_TYPE_MULTISET:
       case DB_TYPE_SEQUENCE:
       {
+	// the size and the content are made one after the other, and neither can report a failure
+	cubmem::no_refusal scope (SIZE_MAX);
 	DB_SET *set = db_get_set (&v);
 	int ncol = set_size (set);
 	DB_VALUE elem_v;
@@ -656,6 +660,8 @@ namespace cubmethod
 	int ncol;
 	deserializator.unpack_int (ncol);
 
+	// what follows the set in the stream must be read from its place
+	cubmem::no_refusal scope (SIZE_MAX);
 	DB_SET *set = set_create ((DB_TYPE) type, ncol);
 	DB_VALUE elem;
 	for (int i = 0; i < ncol; i++)
@@ -665,6 +671,7 @@ namespace cubmethod
 	      {
 		// FIXME: error handling
 		set_free (set);
+		set = NULL;
 		assert (false);
 		break;
 	      }
