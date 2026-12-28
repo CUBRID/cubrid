@@ -744,6 +744,30 @@ namespace test_packing
     }
 
     static int
+    case_db_value_past_end ()
+    {
+      /* the value is whole in memory but the message ends inside it: an error and a NULL value, not the value */
+      DB_VALUE in, out;
+      db_make_bigint (&in, 77);
+      cubpacking::packer pk;
+      cubmem::extensible_block eb;
+      pk.set_buffer_and_pack_all (eb, in);
+      const size_t size = pk.get_current_size ();
+
+      cubpacking::unpacker whole (eb.get_ptr (), size);
+      whole.unpack_db_value (out);
+      if (whole.has_error () || DB_IS_NULL (&out) || db_get_bigint (&out) != 77)
+	{
+	  return 1;
+	}
+      cubpacking::unpacker cut (eb.get_ptr (), size - 4);
+      cut.unpack_db_value (out);
+      int i = -1;
+      cut.unpack_int (i);
+      return cut.has_error () && DB_IS_NULL (&out) && i == 0 ? 0 : 1;
+    }
+
+    static int
     case_exact_size_is_accepted ()
     {
       /* well-formed input that ends at the last byte of the buffer: the checks must not reject the boundary values */
@@ -866,6 +890,7 @@ namespace test_packing
     failed += malformed::run_case ("buffer_length_negative", malformed::case_buffer_length_negative);
     failed += malformed::run_case ("c_string_longer_than_buffer", malformed::case_c_string_longer_than_buffer);
     failed += malformed::run_case ("caller_error_is_kept", malformed::case_caller_error_is_kept);
+    failed += malformed::run_case ("db_value_past_end", malformed::case_db_value_past_end);
     failed += malformed::run_case ("exact_size_is_accepted", malformed::case_exact_size_is_accepted);
     return failed == 0 ? NO_ERROR : ER_FAILED;
 #endif /* WINDOWS */

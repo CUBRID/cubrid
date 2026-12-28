@@ -423,8 +423,8 @@ send:
   callback_handler::prepare (packing_unpacker &unpacker)
   {
     std::string sql;
-    int flag;
-    TRANID tid;
+    int flag = 0;		/* not set by unpack_all () if sql can not be read */
+    TRANID tid = NULL_TRANID;
     unpacker.unpack_all (sql, flag, tid);
 
     bool in_only_bind = (flag & PREPARE_IN_ONLY_BIND) != 0;

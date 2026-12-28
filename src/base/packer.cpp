@@ -110,6 +110,7 @@ namespace cubpacking
    *
    * note: the input comes from another process (a client request, a callback reply), so a failure is an input
    *       error, not an assertion: it is set once and every later unpack_* reads nothing and returns zero/empty.
+   *       unpack_all () stops at the first failure: the arguments after it keep the values of the caller.
    */
   bool
   unpacker::can_read (const size_t amount)
@@ -568,7 +569,14 @@ namespace cubpacking
     m_ptr = or_unpack_value (m_ptr, &value);
     if (m_ptr == NULL)
       {
-	m_error_code = er_errid ();
+	if (er_errid () != NO_ERROR)
+	  {
+	    set_error (er_errid ());
+	  }
+	else
+	  {
+	    set_error ();	// some types fail with no error set: it must not pass as success
+	  }
 	m_ptr = m_end_ptr;	// nothing can be read after it
 	return;
       }
