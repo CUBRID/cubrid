@@ -23,6 +23,13 @@ set -euo pipefail
 
 test_binary="${1:?test binary required}"
 : "${CUBRID:?CUBRID must be set to an installation of this build}"
+if [[ ! -x "$CUBRID/bin/cubrid" ]]; then
+  echo "$CUBRID/bin/cubrid not found: install this build before running the test" >&2
+  exit 1
+fi
+
+# createdb and the test binary find the libraries of this build by their run paths, which LD_LIBRARY_PATH overrides
+unset LD_LIBRARY_PATH
 
 work_dir=$(mktemp -d)
 trap 'rm -rf "${work_dir:?}"' EXIT

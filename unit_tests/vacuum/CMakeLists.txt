@@ -23,4 +23,8 @@ target_link_libraries(test_vacuum_sa_interrupt LINK_PRIVATE ${EP_LIBS} cubridsa)
 add_test(NAME test_vacuum_sa_interrupt
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/run_with_new_db.sh $<TARGET_FILE:test_vacuum_sa_interrupt>
 )
-set_tests_properties(test_vacuum_sa_interrupt PROPERTIES TIMEOUT 60)
+# createdb must come from this build, whatever installation the caller's environment points to
+set_tests_properties(test_vacuum_sa_interrupt PROPERTIES
+  ENVIRONMENT "CUBRID=${CMAKE_INSTALL_PREFIX}"
+  TIMEOUT 60
+)

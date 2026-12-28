@@ -106,7 +106,8 @@ if (UNIT_TESTS OR UNIT_TEST_MEMORY_MONITOR)
   add_subdirectory(memory_monitor)
 endif(UNIT_TESTS OR UNIT_TEST_MEMORY_MONITOR)
 
-if (UNIT_TESTS OR UNIT_TEST_VACUUM)
+# the test needs bash and engine symbols that cubridsa.def does not export
+if (UNIX AND (UNIT_TESTS OR UNIT_TEST_VACUUM))
   message("    vacuum")
   add_subdirectory(vacuum)
-endif(UNIT_TESTS OR UNIT_TEST_VACUUM)
+endif(UNIX AND (UNIT_TESTS OR UNIT_TEST_VACUUM))
