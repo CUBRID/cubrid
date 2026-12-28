@@ -7701,13 +7701,10 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted, std::vect
 
 exit:
 
-  /* ldr_final () forgets the classes */
+  /* ldr_final () forgets the classes. A class without a loaded row is checked as well, as in CS mode: a file with only
+   * its %class line checks a table that was loaded with --no-fk-check. */
   for (CLASS_TABLE *table = Classes; table != NULL; table = table->next)
     {
-      if (table->total_inserts == 0)
-	{
-	  continue;
-	}
       const char *class_name = sm_get_ch_name (table->class_);
       if (class_name == NULL)
 	{

@@ -2757,8 +2757,17 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
   AU_SAVE_AND_DISABLE (au_save);
 
   /* Another loaddb may hold the BU lock of one table of a check and wait for the other. Do not keep a lock while
-   * waiting for long: give up, abort and try again, so that the other loaddb goes on. */
-  const int old_wait_msecs = tran_reset_wait_times (LOAD_FK_CHECK_LOCK_WAIT_MSECS);
+   * waiting for long: give up, abort and try again, so that the other loaddb goes on. The tries for
+   * one foreign key end once their lock waits that timed out add up to lock_timeout; a negative one means no limit. */
+  const int max_wait_msecs = TM_TRAN_WAIT_MSECS ();
+  const auto set_wait = [max_wait_msecs] (int waited_msecs)
+  {
+    const int wait_msecs = (max_wait_msecs < 0) ? LOAD_FK_CHECK_LOCK_WAIT_MSECS
+			   : std::min (LOAD_FK_CHECK_LOCK_WAIT_MSECS, max_wait_msecs - waited_msecs);
+    (void) tran_reset_wait_times (wait_msecs);
+    return wait_msecs;
+  };
+  (void) set_wait (0);
 
   /* The transaction still has the BU locks of the load. When there is something to check, give them back: two loaddb
    * that load the parent of each other would wait forever. Otherwise keep them for the index file, so that no other
@@ -2792,11 +2801,13 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
   bool has_violation = false;
   bool is_started = false;
   bool is_waiting = false;
+  int waited_msecs = 0;		/* the waits that timed out for the current foreign key */
   std::size_t i = 0;
   while (i < fk_classes.size () && error == NO_ERROR && !interrupt_query)
     {
       /* The locks are given back after each foreign key, and the schema may change then: make the checks of the class
        * again and run the first one that is not done, in one transaction. */
+      const int wait_msecs = set_wait (waited_msecs);
       std::vector<ldr_fk_check> checks;
       error = ldr_collect_fk_checks (args, fk_classes[i], checks);
 
@@ -2821,6 +2832,17 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
 
       if (ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT)
 	{
+	  if (error == ER_LK_OBJECT_TIMEOUT_SIMPLE_MSG || error == ER_LK_OBJECT_TIMEOUT_CLASS_MSG
+	      || error == ER_LK_OBJECT_TIMEOUT_CLASSOF_MSG || error == ER_LK_PAGE_TIMEOUT)
+	    {
+	      /* the others are errors of a deadlock victim, which did not wait to the end */
+	      waited_msecs += wait_msecs;
+	    }
+	  if (max_wait_msecs >= 0 && waited_msecs >= max_wait_msecs)
+	    {
+	      /* the caller prints the error */
+	      break;
+	    }
 	  if (!is_waiting)
 	    {
 	      print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_FK_WAITING),
@@ -2834,6 +2856,7 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
 	{
 	  error = db_commit_transaction ();
 	  is_waiting = false;
+	  waited_msecs = 0;
 	  if (is_found)
 	    {
 	      checked.emplace_back (checks[next].table_name, checks[next].fk_name);
@@ -2850,7 +2873,7 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
       error = ER_INTERRUPTED;
     }
-  (void) tran_reset_wait_times (old_wait_msecs);
+  (void) tran_reset_wait_times (max_wait_msecs);
 
   AU_RESTORE (au_save);
 
