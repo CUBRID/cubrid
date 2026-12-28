@@ -2350,7 +2350,8 @@ mq_check_odku_source_refs (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *source, *item;
   int pos;
 
-  if (ref == NULL)
+  /* a statement that already has an error may have no query left in the place of its source */
+  if (ref == NULL || pt_has_error (parser))
     {
       return;
     }
