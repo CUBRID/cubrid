@@ -1558,6 +1558,143 @@ TEST (OosServerTest, LayoutDigestIgnoresFieldsDomainCacheDoesNotCompare)
   EXPECT_NE (pack_one_column_layout (&euckr), pack_one_column_layout (&utf8));
 }
 
+/* The cache returns a domain it already holds in place of one that differs only in fields it does not compare, so the
+ * two must be described the same. Unlike the test above, this one takes those fields from tp_domain_cache () itself,
+ * and fails when the cache stops comparing a field the description still holds. */
+TEST (OosServerTest, LayoutDigestIsSameForDomainServedByCache)
+{
+  struct field_change
+  {
+    const char *name;
+    void (*apply) (TP_DOMAIN &domain);
+  };
+  const field_change changes[] =
+  {
+    {
+      "codeset", [] (TP_DOMAIN & d)
+      {
+	d.codeset = INTL_CODESET_ISO88591;
+      }
+    },
+    {
+      "collation_id", [] (TP_DOMAIN & d)
+      {
+	d.collation_id = LANG_COLL_ISO_BINARY;
+	if (d.type->id == DB_TYPE_ENUMERATION)
+	  {
+	    DOM_GET_ENUMERATION (&d).collation_id = LANG_COLL_ISO_BINARY;	/* the two are always set together */
+	  }
+      }
+    },
+    {
+      "collation_flag", [] (TP_DOMAIN & d)
+      {
+	d.collation_flag = TP_DOMAIN_COLL_ENFORCE;
+      }
+    },
+    {
+      "is_desc", [] (TP_DOMAIN & d)
+      {
+	d.is_desc = true;
+      }
+    },
+    {
+      "precision", [] (TP_DOMAIN & d)
+      {
+	d.precision++;
+      }
+    },
+    {
+      "scale", [] (TP_DOMAIN & d)
+      {
+	d.scale++;
+      }
+    },
+  };
+  const DB_TYPE types[] =
+  {
+    DB_TYPE_INTEGER, DB_TYPE_NUMERIC, DB_TYPE_BIT, DB_TYPE_VARBIT, DB_TYPE_BLOB, DB_TYPE_CHAR, DB_TYPE_VARCHAR,
+    DB_TYPE_CLOB, DB_TYPE_JSON, DB_TYPE_ENUMERATION
+  };
+
+  /* an ENUM column always has a label; without one it would match the built-in ENUM domain of the cache, whose
+   * enumeration.collation_id is not its collation_id */
+  char label[] = "a";
+  DB_ENUM_ELEMENT element;
+  memset (&element, 0, sizeof (element));
+  DB_SET_ENUM_ELEM_SHORT (&element, 1);
+  DB_SET_ENUM_ELEM_STRING (&element, label);
+  DB_SET_ENUM_ELEM_STRING_SIZE (&element, 1);
+
+  /* the cache owns or frees what it is given, so it is given a copy; tp_domain_copy () leaves out collation_flag */
+  auto new_domain = [] (const TP_DOMAIN & column, bool as_element) -> TP_DOMAIN *
+  {
+    TP_DOMAIN *domain = tp_domain_copy (&column, false);
+    if (domain == NULL)
+      {
+	return NULL;
+      }
+    domain->collation_flag = column.collation_flag;
+    return as_element ? tp_domain_construct (DB_TYPE_SEQUENCE, NULL, 0, 0, domain) : domain;
+  };
+
+  int n_served = 0;
+  for (bool as_element :
+       {
+	       false, true
+       })
+    {
+      for (DB_TYPE type : types)
+	{
+	  TP_DOMAIN column = *tp_domain_resolve_default (type);
+	  if (type != DB_TYPE_INTEGER && type != DB_TYPE_JSON && type != DB_TYPE_ENUMERATION)
+	    {
+	      column.precision = 24;
+	    }
+	  if (TP_TYPE_HAS_COLLATION (type))
+	    {
+	      column.codeset = INTL_CODESET_UTF8;
+	      column.collation_id = LANG_COLL_UTF8_BINARY;
+	    }
+	  if (type == DB_TYPE_ENUMERATION)
+	    {
+	      DOM_SET_ENUM (&column, &element, 1);
+	      DOM_GET_ENUMERATION (&column).collation_id = LANG_COLL_UTF8_BINARY;
+	    }
+
+	  TP_DOMAIN *held = new_domain (column, as_element);
+	  ASSERT_NE (held, nullptr);
+	  held = tp_domain_cache (held);
+	  ASSERT_NE (held, nullptr);
+
+	  for (const field_change &change : changes)
+	    {
+	      if (as_element && TP_TYPE_HAS_COLLATION (type) && strcmp (change.name, "codeset") == 0)
+		{
+		  /* the codeset follows from the collation, and the comparison of element domains asserts it; the test
+		   * above covers this field without the cache */
+		  continue;
+		}
+
+	      SCOPED_TRACE (std::string (pr_type_name (type)) + (as_element ? " element, " : " column, ") + change.name);
+	      TP_DOMAIN changed = column;
+	      change.apply (changed);
+
+	      TP_DOMAIN *asked = new_domain (changed, as_element);
+	      ASSERT_NE (asked, nullptr);
+	      const std::string asked_bytes = pack_one_column_layout (asked);
+	      ASSERT_FALSE (asked_bytes.empty ());
+
+	      TP_DOMAIN *served = tp_domain_cache (asked);	/* frees asked when it returns another domain */
+	      ASSERT_NE (served, nullptr);
+	      EXPECT_EQ (pack_one_column_layout (served), asked_bytes);
+	      n_served += served == held;
+	    }
+	}
+    }
+  EXPECT_GT (n_served, 0);	/* else nothing above was compared */
+}
+
 /* An enum label is described by its text, not by the bytes enable_string_compression would store for it. */
 TEST (OosServerTest, LayoutDigestDescribesEnumLabelByItsText)
 {
