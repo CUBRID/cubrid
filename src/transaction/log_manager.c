@@ -14742,7 +14742,7 @@ cdc_is_lob_file (THREAD_ENTRY * thread_p, const VFID * vfid)
       er_clear ();
     }
   cdc_log ("cdc_is_lob_file : file (%d|%d) error %d exists %d type %d: %s", vfid->volid, vfid->fileid, error_code,
-	   exists, exists ? (int) ftype : -1, is_lob ? "Internal LOB" : "other");
+	   exists, exists ? (int) ftype : -1, is_lob ? "BLOB/CLOB" : "other");
 
   try
     {

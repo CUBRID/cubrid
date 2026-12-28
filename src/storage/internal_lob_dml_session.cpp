@@ -373,12 +373,12 @@ internal_lob_dml_staging_context::validate_slot (const slot_state &slot) const
   if (slot.config.type == DB_TYPE_BLOB && slot.config.logical_length >= 0
       && !internal_lob_is_valid_blob_bit_length (slot.received, slot.config.logical_length))
     {
-      return stream_session_set_error ("invalid internal BLOB logical length");
+      return stream_session_set_error ("invalid BLOB logical length");
     }
   if (slot.config.type == DB_TYPE_CLOB && slot.config.logical_length >= 0
       && slot.config.logical_length != slot.received)
     {
-      return stream_session_set_error ("invalid internal CLOB logical length");
+      return stream_session_set_error ("invalid CLOB logical length");
     }
   return NO_ERROR;
 }
