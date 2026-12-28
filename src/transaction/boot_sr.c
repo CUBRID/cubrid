@@ -2297,9 +2297,10 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   /* The database pagesize is set by log_get_io_page_size */
 
-  if (log_get_io_page_size (thread_p, boot_Db_full_name, log_path, log_prefix) == -1)
+  if (log_get_io_page_size (thread_p, boot_Db_full_name, log_path, log_prefix, log_prefix) == -1)
     {
-      if (from_backup == false || er_errid () == ER_IO_MOUNT_LOCKED)
+      /* A restore goes on without a readable active log, but not with parameters that are loaded in part */
+      if (from_backup == false || er_errid () == ER_IO_MOUNT_LOCKED || er_errid () == ER_BO_CANT_LOAD_SYSPRM)
 	{
 	  error_code = ER_FAILED;
 	  goto error;
@@ -5551,7 +5552,9 @@ boot_remove_all_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const
 
       /* The database pagesize is set by log_get_io_page_size */
 
-      if (log_get_io_page_size (thread_p, db_fullname, log_path, log_prefix) == -1)
+      /* Without the [@db_name] section, as loaded above: a value given there must not make the removal skip the
+       * temporary volumes */
+      if (log_get_io_page_size (thread_p, db_fullname, log_path, log_prefix, NULL) == -1)
 	{
 	  /*
 	   * There is something wrong with this database... We will only remove
@@ -5775,8 +5778,14 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 
   /* The database pagesize is set by log_get_io_page_size */
 
-  if (log_get_io_page_size (thread_p, boot_Db_full_name, log_path, log_prefix) == -1)
+  if (log_get_io_page_size (thread_p, boot_Db_full_name, log_path, log_prefix, log_prefix) == -1)
     {
+      if (er_errid () == ER_BO_CANT_LOAD_SYSPRM)
+	{
+	  /* The page sizes were read from the log header; do not replace them with the default ones */
+	  error_code = ER_BO_CANT_LOAD_SYSPRM;
+	  goto error_exit;
+	}
       if (recreate_log != 0)
 	{
 	  /*

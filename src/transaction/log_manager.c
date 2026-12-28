@@ -10009,11 +10009,17 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
  *                                        db_logarchive.n
  *                      Log_information = db_loginfo
  *                      Database Backup = db_backup
+ *   prm_db_name(in): Name of the database whose [@db_name] section is loaded when the page sizes change and the
+ *                    system parameters are loaded again, or NULL to load them without that section. Give what the
+ *                    caller gave to its own load.
  *
  * NOTE: Find size of database page according to the log manager.
+ *       When the parameters cannot be loaded again, it returns -1 with ER_BO_CANT_LOAD_SYSPRM, and the page sizes
+ *       are already those of the log header.
  */
 PGLENGTH
-log_get_io_page_size (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath, const char *prefix_logname)
+log_get_io_page_size (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath, const char *prefix_logname,
+		      const char *prm_db_name)
 {
   PGLENGTH db_iopagesize;
   PGLENGTH log_page_size;
@@ -10049,8 +10055,9 @@ log_get_io_page_size (THREAD_ENTRY * thread_p, const char *db_fullname, const ch
 	  else
 	    {
 	      /* size parameters are converted to pages at the page size set when they are loaded */
-	      if (sysprm_reload_and_init (fileio_get_base_file_name (db_fullname), NULL) != NO_ERROR)
+	      if (sysprm_reload_and_init (prm_db_name, NULL) != NO_ERROR)
 		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANT_LOAD_SYSPRM, 0);
 		  LOG_CS_EXIT (thread_p);
 		  return -1;
 		}
