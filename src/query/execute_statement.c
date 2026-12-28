@@ -7804,8 +7804,9 @@ get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char
 	  parser->flag.print_dblink_src_as_written = 0;
 	  parser->custom_print = save_custom;
 
-	  /* kept as it is written when it can be, which compiles to what this statement means */
-	  if (*source != NULL)
+	  /* kept as it is written when it can be, which compiles to what this statement means. A text with BLOB/CLOB read
+	   * as BFILE/CFILE does not: only the printed one has the names of BFILE/CFILE. */
+	  if (*source != NULL && !parser->flag.has_blob_clob_as_external)
 	    {
 	      written = pt_trigger_text_as_written (parser, expr, create->info.create_trigger.text,
 						    create->info.create_trigger.text_base, text_start, text_end, false);

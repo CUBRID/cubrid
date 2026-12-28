@@ -104,7 +104,7 @@ struct xasl_cache_ent
 
 
   EXECUTION_INFO sql_info;	/* cache entry hash key, user input string & plan */
-  int xasl_header_flag;		/* XASL header info */
+  int sql_text_size;		/* bytes of the texts of sql_info, with their NULs */
   XCACHE_RELATED_OBJECT *related_objects;	/* List of objects referenced by XASL cache entry.
 						 * Objects can be:
 						 * 1. classes

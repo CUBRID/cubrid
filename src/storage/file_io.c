@@ -6822,7 +6822,7 @@ fileio_lob_remove_dir (char *path)
  *
  * return: error code.
  * keyword (in): If the keyword ends in '_', every directory under the LOB path whose name starts with it is removed
- *               (e.g. the table-level keyword "<h>_<v>_<f>_", or the temporary dir keyword "ces_").
+ *               (e.g. the table-level keyword "<h>_<v>_<f>_", or the temporary dir keyword "ces_temp_").
  *               Otherwise only the directory with exactly that name is removed (e.g. "<h>_<v>_<f>_<a>").
  *
  * Note: A prefix match on an attribute-level name would also remove the directories of other attributes of the
