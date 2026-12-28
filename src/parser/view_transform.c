@@ -423,6 +423,7 @@ static int mq_invert_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments
 static PT_NODE *mq_expand_derived_column (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name,
 					  bool * is_expandable);
 static int mq_invert_derived_assignments (PARSER_CONTEXT * parser, PT_NODE * statement);
+static bool mq_is_union_all_column_of_attributes (PT_NODE * query, int pos);
 static PT_NODE *mq_push_arg2 (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * dot_arg2);
 static PT_NODE *mq_lambda_node_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *continue_walk);
 static PT_NODE *mq_lambda_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
@@ -9704,8 +9705,8 @@ mq_check_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
  * NOTE:
  *   If the derived table has no such column, one is added. It is put before the other columns, as the OID column is
  *   (pt_add_oid_to_select_list ()): the query may have hidden ORDER BY columns after the last one.
- *   The new name is qualified with the name of the derived table. The printed statement is the key of the XASL cache, and
- *   without it "set a.n = 1, b.n = 2" and "set b.n = 1, a.n = 2" would print the same for two views a and b.
+ *   The new name is qualified with the name of the derived table. The printed statement is the key of the XASL cache,
+ *   and without it "set a.n = 1, b.n = 2" and "set b.n = 1, a.n = 2" would print the same for two views a and b.
  */
 static PT_NODE *
 mq_expose_inner_name (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name)
@@ -9829,23 +9830,81 @@ mq_expose_inner_name_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_a
 }
 
 /*
+ * mq_is_union_all_column_of_attributes () - check whether a column of a UNION ALL query shows a plain column in each of
+ *                                           its SELECTs
+ *   return: true if so
+ *   query(in): UNION ALL query, or one of its SELECTs
+ *   pos(in): position of the column, from 0
+ */
+static bool
+mq_is_union_all_column_of_attributes (PT_NODE * query, int pos)
+{
+  PT_NODE *col;
+
+  if (PT_IS_SELECT (query))
+    {
+      if (PT_IS_VALUE_QUERY (query))
+	{
+	  return false;
+	}
+      for (col = query->info.query.q.select.list; col != NULL && pos > 0; col = col->next, pos--)
+	{
+	  ;
+	}
+      return col != NULL && col->node_type == PT_NAME;
+    }
+
+  if (query->node_type == PT_UNION && query->info.query.all_distinct == PT_ALL)
+    {
+      return (mq_is_union_all_column_of_attributes (query->info.query.q.union_.arg1, pos)
+	      && mq_is_union_all_column_of_attributes (query->info.query.q.union_.arg2, pos));
+    }
+
+  return false;
+}
+
+/*
  * mq_expand_inner_column_node () - expand the columns of the specs below a derived table which are derived tables too
  *   return: node, or what replaces it
  *   parser(in): parser context
  *   node(in): a node of a copied select list item of the derived table
  *   void_arg(in/out): MQ_EXPAND_DERIVED_INFO *
  *   continue_walk(in/out):
+ *
+ * NOTE:
+ *   A column of a UNION ALL view which shows a plain column in each SELECT is kept as it is, as a column the view shows
+ *   as it is: the assignment to it is done through the UNION ALL view, as in "set amount = u.n" with
+ *     create view v as select u.id, u.n as amount from s x, uv u where x.id = u.id limit 5;
  */
 static PT_NODE *
 mq_expand_inner_column_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk)
 {
   MQ_EXPAND_DERIVED_INFO *info = (MQ_EXPAND_DERIVED_INFO *) void_arg;
-  PT_NODE *inner_spec;
+  PT_NODE *inner_spec, *query, *attr;
   bool is_expandable;
+  int pos;
 
   if (node->node_type == PT_NAME && (inner_spec = pt_find_spec (parser, info->inner_specs, node)) != NULL
       && node->info.name.spec_id == inner_spec->info.spec.id)
     {
+      query = inner_spec->info.spec.derived_table;
+      if (query != NULL && (inner_spec->info.spec.flag & PT_SPEC_FLAG_FROM_VCLASS) && PT_IS_UNION (query))
+	{
+	  for (attr = inner_spec->info.spec.as_attr_list, pos = 0; attr != NULL; attr = attr->next, pos++)
+	    {
+	      if (attr->node_type == PT_NAME
+		  && intl_identifier_casecmp (attr->info.name.original, node->info.name.original) == 0)
+		{
+		  break;
+		}
+	    }
+	  if (attr == NULL || !mq_is_union_all_column_of_attributes (query, pos))
+	    {
+	      info->is_expandable = false;
+	    }
+	  return node;
+	}
+
       node = mq_expand_derived_column (parser, inner_spec, node, &is_expandable);
       info->is_expandable = info->is_expandable && is_expandable;
     }
@@ -10148,7 +10207,8 @@ mq_invert_derived_assignments (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   statement(in/out): MERGE statement, its target rewritten as a derived table and expanded
  *
  * NOTE:
- *   When a view is merged, the DELETE condition reads the attributes too (mq_class_lambda ()):
+ *   When a view is merged, the DELETE condition reads the attributes too (mq_class_lambda ()). The same is done here
+ *   for a view which is not merged:
  *     create view v (id, amount) as select id, n + 1 from t limit 1;
  *     merge into v using ... when matched then update set amount = 100 delete where amount = 100;
  *   assigns 99 to n, and the DELETE condition sees the new value.
