@@ -109,7 +109,7 @@ static int or_install_btids_attribute (OR_CLASSREP * rep, int att_id, BTID * id)
 static void or_install_btids_constraint (OR_CLASSREP * rep, DB_SEQ * constraint_seq, BTREE_TYPE type,
 					 const char *cons_name);
 static void or_install_btids_function_info (DB_SEQ * fi_seq, OR_INDEX * index);
-static void or_install_btids (OR_CLASSREP * rep, DB_SEQ * props);
+static int or_install_btids (OR_CLASSREP * rep, DB_SEQ * props);
 static OR_CLASSREP *or_get_current_representation (RECDES * record, int do_indexes);
 static OR_CLASSREP *or_get_old_representation (RECDES * record, int repid, int do_indexes);
 static const char *or_find_diskattr (RECDES * record, int attr_id);
@@ -1565,6 +1565,18 @@ or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue)
   return (found);
 }
 
+static char *
+or_install_btids_name (const char *name)
+{
+  char *copy = strdup (name);
+
+  if (copy == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (name) + 1);
+    }
+  return copy;
+}
+
 /*
  * or_install_btids_foreign_key () -
  *   return:
@@ -1582,17 +1594,18 @@ or_install_btids_foreign_key (const char *fkname, DB_SEQ * fk_seq, OR_INDEX * in
   index->fk = (OR_FOREIGN_KEY *) malloc (sizeof (OR_FOREIGN_KEY));
   if (index->fk == NULL)
     {
-      assert (false);		/* TODO */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_FOREIGN_KEY));
       return;
     }
+  index->fk->next = NULL;
+  index->fk->fkname = NULL;
 
   if (set_get_element_nocopy (fk_seq, 0, &val) != NO_ERROR)
     {
       return;
     }
 
-  index->fk->next = NULL;
-  index->fk->fkname = strdup (fkname);
+  index->fk->fkname = or_install_btids_name (fkname);
 
   args = classobj_decompose_property_oid (db_get_string (&val), &pageid, &slotid, &volid);
   if (args != 3)
@@ -1657,7 +1670,7 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
       fk = (OR_FOREIGN_KEY *) malloc (sizeof (OR_FOREIGN_KEY));
       if (fk == NULL)
 	{
-	  assert (false);	/* TODO */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_FOREIGN_KEY));
 	  return;
 	}
 
@@ -1719,7 +1732,7 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
 	  return;
 	}
       fkname = db_get_string (&val);
-      fk->fkname = strdup (fkname);
+      fk->fkname = or_install_btids_name (fkname);
 
       if (i == 0)
 	{
@@ -1946,6 +1959,7 @@ or_install_btids_class (OR_CLASSREP * rep, BTID * id, DB_SEQ * constraint_seq, i
   if (index->asc_desc == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (int) * att_cnt);
+      free_and_init (index->atts);
       return;
     }
 
@@ -1995,7 +2009,7 @@ or_install_btids_class (OR_CLASSREP * rep, BTID * id, DB_SEQ * constraint_seq, i
 	  index->asc_desc[i] = db_get_int (&att_val);
 	}
     }
-  index->btname = strdup (cons_name);
+  index->btname = or_install_btids_name (cons_name);
 
   set_get_element_nocopy (constraint_seq, get_class_constraint_index (seq_size, SM_CONSTRAINT_STATUS_INDEX), &stat_val);
   index->index_status = (OR_INDEX_STATUS) (db_get_int (&stat_val));
@@ -2225,6 +2239,7 @@ or_install_btids_attribute (OR_CLASSREP * rep, int att_id, BTID * id)
 	}
       else
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (BTID) * ptr->max_btids);
 	  success = 0;
 	}
     }
@@ -2301,11 +2316,11 @@ or_install_btids_constraint (OR_CLASSREP * rep, DB_SEQ * constraint_seq, BTREE_T
 /*
  * or_install_btids () - Install the constraints found on the property list
  *                       into the class and attribute structures
- *   return: void
+ *   return: error code: with ER_OUT_OF_VIRTUAL_MEMORY an index is left out, or a part of one
  *   rep(in): Class representation
  *   props(in): Class property list
  */
-static void
+static int
 or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
 {
   OR_BTREE_PROPERTY property_vars[SM_PROPERTY_NUM_INDEX_FAMILY] = {
@@ -2346,13 +2361,16 @@ or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
 
   n_btids /= 2;
 
+  /* what finds no memory below sets the error */
+  er_stack_push ();
   if (n_btids > 0)
     {
       rep->indexes = (OR_INDEX *) malloc (sizeof (OR_INDEX) * n_btids);
       if (rep->indexes == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_INDEX) * n_btids);
-	  return;
+	  er_stack_pop_and_keep_error ();
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
       /* all zero is also the "not computed" value of repl_key_digest and midxkey_domain, lock-free atomic words */
       memset ((void *) rep->indexes, 0, sizeof (OR_INDEX) * n_btids);
@@ -2390,6 +2408,14 @@ or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
 	    }
 	}
     }
+
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      er_stack_pop_and_keep_error ();
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  er_stack_pop ();
+  return NO_ERROR;
 }
 
 /*
@@ -2857,8 +2883,12 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	    {
 	      goto error_cleanup;
 	    }
-	  or_install_btids (rep, props);
+	  int error = or_install_btids (rep, props);
 	  db_set_free (props);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_cleanup;
+	    }
 	}
       rep->needs_indexes = 0;
     }
@@ -3078,8 +3108,13 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
 	      or_free_classrep (rep);
 	      return NULL;
 	    }
-	  or_install_btids (rep, props);
+	  int error = or_install_btids (rep, props);
 	  db_set_free (props);
+	  if (error != NO_ERROR)
+	    {
+	      or_free_classrep (rep);
+	      return NULL;
+	    }
 	}
       rep->needs_indexes = 0;
     }
@@ -3305,8 +3340,12 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
 		{
 		  goto error;
 		}
-	      or_install_btids (rep, props);
+	      int error = or_install_btids (rep, props);
 	      db_set_free (props);
+	      if (error != NO_ERROR)
+		{
+		  goto error;
+		}
 	    }
 	  rep->needs_indexes = 0;
 	}
