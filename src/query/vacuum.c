@@ -9364,15 +9364,11 @@ vacuum_rv_es_delete_on_postpone (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 	  char *es_uri = NULL;
 
 	  er_clear ();
-	  (void) or_unpack_string (uri_data, &es_uri);
+	  (void) or_unpack_string_nocopy (uri_data, &es_uri);
 	  /* Keep the file: a leak, never a row pointing to a deleted file. Leave a trace of it in the error log
 	   * (a warning is not logged unless error_log_warning is set). */
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB file kept (cannot notify vacuum)",
 		  es_uri != NULL ? es_uri : "unknown file");
-	  if (es_uri != NULL)
-	    {
-	      db_private_free_and_init (thread_p, es_uri);
-	    }
 	  er_clear ();
 	  vacuum_rv_es_keep_sysop_nonempty (thread_p);
 	}
@@ -9420,14 +9416,10 @@ vacuum_es_delete_after_commit_on_disk (THREAD_ENTRY * thread_p, char *uri_data)
   char *es_uri = NULL;
 
   log_flush_commit_with_postpone (thread_p);
-  (void) or_unpack_string (uri_data, &es_uri);
-  if (es_uri != NULL)
+  (void) or_unpack_string_nocopy (uri_data, &es_uri);
+  if (es_uri != NULL && es_delete_file_if_exists (es_uri) != NO_ERROR)
     {
-      if (es_delete_file_if_exists (es_uri) != NO_ERROR)
-	{
-	  er_clear ();
-	}
-      db_private_free_and_init (thread_p, es_uri);
+      er_clear ();
     }
 }
 
