@@ -23,6 +23,8 @@
 
 #include "error_manager.h"		/* er_errid, er_set, ER_INTERRUPTED, ... */
 #include "log_impl.h"			/* logtb_get_check_interrupt, logtb_is_interrupted_tran, ... */
+#include "session.h"			/* session_end_pl_call_for_rtmem_limit */
+#include "thread_manager.hpp"		/* thread_get_thread_entry_info */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -33,12 +35,17 @@ namespace parallel_query
     : m_worker_manager (worker_manager)
     , m_main_thread_ref (main_thread_ref)
     , m_main_error_context (main_thread_ref.get_error_context())
+    , m_rtmem_account (nullptr)
     , m_all_tasks_done_cv ()
     , m_active_tasks_mutex ()
     , m_active_tasks (0)
     , m_has_error (false)
   {
     assert (m_worker_manager != nullptr);
+    cubthread::entry *cur_thread_p = thread_get_thread_entry_info ();
+    m_rtmem_account = rtmem_heap_get_account ((cur_thread_p != nullptr)
+		      ? cur_thread_p->private_heap_id
+		      : main_thread_ref.private_heap_id);
   }
 
   void
@@ -75,6 +82,11 @@ namespace parallel_query
   void
   task_manager::handle_error (cubthread::entry &thread_ref)
   {
+    if (rtmem_account_ends_statement (m_rtmem_account))
+      {
+	/* before the interrupt below, which would end a PL call around the statement as a cancelled one */
+	session_end_pl_call_for_rtmem_limit (&thread_ref, rtmem_account_get_abort_bytes (m_rtmem_account));
+      }
     if (!m_has_error.exchange (true, std::memory_order_acq_rel))
       {
 	m_main_error_context.get_current_error_level ().swap (cuberr::context::get_thread_local_error ());
