@@ -389,6 +389,7 @@ extern "C" {
     std::function<bool (xasl_node *)> executor_iter = [thread_p, worker_manager_p,
 						parallelism, estimated_jobs, &on_trace, &executor_p, xasl_state] (xasl_node *xasl_p) -> bool
     {
+      xasl_p->is_px_job = false;
       if (xasl_p->px_executor == NULL && !XASL_IS_FLAGED (xasl_p, XASL_NO_PARALLEL_SUBQUERY) && (xasl_p->type == BUILDLIST_PROC || xasl_p->type == BUILDVALUE_PROC || xasl_p->type == UNION_PROC
 	  || xasl_p->type == INTERSECTION_PROC || xasl_p->type == DIFFERENCE_PROC || xasl_p->type == MERGELIST_PROC || xasl_p->type == HASHBUILD_PROC))
 	{
