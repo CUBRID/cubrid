@@ -2962,6 +2962,10 @@ xboot_restart_from_backup (THREAD_ENTRY * thread_p, int print_restart, const cha
       return NULL_TRAN_INDEX;
     }
 
+  /* A restore must replay the log; the value is for a restart of a database that recovery cannot open. Force it, as
+   * a value given in the environment is set again at each load. */
+  sysprm_set_force (PRM_ID_FORCE_RESTART_TO_SKIP_RECOVERY, "no");
+
   /* initialize system parameters, with the [@db_name] section: boot_restart_server () loads them again only in
    * SERVER_MODE */
   if (sysprm_load_and_init (db_name, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
