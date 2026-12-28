@@ -25,7 +25,6 @@
 #include "slotted_page.h"
 #include "error_manager.h"
 #include "system_parameter.h"
-#include "runtime_memory.h"
 
 #include <algorithm>
 #include <mutex>
@@ -1511,7 +1510,7 @@ namespace cubstorage
   std::size_t
   bestspace::get_memory_size () const
   {
-    std::size_t size = sizeof (bestspace) + sizeof (bestspace_map);
+    std::size_t size = sizeof (bestspace);
 
     for (std::size_t i = 0; i < m_num_shards; i++)
       {
@@ -1568,7 +1567,7 @@ namespace cubstorage
 	destroy_shard (made);
 	return expected;
       }
-    rtmem_account_external_untunable_delta (static_cast<std::int64_t> (sizeof (shard)));
+    bestspace_count_bytes (sizeof (shard));
     return made;
   }
 
@@ -2115,7 +2114,6 @@ namespace cubstorage
     , m_cache_count (0)
     , m_mutex ()
     , m_quiesced ()
-    , m_freed_bytes (0)
     , m_work (nullptr)
     , m_generation (1)
     , m_creates (0)
@@ -2180,7 +2178,7 @@ namespace cubstorage
 	free_and_init (node);
 	return nullptr;
       }
-    rtmem_account_external_untunable_delta (static_cast<std::int64_t> (node->entry->get_memory_size ()));
+    bestspace_count_bytes (static_cast<std::int64_t> (node->entry->get_memory_size ()));
 
     std::lock_guard<std::mutex> lock (m_mutex);
     if (m_cache_count == 0)
@@ -2223,8 +2221,6 @@ namespace cubstorage
 	destroy_or_drop_entry (node);
       }
     wait_work_locked (lock, vfid);
-    lock.unlock ();
-    count_freed ();
   }
 
   void
@@ -2240,8 +2236,6 @@ namespace cubstorage
 	destroy_or_drop_entry (node);
       }
     wait_work_locked (lock, &hfid->vfid);
-    lock.unlock ();
-    count_freed ();
   }
 
   bestspace *
@@ -2334,7 +2328,6 @@ namespace cubstorage
 	  unpin_locked ((registry_entry *) pins[i].node);
 	}
     }
-    count_freed ();
     if (pins != nullptr)
       {
 	free_and_init (pins);
@@ -2361,12 +2354,9 @@ namespace cubstorage
   void
   bestspace_registry::unpin (pinned &pin)
   {
-    {
-      std::lock_guard<std::mutex> lock (m_mutex);
+    std::lock_guard<std::mutex> lock (m_mutex);
 
-      unpin_locked ((registry_entry *) pin.node);
-    }
-    count_freed ();
+    unpin_locked ((registry_entry *) pin.node);
     pin.entry = nullptr;
     pin.node = nullptr;
   }
@@ -2612,22 +2602,10 @@ namespace cubstorage
   void
   bestspace_registry::destroy_entry (registry_entry *entry)
   {
-    m_freed_bytes.fetch_add (static_cast<std::int64_t> (entry->entry->get_memory_size ()), std::memory_order_relaxed);
+    bestspace_count_bytes (-static_cast<std::int64_t> (entry->entry->get_memory_size ()));
     entry->entry->~bestspace ();
     free_and_init (entry->entry);
     free_and_init (entry);
-  }
-
-  // the caller has let m_mutex go
-  void
-  bestspace_registry::count_freed ()
-  {
-    std::int64_t freed = m_freed_bytes.exchange (0, std::memory_order_relaxed);
-
-    if (freed != 0)
-      {
-	rtmem_account_external_untunable_delta (-freed);
-      }
   }
 
   // a node already taken out of the global list: a pinned one stays until its last unpin

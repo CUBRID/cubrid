@@ -57,6 +57,7 @@
 #include "dbtype.h"
 #include "string_opfunc.h"
 #include "runtime_memory.h"
+#include "work_memory.h"
 
 #if defined (SERVER_MODE)
 #include "thread_daemon.hpp"
@@ -847,6 +848,7 @@ session_control_daemon_execute (cubthread::entry & thread_ref)
     }
 
   session_drain_rtmem_kills (&thread_ref);
+  workmem_check_bestspaces ();
   rtmem_periodic_check ();
   log_prior_pool_trim ();
   session_drain_rtmem_kills (&thread_ref);

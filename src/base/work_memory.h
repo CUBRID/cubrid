@@ -62,6 +62,7 @@ typedef struct workmem_area
 extern void workmem_initialize (void);
 extern void workmem_finalize (void);
 extern void workmem_refresh_config (void);
+extern void workmem_check_bestspaces (void);
 extern workmem_policy_t workmem_get_policy (void);
 
 /* Workarea budget API for tunable operators.

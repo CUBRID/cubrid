@@ -1557,12 +1557,6 @@ rtmem_account_add_external_untunable (rtmem_query_account_t * acc, int64_t delta
     }
 }
 
-void
-rtmem_account_external_untunable_delta (int64_t delta_bytes)
-{
-  rtmem_account_add_external_untunable (NULL, delta_bytes);
-}
-
 int64_t
 rtmem_get_untunable_bytes (void)
 {

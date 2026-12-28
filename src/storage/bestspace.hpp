@@ -339,7 +339,7 @@ namespace cubstorage
       ~bestspace ();
       // false: no memory for the first shard, the bestspace cannot be used
       bool has_first_shard () const;
-      // the bytes of this object, its map without the map's nodes, and its shards
+      // the bytes of this object and its shards; the map counts itself
       std::size_t get_memory_size () const;
 
       int find (cubthread::entry &thread_ref, OID *class_oid, HFID *hfid, std::uint16_t size, bool is_newrec,
@@ -642,9 +642,6 @@ namespace cubstorage
 	bool refused;		// begin_work () refused the file meanwhile: end_quiesce () wakes the daemon
       };
       quiesced_file m_quiesced[MAX_QUIESCED];	// under m_mutex
-      // bytes destroy_entry () freed, not yet taken off the runtime memory: count_freed () does it without m_mutex, as
-      // it may look for the statements to stop
-      std::atomic<std::int64_t> m_freed_bytes;
       work *m_work;		// the background work in progress, under m_mutex
 
       alignas (64) std::atomic<uint64_t> m_generation;
@@ -657,7 +654,6 @@ namespace cubstorage
 
       void insert_entry (registry_entry *&head, registry_entry *entry);
       void destroy_entry (registry_entry *entry);
-      void count_freed ();
       void destroy_or_drop_entry (registry_entry *entry);	// under m_mutex
       void unpin_locked (registry_entry *entry);	// under m_mutex
       // under m_mutex
