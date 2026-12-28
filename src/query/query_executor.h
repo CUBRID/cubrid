@@ -101,6 +101,7 @@ struct xasl_state
 {
   VAL_DESCR vd;			/* Value Descriptor */
   QUERY_ID query_id;		/* Query associated with XASL */
+  struct rtmem_query_ctx *qctx;	/* the context of query_id, alive as long as the state; NULL when it has none */
   int qp_xasl_line;		/* Error line */
   xasl_node *xasl;		/* the root of the XASL tree run under this state, whose CTEs a parallel scan's workers
 				 * read (parallel_scan::pre_execution_info::capture_cte_lists ()) */
@@ -118,6 +119,7 @@ extern int qexec_execute_mainblock (THREAD_ENTRY * thread_p, xasl_node * xasl, x
 extern int qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xstate);
 extern int qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xstate);
 extern int qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool for_parallel_aptr);
+extern void qexec_clear_worker_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl_tree, xasl_node * xasl);
 extern void qexec_clear_topn_items (THREAD_ENTRY * thread_p, xasl_node * xasl);
 extern int qexec_clear_pred_context (THREAD_ENTRY * thread_p, pred_expr_with_context * pred_filter,
 				     bool dealloc_dbvalues);
@@ -208,11 +210,12 @@ extern SCAN_CODE qexec_execute_scan_ptr (THREAD_ENTRY * thread_p, xasl_node * xa
 					 void *scan_func_ptr);
 extern bool qexec_block_waits_per_row (const xasl_node * xasl);
 extern SCAN_CODE qexec_reset_sa_inner_scan_block (THREAD_ENTRY * thread_p, xasl_node * inner);
-extern void qexec_nl_batch_arm_worker (THREAD_ENTRY * thread_p, xasl_node * xasl);
+extern void qexec_nl_batch_arm_worker (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state);
 extern bool qexec_nl_batch_flush_worker (xasl_node * xasl);
 extern bool qexec_nl_batch_holds_across (const xasl_node * xasl);
 extern void qexec_nl_batch_free_chain (THREAD_ENTRY * thread_p, xasl_node * xasl);
-extern void qexec_nl_batch_arm_phase2 (THREAD_ENTRY * thread_p, xasl_node * root, xasl_node * stage);
+extern void qexec_nl_batch_arm_phase2 (THREAD_ENTRY * thread_p, xasl_node * root, xasl_node * stage,
+				       xasl_state * xasl_state);
 extern void qexec_nl_batch_note_miss (void *arg);
 extern int qexec_execute_dptr_list (THREAD_ENTRY * thread_p, xasl_node * dptr_list, xasl_state * xstate, bool truncate);
 extern int qexec_execute_obj_fetch (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
