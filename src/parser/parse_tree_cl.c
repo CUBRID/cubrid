@@ -11009,7 +11009,8 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
       q = pt_append_varchar (parser, q, r1);
       q = pt_append_nulstring (parser, q, pt_show_binopcode (p->info.expr.op));
-      if (p->info.expr.arg2->node_type == PT_VALUE && p->info.expr.arg2->type_enum == PT_TYPE_NULL)
+      if (p->info.expr.arg2 != NULL && p->info.expr.arg2->node_type == PT_VALUE
+	  && p->info.expr.arg2->type_enum == PT_TYPE_NULL)
 	{
 	  /* UNKNOWN is a NULL value, but IS NULL is another operator */
 	  q = pt_append_nulstring (parser, q, "unknown");
