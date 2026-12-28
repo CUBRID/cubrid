@@ -26,6 +26,7 @@
 #include "internal_lob_stream_kind.h"
 #include <iterator>
 #include <new>
+#include "system_parameter.h"
 #include "thread_manager.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -86,6 +87,163 @@ internal_lob_upload_store::append_to (internal_lob_temp_spool &spool, const char
 
   m_staged_bytes += spool.size () - before;
   return error;
+}
+
+/* Plain bytes of each block of a query's value but the last */
+static const int INTERNAL_LOB_UPLOAD_BLOCK_SIZE = 8 * IO_MAX_PAGE_SIZE;
+
+/*
+ * append_blocks () - Stage the whole value of a query as blocks.  A CLOB is compressed, as it would be in the list
+ *   file of the query, so it takes about the same temp space.
+ *
+ * The caller does not hold m_mutex: workers of the query compress at the same time and take it to write a block.
+ */
+int
+internal_lob_upload_store::append_blocks (payload &staged, const char *data, int size)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  const int room = cubcompress::bound<cubcompress::LZ4> (INTERNAL_LOB_UPLOAD_BLOCK_SIZE);
+  char *compressed = NULL;
+  int done, count;
+  int error = NO_ERROR;
+
+  assert (staged.owner != 0 && staged.in_shared && staged.blocks.empty ());
+
+  try
+    {
+      staged.blocks.reserve (size / INTERNAL_LOB_UPLOAD_BLOCK_SIZE + 1);
+    }
+  catch (std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size / INTERNAL_LOB_UPLOAD_BLOCK_SIZE + 1) * sizeof (block));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  if (staged.type == DB_TYPE_CLOB && prm_get_bool_value (PRM_ID_ENABLE_STRING_COMPRESSION))
+    {
+      compressed = (char *) db_private_alloc (thread_p, room);
+      if (compressed == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+    }
+
+  for (done = 0; done < size && error == NO_ERROR; done += count)
+    {
+      const char *stored = data + done;
+      block piece;
+
+      count = MIN (size - done, INTERNAL_LOB_UPLOAD_BLOCK_SIZE);
+      piece.header.plain_length = count;
+      piece.header.stored_length = count;
+      piece.header.compressed = false;
+      if (compressed != NULL)
+	{
+	  int length = cubcompress::compress<cubcompress::LZ4> (stored, count, compressed, room);
+
+	  if (length <= 0)
+	    {
+	      /* the output room is the bound of the block, so this fails only on a broken input */
+	      ASSERT_ERROR_AND_SET (error);
+	      break;
+	    }
+	  if (length < count)
+	    {
+	      stored = compressed;
+	      piece.header.stored_length = length;
+	      piece.header.compressed = true;
+	    }
+	}
+
+      std::lock_guard<std::mutex> guard (m_mutex);
+      piece.start = staged.shared->spool.size ();
+      error = append_to (staged.shared->spool, stored, piece.header.stored_length);
+      staged.blocks.push_back (piece);
+    }
+
+  if (compressed != NULL)
+    {
+      db_private_free_and_init (thread_p, compressed);
+    }
+  return error;
+}
+
+/* read_blocks () context: a reader of one payload, which use_count pins */
+struct internal_lob_upload_store::block_reader
+{
+  const payload *source;
+  FILE_FIND_NTH_CURSOR *cursor;
+  char *plain;			/* room for a plain block and the stored one, or NULL until a compressed one is read */
+  int current;			/* the block in plain, or -1 */
+};
+
+/* heap_internal_lob_insert_stream () reader over the blocks of a query's value.  It is asked for the value from its end,
+ * so a range over two blocks is filled from its end too: each block is decoded once. */
+int
+internal_lob_upload_store::read_blocks (void *ctx, DB_BIGINT offset, char *buf, int size)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  block_reader *reader = (block_reader *) ctx;
+  const internal_lob_temp_spool &spool = reader->source->shared->spool;
+  int error = NO_ERROR;
+
+  if (buf == NULL || size <= 0 || offset < 0 || offset > reader->source->received - size)
+    {
+      return stream_session_set_error ("invalid LOB staged range read");
+    }
+
+  while (size > 0)
+    {
+      const int index = (int) ((offset + size - 1) / INTERNAL_LOB_UPLOAD_BLOCK_SIZE);
+      const DB_BIGINT block_offset = (DB_BIGINT) index * INTERNAL_LOB_UPLOAD_BLOCK_SIZE;
+      const int in_block = (int) (MAX (offset, block_offset) - block_offset);
+      const int count = (int) (offset + size - block_offset) - in_block;
+      const block &piece = reader->source->blocks[index];
+      char *out = buf + size - count;
+
+      if (!piece.header.compressed)
+	{
+	  error = spool.read (thread_p, piece.start + in_block, out, count, reader->cursor);
+	}
+      else
+	{
+	  if (reader->plain == NULL)
+	    {
+	      reader->plain = (char *) db_private_alloc (thread_p, 2 * INTERNAL_LOB_UPLOAD_BLOCK_SIZE);
+	      if (reader->plain == NULL)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  return error;
+		}
+	    }
+	  if (reader->current != index)
+	    {
+	      char *stored = reader->plain + INTERNAL_LOB_UPLOAD_BLOCK_SIZE;
+
+	      reader->current = -1;
+	      error = spool.read (thread_p, piece.start, stored, piece.header.stored_length, reader->cursor);
+	      if (error == NO_ERROR)
+		{
+		  error = internal_lob_unit_decode (piece.header, stored, reader->plain);
+		}
+	      if (error == NO_ERROR)
+		{
+		  reader->current = index;
+		}
+	    }
+	  if (error == NO_ERROR)
+	    {
+	      memcpy (out, reader->plain + in_block, count);
+	    }
+	}
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      size -= count;
+    }
+  return NO_ERROR;
 }
 
 /* An upload of unknown length that reaches a sector in a shared spool goes on in a spool of its own.  Caller holds
@@ -231,7 +389,7 @@ internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT
 int
 internal_lob_upload_store::append (INT64 token, const char *data, int data_size)
 {
-  std::lock_guard<std::mutex> guard (m_mutex);
+  std::unique_lock<std::mutex> guard (m_mutex);
   auto found = m_payloads.find (token);
   bool move;
   int error = NO_ERROR;
@@ -243,15 +401,35 @@ internal_lob_upload_store::append (INT64 token, const char *data, int data_size)
     {
       return stream_session_set_error ("invalid LOB upload chunk or token");
     }
-  if (found->second.owner != 0 && found->second.received == 0)
+  if (found->second.owner != 0)
     {
-      /* workers of the query may have staged since begin (); one append () brings the whole value */
-      found->second.base = found->second.shared->spool.size ();
+      /* one append () brings the whole value; use_count keeps the payload while m_mutex is free */
+      payload &staged = found->second;
+
+      if (staged.received > 0)
+	{
+	  return stream_session_set_error ("invalid LOB upload chunk or token");
+	}
+      staged.use_count++;
+      guard.unlock ();
+      error = append_blocks (staged, data, data_size);
+      guard.lock ();
+      staged.use_count--;
+      if (error == NO_ERROR && staged.pending_erase)
+	{
+	  error = stream_session_set_error ("LOB upload was dropped while it was staged");
+	}
+      if (error != NO_ERROR)
+	{
+	  erase (m_payloads.find (token));
+	  return error;
+	}
+      staged.received = data_size;
+      return NO_ERROR;
     }
   /* only an upload of unknown length grows to a sector in a shared spool; it is copied out first */
-  move = found->second.in_shared && found->second.owner == 0 && found->second.received + data_size >= DB_SECTORSIZE;
-  if (found->second.owner == 0
-      && m_staged_bytes > INTERNAL_LOB_UPLOAD_MAX_STAGED_BYTES - data_size - (move ? found->second.received : 0))
+  move = found->second.in_shared && found->second.received + data_size >= DB_SECTORSIZE;
+  if (m_staged_bytes > INTERNAL_LOB_UPLOAD_MAX_STAGED_BYTES - data_size - (move ? found->second.received : 0))
     {
       return stream_session_set_error ("too many LOB uploads pending in this session; execute or close them");
     }
@@ -332,6 +510,7 @@ internal_lob_upload_store::consume (THREAD_ENTRY *thread_p, INT64 token, const O
 {
   FILE_FIND_NTH_CURSOR cursor = FILE_FIND_NTH_CURSOR_INITIALIZER;
   internal_lob_spool_range range = { NULL, 0, 0, &cursor };
+  block_reader blocks = { NULL, &cursor, NULL, -1 };
   DB_BIGINT data_length, logical_length;
   int error;
 
@@ -361,12 +540,21 @@ internal_lob_upload_store::consume (THREAD_ENTRY *thread_p, INT64 token, const O
     range.spool = found->second.in_shared ? &found->second.shared->spool : &found->second.spool;
     range.base = found->second.in_shared ? found->second.base : 0;
     range.length = found->second.received;
+    if (found->second.owner != 0)
+      {
+	blocks.source = &found->second;
+      }
     found->second.use_count++;
   }
 
-  error = heap_internal_lob_insert_stream (thread_p, class_oid, internal_lob_spool_range_reader, &range,
-	  data_length, expected_type == DB_TYPE_BLOB ? logical_length : -1,
-	  &locator);
+  error = heap_internal_lob_insert_stream (thread_p, class_oid,
+	  blocks.source != NULL ? read_blocks : internal_lob_spool_range_reader,
+	  blocks.source != NULL ? (void *) &blocks : (void *) &range, data_length,
+	  expected_type == DB_TYPE_BLOB ? logical_length : -1, &locator);
+  if (blocks.plain != NULL)
+    {
+      db_private_free_and_init (thread_p, blocks.plain);
+    }
 
   {
     std::lock_guard<std::mutex> guard (m_mutex);
