@@ -1105,6 +1105,16 @@ pt_copy_members_of_other_parser (PARSER_CONTEXT * parser, PT_NODE * new_node)
       return pt_copy_string_member (parser, &new_node->info.function.generic_name);
 
     case PT_METHOD_CALL:
+      if (!PT_IS_METHOD (new_node))
+	{
+	  /* the walk visits the name of a method only, not that of a stored procedure or function */
+	  list = new_node->info.method_call.method_name;
+	  new_node->info.method_call.method_name = parser_copy_tree (parser, list);
+	  if (list != NULL && new_node->info.method_call.method_name == NULL)
+	    {
+	      return false;
+	    }
+	}
       return pt_copy_string_member (parser, (const char **) &new_node->info.method_call.auth_name);
 
     case PT_JSON_TABLE_NODE:
