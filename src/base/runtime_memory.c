@@ -2321,7 +2321,7 @@ rtmem_note_growth (rtmem_query_account_t * acc, size_t grown_bytes, int64_t tota
 	}
       usecs *= times;
     }
-  else
+  else if (max_bytes > 0)
     {
       usecs *= (double) (max_bytes - now) / max_bytes;
     }
