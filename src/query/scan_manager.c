@@ -3075,22 +3075,36 @@ scan_get_index_root_info (THREAD_ENTRY * thread_p, INDX_INFO * indx_info, bool i
     }
   else
     {
-      /* a NULL takes no room in the key: as long as no key without a NULL was inserted, a longer one may come */
-      int full_key_len = or_multi_header_size (btid_int->key_type->precision);
+      TP_DOMAIN *dom;
 
-      for (TP_DOMAIN * dom = btid_int->key_type->setdomain; dom != NULL; dom = dom->next)
+      for (dom = btid_int->key_type->setdomain; dom != NULL; dom = dom->next)
 	{
-	  const int len = tp_domain_disk_size (dom);
-
-	  if (len < 0)
+	  if (pr_is_variable_type (TP_DOMAIN_TYPE (dom)))
 	    {
-	      /* a type of variable length */
 	      info->is_max_key_len_fixed = false;
 	      break;
 	    }
-	  full_key_len += len;
 	}
-      info->is_max_key_len_fixed = info->is_max_key_len_fixed && info->max_key_len >= full_key_len;
+      if (info->is_max_key_len_fixed)
+	{
+	  /* A NULL takes no room in the key: as long as no key without a NULL was inserted, a longer one may come. An
+	   * index with a column of variable length comes here at each open of a covered scan and does not need this. */
+	  int full_key_len = or_multi_header_size (btid_int->key_type->precision);
+
+	  for (dom = btid_int->key_type->setdomain; dom != NULL; dom = dom->next)
+	    {
+	      const int len = tp_domain_disk_size (dom);
+
+	      if (len < 0)
+		{
+		  /* BIT without a precision */
+		  info->is_max_key_len_fixed = false;
+		  break;
+		}
+	      full_key_len += len;
+	    }
+	  info->is_max_key_len_fixed = info->is_max_key_len_fixed && info->max_key_len >= full_key_len;
+	}
     }
 
   info->key_type = btid_int->key_type;
