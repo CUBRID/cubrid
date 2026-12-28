@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -38,6 +37,7 @@ typedef struct val_descr VAL_DESCR;
 typedef struct val_list_node VAL_LIST;
 typedef struct xasl_node XASL_NODE;
 struct xasl_state;
+struct rtmem_query_ctx;
 
 #define HJOIN_MIN_NUM_PARTS		2
 #define HJOIN_DEFAULT_NUM_PARTS		16
@@ -72,12 +72,16 @@ hjoin_part_of_hash (UINT64 h64, int num_parts)
 /*
  * Blocked Bloom runtime filter (single 64-bit word, 2 bits per key: 1 cache-line load per probe).
  */
+struct rtmem_query_ctx;
+
 typedef struct hjoin_runtime_filter HJOIN_RUNTIME_FILTER;
 struct hjoin_runtime_filter
 {
   UINT64 *words;		/* [word_mask + 1] 64-bit blocks */
   UINT64 word_mask;		/* (num_words - 1), power-of-2 - 1 */
   UINT64 n_keys;		/* build rows inserted into the filter */
+  struct rtmem_query_ctx *qctx;	/* owning query-lifetime context for words + struct */
+  struct workmem_area *wm_area;	/* of the join: the words are a part of what it uses */
 };
 
 static inline void
@@ -103,7 +107,8 @@ hjoin_rtf_test_hash64 (const HJOIN_RUNTIME_FILTER * rtf, UINT64 h64)
 }
 
 /*
- * Per-key compile-time resolved domain, converter, and uncoerced comparison.
+ * Per-key compile-time resolved domain, converter, and comparison of a probe and a build value
+ * (domain_decide_hash_join_key ()): with coercion for keys of two types and for JSON and collection keys.
  */
 typedef struct hjoin_key_domain HJOIN_KEY_DOMAIN;
 struct hjoin_key_domain
@@ -205,6 +210,7 @@ struct hjoin_rtf_entry
 typedef struct hjoin_rtf_list HJOIN_RTF_LIST;
 struct hjoin_rtf_list
 {
+  struct rtmem_query_ctx *qctx;
   int count;
   HJOIN_RTF_ENTRY entries[HJOIN_RTF_MAX_PER_SCAN];
 };
@@ -218,13 +224,14 @@ extern int hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE *
 extern void hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl);
 extern bool hjoin_chain_has_hash_probe (const XASL_NODE * root_xasl);
 extern bool hjoin_chain_defers_rows (const XASL_NODE * xasl);
+extern void hjoin_build_stats_reset (HASHBUILD_STATS * stats);
 
 /* Multi-stage Blocked Bloom RTF runtime helpers */
 extern bool hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry);
 extern void hjoin_rtf_list_mark_applied (XASL_NODE * xasl);
 extern unsigned int hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 * dropped);
 extern bool hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int *disabled_mask_out);
-extern int hjoin_rtf_hash_outer_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT32 * out_hash32);
+extern int hjoin_rtf_hash_probe_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT64 * out_hash64);
 extern int hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NODE * orig);
 extern void hjoin_rtf_unbind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, XASL_NODE * orig);
 extern void hjoin_rtf_free_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl);

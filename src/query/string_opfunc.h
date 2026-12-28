@@ -57,6 +57,9 @@ typedef struct cub_compiled_regex cub_compiled_regex;
 #define QSTR_IS_PADDED_LENGTH(s)     (((s) == DB_TYPE_CHAR)    || ((s) == DB_TYPE_BIT))
 #define QSTR_IS_UNPADDED_LENGTH(s)   (((s) == DB_TYPE_VARCHAR) || ((s) == DB_TYPE_VARBIT))
 
+#define QSTR_IS_LOB(s)           (((s)==DB_TYPE_CLOB) || \
+                                  ((s)==DB_TYPE_BLOB))
+
 #define QSTR_NUM_BYTES(a)            (((a) + 7) / 8)
 
 #define QSTR_CHAR_COMPARE(id, string1, size1, string2, size2, ti) \
@@ -204,17 +207,30 @@ extern int get_day (int month, int day, int year);
 extern int db_string_compare (const DB_VALUE * string1, const DB_VALUE * string2, DB_VALUE * result);
 extern int db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string2, DB_VALUE * db_result,
 				    TP_DOMAIN * key_domain);
+/* A buffer an expression node keeps for its results, row after row: the plan bounds them by max_size bytes, the
+ * terminator included, and the first result allocates it.  A result that points into it does not own it (need_clear is
+ * off) and holds until the node's next evaluation, as one that owns its memory does. */
+typedef struct qstr_kept_buffer QSTR_KEPT_BUFFER;
+struct qstr_kept_buffer
+{
+  char *buf;
+  int max_size;			/* 0: the node keeps none */
+};
+#define QSTR_KEPT_BUFFER_LIMIT 4096	/* the most one node keeps in one thread */
+
+#ifdef __cplusplus		/* C has no default arguments; no C file calls these two */
 extern int db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VALUE * result,
-				  DB_DATA_STATUS * data_status);
+				  DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept = NULL);
+extern int db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_string,
+				const DB_VALUE * start_position, const DB_VALUE * extraction_length,
+				DB_VALUE * sub_string, QSTR_KEPT_BUFFER * kept = NULL);
+#endif
 extern int db_string_append (DB_VALUE * string1, const DB_VALUE * string2, int *capacity, int max_size);
 extern int db_string_append_zero_bytes (DB_VALUE * string, int bytes, int *capacity, int max_size);
 extern int db_string_chr (DB_VALUE * res, DB_VALUE * dbval1, DB_VALUE * dbval2);
 extern int db_string_instr (const DB_VALUE * src_string, const DB_VALUE * sub_string, const DB_VALUE * start_pos,
 			    DB_VALUE * result);
 extern int db_string_position (const DB_VALUE * sub_string, const DB_VALUE * src_string, DB_VALUE * result);
-extern int db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_string,
-				const DB_VALUE * start_position, const DB_VALUE * extraction_length,
-				DB_VALUE * sub_string);
 extern int db_string_quote (const DB_VALUE * src_string, DB_VALUE * res);
 extern int db_string_repeat (const DB_VALUE * src_string, const DB_VALUE * count, DB_VALUE * result);
 extern int db_string_substring_index (DB_VALUE * src_string, DB_VALUE * delim_string, const DB_VALUE * count,
@@ -357,15 +373,36 @@ extern int db_date_diff (const DB_VALUE * date_value1, const DB_VALUE * date_val
 extern int db_from_unixtime (const DB_VALUE * src_date, const DB_VALUE * format, const DB_VALUE * date_lang,
 			     DB_VALUE * result, const TP_DOMAIN * domain);
 extern int db_time_diff (const DB_VALUE * datetime_value1, const DB_VALUE * datetime_value2, DB_VALUE * result);
+extern int db_bit_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_char_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_bfile_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VALUE * result_value);
+extern int db_bfile_from_file (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_bfile_length (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_char_to_cfile (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_cfile_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value);
+extern int db_cfile_from_file (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_cfile_length (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_bit_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_blob_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VALUE * result_value);
 extern int db_blob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_blob_from_file_pending (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_blob_length (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_char_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_clob_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value);
+#if defined (SERVER_MODE) || defined (SA_MODE)
+extern int db_internal_lob_to_scalar_stream (const DB_VALUE * src_value, const DB_VALUE * codeset_value,
+					     DB_VALUE * result_value, bool * is_streamed);
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 extern int db_clob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_clob_from_file_pending (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_clob_length (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_bfile_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_bfile_to_blob_pending (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_blob_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_cfile_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_cfile_to_clob_pending (const DB_VALUE * src_value, DB_VALUE * result_value);
+extern int db_clob_to_cfile (const DB_VALUE * src_value, DB_VALUE * result_value);
 extern int db_get_date_quarter (const DB_VALUE * src_date, DB_VALUE * result);
 #if !defined (SERVER_MODE)
 extern int db_get_date_weekday (const DB_VALUE * src_date, const int type, DB_VALUE * result);

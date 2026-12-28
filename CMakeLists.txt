@@ -413,7 +413,6 @@ set(COMPAT_DIR               ${CMAKE_SOURCE_DIR}/src/compat)
 set(CONNECTION_DIR           ${CMAKE_SOURCE_DIR}/src/connection)
 set(DEBUGGING_DIR            ${CMAKE_SOURCE_DIR}/src/debugging)
 set(EXECUTABLES_DIR          ${CMAKE_SOURCE_DIR}/src/executables)
-set(HEAPLAYERS_DIR           ${CMAKE_SOURCE_DIR}/src/heaplayers)
 set(SP_DIR                   ${CMAKE_SOURCE_DIR}/src/sp)
 set(LOADDB_DIR               ${CMAKE_SOURCE_DIR}/src/loaddb)
 set(METHOD_DIR               ${CMAKE_SOURCE_DIR}/src/method)
@@ -431,6 +430,8 @@ set(STORAGE_DIR              ${CMAKE_SOURCE_DIR}/src/storage)
 set(THREAD_DIR               ${CMAKE_SOURCE_DIR}/src/thread)
 set(TOOLS_DIR                ${CMAKE_SOURCE_DIR}/cubrid-cci/src/tools)
 set(TRANSACTION_DIR          ${CMAKE_SOURCE_DIR}/src/transaction)
+set(APPLIER_DIR              ${CMAKE_SOURCE_DIR}/src/transaction/applier)
+set(WRITESET_DIR             ${CMAKE_SOURCE_DIR}/src/transaction/writeset)
 set(WIN_TOOLS_DIR            ${CMAKE_SOURCE_DIR}/src/win_tools)
 set(XASL_DIR                 ${CMAKE_SOURCE_DIR}/src/xasl)
 set(PARALLEL_QUERY_DIR       ${CMAKE_SOURCE_DIR}/src/query/parallel)
@@ -450,7 +451,6 @@ include_directories(
   src/connection
   src/debugging
   src/executables
-  src/heaplayers
   src/sp
   src/loaddb
   src/method
@@ -465,6 +465,8 @@ include_directories(
   src/storage
   src/thread
   src/transaction
+  src/transaction/applier
+  src/transaction/writeset
   src/xasl
   src/query/parallel/px_merge_join
   src/query/parallel/px_scan

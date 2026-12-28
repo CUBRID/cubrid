@@ -74,6 +74,8 @@
 #include "sp_context_rules.hpp"
 #include "filesys_temp.hpp"
 #include "transaction_cl.h"
+#include "work_space.h"
+#include "xa_xid.h"
 
 #if !defined(WINDOWS)
 void (*prev_sigfpe_handler) (int) = SIG_DFL;
@@ -303,7 +305,7 @@ install_static_methods (void)
  * db_path(in)	    :
  * vol_path(in)     :
  * log_path(in)     :
- * lob_path(in)     :
+ * lobfile_path(in)     :
  * host_name(in)    :
  * overwrite(in)    :
  * comments(in)     : additional comments to be added to the label
@@ -318,9 +320,9 @@ install_static_methods (void)
 
 int
 db_init (const char *program, int print_version, const char *dbname, const char *db_path, const char *vol_path,
-	 const char *log_path, const char *lob_path, const char *host_name, const bool overwrite, const char *comments,
-	 const char *addmore_vols_file, int npages, int desired_pagesize, int log_npages, int desired_log_page_size,
-	 const char *lang_charset)
+	 const char *log_path, const char *lobfile_path, const char *host_name, const bool overwrite,
+	 const char *comments, const char *addmore_vols_file, int npages, int desired_pagesize, int log_npages,
+	 int desired_log_page_size, const char *lang_charset)
 {
 #if defined (CUBRID_DEBUG)
   int value;
@@ -420,7 +422,7 @@ db_init (const char *program, int print_version, const char *dbname, const char 
   db_path_info.db_path = (char *) db_path;
   db_path_info.vol_path = (char *) vol_path;
   db_path_info.log_path = (char *) log_path;
-  db_path_info.lob_path = (char *) lob_path;
+  db_path_info.lobfile_path = (char *) lobfile_path;
   db_path_info.db_host = (char *) host_name;
   db_path_info.db_comments = (char *) comments;
 
@@ -1181,7 +1183,7 @@ db_restart_sub (int sub_index)
     }
 
   /*
-   * A sub-client does not create its own workspace heap (ws_init (true)) and the lea heap of the main client is
+   * A sub-client does not create its own workspace heap (ws_init (true)) and that of the main client is
    * not thread-safe. Let the threads other than the heap owner use malloc/free instead (see db_ws_alloc ()).
    * It must be set before any workspace allocation in this thread.
    */
@@ -1460,6 +1462,9 @@ db_end_session (void)
 {
   int retval;
 
+  /* the locators this session was given go with it, also when the server is gone: a CAS serves another client next */
+  internal_lob_locator_forget_issued ();
+
   CHECK_CONNECT_ERROR ();
 
   if (db_get_session_id () == DB_EMPTY_SESSION)
@@ -1532,6 +1537,21 @@ db_get_variable (DB_VALUE * name, DB_VALUE * value)
  */
 
 /*
+ * db_free_rolled_back_objects() - free the classes and instances that rollbacks took out of the workspace
+ * return : none
+ *
+ * note : a procedure can end the transaction while a statement of this client waits for it and holds them
+ */
+static void
+db_free_rolled_back_objects (void)
+{
+  if (!tran_is_in_libcas ())
+    {
+      ws_free_deferred_objects ();
+    }
+}
+
+/*
  * db_commit_transaction() - Commits the current transaction.
  *    You must call this function if you want changes to be made permanent.
  * return : error code.
@@ -1557,6 +1577,7 @@ db_commit_transaction (void)
   retval = tran_commit (false);
 
   cubmethod::get_callback_handler ()->free_query_handle_all (true);
+  db_free_rolled_back_objects ();
 
   return (retval);
 }
@@ -1587,6 +1608,7 @@ db_abort_transaction (void)
   error = tran_abort ();
 
   cubmethod::get_callback_handler ()->free_query_handle_all (true);
+  db_free_rolled_back_objects ();
 
   return (error);
 }
@@ -1884,6 +1906,29 @@ db_2pc_attach_transaction (int global_transaction_id)
   retval = tran_2pc_attach_global_tran (global_transaction_id);
 
   return (retval);
+}
+
+/*
+ * db_2pc_check_heuristic_decision() - Check a decision of a coordinator for a branch that is no longer prepared
+ *     against the heuristic decision that cubrid killtran made for it.
+ *
+ * return   : NO_ERROR, or ER_LOG_2PC_HEURISTIC_MISMATCH when the decisions disagree
+ * xid(in): the XID of the branch (struct xid_t of xa_xid.h)
+ * size(in): sizeof (XID)
+ * commit(in): non zero for a commit decision, zero for a rollback
+ */
+int
+db_2pc_check_heuristic_decision (void *xid, int size, int commit)
+{
+  CHECK_CONNECT_ERROR ();
+
+  if (xid == NULL || size != (int) sizeof (struct xid_t))
+    {
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  return log_2pc_check_heuristic ((const struct xid_t *) xid, commit != 0);
 }
 
 /*

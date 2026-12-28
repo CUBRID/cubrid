@@ -28,7 +28,12 @@
 
 #if defined(LINUX)
 #include "memory_hash.h"
+#include <mutex>
 extern MHT_TABLE *fname_table;
+/* guards fname_table; recursive since the crash handler may dump on the thread holding it */
+/* *INDENT-OFF* */
+extern std::recursive_mutex fname_table_mutex;
+/* *INDENT-ON* */
 #endif
 #include <string>
 

@@ -90,7 +90,6 @@ set(BASE_SOURCES
   ${BASE_DIR}/fault_injection.c
   ${BASE_DIR}/fileline_location.cpp
   ${BASE_DIR}/filesys_temp.cpp
-  ${BASE_DIR}/fixed_alloc.c
   ${BASE_DIR}/ini_parser.c
   ${BASE_DIR}/intl_support.c
   ${BASE_DIR}/json_builder.cpp
@@ -105,6 +104,8 @@ set(BASE_SOURCES
   ${BASE_DIR}/lockfree_transaction_system.cpp
   ${BASE_DIR}/mem_block.cpp
   ${BASE_DIR}/memory_alloc.c
+  ${BASE_DIR}/runtime_memory.c
+  ${BASE_DIR}/work_memory.c
   ${BASE_DIR}/memory_hash.c
   ${BASE_DIR}/memory_monitor_api.cpp
   ${BASE_DIR}/memory_monitor_sr.cpp
@@ -181,10 +182,10 @@ set (BASE_HEADERS
   ${BASE_DIR}/pinnable_buffer.hpp
   ${BASE_DIR}/porting_inline.hpp
   ${BASE_DIR}/process_util.h
+  ${BASE_DIR}/resource_origin.hpp
   ${BASE_DIR}/resource_tracker.hpp
   ${BASE_DIR}/scope_exit.hpp
   ${BASE_DIR}/string_buffer.hpp
-  ${BASE_DIR}/fixed_size_allocator.hpp
   ${BASE_DIR}/span.hpp
   ${BASE_DIR}/byte_span_writer.hpp
   ${BASE_DIR}/ifsys.hpp
@@ -201,11 +202,6 @@ set (BASE_HEADERS
 
 set(EXECUTABLE_SOURCES
   ${EXECUTABLES_DIR}/util_common.c
-  )
-
-set(HEAPLAYER_SOURCES
-  ${HEAPLAYERS_DIR}/customheaps.cpp
-  ${HEAPLAYERS_DIR}/lea_heap.c
   )
 
 set(CONNECTION_SOURCES
@@ -489,6 +485,14 @@ set(TRANSACTION_SOURCES
   ${TRANSACTION_DIR}/log_recovery_redo_parallel.cpp
   ${TRANSACTION_DIR}/log_system_tran.cpp
   ${TRANSACTION_DIR}/log_tran_table.c
+  ${WRITESET_DIR}/writeset.cpp
+  ${WRITESET_DIR}/writeset_config.cpp
+  ${WRITESET_DIR}/writeset_history.cpp
+  ${WRITESET_DIR}/writeset_stat.cpp
+  ${WRITESET_DIR}/writeset_key_hash.cpp
+  ${WRITESET_DIR}/writeset_history_map.cpp
+  ${WRITESET_DIR}/writeset_order.cpp
+  ${WRITESET_DIR}/writeset_trace.cpp
   ${TRANSACTION_DIR}/log_writer.c
   ${TRANSACTION_DIR}/mvcc.c
   ${TRANSACTION_DIR}/mvcc_active_tran.cpp
@@ -508,6 +512,8 @@ set(TRANSACTION_HEADERS
   ${TRANSACTION_DIR}/log_2pc.h
   ${TRANSACTION_DIR}/log_append.hpp
   ${TRANSACTION_DIR}/log_archives.hpp
+  ${TRANSACTION_DIR}/log_commit_batch.hpp
+  ${TRANSACTION_DIR}/log_commit_batch_policy.hpp
   ${TRANSACTION_DIR}/log_common_impl.h
   ${TRANSACTION_DIR}/log_lsa.hpp
   ${TRANSACTION_DIR}/log_postpone_cache.hpp
@@ -522,6 +528,12 @@ set(TRANSACTION_HEADERS
   ${TRANSACTION_DIR}/log_storage.hpp
   ${TRANSACTION_DIR}/log_system_tran.hpp
   ${TRANSACTION_DIR}/log_volids.hpp
+  ${WRITESET_DIR}/writeset.hpp
+  ${WRITESET_DIR}/writeset_history.hpp
+  ${WRITESET_DIR}/writeset_history_map.hpp
+  ${WRITESET_DIR}/writeset_stat.hpp
+  ${WRITESET_DIR}/writeset_key_hash.hpp
+  ${WRITESET_DIR}/writeset_types.hpp
   ${TRANSACTION_DIR}/mvcc.h
   ${TRANSACTION_DIR}/mvcc_active_tran.hpp
   ${TRANSACTION_DIR}/mvcc_table.hpp
@@ -559,6 +571,11 @@ set(STORAGE_SOURCES
   ${STORAGE_DIR}/heap_oos.cpp
   ${STORAGE_DIR}/heap_oos_value_ref.cpp
   ${STORAGE_DIR}/heap_pending_record.cpp
+  ${STORAGE_DIR}/internal_lob_file.cpp
+  ${STORAGE_DIR}/internal_lob_upload.cpp
+  ${STORAGE_DIR}/internal_lob_stream_session.cpp
+  ${STORAGE_DIR}/internal_lob_dml_session.cpp
+  ${STORAGE_DIR}/internal_lob_dml_executor.cpp
   ${STORAGE_DIR}/oid.c
   ${STORAGE_DIR}/oos_file.cpp
   ${STORAGE_DIR}/oos_util.cpp
@@ -616,6 +633,7 @@ set(LOADDB_SOURCES
   ${LOADDB_DIR}/load_db_value_converter.cpp
   ${LOADDB_DIR}/load_driver.cpp
   ${LOADDB_DIR}/load_error_handler.cpp
+  ${LOADDB_DIR}/load_internal_lob.cpp
   ${LOADDB_DIR}/load_semantic_helper.cpp
   ${LOADDB_DIR}/load_server_loader.cpp
   ${LOADDB_DIR}/load_session.cpp
@@ -629,10 +647,12 @@ set(LOADDB_HEADERS
   ${LOADDB_DIR}/load_db_value_converter.hpp
   ${LOADDB_DIR}/load_driver.hpp
   ${LOADDB_DIR}/load_error_handler.hpp
+  ${LOADDB_DIR}/load_internal_lob.hpp
   ${LOADDB_DIR}/load_semantic_helper.hpp
   ${LOADDB_DIR}/load_server_loader.hpp
   ${LOADDB_DIR}/load_session.hpp
   ${LOADDB_DIR}/load_worker_manager.hpp
+  ${LOADDB_DIR}/internal_lob_stream_kind.h
   )
 
 list(APPEND CONNECTION_SOURCES ${CONNECTION_DIR}/heartbeat.c)
@@ -641,6 +661,7 @@ if(UNIX)
   list(APPEND BASE_SOURCES ${BASE_DIR}/variable_string.c)
   list(APPEND CONNECTION_SOURCES ${CONNECTION_DIR}/tcp.c)
   list(APPEND STORAGE_SOURCES ${STORAGE_DIR}/es_owfs.c)
+  list(APPEND TRANSACTION_SOURCES ${TRANSACTION_DIR}/log_commit_batch.cpp)
 else(UNIX)
   list(APPEND CONNECTION_SOURCES ${CONNECTION_DIR}/wintcp.c)
   list(APPEND BASE_SOURCES ${BASE_DIR}/cubrid_getopt_long.c)
@@ -667,7 +688,6 @@ SET_SOURCE_FILES_PROPERTIES(
   ${CONNECTION_TCP_SOURCE}
   ${ES_SOURCES}
   ${EXECUTABLE_SOURCES}
-  ${HEAPLAYER_SOURCES}
   ${SP_SOURCES}
   ${METHOD_SOURCES}
   ${LOADDB_SOURCES}
@@ -693,7 +713,6 @@ set (CUBRID_LIB_SOURCES
   ${CONNECTION_TCP_SOURCE}
   ${ES_SOURCES}
   ${EXECUTABLE_SOURCES}
-  ${HEAPLAYER_SOURCES}
   ${SP_SOURCES}
   ${METHOD_SOURCES}
   ${LOADDB_SOURCES}
@@ -749,8 +768,13 @@ if(WIN32)
 endif(WIN32)
 
 target_compile_definitions(cubrid PRIVATE SERVER_MODE EnableThreadMonitoring CUBRID_EXPORTING ${COMMON_DEFS})
+if(UNIX)
+  # Only cub_server and the unit tests link this library, and nothing loads it with dlopen (), so its thread locals are
+  # in the static TLS block: read them there instead of calling __tls_get_addr () each time. Unlike this one,
+  # libcubridcs and libcubridsa are loaded with dlopen ().
+  target_compile_options(cubrid PRIVATE -ftls-model=initial-exec)
+endif(UNIX)
 if(WIN32)
-  set_source_files_properties(${HEAPLAYERS_DIR}/customheaps.cpp PROPERTIES COMPILE_FLAGS -Od)
   set_source_files_properties(
     ${LOADER_GRAMMAR_OUTPUT}
     ${LOADER_LEXER_OUTPUT}
@@ -869,13 +893,6 @@ if(WIN32)
     FILES_MATCHING PATTERN "*.pdb"
     )
 endif(WIN32)
-
-# lea_heap.c includes the unmodified 3rd party dlmalloc (malloc_2_8_3.c), which uses
-# the GNU null pointer arithmetic extension. Do not edit that file; silence the
-# diagnostic for this one translation unit instead.
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set_source_files_properties(${HEAPLAYERS_DIR}/lea_heap.c PROPERTIES COMPILE_OPTIONS "-Wno-gnu-null-pointer-arithmetic")
-endif()
 
 # The Bison generated load_grammar.hpp declares a copy assignment operator for
 # stack_symbol_type without the matching copy constructor. Generated file, so

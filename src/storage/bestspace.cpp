@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -34,6 +33,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <chrono>
+#include <limits>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -1163,6 +1163,29 @@ namespace cubstorage
       }
   }
 
+  // The claim filter of allocate (): the room a page has for certain, the free space at its tier's lower bound less the
+  // space saved on it for the undo of active transactions; no limit when nothing is saved. The map's code counts saved
+  // space as free, since it is free once those transactions end, but the check of a claimed page counts it as used, the
+  // claimer's own too. A page with less room than the request fails the check and goes back with the same code, so the
+  // next refills would claim it again and never reach the pages with room after it: a relocating update saves the
+  // space it frees in each home page. The claim passes over such a page; it keeps its code and is claimed once its
+  // saved space is released (the filter's epoch counts the releases, see bestspace_map::claim ())
+  static int
+  saved_page_room (short volid, std::int32_t pageid, std::uint8_t code, void *arg)
+  {
+    VPID vpid;
+    int saved;
+
+    vpid.volid = volid;
+    vpid.pageid = pageid;
+    saved = spage_get_saved_space (thread_get_thread_entry_info (), &vpid);
+    if (saved <= 0)
+      {
+	return std::numeric_limits<int>::max ();
+      }
+    return static_cast<int> (bestspace::pessimistic_freespace (code)) - saved;
+  }
+
   bestspace::status
   bestspace::shard::allocate (OID *class_oid, HFID *hfid, std::uint16_t needed_size, std::uint16_t consume_size,
 			      PGBUF_WATCHER &page_watcher)
@@ -1180,6 +1203,8 @@ namespace cubstorage
     std::array<claim_state, ALLOC_BATCH_SIZE> state;
     std::array<bestspace_entry, ALLOC_BATCH_SIZE> candidates;
     bestspace_map_page picked[ALLOC_BATCH_SIZE];
+    // read before the claim: a page it refuses can become acceptable only after this count moves
+    bestspace_claim_filter saved_filter = { saved_page_room, nullptr, spage_get_saved_space_releases (), needed_size };
     bestspace_entry entry;
     bestspace_map *map = m_parent.m_map;
     std::size_t num_claimed, num_candidates, num_dirty, fit_index, i, j;
@@ -1211,7 +1236,7 @@ namespace cubstorage
     num_claimed = 0;
     if (min_code < bestspace_map::CODE_MAX_TIER)
       {
-	num_claimed = map->claim (min_code + 1, picked, ALLOC_BATCH_SIZE);
+	num_claimed = map->claim (min_code + 1, picked, ALLOC_BATCH_SIZE, &saved_filter);
       }
     if (num_claimed == 0 && min_code != bestspace_map::CODE_NONE)
       {
@@ -1423,7 +1448,7 @@ namespace cubstorage
     : m_verify_cursor (0)
     , m_orphan_num_follow (0)
     , m_orphan_followed (0)
-    , m_shards ()
+    , m_num_shards (MIN (shard_count, MAX_SHARD_COUNT))
     , m_map (map)
     , m_absorbed (false)
     , m_orphan_suspect (false)
@@ -1440,6 +1465,8 @@ namespace cubstorage
     , m_num_pages (num_pages)
     , m_recs_num (recs_num)
     , m_recs_sumlen (recs_sumlen)
+    , m_written_recs_num (recs_num)
+    , m_written_recs_sumlen (recs_sumlen)
   {
     assert (shard_count > 0);
     assert (map != nullptr);
@@ -1454,19 +1481,94 @@ namespace cubstorage
 	round.miss_feedback.store (0, std::memory_order_relaxed);
 	round.miss_size.store (std::numeric_limits<std::uint16_t>::max (), std::memory_order_relaxed);
       }
-    for (std::size_t i = 0; i < shard_count; i++)
+    m_shards[0].store (create_shard (), std::memory_order_relaxed);
+    for (std::size_t i = 1; i < MAX_SHARD_COUNT; i++)
       {
-	m_shards.emplace_back (*this);
+	m_shards[i].store (nullptr, std::memory_order_relaxed);
       }
   }
 
   bestspace::~bestspace ()
   {
+    for (std::atomic<shard *> &s : m_shards)
+      {
+	destroy_shard (s.load (std::memory_order_relaxed));
+      }
     bestspace_map::destroy (m_map);
     if (m_map_pages != nullptr)
       {
 	free_and_init (m_map_pages);
       }
+  }
+
+  bool
+  bestspace::has_first_shard () const
+  {
+    return get_shard (0) != nullptr;
+  }
+
+  std::size_t
+  bestspace::get_memory_size () const
+  {
+    std::size_t size = sizeof (bestspace);
+
+    for (std::size_t i = 0; i < m_num_shards; i++)
+      {
+	size += get_shard (i) != nullptr ? sizeof (shard) : 0;
+      }
+    return size;
+  }
+
+  bestspace::shard *
+  bestspace::create_shard ()
+  {
+    void *area = cub_aligned_alloc (alignof (shard), sizeof (shard), __FILE__, __LINE__);
+
+    return area != nullptr ? placement_new (static_cast<shard *> (area), *this) : nullptr;
+  }
+
+  void
+  bestspace::destroy_shard (shard *s)
+  {
+    if (s != nullptr)
+      {
+	s->~shard ();
+	free (s);
+      }
+  }
+
+  // acquire: whoever sees the pointer sees the constructed shard
+  bestspace::shard *
+  bestspace::get_shard (std::size_t index) const
+  {
+    assert (index < m_num_shards);
+    return m_shards[index].load (std::memory_order_acquire);
+  }
+
+  bestspace::shard *
+  bestspace::add_shard (std::size_t index)
+  {
+    shard *expected = get_shard (index);
+    shard *made;
+
+    if (expected != nullptr)
+      {
+	return expected;
+      }
+    made = create_shard ();
+    if (made == nullptr)
+      {
+	return get_shard (index);
+      }
+    if (!m_shards[index].compare_exchange_strong (expected, made, std::memory_order_acq_rel,
+	std::memory_order_acquire))
+      {
+	// another insert was first; no one has seen this one
+	destroy_shard (made);
+	return expected;
+      }
+    bestspace_count_bytes (sizeof (shard));
+    return made;
   }
 
   // A round may skip no page of the tier: a page it passed may have come into the tier (feedback) only afterwards, and
@@ -1513,9 +1615,11 @@ namespace cubstorage
   {
     bool dropped = false;
 
-    for (shard &s : m_shards)
+    for (std::size_t i = 0; i < m_num_shards; i++)
       {
-	dropped = s.drop_page (vpid) || dropped;
+	shard *s = get_shard (i);
+
+	dropped = (s != nullptr && s->drop_page (vpid)) || dropped;
       }
     return dropped;
   }
@@ -1525,9 +1629,14 @@ namespace cubstorage
   {
     std::size_t changed = 0;
 
-    for (shard &s : m_shards)
+    for (std::size_t i = 0; i < m_num_shards; i++)
       {
-	(void) s.publish_slot_codes (changed);
+	shard *s = get_shard (i);
+
+	if (s != nullptr)
+	  {
+	    (void) s->publish_slot_codes (changed);
+	  }
       }
     return changed;
   }
@@ -1697,7 +1806,7 @@ namespace cubstorage
     needed_size = get_needed_size (consume_size);
     if (m_distributed_insert)
       {
-	shard = static_cast<std::size_t> (thread_ref.index) % m_shards.size ();
+	shard = static_cast<std::size_t> (thread_ref.index) % m_num_shards;
 	bias = static_cast<std::size_t> (thread_ref.tran_index) % BITS_PER_BYTE;
       }
     else
@@ -1723,6 +1832,7 @@ namespace cubstorage
   bestspace::update_freespace (VPID vpid, std::uint16_t freespace, int &l1_pos)
   {
     std::size_t i, entry_index;
+    shard *s;
 
     // the same page may also be in another shard's L1;
     // only one entry is updated, the cached one or else the first match,
@@ -1732,17 +1842,19 @@ namespace cubstorage
       {
 	i = static_cast<std::size_t> (l1_pos) / ENTRIES_PER_SHARD;
 	entry_index = static_cast<std::size_t> (l1_pos) % ENTRIES_PER_SHARD;
-	if (i < m_shards.size () && m_shards[i].update_freespace_at (entry_index, vpid, freespace))
+	s = i < m_num_shards ? get_shard (i) : nullptr;
+	if (s != nullptr && s->update_freespace_at (entry_index, vpid, freespace))
 	  {
 	    return;
 	  }
 	l1_pos = -1;		// unknown; the sweep over all shards sets it again
       }
 
-    for (i = 0; i < m_shards.size (); i++)
+    for (i = 0; i < m_num_shards; i++)
       {
+	s = get_shard (i);
 	entry_index = 0;
-	if (m_shards[i].update_freespace (vpid, freespace, entry_index))
+	if (s != nullptr && s->update_freespace (vpid, freespace, entry_index))
 	  {
 	    l1_pos = static_cast<int> (i * ENTRIES_PER_SHARD + entry_index);
 	    return;
@@ -1754,12 +1866,16 @@ namespace cubstorage
   bestspace::add_estimates (cubthread::entry &thread_ref, int num_pages, std::uint64_t recs_num,
 			    std::uint64_t recs_sumlen)
   {
-    std::size_t shard;
+    shard *s;
 
     // get_estimates () sums every shard, so any shard can take the count;
-    // the shard is the one find () picks for this thread
-    shard = m_distributed_insert ? static_cast<std::size_t> (thread_ref.index) % m_shards.size () : 0;
-    m_shards[shard].add_estimates (num_pages, recs_num, recs_sumlen);
+    // the shard is the one find () picks for this thread, or the first one while that is not made
+    s = get_shard (m_distributed_insert ? static_cast<std::size_t> (thread_ref.index) % m_num_shards : 0);
+    if (s == nullptr)
+      {
+	s = get_shard (0);
+      }
+    s->add_estimates (num_pages, recs_num, recs_sumlen);
   }
 
   std::uint8_t
@@ -1782,6 +1898,19 @@ namespace cubstorage
   }
 
   std::uint16_t
+  bestspace::pessimistic_freespace (std::uint8_t code)
+  {
+    // the lower bound of each tier (size_to_tier ())
+    static constexpr std::int16_t lower[] = { 0, 8, 16, 25, 35, 46, 58, 71, 85 };
+
+    if (code == bestspace_map::CODE_NONE || code > bestspace_map::CODE_MAX_TIER)
+      {
+	return 0;
+      }
+    return static_cast<std::uint16_t> (lower[code] * DB_PAGESIZE / 100);
+  }
+
+  std::uint16_t
   bestspace::optimistic_freespace (std::uint8_t code)
   {
     // the upper bound of each tier; a too-high value is corrected the first time the page is fixed
@@ -1801,6 +1930,7 @@ namespace cubstorage
   bestspace::set_estimates (int num_pages, std::uint64_t recs_num, std::uint64_t recs_sumlen)
   {
     std::size_t i;
+    shard *s;
     int shard_num_pages;
     std::uint64_t shard_recs_num, shard_recs_sumlen;
 
@@ -1810,13 +1940,18 @@ namespace cubstorage
     m_recs_sumlen.store (recs_sumlen);
 
     // and sub
-    for (i = 0; i < m_shards.size (); i++)
+    for (i = 0; i < m_num_shards; i++)
       {
+	s = get_shard (i);
+	if (s == nullptr)
+	  {
+	    continue;
+	  }
 	shard_num_pages = 0;
 	shard_recs_num = 0;
 	shard_recs_sumlen = 0;
-	m_shards[i].get_estimates (shard_num_pages, shard_recs_num, shard_recs_sumlen);
-	m_shards[i].subtract_estimates (shard_num_pages, shard_recs_num, shard_recs_sumlen);
+	s->get_estimates (shard_num_pages, shard_recs_num, shard_recs_sumlen);
+	s->subtract_estimates (shard_num_pages, shard_recs_num, shard_recs_sumlen);
       }
   }
 
@@ -1824,14 +1959,43 @@ namespace cubstorage
   bestspace::get_estimates (int &num_pages, std::uint64_t &recs_num, std::uint64_t &recs_sumlen)
   {
     std::size_t i;
+    shard *s;
 
     num_pages = m_num_pages.load ();
     recs_num = m_recs_num.load ();
     recs_sumlen = m_recs_sumlen.load ();
-    for (i = 0; i < m_shards.size (); i++)
+    for (i = 0; i < m_num_shards; i++)
       {
-	m_shards[i].get_estimates (num_pages, recs_num, recs_sumlen);
+	s = get_shard (i);
+	if (s != nullptr)
+	  {
+	    s->get_estimates (num_pages, recs_num, recs_sumlen);
+	  }
       }
+  }
+
+  bool
+  bestspace::get_unwritten_estimates (std::uint64_t &recs_num, std::uint64_t &recs_sumlen)
+  {
+    int num_pages;
+
+    get_estimates (num_pages, recs_num, recs_sumlen);
+    return recs_num != m_written_recs_num.load () || recs_sumlen != m_written_recs_sumlen.load ();
+  }
+
+  void
+  bestspace::set_written_estimates (std::uint64_t recs_num, std::uint64_t recs_sumlen)
+  {
+    m_written_recs_num.store (recs_num);
+    m_written_recs_sumlen.store (recs_sumlen);
+  }
+
+  void
+  bestspace::forget_written_estimates ()
+  {
+    // no estimates are both of these
+    m_written_recs_num.store (std::numeric_limits<std::uint64_t>::max ());
+    m_written_recs_sumlen.store (std::numeric_limits<std::uint64_t>::max ());
   }
 
   void
@@ -1839,6 +2003,7 @@ namespace cubstorage
 			std::uint32_t &fetch_L2, std::uint32_t &fetch_L1, std::uint32_t &found, std::uint32_t &allocated)
   {
     std::size_t i;
+    shard *s;
 
     request = 0;
     advanced_shard = 0;
@@ -1847,16 +2012,20 @@ namespace cubstorage
     fetch_L1 = 0;
     found = 0;
     allocated = 0;
-    for (i = 0; i < m_shards.size (); i++)
+    for (i = 0; i < m_num_shards; i++)
       {
-	m_shards[i].get_stats (request, advanced_shard, fetch_L3, fetch_L2, fetch_L1, found, allocated);
+	s = get_shard (i);
+	if (s != nullptr)
+	  {
+	    s->get_stats (request, advanced_shard, fetch_L3, fetch_L2, fetch_L1, found, allocated);
+	  }
       }
   }
 
   std::size_t
   bestspace::get_num_shards ()
   {
-    return m_shards.size ();
+    return m_num_shards;
   }
 
   int
@@ -1864,28 +2033,35 @@ namespace cubstorage
 			       std::uint16_t needed_size, std::uint16_t consume_size, std::size_t bias, bool is_newrec, PGBUF_WATCHER &page_watcher)
   {
     std::size_t retry;
-    std::size_t i;
-    status error;
+    std::size_t i, index;
+    status error = status::ALLOCATING;
+    bestspace::shard *s;
     int errid;
 
     retry = 0;
     while (true)
       {
-	for (i = 0; i < m_shards.size (); i++)
+	for (i = 0; i < m_num_shards; i++)
 	  {
-	    error = m_shards[ (shard + i) % m_shards.size ()].find (
-			    class_oid,
-			    hfid,
-			    needed_size,
-			    consume_size,
-			    bias,
-			    page_watcher);
+	    index = (shard + i) % m_num_shards;
+	    s = get_shard (index);
+	    if (s == nullptr)
+	      {
+		s = add_shard (index);
+		if (s == nullptr)
+		  {
+		    // no memory for one more shard: use the others, at least the first, and wait for them
+		    error = status::ALLOCATING;
+		    continue;
+		  }
+	      }
+	    error = s->find (class_oid, hfid, needed_size, consume_size, bias, page_watcher);
 	    assert (error == status::FOUND ||
 		    error == status::ALLOCATING ||
 		    error == status::FAILURE);
 	    if (error == status::FOUND)
 	      {
-		m_shards[ (shard + i) % m_shards.size ()].add_estimates (0, is_newrec ? 1 : 0, consume_size - SPAGE_SLOT_SIZE);
+		s->add_estimates (0, is_newrec ? 1 : 0, consume_size - SPAGE_SLOT_SIZE);
 		return NO_ERROR;
 	      }
 	    if (error == status::FAILURE)
@@ -1995,6 +2171,14 @@ namespace cubstorage
     node->retired = false;
     node->entry = placement_new (static_cast<bestspace *> (area), shard_count, num_pages, recs_num, recs_sumlen,
 				 unfill_space, map, map_inline, map_pages, map_num_pages);
+    if (!node->entry->has_first_shard ())
+      {
+	node->entry->~bestspace ();
+	free_and_init (node->entry);
+	free_and_init (node);
+	return nullptr;
+      }
+    bestspace_count_bytes (static_cast<std::int64_t> (node->entry->get_memory_size ()));
 
     std::lock_guard<std::mutex> lock (m_mutex);
     if (m_cache_count == 0)
@@ -2015,6 +2199,12 @@ namespace cubstorage
   bestspace_registry::create_count () const
   {
     return m_creates.load ();
+  }
+
+  std::uint64_t
+  bestspace_registry::destroy_count () const
+  {
+    return m_generation.load ();
   }
 
   // the heap is dropped or reused: wait for its work in progress; a pinned bestspace is only marked dropped
@@ -2381,7 +2571,12 @@ namespace cubstorage
     // the size reaches the count the list cannot be empty, hence get_tail_from_list () cannot return null here.
     if (TLS_cache.size < cache_count)
       {
-	cache = new registry_entry;
+	cache = new registry_entry;	// does not throw, see memory_wrapper.hpp
+	if (cache == nullptr)
+	  {
+	    // the next call looks in the global list again
+	    return entry;
+	  }
 	TLS_cache.size++;
       }
     else
@@ -2407,6 +2602,7 @@ namespace cubstorage
   void
   bestspace_registry::destroy_entry (registry_entry *entry)
   {
+    bestspace_count_bytes (-static_cast<std::int64_t> (entry->entry->get_memory_size ()));
     entry->entry->~bestspace ();
     free_and_init (entry->entry);
     free_and_init (entry);

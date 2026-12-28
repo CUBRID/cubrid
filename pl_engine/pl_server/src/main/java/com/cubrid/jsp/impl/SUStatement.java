@@ -471,6 +471,17 @@ public class SUStatement {
 
         tuple = tuples[idx];
         if (tuple.getAttribute(index) == null) {
+            /* the server sends only the type of a LOB value (dbvalue_java::pack) */
+            if (columnInfos != null && index < columnInfos.size()) {
+                switch (columnInfos.get(index).type) {
+                    case DBType.DB_BLOB:
+                    case DBType.DB_CLOB:
+                    case DBType.DB_BFILE:
+                    case DBType.DB_CFILE:
+                        throw new SQLException(new UnsupportedOperationException());
+                }
+            }
+
             // it is error case... but for safe guard
             wasNull = true;
             return null;

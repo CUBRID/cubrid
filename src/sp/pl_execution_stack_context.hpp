@@ -36,6 +36,7 @@
 #include "query_list.h"
 #include "query_executor.h"
 #include "mem_block.hpp"
+#include "memory_alloc.h"
 #include "packer.hpp"
 
 #if defined (SERVER_MODE)
@@ -61,6 +62,25 @@ namespace cubpl
 
   class execution_stack
   {
+    public:
+      /* on the private heap: the frame that opened the stack closes it, on the same thread */
+      static void *operator new (std::size_t size) noexcept
+      {
+	return db_private_alloc (NULL, size);
+      }
+      static void *operator new (std::size_t size, const char *, int) noexcept
+      {
+	return db_private_alloc (NULL, size);
+      }
+      static void operator delete (void *ptr) noexcept
+      {
+	db_private_free (NULL, ptr);
+      }
+      static void operator delete (void *ptr, const char *, int) noexcept
+      {
+	db_private_free (NULL, ptr);
+      }
+
     protected:
       PL_STACK_ID m_id;
       TRANID m_tid;
@@ -99,9 +119,11 @@ namespace cubpl
       execution_stack (execution_stack &&other) = delete; // Not MoveConstructible
       execution_stack (const execution_stack &copy) = delete; // Not CopyConstructible
 
-      /* ends the statement whose CALL deadline passed or whose session is interrupted,
+      /* ends the statement whose CALL deadline or query deadline passed or whose session is interrupted,
        * before serving a request of the PL server */
       int check_interrupt ();
+      /* ends the call when a statement inside it was ended for the runtime memory limit, before the routine hears of it */
+      int check_memory_limit ();
 
       execution_stack &operator= (execution_stack &&other) = delete; // Not MoveAssignable
       execution_stack &operator= (const execution_stack &copy) = delete; // Not CopyAssignable
@@ -139,6 +161,9 @@ namespace cubpl
 
       cubmethod::header m_client_header; // header sending to cubridcs
       cubmethod::header m_java_header; // header sending to cub_javasp
+
+      /* the user whose rights CAS runs this stack's callbacks with; empty runs them as the user of its request */
+      std::string m_client_auth;
       bool m_transaction_control;
 
       bool is_px_worker_stack () const
@@ -167,16 +192,19 @@ namespace cubpl
       /* The two entry points below are the single chokepoint for everything this stack sends to
        * CAS; guarding them covers today's callbacks and any added later, with no way around. */
 
-      template <typename ... Args>
-      int send_data_to_client_no_reply (Args &&... args)
+      /* METHOD_REQUEST_END is the only message sent without waiting for CAS. A callback always waits for an answer
+       * and carries the rights the routine runs with (m_client_auth): one sent one-way on every call would fill the
+       * connection's send queue, which xs_callback_note_one_way () asserts against. */
+      int send_request_end (std::vector<int> &handlers)
       {
+	assert (m_client_header.command == METHOD_REQUEST_END);
 	if (is_server_side_sql_forbidden ())
 	  {
 	    assert (false);
 	    return reject_client_callback (false);
 	  }
 
-	return xs_callback_send_no_receive (m_thread_p, m_client_header, std::forward<Args> (args)...);
+	return xs_callback_send_no_receive (m_thread_p, m_client_header, handlers);
       }
 
       template <typename ... Args>
@@ -188,7 +216,9 @@ namespace cubpl
 	    return reject_client_callback (true);
 	  }
 
-	return xs_callback_send_and_receive (m_thread_p, func, m_client_header, std::forward<Args> (args)...);
+	assert (m_client_header.command == METHOD_REQUEST_CALLBACK);
+	return xs_callback_send_and_receive (m_thread_p, func, m_client_header, m_client_auth,
+					     std::forward<Args> (args)...);
       }
 
       template <typename ... Args>
@@ -199,6 +229,12 @@ namespace cubpl
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_CANNOT_CONNECT_PL_SERVER, 1, "connection pool");
 	    return ER_SP_CANNOT_CONNECT_PL_SERVER; // Handle the case where connection is unavailable
+	  }
+
+	int error = check_memory_limit ();
+	if (error != NO_ERROR)
+	  {
+	    return error;
 	  }
 
 	return conn->send_buffer_args (m_java_header, std::forward<Args> (args)...);

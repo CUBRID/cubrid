@@ -60,6 +60,9 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+/* the largest k for which 10^k is a double exactly (5^k fits the 53-bit significand) */
+#define EXACT_POW10_MAX 22
+
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -2061,6 +2064,31 @@ round_double (double num, double integer)
       return num;
     }
 
+  if (integer < -DBL_MAX_10_EXP)
+    {
+      /* as truncate_double (): past the largest double the inverse is 0, and 0 / 0 gave NaN */
+      return 0.0;
+    }
+  if (integer < 0 && integer >= -EXACT_POW10_MAX)
+    {
+      /* as truncate_double (): divide by the exact power of ten (10^-k gave 99999.99999999999 for 100001 to -5
+       * places) */
+      const double scale_down = pow (10, -integer);
+      const double quotient = num / scale_down;
+
+      if (round (quotient) == quotient)
+	{
+	  /* already a multiple: as truncate_double (), keep the value rather than multiply back by an inexact power */
+	  return num;
+	}
+      result = round (quotient) * scale_down;
+      if (!FINITE (result))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, tp_Double_domain.type->name);
+	}
+      return (result == 0) ? 0.0 : result;
+    }
+
   scale_up = pow (10, integer);
 
   if (!FINITE (num * scale_up))
@@ -3276,6 +3304,27 @@ truncate_double (double num, double integer)
       return num;
     }
 
+  if (integer < -DBL_MAX_10_EXP)
+    {
+      /* a place past the largest double cuts every digit (its power of ten has no double, and its inverse is 0) */
+      return 0.0;
+    }
+  if (integer < 0 && integer >= -EXACT_POW10_MAX)
+    {
+      /* places left of the point, where the power of ten is exact: divide by it rather than multiply by its inexact
+       * inverse (100001 cut to -5 places came out 99999.99999999999).  Past 10^22 neither is exact, and the inverse
+       * is kept below, which leaves a multiple of the place as it is (5e24 cut to -24 places). */
+      const double scale_down = pow (10, -integer);
+      const double quotient = num / scale_down;
+
+      result = (num > 0) ? floor (quotient) : ceil (quotient);
+      if (result == quotient)
+	{
+	  return num;		/* nothing to cut */
+	}
+      return (result == 0) ? 0.0 : result * scale_down;
+    }
+
   scale_up = pow (10, integer);
   num_scale_up = num * scale_up;
   if (num > 0)
@@ -3638,23 +3687,14 @@ db_trunc_dbval (DB_VALUE * result, DB_VALUE * value1, DB_VALUE * value2)
 
   switch (type1)
     {
+      /* an integer truncates to integer places in integer arithmetic, whatever its width: a double power of ten
+       * rounds (100001 cut to -5 places came out 99999) and never reaches 0 for a place left of every digit.
+       * Truncating only lowers the magnitude, so the result fits the type it came from. */
     case DB_TYPE_SHORT:
-      {
-	short s1;
-
-	s1 = db_get_short (value1);
-	dtmp = truncate_double (s1, (double) bi2);
-	db_make_short (result, (short) dtmp);
-      }
+      db_make_short (result, (short) truncate_bigint (db_get_short (value1), bi2));
       break;
     case DB_TYPE_INTEGER:
-      {
-	int i1;
-
-	i1 = db_get_int (value1);
-	dtmp = truncate_double (i1, (double) bi2);
-	db_make_int (result, (int) dtmp);
-      }
+      db_make_int (result, (int) truncate_bigint (db_get_int (value1), bi2));
       break;
     case DB_TYPE_BIGINT:
       {
@@ -5510,8 +5550,14 @@ db_evaluate_json_valid (DB_VALUE * result, DB_VALUE * const *arg, int const num_
   else if (TP_IS_CHAR_TYPE (type))
     {
       /* *INDENT-OFF* */
-      valid = db_json_is_valid (std::string (db_get_string (value), db_get_string_size (value)).c_str ());
+      const int error_code =
+        db_json_validate_json (std::string (db_get_string (value), db_get_string_size (value)).c_str ());
       /* *INDENT-ON* */
+      if (error_code == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  return error_code;
+	}
+      valid = (error_code == NO_ERROR);
     }
   else
     {
@@ -5678,7 +5724,11 @@ db_evaluate_json_pretty (DB_VALUE * result, DB_VALUE * const *arg, int const num
       ASSERT_ERROR ();
       return error_code;
     }
-  db_json_pretty_func (*source_doc.get_immutable (), str);
+  error_code = db_json_pretty_func (*source_doc.get_immutable (), str);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
   error_code = db_make_string (result, str);
   if (error_code != NO_ERROR)
@@ -5732,7 +5782,7 @@ db_accumulate_json_arrayagg (const DB_VALUE * json_db_val, DB_VALUE * json_res)
       return ER_FAILED;
     }
 
-  db_json_add_element_to_array (result_doc.get_mutable (), val_doc.get_immutable ());
+  error_code = db_json_add_element_to_array (result_doc.get_mutable (), val_doc.get_immutable ());
 
   db_make_json_from_doc_store_and_release (*json_res, result_doc);
   return error_code;
@@ -5896,6 +5946,10 @@ db_evaluate_json_object (DB_VALUE * result, DB_VALUE * const *arg, int const num
 
   JSON_DOC_STORE new_doc;
   new_doc.set_mutable_reference (db_json_make_json_object ());
+  if (!new_doc.is_mutable ())
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   for (i = 0; i < num_args; i += 2)
     {
@@ -5941,6 +5995,11 @@ db_evaluate_json_array (DB_VALUE * result, DB_VALUE * const *arg, int const num_
   int error_code;
   JSON_DOC_STORE new_doc;
   new_doc.set_mutable_reference (db_json_make_json_array ());
+  if (!new_doc.is_mutable ())
+    {
+      db_make_null (result);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   JSON_DOC_STORE value_doc;
 
   db_make_null (result);
@@ -5954,7 +6013,11 @@ db_evaluate_json_array (DB_VALUE * result, DB_VALUE * const *arg, int const num_
 	  return error_code;
 	}
 
-      db_json_add_element_to_array (new_doc.get_mutable (), value_doc.get_immutable ());
+      error_code = db_json_add_element_to_array (new_doc.get_mutable (), value_doc.get_immutable ());
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
     }
 
   db_make_json_from_doc_store_and_release (*result, new_doc);
@@ -6209,7 +6272,10 @@ db_evaluate_json_keys (DB_VALUE * result, DB_VALUE * const *arg, int const num_a
     }
 
   JSON_DOC_STORE result_json;
-  result_json.create_mutable_reference ();
+  if (!result_json.create_mutable_reference ())
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   error_code = db_json_keys_func (*new_doc.get_immutable (), *result_json.get_mutable (), path.c_str ());
   if (error_code != NO_ERROR)
     {
@@ -6691,7 +6757,10 @@ db_evaluate_json_search (DB_VALUE *result, DB_VALUE * const * args, const int nu
 
   JSON_DOC_STORE result_json_owner;
   JSON_DOC_STORE json_array_elem_owner;
-  result_json_owner.create_mutable_reference ();
+  if (!result_json_owner.create_mutable_reference ())
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   for (std::size_t i = 0; i < paths.size (); ++i)
     {
       std::string path = paths[i].dump_json_path ();
@@ -6720,7 +6789,12 @@ db_evaluate_json_search (DB_VALUE *result, DB_VALUE * const * args, const int nu
 	  return error_code;
 	}
 
-      db_json_add_element_to_array (result_json_owner.get_mutable (), json_array_elem_owner.get_immutable ());
+      error_code = db_json_add_element_to_array (result_json_owner.get_mutable (),
+						 json_array_elem_owner.get_immutable ());
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
     }
 
   db_make_json_from_doc_store_and_release (*result, result_json_owner);
@@ -6756,7 +6830,16 @@ db_evaluate_json_get_all_paths (DB_VALUE * result, DB_VALUE * const *arg, int co
     }
 
   JSON_DOC *result_json = db_json_allocate_doc ();
+  if (result_json == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   error_code = db_json_get_all_paths_func (*new_doc.get_immutable (), result_json);
+  if (error_code != NO_ERROR)
+    {
+      db_json_delete_doc (result_json);
+      return error_code;
+    }
 
   db_make_json (result, result_json, true);
 
@@ -6776,7 +6859,7 @@ db_least_or_greatest (DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE * result, bool 
 
 /*
  * db_least_or_greatest_by () - LEAST or GREATEST of two values, once they are compared
- *   return: NO_ERROR, or ER_FAILED where they do not compare
+ *   return: NO_ERROR, or an error code where they do not compare
  *   cmp_result(in), can_compare(in): the comparison of arg1 with arg2 (the server's is resolved)
  */
 int
@@ -6793,33 +6876,38 @@ db_least_or_greatest_by (DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE_COMPARE_RESU
 
   if (cmp_result == DB_EQ)
     {
-      pr_clone_value (arg1, result);
+      error_code = pr_clone_value (arg1, result);
     }
   else if (cmp_result == DB_GT)
     {
       if (least)
 	{
-	  pr_clone_value (arg2, result);
+	  error_code = pr_clone_value (arg2, result);
 	}
       else
 	{
-	  pr_clone_value (arg1, result);
+	  error_code = pr_clone_value (arg1, result);
 	}
     }
   else if (cmp_result == DB_LT)
     {
       if (least)
 	{
-	  pr_clone_value (arg1, result);
+	  error_code = pr_clone_value (arg1, result);
 	}
       else
 	{
-	  pr_clone_value (arg2, result);
+	  error_code = pr_clone_value (arg2, result);
 	}
     }
   else if (cmp_result == DB_UNK && can_compare == false)
     {
       return ER_FAILED;
+    }
+  else if (!DB_IS_NULL (arg1) && !DB_IS_NULL (arg2) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      /* a comparison of JSON values that found no memory */
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   else
     {

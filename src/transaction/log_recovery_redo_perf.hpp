@@ -215,7 +215,7 @@ namespace cublog
 	   << ": " << a_stats_values[perf_stat_idx] << std::endl;
       }
     const std::string ss_str = ss.str ();
-    _er_log_debug (ARG_FILE_LINE, ss_str.c_str ());
+    _er_log_debug (ARG_FILE_LINE, "%s", ss_str.c_str ());
   }
 
   inline bool perf_stats_is_active_for_main ()

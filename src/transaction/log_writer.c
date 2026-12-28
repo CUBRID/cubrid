@@ -50,6 +50,7 @@
 #include "crypt_opfunc.h"
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
 #include "tde.h"
+#include "tcp.h"
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
 #if defined(SERVER_MODE)
 #include "log_append.hpp"
@@ -960,7 +961,7 @@ logwr_writev_append_pages (LOG_PAGE ** to_flush, DKNPAGES npages)
 
 	  bg_arv_info->current_page_id = fpageid + (npages - 1);
 	  logwr_er_log ("background archiving  current_page_id[%lld], fpageid[%lld], npages[%d]",
-			bg_arv_info->current_page_id, fpageid, npages);
+			(long long) bg_arv_info->current_page_id, (long long) fpageid, npages);
 
 	  error = logwr_flush_bgarv_header_page ();
 	  if (error != NO_ERROR)
@@ -1500,7 +1501,7 @@ logwr_archive_active_log (void)
     log_dump_log_info (logwr_Gl.loginf_path, false, catmsg, arvhdr->arv_num, archive_name, arvhdr->fpageid,
 		       arvhdr->fpageid + arvhdr->npages - 1);
   logwr_er_log ("logwr_archive_active_log, arv_num(%d), fpageid(%lld) lpageid(%lld)\n", arvhdr->arv_num,
-		arvhdr->fpageid, arvhdr->fpageid + arvhdr->npages - 1);
+		(long long) arvhdr->fpageid, (long long) (arvhdr->fpageid + arvhdr->npages - 1));
 
   free_and_init (malloc_arv_hdr_pgptr);
 
@@ -1864,8 +1865,15 @@ logwr_load_tde (void)
   int err_msg = NO_ERROR;
 
   struct sockaddr_un clientaddr;
+  int error;
 
   fileio_make_ha_sock_name (sock_path, logwr_Gl.log_path, TDE_HA_SOCK_NAME);
+
+  error = css_check_unix_socket_path (sock_path);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   client_sockfd = socket (AF_UNIX, SOCK_STREAM, 0);
   if (client_sockfd == -1)
@@ -1876,7 +1884,7 @@ logwr_load_tde (void)
 
   bzero (&clientaddr, sizeof (clientaddr));
   clientaddr.sun_family = AF_UNIX;
-  strcpy (clientaddr.sun_path, sock_path);
+  strncpy_bufsize (clientaddr.sun_path, sock_path);
   client_len = sizeof (clientaddr);
 
   if (connect (client_sockfd, (struct sockaddr *) &clientaddr, client_len) < 0)
@@ -2531,8 +2539,9 @@ logwr_pack_log_pages (THREAD_ENTRY * thread_p, char *logpg_area, int *logpg_used
       entry->tmp_last_sent_eof_lsa.offset = NULL_OFFSET;
     }
 
-  logwr_er_log ("logwr_pack_log_pages, fpageid(%lld), lpageid(%lld), num_pages(%lld),"
-		"\n status(%d)\n", fpageid, lpageid, num_logpgs, entry->status);
+  logwr_er_log ("logwr_pack_log_pages, fpageid(%lld), lpageid(%lld), num_pages(%llu),"
+		"\n status(%d)\n", (long long) fpageid, (long long) lpageid, (unsigned long long) num_logpgs,
+		entry->status);
 
   return NO_ERROR;
 
@@ -2681,7 +2690,7 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
       orig_mode = MAX (mode, orig_mode);
 
       logwr_er_log ("[tid:%ld] xlogwr_get_log_pages, fpageid(%lld), mode(%s)\n",
-		    thread_p->get_posix_id (), first_pageid,
+		    thread_p->get_posix_id (), (long long) first_pageid,
 		    (mode == LOGWR_MODE_SYNC ? "sync" : (mode == LOGWR_MODE_ASYNC ? "async" : "semisync")));
 
       /* Register the writer at the list and wait until LFT start to work */

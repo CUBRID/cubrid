@@ -94,7 +94,6 @@ set(BASE_SOURCES
   ${BASE_DIR}/error_manager.c
   ${BASE_DIR}/fault_injection.c
   ${BASE_DIR}/fileline_location.cpp
-  ${BASE_DIR}/fixed_alloc.c
   ${BASE_DIR}/filesys_temp.cpp
   ${BASE_DIR}/cubrid_getopt_long.c
   ${BASE_DIR}/ini_parser.c
@@ -124,6 +123,7 @@ set(BASE_SOURCES
   ${BASE_DIR}/process_util.c
   ${BASE_DIR}/release_string.c
   ${BASE_DIR}/resource_tracker.cpp
+  ${BASE_DIR}/runtime_memory.c
   ${BASE_DIR}/sha1.c
   ${BASE_DIR}/stack_dump.c
   ${BASE_DIR}/string_buffer.cpp
@@ -170,6 +170,7 @@ set(BASE_HEADERS
   ${BASE_DIR}/printer.hpp
   ${BASE_DIR}/scope_exit.hpp
   ${BASE_DIR}/string_buffer.hpp
+  ${BASE_DIR}/resource_origin.hpp
   ${BASE_DIR}/resource_tracker.hpp
   ${BASE_DIR}/ddl_log.h
   ${BASE_DIR}/byte_span_writer.hpp
@@ -177,11 +178,6 @@ set(BASE_HEADERS
   ${BASE_DIR}/filesys_parser.hpp
   ${BASE_DIR}/cgroup.hpp
   ${BASE_DIR}/resources.hpp
-  )
-
-set(HEAPLAYER_SOURCES
-  ${HEAPLAYERS_DIR}/customheaps.cpp
-  ${HEAPLAYERS_DIR}/lea_heap.c
   )
 
 set(CONNECTION_SOURCES
@@ -397,6 +393,7 @@ set(STORAGE_SOURCES
   ${STORAGE_DIR}/file_io.c
   ${STORAGE_DIR}/oid.c
   ${STORAGE_DIR}/statistics_cl.c
+  ${STORAGE_DIR}/statistics_ndv.c
   ${STORAGE_DIR}/storage_common.c
   ${STORAGE_DIR}/tde.c
   )
@@ -482,6 +479,18 @@ if(UNIX)
   list(APPEND BASE_SOURCES ${BASE_DIR}/dynamic_load.c)
   list(APPEND TRANSACTION_SOURCES ${TRANSACTION_DIR}/log_applier_sql_log.c)
   list(APPEND TRANSACTION_SOURCES ${TRANSACTION_DIR}/log_applier.c)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_coordinator.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_task_queue.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_result_queue.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_inflight.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_gate.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_pending.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_worker.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_worker_context.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_wset_label.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_stat.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_stat_store.cpp)
+  list(APPEND TRANSACTION_SOURCES ${APPLIER_DIR}/log_applier_stat_print.cpp)
   list(APPEND STORAGE_SOURCES ${STORAGE_DIR}/es_owfs.c)
   SET_SOURCE_FILES_PROPERTIES(
     ${EXECUTABLES_DIR}/checksumdb.c
@@ -524,7 +533,6 @@ SET_SOURCE_FILES_PROPERTIES(
   ${EXECUTABLES_DIR}/util_cs.c
   ${COMPAT_SOURCES}
   ${BASE_SOURCES}
-  ${HEAPLAYER_SOURCES}
   ${CONNECTION_SOURCES}
   ${CONNECTION_TCP_SOURCE}
   ${COMMUNICATION_SOURCES}
@@ -584,7 +592,6 @@ set(CUBRIDCS_SOURCES
   ${CONNECTION_SOURCES}
   ${CONNECTION_HEADERS}
   ${CONNECTION_TCP_SOURCE}
-  ${HEAPLAYER_SOURCES}
   ${OBJECT_HEADERS}
   ${OBJECT_SOURCES}
   ${OPTIMIZER_SOURCES}
@@ -649,7 +656,6 @@ endfunction(cubrid_add_cs_library)
 # libcubridcs: the client library for all client programs, with one connection to a server per process.
 cubrid_add_cs_library(cubridcs)
 if(WIN32)
-  set_source_files_properties(${HEAPLAYERS_DIR}/customheaps.cpp PROPERTIES COMPILE_FLAGS -Od)
   SET_SOURCE_FILES_PROPERTIES(
     ${CSQL_GRAMMAR_OUTPUT}
     ${LOADER_GRAMMAR_OUTPUT}
@@ -681,13 +687,6 @@ if(WIN32)
     FILES_MATCHING PATTERN "*.pdb"
     )
 endif(WIN32)
-
-# lea_heap.c includes the unmodified 3rd party dlmalloc (malloc_2_8_3.c), which uses
-# the GNU null pointer arithmetic extension. Do not edit that file; silence the
-# diagnostic for this one translation unit instead.
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set_source_files_properties(${HEAPLAYERS_DIR}/lea_heap.c PROPERTIES COMPILE_OPTIONS "-Wno-gnu-null-pointer-arithmetic")
-endif()
 
 # The Bison generated load_grammar.hpp declares a copy assignment operator for
 # stack_symbol_type without the matching copy constructor. Generated file, so

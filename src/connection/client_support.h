@@ -66,6 +66,7 @@ public:
 					      int data2_buffer_size, char *reply_buffer, int reply_size);
   unsigned int css_send_req_to_server_no_reply (char *host, int request, char *arg_buffer, int arg_buffer_size);
   int css_queue_receive_data_buffer (unsigned int eid, char *buffer, int buffer_size);
+  void css_remove_receive_data_buffer (unsigned int eid);
   unsigned int css_send_error_to_server (char *host, unsigned int eid, char *buffer, int buffer_size);
   unsigned int css_send_data_to_server (char *host, unsigned int eid, char *buffer, int buffer_size);
   unsigned int css_receive_data_from_server (unsigned int eid, char **buffer, int *size);

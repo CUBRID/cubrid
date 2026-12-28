@@ -172,7 +172,7 @@ static FILE *cas_fopen_and_lock (const char *path, const char *mode);
 static int cas_fclose (CAS_LOG_FD * lfd);
 static inline int cas_fflush (CAS_LOG_FD * lfd);
 static inline int cas_fflush_partial (CAS_LOG_FD * lfd, int end);
-static int cas_fprintf (void *stream, const char *format, ...);
+static int cas_fprintf (void *stream, const char *format, ...) __attribute__ ((format (printf, 2, 3)));
 static inline int cas_fputc (int c, CAS_LOG_FD * lfd);
 static int cas_unlink (const char *pathname);
 static int cas_rename (const char *oldpath, const char *newpath);

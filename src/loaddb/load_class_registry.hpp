@@ -66,7 +66,8 @@ namespace cubload
   {
     public:
       class_entry () = delete; // Not DefaultConstructible
-      class_entry (std::string &class_name, OID &class_oid, class_id clsid, std::vector<const attribute *> &attributes);
+      class_entry (std::string &class_name, OID &class_oid, class_id clsid, std::vector<const attribute *> &attributes,
+		   const OID &first_partition_oid);
       class_entry (std::string &class_name, class_id clsid, bool is_ignored);
       ~class_entry ();
 
@@ -76,6 +77,7 @@ namespace cubload
       class_entry &operator= (const class_entry &copy) = delete; // Not CopyAssignable
 
       const OID &get_class_oid () const;
+      const OID &get_first_partition_oid () const;
       const char *get_class_name () const;
       const attribute &get_attribute (std::size_t index) const;
       size_t get_attributes_size () const;
@@ -84,6 +86,9 @@ namespace cubload
     private:
       class_id m_clsid;
       OID m_class_oid;
+      // with --repartitioning, the partition of the class whose name the rows are loaded under, which is checked
+      // first when the rows are routed to the partitions of the class (see server_object_loader::init); null otherwise
+      OID m_first_partition_oid;
       std::string m_class_name;
       std::vector<const attribute *> m_attributes;
       const bool m_is_ignored;
@@ -104,7 +109,7 @@ namespace cubload
       const class_entry *get_class_entry (class_id clsid);
       void get_all_class_entries (std::vector<const class_entry *> &entries) const;
       void register_class (const char *class_name, class_id clsid, OID class_oid,
-			   std::vector<const attribute *> &attributes);
+			   std::vector<const attribute *> &attributes, const OID &first_partition_oid);
       void register_ignored_class (class_entry *cls_entry, class_id cls_id);
 
     private:

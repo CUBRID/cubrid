@@ -45,12 +45,15 @@
 #include <direct.h>
 #define	SIGALRM	14
 #endif /* WINDOWS */
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "authenticate.h"
 #include "utility.h"
 #include "load_object.h"
 #include "unload_object_file.h"
+#include "internal_lob_marker.h"
 #include "log_lsa.hpp"
 #include "file_hash.h"
 #include "db.h"
@@ -141,6 +144,9 @@ static const char *prohibited_classes[] = {
   CT_SYNONYM_NAME,
   CT_HISTOGRAM_NAME,
   CT_GLOBAL_TRAN_NAME,
+  CT_HA_APPLY_STAT_NAME,
+  CT_HA_APPLY_WORKER_STAT_NAME,
+  CT_HA_APPLIED_TX_MARKER_NAME,
   CT_SENSITIVITY_LABEL_NAME,
   CT_SENSITIVITY_LABEL_GRADE_NAME,
   CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,
@@ -251,6 +257,7 @@ struct _unloaddb_class_info
   pthread_cond_t cond;
   volatile bool signaled;
   volatile bool broadcasted;
+  volatile bool lob_read_ahead;	/* small LOBs are read ahead, until a pass finds none */
 
   class copyarea_list *cparea_lst_ref;
 };
@@ -707,6 +714,7 @@ check_include_object_domain (DB_DOMAIN * dom_list, DB_TYPE * db_type)
 static void
 extractobjects_cleanup ()
 {
+  internal_lob_unload_sidecar_close ();
   close_object_file ();
 
   if (obj_table != NULL)
@@ -872,6 +880,15 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
     {
       status = 1;
       goto end;
+    }
+
+  if (!datafile_per_class)
+    {
+      if (internal_lob_unload_sidecar_open (output_dirname, ctxt.output_prefix) != NO_ERROR)
+	{
+	  status = 1;
+	  goto end;
+	}
     }
 
   obj_out = &(g_thr_param[0].text_output);
@@ -1354,6 +1371,8 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 
 	      if (datafile_per_class && IS_CLASS_REQUESTED (i))
 		{
+		  char sidecar_prefix[PATH_MAX];
+
 		  ws_find (class_table->mops[i], (MOBJ *) (&class_ptr));
 		  if (class_ptr == NULL)
 		    {
@@ -1366,6 +1385,16 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 		      status = 1;
 		      goto end;
 		    }
+
+		  /* The per-class object file is <prefix>_<class>_objects; loaddb derives the sidecar name
+		   * by stripping _objects and appending _internal_lob, so the sidecar must be per-class too. */
+		  snprintf (sidecar_prefix, sizeof (sidecar_prefix), "%s_%s", ctxt.output_prefix,
+			    sm_ch_name ((MOBJ) class_ptr));
+		  if (internal_lob_unload_sidecar_open (output_dirname, sidecar_prefix) != NO_ERROR)
+		    {
+		      status = 1;
+		      goto end;
+		    }
 		}
 
 	      ret_val = process_class (ctxt, i, nthreads, data_format);
@@ -1373,6 +1402,7 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 	      if (datafile_per_class && IS_CLASS_REQUESTED (i))
 		{
 		  close_object_file ();
+		  internal_lob_unload_sidecar_close ();
 		}
 
 	      if (ret_val != NO_ERROR)
@@ -1493,10 +1523,91 @@ gauge_alarm_handler (int sig)
 }
 
 
+/* does the class being unloaded have a BLOB/CLOB column? */
+static bool
+unload_class_has_lob (void)
+{
+  for (SM_ATTRIBUTE * att = g_uci->class_ptr->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (att->domain)))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * unload_read_ahead_lobs () - Read the small LOBs of the rows from obj on, as many as one request takes.
+ *   return: the index of the first row not covered
+ *   first(in), num_objs(in): the index of obj, and the rows in the area
+ */
+static int
+unload_read_ahead_lobs (LC_COPYAREA * fetch_area, LC_COPYAREA_ONEOBJ * obj, int first, int num_objs,
+			DESC_OBJ * desc_obj)
+{
+  // *INDENT-OFF*
+  std::vector<std::string> keys;
+  // *INDENT-ON*
+  RECDES recdes;
+  int total = 0;
+  int i;
+
+  for (i = first; i < num_objs; i++, obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj))
+    {
+      size_t row_start = keys.size ();
+      int row_total = 0;
+
+      LC_RECDES_TO_GET_ONEOBJ (fetch_area, obj, &recdes);
+      if (desc_disk_to_obj (g_uci->class_, g_uci->class_ptr, &recdes, desc_obj, DESC_OOS_TEXT_LOCATOR) != NO_ERROR)
+	{
+	  /* unload_printer () meets and counts this error itself */
+	  er_clear ();
+	  continue;
+	}
+      for (int j = 0; j < desc_obj->count; j++)
+	{
+	  const char *key;
+	  int key_len;
+	  int size = internal_lob_unload_small_locator (&desc_obj->values[j], &key, &key_len);
+
+	  if (size >= 0)
+	    {
+	      /* it came with the row, so no request has to ask whether this client may use it */
+	      internal_lob_locator_note_issued (key, key_len);
+	      keys.emplace_back (key, (size_t) key_len);
+	      row_total += size;
+	    }
+	}
+      if (i > first && (keys.size () > INTERNAL_LOB_READ_MAX_COUNT || total + row_total > INTERNAL_LOB_READ_MAX_BYTES))
+	{
+	  /* this row starts the next request */
+	  keys.resize (row_start);
+	  break;
+	}
+      total += row_total;
+    }
+
+  if (keys.empty ())
+    {
+      /* none to the end of the area: the class's LOBs are NULL or big, so reading ahead only decodes rows twice */
+      g_uci->lob_read_ahead = false;
+    }
+  if (keys.size () > INTERNAL_LOB_READ_MAX_COUNT)
+    {
+      /* one row with more LOBs than a request takes: the rest are read one by one */
+      keys.resize (INTERNAL_LOB_READ_MAX_COUNT);
+    }
+  internal_lob_unload_read_ahead (keys);
+  return i;
+}
+
 static int
 unload_printer (LC_COPYAREA * fetch_area, DESC_OBJ * desc_obj, TEXT_OUTPUT * obj_out)
 {
   int i, error;
+  bool has_lob = unload_class_has_lob ();
+  int ahead_end = 0;		/* rows before this one have their small LOBs read */
   RECDES recdes;		/* Record descriptor */
   LC_COPYAREA_MANYOBJS *mobjs;	/* Describe multiple objects in area */
   LC_COPYAREA_ONEOBJ *obj;	/* Describe on object in area */
@@ -1517,9 +1628,13 @@ unload_printer (LC_COPYAREA * fetch_area, DESC_OBJ * desc_obj, TEXT_OUTPUT * obj
        */
       ++class_objects_atomic;
       ++total_objects_atomic;
+      if (has_lob && i >= ahead_end && g_uci->lob_read_ahead)
+	{
+	  ahead_end = unload_read_ahead_lobs (fetch_area, obj, i, mobjs->num_objs, desc_obj);
+	}
       LC_RECDES_TO_GET_ONEOBJ (fetch_area, obj, &recdes);
       TIMER_BEGIN ((g_sampling_records >= 0), &(g_thr_param[obj_out->ref_thread_param_idx].wi_to_obj_str[0]));
-      error = desc_disk_to_obj (g_uci->class_, g_uci->class_ptr, &recdes, desc_obj, true);
+      error = desc_disk_to_obj (g_uci->class_, g_uci->class_ptr, &recdes, desc_obj, DESC_OOS_TEXT_LOCATOR);
       TIMER_END ((g_sampling_records >= 0), &(g_thr_param[obj_out->ref_thread_param_idx].wi_to_obj_str[0]));
       if (error == NO_ERROR)
 	{
@@ -1586,11 +1701,13 @@ unload_extractor_thread (void *param)
   pthread_t tid = pthread_self ();
   TEXT_OUTPUT *obj_out = &(parg->text_output);
   DESC_OBJ *desc_obj = make_desc_obj (g_uci->class_ptr, g_pre_alloc_varchar_size);
+
   if (desc_obj == NULL)
     {
       thr_ret = ER_FAILED;
     }
-  else
+
+  if (thr_ret == NO_ERROR)
     {
       LC_COPYAREA_NODE *node = NULL;
       cuberr::context * er_context_p;
@@ -1699,9 +1816,12 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
     {
       TIMER_BEGIN ((g_sampling_records >= 0), wi_fetch);
       /* a split of 1 for a single fetcher too: the split count tells the server that unloaddb fetches, and it then
-       * reads the heap in file order (xlocator_fetch_all ()) */
+       * reads the heap in file order (xlocator_fetch_all ()).
+       * Let the server expand OOS stubs (keep_oos_locators = false): ordinary OOS values come back inline, the only
+       * form printable here, and an Internal LOB stub as its locator text, which
+       * fprint_internal_lob_ref_if_locator () turns into a sidecar reference. */
       error = locator_fetch_all (hfid, &lock, fetch_type, class_oid, &nobjects, &nfetched, &last_oid, &fetch_area,
-				 g_request_pages, nparts, part, read_ahead_sectors);
+				 g_request_pages, nparts, part, read_ahead_sectors, false);
       TIMER_END ((g_sampling_records >= 0), wi_fetch);
       if (error == NO_ERROR)
 	{
@@ -2492,18 +2612,20 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
       const char *optmsg1 = "'--thread-count' option is ignored.";
       const char *optmsg2 = "'--data-format' option is ignored.";
       const char *optmsg3 = "'--thread-count' and '--data-format' options are ignored.";
-      const char *optmsg = NULL;
+      const char *optmsg = NULL;	/* NULL: no option the user gave is ignored, so no warning */
       bool done = false;
+      /* -t not given is not an option the user gave */
+      bool threads_given = (nthreads > 0 && !g_thread_count_auto);
 
-      if (nthreads > 0 && data_format != OBJECT_FORMAT_TEXT)
+      if (threads_given && data_format != OBJECT_FORMAT_TEXT)
 	{
 	  optmsg = optmsg3;
 	}
-      else if (nthreads > 0)
+      else if (threads_given)
 	{
 	  optmsg = optmsg1;
 	}
-      else
+      else if (data_format != OBJECT_FORMAT_TEXT)
 	{
 	  optmsg = optmsg2;
 	}
@@ -2516,8 +2638,26 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 	    {
 	    case DB_TYPE_OID:
 	    case DB_TYPE_OBJECT:
-	      fprintf (stderr, "warning: %s%s%s has %s type.\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)),
-		       db_get_type_name (db_type));
+	      if (optmsg != NULL)
+		{
+		  fprintf (stderr, "warning: %s%s%s has %s type.\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)),
+			   db_get_type_name (db_type));
+		}
+	      nthreads = 0;
+	      data_format = OBJECT_FORMAT_TEXT;
+	      done = true;
+	      break;
+
+	    case DB_TYPE_BLOB:
+	    case DB_TYPE_CLOB:
+	      /* Internal LOB unload materializes OOS data into the sidecar file.  Keep it single-threaded so
+	       * standalone page-buffer access and client/server requests both run through the utility thread.
+	       * A binary section has no form for an internal LOB value either. */
+	      if (optmsg != NULL)
+		{
+		  fprintf (stderr, "warning: %s%s%s has %s type.\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)),
+			   db_get_type_name (db_type));
+		}
 	      nthreads = 0;
 	      data_format = OBJECT_FORMAT_TEXT;
 	      done = true;
@@ -2528,12 +2668,12 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 	    case DB_TYPE_SEQUENCE:
 	      if (check_include_object_domain (class_ptr->attributes[i].domain, &db_type_in))
 		{
-		  if (db_type_in == DB_TYPE_NULL)
+		  if (optmsg != NULL && db_type_in == DB_TYPE_NULL)
 		    {
 		      fprintf (stderr, "warning: %s%s%s has %s type of no element type.\n",
 			       PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)), db_get_type_name (db_type));
 		    }
-		  else
+		  else if (optmsg != NULL)
 		    {
 		      fprintf (stderr, "warning: %s%s%s has %s type with %s type.\n",
 			       PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)), db_get_type_name (db_type),
@@ -2551,8 +2691,12 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 
 	  if (done)
 	    {
-	      fprintf (stderr, "So for class %s%s%s, %s\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)), optmsg);
-	      fflush (stderr);
+	      if (optmsg != NULL)
+		{
+		  fprintf (stderr, "So for class %s%s%s, %s\n", PRINT_IDENTIFIER (sm_ch_name ((MOBJ) class_ptr)),
+			   optmsg);
+		  fflush (stderr);
+		}
 	      break;
 	    }
 	}
@@ -2646,6 +2790,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
   unld_cls_info.referenced_class = referenced_class;
   unld_cls_info.signaled = false;
   unld_cls_info.broadcasted = false;
+  unld_cls_info.lob_read_ahead = true;
 #if !defined(WINDOWS)
   memset (&(unld_cls_info.wi_fetch), 0x00, sizeof (S_WAITING_INFO));
 #endif
@@ -3149,14 +3294,14 @@ process_value (DB_VALUE * value, TEXT_OUTPUT * obj_out)
       CHECK_PRINT_ERROR (process_set (db_get_set (value), obj_out));
       break;
 
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
       {
 	DB_ELO *elo;
 	DB_TYPE dt = db_value_type (value);
 	char dts;
 
-	if (dt == DB_TYPE_BLOB)
+	if (dt == DB_TYPE_BFILE)
 	  {
 	    dts = 'B';
 	  }

@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -42,22 +41,7 @@ enum DOMAIN_CONVERT_MODE
   DOMAIN_CONVERT_OPERAND	/* the coercion an arithmetic operand takes: strict */
 };
 
-#define TP_IS_CHAR_STRING(db_val_type)					\
-    (db_val_type == DB_TYPE_CHAR || db_val_type == DB_TYPE_VARCHAR)
-
-#define TP_IS_LOB(db_val_type)                                          \
-    (db_val_type == DB_TYPE_BLOB || db_val_type == DB_TYPE_CLOB)
-
-#define TP_IS_DATETIME_TYPE(db_val_type) TP_IS_DATE_OR_TIME_TYPE (db_val_type)
-
-#define TP_IMPLICIT_COERCION_NOT_ALLOWED(src_type, dest_type)		\
-   ((TP_IS_CHAR_STRING(src_type) && !(TP_IS_CHAR_STRING(dest_type) ||	\
-				      TP_IS_DATETIME_TYPE(dest_type) || \
-				      TP_IS_NUMERIC_TYPE(dest_type) ||	\
-				      dest_type == DB_TYPE_ENUMERATION)) ||\
-    (!TP_IS_CHAR_STRING(src_type) && src_type != DB_TYPE_ENUMERATION &&	\
-     TP_IS_CHAR_STRING(dest_type)) ||					\
-    (TP_IS_LOB(src_type) || TP_IS_LOB(dest_type)))
+/* TP_IS_DATETIME_TYPE and TP_IMPLICIT_COERCION_NOT_ALLOWED (tp_implicit_coercion_not_allowed): object_domain.h */
 
 /*
  * TP_COMPARE_COERCION
@@ -122,7 +106,14 @@ tp_conversion_ignore_trailing_space ()
 
 /* shared by the casts of object_domain.c and the converters */
 bool tp_json_unwrap_scalar (const DB_VALUE * src, bool bool_as_string, DB_VALUE * scalar);
-int tp_atof (const DB_VALUE * src, double *num_value, DB_DATA_STATUS * data_stat);
+
+bool tp_json_scalar_to_number (const DB_VALUE * scalar, DB_VALUE * number);
+bool tp_string_is_discrete_number (const DB_VALUE * src, DB_BIGINT * num_value);
+/* *INDENT-OFF* */
+template <typename T>
+int tp_string_to_real (const DB_VALUE *src, T *num_value, DB_DATA_STATUS *data_stat);
+/* *INDENT-ON* */
+
 int tp_atobi (const DB_VALUE * src, DB_BIGINT * num_value, DB_DATA_STATUS * data_stat);
 char *tp_ltoa (DB_BIGINT value, char *string, int radix);
 void format_floating_point (char *new_string, char *rve, int ndigits, int decpt, int sign);

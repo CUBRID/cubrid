@@ -43,6 +43,11 @@
 #include "unloaddb.h"
 #include "utility.h"
 #include "util_func.h"
+#if defined (WINDOWS)
+#include <thread>
+#else
+#include "resources.hpp"
+#endif
 
 
 char *database_name = NULL;
@@ -55,11 +60,13 @@ FILE *output_file = NULL;
 #define DFLT_REQ_DATASIZE           (30)	// 30 page size
 #define MAX_REQ_DATA_PAGES          (1024)	//
 #define MAX_THREAD_COUNT            (127)
+#define MAX_AUTO_THREAD_COUNT       (16)	/* the most -t not given takes, see unload_auto_thread_count () */
 
 int g_pre_alloc_varchar_size = DFLT_PRE_ALLOC_VARCHAR_SIZE;
 int g_request_pages = DFLT_REQ_DATASIZE;
 int g_read_ahead_sectors = LC_FETCH_READ_AHEAD_MAX_SECTORS;
 int g_fetcher_count = 0;
+bool g_thread_count_auto = false;
 
 int page_size = 4096;
 int cached_pages = 100;
@@ -94,6 +101,37 @@ unload_usage (const char *argv0)
   exec_name = basename ((char *) argv0);
   fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, 60), exec_name);
   util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
+}
+
+/*
+ * unload_auto_thread_count () - the -t of an unloaddb not given one
+ *   return: MIN (MAX (cpus - CEIL (cpus / 10), 1), MAX_AUTO_THREAD_COUNT)
+ *   ncpus(out): cpus, the logical CPUs this process may use (its affinity, the online CPUs and the cgroup quota)
+ *
+ * Note: a tenth of the CPUs, rounded up, is left for the other processes. Nothing is left for the work of this
+ *	 unload beside the extractor threads (the writer thread, and the main thread fetching with the server worker
+ *	 that serves it): with the server and unloaddb on the same CPUs, -t of the CPUs was the fastest.
+ */
+static int
+unload_auto_thread_count (int *ncpus)
+{
+  int cpus, nthreads;
+
+#if defined (WINDOWS)
+  cpus = (int) std::thread::hardware_concurrency ();
+#else
+  cpus = (int) os::resources::cpu::effective ().adjusted_max;
+#endif
+  if (cpus <= 0)
+    {
+      cpus = 1;
+    }
+  *ncpus = cpus;
+
+  nthreads = cpus - (cpus + 9) / 10;
+  nthreads = MAX (nthreads, 1);
+
+  return MIN (nthreads, MAX_AUTO_THREAD_COUNT);
 }
 
 /*
@@ -191,7 +229,8 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
       enhanced_estimates = utility_get_option_bool_value (arg_map, UNLOAD_ENHANCED_ESTIMATES_S);
     }
 
-  if (!do_schema)
+  /* the options of the objects unload, read whenever the objects are unloaded below: -s -d unloads both */
+  if (do_objects || !do_schema)
     {
       sampling_records = utility_get_option_int_value (arg_map, UNLOAD_SAMPLING_TEST_S);
       if (sampling_records < -1)
@@ -201,7 +240,18 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
 	}
 
       thread_count = utility_get_option_int_value (arg_map, UNLOAD_THREAD_COUNT_S);
-      if ((thread_count < 0) || (thread_count > MAX_THREAD_COUNT))
+      g_thread_count_auto = (thread_count == UNLOAD_THREAD_COUNT_AUTO);
+      if (g_thread_count_auto)
+	{
+	  int ncpus = 0;
+
+	  thread_count = unload_auto_thread_count (&ncpus);
+	  if (verbose_flag)
+	    {
+	      fprintf (stdout, "'--%s' is %d, from %d CPUs.\n", UNLOAD_THREAD_COUNT_L, thread_count, ncpus);
+	    }
+	}
+      else if ((thread_count < 0) || (thread_count > MAX_THREAD_COUNT))
 	{
 	  fprintf (stderr, "\nThe number of '--%s' option ranges from 0 to %d.\n", UNLOAD_THREAD_COUNT_L,
 		   MAX_THREAD_COUNT);

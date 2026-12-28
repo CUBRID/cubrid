@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -106,6 +105,7 @@ namespace hist
       }
     total_rows_hdr_ = get_value<std::int64_t> (base + HV2_TOTAL_ROWS);
     null_freq_      = get_value<double> (base + HV2_NULL_FREQ);
+    nonmcv_ndv_raw_ = get_value<std::int64_t> (base + HV2_NONMCV_NDV_RAW);
     /* invalidation fallback: a blob whose declared total size disagrees with the actual buffer is an
      * old-format (HST1) or corrupt record. Reject it gracefully so callers fall back to default
      * estimates instead of aborting on an assert in a debug build. */
@@ -177,6 +177,12 @@ namespace hist
     for (std::uint32_t i = 0; i < nb_; i++)
       {
 	nonmcv_distinct_ += bucket_approx_ndv (i);
+      }
+    if (nb_ == 0 && nonmcv_ndv_raw_ > 0)
+      {
+	/* no bucket: the rows outside the MCVs are values too long to be sampled, and the header keeps their
+	 * distinct count */
+	nonmcv_distinct_ = nonmcv_ndv_raw_;
       }
     mcv_total_freq_ = 0.0;
     for (std::uint32_t i = 0; i < nmcv_; i++)

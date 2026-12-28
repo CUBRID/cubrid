@@ -196,6 +196,8 @@ struct arith_list_node
 
   /* NOTE: The following member is only used on server internally. */
   struct drand48_data *rand_seed;	/* seed to be used to generate pseudo-random sequence */
+  QSTR_KEPT_BUFFER kept = {};	/* where a T_CONCAT, T_STRCAT or T_SUBSTRING puts its value; its size is set at unpack
+				 * (stx_arith_kept_size), and what clears value frees it (qexec_clear_arith_list) */
 };
 
 typedef struct function_node FUNCTION_TYPE;
@@ -239,6 +241,10 @@ const int REGU_VARIABLE_LIMIT_SUM = 0x10000;	/* the T_ADD of the offset + count 
 						 * gives the BIGINT maximum, or minimum when negative (fetch_limit_sum_ovf ()) */
 const int REGU_VARIABLE_OUTPUT_SUBQUERY = 0x20000;	/* a subquery that is itself an item of an output list: the aptr
 							 * list holds such items in the reverse order of the list */
+const int REGU_VARIABLE_INTERNAL_LOB_STREAM = 0x40000;	/* top-level output: CLOB_TO_CHAR/BLOB_TO_BIT may hand the
+							 * client a stream marker; INSERT ... SELECT output:
+							 * BFILE_TO_BLOB/CFILE_TO_CLOB hand the insert a pending
+							 * marker; set per execution */
 
 /* CBRD-27583: REGU_VARIABLE.conv_mode - the converter (a DOMAIN_CONVERT_MODE, the ENUM name converter or the CHAR
  * prefix converter) and what a failed conversion gives */
@@ -526,4 +532,5 @@ arith_result_type (const arith_list_node *arith)
     }
   return DB_TYPE_NULL;
 }
+
 #endif /* _REGU_VAR_HPP_ */

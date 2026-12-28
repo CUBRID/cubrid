@@ -377,8 +377,8 @@ shard_stmt_check_waiter_and_wakeup (T_SHARD_STMT * stmt_p)
 	  proxy_info_p->stmt_waiter_count--;
 	}
 
-      PROXY_DEBUG_LOG ("Wakeup context by statement. statement(%s) waiter_count(%d).", shard_str_stmt (stmt_p),
-		       proxy_info_p->stmt_waiter_count);
+      PROXY_DEBUG_LOG ("Wakeup context by statement. statement(%s) waiter_count(%lld).", shard_str_stmt (stmt_p),
+		       (long long) proxy_info_p->stmt_waiter_count);
 
       error = proxy_wakeup_context_by_statement (waiter_p);
       if (error)

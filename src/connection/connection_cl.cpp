@@ -827,6 +827,10 @@ connection_cl::css_common_connect (const char *host_name, CSS_CONN_ENTRY *conn, 
 	}
     }
 #if !defined (WINDOWS)
+  else if (errno == ENAMETOOLONG && er_errid () == ER_CSS_UNIX_SOCKET_PATH_TOO_LONG)
+    {
+      /* the unix domain socket path of master is too long. keep that error, which tells the user what to change. */
+    }
   else if (errno == ETIMEDOUT)
     {
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_TCP_CONNECT_TIMEDOUT, 2, host_name, timeout);
@@ -1053,7 +1057,7 @@ connection_cl::css_connect_to_master_server (int master_port_id, const char *ser
       if (!css_tcp_setup_server_datagram (pname.c_str (), &socket_fd))
 	{
 	  (void) unlink (pname.c_str ());
-	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
+	  css_set_server_connect_error (server_name);
 	  goto fail_end;
 	}
       if (css_send_data (conn, rid, pname.c_str (), pname.length () + 1) != NO_ERRORS)

@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,7 +24,7 @@
  * code path.
  *
  * For tests that exercise the real vacuum code path (vacuum_heap_oos_log_reclaim_intent,
- * heap_recdes_get_oos_refs), see test_oos_vacuum_server.cpp.
+ * heap_recdes_get_oos_references), see test_oos_vacuum_server.cpp.
  */
 
 #include "test_oos_server_common.hpp"

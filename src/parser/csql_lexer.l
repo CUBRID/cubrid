@@ -233,6 +233,7 @@ IDL       [a-zA-Z0-9_]
 									  return BIT_OR; }
 [bB][iI][tT]_[xX][oO][rR]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return BIT_XOR; }
+[bB][fF][iI][lL][eE]							{ return BFILE_; }
 [bB][lL][oO][bB]							{ return BLOB_; }
 [bB][oO][oO][lL][eE][aA][nN]						{ return BOOLEAN_; }
 [bB][oO][tT][hH]							{ return BOTH_; }
@@ -264,6 +265,9 @@ IDL       [a-zA-Z0-9_]
 									  return CHR; }
 [cC][lL][aA][sS][sS]							{ return CLASS; }
 [cC][lL][aA][sS][sS][eE][sS]						{ return CLASSES; }
+[cC][fF][iI][lL][eE]							{ return CFILE_; }
+[cC][fF][iI][lL][eE]_[tT][oO]_[cC][hH][aA][rR]				{ csql_yylval.cptr = pt_makename(yytext);
+									  return CFILE_TO_CHAR; }
 [cC][lL][oO][bB]							{ return CLOB_; }
 [cC][lL][oO][bB]_[tT][oO]_[cC][hH][aA][rR]				{ csql_yylval.cptr = pt_makename(yytext);
 									  return CLOB_TO_CHAR; }
@@ -1028,6 +1032,8 @@ IDL       [a-zA-Z0-9_]
 [wW][oO][rR][kK][sS][pP][aA][cC][eE]					{ csql_yylval.cptr = pt_makename(yytext);
 									  return WORKSPACE; }
 [wW][rR][iI][tT][eE]							{ return WRITE; }
+[wW][rR][iI][tT][eE][sS][eE][tT]					{ csql_yylval.cptr = pt_makename(yytext);
+									  return WRITESET; }
 [xX][oO][rR]								{ return XOR; }
 [yY][eE][aA][rR]							{ return YEAR_; }
 [yY][eE][aA][rR]_[mM][oO][nN][tT][hH]      				{ return YEAR_MONTH; }
@@ -1170,6 +1176,9 @@ _[uU][tT][fF]8[']		{
 
                                         for (i = 0; i < len - 1 && IS_BLANK_CHAR (yytext[i]); i++)
                                            ;
+
+                                        /* the name starts after the blanks that follow the dot */
+                                        csql_yylloc.buffer_pos_start = yybuffer_pos - csql_yyleng + i;
 
                                         csql_yylval.cptr = pt_makename(&yytext[i]);
 
@@ -2282,6 +2291,7 @@ parser_yy_user_action (void)
     {
       yytoken_start_line = csql_yylloc.first_line = csql_yylloc.start_line = yylineno;
       yytoken_start_column = csql_yylloc.first_column = parser_column_position();
+      csql_yylloc.buffer_pos_start = yybuffer_pos;
     }
 
   if (yylineno_prev < yylineno)
