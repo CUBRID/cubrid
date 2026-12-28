@@ -702,6 +702,32 @@ namespace cubpl
     m_session_cursors.clear ();
   }
 
+  /*
+   * leave_query_to_cursor () - whether a cursor of a running SP reads the query, which an abort would end otherwise
+   *   return: true when the query is left to the cursor, which ends it when it is closed or destroyed
+   *
+   * Note: a cursor the last call returned to the client stays in the map with no SP running. The abort closed its
+   *	   result on the client, so its query is not left.
+   */
+  bool
+  session::leave_query_to_cursor (QUERY_ID query_id)
+  {
+    if (!is_sp_running ())
+      {
+	return false;
+      }
+
+    std::lock_guard<std::mutex> lock (m_mutex_cursor);
+    auto search = m_cursor_map.find (query_id);
+    if (search == m_cursor_map.end ())
+      {
+	return false;
+      }
+
+    search->second->set_ends_query_unopened ();
+    return true;
+  }
+
   cubmethod::db_parameter_info *
   session::get_db_parameter_info () const
   {

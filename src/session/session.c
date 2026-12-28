@@ -2815,6 +2815,8 @@ session_remove_query_entry_all (THREAD_ENTRY * thread_p)
  * Note: An abort closes every result of the client, the holdable ones too (db_clear_client_query_result ()), and the
  *	 client tells nothing about them: it expects the abort to end their queries. The abort ends the queries of the
  *	 transaction only; those that outlived an earlier commit belong to the session and are ended here.
+ *	 A cursor of a running SP is not the client's: the ones the commit kept are read on after an abort that did not
+ *	 close them (EXECUTE IMMEDIATE 'ROLLBACK', a lock escalation), and end their queries themselves.
  *	 Only the client's own transaction counts. A loaddb worker has the connection of its session but a transaction
  *	 of its own, and a daemon has no session.
  */
@@ -2822,6 +2824,9 @@ void
 session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
 {
 #if defined (SERVER_MODE)
+  SESSION_STATE *state_p = NULL;
+  SESSION_QUERY_ENTRY *sentry_p = NULL, **link_p = NULL;
+
   if (thread_p == NULL)
     {
       thread_p = thread_get_thread_entry_info ();
@@ -2833,7 +2838,19 @@ session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
       return;
     }
 
-  session_remove_query_entry_all (thread_p);
+  state_p = thread_p->conn_entry->session_p;
+  link_p = &state_p->queries;
+  while ((sentry_p = *link_p) != NULL)
+    {
+      if (state_p->pl_session_p != NULL && state_p->pl_session_p->leave_query_to_cursor (sentry_p->query_id))
+	{
+	  link_p = &sentry_p->next;
+	  continue;
+	}
+      *link_p = sentry_p->next;
+      session_free_sentry_data (thread_p, sentry_p);
+      free_and_init (sentry_p);
+    }
 #endif /* SERVER_MODE */
 }
 

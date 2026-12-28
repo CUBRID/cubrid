@@ -38,6 +38,7 @@ namespace cubpl
     , m_current_row_index (0)
     , m_is_oid_included (oid_included)
     , m_is_opened (false)
+    , m_ends_query_unopened (false)
     , m_fetch_count (1000) // FIXME: change the fixed value, 1000
     , m_query_entry_no (0)
   {
@@ -87,11 +88,14 @@ namespace cubpl
   void
   query_cursor::close ()
   {
-    if (m_is_opened)
+    if (m_is_opened || m_ends_query_unopened)
       {
-	qfile_close_scan (m_thread, &m_scan_id);
+	if (m_is_opened)
+	  {
+	    qfile_close_scan (m_thread, &m_scan_id);
+	  }
 
-	if (m_query_entry && (m_query_entry->list_id == NULL || m_query_entry->alloc_no != m_query_entry_no))
+	if (m_query_entry == nullptr || m_query_entry->list_id == NULL || m_query_entry->alloc_no != m_query_entry_no)
 	  {
 	    int tran_index = LOG_FIND_THREAD_TRAN_INDEX (m_thread);
 	    m_query_entry = qmgr_get_query_entry (m_thread, m_query_id, tran_index);
@@ -110,7 +114,14 @@ namespace cubpl
 	xqmgr_end_query (m_thread, m_query_id);
 	clear ();
 	m_is_opened = false;
+	m_ends_query_unopened = false;
       }
+  }
+
+  void
+  query_cursor::set_ends_query_unopened ()
+  {
+    m_ends_query_unopened = true;
   }
 
   bool
@@ -210,7 +221,10 @@ namespace cubpl
 	return;
       }
 
-    close ();
+    if (m_is_opened)
+      {
+	close ();
+      }
 
     // change owner thread
     m_thread = thread_p;

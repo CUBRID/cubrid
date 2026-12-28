@@ -50,6 +50,9 @@ namespace cubpl
 
       bool is_opened () const;
 
+      /* an abort left the query to this cursor: nothing else ends it, even if the cursor was not opened */
+      void set_ends_query_unopened ();
+
       int reset ();
 
       void change_owner (cubthread::entry *thread_p);
@@ -88,6 +91,7 @@ namespace cubpl
       // bool is_updatable;		/* Cursor updatable ? */
       bool m_is_oid_included;		/* Cursor has first hidden oid col. */
       bool m_is_opened;
+      bool m_ends_query_unopened;	/* close () ends the query of a cursor not opened too */
 
       int m_fetch_count; /* # of rows to fetch */
 
