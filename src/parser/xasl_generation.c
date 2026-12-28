@@ -35674,8 +35674,11 @@ pt_to_merge_update_query (PARSER_CONTEXT * parser, PT_NODE * select_list, PT_MER
       del_search_cond = parser_copy_tree_list (parser, info->update.del_search_cond);
       if (del_search_cond)
 	{
-	  (void) parser_walk_tree (parser, del_search_cond, NULL, NULL, pt_substitute_assigned_name_node,
-				   (void *) info->update.assignment);
+	  if (!(info->flags & PT_MERGE_INFO_DELETE_COND_ASSIGNED))
+	    {
+	      (void) parser_walk_tree (parser, del_search_cond, NULL, NULL, pt_substitute_assigned_name_node,
+				       (void *) info->update.assignment);
+	    }
 	}
       else
 	{
