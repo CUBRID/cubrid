@@ -9704,12 +9704,14 @@ mq_check_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
  * NOTE:
  *   If the derived table has no such column, one is added. It is put before the other columns, as the OID column is
  *   (pt_add_oid_to_select_list ()): the query may have hidden ORDER BY columns after the last one.
+ *   The new name is qualified with the name of the derived table. The printed statement is the key of the XASL cache, and
+ *   without it "set a.n = 1, b.n = 2" and "set b.n = 1, a.n = 2" would print the same for two views a and b.
  */
 static PT_NODE *
 mq_expose_inner_name (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name)
 {
   PT_NODE *query = spec->info.spec.derived_table;
-  PT_NODE *col, *attr, *order;
+  PT_NODE *col, *attr, *order, *result;
   const char *attr_name;
   int version = 0;
 
@@ -9720,8 +9722,12 @@ mq_expose_inner_name (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name)
 	  && col->info.name.spec_id == name->info.name.spec_id
 	  && intl_identifier_casecmp (col->info.name.original, name->info.name.original) == 0)
 	{
-	  return parser_copy_tree (parser, attr);
+	  break;
 	}
+    }
+  if (col != NULL && attr != NULL)
+    {
+      goto end;
     }
 
   /* a name no other column has */
@@ -9764,7 +9770,19 @@ mq_expose_inner_name (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name)
       order->info.sort_spec.expr->info.value.text = NULL;
     }
 
-  return parser_copy_tree (parser, attr);
+end:
+  result = parser_copy_tree (parser, attr);
+  if (result == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "parser_copy_tree");
+      return NULL;
+    }
+  if (spec->info.spec.range_var != NULL)
+    {
+      result->info.name.resolved = spec->info.spec.range_var->info.name.original;
+    }
+
+  return result;
 }
 
 /*
