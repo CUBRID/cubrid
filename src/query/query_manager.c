@@ -124,6 +124,9 @@ struct qmgr_tran_entry
   int dblink_request_conn;	/* the DBLink connection a request of this transaction waits on, -1 if none.
 				 * Read and written under mutex, so that a cancel never reaches the handle
 				 * after the request is over and the handle is closed or reused. */
+  bool is_dblink_request_cancelled;	/* the request was cancelled, under mutex too */
+  bool is_dblink_unresponsive;	/* a cancelled request got no answer and its connection was given up: the rollback
+				 * of the other connections does not wait for long either. Cleared when they are ended */
 };
 
 typedef struct qmgr_temp_file_list QMGR_TEMP_FILE_LIST;
@@ -774,6 +777,8 @@ qmgr_initialize_tran_entry (QMGR_TRAN_ENTRY * tran_entry_p)
   tran_entry_p->is_dblink_autocommit = true;
   tran_entry_p->is_dblink_sink_aborted = false;
   tran_entry_p->dblink_request_conn = -1;
+  tran_entry_p->is_dblink_request_cancelled = false;
+  tran_entry_p->is_dblink_unresponsive = false;
   pthread_mutex_init (&tran_entry_p->mutex, NULL);
 }
 
@@ -2679,6 +2684,7 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 	{
 	  (void) dblink_end_tran (tran_entry_p->dblink_entry, true);
 	  tran_entry_p->dblink_entry = NULL;
+	  tran_entry_p->is_dblink_unresponsive = false;
 	}
 
       tran_entry_p->is_dblink_autocommit = true;
@@ -2712,6 +2718,7 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 
       tran_entry_p->dblink_entry = NULL;
       tran_entry_p->is_dblink_autocommit = true;
+      tran_entry_p->is_dblink_unresponsive = false;
     }
 
   return status;
@@ -2765,6 +2772,7 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
    * function, as do log_commit_local() and logtb_release_tran_index(). Without it the mark reaches
    * whoever is assigned the index next. */
   tran_entry_p->is_dblink_sink_aborted = false;
+  tran_entry_p->is_dblink_unresponsive = false;
 
   /* if the transaction is committing, clear relative cache entries */
   if (tran_entry_p->modified_classes_p)
@@ -4410,6 +4418,7 @@ qmgr_dblink_clear_conn_entry (THREAD_ENTRY * thread_p, bool is_commit)
       rc = dblink_end_tran (tran_entry_p->dblink_entry, !is_commit);
       tran_entry_p->dblink_entry = NULL;
     }
+  tran_entry_p->is_dblink_unresponsive = false;
 
   return rc;
 }
@@ -4637,22 +4646,43 @@ qmgr_dblink_set_request_conn (THREAD_ENTRY * thread_p, int conn_handle)
 
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
   pthread_mutex_lock (&tran_entry_p->mutex);
+  if (conn_handle < 0 && tran_entry_p->is_dblink_request_cancelled
+      && !dblink_end_cancelled_request (tran_entry_p->dblink_request_conn))
+    {
+      /* no answer came by the deadline of the cancel, and the driver closed the connection */
+      tran_entry_p->is_dblink_unresponsive = true;
+    }
+  tran_entry_p->is_dblink_request_cancelled = false;
   tran_entry_p->dblink_request_conn = conn_handle;
   pthread_mutex_unlock (&tran_entry_p->mutex);
+}
+
+/*
+ * qmgr_dblink_is_remote_unresponsive () - whether the current transaction gave up a DBLink connection that did not
+ *					    answer after a cancel
+ */
+bool
+qmgr_dblink_is_remote_unresponsive (THREAD_ENTRY * thread_p)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  return (tran_index >= 0 && tran_index < qmgr_Query_table.num_trans
+	  && qmgr_Query_table.tran_entries_p[tran_index].is_dblink_unresponsive);
 }
 
 /*
  * qmgr_dblink_cancel_request () - cancel the DBLink request the transaction waits on, if any
  *   return: void
  *   tran_index(in): the transaction that is interrupted or killed
+ *   is_kill(in): the transaction is killed: its request waits less for the answer to the cancel
  *
  * Note: Called by the thread that interrupts or kills the transaction, not by the one that waits. The cancel
  *       asks the remote broker to stop the statement its CAS runs for the connection, and the request then
- *       returns with the remote's error. It cannot help when the CAS itself does not get an answer from its
- *       server: the request still waits for the CAS.
+ *       returns with the remote's error. When the CAS itself does not get an answer from its server, the request
+ *       gives up its connection after a while (dblink_cancel_request ()).
  */
 void
-qmgr_dblink_cancel_request (int tran_index)
+qmgr_dblink_cancel_request (int tran_index, bool is_kill)
 {
   QMGR_TRAN_ENTRY *tran_entry_p;
 
@@ -4665,7 +4695,9 @@ qmgr_dblink_cancel_request (int tran_index)
   pthread_mutex_lock (&tran_entry_p->mutex);
   if (tran_entry_p->dblink_request_conn >= 0)
     {
-      dblink_cancel_request (tran_entry_p->dblink_request_conn);
+      tran_entry_p->is_dblink_request_cancelled = true;
+      dblink_cancel_request (tran_entry_p->dblink_request_conn,
+			     is_kill ? DBLINK_KILL_WAIT_MSEC : DBLINK_INTERRUPT_WAIT_MSEC);
     }
   pthread_mutex_unlock (&tran_entry_p->mutex);
 }

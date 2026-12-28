@@ -707,7 +707,18 @@ dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort)
 
   while (dblink)
     {
-      rc = cci_end_tran (dblink->conn_info.conn_handle, is_abort ? CCI_TRAN_ROLLBACK : CCI_TRAN_COMMIT, &err_buf);
+      {
+	/* not around the disconnect, which frees the handle for another connection */
+	dblink_request_scope request (NULL, dblink->conn_info.conn_handle);
+
+	if (is_abort && qmgr_dblink_is_remote_unresponsive (NULL))
+	  {
+	    /* The transaction was killed or interrupted, and gave up a connection that did not answer. Another one may
+	     * lead to the same server. The remote rolls back by itself when it sees the connection closed. */
+	    (void) cci_set_answer_deadline (dblink->conn_info.conn_handle, DBLINK_KILL_WAIT_MSEC);
+	  }
+	rc = cci_end_tran (dblink->conn_info.conn_handle, is_abort ? CCI_TRAN_ROLLBACK : CCI_TRAN_COMMIT, &err_buf);
+      }
       if (rc < 0 && tran_error == NO_ERROR)
 	{
 	  is_abort = true;
@@ -1045,19 +1056,36 @@ dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * s
  * dblink_cancel_request () - ask the remote to stop the request that the connection waits on
  *   return: void
  *   conn_handle(in):
+ *   wait_msec(in): how long the request may still wait for its answer
  *
  * Note: Runs on the thread that interrupts the transaction, while the waiting thread is inside the driver:
  *       cci_cancel () sends the cancel to the broker over a connection of its own.
+ *       The remote CAS cannot act on it while it waits for a cub_server that does not answer. The request then fails
+ *       at the deadline and its connection is closed. The deadline goes first, as the cancel takes time too.
  */
 void
-dblink_cancel_request (int conn_handle)
+dblink_cancel_request (int conn_handle, int wait_msec)
 {
-  int error = cci_cancel (conn_handle);
+  int error;
 
+  (void) cci_set_answer_deadline (conn_handle, wait_msec);
+
+  error = cci_cancel (conn_handle);
   if (error < 0)
     {
       er_log_debug (ARG_FILE_LINE, "dblink: cancel of the request on connection %d failed: %d\n", conn_handle, error);
     }
+}
+
+/*
+ * dblink_end_cancelled_request () - take back the deadline dblink_cancel_request () set, as the request has returned
+ *   return: false when the connection was given up at the deadline
+ *   conn_handle(in):
+ */
+bool
+dblink_end_cancelled_request (int conn_handle)
+{
+  return cci_set_answer_deadline (conn_handle, 0) == CCI_ER_NO_ERROR;
 }
 
 // *INDENT-OFF*

@@ -223,6 +223,8 @@ dblink_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, v
 	    {
 	      char commit_log_msg[MAX_LEN_CONNECTION_URL + 80];
 
+	      /* No dblink_request_scope: a kill must not cut this wait. The commit may be done already, and without XA
+	       * nothing could tell its outcome afterwards. */
 	      if (cci_end_tran (dblink[i].conn_handle, CCI_TRAN_COMMIT, &err_buf) < 0)
 		{
 		  qmgr_dblink_clear_conn_entry (thread_p, false);
@@ -403,6 +405,9 @@ dblink_2pc_send_decision_one_participant (int gtrid, DBLINK_CONN_INFO * particip
       return ER_DBLINK;
     }
 
+  /* A participant whose server does not answer must not hold the daemon, which has other decisions to deliver. The
+   * decision is sent again later: to a branch that did end meanwhile it is an unknown transaction, handled below. */
+  (void) cci_set_answer_deadline (conn_handle, DBLINK_DECISION_WAIT_MSEC);
   err = cci_xa_end_tran (conn_handle, &xid, type, &err_buf);
   /* cci_disconnect resets the error buffer it is given, so give it its own: err_buf
    * must keep the XA end-tran result inspected below. */

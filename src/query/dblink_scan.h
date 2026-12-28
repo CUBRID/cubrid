@@ -214,7 +214,16 @@ extern int dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * sta
 extern void dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state);
 extern void dblink_dml_close (DBLINK_DML_STATE * state);
 
-extern void dblink_cancel_request (int conn_handle);
+/* How long a request waits for its answer after it was cancelled. A kill ends the transaction, and its session is
+ * waited for only LOGTB_SLAM_WAIT_SECONDS. After an interrupt the transaction may go on, which it cannot once the
+ * connection is given up, so the remote gets more time to undo a large statement. */
+#define DBLINK_KILL_WAIT_MSEC		(5 * 1000)
+#define DBLINK_INTERRUPT_WAIT_MSEC	(30 * 1000)
+/* how long the 2PC daemon waits for a participant to answer a decision, before it tries again later */
+#define DBLINK_DECISION_WAIT_MSEC	(30 * 1000)
+
+extern void dblink_cancel_request (int conn_handle, int wait_msec);
+extern bool dblink_end_cancelled_request (int conn_handle);
 
 /* Records, for as long as it lives, that the current transaction waits on a request of the DBLink connection,
  * so that an interrupt or a kill of the transaction can cancel the request (qmgr_dblink_cancel_request). */
