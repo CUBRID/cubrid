@@ -431,12 +431,6 @@ typedef struct alignas (64) rtmem_padded_u64
 
 #define RTMEM_STAT_STRIPES 32U
 
-/* Safety-net reclaim counters (updated only on leak reclaim / abnormal exit) */
-static rtmem_padded_u64_t g_stat_qctx_safety_bytes = { 0 };
-static rtmem_padded_u64_t g_stat_qctx_safety_chunks = { 0 };
-static rtmem_padded_u64_t g_stat_req_safety_bytes = { 0 };
-static rtmem_padded_u64_t g_stat_req_safety_chunks = { 0 };
-
 /* 2-level address side table (64 KiB granularity) */
 static rtmem_extent_meta_t **g_side_l1[RTMEM_L1_SIZE];
 /* *INDENT-OFF* */
@@ -768,7 +762,7 @@ rtmem_check_pressure_fast_account (rtmem_query_account_t * caller_acc)
     {
       return;
     }
-  rtmem_check_pressure_hook_account (caller_acc);
+  rtmem_check_growth (caller_acc, 0, 0);
 }
 
 static inline void
@@ -1167,7 +1161,7 @@ rtmem_account_is_aborted (const rtmem_query_account_t * acc)
     && (__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & RTMEM_ACC_FLAG_NO_ABORT) == 0U;
 }
 
-bool
+static bool
 rtmem_account_was_aborted (const rtmem_query_account_t * acc)
 {
   if (acc == NULL)
@@ -2478,12 +2472,6 @@ rtmem_must_refuse (rtmem_query_account_t * acc)
 #endif
 }
 
-void
-rtmem_check_pressure_hook_account (rtmem_query_account_t * caller_acc)
-{
-  rtmem_check_growth (caller_acc, 0, 0);
-}
-
 /*
  * rtmem_check_growth () - look at the limit after caller_acc took grown_bytes more (0: only look)
  *   new_bytes(in): how much of it the thread did not have free itself; near the limit it sleeps for these
@@ -2585,7 +2573,7 @@ rtmem_session_account_is_chosen (rtmem_query_account_t * acc, int64_t growth_byt
 void
 rtmem_check_pressure_hook (void)
 {
-  rtmem_check_pressure_hook_account (NULL);
+  rtmem_check_growth (NULL, 0, 0);
 }
 
 /*
@@ -4003,8 +3991,6 @@ rtmem_heap_clear_internal (rtmem_heap_t * heap, size_t retain_cap, bool force_os
 {
   if (heap->live_chunks > 0)
     {
-      __atomic_fetch_add (&g_stat_req_safety_chunks.v, (uint64_t) heap->live_chunks, __ATOMIC_RELAXED);
-      __atomic_fetch_add (&g_stat_req_safety_bytes.v, (uint64_t) heap->live_bytes, __ATOMIC_RELAXED);
 #if !defined (NDEBUG)
       if (heap->live_bytes >= RTMEM_REQ_LEAK_WARN_BYTES)
 	{
@@ -4834,8 +4820,6 @@ rtmem_qctx_destroy_internal (rtmem_query_ctx_t * qctx, rtmem_heap_t * cur_heap)
 
   if (leaked_chunks > 0)
     {
-      __atomic_fetch_add (&g_stat_qctx_safety_chunks.v, leaked_chunks, __ATOMIC_RELAXED);
-      __atomic_fetch_add (&g_stat_qctx_safety_bytes.v, leaked_bytes, __ATOMIC_RELAXED);
       er_log_debug (ARG_FILE_LINE,
 		    "rtmem query_ctx safety-net reclaim: %llu chunks (%llu bytes), abnormal=%u",
 		    (unsigned long long) leaked_chunks, (unsigned long long) leaked_bytes,

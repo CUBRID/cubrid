@@ -227,7 +227,6 @@ extern HL_HEAPID db_get_request_heap (void);
 extern void *db_heap_alloc (HL_HEAPID heap_id, size_t size);
 extern void db_heap_free (HL_HEAPID heap_id, void *ptr);
 extern HL_HEAPID db_create_ostk_heap (int chunk_size);
-extern HL_HEAPID db_create_global_ostk_heap (int chunk_size);
 extern HL_HEAPID db_create_child_ostk_heap (HL_HEAPID parent_heap_id, int chunk_size, int max_chunk_size);
 extern void db_destroy_ostk_heap (HL_HEAPID heap_id);
 
@@ -246,19 +245,15 @@ extern void db_clear_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
 extern HL_HEAPID db_change_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
 extern void db_destroy_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
 
-/* The debug build keeps for every block where it was taken and what for: the text of the size, or the purpose given to a
- * _for form, a string literal. A leak is written to the error log with them (resource_tracker.hpp). */
+/* The debug build keeps for every block where it was taken and what for: the text of the size.
+ * A leak is written to the error log with them (resource_tracker.hpp). */
 #if !defined(NDEBUG)
 #define db_private_alloc(thrd, size) \
         db_private_alloc_debug(thrd, size, true, __FILE__, __LINE__, __func__, #size)
-#define db_private_alloc_for(thrd, size, purpose) \
-        db_private_alloc_debug(thrd, size, true, __FILE__, __LINE__, __func__, purpose)
 #define db_private_free(thrd, ptr) \
         db_private_free_debug(thrd, ptr, true, __FILE__, __LINE__)
 #define db_private_realloc(thrd, ptr, size) \
         db_private_realloc_debug(thrd, ptr, size, true, __FILE__, __LINE__, __func__, #size)
-#define db_private_realloc_for(thrd, ptr, size, purpose) \
-        db_private_realloc_debug(thrd, ptr, size, true, __FILE__, __LINE__, __func__, purpose)
 #define db_private_strdup(thrd, s) \
         db_private_strdup_debug(thrd, s, __FILE__, __LINE__, __func__, "copy of " #s)
 #define db_private_strndup(thrd, s, size) \
@@ -286,13 +281,9 @@ extern "C"
 #else /* NDEBUG */
 #define db_private_alloc(thrd, size) \
         db_private_alloc_release(thrd, size, false)
-#define db_private_alloc_for(thrd, size, purpose) \
-        db_private_alloc_release(thrd, size, false)
 #define db_private_free(thrd, ptr) \
         db_private_free_release(thrd, ptr, false)
 #define db_private_realloc(thrd, ptr, size) \
-        db_private_realloc_release(thrd, ptr, size, false)
-#define db_private_realloc_for(thrd, ptr, size, purpose) \
         db_private_realloc_release(thrd, ptr, size, false)
 
 #ifdef __cplusplus
