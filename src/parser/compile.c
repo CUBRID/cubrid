@@ -2061,6 +2061,8 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
   DB_VALUE **src;
   int unhide1, unhide2;
   int server_info_bits;
+  long int outer_lrand;
+  double outer_drand;
 
   assert (parser != NULL && trigger_stmt != NULL && trigger_stmt->node_type == PT_SCOPE);
 
@@ -2161,7 +2163,14 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
   unhide1 = ws_hide_new_old_trigger_obj (object1);
   unhide2 = ws_hide_new_old_trigger_obj (object2);
 
+  /* Each run has its own RAND () and DRAND () values. The action may fire its own trigger, which runs on this parser
+   * in the middle of the outer run: give the outer run its values back. */
+  outer_lrand = parser->lrand;
+  outer_drand = parser->drand;
+  parser_draw_rand_values (parser);
   error = do_scope (parser, tmp_trigger);
+  parser->lrand = outer_lrand;
+  parser->drand = outer_drand;
   if (unhide1)
     {
       ws_unhide_new_old_trigger_obj (object1);

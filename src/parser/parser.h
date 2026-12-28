@@ -71,6 +71,7 @@ extern "C"
   extern void parser_init_func_vectors (void);
 
   extern PARSER_CONTEXT *parser_create_parser (void);
+  extern void parser_draw_rand_values (PARSER_CONTEXT * parser);
   extern void parser_free_parser (PARSER_CONTEXT * parser);
 
   extern PT_NODE **parser_parse_string (PARSER_CONTEXT * parser, const char *buffer);

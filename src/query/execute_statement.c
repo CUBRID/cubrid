@@ -23935,6 +23935,8 @@ do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser, PT_NODE * node,
 
     case PT_EXPR:
     case PT_FUNCTION:
+      /* RAND (), RANDOM () or SYS_DATETIME gives another value on the next execution of a prepared statement */
+      eval->reevaluate_needed = true;
       /* continue walk if current node is expression or function */
       *continue_walk = PT_CONTINUE_WALK;
       break;

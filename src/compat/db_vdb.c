@@ -4665,6 +4665,14 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
   int err = db_execute_and_keep_statement_local_internal (session, stmt_ndx, result);
 
   qmgr_hold_closed_queries (held);
+
+  /* The next execution on this parser, of this statement or of another one, gets other RAND () and DRAND () values.
+   * They are drawn after an execution, not before it, because a DDL evaluates a DEFAULT without parentheses while it
+   * compiles, and the execution that follows keeps the same value. */
+  if (session != NULL && session->parser != NULL)
+    {
+      parser_draw_rand_values (session->parser);
+    }
   return err;
 }
 
