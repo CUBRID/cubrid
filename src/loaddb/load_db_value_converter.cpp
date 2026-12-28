@@ -425,6 +425,15 @@ namespace cubload
 	return error_code;
       }
 
+    if (keep_cast_error)
+      {
+	/*
+	 * A cast publishes the error of a date and time conversion only when the conversion
+	 * recorded one, so a DOMAIN_ERROR without it would leave er_errid () to an earlier error.
+	 */
+	er_clear ();
+      }
+
     bool implicit_coercion = !TP_IS_CHAR_TYPE (domain.type->id);
     TP_DOMAIN_STATUS status = tp_value_cast (natural, val, const_cast<tp_domain *> (&domain), implicit_coercion);
 
