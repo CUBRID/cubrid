@@ -8746,9 +8746,11 @@ loop:
 
   /*
    * Step 7: write the backup header, then copy the TDE keys file, the volume information file and the permanent
-   * volumes, in this order. Once the loop has copied its first volume (bkup_in_progress; a failed keys file copy also
-   * counts), an error removes the backup volumes this backup has written. A separate keys file is not removed, and an
-   * error after fileio_start_backup () but before bkup_in_progress leaves the first backup volume on disk.
+   * volumes, in this order. The keys file is left out of the backup volumes when it is copied to a separate file
+   * (separate_keys) or when the database has none (keys_vdes, mounted above); a copy that fails, the keys file
+   * included, fails the backup. Once the loop has started copying a volume (bkup_in_progress), an error removes the
+   * backup volumes this backup has written. A separate keys file is not removed, and an error after
+   * fileio_start_backup () but before bkup_in_progress leaves the first backup volume on disk.
    */
   assert (!skip_activelog);
   session.bkup.bkuphdr->skip_activelog = skip_activelog;
@@ -8787,6 +8789,12 @@ loop:
 	  if (separate_keys)
 	    {
 	      /* already backuped up as a separate file */
+	      volid++;
+	      continue;
+	    }
+	  else if (keys_vdes == NULL_VOLDES)
+	    {
+	      /* the database has no keys file: mounting it above failed only because it does not exist */
 	      volid++;
 	      continue;
 	    }
@@ -8836,11 +8844,9 @@ loop:
 	  error_code = fileio_backup_volume (thread_p, &session, from_vlabel, volid, -1, false);
 	  if (error_code != NO_ERROR)
 	    {
-	      /* keys file can be omitted */
-	      if (volid != LOG_DBTDE_KEYS_VOLID)
-		{
-		  goto error;
-		}
+	      /* the copy may have written a part of the volume to the backup, which could not then be restored */
+	      bkup_in_progress = true;
+	      goto error;
 	    }
 	  volid++;
 	}
