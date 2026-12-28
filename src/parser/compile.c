@@ -713,7 +713,7 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  return NULL;
 	}
     }
-  else
+  else if (!pt_never_made (parser, statement, PT_WITH_CLAUSE))
     {
       (void) parser_walk_tree (parser, statement, NULL, NULL, pt_resolve_cte_specs, NULL);
     }

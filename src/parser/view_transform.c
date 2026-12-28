@@ -3970,7 +3970,7 @@ mq_substitute_subquery_in_statement (PARSER_CONTEXT * parser, PT_NODE * statemen
 	      /* reset node_type in case it was difference or intersection */
 	      if (result)
 		{
-		  result->node_type = query_spec->node_type;
+		  pt_change_node_type (parser, result, query_spec->node_type);
 		}
 	    }
 	  else
@@ -11476,7 +11476,7 @@ mq_set_non_updatable_oid (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * vir
 	{
 	  DB_VALUE vid;
 
-	  select_list->node_type = PT_FUNCTION;
+	  pt_change_node_type (parser, select_list, PT_FUNCTION);
 	  /* make info set up properly */
 	  memset (&(select_list->info), 0, sizeof (select_list->info));
 	  select_list->data_type->info.data_type.entity = NULL;
@@ -12162,8 +12162,11 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
       /* count the number of CTE references, except for the with clause. */
-      node = parser_walk_tree (parser, node, mq_count_cte_references, NULL, pt_continue_walk, NULL);
-      node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
+      if (!pt_never_made (parser, node, PT_WITH_CLAUSE))
+	{
+	  node = parser_walk_tree (parser, node, mq_count_cte_references, NULL, pt_continue_walk, NULL);
+	  node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
+	}
       /*
        * The mq_push_paths will convert the expression as CNF. if subquery is
        * in the expression, it may be copied several times. To avoid repeatedly
@@ -12197,7 +12200,10 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  /* for the optimization of the query includes dblink
 	   * it is better to be written to a subquery */
-	  node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_dblink_as_subquery, NULL);
+	  if (!pt_never_made (parser, node, PT_DBLINK_TABLE))
+	    {
+	      node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_dblink_as_subquery, NULL);
+	    }
 
 	  /* mq_optimize works for queries only. Queries generated for update, insert or delete will go thru this path
 	   * when mq_translate is called, so will still get this optimization step applied. */
@@ -12227,8 +12233,11 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_UPDATE:
     case PT_MERGE:
     case PT_DO:
-      node = parser_walk_tree (parser, node, mq_count_cte_references, NULL, pt_continue_walk, NULL);
-      node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
+      if (!pt_never_made (parser, node, PT_WITH_CLAUSE))
+	{
+	  node = parser_walk_tree (parser, node, mq_count_cte_references, NULL, pt_continue_walk, NULL);
+	  node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
+	}
 
       /*
        * The mq_push_paths will convert the expression as CNF. if subquery is

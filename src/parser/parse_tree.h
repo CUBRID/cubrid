@@ -4467,6 +4467,9 @@ struct parser_context
   int num_lcks_classes;
   PT_INCLUDE_OID_TYPE oid_included;	/* for update cursors */
 
+  UINT64 made_node_types[PT_LAST_NODE_NUMBER / 64 + 1];	/* a bit for each type of node this parser ever made
+							 * (pt_never_made ()); never cleared */
+
   long int lrand;		/* integer random value used by rand() */
   double drand;			/* floating-point random value used by drand() */
   UINT64 rand_execution;	/* the statement execution running now, for the fixed-seed random calls' generators;
