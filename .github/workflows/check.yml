@@ -175,13 +175,6 @@ jobs:
             *) continue ;; # skip others
             esac
 
-            # cppcheck can use the -i option to ignore files in a specified directory like -iheaplayers.
-            # However, this option may not work correctly for files like malloc_2_8_3.c that are included in lea_heap.c.
-            # So, make sure cppcheck does not check any files under the src/heaplayers directory.
-            if [[ $f =~ ^src/heaplayers/.* ]]; then
-              continue
-            fi
-
             ${{ env.CPPCHECK_PATH }}/cppcheck --force -j4 --inline-suppr --suppressions-list=.github/workflows/cppcheck-spr-list --quiet --enable=warning $f 2>>$result_file
           done
 
@@ -247,24 +240,21 @@ jobs:
               fi
             done
 
-            # [exception case] lea_heap.c is third party code
-            if [ "$f" != "src/heaplayers/lea_heap.c" ]; then
-              # "strict_warnings_(on|off).hpp" should be able to come after memory_wrapper.hpp
-              # Refer to CBRD-25966
-              last_include_line=$(
-                grep -n "^#include" "$f" \
-                | grep -v -E "strict_warnings_(on|off)\.hpp" \
-                | cut -d':' -f1 \
-                | tail -1
-              )
-              wrapper_include_line=$(cat $f | grep -n "^#include" | grep "memory_wrapper.hpp" | cut -d':' -f1)
-              if [ "$last_include_line" != "$wrapper_include_line" ]; then
+            # "strict_warnings_(on|off).hpp" should be able to come after memory_wrapper.hpp
+            # Refer to CBRD-25966
+            last_include_line=$(
+              grep -n "^#include" "$f" \
+              | grep -v -E "strict_warnings_(on|off)\.hpp" \
+              | cut -d':' -f1 \
+              | tail -1
+            )
+            wrapper_include_line=$(cat $f | grep -n "^#include" | grep "memory_wrapper.hpp" | cut -d':' -f1)
+            if [ "$last_include_line" != "$wrapper_include_line" ]; then
+              result_for_f="FAIL"
+            else # if equal, check warning comment
+              warning_comment=$(head -n $wrapper_include_line $f | tail -2 | head -1)
+              if [ "$warning_comment" != "// XXX: SHOULD BE THE LAST INCLUDE HEADER" ]; then
                 result_for_f="FAIL"
-              else # if equal, check warning comment
-                warning_comment=$(head -n $wrapper_include_line $f | tail -2 | head -1)
-                if [ "$warning_comment" != "// XXX: SHOULD BE THE LAST INCLUDE HEADER" ]; then
-                  result_for_f="FAIL"
-                fi
               fi
             fi
 
