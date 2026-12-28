@@ -17450,7 +17450,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	  query->info.query.limit = NULL;
 
 	  /* rewrite as derived table */
-	  query = mq_rewrite_aggregate_as_derived (parser, query);
+	  query = mq_rewrite_aggregate_as_derived (parser, query, true);
 	  if (query == NULL || pt_has_error (parser))
 	    {
 	      return ER_FAILED;
