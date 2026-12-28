@@ -1041,6 +1041,13 @@ pt_find_aggregate_functions_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *
 	      else if (select_stack->next == NULL)
 		{
 		  info->base_count++;
+
+		  if (tree->info.function.all_or_distinct == PT_ALL && tree->info.function.function_type != PT_MIN
+		      && tree->info.function.function_type != PT_MAX)
+		    {
+		      /* SUM (1) needs each row, as COUNT (*) does */
+		      info->disable_loose_scan = true;
+		    }
 		}
 	    }
 	}
