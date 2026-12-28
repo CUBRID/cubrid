@@ -74,8 +74,13 @@ static int stats_compare_datetime (DB_DATETIME * datetime1_p, DB_DATETIME * date
 static int stats_compare_money (DB_MONETARY * mn1, DB_MONETARY * mn2);
 #endif
 static INT64 stats_double_to_int64 (double value);
+static unsigned int stats_get_next_time_stamp (unsigned int last);
+static unsigned int stats_get_visible_time_stamp (THREAD_ENTRY * thread_p, const OID * class_id_p,
+						  unsigned int time_stamp);
 static int stats_update_partitioned_statistics (THREAD_ENTRY * thread_p, OID * class_oid, OID * partitions, int count,
 						bool with_fullscan, CLASS_ATTR_NDV * class_attr_ndv);
+static bool stats_get_provided_partition_ndv (const CLASS_ATTR_NDV * class_attr_ndv, const OID * partition_oid,
+					      CLASS_ATTR_NDV * part_attr_ndv);
 static int stats_update_statistics_internal (THREAD_ENTRY * thread_p, OID * class_id_p, bool with_fullscan,
 					     CLASS_ATTR_NDV * class_attr_ndv, STATS_NDV_SKETCH_SET ** out_ndv_sketches);
 
@@ -451,7 +456,7 @@ stats_update_statistics_internal (THREAD_ENTRY * thread_p, OID * class_id_p, boo
       goto error;
     }
 
-  cls_info_p->ci_time_stamp = stats_get_time_stamp ();
+  cls_info_p->ci_time_stamp = stats_get_next_time_stamp (cls_info_p->ci_time_stamp);
   cls_info_p->ci_stats_strategy = with_fullscan ? CLS_STATS_FULLSCAN : CLS_STATS_SAMPLING;
 
   error_code = catalog_add_class_info (thread_p, class_id_p, cls_info_p, &catalog_access_info);
@@ -662,7 +667,7 @@ xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id_p, un
     }
   memset (start_p, 0, size);
 
-  OR_PUT_INT (buf_p, cls_info_p->ci_time_stamp);
+  OR_PUT_INT (buf_p, stats_get_visible_time_stamp (thread_p, class_id_p, cls_info_p->ci_time_stamp));
   buf_p += OR_INT_SIZE;
 
   assert (cls_info_p->ci_tot_objects >= 0);
@@ -987,6 +992,45 @@ stats_get_time_stamp (void)
   return (unsigned int) time (&tloc);
 }
 
+/*
+ * stats_get_next_time_stamp () - the time stamp of class statistics that replace the ones of time stamp last
+ *
+ * Note: always greater than last: a client tells newer statistics by it, and two updates may fall in one second.
+ */
+static unsigned int
+stats_get_next_time_stamp (unsigned int last)
+{
+  return MAX (stats_get_time_stamp (), last + 1);
+}
+
+/*
+ * stats_get_visible_time_stamp () - the time stamp a client keeps class statistics and histograms under
+ *   return: time_stamp, or one less while another transaction that updated the statistics has not ended
+ *   class_id_p(in): class identifier
+ *   time_stamp(in): the time stamp read from the catalog, before this call
+ *
+ * Note: UPDATE STATISTICS makes the class statistics visible at once (catalog_end_access_with_dir_oid ()), while the
+ *	 rows of _db_histogram it writes next are visible after its commit. A client keeps the histograms it reads as
+ *	 long as the time stamp stays the same, so one that read them in between would keep the old ones for good. It
+ *	 is given a time stamp that is behind the catalog's, and fetches both again at its next compilation.
+ *	 A transaction that wrote the catalog entry holds IX on the virtual class of the class's directory until it
+ *	 ends: the X lock on the directory is released early, the intention lock it took is not. The locks of a
+ *	 transaction are released after its commit is visible, so when no lock is found, the histograms the client
+ *	 reads after this are the ones of time_stamp.
+ */
+static unsigned int
+stats_get_visible_time_stamp (THREAD_ENTRY * thread_p, const OID * class_id_p, unsigned int time_stamp)
+{
+  OID virtual_class_dir_oid;
+
+  OID_GET_VIRTUAL_CLASS_OF_DIR_OID (class_id_p, &virtual_class_dir_oid);
+  if (time_stamp > 1 && lock_class_has_conflicting_holder (thread_p, &virtual_class_dir_oid, S_LOCK))
+    {
+      return time_stamp - 1;
+    }
+  return time_stamp;
+}
+
 #if defined(CUBRID_DEBUG)
 /*
  * stats_dump_class_stats () - Dumps the given statistics about a class
@@ -1182,6 +1226,48 @@ stats_dump_class_statistics (CLASS_STATS * class_stats, FILE * fpp)
 #endif /* CUBRID_DEBUG */
 
 /*
+ * stats_get_provided_partition_ndv () - take the values of one partition out of the ones the caller provided
+ *   return: false if there are none, or the scan that counted them found no row in the partition
+ *   class_attr_ndv(in): what the histogram scan of the partitioned class counted
+ *   partition_oid(in):
+ *   part_attr_ndv(out): in the form a class without partitions gets; attr_ndv has room for all columns
+ */
+static bool
+stats_get_provided_partition_ndv (const CLASS_ATTR_NDV * class_attr_ndv, const OID * partition_oid,
+				  CLASS_ATTR_NDV * part_attr_ndv)
+{
+  const INT64 *values;
+  int i;
+
+  for (i = 0; i < class_attr_ndv->part_cnt; i++)
+    {
+      if (OID_EQ (&class_attr_ndv->part_oids[i], partition_oid))
+	{
+	  break;
+	}
+    }
+  if (i >= class_attr_ndv->part_cnt)
+    {
+      return false;
+    }
+
+  values = &class_attr_ndv->part_ndv[(size_t) i * STATS_PARTITION_NDV_SIZE (class_attr_ndv->attr_cnt)];
+  if (values[0] <= 0)
+    {
+      return false;		/* 0 means "not counted" in total_rows */
+    }
+
+  part_attr_ndv->attr_cnt = class_attr_ndv->attr_cnt;
+  part_attr_ndv->total_rows = values[0];
+  for (i = 0; i < class_attr_ndv->attr_cnt; i++)
+    {
+      part_attr_ndv->attr_ndv[i].id = class_attr_ndv->attr_ndv[i].id;
+      part_attr_ndv->attr_ndv[i].ndv = values[1 + i];
+    }
+  return true;
+}
+
+/*
  * stats_update_partitioned_statistics () - compute statistics for a partitioned class
  * return : error code or NO_ERROR
  * thread_p (in) :
@@ -1227,19 +1313,37 @@ stats_update_partitioned_statistics (THREAD_ENTRY * thread_p, OID * class_id_p, 
   INT64 rs_part_total = 0;	/* sum of partition row counts */
   STATS_NDV_SKETCH_SET *rs_merged_sketches = NULL;	/* partitions' HLL sketches, merged register-wise */
   STATS_NDV_SKETCH_SET *rs_part_sketches = NULL;
+  CLASS_ATTR_NDV part_attr_ndv = CLASS_ATTR_NDV_INITIALIZER;	/* the provided values of one partition */
+  bool use_provided_ndv = false;
 
   assert_release (class_id_p != NULL);
   assert_release (partitions != NULL);
   assert_release (partitions_count > 0);
+
+  use_provided_ndv = (class_attr_ndv != NULL && class_attr_ndv->attr_cnt > 0 && class_attr_ndv->part_cnt > 0);
+  if (use_provided_ndv)
+    {
+      part_attr_ndv.attr_ndv = (ATTR_NDV *) db_private_alloc (thread_p, class_attr_ndv->attr_cnt * sizeof (ATTR_NDV));
+      if (part_attr_ndv.attr_ndv == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto cleanup;
+	}
+    }
 
   for (i = 0; i < partitions_count; i++)
     {
       /* Do NOT forward the parent's provided NDV/total_rows to each partition: it is a whole-table
        * value, so every partition would record the parent total as its own ci_tot_objects and the
        * aggregation below (sum of partition totals) would multiply the row count by the partition
-       * count. Passing NULL makes each partition compute its own exact stats; the parent is then the
-       * correct sum. */
-      error = stats_update_statistics_internal (thread_p, &partitions[i], with_fullscan, NULL, &rs_part_sketches);
+       * count. The histogram scan counts each partition on its own as well: give the partition those.
+       * Without them (a page sample, or a partition the scan found no row in) NULL makes the partition
+       * compute its own exact stats. The parent is the sum of the partitions either way. */
+      bool is_provided = (use_provided_ndv
+			  && stats_get_provided_partition_ndv (class_attr_ndv, &partitions[i], &part_attr_ndv));
+
+      error = stats_update_statistics_internal (thread_p, &partitions[i], with_fullscan,
+						is_provided ? &part_attr_ndv : NULL, &rs_part_sketches);
       if (error != NO_ERROR)
 	{
 	  goto cleanup;
@@ -1545,9 +1649,26 @@ stats_update_partitioned_statistics (THREAD_ENTRY * thread_p, OID * class_id_p, 
 
       /* put ndv of columns: prefer the partitions' merged HLL sketches -- register-wise max is
        * exactly one sketch over all partition rows, so the estimate is the true global NDV
-       * (values repeated across partitions counted once) */
+       * (values repeated across partitions counted once). When the partitions took the values of the
+       * histogram scan there is no sketch of them here, and that scan made the same estimate. */
       {
-	INT64 rs_est = stats_ndv_sketch_set_estimate (rs_merged_sketches, disk_attr_p->id);
+	INT64 rs_est = -1;
+
+	if (use_provided_ndv)
+	  {
+	    for (j = 0; j < class_attr_ndv->attr_cnt; j++)
+	      {
+		if (class_attr_ndv->attr_ndv[j].id == disk_attr_p->id)
+		  {
+		    rs_est = class_attr_ndv->attr_ndv[j].ndv;
+		    break;
+		  }
+	      }
+	  }
+	if (rs_est < 0)
+	  {
+	    rs_est = stats_ndv_sketch_set_estimate (rs_merged_sketches, disk_attr_p->id);
+	  }
 	if (rs_est >= 0)
 	  {
 	    disk_attr_p->ndv = MIN (rs_est, rs_part_total);
@@ -1594,7 +1715,7 @@ stats_update_partitioned_statistics (THREAD_ENTRY * thread_p, OID * class_id_p, 
       goto cleanup;
     }
 
-  cls_info_p->ci_time_stamp = stats_get_time_stamp ();
+  cls_info_p->ci_time_stamp = stats_get_next_time_stamp (cls_info_p->ci_time_stamp);
   cls_info_p->ci_stats_strategy = with_fullscan ? CLS_STATS_FULLSCAN : CLS_STATS_SAMPLING;
 
   error = catalog_add_class_info (thread_p, class_id_p, cls_info_p, &catalog_access_info);
@@ -1616,6 +1737,10 @@ cleanup:
   if (rs_part_ndv != NULL)
     {
       db_private_free_and_init (thread_p, rs_part_ndv);
+    }
+  if (part_attr_ndv.attr_ndv != NULL)
+    {
+      db_private_free_and_init (thread_p, part_attr_ndv.attr_ndv);
     }
 
   if (cls_rep != NULL)

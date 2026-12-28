@@ -455,6 +455,8 @@ static bool pt_select_prints_paren (PT_NODE * p);
 static bool pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand);
 static bool pt_select_prints_limit_for_orderby_for (PARSER_CONTEXT * parser, PT_NODE * p);
+static bool pt_is_groupby_num_limit_term (PT_NODE * term);
+static PT_NODE *pt_select_groupby_num_limit_term (PARSER_CONTEXT * parser, PT_NODE * p, PT_NODE ** prev);
 static PARSER_VARCHAR *pt_print_update (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_update_stats (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -16054,6 +16056,7 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
   bool is_first_list;
   unsigned int save_custom = 0;
   PT_NODE *from = NULL, *derived_table = NULL;
+  PT_NODE *limit_term = NULL, *limit_term_prev = NULL;
   PT_PRINT_BUFFER print_buf = PT_PRINT_BUFFER_INITIALIZER;
 
   from = p->info.query.q.select.from;
@@ -16719,11 +16722,37 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 	    }
 	}
 
+      /* the HAVING terms LIMIT was rewritten to are left out and LIMIT is printed in their place */
+      limit_term = pt_select_groupby_num_limit_term (parser, p, &limit_term_prev);
+      if (limit_term != NULL)
+	{
+	  if (limit_term_prev != NULL)
+	    {
+	      limit_term_prev->next = NULL;
+	    }
+	  else
+	    {
+	      p->info.query.q.select.having = NULL;
+	    }
+	}
+
       if (p->info.query.q.select.having)
 	{
 	  r1 = pt_print_and_list (parser, p->info.query.q.select.having);
 	  q = pt_append_nulstring (parser, q, " having ");
 	  q = pt_append_varchar (parser, q, r1);
+	}
+
+      if (limit_term != NULL)
+	{
+	  if (limit_term_prev != NULL)
+	    {
+	      limit_term_prev->next = limit_term;
+	    }
+	  else
+	    {
+	      p->info.query.q.select.having = limit_term;
+	    }
 	}
 
       q = pt_print_using_index_clause (parser, q, p->info.query.q.select.using_index);
@@ -16790,7 +16819,7 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 
       if (p->info.query.limit
 	  && (PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit)
-	      || pt_select_prints_limit_for_orderby_for (parser, p)))
+	      || pt_select_prints_limit_for_orderby_for (parser, p) || limit_term != NULL))
 	{
 	  r1 = pt_print_bytes_l (parser, p->info.query.limit);
 	  q = pt_append_nulstring (parser, q, " limit ");
@@ -17476,6 +17505,8 @@ pt_select_prints_paren (PT_NODE * p)
  * Note: A set operation is printed as "(arg1 op arg2)" followed by its ORDER BY, FOR and LIMIT clauses. As a
  *       subquery (e.g. of EXISTS or IN), those clauses would be taken as clauses of the enclosing query when the
  *       printed text (e.g. a view spec) is parsed again, so it is printed as "(arg1 op arg2 order by ...)".
+ *       A WITH clause is printed before "(arg1 op arg2)", and "in with ..." can not be parsed again, so a set
+ *       operation with a WITH clause is printed as "(with ... (arg1 op arg2))".
  *       The text that is only shown (a plan, a column name) is printed as before.
  */
 static bool
@@ -17486,7 +17517,7 @@ pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p)
       return false;
     }
 
-  return (p->info.query.order_by != NULL || p->info.query.orderby_for != NULL
+  return (p->info.query.with != NULL || p->info.query.order_by != NULL || p->info.query.orderby_for != NULL
 	  || (p->info.query.limit != NULL && PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit)));
 }
 
@@ -17498,12 +17529,16 @@ pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p)
  *
  * Note: ORDER BY, FOR and LIMIT of an operand would be taken as clauses of the whole set operation when the printed
  *       text is parsed again, so wrap an operand that prints them but not its own parentheses (e.g. a DISTINCT
- *       SELECT with LIMIT).
+ *       SELECT with LIMIT). So is an operand with a WITH clause: as the left operand, its WITH clause would be taken
+ *       as the WITH clause of the whole set operation, and as the right operand, it can not be parsed again.
+ *       A SELECT with GROUP BY ... WITH ROLLUP prints LIMIT in place of its GROUPBY_NUM () terms (see
+ *       pt_select_groupby_num_limit_term ()), so it is wrapped too.
  */
 static PARSER_VARCHAR *
 pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand)
 {
   PARSER_VARCHAR *q = NULL, *r1;
+  PT_NODE *limit_term_prev = NULL;
   bool prints_paren;
 
   r1 = pt_print_bytes (parser, operand);
@@ -17523,8 +17558,11 @@ pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand)
     }
 
   if (prints_paren
-      || (operand->info.query.order_by == NULL && operand->info.query.orderby_for == NULL
-	  && !(operand->info.query.limit != NULL && PT_PRINT_LIMIT (parser, operand->info.query.flag.rewrite_limit))))
+      || (operand->info.query.with == NULL && operand->info.query.order_by == NULL
+	  && operand->info.query.orderby_for == NULL
+	  && !(operand->info.query.limit != NULL && PT_PRINT_LIMIT (parser, operand->info.query.flag.rewrite_limit))
+	  && !(operand->node_type == PT_SELECT
+	       && pt_select_groupby_num_limit_term (parser, operand, &limit_term_prev) != NULL)))
     {
       return r1;
     }
@@ -17553,6 +17591,79 @@ pt_select_prints_limit_for_orderby_for (PARSER_CONTEXT * parser, PT_NODE * p)
   return (PT_PRINT_TO_PARSE_AGAIN (parser) && p->info.query.all_distinct == PT_DISTINCT
 	  && p->info.query.order_by == NULL && p->info.query.orderby_for != NULL && p->info.query.limit != NULL
 	  && !PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit));
+}
+
+/*
+ * pt_is_groupby_num_limit_term () - check whether a HAVING term was made from LIMIT (see pt_limit_to_numbering_expr ())
+ *   return:
+ *   term(in):
+ */
+static bool
+pt_is_groupby_num_limit_term (PT_NODE * term)
+{
+  if (term == NULL || term->node_type != PT_EXPR)
+    {
+      return false;
+    }
+
+  if (term->info.expr.op == PT_AND)
+    {
+      /* LIMIT m, n: GROUPBY_NUM () > m AND GROUPBY_NUM () <= m + n */
+      return (pt_is_groupby_num_limit_term (term->info.expr.arg1)
+	      && pt_is_groupby_num_limit_term (term->info.expr.arg2));
+    }
+
+  return PT_EXPR_INFO_IS_FLAGED (term, PT_EXPR_INFO_GROUPBYNUM_LIMIT);
+}
+
+/*
+ * pt_select_groupby_num_limit_term () - find the HAVING terms that LIMIT of a SELECT with GROUP BY ... WITH ROLLUP
+ *                                       was rewritten to, which are printed as LIMIT
+ *   return: the first of the terms, or NULL if HAVING is printed as it is
+ *   parser(in):
+ *   p(in): SELECT
+ *   prev(out): the HAVING term before them, or NULL if they are the first
+ *
+ * Note: LIMIT of a SELECT with GROUP BY and without ORDER BY is rewritten to GROUPBY_NUM () terms appended to HAVING
+ *       (see pt_eval_type_pre ()), but GROUPBY_NUM () is not accepted with WITH ROLLUP when the printed text (e.g. a
+ *       view spec) is parsed again. LIMIT is kept in the tree, so print it instead; it is rewritten to the same terms
+ *       again. The terms are the last ones of HAVING: one term, or two after the AND of LIMIT m, n is split into the
+ *       terms of the list (e.g. in a static SQL). The text that is only shown (a plan) keeps the terms, which are
+ *       what is executed.
+ */
+static PT_NODE *
+pt_select_groupby_num_limit_term (PARSER_CONTEXT * parser, PT_NODE * p, PT_NODE ** prev)
+{
+  PT_NODE *term, *first = NULL, *first_prev = NULL, *term_prev = NULL, *group_by = p->info.query.q.select.group_by;
+
+  *prev = NULL;
+
+  if (!PT_PRINT_TO_PARSE_AGAIN (parser) || group_by == NULL || !group_by->flag.with_rollup
+      || p->info.query.limit == NULL || PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit))
+    {
+      return NULL;
+    }
+
+  /* find the run of the terms made from LIMIT at the end of HAVING */
+  for (term = p->info.query.q.select.having; term != NULL; term_prev = term, term = term->next)
+    {
+      if (!pt_is_groupby_num_limit_term (term) || term->or_next != NULL)
+	{
+	  first = NULL;
+	}
+      else if (first == NULL)
+	{
+	  first = term;
+	  first_prev = term_prev;
+	}
+    }
+
+  if (first != NULL)
+    {
+      *prev = first_prev;
+    }
+
+  return first;
 }
 
 /* UPDATE */
@@ -19793,9 +19904,9 @@ pt_print_cte_part_projected (PARSER_CONTEXT * parser, PT_NODE * part)
  * parser (in) :
  * p (in) :
  *
- * Note: The non-recursive part is printed in parentheses when it has its own ORDER BY or LIMIT and the text is parsed
- *       again (see pt_print_set_operand ()); otherwise they would be taken as clauses of the UNION with the
- *       recursive part.
+ * Note: The non-recursive part and the recursive part are printed in parentheses when they have their own ORDER BY or
+ *       LIMIT and the text is parsed again (see pt_print_set_operand ()); otherwise they would be taken as clauses of
+ *       the UNION of the two parts.
  */
 static PARSER_VARCHAR *
 pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
@@ -19877,7 +19988,7 @@ pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_nulstring (parser, q, "all ");
 	}
 
-      r1 = pt_print_bytes_l (parser, recursive_part);
+      r1 = pt_print_set_operand (parser, recursive_part);
       q = pt_append_varchar (parser, q, r1);
     }
 

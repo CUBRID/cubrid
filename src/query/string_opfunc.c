@@ -410,6 +410,9 @@ static int make_number (char *src, char *last_src, INTL_CODESET codeset, char *t
 			const int scale, const bool is_scientific_format, const INTL_LANG number_lang_id);
 static int get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_position, char **next_fsp,
 			     INTL_CODESET codeset);
+static inline bool is_format_token (const char *format, const char *token);
+static inline void put_2_digits (char *buf, int n);
+static inline bool is_over_string_max_size (int size);
 static TIMESTAMP_FORMAT get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type,
 					 int *format_length, const char **next_pos);
 static int get_cur_year (void);
@@ -486,7 +489,9 @@ struct date_time_info
   TZ_ID tz_id;
   bool is_valid_tz;
 };
-static int get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat);
+static int get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat,
+			       bool with_tz);
+static bool has_tz_specifier (const DB_VALUE * format);
 static int put_date_time_info (DATE_TIME_INFO * dtzi, const DB_VALUE * format, INTL_LANG date_lang_id,
 			       const LANG_LOCALE_DATA * lld, bool dateformat, char **res_ptr);
 
@@ -9187,7 +9192,7 @@ qstr_grow_string (DB_VALUE * src_string, DB_VALUE * result, int new_size)
   result_size = MAX (result_size, new_size);
   result_size = MAX (result_size, src_size);
 
-  if (result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+  if (is_over_string_max_size (result_size))
     {
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2, (size_t) result_size,
 	      (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES));
@@ -9515,7 +9520,7 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_pr
 
       *result_size = s1_size + s2_size + missing_pad_size;
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
@@ -9575,7 +9580,7 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_pr
 
       *result_size = s1_size + s2_size + missing_pad_size;
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
@@ -9732,7 +9737,7 @@ qstr_bit_concatenate (const unsigned char *s1, int s1_length, int s1_precision, 
       *result_size = QSTR_NUM_BYTES (*result_length);
 
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
@@ -9798,7 +9803,7 @@ qstr_bit_concatenate (const unsigned char *s1, int s1_length, int s1_precision, 
 
       *result_size = QSTR_NUM_BYTES (*result_length);
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
@@ -12395,7 +12400,7 @@ db_time_format (const DB_VALUE * time_value, const DB_VALUE * format, const DB_V
     }
 
   /* 1. Get time values */
-  error_status = get_date_time_info (&dtz_info, res_type, value_ptr, false);
+  error_status = get_date_time_info (&dtz_info, res_type, value_ptr, false, has_tz_specifier (format));
   if (error_status != NO_ERROR)
     {
       if (value_ptr == &new_time_value)
@@ -17542,18 +17547,19 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 	      break;
 
 	    case DT_YYYY:
-	      sprintf (&result_buf[i], "%04d\n", year);
+	      put_2_digits (&result_buf[i], year / 100);
+	      put_2_digits (&result_buf[i + 2], year % 100);
 	      i += 4;
 	      break;
 
 	    case DT_YY:
 	      tmp_int = year - (year / 100) * 100;
-	      sprintf (&result_buf[i], "%02d\n", tmp_int);
+	      put_2_digits (&result_buf[i], tmp_int);
 	      i += 2;
 	      break;
 
 	    case DT_MM:
-	      sprintf (&result_buf[i], "%02d\n", month);
+	      put_2_digits (&result_buf[i], month);
 	      i += 2;
 	      break;
 
@@ -17610,7 +17616,7 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 	      break;
 
 	    case DT_DD:
-	      sprintf (&result_buf[i], "%02d\n", day);
+	      put_2_digits (&result_buf[i], day);
 	      i += 2;
 	      break;
 
@@ -17798,22 +17804,22 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 		{
 		  tmp_int = 12;
 		}
-	      sprintf (&result_buf[i], "%02d\n", tmp_int);
+	      put_2_digits (&result_buf[i], tmp_int);
 	      i += 2;
 	      break;
 
 	    case DT_HH24:
-	      sprintf (&result_buf[i], "%02d\n", hour);
+	      put_2_digits (&result_buf[i], hour);
 	      i += 2;
 	      break;
 
 	    case DT_MI:
-	      sprintf (&result_buf[i], "%02d\n", minute);
+	      put_2_digits (&result_buf[i], minute);
 	      i += 2;
 	      break;
 
 	    case DT_SS:
-	      sprintf (&result_buf[i], "%02d\n", second);
+	      put_2_digits (&result_buf[i], second);
 	      i += 2;
 	      break;
 
@@ -17870,7 +17876,7 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 	      break;
 
 	    case DT_TZM:
-	      sprintf (&result_buf[i], "%02d\n", ((tzm < 0) ? -tzm : tzm));
+	      put_2_digits (&result_buf[i], ((tzm < 0) ? -tzm : tzm));
 	      result_size--;
 	      i += 2;
 	      break;
@@ -20070,7 +20076,7 @@ get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_posit
 	}
 
       *next_fsp = &fsp[*length];
-      if (strlen (*next_fsp) >= 4 && !strncasecmp (*next_fsp, "eeee", 4))
+      if (is_format_token (*next_fsp, "eeee"))
 	{
 	  *length += 4;
 	  *next_fsp = &fsp[*length];
@@ -20124,7 +20130,7 @@ get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_posit
 	    }
 
 	  *next_fsp = &fsp[*length];
-	  if (strlen (*next_fsp) >= 4 && !strncasecmp (*next_fsp, "eeee", 4))
+	  if (is_format_token (*next_fsp, "eeee"))
 	    {
 	      *length += 4;
 	      *next_fsp = &fsp[*length];
@@ -20133,6 +20139,53 @@ get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_posit
 	}
       return N_INVALID;
     }
+}
+
+/*
+ * is_format_token () - whether a format begins with a token, in any case
+ *   return: true if it does
+ *   format(in): NUL terminated string
+ *   token(in): token in lower case
+ */
+static inline bool
+is_format_token (const char *format, const char *token)
+{
+  for (; *token != '\0'; format++, token++)
+    {
+      if (char_tolower (*format) != *token)
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * put_2_digits () - print a number from 0 to 99 as "%02d", without the NUL
+ *   buf(out): at least 2 bytes
+ *   n(in): number
+ */
+static inline void
+put_2_digits (char *buf, int n)
+{
+  assert (n >= 0 && n <= 99);
+
+  buf[0] = (char) ('0' + n / 10);
+  buf[1] = (char) ('0' + n % 10);
+}
+
+/*
+ * is_over_string_max_size () - whether a string size is over string_max_size_bytes
+ *   return: true if it is
+ *   size(in): size in bytes
+ *
+ * Note: The parameter belongs to the session, which costs more to find than most strings to make. It is never set below
+ *	 its lower limit, so a size up to that needs no look at it.
+ */
+static inline bool
+is_over_string_max_size (int size)
+{
+  return size > PRM_STRING_MAX_SIZE_BYTES_LOWER && size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES);
 }
 
 /*
@@ -20153,13 +20206,13 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "yyyy", 4) == 0)
+      if (is_format_token (sp, "yyyy"))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
 	  return DT_YYYY;
 	}
-      else if (strncasecmp (sp, "yy", 2) == 0)
+      else if (is_format_token (sp, "yy"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20176,19 +20229,19 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "dd", 2) == 0)
+      if (is_format_token (sp, "dd"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_DD;
 	}
-      else if (strncasecmp (sp, "dy", 2) == 0)
+      else if (is_format_token (sp, "dy"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_DY;
 	}
-      else if (strncasecmp (sp, "day", 3) == 0)
+      else if (is_format_token (sp, "day"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
@@ -20207,7 +20260,7 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "cc", 2) == 0)
+      if (is_format_token (sp, "cc"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20229,25 +20282,25 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
       return DT_Q;
 
     case 'm':
-      if (str_type != DB_TYPE_TIME && strncasecmp (sp, "mm", 2) == 0)
+      if (str_type != DB_TYPE_TIME && is_format_token (sp, "mm"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_MM;
 	}
-      else if (str_type != DB_TYPE_TIME && strncasecmp (sp, "month", 5) == 0)
+      else if (str_type != DB_TYPE_TIME && is_format_token (sp, "month"))
 	{
 	  *format_length += 5;
 	  *next_pos = sp + *format_length;
 	  return DT_MONTH;
 	}
-      else if (str_type != DB_TYPE_TIME && strncasecmp (sp, "mon", 3) == 0)
+      else if (str_type != DB_TYPE_TIME && is_format_token (sp, "mon"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_MON;
 	}
-      else if (str_type != DB_TYPE_DATE && strncasecmp (sp, "mi", 2) == 0)
+      else if (str_type != DB_TYPE_DATE && is_format_token (sp, "mi"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20264,13 +20317,13 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "am", 2) == 0)
+      if (is_format_token (sp, "am"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_AM;
 	}
-      else if (strncasecmp (sp, "a.m.", 4) == 0)
+      else if (is_format_token (sp, "a.m."))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
@@ -20287,13 +20340,13 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "pm", 2) == 0)
+      if (is_format_token (sp, "pm"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_PM;
 	}
-      else if (strncasecmp (sp, "p.m.", 4) == 0)
+      else if (is_format_token (sp, "p.m."))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
@@ -20310,25 +20363,25 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "hh24", 4) == 0)
+      if (is_format_token (sp, "hh24"))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
 	  return DT_HH24;
 	}
-      else if (strncasecmp (sp, "hh12", 4) == 0)
+      else if (is_format_token (sp, "hh12"))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
 	  return DT_HH12;
 	}
-      else if (strncasecmp (sp, "hh", 2) == 0)
+      else if (is_format_token (sp, "hh"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_HH;
 	}
-      else if (strncasecmp (sp, "h", 1) == 0)
+      else if (is_format_token (sp, "h"))
 	{
 	  *format_length += 1;
 	  *next_pos = sp + *format_length;
@@ -20345,7 +20398,7 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "ss", 2) == 0)
+      if (is_format_token (sp, "ss"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20358,7 +20411,7 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 
     case 'f':
       if ((str_type == DB_TYPE_DATETIME || str_type == DB_TYPE_DATETIMETZ || str_type == DB_TYPE_DATETIMELTZ)
-	  && strncasecmp (sp, "ff", 2) == 0)
+	  && is_format_token (sp, "ff"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20406,25 +20459,25 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "tzr", 3) == 0)
+      if (is_format_token (sp, "tzr"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_TZR;
 	}
-      else if (strncasecmp (sp, "tzd", 3) == 0)
+      else if (is_format_token (sp, "tzd"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_TZD;
 	}
-      else if (strncasecmp (sp, "tzh", 3) == 0)
+      else if (is_format_token (sp, "tzh"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_TZH;
 	}
-      else if (strncasecmp (sp, "tzm", 3) == 0)
+      else if (is_format_token (sp, "tzm"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
@@ -22511,8 +22564,30 @@ db_check_datetime_format (const DB_VALUE * value_ptr)
 }
 
 
+/*
+ * has_tz_specifier () - whether a format of DATE_FORMAT () or TIME_FORMAT () may print the time zone (%TZR, %TZD, %TZH,
+ *			 %TZM)
+ *   return: false if it surely does not
+ *   format(in): character string
+ */
+static bool
+has_tz_specifier (const DB_VALUE * format)
+{
+  const char *p = db_get_string (format);
+  const char *end = p + db_get_string_size (format);
+
+  for (; p + 2 < end; p++)
+    {
+      if (p[0] == '%' && p[1] == 'T' && p[2] == 'Z')
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
 static int
-get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat)
+get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat, bool with_tz)
 {
   int error_status = NO_ERROR;
   DB_TIME db_time;
@@ -22527,10 +22602,14 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
     case DB_TYPE_TIMESTAMP:
       {
 	DB_TIMESTAMP *ts_p = db_get_timestamp (value_ptr);
-	error_status = tz_create_session_tzid_for_timestamp (ts_p, &dtzi->tz_id);
-	if (error_status != NO_ERROR)
+	if (with_tz)
 	  {
-	    return error_status;
+	    error_status = tz_create_session_tzid_for_timestamp (ts_p, &dtzi->tz_id);
+	    if (error_status != NO_ERROR)
+	      {
+		return error_status;
+	      }
+	    dtzi->is_valid_tz = true;
 	  }
 
 	(void) db_timestamp_decode_ses (ts_p, date_ptr, &db_time);
@@ -22539,7 +22618,6 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 	  {
 	    db_date_decode (date_ptr, &dtzi->month, &dtzi->day, &dtzi->year);
 	  }
-	dtzi->is_valid_tz = true;
       }
       break;
 
@@ -22593,13 +22671,16 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
     case DB_TYPE_DATETIME:
       {
 	DB_DATETIME *dt_p = db_get_datetime (value_ptr);
-	error_status = tz_create_session_tzid_for_datetime (dt_p, true, &dtzi->tz_id);
-	if (error_status != NO_ERROR)
+	if (with_tz)
 	  {
-	    return error_status;
+	    error_status = tz_create_session_tzid_for_datetime (dt_p, true, &dtzi->tz_id);
+	    if (error_status != NO_ERROR)
+	      {
+		return error_status;
+	      }
+	    dtzi->is_valid_tz = true;
 	  }
 	db_datetime_decode (dt_p, &dtzi->month, &dtzi->day, &dtzi->year, &dtzi->h, &dtzi->mi, &dtzi->s, &dtzi->ms);
-	dtzi->is_valid_tz = true;
       }
       break;
 
@@ -22704,12 +22785,15 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 
 	  db_time_decode (db_get_time (&tm), &dtzi->h, &dtzi->mi, &dtzi->s);
 
-	  error_status = tz_create_session_tzid_for_time (db_get_time (&tm), true, &dtzi->tz_id);
-	  if (error_status != NO_ERROR)
+	  if (with_tz)
 	    {
-	      return error_status;
+	      error_status = tz_create_session_tzid_for_time (db_get_time (&tm), true, &dtzi->tz_id);
+	      if (error_status != NO_ERROR)
+		{
+		  return error_status;
+		}
+	      dtzi->is_valid_tz = true;
 	    }
-	  dtzi->is_valid_tz = true;
 	}
       }
       break;
@@ -22727,14 +22811,17 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 	{
 	  DB_TIME *t_p = db_get_time (value_ptr);
 
-	  error_status = tz_create_session_tzid_for_time (t_p, true, &dtzi->tz_id);
-	  if (error_status != NO_ERROR)
+	  if (with_tz)
 	    {
-	      return error_status;
+	      error_status = tz_create_session_tzid_for_time (t_p, true, &dtzi->tz_id);
+	      if (error_status != NO_ERROR)
+		{
+		  return error_status;
+		}
+	      dtzi->is_valid_tz = true;
 	    }
 
 	  db_time_decode (t_p, &dtzi->h, &dtzi->mi, &dtzi->s);
-	  dtzi->is_valid_tz = true;
 	  break;
 	}
       else
@@ -23278,7 +23365,7 @@ db_date_format (const DB_VALUE * date_value, const DB_VALUE * format, const DB_V
   res_type = DB_VALUE_DOMAIN_TYPE (date_value);
 
   /* 1. Get date values */
-  error_status = get_date_time_info (&dtz_info, res_type, date_value, true);
+  error_status = get_date_time_info (&dtz_info, res_type, date_value, true, has_tz_specifier (format));
   if (error_status != NO_ERROR)
     {
       return error_status;

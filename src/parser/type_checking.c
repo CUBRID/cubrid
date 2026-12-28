@@ -8594,6 +8594,78 @@ pt_mark_filter_terms (PT_NODE * cond)
 }
 
 /*
+ * pt_rewrite_select_limit () - rewrite LIMIT of a SELECT as a numbering expression and add it to the corresponding
+ *				predicate
+ *   return: void
+ *   parser(in):
+ *   node(in/out): SELECT
+ */
+void
+pt_rewrite_select_limit (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *limit, *t_node;
+  PT_NODE **expr_pred;
+
+  if (node->info.query.limit == NULL || !node->info.query.flag.rewrite_limit)
+    {
+      return;
+    }
+
+  if (node->info.query.order_by && !node->info.query.flag.order_siblings)	/* when order siblings by */
+    {
+      expr_pred = &node->info.query.orderby_for;
+      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_ORDERBY_NUM, false);
+    }
+  else if (node->info.query.q.select.group_by)
+    {
+      if (pt_has_analytic (parser, node))
+	{
+	  /* HAVING is applied before the analytic functions, so leave LIMIT until mq_translate_select () moves GROUP BY
+	   * into a derived table and calls this function again */
+	  return;
+	}
+
+      expr_pred = &node->info.query.q.select.having;
+      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_LAST_OPCODE, true);
+    }
+  else if (node->info.query.all_distinct == PT_DISTINCT)
+    {
+      /* When a distinct query has neither orderby nor groupby clause, limit must be orderby_num predicate. */
+      expr_pred = &node->info.query.orderby_for;
+      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_ORDERBY_NUM, false);
+    }
+  else
+    {
+      expr_pred = &node->info.query.q.select.where;
+      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_INST_NUM, false);
+    }
+
+  if (limit != NULL)
+    {
+      t_node = *expr_pred;
+      while (t_node != NULL && t_node->next != NULL)
+	{
+	  t_node = t_node->next;
+	}
+      if (t_node == NULL)
+	{
+	  t_node = *expr_pred = limit;
+	}
+      else
+	{
+	  t_node->info.expr.paren_type = 1;
+	  t_node->next = limit;
+	}
+
+      node->info.query.flag.rewrite_limit = 0;
+    }
+  else
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+    }
+}
+
+/*
  * pt_eval_type_pre () -
  *   return:
  *   parser(in):
@@ -8778,58 +8850,7 @@ pt_eval_type_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
       break;
 
     case PT_SELECT:
-      /* rewrite limit clause as numbering expression and add it to the corresponding predicate */
-      if (node->info.query.limit && node->info.query.flag.rewrite_limit)
-	{
-	  PT_NODE *limit, *t_node;
-	  PT_NODE **expr_pred;
-
-	  if (node->info.query.order_by && !node->info.query.flag.order_siblings)	/* when order siblings by */
-	    {
-	      expr_pred = &node->info.query.orderby_for;
-	      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_ORDERBY_NUM, false);
-	    }
-	  else if (node->info.query.q.select.group_by)
-	    {
-	      expr_pred = &node->info.query.q.select.having;
-	      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_LAST_OPCODE, true);
-	    }
-	  else if (node->info.query.all_distinct == PT_DISTINCT)
-	    {
-	      /* When a distinct query has neither orderby nor groupby clause, limit must be orderby_num predicate. */
-	      expr_pred = &node->info.query.orderby_for;
-	      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_ORDERBY_NUM, false);
-	    }
-	  else
-	    {
-	      expr_pred = &node->info.query.q.select.where;
-	      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_INST_NUM, false);
-	    }
-
-	  if (limit != NULL)
-	    {
-	      t_node = *expr_pred;
-	      while (t_node != NULL && t_node->next != NULL)
-		{
-		  t_node = t_node->next;
-		}
-	      if (t_node == NULL)
-		{
-		  t_node = *expr_pred = limit;
-		}
-	      else
-		{
-		  t_node->info.expr.paren_type = 1;
-		  t_node->next = limit;
-		}
-
-	      node->info.query.flag.rewrite_limit = 0;
-	    }
-	  else
-	    {
-	      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-	    }
-	}
+      pt_rewrite_select_limit (parser, node);
       break;
 
     case PT_INSERT:
