@@ -54,6 +54,10 @@ namespace cubxasl
 	case JSON_TABLE_THROW_ERROR:
 	{
 	  cubmem::private_unique_ptr<char> unique_ptr_json_body (db_json_get_raw_json_body_from_document (&input), NULL);
+	  if (unique_ptr_json_body.get () == NULL)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_JSON_TABLE_ON_ERROR_INCOMP_DOMAIN, 4,
 		  unique_ptr_json_body.get (), m_path, m_column_name,
@@ -65,11 +69,7 @@ namespace cubxasl
 	case JSON_TABLE_DEFAULT_VALUE:
 	  assert (m_on_error.m_default_value != NULL);
 	  er_clear ();
-	  if (pr_clone_value (m_on_error.m_default_value, &value_out) != NO_ERROR)
-	    {
-	      assert (false);
-	    }
-	  return NO_ERROR;
+	  return pr_clone_value (m_on_error.m_default_value, &value_out);
 
 	default:
 	  assert (false);
@@ -94,11 +94,7 @@ namespace cubxasl
 
 	case JSON_TABLE_DEFAULT_VALUE:
 	  assert (m_on_empty.m_default_value != NULL);
-	  if (pr_clone_value (m_on_empty.m_default_value, &value_out) != NO_ERROR)
-	    {
-	      assert (false);
-	    }
-	  return NO_ERROR;
+	  return pr_clone_value (m_on_empty.m_default_value, &value_out);
 
 	default:
 	  assert (false);
@@ -157,6 +153,11 @@ namespace cubxasl
 
       status_cast = tp_value_cast_with_converter (m_output_value_pointer, m_output_value_pointer, m_domain, false,
 		    DB_TYPE_JSON, m_converter);
+      if (status_cast != TP_DOMAIN_STATUS::DOMAIN_COMPATIBLE && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* ON ERROR is for the value, not for the memory */
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
       if (status_cast != TP_DOMAIN_STATUS::DOMAIN_COMPATIBLE)
 	{
 	  error_code = trigger_on_error (input, status_cast, *m_output_value_pointer);

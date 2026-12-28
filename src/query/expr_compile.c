@@ -46,6 +46,7 @@
 #include "query_executor.h"
 #endif /* SERVER_MODE || SA_MODE */
 #include "memory_alloc.h"
+#include "runtime_memory.h"
 #include "numeric_opfunc.h"
 #include "object_domain.h"
 #include "object_primitive.h"
@@ -58,6 +59,8 @@
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#define EXPR_INTEGER_STRING_SIZE (TP_BIGINT_PRECISION + 2)	/* a BIGINT's sign and digits, and the terminator */
 
 #define EXPR_MAX_STEPS 128	/* a list needing more is left to the interpreted path */
 
@@ -119,6 +122,7 @@ typedef DB_LOGICAL (*EXPR_PRED_EVAL_FN) (const EXPR_PRED * pred);
 struct expr_pred
 {
   enum expr_pred_kind kind;
+  bool in_clone;		/* its memory is the clone's: nothing to free */
   EXPR_PRED_EVAL_FN eval;	/* EXPR_PRED_COMP only: the (type, op) leaf */
 
   EXPR_PRED *lhs;		/* and/or/not */
@@ -386,7 +390,7 @@ expr_build_ctx_end (EXPR_BUILD_CTX * bctx)
     }
   if (bctx->own_memo.ents != NULL)
     {
-      free_and_init (bctx->own_memo.ents);
+      db_private_free_and_init (NULL, bctx->own_memo.ents);
     }
   bctx->own_memo.n = bctx->own_memo.cap = 0;
 }
@@ -416,7 +420,8 @@ expr_nest_memo_add (EXPR_NEST_MEMO * memo, const REGU_VARIABLE * regu, EXPR_PROG
   if (memo->n >= memo->cap)
     {
       const int cap = (memo->cap > 0) ? memo->cap * 2 : 16;
-      EXPR_NEST_MEMO_ENT *ents = (EXPR_NEST_MEMO_ENT *) realloc (memo->ents, sizeof (EXPR_NEST_MEMO_ENT) * cap);
+      EXPR_NEST_MEMO_ENT *ents =
+	(EXPR_NEST_MEMO_ENT *) db_private_realloc (NULL, memo->ents, sizeof (EXPR_NEST_MEMO_ENT) * cap);
 
       if (ents == NULL)
 	{
@@ -451,11 +456,18 @@ expr_pred_free (EXPR_PRED * pred)
 	{
 	  expr_pred_free (pred->kids[i]);
 	}
-      free_and_init (pred->kids);
     }
   if (pred->rhs_pinned)
     {
       pr_clear_value (&pred->pinned_rhs);
+    }
+  if (pred->in_clone)
+    {
+      return;
+    }
+  if (pred->kids != NULL)
+    {
+      free_and_init (pred->kids);
     }
   free_and_init (pred);
 }
@@ -864,8 +876,52 @@ expr_k_cast_strict (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
   return NO_ERROR;
 }
 
-/* ---- EXTRACT over a DATE operand ---- */
+/* CAST of an INTEGER or a BIGINT into a VARCHAR that holds any of them.  The slot's value owns its string, as another
+ * cast's does, and no other step writes the slot: every string in it is a block of EXPR_INTEGER_STRING_SIZE bytes,
+ * which takes the next row's digits.  A NULL frees it. */
+static inline int
+expr_cast_integer_varchar (EXPR_STEP * step, DB_BIGINT number)
+{
+  char *string;
 
+  if (DB_IS_NULL (step->out))
+    {
+      string = (char *) db_private_alloc (NULL, EXPR_INTEGER_STRING_SIZE);
+      if (string == NULL)
+	{
+	  return ER_FAILED;
+	}
+    }
+  else
+    {
+      assert (step->out->need_clear);
+      string = CONST_CAST (char *, step->out->data.ch.medium.buf);
+    }
+  tp_ltoa (number, string, 10);
+  db_make_varchar (step->out, step->domain->precision, string, strlen (string), TP_DOMAIN_CODESET (step->domain),
+		   TP_DOMAIN_COLLATION (step->domain));
+  step->out->need_clear = true;
+  return NO_ERROR;
+}
+
+#define EXPR_CAST_INTEGER_VARCHAR_KERNEL(name, type, get) \
+static int \
+name (EXPR_STEP * step, EXPR_EVAL_CTX * ctx) \
+{ \
+  const DB_VALUE *src = *step->arg1p; \
+  if (DB_IS_NULL (src)) \
+    { \
+      pr_clear_value (step->out); \
+      db_make_null (step->out); \
+      return NO_ERROR; \
+    } \
+  assert (DB_VALUE_DOMAIN_TYPE (src) == (type)); \
+  return expr_cast_integer_varchar (step, get (src)); \
+}
+
+EXPR_CAST_INTEGER_VARCHAR_KERNEL (expr_k_cast_int_varchar, DB_TYPE_INTEGER, db_get_int)
+EXPR_CAST_INTEGER_VARCHAR_KERNEL (expr_k_cast_bigint_varchar, DB_TYPE_BIGINT, db_get_bigint)
+/* ---- EXTRACT over a DATE operand ---- */
 /* All EXTRACT kernels produce an INTEGER, so their slot never owns heap memory: no per-row
  * clear, and the NULL path sets the flag directly.  The field is a compile-time constant
  * used as an index into the decoded array, so no per-row field test remains either. */
@@ -878,10 +934,8 @@ expr_k_cast_strict (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
     } \
   /* the operand type was fixed at compile time (see EXPR_ARITH_REQUIRE_TYPE) */ \
   assert (DB_VALUE_DOMAIN_TYPE (src) == (t))
-
 /* mirror of the T_EXTRACT path (db_string_extract_dbval () DB_TYPE_DATE case) */
-static int
-expr_k_extract_date (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
+     static int expr_k_extract_date (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
 {
   DB_DATE date;
   int extvar[NUM_MISC_OPERANDS];
@@ -1789,7 +1843,10 @@ expr_k_try_operand (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
 
   if (rc != NO_ERROR)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, step->aux, 0);
+      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, step->aux, 0);
+	}
       return ER_FAILED;
     }
   ctx->jump = step->jump_to;
@@ -2064,6 +2121,8 @@ expr_step_hoist (EXPR_BUILD_CTX * bctx, EXPR_STEP * step, int cell, int c1, int 
   X (nvl) \
   X (cast) \
   X (cast_strict) \
+  X (cast_int_varchar) \
+  X (cast_bigint_varchar) \
   X (extract_date) \
   X (extract_time) \
   X (extract_datetime) \
@@ -2819,7 +2878,7 @@ expr_stream_domain (const EXPR_COMPILE_ENV * env, const TP_DOMAIN * domain)
   size = or_packed_domain_size (packed, 0);
   if (size > (int) sizeof (stack_buf))
     {
-      buf = (char *) malloc (size);
+      buf = (char *) db_private_alloc (NULL, size);
       if (buf == NULL)
 	{
 	  /* no key: two equal domains then miss each other, never meet wrongly */
@@ -2830,7 +2889,7 @@ expr_stream_domain (const EXPR_COMPILE_ENV * env, const TP_DOMAIN * domain)
   (void) or_unpack_domain (buf, &out, &is_null);
   if (buf != (char *) stack_buf)
     {
-      free_and_init (buf);
+      db_private_free_and_init (NULL, buf);
     }
   return (out != NULL) ? out : domain;
 }
@@ -2888,6 +2947,16 @@ expr_node_type (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu)
       return (domain != NULL) ? TP_DOMAIN_TYPE (domain) : DB_TYPE_UNKNOWN;
     }
   return expr_leaf_type (bctx, regu);
+}
+
+/* whether a cast is one of the integer cast kernels' (expr_cast_integer_varchar ()): the VARCHAR holds any number of
+ * the type, so that neither cast rejects or cuts one */
+static bool
+expr_cast_is_integer_varchar (DB_TYPE src_type, const TP_DOMAIN * domain)
+{
+  return (src_type == DB_TYPE_INTEGER || src_type == DB_TYPE_BIGINT) && TP_DOMAIN_TYPE (domain) == DB_TYPE_VARCHAR
+    && domain->collation_flag == TP_DOMAIN_COLL_NORMAL && domain->next == NULL
+    && (domain->precision == TP_FLOATING_PRECISION_VALUE || domain->precision >= EXPR_INTEGER_STRING_SIZE - 1);
 }
 
 /* generic tp_value_compare () is only used for same-type pairs the interpreted path
@@ -3406,7 +3475,7 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
   bool has_compiled_side;
 
   /* the operand steps of the comparison leaves build into one program the tree owns */
-  bctx = (EXPR_BUILD_CTX *) malloc (sizeof (EXPR_BUILD_CTX));
+  bctx = (EXPR_BUILD_CTX *) db_private_alloc (NULL, sizeof (EXPR_BUILD_CTX));
   if (bctx == NULL)
     {
       return NULL;
@@ -3419,7 +3488,7 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
     {
       expr_build_free_preds (bctx);
       expr_build_ctx_end (bctx);
-      free_and_init (bctx);
+      db_private_free_and_init (NULL, bctx);
       return NULL;
     }
   has_compiled_side = expr_scan_pred_has_compiled_side (pred);
@@ -3431,7 +3500,7 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
        * make the same calls eval_pred_comp0 () makes: pure indirection, dropped */
       expr_pred_free (pred);
       expr_build_ctx_end (bctx);
-      free_and_init (bctx);
+      db_private_free_and_init (NULL, bctx);
       return NULL;
     }
   if (has_compiled_side)
@@ -3443,14 +3512,14 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
 	   * encoded indexes are meaningless without a program, so the filter stays interpreted */
 	  expr_pred_free (pred);
 	  expr_build_ctx_end (bctx);
-	  free_and_init (bctx);
+	  db_private_free_and_init (NULL, bctx);
 	  return NULL;
 	}
       expr_scan_pred_share_build (bctx, pred);
     }
   expr_pred_bind (pred);
   expr_build_ctx_end (bctx);
-  free_and_init (bctx);
+  db_private_free_and_init (NULL, bctx);
   return pred;
 }
 
@@ -3845,7 +3914,7 @@ expr_scan_pred_free (void *compiled)
       expr_prog_free (root->prog);
       root->prog = NULL;
     }
-  if (root->share != NULL)
+  if (root->share != NULL && !root->in_clone)
     {
       free_and_init (root->share);
     }
@@ -6162,6 +6231,8 @@ expr_cell_once_value (const EXPR_BUILD_CTX * bctx, int c, signed char *memo)
 	case EXPR_KID_nvl:
 	case EXPR_KID_cast:
 	case EXPR_KID_cast_strict:
+	case EXPR_KID_cast_int_varchar:
+	case EXPR_KID_cast_bigint_varchar:
 	case EXPR_KID_extract_date:
 	case EXPR_KID_extract_time:
 	case EXPR_KID_extract_datetime:
@@ -7075,7 +7146,13 @@ expr_compile_node_impl (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * comp
 	      {
 		return cell;
 	      }
-	    step = expr_new_step_with_cell (bctx, force ? EXPR_KID_cast : EXPR_KID_cast_strict, &cell);
+	    const DB_TYPE src_type = expr_node_type (bctx, arith->rightptr);
+	    int kernel = force ? EXPR_KID_cast : EXPR_KID_cast_strict;
+	    if (exec_domain != NULL && expr_cast_is_integer_varchar (src_type, exec_domain))
+	      {
+		kernel = src_type == DB_TYPE_INTEGER ? EXPR_KID_cast_int_varchar : EXPR_KID_cast_bigint_varchar;
+	      }
+	    step = expr_new_step_with_cell (bctx, kernel, &cell);
 	    if (step == NULL)
 	      {
 		return -1;
@@ -7501,33 +7578,48 @@ expr_cell_source_addr (const EXPR_PROG * prog, int i, const EXPR_PRED * share_pr
     }
 }
 
+/* memory of a program or a predicate tree: the clone's when there is an arena */
+static void *
+expr_mem_alloc (struct rtmem_arena *arena, size_t size)
+{
+#if defined (SERVER_MODE)
+  if (arena != NULL)
+    {
+      return rtmem_arena_extend (arena, size);
+    }
+#endif /* SERVER_MODE */
+  assert (arena == NULL);
+  return malloc (size);
+}
+
 /* A program's arrays for n_steps steps, n_cells cells, n_slots owned slots and n_roots roots: the steps zeroed, the
  * slots NULL.  NULL on allocation failure. */
 static EXPR_PROG *
-expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots)
+expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots, struct rtmem_arena *arena)
 {
   EXPR_PROG *prog;
   int i;
 
-  prog = (EXPR_PROG *) malloc (sizeof (EXPR_PROG));
+  prog = (EXPR_PROG *) expr_mem_alloc (arena, sizeof (EXPR_PROG));
   if (prog == NULL)
     {
       return NULL;
     }
   memset (prog, 0, sizeof (*prog));
   prog->refcount = 1;
+  prog->in_clone = (arena != NULL);
 
   prog->n_steps = n_steps;
   prog->n_cells = n_cells;
   prog->n_slots = n_slots;
   prog->n_roots = n_roots;
 
-  prog->steps = (EXPR_STEP *) malloc (sizeof (EXPR_STEP) * MAX (1, prog->n_steps));
-  prog->cells = (DB_VALUE **) malloc (sizeof (DB_VALUE *) * MAX (1, prog->n_cells));
-  prog->root_cells = (int *) malloc (sizeof (int) * MAX (1, prog->n_roots));
-  prog->cell_src = (unsigned char *) malloc (sizeof (unsigned char) * MAX (1, prog->n_cells));
-  prog->cell_regu = (REGU_VARIABLE **) malloc (sizeof (REGU_VARIABLE *) * MAX (1, prog->n_cells));
-  prog->cell_share = (short *) malloc (sizeof (short) * MAX (1, prog->n_cells));
+  prog->steps = (EXPR_STEP *) expr_mem_alloc (arena, sizeof (EXPR_STEP) * MAX (1, prog->n_steps));
+  prog->cells = (DB_VALUE **) expr_mem_alloc (arena, sizeof (DB_VALUE *) * MAX (1, prog->n_cells));
+  prog->root_cells = (int *) expr_mem_alloc (arena, sizeof (int) * MAX (1, prog->n_roots));
+  prog->cell_src = (unsigned char *) expr_mem_alloc (arena, sizeof (unsigned char) * MAX (1, prog->n_cells));
+  prog->cell_regu = (REGU_VARIABLE **) expr_mem_alloc (arena, sizeof (REGU_VARIABLE *) * MAX (1, prog->n_cells));
+  prog->cell_share = (short *) expr_mem_alloc (arena, sizeof (short) * MAX (1, prog->n_cells));
 
   /* A slot is exactly one cache line wide (asserted below) and every row writes both its
    * head (the domain word) and its tail (the need_clear byte), so a slot that straddles a
@@ -7539,8 +7631,17 @@ expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots)
    * metadata in SERVER_MODE, so the slots show up in "cubrid memmon" with everything else the
    * program owns.  free () accepts the result, so the teardown path is unchanged. */
   static_assert (sizeof (DB_VALUE) == EXPR_CACHE_LINE, "slot alignment assumes one DB_VALUE per cache line");
-  prog->slots =
-    (DB_VALUE *) cub_aligned_alloc (EXPR_CACHE_LINE, sizeof (DB_VALUE) * MAX (1, prog->n_slots), __FILE__, __LINE__);
+  if (arena == NULL)
+    {
+      prog->slots =
+	(DB_VALUE *) cub_aligned_alloc (EXPR_CACHE_LINE, sizeof (DB_VALUE) * MAX (1, prog->n_slots), __FILE__,
+					__LINE__);
+    }
+  else
+    {
+      char *area = (char *) expr_mem_alloc (arena, sizeof (DB_VALUE) * MAX (1, prog->n_slots) + EXPR_CACHE_LINE);
+      prog->slots = (area != NULL) ? (DB_VALUE *) PTR_ALIGN (area, EXPR_CACHE_LINE) : NULL;
+    }
   if (prog->steps == NULL || prog->cells == NULL || prog->slots == NULL || prog->root_cells == NULL
       || prog->cell_src == NULL || prog->cell_regu == NULL || prog->cell_share == NULL)
     {
@@ -7652,7 +7753,7 @@ expr_prog_finish (EXPR_BUILD_CTX * bctx, const int *root_cells, int n_roots, EXP
   int remap[EXPR_MAX_STEPS];
   int remap_boundary[EXPR_MAX_STEPS];
 
-  prog = expr_prog_alloc (bctx->n_steps, bctx->n_cells, bctx->n_slots, n_roots);
+  prog = expr_prog_alloc (bctx->n_steps, bctx->n_cells, bctx->n_slots, n_roots, NULL);
   if (prog == NULL)
     {
       expr_build_free_preds (bctx);
@@ -7928,7 +8029,7 @@ expr_prog_compile_roots_ex (const EXPR_COMPILE_ENV * env, REGU_VARIABLE ** roots
 {
   /* the build context is a page-plus of scratch arrays: too big for a server worker's
    * stack, and compilation happens once per execution, so it lives on the heap */
-  EXPR_BUILD_CTX *bctx = (EXPR_BUILD_CTX *) malloc (sizeof (EXPR_BUILD_CTX));
+  EXPR_BUILD_CTX *bctx = (EXPR_BUILD_CTX *) db_private_alloc (NULL, sizeof (EXPR_BUILD_CTX));
   EXPR_PROG *prog;
 
   if (bctx == NULL)
@@ -7938,7 +8039,7 @@ expr_prog_compile_roots_ex (const EXPR_COMPILE_ENV * env, REGU_VARIABLE ** roots
   prog = expr_prog_compile_roots_impl (bctx, env, roots, in_roots, allow_fallback_roots, allow_wired_only,
 				       only_compute_roots, root_idx_out, share_spec, force_nest_depth);
   expr_build_ctx_end (bctx);
-  free_and_init (bctx);
+  db_private_free_and_init (NULL, bctx);
   return prog;
 }
 
@@ -8440,7 +8541,7 @@ expr_agg_prog_image_at_generation (const cubxasl::aggregate_list_node * agg_list
     {
       return 0;
     }
-  bases = (int *) malloc (sizeof (int) * expr_agg_count (agg_list));
+  bases = (int *) db_private_alloc (NULL, sizeof (int) * expr_agg_count (agg_list));
   if (bases == NULL)
     {
       return -1;
@@ -8452,7 +8553,7 @@ expr_agg_prog_image_at_generation (const cubxasl::aggregate_list_node * agg_list
   env.share_pred = NULL;
   env.nest_memo = NULL;
   n = expr_agg_roots (&env, agg_list, buildvalue, roots, bases);
-  free_and_init (bases);
+  db_private_free_and_init (NULL, bases);
   if (n <= 0)
     {
       return 0;
@@ -8610,7 +8711,8 @@ expr_prog_step_info (const EXPR_PROG * prog, int step_idx, EXPR_STEP_INFO * out)
     {
       out->cls = EXPR_STEP_JUMP_NULL_ARITH;
     }
-  else if (k == EXPR_KID_cast || k == EXPR_KID_cast_strict)
+  else if (k == EXPR_KID_cast || k == EXPR_KID_cast_strict || k == EXPR_KID_cast_int_varchar
+	   || k == EXPR_KID_cast_bigint_varchar)
     {
       out->cls = EXPR_STEP_CAST;
     }
@@ -8753,6 +8855,10 @@ expr_kernel_name (int kernel)
     EXPR_KID_cast, "cast"},
     {
     EXPR_KID_cast_strict, "cast_strict"},
+    {
+    EXPR_KID_cast_int_varchar, "cast_int_varchar"},
+    {
+    EXPR_KID_cast_bigint_varchar, "cast_bigint_varchar"},
     {
     EXPR_KID_case_branch, "case_branch"},
     {
@@ -9051,7 +9157,6 @@ expr_prog_free (EXPR_PROG * prog)
 	{
 	  pr_clear_value (&prog->slots[i]);
 	}
-      free_and_init (prog->slots);
     }
   if (prog->steps != NULL)
     {
@@ -9063,6 +9168,17 @@ expr_prog_free (EXPR_PROG * prog)
 	      expr_prog_free ((EXPR_PROG *) prog->steps[i].fn);
 	    }
 	}
+    }
+  if (prog->in_clone)
+    {
+      return;
+    }
+  if (prog->slots != NULL)
+    {
+      free_and_init (prog->slots);
+    }
+  if (prog->steps != NULL)
+    {
       free_and_init (prog->steps);
     }
   if (prog->cells != NULL)
@@ -9147,14 +9263,14 @@ expr_node_table_add (EXPR_NODE_TABLE * t, const void *node, bool is_pred)
 	  t->failed = true;
 	  return;
 	}
-      nodes = (const void **) realloc (t->node, sizeof (void *) * cap);
+      nodes = (const void **) db_private_realloc (NULL, t->node, sizeof (void *) * cap);
       if (nodes == NULL)
 	{
 	  t->failed = true;
 	  return;
 	}
       t->node = nodes;
-      is_pred_arr = (unsigned char *) realloc (t->is_pred, cap);
+      is_pred_arr = (unsigned char *) db_private_realloc (NULL, t->is_pred, cap);
       if (is_pred_arr == NULL)
 	{
 	  t->failed = true;
@@ -9268,9 +9384,9 @@ expr_node_table_build (EXPR_NODE_TABLE * t, REGU_VARIABLE * const *roots, int n_
 static void
 expr_node_table_free (EXPR_NODE_TABLE * t)
 {
-  free_and_init (t->node);
-  free_and_init (t->is_pred);
-  free_and_init (t->by_addr);
+  db_private_free_and_init (NULL, t->node);
+  db_private_free_and_init (NULL, t->is_pred);
+  db_private_free_and_init (NULL, t->by_addr);
 }
 
 static int
@@ -9296,7 +9412,7 @@ expr_node_table_find (EXPR_NODE_TABLE * t, const void *node)
     {
       int i;
 
-      t->by_addr = (EXPR_NODE_ORD *) malloc (sizeof (EXPR_NODE_ORD) * MAX (1, t->n));
+      t->by_addr = (EXPR_NODE_ORD *) db_private_alloc (NULL, sizeof (EXPR_NODE_ORD) * MAX (1, t->n));
       if (t->by_addr == NULL)
 	{
 	  return -1;
@@ -9685,8 +9801,18 @@ struct expr_image_reader
   const char *ptr;
   const char *end;
   EXPR_NODE_TABLE *nodes;
+  struct rtmem_arena *arena;	/* memory for what is read; NULL: malloc () */
   bool failed;
 };
+
+/* the arena in front of the image, for the first who asks */
+static struct rtmem_arena *
+expr_image_take_arena (const char *image)
+{
+  EXPR_IMAGE_HEAD *head = (EXPR_IMAGE_HEAD *) CONST_CAST (char *, image) - 1;
+
+  return ATOMIC_TAS_ADDR (&head->arena, (struct rtmem_arena *) NULL);
+}
 
 static int
 expr_image_get_int (EXPR_IMAGE_READER * r)
@@ -9778,13 +9904,14 @@ expr_image_get_pred (EXPR_IMAGE_READER * r, int n_cells, int n_steps, int depth)
       r->failed = true;
       return NULL;
     }
-  pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+  pred = (EXPR_PRED *) expr_mem_alloc (r->arena, sizeof (EXPR_PRED));
   if (pred == NULL)
     {
       r->failed = true;
       return NULL;
     }
   memset (pred, 0, sizeof (*pred));
+  pred->in_clone = (r->arena != NULL);
   pred->kind = (enum expr_pred_kind) expr_image_get_range (r, EXPR_PRED_COMP, EXPR_PRED_INTERP_COMP0);
   pred->rel_op = (REL_OP) expr_image_get_int (r);
   pred->fast_type = (DB_TYPE) expr_image_get_int (r);
@@ -9817,12 +9944,15 @@ expr_image_get_pred (EXPR_IMAGE_READER * r, int n_cells, int n_steps, int depth)
     case 1:
       if (!r->failed)
 	{
-	  r->ptr = or_unpack_value (PTR_ALIGN (r->ptr, MAX_ALIGNMENT), &pred->pinned_rhs);
-	  r->ptr = PTR_ALIGN (r->ptr, INT_ALIGNMENT);
+	  const char *next = or_unpack_value (PTR_ALIGN (r->ptr, MAX_ALIGNMENT), &pred->pinned_rhs);
 	  pred->rhs_pinned = true;
-	  if (r->ptr > r->end)
+	  if (next == NULL || PTR_ALIGN (next, INT_ALIGNMENT) > r->end)
 	    {
 	      r->failed = true;
+	    }
+	  else
+	    {
+	      r->ptr = PTR_ALIGN (next, INT_ALIGNMENT);
 	    }
 	}
       break;
@@ -9851,7 +9981,7 @@ expr_image_get_pred (EXPR_IMAGE_READER * r, int n_cells, int n_steps, int depth)
   n_kids = expr_image_get_range (r, -1, EXPR_MAX_STEPS);
   if (n_kids >= 0 && !r->failed)
     {
-      pred->kids = (EXPR_PRED **) malloc (sizeof (EXPR_PRED *) * MAX (1, n_kids));
+      pred->kids = (EXPR_PRED **) expr_mem_alloc (r->arena, sizeof (EXPR_PRED *) * MAX (1, n_kids));
       if (pred->kids == NULL)
 	{
 	  r->failed = true;
@@ -9885,7 +10015,7 @@ expr_image_get_prog (EXPR_IMAGE_READER * r)
     {
       return NULL;
     }
-  prog = expr_prog_alloc (n_steps, n_cells, n_slots, n_roots);
+  prog = expr_prog_alloc (n_steps, n_cells, n_slots, n_roots, r->arena);
   if (prog == NULL)
     {
       r->failed = true;
@@ -10019,6 +10149,7 @@ expr_prog_image_unpack (const char *image, int size, REGU_VARIABLE ** roots, int
   r.ptr = image;
   r.end = image + size;
   r.nodes = &nodes;
+  r.arena = expr_image_take_arena (image);
   r.failed = nodes.failed;
   (void) expr_image_get_range (&r, EXPR_IMAGE_VERSION, EXPR_IMAGE_VERSION);
   n_map = expr_image_get_range (&r, -1, n_roots);
@@ -10083,6 +10214,7 @@ expr_scan_pred_image_unpack (const char *image, int size, const PRED_EXPR * pr)
   r.ptr = image;
   r.end = image + size;
   r.nodes = &nodes;
+  r.arena = expr_image_take_arena (image);
   r.failed = nodes.failed;
   (void) expr_image_get_range (&r, EXPR_IMAGE_VERSION, EXPR_IMAGE_VERSION);
   if (expr_image_get_range (&r, 0, 1) == 1)
@@ -10103,7 +10235,7 @@ expr_scan_pred_image_unpack (const char *image, int size, const PRED_EXPR * pr)
   n_share = expr_image_get_range (&r, 0, prog != NULL ? EXPR_MAX_STEPS : 0);
   if (root != NULL && n_share > 0 && !r.failed)
     {
-      root->share = (struct expr_share *) malloc (sizeof (struct expr_share) * n_share);
+      root->share = (struct expr_share *) expr_mem_alloc (r.arena, sizeof (struct expr_share) * n_share);
       if (root->share == NULL)
 	{
 	  r.failed = true;
@@ -10348,9 +10480,12 @@ expr_scan_pred_settle (cubthread::entry * thread_p, const PRED_EXPR * pr, val_de
 
     /* an image binds over the tree it was written for, both sides decide alike, and no filter the server would
      * compile goes without one */
-    assert (pr->scan_prog_image_size == 0 || compiled != NULL);
-    assert (pr->scan_prog_image != NULL || here == NULL);
-    assert (expr_image_same_scan_pred ((const EXPR_PRED *) compiled, here));
+    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+      {
+	assert (pr->scan_prog_image_size == 0 || compiled != NULL);
+	assert (pr->scan_prog_image != NULL || here == NULL);
+	assert (expr_image_same_scan_pred ((const EXPR_PRED *) compiled, here));
+      }
     expr_scan_pred_free (here);
   }
 #endif
@@ -10391,10 +10526,11 @@ expr_valptr_prog_settle (cubthread::entry * thread_p, valptr_list_node * list, v
     here = expr_valptr_prog_keep (here, idx_here, n);
     /* an image binds over the tree it was written for, both sides decide alike, and no list the server would
      * compile goes without one */
-    assert (list->eval_prog_image_size == 0 || prog != NULL);
-    assert (list->eval_prog_image != NULL || here == NULL);
-    assert (expr_image_same_prog (prog, here));
-    for (k = 0; prog != NULL && here != NULL && k < n; k++)
+    const bool same = er_errid () != ER_OUT_OF_VIRTUAL_MEMORY;	/* a program that found no memory is dropped */
+    assert (!same || list->eval_prog_image_size == 0 || prog != NULL);
+    assert (!same || list->eval_prog_image != NULL || here == NULL);
+    assert (!same || expr_image_same_prog (prog, here));
+    for (k = 0; same && prog != NULL && here != NULL && k < n; k++)
       {
 	assert (idx[k] == idx_here[k]);
       }
@@ -10468,10 +10604,11 @@ expr_agg_prog_settle (cubthread::entry * thread_p, cubxasl::aggregate_list_node 
     here = expr_agg_prog_keep (here, idx_here, n);
     /* an image binds over the tree it was written for, both sides decide alike, and no list the server would
      * compile goes without one */
-    assert (agg_list->operand_prog_image_size == 0 || prog != NULL);
-    assert (agg_list->operand_prog_image != NULL || here == NULL);
-    assert (expr_image_same_prog (prog, here));
-    for (k = 0; prog != NULL && here != NULL && k < n; k++)
+    const bool same = er_errid () != ER_OUT_OF_VIRTUAL_MEMORY;	/* a program that found no memory is dropped */
+    assert (!same || agg_list->operand_prog_image_size == 0 || prog != NULL);
+    assert (!same || agg_list->operand_prog_image != NULL || here == NULL);
+    assert (!same || expr_image_same_prog (prog, here));
+    for (k = 0; same && prog != NULL && here != NULL && k < n; k++)
       {
 	assert (idx[k] == idx_here[k]);
       }

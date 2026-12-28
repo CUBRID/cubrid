@@ -18,7 +18,7 @@
 
 
 /*
- *      quick_fit.h: Definitions for the Qick Fit allocation system.
+ *      quick_fit.h: Definitions of the workspace heap
  */
 
 #ifndef _QUICK_FIT_H_
@@ -36,6 +36,7 @@
   while (0)
 
 extern HL_HEAPID db_create_workspace_heap (void);
+extern void db_trim_workspace_heap (void);
 extern void db_destroy_workspace_heap (void);
 
 extern void db_ws_free (void *obj);

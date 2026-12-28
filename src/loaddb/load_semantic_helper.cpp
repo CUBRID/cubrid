@@ -47,7 +47,6 @@ namespace cubload
     , m_qstr_buf (cubmem::EXPONENTIAL_STANDARD_BLOCK_ALLOCATOR)
     , m_qstr_buf_ptr (NULL)
     , m_qstr_buf_idx (0)
-    , m_qstr_buf_pool {}
     , m_qstr_buf_pool_idx (0)
   {
     //
