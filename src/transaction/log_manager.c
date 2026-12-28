@@ -5579,17 +5579,15 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 
   if (length >= log_Zip_min_size_to_compress && log_Zip_support)
     {
+      /* a record that cannot be compressed, for lack of memory too, is appended as it is */
       zip_undo = log_append_get_zip_undo (thread_p);
-      if (zip_undo == NULL)
+      if (zip_undo != NULL && log_zip (zip_undo, length, data))
 	{
-	  return lsa;
+	  length = zip_undo->data_length;
+	  data = zip_undo->log_data;
+
+	  is_zipped = true;
 	}
-
-      log_zip (zip_undo, length, data);
-      length = zip_undo->data_length;
-      data = zip_undo->log_data;
-
-      is_zipped = true;
     }
 
   if (tdes == NULL)
@@ -5656,6 +5654,8 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
   int num_kept = 0;
   int length;
   char *data, *ptr;
+  /* a rollback goes on without memory (log_rollback_record), so only a record larger than this asks for some */
+  char data_buf[IO_MAX_PAGE_SIZE];
 
   if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) <= 0 || LSA_ISNULL (&tdes->last_supp_item_lsa)
       || !LSA_GT (&tdes->last_supp_item_lsa, start_lsa))
@@ -5691,7 +5691,7 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
   er_stack_push ();
 
   length = sizeof (LOG_LSA) + sizeof (int) + num_kept * 2 * sizeof (LOG_LSA);
-  data = (char *) malloc (length);
+  data = (length <= (int) sizeof (data_buf)) ? data_buf : log_rollback_alloc (length);
   if (data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
@@ -5718,7 +5718,10 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
 
   lsa = log_append_supplemental_info_internal (thread_p, tdes, LOG_SUPPLEMENT_ROLLBACK_TO, length, data,
 					       TDE_ALGORITHM_NONE);
-  free_and_init (data);
+  if (data != data_buf)
+    {
+      free (data);
+    }
   er_stack_pop ();
   if (LSA_ISNULL (&lsa))
     {
