@@ -2752,8 +2752,9 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
       break;
 
     case PT_MERGE:
+      /* the conditions of a MERGE are not looked at: its target is never the only spec (see is_only_spec below) */
       statement_spec = mainquery->info.merge.into;
-      pred = mainquery->info.merge.insert.search_cond;
+      pred = NULL;
       select_list = NULL;
       break;
 
@@ -2803,9 +2804,12 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   /* determine if class_spec is the only spec in the statement */
   is_rownum_only = mq_is_rownum_only_predicate (parser, statement_spec, mainquery, order_by, subquery, class_);
   /* A predicate folded to TRUE, e.g. 'WHERE 1=1', is a no-op. Do not count it as a real predicate here, otherwise it
-   * blocks the merging of a view which would be merged without it. */
+   * blocks the merging of a view which would be merged without it.
+   * The target of a MERGE is alone in its spec list, but it is joined with the USING clause, whatever clauses the
+   * statement has. Merged, ROWNUM or LIMIT of the view would number the joined rows, not the rows of the view. */
   is_only_spec =
-    ((statement_spec->next == NULL && (pt_true_search_condition (parser, pred) || is_rownum_only)
+    ((mainquery->node_type != PT_MERGE && statement_spec->next == NULL
+      && (pt_true_search_condition (parser, pred) || is_rownum_only)
       && (subquery->info.query.order_by == NULL || order_by == NULL)) ? true : false);
 
   /* check if orderby_for set to PT_EXPR_INFO_ROWNUM_ONLY */
@@ -3607,26 +3611,30 @@ mq_change_name_spec_id (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg,
 }
 
 /*
- * mq_keep_check_option_of_derived_vclass () - keep the check option of a view which an UPDATE reads as a derived
- *                                             table
+ * mq_keep_check_option_of_derived_vclass () - keep the check option of a view which an UPDATE or a MERGE reads as
+ *                                             a derived table
  *   return: NO_ERROR or error code
  *   parser(in): parser context
- *   statement(in/out): UPDATE statement
+ *   statement(in/out): UPDATE or MERGE statement
  *   class_spec(in): spec of the view, rewritten as a derived table and already expanded
  *
  * NOTE:
  *   When the view is not merged, its check option stays in the query of the derived table (check_where), where
- *   nothing evaluates it. An UPDATE evaluates the conditions of info.update.check_where on each object it has
- *   updated through a spec (see init_update_data () and update_object_tuple ()), so the condition is added there
- *   for the derived spec, with its columns read as columns of that spec.
+ *   nothing evaluates it. An UPDATE evaluates the conditions of info.update.check_where, and a MERGE those of
+ *   info.merge.check_where, on each object it has updated through a spec (see init_update_data () and
+ *   update_object_tuple ()), so the condition is added there for the derived spec, with its columns read as columns
+ *   of that spec.
  */
 static int
 mq_keep_check_option_of_derived_vclass (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_spec)
 {
-  PT_NODE *derived_table, *inner_spec, *check_part, *cw;
+  PT_NODE *derived_table, *inner_spec, *check_part, *cw, **check_where;
   PT_RESOLVE_METHOD_NAME_INFO info;
 
-  assert (statement->node_type == PT_UPDATE);
+  assert (statement->node_type == PT_UPDATE || statement->node_type == PT_MERGE);
+
+  check_where =
+    (statement->node_type == PT_MERGE) ? &statement->info.merge.check_where : &statement->info.update.check_where;
 
   derived_table = class_spec->info.spec.derived_table;
   if (derived_table == NULL || !PT_IS_SELECT (derived_table) || derived_table->info.query.q.select.check_where == NULL)
@@ -3651,7 +3659,7 @@ mq_keep_check_option_of_derived_vclass (PARSER_CONTEXT * parser, PT_NODE * state
   info.new_id = class_spec->info.spec.id;
   check_part = parser_walk_tree (parser, check_part, mq_change_name_spec_id, &info, NULL, NULL);
 
-  for (cw = statement->info.update.check_where; cw != NULL; cw = cw->next)
+  for (cw = *check_where; cw != NULL; cw = cw->next)
     {
       if (cw->info.check_option.spec_id == class_spec->info.spec.id)
 	{
@@ -3667,7 +3675,7 @@ mq_keep_check_option_of_derived_vclass (PARSER_CONTEXT * parser, PT_NODE * state
 	  return ER_FAILED;
 	}
       cw->info.check_option.spec_id = class_spec->info.spec.id;
-      statement->info.update.check_where = parser_append_node (cw, statement->info.update.check_where);
+      *check_where = parser_append_node (cw, *check_where);
     }
 
   cw->info.check_option.expr = parser_append_node (check_part, cw->info.check_option.expr);
@@ -3840,7 +3848,7 @@ mq_substitute_subquery_in_statement (PARSER_CONTEXT * parser, PT_NODE * statemen
 	      goto exit_on_error;
 	    }
 
-	  if (tmp_result->node_type == PT_UPDATE
+	  if ((tmp_result->node_type == PT_UPDATE || tmp_result->node_type == PT_MERGE)
 	      && mq_keep_check_option_of_derived_vclass (parser, tmp_result, class_spec) != NO_ERROR)
 	    {
 	      goto exit_on_error;
