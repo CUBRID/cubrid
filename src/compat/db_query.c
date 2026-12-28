@@ -350,26 +350,12 @@ or_unpack_query_format (char *buf, DB_QUERY_TYPE ** columns)
       ptr = or_unpack_int (ptr, &(column->size));
       /* column domain information */
       ptr = or_unpack_domain (ptr, &tp_dom, NULL);
-      if (tp_dom != NULL)
-	{
-	  column->domain = tp_domain_cache (tp_dom);
-	}
-      else
-	{
-	  column->domain = NULL;
-	}
+      column->domain = tp_dom != NULL ? tp_domain_cache (tp_dom) : NULL;
       tp_domain_free (tp_dom);
       tp_dom = NULL;
       /* column source domain */
       ptr = or_unpack_domain (ptr, &tp_dom, NULL);
-      if (tp_dom != NULL)
-	{
-	  column->src_domain = sm_domain_copy (tp_dom);
-	}
-      else
-	{
-	  column->src_domain = NULL;
-	}
+      column->src_domain = tp_dom != NULL ? sm_domain_copy (tp_dom) : NULL;
       tp_domain_free (tp_dom);
       /* column user visible */
       ptr = or_unpack_int (ptr, &tmp);
@@ -387,28 +373,18 @@ or_unpack_query_format (char *buf, DB_QUERY_TYPE ** columns)
 	  current->next = column;
 	  current = current->next;
 	}
+      if (column->domain == NULL || column->src_domain == NULL)
+	{
+	  goto error_cleanup;
+	}
     }
 
   *columns = head;
   return ptr;
 
 error_cleanup:
-  while (head != NULL)
-    {
-      current = head;
-      head = head->next;
-
-      /* free name */
-      free_and_init (current->name);
-      /* free attribute name */
-      free_and_init (current->attr_name);
-      /* free spec name */
-      free_and_init (current->spec_name);
-      /* free user specified column name */
-      free_and_init (current->original_name);
-      free_and_init (current);
-    }
-  return ptr;
+  db_free_query_format (head);
+  return NULL;
 }
 
 
@@ -644,6 +620,10 @@ db_unpack_prepare_info (DB_PREPARE_INFO * info, char *buffer)
 
   /* unpack column info */
   ptr = or_unpack_query_format (buffer, &info->columns);
+  if (ptr == NULL)
+    {
+      goto error;
+    }
   /* unpack query */
   ptr = or_unpack_string_alloc (ptr, &info->statement);
   /* unpack statement type */
@@ -689,6 +669,11 @@ db_unpack_prepare_info (DB_PREPARE_INFO * info, char *buffer)
       for (i = 0; i < var_count; i++)
 	{
 	  ptr = or_unpack_db_value (ptr, &(info->host_variables.vals[i]));
+	  if (ptr == NULL)
+	    {
+	      info->host_variables.size = i;	/* the values to clear */
+	      goto error;
+	    }
 	}
 
       var_count = info->host_variables.size - info->auto_param_count;
@@ -701,6 +686,10 @@ db_unpack_prepare_info (DB_PREPARE_INFO * info, char *buffer)
       for (i = 0; i < var_count; i++)
 	{
 	  ptr = or_unpack_domain (ptr, &info->host_var_expected_domains[i], NULL);
+	  if (info->host_var_expected_domains[i] == NULL)
+	    {
+	      goto error;
+	    }
 	}
       /* every position's, as the EXECUTE's parser counts the auto-parameters among its host variables */
       info->host_var_format_classes = (int *) calloc (info->host_variables.size, sizeof (int));
@@ -753,6 +742,10 @@ db_unpack_prepare_info (DB_PREPARE_INFO * info, char *buffer)
 	  ptr = or_unpack_int (ptr, &from);
 	  ptr = or_unpack_int (ptr, &pads);
 	  ptr = or_unpack_domain (ptr, &domains[k], NULL);
+	  if (domains[k] == NULL)
+	    {
+	      goto error;
+	    }
 	  info->host_var_derived_from[k] = from;
 	  info->host_var_derived_pads[k] = pads != 0;
 	}
@@ -3218,14 +3211,12 @@ db_query_get_tuple_value (DB_QUERY_RESULT * result, int index, DB_VALUE * value)
 	  return ER_QPROC_INVALID_TPLVAL_INDEX;
 	}
       valp = result->res.o.valptr_list[index];
-      pr_clone_value (valp, value);
-      retval = NO_ERROR;
+      retval = pr_clone_value (valp, value);
       break;
 
     case T_CALL:
       valp = result->res.c.val_ptr;
-      pr_clone_value (valp, value);
-      retval = NO_ERROR;
+      retval = pr_clone_value (valp, value);
       break;
 
 #if defined (ENABLE_UNUSED_FUNCTION)

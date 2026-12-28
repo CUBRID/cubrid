@@ -29,7 +29,8 @@
 
 #include "external_sort.h"    // SORTKEY_INFO
 #include "query_list.h"
-#include "storage_common.h"   // AGGREGATE_HASH_STATE, SCAN_CODE
+#include "storage_common.h"
+#include "work_memory.h"   // AGGREGATE_HASH_STATE, SCAN_CODE
 #include "db_function.hpp"  // FUNC_CODE
 #include "heap_file.h"
 
@@ -124,6 +125,7 @@ namespace cubquery
     /* distinct keys the table saw (qdata_key_sketch_*): what hashing the leftovers would fold them to
      * (qexec_gby_hash_merge ()); a parallel scan's workers merge theirs into the leader's */
     struct agg_group_slab *slab;	/* the groups' blocks (qdata_slab_new_group ()), or NULL */
+    workmem_area_t wm_area;	/* tunable work memory reservation for hash GROUP BY */
     unsigned char key_sketch[QDATA_KEY_SKETCH_REGS];
     bool key_sketch_partial;	/* rows went by the table (it stopped taking them): the sketch missed some keys */
 
@@ -208,19 +210,20 @@ DB_VALUE_COMPARE_RESULT qdata_agg_hkey_compare (cubquery::aggregate_hash_key *ck
     cubquery::aggregate_hash_key *ckey2, int *diff_pos);
 int qdata_agg_hkey_eq (const void *key1, const void *key2);
 cubquery::aggregate_hash_key *qdata_copy_agg_hkey (cubthread::entry *thread_p, cubquery::aggregate_hash_key *key);
-void qdata_load_agg_hvalue_in_agg_list (cubquery::aggregate_hash_value *value, cubxasl::aggregate_list_node *agg_list,
-					bool copy_vals);
+int qdata_load_agg_hvalue_in_agg_list (cubquery::aggregate_hash_value *value, cubxasl::aggregate_list_node *agg_list,
+				       bool copy_vals);
 /* A hash GROUP BY's groups as blocks of one size, carved from large chunks: a group's key, its key values, its
  * value, accumulators and their values, and a first tuple up to inline_cap bytes -- one allocation where the generic
  * path makes about ten, and given back to a free list when the table lets the group go (the LRU dump), the chunks
  * freed with the table's context (the table's memory goes as a whole with its context, and its fixed-size groups
  * come from a slab).  The generic free functions see the block and give it back
- * (qdata_free_agg_hentry ()).  The chunks are on the process heap (malloc), not the thread's private heap: they are
+ * (qdata_free_agg_hentry ()).  The chunks are work buffers, not on the thread's private heap: they are
  * 256 KB each and live as long as the context that made them -- a group the LRU dump lets go returns its block to the
  * free list, so the slab holds the table's peak group count until qexec_free_agg_hash_context (). */
 struct agg_group_slab;
 struct agg_group_slab *qdata_slab_create (cubthread::entry *thread_p, int n_keys, int n_funcs, int inline_cap);
 void qdata_slab_destroy (cubthread::entry *thread_p, struct agg_group_slab *slab);
+size_t qdata_slab_bytes (const struct agg_group_slab *slab);
 int qdata_slab_new_group (cubthread::entry *thread_p, struct agg_group_slab *slab, cubquery::aggregate_hash_key *key,
 			  cubxasl::aggregate_list_node *g_agg_list, int tuple_size, cubquery::aggregate_hash_key **out_key,
 			  cubquery::aggregate_hash_value **out_value);

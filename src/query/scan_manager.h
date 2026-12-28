@@ -53,7 +53,12 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <new>
+#include <type_traits>
 #include <vector>
+
+#include "memory_private_allocator.hpp"	/* cubmem::no_refusal */
+#include "runtime_memory.h"
 
 // forward definitions
 struct indx_info;
@@ -949,9 +954,9 @@ extern bool scan_index_nl_batch_keep_first (SCAN_ID * scan_id);
 extern bool scan_index_nl_batch_keep (SCAN_ID * scan_id);
 extern bool scan_index_nl_batch_rewind (SCAN_ID * scan_id, bool last);
 extern void scan_index_nl_batch_unkeep (SCAN_ID * scan_id);
-extern SCAN_CODE scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID ** oids, int *alloc,
-					      int used, int cap, int *n_oids, bool * complete, bool only_on_miss,
-					      bool first_only);
+extern SCAN_CODE scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, HL_HEAPID heap_id,
+					      OID ** oids, int *alloc, int used, int cap, int *n_oids, bool * complete,
+					      bool only_on_miss, bool first_only);
 extern int scan_index_nl_batch_read_ahead (THREAD_ENTRY * thread_p, const OID * oids, int count, int *looked_up);
 extern SCAN_CODE scan_prev_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern void scan_save_scan_pos (SCAN_ID * s_id, SCAN_POS * scan_pos);
@@ -976,6 +981,55 @@ constexpr int SCAN_BITMAP_BATCH = 4096;     /* records gathered before they are 
 constexpr std::uint32_t SCAN_BITMAP_MAX_PARTITIONS = 256;
 constexpr int SCAN_BITMAP_CHUNK = DISK_SECTOR_NPAGES;	/* pages of a loaded part a worker takes at a time */
 
+/* The memory of a bitmap heap scan is on the query context (malloc without one): a worker grows what the leader frees.
+ * Its containers cannot report a refusal for runtime_memory_limit, so they get none; the statement stops at its next
+ * check instead. */
+template <typename T>
+class scan_bitmap_allocator
+{
+  public:
+    typedef T value_type;
+    typedef std::true_type propagate_on_container_move_assignment;
+
+    explicit scan_bitmap_allocator (HL_HEAPID heap_id = 0) noexcept : m_heap_id (heap_id) {}
+    template <typename U>
+    scan_bitmap_allocator (const scan_bitmap_allocator<U> &other) noexcept : m_heap_id (other.get_heap_id ()) {}
+
+    T *allocate (std::size_t n)
+    {
+      cubmem::no_refusal scope (n * sizeof (T));
+      void *p = rtmem_alloc (m_heap_id, n * sizeof (T));
+      if (p == nullptr)
+	{
+	  throw std::bad_alloc ();
+	}
+      return (T *) p;
+    }
+    void deallocate (T *p, std::size_t) noexcept
+    {
+      (void) rtmem_free (m_heap_id, p);
+    }
+    HL_HEAPID get_heap_id () const noexcept
+    {
+      return m_heap_id;
+    }
+
+  private:
+    HL_HEAPID m_heap_id;
+};
+template <typename T, typename U>
+inline bool operator== (const scan_bitmap_allocator<T> &a, const scan_bitmap_allocator<U> &b) noexcept
+{
+  return a.get_heap_id () == b.get_heap_id ();
+}
+template <typename T, typename U>
+inline bool operator!= (const scan_bitmap_allocator<T> &a, const scan_bitmap_allocator<U> &b) noexcept
+{
+  return !(a == b);
+}
+template <typename T>
+using scan_bitmap_vector = std::vector<T, scan_bitmap_allocator<T>>;
+
 struct scan_bitmap_record
 {
   std::uint32_t page;     /* place of the sector in the sector list * 64 + page of the sector */
@@ -989,17 +1043,19 @@ struct scan_bitmap_entry
   std::uint32_t unused;
   std::uint64_t w[SCAN_BITMAP_WORDS];
 };
+struct rtmem_query_ctx;
 struct scan_bitmap_table
 {
+  struct rtmem_query_ctx *qctx;
   scan_bitmap_entry *e;
   std::uint16_t *b;       /* 0: empty, else the entry's place + 1 */
   int n;
   int cap;
   int nb;                 /* buckets, a power of two */
   int shift;
-  scan_bitmap_table () : e (nullptr), b (nullptr), n (0), cap (0), nb (0), shift (0) {}
+  scan_bitmap_table () : qctx (nullptr), e (nullptr), b (nullptr), n (0), cap (0), nb (0), shift (0) {}
   ~scan_bitmap_table ();
-  int init (int entries, int buckets);
+  int init (int entries, int buckets, struct rtmem_query_ctx *qctx_p = nullptr);
   void clear ();
   /* the page's entry, created when absent; nullptr when the table is full */
   inline scan_bitmap_entry *get (std::uint32_t page)
@@ -1044,32 +1100,57 @@ struct scan_bitmap_chain
 /* a temp file of record chains and the batch not yet written to it */
 struct scan_bitmap_writer
 {
-  std::vector<scan_bitmap_chain> chain;
-  std::vector<scan_bitmap_record> batch;
-  std::vector<std::uint32_t> where;	/* the chain of each record of the batch */
-  std::vector<std::uint32_t> start;       /* by chain: where its records of the batch go */
-  std::vector<std::uint16_t> order;       /* the batch grouped by chain */
+  scan_bitmap_vector<scan_bitmap_chain> chain;
+  scan_bitmap_vector<scan_bitmap_record> batch;
+  scan_bitmap_vector<std::uint32_t> where;	/* the chain of each record of the batch */
+  scan_bitmap_vector<std::uint32_t> start;       /* by chain: where its records of the batch go */
+  scan_bitmap_vector<std::uint16_t> order;       /* the batch grouped by chain */
   struct qmgr_temp_file *tfile;
-  scan_bitmap_writer () : tfile (nullptr) {}
+  explicit scan_bitmap_writer (HL_HEAPID heap_id)
+    : chain (scan_bitmap_allocator<scan_bitmap_chain> (heap_id))
+    , batch (scan_bitmap_allocator<scan_bitmap_record> (heap_id))
+    , where (scan_bitmap_allocator<std::uint32_t> (heap_id))
+    , start (scan_bitmap_allocator<std::uint32_t> (heap_id))
+    , order (scan_bitmap_allocator<std::uint16_t> (heap_id))
+    , tfile (nullptr) {}
+  /* empty chains, and all the memory that add () and write () fill: neither allocates, a page may be fixed there */
+  void reset (std::uint32_t n_chains)
+  {
+    chain.assign (n_chains, scan_bitmap_chain { VPID_INITIALIZER, VPID_INITIALIZER, 0, 0 });
+    batch.reserve (SCAN_BITMAP_BATCH);
+    where.reserve (SCAN_BITMAP_BATCH);
+    start.reserve (n_chains + 1);
+    order.reserve (SCAN_BITMAP_BATCH);
+  }
 };
 struct scan_bitmap_worker
 {
   scan_bitmap_table tbl;       /* index step */
   bool switched;          /* tbl was full once: it holds the first partition's first part only */
   scan_bitmap_writer rec;      /* index step: a chain a partition */
-  std::vector<std::uint32_t> tbl_start;	/* by partition: where its entries of tbl begin in tbl_order */
-  std::vector<std::uint16_t> tbl_order;	/* tbl\'s entries grouped by partition, once the index step is over */
+  scan_bitmap_vector<std::uint32_t> tbl_start;	/* by partition: where its entries of tbl begin in tbl_order */
+  scan_bitmap_vector<std::uint16_t> tbl_order;	/* tbl\'s entries grouped by partition, once the index step is over */
   QFILE_LIST_ID *over;    /* OIDs whose slot is beyond the width */
   bool over_closed;		/* the index step ended and closed it: this worker does not touch it again */
   bool scans_over;		/* heap step: this worker reads the merged list */
   scan_bitmap_table heap_tbl;  /* heap step: the partition, or the part of it, being read */
   scan_bitmap_writer sub;      /* heap step: the parts of a partition wider than a table */
-  std::vector<std::uint32_t> order;       /* heap step: heap_tbl's entries by page */
+  scan_bitmap_vector<std::uint32_t> order;       /* heap step: heap_tbl's entries by page */
   std::mutex share_mutex;	/* heap step: heap_tbl and order while other workers take pages of them, and: */
   size_t share_next;		/* the place in order of the next page nobody took */
   size_t share_n;		/* the pages on offer; 0 while the table is loaded again */
-  scan_bitmap_worker () : switched (false), over (nullptr), over_closed (false), scans_over (false), share_next (0),
-    share_n (0) {}
+  explicit scan_bitmap_worker (HL_HEAPID heap_id)
+    : switched (false)
+    , rec (heap_id)
+    , tbl_start (scan_bitmap_allocator<std::uint32_t> (heap_id))
+    , tbl_order (scan_bitmap_allocator<std::uint16_t> (heap_id))
+    , over (nullptr)
+    , over_closed (false)
+    , scans_over (false)
+    , sub (heap_id)
+    , order (scan_bitmap_allocator<std::uint32_t> (heap_id))
+    , share_next (0)
+    , share_n (0) {}
 };
 
 
@@ -1194,7 +1275,9 @@ class scan_bitmap_marks
 
     bool m_bm_on = false;
     QUERY_ID m_bm_query_id = NULL_QUERY_ID;
-    std::vector<FILE_PARTIAL_SECTOR> m_bm_sectors;	/* the heap's sectors when the scan started, by volume and sector */
+    struct rtmem_query_ctx *m_bm_qctx = nullptr;
+    /* the heap's sectors when the scan started, by volume and sector */
+    scan_bitmap_vector<FILE_PARTIAL_SECTOR> m_bm_sectors;
     std::uint32_t m_bm_nparts = 1;	/* partitions */
     std::uint32_t m_bm_nsub = 1;	/* parts of a partition; 1: a partition fits a table */
     std::uint32_t m_bm_first_unit_sectors = 0;	/* sectors of the first partition's first part */
@@ -1204,7 +1287,7 @@ class scan_bitmap_marks
     std::atomic<std::uint32_t> m_bm_next_part { 0 };
     std::atomic<int> m_bm_loaders { 0 };	/* workers that may still load a partition */
     std::once_flag m_bm_counted;
-    std::vector<std::uint32_t> m_bm_part_pages;	/* by partition: no more marked pages than this; a table's entries
+    scan_bitmap_vector<std::uint32_t> m_bm_part_pages;	/* by partition: no more marked pages than this; a table's entries
 						 * when it has records or is wider than a table */
     std::atomic<bool> m_bm_over_taken { false };
     QFILE_LIST_ID *m_bm_over_list = nullptr;	/* one of the workers' lists, holding them all */

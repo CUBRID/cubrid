@@ -48,6 +48,8 @@
 #include "qfile_tuple_layout.h"
 #include "query_hash_join.h"
 #include "query_hash_scan.h"
+#include "query_manager.h"
+#include "runtime_memory.h"
 #include "system_parameter.h"
 #include "thread_manager.hpp"
 #include "xasl.h"
@@ -64,6 +66,8 @@ struct hash_lookup_table
   struct hjoin_ht *hash_table;	/* copies of the list's tuples (hjoin_lookup_create ()); NULL: the lookups read the list
 				 * (a comparison or a value the table cannot take, or a list too large for memory) */
   bool has_null_key;		/* the list holds a NULL, a key the hash table leaves out */
+  rtmem_query_ctx_t *qctx;	/* holds the hash table's memory, attached while the table lives; NULL: no hash table was
+				 * tried */
 };
 
 /* the hash of a value: the comparisons and the values it takes */
@@ -240,7 +244,7 @@ hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value,
  * Reason:
  *   - The table is not in the thread's private heap: a parallel aptr worker may build it for a subquery whose XASL
  *     another thread clears, and a block of a thread's private heap is freed only by that thread. The table's hash
- *     table is allocated by malloc too (hjoin_lookup_create ()).
+ *     table is in the query's context, whose memory any thread of the query frees (hjoin_lookup_create ()).
  *   - A table spilled to a file, as a hash join spills its build, answers a lookup only after reading the file back:
  *     that costs more than reading the list for a few lookups.
  *   - A term's comparison stays for the execution, so the later lookups of a table without a hash table keep reading
@@ -281,6 +285,10 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
     }
 
   /* Step 3: the hash table */
+  table->qctx = qmgr_get_query_ctx (thread_p, list_id->query_id);
+  assert (table->qctx != NULL);
+  rtmem_qctx_attach (table->qctx);
+
   if (on_trace)
     {
       tsc_getticks (&start_tick);
@@ -362,7 +370,7 @@ hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_
       return error;
     }
 
-  table->hash_table = hjoin_lookup_create (list_id->tuple_cnt);
+  table->hash_table = hjoin_lookup_create (table->qctx, list_id->tuple_cnt);
   if (table->hash_table == NULL)
     {
       qfile_close_scan (thread_p, &list_scan);
@@ -436,6 +444,7 @@ hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table)
     {
       hjoin_lookup_destroy (table->hash_table);
     }
+  rtmem_qctx_detach (table->qctx);
   free_and_init (table);
 }
 
