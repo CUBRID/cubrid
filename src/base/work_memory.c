@@ -368,19 +368,13 @@ workmem_get_policy (void)
   return (workmem_policy_t) __atomic_load_n (&g_wm_cfg.policy, __ATOMIC_RELAXED);
 }
 
-/* The bytes the work areas may reserve in all.
- * MANUAL gives the configured size while the hard limit has room for it, then what is left, so that the operator spills
- * instead of taking the server over the limit. 1/4 of the limit is left for memory that cannot spill, the floors of the areas
- * too: from there on threads give back what they have free (RTMEM_GIVE_BACK_FROM), and are slowed a little later. */
+/* The bytes the work areas may reserve in all. 0 with MANUAL: each area gets the size of its parameter, whatever the others
+ * hold. What it uses counts toward the hard limit all the same: near it growth is slowed, over it a statement ends. */
 static inline size_t
 workmem_get_reservable_bytes (void)
 {
-  if (workmem_get_policy () == WORKMEM_POLICY_MANUAL)
-    {
-      size_t limit = rtmem_get_limit_bytes ();
-      return limit - limit / 4U;
-    }
-  return __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
+  return (workmem_get_policy () == WORKMEM_POLICY_MANUAL) ? 0U
+    : __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
 }
 
 /*
@@ -440,7 +434,6 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, bool reserve_a
   area->registered = true;
   area->growing = true;
 
-  bool manual = (workmem_get_policy () == WORKMEM_POLICY_MANUAL);
   size_t target = workmem_get_reservable_bytes ();
   if (!__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE))
     {
@@ -451,14 +444,14 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, bool reserve_a
   int64_t n_new = __atomic_fetch_add (&g_wm_grant.active_workareas, 1, __ATOMIC_SEQ_CST) + 1;
   if (target == 0)
     {
-      /* no limit now; counted, so that the area obeys one that is set while it grows */
+      /* counted, so that the area takes a share when the policy becomes AUTO while it grows */
       __atomic_store_n (&area->grant_bytes, op_max_bytes, __ATOMIC_RELEASE);
       area->counted = true;
       return op_max_bytes;
     }
   int64_t untunable = workmem_get_non_workarea_untunable_bytes ();
   size_t auto_target = (untunable >= 0 && target > (size_t) untunable) ? (target - (size_t) untunable) : 0;
-  size_t b = manual ? op_max_bytes : (auto_target > 0) ? (auto_target / (size_t) n_new) : floor_bytes;
+  size_t b = (auto_target > 0) ? (auto_target / (size_t) n_new) : floor_bytes;
   if (b < floor_bytes)
     {
       b = floor_bytes;
@@ -526,14 +519,13 @@ workmem_area_check_grant (workmem_area_t * area, size_t want_bytes)
     }
   size_t cur = __atomic_load_n (&area->grant_bytes, __ATOMIC_RELAXED);
   size_t reservable = workmem_get_reservable_bytes ();
-  if (!area->counted || area->fixed_grant || !area->growing || reservable == 0	/* no limit any more */
+  if (!area->counted || area->fixed_grant || !area->growing || reservable == 0	/* MANUAL */
       || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE))
     {
       return cur;
     }
 
-  size_t b = (workmem_get_policy () == WORKMEM_POLICY_MANUAL) ? SIZE_MAX
-    : __atomic_load_n (&g_wm_bound.global_bound, __ATOMIC_RELAXED);
+  size_t b = __atomic_load_n (&g_wm_bound.global_bound, __ATOMIC_RELAXED);
   if (__builtin_expect (cur > b, 0))
     {
       cur = workmem_area_lower_grant (area, MAX (b, area->floor_bytes));
