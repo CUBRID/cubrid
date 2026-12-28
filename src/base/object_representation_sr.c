@@ -1850,7 +1850,7 @@ or_install_btids_filter_pred (DB_SEQ * pred_seq, OR_INDEX * index)
 
   /* currently, element 2 from pred_seq is used only on client side */
 
-  filter_predicate = (OR_PREDICATE *) malloc (sizeof (OR_PREDICATE));
+  filter_predicate = (OR_PREDICATE *) calloc (1, sizeof (OR_PREDICATE));
   if (filter_predicate == NULL)
     {
       error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -4258,7 +4258,7 @@ or_install_btids_function_info (DB_SEQ * fi_seq, OR_INDEX * index)
     }
 
 
-  fi_info = (OR_FUNCTION_INDEX *) malloc (sizeof (OR_FUNCTION_INDEX));
+  fi_info = (OR_FUNCTION_INDEX *) calloc (1, sizeof (OR_FUNCTION_INDEX));
   if (fi_info == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_FUNCTION_INDEX));
