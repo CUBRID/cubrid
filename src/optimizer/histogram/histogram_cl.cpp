@@ -386,7 +386,8 @@ analyze_classes_multi_by_reservoir (THREAD_ENTRY *thread_p, const char *tbl_name
   int error =
 	  histogram_build_multi_by_reservoir_request (class_oid, n, attr_ids.data (), attr_types.data (),
 	      attr_unique.data (), max_number_of_buckets, 0, with_fullscan, sample_seed, null_freqs.data (),
-	      blobs.data (), blob_lens.data (), ndvs.data (), &total_rows, out_pages_seen, out_pages_kept);
+	      blobs.data (), blob_lens.data (), ndvs.data (), &total_rows, out_pages_seen, out_pages_kept,
+	      out_ndv_info);
   if (error != NO_ERROR)
     {
       for (int i = 0; i < n; i++)
@@ -1201,6 +1202,15 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
   int error = reader.reset (histogram_blob);
   if (error != NO_ERROR)
     {
+      return false;
+    }
+
+  if (reader.total_rows () > 0 && reader.null_frequency () < 1.0 && reader.mcv_count () == 0
+      && reader.bucket_count () == 0)
+    {
+      /* the column has non-null rows but the blob holds no value of them: every one was too long to be sampled
+       * (HISTOGRAM_MAX_SAMPLE_VALUE_BYTES). It tells nothing about the values, so the caller takes the estimate it
+       * takes for a column without a histogram. */
       return false;
     }
 

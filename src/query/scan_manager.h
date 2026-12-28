@@ -405,10 +405,8 @@ struct indx_gby_skip
 struct indx_scan_id
 {
   INDX_INFO *indx_info;		/* index information */
-  BTREE_TYPE bt_type;		/* index type */
   int bt_num_attrs;		/* num of attributes of the index key */
-  ATTR_ID *bt_attr_ids;		/* attr id array of the index key */
-  int *bt_attrs_prefix_length;	/* attr prefix length */
+  ATTR_ID *bt_attr_ids;		/* attr id array of the index key, indx_info's */
   ATTR_ID *vstr_ids;		/* attr id array of variable string */
   int num_vstr;			/* num of variable string attrs */
   BTREE_SCAN bt_scan;		/* index scan info. structure */
@@ -485,10 +483,8 @@ struct parallel_index_scan_id
 {
   /* mirror of INDX_SCAN_ID — keep in sync */
   INDX_INFO *indx_info;		/* index information */
-  BTREE_TYPE bt_type;		/* index type */
   int bt_num_attrs;		/* num of attributes of the index key */
-  ATTR_ID *bt_attr_ids;		/* attr id array of the index key */
-  int *bt_attrs_prefix_length;	/* attr prefix length */
+  ATTR_ID *bt_attr_ids;		/* attr id array of the index key, indx_info's */
   ATTR_ID *vstr_ids;		/* attr id array of variable string */
   int num_vstr;			/* num of variable string attrs */
   BTREE_SCAN bt_scan;		/* index scan info. structure */
@@ -720,14 +716,15 @@ struct scan_id_struct
   bool click_counter_scan;	/* a click counter's scan, which changes no row.  Kept across a partition switch. */
   SCAN_OPERATION_TYPE scan_op_type;	/* SELECT, DELETE, UPDATE */
 
-  int fixed;			/* if true, pages containing scan items in a group keep fixed */
+  bool fixed;			/* if true, pages containing scan items in a group keep fixed */
   bool cached_scan;		/* cached (copy-to-local-cache) scan activation; persists across partition reopens */
-  int grouped;			/* if true, the scan items are accessed group by group, instead of a whole single scan
+  bool grouped;			/* if true, the scan items are accessed group by group, instead of a whole single scan
 				 * from beginning to end. */
-  int qualified_block;		/* scan block has qualified items, initially set to true */
+  bool qualified_block;		/* scan block has qualified items, initially set to true */
+  bool single_fetched;		/* if true, first qualified scan item already fetched. */
+  bool null_fetched;		/* if true, null-padding scan item already fetched. used in outer join */
+  bool scan_immediately_stop;
   QPROC_SINGLE_FETCH single_fetch;	/* scan fetch mode */
-  int single_fetched;		/* if true, first qualified scan item already fetched. */
-  int null_fetched;		/* if true, null-padding scan item already fetched. used in outer join */
   QPROC_QUALIFICATION qualification;	/* see QPROC_QUALIFICATION; used for both input and output parameter */
   DB_VALUE *join_dbval;		/* A dbval from another table for simple JOIN terms. if set, and unbound, no rows can
 				 * match. row or end of scan will be returned with no actual SCAN. */
@@ -753,7 +750,6 @@ struct scan_id_struct
 
   SCAN_STATS scan_stats;
   SCAN_STATS *partition_stats;
-  bool scan_immediately_stop;
 };				/* Scan Identifier */
 
 #define SCAN_IS_INDEX_COVERED(iscan_id_p) \
@@ -791,6 +787,10 @@ extern int scan_open_class_attr_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id
 				      PRED_EXPR * pr, regu_variable_list_node * regu_list_rest, int num_attrs_pred,
 				      ATTR_ID * attrids_pred, HEAP_CACHE_ATTRINFO * cache_pred, int num_attrs_rest,
 				      ATTR_ID * attrids_rest, HEAP_CACHE_ATTRINFO * cache_rest);
+extern void scan_init_closed_index_scan (SCAN_ID * scan_id, bool mvcc_select_lock_needed, bool upddel_target_scan,
+					 bool click_counter_scan, SCAN_OPERATION_TYPE scan_op_type, int fixed,
+					 int grouped, QPROC_SINGLE_FETCH single_fetch, DB_VALUE * join_dbval,
+					 val_list_node * val_list, VAL_DESCR * vd, bool iscan_oid_order);
 extern int scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				 /* fields of SCAN_ID */
 				 bool mvcc_select_lock_needed, bool upddel_target_scan,

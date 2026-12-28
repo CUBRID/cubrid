@@ -15,30 +15,42 @@
 #
 #
 
-set (TEST_LOG_RECOVERY_SOURCES
-  test_no_logging_index_judgment.cpp
+# Project to test the completeness gate of the evaluation properties of operators and functions.
+#
+#
+
+set (TEST_EVAL_PROP_SOURCES
+  test_eval_prop_main.cpp
   )
 
-add_executable(test_log_recovery
-  ${TEST_LOG_RECOVERY_SOURCES}
+SET_SOURCE_FILES_PROPERTIES(
+  ${TEST_EVAL_PROP_SOURCES}
+  PROPERTIES LANGUAGE CXX
   )
 
-target_compile_definitions(test_log_recovery PRIVATE
-  SA_MODE
+add_executable(test_eval_prop
+  ${TEST_EVAL_PROP_SOURCES}
+  )
+
+target_compile_definitions(test_eval_prop PRIVATE
   ${COMMON_DEFS}
+  SA_MODE
   )
 
-target_include_directories(test_log_recovery PRIVATE
+target_include_directories(test_eval_prop PRIVATE
   ${TEST_INCLUDES}
   )
 
-target_link_libraries(test_log_recovery PRIVATE
-  cubridsa
-  )
+if(UNIX)
+  target_link_libraries(test_eval_prop PRIVATE
+    cubridsa
+    )
+else()
+  message( SEND_ERROR "Evaluation-properties unit testing is unix only")
+endif ()
 
-add_dependencies(test_log_recovery
+add_dependencies(test_eval_prop
   ${CATCH2_TARGET}
-  ${EP_TARGETS}
   )
 
-add_test (NAME test_log_recovery COMMAND test_log_recovery)
+add_test(NAME test_eval_prop COMMAND test_eval_prop)

@@ -290,7 +290,9 @@ elo_copy (DB_ELO * elo, DB_ELO * dest)
 		ret = er_errid ();
 		goto error_return;
 	      }
-	    ret = lob_locator_drop (elo->locator);
+	    /* Bind the deleted locator again. The transaction keeps the deletion when a rollback can undo this
+	     * binding alone. */
+	    ret = lob_locator_change_state (elo->locator, NULL, LOB_PERMANENT_CREATED);
 	    if (ret != NO_ERROR)
 	      {
 		goto error_return;
@@ -435,7 +437,9 @@ elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo)
 		ret = er_errid ();
 		goto error_return;
 	      }
-	    ret = lob_locator_drop (src_elo->locator);
+	    /* Bind the deleted locator again. The transaction keeps the deletion when a rollback can undo this
+	     * binding alone. */
+	    ret = lob_locator_change_state (src_elo->locator, NULL, LOB_PERMANENT_CREATED);
 	    if (ret != NO_ERROR)
 	      {
 		goto error_return;

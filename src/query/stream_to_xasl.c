@@ -2410,6 +2410,7 @@ stx_build_xasl_header (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE_HEADER * xa
 static char *
 stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
 {
+  int flag_value;
   xasl->limit_compare = NULL;
   int offset;
   int tmp, i;
@@ -2622,7 +2623,8 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
 	}
     }
 
-  ptr = or_unpack_int (ptr, &xasl->is_single_tuple);
+  ptr = or_unpack_int (ptr, &flag_value);
+  xasl->is_single_tuple = (flag_value != 0);
 
   /* owning predicate-operand regu of an uncorrelated scalar subquery (offset 0 = none);
    * offset-dedup aliasing restores the exact predicate regu. */
@@ -3582,6 +3584,7 @@ stx_build_fetch_proc (THREAD_ENTRY * thread_p, char *ptr, FETCH_PROC_NODE * obj_
 static char *
 stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NODE * stx_build_list_proc)
 {
+  int flag_value;
   int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -3733,7 +3736,8 @@ stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NOD
       assert (stx_build_list_proc->g_grbynum_val->need_clear == false);
     }
 
-  ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_hash_eligible);
+  ptr = or_unpack_int (ptr, &flag_value);
+  stx_build_list_proc->g_hash_eligible = (flag_value != 0);
   stx_build_list_proc->agg_hash_context =
     (AGGREGATE_HASH_CONTEXT *) stx_alloc_struct (thread_p, sizeof (*stx_build_list_proc->agg_hash_context));
   std::memset (stx_build_list_proc->agg_hash_context, 0, sizeof (*stx_build_list_proc->agg_hash_context));
@@ -3810,7 +3814,8 @@ stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NOD
 
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_func_count);
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_grbynum_flag);
-  ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_with_rollup);
+  ptr = or_unpack_int (ptr, &flag_value);
+  stx_build_list_proc->g_with_rollup = (flag_value != 0);
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
@@ -3997,6 +4002,7 @@ stx_attach_agg_prog_image (THREAD_ENTRY * thread_p, int offset, AGGREGATE_TYPE *
 static char *
 stx_build_buildvalue_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDVALUE_PROC_NODE * stx_build_value_proc)
 {
+  int flag_value;
   int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -4067,7 +4073,8 @@ stx_build_buildvalue_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDVALUE_PROC_N
 	}
     }
 
-  ptr = or_unpack_int (ptr, &stx_build_value_proc->is_always_false);
+  ptr = or_unpack_int (ptr, &flag_value);
+  stx_build_value_proc->is_always_false = (flag_value != 0);
 
   /* the copy of the last aggregated row lives with one execution (qexec_keep_last_row ()) */
   stx_build_value_proc->last_row = NULL;
@@ -4824,6 +4831,7 @@ stx_restore_odku_info (THREAD_ENTRY * thread_p, char *ptr)
 static char *
 stx_build_update_proc (THREAD_ENTRY * thread_p, char *ptr, UPDATE_PROC_NODE * update_info)
 {
+  int flag_value;
   int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -4880,8 +4888,10 @@ stx_build_update_proc (THREAD_ENTRY * thread_p, char *ptr, UPDATE_PROC_NODE * up
     }
 
   ptr = or_unpack_int (ptr, &update_info->wait_msecs);
-  ptr = or_unpack_int (ptr, &update_info->no_logging);
-  ptr = or_unpack_int (ptr, &update_info->no_supplemental_log);
+  ptr = or_unpack_int (ptr, &flag_value);
+  update_info->no_logging = (flag_value != 0);
+  ptr = or_unpack_int (ptr, &flag_value);
+  update_info->no_supplemental_log = (flag_value != 0);
   ptr = or_unpack_int (ptr, &update_info->num_orderby_keys);
 
   /* restore MVCC condition reevaluation data */
@@ -5000,6 +5010,7 @@ error:
 static char *
 stx_build_insert_proc (THREAD_ENTRY * thread_p, char *ptr, INSERT_PROC_NODE * insert_info)
 {
+  int flag_value;
   int offset;
   int i;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
@@ -5055,10 +5066,13 @@ stx_build_insert_proc (THREAD_ENTRY * thread_p, char *ptr, INSERT_PROC_NODE * in
 	}
     }
 
-  ptr = or_unpack_int (ptr, &insert_info->has_uniques);
+  ptr = or_unpack_int (ptr, &flag_value);
+  insert_info->has_uniques = (flag_value != 0);
   ptr = or_unpack_int (ptr, &insert_info->wait_msecs);
-  ptr = or_unpack_int (ptr, &insert_info->no_logging);
-  ptr = or_unpack_int (ptr, &insert_info->do_replace);
+  ptr = or_unpack_int (ptr, &flag_value);
+  insert_info->no_logging = (flag_value != 0);
+  ptr = or_unpack_int (ptr, &flag_value);
+  insert_info->do_replace = (flag_value != 0);
   ptr = or_unpack_int (ptr, &insert_info->pruning_type);
 
   ptr = or_unpack_int (ptr, &offset);
@@ -5185,21 +5199,54 @@ stx_build_insert_proc (THREAD_ENTRY * thread_p, char *ptr, INSERT_PROC_NODE * in
 	  return NULL;
 	}
     }
-  ptr = or_unpack_int (ptr, &offset);
-  insert_info->default_types = NULL;
-  if (offset != 0 && insert_info->num_default_expr > 0)
-    {
-      insert_info->default_types =
-	stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], insert_info->num_default_expr);
-      if (insert_info->default_types == NULL)
-	{
-	  return NULL;
-	}
-    }
   /* planned with the node's value list (stx_plan_insert_assignments) */
   insert_info->value_types = NULL;
   insert_info->convs = NULL;
-  insert_info->default_convs = NULL;
+
+  ptr = or_unpack_int (ptr, &insert_info->num_default_slots);
+  if (insert_info->num_default_slots == 0)
+    {
+      insert_info->default_slots = NULL;
+    }
+  else
+    {
+      insert_info->default_slots =
+	(INSERT_DEFAULT_SLOT *) stx_alloc_struct (thread_p,
+						  sizeof (INSERT_DEFAULT_SLOT) * insert_info->num_default_slots);
+      if (insert_info->default_slots == NULL)
+	{
+	  goto error;
+	}
+      for (i = 0; i < insert_info->num_default_slots; i++)
+	{
+	  int volatility;
+
+	  ptr = or_unpack_int (ptr, &insert_info->default_slots[i].att_index);
+	  ptr = or_unpack_int (ptr, &volatility);
+	  insert_info->default_slots[i].volatility = (PT_VOLATILITY) volatility;
+	  ptr = or_unpack_int (ptr, &offset);
+	  insert_info->default_slots[i].expr =
+	    stx_restore_regu_variable (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+	  if (insert_info->default_slots[i].expr == NULL)
+	    {
+	      return NULL;
+	    }
+	  ptr = or_unpack_int (ptr, &offset);
+	  if (offset == 0)
+	    {
+	      insert_info->default_slots[i].value = NULL;
+	    }
+	  else
+	    {
+	      insert_info->default_slots[i].value =
+		stx_restore_db_value (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+	      if (insert_info->default_slots[i].value == NULL)
+		{
+		  return NULL;
+		}
+	    }
+	}
+    }
 
   return ptr;
 
@@ -5305,9 +5352,8 @@ stx_plan_update_assignments (XASL_NODE * xasl, bool has_delete)
 
 /*
  * stx_plan_insert_assignments () - CBRD-27583: an INSERT's converters of each value into its attribute's
- *   domain: a default value comes in the attribute's domain, a row of values from its regus, a SELECT's (and a
- *   MERGE's) from the slots of the node's value list its scan fills; and each default's, from the type XASL
- *   generation decided it is made in, into its attribute's domain
+ *   domain: a default comes in the attribute's domain (a DEFAULT slot casts its value into it), a row of values
+ *   from its regus, a SELECT's (and a MERGE's) from the slots of the node's value list its scan fills
  *   return: NO_ERROR, or ER_FAILED out of memory
  */
 static int
@@ -5327,21 +5373,6 @@ stx_plan_insert_assignments (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
     {
       stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
-    }
-  if (insert->default_types != NULL)
-    {
-      insert->default_convs =
-	(TP_VALUE_CONVERTER *) stx_alloc_struct (thread_p, sizeof (TP_VALUE_CONVERTER) * insert->num_default_expr);
-      if (insert->default_convs == NULL)
-	{
-	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
-	  return ER_FAILED;
-	}
-      for (int k = 0; k < insert->num_default_expr; k++)
-	{
-	  insert->default_convs[k] =
-	    tp_value_find_converter ((DB_TYPE) insert->default_types[k], insert->att_domains[k], DOMAIN_CONVERT_ASSIGN);
-	}
     }
   for (int r = 0; r < rows; r++)
     {
@@ -6715,6 +6746,7 @@ stx_build_key_compares (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_inf
 static char *
 stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
 {
+  int flag_value;
   int tmp, offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -6731,25 +6763,45 @@ stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
       return NULL;
     }
 
-  ptr = or_unpack_int (ptr, &indx_info->orderby_desc);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->orderby_desc = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->groupby_desc);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->groupby_desc = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->use_desc_index);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->use_desc_index = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->orderby_skip);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->orderby_skip = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->groupby_skip);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->groupby_skip = (flag_value != 0);
 
   ptr = or_unpack_int (ptr, &indx_info->analytic_sort_cols);
 
   ptr = or_unpack_int (ptr, &indx_info->analytic_desc_cols);
 
-  ptr = or_unpack_int (ptr, &indx_info->use_iss);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->use_iss = (flag_value != 0);
 
   ptr = or_unpack_int (ptr, &indx_info->ils_prefix_len);
 
   ptr = or_unpack_int (ptr, &indx_info->func_idx_col_id);
+
+  ptr = or_unpack_int (ptr, &indx_info->num_key_attrs);
+
+  ptr = or_unpack_int (ptr, &offset);
+  indx_info->key_attr_ids =
+    stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], indx_info->num_key_attrs);
+  if (indx_info->key_attr_ids == NULL)
+    {
+      return NULL;
+    }
+
+  ptr = or_unpack_int (ptr, &indx_info->key_prefix_length);
+
+  BTID_SET_NULL (&indx_info->root_info.btid);
 
   /* the B-tree's key domain */
   ptr = stx_unpack_domain (thread_p, ptr, &indx_info->key_type);
@@ -8230,6 +8282,7 @@ stx_build_aggregate_type (THREAD_ENTRY * thread_p, char *ptr, AGGREGATE_TYPE * a
   assert (ptr != NULL && aggregate != NULL);
 
   /* server-side runtime state, never part of the stream */
+  aggregate->is_answered = false;
   aggregate->distinct_mem = false;
   aggregate->distinct_listed = false;
   aggregate->distinct_cnt = 0;
@@ -8499,6 +8552,8 @@ stx_build_sp_type (THREAD_ENTRY * thread_p, char *ptr, SP_TYPE * sp)
 	  return NULL;
 	}
     }
+
+  ptr = or_unpack_int (ptr, &sp->num_default_args);
 
   return ptr;
 }

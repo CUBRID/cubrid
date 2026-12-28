@@ -24,6 +24,7 @@
 
 #include "critical_section.h"  // for INF_WAIT
 #include "critical_section_tracker.hpp"
+#include "customheaps.h"
 #include "error_manager.h"
 #include "fault_injection.h"
 #include "list_file.h"
@@ -206,8 +207,6 @@ namespace cubthread
 	assert (false);
       }
 
-    private_heap_id = db_create_private_heap ();
-
     struct timeval t;
     gettimeofday (&t, NULL);
     rand_seed = (unsigned int) t.tv_usec;
@@ -234,6 +233,14 @@ namespace cubthread
 #if !defined (NDEBUG)
     fi_thread_init (this);
 #endif /* DEBUG */
+  }
+
+  // area: LEA_HEAP_BASE_SIZE bytes for the heap that outlive the entry, or NULL to allocate them
+  void
+  entry::create_private_heap (void *area)
+  {
+    assert (private_heap_id == 0);
+    private_heap_id = area != NULL ? hl_register_lea_heap_in (area) : db_create_private_heap ();
   }
 
   entry::~entry (void)
