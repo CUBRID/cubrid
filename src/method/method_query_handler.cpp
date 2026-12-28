@@ -386,13 +386,13 @@ namespace cubmethod
   }
 
   int
-  query_handler::prepare_compile (const std::string &sql)
+  query_handler::prepare_compile (const std::string &sql, bool strings_have_no_escapes)
   {
     int level;
     qo_get_optimization_param (&level, QO_PARAM_LEVEL);
     qo_set_optimization_param (NULL, QO_PARAM_LEVEL, 2);
 
-    int error = prepare (sql, PREPARE_STATIC_SQL);
+    int error = prepare (sql, PREPARE_STATIC_SQL | (strings_have_no_escapes ? PREPARE_STRINGS_HAVE_NO_ESCAPES : 0));
 
     // restore
     qo_set_optimization_param (NULL, QO_PARAM_LEVEL, level);
@@ -995,6 +995,11 @@ namespace cubmethod
     if (flag & PREPARE_IN_ONLY_BIND)
       {
 	g_open_buffer_control_flags |= PARSER_FOR_IN_ONLY_BIND;
+      }
+
+    if (flag & PREPARE_STRINGS_HAVE_NO_ESCAPES)
+      {
+	g_open_buffer_control_flags |= PARSER_STRINGS_HAVE_NO_ESCAPES;
       }
 
     db_init_lexer_lineno();

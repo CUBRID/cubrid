@@ -68,6 +68,7 @@
 #include "string_buffer.hpp"
 #include "db_value_printer.hpp"
 #include "execute_statement.h"
+#include "method_callback.hpp"
 #include "execute_schema.h"
 #include "base64.h"
 #include "sp_context_rules.hpp"
@@ -1332,6 +1333,30 @@ jsp_default_value_string (PARSER_CONTEXT *parser, PT_NODE *node, bool &is_null, 
 }
 
 /*
+ * compile_plcsql_source
+ *   return: error code of the request
+ *   request(in): the PL/CSQL source
+ *   strings_have_no_escapes(in): how the statement that has the source was read
+ *   response(out): result of the compiler
+ *
+ * Note: The compiler asks this client back about the static SQL of the source, which is read as the statement was.
+ */
+
+static int
+compile_plcsql_source (const PLCSQL_COMPILE_REQUEST &request, bool strings_have_no_escapes,
+		       PLCSQL_COMPILE_RESPONSE &response)
+{
+  cubmethod::callback_handler *handler = cubmethod::get_callback_handler ();
+  int err;
+
+  handler->set_static_sql_has_no_escapes (strings_have_no_escapes);
+  err = plcsql_transfer_file (request, response);
+  handler->set_static_sql_has_no_escapes (false);
+
+  return err;
+}
+
+/*
  * jsp_create_stored_procedure
  *   return: if failed return error code else execute jsp_add_stored_procedure
  *           function
@@ -1351,12 +1376,13 @@ jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
  * jsp_create_system_generated_procedure
  *   return: if failed return error code else NO_ERROR
  *   create_sql(in): a CREATE PROCEDURE statement
+ *   strings_have_no_escapes(in): a backslash in a string literal is an ordinary character
  *
  * Note: The procedure is marked as system generated, so users cannot see, alter or drop it.
  */
 
 int
-jsp_create_system_generated_procedure (const char *create_sql)
+jsp_create_system_generated_procedure (const char *create_sql, bool strings_have_no_escapes)
 {
   PARSER_CONTEXT *parser;
   PT_NODE **statements;
@@ -1372,7 +1398,7 @@ jsp_create_system_generated_procedure (const char *create_sql)
       return err;
     }
 
-  statements = parser_parse_string_with_escapes (parser, create_sql, false);
+  statements = parser_parse_string_with_escapes (parser, create_sql, strings_have_no_escapes);
   if (statements == NULL || pt_has_error (parser))
     {
       pt_report_to_ersys (parser, PT_SYNTAX);
@@ -1429,6 +1455,7 @@ jsp_drop_system_generated_procedure (const char *name)
  *   owner_name(in): name of the owner
  *   names(in): the correlation names
  *   n_names(in): number of the names
+ *   strings_have_no_escapes(in): a backslash in a string literal is an ordinary character
  *   uses(out): the fields of the names that the block reads
  *
  * Note: The statement is only compiled up to the type check. No procedure is created.
@@ -1438,7 +1465,7 @@ jsp_drop_system_generated_procedure (const char *name)
 
 int
 jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_name, const char **names, int n_names,
-			 std::vector<cubpl::plcsql_correlation_use> &uses)
+			 bool strings_have_no_escapes, std::vector<cubpl::plcsql_correlation_use> &uses)
 {
   PLCSQL_COMPILE_REQUEST compile_request;
   PLCSQL_COMPILE_RESPONSE compile_response;
@@ -1457,7 +1484,7 @@ jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_nam
 
   // checked with the rights of the owner, as a PL/CSQL procedure is compiled
   au_perform_push_user (owner);
-  err = plcsql_transfer_file (compile_request, compile_response);
+  err = compile_plcsql_source (compile_request, strings_have_no_escapes, compile_response);
   au_perform_pop_user ();
 
   if (err != NO_ERROR || compile_response.err_code != NO_ERROR)
@@ -1660,7 +1687,7 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
 
       // TODO: Only the owner's rights is supported for PL/CSQL
       au_perform_push_user (sp_info.owner);
-      err = plcsql_transfer_file (compile_request, compile_response);
+      err = compile_plcsql_source (compile_request, parser->flag.strings_have_no_escapes, compile_response);
       au_perform_pop_user ();
 
       if (err == NO_ERROR && compile_response.err_code == NO_ERROR)

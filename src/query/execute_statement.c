@@ -8229,7 +8229,8 @@ create_trigger_block_procedure (PARSER_CONTEXT * parser, const char *trigger_nam
 	  return error;
 	}
 
-      error = jsp_check_trigger_block (check_sql, owner, downcase_owner_name, candidates, n_candidates, uses);
+      error = jsp_check_trigger_block (check_sql, owner, downcase_owner_name, candidates, n_candidates,
+				       parser->flag.strings_have_no_escapes, uses);
       if (error != NO_ERROR)
 	{
 	  free_and_init (columns);
@@ -8291,7 +8292,7 @@ create_trigger_block_procedure (PARSER_CONTEXT * parser, const char *trigger_nam
       return error;
     }
 
-  error = jsp_create_system_generated_procedure (create_sql);
+  error = jsp_create_system_generated_procedure (create_sql, parser->flag.strings_have_no_escapes);
   if (error != NO_ERROR)
     {
       return report_block_procedure_error (parser, trigger_name, error);

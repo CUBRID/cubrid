@@ -49,7 +49,8 @@ namespace cubmethod
     PREPARE_XASL_CACHE_PINNED = 0x10,
     PREPARE_IN_ONLY_BIND = 0x20, /* custom for method_callback, EXECUTE IMMEDIATE binds IN only */
     PREPARE_CALL = 0x40,
-    PREPARE_STATIC_SQL = 0x80 /* custom for method_callback, used by PL/CSQL compiler */
+    PREPARE_STATIC_SQL = 0x80, /* custom for method_callback, used by PL/CSQL compiler */
+    PREPARE_STRINGS_HAVE_NO_ESCAPES = 0x100 /* custom for method_callback, with PREPARE_STATIC_SQL */
   };
 
   enum EXEC_FLAG
@@ -84,7 +85,7 @@ namespace cubmethod
       int prepare (std::string sql, int flag, DB_SESSION *kept = NULL);
       int prepare_retry ();
       int prepare_in_new_session (int flag);
-      int prepare_compile (const std::string &sql);
+      int prepare_compile (const std::string &sql, bool strings_have_no_escapes);
 
       int execute (const execute_request &request);
       get_generated_keys_info generated_keys ();

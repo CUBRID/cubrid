@@ -91,6 +91,13 @@ namespace cubmethod
 
       std::queue <cubmem::extensible_block> &get_data_queue ();
 
+      /* how the static SQL of the PL/CSQL source being compiled is read: a backslash in its string literals is an
+       * ordinary character whatever no_backslash_escapes is, as in the CREATE statement that has the source */
+      void set_static_sql_has_no_escapes (bool has_no_escapes)
+      {
+	m_static_sql_has_no_escapes = has_no_escapes;
+      }
+
     private:
       /* handle related to query */
       int end_transaction (packing_unpacker &unpacker);
@@ -122,6 +129,7 @@ namespace cubmethod
       std::unordered_map <uint64_t, int> m_qid_handler_map;
 
       error_context m_error_ctx;
+      bool m_static_sql_has_no_escapes = false;
 
       std::vector<query_handler *> m_query_handlers;
       oid_handler *m_oid_handler;

@@ -53,9 +53,10 @@ namespace cubpl
 }
 
 extern int jsp_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * statement);
-extern int jsp_create_system_generated_procedure (const char *create_sql);
+extern int jsp_create_system_generated_procedure (const char *create_sql, bool strings_have_no_escapes);
 extern int jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_name, const char **names,
-				    int n_names, std::vector < cubpl::plcsql_correlation_use > &uses);
+				    int n_names, bool strings_have_no_escapes,
+				    std::vector < cubpl::plcsql_correlation_use > &uses);
 extern int jsp_drop_system_generated_procedure (const char *name);
 extern int jsp_alter_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int alter_stored_procedure_code (PARSER_CONTEXT * parser, MOP sp_mop, const char *name, const char *owner_str,
