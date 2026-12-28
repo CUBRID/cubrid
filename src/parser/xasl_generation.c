@@ -23234,6 +23234,29 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 		}
 	    }
 
+	  if (XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT) || XASL_IS_FLAGED (xasl, XASL_ANALYTIC_SKIP_SORT))
+	    {
+	      /* the scan evaluates a_scan_regu_list before it writes a row (qexec_analytic_eval_in_processing ()): write the
+	       * values fetched there, an item evaluated again takes another NEXT_VALUE or calls its stored function twice */
+	      REGU_VARIABLE_LIST scan = buildlist->a_scan_regu_list;
+	      for (REGU_VARIABLE_LIST out = buildlist->a_outptr_list_ex->valptrp; out != NULL && scan != NULL;
+		   out = out->next, scan = scan->next)
+		{
+		  if (out->value.type != TYPE_INARITH && out->value.type != TYPE_FUNC && out->value.type != TYPE_SP)
+		    {
+		      continue;
+		    }
+		  if (out->value.type == TYPE_INARITH
+		      && (out->value.value.arithptr->opcode == T_INCR || out->value.value.arithptr->opcode == T_DECR))
+		    {
+		      /* selected_upd_list reads the expression itself */
+		      continue;
+		    }
+		  out->value.type = TYPE_CONSTANT;
+		  out->value.value.dbvalptr = scan->value.vfetch_to;
+		}
+	    }
+
 	  /* substitute references of analytic arguments */
 	  for (node = select_list_ex; node; node = node->next)
 	    {

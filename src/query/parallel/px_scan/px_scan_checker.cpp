@@ -1474,6 +1474,11 @@ namespace parallel_scan
       {
 	result |= check<true> (arg->outptr_list->valptrp);
       }
+    if (arg->type == BUILDLIST_PROC)
+      {
+	/* outptr_list only reads the values of these when the sort of the analytic functions is skipped */
+	result |= check<true> (arg->proc.buildlist.a_scan_regu_list);
+      }
     if (arg->ordby_post_outptr_list)
       {
 	/* CBRD-28839: the output items evaluated after the sort */
