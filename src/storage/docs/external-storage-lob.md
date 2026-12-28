@@ -46,15 +46,17 @@ Declared in `es.h`:
 - `es_delete_file()`
 - `es_delete_file_if_exists()`
 - `es_copy_file()`, `es_copy_file_with_prefix()`
-- `es_rename_file()`, `es_move_file_with_prefix()`
+- `es_rename_file()`, `es_move_file()`, `es_move_file_with_prefix()`
 - `es_get_file_size()`
 
 These functions dispatch by URI/backend and mode. Preserve URI buffer size assumptions: `ES_URI` is bounded by
 `ES_MAX_URI_LEN`.
 
 `es_create_file()` selects the initialized backend; `es_copy_file()` requires the source type to match that backend.
-`es_copy_file_with_prefix()` and `es_move_file_with_prefix()` support only `ES_POSIX` in server/SA mode. CS calls return
-`ER_FAILED`. See the dispatch and mode guards in [es.c](../es.c).
+`es_copy_file_with_prefix()`, `es_move_file()`, and `es_move_file_with_prefix()` support only `ES_POSIX` in server/SA
+mode. CS calls return `ER_FAILED`. `es_rename_file()` and `es_move_file_with_prefix()` make a new name;
+`es_move_file()` moves a file to a given name, as a savepoint rollback needs. See the dispatch and mode guards in
+[es.c](../es.c).
 
 ## POSIX Backend
 
@@ -65,12 +67,20 @@ Start at:
 - `xes_posix_write_file()`, `xes_posix_read_file()`
 - `xes_posix_delete_file()`, `xes_posix_delete_file_if_exists()`
 - `xes_posix_copy_file()`, `xes_posix_copy_file_with_prefix()`
-- `xes_posix_rename_file()`, `xes_posix_move_file_with_prefix()`
+- `xes_posix_rename_file()`, `xes_posix_move_file()`, `xes_posix_move_file_with_prefix()`
 - `xes_posix_get_file_size()`
 - `es_local_read_file()`, `es_local_get_file_size()`
 
 POSIX paths use generated names, hashed directory components, absolute-path conversion, and platform-specific open flags.
 Check path length and directory-creation error paths carefully.
+
+Directories under the LOB base path, named in [es_posix.h](../es_posix.h):
+
+| Path | Content |
+|------|---------|
+| `ces_temp_NNN/ces_temp.<key>` | New files. Server start and shutdown remove these directories. |
+| `<h>_<v>_<f>_<attr>/ces_NNN/<meta>.<key>` | Files of one table attribute. |
+| `ces_NNN/<meta>.<key>` | Permanent files outside a table directory, such as those of 11.4 and older. Neither a restart nor DROP TABLE removes them. |
 
 ## OWFS Backend
 

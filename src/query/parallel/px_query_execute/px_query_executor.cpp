@@ -21,6 +21,7 @@
 
 #include "px_query_executor.hpp"
 #include "error_manager.h"
+#include "lock_manager.h"		/* lock_group_has_open_section, lock_group_clear_interrupt */
 #include "xasl.h"
 #include "xasl_cache.h"
 #include "xasl_iteration.hpp"
@@ -40,6 +41,7 @@ namespace parallel_query_execute
   query_executor::query_executor (THREAD_ENTRY *root_thread_p, worker_manager *worker_manager_p, int parallelism,
 				  int estimated_jobs, bool on_trace, xasl_state *xasl_state)
     :m_root_thread_p (root_thread_p),
+     m_rtmem_account (rtmem_heap_get_account (root_thread_p->private_heap_id)),
      m_worker_manager_p (worker_manager_p),
      m_job_execution_queue (new queue (estimated_jobs)),
      m_wake_event_p (new wake_event ()),
@@ -57,13 +59,14 @@ namespace parallel_query_execute
      m_ran_after_workers (false),
      m_cleared_px_error_interrupt (false)
   {
-    assert (m_xasl_state != nullptr);
+    /* m_xasl_state is NULL when it could not be copied: make_parallel_query_executor_recursively () looks at it */
     m_stats = {{0, 0}, 0, 0, 0};
     m_join_context.set_wake_event (m_wake_event_p);
   }
 
   query_executor::query_executor (query_executor *parent_executor_p)
     :m_root_thread_p (parent_executor_p->m_root_thread_p),
+     m_rtmem_account (parent_executor_p->m_rtmem_account),
      m_worker_manager_p (parent_executor_p->m_worker_manager_p),
      m_job_execution_queue (parent_executor_p->m_job_execution_queue),
      m_wake_event_p (parent_executor_p->m_wake_event_p),
@@ -81,7 +84,6 @@ namespace parallel_query_execute
      m_ran_after_workers (false),
      m_cleared_px_error_interrupt (false)
   {
-    assert (m_xasl_state != nullptr);
     m_stats = {{0, 0}, 0, 0, 0};
     m_join_context.set_wake_event (m_wake_event_p);
   }
@@ -103,10 +105,8 @@ namespace parallel_query_execute
 		|| code == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD))
 	  {
 	    /* a CTE or late child executor raised a px-internal error without the root's run_jobs () clearing
-	     * the tran/pl_session interrupt. One call clears it, as in step 6 of run_jobs (): past the query
-	     * timeout a loop until logtb_is_interrupted_tran () answers false does not end (CBRD-28503). */
-	    bool continue_checking = false;
-	    (void) logtb_is_interrupted_tran (m_root_thread_p, true, &continue_checking, m_root_thread_p->tran_index);
+	     * the tran/pl_session interrupt: clear it, as in step 6 of run_jobs () */
+	    lock_group_clear_interrupt (m_root_thread_p, m_root_thread_p->tran_index);
 	    session_clear_pl_session_interrupt (m_root_thread_p);
 	  }
 	m_job_execution_queue->push_last();
@@ -168,8 +168,8 @@ namespace parallel_query_execute
     /* 2. if no task is running, create a new task */
     if (!*m_is_task_running_p)
       {
-	task *new_task = new task (m_root_thread_p, m_job_execution_queue, m_wake_event_p, m_error_messages_p,
-				   m_interrupt_p, m_worker_manager_p);
+	task *new_task = new task (m_root_thread_p, m_rtmem_account, m_job_execution_queue, m_wake_event_p,
+				   m_error_messages_p, m_interrupt_p, m_worker_manager_p);
 	*m_is_task_running_p = true;
 	m_worker_manager_p->push_task (new_task);
       }
@@ -181,8 +181,8 @@ namespace parallel_query_execute
 	 * queue and run this stale job concurrently on the calling thread */
 	m_has_job = false;
 	m_job = job ();
-	err_code = execute_job_internal (thread_p, m_root_thread_p, j.m_xasl, j.m_xasl_state, m_error_messages_p,
-					 m_interrupt_p, j.m_join_context, j.m_trace_context);
+	err_code = execute_job_internal (thread_p, m_root_thread_p, m_rtmem_account, j.m_xasl, j.m_xasl_state,
+					 m_error_messages_p, m_interrupt_p, j.m_join_context, j.m_trace_context);
       }
 
     /* 4. until every job of this executor ended, run any queued job of the statement; when the queue is
@@ -192,8 +192,8 @@ namespace parallel_query_execute
       {
 	if (m_job_execution_queue->try_pop (j))
 	  {
-	    err_code = execute_job_internal (thread_p, m_root_thread_p, j.m_xasl, j.m_xasl_state, m_error_messages_p,
-					     m_interrupt_p, j.m_join_context, j.m_trace_context);
+	    err_code = execute_job_internal (thread_p, m_root_thread_p, m_rtmem_account, j.m_xasl, j.m_xasl_state,
+					     m_error_messages_p, m_interrupt_p, j.m_join_context, j.m_trace_context);
 	    continue;
 	  }
 	std::uint64_t seen_epoch = m_wake_event_p->get_epoch();
@@ -229,13 +229,6 @@ namespace parallel_query_execute
 	  {
 	    if (m_is_root_executor)
 	      {
-		/* this function set interrupt when session got pl_session, so we need to clear interrupt before set error.
-		 * One call clears it, as task_manager::clear_interrupt () does: past the query timeout
-		 * logtb_is_interrupted_tran () answers true whatever the flag, and leaves continue_checking as it was,
-		 * which another transaction's raised interrupt keeps true, so a loop until it answers false did not end
-		 * (CBRD-28503). */
-		bool continue_checking = false;
-		(void) logtb_is_interrupted_tran (thread_p, true, &continue_checking, thread_p->tran_index);
 		if (m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD
 		    || m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD)
 		  {
@@ -270,6 +263,12 @@ namespace parallel_query_execute
 	    if (!found_error && fallback_msg != nullptr)
 	      {
 		cuberr::context::get_thread_local_context ().get_current_error_level ().swap (*fallback_msg);
+	      }
+	    /* an error of a job raised the interrupt for the other jobs, which are done. A cancel stays set while an outer
+	     * section is open, as in task_manager::clear_interrupt () */
+	    if (m_is_root_executor && (found_error || !lock_group_has_open_section (thread_p->tran_index)))
+	      {
+		lock_group_clear_interrupt (thread_p, thread_p->tran_index);
 	      }
 	    err_code = ER_FAILED;
 	  }

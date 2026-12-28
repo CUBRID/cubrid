@@ -809,6 +809,12 @@ exit:
 	  }
       }
 
+    if (s_code == S_ERROR && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+      {
+	/* the procedure could catch the error and go on */
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+
     cubmem::block blk;
     if (s_code != S_ERROR)
       {
@@ -1013,6 +1019,12 @@ exit:
     if (error == NO_ERROR)
       {
 	error = sp_get_code_attr (&thread_ref, attr_name, code_oid, &res);
+	if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+	  {
+	    /* the PL server could catch it */
+	    db_value_clear (&res);
+	    return error;
+	  }
       }
 
     cubmem::block blk;
