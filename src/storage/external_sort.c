@@ -3409,9 +3409,11 @@ sort_nk_sort (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth, int s
  * 64; see sort_nk_run_sort ()) */
 #define SORT_NK_ARENA_SLACK     2
 #define SORT_NK_ARENA_SAMPLE    64
-/* neighbours of the sample in key order with equal keys, of SORT_NK_SURVEY - 1, from which the run has a key of few
- * values (about 360 or fewer are expected to leave a sample of 256 that many equal neighbours) */
-#define SORT_NK_FEW_KEYS_EQUAL  (SORT_NK_SURVEY / 4)
+/* the most bits a run may have for the run sort merging with the comparator (sort_run_sort ()) to cost less than
+ * building and sorting normalized keys: about that many comparisons a record, as either the log2 of the runs already
+ * in order that it merges (CBRD-28866) or the entropy of the keys it folds the records of as it merges (CBRD-29234);
+ * see sort_nk_order_bits () and sort_nk_survey () */
+#define SORT_NK_MERGE_BITS      8.0
 
 /* a record of the sample of sort_nk_survey (): its normalized key, built to SORT_NK_SPAN_MAX bytes */
 typedef struct sort_nk_survey_rec SORT_NK_SURVEY_REC;
@@ -3431,6 +3433,58 @@ sort_nk_survey_rec_less (const SORT_NK_SURVEY_REC & a, const SORT_NK_SURVEY_REC 
 }
 
 /*
+ * sort_nk_group_bits () - add a group of equal keys of the sample to its entropy
+ *   group(in): records of the sample with the key
+ *   s(in): records of the sample
+ *   h(in/out): the entropy of the groups of two or more records, in bits
+ *   f1(in/out): groups of one record
+ *   f2(in/out): groups of two records
+ */
+static void
+sort_nk_group_bits (int group, int s, double *h, int *f1, int *f2)
+{
+  if (group == 1)
+    {
+      (*f1)++;
+      return;
+    }
+  if (group == 2)
+    {
+      (*f2)++;
+    }
+  *h += ((double) group / s) * log2 ((double) s / group);
+}
+
+/*
+ * sort_nk_singletons_bits () - the entropy of the keys that the single records of the sample stand for
+ *   return: bits
+ *   f1(in): records of the sample whose key no other record of it has
+ *   f2(in): keys that two records of the sample have
+ *   s(in): records of the sample
+ *   n(in): records of the run
+ *
+ * Note: A key of one record in the sample is rarer in the run than one of two or more, by how much the sample cannot
+ *       say: the keys seen once are taken to stand for as many unseen keys again as the ratio of singletons to pairs
+ *       says (Chao's estimate, f1 * (f1 - 1) / (2 * (f2 + 1)) more keys), the f1 / s of the records spread evenly over
+ *       them. A key of few values has no singletons and adds nothing; a key of as many values as records has a sample
+ *       of singletons, which stand for about s * s / 2 keys (capped by the records of the run).
+ */
+static double
+sort_nk_singletons_bits (int f1, int f2, int s, long n)
+{
+  double keys, p;
+
+  if (f1 == 0)
+    {
+      return 0.0;
+    }
+  keys = f1 + f1 * (f1 - 1) / (2.0 * (f2 + 1));
+  keys = MIN (keys, (double) n);
+  p = (double) f1 / s;
+  return p * log2 (keys / p);
+}
+
+/*
  * sort_nk_survey () - tell from a sample of the records of a run whether their normalized keys can order them at all,
  *   and what the keys of the run look like
  *   return: NO_ERROR, or ER_FAILED
@@ -3440,21 +3494,28 @@ sort_nk_survey_rec_less (const SORT_NK_SURVEY_REC & a, const SORT_NK_SURVEY_REC 
  *                 cost, so the run sorts with the comparator alone
  *   need(out): how many bytes of their normalized keys tell nine in ten of those neighbours apart (or equal, when
  *              the normalized key holds every key)
- *   n_equal(out): how many of those neighbours have equal keys, told by their whole normalized keys
+ *   bits(out): the entropy of the keys, in bits, from the groups of equal keys of the sample: how many times the run
+ *              sort merging with the comparator compares a record before it is folded into the slot of its key (a
+ *              key of few values folds them early; a key of many values is told by the single records of the sample,
+ *              which stand for as many keys again as sort_nk_singletons_bits () estimates)
  *   in_pfx(out): the whole normalized key of every record of the sample fits in the key prefix
  */
 static int
-sort_nk_survey (THREAD_ENTRY * thread_p, const SORT_NK_CTX * ctx, long n, bool * useless, int *need, int *n_equal,
+sort_nk_survey (THREAD_ENTRY * thread_p, const SORT_NK_CTX * ctx, long n, bool * useless, int *need, double *bits,
 		bool * in_pfx)
 {
   unsigned char *rows;
   SORT_NK_SURVEY_REC smp[SORT_NK_SURVEY];
   int at[SORT_NK_SURVEY];
-  int s, i, k, len, cant = 0, n_at = 0;
+  int s, i, k, len, cant = 0, n_at = 0, group = 1, f1 = 0, f2 = 0;
+  long step;
+  unsigned int seed = 1;
+  double h = 0.0;
 
   *useless = false;
   *need = 0;
-  *n_equal = 0;
+  /* too few records for a sample: not known to be a key of few values */
+  *bits = SORT_NK_MERGE_BITS + 1.0;
   *in_pfx = false;
   s = (int) MIN (n, (long) SORT_NK_SURVEY);
   if (s < SORT_NK_SURVEY)
@@ -3467,12 +3528,17 @@ sort_nk_survey (THREAD_ENTRY * thread_p, const SORT_NK_CTX * ctx, long n, bool *
       return ER_FAILED;
     }
   *in_pfx = true;
+  step = n / s;
   for (i = 0; i < s; i++)
     {
       unsigned char *row = rows + i * (size_t) SORT_NK_SPAN_MAX;
 
+      /* one record of each step, at a place that varies: records a fixed distance apart would see one value only of
+       * a key that repeats with the period of the distance (every other record one value, for one) */
+      seed = seed * 1103515245u + 12345u;
       smp[i].row = row;
-      len = qfile_sort_rec_nk (ctx->key_info, ctx->base[(long) i * (n / s)], 0, 0, NULL, row, SORT_NK_SPAN_MAX);
+      len = qfile_sort_rec_nk (ctx->key_info, ctx->base[(long) i * step + (long) ((seed >> 16) % (unsigned int) step)],
+			       0, 0, NULL, row, SORT_NK_SPAN_MAX);
       if (len < 0)
 	{
 	  db_private_free_and_init (thread_p, rows);
@@ -3508,10 +3574,16 @@ sort_nk_survey (THREAD_ENTRY * thread_p, const SORT_NK_CTX * ctx, long n, bool *
 	{
 	  /* equal keys, told by their whole normalized keys */
 	  at[n_at++] = a->len;
-	  (*n_equal)++;
+	  group++;
+	  continue;
 	}
+      /* a group of equal keys ends at a: p = group / s records of the sample share the key */
+      sort_nk_group_bits (group, s, &h, &f1, &f2);
+      group = 1;
     }
+  sort_nk_group_bits (group, s, &h, &f1, &f2);
   db_private_free_and_init (thread_p, rows);
+  *bits = h + sort_nk_singletons_bits (f1, f2, s, n);
   *useless = (cant * 10 >= (s - 1) * 9);
   if (n_at > 0)
     {
@@ -3577,34 +3649,38 @@ sort_nk_runs_expand (SORT_NK_ENT * e, long k, long n)
   assert (w == 0);
 }
 
-/* neighbours sort_nk_few_runs () compares, and the most times their order may turn: a neighbour out of order in a
- * long run turns it twice, so runs of about 128 records or longer on average */
+/* neighbours sort_nk_order_bits () compares */
 #define SORT_NK_ORDER_SAMPLE    1024
-#define SORT_NK_ORDER_TURNS     16
 
 /*
- * sort_nk_few_runs () - tell from a sample of neighbours whether the slots are a few long runs already in order
- *   return: true when they are
+ * sort_nk_order_bits () - tell from a sample of neighbours how many runs already in order the slots hold, in bits
+ *   return: log2 of the runs sort_run_find () would find, estimated; more than SORT_NK_MERGE_BITS once the sample has
+ *           shown that many (the rest of it is not read)
  *   ctx(in):
  *   first(in): the first slot out of order with the one before it
  *   n(in): number of slots
  *
  * Note: Records that arrive as long runs in order (a table loaded by its key a part at a time, for one) cost
  *       sort_run_sort () one comparison a record to find the runs and one for each doubling of their number to merge
- *       them, which is less than building and sorting normalized keys costs while the runs are long.
+ *       them: about 1 + log2 (runs) a record, which is less than building and sorting normalized keys costs while the
+ *       runs are few.
  *       sort_run_find () takes a run in either direction (the slots hold the records in the reverse of the order
  *       they arrived in) and equal keys end neither, so what is counted is how often the order of the sampled
  *       neighbours turns from ascending to descending or back: seldom within long runs, whichever way each of them
- *       goes, and at every other neighbour of records in no order.
+ *       goes, and at every other neighbour of records in no order. A neighbour out of order in a long run turns it
+ *       twice, so the runs are about half the turns the sample would see over every neighbour, and one.
  */
-static bool
-sort_nk_few_runs (const SORT_NK_CTX * ctx, long first, long n)
+static double
+sort_nk_order_bits (const SORT_NK_CTX * ctx, long first, long n)
 {
-  long step, i, pos;
+  long step, i, pos, pairs, turns_max;
   int c, dir = 0, turns = 0;
   unsigned int seed = 1;
 
   step = MAX ((n - first) / SORT_NK_ORDER_SAMPLE, 1);
+  pairs = (n - first - 1) / step + 1;
+  /* the turns of a sample of pairs that put the runs at 2 ^ SORT_NK_MERGE_BITS */
+  turns_max = (long) (2.0 * pairs * (pow (2.0, SORT_NK_MERGE_BITS) - 1.0) / (n - first));
   for (i = first + 1; i < n; i += step)
     {
       /* one pair of each step, at a place that varies: pairs a fixed distance apart would see one side only of keys
@@ -3617,14 +3693,14 @@ sort_nk_few_runs (const SORT_NK_CTX * ctx, long first, long n)
 	  continue;
 	}
       c = (c > 0) ? 1 : -1;
-      if (dir != 0 && c != dir && ++turns > SORT_NK_ORDER_TURNS)
+      if (dir != 0 && c != dir && ++turns > turns_max)
 	{
-	  return false;
+	  return SORT_NK_MERGE_BITS + 1.0;
 	}
       dir = c;
     }
 
-  return true;
+  return log2 (1.0 + (double) (n - first) * turns / (2.0 * pairs));
 }
 
 /*
@@ -3717,40 +3793,39 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
       goto in_order;
     }
 
-  /* long runs already in order are merged as they are, with the comparator (sort_run_sort ()) */
-  if (n >= SORT_NK_RADIX_MIN && sort_nk_few_runs (&ctx, first, n))
-    {
-      /* their runs in the temp files have no codes: the merges pick with the loser tree, as for nk_off */
-      sort_param->ovc_tree = true;
-      *declined = true;
-      return NULL;
-    }
-
-  /* a run its normalized keys cannot order sorts with the comparator, and so do the runs after it */
+  /* the run sort merging with the comparator (sort_run_sort ()) costs about one comparison a record for each bit of
+   * the run: the log2 of the runs already in order that it finds and merges (CBRD-28866), or the entropy of the keys,
+   * since it folds the records of equal keys into one slot as it goes and merges only as many slots as there are keys
+   * past the first merges (CBRD-29234). A run of SORT_NK_MERGE_BITS or fewer is merged as it is: building and sorting
+   * normalized keys for every record would cost more. The order is read first, from neighbours alone, so that a run
+   * in order builds no key; the keys are read from a sample that has to build them */
   *declined = false;
   if (n >= SORT_NK_RADIX_MIN)
     {
-      bool useless, in_pfx;
-      int need, n_equal;
+      bool useless = false, in_pfx = false;
+      int need = 0;
+      double bits;
       size_t size;
       long nres;
 
-      if (sort_nk_survey (thread_p, &ctx, n, &useless, &need, &n_equal, &in_pfx) != NO_ERROR)
+      bits = sort_nk_order_bits (&ctx, first, n);
+      if (bits > SORT_NK_MERGE_BITS)
 	{
-	  goto fail;
+	  if (sort_nk_survey (thread_p, &ctx, n, &useless, &need, &bits, &in_pfx) != NO_ERROR)
+	    {
+	      goto fail;
+	    }
+	  if (useless)
+	    {
+	      /* a run its normalized keys cannot order sorts with the comparator, and so do the runs after it */
+	      sort_param->nk_off = true;
+	      *declined = true;
+	      return NULL;
+	    }
 	}
-      if (useless)
+      if (bits <= SORT_NK_MERGE_BITS)
 	{
-	  sort_param->nk_off = true;
-	  *declined = true;
-	  return NULL;
-	}
-      if (n_equal >= SORT_NK_FEW_KEYS_EQUAL)
-	{
-	  /* a key of few values: the run sort merging with the comparator folds the records of equal keys into one
-	   * slot as it goes, and merges only as many slots as there are keys past the first merges, which costs less
-	   * than building and sorting normalized keys for every record (CBRD-29234); the runs in the temp files have no
-	   * codes, as for the runs already in order above */
+	  /* the runs in the temp files have no codes: the merges pick with the loser tree, as for nk_off */
 	  sort_param->ovc_tree = true;
 	  *declined = true;
 	  return NULL;
