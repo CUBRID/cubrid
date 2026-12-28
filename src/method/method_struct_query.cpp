@@ -642,6 +642,10 @@ namespace cubmethod
 	    else if (has_parameter == 1)
 	      {
 		deserializator.unpack_db_value (param_values[i]);
+		if (deserializator.has_error ())
+		  {
+		    return;
+		  }
 	      }
 	    deserializator.unpack_int (param_modes[i]);
 	  }

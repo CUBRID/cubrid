@@ -234,6 +234,7 @@ static void pt_check_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * node)
 static void pt_check_create_package (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node);
+static void pt_report_no_memory (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_method (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_truncate (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -5961,6 +5962,21 @@ pt_ddl_has_host_var (PARSER_CONTEXT * parser, PT_NODE * stmt)
 }
 
 /*
+ * pt_report_no_memory () - a lookup of a synonym or a class failed just now: a lack of memory is an error of the statement
+ *   return: none
+ *   parser(in): the parser context
+ *   node(in): the statement
+ */
+static void
+pt_report_no_memory (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PT_ERRORc (parser, node, er_msg ());
+    }
+}
+
+/*
  * pt_check_alter () -  semantic check an alter statement
  *   return:  none
  *   parser(in): the parser context used to derive the statement
@@ -6017,6 +6033,7 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter, bool has_host_var)
 	}
       else
 	{
+	  pt_report_no_memory (parser, alter);
 	  return;
 	}
     }
@@ -6525,6 +6542,7 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter, bool has_host_var)
 	      }
 	    else
 	      {
+		pt_report_no_memory (parser, alter);
 		break;
 	      }
 	  }
@@ -7495,7 +7513,7 @@ pvl_free_end:
 
 /*
  * partition_range_min_max () - find min/max value
- *   return:  0-process, 1-duplicate
+ *   return:  0-process, 1-duplicate, -1-out of memory
  *   dest(in/out): min or max value
  *   inval(in): input value
  *   min_max(in): RANGE_MIN, RANGE_MAX
@@ -7536,12 +7554,13 @@ partition_range_min_max (DB_VALUE ** dest, DB_VALUE * inval, int min_max)
 	  pr_free_ext_value (*dest);
 	}
       *dest = db_value_copy (inval);
-      return 0;
+      return (*dest != NULL) ? 0 : -1;
     }
 
   if (*dest == NULL)
     {
       *dest = db_value_copy (inval);
+      return (*dest != NULL) ? 0 : -1;
     }
   else
     {
@@ -7562,6 +7581,7 @@ partition_range_min_max (DB_VALUE ** dest, DB_VALUE * inval, int min_max)
 	{
 	  pr_free_ext_value (*dest);
 	  *dest = db_value_copy (inval);
+	  return (*dest != NULL) ? 0 : -1;
 	}
       else if (rst == DB_EQ)
 	{
@@ -7979,7 +7999,10 @@ pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bo
 	      /* MAX VALUE find for ADD PARTITION */
 	      if (cmd == PT_ADD_PARTITION)
 		{
-		  partition_range_min_max (&maxval, &maxele, RANGE_MAX);
+		  if (partition_range_min_max (&maxval, &maxele, RANGE_MAX) < 0)
+		    {
+		      goto out_of_mem_fail;
+		    }
 		}
 	    }
 
@@ -7994,8 +8017,11 @@ pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bo
 
 		  if (smclass->partition->partition_type == DB_PARTITION_RANGE && cmd == PT_REORG_PARTITION)
 		    {
-		      partition_range_min_max (&maxval, &maxele, RANGE_MAX);
-		      partition_range_min_max (&minval, &minele, RANGE_MIN);
+		      if (partition_range_min_max (&maxval, &maxele, RANGE_MAX) < 0
+			  || partition_range_min_max (&minval, &minele, RANGE_MIN) < 0)
+			{
+			  goto out_of_mem_fail;
+			}
 		    }
 
 		  if (smclass->partition->partition_type == DB_PARTITION_LIST && cmd == PT_REORG_PARTITION)
@@ -8174,10 +8200,16 @@ pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bo
 		  inlist_head = inlist_tail;
 		}
 
-	      partition_range_min_max (&partmax, parts_val, RANGE_MAX);
+	      if (partition_range_min_max (&partmax, parts_val, RANGE_MAX) < 0)
+		{
+		  goto out_of_mem_fail;
+		}
 	      if (!DB_IS_NULL (parts_val))
 		{		/* MAXVALUE */
-		  partition_range_min_max (&partmin, parts_val, RANGE_MIN);
+		  if (partition_range_min_max (&partmin, parts_val, RANGE_MIN) < 0)
+		    {
+		      goto out_of_mem_fail;
+		    }
 		}
 	    }
 	  else
@@ -8446,16 +8478,13 @@ check_end:
 
   return;
 
+  /* minele and maxele are not cleared: their strings belong to the partition values of the cached class */
 out_of_mem_fail:
   PT_ERRORm (parser, stmt, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-  goto out_of_mem;
+  goto check_end;
 
 invalid_partition_info_fail:
   PT_ERRORm (parser, stmt, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INVALID_PARTITION_INFO);
-
-out_of_mem:
-  pr_clear_value (&minele);
-  pr_clear_value (&maxele);
   goto check_end;
 }
 
@@ -9654,6 +9683,7 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else
 	{
+	  pt_report_no_memory (parser, node);
 	  return;
 	}
     }
@@ -9985,6 +10015,7 @@ pt_check_create_index (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else
 	{
+	  pt_report_no_memory (parser, node);
 	  return;
 	}
     }
@@ -10187,6 +10218,10 @@ pt_check_alter_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SYNONYM_NOT_EXIST, name);
 	}
+      else
+	{
+	  pt_report_no_memory (parser, node);
+	}
 
       return;
     }
@@ -10283,6 +10318,7 @@ pt_check_create_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else
 	{
+	  pt_report_no_memory (parser, node);
 	  return;
 	}
 
@@ -10376,6 +10412,7 @@ pt_check_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 
       if (er_errid () != ER_SYNONYM_NOT_EXIST)
 	{
+	  pt_report_no_memory (parser, node);
 	  return;
 	}
 
@@ -10447,6 +10484,10 @@ pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SYNONYM_NOT_EXIST, old_name);
 	}
+      else
+	{
+	  pt_report_no_memory (parser, node);
+	}
 
       return;
     }
@@ -10501,6 +10542,7 @@ pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else
 	{
+	  pt_report_no_memory (parser, node);
 	  return;
 	}
 
@@ -11059,6 +11101,7 @@ pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node)
 		    }
 		  else
 		    {
+		      pt_report_no_memory (parser, node);
 		      return;
 		    }
 
@@ -11068,6 +11111,11 @@ pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node)
 		      free_node = free_node->next;
 
 		      continue;
+		    }
+		  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      pt_report_no_memory (parser, node);	/* the class can exist */
+		      return;
 		    }
 		}
 
@@ -11188,6 +11236,7 @@ pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node)
 		    }
 		  else
 		    {
+		      pt_report_no_memory (parser, node);
 		      return;
 		    }
 		}
@@ -11550,6 +11599,7 @@ pt_check_truncate (PARSER_CONTEXT * parser, PT_NODE * node)
 		}
 	      else
 		{
+		  pt_report_no_memory (parser, node);
 		  return;
 		}
 	    }
@@ -11846,6 +11896,7 @@ pt_check_update_stats (PARSER_CONTEXT * parser, PT_NODE * node)
 	    }
 	  else
 	    {
+	      pt_report_no_memory (parser, node);
 	      return;
 	    }
 	}
@@ -12684,6 +12735,11 @@ pt_check_json_table_node (PARSER_CONTEXT * parser, PT_NODE * node)
 	    }
 
 	  TP_DOMAIN *domain = pt_xasl_node_to_domain (parser, col);
+	  if (domain == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      return error_code;
+	    }
 	  TP_DOMAIN_STATUS status_cast =
 	    tp_value_cast (col_info.on_empty.m_default_value, col_info.on_empty.m_default_value, domain, false);
 	  if (status_cast != DOMAIN_COMPATIBLE)
@@ -12706,6 +12762,11 @@ pt_check_json_table_node (PARSER_CONTEXT * parser, PT_NODE * node)
 	    }
 
 	  TP_DOMAIN *domain = pt_xasl_node_to_domain (parser, col);
+	  if (domain == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      return error_code;
+	    }
 	  TP_DOMAIN_STATUS status_cast =
 	    tp_value_cast (col_info.on_error.m_default_value, col_info.on_error.m_default_value, domain, false);
 	  if (status_cast != DOMAIN_COMPATIBLE)
@@ -15433,7 +15494,6 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 	{
 	  /* the text of a static SQL is taken before type checking and view translation transform the tree */
 	  pt_collect_static_sql_edits (parser, node);
-	  pt_keep_static_sql_tree (parser, node);
 	}
 
       if (!pt_has_error (parser))

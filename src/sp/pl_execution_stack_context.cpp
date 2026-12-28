@@ -342,6 +342,13 @@ namespace cubpl
   }
 
   int
+  execution_stack::check_memory_limit ()
+  {
+    session *sess = get_session ();
+    return (sess != nullptr && sess->get_interrupt_id () == ER_OUT_OF_VIRTUAL_MEMORY) ? interrupt_handler () : NO_ERROR;
+  }
+
+  int
   execution_stack::interrupt_handler ()
   {
     bool dummy_continue;
@@ -353,7 +360,7 @@ namespace cubpl
 	sess->set_interrupt (ER_INTERRUPTED);
       }
 
-    /* The tran flag is one-shot and px workers consume it (logtb_is_interrupted_tran with clear),
+    /* The tran flag is cleared as the parallel section that found it closes (lock_group::section_end ()),
      * so an SP blocked on the PL server could miss a cancel delivered while parallel jobs were
      * draining. The session pl interrupt is non-consuming and covers that window. */
     if (!interrupted && sess != nullptr && sess->is_interrupted ())

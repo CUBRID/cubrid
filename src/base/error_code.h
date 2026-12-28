@@ -1877,27 +1877,28 @@
 #define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1454
 
 #define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1455
+#define ER_RUNTIME_MEMORY_LIMIT_NOT_FIT             -1456
 
-#define ER_PKG_ALREADY_EXIST                        -1456
-#define ER_PKG_BODY_ALREADY_EXIST                   -1457
-#define ER_PKG_NOT_EXIST                            -1458
-#define ER_PKG_BODY_NOT_EXIST                       -1459
-#define ER_PKG_COMPILE_ERROR                        -1460
-#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1461
-#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1462
-#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1463
-#define ER_PKG_DUPLICATE_NAME                       -1464
+#define ER_PKG_ALREADY_EXIST                        -1457
+#define ER_PKG_BODY_ALREADY_EXIST                   -1458
+#define ER_PKG_NOT_EXIST                            -1459
+#define ER_PKG_BODY_NOT_EXIST                       -1460
+#define ER_PKG_COMPILE_ERROR                        -1461
+#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1462
+#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1463
+#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1464
+#define ER_PKG_DUPLICATE_NAME                       -1465
 
-#define ER_SP_NOT_EXIST_2                           -1465
+#define ER_SP_NOT_EXIST_2                           -1466
 
-#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1466
-#define ER_SP_AMBIGUOUS_NAME                        -1467
-#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1468
-#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1469
+#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1467
+#define ER_SP_AMBIGUOUS_NAME                        -1468
+#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1469
+#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1470
 
-#define ER_SP_EXECUTE_AUTH_FAILURE                  -1470
+#define ER_SP_EXECUTE_AUTH_FAILURE                  -1471
 
-#define ER_LAST_ERROR                               -1471
+#define ER_LAST_ERROR                               -1472
 
 /*
  * CAUTION!

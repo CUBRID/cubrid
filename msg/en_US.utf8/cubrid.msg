@@ -1612,26 +1612,28 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1455 The stored DEFAULT expression of "%1$s" cannot be restored.
 
-1456 Package "%1$s" already exists.
-1457 Package Body "%1$s" already exists.
-1458 Package "%1$s" does not exist.
-1459 Package Body "%1$s" does not exist.
-1460 Package compile error: %1$s
-1461 The owner or a member of DBA group can %1$s a package.
-1462 Dropping a system generated package is not allowed.
-1463 Package procedure's unique name must be shorter than 255 bytes.
-1464 Duplicate package name '%1$s' in the name list.
+1456 The limit of the memory that statements use (runtime_memory_limit) is %1$zu bytes. The page buffer (data_buffer_size), the log buffer (log_buffer_size) and the plan cache (max_plan_cache_entries) leave %2$zu of %3$zu bytes of memory for them. A statement that exceeds a small limit ends with an error, and a limit above what is left can exhaust the memory: lower those parameters, or set runtime_memory_limit.
 
-1465 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+1457 Package "%1$s" already exists.
+1458 Package Body "%1$s" already exists.
+1459 Package "%1$s" does not exist.
+1460 Package Body "%1$s" does not exist.
+1461 Package compile error: %1$s
+1462 The owner or a member of DBA group can %1$s a package.
+1463 Dropping a system generated package is not allowed.
+1464 Package procedure's unique name must be shorter than 255 bytes.
+1465 Duplicate package name '%1$s' in the name list.
 
-1466 %1$s cannot be applied to package routine '%2$s'.
-1467 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
-1468 Creating a system generated package or its body is not allowed.
-1469 Altering a system generated package is not allowed.
+1466 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
 
-1470 EXECUTE authorization failure on %1$s '%2$s'.
+1467 %1$s cannot be applied to package routine '%2$s'.
+1468 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1469 Creating a system generated package or its body is not allowed.
+1470 Altering a system generated package is not allowed.
 
-1471 Last Error
+1471 EXECUTE authorization failure on %1$s '%2$s'.
+
+1472 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
