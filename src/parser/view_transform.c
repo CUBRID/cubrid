@@ -5634,6 +5634,9 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
 	}
       break;
     case PT_DBLINK_TABLE:
+      /* The correlated key and "col = ?" are set later, when the SELECT is planned.
+       * A rewritten built again here would lose "col = ?". */
+      assert (!query->info.dblink_table.corr_sql_built);
 
       if (pt_check_dblink_column_alias (parser, query) != NO_ERROR)
 	{
@@ -10075,32 +10078,20 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	{
 	  dinfo = &derived_table->info.dblink_table;
 
-	  /* UPDATE/DELETE re-translate their WHERE subquery (pt_to_delete_xasl / pt_to_update_xasl build
-	   * the scan query from a copy of the already-translated search condition).  The first pass pushed
-	   * the non-correlated WHERE into rewritten and consumed the local term, so mq_dblink_clear_corr_keys
-	   * below must not drop it here (details / cases in the commit message).  Snapshot before the clear
-	   * (corr_sql_built taken before it is cleared); restored below. */
-	  PARSER_VARCHAR *saved_rewritten = dinfo->rewritten;
-	  bool saved_has_where = dinfo->rewritten_has_where;
-	  bool saved_corr_sql_built = dinfo->corr_sql_built;
+	  /* The key is set only when the SELECT is planned, together with "col = ?". */
+	  assert ((dinfo->corr_key_count > 0) == dinfo->corr_sql_built);
+	  assert (!dinfo->corr_sql_built || dinfo->rewritten != NULL);
 
-	  mq_dblink_clear_corr_keys (parser, dinfo);
-
-	  /* Restore the non-correlated WHERE that the first translation put into rewritten.
-	   * It has no "col = ?" unless corr_sql_built was set: the key is appended when the
-	   * SELECT is planned.  The planning picks the key again and appends it. */
-
-	  /* A WHERE that already has "col = ?" is not restored, and this one would be lost.
-	   * No re-translation is known to reach it.  Catch it in debug. */
-	  assert (!(saved_rewritten != NULL && saved_has_where && saved_corr_sql_built));
-
-	  if (saved_rewritten != NULL && saved_has_where && !saved_corr_sql_built)
+	  /* UPDATE, DELETE and MERGE translate again the SELECT they build from the translated
+	   * statement.  The first pass moved the non-correlated WHERE into rewritten and took the
+	   * local term out, so rewritten is kept.  A rewritten without a WHERE is dropped.  The
+	   * copy-push or the planning builds it again when needed.
+	   * The WITH clause of UPDATE and DELETE is shared, not copied.  When the statement is
+	   * planned again, its DBLink may already have the key and "col = ?" in rewritten.
+	   * They are kept together, and mq_dblink_push_corr_key () does not append twice. */
+	  if (dinfo->rewritten != NULL && !dinfo->rewritten_has_where && !dinfo->corr_sql_built)
 	    {
-	      dinfo->rewritten = saved_rewritten;
-	      /* Restore rewritten_has_where as a snapshot/restore pair so the flag never diverges from the
-	       * restored string, independent of what mq_dblink_clear_corr_keys resets (today a no-op since
-	       * clear leaves rewritten_has_where untouched). */
-	      dinfo->rewritten_has_where = saved_has_where;
+	      dinfo->rewritten = NULL;
 	    }
 
 	  derived = mq_rewrite_dblink_as_derived (parser, derived_table);

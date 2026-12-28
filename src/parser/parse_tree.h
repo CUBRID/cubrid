@@ -3882,11 +3882,13 @@ typedef struct pt_dblink_info
   const char *corr_key_col_names[PT_DBLINK_MAX_CORR_KEYS];
 
   /* true once mq_dblink_append_corr_pred_sql has written "col = ?" into rewritten.
-   * mq_dblink_push_corr_key () reads it so a SELECT planned again does not append twice. */
+   * mq_dblink_push_corr_key () reads it so a SELECT planned again does not append twice.
+   * mq_rewrite_dblink_as_subquery () keeps rewritten when it is set. */
   bool corr_sql_built;
 
   /* true when pt_copypush_terms successfully appended " WHERE pushed_pred" to rewritten.
-   * mq_dblink_append_corr_pred_sql uses this to decide AND vs WHERE. */
+   * mq_dblink_append_corr_pred_sql uses this to decide AND vs WHERE.
+   * mq_rewrite_dblink_as_subquery () drops a rewritten without a WHERE. */
   bool rewritten_has_where;
 
 } PT_DBLINK_INFO;
