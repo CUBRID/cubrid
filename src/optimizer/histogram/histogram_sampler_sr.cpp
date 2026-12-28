@@ -1179,7 +1179,11 @@ namespace
        * column's non-null row count. */
       INT64 estimate_ndv (std::int64_t total_rows) const
       {
-	const std::int64_t n_nn = total_rows - null_rows;
+	return estimate_ndv_of_non_null (total_rows - null_rows);
+      }
+
+      INT64 estimate_ndv_of_non_null (std::int64_t n_nn) const
+      {
 	if (n_nn <= 0)
 	  {
 	    return 0;
@@ -1199,6 +1203,7 @@ namespace
 	  }
 	return v;
       }
+
       /* population NDV from the merged row sample via the Duj1 estimator; only meaningful after
        * merge_peers () on a page-sampled scan (the HLL saw the sample only). n_nn = expanded
        * population non-null rows. */
@@ -2252,7 +2257,8 @@ int
 xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *class_oid, const HFID *hfid,
     const ATTR_ID *attr_ids, const DB_TYPE *attr_types, const int *attr_unique, int attr_cnt, int max_buckets,
     int sample_size, bool with_fullscan, UINT64 sample_seed, double *null_frequency, char **histogram_blob,
-    int *blob_length, INT64 *out_ndv, INT64 *out_total_rows, INT64 *out_pages_seen, INT64 *out_pages_kept)
+    int *blob_length, INT64 *out_ndv, INT64 *out_total_rows, INT64 *out_pages_seen, INT64 *out_pages_kept,
+    CLASS_ATTR_NDV *out_parts)
 {
   int error = NO_ERROR;
   int i;
@@ -2262,6 +2268,10 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
   MVCC_SNAPSHOT *snapshot = logtb_get_mvcc_snapshot (thread_p);
   std::vector<col_collector *> collectors (attr_cnt, (col_collector *) NULL);
   std::vector<std::pair<OID, HFID>> targets;
+  bool count_partitions = false;
+  /* the sketch and the NULL count of each column over the partitions already scanned */
+  std::vector<cubsampling::hyperloglog> hll_before;
+  std::vector<std::int64_t> null_rows_before;
 
   if (snapshot == NULL)
     {
@@ -2383,6 +2393,31 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
 	}
     }
 
+  /* the caller stores statistics for every partition too: count them here, or it would have to read every partition
+   * again. A page sample cannot tell the NDV of one partition. */
+  count_partitions = (out_parts != NULL && serial_threshold == UINT64_MAX && !targets.empty ()
+		      && !OID_EQ (&targets[0].first, class_oid));
+  if (count_partitions)
+    {
+      error = stats_alloc_partition_ndv (out_parts, (int) targets.size (), attr_cnt);
+      if (error != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      try
+	{
+	  hll_before.resize (attr_cnt);
+	  null_rows_before.resize (attr_cnt, 0);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) attr_cnt * cubsampling::hyperloglog::M);
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto cleanup;
+	}
+    }
+
   /* shared scan over every target heap: each row of the picked pages feeds every column's
    * reservoir. The page set of each heap comes from its ftab, so unpicked pages are never
    * fixed. */
@@ -2391,6 +2426,20 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
       const OID *tgt_oid = &tgt.first;
       const HFID *tgt_hfid = &tgt.second;
       std::int64_t tgt_rows = 0;
+
+      if (count_partitions)
+	{
+	  /* feed an empty sketch, to be merged with the one of the partitions before when this one is done */
+	  for (i = 0; i < attr_cnt; i++)
+	    {
+	      if (collectors[i] != NULL)
+		{
+		  std::swap (hll_before[i], collectors[i]->m_hll);
+		  collectors[i]->m_hll.clear ();
+		  null_rows_before[i] = collectors[i]->null_rows;
+		}
+	    }
+	}
 
       /* on failure file_get_all_data_sectors () frees what it allocated and leaves the collector empty */
       FILE_FTAB_COLLECTOR ftab_collector = FILE_FTAB_COLLECTOR_INITIALIZER;
@@ -2422,6 +2471,26 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
 	  goto cleanup;
 	}
       total_rows += tgt_rows;
+
+      if (count_partitions)
+	{
+	  const std::size_t part = &tgt - targets.data ();
+	  INT64 *part_values = out_parts->part_ndv + part * STATS_PARTITION_NDV_SIZE (attr_cnt);
+
+	  out_parts->part_oids[part] = *tgt_oid;
+	  part_values[0] = tgt_rows;
+	  for (i = 0; i < attr_cnt; i++)
+	    {
+	      if (collectors[i] == NULL)
+		{
+		  part_values[1 + i] = -1;	/* unsupported type */
+		  continue;
+		}
+	      const std::int64_t part_nulls = collectors[i]->null_rows - null_rows_before[i];
+	      part_values[1 + i] = collectors[i]->estimate_ndv_of_non_null (tgt_rows - part_nulls);
+	      collectors[i]->m_hll.merge (hll_before[i]);
+	    }
+	}
     }
 
   if (serial_fraction < 1.0 && serial_pages_seen > 0 && serial_pages_kept == 0)
@@ -2443,7 +2512,7 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
 	     attr_unique, attr_cnt, max_buckets, sample_size,
 	     true /* with_fullscan */, sample_seed, null_frequency,
 	     histogram_blob, blob_length, out_ndv, out_total_rows,
-	     out_pages_seen, out_pages_kept);
+	     out_pages_seen, out_pages_kept, out_parts);
     }
 
   if (out_pages_seen != NULL)
@@ -2509,6 +2578,10 @@ cleanup:
   for (i = 0; i < attr_cnt; i++)
     {
       delete collectors[i];
+    }
+  if (error != NO_ERROR && out_parts != NULL)
+    {
+      stats_free_partition_ndv (out_parts);
     }
   return error;
 }
