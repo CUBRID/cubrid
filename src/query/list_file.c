@@ -36,8 +36,10 @@
 
 #include "binaryheap.h"
 #include "db_value_printer.hpp"
+#include "db_json.hpp"
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "file_manager.h"
 #include "log_append.hpp"
 #include "object_primitive.h"
@@ -430,8 +432,11 @@ qfile_list_cache_cleanup (THREAD_ENTRY * thread_p)
       cleanup_pages = 1;
     }
 
+  /* the cache's own work, not memory of the statement */
+  HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
   bh =
     bh_create (thread_p, cleanup_count, sizeof (QFILE_CACHE_CLEANUP_CANDIDATE), qfile_compare_cleanup_candidates, NULL);
+  (void) db_change_private_heap (thread_p, save_heapid);
 
   if (bh == NULL)
     {
@@ -491,7 +496,9 @@ qfile_list_cache_cleanup (THREAD_ENTRY * thread_p)
 	}
     }
 
+  save_heapid = db_change_private_heap (thread_p, 0);
   bh_destroy (thread_p, bh);
+  (void) db_change_private_heap (thread_p, save_heapid);
 
   return NO_ERROR;
 }
@@ -1130,6 +1137,7 @@ qfile_finalize (void)
  *	 'sort_list_p' input argument (if not null), or created if the
  *	 QFILE_FLAG_DISTINCT flag is specified; if neither QFILE_FLAG_DISTINCT
  *	 or 'sort_list_p' are supplied, no SORT_LIST is associated.
+ *	 NULL is returned on failure; 'existing_list_id' is then left empty and stays the caller's.
  *
  */
 QFILE_LIST_ID *
@@ -1179,11 +1187,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 
   if (list_id_p->tfile_vfid == NULL)
     {
-      if (existing_list_id == NULL)
-	{
-	  free_and_init (list_id_p);
-	}
-      return NULL;
+      goto exit_on_error;
     }
 
   VFID_COPY (&(list_id_p->temp_vfid), &(list_id_p->tfile_vfid->temp_vfid));
@@ -1193,11 +1197,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 			     QFILE_IS_FLAG_SET (flag, QFILE_FLAG_BACKWARD) ? QFILE_TUPLE_HDR_SIZE_BACKWARD
 			     : QFILE_TUPLE_HDR_SIZE_FORWARD) != NO_ERROR)
     {
-      if (existing_list_id == NULL)
-	{
-	  free_and_init (list_id_p);
-	}
-      return NULL;
+      goto exit_on_error;
     }
 
   if (list_id_p->type_list.type_cnt != 0)
@@ -1216,11 +1216,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 	  if (dest_sort_list_p == NULL)
 	    {
 	      free_and_init (list_id_p->type_list.domp);
-	      if (existing_list_id == NULL)
-		{
-		  free_and_init (list_id_p);
-		}
-	      return NULL;
+	      goto exit_on_error;
 	    }
 
 	  for (i = 0, list_id_p->sort_list = dest_sort_list_p; i < len; i++, dest_sort_list_p = dest_sort_list_p->next)
@@ -1241,11 +1237,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 	  if (dest_sort_list_p == NULL)
 	    {
 	      free_and_init (list_id_p->type_list.domp);
-	      if (existing_list_id == NULL)
-		{
-		  free_and_init (list_id_p);
-		}
-	      return NULL;
+	      goto exit_on_error;
 	    }
 
 	  for (src_sort_list_p = sort_list_p, list_id_p->sort_list = dest_sort_list_p; src_sort_list_p;
@@ -1267,6 +1259,18 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
   qfile_update_qlist_count (thread_p, list_id_p, 1);
 
   return list_id_p;
+
+exit_on_error:
+  if (existing_list_id == NULL)
+    {
+      free_and_init (list_id_p);
+    }
+  else
+    {
+      /* the caller keeps it, and the next execution of the same plan opens it again */
+      QFILE_CLEAR_LIST_ID (existing_list_id);
+    }
+  return NULL;
 }
 
 /*
@@ -2323,7 +2327,7 @@ qfile_advance_group (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * next_scan_p, 
 		     QFILE_TUPLE_VALUE_TYPE_LIST * types)
 {
   SCAN_CODE status;
-  int error_code, cmp;
+  int error_code = NO_ERROR, cmp;
 
   if (next_scan_p == NULL)
     {
@@ -2350,6 +2354,10 @@ qfile_advance_group (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * next_scan_p, 
 	  error_code = qfile_compare_tuple_helper (last_tuple_p, next_tuple_p, types, &cmp);
 	}
       while (error_code == NO_ERROR && cmp == 0);
+      if (error_code != NO_ERROR)
+	{
+	  status = S_ERROR;
+	}
       break;
 
     case S_AFTER:
@@ -3223,6 +3231,7 @@ qfile_reallocate_tuple (QFILE_TUPLE_RECORD * tuple_record_p, int tuple_size)
       if (tuple == NULL)
 	{
 	  db_private_free_and_init (NULL, tuple_record_p->tpl);
+	  tuple_record_p->size = 0;
 	}
     }
 
@@ -3744,6 +3753,8 @@ qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned ch
 	    }
 	}
 
+      /* the sort makes the key a second time and counts on the same length */
+      cubmem::no_refusal scope (decompressed_length + 1);
       string = (char *) db_private_alloc (NULL, decompressed_length + 1);
       if (string == NULL)
 	{
@@ -4644,10 +4655,11 @@ qfile_sort_carry_add_sample (SORTKEY_INFO * key_info_p, const char *sort_rec, in
 
   if (sample == NULL)
     {
-      sample = (QFILE_SORT_CARRY_SAMPLE *) malloc (sizeof (QFILE_SORT_CARRY_SAMPLE));
+      sample = (QFILE_SORT_CARRY_SAMPLE *) db_private_alloc (NULL, sizeof (QFILE_SORT_CARRY_SAMPLE));
       if (sample == NULL)
 	{
 	  /* not worth an error: keep sorting by position */
+	  er_clear ();
 	  key_info_p->carry_tuple = SORT_CARRY_NO;
 	  return;
 	}
@@ -4736,18 +4748,19 @@ qfile_sort_carry_decide (SORTKEY_INFO * key_info_p)
 	 (double) sample->carry_bytes / n ? SORT_CARRY_YES : SORT_CARRY_NO);
     }
 
-  free_and_init (key_info_p->carry_sample);
+  db_private_free_and_init (NULL, key_info_p->carry_sample);
 }
 
 /*
- * qfile_sort_carry_end () - the input of the sort is exhausted: drop the sample of an undecided sort.
+ * qfile_sort_carry_end () - the input of the sort is exhausted: drop the sample of an undecided sort. The sample is on
+ *   the private heap of the thread that reads the input, so that thread must call this.
  */
 void
 qfile_sort_carry_end (SORTKEY_INFO * key_info_p)
 {
   if (key_info_p->carry_sample != NULL)
     {
-      free_and_init (key_info_p->carry_sample);
+      db_private_free_and_init (NULL, key_info_p->carry_sample);
     }
 }
 
@@ -6441,6 +6454,12 @@ qfile_scan_next (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * scan_id_p)
       else if (qfile_has_next_page (scan_id_p->curr_pgptr))
 	{
 	  QFILE_GET_NEXT_VPID (&next_vpid, scan_id_p->curr_pgptr);
+	  if (WORKMEM_HAS_GROWTH_DEBT (thread_p))
+	    {
+	      /* another session may read the same list */
+	      qmgr_free_old_page_and_init (thread_p, scan_id_p->curr_pgptr, scan_id_p->list_id.tfile_vfid);
+	      WORKMEM_PAY_GROWTH_DEBT (thread_p);
+	    }
 	  if (scan_id_p->is_read_only)
 	    {
 	      next_page_p = qmgr_get_old_page_read_only (thread_p, &next_vpid, scan_id_p->list_id.tfile_vfid);
@@ -6454,7 +6473,10 @@ qfile_scan_next (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * scan_id_p)
 	      return S_ERROR;
 	    }
 
-	  qmgr_free_old_page_and_init (thread_p, scan_id_p->curr_pgptr, scan_id_p->list_id.tfile_vfid);
+	  if (scan_id_p->curr_pgptr != NULL)
+	    {
+	      qmgr_free_old_page_and_init (thread_p, scan_id_p->curr_pgptr, scan_id_p->list_id.tfile_vfid);
+	    }
 	  QFILE_COPY_VPID (&scan_id_p->curr_vpid, &next_vpid);
 	  scan_id_p->curr_pgptr = next_page_p;
 	  scan_id_p->curr_tplno = 0;
@@ -6982,7 +7004,9 @@ qfile_hash_db_value_array (const void *key, unsigned int htsize)
       /* each value's 64-bit hash, combined by rotation: a shift would push the earlier values' bits out */
       for (i = 0, val = array->vals; i < array->size; i++, val++)
 	{
-	  hash = mht_combinehash64 (hash, mht_valhash64 (val));
+	  /* that of a JSON value must not fail: qfile_delete_list_cache_entry () would free an entry that it does not find */
+	  hash = mht_combinehash64 (hash, (db_value_type (val) == DB_TYPE_JSON)
+				    ? db_json_hash (*db_get_json_document (val)) : mht_valhash64 (val));
 	}
     }
 
@@ -8302,9 +8326,20 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * p
   for (i = 0; i < lent->param_values.size; i++)
     {
       /* (void) pr_clear_value(&(lent->param_values.vals[i])); */
-      (void) pr_clone_value (&params->vals[i], &lent->param_values.vals[i]);
+      if (pr_clone_value (&params->vals[i], &lent->param_values.vals[i]) != NO_ERROR)
+	{
+	  /* no memory: a NULL would hand the result to other values */
+	  lent->param_values.size = i;
+	  break;
+	}
     }
   (void) db_change_private_heap (thread_p, old_pri_heap_id);
+  if (lent->param_values.size != params->size)
+    {
+      (void) qfile_free_list_cache_entry (thread_p, lent, NULL);
+      lent = NULL;
+      goto end;
+    }
 
   /* copy the QFILE_LIST_ID */
   if (qfile_copy_list_id (&lent->list_id, list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
@@ -8837,7 +8872,8 @@ qfile_compare_with_interpolation_domain (const QFILE_COL_LAYOUT * c, const char 
 					 subkey->cmp_conv);
   if (status != DOMAIN_COMPATIBLE)
     {
-      error = ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
+      error = (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY) ? ER_OUT_OF_VIRTUAL_MEMORY
+	: ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
       goto end;
     }
 
@@ -8845,7 +8881,8 @@ qfile_compare_with_interpolation_domain (const QFILE_COL_LAYOUT * c, const char 
 					 subkey->cmp_conv);
   if (status != DOMAIN_COMPATIBLE)
     {
-      error = ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
+      error = (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY) ? ER_OUT_OF_VIRTUAL_MEMORY
+	: ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
       goto end;
     }
 

@@ -66,6 +66,10 @@ struct db_session
   DB_COLUMN_CHECK column_check;	/* of this compilation, swapped with it (db_swap_compilation) */
   unsigned int compile_env_version;	/* db_compile_environment_version () when this compilation was made */
   bool compiled_before_execution;	/* db_compile_before_execution () compiled the statement for this execution */
+  DB_VALUE *text_values;	/* CBRD-27763: of a text of several statements, the values the driver bound
+				 * (db_push_values): the compilation of a statement may change them in the parser, and
+				 * each statement after it starts from these (db_forget_host_var_positions) */
+  int text_value_count;
 };
 
 #endif /* _DB_SESSION_H_ */

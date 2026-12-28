@@ -1819,8 +1819,11 @@ namespace cubload
 
 	if (error_code == NO_ERROR)
 	  {
-	    cast_elem_to_set_domain (domain.setdomain, &db_val);
+	    error_code = cast_elem_to_set_domain (domain.setdomain, &db_val);
+	  }
 
+	if (error_code == NO_ERROR)
+	  {
 	    // add element to the set (db_val will be cloned, so it is safe to reuse same variable)
 	    error_code = set_add_element (set, &db_val);
 	  }

@@ -62,6 +62,8 @@ static int pt_free_label (const void *key, void *data, void *args);
 static int pt_associate_label_with_value (const char *label, DB_VALUE * val);
 static void pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * db_values, int values_count,
 				       bool having_serial);
+static void pt_evaluate_function_holder (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * db_values,
+					 bool having_serial);
 
 
 /*
@@ -333,7 +335,10 @@ pt_eval_path_expr (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * val)
 	  valp = pt_find_value_of_label (label);
 	  if (valp)
 	    {
-	      (void) db_value_clone (valp, val);
+	      if (db_value_clone (valp, val) != NO_ERROR)
+		{
+		  PT_ERRORc (parser, tree, er_msg ());
+		}
 	    }
 	  else
 	    {
@@ -387,7 +392,10 @@ pt_eval_path_expr (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * val)
 
 	    if (valp != NULL)
 	      {
-		(void) db_value_clone (valp, val);
+		if (db_value_clone (valp, val) != NO_ERROR)
+		  {
+		    PT_ERRORc (parser, tree, er_msg ());
+		  }
 	      }
 	    else
 	      {
@@ -429,6 +437,7 @@ pt_get_one_tuple_from_list_id (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE
   QFILE_LIST_ID *list_id;
   CURSOR_ID cursor_id;
   int result = 0;
+  int cursor_status;
   PT_NODE *select_list;
 
   assert (parser != NULL);
@@ -442,8 +451,8 @@ pt_get_one_tuple_from_list_id (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE
       /* succesfully opened a cursor */
       cursor_id.query_id = parser->query_id;
 
-      if (cursor_next_tuple (&cursor_id) != DB_CURSOR_SUCCESS
-	  || cursor_get_tuple_value_list (&cursor_id, cnt, vals) != NO_ERROR)
+      cursor_status = cursor_next_tuple (&cursor_id);
+      if (cursor_status != DB_CURSOR_SUCCESS || cursor_get_tuple_value_list (&cursor_id, cnt, vals) != NO_ERROR)
 	{
 	  /*
 	   * This isn't really an error condition, especially when we are in an
@@ -452,6 +461,11 @@ pt_get_one_tuple_from_list_id (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE
 	   * result, but don't report an error.
 	   */
 	  result = 0;
+	  if (cursor_status == DB_CURSOR_SUCCESS && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* there is a tuple, but a value of it found no memory */
+	      PT_ERRORc (parser, tree, er_msg ());
+	    }
 	}
       else if (cursor_next_tuple (&cursor_id) == DB_CURSOR_SUCCESS)
 	{
@@ -595,7 +609,16 @@ pt_associate_label_with_value (const char *label, DB_VALUE * val)
 int
 pt_associate_label_with_value_check_reference (const char *label, DB_VALUE * val)
 {
-  int is_ref = pt_is_reference_to_reusable_oid (val);
+  int is_ref;
+
+  if (val == NULL)
+    {
+      /* the copy that the caller made of the value found no memory */
+      ASSERT_ERROR_AND_SET (is_ref);
+      return is_ref;
+    }
+
+  is_ref = pt_is_reference_to_reusable_oid (val);
   if (is_ref < 0)
     {
       return is_ref;
@@ -931,6 +954,82 @@ pt_evaluate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * db_values,
 }
 
 /*
+ * pt_evaluate_function_holder () - evaluate a PT_FUNCTION_HOLDER expression by
+ *	recursively evaluating the held function's arguments, then invoking the
+ *	function on the resulting values
+ *   parser(in): the parser context
+ *   tree(in): a PT_EXPR node whose op is PT_FUNCTION_HOLDER
+ *   db_values(out): the function result on success; a parser error is raised
+ *		     otherwise
+ *   having_serial(in): passed through to argument evaluation
+ *
+ * pt_evaluate_function serves constant folding and takes only PT_VALUE arguments: there a column or a host variable
+ * must not be evaluated.  Here the tree is executed (a residual DEFAULT at DDL time, or its Compact DEFAULT Tree on
+ * the client), where an argument that is a STABLE or VOLATILE operator is evaluated too, into temporaries: the tree
+ * is not changed, so a cached DEFAULT never has an argument frozen into a constant.  The two share how the arguments
+ * are gathered and the function is called: keep them in step.
+ */
+static void
+pt_evaluate_function_holder (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * db_values, bool having_serial)
+{
+  PT_NODE *func = tree->info.expr.arg1;
+  PT_NODE *operand_node;
+  DB_VALUE *func_args = NULL, **func_arg_ptrs = NULL;
+  int func_num_args = 0, func_arg_i;
+
+  if (func == NULL || !pt_is_expr_wrapped_function (parser, func))
+    {
+      PT_ERRORmf (parser, tree, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
+		  pt_short_print (parser, tree));
+      return;
+    }
+
+  func_num_args = pt_length_of_list (func->info.function.arg_list);
+  if (func_num_args > 0)
+    {
+      func_args = (DB_VALUE *) calloc (func_num_args, sizeof (DB_VALUE));
+      func_arg_ptrs = (DB_VALUE **) calloc (func_num_args, sizeof (DB_VALUE *));
+      if (func_args == NULL || func_arg_ptrs == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  func_num_args * (sizeof (DB_VALUE) + sizeof (DB_VALUE *)));
+	  PT_ERRORc (parser, tree, er_msg ());
+	  free_and_init (func_args);
+	  free_and_init (func_arg_ptrs);
+	  return;
+	}
+    }
+
+  operand_node = func->info.function.arg_list;
+  for (func_arg_i = 0; func_arg_i < func_num_args; func_arg_i++)
+    {
+      db_make_null (&func_args[func_arg_i]);
+      pt_evaluate_tree_internal (parser, operand_node, &func_args[func_arg_i], 1, having_serial);
+      if (pt_has_error (parser))
+	{
+	  break;
+	}
+      func_arg_ptrs[func_arg_i] = &func_args[func_arg_i];
+      operand_node = operand_node->next;
+    }
+
+  if (!pt_has_error (parser)
+      && pt_evaluate_function_w_args (parser, func->info.function.function_type, func_arg_ptrs,
+				      func_num_args, db_values) != 1)
+    {
+      PT_ERRORmf (parser, tree, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
+		  pt_short_print (parser, tree));
+    }
+
+  for (func_arg_i = 0; func_arg_i < func_num_args; func_arg_i++)
+    {
+      db_value_clear (&func_args[func_arg_i]);
+    }
+  free_and_init (func_args);
+  free_and_init (func_arg_ptrs);
+}
+
+/*
  * pt_evaluate_tree_internal () -
  *   return: none
  *   parser(in):
@@ -980,9 +1079,9 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
     case PT_HOST_VAR:
     case PT_VALUE:
       val = pt_value_to_db (parser, tree);
-      if (val)
+      if (val && db_value_clone (val, db_values) != NO_ERROR)
 	{
-	  (void) db_value_clone (val, db_values);
+	  PT_ERRORc (parser, tree, er_msg ());
 	}
       break;
 
@@ -1017,7 +1116,10 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
       if (tree->info.insert_value.is_evaluated)
 	{
 	  /* Node was already evaluated, just copy the stored value */
-	  (void) db_value_clone (&tree->info.insert_value.value, db_values);
+	  if (db_value_clone (&tree->info.insert_value.value, db_values) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, tree, er_msg ());
+	    }
 	}
       else
 	{
@@ -1029,11 +1131,7 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
     case PT_EXPR:
       if (tree->info.expr.op == PT_FUNCTION_HOLDER)
 	{
-	  if (pt_evaluate_function (parser, tree->info.expr.arg1, db_values) != NO_ERROR)
-	    {
-	      PT_ERRORmf (parser, tree, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
-			  pt_short_print (parser, tree));
-	    }
+	  pt_evaluate_function_holder (parser, tree, db_values, having_serial);
 	  break;
 	}
       if (tree->or_next)
@@ -1274,6 +1372,14 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 	      domain = pt_type_enum_to_db_domain (common_type);
 	      domain = tp_domain_cache (domain);
 	    }
+	  if (domain == NULL && pt_has_error (parser))
+	    {
+	      /* the domain of a JSON schema that found no memory */
+	      pr_clear_value (&opd1);
+	      pr_clear_value (&opd2);
+	      pr_clear_value (&opd3);
+	      break;
+	    }
 
 	  /* PT_BETWEEN_xxxx, PT_ASSIGN, PT_LIKE_ESCAPE do not need to be evaluated and will return 0 from
 	   * 'pt_evaluate_db_value_expr()' */
@@ -1284,6 +1390,11 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 		{
 		  PT_ERRORmf (parser, tree, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
 			      pt_short_print (parser, tree));
+		}
+	      else if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  /* a comparison of JSON values found no memory: see pt_fold_const_expr () */
+		  PT_ERRORc (parser, tree, er_msg ());
 		}
 	    }
 
@@ -1402,6 +1513,7 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
 	    {			/* do_call_method returns at most one value */
 	      if (db_value_clone (val, db_values) != NO_ERROR)
 		{
+		  PT_ERRORc (parser, tree, er_msg ());
 		  db_make_null (db_values);
 		}
 	      pr_free_ext_value (val);
