@@ -1911,7 +1911,8 @@ exit:
 }
 
 static int
-jsp_drop_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, const char *owner_name, MOP owner_mop)
+jsp_drop_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, const char *owner_name, MOP owner_mop,
+		   bool if_exists)
 {
   int err;
   MOP pkg_code_mop;
@@ -1958,6 +1959,11 @@ jsp_drop_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, const char *
 
     if (!has_scode_body)
       {
+	if (if_exists)
+	  {
+	    // not er_set (): the error log would show an error for a statement that succeeds
+	    goto cleanup0;
+	  }
 	err = ER_PKG_BODY_NOT_EXIST;
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
 	goto cleanup0;
@@ -4327,13 +4333,7 @@ jsp_drop_package (PARSER_CONTEXT *parser, PT_NODE *statement)
 
       if (statement->info.pkg.for_body)
 	{
-	  err = jsp_drop_pkg_body (parser, unique_name, owner_name, owner_mop);
-	  if (err == ER_PKG_BODY_NOT_EXIST && statement->info.pkg.if_exists)
-	    {
-	      er_clear ();
-	      err = NO_ERROR;
-	      continue;
-	    }
+	  err = jsp_drop_pkg_body (parser, unique_name, owner_name, owner_mop, statement->info.pkg.if_exists);
 	}
       else
 	{
@@ -4341,13 +4341,7 @@ jsp_drop_package (PARSER_CONTEXT *parser, PT_NODE *statement)
 	  if (pkg_mop == NULL)
 	    {
 	      // a package with only its body, or with neither under IF EXISTS (see the validation above)
-	      err = jsp_drop_pkg_body (parser, unique_name, owner_name, owner_mop);
-	      if (err == ER_PKG_BODY_NOT_EXIST && statement->info.pkg.if_exists)
-		{
-		  er_clear ();
-		  err = NO_ERROR;
-		  continue;
-		}
+	      err = jsp_drop_pkg_body (parser, unique_name, owner_name, owner_mop, statement->info.pkg.if_exists);
 	    }
 	  else
 	    {
