@@ -15645,7 +15645,7 @@ planner_next_joined_node (QO_PLANNER * planner, BITSET * joined_nodes, BITSET * 
   for (int i = bitset_iterate (nodeset, &bi); i != -1; i = bitset_next_member (&bi))
     {
       QO_NODE *node = QO_ENV_NODE (planner->env, i);
-      double selectivity = 1.0, node_rows;
+      double selectivity = 1.0, matches, node_rows;
       bool is_connected = false;
 
       for (int t = 0; t < (signed) planner->T; t++)
@@ -15670,15 +15670,27 @@ planner_next_joined_node (QO_PLANNER * planner, BITSET * joined_nodes, BITSET * 
 	  continue;
 	}
 
-      node_rows = MAX (1.0, *rows * planner->node_info[i]->cardinality * selectivity);
-      if (QO_NODE_IS_SEMI_ANTI_JOIN (node))
+      /* the rows of the node that match a row joined, on average */
+      matches = planner->node_info[i]->cardinality * selectivity;
+      switch (QO_NODE_PT_JOIN_TYPE (node))
 	{
-	  node_rows = MIN (node_rows, *rows);
+	case PT_JOIN_SEMI:
+	  node_rows = *rows * MIN (1.0, matches);
+	  break;
+	case PT_JOIN_ANTI:
+	  node_rows = *rows * (1.0 - MIN (1.0, matches));
+	  break;
+	case PT_JOIN_LEFT_OUTER:
+	  node_rows = *rows * MAX (1.0, matches);
+	  break;
+	case PT_JOIN_RIGHT_OUTER:
+	  node_rows = MAX (*rows * matches, planner->node_info[i]->cardinality);
+	  break;
+	default:
+	  node_rows = *rows * matches;
+	  break;
 	}
-      else if (!bitset_is_empty (&(QO_NODE_OUTER_DEP_SET (node))))
-	{
-	  node_rows = MAX (node_rows, *rows);
-	}
+      node_rows = MAX (1.0, node_rows);
       if (next_node == NULL || node_rows < next_rows)
 	{
 	  next_node = node;
