@@ -600,6 +600,29 @@ log_2pc_dblink_abort_after_prepare (THREAD_ENTRY * thread_p, LOG_TDES * tdes, DB
 
   return state;
 }
+
+/*
+ * log_2pc_dblink_end_after_prepare - end a transaction whose first phase failed after its XA prepares went out
+ *
+ * return: nothing
+ *
+ *   tdes(in/out): the coordinator transaction
+ *   participants(in): its participants
+ *   decision(out): false
+ *   state(out): state of the transaction after it ended
+ *
+ * NOTE: log_2pc_dblink_abort_after_prepare () only aborts locally and hands the abort to the daemon. The transaction
+ *       must also end here, as the abort of the first phase does: the caller of a PREPARE TO COMMIT goes on with a
+ *       true decision to write the prepare record, and a COMMIT leaves the descriptor ABORTED for the next statement.
+ */
+static void
+log_2pc_dblink_end_after_prepare (THREAD_ENTRY * thread_p, LOG_TDES * tdes, DBLINK_CONN_INFO * participants,
+				  bool * decision, TRAN_STATE * state)
+{
+  (void) log_2pc_dblink_abort_after_prepare (thread_p, tdes, participants);
+  *decision = false;
+  *state = log_complete (thread_p, tdes, LOG_ABORT, LOG_NEED_NEWTRID, LOG_NEED_TO_WRITE_EOT_LOG);
+}
 #endif /* CCI_XA */
 
 /*
@@ -736,7 +759,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	  if (error != NO_ERROR)
 	    {
 	      log_sysop_abort (thread_p);
-	      *state = log_2pc_dblink_abort_after_prepare (thread_p, tdes, participants);
+	      log_2pc_dblink_end_after_prepare (thread_p, tdes, participants, decision, state);
 	      return error;
 	    }
 	}
@@ -756,7 +779,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 						   participants[i].conn_handle, new_state);
 	  if (error != NO_ERROR)
 	    {
-	      *state = log_2pc_dblink_abort_after_prepare (thread_p, tdes, participants);
+	      log_2pc_dblink_end_after_prepare (thread_p, tdes, participants, decision, state);
 	      return error;
 	    }
 	}

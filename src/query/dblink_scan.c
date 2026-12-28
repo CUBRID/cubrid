@@ -1081,13 +1081,27 @@ dblink_request_scope::~dblink_request_scope ()
  * Note: An interrupt of the transaction cancels the remote request it waits on (qmgr_dblink_cancel_request ()),
  *       and the request returns with the remote's error, which ends the statement. Clear the interrupt then, as a
  *       lock wait does when it gives up for one, or the next statement of the transaction fails with it too.
+ *       Report the cancel itself (ER_INTERRUPTED) in place of the remote's error, as a local lock wait does: the
+ *       client stops the rest of a batch (ux_execute_batch (), ux_execute_array ()) only for that error.
+ *       A query timeout, which logtb_is_interrupted () reports as well, sets no interrupt and keeps the remote's
+ *       error.
  */
 static void
 dblink_request_failed (THREAD_ENTRY * thread_p)
 {
   bool continue_checking = true;
+  LOG_TDES *tdes;
 
-  (void) logtb_is_interrupted (thread_p != NULL ? thread_p : thread_get_thread_entry_info (), true, &continue_checking);
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (tdes != NULL && tdes->interrupt && logtb_is_interrupted (thread_p, true, &continue_checking))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+    }
 }
 
 int
