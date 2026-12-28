@@ -365,7 +365,8 @@ stats_update_statistics_internal (THREAD_ENTRY * thread_p, OID * class_id_p, boo
       if (use_provided_ndv)
 	{
 	  /* the row count rides along with the provided NDV: the scan that counted the one counted the other, so 0 is a
-	   * table without rows, not a missing count */
+	   * table without rows, not a missing count. A scan that samples pages (statistics_sampling_threshold_pages)
+	   * counts 0 also when no page it read has a visible row. */
 	  rs_total_rows = class_attr_ndv->total_rows;
 	  cls_info_p->ci_tot_objects = rs_total_rows;
 	}
