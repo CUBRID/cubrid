@@ -3407,6 +3407,38 @@ disk_rv_redo_delete_volume (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 }
 
 /*
+ * disk_rv_remove_undone_volumes () - remove the volumes that redo mounted again after the last volume to be deleted
+ *
+ * return        : void
+ * thread_p (in) : thread entry
+ * volid (in)    : the largest volume identifier of the pending deletions that are decided
+ *
+ * note: only the last permanent volume is deleted, so a volume with a larger id did not exist when volid was deleted:
+ *       its creation had been undone. redo of that creation (RVDK_NEWVOL) mounts the volume again, and its undo is
+ *       logged as RVLOG_OUTSIDE_LOGICAL_REDO_NOOP, which does not remove it. it is in disk cache only if the creation
+ *       reached the second RVDK_FORMAT, so look for mounted volumes and not for cached ones. a volume created after the
+ *       deletion may be mounted too when crash recovery starts; redo has yet to reach its RVDK_NEWVOL, which creates it
+ *       again.
+ */
+static void
+disk_rv_remove_undone_volumes (THREAD_ENTRY * thread_p, VOLID volid)
+{
+  VOLID undone_volid = volid;
+
+  while (fileio_get_volume_descriptor (undone_volid + 1) != NULL_VOLDES)
+    {
+      undone_volid++;
+    }
+
+  /* the largest id first: a volume leaves the disk cache only as the last permanent one */
+  for (; undone_volid > volid; undone_volid--)
+    {
+      disk_delete_volume_finish (thread_p, undone_volid, fileio_get_volume_label (undone_volid, PEEK), false);
+      disk_Delvol_volinfo_stale = true;
+    }
+}
+
+/*
  * disk_rv_finish_pending_delete_volume () - recovery meets the creation of permanent volume volid while deletions are
  *                                           pending. only the last permanent volume is deleted and a new volume
  *                                           takes the id after the last one, so every pending deletion of volid or a
@@ -3431,6 +3463,10 @@ disk_rv_finish_pending_delete_volume (THREAD_ENTRY * thread_p, VOLID volid)
   qsort (disk_Delvol_pending, disk_Delvol_pending_count, sizeof (DISK_DELVOL_PENDING),
 	 disk_delvol_pending_compare_desc);
 
+  if (disk_Delvol_pending[0].volid >= volid)
+    {
+      disk_rv_remove_undone_volumes (thread_p, disk_Delvol_pending[0].volid);
+    }
   for (i = 0; i < disk_Delvol_pending_count && disk_Delvol_pending[i].volid >= volid; i++)
     {
       disk_delete_volume_finish (thread_p, disk_Delvol_pending[i].volid, disk_Delvol_pending[i].vol_fullname, false);
@@ -3473,9 +3509,10 @@ disk_rv_exclude_pending_delete_volume (THREAD_ENTRY * thread_p)
   /* redo may have changed the heap record */
   if (boot_reset_db_parm (thread_p) != NO_ERROR)
     {
-      /* the copy from before redo may still count the noted volumes, and then they stay in disk cache */
-      _er_log_debug (ARG_FILE_LINE, "disk_rv_exclude_pending_delete_volume: cannot read boot_Db_parm after redo; "
-		     "%d noted volume(s) may stay in disk cache\n", disk_Delvol_pending_count);
+      /* the copy from before redo may have fewer volumes, and then a volume in use would leave disk cache */
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "disk_rv_exclude_pending_delete_volume: cannot read "
+			 "boot_Db_parm after redo (%d noted volume deletion(s))", disk_Delvol_pending_count);
+      return;
     }
   last_volid = xboot_find_last_permanent (thread_p);
 
@@ -3483,6 +3520,10 @@ disk_rv_exclude_pending_delete_volume (THREAD_ENTRY * thread_p)
   qsort (disk_Delvol_pending, disk_Delvol_pending_count, sizeof (DISK_DELVOL_PENDING),
 	 disk_delvol_pending_compare_desc);
 
+  if (disk_Delvol_pending[0].volid > last_volid)
+    {
+      disk_rv_remove_undone_volumes (thread_p, disk_Delvol_pending[0].volid);
+    }
   for (i = 0; i < disk_Delvol_pending_count && disk_Delvol_pending[i].volid > last_volid; i++)
     {
       disk_cache_remove_volume (thread_p, disk_Delvol_pending[i].volid);
@@ -3506,7 +3547,7 @@ disk_rv_dump_delete_volume (FILE * fp, int length_ignore, void *data)
  * return        : void
  * thread_p (in) : thread entry
  *
- * note: boot_Db_parm must already hold its state after undo.
+ * note: undo must be over; boot_Db_parm then tells which deletions were rolled back.
  */
 void
 disk_rv_complete_delete_volume (THREAD_ENTRY * thread_p)
@@ -3530,12 +3571,23 @@ disk_rv_complete_delete_volume (THREAD_ENTRY * thread_p)
       return;
     }
 
+  if (boot_reset_db_parm (thread_p) != NO_ERROR)
+    {
+      /* the volume files are removed below by what it says, and that cannot be undone */
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "disk_rv_complete_delete_volume: cannot read boot_Db_parm "
+			 "after undo (%d noted volume deletion(s))", disk_Delvol_pending_count);
+      return;
+    }
   last_volid = xboot_find_last_permanent (thread_p);
 
   /* the largest id first: a volume leaves the disk cache only as the last permanent one */
   qsort (disk_Delvol_pending, disk_Delvol_pending_count, sizeof (DISK_DELVOL_PENDING),
 	 disk_delvol_pending_compare_desc);
 
+  if (disk_Delvol_pending[0].volid > last_volid)
+    {
+      disk_rv_remove_undone_volumes (thread_p, disk_Delvol_pending[0].volid);
+    }
   for (i = 0; i < disk_Delvol_pending_count; i++)
     {
       DISK_DELVOL_PENDING *entry = &disk_Delvol_pending[i];
