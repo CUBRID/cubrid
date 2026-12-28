@@ -5358,6 +5358,17 @@ xts_process_indx_info (char *ptr, const INDX_INFO * indx_info)
 
   ptr = or_pack_int (ptr, indx_info->func_idx_col_id);
 
+  ptr = or_pack_int (ptr, indx_info->num_key_attrs);
+
+  offset = xts_save_int_array (indx_info->key_attr_ids, indx_info->num_key_attrs);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  ptr = or_pack_int (ptr, indx_info->key_prefix_length);
+
   /* the B-tree's key domain: the server matches it with the root header's, which keeps an OBJECT key as OBJECT (its
    * key values are OIDs) - so no OBJECT-to-OID packing here */
   ptr = or_pack_domain (ptr, indx_info->key_type, 0, 0);
@@ -7838,6 +7849,9 @@ xts_sizeof_indx_info (const INDX_INFO * indx_info)
 	   + OR_INT_SIZE	/* use_iss boolean (int) */
 	   + OR_INT_SIZE	/* ils_prefix_len (int) */
 	   + OR_INT_SIZE	/* func_idx_col_id (int) */
+	   + OR_INT_SIZE	/* num_key_attrs */
+	   + PTR_SIZE		/* key_attr_ids */
+	   + OR_INT_SIZE	/* key_prefix_length */
 	   + OR_INT_SIZE	/* iss_range's range */
 	   + PTR_SIZE);		/* iss_range's key1 */
 
@@ -9497,7 +9511,13 @@ xts_debug_check (const T &t, char *pack_start, const char *pack_end)
   //     check original data is same as resulted data after pack/unpack
   //
 
-  stx_init_xasl_unpack_info (NULL, xts_Stream_buffer, xts_Stream_size);
+  if (stx_init_xasl_unpack_info (NULL, xts_Stream_buffer, xts_Stream_size) != NO_ERROR)
+    {
+      return;
+    }
+  get_xasl_unpack_info_ptr (NULL)->track_allocated_bufers = 1;
+  // the client does not clear the error of an earlier check elsewhere
+  stx_set_xasl_errcode (NULL, NO_ERROR);
 
   // check sizeof is correct
   std::size_t buf_size = pack_end - pack_start;
@@ -9507,22 +9527,31 @@ xts_debug_check (const T &t, char *pack_start, const char *pack_end)
   // build object from packed data
   T unpack_t;
   char * unpack_end = stx_build (NULL, pack_start, unpack_t);
-  if (unpack_end != pack_end)
+  if (unpack_end == NULL)
     {
-      // this leads to build corruption
-      assert (false);
+      // a value found no memory: there is nothing to compare
+      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
+    }
+  else
+    {
+      if (unpack_end != pack_end)
+	{
+	  // this leads to build corruption
+	  assert (false);
+	}
+
+      if (!xasl_stream_compare (t, unpack_t))
+	{
+	  // data is not consistent
+	  assert (false);
+	}
+
+      xts_debug_clear (unpack_t);
     }
 
-  if (!xasl_stream_compare (t, unpack_t))
-    {
-      // data is not consistent
-      assert (false);
-    }
-
-  xts_debug_clear (unpack_t);
-
+  stx_free_visited_ptrs (NULL, unpack_end != NULL);
   xasl_unpack_info* unpack_info = get_xasl_unpack_info_ptr (NULL);
-  db_private_free_and_init (NULL, unpack_info);
+  free_xasl_unpack_info (NULL, unpack_info);
   set_xasl_unpack_info_ptr (NULL, NULL);
 #endif // DEBUG
 }

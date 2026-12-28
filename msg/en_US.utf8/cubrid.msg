@@ -1612,11 +1612,13 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1455 The stored DEFAULT expression of "%1$s" cannot be restored.
 
-1456 Vacuum is late: its buffer of log blocks is full, and more blocks wait in memory. No block is lost.
+1456 The limit of the memory that statements use (runtime_memory_limit) is %1$zu bytes. The page buffer (data_buffer_size), the log buffer (log_buffer_size) and the plan cache (max_plan_cache_entries) leave %2$zu of %3$zu bytes of memory for them. A statement that exceeds a small limit ends with an error, and a limit above what is left can exhaust the memory: lower those parameters, or set runtime_memory_limit.
 
-1457 Vacuum stopped taking new log blocks at block %1$lld: out of memory. Archive logs pile up until the server restarts. Restart it with the TDE key file (_keys) in place; vacuum then processes those blocks.
+1457 Vacuum is late: its buffer of log blocks is full, and more blocks wait in memory. No block is lost.
 
-1458 Last Error
+1458 Vacuum stopped taking new log blocks at block %1$lld: out of memory. Archive logs pile up until the server restarts. Restart it with the TDE key file (_keys) in place; vacuum then processes those blocks.
+
+1459 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

@@ -28,6 +28,7 @@
 #include "system_parameter.h"
 #include "error_context.hpp"
 #include "error_manager.h"
+#include "fault_injection.h"
 #include "master_util.h"
 #include "master_server_monitor.hpp"
 
@@ -59,7 +60,20 @@ server_monitor::~server_monitor ()
 void
 server_monitor::start_monitoring_thread ()
 {
+  sigset_t term_signals;
+
+  /* SIGTERM and SIGINT run css_master_cleanup (), which calls exit (). exit () destroys master_Server_monitor,
+   * and its destructor joins the monitoring thread. If the kernel delivered one of these signals to the
+   * monitoring thread itself, the thread would join itself and cub_master would abort. The new thread inherits
+   * the signal mask of this thread, so block them here while the thread is created and restore the mask after. */
+  sigemptyset (&term_signals);
+  sigaddset (&term_signals, SIGTERM);
+  sigaddset (&term_signals, SIGINT);
+  pthread_sigmask (SIG_BLOCK, &term_signals, &m_child_sigmask);
+
   m_monitoring_thread = std::make_unique<std::thread> (&server_monitor::server_monitor_thread_worker, this);
+
+  pthread_sigmask (SIG_SETMASK, &m_child_sigmask, NULL);
 }
 
 void
@@ -99,6 +113,19 @@ server_monitor::server_monitor_thread_worker ()
 	  {
 	    assert (!m_job_queue.empty ());
 	    consume_job (job);
+
+	    /* the main thread stops this thread while it holds css_Master_socket_anchor_lock (cubrid service stop),
+	     * so the job runs only after that, and must not wait for the lock */
+	    if (job.get_job_type () == job_type::UNREGISTER_SERVER
+		&& FI_INSERTED (FI_TEST_MASTER_MONITOR_UNREGISTER_JOB_HOLD))
+	      {
+		_er_log_debug (ARG_FILE_LINE, "fault injection: the server monitor holds the job of %s until it stops\n",
+			       job.get_server_name ().c_str ());
+		m_monitor_cv_consumer.wait (lock, [this]
+		{
+		  return m_thread_shutdown;
+		});
+	      }
 	  }
       }
       process_job (job);
@@ -308,6 +335,20 @@ server_monitor::try_revive_server (const std::string &exec_path, char *const *ar
     }
   else if (pid == 0)
     {
+      struct sigaction default_action;
+
+      /* this child is a copy of the monitoring thread, which blocks SIGTERM and SIGINT. execv () keeps the signal
+       * mask, so give the server the mask cub_master had before the thread was created. Reset the two signals to
+       * their default action first: execv () would do it anyway, and until then a signal must not run the handler
+       * of cub_master in this copy, which would unlink the unix domain socket file that cub_master still listens on
+       * and call exit (), whose destructor would join this copy of the monitoring thread from itself. */
+      memset (&default_action, 0, sizeof (default_action));
+      default_action.sa_handler = SIG_DFL;
+      sigemptyset (&default_action.sa_mask);
+      (void) sigaction (SIGTERM, &default_action, NULL);
+      (void) sigaction (SIGINT, &default_action, NULL);
+      (void) pthread_sigmask (SIG_SETMASK, &m_child_sigmask, NULL);
+
       execv (exec_path.c_str (), argv);
       /* the exec failed. end this copy of cub_master at once, without its atexit handlers or destructors.
        * the parent sees the exit as a quick failure of the revive. */
@@ -318,33 +359,6 @@ server_monitor::try_revive_server (const std::string &exec_path, char *const *ar
       return pid;
     }
 }
-void
-server_monitor::shutdown_server (const std::string &server_name)
-{
-  int rv;
-  auto entry = m_server_entry_map.find (server_name);
-
-  if (entry != m_server_entry_map.end ())
-    {
-
-      if (entry->second.get_need_revive ())
-	{
-	  er_log_debug (ARG_FILE_LINE,
-			"[Server Monitor] [%s] Server is shutdown. Reviving the server will not be tried.",
-			server_name.c_str());
-	}
-      else
-	{
-	  css_process_start_shutdown_by_name (const_cast<char *> (server_name.c_str()));
-
-	  er_log_debug (ARG_FILE_LINE,
-			"[Server Monitor] [%s] Server is already revived. Server monitor will terminate the server. (pid : %d)",
-			server_name.c_str(), entry->second.get_pid());
-	}
-      m_server_entry_map.erase (entry);
-    }
-}
-
 void
 server_monitor::produce_job_internal (job_type job_type, int pid, const std::string &exec_path,
 				      const std::string &args, const std::string &server_name)
@@ -386,9 +400,6 @@ server_monitor::process_job (job &consume_job)
       break;
     case job_type::CONFIRM_REVIVE_SERVER:
       check_server_revived (consume_job.get_server_name(), consume_job.get_pid ());
-      break;
-    case job_type::SHUTDOWN_SERVER:
-      shutdown_server (consume_job.get_server_name());
       break;
     case job_type::JOB_MAX:
     default:

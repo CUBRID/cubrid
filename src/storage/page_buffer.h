@@ -381,6 +381,7 @@ extern int pgbuf_invalidate_all (THREAD_ENTRY * thread_p, VOLID volid);
 extern int pgbuf_invalidate (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 #endif /* NDEBUG */
 extern PAGE_PTR pgbuf_flush_with_wal (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
+extern int pgbuf_flush_and_wait (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 extern void pgbuf_flush_if_requested (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern int pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio,
 					  PERF_UTIME_TRACKER * time_tracker, bool * stop);
@@ -442,6 +443,7 @@ extern void pgbuf_unfix_all (THREAD_ENTRY * thread_p);
 extern int pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count);
 extern bool pgbuf_has_unbuffered_page (const VPID * vpids, int count);
 extern void pgbuf_set_lsa_as_temporary (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
+extern bool pgbuf_is_temporary_purpose_volume (VOLID volid);
 extern void pgbuf_set_page_ptype (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PAGE_TYPE ptype);
 extern bool pgbuf_is_lsa_temporary (PAGE_PTR pgptr);
 extern bool pgbuf_check_page_ptype (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PAGE_TYPE ptype);
@@ -490,6 +492,7 @@ extern int pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void pgbuf_rv_flush_page_dump (FILE * fp, int length, void *data);
 
 extern int pgbuf_get_fix_count (PAGE_PTR pgptr);
+extern bool pgbuf_has_only_own_new_pages (THREAD_ENTRY * thread_p);
 extern int pgbuf_get_hold_count (THREAD_ENTRY * thread_p);
 #if !defined (NDEBUG)
 extern bool pgbuf_holds_heap_or_btree_page (THREAD_ENTRY * thread_p);

@@ -756,6 +756,7 @@ struct sm_class
   int object_size;		/* memory size in bytes */
   int att_count;		/* number of instance attributes */
   SM_ATTRIBUTE *attributes;	/* list of instance attribute definitions */
+  SM_ATTRIBUTE **attributes_by_name;	/* attributes, sorted by name; see classobj_fixup_loaded_class () */
   SM_ATTRIBUTE *shared;		/* list of shared attribute definitions */
   int shared_count;		/* number of shared attributes */
   int class_attribute_count;	/* number of class attributes */
@@ -1090,6 +1091,7 @@ extern int classobj_add_template_reference (SM_TEMPLATE * template_ptr, MOP obj)
 /* Class */
 extern SM_CLASS *classobj_make_class (const char *name);
 extern void classobj_free_class (SM_CLASS * class_);
+extern void classobj_detach_class (SM_CLASS * class_);
 extern int classobj_class_size (SM_CLASS * class_);
 
 extern int classobj_install_template (SM_CLASS * class_, SM_TEMPLATE * flat, int saverep);
