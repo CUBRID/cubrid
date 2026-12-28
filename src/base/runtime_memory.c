@@ -1269,7 +1269,7 @@ rtmem_account_get_abort_bytes (const rtmem_query_account_t * acc)
 static inline int64_t rtmem_sum_untunable (void);
 static inline void rtmem_sum_stats (int64_t * out_untunable, int64_t * out_freeable);
 static RTMEM_NOINLINE_COLD void rtmem_recheck_cancel_aborts_if_below_limit (bool is_scan);
-static bool rtmem_account_must_end (const rtmem_query_account_t * acc);
+static bool rtmem_account_must_end (rtmem_query_account_t * acc);
 
 static RTMEM_NOINLINE_COLD void
 rtmem_notify_untunable_drift (void)
@@ -2386,9 +2386,10 @@ rtmem_account_session_bytes (const rtmem_query_account_t * acc)
 }
 
 /* Whether a chosen statement must end now: the server is still over its limit, and the session holds no less than when it was
- * chosen. A session that has given back is measured anew by the next scan. */
+ * chosen. A session that has given back is no longer asked to end, or each of its interrupt checks would look at all accounts:
+ * the next scan measures it anew, and so does its own growth before that. */
 static bool
-rtmem_account_must_end (const rtmem_query_account_t * acc)
+rtmem_account_must_end (rtmem_query_account_t * acc)
 {
   int64_t limit = (int64_t) __atomic_load_n (&g_rtmem_limit_bytes.v, __ATOMIC_ACQUIRE);
   int64_t t = __atomic_load_n (&g_rtmem_tunable.v, __ATOMIC_RELAXED);
@@ -2396,7 +2397,12 @@ rtmem_account_must_end (const rtmem_query_account_t * acc)
     {
       return false;
     }
-  return (rtmem_account_session_bytes (acc) + 1023) / 1024 >= rtmem_account_get_kib (acc);
+  if ((rtmem_account_session_bytes (acc) + 1023) / 1024 >= rtmem_account_get_kib (acc))
+    {
+      return true;
+    }
+  rtmem_account_clear_abort_req (acc);
+  return false;
 }
 
 /* The statement of this account ends at its next check, or at once if it asks for a large block. */
