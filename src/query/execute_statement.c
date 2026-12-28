@@ -25971,7 +25971,7 @@ server_find (PT_NODE * node_server, PT_NODE * node_owner)
   DB_VALUE values[2];
   int au_save;
   int rec_cnt = 0;
-  int saved_opt_level;
+  int saved_opt_level, saved_row_count;
 
   PARSER_CONTEXT *parser = parser_create_parser ();
   if (parser == NULL)
@@ -25992,8 +25992,12 @@ server_find (PT_NODE * node_server, PT_NODE * node_owner)
   saved_opt_level = prm_get_integer_value (PRM_ID_OPTIMIZATION_LEVEL);
   prm_set_integer_value (PRM_ID_OPTIMIZATION_LEVEL, 1);
 
+  /* the statement being compiled may read ROW_COUNT (), which the internal query must not change */
+  saved_row_count = db_get_row_count_cache ();
+
   error = db_compile_and_execute_local (query, &query_result, &query_error);
 
+  db_update_row_count_cache (saved_row_count);
   prm_set_integer_value (PRM_ID_OPTIMIZATION_LEVEL, saved_opt_level);
 
   if (error < 0)

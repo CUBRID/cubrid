@@ -15073,6 +15073,24 @@ pt_evaluate_length_as_varchar (PARSER_CONTEXT * parser, PT_OP_TYPE op, DB_VALUE 
 }
 
 /*
+ * pt_get_row_count () - the value of ROW_COUNT (): the rows that the statement executed before changed
+ *   return: row count of the session, -1 after a statement that changes no rows
+ */
+int
+pt_get_row_count (void)
+{
+  int row_count = db_get_row_count_cache ();
+
+  if (row_count == DB_ROW_COUNT_NOT_SET)
+    {
+      /* the client does not know it yet: read it from the server and keep it */
+      db_get_row_count (&row_count);
+      db_update_row_count_cache (row_count);
+    }
+  return row_count;
+}
+
+/*
  * pt_evaluate_db_value_expr () - apply op to db_value opds & place it in result
  *   return: 1 if evaluation succeeded, 0 otherwise
  *   parser(in): handle to the parser context
@@ -19353,18 +19371,8 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
       }
 
     case PT_ROW_COUNT:
-      {
-	int row_count = db_get_row_count_cache ();
-	if (row_count == DB_ROW_COUNT_NOT_SET)
-	  {
-	    /* We do not have a cached value of row count. In this case we read it from the server and update the
-	     * cached value */
-	    db_get_row_count (&row_count);
-	    db_update_row_count_cache (row_count);
-	  }
-	db_make_int (result, row_count);
-	return 1;
-      }
+      db_make_int (result, pt_get_row_count ());
+      return 1;
 
     case PT_LAST_INSERT_ID:
       if (csession_get_last_insert_id (&tmp_val, !obt_Last_insert_id_generated) != NO_ERROR)
@@ -20823,15 +20831,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
     }
   else if (op == PT_ROW_COUNT)
     {
-      int row_count = db_get_row_count_cache ();
-      if (row_count == DB_ROW_COUNT_NOT_SET)
-	{
-	  /* Read the value from the server and cache it */
-	  db_get_row_count (&row_count);
-	  db_update_row_count_cache (row_count);
-	}
-      db_make_int (&dbval_res, row_count);
-      result = pt_dbval_to_value (parser, &dbval_res);
+      /* not folded: a driver compiles the statement once and executes it many times, each after another statement.
+       * An execution reads the count of its own when it makes the XASL (pt_to_regu_variable ()) */
       goto end;
     }
   else if (op == PT_COERCIBILITY)
