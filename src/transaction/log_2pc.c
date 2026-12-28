@@ -1376,7 +1376,7 @@ log_2pc_attach_client (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_TDES * clie
  * NOTE: The attach ends the current transaction. Its caller ends it first, as ROLLBACK does, outside the transaction
  *       table (xtran_server_2pc_attach_global_tran ()). Refusing here before keeps an attach that cannot succeed from
  *       rolling the current transaction back. One can still fail after it, when the prepared transaction is busy or
- *       has ended meanwhile.
+ *       has ended meanwhile: the caller then reports the rollback.
  */
 int
 log_2pc_check_attach (THREAD_ENTRY * thread_p, int gtrid, bool * is_current)
@@ -1406,8 +1406,13 @@ log_2pc_check_attach (THREAD_ENTRY * thread_p, int gtrid, bool * is_current)
       return ER_LOG_2PC_CANNOT_ATTACH;
     }
 
+  /* the same search as log_2pc_attach_global_tran (): without CCI_XA it looks only when there is a loose end */
   TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+#ifdef CCI_XA
   is_found = (log_2pc_find_tran_descriptor (gtrid) != NULL);
+#else
+  is_found = (log_Gl.trantable.num_prepared_loose_end_indices > 0 && log_2pc_find_tran_descriptor (gtrid) != NULL);
+#endif
   TR_TABLE_CS_EXIT (thread_p);
 
   if (!is_found)

@@ -683,7 +683,12 @@ xtran_server_2pc_recovery_prepared (THREAD_ENTRY * thread_p, int gtrids[], int s
 int
 xtran_server_2pc_attach_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 {
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  int new_tran_index;
   bool is_current;
+  bool has_work = false;
+  const char *prog_name, *user_name, *host_name;
+  int pid;
 
   if (log_2pc_check_attach (thread_p, gtrid, &is_current) != NO_ERROR)
     {
@@ -692,13 +697,27 @@ xtran_server_2pc_attach_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 
   if (!is_current)
     {
+      /* is there work that the rollback loses? */
+      has_work = logtb_has_updated (thread_p) || log_2pc_is_tran_distributed (LOG_FIND_TDES (tran_index));
+
       /* End the current transaction as ROLLBACK does: its DBLink connections too, and its DBLink participants get the
        * decision. The attach would abort it in the transaction table (log_2pc_attach_client ()), where a participant
        * that does not answer stops every transaction from starting, and would leave its DBLink connections open. */
       (void) xtran_server_abort (thread_p);
     }
 
-  return log_2pc_attach_global_tran (thread_p, gtrid);
+  new_tran_index = log_2pc_attach_global_tran (thread_p, gtrid);
+  if (new_tran_index == NULL_TRAN_INDEX && has_work)
+    {
+      /* The prepared transaction ended or got busy after the check, and the current transaction is already rolled
+       * back: the client must end its side too, or its next statements run without the lost work and can commit.
+       * Without lost work the attach error stays (fn_xa_end_tran () takes ER_LOG_2PC_UNKNOWN_GTID as an ended
+       * branch). */
+      (void) logtb_find_client_name_host_pid (tran_index, &prog_name, &user_name, &host_name, &pid);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, tran_index, user_name, host_name, pid);
+    }
+
+  return new_tran_index;
 }
 
 /*
