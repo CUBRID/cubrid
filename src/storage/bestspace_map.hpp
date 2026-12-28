@@ -38,6 +38,11 @@
 
 namespace cubstorage
 {
+  // the bytes of all bestspaces of the server, with their shards and maps. No statement holds them: like the plan cache
+  // they are set aside from the memory of the statements (work_memory.c)
+  void bestspace_count_bytes (std::int64_t delta);
+  std::int64_t bestspace_get_total_bytes ();
+
   // the persisted image of one sector (40 bytes in a map page or in the heap header)
   struct bestspace_map_entry
   {
@@ -199,6 +204,7 @@ namespace cubstorage
       // counts[c]: pages with code c over every sector; atomic loads, not a snapshot
       void count_codes (std::uint64_t counts[16]);
       void count (counter id, std::uint64_t value = 1);
+      void count_bytes (std::size_t bytes);
       // feedback () calls that wrote this tier (1..CODE_MAX_TIER) so far: a page of the tier may have more room
       std::uint64_t tier_feedback_count (std::uint8_t code) const;
       void get_usage (std::size_t &bytes, std::uint64_t counters[CNT_LAST]);

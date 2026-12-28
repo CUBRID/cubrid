@@ -3129,7 +3129,7 @@ TEST_F (OosRealVacuumUpdateNotify, CommittedUpdateLeavesThePageItsDroppedChainEm
 // QA saw a vacuum worker wait 300 seconds for a free page buffer in the reclaimer, get ER_CSS_PTHREAD_COND_TIMEDOUT
 // (-1123), and stop the server (LOG FATAL ERROR). Leaving the block unfinished reruns the reclaimer, which finishes
 // the linked prefix the failure left (ADR-0008 decision 3), just as restart recovery would. That wait now reports
-// ER_PB_FREE_BUFFER_TIMEDOUT (-1456) instead (CBRD-28525).
+// ER_PB_FREE_BUFFER_TIMEDOUT (-1457) instead (CBRD-28525).
 // ============================================================================
 class OosRealVacuumReclaimFault : public OosRealVacuumUpdateNotify
 {
