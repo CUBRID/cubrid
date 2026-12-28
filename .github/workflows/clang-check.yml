@@ -1,0 +1,172 @@
+#
+#  Copyright 2026 CUBRID Corporation
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+#
+name: clang-check
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - 'feature/**'
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Base git ref for diff check"
+        required: false
+        default: "HEAD~1"
+        type: string
+      head:
+        description: "Head git ref for diff check"
+        required: false
+        default: "HEAD"
+        type: string
+      mode:
+        description: "Check mode: syntax | tidy-diff | both"
+        required: false
+        default: "both"
+        type: choice
+        options: [both, syntax, tidy-diff]
+
+concurrency:
+  group: clang-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clang-check:
+    name: clang-check
+    runs-on: ubuntu-24.04
+    # Blocking PR gate calibrated against recent develop PRs (0 false positives).
+    # Verified rare false positives on touched lines can be suppressed inline with // NOLINT(<check-name>).
+    env:
+      BUILD_DIR: build-clang-check
+      INSTALL_DIR: /tmp/cubrid-clang-check-install
+      CLANG_VERSION: "19"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+
+      - id: files
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: ./.github/actions/changed-files
+
+      - name: Filter C/C++ changes
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "has_cxx=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          has_cxx="false"
+          for f in ${{ steps.files.outputs.added_modified }}; do
+            case "${f,,}" in
+              *.c|*.cpp|*.cc|*.cxx|*.h|*.hpp|*.hh|*.hxx)
+                has_cxx="true"
+                break
+                ;;
+            esac
+          done
+          echo "has_cxx=$has_cxx" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout cubrid-cci headers only
+        if: steps.filter.outputs.has_cxx == 'true'
+        run: git submodule update --init --depth 1 cubrid-cci
+
+      # Tip: moving clang/clang-tidy/cmake/ninja/bison/flex + 3rdparty headers into a
+      # prebuilt container image eliminates this apt install step (~15-20s -> 0s).
+      # To pin an even newer LLVM release on Ubuntu 24.04, add apt.llvm.org and bump CLANG_VERSION.
+      - name: Install Clang, clang-tidy, and configure tools
+        if: steps.filter.outputs.has_cxx == 'true'
+        run: |
+          sudo apt-get update -yq
+          sudo apt-get install -yq --no-install-recommends \
+            clang-${{ env.CLANG_VERSION }} \
+            clang-tidy-${{ env.CLANG_VERSION }} \
+            cmake \
+            ninja-build \
+            bison \
+            flex \
+            g++ \
+            perl \
+            libncurses-dev \
+            pkg-config
+
+      - name: Cache 3rdparty headers
+        id: cache-3rdparty
+        if: steps.filter.outputs.has_cxx == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.BUILD_DIR }}/3rdparty/include
+            ${{ env.BUILD_DIR }}/3rdparty/Source
+          key: clang-check-3rdparty-headers-${{ runner.os }}-${{ hashFiles('3rdparty/CMakeLists.txt') }}
+
+      - name: Configure CMake (no build)
+        if: steps.filter.outputs.has_cxx == 'true'
+        run: |
+          mkdir -p "${{ env.INSTALL_DIR }}"
+          cmake -S . -B "${{ env.BUILD_DIR }}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_INSTALL_PREFIX="${{ env.INSTALL_DIR }}" \
+            -DENABLE_SYSTEMTAP=OFF \
+            -DWITH_CCI=ON \
+            -DUNIT_TESTS=OFF
+
+      - name: Populate 3rdparty headers on cache miss
+        if: steps.filter.outputs.has_cxx == 'true' && steps.cache-3rdparty.outputs.cache-hit != 'true'
+        run: |
+          ninja -C "${{ env.BUILD_DIR }}" \
+            libexpat libedit lz4 libopenssl libodbc rapidjson re2 libtbb
+          # Keep only header files in 3rdparty/Source to keep the cache compact (~10 MB).
+          find "${{ env.BUILD_DIR }}/3rdparty/Source" -type f \
+            ! \( -name '*.h' -o -name '*.hpp' -o -name '*.hh' -o -name '*.ipp' -o -name '*.inl' -o -path '*/include/*' \) \
+            -delete
+          find "${{ env.BUILD_DIR }}/3rdparty/Source" -type d -empty -delete
+
+      - name: Generate parser/lexer/version headers only
+        if: steps.filter.outputs.has_cxx == 'true'
+        run: |
+          ninja -C "${{ env.BUILD_DIR }}" \
+            gen_csql_grammar gen_csql_lexer \
+            gen_loader_grammar gen_loader_lexer \
+            cubrid_build_version
+
+      - name: Run diff-scoped Clang & clang-tidy check
+        if: steps.filter.outputs.has_cxx == 'true'
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="${{ github.sha }}^1"
+            HEAD_REF="${{ github.sha }}"
+            MODE="both"
+          else
+            BASE_REF="${{ inputs.base }}"
+            HEAD_REF="${{ inputs.head }}"
+            MODE="${{ inputs.mode }}"
+          fi
+
+          python3 .github/scripts/clang_check.py \
+            --build-dir "${{ env.BUILD_DIR }}" \
+            --base "$BASE_REF" \
+            --head "$HEAD_REF" \
+            --mode "$MODE" \
+            --clang "clang-${{ env.CLANG_VERSION }}" \
+            --clangxx "clang++-${{ env.CLANG_VERSION }}" \
+            --clang-tidy "clang-tidy-${{ env.CLANG_VERSION }}" \
+            --fail-on-warning \
+            --github-annotations
