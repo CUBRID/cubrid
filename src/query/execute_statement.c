@@ -17383,12 +17383,14 @@ do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp,
  * return : error code
  *
  * Note: such a request compiles even when the cache has the plan, maybe with other values than the plan in the cache
- *	 was made for. Under the key of the statement it would replace the plan the other sessions run.
+ *	 was made for. Under the key of the statement it would replace the plan the other sessions run, and under one key
+ *	 for all requests the plan another session has compiled for its request and is about to run.
  */
 static int
 do_append_plan_info_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp)
 {
   char *text;
+  char key[64];
 
   if (!parser->flag.is_plan_info_requested || contextp->sql_hash_text == NULL)
     {
@@ -17397,7 +17399,8 @@ do_append_plan_info_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp)
 
   /* append to a copy: the hash text may be the statement's alias_print */
   text = pt_append_string (parser, NULL, contextp->sql_hash_text);
-  text = (text != NULL) ? pt_append_string (parser, text, " /* plan info */") : NULL;
+  snprintf (key, sizeof (key), " /* plan info %d */", tm_Tran_index);
+  text = (text != NULL) ? pt_append_string (parser, text, key) : NULL;
   if (text == NULL)
     {
       int err;
@@ -21387,6 +21390,9 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  else if (select_statement)
 	    {
+	      /* as for an UPDATE or DELETE (pt_copy_upddel_hints_to_select ()) */
+	      select_statement->flag.recompile = statement->flag.recompile;
+
 	      /* get XASL_ID by calling do_prepare_select() */
 	      err = do_prepare_select (parser, select_statement);
 
