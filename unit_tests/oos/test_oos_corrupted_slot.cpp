@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -152,7 +151,7 @@ class OosCorruptedSlot : public ::testing::Test
       const int exists_error = oos_chunk_exists (thread_p, ref.head_oid, &exists);
       er_clear ();
       oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
-      const int delete_error = oos_delete (thread_p, oos_vfid, ref, NULL, &outcome);
+      const int delete_error = oos_delete (thread_p, oos_vfid, ref, &outcome);
       er_clear ();
       unsigned int corrupted_offset = 0;
       ASSERT_TRUE (overwrite_slot_offset (ref.head_oid, saved_offset, corrupted_offset));
@@ -166,7 +165,7 @@ class OosCorruptedSlot : public ::testing::Test
       std::string out;
       ASSERT_EQ (read_chain (ref, payload.size () + 1, out), NO_ERROR);
       EXPECT_STREQ (out.c_str (), payload.c_str ());
-      ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref, NULL, NULL), NO_ERROR);
+      ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref, NULL), NO_ERROR);
     }
 };
 
@@ -227,7 +226,7 @@ TEST_F (OosCorruptedSlot, CommittedReclaimLeavesAnUnreadableChainAndReclaimsTheO
       std::string out;
       ASSERT_EQ (read_chain (bad, bad_payload.size () + 1, out), NO_ERROR);
       EXPECT_STREQ (out.c_str (), bad_payload.c_str ());
-      ASSERT_EQ (oos_delete (thread_p, oos_vfid, bad, NULL, NULL), NO_ERROR);
+      ASSERT_EQ (oos_delete (thread_p, oos_vfid, bad, NULL), NO_ERROR);
       ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
     }
 }

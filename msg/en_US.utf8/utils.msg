@@ -582,7 +582,7 @@ valid options:\n\
       --data-format=NUMBER    0: text, 1: binary, 2: binary compressed with LZ4; default: 0\n\
       --read-ahead-sectors=NUMBER upper bound of the sectors (64 pages each) the server reads ahead while it reads a table; the server tunes the distance below it; 0: no read-ahead; default: 32 maximum: 32\n\
       --fetcher-count=COUNT   upper bound of the connections of -t that fetch the rows of a table in parallel; only with -C; 0: no bound; default: 0 maximum: 8\n\
-  -t, --thread-count=COUNT    Number of threads that fetch and convert the rows, shared out for each table by its size and the data format; default: 1 maximum: 127\n\
+  -t, --thread-count=COUNT    Number of threads that fetch and convert the rows, shared out for each table by its size and the data format; default: auto by the logical CPUs (1 to 16) maximum: 127\n\
       --enhanced-estimates    Obtaining the exact number of records in the table to unload; default: disabled\n\
   -v, --verbose               enable verbose status messages; default: disabled\n\
       --use-delimiter         use '"' where an identifier begins and ends; default: don't use\n\
@@ -903,6 +903,17 @@ $set 26 MSGCAT_UTIL_SET_KILLTRAN
 30 Killing of the following transactions has failed\n\n
 31 The transaction does not finish yet, but it may be doing the rollback work.\n Please, wait a second and try it later if needed.\n
 32 Invalid tranindex(%1$s).\n
+33 Only one of --commit-prepared, --rollback-prepared and --forget can be given.\n
+34 --commit-prepared and --rollback-prepared need either --xid or -i with one transaction index; --forget needs --xid.\n
+35 Invalid XID (%1$s). Give <format id>:<gtrid>:<bqual> as tranlist --global shows it, or <gtrid>:<bqual> of an undelivered decision with --forget.\n
+36 Ready to commit the prepared transaction branch %1$s without the decision of its coordinator (heuristic commit).\nIf the coordinator decides to roll back, the data of the global transaction will disagree.\nIf you can, check the decision of the coordinator first: cubrid tranlist --global on the database of a DBLink coordinator, or the transaction manager of an XA application.\nThe server refuses an opposite decision of the coordinator only until it restarts.\n\n
+37 Ready to roll back the prepared transaction branch %1$s without the decision of its coordinator (heuristic rollback).\nIf the coordinator decides to commit, the data of the global transaction will disagree.\nIf you can, check the decision of the coordinator first: cubrid tranlist --global on the database of a DBLink coordinator, or the transaction manager of an XA application.\nThe server refuses an opposite decision of the coordinator only until it restarts.\n\n
+38 Ready to forget %1$s.\n\n
+39 The prepared transaction branch %1$s has been committed (heuristic commit).\n
+40 The prepared transaction branch %1$s has been rolled back (heuristic rollback).\n
+41 Forgot %1$s.\n
+42 Failed on %1$s: %2$s\n
+43 Canceled.\n
 59 killtran cannot run as standalone mode.\n
 60 \
 killtran: Manage transactions of the database.\n\
@@ -918,7 +929,15 @@ valid options:\n\
                                      (only work with -i or --kill options. Otherwise, gets error)\n\
   -d, --display-information          display information about active transactions\n\
   -q, --query-exec-info              display information about query execution information of active transactions\n\
-  -f, --force                        kill the transaction without a prompt for verification\n
+  -f, --force                        kill the transaction without a prompt for verification\n\
+      --commit-prepared              end a prepared distributed (2PC) transaction branch with a commit\n\
+      --rollback-prepared            end a prepared distributed (2PC) transaction branch with a rollback\n\
+                                     (give the branch with --xid, or with -i and its transaction index;\n\
+                                     the decision of its coordinator may differ: a heuristic decision)\n\
+      --forget                       forget the heuristic decision of a branch (--xid=FORMAT_ID:GTRID:BQUAL),\n\
+                                     or an undelivered decision of this database as a DBLink coordinator\n\
+                                     (--xid=GTRID:BQUAL)\n\
+      --xid=XID                      XID of the branch, as tranlist --global shows it\n
 
 
 $set 33 MSGCAT_UTIL_SET_ALTERDBHOST
@@ -1058,7 +1077,8 @@ valid options:\n\
   -p, --page=ID               page id; the -L option is required; default : 0\n\
   -v, --verbose               enable verbose status messages; default : disable\n\
   -i, --interval=S            print information every S secs\n\
-      --dba-password=PASS     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
+      --dba-password=PASS     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n\
+      --parallel              display the Parallel Apply Info section; the -a option is required\n
 
 $set 45 MSGCAT_UTIL_SET_ACLDB
 59 acldb cannot run as standalone mode.\n
@@ -1175,9 +1195,9 @@ valid options:\n\
   -g, --global                 print distributed (2PC) transaction information instead: prepared branches, and\n\
                                the undelivered decisions of a DBLink coordinator\n
 61 Distributed transaction branches (participant):\n
-62 Tran index        State       Conn       Format id  GTRID         BQUAL         Prepared at          Elapsed(s)  User name        Host name        Program name\n
-63 ---------------------------------------------------------------------------------------------------------------------------------------------------------------\n
-64 %1$4d%2$-12s  %3$-10s  %4$-9s  %5$9s  %6$-12s  %7$-12s  %8$-19s  %9$10s  %10$-15s  %11$-15s  %12$s\n
+62 Tran index        State                 Conn       Format id  GTRID         BQUAL         Prepared at          Elapsed(s)  User name        Host name        Program name\n
+63 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n
+64 %1$4d%2$-12s  %3$-20s  %4$-9s  %5$9s  %6$-12s  %7$-12s  %8$-19s  %9$10s  %10$-15s  %11$-15s  %12$s\n
 65 Distributed transactions in 2PC (coordinator):\n
 66 Tran index        GTRID         BQUAL     User name        Connection URL\n
 67 -----------------------------------------------------------------------------------------------------------------\n
@@ -1187,6 +1207,10 @@ valid options:\n\
 71 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n
 72 %1$-12d  %2$-8d  %3$-8s  %4$-7s  %5$-19s  %6$8d  %7$-19s  %8$-15s  %9$-40s  %10$s\n
 73 There are no distributed transactions\n
+74 Heuristic decisions (participant):\n
+75 Format id  GTRID         BQUAL         Status               Decided at           Tran index  Conflicts  Last conflict at\n
+76 --------------------------------------------------------------------------------------------------------------------------\n
+77 %1$9d  %2$-12s  %3$-12s  %4$-19s  %5$-19s  %6$10d  %7$9d  %8$s\n
 
 $set 51 MSGCAT_UTIL_SET_GEN_TZ
 59 Invalid generation mode supplied.\n

@@ -128,7 +128,8 @@ static T_PROXY_CLIENT_FUNC proxy_client_fn_table[] = {
   fn_proxy_client_not_supported,	/* fn_stream_read */
   fn_proxy_client_not_supported,	/* fn_stream_release */
   fn_proxy_client_not_supported,	/* fn_stream_upload_release */
-  fn_proxy_client_not_supported	/* fn_stream_upload_hold */
+  fn_proxy_client_not_supported,	/* fn_stream_upload_hold */
+  fn_proxy_client_not_supported	/* fn_internal_lob_read */
 };
 
 
@@ -185,7 +186,8 @@ static T_PROXY_CAS_FUNC proxy_cas_fn_table[] = {
   fn_proxy_cas_relay_only,	/* fn_stream_read */
   fn_proxy_cas_relay_only,	/* fn_stream_release */
   fn_proxy_cas_relay_only,	/* fn_stream_upload_release */
-  fn_proxy_cas_relay_only	/* fn_stream_upload_hold */
+  fn_proxy_cas_relay_only,	/* fn_stream_upload_hold */
+  fn_proxy_cas_relay_only	/* fn_internal_lob_read */
 };
 
 
@@ -434,7 +436,7 @@ proxy_handler_process_cas_response (T_PROXY_EVENT * event_p)
       error = proxy_handler_process_cas_error (event_p);
       if (error)
 	{
-	  proxy_event_free (event_p);
+	  /* proxy_handler_process_cas_error () has freed the event */
 	  event_p = NULL;
 	  goto end;
 	}
@@ -520,7 +522,7 @@ proxy_handler_process_cas_error (T_PROXY_EVENT * event_p)
   ctx_p->wait_timeout = proxy_info_p->wait_timeout;
   if (ctx_p->is_in_tran)
     {
-      if (ctx_p->func_code)
+      if (ctx_p->func_code != PROXY_INVALID_FUNC_CODE)
 	{
 	  /*
 	   * we should relay error event to the client

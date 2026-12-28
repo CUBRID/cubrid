@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -211,6 +210,7 @@ namespace memoize
   {
     std::vector<DB_VALUE *> m_outer_slots;
     std::vector<regu_variable_node *> m_regus;
+    std::vector<XASL_NODE *> m_visited;
 
     void collect (regu_variable_node *regu)
     {
@@ -332,6 +332,13 @@ namespace memoize
     /* a node of a subquery the inner's predicates read */
     void collect_node (XASL_NODE *node)
     {
+      /* PRIOR, CONNECT_BY_ROOT and SYS_CONNECT_BY_PATH hold a pointer to the block they are in */
+      if (std::find (m_visited.begin (), m_visited.end (), node) != m_visited.end ())
+	{
+	  return;
+	}
+      m_visited.push_back (node);
+
       for (ACCESS_SPEC_TYPE *spec = node->spec_list; spec != nullptr; spec = spec->next)
 	{
 	  collect_spec (spec);
@@ -343,6 +350,11 @@ namespace memoize
       if (node->outptr_list != nullptr)
 	{
 	  collect (node->outptr_list->valptrp);
+	}
+      if (node->ordby_post_outptr_list != nullptr)
+	{
+	  /* CBRD-28839: the output items evaluated after the sort */
+	  collect (node->ordby_post_outptr_list->valptrp);
 	}
       if (node->type == BUILDVALUE_PROC)
 	{
@@ -1117,6 +1129,16 @@ extern "C"
 	free (xasl->memoize_storage);
 	xasl->memoize_storage = nullptr;
       }
+  }
+
+  /* what the trace shows of a storage */
+  void memoize_get_stats (const memoize::storage *storage_p, MEMOIZE_STATS *stats)
+  {
+    stats->elapsed_time = storage_p->m_elapsed_time;
+    stats->hit = storage_p->hit;
+    stats->miss = storage_p->miss;
+    stats->size = storage_p->get_current_size ();
+    stats->disabled = storage_p->is_disabled ();
   }
 
   int memoize_get (THREAD_ENTRY *thread_p, xasl_node *xasl, bool *success, bool *is_ended)

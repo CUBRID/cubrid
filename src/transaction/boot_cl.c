@@ -1711,7 +1711,8 @@ boot_finish_client_transaction (void)
    * Either Abort or commit the current transaction depending upon the value
    * of the commit_on_shutdown system parameter.
    */
-  if (tran_is_active_and_has_updated ())
+  /* a prepared transaction is left to its coordinator: the server keeps it after the client is gone */
+  if (!tran_is_2pc_prepared () && tran_is_active_and_has_updated ())
     {
       if (prm_get_bool_value (PRM_ID_COMMIT_ON_SHUTDOWN) != false)
 	{

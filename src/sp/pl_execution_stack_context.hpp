@@ -99,7 +99,7 @@ namespace cubpl
       execution_stack (execution_stack &&other) = delete; // Not MoveConstructible
       execution_stack (const execution_stack &copy) = delete; // Not CopyConstructible
 
-      /* ends the statement whose CALL deadline passed or whose session is interrupted,
+      /* ends the statement whose CALL deadline or query deadline passed or whose session is interrupted,
        * before serving a request of the PL server */
       int check_interrupt ();
 

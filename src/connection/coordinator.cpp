@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,6 +31,9 @@
 #include "connection_pool.hpp"
 #include "coordinator.hpp"
 #include "connection_sr.h"
+#if defined (ENABLE_CONTROLLER)
+#include "filesys_temp.hpp"
+#endif
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -61,8 +63,8 @@ namespace cubconn::connection
 
 #if defined (ENABLE_CONTROLLER)
     /* external controller */
-    if (!m_controller.open ("/tmp/cub_server_" + std::to_string (getpid ()) + "_coordinator.sock",
-			    SOCK_NONBLOCK | SOCK_CLOEXEC))
+    if (!m_controller.open (filesys::temp_directory_path () + "/cub_server_" + std::to_string (getpid ())
+			    + "_coordinator.sock", SOCK_NONBLOCK | SOCK_CLOEXEC))
       {
 	er_log_conn (__FILE__, __LINE__, "connection::coordinator: failed to attach controller: %s\n", strerror (errno));
 	assert_release (false);

@@ -189,6 +189,18 @@ struct qfile_list_cache_entry_pool
 /* list cache and related information */
 static QFILE_LIST_CACHE qfile_List_cache = { NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 };
 
+#if defined (SERVER_MODE)
+/* the highest MVCCID of the committing transactions that changed a class, by a hash of the class OID: a result that a
+ * snapshot that may miss one of those commits made (or that such a snapshot would read) must not be shared through
+ * the cache. Only the highest MVCCID is kept, and commits do not come in MVCCID order, so the check compares it with
+ * the lowest active MVCCID of the snapshot (see qfile_is_list_cache_older_than_change ()). Classes that share a slot
+ * share the highest MVCCID, which only makes the check stricter. It is kept under CSECT_QPROC_LIST_CACHE, also when
+ * the cache has no entries, and never cleared: once every snapshot starts above an MVCCID the check passes. */
+#define QFILE_LIST_CACHE_CHANGE_SLOTS 1024
+#define QFILE_LIST_CACHE_CHANGE_SLOT(oidp) (OID_PSEUDO_KEY (oidp) % QFILE_LIST_CACHE_CHANGE_SLOTS)
+static MVCCID qfile_List_cache_last_change[QFILE_LIST_CACHE_CHANGE_SLOTS];
+#endif /* SERVER_MODE */
+
 /* information of candidates to be removed from XASL cache */
 static QFILE_LIST_CACHE_CANDIDATE qfile_List_cache_candidate = { 0, 0, 0, 0, NULL, NULL, NULL, 0, 0, false };
 
@@ -337,6 +349,10 @@ static SCAN_CODE qfile_scan_list (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * 
 
 #if defined(SERVER_MODE)
 static int qfile_compare_tran_id (const void *t1, const void *t2);
+#if defined (SERVER_MODE)
+static bool qfile_is_list_cache_older_than_change (THREAD_ENTRY * thread_p, const XASL_CACHE_ENTRY * xasl,
+						   bool no_snapshot_is_older);
+#endif /* SERVER_MODE */
 #endif /* SERVER_MODE */
 static unsigned int qfile_hash_db_value_array (const void *key, unsigned int htsize);
 static int qfile_compare_equal_db_value_array (const void *key1, const void *key2);
@@ -7216,38 +7232,35 @@ qfile_reassign_list_cache_entry_owner (THREAD_ENTRY * thread_p, void *data, void
 }
 
 /*
- * qfile_reassign_list_cache_owner () - re-point every entry of a list cache hash table at a
- *   new owning XASL cache entry. Used when a recompile hands its result cache over to the
- *   replacing XASL cache entry: the entries' back-pointers (xcache_entry, query_string) were
- *   set at creation and would otherwise dangle once the old entry is freed.
- *   return: NO_ERROR or ER_FAILED
- *   list_ht_no(in): hash table id being handed over
- *   new_owner(in): the XASL cache entry that now owns the hash table
+ * qfile_move_list_cache () - Hand the result cache of an XASL cache entry over to the entry that replaces it.
+ *   return:
+ *   from(in/out) : the entry that is recompiled
+ *   to(in/out)   : the entry that replaces it
+ *
+ * Note: The back-pointers of the results (xcache_entry, query_string) are set at creation and would dangle once the old
+ *       entry is freed, so they are moved too. It is all done in CSECT_QPROC_LIST_CACHE: one who removes the entries of
+ *       the query meanwhile (xcache_invalidate_entries) clears the result cache of both, and would free the hash table
+ *       the new entry is about to have.
+ *       If nothing is moved, the results go with the last user of the old entry (xcache_unfix).
  */
-int
-qfile_reassign_list_cache_owner (THREAD_ENTRY * thread_p, int list_ht_no, XASL_CACHE_ENTRY * new_owner)
+void
+qfile_move_list_cache (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * from, XASL_CACHE_ENTRY * to)
 {
-  if (QFILE_IS_LIST_CACHE_DISABLED)
+  if (QFILE_IS_LIST_CACHE_DISABLED || csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
     {
-      return NO_ERROR;
-    }
-  if (list_ht_no < 0 || (unsigned int) list_ht_no >= qfile_List_cache.n_hts || new_owner == NULL)
-    {
-      assert (false);
-      return ER_FAILED;
+      return;
     }
 
-  if (csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
+  /* the new entry is in the cache already, and one who runs it may have given it a result cache */
+  if (from->list_ht_no >= 0 && to->list_ht_no < 0)
     {
-      return ER_FAILED;
+      to->list_ht_no = from->list_ht_no;
+      from->list_ht_no = -1;
+      (void) mht_map_no_key (thread_p, qfile_List_cache.list_hts[to->list_ht_no],
+			     qfile_reassign_list_cache_entry_owner, to);
     }
-
-  (void) mht_map_no_key (thread_p, qfile_List_cache.list_hts[list_ht_no], qfile_reassign_list_cache_entry_owner,
-			 new_owner);
 
   csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
-
-  return NO_ERROR;
 }
 
 /*
@@ -7677,7 +7690,11 @@ qfile_delete_list_cache_entry (THREAD_ENTRY * thread_p, void *data)
       /* this hash table has no entries and invalidated
        * it needs to free
        */
-      lent->xcache_entry->list_ht_no = -1;
+      if (lent->xcache_entry->list_ht_no == ht_no)
+	{
+	  /* otherwise the owner left the cache while the result was in use, and its memory may be another entry now */
+	  lent->xcache_entry->list_ht_no = -1;
+	}
       qcache_free_ht_no (thread_p, ht_no);
     }
 
@@ -7712,6 +7729,168 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
   qmgr_forget_list_cache_entry (thread_p, lent);
 
   return qfile_end_use_of_list_cache_entry (thread_p, lent, true);
+}
+
+#if defined (SERVER_MODE)
+/*
+ * qfile_is_list_cache_older_than_change () - whether the snapshot of the transaction may miss a committed change of
+ *					      a class the query reads
+ *   return: true if it may miss one
+ *   xasl(in) : the XASL cache entry of the query
+ *   no_snapshot_is_older(in) : the result when the transaction has no snapshot and a change is recorded
+ *
+ * Note: called within CSECT_QPROC_LIST_CACHE. Every commit a snapshot does not see has an MVCCID at or above the lowest
+ *       active MVCCID of the snapshot (computed from its active list), and the slot keeps the highest MVCCID of the
+ *       commits of its classes. So a slot below that bound means the snapshot sees every recorded commit of the
+ *       classes; a slot at or above it may hide a commit with a smaller MVCCID that ended after the one recorded
+ *       (commits do not come in MVCCID order), so it counts as missed. A snapshot taken now sees every recorded change
+ *       whose transaction has finished committing, so without a snapshot a lookup is not older than any change: an
+ *       entry is only stored by a snapshot that sees every recorded change (or before the change, then the commit
+ *       removes it). Only the lookup of a read committed statement comes without a snapshot: a statement that reads a
+ *       cached subquery, or a repeatable read transaction, takes its snapshot before the lookup, as the statement reads
+ *       its classes with it.
+ */
+static bool
+qfile_is_list_cache_older_than_change (THREAD_ENTRY * thread_p, const XASL_CACHE_ENTRY * xasl,
+				       bool no_snapshot_is_older)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  MVCC_SNAPSHOT *snapshot;
+  MVCCID change_mvccid;
+  MVCCID lowest_unseen = MVCCID_NULL;
+  int i;
+
+  snapshot = (tdes != NULL && tdes->mvccinfo.snapshot.valid) ? &tdes->mvccinfo.snapshot : NULL;
+
+  for (i = 0; i < xasl->n_related_objects; i++)
+    {
+      change_mvccid = qfile_List_cache_last_change[QFILE_LIST_CACHE_CHANGE_SLOT (&xasl->related_objects[i].oid)];
+      if (!MVCCID_IS_VALID (change_mvccid))
+	{
+	  continue;
+	}
+
+      if (snapshot == NULL)
+	{
+	  if (no_snapshot_is_older)
+	    {
+	      return true;
+	    }
+	  continue;
+	}
+
+      if (lowest_unseen == MVCCID_NULL)
+	{
+	  /* the lowest MVCCID the snapshot may not see, from its own active list: snapshot->lowest_active_mvccid copies
+	   * the global lowest active MVCCID, which may lag (mvcctable::complete_mvcc () does not always advance it)
+	   * and then refused every store until it moved again. The snapshot sees every MVCCID below that copy, so the
+	   * bound is the higher of the two */
+	  lowest_unseen = snapshot->m_active_mvccs.compute_lowest_active_mvccid ();
+	  if (MVCC_ID_PRECEDES (lowest_unseen, snapshot->lowest_active_mvccid))
+	    {
+	      lowest_unseen = snapshot->lowest_active_mvccid;
+	    }
+	}
+
+      if (!MVCC_ID_PRECEDES (change_mvccid, lowest_unseen))
+	{
+	  /* a commit at or above the lowest MVCCID the snapshot may not see may be one it does not see */
+	  return true;
+	}
+    }
+
+  return false;
+}
+#endif /* SERVER_MODE */
+
+/*
+ * qfile_record_list_cache_changes () - Record that a committing transaction changed the classes
+ *   return: true if the list cache has entries, so the caller has to invalidate the entries of the classes
+ *   mvccid(in) : the MVCCID of the committing transaction
+ *   class_oids(in) : the classes it changed
+ *   n_class_oids(in) : the number of them
+ *
+ * Note: called before the commit makes the changes visible to new snapshots. The record and the check of the entries
+ *       are done in one critical section: an entry stored before it is found and invalidated by the caller, and a
+ *       store after it sees the record (qfile_update_list_cache_entry ()).
+ */
+bool
+qfile_record_list_cache_changes (THREAD_ENTRY * thread_p, MVCCID mvccid, const OID * class_oids, int n_class_oids)
+{
+  bool has_entries = true;
+#if defined (SERVER_MODE)
+  int i, slot;
+
+  if (QFILE_IS_LIST_CACHE_DISABLED || !MVCCID_IS_VALID (mvccid))
+    {
+      /* no record: also the check of the entries without the critical section */
+      return !qfile_has_no_cache_entries ();
+    }
+
+  if (csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
+    {
+      /* cannot record: no new entry is refused, the caller invalidates as before */
+      return true;
+    }
+
+  for (i = 0; i < n_class_oids; i++)
+    {
+      slot = QFILE_LIST_CACHE_CHANGE_SLOT (&class_oids[i]);
+      if (!MVCCID_IS_VALID (qfile_List_cache_last_change[slot])
+	  || MVCC_ID_PRECEDES (qfile_List_cache_last_change[slot], mvccid))
+	{
+	  qfile_List_cache_last_change[slot] = mvccid;
+	}
+    }
+
+  has_entries = (qfile_List_cache.n_entries > 0);
+
+  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
+#else /* SERVER_MODE */
+  has_entries = !qfile_has_no_cache_entries ();
+#endif /* SERVER_MODE */
+
+  return has_entries;
+}
+
+/*
+ * qfile_is_list_cache_store_refused () - whether a result of the query made with the snapshot of the transaction would
+ *					  be refused by qfile_update_list_cache_entry ()
+ *   return: true if it would
+ *   xasl(in) : the XASL cache entry of the query
+ *   params(in) : the parameter values (the key of the result)
+ *
+ * Note: tells the run of a cached subquery that the client makes only to store its result that it need not run
+ *       (SUBQUERY_CACHE_PRE_EXECUTION): the statement runs the subquery itself then. A commit after the check may
+ *       refuse the store all the same, and the end of the last use of a marked entry may let it pass.
+ */
+bool
+qfile_is_list_cache_store_refused (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params)
+{
+#if defined (SERVER_MODE)
+  bool refused;
+
+  /* not as a reader: mht_get () moves the entry in the LRU list of the hash table */
+  if (QFILE_IS_LIST_CACHE_DISABLED || csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
+    {
+      return false;
+    }
+
+  refused = qfile_is_list_cache_older_than_change (thread_p, xasl, true);
+  if (!refused && xasl->list_ht_no >= 0)
+    {
+      /* an entry of the key marked to be deleted while a transaction still uses it refuses the store as well */
+      const QFILE_LIST_CACHE_ENTRY *lent =
+	(QFILE_LIST_CACHE_ENTRY *) mht_get (qfile_List_cache.list_hts[xasl->list_ht_no], params);
+      refused = (lent != NULL && lent->deletion_marker);
+    }
+
+  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
+
+  return refused;
+#else /* SERVER_MODE */
+  return false;
+#endif /* SERVER_MODE */
 }
 
 /*
@@ -7801,6 +7980,15 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
   /* look up the hash table with the key */
   lent = (QFILE_LIST_CACHE_ENTRY *) mht_get (qfile_List_cache.list_hts[xasl->list_ht_no], params);
   qfile_List_cache.lookup_counter++;	/* counter */
+
+#if defined(SERVER_MODE)
+  if (lent != NULL && qfile_is_list_cache_older_than_change (thread_p, xasl, false))
+    {
+      /* the entry has a class change that my snapshot does not see (e.g. a repeatable read transaction whose
+       * snapshot is older than the commit): the cached result is not mine to read */
+      lent = NULL;
+    }
+#endif /* SERVER_MODE */
 
   if (lent)
     {
@@ -7934,7 +8122,6 @@ qfile_is_early_time (struct timeval *a, struct timeval *b)
  * qfile_update_list_cache_entry () - Update list cache entry if exist or create new
  *                               one
  *   return:
- *   list_ht_no(in) :
  *   params(in) :
  *   list_id(in) :
  *   xasl(in) :
@@ -7945,8 +8132,8 @@ qfile_is_early_time (struct timeval *a, struct timeval *b)
  *   - If an entry with the same key is already there, return it and keep its result.
  */
 QFILE_LIST_CACHE_ENTRY *
-qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB_VALUE_ARRAY * params,
-			       const QFILE_LIST_ID * list_id, XASL_CACHE_ENTRY * xasl)
+qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * params, const QFILE_LIST_ID * list_id,
+			       XASL_CACHE_ENTRY * xasl)
 {
   QFILE_LIST_CACHE_ENTRY *lent;
   MHT_TABLE *ht;
@@ -7966,6 +8153,7 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
   HL_HEAPID old_pri_heap_id;
   int i;
   int alloc_size;
+  int list_ht_no;
 
   if (QFILE_IS_LIST_CACHE_DISABLED)
     {
@@ -7995,6 +8183,25 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
    * Then, try to delete the previous one and insert new one.
    * If fail to delete, leave the cache without touch.
    */
+
+  list_ht_no = xasl->list_ht_no;
+  if (list_ht_no < 0)
+    {
+      /* the entry was removed from the cache, or handed its result cache over to its replacement, while it ran */
+      lent = NULL;
+      goto end;
+    }
+
+#if defined(SERVER_MODE)
+  if (qfile_is_list_cache_older_than_change (thread_p, xasl, true))
+    {
+      /* my snapshot misses a committed change of a class of the query, and that commit removed the entries of the
+       * query before mine was made: storing my result would hand the old result to transactions that start after the
+       * commit. Do not cache it (and do not use an entry of the cache either) */
+      lent = NULL;
+      goto end;
+    }
+#endif /* SERVER_MODE */
 
   ht = qfile_List_cache.list_hts[list_ht_no];
   do

@@ -489,6 +489,14 @@ set(TRANSACTION_SOURCES
   ${TRANSACTION_DIR}/log_recovery_redo_parallel.cpp
   ${TRANSACTION_DIR}/log_system_tran.cpp
   ${TRANSACTION_DIR}/log_tran_table.c
+  ${WRITESET_DIR}/writeset.cpp
+  ${WRITESET_DIR}/writeset_config.cpp
+  ${WRITESET_DIR}/writeset_history.cpp
+  ${WRITESET_DIR}/writeset_stat.cpp
+  ${WRITESET_DIR}/writeset_key_hash.cpp
+  ${WRITESET_DIR}/writeset_history_map.cpp
+  ${WRITESET_DIR}/writeset_order.cpp
+  ${WRITESET_DIR}/writeset_trace.cpp
   ${TRANSACTION_DIR}/log_writer.c
   ${TRANSACTION_DIR}/mvcc.c
   ${TRANSACTION_DIR}/mvcc_active_tran.cpp
@@ -524,6 +532,12 @@ set(TRANSACTION_HEADERS
   ${TRANSACTION_DIR}/log_storage.hpp
   ${TRANSACTION_DIR}/log_system_tran.hpp
   ${TRANSACTION_DIR}/log_volids.hpp
+  ${WRITESET_DIR}/writeset.hpp
+  ${WRITESET_DIR}/writeset_history.hpp
+  ${WRITESET_DIR}/writeset_history_map.hpp
+  ${WRITESET_DIR}/writeset_stat.hpp
+  ${WRITESET_DIR}/writeset_key_hash.hpp
+  ${WRITESET_DIR}/writeset_types.hpp
   ${TRANSACTION_DIR}/mvcc.h
   ${TRANSACTION_DIR}/mvcc_active_tran.hpp
   ${TRANSACTION_DIR}/mvcc_table.hpp
@@ -760,6 +774,12 @@ if(WIN32)
 endif(WIN32)
 
 target_compile_definitions(cubrid PRIVATE SERVER_MODE EnableThreadMonitoring CUBRID_EXPORTING ${COMMON_DEFS})
+if(UNIX)
+  # Only cub_server and the unit tests link this library, and nothing loads it with dlopen (), so its thread locals are
+  # in the static TLS block: read them there instead of calling __tls_get_addr () each time. Unlike this one,
+  # libcubridcs and libcubridsa are loaded with dlopen ().
+  target_compile_options(cubrid PRIVATE -ftls-model=initial-exec)
+endif(UNIX)
 if(WIN32)
   set_source_files_properties(${HEAPLAYERS_DIR}/customheaps.cpp PROPERTIES COMPILE_FLAGS -Od)
   set_source_files_properties(

@@ -37,9 +37,7 @@ namespace cubmethod
     NONE_TOKENS,
     SQL_STYLE_COMMENT,
     C_STYLE_COMMENT,
-    CPP_STYLE_COMMENT,
-    SINGLE_QUOTED_STRING,
-    DOUBLE_QUOTED_STRING
+    CPP_STYLE_COMMENT
   } STATEMENT_STATUS;
 
   int consume_tokens (const std::string &sql, int index, STATEMENT_STATUS stmt_status);
@@ -47,7 +45,6 @@ namespace cubmethod
 
 #if !defined(SERVER_MODE)
   int get_stmt_type (std::string sql);
-  int calculate_num_markers (const std::string &sql);
 
   std::string get_column_default_as_string (DB_ATTRIBUTE *attr);
   void serialize_collection_as_string (DB_VALUE *col, std::string &out);

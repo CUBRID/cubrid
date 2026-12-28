@@ -115,6 +115,7 @@ static MOP obj_find_object_by_cons_and_key (MOP classop, SM_CLASS_CONSTRAINT * c
 
 static int find_attribute (SM_CLASS ** classp, SM_ATTRIBUTE ** attp, MOP op, const char *name, int for_write);
 static int find_shared_attribute (SM_CLASS ** classp, SM_ATTRIBUTE ** attp, MOP op, const char *name, int for_write);
+static MOP obj_create_internal (MOP classop, bool use_defaults);
 static int assign_null_value (MOP op, SM_ATTRIBUTE * att, char *mem);
 static int assign_set_value (MOP op, SM_ATTRIBUTE * att, char *mem, SETREF * setref);
 
@@ -1976,6 +1977,34 @@ obj_alloc (SM_CLASS * class_, int bound_bit_status)
 MOP
 obj_create (MOP classop)
 {
+  return obj_create_internal (classop, true);
+}
+
+
+/*
+ * obj_create_without_defaults - Creates a new instance of a class whose
+ *				  unassigned attributes stay NULL.
+ *    return: new object
+ *    classop(in): class pointer
+ */
+
+MOP
+obj_create_without_defaults (MOP classop)
+{
+  return obj_create_internal (classop, false);
+}
+
+
+/*
+ * obj_create_internal -
+ *    return: new object
+ *    classop(in): class or instance pointer
+ *    use_defaults(in): populate unassigned attributes with their DEFAULT
+ */
+
+static MOP
+obj_create_internal (MOP classop, bool use_defaults)
+{
   OBJ_TEMPLATE *obj_template;
   MOP new_mop;
 
@@ -1984,6 +2013,8 @@ obj_create (MOP classop)
   obj_template = obt_def_object (classop, false);
   if (obj_template != NULL)
     {
+      obj_template->no_default_values = !use_defaults;
+
       /* remember to disable the NON NULL integrity constraint checking */
       if (obt_update_internal (obj_template, &new_mop, 0))
 	{
@@ -3402,6 +3433,32 @@ obj_desc_send_array_quick (MOP obj, SM_DESCRIPTOR * desc, DB_VALUE * returnval, 
  */
 
 /*
+ * fetch_indexed_object - fetch an object whose OID came from an index
+ *    return: error code
+ *    obj(in): object
+ *    classop(in): class of the index
+ *    fetchmode(in): access type
+ *    fetch_version_type(in): fetch version type
+ */
+static int
+fetch_indexed_object (MOP obj, MOP classop, AU_FETCHMODE fetchmode, LC_FETCH_VERSION_TYPE fetch_version_type)
+{
+  int error;
+
+  /* another class is the one of a partition, or one that the object remembers from before the row took its OID */
+  if (obj != NULL && ws_class_mop (obj) != classop)
+    {
+      error = locator_refresh_class_of_instance (obj);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return au_fetch_instance_force (obj, NULL, fetchmode, fetch_version_type);
+}
+
+/*
  * find_unique_key_matches () - CBRD-27583: an uncompiled lookup's key must have the indexed attribute's type and, for
  *   a string, its collation: the B-tree compares its own domain only (btree_compare_own_values), nothing casts the
  *   key for the caller
@@ -3558,7 +3615,7 @@ find_unique (MOP classop, SM_ATTRIBUTE * att, DB_VALUE * value, AU_FETCHMODE fet
       /* Using LC_FETCH_DIRTY_VERSION instead current version, is a quick fix. Thus, we need to avoid fetching current
        * version without any instance or shared/exclusive class lock, since btree_find_unique does not acquire locks in
        * all cases. */
-      if (au_fetch_instance_force (found, NULL, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
+      if (fetch_indexed_object (found, classop, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
 	{
 	  return NULL;
 	}
@@ -3937,9 +3994,9 @@ obj_find_multi_attr_internal (MOP op, int size, const char *attr_names[], const 
   if (result == BTREE_KEY_FOUND)
     {
       obj = ws_mop (&oid, NULL);
-      if (au_fetch_instance_force (obj, NULL, fetchmode,
-				   (lookup == OBJ_FIND_CATALOG_READ) ? LC_FETCH_CATALOG_VERSION :
-				   LC_FETCH_DIRTY_VERSION) != NO_ERROR)
+      if (fetch_indexed_object (obj, op, fetchmode,
+				(lookup == OBJ_FIND_CATALOG_READ) ? LC_FETCH_CATALOG_VERSION :
+				LC_FETCH_DIRTY_VERSION) != NO_ERROR)
 	{
 	  obj = NULL;
 	}
@@ -4451,7 +4508,7 @@ obj_find_object_by_cons_and_key (MOP classop, SM_CLASS_CONSTRAINT * cons, DB_VAL
 	  /* Using LC_FETCH_DIRTY_VERSION instead current version, is a quick fix. Thus, we need to avoid fetching
 	   * current version without any instance or shared/exclusive class lock, since btree_find_unique does not
 	   * acquire locks in all cases. */
-	  if (au_fetch_instance_force (obj, NULL, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
+	  if (fetch_indexed_object (obj, classop, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
 	    {
 	      return NULL;
 	    }
@@ -4642,7 +4699,7 @@ obj_find_object_by_pkey (MOP classop, DB_VALUE * key, AU_FETCHMODE fetchmode)
       /* Using LC_FETCH_DIRTY_VERSION instead current version, is a quick fix. Thus, we need to avoid fetching current
        * version without any instance or shared/exclusive class lock, since btree_find_unique does not acquire locks in
        * all cases. */
-      if (au_fetch_instance_force (obj, NULL, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
+      if (fetch_indexed_object (obj, classop, fetchmode, LC_FETCH_DIRTY_VERSION) != NO_ERROR)
 	{
 	  return NULL;
 	}

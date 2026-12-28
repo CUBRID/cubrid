@@ -345,6 +345,10 @@ extern void tr_abort (TR_STATE * state);
 
 extern int tr_has_user_trigger (bool * has_user_trigger);
 extern int tr_check_commit_triggers (DB_TRIGGER_TIME time);
+extern int tr_check_prepare_triggers (void);
+extern void tr_set_commit_triggers_prepared (void);
+extern bool tr_commit_triggers_have_run (void);
+extern void tr_forget_commit_triggers_ran (void);
 extern void tr_check_rollback_triggers (DB_TRIGGER_TIME time);
 extern void tr_check_partial_rollback_triggers (void);
 #if defined(ENABLE_UNUSED_FUNCTION)

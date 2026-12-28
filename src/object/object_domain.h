@@ -472,6 +472,9 @@ extern "C"
   extern void tp_init_value_domain (TP_DOMAIN * domain, DB_VALUE * value);
 
   extern TP_DOMAIN *tp_domain_cache (TP_DOMAIN * domain);
+#if !defined (CS_MODE)
+  extern TP_DOMAIN *tp_domain_from_packed (const char *packed, int size);
+#endif				/* !CS_MODE */
 
   extern int tp_domain_add (TP_DOMAIN ** dlist, TP_DOMAIN * domain);
 

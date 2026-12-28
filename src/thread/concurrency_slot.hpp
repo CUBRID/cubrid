@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -206,6 +205,17 @@ namespace cubthread
       void wakeup_workers (std::unique_lock<std::mutex> &ulock);
       bool has_queued_task (std::unique_lock<std::mutex> &ulock);
   };
+
+  // tune_request_parameters
+  //
+  // description
+  //    the rule that max_request_concurrency and max_request_worker follow at startup (prm_tune_parameters) and when
+  //    they change at run time (concurrency slot daemon). the request worker pool gives each core a share of the
+  //    concurrency, and a core needs at least one slot: raise both values to the core count, cap them at the client
+  //    count, and keep the worker limit at least the concurrency.
+  //
+  void tune_request_parameters (std::size_t core_count, std::size_t max_client_count,
+				std::size_t &max_request_concurrency, std::size_t &max_request_worker);
 
   // concurrency_slot_daemon
   //

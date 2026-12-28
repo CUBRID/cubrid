@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <unordered_set>
 
 #include "dbtype.h"
 #include "chartype.h"
@@ -503,76 +502,6 @@ namespace cubmethod
 	return CUBRID_MAX_STMT_TYPE;
       }
   }
-
-  int
-  calculate_num_markers (const std::string &sql)
-  {
-    if (sql.empty())
-      {
-	return -1;
-      }
-
-    std::unordered_set<int> numbered_markers;
-
-    int num_markers = 0;
-    int sql_len = sql.size ();
-    for (int i = 0; i < sql_len; i++)
-      {
-	if (sql[i] == '?')
-	  {
-	    // look at the next character without consuming it: a comment or a string may start right after "?"
-	    if (i + 1 < sql_len && sql[i + 1] == ':')
-	      {
-		// read ?:<number> form
-		int begin_idx = i + 2;
-		int idx = begin_idx;
-
-		while (idx < sql_len && sql[idx] >= '0' && sql[idx] <= '9')
-		  {
-		    idx++;
-		  }
-
-		if (idx > begin_idx)
-		  {
-		    std::string number (&sql[begin_idx], idx - begin_idx);
-		    numbered_markers.insert (stoi (number));
-		  }
-
-		// stop at the last character of the marker as consume_tokens () does: the loop moves to the next one, which
-		// can start a comment or a string (e.g. "?:0/* ? */" of a PL/CSQL static SQL text)
-		i = idx - 1;
-	      }
-	    else
-	      {
-		num_markers++;
-	      }
-	  }
-	else if (sql[i] == '-' && sql[i + 1] == '-')
-	  {
-	    i = consume_tokens (sql, i + 2, SQL_STYLE_COMMENT);
-	  }
-	else if (sql[i] == '/' && sql[i + 1] == '*')
-	  {
-	    i = consume_tokens (sql, i + 2, C_STYLE_COMMENT);
-	  }
-	else if (sql[i] == '/' && sql[i + 1] == '/')
-	  {
-	    i = consume_tokens (sql, i + 2, CPP_STYLE_COMMENT);
-	  }
-	else if (sql[i] == '\'')
-	  {
-	    i = consume_tokens (sql, i + 1, SINGLE_QUOTED_STRING);
-	  }
-	else if (/* cas_default_ansi_quotes == false && */ sql[i] == '\"')
-	  {
-	    i = consume_tokens (sql, i + 1, DOUBLE_QUOTED_STRING);
-	  }
-      }
-
-    num_markers += numbered_markers.size ();
-
-    return num_markers;
-  }
 #endif /* !SERVER_MODE */
 
   int
@@ -596,42 +525,6 @@ namespace cubmethod
 	    if (sql[index] == '*' && sql[index + 1] == '/')
 	      {
 		index++;
-		break;
-	      }
-	  }
-      }
-    else if (stmt_status == SINGLE_QUOTED_STRING)
-      {
-	for (; index < sql_len; index++)
-	  {
-	    if (sql[index] == '\'' && sql[index + 1] == '\'')
-	      {
-		index++;
-	      }
-	    else if (/* cas_default_no_backslash_escapes == false && */ sql[index] == '\\')
-	      {
-		index++;
-	      }
-	    else if (sql[index] == '\'')
-	      {
-		break;
-	      }
-	  }
-      }
-    else if (stmt_status == DOUBLE_QUOTED_STRING)
-      {
-	for (; index < sql_len; index++)
-	  {
-	    if (sql[index] == '\"' && sql[index + 1] == '\"')
-	      {
-		index++;
-	      }
-	    else if (/* cas_default_no_backslash_escapes == false && */ sql[index] == '\\')
-	      {
-		index++;
-	      }
-	    else if (sql[index] == '\"')
-	      {
 		break;
 	      }
 	  }
@@ -699,41 +592,10 @@ namespace cubmethod
 	return "";
       }
 
-    const char *default_value_expr_type_string = NULL, *default_expr_format = NULL;
-    const char *default_value_expr_op_string = NULL;
-
-    default_value_expr_type_string = db_default_expression_string (attr->default_value.default_expr.default_expr_type);
-    if (default_value_expr_type_string != NULL)
+    if (DB_HAS_DEFAULT_EXPR (&attr->default_value.default_expr))
       {
-	/* default expression case */
-	int len;
-
-	if (attr->default_value.default_expr.default_expr_op != NULL_DEFAULT_EXPRESSION_OPERATOR)
-	  {
-	    /* We now accept only T_TO_CHAR for attr->default_value.default_expr.default_expr_op */
-	    default_value_expr_op_string = "TO_CHAR";	/* FIXME - remove this hard code */
-	  }
-
-	default_expr_format = attr->default_value.default_expr.default_expr_format;
-	if (default_value_expr_op_string != NULL)
-	  {
-	    result_default_value_string.assign (default_value_expr_op_string);
-	    result_default_value_string.append ("(");
-	    result_default_value_string.append (default_value_expr_type_string);
-	    if (default_expr_format)
-	      {
-		result_default_value_string.append (", \'");
-		result_default_value_string.append (default_expr_format);
-		result_default_value_string.append ("\'");
-	      }
-	    result_default_value_string.append (")");
-	  }
-	else
-	  {
-	    result_default_value_string.assign (default_value_expr_type_string);
-	  }
-
-	return result_default_value_string;
+	/* an expression DEFAULT is reported as its original text, like ;schema */
+	return std::string (attr->default_value.default_expr.default_expr_text);
       }
 
     if (db_value_is_null (def))

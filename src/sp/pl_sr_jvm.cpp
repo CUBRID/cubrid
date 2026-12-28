@@ -30,6 +30,7 @@
 #pragma comment(lib, "jvm")
 #else /* WINDOWS */
 #include <dlfcn.h>
+#include "tcp.h"
 #endif /* !WINDOWS */
 
 #include <jni.h>
@@ -524,6 +525,16 @@ pl_start_jvm_server (const char *db_name, const char *path, int port)
 
     envroot = envvar_root ();
     uds_path = (is_uds_mode) ? pl_get_socket_file_path (db_name) : "";
+#if !defined (WINDOWS)
+    if (is_uds_mode)
+      {
+	int error = css_check_unix_socket_path (uds_path);
+	if (error != NO_ERROR)
+	  {
+	    return error;
+	  }
+      }
+#endif /* !WINDOWS */
 
     std::vector <std::string> opts = pl_jvm_options ();
 

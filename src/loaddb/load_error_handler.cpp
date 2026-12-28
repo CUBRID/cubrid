@@ -164,6 +164,12 @@ namespace cubload
     std::vector<int> ignored_errors = m_session.get_args ().m_ignored_errors;
     bool is_filtered = false;
 
+    if (err_id == NO_ERROR)
+      {
+	// a failure reported with a message alone, without er_set (), has no error code to ignore
+	return false;
+      }
+
     is_filtered = std::find (ignored_errors.begin (), ignored_errors.end (), err_id) != ignored_errors.end ();
 
     return is_filtered;
