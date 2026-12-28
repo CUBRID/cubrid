@@ -29806,6 +29806,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   XASL_STATE xasl_state;
   QFILE_LIST_CACHE_HOLDER *sub_cache_holders = NULL;
   int tran_index;
+  bool check_interrupt = logtb_get_check_interrupt (thread_p);
 
 #if defined(CUBRID_DEBUG)
   struct tm tm_val;
@@ -30013,8 +30014,17 @@ query_error:
 	   * Most of the cleanup that's about to happen will get screwed up if the interrupt is still in effect
 	   * (e.g., someone will do a pb_fetch, which will quit early, and so they'll bail without actually
 	   *  finishing their cleanup), so disable it.
+	   * A statement of a function that runs while a parallel section of its caller is open leaves it set for the
+	   * threads of the section, and only this thread's checks are off.
 	   */
-	  xlogtb_set_interrupt (thread_p, false);
+	  if (lock_group_has_open_section (LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
+	    {
+	      check_interrupt = logtb_set_check_interrupt (thread_p, false);
+	    }
+	  else
+	    {
+	      xlogtb_set_interrupt (thread_p, false);
+	    }
 	  break;
 	}
 
@@ -30028,6 +30038,7 @@ query_error:
       list_id = qexec_get_xasl_list_id (xasl);
 
       (void) qexec_clear_xasl (thread_p, xasl, true, false);
+      (void) logtb_set_check_interrupt (thread_p, check_interrupt);
 
       /* caller will detect the error condition and free the listid */
       goto end;
