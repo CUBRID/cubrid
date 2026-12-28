@@ -29161,6 +29161,14 @@ exit_on_error:
     {
       qmgr_set_query_error (thread_p, xasl_state->query_id);
     }
+#if !defined(WINDOWS)
+  if (xasl->px_executor != NULL)
+    {
+      /* run_jobs () did not wait for the jobs of this block. A clear of this block (one run inline is cleared with
+       * its aptrs) must not reach a subquery a worker still runs. */
+      xasl->px_executor->end_jobs_on_error (thread_p);
+    }
+#endif
 #endif
 
   if (selupd_transient_scope)

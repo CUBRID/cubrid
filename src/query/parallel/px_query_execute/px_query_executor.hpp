@@ -48,6 +48,7 @@ namespace parallel_query_execute
       ~query_executor();
       bool add_job (THREAD_ENTRY *thread_p, xasl_node *xasl, xasl_state *xasl_state);
       int run_jobs (THREAD_ENTRY *thread_p);
+      void end_jobs_on_error (THREAD_ENTRY *thread_p);
       /* the threads that could run this executor's jobs: its own alone when it ran after the root's workers stopped */
       inline int get_executed_parallelism() const
       {

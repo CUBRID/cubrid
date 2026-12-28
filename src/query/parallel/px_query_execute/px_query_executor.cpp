@@ -152,6 +152,66 @@ namespace parallel_query_execute
     m_wake_event_p->wake_all();
     return true;
   }
+  /*
+   * end_jobs_on_error () - the block of this executor failed before run_jobs (): its jobs are stopped, and this thread
+   *			    waits until none of them runs, as the clear of the block reaches the subqueries of the jobs
+   *			    (an aptr run inline on this thread is cleared with its own aptrs)
+   */
+  void query_executor::end_jobs_on_error (THREAD_ENTRY *thread_p)
+  {
+    job j;
+
+    if (m_has_job)
+      {
+	/* the pre-popped job was counted but never ran */
+	m_has_job = false;
+	m_job = job ();
+	m_join_context.sub_running_jobs();
+      }
+
+    if (m_join_context.get_running_jobs() == 0)
+      {
+	return;
+      }
+
+    /* a job not started yet ends at once. For an error, a running one sees the interrupt of the transaction, as when
+     * a job fails (execute_job_internal ()), which the root executor clears (~query_executor ()); a cancel has set it
+     * already. */
+    if (m_interrupt_p->get_code () == interrupt::interrupt_code::NO_INTERRUPT)
+      {
+	if (er_errid () == ER_INTERRUPTED)
+	  {
+	    m_interrupt_p->set_code (interrupt::interrupt_code::USER_INTERRUPTED_FROM_MAIN_THREAD);
+	  }
+	else
+	  {
+	    m_interrupt_p->set_code (interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD);
+	    logtb_set_tran_index_interrupt (thread_p, m_root_thread_p->tran_index, true);
+	  }
+      }
+
+    /* as step 4 of run_jobs (): a queued job may have no worker to run it */
+    while (m_join_context.get_running_jobs() > 0)
+      {
+	if (m_job_execution_queue->try_pop (j))
+	  {
+	    (void) execute_job_internal (thread_p, m_root_thread_p, j.m_xasl, j.m_xasl_state, m_error_messages_p,
+					 m_interrupt_p, j.m_join_context, j.m_trace_context);
+	    continue;
+	  }
+	std::uint64_t seen_epoch = m_wake_event_p->get_epoch();
+	if (m_join_context.get_running_jobs() == 0)
+	  {
+	    break;
+	  }
+	if (!m_job_execution_queue->is_empty())
+	  {
+	    continue;
+	  }
+	m_wake_event_p->wait (seen_epoch);
+      }
+  }
+
   int query_executor::run_jobs (THREAD_ENTRY *thread_p)
   {
     job j;
