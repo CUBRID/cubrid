@@ -4654,12 +4654,9 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
       err = er_errid ();
     }
 
-  /* reset the parser values */
-  if (statement->flag.si_datetime || statement->node_type == PT_CREATE_ENTITY || statement->node_type == PT_ALTER)
-    {
-      db_make_null (&parser->sys_datetime);
-      db_make_null (&parser->sys_epochtime);
-    }
+  /* reset the parser values; a statement without the mark can have fetched the clock for an ON UPDATE column */
+  db_make_null (&parser->sys_datetime);
+  db_make_null (&parser->sys_epochtime);
   if (statement->flag.si_tran_id)
     {
       db_make_null (&parser->local_transaction_id);

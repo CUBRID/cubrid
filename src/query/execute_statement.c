@@ -9386,7 +9386,7 @@ do_append_client_on_update_assignments (PARSER_CONTEXT * parser, PT_NODE * state
 						  statement->info.update.spec);
   if (error == NO_ERROR && !statement->flag.si_datetime)
     {
-      /* the clock of the last execution may still be there */
+      /* a trigger that fires itself finds the clock of the firing around it here */
       error = db_ensure_server_info (parser, SI_SYS_DATETIME);
     }
 
@@ -15274,7 +15274,8 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 
   if (update != NULL && statement->info.insert.server_allowed != SERVER_INSERT_IS_ALLOWED)
     {
-      /* not before do_insert_checks (): it would send every such statement to the client */
+      /* not before do_insert_checks (): it would send every such statement to the client.  The assignments stay in the
+       * INSERT, whose list the UPDATE uses: the next execution finds them there, and a changed class compiles it again. */
       error = do_append_client_on_update_assignments (parser, update);
       if (error != NO_ERROR)
 	{
