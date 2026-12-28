@@ -17407,7 +17407,8 @@ heap_attrinfo_serialize_oos_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO 
  *
  * It owns a chunk chain in the FILE_INTERNAL_LOB file of lob_class_oid, so it bypasses the batched OOS request list;
  * its replication bookkeeping is completed here because the chunk writer publishes its own OIDs.
- * lob_class_oid is attr_info's class, or the partition a partitioned table's INSERT routes the row to.
+ * lob_class_oid is attr_info's class, or the row's partition when attr_info is a partitioned table's root (INSERT,
+ * ODKU).
  */
 static SCAN_CODE
 heap_attrinfo_insert_internal_lob_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
