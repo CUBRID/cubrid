@@ -32,7 +32,12 @@ static int saved_Optimization_level = -1;
 void
 set_optimization_level (int level)
 {
-  saved_Optimization_level = prm_get_integer_value (PRM_ID_OPTIMIZATION_LEVEL);
+  /* the level before the first raise is kept: a PREPARE with the query info raises it, and the execution of the
+   * handle raises it again before it puts the saved one back */
+  if (saved_Optimization_level == -1)
+    {
+      saved_Optimization_level = prm_get_integer_value (PRM_ID_OPTIMIZATION_LEVEL);
+    }
   prm_set_integer_value (PRM_ID_OPTIMIZATION_LEVEL, level);
 }
 
