@@ -829,8 +829,10 @@ workmem_buf_alloc_with_gap (workmem_area_t * area, size_t size, size_t gap_from,
 	  area->gap_from = gap_from;
 	  area->gap_to = gap_to;
 #if !defined (NDEBUG) && defined (LINUX)
-	  /* a huge page would reach into the gap, and the check of the gap could not tell it from a write */
+	  /* a huge page of a neighbor or of an end would reach into the gap, and the check of the gap could not tell it from
+	   * a write: allow none from here on, and give back one that is there */
 	  (void) madvise ((char *) ptr + gap_from, gap_to - gap_from, MADV_NOHUGEPAGE);
+	  (void) madvise ((char *) ptr + gap_from, gap_to - gap_from, MADV_DONTNEED);
 #endif
 	}
     }
