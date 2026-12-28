@@ -146,6 +146,7 @@ static int hb_cluster_send_heartbeat_internal (struct sockaddr_in *saddr, sockle
 
 static void hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, socklen_t from_len);
 static bool hb_cluster_is_isolated (void);
+static bool hb_cluster_are_all_nodes_back (void);
 static int hb_cluster_max_heartbeat_gap (void);
 static bool hb_cluster_is_gap_exceeded (const HB_NODE_ENTRY * node);
 static bool hb_cluster_is_node_lost (const HB_NODE_ENTRY * node, struct timeval now);
@@ -462,7 +463,8 @@ hb_add_timeval (struct timeval *tv_p, unsigned int msec)
   tv_p->tv_usec += ((msec % 1000) * 1000);
   if (tv_p->tv_usec >= 1000000)
     {
-      /* hb_compare_timeval () compares tv_sec first. without the carry, the time comes at the next second */
+      /* hb_compare_timeval () compares tv_sec first. without the carry, the time is reached early, as
+       * soon as the next second begins */
       tv_p->tv_sec++;
       tv_p->tv_usec -= 1000000;
     }
@@ -968,6 +970,43 @@ hb_cluster_has_lost_node (void)
 }
 
 /*
+ * hb_cluster_are_all_nodes_back() - whether all the other nodes are heard again and none of them is the master
+ *   return: true if so. no node has taken over from this master then, and a node that is about to do so cancels its
+ *           failover if it hears this master.
+ *
+ *   Note: the caller holds hb_Cluster->lock. used by a master that has been isolated. replica nodes are skipped as in
+ *         hb_cluster_is_isolated ().
+ *         it is not enough that some of the nodes are heard again: one that is still not heard may have been promoted.
+ *         no calc score job runs during the ping check, so check here whether a node has been lost again.
+ */
+static bool
+hb_cluster_are_all_nodes_back (void)
+{
+  HB_NODE_ENTRY *node;
+  struct timeval now;
+  int num_nodes = 0;
+
+  gettimeofday (&now, NULL);
+
+  for (node = hb_Cluster->nodes; node; node = node->next)
+    {
+      /* a replica that is not heard is in the unknown state: check the priority as well */
+      if (hb_Cluster->myself == node || node->state == HB_NSTATE_REPLICA || node->priority == HB_REPLICA_PRIORITY)
+	{
+	  continue;
+	}
+
+      if (node->state == HB_NSTATE_UNKNOWN || node->state == HB_NSTATE_MASTER || hb_cluster_is_node_lost (node, now))
+	{
+	  return false;
+	}
+      num_nodes++;
+    }
+
+  return num_nodes > 0;
+}
+
+/*
  * hb_cluster_is_received_heartbeat_from_all() -
  *   return: whether current node received heartbeat from all node
  */
@@ -1186,6 +1225,7 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
   int ping_try_count = 0;
   bool ping_success = false;
   bool is_ping_copied = true;
+  bool are_nodes_back = false;
   unsigned int failover_wait_time;
   HB_CLUSTER_JOB_ARG *clst_arg = (arg) ? &(arg->cluster_job_arg) : NULL;
   HB_PING_TARGETS targets;
@@ -1248,7 +1288,10 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 
       if (hb_Cluster->state == HB_NSTATE_MASTER)
 	{
-	  if (ping_try_count == 0 || ping_success == true)
+	  /* the nodes may have come back while the hosts were pinged. a node that was to take over cancels its failover if
+	   * it hears this master. if this node were demoted as well, no node would be the master. */
+	  are_nodes_back = hb_cluster_are_all_nodes_back ();
+	  if (ping_try_count == 0 || ping_success == true || are_nodes_back == true)
 	    {
 	      goto ping_check_cancel;
 	    }
@@ -1333,9 +1376,16 @@ ping_check_cancel:
 		    HA_FAILBACK_CANCEL_STRING);
 	  MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
 	}
+      else if (ping_success == false)
+	{
+	  assert (are_nodes_back);
+	  snprintf (hb_info_str, HB_INFO_STR_MAX,
+		    "%s Heartbeat messages have been received again from all other nodes except replicas, and none of them is the master",
+		    HA_FAILBACK_CANCEL_STRING);
+	  MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+	}
       else
 	{
-	  assert (ping_success);
 	  snprintf (hb_info_str, HB_INFO_STR_MAX,
 		    "%s Ping check succeeded for the hosts registered in ha_ping_hosts, determining that it is not a network partition",
 		    HA_FAILBACK_CANCEL_STRING);
