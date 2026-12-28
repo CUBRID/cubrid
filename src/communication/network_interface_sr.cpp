@@ -2609,6 +2609,8 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
   int *attr_unique = NULL;
   INT64 total_rows = 0;
   INT64 pages_seen = 0, pages_kept = 0;
+  CLASS_ATTR_NDV parts = CLASS_ATTR_NDV_INITIALIZER;
+  int part_values = 0;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -2699,7 +2701,7 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
 
   status = xhistogram_build_multi_by_fullscan_reservoir (thread_p, &class_oid, &hfid, attr_ids, attr_types,
 	   attr_unique, attr_cnt, max_buckets, sample_size, with_fullscan != 0, (UINT64) sample_seed, null_freqs,
-	   blobs, blob_lens, ndvs, &total_rows, &pages_seen, &pages_kept);
+	   blobs, blob_lens, ndvs, &total_rows, &pages_seen, &pages_kept, &parts);
   if (status != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -2708,10 +2710,13 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
 
   /* reply var-data (8-byte items first for natural alignment):
    *   total_rows (int64), pages_seen (int64), pages_kept (int64) -- realized scan coverage, so
-   *   the client trace can report whether sampling actually happened -- then attr_cnt NDV
-   *   (int64), attr_cnt null_frequency (double), attr_cnt blob_length (int), then the blobs
-   *   concatenated in column order. */
-  send_len = 3 * OR_INT64_SIZE + attr_cnt * OR_INT64_SIZE + attr_cnt * OR_DOUBLE_SIZE + attr_cnt * OR_INT_SIZE;
+   *   the client trace can report whether sampling actually happened -- part_cnt (int64), then
+   *   attr_cnt NDV (int64), STATS_PARTITION_NDV_SIZE (attr_cnt) values for each partition (int64),
+   *   attr_cnt null_frequency (double), part_cnt class OIDs, attr_cnt blob_length (int), then the
+   *   blobs concatenated in column order. */
+  part_values = parts.part_cnt * STATS_PARTITION_NDV_SIZE (attr_cnt);
+  send_len = (4 + attr_cnt + part_values) * OR_INT64_SIZE + attr_cnt * OR_DOUBLE_SIZE + parts.part_cnt * OR_OID_SIZE
+	     + attr_cnt * OR_INT_SIZE;
   for (i = 0; i < attr_cnt; i++)
     {
       if (blob_lens[i] > 0)
@@ -2726,13 +2731,22 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
       sp = or_pack_int64 (sp, total_rows);
       sp = or_pack_int64 (sp, pages_seen);
       sp = or_pack_int64 (sp, pages_kept);
+      sp = or_pack_int64 (sp, parts.part_cnt);
       for (i = 0; i < attr_cnt; i++)
 	{
 	  sp = or_pack_int64 (sp, ndvs[i]);
 	}
+      for (i = 0; i < part_values; i++)
+	{
+	  sp = or_pack_int64 (sp, parts.part_ndv[i]);
+	}
       for (i = 0; i < attr_cnt; i++)
 	{
 	  sp = or_pack_double (sp, null_freqs[i]);
+	}
+      for (i = 0; i < parts.part_cnt; i++)
+	{
+	  sp = or_pack_oid (sp, &parts.part_oids[i]);
 	}
       for (i = 0; i < attr_cnt; i++)
 	{
@@ -2758,6 +2772,7 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
     }
 
 cleanup:
+  stats_free_partition_ndv (&parts);
   if (blobs != NULL)
     {
       for (i = 0; i < attr_cnt; i++)
@@ -5048,6 +5063,7 @@ void
 sqst_update_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   int error, with_fullscan;
+  int part_cnt = 0;
   OID classoid;
   char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
@@ -5067,10 +5083,10 @@ sqst_update_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 
   if (class_attr_ndv.attr_cnt < 0
       || (INT64) OR_INT_SIZE + (INT64) sizeof (ATTR_NDV) * ((INT64) class_attr_ndv.attr_cnt + 1)
-      + OR_OID_SIZE + OR_INT_SIZE > (INT64) reqlen)
+      + OR_OID_SIZE + 2 * OR_INT_SIZE > (INT64) reqlen)
     {
       /* the body must fit in the received request: attr_cnt + 1 (id, ndv) entries followed by the
-       * class OID and the fullscan flag (the sender sizes the request with sizeof (ATTR_NDV) per
+       * class OID, the fullscan flag and the number of partitions (the sender sizes the request with sizeof (ATTR_NDV) per
        * entry, an upper bound of the wire cost). Also rejects a corrupt/hostile attr_cnt whose
        * entries could not possibly fit -- prevents unpacking past the request buffer and absurd
        * allocations below. */
@@ -5097,6 +5113,37 @@ sqst_update_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   class_attr_ndv.total_rows = class_attr_ndv.attr_ndv[class_attr_ndv.attr_cnt].ndv;
   ptr = or_unpack_oid (ptr, &classoid);
   ptr = or_unpack_int (ptr, &with_fullscan);
+  ptr = or_unpack_int (ptr, &part_cnt);
+
+  if (part_cnt != 0)
+    {
+      const INT64 value_cnt = (INT64) part_cnt * STATS_PARTITION_NDV_SIZE ((INT64) class_attr_ndv.attr_cnt);
+
+      if (part_cnt < 0
+	  || (INT64) (ptr - request) + (INT64) part_cnt * OR_OID_SIZE + (INT64) MAX_ALIGNMENT
+	  + value_cnt * OR_INT64_SIZE > (INT64) reqlen)
+	{
+	  /* the values of the partitions must fit in the received request too */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+	  error = ER_OBJ_INVALID_ARGUMENTS;
+	  (void) return_error_to_client (thread_p, rid);
+	  goto send;
+	}
+      error = stats_alloc_partition_ndv (&class_attr_ndv, part_cnt, class_attr_ndv.attr_cnt);
+      if (error != NO_ERROR)
+	{
+	  (void) return_error_to_client (thread_p, rid);
+	  goto send;
+	}
+      for (int i = 0; i < part_cnt; i++)
+	{
+	  ptr = or_unpack_oid (ptr, &class_attr_ndv.part_oids[i]);
+	}
+      for (INT64 i = 0; i < value_cnt; i++)
+	{
+	  ptr = or_unpack_int64 (ptr, &class_attr_ndv.part_ndv[i]);
+	}
+    }
 
   error =
 	  xstats_update_statistics (thread_p, &classoid, (with_fullscan ? STATS_WITH_FULLSCAN : STATS_WITH_SAMPLING),
@@ -5114,6 +5161,7 @@ send:
     {
       db_private_free_and_init (thread_p, class_attr_ndv.attr_ndv);
     }
+  stats_free_partition_ndv (&class_attr_ndv);
 }
 
 /*
