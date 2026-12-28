@@ -240,7 +240,7 @@ regu_init (indx_info &ii)
   ii.use_desc_index = 0;
   ii.orderby_skip = 0;
   ii.groupby_skip = 0;
-  ii.use_iss = false;
+  ii.use_iss = 0;
   ii.iss_range.range = NA_NA;
   ii.iss_range.key1 = NULL;
   ii.iss_range.key2 = NULL;
@@ -248,6 +248,14 @@ regu_init (indx_info &ii)
   ii.iss_range.key2_domain = NULL;
   ii.iss_range.key1_bound = NULL;
   ii.iss_range.key2_bound = NULL;
+  ii.iss_bound.range = INF_INF;
+  ii.iss_bound.key1 = NULL;
+  ii.iss_bound.key2 = NULL;
+  ii.iss_bound.key1_domain = NULL;
+  ii.iss_bound.key2_domain = NULL;
+  ii.iss_bound.key1_bound = NULL;
+  ii.iss_bound.key2_bound = NULL;
+  ii.iss_seq_filter = NULL;
   ii.num_key_attrs = 0;
   ii.key_attr_ids = NULL;
   ii.key_prefix_length = 0;

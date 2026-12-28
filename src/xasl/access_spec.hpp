@@ -30,6 +30,12 @@
 // forward definitions
 class regu_variable_node;
 struct tp_domain;
+// *INDENT-OFF*
+namespace cubxasl
+{
+  struct pred_expr;
+}
+// *INDENT-ON*
 struct DOMAIN_KEY_BOUND;
 struct DOMAIN_KEY_RANGES;
 
@@ -135,12 +141,17 @@ struct indx_info
   bool use_desc_index;		/* using descending index */
   bool orderby_skip;		/* order by skip information */
   bool groupby_skip;		/* group by skip information */
-  bool use_iss;			/* flag set if using index skip scan */
+  int use_iss;			/* number of the leading columns an index skip scan skips, 0 if it is not one */
   int analytic_sort_cols;	/* number of the leading columns an analytic sort skipped by this scan covers, 0 if none */
   int analytic_desc_cols;	/* bit i: that sort is descending on the i-th of them; the keys of a key list are
 				 * read in that order (scan_get_index_oidset) */
   int func_idx_col_id;		/* function expression column position, if the index is a function index */
   KEY_RANGE iss_range;		/* placeholder range used for ISS; must be created on the broker */
+  KEY_RANGE iss_bound;		/* ISS: the range of the skipped column the searches for its next values stay in;
+				 * INF_INF if none */
+  cubxasl::pred_expr
+  *iss_seq_filter;	/* ISS: the key range terms and the key filter, which a skip scan that turns to reading
+				 * the rest of the index in key order evaluates as its key filter; NULL if it may not */
   int num_key_attrs;		/* number of attributes of the index key */
   int key_prefix_length;	/* prefix length of a single column prefix index, 0 if none */
   int *key_attr_ids;		/* their ids */

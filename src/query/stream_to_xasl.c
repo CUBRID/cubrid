@@ -138,6 +138,7 @@ static char *stx_build_like_eval_term (THREAD_ENTRY * thread_p, char *tmp, LIKE_
 static char *stx_build_rlike_eval_term (THREAD_ENTRY * thread_p, char *tmp, RLIKE_EVAL_TERM * ptr);
 static char *stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *tmp, ACCESS_SPEC_TYPE * ptr, void *arg);
 static char *stx_build_indx_info (THREAD_ENTRY * thread_p, char *tmp, INDX_INFO * ptr);
+static char *stx_build_iss_bound (THREAD_ENTRY * thread_p, char *ptr, KEY_RANGE * bound);
 static char *stx_build_key_info (THREAD_ENTRY * thread_p, char *tmp, KEY_INFO * ptr);
 static char *stx_build_cls_spec_type (THREAD_ENTRY * thread_p, char *tmp, CLS_SPEC_TYPE * ptr);
 static char *stx_build_list_spec_type (THREAD_ENTRY * thread_p, char *tmp, LIST_SPEC_TYPE * ptr);
@@ -6578,6 +6579,8 @@ stx_build_key_compares (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_inf
   indx_info->key_ranges_compares = NULL;
   indx_info->iss_range.key1_bound = NULL;
   indx_info->iss_range.key2_bound = NULL;
+  indx_info->iss_bound.key1_bound = NULL;
+  indx_info->iss_bound.key2_bound = NULL;
   for (int i = 0; i < indx_info->key_info.key_cnt; i++)
     {
       indx_info->key_info.key_ranges[i].key1_bound = NULL;
@@ -6674,6 +6677,8 @@ stx_build_key_compares (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_inf
     {
       ptr = or_unpack_int (ptr, &value);
       set_bounds (&indx_info->iss_range, value);
+      ptr = or_unpack_int (ptr, &value);
+      set_bounds (&indx_info->iss_bound, value);
     }
   indx_info->key_bounds = bounds;
   indx_info->key_ranges_compares = ranges;
@@ -6719,8 +6724,7 @@ stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
 
   ptr = or_unpack_int (ptr, &indx_info->analytic_desc_cols);
 
-  ptr = or_unpack_int (ptr, &flag_value);
-  indx_info->use_iss = (flag_value != 0);
+  ptr = or_unpack_int (ptr, &indx_info->use_iss);
 
   ptr = or_unpack_int (ptr, &indx_info->ils_prefix_len);
 
@@ -6762,6 +6766,12 @@ stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
     }
   indx_info->iss_range.key1_domain = NULL;
   indx_info->iss_range.key2_domain = NULL;
+  indx_info->iss_seq_filter = NULL;
+  indx_info->iss_bound.range = INF_INF;
+  indx_info->iss_bound.key1 = NULL;
+  indx_info->iss_bound.key2 = NULL;
+  indx_info->iss_bound.key1_domain = NULL;
+  indx_info->iss_bound.key2_domain = NULL;
 
   ptr = stx_build_key_compares (thread_p, ptr, indx_info);
   if (ptr == NULL)
@@ -6805,6 +6815,63 @@ stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
 	}
 
       indx_info->iss_range.key2 = NULL;
+
+      ptr = or_unpack_int (ptr, &offset);
+      if (offset != 0)
+	{
+	  indx_info->iss_seq_filter = stx_restore_pred_expr (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+	  if (indx_info->iss_seq_filter == NULL)
+	    {
+	      return NULL;
+	    }
+	}
+
+      ptr = stx_build_iss_bound (thread_p, ptr, &indx_info->iss_bound);
+    }
+
+  return ptr;
+}
+
+/*
+ * stx_build_iss_bound () - the bound of the column an index skip scan skips (xts_pack_iss_bound)
+ *   return: the stream after it; NULL with the unpack error set
+ *   thread_p(in):
+ *   ptr(in):
+ *   bound(out):
+ */
+static char *
+stx_build_iss_bound (THREAD_ENTRY * thread_p, char *ptr, KEY_RANGE * bound)
+{
+  XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
+  REGU_VARIABLE **keys[2] = { &bound->key1, &bound->key2 };
+  int tmp, offset, mask;
+
+  ptr = or_unpack_int (ptr, &tmp);
+  bound->range = (RANGE) tmp;
+
+  for (int i = 0; i < 2; i++)
+    {
+      ptr = or_unpack_int (ptr, &offset);
+      *keys[i] = NULL;
+      if (offset != 0)
+	{
+	  *keys[i] = stx_restore_regu_variable (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+	  if (*keys[i] == NULL)
+	    {
+	      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	      return NULL;
+	    }
+	}
+    }
+
+  ptr = or_unpack_int (ptr, &mask);
+  if (mask & 1)
+    {
+      ptr = stx_unpack_domain (thread_p, ptr, &bound->key1_domain);
+    }
+  if (mask & 2)
+    {
+      ptr = stx_unpack_domain (thread_p, ptr, &bound->key2_domain);
     }
 
   return ptr;

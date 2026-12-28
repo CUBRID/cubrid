@@ -154,6 +154,18 @@ struct qo_index_entry
   /* true if the index can be used as covering index */
   bool is_iss_candidate;
 
+  /* an index skip scan plan may be made on the index: its kind and the hints or the policy allow it */
+  bool iss_eligible;
+
+  /* ... because a hint asks for one: its plans are not held to optimizer_auto_index_skip_scan's limits */
+  bool iss_by_hint;
+
+  /* the leading columns an index skip scan of the WHERE terms skips, 0 if the terms do not fit one */
+  int iss_skip_cols;
+
+  /* ... and the range term on the first column it keeps its searches in, -1 if none */
+  int iss_lead_term;
+
   /* index loose scan prefix length or -1 if ILS is not used */
   int ils_prefix_len;
 
@@ -1172,6 +1184,7 @@ extern bool qo_padding_on_cond_term_reaches (QO_TERM * term, QO_NODE * node);
 extern bool qo_is_prefix_index (QO_INDEX_ENTRY *);
 extern bool qo_is_filter_index (QO_INDEX_ENTRY *);
 extern void qo_check_coll_optimization (QO_INDEX_ENTRY * ent, COLL_OPT * collation_opt);
+extern bool qo_iss_skip_cols_ok (QO_INDEX_ENTRY * index_entry, int k);
 extern bool qo_check_type_index_covering (QO_INDEX_ENTRY * ent);
 extern char *qo_print_func_index_expr (PARSER_CONTEXT * parser, PT_NODE * expr);
 extern bool qo_func_index_arg_used_raw (PARSER_CONTEXT * parser, PT_NODE * tree, const char *func_expr_str,

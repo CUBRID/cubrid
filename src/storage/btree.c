@@ -556,7 +556,8 @@ typedef int BTREE_PROCESS_KEY_FUNCTION (THREAD_ENTRY * thread_p, BTID_INT * btid
       /* Assert this is not used in an inappropriate context. */ \
       assert (!BTS_IS_INDEX_COVERED (bts)); \
       assert (!BTS_IS_INDEX_MRO (bts)); \
-      assert (!BTS_IS_INDEX_ISS (bts) || bts->index_scan_idp->iss.current_op == ISS_OP_DO_RANGE_SEARCH); \
+      assert (!BTS_IS_INDEX_ISS (bts) || bts->index_scan_idp->iss.current_op == ISS_OP_DO_RANGE_SEARCH \
+	      || bts->index_scan_idp->iss.current_op == ISS_OP_SEQUENTIAL); \
       COPY_OID ((bts)->oid_ptr, oid); \
       (bts)->oid_ptr++; \
       BTS_INCREMENT_READ_OIDS (bts); \
@@ -21840,6 +21841,12 @@ btree_apply_key_range_and_filter (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, boo
 		   * be NULL since ISS has to return the results for which the first column of the index is NULL. */
 		  allow_null_in_midxkey = true;
 		}
+	      else if (is_iss && bts->index_scan_idp->iss.current_op != ISS_OP_DO_RANGE_SEARCH)
+		{
+		  /* the search for the next values of the skipped columns, or the reading in key order after them, bounds
+		   * only skipped columns: a group whose last one is NULL, as (2, NULL), has keys to return too */
+		  allow_null_in_midxkey = true;
+		}
 	      if (!allow_null_in_midxkey)
 		{
 		  *is_key_filter_satisfied = false;
@@ -31674,6 +31681,8 @@ btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
 	}
       /* Set oid_cnt to 1. */
       bts->n_oids_read_last_iteration = 1;
+      bts->index_scan_idp->iss.found_vpid = bts->C_vpid;
+      bts->index_scan_idp->iss.found_slot = bts->slot_id;
 
       /* End this scan here. */
       bts->end_scan = true;
@@ -31681,7 +31690,8 @@ btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
     }
   /* Not an early out of ISS optimization. */
   /* Safe guard: Not an ISS or ISS current op is ISS_OP_DO_RANGE_SEARCH. */
-  assert (!BTS_IS_INDEX_ISS (bts) || bts->index_scan_idp->iss.current_op == ISS_OP_DO_RANGE_SEARCH);
+  assert (!BTS_IS_INDEX_ISS (bts) || bts->index_scan_idp->iss.current_op == ISS_OP_DO_RANGE_SEARCH
+	  || bts->index_scan_idp->iss.current_op == ISS_OP_SEQUENTIAL);
 
   /* ISS and regular scans can use a buffer to store read OID's. Covering index optimization uses a list file, while
    * MRO uses a Top N structure. When OID buffer is used, it can be filled during scan. If this happens, interrupt

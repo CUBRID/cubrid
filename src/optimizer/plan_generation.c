@@ -4069,7 +4069,8 @@ qo_is_index_iss_scan (QO_PLAN * plan)
       if (plan->plan_un.scan.index_iss == true)
 	{
 	  assert (plan->plan_un.scan.index->head);
-	  assert (plan->plan_un.scan.index->head->is_iss_candidate);
+	  assert (plan->plan_un.scan.index->head->iss_eligible);
+	  assert (plan->plan_un.scan.iss_ncols > 0);
 
 	  assert (QO_ENTRY_MULTI_COL (plan->plan_un.scan.index->head));
 	  assert (plan->plan_un.scan.index_loose == false);
@@ -4081,6 +4082,63 @@ qo_is_index_iss_scan (QO_PLAN * plan)
     }
 
   return false;
+}
+
+/*
+ * qo_plan_iss_ncols () - the leading index columns an index skip scan plan skips
+ *   return: number of columns, 0 if the plan is not an index skip scan
+ *   plan(in): QO_PLAN
+ */
+int
+qo_plan_iss_ncols (QO_PLAN * plan)
+{
+  if (plan == NULL || plan->plan_type != QO_PLANTYPE_SCAN || !qo_is_index_iss_scan (plan))
+    {
+      return 0;
+    }
+
+  return plan->plan_un.scan.iss_ncols;
+}
+
+/*
+ * qo_plan_iss_lead_expr () - the range term on the skipped column an index skip scan plan keeps its searches in
+ *   return: the term's expression, NULL if there is none
+ *   plan(in): QO_PLAN
+ */
+PT_NODE *
+qo_plan_iss_lead_expr (QO_PLAN * plan)
+{
+  if (qo_plan_iss_ncols (plan) != 1 || plan->plan_un.scan.iss_lead_term < 0)
+    {
+      return NULL;
+    }
+
+  return QO_TERM_PT_EXPR (QO_ENV_TERM (QO_NODE_ENV (plan->plan_un.scan.node), plan->plan_un.scan.iss_lead_term));
+}
+
+/*
+ * qo_iss_hint_direction () - the scan direction an INDEX_SS_ASC or INDEX_SS_DESC hint gives an index skip scan
+ *   return: PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC or PT_HINT_NONE
+ *   plan(in): QO_PLAN
+ */
+PT_HINT_ENUM
+qo_iss_hint_direction (QO_PLAN * plan)
+{
+  PT_HINT_ENUM direction;
+
+  if (plan == NULL || plan->plan_type != QO_PLANTYPE_SCAN || !qo_is_index_iss_scan (plan))
+    {
+      return PT_HINT_NONE;
+    }
+
+  direction = QO_NODE_HINT (plan->plan_un.scan.node) & (PT_HINT_INDEX_SS_ASC | PT_HINT_INDEX_SS_DESC);
+  if (direction != PT_HINT_INDEX_SS_ASC && direction != PT_HINT_INDEX_SS_DESC)
+    {
+      /* both or neither */
+      return PT_HINT_NONE;
+    }
+
+  return direction;
 }
 
 /*
@@ -4256,10 +4314,10 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
 
   if (qo_is_index_iss_scan (plan))
     {
-      assert (index_entryp->is_iss_candidate);
+      assert (index_entryp->iss_eligible);
 
-      /* allow space for the first element (NULL actually), for instance in term_exprs */
-      nterms++;
+      /* allow space for the skipped columns (NULL actually), for instance in term_exprs */
+      nterms += qo_plan_iss_ncols (plan);
     }
 
   /* check multi column index term */
@@ -4321,13 +4379,6 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
       index_infop->multi_col_pos[i] = -1;
     }
 
-  if (qo_is_index_iss_scan (plan))
-    {
-      assert (index_entryp->is_iss_candidate);
-
-      index_infop->term_exprs[0] = NULL;
-      index_infop->multi_col_pos[0] = -1;
-    }
 
   index_infop->ni_entry = ni_entryp;
 
@@ -4370,8 +4421,8 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
 	      goto error;
 	    }
 
-	  /* if the index is Index Skip Scan, the first column should have never been found in a term */
-	  assert (!qo_is_index_iss_scan (plan) || pos != 0);
+	  /* an index skip scan has no term on the columns it skips */
+	  assert (pos >= qo_plan_iss_ncols (plan));
 	  index_infop->term_exprs[pos] = QO_TERM_PT_EXPR (termp);
 	  index_infop->multi_col_pos[pos] = -1;
 	}
@@ -4391,8 +4442,7 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
 		      break;
 		    }
 		}
-	      /* if the index is Index Skip Scan, the first column should have never been found in a term */
-	      assert (!qo_is_index_iss_scan (plan) || pos != 0);
+	      assert (pos == -1 || pos >= qo_plan_iss_ncols (plan));
 
 	      if (pos != -1 && BITSET_MEMBER (multi_col_range_segs, index_entryp->seg_idxs[pos]))
 		{
@@ -4412,7 +4462,7 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
     }
 
 #if !defined (NDEBUG)
-  for (i = qo_is_index_iss_scan (plan) ? 1 : 0; i < nterms; i++)
+  for (i = qo_plan_iss_ncols (plan); i < nterms; i++)
     {
       assert (index_infop->term_exprs[i] != NULL);
     }
