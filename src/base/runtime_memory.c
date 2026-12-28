@@ -5449,7 +5449,7 @@ rtmem_pool_find_seg (uint32_t n)
  *   n_min(in): the first run must have this many units that follow each other
  *   want(in): units in all; less is given when the pool has no more and n_min is served
  */
-static bool
+static void
 rtmem_pool_take (rtmem_arena_t * arena, uint32_t n_min, uint32_t want)
 {
   struct
@@ -5534,11 +5534,11 @@ rtmem_pool_take (rtmem_arena_t * arena, uint32_t n_min, uint32_t want)
       if (mapped.base != NULL)
 	{
 	  rtmem_arena_unmap (mapped.base, RTMEM_POOL_SEG_BYTES, mapped.raw_base, mapped.raw_size);
-	  return n_got > 0;	/* no slot for a segment */
+	  return;		/* no slot for a segment */
 	}
       if (want == 0 || (n_got > 0 && n_got < RTMEM_POOL_RUNS_AT_ONCE && arena->n_units > 0))
 	{
-	  return true;
+	  return;
 	}
       if (n_got == RTMEM_POOL_RUNS_AT_ONCE)
 	{
@@ -5547,7 +5547,7 @@ rtmem_pool_take (rtmem_arena_t * arena, uint32_t n_min, uint32_t want)
       mapped.base = rtmem_arena_map (RTMEM_POOL_SEG_BYTES, &mapped.raw_base, &mapped.raw_size);
       if (mapped.base == NULL)
 	{
-	  return need == 1 && n_got > 0;
+	  return;
 	}
     }
 }
@@ -5715,7 +5715,7 @@ rtmem_arena_get (rtmem_arena_t * arena, size_t size, size_t align)
       uint32_t n = rtmem_arena_units (size);
       rtmem_run_t *before = arena->spare;
       arena->spare = NULL;
-      bool ok = rtmem_pool_take (arena, n, MAX (n, arena->n_units / 4 + 1));
+      rtmem_pool_take (arena, n, MAX (n, arena->n_units / 4 + 1));
       link = &arena->spare;
       while (*link != NULL && (*link)->n_units < n)
 	{
@@ -5727,7 +5727,7 @@ rtmem_arena_get (rtmem_arena_t * arena, size_t size, size_t align)
 	  last = &(*last)->next;
 	}
       *last = before;
-      if (!ok || *link == NULL || (*link)->n_units < n)
+      if (*link == NULL || (*link)->n_units < n)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 	  return NULL;
@@ -5848,7 +5848,7 @@ rtmem_arena_create (size_t expected_bytes)
   if (!prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
 #endif
     {
-      (void) rtmem_pool_take (&building, 1, (uint32_t) ((MAX (expected_bytes, 1) + RTMEM_POOL_UNIT_BYTES - 1)
+      rtmem_pool_take (&building, 1, (uint32_t) ((MAX (expected_bytes, 1) + RTMEM_POOL_UNIT_BYTES - 1)
 							/ RTMEM_POOL_UNIT_BYTES));
     }
   rtmem_arena_t *arena = (rtmem_arena_t *) rtmem_arena_get (&building, sizeof (rtmem_arena_t), RTMEM_ALIGN);
