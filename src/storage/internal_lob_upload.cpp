@@ -139,6 +139,7 @@ internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT
 				  INT64 owner)
 {
   payload_map::iterator entry;
+  shared_list::iterator spool;
   char error_message[192];
   bool shared;
   bool added_shared = false;
@@ -167,15 +168,34 @@ internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT
       return stream_session_set_error ("too many LOB uploads pending in this session; execute or close them");
     }
 
-  /* under a sector or of unknown length: the last shared spool, unless an upload is still writing at its end */
-  shared = data_length < DB_SECTORSIZE && m_shared_writer == 0;
+  /* a query's value: the spool of the query.  Another one under a sector or of unknown length: the last shared spool,
+   * unless an upload is still writing at its end */
+  shared = owner != 0 || (data_length < DB_SECTORSIZE && m_shared_writer == 0);
   token = m_next_token++;
   try
     {
-      if (shared && (m_shared.empty () || m_shared.back ().spool.size () >= DB_SECTORSIZE))
+      if (owner != 0)
 	{
-	  m_shared.emplace_back ();
-	  added_shared = true;
+	  spool = m_shared.begin ();
+	  while (spool != m_shared.end () && spool->owner != 0 && spool->owner != owner)
+	    {
+	      ++spool;
+	    }
+	  if (spool == m_shared.end () || spool->owner != owner)
+	    {
+	      spool = m_shared.emplace (m_shared.begin ());
+	      spool->owner = owner;
+	      added_shared = true;
+	    }
+	}
+      else if (shared)
+	{
+	  if (m_shared.empty () || m_shared.back ().owner != 0 || m_shared.back ().spool.size () >= DB_SECTORSIZE)
+	    {
+	      m_shared.emplace_back ();
+	      added_shared = true;
+	    }
+	  spool = std::prev (m_shared.end ());
 	}
       entry = m_payloads.try_emplace (token).first;
     }
@@ -183,7 +203,7 @@ internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT
     {
       if (added_shared)
 	{
-	  m_shared.pop_back ();
+	  m_shared.erase (spool);
 	}
       /* Called from a C request handler: convert instead of letting the exception terminate the server. */
       token = 0;
@@ -197,10 +217,13 @@ internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT
   if (shared)
     {
       entry->second.in_shared = true;
-      entry->second.shared = std::prev (m_shared.end ());
-      entry->second.base = entry->second.shared->spool.size ();
-      entry->second.shared->live++;
-      m_shared_writer = token;
+      entry->second.shared = spool;
+      entry->second.base = spool->spool.size ();
+      spool->live++;
+      if (owner == 0)
+	{
+	  m_shared_writer = token;
+	}
     }
   return NO_ERROR;
 }
@@ -220,8 +243,13 @@ internal_lob_upload_store::append (INT64 token, const char *data, int data_size)
     {
       return stream_session_set_error ("invalid LOB upload chunk or token");
     }
+  if (found->second.owner != 0 && found->second.received == 0)
+    {
+      /* workers of the query may have staged since begin (); one append () brings the whole value */
+      found->second.base = found->second.shared->spool.size ();
+    }
   /* only an upload of unknown length grows to a sector in a shared spool; it is copied out first */
-  move = found->second.in_shared && found->second.received + data_size >= DB_SECTORSIZE;
+  move = found->second.in_shared && found->second.owner == 0 && found->second.received + data_size >= DB_SECTORSIZE;
   if (found->second.owner == 0
       && m_staged_bytes > INTERNAL_LOB_UPLOAD_MAX_STAGED_BYTES - data_size - (move ? found->second.received : 0))
     {

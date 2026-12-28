@@ -44,10 +44,12 @@ class internal_lob_upload_store
 
   private:
     /* Uploads under a sector share a spool, since a temp file reserves a whole sector; a new one starts once the
-     * last reaches a sector, and one is dropped with the last range in it. */
+     * last reaches a sector, and one is dropped with the last range in it.  The values a query stages share one
+     * spool of any size, as they would share its list file. */
     struct shared_spool
     {
       internal_lob_temp_spool spool;
+      INT64 owner = 0;		/* the query whose values it holds, or 0 */
       int live = 0;		/* payloads with a range in spool */
     };
     using shared_list = std::list<shared_spool>;
@@ -80,7 +82,7 @@ class internal_lob_upload_store
     std::mutex m_mutex;
     INT64 m_next_token;
     payload_map m_payloads;
-    shared_list m_shared;
+    shared_list m_shared;	/* the spools of queries come first */
     INT64 m_shared_writer;	/* the payload still being written at the end of m_shared.back (), or 0 */
     DB_BIGINT m_staged_bytes;	/* bytes in the spools above, released ranges still in a shared one too; checked
 				 * against the session limit */
