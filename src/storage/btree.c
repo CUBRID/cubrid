@@ -24080,7 +24080,7 @@ btree_rv_keyval_undo_insert_unique (THREAD_ENTRY * thread_p, LOG_RCV * recv)
 					      insert_mvccid, &recv->reference_lsa);
   if (err != NO_ERROR)
     {
-      assert_release (false);
+      assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
     }
 

@@ -4144,16 +4144,6 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
       /* do not interrupt destroying temporary files. it will leak pages. */
       save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
     }
-  else
-    {
-      /* permanent files are first removed from tracker */
-      error_code = file_tracker_unregister (thread_p, vfid);
-      if (error_code != NO_ERROR)
-	{
-	  assert_release (false);
-	  goto exit;
-	}
-    }
 
   FILE_GET_HEADER_VPID (vfid, &vpid_fhead);
   page_fhead = pgbuf_fix (thread_p, &vpid_fhead, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
@@ -4184,7 +4174,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
   error_code = file_table_collect_all_vsids (thread_p, page_fhead, &vsid_collector);
   if (error_code != NO_ERROR)
     {
-      assert_release (false);
+      assert_release (error_code == ER_OUT_OF_VIRTUAL_MEMORY);
       goto exit;
     }
   volpurpose = FILE_IS_TEMPORARY (fhead) ? DB_TEMPORARY_DATA_PURPOSE : DB_PERMANENT_DATA_PURPOSE;
@@ -4195,7 +4185,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 
   if (!FILE_IS_TEMPORARY (fhead))
     {
-      /* bulk destroy: the removal is fully logged by the tracker unregister (above) and the sector unreserve (below),
+      /* bulk destroy: the removal is fully logged by the tracker unregister and the sector unreserve (both below),
        * so pages are not fixed and deallocated one by one; buffered pages are discarded instead.
        *
        * exception: the header and file table pages are read again from disk if recovery re-runs this postpone.
@@ -4268,6 +4258,14 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 	  goto exit;
 	}
       pgbuf_unfix_and_init (thread_p, page_fhead);
+
+      /* the first change: all memory is there. Without the latch on the header, which others take after the tracker */
+      error_code = file_tracker_unregister (thread_p, vfid);
+      if (error_code != NO_ERROR)
+	{
+	  assert_release (false);
+	  goto exit;
+	}
 
       pgbuf_discard_pages_of_sectors (thread_p, vsid_collector.vsids, vsid_collector.n_vsids);
 
@@ -4405,8 +4403,8 @@ file_rv_destroy (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   error_code = file_destroy (thread_p, vfid, false);
   if (error_code != NO_ERROR)
     {
-      /* Not acceptable. */
-      assert_release (false);
+      /* only a lack of memory: it is called again */
+      assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return error_code;
     }
 

@@ -234,7 +234,7 @@ bool cdc_Logging = false;
 
 /*
  * The maximum number of times to try to undo a log record.
- * It is only used by the log_undo_rec_restartable() function.
+ * It is only used by the log_rv_restartable() function.
  */
 static const int LOG_REC_UNDO_MAX_ATTEMPTS = 3;
 
@@ -352,7 +352,8 @@ static char *log_rollback_alloc (size_t size);
 static void log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p,
 				 LOG_RCVINDEX rcvindex, VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes,
 				 HEAP_BSMAP_ROLLBACK_CACHE * bsmap_cache);
-static int log_undo_rec_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RCV * rcv);
+static int log_rv_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RCV * rcv, bool is_undo,
+			       bool is_in_sysop);
 static void log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa_ptr);
 static int log_run_postpone_op (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_pgptr);
 static void log_find_end_log (THREAD_ENTRY * thread_p, LOG_LSA * end_lsa);
@@ -8416,7 +8417,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	   * logical compensation. */
 	  /* Invoke Undo recovery function */
 	  LSA_COPY (&rcv->reference_lsa, &tdes->undo_nxlsa);
-	  rv_err = log_undo_rec_restartable (thread_p, rcvindex, rcv);
+	  rv_err = log_rv_restartable (thread_p, rcvindex, rcv, true, false);
 	  if (rv_err != NO_ERROR)
 	    {
 	      er_log_debug (ARG_FILE_LINE,
@@ -8441,7 +8442,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	{
 	  log_append_compensate (thread_p, rcvindex, rcv_vpid, rcv->offset, rcv->pgptr, rcv->length, rcv->data, tdes);
 	  /* Invoke Undo recovery function */
-	  rv_err = log_undo_rec_restartable (thread_p, rcvindex, rcv);
+	  rv_err = log_rv_restartable (thread_p, rcvindex, rcv, true, false);
 	  if (rv_err != NO_ERROR)
 	    {
 	      er_log_debug (ARG_FILE_LINE,
@@ -8476,7 +8477,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	     * Note that tail_lsa is changed by the following function
 	     */
 	    /* Invoke Undo recovery function */
-	    rv_err = log_undo_rec_restartable (rcvindex, rcv);
+	    rv_err = log_rv_restartable (thread_p, rcvindex, rcv, true, true);
 
 	    /* Make sure that a CLR was logged */
 	    if (LSA_EQ (&check_tail_lsa, &tdes->tail_lsa))
@@ -8487,8 +8488,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	  }
 #else /* CUBRID_DEBUG */
 	  /* Invoke Undo recovery function */
-	  /* TODO: Is undo restartable needed? */
-	  rv_err = log_undo_rec_restartable (thread_p, rcvindex, rcv);
+	  rv_err = log_rv_restartable (thread_p, rcvindex, rcv, true, true);
 #endif /* CUBRID_DEBUG */
 
 	  if (rv_err != NO_ERROR)
@@ -8540,30 +8540,36 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 }
 
 /*
- * log_undo_rec_restartable - Rollback a single undo record w/ restart
+ * log_rv_restartable - run the undo function of a record, or the redo function of postponed work, w/ restart
  *
- * return: nothing
+ * return: error code
  *
  *   rcvindex(in): Index to recovery functions
  *   rcv(in/out): Recovery structure for recovery function
+ *   is_undo(in): the undo function, else the redo function
+ *   is_in_sysop(in): the caller started a system operation for this function and nothing else
  *
- * NOTE: Perform the undo of a singe log record. Even though it would
- *              indicate a serious problem in the design, check for deadlock
- *              and timeout to make sure this log record was truly undone.
- *              Continue to retry the log undo if possible.
- *      CAVEAT: This attempt to retry in the case of failure assumes that the
- *              rcvindex undo function we invoke has no partial side-effects
- *              for the case where it fails. Otherwise restarting it would not
- *              be a very smart thing to do.
+ * NOTE: Even though it would indicate a serious problem in the design, an undo is tried again after a deadlock or a timeout,
+ *	 to make sure that the record is truly undone. Both kinds are tried again while the system gives no memory.
+ *
+ *	 Another try must not find what the one before it changed. The system operation of the caller is rolled back
+ *	 before it. A function without one has its own, which it rolls back itself, or changes nothing before the last
+ *	 call that can fail.
  */
 static int
-log_undo_rec_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RCV * rcv)
+log_rv_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RCV * rcv, bool is_undo, bool is_in_sysop)
 {
   int num_retries = 0;		/* Avoid infinite loop */
   int error_code = NO_ERROR;
   int wait_msecs = 0;
   bool is_no_memory = false;
+  /* the reason of the rollback stays the error of the thread, and is not taken for one of a try */
+  const bool has_error = (er_errid () != NO_ERROR);
 
+  if (has_error)
+    {
+      er_stack_push ();
+    }
   do
     {
       if (error_code != NO_ERROR)
@@ -8573,33 +8579,45 @@ log_undo_rec_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RC
 			"WARNING: RETRY DURING UNDO WAS NEEDED ... TranIndex: %d, Cnt = %d, Err = %d, Rcvindex = %s\n",
 			LOG_FIND_THREAD_TRAN_INDEX (thread_p), num_retries, error_code, rv_rcvindex_string (rcvindex));
 #endif /* CUBRID_DEBUG */
+	  if (is_in_sysop)
+	    {
+	      log_sysop_abort (thread_p);
+	      log_sysop_start (thread_p);
+	    }
+	  er_clear ();
 	}
 
       /* malloc can have room when the system gives no new memory to the heap of the thread */
       const bool use_malloc = is_no_memory;
       const HL_HEAPID heap_id = use_malloc ? db_change_private_heap (thread_p, 0) : 0;
 
-      error_code = (*RV_fun[rcvindex].undofun) (thread_p, rcv);
+      error_code = is_undo ? (*RV_fun[rcvindex].undofun) (thread_p, rcv) : (*RV_fun[rcvindex].redofun) (thread_p, rcv);
       if (use_malloc)
 	{
 	  (void) db_change_private_heap (thread_p, heap_id);
 	}
-      /* a long index key is read to find its entry */
       is_no_memory = (error_code != NO_ERROR && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
     }
   while ((is_no_memory && log_rollback_wait_for_memory (&wait_msecs))
-	 || (++num_retries <= LOG_REC_UNDO_MAX_ATTEMPTS
+	 || (is_undo && ++num_retries <= LOG_REC_UNDO_MAX_ATTEMPTS
 	     && (error_code == ER_LK_PAGE_TIMEOUT || error_code == ER_LK_UNILATERALLY_ABORTED)));
 
   if (is_no_memory)
     {
-      /* a change that is not undone would stay for ever: the restart undoes it */
-      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_undo_rec_restartable: no memory to undo %s",
-			 rv_rcvindex_string (rcvindex));
+      /* what is not done would stay so for ever: the restart does it */
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_restartable: no memory for the %s of %s",
+			 is_undo ? "undo" : "postponed work", rv_rcvindex_string (rcvindex));
     }
-  if (error_code == NO_ERROR && wait_msecs > 0)
+  if (has_error)
     {
-      er_clear ();
+      if (error_code == NO_ERROR)
+	{
+	  er_stack_pop ();
+	}
+      else
+	{
+	  er_stack_pop_and_keep_error ();
+	}
     }
 
   return error_code;
@@ -9593,7 +9611,7 @@ log_execute_run_postpone (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_REC_RE
     {
       LSA_COPY (&rcv.reference_lsa, log_lsa);
 
-      error_code = (*RV_fun[rcvindex].redofun) (thread_p, &rcv);
+      error_code = log_rv_restartable (thread_p, rcvindex, &rcv, false, false);
       assert (error_code == NO_ERROR);
     }
   else if (RCV_IS_LOGICAL_LOG (&rcv_vpid, rcvindex))
@@ -9601,7 +9619,7 @@ log_execute_run_postpone (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_REC_RE
       /* Logical postpone. Use a system operation and commit with run postpone */
       log_sysop_start (thread_p);
 
-      error_code = (*RV_fun[rcvindex].redofun) (thread_p, &rcv);
+      error_code = log_rv_restartable (thread_p, rcvindex, &rcv, false, true);
       assert (error_code == NO_ERROR);
 
       log_sysop_end_logical_run_postpone (thread_p, log_lsa);
