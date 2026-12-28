@@ -339,6 +339,11 @@ au_find_user_method (MOP class_mop, DB_VALUE *returnval, DB_VALUE *name)
 	{
 	  db_make_object (returnval, user);
 	}
+      else if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* not "no such user": the search found no memory */
+	  db_make_error (returnval, ER_OUT_OF_VIRTUAL_MEMORY);
+	}
     }
   else
     {
