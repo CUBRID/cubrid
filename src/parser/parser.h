@@ -621,6 +621,8 @@ extern "C"
   extern bool pt_is_orderby_for_upper_bound (PT_NODE * orderby_for);
   extern bool pt_has_orderby_for_with_predicate (PARSER_CONTEXT * parser, PT_NODE * node);
   extern void pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern const char *pt_external_lob_function_name (const char *name, int length);
+  extern char *pt_text_with_external_lob_names (PARSER_CONTEXT * parser, const char *text);
   extern char *pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char *buffer,
 					   int buffer_base, int start, int end, bool resolved);
   extern bool pt_trigger_text_is_update_object (const char *text);
