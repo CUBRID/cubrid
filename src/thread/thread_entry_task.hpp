@@ -100,6 +100,7 @@ namespace cubthread
       virtual context_type &create_context (void);
       virtual void retire_context (context_type &context);
       virtual void recycle_context (context_type &context);
+      void trim_idle_context (context_type &context);	// between recycle and next use; by the context's own thread
       virtual void stop_execution (context_type &context);
 
     protected:

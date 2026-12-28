@@ -1130,9 +1130,9 @@ db_string_truncate (DB_VALUE * value, const int precision)
 			   db_get_string_codeset (value), db_get_string_collation (value));
 
 	  pr_clear_value (value);
-	  tp_String.setval (value, &src_value, true);
-
-	  pr_clear_value (&src_value);
+	  *value = src_value;
+	  value->need_clear = true;
+	  string = NULL;	/* owned by value */
 	}
       break;
 
@@ -1160,9 +1160,9 @@ db_string_truncate (DB_VALUE * value, const int precision)
 			    db_get_string_codeset (value), db_get_string_collation (value));
 
 	      pr_clear_value (value);
-	      tp_Char.setval (value, &src_value, true);
-
-	      pr_clear_value (&src_value);
+	      *value = src_value;
+	      value->need_clear = true;
+	      string = NULL;	/* owned by value */
 	    }
 	}
       break;
@@ -1183,9 +1183,9 @@ db_string_truncate (DB_VALUE * value, const int precision)
 	  db_make_bit (&src_value, precision << 3, string, precision << 3);
 
 	  pr_clear_value (value);
-	  tp_Bit.setval (value, &src_value, true);
-
-	  pr_clear_value (&src_value);
+	  *value = src_value;
+	  value->need_clear = true;
+	  string = NULL;	/* owned by value */
 	}
       break;
 
@@ -1205,9 +1205,9 @@ db_string_truncate (DB_VALUE * value, const int precision)
 	  db_make_varbit (&src_value, precision << 3, string, precision << 3);
 
 	  pr_clear_value (value);
-	  tp_VarBit.setval (value, &src_value, true);
-
-	  pr_clear_value (&src_value);
+	  *value = src_value;
+	  value->need_clear = true;
+	  string = NULL;	/* owned by value */
 
 	}
       break;
@@ -1587,7 +1587,11 @@ db_value_copy (DB_VALUE * value)
   if (value != NULL)
     {
       new_ = pr_make_ext_value ();
-      pr_clone_value (value, new_);
+      if (new_ != NULL && pr_clone_value (value, new_) != NO_ERROR)
+	{
+	  pr_free_ext_value (new_);
+	  new_ = NULL;
+	}
     }
 
   return (new_);
@@ -1929,6 +1933,16 @@ db_get_deep_copy_of_json (const DB_JSON * src, DB_JSON * dst)
   raw_schema_body = db_private_strdup (NULL, src->schema_raw);
 
   doc_copy = db_json_get_copy_of_doc (src->document);
+
+  if (doc_copy == NULL || (raw_schema_body == NULL && src->schema_raw != NULL))
+    {
+      if (doc_copy != NULL)
+	{
+	  db_json_delete_doc (doc_copy);
+	}
+      db_private_free (NULL, raw_schema_body);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   dst->schema_raw = raw_schema_body;
   dst->document = doc_copy;
@@ -2485,6 +2499,10 @@ valcnv_convert_set_to_string (VALCNV_BUFFER * buffer_p, DB_SET * set_p, bool is_
 
       buffer_p = valcnv_convert_db_value_to_string (buffer_p, &value, is_collection_value_to_string);
       pr_clear_value (&value);
+      if (buffer_p == NULL)
+	{
+	  return NULL;
+	}
       if (i < size - 1)
 	{
 	  buffer_p = valcnv_append_string (buffer_p, ", ");
@@ -3011,6 +3029,7 @@ valcnv_convert_value_to_string (DB_VALUE * value_p, bool is_collection_value_to_
       buf_p = valcnv_convert_db_value_to_string (buf_p, value_p, is_collection_value_to_string);
       if (buf_p == NULL)
 	{
+	  free_and_init (buffer.bytes);
 	  return ER_FAILED;
 	}
 
@@ -3018,10 +3037,11 @@ valcnv_convert_value_to_string (DB_VALUE * value_p, bool is_collection_value_to_
 		       CAST_STRLEN (buf_p->length), LANG_SYS_CODESET, LANG_SYS_COLLATION);
 
       pr_clear_value (value_p);
-      tp_String.setval (value_p, &src_value, true);
+      int error = tp_String.setval (value_p, &src_value, true);
 
       pr_clear_value (&src_value);
       free_and_init (buf_p->bytes);
+      return error;
     }
 
   return NO_ERROR;
@@ -3139,14 +3159,13 @@ db_convert_json_into_scalar (const DB_VALUE * src, DB_VALUE * dest)
       }
     case DB_JSON_BOOL:
       {
-	char *str = db_json_get_bool_as_str_from_document (doc);
+	const char *str = db_json_get_bool_as_str_from_document (doc);
 	int error_code = db_make_string (dest, str);
 	if (error_code != NO_ERROR)
 	  {
 	    ASSERT_ERROR ();
 	    return error_code;
 	  }
-	dest->need_clear = true;
 	break;
       }
     case DB_JSON_NULL:
