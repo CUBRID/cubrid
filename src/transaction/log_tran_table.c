@@ -63,6 +63,7 @@
 #include "query_manager.h"
 #include "query_monitoring.hpp"
 #include "partition_sr.h"
+#include "runtime_memory.h"
 #include "btree_load.h"
 #include "serial.h"
 #include "show_scan.h"
@@ -1744,10 +1745,8 @@ logtb_free_tran_mvcc_info (LOG_TDES * tdes)
 void
 logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
-  int i, j;
+  int i;
   void *gtrinfo_data;
-  DB_VALUE *dbval;
-  HL_HEAPID save_heap_id;
 
   /* the execution token is not cleared: the request that ends the transaction still runs it */
   tdes->isloose_end = false;
@@ -1802,35 +1801,26 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->m_modified_classes.clear ();
   tdes->m_written_serials.clear ();
 
-  for (i = 0; i < tdes->cur_repl_record; i++)
-    {
-      if (tdes->repl_records[i].repl_data)
-	{
-	  free_and_init (tdes->repl_records[i].repl_data);
-	}
-    }
+  repl_clear_records (tdes);
 
-  save_heap_id = db_change_private_heap (thread_p, 0);
   for (i = 0; i < tdes->num_exec_queries && i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
-      if (tdes->bind_history[i].vals == NULL)
+      if (tdes->bind_history[i] != NULL)
 	{
-	  continue;
+	  free_and_init (tdes->bind_history[i]);
 	}
-
-      dbval = tdes->bind_history[i].vals;
-      for (j = 0; j < tdes->bind_history[i].size; j++)
-	{
-	  db_value_clear (dbval);
-	  dbval++;
-	}
-
-      db_private_free_and_init (thread_p, tdes->bind_history[i].vals);
-      tdes->bind_history[i].size = 0;
     }
-  (void) db_change_private_heap (thread_p, save_heap_id);
+  tdes->bind_bytes = 0;
+#if defined (SERVER_MODE)
+  if (tdes->bind_account != NULL)
+    {
+      rtmem_account_add_external_untunable (tdes->bind_account, -tdes->bind_bytes_counted);
+      rtmem_account_unref (tdes->bind_account);
+      tdes->bind_account = NULL;
+      tdes->bind_bytes_counted = 0;
+    }
+#endif /* SERVER_MODE */
 
-  tdes->cur_repl_record = 0;
   tdes->append_repl_recidx = -1;
   tdes->fl_mark_repl_recidx = -1;
   LSA_SET_NULL (&tdes->repl_insert_lsa);
@@ -1954,6 +1944,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->append_repl_recidx = -1;
   tdes->fl_mark_repl_recidx = -1;
   tdes->repl_records = NULL;
+  tdes->repl_chunks = NULL;
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
   tdes->oos_insert_lsa_queue.clear ();
@@ -1984,9 +1975,11 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
 
   for (i = 0; i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
-      tdes->bind_history[i].size = 0;
-      tdes->bind_history[i].vals = NULL;
+      tdes->bind_history[i] = NULL;
     }
+  tdes->bind_bytes = 0;
+  tdes->bind_bytes_counted = 0;
+  tdes->bind_account = NULL;
   tdes->has_deadlock_priority = false;
   tdes->auth_modified = false;
   tdes->snapshot_auth_epoch = 0;
@@ -3398,6 +3391,10 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	  *continue_checking = false;
 	}
     }
+  else if (interrupt == false && thread_p != NULL && rtmem_heap_is_aborted_fast (thread_p->private_heap_id, clear))
+    {
+      interrupt = true;
+    }
   else if (interrupt == true)
     {
       if (clear)
@@ -3518,6 +3515,24 @@ logtb_is_interrupted_tran (THREAD_ENTRY * thread_p, bool clear, bool * continue_
     }
 
   return logtb_is_interrupted_tdes (thread_p, tdes, clear, continue_checking);
+}
+
+/*
+ * logtb_is_stop_requested () - whether the statement of the thread is to stop: interrupted, over its time, or chosen for
+ *				runtime_memory_limit
+ *
+ * Note: Only a look, for a thread that sleeps and then goes on to a check that ends the statement. After
+ *	 logtb_is_interrupted_tran () the statement counts as one that ends, but the limit may no longer ask for it when that
+ *	 check comes, and it goes on.
+ */
+bool
+logtb_is_stop_requested (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  INT64 now;
+
+  return tdes != NULL && (tdes->interrupt || logtb_is_query_deadline_passed (tdes, &now)
+			  || rtmem_account_is_aborted (rtmem_heap_get_account (thread_p->private_heap_id)));
 }
 
 /*
@@ -4464,7 +4479,7 @@ logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
       redo_crumb.data = data;
       redo_crumb.length = length;
       node = prior_lsa_alloc_and_copy_crumbs (thread_p, LOG_REDO_DATA, RVBT_2PC_UNIQUE_STATS, &addr, 0, NULL, 1,
-					      &redo_crumb);
+					      &redo_crumb, MVCCID_NULL, LOG_PRIOR_WAIT_OR_FAIL);
       if (node == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);
@@ -4622,6 +4637,7 @@ logtb_tran_load_global_stats_func (THREAD_ENTRY * thread_p, void *data, void *ar
   classrepr = heap_classrepr_get (thread_p, &entry->class_oid, NULL, NULL_REPRID, &classrepr_cacheindex);
   if (classrepr == NULL)
     {
+      ASSERT_ERROR_AND_SET (error_code);
       goto cleanup;
     }
 
@@ -7680,6 +7696,7 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, append_repl_recidx);
   REPLACE_COPY_2_DEST (dest, fl_mark_repl_recidx);
   REPLACE_COPY_2_DEST (dest, repl_records);
+  REPLACE_COPY_2_DEST (dest, repl_chunks);
   REPLACE_COPY_2_DEST (dest, repl_insert_lsa);
   REPLACE_COPY_2_DEST (dest, repl_update_lsa);
   /* the writeset keys travel with the replication records they describe, so the commit written later from the
@@ -7703,6 +7720,9 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, num_exec_queries);
 
   memcpy (dest.bind_history, this->bind_history, sizeof (dest.bind_history));
+  REPLACE_COPY_2_DEST (dest, bind_bytes);
+  REPLACE_COPY_2_DEST (dest, bind_bytes_counted);
+  REPLACE_COPY_2_DEST (dest, bind_account);
 
   REPLACE_COPY_2_DEST (dest, num_log_records_written);
   REPLACE_COPY_2_DEST (dest, log_upd_stats);

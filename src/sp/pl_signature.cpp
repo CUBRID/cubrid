@@ -167,6 +167,8 @@ namespace cubpl
 	return NO_ERROR;
       }
 
+    /* the arguments that follow in the stream must be read from their place */
+    cubmem::no_refusal scope (num_args * sizeof (char *));
     arg_mode = (int *) db_private_alloc (NULL, (num_args) * sizeof (int));
     arg_type = (int *) db_private_alloc (NULL, (num_args) * sizeof (int));
     arg_default_value_size = (int *) db_private_alloc (NULL, (num_args) * sizeof (int));
@@ -209,11 +211,7 @@ namespace cubpl
     is_parallel_enabled = false;
     memset (&ext, 0, sizeof (pl_ext));
 
-#if defined (SERVER_MODE)
-    is_disposable = (thread_get_thread_entry_info ()->private_heap_id != 0);
-#else
     is_disposable = true;
-#endif
   }
 
   pl_signature::~pl_signature ()
@@ -336,6 +334,7 @@ namespace cubpl
 	if (arg.arg_size > 0)
 	  {
 	    /* arg.arg_size is bounded by the stream length in pl_arg::unpack () */
+	    cubmem::no_refusal scope (sizeof (int) * arg.arg_size);
 	    ext.method.arg_pos = (int *) db_private_alloc (NULL, sizeof (int) * arg.arg_size);
 	    if (ext.method.arg_pos == nullptr)
 	      {
@@ -442,11 +441,7 @@ namespace cubpl
     : num_sigs {0}
     , sigs {nullptr}
   {
-#if defined (SERVER_MODE)
-    is_disposable = (thread_get_thread_entry_info ()->private_heap_id != 0);
-#else
     is_disposable = true;
-#endif
   }
 
   pl_signature_array::~pl_signature_array ()
