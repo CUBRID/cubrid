@@ -40,11 +40,11 @@
  */
 
 #include "test_oos_server_common.hpp"
+#include "test_server_other_thread.hpp"
 
 #include <vector>
 
 #include "scope_exit.hpp"
-#include "test_other_thread.hpp"
 
 namespace
 {

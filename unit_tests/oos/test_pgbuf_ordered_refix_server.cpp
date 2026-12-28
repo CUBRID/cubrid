@@ -41,7 +41,7 @@
 #include <functional>
 #include <future>
 
-#include "test_other_thread.hpp"
+#include "test_server_other_thread.hpp"
 
 namespace
 {

@@ -16,11 +16,11 @@
  */
 
 /*
- * test_other_thread.hpp - run page buffer requests of "another thread" in SERVER_MODE tests
+ * test_server_other_thread.hpp - run a function of a SERVER_MODE test on a thread entry of its own
  */
 
-#ifndef _TEST_OTHER_THREAD_HPP_
-#define _TEST_OTHER_THREAD_HPP_
+#ifndef _TEST_SERVER_OTHER_THREAD_HPP_
+#define _TEST_SERVER_OTHER_THREAD_HPP_
 
 #include <functional>
 #include <future>
@@ -57,7 +57,7 @@ class other_thread
     /* starts func and returns at once; the future is ready when func has returned */
     std::future<void> start (const std::function<void (THREAD_ENTRY &)> &func)
     {
-      auto done = std::make_shared<std::promise<void>> ();
+      std::shared_ptr<std::promise<void>> done = std::make_shared<std::promise<void>> ();
       std::future<void> done_future = done->get_future ();
 
       auto exec = [func, done] (cubthread::entry &context)
@@ -88,4 +88,4 @@ class other_thread
     worker_pool_type<> *m_pool = NULL;
 };
 
-#endif /* _TEST_OTHER_THREAD_HPP_ */
+#endif /* _TEST_SERVER_OTHER_THREAD_HPP_ */
