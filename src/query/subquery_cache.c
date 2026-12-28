@@ -399,6 +399,7 @@ sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
 	  if (SQ_CACHE_HIT (xasl) / SQ_CACHE_MISS (xasl) < SQ_CACHE_MIN_HIT_RATIO)
 	    {
 	      SQ_CACHE_ENABLED (xasl) = false;
+	      workmem_area_finish_growth (&xasl->sq_cache->wm_area);
 	      return NO_ERROR;
 	    }
 	}
