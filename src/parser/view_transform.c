@@ -252,6 +252,7 @@ static DB_AUTH mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE *
 static DB_AUTH mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB_AUTH * column_auth);
 static void mq_set_union_query (PARSER_CONTEXT * parser, PT_NODE * statement, PT_MISC_TYPE is_union);
 static PT_NODE *mq_flatten_union (PARSER_CONTEXT * parser, PT_NODE * statement);
+static PT_NODE *mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE_INFO * info);
 static PT_NODE *mq_rewrite_agg_names (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_rewrite_agg_names_post (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static bool mq_conditionally_add_objects (PARSER_CONTEXT * parser, PT_NODE * flat, DB_OBJECT *** classes, int *index,
@@ -327,7 +328,12 @@ static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE *
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
 static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
-static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
+static void mq_dblink_finish_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
+static void mq_dblink_drop_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo);
+static PT_NODE *mq_dblink_find_corr_key_term (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
+					      PT_DBLINK_INFO * dinfo);
+static void mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
+					   PT_DBLINK_INFO * dinfo);
 static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					   PT_DBLINK_INFO * dinfo);
 static PT_NODE *mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
@@ -549,6 +555,7 @@ static void mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
 static PT_NODE *mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *mq_rewrite_set_operands_with_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * query);
 static void mq_check_cte_inline_or_materialize (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *mq_check_removable_expr_for_cte (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 						 int *continue_walk);
@@ -1151,6 +1158,51 @@ mq_flatten_union (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * mq_push_expr_to_derived() - appends an expression to the select list of the derived table and returns the name
+ *                             of the new derived column that replaces it
+ *   return: the name node
+ *   parser(in):
+ *   node(in): the expression; it moves to the derived select list
+ *   info(in):
+ */
+static PT_NODE *
+mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE_INFO * info)
+{
+  PT_NODE *derived_select = info->derived_select;
+  PT_NODE *new_from = info->new_from;
+  PT_NODE *node_next, *data_type, *temp;
+  PT_TYPE_ENUM type;
+  int line_no, col_no, is_hidden_column;
+  int i;
+
+  node_next = node->next;
+  type = node->type_enum;
+  data_type = parser_copy_tree_list (parser, node->data_type);
+
+  node->next = NULL;
+  for (i = 0, temp = derived_select->info.query.q.select.list; temp; temp = temp->next, i++)
+    ;				/* empty */
+
+  derived_select->info.query.q.select.list = parser_append_node (node, derived_select->info.query.q.select.list);
+  line_no = node->line_number;
+  col_no = node->column_number;
+  is_hidden_column = node->flag.is_hidden_column;
+  node = pt_name (parser, mq_generate_name (parser, "a", &i));
+  node->info.name.meta_class = PT_NORMAL;
+  node->info.name.spec_id = new_from->info.spec.id;
+  node->next = node_next;
+  node->type_enum = type;
+  node->data_type = data_type;
+  node->line_number = line_no;
+  node->column_number = col_no;
+  node->flag.is_hidden_column = is_hidden_column;
+
+  mq_insert_symbol (parser, &new_from->info.spec.as_attr_list, node);
+
+  return node;
+}
+
+/*
  * mq_rewrite_agg_names() - re-sets PT_NAME node ids for conversion of
  *     aggregate selects. It also coerces path expressions into names, and
  *     pushes subqueries and SET() functions down into the derived table.
@@ -1334,35 +1386,25 @@ mq_rewrite_agg_names (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, i
       /* rewrite if necessary */
       if (agg_found)
 	{
-	  node_next = node->next;
-	  type = node->type_enum;
-	  data_type = parser_copy_tree_list (parser, node->data_type);
-
-	  node->next = NULL;
-	  for (i = 0, temp = derived_select->info.query.q.select.list; temp; temp = temp->next, i++)
-	    ;			/* empty */
-
-	  derived_select->info.query.q.select.list =
-	    parser_append_node (node, derived_select->info.query.q.select.list);
-	  line_no = node->line_number;
-	  col_no = node->column_number;
-	  is_hidden_column = node->flag.is_hidden_column;
-	  node = pt_name (parser, mq_generate_name (parser, "a", &i));
-	  node->info.name.meta_class = PT_NORMAL;
-	  node->info.name.spec_id = new_from->info.spec.id;
-	  node->next = node_next;
-	  node->type_enum = type;
-	  node->data_type = data_type;
-	  node->line_number = line_no;
-	  node->column_number = col_no;
-	  node->flag.is_hidden_column = is_hidden_column;
-
-	  mq_insert_symbol (parser, &new_from->info.spec.as_attr_list, node);
+	  node = mq_push_expr_to_derived (parser, node, info);
 
 	  /* once we push it, we don't need to dive in */
 	  *continue_walk = PT_LIST_WALK;
 	}
       break;
+
+    case PT_EXPR:
+      /* LEVEL, PRIOR, CONNECT_BY_ROOT, ... are evaluated by the CONNECT BY that moved to the derived table */
+      if (info->depth == 0 && derived_select->info.query.q.select.connect_by != NULL
+	  && PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op))
+	{
+	  node = mq_push_expr_to_derived (parser, node, info);
+
+	  /* once we push it, we don't need to dive in */
+	  *continue_walk = PT_LIST_WALK;
+	}
+      break;
+
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
@@ -1909,8 +1951,6 @@ mq_remove_select_list_for_inline_view (PARSER_CONTEXT * parser, PT_NODE * statem
   PT_NODE *tmp_query = NULL;
 
   assert (PT_IS_SELECT (statement));
-  /* static SQL does not remove the select list when compiled (see mq_is_removable_select_list ()) */
-  assert (!parser->flag.is_parsing_static_sql);
   if (derived_spec == NULL || !PT_SPEC_IS_DERIVED (derived_spec))
     {
       PT_INTERNAL_ERROR (parser, "remove select list");
@@ -2816,7 +2856,7 @@ static PUSHABLE_TYPE
 mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery, PT_NODE * class_spec,
 			 bool is_vclass, PT_NODE * order_by, PT_NODE * class_)
 {
-  PT_NODE *pred, *statement_spec = NULL, *orderby_for, *select_list;
+  PT_NODE *pred, *statement_spec = NULL, *orderby_for, *select_list, *main_with = NULL;
   CHECK_PUSHABLE_INFO cpi;
   bool is_pushable_query, is_outer_joined;
   bool is_only_spec, is_rownum_only, is_orderby_for;
@@ -2838,18 +2878,22 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
       statement_spec = mainquery->info.query.q.select.from;
       pred = mainquery->info.query.q.select.where;
       select_list = mainquery->info.query.q.select.list;
+      main_with = mainquery->info.query.with;
       break;
 
     case PT_UPDATE:
       statement_spec = mainquery->info.update.spec;
       pred = mainquery->info.update.search_cond;
       select_list = NULL;
+      /* a stored view's body cannot refer to the CTEs of the statement: merging it is not refused for them */
+      main_with = is_vclass ? NULL : mainquery->info.update.with;
       break;
 
     case PT_DELETE:
       statement_spec = mainquery->info.delete_.spec;
       pred = mainquery->info.delete_.search_cond;
       select_list = NULL;
+      main_with = is_vclass ? NULL : mainquery->info.delete_.with;
       break;
 
     case PT_INSERT:
@@ -3050,7 +3094,9 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   /* TODO : Queries with CTE can be also view merged */
   /*        After view merging, 'spec->info.spec.cte_pointer' must be changed to the copied value of the newly added WITH CLAUSE. */
   /*        see pt_resolve_cte_specs() and pt_resolve_spec_to_cte() */
-  if (mainquery->info.query.with != NULL || subquery->info.query.with != NULL)
+  /* CBRD-29253: the WITH clause of an UPDATE or DELETE is not info.query.with. The merged copy of the subquery keeps
+   * pointing to the CTEs of the statement, which mq_translate_tree () frees after the merge. */
+  if (main_with != NULL || subquery->info.query.with != NULL)
     {
       /* not pushable */
       return NON_PUSHABLE;
@@ -3207,15 +3253,6 @@ static PUSHABLE_TYPE
 mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery)
 {
   CHECK_PUSHABLE_INFO cpi;
-
-  /* PL/CSQL static SQL: the tree is not executed but printed as the rewritten query, which is compiled again at run
-   * time and has its select list removed there. Removing it here only breaks the printed text: an aggregate removed
-   * from the select list of an aggregate query without GROUP BY (e.g. "select 1 from t" for "select 1, count(*) from
-   * t" returns a row per row of t), and the constant select list printed as the attribute list "spec (1)". */
-  if (parser->flag.is_parsing_static_sql)
-    {
-      return NON_PUSHABLE;
-    }
 
   /* NO_MERGE and QUERY_CACHE hint check */
   if (subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
@@ -4774,7 +4811,9 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
       else
 	{
 	  /* Getting here means there were NO vclasses.  all classes involved are "real" classes, so don't rewrite this
-	   * tree. */
+	   * tree. CBRD-27976: the copies of the classes taken for the authorization check are not used */
+	  parser_free_tree (parser, real_classes);
+	  real_classes = NULL;
 	}
 
       /* free intermediate tree */
@@ -4797,6 +4836,12 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
     {
       PT_NODE_COPY_NUMBER_OUTERLINK (tree, first_tree);
       first_tree->next = NULL;
+      if (PT_IS_SELECT (first_tree) && PT_SELECT_INFO_IS_FLAGED (first_tree, PT_SELECT_INFO_IS_UPD_DEL_QUERY))
+	{
+	  /* CBRD-29253: the select made for an UPDATE or DELETE (pt_to_upd_del_query ()) shares the WITH clause of
+	   * that statement, which must not be freed with it. The new tree has its own copy of it. */
+	  first_tree->info.query.with = NULL;
+	}
       parser_free_tree (parser, first_tree);
     }
 
@@ -5788,17 +5833,7 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
        * Pure-corr path (no non-corr terms): handled in mq_copypush_sargable_terms_helper. */
       if (query->info.dblink_table.corr_key_count > 0 && query->info.dblink_table.corr_key_col_names[0] != NULL)
 	{
-	  /* Save the non-corr push-down SQL: a corr-append failure (e.g. OOM) must not discard it,
-	   * since mq_dblink_clear_corr_keys resets rewritten to NULL (which would fall back to a full
-	   * table scan and lose the already-built non-corr predicate). */
-	  PARSER_VARCHAR *saved_rewritten = query->info.dblink_table.rewritten;
-	  bool saved_has_where = query->info.dblink_table.rewritten_has_where;
-	  if (!mq_dblink_append_corr_pred_sql (parser, &query->info.dblink_table))
-	    {
-	      mq_dblink_clear_corr_keys (parser, &query->info.dblink_table);
-	      query->info.dblink_table.rewritten = saved_rewritten;
-	      query->info.dblink_table.rewritten_has_where = saved_has_where;
-	    }
+	  mq_dblink_finish_corr_pred_sql (parser, &query->info.dblink_table);
 	}
 
       parser->custom_print = save_custom;
@@ -7168,6 +7203,8 @@ mq_dblink_build_rewritten_base_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di
  *      → appends "AND col = ?" to the already-present WHERE clause.
  *  (2) mq_copypush_sargable_terms_helper [pure-corr path]: no non-corr terms pushed
  *      → builds "SELECT * FROM (...) cublink WHERE col = ?" from scratch.
+ * Both sites reach it through mq_dblink_finish_corr_pred_sql (), which drops the key
+ * instead when the pushed predicates have a host variable.
  * di->rewritten != NULL → appends AND.  di->rewritten == NULL → builds base SQL + WHERE.
  *
  * TODO: Column name is appended unquoted.  Quoting makes identifiers case-sensitive, but
@@ -7238,31 +7275,133 @@ mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
   return true;
 }
 
+/* mq_dblink_find_host_var_pre () - parser_walk_tree callback that stops at the first host variable */
+static PT_NODE *
+mq_dblink_find_host_var_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (node->node_type == PT_HOST_VAR)
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
 /*
- * mq_dblink_mark_pushed_corr_eq () - flag the correlated equality term(s) already shipped
+ * mq_dblink_finish_corr_pred_sql () - append "col = ?" of the correlated key to rewritten, or drop the key
+ *   The executor binds only the key, from the first parameter.
+ *   It does not bind the host variables of the pushed predicates with it.
+ *   So the key is not sent when the pushed predicates have a host variable.
+ *   The correlated equality then runs locally, as with a host variable in the subquery WHERE.
+ *   XASL generation also takes the host variables to bind from pushed_pred.
+ */
+static void
+mq_dblink_finish_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
+{
+  bool has_host_var = false;
+
+  if (di->pushed_pred != NULL)
+    {
+      parser_walk_tree (parser, di->pushed_pred, mq_dblink_find_host_var_pre, &has_host_var, NULL, NULL);
+    }
+
+  if (has_host_var || !mq_dblink_append_corr_pred_sql (parser, di))
+    {
+      mq_dblink_drop_corr_keys (parser, di);
+    }
+}
+
+/*
+ * mq_dblink_drop_corr_keys () - drop the correlated keys and keep the non-correlated SQL in rewritten
+ *   mq_dblink_clear_corr_keys () also clears rewritten.
+ *   Without rewritten the remote gets the whole query.
+ *   The pushed predicates would then run nowhere, since the local query drops them except for an outer join.
+ */
+static void
+mq_dblink_drop_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
+{
+  PARSER_VARCHAR *saved_rewritten = dinfo->rewritten;
+  bool saved_has_where = dinfo->rewritten_has_where;
+
+  mq_dblink_clear_corr_keys (parser, dinfo);
+  dinfo->rewritten = saved_rewritten;
+  dinfo->rewritten_has_where = saved_has_where;
+}
+
+/*
+ * mq_dblink_find_corr_key_term () - the correlated equality on the key column
+ *   return: the first such term in the WHERE list, or NULL
+ *   A term must pass mq_dblink_is_corr_eq () and be on corr_key_col_names[0].
+ *   There is one key today, so that is the only name to match.
+ */
+static PT_NODE *
+mq_dblink_find_corr_key_term (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
+{
+  PT_NODE *term, *remote;
+  const char *col;
+  PT_NODE *from = statement->info.query.q.select.from;
+  UINTPTR dblink_sid = spec->info.spec.id;
+
+  if (dinfo->corr_key_count <= 0 || dinfo->corr_key_col_names[0] == NULL)
+    {
+      return NULL;
+    }
+
+  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
+	{
+	  col = mq_dblink_extract_col_name (parser, remote);
+	  if (col != NULL && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
+	    {
+	      return term;
+	    }
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * mq_dblink_mark_pushed_corr_eq () - flag the correlated equality term already shipped
  *   into conn_sql ("WHERE col = ?") in the enclosing SELECT's WHERE list.  The remote server
  *   filters the rows, so the term never runs locally: XASL generation excludes flagged terms
  *   from access_pred and the plan-dump printers hide them.  The term itself must STAY in the
  *   tree — the planner re-derives correlation by scanning the tree for outer references
  *   (get_local_subqueries), so a subquery whose only outer reference is unlinked is reset to
  *   uncorrelated, executes only once, and returns the first row's value for every outer row.
- *   Flags only the terms
- *   mq_dblink_is_corr_eq() accepts — the same predicate mq_detect_dblink_corr_eq() used to
- *   select the push — so constant filters, inner-only equalities, and or_next/on_cond terms
- *   are left untouched.
+ *   Only the term on the key column is flagged.  Another correlated equality can come in from
+ *   outside a derived table after the key was picked.  It stays local, and so does its flag
+ *   from an earlier rewrite.
+ *   Constant filters, inner-only equalities, and or_next/on_cond terms are left untouched.
  */
 static void
-mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
+mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
 {
-  PT_NODE *term;
+  PT_NODE *term, *key_term;
   PT_NODE *from = statement->info.query.q.select.from;
   UINTPTR dblink_sid = spec->info.spec.id;
 
+  key_term = mq_dblink_find_corr_key_term (parser, statement, spec, dinfo);
+
   for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
     {
-      if (mq_dblink_is_corr_eq (term, dblink_sid, from, NULL, NULL))
+      if (!mq_dblink_is_corr_eq (term, dblink_sid, from, NULL, NULL))
+	{
+	  continue;
+	}
+
+      /* No term on the key column: flag them all, so XASL generation still finds an outer value. */
+      if (key_term == NULL || term == key_term)
 	{
 	  PT_EXPR_INFO_SET_FLAG (term, PT_EXPR_INFO_DBLINK_PUSHED);
+	}
+      else
+	{
+	  PT_EXPR_INFO_CLEAR_FLAG (term, PT_EXPR_INFO_DBLINK_PUSHED);
 	}
     }
 }
@@ -7272,46 +7411,24 @@ mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
  *   mq_rewrite_dblink_as_subquery () picks the key before mq_rewrite runs.
  *   qo_reduce_equality_terms () may then put an outer constant into its equality.
  *   e.g. "r.id = l.id" with "l.id = 1" outside becomes "r.id = 1".
- *   A term must pass the test of mq_dblink_mark_pushed_corr_eq () and be on the key column.
- *   The mark itself does not check the column.
- *   There is one key today, so corr_key_col_names[0] is the only name to match.
+ *   The key stays when mq_dblink_find_corr_key_term () finds its term.
  *   A key without a name is dropped, the safe side.
  */
 static void
 mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
 {
-  PT_NODE *term, *remote;
-  const char *col;
-  PT_NODE *from = statement->info.query.q.select.from;
-  UINTPTR dblink_sid = spec->info.spec.id;
-  PARSER_VARCHAR *saved_rewritten;
-  bool saved_has_where;
-
   /* "col = ?" already in rewritten cannot be taken back. */
   if (dinfo->corr_key_count <= 0 || dinfo->corr_sql_built)
     {
       return;
     }
 
-  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
+  if (mq_dblink_find_corr_key_term (parser, statement, spec, dinfo) != NULL)
     {
-      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
-	{
-	  col = mq_dblink_extract_col_name (parser, remote);
-	  if (col != NULL && dinfo->corr_key_col_names[0] != NULL
-	      && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
-	    {
-	      return;
-	    }
-	}
+      return;
     }
 
-  /* mq_dblink_clear_corr_keys () also clears rewritten. Keep its non-correlated SQL. */
-  saved_rewritten = dinfo->rewritten;
-  saved_has_where = dinfo->rewritten_has_where;
-  mq_dblink_clear_corr_keys (parser, dinfo);
-  dinfo->rewritten = saved_rewritten;
-  dinfo->rewritten_has_where = saved_has_where;
+  mq_dblink_drop_corr_keys (parser, dinfo);
 }
 
 /*
@@ -7476,11 +7593,6 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
       /* check for dblink's function term */
       if (in_spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE)
 	{
-	  if (parser->flag.is_parsing_static_sql)
-	    {
-	      continue;
-	    }
-
 	  if (!mq_is_dblink_pushable_term (parser, term))
 	    {
 	      continue;
@@ -7579,10 +7691,7 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	   && subquery != NULL
 	   && subquery->info.dblink_table.corr_key_count > 0 && !subquery->info.dblink_table.corr_sql_built)
     {
-      if (!mq_dblink_append_corr_pred_sql (parser, &subquery->info.dblink_table))
-	{
-	  mq_dblink_clear_corr_keys (parser, &subquery->info.dblink_table);
-	}
+      mq_dblink_finish_corr_pred_sql (parser, &subquery->info.dblink_table);
     }
 
   /* Corr push-down finalized on either path (mixed via pt_copypush_terms, pure-corr above):
@@ -7592,7 +7701,7 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
   if (spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE && subquery != NULL
       && subquery->node_type == PT_DBLINK_TABLE && subquery->info.dblink_table.corr_sql_built)
     {
-      mq_dblink_mark_pushed_corr_eq (statement, spec);
+      mq_dblink_mark_pushed_corr_eq (parser, statement, spec, &subquery->info.dblink_table);
     }
 
   return push_cnt;
@@ -7788,19 +7897,6 @@ mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement,
   else
     {
       spec->info.spec.as_attr_list = parser_copy_tree_list (parser, new_query->info.query.q.select.list);
-      if (parser->flag.is_parsing_static_sql)
-	{
-	  /* as_attr_list entries are bare column-name declarations for the derived table's exposed
-	   * interface (printed as "spec (col1, col2)"); an "AS alias" is never valid there, but
-	   * select.list items copied above may carry one over from how the outer query referenced
-	   * this spec (e.g. "A.col1 AS out1") -- discard it so it can't leak into the printed spec.
-	   * scoped to static SQL: rewritten_query is the only printer that turns on PT_PRINT_ALIAS
-	   * for this kind of spec, so elsewhere this alias_print is already harmless. */
-	  for (col = spec->info.spec.as_attr_list; col != NULL; col = col->next)
-	    {
-	      col->alias_print = NULL;
-	    }
-	}
     }
   spec->info.spec.derived_table_type = PT_IS_SUBQUERY;
   spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_FROM_VCLASS);
@@ -8089,6 +8185,58 @@ exit_on_error:
       parser_free_node (parser, range);
     }
   return NULL;
+}
+
+/*
+ * mq_rewrite_set_operands_with_cte_as_derived () - keep the WITH clause of a set operand in a derived table
+ *   return: query, or NULL on error
+ *   parser(in):
+ *   query(in/out): the query spec of a view
+ *
+ * Note: The WITH clause of a set operand (e.g. a view spec printed as "(with ... (select ... union select ...))
+ *       except ...", see pt_print_set_operand ()) is lost when mq_substitute_subquery_in_statement () substitutes the
+ *       operands of the set operation into a statement one by one. Rewrite such an operand as a derived table, as
+ *       is done for the WITH clause of the query spec itself.
+ */
+static PT_NODE *
+mq_rewrite_set_operands_with_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE **arg, **args[2];
+  int i;
+
+  if (query == NULL
+      || (query->node_type != PT_UNION && query->node_type != PT_DIFFERENCE && query->node_type != PT_INTERSECTION))
+    {
+      return query;
+    }
+
+  args[0] = &query->info.query.q.union_.arg1;
+  args[1] = &query->info.query.q.union_.arg2;
+
+  for (i = 0; i < 2; i++)
+    {
+      arg = args[i];
+      if (*arg == NULL)
+	{
+	  continue;
+	}
+
+      if ((*arg)->info.query.with != NULL)
+	{
+	  *arg = mq_rewrite_query_as_derived (parser, *arg);
+	}
+      else
+	{
+	  *arg = mq_rewrite_set_operands_with_cte_as_derived (parser, *arg);
+	}
+
+      if (*arg == NULL)
+	{
+	  return NULL;
+	}
+    }
+
+  return query;
 }
 
 /*
@@ -8587,12 +8735,6 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
   bool is_removable_expr = true, has_analytic;
   int i, j, pos, num_attrs;
 
-  /* static SQL does not remove the select list when compiled (see mq_is_removable_select_list ()) */
-  if (parser->flag.is_parsing_static_sql)
-    {
-      return;
-    }
-
   info.cte = cte;
   info.specs = NULL;
   info.referenced_attrs = NULL;
@@ -8882,6 +9024,19 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
 
   derived->info.query.q.select.group_by = agg_sel->info.query.q.select.group_by;
   agg_sel->info.query.q.select.group_by = NULL;
+
+  /* the hierarchy is built before the aggregation, so the hierarchical clauses move with the FROM and WHERE */
+  derived->info.query.q.select.connect_by = agg_sel->info.query.q.select.connect_by;
+  agg_sel->info.query.q.select.connect_by = NULL;
+  derived->info.query.q.select.start_with = agg_sel->info.query.q.select.start_with;
+  agg_sel->info.query.q.select.start_with = NULL;
+  derived->info.query.q.select.after_cb_filter = agg_sel->info.query.q.select.after_cb_filter;
+  agg_sel->info.query.q.select.after_cb_filter = NULL;
+  derived->info.query.q.select.check_cycles = agg_sel->info.query.q.select.check_cycles;
+  agg_sel->info.query.q.select.check_cycles = CONNECT_BY_CYCLES_ERROR;
+  derived->info.query.q.select.single_table_opt = agg_sel->info.query.q.select.single_table_opt;
+  agg_sel->info.query.q.select.single_table_opt = 0;
+
   /* move agg flag */
   PT_SELECT_INFO_SET_FLAG (derived, PT_SELECT_INFO_HAS_AGG);
   PT_SELECT_INFO_CLEAR_FLAG (agg_sel, PT_SELECT_INFO_HAS_AGG);
@@ -9097,6 +9252,8 @@ mq_translate_select (PARSER_CONTEXT * parser, PT_NODE * select_statement)
       /* we can't process analytics and aggregates in the same statement; we must build a subquery for the aggregation
        * and keep the parent statement for the analytics */
       mq_rewrite_aggregate_as_derived (parser, select_statement);
+      /* LIMIT was left for the analytic functions of the parent statement */
+      pt_rewrite_select_limit (parser, select_statement);
       mq_reset_ids_in_statement (parser, select_statement);
 
       /* the USING INDEX clause moved to the derived table, where mq_translate_local () does not look for it */
@@ -9978,15 +10135,18 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		{
 		  const char *corr_col = mq_dblink_extract_col_name (parser, remote_expr);
 
+		  bool remote_name = (corr_col != NULL && pt_dblink_is_remote_col_name (derived_table, corr_col));
+
 		  /* Cross-codeset guard: a character key whose remote-side codeset differs
 		   * from the local outer codeset must not be pushed.  The outer value is bound as
 		   * a host variable in the local codeset, so a remote comparison against a
 		   * different-codeset column does a wrong raw-byte comparison and silently drops
 		   * rows.  Local evaluation is correct instead: the dblink fetch transcodes the
 		   * remote value into the local codeset, so the IN/EXISTS/JOIN comparison runs on
-		   * matching codesets.  Only a character key needs the codeset lookup below. */
+		   * matching codesets.  Only a character key needs the codeset lookup below.
+		   * The lookup runs only when remote_name holds, so it reads the key's own column. */
 		  bool cross_codeset = false;
-		  if (PT_IS_CHAR_STRING_TYPE (outer_expr->type_enum))
+		  if (remote_name && PT_IS_CHAR_STRING_TYPE (outer_expr->type_enum))
 		    {
 		      /* How this remote column's characters are encoded at the far end: on a
 		       * CUBRID remote the column's own codeset, on a gateway always UTF-8 - the
@@ -10011,13 +10171,13 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		      cross_codeset = (remote_cs < 0 || outer_cs < 0 || remote_cs != outer_cs);
 		    }
 
-		  if (corr_col != NULL && !cross_codeset)
+		  if (remote_name && !cross_codeset)
 		    {
 		      dinfo->corr_key_col_names[dinfo->corr_key_count] = corr_col;
 		      dinfo->corr_key_count++;
 		    }
-		  /* else: cross-codeset key, or no column name -> leave keys cleared (already
-		   * done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
+		  /* else: cross-codeset key, renamed column, or no column name -> leave keys cleared
+		   * (already done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
 		}
 	    }
 
@@ -11229,6 +11389,14 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 	      return NULL;
 	    }
 	}
+      else
+	{
+	  query_spec = mq_rewrite_set_operands_with_cte_as_derived (parser, query_spec);
+	  if (query_spec == NULL)
+	    {
+	      return NULL;
+	    }
+	}
 
       /* this will recursively expand the query spec into local queries. The mq_push_paths will convert the expression
        * as CNF. if subquery is in the expression, it may be copied several times. To avoid repeatedly convert the
@@ -11841,11 +12009,16 @@ mq_check_vclass_for_insert (PARSER_CONTEXT * parser, PT_NODE * query_spec)
  *   statement(in): statement
  *   arg(in):
  *   continue_walk(in):
+ *
+ * Note: An INSERT, or a MERGE with only an INSERT clause, cannot insert into a rewritten target, so one whose target
+ *       would need the rewrite is refused here. A MERGE with an UPDATE clause has its target rewritten as for UPDATE,
+ *       and mq_translate_merge () refuses it later if it has an INSERT clause too.
  */
 static PT_NODE *
 mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement, void *void_arg, int *continue_walk)
 {
   PT_NODE **spec = NULL;
+  bool merge_insert_only = false;
 
   if (statement == NULL)
     {
@@ -11876,6 +12049,11 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	      pt_mark_spec_list_for_delete (parser, statement);
 	    }
 	}
+      else if (statement->info.merge.insert.value_clauses)
+	{
+	  /* the target is not flagged for update, but it is still an insert target, as in INSERT below */
+	  merge_insert_only = true;
+	}
       break;
 
     case PT_INSERT:
@@ -11901,7 +12079,7 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
     {
       /* view definitions for select and for update might look different, so make sure to fetch the correct one */
       bool fetch_for_update = ((*spec)->info.spec.flag & PT_SPEC_FLAG_UPDATE)
-	|| ((*spec)->info.spec.flag & PT_SPEC_FLAG_DELETE) || (statement->node_type == PT_INSERT);
+	|| ((*spec)->info.spec.flag & PT_SPEC_FLAG_DELETE) || (statement->node_type == PT_INSERT) || merge_insert_only;
 
       if (fetch_for_update)
 	{
@@ -11914,6 +12092,8 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	  /* fetch entity list */
 	  PT_NODE *subquery = NULL;
 	  PT_NODE *entity = (*spec)->info.spec.flat_entity_list;
+	  PT_NODE *vclass_entity = NULL;
+	  PT_NODE *rewrite_entity = NULL;
 	  /* rewrite if multiple entities */
 	  bool multiple_entity = (entity != NULL && entity->next != NULL);
 	  bool rewrite = false, has_vclass = false;
@@ -11925,6 +12105,10 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	      if (mq_translatable_class (parser, entity))
 		{
 		  has_vclass = true;
+		  if (vclass_entity == NULL)
+		    {
+		      vclass_entity = entity;
+		    }
 
 		  /* fetch class even if we've decided to rewrite; we need the definition later on */
 		  if (!fetch_for_update)
@@ -11945,6 +12129,10 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 		    {
 		      /* rewrite if multiple queries in view spec */
 		      rewrite = true;
+		      if (rewrite_entity == NULL)
+			{
+			  rewrite_entity = entity;
+			}
 		    }
 		}
 
@@ -11971,6 +12159,24 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 		   * reason to handle return value */
 		  (void) mq_check_vclass_for_insert (parser, subquery);
 		}
+	    }
+
+	  if (merge_insert_only && rewrite)
+	    {
+	      /* The target of a MERGE with only an INSERT clause is a view of more than one query (UNION ALL, ALTER VIEW
+	       * ... ADD QUERY, or a view over such a view), so there is no single class to insert into. Kept as it is,
+	       * the view would be translated to its first query only: the ON condition would match against the rows of
+	       * that query alone and every row not matched would be inserted into its class. With an UPDATE clause the
+	       * target is rewritten as a derived table below: it is updated through it if there is no INSERT clause, and
+	       * mq_translate_merge () refuses the statement if there is one. The message is the one mq_translate_merge ()
+	       * gives, not the MULTIPLE_INSERT_TARGETS of INSERT, so that every MERGE with an INSERT clause into such a
+	       * view is refused with the same message. It names the view of more than one query, or the first view if the
+	       * rewrite comes from a spec of more than one class. */
+	      assert (vclass_entity != NULL);
+	      PT_NODE *named_entity = (rewrite_entity != NULL) ? rewrite_entity : vclass_entity;
+	      PT_ERRORmf (parser, *spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VCLASS_NOT_UPDATABLE,
+			  db_get_class_name (named_entity->info.name.db_object));
+	      return statement;
 	    }
 
 	  if (rewrite)
@@ -16106,14 +16312,6 @@ mq_lambda_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *co
 #if 0
 		  result->info.name.original = node->info.name.original;
 #endif /* 0 */
-		  if (parser->flag.is_parsing_static_sql)
-		    {
-		      /* discard tree's own alias: result may end up nested inside another expr
-		       * (e.g. a function arg), where re-printing tree's alias breaks the SQL text.
-		       * scoped to static SQL: rewritten_query is the only printer affected by this,
-		       * elsewhere the substituted alias_print is already harmless. */
-		      result->alias_print = node->alias_print;
-		    }
 		}
 
 	      /* we may have just copied a whole query, if so, reset its id's */
@@ -17875,8 +18073,7 @@ mq_follow_selected_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_obje
 	}
       else
 	{
-	  has_own = (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE
-		     || !DB_IS_NULL (&att->default_value.value));
+	  has_own = SM_DEFAULT_SUPPLIES_VALUE (&att->default_value);
 	}
       if (entry->is_vclass == 0 || has_own)
 	{
@@ -20331,9 +20528,8 @@ mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
   MQ_SHARE_INFO info;
   PT_NODE *next;
 
-  if (statement == NULL || !PT_IS_QUERY (statement) || pt_has_error (parser) || parser->flag.is_parsing_static_sql)
+  if (statement == NULL || !PT_IS_QUERY (statement) || pt_has_error (parser))
     {
-      /* a static SQL of PL/CSQL is compiled again from its print, where it would read columns of other references */
       return;
     }
   if (PT_IS_SELECT (statement)

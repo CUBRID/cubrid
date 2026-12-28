@@ -36,8 +36,10 @@
 
 #include "binaryheap.h"
 #include "db_value_printer.hpp"
+#include "db_json.hpp"
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "file_manager.h"
 #include "log_append.hpp"
 #include "object_primitive.h"
@@ -189,6 +191,18 @@ struct qfile_list_cache_entry_pool
 /* list cache and related information */
 static QFILE_LIST_CACHE qfile_List_cache = { NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 };
 
+#if defined (SERVER_MODE)
+/* the highest MVCCID of the committing transactions that changed a class, by a hash of the class OID: a result that a
+ * snapshot that may miss one of those commits made (or that such a snapshot would read) must not be shared through
+ * the cache. Only the highest MVCCID is kept, and commits do not come in MVCCID order, so the check compares it with
+ * the lowest active MVCCID of the snapshot (see qfile_is_list_cache_older_than_change ()). Classes that share a slot
+ * share the highest MVCCID, which only makes the check stricter. It is kept under CSECT_QPROC_LIST_CACHE, also when
+ * the cache has no entries, and never cleared: once every snapshot starts above an MVCCID the check passes. */
+#define QFILE_LIST_CACHE_CHANGE_SLOTS 1024
+#define QFILE_LIST_CACHE_CHANGE_SLOT(oidp) (OID_PSEUDO_KEY (oidp) % QFILE_LIST_CACHE_CHANGE_SLOTS)
+static MVCCID qfile_List_cache_last_change[QFILE_LIST_CACHE_CHANGE_SLOTS];
+#endif /* SERVER_MODE */
+
 /* information of candidates to be removed from XASL cache */
 static QFILE_LIST_CACHE_CANDIDATE qfile_List_cache_candidate = { 0, 0, 0, 0, NULL, NULL, NULL, 0, 0, false };
 
@@ -337,6 +351,10 @@ static SCAN_CODE qfile_scan_list (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * 
 
 #if defined(SERVER_MODE)
 static int qfile_compare_tran_id (const void *t1, const void *t2);
+#if defined (SERVER_MODE)
+static bool qfile_is_list_cache_older_than_change (THREAD_ENTRY * thread_p, const XASL_CACHE_ENTRY * xasl,
+						   bool no_snapshot_is_older);
+#endif /* SERVER_MODE */
 #endif /* SERVER_MODE */
 static unsigned int qfile_hash_db_value_array (const void *key, unsigned int htsize);
 static int qfile_compare_equal_db_value_array (const void *key1, const void *key2);
@@ -414,8 +432,11 @@ qfile_list_cache_cleanup (THREAD_ENTRY * thread_p)
       cleanup_pages = 1;
     }
 
+  /* the cache's own work, not memory of the statement */
+  HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
   bh =
     bh_create (thread_p, cleanup_count, sizeof (QFILE_CACHE_CLEANUP_CANDIDATE), qfile_compare_cleanup_candidates, NULL);
+  (void) db_change_private_heap (thread_p, save_heapid);
 
   if (bh == NULL)
     {
@@ -475,7 +496,9 @@ qfile_list_cache_cleanup (THREAD_ENTRY * thread_p)
 	}
     }
 
+  save_heapid = db_change_private_heap (thread_p, 0);
   bh_destroy (thread_p, bh);
+  (void) db_change_private_heap (thread_p, save_heapid);
 
   return NO_ERROR;
 }
@@ -1114,6 +1137,7 @@ qfile_finalize (void)
  *	 'sort_list_p' input argument (if not null), or created if the
  *	 QFILE_FLAG_DISTINCT flag is specified; if neither QFILE_FLAG_DISTINCT
  *	 or 'sort_list_p' are supplied, no SORT_LIST is associated.
+ *	 NULL is returned on failure; 'existing_list_id' is then left empty and stays the caller's.
  *
  */
 QFILE_LIST_ID *
@@ -1163,11 +1187,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 
   if (list_id_p->tfile_vfid == NULL)
     {
-      if (existing_list_id == NULL)
-	{
-	  free_and_init (list_id_p);
-	}
-      return NULL;
+      goto exit_on_error;
     }
 
   VFID_COPY (&(list_id_p->temp_vfid), &(list_id_p->tfile_vfid->temp_vfid));
@@ -1177,11 +1197,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 			     QFILE_IS_FLAG_SET (flag, QFILE_FLAG_BACKWARD) ? QFILE_TUPLE_HDR_SIZE_BACKWARD
 			     : QFILE_TUPLE_HDR_SIZE_FORWARD) != NO_ERROR)
     {
-      if (existing_list_id == NULL)
-	{
-	  free_and_init (list_id_p);
-	}
-      return NULL;
+      goto exit_on_error;
     }
 
   if (list_id_p->type_list.type_cnt != 0)
@@ -1200,11 +1216,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 	  if (dest_sort_list_p == NULL)
 	    {
 	      free_and_init (list_id_p->type_list.domp);
-	      if (existing_list_id == NULL)
-		{
-		  free_and_init (list_id_p);
-		}
-	      return NULL;
+	      goto exit_on_error;
 	    }
 
 	  for (i = 0, list_id_p->sort_list = dest_sort_list_p; i < len; i++, dest_sort_list_p = dest_sort_list_p->next)
@@ -1225,11 +1237,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 	  if (dest_sort_list_p == NULL)
 	    {
 	      free_and_init (list_id_p->type_list.domp);
-	      if (existing_list_id == NULL)
-		{
-		  free_and_init (list_id_p);
-		}
-	      return NULL;
+	      goto exit_on_error;
 	    }
 
 	  for (src_sort_list_p = sort_list_p, list_id_p->sort_list = dest_sort_list_p; src_sort_list_p;
@@ -1251,6 +1259,18 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
   qfile_update_qlist_count (thread_p, list_id_p, 1);
 
   return list_id_p;
+
+exit_on_error:
+  if (existing_list_id == NULL)
+    {
+      free_and_init (list_id_p);
+    }
+  else
+    {
+      /* the caller keeps it, and the next execution of the same plan opens it again */
+      QFILE_CLEAR_LIST_ID (existing_list_id);
+    }
+  return NULL;
 }
 
 /*
@@ -2307,7 +2327,7 @@ qfile_advance_group (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * next_scan_p, 
 		     QFILE_TUPLE_VALUE_TYPE_LIST * types)
 {
   SCAN_CODE status;
-  int error_code, cmp;
+  int error_code = NO_ERROR, cmp;
 
   if (next_scan_p == NULL)
     {
@@ -2334,6 +2354,10 @@ qfile_advance_group (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * next_scan_p, 
 	  error_code = qfile_compare_tuple_helper (last_tuple_p, next_tuple_p, types, &cmp);
 	}
       while (error_code == NO_ERROR && cmp == 0);
+      if (error_code != NO_ERROR)
+	{
+	  status = S_ERROR;
+	}
       break;
 
     case S_AFTER:
@@ -3207,6 +3231,7 @@ qfile_reallocate_tuple (QFILE_TUPLE_RECORD * tuple_record_p, int tuple_size)
       if (tuple == NULL)
 	{
 	  db_private_free_and_init (NULL, tuple_record_p->tpl);
+	  tuple_record_p->size = 0;
 	}
     }
 
@@ -3728,6 +3753,8 @@ qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned ch
 	    }
 	}
 
+      /* the sort makes the key a second time and counts on the same length */
+      cubmem::no_refusal scope (decompressed_length + 1);
       string = (char *) db_private_alloc (NULL, decompressed_length + 1);
       if (string == NULL)
 	{
@@ -4628,10 +4655,11 @@ qfile_sort_carry_add_sample (SORTKEY_INFO * key_info_p, const char *sort_rec, in
 
   if (sample == NULL)
     {
-      sample = (QFILE_SORT_CARRY_SAMPLE *) malloc (sizeof (QFILE_SORT_CARRY_SAMPLE));
+      sample = (QFILE_SORT_CARRY_SAMPLE *) db_private_alloc (NULL, sizeof (QFILE_SORT_CARRY_SAMPLE));
       if (sample == NULL)
 	{
 	  /* not worth an error: keep sorting by position */
+	  er_clear ();
 	  key_info_p->carry_tuple = SORT_CARRY_NO;
 	  return;
 	}
@@ -4720,18 +4748,19 @@ qfile_sort_carry_decide (SORTKEY_INFO * key_info_p)
 	 (double) sample->carry_bytes / n ? SORT_CARRY_YES : SORT_CARRY_NO);
     }
 
-  free_and_init (key_info_p->carry_sample);
+  db_private_free_and_init (NULL, key_info_p->carry_sample);
 }
 
 /*
- * qfile_sort_carry_end () - the input of the sort is exhausted: drop the sample of an undecided sort.
+ * qfile_sort_carry_end () - the input of the sort is exhausted: drop the sample of an undecided sort. The sample is on
+ *   the private heap of the thread that reads the input, so that thread must call this.
  */
 void
 qfile_sort_carry_end (SORTKEY_INFO * key_info_p)
 {
   if (key_info_p->carry_sample != NULL)
     {
-      free_and_init (key_info_p->carry_sample);
+      db_private_free_and_init (NULL, key_info_p->carry_sample);
     }
 }
 
@@ -6425,6 +6454,12 @@ qfile_scan_next (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * scan_id_p)
       else if (qfile_has_next_page (scan_id_p->curr_pgptr))
 	{
 	  QFILE_GET_NEXT_VPID (&next_vpid, scan_id_p->curr_pgptr);
+	  if (WORKMEM_HAS_GROWTH_DEBT (thread_p))
+	    {
+	      /* another session may read the same list */
+	      qmgr_free_old_page_and_init (thread_p, scan_id_p->curr_pgptr, scan_id_p->list_id.tfile_vfid);
+	      WORKMEM_PAY_GROWTH_DEBT (thread_p);
+	    }
 	  if (scan_id_p->is_read_only)
 	    {
 	      next_page_p = qmgr_get_old_page_read_only (thread_p, &next_vpid, scan_id_p->list_id.tfile_vfid);
@@ -6438,7 +6473,10 @@ qfile_scan_next (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * scan_id_p)
 	      return S_ERROR;
 	    }
 
-	  qmgr_free_old_page_and_init (thread_p, scan_id_p->curr_pgptr, scan_id_p->list_id.tfile_vfid);
+	  if (scan_id_p->curr_pgptr != NULL)
+	    {
+	      qmgr_free_old_page_and_init (thread_p, scan_id_p->curr_pgptr, scan_id_p->list_id.tfile_vfid);
+	    }
 	  QFILE_COPY_VPID (&scan_id_p->curr_vpid, &next_vpid);
 	  scan_id_p->curr_pgptr = next_page_p;
 	  scan_id_p->curr_tplno = 0;
@@ -6966,7 +7004,9 @@ qfile_hash_db_value_array (const void *key, unsigned int htsize)
       /* each value's 64-bit hash, combined by rotation: a shift would push the earlier values' bits out */
       for (i = 0, val = array->vals; i < array->size; i++, val++)
 	{
-	  hash = mht_combinehash64 (hash, mht_valhash64 (val));
+	  /* that of a JSON value must not fail: qfile_delete_list_cache_entry () would free an entry that it does not find */
+	  hash = mht_combinehash64 (hash, (db_value_type (val) == DB_TYPE_JSON)
+				    ? db_json_hash (*db_get_json_document (val)) : mht_valhash64 (val));
 	}
     }
 
@@ -7715,6 +7755,168 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
   return qfile_end_use_of_list_cache_entry (thread_p, lent, true);
 }
 
+#if defined (SERVER_MODE)
+/*
+ * qfile_is_list_cache_older_than_change () - whether the snapshot of the transaction may miss a committed change of
+ *					      a class the query reads
+ *   return: true if it may miss one
+ *   xasl(in) : the XASL cache entry of the query
+ *   no_snapshot_is_older(in) : the result when the transaction has no snapshot and a change is recorded
+ *
+ * Note: called within CSECT_QPROC_LIST_CACHE. Every commit a snapshot does not see has an MVCCID at or above the lowest
+ *       active MVCCID of the snapshot (computed from its active list), and the slot keeps the highest MVCCID of the
+ *       commits of its classes. So a slot below that bound means the snapshot sees every recorded commit of the
+ *       classes; a slot at or above it may hide a commit with a smaller MVCCID that ended after the one recorded
+ *       (commits do not come in MVCCID order), so it counts as missed. A snapshot taken now sees every recorded change
+ *       whose transaction has finished committing, so without a snapshot a lookup is not older than any change: an
+ *       entry is only stored by a snapshot that sees every recorded change (or before the change, then the commit
+ *       removes it). Only the lookup of a read committed statement comes without a snapshot: a statement that reads a
+ *       cached subquery, or a repeatable read transaction, takes its snapshot before the lookup, as the statement reads
+ *       its classes with it.
+ */
+static bool
+qfile_is_list_cache_older_than_change (THREAD_ENTRY * thread_p, const XASL_CACHE_ENTRY * xasl,
+				       bool no_snapshot_is_older)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  MVCC_SNAPSHOT *snapshot;
+  MVCCID change_mvccid;
+  MVCCID lowest_unseen = MVCCID_NULL;
+  int i;
+
+  snapshot = (tdes != NULL && tdes->mvccinfo.snapshot.valid) ? &tdes->mvccinfo.snapshot : NULL;
+
+  for (i = 0; i < xasl->n_related_objects; i++)
+    {
+      change_mvccid = qfile_List_cache_last_change[QFILE_LIST_CACHE_CHANGE_SLOT (&xasl->related_objects[i].oid)];
+      if (!MVCCID_IS_VALID (change_mvccid))
+	{
+	  continue;
+	}
+
+      if (snapshot == NULL)
+	{
+	  if (no_snapshot_is_older)
+	    {
+	      return true;
+	    }
+	  continue;
+	}
+
+      if (lowest_unseen == MVCCID_NULL)
+	{
+	  /* the lowest MVCCID the snapshot may not see, from its own active list: snapshot->lowest_active_mvccid copies
+	   * the global lowest active MVCCID, which may lag (mvcctable::complete_mvcc () does not always advance it)
+	   * and then refused every store until it moved again. The snapshot sees every MVCCID below that copy, so the
+	   * bound is the higher of the two */
+	  lowest_unseen = snapshot->m_active_mvccs.compute_lowest_active_mvccid ();
+	  if (MVCC_ID_PRECEDES (lowest_unseen, snapshot->lowest_active_mvccid))
+	    {
+	      lowest_unseen = snapshot->lowest_active_mvccid;
+	    }
+	}
+
+      if (!MVCC_ID_PRECEDES (change_mvccid, lowest_unseen))
+	{
+	  /* a commit at or above the lowest MVCCID the snapshot may not see may be one it does not see */
+	  return true;
+	}
+    }
+
+  return false;
+}
+#endif /* SERVER_MODE */
+
+/*
+ * qfile_record_list_cache_changes () - Record that a committing transaction changed the classes
+ *   return: true if the list cache has entries, so the caller has to invalidate the entries of the classes
+ *   mvccid(in) : the MVCCID of the committing transaction
+ *   class_oids(in) : the classes it changed
+ *   n_class_oids(in) : the number of them
+ *
+ * Note: called before the commit makes the changes visible to new snapshots. The record and the check of the entries
+ *       are done in one critical section: an entry stored before it is found and invalidated by the caller, and a
+ *       store after it sees the record (qfile_update_list_cache_entry ()).
+ */
+bool
+qfile_record_list_cache_changes (THREAD_ENTRY * thread_p, MVCCID mvccid, const OID * class_oids, int n_class_oids)
+{
+  bool has_entries = true;
+#if defined (SERVER_MODE)
+  int i, slot;
+
+  if (QFILE_IS_LIST_CACHE_DISABLED || !MVCCID_IS_VALID (mvccid))
+    {
+      /* no record: also the check of the entries without the critical section */
+      return !qfile_has_no_cache_entries ();
+    }
+
+  if (csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
+    {
+      /* cannot record: no new entry is refused, the caller invalidates as before */
+      return true;
+    }
+
+  for (i = 0; i < n_class_oids; i++)
+    {
+      slot = QFILE_LIST_CACHE_CHANGE_SLOT (&class_oids[i]);
+      if (!MVCCID_IS_VALID (qfile_List_cache_last_change[slot])
+	  || MVCC_ID_PRECEDES (qfile_List_cache_last_change[slot], mvccid))
+	{
+	  qfile_List_cache_last_change[slot] = mvccid;
+	}
+    }
+
+  has_entries = (qfile_List_cache.n_entries > 0);
+
+  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
+#else /* SERVER_MODE */
+  has_entries = !qfile_has_no_cache_entries ();
+#endif /* SERVER_MODE */
+
+  return has_entries;
+}
+
+/*
+ * qfile_is_list_cache_store_refused () - whether a result of the query made with the snapshot of the transaction would
+ *					  be refused by qfile_update_list_cache_entry ()
+ *   return: true if it would
+ *   xasl(in) : the XASL cache entry of the query
+ *   params(in) : the parameter values (the key of the result)
+ *
+ * Note: tells the run of a cached subquery that the client makes only to store its result that it need not run
+ *       (SUBQUERY_CACHE_PRE_EXECUTION): the statement runs the subquery itself then. A commit after the check may
+ *       refuse the store all the same, and the end of the last use of a marked entry may let it pass.
+ */
+bool
+qfile_is_list_cache_store_refused (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params)
+{
+#if defined (SERVER_MODE)
+  bool refused;
+
+  /* not as a reader: mht_get () moves the entry in the LRU list of the hash table */
+  if (QFILE_IS_LIST_CACHE_DISABLED || csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
+    {
+      return false;
+    }
+
+  refused = qfile_is_list_cache_older_than_change (thread_p, xasl, true);
+  if (!refused && xasl->list_ht_no >= 0)
+    {
+      /* an entry of the key marked to be deleted while a transaction still uses it refuses the store as well */
+      const QFILE_LIST_CACHE_ENTRY *lent =
+	(QFILE_LIST_CACHE_ENTRY *) mht_get (qfile_List_cache.list_hts[xasl->list_ht_no], params);
+      refused = (lent != NULL && lent->deletion_marker);
+    }
+
+  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
+
+  return refused;
+#else /* SERVER_MODE */
+  return false;
+#endif /* SERVER_MODE */
+}
+
 /*
  * qfile_lookup_list_cache_entry () - Lookup the list cache with the parameter
  * values (DB_VALUE array) bound to the query
@@ -7802,6 +8004,15 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
   /* look up the hash table with the key */
   lent = (QFILE_LIST_CACHE_ENTRY *) mht_get (qfile_List_cache.list_hts[xasl->list_ht_no], params);
   qfile_List_cache.lookup_counter++;	/* counter */
+
+#if defined(SERVER_MODE)
+  if (lent != NULL && qfile_is_list_cache_older_than_change (thread_p, xasl, false))
+    {
+      /* the entry has a class change that my snapshot does not see (e.g. a repeatable read transaction whose
+       * snapshot is older than the commit): the cached result is not mine to read */
+      lent = NULL;
+    }
+#endif /* SERVER_MODE */
 
   if (lent)
     {
@@ -8005,6 +8216,17 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * p
       goto end;
     }
 
+#if defined(SERVER_MODE)
+  if (qfile_is_list_cache_older_than_change (thread_p, xasl, true))
+    {
+      /* my snapshot misses a committed change of a class of the query, and that commit removed the entries of the
+       * query before mine was made: storing my result would hand the old result to transactions that start after the
+       * commit. Do not cache it (and do not use an entry of the cache either) */
+      lent = NULL;
+      goto end;
+    }
+#endif /* SERVER_MODE */
+
   ht = qfile_List_cache.list_hts[list_ht_no];
   do
     {
@@ -8104,9 +8326,20 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * p
   for (i = 0; i < lent->param_values.size; i++)
     {
       /* (void) pr_clear_value(&(lent->param_values.vals[i])); */
-      (void) pr_clone_value (&params->vals[i], &lent->param_values.vals[i]);
+      if (pr_clone_value (&params->vals[i], &lent->param_values.vals[i]) != NO_ERROR)
+	{
+	  /* no memory: a NULL would hand the result to other values */
+	  lent->param_values.size = i;
+	  break;
+	}
     }
   (void) db_change_private_heap (thread_p, old_pri_heap_id);
+  if (lent->param_values.size != params->size)
+    {
+      (void) qfile_free_list_cache_entry (thread_p, lent, NULL);
+      lent = NULL;
+      goto end;
+    }
 
   /* copy the QFILE_LIST_ID */
   if (qfile_copy_list_id (&lent->list_id, list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
@@ -8639,7 +8872,8 @@ qfile_compare_with_interpolation_domain (const QFILE_COL_LAYOUT * c, const char 
 					 subkey->cmp_conv);
   if (status != DOMAIN_COMPATIBLE)
     {
-      error = ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
+      error = (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY) ? ER_OUT_OF_VIRTUAL_MEMORY
+	: ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
       goto end;
     }
 
@@ -8647,7 +8881,8 @@ qfile_compare_with_interpolation_domain (const QFILE_COL_LAYOUT * c, const char 
 					 subkey->cmp_conv);
   if (status != DOMAIN_COMPATIBLE)
     {
-      error = ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
+      error = (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY) ? ER_OUT_OF_VIRTUAL_MEMORY
+	: ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
       goto end;
     }
 

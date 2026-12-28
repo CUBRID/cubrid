@@ -23,7 +23,6 @@
 #ident "$Id$"
 
 #include <assert.h>
-#include <math.h>
 
 #include "double_write_buffer.hpp"
 
@@ -41,6 +40,7 @@
 #include "page_buffer.h"
 #include "perf_monitor.h"
 #include "porting_inline.hpp"
+#include "bit.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1222,7 +1222,8 @@ dwb_create_internal (THREAD_ENTRY *thread_p, const char *dwb_volume_name, UINT64
   dwb_Global.num_blocks = num_blocks;
   dwb_Global.num_pages = num_pages;
   dwb_Global.num_block_pages = num_block_pages;
-  dwb_Global.log2_num_block_pages = (unsigned int) (log ((float) num_block_pages) / log ((float) 2));
+  /* num_block_pages is a power of 2. A float logarithm truncates log2 (8192) to 12. */
+  dwb_Global.log2_num_block_pages = (unsigned int) bit32_count_trailing_zeros (num_block_pages);
   dwb_Global.blocks_flush_counter = 0;
   dwb_Global.next_block_to_flush = 0;
   pthread_mutex_init (&dwb_Global.mutex, NULL);
@@ -2105,10 +2106,11 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
       dwb_log ("dwb_write_block: written page = (%d,%d) LSA=(%lld,%d)\n",
 	       vpid->volid, vpid->pageid, LSA_AS_ARGS (&p_dwb_ordered_slots[i].io_page->prv.lsa));
 
-#if defined (SERVER_MODE)
+      /* dwb_flush_block () synchronizes a volume only when its num_pages is not 0, in stand-alone mode too. */
       ATOMIC_INC_32 (&current_flush_volume_info->num_pages, 1);
       count_writes++;
 
+#if defined (SERVER_MODE)
       if (file_sync_helper_can_flush && (count_writes >= num_pages_to_sync || can_flush_volume == true)
 	  && dwb_is_file_sync_helper_daemon_available ())
 	{

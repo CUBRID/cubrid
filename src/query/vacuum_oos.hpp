@@ -43,4 +43,10 @@ extern int vacuum_heap_oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFI
 extern int vacuum_oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *undo_data, int undo_data_size,
     VACUUM_OOS_DEFERRED_HEAPS *deferred_heaps = NULL);
 
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* A hook vacuum_heap_oos_log_reclaim_intent calls before it logs the first intent of a record, after the record's
+ * slots are vacuumed, so a test can hold vacuum there (NULL disarms). owner_oid is the record's OID. */
+extern void vacuum_oos_test_set_reclaim_intent_hook (void (*hook) (THREAD_ENTRY *thread_p, const OID *owner_oid));
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+
 #endif /* _VACUUM_OOS_HPP_ */

@@ -107,6 +107,7 @@ static void regu_ptr_list_free (REGU_PTR_LIST list);
 static REGU_PTR_LIST regu_ptr_list_add_regu (REGU_VARIABLE * var_p, REGU_PTR_LIST list);
 
 static bool qo_check_seg_belongs_to_range_term (QO_PLAN * subplan, QO_ENV * env, int seg_idx);
+static bool qo_is_index_null_ordering (PT_NODE * sort_spec);
 static int qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orderby_sort_list,
 						    QO_PLAN * plan, bool * is_valid, int *first_col_idx_pos,
 						    bool * reverse);
@@ -3417,7 +3418,8 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
     }
   qo_hjoin_unmemoize_filter_target (xasl, probe_scan);
 
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
+  /* a constant that found no memory: the parser has the error */
+  assert (er_errid () == NO_ERROR || er_errid () == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 
 cleanup:
   if (build_val_pos != NULL)
@@ -3617,37 +3619,14 @@ gen_inner (QO_ENV * env, QO_PLAN * plan, BITSET * predset, BITSET * subqueries, 
 static XASL_NODE *
 preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
 {
-  QO_SUMMARY *summary;
-  PARSER_CONTEXT *parser;
-  PT_NODE *select;
-
   if (xasl != NULL)
     {
-      parser = QO_ENV_PARSER (env);
-      select = QO_ENV_PT_TREE (env);
-      /* parser memory is freed only with the parser: a recompilation of the kept tree (a BIND_SENSITIVE replan, a
-       * plan variant) overwrites the summary the previous one left for this node instead of adding one. A copy of the
-       * node (parser_copy_tree () is shallow) shares the pointer: it gets its own, so the two never write one summary */
-      summary = select->info.query.q.select.qo_summary;
-      if (summary == NULL || summary->owner != select)
-	{
-	  summary = (QO_SUMMARY *) parser_alloc (parser, sizeof (QO_SUMMARY));
-	}
-      if (summary)
-	{
-	  summary->fixed_cpu_cost = plan->fixed_cpu_cost;
-	  summary->fixed_io_cost = plan->fixed_io_cost;
-	  summary->variable_cpu_cost = plan->variable_cpu_cost;
-	  summary->variable_io_cost = plan->variable_io_cost;
-	  summary->cardinality = (plan->info)->group_rows;
-	  summary->xasl = xasl;
-	  summary->owner = select;
-	  select->info.query.q.select.qo_summary = summary;
-	}
-      else
-	{
-	  xasl = NULL;
-	}
+      /* CBRD-27976: keep the cost of the plan, which an outer query reads when it runs this one as its subquery,
+       * with the XASL, which each compile frees. In parser memory it stayed until the parser went, once for each
+       * compile */
+      xasl->has_plan_cost = true;
+      xasl->plan_cpu_cost = plan->fixed_cpu_cost + plan->variable_cpu_cost;
+      xasl->plan_io_cost = plan->fixed_io_cost + plan->variable_io_cost;
 
       /* save info for derived table size estimation */
       if (plan != NULL && xasl != NULL)
@@ -5053,6 +5032,32 @@ qo_get_key_limit_from_ordbynum (PARSER_CONTEXT * parser, QO_PLAN * plan, xasl_no
 }
 
 /*
+ * qo_is_instnum_upper_bound () - check if the instnum predicate gives no lower limit
+ *   return: true if there is no instnum predicate or it is only upper limits; false if it has a lower limit or a term
+ *	     that cannot be read as a limit
+ *   parser(in): the parser context
+ *   xasl(in): the full XASL node
+ */
+bool
+qo_is_instnum_upper_bound (PARSER_CONTEXT * parser, xasl_node * xasl)
+{
+  REGU_PTR_LIST lower = NULL, upper = NULL;
+  bool is_upper_bound;
+
+  if (xasl == NULL || xasl->instnum_pred == NULL)
+    {
+      return true;
+    }
+
+  is_upper_bound = (qo_get_limit_from_instnum_pred (parser, xasl->instnum_pred, &lower, &upper) && lower == NULL);
+
+  regu_ptr_list_free (lower);
+  regu_ptr_list_free (upper);
+
+  return is_upper_bound;
+}
+
+/*
  * qo_check_iscan_for_multi_range_opt () - check that current index scan can
  *					   use multi range key-limit
  *					   optimization
@@ -5268,7 +5273,29 @@ exit:
  *	   clause).
  *	 - column ordering should either match in both order by clause and
  *	   index, or should all be reversed.
+ *	 - NULL ordering of every order by column should be the one the index
+ *	   run gives (NULLs first for ASC, NULLs last for DESC).
  */
+/*
+ * qo_is_index_null_ordering () - check that a sort column wants its NULLs where an index run in its direction puts them
+ *
+ * return    : true if the NULL ordering of sort_spec is the one an index run in its direction gives
+ * sort_spec (in) : PT_SORT_SPEC of an ORDER BY column
+ *
+ * NOTE: An ascending index run returns NULLs first and a descending run returns them last, so ASC NULLS LAST and
+ *	 DESC NULLS FIRST cannot be read in order from the index.
+ */
+static bool
+qo_is_index_null_ordering (PT_NODE * sort_spec)
+{
+  if (sort_spec->info.sort_spec.asc_or_desc == PT_DESC)
+    {
+      return pt_to_null_ordering (sort_spec) == S_NULLS_LAST;
+    }
+
+  return pt_to_null_ordering (sort_spec) == S_NULLS_FIRST;
+}
+
 static int
 qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orderby_sort_list, QO_PLAN * plan,
 					 bool * is_valid, int *first_col_idx_pos, bool * reverse)
@@ -5343,6 +5370,10 @@ qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orde
 	      /* order in index does not match order in order by clause, but reversed index may work */
 	      *reverse = true;
 	    }
+	  if (!qo_is_index_null_ordering (orderby_sort_column))
+	    {
+	      return NO_ERROR;
+	    }
 	  break;
 	}
     }
@@ -5387,6 +5418,10 @@ qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orde
 	{
 	  /* normally, key_type->is_desc must match sort order == PT_DESC, if reversed, !key_type->is_desc must match
 	   * instead. */
+	  return NO_ERROR;
+	}
+      if (!qo_is_index_null_ordering (orderby_sort_column))
+	{
 	  return NO_ERROR;
 	}
       orderby_node = save_next;
@@ -6074,10 +6109,6 @@ exit:
  * subplan (in)   : the subplan that is verified at current step
  * sort_plan (in) : the subplan that refers to the table that has the order by
  *		    columns
- * is_outer (in)  : The position of sort plan relative to sub-plan in the join
- *		    chain. If true, sort plan must be position to the left in
- *		    the chain (is "outer-more"), otherwise it must be to the
- *		    right ("inner-more").
  *
  * NOTE:  The function checks the join conditions between sub-plan and
  *	  sort-plan. It is supposed that sort-plan is outer and sub-plan is
@@ -6088,7 +6119,7 @@ qo_check_subplan_join_cond_for_multi_range_opt (QO_PLAN * parent, QO_PLAN * subp
 {
   QO_ENV *env = NULL;
   QO_NODE *node_of_sort_table = NULL, *node_of_subplan = NULL;
-  BITSET_ITERATOR iter_t, iter_n, iter_segs;
+  BITSET_ITERATOR iter_n, iter_segs;
   QO_TERM *jt = NULL;
   QO_NODE *jn = NULL;
   int t, n, seg_idx, k, k_seg_idx;
@@ -6110,15 +6141,21 @@ qo_check_subplan_join_cond_for_multi_range_opt (QO_PLAN * parent, QO_PLAN * subp
   assert (node_of_sort_table != NULL && node_of_subplan != NULL);
 
   /*
-   * Scan all the parent's join terms: jt.
+   * Scan all the terms of the query: jt. The parent's join_terms do not hold the key terms of an index join.
    *   If jt is a valid join-term (is a join between sub-plan and sort plan),
    *   the segment that belong to the sort plan must be positioned in index
    *   before the first sort column and it must not be in a range term.
    */
-  for (t = bitset_iterate (&(parent->plan_un.join.join_terms), &iter_t); t != -1; t = bitset_next_member (&iter_t))
+  for (t = 0; t < env->nterms; t++)
     {
       jt = QO_ENV_TERM (env, t);
       assert (jt != NULL);
+
+      /* a dummy join term drops no row: it has no comparison, or one that the other terms imply */
+      if (QO_TERM_CLASS (jt) == QO_TC_DUMMY_JOIN)
+	{
+	  continue;
+	}
 
       is_jterm_relevant = false;
       for (n = bitset_iterate (&(jt->nodes), &iter_n); n != -1; n = bitset_next_member (&iter_n))

@@ -30,6 +30,7 @@
 #include "config.h"
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "set_object.h"
@@ -98,7 +99,6 @@ static void or_get_att_index (char *ptr, BTID * btid);
 static int or_get_default_value (OR_ATTRIBUTE * attr, char *ptr, int length);
 static int or_get_current_default_value (OR_ATTRIBUTE * attr, char *ptr, int length);
 static void or_free_auto_increment (OR_ATTRIBUTE * att);
-static int or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue);
 static void or_install_btids_foreign_key (const char *fkname, DB_SEQ * fk_seq, OR_INDEX * index);
 static void or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index);
 static void or_install_btids_prefix_length (DB_SEQ * prefix_seq, OR_INDEX * index, int num_attrs);
@@ -109,7 +109,7 @@ static int or_install_btids_attribute (OR_CLASSREP * rep, int att_id, BTID * id)
 static void or_install_btids_constraint (OR_CLASSREP * rep, DB_SEQ * constraint_seq, BTREE_TYPE type,
 					 const char *cons_name);
 static void or_install_btids_function_info (DB_SEQ * fi_seq, OR_INDEX * index);
-static void or_install_btids (OR_CLASSREP * rep, DB_SEQ * props);
+static int or_install_btids (OR_CLASSREP * rep, DB_SEQ * props);
 static OR_CLASSREP *or_get_current_representation (RECDES * record, int do_indexes);
 static OR_CLASSREP *or_get_old_representation (RECDES * record, int repid, int do_indexes);
 static const char *or_find_diskattr (RECDES * record, int attr_id);
@@ -1355,6 +1355,8 @@ or_get_domain_and_cache (char *ptr)
 {
   TP_DOMAIN *domain;
 
+  /* the representation would be cached without the domain */
+  cubmem::no_refusal scope (SIZE_MAX);
   domain = or_get_domain_internal (ptr);
   if (domain != NULL)
     {
@@ -1511,7 +1513,7 @@ or_get_current_default_value (OR_ATTRIBUTE * attr, char *ptr, int length)
  *       probably what we should be doing anyway, it would make property list
  *       operations faster.
  */
-static int
+int
 or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue)
 {
   int error;
@@ -1563,6 +1565,18 @@ or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue)
   return (found);
 }
 
+static char *
+or_install_btids_name (const char *name)
+{
+  char *copy = strdup (name);
+
+  if (copy == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (name) + 1);
+    }
+  return copy;
+}
+
 /*
  * or_install_btids_foreign_key () -
  *   return:
@@ -1580,17 +1594,18 @@ or_install_btids_foreign_key (const char *fkname, DB_SEQ * fk_seq, OR_INDEX * in
   index->fk = (OR_FOREIGN_KEY *) malloc (sizeof (OR_FOREIGN_KEY));
   if (index->fk == NULL)
     {
-      assert (false);		/* TODO */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_FOREIGN_KEY));
       return;
     }
+  index->fk->next = NULL;
+  index->fk->fkname = NULL;
 
   if (set_get_element_nocopy (fk_seq, 0, &val) != NO_ERROR)
     {
       return;
     }
 
-  index->fk->next = NULL;
-  index->fk->fkname = strdup (fkname);
+  index->fk->fkname = or_install_btids_name (fkname);
 
   args = classobj_decompose_property_oid (db_get_string (&val), &pageid, &slotid, &volid);
   if (args != 3)
@@ -1655,7 +1670,7 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
       fk = (OR_FOREIGN_KEY *) malloc (sizeof (OR_FOREIGN_KEY));
       if (fk == NULL)
 	{
-	  assert (false);	/* TODO */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_FOREIGN_KEY));
 	  return;
 	}
 
@@ -1717,7 +1732,7 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
 	  return;
 	}
       fkname = db_get_string (&val);
-      fk->fkname = strdup (fkname);
+      fk->fkname = or_install_btids_name (fkname);
 
       if (i == 0)
 	{
@@ -1835,7 +1850,7 @@ or_install_btids_filter_pred (DB_SEQ * pred_seq, OR_INDEX * index)
 
   /* currently, element 2 from pred_seq is used only on client side */
 
-  filter_predicate = (OR_PREDICATE *) malloc (sizeof (OR_PREDICATE));
+  filter_predicate = (OR_PREDICATE *) calloc (1, sizeof (OR_PREDICATE));
   if (filter_predicate == NULL)
     {
       error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1944,6 +1959,7 @@ or_install_btids_class (OR_CLASSREP * rep, BTID * id, DB_SEQ * constraint_seq, i
   if (index->asc_desc == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (int) * att_cnt);
+      free_and_init (index->atts);
       return;
     }
 
@@ -1993,7 +2009,7 @@ or_install_btids_class (OR_CLASSREP * rep, BTID * id, DB_SEQ * constraint_seq, i
 	  index->asc_desc[i] = db_get_int (&att_val);
 	}
     }
-  index->btname = strdup (cons_name);
+  index->btname = or_install_btids_name (cons_name);
 
   set_get_element_nocopy (constraint_seq, get_class_constraint_index (seq_size, SM_CONSTRAINT_STATUS_INDEX), &stat_val);
   index->index_status = (OR_INDEX_STATUS) (db_get_int (&stat_val));
@@ -2223,6 +2239,7 @@ or_install_btids_attribute (OR_CLASSREP * rep, int att_id, BTID * id)
 	}
       else
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (BTID) * ptr->max_btids);
 	  success = 0;
 	}
     }
@@ -2299,11 +2316,11 @@ or_install_btids_constraint (OR_CLASSREP * rep, DB_SEQ * constraint_seq, BTREE_T
 /*
  * or_install_btids () - Install the constraints found on the property list
  *                       into the class and attribute structures
- *   return: void
+ *   return: error code: with ER_OUT_OF_VIRTUAL_MEMORY an index is left out, or a part of one
  *   rep(in): Class representation
  *   props(in): Class property list
  */
-static void
+static int
 or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
 {
   OR_BTREE_PROPERTY property_vars[SM_PROPERTY_NUM_INDEX_FAMILY] = {
@@ -2344,13 +2361,16 @@ or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
 
   n_btids /= 2;
 
+  /* what finds no memory below sets the error */
+  er_stack_push ();
   if (n_btids > 0)
     {
       rep->indexes = (OR_INDEX *) malloc (sizeof (OR_INDEX) * n_btids);
       if (rep->indexes == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_INDEX) * n_btids);
-	  return;
+	  er_stack_pop_and_keep_error ();
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
       /* all zero is also the "not computed" value of repl_key_digest and midxkey_domain, lock-free atomic words */
       memset ((void *) rep->indexes, 0, sizeof (OR_INDEX) * n_btids);
@@ -2388,6 +2408,14 @@ or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
 	    }
 	}
     }
+
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      er_stack_pop_and_keep_error ();
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  er_stack_pop ();
+  return NO_ERROR;
 }
 
 /*
@@ -2416,9 +2444,8 @@ or_get_current_representation (RECDES * record, int do_indexes)
   int i, start_offset, offset, original_val_len, n_fixed, n_variable, properties_val_len, current_val_len;
   int n_shared_attrs, n_class_attrs;
   OR_BUF buf;
-  DB_VALUE properties_val, def_expr_op, def_expr, def_expr_type, def_expr_format;
-  const char *def_expr_format_str = NULL;
-  DB_SEQ *att_props = NULL, *def_expr_set = NULL;
+  DB_VALUE properties_val, def_expr;
+  DB_SEQ *att_props = NULL;
 
   rep = (OR_CLASSREP *) malloc (sizeof (OR_CLASSREP));
   if (rep == NULL)
@@ -2450,6 +2477,8 @@ or_get_current_representation (RECDES * record, int do_indexes)
   rep->n_shared_attrs = n_shared_attrs;
   rep->n_class_attrs = n_class_attrs;
   rep->n_indexes = 0;
+  rep->has_oos_force_outline = 0;
+  rep->has_internal_lob = 0;
 
   if (rep->n_attributes > 0)
     {
@@ -2599,6 +2628,14 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	{
 	  att->is_fixed = 0;
 	  att->location = i - n_fixed;
+	  if (att->oos_storage == OR_ATTRIBUTE_OOS_STORAGE_FORCE_OUTLINE)
+	    {
+	      rep->has_oos_force_outline = 1;
+	    }
+	  if (TP_IS_LOB_TYPE (att->type))
+	    {
+	      rep->has_internal_lob = 1;
+	    }
 	}
 
       /* get the current default value - constant */
@@ -2626,88 +2663,38 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	{
 	  db_make_null (&properties_val);
 	  db_make_null (&def_expr);
-	  db_make_null (&def_expr_op);
-	  db_make_null (&def_expr_format);
 
-	  or_get_value (&buf, &properties_val, tp_domain_resolve_default (DB_TYPE_SEQUENCE), properties_val_len, true);
+	  if (or_get_value (&buf, &properties_val, tp_domain_resolve_default (DB_TYPE_SEQUENCE), properties_val_len,
+			    true) != NO_ERROR)
+	    {
+	      goto error_cleanup;
+	    }
 	  att_props = db_get_set (&properties_val);
 
-	  if (att_props != NULL && classobj_get_prop (att_props, "default_expr", &def_expr) > 0)
+	  /* the original text of an expression DEFAULT */
+	  if (att_props != NULL && classobj_get_prop (att_props, "default_expr_literal", &def_expr) > 0)
 	    {
-	      /* We have two cases: simple and complex expression. */
-	      if (DB_VALUE_TYPE (&def_expr) == DB_TYPE_SEQUENCE)
+	      const char *edl_text = db_get_string (&def_expr);
+
+	      if (edl_text != NULL)
 		{
-		  /*
-		   * We can't have an attribute with default expression and default value simultaneously. However,
-		   * in some situations attr->default_value.value contains the value of default expression. This happens
-		   * when the client executes the query on broker side and use attr->default_value.value to cache
-		   * the default expression value. Then the broker can modify the schema and send to server the default
-		   * expression and its cached value. Another option may be to clear default value on broker side,
-		   * but may lead to inconsistency.
-		   */
-
-		  /* Currently, we allow only (T_TO_CHAR(int), default_expr(int), default_expr_format(string)) */
-		  assert (set_size (db_get_set (&def_expr)) == 3);
-
-		  def_expr_set = db_get_set (&def_expr);
-
-		  /* get and cache default expression operator - op of expr */
-		  if (set_get_element_nocopy (def_expr_set, 0, &def_expr_op) != NO_ERROR)
+		  char *dv_text = strdup (edl_text);
+		  char *cdv_text = strdup (edl_text);
+		  if (dv_text == NULL || cdv_text == NULL)
 		    {
-		      assert (false);
+		      free_and_init (dv_text);
+		      free_and_init (cdv_text);
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			      (size_t) (strlen (edl_text) + 1));
 		      pr_clear_value (&def_expr);
 		      pr_clear_value (&properties_val);
 		      goto error_cleanup;
 		    }
-		  assert (DB_VALUE_TYPE (&def_expr_op) == DB_TYPE_INTEGER
-			  && db_get_int (&def_expr_op) == (int) T_TO_CHAR);
-		  att->default_value.default_expr.default_expr_op = db_get_int (&def_expr_op);
-		  att->current_default_value.default_expr.default_expr_op = db_get_int (&def_expr_op);
-
-		  /* get and cache default expression type - arg1 of expr */
-		  if (set_get_element_nocopy (def_expr_set, 1, &def_expr_type) != NO_ERROR)
-		    {
-		      assert (false);
-		      pr_clear_value (&def_expr);
-		      pr_clear_value (&properties_val);
-		      goto error_cleanup;
-		    }
-		  assert (DB_VALUE_TYPE (&def_expr_type) == DB_TYPE_INTEGER);
-		  att->default_value.default_expr.default_expr_type =
-		    (DB_DEFAULT_EXPR_TYPE) db_get_int (&def_expr_type);
-		  att->current_default_value.default_expr.default_expr_type =
-		    (DB_DEFAULT_EXPR_TYPE) db_get_int (&def_expr_type);
-
-		  /* get and cache default expression format - arg2 of expr */
-		  if (set_get_element_nocopy (def_expr_set, 2, &def_expr_format) != NO_ERROR)
-		    {
-		      assert (false);
-		      pr_clear_value (&def_expr);
-		      pr_clear_value (&properties_val);
-		      goto error_cleanup;
-		    }
-
-		  if (!db_value_is_null (&def_expr_format))
-		    {
-#if !defined (NDEBUG)
-		      DB_TYPE db_value_type_local = db_value_type (&def_expr_format);
-		      assert (db_value_type_local == DB_TYPE_NULL || TP_IS_CHAR_TYPE (db_value_type_local));
-#endif
-		      def_expr_format_str = db_get_string (&def_expr_format);
-		      att->default_value.default_expr.default_expr_format = strdup (def_expr_format_str);
-		      att->current_default_value.default_expr.default_expr_format = strdup (def_expr_format_str);
-		    }
-		}
-	      else
-		{
-		  /* simple expressions like SYS_DATE */
-		  assert (DB_VALUE_TYPE (&def_expr) == DB_TYPE_INTEGER);
-
-		  att->default_value.default_expr.default_expr_type = (DB_DEFAULT_EXPR_TYPE) db_get_int (&def_expr);
-		  att->current_default_value.default_expr.default_expr_type =
-		    (DB_DEFAULT_EXPR_TYPE) db_get_int (&def_expr);
+		  att->default_value.default_expr.default_expr_text = dv_text;
+		  att->current_default_value.default_expr.default_expr_text = cdv_text;
 		}
 	    }
+
 	  pr_clear_value (&def_expr);
 
 	  if (att_props != NULL && classobj_get_prop (att_props, "update_default", &def_expr) > 0)
@@ -2889,9 +2876,19 @@ or_get_current_representation (RECDES * record, int do_indexes)
       if (!OR_VAR_IS_NULL (record->data, ORC_PROPERTIES_INDEX))
 	{
 	  propptr = record->data + OR_VAR_OFFSET (record->data, ORC_PROPERTIES_INDEX);
+	  /* an index must not lose its filter or be left out: every session would use this representation */
+	  cubmem::no_refusal scope (SIZE_MAX);
 	  (void) or_unpack_setref (propptr, &props);
-	  or_install_btids (rep, props);
+	  if (props == NULL)
+	    {
+	      goto error_cleanup;
+	    }
+	  int error = or_install_btids (rep, props);
 	  db_set_free (props);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_cleanup;
+	    }
 	}
       rep->needs_indexes = 0;
     }
@@ -2906,29 +2903,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 
 error_cleanup:
 
-  if (rep->attributes)
-    {
-      for (i = 0; i < rep->n_attributes; i++)
-	{
-	  if (rep->attributes[i].name != NULL)
-	    {
-	      free_and_init (rep->attributes[i].name);
-	    }
-	}
-      free_and_init (rep->attributes);
-    }
-
-  if (rep->shared_attrs)
-    {
-      free_and_init (rep->shared_attrs);
-    }
-
-  if (rep->class_attrs)
-    {
-      free_and_init (rep->class_attrs);
-    }
-
-  free_and_init (rep);
+  or_free_classrep (rep);
 
   return NULL;
 }
@@ -3033,6 +3008,8 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
   rep->n_attributes = n_fixed + n_variable;
   rep->n_variable = n_variable;
   rep->n_indexes = 0;
+  rep->has_oos_force_outline = 0;
+  rep->has_internal_lob = 0;
 
   if (!rep->n_attributes)
     {
@@ -3123,9 +3100,21 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
       if (!OR_VAR_IS_NULL (record->data, ORC_PROPERTIES_INDEX))
 	{
 	  propptr = record->data + OR_VAR_OFFSET (record->data, ORC_PROPERTIES_INDEX);
+	  /* an index must not lose its filter or be left out: every session would use this representation */
+	  cubmem::no_refusal scope (SIZE_MAX);
 	  (void) or_unpack_setref (propptr, &props);
-	  or_install_btids (rep, props);
+	  if (props == NULL)
+	    {
+	      or_free_classrep (rep);
+	      return NULL;
+	    }
+	  int error = or_install_btids (rep, props);
 	  db_set_free (props);
+	  if (error != NO_ERROR)
+	    {
+	      or_free_classrep (rep);
+	      return NULL;
+	    }
 	}
       rep->needs_indexes = 0;
     }
@@ -3143,6 +3132,29 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
       rep->has_partition_info = 1;
     }
 
+  return rep;
+}
+
+/* a representation with an attribute without domain (a JSON schema that found no memory) is none: it would stay in the
+ * cache */
+static OR_CLASSREP *
+or_check_domains (OR_CLASSREP * rep)
+{
+  const OR_ATTRIBUTE *atts[] = { rep->attributes, rep->shared_attrs, rep->class_attrs };
+  const int counts[] = { rep->n_attributes, rep->n_shared_attrs, rep->n_class_attrs };
+
+  for (int k = 0; k < 3; k++)
+    {
+      for (int i = 0; atts[k] != NULL && i < counts[k]; i++)
+	{
+	  if (atts[k][i].domain == NULL)
+	    {
+	      ASSERT_ERROR ();
+	      or_free_classrep (rep);
+	      return NULL;
+	    }
+	}
+    }
   return rep;
 }
 
@@ -3220,6 +3232,8 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
       rep->n_variable = n_variable;
       rep->n_attributes = n_fixed + n_variable;
       rep->n_indexes = 0;
+      rep->has_oos_force_outline = 0;
+      rep->has_internal_lob = 0;
       rep->n_shared_attrs = 0;
       rep->n_class_attrs = 0;
       rep->fixed_length = 0;
@@ -3319,9 +3333,19 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
 	  if (!OR_VAR_IS_NULL (record->data, ORC_PROPERTIES_INDEX))
 	    {
 	      propptr = record->data + OR_VAR_OFFSET (record->data, ORC_PROPERTIES_INDEX);
+	      /* an index must not lose its filter or be left out: every session would use this representation */
+	      cubmem::no_refusal scope (SIZE_MAX);
 	      (void) or_unpack_setref (propptr, &props);
-	      or_install_btids (rep, props);
+	      if (props == NULL)
+		{
+		  goto error;
+		}
+	      int error = or_install_btids (rep, props);
 	      db_set_free (props);
+	      if (error != NO_ERROR)
+		{
+		  goto error;
+		}
 	    }
 	  rep->needs_indexes = 0;
 	}
@@ -3337,6 +3361,15 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
       else
 	{
 	  rep->has_partition_info = 1;
+	}
+    }
+
+  for (i = 0; i < old_rep_count + 1; i++)
+    {
+      rep_arr[i] = or_check_domains (rep_arr[i]);
+      if (rep_arr[i] == NULL)
+	{
+	  goto error;
 	}
     }
 
@@ -3395,7 +3428,7 @@ or_get_classrep (RECDES * record, int repid)
 	}
     }
 
-  return rep;
+  return rep != NULL ? or_check_domains (rep) : NULL;
 }
 
 /*
@@ -3430,7 +3463,7 @@ or_get_classrep_noindex (RECDES * record, int repid)
 	  rep = or_get_old_representation (record, repid, 0);
 	}
     }
-  return rep;
+  return rep != NULL ? or_check_domains (rep) : NULL;
 }
 
 /*
@@ -3691,9 +3724,9 @@ or_free_classrep (OR_CLASSREP * rep)
 	      free_and_init (att->default_value.value);
 	    }
 
-	  if (att->default_value.default_expr.default_expr_format != NULL)
+	  if (att->default_value.default_expr.default_expr_text != NULL)
 	    {
-	      free_and_init (att->default_value.default_expr.default_expr_format);
+	      free_and_init (att->default_value.default_expr.default_expr_text);
 	    }
 
 	  if (att->current_default_value.value != NULL)
@@ -3701,9 +3734,9 @@ or_free_classrep (OR_CLASSREP * rep)
 	      free_and_init (att->current_default_value.value);
 	    }
 
-	  if (att->current_default_value.default_expr.default_expr_format != NULL)
+	  if (att->current_default_value.default_expr.default_expr_text != NULL)
 	    {
-	      free_and_init (att->current_default_value.default_expr.default_expr_format);
+	      free_and_init (att->current_default_value.default_expr.default_expr_text);
 	    }
 
 	  if (att->btids != NULL && att->btids != att->btid_pack)
@@ -3725,19 +3758,9 @@ or_free_classrep (OR_CLASSREP * rep)
 	      free_and_init (att->default_value.value);
 	    }
 
-	  if (att->default_value.default_expr.default_expr_format != NULL)
-	    {
-	      free_and_init (att->default_value.default_expr.default_expr_format);
-	    }
-
 	  if (att->current_default_value.value != NULL)
 	    {
 	      free_and_init (att->current_default_value.value);
-	    }
-
-	  if (att->current_default_value.default_expr.default_expr_format != NULL)
-	    {
-	      free_and_init (att->current_default_value.default_expr.default_expr_format);
 	    }
 
 	  if (att->btids != NULL && att->btids != att->btid_pack)
@@ -4235,7 +4258,7 @@ or_install_btids_function_info (DB_SEQ * fi_seq, OR_INDEX * index)
     }
 
 
-  fi_info = (OR_FUNCTION_INDEX *) malloc (sizeof (OR_FUNCTION_INDEX));
+  fi_info = (OR_FUNCTION_INDEX *) calloc (1, sizeof (OR_FUNCTION_INDEX));
   if (fi_info == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_FUNCTION_INDEX));

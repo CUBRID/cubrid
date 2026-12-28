@@ -184,7 +184,8 @@ jobs:
           ctp_branch=$ck_branch ctp_theirs=$ck_theirs ctp_sha=$ck_sha ctp_want=${ck_ours:-$ck_sha}
           ck_parse "$(ck_line "$rec" "$repo")" || { echo "::error::$rec has no $repo line"; exit 1; }
           # Commits, not branches: tc/pr-<N> and probe/* are gone once their work ends.
-          BRANCH_TESTCASES="${ck_ours:-$ck_sha}" TC_BRANCH="$(ck_tc_branch "$BRANCH")" BRANCH_TESTTOOLS="$ctp_want" \
+          # develop's prepare_tc, as in plan: a testtools= branch can predate prepare_tc.
+          BRANCH_TESTCASES="${ck_ours:-$ck_sha}" TC_BRANCH="$(ck_tc_branch "$BRANCH")" BRANCH_TESTTOOLS=develop \
             /entrypoint.sh checkout "$SUITE"
           if [ -n "$ck_ours" ]; then
             [ -z "$GHI_TOKEN" ] || git config --global url."https://x-access-token:${GHI_TOKEN}@github.com/".insteadof \
@@ -192,9 +193,13 @@ jobs:
             apply_merge "$TC_DIR" "$ck_branch" "$ck_theirs" "$ck_sha" "$RUNDIR/merge/$repo.bundle" \
               "https://github.com/CUBRID/${repo}.git"
           fi
+          ctp_url=https://github.com/CUBRID/cubrid-testtools.git
+          fetch_commit "$WORKDIR/cubrid-testtools" "$ctp_url" "$ctp_want" || exit 1
+          git -C "$WORKDIR/cubrid-testtools" reset -q --hard FETCH_HEAD
+          git -C "$WORKDIR/cubrid-testtools" clean -q -df
           if [ -n "$ctp_theirs" ]; then
             apply_merge "$WORKDIR/cubrid-testtools" "$ctp_branch" "$ctp_theirs" "$ctp_sha" \
-              "$RUNDIR/merge/cubrid-testtools.bundle" https://github.com/CUBRID/cubrid-testtools.git
+              "$RUNDIR/merge/cubrid-testtools.bundle" "$ctp_url"
           fi
           for d in "$TC_DIR:$ck_sha" "$WORKDIR/cubrid-testtools:$ctp_sha"; do
             [ "$(git -C "${d%:*}" rev-parse HEAD)" = "${d##*:}" ] || {
@@ -655,8 +660,13 @@ jobs:
               docker_run() {
                 echo "[ -d CUBRID ] && [ -s $1.list ] && docker run --rm --pull always$token -v \"\$PWD/CUBRID:/home/CUBRID\" -v \"\$PWD:/repro\" -v \"\$PWD/reports:/tmp/tests\" \\"
                 echo "  $TEST_IMAGE bash -lc '/entrypoint.sh checkout $SUITE &&"
-                echo "    BRANCH_TESTCASES=${ck_ours:-$ck_sha} TC_BRANCH=$tc_branch BRANCH_TESTTOOLS=$ctp_want /entrypoint.sh checkout $SUITE &&"
+                echo "    BRANCH_TESTCASES=${ck_ours:-$ck_sha} TC_BRANCH=$tc_branch /entrypoint.sh checkout $SUITE &&"
                 [ -z "$ck_theirs" ] || merge_again "$repo" "$ck_theirs"
+                # The image checks CTP out at depth 1, and merge_again needs the history down to the merge base.
+                ctp_fetch='--depth 1'
+                [ -z "$ctp_theirs" ] || ctp_fetch=--unshallow
+                echo "    git -C $WORKDIR/cubrid-testtools fetch -q $ctp_fetch https://github.com/CUBRID/cubrid-testtools.git $ctp_want &&"
+                echo "    git -C $WORKDIR/cubrid-testtools reset -q --hard FETCH_HEAD &&"
                 [ -z "$ctp_theirs" ] || merge_again cubrid-testtools "$ctp_theirs"
                 echo "    /entrypoint.sh keep $1 $WORKDIR/$tc_root /repro/$1.list && /entrypoint.sh test $SUITE'"
               }

@@ -275,9 +275,7 @@ public class TypeChecker extends AstVisitor<Type> {
 
         if (op.hasTimestampParam()) {
             node.setOpExtension("Timestamp");
-        } else if (targetType instanceof TypeChar
-                && lowerType instanceof TypeChar
-                && upperType instanceof TypeChar) {
+        } else if (areCharsOrNulls(targetType, lowerType, upperType)) {
             node.setOpExtension("Char");
         }
 
@@ -286,6 +284,21 @@ public class TypeChecker extends AstVisitor<Type> {
         node.upperBound.setCoercion(outCoercions.get(2));
 
         return Type.BOOLEAN;
+    }
+
+    // Whether the compared values are CHARs, possibly with NULLs among them, so that they are
+    // compared with the CHAR versions of the operators, which ignore trailing spaces.
+    // The values must not be all NULLs: then the operators take OBJECT, not String.
+    private static boolean areCharsOrNulls(Type... types) {
+        boolean charFound = false;
+        for (Type t : types) {
+            if (t instanceof TypeChar) {
+                charFound = true;
+            } else if (t != Type.NULL) {
+                return false;
+            }
+        }
+        return charFound;
     }
 
     private static final Set<String> comparisonOp = new HashSet<>();
@@ -381,11 +394,7 @@ public class TypeChecker extends AstVisitor<Type> {
             caseExprTypes.add(ty);
         }
 
-        boolean comparedAreChars = true;
-        for (Type ts : caseComparedTypes) {
-            comparedAreChars = comparedAreChars && (ts instanceof TypeChar);
-        }
-        if (comparedAreChars) {
+        if (areCharsOrNulls(caseComparedTypes.toArray(TYPE_ARRAY_DUMMY))) {
             for (CaseExpr ce : node.whenParts.nodes) {
                 ce.setOpExtension("Char");
             }
@@ -578,13 +587,11 @@ public class TypeChecker extends AstVisitor<Type> {
         Type targetType = visit(node.target);
         args.add(node.target);
         argTypes.add(targetType);
-        boolean argsAreChars = (targetType instanceof TypeChar);
 
         for (Expr e : node.inElements.nodes) {
             Type eType = visit(e);
             args.add(e);
             argTypes.add(eType);
-            argsAreChars = argsAreChars && (eType instanceof TypeChar);
         }
         int len = args.size();
 
@@ -601,7 +608,7 @@ public class TypeChecker extends AstVisitor<Type> {
 
         if (op.hasTimestampParam()) {
             node.setOpExtension("Timestamp");
-        } else if (argsAreChars) {
+        } else if (areCharsOrNulls(argTypes.toArray(TYPE_ARRAY_DUMMY))) {
             node.setOpExtension("Char");
         }
 
@@ -941,11 +948,7 @@ public class TypeChecker extends AstVisitor<Type> {
             visitNodeList(node.elsePart);
         }
 
-        boolean comparedAreChars = true;
-        for (Type ts : caseComparedTypes) {
-            comparedAreChars = comparedAreChars && (ts instanceof TypeChar);
-        }
-        if (comparedAreChars) {
+        if (areCharsOrNulls(caseComparedTypes.toArray(TYPE_ARRAY_DUMMY))) {
             for (CaseStmt cs : node.whenParts.nodes) {
                 cs.setOpExtension("Char");
             }

@@ -553,6 +553,9 @@ extern PT_NODE *qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group
 						 bool for_min_max_optimize);
 
 extern PRED_CLASS qo_classify (PT_NODE * node);
+/* the value of a predicate operand -- a constant, a host variable, or a cast of a constant to the type of the column
+ * it is compared with -- for the selectivity estimates; shared with the bind-value plan watch (histogram_cl.cpp) */
+extern DB_VALUE *qo_operand_value (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * column, DB_VALUE * buf);
 extern bool qo_is_hashable_expr (PARSER_CONTEXT * parser, PT_NODE * expr);
 
 extern QO_PLAN_PARALLEL_OPT_USE qo_check_hjoin_for_parallel_opt (QO_PLAN * plan);

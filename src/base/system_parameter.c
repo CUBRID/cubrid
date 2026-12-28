@@ -53,6 +53,9 @@
 #include "error_manager.h"
 #include "storage_common.h"
 #include "system_parameter.h"
+#if !defined (CS_MODE)
+#include "work_memory.h"
+#endif /* !CS_MODE */
 #include "util_func.h"
 #include "log_comm.h"
 #include "memory_alloc.h"
@@ -91,6 +94,7 @@
 #if defined (SERVER_MODE)
 #include "thread_worker_pool.hpp"	// for cubthread::system_core_count
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
+#include "concurrency_slot.hpp"	// for cubthread::tune_request_parameters
 #endif // SERVER_MODE
 #include "string_regex.hpp"
 #if !defined (SERVER_MODE)
@@ -852,6 +856,9 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_HA_WRITESET_MAX_KEYS "ha_writeset_max_keys"
 #define PRM_NAME_HA_WRITESET_TRACE_LEVEL "ha_writeset_trace_level"
 #define PRM_NAME_HA_APPLY_WORKER_COUNT "ha_apply_worker_count"
+#define PRM_NAME_RUNTIME_MEMORY_TARGET "runtime_memory_target"
+#define PRM_NAME_RUNTIME_MEMORY_LIMIT "runtime_memory_limit"
+#define PRM_NAME_WORK_MEMORY_POLICY "work_memory_policy"
 
 #define PRM_NAME_COST_SEQ_PAGE "cost_seq_page"
 #define PRM_NAME_COST_RANDOM_PAGE "cost_random_page"
@@ -878,10 +885,6 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_MAX_PREPARED_TRANSACTIONS "max_prepared_transactions"
 #define PRM_NAME_LOG_COMMIT_BATCHING "log_commit_batching"
 #define PRM_NAME_LOG_COMMIT_BATCHING_MAX_WAIT_USECS "log_commit_batching_max_wait_in_usecs"
-
-#define PRM_NAME_MALLOC_TRIM_INTERVAL_IN_SECS "malloc_trim_interval_in_secs"
-
-#define PRM_NAME_MALLOC_ARENA_MAX "malloc_arena_max"
 
 // #endregion
 
@@ -2133,7 +2136,7 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.bi = 1024 * 1024}},
    {false, {.bi = 1024 * 1024}},
    {false, {.bi = 32 * 1024 * 1024}},
-   {false, {.bi = 64}},
+   {false, {.bi = PRM_STRING_MAX_SIZE_BYTES_LOWER}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -3132,8 +3135,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.i = 0}},
-   {false, {.i = 0}},
+   {false, {.i = 60}},
+   {false, {.i = 60}},
    NULL_SYSPRM_PARAM_VALUE, {false, {.i = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -5305,8 +5308,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_SERVER | PRM_HIDDEN),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.i = 2048}},
-   {false, {.i = 2048}},
+   {false, {.i = 256}},
+   {false, {.i = 256}},
    {false, {.i = INT_MAX}},
    {false, {.i = 0}},
    (char *) NULL,
@@ -5328,13 +5331,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_FOR_SESSION),
    PRM_KEYWORD,
    PRM_CLEAR_DYNAMIC_FLAG,
-#if !defined(NDEBUG)
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
-#else
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-#endif
    {false, {.i = INDEX_SORT_METHOD_COMPARE}}, {false, {.i = INDEX_SORT_METHOD_AUTO}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -5405,13 +5403,13 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    {false, {.i = 1}},
    {false, {.i = 1}},
    NULL_SYSPRM_PARAM_VALUE,
-   {false, {.i = 1}},
 #endif
+   /* lower limit 1, not the core count: prm_tune_parameters () raises a value below the core count to it */
+   {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -5424,13 +5422,13 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = (int) cubthread::system_core_count () * PRM_REQUEST_CONCURRENCY_PER_CORE}},
    {false, {.i = (int) cubthread::system_core_count () * PRM_REQUEST_CONCURRENCY_PER_CORE}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    {false, {.i = 1}},
    {false, {.i = 1}},
    NULL_SYSPRM_PARAM_VALUE,
-   {false, {.i = 1}},
 #endif
+   /* lower limit 1, not the core count: prm_tune_parameters () raises a value below the core count to it */
+   {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -5442,13 +5440,13 @@ SYSPRM_PARAM prm_Def[] = {
 #if defined (SERVER_MODE)
    {false, {.i = prm_default_max_connection_worker ()}},
    {false, {.i = prm_default_max_connection_worker ()}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    /* TODO: unused - the connection pool is server-only; to be removed */
    {false, {.i = 2}},
    {false, {.i = 2}},
-   NULL_SYSPRM_PARAM_VALUE,
 #endif
+   /* no upper limit: prm_tune_parameters () lowers a value above the core count to the core count */
+   NULL_SYSPRM_PARAM_VALUE,
    {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -5984,33 +5982,6 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
-  /* CBRD-28844: how often the server hands the free pages malloc keeps back to the system (0: never), when its
-   * resident size has grown enough since the last time; a change takes effect without a restart */
-  {PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS,
-   PRM_NAME_MALLOC_TRIM_INTERVAL_IN_SECS,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE),
-   PRM_INTEGER,
-   PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.i = 60}},
-   {false, {.i = 60}},
-   {false, {.i = 60 * 60 * 24}},
-   {false, {.i = 0}},
-   (char *) NULL,
-   (DUP_PRM_FUNC) NULL,
-   (DUP_PRM_FUNC) NULL},
-  /* CBRD-28844: the most malloc arenas of the server (0: the C library's default) */
-  {PRM_ID_MALLOC_ARENA_MAX,
-   PRM_NAME_MALLOC_ARENA_MAX,
-   (PRM_FOR_SERVER | PRM_HIDDEN),
-   PRM_INTEGER,
-   PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.i = 0}},
-   {false, {.i = 0}},
-   {false, {.i = 1024}},
-   {false, {.i = 0}},
-   (char *) NULL,
-   (DUP_PRM_FUNC) NULL,
-   (DUP_PRM_FUNC) NULL},
   /* one value for two limits: the writeset keys of one transaction (past it, the transaction is applied in commit
    * order) and the keys the master writeset history holds (wset_config_get_key_limit). The coupling is intended: a
    * transaction never publishes more keys than the history can hold. A transaction near the limit can empty the
@@ -6047,6 +6018,39 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
    {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
    {false, {.i = HB_MAX_APPLY_WORKER_COUNT}}, {false, {.i = 1}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_RUNTIME_MEMORY_TARGET,
+   PRM_NAME_RUNTIME_MEMORY_TARGET,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 0}},
+   {false, {.bi = 0}},
+   {false, {.bi = (UINT64) INT64_MAX}}, {false, {.bi = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_RUNTIME_MEMORY_LIMIT,
+   PRM_NAME_RUNTIME_MEMORY_LIMIT,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = PRM_RUNTIME_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = PRM_RUNTIME_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = (UINT64) INT64_MAX}}, {false, {.bi = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_WORK_MEMORY_POLICY,
+   PRM_NAME_WORK_MEMORY_POLICY,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER),
+   PRM_KEYWORD,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = 1}}, {false, {.i = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -6280,6 +6284,11 @@ static const KEYVAL tde_algorithm_words[] = {
   /* {"none", TDE_ALGORITHM_NONE}, */
   {"aes", TDE_ALGORITHM_AES},
   {"aria", TDE_ALGORITHM_ARIA}
+};
+
+static const KEYVAL work_memory_policy_words[] = {
+  {"auto", 0},
+  {"manual", 1}
 };
 
 /* *INDENT-OFF* */
@@ -6967,6 +6976,15 @@ sysprm_load_and_init_internal (const char *db_name, const char *conf_file, bool 
    * Perform system parameter check and tuning.
    */
   prm_check_environment ();
+  {
+    UINT64 rt_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
+    UINT64 rt_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
+    if (rt_limit != 0ULL && rt_limit != PRM_RUNTIME_MEMORY_LIMIT_AUTO && rt_target > 0ULL && rt_limit < rt_target)
+      {
+	prm_report_bad_entry (PRM_NAME_RUNTIME_MEMORY_LIMIT, 0, PRM_ERR_BAD_RANGE, file_path_ptr);
+	return ER_FAILED;
+      }
+  }
   prm_tune_parameters ();
 #if defined(_ENABLE_SYSTEM_PARAMS_CHECK_)
   if (prm_check_parameters () != NO_ERROR)
@@ -8112,6 +8130,39 @@ prm_check_environment (void)
     }
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
+static SYSPRM_ERR
+sysprm_validate_runtime_memory_parameters (const SYSPRM_ASSIGN_VALUE * assignment_list)
+{
+  const SYSPRM_ASSIGN_VALUE *assignment = NULL;
+  UINT64 eff_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
+  UINT64 eff_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
+  bool touched = false;
+
+  for (assignment = assignment_list; assignment != NULL; assignment = assignment->next)
+    {
+      if (assignment->prm_id == PRM_ID_RUNTIME_MEMORY_TARGET)
+	{
+	  eff_target = assignment->value.bi;
+	  touched = true;
+	}
+      else if (assignment->prm_id == PRM_ID_RUNTIME_MEMORY_LIMIT)
+	{
+	  eff_limit = assignment->value.bi;
+	  touched = true;
+	}
+    }
+
+  if (touched && eff_limit != 0ULL && eff_limit != PRM_RUNTIME_MEMORY_LIMIT_AUTO && eff_target > 0ULL
+      && eff_limit < eff_target)
+    {
+      return PRM_ERR_BAD_RANGE;
+    }
+
+  return PRM_ERR_NO_ERROR;
+}
+#endif /* SERVER_MODE || SA_MODE */
+
 #if !defined (SERVER_MODE)
 /*
  * sysprm_validate_escape_char_parameters () - validate escape char setting
@@ -8289,6 +8340,13 @@ sysprm_validate_change_parameters (const char *data, bool check, SYSPRM_ASSIGN_V
     {
       err = sysprm_validate_escape_char_parameters (assignments);
     }
+
+#if defined (SA_MODE)
+  if (err == PRM_ERR_NO_ERROR)
+    {
+      err = sysprm_validate_runtime_memory_parameters (assignments);
+    }
+#endif /* SA_MODE */
 
   if (err == PRM_ERR_NO_ERROR)
     {
@@ -8519,6 +8577,9 @@ prm_get_keyval (const SYSPRM_PARAM * prm, int value, const char *name)
     case PRM_ID_REGEXP_ENGINE:
       return prm_keyword (value, name, regexp_engine_words, DIM (regexp_engine_words));
 
+    case PRM_ID_WORK_MEMORY_POLICY:
+      return prm_keyword (value, name, work_memory_policy_words, DIM (work_memory_policy_words));
+
     default:
       assert (false);
       break;
@@ -8660,8 +8721,15 @@ prm_print (const SYSPRM_PARAM * prm, char *buf, size_t len, PRM_PRINT_MODE print
 
       if (PRM_HAS_SIZE_UNIT (prm))
 	{
-	  (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
-	  n = snprintf (buf, len, "%s", left_side);
+	  if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	    {
+	      n = snprintf (buf, len, "%s%s", left_side, PRM_VALUE_DEFAULT);
+	    }
+	  else
+	    {
+	      (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
+	      n = snprintf (buf, len, "%s", left_side);
+	    }
 	}
       else
 	{
@@ -8884,8 +8952,15 @@ sysprm_print_sysprm_value (PARAM_ID prm_id, SYSPRM_VALUE value, char *buf, size_
 
       if (PRM_HAS_SIZE_UNIT (prm))
 	{
-	  (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
-	  n = snprintf (buf, len, "%s", left_side);
+	  if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	    {
+	      n = snprintf (buf, len, "%s%s", left_side, PRM_VALUE_DEFAULT);
+	    }
+	  else
+	    {
+	      (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
+	      n = snprintf (buf, len, "%s", left_side);
+	    }
 	}
       else
 	{
@@ -9575,6 +9650,14 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET && val != 0ULL && val < PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES)
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val != 0ULL && val < PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES)
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
     }
   else
     {
@@ -9639,8 +9722,21 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
     }
   else if (PRM_IS_BIGINT (prm))
     {
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value->bi == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	{
+	  return PRM_ERR_NO_ERROR;
+	}
       if ((prm->upper_limit.is_null == false && PRM_GET_BIGINT (prm->upper_limit) < value->bi)
 	  || (prm->lower_limit.is_null == false && PRM_GET_BIGINT (prm->lower_limit) > value->bi))
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET && value->bi != 0ULL
+	  && value->bi < PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES)
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value->bi != 0ULL && value->bi < PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
@@ -9673,6 +9769,7 @@ sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool *
 {
   const SYSPRM_PARAM *prm = NULL;
   SYSPRM_ERR rc = PRM_ERR_NO_ERROR;
+  const SYSPRM_ASSIGN_VALUE *first_assign = assignments;
 
   assert (need_dba != NULL);
   *need_dba = false;
@@ -9713,7 +9810,7 @@ sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool *
 	}
     }
 
-  return PRM_ERR_NO_ERROR;
+  return sysprm_validate_runtime_memory_parameters (first_assign);
 }
 #endif /* SERVER_MODE */
 
@@ -10492,10 +10589,26 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
 
   if (set_flag)
     {
-      PRM_SET_BIT (PRM_SET, prm->dynamic_flag);
-      /* Indicate that the default value was not used */
-      PRM_CLEAR_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value.bi == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	{
+	  PRM_CLEAR_BIT (PRM_SET, prm->dynamic_flag);
+	  PRM_SET_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
+	}
+      else
+	{
+	  PRM_SET_BIT (PRM_SET, prm->dynamic_flag);
+	  /* Indicate that the default value was not used */
+	  PRM_CLEAR_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
+	}
     }
+
+#if !defined (CS_MODE)
+  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
+      || prm->id == PRM_ID_WORK_MEMORY_POLICY)
+    {
+      workmem_refresh_config ();
+    }
+#endif /* !CS_MODE */
 
   return PRM_ERR_NO_ERROR;
 }
@@ -10710,6 +10823,14 @@ prm_set_default_internal (SYSPRM_PARAM * prm)
     {
       PRM_CLEAR_BIT (PRM_DIFFERENT, prm->dynamic_flag);
     }
+
+#if !defined (CS_MODE)
+  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
+      || prm->id == PRM_ID_WORK_MEMORY_POLICY)
+    {
+      workmem_refresh_config ();
+    }
+#endif /* !CS_MODE */
 
   return true;
 }
@@ -11078,6 +11199,7 @@ prm_tune_parameters (void)
   SYSPRM_PARAM *max_parallel_workers_prm;
   SYSPRM_PARAM *parallelism_prm;
   SYSPRM_PARAM *max_connection_workers_prm;
+  size_t request_concurrency, request_worker;
   int system_cpu_count;
   int client_limit;
   int max_value;
@@ -11146,16 +11268,24 @@ prm_tune_parameters (void)
 	  sprintf (newval, "%d", std::max (system_cpu_count, max_value));
 	  (void) prm_set (max_request_concurrency_prm, newval, false);
 	}
-      /* max_request_worker is an absolute lazy hard cap. keep its default at CSS_MAX_CLIENT_COUNT. the worker pool */
-      /* approaches it with bounded pool-wide growth and reserves a small portion for blocking continuations. */
-      if (PRM_GET_INT (max_request_worker_prm->value) < PRM_GET_INT (max_request_concurrency_prm->value))
+      /* the request worker pool gives each core a share of max_request_concurrency, and a core needs at least one */
+      /* slot. apply the rule of the concurrency slot daemon at run time: raise both values to the core count, and */
+      /* keep max_request_worker at least max_request_concurrency. max_request_worker is an absolute lazy hard cap. */
+      /* keep its default at CSS_MAX_CLIENT_COUNT. the worker pool approaches it with bounded pool-wide growth and */
+      /* reserves small portions for blocking continuations and for lock owners. */
+      request_concurrency = (size_t) PRM_GET_INT (max_request_concurrency_prm->value);
+      request_worker = (size_t) PRM_GET_INT (max_request_worker_prm->value);
+      cubthread::tune_request_parameters ((size_t) system_cpu_count, CSS_MAX_CLIENT_COUNT, request_concurrency,
+					  request_worker);
+      if (request_concurrency != (size_t) PRM_GET_INT (max_request_concurrency_prm->value))
 	{
-	  sprintf (newval, "%d", PRM_GET_INT (max_request_concurrency_prm->value));
-	  if (prm_set (max_request_worker_prm, newval, false) != PRM_ERR_NO_ERROR)
-	    {
-	      sprintf (newval, "%d", system_cpu_count);
-	      (void) prm_set (max_request_worker_prm, newval, false);
-	    }
+	  sprintf (newval, "%d", (int) request_concurrency);
+	  (void) prm_set (max_request_concurrency_prm, newval, false);
+	}
+      if (request_worker != (size_t) PRM_GET_INT (max_request_worker_prm->value))
+	{
+	  sprintf (newval, "%d", (int) request_worker);
+	  (void) prm_set (max_request_worker_prm, newval, false);
 	}
 
       /* connection worker */
@@ -11478,6 +11608,13 @@ int
 prm_get_master_port_id (void)
 {
   return prm_get_integer_value (PRM_ID_TCP_PORT_ID);
+}
+
+bool
+prm_is_default_val_used (PARAM_ID prm_id)
+{
+  assert (prm_id <= PRM_LAST_ID);
+  return PRM_DEFAULT_VAL_USED (GET_PRM (prm_id)) != 0;
 }
 
 bool

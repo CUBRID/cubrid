@@ -32,6 +32,7 @@
 #include "log_2pc.h"
 #include "log_lsa.hpp"
 #include "log_manager.h"
+#include "log_prior_inflight.hpp"
 #if defined(SERVER_MODE)
 #endif
 #include "serial.h"
@@ -89,7 +90,7 @@ xtran_end_is_refused_or_aborted (THREAD_ENTRY * thread_p, int tran_index, const 
 
 /*
  * xtran_2pc_prepare_is_refused_by_dblink () - refuse a 2PC prepare of a transaction whose DBLink remote work is
- *					       already lost, and abort the transaction
+ *					       already lost or could not be undone, and abort the transaction
  *   return: true with *state the request's result (the transaction aborted)
  *   tran_index(in): the transaction
  *
@@ -98,11 +99,12 @@ xtran_end_is_refused_or_aborted (THREAD_ENTRY * thread_p, int tran_index, const 
  *	 the commit and abort. A prepared participant must be able to carry out a commit decision, so it may not vote
  *	 to commit: refuse the prepare the way the commit is refused, and the coordinator rolls the global transaction
  *	 back instead of hearing about the abort only after it decided to commit.
+ *	 A partial abort that could not undo its remote DML (qmgr_dblink_partial_abort ()) is refused the same way.
  */
 static bool
 xtran_2pc_prepare_is_refused_by_dblink (THREAD_ENTRY * thread_p, int tran_index, TRAN_STATE * state)
 {
-  if (!qmgr_dblink_is_sink_aborted (thread_p))
+  if (!qmgr_dblink_is_sink_aborted (thread_p) && !qmgr_dblink_is_partial_abort_kept (thread_p))
     {
       return false;
     }
@@ -165,12 +167,22 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
   /* while the transaction is still there for a stream to roll back and a source to close in */
   session_end_tran_streams (thread_p, tran_index);
 
+  /* before anything is committed, here or on a DBLink remote */
+  if (log_reserve_commit_records (thread_p) != NO_ERROR)
+    {
+      er_stack_push ();
+      state = xtran_server_abort (thread_p);
+      er_stack_pop ();
+      return state;
+    }
+
   /* dblink transaction commit first */
   QMGR_TRAN_STATUS dblink_tran = qmgr_check_dblink_trans (thread_p, false);
   if (dblink_tran == QMGR_TRAN_DBLINK_ABORTED)
     {
       /* transaction is aborted for dblink commit fail */
       state = log_abort (thread_p, tran_index);
+      log_prior_release_reserve (thread_p, true);
 #if defined(ENABLE_SYSTEMTAP)
       CUBRID_TRAN_ABORT (tran_index, TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS);
 #endif /* ENABLE_SYSTEMTAP */
@@ -178,6 +190,7 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
     }
 
   state = log_commit (thread_p, tran_index, retain_lock);
+  log_prior_release_reserve (thread_p, true);
 
 #if defined(ENABLE_SYSTEMTAP)
   if (state == TRAN_UNACTIVE_COMMITTED || state == TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS)
@@ -355,6 +368,8 @@ xtran_server_start_topop (THREAD_ENTRY * thread_p, LOG_LSA * topop_lsa)
    * started by the log manager.
    */
 
+  /* the rollback of the operation must not undo the LOB locator states made before it */
+  tx_lob_locator_separate_sysop (thread_p);
   log_sysop_start (thread_p);
   if (log_get_parent_lsa_system_op (thread_p, topop_lsa) == NULL)
     {
@@ -522,6 +537,9 @@ xtran_server_savepoint (THREAD_ENTRY * thread_p, const char *savept_name, LOG_LS
  *              loose_end undo actions to be performed at the client machine.
  *              In this case the transaction manager must obtain and execute
  *              these actions at the client.
+ *              Remote DML run after the given savepoint is undone with
+ *              remote savepoints. When that is not possible, the commit is
+ *              refused (qmgr_dblink_partial_abort ()).
  */
 TRAN_STATE
 xtran_server_partial_abort (THREAD_ENTRY * thread_p, const char *savept_name, LOG_LSA * savept_lsa)
@@ -529,6 +547,12 @@ xtran_server_partial_abort (THREAD_ENTRY * thread_p, const char *savept_name, LO
   TRAN_STATE state;
 
   state = log_abort_partial (thread_p, savept_name, savept_lsa);
+  if (state == TRAN_UNACTIVE_ABORTED)
+    {
+      /* Remote DML run after the savepoint is still on its connection.
+       * Undo it there, or mark the connection so the commit is refused. */
+      qmgr_dblink_partial_abort (thread_p, savept_lsa);
+    }
 
   return state;
 }

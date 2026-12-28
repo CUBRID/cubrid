@@ -3063,10 +3063,19 @@ intl_identifier_lower_string_size (const char *src)
 		int lower_cnt;
 		unsigned int *lower_cp = &(alphabet->lower_cp[cp * alphabet->lower_multiplier]);
 
-		for (lower_cnt = 0; lower_cnt < alphabet->lower_multiplier && *lower_cp != 0; lower_cnt++, lower_cp++)
+		/* intl_char_tolower_utf8 () always writes the first code point, even when it is 0 (an overlong
+		 * sequence such as C0 80 decodes to 0), so count it the same way: one byte at least */
+		for (lower_cnt = 0; lower_cnt < alphabet->lower_multiplier && (lower_cnt == 0 || *lower_cp != 0);
+		     lower_cnt++, lower_cp++)
 		  {
 		    src_lower_size += intl_cp_to_utf8 (*lower_cp, lower);
 		  }
+	      }
+	    else if (cp == 0xffffffff)
+	      {
+		/* a byte that starts no valid sequence: intl_char_tolower_utf8 () copies it as it is (UTF-8 text
+		 * validation is off by default), so it takes one byte, and it is no code point to encode */
+		src_lower_size += 1;
 	      }
 	    else
 	      {
@@ -3206,10 +3215,19 @@ intl_identifier_upper_string_size (const char *src)
 		int upper_cnt;
 		unsigned int *upper_cp = &(alphabet->upper_cp[cp * alphabet->upper_multiplier]);
 
-		for (upper_cnt = 0; upper_cnt < alphabet->upper_multiplier && *upper_cp != 0; upper_cnt++, upper_cp++)
+		/* intl_char_toupper_utf8 () always writes the first code point, even when it is 0 (an overlong
+		 * sequence such as C0 80 decodes to 0), so count it the same way: one byte at least */
+		for (upper_cnt = 0; upper_cnt < alphabet->upper_multiplier && (upper_cnt == 0 || *upper_cp != 0);
+		     upper_cnt++, upper_cp++)
 		  {
 		    src_upper_size += intl_cp_to_utf8 (*upper_cp, upper);
 		  }
+	      }
+	    else if (cp == 0xffffffff)
+	      {
+		/* a byte that starts no valid sequence: intl_char_toupper_utf8 () copies it as it is (UTF-8 text
+		 * validation is off by default), so it takes one byte, and it is no code point to encode */
+		src_upper_size += 1;
 	      }
 	    else
 	      {
@@ -5782,6 +5800,30 @@ static char moneysymbols_iso88591_codes[][4] = {
 };
 
 /*
+ * intl_match_money_symbol () - the length of a money symbol if a string begins with it, 0 if not
+ *   return: length of the symbol, 0 if the string does not begin with it or the symbol is empty
+ *   src(in): NUL terminated string
+ *   symbol(in): NUL terminated symbol
+ *
+ * Note: The symbols are checked one by one for each value that TO_CHAR () and FORMAT () print, and nearly every string
+ *	 differs in the first byte.
+ */
+static inline int
+intl_match_money_symbol (const char *src, const char *symbol)
+{
+  int len;
+
+  for (len = 0; symbol[len] != '\0'; len++)
+    {
+      if (src[len] != symbol[len])
+	{
+	  return 0;
+	}
+    }
+  return len;
+}
+
+/*
  * intl_is_currency_symbol() - check if a string matches a currency
  *                             symbol (UTF-8)
  *   return: true if a match is found
@@ -5793,7 +5835,6 @@ intl_is_currency_symbol (const char *src, DB_CURRENCY * currency, int *symbol_si
 			 const CURRENCY_CHECK_MODE check_mode)
 {
   int sym_currency;
-  int src_len = strlen (src);
 
   assert (currency != NULL);
   assert (symbol_size != NULL);
@@ -5803,11 +5844,10 @@ intl_is_currency_symbol (const char *src, DB_CURRENCY * currency, int *symbol_si
 
   if (check_mode & CURRENCY_CHECK_MODE_ISO)
     {
-      for (sym_currency = 0; src_len > 0 && sym_currency < (int) DIM (moneysymbols_iso_codes); sym_currency++)
+      for (sym_currency = 0; sym_currency < (int) DIM (moneysymbols_iso_codes); sym_currency++)
 	{
-	  int symbol_len = strlen (moneysymbols_iso_codes[sym_currency]);
-	  if (src_len >= symbol_len && symbol_len > 0
-	      && !memcmp (src, moneysymbols_iso_codes[sym_currency], symbol_len))
+	  int symbol_len = intl_match_money_symbol (src, moneysymbols_iso_codes[sym_currency]);
+	  if (symbol_len > 0)
 	    {
 	      *currency = (DB_CURRENCY) sym_currency;
 	      *symbol_size = symbol_len;
@@ -5818,11 +5858,10 @@ intl_is_currency_symbol (const char *src, DB_CURRENCY * currency, int *symbol_si
 
   if (check_mode & CURRENCY_CHECK_MODE_ESC_ISO)
     {
-      for (sym_currency = 0; src_len > 0 && sym_currency < (int) DIM (moneysymbols_esc_iso_codes); sym_currency++)
+      for (sym_currency = 0; sym_currency < (int) DIM (moneysymbols_esc_iso_codes); sym_currency++)
 	{
-	  int symbol_len = strlen (moneysymbols_esc_iso_codes[sym_currency]);
-	  if (src_len >= symbol_len && symbol_len > 0
-	      && !memcmp (src, moneysymbols_esc_iso_codes[sym_currency], symbol_len))
+	  int symbol_len = intl_match_money_symbol (src, moneysymbols_esc_iso_codes[sym_currency]);
+	  if (symbol_len > 0)
 	    {
 	      *currency = (DB_CURRENCY) sym_currency;
 	      *symbol_size = symbol_len;
@@ -5833,10 +5872,10 @@ intl_is_currency_symbol (const char *src, DB_CURRENCY * currency, int *symbol_si
 
   if (check_mode & CURRENCY_CHECK_MODE_UTF8)
     {
-      for (sym_currency = 0; src_len > 0 && sym_currency < (int) DIM (moneysymbols_utf8); sym_currency++)
+      for (sym_currency = 0; sym_currency < (int) DIM (moneysymbols_utf8); sym_currency++)
 	{
-	  int symbol_len = strlen (moneysymbols_utf8[sym_currency]);
-	  if (src_len >= symbol_len && symbol_len > 0 && !memcmp (src, moneysymbols_utf8[sym_currency], symbol_len))
+	  int symbol_len = intl_match_money_symbol (src, moneysymbols_utf8[sym_currency]);
+	  if (symbol_len > 0)
 	    {
 	      *currency = (DB_CURRENCY) sym_currency;
 	      *symbol_size = symbol_len;
@@ -5847,10 +5886,10 @@ intl_is_currency_symbol (const char *src, DB_CURRENCY * currency, int *symbol_si
 
   if (check_mode & CURRENCY_CHECK_MODE_CONSOLE)
     {
-      for (sym_currency = 0; src_len > 0 && sym_currency < (int) DIM (moneysymbols_console); sym_currency++)
+      for (sym_currency = 0; sym_currency < (int) DIM (moneysymbols_console); sym_currency++)
 	{
-	  int symbol_len = strlen (moneysymbols_console[sym_currency]);
-	  if (src_len >= symbol_len && symbol_len > 0 && !memcmp (src, moneysymbols_console[sym_currency], symbol_len))
+	  int symbol_len = intl_match_money_symbol (src, moneysymbols_console[sym_currency]);
+	  if (symbol_len > 0)
 	    {
 	      *currency = (DB_CURRENCY) sym_currency;
 	      *symbol_size = symbol_len;
@@ -5862,10 +5901,10 @@ intl_is_currency_symbol (const char *src, DB_CURRENCY * currency, int *symbol_si
   /* search backwards : "\TL" (turkish lira) symbol may be miss-interpreted as "\" (korean won) */
   if (check_mode & CURRENCY_CHECK_MODE_GRAMMAR)
     {
-      for (sym_currency = (int) DIM (moneysymbols_grammar) - 1; src_len > 0 && sym_currency >= 0; sym_currency--)
+      for (sym_currency = (int) DIM (moneysymbols_grammar) - 1; sym_currency >= 0; sym_currency--)
 	{
-	  int symbol_len = strlen (moneysymbols_grammar[sym_currency]);
-	  if (src_len >= symbol_len && symbol_len > 0 && !memcmp (src, moneysymbols_grammar[sym_currency], symbol_len))
+	  int symbol_len = intl_match_money_symbol (src, moneysymbols_grammar[sym_currency]);
+	  if (symbol_len > 0)
 	    {
 	      *currency = (DB_CURRENCY) sym_currency;
 	      *symbol_size = symbol_len;
@@ -5876,11 +5915,10 @@ intl_is_currency_symbol (const char *src, DB_CURRENCY * currency, int *symbol_si
 
   if (check_mode & CURRENCY_CHECK_MODE_ISO88591)
     {
-      for (sym_currency = 0; src_len > 0 && sym_currency < (int) DIM (moneysymbols_iso88591_codes); sym_currency++)
+      for (sym_currency = 0; sym_currency < (int) DIM (moneysymbols_iso88591_codes); sym_currency++)
 	{
-	  int symbol_len = strlen (moneysymbols_iso88591_codes[sym_currency]);
-	  if (src_len >= symbol_len && symbol_len > 0
-	      && !memcmp (src, moneysymbols_iso88591_codes[sym_currency], symbol_len))
+	  int symbol_len = intl_match_money_symbol (src, moneysymbols_iso88591_codes[sym_currency]);
+	  if (symbol_len > 0)
 	    {
 	      *currency = (DB_CURRENCY) sym_currency;
 	      *symbol_size = symbol_len;

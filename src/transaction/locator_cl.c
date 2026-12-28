@@ -4100,7 +4100,8 @@ locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
       return;
     }
 
-  ws_dirty (mop);
+  /* the changes of the object are not counted as flushed, so it keeps the trigger bit of its changes */
+  ws_dirty_keep_trigger_involved (mop);
 }
 
 /*
@@ -5734,7 +5735,10 @@ locator_create_heap_if_needed (MOP class_mop, bool reuse_oid)
 	{
 	  return NULL;
 	}
-      au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_NONE);
+      if (au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_NONE) != NO_ERROR)
+	{
+	  return NULL;
+	}
 
       if (locator_lob_process_dir (class_, NULL, hfid) != NO_ERROR)
 	{
@@ -6330,6 +6334,11 @@ locator_lockhint_classes (int num_classes, const char **many_classnames, LOCK * 
 
   all_found = LC_CLASSNAME_EXIST;
   need_call_server = need_flush = false;
+#if defined (CS_MODE)
+  /* only the server takes the repeatable read lock, even when every class is already locked; a hint without classes
+   * is never sent */
+  need_call_server = (lock_rr_tran != NULL_LOCK && num_classes > 0);
+#endif /* CS_MODE */
 
   /*
    * Check if we need to call the server

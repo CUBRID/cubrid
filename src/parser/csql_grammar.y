@@ -50,6 +50,7 @@ typedef struct YYLTYPE
   int last_column;
   int buffer_pos; /* position in the buffer being parsed */
   int start_line; /* line of the first token in the symbol, 0 if the symbol is empty */
+  int buffer_pos_start; /* position in the buffer being parsed where the first token starts, buffer_pos if empty */
 
 } YYLTYPE;
 #define YYLTYPE_IS_DECLARED 1
@@ -298,6 +299,7 @@ static bool is_in_sp_func_type = false;
       assert (node);                            \
       (node)->line_number   = (loc).first_line; \
       (node)->column_number = (loc).first_column; \
+      (node)->buffer_pos_start = (loc).buffer_pos_start; \
     }    
 
 typedef enum
@@ -502,6 +504,7 @@ static int g_plcsql_text_pos;
 	  (Current).last_column  = YYRHSLOC (Rhs, N).last_column;	\
 	  (Current).buffer_pos   = YYRHSLOC (Rhs, N).buffer_pos;	\
           (Current).start_line   = YYRHSLOC (Rhs, 1).start_line;	\
+          (Current).buffer_pos_start = YYRHSLOC (Rhs, 1).buffer_pos_start; \
           if ((Current).start_line == 0)				\
           {								\
             for (int yyi_ = 2; yyi_ <= (int) (N); yyi_++)		\
@@ -509,6 +512,7 @@ static int g_plcsql_text_pos;
                   if (YYRHSLOC (Rhs, yyi_).start_line > 0)		\
                     {							\
                       (Current).start_line = YYRHSLOC (Rhs, yyi_).start_line; \
+                      (Current).buffer_pos_start = YYRHSLOC (Rhs, yyi_).buffer_pos_start; \
                       break;						\
                     }							\
                 }							\
@@ -522,6 +526,7 @@ static int g_plcsql_text_pos;
 	    YYRHSLOC (Rhs, 0).last_column;				\
 	  (Current).buffer_pos   = YYRHSLOC (Rhs, 0).buffer_pos;	\
 	  (Current).start_line   = 0;					\
+	  (Current).buffer_pos_start = (Current).buffer_pos;		\
 	}								\
     while (0)
 
@@ -1141,6 +1146,8 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <c2> sensitivity_label_component
 %type <c2> class_name_with_server_name
 %type <number> opt_index_with_clause
+%type <number> opt_index_parallel
+%type <number> index_parallel_and_with
 %type <number> index_with_item_list
 
 /*}}}*/
@@ -2759,9 +2766,9 @@ create_stmt
 	  only_class_name				/* 10 */
 	  index_column_name_list			/* 11 */
 	  opt_where_clause				/* 12 */
-          opt_index_with_clause                         /* 13 */
+	  index_parallel_and_with			/* 13 */
 	  opt_invisible					/* 14 */
-	  opt_comment_spec				/* 15 */          
+	  opt_comment_spec				/* 15 */
 		{{
 			PT_NODE *node = parser_pop_hint_node ();
 			PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
@@ -2891,7 +2898,8 @@ create_stmt
 			    node->info.index.comment = $15;
 
                             int with_online_ret = $13;  // 0 for normal, 1 for online no parallel,
-                                                        // thread_count + 1 for parallel
+                                                        // thread_count + 1 for parallel,
+                                                        // -n for PARALLEL n of an offline build
                             bool is_online = with_online_ret > 0;
                             bool is_invisible = $14;
 
@@ -2902,6 +2910,7 @@ create_stmt
                                            MSGCAT_SYNTAX_INVALID_CREATE_INDEX);
                               }
                             node->info.index.index_status = SM_NORMAL_INDEX;
+                            node->info.index.ib_threads = is_online ? 0 : -with_online_ret;  /* PARALLEL n; 0 when not given */
                             if (is_invisible)
                               {
                                 /* Invisible index. */
@@ -3993,12 +4002,14 @@ alter_stmt
 	  only_class_name				/* 9 */	  
 	  opt_comment_spec				/* 10 */
 	  REBUILD					/* 11 */
+	  opt_index_parallel				/* 12 */
 		{{
 		  PT_NODE *node = parser_pop_hint_node ();
 		  
                   if (node)
 		    {
 		      node->info.index.code = PT_REBUILD_INDEX;
+		      node->info.index.ib_threads = $12;	/* PARALLEL n; 0 when not given */
                       node->info.index.reverse = $4;
 		      node->info.index.unique = $5;
 		      node->info.index.index_name = $7;
@@ -5173,15 +5184,20 @@ stats_option
                 }}
         | unsigned_integer BUCKETS
                 {{
-                        int bcnt = $1->info.value.data_value.i;
+                        /* the count travels shifted left by 8 in an int (stats_option_list), which bounds it at
+                         * 0x7FFFFF. A literal past INTEGER is a BIGINT or a NUMERIC whose data_value.i is not its
+                         * value, and a count out of range is the user's mistake: both are errors, not a quietly
+                         * different number of buckets. */
+                        int bcnt = 0;
 
-                        if (bcnt < 1)
+                        if ($1->type_enum != PT_TYPE_INTEGER || $1->info.value.data_value.i < 1
+                            || $1->info.value.data_value.i > 0x7FFFFF)
                           {
-                            bcnt = 1;
+                            PT_ERRORf (this_parser, $1, "The number of BUCKETS must be between 1 and %d.", 0x7FFFFF);
                           }
-                        else if (bcnt > 0x7FFFFF)
+                        else
                           {
-                            bcnt = 0x7FFFFF;
+                            bcnt = $1->info.value.data_value.i;
                           }
                         $$ = (bcnt << 8);
                 }}
@@ -7146,6 +7162,12 @@ insert_name_clause_header
 			  {
 			    ins->info.insert.spec = ocs;
 			    ins->info.insert.attr_list = $5;
+			    if ($5 == NULL && this_parser->flag.is_parsing_static_sql)
+			      {
+				/* the columns are written there in the text of a static SQL (see pt_record_static_sql_star ()) */
+				pt_record_static_sql_range (this_parser, PT_SS_RANGE_INSERT_COLUMNS, ins, @5.buffer_pos_start,
+							    @5.buffer_pos, -1);
+			      }
 			  }
 
 			$$ = ins;
@@ -8661,6 +8683,12 @@ merge_insert_clause
 			if (merge)
 			  {
 			    merge->info.merge.insert.attr_list = $6;
+			    if ($6 == NULL && this_parser->flag.is_parsing_static_sql)
+			      {
+				/* the columns are written there in the text of a static SQL (see pt_record_static_sql_star ()) */
+				pt_record_static_sql_range (this_parser, PT_SS_RANGE_MERGE_INSERT_COLUMNS, merge,
+							    @6.buffer_pos_start, @6.buffer_pos, -1);
+			      }
 			    merge->info.merge.insert.value_clauses = $7;
 			    merge->info.merge.insert.search_cond = $8;
 			  }
@@ -13486,6 +13514,12 @@ select_stmt
 			    node->info.query.all_distinct = isAll;
 			    node->info.query.q.select.list = $5;
 			    node->info.query.into_list = $6;
+			    if ($6 != NULL && this_parser->flag.is_parsing_static_sql)
+			      {
+				/* the INTO clause is removed from the text of a static SQL */
+				pt_record_static_sql_range (this_parser, PT_SS_RANGE_INTO, node, @6.buffer_pos_start,
+							    @6.buffer_pos, -1);
+			      }
 			    if (parser_hidden_incr_list)
 			      {
 				(void) parser_append_node (parser_hidden_incr_list,
@@ -13826,7 +13860,10 @@ select_list
 		{{
 			PT_NODE *node = parser_new_node (this_parser, PT_VALUE);
 			if (node)
-			  node->type_enum = PT_TYPE_STAR;
+			  {
+			    node->type_enum = PT_TYPE_STAR;
+			    node->buffer_pos_start = @1.buffer_pos_start;
+			  }
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
@@ -13835,9 +13872,12 @@ select_list
 		{{
 			PT_NODE *node = parser_new_node (this_parser, PT_VALUE);
 			if (node)
-			  node->type_enum = PT_TYPE_STAR;
+			  {
+			    node->type_enum = PT_TYPE_STAR;
+			    node->buffer_pos_start = @1.buffer_pos_start;
+			  }
 
-			/* the end of "*" (see pt_record_static_sql_star ()) */
+			/* "*" itself (see pt_record_static_sql_star ()) */
 			PARSER_SAVE_ERR_CONTEXT (node, @1.buffer_pos)
 			$$ = parser_make_link (node, $3);
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
@@ -14818,6 +14858,8 @@ opt_orderby_clause
 			char *n_str, *n_expr_str, *c_str;
 			bool is_col, is_alias;
 			unsigned int save_custom;
+			int *n_names, n_name_count;
+			PT_NODE *matched_col;
 
 			parser_restore_oc ();
 			if (stmt)
@@ -14919,6 +14961,16 @@ opt_orderby_clause
 					    continue;
 					  }
 
+					/* the names in the expression, which is freed when it is replaced: a PL/CSQL variable among
+					 * them is replaced in the text of a static SQL as the one in the select list item */
+					n_names = NULL;
+					n_name_count = 0;
+					matched_col = NULL;
+					if (this_parser->flag.is_parsing_static_sql)
+					  {
+					    n_name_count = pt_static_sql_name_ranges (this_parser, n, &n_names);
+					  }
+
 					for (col = list, index_of_col = 1; col;
 					     col = col->next, index_of_col++)
 					  {
@@ -14934,18 +14986,9 @@ opt_orderby_clause
 						|| (pt_str_compare_print (n_expr_str, c_str) == 0
 						    && (is_col = true)))
 					      {
-						if (is_col && !is_alias && this_parser->flag.is_parsing_static_sql
-						    && stmt->node_type == PT_SELECT
-						    && stmt->info.query.all_distinct != PT_DISTINCT && n->node_type != PT_NAME
-						    && n->node_type != PT_DOT_)
+						if (is_col)
 						  {
-						    /* a PL/CSQL variable in the expression is not known yet, and it must be replaced in the text of
-						     * the static SQL (see pt_collect_static_sql_edits ()): the expression is matched with the select
-						     * list after name resolution (see pt_check_order_by ()), which adds it as a hidden column if it
-						     * does not match. Not with DISTINCT or a set operation, where a hidden column is not allowed, nor
-						     * for a single name or a record field (a.b), which may be a PL/CSQL variable: replaced by the
-						     * position, the text edits fail to be verified and the tree is printed instead */
-						    continue;
+						    matched_col = col;
 						  }
 						if (found_star)
 						  {
@@ -14976,6 +15019,13 @@ opt_orderby_clause
 						    break;
 						  }
 					      }
+					  }
+
+					if (n_names != NULL && is_col && !is_alias && matched_col != NULL)
+					  {
+					    /* the text keeps the expression, which the grammar replaces again when it is parsed at
+					     * runtime: the last item it matches is the one that replaces it */
+					    pt_record_static_sql_order_by_names (this_parser, n_names, n_name_count, matched_col);
 					  }
 				      }
 				  }
@@ -15069,7 +15119,8 @@ limit_factor
 
                                 /* the text edits replace it with "?:N" (see pt_collect_static_sql_edits ()) */
                                 if (pt_record_static_sql_host_var (this_parser, node->info.host_var.index,
-                                                                   $1->buffer_pos, node->info.host_var.label)
+                                                                   $1->buffer_pos_start, $1->buffer_pos,
+                                                                   node->info.host_var.label)
                                     != NO_ERROR)
                                   {
                                     PT_ERRORm (this_parser, node, MSGCAT_SET_PARSER_SEMANTIC,
@@ -16233,7 +16284,8 @@ reserved_func
 
 			if (node_unit)
 			  {
-			    node_unit->info.expr.qualifier = $8;
+			    /* the unit is the value of an INTEGER constant */
+			    node_unit->info.value.data_value.i = $8;
 			    node_unit->type_enum = PT_TYPE_INTEGER;
 			  }
 
@@ -16262,7 +16314,8 @@ reserved_func
 
 			if (node_unit)
 			  {
-			    node_unit->info.expr.qualifier = $8;
+			    /* the unit is the value of an INTEGER constant */
+			    node_unit->info.value.data_value.i = $8;
 			    node_unit->type_enum = PT_TYPE_INTEGER;
 			  }
 
@@ -16438,7 +16491,13 @@ reserved_func
 	  '(' expression_ opt_using_charset ')'
 		{ pop_msg(); }
 		{{
-			PT_NODE *node = parser_make_expression (this_parser, PT_CLOB_TO_CHAR, $4, $5, NULL);
+			PT_OP_TYPE op = PT_CLOB_TO_CHAR;
+			if (this_parser->flag.read_blob_clob_as_external)
+			  {
+			    this_parser->flag.has_blob_clob_as_external = 1;
+			    op = PT_CFILE_TO_CHAR;
+			  }
+			PT_NODE *node = parser_make_expression (this_parser, op, $4, $5, NULL);
 			PICE (node);
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
@@ -16585,7 +16644,6 @@ reserved_func
 			  {
 			    pt_set_fill_default_in_path_expression (path);
 			    node = parser_make_expression (this_parser, PT_DEFAULTF, path, NULL, NULL);
-                            node->flag.for_default_func = 1;
 			    PICE (node);
 			  }
 			$$ = node;
@@ -19056,7 +19114,15 @@ path_expression
 			else
 			  {
 			    if (node)
-			      node->type_enum = PT_TYPE_STAR;
+			      {
+				node->type_enum = PT_TYPE_STAR;
+				if (this_parser->flag.is_parsing_static_sql)
+				  {
+				    /* the columns are written in place of "*" (see pt_record_static_sql_star ()) */
+				    pt_record_static_sql_range (this_parser, PT_SS_RANGE_STAR, node, @3.buffer_pos_start,
+								@3.buffer_pos, -1);
+				  }
+			      }
 			  }
 
 			$$ = node;
@@ -19146,6 +19212,8 @@ path_id_list
 			  {
 			    dot->info.dot.arg1 = $1;
 			    dot->info.dot.arg2 = $3;
+			    /* name resolution may replace arg1 with a name that is not in the text */
+			    dot->buffer_pos_start = @$.buffer_pos_start;
 			  }
 
 			$$ = dot;
@@ -19222,6 +19290,8 @@ simple_path_id
 			  {
 			    dot->info.dot.arg1 = $1;
 			    dot->info.dot.arg2 = $3;
+			    /* name resolution may replace arg1 with a name that is not in the text */
+			    dot->buffer_pos_start = @$.buffer_pos_start;
 			  }
 
 			$$ = dot;
@@ -19772,13 +19842,21 @@ primitive_type
 			 * codeset / collation slots are not used — mirrors BFILE/CFILE.
 			 * Server uses LANG_SYS_CODESET (createdb codeset) at runtime. */
 			container_2 ctn;
-			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
-			if (dt)
+			if (this_parser->flag.read_blob_clob_as_external)
 			  {
-			    dt->type_enum = PT_TYPE_BLOB;
-			    dt->info.data_type.precision = DB_MAX_LOB_PRECISION;
+			    this_parser->flag.has_blob_clob_as_external = 1;
+			    SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_BFILE), NULL);
 			  }
-			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_BLOB), dt);
+			else
+			  {
+			    PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
+			    if (dt)
+			      {
+				dt->type_enum = PT_TYPE_BLOB;
+				dt->info.data_type.precision = DB_MAX_LOB_PRECISION;
+			      }
+			    SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_BLOB), dt);
+			  }
 			$$ = ctn;
 		}}
 	| CLOB_
@@ -19788,13 +19866,21 @@ primitive_type
 			 * codeset / collation slots are not used — mirrors BFILE/CFILE.
 			 * Server uses LANG_SYS_CODESET (createdb codeset) at runtime. */
 			container_2 ctn;
-			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
-			if (dt)
+			if (this_parser->flag.read_blob_clob_as_external)
 			  {
-			    dt->type_enum = PT_TYPE_CLOB;
-			    dt->info.data_type.precision = DB_MAX_LOB_PRECISION;
+			    this_parser->flag.has_blob_clob_as_external = 1;
+			    SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CFILE), NULL);
 			  }
-			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CLOB), dt);
+			else
+			  {
+			    PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
+			    if (dt)
+			      {
+				dt->type_enum = PT_TYPE_CLOB;
+				dt->info.data_type.precision = DB_MAX_LOB_PRECISION;
+			      }
+			    SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CLOB), dt);
+			  }
 			$$ = ctn;
 		}}
 	| class_name opt_identity
@@ -20475,6 +20561,42 @@ index_with_item_list
 		$$ = $3;
           }
         ;
+
+/* PARALLEL n of CREATE INDEX and of ALTER INDEX ... REBUILD: the workers of an offline index build, 1 for a serial
+ * build. 0 when the clause is absent: the build then takes index_build_parallelism. The number is required, since
+ * a build is parallel without the clause too. */
+opt_index_parallel
+	: /* empty */
+	   {{
+		$$ = 0;
+	   }}
+	| PARALLEL unsigned_integer
+	   {{
+		/* as in opt_compact_fill_factor: anything but an int literal is out of range by definition */
+		int degree = ($2->type_enum == PT_TYPE_INTEGER) ? (int) $2->info.value.data_value.i : PRM_MAX_PARALLELISM + 1;
+		if (degree < 1 || degree > PRM_MAX_PARALLELISM)
+		  {
+		    pt_cat_error (this_parser, NULL, MSGCAT_SET_PARSER_SYNTAX, MSGCAT_SYNTAX_INVALID_PARALLEL_ARGUMENT, 1,
+				  PRM_MAX_PARALLELISM);
+		    degree = 0;
+		  }
+		$$ = degree;
+	   }}
+	;
+
+/* One symbol for the two clauses of CREATE INDEX: the longest rule of the grammar sets YYMAXRHS, the size of an array
+ * that each call of the recursive functions of the GLR parser takes on the stack. A longer rule makes a deeply nested
+ * expression overflow it. */
+index_parallel_and_with
+	: opt_index_parallel opt_index_with_clause
+	   {{
+		if ($1 > 0 && $2 > 0)
+		  {
+		    pt_cat_error (this_parser, NULL, MSGCAT_SET_PARSER_SYNTAX, MSGCAT_SYNTAX_PARALLEL_WITH_ONLINE);
+		  }
+		$$ = ($2 > 0) ? $2 : -$1;
+	   }}
+	;
 
 opt_compact_fill_factor
 	: /* empty */
@@ -22567,6 +22689,10 @@ json_table_column_behavior_rule
         DB_VALUE * temp = pt_value_to_db (this_parser, default_value);
         $$.m_behavior = JSON_TABLE_DEFAULT_VALUE;
         $$.m_default_value = db_value_copy (temp);
+        if ($$.m_default_value == NULL && !pt_has_error (this_parser))
+          {
+            PT_ERRORc (this_parser, default_value, er_msg ());
+          }
 
         parser_free_node(this_parser, default_value);
       }}
@@ -23439,16 +23565,10 @@ parser_make_expression (PARSER_CONTEXT * parser, PT_OP_TYPE OP, PT_NODE * arg1, 
 	  parser_cannot_cache = true;
 	}
 
-      if (OP == PT_SYS_TIME || OP == PT_CURRENT_TIME || OP == PT_SYS_DATE
-	  || OP == PT_CURRENT_DATE || OP == PT_SYS_DATETIME
-	  || OP == PT_CURRENT_DATETIME || OP == PT_SYS_TIMESTAMP
-	  || OP == PT_CURRENT_TIMESTAMP || OP == PT_UTC_TIME
-	  || OP == PT_UTC_DATE || OP == PT_UNIX_TIMESTAMP
-	  || OP == PT_TZ_OFFSET || OP == PT_UTC_TIMESTAMP
-	  || OP == PT_UUID)
+      /* the arguments are not evaluated yet, so the conservative answer is taken: UUID(4) needs no clock but
+       * its version is only known at evaluation */
+      if (pt_op_reads_statement_clock (OP, NULL) || OP == PT_UUID)
 	{
-	  /* UUID(4) does not need si_datetime. 
-	   * but we cant evaluate argument now, so UUID(4) has unnecessary overhead */
 	  parser_si_datetime = true;
 	  parser_cannot_cache = true;
 	}
@@ -24623,7 +24743,7 @@ parser_main (PARSER_CONTEXT * parser)
 	 e.g. parser_set_host_variables(), auto-parameterized query */
       parser->host_var_count = parser_input_host_index;
       if (parser->static_sql_host_vars != NULL && parser->host_var_count > 0
-          && pt_record_static_sql_host_var (parser, parser->host_var_count - 1, -1, NULL) != NO_ERROR)
+          && pt_record_static_sql_host_var (parser, parser->host_var_count - 1, -1, -1, NULL) != NO_ERROR)
         {
           PT_ERRORm (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
         }
@@ -24796,6 +24916,15 @@ parser_keyword_func (const char *name, PT_NODE * args)
 
   parser_function_code = PT_EMPTY;
   c = parser_count_list (args);
+  if (this_parser->flag.read_blob_clob_as_external)
+    {
+      const char *external_name = pt_external_lob_function_name (name, (int) strlen (name));
+      if (external_name != NULL)
+	{
+	  this_parser->flag.has_blob_clob_as_external = 1;
+	  name = external_name;
+	}
+    }
   key = pt_find_function_name (name);
   if (key == NULL)
     return NULL;
@@ -26967,6 +27096,23 @@ pt_set_plcsql_body_impl(PT_NODE* node, PT_NODE* body, int start, int spec_start,
     }
 
     char* impl = buff + (spec_start - start);
+
+    if (this_parser->flag.read_blob_clob_as_external) {
+        // the block is compiled from its text, by parsers that do not have the flag
+        char* text = pt_text_with_external_lob_names(this_parser, buff);
+
+        impl[spec_end - spec_start] = '\0';
+        impl = pt_text_with_external_lob_names(this_parser, impl);
+        if (text == NULL || impl == NULL) {
+            return -1;
+        }
+
+        node->sql_user_text = text;
+        node->sql_user_text_len = (int) strlen(text);
+        body->info.sp_body.impl = pt_create_string_literal_node_w_charset_coll(impl, (int) strlen(impl));
+
+        return 0;
+    }
 
     node->sql_user_text = buff;
     node->sql_user_text_len = read_sz;
