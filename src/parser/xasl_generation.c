@@ -25248,18 +25248,16 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
 	}
 
       /* Correlated DBLink: equality push-down (per-row bind, XASL_CORR_DBLINK) vs cursor rewind reuse
-       * (XASL_DBLINK_CURSOR_REWIND).  The two flags are mutually exclusive.  */
-      if (PT_IS_QUERY (node) && node->info.query.correlation_level != 0 && pt_xasl_spec_has_dblink (xasl))
+       * (XASL_DBLINK_CURSOR_REWIND).  The two flags are mutually exclusive.  The key can also be a trigger correlation
+       * name, which leaves the level at 0.  */
+      if (PT_IS_QUERY (node) && pt_xasl_spec_has_corr_dblink (xasl))
 	{
-	  if (pt_xasl_spec_has_corr_dblink (xasl))
-	    {
-	      XASL_SET_FLAG (xasl, XASL_CORR_DBLINK);
-	    }
-	  else
-	    {
-	      /* Cursor rewind path: conn_sql invariant across outer rows; correlated terms only in access_pred. */
-	      XASL_SET_FLAG (xasl, XASL_DBLINK_CURSOR_REWIND);
-	    }
+	  XASL_SET_FLAG (xasl, XASL_CORR_DBLINK);
+	}
+      else if (PT_IS_QUERY (node) && node->info.query.correlation_level != 0 && pt_xasl_spec_has_dblink (xasl))
+	{
+	  /* Cursor rewind path: conn_sql invariant across outer rows; correlated terms only in access_pred. */
+	  XASL_SET_FLAG (xasl, XASL_DBLINK_CURSOR_REWIND);
 	}
 
 /* BUG FIX - COMMENT OUT: DO NOT REMOVE ME FOR USE IN THE FUTURE */
@@ -38432,7 +38430,8 @@ pt_find_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node,
  *       predicates of the DBLink query (XASL_DBLINK_CURSOR_REWIND). The cache key has its outer
  *       value only when it visits that query. In a nested subquery the DBLink query can be on the
  *       aptr_list of an enclosing block, which the cache key does not visit. An uncorrelated DBLink
- *       query has neither XASL flag and uses no outer value.
+ *       query has neither XASL flag and uses no outer value, except that one with an equality on a
+ *       trigger correlation name has XASL_CORR_DBLINK: the subquery is not cached then either.
  */
 static bool
 pt_is_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl)

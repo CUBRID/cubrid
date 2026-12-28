@@ -303,6 +303,13 @@ struct trace_json_t;
 #define PT_IS_CORRELATED_SUBQUERY(n) \
         ( PT_IS_QUERY((n)) && ((n)->info.query.correlation_level > 0) )
 
+/* (n) is a PT_SELECT from a set expression that reads neither a column of an enclosing query nor a trigger
+ * correlation name */
+#define PT_IS_UNCORRELATED_SET_DERIVED(n) \
+        ( (n)->info.query.correlation_level == 0 && !(n)->info.query.flag.reads_trigger_corr \
+          && (n)->info.query.q.select.from && (n)->info.query.q.select.from->info.spec.derived_table \
+          && (n)->info.query.q.select.from->info.spec.derived_table_type == PT_IS_SET_EXPR )
+
 #define PT_IS_DOT_NODE(n) \
         ( (n) && ((n)->node_type == PT_DOT_) )
 
@@ -3047,6 +3054,8 @@ struct pt_name_info
 						 * the remote table's columns. no name in the statement binds to it */
 #define PT_NAME_INFO_GROUP_HAVING_ALIAS 524288	/* name in group by/having/order by with the same name as an alias of
 						 * the select list. it is not looked for in the scopes of outer queries */
+#define PT_NAME_INFO_TRIGGER_CORR 1048576	/* a trigger correlation name or a column of it (obj.c, new.c, old.c). it is
+						 * a constant of one firing, so it makes no query correlated */
 
   int flag;
 #define PT_NAME_INFO_IS_FLAGED(e, f)    ((e)->info.name.flag & (int) (f))
@@ -3283,6 +3292,8 @@ struct pt_query_info
 				 * its rows counts, the operand takes its place (pt_fold_union_unwrap ()) */
     unsigned shared_view_body:1;	/* CBRD-27351: the derived table of a member of a share group */
     unsigned has_share_groups:1;	/* CBRD-27351: the statement has a share group */
+    unsigned reads_trigger_corr:1;	/* a name in the query is a trigger correlation name
+					 * (PT_NAME_INFO_TRIGGER_CORR), which correlation_level does not count */
   } flag;
   PT_NODE *order_by;		/* PT_EXPR (list) */
   PT_NODE *orderby_for;		/* PT_EXPR (list) */
