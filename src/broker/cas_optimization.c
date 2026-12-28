@@ -36,6 +36,15 @@ set_optimization_level (int level)
   prm_set_integer_value (PRM_ID_OPTIMIZATION_LEVEL, level);
 }
 
+/*
+ * is_plan_dump_on () - whether a plan made now is written to the plan dump file
+ */
+bool
+is_plan_dump_on (void)
+{
+  return prm_get_integer_value (PRM_ID_OPTIMIZATION_LEVEL) >= 0x100;
+}
+
 void
 reset_optimization_level_as_saved (void)
 {

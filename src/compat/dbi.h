@@ -611,6 +611,7 @@ extern "C"
 
 /* query post-processing functions */
   extern int db_query_plan_dump_file (char *filename);
+  extern void db_query_plan_dump_file_clear (void);
   extern FILE *db_query_plan_dump_fp_open ();
   extern void db_query_plan_dump_fp_close ();
   extern FILE *db_query_get_plan_dump_fp ();

@@ -2471,6 +2471,8 @@ db_compile_statement_local_internal (DB_SESSION * session)
 	  statement->flag.recompile = 1;
 	  err = do_prepare_statement (parser, statement);
 	  statement->flag.recompile = save_recompile;
+	  /* a plan variant would run without its text: the plan is made with the values, and written, instead */
+	  statement->flag.bind_watch_candidate = 0;
 	}
       else
 	{
@@ -3595,6 +3597,10 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
       typed->parser->flag.set_host_var = 0;
     }
   typed->bind_domains_from = bind_domains_from;
+  if (typed->parser->flag.is_plan_info_requested)
+    {
+      db_query_plan_dump_file_clear ();
+    }
   err = db_compile_statement_local (typed);
   typed->bind_domains_from = NULL;
   return err < 0 ? err : NO_ERROR;
@@ -6020,7 +6026,15 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
    * dependency on the optimizer for test cases that do not verify plans at all. Keep the
    * optimization level itself, drop only the dump bits for the span of the replan. */
   qo_get_optimization_param (&save_level, QO_PARAM_LEVEL);
-  qo_set_optimization_param (NULL, QO_PARAM_LEVEL, save_level & 0xFF);
+  if (parser->flag.is_plan_info_requested && PLAN_DUMP_ENABLED (save_level))
+    {
+      /* the driver asked for the plan of the statement: the one made here runs, in place of the one written before */
+      db_query_plan_dump_file_clear ();
+    }
+  else
+    {
+      qo_set_optimization_param (NULL, QO_PARAM_LEVEL, save_level & 0xFF);
+    }
 
   /* the marker compilation queued its plan in parser->plan_trace; that plan is about to
    * be superseded and will never execute, so sending it to the session trace would show
@@ -6052,6 +6066,10 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
     }
 
   err = do_prepare_statement (parser, statement);
+  if (parser->flag.is_plan_info_requested)
+    {
+      statement->flag.bind_watch_candidate = 0;
+    }
 
   qo_set_optimization_param (NULL, QO_PARAM_LEVEL, save_level);
 

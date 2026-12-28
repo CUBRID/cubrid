@@ -2213,6 +2213,11 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 
   if (srv_handle->is_prepared == TRUE)
     {
+      if (srv_handle->query_info_flag == TRUE)
+	{
+	  /* a plan made from here on goes to the file of this handle, not of the last one prepared */
+	  db_query_plan_dump_file (cas_log_query_plan_file (srv_handle->id));
+	}
       err_code = compile_and_check_result_columns (srv_handle, session, flag);
       if (err_code != NO_ERROR)
 	{
@@ -2277,6 +2282,11 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       if (flag & CCI_EXEC_ONLY_QUERY_PLAN)
 	{
 	  set_optimization_level (514);
+	}
+      else if ((flag & CCI_EXEC_QUERY_INFO) && !is_plan_dump_on ())
+	{
+	  /* an execution before this one ended the dump of the prepare; a plan made for these values is written too */
+	  set_optimization_level (513);
 	}
 
       stmt_id = srv_handle->q_result->stmt_id;

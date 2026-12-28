@@ -42,5 +42,6 @@
 
 extern void set_optimization_level (int level);
 extern void reset_optimization_level_as_saved (void);
+extern bool is_plan_dump_on (void);
 
 #endif /* _CAS_OPTIMIZATION_H_ */

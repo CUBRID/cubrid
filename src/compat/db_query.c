@@ -3872,6 +3872,25 @@ db_query_plan_dump_file (char *filename)
 }
 
 /*
+ * db_query_plan_dump_file_clear() - drop what the plan dump file holds
+ * return : void
+ *
+ * Note: called before a plan is made again, so that the file holds the plan that runs only.
+ */
+void
+db_query_plan_dump_file_clear (void)
+{
+  if (query_Plan_dump_filename != NULL && !query_Plan_dump_fp_open)
+    {
+      FILE *fp = fopen (query_Plan_dump_filename, "w");
+      if (fp != NULL)
+	{
+	  fclose (fp);
+	}
+    }
+}
+
+/*
  * db_query_get_plan_dump_file() -
  * return : query dump file
  */
