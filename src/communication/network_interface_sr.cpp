@@ -6441,6 +6441,8 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 
       ptr = or_pack_int (reply, 0);
       ptr = or_pack_int (ptr, error);
+      /* the whole reply is sent */
+      OR_PACK_XASL_ID (ptr, &xasl_id);
     }
   else
     {
