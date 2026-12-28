@@ -69,6 +69,53 @@ namespace
     record.length = header_size + vot_bytes + count * OR_OOS_INLINE_SIZE;
   }
 
+  // End the first stub field after 16 bytes, where an ordinary attribute now begins. The record keeps its length, so
+  // only the field boundary reveals the corruption.
+  void
+  shorten_first_field (RECDES &record, int count)
+  {
+    const int vot_bytes = (count + 1) * OR_INT_SIZE;
+    OR_PUT_INT (record.data + OR_MVCC_REP_SIZE + OR_CHN_SIZE + OR_INT_SIZE, vot_bytes + 16);
+  }
+
+  template<typename Callable>
+  void
+  expect_malformed_stub_error (Callable call)
+  {
+    er_clear ();
+    EXPECT_EQ (call (), ER_HEAP_OOS_BAD_INLINE_HEADER);
+    EXPECT_EQ (er_errid (), ER_HEAP_OOS_BAD_INLINE_HEADER);
+    er_clear ();
+  }
+
+  template<typename RefVec>
+  void
+  expect_references_reject_malformed_stub (bool skip_pending_stubs)
+  {
+    alignas (MAX_ALIGNMENT) char bytes[256];
+    RECDES record;
+    make_record (bytes, 2, record);
+    RefVec refs;
+    ASSERT_EQ (heap_recdes_get_oos_references (nullptr, &record, refs, skip_pending_stubs), NO_ERROR);
+    ASSERT_EQ (refs.size (), 2u);
+
+    shorten_first_field (record, 2);
+    expect_malformed_stub_error ([&]
+    {
+      return heap_recdes_get_oos_references (nullptr, &record, refs, skip_pending_stubs);
+    });
+    EXPECT_TRUE (refs.empty ());
+
+    // The second field runs past the record end, after the first reference was collected.
+    make_record (bytes, 2, record);
+    record.length -= 1;
+    expect_malformed_stub_error ([&]
+    {
+      return heap_recdes_get_oos_references (nullptr, &record, refs, skip_pending_stubs);
+    });
+    EXPECT_TRUE (refs.empty ());
+  }
+
   template<typename Callable>
   void
   expect_allocation_error (int nth, Callable call)
@@ -234,6 +281,98 @@ TEST (OosReferenceErrors, EagerCleanupReturnsNewRecordOom)
   expect_allocation_error (1, [&]
   {
     return heap_oos_delete_unreferenced (nullptr, &context, &old_record, &new_record, "reference error test");
+  });
+}
+
+TEST (OosReferenceErrors, ReferencesRejectMalformedStub)
+{
+  expect_references_reject_malformed_stub<HEAP_OOS_REFERENCE_VECTOR> (false);
+  expect_references_reject_malformed_stub<HEAP_OOS_REFERENCE_SMALL_VECTOR> (false);
+}
+
+TEST (OosReferenceErrors, SkippingPendingStubsStillRejectsMalformedStub)
+{
+  expect_references_reject_malformed_stub<HEAP_OOS_REFERENCE_VECTOR> (true);
+  expect_references_reject_malformed_stub<HEAP_OOS_REFERENCE_SMALL_VECTOR> (true);
+
+  // A pending stub (NULL head OID) is skipped, but the malformed stub that follows it is not.
+  alignas (MAX_ALIGNMENT) char bytes[256];
+  RECDES record;
+  make_record (bytes, 2, record);
+  OR_PUT_OID (bytes + OR_MVCC_REP_SIZE + OR_CHN_SIZE + 3 * OR_INT_SIZE, &oid_Null_oid);
+  HEAP_OOS_REFERENCE_VECTOR refs;
+  ASSERT_EQ (heap_recdes_get_oos_references (nullptr, &record, refs, true), NO_ERROR);
+  ASSERT_EQ (refs.size (), 1u);
+  EXPECT_EQ (refs[0].ref.head_oid.pageid, 123456790);
+  record.length -= 1;
+  expect_malformed_stub_error ([&] { return heap_recdes_get_oos_references (nullptr, &record, refs, true); });
+  EXPECT_TRUE (refs.empty ());
+}
+
+TEST (OosReferenceErrors, ReferencesRejectCorruptedStubContent)
+{
+  // The field boundaries are intact and the head OID is readable; only the packed kind and length are invalid.
+  const DB_BIGINT corrupted_lengths[] =
+  {
+    0,
+    (DB_BIGINT) DB_MAX_STRING_LENGTH + 1,
+    (DB_BIGINT) (((UINT64) OR_OOS_KIND_RESERVED << OR_OOS_KIND_SHIFT) | 100)
+  };
+  const bool skip_options[] = { false, true };
+  for (const DB_BIGINT corrupted_length : corrupted_lengths)
+    {
+      SCOPED_TRACE (corrupted_length);
+      alignas (MAX_ALIGNMENT) char bytes[256];
+      RECDES record;
+      make_record (bytes, 2, record);
+      // Corrupt the second stub, after the first reference was collected.
+      char *stub = bytes + OR_MVCC_REP_SIZE + OR_CHN_SIZE + 3 * OR_INT_SIZE + OR_OOS_INLINE_SIZE;
+      OR_PUT_BIGINT (stub + OR_OID_SIZE, &corrupted_length);
+      for (const bool skip_pending_stubs : skip_options)
+	{
+	  HEAP_OOS_REFERENCE_VECTOR refs;
+	  expect_malformed_stub_error ([&]
+	  {
+	    return heap_recdes_get_oos_references (nullptr, &record, refs, skip_pending_stubs);
+	  });
+	  EXPECT_TRUE (refs.empty ());
+	}
+    }
+}
+
+TEST (OosReferenceErrors, PendingOnlyRecordHasNoReferences)
+{
+  alignas (MAX_ALIGNMENT) char bytes[256];
+  RECDES record;
+  make_record (bytes, 1, record);
+  OR_PUT_OID (bytes + OR_MVCC_REP_SIZE + OR_CHN_SIZE + 2 * OR_INT_SIZE, &oid_Null_oid);
+  HEAP_OOS_REFERENCE_VECTOR refs;
+  er_clear ();
+  EXPECT_EQ (heap_recdes_get_oos_references (nullptr, &record, refs, true), NO_ERROR);
+  EXPECT_EQ (er_errid (), NO_ERROR);
+  EXPECT_TRUE (refs.empty ());
+  // In a finalized record a NULL head OID is corruption.
+  expect_malformed_stub_error ([&] { return heap_recdes_get_oos_references (nullptr, &record, refs, false); });
+  EXPECT_TRUE (refs.empty ());
+}
+
+TEST (OosReferenceErrors, EagerCleanupReturnsMalformedStubError)
+{
+  alignas (MAX_ALIGNMENT) char good_bytes[256];
+  alignas (MAX_ALIGNMENT) char bad_bytes[256];
+  RECDES good_record, bad_record;
+  make_record (good_bytes, 2, good_record);
+  make_record (bad_bytes, 2, bad_record);
+  shorten_first_field (bad_record, 2);
+  HEAP_OPERATION_CONTEXT context = {};
+  // Failure precedes recording the reclaim intent, so no thread or database is needed.
+  expect_malformed_stub_error ([&]
+  {
+    return heap_oos_delete_unreferenced (nullptr, &context, &bad_record, nullptr, "reference error test");
+  });
+  expect_malformed_stub_error ([&]
+  {
+    return heap_oos_delete_unreferenced (nullptr, &context, &good_record, &bad_record, "reference error test");
   });
 }
 
