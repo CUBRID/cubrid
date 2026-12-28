@@ -1740,6 +1740,15 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	    }
 	}
     }
+  else
+    {
+      /* The parameters were loaded before the page sizes of the new database were set */
+      error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
+      if (error_code != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
+    }
 
   if (dbtxt_vdes != NULL_VOLDES)
     {
