@@ -231,6 +231,9 @@ xtran_server_abort (THREAD_ENTRY * thread_p)
 
   state = log_abort (thread_p, tran_index);
 
+  /* after the abort: it ends the queries of the transaction, which may read a list of these */
+  session_end_holdable_queries_of_aborted_tran (thread_p);
+
 #if defined(ENABLE_SYSTEMTAP)
   CUBRID_TRAN_ABORT (tran_index, state);
 #endif /* ENABLE_SYSTEMTAP */

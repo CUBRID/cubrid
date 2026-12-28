@@ -2808,6 +2808,36 @@ session_remove_query_entry_all (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * session_end_holdable_queries_of_aborted_tran () - end the holdable queries of the session whose client transaction
+ *						     was just aborted
+ * thread_p (in) : active thread
+ *
+ * Note: An abort closes every result of the client, the holdable ones too (db_clear_client_query_result ()), and the
+ *	 client tells nothing about them: it expects the abort to end their queries. The abort ends the queries of the
+ *	 transaction only; those that outlived an earlier commit belong to the session and are ended here.
+ *	 Only the client's own transaction counts. A loaddb worker has the connection of its session but a transaction
+ *	 of its own, and a daemon has no session.
+ */
+void
+session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
+{
+#if defined (SERVER_MODE)
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  /* checked here, as session_get_session_state () sets an error for a thread with no session */
+  if (thread_p == NULL || thread_p->conn_entry == NULL || thread_p->conn_entry->session_p == NULL
+      || thread_p->conn_entry->get_tran_index () != thread_p->tran_index)
+    {
+      return;
+    }
+
+  session_remove_query_entry_all (thread_p);
+#endif /* SERVER_MODE */
+}
+
+/*
  * session_remove_query_entry_info () - remove a query entry from the holdable queries list
  * return : error code or NO_ERROR
  * thread_p (in) : active thread
