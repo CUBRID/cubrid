@@ -306,7 +306,10 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
   commit_error = db_commit_transaction ();
   if (commit_error != NO_ERROR)
     {
-      /* the references that were set to NULL come back, so the objects that they refer to must keep their addresses */
+      /* The references that were set to NULL come back, so the objects that they refer to must keep their addresses.
+       * Any error counts, not only a rollback by the server: a BEFORE COMMIT trigger that rejects the commit leaves the
+       * transaction uncommitted too. The error of an AFTER COMMIT trigger comes after the commit, but it cannot be told
+       * from the others, and then the space is only not reclaimed. */
       PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
       (void) db_abort_transaction ();
       er_clear ();
@@ -444,7 +447,12 @@ phase3:
     }
 
   catalog_reclaim_space (thread_p);
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      status = 1;
+      goto clean;
+    }
 
   /* As for pass 2: the files of dropped classes hold the objects that a row that failed in pass 1 can still
    * reference, and so can a value stored in a class object if those values were not checked (skip_reclaim) or if one
@@ -460,7 +468,11 @@ phase3:
 	  ASSERT_ERROR ();
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	}
-      db_commit_transaction ();
+      if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  status = 1;
+	}
     }
   else if (dropped_class_referenced && failed_objects == 0 && failed_classes == 0 && !skip_reclaim)
     {

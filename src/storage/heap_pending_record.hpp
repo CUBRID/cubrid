@@ -126,7 +126,7 @@ class heap_pending_record
     }
     // A partitioned table's INSERT lays the row out with the root's attr_info, so its BFILE/CFILE files go to the
     // root's LOB directory, which partition DDL does not remove. Its internal LOB chains go to the partition the row
-    // is routed to.
+    // is routed to. ODKU also comes with the root's attr_info: its chains go to the partition that holds the row.
     void set_internal_lob_class (const OID &class_oid)
     {
       m_internal_lob_class = class_oid;
