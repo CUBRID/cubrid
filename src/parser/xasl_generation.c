@@ -1852,10 +1852,12 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
 		}
 	      pred = pt_make_pred_term_comp (regu_var1, NULL, R_EXISTS, data_type);
 
-	      /* exists op must fetch one tuple; but not when HAVING or FOR ORDERBY_NUM() (e.g. LIMIT with offset)
-	       * may filter out the first tuple */
+	      /* exists op must fetch one tuple; but not when HAVING, FOR ORDERBY_NUM() (e.g. LIMIT with offset) or an
+	       * inst_num() lower limit evaluated after the analytic functions may filter out the first tuple */
 	      if (!pt_has_having_with_predicate (parser, node->info.expr.arg1)
-		  && !pt_has_orderby_for_with_predicate (parser, node->info.expr.arg1) && regu_var1 && regu_var1->xasl)
+		  && !pt_has_orderby_for_with_predicate (parser, node->info.expr.arg1) && regu_var1 && regu_var1->xasl
+		  && !((regu_var1->xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC)
+		       && !qo_is_instnum_upper_bound (parser, regu_var1->xasl)))
 		{
 		  XASL_SET_FLAG (regu_var1->xasl, XASL_NEED_SINGLE_TUPLE_SCAN);
 		}
@@ -4527,13 +4529,13 @@ pt_find_table_info (UINTPTR spec_id, TABLE_INFO * exposed_list)
  *   return: tree node
  *   parser(in): parser context
  *   tree(in): tree node to check for eligibility
- *   arg(in/out): pointer to int, eligibility
+ *   arg(in/out): pointer to bool, eligibility
  *   continue_walk(in/out): continue walk
  */
 static PT_NODE *
 pt_is_hash_agg_eligible (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
 {
-  int *eligible = (int *) arg;
+  bool *eligible = (bool *) arg;
 
   if (tree && eligible && pt_is_aggregate_function (parser, tree))
     {
@@ -7897,7 +7899,10 @@ pt_make_regu_constant (PARSER_CONTEXT * parser, DB_VALUE * db_value, const DB_TY
 	  db_value = regu->value.dbvalptr;
 	  regu->value.dbvalptr = NULL;
 	  regu->type = TYPE_DBVAL;
-	  db_value_clone (db_value, &regu->value.dbval);
+	  if (db_value_clone (db_value, &regu->value.dbval) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, node, er_msg ());
+	    }
 
 	  /* we need to register the dbvalue within the regu constant as an orphan that the parser should free later.
 	   * We can't free it until after the xasl has been packed. */
@@ -15354,11 +15359,11 @@ pt_to_list_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bool
 		      goto error;
 		    }
 		  elem = pt_dbval_to_value (parser, &db_value);
+		  pr_clear_value (&db_value);
 		  if (elem == NULL)
 		    {
 		      goto error;
 		    }
-		  pr_clear_value (&db_value);
 
 		  regu_var_list[j] = pt_to_regu_variable (parser, elem, UNBOX_AS_VALUE);
 		  if (regu_var_list[j] == NULL || !VALIDATE_REGU_KEY (regu_var_list[j]))
@@ -20595,6 +20600,21 @@ pt_gen_optimized_plan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
 	}
       else
 	{
+	  const QO_PLAN *scan_plan = plan;
+
+	  /* a block that reads one row is not worth a worker (check_parallel_subquery_possible ()). The equi terms may be IN
+	   * lists too, which look up a key for each value: only R_KEY is one key */
+	  while (scan_plan->plan_type == QO_PLANTYPE_SORT)
+	    {
+	      scan_plan = scan_plan->plan_un.sort.subplan;
+	    }
+	  if (xasl->spec_list != NULL && xasl->spec_list->indexptr != NULL
+	      && xasl->spec_list->indexptr->range_type == R_KEY
+	      && qo_is_all_unique_index_columns_are_equi_terms ((QO_PLAN *) scan_plan))
+	    {
+	      ACCESS_SPEC_SET_FLAG (xasl->spec_list, ACCESS_SPEC_FLAG_ONE_KEY);
+	    }
+
 	  /* if the user asked for a descending scan, force it on all iscans */
 	  if (select_node->info.query.q.select.hint & PT_HINT_USE_IDX_DESC)
 	    {
@@ -23512,14 +23532,6 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	    }
 	}
 
-      if ((xasl->instnum_pred != NULL || xasl->instnum_flag & XASL_INSTNUM_FLAG_EVAL_DEFER)
-	  && pt_has_analytic (parser, select_node) && !XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT))
-	{
-	  /* we have an inst_num() which should not get evaluated in the initial fetch(processing stage)
-	   * qexec_execute_analytic(post-processing stage) will use it in the final sort */
-	  xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC;
-	}
-
       /* union fields for BUILDLIST_PROC_NODE - BUILDLIST_PROC */
       if (select_node->info.query.q.select.group_by)
 	{
@@ -23606,6 +23618,15 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
   if (!xasl)
     {
       goto exit_on_error;
+    }
+
+  /* decided after CONNECT BY is set: its inst_num() predicate is generated there */
+  if ((xasl->instnum_pred != NULL || xasl->instnum_flag & XASL_INSTNUM_FLAG_EVAL_DEFER)
+      && pt_has_analytic (parser, select_node) && !XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT))
+    {
+      /* we have an inst_num() which should not get evaluated in the initial fetch(processing stage)
+       * qexec_execute_analytic(post-processing stage) will use it in the final sort */
+      xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC;
     }
 
   /* convert instnum to key limit (optimization) */
@@ -28084,6 +28105,11 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
 	  error = tp_value_cast (val, odku->assignments[i].constant, domain, false);
 	  if (error != DOMAIN_COMPATIBLE)
 	    {
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  error = ER_OUT_OF_VIRTUAL_MEMORY;
+		  goto exit_on_error;
+		}
 	      error = ER_OBJ_DOMAIN_CONFLICT;
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, attr->header.name);
 	      goto exit_on_error;
@@ -29255,6 +29281,11 @@ pt_to_upd_del_query (PARSER_CONTEXT * parser, PT_NODE * select_names, PT_NODE * 
 		      return NULL;
 		    }
 		  nv = pt_dbval_to_value (parser, &nv_value);
+		  if (nv == NULL)
+		    {
+		      parser_free_tree (parser, statement);
+		      return NULL;
+		    }
 
 		  assert (nv->type_enum != PT_TYPE_NULL);
 		  assert (nv->type_enum != PT_TYPE_NONE);
@@ -37021,6 +37052,11 @@ pt_to_merge_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
       error = tp_value_coerce (val, update->assigns[a].constant, dom);
       if (error != DOMAIN_COMPATIBLE)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto cleanup;
+	    }
 	  error = ER_OBJ_DOMAIN_CONFLICT;
 	  er_set (ER_ERROR_SEVERITY, __FILE__, __LINE__, error, 1, att_name_node->info.name.original);
 	  goto cleanup;

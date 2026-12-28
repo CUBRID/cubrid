@@ -31,6 +31,8 @@
 #include "px_worker_manager.hpp"
 #include "px_scan_pre_execution_info.hpp"
 #include "px_scan_type.hpp"
+#include "runtime_memory.h"
+#include "thread_manager.hpp"
 
 #include <vector>
 
@@ -51,6 +53,11 @@ namespace parallel_scan
 	    worker_manager *worker_manager, int xasl_id, HFID hfid, OID cls_oid, bool is_fixed, bool is_grouped,
 	    bool is_cached_scan, bool uses_xasl_clone, XASL_NODE *orig_xasl, pre_execution_info *pre_exec_info)
 	: m_parent_thread_p (parent_thread_p),
+	  m_rtmem_account ((query_entry != nullptr && query_entry->qctx != nullptr)
+			   ? rtmem_qctx_get_account (query_entry->qctx)
+			   : rtmem_heap_get_account ((thread_get_thread_entry_info () != nullptr)
+			       ? thread_get_thread_entry_info ()->private_heap_id
+			       : parent_thread_p->private_heap_id)),
 	  m_query_entry (query_entry),
 	  m_xasl_cache_entry (nullptr),
 	  m_xasl_clone ({nullptr, nullptr}),
@@ -93,6 +100,7 @@ namespace parallel_scan
 
     private:
       THREAD_ENTRY *m_parent_thread_p;
+      rtmem_query_account_t *m_rtmem_account;
       QMGR_QUERY_ENTRY *m_query_entry;
       XASL_CACHE_ENTRY *m_xasl_cache_entry;
       XASL_CLONE m_xasl_clone;
