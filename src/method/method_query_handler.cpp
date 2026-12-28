@@ -348,6 +348,9 @@ namespace cubmethod
       {
 	// error handling
 	close_and_free_session ();
+	/* The flag can still be set by an earlier compile, e.g. when prepare_call () fails.
+	 * Clear it, or the next execution finds no session instead of compiling again. */
+	m_is_prepared = false;
       }
 
     return error;

@@ -504,7 +504,9 @@ send:
       }
     else
       {
-	bool retried = !handler->is_prepared ();
+	/* A held handler is executed again without a prepare, e.g. EXECUTE IMMEDIATE in a loop.
+	 * A CALL compiled before a stored routine DDL is compiled again here as well. */
+	bool retried = !handler->is_prepared () || handler->is_call_before_sp_ddl ();
 	int error = retried ? handler->prepare_retry () : NO_ERROR;
 	if (error == NO_ERROR)
 	  {
