@@ -111,6 +111,22 @@ struct key_info
  * indx_info.analytic_desc_cols */
 #define INDX_INFO_ANALYTIC_MAX_SORT_COLS 31
 
+/* what an index scan needs from the root page of its B-tree, kept in the plan for the next scan it opens
+ * (scan_get_index_root_info ()). A change of the index drops the plan; an insert changes only max_key_len. */
+typedef struct indx_root_info INDX_ROOT_INFO;
+struct indx_root_info
+{
+  BTID btid;			/* the B-tree read, NULL before the first read: an index scan of a partitioned class moves from
+				 * one B-tree to another */
+  tp_domain *key_type;
+  tp_domain *nonleaf_key_type;
+  OID topclass_oid;
+  int unique_pk;
+  int rev_level;
+  int max_key_len;
+  bool is_max_key_len_fixed;	/* no key can be longer than max_key_len */
+};
+
 typedef struct indx_info INDX_INFO;
 struct indx_info
 {
@@ -135,6 +151,9 @@ struct indx_info
   *iss_seq_filter;	/* ISS: the key range terms and the key filter, which a skip scan that turns to reading
 				 * the rest of the index in key order evaluates as its key filter; NULL if it may not */
   int ils_prefix_len;		/* index loose scan prefix length */
+  int num_key_attrs;		/* number of attributes of the index key */
+  int *key_attr_ids;		/* their ids */
+  int key_prefix_length;	/* prefix length of a single column prefix index, 0 if none */
   tp_domain *key_type;		/* the B-tree's key domain, its root header's */
   /* CBRD-27583: the comparisons of the scan's search key bounds, decided by XASL generation
    * (pt_decide_key_compares): each distinct bound's with the index keys, which the key ranges point to, and those of
@@ -142,6 +161,7 @@ struct indx_info
   DOMAIN_KEY_BOUND *key_bounds;
   int n_key_bounds;
   const DOMAIN_KEY_RANGES *key_ranges_compares;
+  INDX_ROOT_INFO root_info;	/* server only */
 };				/* index information structure */
 
 // TODO - move access specification code here; note - this is supposed to be common to both client and server.

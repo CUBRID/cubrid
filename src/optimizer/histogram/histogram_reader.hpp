@@ -53,7 +53,9 @@ namespace hist
 //   total_rows     : int64     @32   population rows incl nulls
 //   null_frequency : double    @40   nulls / total_rows
 //   nonmcv_ndv_raw : int64     @48   sum of the bucket NDV estimates before they were scaled to the
-//                                    column's NDV (the bucket records hold the scaled ones)
+//                                    column's NDV (the bucket records hold the scaled ones). With no bucket,
+//                                    the distinct values outside the MCVs: values too long to be sampled
+//                                    (CBRD-29137), 0 when there are none
 //
 // MCV area (nmcv * MCV_RECORD_SIZE):
 //   For each i in [0, nmcv):  (sorted by value ascending)

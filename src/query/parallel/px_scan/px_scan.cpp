@@ -408,8 +408,9 @@ extern "C"
 	assert (thread_p->private_heap_id != 0);
 	if (oid_is_system_class (class_oid) || mvcc_is_mvcc_disabled_class (class_oid))
 	  {
-	    /* parallel-thread heap scan not supported */
-	    ACCESS_SPEC_SET_FLAG (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+	    /* parallel-thread heap scan not supported: try single-thread heap scan.  The spec's flags stay as the XASL
+	     * generation set them, which both sides read for the expression share (xasl_expr_share_spec ()). */
+	    return NO_ERROR;
 	  }
       }
 
