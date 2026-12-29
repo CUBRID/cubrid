@@ -662,8 +662,10 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 	}
 
       msg_p = get_msg_start_ptr (linebuf);
-      if (strncmp (msg_p, "execute", 7) == 0 || strncmp (msg_p, "execute_all", 11) == 0
-	  || strncmp (msg_p, "execute_call", 12) == 0 || strncmp (msg_p, "execute_batch", 13) == 0)
+      /* fn_execute_batch () logs "execute_batch <count>" and "execute_batch end" with no srv_h_id, and no time for
+       * each statement of the batch: they are not a query to add, so read on past them */
+      if ((strncmp (msg_p, "execute", 7) == 0 || strncmp (msg_p, "execute_all", 11) == 0
+	   || strncmp (msg_p, "execute_call", 12) == 0) && strncmp (msg_p, "execute_batch", 13) != 0)
 	{
 	  int qi_idx;
 	  char *query_p;
