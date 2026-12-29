@@ -25270,13 +25270,19 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
 	}
 
       /* a rewrite after name resolution can remove the names that made the query read the enclosing block (a folded
-       * predicate, a column replaced by the constant it equals): the level is the one this generation found. A level
-       * beyond the enclosing block stays as the rewrite that wrote it counted it: the list the query is put on
-       * follows that count (a pushed predicate gives the arms of a union the level of the union) */
-      if (PT_IS_QUERY (node) && node->info.query.correlation_level == 1 && parser->symbols != NULL
-	  && parser->symbols->query_node == node)
+       * predicate, a column replaced by the constant it equals), or move into it names of a block nearer than the
+       * level it wrote (a pushed predicate): a query at the enclosing block takes the level this generation found,
+       * and one beyond it is lowered to that level, the nearest block it reads. The operands of a set operation keep
+       * the level the rewrite gave them: the list an operand is put on follows that count */
+      if (PT_IS_QUERY (node) && parser->symbols != NULL && parser->symbols->query_node == node)
 	{
-	  node->info.query.correlation_level = parser->symbols->correlation_level;
+	  if (node->info.query.correlation_level == 1
+	      || (parser->symbols->correlation_level != 0
+		  && parser->symbols->correlation_level < node->info.query.correlation_level
+		  && node->info.query.is_subquery != PT_IS_UNION_SUBQUERY))
+	    {
+	      node->info.query.correlation_level = parser->symbols->correlation_level;
+	    }
 	}
 
       /* set as zero correlation-level; this uncorrelated subquery need to be executed at most one time */
