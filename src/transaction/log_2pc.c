@@ -48,6 +48,7 @@
 #include "memory_alloc.h"
 #include "object_representation.h"
 #include "page_buffer.h"
+#include "scope_exit.hpp"
 #include "slotted_page.h"
 #include "storage_common.h"
 #include "system_parameter.h"
@@ -651,6 +652,8 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
   LOG_RECTYPE complete_type;
   char new_state;
   bool has_xa_unsupported = false;
+  bool is_committed_outside_xa = false;
+  bool save_check_interrupt = true;
 #endif
 
   /* Start the first phase of 2PC. Prepare to commit or voting phase */
@@ -729,6 +732,26 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 			      execute_2pc_type == LOG_2PC_EXECUTE_FULL);
 
 #ifdef CCI_XA
+      /* A participant without XA prepare has been committed already: from here an interrupt or a kill, which may have
+       * come while its answer was waited for, must not turn the commit into an abort. With none, it still does. */
+      for (i = 0; *decision && !is_committed_outside_xa && i < tdes->coord->num_particps; i++)
+	{
+	  is_committed_outside_xa = participants[i].xa_unsupported;
+	}
+      if (is_committed_outside_xa)
+	{
+	  save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
+	}
+      // *INDENT-OFF*
+      scope_exit restore_check_interrupt ([thread_p, save_check_interrupt, is_committed_outside_xa] ()
+      {
+	if (is_committed_outside_xa)
+	  {
+	    (void) logtb_set_check_interrupt (thread_p, save_check_interrupt);
+	  }
+      });
+      // *INDENT-ON*
+
       new_state = (*decision) ? DBLINK_2PC_STATE_COMMIT : DBLINK_2PC_STATE_ABORT;
       /* P3: Crash after (2) before (4) UPDATE state - recovery: daemon ABORT then DELETE */
       FI_TEST (thread_p, FI_TEST_DBLINK_2PC_CRASH_BETWEEN_2_4, 0);
@@ -1973,6 +1996,15 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
       return tdes->state;
     }
 #endif /* SA_MODE */
+
+#if !defined (NDEBUG)
+  {
+    /* past the 60 s for which a DBLink coordinator sends again the abort of a prepare it got no answer for */
+    int hold_seconds = 80;
+
+    (void) FI_TEST_ARG (thread_p, FI_TEST_DBLINK_2PC_PREPARE_HOLD, &hold_seconds, FI_INIT_STATE);
+  }
+#endif /* !NDEBUG */
 
   /* Check that the global transaction id is unique, and take a prepared slot, in one scan of the table */
   error_code = log_2pc_reserve_prepared_slot (thread_p, tdes, gtrid);

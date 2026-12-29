@@ -74,6 +74,7 @@ static bool global_tran_in_flight_valid = false;
 
 static int global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, bool end_in_flight);
 static void global_tran_end_in_flight (void);
+static GLOBAL_TRAN_QUEUE_ENTRY global_tran_queue_remove (int i);
 
 /* *INDENT-OFF* */
 class dblink_2pc_daemon_context_manager:public cubthread::daemon_entry_manager
@@ -462,6 +463,31 @@ dblink_2pc_daemon_execute (cubthread::entry & thread_ref)
 	  return;
 	}
 
+      if (e.participant.prepare_unanswered && send_state == DBLINK_2PC_STATE_ABORT)
+	{
+	  INT64 now = log_get_clock_msec ();
+
+	  /* The prepare that got no answer may finish after this abort and leave the branch prepared, with nobody to
+	   * decide it. Keep the row, and send the abort again for a while. The commit path does not wait for that. */
+	  if (e.resend_until == 0)
+	    {
+	      e.resend_until = now + DBLINK_2PC_ABORT_RESEND_MSEC;
+	      dblink_2pc_completion_settle (e.completion);
+	      e.completion = NULL;
+	    }
+	  if (now < e.resend_until)
+	    {
+	      e.state = send_state;
+	      e.next_send_time = now + DBLINK_2PC_ABORT_RESEND_INTERVAL_MSEC;
+	      if (global_tran_queue_push (&e, true) != NO_ERROR)
+		{
+		  /* its row stays for the next restart */
+		  global_tran_end_in_flight ();
+		}
+	      continue;
+	    }
+	}
+
       global_tran_end_in_flight ();
 
       /* Delivered: the remote changes are visible now, so release the commit path before doing the
@@ -495,6 +521,9 @@ dblink_2pc_daemon_execute (cubthread::entry & thread_ref)
 int
 dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e)
 {
+  INT64 now = log_get_clock_msec ();
+  int i;
+
   pthread_mutex_lock (&global_tran_queue_mutex);
 
   if (global_tran_queue == NULL || e == NULL)
@@ -507,11 +536,18 @@ dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e)
   /* init state */
   e->state = DBLINK_2PC_STATE_EMPTY;
 
-  if (global_tran_queue_count > 0)
+  /* the first one that does not wait for its next_send_time */
+  for (i = 0; i < global_tran_queue_count; i++)
     {
-      *e = global_tran_queue[global_tran_queue_head];
-      global_tran_queue_head = (global_tran_queue_head + 1) % global_tran_queue_size;
-      global_tran_queue_count--;
+      if (global_tran_queue[(global_tran_queue_head + i) % global_tran_queue_size].next_send_time <= now)
+	{
+	  break;
+	}
+    }
+
+  if (i < global_tran_queue_count)
+    {
+      *e = global_tran_queue_remove (i);
 
       /* only the daemon dequeues, one entry at a time */
       assert (!global_tran_in_flight_valid);
@@ -595,6 +631,39 @@ global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, bool end_in_fligh
     }
 
   return NO_ERROR;
+}
+
+/*
+ * global_tran_queue_remove - Take the i-th entry from the head off the queue. Must be called with mutex held.
+ *
+ * return: the entry
+ */
+static GLOBAL_TRAN_QUEUE_ENTRY
+global_tran_queue_remove (int i)
+{
+  GLOBAL_TRAN_QUEUE_ENTRY removed;
+  int j;
+
+  assert (i >= 0 && i < global_tran_queue_count);
+
+  removed = global_tran_queue[(global_tran_queue_head + i) % global_tran_queue_size];
+  if (i == 0)
+    {
+      global_tran_queue_head = (global_tran_queue_head + 1) % global_tran_queue_size;
+    }
+  else
+    {
+      /* close the gap: the entries after it move one place towards the head */
+      for (j = i; j < global_tran_queue_count - 1; j++)
+	{
+	  global_tran_queue[(global_tran_queue_head + j) % global_tran_queue_size] =
+	    global_tran_queue[(global_tran_queue_head + j + 1) % global_tran_queue_size];
+	}
+      global_tran_queue_tail = (global_tran_queue_tail - 1 + global_tran_queue_size) % global_tran_queue_size;
+    }
+  global_tran_queue_count--;
+
+  return removed;
 }
 
 /*
@@ -717,7 +786,7 @@ dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
   LOG_TDES *tdes;
   bool in_queue = false, row_not_found = false;
   char what[MAX_LEN_CONNECTION_URL + 128];
-  int i, j, error;
+  int i, error;
 
   memset (&removed, 0, sizeof (removed));
 
@@ -745,18 +814,8 @@ dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
 	      continue;
 	    }
 
-	  removed = global_tran_queue[nth];
+	  removed = global_tran_queue_remove (i);
 	  in_queue = true;
-
-	  /* close the gap: the entries after it move one place towards the head */
-	  for (j = i; j < global_tran_queue_count - 1; j++)
-	    {
-	      global_tran_queue[(global_tran_queue_head + j) % global_tran_queue_size] =
-		global_tran_queue[(global_tran_queue_head + j + 1) % global_tran_queue_size];
-	    }
-	  global_tran_queue_tail = (global_tran_queue_tail - 1 + global_tran_queue_size) % global_tran_queue_size;
-	  global_tran_queue_count--;
-	  memset (&global_tran_queue[global_tran_queue_tail], 0, sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
 	  break;
 	}
     }

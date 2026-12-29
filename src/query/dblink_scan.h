@@ -101,6 +101,9 @@ struct dblink_conn_info
    * entries rebuilt from _db_global_tran during recovery lose this flag and
    * are guarded by the permanent-failure error-code check instead */
   bool xa_unsupported;
+  /* true if the coordinator gave up waiting for the answer to the XA prepare. The participant may still finish the
+   * prepare after an abort that found no branch, so the daemon sends the abort again for a while. In-memory only too */
+  bool prepare_unanswered;
   /* the _db_global_tran row of this participant (CCI_XA): set when the row is inserted, or read back from it.
    * Its update and delete find the row by it: (gtrid, conn_handle) does not name one row, since the row of an
    * earlier transaction with the same gtrid and connection handle number can still wait for its decision */
@@ -222,6 +225,7 @@ extern void dblink_dml_close (DBLINK_DML_STATE * state);
 /* how long the 2PC daemon waits for a participant to answer a decision, before it tries again later */
 #define DBLINK_DECISION_WAIT_MSEC	(30 * 1000)
 
+extern void dblink_limit_request (int conn_handle, int wait_msec);
 extern void dblink_cancel_request (int conn_handle, int wait_msec);
 extern bool dblink_end_cancelled_request (int conn_handle);
 

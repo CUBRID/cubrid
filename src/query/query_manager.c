@@ -127,6 +127,7 @@ struct qmgr_tran_entry
   bool is_dblink_request_cancelled;	/* the request was cancelled, under mutex too */
   bool is_dblink_unresponsive;	/* a cancelled request got no answer and its connection was given up: the rollback
 				 * of the other connections does not wait for long either. Cleared when they are ended */
+  bool is_dblink_killed;	/* the transaction was killed, under mutex too: no later request waits for long */
 };
 
 typedef struct qmgr_temp_file_list QMGR_TEMP_FILE_LIST;
@@ -779,6 +780,7 @@ qmgr_initialize_tran_entry (QMGR_TRAN_ENTRY * tran_entry_p)
   tran_entry_p->dblink_request_conn = -1;
   tran_entry_p->is_dblink_request_cancelled = false;
   tran_entry_p->is_dblink_unresponsive = false;
+  tran_entry_p->is_dblink_killed = false;
   pthread_mutex_init (&tran_entry_p->mutex, NULL);
 }
 
@@ -2682,8 +2684,9 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 
       if (tran_entry_p->dblink_entry != NULL)
 	{
-	  (void) dblink_end_tran (tran_entry_p->dblink_entry, true);
+	  dblink = tran_entry_p->dblink_entry;
 	  tran_entry_p->dblink_entry = NULL;
+	  (void) dblink_end_tran (dblink, true);
 	  tran_entry_p->is_dblink_unresponsive = false;
 	}
 
@@ -2702,7 +2705,12 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
    */
   if (tran_entry_p->dblink_entry != NULL && (is_abort || tran_entry_p->is_dblink_autocommit))
     {
-      int rc = dblink_end_tran (tran_entry_p->dblink_entry, is_abort);
+      /* off the list first: dblink_end_tran () frees the entries one by one, and its requests look at the list */
+      DBLINK_CONN_ENTRY *dblink = tran_entry_p->dblink_entry;
+      int rc;
+
+      tran_entry_p->dblink_entry = NULL;
+      rc = dblink_end_tran (dblink, is_abort);
 
       if (rc == ER_DBLINK_TRAN)
 	{
@@ -2716,7 +2724,6 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 	  er_log_debug (ARG_FILE_LINE, "dblink transaction is completed with some errors !\n");
 	}
 
-      tran_entry_p->dblink_entry = NULL;
       tran_entry_p->is_dblink_autocommit = true;
       tran_entry_p->is_dblink_unresponsive = false;
     }
@@ -2773,6 +2780,9 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
    * whoever is assigned the index next. */
   tran_entry_p->is_dblink_sink_aborted = false;
   tran_entry_p->is_dblink_unresponsive = false;
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  tran_entry_p->is_dblink_killed = false;
+  pthread_mutex_unlock (&tran_entry_p->mutex);
 
   /* if the transaction is committing, clear relative cache entries */
   if (tran_entry_p->modified_classes_p)
@@ -4368,6 +4378,7 @@ qmgr_dblink_add_conn_handle (THREAD_ENTRY * thread_p, int conn_handle, char *con
 
   dblink_conn_entry->conn_info.conn_handle = conn_handle;
   dblink_conn_entry->conn_info.xa_unsupported = false;
+  dblink_conn_entry->conn_info.prepare_unanswered = false;
   /* filled by the first phase insert or by a scan of _db_global_tran: until then NULL, so a use before that is
    * caught by the OID_ISNULL guard of find_row () */
   OID_SET_NULL (&dblink_conn_entry->conn_info.global_tran_oid);
@@ -4407,16 +4418,17 @@ qmgr_dblink_clear_conn_entry (THREAD_ENTRY * thread_p, bool is_commit)
 {
   int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+  DBLINK_CONN_ENTRY *dblink = tran_entry_p->dblink_entry;
   int rc = NO_ERROR;
 
   tran_entry_p->is_dblink_autocommit = true;
 
-  if (tran_entry_p->dblink_entry != NULL)
+  if (dblink != NULL)
     {
       /* End and disconnect remaining entries (typically non-participant SELECT-only
        * connections left after dblink_2pc_send_prepare removed participant entries). */
-      rc = dblink_end_tran (tran_entry_p->dblink_entry, !is_commit);
       tran_entry_p->dblink_entry = NULL;
+      rc = dblink_end_tran (dblink, !is_commit);
     }
   tran_entry_p->is_dblink_unresponsive = false;
 
@@ -4632,6 +4644,10 @@ qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p)
  * Note: A request to the remote waits for its answer without looking at the interrupt of the transaction, and
  *       the remote can keep it waiting for long (a row lock held by an in doubt transaction there, a participant
  *       that does not answer an XA prepare). qmgr_dblink_cancel_request () reads it to cancel that request.
+ *       A kill that came while no request was waiting limits the requests after it here, the rollback among them.
+ *       A connection given up takes the DML the transaction ran on it along, as the remote rolls back. The commit is
+ *       then refused, for the driver may open the connection again for the next statement without an error
+ *       (disconnectOnQueryTimeout).
  */
 void
 qmgr_dblink_set_request_conn (THREAD_ENTRY * thread_p, int conn_handle)
@@ -4651,9 +4667,18 @@ qmgr_dblink_set_request_conn (THREAD_ENTRY * thread_p, int conn_handle)
     {
       /* no answer came by the deadline of the cancel, and the driver closed the connection */
       tran_entry_p->is_dblink_unresponsive = true;
+      if (qmgr_dblink_conn_has_dml (thread_p, tran_entry_p->dblink_request_conn))
+	{
+	  tran_entry_p->is_dblink_sink_aborted = true;
+	}
     }
   tran_entry_p->is_dblink_request_cancelled = false;
   tran_entry_p->dblink_request_conn = conn_handle;
+  if (conn_handle >= 0 && tran_entry_p->is_dblink_killed)
+    {
+      tran_entry_p->is_dblink_request_cancelled = true;
+      dblink_limit_request (conn_handle, DBLINK_KILL_WAIT_MSEC);
+    }
   pthread_mutex_unlock (&tran_entry_p->mutex);
 }
 
@@ -4671,7 +4696,8 @@ qmgr_dblink_is_remote_unresponsive (THREAD_ENTRY * thread_p)
 }
 
 /*
- * qmgr_dblink_cancel_request () - cancel the DBLink request the transaction waits on, if any
+ * qmgr_dblink_cancel_request () - cancel the DBLink request the transaction waits on, if any; after a kill, limit
+ *				    the requests it sends later too
  *   return: void
  *   tran_index(in): the transaction that is interrupted or killed
  *   is_kill(in): the transaction is killed: its request waits less for the answer to the cancel
@@ -4693,6 +4719,10 @@ qmgr_dblink_cancel_request (int tran_index, bool is_kill)
 
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
   pthread_mutex_lock (&tran_entry_p->mutex);
+  if (is_kill)
+    {
+      tran_entry_p->is_dblink_killed = true;
+    }
   if (tran_entry_p->dblink_request_conn >= 0)
     {
       tran_entry_p->is_dblink_request_cancelled = true;
