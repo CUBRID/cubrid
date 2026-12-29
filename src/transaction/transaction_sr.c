@@ -697,8 +697,13 @@ xtran_server_2pc_attach_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 
   if (!is_current)
     {
-      /* is there work, or a row locked for update (no log record), that the rollback loses? */
+      bool is_dblink_autocommit;
+
+      /* is there work, or a row locked for update (no log record), that the rollback loses? A remote transaction
+       * kept open across statements (DBLINK_AUTO_COMMIT off) counts too: rows it locked for update by a DBLink
+       * SELECT ... FOR UPDATE are not seen here, and the rollback ends it. */
       has_work = (logtb_has_updated (thread_p) || lock_has_xlock (thread_p)
+		  || qmgr_dblink_get_conn_entry (thread_p, &is_dblink_autocommit) != NULL
 		  || log_2pc_is_tran_distributed (LOG_FIND_TDES (tran_index)));
 
       /* End the current transaction as ROLLBACK does: its DBLink connections too, and its DBLink participants get the
