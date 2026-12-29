@@ -38466,6 +38466,33 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	    {
 	      cnt += ret;
 	    }
+
+	  /* outer values that no predicate holds: the set or the JSON document that the scan reads, and a ROWNUM or
+	   * ORDERBY_NUM () bound that became the key limit of an index scan (pt_instnum_to_key_limit ()) */
+	  REGU_VARIABLE *scan_regus[2] = { NULL, NULL };
+
+	  if (spec->type == TARGET_SET)
+	    {
+	      scan_regus[0] = ACCESS_SPEC_SET_PTR (spec);
+	    }
+	  else if (spec->type == TARGET_JSON_TABLE)
+	    {
+	      scan_regus[0] = ACCESS_SPEC_JSON_TABLE_REGU_VAR (spec);
+	    }
+	  else if (spec->indexptr != NULL)
+	    {
+	      scan_regus[0] = spec->indexptr->key_info.key_limit_l;
+	      scan_regus[1] = spec->indexptr->key_info.key_limit_u;
+	    }
+	  for (i = 0; i < 2; i++)
+	    {
+	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) scan_regus[i], SQ_TYPE_REGU_VAR);
+	      if (ret == ER_FAILED)
+		{
+		  return ER_FAILED;
+		}
+	      cnt += ret;
+	    }
 	}
       if (xasl_src->scan_ptr)
 	{
@@ -38533,6 +38560,20 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	      cnt += ret;
 	    }
 	}
+      /* a ROWNUM or ORDERBY_NUM () condition can hold outer columns too. Those of a GROUPBY_NUM () condition are items
+       * of outptr_list, which the groups are made of */
+      ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->instnum_pred, SQ_TYPE_PRED);
+      if (ret == ER_FAILED)
+	{
+	  return ER_FAILED;
+	}
+      cnt += ret;
+      ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->ordbynum_pred, SQ_TYPE_PRED);
+      if (ret == ER_FAILED)
+	{
+	  return ER_FAILED;
+	}
+      cnt += ret;
       if (xasl_src->outptr_list)
 	{
 	  regu_var_list_p = xasl_src->outptr_list->valptrp;
