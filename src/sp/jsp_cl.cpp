@@ -577,7 +577,15 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 	    }
 
 	  MOP param_mop = db_get_object (&param_val);
+
+	  /* Read the dirty version, as the execution does. The statement's snapshot is built before
+	   * the wait for the lock on the procedure row, so it may not see a new argument row. A row
+	   * it does not see is marked deleted in the workspace. The execution then fails on it. */
+	  LC_FETCH_VERSION_TYPE read_fetch_instance_version = TM_TRAN_READ_FETCH_VERSION ();
+	  db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
 	  bool read_ok = (param_mop != NULL && db_get (param_mop, SP_ARG_ATTR_MODE, &mode_val) == NO_ERROR);
+	  db_set_read_fetch_instance_version (read_fetch_instance_version);
+
 	  db_value_clear (&param_val);
 	  if (!read_ok)
 	    {
