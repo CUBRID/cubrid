@@ -56,6 +56,10 @@
 #endif
 #if defined (SERVER_MODE)
 #include "adoption.hpp"
+#include "driver_session.hpp"
+
+/* a session idle for this long gives its thread's free memory back; not between the requests of a busy one */
+#define SESSION_TRIM_IDLE_SECS	5
 #endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -149,6 +153,9 @@ net_read_header_keep_con_on (SOCKET clt_sock_fd, MSG_HEADER * client_msg_header)
 {
   int ret_value = 0;
   int timeout = 0, remained_timeout = 0;
+#if defined (SERVER_MODE)
+  int idle_checks = 0;
+#endif
 
   if (as_info->con_status == CON_STATUS_IN_TRAN)
     {
@@ -196,6 +203,12 @@ net_read_header_keep_con_on (SOCKET clt_sock_fd, MSG_HEADER * client_msg_header)
 		  ret_value = -1;
 		  break;
 		}
+#if defined (SERVER_MODE)
+	      if (++idle_checks * DEFAULT_CHECK_INTERVAL == SESSION_TRIM_IDLE_SECS)
+		{
+		  cubconn::adoption::driver_session_thread_trim_idle ();
+		}
+#endif
 	    }
 	}
       else
@@ -223,8 +236,8 @@ net_read_int_keep_con_auto (SOCKET clt_sock_fd, MSG_HEADER * client_msg_header, 
     {
 #if defined (SERVER_MODE)
       /* a folded session has no restart to check for: a yield (srv_sock_fd is its wake descriptor) or the
-       * client ends the wait */
-      net_timeout_set (-1);
+       * client ends the wait. It gives its free memory back once when it stays idle, as a request worker does */
+      net_timeout_set (SESSION_TRIM_IDLE_SECS);
 #else
       net_timeout_set (DEFAULT_CHECK_INTERVAL);
 #endif
@@ -270,11 +283,16 @@ net_read_int_keep_con_auto (SOCKET clt_sock_fd, MSG_HEADER * client_msg_header, 
 	  /* if out-of-transaction state, check whether restart is needed */
 	  if (as_info->con_status == CON_STATUS_OUT_TRAN && is_net_timed_out ())
 	    {
+#if defined (SERVER_MODE)
+	      cubconn::adoption::driver_session_thread_trim_idle ();
+	      net_timeout_set (-1);
+#else
 	      if (restart_is_needed ())
 		{
 		  ret_value = -1;
 		  break;
 		}
+#endif
 
 	      if (as_info->reset_flag == TRUE)
 		{

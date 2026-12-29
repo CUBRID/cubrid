@@ -111,6 +111,7 @@ namespace cubconn
      * claimed); cleared between two sessions; retired when the thread ends. */
     cubthread::entry *driver_session_thread_begin (void);
     void driver_session_thread_reset (cubthread::entry *entry_p);
+    void driver_session_thread_trim_idle (void);
     void driver_session_thread_end (cubthread::entry *entry_p);
 
     /* session thread body on the thread's entry; owns client_fd and signs off via

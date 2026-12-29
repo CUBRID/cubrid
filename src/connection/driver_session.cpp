@@ -957,6 +957,13 @@ namespace cubconn
 #endif
     }
 
+    /* the session has been idle for a while: what worker_impl::wait_while_idle () gives back then */
+    void
+    driver_session_thread_trim_idle (void)
+    {
+      session_Entry_manager.trim_idle_context (cubthread::get_entry ());
+    }
+
     void
     driver_session_thread_end (cubthread::entry *entry_p)
     {

@@ -479,6 +479,8 @@ exit_server (const THREAD_ENTRY & thread_ref, bool aborted)
   if (outermost)
     {
       db_clear_private_heap (thread_p, 0);
+      /* no statement's account outlives the request (entry_manager::recycle_context ()) */
+      rtmem_heap_bind_account (thread_p->private_heap_id, NULL);
 #if defined (CUBRID_UNIT_TEST_ENABLED)
       bridge_request_end_heap_footprint (thread_p);
 #endif
