@@ -110,6 +110,7 @@ typedef enum
   FI_TEST_DBLINK_2PC_CRASH_BETWEEN_6_7 = 600004,	/* after (6) send decision, before (7) DELETE row */
   FI_TEST_DBLINK_2PC_PREPARE_LOCAL_FAIL = 600005,	/* PREPARE TO COMMIT fails locally after the participants prepared */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_ABORT_DELIVERY = 600006,	/* rollback of a prepared tran: abort logged, not delivered */
+  FI_TEST_DBLINK_2PC_ATTACH_HOLD = 600007,	/* hold an ATTACH between the rollback of the current tran and the attach */
 
   /* CONNECTION WORKER: each fires once per worker, the first time the worker reaches it after the code is set */
   FI_TEST_CONNECTION_WORKER_NEW_CLIENT_REGISTER_FAIL = 700000,	/* epoll registration of a new connection */

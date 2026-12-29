@@ -42,6 +42,7 @@
 #include "server_support.h"
 #include "session.h"
 #include "dbtype.h"
+#include "fault_injection.h"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info and thread_sleep
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -704,12 +705,22 @@ xtran_server_2pc_attach_global_tran (THREAD_ENTRY * thread_p, int gtrid)
        * SELECT ... FOR UPDATE are not seen here, and the rollback ends it. */
       has_work = (logtb_has_updated (thread_p) || lock_has_xlock (thread_p)
 		  || qmgr_dblink_get_conn_entry (thread_p, &is_dblink_autocommit) != NULL
+		  /* the rollback clears the mark that makes COMMIT refuse the lost remote work */
+		  || qmgr_dblink_is_sink_aborted (thread_p)
 		  || log_2pc_is_tran_distributed (LOG_FIND_TDES (tran_index)));
 
       /* End the current transaction as ROLLBACK does: its DBLink connections too, and its DBLink participants get the
        * decision. The attach would abort it in the transaction table (log_2pc_attach_client ()), where a participant
        * that does not answer stops every transaction from starting, and would leave its DBLink connections open. */
       (void) xtran_server_abort (thread_p);
+
+      if (FI_INSERTED (FI_TEST_DBLINK_2PC_ATTACH_HOLD))
+	{
+	  /* lets a test end the prepared transaction between the check and the attach */
+	  int hold_seconds = 5;
+
+	  (void) FI_TEST_ARG (thread_p, FI_TEST_DBLINK_2PC_ATTACH_HOLD, &hold_seconds, FI_INIT_STATE);
+	}
     }
 
   new_tran_index = log_2pc_attach_global_tran (thread_p, gtrid);
