@@ -554,6 +554,7 @@ valid options:\n\
 137 \t... and %1$lld more row(s) with other keys\n
 138 Not all foreign keys of the loaded tables were checked.\n
 139 Waiting for other transactions to check the foreign keys of %1$s.\n
+140 \ttable not fully checked: %1$s\n
 $set 13 MSGCAT_UTIL_SET_UNLOADDB
 41 cached-pages value is invalid.\n
 42 cached-page-size value is invalid.\n

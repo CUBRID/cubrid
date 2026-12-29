@@ -130,7 +130,7 @@ static int ldr_collect_fk_checks (const load_args &args, const std::string &clas
 				  std::vector<ldr_fk_check> &checks);
 static int ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated);
 static int ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &loaded_classes,
-				   bool &is_violated);
+				   bool &is_violated, std::vector<std::string> &unchecked_classes);
 static void ldr_report_unchecked_foreign_keys (const load_args &args, const std::vector<std::string> &loaded_classes);
 /* *INDENT-ON* */
 static void print_er_msg ();
@@ -628,6 +628,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
   int schema_file_start_line = 1, index_file_start_line = 1, trigger_file_start_line = 1;
   /* *INDENT-OFF* */
   std::vector<std::string> loaded_classes;
+  std::vector<std::string> unchecked_classes;
   /* *INDENT-ON* */
   bool fk_violated = false, fk_failed = false;
 
@@ -925,12 +926,19 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 	}
 
       if (!args.syntax_check && !args.no_fk_check
-	  && ldr_check_foreign_keys (args, loaded_classes, fk_violated) != NO_ERROR)
+	  && ldr_check_foreign_keys (args, loaded_classes, fk_violated, unchecked_classes) != NO_ERROR)
 	{
 	  /* print_er_msg () does not print a warning, such as the one for a table that was dropped after the load */
 	  fprintf (stderr, "%s\n", er_msg ());
 	  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
 						  LOADDB_MSG_FK_NOT_CHECKED));
+	  /* *INDENT-OFF* */
+	  for (const std::string &class_name : unchecked_classes)
+	    {
+	      print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+						LOADDB_MSG_FK_NOT_CHECKED_TABLE), class_name.c_str ());
+	    }
+	  /* *INDENT-ON* */
 	  util_log_write_errstr ("%s\n", db_error_string (3));
 	  /* the index and trigger files may be loaded next: do not keep the locks of the check for them. Abort only
 	   * after the error is printed, as it clears the error */
@@ -2738,6 +2746,7 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
  *    args(in):
  *    loaded_classes(in): the names of the classes, which may repeat
  *    is_violated(out): set when a foreign key is violated and its error is not ignored by the error control file
+ *    unchecked_classes(out): on an error, the classes whose check did not finish
  *
  * Note: on an error, the caller must abort the transaction once it has printed the error.
  *
@@ -2746,7 +2755,8 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
  *       tells the rows of this load from the others.
  */
 static int
-ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &loaded_classes, bool &is_violated)
+ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &loaded_classes, bool &is_violated,
+			std::vector<std::string> &unchecked_classes)
 {
   std::vector<std::pair<std::string, std::string>> checked;	/* table and foreign key */
   int au_save = 0;
@@ -2879,6 +2889,10 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
       error = ER_INTERRUPTED;
+    }
+  if (error != NO_ERROR)
+    {
+      unchecked_classes.assign (fk_classes.begin () + i, fk_classes.end ());
     }
   (void) tran_reset_wait_times (max_wait_msecs);
 
