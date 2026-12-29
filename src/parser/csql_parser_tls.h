@@ -47,4 +47,7 @@
 #define CSQL_PARSER_TLS
 #endif /* !SERVER_MODE */
 
+/* the messages of the rules that are open, for the error of the innermost one */
+#define CSQL_MSG_STACK_SIZE 1024
+
 #endif /* _CSQL_PARSER_TLS_H_ */

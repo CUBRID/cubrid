@@ -7952,6 +7952,12 @@ pt_make_regu_constant (PARSER_CONTEXT * parser, DB_VALUE * db_value, const DB_TY
 	      PT_ERRORc (parser, node, er_msg ());
 	    }
 
+	  if (!DB_IS_NULL (&regu->value.dbval) && DB_VALUE_DOMAIN_TYPE (&regu->value.dbval) == DB_TYPE_CHAR)
+	    {
+	      /* pad the value now: the pack would pad it in place and free the string that the orphan keeps */
+	      (void) pr_type_from_id (DB_TYPE_CHAR)->get_disk_size_of_value (&regu->value.dbval);
+	    }
+
 	  /* we need to register the dbvalue within the regu constant as an orphan that the parser should free later.
 	   * We can't free it until after the xasl has been packed. */
 	  pt_register_orphan_db_value (parser, &regu->value.dbval);
@@ -8895,6 +8901,12 @@ pt_decide_node_domain (REGU_VARIABLE * regu, const PT_NODE * node)
   /* CONNECT_BY_ROOT and QPRIOR carry their block in the third operand */
   const int n_value_operands = (arith->opcode == T_CONNECT_BY_ROOT || arith->opcode == T_QPRIOR) ? 2 : 3;
   REGU_VARIABLE *operand[3] = { arith->leftptr, arith->rightptr, arith->thirdptr };
+  if ((arith->opcode == T_ADD || arith->opcode == T_SUB || arith->opcode == T_MUL || arith->opcode == T_DIV
+       || arith->opcode == T_MOD) && (arith->leftptr == NULL || arith->rightptr == NULL))
+    {
+      /* an operand could not be made: the statement has its error already */
+      return;
+    }
   const bool collation_variable = arith->domain != NULL && TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (arith->domain))
     && TP_DOMAIN_COLLATION_FLAG (arith->domain) != TP_DOMAIN_COLL_NORMAL;
   if (arith->domain == NULL || (arith->pred != NULL && !collation_variable)
@@ -10718,6 +10730,7 @@ pt_make_regu_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
   XASL_NODE *xasl = NULL;
   REGU_VARIABLE *regu = NULL;
   PT_COLLECTED_CLASS_OIDS outer;
+  SYMBOL_INFO *outer_symbols = parser->symbols;
 
   if (statement == NULL || statement->node_type != PT_INSERT)
     {
@@ -10728,6 +10741,7 @@ pt_make_regu_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* Generate xasl for insert statement */
   pt_push_collected_class_oids (&outer);
   xasl = pt_to_insert_xasl (parser, statement);
+  parser->symbols = outer_symbols;	/* the insert has symbols of its own and leaves none */
   pt_pop_collected_class_oids (&outer);
   if (xasl == NULL)
     {
@@ -19760,6 +19774,15 @@ pt_to_outlist (PARSER_CONTEXT * parser, PT_NODE * node_list, SELUPD_LIST ** selu
 
 		  if (xasl->is_single_tuple)
 		    {
+		      if (value_list == NULL)
+			{
+			  /* a value of one column is read already where this subquery has more */
+			  if (!pt_has_error (parser))
+			    {
+			      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NOT_SINGLE_COL);
+			    }
+			  goto exit_on_error;
+			}
 		      regu->type = TYPE_CONSTANT;
 		      /* CBRD-27583: the value is the subquery's column; hidden columns come last */
 		      regu->domain =
@@ -20605,16 +20628,15 @@ pt_to_scan_proc_list (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * root)
   while (from)
     {
       xasl = ptqo_to_scan_proc (parser, NULL, NULL, from, NULL, NULL, NULL, NULL);
+      if (!xasl)
+	{
+	  return NULL;
+	}
 
       pt_to_pred_terms (parser, node->info.query.q.select.where, from->info.spec.id, &xasl->if_pred);
 
       pt_set_dptr (parser, node->info.query.q.select.where, xasl, from->info.spec.id);
       pt_set_dptr (parser, node->info.query.q.select.list, xasl, from->info.spec.id);
-
-      if (!xasl)
-	{
-	  return NULL;
-	}
 
       if (from->info.spec.path_entities)
 	{

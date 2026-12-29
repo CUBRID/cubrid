@@ -9090,7 +9090,7 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
   info.select_stack = pt_pointer_stack_push (parser, NULL, derived);
 
   /* set derived range variable */
-  range = parser_copy_tree (parser, info.from->info.spec.range_var);
+  range = (info.from != NULL) ? parser_copy_tree (parser, info.from->info.spec.range_var) : pt_name (parser, "av9088");
   if (range == NULL)
     {
       PT_INTERNAL_ERROR (parser, "parser_copy_tree");

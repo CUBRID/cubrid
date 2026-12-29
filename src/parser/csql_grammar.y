@@ -112,7 +112,7 @@ void csql_yyerror (const char *s);
  * so the TLS marker must be defined here for both copies */
 #include "csql_parser_tls.h"
 
-extern CSQL_PARSER_TLS int g_msg[1024];
+extern CSQL_PARSER_TLS int g_msg[CSQL_MSG_STACK_SIZE];
 extern CSQL_PARSER_TLS int msg_ptr;
 extern CSQL_PARSER_TLS int is_dblink_query_string;
 extern CSQL_PARSER_TLS int expecting_pl_lang_spec;
@@ -2956,7 +2956,8 @@ create_stmt
 				  {
 				    PT_NODE *expr = col->info.sort_spec.expr;
 				    PT_NODE *arg_list = expr->info.function.arg_list;
-				    if ((arg_list != NULL)
+				    if (expr->info.function.function_type == PT_GENERIC
+					&& (arg_list != NULL)
 					&& (arg_list->next == NULL)
 					&& (arg_list->node_type == PT_VALUE))
 				      {
@@ -10708,7 +10709,8 @@ attr_index_def
 			      {
 				PT_NODE *expr = col->info.sort_spec.expr;
 				PT_NODE *arg_list = expr->info.function.arg_list;
-				if ((arg_list != NULL)
+				if (expr->info.function.function_type == PT_GENERIC
+				    && (arg_list != NULL)
 				    && (arg_list->next == NULL)
 				    && (arg_list->node_type == PT_VALUE))
 				  {
@@ -23839,13 +23841,21 @@ _push_msg (int code, int line)
   /* line comes from the push_msg() macro and is only there to make the call site
    * identifiable in a debugger. */
   (void) line;
-  g_msg[msg_ptr++] = code;
+  /* a message past the last slot is only counted, so that each pop_msg () meets its push */
+  if (msg_ptr < CSQL_MSG_STACK_SIZE)
+    {
+      g_msg[msg_ptr] = code;
+    }
+  msg_ptr++;
 }
 
 void
 pop_msg ()
 {
-  msg_ptr--;
+  if (msg_ptr > 0)
+    {
+      msg_ptr--;
+    }
 }
 
 CSQL_PARSER_TLS int parser_function_code = PT_EMPTY;
@@ -24834,7 +24844,7 @@ parser_count_prefix_columns (PT_NODE * list, int * arg_count)
 	    {
 	      PT_NODE *expr = p->info.sort_spec.expr;
 	      PT_NODE *arg_list = expr->info.function.arg_list;
-	      if ((arg_list != NULL) && (arg_list->next == NULL)
+	      if (expr->info.function.function_type == PT_GENERIC && (arg_list != NULL) && (arg_list->next == NULL)
 		  && (arg_list->node_type == PT_VALUE))
 		{
 		  /* it might be a prefixed column */

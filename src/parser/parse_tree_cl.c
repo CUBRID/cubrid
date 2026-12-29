@@ -5354,6 +5354,13 @@ pt_gather_constraints (PARSER_CONTEXT * parser, PT_NODE * node)
 	      *constraint_list_p = parser_append_node (tmp, *constraint_list_p);
 	      break;
 
+	    case PT_CREATE_INDEX:
+	      tmp = next;
+	      *class_attr_list_p = next = tmp->next;
+	      tmp->next = NULL;
+	      *create_index_list_p = parser_append_node (tmp, *create_index_list_p);
+	      break;
+
 	    default:
 	      class_attr_list_p = &next->next;
 	      next = next->next;
@@ -19143,22 +19150,26 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 
       break;
     case PT_TYPE_JSON:
-      assert (p->info.value.data_value.str != NULL);
-      {
-	const char *json_text = (const char *) p->info.value.data_value.str->bytes;
-	const char *quote;
+      if (p->info.value.data_value.str == NULL)
+	{
+	  q = pt_append_nulstring (parser, q, "null");
+	}
+      else
+	{
+	  const char *json_text = (const char *) p->info.value.data_value.str->bytes;
+	  const char *quote;
 
-	/* not pt_append_quoted_string (): the json literal grammar takes a single string piece, so it must not split */
-	q = pt_append_nulstring (parser, q, "json \'");
-	while ((quote = strchr (json_text, '\'')) != NULL)
-	  {
-	    q = pt_append_bytes (parser, q, json_text, (int) (quote - json_text) + 1);
-	    q = pt_append_nulstring (parser, q, "\'");
-	    json_text = quote + 1;
-	  }
-	q = pt_append_nulstring (parser, q, json_text);
-	q = pt_append_nulstring (parser, q, "\'");
-      }
+	  /* not pt_append_quoted_string (): the json literal grammar takes a single string piece, so it must not split */
+	  q = pt_append_nulstring (parser, q, "json \'");
+	  while ((quote = strchr (json_text, '\'')) != NULL)
+	    {
+	      q = pt_append_bytes (parser, q, json_text, (int) (quote - json_text) + 1);
+	      q = pt_append_nulstring (parser, q, "\'");
+	      json_text = quote + 1;
+	    }
+	  q = pt_append_nulstring (parser, q, json_text);
+	  q = pt_append_nulstring (parser, q, "\'");
+	}
       break;
     default:
       q = pt_append_nulstring (parser, q, "-- Unknown value type --");
@@ -20615,8 +20626,8 @@ pt_get_assignment_lists (PARSER_CONTEXT * parser, PT_NODE ** select_names, PT_NO
 
       if (lhs->node_type == PT_NAME)
 	{
-	  /* allocate more space if needed */
-	  if (links_idx >= links_alloc)
+	  /* two links: allocate more space if needed */
+	  if (links_idx + 2 > links_alloc)
 	    {
 	      links_alloc += links_chunk;
 	      new_links = (PT_NODE **) db_private_realloc (NULL, links, links_alloc * sizeof (PT_NODE *));

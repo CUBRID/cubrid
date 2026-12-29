@@ -130,7 +130,7 @@ static void parser_yy_thread_start (void);
 
 #define IS_BLANK_CHAR(c)    (char_isspace2((c)))
 
-CSQL_PARSER_TLS int g_msg[1024];
+CSQL_PARSER_TLS int g_msg[CSQL_MSG_STACK_SIZE];
 CSQL_PARSER_TLS int msg_ptr;
 
 CSQL_PARSER_TLS int yybuffer_pos;
@@ -1876,7 +1876,7 @@ csql_yyerror_internal (const char *s, const int line, const int column)
           dummy->column_number = column;
         }
       PT_ERRORm (this_parser, dummy, MSGCAT_SET_PARSER_SYNTAX,
-		 g_msg[msg_ptr - 1]);
+		 g_msg[MIN (msg_ptr, CSQL_MSG_STACK_SIZE) - 1]);
       parser_free_tree (this_parser, dummy);
     }
   else

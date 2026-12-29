@@ -2385,7 +2385,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	    }
 	}
 
-      if (node->info.query.q.select.from != NULL && node->info.query.q.select.from->next == NULL)
+      if (node->info.query.q.select.from != NULL && node->info.query.q.select.from->next == NULL
+	  && PT_SPEC_IS_ENTITY (node->info.query.q.select.from))
 	{
 	  if (node->info.query.q.select.hint & PT_HINT_SELECT_RECORD_INFO)
 	    {
@@ -2602,6 +2603,12 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 				{
 				  star_attrs = pt_dblink_remove_invisible_attrs (parser, star_attrs);
 				}
+			    }
+			  if (star_attrs == NULL)
+			    {
+			      /* the star stands for no column */
+			      node->info.query.q.select.list = NULL;
+			      break;
 			    }
 			  resolved_attrs = parser_append_node (attr->next, star_attrs);
 
