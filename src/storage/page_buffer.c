@@ -900,6 +900,17 @@ static void pgbuf_fi_move_page (THREAD_ENTRY * thread_p, const VPID * req_vpid, 
 /* *INDENT-ON* */
 #endif /* !NDEBUG */
 
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* Pages whose reads from their volumes a unit test fails with ER_IO_READ (pgbuf_test_fail_reads_of_page). The first
+ * pgbuf_Test_failing_read_count entries are armed; each is written before the count that publishes it. */
+#define PGBUF_TEST_MAX_FAILING_READS 8
+static VPID pgbuf_Test_failing_reads[PGBUF_TEST_MAX_FAILING_READS];
+/* *INDENT-OFF* */
+static std::atomic<int> pgbuf_Test_failing_read_count (0);
+/* *INDENT-ON* */
+static bool pgbuf_test_read_fails (const VPID * vpid);
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+
 HFID *pgbuf_ordered_null_hfid = NULL;
 
 #if defined(CUBRID_DEBUG)
@@ -9567,18 +9578,26 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 	}
 #endif /* ENABLE_SYSTEMTAP */
 
-      if (dwb_read_page (thread_p, vpid, &bufptr->iopage_buffer->iopage, &success) != NO_ERROR)
+      bool read_failed = false;
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      /* A unit test fails this read as a medium error would; ER_IO_READ is set. */
+      read_failed = pgbuf_test_read_fails (vpid);
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+      if (!read_failed && dwb_read_page (thread_p, vpid, &bufptr->iopage_buffer->iopage, &success) != NO_ERROR)
 	{
 	  /* Should not happen */
 	  assert (false);
 	  return NULL;
 	}
-      else if (success == true)
+      /* A page the DWB did not copy is read from its volume. */
+      if (!read_failed && !success
+	  && fileio_read (thread_p, fileio_get_volume_descriptor (vpid->volid), &bufptr->iopage_buffer->iopage,
+			  vpid->pageid, IO_PAGESIZE) == NULL)
 	{
-	  /* Nothing to do, copied from DWB */
+	  read_failed = true;
 	}
-      else if (fileio_read (thread_p, fileio_get_volume_descriptor (vpid->volid), &bufptr->iopage_buffer->iopage,
-			    vpid->pageid, IO_PAGESIZE) == NULL)
+
+      if (read_failed)
 	{
 	  /* There was an error in reading the page. Clean the buffer... since it may have been corrupted */
 	  ASSERT_ERROR ();
@@ -16433,8 +16452,8 @@ pgbuf_flush_control_from_dirty_ratio (void)
 }
 
 /*
- * pgbuf_rv_flush_page () - Flush page during recovery. Some changes must be flushed immediately to provide
- *			    consistency, in case server crashes again during recovery.
+ * pgbuf_rv_flush_page () - Flush page during recovery and synchronize its volume. Some changes must be on disk before
+ *			    the next one to provide consistency, in case the system crashes again during recovery.
  *
  * return	 : Error code.
  * thread_p (in) : Thread entry.
@@ -16446,6 +16465,7 @@ pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   PAGE_PTR page_to_flush = NULL;
   VPID vpid_to_flush = VPID_INITIALIZER;
   LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  int error_code = NO_ERROR;
 
   assert (rcv->pgptr == NULL);
   assert (rcv->length == sizeof (VPID));
@@ -16464,19 +16484,20 @@ pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, &addr);
   pgbuf_set_dirty (thread_p, page_to_flush, DONT_FREE);
 
-  /* A volume with temporary purposes is not synchronized by checkpoints, so write the restored header (and not an
-   * earlier version that a background flush may be writing) and synchronize it here. A failure is only written to the
+  /* The rollback of a volume addition restores boot_Db_parm, then the link in the previous volume, and then removes the
+   * file. Each of them must be on disk before the next one (see dwb_synchronize), so write the restored page (and not an
+   * earlier version that a background flush may be writing) and synchronize its volume here. dwb_synchronize does not
+   * synchronize a volume with temporary purposes, whose pages are written without DWB. A failure is only written to the
    * error log and does not replace the error of the caller that is rolling back: an error from a recovery function
-   * while rolling back is not expected. */
+   * while rolling back is not expected, and it would not stop the removal of the file. */
   er_stack_push ();
-  if (pgbuf_flush_and_wait (thread_p, page_to_flush) == NO_ERROR)
+  error_code = pgbuf_flush_and_wait (thread_p, page_to_flush);
+  pgbuf_unfix (thread_p, page_to_flush);
+  if (error_code == NO_ERROR)
     {
-      pgbuf_unfix (thread_p, page_to_flush);
       (void) disk_sync_if_temporary_purpose (thread_p, vpid_to_flush.volid);
-    }
-  else
-    {
-      pgbuf_unfix (thread_p, page_to_flush);
+      (void) dwb_synchronize (thread_p, fileio_get_volume_descriptor (vpid_to_flush.volid),
+			      fileio_get_volume_label (vpid_to_flush.volid, PEEK));
     }
   er_stack_pop ();
 
@@ -19423,3 +19444,59 @@ bridge_pgbuf_get_oldest_unflush_lsa (PAGE_PTR pgptr)
   return lsa;
 }
 #endif /* CUBRID_UNIT_TEST_ENABLED && SERVER_MODE */
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/*
+ * pgbuf_test_fail_reads_of_page () - make every later read of the page from its volume fail with ER_IO_READ, as a
+ *				       medium error would, until pgbuf_test_clear_read_failures
+ *
+ * return    : void
+ * vpid (in) : page identifier
+ *
+ * Note: Only a fix that does not find the page in the buffer reads it; the test removes the page from the buffer
+ *	 first. Arm the pages before the threads that read them run.
+ */
+void
+pgbuf_test_fail_reads_of_page (const VPID * vpid)
+{
+  const int count = pgbuf_Test_failing_read_count.load (std::memory_order_relaxed);
+
+  assert (count < PGBUF_TEST_MAX_FAILING_READS);
+  pgbuf_Test_failing_reads[count] = *vpid;
+  pgbuf_Test_failing_read_count.store (count + 1, std::memory_order_release);
+}
+
+/*
+ * pgbuf_test_clear_read_failures () - let every page be read again
+ *
+ * return : void
+ */
+void
+pgbuf_test_clear_read_failures (void)
+{
+  pgbuf_Test_failing_read_count.store (0, std::memory_order_release);
+}
+
+/*
+ * pgbuf_test_read_fails () - whether a unit test fails the read of this page; sets ER_IO_READ when it does
+ *
+ * return    : true when the read fails
+ * vpid (in) : page identifier
+ */
+static bool
+pgbuf_test_read_fails (const VPID * vpid)
+{
+  const int count = pgbuf_Test_failing_read_count.load (std::memory_order_acquire);
+
+  for (int i = 0; i < count; i++)
+    {
+      if (VPID_EQ (&pgbuf_Test_failing_reads[i], vpid))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, vpid->pageid,
+		  fileio_get_volume_label (vpid->volid, PEEK));
+	  return true;
+	}
+    }
+  return false;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */

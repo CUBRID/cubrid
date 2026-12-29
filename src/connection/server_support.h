@@ -98,7 +98,14 @@ extern HA_SERVER_STATE css_ha_server_state (void);
 extern bool css_is_ha_repl_delayed (void);
 extern void css_set_ha_repl_delayed (void);
 extern void css_unset_ha_repl_delayed (void);
-extern int css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence);
+typedef enum
+{
+  CSS_HA_STATE_CHECK_OTHERS = 0,
+  CSS_HA_STATE_CHECK_REGISTER_CLIENT = 1,
+  CSS_HA_STATE_CHECK_UNREGISTER_CLIENT = 2
+} CSS_HA_STATE_CHECK_WHENCE;
+
+extern int css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, CSS_HA_STATE_CHECK_WHENCE whence);
 extern int css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE state, bool force, int timeout,
 				       bool heartbeat);
 extern int css_notify_ha_log_applier_state (THREAD_ENTRY * thread_p, HA_LOG_APPLIER_STATE state);
