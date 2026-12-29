@@ -21588,6 +21588,13 @@ qo_plan_is_orderby_skip_candidate (QO_PLAN * plan)
   statement = QO_ENV_PT_TREE (env);
   order_by = statement->info.query.order_by;
 
+  /* if we have group by, we do not skip the order by (see qo_top_plan_new ()) */
+  if (statement->info.query.q.select.group_by != NULL)
+    {
+      is_orderby_skip = false;
+      goto cleanup;
+    }
+
   if (plan->iscan_sort_list == NULL)
     {
       plan->iscan_sort_list = qo_plan_compute_iscan_sort_list (plan, NULL, &is_prefix, false);

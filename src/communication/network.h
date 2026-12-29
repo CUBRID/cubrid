@@ -366,6 +366,19 @@ enum net_server_request
 #define NET_CAP_HA_REPLICA              0x00000004
 #define NET_CAP_HA_IGNORE_REPL_DELAY	0x00000002
 
+/* What a CDC client library can do, sent last in NET_SERVER_CDC_START_SESSION (cubrid_log_send_configurations).
+ * LOB_IN_PIECES: it puts an Internal LOB value together from the CDC_LOB_PIECE items after the DML item that names
+ * it (pack code CDC_PACK_LOB), so the server never builds the value whole. */
+#define CDC_CLIENT_LOB_IN_PIECES	0x00000001
+
+/* The pack code of such a value in a DML item: | CDC_PACK_LOB | 0 CLOB, 1 BLOB (int) | logical length (int64, bits for
+ * BLOB) |. Its bytes follow in the CDC_LOB_PIECE items right after the DML item, in the order the item names them:
+ * | value index (int) | flags (int) | byte count (int) | bytes |, the flags below. */
+#define CDC_PACK_LOB			9
+#define CDC_LOB_PIECE_LAST		0x1	/* the value ends with this piece */
+#define CDC_LOB_PIECE_UNITS		0x2	/* the bytes are whole stored units (internal_lob_unit.hpp), not plain bytes */
+#define CDC_LOB_PIECE_ERROR		0x4	/* the value could not be read: no bytes, and the extraction fails */
+
 typedef enum
 {				/* Responses to a query */
   QUERY_END = 1,		/* Normal end of query */

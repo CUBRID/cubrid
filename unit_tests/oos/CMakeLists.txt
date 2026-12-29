@@ -99,6 +99,8 @@ set(SERVER_MODE_TESTS
   test_oos_server_crash_recovery
   test_oos_update_reuse_server
   test_pgbuf_conditional_latch_server
+  test_pgbuf_ordered_refix_server
+  test_pgbuf_oldest_unflush_lsa_server
 )
 
 foreach(test_name ${SERVER_MODE_TESTS})
@@ -509,11 +511,22 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
-# A page buffer test (CBRD-28379) that reuses the in-process server boot and the unittestdb fixture of the OOS tests.
+# Page buffer tests (CBRD-28379, CBRD-28573) that reuse the in-process server boot and the unittestdb fixture of the
+# OOS tests.
 add_test(NAME test_pgbuf_conditional_latch_server COMMAND test_pgbuf_conditional_latch_server)
+add_test(NAME test_pgbuf_ordered_refix_server COMMAND test_pgbuf_ordered_refix_server)
 set_tests_properties(
-  test_pgbuf_conditional_latch_server
+  test_pgbuf_conditional_latch_server test_pgbuf_ordered_refix_server
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# Another page buffer test (CBRD-28528). The double write buffer is off, so that a page flush writes the volume itself
+# and the test can make that write fail.
+add_test(NAME test_pgbuf_oldest_unflush_lsa_server COMMAND test_pgbuf_oldest_unflush_lsa_server)
+set_tests_properties(
+  test_pgbuf_oldest_unflush_lsa_server
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_DOUBLE_WRITE_BUFFER_SIZE=0"
 )
 
 # A transaction older than a heap DROP must not write a heap that reuses the dropped file, or vacuum skips its
@@ -540,6 +553,7 @@ string(CONCAT oos_real_vacuum_latch_timeout_filter
   "OosRealVacuumHeaderHeld.RelocatedRowOosReclaimedAfterHeaderLookupFailure:"
   "OosRealVacuumHeaderHeld.UnrelatedHeapVacuumedWhileHeaderLookupKeepsFailing:"
   "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHeaderLookupKeepsFailing:"
+  "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHomePageFixTimesOut:"
   "OosRealVacuumHeaderHeld.LiveOosRowInsidVacuumDoesNotWaitForHeldHeapHeader"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout
@@ -547,6 +561,7 @@ add_test(NAME test_oos_real_vacuum_latch_timeout
 )
 string(CONCAT oos_real_vacuum_latch_timeout_retry_filter
   "OosRealVacuumHeaderHeld.FailingHeapCostsOneLookupPerRun:"
+  "OosRealVacuumHeaderHeld.SkippedPageIsVacuumedWhileHeaderLookupOfAnotherHeapKeepsFailing:"
   "OosRealVacuumHeaderHeld.ShortFailureLeavesTheBlockToARunOneSecondLater"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout_retry
