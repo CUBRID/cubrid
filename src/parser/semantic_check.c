@@ -4881,6 +4881,45 @@ pt_evaluate_default_once (PARSER_CONTEXT * parser, PT_NODE * data_default)
 }
 
 /*
+ * pt_bind_default_row_count () - parser_walk_tree post function: replace ROW_COUNT () in a DEFAULT written without
+ *	parentheses with its current value
+ *   return: the value node, or node itself if it is not ROW_COUNT () or on error
+ *   parser(in): parser context
+ *   node(in): a node of the DEFAULT expression
+ *   arg(in): unused
+ *   continue_walk(in/out): PT_STOP_WALK on error
+ *
+ * Constant folding leaves ROW_COUNT (), as each execution of a statement reads its own.  Such a DEFAULT stands for its
+ * value when the DDL runs.
+ */
+static PT_NODE *
+pt_bind_default_row_count (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE *value_node;
+
+  if (node == NULL || !PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_ROW_COUNT))
+    {
+      return node;
+    }
+
+  value_node = pt_make_integer_value (parser, pt_get_row_count ());
+  if (value_node == NULL)
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  value_node->line_number = node->line_number;
+  value_node->column_number = node->column_number;
+  value_node->next = node->next;
+  node->next = NULL;
+  parser_free_tree (parser, node);
+
+  return value_node;
+}
+
+/*
  * pt_bind_default_session_variable () - parser_walk_tree post function: replace a session variable read in a
  *	DEFAULT with its current value
  *   return: the value node, or node itself if it is not a session variable read or on error
@@ -5056,6 +5095,13 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_
 	    {
 	      PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_REQUIRES_PARENS,
 			  pt_default_expr_unclassified_name (parser, node_ptr));
+	      goto end;
+	    }
+
+	  default_value = parser_walk_tree (parser, default_value, NULL, NULL, pt_bind_default_row_count, NULL);
+	  data_default->info.data_default.default_value = default_value;
+	  if (pt_has_error (parser))
+	    {
 	      goto end;
 	    }
 	  column_rules = false;
@@ -14184,8 +14230,8 @@ pt_dblink_dml_translate_subq (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE *
  * Note: A value bound from the source row has no place in the row unless the source SELECT selects it. Each
  *   such value is copied to the end of the select list as a hidden column, after name resolution and the
  *   semantic check, so no position, DISTINCT or single value check sees it. A local INSERT ... ON DUPLICATE KEY
- *   UPDATE adds the columns its values refer to after these checks too, at XASL generation
- *   (pt_append_assignment_references). The copies are hidden here because num_vals is counted from the visible
+ *   UPDATE adds the columns its values refer to after these checks too, before view translation
+ *   (mq_carry_odku_source_refs). The copies are hidden here because num_vals is counted from the visible
  *   columns. The copy and the value in the clause are
  *   marked (is_dblink_odku_value): XASL generation binds the value in the clause and finds the copies in the
  *   row by the mark.

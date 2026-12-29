@@ -1633,13 +1633,17 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1471 EXECUTE authorization failure on %1$s '%2$s'.
 
-1472 Session memory %1$dM exceeded APPL_SERVER_MAX_SIZE_HARD_LIMIT %2$dM; the statement was stopped and the transaction was rolled back.
+1472 Vacuum is late: its buffer of log blocks is full, and more blocks wait in memory. No block is lost.
 
-1473 Server memory usage %1$dM has reached max_server_memory_size %2$dM; only DBA connections and statements are accepted.
+1473 Vacuum stopped taking new log blocks at block %1$lld: out of memory. Archive logs pile up until the server restarts. Restart it with the TDE key file (_keys) in place; vacuum then processes those blocks.
 
-1474 The statement (hash %1$s) is refused: it ended the server %2$d times. Remove its lines from '%3$s' and restart the server to allow it again.
+1474 Session memory %1$dM exceeded APPL_SERVER_MAX_SIZE_HARD_LIMIT %2$dM; the statement was stopped and the transaction was rolled back.
 
-1475 Last Error
+1475 Server memory usage %1$dM has reached max_server_memory_size %2$dM; only DBA connections and statements are accepted.
+
+1476 The statement (hash %1$s) is refused: it ended the server %2$d times. Remove its lines from '%3$s' and restart the server to allow it again.
+
+1477 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -2262,6 +2266,7 @@ $set 9 MSGCAT_SET_PARSER_RUNTIME
 81 '%1$s' is an 'auto_increment' object, which is not allowed to be altered as a serial.
 82 Invalid JSON: '%1$s'.
 83 Vclass %1$s is not updatable. Please check if any of its related classes are marked as REUSE_OID.
+84 Column %1$s cannot be updated: it is an expression of a view that is not merged into the statement (e.g. a view with LIMIT or ROWNUM).
 
 $set 11 MSGCAT_SET_AUTHORIZATION
 1 *** invalid cache ***

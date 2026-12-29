@@ -1631,13 +1631,17 @@ $ LOADDB
 
 1471 %1$s '%2$s'에 대한 EXECUTE 권한이 없습니다.
 
-1472 세션 메모리 %1$dM 이 APPL_SERVER_MAX_SIZE_HARD_LIMIT %2$dM 을 넘어 문장을 멈추고 트랜잭션을 롤백했습니다.
+1472 vacuum이 밀려 로그 block 버퍼가 가득 찼습니다. 이후 block은 메모리에 보관하며 유실되지 않습니다.
 
-1473 서버 메모리 사용량 %1$dM 이 max_server_memory_size %2$dM 에 닿아 DBA 의 접속과 문장만 받습니다.
+1473 메모리 부족으로 로그 block %1$lld부터 vacuum이 멈췄습니다. 재시작 전까지 보관 로그가 쌓입니다. TDE 키 파일 (_keys)이 있는 상태로 재시작하면 처리됩니다.
 
-1474 이 문장(해시 %1$s)은 서버를 %2$d번 종료시켜 거부됩니다. 다시 허용하려면 '%3$s'에서 그 줄을 지우고 서버를 재시작하십시오.
+1474 세션 메모리 %1$dM 이 APPL_SERVER_MAX_SIZE_HARD_LIMIT %2$dM 을 넘어 문장을 멈추고 트랜잭션을 롤백했습니다.
 
-1475 마지막 에러
+1475 서버 메모리 사용량 %1$dM 이 max_server_memory_size %2$dM 에 닿아 DBA 의 접속과 문장만 받습니다.
+
+1476 이 문장(해시 %1$s)은 서버를 %2$d번 종료시켜 거부됩니다. 다시 허용하려면 '%3$s'에서 그 줄을 지우고 서버를 재시작하십시오.
+
+1477 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -2260,6 +2264,7 @@ $set 9 MSGCAT_SET_PARSER_RUNTIME
 81 '%1$s'은 auto_increment 객체로서 serial 객체처럼 변경할 수 없습니다.
 82 유효하지 않은 JSON: '%1$s'.
 83 Vclass %1$s is not updatable. Please check if any of its related classes are marked as REUSE_OID.
+84 컬럼 %1$s 은(는) 문장에 병합되지 않는 뷰(예: LIMIT 또는 ROWNUM 이 있는 뷰)의 식이므로 갱신할 수 없습니다.
 
 $set 11 MSGCAT_SET_AUTHORIZATION
 1 *** 잘못된 캐시 ***
