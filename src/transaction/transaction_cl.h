@@ -74,6 +74,7 @@ extern int tran_reset_wait_times (int wait_in_msecs);
 extern int tran_reset_isolation (TRAN_ISOLATION isolation, bool async_ws);
 extern int tran_flush_to_commit (void);
 extern int tran_commit (bool retain_lock);
+extern int tran_commit_within_statement (bool * is_committed);
 extern int tran_abort (void);
 extern int tran_unilaterally_abort (void);
 extern int tran_abort_only_client (bool is_server_down);

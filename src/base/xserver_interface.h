@@ -142,6 +142,7 @@ extern int xtde_get_mk_info (THREAD_ENTRY * thread_p, int *mk_index, time_t * cr
 extern int xtde_change_mk_without_flock (THREAD_ENTRY * thread_p, const int mk_index);
 
 extern TRAN_STATE xtran_server_commit (THREAD_ENTRY * thrd, bool retain_lock);
+extern TRAN_STATE xtran_server_commit_within_statement (THREAD_ENTRY * thrd, bool * is_interrupted);
 extern TRAN_STATE xtran_server_abort (THREAD_ENTRY * thrd);
 extern int xtran_server_start_topop (THREAD_ENTRY * thread_p, LOG_LSA * topop_lsa);
 extern TRAN_STATE xtran_server_end_topop (THREAD_ENTRY * thread_p, LOG_RESULT_TOPOP result, LOG_LSA * topop_lsa);

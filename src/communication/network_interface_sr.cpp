@@ -3880,6 +3880,58 @@ stde_change_mk_on_server (THREAD_ENTRY *thread_p, unsigned int rid, char *reques
 }
 
 /*
+ * stran_server_commit_unpack - unpack the request of a commit and do what comes before the commit
+ *
+ * return: false if the request is broken; the client has its answer then
+ *
+ *   thrd(in):
+ *   rid(in):
+ *   request(in):
+ *   reqlen(in):
+ *   retain_lock(out):
+ */
+static bool
+stran_server_commit_unpack (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen, bool *retain_lock)
+{
+  int xretain_lock;
+  char *ptr;
+  int row_count = DB_ROW_COUNT_NOT_SET;
+  int n_query_ids = 0, i = 0;
+  QUERY_ID query_id;
+
+  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 3))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return false;
+    }
+
+  ptr = or_unpack_int (request, &xretain_lock);
+  ptr = or_unpack_int (ptr, &row_count);
+
+  /* First end deferred queries */
+  ptr = or_unpack_int (ptr, &n_query_ids);
+  if (!net_check_request_count (request, reqlen, ptr, n_query_ids, INT_MAX, OR_PTR_SIZE, PTR_ALIGNMENT))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return false;
+    }
+  for (i = 0; i < n_query_ids; i++)
+    {
+      ptr = or_unpack_ptr (ptr, &query_id);
+      if (query_id > 0)
+	{
+	  (void) xqmgr_end_query (thread_p, query_id);
+	}
+    }
+
+  *retain_lock = (bool) xretain_lock;
+
+  /* set row count */
+  xsession_set_row_count (thread_p, row_count);
+  return true;
+}
+
+/*
  * stran_server_commit -
  *
  * return:
@@ -3895,49 +3947,63 @@ void
 stran_server_commit (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   TRAN_STATE state;
-  int xretain_lock;
   bool retain_lock, should_conn_reset = false;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
-  int row_count = DB_ROW_COUNT_NOT_SET;
-  int n_query_ids = 0, i = 0;
-  QUERY_ID query_id;
 
-  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 3))
+  if (!stran_server_commit_unpack (thread_p, rid, request, reqlen, &retain_lock))
     {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
-
-  ptr = or_unpack_int (request, &xretain_lock);
-  ptr = or_unpack_int (ptr, &row_count);
-
-  /* First end deferred queries */
-  ptr = or_unpack_int (ptr, &n_query_ids);
-  if (!net_check_request_count (request, reqlen, ptr, n_query_ids, INT_MAX, OR_PTR_SIZE, PTR_ALIGNMENT))
-    {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
-  for (i = 0; i < n_query_ids; i++)
-    {
-      ptr = or_unpack_ptr (ptr, &query_id);
-      if (query_id > 0)
-	{
-	  (void) xqmgr_end_query (thread_p, query_id);
-	}
-    }
-
-  retain_lock = (bool) xretain_lock;
-
-  /* set row count */
-  xsession_set_row_count (thread_p, row_count);
 
   state = stran_server_commit_internal (thread_p, rid, retain_lock, &should_conn_reset);
 
   ptr = or_pack_int (reply, (int) state);
   ptr = or_pack_int (ptr, (int) should_conn_reset);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
+ * stran_server_commit_within_statement - commit the transaction of a statement that goes on
+ *
+ * return:
+ *
+ *   thrd(in):
+ *   rid(in):
+ *   request(in):
+ *   reqlen(in):
+ *
+ * NOTE: xtran_server_commit_within_statement (). The transaction may be committed and the statement cancelled: the
+ *       reply has both.
+ */
+void
+stran_server_commit_within_statement (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  TRAN_STATE state;
+  bool retain_lock, has_updated;
+  bool is_interrupted = false;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+
+  if (!stran_server_commit_unpack (thread_p, rid, request, reqlen, &retain_lock))
+    {
+      return;
+    }
+  assert (!retain_lock);
+
+  has_updated = logtb_has_updated (thread_p);
+  state = xtran_server_commit_within_statement (thread_p, &is_interrupted);
+  if (state != TRAN_UNACTIVE_COMMITTED && state != TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS)
+    {
+      (void) return_error_to_client_internal (thread_p, rid, state == TRAN_UNACTIVE_ABORTED
+					      || state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS);
+    }
+
+  ptr = or_pack_int (reply, (int) state);
+  ptr = or_pack_int (ptr, (int) xtran_should_connection_reset (thread_p, has_updated));
+  ptr = or_pack_int (ptr, (int) is_interrupted);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 

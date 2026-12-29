@@ -203,6 +203,54 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
 }
 
 /*
+ * xtran_server_commit_within_statement - commit the current transaction inside a statement that goes on in the next one
+ *
+ * return: state of operation
+ *
+ *   is_interrupted(out): the statement was cancelled: it has to end, whether the transaction is committed or not
+ *
+ * NOTE: The end of a transaction is taken for the end of its statement: it forgets a cancel that nobody has read, and
+ *       the text and the start time that tranlist shows. Here they stay with the statement (logtb_clear_tdes ()). A
+ *       cancel that comes before the end of the commit is answered here; a later one is found by the next request.
+ *       The commit does not wait for its log on the disk (log_change_tran_as_completed ()): the commit that ends the
+ *       statement does, and the log goes there in order.
+ */
+TRAN_STATE
+xtran_server_commit_within_statement (THREAD_ENTRY * thread_p, bool * is_interrupted)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  TRAN_STATE state;
+  bool continue_checking = true;
+
+  *is_interrupted = false;
+  if (tdes == NULL)
+    {
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1,
+	      LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+      return TRAN_UNACTIVE_UNKNOWN;
+    }
+
+  if (logtb_is_interrupted (thread_p, true, &continue_checking))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+      *is_interrupted = true;
+      return tdes->state;
+    }
+
+  tdes->is_statement_going_on = true;
+  state = xtran_server_commit (thread_p, false);
+  tdes->is_statement_going_on = false;
+
+  if ((state == TRAN_UNACTIVE_COMMITTED || state == TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS)
+      && logtb_is_interrupted (thread_p, true, &continue_checking))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+      *is_interrupted = true;
+    }
+  return state;
+}
+
+/*
  * xtran_server_abort - Abort the current transaction
  *
  * return: state of operation

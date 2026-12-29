@@ -2986,21 +2986,21 @@ log_supplement_statement (int ddl_type, int objtype, OID * classoid, OID * objoi
   return ER_NOT_IN_STANDALONE;
 }
 
+#if defined(CS_MODE)
 /*
- * tran_server_commit -
+ * tran_request_commit - send a commit to the server
  *
  * return:
  *
+ *   request_id(in): NET_SERVER_TM_SERVER_COMMIT or NET_SERVER_TM_SERVER_COMMIT_WITHIN_STATEMENT
  *   retain_lock(in):
- *
- * NOTE:
+ *   is_interrupted(out): of NET_SERVER_TM_SERVER_COMMIT_WITHIN_STATEMENT, whose reply has it
  */
-TRAN_STATE
-tran_server_commit (bool retain_lock)
+static TRAN_STATE
+tran_request_commit (int request_id, bool retain_lock, bool * is_interrupted)
 {
-#if defined(CS_MODE)
   TRAN_STATE tran_state = TRAN_UNACTIVE_UNKNOWN;
-  int req_error, tran_state_int, should_conn_reset;
+  int req_error, tran_state_int, should_conn_reset, interrupted;
   int i = 0;
   char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE	/* retain_lock */
@@ -3010,8 +3010,9 @@ tran_server_commit (bool retain_lock)
 		  + MAX_ALIGNMENT	/* aligmnent */
     )a_request;
   char *request;
-  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
   char *reply;
+  int reply_size = (request_id == NET_SERVER_TM_SERVER_COMMIT) ? OR_INT_SIZE * 2 : OR_INT_SIZE * 3;
   int row_count = 0;
 
   request = OR_ALIGNED_BUF_START (a_request);
@@ -3033,8 +3034,7 @@ tran_server_commit (bool retain_lock)
   assert (CAST_BUFLEN (ptr - request) <= (int) OR_ALIGNED_BUF_SIZE (a_request));
 
   req_error =
-    net_client_request (NET_SERVER_TM_SERVER_COMMIT, request, CAST_BUFLEN (ptr - request), reply,
-			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+    net_client_request (request_id, request, CAST_BUFLEN (ptr - request), reply, reply_size, NULL, 0, NULL, 0);
   if (!req_error)
     {
       ptr = or_unpack_int (reply, &tran_state_int);
@@ -3049,11 +3049,33 @@ tran_server_commit (bool retain_lock)
 	  db_Connect_status = DB_CONNECTION_STATUS_RESET;
 	  er_log_debug (ARG_FILE_LINE, "tran_server_commit: DB_CONNECTION_STATUS_RESET\n");
 	}
+      if (is_interrupted != NULL)
+	{
+	  ptr = or_unpack_int (ptr, &interrupted);
+	  *is_interrupted = (interrupted != 0);
+	}
     }
 
   net_cleanup_client_queues ();
 
   return tran_state;
+}
+#endif /* CS_MODE */
+
+/*
+ * tran_server_commit -
+ *
+ * return:
+ *
+ *   retain_lock(in):
+ *
+ * NOTE:
+ */
+TRAN_STATE
+tran_server_commit (bool retain_lock)
+{
+#if defined(CS_MODE)
+  return tran_request_commit (NET_SERVER_TM_SERVER_COMMIT, retain_lock, NULL);
 #else /* CS_MODE */
   TRAN_STATE tran_state = TRAN_UNACTIVE_UNKNOWN;
 
@@ -3065,6 +3087,38 @@ tran_server_commit (bool retain_lock)
 
   return tran_state;
 #endif /* !CS_MODE */
+}
+
+/*
+ * tran_server_commit_within_statement - commit the transaction of a statement that goes on
+ *
+ * return:
+ *
+ *   is_interrupted(out): the statement was cancelled and has to end; the transaction may be committed all the same
+ *
+ * NOTE: xtran_server_commit_within_statement ()
+ */
+TRAN_STATE
+tran_server_commit_within_statement (bool * is_interrupted)
+{
+  TRAN_STATE tran_state;
+
+  *is_interrupted = false;
+#if defined(CS_MODE)
+  tran_state = tran_request_commit (NET_SERVER_TM_SERVER_COMMIT_WITHIN_STATEMENT, false, is_interrupted);
+  if (*is_interrupted)
+    {
+      /* a committed transaction sends no error */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+    }
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  tran_state = xtran_server_commit_within_statement (thread_p, is_interrupted);
+
+  exit_server (*thread_p);
+#endif /* !CS_MODE */
+  return tran_state;
 }
 
 /*

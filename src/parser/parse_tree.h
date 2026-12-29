@@ -3445,6 +3445,7 @@ struct pt_update_stats_info
   bool commit_each_class;	/* the statement commits when it is done with each class: it runs in auto commit
 				 * (db_set_statement_auto_commit ()) */
   bool is_replicated;		/* the replication log is written before the end (do_end_updated_class ()) */
+  bool is_partly_committed;	/* the statement has committed some of its classes (do_end_updated_class ()) */
 };
 
 /* GET STATISTICS INFO */

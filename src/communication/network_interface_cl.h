@@ -243,6 +243,7 @@ extern int log_drop_lob_locator (const char *locator);
 #endif // CS_MODE
 
 extern TRAN_STATE tran_server_commit (bool retain_lock);
+extern TRAN_STATE tran_server_commit_within_statement (bool * is_interrupted);
 extern TRAN_STATE tran_server_abort (void);
 #ifdef __cplusplus
 extern "C"

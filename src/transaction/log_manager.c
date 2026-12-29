@@ -5415,7 +5415,17 @@ static void
 log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted, LOG_LSA * lsa,
 			      bool holds_locks)
 {
-  if (iscommitted == LOG_COMMIT)
+  if (iscommitted == LOG_COMMIT && tdes->is_statement_going_on)
+    {
+      /* the commit that ends the statement waits for the log of every commit inside it, too */
+      tdes->state = TRAN_UNACTIVE_COMMITTED;
+
+      log_Stat.commit_count++;
+#if defined (SERVER_MODE)
+      log_wakeup_log_flush_daemon ();
+#endif /* SERVER_MODE */
+    }
+  else if (iscommitted == LOG_COMMIT)
     {
       tdes->state = TRAN_UNACTIVE_COMMITTED;
 

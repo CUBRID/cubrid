@@ -340,7 +340,10 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC) \
   \
   /* the content of small internal LOB values named by their locators, with no stream */ \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_READ)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_READ) \
+  \
+  /* a commit inside a statement that goes on, appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_TM_SERVER_COMMIT_WITHIN_STATEMENT)
 
 enum net_server_request
 {

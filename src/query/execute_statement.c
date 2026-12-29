@@ -5404,9 +5404,9 @@ end:
 }
 
 /*
- * do_end_updated_class () - end the work of an auto-commit UPDATE STATISTICS on one of its classes: write its
- *                           replication log and commit it (PT_UPDATE_STATS_INFO.commit_each_class)
- *   return: Error code
+ * do_end_updated_class () - end the work of an auto-commit UPDATE STATISTICS on one of its classes: commit it, with its
+ *                           replication log if the statement names the class (PT_UPDATE_STATS_INFO.commit_each_class)
+ *   return: Error code; ER_INTERRUPTED if the statement was cancelled
  *   parser(in): Parser context
  *   statement(in): Parse tree of the statement
  *   class_mop(in): the class, whose statistics and histograms are updated
@@ -5415,18 +5415,19 @@ end:
  * NOTE: a statement over many classes holds the lock of every class it has updated, and the MVCCID its first histogram
  *       row took, until it ends: DDL on those classes and the requests behind it wait, and vacuum keeps every row
  *       deleted since. An auto-commit statement has nothing to undo by keeping them.
- *       The replication log is written with the first commit, too. A log of the whole statement at its end would be
- *       missing when the statement fails after some commits, and would come after the DROP of another session on a class
- *       that is already committed. A statement over a list writes a log for each class. ON ALL CLASSES names no class and
- *       writes its own text once: no statement can name a system class (au_check_class_authorization ()).
+ *       A statement over a list writes a replication log for each class, with the commit of the class. One log of the
+ *       whole statement at its end would come after the DROP of another session on a class that is already committed.
+ *       ON ALL CLASSES names no class (no statement can name a system class, au_check_class_authorization ()): its own
+ *       text is logged once, at its end as for any statement, so that a replica reads the rows that came while it ran.
  */
 int
 do_end_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP class_mop, bool is_last)
 {
-  bool need_repl = !HA_DISABLED () && log_does_allow_replication ();
+  bool is_list = (statement->info.update_stats.all_classes == 0);
+  bool is_committed;
   int error = NO_ERROR;
 
-  if (need_repl)
+  if (is_list && !HA_DISABLED () && log_does_allow_replication ())
     {
       /* as at the end of a statement (do_statement ()): the rows go to the server while their logs are suppressed */
       error = locator_all_flush ();
@@ -5436,20 +5437,54 @@ do_end_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP class_mo
 	}
       if (error == NO_ERROR)
 	{
-	  error = (statement->info.update_stats.all_classes > 0) ? do_replicate_statement (parser, statement)
-	    : do_replicate_updated_class (parser, statement, class_mop);
+	  error = do_replicate_updated_class (parser, statement, class_mop);
 	  statement->info.update_stats.is_replicated = true;
 	}
     }
   if (error == NO_ERROR && !is_last)
     {
-      error = tran_commit (false);
+      error = tran_commit_within_statement (&is_committed);
+      if (is_committed)
+	{
+	  statement->info.update_stats.is_partly_committed = true;
+	}
     }
   if (error == NO_ERROR && !HA_DISABLED ())
     {
       error = db_set_suppress_repl_on_transaction (true);
     }
   return error;
+}
+
+/*
+ * do_replicate_failed_update_stats () - write the replication log of an UPDATE STATISTICS ON ALL CLASSES that failed
+ *                                       after it had committed some of its classes
+ *   return: nothing; the statement keeps its error
+ *   parser(in): Parser context
+ *   statement(in): Parse tree of the statement
+ */
+static void
+do_replicate_failed_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  OR_ALIGNED_BUF (1024) a_error_area;
+  char *error_area = OR_ALIGNED_BUF_START (a_error_area);
+  int length = OR_ALIGNED_BUF_SIZE (a_error_area);
+
+  if (HA_DISABLED () || !log_does_allow_replication ())
+    {
+      return;
+    }
+
+  /* the end of a transaction clears the error stack too: the error of the statement is kept aside */
+  (void) er_get_area_error (error_area, &length);
+
+  /* what the statement did on the class that failed is undone first */
+  if (tran_abort () == NO_ERROR && do_replicate_statement (parser, statement) == NO_ERROR)
+    {
+      (void) tran_commit (false);
+    }
+
+  (void) er_set_area_error (error_area);
 }
 
 /*
@@ -5466,6 +5501,7 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
   CHECK_MODIFICATION_ERROR ();
 
   statement->info.update_stats.is_replicated = false;
+  statement->info.update_stats.is_partly_committed = false;
 
   if (statement->info.update_stats.all_classes != 0
       && (statement->info.update_stats.drop_histogram || statement->info.update_stats.bucket_count > 0))
@@ -5501,6 +5537,10 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 					statement->info.update_stats.random_seed,
 					statement->info.update_stats.no_histogram, NULL, 0, parser,
 					statement->info.update_stats.commit_each_class ? statement : NULL);
+      if (error != NO_ERROR && statement->info.update_stats.is_partly_committed)
+	{
+	  do_replicate_failed_update_stats (parser, statement);
+	}
       return error;
     }
   else if (statement->info.update_stats.all_classes < 0)
@@ -5589,6 +5629,12 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  error = au_fetch_class_force (class_mop, &sm_class, AU_FETCH_READ);
 	  if (error != NO_ERROR)
 	    {
+	      if (statement->info.update_stats.is_partly_committed && WS_IS_DELETED (class_mop))
+		{
+		  /* the locks of the check above went with the first commit, and another session dropped the class: say it
+		   * by its name as the check does, not by its OID */
+		  ERROR_SET_ERROR_1ARG (error, ER_LC_UNKNOWN_CLASSNAME, cls->info.name.original);
+		}
 	      return error;
 	    }
 	  class_type = sm_class->class_type;

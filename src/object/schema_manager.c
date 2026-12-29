@@ -4451,8 +4451,11 @@ sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram,
       error = update_histogram_for_all_classes (with_fullscan, random_seed, skip_histogram_mops, n_skip,
 						parser, each_class_stmt, run_start_msec);
     }
-  if (error != NO_ERROR)
+  if (error != NO_ERROR || each_class_stmt != NULL)
     {
+      /* a statement that commits each class holds the lock of none of them here, and reading the statistics asks for it:
+       * it would wait for the DDL of another session on a class that is done. No cached statistics stay old without
+       * the loop below: sm_get_class_with_statistics () asks for newer ones each time they are used. */
       return error;
     }
 
