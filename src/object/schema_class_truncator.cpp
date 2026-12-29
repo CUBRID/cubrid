@@ -707,6 +707,11 @@ namespace cubschema
 	return error;
       }
 
+    if (m_fk_info != NULL)
+      {
+	error = sm_register_partition_self_fk (m_mop);
+      }
+
     return error;
   }
 

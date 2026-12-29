@@ -377,7 +377,9 @@ static int allocate_disk_structures_index (MOP classop, SM_CLASS * class_, SM_CL
 static int allocate_disk_structures (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_TEMPLATE * template_);
 static int drop_foreign_key_ref (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * flat_cons,
 				 SM_CLASS_CONSTRAINT ** cons);
-static int drop_foreign_key_ref_internal (MOP classop, SM_CLASS_CONSTRAINT * flat_cons, SM_CLASS_CONSTRAINT * cons);
+static int drop_foreign_key_ref_internal (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * flat_cons,
+					  SM_CLASS_CONSTRAINT * cons);
+static int mark_self_foreign_key_ref_dropped (MOP root_op, SM_CLASS_CONSTRAINT * flat_cons, const char *fk_name);
 static bool is_index_owner (MOP classop, SM_CLASS_CONSTRAINT * con);
 static int inherit_constraint (MOP classop, SM_CLASS_CONSTRAINT * con);
 static int transfer_disk_structures (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat);
@@ -11949,7 +11951,7 @@ drop_foreign_key_ref (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * flat
    * used for identifying whether the instance will have been reallocated. */
   class_->constraints->extra_status = SM_FLAG_TO_BE_REINTIALIZED;
 
-  error = drop_foreign_key_ref_internal (classop, flat_cons, *cons);
+  error = drop_foreign_key_ref_internal (classop, class_, flat_cons, *cons);
   if (error != NO_ERROR)
     {
       goto end;
@@ -11990,43 +11992,100 @@ end:
 }
 
 /*
+ * mark_self_foreign_key_ref_dropped () - Mark a dropped self-referencing foreign key in the list of the primary key, so
+ *					  that the list is stored without it
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   root_op(in): class which the foreign key references
+ *   flat_cons(in/out): flattened constraint list of root_op or of one of its partitions
+ *   fk_name(in): name of the dropped foreign key
+ *
+ * Note: The list of each class has the foreign key of the partitioned class and of every partition. All these classes
+ *	 are changed by the same statement, so each of them removes all the entries from its own list only.
+ */
+static int
+mark_self_foreign_key_ref_dropped (MOP root_op, SM_CLASS_CONSTRAINT * flat_cons, const char *fk_name)
+{
+  int error = NO_ERROR;
+  int partition_type = DB_NOT_PARTITIONED_CLASS;
+  MOP *partitions = NULL;
+  SM_CLASS_CONSTRAINT *pk;
+  SM_FOREIGN_KEY_INFO *fk;
+  int i;
+
+  pk = classobj_find_cons_primary_key (flat_cons);
+  if (pk == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  error = sm_partitioned_class_type (root_op, &partition_type, NULL, &partitions);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  for (fk = pk->fk_info; fk != NULL; fk = fk->next)
+    {
+      if (SM_COMPARE_NAMES (fk->name, fk_name) != 0)
+	{
+	  continue;
+	}
+
+      /* a foreign key of another table can have the same name */
+      if (OID_EQ (&fk->self_oid, ws_oid (root_op)))
+	{
+	  fk->is_dropped = true;
+	  continue;
+	}
+      for (i = 0; partitions != NULL && partitions[i] != NULL; i++)
+	{
+	  if (OID_EQ (&fk->self_oid, ws_oid (partitions[i])))
+	    {
+	      fk->is_dropped = true;
+	      break;
+	    }
+	}
+    }
+
+  if (partitions != NULL)
+    {
+      free_and_init (partitions);
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * drop_foreign_key_ref_internal()
  *   return: NO_ERROR on success, non-zero for ERROR
  *   classop(in):
+ *   class_(in): the class structure
  *   flat_cons(in):
  *   cons(in):
  */
 
 static int
-drop_foreign_key_ref_internal (MOP classop, SM_CLASS_CONSTRAINT * flat_cons, SM_CLASS_CONSTRAINT * cons)
+drop_foreign_key_ref_internal (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * flat_cons,
+			       SM_CLASS_CONSTRAINT * cons)
 {
   int err = NO_ERROR;
   MOP ref_clsop;
   SM_TEMPLATE *refcls_template;
   int save;
-  SM_CLASS_CONSTRAINT *con;
-  SM_FOREIGN_KEY_INFO *fk;
 
   AU_SAVE_AND_DISABLE (save);
 
   ref_clsop = ws_mop (&cons->fk_info->ref_class_oid, NULL);
 
-  if (classop == ref_clsop)
+  if (classop == ref_clsop
+      || (class_->partition != NULL && class_->inheritance != NULL && class_->inheritance->op == ref_clsop))
     {
-      for (con = flat_cons; con != NULL; con = con->next)
+      /* updating the partitioned class and its partitions from here would drop their foreign keys again, endlessly */
+      err = mark_self_foreign_key_ref_dropped (ref_clsop, flat_cons, cons->name);
+      if (err != NO_ERROR)
 	{
-	  if (con->type == SM_CONSTRAINT_PRIMARY_KEY)
-	    {
-	      for (fk = con->fk_info; fk != NULL; fk = fk->next)
-		{
-		  if (BTID_IS_EQUAL (&fk->self_btid, &cons->index_btid))
-		    {
-		      fk->is_dropped = true;
-		      break;
-		    }
-		}
-	      break;
-	    }
+	  AU_RESTORE (save);
+	  return err;
 	}
     }
   else
