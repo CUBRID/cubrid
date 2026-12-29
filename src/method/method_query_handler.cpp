@@ -308,7 +308,10 @@ namespace cubmethod
 
     if (error == NO_ERROR)
       {
-	m_user = au_get_current_user_name ();
+	/* CBRD-27976: the name is a copy for the caller to free; m_user keeps its own */
+	const char *user_name = au_get_current_user_name ();
+	m_user = (user_name != NULL) ? user_name : "";
+	db_string_free ((char *) user_name);
 	m_prepare_info.handle_id = get_id ();
 	m_prepare_info.stmt_type = m_query_result.stmt_type;
 	m_prepare_info.num_markers = get_num_markers ();
@@ -679,7 +682,11 @@ namespace cubmethod
 	  {
 	    DB_VALUE val;
 	    error = db_query_get_tuple_value ((DB_QUERY_RESULT *) qresult.result, 0, &val);
-	    if (error >= 0)
+	    if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+		error = NO_ERROR;	/* the rows are inserted: only their OID is not told, as in CAS */
+	      }
+	    else if (error >= 0)
 	      {
 		if (DB_VALUE_DOMAIN_TYPE (&val) == DB_TYPE_OBJECT)
 		  {
@@ -779,7 +786,13 @@ namespace cubmethod
       {
 	if (result != NULL)
 	  {
-	    db_query_get_tuple_value (result, 0, &call_info.dbval_args[0]);
+	    error = db_query_get_tuple_value (result, 0, &call_info.dbval_args[0]);
+	    if (error != NO_ERROR)
+	      {
+		db_query_end_internal (result, false);
+		m_error_ctx.set_error (error, NULL, __FILE__, __LINE__);
+		return ER_FAILED;
+	      }
 	  }
 	i++;
       }

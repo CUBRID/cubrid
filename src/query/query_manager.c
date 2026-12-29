@@ -34,6 +34,7 @@
 #include "compile_context.h"
 #include "log_append.hpp"
 #include "object_primitive.h"
+#include "intl_support.h"
 #include "object_representation.h"
 #include "xserver_interface.h"
 #include "query_executor.h"
@@ -179,8 +180,8 @@ static QMGR_QUERY_ENTRY *qmgr_find_query_entry (QMGR_QUERY_ENTRY * query_list_p,
 static void qmgr_delete_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int trans_ind);
 static void qmgr_free_tran_entries (void);
 
+static bool qmgr_record_modified_classes (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_ENTRY * tran_entry_p);
 static void qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p);
-static bool qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index);
 static OID_BLOCK_LIST *qmgr_allocate_oid_block (THREAD_ENTRY * thread_p);
 static void qmgr_free_oid_block (THREAD_ENTRY * thread_p, OID_BLOCK_LIST * oid_block);
 static int qmgr_init_external_file_page (THREAD_ENTRY * thread_p, PAGE_PTR page, void *args);
@@ -208,7 +209,10 @@ static void qmgr_finalize_temp_file_list (QMGR_TEMP_FILE_LIST * temp_file_list_p
 static QMGR_TEMP_FILE *qmgr_get_temp_file_from_list (QMGR_TEMP_FILE_LIST * temp_file_list_p);
 static void qmgr_put_temp_file_into_list (QMGR_TEMP_FILE * temp_file_p);
 
-static int copy_bind_value_to_tdes (THREAD_ENTRY * thread_p, int num_bind_vals, DB_VALUE * bind_vals);
+#if defined (SERVER_MODE)
+static void qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VALUE * vals, const char *data,
+					    const int *ends);
+#endif
 static QFILE_LIST_ID *qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 						   QUERY_ID * query_id_p, int dbval_count, void *dbval_p,
 						   QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
@@ -389,6 +393,20 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   query_p->is_holdable = false;
   query_p->includes_tde_class = false;
   query_p->xasl_unpack_info = NULL;
+#if defined (SERVER_MODE)
+  {
+    SESSION_ID sid = DB_EMPTY_SESSION;
+    (void) session_get_session_id (thread_p, &sid);
+    query_p->qctx = rtmem_qctx_create_with_session_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p), sid);
+  }
+#else
+  query_p->qctx = rtmem_qctx_create_with_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+#endif
+  if (query_p->qctx == NULL)
+    {
+      qmgr_free_query_entry (thread_p, tran_entry_p, query_p);
+      return NULL;
+    }
 
 #if defined (NDEBUG)
   /* just a safe guard for a release build. I don't expect it will be hit. */
@@ -424,6 +442,13 @@ qmgr_free_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p, 
   if (query_p->list_id)
     {
       QFILE_FREE_AND_INIT_LIST_ID (query_p->list_id);
+    }
+
+  if (query_p->qctx != NULL)
+    {
+      bool abnormal = (query_p->errid != NO_ERROR) || (query_p->query_status != QUERY_COMPLETED);
+      rtmem_qctx_destroy (query_p->qctx, abnormal);
+      query_p->qctx = NULL;
     }
 
   query_p->next = NULL;
@@ -484,6 +509,12 @@ qmgr_deallocate_query_entries (QMGR_QUERY_ENTRY * query_p)
 	  QFILE_FREE_AND_INIT_LIST_ID (p->list_id);
 	}
 
+      if (p->qctx != NULL)
+	{
+	  rtmem_qctx_destroy (p->qctx, true);
+	  p->qctx = NULL;
+	}
+
       free_and_init (p);
     }
 }
@@ -504,7 +535,7 @@ qmgr_deallocate_dblink_entries (DBLINK_CONN_ENTRY * dblink_p)
     {
       p = dblink_p;
       dblink_p = dblink_p->next;
-      free (p);
+      dblink_free_conn_entry (p);
     }
 }
 
@@ -1133,7 +1164,7 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
 			  &recompile_due_to_threshold);
       if (error_code != NO_ERROR)
 	{
-	  assert (false);
+	  ASSERT_ERROR ();
 	  return error_code;
 	}
       if (cache_entry_p != NULL)
@@ -1447,6 +1478,44 @@ qmgr_check_client_internal_lob_values (THREAD_ENTRY * thread_p, int dbval_count,
 }
 #endif /* SERVER_MODE */
 
+/* the values after one that could not be read or copied: the cleanup clears all of them */
+static void
+qmgr_make_values_null (DB_VALUE * values, int count)
+{
+  for (int i = 0; i < count; i++)
+    {
+      db_make_null (&values[i]);
+    }
+}
+
+/*
+ * qmgr_set_error_of_memory_limit () - a statement that was ended for the runtime memory limit, or that found no memory for a
+ *   value (rtmem_set_no_memory ()), has its error, whatever error came after it: a statement told to stop is "interrupted"
+ *   then, and the NULL of a refused value may fail in a NOT NULL column
+ */
+static void
+qmgr_set_error_of_memory_limit (THREAD_ENTRY * thread_p, const rtmem_query_account_t * acc)
+{
+  if (!rtmem_account_ends_statement (acc))
+    {
+      if (acc != NULL && __atomic_load_n (&acc->no_memory, __ATOMIC_ACQUIRE) != 0U
+	  && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_clear ();
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	}
+      return;
+    }
+  size_t used = rtmem_account_get_abort_bytes (acc);
+  /* a caller of the refused allocation may have set the same error again, without the reason */
+  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY || strstr (er_msg (), "runtime_memory_limit") == NULL)
+    {
+      er_clear ();
+      rtmem_set_limit_error (ARG_FILE_LINE, used);
+    }
+  session_end_pl_call_for_rtmem_limit (thread_p, used);
+}
+
 /*
  * xqmgr_execute_query () - Execute a prepared query
  *   return: query result file id
@@ -1550,11 +1619,14 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   DB_VALUE *dbval;
   HL_HEAPID old_pri_heap_id;
   char *data;
+  int *ends = NULL;		/* where each value ends in data */
   QMGR_OUTER_QUERY_EXEC_INFO outer_info;
 #endif
   int i;
   DB_VALUE_ARRAY params;
   QMGR_QUERY_ENTRY *query_p;
+  rtmem_query_ctx_t *exec_qctx = NULL;
+  workmem_query_account_t *prev_account = NULL;
   int tran_index = -1;
   QMGR_TRAN_ENTRY *tran_entry_p = NULL;
   QFILE_LIST_ID *list_id_p, *tmp_list_id_p;
@@ -1563,6 +1635,7 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   bool xasl_trace;
   bool is_xasl_pinned_reference;
   bool do_not_cache = false;
+  bool skip_pre_execution = false;
 
   static int qmgr_max_query_entry_per_tran = prm_get_integer_value (PRM_ID_QMGR_MAX_QUERY_PER_TRAN);
 
@@ -1660,17 +1733,25 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
       assert (data != NULL);
 
-      dbvals_p = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE) * dbval_count);
+      dbvals_p = (DB_VALUE *) db_private_alloc (thread_p, (sizeof (DB_VALUE) + sizeof (int)) * dbval_count);
       if (dbvals_p == NULL)
 	{
 	  goto exit_on_error;
 	}
+
+      ends = (int *) (dbvals_p + dbval_count);
 
       /* unpack DB_VALUEs from the received data */
       ptr = data;
       for (i = 0, dbval = dbvals_p; i < dbval_count; i++, dbval++)
 	{
 	  ptr = or_unpack_db_value (ptr, dbval);
+	  if (ptr == NULL)
+	    {
+	      qmgr_make_values_null (dbval, dbval_count - i);
+	      goto exit_on_error;
+	    }
+	  ends[i] = CAST_BUFLEN (ptr - data);
 	}
       if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
 	{
@@ -1686,26 +1767,29 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
    * the XASL cache entry of the target query that is obtained from the XASL_ID, because all results of the query with
    * different parameters (host variables - DB_VALUES) are linked at the XASL cache entry.
    */
-  if (copy_bind_value_to_tdes (thread_p, dbval_count, dbvals_p) != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
+#if defined (SERVER_MODE)
+  qmgr_keep_bind_values_for_logs (thread_p, dbval_count, dbvals_p, data, ends);
+#endif
 
   if (qmgr_is_allowed_result_cache (*flag_p))
     {
       if (dbval_count > 0)
 	{
-	  params.vals = (DB_VALUE *) malloc (sizeof (DB_VALUE) * dbval_count);
+	  params.vals = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE) * dbval_count);
 
 	  if (params.vals == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * dbval_count);
 	      goto exit_on_error;
 	    }
 
 	  for (i = 0; i < dbval_count; i++)
 	    {
-	      pr_clone_value (&dbvals_p[i], &params.vals[i]);
+	      if (pr_clone_value (&dbvals_p[i], &params.vals[i]) != NO_ERROR)
+		{
+		  /* a NULL would find the result of another value */
+		  qmgr_make_values_null (&params.vals[i], dbval_count - i);
+		  goto exit_on_error;
+		}
 	    }
 	}
 
@@ -1716,6 +1800,16 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
       if (do_not_cache == false)
 	{
+	  if (logtb_find_current_isolation (thread_p) >= TRAN_REP_READ || (*flag_p & SUBQUERY_CACHE_PRE_EXECUTION))
+	    {
+	      /* CBRD-29020: the snapshot a repeatable read transaction keeps is the one its first statement takes, and a
+	       * hit does not run the query that would take it: take it before the lookup, which checks the entry
+	       * against it. Otherwise the transaction read the cached result, and its next statement a snapshot taken
+	       * after a commit to the classes of the query. The run of a cached subquery before its statement takes
+	       * the statement's snapshot (only its first request renews it) to see below whether it may store */
+	      (void) logtb_get_mvcc_snapshot (thread_p);
+	    }
+
 	  /* lookup the list cache with the parameter values (DB_VALUE array) */
 	  list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result,
 							      NULL);
@@ -1729,6 +1823,15 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 		  CACHE_TIME_MAKE (server_cache_time_p, &list_cache_entry_p->time_created);
 		}
 	    }
+	}
+
+      if ((*flag_p & SUBQUERY_CACHE_PRE_EXECUTION) && !cached_result
+	  && (do_not_cache || qfile_is_list_cache_store_refused (thread_p, xasl_cache_entry_p, &params)))
+	{
+	  /* CBRD-29020: the client runs this cached subquery only to store its result, and the result would not be
+	   * stored: the statement runs the subquery itself (qexec_execute_subquery_for_result_cache ()), so do not run
+	   * it twice. Answer with an empty result, which the client drops */
+	  skip_pre_execution = true;
 	}
     }
 
@@ -1790,6 +1893,18 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   /* add the entry to the query table */
   qmgr_add_query_entry (thread_p, query_p, tran_index);
 
+  /* attach query_ctx & bind combined query account for this execution RPC */
+  exec_qctx = query_p->qctx;
+  if (exec_qctx != NULL)
+    {
+      rtmem_qctx_attach (exec_qctx);
+      prev_account = rtmem_heap_get_account (thread_p->private_heap_id);
+      rtmem_heap_bind_account (thread_p->private_heap_id, rtmem_qctx_get_account (exec_qctx));
+    }
+#if defined (SERVER_MODE)
+  xcache_charge_clone (thread_p, &xclone);
+#endif /* SERVER_MODE */
+
   /* to return query id */
   *query_id_p = query_p->query_id;
 
@@ -1818,6 +1933,31 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
       qmgr_mark_query_as_completed (query_p);
 
       goto end;			/* OK */
+    }
+
+  if (skip_pre_execution)
+    {
+      /* an empty result, as that of a statement that returns no rows (no page, no file) */
+      QFILE_LIST_ID empty_list_id;
+
+      memset (&empty_list_id, 0, sizeof (empty_list_id));
+      QFILE_CLEAR_LIST_ID (&empty_list_id);
+      query_p->list_id = qfile_clone_list_id (&empty_list_id, false, QFILE_PROHIBIT_DEPENDENT);
+      if (query_p->list_id == NULL)
+	{
+	  goto exit_on_error;
+	}
+      query_p->list_id->query_id = query_p->query_id;
+
+      list_id_p = qfile_clone_list_id (query_p->list_id, false, QFILE_PROHIBIT_DEPENDENT);
+      if (list_id_p == NULL)
+	{
+	  goto exit_on_error;
+	}
+
+      qmgr_mark_query_as_completed (query_p);
+
+      goto end;
     }
 
   /* If the result didn't come from the cache, build the execution plan (XASL tree) from the cached(stored) XASL
@@ -1974,7 +2114,14 @@ end:
 	{
 	  pr_clear_value (&params.vals[i]);
 	}
-      free (params.vals);
+      db_private_free_and_init (thread_p, params.vals);
+    }
+
+  if (exec_qctx != NULL)
+    {
+      rtmem_heap_bind_account (thread_p->private_heap_id, prev_account);
+      rtmem_qctx_detach (exec_qctx);
+      exec_qctx = NULL;
     }
 
   return list_id_p;
@@ -1993,6 +2140,12 @@ exit_on_error:
 	{
 	  query_p->list_ent = NULL;
 	}
+    }
+
+  if (exec_qctx != NULL)
+    {
+      qmgr_set_error_of_memory_limit (thread_p, rtmem_qctx_get_account (exec_qctx));
+      rtmem_qctx_mark_abnormal (exec_qctx);
     }
 
   if (query_p)
@@ -2019,58 +2172,139 @@ exit_on_error:
   goto end;
 }
 
+#if defined (SERVER_MODE)
 /*
- * copy_bind_value_to_tdes - copy bind values to transaction descriptor
- * return:
- *   thread_p(in):
- *   num_bind_vals(in):
- *   bind_vals(in):
+ * qmgr_cut_bind_value () - what is kept of a value too long to be kept whole: the first characters of a string, the type
+ *			    and size of another value
+ *   return: the bytes to keep, head->kept of them
+ *   val(in):
+ *   packed_size(in):
+ *   head(out):
  */
-static int
-copy_bind_value_to_tdes (THREAD_ENTRY * thread_p, int num_bind_vals, DB_VALUE * bind_vals)
+static const char *
+qmgr_cut_bind_value (const DB_VALUE * val, int packed_size, LOG_BIND_VALUE * head)
 {
-  LOG_TDES *tdes;
-  DB_VALUE *vals;
-  int i;
-  HL_HEAPID save_heap_id;
+  const unsigned char *str, *pos, *next;
+  int char_size;
 
-  tdes = LOG_FIND_CURRENT_TDES (thread_p);
-  if (tdes == NULL)
+  head->type = DB_VALUE_DOMAIN_TYPE (val);
+  head->codeset = 0;
+  head->kept = 0;
+  head->full = packed_size;
+  if (DB_IS_NULL (val) || !TP_IS_CHAR_BIT_TYPE ((DB_TYPE) head->type))
     {
-      return ER_FAILED;
+      return NULL;
     }
 
-  if (tdes != NULL && tdes->num_exec_queries < MAX_NUM_EXEC_QUERY_HISTORY)
+  str = (const unsigned char *) db_get_string (val);
+  head->full = db_get_string_size (val);
+  head->kept = MIN (head->full, LOG_BIND_VALUE_MAX_KEPT);
+  if (TP_IS_CHAR_TYPE ((DB_TYPE) head->type))
     {
-      tdes->bind_history[tdes->num_exec_queries].vals = NULL;
-      tdes->bind_history[tdes->num_exec_queries].size = num_bind_vals;
-
-      if (num_bind_vals > 0)
+      head->codeset = db_get_string_codeset (val);
+      if (head->full > head->kept)
 	{
-	  save_heap_id = db_change_private_heap (thread_p, 0);
-
-	  vals = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE) * num_bind_vals);
-	  if (vals == NULL)
+	  /* no part of a character at the end */
+	  for (pos = str; (next = intl_next_char (pos, (INTL_CODESET) head->codeset, &char_size)) - str <= head->kept;)
 	    {
-	      (void) db_change_private_heap (thread_p, save_heap_id);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * num_bind_vals);
-
-	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	      pos = next;
 	    }
-
-	  for (i = 0; i < num_bind_vals; i++)
-	    {
-	      pr_clone_value (&bind_vals[i], &vals[i]);
-	    }
-
-	  tdes->bind_history[tdes->num_exec_queries].vals = vals;
-	  (void) db_change_private_heap (thread_p, save_heap_id);
+	  head->kept = CAST_BUFLEN (pos - str);
 	}
     }
-
-  tdes->num_exec_queries++;
-  return NO_ERROR;
+  return (const char *) str;
 }
+
+/*
+ * qmgr_keep_bind_values_for_logs () - keep the bind values of a statement for the event log of a lock wait or a deadlock
+ *   count(in): number of bind values
+ *   vals(in): the values
+ *   data(in): the same values as the client packed them
+ *   ends(in): where each of them ends in data
+ *
+ * Note: The log may print them until the transaction ends. Each value is kept up to LOG_BIND_VALUE_MAX_KEPT and the
+ *	 statement up to LOG_BIND_STATEMENT_MAX_KEPT. Without memory the log has no values and the statement goes on.
+ */
+static void
+qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VALUE * vals, const char *data,
+				const int *ends)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  LOG_BIND_VALUES *block, *smaller;
+  LOG_BIND_VALUE head;
+  const char *bytes;
+  int size, max_size, start, i;
+
+  if (tdes == NULL || tdes->num_exec_queries++ >= MAX_NUM_EXEC_QUERY_HISTORY)
+    {
+      return;
+    }
+  if (count == 0 || (tdes->bind_bytes > LOG_BIND_STATEMENT_MAX_KEPT && rtmem_is_under_pressure ()))
+    {
+      return;
+    }
+
+  size = DB_ALIGN (sizeof (LOG_BIND_VALUES), MAX_ALIGNMENT);
+  max_size = (int) MIN (size + (INT64) ends[count - 1] + count * (INT64) (sizeof (head) + MAX_ALIGNMENT),
+			LOG_BIND_STATEMENT_MAX_KEPT);
+  block = (LOG_BIND_VALUES *) malloc (max_size);
+  if (block == NULL)
+    {
+      return;
+    }
+
+  for (i = 0; i < count; i++)
+    {
+      start = (i == 0) ? 0 : DB_ALIGN (ends[i - 1], MAX_ALIGNMENT);
+      if (ends[i] - start <= LOG_BIND_VALUE_MAX_KEPT)
+	{
+	  head.type = DB_TYPE_NULL;
+	  head.codeset = 0;
+	  head.kept = head.full = ends[i] - start;
+	  bytes = data + start;
+	}
+      else
+	{
+	  bytes = qmgr_cut_bind_value (&vals[i], ends[i] - start, &head);
+	}
+
+      if (size + (int) sizeof (head) + (int) DB_ALIGN (head.kept, MAX_ALIGNMENT) > max_size)
+	{
+	  break;
+	}
+      memcpy ((char *) block + size, &head, sizeof (head));
+      if (head.kept > 0)
+	{
+	  memcpy ((char *) block + size + sizeof (head), bytes, head.kept);
+	}
+      size += (int) sizeof (head) + DB_ALIGN (head.kept, MAX_ALIGNMENT);
+    }
+  block->count = count;
+  block->n_kept = i;
+
+  if (size < max_size / 2)
+    {
+      smaller = (LOG_BIND_VALUES *) realloc (block, size);
+      block = (smaller != NULL) ? smaller : block;
+    }
+  tdes->bind_history[tdes->num_exec_queries - 1] = block;
+
+  /* every thread of the server writes to the counters behind the account: a short transaction does not reach them */
+  tdes->bind_bytes += size;
+  if (tdes->bind_bytes - tdes->bind_bytes_counted > LOG_BIND_STATEMENT_MAX_KEPT)
+    {
+      if (tdes->bind_account == NULL)
+	{
+	  tdes->bind_account = session_get_or_create_rtmem_account (thread_p);
+	}
+      if (tdes->bind_account != NULL)
+	{
+	  rtmem_account_add_external_untunable (tdes->bind_account, tdes->bind_bytes - tdes->bind_bytes_counted);
+	  tdes->bind_bytes_counted = tdes->bind_bytes;
+	}
+    }
+}
+#endif /* SERVER_MODE */
 
 /*
  * xqmgr_prepare_and_execute_query () -
@@ -2105,6 +2339,8 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
 #endif
   DB_VALUE *dbvals_p;
   QMGR_QUERY_ENTRY *query_p;
+  rtmem_query_ctx_t *exec_qctx = NULL;
+  workmem_query_account_t *prev_account = NULL;
   QFILE_LIST_ID *list_id_p;
   int tran_index;
   QMGR_TRAN_ENTRY *tran_entry_p;
@@ -2207,6 +2443,11 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
       for (i = 0, dbval = dbvals_p; i < dbval_count; i++, dbval++)
 	{
 	  ptr = or_unpack_db_value (ptr, dbval);
+	  if (ptr == NULL)
+	    {
+	      qmgr_make_values_null (dbval, dbval_count - i);
+	      goto exit_on_error;
+	    }
 	}
       if (qmgr_check_client_internal_lob_values (thread_p, dbval_count, dbvals_p) != NO_ERROR)
 	{
@@ -2240,11 +2481,19 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   query_p->query_status = QUERY_IN_PROGRESS;
   query_p->query_flag = *flag_p;
 
-  assert (!(*flag_p & RESULT_HOLDABLE));
-  query_p->is_holdable = false;
+  /* a holdable SELECT not run from the XASL cache (do_select_internal ()) */
+  query_p->is_holdable = (*flag_p & RESULT_HOLDABLE) ? true : false;
 
   /* add query entry to the query table */
   qmgr_add_query_entry (thread_p, query_p, tran_index);
+
+  exec_qctx = query_p->qctx;
+  if (exec_qctx != NULL)
+    {
+      rtmem_qctx_attach (exec_qctx);
+      prev_account = rtmem_heap_get_account (thread_p->private_heap_id);
+      rtmem_heap_bind_account (thread_p->private_heap_id, rtmem_qctx_get_account (exec_qctx));
+    }
 
   /* to return query id */
   *query_id_p = query_p->query_id;
@@ -2293,6 +2542,13 @@ end:
   qmgr_reset_query_exec_info (tran_index, &outer_info);
 #endif
 
+  if (exec_qctx != NULL)
+    {
+      rtmem_heap_bind_account (thread_p->private_heap_id, prev_account);
+      rtmem_qctx_detach (exec_qctx);
+      exec_qctx = NULL;
+    }
+
   return list_id_p;
 
 exit_on_error:
@@ -2301,6 +2557,12 @@ exit_on_error:
    * free the query entry when error occurs. note that the query_id should be
    * set to 0 so as to upper levels can detect the error.
    */
+  if (exec_qctx != NULL)
+    {
+      qmgr_set_error_of_memory_limit (thread_p, rtmem_qctx_get_account (exec_qctx));
+      rtmem_qctx_mark_abnormal (exec_qctx);
+    }
+
   if (query_p)
     {
       /* mark that the query is completed and then delete this query entry */
@@ -2496,6 +2758,40 @@ xqmgr_dump_query_cache (THREAD_ENTRY * thread_p, FILE * out_fp)
  *       	       TRANSACTION COORDINATION ROUTINES
  */
 
+/*
+ * qmgr_record_modified_classes () - record in the list cache that the committing transaction changed its classes
+ *   return: true if the list cache has entries to invalidate
+ *   tran_index(in) : the transaction index
+ *   tran_entry_p(in) : the transaction entry
+ *
+ * Note: recorded also when the cache has no entries: a transaction whose snapshot is older than this commit must not
+ *       store its result afterwards (CBRD-29020).
+ */
+static bool
+qmgr_record_modified_classes (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_ENTRY * tran_entry_p)
+{
+  OID_BLOCK_LIST *oid_block_p;
+  LOG_TDES *tdes_p;
+  MVCCID mvccid = MVCCID_NULL;
+  bool has_entries = false;
+
+  tdes_p = LOG_FIND_TDES (tran_index);
+  if (tdes_p != NULL)
+    {
+      mvccid = tdes_p->mvccinfo.id;
+    }
+
+  for (oid_block_p = tran_entry_p->modified_classes_p; oid_block_p; oid_block_p = oid_block_p->next)
+    {
+      if (qfile_record_list_cache_changes (thread_p, mvccid, oid_block_p->oid_array, oid_block_p->last_oid_idx))
+	{
+	  has_entries = true;
+	}
+    }
+
+  return has_entries;
+}
+
 static void
 qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p)
 {
@@ -2517,7 +2813,14 @@ qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tr
     }
 }
 
-static bool
+/*
+ * qmgr_is_related_class_modified () - whether the transaction changed a class the query reads (its result in the
+ *				       cache does not have the changes)
+ *   return: true if it did
+ *   xasl_cache(in) : the XASL cache entry of the query
+ *   tran_index(in) : the transaction index
+ */
+bool
 qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index)
 {
   QMGR_TRAN_ENTRY *tran_entry_p;
@@ -2559,12 +2862,32 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
   bool sink_aborted = tran_entry_p->is_dblink_sink_aborted;
   tran_entry_p->is_dblink_sink_aborted = false;
 
-  if (!is_abort && sink_aborted)
+  if (!is_abort && (sink_aborted || qmgr_dblink_is_partial_abort_kept (thread_p)))
     {
       /* A sink statement failed on a connection that could not be rolled back statement by statement,
        * so that connection's remote transaction - including what earlier statements wrote - is already
        * gone. Committing here would report success for work that no longer exists, so refuse it and
-       * roll the remaining connections back as well, leaving local and remote both aborted. */
+       * roll the remaining connections back as well, leaving local and remote both aborted.
+       * A partial abort that could not undo its remote DML is refused the same way. Committing would
+       * keep remote rows whose local work was undone. */
+      const char *partial_abort_msg =
+	"a statement or savepoint rollback could not undo its remote DML, so the transaction was rolled back";
+      char reason[1024];
+      DBLINK_CONN_ENTRY *dblink;
+
+      /* The sink reason comes first. Its remote work is already gone. */
+      strncpy_bufsize (reason, sink_aborted ? "a remote DML statement failed and its remote transaction was rolled back"
+		       : partial_abort_msg);
+      /* why the remote could not be rolled back, taken before the entries are freed */
+      for (dblink = tran_entry_p->dblink_entry; !sink_aborted && dblink != NULL; dblink = dblink->next)
+	{
+	  if (dblink->is_partial_abort_kept && dblink->unmirrored_cause[0] != '\0')
+	    {
+	      snprintf (reason, sizeof (reason), "%s (%s)", partial_abort_msg, dblink->unmirrored_cause);
+	      break;
+	    }
+	}
+
       if (tran_entry_p->dblink_entry != NULL)
 	{
 	  (void) dblink_end_tran (tran_entry_p->dblink_entry, true);
@@ -2572,8 +2895,7 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 	}
 
       tran_entry_p->is_dblink_autocommit = true;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1,
-	      "a remote DML statement failed and its remote transaction was rolled back");
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1, reason);
 
       return QMGR_TRAN_DBLINK_ABORTED;
     }
@@ -2657,10 +2979,11 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
    * whoever is assigned the index next. */
   tran_entry_p->is_dblink_sink_aborted = false;
 
-  /* if the transaction is aborting, clear relative cache entries */
+  /* if the transaction is committing, clear relative cache entries */
   if (tran_entry_p->modified_classes_p)
     {
-      if (!is_abort && !QFILE_IS_LIST_CACHE_DISABLED && !qfile_has_no_cache_entries ())
+      if (!is_abort && !QFILE_IS_LIST_CACHE_DISABLED
+	  && qmgr_record_modified_classes (thread_p, tran_index, tran_entry_p))
 	{
 	  qmgr_clear_relative_cache_entries (thread_p, tran_entry_p);
 	}
@@ -2744,6 +3067,14 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
 	  (void) qfile_end_use_of_list_cache_entry (thread_p, query_p->list_ent, false);
 	}
       query_p->list_ent = NULL;
+
+      if (is_tran_died || is_abort)
+	{
+	  if (query_p->qctx != NULL)
+	    {
+	      rtmem_qctx_mark_abnormal (query_p->qctx);
+	    }
+	}
 
       /* remove query entry */
       tran_entry_p->query_entry_list_p = query_p->next;
@@ -3193,24 +3524,109 @@ qmgr_get_external_file_page (THREAD_ENTRY * thread_p, VPID * vpid_p, QMGR_TEMP_F
 }
 
 static QMGR_TEMP_FILE *
-qmgr_allocate_tempfile_with_buffer (int num_buffer_pages)
+qmgr_allocate_tempfile_with_buffer_qctx (THREAD_ENTRY * thread_p, rtmem_query_ctx_t * qctx, int num_buffer_pages,
+					 bool track_external)
 {
+  size_t hdr_size;
   size_t size;
   QMGR_TEMP_FILE *tempfile_p;
+  rtmem_query_account_t *ext_account = NULL;
 
-  size = DB_ALIGN (sizeof (QMGR_TEMP_FILE), MAX_ALIGNMENT);
-  size += DB_ALIGN (sizeof (PAGE_PTR) * num_buffer_pages, MAX_ALIGNMENT);
-  size += DB_PAGESIZE * num_buffer_pages;
+  hdr_size = DB_ALIGN (sizeof (QMGR_TEMP_FILE), MAX_ALIGNMENT);
+  hdr_size += DB_ALIGN (sizeof (PAGE_PTR) * num_buffer_pages, MAX_ALIGNMENT);
+  size = hdr_size + DB_PAGESIZE * num_buffer_pages;
 
-  tempfile_p = (QMGR_TEMP_FILE *) malloc (size);
+  if (qctx != NULL)
+    {
+      tempfile_p =
+	(QMGR_TEMP_FILE *) rtmem_qctx_alloc_for (qctx, size, "temporary file of a query with its memory pages");
+    }
+  else
+    {
+      tempfile_p = (QMGR_TEMP_FILE *) malloc (size);
+      if (tempfile_p != NULL && track_external)
+	{
+	  ext_account = session_get_or_create_rtmem_account (thread_p);
+	  rtmem_account_add_external_untunable (ext_account, (int64_t) size);
+	}
+    }
   if (tempfile_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
       return NULL;
     }
-  memset (tempfile_p, 0x00, size);
+  /* Zero only the header and PAGE_PTR array; callers initialize each membuf page header. */
+  memset (tempfile_p, 0x00, hdr_size);
+  tempfile_p->qctx = qctx;
+  tempfile_p->ext_account = ext_account;
+  tempfile_p->alloc_bytes = (qctx != NULL || track_external) ? size : 0;
 
   return tempfile_p;
+}
+
+static QMGR_TEMP_FILE *
+qmgr_allocate_tempfile_with_buffer (int num_buffer_pages)
+{
+  return qmgr_allocate_tempfile_with_buffer_qctx (NULL, NULL, num_buffer_pages, false);
+}
+
+static void
+qmgr_release_tempfile_mem (QMGR_TEMP_FILE * tempfile_p)
+{
+  if (tempfile_p == NULL)
+    {
+      return;
+    }
+  if (tempfile_p->qctx != NULL)
+    {
+      rtmem_query_ctx_t *qctx = tempfile_p->qctx;
+      tempfile_p->qctx = NULL;
+      rtmem_free (rtmem_qctx_to_heap_id (qctx), tempfile_p);
+    }
+  else
+    {
+      if (tempfile_p->alloc_bytes > 0)
+	{
+	  rtmem_account_add_external_untunable (tempfile_p->ext_account, -((int64_t) tempfile_p->alloc_bytes));
+	}
+      if (tempfile_p->ext_account != NULL)
+	{
+	  rtmem_account_unref (tempfile_p->ext_account);
+	  tempfile_p->ext_account = NULL;
+	}
+      free (tempfile_p);
+    }
+}
+
+rtmem_query_ctx_t *
+qmgr_get_query_ctx (THREAD_ENTRY * thread_p, QUERY_ID query_id)
+{
+  QMGR_QUERY_ENTRY *query_p;
+  QMGR_TRAN_ENTRY *tran_entry_p;
+  int tran_index;
+  rtmem_query_ctx_t *qctx = NULL;
+
+  if (qmgr_Query_table.tran_entries_p == NULL || query_id == NULL_QUERY_ID)
+    {
+      return NULL;
+    }
+
+  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  if (tran_index < 0 || tran_index >= qmgr_Query_table.num_trans)
+    {
+      return NULL;
+    }
+
+  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  query_p = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_id);
+  if (query_p != NULL)
+    {
+      qctx = query_p->qctx;
+    }
+  pthread_mutex_unlock (&tran_entry_p->mutex);
+
+  return qctx;
 }
 
 /*
@@ -3223,6 +3639,7 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
 {
   QMGR_QUERY_ENTRY *query_p;
   QMGR_TRAN_ENTRY *tran_entry_p;
+  rtmem_query_ctx_t *qctx = NULL;
   int tran_index, i, num_buffer_pages;
   QMGR_TEMP_FILE *tfile_vfid_p, *temp;
   PAGE_PTR page_p;
@@ -3230,13 +3647,42 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
   static int temp_mem_buffer_pages = prm_get_integer_value (PRM_ID_TEMP_MEM_BUFFER_PAGES);
   static int index_scan_key_buffer_pages = prm_get_integer_value (PRM_ID_INDEX_SCAN_KEY_BUFFER_PAGES);
 
+  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  if (qmgr_Query_table.tran_entries_p != NULL)
+    {
+      query_p = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_id);
+    }
+  else
+    {
+      query_p = NULL;
+    }
+  if (query_p == NULL)
+    {
+      pthread_mutex_unlock (&tran_entry_p->mutex);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_UNKNOWN_QUERYID, 1, query_id);
+      return NULL;
+    }
+  if (!query_p->is_holdable && query_p->qctx != NULL)
+    {
+      qctx = query_p->qctx;
+      rtmem_qctx_attach (qctx);
+    }
+  pthread_mutex_unlock (&tran_entry_p->mutex);
+
   if (membuf_type == TEMP_FILE_MEMBUF_NONE)
     {
-      /* not cached: created when needed and freed by qmgr_put_temp_file_into_list () when released */
+      /* not cached: created when needed and freed when released */
       num_buffer_pages = 0;
-      tfile_vfid_p = qmgr_allocate_tempfile_with_buffer (num_buffer_pages);
+      tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (thread_p, qctx, num_buffer_pages, (qctx == NULL));
       if (tfile_vfid_p == NULL)
 	{
+	  if (qctx != NULL)
+	    {
+	      rtmem_qctx_detach (qctx);
+	    }
 	  return NULL;
 	}
 
@@ -3248,14 +3694,25 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
       num_buffer_pages =
 	((membuf_type == TEMP_FILE_MEMBUF_NORMAL) ? temp_mem_buffer_pages : index_scan_key_buffer_pages);
 
-      tfile_vfid_p = qmgr_get_temp_file_from_list (&qmgr_Query_table.temp_file_list[membuf_type]);
-      if (tfile_vfid_p == NULL)
+      if (qctx != NULL)
 	{
-	  tfile_vfid_p = qmgr_allocate_tempfile_with_buffer (num_buffer_pages);
+	  tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (thread_p, qctx, num_buffer_pages, false);
+	}
+      else
+	{
+	  tfile_vfid_p = qmgr_get_temp_file_from_list (&qmgr_Query_table.temp_file_list[membuf_type]);
 	  if (tfile_vfid_p == NULL)
 	    {
-	      return NULL;
+	      tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (thread_p, NULL, num_buffer_pages, true);
 	    }
+	}
+      if (tfile_vfid_p == NULL)
+	{
+	  if (qctx != NULL)
+	    {
+	      rtmem_qctx_detach (qctx);
+	    }
+	  return NULL;
 	}
 
       tfile_vfid_p->membuf = (PAGE_PTR *) ((PAGE_PTR) tfile_vfid_p + DB_ALIGN (sizeof (QMGR_TEMP_FILE), MAX_ALIGNMENT));
@@ -3273,6 +3730,10 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
     }
   else
     {
+      if (qctx != NULL)
+	{
+	  rtmem_qctx_detach (qctx);
+	}
       assert (false);		/* impossible case: an invalid membuf type */
       return NULL;
     }
@@ -3285,11 +3746,8 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
   tfile_vfid_p->preserved = false;
   tfile_vfid_p->tde_encrypted = false;
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
-
   pthread_mutex_lock (&tran_entry_p->mutex);
-  /* find query entry */
+  /* re-verify query entry */
   if (qmgr_Query_table.tran_entries_p != NULL)
     {
       query_p = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_id);
@@ -3299,11 +3757,14 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
       query_p = NULL;
     }
 
-
   if (query_p == NULL)
     {
       pthread_mutex_unlock (&tran_entry_p->mutex);
-      free_and_init (tfile_vfid_p);
+      qmgr_release_tempfile_mem (tfile_vfid_p);
+      if (qctx != NULL)
+	{
+	  rtmem_qctx_detach (qctx);
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_UNKNOWN_QUERYID, 1, query_id);
       return NULL;
     }
@@ -3336,6 +3797,11 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
   query_p->num_tmp++;
   pthread_mutex_unlock (&tran_entry_p->mutex);
 
+  if (qctx != NULL)
+    {
+      rtmem_qctx_detach (qctx);
+    }
+
   return tfile_vfid_p;
 }
 
@@ -3351,14 +3817,42 @@ qmgr_create_result_file (THREAD_ENTRY * thread_p, QUERY_ID query_id)
   int tran_index;
   QMGR_TEMP_FILE *tfile_vfid_p, *temp;
   QMGR_TRAN_ENTRY *tran_entry_p;
+  rtmem_query_ctx_t *qctx = NULL;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
 
-  /* Allocate a tfile_vfid and create a temporary file for query result */
+  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_entry_p = &(qmgr_Query_table.tran_entries_p[tran_index]);
 
-  tfile_vfid_p = (QMGR_TEMP_FILE *) malloc (sizeof (QMGR_TEMP_FILE));
+  /* find the query entry first so we know whether to allocate from query_ctx */
+  if (qmgr_Query_table.tran_entries_p != NULL)
+    {
+      pthread_mutex_lock (&tran_entry_p->mutex);
+      query_p = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_id);
+      if (query_p != NULL && !query_p->is_holdable && query_p->qctx != NULL)
+	{
+	  qctx = query_p->qctx;
+	  rtmem_qctx_attach (qctx);
+	}
+      pthread_mutex_unlock (&tran_entry_p->mutex);
+    }
+  else
+    {
+      query_p = NULL;
+    }
+
+  if (query_p == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_UNKNOWN_QUERYID, 1, query_id);
+      return NULL;
+    }
+
+  tfile_vfid_p = qmgr_allocate_tempfile_with_buffer_qctx (thread_p, qctx, 0, (qctx == NULL));
   if (tfile_vfid_p == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QMGR_TEMP_FILE));
+      if (qctx != NULL)
+	{
+	  rtmem_qctx_detach (qctx);
+	}
       return NULL;
     }
 
@@ -3366,10 +3860,13 @@ qmgr_create_result_file (THREAD_ENTRY * thread_p, QUERY_ID query_id)
 
   if (file_create_query_area (thread_p, &tfile_vfid_p->temp_vfid) != NO_ERROR)
     {
-      free_and_init (tfile_vfid_p);
+      qmgr_release_tempfile_mem (tfile_vfid_p);
+      if (qctx != NULL)
+	{
+	  rtmem_qctx_detach (qctx);
+	}
       return NULL;
     }
-
 
   tfile_vfid_p->temp_file_type = FILE_QUERY_AREA;
 
@@ -3380,34 +3877,6 @@ qmgr_create_result_file (THREAD_ENTRY * thread_p, QUERY_ID query_id)
   tfile_vfid_p->preserved = false;
   tfile_vfid_p->tde_encrypted = false;
 
-  /* Find the query entry and chain the created temp file to the entry */
-
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-  tran_entry_p = &(qmgr_Query_table.tran_entries_p[tran_index]);
-
-
-  /* find the query entry */
-  if (qmgr_Query_table.tran_entries_p != NULL)
-    {
-      pthread_mutex_lock (&tran_entry_p->mutex);
-      query_p = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_id);
-      pthread_mutex_unlock (&tran_entry_p->mutex);
-    }
-  else
-    {
-      query_p = NULL;
-    }
-
-
-  if (query_p == NULL)
-    {
-      /* query entry is not found */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_UNKNOWN_QUERYID, 1, query_id);
-      file_temp_retire (thread_p, &tfile_vfid_p->temp_vfid);
-      free_and_init (tfile_vfid_p);
-      return NULL;
-    }
-
   if (query_p->includes_tde_class)
     {
       tfile_vfid_p->tde_encrypted = true;
@@ -3415,10 +3884,13 @@ qmgr_create_result_file (THREAD_ENTRY * thread_p, QUERY_ID query_id)
       if (file_apply_tde_algorithm (thread_p, &tfile_vfid_p->temp_vfid, tde_algo) != NO_ERROR)
 	{
 	  file_temp_retire (thread_p, &tfile_vfid_p->temp_vfid);
-	  free_and_init (tfile_vfid_p);
+	  qmgr_release_tempfile_mem (tfile_vfid_p);
+	  if (qctx != NULL)
+	    {
+	      rtmem_qctx_detach (qctx);
+	    }
 	  return NULL;
 	}
-
     }
 
   if (qmgr_is_allowed_result_cache (query_p->query_flag))
@@ -3429,6 +3901,26 @@ qmgr_create_result_file (THREAD_ENTRY * thread_p, QUERY_ID query_id)
 
   /* chain the tfile_vfid to the query_entry->temp_vfid */
   pthread_mutex_lock (&tran_entry_p->mutex);
+  query_p = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_id);
+  if (query_p == NULL)
+    {
+      pthread_mutex_unlock (&tran_entry_p->mutex);
+      if (tfile_vfid_p->preserved)
+	{
+	  (void) file_temp_retire_preserved (thread_p, &tfile_vfid_p->temp_vfid);
+	}
+      else
+	{
+	  file_temp_retire (thread_p, &tfile_vfid_p->temp_vfid);
+	}
+      qmgr_release_tempfile_mem (tfile_vfid_p);
+      if (qctx != NULL)
+	{
+	  rtmem_qctx_detach (qctx);
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_UNKNOWN_QUERYID, 1, query_id);
+      return NULL;
+    }
   temp = query_p->temp_vfid;
   query_p->temp_vfid = tfile_vfid_p;
   if (temp != NULL)
@@ -3449,6 +3941,11 @@ qmgr_create_result_file (THREAD_ENTRY * thread_p, QUERY_ID query_id)
   /* increment the counter of query entry */
   query_p->num_tmp++;
   pthread_mutex_unlock (&tran_entry_p->mutex);
+
+  if (qctx != NULL)
+    {
+      rtmem_qctx_detach (qctx);
+    }
 
   return tfile_vfid_p;
 }
@@ -3507,7 +4004,7 @@ qmgr_free_temp_file_list (THREAD_ENTRY * thread_p, QMGR_TEMP_FILE * tfile_vfid_p
 	}
       else
 	{
-	  free_and_init (temp);
+	  qmgr_release_tempfile_mem (temp);
 	}
     }
 
@@ -3659,7 +4156,8 @@ qmgr_free_list_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP_
       else if (tfile_vfid_p)
 	{
 	  /* free too many temp_file */
-	  free_and_init (tfile_vfid_p);
+	  qmgr_release_tempfile_mem (tfile_vfid_p);
+	  tfile_vfid_p = NULL;
 	}
     }
   return NO_ERROR;
@@ -3691,6 +4189,11 @@ qmgr_is_query_interrupted (THREAD_ENTRY * thread_p, QUERY_ID query_id)
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+
+  if (rtmem_heap_is_aborted_fast (thread_p->private_heap_id, true) || rtmem_heap_must_fail (thread_p->private_heap_id))
+    {
+      return true;
+    }
 
   return (logtb_get_check_interrupt (thread_p) && logtb_is_interrupted_tran (thread_p, true, &dummy, tran_index));
 }
@@ -3935,9 +4438,15 @@ qmgr_put_temp_file_into_list (QMGR_TEMP_FILE * temp_file_p)
       return;
     }
 
+  if (temp_file_p->qctx != NULL)
+    {
+      qmgr_release_tempfile_mem (temp_file_p);
+      return;
+    }
+
   temp_file_p->membuf_last = -1;
 
-  if (QMGR_IS_VALID_MEMBUF_TYPE (temp_file_p->membuf_type))
+  if (QMGR_IS_VALID_MEMBUF_TYPE (temp_file_p->membuf_type) && temp_file_p->alloc_bytes == 0)
     {
       temp_file_list_p = &qmgr_Query_table.temp_file_list[temp_file_p->membuf_type];
 
@@ -3957,7 +4466,7 @@ qmgr_put_temp_file_into_list (QMGR_TEMP_FILE * temp_file_p)
     }
   if (temp_file_p)
     {
-      free_and_init (temp_file_p);
+      qmgr_release_tempfile_mem (temp_file_p);
     }
 }
 
@@ -4255,6 +4764,12 @@ qmgr_dblink_add_conn_handle (THREAD_ENTRY * thread_p, int conn_handle, char *con
   OID_SET_NULL (&dblink_conn_entry->conn_info.global_tran_oid);
   dblink_conn_entry->is_2pc_participant = set_participant;
   dblink_conn_entry->has_uncommitted_dml = false;
+  dblink_conn_entry->stmt_sp = NULL;
+  dblink_conn_entry->stmt_sp_count = 0;
+  dblink_conn_entry->stmt_sp_capacity = 0;
+  LSA_SET_NULL (&dblink_conn_entry->unmirrored_lsa);
+  dblink_conn_entry->unmirrored_cause[0] = '\0';
+  dblink_conn_entry->is_partial_abort_kept = false;
 
   snprintf (dblink_conn_entry->conn_info.conn_url, sizeof (dblink_conn_entry->conn_info.conn_url), "%s", conn_url);
   snprintf (dblink_conn_entry->conn_info.user_name, sizeof (dblink_conn_entry->conn_info.user_name), "%s", user_name);
@@ -4334,7 +4849,7 @@ qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle)
 	    {
 	      prev->next = dblink->next;
 	    }
-	  free_and_init (dblink);
+	  dblink_free_conn_entry (dblink);
 
 	  tran_entry_p->is_dblink_autocommit = true;
 	  for (dblink = tran_entry_p->dblink_entry; dblink != NULL; dblink = dblink->next)
@@ -4363,7 +4878,9 @@ qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle)
  *   conn_handle(in): connection the DML ran on
  *   has_dml(in): true once a remote DML statement of this transaction has changed rows on it. The
  *                mark is not lowered again: an undo that leaves the connection clean tears it down
- *                and drops its entry (dblink_dml_stmt_abort), so there is nothing left to clear
+ *                and drops its entry (dblink_dml_stmt_abort), so there is nothing left to clear.
+ *                A partial abort keeps the connection, so dblink_rollback_to_stmt_savepoint ()
+ *                puts the mark back to its value at the remote savepoint
  *
  * Note: While the flag is set, rolling that connection's remote transaction back would discard work the
  *       transaction still expects to commit.
@@ -4446,4 +4963,51 @@ qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p)
   int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 
   return qmgr_Query_table.tran_entries_p[tran_index].is_dblink_sink_aborted;
+}
+
+/*
+ * qmgr_dblink_partial_abort () - undo the remote DML run after a savepoint
+ *   return: void
+ *   thread_p(in):
+ *   savept_lsa(in): LSA of the savepoint the transaction went back to
+ *
+ * Note: log_abort_partial () undoes local work only. Remote DML run at or after the savepoint is
+ *       undone here, with the remote savepoints dblink_take_stmt_savepoint () took.
+ *       Where that is not possible, the remote DML would be committed with the transaction. The
+ *       connection is then marked, and qmgr_check_dblink_trans () refuses that commit.
+ */
+void
+qmgr_dblink_partial_abort (THREAD_ENTRY * thread_p, const LOG_LSA * savept_lsa)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  DBLINK_CONN_ENTRY *dblink;
+
+  for (dblink = qmgr_Query_table.tran_entries_p[tran_index].dblink_entry; dblink != NULL; dblink = dblink->next)
+    {
+      dblink_rollback_to_stmt_savepoint (dblink, savept_lsa);
+    }
+}
+
+/*
+ * qmgr_dblink_is_partial_abort_kept () - has a partial abort left remote DML it could not undo?
+ *   return: true when a connection of the current transaction is marked (is_partial_abort_kept)
+ *   thread_p(in):
+ *
+ * Note: Only reads the marks. The commit and a 2PC prepare ask before they go on.
+ */
+bool
+qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  DBLINK_CONN_ENTRY *dblink;
+
+  for (dblink = qmgr_Query_table.tran_entries_p[tran_index].dblink_entry; dblink != NULL; dblink = dblink->next)
+    {
+      if (dblink->is_partial_abort_kept)
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }

@@ -997,8 +997,12 @@ qo_having_column (QO_HAVING_ENV * henv, PT_NODE * agg)
   attr = pt_get_end_path_node (attr);
 
   node = lookup_node (attr, henv->env, &dummy);
-  if (node == NULL || (seg = lookup_seg (node, attr, henv->env)) == NULL || QO_SEG_PT_NODE (seg) == NULL
-      || QO_SEG_PT_NODE (seg)->info.name.histogram == NULL)
+  if (node == NULL || (seg = lookup_seg (node, attr, henv->env)) == NULL || QO_SEG_PT_NODE (seg) == NULL)
+    {
+      return NULL;
+    }
+  qo_seg_load_histogram (henv->env, seg);
+  if (QO_SEG_PT_NODE (seg)->info.name.histogram == NULL)
     {
       return NULL;
     }
@@ -1504,6 +1508,7 @@ qo_having_env_init (QO_HAVING_ENV * henv, QO_PLAN * plan, double group_size, dou
       henv->group_size = whole_group_size;
     }
 
+  qo_seg_load_histogram (henv->env, seg);
   if (QO_SEG_PT_NODE (seg)->info.name.histogram == NULL || !histogram_get_total_rows (QO_SEG_PT_NODE (seg), &rows)
       || rows <= 0.0)
     {
@@ -1725,8 +1730,8 @@ qo_plan_compute_cost (QO_PLAN * plan)
    *
    * QO_PLAN_FIXED_COST(subplan) + QO_PLAN_ACCESS_COST(subplan)
    *
-   * The cost info for the subplan has (probably) been squirreled away in a QO_SUMMARY structure reachable from the
-   * original select node.
+   * The cost info for the subplan has (probably) been kept in the XASL of the subquery, reachable from the original
+   * select node (preserve_info ()).
    *
    * A pinned subquery is not evaluated for every scanned row: a term containing a subquery is never put on the
    * access predicate of the scan but on the if-predicate, which is evaluated only for the rows that survived the
@@ -1885,7 +1890,7 @@ qo_plan_subquery_eval_rows (QO_PLAN * plan, int subq_idx)
 static void
 qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double *subq_io_cost)
 {
-  QO_SUMMARY *summary;
+  XASL_NODE *xasl;
   double arg1_cpu_cost, arg1_io_cost, arg2_cpu_cost, arg2_io_cost;
 
   *subq_cpu_cost = *subq_io_cost = 0.0;	/* init */
@@ -1903,11 +1908,11 @@ qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double
   switch (subquery->node_type)
     {
     case PT_SELECT:
-      summary = (QO_SUMMARY *) subquery->info.query.q.select.qo_summary;
-      if (summary)
+      xasl = (XASL_NODE *) subquery->info.query.xasl;
+      if (xasl != NULL && xasl->has_plan_cost)
 	{
-	  *subq_cpu_cost += summary->fixed_cpu_cost + summary->variable_cpu_cost;
-	  *subq_io_cost += summary->fixed_io_cost + summary->variable_io_cost;
+	  *subq_cpu_cost += xasl->plan_cpu_cost;
+	  *subq_io_cost += xasl->plan_io_cost;
 	}
       else
 	{
@@ -1986,7 +1991,7 @@ qo_plan_compute_derived_join_cost (double outer_cardinality, double derived_card
  *   return: false if the select has no plan
  *   parser(in):
  *   select_node(in): of PT_SELECT type
- *   cost(out): the cost of the plan, as qo_plan_compute_subquery_cost () counts it from its summary; may be NULL
+ *   cost(out): the cost of the plan, as qo_plan_compute_subquery_cost () counts it from its XASL; may be NULL
  *   cardinality(out): the rows the plan expects, as preserve_info () keeps them; may be NULL
  *   projected_size(out): the size of a result row; may be NULL
  */
@@ -2400,8 +2405,11 @@ qo_unset_hint_use_desc_idx (QO_PLAN * plan, void *arg)
 	       * plan->info->env->pt_tree->info.query.q.select.hint |= PT_HINT_USE_IDX_DESC;
 	       */
 	    }
-	  else if (plan->plan_un.scan.index->head->orderby_skip || qo_is_index_mro_scan (plan))
+	  else if (plan->plan_un.scan.index->head->orderby_skip || plan->plan_un.scan.index->head->groupby_skip
+		   || qo_is_index_mro_scan (plan))
 	    {
+	      /* the plan skips a sort because the forward scan gives its order; the hint would reverse the scan and the
+	       * rows would come in the opposite order */
 	      if (plan->info->env != NULL)
 		{
 		  plan->info->env->pt_tree->info.query.q.select.hint &= ~PT_HINT_USE_IDX_DESC;
@@ -8963,8 +8971,8 @@ qo_nljoin_cost (QO_PLAN * planp)
      *
      * QO_PLAN_FIXED_COST(subplan) + QO_PLAN_ACCESS_COST(subplan)
      *
-     * The cost info for the subplan has (probably) been squirreled away in a QO_SUMMARY structure reachable from the
-     * original select node.
+     * The cost info for the subplan has (probably) been kept in the XASL of the subquery, reachable from the original
+     * select node (preserve_info ()).
      */
 
     /* When computing the cost for a WORST_PLAN, we'll get in here without a backing info node; just work around it. */
@@ -21587,6 +21595,13 @@ qo_plan_is_orderby_skip_candidate (QO_PLAN * plan)
   parser = QO_ENV_PARSER (env);
   statement = QO_ENV_PT_TREE (env);
   order_by = statement->info.query.order_by;
+
+  /* if we have group by, we do not skip the order by (see qo_top_plan_new ()) */
+  if (statement->info.query.q.select.group_by != NULL)
+    {
+      is_orderby_skip = false;
+      goto cleanup;
+    }
 
   if (plan->iscan_sort_list == NULL)
     {

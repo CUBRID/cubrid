@@ -94,6 +94,11 @@ struct qo_attr_info
   /* cumulative stats for all attributes under this umbrella */
   QO_ATTR_CUM_STATS cum_stats;
   INT64 ndv;			/* Number of Distinct Values of column */
+
+  /* where qo_seg_load_histogram () takes the column's histogram from; NULL when there is none or it is loaded */
+  QO_CLASS_INFO_ENTRY *hist_class;
+  int hist_attr_id;
+  DB_VALUE *prev_histogram;	/* the copy an earlier optimization of this tree left on the segment's name */
 };
 
 struct qo_index_entry
@@ -520,6 +525,9 @@ struct qo_segment
   int idx;
   bool is_function_index;
   bool is_not_null;
+
+  /* pt_node was made for this segment (the oid name of build_graph_for_entity ()), and goes with it */
+  bool own_pt_node;
 };
 
 #define QO_SEG_ENV(seg)			(seg)->env
@@ -540,6 +548,7 @@ struct qo_segment
 #define QO_SEG_INDEX_TERMS(seg)         (seg)->index_terms
 #define QO_SEG_FUNC_INDEX(seg)		(seg)->is_function_index
 #define QO_SEG_IS_NOT_NULL(seg)		(seg)->is_not_null
+#define QO_SEG_OWN_PT_NODE(seg)		(seg)->own_pt_node
 #define OID_SEG_NAME                    "OID$"
 
 struct qo_eqclass

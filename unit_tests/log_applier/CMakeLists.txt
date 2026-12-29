@@ -135,12 +135,52 @@ test_log_applier_private(test_log_applier_allocation_fault
   )
 target_link_options(test_log_applier_allocation_fault PRIVATE "LINKER:--wrap=malloc" "LINKER:--wrap=realloc")
 
+# When the apply info row is stored and what a failed store leaves behind (la_apply_info_store, its thread, the store
+# the main loop makes without the thread). Only the multi-connection client starts the thread, so this test is built
+# as test_log_applier is. The test defines the client calls that need a server.
+SET_SOURCE_FILES_PROPERTIES(test_log_applier_apply_info.cpp PROPERTIES LANGUAGE CXX)
+add_executable(test_log_applier_apply_info
+  test_main.cpp
+  test_log_applier_apply_info.cpp
+  ${APPLIER_DIR}/log_applier_coordinator.cpp
+  ${APPLIER_DIR}/log_applier_inflight.cpp
+  ${APPLIER_DIR}/log_applier_gate.cpp
+  ${APPLIER_DIR}/log_applier_pending.cpp
+  ${APPLIER_DIR}/log_applier_task_queue.cpp
+  ${APPLIER_DIR}/log_applier_result_queue.cpp
+  ${APPLIER_DIR}/log_applier_wset_label.cpp
+  ${APPLIER_DIR}/log_applier_stat.cpp
+  ${APPLIER_DIR}/log_applier_stat_store.cpp
+  )
+target_compile_definitions(test_log_applier_apply_info PRIVATE
+  CS_MODE
+  MULTI_CONN_TO_A_SERVER
+  ${COMMON_DEFS}
+  )
+target_include_directories(test_log_applier_apply_info PRIVATE
+  ${TEST_INCLUDES}
+  ${APPLIER_DIR}
+  )
+target_compile_options(test_log_applier_apply_info PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(test_log_applier_apply_info PRIVATE "LINKER:--gc-sections")
+target_link_libraries(test_log_applier_apply_info PRIVATE
+  test_common
+  cubridcs_mc
+  ${CMAKE_THREAD_LIBS_INIT}
+  ${CMAKE_DL_LIBS}
+  )
+add_dependencies(test_log_applier_apply_info
+  ${TESTS_EXTERNAL_TARGETS}
+  )
+
 # Every test needs CUBRID set to an installed CUBRID when ctest runs: the client library reads its message catalogs
 # and locales from it. None of them needs a server or a database.
 add_test(NAME test_log_applier COMMAND test_log_applier)
 add_test(NAME test_log_applier_marker COMMAND test_log_applier_marker)
 add_test(NAME test_log_applier_allocation_fault COMMAND test_log_applier_allocation_fault)
+add_test(NAME test_log_applier_apply_info COMMAND test_log_applier_apply_info)
 set_tests_properties(test_log_applier test_log_applier_marker test_log_applier_allocation_fault
+  test_log_applier_apply_info
   PROPERTIES TIMEOUT 300
   )
 

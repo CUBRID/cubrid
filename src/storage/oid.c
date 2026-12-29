@@ -71,6 +71,12 @@ static OID oid_Sensitivity_label_class = { 0, 0, 0 };
 static OID oid_Sensitivity_label_grade_class = { 0, 0, 0 };
 static OID oid_Sensitivity_label_info_type_class = { 0, 0, 0 };
 static OID oid_Sensitivity_label_source_class = { 0, 0, 0 };
+static OID oid_Package_class = { 0, 0, 0 };
+static OID oid_Package_code_class = { 0, 0, 0 };
+static OID oid_Package_var_class = { 0, 0, 0 };
+static OID oid_Package_exception_class = { 0, 0, 0 };
+static OID oid_Package_cursor_class = { 0, 0, 0 };
+static OID oid_Package_record_type_class = { 0, 0, 0 };
 
 static OID oid_Rep_Read_Tran = { 0, (short int) 0x8000, 0 };
 
@@ -86,6 +92,7 @@ OID *oid_Serial_class_oid = &oid_Serial_class;
 OID *oid_Partition_class_oid = &oid_Partition_class;
 OID *oid_User_class_oid = &oid_User_class;
 OID *oid_Sp_code_class_oid = &oid_Stored_proc_code_class;
+OID *oid_Pkg_code_class_oid = &oid_Package_code_class;
 OID *oid_histogram_class_oid = &oid_Histogram_class;
 
 const OID_CACHE_ENTRY oid_Cache[OID_CACHE_SIZE] = {
@@ -122,6 +129,12 @@ const OID_CACHE_ENTRY oid_Cache[OID_CACHE_SIZE] = {
   {&oid_Sensitivity_label_grade_class, CT_SENSITIVITY_LABEL_GRADE_NAME},
   {&oid_Sensitivity_label_info_type_class, CT_SENSITIVITY_LABEL_INFO_TYPE_NAME},
   {&oid_Sensitivity_label_source_class, CT_SENSITIVITY_LABEL_SOURCE_NAME},
+  {&oid_Package_class, CT_PACKAGE_NAME},
+  {&oid_Package_code_class, CT_PACKAGE_CODE_NAME},
+  {&oid_Package_var_class, CT_PACKAGE_VAR_NAME},
+  {&oid_Package_exception_class, CT_PACKAGE_EXCEPTION_NAME},
+  {&oid_Package_cursor_class, CT_PACKAGE_CURSOR_NAME},
+  {&oid_Package_record_type_class, CT_PACKAGE_RECORD_TYPE_NAME},
 };
 
 /*

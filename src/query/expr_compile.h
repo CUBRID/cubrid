@@ -74,6 +74,14 @@ namespace cubxasl
 
 typedef struct expr_prog EXPR_PROG;
 
+/* in front of a program image in an XASL tree: the arena of the clone the tree is, NULL when the tree has none.  The
+ * program is read on its first evaluation, once for all copies of the node: the one who reads it takes the arena. */
+typedef struct expr_image_head EXPR_IMAGE_HEAD;
+struct expr_image_head
+{
+  struct rtmem_arena *arena;
+};
+
 /* where a cell's value comes from: what a program records so its addresses can be bound apart from the compiler */
 enum expr_cell_src
 {
@@ -115,9 +123,10 @@ struct expr_step
   EXPR_KERNEL_FN kernel;
   unsigned char kernel_id;	/* the kernel by id (expr_compile.c, EXPR_KERNEL_LIST): what the compiler decides; kernel is
 				 * its function */
-  int once_exec;		/* a generic step that computes once per execution (it owns out): the execution of its
-				 * program (EXPR_PROG.n_executions) that computed out, 0 before the first; a runtime mark,
-				 * not in the image (here, in the hole after kernel_id, the step keeps its size) */
+  int once_exec;		/* a generic step that computes once per execution (it owns out), or the last step of a
+				 * scan filter's side that does (expr_run_once_region ()): the execution of its program
+				 * (EXPR_PROG.n_executions) that computed it, 0 before the first; a runtime mark, not in
+				 * the image (here, in the hole after kernel_id, the step keeps its size) */
 
   /* argument cells: dereferenced at evaluation time; wired at compile time either to a
    * stable value (constant, host variable) or to a producer step's cell */
@@ -183,6 +192,7 @@ struct expr_prog
   /* owners: the step (or the caller) that holds the program, and, while a compile runs, the compile's table of the
    * nested programs it has built (expr_compile.c, expr_nest_memo); expr_prog_free () frees at the last one */
   int refcount;
+  bool in_clone;		/* its memory is the clone's: nothing to free */
 
   /* first step a row executes once both prologues are settled; recomputed only when the
    * executing query changes (expr_prog_enter_execution ()) */
@@ -221,7 +231,8 @@ struct expr_prog
    * execution of the same clone, on any thread, re-runs the prologues (host variable
    * cells are rebound) and reuses the steps.  The
    * program is freed only when the clone itself is released (XASL_DECACHE_CLONE).
-   * n_executions counts the executions that entered this program (;trace shows it). */
+   * n_executions counts the executions that entered this program (a runtime count: the
+   * plan section's listing, expr_prog_dump (), leaves it out). */
   int n_executions;
 
   /* consumers that read a scan filter's result slots (n_shared > 0) record the filter
@@ -401,9 +412,10 @@ struct expr_raw_leaf_info
 				 * execution (read it after that call, CBRD-28165) */
   DB_VALUE *const *k_cell;	/* ... or the program cell a prologue computes it into (read after
 				 * expr_scan_pred_prepare ()); exactly one of k_value / k_cell is set */
-  int k_cell_step;		/* CBRD-28249: 0, or k_cell is the slot of a step the row loop computes once per
-				 * execution (the bounds "col LIKE ?" adds): that step's index plus one, which the batch
-				 * computes itself before the rows (expr_scan_pred_compute_step ()) */
+  int k_cell_start, k_cell_end;	/* CBRD-28249, CBRD-29195: 0 and 0, or k_cell is computed by the steps
+				 * [k_cell_start, k_cell_end) the row loop runs once per execution (the bounds
+				 * "col LIKE ?" adds, "? + 1", "CAST (? AS INT)"), which the batch computes itself before
+				 * the rows (expr_scan_pred_compute_steps ()) */
   const REGU_VARIABLE *col2_regu;	/* instead of a constant, another column of the scan ("a < b"): the right
 					 * operand, col_regu the left; neither k_value nor k_cell is set */
   bool k_is_outer_const;	/* k_value points to a plain TYPE_CONSTANT slot (e.g., correlated outer column),
@@ -427,7 +439,8 @@ extern int expr_scan_pred_root_shape (const void *compiled, int *n_kids);
  * projection, its aggregate operands) may be wired to instead of recomputing the expression.  A page batch,
  * which evaluates the filter over arrays and not per row, keeps each shared slot's value per row for those
  * programs: a node a filter term computes per row is read into a vector right after that term; a node the
- * prologues compute holds one value for the execution. */
+ * prologues compute, or the batch itself before the rows (expr_scan_pred_compute_steps ()), holds one value for the
+ * execution. */
 typedef struct expr_share_info EXPR_SHARE_INFO;
 struct expr_share_info
 {
@@ -436,6 +449,7 @@ struct expr_share_info
   DB_VALUE *const *cell;	/* the filter program's cell holding the slot's address */
   bool in_prologue;		/* computed once per execution by the prologues, before any row */
   int kid;			/* else the root's term whose compiled side computes it per row, or -1 */
+  bool once;			/* that side computes one value for the execution, on the first row that reaches it */
 };
 extern int expr_scan_pred_share_count (const void *compiled);
 extern bool expr_scan_pred_share_info (const void *compiled, int i, EXPR_SHARE_INFO * out);
@@ -474,10 +488,11 @@ extern bool expr_scan_pred_kid_runs_query (const void *compiled, int kid);
 extern bool expr_scan_pred_kid_runs_linked_query (const void *compiled, int kid);
 /* the filter's prologues for this execution (the per-row entry does the same before its first row) */
 extern int expr_scan_pred_prepare (void *compiled, cubthread::entry * thread_p, val_descr * vd);
-/* CBRD-28249: compute step (an index) of the filter's program, a step the row loop computes once per execution, for
- * this execution if it has not yet: NO_ERROR, or ER_FAILED with the step's error discarded -- the row loop computes it
- * again and raises the error on the row the interpreter would, or on none */
-extern int expr_scan_pred_compute_step (void *compiled, int step, cubthread::entry * thread_p, val_descr * vd);
+/* CBRD-28249, CBRD-29195: compute the steps [start, end) of the filter's program, which the row loop computes once per
+ * execution, for this execution if it has not yet: NO_ERROR, or ER_FAILED with their error discarded -- the row loop
+ * computes them again and raises the error on the row the interpreter would, or on none */
+extern int expr_scan_pred_compute_steps (void *compiled, int start, int end, cubthread::entry * thread_p,
+					 val_descr * vd);
 /* evaluate kid i of the root alone for the current row (the batch's residual terms) */
 extern DB_LOGICAL expr_scan_pred_eval_kid (void *compiled, int kid, cubthread::entry * thread_p, val_descr * vd,
 					   OID * obj_oid);
