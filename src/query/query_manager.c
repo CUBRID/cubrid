@@ -559,6 +559,38 @@ qmgr_find_query_entry (QMGR_QUERY_ENTRY * query_list_p, QUERY_ID query_id)
 }
 
 /*
+ * qmgr_is_query_ended_with_tran () - whether the end of the transaction ends the query and frees its list
+ *   return: true for a query in the query entries of the transaction that is not in progress
+ *   query_id(in):
+ *   tran_index(in):
+ *
+ * Note: A holdable query that outlived a commit is in the session state only, until a reader loads it again
+ *	 (qmgr_get_query_entry ()). qmgr_clear_trans_wakeup () ends every entry of the transaction, the loaded ones
+ *	 too, except those in progress under a running SP.
+ */
+bool
+qmgr_is_query_ended_with_tran (THREAD_ENTRY * thread_p, QUERY_ID query_id, int tran_index)
+{
+  QMGR_QUERY_ENTRY *query_p = NULL;
+  QMGR_TRAN_ENTRY *tran_entry_p;
+  bool ended;
+
+  if (qmgr_Query_table.tran_entries_p == NULL || tran_index < 0 || tran_index >= qmgr_Query_table.num_trans)
+    {
+      return false;
+    }
+
+  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  query_p = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_id);
+  ended = query_p != NULL && query_p->query_status != QUERY_IN_PROGRESS;
+  pthread_mutex_unlock (&tran_entry_p->mutex);
+
+  return ended;
+}
+
+/*
  * qmgr_get_query_entry () -
  *   return: QMGR_QUERY_ENTRY *
  *   query_id(in)       : query identifier

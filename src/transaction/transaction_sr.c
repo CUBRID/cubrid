@@ -244,6 +244,9 @@ tran_server_abort_internal (THREAD_ENTRY * thread_p, bool keep_holdable)
   /* dblink transaction abort first */
   (void) qmgr_check_dblink_trans (thread_p, true);
 
+  /* before the abort: it ends the queries of the transaction with their lists, which a scan of a PL cursor may read */
+  session_end_pl_cursor_scans_before_abort (thread_p);
+
   state = log_abort (thread_p, tran_index);
 
   /* after the abort: it ends the queries of the transaction, which may read a list of these */

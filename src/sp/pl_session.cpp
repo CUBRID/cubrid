@@ -774,6 +774,26 @@ namespace cubpl
     return true;
   }
 
+  /*
+   * end_cursor_scans_before_abort () - the transaction is about to abort, which ends its queries and frees their lists
+   *   tran_index(in): the transaction
+   *
+   * Note: a cursor that reads such a query closes its scan now, while the list is still there, and forgets the query:
+   *	   the abort ends it. A cursor of a holdable query that outlived a commit keeps its scan.
+   */
+  void
+  session::end_cursor_scans_before_abort (cubthread::entry *thread_p, int tran_index)
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_cursor);
+    for (auto &it : m_cursor_map)
+      {
+	if (it.second != nullptr)
+	  {
+	    it.second->end_scan_before_abort (thread_p, tran_index);
+	  }
+      }
+  }
+
   cubmethod::db_parameter_info *
   session::get_db_parameter_info () const
   {

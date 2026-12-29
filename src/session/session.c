@@ -2855,6 +2855,41 @@ session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * session_end_pl_cursor_scans_before_abort () - close the scans of the PL cursors that read a query of the client
+ *						 transaction about to be aborted
+ * thread_p (in) : active thread
+ *
+ * Note: The abort ends the queries of the transaction and frees their lists (qmgr_clear_trans_wakeup ()), also those a
+ *	 cursor of a running SP reads (EXECUTE IMMEDIATE 'ROLLBACK' in a function that fetched from it). A scan left
+ *	 open would be closed later on a list file the abort already gave back, so it is closed while the list is
+ *	 still there.
+ */
+void
+session_end_pl_cursor_scans_before_abort (THREAD_ENTRY * thread_p)
+{
+#if defined (SERVER_MODE)
+  SESSION_STATE *state_p = NULL;
+
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  /* checked here, as session_get_session_state () sets an error for a thread with no session */
+  if (thread_p == NULL || thread_p->conn_entry == NULL || thread_p->conn_entry->session_p == NULL
+      || thread_p->conn_entry->get_tran_index () != thread_p->tran_index)
+    {
+      return;
+    }
+
+  state_p = thread_p->conn_entry->session_p;
+  if (state_p->pl_session_p != NULL)
+    {
+      state_p->pl_session_p->end_cursor_scans_before_abort (thread_p, thread_p->tran_index);
+    }
+#endif /* SERVER_MODE */
+}
+
+/*
  * session_remove_query_entry_info () - remove a query entry from the holdable queries list
  * return : error code or NO_ERROR
  * thread_p (in) : active thread

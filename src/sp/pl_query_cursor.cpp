@@ -39,6 +39,7 @@ namespace cubpl
     , m_is_oid_included (oid_included)
     , m_is_opened (false)
     , m_ends_query_unopened (false)
+    , m_query_ended_by_abort (false)
     , m_scan_thread (nullptr)
     , m_fetch_count (1000) // FIXME: change the fixed value, 1000
     , m_query_entry_no (0)
@@ -76,6 +77,11 @@ namespace cubpl
   int
   query_cursor::open ()
   {
+    if (m_query_ended_by_abort)
+      {
+	/* the result went with the transaction */
+	return ER_FAILED;
+      }
     if (m_is_opened == false)
       {
 	if (reset () == NO_ERROR && qfile_open_list_scan (m_query_entry->list_id, &m_scan_id) == NO_ERROR)
@@ -90,6 +96,14 @@ namespace cubpl
   void
   query_cursor::close ()
   {
+    if (m_query_ended_by_abort)
+      {
+	/* the abort closed the scan and ended the query */
+	clear ();
+	m_is_opened = false;
+	m_ends_query_unopened = false;
+	return;
+      }
     if (m_is_opened || m_ends_query_unopened)
       {
 	if (m_is_opened)
@@ -280,6 +294,26 @@ namespace cubpl
     qfile_close_scan (m_thread, &m_scan_id);
     m_is_opened = false;
     m_ends_query_unopened = true;
+  }
+
+  /*
+   * end_scan_before_abort () - the transaction is about to abort: when that ends the query of this cursor and frees
+   *				its list, close the scan while the list is still there, and forget the query
+   *   thread_p(in): the thread that aborts
+   *   tran_index(in): the transaction
+   */
+  void
+  query_cursor::end_scan_before_abort (cubthread::entry *thread_p, int tran_index)
+  {
+    if (m_query_ended_by_abort || !qmgr_is_query_ended_with_tran (thread_p, m_query_id, tran_index))
+      {
+	return;
+      }
+
+    close_scan ();
+    m_query_entry = nullptr;
+    m_ends_query_unopened = false;
+    m_query_ended_by_abort = true;
   }
 
   cubthread::entry *

@@ -145,6 +145,7 @@ struct qmgr_query_entry
 };
 
 extern QMGR_QUERY_ENTRY *qmgr_get_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int trans_ind);
+extern bool qmgr_is_query_ended_with_tran (THREAD_ENTRY * thread_p, QUERY_ID query_id, int tran_index);
 extern int qmgr_allocate_tran_entries (THREAD_ENTRY * thread_p, int trans_cnt);
 extern void qmgr_dump (void);
 extern int qmgr_initialize (THREAD_ENTRY * thread_p);
