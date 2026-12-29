@@ -760,7 +760,7 @@ db_get_resultset (const DB_VALUE * value)
  * value(in):
  */
 #if defined (_NO_INLINE_DBTYPE_FUNCTION_)
-int				/* the public header dbtype_function.h does not know INTL_CODESET */
+int				/* the type that dbtype_function.h declares */
 #else
 INTL_CODESET
 #endif

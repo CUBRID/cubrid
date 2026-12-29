@@ -128,7 +128,8 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
 	  net_exec_log_error (thread_p, &info, error);
 	}
       /* the entry owns the logged texts, so it is unfixed only after */
-      (void) net_exec_log_end (thread_p, &exec_log, &info, &queryinfo_string, &queryinfo_string_length);
+      (void) net_exec_log_end (thread_p, &exec_log, &info, m_dbval_count, (char *) dbval_data, &queryinfo_string,
+			       &queryinfo_string_length);
       free_and_init (queryinfo_string);
       net_exec_log_free (&exec_log);
       release_xasl (thread_p);
