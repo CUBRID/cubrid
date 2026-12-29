@@ -38583,12 +38583,14 @@ pt_collect_sq_key_slot (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
 /* CBRD-29090: the debug census of a subquery cache key, after memoize_check_key (): every value of an enclosing scope
  * that the XASL of the subquery reads, its derived tables and set operands included wherever they were moved, is a key */
 typedef struct pt_sq_census PT_SQ_CENSUS;
+/* *INDENT-OFF* */
 struct pt_sq_census
 {
   std::vector<DB_VALUE *> outer_slots;
   std::vector<XASL_NODE *> visited;
   const PT_SQ_KEY_SLOTS *key;
 };
+/* *INDENT-ON* */
 
 static void pt_sq_census_node (PT_SQ_CENSUS * census, XASL_NODE * node);
 static void pt_sq_census_pred (PT_SQ_CENSUS * census, PRED_EXPR * pred);
@@ -38596,11 +38598,13 @@ static void pt_sq_census_pred (PT_SQ_CENSUS * census, PRED_EXPR * pred);
 static void
 pt_sq_census_tree (PT_SQ_CENSUS * census, XASL_NODE * xasl)
 {
+  /* *INDENT-OFF* */
   cubxasl::iterate_xasl_tree<bool> (xasl, [census] (XASL_NODE * node)
   {
     pt_sq_census_node (census, node);
     return true;
   }, true);
+  /* *INDENT-ON* */
 }
 
 static void
