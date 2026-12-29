@@ -551,7 +551,7 @@ valid options:\n\
 134 Checking the foreign keys of the loaded tables.\n
 135 Foreign key %1$s of %2$s is violated: %3$lld row(s) refer to a key that %4$s does not have.\n
 136 \tkey: %1$s\n
-137 \t... and %1$lld more row(s)\n
+137 \t... and %1$lld more row(s) with other keys\n
 138 Not all foreign keys of the loaded tables were checked.\n
 139 Waiting for other transactions to check the foreign keys of %1$s.\n
 $set 13 MSGCAT_UTIL_SET_UNLOADDB

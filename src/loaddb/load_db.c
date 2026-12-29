@@ -62,7 +62,7 @@
 const int LOAD_INDEX_MIN_SORT_BUFFER_PAGES = 8192;
 const char *LOAD_INDEX_MIN_SORT_BUFFER_PAGES_STRING = "8192";
 const char *LOADDB_LOG_FILENAME_SUFFIX = "loaddb.log";
-const int LOAD_MAX_REPORTED_FK_ROWS = 10;	/* the violating rows of a foreign key whose keys are printed */
+const int LOAD_MAX_REPORTED_FK_KEYS = 10;	/* the different violating keys of a foreign key that are printed */
 const int LOAD_FK_CHECK_LOCK_WAIT_MSECS = 1000;
 /* how the rows that violate a foreign key are selected (ldr_make_fk_check) */
 const char LOAD_FK_CHECK_SELECT[] = "SELECT /*+ RECOMPILE ORDERED USE_NL */ ";
@@ -2664,10 +2664,11 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
 
   /* get the keys before anything is printed: the caller runs the check again when a lock wait times out */
   std::vector<std::string> keys;
+  int64_t n_rows_of_keys = 0;	/* the rows that have one of the keys */
   if (is_key_shown)
     {
-      query = LOAD_FK_CHECK_SELECT + check.columns + check.from + " ORDER BY " + check.columns + " LIMIT "
-	      + std::to_string (LOAD_MAX_REPORTED_FK_ROWS);
+      query = LOAD_FK_CHECK_SELECT + check.columns + ", COUNT(*)" + check.from + " GROUP BY " + check.columns
+	      + " ORDER BY " + check.columns + " LIMIT " + std::to_string (LOAD_MAX_REPORTED_FK_KEYS);
       error = db_execute_internal_query (query.c_str (), NULL, 0, &result);
       if (error < 0)
 	{
@@ -2691,11 +2692,16 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
 		  pr_clear_value (&value);
 		}
 	    }
+	  if (error == NO_ERROR)
+	    {
+	      error = db_query_get_tuple_value (result, check.n_columns, &value);
+	    }
 	  if (error != NO_ERROR)
 	    {
 	      break;
 	    }
 	  keys.push_back (key);
+	  n_rows_of_keys += (DB_VALUE_TYPE (&value) == DB_TYPE_BIGINT) ? db_get_bigint (&value) : db_get_int (&value);
 	}
       (void) db_query_end (result);
       if (error < 0)
@@ -2716,10 +2722,10 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
       print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_FK_VIOLATING_KEY),
 		     key.c_str ());
     }
-  if (!keys.empty () && n_rows > (int64_t) keys.size ())
+  if (!keys.empty () && n_rows > n_rows_of_keys)
     {
       print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_FK_MORE_ROWS),
-		     (long long) (n_rows - (int64_t) keys.size ()));
+		     (long long) (n_rows - n_rows_of_keys));
     }
 
   return NO_ERROR;
