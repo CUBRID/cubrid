@@ -403,6 +403,12 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 		    }
 		}
 
+	      /* an assignment (@v := ...) runs once a group in HAVING but once a row in WHERE */
+	      if (can_move && pt_has_define_vars (parser, cnf))
+		{
+		  can_move = false;
+		}
+
 	      /* Not found aggregate function in cnf node and no ROLLUP clause. So, move it from HAVING clause to WHERE
 	       * clause. */
 	      if (can_move && !node->info.query.q.select.group_by->flag.with_rollup)
