@@ -25,6 +25,8 @@
 #include "log_manager.h"
 #include "perf_monitor.h"
 #include "query_executor.h"
+#include "runtime_memory.h"
+#include "session.h"
 #include "thread_task_exception.hpp"
 
 #if !defined(NDEBUG)
@@ -37,9 +39,11 @@
 
 namespace parallel_query_execute
 {
-  task::task (THREAD_ENTRY *parent_thread_p, queue *job_execution_queue_p, wake_event *wake_event_p,
-	      err_messages_with_lock *error_messages_p, interrupt *interrupt_p, worker_manager *worker_manager_p)
-    :m_args (parent_thread_p, job_execution_queue_p, wake_event_p, error_messages_p, interrupt_p, worker_manager_p)
+  task::task (THREAD_ENTRY *parent_thread_p, rtmem_query_account_t *rtmem_account, queue *job_execution_queue_p,
+	      wake_event *wake_event_p, err_messages_with_lock *error_messages_p, interrupt *interrupt_p,
+	      worker_manager *worker_manager_p)
+    :m_args (parent_thread_p, rtmem_account, job_execution_queue_p, wake_event_p, error_messages_p, interrupt_p,
+	     worker_manager_p)
   {
   }
   task::~task()
@@ -89,7 +93,8 @@ namespace parallel_query_execute
   int task::execute_job (cubthread::entry &thread_ref, job &job)
   {
     int err_code = NO_ERROR;
-    err_code = parallel_query_execute::execute_job_internal (&thread_ref, m_args.m_parent_thread_p, job.m_xasl,
+    err_code = parallel_query_execute::execute_job_internal (&thread_ref, m_args.m_parent_thread_p,
+	       m_args.m_rtmem_account, job.m_xasl,
 	       job.m_xasl_state,
 	       m_args.m_error_messages_p, m_args.m_interrupt_p, job.m_join_context, job.m_trace_context);
     return err_code;
@@ -99,13 +104,15 @@ namespace parallel_query_execute
   {
   }
 
-  int execute_job_internal (THREAD_ENTRY *cur_thread_p, THREAD_ENTRY *parent_thread_p, XASL_NODE *xasl,
+  int execute_job_internal (THREAD_ENTRY *cur_thread_p, THREAD_ENTRY *parent_thread_p,
+			    rtmem_query_account_t *rtmem_account, XASL_NODE *xasl,
 			    XASL_STATE *xasl_state, err_messages_with_lock *error_messages_p,
 			    interrupt *interrupt_p, join_context *join_context_p, trace_context *trace_context_p)
   {
     int err_code = NO_ERROR;
     bool is_list_id_exists = false;
     bool is_on_root_thread = false;
+    bool is_outer_worker = false;
     bool uses_px_stats = false;
     bool has_thrown = false;
     const int reservations = parallel_query::worker_manager::get_reservations_of_thread ();
@@ -136,6 +143,17 @@ namespace parallel_query_execute
     cur_thread_p->trace_plan_detail = parent_thread_p->trace_plan_detail;
     cur_thread_p->m_px_orig_thread_entry = parent_thread_p;
     is_on_root_thread = cur_thread_p == parent_thread_p;
+    is_outer_worker = !is_on_root_thread && px_orig_thread_entry == nullptr;
+    rtmem_worker_guard mem_guard ((!is_on_root_thread) ? cur_thread_p->private_heap_id : 0,
+				  (!is_on_root_thread) ? rtmem_account : nullptr,
+				  (!is_on_root_thread) ? xasl_state->qctx : nullptr, is_outer_worker);
+#if !defined (NDEBUG)
+    if (is_outer_worker)
+      {
+	cur_thread_p->work = parent_thread_p->work;
+	cur_thread_p->push_resource_tracks ();
+      }
+#endif // !NDEBUG
     new_xasl_state = qexec_deep_copy_xasl_state (cur_thread_p, xasl_state);
     if (new_xasl_state == nullptr && er_errid () == NO_ERROR)
       {
@@ -194,6 +212,11 @@ namespace parallel_query_execute
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	      }
+	  }
+	if (rtmem_account_ends_statement (rtmem_account))
+	  {
+	    /* before the interrupt below, which would end a PL call around the statement as a cancelled one */
+	    session_end_pl_call_for_rtmem_limit (cur_thread_p, rtmem_account_get_abort_bytes (rtmem_account));
 	  }
 	err_code = error_messages_p->move_top_error_message_to_this();
 	if (interrupt_p->get_code() == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
@@ -278,6 +301,13 @@ namespace parallel_query_execute
     cur_thread_p->m_px_orig_thread_entry = px_orig_thread_entry;
     cur_thread_p->m_uses_px_stats = uses_px_stats;
     qexec_free_xasl_state (cur_thread_p, new_xasl_state);
+#if !defined (NDEBUG)
+    if (is_outer_worker)
+      {
+	cur_thread_p->pop_resource_tracks ();
+      }
+#endif // !NDEBUG
+    mem_guard.release ();
 #if !defined(NDEBUG)
     er_log_debug (ARG_FILE_LINE, "thread %8ld ends xasl : %3d",
 		  syscall (SYS_gettid), xasl->header.id);

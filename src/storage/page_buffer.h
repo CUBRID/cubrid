@@ -496,6 +496,7 @@ extern int pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void pgbuf_rv_flush_page_dump (FILE * fp, int length, void *data);
 
 extern int pgbuf_get_fix_count (PAGE_PTR pgptr);
+extern bool pgbuf_has_only_own_new_pages (THREAD_ENTRY * thread_p);
 extern int pgbuf_get_hold_count (THREAD_ENTRY * thread_p);
 #if !defined (NDEBUG)
 extern bool pgbuf_holds_heap_or_btree_page (THREAD_ENTRY * thread_p);
@@ -552,6 +553,7 @@ extern bool pgbuf_assign_flushed_pages (THREAD_ENTRY * thread_p);
 
 extern void pgbuf_notify_vacuum_follows (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern void pgbuf_mark_page_for_lru_bottom (THREAD_ENTRY * thread_p, PAGE_PTR page);
+extern void pgbuf_mark_new_page_for_lru_bottom (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern bool pgbuf_is_io_stressful (void);
 
 #if defined (SERVER_MODE)
@@ -569,5 +571,11 @@ extern PGBUF_COPY_BUFFER_HANDLE pgbuf_copy_buffer_alloc (void);
 extern void pgbuf_copy_buffer_free (PGBUF_COPY_BUFFER_HANDLE handle);
 extern void pgbuf_copy_page_for_scan (PAGE_PTR src_pgptr, PGBUF_COPY_BUFFER_HANDLE handle);
 extern PAGE_PTR pgbuf_copy_buffer_get_page_ptr (PGBUF_COPY_BUFFER_HANDLE handle);
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* Fail every read of a page from its volume with ER_IO_READ, as a medium error would (unit tests only). */
+extern void pgbuf_test_fail_reads_of_page (const VPID * vpid);
+extern void pgbuf_test_clear_read_failures (void);
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 #endif /* _PAGE_BUFFER_H_ */

@@ -268,7 +268,7 @@ namespace cubload
 	    m_lob_ring->close (error_code);
 	    if (error_code != NO_ERROR)
 	      {
-		report_failure ("LOB payload of batch ");
+		report_failure ("LOB payload");
 	      }
 	  }
 
@@ -306,38 +306,50 @@ namespace cubload
 	  }
 	else
 	  {
-	    // order batch commits, therefore wait until previous batch is committed
-	    m_session.wait_for_previous_batch (m_batch_id);
+	    bool is_done = true;
 
-	    if (is_syntax_check_only)
+	    // order batch commits, therefore wait until previous batch is committed
+	    if (!m_session.wait_for_previous_batch (m_batch_id))
+	      {
+		/* the session failed before the turn of this batch: without the previous one it must not stay */
+		is_done = false;
+		xtran_server_abort (&thread_ref);
+	      }
+	    else if (is_syntax_check_only)
 	      {
 		/* a check-only batch stores no row, so the payload chains it wrote must not stay either */
 		xtran_server_abort (&thread_ref);
 	      }
-	    else
+	    else if (xtran_server_commit (&thread_ref, false) != TRAN_UNACTIVE_COMMITTED)
 	      {
-		xtran_server_commit (&thread_ref, false);
+		/* rolled back instead: the session fails, so the next batch does not commit */
+		is_done = false;
+		report_failure ("Commit");
+		m_session.fail ();
 	      }
 
-	    // update load statistics after commit
-	    m_session.stats_update_rows_committed (rows_number);
-	    m_session.stats_update_last_committed_line (line_no + 1);
-
-	    MSGCAT_LOADDB_MSG msg_type;
-	    if (m_session.get_args ().syntax_check)
+	    if (is_done)
 	      {
-		msg_type = LOADDB_MSG_INSTANCE_COUNT;
-	      }
-	    else
-	      {
-		msg_type = LOADDB_MSG_COMMITTED_INSTANCES;
-	      }
+		// update load statistics after commit
+		m_session.stats_update_rows_committed (rows_number);
+		m_session.stats_update_last_committed_line (line_no + 1);
 
-	    // the batch is committed: without memory only its message is lost
-	    (void) cubmem::catch_alloc_error ([&] ()
-	    {
-	      m_session.append_log_msg (msg_type, class_name.c_str (), rows_number);
-	    });
+		MSGCAT_LOADDB_MSG msg_type;
+		if (m_session.get_args ().syntax_check)
+		  {
+		    msg_type = LOADDB_MSG_INSTANCE_COUNT;
+		  }
+		else
+		  {
+		    msg_type = LOADDB_MSG_COMMITTED_INSTANCES;
+		  }
+
+		// the batch is committed: without memory only its message is lost
+		(void) cubmem::catch_alloc_error ([&] ()
+		{
+		  m_session.append_log_msg (msg_type, class_name.c_str (), rows_number);
+		});
+	      }
 	  }
 
 	// notify session that batch is done; the clientids stay in the slot after the index is freed, and the next
@@ -362,7 +374,7 @@ namespace cubload
 	/* without memory for the message the client still sees that the session failed */
 	(void) cubmem::catch_alloc_error ([&] ()
 	{
-	  report_failure ("Batch ");
+	  report_failure ("Execution");
 	});
 	m_session.fail ();
 
@@ -583,6 +595,7 @@ namespace cubload
 	const char *reason = er_msg ();
 	std::string msg = what;
 
+	msg.append (" of batch ");
 	msg.append (std::to_string ((long long) m_batch_id));
 	msg.append (" failed: ");
 	msg.append (reason != NULL ? reason : "unknown error");
@@ -683,18 +696,19 @@ namespace cubload
     return m_last_batch_id == m_max_batch_id;
   }
 
-  void
+  bool
   session::wait_for_previous_batch (const batch_id id)
   {
     auto pred = [this, &id] () -> bool { return is_failed () || id == (m_last_batch_id + 1); };
 
-    if (id == FIRST_BATCH_ID || pred ())
+    if (id == FIRST_BATCH_ID)
       {
-	return;
+	return true;
       }
 
     std::unique_lock<std::mutex> ulock (m_mutex);
     m_cond_var.wait (ulock, pred);
+    return id == (m_last_batch_id + 1);
   }
 
   void
