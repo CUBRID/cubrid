@@ -128,6 +128,7 @@ static int synccoll_check (const char *db_name, int *db_obs_coll_cnt, int *new_s
 static int synccoll_check_tables (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 static int synccoll_check_foreign_keys (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 static int synccoll_check_attrs (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
+static bool synccoll_text_uses_collation (const char *text, const char *coll_name);
 static int synccoll_check_views (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 static int synccoll_check_triggers (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 static int synccoll_check_function_indexes (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
@@ -3340,7 +3341,7 @@ synccoll_check (const char *db_name, int *db_obs_coll_cnt, int *new_sys_coll_cnt
       for (j = 0; j < LANG_MAX_COLLATIONS; j++)
 	{
 	  lc = lang_get_collation (j);
-	  if (strcmp (db_coll->coll_name, lc->coll.coll_name) == 0)
+	  if (strcasecmp (db_coll->coll_name, lc->coll.coll_name) == 0)
 	    {
 	      sys_coll_found[j] = 1;
 	      sys_coll_found_cnt++;
@@ -3362,7 +3363,7 @@ synccoll_check (const char *db_name, int *db_obs_coll_cnt, int *new_sys_coll_cnt
 	  check_func_index = true;
 	  is_obs_coll = true;
 	}
-      else if (strcmp (lc->coll.coll_name, db_coll->coll_name))
+      else if (strcasecmp (lc->coll.coll_name, db_coll->coll_name))
 	{
 	  check_tables = true;
 	  check_views = true;
@@ -4207,6 +4208,199 @@ exit_on_error:
 #undef ARRAY_DEFAULT_SIZE
 }
 
+/*
+ * synccoll_is_ident_char () - check whether a byte can be part of an unquoted word
+ *   return: true if alphanumeric, '_' or a byte of a multibyte character
+ *   c(in): byte
+ */
+static bool
+synccoll_is_ident_char (unsigned char c)
+{
+  return (char_isalnum (c) || c == '_' || c >= 0x80);
+}
+
+/*
+ * synccoll_skip_comment () - skip a comment that starts at text
+ *   return: position after the comment, or text if no comment starts there
+ *   text(in): position in a SQL text
+ */
+static const char *
+synccoll_skip_comment (const char *text)
+{
+  const char *p = text;
+
+  if ((p[0] == '-' && p[1] == '-') || (p[0] == '/' && p[1] == '/'))
+    {
+      while (*p != '\0' && *p != '\n')
+	{
+	  p++;
+	}
+    }
+  else if (p[0] == '/' && p[1] == '*')
+    {
+      p = strstr (p + 2, "*/");
+      p = (p == NULL) ? text + strlen (text) : p + 2;
+    }
+
+  return p;
+}
+
+/*
+ * synccoll_skip_quoted () - skip a string literal or a quoted identifier that starts at text
+ *   return: position after the closing quote, or text if no quoted part starts there
+ *   text(in): position in a SQL text
+ *   close_quote(out): closing quote character, or 0 if no quoted part starts there
+ */
+static const char *
+synccoll_skip_quoted (const char *text, char *close_quote)
+{
+  const char *p;
+  char quote;
+
+  switch (*text)
+    {
+    case '\'':
+    case '"':
+    case '`':
+      quote = *text;
+      break;
+    case '[':
+      quote = ']';
+      break;
+    default:
+      *close_quote = 0;
+      return text;
+    }
+
+  *close_quote = quote;
+  for (p = text + 1; *p != '\0'; p++)
+    {
+      if (*p == quote)
+	{
+	  if (quote == '\'' && p[1] == '\'')
+	    {
+	      /* '' inside a string literal */
+	      p++;
+	      continue;
+	    }
+	  return p + 1;
+	}
+    }
+
+  return p;
+}
+
+/*
+ * synccoll_text_uses_collation () - check whether a stored SQL text names a collation after COLLATE
+ *   return: true if the text has COLLATE followed by coll_name
+ *   text(in): view query spec, trigger condition or action, or function index expression
+ *   coll_name(in): collation name
+ *
+ *   Note: The keyword and the name are compared case-insensitively, as the parser looks up collation names
+ *	   (CBRD-27629). The name may be quoted with '', "", `` or []. White-spaces and comments may come between
+ *	   the keyword and the name. String literals, quoted identifiers and comments elsewhere are skipped.
+ *	   Comparing the whole name keeps a collation from matching another one that starts with its name.
+ */
+static bool
+synccoll_text_uses_collation (const char *text, const char *coll_name)
+{
+  const char *p = text;
+  const size_t coll_name_len = strlen (coll_name);
+
+  if (text == NULL)
+    {
+      return false;
+    }
+
+  while (*p != '\0')
+    {
+      const char *next;
+      char close_quote;
+
+      next = synccoll_skip_comment (p);
+      if (next != p)
+	{
+	  p = next;
+	  continue;
+	}
+
+      next = synccoll_skip_quoted (p, &close_quote);
+      if (next != p)
+	{
+	  p = next;
+	  continue;
+	}
+
+      if (!synccoll_is_ident_char ((unsigned char) *p))
+	{
+	  p++;
+	  continue;
+	}
+
+      /* an unquoted word */
+      next = p;
+      while (synccoll_is_ident_char ((unsigned char) *next))
+	{
+	  next++;
+	}
+
+      if (next - p == (int) strlen ("collate") && strncasecmp (p, "collate", next - p) == 0)
+	{
+	  const char *name;
+	  const char *name_end;
+
+	  /* skip white-spaces and comments up to the collation name */
+	  for (;;)
+	    {
+	      const char *q = synccoll_skip_comment (next);
+
+	      if (q != next)
+		{
+		  next = q;
+		}
+	      else if (char_isspace ((unsigned char) *next))
+		{
+		  next++;
+		}
+	      else
+		{
+		  break;
+		}
+	    }
+
+	  name_end = synccoll_skip_quoted (next, &close_quote);
+	  if (name_end != next)
+	    {
+	      /* quoted name: compare what is between the quotes */
+	      name = next + 1;
+	      next = name_end;
+	      if (name_end > name && name_end[-1] == close_quote)
+		{
+		  name_end--;
+		}
+	    }
+	  else
+	    {
+	      name = next;
+	      while (synccoll_is_ident_char ((unsigned char) *name_end))
+		{
+		  name_end++;
+		}
+	      next = name_end;
+	    }
+
+	  if ((size_t) (name_end - name) == coll_name_len && strncasecmp (name, coll_name, coll_name_len) == 0)
+	    {
+	      return true;
+	    }
+	}
+
+      p = next;
+    }
+
+  return false;
+}
+
 static int
 synccoll_check_views (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync)
 {
@@ -4219,6 +4413,7 @@ synccoll_check_views (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * ne
   DB_VALUE view_name_val;
   DB_VALUE owner_name_val;
   DB_VALUE query_spec_val;
+  bool is_header_printed = false;
   int error = NO_ERROR;
 
   memset (&query_error, 0, sizeof (DB_QUERY_ERROR));
@@ -4250,14 +4445,9 @@ synccoll_check_views (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * ne
 		"[a].[class_of] "
 	    ") AS [a] ON [a].[class_of] = [q].[class_of]"
 	"WHERE "
-	  "LOCATE ('collate %s', [q].[spec]) > 0 "
-	  /* This is to distinguish between "collate utf8_de_exp" and "collate utf8_de_exp_ai_ci".
-	   * This is just one example, other collations could be the target. */
-	  "AND LOCATE ('collate %s', [q].[spec]) != LOCATE ('collate %s_', [q].[spec])",
-	db_coll->coll_id,
-	db_coll->coll_name,
-	db_coll->coll_name,
-	db_coll->coll_name);
+	  /* candidates only; synccoll_text_uses_collation () checks the collation name */
+	  "LOCATE ('collate', LOWER ([q].[spec])) > 0",
+	db_coll->coll_id);
   // *INDENT-ON*
 
   error = db_compile_and_execute_local (query, &query_result, &query_error);
@@ -4280,10 +4470,6 @@ synccoll_check_views (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * ne
 
       goto exit;
     }
-
-  fprintf (stdout, "----------------------------------------\n");
-  fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SYNCCOLLDB, SYNCCOLLDB_MSG_VIEW_OBS_COLL),
-	   db_coll->coll_name);
 
   do
     {
@@ -4344,6 +4530,23 @@ synccoll_check_views (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * ne
       assert (DB_VALUE_TYPE (&value) == DB_TYPE_INTEGER);
       need_check = db_get_int (&value);
       db_value_clear (&value);
+
+      if (!synccoll_text_uses_collation (query_spec, db_coll->coll_name))
+	{
+	  db_value_clear (&view_name_val);
+	  db_value_clear (&owner_name_val);
+	  db_value_clear (&query_spec_val);
+	  continue;
+	}
+
+      if (!is_header_printed)
+	{
+	  fprintf (stdout, "----------------------------------------\n");
+	  fprintf (stdout,
+		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SYNCCOLLDB, SYNCCOLLDB_MSG_VIEW_OBS_COLL),
+		   db_coll->coll_name);
+	  is_header_printed = true;
+	}
 
       if (is_system_class)
 	{
@@ -4417,6 +4620,8 @@ synccoll_check_triggers (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool *
   DB_VALUE trigger_name_val;
   DB_VALUE owner_name_val;
   DB_VALUE trigger_cond_val;
+  DB_VALUE trigger_action_val;
+  bool is_header_printed = false;
 
   int error = NO_ERROR;
 
@@ -4425,18 +4630,23 @@ synccoll_check_triggers (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool *
   db_make_null (&trigger_name_val);
   db_make_null (&owner_name_val);
   db_make_null (&trigger_cond_val);
+  db_make_null (&trigger_action_val);
 
   // *INDENT-OFF*
   sprintf (query,
   	"SELECT "
 	  "[t].[name] AS [trigger_name], "
 	  "LOWER ([t].[owner].[name]) AS [owner_name], "
-	  "[t].[condition] AS [condition] "
+	  "[t].[condition] AS [condition], "
+	  "CASE WHEN [t].[action_type] = %d THEN [t].[action_definition] END AS [action] "
 	"FROM "
 	  "[_db_trigger] AS [t] "
 	"WHERE "
-	  "LOCATE ('collate %s', [t].[condition]) > 0",
-	db_coll->coll_name);
+	  /* candidates only; synccoll_text_uses_collation () checks the collation name */
+	  "LOCATE ('collate', LOWER ([t].[condition])) > 0 "
+	  "OR ([t].[action_type] = %d AND LOCATE ('collate', LOWER ([t].[action_definition])) > 0)",
+	TR_ACT_EXPRESSION,
+	TR_ACT_EXPRESSION);
   // *INDENT-ON*
 
   error = db_compile_and_execute_local (query, &query_result, &query_error);
@@ -4460,15 +4670,13 @@ synccoll_check_triggers (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool *
       goto exit;
     }
 
-  fprintf (stdout, "----------------------------------------\n");
-  fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SYNCCOLLDB, SYNCCOLLDB_MSG_TRIG_OBS_COLL),
-	   db_coll->coll_name);
-
   do
     {
       const char *trigger_name = NULL;
       const char *owner_name = NULL;
       const char *trigger_cond = NULL;
+      const char *trigger_action = NULL;
+      bool is_cond_using = false;
 
       /* trigger_name */
       error = db_query_get_tuple_value (query_result, 0, &trigger_name_val);
@@ -4498,10 +4706,45 @@ synccoll_check_triggers (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool *
 	  ASSERT_ERROR ();
 	  goto exit_on_error;
 	}
-      assert (DB_VALUE_TYPE (&trigger_cond_val) == DB_TYPE_STRING);
-      trigger_cond = db_get_string (&trigger_cond_val);
+      if (!DB_IS_NULL (&trigger_cond_val))
+	{
+	  assert (DB_VALUE_TYPE (&trigger_cond_val) == DB_TYPE_STRING);
+	  trigger_cond = db_get_string (&trigger_cond_val);
+	}
 
-      fprintf (stdout, "%s.%s | %s\n", owner_name, trigger_name, trigger_cond);
+      /* trigger_action: only the action of an expression; a PRINT action is a message, not SQL */
+      error = db_query_get_tuple_value (query_result, 3, &trigger_action_val);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit_on_error;
+	}
+      if (!DB_IS_NULL (&trigger_action_val))
+	{
+	  assert (DB_VALUE_TYPE (&trigger_action_val) == DB_TYPE_STRING);
+	  trigger_action = db_get_string (&trigger_action_val);
+	}
+
+      is_cond_using = synccoll_text_uses_collation (trigger_cond, db_coll->coll_name);
+      if (!is_cond_using && !synccoll_text_uses_collation (trigger_action, db_coll->coll_name))
+	{
+	  db_value_clear (&trigger_name_val);
+	  db_value_clear (&owner_name_val);
+	  db_value_clear (&trigger_cond_val);
+	  db_value_clear (&trigger_action_val);
+	  continue;
+	}
+
+      if (!is_header_printed)
+	{
+	  fprintf (stdout, "----------------------------------------\n");
+	  fprintf (stdout,
+		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SYNCCOLLDB, SYNCCOLLDB_MSG_TRIG_OBS_COLL),
+		   db_coll->coll_name);
+	  is_header_printed = true;
+	}
+
+      fprintf (stdout, "%s.%s | %s\n", owner_name, trigger_name, is_cond_using ? trigger_cond : trigger_action);
       fprintf (f_stmt, "DROP TRIGGER [%s].[%s];\n", owner_name, trigger_name);
 
       *need_manual_sync = true;
@@ -4509,6 +4752,7 @@ synccoll_check_triggers (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool *
       db_value_clear (&trigger_name_val);
       db_value_clear (&owner_name_val);
       db_value_clear (&trigger_cond_val);
+      db_value_clear (&trigger_action_val);
     }
   while ((error = db_query_next_tuple (query_result)) == DB_CURSOR_SUCCESS);
 
@@ -4534,6 +4778,7 @@ exit_on_error:
   db_value_clear (&trigger_name_val);
   db_value_clear (&owner_name_val);
   db_value_clear (&trigger_cond_val);
+  db_value_clear (&trigger_action_val);
 
   if (query_result != NULL)
     {
@@ -4559,6 +4804,7 @@ synccoll_check_function_indexes (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt
   DB_VALUE owner_name_val;
   DB_VALUE index_name_val;
   DB_VALUE index_func_expr_val;
+  bool is_header_printed = false;
   int error = NO_ERROR;
 
   memset (&query_error, 0, sizeof (DB_QUERY_ERROR));
@@ -4588,9 +4834,9 @@ synccoll_check_function_indexes (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt
 	  "LEFT OUTER JOIN [_db_partition] AS [p] "
 	    "ON [p].[class_of] = [i].[class_of] AND [p].[pname] IS NOT NULL "
 	"WHERE "
-	  "LOCATE ('%s', [k].[func]) > 0 " /* Why not 'collate %s'? */
-	  "AND [p].[pname] IS NULL",
-	db_coll->coll_name);
+	  /* candidates only; synccoll_text_uses_collation () checks the collation name */
+	  "LOCATE ('collate', LOWER ([k].[func])) > 0 "
+	  "AND [p].[pname] IS NULL");
   // *INDENT-ON*
 
   error = db_compile_and_execute_local (query, &query_result, &query_error);
@@ -4613,10 +4859,6 @@ synccoll_check_function_indexes (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt
 
       goto exit;
     }
-
-  fprintf (stdout, "----------------------------------------\n");
-  fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SYNCCOLLDB, SYNCCOLLDB_MSG_FI_OBS_COLL),
-	   db_coll->coll_name);
 
   do
     {
@@ -4676,6 +4918,24 @@ synccoll_check_function_indexes (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt
 	}
       assert (DB_VALUE_TYPE (&index_func_expr_val) == DB_TYPE_STRING);
       index_func_expr = db_get_string (&index_func_expr_val);
+
+      if (!synccoll_text_uses_collation (index_func_expr, db_coll->coll_name))
+	{
+	  db_value_clear (&class_name_val);
+	  db_value_clear (&owner_name_val);
+	  db_value_clear (&index_name_val);
+	  db_value_clear (&index_func_expr_val);
+	  continue;
+	}
+
+      if (!is_header_printed)
+	{
+	  fprintf (stdout, "----------------------------------------\n");
+	  fprintf (stdout,
+		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SYNCCOLLDB, SYNCCOLLDB_MSG_FI_OBS_COLL),
+		   db_coll->coll_name);
+	  is_header_printed = true;
+	}
 
       if (is_system_class)
 	{

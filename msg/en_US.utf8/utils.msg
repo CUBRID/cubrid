@@ -1146,7 +1146,7 @@ Table | Index | Function expression\n
 48 Contents of '%1$s' system table was updated with new system collations.\n
 49 Updating system collations may cause corruption of database. Continue (y/n) ?\n
 50 Collation '%1$s' (Id: %2$d) not found in database or changed in new system configuration.\n
-51 Triggers having condition containing collation '%1$s'; they should be redefined :\nTrigger | Condition\n
+51 Triggers having condition or action containing collation '%1$s'; they should be redefined :\nTrigger | Condition or Action\n
 52 Query views containing collation '%1$s'; they should be redefined :\nView | Query\n
 53 Attributes having collation '%1$s'; they should be redefined.\nTable | Attribute Domain\n
 54 Manual intervention on database is required.\n\
