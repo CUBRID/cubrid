@@ -3946,6 +3946,7 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
       }
   }
   csql_wire_set_interactive (csql_Is_interactive);
+  csql_wire_set_no_triggers (!csql_arg->trigger_action_flag);
   if (csql_wire_connect (csql_arg->db_name, csql_arg->user_name, csql_arg->passwd, client_type) != NO_ERROR)
     {
       if (!csql_Is_interactive || csql_arg->passwd != NULL || !csql_wire_prompt_password ())
@@ -4859,7 +4860,8 @@ csql_server_execute_request (const CSQL_ARGUMENT * csql_arg, const CSQL_SERVER_E
 
   if (csc_bracket_is_active ())
     {
-      if (!csql_arg->trigger_action_flag)
+      /* a driver's session sends its own flags: only csql's own session runs without triggers */
+      if (!csql_arg->trigger_action_flag && BOOT_CSQL_CLIENT_TYPE (db_get_client_type ()))
 	{
 	  db_disable_trigger ();
 	}
@@ -4933,7 +4935,8 @@ csql_server_session_cmd_request (const CSQL_ARGUMENT * csql_arg, const CSQL_SERV
 
   if (csc_bracket_is_active ())
     {
-      if (!csql_arg->trigger_action_flag)
+      /* a driver's session sends its own flags: only csql's own session runs without triggers */
+      if (!csql_arg->trigger_action_flag && BOOT_CSQL_CLIENT_TYPE (db_get_client_type ()))
 	{
 	  db_disable_trigger ();
 	}

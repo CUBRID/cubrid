@@ -110,6 +110,7 @@ extern "C"
   extern void csql_wire_set_echo_on (bool on);
   extern void csql_wire_set_trace (bool on);
   extern void csql_wire_set_interactive (bool on);
+  extern void csql_wire_set_no_triggers (bool no_triggers);
 
 /* session identity for the \u \d \h prompt escapes (the thin client has no
  * local login); csql_wire_user_name asks the server, NULL on failure */

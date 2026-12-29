@@ -83,6 +83,7 @@ static unsigned int wire_Token = 0;
 static unsigned int wire_Session_id = 0;
 static bool wire_Local = false;
 static bool wire_Master = false;	/* connected through the host's cub_master (remote adoption) */
+static bool wire_No_triggers = false;	/* csql_wire_set_no_triggers () */
 static bool wire_Cdc = false;	/* the connection is the CDC API's (csql_wire_connect_cdc) */
 static char wire_Host[256];
 static int wire_Port = 0;
@@ -1104,12 +1105,13 @@ csql_wire_connect (const char *db_name, const char *user_name, const char *passw
     {
       /* The broker handoff synthesizes the client type from ACCESS_MODE (a
        * broker property), so a remote thin csql cannot carry --read-only /
-       * --sysadm / --skip-vacuum semantics.  Refuse those modes for db@host
+       * --sysadm / --skip-vacuum semantics, and the server lets no broker
+       * session switch its triggers off.  Refuse those modes for db@host
        * rather than silently degrading to a plain RW broker session. */
-      if (client_type != DB_CLIENT_TYPE_CSQL)
+      if (client_type != DB_CLIENT_TYPE_CSQL || wire_No_triggers)
 	{
 	  wire_set_error (ER_FAILED,
-			  "--sysadm / --read-only / --skip-vacuum are not supported for a remote "
+			  "--sysadm / --read-only / --skip-vacuum / --no-trigger-action are not supported for a remote "
 			  "connection (db@host); use them on a local connection");
 	  return ER_FAILED;
 	}
@@ -1210,6 +1212,13 @@ void
 csql_wire_set_interactive (bool on)
 {
   wire_Interactive = on;
+}
+
+/* the session runs without triggers (csql --no-trigger-action) */
+void
+csql_wire_set_no_triggers (bool no_triggers)
+{
+  wire_No_triggers = no_triggers;
 }
 
 void
