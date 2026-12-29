@@ -2689,16 +2689,6 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
   bool sink_aborted = tran_entry_p->is_dblink_sink_aborted;
   tran_entry_p->is_dblink_sink_aborted = false;
 
-  /* Each cursor rewind scan releases its shared connection when its query ends, so none should be left here.
-   * If a query of the transaction is still running, its scans may still use their connections.
-   * They are left for those scans to release. */
-  if (tran_entry_p->dblink_rewind_entry != NULL && !qmgr_has_query_in_progress (tran_entry_p))
-    {
-      assert (false);
-      dblink_end_rewind_conns (tran_entry_p->dblink_rewind_entry);
-      tran_entry_p->dblink_rewind_entry = NULL;
-    }
-
   if (!is_abort && (sink_aborted || qmgr_dblink_is_partial_abort_kept (thread_p)))
     {
       /* A sink statement failed on a connection that could not be rolled back statement by statement,
@@ -2815,6 +2805,18 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
    * function, as do log_commit_local() and logtb_release_tran_index(). Without it the mark reaches
    * whoever is assigned the index next. */
   tran_entry_p->is_dblink_sink_aborted = false;
+
+  /* Each cursor rewind scan releases its shared connection when its query ends.
+   * So none should be left here. If a query of the transaction is still running, its scans may
+   * still use their connections. They are left for those scans to release.
+   * Clearing the list here also covers a transaction that ends through log_abort() alone and an
+   * index that is released without an abort. */
+  if (tran_entry_p->dblink_rewind_entry != NULL && !qmgr_has_query_in_progress (tran_entry_p))
+    {
+      assert (false);
+      dblink_end_rewind_conns (tran_entry_p->dblink_rewind_entry);
+      tran_entry_p->dblink_rewind_entry = NULL;
+    }
 
   /* if the transaction is committing, clear relative cache entries */
   if (tran_entry_p->modified_classes_p)
