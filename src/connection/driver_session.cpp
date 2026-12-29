@@ -1621,6 +1621,10 @@ retire:
 	}
       if (registered)
 	{
+	  if (conn != NULL)
+	    {
+	      css_begin_session_conn_end (conn);
+	    }
 	  if (!tran_lost)
 	    {
 	      (void) boot_unregister_client (tm_Tran_index);
@@ -1779,6 +1783,10 @@ fail:
 	}
       if (s->registered)
 	{
+	  if (s->conn != NULL)
+	    {
+	      css_begin_session_conn_end (s->conn);
+	    }
 	  (void) boot_unregister_client (tm_Tran_index);
 	  tm_Tran_index = NULL_TRAN_INDEX;
 	}

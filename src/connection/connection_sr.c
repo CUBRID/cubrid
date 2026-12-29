@@ -1557,6 +1557,8 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
 		    {
 		      wake_session = true;
 		      client_id = conn->client_id;
+		      /* under the lock: the session gives its index back only after css_begin_session_conn_end () */
+		      (void) logtb_set_tran_index_interrupt (thread_get_thread_entry_info (), tran_index, true);
 		    }
 		  else
 		    {
@@ -1576,15 +1578,37 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
 
   if (wake_session)
     {
-      css_wake_session_of_tran (tran_index, client_id);
+      /* it raises nothing: the index may be another session's by now */
+      net_server_wakeup_suspended (thread_get_thread_entry_info (), tran_index, client_id);
     }
 
   return error;
 }
 
 /*
- * css_wake_session_of_tran() - the interrupt and the wake of a session whose socket a kill has shut, or whose client
- *                              hung up (cas_csql.cpp's csql_hangup_watch)
+ * css_begin_session_conn_end() - a driver session is about to give its transaction index back
+ *   return: void
+ *   conn(in/out):
+ *
+ * Note: a kill finds a connection by its session or its index and interrupts that index while it holds the lock of the
+ *       active list. From here on it passes this connection by, so it cannot hit the next owner of the index.
+ */
+void
+css_begin_session_conn_end (CSS_CONN_ENTRY * conn)
+{
+  int r;
+
+  START_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+  if (conn->status == CONN_OPEN)
+    {
+      conn->status = CONN_CLOSING;
+    }
+  END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+}
+
+/*
+ * css_wake_session_of_tran() - the interrupt and the wake of a session whose client hung up (cas_csql.cpp's
+ *                              csql_hangup_watch, which ends before the request does: the index stays the session's)
  *   tran_index(in): the session's transaction
  *   client_id(in): the client id of its connection entry
  *
@@ -1612,6 +1636,8 @@ css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_i
   CSS_CONN_ENTRY *conn = NULL;
   int error = ER_FAILED;
   int r;
+  int wake_tran_index = NULL_TRAN_INDEX;
+  int wake_client_id = -1;
 
   if (session_id == DB_EMPTY_SESSION && fallback_tran_index <= 0)
     {
@@ -1631,17 +1657,28 @@ css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_i
 	    {
 	      if (conn->status == CONN_OPEN)
 		{
-		  /* Interrupt before shutdown while holding the conn anchor lock so a reused tran_index is never hit. */
 		  int ti = conn->get_tran_index ();
+		  /* a driver session has no connection worker: its thread reads the driver's socket itself */
+		  const bool is_session = cubconn::adoption::registry_shutdown_session (ti);
+
+		  /* Interrupt while holding the conn anchor lock so a reused tran_index is never hit. */
 		  if (ti > 0 && ti != LOG_SYSTEM_TRAN_INDEX)
 		    {
 		      logtb_set_tran_index_interrupt (thread_p, ti, true);
 		    }
 		  conn->status = CONN_CLOSING;
 
-		  css_request_shutdown_conn (conn,
-					     static_cast < uint8_t >
-					     (cubconn::connection::ignore_level::DONT_IGNORE), false, wait_time);
+		  if (is_session)
+		    {
+		      wake_tran_index = ti;
+		      wake_client_id = conn->client_id;
+		    }
+		  else
+		    {
+		      css_request_shutdown_conn (conn,
+						 static_cast < uint8_t >
+						 (cubconn::connection::ignore_level::DONT_IGNORE), false, wait_time);
+		    }
 
 		  error = NO_ERROR;
 		}
@@ -1650,6 +1687,11 @@ css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_i
 	}
 
       END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+    }
+
+  if (wake_tran_index != NULL_TRAN_INDEX)
+    {
+      net_server_wakeup_suspended (thread_p, wake_tran_index, wake_client_id);
     }
 
   return error;

@@ -3610,6 +3610,12 @@ session_claim_kept_context (THREAD_ENTRY * thread_p, const SESSION_ID id, const 
     {
       return ER_SES_SESSION_EXPIRED;
     }
+  if (state_p->force_destroy)
+    {
+      /* the memory limit ended it: the daemon frees it */
+      pthread_mutex_unlock (&state_p->mutex);
+      return ER_SES_SESSION_EXPIRED;
+    }
 
   if (CRYPTO_memcmp (state_p->secret, secret, SESSION_SECRET_SIZE) != 0)
     {

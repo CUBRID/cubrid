@@ -268,22 +268,20 @@ end:
   return (status);
 }
 
+/*
+ * net_server_wakeup_suspended () - wake the suspended thread of an interrupted transaction; it raises no interrupt
+ *   return: void
+ *   tran_index(in):
+ *   client_id(in): only while the transaction is still this client's
+ */
 void
-net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_id)
+net_server_wakeup_suspended (THREAD_ENTRY * thread_p, int tran_index, int client_id)
 {
   THREAD_ENTRY *suspended_p;
-  size_t active_workers;
   bool continue_check;
 
-  /* count and interrupt if possible */
-  active_workers = css_count_transaction_worker_threads (thread_p, tran_index, client_id);
-  if (active_workers > 0)
+  if (css_count_transaction_worker_threads (thread_p, tran_index, client_id) > 0)
     {
-      if (!logtb_is_interrupted_tran (thread_p, false, &continue_check, tran_index))
-	{
-	  logtb_set_tran_index_interrupt (thread_p, tran_index, true);
-	}
-
       /* never try to wake non TRAN_ACTIVE state trans. note that non-TRAN_ACTIVE trans will not be interrupted. */
       if (logtb_is_interrupted_tran (thread_p, false, &continue_check, tran_index))
 	{
@@ -365,6 +363,20 @@ net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_i
 	    }
 	}
     }
+}
+
+void
+net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_id)
+{
+  bool continue_check;
+
+  /* count and interrupt if possible */
+  if (css_count_transaction_worker_threads (thread_p, tran_index, client_id) > 0
+      && !logtb_is_interrupted_tran (thread_p, false, &continue_check, tran_index))
+    {
+      logtb_set_tran_index_interrupt (thread_p, tran_index, true);
+    }
+  net_server_wakeup_suspended (thread_p, tran_index, client_id);
 }
 
 int

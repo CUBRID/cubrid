@@ -93,6 +93,7 @@ extern void net_server_request_begin (THREAD_ENTRY * thread_p, int request);
 extern bool net_server_request_needs_dba (int request);
 extern bool net_server_request_is_refused (THREAD_ENTRY * thread_p, int request);
 extern void net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_id);
+extern void net_server_wakeup_suspended (THREAD_ENTRY * thread_p, int tran_index, int client_id);
 extern int net_server_active_workers (THREAD_ENTRY * thread_p, void *arg, int tran_index, int client_id);
 extern int net_server_conn_down (THREAD_ENTRY * thread_p, int tran_index);
 extern void net_cleanup_server_queues (unsigned int rid);
