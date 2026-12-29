@@ -64,6 +64,9 @@ LONG WINAPI CreateMiniDump (struct _EXCEPTION_POINTERS *pException, char *db_nam
 #else /* WINDOWS */
 static void register_fatal_signal_handler (int signo);
 static void crash_handler (int signo, siginfo_t * siginfo, void *dummyp);
+
+/* a crash callstack takes seconds; a handler that waits for a lock of the crashed thread never ends */
+#define CRASH_CALLSTACK_TIMEOUT 60
 #if !defined (NDEBUG)
 static void abort_handler (int signo, siginfo_t * siginfo, void *dummyp);
 #endif /* !NDEBUG */
@@ -198,6 +201,16 @@ CreateMiniDump (struct _EXCEPTION_POINTERS *pException, char *db_name)
 #else /* WINDOWS */
 
 /*
+ * crash_timeout_handler () - end the server when the crash handler did not, with the core file it would have left
+ */
+static void
+crash_timeout_handler (int signo)
+{
+  (void) os_set_signal_handler (SIGABRT, SIG_DFL);
+  (void) kill (getpid (), SIGABRT);
+}
+
+/*
  * crash_handler(): kill the server and spawn the new server process
  *
  *   returns: none
@@ -217,6 +230,9 @@ crash_handler (int signo, siginfo_t * siginfo, void *dummyp)
       return;
     }
 
+  (void) os_set_signal_handler (SIGALRM, crash_timeout_handler);
+  (void) alarm (CRASH_CALLSTACK_TIMEOUT);
+
   if (er_crash_set_default (signo, siginfo) != NO_ERROR)
     {
       return;
@@ -233,6 +249,9 @@ abort_handler (int signo, siginfo_t * siginfo, void *dummyp)
   int *local_clients_pid = NULL;
   int i, num_clients, client_pid;
   const pid_t server_pid = getpid ();
+
+  (void) os_set_signal_handler (SIGALRM, crash_timeout_handler);
+  (void) alarm (CRASH_CALLSTACK_TIMEOUT);
 
   er_crash_block_record (signo, siginfo);
 
