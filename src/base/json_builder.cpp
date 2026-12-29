@@ -22,6 +22,7 @@
 #include "json_builder.h"
 
 #include "db_rapidjson.hpp"
+#include "error_manager.h"
 #include "rapidjson/prettywriter.h"
 #include "rapidjson/stringbuffer.h"
 
@@ -29,6 +30,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -53,6 +55,9 @@
  * The exception is a node the caller never owned in the first place - the
  * container itself, or one another container has already taken. Those are
  * refused and left where they are, since there is nothing to release.
+ *
+ * The callers are C code, so no std::bad_alloc may leave an entry point. Without
+ * memory it fails like at the node limit, and the trace comes out short.
  */
 
 namespace
@@ -209,7 +214,19 @@ namespace
 	return NULL;
       }
 
-    node_impl *n = new node_impl ();
+    node_impl *n = NULL;
+    try
+      {
+	a->nodes.reserve (a->nodes.size () < a->nodes.capacity () ? 0 : 2 * a->nodes.size () + 16);
+	n = new node_impl ();
+      }
+    catch (const std::bad_alloc &)
+      {
+      }
+    if (n == NULL)
+      {
+	return NULL;
+      }
     n->own.SetNull ();
     if (t != rapidjson::kNullType)
       {
@@ -365,6 +382,27 @@ namespace
       }
   }
 
+  void
+  index_rebuild_or_drop (node_impl *object, const rapidjson::Value *container, size_t cells)
+  {
+    try
+      {
+	if (object->index == NULL)
+	  {
+	    object->index = new key_index ();
+	  }
+	if (object->index != NULL)
+	  {
+	    index_rebuild (object->index, container, cells);
+	  }
+      }
+    catch (const std::bad_alloc &)
+      {
+	delete object->index;
+	object->index = NULL;
+      }
+  }
+
   // *INDENT-OFF*
   inline node_impl *
   as_node (trace_json_t *p)
@@ -378,6 +416,14 @@ namespace
     return reinterpret_cast<trace_json_t *> (n);
   }
   // *INDENT-ON*
+
+  /* The trace is short, the statement goes on: the error of the allocator is not its error. */
+  void
+  no_memory_release (trace_json_t *node)
+  {
+    er_clear ();
+    trace_json_decref (node);
+  }
 
   trace_json_t *
   scalar_new (rapidjson::Value &&v)
@@ -484,7 +530,15 @@ trace_json_string (const char *value)
     {
       return NULL;
     }
-  n->own.SetString (value, (rapidjson::SizeType) strlen (value), n->arena->pool);
+  try
+    {
+      n->own.SetString (value, (rapidjson::SizeType) strlen (value), n->arena->pool);
+    }
+  catch (const std::bad_alloc &)
+    {
+      no_memory_release (as_handle (n));
+      return NULL;
+    }
   return as_handle (n);
 }
 
@@ -553,8 +607,7 @@ trace_json_object_set_new (trace_json_t *object, const char *key, trace_json_t *
 
   if (o->index == NULL && container->MemberCount () >= OBJECT_INDEX_THRESHOLD)
     {
-      o->index = new key_index ();
-      index_rebuild (o->index, container, 4 * (size_t) OBJECT_INDEX_THRESHOLD);
+      index_rebuild_or_drop (o, container, 4 * (size_t) OBJECT_INDEX_THRESHOLD);
     }
 
   if (o->index != NULL)
@@ -589,8 +642,16 @@ trace_json_object_set_new (trace_json_t *object, const char *key, trace_json_t *
 
   /* the key is copied into the pool only once it is known to be a new one */
   pool_type &pool = o->arena->pool;
-  rapidjson::Value k (key, (rapidjson::SizeType) len, pool);
-  container->AddMember (k, *v->value (), pool);
+  try
+    {
+      rapidjson::Value k (key, (rapidjson::SizeType) len, pool);
+      container->AddMember (k, *v->value (), pool);
+    }
+  catch (const std::bad_alloc &)
+    {
+      no_memory_release (value);
+      return -1;
+    }
   slot = container->MemberCount () - 1;
 
   if (o->index != NULL)
@@ -598,7 +659,7 @@ trace_json_object_set_new (trace_json_t *object, const char *key, trace_json_t *
       /* keep the table under a 0.7 load, so a probe stays short */
       if ((o->index->used + 1) * 10 >= o->index->cells.size () * 7)
 	{
-	  index_rebuild (o->index, container, o->index->cells.size () * 2);
+	  index_rebuild_or_drop (o, container, o->index->cells.size () * 2);
 	}
       else
 	{
@@ -660,7 +721,15 @@ trace_json_array_append_new (trace_json_t *array, trace_json_t *value)
       return -1;
     }
 
-  container->PushBack (*v->value (), a->arena->pool);
+  try
+    {
+      container->PushBack (*v->value (), a->arena->pool);
+    }
+  catch (const std::bad_alloc &)
+    {
+      no_memory_release (value);
+      return -1;
+    }
   node_attached (v, a, container->Size () - 1);
   return 0;
 }
@@ -701,19 +770,27 @@ trace_json_dumps (const trace_json_t *node)
       return NULL;
     }
 
-  rapidjson::StringBuffer sb;
-  // *INDENT-OFF*
-  rapidjson::PrettyWriter<rapidjson::StringBuffer> writer (sb);
-  // *INDENT-ON*
-  writer.SetIndent (' ', 2);
-
-  if (!as_node (const_cast<trace_json_t *> (node))->value ()->Accept (writer))
+  try
     {
-      /* the writer refused a value; what is in the buffer is not a document */
+      rapidjson::StringBuffer sb;
+      // *INDENT-OFF*
+      rapidjson::PrettyWriter<rapidjson::StringBuffer> writer (sb);
+      // *INDENT-ON*
+      writer.SetIndent (' ', 2);
+
+      if (!as_node (const_cast<trace_json_t *> (node))->value ()->Accept (writer))
+	{
+	  /* the writer refused a value; what is in the buffer is not a document */
+	  return NULL;
+	}
+
+      return strdup (sb.GetString ());
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_clear ();
       return NULL;
     }
-
-  return strdup (sb.GetString ());
 }
 
 trace_json_t *
@@ -724,7 +801,16 @@ trace_json_loads (const char *text)
       return NULL;
     }
 
-  if (!loads_depth_ok (text))
+  bool is_depth_ok = false;
+  try
+    {
+      is_depth_ok = loads_depth_ok (text);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_clear ();
+    }
+  if (!is_depth_ok)
     {
       /* too deep for the recursive dump, or not JSON; jansson returned NULL too */
       return NULL;
@@ -736,24 +822,29 @@ trace_json_loads (const char *text)
       return NULL;
     }
 
-  bool parsed;
+  bool parsed = false;
 
-  {
-    /* Parse into the arena, so the parsed data outlives this call.
-     *
-     * The text is untrusted - plan_string is whatever was last written to the
-     * trace_plan session variable - so neither flag is tuning. Iterative keeps
-     * the nesting off the C stack, which the default parser overflows.
-     * Validate refuses a string that is not UTF-8, the same rule
-     * trace_json_string () applies on the way in. */
-    rapidjson::Document doc (&n->arena->pool);
-    doc.Parse<rapidjson::kParseIterativeFlag | rapidjson::kParseValidateEncodingFlag> (text);
-    parsed = !doc.HasParseError ();
-    if (parsed)
-      {
-	n->own.Swap (doc);
-      }
-  }
+  try
+    {
+      /* Parse into the arena, so the parsed data outlives this call.
+       *
+       * The text is untrusted - plan_string is whatever was last written to the
+       * trace_plan session variable - so neither flag is tuning. Iterative keeps
+       * the nesting off the C stack, which the default parser overflows.
+       * Validate refuses a string that is not UTF-8, the same rule
+       * trace_json_string () applies on the way in. */
+      rapidjson::Document doc (&n->arena->pool);
+      doc.Parse<rapidjson::kParseIterativeFlag | rapidjson::kParseValidateEncodingFlag> (text);
+      parsed = !doc.HasParseError ();
+      if (parsed)
+	{
+	  n->own.Swap (doc);
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_clear ();
+    }
 
   if (!parsed)
     {
@@ -786,6 +877,16 @@ trace_json_pack (const char *fmt, ...)
   // *INDENT-OFF*
   std::vector<trace_json_t *> taken;
   // *INDENT-ON*
+  try
+    {
+      /* each entry has a character of the format */
+      taken.reserve (strlen (fmt));
+    }
+  catch (const std::bad_alloc &)
+    {
+      no_memory_release (as_handle (root));
+      return NULL;
+    }
   const char *p = fmt + 1;
   bool ok = true;
 

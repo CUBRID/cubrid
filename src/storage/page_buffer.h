@@ -492,6 +492,7 @@ extern int pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void pgbuf_rv_flush_page_dump (FILE * fp, int length, void *data);
 
 extern int pgbuf_get_fix_count (PAGE_PTR pgptr);
+extern bool pgbuf_has_only_own_new_pages (THREAD_ENTRY * thread_p);
 extern int pgbuf_get_hold_count (THREAD_ENTRY * thread_p);
 #if !defined (NDEBUG)
 extern bool pgbuf_holds_heap_or_btree_page (THREAD_ENTRY * thread_p);
@@ -548,6 +549,7 @@ extern bool pgbuf_assign_flushed_pages (THREAD_ENTRY * thread_p);
 
 extern void pgbuf_notify_vacuum_follows (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern void pgbuf_mark_page_for_lru_bottom (THREAD_ENTRY * thread_p, PAGE_PTR page);
+extern void pgbuf_mark_new_page_for_lru_bottom (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern bool pgbuf_is_io_stressful (void);
 
 #if defined (SERVER_MODE)

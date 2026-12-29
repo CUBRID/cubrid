@@ -240,6 +240,7 @@ static void init_compile_context (PARSER_CONTEXT * parser);
 
 static int do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd, bool to_client,
 			       const PT_NODE * write_stmt);
+static void do_discard_select_result (PARSER_CONTEXT * parser, PT_NODE * statement);
 static const PT_NODE *do_get_select_write_spec (const PT_NODE * write_stmt, bool * write_cascades);
 static int do_prepare_and_execute_query_with_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement,
 							XASL_STREAM * stream, QFILE_LIST_ID ** list_id,
@@ -3887,6 +3888,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	case PT_DROP_SERVER:
 	case PT_RENAME_SERVER:
 	case PT_ALTER_SERVER:
+	case PT_CREATE_PACKAGE:
+	case PT_DROP_PACKAGE:
+	case PT_ALTER_PACKAGE:
 
 	case PT_ALTER_SYNONYM:
 	case PT_CREATE_SYNONYM:
@@ -4157,6 +4161,18 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	case PT_ALTER_SERVER:
 	  error = do_alter_server (parser, statement);
+	  break;
+
+	case PT_CREATE_PACKAGE:
+	  error = jsp_create_package (parser, statement);
+	  break;
+
+	case PT_DROP_PACKAGE:
+	  error = jsp_drop_package (parser, statement);
+	  break;
+
+	case PT_ALTER_PACKAGE:
+	  error = jsp_alter_package (parser, statement);
 	  break;
 
 	case PT_VACUUM:
@@ -4820,6 +4836,10 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     case PT_CREATE_SENSITIVITY_LABEL:
     case PT_ALTER_SENSITIVITY_LABEL:
     case PT_DROP_SENSITIVITY_LABEL:
+
+    case PT_CREATE_PACKAGE:
+    case PT_DROP_PACKAGE:
+    case PT_ALTER_PACKAGE:
       /* Need to get dirty version when fetch the instance. That's because we are in an update command. */
       db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
       break;
@@ -5057,6 +5077,15 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     case PT_DROP_SENSITIVITY_LABEL:
       err = do_drop_sensitivity_label (parser, statement);
+      break;
+    case PT_CREATE_PACKAGE:
+      err = jsp_create_package (parser, statement);
+      break;
+    case PT_DROP_PACKAGE:
+      err = jsp_drop_package (parser, statement);
+      break;
+    case PT_ALTER_PACKAGE:
+      err = jsp_alter_package (parser, statement);
       break;
 
     default:
@@ -5739,11 +5768,8 @@ make_cst_item_value (DB_OBJECT * obj, const char *str, DB_VALUE * db_val)
     }
   if (attr_statsp && cst_item.bt_idx > 0 && cst_item.bt_idx <= attr_statsp->n_btstats)
     {
-      for (i = 0; i < cst_item.bt_idx; i++)
-	{
-	  ;
-	}
-      bt_statsp = &attr_statsp->bt_stats[i];
+      /* "#keys(col:n)" counts the indexes from 1 */
+      bt_statsp = &attr_statsp->bt_stats[cst_item.bt_idx - 1];
     }
 
   switch (cst_item.item)
@@ -7803,8 +7829,9 @@ get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char
 	  parser->flag.print_dblink_src_as_written = 0;
 	  parser->custom_print = save_custom;
 
-	  /* kept as it is written when it can be, which compiles to what this statement means */
-	  if (*source != NULL)
+	  /* kept as it is written when it can be, which compiles to what this statement means. A text with BLOB/CLOB read
+	   * as BFILE/CFILE does not: only the printed one has the names of BFILE/CFILE. */
+	  if (*source != NULL && !parser->flag.has_blob_clob_as_external)
 	    {
 	      written = pt_trigger_text_as_written (parser, expr, create->info.create_trigger.text,
 						    create->info.create_trigger.text_base, text_start, text_end, false);
@@ -13557,15 +13584,25 @@ do_evaluate (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   statement->etc = (void *) db_value_copy (&expr_value);
+  if (statement->etc == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
   into_var = statement->info.evaluate.into_var;
 
-  if (into_var && into_var->node_type == PT_NAME && (into_label = into_var->info.name.original) != NULL)
+  if (error == NO_ERROR && into_var && into_var->node_type == PT_NAME
+      && (into_label = into_var->info.name.original) != NULL)
     {
       /* create another DB_VALUE of the new instance for the label_table */
       into_val = db_value_copy (&expr_value);
 
       /* enter {label, ins_val} pair into the label_table */
       error = pt_associate_label_with_value_check_reference (into_label, into_val);
+      if (error != NO_ERROR)
+	{
+	  db_value_free ((DB_VALUE *) statement->etc);
+	  statement->etc = NULL;
+	}
     }
 
   pr_clear_value (&expr_value);
@@ -16948,15 +16985,24 @@ call_method (PARSER_CONTEXT * parser, PT_NODE * statement)
 	   * Save the method result.
 	   */
 	  statement->etc = (void *) db_value_copy (&ret_val);
+	  if (statement->etc == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	    }
 
-	  if ((into = statement->info.method_call.to_return_var) != NULL && into->node_type == PT_NAME
-	      && (into_label = into->info.name.original) != NULL)
+	  if (error == NO_ERROR && (into = statement->info.method_call.to_return_var) != NULL
+	      && into->node_type == PT_NAME && (into_label = into->info.name.original) != NULL)
 	    {
 	      /* create another DB_VALUE of the new instance for the label_table */
 	      ins_val = db_value_copy (&ret_val);
 
 	      /* enter {label, ins_val} pair into the label_table */
 	      error = pt_associate_label_with_value_check_reference (into_label, ins_val);
+	      if (error != NO_ERROR)
+		{
+		  db_value_free ((DB_VALUE *) statement->etc);
+		  statement->etc = NULL;
+		}
 	    }
 	}
     }
@@ -17068,6 +17114,19 @@ do_get_select_write_spec (const PT_NODE * write_stmt, bool * write_cascades)
       assert (false);
       return NULL;
     }
+}
+
+/*
+ * do_discard_select_result () - release the result of a query that ran, when the statement fails after it
+ *   return: none
+ *   parser(in/out): Parser context
+ *   statement(in/out): the statement, its etc is the list of the result
+ */
+static void
+do_discard_select_result (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  cursor_free_self_list_id (statement->etc);
+  pt_end_query (parser, NULL_QUERY_ID);
 }
 
 /*
@@ -17230,12 +17289,18 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 		    {
 		      for (i = 0, v = vals; i < into_cnt && into; i++, v++, into = into->next)
 			{
-			  if (into->node_type == PT_NAME && (into_label = into->info.name.original) != NULL)
+			  /* another error of a label is replaced by the result of the next one */
+			  if (error != ER_OUT_OF_VIRTUAL_MEMORY && into->node_type == PT_NAME
+			      && (into_label = into->info.name.original) != NULL)
 			    {
 			      error = pt_associate_label_with_value_check_reference (into_label, db_value_copy (v));
 			    }
 			  db_value_clear (v);
 			}
+		    }
+		  else if (pt_has_error (parser) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      error = ER_OUT_OF_VIRTUAL_MEMORY;
 		    }
 		  else if (into->node_type == PT_NAME)
 		    {
@@ -17243,6 +17308,10 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 				  into->info.name.original);
 		    }
 		  free_and_init (vals);
+		  if (error < NO_ERROR)
+		    {
+		      do_discard_select_result (parser, statement);
+		    }
 		}
 	    }
 	  else
@@ -17563,6 +17632,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* the plan about to be looked up or compiled says again whether the statement is a target */
   statement->flag.bind_watch_candidate = 0;
   statement->info.query.limit_opt_flags = 0;
+  statement->flag.limit_opt_unchecked = 0;
   statement->flag.plan_deferred = 0;
   /* look up server's XASL cache for this query string and get XASL file id (XASL_ID) returned if found */
   contextp->recompile_xasl = statement->flag.recompile;
@@ -17597,10 +17667,19 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  /* TODO: we can treat the different cases of MRO by hacking query string. */
 	  if (pt_recompile_for_limit_optimizations (parser, statement, stream.xasl_header->xasl_flag))
 	    {
-	      contextp->recompile_xasl = true;
-	      if (stream.xasl_id != NULL)
+	      if (pt_is_limit_unseen (parser, statement))
 		{
-		  free_and_init (stream.xasl_id);
+		  /* no value is not a value the plan does not suit. A plan made here would have no LIMIT either and
+		   * replace the one the other sessions use, until the first execution replaced it again. */
+		  statement->flag.limit_opt_unchecked = 1;
+		}
+	      else
+		{
+		  contextp->recompile_xasl = true;
+		  if (stream.xasl_id != NULL)
+		    {
+		      free_and_init (stream.xasl_id);
+		    }
 		}
 	    }
 	  /* the marks below describe the cached plan, and only while it is kept: a LIKE or LIMIT recompile above
@@ -17895,11 +17974,11 @@ do_subquery_positions (const PARSER_CONTEXT * parser, PARSER_CONTEXT * context, 
 int
 do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
-  int err = NO_ERROR;
+  int err = NO_ERROR, clone_err = NO_ERROR;
   PARSER_CONTEXT context;
   int i, sub_idx, var_count;
   PT_NODE *hv, *save_next = NULL;
-  PT_NODE **host_var_p, *prev;
+  PT_NODE **host_var_p = NULL, *prev;
   PT_MISC_TYPE save_flag;
 #if !defined (NDEBUG)
   /* the heads of parser's lists that context appends to, to check below that parser's own lists stay as they were */
@@ -17962,7 +18041,11 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  /* CBRD-27583: a user position the subquery reads only by its derived positions, whose plan domain takes the
 	   * user's value (pt_decide_position_collation) */
 	  stmt->sub_host_var_index[stmt->sub_host_var_count] = i;
-	  db_value_clone (&parser->host_variables[i], &context.host_variables[stmt->sub_host_var_count]);
+	  if (db_value_clone (&parser->host_variables[i], &context.host_variables[stmt->sub_host_var_count]) !=
+	      NO_ERROR)
+	    {
+	      clone_err = er_errid ();
+	    }
 	  stmt->sub_host_var_count++;
 	}
       if (host_var_p[i])
@@ -17974,7 +18057,10 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 		{
 		  sub_idx = stmt->sub_host_var_count;
 		  stmt->sub_host_var_index[sub_idx] = i;
-		  db_value_clone (&parser->host_variables[i], &context.host_variables[sub_idx]);
+		  if (db_value_clone (&parser->host_variables[i], &context.host_variables[sub_idx]) != NO_ERROR)
+		    {
+		      clone_err = er_errid ();
+		    }
 		  stmt->sub_host_var_count++;
 		  break;
 		}
@@ -17992,7 +18078,12 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	}
     }
 
+  /* always: it puts arrays of context's own, freed below, in the place of parser's */
   err = do_subquery_positions (parser, &context, stmt);
+  if (clone_err != NO_ERROR)
+    {
+      err = clone_err;
+    }
 
   /* save the flag for main query's prepare */
   save_flag = stmt->info.query.is_subquery;
@@ -18110,13 +18201,19 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
 
 	  for (i = 0; i < info[q].host_var_count; i++)
 	    {
-	      pr_clone_value (&parser->host_variables[info[q].host_var_index[i]], &host_variables[i]);
+	      if (pr_clone_value (&parser->host_variables[info[q].host_var_index[i]], &host_variables[i]) != NO_ERROR)
+		{
+		  err = er_errid ();
+		}
 	    }
 	}
 
-      err =
-	execute_query (&info[q].xasl_id, &query_id, info[q].host_var_count, host_variables,
-		       &list_id, RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION, NULL, NULL);
+      if (err == NO_ERROR)
+	{
+	  err =
+	    execute_query (&info[q].xasl_id, &query_id, info[q].host_var_count, host_variables,
+			   &list_id, RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION, NULL, NULL);
+	}
 
       if (host_variables)
 	{
@@ -18166,10 +18263,10 @@ int
 do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
   QUERY_ID query_id = NULL_QUERY_ID;
-  QFILE_LIST_ID *list_id;
+  QFILE_LIST_ID *list_id = NULL;
   DB_VALUE *host_variables = NULL;
   CACHE_TIME clt_cache_time;
-  int err, i, flag = RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION;
+  int err = NO_ERROR, i, flag = RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION;
 
   CACHE_TIME_RESET (&clt_cache_time);
 
@@ -18185,13 +18282,19 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
       for (i = 0; i < stmt->sub_host_var_count; i++)
 	{
-	  pr_clone_value (&parser->host_variables[stmt->sub_host_var_index[i]], &host_variables[i]);
+	  if (pr_clone_value (&parser->host_variables[stmt->sub_host_var_index[i]], &host_variables[i]) != NO_ERROR)
+	    {
+	      err = er_errid ();
+	    }
 	}
     }
 
-  err =
-    execute_query (stmt->xasl_id, &query_id, stmt->sub_host_var_count, host_variables, &list_id, flag,
-		   &clt_cache_time, &stmt->cache_time);
+  if (err == NO_ERROR)
+    {
+      err =
+	execute_query (stmt->xasl_id, &query_id, stmt->sub_host_var_count, host_variables, &list_id, flag,
+		       &clt_cache_time, &stmt->cache_time);
+    }
 
   if (host_variables)
     {
@@ -18246,6 +18349,7 @@ do_execute_session_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_VALUE *vals, *v;
   CACHE_TIME clt_cache_time;
   CURSOR_ID cursor_id;
+  int cursor_status;
   bool query_trace = false;
 
   assert (parser->query_id == NULL_QUERY_ID);
@@ -18361,17 +18465,29 @@ do_execute_session_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       return err;
     }
   cursor_id.query_id = parser->query_id;
-  if (cursor_next_tuple (&cursor_id) != DB_CURSOR_SUCCESS
-      || cursor_get_tuple_value_list (&cursor_id, into_cnt, vals) != NO_ERROR)
+  cursor_status = cursor_next_tuple (&cursor_id);
+  if (cursor_status != DB_CURSOR_SUCCESS || cursor_get_tuple_value_list (&cursor_id, into_cnt, vals) != NO_ERROR)
     {
+      if (cursor_status == DB_CURSOR_SUCCESS && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* there is a tuple, but a value of it found no memory */
+	  err = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      cursor_close (&cursor_id);
       free_and_init (vals);
+      if (err < NO_ERROR)
+	{
+	  do_discard_select_result (parser, statement);
+	}
       return err;
     }
   cursor_close (&cursor_id);
 
   for (i = 0, v = vals; i < into_cnt && into; i++, v++, into = into->next)
     {
-      if (into->node_type == PT_NAME && (into_label = into->info.name.original) != NULL)
+      /* another error of a label is replaced by the result of the next one */
+      if (err != ER_OUT_OF_VIRTUAL_MEMORY && into->node_type == PT_NAME
+	  && (into_label = into->info.name.original) != NULL)
 	{
 	  err = pt_associate_label_with_value_check_reference (into_label, db_value_copy (v));
 	}
@@ -18379,6 +18495,10 @@ do_execute_session_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   free_and_init (vals);
+  if (err < NO_ERROR)
+    {
+      do_discard_select_result (parser, statement);
+    }
 
   return err;
 }
@@ -18551,12 +18671,18 @@ do_execute_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  for (i = 0, v = vals; i < into_cnt && into; i++, v++, into = into->next)
 	    {
-	      if (into->node_type == PT_NAME && (into_label = into->info.name.original) != NULL)
+	      /* another error of a label is replaced by the result of the next one */
+	      if (err != ER_OUT_OF_VIRTUAL_MEMORY && into->node_type == PT_NAME
+		  && (into_label = into->info.name.original) != NULL)
 		{
 		  err = pt_associate_label_with_value_check_reference (into_label, db_value_copy (v));
 		}
 	      db_value_clear (v);
 	    }
+	}
+      else if (pt_has_error (parser) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  err = ER_OUT_OF_VIRTUAL_MEMORY;
 	}
       else if (into->node_type == PT_NAME)
 	{
@@ -18564,6 +18690,10 @@ do_execute_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 		      into->info.name.original);
 	}
       free_and_init (vals);
+      if (err < NO_ERROR)
+	{
+	  do_discard_select_result (parser, statement);
+	}
     }
 
   return err;
@@ -19247,6 +19377,22 @@ do_supplemental_statement (PARSER_CONTEXT * parser, PT_NODE * statement,
       objtype = CDC_TABLE;
 
       break;
+
+    case PT_CREATE_PACKAGE:
+      ddl_type = CDC_CREATE;
+      objtype = CDC_PACKAGE;
+      break;
+
+    case PT_DROP_PACKAGE:
+      ddl_type = CDC_DROP;
+      objtype = CDC_PACKAGE;
+      break;
+
+    case PT_ALTER_PACKAGE:
+      ddl_type = CDC_ALTER;
+      objtype = CDC_PACKAGE;
+      break;
+
     default:
       return NO_ERROR;
     }
@@ -19592,6 +19738,16 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     case PT_UPDATE:
       repl_stmt.statement_type = CUBRID_STMT_UPDATE;
+      break;
+
+    case PT_CREATE_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_CREATE_PACKAGE;
+      break;
+    case PT_DROP_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_DROP_PACKAGE;
+      break;
+    case PT_ALTER_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_ALTER_PACKAGE;
       break;
 
     case PT_DROP_VARIABLE:	/* DROP VARIABLE statements are not replicated intentionally. */
@@ -24578,6 +24734,11 @@ do_find_stored_procedure_by_query (const char *name, char *buf, int buf_size)
       buf[0] = '\0';
 
       ERROR_SET_WARNING_1ARG (error, ER_SP_NOT_EXIST, name);
+    }
+  else
+    {
+      /* db_query_next_tuple () returns DB_CURSOR_END, which is not NO_ERROR, on this success path */
+      error = NO_ERROR;
     }
 
 end:

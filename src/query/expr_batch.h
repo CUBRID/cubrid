@@ -196,7 +196,8 @@ typedef struct expr_batch_plan EXPR_BATCH_PLAN;
  * the batch decompresses the row's value.  A column whose scratch would be larger at the rows it is sized for at
  * least (EB_STR_SCRATCH_ROWS) is read as before: a CHAR of that width keeps the plan from being built, a compressed
  * VARCHAR value hands its chunk to the row path.  A plan with a scratch holds its chunk to the rows the scratch
- * takes, so a column's scratch grows with the chunk up to this bound. */
+ * takes, so a column's scratch grows with the chunk up to this bound.  It is allocated when the scan meets the first
+ * compressed value of the column, for the rows of that chunk. */
 #define EB_STR_SCRATCH_MAX (1024 * 1024)
 
 extern EXPR_BATCH_PLAN *expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in,
