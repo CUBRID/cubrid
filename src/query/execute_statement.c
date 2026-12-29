@@ -23511,6 +23511,10 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 
 	  if (PT_IS_INSERT_VALUE_NODE (val))
 	    {
+	      /* the node stays in the list; when the first evaluation failed halfway, the nodes after it are not replaced
+	       * yet and must be linked behind it */
+	      prev = val;
+
 	      /* this is not the first evaluation */
 	      if (val->info.insert_value.is_evaluated)
 		{
