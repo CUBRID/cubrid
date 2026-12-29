@@ -11488,6 +11488,13 @@ pt_parenthesize_alias_expr (PT_NODE * parent, PT_NODE * expr, PT_NODE * arg, boo
       return;
     }
 
+  /* unary - takes a unary operator after it without parentheses: -~a is read as -(~a). ~, PRIOR and CONNECT_BY_ROOT
+   * take a primary, so ~(-a) keeps them. The printer puts -(-a) for - -a itself. */
+  if (expr->info.expr.op == PT_UNARY_MINUS && inner == outer)
+    {
+      return;
+    }
+
   /* the binary operators are left-associative; predicates are not associative */
   if (inner < outer || (inner == outer && (!is_left || inner == PT_PRECEDENCE_PREDICATE)))
     {
