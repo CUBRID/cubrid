@@ -481,19 +481,24 @@ can_auto_commit_after_reading (const T_SRV_HANDLE * srv_handle)
 	  && (srv_handle->is_from_current_transaction || tran_Reads_ended_results_only));
 }
 
+/*
+ * is_result_done_at_its_end () - Is the client done with the statement once it has read this result to its end?
+ *   return          : true if nothing can be read or updated through the cursor after its last row
+ *   srv_handle (in) : server handle of the result
+ */
 bool
-check_auto_commit_after_getting_result (T_SRV_HANDLE * srv_handle)
+is_result_done_at_its_end (const T_SRV_HANDLE * srv_handle)
 {
   // To close an updatable cursor is dangerous since it lose locks and updating cursor is allowed before closing it.
 
-  if (can_auto_commit_after_reading (srv_handle)
-      && srv_handle->cur_result_index == srv_handle->num_q_result
-      && srv_handle->forward_only_cursor == TRUE && srv_handle->is_updatable == FALSE)
-    {
-      return true;
-    }
+  return (srv_handle->auto_commit_mode == TRUE && srv_handle->cur_result_index == srv_handle->num_q_result
+	  && srv_handle->forward_only_cursor == TRUE && srv_handle->is_updatable == FALSE);
+}
 
-  return false;
+bool
+check_auto_commit_after_getting_result (T_SRV_HANDLE * srv_handle)
+{
+  return is_result_done_at_its_end (srv_handle) && can_auto_commit_after_reading (srv_handle);
 }
 
 void

@@ -7235,6 +7235,30 @@ oid_data_set (T_NET_BUF * net_buf, DB_OBJECT * obj, int attr_num, char **attr_na
   return 0;
 }
 
+/*
+ * end_fetched_result () - Close a result the client has read to its end, and commit if its auto-commit waited for that
+ *   return            :
+ *   srv_handle (in)   : server handle of the result
+ *   req_info (in/out) : need_auto_commit is set when the transaction is to be committed
+ *
+ * Note: The result of an ended transaction is closed also when work of the client keeps the running transaction open:
+ *       a holdable result left open keeps the CAS from other clients after that transaction ends too.
+ */
+static void
+end_fetched_result (T_SRV_HANDLE * srv_handle, T_REQ_INFO * req_info)
+{
+  if (!is_result_done_at_its_end (srv_handle))
+    {
+      return;
+    }
+
+  ux_cursor_close (srv_handle);
+  if (can_auto_commit_after_reading (srv_handle))
+    {
+      ux_stream_result_set_commit (req_info);
+    }
+}
+
 static int
 fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char fetch_flag, int result_set_idx,
 	      T_NET_BUF * net_buf, T_REQ_INFO * req_info)
@@ -7310,11 +7334,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
 
 	  net_buf_cp_int (net_buf, 0, NULL);
 
-	  if (check_auto_commit_after_getting_result (srv_handle) == true)
-	    {
-	      ux_cursor_close (srv_handle);
-	      ux_stream_result_set_commit (req_info);
-	    }
+	  end_fetched_result (srv_handle, req_info);
 
 
 	  if (DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V5))
@@ -7393,11 +7413,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
       cursor_pos++;
       if (srv_handle->max_row > 0 && cursor_pos > srv_handle->max_row)
 	{
-	  if (check_auto_commit_after_getting_result (srv_handle) == true)
-	    {
-	      ux_cursor_close (srv_handle);
-	      ux_stream_result_set_commit (req_info);
-	    }
+	  end_fetched_result (srv_handle, req_info);
 	  break;
 	}
 
@@ -7409,11 +7425,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
 	{
 	  fetch_end_flag = 1;
 
-	  if (check_auto_commit_after_getting_result (srv_handle) == true)
-	    {
-	      ux_cursor_close (srv_handle);
-	      ux_stream_result_set_commit (req_info);
-	    }
+	  end_fetched_result (srv_handle, req_info);
 	  break;
 	}
       else
