@@ -1052,6 +1052,9 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
  * Other macros
  */
 #define PRM_DEFAULT_BUFFER_SIZE 256
+/* the longest value of a string parameter that is part of the text of a query (PRM_FOR_QRY_STRING); the names of
+ * languages and time zones are much shorter */
+#define PRM_QRY_STRING_VALUE_MAX_LENGTH 128
 #define PRM_REQUEST_CONCURRENCY_PER_CORE 6
 
 /* initial error and integer lists */
@@ -8431,20 +8434,21 @@ static int
 prm_rewrite_int_list (int *int_list, char *left_side, char *buf, int len)
 {
   int list_size, i;
-  int n;
+  int n, length;
 
   assert (len > 0);
 
   list_size = (int_list != NULL) ? int_list[0] : 0;
-  n = snprintf (buf, len, "%s", left_side);
+  length = snprintf (buf, len, "%s", left_side);
 
-  /* snprintf () returns the length of the untruncated text, so stop once the buffer is full */
-  for (i = 1; i <= list_size && n < len; i++)
+  /* when the text is truncated, snprintf () returns its full length, or a negative number on Windows: stop there */
+  for (i = 1; i <= list_size && length >= 0 && length < len; i++)
     {
-      n += snprintf (buf + n, len - n, (i == 1) ? "%d" : ",%d", int_list[i]);
+      n = snprintf (buf + length, len - length, (i == 1) ? "%d" : ",%d", int_list[i]);
+      length = (n >= 0) ? length + n : len;
     }
 
-  return (n < len) ? n : len - 1;
+  return (length >= 0 && length < len) ? length : len - 1;
 }
 
 static const KEYVAL *
@@ -9824,6 +9828,14 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	}
     }
 #endif
+#if !defined (SERVER_MODE)
+  if (PRM_IS_STRING (prm) && PRM_IS_FOR_QRY_STRING (prm) && strlen (value) > PRM_QRY_STRING_VALUE_MAX_LENGTH)
+    {
+      /* sysprm_print_parameters_for_qry_string () has to print all of these values into one buffer */
+      return PRM_ERR_BAD_VALUE;
+    }
+#endif /* !SERVER_MODE */
+
   if (set_max || set_min)
     {
       ret = sysprm_get_param_range (prm, &min, &max);

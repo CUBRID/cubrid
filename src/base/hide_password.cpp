@@ -704,7 +704,8 @@ append_string (char *msg, int size, int length, const char *str)
 {
   int n = snprintf (msg + length, size - length, "%s", str);
 
-  return (n < size - length) ? length + n : size - 1;
+  /* when the string is truncated, snprintf () returns its full length, or a negative number on Windows */
+  return (n >= 0 && n < size - length) ? length + n : size - 1;
 }
 
 int
