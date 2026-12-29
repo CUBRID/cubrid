@@ -450,7 +450,9 @@ static thread_local uint64_t tls_rtmem_tid = 0;
  * ========================================================================== */
 
 /* used by the server and by debug code */
+/* *INDENT-OFF* */
 [[maybe_unused]] static inline uint64_t
+/* *INDENT-ON* */
 rtmem_self_tid (void)
 {
   uint64_t tid = tls_rtmem_tid;
