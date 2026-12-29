@@ -3444,7 +3444,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       if ((stmt_type == CUBRID_STMT_INSERT) && (res_count == 1) && (result != NULL)
 	  && (db_query_get_tuple_value (result, 0, &val) >= 0))
 	{
-	  ins_obj_p = db_get_object (&val);
+	  ins_obj_p = (db_value_type (&val) == DB_TYPE_OBJECT) ? db_get_object (&val) : NULL;
 	  dbobj_to_casobj (ins_obj_p, &ins_oid);
 	  db_value_clear (&val);
 	}
@@ -3855,7 +3855,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
       if ((stmt_type == CUBRID_STMT_INSERT) && (res_count == 1) && (result != NULL)
 	  && (db_query_get_tuple_value (result, 0, &val) >= 0))
 	{
-	  ins_obj_p = db_get_object (&val);
+	  ins_obj_p = (db_value_type (&val) == DB_TYPE_OBJECT) ? db_get_object (&val) : NULL;
 	  dbobj_to_casobj (ins_obj_p, &ins_oid);
 	  db_value_clear (&val);
 	}
@@ -7404,6 +7404,12 @@ oid_attr_info_set (T_NET_BUF * net_buf, DB_OBJECT * obj, int attr_num, char **at
 	  if (err_code < 0 || db_value_is_null (&path_val) == true)
 	    {
 	      attr = NULL;
+	    }
+	  else if (db_value_type (&path_val) != DB_TYPE_OBJECT)
+	    {
+	      db_value_clear (&path_val);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_OBJECT_IN_PATH, 0);
+	      return ERROR_INFO_SET (ER_OBJ_INVALID_OBJECT_IN_PATH, DBMS_ERROR_INDICATOR);
 	    }
 	  else
 	    {

@@ -133,6 +133,13 @@ namespace cubmethod
 	      }
 	    else
 	      {
+		if (db_value_type (&path_val) != DB_TYPE_OBJECT)
+		  {
+		    db_value_clear (&path_val);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_OBJECT_IN_PATH, 0);
+		    m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+		    return info;
+		  }
 		DB_OBJECT *path_obj = db_get_object (&path_val);
 		attr = db_get_attribute (path_obj, p + 1);
 		if (attr == NULL)
