@@ -140,7 +140,7 @@ class FoldDriverRequests : public ::testing::Test
     {
       const auto made = R ().csql ({"-c", "create table u (a int auto_increment primary key, b varchar (20), s sequence (int)) "
 				    "dont_reuse_oid; insert into u (b, s) values ('one', {1, 2, 3}), ('two', {4}); "
-				    "create table p (a int) partition by hash (a) partitions 2; create table tg (a int); create trigger tg_no before insert on tg if new.a < 0 execute reject; "
+				    "create table p (a int) partition by hash (a) partitions 2; create table tg (a int); create table ts (a int); insert into ts values (1), (2); create trigger ts_wait before update on ts if sleep (case when new.a = 1 then 0.2 else 25 end) = 0 execute print 'slept'; create trigger tg_no before insert on tg if new.a < 0 execute reject; "
 				    "grant select, insert on tg to public;"}, "");
       ASSERT_EQ (made.status, 0) << made.output;
     }
@@ -303,6 +303,33 @@ TEST_F (FoldDriverRequests, DriverSessionKeepsItsTriggers)
     }
   const auto csql = R ().csql ({"--no-trigger-action", "-c", "insert into tg values (-3); delete from tg;"}, "");
   EXPECT_EQ (csql.status, 0) << "csql's own session: " << csql.output;
+}
+
+// The condition of a trigger is evaluated between two requests of the session: its SLEEP waits there, and a kill
+// ends it.
+TEST_F (FoldDriverRequests, KillEndsTheSleepOfATrigger)
+{
+  driver d;
+  ASSERT_EQ (d.run ("update ts set a = 1 where a = 1"), 1) << "a short wait ends by itself";
+  ASSERT_EQ (d.commit (), 0);
+  int code = 0;
+  const auto from = std::chrono::steady_clock::now ();
+  std::thread waits ([&d, &code] ()
+  {
+    try
+      {
+	code = d.run ("update ts set a = 2 where a = 2");
+      }
+    catch (const std::exception &)
+      {
+	code = -1;		// the kill ended the connection
+      }
+  });
+  usleep (1000 * 1000);
+  const auto killed = R ().run ({"cubrid", "killtran", "-f", "--kill-program-name=dreq_cub_cas_1", R ().db});
+  waits.join ();
+  EXPECT_LT (code, 0) << killed.output;
+  EXPECT_LT (std::chrono::steady_clock::now () - from, std::chrono::seconds (15));
 }
 
 // A name longer than an identifier names nothing, and a function that does not exist gives an error, not a node.
