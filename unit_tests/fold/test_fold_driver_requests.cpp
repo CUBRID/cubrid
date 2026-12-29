@@ -36,7 +36,7 @@ namespace
 
   enum
   {
-    END_TRAN = 1, PREPARE = 2, EXECUTE = 3, FETCH = 8, COLLECTION = 18, EXECUTE_BATCH = 20, CURSOR_UPDATE = 22,
+    END_TRAN = 1, PREPARE = 2, EXECUTE = 3, FETCH = 8, SCHEMA_INFO = 9, COLLECTION = 18, EXECUTE_BATCH = 20, CURSOR_UPDATE = 22,
     GET_GENERATED_KEYS = 34, LOBFILE_NEW = 35, LOBFILE_WRITE = 36, LOBFILE_READ = 37, PREPARE_AND_EXECUTE = 41
   };
 
@@ -277,6 +277,8 @@ TEST_F (FoldDriverRequests, CutArgumentsAreRefused)
   EXPECT_EQ (d.request (PREPARE_AND_EXECUTE), ER_ARGS);
   EXPECT_EQ (d.request (PREPARE_AND_EXECUTE, arg_int (BIG) + arg_str ("select 1")), ER_ARGS);
   EXPECT_EQ (d.request (EXECUTE_BATCH), ER_ARGS);
+  EXPECT_EQ (d.request (SCHEMA_INFO, arg_int (1) + arg_str ("t") + arg_str ("") + arg_byte (0)),
+	     ER_ARGS) << "no shard id";
   EXPECT_EQ (d.request (EXECUTE_BATCH, arg_byte (0) + arg_int (0) + arg ("")), 0) << "each statement has its own error";
   EXPECT_EQ (d.run ("select 1"), 1);
   // an argument with a negative size: no request, the connection ends
