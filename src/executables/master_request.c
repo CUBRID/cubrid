@@ -2171,6 +2171,20 @@ css_process_info_request (CSS_CONN_ENTRY * conn)
 	  return;
 	}
 
+      if (((request == IS_REGISTERED_HA_PROC || request == DEREGISTER_HA_PROCESS_BY_ARGS
+	    || request == START_HA_UTIL_PROCESS)
+	   && (buffer == NULL || memchr (buffer, '\0', buffer_size) == NULL))
+	  || (request == DEREGISTER_HA_PROCESS_BY_PID && (buffer == NULL || buffer_size < (int) sizeof (int))))
+	{
+	  /* the request goes with a string, or with a pid */
+	  if (buffer != NULL)
+	    {
+	      free_and_init (buffer);
+	    }
+	  css_cleanup_info_connection (conn);
+	  return;
+	}
+
       switch (request)
 	{
 	case GET_START_TIME:
