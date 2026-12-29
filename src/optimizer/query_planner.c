@@ -4519,6 +4519,12 @@ qo_index_holds_minmax_column (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET
       return true;
     }
 
+  if (qo_is_prefix_index (index_entry))
+    {
+      /* its key order is not the order of the column (pt_optimize_min_max_list ()): the scan reads every row */
+      return false;
+    }
+
   nterms = (range_terms != NULL) ? bitset_cardinality (range_terms) : 0;
   equi_nterms = nterms;
   if (nterms > 0)
