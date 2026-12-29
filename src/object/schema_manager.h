@@ -282,6 +282,8 @@ extern const char *sm_remove_qualifier_name (const char *name);
 extern MOP sm_find_class (const char *name);
 extern MOP sm_find_class_with_purpose (const char *name, bool for_update);
 extern MOP sm_find_synonym (const char *name);
+/* the stored target of a synonym, "table@server" too: 255 characters of at most 4 bytes */
+#define SM_MAX_STORED_TARGET_NAME_LENGTH (255 * 4 + 1)
 extern char *sm_get_synonym_target_name (MOP synonym, char *buf, int buf_size);
 
 extern const char *sm_get_att_name (MOP classop, int id);

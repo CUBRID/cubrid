@@ -7867,7 +7867,7 @@ qdata_get_estimated_heap_stat (THREAD_ENTRY * thread_p, DB_VALUE * db_table_name
     }
 
   unique_name_str = db_get_string (db_table_name);
-  if (unique_name_str == NULL)
+  if (unique_name_str == NULL || intl_identifier_lower_string_size (unique_name_str) >= SM_MAX_IDENTIFIER_LENGTH)
     {
       goto exit;
     }

@@ -674,7 +674,12 @@ au_change_sp_owner (PARSER_CONTEXT *parser, MOP sp, MOP owner)
   owner_str = db_get_string (&owner_value);
 
   sm_downcase_name (owner_str, downcase_owner_name, DB_MAX_USER_LENGTH);
-  sprintf (new_name_str, "%s.%s", downcase_owner_name, name_str);
+  if (snprintf (new_name_str, sizeof (new_name_str), "%s.%s", downcase_owner_name, name_str)
+      >= (int) sizeof (new_name_str))
+    {
+      ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+      goto end;
+    }
 
   /* change the unique_name */
   db_make_string (&value, new_name_str);

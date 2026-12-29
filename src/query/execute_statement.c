@@ -22252,7 +22252,7 @@ do_alter_synonym_internal (const char *synonym_name, const char *target_name, DB
   DB_OBJECT *instance_obj = NULL;
   DB_OTMPL *obj_tmpl = NULL;
   DB_VALUE value;
-  char old_target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  char old_target_name[SM_MAX_STORED_TARGET_NAME_LENGTH] = { '\0' };
   DB_OBJECT *old_target_obj = NULL;
   DB_IDENTIFIER *old_target_obj_id = NULL;
   int error = NO_ERROR;
@@ -22292,7 +22292,7 @@ do_alter_synonym_internal (const char *synonym_name, const char *target_name, DB
 
   /* old_target_name */
   if (target_name != NULL
-      && sm_get_synonym_target_name (instance_obj, old_target_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+      && sm_get_synonym_target_name (instance_obj, old_target_name, sizeof (old_target_name)) == NULL)
     {
       ASSERT_ERROR_AND_SET (error);
       goto end;
@@ -22773,7 +22773,7 @@ do_drop_synonym_internal (const char *synonym_name, const int is_public_synonym,
 {
   DB_OBJECT *class_obj = NULL;
   DB_OBJECT *instance_obj = NULL;
-  char old_target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  char old_target_name[SM_MAX_STORED_TARGET_NAME_LENGTH] = { '\0' };
   DB_OBJECT *old_target_obj = NULL;
   DB_IDENTIFIER *old_target_obj_id = NULL;
   DB_VALUE value;
@@ -22829,7 +22829,7 @@ do_drop_synonym_internal (const char *synonym_name, const int is_public_synonym,
 	}
     }
 
-  if (sm_get_synonym_target_name (instance_obj, old_target_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+  if (sm_get_synonym_target_name (instance_obj, old_target_name, sizeof (old_target_name)) == NULL)
     {
       ASSERT_ERROR_AND_SET (error);
       goto end;
@@ -22913,7 +22913,7 @@ do_rename_synonym_internal (const char *old_synonym_name, const char *new_synony
   DB_OBJECT *new_instance_obj = NULL;
   DB_OTMPL *obj_tmpl = NULL;
   DB_VALUE value;
-  char old_target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  char old_target_name[SM_MAX_STORED_TARGET_NAME_LENGTH] = { '\0' };
   DB_OBJECT *old_target_obj = NULL;
   DB_IDENTIFIER *old_target_obj_id = NULL;
   int error = NO_ERROR;
@@ -23023,7 +23023,7 @@ do_rename_synonym_internal (const char *old_synonym_name, const char *new_synony
       goto end;
     }
 
-  if (sm_get_synonym_target_name (instance_obj, old_target_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+  if (sm_get_synonym_target_name (instance_obj, old_target_name, sizeof (old_target_name)) == NULL)
     {
       ASSERT_ERROR_AND_SET (error);
       goto end;

@@ -2707,26 +2707,25 @@ smt_add_method_any (SM_TEMPLATE * template_, const char *name, const char *funct
 	  return error;
 	}
 
-      /* NEED TO CHECK FOR IDENTIFIER LENGTH OVERFLOW !!! */
-
       if (function != NULL)
 	{
-	  sprintf (iname, "%s", function);
+	  snprintf (iname, sizeof (iname), "%s", function);
 	}
       else
 	{
 	  if (template_->name != NULL)
 	    {
-	      sprintf (iname, "%s_%s", sm_remove_qualifier_name (template_->name), name);
+	      snprintf (iname, sizeof (iname), "%s_%s", sm_remove_qualifier_name (template_->name), name);
 	    }
 	  else if (template_->op != NULL)
 	    {
-	      sprintf (iname, "%s_%s", sm_remove_qualifier_name (sm_get_ch_name (template_->op)), name);
+	      snprintf (iname, sizeof (iname), "%s_%s", sm_remove_qualifier_name (sm_get_ch_name (template_->op)),
+			name);
 	    }
 	  else
 	    {
 	      /* this should be an error */
-	      sprintf (iname, "%s_%s", "unknown_class", name);
+	      snprintf (iname, sizeof (iname), "%s_%s", "unknown_class", name);
 	    }
 	}
 

@@ -3644,6 +3644,12 @@ class_name_for_synonym
 		      cname->info.name.original = pt_append_string (this_parser, cname->info.name.original, "@");
 		      cname->info.name.original = pt_append_string (this_parser, cname->info.name.original, sname->info.name.original);
 
+		      if (strlen (cname->info.name.original) >= DB_MAX_IDENTIFIER_LENGTH)
+			{
+			  PT_ERRORf2 (this_parser, cname, "Object name [%s] not allowed. It cannot exceed %d bytes.",
+				      cname->info.name.original, DB_MAX_IDENTIFIER_LENGTH - 1);
+			}
+
 		      PT_NAME_INFO_SET_FLAG (cname, PT_NAME_INFO_SERVER_SPECIFIED);
 
 		      parser_free_tree(this_parser, sname);

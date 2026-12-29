@@ -405,7 +405,10 @@ namespace cubload
 	snprintf (user_specified_name, DB_MAX_IDENTIFIER_LENGTH, "%s.%s", user_name, class_name);
 
 	assert (intl_identifier_lower_string_size (user_name) < DB_MAX_USER_LENGTH);
-	intl_identifier_lower (user_specified_name, realname);
+	if (intl_identifier_lower_string_size (user_specified_name) < DB_MAX_IDENTIFIER_LENGTH)
+	  {
+	    intl_identifier_lower (user_specified_name, realname);
+	  }
 
 	found = xlocator_find_class_oid (&thread_ref, realname, &class_oid, lock);
 	if (found == LC_CLASSNAME_EXIST || found == LC_CLASSNAME_ERROR)
@@ -528,7 +531,7 @@ namespace cubload
 	    if (i != attr_info.num_values)
 	      {
 		const char *user_name = NULL;
-		char downcase_user_name[DB_MAX_USER_LENGTH] = { '\0' };
+		char downcase_user_name[DB_MAX_USER_LENGTH * INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER] = { '\0' };
 		char user_specified_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
 
 		user_name = db_get_string (&heap_value->dbvalue);

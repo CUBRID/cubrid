@@ -758,7 +758,7 @@ authenticate_context::get_current_user_name (void)
        * When au_login_method () is called, Au_user_name is not changed.
        */
       const char *sc_name = sc_current_schema_name ();
-      char upper_sc_name[DB_MAX_USER_LENGTH];
+      char upper_sc_name[DB_MAX_USER_LENGTH * INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER];
       if (sc_name && sc_name[0] != '\0')
 	{
 	  intl_identifier_upper (sc_name, upper_sc_name);

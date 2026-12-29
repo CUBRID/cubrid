@@ -5757,6 +5757,11 @@ catalog_get_cardinality_by_name (THREAD_ENTRY * thread_p, const char *class_name
   *cardinality = -1;
 
   /* get class OID from class name */
+  if (intl_identifier_lower_string_size (class_name) >= DB_MAX_IDENTIFIER_LENGTH)
+    {
+      /* longer than any name: no class has it */
+      return NO_ERROR;
+    }
   intl_identifier_lower (class_name, cls_lower);
 
   status = xlocator_find_class_oid (thread_p, cls_lower, &class_oid, NULL_LOCK);

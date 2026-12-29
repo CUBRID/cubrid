@@ -1662,6 +1662,11 @@ obj_get_path (DB_OBJECT * object, const char *attpath, DB_VALUE * value)
   int index;
 
   error = NO_ERROR;
+  if (strlen (attpath) >= sizeof (buf))
+    {
+      ERROR0 (error, ER_OBJ_INVALID_PATH_EXPRESSION);
+      return error;
+    }
   (void) strcpy (&buf[0], attpath);
   delimiter = '.';		/* start with implicit dot */
   db_make_object (&temp_value, object);

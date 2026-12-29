@@ -158,18 +158,14 @@ int trigger_description::init (struct db_object *trobj)
 
       /* format the full event specification so csql can display it without being dependent on syntax */
 
-      char buffer[SM_MAX_IDENTIFIER_LENGTH * 2 + 32];
+      std::string text = std::string (this->event) + " ON " + this->class_name;
 
       if (this->attribute != NULL)
 	{
-	  sprintf (buffer, "%s ON %s(%s)", this->event, this->class_name, this->attribute);
-	}
-      else
-	{
-	  sprintf (buffer, "%s ON %s", this->event, this->class_name);
+	  text.append ("(").append (this->attribute).append (")");
 	}
 
-      this->full_event = object_print::copy_string (buffer);
+      this->full_event = object_print::copy_string (text.c_str ());
     }
   else
     {

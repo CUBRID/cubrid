@@ -1085,9 +1085,9 @@ sm_build_function_nlist (METHOD_LINK * links, struct nlist **nlist_p)
 	    {
 	      /* mangle the name as appropriate, sun wants prepended '_', ibm doesn't */
 #if defined(sun) && !defined(SOLARIS)
-	      sprintf (fname, "_%s", ml->method->signatures->function_name);
+	      snprintf (fname, sizeof (fname), "_%s", ml->method->signatures->function_name);
 #else /* sun && !SOLARIS */
-	      sprintf (fname, "%s", ml->method->signatures->function_name);
+	      snprintf (fname, sizeof (fname), "%s", ml->method->signatures->function_name);
 #endif /* sun && !SOLARIS */
 	      /* see if it is already in the nlist array */
 	      for (i = 0; i < index && ml->namelist_index == -1; i++)
@@ -5600,7 +5600,10 @@ sm_find_class_with_purpose (const char *name, bool for_update)
       if (synonym_mop)
 	{
 	  char target_name[SM_MAX_IDENTIFIER_LENGTH] = { '\0' };
-	  sm_get_synonym_target_name (synonym_mop, target_name, SM_MAX_IDENTIFIER_LENGTH);
+	  if (sm_get_synonym_target_name (synonym_mop, target_name, SM_MAX_IDENTIFIER_LENGTH) == NULL)
+	    {
+	      return NULL;
+	    }
 	  class_mop = locator_find_class_with_purpose (target_name, for_update);
 	  if (class_mop)
 	    {
@@ -5706,18 +5709,26 @@ sm_get_synonym_target_name (MOP synonym, char *buf, int buf_size)
   assert (buf_size > 0);
 
   AU_SAVE_AND_DISABLE (save);
-  db_get (synonym, "target_unique_name", &value);
+  error = db_get (synonym, "target_unique_name", &value);
   AU_RESTORE (save);
+  if (error != NO_ERROR)
+    {
+      return NULL;
+    }
 
   target_name = db_get_string (&value);
   len = db_get_string_size (&value);
-
-  assert (target_name && target_name[0] != '\0');
-  assert (len < buf_size);
-  assert (len < SM_MAX_IDENTIFIER_LENGTH);
+  if (target_name == NULL || len <= 0 || len >= buf_size)
+    {
+      /* "table@server" may be longer than an identifier */
+      ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+      db_value_clear (&value);
+      return NULL;
+    }
 
   memcpy (buf, target_name, len);
   buf[len] = '\0';
+  db_value_clear (&value);
 
   return buf;
 }
