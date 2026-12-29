@@ -77,7 +77,7 @@ static char sql_log_buffer[SQL_LOG_BUFFER_SIZE];
 static char slow_log_buffer[SLOW_LOG_BUFFER_SIZE];
 
 /* SQL_LOG=ERROR, TIMEOUT or NOTICE put the current unit in this scratch file and append it to the log when cas_log_end () keeps it */
-static char scratch_filepath[BROKER_PATH_MAX];
+static char scratch_filepath[BROKER_PATH_MAX * 2];	/* longer than log_filepath, so that its name is never cut */
 
 /*
  * Log buffer layout.
@@ -172,7 +172,7 @@ static FILE *cas_fopen_and_lock (const char *path, const char *mode);
 static int cas_fclose (CAS_LOG_FD * lfd);
 static inline int cas_fflush (CAS_LOG_FD * lfd);
 static inline int cas_fflush_partial (CAS_LOG_FD * lfd, int end);
-static int cas_fprintf (void *stream, const char *format, ...);
+static int cas_fprintf (void *stream, const char *format, ...) __attribute__ ((format (printf, 2, 3)));
 static inline int cas_fputc (int c, CAS_LOG_FD * lfd);
 static int cas_unlink (const char *pathname);
 static int cas_rename (const char *oldpath, const char *newpath);
@@ -299,7 +299,7 @@ cas_log_open (char *br_name)
 	  int dir_len = (dir_end == NULL) ? 0 : (int) (dir_end - log_filepath + 1);
 
 	  /* <dir>/<name>.sql.log to <dir>/.<name>.sql.log.scratch */
-	  snprintf (scratch_filepath, BROKER_PATH_MAX, "%.*s.%s.scratch", dir_len, log_filepath,
+	  snprintf (scratch_filepath, sizeof (scratch_filepath), "%.*s.%s.scratch", dir_len, log_filepath,
 		    log_filepath + dir_len);
 
 	  if (as_info->cur_sql_log_mode != SQL_LOG_MODE_ALL)

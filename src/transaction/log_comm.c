@@ -313,3 +313,34 @@ log_does_allow_replication (void)
   return false;
 #endif
 }
+
+/*
+ * log_2pc_xid_part_text () - Format the gtrid or bqual part of an XID as tranlist --global shows it: decimal for
+ *                            4 bytes (an int of this machine), "0x" followed by hex digits otherwise
+ *
+ *   part(in), length(in): the bytes of the part
+ *   text(out), text_size(in): the text
+ *
+ * Note: the server (tranlist --global, error messages) and cubrid killtran (to find the branch it showed) format an XID
+ *       with this one function, so that the text the DBA gives back matches the text the server shows.
+ */
+void
+log_2pc_xid_part_text (const char *part, int length, char *text, int text_size)
+{
+  int i, n;
+
+  if (length == (int) sizeof (int))
+    {
+      int value;
+
+      memcpy (&value, part, sizeof (int));
+      snprintf (text, text_size, "%d", value);
+      return;
+    }
+
+  n = snprintf (text, text_size, "0x");
+  for (i = 0; i < length && n + 2 < text_size; i++)
+    {
+      n += snprintf (text + n, text_size - n, "%02x", (unsigned char) part[i]);
+    }
+}

@@ -72,11 +72,12 @@ set(BASE_SOURCES
   ${BASE_DIR}/dynamic_array.c
   ${BASE_DIR}/porting.c
   ${BASE_DIR}/area_alloc.c
-  ${BASE_DIR}/fixed_alloc.c
   ${BASE_DIR}/filesys_temp.cpp
   ${BASE_DIR}/mem_block.cpp
   ${BASE_DIR}/memory_private_allocator.cpp
   ${BASE_DIR}/memory_alloc.c
+  ${BASE_DIR}/runtime_memory.c
+  ${BASE_DIR}/work_memory.c
   ${BASE_DIR}/databases_file.c
   ${BASE_DIR}/encryption.c
   ${BASE_DIR}/sha1.c
@@ -156,6 +157,7 @@ set(BASE_HEADERS
   ${BASE_DIR}/lockfree_transaction_table.hpp
   ${BASE_DIR}/lockfree_transaction_system.hpp
   ${BASE_DIR}/mem_block.hpp
+  ${BASE_DIR}/alloc_error.hpp
   ${BASE_DIR}/memory_private_allocator.cpp
   ${BASE_DIR}/msgcat_set_log.hpp
   ${BASE_DIR}/packable_object.hpp
@@ -168,19 +170,14 @@ set(BASE_HEADERS
   ${BASE_DIR}/pinnable_buffer.hpp
   ${BASE_DIR}/porting_inline.hpp
   ${BASE_DIR}/printer.hpp
+  ${BASE_DIR}/resource_origin.hpp
   ${BASE_DIR}/resource_tracker.hpp
   ${BASE_DIR}/scope_exit.hpp
-  ${BASE_DIR}/fixed_size_allocator.hpp
   ${BASE_DIR}/byte_span_writer.hpp
   ${BASE_DIR}/ifsys.hpp
   ${BASE_DIR}/filesys_parser.hpp
   ${BASE_DIR}/cgroup.hpp
   ${BASE_DIR}/resources.hpp
-  )
-
-set(HEAPLAYER_SOURCES
-  ${HEAPLAYERS_DIR}/customheaps.cpp
-  ${HEAPLAYERS_DIR}/lea_heap.c
   )
 
 set(CONNECTION_SOURCES
@@ -488,6 +485,14 @@ set(TRANSACTION_SOURCES
   ${TRANSACTION_DIR}/log_recovery_redo.cpp
   ${TRANSACTION_DIR}/log_system_tran.cpp
   ${TRANSACTION_DIR}/log_tran_table.c
+  ${WRITESET_DIR}/writeset.cpp
+  ${WRITESET_DIR}/writeset_config.cpp
+  ${WRITESET_DIR}/writeset_history.cpp
+  ${WRITESET_DIR}/writeset_stat.cpp
+  ${WRITESET_DIR}/writeset_key_hash.cpp
+  ${WRITESET_DIR}/writeset_history_map.cpp
+  ${WRITESET_DIR}/writeset_order.cpp
+  ${WRITESET_DIR}/writeset_trace.cpp
   ${TRANSACTION_DIR}/log_writer.c
   ${TRANSACTION_DIR}/mvcc.c
   ${TRANSACTION_DIR}/mvcc_active_tran.cpp
@@ -522,6 +527,12 @@ set(TRANSACTION_HEADERS
   ${TRANSACTION_DIR}/log_storage.hpp
   ${TRANSACTION_DIR}/log_system_tran.hpp
   ${TRANSACTION_DIR}/log_volids.hpp
+  ${WRITESET_DIR}/writeset.hpp
+  ${WRITESET_DIR}/writeset_history.hpp
+  ${WRITESET_DIR}/writeset_history_map.hpp
+  ${WRITESET_DIR}/writeset_stat.hpp
+  ${WRITESET_DIR}/writeset_key_hash.hpp
+  ${WRITESET_DIR}/writeset_types.hpp
   ${TRANSACTION_DIR}/mvcc.h
   ${TRANSACTION_DIR}/mvcc_active_tran.hpp
   ${TRANSACTION_DIR}/mvcc_table.hpp
@@ -559,6 +570,10 @@ set(STORAGE_SOURCES
   ${STORAGE_DIR}/heap_oos.cpp
   ${STORAGE_DIR}/heap_oos_value_ref.cpp
   ${STORAGE_DIR}/heap_pending_record.cpp
+  ${STORAGE_DIR}/internal_lob_file.cpp
+  ${STORAGE_DIR}/internal_lob_upload.cpp
+  ${STORAGE_DIR}/internal_lob_stream_session.cpp
+  ${STORAGE_DIR}/internal_lob_dml_session.cpp
   ${STORAGE_DIR}/oid.c
   ${STORAGE_DIR}/oos_file.cpp
   ${STORAGE_DIR}/oos_util.cpp
@@ -651,6 +666,7 @@ set(LOADDB_HEADERS
   ${LOADDB_DIR}/load_object_table.h
   ${LOADDB_DIR}/load_sa_loader.hpp
   ${LOADDB_DIR}/load_semantic_helper.hpp
+  ${LOADDB_DIR}/internal_lob_stream_kind.h
   )
 
 if(UNIX)
@@ -693,7 +709,6 @@ SET_SOURCE_FILES_PROPERTIES(
   ${EXECUTABLES_DIR}/file_hash.c
   ${COMPAT_SOURCES}
   ${BASE_SOURCES}
-  ${HEAPLAYER_SOURCES}
   ${CONNECTION_SOURCES}
   ${CONNECTION_TCP_SOURCE}
   ${COMMUNICATION_SOURCES}
@@ -758,7 +773,6 @@ add_library(cubridsa SHARED
   ${DEBUGGING_HEADERS}
   ${ES_SOURCES}
   ${EXECUTABLE_SOURCES}
-  ${HEAPLAYER_SOURCES}
   ${SP_SOURCES}
   ${SP_HEADERS}
   ${PARALLEL_SCAN_SOURCES}
@@ -795,7 +809,6 @@ set_target_properties(cubridsa PROPERTIES SOVERSION "${CUBRID_MAJOR_VERSION}.${C
 target_compile_definitions(cubridsa PRIVATE SA_MODE CUBRID_EXPORTING ${COMMON_DEFS})
 if(WIN32)
   set_source_files_properties(${BASE_DIR}/message_catalog.c PROPERTIES COMPILE_FLAGS -DNDEBUG)
-  set_source_files_properties(${HEAPLAYERS_DIR}/customheaps.cpp PROPERTIES COMPILE_FLAGS -Od)
   SET_SOURCE_FILES_PROPERTIES(
     ${CSQL_GRAMMAR_OUTPUT}
     ${LOADER_GRAMMAR_OUTPUT}
@@ -861,13 +874,6 @@ if(WIN32)
     FILES_MATCHING PATTERN "*.pdb"
     )
 endif(WIN32)
-
-# lea_heap.c includes the unmodified 3rd party dlmalloc (malloc_2_8_3.c), which uses
-# the GNU null pointer arithmetic extension. Do not edit that file; silence the
-# diagnostic for this one translation unit instead.
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set_source_files_properties(${HEAPLAYERS_DIR}/lea_heap.c PROPERTIES COMPILE_OPTIONS "-Wno-gnu-null-pointer-arithmetic")
-endif()
 
 # The Bison generated load_grammar.hpp declares a copy assignment operator for
 # stack_symbol_type without the matching copy constructor. Generated file, so

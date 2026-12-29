@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -24,6 +23,12 @@
  */
 
 #include "test_oos_server_common.hpp"
+
+#include <future>
+
+#include "scope_exit.hpp"
+#include "thread_entry_task.hpp"
+#include "thread_manager.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -388,14 +393,13 @@ TEST (OosDeleteServerTest, OosDeleteStampMismatchAndGoneHeadAreCleanNoOps)
 			 &live.identity_stamp), NO_ERROR);
   live.head_oid = oid;
 
-  /* wrong stamp: successful no-op, chunk untouched, error stack clean, no candidate */
+  /* wrong stamp: successful no-op, chunk untouched, error stack clean, no emptied page */
   oos_chain_ref stale = live;
   stale.identity_stamp = LOG_LSA (live.identity_stamp.pageid + 1, (std::int16_t) live.identity_stamp.offset);
-  std::vector<VPID> emptied;
   er_clear ();
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, stale, &emptied), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, stale), NO_ERROR);
   EXPECT_EQ (er_errid (), NO_ERROR);
-  EXPECT_TRUE (emptied.empty ());
+  EXPECT_EQ (oos_test_reclaim_emptied_count (oos_vfid), 0U);
 
   RECDES rec_out {};
   ASSERT_EQ (test_oos_utils::oos_read_with_alloc (thread_p, oid, rec_out), NO_ERROR);
@@ -403,7 +407,7 @@ TEST (OosDeleteServerTest, OosDeleteStampMismatchAndGoneHeadAreCleanNoOps)
   recdes_free_data_area (&rec_out);
 
   /* right stamp: reclaimed */
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, live, &emptied), NO_ERROR);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, live), NO_ERROR);
   RECDES rec_gone {};
   ASSERT_NE (test_oos_utils::oos_read_with_alloc (thread_p, oid, rec_gone), NO_ERROR);
   if (rec_gone.data != nullptr)
@@ -413,10 +417,10 @@ TEST (OosDeleteServerTest, OosDeleteStampMismatchAndGoneHeadAreCleanNoOps)
   er_clear ();
 
   /* gone head: a block-retry replay is a successful no-op with a clean error stack */
-  const std::size_t candidates = emptied.size ();
-  ASSERT_EQ (oos_delete (thread_p, oos_vfid, live, &emptied), NO_ERROR);
+  const std::size_t emptied = oos_test_reclaim_emptied_count (oos_vfid);
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, live), NO_ERROR);
   EXPECT_EQ (er_errid (), NO_ERROR);
-  EXPECT_EQ (emptied.size (), candidates);
+  EXPECT_EQ (oos_test_reclaim_emptied_count (oos_vfid), emptied);
 }
 
 TEST (OosDeleteServerTest, OosDeleteStaleReferenceAfterSlotReuseKeepsLiveChain)
@@ -455,6 +459,80 @@ TEST (OosDeleteServerTest, OosDeleteStaleReferenceAfterSlotReuseKeepsLiveChain)
   ASSERT_EQ (test_oos_utils::oos_read_with_alloc (thread_p, live.head_oid, rec_out), NO_ERROR);
   ASSERT_STREQ (rec_out.data, rec_new.data);
   recdes_free_data_area (&rec_out);
+}
+
+/* Regression test (F1): oos_delete_chain's owned header best[] flush must preserve any returning error
+ * when the OOS sticky header page conditional WRITE fix is refused and er_clear () runs. */
+TEST (OosDeleteServerTest, FailedDeleteKeepsItsErrorWhenOosHeaderIsBusy)
+{
+  VFID oos_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+
+  const int max_chunk_size = bridge_oos_get_max_chunk_size_within_page ();
+  auto data = test_oos_utils::make_repeated_pattern_string (max_chunk_size + 50);
+  RECDES rec_in {};
+  ASSERT_EQ (test_oos_utils::from_string_into_recdes (data, rec_in), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_free (&rec_in, recdes_free_data_area);
+  oos_chain_ref ref;
+  ASSERT_EQ (oos_insert (thread_p, oos_vfid, oos_buffer (rec_in.data, (std::size_t) rec_in.length), ref.head_oid,
+			 &ref.identity_stamp), NO_ERROR);
+  OOS_RECORD_HEADER head_header {};
+  ASSERT_EQ (peek_oos_header (ref.head_oid, head_header), NO_ERROR);
+  ASSERT_FALSE (OID_ISNULL (&head_header.next_chunk_oid));
+
+  VPID hdr_vpid;
+  ASSERT_EQ (file_get_sticky_first_page (thread_p, &oos_vfid, &hdr_vpid), NO_ERROR);
+
+  std::promise<bool> held;
+  std::promise<void> release;
+  std::promise<void> done;
+  std::future<bool> held_future = held.get_future ();
+  std::shared_future<void> release_future = release.get_future ().share ();
+  std::future<void> done_future = done.get_future ();
+
+  auto *pool = thread_create_worker_pool (1, 1, "oos-hdr-holder", thread_get_entry_manager ());
+  ASSERT_NE (pool, nullptr);
+  scope_exit release_and_destroy ([&] () noexcept
+  {
+    release.set_value ();
+    if (done_future.valid ())
+      {
+	done_future.wait ();
+      }
+    thread_get_manager ()->destroy_worker_pool (pool);
+  });
+
+  thread_get_manager ()->push_task (pool, new cubthread::entry_callable_task (
+      [&hdr_vpid, &held, &done, release_future] (cubthread::entry &context)
+  {
+    const int save_tran_index = context.tran_index;
+    context.tran_index = LOG_SYSTEM_TRAN_INDEX;
+    PAGE_PTR page = pgbuf_fix (&context, &hdr_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+    held.set_value (page != NULL);
+    release_future.wait ();
+    if (page != NULL)
+      {
+	pgbuf_unfix_and_init (&context, page);
+      }
+    er_clear ();
+    context.tran_index = save_tran_index;
+    done.set_value ();
+  }));
+  ASSERT_TRUE (held_future.get ());
+
+  er_clear ();
+  oos_test_fail_reclaim_after_chunk_deletes (1);
+  const int rc = oos_delete (thread_p, oos_vfid, ref);
+  const int stacked = er_errid ();
+  oos_test_fail_reclaim_after_chunk_deletes (-1);
+
+  EXPECT_EQ (rc, ER_GENERIC_ERROR);
+  EXPECT_EQ (stacked, rc) << "the deferred header best[] flush cleared the error oos_delete returned";
+
+  er_clear ();
+  oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  EXPECT_EQ (oos_delete (thread_p, oos_vfid, ref, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
 }
 
 int

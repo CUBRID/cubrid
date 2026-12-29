@@ -418,7 +418,10 @@ nv_readfrom (nvplist * ref, char *filename)
 	  nv_add_nvp (ref, p, q);
 	}
 
-      p = next + 1;
+      if (next != NULL)
+	{
+	  p = next + 1;
+	}
     }
   free (buf);
 

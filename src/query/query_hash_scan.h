@@ -25,6 +25,9 @@
 
 #include "regu_var.hpp"
 #include "system.h"		/* HL_HEAPID */
+#if defined (SERVER_MODE) || defined (SA_MODE)
+#include "work_memory.h"
+#endif
 
 #define HASH_LIST_SCAN_DUMP_HASH_TABLE 0
 #define HASH_LIST_SCAN_DUMP_FILE_HASH 0
@@ -127,7 +130,11 @@ struct hash_list_scan
   };
   HASH_METHOD hash_list_scan_type;	/* IN_MEM, HYBRID or HASH_FILE */
   unsigned int curr_hash_key;	/* current hash key */
+  workmem_area_t wm_area;	/* tunable work memory reservation for hash list scan */
 };
+
+UINT64 qdata_hash_scan_heap_bytes (const QFILE_LIST_ID * list_id, HASH_METHOD method);
+HASH_METHOD qdata_hash_scan_method (const QFILE_LIST_ID * list_id, const UINT64 mem_limit);
 
 HASH_SCAN_KEY *qdata_alloc_hscan_key (THREAD_ENTRY * thread_p, int val_cnt, bool alloc_vals);
 MHT_HLS_ENTRY *qdata_alloc_hscan_value (THREAD_ENTRY * thread_p, HL_HEAPID heap_id, QFILE_TUPLE tpl);
@@ -136,10 +143,7 @@ MHT_HLS_ENTRY *qdata_alloc_hscan_value_OID (THREAD_ENTRY * thread_p, HL_HEAPID h
 void qdata_free_hscan_key (THREAD_ENTRY * thread_p, HASH_SCAN_KEY * key, int val_count);
 
 int qdata_build_hscan_key (THREAD_ENTRY * thread_p, VAL_DESCR * vd, REGU_VARIABLE_LIST regu_list, HASH_SCAN_KEY * key);
-unsigned int qdata_hash_scan_key (const void *key, unsigned int ht_size, HASH_METHOD hash_method);
-unsigned int qdata_hash_scan_value (const DB_VALUE * value, unsigned int ht_size);
-unsigned int qdata_hash_scan_key_step (unsigned int hash_val, const DB_VALUE * value, unsigned int ht_size);
-unsigned int qdata_hash_scan_key_finish (unsigned int hash_val, HASH_METHOD hash_method);
+unsigned int qdata_hash_scan_key (const void *key, HASH_METHOD hash_method);
 
 int qdata_print_hash_scan_entry (THREAD_ENTRY * thread_p, FILE * fp, const void *data, const void *type_list,
 				 void *args);

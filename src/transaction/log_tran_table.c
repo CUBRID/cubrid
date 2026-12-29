@@ -47,6 +47,9 @@
 
 #include "dbtran_def.h"
 #include "log_impl.h"
+#if defined (SERVER_MODE) || defined (SA_MODE)
+#include "writeset_history.hpp"
+#endif /* SERVER_MODE || SA_MODE */
 #include "log_lsa.hpp"
 #include "log_manager.h"
 #include "log_system_tran.hpp"
@@ -60,6 +63,7 @@
 #include "query_manager.h"
 #include "query_monitoring.hpp"
 #include "partition_sr.h"
+#include "runtime_memory.h"
 #include "btree_load.h"
 #include "serial.h"
 #include "show_scan.h"
@@ -160,6 +164,7 @@ static void logtb_free_tran_mvcc_info (LOG_TDES * tdes);
 static void logtb_assign_subtransaction_mvccid (THREAD_ENTRY * thread_p, MVCC_INFO * curr_mvcc_info, MVCCID mvcc_subid);
 
 static int logtb_check_kill_tran_auth (THREAD_ENTRY * thread_p, int tran_id, bool * has_authorization);
+static bool logtb_is_listed_tran (const LOG_TDES * tdes);
 static void logtb_find_thread_entry_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper, int tran_index,
 					     bool except_me, REFPTR (THREAD_ENTRY, found_ptr));
 
@@ -192,6 +197,9 @@ logtb_realloc_topops_stack (LOG_TDES * tdes, int num_elms)
   if (newptr != NULL)
     {
       tdes->topops.stack = (LOG_TOPOPS_ADDRESSES *) newptr;
+      /* recovery analysis fills slots directly without log_sysop_start, so the new slots must not hold garbage
+       * that log_sysop_commit_internal could read (repl_flushed, wset_mark) */
+      memset (&tdes->topops.stack[tdes->topops.max], 0, (size_t) num_elms * sizeof (*tdes->topops.stack));
       if (tdes->topops.max == 0)
 	{
 	  tdes->topops.last = -1;
@@ -601,6 +609,11 @@ logtb_define_trantable_log_latch (THREAD_ENTRY * thread_p, int num_expected_tran
 	  goto error;
 	}
     }
+
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  wset_history_initialize ();
+#endif /* SERVER_MODE || SA_MODE */
+
   return error_code;
 
 error:
@@ -690,6 +703,12 @@ logtb_undefine_trantable (THREAD_ENTRY * thread_p)
     {
       log_Gl.mvcc_table.finalize ();
       lock_finalize ();
+#if defined (SERVER_MODE) || defined (SA_MODE)
+      /* Same lifetime as the lock manager: both are created by logtb_define_trantable_log_latch and
+       * only transactions on this table probe or publish the history. The reuse cycles during recovery
+       * skip this block, so the history survives them as its initialize guard expects. */
+      wset_history_finalize ();
+#endif /* SERVER_MODE || SA_MODE */
       pgbuf_finalize ();
       file_manager_final ();
     }
@@ -1031,10 +1050,13 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
   tdes->topops.max = 0;
   tdes->topops.last = -1;
   tdes->m_modified_classes.clear ();
+  tdes->m_written_serials.clear ();
   tdes->num_transient_classnames = 0;
   tdes->first_save_entry = NULL;
   tdes->lob_locator_root.init ();
   tdes->m_log_postpone_cache.reset ();
+  /* a new client inherits no return of the last one */
+  tdes->commit_batch_epoch = 0;
 }
 
 /*
@@ -1724,10 +1746,8 @@ logtb_free_tran_mvcc_info (LOG_TDES * tdes)
 void
 logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
-  int i, j;
+  int i;
   void *gtrinfo_data;
-  DB_VALUE *dbval;
-  HL_HEAPID save_heap_id;
 
   /* the execution token is not cleared: the request that ends the transaction still runs it */
   tdes->isloose_end = false;
@@ -1749,6 +1769,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->xa_gtrid_length = 0;
   tdes->prepare_time = 0;
   tdes->prepare_restored = false;
+  tdes->heuristic_decision = 0;
   /* tranlist --global reads gtrinfo of other transactions under this lock. Only this transaction sets it, so
    * the common case - nothing to free - is told without the lock. */
   if (tdes->gtrinfo.info_data != NULL)
@@ -1779,41 +1800,34 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 #endif
     }
   tdes->m_modified_classes.clear ();
+  tdes->m_written_serials.clear ();
 
-  for (i = 0; i < tdes->cur_repl_record; i++)
-    {
-      if (tdes->repl_records[i].repl_data)
-	{
-	  free_and_init (tdes->repl_records[i].repl_data);
-	}
-    }
+  repl_clear_records (tdes);
 
-  save_heap_id = db_change_private_heap (thread_p, 0);
   for (i = 0; i < tdes->num_exec_queries && i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
-      if (tdes->bind_history[i].vals == NULL)
+      if (tdes->bind_history[i] != NULL)
 	{
-	  continue;
+	  free_and_init (tdes->bind_history[i]);
 	}
-
-      dbval = tdes->bind_history[i].vals;
-      for (j = 0; j < tdes->bind_history[i].size; j++)
-	{
-	  db_value_clear (dbval);
-	  dbval++;
-	}
-
-      db_private_free_and_init (thread_p, tdes->bind_history[i].vals);
-      tdes->bind_history[i].size = 0;
     }
-  (void) db_change_private_heap (thread_p, save_heap_id);
+  tdes->bind_bytes = 0;
+#if defined (SERVER_MODE)
+  if (tdes->bind_account != NULL)
+    {
+      rtmem_account_add_external_untunable (tdes->bind_account, -tdes->bind_bytes_counted);
+      rtmem_account_unref (tdes->bind_account);
+      tdes->bind_account = NULL;
+      tdes->bind_bytes_counted = 0;
+    }
+#endif /* SERVER_MODE */
 
-  tdes->cur_repl_record = 0;
   tdes->append_repl_recidx = -1;
   tdes->fl_mark_repl_recidx = -1;
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
   tdes->oos_insert_lsa_queue.clear ();
+  tdes->oos_repl_lob_chains.clear ();
   tdes->oos_suppress_insert_lsa_queueing = false;
   tdes->first_save_entry = NULL;
   tdes->query_timeout = 0;
@@ -1828,6 +1842,11 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 #endif /* SERVER_MODE */
   tdes->num_exec_queries = 0;
   tdes->suppress_replication = 0;
+  tdes->wset_fallback = false;
+  tdes->wset_fallback_reason = WSET_FALLBACK_TRANSACTION_LIMIT;
+  std::vector < LOG_WSET_ENTRY > ().swap (tdes->wset_entries);
+  LSA_SET_NULL (&tdes->wset_dependency_lsa);
+  LSA_SET_NULL (&tdes->wset_gap_lsa);
   tdes->m_log_postpone_cache.reset ();
   tdes->has_supplemental_log = false;
   if (tdes->ddl_sql_user_text != NULL)
@@ -1898,6 +1917,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->gtrinfo.info_data = NULL;
   tdes->prepare_time = 0;
   tdes->prepare_restored = false;
+  tdes->heuristic_decision = 0;
   tdes->interrupt = false;
   tdes->wait_msecs = TRAN_LOCK_INFINITE_WAIT;
   tdes->isolation = TRAN_SERIALIZABLE;
@@ -1925,12 +1945,19 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->append_repl_recidx = -1;
   tdes->fl_mark_repl_recidx = -1;
   tdes->repl_records = NULL;
+  tdes->repl_chunks = NULL;
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
   tdes->oos_insert_lsa_queue.clear ();
+  tdes->oos_repl_lob_chains.clear ();
   tdes->oos_suppress_insert_lsa_queueing = false;
   tdes->first_save_entry = NULL;
   tdes->suppress_replication = 0;
+  tdes->wset_fallback = false;
+  tdes->wset_fallback_reason = WSET_FALLBACK_TRANSACTION_LIMIT;
+  std::vector < LOG_WSET_ENTRY > ().swap (tdes->wset_entries);
+  LSA_SET_NULL (&tdes->wset_dependency_lsa);
+  LSA_SET_NULL (&tdes->wset_gap_lsa);
   tdes->lob_locator_root.init ();
   tdes->query_timeout = 0;
   tdes->last_query_deadline = 0;
@@ -1949,14 +1976,17 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
 
   for (i = 0; i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
-      tdes->bind_history[i].size = 0;
-      tdes->bind_history[i].vals = NULL;
+      tdes->bind_history[i] = NULL;
     }
+  tdes->bind_bytes = 0;
+  tdes->bind_bytes_counted = 0;
+  tdes->bind_account = NULL;
   tdes->has_deadlock_priority = false;
   tdes->auth_modified = false;
   tdes->snapshot_auth_epoch = 0;
 
   tdes->num_log_records_written = 0;
+  tdes->commit_batch_epoch = 0;
 
   tdes->mvccinfo.init ();
 
@@ -2233,6 +2263,9 @@ logtb_count_clients_with_type (THREAD_ENTRY * thread_p, int client_type)
 /*
  * logtb_count_clients - count number of transaction indices
  *   return: number of clients
+ *
+ * Note: a loose end is not counted (for example, a 2PC prepared transaction
+ *       left by a disconnected client); it has no connection left to drain.
  */
 int
 logtb_count_clients (THREAD_ENTRY * thread_p)
@@ -2246,7 +2279,7 @@ logtb_count_clients (THREAD_ENTRY * thread_p)
   for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes != NULL && tdes->trid != NULL_TRANID)
+      if (tdes != NULL && tdes->trid != NULL_TRANID && !tdes->isloose_end)
 	{
 	  if (BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type))
 	    {
@@ -2492,6 +2525,23 @@ logtb_get_client_ids (int tran_index, CLIENTIDS * client_info)
 }
 
 /*
+ * logtb_is_listed_tran - whether the list of client transactions has a transaction index
+ *   return: false if the index is not assigned, or no client is behind it
+ *   tdes(in): transaction descriptor of the index, NULL if it has none
+ *
+ * Note: the caller is in the critical section of the transaction table.
+ *	 The server borrows an index without client credentials for its own work, such as the check of the password at a
+ *	 login. The type of such a client is unknown. A prepared transaction whose client has gone has another type, so it
+ *	 stays in the list.
+ */
+static bool
+logtb_is_listed_tran (const LOG_TDES * tdes)
+{
+  return (tdes != NULL && tdes->trid != NULL_TRANID && tdes->tran_index != LOG_SYSTEM_TRAN_INDEX
+	  && tdes->client.client_type != DB_CLIENT_TYPE_UNKNOWN);
+}
+
+/*
  * xlogtb_get_pack_tran_table - return transaction info stored on transaction table
  *
  * return: NO_ERROR if all OK, ER status otherwise
@@ -2550,9 +2600,8 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
   for (i = 0; i < num_total_indices; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes == NULL || tdes->trid == NULL_TRANID || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX)
+      if (!logtb_is_listed_tran (tdes))
 	{
-	  /* The index is not assigned or is system transaction (no-client) */
 	  continue;
 	}
 
@@ -2659,9 +2708,8 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
   for (i = 0; i < num_total_indices; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes == NULL || tdes->trid == NULL_TRANID || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX)
+      if (!logtb_is_listed_tran (tdes))
 	{
-	  /* The index is not assigned or is system transaction (no-client) */
 	  continue;
 	}
 
@@ -3086,11 +3134,11 @@ xlogtb_set_interrupt (THREAD_ENTRY * thread_p, int set)
 /*
  * logtb_interrupt_session_sleeper_mapfunc () - For a worker thread belonging to the given session, set its
  *   transaction interrupt flag. If the worker is currently suspended inside SLEEP (), wake it as well.
- *   Workers that do not belong to the given session are ignored.
+ *   Workers that do not belong to the given session, and transactions of another client, are ignored.
  */
 static void
 logtb_interrupt_session_sleeper_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper,
-					 THREAD_ENTRY * caller_thread, SESSION_ID session_id)
+					 THREAD_ENTRY * caller_thread, SESSION_ID session_id, int client_id)
 {
   (void) stop_mapper;		// suppress unused parameter warning
 
@@ -3117,8 +3165,12 @@ logtb_interrupt_session_sleeper_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_
       match = true;
       if (thread_ref.tran_index != NULL_TRAN_INDEX && log_Gl.trantable.area != NULL)
 	{
+	  /* A parallel query task changes conn_entry and tran_index without this lock too: since conn was read, the worker
+	   * may have ended its job and taken one of another session. Interrupt only a transaction of the client whose
+	   * statement is cancelled. */
 	  LOG_TDES *tdes = LOG_FIND_TDES (thread_ref.tran_index);
-	  if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->interrupt != (int) true)
+	  if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->client_id == client_id
+	      && tdes->interrupt != (int) true)
 	    {
 	      tdes->interrupt = (int) true;
 #if defined (HAVE_ATOMIC_BUILTINS)
@@ -3145,13 +3197,13 @@ logtb_interrupt_session_sleeper_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_
  *   (caller_thread excluded).
  */
 static void
-logtb_interrupt_session_sleepers (THREAD_ENTRY * caller_thread, SESSION_ID session_id)
+logtb_interrupt_session_sleepers (THREAD_ENTRY * caller_thread, SESSION_ID session_id, int client_id)
 {
   if (session_id == DB_EMPTY_SESSION)
     {
       return;
     }
-  thread_get_manager ()->map_entries (logtb_interrupt_session_sleeper_mapfunc, caller_thread, session_id);
+  thread_get_manager ()->map_entries (logtb_interrupt_session_sleeper_mapfunc, caller_thread, session_id, client_id);
 }
 #endif /* SERVER_MODE */
 
@@ -3253,6 +3305,8 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 		     * the worker, which may then end its request */
 		    CSS_CONN_ENTRY *tran_conn = tran_worker->conn_entry;
 		    SESSION_ID tran_session = DB_EMPTY_SESSION;
+		    /* read once too: the transaction may end once its worker is woken, and tdes may then serve another client */
+		    const int tran_client_id = tdes->client_id;
 
 		    if (tran_conn != NULL)
 		      {
@@ -3262,7 +3316,7 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 			 * (css_initialize_conn ()) before it opens its session: read the client_id after the session, and
 			 * take the session only while the entry still serves the client of this transaction */
 			std::atomic_thread_fence (std::memory_order_acquire);
-			if (tran_conn->client_id != tdes->client_id)
+			if (tran_conn->client_id != tran_client_id)
 			  {
 			    tran_session = DB_EMPTY_SESSION;
 			  }
@@ -3275,7 +3329,7 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 		      {
 			/* parallel sibling workers, or nested SLEEP() in a PL/CSQL procedure:
 			 * wake all suspended workers of the same session */
-			logtb_interrupt_session_sleepers (thread_p, tran_session);
+			logtb_interrupt_session_sleepers (thread_p, tran_session, tran_client_id);
 		      }
 		  }
 	      }
@@ -3287,6 +3341,38 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
     }
 
   return false;
+}
+
+/*
+ * logtb_is_query_deadline_passed - find if the query of the transaction passed its deadline
+ *
+ * return: true if the query has a deadline and it passed
+ *
+ *   tdes(in):
+ *   now(out): the current time in milliseconds, set when the query has a deadline
+ */
+bool
+logtb_is_query_deadline_passed (const LOG_TDES * tdes, INT64 * now)
+{
+#if !defined(SERVER_MODE)
+  struct timeval tv;
+#endif /* !SERVER_MODE */
+
+  if (tdes->query_timeout <= 0)
+    {
+      return false;
+    }
+
+  /* In order to prevent performance degradation, we use log_Clock_msec set by thread_log_clock_thread instead of
+   * calling gettimeofday here if the system supports atomic built-ins. */
+#if defined(SERVER_MODE)
+  *now = log_get_clock_msec ();
+#else /* SERVER_MODE */
+  gettimeofday (&tv, NULL);
+  *now = (tv.tv_sec * 1000LL) + (tv.tv_usec / 1000LL);
+#endif /* !SERVER_MODE */
+
+  return tdes->query_timeout < *now;
 }
 
 /*
@@ -3305,10 +3391,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 {
   bool interrupt;
   INT64 now;
-#if !defined(SERVER_MODE)
-  struct timeval tv;
-
-#else /* SERVER_MODE */
+#if defined(SERVER_MODE)
   /* vacuum threads should not be interruptible (unless this is still recovery). */
   assert (!BO_IS_SERVER_RESTARTED () || !VACUUM_IS_THREAD_VACUUM (thread_p));
 #endif /* SERVER_MODE */
@@ -3327,9 +3410,18 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	  *continue_checking = false;
 	}
     }
+  else if (interrupt == false && thread_p != NULL && rtmem_heap_is_aborted_fast (thread_p->private_heap_id, clear))
+    {
+      interrupt = true;
+    }
   else if (interrupt == true)
     {
-      if (clear)
+      if (clear && lock_group_keep_interrupt (tdes->tran_index))
+	{
+	  /* the other threads of the parallel section have to find it too: it is cleared as the section closes */
+	  *continue_checking = true;
+	}
+      else if (clear)
 	{
 	  tdes->interrupt = false;
 #if !defined (HAVE_ATOMIC_BUILTINS)
@@ -3359,31 +3451,20 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	  session->set_interrupt (ER_INTERRUPTED);
 	}
     }
-  else if (interrupt == false && tdes->query_timeout > 0)
+  else if (interrupt == false && logtb_is_query_deadline_passed (tdes, &now))
     {
-      /* In order to prevent performance degradation, we use log_Clock_msec set by thread_log_clock_thread instead of
-       * calling gettimeofday here if the system supports atomic built-ins. */
-#if defined(SERVER_MODE)
-      now = log_get_clock_msec ();
-#else /* SERVER_MODE */
-      gettimeofday (&tv, NULL);
-      now = (tv.tv_sec * 1000LL) + (tv.tv_usec / 1000LL);
-#endif /* !SERVER_MODE */
-      if (tdes->query_timeout < now)
-	{
-	  er_log_debug (ARG_FILE_LINE,
-			"logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
-			now - tdes->query_timeout, tdes->query_timeout, now);
-	  interrupt = true;
+      er_log_debug (ARG_FILE_LINE,
+		    "logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
+		    (long long) (now - tdes->query_timeout), (long long) tdes->query_timeout, (long long) now);
+      interrupt = true;
 
-	  /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
-	  if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+      /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
+      if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+	{
+	  cubpl::session * session = cubpl::get_session ();
+	  if (session && session->is_sp_running ())
 	    {
-	      cubpl::session * session = cubpl::get_session ();
-	      if (session && session->is_sp_running ())
-		{
-		  session->set_interrupt (ER_INTERRUPTED);
-		}
+	      session->set_interrupt (ER_INTERRUPTED);
 	    }
 	}
     }
@@ -3458,6 +3539,24 @@ logtb_is_interrupted_tran (THREAD_ENTRY * thread_p, bool clear, bool * continue_
     }
 
   return logtb_is_interrupted_tdes (thread_p, tdes, clear, continue_checking);
+}
+
+/*
+ * logtb_is_stop_requested () - whether the statement of the thread is to stop: interrupted, over its time, or chosen for
+ *				runtime_memory_limit
+ *
+ * Note: Only a look, for a thread that sleeps and then goes on to a check that ends the statement. After
+ *	 logtb_is_interrupted_tran () the statement counts as one that ends, but the limit may no longer ask for it when that
+ *	 check comes, and it goes on.
+ */
+bool
+logtb_is_stop_requested (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  INT64 now;
+
+  return tdes != NULL && (tdes->interrupt || logtb_is_query_deadline_passed (tdes, &now)
+			  || rtmem_account_is_aborted (rtmem_heap_get_account (thread_p->private_heap_id)));
 }
 
 /*
@@ -4404,7 +4503,7 @@ logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
       redo_crumb.data = data;
       redo_crumb.length = length;
       node = prior_lsa_alloc_and_copy_crumbs (thread_p, LOG_REDO_DATA, RVBT_2PC_UNIQUE_STATS, &addr, 0, NULL, 1,
-					      &redo_crumb);
+					      &redo_crumb, MVCCID_NULL, LOG_PRIOR_WAIT_OR_FAIL);
       if (node == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);
@@ -4562,6 +4661,7 @@ logtb_tran_load_global_stats_func (THREAD_ENTRY * thread_p, void *data, void *ar
   classrepr = heap_classrepr_get (thread_p, &entry->class_oid, NULL, NULL_REPRID, &classrepr_cacheindex);
   if (classrepr == NULL)
     {
+      ASSERT_ERROR_AND_SET (error_code);
       goto cleanup;
     }
 
@@ -4896,11 +4996,12 @@ logtb_acquire_mvccid_self_lock (THREAD_ENTRY * thread_p, MVCC_INFO * curr_mvcc_i
     }
 
   LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-  if (!BO_IS_SERVER_RESTARTED () || tdes == NULL || !tdes->is_active_worker_transaction ())
+  if (!BO_IS_SERVER_RESTARTED () || tdes == NULL || !tdes->is_active_worker_transaction ()
+      || thread_p->type == TT_LOADDB)
     {
-      /* No self-lock during boot/recovery or for system/vacuum transactions: they never run lock_unlock_all, so
-       * the entry would leak and block later waiters keyed on this MVCCID; and no concurrent waiter exists there
-       * to serialize with. Shared by both entry points (the choke-point wrapper and the heap-site ensure). */
+      /* No self-lock during boot/recovery, for system/vacuum transactions, or on a loaddb worker: they never run
+       * lock_unlock_all, so the entry would leak and block later waiters on this MVCCID. A loaddb worker must also
+       * never enter the lock manager (see the TT_LOADDB assertion in lock_internal_perform_lock_object). */
       return NO_ERROR;
     }
 
@@ -5138,7 +5239,8 @@ logtb_get_auth_epoch (void)
 
 /*
  * logtb_mark_auth_modified () - remember that the transaction changed a catalog that privileges are computed from:
- *				 users, groups, grants, or a procedure's owner (a class's owner comes with the class)
+ *				 users, groups, grants, or a procedure's or package's owner (a class's owner comes with the
+ *				 class)
  */
 void
 logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid)
@@ -5146,7 +5248,8 @@ logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid)
   if (oid_check_cached_class_oid (OID_CACHE_USER_CLASS_ID, class_oid)
       || oid_check_cached_class_oid (OID_CACHE_AUTH_CLASS_ID, class_oid)
       || oid_check_cached_class_oid (OID_CACHE_CLASSAUTH_CLASS_ID, class_oid)
-      || oid_check_cached_class_oid (OID_CACHE_STORED_PROC_CLASS_ID, class_oid))
+      || oid_check_cached_class_oid (OID_CACHE_STORED_PROC_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_PACKAGE_CLASS_ID, class_oid))
     {
       LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
       if (tdes != NULL)
@@ -5346,9 +5449,9 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
 
   if (curr_mvcc_info->snapshot.pinned)
     {
-      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The transaction
-       * looks active until the caller changes its state, so unpinning the snapshot, before the transaction holds
-       * vacuum back no more and resets the snapshot, is what tells xlogtb_import_mvcc_snapshot () that it ends. */
+      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The state check of
+       * xlogtb_import_mvcc_snapshot () does not order an import with the end of the transaction; unpinning the
+       * snapshot under the share lock, before the transaction holds vacuum back no more and resets it, does. */
       mvcc_table->lock_snapshot_share ();
       curr_mvcc_info->snapshot.pinned = false;
       mvcc_table->unlock_snapshot_share ();
@@ -5365,11 +5468,6 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
     }
   else
     {
-      if (committed && logtb_tran_update_all_global_unique_stats (thread_p) != NO_ERROR)
-	{
-	  assert (false);
-	}
-
       /* atomic set transaction lowest active MVCCID */
       log_Gl.mvcc_table.reset_transaction_lowest_active (tran_index);
     }
@@ -6122,6 +6220,7 @@ logtb_get_global_unique_stats_entry (THREAD_ENTRY * thread_p, BTID * btid, bool 
   LF_TRAN_ENTRY *t_entry = thread_get_tran_entry (thread_p, THREAD_TS_GLOBAL_UNIQUE_STATS);
   GLOBAL_UNIQUE_STATS *stats = NULL;
   long long num_oids, num_nulls, num_keys;
+  int inserted = 0;
 
   assert (btid != NULL);
 
@@ -6150,12 +6249,14 @@ logtb_get_global_unique_stats_entry (THREAD_ENTRY * thread_p, BTID * btid, bool 
 	    }
 	}
       error_code =
-	lf_hash_find_or_insert (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, btid, (void **) &stats, NULL);
+	lf_hash_find_or_insert (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, btid, (void **) &stats,
+				&inserted);
       if (error_code != NO_ERROR || stats == NULL)
 	{
 	  return NULL;
 	}
-      if (load_at_creation)
+      /* an entry another thread created since the find already holds that thread's update */
+      if (load_at_creation && inserted)
 	{
 	  stats->unique_stats.num_oids = num_oids;
 	  stats->unique_stats.num_nulls = num_nulls;
@@ -6239,7 +6340,7 @@ logtb_rv_update_global_unique_stats_by_abs (THREAD_ENTRY * thread_p, BTID * btid
   if (prm_get_bool_value (PRM_ID_LOG_UNIQUE_STATS))
     {
       _er_log_debug (ARG_FILE_LINE,
-		     "Update stats for index (%d, %d|%d) to nulls=%d, oids=%d, keys=%d. LSA=%lld|%d.\n",
+		     "Update stats for index (%d, %d|%d) to nulls=%lld, oids=%lld, keys=%lld. LSA=%lld|%d.\n",
 		     btid->root_pageid, btid->vfid.volid, btid->vfid.fileid, num_nulls, num_oids, num_keys,
 		     (long long int) stats->last_log_lsa.pageid, (int) stats->last_log_lsa.offset);
     }
@@ -6508,7 +6609,8 @@ logtb_collect_local_clients (int **local_clients_pids)
   for (i = 0, num_client = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes != NULL && tdes->client.process_id > 0 && !tdes->client.host_name.empty ()
+      /* a freed index keeps the client of its last transaction until it is assigned again */
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->client.process_id > 0 && !tdes->client.host_name.empty ()
 	  && (strcmp (tdes->client.get_host_name (), boot_Host_name) == 0
 	      || strcmp (tdes->client.get_host_name (), "localhost") == 0))
 	{
@@ -7605,6 +7707,7 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, gtrinfo);
   REPLACE_COPY_2_DEST (dest, prepare_time);
   REPLACE_COPY_2_DEST (dest, prepare_restored);
+  REPLACE_COPY_2_DEST (dest, heuristic_decision);
   REPLACE_COPY_2_DEST (dest, coord);
   REPLACE_COPY_2_DEST (dest, num_unique_btrees);
   REPLACE_COPY_2_DEST (dest, max_unique_btrees);
@@ -7612,14 +7715,23 @@ log_tdes::copy_to (LOG_TDES & dest) const
   this->m_multiupd_stats.copy_to (dest.m_multiupd_stats);	// multi_index_unique_stats
   REPLACE_COPY_2_DEST (dest, interrupt);	// sig_atomic_t
   REPLACE_COPY_2_DEST (dest, m_modified_classes);	// tx_transient_class_registry
+  REPLACE_COPY_2_DEST (dest, m_written_serials);
   REPLACE_COPY_2_DEST (dest, num_transient_classnames);
   REPLACE_COPY_2_DEST (dest, num_repl_records);
   REPLACE_COPY_2_DEST (dest, cur_repl_record);
   REPLACE_COPY_2_DEST (dest, append_repl_recidx);
   REPLACE_COPY_2_DEST (dest, fl_mark_repl_recidx);
   REPLACE_COPY_2_DEST (dest, repl_records);
+  REPLACE_COPY_2_DEST (dest, repl_chunks);
   REPLACE_COPY_2_DEST (dest, repl_insert_lsa);
   REPLACE_COPY_2_DEST (dest, repl_update_lsa);
+  /* the writeset keys travel with the replication records they describe, so the commit written later from the
+   * new descriptor still finds its dependency and publishes its keys */
+  REPLACE_COPY_2_DEST (dest, wset_entries);
+  REPLACE_COPY_2_DEST (dest, wset_fallback);
+  REPLACE_COPY_2_DEST (dest, wset_fallback_reason);
+  REPLACE_COPY_2_DEST (dest, wset_dependency_lsa);
+  REPLACE_COPY_2_DEST (dest, wset_gap_lsa);
   REPLACE_COPY_2_DEST (dest, first_save_entry);
   REPLACE_COPY_2_DEST (dest, suppress_replication);
   REPLACE_COPY_2_DEST (dest, lob_locator_root);
@@ -7634,6 +7746,9 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, num_exec_queries);
 
   memcpy (dest.bind_history, this->bind_history, sizeof (dest.bind_history));
+  REPLACE_COPY_2_DEST (dest, bind_bytes);
+  REPLACE_COPY_2_DEST (dest, bind_bytes_counted);
+  REPLACE_COPY_2_DEST (dest, bind_account);
 
   REPLACE_COPY_2_DEST (dest, num_log_records_written);
   REPLACE_COPY_2_DEST (dest, log_upd_stats);

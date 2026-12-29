@@ -30,6 +30,7 @@
 #include "lock_free.h"
 #include "lockfree_transaction_system.hpp"
 #include "log_compress.h"
+#include "log_prior_inflight.hpp"
 #include "log_system_tran.hpp"
 #include "memory_alloc.h"
 #include "page_buffer.h"
@@ -78,6 +79,27 @@ namespace cubthread
   // one query can fix the same page many times. for example, nested subqueries with fixed scan fix the same page
   // one time for each level. SQL nesting can go up to max_recursion_sql_depth (default 400), so we allow 400.
   const unsigned PGBUF_TRACK_MAX_AMOUNT = 400;
+  // a representation or a plan may be fixed again for each block and partition of a query
+  const unsigned ELEMENT_TRACK_MAX_AMOUNT = 1000000;
+
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+  static void
+  write_work_info (std::ostream &os)
+  {
+    entry *thread_p = thread_get_thread_entry_info ();
+
+    if (thread_p == NULL)
+      {
+	return;
+      }
+    const entry::work_info &work = thread_p->work;
+    os << "         +--- request = " << (work.request != NULL ? work.request : "none") << ", thread = " << thread_p->index
+       << ", tran_index = " << thread_p->tran_index << ", query_id = " << work.query_id << ", last error = "
+       << (er_is_initialized () ? er_errid () : NO_ERROR)
+       << ", runtime_memory_limit = " << (work.memory_limit != NULL ? work.memory_limit : "did nothing") << std::endl;
+    os << "         +--- sql = " << (work.sql[0] != '\0' ? work.sql : "none") << std::endl;
+  }
+#endif // !NDEBUG && SERVER_MODE
 
   //////////////////////////////////////////////////////////////////////////
   // entry implementation
@@ -89,6 +111,7 @@ namespace cubthread
     , pgbuf_fix_req_cnt (0)
     , pgbuf_pg_unfix_cnt (0)
     , type (TT_NONE)
+    , pgbuf_io_read_cnt (0)
     , emulate_tid ()
     , client_id (-1)
     , tran_index (NULL_TRAN_INDEX)
@@ -113,6 +136,8 @@ namespace cubthread
     , shutdown (false)
     , check_interrupt (true)
     , wait_msecs_override (LK_WAIT_NOT_OVERRIDDEN)
+    , growth_debt_usecs (0)
+    , growth_waits_scan (false)
     , wait_for_latch_promote (false)
     , next_wait_thrd (NULL)
     , lockwait (NULL)
@@ -128,6 +153,8 @@ namespace cubthread
     , log_unzip_undo (NULL)
     , log_data_ptr (NULL)
     , log_data_length (0)
+    , log_chunk_reserve (NULL)
+    , log_chunk (NULL)
     , no_logging (false)
     , net_request_index (-1)
     , exec_token (NULL)
@@ -148,6 +175,7 @@ namespace cubthread
 #if !defined (NDEBUG)
     , fi_test_array (NULL)
     , count_private_allocators (0)
+    , work ()
 #endif /* DEBUG */
     , m_qlist_count (0)
     , read_ovfl_pages_count (0) // For Vacuum only.
@@ -157,6 +185,7 @@ namespace cubthread
     , m_px_stats (NULL)
     , m_px_orig_thread_entry (NULL)
     , m_uses_px_stats (false)
+    , internal_lob_adopts_locators (false)
     , m_pending_record_scratch ()
     , m_is_private_lru_enabled (false)
     , m_holder_anchor (NULL)
@@ -171,6 +200,8 @@ namespace cubthread
     , m_cleared (false)
     , m_alloc_tracker (*new cubbase::alloc_tracker (ALLOC_TRACK_NAME, ENABLE_TRACKERS, ALLOC_TRACK_MAX_ITEMS,
 		       ALLOC_TRACK_RES_NAME))
+    , m_element_tracker (*new cubbase::alloc_tracker ("Area Elements and Cache Fixes", ENABLE_TRACKERS,
+			 ALLOC_TRACK_MAX_ITEMS, ALLOC_TRACK_RES_NAME, ELEMENT_TRACK_MAX_AMOUNT))
     , m_pgbuf_tracker (*new cubbase::pgbuf_tracker (PGBUF_TRACK_NAME, ENABLE_TRACKERS, PGBUF_TRACK_MAX_ITEMS,
 		       PGBUF_TRACK_RES_NAME, PGBUF_TRACK_MAX_AMOUNT))
     , m_csect_tracker (*new cubsync::critical_section_tracker (ENABLE_TRACKERS))
@@ -205,6 +236,7 @@ namespace cubthread
       }
 
     private_heap_id = db_create_private_heap ();
+    own_heap_id = private_heap_id;
 
     struct timeval t;
     gettimeofday (&t, NULL);
@@ -239,6 +271,7 @@ namespace cubthread
     clear_resources ();
 
     delete &m_alloc_tracker;
+    delete &m_element_tracker;
     delete &m_pgbuf_tracker;
     delete &m_csect_tracker;
   }
@@ -308,6 +341,8 @@ namespace cubthread
       {
 	free (log_data_ptr);
       }
+    log_prior_chunk_close (log_chunk);
+    log_prior_release_reserve (this, false);
 
     no_logging = false;
 
@@ -328,7 +363,9 @@ namespace cubthread
 
     end_resource_tracks ();
 
+    assert (private_heap_id == own_heap_id);
     db_destroy_private_heap (this, private_heap_id);
+    own_heap_id = 0;
 
 #if !defined (NDEBUG)
     for (int i = 0; i < THREAD_TS_COUNT; i++)
@@ -430,6 +467,7 @@ namespace cubthread
 	return;
       }
     m_alloc_tracker.clear_all ();
+    m_element_tracker.clear_all ();
     m_pgbuf_tracker.clear_all ();
     m_csect_tracker.clear_all ();
     m_qlist_count = 0;
@@ -443,7 +481,11 @@ namespace cubthread
 	// all trackers are activated by this flag
 	return;
       }
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+    cubbase::restrack_set_context_writer (write_work_info);
+#endif // !NDEBUG && SERVER_MODE
     m_alloc_tracker.push_track ();
+    m_element_tracker.push_track ();
     m_pgbuf_tracker.push_track ();
     m_csect_tracker.start ();
   }
@@ -456,8 +498,12 @@ namespace cubthread
 	// all trackers are activated by this flag
 	return;
       }
-    m_alloc_tracker.pop_track ();
-    m_pgbuf_tracker.pop_track ();
+    m_alloc_tracker.dump_leaks ();
+    m_element_tracker.dump_leaks ();
+    m_pgbuf_tracker.dump_leaks ();
+    m_alloc_tracker.pop_track (true);
+    m_element_tracker.pop_track (true);
+    m_pgbuf_tracker.pop_track (true);
     m_csect_tracker.stop ();
   }
 
@@ -767,6 +813,12 @@ thread_prepare_resumption (cubthread::entry *thread_p, cubthread::entry::status 
       assert (suspended_reason == THREAD_CSS_QUEUE_SUSPENDED ||
 	      suspended_reason == THREAD_LOCK_SUSPENDED);
 
+      // a queue wait gave its slot back by itself
+      if (suspended_reason == THREAD_LOCK_SUSPENDED && !thread_p->m_slot)
+	{
+	  static_cast<cubthread::concurrency_slot_pool *> (holder)->end_slotless_wait ();
+	}
+
       if (timedout ||
 	  thread_p->resume_status == THREAD_RESUME_DUE_TO_INTERRUPT ||
 	  thread_p->resume_status == THREAD_RESUME_DUE_TO_SHUTDOWN)
@@ -787,14 +839,23 @@ thread_prepare_resumption (cubthread::entry *thread_p, cubthread::entry::status 
 	    }
 	  else
 	    {
-	      // 2. wait until the slot is acquired (wait time >= threshold)
+	      // 2. take a slot again (wait time >= threshold)
 	      if (thread_p->event_stats.trace_slow_query == true)
 		{
 		  start_time = thread_clock_type::now ();
 		}
 
-	      static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
-	      // if acquire_slot fails due to interrupt, this interrupt is handled within upper scope
+	      auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
+	      if (suspended_reason == THREAD_LOCK_SUSPENDED)
+		{
+		  // a granted thread owns the lock: waiting for a slot here would block every other waiter of the lock
+		  pool->acquire_slot_without_wait (thread_p);
+		}
+	      else
+		{
+		  pool->acquire_slot (thread_p);
+		  // if acquire_slot fails due to interrupt, this interrupt is handled within upper scope
+		}
 
 	      if (thread_p->event_stats.trace_slow_query == true)
 		{
@@ -1067,7 +1128,10 @@ thread_slot_wait_end (cubthread::entry *thread_p, cubthread::entry::status statu
 	}
       else
 	{
-	  static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
+	  auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
+
+	  pool->end_slotless_wait ();
+	  pool->acquire_slot (thread_p);
 	}
     }
 #endif
@@ -1114,9 +1178,11 @@ thread_slot_remote_wait_end (cubthread::entry *thread_p, void *holder)
   else
     {
       cubthread::entry::status status = thread_p->m_status;
+      auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
 
+      pool->end_slotless_wait ();
       thread_p->m_status = cubthread::entry::status::TS_WAIT;
-      static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
+      pool->acquire_slot (thread_p);
       thread_p->m_status = status;
       thread_p->stop_wait_clock ();
     }

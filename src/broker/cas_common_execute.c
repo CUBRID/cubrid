@@ -71,6 +71,8 @@ static char cas_u_type[] = { 0,	/* 0 */
   CCI_U_TYPE_DATETIMETZ,	/* 38 */
   CCI_U_TYPE_DATETIMELTZ,	/* 39 */
   CCI_U_TYPE_JSON,		/* 40 */
+  CCI_U_TYPE_BFILE,		/* 41 */
+  CCI_U_TYPE_CFILE,		/* 42 */
 };
 
 static CAS_ERROR_LOG_HANDLE_CONTEXT *cas_EHCTX = NULL;
@@ -344,6 +346,8 @@ ux_end_tran_cleanup (int tran_type)
 {
   if (!as_info->cur_statement_pooling)
     {
+      /* the driver will not run these statements again: their uploads go with them */
+      hm_srv_handle_release_uploads_for_free_all (tran_type != CCI_TRAN_COMMIT);
       if (tran_type == CCI_TRAN_COMMIT)
 	{
 	  hm_srv_handle_free_all (false);

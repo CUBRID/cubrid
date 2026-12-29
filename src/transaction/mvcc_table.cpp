@@ -531,12 +531,6 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
   size_t next_index;
   mvcc_trans_status &next_status = next_trans_status_start (next_version, next_index);
 
-  // todo - until we activate count optimization (if ever), should we move this outside mutex?
-  if (committed && logtb_tran_update_all_global_unique_stats (thread_get_thread_entry_info ()) != NO_ERROR)
-    {
-      assert (false);
-    }
-
   // update current trans status
   m_current_trans_status.m_active_mvccs.set_inactive_mvccid (mvccid);
   m_current_trans_status.m_last_completed_mvccid = mvccid;
@@ -547,14 +541,8 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
 
   if (committed)
     {
-      /* be sure that transaction modifications can't be vacuumed up to LOG_COMMIT. Otherwise, the following
-       * scenario will corrupt the database:
-       * - transaction set its lowest_active_mvccid to MVCCID_NULL
-       * - VACUUM clean up transaction modifications
-       * - the system crash before LOG_COMMIT of current transaction
-       *
-       * It will be set to NULL after LOG_COMMIT
-       */
+      /* keep vacuum off the transaction modifications until LOG_COMMIT: the postpone actions still run on them.
+       * It will be set to NULL after LOG_COMMIT */
       MVCCID tran_lowest_active = oldest_active_get (m_transaction_lowest_visible_mvccids[tran_index], tran_index,
 				  oldest_active_event::COMPLETE_MVCC);
       if (tran_lowest_active == MVCCID_NULL || MVCC_ID_PRECEDES (tran_lowest_active, mvccid))
@@ -569,30 +557,22 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
 			 oldest_active_event::COMPLETE_MVCC);
     }
 
-  ulock.unlock ();
-
-  // update lowest active in current transactions status. can be done outside lock
-  // this doesn't have to be 100% accurate; it is used as indicative by vacuum to clean up the database. however, it
-  // shouldn't be left too much behind, or vacuum can't advance
-  // so we try to limit recalculation when mvccid matches current global_lowest_active; since we are not locked, it is
-  // not guaranteed to be always updated; therefore we add the second condition to go below trans status
-  // bit area starting MVCCID; the recalculation will happen on each iteration if there are long transactions.
-  MVCCID global_lowest_active = m_current_status_lowest_active_mvccid;
-  if (global_lowest_active == mvccid
-      || MVCC_ID_PRECEDES (mvccid, next_status.m_active_mvccs.get_bit_area_start_mvccid ()))
+  // the global lowest active must not stay at a completed MVCCID, or vacuum can't advance. update it before another
+  // transaction can complete: if it were stored after unlock, the transaction it names could complete first, find that
+  // its MVCCID is not the global lowest active yet and leave it there.
+  // it is always the lowest active, so only the completion of that MVCCID changes it. it moves past mvccid only here,
+  // after the transaction's lowest visible above is set to hold vacuum back.
+  if (m_current_status_lowest_active_mvccid.load () == mvccid)
     {
-      MVCCID new_lowest_active = next_status.m_active_mvccs.compute_lowest_active_mvccid ();
+      MVCCID new_lowest_active = m_current_trans_status.m_active_mvccs.compute_lowest_active_mvccid ();
 #if !defined (NDEBUG)
       oldest_active_add_event (new_lowest_active, (int) next_index, oldest_active_event::GET_LOWEST_ACTIVE,
 			       oldest_active_event::COMPLETE_MVCC);
 #endif // !NDEBUG
-      // we need to recheck version to validate result
-      if (next_status.m_version.load () == next_version)
-	{
-	  // advance
-	  advance_oldest_active (new_lowest_active);
-	}
+      advance_oldest_active (new_lowest_active);
     }
+
+  ulock.unlock ();
 }
 
 void

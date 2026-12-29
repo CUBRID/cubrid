@@ -70,8 +70,8 @@ extern void util_shuffle_string_array (char **array, int count);
 
 extern int util_log_write_result (int error);
 extern int util_log_write_errid (int message_id, ...);
-extern int util_log_write_errstr (const char *format, ...);
-extern int util_log_write_warnstr (const char *format, ...);
+extern int util_log_write_errstr (const char *format, ...) __attribute__ ((format (printf, 1, 2)));
+extern int util_log_write_warnstr (const char *format, ...) __attribute__ ((format (printf, 1, 2)));
 extern int util_log_write_command (int argc, char *argv[], int util_name_pos);
 
 extern int util_bsearch (const void *key, const void *base, int n_elems, unsigned int sizeof_elem,

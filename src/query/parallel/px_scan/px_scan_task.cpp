@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -41,6 +40,7 @@
 #include "query_opfunc.h"
 #include "scope_exit.hpp"
 #include "page_buffer.h"
+#include "runtime_memory.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -58,6 +58,27 @@ namespace parallel_scan
 	  m_result_handler->signal_worker_done ();
 	}
     });
+    bool is_worker = (&thread_ref != m_parent_thread_p);
+    rtmem_query_ctx_t *qctx = (m_query_entry != nullptr) ? m_query_entry->qctx : nullptr;
+    rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				  is_worker ? m_rtmem_account : nullptr,
+				  is_worker ? qctx : nullptr,
+				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
+#if !defined (NDEBUG)
+    if (is_worker)
+      {
+	thread_ref.work = m_parent_thread_p->work;
+	thread_ref.push_resource_tracks ();
+      }
+    /* before mem_guard clears the heap */
+    auto track_guard = make_scope_exit ([&thread_ref, is_worker] ()
+    {
+      if (is_worker)
+	{
+	  thread_ref.pop_resource_tracks ();
+	}
+    });
+#endif // !NDEBUG
     err_code = initialize (thread_ref);
     if (err_code != NO_ERROR)
       {
@@ -74,10 +95,13 @@ namespace parallel_scan
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
   void task<result_type, ST>::retire()
   {
-    m_worker_manager->pop_task();
-    /* paired with malloc + placement_new in manager::start_tasks() */
+    parallel_query::worker_manager *wm = m_worker_manager;
+    rtmem_query_ctx_t *qctx = m_query_entry->qctx;
+    assert (qctx != nullptr);
+    /* Destroy & free BEFORE pop_task () so wait_workers () cannot destroy qctx while rtmem_free runs. */
     this->~task ();
-    free (this);
+    rtmem_free (rtmem_qctx_to_heap_id (qctx), this);
+    wm->pop_task ();
   }
 
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
@@ -99,6 +123,9 @@ namespace parallel_scan
     thread_ref.conn_entry = m_parent_thread_p->conn_entry;
     thread_ref.tran_index = m_parent_thread_p->tran_index;
     thread_ref.on_trace = m_parent_thread_p->on_trace;
+    /* ;plan detail: trace_handler::add_expr_compile_dump () reports this clone's compiled programs only under it, and
+     * the worker's entry starts with it off (CBRD-28748); finalize () turns it off again for the next task */
+    thread_ref.trace_plan_detail = m_parent_thread_p->trace_plan_detail;
 
     /* the worker keeps its own statistics whenever anyone reads them, trace or not; finalize () hands them over */
     if (perfmon_parallel_stats_needed (&thread_ref))
@@ -518,22 +545,12 @@ namespace parallel_scan
 
     qexec_free_xasl_state (&thread_ref, m_xasl_state);
     pre_execution_info::restore_cte_lists (m_borrowed_ctes);
-    if (m_xasl != nullptr)
+    if (m_xasl_tree != nullptr)
       {
-	if (!m_uses_xasl_clone)
-	  {
-	    /* A worker XASL that is not a cached clone is freed right below, so its compiled expression
-	     * programs (which a clone would keep across executions) have to go with it -- that is what
-	     * the XASL_DECACHE_CLONE pass does.  It takes two passes, not one.  This tree was unpacked
-	     * with use_xasl_clone off, so nothing in it carries CLEAR_AT_CLONE_DECACHE, and the clear
-	     * routines read that mark in opposite directions: the flagged pass releases only the values
-	     * that carry it, the unflagged pass only the values that do not.  A flagged pass alone would
-	     * therefore release no value at all and leak them into this worker's private heap, which
-	     * lives as long as the thread.  Clear unflagged first for the values, then flagged for the
-	     * programs -- the same two-pass shape qmgr_process_query () uses for a one-shot XASL. */
-	    qexec_clear_xasl (&thread_ref, m_xasl, true, false);
-	    XASL_SET_FLAG (m_xasl, XASL_DECACHE_CLONE);
-	  }
+	qexec_clear_worker_xasl (&thread_ref, m_xasl_tree, m_xasl);
+      }
+    else if (m_xasl != nullptr)
+      {
 	qexec_clear_xasl (&thread_ref, m_xasl, true, false);
       }
 
@@ -567,6 +584,8 @@ namespace parallel_scan
 	m_trace_handler->add_px_stats (thread_ref.m_px_stats);
       }
     perfmon_destroy_parallel_stats (&thread_ref);
+    /* the worker goes back to the pool: the next task sets its own (initialize ()) */
+    thread_ref.trace_plan_detail = false;
 
     return NO_ERROR;
   }
@@ -641,6 +660,25 @@ namespace parallel_scan
 	pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
       }
 
+    /* which output columns stream is decided per execution on the main thread's XASL; follow it, set or cleared */
+    if (m_orig_xasl != nullptr && m_orig_xasl->outptr_list != nullptr && m_xasl->outptr_list != nullptr)
+      {
+	REGU_VARIABLE_LIST src = m_orig_xasl->outptr_list->valptrp;
+	REGU_VARIABLE_LIST dst = m_xasl->outptr_list->valptrp;
+
+	for (; src != nullptr && dst != nullptr; src = src->next, dst = dst->next)
+	  {
+	    if (REGU_VARIABLE_IS_FLAGED (&src->value, REGU_VARIABLE_INTERNAL_LOB_STREAM))
+	      {
+		REGU_VARIABLE_SET_FLAG (&dst->value, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	      }
+	    else
+	      {
+		REGU_VARIABLE_CLEAR_FLAG (&dst->value, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	      }
+	  }
+      }
+
     /* the agg-expr marking is the clone's unpack's (stx_mark_aggregate_operands) */
     m_scan_id = &m_xasl->spec_list->s_id;
     /* this worker's clone scans its own spec and projects/aggregates its own rows */
@@ -684,7 +722,10 @@ namespace parallel_scan
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
 	/* as the row loop: a failing write () moves its error out and raises the interrupt itself */
-	(void) self->m_result_handler->write (thread_p, self->m_xasl->outptr_list);
+	if (!self->m_result_handler->write (thread_p, self->m_xasl->outptr_list))
+	  {
+	    return ER_FAILED;
+	  }
       }
     return NO_ERROR;
   }
@@ -800,6 +841,12 @@ namespace parallel_scan
 			    m_scan_id->scan_stats.qualified_rows += hsidp->batch->n_sel;
 			  }
 		      }
+		    else if (rc == EXPR_BATCH_FALLBACK)
+		      {
+			/* the chunk's cause for the row path, the trace's "last:" (add_trace ()), as the serial scan
+			 * keeps it (scan_batch_iter_next ()) */
+			hsidp->batch_why_not = expr_batch_fallback_why (hsidp->batch_plan);
+		      }
 		  }
 		if (scan_code == S_ERROR || (rc != NO_ERROR && rc != EXPR_BATCH_FALLBACK))
 		  {
@@ -880,7 +927,12 @@ namespace parallel_scan
       {
 	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
 	  {
-	    result_handler_p->write (&thread_ref, m_xasl->outptr_list);
+	    /* a failing write () moves its error out and raises the interrupt itself */
+	    if (!result_handler_p->write (&thread_ref, m_xasl->outptr_list))
+	      {
+		stop = true;
+		return S_ERROR;
+	      }
 	  }
 	else if constexpr (result_type == RESULT_TYPE::BUILDVALUE_OPT)
 	  {
@@ -987,7 +1039,7 @@ namespace parallel_scan
 	    if (m_xasl->scan_ptr->nl_batch == NULL)
 	      {
 		/* the following scan may keep this worker's rows and join them a batch at a time */
-		qexec_nl_batch_arm_worker (&thread_ref, m_xasl);
+		qexec_nl_batch_arm_worker (&thread_ref, m_xasl, m_xasl_state);
 	      }
 
 	    /* handle the scan procedure */
@@ -1017,7 +1069,11 @@ namespace parallel_scan
 	  {
 	    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
 	      {
-		result_handler_p->write (&thread_ref, m_xasl->outptr_list);
+		if (!result_handler_p->write (&thread_ref, m_xasl->outptr_list))
+		  {
+		    stop = true;
+		    return S_ERROR;
+		  }
 	      }
 	    else if constexpr (result_type == RESULT_TYPE::BUILDVALUE_OPT)
 	      {
@@ -1039,7 +1095,11 @@ namespace parallel_scan
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
-	result_handler_p->write (&thread_ref, m_xasl->val_list);
+	if (!result_handler_p->write (&thread_ref, m_xasl->val_list))
+	  {
+	    stop = true;
+	    return S_ERROR;
+	  }
       }
 
     qexec_clear_scan_all_lists (&thread_ref, m_xasl);
@@ -1110,8 +1170,7 @@ namespace parallel_scan
 		      && logtb_is_interrupted_tran (&thread_ref, true, &dummy, thread_ref.tran_index);
 	if (is_interrupt)
 	  {
-	    /* logtb_is_interrupted_tran() above cleared the transaction flag, so record the cancellation
-	     * even if a benign INST_NUM_SATISFIED got here first. Real error codes still win. */
+	    /* record the cancellation even if a benign INST_NUM_SATISFIED got here first. Real error codes still win. */
 	    parallel_query::interrupt::interrupt_code code = m_interrupt->get_code();
 	    if (code == parallel_query::interrupt::interrupt_code::NO_INTERRUPT
 		|| code == parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED)

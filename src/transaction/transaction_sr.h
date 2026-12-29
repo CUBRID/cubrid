@@ -36,5 +36,6 @@ extern TRAN_STATE tran_server_unilaterally_abort_tran (THREAD_ENTRY * thread_p);
 extern TRAN_STATE tran_server_unilaterally_abort (THREAD_ENTRY * thread_p, int tran_index);
 #endif
 extern int xtran_get_local_transaction_id (THREAD_ENTRY * thread_p, DB_VALUE * trid);
+extern int xtran_refuse_in_prepared_tran (THREAD_ENTRY * thread_p);
 
 #endif /* _TRANSACTION_SR_H_ */

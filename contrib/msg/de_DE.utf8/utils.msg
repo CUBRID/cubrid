@@ -326,12 +326,12 @@ gültige Optionen:\n\
       --Server-name=HOST          Server's Hostname; Standard: aktueller Hostname\n\
   -F, --file-path=PFAD            Verzeichnispfad für Datenbankdatenträger; Standard: aktuelles Verzeichnis\n\
   -L, --log-path=PFAD             Verzeichnispfad für Logdatenträger; Standard: wie Datenpfad\n\
-  -B, --lob-base-path=PFAD        Basisverzeichnispfad für externe LOB Daten; Standard: <Datenpfad>/lob\n\
+  -B, --lobfile-base-path=PFAD    Basisverzeichnispfad für externe LOB Daten; Standard: <Datenpfad>/lobfile\n\
   -E, --extended-volume-path=PFAD Verzeichnispfad für Datenträger erweiterter Informationen; Standard: gleicher Pfad wie Datenbankdatenträger oder der angegebene Pfad in der Kontrolldatei \n\
   -i, --control-file=DATEI        Kopierung der Datenträger in mehrere Orten, die in der Kontrolldatei eingetragen sind; Standard: keine\n\
   -r, --replace                   vorhandene Datenbank ersetzen; Standard: nicht ersetzen\n\
   -d, --delete-source             eine Quelldatenbank löschen; Standard: nicht löschen\n\
-      --copy-lob-path             externen Speicherpfad für LOB Daten aus der Quelldatenbank kopieren. Darf mit Option -B nicht angewendet werden; Standard: nicht kopieren\n
+      --copy-lobfile-path         externen Speicherpfad für LOB Daten aus der Quelldatenbank kopieren. Darf mit Option -B nicht angewendet werden; Standard: nicht kopieren\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -360,7 +360,7 @@ gültige Optionen:\n\
       --comment=KOMMENTAR               KOMMENTAR für eine Datenbank; Standard: keinen\n\
   -F, --file-path=PFAD                Verzeichnispfad für Datenbankdatenträger; Standard: aktuelles Verzeichnis\n\
   -L, --log-path=PFAD                 Verzeichnispfad für Logdatenträger; Standard: wie Datenpfad\n\
-  -B, --lob-base-path=PFAD            Basisverzeichnispfad für externe LOB Daten; Standard: <Datenpfad>/lob\n\
+  -B, --lobfile-base-path=PFAD        Basisverzeichnispfad für externe LOB Daten; Standard: <Datenpfad>/lobfile\n\
       --Server-name=HOST              Server Hostname; Standard: aktueller Hostname\n\
   -r, --replace                       vorhandene Datenbank ersetzen; Standard: nicht ersetzen\n\
       --more-volume-file=DATEI         DATEI enthält Spezifikationen für die Erstellung zusätzlicher Datenträger; Standard: keine\n\

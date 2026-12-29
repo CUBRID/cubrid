@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -100,8 +99,7 @@ namespace test_oos_utils
    * shortcut: production callers pass the reference parsed from the owning heap record's OOS inline
    * stub. A missing chunk fails inside oos_get_identity_stamp, preserving the old "deleting a gone
    * chunk errors" observable where tests relied on it (CBRD-26950). */
-  inline int oos_delete_with_current_identity_stamp (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &oid,
-      std::vector<VPID> *emptied_vpids = NULL)
+  inline int oos_delete_with_current_identity_stamp (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &oid)
   {
     oos_chain_ref ref;
     int err = oos_current_chain_ref (thread_p, oid, ref);
@@ -109,7 +107,7 @@ namespace test_oos_utils
       {
 	return err;
       }
-    return oos_delete (thread_p, oos_vfid, ref, emptied_vpids);
+    return oos_delete (thread_p, oos_vfid, ref);
   }
 
   /* Reads OID into a fresh RECDES, sized via oos_get_length (tests have no heap-inline length),
@@ -117,7 +115,7 @@ namespace test_oos_utils
   inline int oos_read_with_alloc (THREAD_ENTRY *thread_p, const OID &oid, RECDES &recdes)
   {
     recdes = RECDES{};
-    int len = oos_get_length (thread_p, oid);
+    INT64 len = oos_get_length (thread_p, oid);
     if (len < 0)
       {
 	return er_errid ();
@@ -171,6 +169,30 @@ namespace test_oos_utils
       }
     auto_unfixed_page_ptr auto_page { page_ptr, page_auto_unfix {thread_p} };
     return spage_get_free_space (thread_p, page_ptr);
+  }
+
+  /* Makes the page that holds oid unreadable, as a medium error would (CBRD-29065): takes the page out of the buffer,
+   * flushing it first, and fails every later read of it from its volume with ER_IO_READ until
+   * pgbuf_test_clear_read_failures (). Returns false when the page could not be taken out of the buffer. */
+  inline bool
+  make_oid_page_unreadable (THREAD_ENTRY *thread_p, const OID &oid)
+  {
+    VPID vpid = {oid.pageid, oid.volid};
+    PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+    if (page_ptr == nullptr || pgbuf_invalidate (thread_p, page_ptr) != NO_ERROR)
+      {
+	return false;
+      }
+    pgbuf_test_fail_reads_of_page (&vpid);
+    page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE_IF_IN_BUFFER, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+    if (page_ptr != nullptr)
+      {
+	/* Still in the buffer, so a fix would not read it. */
+	pgbuf_unfix_and_init (thread_p, page_ptr);
+	return false;
+      }
+    er_clear ();
+    return true;
   }
 
 } /* namespace test_oos_utils */

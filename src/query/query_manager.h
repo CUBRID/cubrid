@@ -35,6 +35,8 @@
 #include "list_file.h"
 #include "storage_common.h"
 #include "thread_compat.hpp"
+#include "runtime_memory.h"
+#include "work_memory.h"
 
 // forward definitions
 struct xasl_cache_ent;
@@ -86,6 +88,9 @@ struct qmgr_temp_file
   QMGR_TEMP_FILE_MEMBUF_TYPE membuf_type;
   bool preserved;		/* if temp file is preserved */
   bool tde_encrypted;		/* whether the file of temp_vfid has to be encrypted when flushing (TDE) */
+  rtmem_query_ctx_t *qctx;	/* non-NULL when allocated from query_ctx */
+  rtmem_query_account_t *ext_account;	/* refcounted session account for holdable temp files */
+  size_t alloc_bytes;		/* total bytes allocated for this temp file + membuf */
 };
 
 /*
@@ -142,14 +147,25 @@ struct qmgr_query_entry
 						 * the stream its parallel workers unpack again (NULL for a cached
 						 * clone) */
   unsigned int alloc_no;	/* incremented on every retrieval from the free list (qmgr_allocate_query_entry()) */
+  rtmem_query_ctx_t *qctx;	/* query-lifetime runtime memory context */
 };
 
 extern QMGR_QUERY_ENTRY *qmgr_get_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int trans_ind);
+extern rtmem_query_ctx_t *qmgr_get_query_ctx (THREAD_ENTRY * thread_p, QUERY_ID query_id);
 extern int qmgr_allocate_tran_entries (THREAD_ENTRY * thread_p, int trans_cnt);
 extern void qmgr_dump (void);
 extern int qmgr_initialize (THREAD_ENTRY * thread_p);
 extern void qmgr_finalize (THREAD_ENTRY * thread_p);
 extern void qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool tran_died, bool is_abort);
+extern int qmgr_fix_xasl_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
+				      XASL_CACHE_ENTRY ** xasl_cache_entry_p, XASL_CLONE * xclone_p);
+extern QFILE_LIST_ID *qmgr_execute_fixed_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
+						XASL_CACHE_ENTRY * xasl_cache_entry_p, XASL_CLONE * xclone_p,
+						QUERY_ID * query_id_p, int dbval_count, void *dbval_p,
+						QUERY_FLAG * flag_p, CACHE_TIME * client_cache_time_p,
+						CACHE_TIME * server_cache_time_p, int query_timeout);
+extern void qmgr_forget_list_cache_entry (THREAD_ENTRY * thread_p, const QFILE_LIST_CACHE_ENTRY * list_ent);
+extern bool qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern QMGR_TRAN_STATUS qmgr_get_tran_status (THREAD_ENTRY * thread_p, int tran_index);
 extern void qmgr_set_tran_status (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_STATUS trans_status);
@@ -189,6 +205,9 @@ extern DBLINK_CONN_ENTRY *qmgr_dblink_get_conn_entry (THREAD_ENTRY * thread_p, b
 extern int qmgr_dblink_clear_conn_entry (THREAD_ENTRY * thread_p, bool is_commit);
 extern int qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle);
 extern void qmgr_dblink_set_sink_aborted (THREAD_ENTRY * thread_p);
+extern bool qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p);
+extern void qmgr_dblink_partial_abort (THREAD_ENTRY * thread_p, const LOG_LSA * savept_lsa);
+extern bool qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p);
 extern void qmgr_dblink_set_conn_dml (THREAD_ENTRY * thread_p, int conn_handle, bool has_dml);
 extern bool qmgr_dblink_conn_has_dml (THREAD_ENTRY * thread_p, int conn_handle);
 #endif /* _QUERY_MANAGER_H_ */

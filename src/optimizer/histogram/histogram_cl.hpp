@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -103,6 +102,10 @@ int analyze_classes_multi_by_reservoir (THREAD_ENTRY *thread_p, const char *tbl_
 bool histogram_stmt_has_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement);
 /* true if HAVING compares an aggregate the planner prices with a value against a host variable (CBRD-27811) */
 bool histogram_stmt_has_having_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement);
+/* CBRD-28656: true if a histogram prices one of the statement's (column op ?) predicates: the first execution of
+ * a plan made without values replans it. Reads no value. Checks the statistics of the predicates' classes against
+ * the server as a fingerprint does; false with histogram_bind_check_aborted () when a check ended the transaction */
+bool histogram_stmt_has_histogram_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement);
 
 /*===========================================================================*/
 /* bind-value plans (per-predicate fingerprint)
@@ -161,6 +164,7 @@ struct bind_watch_state
   CACHE_TIME base_time;
   int state;			/* BIND_VARIANT_STATE */
   int cur_variant;		/* the variant the statement's XASL_ID belongs to; -1 = the base entry */
+  bool variant_missed;		/* the variant was not in the cache and had to be compiled again */
   int polls;			/* times the query was found done learning with a compile still in flight */
   int checks;			/* sets of new values fingerprinted while learning (BIND_VARIANT_SETTLE_CHECKS) */
   int plans;			/* distinct plans of the query, as last heard from the server */
@@ -168,7 +172,7 @@ struct bind_watch_state
   BIND_VARIANT_RECORD records[BIND_VARIANT_MAX_COMPILES];
   /* the XASL_ID each variant was last prepared to, so moving between variants needs no prepare
    * round trip; a stale one fails the execution with ER_QPROC_INVALID_XASLNODE, whose retry
-   * prepares the variant again and refreshes the slot */
+   * chooses again from the query's base entry (db_bind_variant_restart) */
   bool id_known[BIND_VARIANT_MAX_COMPILES];
   XASL_ID variant_id[BIND_VARIANT_MAX_COMPILES];
   /* the hash-text key of each variant of the generation, built once: a statement that moves
@@ -193,13 +197,15 @@ typedef struct bind_watch_state BIND_WATCH_STATE;
  * today can be 200,000 on the next value, and that move must be seen. */
 #define BIND_WATCH_ROW_FLOOR 1000.0
 
-/* target selection for plan variants: two or more specs over real classes anywhere in the
- * statement (subqueries included), and a histogram-priceable host-variable predicate on a
+/* target selection for plan variants: a histogram-priceable host-variable predicate on a
  * column that has most-common values without that predicate pinning its node through a unique
- * key. No condition looks at the values, so every compile of the statement under the same
- * statistics gives the same answer; a compile after the statistics changed may not, and the
- * statement takes the answer of the plan it was prepared to last. Judged even when the
- * session has the feature off: the answer travels with the shared cached plan. */
+ * key. In a statement over one real class (counted over the whole statement, subqueries
+ * included) the predicate must also be able to move the plan: its rows can reach
+ * BIND_WATCH_ROW_FLOOR, and an index gives the planner a choice (CBRD-29324). No condition
+ * looks at the values, so every compile of the statement under the same statistics gives the
+ * same answer; a compile after the statistics changed may not, and the statement takes the
+ * answer of the plan it was prepared to last. Judged even when the session has the feature
+ * off: the answer travels with the shared cached plan. */
 bool histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement);
 
 /* the fingerprint of the statement under the values currently bound in parser.

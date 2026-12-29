@@ -73,6 +73,7 @@
 #include "network_interface_cl.h"
 #include "boot_cl.h"
 #include "transaction_cl.h"
+#include "work_space.h"
 
 #if defined(WINDOWS)
 #include "file_io.h"		/* needed for _wyield() */
@@ -229,6 +230,7 @@ static void start_csql (CSQL_ARGUMENT * csql_arg);
 static void csql_read_file (const char *file_name);
 static void csql_write_file (const char *file_name, int append_flag);
 static void display_error (DB_SESSION * session, int stmt_start_line_no);
+static bool csql_echo_statement (DB_SESSION * session, int stmt_idx);
 static void free_attr_spec (DB_QUERY_TYPE ** attr_spec);
 static void csql_print_database (void);
 static void csql_set_sys_param (const char *arg_str);
@@ -2080,6 +2082,36 @@ csql_change_working_directory (const char *dirname)
 }
 
 /*
+ * csql_echo_statement() - print the text of a statement of the session as it was given
+ *   return: false if the statement has no text to print
+ *   session(in): the session whose statements were parsed from a buffer
+ *   stmt_idx(in): the index of the statement, from 0
+ */
+static bool
+csql_echo_statement (DB_SESSION * session, int stmt_idx)
+{
+  PT_NODE *statement;
+
+  if (session->statements == NULL || stmt_idx >= session->dimension)
+    {
+      return false;
+    }
+
+  statement = session->statements[stmt_idx];
+  if (statement == NULL || statement->sql_user_text == NULL || statement->sql_user_text_len <= 0)
+    {
+      return false;
+    }
+
+  /* the text starts at the first token and ends with the statement, without the semicolon that ends it */
+  fprintf (csql_Output_fp, "%.*s;\n", statement->sql_user_text_len, statement->sql_user_text);
+
+  /* the errors go to csql_Error_fp without buffering: flush, so that an error follows its own statement */
+  fflush (csql_Output_fp);
+  return true;
+}
+
+/*
  * display_error()
  *   return: none
  *   session(in)
@@ -2194,6 +2226,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
   DB_QUERY_TYPE *attr_spec = NULL;	/* result attribute spec. */
   int total;			/* number of statements to execute */
   bool do_abort_transaction = false;	/* flag for transaction abort */
+  const char *echo_text = NULL;	/* the buffer to echo, NULL for a file */
   ER_STMT_FAIL_MARK stmt_fail_saved;	/* statement failure mark of the caller */
   bool stmt_fail_scope = false;	/* a statement scope is open */
 
@@ -2249,10 +2282,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	  csql_Error_code = CSQL_ERR_SQL_ERROR;
 	  goto error;
 	}
-      if (csql_Is_echo_on)
-	{
-	  fprintf (csql_Output_fp, "%s\n", (char *) stream);
-	}
+      echo_text = (const char *) stream;
       logddl_set_csql_input_type (CSQL_INPUT_TYPE_STRING);
     }
   else
@@ -2264,10 +2294,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	  csql_Error_code = CSQL_ERR_SQL_ERROR;
 	  goto error;
 	}
-      if (csql_Is_echo_on)
-	{
-	  fprintf (csql_Output_fp, "%s\n", stmts);
-	}
+      echo_text = stmts;
       logddl_set_csql_input_type (CSQL_INPUT_TYPE_EDITOR);
     }
 
@@ -2279,6 +2306,12 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
    */
   if (db_get_errors (session) || er_errid () != NO_ERROR)
     {
+      if (csql_Is_echo_on && echo_text != NULL)
+	{
+	  /* a buffer that could not be parsed has no statements: echo it as it is */
+	  fprintf (csql_Output_fp, "%s\n", echo_text);
+	  fflush (csql_Output_fp);
+	}
       csql_Error_code = CSQL_ERR_SQL_ERROR;
 #if !defined(WINDOWS)
       if ((stmts != NULL) && (csql_Is_interactive))
@@ -2327,6 +2360,16 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	}
       er_stmt_fail_begin (&stmt_fail_saved);
       stmt_fail_scope = true;
+      ws_free_deferred_objects ();
+
+      /* echo each statement right before its result, before the time of the statement starts */
+      if (csql_Is_echo_on && echo_text != NULL && !csql_echo_statement (session, num_stmts) && num_stmts == 0
+	  && db_statement_count (session) == 0)
+	{
+	  /* a buffer without a statement, e.g. only a comment: echo it as it is */
+	  fprintf (csql_Output_fp, "%s\n", echo_text);
+	  fflush (csql_Output_fp);
+	}
 
       if (csql_Is_time_on)
 	{
@@ -2642,6 +2685,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
     }
 
   db_close_session (session);
+  ws_free_deferred_objects ();
 
   if (csql_Query_trace == true)
     {
@@ -2682,12 +2726,13 @@ error:
   snprintf (csql_Scratch_text, SCRATCH_TEXT_LEN, csql_get_message (CSQL_EXECUTE_END_MSG_FORMAT),
 	    num_stmts - csql_Num_failures);
   csql_display_msg (csql_Scratch_text);
-  (type == FILE_INPUT) ? logddl_write_end_for_csql_fileinput ("") : logddl_write_end ();
+  (type == FILE_INPUT) ? logddl_write_end_for_csql_fileinput ("%s", "") : logddl_write_end ();
 
   if (session)
     {
       db_close_session (session);
     }
+  ws_free_deferred_objects ();
 
   free_attr_spec (&attr_spec);
   if (csql_is_auto_commit_requested (csql_arg))
@@ -3115,8 +3160,27 @@ csql_exit_session (int error, bool exit_flag)
 
       if (commit_on_shutdown && db_commit_transaction () < 0)
 	{
+	  csql_Error_code = CSQL_ERR_SQL_ERROR;
 	  nonscr_display_error (csql_Scratch_text, SCRATCH_TEXT_LEN);
 	  error = 1;
+	}
+    }
+
+  /* a prepared transaction is left to its coordinator, as at the shutdown */
+  if (prm_commit_on_shutdown && db_commit_is_needed () && !tran_is_2pc_prepared ())
+    {
+      /* here, because db_shutdown () cannot tell that its commit found no memory and was rolled back. Another error can
+       * come after the commit, as of an AFTER COMMIT trigger. */
+      if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  csql_Error_code = CSQL_ERR_SQL_ERROR;
+	  nonscr_display_error (csql_Scratch_text, SCRATCH_TEXT_LEN);
+	  error = 1;
+	}
+      if (db_commit_is_needed ())
+	{
+	  /* a commit that failed before it reached the server is not tried again by db_shutdown () */
+	  db_abort_transaction ();
 	}
     }
 
@@ -3482,6 +3546,8 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
     {
       csql_Pager_cmd[0] = '\0';
     }
+
+  csql_Is_echo_on = csql_arg->echo_on;
 
   lang_init_console_txt_conv ();
 

@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,7 +24,21 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
+
+/* the one function that json_builder.cpp takes from the engine; this test sets no error to clear */
+extern "C" void
+er_clear (void)
+{
+}
+
+/* the one function that db_rapidjson.hpp takes from the engine */
+void
+json_throw_no_memory (size_t)
+{
+  throw std::bad_alloc ();
+}
 
 namespace
 {

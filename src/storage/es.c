@@ -169,8 +169,8 @@ es_create_file (char *out_uri)
     }
   else
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
-      return ER_ES_NO_LOB_PATH;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
     }
 
   return ret;
@@ -198,8 +198,8 @@ es_write_file (const char *uri, const void *buf, size_t count, off_t offset)
 
   if (es_initialized_type == ES_NONE)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
-      return ER_ES_NO_LOB_PATH;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
     }
 
   es_type = es_get_type (uri);
@@ -210,17 +210,20 @@ es_write_file (const char *uri, const void *buf, size_t count, off_t offset)
       ret = ER_ES_GENERAL;
 #else /* WINDOWS */
       ret = es_owfs_write_file (ES_OWFS_PATH_POS (uri), buf, count, offset);
-      es_log ("es_write_file: es_owfs_write_file(%s, count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_write_file: es_owfs_write_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #endif /* !WINDOWS */
     }
   else if (es_type == ES_POSIX)
     {
 #if defined (CS_MODE)
       ret = es_posix_write_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_write_file: es_posix_write_file(%s count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_write_file: es_posix_write_file(%s count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #else /* CS_MODE */
       ret = xes_posix_write_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_write_file: xes_posix_write_file(%s count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_write_file: xes_posix_write_file(%s count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #endif /* SERVER_MODE || SA_MODE */
     }
   else
@@ -254,8 +257,8 @@ es_read_file (const char *uri, void *buf, size_t count, off_t offset)
 
   if (es_initialized_type == ES_NONE)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
-      return ER_ES_NO_LOB_PATH;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
     }
 
   es_type = es_get_type (uri);
@@ -266,23 +269,27 @@ es_read_file (const char *uri, void *buf, size_t count, off_t offset)
       ret = ER_ES_GENERAL;
 #else /* WINDOWS */
       ret = es_owfs_read_file (ES_OWFS_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: (es_owfs_read_file(%s, count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_read_file: (es_owfs_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #endif /* !WINDOWS */
     }
   else if (es_type == ES_POSIX)
     {
 #if defined (CS_MODE)
       ret = es_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: es_posix_read_file(%s, count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_read_file: es_posix_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #else /* CS_MODE */
       ret = xes_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: xes_posix_read_file(%s, count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_read_file: xes_posix_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #endif /* SERVER_MODE || SA_MODE */
     }
   else if (es_type == ES_LOCAL)
     {
       ret = es_local_read_file (ES_LOCAL_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: es_local_read_file(%s, count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_read_file: es_local_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
     }
   else
     {
@@ -309,8 +316,8 @@ es_delete_file (const char *uri)
 
   if (es_initialized_type == ES_NONE)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
-      return ER_ES_NO_LOB_PATH;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
     }
 
   es_type = es_get_type (uri);
@@ -363,8 +370,8 @@ es_copy_file (const char *in_uri, const char *metaname, char *out_uri)
 
   if (es_initialized_type == ES_NONE)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
-      return ER_ES_NO_LOB_PATH;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
     }
 
   es_type = es_get_type (in_uri);
@@ -431,8 +438,8 @@ es_copy_file_with_prefix (const char *in_uri, const char *metaname, const char *
 
   if (es_initialized_type == ES_NONE)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
-      return ER_ES_NO_LOB_PATH;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
     }
 
   es_type = es_get_type (in_uri);
@@ -485,8 +492,8 @@ es_rename_file (const char *in_uri, const char *metaname, char *out_uri)
 
   if (es_initialized_type == ES_NONE)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
-      return ER_ES_NO_LOB_PATH;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
     }
 
   es_type = es_get_type (in_uri);
@@ -530,6 +537,52 @@ es_rename_file (const char *in_uri, const char *metaname, char *out_uri)
 }
 
 /*
+ * es_move_file - move a LOB file to the given locator
+ *
+ * return: error code
+ * src_uri(in): current locator of the file
+ * dest_uri(in): locator to move the file to; its directory must exist
+ *
+ * Note: es_rename_file () and es_move_file_with_prefix () make a new name. This function takes the whole name, so that
+ *       a rollback can give a file its previous name back.
+ *       CUBRID supports only the ES_POSIX type, so only the ES_POSIX case is handled.
+ */
+int
+es_move_file (const char *src_uri, const char *dest_uri)
+{
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  int ret;
+
+  assert (src_uri != NULL);
+  assert (dest_uri != NULL);
+
+  if (es_initialized_type == ES_NONE)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
+    }
+
+  if (es_get_type (src_uri) != ES_POSIX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src_uri);
+      return ER_ES_INVALID_PATH;
+    }
+  if (es_get_type (dest_uri) != ES_POSIX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, dest_uri);
+      return ER_ES_INVALID_PATH;
+    }
+
+  ret = xes_posix_move_file (ES_POSIX_PATH_POS (src_uri), ES_POSIX_PATH_POS (dest_uri));
+  es_log ("es_move_file: xes_posix_move_file(%s) -> %s: %d\n", src_uri, dest_uri, ret);
+
+  return ret;
+#else /* SERVER_MODE || SA_MODE */
+  return ER_FAILED;		/* Not supported in CS_MODE because it handles server-side external storage. */
+#endif
+}
+
+/*
  * es_move_file_with_prefix - Moves a LOB file from the source path to a destination directory defined by the prefix.
  *
  * return: error code
@@ -554,8 +607,8 @@ es_move_file_with_prefix (const char *src_path, const char *metaname, const char
 
   if (es_initialized_type == ES_NONE)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
-      return ER_ES_NO_LOB_PATH;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
     }
 
   es_type = es_get_type (src_path);
@@ -603,8 +656,8 @@ es_get_file_size (const char *uri)
 
   if (es_initialized_type == ES_NONE)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
-      return ER_ES_NO_LOB_PATH;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOBFILE_PATH, 0);
+      return ER_ES_NO_LOBFILE_PATH;
     }
 
   es_type = es_get_type (uri);
@@ -615,23 +668,23 @@ es_get_file_size (const char *uri)
       ret = ER_ES_GENERAL;
 #else /* WINDOWS */
       ret = es_owfs_get_file_size (ES_OWFS_PATH_POS (uri));
-      es_log ("es_copy_file: es_owfs_get_file_size(%s) -> %d\n", uri, ret);
+      es_log ("es_copy_file: es_owfs_get_file_size(%s) -> %lld\n", uri, (long long) ret);
 #endif /* !WINDOWS */
     }
   else if (es_type == ES_POSIX)
     {
 #if defined (CS_MODE)
       ret = es_posix_get_file_size (ES_POSIX_PATH_POS (uri));
-      es_log ("es_copy_file: es_posix_get_file_size(%s) -> %d\n", uri, ret);
+      es_log ("es_copy_file: es_posix_get_file_size(%s) -> %lld\n", uri, (long long) ret);
 #else /* CS_MODE */
       ret = xes_posix_get_file_size (ES_POSIX_PATH_POS (uri));
-      es_log ("es_copy_file: xes_posix_get_file_size(%s) -> %d\n", uri, ret);
+      es_log ("es_copy_file: xes_posix_get_file_size(%s) -> %lld\n", uri, (long long) ret);
 #endif /* SERVER_MODE || SA_MODE */
     }
   else if (es_type == ES_LOCAL)
     {
       ret = es_local_get_file_size (ES_LOCAL_PATH_POS (uri));
-      es_log ("es_copy_file: es_local_get_file_size(%s) -> %d\n", uri, ret);
+      es_log ("es_copy_file: es_local_get_file_size(%s) -> %lld\n", uri, (long long) ret);
     }
   else
     {

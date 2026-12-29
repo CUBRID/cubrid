@@ -26,7 +26,7 @@
  * files are updated with matching error strings. See message_catalog.c for
  * details.
  * ER_LAST_ERROR must also be updated.
- * In case of common,  
+ * In case of common,
  * cci repository source (src/cci/base_error_code.h) must be updated,
  * becuase CCI source and Engine source have been separated.
  */
@@ -1273,7 +1273,7 @@
 #define ER_ES_GENERAL                               -1016
 #define ER_ES_INVALID_PATH                          -1017
 #define ER_ES_COPY_TO_DIFFERENT_TYPE                -1018
-#define ER_ES_NO_LOB_PATH			    -1019
+#define ER_ES_NO_LOBFILE_PATH			    -1019
 #define ER_ES_FILE_NOT_FOUND                        -1020
 #define ER_LK_DEADLOCK_CYCLE_DETECTED		    -1021
 
@@ -1755,7 +1755,6 @@
 #define ER_AU_LOGIN_DISABLED                        -1369
 
 #define ER_AUTO_INCREMENT_SINGLE_COL_ONLY           -1370
-
 #define ER_SM_ATT_AT_LEAST_ONE_VISIBLE              -1371
 
 #define ER_METHOD_CALLBACK                          -1372
@@ -1814,7 +1813,7 @@
 
 #define ER_LDR_CORRUPTED_BINARY_RECORD              -1403
 
-#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404
+#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404	/* not used */
 
 #define ER_SP_TCL_DDL_IN_QUERY                      -1405
 #define ER_SP_TCL_DDL_IN_TRIGGER                    -1406
@@ -1831,7 +1830,9 @@
 #define ER_SENSITIVITY_LABEL_NOT_FOUND              -1415
 #define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
 
+#define ER_CSS_UNIX_SOCKET_PATH_TOO_LONG            -1417
 #define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
+#define ER_QUERY_REPLACE_NOTICE                     -1419
 
 #define ER_AU_LOGIN_METHOD_NOT_ALLOWED_ON_BROKER    -1420
 #define ER_SES_SESSION_RENEWED                      -1421
@@ -1840,7 +1841,7 @@
 #define ER_LOG_RESTORE_INCOMPLETE                   -1423
 #define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
 #define ER_VACUUM_OOS_RECLAIM_DEFERRED              -1425
-#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426
+#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426	/* not used */
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
 
@@ -1849,13 +1850,57 @@
 #define ER_HA_FK_CONSTRAINT_VIOLATION                       -1430
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
-
 #define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
-
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
 #define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
+#define ER_HEAP_OOS_CHECK_BAD_REFERENCE             -1436
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1437
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1438
+#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1439
+#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1440
+#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1441
+#define ER_INTERNAL_LOB_VALUE_GONE                   -1442
 
-#define ER_LAST_ERROR                               -1436
+#define ER_LOG_2PC_PREPARED_ONLY_END                -1443
+
+#define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1444
+
+#define ER_LOG_2PC_BRANCH_NOT_FOUND                 -1445
+#define ER_LOG_2PC_BRANCH_AMBIGUOUS                 -1446
+#define ER_LOG_2PC_HEURISTIC_DECISION               -1447
+#define ER_LOG_2PC_HEURISTIC_MISMATCH               -1448
+#define ER_LOG_2PC_FORGET_NOT_FOUND                 -1449
+#define ER_LOG_2PC_DECISION_IN_FLIGHT               -1450
+#define ER_LOG_2PC_FORGOTTEN                        -1451
+#define ER_LOG_2PC_BRANCH_IN_USE                    -1452
+#define ER_LOG_2PC_FORGET_AMBIGUOUS                 -1453
+#define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1454
+#define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1455
+#define ER_RUNTIME_MEMORY_LIMIT_NOT_FIT             -1456
+
+#define ER_PKG_ALREADY_EXIST                        -1457
+#define ER_PKG_BODY_ALREADY_EXIST                   -1458
+#define ER_PKG_NOT_EXIST                            -1459
+#define ER_PKG_BODY_NOT_EXIST                       -1460
+#define ER_PKG_COMPILE_ERROR                        -1461
+#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1462
+#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1463
+#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1464
+#define ER_PKG_DUPLICATE_NAME                       -1465
+
+#define ER_SP_NOT_EXIST_2                           -1466
+
+#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1467
+#define ER_SP_AMBIGUOUS_NAME                        -1468
+#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1469
+#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1470
+
+#define ER_SP_EXECUTE_AUTH_FAILURE                  -1471
+
+#define ER_VACUUM_BLOCK_BUFFER_OVERFLOW             -1472
+#define ER_VACUUM_BLOCK_HANDOFF_STOPPED             -1473
+
+#define ER_LAST_ERROR                               -1474
 
 /*
  * CAUTION!
@@ -1864,7 +1909,7 @@
  * files are updated with matching error strings. See message_catalog.c for
  * details.
  * ER_LAST_ERROR must also be updated.
- * In case of common,  
+ * In case of common,
  * cci repository source (src/cci/base_error_code.h) must be updated,
  * becuase CCI source and Engine source have been separated.
  */

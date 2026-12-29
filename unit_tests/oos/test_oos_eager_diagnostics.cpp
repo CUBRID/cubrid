@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,6 +32,7 @@
  */
 
 #include "gtest/gtest.h"
+#include <climits>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -414,18 +414,29 @@ class OosEagerDiagnostics : public ::testing::Test
       return true;
     }
 
-    /* Reclaims the chain ref names and its page, as vacuum's fast path would have done before a retry. The
-     * chain must have had its page to itself. */
+    int records_on_page (const VPID &vpid)
+    {
+      VPID probe = vpid;
+      PAGE_PTR page_ptr = pgbuf_fix (thread_p, &probe, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+      if (page_ptr == NULL)
+	{
+	  er_clear ();
+	  return -1;
+	}
+      const int n_records = spage_number_of_records (page_ptr);
+      pgbuf_unfix_and_init (thread_p, page_ptr);
+      return n_records;
+    }
+
+    /* Reclaims the chain ref names and deallocates its page, so ref names a freed page. The chain must have had
+     * its page to itself. */
     void reclaim_chain_and_its_page (const oos_chain_ref &ref)
     {
       const VPID page = { ref.head_oid.pageid, ref.head_oid.volid };
-      std::vector<VPID> emptied;
-      ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref, &emptied), NO_ERROR);
-      ASSERT_EQ (emptied.size (), 1U) << "the scenario requires the chain to have had its page to itself";
-      ASSERT_TRUE (VPID_EQ (&emptied[0], &page));
+      ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref), NO_ERROR);
+      ASSERT_EQ (records_on_page (page), 0) << "the scenario requires the chain to have had its page to itself";
       commit ();
-      ASSERT_EQ (oos_reclaim_empty_pages (thread_p, oos_vfid, emptied), NO_ERROR);
-      ASSERT_TRUE (page_is_deallocated (page));
+      deallocate_page (page);
     }
 
     /* Reallocates the reclaimed page inside the same OOS file as sentinel-filled file-table metadata. */
@@ -446,7 +457,7 @@ class OosEagerDiagnostics : public ::testing::Test
 	  << vpid.volid << "|" << vpid.pageid;
     }
 
-    void release_metadata_page (const VPID &vpid)
+    void deallocate_page (const VPID &vpid)
     {
       VPID page = vpid;
       log_sysop_start (thread_p);
@@ -622,6 +633,82 @@ TEST_F (OosEagerDiagnostics, DeleteDiagnosesAHeadSlotAlreadyEmpty)
   commit ();
 }
 
+TEST_F (OosEagerDiagnostics, EmptySlotProbeLeavesTheErrorLogClean)
+{
+  /* A reclaimer rerun or a duplicate notification finds the slots of a chain empty (ADR-0008). That is a
+   * normal state, so neither the reclaimer's probe nor the occupancy probe may log an invalid-slot error:
+   * er_clear empties the error area but cannot take back a line already written to the error log. Only a
+   * release build logs ER_FAILED_ASSERTION there (spage_is_unknown_slot), so in a debug build the
+   * ER_SP_UNKNOWN_SLOTID check is the one that fails without the fix. An occupied slot that cannot be read
+   * is a corrupted page; test_oos_corrupted_slot covers it on a database of its own. */
+  const std::string payload = "reclaimed, then reclaimed again";
+  oos_chain_ref ref;
+  insert_chain (payload, ref);
+  oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref, &outcome), NO_ERROR);
+  ASSERT_EQ (outcome, OOS_DELETE_RECLAIMED);
+  commit ();
+
+  const long log_offset = error_log_size ();
+  er_clear ();
+  outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_SKIPPED_SLOT_EMPTY);
+  bool exists = true;
+  ASSERT_EQ (oos_chunk_exists (thread_p, ref.head_oid, &exists), NO_ERROR);
+  EXPECT_FALSE (exists);
+  EXPECT_EQ (er_errid (), NO_ERROR);
+  EXPECT_FALSE (error_log_mentions_since (log_offset, ER_SP_UNKNOWN_SLOTID));
+  EXPECT_FALSE (error_log_mentions_since (log_offset, ER_FAILED_ASSERTION));
+  commit ();
+}
+
+TEST_F (OosEagerDiagnostics, EmptyContinuationAndOutOfRangeSlotProbesLeaveTheErrorLogClean)
+{
+  /* A reclaimer run that stopped after the tail-first delete of a continuation chunk leaves the head linked to
+   * an empty slot; the rerun follows that link (ADR-0008). A slotid past the slot array is empty too. Neither
+   * probe may log an invalid-slot error (in a debug build only the ER_SP_UNKNOWN_SLOTID check can fail; see
+   * EmptySlotProbeLeavesTheErrorLogClean). */
+  const std::string payload = test_oos_utils::make_repeated_pattern_string (bridge_oos_get_max_chunk_size_within_page ()
+			      + 200);
+  oos_chain_ref head;
+  insert_chain (payload, head);
+  OID continuation = OID_INITIALIZER;
+  continuation_oid_of (head.head_oid, continuation);
+  commit ();
+
+  oos_test_fail_reclaim_after_chunk_deletes (1);
+  EXPECT_EQ (oos_delete (thread_p, oos_vfid, head), ER_GENERIC_ERROR);
+  oos_test_fail_reclaim_after_chunk_deletes (-1);
+  er_clear ();
+  ASSERT_TRUE (chunk_present (head.head_oid));
+  ASSERT_FALSE (chunk_present (continuation));
+
+  const long log_offset = error_log_size ();
+  er_clear ();
+  oos_chain_ref out_of_range = head;
+  out_of_range.head_oid.slotid = SHRT_MAX;
+  bool exists = true;
+  ASSERT_EQ (oos_chunk_exists (thread_p, out_of_range.head_oid, &exists), NO_ERROR);
+  EXPECT_FALSE (exists);
+  oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, out_of_range, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_SKIPPED_SLOT_EMPTY);
+
+  exists = true;
+  ASSERT_EQ (oos_chunk_exists (thread_p, continuation, &exists), NO_ERROR);
+  EXPECT_FALSE (exists);
+  outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, head, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
+  EXPECT_EQ (er_errid (), NO_ERROR);
+  EXPECT_FALSE (error_log_mentions_since (log_offset, ER_SP_UNKNOWN_SLOTID));
+  EXPECT_FALSE (error_log_mentions_since (log_offset, ER_FAILED_ASSERTION));
+
+  EXPECT_FALSE (chunk_present (head.head_oid));
+  commit ();
+}
+
 TEST_F (OosEagerDiagnostics, DeleteDiagnosesADeallocatedAndAReusedHeadPage)
 {
   /* Deallocated head page: the chain had its page to itself and empty-page reclaim returned the page. */
@@ -670,7 +757,7 @@ TEST_F (OosEagerDiagnostics, DeleteDiagnosesADeallocatedAndAReusedHeadPage)
   EXPECT_TRUE (error_log_mentions_since (log_offset, ER_HEAP_OOS_EAGER_CLEANUP_SKIPPED));
   EXPECT_TRUE (metadata_page_is_intact (page)) << "the skipped cleanup modified the metadata page";
   commit ();
-  release_metadata_page (page);
+  deallocate_page (page);
 }
 
 // ===========================================================================

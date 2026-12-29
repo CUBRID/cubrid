@@ -82,6 +82,10 @@
 #include "xserver_interface.h"
 #include "utility.h"
 #include "vacuum.h"
+#include "heap_file.h"
+#ifdef CCI_XA
+#include "dblink_2pc_daemon.h"
+#endif /* CCI_XA */
 #if !defined(WINDOWS)
 #include "heartbeat.h"
 #endif
@@ -146,6 +150,13 @@ static int ha_Log_applier_state_num = 0;
 using css_request_worker_pool_t = worker_pool_type<cubthread::stats_t::on, cubthread::pool_t::elastic>;
 static css_request_worker_pool_t *css_Server_request_worker_pool = NULL;
 
+static bool
+css_is_lock_owner (CSS_CONN_ENTRY &conn)
+{
+  int tran_index = conn.get_tran_index ();
+  return tran_index != NULL_TRAN_INDEX && lock_is_tran_waited_for (tran_index);
+}
+
 class css_server_task : public cubthread::entry_task
 {
 public:
@@ -160,6 +171,11 @@ public:
   void execute (context_type &thread_ref) override final;
 
   // retire not overwritten; task is automatically deleted
+
+  bool is_lock_owner (void) const override final
+  {
+    return css_is_lock_owner (m_conn);
+  }
 
 private:
   CSS_CONN_ENTRY &m_conn;
@@ -204,7 +220,6 @@ static int css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENT
 static int css_test_for_client_errors (CSS_CONN_ENTRY * conn, unsigned int eid);
 
 static bool css_check_ha_log_applier_done (void);
-static bool css_check_ha_log_applier_working (void);
 
 static void css_run_one_request (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_ref);
 static void css_eager_receive_loop (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_ref);
@@ -652,6 +667,9 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
 
   max_request_concurrency = prm_get_integer_value (PRM_ID_MAX_REQUEST_CONCURRENCY);
   max_request_worker = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
+  /* prm_tune_parameters () gives each core of the request worker pool at least one slot */
+  assert (max_request_concurrency >= cubthread::system_core_count ());
+  assert (max_request_worker >= max_request_concurrency);
 
   max_connection_workers = prm_get_integer_value (PRM_ID_CSS_MAX_CONNECTION_WORKER);
 
@@ -723,6 +741,15 @@ shutdown:
 
   // stop load sessions
   cubload::worker_manager_stop_all ();
+
+  /* Stop the daemons that log as a system worker or a user transaction. From the flush below until the log writers
+   * stop, nothing but the system transaction may log (the assert below), so that the log writers ship what was
+   * logged before they stop. A new daemon that logs stops here as well. The boot shutdown calls these again, and
+   * the calls then do nothing. */
+  heap_bestspace_daemon_destroy ();
+#ifdef CCI_XA
+  dblink_2pc_daemon_stop ();
+#endif /* CCI_XA */
 
   /* Write the serial cache blocks' unissued tails back while the log writer can still ship them:
    * nothing issues serial values past this point. */
@@ -1466,13 +1493,8 @@ css_transit_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE req_state)
   static struct ha_server_state_transition_table ha_Server_state_transition[] = {
     /* idle -> active */
     {HA_SERVER_STATE_IDLE, HA_SERVER_STATE_ACTIVE, HA_SERVER_STATE_ACTIVE},
-#if 0
-    /* idle -> to-be-standby */
-    {HA_SERVER_STATE_IDLE, HA_SERVER_STATE_STANDBY, HA_SERVER_STATE_TO_BE_STANDBY},
-#else
     /* idle -> standby */
     {HA_SERVER_STATE_IDLE, HA_SERVER_STATE_STANDBY, HA_SERVER_STATE_STANDBY},
-#endif
     /* idle -> maintenance */
     {HA_SERVER_STATE_IDLE, HA_SERVER_STATE_MAINTENANCE, HA_SERVER_STATE_MAINTENANCE},
     /* active -> active */
@@ -1539,18 +1561,13 @@ css_transit_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE req_state)
 /*
  * css_check_ha_server_state_for_client
  *   return: NO_ERROR or errno
- *   whence(in): 0: others, 1: register_client, 2: unregister_client
+ *   whence(in): check context (register, unregister, or other)
  */
 int
-css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
+css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, CSS_HA_STATE_CHECK_WHENCE whence)
 {
-#define FROM_OTHERS             0
-#define FROM_REGISTER_CLIENT    1
-#define FROM_UNREGISTER_CLIENT  2
   int err = NO_ERROR;
   HA_SERVER_STATE state;
-
-  /* csect_enter (thread_p, CSECT_HA_SERVER_STATE, INF_WAIT); */
 
   switch (ha_Server_state)
     {
@@ -1563,30 +1580,36 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
        * If the server's state is 'to-be-standby',
        * new connection request will be rejected for HA fail-back action.
        */
-      if (whence == FROM_REGISTER_CLIENT)
+      if (whence == CSS_HA_STATE_CHECK_REGISTER_CLIENT)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_FROM_SERVER, 1,
 		  "Connection rejected. " "The server is changing to standby mode.");
 	  err = ERR_CSS_ERROR_FROM_SERVER;
 	}
       /*
-       * If all connected clients are released (by reset-on-commit),
-       * change the state to 'standby' as a completion of HA fail-back action.
+       * If all connected clients are released (checked after tran_index release),
+       * change the state to 'standby' under CSECT_HA_SERVER_STATE so concurrent
+       * disconnects cannot miss the last client.
        */
-      else if (whence == FROM_UNREGISTER_CLIENT)
+      else if (whence == CSS_HA_STATE_CHECK_UNREGISTER_CLIENT)
 	{
-	  if (logtb_count_clients (thread_p) == 1)
+	  if (logtb_count_clients (thread_p) == 0)
 	    {
-	      er_log_debug (ARG_FILE_LINE,
-			    "logtb_count_clients () = 1 including me "
-			    "transit state from 'to-be-standby' to 'standby'\n");
-	      state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
-	      assert (state == HA_SERVER_STATE_STANDBY);
-	      if (state == HA_SERVER_STATE_STANDBY)
+	      csect_enter (thread_p, CSECT_HA_SERVER_STATE, INF_WAIT);
+	      if (ha_Server_state == HA_SERVER_STATE_TO_BE_STANDBY && logtb_count_clients (thread_p) == 0)
 		{
-		  er_log_debug (ARG_FILE_LINE, "css_check_ha_server_state_for_client: " "logtb_disable_update() \n");
-		  logtb_disable_update (thread_p);
+		  er_log_debug (ARG_FILE_LINE,
+				"logtb_count_clients () = 0 " "transit state from 'to-be-standby' to 'standby'\n");
+		  state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
+		  assert (state == HA_SERVER_STATE_STANDBY);
+		  if (state == HA_SERVER_STATE_STANDBY)
+		    {
+		      er_log_debug (ARG_FILE_LINE,
+				    "css_check_ha_server_state_for_client: " "logtb_disable_update() \n");
+		      logtb_disable_update (thread_p);
+		    }
 		}
+	      csect_exit (thread_p, CSECT_HA_SERVER_STATE);
 	    }
 	}
       break;
@@ -1595,7 +1618,6 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
       break;
     }
 
-  /* csect_exit (CSECT_HA_SERVER_STATE); */
   return err;
 }
 
@@ -1617,31 +1639,6 @@ css_check_ha_log_applier_done (void)
     }
   if (i == ha_Server_num_of_hosts
       && (ha_Server_state == HA_SERVER_STATE_TO_BE_ACTIVE || ha_Server_state == HA_SERVER_STATE_ACTIVE))
-    {
-      return true;
-    }
-  return false;
-}
-
-/*
- * css_check_ha_log_applier_working - check all log appliers are working
- *   return: true or false
- */
-static bool
-css_check_ha_log_applier_working (void)
-{
-  int i;
-
-  for (i = 0; i < ha_Server_num_of_hosts; i++)
-    {
-      if (ha_Log_applier_state[i].state != HA_LOG_APPLIER_STATE_WORKING
-	  || ha_Log_applier_state[i].state != HA_LOG_APPLIER_STATE_DONE)
-	{
-	  break;
-	}
-    }
-  if (i == ha_Server_num_of_hosts
-      && (ha_Server_state == HA_SERVER_STATE_TO_BE_STANDBY || ha_Server_state == HA_SERVER_STATE_STANDBY))
     {
       return true;
     }
@@ -1737,25 +1734,12 @@ css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE state, bool
 	{
 	  break;
 	}
-      if (orig_state == HA_SERVER_STATE_IDLE)
-	{
-	  /* If all log appliers have done their recovering actions, go directly to standby mode */
-	  if (css_check_ha_log_applier_working ())
-	    {
-	      er_log_debug (ARG_FILE_LINE, "css_change_ha_server_state: " "css_check_ha_log_applier_working ()\n");
-	      state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
-	      assert (state == HA_SERVER_STATE_STANDBY);
-	    }
-	}
-      else
+      if (state == HA_SERVER_STATE_TO_BE_STANDBY && logtb_count_clients (thread_p) == 0)
 	{
 	  /* If there's no active clients (except me), go directly to standby mode */
-	  if (logtb_count_clients (thread_p) == 0)
-	    {
-	      er_log_debug (ARG_FILE_LINE, "css_change_ha_server_state: " "logtb_count_clients () = 0\n");
-	      state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
-	      assert (state == HA_SERVER_STATE_STANDBY);
-	    }
+	  er_log_debug (ARG_FILE_LINE, "css_change_ha_server_state: " "logtb_count_clients () = 0\n");
+	  state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
+	  assert (state == HA_SERVER_STATE_STANDBY);
 	}
       if (orig_state == HA_SERVER_STATE_MAINTENANCE)
 	{
@@ -1904,18 +1888,6 @@ css_notify_ha_log_applier_state (THREAD_ENTRY * thread_p, HA_LOG_APPLIER_STATE s
 	{
 	  er_log_debug (ARG_FILE_LINE, "css_notify_ha_log_applier_state: " "logtb_enable_update() \n");
 	  logtb_enable_update (thread_p);
-	}
-    }
-
-  if (css_check_ha_log_applier_working ())
-    {
-      er_log_debug (ARG_FILE_LINE, "css_notify_ha_log_applier_state: " "css_check_ha_log_applier_working()\n");
-      server_state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
-      assert (server_state == HA_SERVER_STATE_STANDBY);
-      if (server_state == HA_SERVER_STATE_STANDBY)
-	{
-	  er_log_debug (ARG_FILE_LINE, "css_notify_ha_log_applier_state: " "logtb_disable_update() \n");
-	  logtb_disable_update (thread_p);
 	}
     }
 
@@ -2209,7 +2181,7 @@ css_set_thread_info (THREAD_ENTRY * thread_p, int client_id, int rid, int tran_i
   lock_reset_request_state (thread_p);
   thread_p->query_entry = NULL;
   thread_p->tran_next_wait = NULL;
-  thread_p->oos_oids.clear ();
+  thread_p->clear_oos_tracking ();
 
   thread_p->end_resource_tracks ();
   thread_clear_recursion_depth (thread_p);
@@ -2369,7 +2341,8 @@ css_run_one_request (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
  *   thread_ref(in):
  *   conn_ref(in):
  *
- * Note: 1. Stop on shutdown or when this connection's core has queued work.
+ * Note: 1. Stop on shutdown, when this connection's core has queued work, or while lock owners need workers of
+ *          their own and this connection's transaction is not one.
  *       2. Wait up to the window through worker::eager_poll_and_receive ().
  *       3. Run what came in, resetting the thread before each request.
  *       4. Call worker::eager_finish (), then wait again unless step 2 said to stop.
@@ -2390,7 +2363,7 @@ css_eager_receive_loop (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
 
   for (;;)
     {
-      /* STEP 1. Stop on shutdown or when this connection's core has queued work. */
+      /* STEP 1. Stop on shutdown, when this connection's core has queued work, or for other lock owners. */
       if (thread_ref.shutdown)
 	{
 	  return;
@@ -2398,6 +2371,11 @@ css_eager_receive_loop (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
       if (css_Server_request_worker_pool->has_queued_task_on_core (static_cast<size_t> (conn_ref.idx)))
 	{
 	  /* work waiting on this connection's core outranks this thread's wait */
+	  return;
+	}
+      if (css_Server_request_worker_pool->has_lock_owner_worker () && !css_is_lock_owner (conn_ref))
+	{
+	  /* this may be one of their workers, whose place is for the next lock owner once the transaction has ended */
 	  return;
 	}
 
@@ -2909,7 +2887,8 @@ css_set_max_concurrency_and_workers (std::size_t max_concurrency, std::size_t ma
 {
   if (css_Server_request_worker_pool)
     {
-      assert (max_concurrency > 0);
+      /* cubthread::tune_request_parameters () gives each core at least one slot */
+      assert (max_concurrency >= cubthread::system_core_count ());
       assert (max_worker >= max_concurrency);
 
       css_Server_request_worker_pool->adjust_runtime_parameter (max_concurrency, max_worker);
@@ -2960,6 +2939,6 @@ css_start_all_threads (void)
                 "\tstarting transaction workers: %s\n"
                 "\telapsed time: %lld microseconds",
                 start_workers ? "true" : "false",
-                std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
+                (long long) std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
 }
 // *INDENT-ON*

@@ -29,6 +29,7 @@
 #if !defined(WINDOWS)
 #include <sys/types.h>
 #include <sys/wait.h>
+#include "tcp.h"
 #endif
 
 #include "thread_manager.hpp"
@@ -49,6 +50,7 @@
 #include "process_util.h"
 #include "environment_variable.h"
 #include "system_parameter.h"
+#include "language_support.h"
 #include "release_string.h"
 #include "memory_alloc.h"
 #include "error_manager.h"
@@ -206,6 +208,10 @@ namespace cubpl
   {
     cubmethod::header req_header;
     std::vector <sys_param> server_params;
+    // Locale of this database, e.g. "en_US" or "tr_TR". The PL server converts the case of identifiers
+    // that it looks up in the catalog, and the server converts them with the identifier alphabet of
+    // this locale (see intl_identifier_lower ()), so the two have to agree.
+    std::string db_locale;
 
     bootstrap_request (SYSPRM_ASSIGN_VALUE *pl_ctx_values);
     ~bootstrap_request () = default;
@@ -433,15 +439,23 @@ namespace cubpl
   {
     int error = ER_FAILED;
 
+#if defined (SERVER_MODE)
+    std::lock_guard<std::mutex> lock (m_monitor_mutex);
+
+    /* The caller checked the state without the lock. The monitor daemon may have initialized the PL server
+     * or changed the state since then. */
+    if (m_state != SERVER_MONITOR_STATE_READY_TO_INITIALIZE)
+      {
+	return error;
+      }
+#else
     assert (m_state == SERVER_MONITOR_STATE_READY_TO_INITIALIZE);
+#endif
+
     if (!lang_is_all_initialized ())
       {
 	return error;
       }
-
-#if defined (SERVER_MODE)
-    std::lock_guard<std::mutex> lock (m_monitor_mutex);
-#endif
 
     // wait PL server is ready to accept connection (polling)
 
@@ -654,11 +668,12 @@ exit:
    * bootstrap_request - definition
    *********************************************************************/
 #define BOOTSTRAP_REQ_ARGS() \
-  req_header, server_params
+  req_header, server_params, db_locale
 
   bootstrap_request::bootstrap_request (SYSPRM_ASSIGN_VALUE *pl_ctx_values)
     : req_header (DB_EMPTY_SESSION, SP_CODE_UTIL_BOOTSTRAP)
     , server_params ()
+    , db_locale (lang_get_Lang_name () == NULL ? "" : lang_get_Lang_name ())
   {
     while (pl_ctx_values != nullptr)
       {
@@ -706,6 +721,18 @@ pl_server_init (const char *db_name)
       return NO_ERROR;
     }
 #endif
+
+#if !defined (WINDOWS)
+  if (prm_get_bool_value (PRM_ID_STORED_PROCEDURE_UDS))
+    {
+      /* cub_pl cannot bind this path however many times it is started. report it now, not after all the retries. */
+      int error = css_check_unix_socket_path (pl_get_socket_file_path (db_name));
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+#endif /* !WINDOWS */
 
   pl_server_manager = new cubpl::server_manager (db_name);
   pl_server_manager->start ();

@@ -74,6 +74,7 @@
 #endif /* !defined (CS_MODE) */
 
 #include "intl_support.h"
+#include "fault_injection.h"
 
 #if defined (SERVER_MODE)
 #include "thread_worker_pool_impl.hpp"	// for system_core_count
@@ -83,6 +84,8 @@
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info and thread_sleep
 #endif // SERVER_MODE || SA_MODE
+#include "fault_injection.h"
+#include "alloc_error.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -131,8 +134,7 @@
 #define FILEIO_BACKUP_HEADER_IO_SIZE    GET_NEXT_1K_SIZE(sizeof(FILEIO_BACKUP_HEADER))
 
 #define FILEIO_BACKUP_NO_ZIP_HEADER_VERSION        1
-#define FILEIO_BACKUP_LOG_END_HEADER_VERSION       3	/* start_log_end_lsa is present */
-#define FILEIO_BACKUP_CURRENT_HEADER_VERSION       3
+#define FILEIO_BACKUP_CURRENT_HEADER_VERSION       2
 
 /* the most bytes of formatted pages that a restore writes at once to the pages that no backup level holds */
 #define FILEIO_RESTORE_FORMAT_WRITE_SIZE          (1024 * 1024)
@@ -716,7 +718,6 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
   session_p->bkup.bkuphdr->level = level;
   session_p->bkup.bkuphdr->bkup_iosize = session_p->bkup.iosize;
   session_p->bkup.bkuphdr->bk_hdr_version = FILEIO_BACKUP_CURRENT_HEADER_VERSION;
-  LSA_SET_NULL (&session_p->bkup.bkuphdr->start_log_end_lsa);
   session_p->bkup.bkuphdr->start_time = 0;
   session_p->bkup.bkuphdr->end_time = -1;
   memset (session_p->bkup.bkuphdr->db_prec_bkvolname, 0, sizeof (session_p->bkup.bkuphdr->db_prec_bkvolname));
@@ -2046,11 +2047,57 @@ exit_on_error:
   goto exit_on_end;
 }
 
+/*
+ * fileio_create_backup_read_tasks () - allocate and construct all backup reader tasks before starting any
+ *
+ * return        : array of n_threads tasks, or NULL with ER_OUT_OF_VIRTUAL_MEMORY set
+ * thread_p (in) : thread entry
+ * session_p (in): backup session
+ * n_threads (in): number of reader tasks to create (> 0)
+ */
 // *INDENT-OFF*
-static void
-fileio_read_backup_volume_execute (cubthread::entry &thread_ref, FILEIO_BACKUP_SESSION *back_session)
+static cubthread::entry_callable_task **
+fileio_create_backup_read_tasks (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, int n_threads)
 {
-  fileio_read_backup_volume (&thread_ref, back_session);
+  cubthread::entry_callable_task **read_tasks = NULL;
+  int i;
+
+  read_tasks = (cubthread::entry_callable_task **) malloc ((size_t) n_threads * sizeof (*read_tasks));
+  if (read_tasks == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+              (size_t) n_threads * sizeof (*read_tasks));
+      return NULL;
+    }
+
+  for (i = 0; i < n_threads; i++)
+    {
+      if (i == n_threads - 1 && FI_TEST (thread_p, FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL, 0) != NO_ERROR)
+        {
+          /* as if the allocation of the last task failed */
+          er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (**read_tasks));
+          read_tasks[i] = NULL;
+        }
+      else
+        {
+          read_tasks[i] = cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE,
+            [session_p] (cubthread::entry &thread_ref)
+            {
+              fileio_read_backup_volume (&thread_ref, session_p);
+            });
+        }
+      if (read_tasks[i] == NULL)
+        {
+          while (--i >= 0)
+            {
+              delete read_tasks[i];
+            }
+          free_and_init (read_tasks);
+          return NULL;
+        }
+    }
+
+  return read_tasks;
 }
 // *INDENT-ON*
 
@@ -2060,6 +2107,9 @@ fileio_start_backup_thread (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
 			    int check_ratio, int check_npages, FILEIO_QUEUE * queue_p)
 {
   CSS_CONN_ENTRY *conn_p;
+  // *INDENT-OFF*
+  cubthread::entry_callable_task **read_tasks = NULL;
+  // *INDENT-ON*
   int i;
 
   /* Initialize global MT variables */
@@ -2072,14 +2122,26 @@ fileio_start_backup_thread (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
   thread_info_p->check_ratio = check_ratio;
   thread_info_p->check_npages = check_npages;
   thread_info_p->tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-  /* start read threads */
+  /* Create every read task before starting any: once a reader runs, the write thread below must run too, because the
+   * readers wait for it. A failure to create a task leaves no reader started (pushing a task can still fail in the
+   * worker pool). The task holds a lambda with one pointer, which std::function stores without allocating. */
   conn_p = css_get_current_conn_entry ();
-  for (i = 1; i <= thread_info_p->act_r_threads; i++)
+  if (thread_info_p->act_r_threads > 0)
     {
-      // *INDENT-OFF
-      auto exec_f = std::bind (fileio_read_backup_volume_execute, std::placeholders::_1, session_p);
-      logpb_push_backup_read_task (new cubthread::entry_callable_task (exec_f));
-      // *INDENT-ON
+      // *INDENT-OFF*
+      read_tasks = fileio_create_backup_read_tasks (thread_p, session_p, thread_info_p->act_r_threads);
+      // *INDENT-ON*
+      if (read_tasks == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+
+      /* start read threads */
+      for (i = 0; i < thread_info_p->act_r_threads; i++)
+	{
+	  logpb_push_backup_read_task (read_tasks[i]);
+	}
+      free_and_init (read_tasks);
     }
 
   /* work as write thread */
@@ -2168,13 +2230,13 @@ fileio_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p
 	  /* reset file pointer */
 	  if (saved_act_log_fp == (off_t) - 1)
 	    {
-	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 1, session_p->dbfile.vlabel);
+	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, -1, session_p->dbfile.vlabel);
 	      goto error;
 	    }
 
 	  if (lseek (session_p->dbfile.vdes, (off_t) 0, SEEK_SET) == (off_t) - 1)
 	    {
-	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 1, session_p->dbfile.vlabel);
+	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, -1, session_p->dbfile.vlabel);
 	      goto error;
 	    }
 	}
@@ -2233,13 +2295,20 @@ fileio_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p
   file_header_p = (FILEIO_BACKUP_FILE_HEADER *) (&session_p->dbfile.area->iopage);
   file_header_p->volid = session_p->dbfile.volid;
   file_header_p->nbytes = session_p->dbfile.nbytes;
-  strncpy (file_header_p->vlabel, session_p->dbfile.vlabel, PATH_MAX);
+  strncpy_bufsize (file_header_p->vlabel, session_p->dbfile.vlabel);
   nread = FILEIO_BACKUP_FILE_HEADER_PAGE_SIZE;
   if (fileio_write_backup (thread_p, session_p, nread) != NO_ERROR)
     {
       goto error;
     }
 
+  if (from_vol_id == LOG_DBTDE_KEYS_VOLID
+      && FI_TEST (thread_p, FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL, 0) != NO_ERROR)
+    {
+      /* the fault only logs a notification, so set the error that a failed read of the first page leaves */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, 0, session_p->dbfile.vlabel);
+      goto error;
+    }
 
 #if defined(CUBRID_DEBUG)
   /* How about adding a backup verbose option ... to print this sort of information as the backup is progressing? A DBA
@@ -2494,8 +2563,9 @@ fileio_flush_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p)
   if (prm_get_bigint_value (PRM_ID_IO_BACKUP_MAX_VOLUME_SIZE) > 0
       && (UINT64) session_p->bkup.count > prm_get_bigint_value (PRM_ID_IO_BACKUP_MAX_VOLUME_SIZE))
     {
-      er_log_debug (ARG_FILE_LINE, "Backup_flush: Backup aborted because count %d larger than max volume size %ld\n",
-		    session_p->bkup.count, prm_get_bigint_value (PRM_ID_IO_BACKUP_MAX_VOLUME_SIZE));
+      er_log_debug (ARG_FILE_LINE, "Backup_flush: Backup aborted because count %lld larger than max volume size %llu\n",
+		    (long long) session_p->bkup.count,
+		    (unsigned long long) prm_get_bigint_value (PRM_ID_IO_BACKUP_MAX_VOLUME_SIZE));
       return ER_FAILED;
     }
 
@@ -3163,12 +3233,6 @@ fileio_read_restore_header (FILEIO_BACKUP_SESSION * session_p)
       backup_header_p->bkpagesize = backup_header_p->db_iopagesize;
       backup_header_p->zip_method = FILEIO_ZIP_NONE_METHOD;
       backup_header_p->zip_level = FILEIO_ZIP_NONE_LEVEL;
-    }
-
-  if (backup_header_p->bk_hdr_version < FILEIO_BACKUP_LOG_END_HEADER_VERSION)
-    {
-      /* the field did not exist; the bytes there are whatever followed the old struct in the header page */
-      LSA_SET_NULL (&backup_header_p->start_log_end_lsa);
     }
 
   if (to_read_nbytes > 0)
@@ -4403,8 +4467,16 @@ fileio_restore_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_
 
 		  if (!unlinked_volinfo.count (volid))
 		    {
-		      unlinked_volinfo[volid] =
-			std::make_pair (std::string (to_vol_label_p), std::string (prev_vol_label_p));
+		      // *INDENT-OFF*
+		      if (cubmem::catch_alloc_error ([&]
+			{
+			  unlinked_volinfo[volid] =
+			    std::make_pair (std::string (to_vol_label_p), std::string (prev_vol_label_p));
+			}, 2 * PATH_MAX) != NO_ERROR)
+			{
+			  goto error;
+			}
+		      // *INDENT-ON*
 
 		      _er_log_debug (ARG_FILE_LINE, "RESTOREDB: [SAVE UNLINK] [lv%d] volid=%d, vol=%s, prev_vol=%s\n",
 				     session_p->dbfile.level, volid, to_vol_label_p, prev_vol_label_p);
@@ -4762,8 +4834,7 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
     {
       (void) fileio_request_user_response (thread_p, FILEIO_PROMPT_DISPLAY_ONLY, message_area_p, NULL, NULL, -1, -1,
 					   NULL, -1);
-      /* Note: Not free_and_init */
-      free (message_area_p);
+      free_and_init (message_area_p);
     }
 
   /* Some initializations for start of next backup volume. */
@@ -4831,11 +4902,11 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
 	{
 
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, session_p->bkup.vlabel);
-	  if (asprintf (&message_area_p, "%s\n", er_msg ()) < 0)
+	  if (asprintf (&message_area_p, "%s\n", er_msg ()) >= 0)
 	    {
 	      fileio_request_user_response (thread_p, FILEIO_PROMPT_DISPLAY_ONLY, message_area_p, NULL, NULL, -1, -1,
 					    NULL, -1);
-	      free (message_area_p);
+	      free_and_init (message_area_p);
 	    }
 	}
 

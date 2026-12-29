@@ -99,9 +99,9 @@ catcls_add_data_type (DB_OBJECT *class_mop)
     NULL /* RESULTSET */, NULL /* MIDXKEY */,
     NULL /* TABLE */,
     "BIGINT", "DATETIME",
-    "BLOB", "CLOB", "ENUM",
-    "TIMESTAMPTZ", "TIMESTAMPLTZ", "DATETIMETZ", "DATETIMELTZ",
-    "JSON"
+    "BLOB", "CLOB",
+    "ENUM", "TIMESTAMPTZ", "TIMESTAMPLTZ", "DATETIMETZ", "DATETIMELTZ",
+    "JSON", "BFILE", "CFILE"
   };
 
   for (i = 0; i < DB_TYPE_LAST; i++)
@@ -289,10 +289,19 @@ catcls_get_class_definitions (void)
     system_catalog_initializer::get_server (),
     system_catalog_initializer::get_histogram (),
     system_catalog_initializer::get_global_tran (),
+    system_catalog_initializer::get_ha_apply_stat (),
+    system_catalog_initializer::get_ha_apply_worker_stat (),
+    system_catalog_initializer::get_ha_applied_tx_marker (),
     system_catalog_initializer::get_sensitivity_label (),
     system_catalog_initializer::get_sensitivity_label_grade (),
     system_catalog_initializer::get_sensitivity_label_info_type (),
-    system_catalog_initializer::get_sensitivity_label_source ()
+    system_catalog_initializer::get_sensitivity_label_source (),
+    system_catalog_initializer::get_package (),
+    system_catalog_initializer::get_package_code (),
+    system_catalog_initializer::get_package_var (),
+    system_catalog_initializer::get_package_exception (),
+    system_catalog_initializer::get_package_cursor (),
+    system_catalog_initializer::get_package_record_type ()
   };
 }
 
@@ -331,7 +340,9 @@ catcls_get_vclass_definitions (void)
     system_catalog_initializer::get_view_sensitivity_label (),
     system_catalog_initializer::get_view_sensitivity_label_grade (),
     system_catalog_initializer::get_view_sensitivity_label_info_type (),
-    system_catalog_initializer::get_view_sensitivity_label_source ()
+    system_catalog_initializer::get_view_sensitivity_label_source (),
+    system_catalog_initializer::get_view_package (),
+    system_catalog_initializer::get_view_package_code ()
   };
 }
 
@@ -1034,27 +1045,28 @@ namespace cubschema
 		   CT_STORED_PROC_NAME,
 		   // columns
     {
-      {SP_ATTR_UNIQUE_NAME, format_varchar (255)},
-      {SP_ATTR_SP_NAME, format_varchar (255)},
+      {SP_ATTR_UNIQUE_NAME, format_varchar (SP_ATTR_UNIQUE_NAME_LEN)},
+      {SP_ATTR_SP_NAME, format_varchar (SP_ATTR_SP_NAME_LEN)},
       {SP_ATTR_SP_TYPE, "integer"},
       {SP_ATTR_RETURN_TYPE, "integer"},
       {SP_ATTR_ARG_COUNT, "integer"},
       {SP_ATTR_ARGS, format_sequence (CT_STORED_PROC_ARGS_NAME)},
       {SP_ATTR_LANG, "integer"},
-      {SP_ATTR_PKG_NAME, format_varchar (255)},
+      {SP_ATTR_PKG_OF, CT_PACKAGE_NAME},
       {SP_ATTR_IS_SYSTEM_GENERATED, "integer"},
       {SP_ATTR_DIRECTIVE, "integer"},
-      {SP_ATTR_TARGET_CLASS, format_varchar (1024)},
+      {SP_ATTR_TARGET_CLASS, format_varchar (SP_ATTR_TARGET_CLASS_LEN)},
       {SP_ATTR_TARGET_METHOD, format_varchar (SP_ATTR_TARGET_METHOD_LEN)},
+      {SP_ATTR_CODE, CT_STORED_PROC_CODE_NAME},
       {SP_ATTR_OWNER, AU_USER_CLASS_NAME},
       {SP_ATTR_SQL_DATA_ACCESS, "integer"},
-      {SP_ATTR_COMMENT, format_varchar (1024)},
+      {SP_ATTR_COMMENT, format_varchar (SP_ATTR_COMMENT_LEN)},
       {SP_ATTR_CREATED_TIME, "datetime"},
       {SP_ATTR_UPDATED_TIME, "datetime"},
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "pk_db_stored_procedure_unique_name", {"unique_name", nullptr}}
+      {DB_CONSTRAINT_PRIMARY_KEY, "pk_db_stored_procedure_unique_name", {SP_ATTR_UNIQUE_NAME, nullptr}}
     },
 // authorization
     make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
@@ -1080,10 +1092,12 @@ namespace cubschema
       {SP_ARG_ATTR_DEFAULT_VALUE, format_varchar (DB_MAX_DEFAULT_EXPR_LENGTH)},
       {SP_ARG_ATTR_IS_OPTIONAL, "integer"}, // default_value is used only when is_optional is 1
       {SP_ARG_ATTR_COMMENT, format_varchar (1024)},
+      // Compact DEFAULT Tree in Base64, of a DEFAULT evaluated at each call
+      {SP_ARG_ATTR_DEFAULT_EXPR, format_varchar (1073741823)},
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"sp_of", nullptr}},
+      {DB_CONSTRAINT_INDEX, "", {SP_ARG_ATTR_SP_OF, nullptr}},
     },
 // authorization
     make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
@@ -1100,7 +1114,9 @@ namespace cubschema
 		   CT_STORED_PROC_CODE_NAME,
 		   // columns
     {
-      {SP_CODE_ATTR_NAME, format_varchar (1024)}, // same with [_db_stored_procedure].[target_class]
+      {SP_CODE_ATTR_NAME, format_varchar (PLCSQL_TARGET_CLASS_LEN)}, // generated Java class name (= _db_stored_procedure.target_class)
+      {SP_CODE_ATTR_COMPILE_ID, format_varchar (PLCSQL_COMPILE_ID_LEN)},
+      {SP_CODE_ATTR_SP_OF, CT_STORED_PROC_NAME},
       {SP_CODE_ATTR_CREATED_TIME, format_varchar (16)},
       {SP_CODE_ATTR_OWNER, AU_USER_CLASS_NAME},
       {SP_CODE_ATTR_IS_STATIC, "integer"},
@@ -1112,7 +1128,7 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "", {"name", nullptr}}
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {SP_CODE_ATTR_NAME, nullptr}}
     },
 // authorization
     make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
@@ -1171,6 +1187,8 @@ namespace cubschema
 		   CT_HA_APPLY_INFO_NAME,
 		   // columns
     {
+      {attribute_kind::CLASS_ATTRIBUTE, "last_stream_id", "bigint", make_int_value_fn (0)},
+      {"stream_id", "bigint"},
       {"db_name", format_varchar (255)},
       {"db_creation_time", "datetime"},
       {"copied_log_path", format_varchar (4096)},
@@ -1200,6 +1218,8 @@ namespace cubschema
     },
 // constraints
     {
+      {DB_CONSTRAINT_UNIQUE, "", {"stream_id", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"stream_id", nullptr}},
       {DB_CONSTRAINT_UNIQUE, "", {"db_name", "copied_log_path", nullptr}},
       {DB_CONSTRAINT_NOT_NULL, "", {"db_name", nullptr}},
       {DB_CONSTRAINT_NOT_NULL, "", {"copied_log_path", nullptr}},
@@ -1408,6 +1428,133 @@ namespace cubschema
 	   );
   }
 
+  /* parallel apply statistics of each applylogdb on this node, one row per applier; see log_applier.c */
+  system_metadata_definition
+  system_catalog_initializer::get_ha_apply_stat ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_HA_APPLY_STAT_NAME,
+		   // columns
+    {
+      {"db_name", format_varchar (255)},
+      {"copied_log_path", format_varchar (4096)},
+      {"start_time", "datetime"},
+      {"last_update_time", "datetime"},
+      {"worker_count", "integer"},
+      {"apply_state", format_varchar (32)},
+      {"done_hold_since", "datetime"},
+      {"commit_read_count", "bigint"},
+      {"dispatch_direct_count", "bigint"},
+      {"dispatch_parked_count", "bigint"},
+      {"inflight_count", "integer"},
+      {"pending_count", "integer"},
+      {"task_count", "bigint"},
+      {"dependency_wait_count", "bigint"},
+      {"dependency_wait_usec", "bigint"},
+      {"worker_wait_count", "bigint"},
+      {"worker_wait_usec", "bigint"},
+      {"queue_wait_usec", "bigint"},
+      {"result_collect_wait_usec", "bigint"},
+      {"total_task_usec", "bigint"},
+      {"total_worker_busy_usec", "bigint"},
+      {"out_of_order_completion_count", "bigint"},
+      {"running_worker_count", "integer"},
+      {"max_running_worker_count", "integer"},
+      {"max_task_queue_count", "integer"},
+      {"max_pending_count", "integer"},
+      {"observation_usec", "bigint"},
+      {"concurrency_usec", format_varchar (1024)}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_UNIQUE, "", {"db_name", "copied_log_path", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"db_name", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"copied_log_path", nullptr}},
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  /* per-worker statistics of each applylogdb on this node, one row per running worker; see log_applier.c */
+  system_metadata_definition
+  system_catalog_initializer::get_ha_apply_worker_stat ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_HA_APPLY_WORKER_STAT_NAME,
+		   // columns
+    {
+      {"db_name", format_varchar (255)},
+      {"copied_log_path", format_varchar (4096)},
+      {"worker_idx", "integer"},
+      {"start_time", "datetime"},
+      {"last_update_time", "datetime"},
+      {"state", format_varchar (16)},
+      {"applied_task_count", "bigint"},
+      {"applied_row_count", "bigint"},
+      {"busy_usec", "bigint"},
+      {"queue_wait_usec", "bigint"},
+      {"error_count", "bigint"},
+      {"applying_commit_lsa_pageid", "bigint"},
+      {"applying_commit_lsa_offset", "integer"},
+      {"applying_master_commit_time", "datetime"},
+      {"applying_since", "datetime"},
+      {"last_applied_commit_lsa_pageid", "bigint"},
+      {"last_applied_commit_lsa_offset", "integer"},
+      {"last_applied_master_commit_time", "datetime"},
+      {"last_applied_time", "datetime"},
+      {"last_error_code", "integer"},
+      {"last_error_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_UNIQUE, "", {"db_name", "copied_log_path", "worker_idx", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"db_name", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"copied_log_path", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"worker_idx", nullptr}},
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  /* commits an applylogdb on this node has applied above its stored position; a restart skips them. A row is keyed
+   * by the largest commit LSA it covers and is a range marker (applied_lsas NULL, every commit up to the key, which
+   * is the last task that applied a row) or a list marker (applied_lsas, the commits it lists: an entry is
+   * "pageid:offset," for one commit or "pageid:offset-pageid:offset," for the apply units from the first to the
+   * second). Written by the applier only; see LA_APPLIED_TX_MARKER_NAME in log_applier.c */
+  system_metadata_definition
+  system_catalog_initializer::get_ha_applied_tx_marker ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_HA_APPLIED_TX_MARKER_NAME,
+		   // columns
+    {
+      {"stream_id", "bigint"},
+      {"commit_pageid", "bigint"},
+      {"commit_offset", "integer"},
+      {"applied_lsas", format_varchar (4096)}
+    },
+// constraints
+    {
+      /* a PRIMARY KEY: the applier writes a marker through the replication path, which takes only a PRIMARY KEY as
+       * the replication key unless ha_enable_replication_option is set */
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"stream_id", "commit_pageid", "commit_offset", nullptr}},
+    },
+// authorization
+    make_authorization (Au_dba_user),
+// initializer
+    nullptr
+	   );
+  }
+
   system_metadata_definition
   system_catalog_initializer::get_sensitivity_label ()
   {
@@ -1506,6 +1653,195 @@ namespace cubschema
     },
 // authorization
     make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_package ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_PACKAGE_NAME,
+		   // columns
+    {
+      {PKG_ATTR_UNIQUE_NAME, format_varchar (255)},
+      {PKG_ATTR_PKG_NAME, format_varchar (255)},
+      {PKG_ATTR_FLAGS, "integer"}, // bit0: system pkg or not, bit1~: reserved
+      {PKG_ATTR_OWNER, AU_USER_CLASS_NAME},
+      {PKG_ATTR_CODE, CT_PACKAGE_CODE_NAME},
+      {PKG_ATTR_PROCEDURE_COUNT, "integer"},
+      {PKG_ATTR_PROCEDURES, format_sequence (CT_STORED_PROC_NAME)},
+      {PKG_ATTR_VARIABLE_COUNT, "integer"},
+      {PKG_ATTR_VARIABLES, format_sequence (CT_PACKAGE_VAR_NAME)},
+      {PKG_ATTR_EXCEPTION_COUNT, "integer"},
+      {PKG_ATTR_EXCEPTIONS, format_sequence (CT_PACKAGE_EXCEPTION_NAME)},
+      {PKG_ATTR_CURSOR_COUNT, "integer"},
+      {PKG_ATTR_CURSORS, format_sequence (CT_PACKAGE_CURSOR_NAME)},
+      {PKG_ATTR_RECORD_TYPE_COUNT, "integer"},
+      {PKG_ATTR_RECORD_TYPES, format_sequence (CT_PACKAGE_RECORD_TYPE_NAME)},
+      {PKG_ATTR_COMMENT, format_varchar (1024)},
+      {PKG_ATTR_CREATED_TIME, "datetime"},
+      {PKG_ATTR_UPDATED_TIME, "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {PKG_ATTR_UNIQUE_NAME, nullptr}}
+    },
+// authorization
+    {
+      // owner, grants
+      Au_dba_user, {{Au_information_schema_user, AU_SELECT, false}}
+    },
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_package_code ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_PACKAGE_CODE_NAME,
+		   // columns
+    {
+      // pkg_unique_name column is necessary even with the presence of pkg_of column because
+      // package body can be defined before its package spec (CREATE PACKAGE BODY bofore CREATE PACKAGE).
+      // Then, a _db_package_code record is created without a _db_package record, and pkg_of column cannot have a value.
+      {PKG_CODE_ATTR_PKG_UNIQUE_NAME, format_varchar (PKG_CODE_ATTR_PKG_UNIQUE_NAME_LEN)},
+      {PKG_CODE_ATTR_NAME, format_varchar (PLCSQL_TARGET_CLASS_LEN)}, // generated Java class name
+      {PKG_CODE_ATTR_COMPILE_ID, format_varchar (PLCSQL_COMPILE_ID_LEN)},
+      {PKG_CODE_ATTR_PKG_OF, CT_PACKAGE_NAME},
+      {PKG_CODE_ATTR_OWNER, AU_USER_CLASS_NAME},
+      {PKG_CODE_ATTR_STYPE, "integer"},
+      {PKG_CODE_ATTR_SCODE_SPEC, "string"},
+      {PKG_CODE_ATTR_SCODE_BODY, "string"},
+      {PKG_CODE_ATTR_OTYPE, "integer"},
+      {PKG_CODE_ATTR_OCODE, "string"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {PKG_CODE_ATTR_PKG_UNIQUE_NAME, nullptr}},
+      {DB_CONSTRAINT_UNIQUE, "u__db_package_code_name", {PKG_CODE_ATTR_NAME, nullptr}}
+    },
+// authorization
+    {
+      // owner, grants
+      Au_dba_user, {}
+    },
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_package_var ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_PACKAGE_VAR_NAME,
+		   // columns
+    {
+      {PKG_VAR_ATTR_PKG_OF, CT_PACKAGE_NAME},
+      {PKG_VAR_ATTR_NAME, format_varchar (255)},
+      {PKG_VAR_ATTR_DATA_TYPE, "integer"},
+      {PKG_VAR_ATTR_PREC, "integer"},
+      {PKG_VAR_ATTR_SCALE, "integer"},
+      {PKG_VAR_ATTR_FLAGS, "integer"},     // bit0: constant or not, bit1: not null or nullable, bit2~: reserved
+      {PKG_VAR_ATTR_COMMENT, format_varchar (1024)}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {PKG_VAR_ATTR_PKG_OF, PKG_VAR_ATTR_NAME, nullptr}}
+    },
+// authorization
+    {
+      // owner, grants
+      Au_dba_user, {}
+    },
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_package_exception ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_PACKAGE_EXCEPTION_NAME,
+		   // columns
+    {
+      {PKG_EXCEPTION_ATTR_PKG_OF, CT_PACKAGE_NAME},
+      {PKG_EXCEPTION_ATTR_NAME, format_varchar (255)},
+      {PKG_EXCEPTION_ATTR_COMMENT, format_varchar (1024)}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {PKG_EXCEPTION_ATTR_PKG_OF, PKG_EXCEPTION_ATTR_NAME, nullptr}}
+    },
+// authorization
+    {
+      // owner, grants
+      Au_dba_user, {}
+    },
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_package_cursor ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_PACKAGE_CURSOR_NAME,
+		   // columns
+    {
+      {PKG_CURSOR_ATTR_PKG_OF, CT_PACKAGE_NAME},
+      {PKG_CURSOR_ATTR_NAME, format_varchar (255)},
+      {PKG_CURSOR_ATTR_RECORD_TYPE, "string"},
+      {PKG_CURSOR_ATTR_PARAMETERS, format_sequence ("string")}, // sequence of 'name:type' strings
+      {PKG_CURSOR_ATTR_COMMENT, format_varchar (1024)}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {PKG_CURSOR_ATTR_PKG_OF, PKG_CURSOR_ATTR_NAME, nullptr}}
+    },
+// authorization
+    {
+      // owner, grants
+      Au_dba_user, {}
+    },
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_package_record_type ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_PACKAGE_RECORD_TYPE_NAME,
+		   // columns
+    {
+      {PKG_RECORD_TYPE_ATTR_PKG_OF, CT_PACKAGE_NAME},
+      {PKG_RECORD_TYPE_ATTR_NAME, format_varchar (255)},
+      {PKG_RECORD_TYPE_ATTR_FIELDS, format_sequence ("string")}, // sequence of 'name:type:not-null-or-nullable:init-expr' strings
+      {PKG_RECORD_TYPE_ATTR_COMMENT, format_varchar (1024)}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {PKG_RECORD_TYPE_ATTR_PKG_OF, PKG_RECORD_TYPE_ATTR_NAME, nullptr}}
+    },
+// authorization
+    {
+      // owner, grants
+      Au_dba_user, {}
+    },
 // initializer
     nullptr
 	   );
@@ -2294,5 +2630,51 @@ namespace cubschema
     make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
 	   );
 
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_view_package ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CTV_PACKAGE_NAME,
+		   // columns
+    {
+      {"pkg_name", format_varchar (255)},
+      {"owner", format_varchar (DB_MAX_USER_LENGTH)},
+      {"procedure_count", "integer"},
+      {"variable_count", "integer"},
+      {"exception_count", "integer"},
+      {"cursor_count", "integer"},
+      {"record_type_count", "integer"},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // query specs
+      {attribute_kind::QUERY_SPEC, sm_define_view_package_spec ()}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_view_package_code ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CTV_PACKAGE_CODE_NAME,
+		   // columns
+    {
+      {"pkg_name", format_varchar (255)},
+      {"owner", format_varchar (DB_MAX_USER_LENGTH)},
+      {"spec_code", format_varchar (1073741823)},
+      {"body_code", format_varchar (1073741823)},
+      // query specs
+      {attribute_kind::QUERY_SPEC, sm_define_view_package_code_spec ()}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
+	   );
   }
 }

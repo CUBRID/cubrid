@@ -50,6 +50,12 @@ namespace cubpl
     auth.assign (sig->auth);
     lang = sig->type;
     result_type = sig->result_type;
+    if (lang == PL_TYPE_PLCSQL)
+      {
+	// PL/CSQL SPs have compile_id.
+	assert (sig->ext.sp.compile_id != NULL);
+	compile_id.assign (sig->ext.sp.compile_id);
+      }
 
     const pl_arg &arg = sig->arg;
     num_args = arg.arg_size;
@@ -62,7 +68,7 @@ namespace cubpl
 	arg_type[i] = arg.arg_type[i];
       }
 
-    transaction_control = (lang == SP_LANG_PLCSQL) ? true : tc;
+    transaction_control = tc;
     no_server_side_sql = no_sql;
   }
 
@@ -71,6 +77,7 @@ namespace cubpl
   {
     serializator.pack_int (tran_id);
     serializator.pack_string (signature);
+    serializator.pack_string (compile_id);
     serializator.pack_string (auth);
     serializator.pack_int (lang);
     serializator.pack_int (num_args);
@@ -98,6 +105,7 @@ namespace cubpl
   {
     size_t size = serializator.get_packed_int_size (start_offset); // tran_id
     size += serializator.get_packed_string_size (signature, size); // signature
+    size += serializator.get_packed_string_size (compile_id, size); // compile_id
     size += serializator.get_packed_string_size (auth, size); // auth
     size += serializator.get_packed_int_size (size); // lang
     size += serializator.get_packed_int_size (size); // num_args
@@ -144,7 +152,7 @@ namespace cubpl
 
   int
   executor::fetch_args_peek (regu_variable_list_node *val_list_p, VAL_DESCR *val_desc_p, OID *obj_oid_p,
-			     QFILE_TUPLE_RECORD *tplrec)
+			     QFILE_TUPLE_RECORD *tplrec, int num_default_args)
   {
     int error = NO_ERROR;
     int index = 0;
@@ -157,7 +165,7 @@ namespace cubpl
 	session *sess = get_session ();
 	if (sess && er_errid () == NO_ERROR)
 	  {
-	    // If send_data_to_client_no_reply() fails, it means the connection with CAS has been disconnected.
+	    // If a send to CAS fails, it means the connection with CAS has been disconnected.
 	    // In this case, get_session() should return NULL.
 	    // According to the current analysis, the following code should be unreachable.
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -171,11 +179,24 @@ namespace cubpl
     if (m_sig.has_args ())
       {
 	DB_VALUE *value = NULL;
+	const int first_default_arg = m_sig.arg.arg_size - num_default_args;
 
 	operand = val_list_p;
 	while (operand != NULL)
 	  {
+	    // the default of a parameter a call left out is a DEFAULT: a clock it reads is the statement clock
+	    const bool is_default = val_desc_p != NULL && index >= first_default_arg;
+	    const bool save_evaluating_default = is_default ? val_desc_p->evaluating_default : false;
+	    if (is_default)
+	      {
+		val_desc_p->evaluating_default = true;
+	      }
 	    error = fetch_peek_dbval (m_thread_p, &operand->value, val_desc_p, NULL, obj_oid_p, tplrec, &value);
+	    if (is_default)
+	      {
+		val_desc_p->evaluating_default = save_evaluating_default;
+	      }
+	    index++;
 	    if (error != NO_ERROR)
 	      {
 		m_args.clear ();
@@ -248,11 +269,13 @@ namespace cubpl
 	res = true;
 	break;
       // unsupported types
+      case DB_TYPE_CLOB:
+      case DB_TYPE_BLOB:
       case DB_TYPE_BIT:
       case DB_TYPE_VARBIT:
       case DB_TYPE_TABLE:
-      case DB_TYPE_BLOB:
-      case DB_TYPE_CLOB:
+      case DB_TYPE_BFILE:
+      case DB_TYPE_CFILE:
       case DB_TYPE_TIMESTAMPTZ:
       case DB_TYPE_TIMESTAMPLTZ:
       case DB_TYPE_DATETIMETZ:
@@ -290,7 +313,7 @@ namespace cubpl
 	session *sess = get_session ();
 	if (sess && er_errid () == NO_ERROR)
 	  {
-	    // If send_data_to_client_no_reply() fails, it means the connection with CAS has been disconnected.
+	    // If a send to CAS fails, it means the connection with CAS has been disconnected.
 	    // In this case, get_session() should return NULL.
 	    // According to the current analysis, the following code should be unreachable.
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -299,19 +322,9 @@ namespace cubpl
 	return er_errid ();
       }
 
-    /* Declared functions cannot execute SQL through CAS, so they need no CAS user push/pop. */
-    const bool change_rights = !m_stack->is_server_side_sql_forbidden ();
-
-    // execution rights
+    /* CAS acts for this call only on a callback, and each one carries the execution rights to act with */
     assert (m_sig.auth != NULL);
-    if (change_rights)
-      {
-	error = change_exec_rights (m_sig.auth);
-	if (error != NO_ERROR)
-	  {
-	    goto exit;
-	  }
-      }
+    m_stack->m_client_auth = m_sig.auth;
 
     error = request_invoke_command ();
     if (error != NO_ERROR)
@@ -335,12 +348,6 @@ exit:
 	  }
       }
 
-    // restore execution rights
-    if (change_rights && change_exec_rights (NULL) != NO_ERROR)
-      {
-	error = er_errid ();
-      }
-
     /* a PL that caught the deadlock error of its SQL must not make the statement succeed: its abort is left here */
     if (error == NO_ERROR)
       {
@@ -350,41 +357,6 @@ exit:
   }
 
   // runtime
-  int
-  executor::change_exec_rights (const char *auth_name)
-  {
-    int error = NO_ERROR;
-    int is_restore = (auth_name == NULL) ? 1 : 0;
-
-    if (is_restore == 0)
-      {
-	error = m_stack->send_data_to_client_no_reply (METHOD_CALLBACK_CHANGE_RIGHTS, is_restore,
-		std::string (auth_name));
-      }
-    else
-      {
-	error = m_stack->send_data_to_client_no_reply (METHOD_CALLBACK_CHANGE_RIGHTS, is_restore);
-      }
-
-    if (error != NO_ERROR)
-      {
-	// Check if the session is in an interrupting state by calling get_session()
-	// TODO: Verify the behavior of get_session() and validate this code flow.
-	session *sess = get_session ();
-	if (sess && er_errid () == NO_ERROR)
-	  {
-	    // If send_data_to_client_no_reply() fails, it means the connection with CAS has been disconnected.
-	    // In this case, get_session() should return NULL.
-	    // According to the current analysis, the following code should be unreachable.
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  }
-
-	error = er_errid ();
-      }
-
-    return error;
-  }
-
   int
   executor::request_invoke_command ()
   {
@@ -612,6 +584,18 @@ exit:
 	error_code = callback_get_code_attr (thread_ref, unpacker);
 	break;
 
+      case METHOD_CALLBACK_GET_CODE_BY_NAME:
+	error_code = callback_get_code_by_name (thread_ref, unpacker);
+	break;
+
+      case METHOD_CALLBACK_CHECK_EXECUTE_AUTH:
+	error_code = callback_check_execute_auth (thread_ref, unpacker);
+	break;
+
+      case METHOD_CALLBACK_CHANGE_EXEC_RIGHTS:
+	error_code = callback_change_exec_rights (thread_ref, unpacker);
+	break;
+
       case METHOD_CALLBACK_SET_PL_SESSION_PARAM:
 	error_code = callback_set_pl_session_param (thread_ref, unpacker);
 	break;
@@ -689,8 +673,15 @@ exit:
     int code = METHOD_CALLBACK_QUERY_PREPARE;
     std::string sql;
     int flag;
+    std::vector<int> closed_handlers; // of the statements closed since the last prepare
 
-    unpacker.unpack_all (sql, flag);
+    unpacker.unpack_all (sql, flag, closed_handlers);
+
+    error = m_stack->release_query_handlers (closed_handlers);
+    if (error != NO_ERROR)
+      {
+	return error;
+      }
 
     auto get_prepare_info = [&] (const cubmem::block & b)
     {
@@ -843,6 +834,12 @@ exit:
 	  {
 	    break;
 	  }
+      }
+
+    if (s_code == S_ERROR && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+      {
+	/* the procedure could catch the error and go on */
+	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
 
     cubmem::block blk;
@@ -1048,7 +1045,13 @@ exit:
 
     if (error == NO_ERROR)
       {
-	error = sp_get_code_attr (&thread_ref, attr_name, code_oid, &res);
+	error = sp_get_code_attr (&thread_ref, attr_name, code_oid, m_sig.ext.sp.is_pkg_code, &res);
+	if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+	  {
+	    /* the PL server could catch it */
+	    db_value_clear (&res);
+	    return error;
+	  }
       }
 
     cubmem::block blk;
@@ -1069,6 +1072,85 @@ exit:
     error = m_stack->send_data_to_java (blk);
     blk.freemem ();
 
+    return error;
+  }
+
+  int
+  executor::callback_get_code_by_name (cubthread::entry &thread_ref, packing_unpacker &unpacker)
+  {
+    int code = METHOD_CALLBACK_GET_CODE_BY_NAME;
+
+    std::string class_name;
+    unpacker.unpack_all (class_name);
+
+    auto relay_result = [&] (const cubmem::block & b)
+    {
+      return m_stack->send_data_to_java (b);
+    };
+
+    return m_stack->send_data_to_client_recv (relay_result, code, class_name);
+  }
+
+  int
+  executor::callback_check_execute_auth (cubthread::entry &thread_ref, packing_unpacker &unpacker)
+  {
+    int error = NO_ERROR;
+    int code = METHOD_CALLBACK_CHECK_EXECUTE_AUTH;
+
+    std::string unique_name;
+    unpacker.unpack_all (unique_name);
+
+    auto relay_result = [&] (const cubmem::block & b)
+    {
+      return m_stack->send_data_to_java (b);
+    };
+
+    error = m_stack->send_data_to_client_recv (relay_result, code, unique_name);
+    return error;
+  }
+
+  /*
+   * executor::callback_change_exec_rights - switch the execution rights to a routine's owner and back
+   *   return: error code
+   *   unpacker(in): EXEC_RIGHTS_PUSH followed by the owner name, or EXEC_RIGHTS_POP alone
+   *
+   * Note: A PL/CSQL routine that calls another one directly, without going through the server, has
+   *       to run the callee's body with the callee's own rights. The PL server asks for the switch
+   *       here, and this changes the rights that the callbacks of this stack carry (m_client_auth),
+   *       as executor::execute () sets them for the routine it invokes. The client switches to the
+   *       rights of each callback, so nothing is sent to it here. The rights of the caller are kept
+   *       in m_caller_auths, so a push and its matching pop nest.
+   */
+  int
+  executor::callback_change_exec_rights (cubthread::entry &thread_ref, packing_unpacker &unpacker)
+  {
+    int command;
+    std::string owner_name;
+    int error = NO_ERROR;
+
+    unpacker.unpack_int (command);
+    if (command == EXEC_RIGHTS_PUSH)
+      {
+	unpacker.unpack_string (owner_name);
+	m_caller_auths.push_back (m_stack->m_client_auth);
+	m_stack->m_client_auth = owner_name;
+      }
+    else if (command == EXEC_RIGHTS_POP && !m_caller_auths.empty ())
+      {
+	m_stack->m_client_auth = m_caller_auths.back ();
+	m_caller_auths.pop_back ();
+      }
+    else
+      {
+	error = ER_OBJ_INVALID_ARGUMENTS;
+      }
+
+    cubmem::block blk = std::move (pack_data_block (error));
+    if (blk.is_valid ())
+      {
+	error = m_stack->send_data_to_java (blk);
+	blk.freemem ();
+      }
     return error;
   }
 

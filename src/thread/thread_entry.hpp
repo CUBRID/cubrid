@@ -60,6 +60,8 @@ struct fi_test_item;
 class log_system_tdes;
 // from log_compress.h
 struct log_zip;
+// from log_prior_inflight.hpp
+struct log_prior_chunk;
 // from transaction_exec_token.hpp
 class tx_exec_token;
 // from vacuum.h
@@ -254,6 +256,9 @@ namespace cubthread
 				 * (this thread); the periodic LRU-quota consumer sums across entries for a coarse ratio. */
       int pgbuf_pg_unfix_cnt;	/* per-thread page-unfix count; pgbuf monitor shard (see above) */
       thread_type type;		/* thread type */
+      UINT64 pgbuf_io_read_cnt;	/* per-thread count of page-buffer misses on permanent volumes; single-writer
+				 * (this thread) in pgbuf_claim_bcb_for_fix (), read by this thread to detect
+				 * heap page misses during an inner index lookup */
       thread_id_t emulate_tid;	/* emulated thread id; applies to non-worker threads, when works on behalf of a worker
 				   * thread */
       int client_id;		/* client id whom this thread is responding */
@@ -291,6 +296,9 @@ namespace cubthread
 				 * logtb_set_thread_wait_msecs () and restores it before it ends; the constructor and
 				 * entry_manager (recycle_context, retire_context) reset it. see
 				 * logtb_set_thread_wait_msecs () for why this lives here and not in LOG_TDES. */
+      int growth_debt_usecs;	/* how long the thread has to sleep for the memory it took near the runtime memory limit:
+				 * workmem_pay_growth_debt () */
+      bool growth_waits_scan;	/* it took memory so fast that it has to sleep until the next scan of the limit */
       bool wait_for_latch_promote;	/* this thread is waiting for latch promotion */
       entry *next_wait_thrd;
 
@@ -308,6 +316,8 @@ namespace cubthread
       struct log_zip *log_unzip_undo;	/* reader side: decompressing an undo image back out */
       char *log_data_ptr;
       int log_data_length;
+      struct log_prior_chunk *log_chunk_reserve;	/* set aside for the commit this thread runs (log_prior_reserve ()) */
+      struct log_prior_chunk *log_chunk;	/* the log records this thread makes are cut from it */
 
       bool no_logging;
 
@@ -345,10 +355,22 @@ namespace cubthread
       int _unload_parallel_process_idx;
       int _unload_cnt_parallel_process;
 
+      HL_HEAPID own_heap_id;	/* the heap of this entry for its whole life; private_heap_id names another allocator for a
+				 * while (db_change_private_heap ()) */
+
 #if !defined(NDEBUG)
       fi_test_item *fi_test_array;
 
       int count_private_allocators;
+
+      // what the thread works on, for the log of a resource it did not give back
+      struct work_info
+      {
+	const char *request;
+	std::int64_t query_id;
+	char sql[256];			// the beginning of the last statement
+	const char *memory_limit;	// what runtime_memory_limit did to it, NULL if nothing
+      } work;
 #endif
       std::atomic_int m_qlist_count;
       int read_ovfl_pages_count; // For Vacuum only.
@@ -360,8 +382,6 @@ namespace cubthread
       UINT64 *m_px_stats;
       entry *m_px_orig_thread_entry;
       bool m_uses_px_stats;
-
-      bool m_skip_end_resource_tracks_in_recycle;
 
       /* OOS value chains published by the current logical heap-record insert, in insert order: head
        * OOS OID plus the identity stamp the chain was created with (CBRD-26950). The HA applier's
@@ -379,10 +399,42 @@ namespace cubthread
 	LOG_LSA log_lsa = NULL_LSA;	/* RVOOS_INSERT of the chain's head chunk, for the supplemental log */
       };
       std::vector<oos_published_ref> oos_oids;
+      /* paired 1:1 with oos_oids for replication: each OID's attribute id and whether it is an internal LOB node */
+      std::vector<int> oos_attrids;
+      std::vector<bool> oos_is_internal_lob;
+
+      void clear_oos_tracking ()
+      {
+	oos_oids.clear ();
+	oos_attrids.clear ();
+	oos_is_internal_lob.clear ();
+      }
+      /* pair the not yet paired oos_oids entries below end with attrid and kind */
+      void pair_oos_oids (size_t end, int attrid, bool is_internal_lob)
+      {
+	oos_attrids.resize (end, attrid);
+	oos_is_internal_lob.resize (end, is_internal_lob);
+      }
+      bool oos_tracking_is_paired () const
+      {
+	return oos_attrids.size () == oos_oids.size () && oos_is_internal_lob.size () == oos_oids.size ();
+      }
+
+      /* Standalone loaddb assigns already-stored Internal LOB locators through the workspace, which drops their
+       * transport marker; while set, locator force re-reads such records so the heap sink turns the locator
+       * back into a stub. */
+      bool internal_lob_adopts_locators;
 
       /* OOS value chains of the row version the current UPDATE or DELETE replaces, and the row they belong to.
        * The supplemental log of that DML copies their values (LOG_SUPPLEMENT_OOS_COPY). */
-      std::vector<oos_published_ref> supp_oos_old_refs;
+      struct supp_oos_old_ref
+      {
+	OID oid;
+	LOG_LSA identity_stamp;
+	int lob_type = 0;		/* DB_TYPE_BLOB or DB_TYPE_CLOB for an Internal LOB, else 0 (DB_TYPE_NULL) */
+	INT64 lob_length = 0;		/* an Internal LOB's logical length: bytes for CLOB, bits for BLOB */
+      };
+      std::vector<supp_oos_old_ref> supp_oos_old_refs;
       OID supp_oos_old_owner = OID_INITIALIZER;
 
       /* Reusable per-thread scratch buffers leased by a single scoped heap_pending_record on server
@@ -430,6 +482,11 @@ namespace cubthread
       cubbase::alloc_tracker &get_alloc_tracker (void)
       {
 	return m_alloc_tracker;
+      }
+      // what is given back by hand and that no end of a request frees: elements of the areas, fixes of cache entries
+      cubbase::alloc_tracker &get_element_tracker (void)
+      {
+	return m_element_tracker;
       }
       cubbase::pgbuf_tracker &get_pgbuf_tracker (void)
       {
@@ -487,6 +544,7 @@ namespace cubthread
 
       // trackers
       cubbase::alloc_tracker &m_alloc_tracker;
+      cubbase::alloc_tracker &m_element_tracker;
       cubbase::pgbuf_tracker &m_pgbuf_tracker;
       cubsync::critical_section_tracker &m_csect_tracker;
       log_system_tdes *m_systdes;

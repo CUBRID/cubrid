@@ -95,9 +95,9 @@ namespace lockfree
     // The node carries a retire link and a retire id, and nothing else. Adding a virtual member here - or any
     // field - costs that on every node of every table; the object lock resource table alone can hold hundreds
     // of thousands. Whatever wants dispatch belongs on reclaimable_owner, which exists once per freelist.
-    // Phrased as an upper bound rather than an equality: on an ILP32 target - build.sh still offers -t 32 -
-    // a 4-byte pointer next to an 8-byte id pads the class to 16, and an equality would fail the build over
-    // padding rather than over a member anyone added. What this guards is that nothing new appears here.
+    // Phrased as an upper bound rather than an equality: on an ILP32 target a 4-byte pointer next to an 8-byte
+    // id pads the class to 16, and an equality would fail the build over padding rather than over a member
+    // anyone added. What this guards is that nothing new appears here.
     static_assert (sizeof (reclaimable_node) <= sizeof (reclaimable_node *) + sizeof (id) + alignof (id),
 		   "reclaimable_node must stay a retire link plus a retire id, and nothing else");
   } // namespace tran

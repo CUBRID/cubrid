@@ -90,6 +90,8 @@ struct val_descr
   long lrand;
   double drand;
   XASL_STATE *xasl_state;	/* XASL_STATE pointer */
+  bool evaluating_default = false;	/* a DEFAULT is being evaluated (qexec_eval_default_expr): a clock it reads is
+					 * the statement clock */
   qdata_class_stats_memo *class_stats_memo;	/* the class statistics this execution read, by class */
 };				/* Value Descriptor */
 
@@ -99,11 +101,16 @@ struct xasl_state
 {
   VAL_DESCR vd;			/* Value Descriptor */
   QUERY_ID query_id;		/* Query associated with XASL */
+  struct rtmem_query_ctx *qctx;	/* the context of query_id, alive as long as the state; NULL when it has none */
   int qp_xasl_line;		/* Error line */
   xasl_node *xasl;		/* the root of the XASL tree run under this state, whose CTEs a parallel scan's workers
 				 * read (parallel_scan::pre_execution_info::capture_cte_lists ()) */
+  struct qfile_list_cache_holder **sub_cache_holders;	/* the result-cache entries of QUERY_CACHE subqueries this
+							 * execution started to use; the list of qexec_execute_query (),
+							 * shared by every copy of the state, ended when it ends */
 };
 
+extern bool qexec_set_internal_lob_stream_output (xasl_node * xasl, bool to_client);
 extern qfile_list_id *qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt,
 					   const DB_VALUE * dbval_ptr, QUERY_ID query_id);
 extern void qexec_set_expr_share_spec (xasl_node * xasl, access_spec_node * spec);
@@ -112,11 +119,12 @@ extern int qexec_execute_mainblock (THREAD_ENTRY * thread_p, xasl_node * xasl, x
 extern int qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xstate);
 extern int qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xstate);
 extern int qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool for_parallel_aptr);
+extern void qexec_clear_worker_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl_tree, xasl_node * xasl);
 extern void qexec_clear_topn_items (THREAD_ENTRY * thread_p, xasl_node * xasl);
 extern int qexec_clear_pred_context (THREAD_ENTRY * thread_p, pred_expr_with_context * pred_filter,
 				     bool dealloc_dbvalues);
 extern int qexec_clear_func_pred (THREAD_ENTRY * thread_p, func_pred * pred_filter);
-extern int qexec_clear_partition_expression (THREAD_ENTRY * thread_p, regu_variable_node * expr);
+extern int qexec_clear_partition_expression (THREAD_ENTRY * thread_p, regu_variable_node * expr, bool dealloc_dbvalues);
 extern int qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final);
 extern qfile_list_id *qexec_get_xasl_list_id (xasl_node * xasl);
 /* merge join primitives shared with the parallel merge (px_merge_join) */
@@ -202,11 +210,13 @@ extern SCAN_CODE qexec_execute_scan_ptr (THREAD_ENTRY * thread_p, xasl_node * xa
 					 void *scan_func_ptr);
 extern bool qexec_block_waits_per_row (const xasl_node * xasl);
 extern SCAN_CODE qexec_reset_sa_inner_scan_block (THREAD_ENTRY * thread_p, xasl_node * inner);
-extern void qexec_nl_batch_arm_worker (THREAD_ENTRY * thread_p, xasl_node * xasl);
+extern void qexec_nl_batch_arm_worker (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state);
 extern bool qexec_nl_batch_flush_worker (xasl_node * xasl);
 extern bool qexec_nl_batch_holds_across (const xasl_node * xasl);
 extern void qexec_nl_batch_free_chain (THREAD_ENTRY * thread_p, xasl_node * xasl);
-extern void qexec_nl_batch_arm_phase2 (THREAD_ENTRY * thread_p, xasl_node * root, xasl_node * stage);
+extern void qexec_nl_batch_arm_phase2 (THREAD_ENTRY * thread_p, xasl_node * root, xasl_node * stage,
+				       xasl_state * xasl_state);
+extern void qexec_nl_batch_note_miss (void *arg);
 extern int qexec_execute_dptr_list (THREAD_ENTRY * thread_p, xasl_node * dptr_list, xasl_state * xstate, bool truncate);
 extern int qexec_execute_obj_fetch (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
 				    SCAN_OPERATION_TYPE scan_operation_type);

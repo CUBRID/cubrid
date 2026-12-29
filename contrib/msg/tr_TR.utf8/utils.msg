@@ -326,12 +326,12 @@ geçerli seçenekler:\n\
       --server-name=HOST          Sunucunun HOST adı; Varsayılan olarak: geçerli ana bilgisayar adı\n\
   -F, --file-path=PATH            veritabanı yoğunlukları için dizin PATH; varsayılan: geçerli dizin\n\
   -L, --log-path=PATH             log yoğunlukları için dizin PATH; varsayılan: dosya-path aynı\n\
-  -B, --lob-base-path=PATH        Dış LOB veri tabanı dizin PATH; varsayılan: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    Dış LOB veri tabanı dizin PATH; varsayılan: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH genişletilmiş bilgi yoğunlukları için dizin PATH; varsayılan: veritabanı yoğunlukları aynı path veya verilen path kontrol-dosyasında\n\
   -i, --control-file=FILE         kontrol dosyası yazılmış birkaç yerle yoğunlukları kopyalama; varsayılan: hiçbir\n\
   -r, --replace                   yerine geçmez: varsayılan; mevcut bir veritabanını değiştirme\n\
   -d, --delete-source             bir kaynak veritabanı silme ;varsayılan :silmeyin \n\
-      --copy-lob-path             kaynak veritabanından LOB veri için harici depolama PATH kopyalayın.seçeneği-B ile kullanılamaz;varsayılan : kopya değil \n
+      --copy-lobfile-path         kaynak veritabanından LOB veri için harici depolama PATH kopyalayın.seçeneği-B ile kullanılamaz;varsayılan : kopya değil \n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -360,7 +360,7 @@ geçerli seçenekler:\n\
       --comment=COMMENT               Bir veritabanı için YORUM; varsayılan: hiçbir\n\
   -F, --file-path=PATH                veritabanı yoğunlukları için dizin PATH; varsayılan: geçerli dizin\n\
   -L, --log-path=PATH                 log yoğunlukları için dizin PATH; varsayılan: dosya-path aynı\n\
-  -B, --lob-base-path=PATH            Dış LOB veri tabanı dizin PATH; varsayılan: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        Dış LOB veri tabanı dizin PATH; varsayılan: <file-path>/lobfile\n\
       --server-name=HOST              Sunucunun HOST adı; varsayılan: geçerli ana bilgisayar adı\n\
   -r, --replace                       yerine geçmez: varsayılan; mevcut bir veritabanını değiştirme\n\
       --more-volume-file=FILE         Ek birimler oluşturulması için özellikleri içeren FILE; varsayılan: hiçbir\n\
