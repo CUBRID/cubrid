@@ -278,11 +278,13 @@ log_zip_realloc_if_needed (LOG_ZIP & log_zip, LOG_ZIP_SIZE_T new_size)
       const LOG_ZIP_SIZE_T buf_size = LOG_ZIP_BUF_SIZE (LZ4, new_size);
       assert (buf_size <= LZ4_MAX_INPUT_SIZE);
 
-      log_zip.log_data = (char *) realloc (log_zip.log_data, buf_size);
-      if (log_zip.log_data == nullptr)
+      char *log_data = (char *) realloc (log_zip.log_data, buf_size);
+      if (log_data == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buf_size);
+	  free (log_zip.log_data);
 	}
+      log_zip.log_data = log_data;
       log_zip.buf_size = buf_size;
     }
 

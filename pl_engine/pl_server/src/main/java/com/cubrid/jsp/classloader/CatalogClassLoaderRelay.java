@@ -32,6 +32,7 @@ package com.cubrid.jsp.classloader;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class CatalogClassLoaderRelay extends ClassLoader {
 
@@ -42,16 +43,31 @@ public class CatalogClassLoaderRelay extends ClassLoader {
     @Override
     public Class<?> loadClass(String name) throws ClassNotFoundException {
 
+        // Every call of a stored procedure comes here for its main class. super.loadClass() takes
+        // the lock of this class loader and asks the parent first, which searches the class path
+        // and fails, every time: this class loader defines no class, so findLoadedClass() never
+        // finds one. The main classes already loaded are kept here and found without the lock.
+        String unitKey = getInvariantPartOfMainClassName(name);
+        if (unitKey != null) {
+            Class<?> loaded = loadedMainClasses.get(unitKey);
+            if (loaded != null && loaded.getName().equals(name)) {
+                return loaded;
+            }
+        }
+
         // CatalogClassLoaderRelay cannot be an initiating class loader of the class of the given
         // name because
         //   . it does not call defineClass(), and
         //   . JVM does not call loadClass on it, but only the application code does.
-        // This overriding is only to check the assertion. TODO: remove this overriding after some
-        // time.
-
         assert findLoadedClass(name) == null
                 : "CatalogClassLoaderRelay may not be an initiating class loader for " + name;
-        return super.loadClass(name);
+
+        Class<?> ret = super.loadClass(name);
+        if (unitKey != null) {
+            // a unit recompiled to a new class replaces its old one, as in unitClassLoaders
+            loadedMainClasses.put(unitKey, ret);
+        }
+        return ret;
     }
 
     @Override
@@ -90,6 +106,7 @@ public class CatalogClassLoaderRelay extends ClassLoader {
 
     public void clear() {
         unitClassLoaders.clear();
+        loadedMainClasses.clear();
     }
 
     // =======================
@@ -97,6 +114,9 @@ public class CatalogClassLoaderRelay extends ClassLoader {
     // =======================
 
     private Map<String, CatalogClassLoader> unitClassLoaders = new HashMap<>();
+
+    // main classes loaded through this class loader, by the invariant part of their names
+    private final Map<String, Class<?>> loadedMainClasses = new ConcurrentHashMap<>();
 
     private static String getInvariantPartOfMainClassName(String mainClassName) {
 

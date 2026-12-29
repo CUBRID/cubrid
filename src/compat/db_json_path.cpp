@@ -1196,7 +1196,11 @@ JSON_PATH::from_json_pointer (const std::string &pointer_path)
 	  // object_key
 	  char *escaped;
 	  size_t escaped_size;
-	  db_string_escape_str (rapid_token.name, rapid_token.length, &escaped, &escaped_size);
+	  int error_code = db_string_escape_str (rapid_token.name, rapid_token.length, &escaped, &escaped_size);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
 
 	  push_object_key (escaped);
 	  db_private_free (NULL, escaped);

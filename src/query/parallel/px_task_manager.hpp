@@ -28,6 +28,7 @@
 
 #include "error_context.hpp"		/* cuberr::context */
 #include "px_worker_manager.hpp"	/* parallel_query::worker_manager */
+#include "runtime_memory.h"
 #include "storage_common.h"		/* NULL_TRAN_INDEX */
 #include "thread_entry.hpp"		/* cubthread::entry */
 #include "thread_entry_task.hpp"	/* cubthread::entry_task */
@@ -46,6 +47,11 @@ namespace parallel_query
       inline cubthread::entry &get_main_thread_ref () const noexcept
       {
 	return m_main_thread_ref;
+      }
+
+      inline rtmem_query_account_t *get_rtmem_account () const noexcept
+      {
+	return m_rtmem_account;
       }
 
       void push_task (cubthread::entry_task *task);
@@ -68,6 +74,7 @@ namespace parallel_query
 
       cubthread::entry &m_main_thread_ref;
       cuberr::context &m_main_error_context;
+      rtmem_query_account_t *m_rtmem_account;
 
       std::condition_variable m_all_tasks_done_cv;
       std::mutex m_active_tasks_mutex;
@@ -85,6 +92,14 @@ namespace parallel_query
     public:
       inline task_execution_guard (cubthread::entry &thread_ref, task_manager &task_manager)
 	: m_thread_ref (thread_ref)
+	, m_prev_orig_thread_entry (thread_ref.m_px_orig_thread_entry)
+	, m_mem_guard ((&thread_ref != &task_manager.get_main_thread_ref ()) ? thread_ref.private_heap_id : 0,
+		       (&thread_ref != &task_manager.get_main_thread_ref ())
+		       ? task_manager.get_rtmem_account ()
+		       : nullptr,
+		       nullptr,
+		       (&thread_ref != &task_manager.get_main_thread_ref ())
+		       && (thread_ref.m_px_orig_thread_entry == nullptr))
       {
 	cubthread::entry &main_thread_ref = task_manager.get_main_thread_ref ();
 
@@ -98,6 +113,9 @@ namespace parallel_query
 	assert (m_thread_ref.conn_entry != nullptr);
 	assert (m_thread_ref.tran_index != NULL_TRAN_INDEX);
 
+#if !defined (NDEBUG)
+	m_thread_ref.work = main_thread_ref.work;
+#endif
 	m_thread_ref.push_resource_tracks ();
       }
 
@@ -105,6 +123,7 @@ namespace parallel_query
       {
 	m_thread_ref.conn_entry = nullptr;
 	m_thread_ref.on_trace = false;
+	m_thread_ref.m_px_orig_thread_entry = m_prev_orig_thread_entry;
 	m_thread_ref.trace_plan_detail = false;
 
 	m_thread_ref.pop_resource_tracks ();
@@ -112,6 +131,8 @@ namespace parallel_query
 
     protected:
       cubthread::entry &m_thread_ref;
+      cubthread::entry *m_prev_orig_thread_entry;
+      rtmem_worker_guard m_mem_guard;
   };
 } /* namespace parallel_query */
 
