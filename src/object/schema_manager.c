@@ -379,6 +379,7 @@ static int drop_foreign_key_ref (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTR
 				 SM_CLASS_CONSTRAINT ** cons);
 static int drop_foreign_key_ref_internal (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * flat_cons,
 					  SM_CLASS_CONSTRAINT * cons);
+static bool is_class_or_its_partition (const OID * oid, MOP root_op, MOP * partitions);
 static int mark_self_foreign_key_ref_dropped (MOP root_op, SM_CLASS_CONSTRAINT * flat_cons, const char *fk_name);
 static bool is_index_owner (MOP classop, SM_CLASS_CONSTRAINT * con);
 static int inherit_constraint (MOP classop, SM_CLASS_CONSTRAINT * con);
@@ -403,6 +404,7 @@ static int update_class (SM_TEMPLATE * template_, MOP * classmop, int auto_res, 
 			 bool needs_hierarchy_lock);
 static int remove_class_triggers (MOP classop, SM_CLASS * class_);
 static int sm_drop_cascade_foreign_key (SM_CLASS * class_);
+static int drop_self_foreign_key_of_partitioned_class (MOP root_op);
 static char *sm_default_constraint_name (const char *class_name, DB_CONSTRAINT_TYPE type, const char **att_names,
 					 const int *asc_desc);
 
@@ -11992,6 +11994,34 @@ end:
 }
 
 /*
+ * is_class_or_its_partition () - Check whether an OID is the one of a class or of one of its partitions
+ *   return: true if it is
+ *   oid(in): class OID to check
+ *   root_op(in): class object
+ *   partitions(in): partitions of root_op, NULL terminated, or NULL if it is not partitioned
+ */
+static bool
+is_class_or_its_partition (const OID * oid, MOP root_op, MOP * partitions)
+{
+  int i;
+
+  if (OID_EQ (oid, ws_oid (root_op)))
+    {
+      return true;
+    }
+
+  for (i = 0; partitions != NULL && partitions[i] != NULL; i++)
+    {
+      if (OID_EQ (oid, ws_oid (partitions[i])))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * mark_self_foreign_key_ref_dropped () - Mark a dropped self-referencing foreign key in the list of the primary key, so
  *					  that the list is stored without it
  *   return: NO_ERROR on success, non-zero for ERROR
@@ -12010,7 +12040,6 @@ mark_self_foreign_key_ref_dropped (MOP root_op, SM_CLASS_CONSTRAINT * flat_cons,
   MOP *partitions = NULL;
   SM_CLASS_CONSTRAINT *pk;
   SM_FOREIGN_KEY_INFO *fk;
-  int i;
 
   pk = classobj_find_cons_primary_key (flat_cons);
   if (pk == NULL)
@@ -12026,24 +12055,10 @@ mark_self_foreign_key_ref_dropped (MOP root_op, SM_CLASS_CONSTRAINT * flat_cons,
 
   for (fk = pk->fk_info; fk != NULL; fk = fk->next)
     {
-      if (SM_COMPARE_NAMES (fk->name, fk_name) != 0)
-	{
-	  continue;
-	}
-
       /* a foreign key of another table can have the same name */
-      if (OID_EQ (&fk->self_oid, ws_oid (root_op)))
+      if (SM_COMPARE_NAMES (fk->name, fk_name) == 0 && is_class_or_its_partition (&fk->self_oid, root_op, partitions))
 	{
 	  fk->is_dropped = true;
-	  continue;
-	}
-      for (i = 0; partitions != NULL && partitions[i] != NULL; i++)
-	{
-	  if (OID_EQ (&fk->self_oid, ws_oid (partitions[i])))
-	    {
-	      fk->is_dropped = true;
-	      break;
-	    }
 	}
     }
 
@@ -14138,6 +14153,95 @@ end:
 }
 
 /*
+ * drop_self_foreign_key_of_partitioned_class () - Drop the foreign keys of a partitioned class which reference it,
+ *						   before it is deleted
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   root_op(in): partitioned class
+ *
+ * Note: The partitions are deleted one by one, and each of them would be refused because of the foreign keys of the
+ *	 partitioned class and of the other partitions. A foreign key of another table is an error, as it is for a class
+ *	 which is not partitioned; it must be checked here, while all the partitions exist.
+ */
+static int
+drop_self_foreign_key_of_partitioned_class (MOP root_op)
+{
+  int error = NO_ERROR;
+  int partition_type = DB_NOT_PARTITIONED_CLASS;
+  MOP *partitions = NULL;
+  SM_CLASS *class_;
+  SM_CLASS_CONSTRAINT *pk, *con;
+  SM_FOREIGN_KEY_INFO *fk;
+  SM_TEMPLATE *template_;
+
+  error = au_fetch_class (root_op, &class_, AU_FETCH_WRITE, AU_ALTER);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  pk = classobj_find_cons_primary_key (class_->constraints);
+  if (pk == NULL || pk->fk_info == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  error = sm_partitioned_class_type (root_op, &partition_type, NULL, &partitions);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  for (fk = pk->fk_info; fk != NULL; fk = fk->next)
+    {
+      if (!is_class_or_its_partition (&fk->self_oid, root_op, partitions))
+	{
+	  ERROR2 (error, ER_FK_CANT_DROP_PK_REFERRED, pk->name, fk->name);
+	  break;
+	}
+    }
+  if (partitions != NULL)
+    {
+      free_and_init (partitions);
+    }
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  template_ = dbt_edit_class (root_op);
+  if (template_ == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  /* the partitions inherit the drop */
+  for (con = class_->constraints; con != NULL; con = con->next)
+    {
+      if (con->type != SM_CONSTRAINT_FOREIGN_KEY || !OID_EQ (&con->fk_info->ref_class_oid, ws_oid (root_op)))
+	{
+	  continue;
+	}
+
+      error = dbt_drop_constraint (template_, DB_CONSTRAINT_FOREIGN_KEY, con->name, NULL, 0);
+      if (error != NO_ERROR)
+	{
+	  dbt_abort_class (template_);
+	  return error;
+	}
+    }
+
+  if (dbt_finish_class (template_) == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      dbt_abort_class (template_);
+      return error;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * sm_delete_class() - This will delete a class from the schema and
  *    delete all instances of the class from the database.  All classes that
  *    inherit from this class will be updated so that inherited components
@@ -14188,7 +14292,15 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
 	  return error;
 	}
 
-      error = do_drop_partitioned_class (op, 1, is_cascade_constraints);
+      /* with CASCADE CONSTRAINTS, deleting the first partition drops every foreign key */
+      if (!is_cascade_constraints)
+	{
+	  error = drop_self_foreign_key_of_partitioned_class (op);
+	}
+      if (error == NO_ERROR)
+	{
+	  error = do_drop_partitioned_class (op, 1, is_cascade_constraints);
+	}
       if (error != NO_ERROR)
 	{
 	  if (error != ER_LK_UNILATERALLY_ABORTED)
