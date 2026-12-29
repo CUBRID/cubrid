@@ -5462,6 +5462,9 @@ do_end_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP class_mo
  *   return: nothing; the statement keeps its error
  *   parser(in): Parser context
  *   statement(in): Parse tree of the statement
+ *
+ * NOTE: there is no log when the server has ended the transaction (a deadlock) or the client is gone: the classes that
+ *       are committed keep their old statistics on a replica then.
  */
 static void
 do_replicate_failed_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
@@ -5469,6 +5472,8 @@ do_replicate_failed_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
   OR_ALIGNED_BUF (1024) a_error_area;
   char *error_area = OR_ALIGNED_BUF_START (a_error_area);
   int length = OR_ALIGNED_BUF_SIZE (a_error_area);
+  ER_STMT_FAIL_MARK stmt_fail_saved;
+  bool is_committed;
 
   if (HA_DISABLED () || !log_does_allow_replication ())
     {
@@ -5478,10 +5483,16 @@ do_replicate_failed_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* the end of a transaction clears the error stack too: the error of the statement is kept aside */
   (void) er_get_area_error (error_area, &length);
 
-  /* what the statement did on the class that failed is undone first */
-  if (tran_abort () == NO_ERROR && do_replicate_statement (parser, statement) == NO_ERROR)
+  /* what the statement did on the class that failed is undone first; the log then goes in a scope of its own, or the
+   * failure of the statement would refuse its requests (net_client_check_stmt_fail ()) */
+  if (tran_abort () == NO_ERROR)
     {
-      (void) tran_commit (false);
+      er_stmt_fail_begin (&stmt_fail_saved);
+      if (do_replicate_statement (parser, statement) == NO_ERROR)
+	{
+	  (void) tran_commit_within_statement (&is_committed);
+	}
+      er_stmt_fail_end (&stmt_fail_saved);
     }
 
   (void) er_set_area_error (error_area);

@@ -237,6 +237,13 @@ xtran_server_commit_within_statement (THREAD_ENTRY * thread_p, bool * is_interru
       return tdes->state;
     }
 
+  if (LSA_ISNULL (&tdes->tail_lsa) && tdes->cur_repl_record > 0)
+    {
+      /* a transaction that has logged nothing ends without its replication records (log_commit_local ()): a statement
+       * that failed after some commits leaves its own and nothing else (do_replicate_failed_update_stats ()) */
+      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+    }
+
   tdes->is_statement_going_on = true;
   state = xtran_server_commit (thread_p, false);
   tdes->is_statement_going_on = false;
