@@ -4292,6 +4292,68 @@ cursor_error:
   return err_code;
 }
 
+/*
+ * update_view_row () - set columns of a row that is read through a view, in one statement
+ *   return: error code
+ *   obj(in): the row, an object of the view
+ *   names(in): the columns
+ *   values(in): their values, one for each name
+ *
+ * Note: a statement evaluates the WITH CHECK OPTION of the view over the whole new row, which db_put () does not. The
+ *	 right on the view is what an update of its rows needs, so the execution does not ask for one on its table.
+ */
+static int
+update_view_row (DB_OBJECT * obj, const std::vector < std::string > &names, const std::vector < DB_VALUE * >&values)
+{
+  std::string sql = "UPDATE OBJECT ? SET ";
+  std::vector < DB_VALUE > binds (values.size () + 1);
+  DB_QUERY_RESULT *result = NULL;
+  DB_SESSION *session;
+  int error, stmt_id, save;
+
+  error = db_check_authorization (db_get_class (obj), DB_AUTH_UPDATE);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* the values stay their owner's: the binds are only read. an identifier holds no bracket */
+  db_make_object (&binds[0], obj);
+  for (size_t i = 0; i < names.size (); i++)
+    {
+      if (names[i].find (']') != std::string::npos)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ATTRIBUTE, 1, names[i].c_str ());
+	  return ER_OBJ_INVALID_ATTRIBUTE;
+	}
+      sql.append (i == 0 ? "" : ", ").append ("[").append (names[i]).append ("] = ?");
+      binds[i + 1] = *values[i];
+      binds[i + 1].need_clear = false;
+    }
+
+  AU_SAVE_AND_DISABLE (save);
+  session = db_open_buffer (sql.c_str ());
+  if (session == NULL)
+    {
+      error = db_error_code ();
+    }
+  else
+    {
+      /* the object is bound before the statement is compiled, which reads its class */
+      error = db_push_values (session, (int) binds.size (), binds.data ());
+      stmt_id = (error == NO_ERROR) ? db_compile_statement (session) : error;
+      error = (stmt_id > 0) ? db_execute_statement (session, stmt_id, &result) : stmt_id;
+      db_close_session (session);
+    }
+  AU_RESTORE (save);
+  if (result != NULL)
+    {
+      db_query_end (result);
+    }
+
+  return error < 0 ? error : NO_ERROR;
+}
+
 int
 ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **argv, T_NET_BUF * net_buf)
 {
@@ -4305,6 +4367,9 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
   DB_OBJECT *obj_p = NULL;
   char desired_type;
   char *attr_name;
+  bool is_view_row;
+  std::vector < std::string > view_names;
+  std::vector < DB_VALUE * >view_values;
 
   if (srv_handle == NULL || srv_handle->schema_type >= CCI_SCH_FIRST || srv_handle->cur_result == NULL)
     {
@@ -4341,6 +4406,7 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
       goto cursor_update_error;
     }
   obj_p = db_get_object (&oid_val);
+  is_view_row = db_is_vclass (db_get_class (obj_p)) > 0;
 
   argc -= 2;
   argv += 2;
@@ -4382,6 +4448,25 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
 	  goto cursor_update_error;
 	}
 
+      if (is_view_row)
+	{
+	  /* the last value of a column counts */
+	  auto it = std::find (view_names.begin (), view_names.end (), attr_name);
+	  if (it == view_names.end ())
+	    {
+	      view_names.emplace_back (attr_name);
+	      view_values.push_back (attr_val);
+	    }
+	  else
+	    {
+	      std::swap (view_values[it - view_names.begin ()], attr_val);
+	      db_value_clear (attr_val);
+	      FREE_MEM (attr_val);
+	    }
+	  attr_val = NULL;
+	  continue;
+	}
+
       err_code = db_put (obj_p, attr_name, attr_val);
       if (err_code < 0)
 	{
@@ -4391,6 +4476,21 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
 
       db_value_clear (attr_val);
       FREE_MEM (attr_val);
+    }
+
+  if (!view_names.empty ())
+    {
+      err_code = update_view_row (obj_p, view_names, view_values);
+      if (err_code < 0)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  goto cursor_update_error;
+	}
+    }
+for (DB_VALUE * value:view_values)
+    {
+      db_value_clear (value);
+      FREE_MEM (value);
     }
 
   db_value_clear (&oid_val);
@@ -4404,6 +4504,12 @@ cursor_update_error:
     {
       db_value_clear (attr_val);
       FREE_MEM (attr_val);
+    }
+
+for (DB_VALUE * value:view_values)
+    {
+      db_value_clear (value);
+      FREE_MEM (value);
     }
 
   if (obj_p)
