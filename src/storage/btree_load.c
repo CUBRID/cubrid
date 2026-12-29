@@ -1346,6 +1346,9 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   load_args->ovf.pgptr = NULL;
   load_args->leaf_nleaf_recdes.data = NULL;
   load_args->ovf_recdes.data = NULL;
+  load_args->ovf_dir_entries = NULL;
+  sort_args->filter = NULL;
+  sort_args->func_index_info = NULL;
   load_args->out_recdes = NULL;
   load_args->push_list = NULL;
   load_args->pop_list = NULL;
@@ -1632,7 +1635,8 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 
       if (btree_save_last_leafrec (thread_p, load_args) != NO_ERROR)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
+	  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
 	  goto error;
 	}
 
@@ -1653,7 +1657,8 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       if (btree_build_nleafs (thread_p, load_args, sort_args->n_nulls, sort_args->n_oids, load_args->n_keys) !=
 	  NO_ERROR)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
+	  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
 	  goto error;
 	}
 
@@ -2108,7 +2113,7 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
   btree_init_temp_key_value (&clear_first_key, &first_key);
   db_make_null (&prefix_key);
 
-  temp_data = (char *) os_malloc (DB_PAGESIZE);
+  temp_data = (char *) db_private_alloc (thread_p, DB_PAGESIZE);
   if (temp_data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, DB_PAGESIZE);
@@ -2210,7 +2215,7 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
 	      ret = load_args->btid->nonleaf_key_type->type->setval (&prefix_key, &first_key, true);
 	      if (ret != NO_ERROR)
 		{
-		  assert (!"setval error");
+		  ASSERT_ERROR ();
 		  goto end;
 		}
 	    }
@@ -2610,7 +2615,7 @@ end:
 
   if (temp_data)
     {
-      os_free_and_init (temp_data);
+      db_private_free_and_init (thread_p, temp_data);
     }
 
   btree_clear_key_value (&clear_last_key, &last_key);
@@ -2715,7 +2720,8 @@ bt_load_make_log_record (THREAD_ENTRY * thread_p, LOG_RECTYPE rectype, LOG_RCVIN
   crumb.data = data;
   /* prior_lsa_alloc_and_copy_data () takes no LOG_REDO_DATA; the one crumb is the redo of a redo record and the
    * undo of an undo record */
-  node = prior_lsa_alloc_and_copy_crumbs (thread_p, rectype, rcvindex, &addr, 1 - n_redo, &crumb, n_redo, &crumb);
+  node = prior_lsa_alloc_and_copy_crumbs (thread_p, rectype, rcvindex, &addr, 1 - n_redo, &crumb, n_redo, &crumb,
+					  MVCCID_NULL, LOG_PRIOR_WAIT_OR_FAIL);
   if (node == NULL)
     {
       goto error;
@@ -5667,6 +5673,11 @@ bt_load_patch_seam (THREAD_ENTRY * thread_p, LOAD_ARGS * main_load_args, LOAD_AR
       goto end;
     }
   compare = btree_compare_key (&key_left, &key_right, main_load_args->btid->key_type, 0, 1, NULL);
+  if (compare == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto end;
+    }
   if (compare != DB_LT)
     {
       /* Unreachable: shards are cut on a total order over the same splitter set, so the last key of the left shard
@@ -7128,6 +7139,11 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 
 	      /* We need to compare the current value with the new value from the primary key. */
 	      compare_ret = btree_compare_key (&pk_key, &fk_key, pk_bt_scan.btid_int.key_type, 1, 1, NULL);
+	      if (compare_ret == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  ret = ER_OUT_OF_VIRTUAL_MEMORY;
+		  goto end;
+		}
 	      if (compare_ret == DB_EQ)
 		{
 		  /* Found value, stop searching in pk. */

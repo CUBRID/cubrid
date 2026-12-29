@@ -23,6 +23,7 @@
 #ifndef _PACKER_HPP_
 #define _PACKER_HPP_
 
+#include "error_code.h"
 #include "porting.h"
 
 #include "dbtype_def.h"
@@ -191,7 +192,7 @@ namespace cubpacking
       template <typename T>
       void pack_all_recursive (T &&t);
 
-      int m_error_code;
+      int m_error_code = NO_ERROR;
       const char *m_start_ptr; /* start of buffer */
       const char *m_end_ptr;     /* end of available serialization scope */
       char *m_ptr;
@@ -243,6 +244,7 @@ namespace cubpacking
       //
       // for (arg : args)
       //   unpack_overloaded (arg);
+      //   if (has_error ()) break;
       //
       // note - arguments should be of same type and order like when they were packed.
       template <typename ... Args>
@@ -274,7 +276,7 @@ namespace cubpacking
       template <typename T>
       void unpack_all_recursive (T &&t);
 
-      int m_error_code;
+      int m_error_code = NO_ERROR;
       const char *m_start_ptr; /* start of buffer */
       const char *m_end_ptr;     /* end of available serialization scope */
       const char *m_ptr;
@@ -450,7 +452,7 @@ namespace cubpacking
     if (count > 0)
       {
 	container.resize (count);
-	for (int i = 0; i < count; i++)
+	for (int i = 0; i < count && !has_error (); i++)
 	  {
 	    unpack_overloaded (container[i]);
 	  }
@@ -469,7 +471,10 @@ namespace cubpacking
   unpacker::unpack_all_recursive (T &&t, Args &&... args)
   {
     unpack_overloaded (std::forward<T> (t));
-    unpack_all_recursive (std::forward<Args> (args)...);
+    if (!has_error ())
+      {
+	unpack_all_recursive (std::forward<Args> (args)...);
+      }
   }
 
   template <typename T>

@@ -199,6 +199,7 @@ static PT_NODE *get_local_subqueries_pre (PARSER_CONTEXT * parser, PT_NODE * nod
 static void get_rank (QO_ENV * env);
 static PT_NODE *get_referenced_attrs (PT_NODE * entity);
 static bool expr_is_mergable (PT_NODE * pt_expr);
+static bool qo_is_transitive_equality (PT_NODE * pt_expr);
 static void add_hint (QO_ENV * env, PT_NODE * tree);
 static void add_using_index (QO_ENV * env, PT_NODE * using_index);
 static int get_opcode_rank (PT_OP_TYPE opcode);
@@ -1541,28 +1542,44 @@ qo_add_node (PT_NODE * entity, QO_ENV * env)
     }
   else
     {
+      PT_NODE *query = NULL, *cte;
+
       QO_NODE_NCARD (node) = 5;	/* just guess */
       QO_NODE_TCARD (node) = 1;	/* just guess */
 
-      /* recalculate derived table size */
       if (PT_SPEC_IS_DERIVED (entity))
+	{
+	  query = entity->info.spec.derived_table;
+	}
+      else if (PT_SPEC_IS_CTE (entity))
+	{
+	  /* a CTE that has a recursive part keeps the guess */
+	  cte = entity->info.spec.cte_pointer->info.pointer.node;
+	  if (cte->info.cte.recursive_part == NULL)
+	    {
+	      query = cte->info.cte.non_recursive_part;
+	    }
+	}
+
+      /* recalculate derived table or CTE size */
+      if (query != NULL)
 	{
 	  XASL_NODE *xasl;
 	  DB_BIGINT limit_val = 0;
 
-	  switch (entity->info.spec.derived_table->node_type)
+	  switch (query->node_type)
 	    {
 	    case PT_SELECT:
 	    case PT_UNION:
 	    case PT_DIFFERENCE:
 	    case PT_INTERSECTION:
-	      xasl = (XASL_NODE *) entity->info.spec.derived_table->info.query.xasl;
+	      xasl = (XASL_NODE *) query->info.query.xasl;
 	      if (xasl)
 		{
 		  QO_NODE_NCARD (node) = (unsigned long) xasl->cardinality;
 
 		  /* check limit value */
-		  limit_val = pt_get_query_limit_from_query (env->parser, entity->info.spec.derived_table);
+		  limit_val = pt_get_query_limit_from_query (env->parser, query);
 		  if (limit_val > 0 && (unsigned long) limit_val < QO_NODE_NCARD (node))
 		    {
 		      QO_NODE_NCARD (node) = (unsigned long) limit_val;
@@ -3510,9 +3527,10 @@ qo_analyze_term (QO_TERM * term, int term_type)
 	  QO_TERM_OID_SEG (term) = tail_seg;
 
 	  /* The term might be a merge term (i.e., it uses '=' as the operator), but the expressions might not be
-	   * simple attribute references, and we mustn't try to establish equivalence classes in that case.
+	   * simple attribute references, and we mustn't try to establish equivalence classes in that case. Nor may we
+	   * when a third column equal to one side could still differ from the other side.
 	   */
-	  if (qo_is_equi_join_term (term)
+	  if (qo_is_equi_join_term (term) && qo_is_transitive_equality (pt_expr)
 	      && !QO_NODE_IS_SEMI_ANTI_JOIN (head_node) && !QO_NODE_IS_SEMI_ANTI_JOIN (tail_node))
 	    {
 	      qo_equivalence (head_seg, tail_seg);
@@ -3909,6 +3927,57 @@ expr_is_mergable (PT_NODE * pt_expr)
     }
 
   return false;
+}
+
+/*
+ * qo_is_transitive_equality () - can the two columns of an equi-join term share an equivalence class?
+ *   return: bool
+ *   pt_expr(in): expression of a term that passes qo_is_equi_join_term ()
+ *
+ * Behavior:
+ *   - True only when a third column equal to one side is also equal to the other side: a = b and b = c imply a = c.
+ *
+ * Reason:
+ *   - Each pair of types converts its values its own way to compare them: with DOUBLE 0.1 = NUMERIC 0.1 and
+ *     NUMERIC 0.1 = FLOAT 0.1, DOUBLE 0.1 = FLOAT 0.1 is false.
+ *   - The accepted pairs split the types into groups that share no type, so judging each term alone keeps every
+ *     equivalence class within one value space.
+ *
+ * Steps:
+ *   Step 1: integers and NUMERIC share a class.
+ *   Step 2: other columns of different types do not.
+ *   Step 3: strings of the same type share a class only with the same collation.
+ *   Step 4: other columns of the same type share a class, except collections, JSON and PT_TYPE_MAYBE.
+ */
+static bool
+qo_is_transitive_equality (PT_NODE * pt_expr)
+{
+  PT_NODE *lhs = pt_expr->info.expr.arg1;
+  PT_NODE *rhs = pt_eq_right_part (pt_expr);
+
+  /* Step 1: an integer converts to NUMERIC without loss, and NUMERIC values compare exactly */
+  if ((PT_IS_DISCRETE_NUMBER_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_NUMERIC)
+      && (PT_IS_DISCRETE_NUMBER_TYPE (rhs->type_enum) || rhs->type_enum == PT_TYPE_NUMERIC))
+    {
+      return true;
+    }
+
+  /* Step 2: different types */
+  if (lhs->type_enum != rhs->type_enum)
+    {
+      return false;
+    }
+
+  /* Step 3: strings */
+  if (PT_IS_CHAR_STRING_TYPE (lhs->type_enum))
+    {
+      return (lhs->data_type != NULL && rhs->data_type != NULL
+	      && lhs->data_type->info.data_type.collation_id == rhs->data_type->info.data_type.collation_id);
+    }
+
+  /* Step 4: the values of these types can differ in type themselves, and each pair of them converts its own way: the
+   * JSON strings "1" and "1.0" both equal the JSON number 1 */
+  return !(PT_IS_COLLECTION_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_JSON || lhs->type_enum == PT_TYPE_MAYBE);
 }
 
 /*
@@ -10806,7 +10875,8 @@ qo_build_implied_seg_roots (QO_ENV * env, int *root_arr)
       PT_NODE *tpe;
       int r1, r2;
 
-      if (!QO_INNER_JOIN_TERM (jterm) || !qo_is_equi_join_term (jterm))
+      /* only the terms that qo_analyze_term () let into an equivalence class */
+      if (!QO_INNER_JOIN_TERM (jterm) || QO_TERM_NOMINAL_SEG (jterm) == NULL)
 	{
 	  continue;
 	}
@@ -10833,11 +10903,6 @@ qo_build_implied_seg_roots (QO_ENV * env, int *root_arr)
       s1 = QO_TERM_SEG (jterm);
       s2 = QO_TERM_OID_SEG (jterm);
       if (s1 == NULL || s2 == NULL)
-	{
-	  continue;
-	}
-
-      if (QO_NODE_IS_SEMI_ANTI_JOIN (QO_SEG_HEAD (s1)) || QO_NODE_IS_SEMI_ANTI_JOIN (QO_SEG_HEAD (s2)))
 	{
 	  continue;
 	}

@@ -463,6 +463,8 @@ namespace cubthread
       void unpin_running_context (void);
       // get new task from 1. worker pool task queue or 2. wait for incoming tasks
       virtual bool get_new_task (void);
+      template <typename P>
+      void wait_while_idle (std::unique_lock<std::mutex> &ulock, P is_woken_up);
 
       context_type *m_context_p;		    // execution context (same lifetime as spawned thread)
       std::optional<wrapped_task> m_wrapped_task;   // current task and metadata
@@ -1952,6 +1954,36 @@ namespace cubthread
     assert ((previous & RUNNING_CONTEXT_READER_MASK) > 0);
   }
 
+  // wait_while_idle () - wait until the worker is woken up or, unless it is persistent, the idle timeout of its pool
+  //
+  // is_woken_up (in) : tested with the lock held; whoever makes it true takes the lock and notifies
+  //
+  // note: a worker that stays idle gives back the free memory of its context once, with the lock released. what comes
+  //       meanwhile is found by is_woken_up before the second wait.
+  template <stats_t Stats>
+  template <typename P>
+  void
+  worker_pool_impl<Stats>::core_impl::worker_impl::wait_while_idle (std::unique_lock<std::mutex> &ulock, P is_woken_up)
+  {
+    const std::chrono::seconds trim_after (5);	// not between the requests of a busy session
+    wait_seconds idle_timeout = m_persistent ? wait_seconds () : m_parent_core->get_parent_pool ()->get_idle_timeout ();
+
+    if (idle_timeout.m_infinite || idle_timeout.m_duration > trim_after)
+      {
+	if (condvar_wait (m_task_cv, ulock, wait_seconds (trim_after), is_woken_up))
+	  {
+	    return;
+	  }
+
+	ulock.unlock ();
+	m_parent_core->get_entry_manager ().trim_idle_context (*m_context_p);
+	ulock.lock ();
+
+	idle_timeout.m_duration -= trim_after;	// of no meaning when infinite
+      }
+    condvar_wait (m_task_cv, ulock, idle_timeout, is_woken_up);
+  }
+
   template <stats_t Stats>
   bool
   worker_pool_impl<Stats>::core_impl::worker_impl::get_new_task (void)
@@ -1986,18 +2018,7 @@ namespace cubthread
 	ulock.lock ();
 	if (!m_wrapped_task.has_value () && !m_stop)
 	  {
-	    if (m_persistent)
-	      {
-		// wait until a task is received or stopped
-		condvar_wait (m_task_cv, ulock, cubthread::wait_seconds (),
-			      [this] () -> bool { return m_wrapped_task.has_value () || m_stop; });
-	      }
-	    else
-	      {
-		// or time out
-		condvar_wait (m_task_cv, ulock, m_parent_core->get_parent_pool ()->get_idle_timeout (),
-			      [this] () -> bool { return m_wrapped_task.has_value () || m_stop; });
-	      }
+	    wait_while_idle (ulock, [this] () -> bool { return m_wrapped_task.has_value () || m_stop; });
 	  }
 	else
 	  {
