@@ -39,6 +39,7 @@ namespace cubpl
     , m_is_oid_included (oid_included)
     , m_is_opened (false)
     , m_ends_query_unopened (false)
+    , m_scan_thread (nullptr)
     , m_fetch_count (1000) // FIXME: change the fixed value, 1000
     , m_query_entry_no (0)
   {
@@ -80,6 +81,7 @@ namespace cubpl
 	if (reset () == NO_ERROR && qfile_open_list_scan (m_query_entry->list_id, &m_scan_id) == NO_ERROR)
 	  {
 	    m_is_opened = true;
+	    m_scan_thread = thread_get_thread_entry_info ();
 	  }
       }
     return m_is_opened ? NO_ERROR : ER_FAILED;
@@ -248,13 +250,36 @@ namespace cubpl
 	m_thread = thread_p;
       }
 
-    if (m_is_opened)
-      {
-	close ();
-      }
+    /* the new owner reads the query from the first row (an SP receives a cursor a function returned) */
+    close_scan ();
 
     // change owner thread
     m_thread = thread_p;
+  }
+
+  /*
+   * close_scan () - close only the scan, which belongs to the thread that opened it, and keep the query: the next
+   *		     fetch opens a scan again and reads from the first row, as a client does. The query is the cursor's
+   *		     still, and close () ends it, when the cursor is destroyed at the latest.
+   */
+  void
+  query_cursor::close_scan ()
+  {
+    if (!m_is_opened)
+      {
+	return;
+      }
+
+    cubthread::entry *thread_p = thread_get_thread_entry_info ();
+    if (thread_p != m_scan_thread)
+      {
+	/* the copy of the list in the scan was counted in m_qlist_count of the thread that opened the scan, and
+	 * closing the scan uncounts it on this thread: count it here, for the assertion in qexec_execute_query () */
+	qfile_update_qlist_count (thread_p, &m_scan_id.list_id, 1);
+      }
+    qfile_close_scan (m_thread, &m_scan_id);
+    m_is_opened = false;
+    m_ends_query_unopened = true;
   }
 
   cubthread::entry *

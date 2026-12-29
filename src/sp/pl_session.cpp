@@ -710,8 +710,9 @@ namespace cubpl
    *   query_id(in):
    *   sid(in): the stack of the function
    *
-   * Note: a calling SP may receive the cursor later (execution_stack::get_cursor ()). The client, which called the
-   *	   outermost function, reads the query itself, and no SP receives the cursor any more: it is destroyed.
+   * Note: a calling SP may receive the cursor later (execution_stack::get_cursor ()), and reads it from the first
+   *	   row. The client, which called the outermost function, reads the query itself, and no SP receives the cursor
+   *	   any more: it is destroyed.
    */
   void
   session::return_cursor (cubthread::entry *thread_p, QUERY_ID query_id, PL_STACK_ID sid)
@@ -725,6 +726,14 @@ namespace cubpl
     if (!is_outermost)
       {
 	add_session_cursor (thread_p, query_id);
+
+	/* the scan holds a page, which the end of the request of the function must not find fixed */
+	std::lock_guard<std::mutex> lock (m_mutex_cursor);
+	auto search = m_cursor_map.find (query_id);
+	if (search != m_cursor_map.end ())
+	  {
+	    search->second->close_scan ();
+	  }
 	return;
       }
 

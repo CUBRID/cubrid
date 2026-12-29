@@ -168,7 +168,16 @@ namespace cubpl
     if (sess)
       {
 	cursor = sess->get_cursor (m_thread_p, query_id);
-	if (cursor == nullptr)
+	if (cursor != nullptr)
+	  {
+	    if (sess->is_session_cursor (query_id))
+	      {
+		// a function returned the cursor, which stays in the map: add it to the clearing list of the receiver
+		sess->remove_session_cursor (m_thread_p, query_id);
+		m_stack_cursor_id.insert (query_id);
+	      }
+	  }
+	else
 	  {
 	    if (sess->is_session_cursor (query_id))
 	      {
