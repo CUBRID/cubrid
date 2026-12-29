@@ -2232,6 +2232,11 @@ apply_tailoring_rule_identity (UCA_COLL_KEY * key, UCA_COLL_KEY * ref_key)
   /* Make sure the reference is represented in DUCET. */
   assert (ce_list_ref_key->num > 0);
 
+  if (ce_list_key == ce_list_ref_key)
+    {
+      goto exit;
+    }
+
   current_weight = GET_UCA_WEIGHT (ce_list_key, 0, 0);
   if (current_weight != GET_UCA_WEIGHT (ce_list_ref_key, 0, 0))
     {
@@ -2242,7 +2247,6 @@ apply_tailoring_rule_identity (UCA_COLL_KEY * key, UCA_COLL_KEY * ref_key)
 	}
     }
 
-  assert (ce_list_key != ce_list_ref_key);
   set_ce_list (ce_list_key, ce_list_ref_key);
 
 exit:
