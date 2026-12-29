@@ -6787,8 +6787,8 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
   /* Records of the recovered blocks may belong to files dropped while vacuum was disabled. Do not look for them only
    * from the oldest recovered block on: a rolled-back create can have its undo record several blocks before its first
    * MVCC op record (the index load is logged between the two).
-   * If the oldest page is after an MVCC op record that was just read, an archive that vacuum needs is lost, but its
-   * pages are still in the active log. */
+   * If the oldest page is after an MVCC op record that was just read, an archive that vacuum needs is lost, and the
+   * record came from the active log. Do not skip any page then. */
   first_pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.get_last_blockid () + 1);
   if (oldest_log_pageid <= oldest_op_pageid)
     {
@@ -6812,7 +6812,7 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 
   if (vacuum_is_empty () && data.blockid - 1 > vacuum_Data.get_last_blockid ())
     {
-      /* the blocks before the oldest recovered one have no MVCC op: do not ask to keep their log, see above */
+      /* the blocks before the oldest recovered one have nothing left to vacuum: do not ask to keep their log */
       vacuum_Data.set_last_blockid (data.blockid - 1);
     }
 
