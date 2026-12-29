@@ -23,7 +23,7 @@
 #ifndef _LOG_LSA_HPP_
 #define _LOG_LSA_HPP_
 
-#if !defined (SERVER_MODE) && !defined (SA_MODE) && !defined (CS_MODE)
+#if !defined (SERVER_MODE) && !defined (SA_MODE)
 #define Wrong module
 #endif
 

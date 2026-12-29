@@ -1,0 +1,2 @@
+delete from [dba.tN] where [a] = N and [b] = 'a' limit N;
+delete from [dba.tN] where [a] = N and [b] = 'b' limit N;

@@ -31,8 +31,17 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined (SERVER_MODE)
+#include "log_applier.h"	/* la_applyinfo_out */
+#endif /* SERVER_MODE */
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (SERVER_MODE)
+/* what applyinfo prints goes to the tool the server runs it for */
+#define printf(...) fprintf (la_applyinfo_out (), __VA_ARGS__)
+#endif /* SERVER_MODE */
 
 #define LA_STAT_QUERY_BUF_SIZE 2048
 

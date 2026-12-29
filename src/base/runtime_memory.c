@@ -200,6 +200,7 @@ struct alignas (64) rtmem_heap
   uint64_t seen_reclaim_epoch;
   uint32_t stripe;		/* fixed counter stripe assigned at heap creation for this thread */
   uint8_t warm_extent;		/* 1 when the sole 64 KiB extent is kept idle and counted in freeable */
+  uint8_t long_lived;		/* 1 for a heap of rtmem_heap_create_long_lived () */
   /* Segregated freelist immediately follows cache line 0 (dv is at offset 8 inside fl). */
   rtmem_freelist_t fl;
 #if !defined (NDEBUG)
@@ -492,18 +493,24 @@ rtmem_tid_from_heap (const rtmem_heap_t * heap)
 /*
  * rtmem_heap_is_long_lived () - whether the heap is one that no end of a request clears (rtmem_heap_create_long_lived ())
  *
- * Note: The server has none, and what they need is compiled out of it.
+ * Note: In the server it is the workspace of a client session. One thread at a time uses it, the one that has the session
+ *       active, but not always the same one: rtmem_heap_take_over (), rtmem_heap_let_go ().
  */
 static inline bool
 rtmem_heap_is_long_lived (const rtmem_heap_t * heap)
 {
-#if defined (SERVER_MODE)
-  (void) heap;
-  return false;
-#else
-  return heap->retain_bytes != 0;
-#endif
+  return heap->long_lived != 0;
 }
+
+#if !defined (NDEBUG)
+/* whether this thread may use the extent. Those of a long-lived heap follow the owner of the heap */
+static inline bool
+rtmem_extent_is_mine (const rtmem_extent_meta_t * meta)
+{
+  const rtmem_heap_t *heap = meta->owner_heap;
+  return ((heap != NULL && rtmem_heap_is_long_lived (heap)) ? heap->owner_tid : meta->owner_tid) == rtmem_self_tid ();
+}
+#endif
 
 static inline size_t
 rtmem_align_up (size_t n, size_t align)
@@ -3947,13 +3954,13 @@ rtmem_heap_create (void)
   return (UINTPTR) heap;
 }
 
-#if !defined (SERVER_MODE)
 /*
  * rtmem_heap_create_long_lived () - a heap that no end of a request clears: the workspace of a client
  *
  * Note: It reuses freed chunks first (rtmem_fl_alloc_reuse ()), keeps one empty extent and gives the others back to the
  *       segments (rtmem_heap_empty_extent ()), and gives to the OS what is free over retain_bytes when a large block is
  *       freed (rtmem_free_large ()) and at the end of a statement (rtmem_heap_trim_long_lived ()).
+ *       No account is bound to it: what it holds counts for the server, not for a statement.
  */
 UINTPTR
 rtmem_heap_create_long_lived (void)
@@ -3962,6 +3969,7 @@ rtmem_heap_create_long_lived (void)
   if (heap_id > RTMEM_SYS_MALLOC_ID)
     {
       ((rtmem_heap_t *) heap_id)->retain_bytes = RTMEM_RETAIN_CAP;
+      ((rtmem_heap_t *) heap_id)->long_lived = 1;
     }
   return heap_id;
 }
@@ -3986,7 +3994,60 @@ rtmem_heap_trim_long_lived (UINTPTR heap_id)
 			   rtmem_heap_stripe (heap));
     }
 }
-#endif /* !SERVER_MODE */
+
+/*
+ * rtmem_heap_take_over () - this thread is the one that uses the long-lived heap from now on
+ *
+ * Note: The caller keeps the other threads off (the bracket of a client session). Only the debug build knows the owner:
+ *       a use by a thread that did not take the heap over is an assertion.
+ */
+void
+rtmem_heap_take_over (UINTPTR heap_id)
+{
+#if !defined (NDEBUG)
+  if (heap_id > RTMEM_SYS_MALLOC_ID)
+    {
+      rtmem_heap_t *heap = (rtmem_heap_t *) heap_id;
+      assert (rtmem_heap_is_long_lived (heap) && heap->owner_tid == 0);
+      heap->owner_tid = rtmem_self_tid ();
+    }
+#else
+  (void) heap_id;
+#endif
+}
+
+/*
+ * rtmem_heap_let_go () - this thread is done with the long-lived heap it took over or created
+ */
+void
+rtmem_heap_let_go (UINTPTR heap_id)
+{
+#if !defined (NDEBUG)
+  if (heap_id > RTMEM_SYS_MALLOC_ID)
+    {
+      rtmem_heap_t *heap = (rtmem_heap_t *) heap_id;
+      /* 0: created, and nothing was allocated from it yet */
+      assert (rtmem_heap_is_long_lived (heap) && (heap->owner_tid == 0 || heap->owner_tid == rtmem_self_tid ()));
+      heap->owner_tid = 0;
+    }
+#else
+  (void) heap_id;
+#endif
+}
+
+/*
+ * rtmem_heap_get_held_bytes () - the bytes a thread heap or a long-lived heap has from the OS and counts
+ */
+size_t
+rtmem_heap_get_held_bytes (UINTPTR heap_id)
+{
+  if (heap_id <= RTMEM_SYS_MALLOC_ID || (heap_id & RTMEM_QCTX_TAG_BIT) != 0)
+    {
+      return 0;
+    }
+  const rtmem_heap_t *heap = (const rtmem_heap_t *) heap_id;
+  return heap->untunable_bytes + heap->freeable_bytes;
+}
 
 static inline void
 rtmem_heap_activate_warm_extent (rtmem_heap_t * heap)
@@ -6175,7 +6236,7 @@ static inline void
 rtmem_free_thread_local (rtmem_extent_meta_t * meta, void *ptr)
 {
   rtmem_heap_t *heap = meta->owner_heap;
-  assert (heap != NULL && meta->owner_tid == rtmem_self_tid () && heap->owner_tid == rtmem_self_tid ());
+  assert (heap != NULL && rtmem_extent_is_mine (meta) && heap->owner_tid == rtmem_self_tid ());
 
   if (__builtin_expect (rtmem_heap_free_chunk (heap, ptr), 0))
     {
@@ -6334,7 +6395,7 @@ rtmem_free_slow (UINTPTR heap_id, void *ptr)
     }
 #endif /* !CS_MODE */
 
-  assert (meta->heap_kind == RTMEM_KIND_LARGE && meta->owner_heap != NULL && meta->owner_tid == rtmem_self_tid ());
+  assert (meta->heap_kind == RTMEM_KIND_LARGE && meta->owner_heap != NULL && rtmem_extent_is_mine (meta));
   rtmem_free_large (meta, meta->owner_heap, false);
   return true;
 }
@@ -6372,7 +6433,7 @@ rtmem_free (UINTPTR heap_id, void *ptr)
 	  assert (heap->extents_head != NULL && heap->extents_head->heap_kind == RTMEM_KIND_THREAD_LOCAL
 		  && heap->extents_head->owner_heap == heap
 		  && (char *) heap->extents_head->base + sizeof (rtmem_chunk_hdr_t) == (char *) heap->first_ext_lo
-		  && heap->extents_head->owner_tid == rtmem_self_tid () && heap->owner_tid == rtmem_self_tid ());
+		  && rtmem_extent_is_mine (heap->extents_head) && heap->owner_tid == rtmem_self_tid ());
 	  if (__builtin_expect (rtmem_heap_free_chunk (heap, ptr), 0))
 	    {
 	      rtmem_heap_empty_extent (heap, heap->extents_head);

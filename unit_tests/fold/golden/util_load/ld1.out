@@ -1,0 +1,12 @@
+Start schema loading.
+Total N statements executed.
+Schema loading from OUT/ld/sch finished.
+Statistics for Catalog classes have been updated.
+Start object loading.
+Total N object(s) inserted, N object(s) failed.
+Start index loading.
+Total N statements executed.
+Index loading from OUT/ld/idx finished.
+Start trigger loading.
+Total N statements executed.
+Trigger loading from OUT/ld/trg finished.

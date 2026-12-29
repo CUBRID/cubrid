@@ -81,6 +81,17 @@ extern SESSION_PARAM *session_get_session_parameter (THREAD_ENTRY * thread_p, PA
 extern int session_set_pl_session_parameter (THREAD_ENTRY * thread_p, PARAM_ID id);
 extern int session_state_increase_ref_count (THREAD_ENTRY * thread_p, struct session_state *state_p);
 extern int session_state_decrease_ref_count (THREAD_ENTRY * thread_p, struct session_state *state_p);
+class client_session_context;
+extern int session_adopt_client_context (THREAD_ENTRY * thread_p, client_session_context * csc);
+extern int session_claim_kept_context (THREAD_ENTRY * thread_p, const SESSION_ID id, const char *server_key,
+				       const char *secret, client_session_context ** csc);
+extern void session_rekeep_client_context (THREAD_ENTRY * thread_p);
+extern void session_drop_client_context_begin (THREAD_ENTRY * thread_p);
+#if defined (SERVER_MODE)
+extern bool session_server_memory_refuses (int *used_mb, int *limit_mb);
+#endif
+extern bool session_drop_client_context_end (THREAD_ENTRY * thread_p, const SESSION_ID id,
+					     client_session_context * csc);
 #endif
 extern int session_get_trace_stats (THREAD_ENTRY * thread_p, DB_VALUE * result);
 extern int session_set_trace_stats (THREAD_ENTRY * thread_p, char *scan_stats, int format);

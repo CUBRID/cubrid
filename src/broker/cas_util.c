@@ -50,6 +50,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 char *
 ut_uchar2ipstr (unsigned char *ip_addr)
 {

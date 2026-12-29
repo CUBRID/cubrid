@@ -1,0 +1,16 @@
+# logins as DBA, as a user and with a wrong password (test_fold_cmdep.cpp)
+@cm_tsDBMTUserLogin
+targetid	t1
+dbname	@DB@
+dbuser	dba
+dbpasswd
+@cm_tsDBMTUserLogin
+targetid	t2
+dbname	@DB@
+dbuser	u1
+dbpasswd	p1
+@cm_tsDBMTUserLogin
+targetid	t3
+dbname	@DB@
+dbuser	u1
+dbpasswd	wrong

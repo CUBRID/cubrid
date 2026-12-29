@@ -1,0 +1,1 @@
+Transaction ID should be entered in N seconds. The timeout can be adjusted through the 'flashback_timeout' setting in 'cubrid.conf'

@@ -41,6 +41,8 @@
 #include "virtual_object.h"
 #include "dbtype.h"
 #include "boot.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define MAX_STACK_OBJECTS 500
 
@@ -166,8 +168,8 @@ typedef struct mq_cte_ref_info
   bool is_removable;		/* cleared when the select list of the CTE cannot be removed */
 } MQ_CTE_REF_INFO;
 
-static unsigned int top_cycle = 0;
-static DB_OBJECT *cycle_buffer[MAX_CYCLE];
+static CSQL_PARSER_TLS unsigned int top_cycle = 0;
+static CSQL_PARSER_TLS DB_OBJECT *cycle_buffer[MAX_CYCLE];
 
 
 
@@ -9088,7 +9090,7 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
   info.select_stack = pt_pointer_stack_push (parser, NULL, derived);
 
   /* set derived range variable */
-  range = parser_copy_tree (parser, info.from->info.spec.range_var);
+  range = (info.from != NULL) ? parser_copy_tree (parser, info.from->info.spec.range_var) : pt_name (parser, "av9088");
   if (range == NULL)
     {
       PT_INTERNAL_ERROR (parser, "parser_copy_tree");

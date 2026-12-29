@@ -54,7 +54,7 @@ enum logwr_mode
 typedef enum logwr_mode LOGWR_MODE;
 #define LOGWR_COPY_FROM_FIRST_PHY_PAGE_MASK	(0x80000000)
 
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
 enum logwr_action
 {
   LOGWR_ACTION_NONE = 0x00,
@@ -120,14 +120,16 @@ struct logwr_global
 	(LOGWR_AT_NEXT_ARCHIVE_PAGE_ID(append_pageid) \
 	 && (logwr_Gl.hdr.eof_lsa.load ().pageid < (append_pageid)))
 
+#if !defined(SERVER_MODE)
 extern LOGWR_GLOBAL logwr_Gl;
+#endif /* !SERVER_MODE */
 extern void logwr_flush_header_page (void);
 extern int logwr_write_log_pages (void);
 extern int logwr_set_hdr_and_flush_info (void);
 #if !defined(WINDOWS)
 extern int logwr_copy_log_header_check (const char *db_name, bool verbose, LOG_LSA * master_eof_lsa);
 #endif /* !WINDOWS */
-#else /* !CS_MODE = SERVER_MODE || SA_MODE */
+#endif /* SERVER_MODE */
 enum logwr_status
 {
   LOGWR_STATUS_WAIT,
@@ -193,7 +195,6 @@ struct logwr_info
   }
   // *INDENT-ON*
 };
-#endif /* !CS_MODE = SERVER_MODE || SA_MODE */
 
 extern bool logwr_force_shutdown (void);
 extern int logwr_copy_log_file (const char *db_name, const char *log_path, int mode, INT64 start_page_id);
@@ -210,14 +211,4 @@ extern LOG_PAGEID logwr_get_min_copied_fpageid (void);
 
 #endif /* SERVER_MODE */
 
-#if defined(CS_MODE)
-extern void logwr_dump_json_string_value (FILE * out, const char *str);
-extern void logwr_dump_json_pointer_value (FILE * out, const void *ptr);
-extern void logwr_dump_logwr_gl (FILE * out);
-extern void logwr_dump_log_lsa (FILE * out, const LOG_LSA * lsa, int indent);
-extern void logwr_dump_log_header (FILE * out, const LOG_HEADER * log_hdr, int indent);
-extern void logwr_dump_log_arv_header (FILE * out, const LOG_ARV_HEADER * log_arv_hdr, int indent);
-extern void logwr_dump_log_page_hdr (FILE * out, const LOG_HDRPAGE * log_page_hdr, int indent);
-extern void logwr_dump_logwr_gl_topfields (FILE * out, int indent);
-#endif /* CS_MODE */
 #endif /* _LOG_WRITER_HEADER_ */

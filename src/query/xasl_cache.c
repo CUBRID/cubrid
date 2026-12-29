@@ -2088,7 +2088,11 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
   sql_hash_text_len = strlen (context->sql_hash_text) + 1;
   if (context->sql_user_text != NULL)
     {
-      sql_user_text_len = strlen (context->sql_user_text) + 1;
+      /* The in-process compiler supplies a slice of its statement buffer.
+       * Legacy wire requests carry a terminated slice and leave the length unset. */
+      sql_user_text_len = (context->sql_user_text_len > 0
+			   ? strnlen (context->sql_user_text, context->sql_user_text_len)
+			   : strlen (context->sql_user_text)) + 1;
     }
   if (context->sql_plan_text != NULL)
     {
@@ -2108,7 +2112,8 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 
   if (sql_user_text_len > 0)
     {
-      memcpy (strbuf, context->sql_user_text, sql_user_text_len);
+      memcpy (strbuf, context->sql_user_text, sql_user_text_len - 1);
+      strbuf[sql_user_text_len - 1] = '\0';
       sql_user_text = strbuf;
       strbuf += sql_user_text_len;
     }

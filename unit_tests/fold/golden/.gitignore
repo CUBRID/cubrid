@@ -1,0 +1,2 @@
+# the tools' standard output, kept as golden files (the repository ignores *.out)
+!*.out

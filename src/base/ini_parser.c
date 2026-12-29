@@ -27,6 +27,11 @@
 #include "ini_parser.h"
 #include "chartype.h"
 #include "error_manager.h"
+#if defined (SERVER_MODE)
+/* a bad line of the files a thin command tool's utility reads again goes to the tool */
+#define UTIL_SERVER_TOOL_STREAMS
+#include "utility.h"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 

@@ -84,10 +84,12 @@ struct la_apply_stat
   LA_WORKER_STAT workers[LA_MAX_WORKER_COUNT];
 };
 
+#if !defined (SERVER_MODE)
 extern LA_APPLY_STAT la_Apply_stat;
 extern LA_WORKER_LIVE la_Worker_live[LA_MAX_WORKER_COUNT];
 /* Guards la_Worker_live[].applying together with the concurrency fields of la_Apply_stat. */
 extern pthread_mutex_t la_Worker_live_lock;
+#endif /* !SERVER_MODE */
 
 /* Sequence of one la_Worker_live entry. Only the entry's own worker writes the entry: it makes the sequence odd,
  * writes, and makes it even again, so it takes no lock per task. A reader copies the entry and keeps the copy only
@@ -96,14 +98,38 @@ struct alignas (64) la_worker_live_seq
 {
   std::atomic<UINT64> seq;
 };
+#if !defined (SERVER_MODE)
 extern struct la_worker_live_seq la_Worker_live_seq[LA_MAX_WORKER_COUNT];
+#endif /* !SERVER_MODE */
 
 extern void la_stat_copy_worker_live (int worker_idx, LA_WORKER_LIVE *copy);
 
 /* Guards the counters the coordinator adds to as it reads, dispatches and retires tasks (la_Apply_stat, except the
  * concurrency fields under la_Worker_live_lock and the stored_* fields of the statistics store). The apply info
  * thread copies them under it to store the statistics rows while the coordinator keeps counting. */
+#if !defined (SERVER_MODE)
 extern pthread_mutex_t la_Apply_stat_lock;
+#else /* !SERVER_MODE */
+#include "log_applier_run.hpp"
+
+/* the statistics of the run of the applier the calling thread works for (log_applier_run.hpp) */
+// *INDENT-OFF*
+struct la_stat_run_part
+{
+  LA_APPLY_STAT la_Apply_stat {};
+  LA_WORKER_LIVE la_Worker_live[LA_MAX_WORKER_COUNT] {};
+  pthread_mutex_t la_Worker_live_lock = PTHREAD_MUTEX_INITIALIZER;
+  struct la_worker_live_seq la_Worker_live_seq[LA_MAX_WORKER_COUNT] {};
+  pthread_mutex_t la_Apply_stat_lock = PTHREAD_MUTEX_INITIALIZER;
+};
+// *INDENT-ON*
+#define LA_STAT_PART LA_RUN_PART (la_stat_run_part, LA_RUN_STAT)
+#define la_Apply_stat (LA_STAT_PART.la_Apply_stat)
+#define la_Worker_live (LA_STAT_PART.la_Worker_live)
+#define la_Worker_live_lock (LA_STAT_PART.la_Worker_live_lock)
+#define la_Worker_live_seq (LA_STAT_PART.la_Worker_live_seq)
+#define la_Apply_stat_lock (LA_STAT_PART.la_Apply_stat_lock)
+#endif /* SERVER_MODE */
 
 extern void la_stat_account_concurrency (UINT64 now_ns);
 

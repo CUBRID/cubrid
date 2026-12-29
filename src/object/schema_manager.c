@@ -92,37 +92,7 @@
 #define SM_DROP_CLASS_MOP_SAVEPOINT_NAME "dELETEcLASSmOP"
 #define SM_TRUNCATE_SAVEPOINT_NAME "SmtRUnCATE"
 
-/*
- * SCHEMA_DEFINITION
- *
- * description:
- *    Maintains information about an SQL schema.
- */
-
-/*
-   NOTE: This is simple-minded implementation for now since we don't yet
-         support CREATE SCHEMA, SET SCHEMA, and associated statements.
- */
-
-typedef struct schema_def
-{
-
-  /* This is the default qualifier for class/vclass names */
-  char name[DB_MAX_SCHEMA_LENGTH * INTL_UTF8_MAX_CHAR_SIZE + 4];
-
-  /* The only user who can delete this schema. */
-  /* But, note that entry level doesn't support DROP SCHEMA anyway */
-  MOP owner;
-
-  /* The next three items are currently not used at all. They are simply a reminder of future TODOs. Although entry
-   * level SQL leaves out many schema management functions, entry level SQL does include specification of tables,
-   * views, and grants as part of CREATE SCHEMA statements. */
-
-  void *tables;			/* unused dummy */
-  void *views;			/* unused dummy */
-  void *grants;			/* unused dummy */
-
-} SCHEMA_DEF;
+/* SCHEMA_DEF lives in schema_manager.h: the folded server keeps one per session */
 
 /*
  * Current_schema
@@ -135,7 +105,15 @@ typedef struct schema_def
  *    currently is called only from AU_SET_USER
  */
 
+#if defined (SERVER_MODE)
+/* the session's sm_context (schema_manager.h) */
+#define Current_Schema (csc_sm ()->current_schema)
+#define sm_Descriptors (csc_sm ()->descriptors)
+#define local_schema_version (csc_sm ()->local_schema_version)
+#define global_schema_version (csc_sm ()->global_schema_version)
+#else
 static CUB_THREAD_LOCAL SCHEMA_DEF Current_Schema = { {'\0'}, NULL, NULL, NULL, NULL };
+#endif
 
 #define WC_PERIOD L'.'
 
@@ -234,6 +212,10 @@ static const char *method_file_extension = ".o";
 #include <nlist.h>
 #endif /* !WINDOWS */
 
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 const char TEXT_CONSTRAINT_PREFIX[] = "#text_";
 #endif /* ENABLE_UNUSED_FUNCTION */
@@ -245,28 +227,32 @@ const char TEXT_CONSTRAINT_PREFIX[] = "#text_";
  *    doubly linked list for faster removal.
 */
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL SM_DESCRIPTOR *sm_Descriptors = NULL;
+#endif
 
 /* ROOT_CLASS GLOBALS */
 /* Global root class structure */
 CUB_THREAD_LOCAL ROOT_CLASS sm_Root_class;
 
 /* Global MOP for the root class object.  Used by the locator */
+#if !defined (SERVER_MODE)
 CUB_THREAD_LOCAL MOP sm_Root_class_mop = NULL;
+#endif
 
 /* Name of the root class */
 const char *sm_Root_class_name = ROOTCLASS_NAME;
 
 /* Heap file identifier for the root class */
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-CUB_THREAD_LOCAL HFID *sm_Root_class_hfid = NULL;
-#else
 HFID *sm_Root_class_hfid = &sm_Root_class.header.ch_heap;
-#endif
 
 
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL unsigned int local_schema_version = 0;
+#endif
+#if !defined (SERVER_MODE)
 static CUB_THREAD_LOCAL unsigned int global_schema_version = 0;
+#endif
 
 static int domain_search (MOP dclass_mop, MOP class_mop);
 static int annotate_method_files (MOP classmop, SM_CLASS * class_);
@@ -1099,9 +1085,9 @@ sm_build_function_nlist (METHOD_LINK * links, struct nlist **nlist_p)
 	    {
 	      /* mangle the name as appropriate, sun wants prepended '_', ibm doesn't */
 #if defined(sun) && !defined(SOLARIS)
-	      sprintf (fname, "_%s", ml->method->signatures->function_name);
+	      snprintf (fname, sizeof (fname), "_%s", ml->method->signatures->function_name);
 #else /* sun && !SOLARIS */
-	      sprintf (fname, "%s", ml->method->signatures->function_name);
+	      snprintf (fname, sizeof (fname), "%s", ml->method->signatures->function_name);
 #endif /* sun && !SOLARIS */
 	      /* see if it is already in the nlist array */
 	      for (i = 0; i < index && ml->namelist_index == -1; i++)
@@ -1564,6 +1550,14 @@ sm_dynamic_link_class (SM_CLASS * class_, METHOD_LINK * links)
     {
       return error;
     }
+
+#if defined (SERVER_MODE)
+  /* user-defined native C methods are not supported in the server: a loaded library would run with the server's
+   * threads, statics, exit/abort and heap. Built-in (static) methods and Java and PL/CSQL routines are not linked
+   * here */
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_DYNAMIC_LINK_PROBLEMS, 0);
+  return ER_SM_DYNAMIC_LINK_PROBLEMS;
+#endif
 
   files = class_->method_files;
   nfiles = ws_list_length ((DB_LIST *) files);
@@ -2030,6 +2024,18 @@ sm_get_method_source_file (MOP obj, const char *name)
  *   rootclass_hfid(in): heap file of root class
  */
 
+static void
+sm_init_root_class (const HFID * rootclass_hfid)
+{
+  OID_SET_NULL (&(sm_Root_class.header.ch_rep_dir));	/* is dummy */
+
+  sm_Root_class.header.ch_heap.vfid.volid = rootclass_hfid->vfid.volid;
+  sm_Root_class.header.ch_heap.vfid.fileid = rootclass_hfid->vfid.fileid;
+  sm_Root_class.header.ch_heap.hpgid = rootclass_hfid->hpgid;
+
+  sm_Root_class_hfid = &sm_Root_class.header.ch_heap;
+}
+
 void
 sm_init (OID * rootclass_oid, HFID * rootclass_hfid, bool is_sub)
 {
@@ -2040,13 +2046,13 @@ sm_init (OID * rootclass_oid, HFID * rootclass_hfid, bool is_sub)
       COPY_OID (oid_Root_class_oid, ws_oid (sm_Root_class_mop));
     }
 
-  OID_SET_NULL (&(sm_Root_class.header.ch_rep_dir));	/* is dummy */
-
-  sm_Root_class.header.ch_heap.vfid.volid = rootclass_hfid->vfid.volid;
-  sm_Root_class.header.ch_heap.vfid.fileid = rootclass_hfid->vfid.fileid;
-  sm_Root_class.header.ch_heap.hpgid = rootclass_hfid->hpgid;
-
-  sm_Root_class_hfid = &sm_Root_class.header.ch_heap;
+#if defined (SERVER_MODE)
+  /* the root class is process state, the same for every session: the first session's boot writes it */
+  static bool root_class_initialized = (sm_init_root_class (rootclass_hfid), true);
+  (void) root_class_initialized;
+#else
+  sm_init_root_class (rootclass_hfid);
+#endif
 
   sm_Descriptors = NULL;
 }
@@ -2211,7 +2217,13 @@ sm_downcase_name (const char *name, char *buf, int buf_size)
       return NULL;
     }
 
-  assert (intl_identifier_lower_string_size (name) < buf_size);
+  /* a name read from the catalog or given by a client may be longer than any identifier; it names nothing */
+  if (intl_identifier_lower_string_size (name) >= buf_size)
+    {
+      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      buf[0] = '\0';
+      return NULL;
+    }
   intl_identifier_lower (name, buf);
 
   return buf;
@@ -2249,9 +2261,6 @@ sm_user_specified_name (const char *name, char *buf, int buf_size)
   /* If the name is already a user-specified name or a system class name, do not recreate it. */
   if (dot != NULL)
     {
-      assert (STATIC_CAST (int, dot - name) < SM_MAX_USER_LENGTH);
-      assert (strlen (dot + 1) < SM_MAX_IDENTIFIER_LENGTH - SM_MAX_USER_LENGTH);
-
       /*
        * e.g.   name: user_name.object_name
        *      return: user_name.object_name
@@ -2263,8 +2272,6 @@ sm_user_specified_name (const char *name, char *buf, int buf_size)
    * In this case, return only the object name without raising an error. And expect that the object is not found */
   if (strlen (name) >= SM_MAX_IDENTIFIER_LENGTH - SM_MAX_USER_LENGTH)
     {
-      assert (strlen (name) < SM_MAX_IDENTIFIER_LENGTH);
-
       /*
        * e.g.   name: object_name (exceeds)
        *      return: object_name (exceeds)
@@ -2340,9 +2347,6 @@ sm_user_specified_name_for_serial (const char *name, char *buf, int buf_size)
        * even if the exception rule is used. */
       assert (strchr (dot + 1, '.') == NULL);
 
-      assert (STATIC_CAST (int, dot - name) < SM_MAX_USER_LENGTH);
-      assert (strlen (dot + 1) < DB_MAX_SERIAL_NAME_LENGTH);
-
       /*
        * e.g.   name: user_name.object_name
        *      return: user_name.object_name
@@ -2354,8 +2358,6 @@ sm_user_specified_name_for_serial (const char *name, char *buf, int buf_size)
    * In this case, return only the object name without raising an error. And expect that the object is not found */
   if (strlen (name) >= DB_MAX_SERIAL_NAME_LENGTH)
     {
-      assert (strlen (name) < SM_MAX_IDENTIFIER_LENGTH);
-
       /*
        * e.g.   name: object_name (exceeds)
        *      return: object_name (exceeds)
@@ -5580,7 +5582,10 @@ sm_find_class_with_purpose (const char *name, bool for_update)
       return NULL;
     }
 
-  sm_user_specified_name (name, realname, SM_MAX_IDENTIFIER_LENGTH);
+  if (sm_user_specified_name (name, realname, SM_MAX_IDENTIFIER_LENGTH) == NULL)
+    {
+      return NULL;
+    }
 
   class_mop = locator_find_class_with_purpose (realname, for_update);
   if (class_mop)
@@ -5595,7 +5600,10 @@ sm_find_class_with_purpose (const char *name, bool for_update)
       if (synonym_mop)
 	{
 	  char target_name[SM_MAX_IDENTIFIER_LENGTH] = { '\0' };
-	  sm_get_synonym_target_name (synonym_mop, target_name, SM_MAX_IDENTIFIER_LENGTH);
+	  if (sm_get_synonym_target_name (synonym_mop, target_name, SM_MAX_IDENTIFIER_LENGTH) == NULL)
+	    {
+	      return NULL;
+	    }
 	  class_mop = locator_find_class_with_purpose (target_name, for_update);
 	  if (class_mop)
 	    {
@@ -5651,7 +5659,10 @@ sm_find_synonym (const char *name)
       return NULL;
     }
 
-  sm_user_specified_name (name, realname, SM_MAX_IDENTIFIER_LENGTH);
+  if (sm_user_specified_name (name, realname, SM_MAX_IDENTIFIER_LENGTH) == NULL)
+    {
+      return NULL;
+    }
   db_make_string (&value, realname);
 
   AU_SAVE_AND_DISABLE (save);
@@ -5698,18 +5709,26 @@ sm_get_synonym_target_name (MOP synonym, char *buf, int buf_size)
   assert (buf_size > 0);
 
   AU_SAVE_AND_DISABLE (save);
-  db_get (synonym, "target_unique_name", &value);
+  error = db_get (synonym, "target_unique_name", &value);
   AU_RESTORE (save);
+  if (error != NO_ERROR)
+    {
+      return NULL;
+    }
 
   target_name = db_get_string (&value);
   len = db_get_string_size (&value);
-
-  assert (target_name && target_name[0] != '\0');
-  assert (len < buf_size);
-  assert (len < SM_MAX_IDENTIFIER_LENGTH);
+  if (target_name == NULL || len <= 0 || len >= buf_size)
+    {
+      /* "table@server" may be longer than an identifier */
+      ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+      db_value_clear (&value);
+      return NULL;
+    }
 
   memcpy (buf, target_name, len);
   buf[len] = '\0';
+  db_value_clear (&value);
 
   return buf;
 }

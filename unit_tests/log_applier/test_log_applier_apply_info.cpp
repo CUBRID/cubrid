@@ -92,6 +92,16 @@ namespace
   void
   reset (int interval_msecs)
   {
+    /* the coordinator's thread is a session's: its client half */
+    static client_session_context *coordinator = NULL;
+    if (coordinator == NULL)
+      {
+	coordinator = new client_session_context ();
+	csc_activate (coordinator);
+	/* the apply info thread claims an entry (la_run_thread) */
+	CATCH_REQUIRE (cubthread::initialize_thread_entries () == NO_ERROR);
+      }
+
     /* the update binds the database name and the log path in the charset of the database */
     static const int lang_error = lang_init ();
     CATCH_REQUIRE (lang_error == NO_ERROR);
@@ -234,7 +244,8 @@ db_abort_to_savepoint_internal (const char *)
 int
 la_worker_start_session (LA_WORKER_SESSION *session, int)
 {
-  er_init_sub_client_context ();
+  /* la_run_thread_create gave the thread its error context; a session brings its client half */
+  csc_activate (new client_session_context ());
   session->client_context_started = true;
   return NO_ERROR;
 }
@@ -242,7 +253,10 @@ la_worker_start_session (LA_WORKER_SESSION *session, int)
 void
 la_worker_end_session (LA_WORKER_SESSION *)
 {
-  er_final_sub_client_context ();
+  client_session_context *ctx = csc_current ();
+
+  csc_deactivate ();
+  delete ctx;
 }
 
 CATCH_TEST_CASE ("the thread stores again after a commit failed", "[log_applier_apply_info]")

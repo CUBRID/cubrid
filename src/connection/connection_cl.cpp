@@ -74,10 +74,9 @@
 #include "connection_cl.h"
 #include "network_callback_cl.hpp"
 #include "master_util.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
-#if defined (SERVER_MODE)
-#error Does not belong to server module
-#endif /* defined (SERVER_MODE) */
 
 #if defined(HPUX)
 /*
@@ -137,14 +136,8 @@ css_pack_client_type_info (const char *server_name, int server_name_length, int 
 /* the queue anchor for all the connection structures */
 static CSS_CONN_ENTRY *css_Conn_anchor = NULL; // TODO: Let's define it as a member variable of the connection_cl class
 
-#if defined(MULTI_CONN_TO_A_SERVER)
-pthread_mutex_t Conn_anchor_lock = PTHREAD_MUTEX_INITIALIZER;
-#define CS_LOCK()   pthread_mutex_lock(&Conn_anchor_lock)
-#define CS_UnLOCK() pthread_mutex_unlock(&Conn_anchor_lock)
-#else
 #define CS_LOCK()
 #define CS_UnLOCK()
-#endif
 
 /*
  * css_shutdown_conn () -
@@ -622,19 +615,6 @@ begin:
 
       return rc;
     }
-#if defined(CS_MODE)
-  else if (type == ABORT_TYPE)
-    {
-      /*
-       * if the user registered a buffer, we should return the buffer
-       */
-      *buffer_size = ntohl (header.buffer_size);
-      *buffer = css_return_data_buffer (conn, req_id, buffer_size);
-      assert (*buffer_size == 0);
-
-      return SERVER_ABORTED;
-    }
-#endif /* CS_MODE */
   else
     {
       css_queue_unexpected_packet (type, conn, rid, &header, ntohl (header.buffer_size));
@@ -996,28 +976,7 @@ connection_cl::css_connect_to_master_server (int master_port_id, const char *ser
   switch (response)
     {
     case SERVER_ALREADY_EXISTS:
-#if defined(CS_MODE)
-      if (IS_MASTER_CONN_NAME_HA_COPYLOG (server_name))
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_COPYLOG_ALREADY_EXISTS, 1,
-		  GET_REAL_MASTER_CONN_NAME (server_name));
-	}
-      else if (IS_MASTER_CONN_NAME_HA_APPLYLOG (server_name))
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_APPLYLOG_ALREADY_EXISTS, 1,
-		  GET_REAL_MASTER_CONN_NAME (server_name));
-	}
-      else if (IS_MASTER_CONN_NAME_HA_SERVER (server_name))
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_SERVER_ALREADY_EXISTS, 1,
-		  GET_REAL_MASTER_CONN_NAME (server_name));
-	}
-      else
-#endif /* CS_MODE */
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_SERVER_ALREADY_EXISTS, 1, server_name);
-	}
-
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_SERVER_ALREADY_EXISTS, 1, server_name);
       goto fail_end;
 
     case SERVER_REQUEST_ACCEPTED_NEW:
@@ -1313,13 +1272,6 @@ connection_cl::css_does_master_exist (int port_id)
 bool
 connection_cl::css_is_valid_request_id (CSS_CONN_ENTRY *conn, unsigned short request_id)
 {
-#if defined(CS_MODE)
-
-  if (xs_is_in_method_rids (request_id))
-    {
-      return false;
-    }
-#endif /* CS_MODE */
 
   if (css_find_queue_entry (conn->data_queue, request_id) != NULL)
     {

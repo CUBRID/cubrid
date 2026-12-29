@@ -34,9 +34,22 @@
 #include "system_parameter.h"
 
 // hidden functions (suppress -Wmissing-prototypes and -Wimplicit-function-declaration)
-int db_make_db_char (DB_VALUE * value, const INTL_CODESET codeset, const int collation_id, const char *str,
-		     const int size);
-DB_TYPE setobj_type (struct setobj *set);
+/* C linkage — the definitions (db_macro.c, set_object.c) declare these
+ * extern "C" via their headers; this TU now also builds as C++ in SERVER_MODE */
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+  int db_make_db_char (DB_VALUE * value, const INTL_CODESET codeset, const int collation_id, const char *str,
+		       const int size);
+  DB_TYPE setobj_type (struct setobj *set);
+#ifdef __cplusplus
+}
+#endif
 
 #include "numeric_opfunc.h"
 #include "dbtype_function.i"
+#ifdef __cplusplus		/* SA/CS compile this TU as plain C */
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif

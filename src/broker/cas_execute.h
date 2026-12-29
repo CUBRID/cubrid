@@ -30,6 +30,10 @@
 
 extern int ux_check_connection (void);
 extern int ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_err_msg);
+#if defined (SERVER_MODE)
+extern void ux_adopted_identity_record (const char *db_name, const char *db_user, const char *db_passwd);
+extern void ux_adopted_password_forget (void);
+#endif
 extern int ux_database_reconnect (void);
 extern int ux_is_database_connected (void);
 extern void ux_reset_executed (void);
@@ -74,6 +78,8 @@ extern void ux_log_unexecuted_statements (T_SRV_HANDLE * srv_handle, const char 
 extern int ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **argv, T_NET_BUF * net_buf);
 extern void ux_cursor_close (T_SRV_HANDLE * srv_handle);
 extern int ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf);
+extern int ux_change_begin (void);
+extern void ux_change_undo (int error);
 extern int make_bind_value (int num_bind, int argc, void **argv, DB_VALUE ** ret_val, T_NET_BUF * net_buf,
 			    char desired_type, bool typed_null);
 extern int ux_get_attr_type_str (char *class_name, char *attr_name, T_NET_BUF * net_buf, T_REQ_INFO *);

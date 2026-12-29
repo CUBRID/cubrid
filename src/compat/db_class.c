@@ -47,6 +47,9 @@
 #include "parser.h"
 #include "execute_schema.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /* Error signaling macros */
 static int drop_internal (MOP class_, const char *name, SM_NAME_SPACE name_space);
 

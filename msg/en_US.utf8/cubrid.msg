@@ -1637,7 +1637,13 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1473 Vacuum stopped taking new log blocks at block %1$lld: out of memory. Archive logs pile up until the server restarts. Restart it with the TDE key file (_keys) in place; vacuum then processes those blocks.
 
-1474 Last Error
+1474 Session memory %1$dM exceeded APPL_SERVER_MAX_SIZE_HARD_LIMIT %2$dM; the statement was stopped and the transaction was rolled back.
+
+1475 Server memory usage %1$dM has reached max_server_memory_size %2$dM; only DBA connections and statements are accepted.
+
+1476 The statement (hash %1$s) is refused: it ended the server %2$d times. Remove its lines from '%3$s' and restart the server to allow it again.
+
+1477 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

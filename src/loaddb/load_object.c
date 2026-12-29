@@ -58,9 +58,23 @@
 #if defined(WINDOWS)
 #include "porting.h"
 #endif
+#if defined (SERVER_MODE)
+/* what a thin command tool's utility prints here goes to the tool */
+#define UTIL_SERVER_TOOL_STREAMS
+#include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
 #define MIGRATION_CHUNK 4096
-static char migration_buffer[MIGRATION_CHUNK];
+/* in the server the utilities run for thin command tools, each on its session's thread */
+#if defined (SERVER_MODE)
+#define LOAD_OBJECT_TLS thread_local
+#else
+#define LOAD_OBJECT_TLS
+#endif
+
+static LOAD_OBJECT_TLS char migration_buffer[MIGRATION_CHUNK];
 
 static int desc_value_disk_size (DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value);
 static void desc_value_write (OR_BUF * buf, DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value);
@@ -1227,11 +1241,11 @@ desc_disk_to_obj (MOP classop, SM_CLASS * class_, RECDES * record, DESC_OBJ * ob
   return NO_ERROR;
 }
 
-static bool filter_ignore_errors[-ER_LAST_ERROR] = {
+static LOAD_OBJECT_TLS bool filter_ignore_errors[-ER_LAST_ERROR] = {
   false,
 };
 
-static bool filter_ignore_init = false;
+static LOAD_OBJECT_TLS bool filter_ignore_init = false;
 /*
  * init_load_err_filter - init error filter array
  *    return: void
@@ -1265,6 +1279,16 @@ default_clear_err_filter (void)
       filter_ignore_errors[ifrom] = false;
     }
   filter_ignore_errors[-ER_BO_NOTIFY_AUTO_VOLEXT] = false;
+}
+
+/*
+ * er_filter_reset - the next load starts with the default filter, not the error control file of the last one
+ *    return: void
+ */
+void
+er_filter_reset (void)
+{
+  filter_ignore_init = false;
 }
 
 /*

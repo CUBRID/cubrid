@@ -1,0 +1,9 @@
+cleanfiledb: Delete invalid files and reclaim storage space.
+usage: cubrid cleanfiledb [OPTION] database-name
+valid options:
+ -S, --SA-mode stand-alone mode execution
+ -C, --CS-mode client-server mode execution
+ -o, --output-file=FILE redirect output message to FILE; default: none.
+ -l, --list list all files
+ -c, --clean-invalid-file clean invalid files
+ -p, --dba-password=PASS password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given

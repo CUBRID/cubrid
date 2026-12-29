@@ -128,8 +128,23 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
 	  net_exec_log_error (thread_p, &info, error);
 	}
       /* the entry owns the logged texts, so it is unfixed only after */
-      (void) net_exec_log_end (thread_p, &exec_log, &info, m_dbval_count, (char *) dbval_data, &queryinfo_string,
-			       &queryinfo_string_length);
+      {
+	std::vector<DB_VALUE> binds (m_dbval_count);
+	char *ptr = (char *) dbval_data;
+	int bind_count = 0;
+
+	/* the execution has unpacked them for itself */
+	while (bind_count < m_dbval_count && (ptr = or_unpack_db_value (ptr, &binds[bind_count])) != NULL)
+	  {
+	    bind_count++;
+	  }
+	(void) net_exec_log_end (thread_p, &exec_log, &info, bind_count, binds.data (), &queryinfo_string,
+				 &queryinfo_string_length);
+	for (int i = 0; i < bind_count; i++)
+	  {
+	    pr_clear_value (&binds[i]);
+	  }
+      }
       free_and_init (queryinfo_string);
       net_exec_log_free (&exec_log);
       release_xasl (thread_p);

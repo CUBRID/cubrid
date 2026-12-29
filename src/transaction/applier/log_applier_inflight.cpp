@@ -35,6 +35,8 @@
 #include <assert.h>
 #include <string.h>
 
+#include "log_applier_run.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -58,8 +60,27 @@ struct la_inflight_list
   int count;
 };
 
+#if !defined (SERVER_MODE)
 static LA_INFLIGHT_LIST la_Inflight = { NULL, 0, 0, 0, 0 };
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static UINT64 la_Dispatch_seq = 0;	/* next dispatch number; never reused, so a result matches one entry */
+#endif /* !SERVER_MODE */
+
+#if defined (SERVER_MODE)
+/* the module's part of the run of the applier the calling thread works for (log_applier_run.hpp) */
+// *INDENT-OFF*
+struct la_inflight_run_part
+{
+  LA_INFLIGHT_LIST la_Inflight = { NULL, 0, 0, 0, 0 };
+  UINT64 la_Dispatch_seq = 0;	/* next dispatch number; never reused, so a result matches one entry */
+};
+// *INDENT-ON*
+static la_run_module_part<la_inflight_run_part> la_inflight_run_part_registrar (LA_RUN_INFLIGHT);
+#define LA_THIS_PART LA_RUN_PART (la_inflight_run_part, LA_RUN_INFLIGHT)
+#define la_Inflight (LA_THIS_PART.la_Inflight)
+#define la_Dispatch_seq (LA_THIS_PART.la_Dispatch_seq)
+#endif /* SERVER_MODE */
 
 static LA_INFLIGHT_ENTRY *la_inflight_find_by_dispatch_seq (UINT64 dispatch_seq);
 

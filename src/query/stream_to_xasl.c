@@ -932,6 +932,12 @@ stx_restore_regu_variable (THREAD_ENTRY * thread_p, char *ptr)
       return regu_var;
     }
 
+  if (!xasl_stream_check_stack ())
+    {
+      stx_set_xasl_errcode (thread_p, ER_MAX_RECURSION_SQL_DEPTH);
+      return NULL;
+    }
+
   regu_var = (REGU_VARIABLE *) stx_alloc_struct (thread_p, sizeof (*regu_var));
   if (regu_var == NULL)
     {

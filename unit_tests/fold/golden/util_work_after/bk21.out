@@ -1,0 +1,7 @@
+*************************************************************************
+Backing up to directory OUT/bkN which seems to have an earlier backup in it.
+Obsolete backup volumes of this database in this location will be removed,
+including those from the current backup level and higher.
+Enter 'y' to continue or any other key to cancel.
+*************************************************************************
+Backup Volume Label: Level: N, Unit: N, Database futlw, Backup Time: TIMESTAMP

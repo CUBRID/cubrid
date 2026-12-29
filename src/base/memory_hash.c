@@ -572,6 +572,7 @@ mht_ptrhash (const void *key, const unsigned int ht_size)
   return GET_PTR_FOR_HASH (key) % ht_size;
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * mht_hash_json - hash a JSON value as mr_cmpval_json () compares it
  *   return: hash value
@@ -959,6 +960,7 @@ mht_valhash64 (const DB_VALUE * val)
 
   return (is_mixed) ? hash : mht_mixhash64 (hash);
 }
+#endif /* SERVER_MODE || SA_MODE */
 
 
 /*
@@ -1025,6 +1027,7 @@ mht_compare_ptrs_are_equal (const void *key1, const void *key2)
   return (key1 == key2);
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * mht_compare_dbvalues_are_equal - compare two DB_VALUEs
  *   return: 0 or 1 (key1 == key2)
@@ -1105,6 +1108,7 @@ mht_compare_jsons_are_identical (const void *key1, const void *key2)
   db_private_free (NULL, body2);
   return identical;
 }
+#endif /* SERVER_MODE || SA_MODE */
 
 /*
  * mht_calculate_htsize - find a good hash table size
@@ -1551,7 +1555,9 @@ mht_clear (MHT_TABLE * ht, int (*rem_func) (const void *key, void *data, void *a
 
   if (ht->nentries == 0)
     {
-      /* each commit clears tables that are nearly always empty: do not go over their buckets */
+      /* every bucket and both lists are empty already: a commit clears its tables whether it wrote or not */
+      assert (ht->act_head == NULL && ht->lru_head == NULL);
+      ht->ncollisions = 0;
       return NO_ERROR;
     }
 

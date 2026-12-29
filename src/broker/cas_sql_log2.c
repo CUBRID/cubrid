@@ -35,12 +35,37 @@
 
 #include "cas_sql_log2.h"
 #include "broker_filename.h"
+#if defined (SERVER_MODE)
+#include <atomic>
+#include "cas_common_vars.h"	/* CAS_TLS: the state below is the session's */
+/* a session's plan output goes to its file through the client half's stdout, never through the process's fd 1 */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
+
+#if !defined (SERVER_MODE)
+#define CAS_TLS
+#endif
 
 #if !defined(WINDOWS)
-static char sql_log2_file[256] = "";
-static FILE *sql_log2_fp = NULL;
+static CAS_TLS char sql_log2_file[256] = "";
+static CAS_TLS FILE *sql_log2_fp = NULL;
+#if defined (SERVER_MODE)
+/* the sessions of one server name their files apart.
+ * shortcut: a session of another server that takes the same SQL log number in the same second as a session that just
+ * ended can take the same n and append to that file (each SQL log still names it); a count kept with the number's
+ * lock file would make the names unique if two sessions' lines in one file become a problem. */
+static
+std::atomic < int >
+  log_count
+{
+0};
+#else
 static int log_count = 0;
 static int saved_fd1;
+#endif
 #endif
 
 void
@@ -56,10 +81,15 @@ sql_log2_init (char *br_name, int index, int sql_log_value, bool log_reuse_flag)
 
   if (log_reuse_flag == false || sql_log2_file[0] == '\0')
     {
-      sprintf (sql_log2_file, "%s/%s.%d.%d.%d", get_cubrid_file (FID_SQL_LOG2_DIR, dirname, BROKER_PATH_MAX), br_name,
-	       index + 1, (int) time (NULL), log_count++);
+      /* under the SQL log directory, as the name the SQL log shows (log/broker/sql_log/query of an install) */
+      sprintf (sql_log2_file, "query/%s.%d.%d.%d", br_name, index + 1, (int) time (NULL), log_count++);
     }
+#if defined (SERVER_MODE)
+  /* the directory of the session's broker; the path table of broker_filename.c is the process's */
+  snprintf (dirname, sizeof (dirname), "%s/", CAS_SHM_CFG (log_dir));
+#else
   get_cubrid_file (FID_SQL_LOG_DIR, dirname, BROKER_PATH_MAX);
+#endif
   if (snprintf (filename, sizeof (filename) - 1, "%s%s", dirname, sql_log2_file) < 0)
     {
       sql_log2_file[0] = '\0';
@@ -87,7 +117,12 @@ sql_log2_get_filename ()
 void
 sql_log2_dup_stdout ()
 {
-#if !defined(WINDOWS)
+#if defined (SERVER_MODE)
+  if (sql_log2_fp)
+    {
+      *csc_sql_log2_stdout_slot () = sql_log2_fp;
+    }
+#elif !defined(WINDOWS)
   if (sql_log2_fp)
     {
       saved_fd1 = dup (1);
@@ -99,7 +134,12 @@ sql_log2_dup_stdout ()
 void
 sql_log2_restore_stdout ()
 {
-#if !defined(WINDOWS)
+#if defined (SERVER_MODE)
+  if (sql_log2_fp)
+    {
+      *csc_sql_log2_stdout_slot () = NULL;
+    }
+#elif !defined(WINDOWS)
   if (sql_log2_fp)
     {
       dup2 (saved_fd1, 1);
@@ -126,6 +166,8 @@ void
 sql_log2_flush ()
 {
 #if !defined(WINDOWS)
+  /* the line that ends a statement's print */
+  printf ("\n");
   fflush (stdout);
 #endif
 }

@@ -1,0 +1,2 @@
+ Applylogdb hadb@localhost:ROOT/databases/hadb_hanode1 (pid N, state registered)
+ Server hadb (pid N, state registered_and_standby)

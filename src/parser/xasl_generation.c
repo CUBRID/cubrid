@@ -79,6 +79,15 @@
 #include "wintcp.h"
 #endif /* WINDOWS */
 
+#include "dbtype.h"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 extern void qo_plan_lite_print (QO_PLAN * plan, FILE * f, int howfar);
 
 /* maximum number of unique columns that can be optimized */
@@ -402,21 +411,23 @@ struct pt_collected_class_oids
   int num_click_counter_class_oids;
 };
 
-FILE *query_Plan_dump_fp = NULL;
+CSQL_PARSER_TLS FILE *query_Plan_dump_fp = NULL;
+#if !defined (SERVER_MODE)
 char *query_Plan_dump_filename = NULL;
-bool query_Plan_dump_fp_open = false;
+#endif
+CSQL_PARSER_TLS bool query_Plan_dump_fp_open = false;
 
-static XASL_SUPP_INFO xasl_Supp_info = { NULL, NULL, NULL, NULL, 0, 0, 0 };
+static CSQL_PARSER_TLS XASL_SUPP_INFO xasl_Supp_info = { NULL, NULL, NULL, NULL, 0, 0, 0 };
 
-static OID *pt_Subinsert_class_oids = NULL;
-static int pt_Num_subinsert_class_oids = 0;
-static OID *pt_Click_counter_class_oids = NULL;
-static int pt_Num_click_counter_class_oids = 0;
+static CSQL_PARSER_TLS OID *pt_Subinsert_class_oids = NULL;
+static CSQL_PARSER_TLS int pt_Num_subinsert_class_oids = 0;
+static CSQL_PARSER_TLS OID *pt_Click_counter_class_oids = NULL;
+static CSQL_PARSER_TLS int pt_Num_click_counter_class_oids = 0;
 
 /* CBRD-27351: the statement parser_generate_xasl () generates and the collection of the share groups whose producers
  * it made, which a nested call keeps for the call it is in */
-static PT_NODE *pt_Share_statement = NULL;
-static PT_SHARE_COLLECTION *pt_Share_collection = NULL;
+static CSQL_PARSER_TLS PT_NODE *pt_Share_statement = NULL;
+static CSQL_PARSER_TLS PT_SHARE_COLLECTION *pt_Share_collection = NULL;
 
 static const int OID_LIST_GROWTH = 10;
 
@@ -661,6 +672,7 @@ static TABLE_INFO *pt_make_table_info (PARSER_CONTEXT * parser, PT_NODE * table_
 static SYMBOL_INFO *pt_symbol_info_alloc (void);
 
 static PRED_EXPR *pt_make_pred_expr_pred (const PRED_EXPR * arg1, const PRED_EXPR * arg2, const BOOL_OP bop);
+static PRED_EXPR *pt_make_pred_or_tree (PRED_EXPR ** preds, int n);
 
 static XASL_NODE *pt_set_connect_by_xasl (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl);
 
@@ -1398,6 +1410,27 @@ pt_make_pred_expr_pred (const PRED_EXPR * arg1, const PRED_EXPR * arg2, const BO
 }
 
 /*
+ * pt_make_pred_or_tree () - ORs predicates in a tree as deep as the log of their number
+ *   return: NULL if a predicate is NULL
+ *   preds(in): evaluated in this order
+ *   n(in): at least 1
+ *
+ * Note: a right-linear chain of a long range list (an IN list) is as deep as the list, and the walks of a predicate go
+ *       down both sides by recursion: one that does not iterate a chain would use the stack per range (CBRD-27430).
+ */
+static PRED_EXPR *
+pt_make_pred_or_tree (PRED_EXPR ** preds, int n)
+{
+  if (n == 1)
+    {
+      return preds[0];
+    }
+
+  return pt_make_pred_expr_pred (pt_make_pred_or_tree (preds, n / 2), pt_make_pred_or_tree (preds + n / 2, n - n / 2),
+				 B_OR);
+}
+
+/*
  * pt_make_pred_term_not () - makes a pred expr one argument term (NOT)
  *   return:
  *   arg1(in):
@@ -1697,6 +1730,12 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
       argp = &dummy;
     }
 
+  if (unlikely (!porting_stack_has_room ()))
+    {
+      pt_report_recursion_limit (parser, node);
+      return NULL;
+    }
+
   if (node)
     {
       save_node = node;
@@ -1892,6 +1931,8 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
 	      {
 		PT_NODE *arg1, *arg2, *lower, *upper;
 		PRED_EXPR *pred1, *pred2;
+		PRED_EXPR **preds;
+		int n_preds = 0, n_made = 0;
 		REGU_VARIABLE *regu;
 		REL_OP op1 = R_NONE, op2 = R_NONE;
 
@@ -1899,6 +1940,15 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
 		regu = pt_to_regu_variable (parser, arg1, UNBOX_AS_VALUE);
 
 		/* only PT_RANGE has 'or_next' link; PT_BETWEEN and PT_NOT_BETWEEN do not have 'or_next' */
+		for (arg2 = node->info.expr.arg2; arg2; arg2 = arg2->or_next)
+		  {
+		    n_preds++;
+		  }
+		preds = (PRED_EXPR **) parser_alloc (parser, n_preds * (int) sizeof (PRED_EXPR *));
+		if (preds == NULL)
+		  {
+		    break;
+		  }
 
 		/* for each range spec of RANGE node */
 		for (arg2 = node->info.expr.arg2; arg2; arg2 = arg2->or_next)
@@ -1987,9 +2037,15 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
 			pred1 = pt_make_pred_term_not (pred1);
 		      }
 
-		    /* make OR predicate */
-		    pred = (pred) ? pt_make_pred_expr_pred (pred1, pred, B_OR) : pred1;
+		    /* the last range is evaluated first */
+		    preds[n_preds - 1 - n_made++] = pred1;
 		  }		/* for (arg2 = node->info.expr.arg2; ...) */
+
+		/* make OR predicate */
+		if (n_made > 0)
+		  {
+		    pred = pt_make_pred_or_tree (preds + n_preds - n_made, n_made);
+		  }
 	      }
 	      break;
 
@@ -7403,10 +7459,10 @@ struct pt_cte_null_reader
 };
 
 /* the readers noted while parser_generate_xasl generates a statement */
-static PT_CTE_NULL_READER *pt_Cte_null_readers = NULL;
+static CSQL_PARSER_TLS PT_CTE_NULL_READER *pt_Cte_null_readers = NULL;
 
 /* parser_generate_xasl () is generating: a call made meanwhile is one for a query of the same statement */
-static bool pt_Generating_xasl = false;
+static CSQL_PARSER_TLS bool pt_Generating_xasl = false;
 
 /* note regu (and its value list slot) when it reads column pos of a CTE the recursive part is generating, a column
  * the non-recursive part writes NULL-typed (pt_type_cte_null_readers types it later) */
@@ -7900,6 +7956,12 @@ pt_make_regu_constant (PARSER_CONTEXT * parser, DB_VALUE * db_value, const DB_TY
 	  if (db_value_clone (db_value, &regu->value.dbval) != NO_ERROR)
 	    {
 	      PT_ERRORc (parser, node, er_msg ());
+	    }
+
+	  if (!DB_IS_NULL (&regu->value.dbval) && DB_VALUE_DOMAIN_TYPE (&regu->value.dbval) == DB_TYPE_CHAR)
+	    {
+	      /* pad the value now: the pack would pad it in place and free the string that the orphan keeps */
+	      (void) pr_type_from_id (DB_TYPE_CHAR)->get_disk_size_of_value (&regu->value.dbval);
 	    }
 
 	  /* we need to register the dbvalue within the regu constant as an orphan that the parser should free later.
@@ -8845,6 +8907,12 @@ pt_decide_node_domain (REGU_VARIABLE * regu, const PT_NODE * node)
   /* CONNECT_BY_ROOT and QPRIOR carry their block in the third operand */
   const int n_value_operands = (arith->opcode == T_CONNECT_BY_ROOT || arith->opcode == T_QPRIOR) ? 2 : 3;
   REGU_VARIABLE *operand[3] = { arith->leftptr, arith->rightptr, arith->thirdptr };
+  if ((arith->opcode == T_ADD || arith->opcode == T_SUB || arith->opcode == T_MUL || arith->opcode == T_DIV
+       || arith->opcode == T_MOD) && (arith->leftptr == NULL || arith->rightptr == NULL))
+    {
+      /* an operand could not be made: the statement has its error already */
+      return;
+    }
   const bool collation_variable = arith->domain != NULL && TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (arith->domain))
     && TP_DOMAIN_COLLATION_FLAG (arith->domain) != TP_DOMAIN_COLL_NORMAL;
   if (arith->domain == NULL || (arith->pred != NULL && !collation_variable)
@@ -10668,6 +10736,7 @@ pt_make_regu_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
   XASL_NODE *xasl = NULL;
   REGU_VARIABLE *regu = NULL;
   PT_COLLECTED_CLASS_OIDS outer;
+  SYMBOL_INFO *outer_symbols = parser->symbols;
 
   if (statement == NULL || statement->node_type != PT_INSERT)
     {
@@ -10678,6 +10747,7 @@ pt_make_regu_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* Generate xasl for insert statement */
   pt_push_collected_class_oids (&outer);
   xasl = pt_to_insert_xasl (parser, statement);
+  parser->symbols = outer_symbols;	/* the insert has symbols of its own and leaves none */
   pt_pop_collected_class_oids (&outer);
   if (xasl == NULL)
     {
@@ -11729,6 +11799,12 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
   PT_NODE *data_type = NULL;
   PT_NODE *save_node = NULL, *save_next = NULL;
   REGU_VARIABLE *r1 = NULL, *r2 = NULL, *r3 = NULL;
+
+  if (unlikely (!porting_stack_has_room ()))
+    {
+      pt_report_recursion_limit (parser, node);
+      return NULL;
+    }
 
   if (node == NULL)
     {
@@ -14792,7 +14868,9 @@ pt_create_iss_range (INDX_INFO * indx_infop, TP_DOMAIN * domain)
   if (indx_infop == NULL)
     {
       assert (false);
-      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      /* a compile-time invariant of one statement, not a process-wide one:
+       * in the merged server FATAL severity would exit cub_server */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 
       return ER_FAILED;
     }
@@ -18349,7 +18427,7 @@ pt_to_cselect_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE 
     {
       return NULL;
     }
-  new (sig_array) cubpl::pl_signature_array ();
+  placement_new (sig_array);
 
   sig_array->num_sigs = pt_length_of_list (cselect);
 
@@ -18358,7 +18436,7 @@ pt_to_cselect_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE 
 
   for (int i = 0; i < sig_array->num_sigs; i++)
     {
-      new (&sig_array->sigs[i]) cubpl::pl_signature ();
+      placement_new (&sig_array->sigs[i]);
     }
 
   for (PT_NODE * node = cselect; node != NULL; node = node->next)
@@ -19708,6 +19786,15 @@ pt_to_outlist (PARSER_CONTEXT * parser, PT_NODE * node_list, SELUPD_LIST ** selu
 
 		  if (xasl->is_single_tuple)
 		    {
+		      if (value_list == NULL)
+			{
+			  /* a value of one column is read already where this subquery has more */
+			  if (!pt_has_error (parser))
+			    {
+			      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NOT_SINGLE_COL);
+			    }
+			  goto exit_on_error;
+			}
 		      regu->type = TYPE_CONSTANT;
 		      /* CBRD-27583: the value is the subquery's column; hidden columns come last */
 		      regu->domain =
@@ -20553,16 +20640,15 @@ pt_to_scan_proc_list (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * root)
   while (from)
     {
       xasl = ptqo_to_scan_proc (parser, NULL, NULL, from, NULL, NULL, NULL, NULL);
+      if (!xasl)
+	{
+	  return NULL;
+	}
 
       pt_to_pred_terms (parser, node->info.query.q.select.where, from->info.spec.id, &xasl->if_pred);
 
       pt_set_dptr (parser, node->info.query.q.select.where, xasl, from->info.spec.id);
       pt_set_dptr (parser, node->info.query.q.select.list, xasl, from->info.spec.id);
-
-      if (!xasl)
-	{
-	  return NULL;
-	}
 
       if (from->info.spec.path_entities)
 	{

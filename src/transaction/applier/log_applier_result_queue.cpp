@@ -37,6 +37,8 @@
 #include <string.h>
 #include <time.h>
 
+#include "log_applier_run.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -58,14 +60,49 @@ struct la_result_queue
   int count;
 };
 
+#if !defined (SERVER_MODE)
 static LA_RESULT_QUEUE la_Shared_result_queue = { NULL, 0, 0, 0, 0, 0 };
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static pthread_mutex_t la_Shared_result_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static pthread_cond_t la_Shared_result_not_empty = PTHREAD_COND_INITIALIZER;	/* the coordinator waits for a result;
 										 * on CLOCK_MONOTONIC from init */
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static pthread_cond_t la_Shared_result_not_full = PTHREAD_COND_INITIALIZER;	/* workers wait for a free slot */
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static bool la_Shared_result_shutdown = false;
+#endif /* !SERVER_MODE */
 /* la_result_queue_wake_waiter was called since the coordinator last waited; ends its wait without a result */
+#if !defined (SERVER_MODE)
 static bool la_Shared_result_woken = false;
+#endif /* !SERVER_MODE */
+
+#if defined (SERVER_MODE)
+/* the module's part of the run of the applier the calling thread works for (log_applier_run.hpp) */
+// *INDENT-OFF*
+struct la_result_queue_run_part
+{
+  LA_RESULT_QUEUE la_Shared_result_queue = { NULL, 0, 0, 0, 0, 0 };
+  pthread_mutex_t la_Shared_result_mutex = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t la_Shared_result_not_empty = PTHREAD_COND_INITIALIZER;
+  pthread_cond_t la_Shared_result_not_full = PTHREAD_COND_INITIALIZER;	/* workers wait for a free slot */
+  bool la_Shared_result_shutdown = false;
+  bool la_Shared_result_woken = false;
+};
+// *INDENT-ON*
+static la_run_module_part<la_result_queue_run_part> la_result_queue_run_part_registrar (LA_RUN_RESULT_QUEUE);
+#define LA_THIS_PART LA_RUN_PART (la_result_queue_run_part, LA_RUN_RESULT_QUEUE)
+#define la_Shared_result_queue (LA_THIS_PART.la_Shared_result_queue)
+#define la_Shared_result_mutex (LA_THIS_PART.la_Shared_result_mutex)
+#define la_Shared_result_not_empty (LA_THIS_PART.la_Shared_result_not_empty)
+#define la_Shared_result_not_full (LA_THIS_PART.la_Shared_result_not_full)
+#define la_Shared_result_shutdown (LA_THIS_PART.la_Shared_result_shutdown)
+#define la_Shared_result_woken (LA_THIS_PART.la_Shared_result_woken)
+#endif /* SERVER_MODE */
 
 /*
  * la_result_queue_init() - allocate the queue for the commit-order capacity

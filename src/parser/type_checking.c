@@ -66,6 +66,9 @@
 
 #include "dbtype.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #define SET_EXPECTED_DOMAIN(node, dom) \
   do \
     { \
@@ -12099,6 +12102,11 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 	    pt_preset_hostvar (parser, arg2);
 	  }
 
+	if (arg2->node_type == PT_VALUE && !PT_IS_CHAR_STRING_TYPE (arg2_type))
+	  {
+	    node->type_enum = PT_TYPE_NONE;
+	    break;
+	  }
 	if (arg2->node_type == PT_VALUE)
 	  {
 	    type_specifier = db_check_time_date_format ((char *) arg2->info.value.data_value.str->bytes);
@@ -26747,7 +26755,11 @@ pt_fix_enumeration_comparison (PARSER_CONTEXT * parser, PT_NODE * expr)
       switch (arg2->node_type)
 	{
 	case PT_VALUE:
-	  assert (PT_IS_COLLECTION_TYPE (arg2->type_enum) || arg2->type_enum == PT_TYPE_EXPR_SET);
+	  if (!PT_IS_COLLECTION_TYPE (arg2->type_enum) && arg2->type_enum != PT_TYPE_EXPR_SET)
+	    {
+	      /* no set: the type check that follows refuses the operand */
+	      return expr;
+	    }
 	  /* convert this value to a multiset */
 	  node = parser_new_node (parser, PT_FUNCTION);
 	  if (node == NULL)

@@ -80,8 +80,12 @@ namespace cubregex
     ~compiled_regex ();
   };
 
-  /* related to system parameter */
-  const char *get_engine_name (const engine_type &type);
+  /* related to system parameter; inline, so that a program without the query code reads the parameter too */
+  inline const char *get_engine_name (const engine_type &type)
+  {
+    static const char *const engine_name[] = { "cppstd", "re2" };
+    return engine_name[type];
+  }
 
   /*
   * compile() - Compile regex object

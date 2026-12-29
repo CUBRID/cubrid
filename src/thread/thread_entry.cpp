@@ -41,8 +41,13 @@
 #endif
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
+
+#if !defined (WINDOWS)
+#include <csignal>
+#endif // !WINDOWS
 
 #if !defined (WINDOWS)
 #include <pthread.h>
@@ -135,6 +140,7 @@ namespace cubthread
     , interrupted (false)
     , shutdown (false)
     , check_interrupt (true)
+    , in_process_request (false)
     , wait_msecs_override (LK_WAIT_NOT_OVERRIDDEN)
     , growth_debt_usecs (0)
     , growth_waits_scan (false)
@@ -193,6 +199,7 @@ namespace cubthread
     , uuidv7_seq (0)
 #if defined (SERVER_MODE)
     , m_slot (nullptr)
+    , m_slotless_counted (false)
 #endif
       // private:
     , m_id ()
@@ -404,6 +411,63 @@ namespace cubthread
     return thread_id;
   }
 
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+  // Per-thread alternate signal stack for the fatal-signal handlers, which
+  // server.c registers with SA_ONSTACK: a SIGSEGV thrown by stack exhaustion
+  // cannot run its handler on the exhausted stack, so without this the
+  // handler re-faults and no symbolic crash callstack is written.  The RAII
+  // wrapper disarms and frees the stack when the thread exits.
+  namespace
+  {
+    // sized for the crash handler: it builds PATH_MAX buffers and walks the
+    // callstack, which does not fit the minimal SIGSTKSZ
+    static const size_t CRASH_SIGNAL_STACK_SIZE = 32 * 1024;
+
+    class crash_signal_stack
+    {
+      public:
+	crash_signal_stack ()
+	  : m_stack (NULL)
+	{
+	  const size_t size = CRASH_SIGNAL_STACK_SIZE;
+
+	  m_stack = malloc (size);
+	  if (m_stack == NULL)
+	    {
+	      return;
+	    }
+
+	  stack_t ss;
+	  ss.ss_sp = m_stack;
+	  ss.ss_size = size;
+	  ss.ss_flags = 0;
+	  if (sigaltstack (&ss, NULL) != 0)
+	    {
+	      free (m_stack);
+	      m_stack = NULL;
+	    }
+	}
+
+	~crash_signal_stack ()
+	{
+	  if (m_stack != NULL)
+	    {
+	      stack_t ss;
+	      ss.ss_sp = NULL;
+	      ss.ss_size = 0;
+	      ss.ss_flags = SS_DISABLE;
+	      sigaltstack (&ss, NULL);
+	      free (m_stack);
+	      m_stack = NULL;
+	    }
+	}
+
+      private:
+	void *m_stack;
+    };
+  } // anonymous namespace
+#endif // SERVER_MODE && !WINDOWS
+
   void
   entry::register_id ()
   {
@@ -412,6 +476,11 @@ namespace cubthread
 #if defined (SERVER_MODE)
     // native thread identifier must be equal to identifier of std::this_thread
     assert (get_posix_id () == pthread_self ());
+
+#if !defined (WINDOWS)
+    // constructed on the first registration of each OS thread
+    static thread_local crash_signal_stack tl_crash_stack;
+#endif // !WINDOWS
 #endif /* SERVER_MODE */
   }
 
@@ -814,8 +883,10 @@ thread_prepare_resumption (cubthread::entry *thread_p, cubthread::entry::status 
 	      suspended_reason == THREAD_LOCK_SUSPENDED);
 
       // a queue wait gave its slot back by itself
-      if (suspended_reason == THREAD_LOCK_SUSPENDED && !thread_p->m_slot)
+      if (suspended_reason == THREAD_LOCK_SUSPENDED && thread_p->m_slotless_counted)
 	{
+	  assert (!thread_p->m_slot);
+	  thread_p->m_slotless_counted = false;
 	  static_cast<cubthread::concurrency_slot_pool *> (holder)->end_slotless_wait ();
 	}
 
@@ -1059,7 +1130,6 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
   thread_p->resume_status = suspended_reason;
 
   pthread_mutex_unlock (&thread_p->th_entry_lock);
-
   if (timeout == INF_WAIT)
     {
       pthread_cond_wait (&thread_p->wakeup_cond, mutex_p);
@@ -1068,7 +1138,6 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
     {
       r = pthread_cond_timedwait (&thread_p->wakeup_cond, mutex_p, to);
     }
-
   /* we should restore thread's status */
   if (r != NO_ERROR)
     {
@@ -1130,7 +1199,11 @@ thread_slot_wait_end (cubthread::entry *thread_p, cubthread::entry::status statu
 	{
 	  auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
 
-	  pool->end_slotless_wait ();
+	  if (thread_p->m_slotless_counted)
+	    {
+	      thread_p->m_slotless_counted = false;
+	      pool->end_slotless_wait ();
+	    }
 	  pool->acquire_slot (thread_p);
 	}
     }
@@ -1180,7 +1253,11 @@ thread_slot_remote_wait_end (cubthread::entry *thread_p, void *holder)
       cubthread::entry::status status = thread_p->m_status;
       auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
 
-      pool->end_slotless_wait ();
+      if (thread_p->m_slotless_counted)
+	{
+	  thread_p->m_slotless_counted = false;
+	  pool->end_slotless_wait ();
+	}
       thread_p->m_status = cubthread::entry::status::TS_WAIT;
       pool->acquire_slot (thread_p);
       thread_p->m_status = status;

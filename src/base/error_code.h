@@ -1899,8 +1899,11 @@
 
 #define ER_VACUUM_BLOCK_BUFFER_OVERFLOW             -1472
 #define ER_VACUUM_BLOCK_HANDOFF_STOPPED             -1473
+#define ER_SESSION_MEMORY_HARD_LIMIT                -1474
+#define ER_SERVER_MEMORY_LIMIT                      -1475
+#define ER_CRASH_BLOCKED_STATEMENT                  -1476
 
-#define ER_LAST_ERROR                               -1474
+#define ER_LAST_ERROR                               -1477
 
 /*
  * CAUTION!

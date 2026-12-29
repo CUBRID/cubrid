@@ -202,14 +202,10 @@ extern "C"
   extern void tz_set_tz_region_system (const TZ_REGION * tz_region);
 #if !defined(SERVER_MODE)
   extern TZ_REGION *tz_get_client_tz_region_session (void);
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-  extern TZ_REGION *tz_get_sub_client_tz_region_session (void);
-  extern void tz_reset_sub_client_tz_region_session (void);
-#endif
 #else
   extern TZ_REGION *tz_get_server_tz_region_session (void);
 #endif
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
   extern int tz_timezones_start_scan (THREAD_ENTRY * thread_p, int show_type, DB_VALUE ** arg_values, int arg_cnt,
 				      void **ptr);
   extern int tz_full_timezones_start_scan (THREAD_ENTRY * thread_p, int show_type, DB_VALUE ** arg_values, int arg_cnt,
@@ -219,9 +215,9 @@ extern "C"
   extern int tz_load_with_library_path (TZ_DATA * tzd, const char *timezone_library_path);
   extern int tz_check_geographic_tz (const TZ_ID * tz_id);
   extern int tz_check_session_has_geographic_tz (void);
-#if !defined(SERVER_MODE)
+#if defined (SA_MODE)
   extern int put_timezone_checksum (char *checksum);
-#endif				/* SERVER_MODE */
+#endif				/* SA_MODE */
 
   extern int check_timezone_compat (const char *client_checksum, const char *server_checksum, const char *client_text,
 				    const char *server_text);

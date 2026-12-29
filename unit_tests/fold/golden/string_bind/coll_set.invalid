@@ -1,0 +1,3 @@
+select length(?) => error -1078
+set names iso88591 =>
+select length(?), charset(?) => [4|iso88591]

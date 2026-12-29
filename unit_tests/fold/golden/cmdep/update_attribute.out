@@ -1,0 +1,525 @@
+@cm_ts_update_attribute rc=1320 err=Index "i_tpk_d2" does not exist.
+@cm_ts_update_attribute rc=1000 err=
+open:classinfo
+dbname:fcmdep
+classname:dba.tpk
+type:user
+owner:DBA
+virtual:normal
+open:attribute
+name:a
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:y
+shared:n
+unique:y
+default:(null)
+close:attribute
+open:attribute
+name:b
+type:character varying(10)
+inherit:dba.tpk
+indexed:n
+notnull:y
+shared:n
+unique:n
+default:(null)
+close:attribute
+open:attribute
+name:c
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:y
+default:(null)
+close:attribute
+open:attribute
+name:d
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:(null)
+close:attribute
+open:attribute
+name:e
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:(null)
+close:attribute
+open:attribute
+name:f
+type:character varying(30)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:zz
+close:attribute
+open:constraint
+type:PRIMARY KEY
+name:pk_tpk_a
+attribute:a
+close:constraint
+open:constraint
+type:UNIQUE
+name:u_tpk_c
+attribute:c
+rule:c ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_d
+attribute:d
+rule:d ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_de
+attribute:d
+attribute:e
+rule:d DESC
+rule:e ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_f
+attribute:f
+rule:f ASC
+close:constraint
+open:constraint
+type:REVERSE INDEX
+name:ri_tpk_e
+attribute:e
+close:constraint
+open:constraint
+type:NOT NULL
+name:n_tpk_a
+attribute:a
+close:constraint
+open:constraint
+type:NOT NULL
+name:n_tpk_b
+attribute:b
+close:constraint
+close:classinfo
+@cm_ts_update_attribute rc=1000 err=
+open:classinfo
+dbname:fcmdep
+classname:dba.sh
+type:user
+owner:DBA
+virtual:normal
+open:classattribute
+name:cnt
+type:integer(10)
+inherit:dba.sh
+indexed:n
+notnull:n
+shared:n
+unique:n
+default:5
+close:classattribute
+open:attribute
+name:s
+type:integer(10)
+inherit:dba.sh
+indexed:n
+notnull:n
+shared:y
+unique:n
+default:5
+close:attribute
+open:attribute
+name:k
+type:integer(10)
+inherit:dba.sh
+indexed:n
+notnull:n
+shared:n
+unique:n
+default:(null)
+close:attribute
+close:classinfo
+@cm_ts_update_attribute rc=1000 err=
+open:classinfo
+dbname:fcmdep
+classname:dba.tpk
+type:user
+owner:DBA
+virtual:normal
+open:attribute
+name:a
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:y
+shared:n
+unique:y
+default:(null)
+close:attribute
+open:attribute
+name:b
+type:character varying(10)
+inherit:dba.tpk
+indexed:n
+notnull:y
+shared:n
+unique:n
+default:(null)
+close:attribute
+open:attribute
+name:c
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:y
+default:(null)
+close:attribute
+open:attribute
+name:d
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:(null)
+close:attribute
+open:attribute
+name:e
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:y
+shared:n
+unique:y
+default:(null)
+close:attribute
+open:attribute
+name:f
+type:character varying(30)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:zz
+close:attribute
+open:constraint
+type:PRIMARY KEY
+name:pk_tpk_a
+attribute:a
+close:constraint
+open:constraint
+type:UNIQUE
+name:u_tpk_c
+attribute:c
+rule:c ASC
+close:constraint
+open:constraint
+type:UNIQUE
+name:u_tpk_e
+attribute:e
+rule:e ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_d
+attribute:d
+rule:d ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_de
+attribute:d
+attribute:e
+rule:d DESC
+rule:e ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_f
+attribute:f
+rule:f ASC
+close:constraint
+open:constraint
+type:REVERSE INDEX
+name:ri_tpk_e
+attribute:e
+close:constraint
+open:constraint
+type:NOT NULL
+name:n_tpk_e
+attribute:e
+close:constraint
+open:constraint
+type:NOT NULL
+name:n_tpk_a
+attribute:a
+close:constraint
+open:constraint
+type:NOT NULL
+name:n_tpk_b
+attribute:b
+close:constraint
+close:classinfo
+@cm_ts_update_attribute rc=1000 err=
+open:classinfo
+dbname:fcmdep
+classname:dba.tpk
+type:user
+owner:DBA
+virtual:normal
+open:attribute
+name:a
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:y
+shared:n
+unique:y
+default:(null)
+close:attribute
+open:attribute
+name:b
+type:character varying(10)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:(null)
+close:attribute
+open:attribute
+name:c
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:y
+default:(null)
+close:attribute
+open:attribute
+name:d
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:(null)
+close:attribute
+open:attribute
+name:e
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:y
+shared:n
+unique:y
+default:(null)
+close:attribute
+open:attribute
+name:f
+type:character varying(30)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:zz
+close:attribute
+open:constraint
+type:PRIMARY KEY
+name:pk_tpk_a
+attribute:a
+close:constraint
+open:constraint
+type:UNIQUE
+name:u_tpk_c
+attribute:c
+rule:c ASC
+close:constraint
+open:constraint
+type:UNIQUE
+name:u_tpk_e
+attribute:e
+rule:e ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_d
+attribute:d
+rule:d ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_de
+attribute:d
+attribute:e
+rule:d DESC
+rule:e ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_f
+attribute:f
+rule:f ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_b
+attribute:b
+rule:b ASC
+close:constraint
+open:constraint
+type:REVERSE INDEX
+name:ri_tpk_e
+attribute:e
+close:constraint
+open:constraint
+type:NOT NULL
+name:n_tpk_e
+attribute:e
+close:constraint
+open:constraint
+type:NOT NULL
+name:n_tpk_a
+attribute:a
+close:constraint
+close:classinfo
+@cm_ts_update_attribute rc=1000 err=
+open:classinfo
+dbname:fcmdep
+classname:dba.tpk
+type:user
+owner:DBA
+virtual:normal
+open:attribute
+name:a
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:y
+shared:n
+unique:y
+default:(null)
+close:attribute
+open:attribute
+name:b
+type:character varying(10)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:(null)
+close:attribute
+open:attribute
+name:c
+type:integer(10)
+inherit:dba.tpk
+indexed:n
+notnull:n
+shared:n
+unique:n
+default:(null)
+close:attribute
+open:attribute
+name:d
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:(null)
+close:attribute
+open:attribute
+name:e
+type:integer(10)
+inherit:dba.tpk
+indexed:y
+notnull:y
+shared:n
+unique:y
+default:(null)
+close:attribute
+open:attribute
+name:f
+type:character varying(30)
+inherit:dba.tpk
+indexed:y
+notnull:n
+shared:n
+unique:n
+default:zz
+close:attribute
+open:constraint
+type:PRIMARY KEY
+name:pk_tpk_a
+attribute:a
+close:constraint
+open:constraint
+type:UNIQUE
+name:u_tpk_e
+attribute:e
+rule:e ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_d
+attribute:d
+rule:d ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_de
+attribute:d
+attribute:e
+rule:d DESC
+rule:e ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_f
+attribute:f
+rule:f ASC
+close:constraint
+open:constraint
+type:INDEX
+name:i_tpk_b
+attribute:b
+rule:b ASC
+close:constraint
+open:constraint
+type:REVERSE INDEX
+name:ri_tpk_e
+attribute:e
+close:constraint
+open:constraint
+type:NOT NULL
+name:n_tpk_e
+attribute:e
+close:constraint
+open:constraint
+type:NOT NULL
+name:n_tpk_a
+attribute:a
+close:constraint
+close:classinfo
+@cm_ts_update_attribute rc=1320 err=class [dba.nosuch] not exists.

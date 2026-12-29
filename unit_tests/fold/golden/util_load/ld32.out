@@ -1,0 +1,6 @@
+Start schema loading.
+Total N statements executed.In OUT/ld/sch-err line N,
+ERROR: Class dba.ltN already exists.
+Error occurred during schema loading.
+Aborting current transaction... done.
+Restart loaddb with '-s OUT/ld/sch-err:N' option

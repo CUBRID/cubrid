@@ -26,6 +26,9 @@
 
 #include "query_rewrite.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /*
  * qo_auto_parameterize_const () - Convert a literal, or the literal of a CAST marked auto_param_cast_arg, to a host
  *				   variable

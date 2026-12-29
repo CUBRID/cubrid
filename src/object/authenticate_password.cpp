@@ -34,6 +34,9 @@
 #include "schema_manager.h" /* sm_find_class */
 #include "system_parameter.h" /* PRM_ID_ENABLE_ACCOUNT_POLICY */
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /*
  * Password Encoding
  */

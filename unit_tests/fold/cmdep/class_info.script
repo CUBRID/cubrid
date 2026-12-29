@@ -1,0 +1,9 @@
+# the system and user classes, read as DBA and as a user that is not (test_fold_cmdep.cpp)
+@cm_ts_class_info
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+@cm_ts_class_info
+_DBNAME	@DB@
+_DBID	u1
+_DBPASSWD	p1

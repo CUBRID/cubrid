@@ -24,6 +24,9 @@
 #include "extract_schema.hpp"
 #include "dbi.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 
 void extract_context::clear_schema_workspace (void)
 {

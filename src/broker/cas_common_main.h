@@ -54,6 +54,9 @@ bool check_server_alive (const char *db_name, const char *db_host);
 bool cas_abort_server_wait (void);
 extern int restart_is_needed (void);
 extern int restart_is_near (void);
+#if !defined(WINDOWS)
+extern int cas_max_process_size (void);
+#endif
 extern int query_seq_num_next_value (void);
 extern int query_seq_num_current_value (void);
 T_BROKER_VERSION cas_get_client_version (void);

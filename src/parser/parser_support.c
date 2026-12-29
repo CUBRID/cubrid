@@ -65,6 +65,8 @@
 #include "internal_lob_marker.h"
 #include "string_opfunc.h"
 #include "pl_signature.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -100,14 +102,14 @@ struct pt_host_vars
  * that info from server. */
 #define DB_ENUM_ELEMENTS_MAX_AGG_SIZE (DB_PAGESIZE / 2)
 
-int qp_Packing_er_code = NO_ERROR;
+CSQL_PARSER_TLS int qp_Packing_er_code = NO_ERROR;
 
 static const int PACKING_MMGR_CHUNK_SIZE = 1024;
 static const int PACKING_MMGR_BLOCK_SIZE = 10;
 
-static int packing_heap_num_slot = 0;
-static HL_HEAPID *packing_heap = NULL;
-static int packing_level = 0;
+static CSQL_PARSER_TLS int packing_heap_num_slot = 0;
+static CSQL_PARSER_TLS HL_HEAPID *packing_heap = NULL;
+static CSQL_PARSER_TLS int packing_level = 0;
 
 /* a signature an XASL holds in the packing buffer (pt_add_packing_signature ()) */
 typedef struct pt_packing_signature PT_PACKING_SIGNATURE;
@@ -119,7 +121,7 @@ struct pt_packing_signature
 };
 
 /* the newest first: a level ends after the levels it entered */
-static PT_PACKING_SIGNATURE *packing_signatures = NULL;
+static CSQL_PARSER_TLS PT_PACKING_SIGNATURE *packing_signatures = NULL;
 
 static void pt_free_packing_buf (int slot);
 
@@ -4719,6 +4721,18 @@ pt_alloc_packing_buf (int size)
 
   if (packing_heap == NULL)
     {
+#if defined (SERVER_MODE)
+      /* the slot array is per thread: release it when the thread exits */
+      struct packing_heap_cleanup
+      {
+	~packing_heap_cleanup ()
+	{
+	  pt_final_packing_buf ();
+	}
+      };
+      static thread_local packing_heap_cleanup cleanup;
+      (void) cleanup;
+#endif
       packing_heap_num_slot = PACKING_MMGR_BLOCK_SIZE;
       packing_heap = (HL_HEAPID *) calloc (packing_heap_num_slot, sizeof (HL_HEAPID));
       if (packing_heap == NULL)
@@ -14302,7 +14316,8 @@ pt_check_update_set (PARSER_CONTEXT * parser, PT_NODE * statement, int *local_up
       PT_NODE *target = NULL;	/* the spec this assignment updates */
       int target_pos = 0;
 
-      lhs_name = (char *) ea.lhs->info.name.original;
+      /* a path or a call is no name; its names are bound, or refused, later */
+      lhs_name = ea.lhs->node_type == PT_NAME ? (char *) ea.lhs->info.name.original : (char *) "";
       for (spec = statement->info.update.spec, i = 0; spec && !found; spec = spec->next, i++)
 	{
 	  if (spec->info.spec.entity_name)

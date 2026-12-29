@@ -1,0 +1,6 @@
+<00001> count(*)            : 5000
+        sum(a)              : 12502500
+        sum( char_length(b)): 23893
+<00002> count(*)            : 3
+        sum(a)              : 6
+        sum( char_length(b)): 26

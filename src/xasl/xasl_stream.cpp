@@ -25,12 +25,15 @@
 #include "expr_compile.h"
 
 #include "dbtype.h"
+#include "error_manager.h"
 #include "memory_alloc.h"
 #include "object_domain_convert.h"
 #include "object_primitive.h"
 #include "object_representation.h"
+#include "system_parameter.h"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
+#include "porting.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -111,7 +114,6 @@ stx_set_invalid_stream (THREAD_ENTRY *thread_p)
 bool
 stx_check_stream_range (THREAD_ENTRY *thread_p, const char *ptr, INT64 size)
 {
-#if !defined (CS_MODE)
   XASL_UNPACK_INFO *unpack_info = get_xasl_unpack_info_ptr (thread_p);
   UINT64 offset;
 
@@ -128,7 +130,6 @@ stx_check_stream_range (THREAD_ENTRY *thread_p, const char *ptr, INT64 size)
       stx_set_invalid_stream (thread_p);
       return false;
     }
-#endif /* !CS_MODE */
 
   return true;
 }
@@ -389,6 +390,24 @@ stx_free_visited_ptrs (THREAD_ENTRY *thread_p, bool is_tree_built)
 }
 
 /*
+ * xasl_stream_check_stack () - whether the stack of the thread has room for one more level of a plan
+ *   return: false with ER_MAX_RECURSION_SQL_DEPTH set, when it has not
+ *
+ * Note: a plan is packed and unpacked level by level, before the executor counts its levels.
+ */
+bool
+xasl_stream_check_stack (void)
+{
+  if (porting_stack_has_room ())
+    {
+      return true;
+    }
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MAX_RECURSION_SQL_DEPTH, 1,
+	  prm_get_integer_value (PRM_ID_MAX_RECURSION_SQL_DEPTH));
+  return false;
+}
+
+/*
  * stx_alloc_struct () -
  *   return:
  *   size(in)   : # of bytes of the node
@@ -522,7 +541,6 @@ stx_build_string (THREAD_ENTRY *thread_p, char *ptr, char *string)
 char *
 stx_restore_string (THREAD_ENTRY *thread_p, char *&ptr)
 {
-#if !defined (CS_MODE)
   char *string;
   int length;
   int offset = 0;
@@ -585,11 +603,6 @@ stx_restore_string (THREAD_ENTRY *thread_p, char *&ptr)
     }
 
   return string;
-#else   // CS_MODE
-  int dummy;
-  ptr = or_unpack_int (ptr, &dummy);
-  return NULL;
-#endif  // CS_MODE
 }
 
 char *

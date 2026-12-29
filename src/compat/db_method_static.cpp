@@ -41,6 +41,13 @@
 #include "transform.h" /* DB_MAX_SERIAL_NAME_LENGTH */
 #include "boot.h" /* BOOT_BROKER_CLIENT_TYPE */
 #include "system_parameter.h" /* prm_get_bool_value */
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
 // ================================================================
 // authenticate methods

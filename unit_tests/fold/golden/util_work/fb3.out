@@ -1,0 +1,13 @@
+Flashback Summary
+Number of Transaction: N
+Start date - End date: N-N-N:N:N:N - N-N-N:N:N:N
+Transaction id User name Start time End time Num_insert Num_update Num_delete Table
+ N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+ N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+ N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+Enter transaction id (press -N to quit): Enter transaction id (press -N to quit):
+Enter transaction id (press -N to quit):
+[TRANSACTION ID] N
+[USER] DBA
+[ORIGINAL] update [dba.tN] set [a] = N, [b] = 'c' where [a] = N and [b] = 'a' limit N;
+[FLASHBACK] update [dba.tN] set [a] = N, [b] = 'a' where [a] = N and [b] = 'c' limit N;

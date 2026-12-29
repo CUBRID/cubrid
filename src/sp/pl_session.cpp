@@ -30,6 +30,10 @@
 
 #include "method_struct_parameter_info.hpp"
 
+#if defined (SERVER_MODE)
+#include "client_session_context.hpp"
+#endif
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -47,8 +51,8 @@ namespace cubpl
     session *s = nullptr;
     cubthread::entry *thread_p = thread_get_thread_entry_info ();
 #if defined (SERVER_MODE)
-    // only worker thread can access session
-    if (thread_p && thread_p->type != TT_WORKER)
+    // only worker threads and folded sessions' client threads (their bracket is thread-local) can access session
+    if (thread_p && thread_p->type != TT_WORKER && !csc_bracket_is_active ())
       {
 	return nullptr;
       }
@@ -410,6 +414,13 @@ namespace cubpl
 	return false;
       }
     cubthread::entry *outermost = it->second->get_thread_entry ();
+#if defined (SERVER_MODE)
+    if (outermost == thread_p)
+      {
+	/* a session of the folded server runs a callback's requests on the thread of the call itself */
+	return csc_bracket_is_active ();
+      }
+#endif
     /* an outermost call of another transaction came through another connection and waits for no reply of this one */
     return outermost != thread_p && (outermost == NULL || outermost->tran_index == thread_p->tran_index);
   }

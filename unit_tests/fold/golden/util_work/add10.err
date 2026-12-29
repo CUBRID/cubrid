@@ -1,0 +1,19 @@
+addvoldb: Add a volume-file for the database.
+usage: cubrid addvoldb [OPTION] database-name
+valid options:
+ --db-volume-size=SIZE size of additional volume; default: db_volume_size in cubrid.conf
+ --max-writesize-in-sec=SIZE the amount of volume written per second; (ex. NK, NM, NM); default: not used; minimum: NK
+ -n, --volume-name=NAME NAME of information volume; default: generate such as "db"_extN)
+ -F, --file-path=PATH PATH for adding volume file; default: volume_extension_path
+ --comment=COMMENT COMMENT for adding volume file; default: none
+ -p, --purpose=PURPOSE PURPOSE for adding volume file; allowed:
+ DATA - only for data
+ INDEX - only for indices
+ TEMP - only for temporary
+ GENERIC - for all purposes
+ -t, --voltype=VOLTYPE VOLTYPE for adding volume type; allowed:
+ PERM - permanent volume type
+ TEMP - temporary volume type
+ -S, --SA-mode stand-alone mode execution
+ -C, --CS-mode client-server mode execution
+ --dba-password=PASS password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given

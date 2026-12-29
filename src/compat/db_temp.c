@@ -49,6 +49,9 @@
 #include "execute_schema.h"
 #include "network_interface_cl.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #define ERROR_SET(error, code) \
   do {                     \
     error = code;          \

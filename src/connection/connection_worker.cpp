@@ -45,7 +45,6 @@
 #include "buffer.hpp"
 #include "thread_manager.hpp"
 #include "error_manager.h"
-#include "log_manager.h"
 #include "fault_injection.h"
 #include "perf_monitor.h"
 
@@ -947,19 +946,6 @@ namespace cubconn::connection
       }
   }
 
-  bool worker::requires_client_info (context *ctx)
-  {
-    bool is_cdc_session;
-
-    /* the CDC log-extraction channel is not a booted client; its session owner
-     * is kept in cdc_Session_owner (CBRD-27436) */
-    log_extract_owner_lock (&cdc_Session_owner);
-    is_cdc_session = (ctx->m_conn->fd == cdc_Session_owner.fd);
-    log_extract_owner_unlock (&cdc_Session_owner);
-
-    return !is_cdc_session;
-  }
-
   bool worker::is_registering_client (context *ctx)
   {
     return ctx->m_conn->has_pending_request () || ctx->m_conn->has_working_task ();
@@ -1095,7 +1081,6 @@ namespace cubconn::connection
 
     /* during shutdown, boot_client_register cannot be expected to finish */
     if (m_status != status::TERMINATING && !css_is_shutdowning_server ()
-	&& this->requires_client_info (ctx)
 	&& ctx->m_conn->get_tran_index () == NULL_TRAN_INDEX
 	&& this->is_registering_client (ctx))
       {
@@ -1132,12 +1117,9 @@ namespace cubconn::connection
     std::tie (tran_index, client_id) = this->start_connection_close (ctx);
     if (tran_index < 0 && client_id < 0)
       {
-	if (this->requires_client_info (ctx))
-	  {
-	    /* retry was skipped, so boot_client_register is not expected to publish a transaction index. */
-	    /* close without retry. */
-	    client_id = ctx->m_conn->client_id;
-	  }
+	/* retry was skipped, so boot_client_register is not expected to publish a transaction index. */
+	/* close without retry. */
+	client_id = ctx->m_conn->client_id;
       }
 
     pthread_mutex_unlock (&m_entry->tran_index_lock);

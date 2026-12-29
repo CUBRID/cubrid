@@ -1,0 +1,14 @@
+Space description for database 'futil' with pagesize NK. (log pagesize: NK)
+type purpose volume_count used_size free_size total_size
+PERMANENT PERMANENT DATA N N M N M N M
+PERMANENT TEMPORARY DATA N N M N M N M
+TEMPORARY TEMPORARY DATA N N M N M N M
+- - N N M N M N M
+Detailed space description for files:
+data_type file_count used_size file_table_size reserved_size total_size
+INDEX N N M N M N M N M
+HEAP N N M N M N M N M
+OOS N N M N M N M N M
+SYSTEM N N M N M N M N M
+TEMP N N M N M N M N M
+- N N M N M N M N M

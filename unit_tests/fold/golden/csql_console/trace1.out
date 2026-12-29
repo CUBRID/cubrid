@@ -1,0 +1,40 @@
+Execute OK. (N sec) Committed. (N sec)
+TRACE update statistics: dba.ccN (fullscan)
+TRACE histogram: bucket target N, fullscan
+TRACE histogram: N histogrammable column(s), N skipped
+TRACE histogram: single FULL heap scan of N data page(s), N row(s); NDV exact (HLL); histograms built, class statistics refreshed and histograms stored in N ms
++--- HISTOGRAM ---+
+| column : a (integer) |
+| rows : N |
+| null frequency : N |
+| mcv : N buckets : N |
++---+
++--- HISTOGRAM ---+
+| column : b (character varying) |
+| rows : N |
+| null frequency : N |
+| mcv : N buckets : N |
++---+
+TRACE update statistics: dba.ccN done in N ms
+Statistics updated successfully: N table, N columns.
+Execute OK. (N sec) Committed. (N sec)
+TRACE update statistics: dba.ccN (page sampling eligible)
+TRACE histogram: bucket target N, page sampling eligible
+TRACE histogram: N histogrammable column(s), N skipped
+TRACE histogram: single FULL heap scan of N data page(s), N row(s); NDV exact (HLL); histograms built, class statistics refreshed and histograms stored in N ms
++--- HISTOGRAM ---+
+| column : a (integer) |
+| rows : N |
+| null frequency : N |
+| mcv : N buckets : N |
++---+
++--- HISTOGRAM ---+
+| column : b (character varying) |
+| rows : N |
+| null frequency : N |
+| mcv : N buckets : N |
++---+
+TRACE update statistics: dba.ccN done in N ms
+Statistics updated successfully: N table, N columns.
+Execute OK. (N sec) Committed. (N sec)
+Execute OK. (N sec) Committed. (N sec)

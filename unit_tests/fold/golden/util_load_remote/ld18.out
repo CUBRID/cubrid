@@ -1,0 +1,3 @@
+--load-only parameter is not supported on Client-Server mode. The default behavior of loaddb is loading without checking the file.
+Start object loading.
+Total N object(s) inserted, N object(s) failed.

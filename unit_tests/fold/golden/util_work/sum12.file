@@ -1,0 +1,18 @@
+===
+ target DB: futlw (state: active)
+ report time: N-N-N N:N:N
+ checksum table name: dba.mysum, dba.mysum_schema
+===
+---
+ different table schema
+---
+NONE
+---
+table name diff chunk id chunk lower bound
+---
+NONE
+---
+table name total # of chunks # of diff chunks total/avg/min/max time
+---
+dba.db_ha_checksum_schema N N N / N / N / N (ms)
+dba.tN N N N / N / N / N (ms)

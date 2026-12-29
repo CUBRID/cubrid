@@ -1,0 +1,2 @@
+hand-copylogdb-exit > log writer: log writer shut itself down by signal.
+hand-applylogdb-exit > log applier: log applier shut itself down by signal.

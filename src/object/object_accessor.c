@@ -105,10 +105,20 @@ typedef struct argstate
   int free_overflow;
 } ARGSTATE;
 
+#if defined (SERVER_MODE)
+#include "client_session_context.hpp"
+#define obj_Method_error_msg (csc_current ()->obj_method_error_msg)
+#define obj_Method_call_level (csc_current ()->obj_method_call_level)
+#else
 char *obj_Method_error_msg;
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 static int forge_flag_pat = 0;
+#if !defined (SERVER_MODE)
 static int obj_Method_call_level = 0;
+#endif
 
 static MOP obj_find_object_by_cons_and_key (MOP classop, SM_CLASS_CONSTRAINT * cons, DB_VALUE * key,
 					    AU_FETCHMODE fetchmode);
@@ -1652,6 +1662,11 @@ obj_get_path (DB_OBJECT * object, const char *attpath, DB_VALUE * value)
   int index;
 
   error = NO_ERROR;
+  if (strlen (attpath) >= sizeof (buf))
+    {
+      ERROR0 (error, ER_OBJ_INVALID_PATH_EXPRESSION);
+      return error;
+    }
   (void) strcpy (&buf[0], attpath);
   delimiter = '.';		/* start with implicit dot */
   db_make_object (&temp_value, object);

@@ -1,0 +1,21 @@
+ *** Applied Info. *** 
+Insert count : 1000
+Update count : 0
+Delete count : 0
+Schema count : 1
+Commit count : N
+Fail count : 0
+ *** Copied Active Info. *** 
+DB name : hadb
+DB creation time : TIME
+Vol creation time : TIME
+EOF LSA : LSA
+Append LSA : LSA
+HA server state : active
+HA promotion time : TIME
+DB restore time : TIME
+Mark will be deleted : false 
+ *** Delay in Applying Copied Log *** 
+Delayed log page count : 0
+Estimated Delay : - second(s)
+rc=0

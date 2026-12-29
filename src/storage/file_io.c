@@ -89,11 +89,9 @@
 #include "tcp.h"
 #endif /* WINDOWS */
 
-#if !defined (CS_MODE)
 #include "double_write_buffer.hpp"
 #include "page_buffer.h"
 #include "log_manager.h"
-#endif /* !defined (CS_MODE) */
 
 #include "tsc_timer.h"
 
@@ -329,9 +327,7 @@ static bool fileio_dismount_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO 
 static bool fileio_dismount_temporary_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p,
 					      APPLY_ARG * ignore_arg);
 static bool fileio_dismount_volume_internal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, bool sync);
-#if !defined (CS_MODE)
 static bool fileio_is_temporary_volume_descriptor (THREAD_ENTRY * thread_p, int vol_fd);
-#endif /* !CS_MODE */
 static bool fileio_is_volume_descriptor_equal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p,
 					       APPLY_ARG * arg);
 static bool fileio_is_volume_id_gt (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * arg);
@@ -350,6 +346,18 @@ static bool fileio_synchronize_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_IN
 static FILEIO_SYSTEM_VOLUME_INFO *fileio_alloc_system_volume_info (void);
 static void fileio_free_system_volume_info (FILEIO_SYSTEM_VOLUME_INFO * sys_vol_info_p);
 static int fileio_cache (VOLID volid, const char *vlabel, int vdes, FILEIO_LOCKF_TYPE lockf_type);
+#if defined(SERVER_MODE)
+/* A log receiver's thread mounts the copy log of its peer, whose volume numbers are those of the server's own
+ * log: its descriptors stay out of the volume cache, as they did in the copylogdb process, so the server's lookup
+ * of its log by volume number never meets a copy log. */
+static thread_local bool fileio_Thread_keeps_own_volumes = false;
+/* The log appliers of a server are threads of one process, which the file lock of the owner record
+ * ($CUBRID/var/APPLYLOGDB/<db>) does not keep apart: the record is read, checked and written under this mutex,
+ * so the applier of one peer at a time holds the database. */
+/* *INDENT-OFF* */
+static std::mutex fileio_La_dbname_mutex;
+/* *INDENT-ON* */
+#endif /* SERVER_MODE */
 static void fileio_decache (THREAD_ENTRY * thread_p, int vdes);
 static VOLID fileio_get_volume_id (int vdes);
 static bool fileio_is_volume_label_equal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * arg);
@@ -427,6 +435,11 @@ fileio_compensate_flush (THREAD_ENTRY * thread_p, int fd, int npage)
   if (thread_p == NULL)
     {
       thread_p = thread_get_thread_entry_info ();
+    }
+
+  if (fileio_Thread_keeps_own_volumes)
+    {
+      return;			/* a copy log is no part of the flush of the database */
     }
 
   rv = fileio_flush_control_get_token (thread_p, npage);
@@ -1510,6 +1523,11 @@ fileio_lock_la_dbname (int *lockf_vdes, char *db_name, char *log_path)
   char lock_dir[PATH_MAX], lock_path[PATH_MAX];
   char tmp_db_name[DB_MAX_IDENTIFIER_LENGTH], tmp_log_path[PATH_MAX];
   char format_string[PATH_MAX];
+#if defined(SERVER_MODE)
+  /* *INDENT-OFF* */
+  std::lock_guard<std::mutex> owner_guard (fileio_La_dbname_mutex);
+  /* *INDENT-ON* */
+#endif /* SERVER_MODE */
 
   envvar_vardir_file (lock_dir, sizeof (lock_dir), "APPLYLOGDB");
   if (snprintf (lock_path, sizeof (lock_path) - 1, "%s/%s", lock_dir, db_name) < 0)
@@ -1652,6 +1670,11 @@ fileio_unlock_la_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
   off_t end_offset;
   FILE *fp = NULL;
   char lock_dir[PATH_MAX], lock_path[PATH_MAX];
+#if defined(SERVER_MODE)
+  /* *INDENT-OFF* */
+  std::lock_guard<std::mutex> owner_guard (fileio_La_dbname_mutex);
+  /* *INDENT-ON* */
+#endif /* SERVER_MODE */
 
   envvar_vardir_file (lock_dir, sizeof (lock_dir), "APPLYLOGDB");
   if (snprintf (lock_path, sizeof (lock_path) - 1, "%s/%s", lock_dir, db_name) < 0)
@@ -1854,13 +1877,10 @@ fileio_initialize_pages (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_p
     }
 #endif
 
-#if !defined (CS_MODE)
   skip_flush = dwb_is_created ();
-#endif
 
   for (page_id = start_pageid; page_id < npages + start_pageid; page_id++)
     {
-#if !defined(CS_MODE)
       /* check for interrupts from user (i.e. Ctrl-C) */
       if ((page_id % FILEIO_CHECK_FOR_INTERRUPT_INTERVAL) == 0)
 	{
@@ -1869,7 +1889,6 @@ fileio_initialize_pages (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_p
 	      return NULL;
 	    }
 	}
-#endif /* !CS_MODE */
 
 #if !defined(NDEBUG)
       /* skip volume header page to find abnormal update */
@@ -2091,14 +2110,12 @@ fileio_create (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
   int o_sync;
 #endif /* WINDOWS */
 
-#if !defined(CS_MODE)
   /* Make sure that the volume is not already mounted. if it is, dismount the volume. */
   vol_fd = fileio_find_volume_descriptor_with_label (vol_label_p);
   if (vol_fd != NULL_VOLDES)
     {
       fileio_dismount (thread_p, vol_fd);
     }
-#endif /* !CS_MODE */
 
 #if defined(WINDOWS)
   sh_flag = is_do_lock ? _SH_DENYWR : _SH_DENYNO;
@@ -2175,7 +2192,6 @@ fileio_create (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
 	}
 #endif /* !WINDOWS */
 
-#if !defined(CS_MODE)
       if (fileio_cache (vol_id, vol_label_p, vol_fd, lockf_type) != vol_fd)
 	{
 	  /* This should not happen, the volume seems to be mounted by someone else */
@@ -2185,7 +2201,6 @@ fileio_create (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
 
 	  return vol_fd;
 	}
-#endif /* !CS_MODE */
     }
 
   er_log_debug (ARG_FILE_LINE, "Created volume %s\n", vol_label_p);
@@ -2297,7 +2312,15 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
   (void) fileio_initialize_res (thread_p, io_page_p, (PGLENGTH) page_size);
 
 #if !defined (CS_MODE)
-  if (is_sweep_clean && dwb_is_created ())
+#if defined (SERVER_MODE)
+  /* A copy log is written as the copylogdb process wrote it: without DWB, and its formatted pages have no number, which
+   * the next start tells a page that is only formatted by (fileio_is_formatted_page ()). */
+  const bool uses_dwb = dwb_is_created () && !fileio_Thread_keeps_own_volumes;
+#else /* !SERVER_MODE */
+  const bool uses_dwb = dwb_is_created ();
+#endif /* !SERVER_MODE */
+
+  if (is_sweep_clean && uses_dwb)
     {
       bool all_sync;
 
@@ -2390,7 +2413,6 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
   return vol_fd;
 }
 
-#if !defined (CS_MODE)
 /*
  * fileio_expand_to () -  Expand a volume to the given number of pages.
  *
@@ -2563,7 +2585,6 @@ fileio_expand_to (THREAD_ENTRY * thread_p, VOLID vol_id, DKNPAGES size_npages, D
 
   return error_code;
 }
-#endif /* not CS_MODE */
 
 #if defined(ENABLE_UNUSED_FUNCTION)
 /*
@@ -2630,7 +2651,6 @@ fileio_unformat (THREAD_ENTRY * thread_p, const char *vol_label_p)
   fileio_unformat_and_rename (thread_p, vol_label_p, NULL);
 }
 
-#if !defined (CS_MODE)
 /*
  * fileio_is_temporary_volume_descriptor () - Find if the descriptor belongs to a temporary volume
  *   return: true if vol_fd is a mounted temporary volume
@@ -2649,7 +2669,6 @@ fileio_is_temporary_volume_descriptor (THREAD_ENTRY * thread_p, int vol_fd)
   arg.vdes = vol_fd;
   return fileio_traverse_temporary_volume (thread_p, fileio_is_volume_descriptor_equal, &arg) != NULL;
 }
-#endif /* !CS_MODE */
 
 /*
  * fileio_unformat_and_rename () - DESTROY A VOLUME
@@ -2667,7 +2686,6 @@ fileio_unformat_and_rename (THREAD_ENTRY * thread_p, const char *vol_label_p, co
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL elapsed_time;
 #endif
-#if !defined(CS_MODE)
   int vol_fd;
   char vlabel_p[PATH_MAX];
 
@@ -2688,7 +2706,6 @@ fileio_unformat_and_rename (THREAD_ENTRY * thread_p, const char *vol_label_p, co
 	  fileio_dismount (thread_p, vol_fd);
 	}
     }
-#endif /* !CS_MODE */
 
 #if defined (EnableThreadMonitoring)
   if (0 < prm_get_integer_value (PRM_ID_MNT_WAITING_THREAD))
@@ -2808,11 +2825,7 @@ fileio_copy_volume (THREAD_ENTRY * thread_p, int from_vol_desc, DKNPAGES npages,
 	}
     }
 
-#if !defined(CS_MODE)
   if (dwb_synchronize (thread_p, to_vol_desc, to_vol_label_p) != to_vol_desc)
-#else
-  if (fileio_synchronize (thread_p, to_vol_desc, to_vol_label_p, true) != to_vol_desc)
-#endif
     {
       goto error;
     }
@@ -2876,7 +2889,6 @@ fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DK
     }
   free_and_init (malloc_io_page_p);
 
-#if !defined(CS_MODE)
   /* This also writes out the DWB copy of the header page before disk_format writes the final header page directly
    * (after restart, the page buffer does not use DWB for a volume with temporary purposes). */
   if (dwb_synchronize (thread_p, vol_fd, vlabel) != vol_fd)
@@ -2890,12 +2902,6 @@ fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DK
     {
       success = ER_FAILED;
     }
-#else
-  if (fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
-    {
-      success = ER_FAILED;
-    }
-#endif
 
   return success;
 }
@@ -2918,7 +2924,6 @@ fileio_mount (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *v
   int vol_fd;
   int sh_flags;
 
-#if !defined(CS_MODE)
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLDES);
 
   /* Is volume already mounted ? */
@@ -2927,7 +2932,6 @@ fileio_mount (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *v
     {
       return vol_fd;
     }
-#endif /* !CS_MODE */
 
   sh_flags = lock_wait > 0 ? _SH_DENYWR : _SH_DENYNO;
 
@@ -2946,14 +2950,12 @@ fileio_mount (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *v
       return NULL_VOLDES;
     }
 
-#if !defined(CS_MODE)
   /* Cache mounting information */
   if (fileio_cache (vol_id, vol_label_p, vol_fd, FILEIO_NOT_LOCKF) != vol_fd)
     {
       fileio_dismount (thread_p, vol_fd);
       return NULL_VOLDES;
     }
-#endif /* !CS_MODE */
 
   return vol_fd;
 
@@ -2966,7 +2968,6 @@ fileio_mount (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *v
   time_t last_modification_time = 0;
   off_t last_size = 0;
 
-#if !defined(CS_MODE)
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLDES);
 
   /* Is volume already mounted ? */
@@ -2975,7 +2976,6 @@ fileio_mount (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *v
     {
       return vol_fd;
     }
-#endif /* !CS_MODE */
 
   o_sync = (is_do_sync != false) ? O_SYNC : 0;
 
@@ -3070,14 +3070,12 @@ start:
 	}
     }
 
-#if !defined(CS_MODE)
   /* Cache mounting information */
   if (fileio_cache (vol_id, vol_label_p, vol_fd, lockf_type) != vol_fd)
     {
       fileio_dismount (thread_p, vol_fd);
       return NULL_VOLDES;
     }
-#endif /* !CS_MODE */
 
   if (prm_get_bool_value (PRM_ID_DBFILES_PROTECT) == true && vol_fd > 0)
     {
@@ -3087,6 +3085,17 @@ start:
   return vol_fd;
 #endif /* WINDOWS */
 }
+
+#if defined(SERVER_MODE)
+/*
+ * fileio_set_thread_keeps_own_volumes () - the volumes this thread mounts from now on stay out of the volume cache
+ */
+void
+fileio_set_thread_keeps_own_volumes (bool keeps)
+{
+  fileio_Thread_keeps_own_volumes = keeps;
+}
+#endif /* SERVER_MODE */
 
 /*
  * fileio_dismount () - Dismount the volume associated with the given volume
@@ -3109,11 +3118,14 @@ fileio_dismount (THREAD_ENTRY * thread_p, int vol_fd)
    */
   vlabel = fileio_get_volume_label_by_fd (vol_fd, PEEK);
 
-#if !defined(CS_MODE)
-  (void) dwb_synchronize (thread_p, vol_fd, vlabel);
-#else
-  (void) fileio_synchronize (thread_p, vol_fd, vlabel, true);
-#endif
+#if defined(SERVER_MODE)
+  if (fileio_Thread_keeps_own_volumes)
+    {
+      (void) fileio_synchronize (thread_p, vol_fd, vlabel, true);
+    }
+  else
+#endif /* SERVER_MODE */
+    (void) dwb_synchronize (thread_p, vol_fd, vlabel);
 
 #if !defined(WINDOWS)
   lockf_type = fileio_get_lockf_type (vol_fd);
@@ -3335,11 +3347,7 @@ fileio_dismount_volume_internal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * v
     {
       if (sync)
 	{
-#if !defined(CS_MODE)
 	  (void) dwb_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel);
-#else
-	  (void) fileio_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel, true);
-#endif
 	}
 
 #if !defined(WINDOWS)
@@ -4017,7 +4025,6 @@ void *
 fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_page_p, PAGEID page_id,
 			    size_t page_size, bool ensure_metadata)
 {
-#if !defined (CS_MODE)
   bool skip_flush = false;
   DWB_SLOT *p_dwb_slot = NULL;
   VPID vpid;
@@ -4085,9 +4092,6 @@ fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * i
   write_mode = (skip_flush || is_temp_purpose) ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
 
   return fileio_write (thread_p, vol_fd, io_page_p, page_id, page_size, write_mode);
-#else
-  return fileio_write (thread_p, vol_fd, io_page_p, page_id, page_size, FILEIO_WRITE_DEFAULT_WRITE);
-#endif
 }
 
 /*
@@ -4428,9 +4432,7 @@ fileio_writev (THREAD_ENTRY * thread_p, int vol_fd, void **io_page_array, PAGEID
   int i;
   FILEIO_WRITE_MODE write_mode = FILEIO_WRITE_DEFAULT_WRITE;
 
-#if !defined (CS_MODE)
   write_mode = dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
-#endif
 
   for (i = 0; i < npages; i++)
     {
@@ -4662,14 +4664,12 @@ fileio_synchronize_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_inf
 	  return false;
 	}
 
-#if !defined (CS_MODE)
       /* The contents of a volume with temporary purposes are not used by recovery. Its header page is synchronized
        * where it is written (see disk_sync_if_temporary_purpose). False until restart recovery is finished. */
       if (pgbuf_is_temporary_purpose_volume (vol_info_p->volid))
 	{
 	  return found;
 	}
-#endif /* !CS_MODE */
 
       fileio_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel, false);
     }
@@ -4697,10 +4697,8 @@ fileio_synchronize_all (THREAD_ENTRY * thread_p)
 
   er_stack_push ();
 
-#if !defined (CS_MODE)
   /* Flush DWB before volume data. */
   success = dwb_flush_force (thread_p, &all_sync);
-#endif
 
   /* Check whether the volumes were flushed. */
   if (success == NO_ERROR && all_sync == false)
@@ -5154,14 +5152,12 @@ fileio_is_volume_exist (const char *vol_label_p)
 {
   int vol_fd;
 
-#if !defined(CS_MODE)
   /* Is volume already mounted ? */
   vol_fd = fileio_find_volume_descriptor_with_label (vol_label_p);
   if (vol_fd != NULL_VOLDES)
     {
       return true;
     }
-#endif /* !CS_MODE */
 
   /* Check the existance of the file by opening the file */
   vol_fd = fileio_open (vol_label_p, O_RDONLY, 0);
@@ -5864,6 +5860,19 @@ fileio_make_dwb_name (char *dwb_name_p, const char *dwb_path_p, const char *db_n
 }
 
 /*
+ * fileio_make_crash_block_name () - Build the name of the crash block record (CBRD-27430)
+ *   return: void
+ *   name_p(out): the name of the record
+ *   log_path_p(in): log path
+ *   log_prefix_p(in): log prefix
+ */
+void
+fileio_make_crash_block_name (char *name_p, const char *log_path_p, const char *log_prefix_p)
+{
+  sprintf (name_p, "%s%s%s%s", log_path_p, FILEIO_PATH_SEPARATOR (log_path_p), log_prefix_p, FILEIO_SUFFIX_CRASH_BLOCK);
+}
+
+/*
  * fileio_make_keys_name () - Build the name of KEYS file  (for TDE Master Key)
  *   return: void
  *   keys_name_p(out): the name of KEYS file
@@ -5965,6 +5974,13 @@ fileio_cache (VOLID vol_id, const char *vol_label_p, int vol_fd, FILEIO_LOCKF_TY
   FILEIO_VOLUME_INFO *vol_info_p;
   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p;
   int i, j, rv;
+
+#if defined(SERVER_MODE)
+  if (fileio_Thread_keeps_own_volumes)
+    {
+      return vol_fd;
+    }
+#endif /* SERVER_MODE */
 
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLDES);
 
@@ -6897,7 +6913,7 @@ fileio_lob_remove_dir (char *path)
 
   return NO_ERROR;
 #else /* SERVER_MODE || SA_MODE */
-  return ER_FAILED;		/* Not supported in CS_MODE because it handles server-side external storage. */
+  return ER_FAILED;		/* Not supported outside the engine because it handles server-side external storage. */
 #endif /* SERVER_MODE || SA_MODE */
 }
 
@@ -6981,6 +6997,6 @@ fileio_lob_remove_matching_dir (const char *keyword)
 
   return NO_ERROR;
 #else /* SERVER_MODE || SA_MODE */
-  return ER_FAILED;		/* Not supported in CS_MODE because it handles server-side external storage. */
+  return ER_FAILED;		/* Not supported outside the engine because it handles server-side external storage. */
 #endif /* SERVER_MODE || SA_MODE */
 }

@@ -1,0 +1,13 @@
+*** CUBRID cleanfiledb (Database: futlw) ***
+ Summary of invalid files cleaned:
+ ===
+ Type Cleaned Count Status
+ ===
+ Heap N Success
+ Heap Overflow N Success
+ B-Tree N Success
+ B-Tree Overflow N Success
+ ---
+ Total N
+ ===
+ Cleanup execution finished successfully.

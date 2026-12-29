@@ -38,12 +38,14 @@
 #include <array>
 #include <map>
 #include <utility>
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
-CUB_THREAD_LOCAL int sp_In_sql_depth = 0;
-CUB_THREAD_LOCAL int sp_In_trigger_depth = 0;
-CUB_THREAD_LOCAL int sp_Trigger_call_depth = 0;
-CUB_THREAD_LOCAL bool sp_In_statement_savepoint = false;
-CUB_THREAD_LOCAL bool sp_Object_lock_only = false;
+SP_CONTEXT_TLS int sp_In_sql_depth = 0;
+SP_CONTEXT_TLS int sp_In_trigger_depth = 0;
+SP_CONTEXT_TLS int sp_Trigger_call_depth = 0;
+SP_CONTEXT_TLS bool sp_In_statement_savepoint = false;
+SP_CONTEXT_TLS bool sp_Object_lock_only = false;
 
 enum sp_frame_type
 {
@@ -63,22 +65,20 @@ struct sp_frame
   std::vector<OID> hierarchy_class_oids;
 };
 
-static CUB_THREAD_LOCAL std::vector<sp_frame> sp_Frames;
-static CUB_THREAD_LOCAL unsigned int sp_Frames_version = 0;
+static SP_CONTEXT_TLS std::vector<sp_frame> sp_Frames;
+static SP_CONTEXT_TLS unsigned int sp_Frames_version = 0;
 
 /* classes a client write was allowed for, while sp_Frames_version and sp_In_sql_depth stay */
-static CUB_THREAD_LOCAL std::vector<std::pair<OID, bool>> sp_Allowed_writes;
-static CUB_THREAD_LOCAL unsigned int sp_Allowed_writes_version = 0;
-static CUB_THREAD_LOCAL int sp_Allowed_writes_depth = 0;
+static SP_CONTEXT_TLS std::vector<std::pair<OID, bool>> sp_Allowed_writes;
+static SP_CONTEXT_TLS unsigned int sp_Allowed_writes_version = 0;
+static SP_CONTEXT_TLS int sp_Allowed_writes_depth = 0;
 
 /* what an XASL writes, by its XASL_ID: the SHA-1 and the time it was stored */
 #define SP_XASL_WRITES_MAX 256
 using sp_xasl_writes_key = std::array<INT32, 7>;
-static CUB_THREAD_LOCAL std::map<sp_xasl_writes_key, xasl_stmt_info> sp_Xasl_writes;
+static SP_CONTEXT_TLS std::map<sp_xasl_writes_key, xasl_stmt_info> sp_Xasl_writes;
 
-#if defined (SA_MODE)
-CUB_THREAD_LOCAL bool sp_Sa_query_request = false;
-#endif /* SA_MODE */
+SP_CONTEXT_TLS bool sp_Sa_query_request = false;
 
 sp_stmt_category
 sp_stmt_category_of (const PT_NODE *statement, PT_NODE_TYPE stmt_type)
@@ -602,7 +602,7 @@ sp_check_writes (const std::vector<OID> &write_class_oids, bool cascades)
       return NO_ERROR;
     }
 
-  assert ((!sp_Frames.empty () && sp_Frames.front ().depth < sp_In_sql_depth) || db_Disable_modifications > 0);
+  assert ((!sp_Frames.empty () && sp_Frames.front ().depth < sp_In_sql_depth) || db_Client_disable_modifications > 0);
   if (sp_Frames.empty () || sp_Frames.front ().depth >= sp_In_sql_depth)
     {
       return NO_ERROR;
@@ -784,7 +784,7 @@ sp_check_object_write (DB_OBJECT *object)
       return NO_ERROR;
     }
 
-  assert ((!sp_Frames.empty () && sp_Frames.front ().depth < sp_In_sql_depth) || db_Disable_modifications > 0);
+  assert ((!sp_Frames.empty () && sp_Frames.front ().depth < sp_In_sql_depth) || db_Client_disable_modifications > 0);
   if (sp_Frames.empty () || sp_Frames.front ().depth >= sp_In_sql_depth)
     {
       return NO_ERROR;
@@ -999,7 +999,5 @@ sp_reset_context (void)
   sp_Trigger_call_depth = 0;
   sp_In_statement_savepoint = false;
   sp_Object_lock_only = false;
-#if defined (SA_MODE)
   sp_Sa_query_request = false;
-#endif /* SA_MODE */
 }

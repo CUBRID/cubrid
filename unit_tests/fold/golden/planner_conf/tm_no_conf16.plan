@@ -1,0 +1,151 @@
+Q1: select /*+ recompile */ count(*) from p663s a, p663s b where a.b = b.b
+Join graph segments (f indicates final):
+seg[0]: [0]
+seg[1]: b[0]
+seg[2]: [1]
+seg[3]: b[1]
+Join graph nodes:
+node[0]: dba.p663s a(50000/113) (loc 0)
+node[1]: dba.p663s b(50000/113) (loc 1)
+Join graph equivalence classes:
+eqclass[0]: b[0] b[1]
+Join graph edges:
+term[0]: a.b=b.b (sel 2E-05) (join term) (mergeable) (inner-join) (loc 0)
+
+Query plan:
+
+hash-join (inner join)
+    edge:  term[0]
+    outer: sscan
+               class: a node[0]
+               cost:  238 card 50000
+    inner: sscan
+               class: b node[1]
+               cost:  238 card 50000
+    cost:  8825 card 50000
+
+Query stmt:
+
+select count(*) from p663s a, p663s b where a.b=b.b
+
+
+Q2: select /*+ recompile */ count(b) from p663s where b > 0
+Join graph segments (f indicates final):
+seg[0]: [0]
+seg[1]: b[0] (f)
+Join graph nodes:
+node[0]: dba.p663s dba.p663s(50000/113) (sargs 0) (loc 0)
+Join graph terms:
+term[0]: [dba.p663s].b range (0 gt_inf max) (sel 1) (rank 2) (sarg term) (not-join eligible) (loc 0)
+
+Query plan:
+
+sscan
+    class: p663s node[0]
+    sargs: term[0]
+    cost:  238 card 50000
+
+Query stmt:
+
+select count(p663s.b) from p663s p663s where (p663s.b> ?:0 )
+
+
+Q3: select /*+ recompile */ count(*) from p663s a, p663s b, p663s c where a.b = b.b and b.a = c.a and c.b > 10
+Join graph segments (f indicates final):
+seg[0]: [0]
+seg[1]: b[0]
+seg[2]: [1]
+seg[3]: b[1]
+seg[4]: a[1]
+seg[5]: [2]
+seg[6]: a[2]
+seg[7]: b[2]
+Join graph nodes:
+node[0]: dba.p663s a(50000/113) (loc 0)
+node[1]: dba.p663s b(50000/113) (loc 1)
+node[2]: dba.p663s c(50000/113) (sargs 2) (loc 2)
+Join graph equivalence classes:
+eqclass[0]: b[0] b[1]
+eqclass[1]: a[1] a[2]
+Join graph edges:
+term[0]: a.b=b.b (sel 2E-05) (join term) (mergeable) (inner-join) (loc 0)
+term[1]: b.a=c.a (sel 2E-05) (join term) (mergeable) (inner-join) (indexable a[1] a[2]) (loc 0)
+Join graph terms:
+term[2]: c.b range (10 gt_inf max) (sel 0.9998) (rank 2) (sarg term) (not-join eligible) (loc 0)
+
+Query plan:
+
+hash-join (inner join)
+    edge:  term[0]
+    outer: hash-join (inner join)
+               edge:  term[1]
+               outer: sscan
+                          class: b node[1]
+                          cost:  238 card 50000
+               inner: sscan
+                          class: c node[2]
+                          sargs: term[2]
+                          cost:  238 card 49990
+               cost:  8824 card 49990
+    inner: sscan
+               class: a node[0]
+               cost:  238 card 50000
+    cost:  17410 card 49990
+
+Query stmt:
+
+select count(*) from p663s a, p663s b, p663s c where a.b=b.b and b.a=c.a and (c.b> ?:0 )
+
+
+Q4: select /*+ recompile */ count(*) from p663l a, p663l b where a.b = b.b
+Join graph segments (f indicates final):
+seg[0]: [0]
+seg[1]: b[0]
+seg[2]: [1]
+seg[3]: b[1]
+Join graph nodes:
+node[0]: dba.p663l a(300000/657) (loc 0)
+node[1]: dba.p663l b(300000/657) (loc 1)
+Join graph equivalence classes:
+eqclass[0]: b[0] b[1]
+Join graph edges:
+term[0]: a.b=b.b (sel 3.33333E-06) (join term) (mergeable) (inner-join) (loc 0)
+
+Query plan:
+
+parallel hash-join (inner join)
+    edge:  term[0]
+    outer: parallel sscan
+               class: a node[0]
+               cost:  704 card 300000
+    inner: parallel sscan
+               class: b node[1]
+               cost:  704 card 300000
+    cost:  31953 card 300000
+
+Query stmt:
+
+select count(*) from p663l a, p663l b where a.b=b.b
+
+
+Q5: select /*+ recompile */ count(b) from p663l where b > 0
+Join graph segments (f indicates final):
+seg[0]: [0]
+seg[1]: b[0] (f)
+Join graph nodes:
+node[0]: dba.p663l dba.p663l(300000/657) (sargs 0) (loc 0)
+Join graph terms:
+term[0]: [dba.p663l].b range (0 gt_inf max) (sel 1) (rank 2) (sarg term) (not-join eligible) (loc 0)
+
+Query plan:
+
+sscan
+    class: p663l node[0]
+    sargs: term[0]
+    cost:  1407 card 300000
+
+Query stmt:
+
+select count(p663l.b) from p663l p663l where (p663l.b> ?:0 )
+
+

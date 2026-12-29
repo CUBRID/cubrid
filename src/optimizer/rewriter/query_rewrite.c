@@ -26,6 +26,9 @@
 
 #include "query_rewrite.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 
 /*
  * qo_rewrite_queries () - checks all subqueries for rewrite optimizations

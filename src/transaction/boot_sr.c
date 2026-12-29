@@ -89,6 +89,7 @@
 #include "es_posix.h"
 
 #if defined(SERVER_MODE)
+#include "boot_cl.h"
 #include "connection_sr.h"
 #include "server_support.h"
 #include "pl_sr.h"
@@ -156,7 +157,7 @@ bool boot_Enabled_flush_daemons = false;
 #endif /* SERVER_MODE */
 
 #if defined(SERVER_MODE)
-/* boot_cl.c:boot_Host_name[] if CS_MODE and SA_MODE */
+/* boot_cl.c:boot_Host_name[] in SA_MODE */
 char boot_Host_name[CUB_MAXHOSTNAMELEN] = "";
 #endif /* SERVER_MODE */
 
@@ -2760,6 +2761,15 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
+#if defined (SERVER_MODE)
+  /* the client-half modules every in-process session shares, before the server accepts a session */
+  error_code = boot_initialize_client_modules ();
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+#endif /* SERVER_MODE */
+
   error_code = session_states_init (thread_p);
   if (error_code != NO_ERROR)
     {
@@ -3337,7 +3347,7 @@ boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * c
     }
 
   /* from this host or an HA node, an admin or log replicator client goes in without the proof */
-  if (conn != NULL && (css_peer_is_this_host (conn->fd) || css_is_ha_node_address (conn->fd)))
+  if (conn != NULL && (conn->fold_peer_near || css_peer_is_this_host (conn->fd) || css_is_ha_node_address (conn->fd)))
     {
       return NO_ERROR;
     }
@@ -4202,6 +4212,9 @@ boot_server_all_finalize (THREAD_ENTRY * thread_p, ER_FINAL_CODE is_er_final,
 
   if (shutdown_common_modules == BOOT_SHUTDOWN_ALL_MODULES)
     {
+#if defined (SERVER_MODE)
+      boot_finalize_client_modules ();
+#endif /* SERVER_MODE */
       es_final ();
       /* the key pair table's string targets are cached domains */
       domain_type_pair_table_final ();

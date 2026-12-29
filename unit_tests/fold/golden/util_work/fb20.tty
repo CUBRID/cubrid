@@ -1,0 +1,14 @@
+Flashback Summary
+Number of Transaction: N
+Start date - End date: N-N-N:N:N:N - N-N-N:N:N:N
+Transaction id User name Start time End time Num_insert Num_update Num_delete Table
+ N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+ N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+press 'q' to quit or press anything to continuex-N^J<ERASE> N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+ N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+ N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+ N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+ N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+ N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+press 'q' to quit or press anything to continue<ERASE> N DBA N-N-N:N:N:N N-N-N:N:N:N N N N dba.tN
+Enter transaction id (press -N to quit): Transaction ID should be entered in N seconds. The timeout can be adjusted through the 'flashback_timeout' setting in 'cubrid.conf'

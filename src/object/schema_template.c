@@ -52,6 +52,8 @@
 #endif
 
 #include "dbtype.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define DOWNCASE_NAME(a, b) \
   do { \
@@ -1577,6 +1579,7 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
 	  ERROR1 (error, ER_SM_CONSTRAINT_NOT_FOUND, constraint_name);
 	}
 
+      /* newval lends oldval's set to the put, which copies it: the clear of oldval frees it */
       db_make_sequence (&newval, seq);
       if (classobj_put_prop (template_->properties, prop_type, &newval) < 0)
 	{
@@ -1589,7 +1592,6 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
     }
 
   pr_clear_value (&oldval);
-  pr_clear_value (&newval);
 
   return error;
 }
@@ -2705,26 +2707,25 @@ smt_add_method_any (SM_TEMPLATE * template_, const char *name, const char *funct
 	  return error;
 	}
 
-      /* NEED TO CHECK FOR IDENTIFIER LENGTH OVERFLOW !!! */
-
       if (function != NULL)
 	{
-	  sprintf (iname, "%s", function);
+	  snprintf (iname, sizeof (iname), "%s", function);
 	}
       else
 	{
 	  if (template_->name != NULL)
 	    {
-	      sprintf (iname, "%s_%s", sm_remove_qualifier_name (template_->name), name);
+	      snprintf (iname, sizeof (iname), "%s_%s", sm_remove_qualifier_name (template_->name), name);
 	    }
 	  else if (template_->op != NULL)
 	    {
-	      sprintf (iname, "%s_%s", sm_remove_qualifier_name (sm_get_ch_name (template_->op)), name);
+	      snprintf (iname, sizeof (iname), "%s_%s", sm_remove_qualifier_name (sm_get_ch_name (template_->op)),
+			name);
 	    }
 	  else
 	    {
 	      /* this should be an error */
-	      sprintf (iname, "%s_%s", "unknown_class", name);
+	      snprintf (iname, sizeof (iname), "%s_%s", "unknown_class", name);
 	    }
 	}
 

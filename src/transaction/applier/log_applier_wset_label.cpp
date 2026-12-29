@@ -25,14 +25,47 @@
 
 #include <assert.h>
 
+#include "log_applier_run.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+#if !defined (SERVER_MODE)
 static bool la_Wset_label_stored = false;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Wset_label_tranid = 0;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static LOG_LSA la_Wset_label_dependency_lsa = LSA_INITIALIZER;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static LOG_LSA la_Wset_label_gap_lsa = LSA_INITIALIZER;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static bool la_Wset_label_exact = false;
+#endif /* !SERVER_MODE */
+
+#if defined (SERVER_MODE)
+/* the module's part of the run of the applier the calling thread works for (log_applier_run.hpp) */
+// *INDENT-OFF*
+struct la_wset_label_run_part
+{
+  bool la_Wset_label_stored = false;
+  int la_Wset_label_tranid = 0;
+  LOG_LSA la_Wset_label_dependency_lsa = LSA_INITIALIZER;
+  LOG_LSA la_Wset_label_gap_lsa = LSA_INITIALIZER;
+  bool la_Wset_label_exact = false;
+};
+// *INDENT-ON*
+static la_run_module_part<la_wset_label_run_part> la_wset_label_run_part_registrar (LA_RUN_WSET_LABEL);
+#define LA_THIS_PART LA_RUN_PART (la_wset_label_run_part, LA_RUN_WSET_LABEL)
+#define la_Wset_label_stored (LA_THIS_PART.la_Wset_label_stored)
+#define la_Wset_label_tranid (LA_THIS_PART.la_Wset_label_tranid)
+#define la_Wset_label_dependency_lsa (LA_THIS_PART.la_Wset_label_dependency_lsa)
+#define la_Wset_label_gap_lsa (LA_THIS_PART.la_Wset_label_gap_lsa)
+#define la_Wset_label_exact (LA_THIS_PART.la_Wset_label_exact)
+#endif /* SERVER_MODE */
 
 /*
  * la_wset_label_store - retain a writeset label until its transaction boundary is read

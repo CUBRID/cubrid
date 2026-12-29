@@ -58,11 +58,7 @@
 #include "tcp.h"
 #endif /* !WINDOWS */
 
-#if defined (CS_MODE)
-#include "network_interface_cl.h"
-#else
 #include "boot_sr.h"
-#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 

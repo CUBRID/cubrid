@@ -53,6 +53,8 @@
 #include "execute_statement.h"
 #include "log_lsa.hpp"
 #include "object_primitive.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define WS_SET_FOUND_DELETED(mop) WS_SET_DELETED(mop)
 #define MAX_FETCH_SIZE 64
@@ -116,7 +118,11 @@ static volatile sig_atomic_t lc_Is_siginterrupt = false;
 
 /* Called for each object the server did not store because its flush error was on the ignore list
  * (ws_set_ignore_error_list_for_mflush ()). See locator_set_flush_ignored_handler (). */
+#if defined (SERVER_MODE)
+#define lc_Flush_ignored_handler (csc_ws ()->flush_ignored_handler)
+#else
 static LC_FLUSH_IGNORED_HANDLER lc_Flush_ignored_handler = NULL;
+#endif
 
 #if defined(CUBRID_DEBUG)
 static void locator_dump_mflush (FILE * out_fp, LOCATOR_MFLUSH_CACHE * mflush);
@@ -195,12 +201,18 @@ locator_reserve_class_name (const char *class_name, OID * class_oid)
 void
 locator_set_sig_interrupt (int set)
 {
+#if defined (SERVER_MODE)
+  /* In a folded session, cancel sets tdes->interrupt directly through the control channel
+   * without touching lc_Is_siginterrupt, so a clear (set == 0) must still reach the server, which clears only the
+   * interrupt that cancel set (log_set_interrupt). */
+  log_set_interrupt (set);
+#else /* SERVER_MODE */
   if (set != 0 || lc_Is_siginterrupt != 0)
     {
       lc_Is_siginterrupt = set;
       log_set_interrupt (set);
     }
-
+#endif /* !SERVER_MODE */
 }
 
 /*
@@ -6334,11 +6346,11 @@ locator_lockhint_classes (int num_classes, const char **many_classnames, LOCK * 
 
   all_found = LC_CLASSNAME_EXIST;
   need_call_server = need_flush = false;
-#if defined (CS_MODE)
-  /* only the server takes the repeatable read lock, even when every class is already locked; a hint without classes
+#if defined (SERVER_MODE)
+  /* only this request takes the repeatable read lock, even when every class is already locked; a hint without classes
    * is never sent */
   need_call_server = (lock_rr_tran != NULL_LOCK && num_classes > 0);
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
   /*
    * Check if we need to call the server
@@ -7119,7 +7131,11 @@ end:
 
 //
 // class locator_repl
+#if defined (SERVER_MODE)
+thread_local class locator_repl __gv_locator_repl;
+#else
 CUB_THREAD_LOCAL class locator_repl __gv_locator_repl;
+#endif
 
 /*
  * locator_repl_mflush_force () - Force the mflush area

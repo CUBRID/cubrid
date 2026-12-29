@@ -44,29 +44,31 @@
 
 int get_class_mops (char **class_names, int num_class, MOP ** class_list, int *num_class_list);
 int get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *num_class_mops);
+int get_class_mops_from_text (const char *text, MOP ** class_list, int *num_class_mops);
+static int get_class_mops_from_fp (FILE * input_file, MOP ** class_list, int *num_class_mops);
+
+#if defined (SERVER_MODE)
+/* the utility's console is its thin command tool's */
+#define UTIL_SERVER_TOOL_CONSOLE
+#include "utility.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
 /*
  * get_num_requested_class - Get the number of class from specified
  * input file
  *    return: error code
- *    input_filename(in): input file name
+ *    input_file(in): input file, read from its start and left at its end
  *    num_class(out) : pointer to returned number of classes
  */
 static int
-get_num_requested_class (const char *input_filename, int *num_class)
+get_num_requested_class (FILE * input_file, int *num_class)
 {
-  FILE *input_file;
   char buffer[LINE_MAX];
 
-  if (input_filename == NULL || num_class == NULL)
+  if (input_file == NULL || num_class == NULL)
     {
-      return ER_FAILED;
-    }
-
-  input_file = fopen (input_filename, "r");
-  if (input_file == NULL)
-    {
-      perror (input_filename);
       return ER_FAILED;
     }
 
@@ -75,8 +77,6 @@ get_num_requested_class (const char *input_filename, int *num_class)
     {
       (*num_class)++;
     }
-
-  fclose (input_file);
 
   return NO_ERROR;
 }
@@ -177,42 +177,31 @@ error:
 }
 
 /*
- * get_class_mops_from_file - Get a list of class mops from specified file
+ * get_class_mops_from_fp - Get a list of class mops from an open file of class names
  *    return: error code
- *    input_filename(in): input file name
+ *    input_file(in): input file, closed here
  *    class_list(out): pointer to returned list of class mops
  *    num_class_mops(out): pointer to returned number of mops
  */
-int
-get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *num_class_mops)
+static int
+get_class_mops_from_fp (FILE * input_file, MOP ** class_list, int *num_class_mops)
 {
   int status = NO_ERROR;
   int i = 0;
-  FILE *input_file;
   char buffer[LINE_MAX];
   char **class_names = NULL;
   int num_class = 0;
   int len = 0, sub_len = 0;
   const char *dot = NULL;
 
-  if (input_filename == NULL || class_list == NULL || num_class_mops == NULL)
-    {
-      return ER_FAILED;
-    }
-
   *class_list = NULL;
   *num_class_mops = 0;
-  if (get_num_requested_class (input_filename, &num_class) != NO_ERROR || num_class == 0)
+  if (get_num_requested_class (input_file, &num_class) != NO_ERROR || num_class == 0)
     {
+      fclose (input_file);
       return ER_FAILED;
     }
-
-  input_file = fopen (input_filename, "r");
-  if (input_file == NULL)
-    {
-      perror (input_filename);
-      return ER_FAILED;
-    }
+  rewind (input_file);
 
   class_names = (char **) calloc (num_class, DB_SIZEOF (char *));
   if (class_names == NULL)
@@ -284,3 +273,59 @@ end:
 
   return status;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * get_class_mops_from_text - Get a list of class mops from the content of a file of class names
+ *    return: error code
+ *    text(in): what the thin command tool read from its input file
+ *    class_list(out): pointer to returned list of class mops
+ *    num_class_mops(out): pointer to returned number of mops
+ */
+int
+get_class_mops_from_text (const char *text, MOP ** class_list, int *num_class_mops)
+{
+  FILE *input_file;
+
+  if (text == NULL || class_list == NULL || num_class_mops == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  input_file = fmemopen ((void *) text, strlen (text), "r");
+  if (input_file == NULL)
+    {
+      /* an empty file names no class */
+      return ER_FAILED;
+    }
+
+  return get_class_mops_from_fp (input_file, class_list, num_class_mops);
+}
+#else /* SERVER_MODE */
+/*
+ * get_class_mops_from_file - Get a list of class mops from specified file
+ *    return: error code
+ *    input_filename(in): input file name
+ *    class_list(out): pointer to returned list of class mops
+ *    num_class_mops(out): pointer to returned number of mops
+ */
+int
+get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *num_class_mops)
+{
+  FILE *input_file;
+
+  if (input_filename == NULL || class_list == NULL || num_class_mops == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  input_file = fopen (input_filename, "r");
+  if (input_file == NULL)
+    {
+      perror (input_filename);
+      return ER_FAILED;
+    }
+
+  return get_class_mops_from_fp (input_file, class_list, num_class_mops);
+}
+#endif /* SERVER_MODE */

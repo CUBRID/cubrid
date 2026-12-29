@@ -63,6 +63,9 @@
 #include "porting.h"
 #include "util_func.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 char db_err_log_file[BROKER_PATH_MAX];
 
 #if defined (ENABLE_UNUSED_FUNCTION)

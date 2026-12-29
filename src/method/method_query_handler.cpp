@@ -26,10 +26,11 @@
 #include "dbi.h"
 #include "dbtype.h"
 #include "method_query_util.hpp"
-#include "method_schema_info.hpp"
 #include "object_primitive.h"
 #include "optimizer.h" /* qo_get_optimization_param, qo_set_optimization_param */
 #include "sp_context_rules.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 /* from jsp_cl.c */
 extern void jsp_set_prepare_call ();
@@ -458,8 +459,9 @@ namespace cubmethod
 
     int stmt_type;
     DB_QUERY_RESULT *qres = (DB_QUERY_RESULT *) m_query_result.result;
-    if (qres == NULL)
+    if (qres == NULL || m_query_result.stmt_type != CUBRID_STMT_INSERT)
       {
+	/* only the result of an INSERT holds the objects whose keys these are */
 	// TODO: proper error code
 	m_error_ctx.set_error (METHOD_CALLBACK_ER_INTERNAL, NULL, __FILE__, __LINE__);
 	error = ER_FAILED;

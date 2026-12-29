@@ -26,15 +26,20 @@
 #include "gtest/gtest.h"
 
 #include "class_object.h"
+#include "client_session_context.hpp"
 #include "dbtype.h"
 #include "error_manager.h"
 #include "language_support.h"
 #include "locator_cl.h"
 #include "object_domain.h"
 #include "recovery.h"
+#include "thread_manager.hpp"
 
 #include <vector>
 
+extern void *bridge_la_run_new (const char *log_path, const char *prefix_name, int log_pagesize);
+extern void bridge_la_run_set (void *run);
+extern void bridge_la_run_delete (void *run);
 extern int bridge_la_init (int page_size, int num_recdes);
 extern void bridge_la_final ();
 extern void bridge_la_set_row_state (bool need_oos_rebuild, bool row_failed, int unpaired_count, bool pending_flush,
@@ -86,6 +91,18 @@ namespace
     protected:
       void SetUp () override
       {
+	static bool thread_ready = false;
+	if (!thread_ready)
+	  {
+	    /* the applier is a thread group of the server: its code runs on a thread entry and in a run of its own */
+	    THREAD_ENTRY *thread_p = NULL;
+	    cubthread::initialize (thread_p);
+	    /* the repl objects of the client half are a session's: this thread's session, as a worker's */
+	    csc_activate (new client_session_context ());
+	    thread_ready = true;
+	  }
+	m_run = bridge_la_run_new ("", "", 4096);
+	bridge_la_run_set (m_run);
 	__gv_loc_repl.ws_clear_all_repl_objs ();
 	ASSERT_EQ (bridge_la_init (page_size, pool_size), NO_ERROR);
 	er_clear ();
@@ -95,7 +112,11 @@ namespace
       {
 	__gv_loc_repl.ws_clear_all_repl_objs ();
 	bridge_la_final ();
+	bridge_la_run_set (NULL);
+	bridge_la_run_delete (m_run);
       }
+
+      void *m_run = NULL;
 
       /* a worker whose record pool holds num_recdes buffers */
       void reset_pool (int num_recdes)

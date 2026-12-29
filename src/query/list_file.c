@@ -72,9 +72,6 @@
 #define QFILE_NOINLINE
 #endif
 
-#if defined(CS_MODE)
-#error Belongs to not client module
-#endif
 
 /* TODO */
 #if !defined (SERVER_MODE)

@@ -52,6 +52,9 @@
 #include "network_interface_cl.h"
 
 #include "dbtype.h"
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 #define PT_CHAIN_LENGTH 10
 
 typedef enum
@@ -6992,7 +6995,8 @@ pt_find_partition_column_count (PT_NODE * expr, PT_NODE ** name_node)
       else if (expr->info.expr.arg2->node_type == PT_VALUE)
 	{			/* except default NULL parameter */
 	  if (expr->info.expr.arg2->type_enum == PT_TYPE_NULL
-	      && ((expr->info.expr.arg2->line_number != expr->info.expr.arg3->line_number)
+	      && (expr->info.expr.arg3 == NULL
+		  || (expr->info.expr.arg2->line_number != expr->info.expr.arg3->line_number)
 		  || (expr->info.expr.arg2->column_number != expr->info.expr.arg3->column_number)))
 	    {
 	      return -1;

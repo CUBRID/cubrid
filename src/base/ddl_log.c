@@ -52,6 +52,8 @@
 #include "util_func.h"
 #include "hide_password.h"
 #include "db.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #define DDL_LOG_MSG 	            (256)
 #define DDL_LOG_PATH    	    "log/ddl_audit"
@@ -103,11 +105,18 @@ struct t_ddl_audit_handle
   bool auto_commit_mode;
 };
 
-static T_DDL_AUDIT_HANDLE ddl_audit_handle;
+/* in the server the statement being audited belongs to a driver session, which is a thread */
+#if defined (SERVER_MODE)
+#define DDL_TLS thread_local
+#else
+#define DDL_TLS
+#endif
 
-static bool is_first_initialized = true;
-static bool ddl_logging_enabled = false;
-static UINT64 ddl_logging_size = 0ULL;
+static DDL_TLS T_DDL_AUDIT_HANDLE ddl_audit_handle;
+
+static DDL_TLS bool is_first_initialized = true;
+static DDL_TLS bool ddl_logging_enabled = false;
+static DDL_TLS UINT64 ddl_logging_size = 0ULL;
 
 static void logddl_make_filename (char *filename_buf, size_t buf_size, T_APP_NAME app_name);
 static int logddl_make_copy_filename (T_APP_NAME app_name, const char *file_full_path, char *copy_filename,
@@ -134,16 +143,20 @@ static bool logddl_is_ddl_type (int node_type, PT_NODE * node);
 static void logddl_set_sql_text (char *sql_text, int sql_len, HIDE_PWD_INFO_PTR hide_pwd_info_ptr);
 static bool logddl_set_stmt_type (int stmt_type, PT_NODE * statement);
 
-static bool is_executed_ddl_for_trans = false;
-static bool has_password_type = false;
+static DDL_TLS bool is_executed_ddl_for_trans = false;
+static DDL_TLS bool has_password_type = false;
 
 void
 logddl_init (T_APP_NAME app_name)
 {
   if (!is_first_initialized)
     {
-      ddl_audit_handle.sql_text[0] = '\0';
-      ddl_audit_handle.sql_text_len = 0;
+      /* a session thread initializes again for the tool it runs (loaddb_load): the handle starts over on its own
+       * buffer */
+      if (ddl_audit_handle.sql_text != ddl_audit_handle.zsql_text)
+	{
+	  FREE_MEM (ddl_audit_handle.sql_text);
+	}
 #ifdef _USE_ERR_MSG_IN_LOGDDL_
       FREE_MEM (ddl_audit_handle.err_msg);
 #endif
@@ -158,12 +171,11 @@ logddl_init (T_APP_NAME app_name)
   ddl_audit_handle.csql_input_type = CSQL_INPUT_TYPE_NONE;
 
   ddl_audit_handle.app_name = app_name;
-  if (is_first_initialized)
-    {
-      is_first_initialized = false;
-      ddl_audit_handle.sql_text = ddl_audit_handle.zsql_text;
-      ddl_audit_handle.alloc_size = SQL_TEXT_SIZE;
-    }
+  is_first_initialized = false;
+  ddl_audit_handle.sql_text = ddl_audit_handle.zsql_text;
+  ddl_audit_handle.alloc_size = SQL_TEXT_SIZE;
+  /* a transaction the thread's last session left without its end (a yield) is not this one's */
+  is_executed_ddl_for_trans = false;
 }
 
 void

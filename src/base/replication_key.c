@@ -30,11 +30,9 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "storage_common.h"
-#if !defined (SERVER_MODE)
 #include "authenticate.h"
 #include "class_object.h"
 #include "schema_manager.h"
-#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -502,7 +500,6 @@ repl_key_describe_digest (const char *digest, int digest_length, char *output, i
 	    (unsigned char) digest[5], (unsigned char) digest[6], (unsigned char) digest[7]);
 }
 
-#if !defined (SERVER_MODE)
 /*
  * repl_key_from_class() - describe the client-side RK used for a SQL log
  *   return: NO_ERROR or an error code
@@ -561,4 +558,3 @@ repl_key_from_class (struct db_object *class_obj, char **data, int *length)
   free_and_init (columns);
   return error;
 }
-#endif

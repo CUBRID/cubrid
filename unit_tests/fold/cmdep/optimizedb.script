@@ -1,0 +1,15 @@
+# statistics of every class, of one, of one that is not there (test_fold_cmdep.cpp)
+@cm_ts_optimizedb
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+@cm_ts_optimizedb
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tpk
+@cm_ts_optimizedb
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.nosuch

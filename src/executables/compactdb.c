@@ -102,6 +102,12 @@ compactdb (UTIL_FUNCTION_ARG * arg)
   int table_size = 0;
   int i = 0;
 
+  if (arg->thin)
+    {
+      /* not standalone: the server compacts, compactdb_cl.c */
+      return compactdb_thin (arg);
+    }
+
   database_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   verbose_flag = utility_get_option_bool_value (arg_map, COMPACT_VERBOSE_S);
 

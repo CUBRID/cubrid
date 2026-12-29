@@ -1,0 +1,15 @@
+=== <Result of CALL Command in Line N> ===
+ Result
+===
+ _db_user
+Execute OK. (N sec) Committed. (N sec)
+User : CUN
+direct_groups :PUBLIC
+groups :PUBLIC
+Authorization for user CUN
+class dba.ccN from DBA :select
+=== <Result of CALL Command in Line N> ===
+ Result
+===
+ NULL
+Execute OK. (N sec) Committed. (N sec)

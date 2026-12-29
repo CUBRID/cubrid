@@ -46,6 +46,9 @@
 #include "xasl_predicate.hpp"
 #include "xasl_stream.hpp"
 #include "xasl_unpack_info.hpp"
+#if defined (SERVER_MODE)
+#include "thread_manager.hpp"	/* thread_get_thread_entry_info () — xts_debug_check */
+#endif
 
 #define    BYTE_SIZE        OR_INT_SIZE
 #define    LONG_SIZE        OR_INT_SIZE
@@ -61,37 +64,42 @@ struct xts_visited_ptr
   int offset;			/* offset where the node pointed by 'ptr' is stored */
 };
 
+/* the packing state lives for one xts_map_*_to_stream call on one thread */
+#include "csql_parser_tls.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /* linear byte stream to store the given XASL tree */
 #if !defined(NDEBUG)
 /* CBRD-29142: the byte that fills a debug stream buffer where nothing was written */
 #define XTS_STREAM_POISON 0xDB
 #endif /* !NDEBUG */
 
-static char *xts_Stream_buffer = NULL;	/* pointer to the stream */
-static int xts_Stream_size = 0;	/* # of bytes allocated */
-static int xts_Free_offset_in_stream = 0;
-static int xts_id_serial = 0;
+static CSQL_PARSER_TLS char *xts_Stream_buffer = NULL;	/* pointer to the stream */
+static CSQL_PARSER_TLS int xts_Stream_size = 0;	/* # of bytes allocated */
+static CSQL_PARSER_TLS int xts_Free_offset_in_stream = 0;
+static CSQL_PARSER_TLS int xts_id_serial = 0;
 
 /* blocks of visited pointer constants */
-static XTS_VISITED_PTR *xts_Ptr_blocks[MAX_PTR_BLOCKS] = { 0 };
+static CSQL_PARSER_TLS XTS_VISITED_PTR *xts_Ptr_blocks[MAX_PTR_BLOCKS] = { 0 };
 
 /* low-water-mark of visited pointers */
-static int xts_Ptr_lwm[MAX_PTR_BLOCKS] = { 0 };
-static int xts_Ptr_max[MAX_PTR_BLOCKS] = { 0 };
+static CSQL_PARSER_TLS int xts_Ptr_lwm[MAX_PTR_BLOCKS] = { 0 };
+static CSQL_PARSER_TLS int xts_Ptr_max[MAX_PTR_BLOCKS] = { 0 };
 
 /* error code specific to this file */
-static int xts_Xasl_errcode = NO_ERROR;
-static bool xts_Has_sp_call = false;
+static CSQL_PARSER_TLS int xts_Xasl_errcode = NO_ERROR;
+static CSQL_PARSER_TLS bool xts_Has_sp_call = false;
 
 /* CBRD-27583: a filter index predicate, a function index or a partition expression stream is being packed - it
  * carries no comparison decision (its unpack decides, stx_decide_stream_compare) */
-static bool xts_Index_stream = false;
+static CSQL_PARSER_TLS bool xts_Index_stream = false;
 
 /* CBRD-27361: while a node's outptr list is packed, the node's single heap scan whose data filter the list's program
  * may read (qexec_set_expr_share_spec ()) */
-static const ACCESS_SPEC_TYPE *xts_Outptr_share_spec = NULL;
+static CSQL_PARSER_TLS const ACCESS_SPEC_TYPE *xts_Outptr_share_spec = NULL;
 /* CBRD-27361: likewise while a BUILDVALUE node's proc is packed, for its aggregate list's operand program */
-static const ACCESS_SPEC_TYPE *xts_Agg_share_spec = NULL;
+static CSQL_PARSER_TLS const ACCESS_SPEC_TYPE *xts_Agg_share_spec = NULL;
 
 static int xts_save_aggregate_type (const AGGREGATE_TYPE * aggregate);
 static int xts_save_function_type (const FUNCTION_TYPE * function);
@@ -1423,6 +1431,12 @@ xts_save_regu_variable (const REGU_VARIABLE * regu_var)
   if (offset != ER_FAILED)
     {
       return offset;
+    }
+
+  if (!xasl_stream_check_stack ())
+    {
+      xts_Xasl_errcode = ER_MAX_RECURSION_SQL_DEPTH;
+      return ER_FAILED;
     }
 
   size = xts_sizeof_regu_variable (regu_var);
@@ -9495,13 +9509,24 @@ xts_debug_check (const T &t, char *pack_start, const char *pack_end)
   //     check original data is same as resulted data after pack/unpack
   //
 
-  if (stx_init_xasl_unpack_info (NULL, xts_Stream_buffer, xts_Stream_size) != NO_ERROR)
+  /* in the server the unpack slot lives on the executing thread: use it and restore it after, since the server half
+   * of this very thread may own an unpack of its own (dispatched inner statements) */
+  THREAD_ENTRY *thread_p = NULL;
+#if defined (SERVER_MODE)
+  thread_p = thread_get_thread_entry_info ();
+  XASL_UNPACK_INFO *save_unpack_info = get_xasl_unpack_info_ptr (thread_p);
+#endif
+
+  if (stx_init_xasl_unpack_info (thread_p, xts_Stream_buffer, xts_Stream_size) != NO_ERROR)
     {
+#if defined (SERVER_MODE)
+      set_xasl_unpack_info_ptr (thread_p, save_unpack_info);
+#endif
       return;
     }
-  get_xasl_unpack_info_ptr (NULL)->track_allocated_bufers = 1;
+  get_xasl_unpack_info_ptr (thread_p)->track_allocated_bufers = 1;
   // the client does not clear the error of an earlier check elsewhere
-  stx_set_xasl_errcode (NULL, NO_ERROR);
+  stx_set_xasl_errcode (thread_p, NO_ERROR);
 
   // check sizeof is correct
   std::size_t buf_size = pack_end - pack_start;
@@ -9510,7 +9535,7 @@ xts_debug_check (const T &t, char *pack_start, const char *pack_end)
 
   // build object from packed data
   T unpack_t;
-  char * unpack_end = stx_build (NULL, pack_start, unpack_t);
+  char * unpack_end = stx_build (thread_p, pack_start, unpack_t);
   if (unpack_end == NULL)
     {
       // a value found no memory: there is nothing to compare
@@ -9533,10 +9558,14 @@ xts_debug_check (const T &t, char *pack_start, const char *pack_end)
       xts_debug_clear (unpack_t);
     }
 
-  stx_free_visited_ptrs (NULL, unpack_end != NULL);
-  xasl_unpack_info* unpack_info = get_xasl_unpack_info_ptr (NULL);
-  free_xasl_unpack_info (NULL, unpack_info);
-  set_xasl_unpack_info_ptr (NULL, NULL);
+  stx_free_visited_ptrs (thread_p, unpack_end != NULL);
+  xasl_unpack_info* unpack_info = get_xasl_unpack_info_ptr (thread_p);
+  free_xasl_unpack_info (thread_p, unpack_info);
+#if defined (SERVER_MODE)
+  set_xasl_unpack_info_ptr (thread_p, save_unpack_info);
+#else
+  set_xasl_unpack_info_ptr (thread_p, NULL);
+#endif
 #endif // DEBUG
 }
 

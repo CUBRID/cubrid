@@ -28,7 +28,6 @@
 
 #include "connection_defs.h"
 #include "connection_cl.h"
-#include "connection_less.h"
 
 #if defined (SERVER_MODE)
 #error Belongs to not server module
@@ -36,54 +35,11 @@
 
 class client_support:public connection_cl
 {
-private:
-  int m_css_errno;
-  class connection_less m_conn_less;
-  inline static void (*m_css_Previous_sigpipe_handler) (int) = NULL;
-
-private:
-  static void css_handle_pipe_shutdown (int sig);
-  void css_set_pipe_signal (void);
-  int css_test_for_server_errors (CSS_MAP_ENTRY * entry, unsigned int eid);
-
-
-public:
-    client_support ();
-   ~client_support () = default;
-
-  int css_get_errno ();
-  int css_client_init (int sockid, const char *server_name, const char *host_name, int client_type);
-#if defined(MULTI_CONN_TO_A_SERVER)
-  int css_client_sub_init (int sockid, const char *server_name, const char *host_name, int client_type);
-  void css_client_sub_terminate (bool server_error);
-#endif
-  unsigned int css_send_request_to_server_with_buffer (char *host, int request, char *arg_buffer,
-						       int arg_buffer_size, char *data_buffer, int data_buffer_size);
-  unsigned int css_send_req_to_server (char *host, int request, char *arg_buffer, int arg_buffer_size,
-				       char *data_buffer, int data_buffer_size, char *reply_buffer, int reply_size);
-  unsigned int css_send_req_to_server_2_data (char *host, int request, char *arg_buffer, int arg_buffer_size,
-					      char *data1_buffer, int data1_buffer_size, char *data2_buffer,
-					      int data2_buffer_size, char *reply_buffer, int reply_size);
-  unsigned int css_send_req_to_server_no_reply (char *host, int request, char *arg_buffer, int arg_buffer_size);
-  int css_queue_receive_data_buffer (unsigned int eid, char *buffer, int buffer_size);
-  void css_remove_receive_data_buffer (unsigned int eid);
-  unsigned int css_send_error_to_server (char *host, unsigned int eid, char *buffer, int buffer_size);
-  unsigned int css_send_data_to_server (char *host, unsigned int eid, char *buffer, int buffer_size);
-  unsigned int css_receive_data_from_server (unsigned int eid, char **buffer, int *size);
-  unsigned int css_receive_data_from_server_with_timeout (unsigned int eid, char **buffer, int *size, int timeout);
-  void css_terminate (bool server_error);
-  void css_cleanup_client_queues (char *host_name);
-
-#if defined(ENABLE_UNUSED_FUNCTION)
-  unsigned int css_send_request_to_server (char *host, int request, char *arg_buffer, int arg_buffer_size);
-  unsigned int css_receive_error_from_server (unsigned int eid, char **buffer, int *size);
-  unsigned int css_send_req_to_server_with_large_data (char *host, int request, char *arg_buffer, int arg_buffer_size,
-						       char *data_buffer, INT64 data_buffer_size, char *reply_buffer,
-						       int reply_size);
-#endif
 };
 
+#if defined (SA_MODE)
 extern HA_SERVER_STATE css_ha_server_state (void);
+#endif /* SA_MODE */
 
 extern CUB_THREAD_LOCAL class client_support __gv_client_support;
 #define __gv_cvar (__gv_client_support)

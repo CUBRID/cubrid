@@ -55,6 +55,9 @@
 #include "printer.hpp"
 #include "jsp_cl.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /*
  * OBJECT CREATION/DELETION
  */

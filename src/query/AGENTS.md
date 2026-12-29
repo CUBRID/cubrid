@@ -1,6 +1,6 @@
 # src/query/ — XASL Execution & Scan Managers
 
-Executes deserialized XASL plans. Most files build in `SERVER_MODE`/`SA_MODE`, but a client subset also builds in `CS_MODE`: see `QUERY_SOURCES` in `cs/CMakeLists.txt` (for example `execute_statement.c`, `execute_schema.c`, `arithmetic.c`, `string_opfunc.c`, `expr_compile.c`, `domain_rules.c`, `query_dump.c`, `regu_var.cpp`, `xasl_to_stream.c`). Before you add a server-only call or include to one of these files, check its guards. General mode rules: "Build-Mode Boundaries" in [src/AGENTS.md](../AGENTS.md#build-mode-boundaries).
+Executes deserialized XASL plans. Files build in `SERVER_MODE`/`SA_MODE`; the client-half ones (for example `execute_statement.c`, `execute_schema.c`, `xasl_to_stream.c`) run on a fold session's thread in `SERVER_MODE`. General mode rules: "Build-Mode Boundaries" in [src/AGENTS.md](../AGENTS.md#build-mode-boundaries).
 
 ## Key Files
 

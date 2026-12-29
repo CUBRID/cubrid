@@ -43,6 +43,13 @@
 #include "trigger_description.hpp"
 #include "histogram_cl.hpp"
 #include "trigger_manager.h"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -619,6 +626,15 @@ help_print_info (const char *command, FILE * fpp)
     }
 
   file_print_output output_ctx (fpp);
+  if ((MATCH_TOKEN (buffer, "lock") || MATCH_TOKEN (buffer, "plan") || MATCH_TOKEN (buffer, "qcache")
+       || MATCH_TOKEN (buffer, "trantable")) && !au_is_dba_group_member (Au_user))
+    {
+      /* they tell about the sessions and statements of every user */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "info");
+      fprintf (fpp, "\nERROR: %s\n", er_msg ());
+      return;
+    }
+
   if (MATCH_TOKEN (buffer, "schema"))
     {
       ptr = obj_print_next_token (ptr, buffer, sizeof (buffer));

@@ -1,0 +1,6 @@
+Start index loading.
+Total N statements executed.In OUT/ld/idx-err line N,
+ERROR: Index "liN" already defined for class "dba.ltN".
+Error occurred during index loading.
+Aborting current transaction... done.
+Restart loaddb with '-i OUT/ld/idx-err:N' option

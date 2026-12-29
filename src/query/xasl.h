@@ -1589,7 +1589,8 @@ struct xasl_node
    * NULL: not memoized, n_elements 0: reads no outer value (CBRD-27993) */
   SQ_KEY *memoize_key;
 
-#if defined (CS_MODE) || defined (SA_MODE)
+  /* client-half compiler fields; unconditional so XASL_NODE has one layout
+   * when the client half is linked into the server */
   int projected_size;		/* # of bytes per result tuple */
   double cardinality;		/* estimated cardinality of result */
   /* the cost of the plan the XASL was made from, which an outer query reads when it runs this one as its subquery
@@ -1597,7 +1598,6 @@ struct xasl_node
   bool has_plan_cost;
   double plan_cpu_cost;		/* fixed and variable CPU cost */
   double plan_io_cost;		/* fixed and variable I/O cost */
-#endif
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
   ORDERBY_STATS orderby_stats;

@@ -1,0 +1,4 @@
+Tran index Process id Program name Query time Tran time Wait for lock holder SQL_ID SQL Text
+---
+ N(ACTIVE) N csql N N -N *** empty ***
+---

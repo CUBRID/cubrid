@@ -243,10 +243,11 @@ extern rtmem_query_account_t *rtmem_heap_get_account (UINTPTR heap_id);
 
 /* Thread-local runtime heap API: one thread uses a heap */
 extern UINTPTR rtmem_heap_create (void);
-#if !defined (SERVER_MODE)
 extern UINTPTR rtmem_heap_create_long_lived (void);
 extern void rtmem_heap_trim_long_lived (UINTPTR heap_id);
-#endif
+extern void rtmem_heap_take_over (UINTPTR heap_id);
+extern void rtmem_heap_let_go (UINTPTR heap_id);
+extern size_t rtmem_heap_get_held_bytes (UINTPTR heap_id);
 extern void rtmem_heap_clear (UINTPTR heap_id);
 extern void rtmem_heap_trim_idle (UINTPTR heap_id);
 extern void rtmem_heap_give_back_free (UINTPTR heap_id);

@@ -9,17 +9,17 @@ CSS (CUBRID Server/client Support) protocol over TCP: connection entries, send/r
 | `connection_defs.h` | `CSS_CONN_ENTRY` and protocol constants |
 | `connection_support.cpp` | Send/receive helpers shared by all modes (`css_send_data`, `css_readn`) |
 | `connection_sr.c` | Server connection entries (`css_Conn_array`), `css_receive_data` |
-| `server_support.c` | Server request handling: `css_push_server_task` → `css_server_task` → `css_internal_request_handler` → `css_Server_request_handler` (set to `net_server_request ()` in `network_sr.c`) |
+| `server_support.c` | Server request handling: `css_push_server_task` → `css_server_task` → `css_internal_request_handler` → `css_Server_request_handler` (set to `net_server_request ()` in `network_sr.c`, which refuses the handshake of an earlier release's client and every other request on the wire) |
 | `connection_pool.cpp`, `connection_worker.cpp`, `coordinator.cpp`, `receiver.cpp`, `transmitter.cpp`, `connection_context.cpp`, `buffer.cpp`, `master_connector.cpp` | Server-only `cubconn` epoll connection-worker pool; receives requests and hands them to `css_push_server_task` |
 | `connection_cl.cpp` | Client connections (class `connection_cl`: `css_connect_to_cubrid_server`, `css_connect_to_master_server`, `css_connect_to_master_for_info`) |
-| `client_support.cpp` | Client connect and request helpers (calls `css_connect_to_cubrid_server`) |
-| `connection_less.cpp`, `connection_list_cl.cpp` | Client request-id ("connectionless") interface and queued data/commands |
+| `client_support.cpp` | `client_support`, the `connection_cl` of a process's global `__gv_cvar` (`css_ha_server_state ()` in SA) |
+| `connection_list_cl.cpp` | Queued data/commands of a client connection |
 | `tcp.c` (`wintcp.c` on Windows), `host_lookup.c` | Socket operations and host-name lookup |
-| `heartbeat.c` | HA process side of the link to the local `cub_master` ("heartbeat resource process common"): `hb_process_init` (used by `copylogdb`/`applylogdb`), `hb_register_to_master`, `hb_deregister_from_master` |
+| `heartbeat.c` | Heartbeat messages between `cub_master` and the server (`hb_register_to_master`, `css_send_heartbeat_*`) |
 
 ## Build Modes
 
-Check `cubrid/`, `cs/`, and `sa/CMakeLists.txt` before you assume a file is mode-specific. `tcp.c`, `host_lookup.c`, `connection_support.cpp`, and `connection_globals.c` build in all three libraries. `client_support.cpp` and `connection_cl.cpp` build in CS and SA. The `cubconn` files, `connection_sr.c`, and `server_support.c` are server-only. A change to a shared file needs the SA build too.
+Check `cubrid/`, `sa/`, and `common/CMakeLists.txt` before you assume a file is mode-specific. `tcp.c`, `host_lookup.c`, `connection_support.cpp`, and `connection_globals.c` build in all three libraries. `client_support.cpp` and `connection_cl.cpp` build in `libcubridsa` and `libcubridcommon` (no mode macro). The `cubconn` files, `connection_sr.c`, and `server_support.c` are server-only. A change to a shared file needs the SA build too.
 
 ## Where to Look
 

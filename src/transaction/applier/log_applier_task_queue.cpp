@@ -42,6 +42,8 @@
 #include <time.h>
 #include <atomic>
 
+#include "log_applier_run.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -71,19 +73,35 @@ la_task_queue_cpu_relax (void)
 #endif
 }
 
+#if !defined (SERVER_MODE)
 static LA_TASK_QUEUE *la_Task_queues = NULL;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Task_queue_count = 0;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Task_queue_total = 0;	/* tasks in all the queues; kept with the queues under la_Task_queue_mutex */
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Task_queue_max_total = 0;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static pthread_mutex_t la_Task_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static bool la_Task_queue_shutdown = false;
+#endif /* !SERVER_MODE */
 /* bumped by la_task_queue_wake_holding and la_task_queue_request_commit; a worker keeping its batch open on an empty
  * queue stops waiting when it changes */
+#if !defined (SERVER_MODE)
 alignas (64) static std::atomic<UINT64> la_Task_queue_wake_seq (0);
+#endif /* !SERVER_MODE */
 /* bumped by la_task_queue_request_commit; a worker whose open transaction began before the last bump commits it as
  * soon as its queue is empty. A worker reads it after every task: it is kept off the cache line of the queue mutex
  * and counters the coordinator writes for every task it queues. */
+#if !defined (SERVER_MODE)
 alignas (64) static std::atomic<UINT64> la_Task_queue_commit_request_seq (0);
+#endif /* !SERVER_MODE */
 /* Requests meant for some workers only (la_task_queue_request_commit_workers). They do not move the global count
  * above. Each says up to which position the worker has to commit: the latest dependency of the parked tasks that wait
  * for it. A worker commits once it holds a task at or before that position and has applied its queue up to it, so a
@@ -96,10 +114,45 @@ struct alignas (64) la_task_queue_worker_request
   std::atomic<std::int64_t> pos;	/* -1 when nothing was asked */
   std::atomic<UINT64> wake_seq;
 };
+#if !defined (SERVER_MODE)
 static la_task_queue_worker_request la_Task_queue_worker_request[LA_TASK_QUEUE_MAX_WORKERS];
+#endif /* !SERVER_MODE */
 /* set while the coordinator has read all of the copied log and has handed out no task for LA_CAUGHT_UP_SETTLE_MSECS
  * (la_coordinator_wait_caught_up); a worker that runs out of tasks then commits at once (la_task_queue_set_caught_up) */
+#if !defined (SERVER_MODE)
 alignas (64) static std::atomic<bool> la_Task_queue_caught_up (false);
+#endif /* !SERVER_MODE */
+
+#if defined (SERVER_MODE)
+/* the module's part of the run of the applier the calling thread works for (log_applier_run.hpp) */
+// *INDENT-OFF*
+struct la_task_queue_run_part
+{
+  LA_TASK_QUEUE *la_Task_queues = NULL;
+  int la_Task_queue_count = 0;
+  int la_Task_queue_total = 0;	/* tasks in all the queues; kept with the queues under la_Task_queue_mutex */
+  int la_Task_queue_max_total = 0;
+  pthread_mutex_t la_Task_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+  bool la_Task_queue_shutdown = false;
+  alignas (64) std::atomic<UINT64> la_Task_queue_wake_seq {0};
+  alignas (64) std::atomic<UINT64> la_Task_queue_commit_request_seq {0};
+  la_task_queue_worker_request la_Task_queue_worker_request[LA_TASK_QUEUE_MAX_WORKERS] {};
+  alignas (64) std::atomic<bool> la_Task_queue_caught_up {false};
+};
+// *INDENT-ON*
+static la_run_module_part<la_task_queue_run_part> la_task_queue_run_part_registrar (LA_RUN_TASK_QUEUE);
+#define LA_THIS_PART LA_RUN_PART (la_task_queue_run_part, LA_RUN_TASK_QUEUE)
+#define la_Task_queues (LA_THIS_PART.la_Task_queues)
+#define la_Task_queue_count (LA_THIS_PART.la_Task_queue_count)
+#define la_Task_queue_total (LA_THIS_PART.la_Task_queue_total)
+#define la_Task_queue_max_total (LA_THIS_PART.la_Task_queue_max_total)
+#define la_Task_queue_mutex (LA_THIS_PART.la_Task_queue_mutex)
+#define la_Task_queue_shutdown (LA_THIS_PART.la_Task_queue_shutdown)
+#define la_Task_queue_wake_seq (LA_THIS_PART.la_Task_queue_wake_seq)
+#define la_Task_queue_commit_request_seq (LA_THIS_PART.la_Task_queue_commit_request_seq)
+#define la_Task_queue_worker_request (LA_THIS_PART.la_Task_queue_worker_request)
+#define la_Task_queue_caught_up (LA_THIS_PART.la_Task_queue_caught_up)
+#endif /* SERVER_MODE */
 
 /*
  * la_task_queue_init() - allocate and empty one queue per worker before the workers start

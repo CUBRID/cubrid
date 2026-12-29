@@ -1,0 +1,19 @@
+backupdb: Backup a database.
+usage: cubrid backupdb [OPTION] database-name
+valid options:
+ -D, --destination-path=PATH store backup volumes to directory PATH; default: database's log directory
+ -r, --remove-archive delete unnecessary log-archives; use carefully and consult manual
+ -l, --level=LEVEL backup level; default: full level
+ LEVEL is allowed:
+ N - full
+ N - incremental N
+ N - incremental N
+ -o, --output-file=FILE print detailed backup messages to FILE
+ -S, --SA-mode stand-alone mode execution
+ -C, --CS-mode client-server mode execution
+ --no-check don't check a consistency of the database; default: check
+ -t, --thread-count=COUNT number of threads; default: N(auto)
+ --no-compress don't compress backup volumes; default: compression
+ --sleep-msecs=N sleep N millisecond per NM read; default: N
+ -k, --separate-keys keys file (_keys) for TDE is not included in the backup volume, but is separated into a file instead
+ -p, --dba-password=PASS password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given

@@ -17,7 +17,7 @@
 
 /* Private-function experiment: compile the production implementation, without adding a production hook.
  * CMakeLists.txt builds it as test_log_applier_allocation_fault and registers it with ctest; the companion runner
- * (run_allocation_fault.py) builds it from an existing build tree with its CS compile command, with AddressSanitizer
+ * (run_allocation_fault.py) builds it from an existing build tree with its server compile command, with AddressSanitizer
  * if asked. Both wrap the allocator with GNU --wrap. */
 #include "config.h"
 
@@ -27,6 +27,29 @@
 #include <thread>
 
 #include "../../src/transaction/log_applier.c"
+
+#if defined (SERVER_MODE)
+/* a thread of the server, which the applier's threads are: a thread entry with its error context */
+struct test_server_thread
+{
+  cubthread::entry entry;
+
+  test_server_thread ()
+  {
+    entry.tran_index = 0;
+    cubthread::set_thread_local_entry (entry);
+    entry.get_error_context ().register_thread_local ();
+  }
+  ~test_server_thread ()
+  {
+    entry.get_error_context ().deregister_thread_local ();
+    cubthread::clear_thread_local_entry ();
+  }
+};
+#define TEST_SERVER_THREAD() test_server_thread server_thread
+#else
+#define TEST_SERVER_THREAD()
+#endif /* SERVER_MODE */
 
 static thread_local size_t fail_realloc_size;
 static thread_local size_t fail_malloc_size;
@@ -134,6 +157,7 @@ test_cache_hit_pin_failures ()
   std::atomic<bool> release { false };
   std::thread other ([&]
   {
+    TEST_SERVER_THREAD ();
     int error = NO_ERROR;
     CHECK_FAULT (la_get_page_buffer (page.pageid, &error) == &page);
     CHECK_FAULT (error == NO_ERROR);
@@ -318,6 +342,7 @@ free_fixture_item (LA_ITEM *item, bool statement)
       /* Real statement items are created by the coordinator and later freed on a worker. */
       std::thread worker ([&]
       {
+	TEST_SERVER_THREAD ();
 	la_clear_repl_item_key (item);
 	CHECK_FAULT (DB_IS_NULL (&item->key));
 	/* The normal destructor calls clear again: this must not free the text twice. */
@@ -424,6 +449,10 @@ test_replica_worker_limit ()
        })
     {
       prm_set_integer_value (PRM_ID_HA_MODE, mode);
+#if defined (SERVER_MODE)
+      /* the applier in the server decides by the ha_mode of the files its run read, not by the server's */
+      la_Run->replica_ha_mode = mode;
+#endif /* SERVER_MODE */
       for (int count :
 	   {
 		   1, 2, 4, LA_MAX_WORKER_COUNT
@@ -431,7 +460,7 @@ test_replica_worker_limit ()
 	{
 	  prm_set_integer_value (PRM_ID_HA_APPLY_WORKER_COUNT, count);
 	  la_init ("replica-worker-test", 0);
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
+#if (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)) || defined (SERVER_MODE)
 	  CHECK_FAULT (la_Info.worker_count == (mode == HA_MODE_REPLICA ? 1 : count));
 #else
 	  CHECK_FAULT (la_Info.worker_count == 1);
@@ -448,6 +477,13 @@ test_replica_worker_limit ()
 int
 main ()
 {
+#if defined (SERVER_MODE)
+  /* the applier runs in the server, on threads with a thread entry and its error context */
+  THREAD_ENTRY *thread_p = NULL;
+  cubthread::initialize (thread_p);
+  /* the coordinator's thread is a session's: its client half */
+  csc_activate (new client_session_context ());
+#endif /* SERVER_MODE */
   (void) er_init (NULL, ER_NEVER_EXIT);
   CHECK_FAULT (lang_init () == NO_ERROR);
   CHECK_FAULT (lang_set_charset_lang ("en_US.utf8") == NO_ERROR);

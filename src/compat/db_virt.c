@@ -49,6 +49,9 @@
 #include "view_transform.h"
 #include "schema_information_schema.hpp"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #define ERROR_SET(error, code) \
   do {                     \
     error = code;          \

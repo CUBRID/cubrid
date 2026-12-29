@@ -1,0 +1,6 @@
+lockdb: Display lock-status of the database.
+usage: cubrid lockdb [OPTION] database-name
+valid options:
+ -o, --output-file=FILE redirect output messages to FILE; default: none
+ -c, --contention display only lock information which has contention
+ -p, --dba-password=PASS password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given

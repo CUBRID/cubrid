@@ -34,6 +34,23 @@
 #include "connection_list_sr.h"
 #include "critical_section.h"
 #endif
+
+/* the order to connect to db-hosts in databases.txt
+ * (moved from connection_cl.h — used by db_admin.c under SERVER_MODE) */
+#define DB_CONNECT_ORDER_SEQ         0
+#define DB_CONNECT_ORDER_RANDOM      1
+
+/* abnormal DB host status */
+#define DB_HS_NORMAL                    0x00000000
+#define DB_HS_CONN_TIMEOUT              0x00000001
+#define DB_HS_CONN_FAILURE              0x00000002
+#define DB_HS_MISMATCHED_RW_MODE        0x00000004
+#define DB_HS_HA_DELAYED                0x00000008
+#define DB_HS_NON_PREFFERED_HOSTS       0x00000010
+#define DB_HS_UNUSABLE_DATABASES        0x00000020
+
+#define DB_HS_RECONNECT_INDICATOR \
+  (DB_HS_MISMATCHED_RW_MODE | DB_HS_HA_DELAYED | DB_HS_NON_PREFFERED_HOSTS)
 #include "error_manager.h"
 #include "memory_alloc.h"
 #include "porting.h"
@@ -72,6 +89,7 @@ enum css_command_type
   SERVER_REQUEST_FROM_SERVER = 3,	/* let new server attach */
   SERVER_REQUEST_FROM_CLIENT = 4,	/* let new client process attach */
   SERVER_REQUEST_NEW = 5,	/* new-style server request */
+  FOLD_REQUEST = 6,		/* hand this connection to the database server as a remote adoption channel */
   MAX_REQUEST
 };
 
@@ -164,7 +182,14 @@ enum css_server_request
   SERVER_REGISTER_HA_PROCESS = 10,
   SERVER_CHANGE_HA_MODE = 11,
   SERVER_DEREGISTER_HA_PROCESS = 12,
-  SERVER_GET_EOF = 13
+  SERVER_GET_EOF = 13,
+  SERVER_START_FOLD_CLIENT = 14,	/* the descriptor that follows is a remote adoption channel */
+  /* an HA thread group of the server (a log receiver or a log applier): cub_master asks for its start and its
+   * stop with the group's arguments (HB_MAX_SZ_PROC_ARGS bytes), the server tells its start and its end
+   * (HBP_GROUP_NOTICE) */
+  SERVER_START_HA_GROUP = 15,
+  SERVER_STOP_HA_GROUP = 16,
+  SERVER_HA_GROUP_NOTICE = 17
 };
 typedef enum css_server_request CSS_SERVER_REQUEST;
 
@@ -381,29 +406,6 @@ typedef enum ha_log_applier_state HA_LOG_APPLIER_STATE;
 #define CSS_RID_FROM_EID(eid)           ((unsigned short) LOW16BITS(eid))
 #define CSS_ENTRYID_FROM_EID(eid)       ((unsigned short) HIGH16BITS(eid))
 
-/* CDC channel authentication (CBRD-27436): challenge is 16 random bytes in hex,
- * response is a SHA-256 digest in hex. */
-#define CSS_CDC_AUTH_NONCE_SIZE         33
-#define CSS_CDC_AUTH_RESPONSE_SIZE      65
-/* salt of a salted password, as hex (ENCRYPT_SALT_SIZE_HEX), plus NUL */
-#define CSS_AU_SALT_SIZE                (64 + 1)
-/* an account name as stored, upper-cased (INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER is 2), plus NUL */
-#define CSS_AU_NAME_SIZE                (DB_MAX_USER_LENGTH * 2 + 1)
-/* fixed size of the reply to a login password challenge (sau_challenge ()); client and
- * server must agree on it. Its items, in the order they are packed:
- *   error, scheme   : an int each                                 2 * 4
- *   nonce           : string = length int, bytes with NUL, pad    4 + CSS_CDC_AUTH_NONCE_SIZE + 3
- *   issue time      : INT64, after up to 8 bytes of alignment     8 + 8
- *   tag             : string                                      4 + CSS_CDC_AUTH_RESPONSE_SIZE + 3
- *   salt            : string                                      4 + CSS_AU_SALT_SIZE + 3
- *   name as stored  : string                                      4 + CSS_AU_NAME_SIZE + 3 */
-#define CSS_AU_CHALLENGE_REPLY_SIZE     (2 * 4 \
-                                         + (4 + CSS_CDC_AUTH_NONCE_SIZE + 3) \
-                                         + (8 + 8) \
-                                         + (4 + CSS_CDC_AUTH_RESPONSE_SIZE + 3) \
-                                         + (4 + CSS_AU_SALT_SIZE + 3) \
-                                         + (4 + CSS_AU_NAME_SIZE + 3))
-
 #define NET_HEADER_FLAG_METHOD_MODE         0x4000
 #define NET_HEADER_FLAG_INVALIDATE_SNAPSHOT 0x8000
 
@@ -466,6 +468,14 @@ namespace cubconn::connection
  * This data structure is the interface between the client and the
  * communication software to identify the data connection.
  */
+/* the seat a fold session holds (css_increment_num_conn_fold) */
+typedef enum css_fold_seat
+{
+  CSS_FOLD_SEAT_RULE = 0,	/* the seat of its client type's rule */
+  CSS_FOLD_SEAT_DBA_RESERVE,	/* admitted into the DBA reserve (reserved_dba_clients) */
+  CSS_FOLD_SEAT_NONE		/* given back at its login (css_settle_fold_seat) */
+} CSS_FOLD_SEAT;
+
 typedef struct css_conn_entry CSS_CONN_ENTRY;
 struct css_conn_entry
 {
@@ -480,11 +490,6 @@ struct css_conn_entry
   bool in_transaction;		/* this client is in-transaction or out-of- */
   bool reset_on_commit;		/* set reset_on_commit when commit/abort */
 
-  /* CDC channel authentication (CBRD-27436). The CDC log-server channel is not a
-   * booted client, so it has no server-verified identity; it proves one with a
-   * challenge-response of its own and the outcome is kept here. */
-  bool cdc_auth_done;		/* a DBA answered a challenge on this connection */
-  volatile int cdc_auth_busy;	/* an account lookup for the handshake is running */
   int unanswered_callbacks;	/* one-way callbacks the client has not answered past: xs_callback_note_one_way () */
   /* the account whose password this connection proved; spent by the next login or
    * user switch. A client may send requests that overlap, so these are read and
@@ -492,6 +497,9 @@ struct css_conn_entry
   char auth_user[DB_MAX_USER_LENGTH + 1];
   bool auth_verified;
   bool auth_dba_group;		/* the account proved is DBA or a member of the DBA group */
+  bool fold_peer_near;		/* a fold session's socketless entry: its client is on this host or an HA node */
+  bool fold_remote;		/* a fold session whose socket cub_master handed over */
+  CSS_FOLD_SEAT fold_seat;	/* what css_free_conn gives back */
   int idx;			/* connection index */
   BOOT_CLIENT_TYPE client_type;
   SYNC_RMUTEX rmutex;		/* connection mutex */
@@ -613,7 +621,7 @@ struct css_mapping_entry
 };
 #endif
 
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * This data structure is the information of user access status written
  * when client login server.

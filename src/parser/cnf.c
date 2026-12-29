@@ -29,6 +29,9 @@
 #include "error_manager.h"
 #include "parser.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 enum cnf_mode
 {
   TRANSFORM_CNF_OR_COMPACT = 0,

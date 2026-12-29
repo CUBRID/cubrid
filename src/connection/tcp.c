@@ -1606,7 +1606,7 @@ css_peer_alive (SOCKET sd, int timeout)
   socklen_t slen;
   struct pollfd po[1];
 
-#if defined (CS_MODE)
+#if !defined (SERVER_MODE) && !defined (SA_MODE)
   er_log_debug (ARG_FILE_LINE, "The css_peer_alive() is calling.");
 #endif
 

@@ -59,6 +59,27 @@
 #include "system_parameter.h"
 #include "xasl_analytic.hpp"
 #include "xasl_generation.h"
+#include "schema_manager.h"
+#include "set_object.h"
+#include "network_interface_cl.h"
+#include "dbtype.h"
+#include "object_domain.h"	/* tp_value_compare (), to tell an empty range from an out-of-range one */
+#include "regu_var.hpp"
+#include "memory_hash.h"	/* MHT_HLS_ENTRY for hash-join spill cost */
+#include "histogram_cl.hpp"
+#include "jsp_cl.h"		/* jsp_is_sp_parallel_eligible () */
+#if defined (SERVER_MODE)
+#include <climits>
+#include "client_session_context.hpp"
+#include "csql_parser_tls.h"
+#endif
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
 #define TEST_DUMP_PLAN_SCAN_COST 0
 #define TEST_DUMP_PLAN_SORT_COST 0
@@ -104,6 +125,13 @@
  * have moved every CPU term by 2e-8 and flipped .5 roundings in plan dumps. Costs in this
  * model are integer multiples of this price, so exact ties are common, not rare. */
 #define QO_CPU_WEIGHT (1.0 / (double) prm_get_integer_value (PRM_ID_COST_CPU_TUPLES_PER_PAGE))
+/* A server-only page threshold as a CS client's planner sees it: its conf loader skips the
+ * parameter, so the planner inside the server takes the default too, not the server's value. */
+#if defined (SERVER_MODE)
+#define QO_PARALLEL_PAGE_THRESHOLD(id) ((double) PRM_GET_INT (GET_PRM (id)->default_value))
+#else
+#define QO_PARALLEL_PAGE_THRESHOLD(id) ((double) prm_get_integer_value (id))
+#endif
 /* Per-OID heap-access CPU penalty for NON-covering index scans (covering scans: 0), in tuple
  * units (the use site multiplies by QO_CPU_WEIGHT): cost_heap_fetch_per_oid.
  * Lowered 20 -> 5 to favor index scan when low/stale leading-column NDV inflates sel via 1/pkeys[0]. TODO: per-index clustering factor.
@@ -266,17 +294,20 @@ typedef struct ndv_info NDV_INFO;
 
 typedef int (*QO_WALK_FUNCTION) (QO_PLAN *, void *);
 
-static int infos_allocated = 0;
-static int infos_deallocated = 0;
+/* per-thread: plan/info accounting and the plan free list live for the
+ * optimizations running on one thread (see csql_parser_tls.h) */
 
-static int qo_plans_allocated;
-static int qo_plans_deallocated;
-static int qo_plans_malloced;
-static int qo_plans_demalloced;
-static int qo_accumulating_plans;
-static int qo_next_tmpfile;
+static CSQL_PARSER_TLS int infos_allocated = 0;
+static CSQL_PARSER_TLS int infos_deallocated = 0;
 
-static QO_PLAN *qo_plan_free_list;
+static CSQL_PARSER_TLS int qo_plans_allocated;
+static CSQL_PARSER_TLS int qo_plans_deallocated;
+static CSQL_PARSER_TLS int qo_plans_malloced;
+static CSQL_PARSER_TLS int qo_plans_demalloced;
+static CSQL_PARSER_TLS int qo_accumulating_plans;
+static CSQL_PARSER_TLS int qo_next_tmpfile;
+
+static CSQL_PARSER_TLS QO_PLAN *qo_plan_free_list;
 
 static QO_PLAN *qo_scan_new (QO_INFO *, QO_NODE *, QO_SCANMETHOD);
 static void qo_scan_free (QO_PLAN *);
@@ -463,7 +494,7 @@ static QO_PLAN_COMPARE_RESULT qo_group_by_skip_plans_cmp (QO_PLAN *, QO_PLAN *);
 static QO_PLAN_COMPARE_RESULT qo_multi_range_opt_plans_cmp (QO_PLAN *, QO_PLAN *);
 static void qo_plan_free (QO_PLAN *);
 static QO_PLAN *qo_plan_malloc (QO_ENV *);
-static const char *qo_term_string (QO_TERM *, char *buf);
+static const char *qo_term_string (QO_TERM *);
 static QO_PLAN *qo_worst_new (QO_ENV *);
 static QO_PLAN *qo_cp_new (QO_INFO *, QO_PLAN *, QO_PLAN *, BITSET *, BITSET *);
 static QO_PLAN *qo_follow_new (QO_INFO *, QO_PLAN *, QO_TERM *, BITSET *, BITSET *);
@@ -685,6 +716,37 @@ QO_PLAN_VTBL *all_vtbls[] = {
   &qo_worst_plan_vtbl
 };
 
+#if defined (SERVER_MODE)
+/* the folded client half: SET OPTIMIZATION COST belongs to the session, two bits per all_vtbls entry in its client
+ * context (0 default, 1 zero, 2 worst); the vtables stay shared and immutable */
+static_assert (DIM (all_vtbls) * 2 <= sizeof (unsigned int) * CHAR_BIT, "the cost policy must fit its session word");
+
+typedef void (*QO_PLAN_COST_FUNC) (QO_PLAN *);
+
+static QO_PLAN_COST_FUNC
+qo_plan_cost_fn (const QO_PLAN_VTBL * vtbl)
+{
+  unsigned int overrides = csc_bracket_is_active ()? csc_current ()->qo_cost_overrides : 0;
+
+  if (overrides != 0)
+    {
+      for (int i = 0; i < (int) DIM (all_vtbls); i++)
+	{
+	  if (all_vtbls[i] == vtbl)
+	    {
+	      unsigned int cost = (overrides >> (2 * i)) & 3u;
+	      return cost == 1 ? &qo_zero_cost : (cost == 2 ? &qo_worst_cost : vtbl->cost_fn);
+	    }
+	}
+    }
+  return vtbl->cost_fn;
+}
+
+#define QO_PLAN_COST_FN(vtbl) (qo_plan_cost_fn (vtbl))
+#else /* SERVER_MODE */
+#define QO_PLAN_COST_FN(vtbl) ((vtbl)->cost_fn)
+#endif /* SERVER_MODE */
+
 static double qo_or_selectivity (QO_ENV * env, double lhs_sel, double rhs_sel);
 
 static double qo_and_selectivity (QO_ENV * env, double lhs_sel, double rhs_sel);
@@ -785,16 +847,18 @@ qo_plan_malloc (QO_ENV * env)
  *   term(in):
  */
 static const char *
-qo_term_string (QO_TERM * term, char *buf)
+qo_term_string (QO_TERM * term)
 {
-  char *p;
+  char *p = NULL;
   BITSET_ITERATOR bi;
   int i;
   QO_ENV *env;
   const char *separator;
   PT_NODE *conj, *saved_next = NULL;
+  PARSER_CONTEXT *parser;
 
   env = QO_TERM_ENV (term);
+  parser = QO_ENV_PARSER (env);
 
   conj = QO_TERM_PT_EXPR (term);
   if (conj)
@@ -806,34 +870,38 @@ qo_term_string (QO_TERM * term, char *buf)
   switch (QO_TERM_CLASS (term))
     {
     case QO_TC_DEP_LINK:
-      sprintf (buf, "table(");
-      p = buf + strlen (buf);
+      p = pt_append_string (parser, NULL, "table(");
       separator = "";
       for (i = bitset_iterate (&(QO_NODE_DEP_SET (QO_TERM_TAIL (term))), &bi); i != -1; i = bitset_next_member (&bi))
 	{
-	  sprintf (p, "%s%s", separator, QO_NODE_NAME (QO_ENV_NODE (env, i)));
-	  p = buf + strlen (buf);
+	  p = pt_append_string (parser, p, separator);
+	  p = pt_append_string (parser, p, QO_NODE_NAME (QO_ENV_NODE (env, i)));
 	  separator = ",";
 	}
-      sprintf (p, ") -> %s", QO_NODE_NAME (QO_TERM_TAIL (term)));
-      p = buf;
+      p = pt_append_string (parser, p, ") -> ");
+      p = pt_append_string (parser, p, QO_NODE_NAME (QO_TERM_TAIL (term)));
       break;
 
     case QO_TC_DEP_JOIN:
-      p = buf;
-      sprintf (p, "dep-join(%s,%s)", QO_NODE_NAME (QO_TERM_HEAD (term)), QO_NODE_NAME (QO_TERM_TAIL (term)));
+      p = pt_append_string (parser, NULL, "dep-join(");
+      p = pt_append_string (parser, p, QO_NODE_NAME (QO_TERM_HEAD (term)));
+      p = pt_append_string (parser, p, ",");
+      p = pt_append_string (parser, p, QO_NODE_NAME (QO_TERM_TAIL (term)));
+      p = pt_append_string (parser, p, ")");
       break;
 
     case QO_TC_DUMMY_JOIN:
-      p = buf;
-      sprintf (p, "dummy(%s,%s)", QO_NODE_NAME (QO_TERM_HEAD (term)), QO_NODE_NAME (QO_TERM_TAIL (term)));
+      p = pt_append_string (parser, NULL, "dummy(");
+      p = pt_append_string (parser, p, QO_NODE_NAME (QO_TERM_HEAD (term)));
+      p = pt_append_string (parser, p, ",");
+      p = pt_append_string (parser, p, QO_NODE_NAME (QO_TERM_TAIL (term)));
+      p = pt_append_string (parser, p, ")");
       break;
 
     default:
       assert_release (conj != NULL);
       if (conj)
 	{
-	  PARSER_CONTEXT *parser = QO_ENV_PARSER (QO_TERM_ENV (term));
 	  PT_PRINT_VALUE_FUNC saved_func = parser->print_db_value;
 	  unsigned int save_custom = parser->custom_print;
 
@@ -845,11 +913,6 @@ qo_term_string (QO_TERM * term, char *buf)
 	  parser->custom_print = save_custom;
 	  parser->print_db_value = saved_func;
 	}
-      else
-	{
-	  p = buf;
-	  buf[0] = '\0';
-	}
     }
 
   /* restore link */
@@ -858,7 +921,7 @@ qo_term_string (QO_TERM * term, char *buf)
       conj->next = saved_next;
     }
 
-  return p;
+  return (p != NULL) ? p : "";
 }
 
 #define QO_HAVING_HAS_AGGREGATE 0x01
@@ -1716,7 +1779,7 @@ qo_plan_compute_cost (QO_PLAN * plan)
   BITSET_ITERATOR iter;
 
   /* This computes the specific cost characteristics for each plan. */
-  (*(plan->vtbl)->cost_fn) (plan);
+  (*QO_PLAN_COST_FN (plan->vtbl)) (plan);
 
   /* When computing the cost for a WORST_PLAN, we'll get in here without a backing info node; just work around it. */
   if (plan->info == NULL)
@@ -4779,7 +4842,6 @@ qo_scan_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool parallel_scan)
   QO_NODE *node = plan->plan_un.scan.node;
   int i, n = 1;
   const char *name;
-  char buf[257] = { '\0', };
 
   if (parallel_scan)
     {
@@ -4823,7 +4885,7 @@ qo_scan_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool parallel_scan)
 
       for (i = bitset_iterate (&(plan->plan_un.scan.terms), &bi); i != -1; i = bitset_next_member (&bi))
 	{
-	  fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i), buf));
+	  fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i)));
 	  separator = " and ";
 	}
       if (bitset_cardinality (&(plan->plan_un.scan.kf_terms)) > 0)
@@ -4831,7 +4893,7 @@ qo_scan_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool parallel_scan)
 	  separator = ", [";
 	  for (i = bitset_iterate (&(plan->plan_un.scan.kf_terms), &bi); i != -1; i = bitset_next_member (&bi))
 	    {
-	      fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i), buf));
+	      fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i)));
 	      separator = " and ";
 	    }
 	  fprintf (f, "]");
@@ -5181,7 +5243,7 @@ qo_sort_cost (QO_PLAN * planp)
 	  QO_NODE_NCARD (subplanp->plan_un.scan.node) = (double) db_get_bigint (&QO_ENV_LIMIT_VALUE (planp->info->env));
 	  /* the scan is priced as one of LIMIT rows: not charged for a share of them on top (CBRD-28111) */
 	  planp->info->planner->sort_limit_costing = true;
-	  (*(subplanp->vtbl)->cost_fn) (subplanp);
+	  (*QO_PLAN_COST_FN (subplanp->vtbl)) (subplanp);
 	  planp->info->planner->sort_limit_costing = false;
 	  QO_NODE_NCARD (subplanp->plan_un.scan.node) = save_ncard;
 	}
@@ -6829,7 +6891,6 @@ qo_join_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool in_block)
       const char *separator;
       int i;
       BITSET_ITERATOR bi;
-      char buf[257] = { '\0', };
 
       env = (plan->info)->env;
       separator = "";
@@ -6845,7 +6906,7 @@ qo_join_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool in_block)
 	}
       for (i = bitset_iterate (&(plan->plan_un.join.join_terms), &bi); i != -1; i = bitset_next_member (&bi))
 	{
-	  fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i), buf));
+	  fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i)));
 	  separator = " and ";
 	}
       fprintf (f, ")");
@@ -8271,7 +8332,8 @@ qo_query_reads_list_in_order (QO_ENV * env)
  *	 parameter, so a CS client always sees its default (256) here while SA mode reads
  *	 cubrid.conf; test_mode lowers only the server's copy (prm_tune_parameters (),
  *	 SERVER_MODE). Do not give it PRM_FOR_CLIENT / PRM_FORCE_SERVER: plan choices must not
- *	 follow test_mode.
+ *	 follow test_mode. A planner running inside the server reads the default as well
+ *	 (QO_PARALLEL_PAGE_THRESHOLD ()).
  */
 static bool
 qo_scan_runs_parallel (QO_PLAN * scan)
@@ -8281,7 +8343,7 @@ qo_scan_runs_parallel (QO_PLAN * scan)
 	  && (scan->info == NULL || qo_query_serial_level (scan->info->env) == QO_SERIAL_NONE)
 	  && ((qo_is_seq_scan (scan)
 	       && ((double) QO_NODE_TCARD (scan->plan_un.scan.node)
-		   >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD))
+		   >= QO_PARALLEL_PAGE_THRESHOLD (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD))
 	       && !(QO_NODE_ORDERED_LIST (scan->plan_un.scan.node) && scan->info != NULL
 		    && qo_query_reads_list_in_order (scan->info->env)))
 	      || (qo_is_iscan_from_groupby (scan) && qo_groupby_skip_runs_parallel (scan))));
@@ -8320,7 +8382,7 @@ qo_plan_drives_parallel (QO_PLAN * plan)
     }
 
   return (!(qo_plan_select_hint (plan) & PT_HINT_NO_PARALLEL_SCAN)
-	  && qo_plan_list_pages (plan) >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD));
+	  && qo_plan_list_pages (plan) >= QO_PARALLEL_PAGE_THRESHOLD (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD));
 }
 
 /*
@@ -8343,7 +8405,7 @@ qo_plan_drives_parallel (QO_PLAN * plan)
 static bool
 qo_hjoin_side_runs_parallel (QO_PLAN * plan, double divisor, bool spills, double build_pages, double probe_pages)
 {
-  double threshold = (double) prm_get_integer_value (PRM_ID_PARALLEL_HASH_JOIN_PAGE_THRESHOLD);
+  double threshold = QO_PARALLEL_PAGE_THRESHOLD (PRM_ID_PARALLEL_HASH_JOIN_PAGE_THRESHOLD);
 
   if (divisor <= 1.0
       || (plan->parallel_opt_use != PLAN_PARALLEL_OPT_USE && plan->parallel_opt_use != PLAN_PARALLEL_OPT_CAN_USE))
@@ -9513,9 +9575,7 @@ qo_follow_fprint (QO_PLAN * plan, FILE * f, int howfar)
 static void
 qo_follow_info (QO_PLAN * plan, FILE * f, int howfar)
 {
-  char buf[257] = { '\0', };
-  fprintf (f, "\n%*c%s(%s)", (int) howfar, ' ', (plan->vtbl)->info_string,
-	   qo_term_string (plan->plan_un.follow.path, buf));
+  fprintf (f, "\n%*c%s(%s)", (int) howfar, ' ', (plan->vtbl)->info_string, qo_term_string (plan->plan_un.follow.path));
   qo_plan_lite_print (plan->plan_un.follow.head, f, howfar + INDENT_INCR);
 }
 
@@ -11088,8 +11148,8 @@ qo_plan_dump_cost_params (FILE * output)
     {
       const SYSPRM_PARAM *prm = GET_PRM (cost_prm[i]);
 
-      if (PRM_IS_FLOAT (prm) ? (PRM_GET_FLOAT (prm->value) != PRM_GET_FLOAT (prm->default_value))
-	  : (PRM_GET_INT (prm->value) != PRM_GET_INT (prm->default_value)))
+      if (PRM_IS_FLOAT (prm) ? (prm_get_float_value (cost_prm[i]) != PRM_GET_FLOAT (prm->default_value))
+	  : (prm_get_integer_value (cost_prm[i]) != PRM_GET_INT (prm->default_value)))
 	{
 	  tuned = true;
 	  break;
@@ -11169,11 +11229,11 @@ qo_plan_get_cost_fn (const char *plan_name)
     {
       if (intl_mbs_ncasecmp (plan_name, all_vtbls[i]->plan_string, strlen (all_vtbls[i]->plan_string)) == 0)
 	{
-	  if (all_vtbls[i]->cost_fn == &qo_zero_cost)
+	  if (QO_PLAN_COST_FN (all_vtbls[i]) == &qo_zero_cost)
 	    {
 	      cost = '0';
 	    }
-	  else if (all_vtbls[i]->cost_fn == &qo_worst_cost)
+	  else if (QO_PLAN_COST_FN (all_vtbls[i]) == &qo_worst_cost)
 	    {
 	      cost = 'i';
 	    }
@@ -11208,6 +11268,8 @@ qo_plan_set_cost_fn (const char *plan_name, int fn)
     {
       if (intl_mbs_ncasecmp (plan_name, all_vtbls[i]->plan_string, strlen (all_vtbls[i]->plan_string)) == 0)
 	{
+	  void (*new_cost_fn) (QO_PLAN *) = all_vtbls[i]->default_cost;
+
 	  switch (fn)
 	    {
 	    case 0:
@@ -11216,7 +11278,7 @@ qo_plan_set_cost_fn (const char *plan_name, int fn)
 	    case 'B':		/* BEST */
 	    case 'z':		/* zero */
 	    case 'Z':		/* ZERO */
-	      all_vtbls[i]->cost_fn = &qo_zero_cost;
+	      new_cost_fn = &qo_zero_cost;
 	      break;
 
 	    case 1:
@@ -11225,13 +11287,23 @@ qo_plan_set_cost_fn (const char *plan_name, int fn)
 	    case 'I':		/* INFINITE */
 	    case 'w':		/* worst */
 	    case 'W':		/* WORST */
-	      all_vtbls[i]->cost_fn = &qo_worst_cost;
+	      new_cost_fn = &qo_worst_cost;
 	      break;
 
 	    default:
-	      all_vtbls[i]->cost_fn = all_vtbls[i]->default_cost;
 	      break;
 	    }
+#if defined (SERVER_MODE)
+	  if (!csc_bracket_is_active ())
+	    {
+	      return NULL;
+	    }
+	  unsigned int cost = new_cost_fn == &qo_zero_cost ? 1u : (new_cost_fn == &qo_worst_cost ? 2u : 0u);
+	  unsigned int &overrides = csc_current ()->qo_cost_overrides;
+	  overrides = (overrides & ~(3u << (2 * i))) | (cost << (2 * i));
+#else /* SERVER_MODE */
+	  all_vtbls[i]->cost_fn = new_cost_fn;
+#endif /* SERVER_MODE */
 	  return all_vtbls[i]->plan_string;
 	}
     }
@@ -21797,7 +21869,6 @@ qo_plan_scan_print_json (QO_PLAN * plan)
   trace_json_t *scan, *range, *filter;
   const char *scan_string = "";
   const char *class_name;
-  char buf[257] = { '\0', };
   int i;
 
   scan = trace_json_object ();
@@ -21829,7 +21900,7 @@ qo_plan_scan_print_json (QO_PLAN * plan)
 
       for (i = bitset_iterate (&(plan->plan_un.scan.terms), &bi); i != -1; i = bitset_next_member (&bi))
 	{
-	  trace_json_array_append_new (range, trace_json_string (qo_term_string (QO_ENV_TERM (env, i), buf)));
+	  trace_json_array_append_new (range, trace_json_string (qo_term_string (QO_ENV_TERM (env, i))));
 	}
 
       trace_json_object_set_new (scan, "key range", range);
@@ -21839,7 +21910,7 @@ qo_plan_scan_print_json (QO_PLAN * plan)
 	  filter = trace_json_array ();
 	  for (i = bitset_iterate (&(plan->plan_un.scan.kf_terms), &bi); i != -1; i = bitset_next_member (&bi))
 	    {
-	      trace_json_array_append_new (filter, trace_json_string (qo_term_string (QO_ENV_TERM (env, i), buf)));
+	      trace_json_array_append_new (filter, trace_json_string (qo_term_string (QO_ENV_TERM (env, i))));
 	    }
 
 	  trace_json_object_set_new (scan, "key filter", filter);
@@ -22038,12 +22109,11 @@ static trace_json_t *
 qo_plan_follow_print_json (QO_PLAN * plan)
 {
   trace_json_t *head, *follow;
-  char buf[257] = { '\0', };
 
   head = qo_plan_print_json (plan->plan_un.follow.head);
 
   follow = trace_json_object ();
-  trace_json_object_set_new (follow, "edge", trace_json_string (qo_term_string (plan->plan_un.follow.path, buf)));
+  trace_json_object_set_new (follow, "edge", trace_json_string (qo_term_string (plan->plan_un.follow.path)));
   trace_json_object_set_new (follow, "head", head);
 
   return trace_json_pack ("{s:o}", "FOLLOW", follow);
@@ -22161,7 +22231,6 @@ qo_plan_scan_print_text (FILE * fp, QO_PLAN * plan, int indent)
   QO_ENV *env;
   bool natural_desc_index = false;
   const char *class_name;
-  char buf[257] = { '\0', };
   int i;
 
   indent += 2;
@@ -22193,7 +22262,7 @@ qo_plan_scan_print_text (FILE * fp, QO_PLAN * plan, int indent)
 
       for (i = bitset_iterate (&(plan->plan_un.scan.terms), &bi); i != -1; i = bitset_next_member (&bi))
 	{
-	  fprintf (fp, "key range: %s", qo_term_string (QO_ENV_TERM (env, i), buf));
+	  fprintf (fp, "key range: %s", qo_term_string (QO_ENV_TERM (env, i)));
 	  first = false;
 	}
 
@@ -22201,7 +22270,7 @@ qo_plan_scan_print_text (FILE * fp, QO_PLAN * plan, int indent)
 	{
 	  for (i = bitset_iterate (&(plan->plan_un.scan.kf_terms), &bi); i != -1; i = bitset_next_member (&bi))
 	    {
-	      fprintf (fp, "%skey filter: %s", first ? "" : ", ", qo_term_string (QO_ENV_TERM (env, i), buf));
+	      fprintf (fp, "%skey filter: %s", first ? "" : ", ", qo_term_string (QO_ENV_TERM (env, i)));
 	    }
 	  first = false;
 	}
@@ -22387,10 +22456,9 @@ qo_plan_join_print_text (FILE * fp, QO_PLAN * plan, int indent)
 static void
 qo_plan_follow_print_text (FILE * fp, QO_PLAN * plan, int indent)
 {
-  char buf[257] = { '\0', };
   indent += 2;
 
-  fprintf (fp, "%*cFOLLOW (edge: %s)\n", indent, ' ', qo_term_string (plan->plan_un.follow.path, buf));
+  fprintf (fp, "%*cFOLLOW (edge: %s)\n", indent, ' ', qo_term_string (plan->plan_un.follow.path));
 
   qo_plan_print_text (fp, plan->plan_un.follow.head, indent);
 }

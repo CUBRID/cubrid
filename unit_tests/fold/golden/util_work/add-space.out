@@ -1,0 +1,24 @@
+Space description for database 'futlw' with pagesize NK. (log pagesize: NK)
+type purpose volume_count used_size free_size total_size
+PERMANENT PERMANENT DATA N N M N M N M
+PERMANENT TEMPORARY DATA N N M N M N M
+TEMPORARY TEMPORARY DATA N N M N M N M
+- - N N M N M N M
+Space description for all volumes:
+volid type purpose used_size free_size total_size volume_name
+ N PERMANENT PERMANENT DATA N M N M N M ROOT/databases/futlw/futlw
+ N PERMANENT PERMANENT DATA N M N M N M ROOT/databases/futlw/futlw_xN
+ N PERMANENT TEMPORARY DATA N M N M N M OUT/cwd/tvN
+ N PERMANENT PERMANENT DATA N M N M N M ROOT/databases/futlw/futlw_xN
+ N PERMANENT PERMANENT DATA N M N M N M ROOT/databases/futlw/futlw_xN
+ N PERMANENT PERMANENT DATA N M N M N M ROOT/databases/futlw/futlw_xN
+N TEMPORARY TEMPORARY DATA N M N M N M ROOT/databases/futlw/futlw_tN
+Detailed space description for files:
+data_type file_count used_size file_table_size reserved_size total_size
+INDEX N N M N M N M N M
+HEAP N N M N M N M N M
+OOS N N M N M N M N M
+SYSTEM N N M N M N M N M
+TEMP N N M N M N M N M
+- N N M N M N M N M
+LOB space description file:ROOT/databases/futlw/lobfile

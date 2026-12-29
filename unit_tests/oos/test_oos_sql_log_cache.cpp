@@ -23,6 +23,7 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "language_support.h"
+#include "thread_manager.hpp"
 #include "internal_lob_unit.hpp"
 
 #include <string>
@@ -39,6 +40,10 @@ extern void bridge_la_oos_cache_retire ();
 extern void bridge_la_oos_cache_clear ();
 extern size_t bridge_la_oos_cache_bytes ();
 extern int bridge_la_oos_cache_count ();
+// the cache belongs to an applier's run, a thread group of the server
+extern void *bridge_la_run_new (const char *log_path, const char *prefix_name, int log_pagesize);
+extern void bridge_la_run_set (void *run);
+extern void bridge_la_run_delete (void *run);
 
 namespace
 {
@@ -47,13 +52,27 @@ namespace
     protected:
       void SetUp () override
       {
+	static bool thread_ready = false;
+	if (!thread_ready)
+	  {
+	    /* the server's code runs on a thread entry: this thread's own, as cub_server's main thread has */
+	    THREAD_ENTRY *thread_p = NULL;
+	    cubthread::initialize (thread_p);
+	    thread_ready = true;
+	  }
+	m_run = bridge_la_run_new ("", "", 4096);
+	bridge_la_run_set (m_run);
 	bridge_la_oos_cache_clear ();
       }
 
       void TearDown () override
       {
 	bridge_la_oos_cache_clear ();
+	bridge_la_run_set (NULL);
+	bridge_la_run_delete (m_run);
       }
+
+      void *m_run = NULL;
 
       std::vector<char> serialize (DB_VALUE *value)
       {

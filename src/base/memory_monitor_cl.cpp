@@ -21,6 +21,8 @@
  */
 
 #include "memory_monitor_cl.hpp"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 void mmon_print_server_info (MMON_SERVER_INFO &server_info, FILE *outfile_fp)
 {

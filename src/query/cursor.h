@@ -82,12 +82,26 @@ struct cursor_id
 
 extern int cursor_copy_list_id (QFILE_LIST_ID * dest_list_id, const QFILE_LIST_ID * src_list_id);
 
+#if defined (SERVER_MODE)
+/* a driver session's first page may be a buffer of its session (client_session_context.cpp) */
+extern bool csc_first_page_release (void *page);
+#define cursor_free_first_page(page) \
+        do { \
+          if (!csc_first_page_release (page)) { \
+            free (page); \
+          } \
+          (page) = NULL; \
+        } while (0)
+#else /* !SERVER_MODE */
+#define cursor_free_first_page(page) free_and_init (page)
+#endif /* !SERVER_MODE */
+
 #define cursor_free_list_id(list_id) \
         do { \
           QFILE_LIST_ID *list_id_p = (QFILE_LIST_ID *) (list_id); \
           if (list_id_p != NULL) { \
             if (list_id_p->last_pgptr) { \
-              free_and_init (list_id_p->last_pgptr); \
+              cursor_free_first_page (list_id_p->last_pgptr); \
             } \
             if (list_id_p->tpl_descr.f_valp) { \
               free_and_init (list_id_p->tpl_descr.f_valp); \

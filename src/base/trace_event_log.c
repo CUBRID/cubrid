@@ -676,32 +676,24 @@ event_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index, i
  *   return:
  *   log_fp(in):
  *   count(in):
- *   data(in): the values as the client packed them
+ *   vals(in):
  */
 void
-trace_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int count, char *data)
+trace_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int count, const DB_VALUE * vals)
 {
-  DB_VALUE val;
   int i, indent = 2;
   char *val_str;
   cubmem::no_refusal scope (SIZE_MAX);	/* the statement is over: the limit must not fail it now */
 
   for (i = 0; i < count; i++)
     {
-      data = or_unpack_db_value (data, &val);
-      if (data == NULL)
-	{
-	  fprintf (log_fp, "%*cbind: ... (%d more values)\n", indent, ' ', count - i);
-	  break;
-	}
-      val_str = pr_valstring (&val);
+      val_str = pr_valstring (&vals[i]);
       fprintf (log_fp, "%*cbind: %s\n", indent, ' ', (val_str == NULL) ? "(null)" : val_str);
 
       if (val_str != NULL)
 	{
 	  db_private_free (thread_p, val_str);
 	}
-      pr_clear_value (&val);
     }
 }
 

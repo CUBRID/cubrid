@@ -360,7 +360,7 @@ else()
     # USERCFLAGS ("USERCFLAGS := -O3 $(CFLAGS)", "CFLAGS = $(DEBUGFLAGS) $(USERCFLAGS)").
     # Passing CFLAGS= on the command line would override that Makefile assignment and
     # drop -O3, so the level is restated here. Without this the archive is built
-    # without -fPIC and cannot be linked into libcubridcs.so.
+    # without -fPIC and cannot be linked into a shared library (libcubridsa.so).
     # The liblz4.a target skips the shared library, which CUBRID does not use.
     BUILD_COMMAND         make -C lib "USERCFLAGS=-O3 ${3RDPARTY_COMMON_FLAGS}" liblz4.a
     INSTALL_COMMAND       ""                  # suppress install

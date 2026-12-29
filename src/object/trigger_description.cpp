@@ -32,11 +32,19 @@
 #include "object_print.h"
 #include "object_printer.hpp"
 #include "object_print_util.hpp"
+#include "parser.h"
 #include "printer.hpp"
 #include "schema_manager.h"
 #include "trigger_manager.h"
 #include "utility.h"
 #include "work_space.h"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 /* safe string free */
 #define STRFREE_W(string)                               \
@@ -150,18 +158,14 @@ int trigger_description::init (struct db_object *trobj)
 
       /* format the full event specification so csql can display it without being dependent on syntax */
 
-      char buffer[SM_MAX_IDENTIFIER_LENGTH * 2 + 32];
+      std::string text = std::string (this->event) + " ON " + this->class_name;
 
       if (this->attribute != NULL)
 	{
-	  sprintf (buffer, "%s ON %s(%s)", this->event, this->class_name, this->attribute);
-	}
-      else
-	{
-	  sprintf (buffer, "%s ON %s", this->event, this->class_name);
+	  text.append ("(").append (this->attribute).append (")");
 	}
 
-      this->full_event = object_print::copy_string (buffer);
+      this->full_event = object_print::copy_string (text.c_str ());
     }
   else
     {
@@ -617,7 +621,11 @@ get_user_name (DB_OBJECT *user)
 {
 #define MAX_USER_NAME 32	/* actually its 8 */
 
+#if defined (SERVER_MODE)
+  static thread_local char namebuf[MAX_USER_NAME];
+#else
   static char namebuf[MAX_USER_NAME];
+#endif
 
   DB_VALUE value;
   const char *tmp;

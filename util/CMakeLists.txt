@@ -16,11 +16,15 @@
 # 
 #
 
+# csql -S runs the body in libcubridsa; without -S the body is the thin csql built into this executable: its DB work
+# rides the wire (csql_wire.c)
 set(CSQL_SOURCES
   ${EXECUTABLES_DIR}/csql_launcher.c
   ${EXECUTABLES_DIR}/util_support.c
-  ${BASE_DIR}/porting.c
-  ${BASE_DIR}/cubrid_getopt_long.c
+  ${EXECUTABLES_DIR}/csql.c
+  ${EXECUTABLES_DIR}/csql_session.c
+  ${EXECUTABLES_DIR}/csql_support.c
+  ${EXECUTABLES_DIR}/csql_wire.c
   )
 
 SET_SOURCE_FILES_PROPERTIES(
@@ -31,7 +35,8 @@ if(WIN32)
   list(APPEND CSQL_SOURCES ${CMAKE_BINARY_DIR}/version.rc)
 endif(WIN32)
 add_executable(csql ${CSQL_SOURCES})
-target_compile_definitions(csql PRIVATE ${COMMON_DEFS})
+target_compile_definitions(csql PRIVATE ${COMMON_DEFS} CSQL_THIN)
+target_link_libraries(csql LINK_PRIVATE cubridcommon)
 target_include_directories(csql PRIVATE ${EP_INCLUDES})
 if(UNIX)
   target_link_libraries(csql LINK_PRIVATE ${CMAKE_DL_LIBS})
@@ -43,7 +48,7 @@ endif(UNIX)
 if(UNIX)
   add_dependencies(csql ${EP_TARGETS})
 endif(UNIX)
-add_dependencies(csql cubridsa cubridcs)
+add_dependencies(csql cubridsa)
 
 set(CUB_MASTER_SOURCES
   ${EXECUTABLES_DIR}/master.c
@@ -68,9 +73,9 @@ endif(UNIX)
 
 
 add_executable(cub_master ${CUB_MASTER_SOURCES})
-target_compile_definitions(cub_master PRIVATE ${COMMON_DEFS} CS_MODE)
+target_compile_definitions(cub_master PRIVATE ${COMMON_DEFS})
 target_include_directories(cub_master PRIVATE ${EP_INCLUDES})
-target_link_libraries(cub_master LINK_PRIVATE cubridcs)
+target_link_libraries(cub_master LINK_PRIVATE cubridcommon)
 if(WIN32)
   target_link_libraries(cub_master LINK_PRIVATE ws2_32)
 endif(WIN32)
@@ -142,9 +147,7 @@ if(WIN32)
 endif(WIN32)
 
 add_executable(cub_commdb ${CUB_COMMDB_SOURCES})
-target_compile_definitions(cub_commdb PRIVATE CS_MODE)
-
-target_link_libraries(cub_commdb LINK_PRIVATE cubridcs)
+target_link_libraries(cub_commdb LINK_PRIVATE cubridcommon)
 if(WIN32)
   target_link_libraries(cub_commdb LINK_PRIVATE ws2_32)
 endif(WIN32)
@@ -175,7 +178,7 @@ if(UNIX)
   target_link_libraries(loadjava LINK_PRIVATE cubridsa)
   target_link_libraries(loadjava PUBLIC stdc++fs)
 else(UNIX)
-  target_link_libraries(loadjava LINK_PRIVATE cubridcs)
+  target_link_libraries(loadjava LINK_PRIVATE cubridsa)
 endif(UNIX)
 
 set(PL_SERVER_SOURCES
@@ -220,7 +223,7 @@ if(UNIX)
 else(UNIX)
   target_link_libraries(cub_admin LINK_PRIVATE ws2_32)
 endif(UNIX)
-add_dependencies(cub_admin cubridsa cubridcs)
+add_dependencies(cub_admin cubridsa)
 
 set(GENCAT_SOURCES
   ${BASE_DIR}/porting.c

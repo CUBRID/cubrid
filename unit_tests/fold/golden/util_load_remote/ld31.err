@@ -1,0 +1,31 @@
+loaddb: Import objects and schemas to the database.
+usage: cubrid loaddb [OPTION] database-name[@host]
+valid options:
+ -S, --SA-mode standalone mode execution
+ -C, --CS-mode client-server mode execution
+ WARNING: When in HA Mode, only data files (-d, --data-file=FILE) can be loaded in client-server mode.
+ -u, --user=ID user ID for database access; default: "public"
+ -p, --password=PASS user password; default: none
+ --data-file-check-only check syntax for data file without load; default: disabled
+ -l, --load-only load data file without prior syntax checking; SA_MODE only
+ --estimated-size=NUMBER estimated NUMBER of instances; default: N
+ -v, --verbose enable verbose status messages; default: disabled
+ -c, --periodic-commit=COUNT insertion COUNT for periodic commit; default: N
+ --no-oid don't use OID
+ --no-statistics do not update the statistics while loading
+ -s, --schema-file=FILE[:LINE] create schema from LINE with FILE
+ -i, --index-file=FILE[:LINE] create index from LINE with FILE
+ --trigger-file=FILE[:LINE] create trigger from LINE with FILE
+ -d, --data-file=FILE load data with FILE
+ -t, --table=TABLE table name that is substituted for missing class header in data file
+ --error-control-file=FILE FILE to control error(s) during loading
+ --ignore-class-file=FILE input file of class names that skip load
+ --no-user-specified-name Ignore user-specified names when resolving user schema–dependent objects for backward compatibility.
+ This behavior may be conditionally disabled.
+ --schema-file-list=FILE The content of this file is a list of schema file names to be used in loaddb.
+ loaddb is executed sequentially from the top.
+ WARNING: Cannot be used with the -s option.
+ --repartitioning[=LIST] load the rows of a partition of the data file into its table of the database,
+ which routes them to its own partitions; for all tables, or only for the
+ comma separated tables and partition names (TABLE__p__PARTITION) of LIST,
+ given as --repartitioning=LIST

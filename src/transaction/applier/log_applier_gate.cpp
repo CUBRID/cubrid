@@ -44,6 +44,8 @@
 #include <new>
 #include <vector>
 
+#include "log_applier_run.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -68,20 +70,36 @@ struct la_gate_deferred_time
   time_t record_time;
 };
 
+#if !defined (SERVER_MODE)
 static LA_GATE_DEFERRED_TIME la_Gate_deferred_times[LA_GATE_DEFERRED_TIMES];
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Gate_deferred_head = 0;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Gate_deferred_count = 0;
+#endif /* !SERVER_MODE */
 
 /* Gap-free completion frontier: the last COMMIT or independent SYSOP_END through which every apply unit
  * is applied. A later unit finishing first does not advance this boundary. */
+#if !defined (SERVER_MODE)
 static LOG_LSA la_Gate_frontier = LSA_INITIALIZER;	/* NULL until the completion baseline is set */
+#endif /* !SERVER_MODE */
 
 /* Commit-order ring: apply units the frontier has not passed, oldest first. COMMIT and independent
  * SYSOP_END positions are pushed in log order. The coordinator stops reading while the ring is full. */
+#if !defined (SERVER_MODE)
 static LA_GATE_ORDER *la_Gate_order_ring = NULL;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Gate_order_capacity = 0;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Gate_order_head = 0;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Gate_order_count = 0;
+#endif /* !SERVER_MODE */
 
 /* owner of a unit on the commit-order ring that is not dispatched to any worker yet */
 #define LA_GATE_UNDISPATCHED (-1)
@@ -94,18 +112,28 @@ static int la_Gate_order_count = 0;
  * no longer belongs there. A heap in a vector allocates nothing per unit, where a set allocated and freed a node
  * for every unit. */
 typedef std::vector<std::int64_t> LA_GATE_POSITIONS;
+#if !defined (SERVER_MODE)
 static LA_GATE_POSITIONS la_Gate_undispatched;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static std::vector<LA_GATE_POSITIONS> la_Gate_unfinished;
+#endif /* !SERVER_MODE */
 /* false with one worker: every unit goes to it in commit order, so nothing asks la_gate_route where a unit may run
  * and the position sets above are not kept (la_gate_init) */
+#if !defined (SERVER_MODE)
 static bool la_Gate_routing = true;
+#endif /* !SERVER_MODE */
 
 /* Counters the coordinator compares to tell whether a parked task may have become releasable. The completion
  * counter moves when a unit completes or the frontier advances, which is when a task waiting for earlier units
  * may pass; the dispatch counter moves when a unit gets a worker, which is when a task waiting for an earlier
  * unit that had no worker yet may follow it. Only equality matters, not the values. */
+#if !defined (SERVER_MODE)
 static UINT64 la_Gate_completion_version = 0;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static UINT64 la_Gate_dispatch_version = 0;
+#endif /* !SERVER_MODE */
 
 /* The earliest unfinished position of every owner, as la_gate_route last read it from the heaps above, so that
  * routing the parked tasks one after another reads the heaps once rather than once per task. The values hold
@@ -113,12 +141,20 @@ static UINT64 la_Gate_dispatch_version = 0;
  * or the frontier passes units, and a change that can move an owner's earliest position must move it too, or a
  * route would decide on a stale value. LA_GATE_NO_POSITION stands for an owner with no unfinished unit. */
 #define LA_GATE_NO_POSITION INT64_MAX
+#if !defined (SERVER_MODE)
 static UINT64 la_Gate_state_version = 0;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static UINT64 la_Gate_earliest_version = UINT64_MAX;	/* state version the values below were read at */
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static std::int64_t la_Gate_earliest_undispatched = LA_GATE_NO_POSITION;
+#endif /* !SERVER_MODE */
 
 /* bit w set when worker w held an unfinished predecessor of the unit the last la_gate_route call told to wait */
+#if !defined (SERVER_MODE)
 static UINT64 la_Gate_wait_owners = 0;
+#endif /* !SERVER_MODE */
 
 /* Per worker, the position of the heavy unit (LA_TASK.is_heavy) it was given last, or -1, and the dispatch count
  * so far. A worker applies its queue in the order it was given, so a unit routed to it after a heavy unit waits for
@@ -127,13 +163,74 @@ static UINT64 la_Gate_wait_owners = 0;
  * to that worker before it. A fixed array, as a worker index is below the most workers the applier starts. */
 #define LA_GATE_MAX_WORKERS HB_MAX_APPLY_WORKER_COUNT
 static_assert (LA_GATE_MAX_WORKERS <= 64, "la_Gate_wait_owners keeps one bit per worker");
+#if !defined (SERVER_MODE)
 static std::int64_t la_Gate_heavy_of_worker[LA_GATE_MAX_WORKERS];
+#endif /* !SERVER_MODE */
 
 /* the earliest unfinished position of the first la_Gate_earliest_count workers (see la_Gate_state_version above);
  * a fixed array, so that reading them allocates nothing and cannot fail */
+#if !defined (SERVER_MODE)
 static std::int64_t la_Gate_earliest_of_worker[LA_GATE_MAX_WORKERS];
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Gate_earliest_count = 0;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static UINT64 la_Gate_dispatch_no = 0;
+#endif /* !SERVER_MODE */
+
+#if defined (SERVER_MODE)
+/* the module's part of the run of the applier the calling thread works for (log_applier_run.hpp) */
+// *INDENT-OFF*
+struct la_gate_run_part
+{
+  LA_GATE_DEFERRED_TIME la_Gate_deferred_times[LA_GATE_DEFERRED_TIMES] {};
+  int la_Gate_deferred_head = 0;
+  int la_Gate_deferred_count = 0;
+  LOG_LSA la_Gate_frontier = LSA_INITIALIZER;	/* NULL until the completion baseline is set */
+  LA_GATE_ORDER *la_Gate_order_ring = NULL;
+  int la_Gate_order_capacity = 0;
+  int la_Gate_order_head = 0;
+  int la_Gate_order_count = 0;
+  LA_GATE_POSITIONS la_Gate_undispatched {};
+  std::vector<LA_GATE_POSITIONS> la_Gate_unfinished {};
+  bool la_Gate_routing = true;
+  UINT64 la_Gate_completion_version = 0;
+  UINT64 la_Gate_dispatch_version = 0;
+  UINT64 la_Gate_state_version = 0;
+  UINT64 la_Gate_earliest_version = UINT64_MAX;	/* state version the values below were read at */
+  std::int64_t la_Gate_earliest_undispatched = LA_GATE_NO_POSITION;
+  UINT64 la_Gate_wait_owners = 0;
+  std::int64_t la_Gate_heavy_of_worker[LA_GATE_MAX_WORKERS] {};
+  std::int64_t la_Gate_earliest_of_worker[LA_GATE_MAX_WORKERS] {};
+  int la_Gate_earliest_count = 0;
+  UINT64 la_Gate_dispatch_no = 0;
+};
+// *INDENT-ON*
+static la_run_module_part<la_gate_run_part> la_gate_run_part_registrar (LA_RUN_GATE);
+#define LA_THIS_PART LA_RUN_PART (la_gate_run_part, LA_RUN_GATE)
+#define la_Gate_deferred_times (LA_THIS_PART.la_Gate_deferred_times)
+#define la_Gate_deferred_head (LA_THIS_PART.la_Gate_deferred_head)
+#define la_Gate_deferred_count (LA_THIS_PART.la_Gate_deferred_count)
+#define la_Gate_frontier (LA_THIS_PART.la_Gate_frontier)
+#define la_Gate_order_ring (LA_THIS_PART.la_Gate_order_ring)
+#define la_Gate_order_capacity (LA_THIS_PART.la_Gate_order_capacity)
+#define la_Gate_order_head (LA_THIS_PART.la_Gate_order_head)
+#define la_Gate_order_count (LA_THIS_PART.la_Gate_order_count)
+#define la_Gate_undispatched (LA_THIS_PART.la_Gate_undispatched)
+#define la_Gate_unfinished (LA_THIS_PART.la_Gate_unfinished)
+#define la_Gate_routing (LA_THIS_PART.la_Gate_routing)
+#define la_Gate_completion_version (LA_THIS_PART.la_Gate_completion_version)
+#define la_Gate_dispatch_version (LA_THIS_PART.la_Gate_dispatch_version)
+#define la_Gate_state_version (LA_THIS_PART.la_Gate_state_version)
+#define la_Gate_earliest_version (LA_THIS_PART.la_Gate_earliest_version)
+#define la_Gate_earliest_undispatched (LA_THIS_PART.la_Gate_earliest_undispatched)
+#define la_Gate_wait_owners (LA_THIS_PART.la_Gate_wait_owners)
+#define la_Gate_heavy_of_worker (LA_THIS_PART.la_Gate_heavy_of_worker)
+#define la_Gate_earliest_of_worker (LA_THIS_PART.la_Gate_earliest_of_worker)
+#define la_Gate_earliest_count (LA_THIS_PART.la_Gate_earliest_count)
+#define la_Gate_dispatch_no (LA_THIS_PART.la_Gate_dispatch_no)
+#endif /* SERVER_MODE */
 
 static LA_GATE_ORDER *la_gate_order_at (int pos);
 static LA_GATE_ORDER *la_gate_order_find (const LOG_LSA *commit_lsa);

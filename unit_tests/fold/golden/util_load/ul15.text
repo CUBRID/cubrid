@@ -1,0 +1,17 @@
+DB_lob: CUBRID_LOB_UNLOAD 2
+DB_lob: utf-8	utf8_bin
+DB_schema: CREATE CLASS [t3] REUSE_OID, COLLATE utf8_bin;
+DB_schema: CREATE CLASS [ut4] REUSE_OID, COLLATE utf8_bin;
+DB_schema: ALTER CLASS [t3] ADD ATTRIBUTE
+DB_schema:        [a] integer;
+DB_schema: ALTER CLASS [ut4] ADD ATTRIBUTE
+DB_schema:        [a] integer,
+DB_schema:        [b] character varying(10) COLLATE utf8_bin;
+DB_schema: COMMIT WORK;
+DB_unloaddb.log: -------------------------------+--------------------------------
+DB_unloaddb.log:     Class Name                 |          Total Instances 
+DB_unloaddb.log: -------------------------------+--------------------------------
+DB_unloaddb.log:     u1.t3                      |           1 (100% /    50%)
+DB_unloaddb.log:     u1.ut4                     |           1 (100% /   100%)
+DB_unloaddb.log: 2 objects dumped.
+DB_unloaddb.log: LSA : N N

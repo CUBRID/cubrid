@@ -279,11 +279,11 @@ cfg_maycreate_get_directory_filename (char *buffer)
   cfg_get_directory_filename (buffer, &local_ignore);
   if ((file_p = fopen (buffer, "a+")) == NULL)
     {
-#if !defined(CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CFG_NO_WRITE_ACCESS, 1, buffer);
-#else /* !CS_MODE */
+#else /* !(SERVER_MODE || SA_MODE) */
       er_set_with_oserror (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_CFG_NO_WRITE_ACCESS, 1, buffer);
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
       return NULL;
     }
   fclose (file_p);
@@ -355,16 +355,16 @@ cfg_open_directory_file (bool write_flag)
       else
 	{
 	  /* Only standalone and server will update the database location file */
-#if !defined(CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 	  /* no readable file, try to create one */
 	  file_p = fopen (filename, "r+");
 	  if (file_p == NULL)
 	    {
 	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CFG_NO_WRITE_ACCESS, 1, filename);
 	    }
-#else /* !CS_MODE */
+#else /* !(SERVER_MODE || SA_MODE) */
 	  file_p = NULL;
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 	}
     }
   return (file_p);
@@ -1071,22 +1071,22 @@ cfg_find_db (const char *db_name)
     {
       if (dir_info_p == NULL)
 	{
-#if !defined(CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CFG_FIND_DATABASE, 2, db_name, DATABASES_FILENAME);
-#else /* !CS_MODE */
+#else /* !(SERVER_MODE || SA_MODE) */
 	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_CFG_FIND_DATABASE, 2, db_name, DATABASES_FILENAME);
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 	}
       else
 	{
 	  db_info_p = cfg_find_db_list (dir_info_p, db_name);
 	  if (db_info_p == NULL)
 	    {
-#if !defined(CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CFG_FIND_DATABASE, 2, db_name, DATABASES_FILENAME);
-#else /* !CS_MODE */
+#else /* !(SERVER_MODE || SA_MODE) */
 	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_CFG_FIND_DATABASE, 2, db_name, DATABASES_FILENAME);
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 	    }
 	  else
 	    {
@@ -1107,11 +1107,11 @@ cfg_find_db (const char *db_name)
     }
   else
     {
-#if !defined(CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CFG_READ_DATABASES, 1, DATABASES_FILENAME);
-#else /* !CS_MODE */
+#else /* !(SERVER_MODE || SA_MODE) */
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_CFG_READ_DATABASES, 1, DATABASES_FILENAME);
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
     }
   return (db_info_p);
 }

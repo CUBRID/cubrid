@@ -1,0 +1,8 @@
+drop table if exists sbind =>
+create table sbind (k int, a varchar(20), b varchar(20) collate utf8_en_ci, c char(5) collate utf8_bin) =>
+insert into sbind values (1, ?, ?, ?) =>
+array execute => 3
+select k, a, b, c, collation(a), collation(b) from sbind order by k => [1|Abc|aBC|x    |utf8_bin|utf8_en_ci] [2|b|B|y    |utf8_bin|utf8_en_ci] [3|C|c|z    |utf8_bin|utf8_en_ci] [4|d|D|w    |utf8_bin|utf8_en_ci]
+select count(*) from sbind where b = ? => [1]
+select count(*) from sbind where a = ? => [0]
+drop table sbind =>

@@ -29,6 +29,7 @@
 #include <ctype.h>
 #include <assert.h>
 #include <new>
+#include <string>
 
 #include "authenticate.h"
 #include "error_manager.h"
@@ -66,6 +67,14 @@
 #include "histogram_cl.hpp"
 #include "object_printer.hpp"
 #include "string_buffer.hpp"
+#include "client_session_context.hpp"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -474,14 +483,14 @@ static PT_NODE *create_select_to_insert_into (PARSER_CONTEXT * parser, const cha
 static int execute_create_select_query (PARSER_CONTEXT * parser, const char *const class_name, PT_NODE * create_select,
 					PT_CREATE_SELECT_ACTION create_select_action, DB_QUERY_TYPE * query_columns,
 					PT_NODE * flagged_statement);
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
 static int do_supplemental_create_select_name (DB_OBJECT * class_obj, string_buffer & name);
 static int do_supplemental_create_select_table_text (DB_OBJECT * class_obj);
 static void do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj);
 static void do_supplemental_create_select_rollback (PT_NODE * node, DB_OBJECT * class_obj);
 static void do_supplemental_create_select_index (PARSER_CONTEXT * parser, PT_NODE * create_index,
 						 DB_OBJECT * class_obj);
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
 static int do_set_auto_increment (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, const char *attr_name,
 				  PT_NODE * attribute, SM_ATTRIBUTE ** attr);
@@ -509,8 +518,13 @@ static int check_ha_repl_constraints_in_subclass_tree (const char *superclass_na
 						       DB_OBJLIST * classes_to_drop);
 
 /* n of the running CREATE INDEX or ALTER INDEX ... REBUILD, 0 if none: WITH ONLINE PARALLEL n and PARALLEL n */
-static CUB_THREAD_LOCAL int ib_Online_thread_count = 0;
-static CUB_THREAD_LOCAL int ib_Offline_thread_count = 0;
+#if defined (SERVER_MODE)
+#define ib_Online_thread_count (csc_current ()->ib_online_thread_count)
+#define ib_Offline_thread_count (csc_current ()->ib_offline_thread_count)
+#else
+static int ib_Online_thread_count = 0;
+static int ib_Offline_thread_count = 0;
+#endif
 
 /*
  * Function Group :
@@ -6232,6 +6246,23 @@ fail_return:
 }
 
 /*
+ * do_make_partition_class_name () - the name of the class that holds a partition
+ *   return: error code, when the name is longer than a class name may be
+ *   buf(out): PARTITION_VARCHAR_LEN bytes
+ */
+static int
+do_make_partition_class_name (char *buf, const char *class_name, const char *partition_name)
+{
+  if (snprintf (buf, PARTITION_VARCHAR_LEN, "%s" PARTITIONED_SUB_CLASS_TAG "%s", class_name, partition_name)
+      >= PARTITION_VARCHAR_LEN)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_TABLE_NAME_OVERFLOW, 1, PARTITION_VARCHAR_LEN);
+      return ER_PARTITION_TABLE_NAME_OVERFLOW;
+    }
+  return NO_ERROR;
+}
+
+/*
  * partition_rename() -
  *   return: Error code
  *   old_class(in):
@@ -6247,8 +6278,8 @@ do_rename_partition (MOP old_class, const char *newname)
   int new_len;
   int error;
   char new_subname[PARTITION_VARCHAR_LEN];
-  char expr[DB_MAX_PARTITION_EXPR_LENGTH + 1] = { '\0' };
-  char *expr_ptr = NULL;
+  const char *expr_ptr = NULL;
+  std::string expr;
 
   if (!old_class || !newname)
     {
@@ -6264,14 +6295,19 @@ do_rename_partition (MOP old_class, const char *newname)
     }
 
   /* The pexpr format is defined in the function pt_node_to_partition_info. */
-  strncpy (expr, smclass->partition->expr, DB_MAX_PARTITION_EXPR_LENGTH);
-  expr[DB_MAX_PARTITION_EXPR_LENGTH] = '\0';
-  expr_ptr = strchr (expr, ']');	// skip select list
-  expr_ptr = strchr (expr_ptr + 1, '[');	// find table name
-  sprintf (expr_ptr, "[%s]", newname);
+  expr_ptr = strchr (smclass->partition->expr, ']');	// skip select list
+  expr_ptr = (expr_ptr != NULL) ? strchr (expr_ptr + 1, '[') : NULL;	// find table name
+  if (expr_ptr == NULL)
+    {
+      error = ER_INVALID_PARTITION_REQUEST;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      goto end_rename;
+    }
+  expr.assign (smclass->partition->expr, expr_ptr - smclass->partition->expr);
+  expr.append ("[").append (newname).append ("]");
 
   ws_free_string (smclass->partition->expr);
-  smclass->partition->expr = ws_copy_string (expr);
+  smclass->partition->expr = ws_copy_string (expr.c_str ());
   sm_flush_objects (old_class);
 
   for (objs = smclass->users; objs; objs = objs->next)
@@ -6921,7 +6957,7 @@ do_drop_partition_list (MOP class_, PT_NODE * name_list, DB_CTMPL * tmpl)
 {
   PT_NODE *names;
   int error = NO_ERROR;
-  char subclass_name[DB_MAX_IDENTIFIER_LENGTH];
+  char subclass_name[PARTITION_VARCHAR_LEN];
   SM_CLASS *smclass, *subclass;
   MOP classcata;
   OID *partitions = NULL;
@@ -6961,9 +6997,11 @@ do_drop_partition_list (MOP class_, PT_NODE * name_list, DB_CTMPL * tmpl)
 
   for (names = name_list, i = 0; names; names = names->next, i++)
     {
-      sprintf (subclass_name, "%s" PARTITIONED_SUB_CLASS_TAG "%s", sm_ch_name ((MOBJ) smclass),
-	       names->info.name.original);
-      assert (strlen (subclass_name) < PARTITION_VARCHAR_LEN);
+      error = do_make_partition_class_name (subclass_name, sm_ch_name ((MOBJ) smclass), names->info.name.original);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
 
       classcata = sm_find_class (subclass_name);
       if (classcata == NULL)
@@ -8095,7 +8133,7 @@ do_reorganize_partition_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTI
   MOP subclass_mop = NULL;
   PT_NODE *name = NULL;
   bool insert = false, update = false;
-  char subclass_name[DB_MAX_IDENTIFIER_LENGTH];
+  char subclass_name[PARTITION_VARCHAR_LEN];
 
   /* sanity checks */
   assert (parser && alter && pinfo);
@@ -8141,9 +8179,12 @@ do_reorganize_partition_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTI
 	  continue;
 	}
 
-      sprintf (subclass_name, "%s" PARTITIONED_SUB_CLASS_TAG "%s", sm_get_ch_name (pinfo->root_op),
-	       name->info.parts.name->info.name.original);
-      assert (strlen (subclass_name) < PARTITION_VARCHAR_LEN);
+      error = do_make_partition_class_name (subclass_name, sm_get_ch_name (pinfo->root_op),
+					    name->info.parts.name->info.name.original);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
 
       subclass_mop = sm_find_class (subclass_name);
       if (subclass_mop == NULL)
@@ -8266,7 +8307,7 @@ static int
 do_promote_partition_list (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITION_ALTER_INFO * pinfo)
 {
   int error = NO_ERROR;
-  char subclass_name[DB_MAX_IDENTIFIER_LENGTH];
+  char subclass_name[PARTITION_VARCHAR_LEN];
   SM_CLASS *smclass = NULL, *smsubclass = NULL;
   MOP subclass = NULL;
   PT_NODE *name = NULL;
@@ -8331,10 +8372,11 @@ do_promote_partition_list (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITIO
   promoted_count = 0;
   for (name = name_list; name != NULL; name = name->next)
     {
-      sprintf (subclass_name, "%s" PARTITIONED_SUB_CLASS_TAG "%s", sm_ch_name ((MOBJ) smclass),
-	       name->info.name.original);
-
-      assert (strlen (subclass_name) < PARTITION_VARCHAR_LEN);
+      error = do_make_partition_class_name (subclass_name, sm_ch_name ((MOBJ) smclass), name->info.name.original);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
 
       /* Before promoting, make sure to recreate filter and function indexes because the expression used in these
        * indexes depends on the partitioned class name, not on the partition name */
@@ -8425,12 +8467,15 @@ do_promote_partition_by_name (const char *class_name, const char *part_num, char
   int error = NO_ERROR;
   MOP subclass = NULL;
   SM_CLASS *smsmclass = NULL;
-  char name[DB_MAX_IDENTIFIER_LENGTH];
+  char name[PARTITION_VARCHAR_LEN];
 
   assert (class_name != NULL && part_num != NULL);
   CHECK_2ARGS_ERROR (class_name, part_num);
-  sprintf (name, "%s" PARTITIONED_SUB_CLASS_TAG "%s", class_name, part_num);
-  assert (strlen (name) < PARTITION_VARCHAR_LEN);
+  error = do_make_partition_class_name (name, class_name, part_num);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   subclass = sm_find_class (name);
   if (subclass == NULL)
@@ -11066,7 +11111,7 @@ check_ha_repl_constraints_in_hierarchy (DB_OBJECT * class_obj)
   return check_ha_repl_constraints_in_subclass_list (superclass_name, class_->users, NULL);
 }
 
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
 /*
  * do_supplemental_create_select_name () - Makes "[owner].[name]" of a class for the CDC DDL of CREATE ... AS SELECT
  *   return: NO_ERROR or error code
@@ -11318,7 +11363,7 @@ do_supplemental_create_select_rollback (PT_NODE * node, DB_OBJECT * class_obj)
     }
   er_stack_pop ();
 }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
 /*
  * do_create_entity() - Creates a new class/vclass
@@ -11873,10 +11918,10 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 
   if (create_select)
     {
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
       /* the CDC DDL goes before the INSERT items of the rows */
       do_supplemental_create_select_table (node, class_obj);
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
       error =
 	execute_create_select_query (parser, class_name, create_select, node->info.create_entity.create_select_action,
@@ -11920,12 +11965,12 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	  goto error_exit;
 	}
 
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
       if (node->info.create_entity.cdc_ddl_logged)
 	{
 	  do_supplemental_create_select_index (parser, create_index, class_obj);
 	}
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
     }
 
   return error;
@@ -11942,13 +11987,13 @@ error_exit:
     }
   if (do_rollback_on_error && error != ER_LK_UNILATERALLY_ABORTED)
     {
-#if defined (CS_MODE)
+#if defined (SERVER_MODE)
       if (node->info.create_entity.cdc_ddl_logged)
 	{
 	  /* before the rollback, while the class is there */
 	  do_supplemental_create_select_rollback (node, class_obj);
 	}
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
       tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CREATE_ENTITY);
     }
 

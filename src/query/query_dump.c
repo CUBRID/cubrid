@@ -47,10 +47,12 @@
 #include "subquery_cache.h"
 #include "query_hash_join.h"
 #include "memoize.hpp"
+#include "client_session_context.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-#define foutput stdout
+/* a folded csql renders the client half's stdout (xasl_debug_dump) into its reply */
+#define foutput CSC_CLIENT_STDOUT
 
 enum
 {
@@ -3296,7 +3298,7 @@ qdump_print_xasl (xasl_node * xasl_p)
   fprintf (foutput, "\ndbval_cnt:%d", xasl_p->dbval_cnt);
   fprintf (foutput, "\nquery_alias:%s\n", xasl_p->query_alias ? xasl_p->query_alias : "(NULL)");
   fprintf (foutput, "<end of xasl structure %p>\n", xasl_p);
-  fflush (foutput);
+  csc_render_fflush (foutput);
 
   return true;
 }
@@ -3444,7 +3446,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 	    {
 	      if (class_name != NULL)
 		{
-		  sprintf (spec_name, "table (%s)", class_name);
+		  snprintf (spec_name, sizeof (spec_name), "table (%s)", class_name);
 		}
 	      else
 		{
@@ -3458,7 +3460,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 		{
 		  if (class_name != NULL && index_name != NULL)
 		    {
-		      sprintf (spec_name, "index (%s.%s)", class_name, index_name);
+		      snprintf (spec_name, sizeof (spec_name), "index (%s.%s)", class_name, index_name);
 		    }
 		  else
 		    {
@@ -3523,7 +3525,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 		      {
 			if (class_name != NULL)
 			  {
-			    sprintf (spec_name, "table (%s)", class_name);
+			    snprintf (spec_name, sizeof (spec_name), "table (%s)", class_name);
 			  }
 			else
 			  {
@@ -3541,7 +3543,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 			  {
 			    if (class_name != NULL && index_name != NULL)
 			      {
-				sprintf (spec_name, "index (%s.%s)", class_name, index_name);
+				snprintf (spec_name, sizeof (spec_name), "index (%s.%s)", class_name, index_name);
 			      }
 
 			    else

@@ -37,6 +37,9 @@
 #include "schema_manager.h"
 #include "schema_system_catalog_constants.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /*
  * USER/GROUP ACCESS
  */
@@ -362,7 +365,7 @@ au_get_user_name (MOP obj)
   {
     MOP sc_owner;
     const char *sc_name;
-    char upper_sc_name[DB_MAX_USER_LENGTH];
+    char upper_sc_name[DB_MAX_USER_LENGTH * INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER];
 
     /*
      * To reduce unnecessary code execution,

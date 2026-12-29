@@ -62,7 +62,7 @@ def main():
     for entry in (resources / "lib").iterdir():
         (runtime / "lib" / entry.name).symlink_to(entry)
     # Launchers may dlopen an absolute CUBRID/lib path: always use the rebuilt libraries.
-    for directory, stem in (("sa", "libcubridsa.so"), ("cs", "libcubridcs.so")):
+    for directory, stem in (("sa", "libcubridsa.so"), ("cubrid", "libcubrid.so")):
         for library in (build / directory).glob(stem + "*"):
             target = runtime / "lib" / library.name
             if target.exists() or target.is_symlink():
@@ -73,7 +73,7 @@ def main():
             (runtime / "upgrade" / entry.name).symlink_to(entry)
     env = os.environ.copy()
     env.update(CUBRID=str(runtime), CUBRID_CONF=str(work / "conf"), CUBRID_DATABASES=str(work))
-    env["LD_LIBRARY_PATH"] = ":".join(str(build / p) for p in ("sa", "cs", "cubrid-cci/cci"))
+    env["LD_LIBRARY_PATH"] = ":".join(str(build / p) for p in ("sa", "cubrid", "cubrid-cci/cci"))
     env["JAVA_TOOL_OPTIONS"] = (env.get("JAVA_TOOL_OPTIONS", "") + " -XX:ActiveProcessorCount=2").strip()
     checks = []
     print("Test artifacts:", work, flush=True)

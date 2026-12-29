@@ -26,6 +26,9 @@
 
 #include <assert.h>
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /*
  * obj_print_free_strarray() -  Most of the help functions build an array of
  *                              strings that contains the descriptions

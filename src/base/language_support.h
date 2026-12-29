@@ -355,14 +355,14 @@ extern "C"
   STATIC_INLINE unsigned char lang_next_byte_weight_ko (const unsigned char **str, const unsigned char *str_end,
 							int *trail) __attribute__ ((ALWAYS_INLINE));
   extern int lang_get_charset_env_string (char *buf, int buf_size, const char *lang_name, const INTL_CODESET charset);
-#if !defined (SERVER_MODE)
   extern int lang_charset_name_to_id (const char *name, INTL_CODESET * codeset);
+#if defined (SERVER_MODE) || defined (SA_MODE)
   extern int lang_db_put_charset (void);
+#endif
   extern INTL_CODESET lang_get_client_charset (void);
   extern int lang_get_client_collation (void);
   extern void lang_set_parser_use_client_charset (bool use);
   extern bool lang_get_parser_use_client_charset (void);
-#endif				/* !SERVER_MODE */
 
   extern INTL_CODESET lang_charset_cubrid_name_to_id (const char *name);
   extern const char *lang_charset_introducer (const INTL_CODESET codeset);

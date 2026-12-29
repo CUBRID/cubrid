@@ -45,6 +45,8 @@
 #else
 #include <unistd.h>
 #include <curses.h>
+#include <pthread.h>
+#include <sys/mman.h>
 #endif
 #endif
 
@@ -2575,4 +2577,75 @@ msleep (const long msec)
 #endif
 
   return error;
+}
+
+#if !defined (WINDOWS)
+/* the stack of the thread: where it ends, and the deepest call that porting_stack_has_room () has seen */
+static thread_local char *porting_Stack_end = NULL;
+static thread_local char *porting_Stack_deepest = NULL;
+#endif /* !WINDOWS */
+
+/*
+ * porting_stack_has_room () - whether the stack of the thread has room for one more call of a recursive function
+ *   return: false when less than 512 KB are left
+ */
+bool
+porting_stack_has_room (void)
+{
+#if !defined (WINDOWS)
+  const size_t reserve = 512 * ONE_K;
+  char here;
+
+  if (porting_Stack_end == NULL)
+    {
+      pthread_attr_t attr;
+      void *addr = NULL;
+      size_t size = 0, guard = 0;
+
+      if (pthread_getattr_np (pthread_self (), &attr) != 0)
+	{
+	  return true;
+	}
+      (void) pthread_attr_getstack (&attr, &addr, &size);
+      (void) pthread_attr_getguardsize (&attr, &guard);
+      (void) pthread_attr_destroy (&attr);
+      if (addr == NULL || size < 2 * reserve)
+	{
+	  return true;
+	}
+      porting_Stack_end = (char *) addr + guard;
+    }
+  if (porting_Stack_deepest == NULL || &here < porting_Stack_deepest)
+    {
+      porting_Stack_deepest = &here;
+    }
+  return &here >= porting_Stack_end + reserve;
+#else /* !WINDOWS */
+  return true;
+#endif /* WINDOWS */
+}
+
+/*
+ * porting_stack_give_back () - give the memory of the stack back that a deep recursion of the thread has touched
+ *
+ * Note: call it where the thread waits for long. The pages below the caller hold nothing: the next deep call gets new
+ *       ones.
+ */
+void
+porting_stack_give_back (void)
+{
+#if !defined (WINDOWS)
+  const size_t kept = 256 * ONE_K;
+  char here;
+
+  if (porting_Stack_deepest != NULL && (size_t) (&here - porting_Stack_deepest) > 2 * kept)
+    {
+      const UINTPTR page = (UINTPTR) sysconf (_SC_PAGESIZE);
+      const UINTPTR from = ((UINTPTR) porting_Stack_end + page - 1) / page * page;
+      const UINTPTR to = (UINTPTR) (&here - kept) / page * page;
+
+      (void) madvise ((void *) from, to - from, MADV_DONTNEED);
+      porting_Stack_deepest = NULL;
+    }
+#endif /* !WINDOWS */
 }

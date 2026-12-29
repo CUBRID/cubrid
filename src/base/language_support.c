@@ -46,10 +46,9 @@
 #include "db_date.h"
 #include "string_opfunc.h"
 
-#if !defined (SERVER_MODE)
 #include "authenticate.h"
 #include "db.h"
-#endif /* !defined (SERVER_MODE) */
+
 #include "dbtype.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -1121,9 +1120,11 @@ set_current_locale (void)
   assert (lang_Loc_data != NULL);
   lang_Loc_currency = lang_Loc_data->default_currency_code;
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
   /* static globals in db_date.c should also be initialized with the current locale (for parsing local am/pm strings
    * for times) */
   db_date_locale_init ();
+#endif /* SERVER_MODE || SA_MODE */
 
   return lang_Init_w_error ? ER_LOC_INIT : NO_ERROR;
 }
@@ -1260,7 +1261,9 @@ lang_set_charset_lang (const char *lang_charset)
     }
 
   status = set_current_locale ();
+#if defined (SERVER_MODE) || defined (SA_MODE)
   tp_apply_sys_charset ();
+#endif /* SERVER_MODE || SA_MODE */
 
   return status;
 
@@ -1289,7 +1292,9 @@ lang_set_charset (const INTL_CODESET codeset)
   lang_Loc_charset = codeset;
   lang_Charset_initialized = true;
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
   tp_apply_sys_charset ();
+#endif /* SERVER_MODE || SA_MODE */
   return NO_ERROR;
 }
 
@@ -1975,7 +1980,10 @@ register_lang_locale_data (LANG_LOCALE_DATA * lld)
   if (!(lld->is_initialized) && lld->initloc != NULL)
     {
       assert (lld->lang_id < (INTL_LANG) INTL_LANG_USER_DEF_START);
+#if defined (SERVER_MODE) || defined (SA_MODE)
+      /* the calendar names are the engine's date functions' */
       init_builtin_calendar_names (lld);
+#endif /* SERVER_MODE || SA_MODE */
       lld->initloc (lld);
 
       /* init default collation */
@@ -2749,10 +2757,10 @@ lang_get_charset_env_string (char *buf, int buf_size, const char *lang_name, con
   return NO_ERROR;
 }
 
-#if !defined (SERVER_MODE)
 /* client side charset and collation */
 static bool lang_Parser_use_client_charset = true;
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * lang_db_put_charset - Saves the charset and language information into DB
  *   return: error code
@@ -2792,6 +2800,7 @@ lang_db_put_charset (void)
 
   return NO_ERROR;
 }
+#endif /* SERVER_MODE || SA_MODE */
 
 /*
  * lang_charset_name_to_id - Returns the INTL_CODESET of the specified charset
@@ -2884,7 +2893,6 @@ lang_get_parser_use_client_charset (void)
   return lang_Parser_use_client_charset;
 }
 
-#endif /* !SERVER_MODE */
 
 /*
  * lang_charset_cubrid_name_to_id - Returns the INTL_CODESET of the charset

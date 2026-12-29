@@ -31,6 +31,10 @@
 #include "cas_error.h"
 #include "broker_util.h"
 #include "broker_filename.h"
+#if defined (SERVER_MODE)
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+#endif
 
 #define ADMIN_ERR_MSG_SIZE	BROKER_PATH_MAX * 2
 #define ACCESS_FILE_DELIMITER ":"
@@ -50,11 +54,11 @@ typedef enum
 } ACL_FMT;
 
 static ACCESS_INFO *access_control_find_access_info (ACCESS_INFO ai[], int size, char *dbname, char *dbuser);
-static int access_control_read_ip_info (IP_INFO * ip_info, char *filename, char *admin_err_msg);
-static int access_control_check_right_internal (T_SHM_APPL_SERVER * shm_as_p, char *dbname, char *dbuser,
-						unsigned char *address);
-static int access_control_check_ip (T_SHM_APPL_SERVER * shm_as_p, IP_INFO * ip_info, unsigned char *address,
-				    int info_index);
+static int access_control_read_ip_info (BR_ACL_IP_INFO * ip_info, char *filename, char *admin_err_msg);
+static int access_control_check_right_internal (T_SHM_APPL_SERVER * shm_as_p, ACCESS_INFO * ai, int num_ai,
+						char *dbname, char *dbuser, unsigned char *address, int *hit_info,
+						int *hit_list);
+static int access_control_check_ip (BR_ACL_IP_INFO * ip_info, unsigned char *address);
 static int record_ip_access_time (T_SHM_APPL_SERVER * shm_as_p, int info_index, int list_index);
 static ACL_FMT is_invalid_acl_entry (const char *buf, T_SHM_BROKER * shm_br);
 
@@ -367,7 +371,7 @@ is_invalid_acl_entry (const char *acl, T_SHM_BROKER * shm_br)
 }
 
 static int
-access_control_read_ip_info (IP_INFO * ip_info, char *filename, char *admin_err_msg)
+access_control_read_ip_info (BR_ACL_IP_INFO * ip_info, char *filename, char *admin_err_msg)
 {
   char buf[LINE_MAX];
   char *save;
@@ -488,19 +492,51 @@ access_control_check_right (T_SHM_APPL_SERVER * shm_as_p, char *dbname, char *db
 #endif
     }
 
-  return (access_control_check_right_internal (shm_as_p, dbname, dbuser, address));
+  int hit_info, hit_list;
+  int ret_val = access_control_check_right_internal (shm_as_p, access_info, num_access_info, dbname, dbuser, address,
+						     &hit_info, &hit_list);
+  if (hit_info >= 0)
+    {
+      record_ip_access_time (shm_as_p, hit_info, hit_list);
+    }
+  return ret_val;
 }
 
+#if !defined (WINDOWS)
+/* the same check by a thread of another process that serves sessions of several brokers (the database server):
+ * against the broker's table itself, under its semaphore, with no copy of it in this process */
+int
+access_control_check_right_shared (T_SHM_APPL_SERVER * shm_as_p, char *dbname, char *dbuser, unsigned char *address)
+{
+  int hit_info, hit_list;
+  int ret_val;
+
+  uw_sem_wait (&shm_as_p->acl_sem);
+  ret_val = access_control_check_right_internal (shm_as_p, shm_as_p->access_info, shm_as_p->num_access_info, dbname,
+						 dbuser, address, &hit_info, &hit_list);
+  if (hit_info >= 0)
+    {
+      shm_as_p->access_info[hit_info].ip_info.last_access_time[hit_list] = time (NULL);
+    }
+  uw_sem_post (&shm_as_p->acl_sem);
+  return ret_val;
+}
+#endif
+
+/* *hit_info and *hit_list name the entry whose address matched, -1 when none did */
 static int
-access_control_check_right_internal (T_SHM_APPL_SERVER * shm_as_p, char *dbname, char *dbuser, unsigned char *address)
+access_control_check_right_internal (T_SHM_APPL_SERVER * shm_as_p, ACCESS_INFO * ai, int num_ai, char *dbname,
+				     char *dbuser, unsigned char *address, int *hit_info, int *hit_list)
 {
   int i;
   char *address_ptr;
   int ret_val = -1;
   bool local_ip_flag = false;
 
+  *hit_info = *hit_list = -1;
+
   // If there is no broker section in the ACL file and acl_default_policy is ALLOW, access is allowed for all IPs.
-  if (num_access_info == 0 && shm_as_p->acl_default_policy == ALLOW)
+  if (num_ai == 0 && shm_as_p->acl_default_policy == ALLOW)
     {
       return 0;
     }
@@ -516,22 +552,24 @@ access_control_check_right_internal (T_SHM_APPL_SERVER * shm_as_p, char *dbname,
       *address_ptr = '\0';
     }
 
-  for (i = 0; i < num_access_info; i++)
+  for (i = 0; i < num_ai; i++)
     {
-      if ((strcmp (access_info[i].dbname, "*") == 0
-	   || strncasecmp (access_info[i].dbname, dbname, ACL_MAX_DBNAME_LENGTH) == 0)
-	  && (strcmp (access_info[i].dbuser, "*") == 0
-	      || strncasecmp (access_info[i].dbuser, dbuser, ACL_MAX_DBUSER_LENGTH) == 0))
+      if ((strcmp (ai[i].dbname, "*") == 0 || strncasecmp (ai[i].dbname, dbname, ACL_MAX_DBNAME_LENGTH) == 0)
+	  && (strcmp (ai[i].dbuser, "*") == 0 || strncasecmp (ai[i].dbuser, dbuser, ACL_MAX_DBUSER_LENGTH) == 0))
 	{
-	  if (access_control_check_ip (shm_as_p, &access_info[i].ip_info, address, i) == 0)
+	  int list = access_control_check_ip (&ai[i].ip_info, address);
+	  if (list >= 0)
 	    {
+	      *hit_info = i;
+	      *hit_list = list;
 	      ret_val = 0;
 	      break;
 	    }
 
-	  if (local_ip_flag == true
-	      && access_control_check_ip (shm_as_p, &access_info[i].ip_info, shm_as_p->local_ip_addr, i) == 0)
+	  if (local_ip_flag == true && (list = access_control_check_ip (&ai[i].ip_info, shm_as_p->local_ip_addr)) >= 0)
 	    {
+	      *hit_info = i;
+	      *hit_list = list;
 	      break;
 	    }
 	}
@@ -550,8 +588,9 @@ access_control_check_right_internal (T_SHM_APPL_SERVER * shm_as_p, char *dbname,
   return ret_val;
 }
 
+/* the index in ip_info's list of the address, -1 when it is not there */
 static int
-access_control_check_ip (T_SHM_APPL_SERVER * shm_as_p, IP_INFO * ip_info, unsigned char *address, int info_index)
+access_control_check_ip (BR_ACL_IP_INFO * ip_info, unsigned char *address)
 {
   int i;
 
@@ -561,18 +600,11 @@ access_control_check_ip (T_SHM_APPL_SERVER * shm_as_p, IP_INFO * ip_info, unsign
     {
       int address_index = i * IP_BYTE_COUNT;
 
-      if (ip_info->address_list[address_index] == 0)
+      if (ip_info->address_list[address_index] == 0
+	  || memcmp ((void *) &ip_info->address_list[address_index + 1], (void *) address,
+		     ip_info->address_list[address_index]) == 0)
 	{
-	  record_ip_access_time (shm_as_p, info_index, i);
-	  return 0;
-	}
-      else
-	if (memcmp
-	    ((void *) &ip_info->address_list[address_index + 1], (void *) address,
-	     ip_info->address_list[address_index]) == 0)
-	{
-	  record_ip_access_time (shm_as_p, info_index, i);
-	  return 0;
+	  return i;
 	}
     }
 

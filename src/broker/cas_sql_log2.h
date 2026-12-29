@@ -53,7 +53,6 @@
 #define SQL_LOG2_EXEC_END(SQL_LOG2_VALUE, STMT_ID, RES)		\
 	do {							\
 	  if (SQL_LOG2_VALUE) {					\
-	    printf("\n");					\
 	    sql_log2_flush();					\
 	    sql_log2_restore_stdout();				\
 	    sql_log2_write("execute %d : %d", STMT_ID, RES);	\

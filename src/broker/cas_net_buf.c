@@ -44,9 +44,12 @@
 #include "error_code.h"
 #include "dbtype.h"
 #include "byte_order.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 static int net_buf_realloc (T_NET_BUF * net_buf, int size);
-static int _net_buf_size = INT_DEFAULE_NET_BUF_SIZE;
+/* the session's: in the server each session sets its broker's NET_BUF_SIZE */
+static CAS_TLS int _net_buf_size = INT_DEFAULE_NET_BUF_SIZE;
 
 void
 net_buf_init (T_NET_BUF * net_buf, T_BROKER_VERSION client_version)
@@ -709,12 +712,21 @@ net_arg_get_cci_object (int *pageid, short *slotid, short *volid, void *arg)
   cur_p += NET_SIZE_SHORT;
 }
 
-void
+/* false: the argument is no whole LOB handle, and nothing of it may be used */
+bool
 net_arg_get_lobfile_handle (T_LOB_HANDLE * lobfile, void *arg)
 {
+  const int fixed_size = NET_SIZE_INT + NET_SIZE_INT64 + NET_SIZE_INT;
   int tmp_i;
+  int arg_size;
   INT64 tmp_i64;
   char *cur_p = (char *) arg + NET_SIZE_INT;
+
+  net_arg_get_size (&arg_size, arg);
+  if (arg_size < fixed_size)
+    {
+      return false;
+    }
 
   memcpy (&tmp_i, cur_p, NET_SIZE_INT);
   lobfile->db_type = ntohl (tmp_i);
@@ -725,30 +737,44 @@ net_arg_get_lobfile_handle (T_LOB_HANDLE * lobfile, void *arg)
   memcpy (&tmp_i, cur_p, NET_SIZE_INT);
   lobfile->locator_size = ntohl (tmp_i);
   cur_p += NET_SIZE_INT;
+
+  if (lobfile->db_type != DB_TYPE_BFILE && lobfile->db_type != DB_TYPE_CFILE)
+    {
+      return false;
+    }
   if (lobfile->locator_size <= 0)
     {
       lobfile->locator = NULL;
       lobfile->locator_size = 0;
     }
+  else if (lobfile->locator_size > arg_size - fixed_size || cur_p[lobfile->locator_size - 1] != '\0')
+    {
+      return false;
+    }
   else
     {
       lobfile->locator = cur_p;	/* null terminated */
     }
+  return true;
 }
 
-void
+bool
 net_arg_get_lobfile_value (DB_VALUE * db_lobfile, void *arg)
 {
   T_LOB_HANDLE lobfile_handle;
   DB_ELO elo;
 
-  net_arg_get_lobfile_handle (&lobfile_handle, arg);
+  if (!net_arg_get_lobfile_handle (&lobfile_handle, arg))
+    {
+      return false;
+    }
   elo_init_structure (&elo);
   elo.size = lobfile_handle.lob_size;
   elo.type = ELO_FBO;
   elo.locator = db_private_strdup (NULL, lobfile_handle.locator);
   db_make_elo (db_lobfile, (DB_TYPE) lobfile_handle.db_type, &elo);
   db_lobfile->need_clear = true;
+  return true;
 }
 
 void
@@ -865,7 +891,7 @@ void
 set_net_buf_size ()
 {
   _net_buf_size = (shm_appl == NULL
-		   || shm_appl->net_buf_size <= 0) ? INT_DEFAULE_NET_BUF_SIZE : shm_appl->net_buf_size * ONE_K;
+		   || CAS_SHM_CFG (net_buf_size) <= 0) ? INT_DEFAULE_NET_BUF_SIZE : CAS_SHM_CFG (net_buf_size) * ONE_K;
 
   return;
 }

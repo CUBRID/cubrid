@@ -1,0 +1,5 @@
+@ cubrid heartbeat copylogdb
+@ copylogdb stop
+++ copylogdb stop: success
+++ cubrid heartbeat copylogdb: success
+rc=0

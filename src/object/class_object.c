@@ -53,6 +53,8 @@
 #include "printer.hpp"
 #include "string_opfunc.h"
 #include "system_parameter.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -1307,6 +1309,7 @@ classobj_put_index (DB_SEQ ** properties, SM_CLASS_CONSTRAINT * con, const BTID 
   db_make_sequence (&value, unique_property);
   unique_property = NULL;
   error = classobj_put_prop (*properties, prop_name, &value);
+  /* frees unique_property, the set pvalue held when the property was found */
   pr_clear_value (&value);
   db_make_null (&pvalue);	/* its sequence was unique_property */
   if (error < 0)

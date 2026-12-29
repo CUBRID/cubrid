@@ -45,6 +45,8 @@
 #include <queue>
 #include <vector>
 
+#include "log_applier_run.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -55,26 +57,73 @@ struct la_pending_node
   LA_PENDING_NODE *next;
 };
 
+#if !defined (SERVER_MODE)
 static LA_PENDING_NODE *la_Pending_head = NULL;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static LA_PENDING_NODE *la_Pending_tail = NULL;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Pending_count = 0;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Pending_max_count = 0;
+#endif /* !SERVER_MODE */
 
 /* Nodes of released tasks, kept for the next park instead of being freed: with several workers about half of the
  * tasks pass through the list, and a malloc and a free for each showed in the coordinator's profile. At most
  * LA_PENDING_SPARE_MAX are kept; la_pending_clear frees them. */
 #define LA_PENDING_SPARE_MAX 4096
+#if !defined (SERVER_MODE)
 static LA_PENDING_NODE *la_Pending_spare = NULL;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static int la_Pending_spare_count = 0;
+#endif /* !SERVER_MODE */
 
 /* hold_lsa of the parked tasks, as a multiset kept in two min-heaps: every parked hold_lsa is pushed to
  * la_Pending_hold_added and pushed again to la_Pending_hold_removed when its task leaves the list. The lowest parked
  * one is the top of the first heap once equal tops have been dropped from both. When a heap cannot grow, the heaps
  * are marked stale and rebuilt from the list on the next question. */
 typedef std::priority_queue<std::int64_t, std::vector<std::int64_t>, std::greater<std::int64_t>> LA_PENDING_HOLD_HEAP;
+#if !defined (SERVER_MODE)
 static LA_PENDING_HOLD_HEAP la_Pending_hold_added;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static LA_PENDING_HOLD_HEAP la_Pending_hold_removed;
+#endif /* !SERVER_MODE */
+#if !defined (SERVER_MODE)
 static bool la_Pending_hold_stale = false;
+#endif /* !SERVER_MODE */
+
+#if defined (SERVER_MODE)
+/* the module's part of the run of the applier the calling thread works for (log_applier_run.hpp) */
+// *INDENT-OFF*
+struct la_pending_run_part
+{
+  LA_PENDING_NODE *la_Pending_head = NULL;
+  LA_PENDING_NODE *la_Pending_tail = NULL;
+  int la_Pending_count = 0;
+  int la_Pending_max_count = 0;
+  LA_PENDING_NODE *la_Pending_spare = NULL;
+  int la_Pending_spare_count = 0;
+  LA_PENDING_HOLD_HEAP la_Pending_hold_added {};
+  LA_PENDING_HOLD_HEAP la_Pending_hold_removed {};
+  bool la_Pending_hold_stale = false;
+};
+// *INDENT-ON*
+static la_run_module_part<la_pending_run_part> la_pending_run_part_registrar (LA_RUN_PENDING);
+#define LA_THIS_PART LA_RUN_PART (la_pending_run_part, LA_RUN_PENDING)
+#define la_Pending_head (LA_THIS_PART.la_Pending_head)
+#define la_Pending_tail (LA_THIS_PART.la_Pending_tail)
+#define la_Pending_count (LA_THIS_PART.la_Pending_count)
+#define la_Pending_max_count (LA_THIS_PART.la_Pending_max_count)
+#define la_Pending_spare (LA_THIS_PART.la_Pending_spare)
+#define la_Pending_spare_count (LA_THIS_PART.la_Pending_spare_count)
+#define la_Pending_hold_added (LA_THIS_PART.la_Pending_hold_added)
+#define la_Pending_hold_removed (LA_THIS_PART.la_Pending_hold_removed)
+#define la_Pending_hold_stale (LA_THIS_PART.la_Pending_hold_stale)
+#endif /* SERVER_MODE */
 
 static void la_pending_put_spare (LA_PENDING_NODE *node);
 static void la_pending_take_out (LA_PENDING_NODE *prev, LA_PENDING_NODE *cur);

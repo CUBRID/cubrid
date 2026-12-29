@@ -32,9 +32,6 @@
 #include "dbtype_def.h"
 #include "parse_tree.h"
 
-#if defined (SERVER_MODE)
-#error Does not belong to server module
-#endif /* SERVER_MODE */
 
 #ifdef __cplusplus
 extern "C"
@@ -63,7 +60,7 @@ extern "C"
 
   extern void csql_yyset_lineno (int line_number);
   extern int csql_yyget_lineno (void);
-  extern size_t json_table_column_count;
+  extern CSQL_PARSER_TLS size_t json_table_column_count;
 
   extern PT_NODE **parser_main (PARSER_CONTEXT * p);
   extern void parser_final (void);
@@ -178,6 +175,8 @@ extern "C"
 
   extern void pt_report_to_ersys (const PARSER_CONTEXT * parser, const PT_ERROR_TYPE error_type);
 
+  extern void pt_report_recursion_limit (PARSER_CONTEXT * parser, PT_NODE * node);
+  extern void parser_end_glr_error (const char *msg);
   extern void pt_record_error (PARSER_CONTEXT * parser, int stmt_no, int line_no, int col_no, const char *msg,
 			       const char *context);
 

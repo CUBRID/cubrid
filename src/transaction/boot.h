@@ -84,6 +84,25 @@
         ((client_type) == DB_CLIENT_TYPE_LOG_COPIER \
          || (client_type) == DB_CLIENT_TYPE_LOG_APPLIER)
 
+/* The legacy client RPC channel is the utility/HA plane only (admin utilities,
+ * HA daemons and the loaddb family). Driver and csql traffic rides the CAS wire
+ * (broker handoff or adoption DIRECT_CONNECT); their types are refused at
+ * registration (sboot_register_client). */
+#define BOOT_UTIL_CHANNEL_CLIENT_TYPE(client_type) \
+        ((client_type) == DB_CLIENT_TYPE_ADMIN_UTILITY \
+         || (client_type) == DB_CLIENT_TYPE_LOG_COPIER \
+         || (client_type) == DB_CLIENT_TYPE_LOG_APPLIER \
+         || (client_type) == DB_CLIENT_TYPE_ADMIN_COMPACTDB_WOS \
+         || (client_type) == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2 \
+         || (client_type) == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_4 \
+         || (client_type) == DB_CLIENT_TYPE_LOADDB_UTILITY)
+
+/* the client types the session of a thin command tool registers as */
+#define BOOT_THIN_UTILITY_CLIENT_TYPE(client_type) \
+        ((client_type) == DB_CLIENT_TYPE_ADMIN_UTILITY \
+         || (client_type) == DB_CLIENT_TYPE_ADMIN_COMPACTDB_WOS \
+         || BOOT_IS_LOADDB_CLIENT_TYPE (client_type))
+
 #define BOOT_CSQL_CLIENT_TYPE(client_type) \
         ((client_type) == DB_CLIENT_TYPE_CSQL \
          || (client_type) == DB_CLIENT_TYPE_READ_ONLY_CSQL \

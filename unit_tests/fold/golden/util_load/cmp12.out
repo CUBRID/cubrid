@@ -1,0 +1,19 @@
+compactdb: Free unused space in a database.
+usage: cubrid compactdb [OPTION] database-name [class_nameN class_nameN ...]
+valid options:
+ -v, --verbose enable verbose status messages; default: disabled
+ -i, --input-class-file=FILE input FILE of table names
+ class_name list must be empty
+ default: compact all classes
+ -p, --pages-commited-once=NUMBER maximum number of pages to commit once
+ default: N
+ enabled in CS-mode only
+ -S, --SA-mode stand-alone mode execution
+ -C, --CS-mode client-server mode execution
+ -d, --delete-old-repr delete old class representations from catalog; default: disabled
+ -I, --Instance-lock-timeout timeout for instance lock
+ enabled in CS-mode only
+ -c, --class-lock-timeout timeout for class lock
+ enabled in CS-mode only
+ --dba-password=PASS password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given
+ class_name_list list of class name be compacted

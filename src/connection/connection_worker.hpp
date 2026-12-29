@@ -278,7 +278,6 @@ namespace cubconn::connection
       /* --------------------------------------------------------------------------- */
       /* close connection							     */
       /* --------------------------------------------------------------------------- */
-      bool requires_client_info (context *ctx);
       bool is_registering_client (context *ctx);
 
       bool must_defer_close_for_eager_receiver (context *ctx);

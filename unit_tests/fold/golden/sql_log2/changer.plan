@@ -1,0 +1,52 @@
+== flater.N.N
+N/N N:N:N compile : SELECT a FROM pNt WHERE a = N
+N/N N:N:N execute N
+Join graph segments (f indicates final):
+seg[N]: [N]
+seg[N]: a[N] (f)
+Join graph nodes:
+node[N]: dba.pNt dba.pNt(N/N) (sargs N) (loc N)
+Join graph terms:
+term[N]: [dba.pNt].a=N (sel N) (sarg term) (not-join eligible) (indexable a[N]) (loc N)
+Query plan:
+iscan
+ class: pNt node[N]
+ index: pk_pNt_a term[N] (covers)
+ cost: N card N
+Query stmt:
+select pNt.a from pNt pNt where pNt.a=N
+N/N N:N:N execute N : N
+N/N N:N:N compile : SELECT a FROM pNt WHERE a = N
+N/N N:N:N execute N
+Join graph segments (f indicates final):
+seg[N]: [N]
+seg[N]: a[N] (f)
+Join graph nodes:
+node[N]: dba.pNt dba.pNt(N/N) (sargs N) (loc N)
+Join graph terms:
+term[N]: [dba.pNt].a=N (sel N) (sarg term) (not-join eligible) (indexable a[N]) (loc N)
+Query plan:
+iscan
+ class: pNt node[N]
+ index: pk_pNt_a term[N] (covers)
+ cost: N card N
+Query stmt:
+select pNt.a from pNt pNt where pNt.a=N
+N/N N:N:N execute N : N
+N/N N:N:N compile : SELECT a FROM pNt WHERE a = N
+N/N N:N:N execute N
+Join graph segments (f indicates final):
+seg[N]: [N]
+seg[N]: a[N] (f)
+Join graph nodes:
+node[N]: dba.pNt dba.pNt(N/N) (sargs N) (loc N)
+Join graph terms:
+term[N]: [dba.pNt].a=N (sel N) (sarg term) (not-join eligible) (indexable a[N]) (loc N)
+Query plan:
+iscan
+ class: pNt node[N]
+ index: pk_pNt_a term[N] (covers)
+ cost: N card N
+Query stmt:
+select pNt.a from pNt pNt where pNt.a=N
+N/N N:N:N execute N : N

@@ -1,0 +1,4 @@
+Tran index User name Host name Process id Program name Query time Tran time Wait for lock holder SQL_ID SQL Text
+---
+ N(ACTIVE) DBA HOST N csql N N -N *** empty ***
+---

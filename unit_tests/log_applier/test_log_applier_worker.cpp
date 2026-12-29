@@ -16,14 +16,12 @@
  */
 
 /*
- * test_log_applier_worker.cpp - worker start and stop over the multi-connection client
+ * test_log_applier_worker.cpp - worker start and stop over the sessions of the server
  *
- * The worker opens its own sub-client with db_restart_sub and closes it with db_shutdown_sub. A sub-client needs
- * a server, so this test defines both, together with the two trigger calls the worker makes after a restart,
- * in place of the client library's: the executable's definitions take precedence. They keep what the library
- * does with the calling thread's error context, which is what the worker has to fit: db_restart_sub creates and
- * registers one for the thread (er_init_sub_client_context) and keeps it when it fails, and db_shutdown_sub
- * destroys it (er_final_sub_client_context).
+ * The worker opens a session of its own with la_run_session_begin and closes it with la_run_session_end, on a
+ * thread la_run_thread_create makes. A session needs a server, so this test defines them, together with the trigger
+ * call the worker makes after the begin, in place of the server's: the executable's definitions take precedence. The
+ * thread they make has a thread entry and its error context, as a thread of the server has.
  *
  * The batch tests apply tasks with stubs of the applier's callbacks and check when the worker commits its open slave
  * transaction (interval, task limit, statement, commit requests by count and by position) and what it hands back
@@ -42,6 +40,8 @@
 #include "dbi.h"
 #include "error_code.h"
 #include "error_manager.h"
+#include "thread_entry.hpp"
+#include "thread_manager.hpp"
 #include "trigger_manager.h"
 
 #include <atomic>
@@ -58,8 +58,8 @@ namespace
   std::atomic<int> shutdown_calls;
   std::atomic<int> shutdown_requests;
   std::atomic<int> shutdown_error;	/* the error given with the last stop request */
-  std::atomic<unsigned> fail_mask;	/* bit i: db_restart_sub of sub-client index i fails */
-  int blocked_from;		/* db_restart_sub of this index and above waits for release_restart */
+  std::atomic<unsigned> fail_mask;	/* bit i: la_run_session_begin of sub index i fails */
+  int blocked_from;		/* la_run_session_begin of this index and above waits for release_restart */
 
   std::mutex block_mutex;
   std::condition_variable block_cv;
@@ -465,13 +465,10 @@ __wrap_malloc (size_t size)
   return __real_malloc (size);
 }
 
-/* the client library's sub-client calls, as seen by the calling thread's error context */
-extern "C" int
-db_restart_sub (int sub_index)
+/* the server's session of a worker, as the worker sees it */
+int
+la_run_session_begin (int sub_index)
 {
-#if defined (MULTI_CONN_TO_A_SERVER)
-  er_init_sub_client_context ();
-#endif
   restart_calls++;
 
   if (sub_index >= blocked_from)
@@ -489,14 +486,56 @@ db_restart_sub (int sub_index)
   return NO_ERROR;
 }
 
-extern "C" int
-db_shutdown_sub ()
+void
+la_run_session_end (void)
 {
   shutdown_calls++;
-#if defined (MULTI_CONN_TO_A_SERVER)
-  er_final_sub_client_context ();
-#endif
-  return NO_ERROR;
+}
+
+void
+la_run_publish_session_bytes (size_t other_bytes)
+{
+  (void) other_bytes;
+}
+
+namespace
+{
+  struct test_thread_start
+  {
+    void * (*body) (void *);
+    void *arg;
+  };
+
+  /* a thread of the run: a thread entry of the server, as la_run_thread claims one, with its error context */
+  void *
+  test_run_thread (void *arg)
+  {
+    test_thread_start start = * (test_thread_start *) arg;
+    cubthread::entry entry;
+    void *ret;
+
+    delete (test_thread_start *) arg;
+    entry.tran_index = 0;
+    cubthread::set_thread_local_entry (entry);
+    entry.get_error_context ().register_thread_local ();
+    ret = (*start.body) (start.arg);
+    entry.get_error_context ().deregister_thread_local ();
+    cubthread::clear_thread_local_entry ();
+    return ret;
+  }
+}
+
+int
+la_run_thread_create (pthread_t *tid, void * (*body) (void *), void *arg)
+{
+  test_thread_start *start = new test_thread_start { body, arg };
+  int error = pthread_create (tid, NULL, test_run_thread, start);
+
+  if (error != 0)
+    {
+      delete start;
+    }
+  return error;
 }
 
 extern "C" bool
@@ -538,7 +577,7 @@ TEST_CASE ("a worker whose sub-client fails to start closes it and the others ke
   REQUIRE (live[1] == 1);
   REQUIRE (live[2] == 3);
 
-  /* the failed one too: db_shutdown_sub releases the error context a failed db_restart_sub keeps */
+  /* the failed one too: la_run_session_end releases what a failed la_run_session_begin left */
   REQUIRE (shutdown_calls == 4);
   REQUIRE (shutdown_requests == 0);
 }
@@ -564,7 +603,7 @@ TEST_CASE ("a stop while workers are still opening their sub-clients waits for t
   LA_WORKER workers[4] = {};
   LA_WORKER_CONFIG config = test_config ();
 
-  /* the workers open their sub-clients one at a time; the first one in is held inside db_restart_sub and the
+  /* the workers open their sub-clients one at a time; the first one in is held inside la_run_session_begin and the
    * others wait for their turn */
   reset_stubs (0, 0);
   REQUIRE (la_task_queue_init (4) == NO_ERROR);

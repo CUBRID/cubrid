@@ -34,6 +34,9 @@
 #include "authenticate.h"
 #include "system_parameter.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 #define CT_DUAL_DUMMY   "dummy"
 
 static std::function<int (DB_VALUE *)>

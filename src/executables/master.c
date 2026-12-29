@@ -216,6 +216,9 @@ css_master_timeout (void)
 	  else
 #endif
 	    {
+#if !defined(WINDOWS)
+	      hb_local_group_server_gone (temp->conn_ptr);
+#endif
 	      css_remove_entry_by_conn (temp->conn_ptr, &css_Master_socket_anchor);
 	    }
 	  break;
@@ -963,6 +966,9 @@ css_send_to_existing_server (CSS_CONN_ENTRY * conn, unsigned short rid, CSS_SERV
 		      temp = css_return_entry_of_server (server_name, css_Master_socket_anchor);
 		      if (temp != NULL)
 			{
+#if !defined(WINDOWS)
+			  hb_local_group_server_gone (temp->conn_ptr);
+#endif
 			  css_remove_entry_by_conn (temp->conn_ptr, &css_Master_socket_anchor);
 			}
 		    }
@@ -1037,6 +1043,9 @@ css_process_new_connection (SOCKET fd)
 	  break;
 	case DATA_REQUEST:	/* request from a remote client */
 	  css_send_to_existing_server (conn, rid, SERVER_START_NEW_CLIENT);
+	  break;
+	case FOLD_REQUEST:	/* a thin tool, a thin csql or a log receiver of another host */
+	  css_send_to_existing_server (conn, rid, SERVER_START_FOLD_CLIENT);
 	  break;
 	case SERVER_REQUEST_FROM_SERVER:	/* request from a new server */
 	  css_register_new_server (conn, rid, false);
@@ -1209,6 +1218,9 @@ again:
 	  else
 #endif
 	    {
+#if !defined(WINDOWS)
+	      hb_local_group_server_gone (temp->conn_ptr);
+#endif
 	      css_remove_entry_by_conn (temp->conn_ptr, &css_Master_socket_anchor);
 	    }
 	  pthread_mutex_unlock (&css_Master_socket_anchor_lock);
@@ -1268,6 +1280,20 @@ css_check_master_socket_input (int *count, fd_set * fd_var)
 		    }
 		  else
 		    {
+#if !defined(WINDOWS)
+		      if (hb_local_group_has_conn (temp->conn_ptr))
+			{
+			  int hb_req = 0;
+
+			  if (css_receive_heartbeat_request (temp->conn_ptr, &hb_req) == NO_ERRORS
+			      && hb_req == SERVER_HA_GROUP_NOTICE)
+			    {
+			      hb_local_group_notice (temp->conn_ptr);
+			      break;
+			    }
+			  hb_local_group_server_gone (temp->conn_ptr);
+			}
+#endif
 #if defined(DEBUG)
 		      if (css_Active_server_count > 0)
 			{
@@ -1360,6 +1386,9 @@ again:
 	  else
 #endif
 	    {
+#if !defined(WINDOWS)
+	      hb_local_group_server_gone (temp->conn_ptr);
+#endif
 	      css_remove_entry_by_conn (temp->conn_ptr, &css_Master_socket_anchor);
 	    }
 #if !defined(WINDOWS)
@@ -1506,7 +1535,7 @@ main (int argc, char **argv)
 
   if (css_master_init (port_id, css_Master_socket_fd) != NO_ERROR)
     {
-      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", argv[0], db_error_string (1));
+      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", argv[0], er_msg ());
       css_master_error (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MASTER, MASTER_MSG_PROCESS_ERROR));
       status = EXIT_FAILURE;
       goto cleanup;

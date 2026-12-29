@@ -83,6 +83,7 @@ extern int desc_disk_to_obj (MOP classop, SM_CLASS * class_, RECDES * record, DE
 extern void desc_free (DESC_OBJ * obj);
 
 extern int er_filter_fileset (FILE * ef);
+extern void er_filter_reset (void);
 extern int er_filter_errid (bool ignore_warning);
 
 /* *INDENT-OFF* */

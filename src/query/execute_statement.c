@@ -102,6 +102,14 @@
 #include "sp_context_rules.hpp"
 #include "network.h"
 #include "histogram_cl.hpp"
+#include "client_session_context.hpp"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -3569,10 +3577,17 @@ end:
 #define UNIQUE_SAVEPOINT_EXTERNAL_STATEMENT "eXTERNALsTATEMENT"
 
 /* statement execution state; per connection (thread-local for multiple connections) */
+#if !defined (SERVER_MODE)
 CUB_THREAD_LOCAL bool do_Trigger_involved;
+#endif
 
 /* nesting depth of client UPDATEs that keep rows changing a unique key in the workspace until the statement end */
+#if defined (SERVER_MODE)
+static thread_local int do_Unique_check_deferred = 0;
+#else
 static CUB_THREAD_LOCAL int do_Unique_check_deferred = 0;
+#endif
+
 
 static bool
 is_replication_class (const char *classname)
@@ -6764,9 +6779,17 @@ get_savepoint_name_from_db_value (DB_VALUE * val)
 #define PT_TR_REF_REFERENCE(ref) \
   (&(ref)->info.event_object)
 
+#if defined (SERVER_MODE)
+#define tr_savepoint_number (csc_current ()->tr_savepoint_number)
+#else
 static int tr_savepoint_number = 0;
+#endif
 /* used to generate unique savepoint names */
+#if defined (SERVER_MODE)
+#define delete_savepoint_number (csc_current ()->delete_savepoint_number)
+#else
 static int delete_savepoint_number = 0;
+#endif
 
 static int merge_mop_list_extension (DB_OBJLIST * new_objlist, DB_OBJLIST ** list);
 static DB_TRIGGER_EVENT convert_event_to_tr_event (const PT_EVENT_TYPE ev);
@@ -8995,7 +9018,11 @@ typedef enum
 #define DB_VALUE_STACK_MAX 40
 
 /* It is used to generate unique savepoint names */
+#if defined (SERVER_MODE)
+#define update_savepoint_number (csc_current ()->update_savepoint_number)
+#else
 static int update_savepoint_number = 0;
+#endif
 
 static void unlink_list (PT_NODE * list);
 
@@ -11805,7 +11832,7 @@ do_get_statement_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, DB_VAL
 
   *vars_out = parser->host_variables;
 
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
   const int var_count = parser->host_var_count + parser->auto_param_count;
   DB_VALUE *copy = NULL;
   bool *used_vars = NULL;
@@ -11831,7 +11858,7 @@ do_get_statement_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, DB_VAL
 	  *vars_out = copy;
 	}
     }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
   return err;
 }
@@ -11861,7 +11888,7 @@ do_execute_query_with_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, Q
   return err;
 }
 
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
 /*
  * do_prepare_and_execute_internal_lob_dml () - Run an INSERT/UPDATE that was not prepared through the Internal LOB
  *   DML stream, as a prepared one runs, when a LOB column value must be streamed
@@ -11916,7 +11943,7 @@ do_prepare_and_execute_internal_lob_dml (PARSER_CONTEXT * parser, PT_NODE * stat
   free_and_init (direct_vars);
   return err;
 }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
 /*
  * do_prepare_and_execute_query_with_host_vars () - prepare_and_execute_query () with the host variables of
@@ -11930,7 +11957,7 @@ do_prepare_and_execute_query_with_host_vars (PARSER_CONTEXT * parser, PT_NODE * 
   DB_VALUE *vars;
   int err;
 
-#if defined(CS_MODE)
+#if defined (SERVER_MODE)
   if (statement->node_type == PT_INSERT || statement->node_type == PT_UPDATE)
     {
       bool streamed;
@@ -11941,7 +11968,7 @@ do_prepare_and_execute_query_with_host_vars (PARSER_CONTEXT * parser, PT_NODE * 
 	  return err;
 	}
     }
-#endif /* CS_MODE */
+#endif /* SERVER_MODE */
 
   err = do_get_statement_host_vars (parser, statement, &vars);
   if (err != NO_ERROR)
@@ -13711,7 +13738,11 @@ struct odku_tuple_value_arg
 };
 
 /* used to generate unique savepoint names */
+#if defined (SERVER_MODE)
+#define insert_savepoint_number (csc_current ()->insert_savepoint_number)
+#else
 static int insert_savepoint_number = 0;
+#endif
 
 static int insert_object_attr (const PARSER_CONTEXT * parser, DB_OTMPL * otemplate, DB_VALUE * value, PT_NODE * name,
 			       DB_ATTDESC * attr_desc);
@@ -20325,7 +20356,11 @@ cleanup:
  */
 
 /* used to generate unique savepoint names */
+#if defined (SERVER_MODE)
+#define merge_savepoint_number (csc_current ()->merge_savepoint_number)
+#else
 static int merge_savepoint_number = 0;
+#endif
 
 /*
  * do_check_merge_trigger() -
@@ -22217,7 +22252,7 @@ do_alter_synonym_internal (const char *synonym_name, const char *target_name, DB
   DB_OBJECT *instance_obj = NULL;
   DB_OTMPL *obj_tmpl = NULL;
   DB_VALUE value;
-  char old_target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  char old_target_name[SM_MAX_STORED_TARGET_NAME_LENGTH] = { '\0' };
   DB_OBJECT *old_target_obj = NULL;
   DB_IDENTIFIER *old_target_obj_id = NULL;
   int error = NO_ERROR;
@@ -22257,7 +22292,7 @@ do_alter_synonym_internal (const char *synonym_name, const char *target_name, DB
 
   /* old_target_name */
   if (target_name != NULL
-      && sm_get_synonym_target_name (instance_obj, old_target_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+      && sm_get_synonym_target_name (instance_obj, old_target_name, sizeof (old_target_name)) == NULL)
     {
       ASSERT_ERROR_AND_SET (error);
       goto end;
@@ -22738,7 +22773,7 @@ do_drop_synonym_internal (const char *synonym_name, const int is_public_synonym,
 {
   DB_OBJECT *class_obj = NULL;
   DB_OBJECT *instance_obj = NULL;
-  char old_target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  char old_target_name[SM_MAX_STORED_TARGET_NAME_LENGTH] = { '\0' };
   DB_OBJECT *old_target_obj = NULL;
   DB_IDENTIFIER *old_target_obj_id = NULL;
   DB_VALUE value;
@@ -22794,7 +22829,7 @@ do_drop_synonym_internal (const char *synonym_name, const int is_public_synonym,
 	}
     }
 
-  if (sm_get_synonym_target_name (instance_obj, old_target_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+  if (sm_get_synonym_target_name (instance_obj, old_target_name, sizeof (old_target_name)) == NULL)
     {
       ASSERT_ERROR_AND_SET (error);
       goto end;
@@ -22878,7 +22913,7 @@ do_rename_synonym_internal (const char *old_synonym_name, const char *new_synony
   DB_OBJECT *new_instance_obj = NULL;
   DB_OTMPL *obj_tmpl = NULL;
   DB_VALUE value;
-  char old_target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  char old_target_name[SM_MAX_STORED_TARGET_NAME_LENGTH] = { '\0' };
   DB_OBJECT *old_target_obj = NULL;
   DB_IDENTIFIER *old_target_obj_id = NULL;
   int error = NO_ERROR;
@@ -22988,7 +23023,7 @@ do_rename_synonym_internal (const char *old_synonym_name, const char *new_synony
       goto end;
     }
 
-  if (sm_get_synonym_target_name (instance_obj, old_target_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+  if (sm_get_synonym_target_name (instance_obj, old_target_name, sizeof (old_target_name)) == NULL)
     {
       ASSERT_ERROR_AND_SET (error);
       goto end;
@@ -24359,8 +24394,12 @@ do_find_class_by_query (const char *name, char *buf, int buf_size)
 
   if (!DB_IS_NULL (&value))
     {
-      assert (strlen (db_get_string (&value)) < buf_size);
-      strncpy (buf, db_get_string (&value), buf_size);
+      if (strlen (db_get_string (&value)) >= buf_size)
+	{
+	  ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+	  goto end;
+	}
+      strcpy (buf, db_get_string (&value));
     }
   else
     {
@@ -24472,8 +24511,12 @@ do_find_serial_by_query (const char *name, char *buf, int buf_size)
 
   if (!DB_IS_NULL (&value))
     {
-      assert (strlen (db_get_string (&value)) < buf_size);
-      strncpy (buf, db_get_string (&value), buf_size);
+      if (strlen (db_get_string (&value)) >= buf_size)
+	{
+	  ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+	  goto end;
+	}
+      strcpy (buf, db_get_string (&value));
     }
   else
     {
@@ -24577,8 +24620,12 @@ do_find_trigger_by_query (const char *name, char *buf, int buf_size)
 
   if (!DB_IS_NULL (&value))
     {
-      assert (strlen (db_get_string (&value)) < buf_size);
-      strncpy (buf, db_get_string (&value), buf_size);
+      if (strlen (db_get_string (&value)) >= buf_size)
+	{
+	  ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+	  goto end;
+	}
+      strcpy (buf, db_get_string (&value));
     }
   else
     {
@@ -24663,7 +24710,11 @@ do_find_synonym_by_query (const char *name, char *buf, int buf_size)
 
   if (!DB_IS_NULL (&value))
     {
-      assert (strlen (db_get_string (&value)) < buf_size);
+      if (strlen (db_get_string (&value)) >= buf_size)
+	{
+	  ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+	  goto end;
+	}
       strcpy (buf, db_get_string (&value));
     }
   else
@@ -24769,7 +24820,11 @@ do_find_stored_procedure_by_query (const char *name, char *buf, int buf_size)
 
   if (!DB_IS_NULL (&value))
     {
-      assert (strlen (db_get_string (&value)) < buf_size);
+      if (strlen (db_get_string (&value)) >= buf_size)
+	{
+	  ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+	  goto end;
+	}
       strcpy (buf, db_get_string (&value));
     }
   else
@@ -24865,8 +24920,14 @@ do_set_trace_to_query_flag (QUERY_FLAG * query_flag)
    * expression programs in its trace as well: the server cannot see the client's optimization level otherwise.
    * Only csql: a CAS raises the level itself to log a query plan (cas_optimization.c, CCI_EXEC_QUERY_INFO), which
    * must not switch the section on under a JDBC/CCI client (CTP's traced test answers, 2026-10-13). */
-  if (BOOT_CSQL_CLIENT_TYPE (db_get_client_type ())
-      && DETAILED_DUMP (prm_get_integer_value (PRM_ID_OPTIMIZATION_LEVEL)))
+  int level;
+  bool is_csql = BOOT_CSQL_CLIENT_TYPE (db_get_client_type ());
+#if defined (SERVER_MODE)
+  /* Broker-routed thin csql keeps its broker client type during rendering. */
+  is_csql = is_csql || (csc_bracket_is_active () && *csc_render_stdout_slot () != NULL);
+#endif
+  qo_get_optimization_param (&level, QO_PARAM_LEVEL);
+  if (is_csql && DETAILED_DUMP (level))
     {
       *query_flag |= XASL_TRACE_PLAN_DETAIL;
     }

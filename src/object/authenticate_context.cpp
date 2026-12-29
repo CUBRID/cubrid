@@ -38,8 +38,12 @@
 #include "schema_system_catalog_install.hpp" /* system_catalog_initializer */
 #include "schema_system_metadata_builder.hpp" /* system_metadata_builder::define_classes () */
 #include "trigger_manager.h" /* tr_invalidate_user_cache () */
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
+#if !defined (SERVER_MODE)
 bool use_console_password = false; // If true, allows password input from the console
+#endif
 
 /* DBA and PUBLIC must come first, in this order */
 const authenticate_context::system_user authenticate_context::system_users[] =
@@ -292,19 +296,6 @@ authenticate_context::login (const char *name, const char *password, bool ignore
        * member may switch without one), and keep its forms only once it holds. */
       bool needs_password = !ignore_passwords && (!au_is_dba_group_member (current_user) || ignore_dba_privilege);
 
-#if defined (CS_MODE)
-      if (needs_password && name != NULL && name[0] != '\0')
-	{
-	  char des[AU_MAX_PASSWORD_BUF + 4], sha1[AU_MAX_PASSWORD_BUF + 4], sha2[AU_MAX_PASSWORD_BUF + 4];
-
-	  encode_password (password, des, sha1, sha2);
-	  error = au_prove_password (name, des, sha1, sha2);
-	  if (error != NO_ERROR)
-	    {
-	      return error;
-	    }
-	}
-#endif /* CS_MODE */
 
       AU_SAVE_AND_DISABLE (save);
       error = perform_login (name, password, ignore_dba_privilege);
@@ -767,7 +758,7 @@ authenticate_context::get_current_user_name (void)
        * When au_login_method () is called, Au_user_name is not changed.
        */
       const char *sc_name = sc_current_schema_name ();
-      char upper_sc_name[DB_MAX_USER_LENGTH];
+      char upper_sc_name[DB_MAX_USER_LENGTH * INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER];
       if (sc_name && sc_name[0] != '\0')
 	{
 	  intl_identifier_upper (sc_name, upper_sc_name);

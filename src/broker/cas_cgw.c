@@ -147,7 +147,8 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_not_supported,		/* CAS_FC_STREAM_RELEASE */
   fn_not_supported,		/* CAS_FC_STREAM_UPLOAD_RELEASE */
   fn_not_supported,		/* CAS_FC_STREAM_UPLOAD_HOLD */
-  fn_not_supported		/* CAS_FC_INTERNAL_LOB_READ */
+  fn_not_supported,		/* CAS_FC_INTERNAL_LOB_READ */
+  fn_not_supported		/* CAS_FC_CSQL_REQUEST */
 };
 
 static const char *server_func_name[] = {
@@ -204,7 +205,8 @@ static const char *server_func_name[] = {
   "stream_release",
   "stream_upload_release",
   "stream_upload_hold",
-  "internal_lob_read"
+  "internal_lob_read",
+  "csql_request"
 };
 
 static_assert (sizeof (server_fn_table) / sizeof (server_fn_table[0]) == CAS_FC_MAX - 1,

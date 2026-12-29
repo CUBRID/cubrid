@@ -28,6 +28,9 @@
 #include "schema_manager.h"
 #include "schema_system_catalog_constants.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 static const char *get_component_class_name (const PT_MISC_TYPE kind);
 static const char *get_component_kind_name (const PT_MISC_TYPE kind);
 static int find_component (const PT_MISC_TYPE kind, const char *name, const AU_FETCHMODE fetchmode,

@@ -533,6 +533,8 @@ broker_shm_initialize_shm_as (T_BROKER_INFO * br_info_p, T_SHM_PROXY * shm_proxy
   shm_as_p->num_appl_server = br_info_p->appl_server_num;
   shm_as_p->sql_log_mode = br_info_p->sql_log_mode;
   shm_as_p->sql_log_max_size = br_info_p->sql_log_max_size;
+  strcpy (shm_as_p->sql_log_user, br_info_p->sql_log_user);
+  strcpy (shm_as_p->sql_log_client_ip, br_info_p->sql_log_client_ip);
   shm_as_p->long_query_time = br_info_p->long_query_time;
   shm_as_p->long_transaction_time = br_info_p->long_transaction_time;
   shm_as_p->appl_server_max_size = br_info_p->appl_server_max_size;

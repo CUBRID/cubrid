@@ -1,0 +1,41 @@
+ Current number of objects which are allocated = N
+ Current number of objects which are locked = N
+ Current size of objects which are allocated = NK
+ Lock Escalation at = N, Run Deadlock interval = N
+ Tran_index = N, Granted_mode = IS_LOCK, Count = N, Nsubgranules = N
+ Tran_index = N, Granted_mode = IX_LOCK, Count = N, Nsubgranules = N
+ Tran_index = N, Granted_mode = IX_LOCK, Count = N, Nsubgranules = N
+ Tran_index = N, Granted_mode = X_LOCK, Count = N, Nsubgranules = N
+*** Lock Table Dump ***
+Isolation COMMITTED READ
+Isolation COMMITTED READ
+Isolation COMMITTED READ
+LOCK HOLDERS:
+LOCK HOLDERS:
+LOCK HOLDERS:
+LOCK HOLDERS:
+Num holders= N, Num blocked-holders= N, Num waiters= N
+Num holders= N, Num blocked-holders= N, Num waiters= N
+Num holders= N, Num blocked-holders= N, Num waiters= N
+Num holders= N, Num blocked-holders= N, Num waiters= N
+OID = N| N| N
+OID = N| N| N
+OID = N| N| N
+Object Lock Table:
+Object type: Class = _db_synonym.
+Object type: Class = dba.uNt.
+Object type: Root class.
+Object type: Transaction lock (MVCCID = N).
+State TRAN_ACTIVE
+State TRAN_ACTIVE
+State TRAN_ACTIVE
+Timeout_period : Infinite wait
+Timeout_period : Infinite wait
+Timeout_period : No wait
+Total mode of holders = IS_LOCK, Total mode of waiters = NULL_LOCK.
+Total mode of holders = IX_LOCK, Total mode of waiters = NULL_LOCK.
+Total mode of holders = IX_LOCK, Total mode of waiters = NULL_LOCK.
+Total mode of holders = X_LOCK, Total mode of waiters = NULL_LOCK.
+Transaction (index N, , @|N)
+Transaction (index N, csql, DBA@HOST|N)
+Transaction (index N, lockdb, DBA@HOST|N)

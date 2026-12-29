@@ -1,0 +1,25 @@
+DB_indexes: CREATE INDEX [ui2] ON [dba].[ut2] ([b] DESC);
+DB_indexes: COMMIT WORK;
+DB_lob: CUBRID_LOB_UNLOAD 2
+DB_lob: utf-8	utf8_bin
+DB_schema: CREATE CLASS [dba].[ut2] REUSE_OID, COLLATE utf8_bin;
+DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+DB_schema:        [a] integer,
+DB_schema:        [b] character varying(20) COLLATE utf8_bin;
+DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+DB_schema:        CONSTRAINT [ui3] UNIQUE([a], [b]);
+DB_schema: GRANT SELECT ON [dba].[ut2] TO [U1];
+DB_schema: ALTER CLASS [dba].[ut2] ADD CONSTRAINT [fk_ut2_a] FOREIGN KEY([a]) REFERENCES [dba].[ut1] ON DELETE RESTRICT ON UPDATE RESTRICT ;
+DB_schema: COMMIT WORK;
+DB_trigger: CREATE TRIGGER [dba].[utr1]
+DB_trigger:   STATUS ACTIVE
+DB_trigger:   PRIORITY 0.000000
+DB_trigger:   BEFORE UPDATE ON [dba].[ut2]
+DB_trigger:   EXECUTE REJECT;
+DB_trigger: COMMIT WORK;
+DB_unloaddb.log: -------------------------------+--------------------------------
+DB_unloaddb.log:     Class Name                 |          Total Instances 
+DB_unloaddb.log: -------------------------------+--------------------------------
+DB_unloaddb.log:     dba.ut2                    |           3 (100% /   100%)
+DB_unloaddb.log: 3 objects dumped.
+DB_unloaddb.log: LSA : N N
