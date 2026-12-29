@@ -2011,6 +2011,9 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
   /* it holds its prepared slot until its decision */
   logpb_flush_pages (thread_p, &start_lsa);
+  /* The coordinator decides on this answer, so the prepare record must be on disk before it goes, whatever
+   * async_commit says: logpb_flush_pages () does not wait for the flush with async_commit. */
+  logpb_flush_log_for_wal (thread_p, &start_lsa);
 
   return tdes->state;
 }

@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined (WINDOWS)
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -55,6 +56,9 @@
 #define WORKMEM_MIN_TARGET_BYTES    ((size_t) 32U * 1024U * 1024U)	/* 32 MiB minimum target */
 #define WORKMEM_SET_USED_BATCH      ((int64_t) 4096)	/* flush delta to global/account atomics per 4 KiB */
 #define WORKMEM_MIN_RESERVE_STEP	((size_t) 256U * 1024U)
+/* A buffer that fills is counted up to so far ahead at each end. shortcut: when the system gives a huge page for a first write,
+ * it takes up to 2 MB there before they are counted; make this 2 MB, on 2 MB addresses, if that ever matters. */
+#define WORKMEM_BUF_STEP	((size_t) 512U * 1024U)
 #define WORKMEM_BESTSPACE_STEPS	64	/* a change of the bestspaces below 1/64 of the available memory moves no limit */
 #define WORKMEM_BOUND_ROUNDS	8	/* of one maker of the bound */
 #define WORKMEM_BOUND_UNTUN_DRIFT   ((int64_t) 1U * 1024U * 1024U)	/* recompute bound on 1 MiB untunable drift */
@@ -758,8 +762,43 @@ workmem_area_release (workmem_area_t * area)
     }
 }
 
-void *
-workmem_buf_alloc (workmem_area_t * area, size_t size)
+#if !defined (NDEBUG) && defined (LINUX)
+#if !defined (MADV_NOHUGEPAGE)
+#define MADV_NOHUGEPAGE 15	/* the headers of the build are older than the kernels it runs on */
+#endif
+
+/* whether nobody has written to the part of the buffer that is not counted yet, as the system sees it */
+static bool
+workmem_is_gap_untouched (const workmem_area_t * area, void *ptr)
+{
+  size_t page_size = (size_t) sysconf (_SC_PAGESIZE);
+  unsigned char resident[1024];
+  for (size_t off = area->gap_from; off < area->gap_to; off += sizeof (resident) * page_size)
+    {
+      size_t len = MIN (area->gap_to - off, sizeof (resident) * page_size);
+      if (mincore ((char *) ptr + off, len, resident) != 0)
+	{
+	  return true;		/* no answer */
+	}
+      for (size_t i = 0; i < len / page_size; i++)
+	{
+	  if (resident[i] & 1)
+	    {
+	      return false;
+	    }
+	}
+    }
+  return true;
+}
+
+#define WORKMEM_ASSERT_GAP_UNTOUCHED(area, ptr) \
+  assert (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC) || workmem_is_gap_untouched (area, ptr))
+#else
+#define WORKMEM_ASSERT_GAP_UNTOUCHED(area, ptr)
+#endif
+
+static void *
+workmem_buf_alloc_with_gap (workmem_area_t * area, size_t size, size_t gap_from, size_t gap_to)
 {
   if (size == 0)
     {
@@ -774,7 +813,7 @@ workmem_buf_alloc (workmem_area_t * area, size_t size)
   else
 #endif
     {
-      ptr = rtmem_workbuf_alloc (size);
+      ptr = rtmem_workbuf_alloc (size, gap_from, gap_to);
     }
   if (ptr == NULL)
     {
@@ -785,8 +824,19 @@ workmem_buf_alloc (workmem_area_t * area, size_t size)
     {
       /* Fixed-size buffers cannot shrink after allocation, so lock grant_bytes against check_grant. */
       area->fixed_grant = true;
+      if (gap_from < gap_to)
+	{
+	  area->gap_from = gap_from;
+	  area->gap_to = gap_to;
+#if !defined (NDEBUG) && defined (LINUX)
+	  /* a huge page of a neighbor or of an end would reach into the gap, and the check of the gap could not tell it from
+	   * a write: allow none from here on, and give back one that is there */
+	  (void) madvise ((char *) ptr + gap_from, gap_to - gap_from, MADV_NOHUGEPAGE);
+	  (void) madvise ((char *) ptr + gap_from, gap_to - gap_from, MADV_DONTNEED);
+#endif
+	}
     }
-  (void) workmem_area_add_used (area, (int64_t) size);
+  (void) workmem_area_add_used (area, (int64_t) (size - (gap_to - gap_from)));
 #if defined (SERVER_MODE) && !defined (NDEBUG)
   thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size,
 								   "work buffer", ptr);
@@ -800,6 +850,68 @@ workmem_buf_alloc (workmem_area_t * area, size_t size)
   return ptr;
 }
 
+void *
+workmem_buf_alloc (workmem_area_t * area, size_t size)
+{
+  return workmem_buf_alloc_with_gap (area, size, 0, 0);
+}
+
+/*
+ * workmem_buf_alloc_ends () - a buffer that is filled from its two ends and counted as it fills
+ *
+ * Note: The system gives a page when it is written first, so the size alone takes no memory. A step at each end is counted
+ *       at once, and all of a buffer of two steps or less.
+ */
+void *
+workmem_buf_alloc_ends (workmem_area_t * area, size_t size)
+{
+  const size_t step = WORKMEM_BUF_STEP;
+  if (area == NULL || !area->registered || size <= 2U * step)
+    {
+      return workmem_buf_alloc_with_gap (area, size, 0, 0);
+    }
+  return workmem_buf_alloc_with_gap (area, size, step, (size - step) & ~(step - 1U));
+}
+
+/*
+ * workmem_buf_extend () - count more of a buffer of workmem_buf_alloc_ends (), before it is written
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY when the statement has to end for the limit
+ *   low_end(in): the owner writes the buffer up to this offset,
+ *   high_start(in): and from this offset to its end
+ */
+int
+workmem_buf_extend (workmem_area_t * area, void *ptr, size_t low_end, size_t high_start)
+{
+  const size_t step = WORKMEM_BUF_STEP;
+  size_t from = MAX (area->gap_from, (low_end + step - 1U) & ~(step - 1U));
+  size_t to = MIN (area->gap_to, high_start & ~(step - 1U));
+  if (from >= to)
+    {
+      from = to = 0;
+    }
+  size_t taken = (area->gap_to - area->gap_from) - (to - from);
+  if (taken == 0)
+    {
+      return NO_ERROR;
+    }
+  WORKMEM_ASSERT_GAP_UNTOUCHED (area, ptr);
+  area->gap_from = from;
+  area->gap_to = to;
+#if !defined (NDEBUG)
+  if (!prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
+#endif
+    {
+      rtmem_workbuf_shrink_gap (ptr, from, to, taken);
+    }
+  (void) workmem_area_add_used (area, (int64_t) taken);
+  if (rtmem_must_refuse (area->account))
+    {
+      rtmem_set_limit_error (ARG_FILE_LINE, taken);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  return NO_ERROR;
+}
+
 void
 workmem_buf_free (workmem_area_t * area, void *ptr, size_t size)
 {
@@ -807,7 +919,14 @@ workmem_buf_free (workmem_area_t * area, void *ptr, size_t size)
     {
       return;
     }
-  (void) workmem_area_add_used (area, -((int64_t) size));
+  size_t gap_bytes = 0;
+  if (area != NULL)
+    {
+      WORKMEM_ASSERT_GAP_UNTOUCHED (area, ptr);
+      gap_bytes = area->gap_to - area->gap_from;
+      area->gap_from = area->gap_to = 0;
+    }
+  (void) workmem_area_add_used (area, -((int64_t) (size - gap_bytes)));
 #if !defined (NDEBUG)
 #if defined (SERVER_MODE)
   thread_get_thread_entry_info ()->get_alloc_tracker ().decrement (ptr);
@@ -819,7 +938,7 @@ workmem_buf_free (workmem_area_t * area, void *ptr, size_t size)
   else
 #endif
     {
-      rtmem_workbuf_free (ptr, size);
+      rtmem_workbuf_free (ptr, size, gap_bytes);
     }
 }
 

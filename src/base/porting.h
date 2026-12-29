@@ -88,6 +88,9 @@
   (((long long unsigned) (size) <= ULONG_MAX) \
    || (sizeof (long long unsigned) <= sizeof (size_t)))
 
+#include <stddef.h>
+#include <string.h>
+
 #if defined (__cplusplus)
 #include <type_traits>
 #include <utility>
@@ -325,18 +328,34 @@ extern int free_space (const char *, int);
 #define snprintf_dots_truncate(dest, max_len, ...) \
   if (snprintf (dest, max_len, __VA_ARGS__) < 0) \
     snprintf (dest + max_len - 4, 4, "...")
+/* Copy str as strncpy () does, cut to size - 1 bytes, so that buf always ends with '\0'. It does not call strncpy (),
+ * because GCC 11 and later can report a strncpy () in optimized code even when the terminator is written after it
+ * (-Wstringop-truncation). */
+static inline char *
+cub_strncpy_trunc (char *buf, const char *str, size_t size)
+{
+  if (size > 0)
+    {
+      size_t len = strnlen (str, size - 1);
+
+      memcpy (buf, str, len);
+      memset (buf + len, '\0', size - len);
+    }
+  return buf;
+}
+
 #define strncpy_size(buf, str, size) \
-  strncpy (buf, str, size); buf[(size) - 1] = '\0'
+  cub_strncpy_trunc ((buf), (str), (size))
 #if defined (__cplusplus)
 // *INDENT-OFF*
-template<typename T>
-inline void
-check_is_array (const T & a)
+template<size_t N>
+static inline char *
+cub_strncpy_bufsize (char (&buf)[N], const char *str)
 {
-  static_assert (std::is_array<T>::value == 1, "expected array");
+  return cub_strncpy_trunc (buf, str, N);
 }
 #define strncpy_bufsize(buf, str) \
-  strncpy_size (buf, str, sizeof (buf)); check_is_array (buf)
+  cub_strncpy_bufsize ((buf), (str))
 // *INDENT-ON*
 #else // not C++
 #define strncpy_bufsize(buf, str) \
