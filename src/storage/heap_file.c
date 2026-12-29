@@ -85,6 +85,7 @@
 #include "dbtype.h"
 #include "internal_lob_marker.h"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
+#include "work_memory.h"
 #if defined (SERVER_MODE)
 #include "thread_daemon.hpp"
 #include "thread_looper.hpp"
@@ -93,6 +94,7 @@
 #include "internal_lob_file.hpp"
 #include "session.h"
 #include "log_append.hpp"
+#include "memory_private_allocator.hpp"
 #include "string_buffer.hpp"
 #include "tde.h"
 
@@ -113,6 +115,9 @@
 #include <set>
 #include <utility>
 #include <vector>
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_tracker.hpp"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -974,7 +979,8 @@ using heap_oos_plan_vector = oos_small_vector<heap_oos_column_plan, 16>;
 static bool heap_attrinfo_plan_reused_oos_stubs (HEAP_CACHE_ATTRINFO * attr_info, RECDES * old_recdes,
 						 heap_oos_plan_vector * oos_plan);
 static int heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES * recdes,
-					    HEAP_CACHE_ATTRINFO * attr_info, const heap_oos_column_plan * oos_plan);
+					    HEAP_CACHE_ATTRINFO * attr_info, const heap_oos_column_plan * oos_plan,
+					    bool * has_packed);
 static int heap_attrinfo_determine_disk_layout (HEAP_CACHE_ATTRINFO * attr_info, bool is_mvcc_class,
 						size_t * offset_size_ptr,
 						heap_oos_plan_vector * oos_plan,
@@ -2002,6 +2008,9 @@ heap_classrepr_restart_cache (void)
 int
 heap_classrepr_free (OR_CLASSREP * classrep, int *idx_incache)
 {
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  thread_get_thread_entry_info ()->get_element_tracker ().decrement_if_tracked (classrep);
+#endif
   if (heap_classrepr_take_back (classrep, *idx_incache))
     {
       *idx_incache = -1;
@@ -2437,9 +2446,15 @@ end:
  *	 class while the execution uses it.  The loan's index names that thread, and a debug build stops on such a
  *	 free (heap_classrepr_free_to_cache ()).
  */
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+static OR_CLASSREP *
+heap_classrepr_get_untracked (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
+			      int *idx_incache)
+#else
 OR_CLASSREP *
 heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
 		    int *idx_incache)
+#endif
 {
   /* a caller with the class record in hand goes through the cache, which builds a missing representation from it */
   if (heap_Classrepr_pins.depth > 0 && class_recdes == NULL && reprid == NULL_REPRID)
@@ -2448,6 +2463,22 @@ heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * cla
     }
   return heap_classrepr_get_from_cache (thread_p, class_oid, class_recdes, reprid, idx_incache, false);
 }
+
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* nothing gives a fix back at the end of a request: the entry would stay fixed for ever */
+OR_CLASSREP *
+  (heap_classrepr_get) (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
+			int *idx_incache)
+{
+  OR_CLASSREP *repr = heap_classrepr_get_untracked (thread_p, class_oid, class_recdes, reprid, idx_incache);
+  if (repr != NULL)
+    {
+      thread_get_thread_entry_info ()->get_element_tracker ().increment (cubbase::restrack_caller::get (), 0,
+									 "class representation", repr);
+    }
+  return repr;
+}
+#endif /* SERVER_MODE && !NDEBUG */
 
 /*
  * heap_classrepr_pin_begin () - Start keeping the latest representations a query execution asks for
@@ -3473,6 +3504,7 @@ heap_page_list_fix_next (THREAD_ENTRY * thread_p, const HFID * hfid, const FILE_
 	{
 	  pgbuf_ordered_unfix (thread_p, watcher);
 	}
+      WORKMEM_PAY_GROWTH_DEBT (thread_p);
 
       error_code = pgbuf_ordered_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, watcher);
       if (watcher->pgptr == NULL)
@@ -12247,6 +12279,28 @@ heap_get_class_name_alloc_if_diff (THREAD_ENTRY * thread_p, const OID * class_oi
 }
 
 /*
+ * heap_attrvalue_init () - initialize a value of an attribute cache, which has not been read, set or whatever
+ *   value(out): the value, in memory just allocated
+ *   attrid(in): attribute identifier, or -1 to take it from the class representation
+ *
+ * Note: every field that is read before it is set must be set here: the memory is not cleared.
+ */
+static void
+heap_attrvalue_init (HEAP_ATTRVALUE * value, ATTR_ID attrid)
+{
+  value->attrid = attrid;
+  value->state = HEAP_UNINIT_ATTRVALUE;
+  value->do_increment = 0;
+  value->last_attrepr = NULL;
+  value->read_attrepr = NULL;
+  value->rd_attrepr = NULL;	/* decoding plan resolved on the first record */
+  value->written_only = false;
+  value->lazy_always_eager = false;
+  value->oos_buf = NULL;
+  value->oos_buf_cap = 0;
+}
+
+/*
  * heap_attrinfo_start () - Initialize an attribute information structure
  *   return: NO_ERROR
  *   class_oid(in): The class identifier of the instances where values
@@ -12271,8 +12325,8 @@ heap_get_class_name_alloc_if_diff (THREAD_ENTRY * thread_p, const OID * class_oi
  * attribute information.
  */
 int
-heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int requested_num_attrs, const ATTR_ID * attrids,
-		     HEAP_CACHE_ATTRINFO * attr_info)
+  (heap_attrinfo_start) (THREAD_ENTRY * thread_p, const OID * class_oid, int requested_num_attrs,
+			 const ATTR_ID * attrids, HEAP_CACHE_ATTRINFO * attr_info)
 {
   HEAP_ATTRVALUE *value;	/* Disk value Attr info for a particular attr */
   bool getall;			/* Want all attribute values */
@@ -12379,6 +12433,8 @@ heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int request
 	(HEAP_ATTRVALUE *) db_private_alloc (thread_p, requested_num_attrs * sizeof (*(attr_info->values)));
       if (attr_info->values == NULL)
 	{
+	  /* heap_attrinfo_end () does nothing while num_values is -1 */
+	  heap_classrepr_free_and_init (attr_info->last_classrepr, &attr_info->last_cacheindex);
 	  goto exit_on_error;
 	}
     }
@@ -12397,23 +12453,7 @@ heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int request
 
   for (i = 0; i < attr_info->num_values; i++)
     {
-      value = &attr_info->values[i];
-      if (getall == true)
-	{
-	  value->attrid = -1;
-	}
-      else
-	{
-	  value->attrid = *attrids++;
-	}
-      value->state = HEAP_UNINIT_ATTRVALUE;
-      value->do_increment = 0;
-      value->last_attrepr = NULL;
-      value->read_attrepr = NULL;
-      value->lazy_always_eager = false;
-      value->rd_attrepr = NULL;	/* decoding plan resolved on the first record */
-      value->oos_buf = NULL;
-      value->oos_buf_cap = 0;
+      heap_attrvalue_init (&attr_info->values[i], getall ? -1 : *attrids++);
     }
 
   /*
@@ -13659,6 +13699,13 @@ heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attr
 	  rv = internal_lob_make_locator_db_value (&value->dbvalue, TP_DOMAIN_TYPE (attrepr->domain), locator);
 	  value->state = HEAP_READ_ATTRVALUE;
 	  return rv;
+	}
+
+      if (value->written_only && (attrepr->type == DB_TYPE_VARCHAR || attrepr->type == DB_TYPE_CHAR)
+	  && pr_peek_compressed_string (raw->data, &value->dbvalue, attrepr->domain))
+	{
+	  value->state = HEAP_PACKED_ATTRVALUE;
+	  return NO_ERROR;
 	}
 
       /* read the value according to disk information that was found; the handler was
@@ -15381,7 +15428,7 @@ cleanup:
     }
   if (error != NO_ERROR && partitions != NULL)
     {
-      db_private_free (thread_p, partitions);
+      heap_clear_partition_info (thread_p, partitions, *parts_count);
       *parts = NULL;
       *parts_count = 0;
     }
@@ -15882,6 +15929,8 @@ heap_attrinfo_plan_reused_oos_stubs (HEAP_CACHE_ATTRINFO * attr_info, RECDES * o
  *   attr_info(in/out): The attribute information structure which describe the
  *                      desired attributes
  *   oos_plan(in): per-column write plan, or NULL; a column that reuses its stub is not read
+ *   has_packed(out): set to true if a compressed string was read as HEAP_PACKED_ATTRVALUE, which only a caller that
+ *                    writes the values again can take; NULL to read them all
  *
  * Note: Read the db values of the unitialized attributes from the
  * given recdes. This function is used when we are ready to
@@ -15895,7 +15944,8 @@ heap_attrinfo_plan_reused_oos_stubs (HEAP_CACHE_ATTRINFO * attr_info, RECDES * o
  */
 static int
 heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES * recdes,
-				 HEAP_CACHE_ATTRINFO * attr_info, const heap_oos_column_plan * oos_plan)
+				 HEAP_CACHE_ATTRINFO * attr_info, const heap_oos_column_plan * oos_plan,
+				 bool * has_packed)
 {
   int i;
   REPR_ID reprid;		/* Representation of object */
@@ -15967,10 +16017,16 @@ heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES
 	    {
 	      continue;
 	    }
+	  value->written_only = (has_packed != NULL);
 	  ret = heap_attrvalue_read (recdes, value, attr_info, layoutp);
+	  value->written_only = false;
 	  if (ret != NO_ERROR)
 	    {
 	      goto exit_on_error;
+	    }
+	  if (value->state == HEAP_PACKED_ATTRVALUE)
+	    {
+	      *has_packed = true;
 	    }
 	}
       else if (value->state == HEAP_WRITTEN_ATTRVALUE
@@ -17445,7 +17501,8 @@ heap_attrinfo_serialize_oos_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO 
  *
  * It owns a chunk chain in the FILE_INTERNAL_LOB file of lob_class_oid, so it bypasses the batched OOS request list;
  * its replication bookkeeping is completed here because the chunk writer publishes its own OIDs.
- * lob_class_oid is attr_info's class, or the partition a partitioned table's INSERT routes the row to.
+ * lob_class_oid is attr_info's class, or the row's partition when attr_info is a partitioned table's root (INSERT,
+ * ODKU).
  */
 static SCAN_CODE
 heap_attrinfo_insert_internal_lob_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
@@ -18384,6 +18441,26 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   // *INDENT-OFF*
   heap_oos_plan_vector oos_plan;
   std::set<int> incremented_attrids;
+
+  /* an UPDATE writes the columns it does not assign as the old record has them. The strings read in their compressed
+   * form for that are not for anyone who reads attr_info later */
+  struct packed_values
+  {
+    HEAP_CACHE_ATTRINFO *attr_info;
+    bool exist;
+
+    ~packed_values ()
+    {
+      for (int i = 0; exist && i < attr_info->num_values; i++)
+	{
+	  if (attr_info->values[i].state == HEAP_PACKED_ATTRVALUE)
+	    {
+	      (void) pr_clear_value (&attr_info->values[i].dbvalue);
+	      attr_info->values[i].state = HEAP_UNINIT_ATTRVALUE;
+	    }
+	}
+    }
+  } packed = { attr_info, false };
   // *INDENT-ON*
 
   assert (new_recdes != NULL);
@@ -18419,7 +18496,8 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 
   /* get any of the values that have not been set/read */
   if (heap_attrinfo_set_uninitialized (thread_p, &attr_info->inst_oid, old_recdes, attr_info,
-				       oos_plan.empty ()? NULL : oos_plan.data ()) != NO_ERROR)
+				       oos_plan.empty ()? NULL : oos_plan.data (),
+				       (old_recdes != NULL && !keep_form) ? &packed.exist : NULL) != NO_ERROR)
     {
       return S_ERROR;
     }
@@ -18627,7 +18705,7 @@ heap_attrinfo_start_refoids (THREAD_ENTRY * thread_p, OID * class_oid, HEAP_CACH
 
   if (classrepr->n_attributes > HEAP_GUESS_NUM_ATTRS_REFOIDS)
     {
-      set_attrids = (ATTR_ID *) malloc (classrepr->n_attributes * sizeof (ATTR_ID));
+      set_attrids = (ATTR_ID *) db_private_alloc (thread_p, classrepr->n_attributes * sizeof (ATTR_ID));
       if (set_attrids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -18654,7 +18732,7 @@ heap_attrinfo_start_refoids (THREAD_ENTRY * thread_p, OID * class_oid, HEAP_CACH
 
   if (set_attrids != guess_attrids)
     {
-      free_and_init (set_attrids);
+      db_private_free_and_init (thread_p, set_attrids);
     }
 
   heap_classrepr_free_and_init (classrepr, &classrepr_cacheindex);
@@ -18702,7 +18780,7 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
 
   if (classrepr->n_attributes > HEAP_GUESS_NUM_INDEXED_ATTRS)
     {
-      set_attrids = (ATTR_ID *) malloc (classrepr->n_attributes * sizeof (ATTR_ID));
+      set_attrids = (ATTR_ID *) db_private_alloc (thread_p, classrepr->n_attributes * sizeof (ATTR_ID));
       if (set_attrids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -18821,15 +18899,7 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
        */
       for (i = 0; i < attr_info->num_values; i++)
 	{
-	  value = &attr_info->values[i];
-	  value->attrid = set_attrids[i];
-	  value->state = HEAP_UNINIT_ATTRVALUE;
-	  value->last_attrepr = NULL;
-	  value->read_attrepr = NULL;
-	  value->lazy_always_eager = false;
-	  value->rd_attrepr = NULL;	/* decoding plan resolved on the first record, as in heap_attrinfo_start () */
-	  value->oos_buf = NULL;
-	  value->oos_buf_cap = 0;
+	  heap_attrvalue_init (&attr_info->values[i], set_attrids[i]);
 	}
 
       /*
@@ -18846,7 +18916,7 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
 
   if (set_attrids != guess_attrids)
     {
-      free_and_init (set_attrids);
+      db_private_free_and_init (thread_p, set_attrids);
     }
 
   if (num_found_attrs == 0 && idx_info->has_multi_col)
@@ -18863,7 +18933,7 @@ error:
 
   if (set_attrids != guess_attrids)
     {
-      free_and_init (set_attrids);
+      db_private_free_and_init (thread_p, set_attrids);
     }
 
   return ER_FAILED;
@@ -18969,7 +19039,7 @@ heap_attrinfo_start_with_btid (THREAD_ENTRY * thread_p, OID * class_oid, BTID * 
   num_found_attrs = classrepr->indexes[index_id].n_atts;
   if (num_found_attrs > HEAP_GUESS_NUM_INDEXED_ATTRS)
     {
-      set_attrids = (ATTR_ID *) malloc (num_found_attrs * sizeof (ATTR_ID));
+      set_attrids = (ATTR_ID *) db_private_alloc (thread_p, num_found_attrs * sizeof (ATTR_ID));
       if (set_attrids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_found_attrs * sizeof (ATTR_ID));
@@ -19000,7 +19070,7 @@ heap_attrinfo_start_with_btid (THREAD_ENTRY * thread_p, OID * class_oid, BTID * 
    */
   if (set_attrids != guess_attrids)
     {
-      free_and_init (set_attrids);
+      db_private_free_and_init (thread_p, set_attrids);
     }
 
   return index_id;
@@ -19015,7 +19085,7 @@ error:
 
   if (set_attrids != guess_attrids)
     {
-      free_and_init (set_attrids);
+      db_private_free_and_init (thread_p, set_attrids);
     }
 
   return ER_FAILED;
@@ -19497,6 +19567,7 @@ heap_attrinfo_generate_key (THREAD_ENTRY * thread_p, int n_atts, int *att_ids, i
 	  recdes = heap_attrinfo_recache_record (thread_p, or_rep_id (recdes), attr_info, recdes);
 	  if (recdes == NULL)
 	    {
+	      (void) pr_clear_value (db_valuep);
 	      return NULL;
 	    }
 	}
@@ -19519,6 +19590,7 @@ heap_attrinfo_generate_key (THREAD_ENTRY * thread_p, int n_atts, int *att_ids, i
 	  midxkey.buf = (char *) db_private_alloc (thread_p, midxkey_size);
 	  if (midxkey.buf == NULL)
 	    {
+	      pr_clear_value (db_valuep);	/* the function index result may be in it */
 	      return NULL;
 	    }
 	}
@@ -19572,8 +19644,12 @@ heap_attrinfo_generate_key (THREAD_ENTRY * thread_p, int n_atts, int *att_ids, i
 	  if (*atts_prefix_length != -1 && QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (ret_valp)))
 	    {
 	      /* prefix index */
-	      pr_clone_value (ret_valp, db_valuep);
-	      db_string_truncate (db_valuep, *atts_prefix_length);
+	      if (pr_clone_value (ret_valp, db_valuep) != NO_ERROR
+		  || db_string_truncate (db_valuep, *atts_prefix_length) != NO_ERROR)
+		{
+		  pr_clear_value (db_valuep);
+		  return NULL;
+		}
 	      ret_valp = db_valuep;
 	    }
 	}
@@ -19704,6 +19780,7 @@ heap_attrvalue_get_key (THREAD_ENTRY * thread_p, int btid_index, HEAP_CACHE_ATTR
 	  midxkey.buf = (char *) db_private_alloc (thread_p, midxkey_size);
 	  if (midxkey.buf == NULL)
 	    {
+	      pr_clear_value (db_value);	/* the function index result may be in it */
 	      return NULL;
 	    }
 	}
@@ -19765,8 +19842,12 @@ heap_attrvalue_get_key (THREAD_ENTRY * thread_p, int btid_index, HEAP_CACHE_ATTR
 	{
 	  if (QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (ret_val)))
 	    {
-	      pr_clone_value (ret_val, db_value);
-	      db_string_truncate (db_value, index->attrs_prefix_length[0]);
+	      if (pr_clone_value (ret_val, db_value) != NO_ERROR
+		  || db_string_truncate (db_value, index->attrs_prefix_length[0]) != NO_ERROR)
+		{
+		  pr_clear_value (db_value);
+		  return NULL;
+		}
 	      ret_val = db_value;
 	    }
 	}
@@ -27872,7 +27953,7 @@ heap_attrinfo_set_uninitialized_global (THREAD_ENTRY * thread_p, OID * inst_oid,
       return ER_FAILED;
     }
 
-  return heap_attrinfo_set_uninitialized (thread_p, inst_oid, recdes, attr_info, NULL);
+  return heap_attrinfo_set_uninitialized (thread_p, inst_oid, recdes, attr_info, NULL, NULL);
 }
 
 /*
@@ -28362,6 +28443,11 @@ heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scanca
 	      error = tp_domain_status_er_set (status, ARG_FILE_LINE, &(value->dbvalue), dest_dom);
 	    }
 	}
+      if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the value can be converted: it must not become the default value */
+	  goto exit;
+	}
       if (error != NO_ERROR)
 	{
 	  bool set_default_value = false;
@@ -28654,7 +28740,7 @@ heap_eval_function_index (THREAD_ENTRY * thread_p, FUNCTION_INDEX_INFO * func_in
 	  expr_stream = index->func_index_info->expr_stream;
 	  expr_stream_size = index->func_index_info->expr_stream_size;
 	  nr_atts = index->n_atts;
-	  atts = (ATTR_ID *) malloc (nr_atts * sizeof (ATTR_ID));
+	  atts = (ATTR_ID *) db_private_alloc (thread_p, nr_atts * sizeof (ATTR_ID));
 	  if (atts == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nr_atts * sizeof (ATTR_ID));
@@ -28685,7 +28771,7 @@ heap_eval_function_index (THREAD_ENTRY * thread_p, FUNCTION_INDEX_INFO * func_in
       /* insert case, read the values */
       if (func_pred == NULL)
 	{
-	  if (stx_map_stream_to_func_pred (thread_p, &func_pred, expr_stream, expr_stream_size, &unpack_info))
+	  if (stx_map_stream_to_func_pred (thread_p, &func_pred, false, expr_stream, expr_stream_size, &unpack_info))
 	    {
 	      error = ER_FAILED;
 	      goto end;
@@ -28718,7 +28804,7 @@ heap_eval_function_index (THREAD_ENTRY * thread_p, FUNCTION_INDEX_INFO * func_in
 	  db_value_domain_init (res, TP_DOMAIN_TYPE (func_pred->func_regu->domain),
 				func_pred->func_regu->domain->precision, func_pred->func_regu->domain->scale);
 	}
-      pr_clone_value (res, result);
+      error = pr_clone_value (res, result);
     }
 
   if (fi_domain != NULL)
@@ -28742,7 +28828,7 @@ end:
     }
   if (atts_free && atts)
     {
-      free_and_init (atts);
+      db_private_free_and_init (thread_p, atts);
     }
   if (unpack_info)
     {
@@ -28822,7 +28908,7 @@ heap_init_func_pred_unpack_info (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * 
 		}
 	    }
 
-	  if (stx_map_stream_to_func_pred (thread_p, &fi_preds[i].func_pred, fi_info->expr_stream,
+	  if (stx_map_stream_to_func_pred (thread_p, &fi_preds[i].func_pred, false, fi_info->expr_stream,
 					   fi_info->expr_stream_size, &fi_preds[i].unpack_info))
 	    {
 	      error_status = ER_FAILED;
@@ -29840,14 +29926,12 @@ heap_get_record_info (THREAD_ENTRY * thread_p, const OID oid, RECDES * recdes, R
     {
     case REC_NEWHOME:
     case REC_HOME:
-      if (scan_cache != NULL && ispeeking == COPY && recdes->data == NULL)
+      /* The default allocated space is enough to save the instance. */
+      if (scan_cache != NULL && ispeeking == COPY && recdes->data == NULL
+	  && scan_cache->assign_recdes_to_area (*recdes) != NO_ERROR)
 	{
-	  if (scan_cache->assign_recdes_to_area (*recdes) != NO_ERROR)
-	    {
-	      pgbuf_ordered_unfix (thread_p, page_watcher);
-	      return S_ERROR;
-	    }
-	  /* The default allocated space is enough to save the instance. */
+	  pgbuf_ordered_unfix (thread_p, page_watcher);
+	  return S_ERROR;
 	}
       if (scan_cache != NULL && scan_cache->cache_last_fix_page == true)
 	{
@@ -29888,34 +29972,7 @@ heap_get_record_info (THREAD_ENTRY * thread_p, const OID oid, RECDES * recdes, R
       pgbuf_ordered_unfix (thread_p, page_watcher);
 
       /* Now get the content of the multiple page object. */
-      /* Try to reuse the previously allocated area */
-      if (scan_cache != NULL && (ispeeking == PEEK || recdes->data == NULL))
-	{
-	  /* It is guaranteed that scan_cache is not NULL. */
-	  if (scan_cache->assign_recdes_to_area (*recdes) != NO_ERROR)
-	    {
-	      return S_ERROR;
-	    }
-
-	  while ((scan = heap_ovf_get (thread_p, &forward_oid, recdes, NULL_CHN, NULL)) == S_DOESNT_FIT)
-	    {
-	      /* The object did not fit into such an area, reallocate a new area */
-	      assert (recdes->length < 0);
-	      if (scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length)) != NO_ERROR)
-		{
-		  scan = S_ERROR;
-		  break;
-		}
-	    }
-	  if (scan != S_SUCCESS)
-	    {
-	      recdes->data = NULL;
-	    }
-	}
-      else
-	{
-	  scan = heap_ovf_get (thread_p, &forward_oid, recdes, NULL_CHN, NULL);
-	}
+      scan = heap_get_bigone_content (thread_p, scan_cache, ispeeking, &forward_oid, recdes);
       if (scan != S_SUCCESS)
 	{
 	  return S_ERROR;
@@ -30165,23 +30222,21 @@ heap_get_bigone_content (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, b
   if (scan_cache != NULL
       && (ispeeking == PEEK || recdes->data == NULL || scan_cache->is_recdes_assigned_to_area (*recdes)))
     {
-      if (scan_cache->assign_recdes_to_area (*recdes) != NO_ERROR)
-	{
-	  return S_ERROR;
-	}
+      size_t size = 0;
 
-      while ((scan = heap_ovf_get (thread_p, forward_oid, recdes, NULL_CHN, NULL)) == S_DOESNT_FIT)
+      do
 	{
-	  /*
-	   * The object did not fit into such an area, reallocate a new area
-	   */
-	  assert (recdes->length < 0);
-	  if (scan_cache->assign_recdes_to_area (*recdes, (size_t) (-recdes->length)) != NO_ERROR)
+	  if (scan_cache->assign_recdes_to_area (*recdes, size) != NO_ERROR)
 	    {
 	      scan = S_ERROR;
 	      break;
 	    }
+	  scan = heap_ovf_get (thread_p, forward_oid, recdes, NULL_CHN, NULL);
+	  /* when the object does not fit into the area: its size, for a new area */
+	  assert (scan != S_DOESNT_FIT || recdes->length < 0);
+	  size = (size_t) (-recdes->length);
 	}
+      while (scan == S_DOESNT_FIT);
       if (scan != S_SUCCESS)
 	{
 	  recdes->data = NULL;
@@ -32217,8 +32272,12 @@ heap_delete_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, b
 	  return rc;
 	}
 
-      log_append_supplemental_undo_record (thread_p, &ovf_recdes,
-					   pgbuf_get_tde_algorithm (context->home_page_watcher_p->pgptr));
+      rc = log_append_supplemental_undo_record (thread_p, &ovf_recdes,
+						pgbuf_get_tde_algorithm (context->home_page_watcher_p->pgptr));
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
 
       LSA_COPY (&context->supp_undo_lsa, &tdes->tail_lsa);
     }
@@ -34559,7 +34618,6 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
 {
   bool is_mvcc_op;
   int rc = NO_ERROR;
-  PERF_UTIME_TRACKER time_track;
   bool is_mvcc_class;
 
   LOG_TDES *tdes = NULL;
@@ -34589,7 +34647,7 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
 #endif
   /* *INDENT-ON* */
 
-  context->time_track = &time_track;
+  context->time_track = &context->time_track_buf;
   HEAP_PERF_START (thread_p, context);
 
   /* check scancache */
@@ -34827,7 +34885,6 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 {
   bool is_mvcc_op;
   int rc = NO_ERROR;
-  PERF_UTIME_TRACKER time_track;
   bool do_supplemental_log = false;
 
   /*
@@ -34840,7 +34897,7 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 
   logtb_mark_auth_modified (thread_p, &context->class_oid);
 
-  context->time_track = &time_track;
+  context->time_track = &context->time_track_buf;
   HEAP_PERF_START (thread_p, context);
 
   /* check input OID validity */
@@ -35052,7 +35109,6 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 {
   bool is_mvcc_op;
   int rc = NO_ERROR;
-  PERF_UTIME_TRACKER time_track;
   bool is_mvcc_class;
   SERIAL_ROW_WRITE serial_write;
   record_descriptor serial_merged;
@@ -35078,7 +35134,7 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
       return rc;
     }
 
-  context->time_track = &time_track;
+  context->time_track = &context->time_track_buf;
   HEAP_PERF_START (thread_p, context);
 
   /* check scancache */
@@ -37815,16 +37871,14 @@ heap_scancache_block_allocate (cubmem::block &b, size_t size)
       return;
     }
 
-  if (b.ptr == NULL)
+  cubmem::no_refusal scope (size);
+  char *ptr = (char *) ((b.ptr == NULL) ? db_private_alloc (NULL, size) : db_private_realloc (NULL, b.ptr, size));
+  if (ptr == NULL)
     {
-      b.ptr = (char *) db_private_alloc (NULL, size);
-      assert (b.ptr != NULL);
+      // the block stays as it was; heap_scancache::reserve_area () looks at its size
+      return;
     }
-  else
-    {
-      b.ptr = (char *) db_private_realloc (NULL, b.ptr, size);
-      assert (b.ptr != NULL);
-    }
+  b.ptr = ptr;
   b.dim = size;
 }
 
@@ -37845,6 +37899,22 @@ heap_scancache::start_area ()
 }
 
 void
+heap_scancache::alloc_area ()
+{
+  if (m_area == NULL)
+    {
+      try
+	{
+	  m_area = new cubmem::single_block_allocator (HEAP_SCANCACHE_BLOCK_ALLOCATOR);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  // its std::function members found no memory: m_area stays NULL. The callers may hold a page
+	}
+    }
+}
+
+void
 heap_scancache::end_area ()
 {
   delete m_area;
@@ -37854,32 +37924,20 @@ heap_scancache::end_area ()
 int
 heap_scancache::reserve_area (size_t size)
 {
-  // callers hold the pages of the record they read, so a failure must come back as an error code
-  if (m_area == NULL)
+  alloc_area ();
+  if (m_area != NULL && FI_TEST (NULL, FI_TEST_HEAP_SCANCACHE_AREA_ALLOC_FAIL, 0) == NO_ERROR)
     {
-      m_area = cubmem::new_nothrow<cubmem::single_block_allocator> (ARG_FILE_LINE, HEAP_SCANCACHE_BLOCK_ALLOCATOR);
-      if (m_area == NULL)
+      m_area->reserve (size);
+      if (m_area->get_ptr () != NULL && m_area->get_size () >= size)
 	{
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	  return NO_ERROR;
 	}
     }
-
-  int error_code = cubmem::catch_alloc_error ([&]
+  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
     {
-      heap_bad_alloc_fi (NULL, FI_TEST_HEAP_SCANCACHE_AREA_BAD_ALLOC);
-      m_area->reserve (size);
-    }, size);
-  if (error_code != NO_ERROR)
-    {
-      return error_code;
-    }
-  if (m_area->get_ptr () == NULL || m_area->get_size () < size)
-    {
-      // the block allocator failed without an exception
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  return NO_ERROR;
+  return ER_OUT_OF_VIRTUAL_MEMORY;
 }
 
 int
@@ -38862,6 +38920,8 @@ heap_log_postpone_heap_append_pages (THREAD_ENTRY * thread_p, const HFID * hfid,
   size_t array_size = heap_pages_array.size ();
   int log_data_size = (DB_ALIGN (DB_ALIGN (OR_HFID_SIZE, PTR_ALIGNMENT) + OR_OID_SIZE, PTR_ALIGNMENT) + OR_INT_SIZE
 		       + array_size * DISK_VPID_ALIGNED_SIZE);
+  // the pages are filled already, and without this record they would never be in the heap
+  cubmem::no_refusal scope (log_data_size + MAX_ALIGNMENT);
   char *log_data = (char *) db_private_alloc (NULL, log_data_size + MAX_ALIGNMENT);
   LOG_DATA_ADDR log_addr = LOG_DATA_ADDR_INITIALIZER;
   size_t offset = 0;
@@ -38992,8 +39052,11 @@ try
 						&reference.disk_length);
 	  if (err != NO_ERROR)
 	    {
+	      /* the parser reports nothing itself */
 	      oos_references.clear ();
-	      return err;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_BAD_INLINE_HEADER, 3,
+		      OID_AS_ARGS (&reference.ref.head_oid));
+	      return ER_HEAP_OOS_BAD_INLINE_HEADER;
 	    }
 	  /* The stub carries what the chain holds, so the reference is typed without consulting the
 	   * class representation at all. */

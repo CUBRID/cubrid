@@ -91,6 +91,7 @@ struct mht_table
   unsigned int nprealloc_entries;	/* Number of preallocated entries for future insertions */
   unsigned int ncollisions;	/* Number of collisions in HT */
   HL_HEAPID heap_id;		/* Id of heap allocator */
+  HL_HEAPID parent_heap_id;	/* where the table, its buckets and the chunks of heap_id come from; 0 for malloc */
   bool build_lru_list;		/* true if LRU list must be built */
 };
 
@@ -123,6 +124,9 @@ extern int mht_compare_dbvalues_are_equal (const void *key1, const void *key2);
 extern int mht_compare_strings_are_identical (const void *key1, const void *key2);
 extern int mht_compare_jsons_are_identical (const void *key1, const void *key2);
 
+extern MHT_TABLE *mht_create_private (const char *name, int est_size,
+				      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
+				      int (*cmp_func) (const void *key1, const void *key2));
 extern MHT_TABLE *mht_create (const char *name, int est_size,
 			      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
 			      int (*cmp_func) (const void *key1, const void *key2));

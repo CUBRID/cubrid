@@ -65,6 +65,8 @@ typedef enum
   FI_TEST_DISK_MANAGER_VOLUME_ADD = 100000,
   FI_TEST_DISK_MANAGER_VOLUME_EXPAND = 100001,
   FI_TEST_DISK_MANAGER_VOLHEADER_HOLD = 100002,	/* keep the volume header latched, to make contention observable */
+  FI_TEST_DISK_MANAGER_VOLUME_ADD_EXIT_BEFORE_COMMIT = 100006,	/* exit after boot_Db_parm counts a new permanent volume,
+								 * before the addition commits */
 
   /* FILE IO (100100 ~ 100199) */
   FI_TEST_FILE_IO_FORMAT = 100100,
@@ -147,7 +149,7 @@ typedef enum
   FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_MOVE = 900002,	/* as 900001, and the buffer replaces the pages let go
 							 * meanwhile: they come back in other frames, their LSAs
 							 * unchanged */
-  FI_TEST_HEAP_SCANCACHE_AREA_BAD_ALLOC = 900040,	/* throw std::bad_alloc where a scan cache reserves its area */
+  FI_TEST_HEAP_SCANCACHE_AREA_ALLOC_FAIL = 900040,	/* fail the allocation of the area of a scan cache */
   FI_TEST_HEAP_SCANCACHE_STATS_BAD_ALLOC = 900041,	/* throw std::bad_alloc after a scan cache for a multi-row change
 							 * added the statistics of the class's indexes */
   FI_TEST_HEAP_ATTRINFO_TRANSFORM_BAD_ALLOC = 900042,	/* throw std::bad_alloc where attribute values are laid out as a
@@ -167,6 +169,11 @@ typedef enum
 								 * that finds the page treats it as if the BCB mutex
 								 * trylock of the search failed, while the code is
 								 * listed */
+
+  /* MASTER */
+  FI_TEST_MASTER_MONITOR_UNREGISTER_JOB_HOLD = 1200000,	/* (FI_INSERTED only) the server monitor thread of cub_master
+							 * holds an UNREGISTER_SERVER job until the main thread stops
+							 * the monitor thread */
 
   /* etc .... */
 
