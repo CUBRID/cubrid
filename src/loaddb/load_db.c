@@ -927,7 +927,8 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       if (!args.syntax_check && !args.no_fk_check
 	  && ldr_check_foreign_keys (args, loaded_classes, fk_violated) != NO_ERROR)
 	{
-	  print_er_msg ();
+	  /* print_er_msg () does not print a warning, such as the one for a table that was dropped after the load */
+	  fprintf (stderr, "%s\n", er_msg ());
 	  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
 						  LOADDB_MSG_FK_NOT_CHECKED));
 	  util_log_write_errstr ("%s\n", db_error_string (3));
@@ -2751,8 +2752,8 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
   int au_save = 0;
   int error = NO_ERROR;
 
-  /* the handlers of the load do not stop a query */
-  interrupt_query = false;
+  /* the handlers of the load do not stop a query. Do not clear interrupt_query: an interrupt that came between the
+   * schema file and the handlers of the load has set it */
   util_arm_signal_handlers (&ldr_exec_query_interrupt_handler, &ldr_exec_query_interrupt_handler);
   if (load_interrupted)
     {
