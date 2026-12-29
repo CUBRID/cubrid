@@ -1852,10 +1852,12 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
 		}
 	      pred = pt_make_pred_term_comp (regu_var1, NULL, R_EXISTS, data_type);
 
-	      /* exists op must fetch one tuple; but not when HAVING or FOR ORDERBY_NUM() (e.g. LIMIT with offset)
-	       * may filter out the first tuple */
+	      /* exists op must fetch one tuple; but not when HAVING, FOR ORDERBY_NUM() (e.g. LIMIT with offset) or an
+	       * inst_num() lower limit evaluated after the analytic functions may filter out the first tuple */
 	      if (!pt_has_having_with_predicate (parser, node->info.expr.arg1)
-		  && !pt_has_orderby_for_with_predicate (parser, node->info.expr.arg1) && regu_var1 && regu_var1->xasl)
+		  && !pt_has_orderby_for_with_predicate (parser, node->info.expr.arg1) && regu_var1 && regu_var1->xasl
+		  && !((regu_var1->xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC)
+		       && !qo_is_instnum_upper_bound (parser, regu_var1->xasl)))
 		{
 		  XASL_SET_FLAG (regu_var1->xasl, XASL_NEED_SINGLE_TUPLE_SCAN);
 		}
@@ -4527,13 +4529,13 @@ pt_find_table_info (UINTPTR spec_id, TABLE_INFO * exposed_list)
  *   return: tree node
  *   parser(in): parser context
  *   tree(in): tree node to check for eligibility
- *   arg(in/out): pointer to int, eligibility
+ *   arg(in/out): pointer to bool, eligibility
  *   continue_walk(in/out): continue walk
  */
 static PT_NODE *
 pt_is_hash_agg_eligible (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
 {
-  int *eligible = (int *) arg;
+  bool *eligible = (bool *) arg;
 
   if (tree && eligible && pt_is_aggregate_function (parser, tree))
     {
@@ -5116,9 +5118,7 @@ pt_to_aggregate_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 
       /* GROUP_CONCAT : process ORDER BY and restore SEPARATOR node (just to keep original tree) */
       if (aggregate_list->function == PT_GROUP_CONCAT || aggregate_list->function == PT_CUME_DIST
-	  || aggregate_list->function == PT_PERCENT_RANK
-	  || (QPROC_IS_INTERPOLATION_FUNC (aggregate_list) && !PT_IS_CONST (tree->info.function.arg_list))
-	  || QPROC_IS_CONTINUOUS_INTERPOLATION_FUNC (aggregate_list))
+	  || aggregate_list->function == PT_PERCENT_RANK || QPROC_IS_INTERPOLATION_FUNC (aggregate_list))
 	{
 	  /* Separator of GROUP_CONCAT is not a 'real' argument of GROUP_CONCAT, but for convenience it is kept in
 	   * 'arg_list' of PT_FUNCTION. It is not involved in sorting process, so conversion of ORDER BY to SORT_LIST
@@ -5159,11 +5159,9 @@ pt_to_aggregate_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 	}
       else
 	{
-	  /* GROUP_CONCAT, MEDIAN, PERCENTILE_CONT and PERCENTILE_DISC aggs support ORDER BY. We ignore ORDER BY for
-	   * PERCENTILE_DISC when arg_list is a constant, since it returns the constant as is. MEDIAN and
-	   * PERCENTILE_CONT take the sort list path above even for a constant so that the result type follows
-	   * the function. */
-	  assert (QPROC_IS_INTERPOLATION_FUNC (aggregate_list) || tree->info.function.order_by == NULL);
+	  /* only the functions above have an ORDER BY. MEDIAN and PERCENTILE have a sort list for a constant too: they add
+	   * their values to a list whatever the argument is (xasl_aggregate_uses_list ()) */
+	  assert (tree->info.function.order_by == NULL);
 
 	  assert (group_concat_sep_node_save == NULL);
 	}
@@ -7901,7 +7899,10 @@ pt_make_regu_constant (PARSER_CONTEXT * parser, DB_VALUE * db_value, const DB_TY
 	  db_value = regu->value.dbvalptr;
 	  regu->value.dbvalptr = NULL;
 	  regu->type = TYPE_DBVAL;
-	  db_value_clone (db_value, &regu->value.dbval);
+	  if (db_value_clone (db_value, &regu->value.dbval) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, node, er_msg ());
+	    }
 
 	  /* we need to register the dbvalue within the regu constant as an orphan that the parser should free later.
 	   * We can't free it until after the xasl has been packed. */
@@ -15358,11 +15359,11 @@ pt_to_list_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bool
 		      goto error;
 		    }
 		  elem = pt_dbval_to_value (parser, &db_value);
+		  pr_clear_value (&db_value);
 		  if (elem == NULL)
 		    {
 		      goto error;
 		    }
-		  pr_clear_value (&db_value);
 
 		  regu_var_list[j] = pt_to_regu_variable (parser, elem, UNBOX_AS_VALUE);
 		  if (regu_var_list[j] == NULL || !VALIDATE_REGU_KEY (regu_var_list[j]))
@@ -17113,6 +17114,27 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
     {
       PT_INTERNAL_ERROR (parser, "index plan generation - create iss range fail");
       return NULL;
+    }
+
+  /* the attributes of the index key, as heap_get_indexinfo_of_btid () gives them */
+  while (index_entryp->constraints->attributes[indx_infop->num_key_attrs] != NULL)
+    {
+      indx_infop->num_key_attrs++;
+    }
+  indx_infop->key_attr_ids = regu_int_array_alloc (indx_infop->num_key_attrs);
+  if (indx_infop->key_attr_ids == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "index plan generation - memory alloc");
+      return NULL;
+    }
+  for (i = 0; i < indx_infop->num_key_attrs; i++)
+    {
+      indx_infop->key_attr_ids[i] = index_entryp->constraints->attributes[i]->id;
+    }
+  if (indx_infop->num_key_attrs == 1 && index_entryp->constraints->attrs_prefix_length != NULL
+      && index_entryp->constraints->attrs_prefix_length[0] > 0)
+    {
+      indx_infop->key_prefix_length = index_entryp->constraints->attrs_prefix_length[0];
     }
 
   /* the B-tree's key domain, against which the search keys are decided (pt_decide_index_keys): the bytes of its root
@@ -20578,6 +20600,21 @@ pt_gen_optimized_plan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
 	}
       else
 	{
+	  const QO_PLAN *scan_plan = plan;
+
+	  /* a block that reads one row is not worth a worker (check_parallel_subquery_possible ()). The equi terms may be IN
+	   * lists too, which look up a key for each value: only R_KEY is one key */
+	  while (scan_plan->plan_type == QO_PLANTYPE_SORT)
+	    {
+	      scan_plan = scan_plan->plan_un.sort.subplan;
+	    }
+	  if (xasl->spec_list != NULL && xasl->spec_list->indexptr != NULL
+	      && xasl->spec_list->indexptr->range_type == R_KEY
+	      && qo_is_all_unique_index_columns_are_equi_terms ((QO_PLAN *) scan_plan))
+	    {
+	      ACCESS_SPEC_SET_FLAG (xasl->spec_list, ACCESS_SPEC_FLAG_ONE_KEY);
+	    }
+
 	  /* if the user asked for a descending scan, force it on all iscans */
 	  if (select_node->info.query.q.select.hint & PT_HINT_USE_IDX_DESC)
 	    {
@@ -23495,14 +23532,6 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	    }
 	}
 
-      if ((xasl->instnum_pred != NULL || xasl->instnum_flag & XASL_INSTNUM_FLAG_EVAL_DEFER)
-	  && pt_has_analytic (parser, select_node) && !XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT))
-	{
-	  /* we have an inst_num() which should not get evaluated in the initial fetch(processing stage)
-	   * qexec_execute_analytic(post-processing stage) will use it in the final sort */
-	  xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC;
-	}
-
       /* union fields for BUILDLIST_PROC_NODE - BUILDLIST_PROC */
       if (select_node->info.query.q.select.group_by)
 	{
@@ -23589,6 +23618,15 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
   if (!xasl)
     {
       goto exit_on_error;
+    }
+
+  /* decided after CONNECT BY is set: its inst_num() predicate is generated there */
+  if ((xasl->instnum_pred != NULL || xasl->instnum_flag & XASL_INSTNUM_FLAG_EVAL_DEFER)
+      && pt_has_analytic (parser, select_node) && !XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT))
+    {
+      /* we have an inst_num() which should not get evaluated in the initial fetch(processing stage)
+       * qexec_execute_analytic(post-processing stage) will use it in the final sort */
+      xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC;
     }
 
   /* convert instnum to key limit (optimization) */
@@ -28067,6 +28105,11 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
 	  error = tp_value_cast (val, odku->assignments[i].constant, domain, false);
 	  if (error != DOMAIN_COMPATIBLE)
 	    {
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  error = ER_OUT_OF_VIRTUAL_MEMORY;
+		  goto exit_on_error;
+		}
 	      error = ER_OBJ_DOMAIN_CONFLICT;
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, attr->header.name);
 	      goto exit_on_error;
@@ -29238,6 +29281,11 @@ pt_to_upd_del_query (PARSER_CONTEXT * parser, PT_NODE * select_names, PT_NODE * 
 		      return NULL;
 		    }
 		  nv = pt_dbval_to_value (parser, &nv_value);
+		  if (nv == NULL)
+		    {
+		      parser_free_tree (parser, statement);
+		      return NULL;
+		    }
 
 		  assert (nv->type_enum != PT_TYPE_NULL);
 		  assert (nv->type_enum != PT_TYPE_NONE);
@@ -37004,6 +37052,11 @@ pt_to_merge_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
       error = tp_value_coerce (val, update->assigns[a].constant, dom);
       if (error != DOMAIN_COMPATIBLE)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto cleanup;
+	    }
 	  error = ER_OBJ_DOMAIN_CONFLICT;
 	  er_set (ER_ERROR_SEVERITY, __FILE__, __LINE__, error, 1, att_name_node->info.name.original);
 	  goto cleanup;
@@ -38059,11 +38112,12 @@ pt_fix_interpolation_aggregate_function_order_by (PARSER_CONTEXT * parser, PT_NO
       func_info_p->order_by->info.sort_spec.pos_descr.pos_no = 1;
       func_info_p->order_by->info.sort_spec.pos_descr.dom = pt_xasl_node_to_domain (parser, func_info_p->arg_list);
     }
-  else if ((func_info_p->function_type == PT_MEDIAN || func_info_p->function_type == PT_PERCENTILE_CONT)
+  else if ((func_info_p->function_type == PT_MEDIAN || func_info_p->function_type == PT_PERCENTILE_CONT
+	    || func_info_p->function_type == PT_PERCENTILE_DISC)
 	   && func_info_p->arg_list != NULL && func_info_p->order_by == NULL)
     {
       /* generate the sort spec for median.
-       * also for percentile_cont on a constant, since the grammar drops its ORDER BY. */
+       * also for percentile_cont and percentile_disc on a constant, since the grammar drops their ORDER BY. */
       sort_spec = parser_new_node (parser, PT_SORT_SPEC);
       if (sort_spec == NULL)
 	{
@@ -38546,6 +38600,33 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	    {
 	      cnt += ret;
 	    }
+
+	  /* outer values that no predicate holds: the set or the JSON document that the scan reads, and a ROWNUM or
+	   * ORDERBY_NUM () bound that became the key limit of an index scan (pt_instnum_to_key_limit ()) */
+	  REGU_VARIABLE *scan_regus[2] = { NULL, NULL };
+
+	  if (spec->type == TARGET_SET)
+	    {
+	      scan_regus[0] = ACCESS_SPEC_SET_PTR (spec);
+	    }
+	  else if (spec->type == TARGET_JSON_TABLE)
+	    {
+	      scan_regus[0] = ACCESS_SPEC_JSON_TABLE_REGU_VAR (spec);
+	    }
+	  else if (spec->indexptr != NULL)
+	    {
+	      scan_regus[0] = spec->indexptr->key_info.key_limit_l;
+	      scan_regus[1] = spec->indexptr->key_info.key_limit_u;
+	    }
+	  for (i = 0; i < 2; i++)
+	    {
+	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) scan_regus[i], SQ_TYPE_REGU_VAR);
+	      if (ret == ER_FAILED)
+		{
+		  return ER_FAILED;
+		}
+	      cnt += ret;
+	    }
 	}
       if (xasl_src->scan_ptr)
 	{
@@ -38613,6 +38694,20 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	      cnt += ret;
 	    }
 	}
+      /* a ROWNUM or ORDERBY_NUM () condition can hold outer columns too. Those of a GROUPBY_NUM () condition are items
+       * of outptr_list, which the groups are made of */
+      ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->instnum_pred, SQ_TYPE_PRED);
+      if (ret == ER_FAILED)
+	{
+	  return ER_FAILED;
+	}
+      cnt += ret;
+      ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->ordbynum_pred, SQ_TYPE_PRED);
+      if (ret == ER_FAILED)
+	{
+	  return ER_FAILED;
+	}
+      cnt += ret;
       if (xasl_src->outptr_list)
 	{
 	  regu_var_list_p = xasl_src->outptr_list->valptrp;

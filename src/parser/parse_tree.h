@@ -573,11 +573,21 @@ struct trace_json_t;
         || (n->node_type == PT_MERGE && n->info.merge.into != NULL \
 	    && n->info.merge.into->info.spec.remote_server_name))
 
-#define PT_CHECK_USER_SCHEMA_PROCEDURE_OR_FUNCTION(n) \
+/* <user>.<routine> (...) or <package>.<routine> (...) */
+#define PT_IS_ONE_DOT_GENERIC_FUNCTION(n) \
 	((n->info.dot.arg1->node_type == PT_NAME) \
 	&& (n->info.dot.arg2->node_type == PT_FUNCTION) \
 	&& (n->info.dot.arg2->info.function.function_type == PT_GENERIC) \
         && (strchr (n->info.dot.arg2->info.function.generic_name, '.') == NULL))
+
+/* <user>.<package>.<routine> (...) */
+#define PT_IS_TWO_DOT_GENERIC_FUNCTION(n) \
+	((n->info.dot.arg1->node_type == PT_DOT_) \
+	&& (n->info.dot.arg1->info.dot.arg1->node_type == PT_NAME) \
+	&& (n->info.dot.arg1->info.dot.arg2->node_type == PT_NAME) \
+	&& (n->info.dot.arg2->node_type == PT_FUNCTION) \
+	&& (n->info.dot.arg2->info.function.function_type == PT_GENERIC) \
+	&& (strchr (n->info.dot.arg2->info.function.generic_name, '.') == NULL))
 
 #if !defined (SERVER_MODE)
 /* the following defines support host variable binding for internal statements.
@@ -1171,6 +1181,9 @@ enum pt_node_type
   PT_CREATE_SENSITIVITY_LABEL = CUBRID_STMT_CREATE_SENSITIVITY_LABEL,
   PT_ALTER_SENSITIVITY_LABEL = CUBRID_STMT_ALTER_SENSITIVITY_LABEL,
   PT_DROP_SENSITIVITY_LABEL = CUBRID_STMT_DROP_SENSITIVITY_LABEL,
+  PT_CREATE_PACKAGE = CUBRID_STMT_CREATE_PACKAGE,
+  PT_DROP_PACKAGE = CUBRID_STMT_DROP_PACKAGE,
+  PT_ALTER_PACKAGE = CUBRID_STMT_ALTER_PACKAGE,
 
   PT_DIFFERENCE = CUBRID_MAX_STMT_TYPE,	/* these enumerations must be distinct from statements */
   PT_INTERSECTION,		/* difference intersection and union are reported as CUBRID_STMT_SELECT. */
@@ -1323,7 +1336,8 @@ typedef enum
   PT_REFERENCES_PRIV,		/* for ANSI compatibility */
   PT_SELECT_PRIV,
   PT_UPDATE_PRIV,
-  PT_EXECUTE_PROCEDURE_PRIV
+  PT_EXECUTE_PROCEDURE_PRIV,
+  PT_EXECUTE_PACKAGE_PRIV
 } PT_PRIV_TYPE;
 
 
@@ -1944,6 +1958,7 @@ typedef struct pt_json_table_column_info PT_JSON_TABLE_COLUMN_INFO;
 typedef struct pt_synonym_info PT_SYNONYM_INFO;
 
 typedef struct pt_sensitivity_label_info PT_SENSITIVITY_LABEL_INFO;
+typedef struct pt_package_info PT_PACKAGE_INFO;
 
 typedef PT_NODE *(*PT_NODE_WALK_FUNCTION) (PARSER_CONTEXT * p, PT_NODE * tree, void *arg, int *continue_walk);
 
@@ -3045,6 +3060,8 @@ struct pt_name_info
 							 * a host variable after the alias resolution */
 #define PT_NAME_INFO_DBLINK_PLACEHOLDER 262144	/* the column a DBLink spec is given when the statement references none of
 						 * the remote table's columns. no name in the statement binds to it */
+#define PT_NAME_INFO_GROUP_HAVING_ALIAS 524288	/* name in group by/having/order by with the same name as an alias of
+						 * the select list. it is not looked for in the scopes of outer queries */
 
   int flag;
 #define PT_NAME_INFO_IS_FLAGED(e, f)    ((e)->info.name.flag & (int) (f))
@@ -3976,6 +3993,20 @@ struct pt_sensitivity_label_info
   unsigned or_replace:1;	/* OR REPLACE clause for CREATE SENSITIVITY LABEL ON COLUMN */
 };
 
+struct pt_package_info
+{
+  /* C: CREATE, D: DROP, A: ALTER */
+  PT_NODE *name;		/* C D A */
+  PT_NODE *block;		/* C, pl/csql code block beginning with AS/IS */
+  PT_NODE *comment;		/* C A */
+  PT_NODE *owner;		/* A, for ALTER PACKAGE name OWNER TO new_owner */
+  PT_MISC_TYPE auth_id;		/* C, PT_AUTHID_OWNER, PT_AUTHID_CALLER, or PT_MISC_DUMMY if not given */
+  unsigned or_replace:1;	/* C, OR REPLACE clause */
+  unsigned if_exists:1;		/* D, IF EXISTS clause */
+  unsigned for_body:1;		/* C D, 1 package body, 0 package spec */
+  unsigned recompile:1;		/* A, for ALTER PACKAGE name COMPILE */
+};
+
 /* Info field of the basic NODE
   If 'xyz' is the name of the field, then the structure type should be
   struct PT_XYZ_INFO xyz;
@@ -4089,6 +4120,7 @@ union pt_statement_info
   PT_KILLSTMT_INFO killstmt;
   PT_WITH_CLAUSE_INFO with_clause;
   PT_SP_BODY_INFO sp_body;
+  PT_PACKAGE_INFO pkg;
 };
 
 /*
@@ -4170,6 +4202,7 @@ struct parser_node
   int line_number;		/* the user line number originating this */
   int column_number;		/* the user column number originating this */
   int buffer_pos;		/* position in the parse buffer of the string originating this */
+  int buffer_pos_start;		/* start position in the parse buffer of the string originating this, -1 if unknown */
   int stmt_start_line;		/* the user line number where the statement starts (top-level statements only) */
   char *sql_user_text;		/* user input sql string */
   int sql_user_text_len;	/* user input sql string length (one statement) */
@@ -4223,7 +4256,6 @@ struct parser_node
     unsigned done_reduce_equality_terms:1;	/* reduce_equality_terms() is already called */
     unsigned print_in_value_for_dblink:1;	/* for select ... where in (...) to print (...) not {...} */
     unsigned do_not_use_subquery_cache:1;	/* for subquery cache re-execute */
-    unsigned for_default_func:1;	/* for DEFAULT built-in function */
     unsigned is_restored_default:1;	/* root of a DEFAULT tree copy grafted into a statement: type checking
 					 * keeps the types it was restored with */
     unsigned is_sp_default_arg:1;	/* an argument a stored procedure call left out, from its parameter's DEFAULT */
@@ -4329,15 +4361,16 @@ struct pt_static_sql_edit
  * in the text so that the columns are fixed at compile time as they are in the compiled tree */
 typedef enum
 {
-  PT_SS_STAR_ALL,		/* "*" in a select list; pos is the end of "*" */
-  PT_SS_STAR_QUALIFIED,		/* "name.*" in a select list; pos is the end of "name" */
-  PT_SS_INSERT_COLUMNS,		/* INSERT without a column list; pos is the end of the class name */
-  PT_SS_MERGE_INSERT_COLUMNS	/* INSERT of MERGE without a column list; pos is not used */
+  PT_SS_STAR_ALL,		/* "*" in a select list */
+  PT_SS_STAR_QUALIFIED,		/* "name.*" in a select list */
+  PT_SS_INSERT_COLUMNS,		/* INSERT without a column list */
+  PT_SS_MERGE_INSERT_COLUMNS	/* INSERT of MERGE without a column list */
 } PT_STATIC_SQL_STAR_KIND;
 
 /* a PL/CSQL variable of a static SQL statement replaced with a host variable (see pt_parameterize_for_static_sql ()) */
 struct pt_static_sql_host_var
 {
+  int start;			/* start of the name or the path expression in the original text, -1 if unknown */
   int end;			/* end of the name or the path expression in the original text, -1 if unknown */
   const char *label;		/* the name or the path expression, NULL if unknown */
 };
@@ -4345,10 +4378,35 @@ struct pt_static_sql_host_var
 struct pt_static_sql_star
 {
   PT_STATIC_SQL_STAR_KIND kind;
-  int pos;
+  int start;			/* the text the column list replaces: "*", or the "()" or the empty column list of INSERT */
+  int end;
+  int qualifier_start;		/* "name" of PT_SS_STAR_QUALIFIED, which qualifies the columns after the first one */
+  int qualifier_end;
   PT_NODE *columns;		/* copy of the expanded names */
   bool qualify;			/* qualify the columns with their range variables */
   PT_STATIC_SQL_STAR *next;
+};
+
+/* a part of the original text of a PL/CSQL static SQL statement, recorded by the grammar */
+typedef enum
+{
+  PT_SS_RANGE_INTO,		/* the INTO (or TO) clause of a SELECT (node), removed from the text */
+  PT_SS_RANGE_INSERT_COLUMNS,	/* the column list of an INSERT (node): "()", or empty after the class name */
+  PT_SS_RANGE_MERGE_INSERT_COLUMNS,	/* the column list of the INSERT clause of a MERGE (node), "()" or empty */
+  PT_SS_RANGE_STAR,		/* "*" of "name.*" (node is the name) */
+  PT_SS_RANGE_ORDER_BY_NAME	/* a name or a path expression in an ORDER BY expression that the grammar replaced with
+				 * the select list item it matches: the same as the name in the item ending at ref_end */
+} PT_STATIC_SQL_RANGE_KIND;
+
+typedef struct pt_static_sql_range PT_STATIC_SQL_RANGE;
+struct pt_static_sql_range
+{
+  PT_STATIC_SQL_RANGE_KIND kind;
+  const PT_NODE *node;
+  int start;
+  int end;
+  int ref_end;
+  PT_STATIC_SQL_RANGE *next;
 };
 
 /* parser->rand_execution outside any statement execution; each seeded random call evaluated there is a statement of
@@ -4496,7 +4554,7 @@ struct parser_context
   PT_STATIC_SQL_HOST_VAR *static_sql_host_vars;	/* each PL/CSQL variable replaced with a host variable */
   int static_sql_host_var_count;	/* the entries of static_sql_host_vars, at least host_var_count if it is not NULL */
   PT_STATIC_SQL_STAR *static_sql_stars;	/* column lists implied in the text */
-  char *static_sql_untranslated_text;	/* the statement printed before view translation, if the compiled tree can not be */
+  PT_STATIC_SQL_RANGE *static_sql_ranges;	/* parts of the text recorded by the grammar */
   REMOTE_COLS *dblink_remote;	/* for dblink, remote column list */
 
   HIDE_PWD_INFO hide_pwd_info;
@@ -4588,6 +4646,10 @@ struct parser_context
     unsigned print_dblink_src_as_written:1;	/* print a remote table a statement reads as
 						 * <table>@<server>, not as the derived table it is rewritten
 						 * into: the text of a trigger, which is compiled again */
+    unsigned read_blob_clob_as_external:1;	/* CBRD-28540: BLOB, CLOB and their functions are those of a version
+						 * before CBRD-26929: the grammar makes BFILE, CFILE and theirs.
+						 * loaddb sets it for a file without UNLOADDB_INTERNAL_LOB_MARK */
+    unsigned has_blob_clob_as_external:1;	/* the grammar did so in the statement being parsed */
   } flag;
 };
 
@@ -4676,7 +4738,8 @@ enum cdc_ddl_object_type
   CDC_FUNCTION,
   CDC_PROCEDURE,
   CDC_TRIGGER,
-  CDC_USER
+  CDC_USER,
+  CDC_PACKAGE
 };
 typedef enum cdc_ddl_object_type CDC_DDL_OBJECT_TYPE;
 
