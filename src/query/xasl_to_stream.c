@@ -1433,6 +1433,12 @@ xts_save_regu_variable (const REGU_VARIABLE * regu_var)
       return offset;
     }
 
+  if (!xasl_stream_check_stack ())
+    {
+      xts_Xasl_errcode = ER_MAX_RECURSION_SQL_DEPTH;
+      return ER_FAILED;
+    }
+
   size = xts_sizeof_regu_variable (regu_var);
   if (size == ER_FAILED)
     {

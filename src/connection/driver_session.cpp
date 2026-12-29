@@ -677,6 +677,7 @@ namespace cubconn
       "filter_ignore_init", "filter_ignore_errors", "tranlist_Sort_column", "tranlist_Sort_desc",
       "util_Sv_flashback_summary", "chksum_result_Table_name", "chksum_schema_Table_name",
       "chksum_result_Table_name_delimited", "chksum_schema_Table_name_delimited", "sql_log2_file",
+      "xasl_stream_check_stack()::limit",
       /* cleared at the end of each run; the map keeps its bucket array */
       "internal_lob_unload_ahead",
       "cas_log_query_plan_file(int)::plan_file_name", "qr_conn_db", "qr_conn_user", "qr_hash_db_user",

@@ -71,6 +71,7 @@ void *stx_get_struct_visited_ptr (THREAD_ENTRY *thread_p, const void *ptr);
 int stx_own_part (THREAD_ENTRY *thread_p, void *ptr, void (*free_func) (void *ptr));
 int stx_own_db_value (THREAD_ENTRY *thread_p, db_value *value);
 void stx_free_visited_ptrs (THREAD_ENTRY *thread_p, bool is_tree_built);
+bool xasl_stream_check_stack (void);
 char *stx_alloc_struct (THREAD_ENTRY *thread_p, int size);
 char *stx_copy_prog_image (THREAD_ENTRY *thread_p, const char *image, int size);
 
