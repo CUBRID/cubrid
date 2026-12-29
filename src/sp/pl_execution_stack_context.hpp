@@ -36,6 +36,7 @@
 #include "query_list.h"
 #include "query_executor.h"
 #include "mem_block.hpp"
+#include "memory_alloc.h"
 #include "packer.hpp"
 
 #if defined (SERVER_MODE)
@@ -61,6 +62,25 @@ namespace cubpl
 
   class execution_stack
   {
+    public:
+      /* on the private heap: the frame that opened the stack closes it, on the same thread */
+      static void *operator new (std::size_t size) noexcept
+      {
+	return db_private_alloc (NULL, size);
+      }
+      static void *operator new (std::size_t size, const char *, int) noexcept
+      {
+	return db_private_alloc (NULL, size);
+      }
+      static void operator delete (void *ptr) noexcept
+      {
+	db_private_free (NULL, ptr);
+      }
+      static void operator delete (void *ptr, const char *, int) noexcept
+      {
+	db_private_free (NULL, ptr);
+      }
+
     protected:
       PL_STACK_ID m_id;
       TRANID m_tid;
@@ -102,6 +122,8 @@ namespace cubpl
       /* ends the statement whose CALL deadline or query deadline passed or whose session is interrupted,
        * before serving a request of the PL server */
       int check_interrupt ();
+      /* ends the call when a statement inside it was ended for the runtime memory limit, before the routine hears of it */
+      int check_memory_limit ();
 
       execution_stack &operator= (execution_stack &&other) = delete; // Not MoveAssignable
       execution_stack &operator= (const execution_stack &copy) = delete; // Not CopyAssignable
@@ -207,6 +229,12 @@ namespace cubpl
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_CANNOT_CONNECT_PL_SERVER, 1, "connection pool");
 	    return ER_SP_CANNOT_CONNECT_PL_SERVER; // Handle the case where connection is unavailable
+	  }
+
+	int error = check_memory_limit ();
+	if (error != NO_ERROR)
+	  {
+	    return error;
 	  }
 
 	return conn->send_buffer_args (m_java_header, std::forward<Args> (args)...);

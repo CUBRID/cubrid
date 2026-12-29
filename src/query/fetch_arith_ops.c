@@ -96,6 +96,10 @@ fetch_session_read_value (ARITH_TYPE * arithptr, const DB_VALUE * name)
 	{
 	  return NO_ERROR;
 	}
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   else if (value_type == read_type)
     {
@@ -1346,14 +1350,16 @@ fetch_op_substring (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	  db_make_null (&tmp_arg3);
 	}
 
-      if (db_string_substring (arithptr->misc_operand, peek_left, &tmp_arg2, &tmp_arg3, arithptr->value) != NO_ERROR)
+      if (db_string_substring (arithptr->misc_operand, peek_left, &tmp_arg2, &tmp_arg3, arithptr->value,
+			       &arithptr->kept) != NO_ERROR)
 	{
 	  return ER_FAILED;
 	}
     }
   else
     {
-      if (db_string_substring (arithptr->misc_operand, peek_left, peek_right, peek_third, arithptr->value) != NO_ERROR)
+      if (db_string_substring (arithptr->misc_operand, peek_left, peek_right, peek_third, arithptr->value,
+			       &arithptr->kept) != NO_ERROR)
 	{
 	  return ER_FAILED;
 	}
@@ -3533,7 +3539,10 @@ fetch_op_cast (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	}
       else
 	{
-	  pr_clone_value (peek_right, arithptr->value);
+	  if (pr_clone_value (peek_right, arithptr->value) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
 	}
 
       if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (domain)))
@@ -3597,7 +3606,10 @@ fetch_op_cast_nofail (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	}
       else
 	{
-	  pr_clone_value (peek_right, arithptr->value);
+	  if (pr_clone_value (peek_right, arithptr->value) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
 	}
 
       if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (domain)))
@@ -3627,6 +3639,10 @@ fetch_op_cast_nofail (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
       /* the planned converter, as T_CAST takes it (fetch_cast_operand); a cast that fails leaves NULL */
       if (fetch_cast_operand (arithptr, 1, peek_right, arithptr->value, arith_domain, false) != DOMAIN_COMPATIBLE)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      return ER_FAILED;
+	    }
 	  PRIM_SET_NULL (arithptr->value);
 	}
     }
