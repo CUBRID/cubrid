@@ -279,7 +279,7 @@ namespace cubconn
 	case HA_SERVER_STATE_TO_BE_STANDBY:
 	  if (BOOT_NORMAL_CLIENT_TYPE (client_type))
 	    {
-	      return "the server is changing to standby mode";
+	      return "Connection rejected. The server is changing to standby mode.";
 	    }
 	  break;
 	case HA_SERVER_STATE_STANDBY:
