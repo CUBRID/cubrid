@@ -219,7 +219,7 @@ TEST_F (FoldDriverRequests, AnErrorLeavesNoChange)
   const int INCLUDE_OID = 0x01, UPDATABLE = 0x02, OID_DROP = 1, TYPE_CHAR = 2;
   const auto made = R ().csql ({"-c", "create table ev (a int primary key, b int) dont_reuse_oid; "
 				"insert into ev values (1, 10), (2, 20); create table evk (k int primary key); insert into evk values (1); "
-				"create trigger ev_u after update on ev if new.b = 7 execute insert into evk values (1); "
+				"create trigger ev_u after update on ev if obj.b = 7 execute insert into evk values (1); "
 				"create trigger ev_d after delete on ev execute insert into evk values (1)"}, "");
   ASSERT_EQ (made.status, 0) << made.output;
   driver d;
