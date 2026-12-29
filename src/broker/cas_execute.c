@@ -7592,7 +7592,7 @@ fetch_class (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char fe
 
   memset (&dummy_obj, 0, sizeof (T_OBJECT));
 
-  if (num_result < cursor_pos)
+  if (cursor_pos < 1 || num_result < cursor_pos)
     {
       return ERROR_INFO_SET (CAS_ER_NO_MORE_DATA, CAS_ERROR_INDICATOR);
     }
@@ -8394,7 +8394,7 @@ fetch_privilege (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
 
   memset (&dummy_obj, 0, sizeof (T_OBJECT));
 
-  if (num_result < cursor_pos)
+  if (cursor_pos < 1 || num_result < cursor_pos)
     {
       return ERROR_INFO_SET (CAS_ER_NO_MORE_DATA, CAS_ERROR_INDICATOR);
     }

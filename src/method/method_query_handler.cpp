@@ -459,8 +459,9 @@ namespace cubmethod
 
     int stmt_type;
     DB_QUERY_RESULT *qres = (DB_QUERY_RESULT *) m_query_result.result;
-    if (qres == NULL)
+    if (qres == NULL || m_query_result.stmt_type != CUBRID_STMT_INSERT)
       {
+	/* only the result of an INSERT holds the objects whose keys these are */
 	// TODO: proper error code
 	m_error_ctx.set_error (METHOD_CALLBACK_ER_INTERNAL, NULL, __FILE__, __LINE__);
 	error = ER_FAILED;
