@@ -113,6 +113,8 @@ public class MemoryJavaCompiler {
                 }
             }
 
+            assert (code.getClassName() != null);
+
             return new CompiledCodeSet(fileManager.getCodeList());
         } finally {
             // Release the javac file manager and its compilation resources (name

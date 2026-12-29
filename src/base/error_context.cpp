@@ -203,7 +203,20 @@ namespace cuberr
       }
     clear_message_area ();
 
-    msg_area = new char[new_size];
+    char *new_area = NULL;
+    try
+      {
+	new_area = new char[new_size];
+      }
+    catch (const std::bad_alloc &)
+      {
+	// the operator new of the server returns NULL instead
+      }
+    if (new_area == NULL)
+      {
+	return;
+      }
+    msg_area = new_area;
     msg_area_size = new_size;
 
     ERMSG_LOG ("after_resize", *this);
