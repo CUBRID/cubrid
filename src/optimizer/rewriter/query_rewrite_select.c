@@ -8360,6 +8360,14 @@ qo_remove_unobservable_derived_order_by (PARSER_CONTEXT * parser, PT_NODE * sele
 	  continue;
 	}
 
+      /* it hands over at most one row, and an aggregate function only in the ORDER BY has to stay in the query text:
+       * the text is the key of the plan cache */
+      if (derived->node_type == PT_SELECT && derived->info.query.q.select.group_by == NULL
+	  && pt_has_aggregate (parser, derived))
+	{
+	  continue;
+	}
+
       pt_try_remove_order_by (parser, derived);
       if (derived->info.query.order_by != NULL)
 	{
