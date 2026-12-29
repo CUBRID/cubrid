@@ -14935,6 +14935,27 @@ pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name)
 }
 
 /*
+ * pt_dblink_get_remote_col_name () - name of a DBLink column as the remote reports it
+ *   return: the remote column name, or NULL if not found
+ *   remote_col_list(in): PT_DBLINK_INFO.remote_col_list (S_REMOTE_TBL_COLS *)
+ *   col_name(in): bare remote column name
+ */
+const char *
+pt_dblink_get_remote_col_name (void *remote_col_list, const char *col_name)
+{
+  S_REMOTE_TBL_COLS *cols = (S_REMOTE_TBL_COLS *) remote_col_list;
+  int i;
+
+  if (cols == NULL || col_name == NULL)
+    {
+      return NULL;
+    }
+
+  i = cols->find_col (col_name);
+  return (i < 0) ? NULL : cols->get_name (i);
+}
+
+/*
  * pt_dblink_is_remote_col_name () - whether a DBLink column has the same name at the remote
  *   return: true if col_name names the same column at the remote; always true for tbl@server
  *   dblink(in): PT_DBLINK_TABLE node

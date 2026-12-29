@@ -7139,7 +7139,9 @@ mq_dblink_build_rewritten_base_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di
  *
  * TODO: Column name is appended unquoted.  Quoting makes identifiers case-sensitive, but
  *       unquoted identifiers are normalized differently by DB (Oracle: uppercase, CUBRID/PostgreSQL:
- *       lowercase).  Remote DB type is unknown at XASL generation, so proper quoting is deferred. */
+ *       lowercase).  Remote DB type is unknown at XASL generation, so proper quoting is deferred.
+ *       Until then mq_dblink_is_bare_col_name () keeps a key that needs quotes from being
+ *       pushed. */
 static bool
 mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
 {
@@ -7336,6 +7338,59 @@ mq_dblink_mark_pushed_corr_eq (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
 }
 
 /*
+ * mq_dblink_is_bare_col_name () - whether the correlated key can be sent with its name bare
+ *   return: true if "<col> = ?" names the key at the remote
+ *   dinfo(in): DBLink info of the spec
+ *   col_name(in): the key's column name
+ *
+ * Note: mq_dblink_append_corr_pred_sql () appends the name without quotes.
+ *   A reserved word or a name that is not a plain identifier then fails to parse at the remote.
+ *   Some keywords that pt_is_reserved_word () lets through do not read as a column either.
+ *   DBTIMEZONE and SESSIONTIMEZONE read as functions, which gives a wrong result without an error.
+ *   FORCE and RLIKE are missing from the identifiers of the grammar.
+ *   HISTOGRAM and BUCKETS are tokens of the lexer missing from the keyword table.
+ *   A remote name in mixed case is a quoted name there, so the bare name may find no column.
+ *   Such a key is compared locally, as with DBLINK_NO_PUSH_DOWN_SUBQ.
+ *   Only the reserved words of CUBRID are known here, not those of another remote DB.
+ *   A remote name quoted in one case, where the remote folds a bare name to the other, still
+ *   passes: "id" on Oracle, "ID" on PostgreSQL.
+ */
+static bool
+mq_dblink_is_bare_col_name (PT_DBLINK_INFO * dinfo, const char *col_name)
+{
+  static const char *const not_column_names[] = {
+    "dbtimezone", "sessiontimezone", "force", "rlike", "histogram", "buckets"
+  };
+  const char *remote_name, *p;
+  bool has_upper = false, has_lower = false;
+
+  if (pt_is_reserved_word (col_name) || !lang_check_identifier (col_name, strlen (col_name)))
+    {
+      return false;
+    }
+  for (size_t i = 0; i < sizeof (not_column_names) / sizeof (not_column_names[0]); i++)
+    {
+      if (strcasecmp (col_name, not_column_names[i]) == 0)
+	{
+	  return false;
+	}
+    }
+
+  remote_name = pt_dblink_get_remote_col_name (dinfo->remote_col_list, col_name);
+  if (remote_name == NULL)
+    {
+      return false;
+    }
+  for (p = remote_name; *p != '\0'; p++)
+    {
+      has_upper = has_upper || (*p >= 'A' && *p <= 'Z');
+      has_lower = has_lower || (*p >= 'a' && *p <= 'z');
+    }
+
+  return !(has_upper && has_lower);
+}
+
+/*
  * mq_dblink_push_corr_key () - push the correlated key of each DBLink spec of a SELECT
  *   parser(in): parser context
  *   select_node(in/out): the SELECT about to be planned
@@ -7392,7 +7447,8 @@ mq_dblink_push_corr_key (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	}
 
       corr_col = mq_dblink_extract_col_name (parser, remote_expr);
-      if (corr_col == NULL || !pt_dblink_is_remote_col_name (dblink_table, corr_col))
+      if (corr_col == NULL || !pt_dblink_is_remote_col_name (dblink_table, corr_col)
+	  || !mq_dblink_is_bare_col_name (dinfo, corr_col))
 	{
 	  continue;
 	}
