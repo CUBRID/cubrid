@@ -976,7 +976,7 @@ la_session_is_interrupted (void)
 {
   bool continue_checking;
 
-  return css_ha_group_current () == NULL
+  return css_ha_group_current () == NULL && log_Gl.trantable.area != NULL
     && logtb_is_interrupted (thread_get_thread_entry_info (), false, &continue_checking);
 }
 
