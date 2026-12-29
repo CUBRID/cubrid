@@ -141,9 +141,9 @@ CHKSUM_TLS char chksum_result_Table_name[SM_MAX_IDENTIFIER_LENGTH];
 CHKSUM_TLS char chksum_schema_Table_name[SM_MAX_IDENTIFIER_LENGTH];
 
 /* "<owner>.[<table>]" form of the two names above, for use in generated SQL text; set once in
- * checksumdb() right after chksum_result_Table_name/chksum_schema_Table_name are finalized. */
-static char chksum_result_Table_name_delimited[SM_MAX_IDENTIFIER_LENGTH + 3];
-static char chksum_schema_Table_name_delimited[SM_MAX_IDENTIFIER_LENGTH + 3];
+ * chksum_server_request() right after chksum_result_Table_name/chksum_schema_Table_name are finalized. */
+static CHKSUM_TLS char chksum_result_Table_name_delimited[SM_MAX_IDENTIFIER_LENGTH + 3];
+static CHKSUM_TLS char chksum_schema_Table_name_delimited[SM_MAX_IDENTIFIER_LENGTH + 3];
 
 static int chksum_drop_and_create_checksum_table (void);
 static int chksum_init_checksum_tables (bool resume);
@@ -2518,7 +2518,7 @@ chksum_server_request (const int *iv, const char *const *sv, FILE * out, FILE * 
   dynamic_array *list = NULL;
   char table_in_list[SM_MAX_IDENTIFIER_LENGTH];
   HA_SERVER_STATE ha_state;
-  const char *tables, *end;
+  const char *tables, *end, *table_only;
   int error = NO_ERROR;
 
   chksum_Sv_stdout = std;
@@ -2542,6 +2542,14 @@ chksum_server_request (const int *iv, const char *const *sv, FILE * out, FILE * 
       error = ER_FAILED;
       goto end;
     }
+
+  /* the owner is dba (checked by the tool), so only the table part can hold a character that needs delimiting */
+  table_only = sm_remove_qualifier_name (chksum_result_Table_name);
+  snprintf (chksum_result_Table_name_delimited, sizeof (chksum_result_Table_name_delimited), "%.*s[%s]",
+	    (int) (table_only - chksum_result_Table_name), chksum_result_Table_name, table_only);
+  table_only = sm_remove_qualifier_name (chksum_schema_Table_name);
+  snprintf (chksum_schema_Table_name_delimited, sizeof (chksum_schema_Table_name_delimited), "%.*s[%s]",
+	    (int) (table_only - chksum_schema_Table_name), chksum_schema_Table_name, table_only);
 
   if (iv[7] != 0)
     {
