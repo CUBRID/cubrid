@@ -2217,7 +2217,13 @@ sm_downcase_name (const char *name, char *buf, int buf_size)
       return NULL;
     }
 
-  assert (intl_identifier_lower_string_size (name) < buf_size);
+  /* a name read from the catalog or given by a client may be longer than any identifier; it names nothing */
+  if (intl_identifier_lower_string_size (name) >= buf_size)
+    {
+      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      buf[0] = '\0';
+      return NULL;
+    }
   intl_identifier_lower (name, buf);
 
   return buf;
@@ -2255,9 +2261,6 @@ sm_user_specified_name (const char *name, char *buf, int buf_size)
   /* If the name is already a user-specified name or a system class name, do not recreate it. */
   if (dot != NULL)
     {
-      assert (STATIC_CAST (int, dot - name) < SM_MAX_USER_LENGTH);
-      assert (strlen (dot + 1) < SM_MAX_IDENTIFIER_LENGTH - SM_MAX_USER_LENGTH);
-
       /*
        * e.g.   name: user_name.object_name
        *      return: user_name.object_name
@@ -2269,8 +2272,6 @@ sm_user_specified_name (const char *name, char *buf, int buf_size)
    * In this case, return only the object name without raising an error. And expect that the object is not found */
   if (strlen (name) >= SM_MAX_IDENTIFIER_LENGTH - SM_MAX_USER_LENGTH)
     {
-      assert (strlen (name) < SM_MAX_IDENTIFIER_LENGTH);
-
       /*
        * e.g.   name: object_name (exceeds)
        *      return: object_name (exceeds)
@@ -2346,9 +2347,6 @@ sm_user_specified_name_for_serial (const char *name, char *buf, int buf_size)
        * even if the exception rule is used. */
       assert (strchr (dot + 1, '.') == NULL);
 
-      assert (STATIC_CAST (int, dot - name) < SM_MAX_USER_LENGTH);
-      assert (strlen (dot + 1) < DB_MAX_SERIAL_NAME_LENGTH);
-
       /*
        * e.g.   name: user_name.object_name
        *      return: user_name.object_name
@@ -2360,8 +2358,6 @@ sm_user_specified_name_for_serial (const char *name, char *buf, int buf_size)
    * In this case, return only the object name without raising an error. And expect that the object is not found */
   if (strlen (name) >= DB_MAX_SERIAL_NAME_LENGTH)
     {
-      assert (strlen (name) < SM_MAX_IDENTIFIER_LENGTH);
-
       /*
        * e.g.   name: object_name (exceeds)
        *      return: object_name (exceeds)
@@ -5586,7 +5582,10 @@ sm_find_class_with_purpose (const char *name, bool for_update)
       return NULL;
     }
 
-  sm_user_specified_name (name, realname, SM_MAX_IDENTIFIER_LENGTH);
+  if (sm_user_specified_name (name, realname, SM_MAX_IDENTIFIER_LENGTH) == NULL)
+    {
+      return NULL;
+    }
 
   class_mop = locator_find_class_with_purpose (realname, for_update);
   if (class_mop)
@@ -5657,7 +5656,10 @@ sm_find_synonym (const char *name)
       return NULL;
     }
 
-  sm_user_specified_name (name, realname, SM_MAX_IDENTIFIER_LENGTH);
+  if (sm_user_specified_name (name, realname, SM_MAX_IDENTIFIER_LENGTH) == NULL)
+    {
+      return NULL;
+    }
   db_make_string (&value, realname);
 
   AU_SAVE_AND_DISABLE (save);

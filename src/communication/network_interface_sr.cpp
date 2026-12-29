@@ -324,7 +324,9 @@ server_ping_with_handshake (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   const char *server_release = rel_release_string ();
   int reply_size, strlen1, strlen2;
 
-  if (reqlen > 0)
+  /* the release string, when the request holds all of it */
+  if (reqlen > OR_INT_SIZE && OR_GET_INT (request) > 0 && OR_GET_INT (request) <= reqlen - OR_INT_SIZE
+      && request[OR_INT_SIZE + OR_GET_INT (request) - 1] == '\0')
     {
       (void) or_unpack_string_nocopy (request, &client_release);
     }

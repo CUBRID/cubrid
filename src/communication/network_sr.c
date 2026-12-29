@@ -204,6 +204,24 @@ net_server_request_begin (THREAD_ENTRY * thread_p, int request)
 }
 
 /*
+ * net_server_end_refused_conn () - A client of the request protocol got its error: its connection ends
+ *
+ * Note: The end of the task (css_server_task::execute ()) asks for the close, which waits until the error is sent.
+ */
+static void
+net_server_end_refused_conn (THREAD_ENTRY * thread_p)
+{
+  CSS_CONN_ENTRY *conn = thread_p->conn_entry;
+
+  rmutex_lock (thread_p, &conn->rmutex);
+  if (conn->status == CONN_OPEN)
+    {
+      conn->status = CONN_CLOSING;
+    }
+  rmutex_unlock (thread_p, &conn->rmutex);
+}
+
+/*
  * net_server_request () - The main server request dispatch handler
  *   return: error status
  *   thrd(in): this thread handle
@@ -247,12 +265,14 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
   if (request == NET_SERVER_PING_WITH_HANDSHAKE)
     {
       status = server_ping_with_handshake (thread_p, rid, buffer, size);
+      net_server_end_refused_conn (thread_p);
       goto end;
     }
 
   /* every other request of the protocol runs on a fold session */
   er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_NET_UNKNOWN_SERVER_REQ, 0);
   return_error_to_client (thread_p, rid);
+  net_server_end_refused_conn (thread_p);
 
 end:
   logtb_exec_end (thread_p);
