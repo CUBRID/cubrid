@@ -3555,7 +3555,9 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
   qexec_final_close_dblink_specs (xasl);
 
   /* clear the body node */
-  /* not clear aptr nodes has px_executor; it will be cleared by other threads. */
+  /* An aptr with a px_executor that ran as a job is not cleared here: the thread of the job cleared it. Having a
+   * px_executor is not enough: when this block has none (e.g. a single aptr) the aptr ran inline on this thread, and
+   * what it allocated from the private heap of this thread must be freed here, not by the main thread later. */
   if (xasl->aptr_list)
     {
       for (XASL_NODE * aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
@@ -3565,7 +3567,7 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
 	      XASL_SET_FLAG (aptr, decache_clone_flag);
 	      pg_cnt += qexec_clear_xasl_for_parallel_aptr (thread_p, aptr, is_final);
 	    }
-	  else if (aptr->px_executor == NULL || aptr->type == HASHBUILD_PROC)
+	  else if (aptr->px_executor == NULL || !aptr->is_px_job)
 	    {
 	      XASL_SET_FLAG (aptr, decache_clone_flag);
 	      pg_cnt += qexec_clear_xasl_for_parallel_aptr (thread_p, aptr, is_final);
@@ -28590,7 +28592,8 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		      if (xasl->px_executor && !XASL_IS_FLAGED (xptr2, XASL_NO_PARALLEL_SUBQUERY)
 			  && xptr2->type != HASHBUILD_PROC)
 			{
-			  if (!xasl->px_executor->add_job (thread_p, xptr2, xasl_state))
+			  xptr2->is_px_job = xasl->px_executor->add_job (thread_p, xptr2, xasl_state);
+			  if (!xptr2->is_px_job)
 			    {
 			      if (qexec_execute_mainblock (thread_p, xptr2, xasl_state, NULL) != NO_ERROR)
 				{
@@ -29535,6 +29538,14 @@ exit_on_error:
     {
       qmgr_set_query_error (thread_p, xasl_state->query_id);
     }
+#if !defined(WINDOWS)
+  if (xasl->px_executor != NULL)
+    {
+      /* run_jobs () did not wait for the jobs of this block. A clear of this block (one run inline is cleared with
+       * its aptrs) must not reach a subquery a worker still runs. */
+      xasl->px_executor->end_jobs_on_error (thread_p);
+    }
+#endif
 #endif
 
   if (selupd_transient_scope)

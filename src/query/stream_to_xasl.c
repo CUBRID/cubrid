@@ -303,6 +303,7 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   xasl->n_read_oid_list = 0;
   xasl->read_class_oid_list = NULL;
   xasl->px_executor = NULL;
+  xasl->is_px_job = false;
   xasl->memoize_storage = NULL;
   xasl->nl_batch = NULL;
   xasl->nl_state = 0;
@@ -3250,6 +3251,7 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->analytic_stats = NULL;
   xasl->max_iterations = -1;
   xasl->px_executor = NULL;
+  xasl->is_px_job = false;
   xasl->memoize_storage = NULL;
   xasl->nl_batch = NULL;
   xasl->nl_state = 0;
