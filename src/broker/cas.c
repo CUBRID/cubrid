@@ -1051,7 +1051,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
   void **argv = NULL;
   int err_code;
 
-  int con_status_to_restore, old_con_status;
+  int con_status_to_restore, old_con_status, con_status_before;
   T_SERVER_FUNC server_fn;
   FN_RETURN fn_ret = FN_KEEP_CONN;
   bool func_code_unknown;
@@ -1277,8 +1277,11 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	}
     }
 
-  ux_stream_note_status_before (is_first_request ? CON_STATUS_OUT_TRAN
-				: (con_status_before_check_cas != -1 ? con_status_before_check_cas : old_con_status));
+  con_status_before = (is_first_request ? CON_STATUS_OUT_TRAN
+		       : (con_status_before_check_cas != -1 ? con_status_before_check_cas : old_con_status));
+  ux_stream_note_status_before (con_status_before);
+  ux_note_tran_request (con_status_before, func_code == CAS_FC_FETCH || func_code == CAS_FC_NEXT_RESULT
+			|| func_code == CAS_FC_CHECK_CAS || FUNC_NEEDS_RESTORING_CON_STATUS (func_code));
 
   con_status_to_restore = -1;
 

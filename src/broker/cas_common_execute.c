@@ -428,6 +428,34 @@ update_error_query_count (T_APPL_SERVER_INFO * as_info_p, const T_ERROR_INFO * e
     }
 }
 
+/* The transaction has only read results of transactions that ended before it. */
+static bool tran_Reads_ended_results_only = false;
+
+/*
+ * ux_note_tran_request () - Note a request before it runs, to know whether its transaction only reads the results
+ *                           of ended transactions
+ *   return                  :
+ *   con_status_before (in)  : con_status before the request
+ *   reads_result_only (in)  : the request reads a result, or does nothing in the transaction
+ *
+ * Note: Every request puts the CAS in a transaction, a fetch from a result that outlived its own transaction too.
+ *       con_status alone cannot tell that transaction from one with work of the client: a large result takes many
+ *       fetches, and all but the first find the CAS in the transaction the first one started.
+ */
+void
+ux_note_tran_request (int con_status_before, bool reads_result_only)
+{
+  if (con_status_before == CON_STATUS_OUT_TRAN)
+    {
+      tran_Reads_ended_results_only = true;
+    }
+
+  if (!reads_result_only)
+    {
+      tran_Reads_ended_results_only = false;
+    }
+}
+
 bool
 check_auto_commit_after_getting_result (T_SRV_HANDLE * srv_handle)
 {
@@ -441,8 +469,12 @@ check_auto_commit_after_getting_result (T_SRV_HANDLE * srv_handle)
    * The is_from_current_transaction flag indicates that the deferred commit belongs to this statement. 
    * Clearing this flag via hm_srv_handle_end_transaction_all () upon transaction completion prevents 
    * the commit from being re-triggered on subsequent fetches using the same handle.
+   *
+   * A transaction that has only read the results of ended transactions holds no work of the client, so it is
+   * committed too: left open, it would keep the CAS from other clients until the statement is closed.
    */
-  if (srv_handle->auto_commit_mode == TRUE && srv_handle->is_from_current_transaction
+  if (srv_handle->auto_commit_mode == TRUE
+      && (srv_handle->is_from_current_transaction || tran_Reads_ended_results_only)
       && srv_handle->cur_result_index == srv_handle->num_q_result
       && srv_handle->forward_only_cursor == TRUE && srv_handle->is_updatable == FALSE)
     {
