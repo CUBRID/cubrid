@@ -2061,6 +2061,10 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
   DB_VALUE **src;
   int unhide1, unhide2;
   int server_info_bits;
+  /* a trigger that fires itself uses the parser of the firing around it, which reads its own clock after this one */
+  const DB_VALUE save_sys_datetime = parser->sys_datetime;
+  const DB_VALUE save_sys_epochtime = parser->sys_epochtime;
+  const DB_VALUE save_local_transaction_id = parser->local_transaction_id;
 
   assert (parser != NULL && trigger_stmt != NULL && trigger_stmt->node_type == PT_SCOPE);
 
@@ -2199,15 +2203,9 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
     }
 
   /* reset the parser values */
-  if (trigger_stmt->flag.si_datetime)
-    {
-      db_make_null (&parser->sys_datetime);
-      db_make_null (&parser->sys_epochtime);
-    }
-  if (trigger_stmt->flag.si_tran_id)
-    {
-      db_make_null (&parser->local_transaction_id);
-    }
+  parser->sys_datetime = save_sys_datetime;
+  parser->sys_epochtime = save_sys_epochtime;
+  parser->local_transaction_id = save_local_transaction_id;
 
   parser_free_tree (parser, tmp_trigger);
 

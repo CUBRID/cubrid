@@ -12922,15 +12922,9 @@ mq_reset_spec_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int 
 
 	  if (select != NULL && select->node_type == PT_SELECT)
 	    {
-	      PT_NODE *assignments = node->info.insert.odku_assignments;
-
-	      spec = select->info.query.q.select.from;
-	      for (; spec; spec = spec->next)
+	      for (spec = select->info.query.q.select.from; spec; spec = spec->next)
 		{
-		  for (; assignments; assignments = assignments->next)
-		    {
-		      parser_walk_tree (parser, assignments, mq_reset_all_ids, spec, NULL, NULL);
-		    }
+		  parser_walk_tree (parser, node->info.insert.odku_assignments, mq_reset_all_ids, spec, NULL, NULL);
 		}
 	    }
 	}
