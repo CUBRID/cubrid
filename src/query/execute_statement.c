@@ -15487,6 +15487,16 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 	      i++;
 	    }
 
+	  /* the semantic check made each row as long as the attribute list; a shorter or longer list here would store the
+	   * values in the wrong columns */
+	  if (attr != NULL || vc != NULL)
+	    {
+	      PT_ERRORmf2 (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_ATT_CNT_VAL_CNT_NE, degree,
+			   pt_length_of_list (value_list->info.node_list.list));
+	      error = ER_PT_EXECUTE;
+	      goto cleanup;
+	    }
+
 	  error = do_evaluate_row_default_expr_for_otemplate (parser, *otemplate, &cdt_eval);
 	  if (error != NO_ERROR)
 	    {
@@ -23668,6 +23678,10 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 
 	  if (PT_IS_INSERT_VALUE_NODE (val))
 	    {
+	      /* the node stays in the list; when the first evaluation failed halfway, the nodes after it are not replaced
+	       * yet and must be linked behind it */
+	      prev = val;
+
 	      /* this is not the first evaluation */
 	      if (val->info.insert_value.is_evaluated)
 		{
