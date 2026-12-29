@@ -201,10 +201,8 @@ static void remove_class_object (MOP class_mop, MOP obj);
 static int mark_instance_deleted (MOP op, void *args);
 static void ws_clear_internal (bool clear_vmop_keys);
 static bool ws_defer_free (MOBJ obj, SM_CLASS * class_, unsigned int request_no);
-static void ws_free_deferred_instances (SM_CLASS * class_);
 static void ws_free_instance_memory (MOP mop);
 static void ws_free_class_memory (MOP mop);
-static void ws_free_deferred_objects (void);
 #if defined (CUBRID_DEBUG)
 static void ws_print_oid (OID * oid);
 static int ws_describe_mop (MOP mop, void *args);
