@@ -1367,21 +1367,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
     case S_CMD_CLR_HISTO:
     case S_CMD_DUMP_HISTO:
     case S_CMD_DUMP_CLR_HISTO:
-      /* histo_is_supported () of the client library: the histogram is the server's */
-      if (!prm_get_bool_value (PRM_ID_ENABLE_HISTO))
-	{
-	  if (cmd_no == S_CMD_HISTO)
-	    {
-	      fprintf (csql_Output_fp, "Histogram is possible when the csql started with "
-		       "`communication_histogram=yes'\n");
-	    }
-	  else
-	    {
-	      fprintf (csql_Output_fp, "Histogram on execution statistics is only allowed for the csql started "
-		       "with `communication_histogram=yes'\n");
-	    }
-	  return DO_CMD_SUCCESS;
-	}
+      /* the histogram is the server's, which reads communication_histogram of the session: csql's own at the connect */
       {
 	int wire_rc = csql_wire_session_cmd (csql_arg, line_read);
 	if (wire_rc < 0)

@@ -269,13 +269,13 @@ TEST (FoldCdc, TakeoverEndsOldOwner)
 {
   consumer old;
   ASSERT_EQ (old.ask ('c'), CUBRID_LOG_SUCCESS);
-  ASSERT_EQ (old.ask ('f'), CUBRID_LOG_SUCCESS);
+  ASSERT_GE (old.ask ('f'), 0);
 
   EXPECT_EQ (cubrid_log_set_extraction_timeout (2), CUBRID_LOG_SUCCESS);
   ASSERT_EQ (connect_as ("dba", ""), CUBRID_LOG_SUCCESS);
   uint64_t lsa = 0;
   time_t now = time (nullptr);
-  EXPECT_EQ (cubrid_log_find_lsa (&now, &lsa), CUBRID_LOG_SUCCESS);
+  EXPECT_GE (cubrid_log_find_lsa (&now, &lsa), 0);
 
   EXPECT_EQ (old.ask ('x'), CUBRID_LOG_FAILED_CONNECT);
   EXPECT_EQ (old.ask ('z'), CUBRID_LOG_FAILED_DISCONNECT);
@@ -297,7 +297,7 @@ TEST (FoldCdc, KilledConsumerReconnects)
 {
   consumer killed;
   ASSERT_EQ (killed.ask ('c'), CUBRID_LOG_SUCCESS);
-  ASSERT_EQ (killed.ask ('f'), CUBRID_LOG_SUCCESS);
+  ASSERT_GE (killed.ask ('f'), 0);
   const time_t t0 = time (nullptr) - 1;
   killed.kill9 ();
 
@@ -311,6 +311,93 @@ TEST (FoldCdc, KilledConsumerReconnects)
       insert_seen = insert_seen || line == "DML 0 DBA";
     }
   EXPECT_TRUE (insert_seen) << all;
+}
+
+// A time outside the log's own gives the oldest or the latest position, and the API tells so (CBRD-29216).
+TEST (FoldCdc, FindLsaTellsAnAdjustedPosition)
+{
+  sql ("create table cdca (a int); insert into cdca values (1);");
+  std::this_thread::sleep_for (std::chrono::seconds (2));
+  const time_t covered = time (nullptr);
+  std::this_thread::sleep_for (std::chrono::seconds (2));
+  sql ("insert into cdca values (2);");
+
+  const auto find = [] (time_t t)
+  {
+    uint64_t lsa = 0;
+    EXPECT_EQ (connect_as ("dba", ""), CUBRID_LOG_SUCCESS);
+    const int rc = cubrid_log_find_lsa (&t, &lsa);
+    EXPECT_NE (lsa, (uint64_t) 0);
+    EXPECT_EQ (cubrid_log_finalize (), CUBRID_LOG_SUCCESS);
+    return rc;
+  };
+  EXPECT_EQ (find (covered), CUBRID_LOG_SUCCESS);
+  EXPECT_EQ (find (1), CUBRID_LOG_SUCCESS_WITH_ADJUSTED_LSA);
+  EXPECT_EQ (find (time (nullptr) + 3600), CUBRID_LOG_SUCCESS_WITH_ADJUSTED_LSA);
+}
+
+// The values of LOB columns, which the server sends in pieces, come out whole: longer than a piece, short and empty
+// ones, and a BLOB whose bits no hexadecimal literal holds (CBRD-27764).
+TEST (FoldCdc, ExtractsLobValues)
+{
+  sql ("create table cdcl (a int primary key, c clob, b blob);");
+  std::this_thread::sleep_for (std::chrono::seconds (2));
+  const time_t t0 = time (nullptr);
+  std::this_thread::sleep_for (std::chrono::seconds (2));
+  sql ("insert into cdcl values (1, char_to_clob (repeat ('abcdefgh', 50000)), bit_to_blob (X'0123456789abcdef'));"
+       "insert into cdcl values (2, char_to_clob (''), bit_to_blob (B'101'));");
+
+  std::string big;
+  for (int i = 0; i < 50000; i++)
+    {
+      big += "abcdefgh";
+    }
+  const std::vector<std::vector<std::string>> expected =
+  {
+    {big, "X'0123456789abcdef'"}, {"", "B'101'"}
+  };
+
+  uint64_t lsa = 0;
+  time_t from = t0;
+  size_t rows = 0;
+  EXPECT_EQ (cubrid_log_set_extraction_timeout (3), CUBRID_LOG_SUCCESS);
+  ASSERT_EQ (connect_as ("dba", ""), CUBRID_LOG_SUCCESS);
+  ASSERT_GE (cubrid_log_find_lsa (&from, &lsa), 0);
+  for (int round = 0; round < 40 && rows < expected.size (); round++)
+    {
+      CUBRID_LOG_ITEM *items = nullptr;
+      int count = 0;
+      const int rc = cubrid_log_extract (&lsa, &items, &count);
+      if (rc == CUBRID_LOG_EXTRACTION_TIMEOUT)
+	{
+	  continue;
+	}
+      ASSERT_GE (rc, 0);
+      for (CUBRID_LOG_ITEM *it = items; it != nullptr && rows < expected.size (); it = it->next)
+	{
+	  if (it->data_item_type != 1)
+	    {
+	      continue;
+	    }
+	  const DML &dml = it->data_item.dml;
+	  ASSERT_EQ (dml.num_changed_column, 3);
+	  for (int i = 1; i < 3; i++)
+	    {
+	      uint64_t length = 0;
+	      ASSERT_EQ (cubrid_log_get_column_data_length (it, 0, i, &length), CUBRID_LOG_SUCCESS);
+	      ASSERT_EQ ((uint64_t) dml.changed_column_data_len[i], length);
+	      EXPECT_TRUE (std::string (dml.changed_column_data[i], length) == expected[rows][i - 1])
+		  << "row " << rows << " column " << i << " length " << length;
+	    }
+	  rows++;
+	}
+      if (items != nullptr)
+	{
+	  EXPECT_EQ (cubrid_log_clear_log_item (items), CUBRID_LOG_SUCCESS);
+	}
+    }
+  EXPECT_EQ (rows, expected.size ());
+  EXPECT_EQ (cubrid_log_finalize (), CUBRID_LOG_SUCCESS);
 }
 
 int
@@ -329,7 +416,7 @@ TEST (FoldCdcSeats, ConsumerHoldsNoSeat)
 {
   consumer running;
   ASSERT_EQ (running.ask ('c'), CUBRID_LOG_SUCCESS);
-  ASSERT_EQ (running.ask ('f'), CUBRID_LOG_SUCCESS);
+  ASSERT_GE (running.ask ('f'), 0);
 
   std::vector<pid_t> sleepers;
   for (int i = 0; i < 10; i++)

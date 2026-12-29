@@ -841,6 +841,14 @@ namespace cubconn
     int
     registry_histogram_command (histogram_command command, const char *argument, FILE *out)
     {
+      if (!prm_get_bool_value (PRM_ID_ENABLE_HISTO))
+	{
+	  fprintf (out, command == histogram_command::control
+		   ? "Histogram is possible when the csql started with `communication_histogram=yes'\n"
+		   : "Histogram on execution statistics is only allowed for the csql started with "
+		   "`communication_histogram=yes'\n");
+	  return NO_ERROR;
+	}
       if (!au_is_dba_group_member (Au_user))
 	{
 	  /* as the csql process answered: only turning it on is refused, and it is off for every other command */
