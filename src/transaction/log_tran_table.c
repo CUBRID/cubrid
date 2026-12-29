@@ -7336,6 +7336,12 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
 	  target_trid = slam_trid;
 	  logtb_slam_transaction (thread_p, kill_tran_index, LOGTB_SLAM_WAIT_SECONDS);
 	  signaled = true;
+	  if (kill_tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+	    {
+	      /* the session that asks ends after this request: there is nothing to wait for */
+	      killed = true;
+	      break;
+	    }
 	}
       else
 	{
