@@ -24452,8 +24452,12 @@ do_find_class_by_query (const char *name, char *buf, int buf_size)
 
   if (!DB_IS_NULL (&value))
     {
-      assert (strlen (db_get_string (&value)) < buf_size);
-      strncpy (buf, db_get_string (&value), buf_size);
+      if (strlen (db_get_string (&value)) >= buf_size)
+	{
+	  ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+	  goto end;
+	}
+      strcpy (buf, db_get_string (&value));
     }
   else
     {
@@ -24565,8 +24569,12 @@ do_find_serial_by_query (const char *name, char *buf, int buf_size)
 
   if (!DB_IS_NULL (&value))
     {
-      assert (strlen (db_get_string (&value)) < buf_size);
-      strncpy (buf, db_get_string (&value), buf_size);
+      if (strlen (db_get_string (&value)) >= buf_size)
+	{
+	  ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+	  goto end;
+	}
+      strcpy (buf, db_get_string (&value));
     }
   else
     {
@@ -24670,8 +24678,12 @@ do_find_trigger_by_query (const char *name, char *buf, int buf_size)
 
   if (!DB_IS_NULL (&value))
     {
-      assert (strlen (db_get_string (&value)) < buf_size);
-      strncpy (buf, db_get_string (&value), buf_size);
+      if (strlen (db_get_string (&value)) >= buf_size)
+	{
+	  ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+	  goto end;
+	}
+      strcpy (buf, db_get_string (&value));
     }
   else
     {
@@ -24756,7 +24768,11 @@ do_find_synonym_by_query (const char *name, char *buf, int buf_size)
 
   if (!DB_IS_NULL (&value))
     {
-      assert (strlen (db_get_string (&value)) < buf_size);
+      if (strlen (db_get_string (&value)) >= buf_size)
+	{
+	  ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+	  goto end;
+	}
       strcpy (buf, db_get_string (&value));
     }
   else
@@ -24862,7 +24878,11 @@ do_find_stored_procedure_by_query (const char *name, char *buf, int buf_size)
 
   if (!DB_IS_NULL (&value))
     {
-      assert (strlen (db_get_string (&value)) < buf_size);
+      if (strlen (db_get_string (&value)) >= buf_size)
+	{
+	  ERROR_SET_ERROR (error, ER_SM_INVALID_ARGUMENTS);
+	  goto end;
+	}
       strcpy (buf, db_get_string (&value));
     }
   else

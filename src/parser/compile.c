@@ -1403,11 +1403,12 @@ pt_find_lck_class_from_partition (PARSER_CONTEXT * parser, PT_NODE * node, PT_CL
   partition_name = pt_partition_name (parser, entity_name, node->info.spec.partition->info.name.original);
   if (partition_name == NULL)
     {
+      /* a name that is too long has its error already */
       if (!pt_has_error (parser))
 	{
 	  PT_INTERNAL_ERROR (parser, "allocate memory");
-	  return NULL;
 	}
+      return NULL;
     }
 
   if (!pt_in_lck_array (locks, partition_name, LC_PREF_FLAG_LOCK))
