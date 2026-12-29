@@ -445,6 +445,8 @@ extern "C"
   extern PT_NODE *pt_remove_from_list (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * list);
   extern int pt_check_path_eq (PARSER_CONTEXT * parser, const PT_NODE * p, const PT_NODE * q);
   extern int pt_check_class_eq (PARSER_CONTEXT * parser, PT_NODE * p, PT_NODE * q);
+  extern PT_NODE *pt_check_pkg_sp_param_default (PARSER_CONTEXT * parser, PT_NODE * default_value_node,
+						 PT_TYPE_ENUM type_enum);
 
   extern DB_QUERY_TYPE *pt_get_titles (PARSER_CONTEXT * parser, PT_NODE * query);
   extern DB_QUERY_TYPE *pt_fillin_type_size (PARSER_CONTEXT * parser, PT_NODE * query, DB_QUERY_TYPE * list,
@@ -810,6 +812,7 @@ extern "C"
   extern void pt_free_statement_xasl_id (PT_NODE * statement);
   extern int pt_check_enum_data_type (PARSER_CONTEXT * parser, PT_NODE * dt);
   extern bool pt_recompile_for_limit_optimizations (PARSER_CONTEXT * parser, PT_NODE * statement, int xasl_flag);
+  extern bool pt_is_limit_unseen (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern bool pt_recompile_for_like_optimizations (PARSER_CONTEXT * parser, PT_NODE * statement, int xasl_flag);
   extern PT_NODE *pt_make_query_show_trace (PARSER_CONTEXT * parser);
 
