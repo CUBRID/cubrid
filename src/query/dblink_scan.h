@@ -80,8 +80,9 @@ struct dblink_scan_info
 					 * (dblink_plan_columns); NULL until then, freed with the statement.
 					 * It keeps each column's driver type, precision and charset too.
 					 * CCI's info can be freed at an execute that prepares again. */
-  bool shares_rewind_conn;	/* conn_handle is a connection of the transaction's cursor rewind list.
-				 * This scan holds one reference on it and releases it at the final close. */
+  bool shares_rewind_conn;	/* conn_handle is a connection of the transaction's cursor rewind
+				 * list. This scan holds one reference on it and releases it at the
+				 * final close. */
 };
 
 #define MAX_LEN_CONNECTION_URL 512
@@ -153,8 +154,8 @@ struct dblink_conn_entry
 };
 
 /*
- * A connection shared by the cursor rewind DBLink scans of a transaction when dblink_auto_commit is on.
- * Its autocommit is off, so the results of every scan on it stay open until the query ends.
+ * A connection shared by the cursor rewind DBLink scans of a transaction when dblink_auto_commit is
+ * on. Its autocommit is off, so the results of every scan on it stay open until the query ends.
  * It is disconnected when the last scan on it closes.
  */
 typedef struct dblink_rewind_conn DBLINK_REWIND_CONN;

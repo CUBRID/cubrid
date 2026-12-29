@@ -732,7 +732,8 @@ dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort)
 }
 
 /*
- * dblink_end_rewind_conns () - disconnect and free every connection of a cursor rewind connection list
+ * dblink_end_rewind_conns () - disconnect and free every connection of a cursor rewind
+ *   connection list
  *   return: void
  *   rewind_conn(in): the list
  *
@@ -815,8 +816,8 @@ typedef enum
   DBLINK_CONN_POOLED,		/* autocommit off, pooled: commits with the local transaction (2PC) */
   DBLINK_CONN_AUTOCOMMIT,	/* autocommit on, not pooled: each statement commits on the remote */
   DBLINK_CONN_STMT_TRAN,	/* autocommit off, not pooled: the caller commits at statement end */
-  DBLINK_CONN_REWIND		/* autocommit off, not pooled: the caller shares it among the cursor rewind scans of
-				 * a query (dblink_acquire_rewind_conn) */
+  DBLINK_CONN_REWIND		/* autocommit off, not pooled: the caller shares it among the
+				 * cursor rewind scans of a query (dblink_acquire_rewind_conn) */
 } DBLINK_CONN_KIND;
 
 /*
@@ -1145,16 +1146,16 @@ error_exit:
 
 
 /*
- * dblink_acquire_rewind_conn () - get the connection a cursor rewind scan shares with the other cursor rewind
- *   scans of the transaction that go to the same URL with the same user and password
+ * dblink_acquire_rewind_conn () - get the connection a cursor rewind scan shares with the other
+ *   cursor rewind scans of the transaction that go to the same URL with the same user and password
  *   return: NO_ERROR or an error code
  *   spec(in): the scan's access spec
  *   scan_info(out): conn_handle and shares_rewind_conn are set on success
  *
- * Note: A cursor rewind scan keeps its result across outer rows, so it holds its connection until the query
- *   ends. A connection of its own would hold one remote CAS per scan, and a remote broker with fewer CASes
- *   would make the later scans wait until the login timeout. Autocommit is off on the shared connection, so
- *   running one scan does not close the results of the others.
+ * Note: A cursor rewind scan keeps its result across outer rows, so it holds its connection until
+ *   the query ends. A connection of its own would hold one remote CAS per scan, and a remote broker
+ *   with fewer CASes would make the later scans wait until the login timeout. Autocommit is off on
+ *   the shared connection, so running one scan does not close the results of the others.
  */
 static int
 dblink_acquire_rewind_conn (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DBLINK_SCAN_INFO * scan_info)
@@ -1192,7 +1193,8 @@ dblink_acquire_rewind_conn (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
 }
 
 /*
- * dblink_release_scan_conn () - give up the connection of a scan on its error path when autocommit is on
+ * dblink_release_scan_conn () - give up the connection of a scan on its error path when autocommit
+ *   is on
  *   return: void
  *   scan_info(in/out): conn_handle is set to -1
  *
@@ -1219,7 +1221,8 @@ dblink_release_scan_conn (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info)
 }
 
 /*
- * dblink_connect_and_prepare () - shared helper: acquire conn_handle, cci_prepare, and populate col_cnt.
+ * dblink_connect_and_prepare () - shared helper: acquire conn_handle, cci_prepare, and populate
+ *   col_cnt.
  *   A cursor rewind scan shares its connection (dblink_acquire_rewind_conn) when autocommit is on.
  *   On error every resource acquired here is released.
  *

@@ -112,7 +112,7 @@ struct qmgr_tran_entry
   QMGR_QUERY_ENTRY *free_query_entry_list_p;	/* free query entry list */
 
   DBLINK_CONN_ENTRY *dblink_entry;	/* for dblink tranaction */
-  DBLINK_REWIND_CONN *dblink_rewind_entry;	/* connections shared by the cursor rewind DBLink scans of the transaction */
+  DBLINK_REWIND_CONN *dblink_rewind_entry;	/* connections shared by the cursor rewind scans */
 
   OID_BLOCK_LIST *modified_classes_p;	/* array of class OIDs */
   pthread_mutex_t mutex;
@@ -4582,7 +4582,8 @@ qmgr_dblink_conn_has_dml (THREAD_ENTRY * thread_p, int conn_handle)
 }
 
 /*
- * qmgr_dblink_find_rewind_conn () - find a shared connection of the cursor rewind list and take a reference on it
+ * qmgr_dblink_find_rewind_conn () - find a shared connection of the cursor rewind list and take a
+ *   reference on it
  *   return: the connection handle, or -1 if the list has none to the same place
  *   thread_p(in):
  *   conn_url(in): the connection URL of the server, without the gateway flag
