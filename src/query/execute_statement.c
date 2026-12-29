@@ -11283,6 +11283,8 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      bind_dir.found = false;
 	      stream.bind_dir = do_wants_bind_directory (parser, statement) ? &bind_dir : NULL;
 	      err = prepare_query (contextp, &stream);
+	      /* only this lookup brings the plan variants: the prepare below that sends a plan does not ask for them */
+	      stream.bind_dir = NULL;
 
 	      if (err != NO_ERROR)
 		{
@@ -13186,6 +13188,8 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	      bind_dir.found = false;
 	      stream.bind_dir = do_wants_bind_directory (parser, statement) ? &bind_dir : NULL;
 	      err = prepare_query (contextp, &stream);
+	      /* only this lookup brings the plan variants: the prepare below that sends a plan does not ask for them */
+	      stream.bind_dir = NULL;
 	      if (err != NO_ERROR)
 		{
 		  ASSERT_ERROR_AND_SET (err);
@@ -17674,6 +17678,8 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
       stream.bind_dir = do_wants_bind_directory (parser, statement) ? &bind_dir : NULL;
 
       err = prepare_query (contextp, &stream);
+      /* only this lookup brings the plan variants: the prepare below that sends a plan does not ask for them */
+      stream.bind_dir = NULL;
       if (err != NO_ERROR)
 	{
 	  ASSERT_ERROR_AND_SET (err);
