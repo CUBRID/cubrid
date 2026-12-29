@@ -390,6 +390,7 @@ static void planner_visit_node (QO_PLANNER *, QO_PARTITION *, PT_HINT_ENUM, QO_N
 static double planner_index_probe_cost (QO_PLANNER *, QO_NODE *, BITSET *, double);
 static QO_NODE *planner_next_joined_node (QO_PLANNER *, BITSET *, BITSET *, double *);
 static double planner_node_join_cost (QO_PLANNER *, QO_NODE *);
+static double planner_node_scan_join_cost (QO_PLANNER *, QO_NODE *, double);
 static double planner_nodeset_join_cost (QO_PLANNER *, QO_INFO *, BITSET *);
 static void planner_permutate (QO_PLANNER *, QO_PARTITION *, PT_HINT_ENUM, QO_NODE *, BITSET *, BITSET *, BITSET *,
 			       BITSET *, BITSET *, BITSET *, BITSET *, int, int *);
@@ -15792,6 +15793,38 @@ planner_node_join_cost (QO_PLANNER * planner, QO_NODE * node)
 }
 
 /*
+ * planner_node_scan_join_cost () - cost to join a node that no index finds from the nodes joined
+ *   return:
+ *   planner(in):
+ *   node(in):
+ *   rows(in): rows of the join it is added to
+ *
+ * Note: it is read once and joined by hashing, or read again for each row, the cheaper. The prices are those of the
+ *	 plan of the node and of qo_hjoin_cost (), the smaller input built. What the plan does once, as making the
+ *	 list of a derived table, is charged once.
+ */
+static double
+planner_node_scan_join_cost (QO_PLANNER * planner, QO_NODE * node, double rows)
+{
+  QO_PLAN *plan = qo_find_best_plan_on_info (planner->node_info[QO_NODE_IDX (node)], QO_UNORDERED, 1.0);
+  double fixed_cost, variable_cost, node_rows, hash_cost;
+
+  if (plan == NULL)
+    {
+      return 0.0;		/* something wrong; give up */
+    }
+
+  fixed_cost = plan->fixed_cpu_cost + plan->fixed_io_cost;
+  variable_cost = plan->variable_cpu_cost + plan->variable_io_cost;
+  node_rows = (plan->info)->cardinality;
+  hash_cost = (fixed_cost + variable_cost
+	       + (MIN (rows, node_rows) * HJ_BUILD_CPU_OVERHEAD_FACTOR
+		  + MAX (rows, node_rows) * HJ_PROBE_CPU_OVERHEAD_FACTOR) * QO_CPU_WEIGHT + HJ_MEM_ALLOC_CONSTANT);
+
+  return MIN (fixed_cost + rows * variable_cost, hash_cost);
+}
+
+/*
  * planner_nodeset_join_cost () - cost to join the nodes that the partial join search did not reach
  *   return:
  *   planner(in):
@@ -15800,7 +15833,9 @@ planner_node_join_cost (QO_PLANNER * planner, QO_NODE * node)
  *
  * Note: they are added one by one, each by reading it whole or by an index with the keys of the rows joined before it,
  *	 the cheaper. Charging a big table for all of its pages where a few rows look it up made the search drop the join
- *	 orders that keep it for the end.
+ *	 orders that keep it for the end. A node that no index finds is charged for the join that takes it
+ *	 (planner_node_scan_join_cost ()): its pages alone are far less than that join costs, and with the nodes that
+ *	 an index finds made cheap, the search kept such a node for the end.
  */
 static double
 planner_nodeset_join_cost (QO_PLANNER * planner, QO_INFO * joined_info, BITSET * nodeset)
@@ -15825,7 +15860,16 @@ planner_nodeset_join_cost (QO_PLANNER * planner, QO_INFO * joined_info, BITSET *
 	  cost = planner_node_join_cost (planner, node);
 	  if (!(QO_NODE_HINT (node) & (PT_HINT_USE_HASH | PT_HINT_USE_MERGE)))
 	    {
-	      cost = MIN (cost, planner_index_probe_cost (planner, node, &joined_nodes, outer_rows));
+	      const double probe_cost = planner_index_probe_cost (planner, node, &joined_nodes, outer_rows);
+
+	      if (probe_cost == DBL_MAX)
+		{
+		  cost = MAX (cost, planner_node_scan_join_cost (planner, node, outer_rows));
+		}
+	      else
+		{
+		  cost = MIN (cost, probe_cost);
+		}
 	    }
 	}
       else
