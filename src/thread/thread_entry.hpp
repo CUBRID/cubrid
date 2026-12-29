@@ -60,6 +60,8 @@ struct fi_test_item;
 class log_system_tdes;
 // from log_compress.h
 struct log_zip;
+// from log_prior_inflight.hpp
+struct log_prior_chunk;
 // from transaction_exec_token.hpp
 class tx_exec_token;
 // from vacuum.h
@@ -294,6 +296,9 @@ namespace cubthread
 				 * logtb_set_thread_wait_msecs () and restores it before it ends; the constructor and
 				 * entry_manager (recycle_context, retire_context) reset it. see
 				 * logtb_set_thread_wait_msecs () for why this lives here and not in LOG_TDES. */
+      int growth_debt_usecs;	/* how long the thread has to sleep for the memory it took near the runtime memory limit:
+				 * workmem_pay_growth_debt () */
+      bool growth_waits_scan;	/* it took memory so fast that it has to sleep until the next scan of the limit */
       bool wait_for_latch_promote;	/* this thread is waiting for latch promotion */
       entry *next_wait_thrd;
 
@@ -311,6 +316,8 @@ namespace cubthread
       struct log_zip *log_unzip_undo;	/* reader side: decompressing an undo image back out */
       char *log_data_ptr;
       int log_data_length;
+      struct log_prior_chunk *log_chunk_reserve;	/* set aside for the commit this thread runs (log_prior_reserve ()) */
+      struct log_prior_chunk *log_chunk;	/* the log records this thread makes are cut from it */
 
       bool no_logging;
 
@@ -348,10 +355,22 @@ namespace cubthread
       int _unload_parallel_process_idx;
       int _unload_cnt_parallel_process;
 
+      HL_HEAPID own_heap_id;	/* the heap of this entry for its whole life; private_heap_id names another allocator for a
+				 * while (db_change_private_heap ()) */
+
 #if !defined(NDEBUG)
       fi_test_item *fi_test_array;
 
       int count_private_allocators;
+
+      // what the thread works on, for the log of a resource it did not give back
+      struct work_info
+      {
+	const char *request;
+	std::int64_t query_id;
+	char sql[256];			// the beginning of the last statement
+	const char *memory_limit;	// what runtime_memory_limit did to it, NULL if nothing
+      } work;
 #endif
       std::atomic_int m_qlist_count;
       int read_ovfl_pages_count; // For Vacuum only.
@@ -464,6 +483,11 @@ namespace cubthread
       {
 	return m_alloc_tracker;
       }
+      // what is given back by hand and that no end of a request frees: elements of the areas, fixes of cache entries
+      cubbase::alloc_tracker &get_element_tracker (void)
+      {
+	return m_element_tracker;
+      }
       cubbase::pgbuf_tracker &get_pgbuf_tracker (void)
       {
 	return m_pgbuf_tracker;
@@ -520,6 +544,7 @@ namespace cubthread
 
       // trackers
       cubbase::alloc_tracker &m_alloc_tracker;
+      cubbase::alloc_tracker &m_element_tracker;
       cubbase::pgbuf_tracker &m_pgbuf_tracker;
       cubsync::critical_section_tracker &m_csect_tracker;
       log_system_tdes *m_systdes;

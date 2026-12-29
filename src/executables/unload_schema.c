@@ -38,6 +38,7 @@
 #include <sys/stat.h>
 #include <assert.h>
 
+#include "chartype.h"
 #include "db.h"
 #include "extract_schema.hpp"
 #include "authenticate.h"
@@ -244,6 +245,7 @@ static void emit_primary_and_unique_def (extract_context & ctxt, print_output & 
 static void emit_reverse_unique_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * class_);
 static int emit_index_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * class_);
 static void emit_domain_def (extract_context & ctxt, print_output & output_ctx, DB_DOMAIN * domains);
+static void emit_quoted_string (print_output & output_ctx, const char *str, size_t size);
 static int emit_autoincrement_def (print_output & output_ctx, DB_ATTRIBUTE * attribute);
 static void emit_method_def (extract_context & ctxt, print_output & output_ctx, DB_METHOD * method,
 			     METHOD_QUALIFIER qualifier);
@@ -290,6 +292,7 @@ static int get_classes (extract_context & ctxt, print_output & output_ctx);
 static void filter_user_classes (DB_OBJLIST ** class_list, const char *user_name);
 static void emit_primary_key (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST * classes);
 static int create_schema_info (extract_context & ctxt);
+static void emit_internal_lob_mark (print_output & output_ctx, const char *output_filename);
 static int create_filename_schema_info (const char *output_dirname, const char *output_prefix, char *output_filename_p,
 					const size_t filename_size);
 static void str_tolower (char *str);
@@ -1594,6 +1597,7 @@ extract_triggers_to_file (extract_context & ctxt, const char *output_filename)
   else
     {
       /* not empty */
+      emit_internal_lob_mark (output_ctx, output_filename);
       if (error == NO_ERROR)
 	{
 	  output_ctx ("\n");
@@ -1682,6 +1686,7 @@ extract_indexes_to_file (extract_context & ctxt, const char *output_filename)
     }
   else
     {				/* not empty */
+      emit_internal_lob_mark (output_ctx, output_filename);
       if (err_count == 0)
 	{
 	  output_ctx ("\n");
@@ -3914,6 +3919,27 @@ emit_index_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * c
 
 
 /*
+ * emit_quoted_string - emit a string literal, doubling each single quote in it
+ *    return: void
+ *    str(in): string to emit
+ *    size(in): byte size of str
+ */
+static void
+emit_quoted_string (print_output & output_ctx, const char *str, size_t size)
+{
+  const char *end = str + size;
+  const char *quote;
+
+  output_ctx ("'");
+  while ((quote = (const char *) memchr (str, '\'', end - str)) != NULL)
+    {
+      output_ctx ("%.*s''", (int) (quote - str), str);
+      str = quote + 1;
+    }
+  output_ctx ("%.*s'", (int) (end - str), str);
+}
+
+/*
  * emit_domain_def - emit a domain defintion part
  *    return: void
  *    domains(in): domain list
@@ -3991,13 +4017,17 @@ emit_domain_def (extract_context & ctxt, print_output & output_ctx, DB_DOMAIN * 
 		  }
 
 		output_ctx ("(");
-		for (i = 1; i < count; i++)
+		for (i = 1; i <= count; i++)
 		  {
+		    if (i > 1)
+		      {
+			output_ctx (", ");
+		      }
 		    elem = &DOM_GET_ENUM_ELEM (domain, i);
-		    output_ctx ("'%s', ", DB_GET_ENUM_ELEM_STRING (elem));
+		    emit_quoted_string (output_ctx, DB_GET_ENUM_ELEM_STRING (elem),
+					DB_GET_ENUM_ELEM_STRING_SIZE (elem));
 		  }
-		elem = &DOM_GET_ENUM_ELEM (domain, count);
-		output_ctx ("'%s')", DB_GET_ENUM_ELEM_STRING (elem));
+		output_ctx (")");
 		has_collation = 1;
 		break;
 	      }
@@ -4021,7 +4051,9 @@ emit_domain_def (extract_context & ctxt, print_output & output_ctx, DB_DOMAIN * 
 	      json_schema = db_domain_raw_json_schema (domain);
 	      if (json_schema != NULL)
 		{
-		  output_ctx ("('%s')", json_schema);
+		  output_ctx ("(");
+		  emit_quoted_string (output_ctx, json_schema, strlen (json_schema));
+		  output_ctx (")");
 		}
 	      break;
 
@@ -5634,6 +5666,7 @@ extract_procedure (extract_context & ctxt)
   else
     {
       /* not empty */
+      emit_internal_lob_mark (output_ctx, output_filename);
       if (err == NO_ERROR)
 	{
 	  output_ctx ("\n");
@@ -5695,6 +5728,7 @@ extract_procedure_body (extract_context & ctxt)
   else
     {
       /* not empty */
+      emit_internal_lob_mark (output_ctx, output_filename);
       if (err == NO_ERROR)
 	{
 	  output_ctx ("\n");
@@ -5849,6 +5883,7 @@ end_class:
   else
     {
       /* not empty */
+      emit_internal_lob_mark (output_ctx, output_filename);
       if (err == NO_ERROR)
 	{
 	  output_ctx ("\n");
@@ -5920,6 +5955,7 @@ extract_vclass (extract_context & ctxt)
   else
     {
       /* not empty */
+      emit_internal_lob_mark (output_ctx, output_filename);
       if (err == NO_ERROR)
 	{
 	  output_ctx ("\n");
@@ -5991,6 +6027,7 @@ extract_vclass_query_spec (extract_context & ctxt)
   else
     {
       /* not empty */
+      emit_internal_lob_mark (output_ctx, output_filename);
       if (err == NO_ERROR)
 	{
 	  output_ctx ("\n");
@@ -6601,6 +6638,7 @@ extract_all_schema_file (extract_context & ctxt, const char *output_filename)
   file_print_output output_ctx (output_file);
   err_count = extract_schema (ctxt, output_ctx);
 
+  fflush (output_file);
 
   if (ftell (output_file) == 0)
     {
@@ -6613,6 +6651,7 @@ extract_all_schema_file (extract_context & ctxt, const char *output_filename)
   else
     {
       /* not empty */
+      emit_internal_lob_mark (output_ctx, output_filename);
       if (err_count == 0)
 	{
 	  output_ctx ("\n");
@@ -6689,6 +6728,56 @@ filter_user_classes (DB_OBJLIST ** class_list, const char *user)
 	   */
 	  ml_ext_free_link (cl);
 	}
+    }
+}
+
+/*
+ * emit_internal_lob_mark () - add UNLOADDB_INTERNAL_LOB_MARK to a file that has BLOB or CLOB in it
+ *   return: void
+ *   output_ctx(in/out): output context of the file
+ *   output_filename(in): the file, with all of its output flushed
+ *
+ * Note: any "blob" or "clob" counts, be it a type, a part of a function name or an identifier. The mark only keeps
+ *       loaddb from reading them as BFILE and CFILE, so one too many does no harm.
+ */
+static void
+emit_internal_lob_mark (print_output & output_ctx, const char *output_filename)
+{
+  static const char word[] = "lob";
+  FILE *file = NULL;
+  struct stat file_stat;
+  int c, prev = 0, matched = 0;
+
+  /* only a regular file can be read again: a FIFO would wait for its own output */
+  if (stat (output_filename, &file_stat) == 0 && S_ISREG (file_stat.st_mode))
+    {
+      file = fopen_ex (output_filename, "r");
+    }
+  if (file == NULL)
+    {
+      /* can not tell */
+      output_ctx ("\n%s\n", UNLOADDB_INTERNAL_LOB_MARK);
+      return;
+    }
+
+  while (matched < 3 && (c = fgetc (file)) != EOF)
+    {
+      c = char_tolower (c);
+      if (c == word[matched] && (matched > 0 || prev == 'b' || prev == 'c'))
+	{
+	  matched++;
+	}
+      else
+	{
+	  matched = 0;
+	}
+      prev = c;
+    }
+  fclose (file);
+
+  if (matched == 3)
+    {
+      output_ctx ("\n%s\n", UNLOADDB_INTERNAL_LOB_MARK);
     }
 }
 

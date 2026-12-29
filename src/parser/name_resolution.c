@@ -220,6 +220,8 @@ static PT_NODE *pt_resolve_natural_join (PARSER_CONTEXT * parser, PT_NODE * node
 
 static void pt_resolve_natural_join_internal (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs);
 
+static PT_NODE *pt_find_natural_join_rhs (PT_NODE * join_lhs);
+
 static bool pt_natural_join_attrs_have_name (NATURAL_JOIN_ATTR_INFO * attrs, const char *attr_name);
 
 static bool pt_natural_join_is_common_attr (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs,
@@ -257,7 +259,8 @@ static PT_NODE *pt_parameterize_deferred_name_for_static_sql (PARSER_CONTEXT * p
 static PT_NODE *pt_resolve_group_having_alias_and_deferred_name (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_clear_group_having_marks (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
-static PT_NODE *pt_mark_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_parent, int *continue_walk);
+static bool pt_is_select_list_alias (PT_NODE * name, PT_NODE * select_list);
+static PT_NODE *pt_mark_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 static PT_NODE *pt_mark_group_having_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_parent,
 					      int *continue_walk);
@@ -660,8 +663,8 @@ pt_eval_value_path (PARSER_CONTEXT * parser, PT_NODE * path)
 	  tmp->line_number = path->line_number;
 	  tmp->column_number = path->column_number;
 	  /* NOTE node IS NO LONGER TYPE PT_NAME! */
-	  pr_clear_value (&val);
 	}
+      pr_clear_value (&val);
       return tmp;
     }
   else
@@ -985,9 +988,9 @@ pt_bind_name_or_path_in_scope (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind
 	      node = pt_expand_external_path (parser, node, &prev_entity);
 	      break;
 	    }
-	  if (is_pt_name_in_group_having (in_node))
+	  if (is_pt_name_in_group_having (in_node) && PT_NAME_INFO_IS_FLAGED (in_node, PT_NAME_INFO_GROUP_HAVING_ALIAS))
 	    {
-	      /* give up; this kind of name should be in level 0 scopes */
+	      /* give up; it is resolved as an alias of the select list, which comes before a column of an outer query */
 	      break;
 	    }
 	  level++;
@@ -2436,7 +2439,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	      && node->info.query.q.select.list->type_enum == PT_TYPE_STAR)
 	    {
 	      PT_NODE *next = node->info.query.q.select.list->next;
-	      int star_pos = node->info.query.q.select.list->buffer_pos;
+	      int star_start = node->info.query.q.select.list->buffer_pos_start;
+	      int star_end = node->info.query.q.select.list->buffer_pos;
 
 	      /* To consider 'select *, xxx ...', release "*" node only. */
 	      node->info.query.q.select.list->next = NULL;
@@ -2456,8 +2460,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		    }
 		  if (spec != NULL)
 		    {
-		      pt_record_static_sql_star (parser, PT_SS_STAR_ALL, star_pos, node->info.query.q.select.list,
-						 true);
+		      pt_record_static_sql_star (parser, PT_SS_STAR_ALL, star_start, star_end, -1, -1,
+						 node->info.query.q.select.list, true);
 		    }
 		}
 
@@ -2557,8 +2561,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 			      star_attrs = pt_resolve_star (parser, node->info.query.q.select.from, attr);
 			      if (parser->flag.is_parsing_static_sql)
 				{
-				  pt_record_static_sql_star (parser, PT_SS_STAR_QUALIFIED, attr->buffer_pos, star_attrs,
-							     false);
+				  /* "*" recorded by the grammar, and the qualifier before it */
+				  const PT_STATIC_SQL_RANGE *star =
+				    pt_find_static_sql_range (parser, PT_SS_RANGE_STAR, attr);
+
+				  pt_record_static_sql_star (parser, PT_SS_STAR_QUALIFIED, star ? star->start : -1,
+							     star ? star->end : -1, attr->buffer_pos_start,
+							     attr->buffer_pos, star_attrs, false);
 				}
 			    }
 			  else
@@ -3428,9 +3437,11 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 
 	  if (parser->flag.is_parsing_static_sql && node->info.insert.spec->info.spec.entity_name != NULL)
 	    {
-	      pt_record_static_sql_star (parser, PT_SS_INSERT_COLUMNS,
-					 node->info.insert.spec->info.spec.entity_name->buffer_pos,
-					 node->info.insert.attr_list, false);
+	      /* the empty column list recorded by the grammar */
+	      const PT_STATIC_SQL_RANGE *columns = pt_find_static_sql_range (parser, PT_SS_RANGE_INSERT_COLUMNS, node);
+
+	      pt_record_static_sql_star (parser, PT_SS_INSERT_COLUMNS, columns ? columns->start : -1,
+					 columns ? columns->end : -1, -1, -1, node->info.insert.attr_list, false);
 	    }
 	}
 
@@ -3571,8 +3582,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		  node->info.merge.flags |= PT_MERGE_INFO_INSERT_COLUMNS_FILLED;
 		  if (parser->flag.is_parsing_static_sql)
 		    {
-		      pt_record_static_sql_star (parser, PT_SS_MERGE_INSERT_COLUMNS, -1,
-						 node->info.merge.insert.attr_list, false);
+		      /* the empty column list recorded by the grammar */
+		      const PT_STATIC_SQL_RANGE *columns =
+			pt_find_static_sql_range (parser, PT_SS_RANGE_MERGE_INSERT_COLUMNS, node);
+
+		      pt_record_static_sql_star (parser, PT_SS_MERGE_INSERT_COLUMNS, columns ? columns->start : -1,
+						 columns ? columns->end : -1, -1, -1, node->info.merge.insert.attr_list,
+						 false);
 		    }
 		}
 	      /* resolve DEFAULT clauses */
@@ -3812,7 +3828,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		if (is_pt_name_in_group_having (node))
 		  {
 		    // it may be an alias of the select list. it will be converted after pt_resolve_group_having_alias ()
-		    PT_NAME_INFO_CLEAR_FLAG (node, PT_NAME_INFO_IN_GROUP_HAVING);
+		    PT_NAME_INFO_CLEAR_FLAG (node, PT_NAME_INFO_IN_GROUP_HAVING | PT_NAME_INFO_GROUP_HAVING_ALIAS);
 		    PT_NAME_INFO_SET_FLAG (node, PT_NAME_INFO_DEFERRED_FOR_STATIC_SQL);
 		  }
 		else
@@ -8800,7 +8816,6 @@ pt_resolve_star (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * attr)
       else if (spec->info.spec.join_type == PT_JOIN_SEMI || spec->info.spec.join_type == PT_JOIN_ANTI)
 	{
 	  /* SELECT * : SEMI / ANTI inner columns are not part of the output (right columns are not referenceable) */
-	  prev_spec = spec;
 	  spec = spec->next;
 	  continue;
 	}
@@ -10590,6 +10605,7 @@ pt_natural_join_is_common_attr (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_
  *     columns merged together are those of a run of consecutive specs in which
  *     every spec after the first is a natural join sharing attr_name with the
  *     spec before it (the pairs pt_resolve_natural_join_internal () joins).
+ *     A SEMI / ANTI JOIN inner is skipped, as its columns are not in the join result.
  *     The merged column takes the value of the left column (inner and left
  *     outer join), or of the right column (right outer join).
  *
@@ -10608,11 +10624,16 @@ pt_natural_join_merged_column_spec (PARSER_CONTEXT * parser, PT_NODE * from, PT_
   PT_NODE *spec, *prev = NULL, *rep = NULL;
   bool found = false;
 
-  for (spec = from; spec != NULL; prev = spec, spec = spec->next)
+  for (spec = from; spec != NULL; spec = spec->next)
     {
       if (spec->node_type != PT_SPEC)
 	{
 	  break;
+	}
+
+      if (spec->info.spec.join_type == PT_JOIN_SEMI || spec->info.spec.join_type == PT_JOIN_ANTI)
+	{
+	  continue;
 	}
 
       if (prev != NULL && pt_natural_join_is_common_attr (parser, prev, spec, attr_name))
@@ -10642,6 +10663,8 @@ pt_natural_join_merged_column_spec (PARSER_CONTEXT * parser, PT_NODE * from, PT_
 	{
 	  break;
 	}
+
+      prev = spec;
     }
 
   return (found && rep != NULL) ? rep : target;
@@ -10760,6 +10783,42 @@ pt_natural_join_merge_star_columns (PARSER_CONTEXT * parser, PT_NODE * from, PT_
 }
 
 /*
+ * pt_find_natural_join_rhs () - Find the natural join spec whose left operand is join_lhs.
+ *     The columns of a SEMI / ANTI JOIN inner are not in the join result, so a natural join
+ *     right after the inner joins the spec before it.
+ *   return: the natural join spec, or NULL if there is none
+ *   join_lhs(in):
+ */
+static PT_NODE *
+pt_find_natural_join_rhs (PT_NODE * join_lhs)
+{
+  PT_NODE *spec;
+
+  if (join_lhs == NULL || join_lhs->info.spec.join_type == PT_JOIN_SEMI
+      || join_lhs->info.spec.join_type == PT_JOIN_ANTI)
+    {
+      return NULL;
+    }
+
+  for (spec = join_lhs->next; spec != NULL; spec = spec->next)
+    {
+      if (spec->node_type != PT_SPEC)
+	{
+	  break;
+	}
+
+      if (spec->info.spec.join_type == PT_JOIN_SEMI || spec->info.spec.join_type == PT_JOIN_ANTI)
+	{
+	  continue;
+	}
+
+      return spec->info.spec.natural ? spec : NULL;
+    }
+
+  return NULL;
+}
+
+/*
  * pt_resolve_natural_join () - Resolve natural join into inner/outer join.
  *   return:
  *   parser(in):
@@ -10780,10 +10839,10 @@ pt_resolve_natural_join (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_pare
     }
 
   join_lhs = node;
-  join_rhs = node->next;
+  join_rhs = pt_find_natural_join_rhs (node);
 
   /* there is a natural join */
-  if (join_rhs != NULL && join_rhs->node_type == PT_SPEC && join_rhs->info.spec.natural == true)
+  if (join_rhs != NULL)
     {
       pt_resolve_natural_join_internal (parser, join_lhs, join_rhs);
     }
@@ -10926,7 +10985,7 @@ pt_clear_group_having_marks (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 
   if (node->node_type == PT_NAME)
     {
-      PT_NAME_INFO_CLEAR_FLAG (node, PT_NAME_INFO_IN_GROUP_HAVING);
+      PT_NAME_INFO_CLEAR_FLAG (node, PT_NAME_INFO_IN_GROUP_HAVING | PT_NAME_INFO_GROUP_HAVING_ALIAS);
     }
   else if (PT_IS_QUERY_NODE_TYPE (node->node_type))
     {
@@ -10937,23 +10996,82 @@ pt_clear_group_having_marks (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 }
 
 /*
- * pt_mark_pt_name () -
+ * pt_is_select_list_alias () - check if a name has the same name as an alias of a select list
+ *   return:
+ *   name(in): PT_NAME
+ *   select_list(in):
+ *
+ * Note: a select list of a multi-column subquery compared to a row value, as in (a, b) IN (SELECT ...), is
+ *       a sequence of the columns (see pt_select_list_to_one_col ()). Its columns keep their aliases there.
+ */
+static bool
+pt_is_select_list_alias (PT_NODE * name, PT_NODE * select_list)
+{
+  PT_NODE *col;
+
+  for (col = select_list; col != NULL; col = col->next)
+    {
+      if (col->alias_print != NULL && intl_identifier_casecmp (name->info.name.original, col->alias_print) == 0)
+	{
+	  return true;
+	}
+
+      if (col->node_type == PT_VALUE && col->type_enum == PT_TYPE_SEQUENCE
+	  && pt_is_select_list_alias (name, col->info.value.data_value.set))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_mark_pt_name () - mark a name in group by/having/order by
  *   return:
  *   parser(in):
  *   node(in/out):
- *   chk_parent(in):
+ *   arg(in): the select list of the query which owns the group by/having/order by
  *   continue_walk(in/out):
+ *
+ * Note: a marked name that is not found in the FROM of its query may be an alias of the select list. It is resolved
+ *       as an alias after name binding (see pt_resolve_group_having_alias_pt_name ()). A marked name with the same
+ *       name as an alias is not looked for in the scopes of outer queries, so that an alias comes before a column of
+ *       an outer query (see pt_bind_name_or_path_in_scope ()).
+ *
+ *       A name in a subquery is not marked: it is bound in the scopes of the subquery and of the outer queries, as a
+ *       name in WHERE, and the aliases are not resolved there. Its own group by/having/order by is marked when
+ *       pt_mark_group_having_pt_name () visits the subquery.
  */
 static PT_NODE *
-pt_mark_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_parent, int *continue_walk)
+pt_mark_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
+  PT_NODE *select_list = (PT_NODE *) arg;
+
   *continue_walk = PT_CONTINUE_WALK;
 
-  if (node == NULL || node->node_type != PT_NAME)
+  if (node == NULL)
     {
       return node;
     }
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  if (node->node_type != PT_NAME)
+    {
+      return node;
+    }
+
   PT_NAME_INFO_SET_FLAG (node, PT_NAME_INFO_IN_GROUP_HAVING);
+
+  if (node->info.name.original != NULL && pt_is_select_list_alias (node, select_list))
+    {
+      PT_NAME_INFO_SET_FLAG (node, PT_NAME_INFO_GROUP_HAVING_ALIAS);
+    }
 
   return node;
 }
@@ -10979,13 +11097,15 @@ pt_mark_group_having_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *chk
   if (node->info.query.q.select.group_by != NULL)
     {
       node->info.query.q.select.group_by =
-	parser_walk_tree (parser, node->info.query.q.select.group_by, pt_mark_pt_name, NULL, NULL, NULL);
+	parser_walk_tree (parser, node->info.query.q.select.group_by, pt_mark_pt_name,
+			  node->info.query.q.select.list, NULL, NULL);
     }
 
   if (node->info.query.q.select.having != NULL)
     {
       node->info.query.q.select.having =
-	parser_walk_tree (parser, node->info.query.q.select.having, pt_mark_pt_name, NULL, NULL, NULL);
+	parser_walk_tree (parser, node->info.query.q.select.having, pt_mark_pt_name,
+			  node->info.query.q.select.list, NULL, NULL);
     }
 
   if (!PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_COLS_SCHEMA | PT_SELECT_FULL_INFO_COLS_SCHEMA))
@@ -10993,7 +11113,8 @@ pt_mark_group_having_pt_name (PARSER_CONTEXT * parser, PT_NODE * node, void *chk
       if (node->info.query.order_by != NULL)
 	{
 	  node->info.query.order_by =
-	    parser_walk_tree (parser, node->info.query.order_by, pt_mark_pt_name, NULL, NULL, NULL);
+	    parser_walk_tree (parser, node->info.query.order_by, pt_mark_pt_name, node->info.query.q.select.list,
+			      NULL, NULL);
 	}
     }
 
@@ -13926,7 +14047,7 @@ pt_print_pl_host_expr (PARSER_CONTEXT * parser, PT_NODE * node)
  *   label(in): its label
  *
  * Note: only a copy that the parser made of the name has the same place; a different name there is not expected,
- *	 and gets its own host variable (the text edits then overlap, and the statement is printed from the tree)
+ *	 and gets its own host variable (the text edits then overlap, and making the text fails)
  */
 static int
 pt_find_static_sql_host_var (const PARSER_CONTEXT * parser, const PT_NODE * name_node, const char *label)
@@ -13991,12 +14112,11 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
   parser->host_variables = larger_host_variables;
   parser->host_var_expected_domains = larger_host_var_expected_domains;
 
-  /* keep the end and the label of the replaced name or path expression in the source text
+  /* keep the place and the label of the replaced name or path expression in the source text
    * for the text edits of the static SQL (see pt_collect_static_sql_edits ()) and for the copies of the name
-   * (see pt_find_static_sql_host_var ()).
-   * without them the text could still be printed from the tree, but the copies would get their own index and lose
-   * their bind positions, so it is an error as for the host variables */
-  if (pt_record_static_sql_host_var (parser, parser->host_var_count, name_node->buffer_pos, label) != NO_ERROR)
+   * (see pt_find_static_sql_host_var ()) */
+  if (pt_record_static_sql_host_var (parser, parser->host_var_count, pt_static_sql_name_start (name_node),
+				     name_node->buffer_pos, label) != NO_ERROR)
     {
       PT_ERRORm (parser, name_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
       return -1;
@@ -14011,11 +14131,12 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
 }
 
 /*
- * pt_record_static_sql_host_var () - keep the end and the label in the text of the PL/CSQL variable that a host
+ * pt_record_static_sql_host_var () - keep the place and the label in the text of the PL/CSQL variable that a host
  *				       variable of a static SQL replaces
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
  *   parser(in):
  *   index(in): index of the host variable
+ *   start(in): start of the name or the path expression in the original text, -1 if unknown
  *   end(in): end of the name or the path expression in the original text, -1 if unknown
  *   label(in): the name or the path expression, NULL if unknown
  *
@@ -14024,7 +14145,7 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
  *	 host variables written in the text ("?"), so that the entries cover host_var_count
  */
 int
-pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, const char *label)
+pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int start, int end, const char *label)
 {
   if (index >= parser->static_sql_host_var_count)
     {
@@ -14036,6 +14157,7 @@ pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, cons
 	}
       for (int i = parser->static_sql_host_var_count; i <= index; i++)
 	{
+	  larger[i].start = -1;
 	  larger[i].end = -1;
 	  larger[i].label = NULL;
 	}
@@ -14045,6 +14167,9 @@ pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, cons
 
   if (end >= 0 || label != NULL)
     {
+      /* a name made by the parser without its place in the text (see parser_new_node ()) */
+      assert (label == NULL || (start >= 0 && start < end));
+      parser->static_sql_host_vars[index].start = start;
       parser->static_sql_host_vars[index].end = end;
       parser->static_sql_host_vars[index].label = label;
     }
@@ -14382,8 +14507,8 @@ pt_gather_dblink_colums (PARSER_CONTEXT * parser, PT_NODE * query_stmt)
 	      /* pt_resolve_natural_join () runs after this and derives the join columns from
 	       * the spec's column list, so a natural-join participant needs every visible
 	       * column (star), not only the ones the statement references.  The flag is on
-	       * the right-hand spec; the preceding spec is the left-hand side. */
-	      if (spec->info.spec.natural || (spec->next && spec->next->info.spec.natural))
+	       * the right-hand spec. */
+	      if (spec->info.spec.natural || pt_find_natural_join_rhs (spec) != NULL)
 		{
 		  check_for_already_exists (parser, &lkcol, lkcol.tbl_name_node->info.name.original, NULL);
 		}

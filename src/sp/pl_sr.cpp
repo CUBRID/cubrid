@@ -434,15 +434,23 @@ namespace cubpl
   {
     int error = ER_FAILED;
 
+#if defined (SERVER_MODE)
+    std::lock_guard<std::mutex> lock (m_monitor_mutex);
+
+    /* The caller checked the state without the lock. The monitor daemon may have initialized the PL server
+     * or changed the state since then. */
+    if (m_state != SERVER_MONITOR_STATE_READY_TO_INITIALIZE)
+      {
+	return error;
+      }
+#else
     assert (m_state == SERVER_MONITOR_STATE_READY_TO_INITIALIZE);
+#endif
+
     if (!lang_is_all_initialized ())
       {
 	return error;
       }
-
-#if defined (SERVER_MODE)
-    std::lock_guard<std::mutex> lock (m_monitor_mutex);
-#endif
 
     // wait PL server is ready to accept connection (polling)
 

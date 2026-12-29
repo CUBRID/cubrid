@@ -4686,6 +4686,7 @@ catalog_check_consistency (THREAD_ENTRY * thread_p)
   char *classname = NULL;
 #endif
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
 
   mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
@@ -4712,8 +4713,8 @@ catalog_check_consistency (THREAD_ENTRY * thread_p)
 
   ct_valid = DISK_VALID;
 
-  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
-		    HEAP_RECDES_DONT_CONSUME_RAW_BYTES) == S_SUCCESS)
+  while ((scan = heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
 #if !defined(NDEBUG)
       classname = or_class_name (&peek);
@@ -4741,7 +4742,7 @@ catalog_check_consistency (THREAD_ENTRY * thread_p)
     }				/* while (...) */
 
   /* End the scan cursor */
-  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR)
+  if (heap_scancache_end (thread_p, &scan_cache) != NO_ERROR || scan == S_ERROR)
     {
       ct_valid = DISK_ERROR;
     }
@@ -5346,8 +5347,12 @@ catalog_get_cardinality (THREAD_ENTRY * thread_p, OID * class_oid, DISK_REPR * r
       disk_repr_p = catalog_get_representation (thread_p, class_oid, repr_id, &catalog_access_info);
       if (disk_repr_p == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Disk representation not found.");
-	  error = ER_UNEXPECTED;
+	  error = er_errid ();
+	  if (error != ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Disk representation not found.");
+	      error = ER_UNEXPECTED;
+	    }
 	  goto exit;
 	}
       catalog_end_access_with_dir_oid (thread_p, &catalog_access_info, NO_ERROR);
@@ -5357,8 +5362,12 @@ catalog_get_cardinality (THREAD_ENTRY * thread_p, OID * class_oid, DISK_REPR * r
   cls_rep = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &idx_cache);
   if (cls_rep == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Class representation not found.");
-      error = ER_UNEXPECTED;
+      error = er_errid ();
+      if (error != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Class representation not found.");
+	  error = ER_UNEXPECTED;
+	}
       goto exit_cleanup;
     }
   free_cls_rep = true;
@@ -5871,7 +5880,10 @@ catalog_start_access_with_dir_oid (THREAD_ENTRY * thread_p, CATALOG_ACCESS_INFO 
       assert (lk_grant_code == LK_NOTGRANTED_DUE_ABORTED || lk_grant_code == LK_NOTGRANTED_DUE_TIMEOUT
 	      || lk_grant_code == LK_NOTGRANTED_DUE_ERROR);
 
-      if (catalog_access_info->class_name == NULL)
+      /* the statement of a deadlock victim or of an interrupt must end with the error of the lock manager */
+      error_code = (lk_grant_code != LK_NOTGRANTED_DUE_TIMEOUT) ? er_errid () : NO_ERROR;
+
+      if (error_code == NO_ERROR && catalog_access_info->class_name == NULL)
 	{
 	  if (heap_get_class_name (thread_p, catalog_access_info->class_oid, &catalog_access_info->class_name) !=
 	      NO_ERROR)
@@ -5894,9 +5906,13 @@ catalog_start_access_with_dir_oid (THREAD_ENTRY * thread_p, CATALOG_ACCESS_INFO 
       catalog_access_info->is_systemop_started = false;
 #endif
 
-      error_code = ER_UPDATE_STAT_CANNOT_GET_LOCK;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1,
-	      catalog_access_info->class_name ? catalog_access_info->class_name : "*UNKNOWN-CLASS*");
+      if (error_code == NO_ERROR)
+	{
+	  error_code = ER_UPDATE_STAT_CANNOT_GET_LOCK;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1,
+		  catalog_access_info->class_name ? catalog_access_info->class_name : "*UNKNOWN-CLASS*");
+	}
+      assert (er_errid () != NO_ERROR);
 
       goto error;
     }
