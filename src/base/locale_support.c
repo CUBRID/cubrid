@@ -4616,6 +4616,27 @@ locale_compile_locale (LOCALE_FILE * lf, LOCALE_DATA * ld, bool is_verbose)
 	  printf ("Timestamptz format: %s\n", ld->timestamptzFormat);
 	}
     }
+  else if (ldml_parser.xml_error == XML_CUB_ERR_FILE_MISSING)
+    {
+      char msg[ERR_MSG_SIZE];
+
+      snprintf_dots_truncate (msg, sizeof (msg) - 1, "File %s does not exist or is not accessible.",
+			      ldml_parser.filepath);
+
+      LOG_LOCALE_ERROR (msg, ER_LOC_GEN, true);
+      er_status = ER_LOC_GEN;
+      goto exit;
+    }
+  else if (ldml_parser.xml_error == XML_CUB_ERR_FILE_READ)
+    {
+      char msg[ERR_MSG_SIZE];
+
+      snprintf_dots_truncate (msg, sizeof (msg) - 1, "Failed to read file %s.", ldml_parser.filepath);
+
+      LOG_LOCALE_ERROR (msg, ER_LOC_GEN, true);
+      er_status = ER_LOC_GEN;
+      goto exit;
+    }
   else
     {
       char msg[ERR_MSG_SIZE];
@@ -7907,6 +7928,16 @@ start_include_collation (void *data, const char **attr)
 
       snprintf_dots_truncate (err_msg, sizeof (err_msg) - 1, "Included file %s does not exist or " "is not accessible.",
 			      include_file_path);
+      PRINT_DEBUG_START (data, attr, err_msg, -1);
+      LOG_LOCALE_ERROR (err_msg, ER_LOC_GEN, true);
+
+      return -1;
+    }
+  else if (new_pd->xml_error == XML_CUB_ERR_FILE_READ)
+    {
+      char err_msg[ERR_MSG_SIZE] = { 0 };
+
+      snprintf_dots_truncate (err_msg, sizeof (err_msg) - 1, "Failed to read included file %s.", include_file_path);
       PRINT_DEBUG_START (data, attr, err_msg, -1);
       LOG_LOCALE_ERROR (err_msg, ER_LOC_GEN, true);
 
