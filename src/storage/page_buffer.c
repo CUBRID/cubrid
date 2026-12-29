@@ -16452,8 +16452,8 @@ pgbuf_flush_control_from_dirty_ratio (void)
 }
 
 /*
- * pgbuf_rv_flush_page () - Flush page during recovery. Some changes must be flushed immediately to provide
- *			    consistency, in case server crashes again during recovery.
+ * pgbuf_rv_flush_page () - Flush page during recovery and synchronize its volume. Some changes must be on disk before
+ *			    the next one to provide consistency, in case the system crashes again during recovery.
  *
  * return	 : Error code.
  * thread_p (in) : Thread entry.
@@ -16465,6 +16465,7 @@ pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   PAGE_PTR page_to_flush = NULL;
   VPID vpid_to_flush = VPID_INITIALIZER;
   LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  int error_code = NO_ERROR;
 
   assert (rcv->pgptr == NULL);
   assert (rcv->length == sizeof (VPID));
@@ -16483,19 +16484,20 @@ pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, &addr);
   pgbuf_set_dirty (thread_p, page_to_flush, DONT_FREE);
 
-  /* A volume with temporary purposes is not synchronized by checkpoints, so write the restored header (and not an
-   * earlier version that a background flush may be writing) and synchronize it here. A failure is only written to the
+  /* The rollback of a volume addition restores boot_Db_parm, then the link in the previous volume, and then removes the
+   * file. Each of them must be on disk before the next one (see dwb_synchronize), so write the restored page (and not an
+   * earlier version that a background flush may be writing) and synchronize its volume here. dwb_synchronize does not
+   * synchronize a volume with temporary purposes, whose pages are written without DWB. A failure is only written to the
    * error log and does not replace the error of the caller that is rolling back: an error from a recovery function
-   * while rolling back is not expected. */
+   * while rolling back is not expected, and it would not stop the removal of the file. */
   er_stack_push ();
-  if (pgbuf_flush_and_wait (thread_p, page_to_flush) == NO_ERROR)
+  error_code = pgbuf_flush_and_wait (thread_p, page_to_flush);
+  pgbuf_unfix (thread_p, page_to_flush);
+  if (error_code == NO_ERROR)
     {
-      pgbuf_unfix (thread_p, page_to_flush);
       (void) disk_sync_if_temporary_purpose (thread_p, vpid_to_flush.volid);
-    }
-  else
-    {
-      pgbuf_unfix (thread_p, page_to_flush);
+      (void) dwb_synchronize (thread_p, fileio_get_volume_descriptor (vpid_to_flush.volid),
+			      fileio_get_volume_label (vpid_to_flush.volid, PEEK));
     }
   er_stack_pop ();
 
