@@ -20313,7 +20313,7 @@ end:
 	  result->info.expr.location = location;
 	  if (paren_type)
 	    {
-	      /* the operand left of (x OR FALSE) takes its place, parentheses included */
+	      /* the expression left by constant folding takes over the parentheses of the one it replaces */
 	      result->info.expr.paren_type = paren_type;
 	    }
 	}
