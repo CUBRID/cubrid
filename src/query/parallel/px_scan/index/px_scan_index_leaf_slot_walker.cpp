@@ -764,7 +764,15 @@ namespace parallel_index_scan
 		DB_MIDXKEY *mkey = db_get_midxkey (&key);
 		DB_VALUE ep;
 		if (mkey != nullptr
-		    && pr_midxkey_get_element_nocopy (mkey, kvr->num_index_term - 1, &ep, NULL, NULL) == NO_ERROR)
+		    && pr_midxkey_get_element_nocopy (mkey, kvr->num_index_term - 1, &ep, NULL, NULL) != NO_ERROR)
+		  {
+		    if (clear_key)
+		      {
+			pr_clear_value (&key);
+		      }
+		    return stop (stop_at_error (thread_p, ahead));
+		  }
+		if (mkey != nullptr)
 		  {
 		    if (DB_IS_NULL (&ep))
 		      {

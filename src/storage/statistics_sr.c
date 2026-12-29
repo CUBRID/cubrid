@@ -562,6 +562,12 @@ xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id_p, un
     {
       char *class_name = NULL;
 
+      if (lk_grant_code != LK_NOTGRANTED_DUE_TIMEOUT && er_errid () != NO_ERROR)
+	{
+	  /* the statement of a deadlock victim or of an interrupt must end with the error of the lock manager */
+	  goto exit_on_error;
+	}
+
       if (heap_get_class_name (thread_p, class_id_p, &class_name) != NO_ERROR)
 	{
 	  /* ignore */
@@ -616,6 +622,7 @@ xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id_p, un
   (void) catalog_end_access_with_dir_oid (thread_p, &catalog_access_info, NO_ERROR);
 
   lock_unlock_object (thread_p, class_id_p, oid_Root_class_oid, SCH_S_LOCK, false);
+  lk_grant_code = LK_NOTGRANTED;
 
   n_attrs = disk_repr_p->n_fixed + disk_repr_p->n_variable;
 
@@ -788,6 +795,10 @@ exit_on_error:
   if (cls_info_p)
     {
       catalog_free_class_info_and_init (cls_info_p);
+    }
+  if (lk_grant_code == LK_GRANTED)
+    {
+      lock_unlock_object (thread_p, class_id_p, oid_Root_class_oid, SCH_S_LOCK, false);
     }
 
   thread_p->pop_resource_tracks ();

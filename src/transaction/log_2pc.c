@@ -1770,7 +1770,7 @@ log_2pc_log_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   redo_crumb.data = data;
   redo_crumb.length = length;
   node = prior_lsa_alloc_and_copy_crumbs (thread_p, LOG_REDO_DATA, RVSP_2PC_SAVED_SPACES, &addr, 0, NULL, 1,
-					  &redo_crumb);
+					  &redo_crumb, MVCCID_NULL, LOG_PRIOR_WAIT_OR_FAIL);
   if (node == NULL)
     {
       ASSERT_ERROR_AND_SET (error_code);
@@ -1965,7 +1965,8 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 
   node =
     prior_lsa_alloc_and_copy_data (thread_p, LOG_2PC_PREPARE, RV_NOT_DEFINED, NULL, tdes->gtrinfo.info_length,
-				   (char *) tdes->gtrinfo.info_data, size, (char *) acq_locks.locks);
+				   (char *) tdes->gtrinfo.info_data, size, (char *) acq_locks.locks,
+				   LOG_PRIOR_WAIT_OR_FAIL);
   if (node == NULL)
     {
       if (acq_locks.locks != NULL)
@@ -2009,6 +2010,9 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
   /* it holds its prepared slot until its decision */
   logpb_flush_pages (thread_p, &start_lsa);
+  /* The coordinator decides on this answer, so the prepare record must be on disk before it goes, whatever
+   * async_commit says: logpb_flush_pages () does not wait for the flush with async_commit. */
+  logpb_flush_log_for_wal (thread_p, &start_lsa);
 
   return tdes->state;
 }
