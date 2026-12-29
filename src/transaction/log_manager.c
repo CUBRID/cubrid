@@ -5720,7 +5720,7 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
 					       TDE_ALGORITHM_NONE);
   if (data != data_buf)
     {
-      free (data);
+      free_and_init (data);
     }
   er_stack_pop ();
   if (LSA_ISNULL (&lsa))
@@ -12266,7 +12266,7 @@ cdc_drop_first_tran_change (std::deque<CDC_PRODUCER::tran_change> &changes)
 {
   if (changes.front ().user != NULL)
     {
-      free (changes.front ().user);
+      free_and_init (changes.front ().user);
     }
   changes.pop_front ();
 }
@@ -20610,6 +20610,12 @@ end:
   cdc_Gl.consumer.log_info = log_infos;
   cdc_Gl.consumer.log_info_size = total_length;
   cdc_Gl.consumer.num_log_info = num_log_info;
+
+  /* call_start_lsa, set above, must be seen no later than next_lsa: the producer reads next_lsa first (see
+   * cdc_loginfo_producer_execute). */
+  /* *INDENT-OFF* */
+  std::atomic_thread_fence (std::memory_order_release);
+  /* *INDENT-ON* */
   LSA_COPY (&cdc_Gl.consumer.next_lsa, start_lsa);	/* stores next lsa to consume */
 
   if (cdc_Gl.consumer.request == CDC_REQUEST_CONSUMER_TO_WAIT)
