@@ -709,7 +709,8 @@ static MVCCID vacuum_last_saved_entry_oldest_mvccid (THREAD_ENTRY * thread_p);
 static void vacuum_init_data_page_with_last_blockid (THREAD_ENTRY * thread_p, VACUUM_DATA_PAGE * data_page,
 						     VACUUM_LOG_BLOCKID blockid);
 static int vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p);
-static int vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID first_blockid);
+static int vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID first_blockid,
+						LOG_PAGEID oldest_op_pageid);
 static int vacuum_add_recovered_dropped_files (THREAD_ENTRY * thread_p);
 
 static int vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * block_data,
@@ -6291,6 +6292,7 @@ vacuum_data_newest_mvccid (THREAD_ENTRY * thread_p)
  * return	       : Error code.
  * thread_p (in)       : Thread entry.
  * first_blockid (in)  : First log block that is not in vacuum data.
+ * oldest_op_pageid (in) : Log page of the oldest MVCC op record in the recovered blocks.
  *
  * While vacuum is disabled, a dropped file is not added to the dropped files list (vacuum_rv_notify_dropped_file), so
  * its pages can be reused by another file while the blocks with its records are recovered here. Vacuum would then
@@ -6306,9 +6308,16 @@ vacuum_data_newest_mvccid (THREAD_ENTRY * thread_p)
  * The postpone record of a committed drop can precede the first block that vacuum still needs, and the archive with it
  * can be removed already (vacuum_min_log_pageid_to_keep). Such a drop is skipped without reading the postpone record:
  * every record of the file precedes it, so they are all in blocks vacuumed already.
+ * The log may not have the first pages of first_blockid any more: with nothing to vacuum, the last blockid is moved
+ * forward in memory only (vacuum_data_load_and_recover) and the archives before it are removed, and the blockid on disk
+ * stays behind until the next block is saved. The log of a new database can also start after that block. The walk then
+ * starts at the oldest page in the log. A file dropped before that page is skipped for the same reason as above.
+ * The walk does not start at oldest_op_pageid: a rolled-back create can have its RVVAC_NOTIFY_DROPPED_FILE undo record
+ * several blocks before its first MVCC op record (the index load is logged between the two).
  */
 static int
-vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID first_blockid)
+vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID first_blockid,
+				     LOG_PAGEID oldest_op_pageid)
 {
   char log_page_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
   char aux_page_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
@@ -6321,7 +6330,7 @@ vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID
   VACUUM_DROPPED_FILE dropped_file;
   MVCCID newest_mvccid;
   MVCCID mvccid;
-  LOG_PAGEID keep_from_pageid;
+  LOG_PAGEID first_pageid, oldest_pageid, keep_from_pageid;
   int error_code = NO_ERROR;
   struct created_file
   {
@@ -6333,19 +6342,29 @@ vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID
   std::vector<created_file> created_files;
   // *INDENT-ON*
 
+  LOG_CS_ENTER_READ_MODE (thread_p);
+  oldest_pageid = logpb_find_oldest_available_page_id (thread_p);
+  LOG_CS_EXIT (thread_p);
+  if (oldest_pageid == NULL_PAGEID || oldest_pageid > oldest_op_pageid)
+    {
+      /* the archives do not tell; the page of the oldest MVCC op record was read already */
+      oldest_pageid = oldest_op_pageid;
+    }
+  first_pageid = MAX (VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (first_blockid), oldest_pageid);
+
   newest_mvccid = vacuum_data_newest_mvccid (thread_p);
   /* the log before this page is not kept for vacuum (vacuum_update_keep_from_log_pageid) */
   if (vacuum_is_empty ())
     {
-      keep_from_pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (first_blockid);
+      keep_from_pageid = first_pageid;
     }
   else
     {
       keep_from_pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.get_first_blockid ());
     }
 
-  /* Find the first log record of the first block. */
-  log_lsa.pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (first_blockid);
+  /* Find the first log record from the first page. */
+  log_lsa.pageid = first_pageid;
   log_lsa.offset = 0;
   while (true)
     {
@@ -6593,6 +6612,7 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
   bool restore_log_header = false;
   MVCCID notify_oldest_floor = MVCCID_NULL;
   MVCCID global_oldest_visible = MVCCID_NULL;
+  LOG_PAGEID oldest_op_pageid = NULL_PAGEID;
 
   vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
 		 "vacuum_recover_lost_block_data, lsa = %lld|%d, global_oldest_visible_mvccid = %llu",
@@ -6738,6 +6758,7 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 	    {
 	      data.newest_mvccid = mvccid;
 	    }
+	  oldest_op_pageid = log_lsa.pageid;
 	  LSA_COPY (&log_lsa, &vacuum_info.prev_mvcc_op_log_lsa);
 	}
 
@@ -6770,7 +6791,7 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
     }
 
   /* Records of the recovered blocks may belong to files dropped while vacuum was disabled. */
-  error_code = vacuum_collect_dropped_files_in_log (thread_p, vacuum_Data.get_last_blockid () + 1);
+  error_code = vacuum_collect_dropped_files_in_log (thread_p, vacuum_Data.get_last_blockid () + 1, oldest_op_pageid);
   if (error_code != NO_ERROR)
     {
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
