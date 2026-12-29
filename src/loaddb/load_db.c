@@ -2118,16 +2118,8 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
 
   logddl_set_loaddb_file_type (LOADDB_FILE_TYPE_SCHEMA);
   logddl_set_load_filename (args.schema_file.c_str ());
-  /*
-   * CUBRID 8.2 should be compatible with earlier versions of CUBRID.
-   * Therefore, we do not perform user authentication when the loader
-   * is executing by DBA group user.
-   */
-  if (au_is_dba_group_member (Au_user))
-    {
-      AU_SAVE_AND_DISABLE (au_save);
-    }
 
+  /* authorization stays enabled even for a DBA group member: it is what protects the system catalog classes */
   /* a trigger file can be loaded as a schema file as well: its triggers are skipped the same way */
   if (ldr_exec_query_from_file (args.schema_file.c_str (), schema_fp, &schema_file_start_line, &args,
 				&skipped_trigger_cnt) != NO_ERROR)
@@ -2139,16 +2131,7 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
       print_log_msg (1, " done.\n\nRestart loaddb with '-%c %s:%d' option\n", LOAD_SCHEMA_FILE_S,
 		     args.schema_file.c_str (), schema_file_start_line);
       logddl_write_end ();
-      if (au_is_dba_group_member (Au_user))
-	{
-	  AU_RESTORE (au_save);
-	}
       return status;
-    }
-
-  if (au_is_dba_group_member (Au_user))
-    {
-      AU_RESTORE (au_save);
     }
 
   print_log_msg (1, "Schema loading from %s finished.\n", args.schema_file.c_str ());
