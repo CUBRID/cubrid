@@ -3473,6 +3473,7 @@ xcache_remember_variant_id (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_e
   XASL_CACHE_ENTRY *base;
   XASL_ID lookup_key;
   CACHE_TIME generation;
+  XASL_NODE_HEADER header;
   int variant;
 
   XASL_ID_SET_NULL (&lookup_key);
@@ -3497,7 +3498,18 @@ xcache_remember_variant_id (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_e
        * after this check, the entry that takes its place comes here later. */
       if (base->bind_dir != NULL && (xcache_entry->xasl_id.cache_flag & XCACHE_ENTRY_MARK_DELETED) == 0)
 	{
-	  XASL_ID_COPY (&base->bind_dir->variant_id[variant], &xcache_entry->xasl_id);
+	  qfile_load_xasl_node_header (thread_p, xcache_entry->stream.buffer, &header);
+	  if (header.xasl_flag & (XASL_LIMIT_OPT_FLAGS | LIKE_RECOMPILE_CANDIDATE))
+	    {
+	      /* a client that looks this plan up checks its LIMIT and LIKE values against the header, and compiles
+	       * when the plan does not suit them. One that had the XASL_ID from its prepare would skip that, so it
+	       * is not told the XASL_ID and looks the plan up. */
+	      XASL_ID_SET_NULL (&base->bind_dir->variant_id[variant]);
+	    }
+	  else
+	    {
+	      XASL_ID_COPY (&base->bind_dir->variant_id[variant], &xcache_entry->xasl_id);
+	    }
 	}
       pthread_mutex_unlock (&base->cache_clones_mutex);
     }
