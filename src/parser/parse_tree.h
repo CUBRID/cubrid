@@ -3424,7 +3424,8 @@ struct pt_update_info
   PT_HINT_ENUM hint;		/* hint flag */
   PT_NODE *with;		/* PT_WITH_CLAUSE */
   int num_parallel_threads;	/* number of parallel threads */
-  unsigned is_trigger_action:1;	/* the action of a trigger; not set for a statement of a procedure it calls */
+  unsigned has_trigger:1;	/* whether it has triggers */
+  unsigned has_unique:1;	/* whether there's unique constraint */
   unsigned server_update:1;	/* whether it can be server-side update */
   unsigned do_class_attrs:1;	/* whether it is on class attributes */
   unsigned rewrite_limit:1;	/* need to rewrite the limit clause */

@@ -10026,7 +10026,7 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
   const char *savepoint_name = NULL;
   int cursor_status;
   PT_NODE *check_where;
-  bool undoes_itself;
+  bool has_unique, has_trigger;
   bool has_delete, should_delete = false;
   bool client_check_serializable_conflict = false;
 
@@ -10041,6 +10041,12 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
 
   check_where =
     statement->node_type == PT_MERGE ? statement->info.merge.check_where : statement->info.update.check_where;
+  has_unique =
+    statement->node_type ==
+    PT_MERGE ? (statement->info.merge.flags & PT_MERGE_INFO_HAS_UNIQUE) : statement->info.update.has_unique;
+  /* For merge stmt, the savepoint has already been added in do_merge() or do_execute_merge(). we do not need to check
+   * the trigger any more. */
+  has_trigger = (statement->node_type == PT_UPDATE && statement->info.update.has_trigger);
   has_delete = (statement->node_type == PT_MERGE && statement->info.merge.update.has_delete);
 
   /* load data in update structures */
@@ -10052,11 +10058,8 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
       goto done;
     }
 
-  /* An error undoes the whole statement. For a trigger action of one row, the statement that fires the trigger does
-   * that: the flush of a savepoint can fail on rows which that statement keeps back to check them together. */
-  undoes_itself = (statement->node_type != PT_UPDATE || !statement->info.update.is_trigger_action
-		   || list_id->tuple_cnt > 1 || check_where || TM_TRAN_ISOLATION () >= TRAN_REP_READ);
-  if (undoes_itself)
+  /* if the list file contains more than 1 object we need to savepoint the statement to guarantee statement atomicity. */
+  if (list_id->tuple_cnt > 1 || check_where || has_unique || has_trigger || TM_TRAN_ISOLATION () >= TRAN_REP_READ)
     {
       if (savepoint_started == false)
 	{
@@ -10181,7 +10184,7 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
     }
 
   /* check uniques or SERIALIZABLE conflicts if not already checked */
-  if (undoes_itself)
+  if (has_unique || client_check_serializable_conflict)
     {
       /* need to check unique or SERIALIZABLE conflicts */
       for (idx = upd_cls_cnt - 1; idx >= 0; idx--)
@@ -10194,12 +10197,9 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
 	  error = sm_flush_for_multi_update (cls_info[idx].spec->info.spec.flat_entity_list->info.name.db_object);
 	  /* if error and a savepoint was created, rollback to savepoint. No need to rollback if the TM aborted the
 	   * transaction itself. */
-	  if (error < NO_ERROR)
+	  if ((error < NO_ERROR) && savepoint_name && (error != ER_LK_UNILATERALLY_ABORTED))
 	    {
-	      if (savepoint_name && (error != ER_LK_UNILATERALLY_ABORTED))
-		{
-		  (void) tran_abort_upto_system_savepoint (savepoint_name);
-		}
+	      (void) tran_abort_upto_system_savepoint (savepoint_name);
 	      break;
 	    }
 	}
@@ -10987,9 +10987,8 @@ do_update (PARSER_CONTEXT * parser, PT_NODE * statement)
    * function. Break out of the loop if necessary. */
   AU_SAVE_AND_DISABLE (au_save);
 
-  /* savepoint for statement atomicity; in a trigger, the statement that fires it undoes an UPDATE OBJECT */
+  /* savepoint for statement atomicity */
   if ((statement != NULL && statement->next != NULL)
-      || (statement->info.update.object != NULL && sp_In_trigger_depth == 0)
       || (TM_TRAN_ISOLATION () >= TRAN_REP_READ
 	  && (statement->info.update.object != NULL || !statement->info.update.server_update)))
     {
@@ -11184,6 +11183,8 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  PT_INTERNAL_ERROR (parser, "update");
 	  break;		/* stop while loop if error */
 	}
+      /* sm_class_has_triggers() checked if the class has active triggers */
+      statement->info.update.has_trigger = (bool) has_trigger;
 
       if (statement->info.update.spec->info.spec.remote_server_name)
 	{
@@ -11199,6 +11200,8 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      break;		/* stop while loop if error */
 	    }
 	}
+
+      statement->info.update.has_unique = (bool) has_unique;
 
       /* determine whether it can be server-side or OID list update */
       server_update = (!has_trigger && !has_virt
@@ -12013,9 +12016,8 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   CHECK_MODIFICATION_ERROR ();
 
-  /* savepoint for statement atomicity; in a trigger, the statement that fires it undoes an UPDATE OBJECT */
+  /* savepoint for statement atomicity */
   if ((statement != NULL && statement->next != NULL)
-      || (statement->info.update.object != NULL && sp_In_trigger_depth == 0)
       || (TM_TRAN_ISOLATION () >= TRAN_REP_READ
 	  && (statement->info.update.object != NULL || !statement->info.update.server_update)))
     {
@@ -20069,10 +20071,6 @@ do_scope (PARSER_CONTEXT * parser, PT_NODE * statement)
 					statement, in_trigger);
 	    sp_trigger_call_guard call_guard (in_trigger && PT_IS_SP (stmt->info.trigger_action.expression));
 
-	    if (stmt->info.trigger_action.expression->node_type == PT_UPDATE)
-	      {
-		stmt->info.trigger_action.expression->info.update.is_trigger_action = 1;
-	      }
 	    error = do_statement (parser, stmt->info.trigger_action.expression);
 	  }
 #endif
