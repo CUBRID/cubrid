@@ -4301,6 +4301,7 @@ cursor_error:
  *
  * Note: a statement evaluates the WITH CHECK OPTION of the view over the whole new row, which db_put () does not. The
  *	 right on the view is what an update of its rows needs, so the execution does not ask for one on its table.
+ *	 The check option is evaluated after the row is written, so a refused row goes back to the savepoint.
  */
 static int
 update_view_row (DB_OBJECT * obj, const std::vector < std::string > &names, const std::vector < DB_VALUE * >&values)
@@ -4309,6 +4310,7 @@ update_view_row (DB_OBJECT * obj, const std::vector < std::string > &names, cons
   std::vector < DB_VALUE > binds (values.size () + 1);
   DB_QUERY_RESULT *result = NULL;
   DB_SESSION *session;
+  const char *savepoint_name = "ViewRowUpdate";
   int error, stmt_id, save;
 
   error = db_check_authorization (db_get_class (obj), DB_AUTH_UPDATE);
@@ -4331,6 +4333,12 @@ update_view_row (DB_OBJECT * obj, const std::vector < std::string > &names, cons
       binds[i + 1].need_clear = false;
     }
 
+  error = tran_system_savepoint (savepoint_name);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
   AU_SAVE_AND_DISABLE (save);
   session = db_open_buffer (sql.c_str ());
   if (session == NULL)
@@ -4349,6 +4357,12 @@ update_view_row (DB_OBJECT * obj, const std::vector < std::string > &names, cons
   if (result != NULL)
     {
       db_query_end (result);
+    }
+  if (error < 0 && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      er_stack_push ();
+      (void) tran_abort_upto_system_savepoint (savepoint_name);
+      er_stack_pop ();
     }
 
   return error < 0 ? error : NO_ERROR;
