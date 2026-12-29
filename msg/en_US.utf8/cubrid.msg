@@ -215,7 +215,7 @@ $set 5 MSGCAT_SET_ERROR
 143 Encountered a class with no owner.
 144 Unable to access user object.
 145 Cannot issue grant/revoke commands to yourself.
-146 Cannot issue GRANT/REVOKE to owner of a %1$s.
+146 Cannot issue GRANT to owner of a %1$s.
 147 No GRANT option.
 148 Cannot obtain write lock on authorization object.
 149 Cannot create instance of authorization object.
@@ -1612,7 +1612,28 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1455 The stored DEFAULT expression of "%1$s" cannot be restored.
 
-1456 Last Error
+1456 The limit of the memory that statements use (runtime_memory_limit) is %1$zu bytes. The page buffer (data_buffer_size), the log buffer (log_buffer_size) and the plan cache (max_plan_cache_entries) leave %2$zu of %3$zu bytes of memory for them. A statement that exceeds a small limit ends with an error, and a limit above what is left can exhaust the memory: lower those parameters, or set runtime_memory_limit.
+
+1457 Package "%1$s" already exists.
+1458 Package Body "%1$s" already exists.
+1459 Package "%1$s" does not exist.
+1460 Package Body "%1$s" does not exist.
+1461 Package compile error: %1$s
+1462 The owner or a member of DBA group can %1$s a package.
+1463 Dropping a system generated package is not allowed.
+1464 Package procedure's unique name must be shorter than 255 bytes.
+1465 Duplicate package name '%1$s' in the name list.
+
+1466 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+
+1467 %1$s cannot be applied to package routine '%2$s'.
+1468 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1469 Creating a system generated package or its body is not allowed.
+1470 Altering a system generated package is not allowed.
+
+1471 EXECUTE authorization failure on %1$s '%2$s'.
+
+1472 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -1783,6 +1804,9 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 141 Length of a sensitivity label name must be between 1 and %1$d bytes.
 142 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
 143 PARALLEL n is for an offline index build. Use WITH ONLINE PARALLEL n for an online one.
+144 invalid create package.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
+145 END has no matching BEGIN, IF, LOOP or CASE.
+146 invalid create package body.\n  CREATE [OR REPLACE] PACKAGE BODY [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>]
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.
@@ -2145,6 +2169,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 354 BLOB literal exceeds 128 MiB. Values over 128 MiB can be loaded with BLOB_FROM_FILE or BFILE_TO_BLOB (up to 4 GiB).
 355 Invalid DEFAULT clause: '%1$s' cannot be used in an expression without parentheses, which stands for its value at DDL time; wrap the expression in parentheses to evaluate it each time, e.g. DEFAULT (...).
 
+356 Package "%1$s" does not exist.
+357 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME
@@ -2449,3 +2475,5 @@ $set 17 MSGCAT_SET_GLOSSARY
 4 server
 5 synonym
 6 procedure
+7 package
+8 function

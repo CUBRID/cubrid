@@ -170,7 +170,8 @@ namespace parallel_query
 
       QFILE_TUPLE_VALUE_TYPE_LIST type_list;
       type_list.type_cnt = merge_infop->ls_pos_cnt;
-      type_list.domp = (TP_DOMAIN **) malloc (type_list.type_cnt * sizeof (TP_DOMAIN *));
+      type_list.domp =
+	      (TP_DOMAIN **) db_private_alloc (thread_p, MAX (type_list.type_cnt, 1) * sizeof (TP_DOMAIN *));
       if (type_list.domp == NULL)
 	{
 	  px_worker_manager->release_workers ();
@@ -197,7 +198,7 @@ namespace parallel_query
 	  if (manager.m_outputs[i] == NULL)
 	    {
 	      destroy_lists (thread_p, manager.m_outputs);
-	      free_and_init (type_list.domp);
+	      db_private_free_and_init (thread_p, type_list.domp);
 	      px_worker_manager->release_workers ();
 	      return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
 	    }
@@ -209,7 +210,7 @@ namespace parallel_query
 	  if (error != NO_ERROR)
 	    {
 	      destroy_lists (thread_p, manager.m_outputs);
-	      free_and_init (type_list.domp);
+	      db_private_free_and_init (thread_p, type_list.domp);
 	      px_worker_manager->release_workers ();
 	      return error;
 	    }
@@ -231,7 +232,7 @@ namespace parallel_query
 	    task_mgr.clear_interrupt (*thread_p);
 	    release_worker_stats (thread_p, manager);
 	    destroy_lists (thread_p, manager.m_outputs);
-	    free_and_init (type_list.domp);
+	    db_private_free_and_init (thread_p, type_list.domp);
 	    px_worker_manager->release_workers ();
 
 	    assert_release_error (er_errid () != NO_ERROR);
@@ -245,7 +246,7 @@ namespace parallel_query
 	}
       release_worker_stats (thread_p, manager);
 
-      free_and_init (type_list.domp);
+      db_private_free_and_init (thread_p, type_list.domp);
       int base = 0;
       while (base < range_cnt - 1 && manager.m_outputs[base]->tuple_cnt == 0)
 	{

@@ -30,7 +30,7 @@
 typedef rapidjson::UTF8<> JSON_ENCODING;
 typedef rapidjson::GenericValue<JSON_ENCODING, JSON_PRIVATE_MEMPOOL> JSON_VALUE;
 
-class JSON_DOC : public rapidjson::GenericDocument <JSON_ENCODING, JSON_PRIVATE_MEMPOOL>
+class JSON_DOC : public rapidjson::GenericDocument <JSON_ENCODING, JSON_PRIVATE_MEMPOOL, JSON_MALLOC_ALLOCATOR>
 {
   public:
     bool IsLeaf ();
