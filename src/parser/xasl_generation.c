@@ -13248,7 +13248,17 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 
 		case PT_ROW_COUNT:
 		  {
-		    regu = pt_make_regu_arith (NULL, r1, NULL, T_ROW_COUNT, domain);
+		    /* a constant of this XASL: a statement with ROW_COUNT () is never cached or prepared, so every
+		     * execution makes its own. Not T_ROW_COUNT, as the session on the server learns the count only
+		     * with a commit request */
+		    PT_NODE *row_count_val = pt_make_integer_value (parser, pt_get_row_count ());
+		    if (row_count_val == NULL)
+		      {
+			PT_ERRORm (parser, node, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+			return NULL;
+		      }
+		    regu = pt_to_regu_variable (parser, row_count_val, unbox);
+		    parser_free_node (parser, row_count_val);
 		    break;
 		  }
 
