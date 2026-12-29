@@ -158,6 +158,7 @@ namespace cubconn
       std::int32_t query_timeout;
       std::int32_t max_string_length;
       std::int32_t trigger_action_flag;
+      std::int32_t multi_stmt_unexecuted;
       std::int32_t stripped_column_name;
       std::int32_t net_buf_size;
       std::int32_t appl_server_max_size;	/* APPL_SERVER_MAX_SIZE in KB: the session memory's soft limit, 0 for none */

@@ -12830,7 +12830,7 @@ check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_st
       srv_handle->statements_refused = false;
     }
 
-  if (shm_appl->multi_stmt_unexecuted == MULTI_STMT_UNEXECUTED_IGNORE)
+  if (CAS_SHM_CFG (multi_stmt_unexecuted) == MULTI_STMT_UNEXECUTED_IGNORE)
     {
       return NO_ERROR;
     }

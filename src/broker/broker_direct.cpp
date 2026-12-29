@@ -1512,6 +1512,7 @@ namespace brd
     config.query_timeout = shm->query_timeout;
     config.max_string_length = shm->max_string_length;
     config.trigger_action_flag = shm->trigger_action_flag;
+    config.multi_stmt_unexecuted = shm->multi_stmt_unexecuted;
     config.stripped_column_name = shm->stripped_column_name;
     config.net_buf_size = shm->net_buf_size;
     config.appl_server_max_size = shm->appl_server_max_size;
