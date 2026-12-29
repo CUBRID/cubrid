@@ -222,6 +222,21 @@ namespace cubconn
 	      out.driver_version[version_size] = '\0';
 	    }
 	}
+      /* csql puts the name of its host there, behind an empty version */
+      out.client_host[0] = '\0';
+      if (std::strcmp (out.url, CSQL_CONNECT_URL) == 0)
+	{
+	  copy_field (out.client_host, sizeof (out.client_host), p + sizeof (CSQL_CONNECT_URL) + 1,
+		      sizeof (out.client_host) - 1);
+	  for (const char *c = out.client_host; *c != '\0'; c++)
+	    {
+	      if (*c <= ' ' || *c > '~')
+		{
+		  out.client_host[0] = '\0';	/* no host name: the server's own is taken */
+		  break;
+		}
+	    }
+	}
       p += SRV_CON_URL_SIZE;
       std::memcpy (out.session_id, p, SRV_CON_DBSESS_ID_SIZE);
 
@@ -1307,9 +1322,11 @@ namespace cubconn
 	  snprintf (cas_name, sizeof (cas_name), "%s_%s_%d", broker_name, APPL_SERVER_CAS_NAME, shm_as_index + 1);
 	  program_name = cas_name;
 	}
-      else if (std::strcmp (info.url, "thin_csql") == 0)
+      else if (std::strcmp (info.url, CSQL_CONNECT_URL) == 0)
 	{
 	  program_name = UTIL_CSQL_NAME;
+	  /* USER () and the transaction table name the host that csql runs on */
+	  std::memcpy (ctx->client_host, info.client_host, sizeof (ctx->client_host));
 	}
 
       if (resumed)
@@ -1391,7 +1408,7 @@ namespace cubconn
 	    {
 	      const bool prompt_pw =
 		      (err == ER_AU_REJECT_LOGIN && ctx->au_context.prompt_password && info.db_passwd[0] == '\0'
-		       && (std::strcmp (info.url, "thin_csql") == 0 || is_utility)
+		       && (std::strcmp (info.url, CSQL_CONNECT_URL) == 0 || is_utility)
 		       && params.driver_header[SRV_CON_MSG_IDX_RESERVED2] == CSQL_CONNECT_PROMPT_PASSWORD);
 	      send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, DBMS_ERROR_INDICATOR, err, message,
 				prompt_pw);

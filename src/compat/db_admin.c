@@ -2351,9 +2351,16 @@ db_get_user_and_host_name (void)
   char hostname[CUB_MAXHOSTNAMELEN];
   int len;
 
-  if (GETHOSTNAME (hostname, CUB_MAXHOSTNAMELEN) != 0)
+#if defined (SERVER_MODE)
+  /* the host of the csql that the session serves */
+  strlcpy (hostname, csc_current ()->client_host, sizeof (hostname));
+  if (hostname[0] == '\0')
+#endif
     {
-      return NULL;
+      if (GETHOSTNAME (hostname, CUB_MAXHOSTNAMELEN) != 0)
+	{
+	  return NULL;
+	}
     }
 
   username = db_get_user_name ();

@@ -522,7 +522,12 @@ boot_check_and_fill_connection_info (BOOT_CLIENT_CREDENTIAL * client_credential,
     }
   if (client_credential->host_name.empty ())
     {
+#if defined (SERVER_MODE)
+      const char *client_host = csc_current ()->client_host;
+      client_credential->host_name = client_host[0] != '\0' ? client_host : boot_get_host_name ();
+#else
       client_credential->host_name = boot_get_host_name ();
+#endif
     }
 
   if (!is_createdb)

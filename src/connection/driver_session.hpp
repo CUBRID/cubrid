@@ -54,6 +54,7 @@ namespace cubconn
       char url[513];
       char session_id[20];
       char driver_version[20];	/* empty when the driver sent none */
+      char client_host[CUB_MAXHOSTNAMELEN];	/* csql's host; empty when it sent none */
       bool is_health_check;
     };
 

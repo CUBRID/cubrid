@@ -84,6 +84,10 @@ class client_session_context
      * kept session is taken up again by this user (boot_resume_client) */
     char connect_user[DB_MAX_USER_LENGTH + 1] = "";
 
+    /* the host of the csql that the session serves; empty for a driver, which has the server's as a broker of that
+     * host gave it */
+    char client_host[CUB_MAXHOSTNAMELEN] = "";
+
     /* object_accessor.c: method invocation nesting and the last method error */
     int obj_method_call_level = 0;
     char *obj_method_error_msg = nullptr;

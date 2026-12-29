@@ -478,7 +478,8 @@ wire_build_driver_header (char *header, const char *passwd)
 static void
 wire_build_db_info (char *buf, const char *db, const char *user, const char *passwd)
 {
-  char url[sizeof (UTIL_CONNECT_URL_PREFIX) + sizeof (wire_Utility)] = "thin_csql";
+  char url[sizeof (UTIL_CONNECT_URL_PREFIX) + sizeof (wire_Utility)] = CSQL_CONNECT_URL;
+  char *url_field = buf + SRV_CON_DBNAME_SIZE + SRV_CON_DBUSER_SIZE + SRV_CON_DBPASSWD_SIZE;
 
   if (wire_Cdc)
     {
@@ -492,7 +493,18 @@ wire_build_db_info (char *buf, const char *db, const char *user, const char *pas
   wire_copy (buf, SRV_CON_DBNAME_SIZE, db);
   wire_copy (buf + SRV_CON_DBNAME_SIZE, SRV_CON_DBUSER_SIZE, user != NULL ? user : "");
   wire_copy (buf + SRV_CON_DBNAME_SIZE + SRV_CON_DBUSER_SIZE, SRV_CON_DBPASSWD_SIZE, passwd != NULL ? passwd : "");
-  wire_copy (buf + SRV_CON_DBNAME_SIZE + SRV_CON_DBUSER_SIZE + SRV_CON_DBPASSWD_SIZE, SRV_CON_URL_SIZE, url);
+  wire_copy (url_field, SRV_CON_URL_SIZE, url);
+  if (!wire_Cdc && wire_Utility[0] == '\0')
+    {
+      /* behind the url: a driver's version, which csql leaves empty, and the host of csql for USER () */
+      char *host = url_field + sizeof (CSQL_CONNECT_URL) + 1;
+
+      if (GETHOSTNAME (host, CUB_MAXHOSTNAMELEN) != 0)
+	{
+	  host[0] = '\0';
+	}
+      host[CUB_MAXHOSTNAMELEN - 1] = '\0';
+    }
 }
 
 static void

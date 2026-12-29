@@ -56,6 +56,8 @@ extern "C"
 #define CSQL_CONNECT_PROMPT_PASSWORD    1
 /* a thin command tool that ran as DBA without a password asks the server to take its OS user for the login */
 #define UTIL_CONNECT_TRUST_OS_USER      2
+/* the url of the thin csql's connection; an empty driver version and the name of its host stand behind it */
+#define CSQL_CONNECT_URL                "thin_csql"
 /* the url of a thin command tool's connection is this prefix and the utility's name */
 #define UTIL_CONNECT_URL_PREFIX         "thin_util:"
 #define CDC_CONNECT_URL_PREFIX          "cdc:"	/* the session of the CDC API (CAS_CSQL_SUB_CDC) */
