@@ -2124,6 +2124,7 @@ extern "C"
   extern FILE *util_server_fopen (const char *path, const char *mode);
   extern int util_server_remove (const char *path);
   extern int util_server_access (const char *path, int mode);
+  extern bool util_server_is_regular_file (const char *path);
   extern ssize_t util_server_write (int fd, const void *buf, size_t size);
   extern int util_server_close (int fd);
   extern bool util_server_tool_files (void);

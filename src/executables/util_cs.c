@@ -7469,7 +7469,7 @@ util_server_close (int fd)
   return close (fd);
 }
 
-/* remove () and access () for a path of the tool's command line */
+/* remove () and access () for a path of the tool's command line, and whether it is a regular file */
 int
 util_server_remove (const char *path)
 {
@@ -7492,6 +7492,19 @@ util_server_access (const char *path, int mode)
       return util_tool_path_op (CAS_CSQL_FILE_ACCESS, mode, 0, path, NULL);
     }
   return access (util_server_path (path, buf), mode);
+}
+
+bool
+util_server_is_regular_file (const char *path)
+{
+  char buf[PATH_MAX];
+  struct stat st;
+
+  if (csql_tool_files ())
+    {
+      return util_tool_path_op (CAS_CSQL_FILE_ACCESS, CAS_CSQL_FILE_A_REGULAR, 0, path, NULL) == 0;
+    }
+  return stat (util_server_path (path, buf), &st) == 0 && S_ISREG (st.st_mode);
 }
 
 /*

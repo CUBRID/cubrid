@@ -258,13 +258,14 @@ extern "C"
 #define CAS_CSQL_FILE_WRITE                     3	/* a handle, 1 to write at the offset; else at the end */
 #define CAS_CSQL_FILE_CLOSE                     4
 #define CAS_CSQL_FILE_REMOVE                    5
-#define CAS_CSQL_FILE_ACCESS                    6	/* the mode of access () */
+#define CAS_CSQL_FILE_ACCESS                    6	/* the mode of access (), or CAS_CSQL_FILE_A_REGULAR */
 #define CAS_CSQL_FILE_CREATE_CHECK              7	/* create the name and remove it: unloaddb's hash file */
 /* Ends the last reply of a request whose connection the server gave up (its tool did not answer a file operation
  * in time, or its transaction was killed): the session is closed after this frame. The tool shows what the frame
  * carries and ends as a client that lost its server. Empty. */
 #define CAS_CSQL_CHUNK_LOST                     12
 #define CAS_CSQL_CHUNK_CDC                      13	/* the packed answer of a CAS_CSQL_SUB_CDC request */
+#define CAS_CSQL_FILE_A_REGULAR                 0x100	/* is it a regular file */
 #define CAS_CSQL_FILE_O_WRITE                   1
 #define CAS_CSQL_FILE_O_READ                    2
 #define CAS_CSQL_FILE_O_APPEND                  4	/* else a file opened for writing is truncated */

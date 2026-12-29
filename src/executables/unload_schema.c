@@ -7211,11 +7211,16 @@ emit_internal_lob_mark (print_output & output_ctx, const char *output_filename)
 {
   static const char word[] = "lob";
   FILE *file = NULL;
+#if defined (SERVER_MODE)
+  const bool is_regular = util_server_is_regular_file (output_filename);
+#else
   struct stat file_stat;
+  const bool is_regular = stat (output_filename, &file_stat) == 0 && S_ISREG (file_stat.st_mode);
+#endif
   int c, prev = 0, matched = 0;
 
   /* only a regular file can be read again: a FIFO would wait for its own output */
-  if (stat (output_filename, &file_stat) == 0 && S_ISREG (file_stat.st_mode))
+  if (is_regular)
     {
       file = fopen_ex (output_filename, "r");
     }

@@ -348,6 +348,10 @@ wire_file_op (int op, int handle, int arg1, int arg2, off_t offset, const char *
 	}
       if (op == CAS_CSQL_FILE_ACCESS)
 	{
+	  if (arg1 == CAS_CSQL_FILE_A_REGULAR)
+	    {
+	      return stat (body, &st) != 0 ? -errno : S_ISREG (st.st_mode) ? 0 : -EINVAL;
+	    }
 	  return access (body, arg1) == 0 ? 0 : -errno;
 	}
       for (handle = 0; handle < slots && wire_File_fd[handle] >= 0; handle++)
