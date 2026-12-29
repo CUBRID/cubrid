@@ -415,6 +415,8 @@ dblink_2pc_send_decision_one_participant (int gtrid, DBLINK_CONN_INFO * particip
    * (xlog_2pc_check_heuristic ()), so that it is kept and sent again. */
   (void) cci_set_answer_deadline (conn_handle, DBLINK_DECISION_WAIT_MSEC);
   err = cci_xa_end_tran (conn_handle, &xid, type, &err_buf);
+  /* A CAS that answers with an error keeps the connection, which may go into the pool of the driver (CCI_PCONNECT) */
+  (void) cci_set_answer_deadline (conn_handle, 0);
   /* cci_disconnect resets the error buffer it is given, so give it its own: err_buf
    * must keep the XA end-tran result inspected below. */
   (void) cci_disconnect (conn_handle, &disconn_err_buf);

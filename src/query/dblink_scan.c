@@ -754,6 +754,10 @@ dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort)
 	    (void) cci_set_answer_deadline (dblink->conn_info.conn_handle, DBLINK_KILL_WAIT_MSEC);
 	  }
 	rc = cci_end_tran (dblink->conn_info.conn_handle, is_abort ? CCI_TRAN_ROLLBACK : CCI_TRAN_COMMIT, &err_buf);
+	/* The disconnect below puts the connection into the pool of the driver when the remote broker has
+	 * CCI_PCONNECT=ON, and the next session to the same server would get the limit along. The driver clears it
+	 * there too; the transaction has ended here, so the rollback cci_disconnect () sends finds nothing to wait for. */
+	(void) cci_set_answer_deadline (dblink->conn_info.conn_handle, 0);
       }
       if (rc < 0 && tran_error == NO_ERROR)
 	{
@@ -896,6 +900,9 @@ dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char
 
   if (conn_handle < 0)
     {
+      /* Not limited by a kill or an interrupt: there is no handle to set a deadline on before the connect returns.
+       * It waits for loginTimeout (30 s by default) when the remote server does not answer, and killtran may fail
+       * meanwhile. */
       conn_handle = cci_connect_with_url_ex (conn_url, (char *) user, (char *) pwd, &err_buf);
       if (conn_handle < 0)
 	{
