@@ -2229,6 +2229,7 @@ $set 9 MSGCAT_SET_PARSER_RUNTIME
 81 '%1$s'은 auto_increment 객체로서 serial 객체처럼 변경할 수 없습니다.
 82 유효하지 않은 JSON: '%1$s'.
 83 Vclass %1$s is not updatable. Please check if any of its related classes are marked as REUSE_OID.
+84 컬럼 %1$s 은(는) 문장에 병합되지 않는 뷰(예: LIMIT 또는 ROWNUM 이 있는 뷰)의 식이므로 갱신할 수 없습니다.
 
 $set 11 MSGCAT_SET_AUTHORIZATION
 1 *** 잘못된 캐시 ***

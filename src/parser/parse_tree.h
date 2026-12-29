@@ -3496,7 +3496,7 @@ struct pt_merge_info
 #define PT_MERGE_INFO_INSERT_ONLY 4
 /* name resolution filled in the INSERT column list the statement omits */
 #define PT_MERGE_INFO_INSERT_COLUMNS_FILLED 8
-/* the DELETE condition holds the assigned values already (mq_expand_merge_derived_target ()) */
+/* the DELETE condition holds the assigned values already (mq_check_merge_derived_target ()) */
 #define PT_MERGE_INFO_DELETE_COND_ASSIGNED 16
   short flags;			/* statement specific flags */
 };
