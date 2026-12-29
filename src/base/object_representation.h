@@ -1224,7 +1224,7 @@ extern char *or_pack_string_with_length (char *ptr, const char *string, int leng
 extern char *or_pack_errcode (char *ptr, int error);
 extern char *or_pack_oid (char *ptr, const OID * oid);
 extern char *or_pack_oid_array (char *ptr, int n, const OID * oids);
-extern char *or_pack_hfid (const char *ptr, const HFID * hfid);
+extern char *or_pack_hfid (char *ptr, const HFID * hfid);
 extern char *or_pack_btid (char *buf, const BTID * btid);
 extern char *or_pack_ehid (char *buf, EHID * btid);
 extern char *or_pack_recdes (char *buf, RECDES * recdes);
