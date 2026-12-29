@@ -38,6 +38,9 @@ namespace cubstorage
 {
   namespace
   {
+    // written when a table is loaded or its map grows, read once a second; on a line of its own
+    alignas (64) std::atomic<std::int64_t> bestspace_total_bytes (0);
+
     constexpr std::uint64_t ALL_NOT_DATA = 0xEEEEEEEEEEEEEEEEULL;
     constexpr std::uint64_t ALL_UNVERIFIED = 0xFFFFFFFFFFFFFFFFULL;
 
@@ -136,6 +139,18 @@ namespace cubstorage
   // bestspace_map
   //////////////////////////////////////////////////////////////////////////
 
+  void
+  bestspace_count_bytes (std::int64_t delta)
+  {
+    bestspace_total_bytes.fetch_add (delta, std::memory_order_relaxed);
+  }
+
+  std::int64_t
+  bestspace_get_total_bytes ()
+  {
+    return bestspace_total_bytes.load (std::memory_order_relaxed);
+  }
+
   bestspace_map::bestspace_map ()
     : m_inline_persist_dirty (0)
     , m_root (nullptr)
@@ -177,10 +192,12 @@ namespace cubstorage
       }
     m_claim_floor.store (0);
     m_claim_floor_epoch.store (0);
+    bestspace_count_bytes (sizeof (bestspace_map));
   }
 
   bestspace_map::~bestspace_map ()
   {
+    bestspace_count_bytes (-static_cast<std::int64_t> (m_bytes.load (std::memory_order_relaxed)));
     free_tree (m_root.load ());
     free_radix (m_radix.load (), 0);
     bsmap_free (m_spare.mid);
@@ -597,7 +614,7 @@ namespace cubstorage
     node = bsmap_alloc<T> ();
     if (node != nullptr)
       {
-	m_bytes.fetch_add (sizeof (T), std::memory_order_relaxed);
+	count_bytes (sizeof (T));
 	if (use_spares)
 	  {
 	    count (CNT_NODE_FALLBACK);
@@ -626,7 +643,7 @@ namespace cubstorage
     node = bsmap_alloc<rnode> ();
     if (node != nullptr)
       {
-	m_bytes.fetch_add (sizeof (rnode), std::memory_order_relaxed);
+	count_bytes (sizeof (rnode));
 	if (use_spares)
 	  {
 	    count (CNT_NODE_FALLBACK);
@@ -761,8 +778,8 @@ namespace cubstorage
 	  rnodes[num_rnodes] = nullptr;
 	  got.rnodes++;
 	}
-      m_bytes.fetch_add (got.mid * sizeof (middir) + got.leaf * sizeof (leafdir) + got.grp * sizeof (group)
-			 + got.rnodes * sizeof (rnode), std::memory_order_relaxed);
+      count_bytes (got.mid * sizeof (middir) + got.leaf * sizeof (leafdir) + got.grp * sizeof (group)
+		   + got.rnodes * sizeof (rnode));
       count (CNT_NODE_RESERVED, got.mid + got.leaf + got.grp + got.rnodes);
       if (complete && m_num_sectors.load (std::memory_order_relaxed) == s)
 	{
@@ -1944,6 +1961,13 @@ namespace cubstorage
   {
     assert (code <= NUM_TIERS);
     return m_tier_feedback[code].load (std::memory_order_relaxed);
+  }
+
+  void
+  bestspace_map::count_bytes (std::size_t bytes)
+  {
+    m_bytes.fetch_add (bytes, std::memory_order_relaxed);
+    bestspace_count_bytes (static_cast<std::int64_t> (bytes));
   }
 
   void
