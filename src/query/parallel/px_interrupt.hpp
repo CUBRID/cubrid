@@ -19,13 +19,10 @@
 #define _PX_INTERRUPT_HPP_
 
 #include <atomic>
-#include <memory>
 #include <mutex>
 #include <new>
 #include <vector>
-#include "error_code.h"
 #include "error_context.hpp"
-#include "error_manager.h"
 namespace parallel_query
 {
   class interrupt
@@ -67,21 +64,31 @@ namespace parallel_query
       static constexpr bool s_no_logging = false;
       std::mutex m_mutex;
       std::vector<er_message *> m_error_messages;
-      std::atomic<bool> m_has_lost_message;	/* a worker had no memory to pass its message on */
+      er_message *m_first_message;	// made here: the error of the worker may be that there is no memory
       err_messages_with_lock()
 	:m_mutex (),
 	 m_error_messages (),
-	 m_has_lost_message (false)
-      {}
+	 m_first_message (nullptr)
+      {
+	try
+	  {
+	    m_error_messages.reserve (1);
+	    m_first_message = new er_message (s_no_logging);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    // move_top_error_message_to_this () tries again
+	  }
+      }
       ~err_messages_with_lock()
       {
+	delete m_first_message;
 	for (auto *msg : m_error_messages)
 	  {
 	    delete msg;
 	  }
 	m_error_messages.clear();
       }
-      /* does not throw: the callers raise the interrupt next, which the other threads must see */
       inline int move_top_error_message_to_this ()
       {
 	auto &err_level = cuberr::context::get_thread_local_context ().get_current_error_level ();
@@ -89,27 +96,29 @@ namespace parallel_query
 	  {
 	    return 0;
 	  }
-	int err_id = err_level.err_id;
 	std::lock_guard<std::mutex> lock (m_mutex);
-	try
+	int err_id = err_level.err_id;
+	if (m_first_message != nullptr)
 	  {
-	    std::unique_ptr<er_message> message (new cuberr::er_message (s_no_logging));
-	    m_error_messages.push_back (message.get ());
-	    message.release ()->swap (err_level);
+	    m_error_messages.push_back (m_first_message);
+	    m_first_message = nullptr;
 	  }
-	catch (const std::bad_alloc &)
+	else
 	  {
-	    m_has_lost_message.store (true);
+	    try
+	      {
+		m_error_messages.reserve (m_error_messages.size () + 1);
+		m_error_messages.push_back (new er_message (s_no_logging));
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		// the leader has the error of another worker
+		err_level.clear_error ();
+		return err_id;
+	      }
 	  }
+	m_error_messages.back()->swap (err_level);
 	return err_id;
-      }
-      /* the leader calls it after it looked for a message: a query that failed must not end without an error */
-      inline void set_error_if_message_lost () const
-      {
-	if (m_has_lost_message.load () && er_errid () == NO_ERROR)
-	  {
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cuberr::er_message));
-	  }
       }
   };
 }

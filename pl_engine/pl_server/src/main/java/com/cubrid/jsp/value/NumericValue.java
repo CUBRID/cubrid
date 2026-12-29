@@ -46,16 +46,16 @@ public class NumericValue extends Value {
 
     private BigDecimal value;
     public static final int DB_MAX_FIXED_NUMERIC_PRECISION = 38;
-    public static final int DB_MIN_FIXED_NUMERIC_SCALE = -84;
-    public static final int DB_MAX_FIXED_NUMERIC_SCALE = 127;
+    public static final short DB_MIN_FIXED_NUMERIC_SCALE = -84;
+    public static final short DB_MAX_FIXED_NUMERIC_SCALE = 127;
 
     public static final int DB_MAX_NUMERIC_PRECISION = 40;
     public static final int DB_MIN_NUMERIC_PRECISION = 1;
-    public static final int DB_MAX_NUMERIC_SCALE = 252;
-    public static final int DB_MIN_NUMERIC_SCALE = -214;
+    public static final short DB_MAX_NUMERIC_SCALE = 252;
+    public static final short DB_MIN_NUMERIC_SCALE = -214;
 
     public static final int DB_DEFAULT_NUMERIC_PRECISION = DB_MAX_NUMERIC_PRECISION;
-    public static final int DB_DEFAULT_NUMERIC_SCALE = 0;
+    public static final short DB_DEFAULT_NUMERIC_SCALE = 0;
 
     public NumericValue(String value) {
         super();
@@ -73,34 +73,6 @@ public class NumericValue extends Value {
         }
         this.value = value;
         this.dbType = DBType.DB_NUMERIC;
-    }
-
-    public static class PrecisionScale {
-        public final int precision;
-        public final int scale;
-
-        public PrecisionScale(int precision, int scale) {
-            this.precision = precision;
-            this.scale = scale;
-        }
-    }
-
-    public static PrecisionScale calculatePrecisionScale(String valStr) {
-        if (valStr == null) {
-            assert (false);
-            return null;
-        }
-
-        BigDecimal bd = new BigDecimal(valStr);
-        int precision = bd.precision();
-        int scale = bd.scale();
-
-        if (precision > DB_MAX_NUMERIC_PRECISION) {
-            scale -= (precision - DB_MAX_NUMERIC_PRECISION);
-            precision = DB_MAX_NUMERIC_PRECISION;
-        }
-
-        return new PrecisionScale(precision, scale);
     }
 
     public static BigDecimal adjustPrecisionScale(BigDecimal bd) {
