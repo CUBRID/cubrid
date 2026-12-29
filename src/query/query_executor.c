@@ -5942,7 +5942,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	{
 	  context->slab =
 	    qdata_slab_create (thread_p, key, proc->g_agg_list, proc->g_func_count,
-			       keep_first ? MIN (2 * tpldesc->tpl_size, 512) : 0, qexec_hash_gby_budget (context));
+			       keep_first ? MIN (2 * tpldesc->tpl_size, 512) : 0);
 	  if (context->slab == NULL)
 	    {
 	      ASSERT_ERROR_AND_SET (rc);
@@ -5951,7 +5951,8 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	  context->hash_table->slab = context->slab;
 	}
 
-      rc = qdata_slab_new_group (thread_p, context->slab, key, keep_first ? tpldesc->tpl_size : 0, &new_group);
+      rc = qdata_slab_new_group (thread_p, context->slab, key, keep_first ? tpldesc->tpl_size : 0,
+				 qexec_hash_gby_budget (context), &new_group);
       if (rc != NO_ERROR)
 	{
 	  return rc;
@@ -6156,9 +6157,9 @@ static bool
 qexec_hash_gby_over_budget (const AGGREGATE_HASH_CONTEXT * context, bool new_group)
 {
   const struct cubquery::agg_group_table * table = context->hash_table;
+  const UINT64 budget = qexec_hash_gby_budget (context);
 
-  return (qdata_group_table_bytes (table) + (new_group ? qdata_group_table_growth (table) : 0)
-	  > qexec_hash_gby_budget (context));
+  return qdata_group_table_bytes (table) + (new_group ? qdata_group_table_growth (table, budget) : 0) > budget;
 }
 
 /*
@@ -6170,8 +6171,8 @@ qexec_hash_gby_over_budget (const AGGREGATE_HASH_CONTEXT * context, bool new_gro
 static void
 qexec_hash_gby_report_used (AGGREGATE_HASH_CONTEXT * context, bool new_group)
 {
-  const UINT64 used = qdata_group_table_bytes (context->hash_table);
-  const UINT64 growth = new_group ? qdata_group_table_growth (context->hash_table) : 0;
+  const UINT64 used = qdata_group_table_held (context->hash_table);
+  const UINT64 growth = new_group ? qdata_group_table_growth (context->hash_table, qexec_hash_gby_budget (context)) : 0;
 
   (void) workmem_area_set_used (&context->wm_area, (size_t) used);
   (void) workmem_area_check_grant (&context->wm_area, (size_t) (used + growth));
@@ -6200,6 +6201,11 @@ qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
       return NO_ERROR;
     }
   qexec_hash_gby_report_used (context, new_group);
+  if (!qexec_hash_gby_over_budget (context, new_group))
+    {
+      return NO_ERROR;
+    }
+  qdata_group_table_packed_trim (thread_p, table, qexec_hash_gby_budget (context));
   if (!qexec_hash_gby_over_budget (context, new_group))
     {
       return NO_ERROR;

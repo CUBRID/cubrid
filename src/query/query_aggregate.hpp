@@ -182,10 +182,10 @@ namespace cubquery
     aggregate_hash_value *temp_part_value;	/* temporary partial value */
     int sorted_count;
 
-    /* distinct keys the table saw (qdata_key_sketch_*): what hashing the leftovers would fold them to
-     * (qexec_gby_hash_merge ()); a parallel scan's workers merge theirs into the leader's */
     struct agg_group_slab *slab;	/* the groups' blocks (qdata_slab_new_group ()), or NULL */
     workmem_area_t wm_area;	/* tunable work memory reservation for hash GROUP BY */
+    /* distinct keys the table saw (qdata_key_sketch_*): what hashing the leftovers would fold them to
+     * (qexec_gby_hash_merge ()); a parallel scan's workers merge theirs into the leader's */
     unsigned char key_sketch[QDATA_KEY_SKETCH_REGS];
     bool key_sketch_partial;	/* rows went by the table (it stopped taking them): the sketch missed some keys */
 
@@ -276,12 +276,10 @@ int qdata_load_agg_hvalue_in_agg_list (cubquery::aggregate_hash_value *value, cu
  * have no value, and only the variance family has a second one.  The chunks live as long as the context that made them,
  * so the slab holds the table's peak group count until qexec_free_agg_hash_context (). */
 agg_group_slab *qdata_slab_create (cubthread::entry *thread_p, const cubquery::aggregate_hash_key *key,
-				   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap,
-				   UINT64 budget);
-size_t qdata_slab_bytes (const agg_group_slab *slab);
+				   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap);
 void qdata_slab_destroy (cubthread::entry *thread_p, agg_group_slab *slab);
 int qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const cubquery::aggregate_hash_key *key,
-			  int tuple_size, cubquery::agg_group **out_group);
+			  int tuple_size, UINT64 budget, cubquery::agg_group **out_group);
 void qdata_slab_free_group (cubthread::entry *thread_p, agg_group_slab *slab, cubquery::agg_group *group);
 /* by aggregate, its accumulator's place in a group's block, or -1 */
 const short *qdata_slab_cells (const agg_group_slab *slab);
@@ -304,12 +302,14 @@ int qdata_group_table_packed_put (cubthread::entry *thread_p, cubquery::agg_grou
 int qdata_group_table_put (cubthread::entry *thread_p, cubquery::agg_group_table *table, cubquery::agg_group *group);
 void qdata_group_table_remove (cubthread::entry *thread_p, cubquery::agg_group_table *table,
 			       cubquery::agg_group *group);
+void qdata_group_table_packed_trim (cubthread::entry *thread_p, cubquery::agg_group_table *table, UINT64 budget);
 bool qdata_group_table_outgrown (const cubquery::agg_group_table *table, UINT64 budget);
 int qdata_group_table_shrink (cubthread::entry *thread_p, cubquery::agg_group_table *table);
 void qdata_group_table_measure (cubquery::agg_group_table *table, cubquery::agg_group *group);
+UINT64 qdata_group_table_held (const cubquery::agg_group_table *table);
 UINT64 qdata_group_table_bytes (const cubquery::agg_group_table *table);
 UINT64 qdata_group_table_group_bytes (const cubquery::agg_group_table *table);
-UINT64 qdata_group_table_growth (const cubquery::agg_group_table *table);
+UINT64 qdata_group_table_growth (const cubquery::agg_group_table *table, UINT64 budget);
 
 /*
  * qdata_key_type_in_cell () - whether a group keeps the key values of a type in a cell (agg_key_cell)

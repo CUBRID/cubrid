@@ -3335,6 +3335,7 @@ qdata_free_agg_hvalue (cubthread::entry *thread_p, aggregate_hash_value *value)
 /* Blocks of block_size bytes are bumped out of chunks on the thread's private heap, a freed block's first word links the
  * free list, and the chunks go back at destroy.  One thread makes, uses and destroys a slab. */
 #define QDATA_SLAB_CHUNK (256 * 1024 - 64)	/* four of them fit a 1 MB extent of the heap */
+#define QDATA_SLAB_FIRST_CHUNK (4 * 1024 - 64)	/* later ones as large as all before, up to QDATA_SLAB_CHUNK */
 
 #define QDATA_SLAB_ALIGNMENT (16)	/* the heap's */
 #define QDATA_ALLOC_HEADER (16)	/* what the allocator keeps with a buffer */
@@ -3371,12 +3372,12 @@ struct agg_group_slab
   int n_cells;			/* accumulators in a block */
   int n_values;			/* values in a block */
   int inline_cap;
-  int chunk_blocks;		/* blocks in a chunk */
-  int n_chunks;
-  size_t n_carved;		/* blocks ever taken from the chunks: a freed one is taken again first */
-  size_t n_live;
+  size_t chunk_bytes;		/* of all chunks */
+  size_t n_left;		/* the newest chunk's blocks that no group has taken; the freed ones are taken first */
+  size_t n_freed;
   size_t off_accs, off_vals, off_tuple;	/* the key follows the header */
   agg_slab_chunk *chunks;	/* the newest first */
+  char *next_block;		/* the first of n_left */
   char *free_blocks;		/* freed blocks, linked by their first word */
   agg_slab_key *keys;
   short *cells;			/* by aggregate, its accumulator's place in a block, or -1 */
@@ -3583,11 +3584,10 @@ qdata_agg_has_second_value (FUNC_CODE function)
  *   g_agg_list(in): the aggregates
  *   n_funcs(in): how many they are
  *   inline_cap(in): the first tuple's bytes a block holds, 0: the groups keep none
- *   budget(in): the bytes the table may take
  */
 agg_group_slab *
 qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
-		   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap, UINT64 budget)
+		   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap)
 {
   const int n_keys = key->val_count;
   const cubxasl::aggregate_list_node *agg_p;
@@ -3681,10 +3681,29 @@ qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
   off += sizeof (DB_VALUE) * slab->n_values;
   slab->off_tuple = off;
   slab->block_size = DB_ALIGN (off + slab->inline_cap, QDATA_SLAB_ALIGNMENT);
-  /* a small table's chunks are small: the part of the last one that no group has taken counts as used */
-  slab->chunk_blocks = MAX ((int) ((MIN (budget / 32, (UINT64) QDATA_SLAB_CHUNK) - QDATA_SLAB_CHUNK_HEADER)
-				   / slab->block_size), 1);
   return slab;
+}
+
+/*
+ * qdata_slab_free_chunks () - give every block's memory back
+ *   return:
+ *   thread_p(in): thread
+ *   slab(in): the slab, its groups freed
+ */
+static void
+qdata_slab_free_chunks (cubthread::entry *thread_p, agg_group_slab *slab)
+{
+  for (agg_slab_chunk *chunk = slab->chunks, *prev; chunk != NULL; chunk = prev)
+    {
+      prev = chunk->prev;
+      db_private_free (thread_p, chunk);
+    }
+  slab->chunks = NULL;
+  slab->chunk_bytes = 0;
+  slab->n_left = 0;
+  slab->n_freed = 0;
+  slab->next_block = NULL;
+  slab->free_blocks = NULL;
 }
 
 /*
@@ -3706,18 +3725,31 @@ qdata_slab_destroy (cubthread::entry *thread_p, agg_group_slab *slab)
     {
       pr_clear_value (&slab->scratch[i]);
     }
-  for (agg_slab_chunk *chunk = slab->chunks, *prev; chunk != NULL; chunk = prev)
-    {
-      prev = chunk->prev;
-      db_private_free (thread_p, chunk);
-    }
+  qdata_slab_free_chunks (thread_p, slab);
   db_private_free_and_init (thread_p, slab);
 }
 
+/*
+ * qdata_slab_next_blocks () - the blocks of the next chunk
+ *   return: at least 1
+ *   slab(in): the slab
+ *   budget(in): the bytes the table may take now
+ *
+ * What no group has taken of the newest chunk counts as used, so the chunks grow with the groups.
+ */
 static inline size_t
-qdata_slab_chunk_size (const agg_group_slab *slab)
+qdata_slab_next_blocks (const agg_group_slab *slab, UINT64 budget)
 {
-  return QDATA_SLAB_CHUNK_HEADER + slab->chunk_blocks * slab->block_size;
+  const size_t most = (size_t) MIN (budget / 32, (UINT64) QDATA_SLAB_CHUNK);
+  const size_t size = MIN (MAX (slab->chunk_bytes, (size_t) QDATA_SLAB_FIRST_CHUNK), most);
+
+  return (size > QDATA_SLAB_CHUNK_HEADER + slab->block_size) ? (size - QDATA_SLAB_CHUNK_HEADER) / slab->block_size : 1;
+}
+
+static inline size_t
+qdata_slab_chunk_size (const agg_group_slab *slab, size_t n_blocks)
+{
+  return QDATA_SLAB_CHUNK_HEADER + n_blocks * slab->block_size;
 }
 
 /*
@@ -3725,21 +3757,24 @@ qdata_slab_chunk_size (const agg_group_slab *slab)
  *   return: the block, or NULL with the error set
  *   thread_p(in): thread
  *   slab(in): the slab
+ *   budget(in): the bytes the table may take
  */
 static char *
-qdata_slab_block (cubthread::entry *thread_p, agg_group_slab *slab)
+qdata_slab_block (cubthread::entry *thread_p, agg_group_slab *slab, UINT64 budget)
 {
   char *p = slab->free_blocks;
 
   if (p != NULL)
     {
       slab->free_blocks = * (char **) p;
-      slab->n_live++;
+      slab->n_freed--;
       return p;
     }
-  if (slab->n_carved == (size_t) slab->n_chunks * slab->chunk_blocks)
+  if (slab->n_left == 0)
     {
-      agg_slab_chunk *chunk = (agg_slab_chunk *) db_private_alloc (thread_p, qdata_slab_chunk_size (slab));
+      const size_t n_blocks = qdata_slab_next_blocks (slab, budget);
+      const size_t size = qdata_slab_chunk_size (slab, n_blocks);
+      agg_slab_chunk *chunk = (agg_slab_chunk *) db_private_alloc (thread_p, size);
 
       if (chunk == NULL)
 	{
@@ -3747,11 +3782,13 @@ qdata_slab_block (cubthread::entry *thread_p, agg_group_slab *slab)
 	}
       chunk->prev = slab->chunks;
       slab->chunks = chunk;
-      slab->n_chunks++;
+      slab->chunk_bytes += size + QDATA_ALLOC_HEADER;
+      slab->n_left = n_blocks;
+      slab->next_block = (char *) chunk + QDATA_SLAB_CHUNK_HEADER;
     }
-  p = (char *) slab->chunks + QDATA_SLAB_CHUNK_HEADER + slab->n_carved % slab->chunk_blocks * slab->block_size;
-  slab->n_carved++;
-  slab->n_live++;
+  p = slab->next_block;
+  slab->next_block += slab->block_size;
+  slab->n_left--;
   return p;
 }
 
@@ -3766,7 +3803,7 @@ qdata_slab_block_free (agg_group_slab *slab, char *block)
 {
   * (char **) block = slab->free_blocks;
   slab->free_blocks = block;
-  slab->n_live--;
+  slab->n_freed++;
 }
 
 const short *
@@ -3823,13 +3860,14 @@ qdata_group_clear_key (const agg_group_slab *slab, agg_group *group, int n)
  *   slab(in): the slab
  *   key(in): the key, its hash set
  *   tuple_size(in): the first tuple's bytes, 0: none; what does not fit the block is allocated alone
+ *   budget(in): the bytes the table may take
  *   out_group(out): the group
  */
 int
 qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const aggregate_hash_key *key, int tuple_size,
-		      agg_group **out_group)
+		      UINT64 budget, agg_group **out_group)
 {
-  agg_group *group = (agg_group *) qdata_slab_block (thread_p, slab);
+  agg_group *group = (agg_group *) qdata_slab_block (thread_p, slab, budget);
   cubxasl::aggregate_accumulator *accs;
   DB_VALUE *vals;
   int i;
@@ -3917,17 +3955,6 @@ qdata_slab_free_group (cubthread::entry *thread_p, agg_group_slab *slab, agg_gro
       db_private_free (thread_p, qdata_group_first_tuple (slab, group));
     }
   qdata_slab_block_free (slab, (char *) group);
-}
-
-/*
- * qdata_slab_bytes () - the memory of the slab's chunks
- *   return: bytes
- *   slab(in): the slab, or NULL
- */
-size_t
-qdata_slab_bytes (const agg_group_slab *slab)
-{
-  return (slab != NULL) ? slab->n_chunks * (qdata_slab_chunk_size (slab) + QDATA_ALLOC_HEADER) : 0;
 }
 
 /*
@@ -4741,29 +4768,29 @@ qdata_group_table_slots_full (const agg_group_table *table)
 }
 
 /*
- * qdata_group_table_bytes () - the memory the table uses: slots, directory, blocks and what the groups hold outside
+ * qdata_group_table_held () - the memory the table holds of the heap: slots, directory, chunks and what the groups hold
+ *			       outside their blocks
  *   return: bytes
  *   table(in): the table
- *
- * The blocks of freed groups are not in it: the slab keeps them for the next groups.
+ */
+UINT64
+qdata_group_table_held (const agg_group_table *table)
+{
+  return ((UINT64) table->mask + 1) * sizeof (agg_slot) + qdata_group_table_packed_bytes (table) + table->own_bytes
+	 + (UINT64) table->n_pieces * AGG_GROUP_DIR_PIECE * sizeof (UINTPTR) + table->cap_pieces * sizeof (UINTPTR *)
+	 + (table->slab != NULL ? table->slab->chunk_bytes : 0);
+}
+
+/*
+ * qdata_group_table_bytes () - the memory the table uses: what it holds less the blocks of freed groups, which the
+ *				next groups take
+ *   return: bytes
+ *   table(in): the table
  */
 UINT64
 qdata_group_table_bytes (const agg_group_table *table)
 {
-  const agg_group_slab *slab = table->slab;
-  UINT64 bytes = ((UINT64) table->mask + 1) * sizeof (agg_slot) + table->own_bytes
-		 + (UINT64) table->n_pieces * AGG_GROUP_DIR_PIECE * sizeof (UINTPTR)
-		 + table->cap_pieces * sizeof (UINTPTR *);
-
-  if (table->packed != NULL)
-    {
-      bytes += ((UINT64) table->packed_mask + 1) * sizeof (agg_slot);
-    }
-  if (slab != NULL)
-    {
-      bytes += qdata_slab_bytes (slab) - (slab->n_carved - slab->n_live) * slab->block_size;
-    }
-  return bytes;
+  return qdata_group_table_held (table) - (table->slab != NULL ? table->slab->n_freed * table->slab->block_size : 0);
 }
 
 /*
@@ -4782,22 +4809,23 @@ qdata_group_table_group_bytes (const agg_group_table *table)
  *				 its block aside
  *   return: bytes; the slots it outgrows stay until the new ones are filled, so those count whole
  *   table(in): the table
+ *   budget(in): the bytes the table may take
  */
 UINT64
-qdata_group_table_growth (const agg_group_table *table)
+qdata_group_table_growth (const agg_group_table *table, UINT64 budget)
 {
   const agg_group_slab *slab = table->slab;
   UINT64 bytes = 0;
 
   if (slab != NULL)
     {
-      if (slab->n_live < slab->n_carved)
+      if (slab->n_freed > 0)
 	{
 	  bytes += slab->block_size;
 	}
-      else if (slab->n_carved == (size_t) slab->n_chunks * slab->chunk_blocks)
+      else if (slab->n_left == 0)
 	{
-	  bytes += qdata_slab_chunk_size (slab) + QDATA_ALLOC_HEADER;
+	  bytes += qdata_slab_chunk_size (slab, qdata_slab_next_blocks (slab, budget)) + QDATA_ALLOC_HEADER;
 	}
     }
   if (qdata_group_table_slots_full (table))
@@ -5003,15 +5031,40 @@ qdata_group_table_remove (cubthread::entry *thread_p, agg_group_table *table, ag
 }
 
 /*
- * qdata_group_table_outgrown () - whether the slots take most of a budget that became smaller after they grew
- *   return: true when they do
+ * qdata_group_table_packed_trim () - free the slots of the keys with a stored column when they are over their part of a
+ *				      budget that became smaller; they come back at the size it allows
+ *   return:
+ *   thread_p(in): thread
+ *   table(in): the table
+ *   budget(in): the bytes the table may take
+ */
+void
+qdata_group_table_packed_trim (cubthread::entry *thread_p, agg_group_table *table, UINT64 budget)
+{
+  if (table->packed != NULL && qdata_group_table_packed_bytes (table) > budget / QDATA_PACKED_DIV)
+    {
+      db_private_free_and_init (thread_p, table->packed);
+    }
+}
+
+/*
+ * qdata_group_table_outgrown () - whether evicting some groups does not bring the table back within its budget
+ *   return: true when it is to be emptied and shrunk (qdata_group_table_shrink ())
  *   table(in): the table
  *   budget(in): the bytes the table may take
  */
 bool
 qdata_group_table_outgrown (const agg_group_table *table, UINT64 budget)
 {
-  return table->mask + 1 > QDATA_GROUP_TABLE_SLOTS && ((UINT64) table->mask + 1) * sizeof (agg_slot) > budget / 2;
+  const UINT64 held = qdata_group_table_held (table);
+  UINT64 idle = held - table->own_bytes;
+
+  if (table->slab != NULL)
+    {
+      idle -= table->slab->chunk_bytes - table->slab->n_left * table->slab->block_size;
+    }
+  /* a freed block stays the slab's, and the slots stay as many: only a shrink gives them back */
+  return held > budget + budget / 4 || idle > budget / 2;
 }
 
 /*
@@ -5037,6 +5090,10 @@ qdata_group_table_shrink (cubthread::entry *thread_p, agg_group_table *table)
   if (table->packed != NULL)
     {
       db_private_free_and_init (thread_p, table->packed);
+    }
+  if (table->slab != NULL)
+    {
+      qdata_slab_free_chunks (thread_p, table->slab);
     }
   while (table->n_pieces > 0)
     {
