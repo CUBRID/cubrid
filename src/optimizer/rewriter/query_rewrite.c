@@ -362,8 +362,13 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 	  PT_AGG_FIND_INFO info;
 	  int has_pseudocolumn;
 	  bool can_move;
+	  bool has_define_vars;
 
 	  col_info.groupby = node->info.query.q.select.group_by;
+
+	  /* an assignment (@v := ...) runs once a group in HAVING but once a row in WHERE, and a read of a session
+	   * variable sees the assignments of the query that ran before it in the clause it is in */
+	  has_define_vars = pt_has_session_variable (parser, node) && pt_has_define_vars (parser, node);
 
 	  prev = NULL;		/* init */
 	  for (cnf = *havingp; cnf; cnf = next)
@@ -403,8 +408,7 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 		    }
 		}
 
-	      /* an assignment (@v := ...) runs once a group in HAVING but once a row in WHERE */
-	      if (can_move && pt_has_define_vars (parser, cnf))
+	      if (can_move && has_define_vars && pt_has_session_variable (parser, cnf))
 		{
 		  can_move = false;
 		}
