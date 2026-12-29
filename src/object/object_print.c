@@ -626,6 +626,15 @@ help_print_info (const char *command, FILE * fpp)
     }
 
   file_print_output output_ctx (fpp);
+  if ((MATCH_TOKEN (buffer, "lock") || MATCH_TOKEN (buffer, "plan") || MATCH_TOKEN (buffer, "qcache")
+       || MATCH_TOKEN (buffer, "trantable")) && !au_is_dba_group_member (Au_user))
+    {
+      /* they tell about the sessions and statements of every user */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "info");
+      fprintf (fpp, "\nERROR: %s\n", er_msg ());
+      return;
+    }
+
   if (MATCH_TOKEN (buffer, "schema"))
     {
       ptr = obj_print_next_token (ptr, buffer, sizeof (buffer));
