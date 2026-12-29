@@ -190,13 +190,14 @@ namespace parallel_query_execute
 	  }
       }
 
-    /* as step 4 of run_jobs (): a queued job may have no worker to run it */
+    /* as step 4 of run_jobs (): a queued job may have no worker to run it. It is only ended, as
+     * execute_job_internal () ends a job under an interrupt, without its ER_INTERRUPTED: that would replace the error
+     * this thread holds. */
     while (m_join_context.get_running_jobs() > 0)
       {
 	if (m_job_execution_queue->try_pop (j))
 	  {
-	    (void) execute_job_internal (thread_p, m_root_thread_p, j.m_xasl, j.m_xasl_state, m_error_messages_p,
-					 m_interrupt_p, j.m_join_context, j.m_trace_context);
+	    j.m_join_context->sub_running_jobs();
 	    continue;
 	  }
 	std::uint64_t seen_epoch = m_wake_event_p->get_epoch();
