@@ -14364,7 +14364,8 @@ pt_check_update_set (PARSER_CONTEXT * parser, PT_NODE * statement, int *local_up
       PT_NODE *target = NULL;	/* the spec this assignment updates */
       int target_pos = 0;
 
-      lhs_name = (char *) ea.lhs->info.name.original;
+      /* a path or a call is no name; its names are bound, or refused, later */
+      lhs_name = ea.lhs->node_type == PT_NAME ? (char *) ea.lhs->info.name.original : (char *) "";
       for (spec = statement->info.update.spec, i = 0; spec && !found; spec = spec->next, i++)
 	{
 	  if (spec->info.spec.entity_name)

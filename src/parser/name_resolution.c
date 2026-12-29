@@ -7824,7 +7824,8 @@ pt_get_resolution (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind_arg, PT_NOD
 	  /* call pt_bind_names() to convert the function node into a method node as well as binding its arguments and
 	   * its target. */
 	  new_node = parser_walk_tree (parser, in_node, pt_bind_names, bind_arg, pt_bind_names_post, bind_arg);
-	  if (new_node->node_type != PT_METHOD_CALL)
+	  /* a function that does not exist leaves its error in the parser and gives no node */
+	  if (new_node == NULL || new_node->node_type != PT_METHOD_CALL)
 	    {
 	      return NULL;
 	    }
