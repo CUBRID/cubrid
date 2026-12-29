@@ -16778,6 +16778,10 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_nulstring (parser, q, " from ");
 	  q = pt_append_varchar (parser, q, r1);
 	}
+      else if (parser->flag.print_dblink_from_dual)
+	{
+	  q = pt_append_nulstring (parser, q, " from dual");
+	}
 
       /* keeps the XASL cache entry apart from a query written without the removed tables */
       if (p->info.query.q.select.fk_reduced_classes != NULL && (parser->custom_print & PT_PRINT_USER) != 0)

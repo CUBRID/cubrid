@@ -16557,7 +16557,13 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
       }
   }
 
+  /* Oracle before 23ai needs a FROM clause, so a SELECT without one is sent with FROM dual.
+   * The remote type is not known here. MySQL, MariaDB and CUBRID 11.0 or later accept it too. */
+  parser->flag.print_dblink_from_dual = (pt_get_subquery_of_insert_select (node) != NULL);
+
   dml = pt_print_bytes (parser, node);
+
+  parser->flag.print_dblink_from_dual = 0;
 
   val->info.value.data_value.str = pt_append_bytes (parser, comment, (const char *) dml->bytes, dml->length);
 
