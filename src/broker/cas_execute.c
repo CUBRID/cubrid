@@ -11619,10 +11619,8 @@ fetch_call (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, T_REQ_INFO * req_inf
   /* the return value and the out arguments are in net_buf now and fetch_end_flag says nothing is left,
    * so the auto-commit ux_execute_call () had to skip can be done here.  a cursor is the exception: it
    * is a server side query that a commit would close, and the client reads it through its own handle.
-   * is_from_current_transaction keeps a late fetch from committing a transaction this call never ran in
-   * (see check_auto_commit_after_getting_result ()). */
-  if (srv_handle->auto_commit_mode == TRUE && srv_handle->is_from_current_transaction
-      && !call_returns_cursor (call_info))
+   * can_auto_commit_after_reading () keeps a late fetch from committing work the client manages itself. */
+  if (can_auto_commit_after_reading (srv_handle) && !call_returns_cursor (call_info))
     {
       ux_stream_result_set_commit (req_info);
     }

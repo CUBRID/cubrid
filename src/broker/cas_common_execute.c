@@ -456,11 +456,15 @@ ux_note_tran_request (int con_status_before, bool reads_result_only)
     }
 }
 
+/*
+ * can_auto_commit_after_reading () - May the auto-commit that waited for the client to read this result end the
+ *                                    running transaction?
+ *   return          : true if the transaction holds no work the client manages itself
+ *   srv_handle (in) : server handle of the result
+ */
 bool
-check_auto_commit_after_getting_result (T_SRV_HANDLE * srv_handle)
+can_auto_commit_after_reading (const T_SRV_HANDLE * srv_handle)
 {
-  // To close an updatable cursor is dangerous since it lose locks and updating cursor is allowed before closing it.
-
   /*
    * auto_commit_mode is frozen when the statement is executed. Without protection, a fetch 
    * arriving after the transaction has ended would commit whatever transaction is currently open 
@@ -473,8 +477,16 @@ check_auto_commit_after_getting_result (T_SRV_HANDLE * srv_handle)
    * A transaction that has only read the results of ended transactions holds no work of the client, so it is
    * committed too: left open, it would keep the CAS from other clients until the statement is closed.
    */
-  if (srv_handle->auto_commit_mode == TRUE
-      && (srv_handle->is_from_current_transaction || tran_Reads_ended_results_only)
+  return (srv_handle->auto_commit_mode == TRUE
+	  && (srv_handle->is_from_current_transaction || tran_Reads_ended_results_only));
+}
+
+bool
+check_auto_commit_after_getting_result (T_SRV_HANDLE * srv_handle)
+{
+  // To close an updatable cursor is dangerous since it lose locks and updating cursor is allowed before closing it.
+
+  if (can_auto_commit_after_reading (srv_handle)
       && srv_handle->cur_result_index == srv_handle->num_q_result
       && srv_handle->forward_only_cursor == TRUE && srv_handle->is_updatable == FALSE)
     {
