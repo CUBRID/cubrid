@@ -91,13 +91,17 @@ namespace cubcompress
 	return 0;
       }
 
+    /* A block that is decoded alone, from a state that is not cleared: LZ4_resetStream_fast () drops the block
+     * compressed before and keeps the hash table, whose entries the next block cannot reach.
+     * LZ4_compress_fast_extState () clears the whole state on every call, and after a small input it leaves a table
+     * of a kind that makes LZ4_resetStream_fast () clear it once more. */
     LZ4_resetStream_fast (ctx);
 
-    compressed_size = LZ4_compress_fast_extState (ctx, src, dst, src_size, dst_capacity, accel);
+    compressed_size = LZ4_compress_fast_continue (ctx, src, dst, src_size, dst_capacity, accel);
     if (compressed_size <= 0)
       {
 	/* failed to compress */
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, "failed to compress with LZ4_compress_fast_extState");
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, "failed to compress with LZ4_compress_fast_continue");
       }
     return compressed_size;
   }
