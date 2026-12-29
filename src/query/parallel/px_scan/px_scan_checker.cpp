@@ -1634,6 +1634,26 @@ is_plain_scan_block (const XASL_NODE *xasl)
 	 && xasl->proc.buildlist.groupby_list == nullptr && xasl->proc.buildlist.a_eval_list == nullptr;
 }
 
+/* no order is lost when workers read the list: the rows of one heap that nothing sorts or numbers, or a UNION ALL or a
+ * CTE of such rows. An ORDER BY dropped for an index or a GROUP BY leaves that in the block. */
+static bool
+is_unordered_list_source (const XASL_NODE *src)
+{
+  if (src->type == UNION_PROC)
+    {
+      return src->option != Q_DISTINCT && src->orderby_list == nullptr
+	     && is_unordered_list_source (src->proc.union_.left) && is_unordered_list_source (src->proc.union_.right);
+    }
+
+  if (src->type == CTE_PROC)
+    {
+      return src->proc.cte.recursive_part == nullptr && is_unordered_list_source (src->proc.cte.non_recursive_part);
+    }
+
+  return is_plain_scan_block (src) && src->instnum_val == nullptr && src->spec_list->type == TARGET_CLASS
+	 && src->spec_list->access == ACCESS_METHOD_SEQUENTIAL && src->spec_list->next == nullptr;
+}
+
 /* Keeps the scan of a list serial where the block returns its rows as they are, so that they reach the client in the
  * order of the list, unless the list surely has none. Call it only for the block whose rows go to the client. */
 extern void
@@ -1651,10 +1671,7 @@ scan_keep_list_order_for_client (XASL_NODE *xasl)
       return;
     }
 
-  /* rows of one heap that nothing sorts or numbers: an ORDER BY dropped for an index or a GROUP BY leaves that in the
-   * block */
-  if (is_plain_scan_block (src) && src->instnum_val == nullptr && src->spec_list->type == TARGET_CLASS
-      && src->spec_list->access == ACCESS_METHOD_SEQUENTIAL && src->spec_list->next == nullptr)
+  if (is_unordered_list_source (src))
     {
       return;
     }
