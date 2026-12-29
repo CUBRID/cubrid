@@ -545,9 +545,8 @@ log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int g
     }
 
 #ifdef SERVER_MODE
-  /* Wait once here rather than inside the loop above: the daemon delivers serially either way, so
-   * the total wait is the same, and letting every entry reach the queue first lets it work through
-   * them back to back.
+  /* Wait once here rather than inside the loop above: every entry reaches the queue first, so the
+   * decisions go out at the same time, each from a worker of its own (dblink_2pc_daemon.c).
    *
    * The spot is deliberate.  log_commit_local() has already released the local locks, and waiting
    * touches no data, so no MVCCID is acquired - which is what keeps the invariant checked in
