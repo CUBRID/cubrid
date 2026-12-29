@@ -380,8 +380,8 @@ static int drop_foreign_key_ref_internal (MOP classop, SM_CLASS_CONSTRAINT * fla
 static bool is_index_owner (MOP classop, SM_CLASS_CONSTRAINT * con);
 static int inherit_constraint (MOP classop, SM_CLASS_CONSTRAINT * con);
 static int transfer_disk_structures (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat);
-static void save_previous_value (SM_ATTRIBUTE * old, SM_ATTRIBUTE * new_);
-static void check_inherited_attributes (MOP classmop, SM_CLASS * class_, SM_TEMPLATE * flat);
+static int save_previous_value (SM_ATTRIBUTE * old, SM_ATTRIBUTE * new_);
+static int check_inherited_attributes (MOP classmop, SM_CLASS * class_, SM_TEMPLATE * flat);
 static void invalidate_unused_triggers (MOP class_mop, SM_CLASS * class_, SM_TEMPLATE * flat);
 static int install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat);
 static int lock_supers (SM_TEMPLATE * def, DB_OBJLIST * current, DB_OBJLIST ** oldlist, DB_OBJLIST ** newlist);
@@ -4246,14 +4246,10 @@ sm_get_statistics_force (MOP classop)
 	      stats_free_histogram_and_init (class_->histogram);
 	      class_->histogram = NULL;
 	    }
-	  int err = stats_get_statistics (WS_OID (classop), 0, &stats);
-	  if (err == NO_ERROR)
+	  /* the abort of a deadlock victim frees class_ */
+	  if (stats_get_statistics_or_error (WS_OID (classop), 0, &stats) == NO_ERROR)
 	    {
 	      class_->stats = stats;
-	    }
-	  else
-	    {
-	      class_->stats = stats = NULL;
 	    }
 	}
     }
@@ -9786,6 +9782,11 @@ flatten_properties (SM_TEMPLATE * def, SM_TEMPLATE * flat)
 	  cnstr_exists =
 	    classobj_find_prop_constraint (flat->properties, classobj_map_constraint_to_property (c->type), c->name,
 					   &cnstr_val);
+	  if (cnstr_exists < 0)
+	    {
+	      classobj_free_class_constraints (constraints);
+	      return cnstr_exists;
+	    }
 	  if (cnstr_exists)
 	    {
 	      DB_SEQ *local_property;
@@ -11600,7 +11601,8 @@ allocate_disk_structures_index (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRA
   /* Whether we allocated a BTID or not, always write the constraint info back out to the property list.
    * This is where the promotion of attribute name references to ids references happens.
    */
-  if (classobj_put_index (&(class_->properties), con, &(con->index_btid), con->fk_info, NULL, false) != NO_ERROR)
+  error = classobj_put_index (&(class_->properties), con, &(con->index_btid), con->fk_info, NULL, false);
+  if (error != NO_ERROR)
     {
       return error;
     }
@@ -11800,7 +11802,9 @@ drop_foreign_key_ref (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * flat
 
 end:
 
-  if (class_->constraints != NULL && class_->constraints->extra_status == SM_FLAG_TO_BE_REINTIALIZED)
+  /* the update of the referenced class rolls back to its savepoint when it fails, and that frees class_ */
+  if (classop->object == (MOBJ) class_ && class_->constraints != NULL
+      && class_->constraints->extra_status == SM_FLAG_TO_BE_REINTIALIZED)
     {
       /* Since the constraints have never been reallocated during the above process, just recover the normal status of
        * the constraint. */
@@ -12338,25 +12342,35 @@ end:
  * save_previous_value() - Transfer the value in the old attribute definition
  *    to the new attribute definition.
  *    Work function for check_inherited_attributes.
- *   return: none
+ *   return: NO_ERROR, or the error of a copy that found no memory
  *   old(in): old attribute definition
  *   new(out): new attribute definition
  */
 
-static void
+static int
 save_previous_value (SM_ATTRIBUTE * old, SM_ATTRIBUTE * new_)
 {
+  int error;
+
   pr_clear_value (&new_->default_value.value);
-  pr_clone_value (&old->default_value.value, &new_->default_value.value);
+  error = pr_clone_value (&old->default_value.value, &new_->default_value.value);
 
   pr_clear_value (&new_->default_value.original_value);
 
   /* Transfer the current value to the copied definition. Note that older code copied old->value into
    * new->original_value, I don't think thats, right, I changed it to copy the old->original_value */
-  pr_clone_value (&old->default_value.original_value, &new_->default_value.original_value);
+  if (error == NO_ERROR)
+    {
+      error = pr_clone_value (&old->default_value.original_value, &new_->default_value.original_value);
+    }
+  if (error != NO_ERROR)
+    {
+      return error;		/* the template keeps its own expression: it is freed, and the class is not */
+    }
 
   new_->default_value.default_expr = old->default_value.default_expr;
   new_->on_update_default_expr = old->on_update_default_expr;
+  return NO_ERROR;
 }
 
 /*
@@ -12367,20 +12381,21 @@ save_previous_value (SM_ATTRIBUTE * old, SM_ATTRIBUTE * new_)
  *    remember to use the value of the class/shared attribute that is
  *    currently stored in the class NOT the value that came from the
  *    inherited definitions.
- *   return: none
+ *   return: NO_ERROR, or the error of a copy that found no memory
  *   classmop(in): class object
  *   class(in): class structure
  *   flat(in): flattened template
  */
 
-static void
+static int
 check_inherited_attributes (MOP classmop, SM_CLASS * class_, SM_TEMPLATE * flat)
 {
   SM_ATTRIBUTE *old, *att, *new_attr;
+  int error = NO_ERROR;
 
   if (flat != NULL)
     {
-      for (old = class_->shared; old != NULL; old = (SM_ATTRIBUTE *) old->header.next)
+      for (old = class_->shared; old != NULL && error == NO_ERROR; old = (SM_ATTRIBUTE *) old->header.next)
 	{
 	  new_attr = NULL;
 	  for (att = flat->attributes; att != NULL && new_attr == NULL; att = (SM_ATTRIBUTE *) att->header.next)
@@ -12395,11 +12410,11 @@ check_inherited_attributes (MOP classmop, SM_CLASS * class_, SM_TEMPLATE * flat)
 	    }
 	  if (new_attr != NULL)
 	    {
-	      save_previous_value (old, new_attr);
+	      error = save_previous_value (old, new_attr);
 	    }
 	}
 
-      for (old = class_->class_attributes; old != NULL; old = (SM_ATTRIBUTE *) old->header.next)
+      for (old = class_->class_attributes; old != NULL && error == NO_ERROR; old = (SM_ATTRIBUTE *) old->header.next)
 	{
 	  new_attr = NULL;
 	  for (att = flat->class_attributes; att != NULL && new_attr == NULL; att = (SM_ATTRIBUTE *) att->header.next)
@@ -12414,10 +12429,11 @@ check_inherited_attributes (MOP classmop, SM_CLASS * class_, SM_TEMPLATE * flat)
 
 	  if (new_attr != NULL)
 	    {
-	      save_previous_value (old, new_attr);
+	      error = save_previous_value (old, new_attr);
 	    }
 	}
     }
+  return error;
 }
 
 /*
@@ -12537,7 +12553,11 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
   fixup_self_reference_domains (classop, flat);
 
   /* check for inherited class and shared attributes and make sure we maintain the current value */
-  check_inherited_attributes (classop, class_, flat);
+  error = check_inherited_attributes (classop, class_, flat);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   /* assign attribute ids and check for structural representation changes */
   needrep = build_storage_order (class_, flat);
@@ -12647,6 +12667,7 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
   sm_reset_descriptors (classop);
 
   /* install the template, the dirty bit must be on at this point */
+  ws_free_deferred_instances (class_);
   error = classobj_install_template (class_, flat, newrep);
   if (error != NO_ERROR)
     {
@@ -13180,7 +13201,9 @@ update_subclasses (DB_OBJLIST * subclasses)
 	    }
 	  else
 	    {
-	      error = install_new_representation (sub->op, class_, class_->new_);
+	      SM_TEMPLATE *flat = class_->new_;
+
+	      error = install_new_representation (sub->op, class_, flat);
 	      if (error == NO_ERROR)
 		{
 		  /*
@@ -13202,8 +13225,12 @@ update_subclasses (DB_OBJLIST * subclasses)
 		      error = sm_update_statistics_without_gathering_stats (sub->op, STATS_WITH_SAMPLING);
 		    }
 
-		  classobj_free_template (class_->new_);
-		  class_->new_ = NULL;
+		  classobj_free_template (flat);
+		  /* a failure above can have rolled back to a savepoint, and that frees class_ */
+		  if (sub->op->object == (MOBJ) class_)
+		    {
+		      class_->new_ = NULL;
+		    }
 
 		  if (error != NO_ERROR)
 		    {
@@ -13714,8 +13741,8 @@ error_return:
 
   classobj_free_template (flat);
 
-  /* don't touch this class if we aborted ! */
-  if (class_ != NULL && error != ER_LK_UNILATERALLY_ABORTED && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED)
+  /* don't touch this class if an abort freed it, ours or the rollback of a nested update_class () to its savepoint */
+  if (template_->op->object == (MOBJ) class_)
     {
       class_->new_ = NULL;
     }
@@ -14428,15 +14455,19 @@ sm_drop_index (MOP classop, const char *constraint_name)
       return error;
     }
 
-  if (is_partition == 1)
+  if (is_partition != DB_PARTITION_CLASS)
     {
+      /* a partition is under the savepoint of its partitioned class: a second one of the same name would hide it */
       error = tran_system_savepoint (UNIQUE_PARTITION_SAVEPOINT_INDEX);
       if (error != NO_ERROR)
 	{
 	  goto fail_end;
 	}
-
       savepoint_index = 1;
+    }
+
+  if (is_partition == DB_PARTITIONED_CLASS)
+    {
       for (i = 0; sub_partitions[i]; i++)
 	{
 	  if (sm_exist_index (sub_partitions[i], constraint_name, NULL) != NO_ERROR)
@@ -14478,9 +14509,10 @@ sm_drop_index (MOP classop, const char *constraint_name)
        *  then we back propagate the changes to the class property list.
        *  We do this backwards because it's easier, go figure.
        */
-      if (deallocate_index (class_->constraints, &found->index_btid))
+      error = deallocate_index (class_->constraints, &found->index_btid);
+      if (error != NO_ERROR)
 	{
-	  goto severe_error;
+	  goto fail_end;
 	}
 
       BTID_SET_NULL (&found->index_btid);
@@ -14489,36 +14521,26 @@ sm_drop_index (MOP classop, const char *constraint_name)
 
       error = classobj_populate_class_properties (&class_->properties, class_->constraints, ctype);
 
-      if (classobj_cache_class_constraints (class_) != NO_ERROR)
+      if (error != NO_ERROR || classobj_cache_class_constraints (class_) != NO_ERROR
+	  || !classobj_cache_constraints (class_))
 	{
-	  goto severe_error;
-	}
-
-      if (!classobj_cache_constraints (class_))
-	{
-	  goto severe_error;
+	  ASSERT_ERROR_AND_SET (error);
+	  goto fail_end;
 	}
 
       /* Make sure the class is now marked dirty and flushed so that the catalog is updated.  Also update statistics so
        * that the optimizer will know that the index no longer exists. */
-      if (locator_update_class (classop) == NULL)
+      if (locator_update_class (classop) == NULL || locator_flush_class (classop) != NO_ERROR)
 	{
-	  goto severe_error;
+	  ASSERT_ERROR_AND_SET (error);
+	  goto fail_end;
 	}
 
-      if (locator_flush_class (classop) != NO_ERROR)
-	{
-	  goto severe_error;
-	}
-
-      if (sm_update_statistics_without_gathering_stats (classop, STATS_WITH_SAMPLING) != NO_ERROR)
-	{
-	  goto severe_error;
-	}
+      error = sm_update_statistics_without_gathering_stats (classop, STATS_WITH_SAMPLING);
     }
 
 fail_end:
-  if (savepoint_index && error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+  if (savepoint_index && error != NO_ERROR && !ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
     {
       (void) tran_abort_upto_system_savepoint (UNIQUE_PARTITION_SAVEPOINT_INDEX);
     }
@@ -14526,16 +14548,6 @@ fail_end:
     {
       free_and_init (sub_partitions);
     }
-
-  return error;
-
-severe_error:
-  /* Something happened at a bad time, the database is in an inconsistent state.  Must abort the transaction. Save the
-   * error that caused the problem. We should try to disable error overwriting when we abort so the caller can find out
-   * what happened. */
-  assert (er_errid () != NO_ERROR);
-  error = er_errid ();
-  (void) tran_unilaterally_abort ();
 
   return error;
 }
@@ -15175,6 +15187,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
   MOP newmop = NULL;
   bool needs_hierarchy_lock;
   bool set_savepoint = false;
+  const char *savepoint_name = SM_ADD_CONSTRAINT_SAVEPOINT_NAME;
   int partition_type;
   MOP *sub_partitions = NULL;
 
@@ -15322,6 +15335,8 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 		  smt_quit (def);
 		  goto error_exit;
 		}
+	      /* the savepoints of the partitions have the name of ours and hide it: use the one taken before them */
+	      savepoint_name = UNIQUE_PARTITION_SAVEPOINT_INDEX;
 	    }
 	}
 
@@ -15428,7 +15443,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 error_exit:
   if (set_savepoint && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED && error != ER_LK_UNILATERALLY_ABORTED)
     {
-      (void) tran_abort_upto_system_savepoint (SM_ADD_CONSTRAINT_SAVEPOINT_NAME);
+      (void) tran_abort_upto_system_savepoint (savepoint_name);
     }
 
   return error;
@@ -16566,6 +16581,11 @@ filter_local_constraints (SM_TEMPLATE * template_, SM_CLASS * super_class)
 	{
 	  /* drop this constraint from the template since it was dropped from the superclass */
 	  found = classobj_get_prop (template_->properties, classobj_map_constraint_to_property (c->type), &oldval);
+	  if (found < 0)
+	    {
+	      error = found;
+	      goto cleanup;
+	    }
 	  if (found == 0)
 	    {
 	      ERROR1 (error, ER_SM_CONSTRAINT_NOT_FOUND, c->name);
@@ -16585,7 +16605,13 @@ filter_local_constraints (SM_TEMPLATE * template_, SM_CLASS * super_class)
 
 	  db_make_sequence (&newval, seq);
 
-	  classobj_put_prop (template_->properties, classobj_map_constraint_to_property (c->type), &newval);
+	  found = classobj_put_prop (template_->properties, classobj_map_constraint_to_property (c->type), &newval);
+	  if (found < 0)
+	    {
+	      error = found;
+	      db_make_null (&oldval);	/* its sequence is in newval */
+	      goto cleanup;
+	    }
 
 	  pr_clear_value (&oldval);
 	  pr_clear_value (&newval);

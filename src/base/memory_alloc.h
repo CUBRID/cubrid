@@ -51,6 +51,9 @@
  * when glibc header use "placement new" or another overloaded format of new.
  * So memory_wrapper.hpp cannot be included in header file, but memory_cwrapper.h can be included. */
 #include "memory_cwrapper.h"
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_origin.hpp"
+#endif
 
 /* Ceiling of positive division */
 #define CEIL_PTVDIV(dividend, divisor) \
@@ -168,7 +171,9 @@ extern int ansisql_strcasecmp (const char *s, const char *t);
 
 #if !defined (SERVER_MODE)
 
+#if defined (SA_MODE)
 extern HL_HEAPID private_heap_id;
+#endif /* SA_MODE */
 
 #define os_malloc(size) (malloc (size))
 #define os_free(ptr) (free (ptr))
@@ -178,11 +183,13 @@ extern HL_HEAPID private_heap_id;
 
 #if !defined(NDEBUG)
 #define os_malloc(size) \
-        os_malloc_debug(size, true, __FILE__, __LINE__)
-extern void *os_malloc_debug (size_t size, bool rc_track, const char *caller_file, int caller_line);
+        os_malloc_debug(size, true, __FILE__, __LINE__, __func__, #size)
+extern void *os_malloc_debug (size_t size, bool rc_track, const char *caller_file, int caller_line,
+			      const char *caller_func, const char *purpose);
 #define os_calloc(n, size) \
-        os_calloc_debug(n, size, true, __FILE__, __LINE__)
-extern void *os_calloc_debug (size_t n, size_t size, bool rc_track, const char *caller_file, int caller_line);
+        os_calloc_debug(n, size, true, __FILE__, __LINE__, __func__, #n " * " #size)
+extern void *os_calloc_debug (size_t n, size_t size, bool rc_track, const char *caller_file, int caller_line,
+			      const char *caller_func, const char *purpose);
 #define os_free(ptr) \
         os_free_debug(ptr, true, __FILE__, __LINE__)
 extern void os_free_debug (void *ptr, bool rc_track, const char *caller_file, int caller_line);
@@ -215,38 +222,57 @@ extern int db_alignment (int);
  */
 extern int db_align_to (int n, int alignment);
 
+extern HL_HEAPID db_get_request_heap (void);
+extern void *db_heap_alloc (HL_HEAPID heap_id, size_t size);
+extern void db_heap_free (HL_HEAPID heap_id, void *ptr);
 extern HL_HEAPID db_create_ostk_heap (int chunk_size);
+extern HL_HEAPID db_create_child_ostk_heap (HL_HEAPID parent_heap_id, int chunk_size, int max_chunk_size);
 extern void db_destroy_ostk_heap (HL_HEAPID heap_id);
 
 extern void *db_ostk_alloc (HL_HEAPID heap_id, size_t size);
-#if defined(ENABLE_UNUSED_FUNCTION)
-extern void db_ostk_free (HL_HEAPID heap_id, void *ptr);
-#endif
+
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#define db_create_ostk_heap(chunk_size) (RESTRACK_HERE ("obstack heap"), db_create_ostk_heap (chunk_size))
+#define db_create_child_ostk_heap(parent_heap_id, chunk_size, max_chunk_size) \
+        (RESTRACK_HERE ("obstack heap"), db_create_child_ostk_heap (parent_heap_id, chunk_size, max_chunk_size))
+#define db_ostk_alloc(heap_id, size) \
+        (RESTRACK_HERE ("chunk of an obstack heap, for " #size), db_ostk_alloc (heap_id, size))
+#endif /* SERVER_MODE && !NDEBUG */
 
 extern HL_HEAPID db_create_private_heap (void);
 extern void db_clear_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
 extern HL_HEAPID db_change_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
-extern HL_HEAPID db_replace_private_heap (THREAD_ENTRY * thread_p);
 extern void db_destroy_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
 
+/* The debug build keeps for every block where it was taken and what for: the text of the size.
+ * A leak is written to the error log with them (resource_tracker.hpp). */
 #if !defined(NDEBUG)
 #define db_private_alloc(thrd, size) \
-        db_private_alloc_debug(thrd, size, true, __FILE__, __LINE__)
+        db_private_alloc_debug(thrd, size, true, __FILE__, __LINE__, __func__, #size)
 #define db_private_free(thrd, ptr) \
         db_private_free_debug(thrd, ptr, true, __FILE__, __LINE__)
 #define db_private_realloc(thrd, ptr, size) \
-        db_private_realloc_debug(thrd, ptr, size, true, __FILE__, __LINE__)
+        db_private_realloc_debug(thrd, ptr, size, true, __FILE__, __LINE__, __func__, #size)
+#define db_private_strdup(thrd, s) \
+        db_private_strdup_debug(thrd, s, __FILE__, __LINE__, __func__, "copy of " #s)
+#define db_private_strndup(thrd, s, size) \
+        db_private_strndup_debug(thrd, s, size, __FILE__, __LINE__, __func__, "copy of " #s)
 
 #ifdef __cplusplus
 extern "C"
 {
 #endif
   extern void *db_private_alloc_debug (THREAD_ENTRY * thrd, size_t size, bool rc_track, const char *caller_file,
-				       int caller_line);
+				       int caller_line, const char *caller_func, const char *purpose);
   extern void db_private_free_debug (THREAD_ENTRY * thrd, void *ptr, bool rc_track, const char *caller_file,
 				     int caller_line);
   extern void *db_private_realloc_debug (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc_track,
-					 const char *caller_file, int caller_line);
+					 const char *caller_file, int caller_line, const char *caller_func,
+					 const char *purpose);
+  extern char *db_private_strdup_debug (THREAD_ENTRY * thrd, const char *s, const char *caller_file, int caller_line,
+					const char *caller_func, const char *purpose);
+  extern char *db_private_strndup_debug (THREAD_ENTRY * thrd, const char *s, size_t size, const char *caller_file,
+					 int caller_line, const char *caller_func, const char *purpose);
 #ifdef __cplusplus
 }
 #endif
@@ -259,7 +285,6 @@ extern "C"
 #define db_private_realloc(thrd, ptr, size) \
         db_private_realloc_release(thrd, ptr, size, false)
 
-
 #ifdef __cplusplus
 extern "C"
 {
@@ -267,20 +292,12 @@ extern "C"
   extern void *db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track);
   extern void db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track);
   extern void *db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc_track);
-#ifdef __cplusplus
-}
-#endif
-#endif				/* NDEBUG */
-
-#ifdef __cplusplus
-extern "C"
-{
-#endif
   extern char *db_private_strdup (THREAD_ENTRY * thrd, const char *s);
   extern char *db_private_strndup (THREAD_ENTRY * thrd, const char *s, size_t size);
 #ifdef __cplusplus
 }
 #endif
+#endif				/* NDEBUG */
 
 /* for external package */
 extern void *db_private_alloc_external (THREAD_ENTRY * thrd, size_t size);
@@ -290,11 +307,6 @@ extern void *db_private_realloc_external (THREAD_ENTRY * thrd, void *ptr, size_t
 #if defined (SERVER_MODE)
 extern HL_HEAPID db_private_set_heapid_to_thread (THREAD_ENTRY * thread_p, HL_HEAPID heap_id);
 #endif // SERVER_MODE
-
-extern HL_HEAPID db_create_fixed_heap (int req_size, int recs_per_chunk);
-extern void db_destroy_fixed_heap (HL_HEAPID heap_id);
-extern void *db_fixed_alloc (HL_HEAPID heap_id, size_t size);
-extern void db_fixed_free (HL_HEAPID heap_id, void *ptr);
 
 #if defined(SA_MODE)
 typedef struct private_malloc_header_s PRIVATE_MALLOC_HEADER;
@@ -308,7 +320,7 @@ struct private_malloc_header_s
 
 enum
 {
-  PRIVATE_ALLOC_TYPE_LEA = 1,
+  PRIVATE_ALLOC_TYPE_HEAP = 1,
   PRIVATE_ALLOC_TYPE_WS = 2
 };
 

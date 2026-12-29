@@ -22,29 +22,42 @@
 /*
  * Who fills the three roles log_prior_inflight_ring.hpp lays out, and what serializes each:
  *   push          register (), append path, under prior_lsa_mutex - one writer, in LSA order
- *   pop_if_head   retire (), drain, in that same order, so always the node at the ring head
+ *   pop_if_head   unlink (), drain, in that same order, so always the node at the ring head
  *   find          pin_lookup (), reader, wait-free
  *
- * The push is all the append path holds the mutex for: prepare () runs ahead of it and allocates what
- * register () will need, so that no allocator call sits inside the one lock every writer queues on.
- *
- * What the ring leaves to this file is the node's lifetime: the drain does not free a registered node, it
- * unlinks the slot and hands the node to lockfree::tran epoch reclamation. Same unlink-before-retire /
- * pin-before-read discipline lockfree_hashmap uses.
+ * What the ring leaves to this file is the node's lifetime. Nodes are cut from chunks: the thread that makes them
+ * has one chunk open and is the only one to move its position, so that costs no atomic operation. The drain gives
+ * nodes back by count. The last to leave a closed chunk, a thread that closed it or the drain, puts it into the
+ * pool, where it waits until every reader that was pinned at that time has left (the ids of lockfree::tran, one id
+ * per chunk and not per node): unlink before the id is drawn, pin before the ring is read.
  */
 
 #include "log_prior_inflight.hpp"
 
+#include "critical_section.h"
+#include "critical_section_tracker.hpp"
+#include "error_manager.h"
 #include "lockfree_transaction_descriptor.hpp"
 #include "lockfree_transaction_reclaimable.hpp"
 #include "lockfree_transaction_system.hpp"
 #include "lockfree_transaction_table.hpp"
 #include "log_impl.h"
+#include "log_manager.h"
 #include "log_prior_inflight_ring.hpp"
+#include "runtime_memory.h"
 #include "thread_entry.hpp"
 #include "thread_lockfree_hash_map.hpp"
+#include "thread_manager.hpp"
 
+#include <chrono>
+#include <mutex>
 #include <new>
+#include <sys/mman.h>
+#if !defined (NDEBUG)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#include <thread>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -89,68 +102,807 @@ namespace
   }
 }
 
-/*
- * log_prior_inflight_holder - holds a retired node for epoch reclamation, so its buffers outlive every
- *   reader still on it. A registered node points at its own holder.
- */
-class log_prior_inflight_holder : public lockfree::tran::reclaimable_node
+static void log_prior_pool_reclaim_all ();
+static void log_prior_pool_unmap_free (bool is_all);
+
+/* The first bytes of a chunk. What the owner writes for each node and what the drain writes lie on different lines. */
+struct log_prior_chunk
 {
-  public:
-    explicit log_prior_inflight_holder (LOG_PRIOR_NODE *node)
-      : m_node (node)
-    {
-    }
+  /* CHUNK_BIAS while a thread has the chunk open, minus the nodes given back. Closing takes the bias off and adds the
+   * nodes cut, so it comes to 0 once, for the last one to leave. */
+  std::atomic<int64_t> refs;
+  char pad[64 - sizeof (std::atomic<int64_t>)];
 
-    /* Not virtual: reclaimable_node carries no vtable, so the window's tran::reclaimable_owner below
-     * dispatches once per reclaimed run and calls this over it. */
-    void reclaim ()
-    {
-      logpb_free_prior_node (m_node);
-      delete this;
-    }
+  /* of the thread that has it open */
+  char *pos;
+  char *end;
+  int64_t n_nodes;
 
-    /* The base's retire link, which the owner walks the run with. */
-    log_prior_inflight_holder *get_retired_next () const
-    {
-      return static_cast<log_prior_inflight_holder *> (m_retired_next);
-    }
-
-  private:
-    LOG_PRIOR_NODE *m_node;
+  /* under the pool mutex, or of the thread that maps it */
+  int size_class;		/* the chunk has LOG_PRIOR_CHUNK_SIZE << size_class bytes */
+  log_prior_chunk *next;
+  lockfree::tran::id retire_id;
 };
 
 namespace
 {
-  /* The window's tran::reclaimable_owner - the one vtable behind reclamation, held once for the window
-   * rather than on every holder, as lockfree::freelist holds the one for its nodes. Splicing a run is
-   * sound because a descriptor's retired list only ever holds nodes of one table, and this table is built
-   * here and handed to nobody else. */
-  class log_prior_inflight_reclaimer : public lockfree::tran::reclaimable_owner
+  constexpr size_t LOG_PRIOR_CHUNK_SIZE = 64 * 1024;
+  constexpr size_t LOG_PRIOR_CHUNK_HEAD = 128;
+  constexpr int64_t CHUNK_BIAS = (int64_t) 1 << 40;
+  /* Class 0 is what threads have open. A node that does not fit gets a chunk of its own, of a higher class: such nodes
+   * come in rows too (the old image of long rows in the supplemental log), so these chunks are used again as well. */
+  constexpr int LOG_PRIOR_CHUNK_CLASSES = 17;
+  static_assert (LOG_PRIOR_CHUNK_CLASSES == log_prior_need::CLASSES, "one count per class");
+  /* free chunks of class 0 that the trim leaves: 1 MiB, what a runtime heap keeps between requests */
+  constexpr int LOG_PRIOR_KEPT_CHUNKS = 16;
+  /* Free chunks of class 0, mapped at the start, that only a thread which waits for a chunk takes. It cuts one record and
+   * closes the chunk, so the next drain brings it back: with one of them there is always progress. */
+  constexpr int LOG_PRIOR_SPARE_CHUNKS = 8;
+  /* A thread that waits drains the prior list this many times, 1 ms apart, before it stops the server or fails. */
+  constexpr int LOG_PRIOR_DRAINS_TO_STOP = 10000;
+  constexpr int LOG_PRIOR_DRAINS_TO_FAIL = 100;
+  /* so many chunks wait for readers before a put looks at the readers: the look reads a line of every thread */
+  constexpr int LOG_PRIOR_LIMBO_CHUNKS = 16;
+  /* most chunks one hold of the pool mutex moves */
+  constexpr int LOG_PRIOR_MOVES_PER_HOLD = 64;
+
+  constexpr size_t LOG_PRIOR_NODE_HEAD = DB_ALIGN (sizeof (LOG_PRIOR_NODE), MAX_ALIGNMENT);
+
+  static_assert (sizeof (log_prior_chunk) <= LOG_PRIOR_CHUNK_HEAD, "the nodes start behind the head");
+
+  /* Taken once per chunk, not per node. Nothing waits inside, nothing is mapped or unmapped, no reader is looked at. */
+  struct log_prior_pool
   {
-    public:
-      void reclaim_run (lockfree::tran::reclaimable_node *head, lockfree::tran::reclaimable_node *tail,
-			size_t count) final override;
+    std::mutex mutex;
+    struct
+    {
+      log_prior_chunk *list;		/* last in, first out: the pages in the caches first */
+      int count;
+      int low;				/* least count since the last trim */
+    } idle[LOG_PRIOR_CHUNK_CLASSES] = {};
+    log_prior_chunk *limbo_head = NULL;	/* in the order of retire_id */
+    log_prior_chunk *limbo_tail = NULL;
+    int n_limbo = 0;
+    bool is_scanning = false;		/* one thread looks at the readers, the others leave their chunks to it */
+    std::atomic<size_t> mapped { 0 };	/* bytes of all chunks */
   };
+  log_prior_pool log_Prior_pool;
 
-  log_prior_inflight_reclaimer log_Inflight_reclaimer;
-
-  void
-  log_prior_inflight_reclaimer::reclaim_run (lockfree::tran::reclaimable_node *head,
-      lockfree::tran::reclaimable_node *tail, size_t count)
+  size_t
+  log_prior_chunk_bytes (int size_class)
   {
-    /* head through tail inclusive; whatever follows tail is still retained, so the walk stops at tail and
-     * not at NULL. count is the run length, which a freelist credits to its available list - the window
-     * keeps no such list, since each holder frees its node and then itself. */
-    log_prior_inflight_holder *run_tail = static_cast<log_prior_inflight_holder *> (tail);
-    log_prior_inflight_holder *next = NULL;
+    return LOG_PRIOR_CHUNK_SIZE << size_class;
+  }
 
-    for (log_prior_inflight_holder *holder = static_cast<log_prior_inflight_holder *> (head); holder != NULL;
-	 holder = next)
+  /* free chunks of the class that stay for the threads that wait */
+  int
+  log_prior_spare_count (int size_class)
+  {
+    return (size_class == 0) ? LOG_PRIOR_SPARE_CHUNKS : 0;
+  }
+
+  /* Under the pool mutex. */
+  void
+  log_prior_pool_push_free (log_prior_chunk *chunk)
+  {
+    auto &idle = log_Prior_pool.idle[chunk->size_class];
+
+    chunk->next = idle.list;
+    idle.list = chunk;
+    idle.count++;
+  }
+
+  /* Under the pool mutex. NULL when there are no more than n_spare. */
+  log_prior_chunk *
+  log_prior_pool_pop_free (int size_class, int n_spare)
+  {
+    auto &idle = log_Prior_pool.idle[size_class];
+
+    if (idle.count <= n_spare)
       {
-	next = (holder == run_tail) ? NULL : holder->get_retired_next ();
-	holder->reclaim ();
+	return NULL;
+      }
+
+    log_prior_chunk *chunk = idle.list;
+
+    idle.list = chunk->next;
+    idle.count--;
+    idle.low = MIN (idle.low, idle.count);
+    return chunk;
+  }
+
+  /* Under the pool mutex. true: the caller goes on with log_prior_pool_reclaim (). */
+  bool
+  log_prior_pool_claim_scan (int least, lockfree::tran::id &limit)
+  {
+    if (log_Prior_pool.is_scanning || log_Prior_pool.n_limbo < least)
+      {
+	return false;
+      }
+
+    lockfree::tran::table *table = log_Inflight_table.load (std::memory_order_acquire);
+
+    limit = (table != NULL) ? table->get_current_global_tranid () : 0;
+    log_Prior_pool.is_scanning = true;
+    return true;
+  }
+
+  /* Without the pool mutex, after log_prior_pool_claim_scan (): chunks no reader can hold a node of become free. A chunk
+   * put after the claim stays: its reader may have started behind the scan. */
+  void
+  log_prior_pool_reclaim (lockfree::tran::id limit)
+  {
+    /* Pairs with start_tran (): the scan is a load after the unlinks, the one order the hardware may swap. */
+    std::atomic_thread_fence (std::memory_order_seq_cst);
+
+    lockfree::tran::table *table = log_Inflight_table.load (std::memory_order_acquire);
+    const lockfree::tran::id min_id = (table != NULL) ? table->refresh_min_active_tranid ()
+				      : lockfree::tran::INVALID_TRANID;
+
+    for (bool is_done = false; !is_done;)
+      {
+	std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+
+	for (int i = 0; i < LOG_PRIOR_MOVES_PER_HOLD && !is_done; i++)
+	  {
+	    log_prior_chunk *chunk = log_Prior_pool.limbo_head;
+
+	    if (chunk == NULL || chunk->retire_id > limit || chunk->retire_id >= min_id)
+	      {
+		is_done = true;
+		break;
+	      }
+	    log_Prior_pool.limbo_head = chunk->next;
+	    log_Prior_pool.n_limbo--;
+	    log_prior_pool_push_free (chunk);
+	  }
+	if (log_Prior_pool.limbo_head == NULL)
+	  {
+	    log_Prior_pool.limbo_tail = NULL;
+	  }
+	log_Prior_pool.is_scanning = !is_done;
       }
   }
+
+  /* By the last one to leave the chunk. */
+  void
+  log_prior_pool_put (log_prior_chunk *chunk)
+  {
+    lockfree::tran::id limit;
+
+    {
+      std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+      lockfree::tran::table *table = log_Inflight_table.load (std::memory_order_acquire);
+
+      /* drawn after the last node was unlinked: a reader that starts later has this id at least, and finds none */
+      chunk->retire_id = (table != NULL) ? table->get_new_global_tranid () : 0;
+      chunk->next = NULL;
+      if (log_Prior_pool.limbo_tail == NULL)
+	{
+	  log_Prior_pool.limbo_head = chunk;
+	}
+      else
+	{
+	  log_Prior_pool.limbo_tail->next = chunk;
+	}
+      log_Prior_pool.limbo_tail = chunk;
+      log_Prior_pool.n_limbo++;
+
+      if (!log_prior_pool_claim_scan (LOG_PRIOR_LIMBO_CHUNKS, limit))
+	{
+	  return;
+	}
+    }
+    log_prior_pool_reclaim (limit);
+  }
+
+  /* NULL, without an error set, when the system has no memory. */
+  log_prior_chunk *
+  log_prior_chunk_map (int size_class)
+  {
+    const size_t size = log_prior_chunk_bytes (size_class);
+    void *base = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (base == MAP_FAILED)
+      {
+	return NULL;
+      }
+
+    log_prior_chunk *chunk = (log_prior_chunk *) base;
+
+    chunk->size_class = size_class;
+    log_Prior_pool.mapped.fetch_add (size, std::memory_order_relaxed);
+    return chunk;
+  }
+
+  /* A free chunk beyond n_spare, or a new one. NULL, without an error set, when the system has no memory. */
+  log_prior_chunk *
+  log_prior_chunk_get (int size_class, int n_spare)
+  {
+    log_prior_chunk *chunk;
+
+    {
+      std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+      chunk = log_prior_pool_pop_free (size_class, n_spare);
+    }
+    if (chunk == NULL)
+      {
+	chunk = log_prior_chunk_map (size_class);
+      }
+#if !defined (NDEBUG)
+    else if (size_class == 0)
+      {
+	/* a reader or a drain that is still here finds no record */
+	memset ((char *) chunk + LOG_PRIOR_CHUNK_HEAD, 0xdb, LOG_PRIOR_CHUNK_SIZE - LOG_PRIOR_CHUNK_HEAD);
+      }
+#endif
+    return chunk;
+  }
+
+#if !defined (NDEBUG)
+  /* A thread that waits for what it holds itself waits for ever. Page latches are no such thing: a flush of a data page
+   * needs LOG_CS with a latch held, too. */
+  void
+  log_prior_check_can_drain (THREAD_ENTRY *thread_p)
+  {
+    const lockfree::tran::descriptor *tdes = log_inflight_descriptor (thread_p);
+
+    /* a chunk whose record this thread reads does not come back */
+    assert (tdes == NULL || !tdes->is_tran_started ());
+#if defined (SERVER_MODE)
+    assert (!thread_p->get_csect_tracker ().is_reader (CSECT_LOG));
+    assert (csect_check_own (thread_p, CSECT_LOG_ARCHIVE) != 1);
+    /* in the middle of a drain */
+    assert (!LOG_CS_OWN_WRITE_MODE (thread_p) || log_Gl.prior_info.prior_flush_list_header == NULL);
+#if defined (__GLIBC__)
+    assert (log_Gl.prior_info.prior_lsa_mutex.native_handle ()->__data.__owner != (int) syscall (SYS_gettid));
+#endif
+#endif
+  }
+#endif
+
+  /* The system gave no chunk: drains the prior list, whose records hold the others, and looks again. noexcept: a caller
+   * that catches std::bad_alloc must not go on with LOG_CS held and a record half copied. */
+  log_prior_chunk *
+  log_prior_chunk_drain_and_get (THREAD_ENTRY *thread_p, int size_class) noexcept
+  {
+    /* entered once, a flush in the drain can still let the log writers in (LOG_CS_DEMOTE) */
+    const bool is_owner = LOG_CS_OWN_WRITE_MODE (thread_p);
+
+    if (!is_owner)
+      {
+	LOG_CS_ENTER (thread_p);
+      }
+    logpb_prior_lsa_append_all_list (thread_p);
+    if (!is_owner)
+      {
+	LOG_CS_EXIT (thread_p);
+      }
+    log_prior_pool_reclaim_all ();
+
+    log_prior_chunk *chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+
+    if (chunk == NULL)
+      {
+	/* the free chunks of the other classes are room for this one */
+	log_prior_pool_unmap_free (true);
+	chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+      }
+    return chunk;
+  }
+
+  /* is_spare: NULL, or where to say that the chunk is for one record. NULL, without an error set, when n_drains bring no
+   * chunk back. */
+  log_prior_chunk *
+  log_prior_chunk_wait (THREAD_ENTRY *thread_p, int size_class, int n_drains, bool *is_spare)
+  {
+#if !defined (NDEBUG)
+    log_prior_check_can_drain (thread_p);
+#endif
+    for (int i = 0; i < n_drains; i++)
+      {
+	log_prior_chunk *chunk = log_prior_chunk_drain_and_get (thread_p, size_class);
+
+	if (chunk == NULL && size_class == 0 && is_spare != NULL)
+	  {
+	    chunk = log_prior_chunk_get (size_class, 0);
+	    *is_spare = (chunk != NULL);
+	  }
+	if (chunk != NULL)
+	  {
+	    return chunk;
+	  }
+	std::this_thread::sleep_for (std::chrono::milliseconds (1));
+      }
+    return NULL;
+  }
+
+  /* A free chunk, a new one, or one that comes back after a short wait. NULL, without an error set, when there is none. */
+  log_prior_chunk *
+  log_prior_chunk_get_or_wait (THREAD_ENTRY *thread_p, int size_class)
+  {
+    log_prior_chunk *chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+
+    return (chunk != NULL) ? chunk : log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_FAIL, NULL);
+  }
+
+  /* What log_prior_reserve () or log_prior_reserve_record () set aside for this thread, or NULL. The smallest one that fits:
+   * the others were set aside for larger records. A record of the common size takes no large one. */
+  log_prior_chunk *
+  log_prior_chunk_take_reserved (THREAD_ENTRY *thread_p, int size_class)
+  {
+    log_prior_chunk **best = NULL;
+
+    for (log_prior_chunk **link = &thread_p->log_chunk_reserve; *link != NULL; link = & (*link)->next)
+      {
+	if ((*link)->size_class == size_class)
+	  {
+	    best = link;
+	    break;
+	  }
+	if (size_class > 0 && (*link)->size_class > size_class
+	    && (best == NULL || (*link)->size_class < (*best)->size_class))
+	  {
+	    best = link;
+	  }
+      }
+    if (best == NULL)
+      {
+	return NULL;
+      }
+
+    log_prior_chunk *chunk = *best;
+
+    *best = chunk->next;
+    return chunk;
+  }
+
+  log_prior_chunk *
+  log_prior_chunk_open (THREAD_ENTRY *thread_p, int size_class, log_prior_no_memory no_memory, bool &is_spare)
+  {
+    /* a large chunk was set aside for this very record */
+    log_prior_chunk *chunk = (size_class > 0) ? log_prior_chunk_take_reserved (thread_p, size_class) : NULL;
+
+    if (chunk == NULL)
+      {
+	chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+      }
+    if (chunk == NULL)
+      {
+	if (size_class == 0)
+	  {
+	    chunk = log_prior_chunk_take_reserved (thread_p, size_class);
+	  }
+	if (chunk == NULL && no_memory == LOG_PRIOR_WAIT_OR_FAIL)
+	  {
+	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_FAIL, NULL);
+	  }
+	else if (chunk == NULL && no_memory == LOG_PRIOR_WAIT_OR_STOP)
+	  {
+	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_STOP, &is_spare);
+	    if (chunk == NULL)
+	      {
+		/* a page has a change without its record, or is about to: nothing of it may reach the disk */
+		logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+		    "no memory for a log record of %zu bytes", log_prior_chunk_bytes (size_class));
+	      }
+	  }
+	if (chunk == NULL)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
+	    return NULL;
+	  }
+      }
+
+    chunk->refs.store (CHUNK_BIAS, std::memory_order_relaxed);
+    chunk->pos = (char *) chunk + LOG_PRIOR_CHUNK_HEAD;
+    chunk->end = (char *) chunk + log_prior_chunk_bytes (chunk->size_class);
+    chunk->n_nodes = 0;
+    return chunk;
+  }
+
+  /* release: what was read from the nodes is over; acquire: the last one takes the chunk after all others */
+  void
+  log_prior_chunk_leave (log_prior_chunk *chunk, int64_t count)
+  {
+    if (chunk->refs.fetch_sub (count, std::memory_order_acq_rel) == count)
+      {
+	log_prior_pool_put (chunk);
+      }
+  }
+
+  /* The table wants an owner of retired nodes. Nothing is retired into it: only the ids are used here. */
+  class log_prior_inflight_no_owner : public lockfree::tran::reclaimable_owner
+  {
+    public:
+      void reclaim_run (lockfree::tran::reclaimable_node *, lockfree::tran::reclaimable_node *, size_t) final override
+      {
+	assert (false);
+      }
+  };
+
+  log_prior_inflight_no_owner log_Inflight_no_owner;
+}
+
+void
+log_prior_chunk_close (log_prior_chunk *&chunk)
+{
+  if (chunk != NULL)
+    {
+      log_prior_chunk_leave (chunk, CHUNK_BIAS - chunk->n_nodes);
+      chunk = NULL;
+    }
+}
+
+void
+log_prior_node_batch::send ()
+{
+  if (m_count > 0)
+    {
+      log_prior_chunk_leave (m_chunk, m_count);
+      m_count = 0;
+    }
+}
+
+/* a node with its data header, undo and redo */
+static size_t
+log_prior_node_size (int data_header_length, int ulength, int rlength)
+{
+  return LOG_PRIOR_NODE_HEAD + DB_ALIGN ((size_t) data_header_length, MAX_ALIGNMENT)
+	 + DB_ALIGN ((size_t) ulength, MAX_ALIGNMENT) + DB_ALIGN ((size_t) rlength, MAX_ALIGNMENT);
+}
+
+/* the smallest chunk that holds a node of this size */
+static int
+log_prior_size_class (size_t size)
+{
+  int size_class = 0;
+
+  while (log_prior_chunk_bytes (size_class) - LOG_PRIOR_CHUNK_HEAD < size)
+    {
+      size_class++;
+    }
+  assert (size_class < LOG_PRIOR_CHUNK_CLASSES);
+  return size_class;
+}
+
+void
+log_prior_need::add (int data_header_length, int ulength, int rlength)
+{
+  const size_t size = log_prior_node_size (data_header_length, ulength, rlength);
+  const int size_class = log_prior_size_class (size);
+
+  if (size_class > 0)
+    {
+      m_chunks[size_class]++;
+      return;
+    }
+  if (m_room < size)
+    {
+      m_chunks[0]++;
+      m_room = LOG_PRIOR_CHUNK_SIZE - LOG_PRIOR_CHUNK_HEAD;
+    }
+  m_room -= size;
+}
+
+bool
+log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need)
+{
+  int missing[LOG_PRIOR_CHUNK_CLASSES];
+
+  std::copy (std::begin (need.m_chunks), std::end (need.m_chunks), missing);
+  for (const log_prior_chunk *chunk = thread_p->log_chunk_reserve; chunk != NULL; chunk = chunk->next)
+    {
+      missing[chunk->size_class]--;
+    }
+  for (int size_class = 0; size_class < LOG_PRIOR_CHUNK_CLASSES; size_class++)
+    {
+      for (; missing[size_class] > 0; missing[size_class]--)
+	{
+	  log_prior_chunk *chunk = log_prior_chunk_get_or_wait (thread_p, size_class);
+
+	  if (chunk == NULL)
+	    {
+	      /* one stays: the transaction rolls back now and writes its abort record last */
+	      log_prior_release_reserve (thread_p, true);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
+	      return false;
+	    }
+	  chunk->next = thread_p->log_chunk_reserve;
+	  thread_p->log_chunk_reserve = chunk;
+	}
+    }
+  return true;
+}
+
+/*
+ * log_prior_reserve_record - set memory aside for a record too large for the common chunk, while its caller can still fail
+ *
+ * return: error code
+ *
+ *   length(in): of the undo; the redo of such a record is a part of a page
+ *
+ * NOTE: Called before the page is changed. A record of the common size needs no such call: the server keeps chunks for it.
+ */
+int
+log_prior_reserve_record (THREAD_ENTRY *thread_p, int length)
+{
+  const int size_class = log_prior_size_class (log_prior_node_size (sizeof (LOG_REC_SYSOP_END), length,
+			 IO_MAX_PAGE_SIZE));
+
+  if (size_class == 0)
+    {
+      return NO_ERROR;
+    }
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+
+  log_prior_chunk *chunk = log_prior_chunk_take_reserved (thread_p, size_class);
+
+  if (chunk == NULL)
+    {
+      chunk = log_prior_chunk_get_or_wait (thread_p, size_class);
+    }
+  if (chunk == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  chunk->next = thread_p->log_chunk_reserve;
+  thread_p->log_chunk_reserve = chunk;
+  return NO_ERROR;
+}
+
+void
+log_prior_release_reserve (THREAD_ENTRY *thread_p, bool keep_one)
+{
+  log_prior_chunk *kept = NULL;
+
+  if (keep_one)
+    {
+      log_prior_chunk **link = &thread_p->log_chunk_reserve;
+
+      while (*link != NULL && (*link)->size_class != 0)
+	{
+	  link = & (*link)->next;
+	}
+      kept = *link;
+      if (kept != NULL)
+	{
+	  *link = kept->next;
+	  kept->next = NULL;
+	}
+    }
+  log_prior_chunk_list_free (thread_p->log_chunk_reserve);
+  thread_p->log_chunk_reserve = kept;
+}
+
+char *
+log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size)
+{
+  size = DB_ALIGN (size, MAX_ALIGNMENT);
+
+  if (list == NULL || (size_t) (list->end - list->pos) < size)
+    {
+      const int size_class = log_prior_size_class (size);
+      log_prior_chunk *chunk = log_prior_chunk_get_or_wait (thread_get_thread_entry_info (), size_class);
+
+      if (chunk == NULL)
+	{
+	  return NULL;
+	}
+      chunk->pos = (char *) chunk + LOG_PRIOR_CHUNK_HEAD;
+      chunk->end = (char *) chunk + log_prior_chunk_bytes (size_class);
+      chunk->next = list;
+      list = chunk;
+    }
+
+  char *ptr = list->pos;
+  list->pos += size;
+  return ptr;
+}
+
+void
+log_prior_chunk_list_free (log_prior_chunk *&list)
+{
+  /* no reader of the window knows these chunks */
+  while (list != NULL)
+    {
+      std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+
+      for (int i = 0; i < LOG_PRIOR_MOVES_PER_HOLD && list != NULL; i++)
+	{
+	  log_prior_chunk *chunk = list;
+
+	  list = chunk->next;
+	  log_prior_pool_push_free (chunk);
+	}
+    }
+}
+
+LOG_PRIOR_NODE *
+log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_header_length, int ulength, int rlength,
+		      log_prior_no_memory no_memory)
+{
+  const size_t header_at = LOG_PRIOR_NODE_HEAD;
+  const size_t undo_at = header_at + DB_ALIGN ((size_t) data_header_length, MAX_ALIGNMENT);
+  const size_t redo_at = undo_at + DB_ALIGN ((size_t) ulength, MAX_ALIGNMENT);
+  const size_t size = log_prior_node_size (data_header_length, ulength, rlength);
+  const int size_class = log_prior_size_class (size);
+  size_t charge = size;
+  log_prior_chunk *own = NULL;
+
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  /* nobody but its own thread touches the open chunk */
+  assert (thread_p == thread_get_thread_entry_info ());
+
+  log_prior_chunk **open = (size_class == 0) ? &thread_p->log_chunk : &own;
+  if (*open == NULL || (size_t) ((*open)->end - (*open)->pos) < size)
+    {
+      if (*open != NULL)
+	{
+	  charge += (*open)->end - (*open)->pos;
+	  log_prior_chunk_close (*open);
+	}
+      /* the rest of the old chunk and the head of the new one go to the account of this node, so that the nodes of the
+       * prior list add up to the bytes of its chunks */
+      charge += LOG_PRIOR_CHUNK_HEAD;
+
+      bool is_spare = false;
+      log_prior_chunk *const fresh = log_prior_chunk_open (thread_p, size_class, no_memory, is_spare);
+
+      if (fresh == NULL)
+	{
+	  return NULL;
+	}
+      if (is_spare)
+	{
+	  open = &own;
+	}
+      *open = fresh;
+    }
+
+  log_prior_chunk *chunk = *open;
+  char *const base = chunk->pos;
+
+  chunk->pos += size;
+  chunk->n_nodes++;
+
+  LOG_PRIOR_NODE *node = (LOG_PRIOR_NODE *) base;
+  node->log_header.type = rec_type;
+  node->tde_encrypted = false;
+  node->data_header_length = data_header_length;
+  node->data_header = (data_header_length > 0) ? base + header_at : NULL;
+  node->ulength = ulength;
+  node->udata = (ulength > 0) ? base + undo_at : NULL;
+  node->rlength = rlength;
+  node->rdata = (rlength > 0) ? base + redo_at : NULL;
+  node->is_inflight = false;
+  node->chunk = chunk;
+  node->charge = charge;
+  node->next = NULL;
+  /* its padding goes to the log, and an earlier record of an encrypted table may have been here */
+  memset (base + header_at, 0, data_header_length);
+
+  log_prior_chunk_close (own);
+  return node;
+}
+
+/* Every chunk that no reader can hold a node of becomes free, unless another thread is at it. */
+static void
+log_prior_pool_reclaim_all ()
+{
+  lockfree::tran::id limit;
+  bool is_claimed;
+
+  {
+    std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+    is_claimed = log_prior_pool_claim_scan (1, limit);
+  }
+  if (is_claimed)
+    {
+      log_prior_pool_reclaim (limit);
+    }
+}
+
+/* is_all: not only those that no thread needed since the last call; the spare ones stay */
+static void
+log_prior_pool_unmap_free (bool is_all)
+{
+  for (int size_class = 0; size_class < LOG_PRIOR_CHUNK_CLASSES; size_class++)
+    {
+      auto &idle = log_Prior_pool.idle[size_class];
+      const int n_spare = log_prior_spare_count (size_class);
+      const int kept = (size_class == 0) ? LOG_PRIOR_KEPT_CHUNKS + n_spare : 0;
+      int surplus;
+
+      {
+	std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+	surplus = is_all ? idle.count - n_spare : idle.low - kept;
+	idle.low = idle.count;
+      }
+      while (surplus > 0)
+	{
+	  log_prior_chunk *gone = NULL;
+
+	  {
+	    std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+	    for (int i = 0; i < LOG_PRIOR_MOVES_PER_HOLD && surplus > 0; i++, surplus--)
+	      {
+		log_prior_chunk *chunk = log_prior_pool_pop_free (size_class, n_spare);
+
+		if (chunk == NULL)
+		  {
+		    surplus = 0;
+		    break;
+		  }
+		chunk->next = gone;
+		gone = chunk;
+	      }
+	  }
+	  while (gone != NULL)
+	    {
+	      log_prior_chunk *chunk = gone;
+	      const size_t size = log_prior_chunk_bytes (size_class);
+
+	      gone = chunk->next;
+	      if (munmap (chunk, size) == 0)
+		{
+		  log_Prior_pool.mapped.fetch_sub (size, std::memory_order_relaxed);
+		}
+	      else
+		{
+		  /* the process has as many mappings as it may have: the chunk stays, for a record or the next trim */
+		  std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+		  log_prior_pool_push_free (chunk);
+		}
+	    }
+	}
+    }
+}
+
+void
+log_prior_pool_trim ()
+{
+  log_prior_pool_reclaim_all ();
+  log_prior_pool_unmap_free (rtmem_is_under_pressure ());
+}
+
+int
+log_prior_pool_initialize ()
+{
+  std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+
+  while (log_Prior_pool.idle[0].count < LOG_PRIOR_SPARE_CHUNKS)
+    {
+      log_prior_chunk *chunk = log_prior_chunk_map (0);
+
+      if (chunk == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (0));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      log_prior_pool_push_free (chunk);
+    }
+  return NO_ERROR;
+}
+
+size_t
+log_prior_pool_get_bytes (size_t &free_bytes)
+{
+  std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+
+  free_bytes = 0;
+  for (int size_class = 0; size_class < LOG_PRIOR_CHUNK_CLASSES; size_class++)
+    {
+      free_bytes += log_Prior_pool.idle[size_class].count * log_prior_chunk_bytes (size_class);
+    }
+  return log_Prior_pool.mapped.load (std::memory_order_relaxed) - free_bytes;
 }
 
 void
@@ -168,7 +920,7 @@ log_prior_inflight_initialize ()
 
   try
     {
-      table = new lockfree::tran::table (cubthread::get_thread_entry_lftransys (), log_Inflight_reclaimer);
+      table = new lockfree::tran::table (cubthread::get_thread_entry_lftransys (), log_Inflight_no_owner);
     }
   catch (const std::bad_alloc &)
     {
@@ -190,114 +942,62 @@ log_prior_inflight_finalize ()
 
   /* Close the window before the table it hands descriptors out from goes away, so a reader arriving from
    * here on drains rather than reaching into freed memory. One already holding a pin is not covered, which
-   * is why taking the pool down requires that there is none. */
-  log_Inflight_table.store (NULL, std::memory_order_release);
+   * is why taking the pool down requires that there is none. A put or a scan in progress uses the table. */
+  {
+    std::unique_lock<std::mutex> ulock (log_Prior_pool.mutex);
+    while (log_Prior_pool.is_scanning)
+      {
+	ulock.unlock ();
+	std::this_thread::yield ();
+	ulock.lock ();
+      }
+    log_Inflight_table.store (NULL, std::memory_order_release);
 
-  /* The window owns the holder, the prior list owns the node. Drop the holders of whatever is still
-   * staged; whoever drains or discards the list then sees an unregistered node and frees it as usual. */
+    /* the ids of the next table start over, and no reader is left */
+    for (log_prior_chunk *chunk = log_Prior_pool.limbo_head; chunk != NULL; chunk = chunk->next)
+      {
+	chunk->retire_id = 0;
+      }
+  }
+
+  /* The prior list owns the nodes that are still staged; whoever drains or discards it sees unregistered ones. */
   for (LOG_PRIOR_NODE *node = log_Inflight_ring.pop_head (); node != NULL; node = log_Inflight_ring.pop_head ())
     {
-      if (node->inflight_holder != NULL)
-	{
-	  delete node->inflight_holder;
-	  node->inflight_holder = NULL;
-	}
+      node->is_inflight = false;
     }
 
-  /* ~descriptor reclaims what is still retired, while the memory wrapper is still up. */
   delete table;
-}
-
-void
-log_prior_inflight_prepare (LOG_PRIOR_NODE *node)
-{
-  assert (!log_prior_inflight_is_registered (node));
-
-  if (!log_prior_inflight_is_registrable (node))
-    {
-      return;
-    }
-
-  if (log_Inflight_table.load (std::memory_order_acquire) == NULL)
-    {
-      return;			/* window is down; a reader that wants this node drains instead */
-    }
-
-  if (log_Inflight_ring.is_full ())
-    {
-      return;			/* ring full; leave the node unregistered and let a reader drain for it */
-    }
-
-  /* Set before the slot is visible: the node is the drain's to retire, not to free. Nothing else reads it
-   * in between - the node reaches the prior list only after register (). */
-  try
-    {
-      node->inflight_holder = new log_prior_inflight_holder (node);
-    }
-  catch (const std::bad_alloc &)
-    {
-      node->inflight_holder = NULL;	/* OOM degrades the same way as a full ring */
-    }
 }
 
 void
 log_prior_inflight_register (const LOG_LSA &start_lsa, LOG_PRIOR_NODE *node)
 {
-  if (!log_prior_inflight_is_registered (node))
+  if (!log_prior_inflight_is_registrable (node) || log_Inflight_table.load (std::memory_order_acquire) == NULL
+      || log_Inflight_ring.is_full ())
     {
-      return;			/* prepare () found nothing to stage, or could not */
-    }
-
-  assert (log_prior_inflight_is_registrable (node));
-
-  if (log_Inflight_table.load (std::memory_order_acquire) == NULL || log_Inflight_ring.is_full ())
-    {
-      /* The window went down or filled up between prepare () and here. Drop the holder rather than leave
-       * the drain a node it would go looking for a slot for. */
-      delete node->inflight_holder;
-      node->inflight_holder = NULL;
       return;
     }
 
+  node->is_inflight = true;
   log_Inflight_ring.push (start_lsa, node);
 }
 
 void
-log_prior_inflight_retire (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node)
+log_prior_inflight_unlink (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node)
 {
-  assert (log_prior_inflight_is_registered (node));
+  assert (node->is_inflight);
 
-  /* The drain retires in registration order, so this node is the one at the head. Unlinking it before the
-   * node is retired keeps a later reader from reaching it; one already holding it is covered by its pin. */
+  /* The drain unlinks in registration order, so this node is the one at the head. A later reader does not reach it;
+   * one already holding it is covered by its pin. */
   if (!log_Inflight_ring.pop_if_head (node))
     {
       /* The ring and the prior list have diverged. Unlinking somebody else's slot would push head past a
        * node a reader can still find and free it underneath - stop rather than corrupt memory quietly. */
       assert (false);
-      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_prior_inflight_retire");
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_prior_inflight_unlink");
       return;
     }
-
-  /* Pairs with start_tran (): the scan in retire_node () below is a load after the unlink above, the one
-   * order the hardware may swap. Unlink is serialized under LOG_CS, so one fence covers every node freed
-   * from here. */
-  std::atomic_thread_fence (std::memory_order_seq_cst);
-
-  log_prior_inflight_holder *holder = node->inflight_holder;
-  node->inflight_holder = NULL;
-
-  lockfree::tran::descriptor *tdes = log_inflight_descriptor (thread_p);
-  if (tdes == NULL)
-    {
-      /* Recovery and standalone mode: no concurrent reader, so free right away. */
-#if defined (SERVER_MODE)
-      assert (!LOG_ISRESTARTED ());
-#endif
-      holder->reclaim ();
-      return;
-    }
-
-  tdes->retire_node (*holder);
+  node->is_inflight = false;
 }
 
 LOG_PRIOR_NODE *
@@ -313,7 +1013,7 @@ log_prior_inflight_pin_lookup (THREAD_ENTRY *thread_p, const LOG_LSA &lsa, LOG_P
     }
 
   /* Pin before reading any slot: a node retired from here on cannot be freed until this thread leaves,
-   * because the drain tags what it retires with a later transaction id. start_tran () publishes that id
+   * because its chunk is put back with a later transaction id. start_tran () publishes that id
    * seq_cst, which keeps it ahead of the slot reads below. */
   tdes->start_tran ();
 
