@@ -23,6 +23,9 @@
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
+
+#include "log_prior_inflight.hpp"
+#include "runtime_memory.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -30,6 +33,20 @@ namespace cubmem
 {
   /* memory_monitor_api.cpp has it in the server. The monitor stays off here. */
   memory_monitor *mmon_Gl = nullptr;
+}
+
+/* a report of the monitor asks these two functions of the server for more numbers; no report is made here */
+void
+rtmem_get_held_bytes (RTMEM_HELD_BYTES *held)
+{
+  *held = RTMEM_HELD_BYTES ();
+}
+
+size_t
+log_prior_pool_get_bytes (size_t &free_bytes)
+{
+  free_bytes = 0;
+  return 0;
 }
 
 namespace
