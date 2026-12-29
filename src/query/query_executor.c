@@ -150,10 +150,10 @@
 #define HASH_AGGREGATE_VH_SELECTIVITY_FLOOR_RATIO       0.5f
 #define HASH_AGGREGATE_VH_SELECTIVITY_FLOOR_TUPLES      300000
 
-/* the check made before the table is full.  Keys that fill 1/4 of the budget with n groups and a ratio r have about
- * n / (2 (1 - r)) distinct values if they repeat evenly: above 0.95 that is 10n, 2.5 times what the budget holds. */
+/* the check made before the table is full: with as many evenly mixed keys as the budget holds, the new groups per row
+ * are 0.25 / -ln (0.75) = 0.87 when 1/4 of it is filled, whatever its size.  Above that the keys do not fit. */
 #define QEXEC_GBY_EARLY_DIV                             4
-#define QEXEC_GBY_EARLY_RATIO                           0.95f
+#define QEXEC_GBY_EARLY_RATIO                           0.87f
 
 #define QEXEC_CLEAR_AGG_LIST_VALUE(agg_list) \
   do \
