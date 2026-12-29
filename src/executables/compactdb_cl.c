@@ -93,6 +93,17 @@ extern int get_class_mops_from_file (const char *input_filename, MOP ** class_li
 extern int get_class_mops_from_text (const char *text, MOP ** class_list, int *num_class_mops);
 #endif /* !SA_MODE */
 
+/* whether the tool is gone that this run is for, or the server stops: the end of the process ended the run */
+static bool
+compact_client_left (void)
+{
+#if defined (SERVER_MODE)
+  return util_server_client_left ();
+#else
+  return false;
+#endif
+}
+
 #if !defined (SERVER_MODE)
 /*
  * compact_usage() - print an usage of the compactdb-utility
@@ -508,6 +519,12 @@ compactdb_start (bool verbose_flag, bool delete_old_repr_flag, char *input_filen
 
   while (true)
     {
+      if (compact_client_left ())
+	{
+	  status = ER_FAILED;
+	  goto error;
+	}
+
       status = db_set_isolation (tran_isolation);
       if (status != NO_ERROR)
 	{
@@ -649,6 +666,12 @@ compactdb_start (bool verbose_flag, bool delete_old_repr_flag, char *input_filen
 
   for (i = 0; i < num_classes; i++)
     {
+      if (compact_client_left ())
+	{
+	  status = ER_FAILED;
+	  goto error;
+	}
+
       status = db_set_isolation (tran_isolation);
       if (status != NO_ERROR)
 	{
@@ -1070,6 +1093,12 @@ do_reclaim_addresses (OID * const *class_oids, const int num_class_oids, int *co
 
   for (i = 0; i < num_class_oids; ++i)
     {
+      if (compact_client_left ())
+	{
+	  error_code = ER_FAILED;
+	  goto error_exit;
+	}
+
       char *class_name = NULL;
       int error_while_processing = NO_ERROR;
       bool correctly_processed = false;
