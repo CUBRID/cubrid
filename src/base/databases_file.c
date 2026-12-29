@@ -1525,10 +1525,9 @@ cfg_create_host_list (const char *primary_host_name, bool include_local_host, in
     }
 
   /* remove last separator */
-  host_ptr--;
-  if (*host_ptr == CFG_HOST_SEPARATOR)
+  if (host_ptr > full_host_list && host_ptr[-1] == CFG_HOST_SEPARATOR)
     {
-      *host_ptr = '\0';
+      host_ptr[-1] = '\0';
     }
 
   /* return host list and counter */

@@ -1901,6 +1901,7 @@ static DB_LIST *
 get_substructure_set (OR_BUF * buf, LREADER reader, int expected)
 {
   DB_LIST *list, *obj;
+  char *start = buf->ptr;
   int count, i;
 
   /* handle NULL case, variable width will be zero */
@@ -1920,10 +1921,11 @@ get_substructure_set (OR_BUF * buf, LREADER reader, int expected)
 	}
       else
 	{
-	  if (er_errid () != NO_ERROR)
+	  if (er_errid () != NO_ERROR && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	    }
+	  buf->ptr = start + expected;	/* the next field; disk_to_class () fails after it */
 	  return NULL;
 	}
     }
@@ -2040,7 +2042,7 @@ get_property_list (OR_BUF * buf, int expected_size)
       properties = db_get_set (&value);
       if (properties == NULL)
 	{
-	  if (er_errid () != NO_ERROR)
+	  if (er_errid () != NO_ERROR && er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	    }
@@ -2244,7 +2246,7 @@ disk_to_domain2 (OR_BUF * buf)
 
   if (vars[ORC_DOMAIN_SCHEMA_JSON_OFFSET].length > 0)
     {
-      char *schema_raw;
+      char *schema_raw = NULL;
       int error_code;
 
       or_get_json_schema (buf, schema_raw);
@@ -2260,7 +2262,7 @@ disk_to_domain2 (OR_BUF * buf)
       error_code = db_json_load_validator (schema_raw, domain->json_validator);
       if (error_code != NO_ERROR)
 	{
-	  assert_release (false);
+	  assert_release (error_code == ER_OUT_OF_VIRTUAL_MEMORY);
 	  tp_domain_free (domain);
 	  free_var_table (vars);
 	  db_private_free_and_init (NULL, schema_raw);
@@ -3148,7 +3150,7 @@ disk_to_attribute (OR_BUF * buf, SM_ATTRIBUTE * att)
   int fileid;
   DB_OBJLIST *triggers;
   DB_VALUE value;
-  int rc = NO_ERROR;
+  int rc = NO_ERROR, value_rc, original_rc;
   DB_TYPE dbval_type;
 
   vars = read_var_table (buf, tf_Metaclass_attribute.mc_n_variable);
@@ -3206,10 +3208,11 @@ disk_to_attribute (OR_BUF * buf, SM_ATTRIBUTE * att)
       att->header.name = get_string (buf, vars[ORC_ATT_NAME_INDEX].length);
 
       /* variable attribute 1 : value */
-      or_get_value (buf, &att->default_value.value, NULL, vars[ORC_ATT_CURRENT_VALUE_INDEX].length, true);
+      value_rc = or_get_value (buf, &att->default_value.value, NULL, vars[ORC_ATT_CURRENT_VALUE_INDEX].length, true);
 
       /* variable attribute 2 : original value */
-      or_get_value (buf, &att->default_value.original_value, NULL, vars[ORC_ATT_ORIGINAL_VALUE_INDEX].length, true);
+      original_rc =
+	or_get_value (buf, &att->default_value.original_value, NULL, vars[ORC_ATT_ORIGINAL_VALUE_INDEX].length, true);
 
       /* variable attribute 3 : domain */
       att->domain =
@@ -3220,6 +3223,11 @@ disk_to_attribute (OR_BUF * buf, SM_ATTRIBUTE * att)
 	  /* Fill the default values with missing data */
 	  pr_complete_enum_value (&att->default_value.value, att->domain);
 	  pr_complete_enum_value (&att->default_value.original_value, att->domain);
+	}
+      if (value_rc == ER_OUT_OF_VIRTUAL_MEMORY || original_rc == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* disk_to_class () fails for it: the next flush of the class would store the NULL that stands here */
+	  att->domain = NULL;
 	}
 
       /* variable attribute 4: trigger list */
@@ -4145,6 +4153,7 @@ disk_to_class (OR_BUF * buf, SM_CLASS ** class_ptr)
   char auto_increment_name[DB_MAX_IDENTIFIER_LENGTH];
   MOP serial_class_mop = NULL, serial_mop;
   DB_IDENTIFIER serial_obj_id;
+  const bool had_no_memory = er_errid () == ER_OUT_OF_VIRTUAL_MEMORY;	/* the error of an earlier request */
 
   class_ = NULL;
   /* get the variable length and offsets. The offsets are relative to the end of the header (beginning of variable
@@ -4307,6 +4316,26 @@ disk_to_class (OR_BUF * buf, SM_CLASS ** class_ptr)
   /* variable 16 */
   class_->partition =
     (SM_PARTITION *) get_substructure_set (buf, (LREADER) disk_to_partition_info, vars[ORC_PARTITION_INDEX].length);
+
+  /* a part that found no memory is missing: the next flush of the class would store the class without it */
+  if (!had_no_memory && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      goto on_error;
+    }
+
+  /* a domain is missing when its JSON schema found no memory */
+  for (int i = 0; i < 3; i++)
+    {
+      att = (i == 0) ? class_->attributes : (i == 1) ? class_->shared : class_->class_attributes;
+      for (; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+	{
+	  if (att->domain == NULL)
+	    {
+	      ASSERT_ERROR ();
+	      goto on_error;
+	    }
+	}
+    }
 
   /* build the ordered instance/shared instance list */
   classobj_fixup_loaded_class (class_);
@@ -5008,7 +5037,11 @@ tf_attribute_default_expr_to_property (SM_ATTRIBUTE * attr_list)
 	    }
 
 	  db_make_int (&default_expr_value, update_default);
-	  classobj_put_prop (attr->properties, "update_default", &default_expr_value);
+	  rc = classobj_put_prop (attr->properties, "update_default", &default_expr_value);
+	  if (rc < 0)
+	    {
+	      return rc;
+	    }
 	}
       else if (attr->properties != NULL)
 	{
