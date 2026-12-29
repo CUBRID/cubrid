@@ -337,8 +337,10 @@ TEST_F (FoldUtilLookup, ServerDown)
 int
 main (int argc, char **argv)
 {
-  // no DBA reserve (test_fold_dba_reserve.cpp has it): a full server refuses the DBA's csql, as develop does
-  return fold_test::run_all (argc, argv, new server_environment ("futil", "max_clients=10\nreserved_dba_clients=0\n"
+  // no DBA reserve (test_fold_dba_reserve.cpp has it): a full server refuses the DBA's csql, as the main line does,
+  // which does not know the parameter
+  const std::string reserve = env_or ("FOLD_TEST_GOLDEN_BASELINE", "").empty () ? "reserved_dba_clients=0\n" : "";
+  return fold_test::run_all (argc, argv, new server_environment ("futil", "max_clients=10\n" + reserve +
 			     "enable_memory_monitoring=yes\nparallelism=24\n"
 			     "max_parallel_workers=100\nthread_worker_timeout_seconds=4\n"));
 }
