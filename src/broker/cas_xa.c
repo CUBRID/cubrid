@@ -34,7 +34,7 @@
 #include "xa.h"
 
 #if !defined(WINDOWS)
-#include <errno.h>
+#include <poll.h>
 #endif
 
 #define CAS_SUPPORT_XA
@@ -443,7 +443,8 @@ is_not_xa_branch (int err_code)
  *   return: true if it has
  *   sock_fd(in): the connection of the client
  *
- * Note: Nothing is read. A client waits for the answer and sends nothing meanwhile, so any data means it is there.
+ * Note: Nothing is read. Unread data does not mean the client is there: a client over SSL sends close_notify before it
+ *       closes the connection, so the close comes after data. POLLRDHUP tells the close (FIN) behind such data.
  */
 static bool
 is_client_gone (SOCKET sock_fd)
@@ -451,20 +452,18 @@ is_client_gone (SOCKET sock_fd)
 #if defined(WINDOWS)
   return false;
 #else /* WINDOWS */
-  char c;
-  ssize_t n;
+  struct pollfd po;
 
   if (IS_INVALID_SOCKET (sock_fd))
     {
       return false;
     }
 
-  n = recv (sock_fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-  if (n == 0)
-    {
-      return true;
-    }
-  return n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+  po.fd = sock_fd;
+  po.events = POLLRDHUP;
+  po.revents = 0;
+
+  return poll (&po, 1, 0) > 0 && (po.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0;
 #endif /* WINDOWS */
 }
 #endif /* CAS_SUPPORT_XA */
