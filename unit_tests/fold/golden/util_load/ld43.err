@@ -1,5 +1,4 @@
 invalid '--periodic-commit' option value: x
-The database name is missing.
 loaddb: Import objects and schemas to the database.
 usage: cubrid loaddb [OPTION] database-name[@host]
 valid options:

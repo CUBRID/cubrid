@@ -129,6 +129,7 @@ _db_sensitivity_label:1
 _db_sensitivity_label_grade:1
 _db_sensitivity_label_info_type:1
 _db_sensitivity_label_source:1
+_db_package:1
 close:authorization
 close:user
 open:user
@@ -139,8 +140,8 @@ close:groups
 open:authorization
 db_root:65
 dual:1
-db_class:1
 db_direct_super_class:1
+db_class:1
 db_vclass:1
 db_attribute:1
 db_attr_setdomain_elm:1
@@ -168,6 +169,8 @@ db_sensitivity_label:1
 db_sensitivity_label_grade:1
 db_sensitivity_label_info_type:1
 db_sensitivity_label_source:1
+db_package:1
+db_package_code:1
 information_schema.column_privileges:1
 information_schema.columns:1
 information_schema.domains:1
@@ -315,6 +318,7 @@ _db_sensitivity_label:1
 _db_sensitivity_label_grade:1
 _db_sensitivity_label_info_type:1
 _db_sensitivity_label_source:1
+_db_package:1
 close:authorization
 close:user
 open:user
@@ -325,8 +329,8 @@ close:groups
 open:authorization
 db_root:65
 dual:1
-db_class:1
 db_direct_super_class:1
+db_class:1
 db_vclass:1
 db_attribute:1
 db_attr_setdomain_elm:1
@@ -354,6 +358,8 @@ db_sensitivity_label:1
 db_sensitivity_label_grade:1
 db_sensitivity_label_info_type:1
 db_sensitivity_label_source:1
+db_package:1
+db_package_code:1
 information_schema.column_privileges:1
 information_schema.columns:1
 information_schema.domains:1

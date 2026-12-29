@@ -184,6 +184,36 @@ Total objects: N
 Failed objects: N
 Modified objects: N
 Big objects: N
+Class _db_package
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_package_code
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_package_var
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_package_exception
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_package_cursor
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
+Class _db_package_record_type
+Total objects: N
+Failed objects: N
+Modified objects: N
+Big objects: N
 Class dba.tN
 Total objects: N
 Failed objects: N
@@ -274,6 +304,18 @@ Class _db_sensitivity_label_info_type
 Reclaiming of OIDs and pages skipped.
 Class _db_sensitivity_label_source
 Reclaiming of OIDs and pages skipped.
+Class _db_package
+Reclaiming of OIDs and pages skipped.
+Class _db_package_code
+Reclaiming of OIDs and pages skipped.
+Class _db_package_var
+Reclaiming of OIDs and pages skipped.
+Class _db_package_exception
+Reclaiming of OIDs and pages skipped.
+Class _db_package_cursor
+Reclaiming of OIDs and pages skipped.
+Class _db_package_record_type
+Reclaiming of OIDs and pages skipped.
 Class dba.tN
 The unused class OIDs and pages have been reclaimed.
 Class dba.tN
@@ -354,6 +396,18 @@ Heap compact succeeded...
 Class _db_sensitivity_label_info_type
 Heap compact succeeded...
 Class _db_sensitivity_label_source
+Heap compact succeeded...
+Class _db_package
+Heap compact succeeded...
+Class _db_package_code
+Heap compact succeeded...
+Class _db_package_var
+Heap compact succeeded...
+Class _db_package_exception
+Heap compact succeeded...
+Class _db_package_cursor
+Heap compact succeeded...
+Class _db_package_record_type
 Heap compact succeeded...
 Class dba.tN
 Heap compact succeeded...

@@ -50,7 +50,7 @@ eqclass[N]: a[N] b[N]
 Join graph edges:
 term[N]: x.a=y.b (sel N) (join term) (mergeable) (inner-join) (indexable a[N] b[N]) (loc N)
 Join graph terms:
-term[N]: y.a range (min inf_lt 'N') (sel N) (rank N) (sarg term) (not-join eligible) (indexable a[N]) (loc N)
+term[N]: y.a range (min inf_lt Ne+N) (sel N) (rank N) (sarg term) (not-join eligible) (indexable a[N]) (loc N)
 Query plan:
 idx-join (inner join)
  outer: iscan

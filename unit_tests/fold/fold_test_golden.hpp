@@ -130,6 +130,8 @@ namespace fold_test
     //   FOLD_TEST_GOLDEN_BASELINE=check the same run must differ from the golden files by exactly those lines
     //   FOLD_TEST_GOLDEN_BASELINE=golden the run on a main line install writes the golden files: what the main line
     //                                   did is the expectation of the fold (a suite with no .baseline-diff)
+    // Start the binary itself with CUBRID of that install: a ctest item sets CUBRID to its own build. The main line shows
+    // the value a default expression has at that moment (cmdep/class.out), which no list can hold.
     // So golden/<suite>.baseline-diff is the list of what the move changed for a user of the tool, and a run on a
     // main line install shows that it changed nothing else.
     inline void compare (const std::string &suite, const std::string &name, const std::string &normalized)

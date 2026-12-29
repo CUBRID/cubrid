@@ -38,5 +38,12 @@ check index - pk__db_sensitivity_label_grade_name... pass
 check index - u__db_sensitivity_label_grade_grade_level... pass
 check index - pk__db_sensitivity_label_info_type_name... pass
 check index - pk__db_sensitivity_label_source_name... pass
+check index - pk__db_package_unique_name... pass
+check index - pk__db_package_code_pkg_unique_name... pass
+check index - u__db_package_code_name... pass
+check index - pk__db_package_var_pkg_of_name... pass
+check index - pk__db_package_exception_pkg_of_name... pass
+check index - pk__db_package_cursor_pkg_of_name... pass
+check index - pk__db_package_record_type_pkg_of_name... pass
 check index - pk_tN_a... pass
 check index - iN... pass

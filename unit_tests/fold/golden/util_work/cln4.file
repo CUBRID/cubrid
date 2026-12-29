@@ -86,6 +86,19 @@
  N|N N HEAP CLASS_OID: N| N| N (_db_sensitivity_label_info_type)
  N|N N BTREE CLASS_OID: N| N| N (_db_sensitivity_label_source), pk__db_sensitivity_label_source_name, ATTRID: N
  N|N N HEAP CLASS_OID: N| N| N (_db_sensitivity_label_source)
+ N|N N BTREE CLASS_OID: N| N| N (_db_package), pk__db_package_unique_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_package)
+ N|N N BTREE CLASS_OID: N| N| N (_db_package_code), pk__db_package_code_pkg_unique_name, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_package_code), u__db_package_code_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_package_code)
+ N|N N BTREE CLASS_OID: N| N| N (_db_package_var), pk__db_package_var_pkg_of_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_package_var)
+ N|N N BTREE CLASS_OID: N| N| N (_db_package_exception), pk__db_package_exception_pkg_of_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_package_exception)
+ N|N N BTREE CLASS_OID: N| N| N (_db_package_cursor), pk__db_package_cursor_pkg_of_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_package_cursor)
+ N|N N BTREE CLASS_OID: N| N| N (_db_package_record_type), pk__db_package_record_type_pkg_of_name, ATTRID: N
+ N|N N HEAP CLASS_OID: N| N| N (_db_package_record_type)
  N|N N BTREE CLASS_OID: N| N| N (dba.tN), pk_tN_a, ATTRID: N
  N|N N HEAP_REUSE_SLOTS CLASS_OID: N| N| N (dba.tN)
  N|N N BTREE CLASS_OID: N| N| N (dba.tN), iN, ATTRID: N

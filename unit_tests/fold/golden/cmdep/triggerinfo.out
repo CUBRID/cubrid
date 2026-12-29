@@ -12,7 +12,7 @@ close:triggerinfo
 open:triggerinfo
 name:dba.tr4
 eventtype:STATEMENT INSERT
-action:update [dba.tcnt] [dba.tcnt] set [dba.tcnt].[n]=[dba.tcnt].[n]+1
+action:update [dba.tcnt] set n = n + 1
 target_class:dba.tfk
 actiontime:AFTER
 status:ACTIVE
@@ -34,7 +34,7 @@ eventtype:UPDATE
 action:PRINT 'hi'
 target_class:dba.tpk
 target_att:a
-condition:[obj].[a]>10
+condition:obj.a > 10
 actiontime:AFTER
 status:ACTIVE
 priority:0.00000
@@ -56,7 +56,7 @@ open:triggerlist
 open:triggerinfo
 name:dba.tr4
 eventtype:STATEMENT INSERT
-action:update [dba.tcnt] [dba.tcnt] set [dba.tcnt].[n]=[dba.tcnt].[n]+1
+action:update [dba.tcnt] set n = n + 1
 target_class:dba.tfk
 actiontime:AFTER
 status:ACTIVE
@@ -78,7 +78,7 @@ eventtype:UPDATE
 action:PRINT 'hi'
 target_class:dba.tpk
 target_att:a
-condition:[obj].[a]>10
+condition:obj.a > 10
 actiontime:AFTER
 status:ACTIVE
 priority:0.00000

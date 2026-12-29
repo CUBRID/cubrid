@@ -52,6 +52,8 @@ class_info.out < owner:DBA
 class_info.out < owner:DBA
 class_info.out < owner:DBA
 class_info.out < owner:DBA
+class_info.out < owner:DBA
+class_info.out < owner:DBA
 class_info.out < owner:U1
 class_info.out > owner:(null)
 class_info.out > owner:(null)
@@ -108,13 +110,223 @@ class_info.out > owner:(null)
 class_info.out > owner:(null)
 class_info.out > owner:(null)
 class_info.out > owner:(null)
+class_info.out > owner:(null)
+class_info.out > owner:(null)
+class.out < rule:c ASC
+class.out < rule:d ASC
+class.out < rule:d DESC
+class.out < rule:e ASC
+class.out < rule:p ASC
+class.out < rule:q ASC
+class.out < rule:q ASC
+class.out < rule:r ASC
+class.out < rule:b DESC
+class.out < rule:c ASC
+class.out < rule:c ASC
+class.out < rule:e ASC
+class.out < default:(null)
 class.out < owner:U1
+class.out < default:(null)
 class.out > owner:(null)
 users.out < @cm_ts_create_user rc=1320 err=User "u1" already exists.
 users.out < @cm_ts_update_user rc=1320 err=DBA, members of DBA group and class owner can perform the operation.
+users.out < dba.tpk:257
 users.out < group:G1
 users.out < group:G1
 users.out < group:PUBLIC
 users.out < group:PUBLIC
 users.out > @cm_ts_create_user rc=1320 err=No error message available.
 users.out > @cm_ts_update_user rc=1000 err=
+users.out > dba.tpk:259
+users.out > dba.tdef:259
+users.out > dba.v1:1
+update_attribute.out < default:zz
+update_attribute.out < rule:c ASC
+update_attribute.out < rule:d ASC
+update_attribute.out < rule:d DESC
+update_attribute.out < rule:e ASC
+update_attribute.out < name:i_tpk_f
+update_attribute.out < attribute:f
+update_attribute.out < rule:f ASC
+update_attribute.out < classname:dba.sh
+update_attribute.out < open:classattribute
+update_attribute.out < name:cnt
+update_attribute.out < inherit:dba.sh
+update_attribute.out < default:5
+update_attribute.out < close:classattribute
+update_attribute.out < name:s
+update_attribute.out < inherit:dba.sh
+update_attribute.out < shared:y
+update_attribute.out < default:5
+update_attribute.out < name:k
+update_attribute.out < inherit:dba.sh
+update_attribute.out < default:zz
+update_attribute.out < rule:c ASC
+update_attribute.out < rule:e ASC
+update_attribute.out < rule:d ASC
+update_attribute.out < rule:d DESC
+update_attribute.out < rule:e ASC
+update_attribute.out < name:i_tpk_f
+update_attribute.out < attribute:f
+update_attribute.out < rule:f ASC
+update_attribute.out < name:n_tpk_b
+update_attribute.out < @cm_ts_update_attribute rc=1000 err=
+update_attribute.out < open:classinfo
+update_attribute.out < dbname:fcmdep
+update_attribute.out < type:user
+update_attribute.out < owner:DBA
+update_attribute.out < virtual:normal
+update_attribute.out < unique:n
+update_attribute.out < type:integer(10)
+update_attribute.out < notnull:n
+update_attribute.out < type:integer(10)
+update_attribute.out < indexed:y
+update_attribute.out < notnull:n
+update_attribute.out < unique:n
+update_attribute.out < open:attribute
+update_attribute.out < type:integer(10)
+update_attribute.out < indexed:y
+update_attribute.out < shared:n
+update_attribute.out < close:attribute
+update_attribute.out < open:attribute
+update_attribute.out < indexed:y
+update_attribute.out < notnull:n
+update_attribute.out < shared:n
+update_attribute.out < unique:n
+update_attribute.out < default:zz
+update_attribute.out < close:attribute
+update_attribute.out < name:u_tpk_c
+update_attribute.out < attribute:c
+update_attribute.out < rule:c ASC
+update_attribute.out < rule:e ASC
+update_attribute.out < rule:d ASC
+update_attribute.out < rule:d DESC
+update_attribute.out < rule:e ASC
+update_attribute.out < type:INDEX
+update_attribute.out < name:i_tpk_f
+update_attribute.out < attribute:f
+update_attribute.out < rule:f ASC
+update_attribute.out < type:INDEX
+update_attribute.out < rule:b ASC
+update_attribute.out < open:constraint
+update_attribute.out < close:constraint
+update_attribute.out < open:constraint
+update_attribute.out < close:constraint
+update_attribute.out < close:classinfo
+update_attribute.out < @cm_ts_update_attribute rc=1000 err=
+update_attribute.out < open:classinfo
+update_attribute.out < dbname:fcmdep
+update_attribute.out < classname:dba.tpk
+update_attribute.out < type:user
+update_attribute.out < owner:DBA
+update_attribute.out < virtual:normal
+update_attribute.out < open:attribute
+update_attribute.out < name:a
+update_attribute.out < type:integer(10)
+update_attribute.out < inherit:dba.tpk
+update_attribute.out < indexed:y
+update_attribute.out < notnull:y
+update_attribute.out < shared:n
+update_attribute.out < unique:y
+update_attribute.out < close:attribute
+update_attribute.out < open:attribute
+update_attribute.out < name:b
+update_attribute.out < type:character varying(10)
+update_attribute.out < inherit:dba.tpk
+update_attribute.out < indexed:y
+update_attribute.out < notnull:n
+update_attribute.out < shared:n
+update_attribute.out < unique:n
+update_attribute.out < close:attribute
+update_attribute.out < open:attribute
+update_attribute.out < name:c
+update_attribute.out < type:integer(10)
+update_attribute.out < inherit:dba.tpk
+update_attribute.out < indexed:n
+update_attribute.out < notnull:n
+update_attribute.out < shared:n
+update_attribute.out < unique:n
+update_attribute.out < default:(null)
+update_attribute.out < close:attribute
+update_attribute.out < open:attribute
+update_attribute.out < name:d
+update_attribute.out < type:integer(10)
+update_attribute.out < inherit:dba.tpk
+update_attribute.out < indexed:y
+update_attribute.out < notnull:n
+update_attribute.out < shared:n
+update_attribute.out < unique:n
+update_attribute.out < default:(null)
+update_attribute.out < close:attribute
+update_attribute.out < open:attribute
+update_attribute.out < name:e
+update_attribute.out < type:integer(10)
+update_attribute.out < inherit:dba.tpk
+update_attribute.out < indexed:y
+update_attribute.out < notnull:y
+update_attribute.out < shared:n
+update_attribute.out < unique:y
+update_attribute.out < default:(null)
+update_attribute.out < close:attribute
+update_attribute.out < open:attribute
+update_attribute.out < name:f
+update_attribute.out < type:character varying(30)
+update_attribute.out < inherit:dba.tpk
+update_attribute.out < indexed:y
+update_attribute.out < notnull:n
+update_attribute.out < shared:n
+update_attribute.out < unique:n
+update_attribute.out < default:zz
+update_attribute.out < close:attribute
+update_attribute.out < open:constraint
+update_attribute.out < type:PRIMARY KEY
+update_attribute.out < name:pk_tpk_a
+update_attribute.out < attribute:a
+update_attribute.out < close:constraint
+update_attribute.out < open:constraint
+update_attribute.out < type:UNIQUE
+update_attribute.out < rule:e ASC
+update_attribute.out < close:constraint
+update_attribute.out < open:constraint
+update_attribute.out < type:INDEX
+update_attribute.out < name:i_tpk_d
+update_attribute.out < attribute:d
+update_attribute.out < rule:d ASC
+update_attribute.out < close:constraint
+update_attribute.out < open:constraint
+update_attribute.out < type:INDEX
+update_attribute.out < name:i_tpk_de
+update_attribute.out < attribute:d
+update_attribute.out < rule:d DESC
+update_attribute.out < rule:e ASC
+update_attribute.out < close:constraint
+update_attribute.out < open:constraint
+update_attribute.out < type:INDEX
+update_attribute.out < name:i_tpk_f
+update_attribute.out < attribute:f
+update_attribute.out < rule:f ASC
+update_attribute.out < close:constraint
+update_attribute.out < open:constraint
+update_attribute.out < type:INDEX
+update_attribute.out < attribute:b
+update_attribute.out < rule:b ASC
+update_attribute.out < close:constraint
+update_attribute.out < open:constraint
+update_attribute.out < type:REVERSE INDEX
+update_attribute.out < name:ri_tpk_e
+update_attribute.out < attribute:e
+update_attribute.out < close:constraint
+update_attribute.out < open:constraint
+update_attribute.out < type:NOT NULL
+update_attribute.out < attribute:e
+update_attribute.out < close:constraint
+update_attribute.out < open:constraint
+update_attribute.out < type:NOT NULL
+update_attribute.out < name:n_tpk_a
+update_attribute.out < attribute:a
+update_attribute.out < close:constraint
+update_attribute.out < close:classinfo
+update_attribute.out > @cm_ts_update_attribute rc=1320 err=In line 1, column 28 before ' 'zz''
+update_attribute.out > Syntax error: unexpected 'DEFAULT'
+update_attribute.out > @cm_ts_update_attribute rc=1320 err=In line 1, column 29 before ' DEFAULT 5'
+update_attribute.out > Syntax error: unexpected '"', expecting ATTRIBUTE

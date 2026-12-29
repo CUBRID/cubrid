@@ -132,6 +132,9 @@ System parameters to be used by the client program.
 [C ] mvcc_reevaluate_at_force=y (y)
 [C ] enable_account_policy=n (n)
 [C ] ha_apply_worker_count=N (N)
+[C ] runtime_memory_target=NB (NB)
+[C ] runtime_memory_limit=DEFAULT (DEFAULT)
+[C ] work_memory_policy="auto" ("auto")
 System parameters loaded by the server 'fradm@N.N'
 #
 # cubrid.conf
@@ -313,3 +316,6 @@ System parameters loaded by the server 'fradm@N.N'
 [S ] log_commit_batching=y (y)
 [S ] log_commit_batching_max_wait_in_usecs=N (N)
 [S ] ha_writeset_max_keys=N (N)
+[S ] runtime_memory_target=NB (NB)
+[S ] runtime_memory_limit=DEFAULT (DEFAULT)
+[S ] work_memory_policy="auto" ("auto")
