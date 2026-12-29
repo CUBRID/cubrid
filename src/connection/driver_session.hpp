@@ -114,6 +114,10 @@ namespace cubconn
     void driver_session_thread_trim_idle (void);
     void driver_session_thread_end (cubthread::entry *entry_p);
 
+    /* the end of any other thread that claimed an entry itself (a control channel, an HA group, an applier's or an
+     * unloader's thread): what a worker gives back at the end of its task and of its thread */
+    void server_thread_end (cubthread::entry *entry_p);
+
     /* session thread body on the thread's entry; owns client_fd and signs off via
      * registry_session_finished (token) on every exit path, also when entry_p is NULL */
     void driver_session_run (session_params params, cubthread::entry *entry_p);

@@ -70,6 +70,7 @@
 #include "csql.h"
 #include "utility.h"
 #include "adoption.hpp"
+#include "driver_session.hpp"
 #include "network.h"
 #include "network_interface_sr.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -171,13 +172,7 @@ class csql_hangup_watch
 
       css_wake_session_of_tran (tran_index, client_id);
 
-      entry_p->tran_index = NULL_TRAN_INDEX;
-      entry_p->m_status = cubthread::entry::status::TS_DEAD;
-      entry_p->private_lru_index = -1;
-      entry_p->m_is_private_lru_enabled = false;
-      entry_p->get_error_context ().deregister_thread_local ();
-      entry_p->unregister_id ();
-      cubthread::get_manager ()->retire_entry (*entry_p);
+      cubconn::adoption::server_thread_end (entry_p);
     }
 
     int m_wake;

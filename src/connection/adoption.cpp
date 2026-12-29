@@ -2624,13 +2624,7 @@ channel_done:
 
       if (entry_p != NULL)
 	{
-	  entry_p->tran_index = NULL_TRAN_INDEX;
-	  entry_p->m_status = cubthread::entry::status::TS_DEAD;
-	  entry_p->private_lru_index = -1;
-	  entry_p->m_is_private_lru_enabled = false;
-	  entry_p->get_error_context ().deregister_thread_local ();
-	  entry_p->unregister_id ();
-	  cubthread::get_manager ()->retire_entry (*entry_p);
+	  cubconn::adoption::server_thread_end (entry_p);
 	}
     }
 

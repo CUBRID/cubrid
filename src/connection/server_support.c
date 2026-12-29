@@ -33,6 +33,7 @@
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
 #include "adoption.hpp"
+#include "driver_session.hpp"
 #include "master_connector.hpp"
 #include "connection_pool.hpp"
 #include "connection_worker.hpp"
@@ -1822,13 +1823,7 @@ css_ha_group_thread (void *arg)
       (void) util_server_ha_group (group->type, group->args);
       css_Ha_group = NULL;
 
-      entry_p->tran_index = NULL_TRAN_INDEX;
-      entry_p->m_status = cubthread::entry::status::TS_DEAD;
-      entry_p->private_lru_index = -1;
-      entry_p->m_is_private_lru_enabled = false;
-      entry_p->get_error_context ().deregister_thread_local ();
-      entry_p->unregister_id ();
-      cubthread::get_manager ()->retire_entry (*entry_p);
+      cubconn::adoption::server_thread_end (entry_p);
     }
 
   /* the group leaves the table only now, after an applier's session unregistered, and its end is told after

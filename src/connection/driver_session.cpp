@@ -674,7 +674,10 @@ namespace cubconn
       "parser_hvar_stack_default", "csql_Is_interactive", "csql_Query_trace", "ddl_logging_enabled",
       "ddl_logging_size", "query_set_one_shot_plan_key(compile_context*)::hash_text",
       "filter_ignore_init", "filter_ignore_errors", "tranlist_Sort_column", "tranlist_Sort_desc",
-      "util_Sv_flashback_summary", "chksum_result_Table_name", "chksum_schema_Table_name", "sql_log2_file",
+      "util_Sv_flashback_summary", "chksum_result_Table_name", "chksum_schema_Table_name",
+      "chksum_result_Table_name_delimited", "chksum_schema_Table_name_delimited", "sql_log2_file",
+      /* cleared at the end of each run; the map keeps its bucket array */
+      "internal_lob_unload_ahead",
       "cas_log_query_plan_file(int)::plan_file_name", "qr_conn_db", "qr_conn_user", "qr_hash_db_user",
       "qr_conn_has_rules", "fn_execute_internal(int, int, void**, t_net_buf*, t_req_info*, int*)::remap_argv",
       "cubmem::mmon_stat_id_cache", "(anonymous namespace)::tde_Cipher_ctx_pool",
@@ -967,6 +970,13 @@ namespace cubconn
     void
     driver_session_thread_end (cubthread::entry *entry_p)
     {
+      session_Entry_manager.retire_context (*entry_p);
+    }
+
+    void
+    server_thread_end (cubthread::entry *entry_p)
+    {
+      session_Entry_manager.recycle_context (*entry_p);
       session_Entry_manager.retire_context (*entry_p);
     }
 

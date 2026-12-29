@@ -83,6 +83,7 @@
 #include "error_context.hpp"
 #if defined (SERVER_MODE)
 #include "client_credentials.hpp"
+#include "driver_session.hpp"
 #include "log_impl.h"
 #include "server_support.h"
 #include "thread_manager.hpp"
@@ -2104,12 +2105,8 @@ unload_server_thread (void *param)
   unld_Obj = NULL;
   if (entry_p != NULL)
     {
-      entry_p->tran_index = NULL_TRAN_INDEX;
       entry_p->emulate_tid = thread_id_t ();
-      entry_p->m_status = cubthread::entry::status::TS_DEAD;
-      entry_p->get_error_context ().deregister_thread_local ();
-      entry_p->unregister_id ();
-      cubthread::get_manager ()->retire_entry (*entry_p);
+      cubconn::adoption::server_thread_end (entry_p);
     }
   return NULL;
 }
@@ -2526,11 +2523,7 @@ unload_fetcher_thread (void *param)
   unld_Obj = NULL;
   if (entry_p != NULL)
     {
-      entry_p->tran_index = NULL_TRAN_INDEX;
-      entry_p->m_status = cubthread::entry::status::TS_DEAD;
-      entry_p->get_error_context ().deregister_thread_local ();
-      entry_p->unregister_id ();
-      cubthread::get_manager ()->retire_entry (*entry_p);
+      cubconn::adoption::server_thread_end (entry_p);
     }
   return NULL;
 }
