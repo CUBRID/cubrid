@@ -208,7 +208,8 @@ TEST_F (FoldDriverRequests, RowOfAViewFollowsItsCheckOption)
   EXPECT_EQ (update ("9"), 0) << "the last value inside the view";
   EXPECT_EQ (update ("10"), ER_CHECK_OPTION);
   ASSERT_EQ (d.commit (), 0);
-  const auto rows = R ().csql ({"-l", "-c", "select group_concat (cast (a as varchar) || b order by 1) as r from vr"}, "");
+  const auto rows = R ().csql ({"-l", "-c", "select group_concat (cast (a as varchar) || b order by 1) as r from vr"},
+			       "");
   EXPECT_NE (rows.output.find ("'20other,9new'"), std::string::npos) << rows.output;
 }
 
@@ -238,7 +239,8 @@ TEST_F (FoldDriverRequests, AnErrorLeavesNoChange)
   {
     return name + arg_byte (TYPE_CHAR) + arg_str (value);
   };
-  EXPECT_LT (d.request (CURSOR_UPDATE, arg_int (h) + arg_int (1) + column (arg_int (2), "11") + column (arg_int (1), "2")), 0);
+  EXPECT_LT (d.request (CURSOR_UPDATE, arg_int (h) + arg_int (1) + column (arg_int (2), "11") + column (arg_int (1),
+			"2")), 0);
   unchanged ("the second column of the cursor has a key that exists");
   EXPECT_LT (d.request (CURSOR_UPDATE, arg_int (h) + arg_int (1) + column (arg_int (2), "7")), 0);
   unchanged ("the action after the update of the cursor failed");
