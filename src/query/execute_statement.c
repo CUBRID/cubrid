@@ -3888,6 +3888,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	case PT_DROP_SERVER:
 	case PT_RENAME_SERVER:
 	case PT_ALTER_SERVER:
+	case PT_CREATE_PACKAGE:
+	case PT_DROP_PACKAGE:
+	case PT_ALTER_PACKAGE:
 
 	case PT_ALTER_SYNONYM:
 	case PT_CREATE_SYNONYM:
@@ -4160,6 +4163,18 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  error = do_alter_server (parser, statement);
 	  break;
 
+	case PT_CREATE_PACKAGE:
+	  error = jsp_create_package (parser, statement);
+	  break;
+
+	case PT_DROP_PACKAGE:
+	  error = jsp_drop_package (parser, statement);
+	  break;
+
+	case PT_ALTER_PACKAGE:
+	  error = jsp_alter_package (parser, statement);
+	  break;
+
 	case PT_VACUUM:
 	  error = do_vacuum (parser, statement);
 	  break;
@@ -4269,7 +4284,8 @@ end:
 
   if (error == ER_FAILED)
     {
-      assert (er_errid () != NO_ERROR);
+      /* an error that only the parser holds is reported by the caller */
+      assert (er_errid () != NO_ERROR || pt_has_error (parser));
       error = er_errid ();
       if (error == NO_ERROR)
 	{
@@ -4821,6 +4837,10 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     case PT_CREATE_SENSITIVITY_LABEL:
     case PT_ALTER_SENSITIVITY_LABEL:
     case PT_DROP_SENSITIVITY_LABEL:
+
+    case PT_CREATE_PACKAGE:
+    case PT_DROP_PACKAGE:
+    case PT_ALTER_PACKAGE:
       /* Need to get dirty version when fetch the instance. That's because we are in an update command. */
       db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
       break;
@@ -5058,6 +5078,15 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     case PT_DROP_SENSITIVITY_LABEL:
       err = do_drop_sensitivity_label (parser, statement);
+      break;
+    case PT_CREATE_PACKAGE:
+      err = jsp_create_package (parser, statement);
+      break;
+    case PT_DROP_PACKAGE:
+      err = jsp_drop_package (parser, statement);
+      break;
+    case PT_ALTER_PACKAGE:
+      err = jsp_alter_package (parser, statement);
       break;
 
     default:
@@ -5740,11 +5769,8 @@ make_cst_item_value (DB_OBJECT * obj, const char *str, DB_VALUE * db_val)
     }
   if (attr_statsp && cst_item.bt_idx > 0 && cst_item.bt_idx <= attr_statsp->n_btstats)
     {
-      for (i = 0; i < cst_item.bt_idx; i++)
-	{
-	  ;
-	}
-      bt_statsp = &attr_statsp->bt_stats[i];
+      /* "#keys(col:n)" counts the indexes from 1 */
+      bt_statsp = &attr_statsp->bt_stats[cst_item.bt_idx - 1];
     }
 
   switch (cst_item.item)
@@ -9029,6 +9055,31 @@ unlink_list (PT_NODE * list)
 }
 
 /*
+ * do_translate_client_select () - translate the SELECT that an UPDATE, DELETE or MERGE run by the client makes at its
+ *   execution
+ *   return: the translated SELECT, or NULL on error
+ *   parser(in): Parser context
+ *   select(in): the SELECT
+ *
+ * Note: its host variables take the types that the compilation of the statement gave them. Type checking reads those
+ *   only while the values do not count as set, as in a prepare (do_prepare_statement ()).
+ */
+static PT_NODE *
+do_translate_client_select (PARSER_CONTEXT * parser, PT_NODE * select)
+{
+  const unsigned int save_set_host_var = parser->flag.set_host_var;
+
+  if (parser->host_var_compiled_domains != NULL)
+    {
+      parser->flag.set_host_var = 0;
+    }
+  select = mq_translate (parser, select);
+  parser->flag.set_host_var = save_set_host_var;
+
+  return select;
+}
+
+/*
  * get_select_list_to_update -
  *   return: List file if success, otherwise NULL
  *   parser(in): Parser context
@@ -9069,7 +9120,7 @@ get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * co
 
       /* If we are updating a proxy, the select is not yet fully translated. If we are updating anything else, this is
        * a no-op. */
-      statement = mq_translate (parser, statement);
+      statement = do_translate_client_select (parser, statement);
 
       if (statement)
 	{
@@ -9344,6 +9395,30 @@ update_object_tuple (PARSER_CONTEXT * parser, CLIENT_UPDATE_INFO * assigns, int 
 }
 
 /*
+ * do_append_client_on_update_assignments () - append the omitted ON UPDATE assignments of an UPDATE whose assignments
+ *   the client evaluates, and have the statement clock they read
+ *   return: Error code
+ *   parser(in): Parser context
+ *   statement(in/out): the UPDATE statement
+ */
+static int
+do_append_client_on_update_assignments (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  int error;
+
+  error =
+    pt_append_omitted_on_update_expr_assignments (parser, statement->info.update.assignment,
+						  statement->info.update.spec);
+  if (error == NO_ERROR && !statement->flag.si_datetime)
+    {
+      /* a trigger that fires itself finds the clock of the firing around it here */
+      error = db_ensure_server_info (parser, SI_SYS_DATETIME);
+    }
+
+  return error;
+}
+
+/*
  * update_object_by_oid - Updates attributes of object by oid
  *   return: 1 if success, otherwise returns error code
  *   parser(in): Parser context
@@ -9411,6 +9486,15 @@ update_object_by_oid (PARSER_CONTEXT * parser, PT_NODE * statement, UPDATE_TYPE 
       PT_ASSIGNMENTS_HELPER ea;
       PT_NODE *rhs = NULL, *lhs = NULL;
       bool was_dirty = WS_ISDIRTY (oid);
+
+      if (update_type == UPDATE_OBJECT)
+	{
+	  error = do_append_client_on_update_assignments (parser, statement);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
 
       /* Before we start evaluating assignments, we need to first lock the object. Assignments may depend on current
        * object values which cannot be modified by others. */
@@ -10715,6 +10799,14 @@ update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_
 
 	  if (error == NO_ERROR)
 	    {
+	      error =
+		pt_append_omitted_on_update_expr_assignments (parser, statement->info.update.assignment,
+							      statement->info.update.spec);
+	      if (error != NO_ERROR)
+		{
+		  goto exit_on_error;
+		}
+
 	      error =
 		pt_get_assignment_lists (parser, &select_names, &select_values, &const_names, &const_values, &no_vals,
 					 &no_consts, statement->info.update.assignment, &links);
@@ -12246,7 +12338,7 @@ select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE 
 	}
       /* If we are updating a proxy, the select is not yet fully translated. if we are updating anything else, this is
        * a no-op. */
-      statement = mq_translate (parser, statement);
+      statement = do_translate_client_select (parser, statement);
 
       if (statement)
 	{
@@ -14730,6 +14822,7 @@ do_create_odku_stmt (PARSER_CONTEXT * parser, PT_NODE * insert)
   update->info.update.assignment = insert->info.insert.odku_assignments;
   update->info.update.spec = insert->info.insert.spec;
   update->flag.has_sp_call = insert->flag.has_sp_call;
+  update->flag.si_datetime = insert->flag.si_datetime;
 
   if (insert->info.insert.where != NULL)
     {
@@ -15204,6 +15297,17 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 	}
     }
 
+  if (update != NULL && statement->info.insert.server_allowed != SERVER_INSERT_IS_ALLOWED)
+    {
+      /* not before do_insert_checks (): it would send every such statement to the client.  The assignments stay in the
+       * INSERT, whose list the UPDATE uses: the next execution finds them there, and a changed class compiles it again. */
+      error = do_append_client_on_update_assignments (parser, update);
+      if (error != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+    }
+
   if (statement->info.insert.server_allowed == SERVER_INSERT_IS_ALLOWED)
     {
       if (error != NO_ERROR)
@@ -15381,6 +15485,16 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 	      attr = attr->next;
 	      vc = vc->next;
 	      i++;
+	    }
+
+	  /* the semantic check made each row as long as the attribute list; a shorter or longer list here would store the
+	   * values in the wrong columns */
+	  if (attr != NULL || vc != NULL)
+	    {
+	      PT_ERRORmf2 (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_ATT_CNT_VAL_CNT_NE, degree,
+			   pt_length_of_list (value_list->info.node_list.list));
+	      error = ER_PT_EXECUTE;
+	      goto cleanup;
 	    }
 
 	  error = do_evaluate_row_default_expr_for_otemplate (parser, *otemplate, &cdt_eval);
@@ -17607,6 +17721,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* the plan about to be looked up or compiled says again whether the statement is a target */
   statement->flag.bind_watch_candidate = 0;
   statement->info.query.limit_opt_flags = 0;
+  statement->flag.limit_opt_unchecked = 0;
   statement->flag.plan_deferred = 0;
   /* look up server's XASL cache for this query string and get XASL file id (XASL_ID) returned if found */
   contextp->recompile_xasl = statement->flag.recompile;
@@ -17641,10 +17756,19 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  /* TODO: we can treat the different cases of MRO by hacking query string. */
 	  if (pt_recompile_for_limit_optimizations (parser, statement, stream.xasl_header->xasl_flag))
 	    {
-	      contextp->recompile_xasl = true;
-	      if (stream.xasl_id != NULL)
+	      if (pt_is_limit_unseen (parser, statement))
 		{
-		  free_and_init (stream.xasl_id);
+		  /* no value is not a value the plan does not suit. A plan made here would have no LIMIT either and
+		   * replace the one the other sessions use, until the first execution replaced it again. */
+		  statement->flag.limit_opt_unchecked = 1;
+		}
+	      else
+		{
+		  contextp->recompile_xasl = true;
+		  if (stream.xasl_id != NULL)
+		    {
+		      free_and_init (stream.xasl_id);
+		    }
 		}
 	    }
 	  /* the marks below describe the cached plan, and only while it is kept: a LIKE or LIMIT recompile above
@@ -17943,7 +18067,7 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   PARSER_CONTEXT context;
   int i, sub_idx, var_count;
   PT_NODE *hv, *save_next = NULL;
-  PT_NODE **host_var_p, *prev;
+  PT_NODE **host_var_p = NULL, *prev;
   PT_MISC_TYPE save_flag;
 #if !defined (NDEBUG)
   /* the heads of parser's lists that context appends to, to check below that parser's own lists stay as they were */
@@ -19342,6 +19466,22 @@ do_supplemental_statement (PARSER_CONTEXT * parser, PT_NODE * statement,
       objtype = CDC_TABLE;
 
       break;
+
+    case PT_CREATE_PACKAGE:
+      ddl_type = CDC_CREATE;
+      objtype = CDC_PACKAGE;
+      break;
+
+    case PT_DROP_PACKAGE:
+      ddl_type = CDC_DROP;
+      objtype = CDC_PACKAGE;
+      break;
+
+    case PT_ALTER_PACKAGE:
+      ddl_type = CDC_ALTER;
+      objtype = CDC_PACKAGE;
+      break;
+
     default:
       return NO_ERROR;
     }
@@ -19687,6 +19827,16 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     case PT_UPDATE:
       repl_stmt.statement_type = CUBRID_STMT_UPDATE;
+      break;
+
+    case PT_CREATE_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_CREATE_PACKAGE;
+      break;
+    case PT_DROP_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_DROP_PACKAGE;
+      break;
+    case PT_ALTER_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_ALTER_PACKAGE;
       break;
 
     case PT_DROP_VARIABLE:	/* DROP VARIABLE statements are not replicated intentionally. */
@@ -20659,6 +20809,14 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  no_vals = 0;
 	  no_consts = 0;
 
+	  err =
+	    pt_append_omitted_on_update_expr_assignments (parser, statement->info.merge.update.assignment,
+							  statement->info.merge.into);
+	  if (err != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+
 	  /* make a copy of assignment list to be able to iterate later */
 	  copy_assigns = parser_copy_tree_list (parser, statement->info.merge.update.assignment);
 
@@ -20685,7 +20843,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  pt_restore_assignment_links (statement->info.merge.update.assignment, links, -1);
 
 	  AU_SAVE_AND_ENABLE (au_save);
-	  upd_select_stmt = mq_translate (parser, upd_select_stmt);
+	  upd_select_stmt = do_translate_client_select (parser, upd_select_stmt);
 	  AU_RESTORE (au_save);
 	  if (upd_select_stmt == NULL)
 	    {
@@ -20748,7 +20906,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  ins_select_stmt = pt_to_merge_insert_query (parser, values_list->info.node_list.list, &statement->info.merge);
 	  AU_SAVE_AND_ENABLE (au_save);
-	  ins_select_stmt = mq_translate (parser, ins_select_stmt);
+	  ins_select_stmt = do_translate_client_select (parser, ins_select_stmt);
 	  AU_RESTORE (au_save);
 
 	  if (ins_select_stmt == NULL)
@@ -20793,7 +20951,8 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  if (ins_select_stmt->etc == NULL)
 	    {
-	      assert (er_errid () != NO_ERROR);
+	      /* a plan-only MERGE makes no list */
+	      assert (er_errid () != NO_ERROR || qo_need_skip_execution ());
 	      err = er_errid ();
 	      if (err == NO_ERROR)
 		{
@@ -21387,6 +21546,14 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  no_vals = 0;
 	  no_consts = 0;
 
+	  err =
+	    pt_append_omitted_on_update_expr_assignments (parser, statement->info.merge.update.assignment,
+							  statement->info.merge.into);
+	  if (err != NO_ERROR)
+	    {
+	      goto cleanup;
+	    }
+
 	  /* make a copy of assignment list to be able to iterate later */
 	  copy_assigns = parser_copy_tree_list (parser, statement->info.merge.update.assignment);
 
@@ -21710,7 +21877,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  ins_select_stmt = pt_to_merge_insert_query (parser, values_list->info.node_list.list, &statement->info.merge);
 	  AU_SAVE_AND_ENABLE (au_save);
-	  ins_select_stmt = mq_translate (parser, ins_select_stmt);
+	  ins_select_stmt = do_translate_client_select (parser, ins_select_stmt);
 	  AU_RESTORE (au_save);
 
 	  if (ins_select_stmt == NULL)
@@ -23511,6 +23678,10 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 
 	  if (PT_IS_INSERT_VALUE_NODE (val))
 	    {
+	      /* the node stays in the list; when the first evaluation failed halfway, the nodes after it are not replaced
+	       * yet and must be linked behind it */
+	      prev = val;
+
 	      /* this is not the first evaluation */
 	      if (val->info.insert_value.is_evaluated)
 		{
@@ -24673,6 +24844,11 @@ do_find_stored_procedure_by_query (const char *name, char *buf, int buf_size)
       buf[0] = '\0';
 
       ERROR_SET_WARNING_1ARG (error, ER_SP_NOT_EXIST, name);
+    }
+  else
+    {
+      /* db_query_next_tuple () returns DB_CURSOR_END, which is not NO_ERROR, on this success path */
+      error = NO_ERROR;
     }
 
 end:
