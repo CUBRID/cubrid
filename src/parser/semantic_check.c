@@ -17671,7 +17671,8 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	      order_by->next = NULL;
 
 	      if (order_by->info.sort_spec.expr->node_type == PT_NAME
-		  || order_by->info.sort_spec.expr->node_type == PT_EXPR)
+		  || order_by->info.sort_spec.expr->node_type == PT_EXPR
+		  || order_by->info.sort_spec.expr->node_type == PT_FUNCTION)
 		{
 		  parser_free_node (parser, order_by);
 		  skip_orderby_num = true;
