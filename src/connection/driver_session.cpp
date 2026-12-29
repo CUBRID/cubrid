@@ -184,9 +184,10 @@ namespace cubconn
     static void
     copy_field (char *dst, std::size_t dst_size, const char *src, std::size_t src_size)
     {
-      /* the driver is not trusted to NUL-terminate (default stance) */
-      std::size_t n = strnlen (src, src_size);
-      assert (dst_size > src_size);
+      /* the last byte of a field is its NUL, whatever the driver put there: a password that is longer than a
+       * password can be goes on as its first 31 bytes */
+      std::size_t n = strnlen (src, src_size - 1);
+      assert (dst_size >= src_size);
       std::memcpy (dst, src, n);
       dst[n] = '\0';
     }
@@ -227,7 +228,7 @@ namespace cubconn
       if (std::strcmp (out.url, CSQL_CONNECT_URL) == 0)
 	{
 	  copy_field (out.client_host, sizeof (out.client_host), p + sizeof (CSQL_CONNECT_URL) + 1,
-		      sizeof (out.client_host) - 1);
+		      sizeof (out.client_host));
 	  for (const char *c = out.client_host; *c != '\0'; c++)
 	    {
 	      if (*c <= ' ' || *c > '~')
