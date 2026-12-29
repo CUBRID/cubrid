@@ -2925,11 +2925,30 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
   PT_NODE *cast_arg2;
   int pad_user;
   bool eq_only, is_prior, loc_check;
+  PT_NODE *unnested_in_eq_list;
 
   /* init */
   orgp = wherep;
   accumulator = NULL;
   join_term_list = NULL;
+  unnested_in_eq_list = NULL;
+
+  /* a constant in place of the outer column would turn the equality of an unnested IN into a sarg of the inner,
+   * evaluated on the rows the subquery WHERE drops; keep it out of the substitution */
+  while ((expr = *wherep))
+    {
+      if (expr->node_type == PT_EXPR && expr->info.expr.is_unnested_in_eq)
+	{
+	  *wherep = expr->next;
+	  expr->next = unnested_in_eq_list;
+	  unnested_in_eq_list = expr;
+	}
+      else
+	{
+	  wherep = &(*wherep)->next;
+	}
+    }
+  wherep = orgp;
 
   while ((expr = *wherep))
     {
@@ -3579,6 +3598,7 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
     }
 
   *orgp = parser_append_node (accumulator, *orgp);
+  *orgp = parser_append_node (unnested_in_eq_list, *orgp);
 
   if (join_term_list)
     {

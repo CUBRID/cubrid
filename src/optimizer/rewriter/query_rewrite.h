@@ -163,6 +163,7 @@ void qo_move_on_of_explicit_join_to_where (PARSER_CONTEXT * parser, PT_NODE ** f
 void qo_rewrite_index_hints (PARSER_CONTEXT * parser, PT_NODE * statement);
 void qo_rewrite_nonnull_count_select_list (PARSER_CONTEXT * parser, PT_NODE * select);
 void qo_rewrite_group_by_placement (PARSER_CONTEXT * parser, PT_NODE * query);
+bool qo_expr_cannot_fail (PARSER_CONTEXT * parser, PT_NODE * node);
 void qo_push_rownum_bound_to_derived (PARSER_CONTEXT * parser, PT_NODE * query);
 
 /* qo_auto_parameterize is defined in parser.h */

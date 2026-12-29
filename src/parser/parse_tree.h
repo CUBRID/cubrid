@@ -2661,6 +2661,8 @@ struct pt_expr_info
   short continued_case;		/* 0 - false, 1 - true */
   short location;		/* 0 : WHERE; n : join condition of n-th FROM */
   bool is_order_dependent;	/* true if expression is order dependent */
+  bool is_unnested_in_eq;	/* true if the equality is synthesized from a correlated IN whose select list item may
+				 * fail: evaluated only on the rows the subquery WHERE keeps */
   bool is_lob_direct_target;	/* a LOB source that is the direct value of an INSERT/UPDATE/MERGE column */
   PT_TYPE_ENUM recursive_type;	/* common type for recursive expression arguments (like PT_GREATEST, PT_LEAST,...) */
   int coll_modifier;		/* collation modifier = collation + 1 */

@@ -261,6 +261,7 @@ static void qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes);
 static void qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BITSET * suppliers);
 static void qo_classify_outerjoin_terms (QO_ENV *);
 static void qo_classify_antijoin_terms (QO_ENV *);
+static void qo_classify_unnested_in_terms (QO_ENV *);
 static void qo_classify_hashable_terms (QO_ENV *);
 static void qo_term_clear (QO_ENV *, int);
 static void qo_seg_clear (QO_ENV *, int);
@@ -742,6 +743,9 @@ qo_optimize_helper (QO_ENV * env)
 
   /* classify ON-clause terms for anti join */
   qo_classify_antijoin_terms (env);
+
+  /* classify the equality terms of unnested IN subqueries */
+  qo_classify_unnested_in_terms (env);
 
   /* every WHERE term now has its selectivity and its class: reconcile each derived duplicate with
    * the predicate that implies it */
@@ -8208,6 +8212,52 @@ qo_classify_antijoin_terms (QO_ENV * env)
 	  || QO_TERM_CLASS (term) == QO_TC_OTHER)
 	{
 	  QO_TERM_CLASS (term) = QO_TC_DURING_JOIN;
+	}
+    }
+}
+
+/*
+ * qo_classify_unnested_in_terms () - keep the equality of an unnested IN out of the join keys
+ *   return:
+ *   env(in):
+ *
+ * Note: a join key is computed on every row of its input, before the other terms of the join are evaluated. The
+ *   equality of an unnested IN computes the select list item, which may fail on a row the subquery WHERE drops, so
+ *   it is evaluated after the terms of a higher pred_order that join the same nodes.
+ */
+static void
+qo_classify_unnested_in_terms (QO_ENV * env)
+{
+  QO_TERM *term, *term2;
+  PT_NODE *pt_expr, *pt_expr2;
+  int i, j;
+
+  for (i = 0; i < env->nterms; i++)
+    {
+      term = QO_ENV_TERM (env, i);
+      pt_expr = QO_TERM_PT_EXPR (term);
+
+      if (!QO_TERM_IS_FLAGED (term, QO_TERM_MERGEABLE_EDGE) || !pt_is_expr_node (pt_expr)
+	  || !pt_expr->info.expr.is_unnested_in_eq)
+	{
+	  continue;
+	}
+
+      for (j = 0; j < env->nterms; j++)
+	{
+	  term2 = QO_ENV_TERM (env, j);
+	  pt_expr2 = QO_TERM_PT_EXPR (term2);
+
+	  /* an always true transitive join term is not evaluated: the sarg it came from filters the scan */
+	  if (QO_TERM_PRED_ORDER (term2) > QO_TERM_PRED_ORDER (term)
+	      && QO_TERM_LOCATION (term2) == QO_TERM_LOCATION (term)
+	      && bitset_is_equivalent (&(QO_TERM_NODES (term2)), &(QO_TERM_NODES (term)))
+	      && pt_is_expr_node (pt_expr2) && !PT_EXPR_INFO_IS_FLAGED (pt_expr2, PT_EXPR_INFO_TRANSITIVE))
+	    {
+	      /* keep out from m-join edge */
+	      QO_TERM_CLEAR_FLAG (term, QO_TERM_MERGEABLE_EDGE);
+	      break;
+	    }
 	}
     }
 }

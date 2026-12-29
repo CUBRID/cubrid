@@ -864,6 +864,7 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   PT_NODE *prev, *cnf_node, *next, *subq, *inner_spec, *spec, *after, *on_conds, *expr;
   QO_UNNEST_INFO info;
+  UINTPTR ref;
   short loc;
   int idx = 0;
 
@@ -906,6 +907,13 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 	  /* the subquery computed its select list item only on the rows its WHERE kept: the synthesized equality that
 	   * computes it is evaluated after those conjuncts, as the terms over a merged view are */
 	  pt_set_pred_order (parser, info.on_cond->next, 1);
+
+	  if (!qo_expr_cannot_fail (parser, info.on_cond->info.expr.arg2))
+	    {
+	      ref = info.outer_spec->info.spec.id;
+	      (void) parser_walk_tree (parser, info.on_cond->next, pt_is_spec_referenced, &ref, pt_continue_walk, NULL);
+	      info.on_cond->info.expr.is_unnested_in_eq = (ref == 0);
+	    }
 	}
       subq = info.subq;
       if (info.is_derived)

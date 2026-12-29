@@ -5671,7 +5671,6 @@ static int qo_gbp_spec_index (QO_GBP_ENV * env, UINTPTR spec_id);
 static PT_NODE *qo_gbp_check_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static bool qo_gbp_is_null_strict (PT_NODE * node);
 static bool qo_gbp_exact_digits (PARSER_CONTEXT * parser, PT_NODE * node, int *prec, int *scale);
-static bool qo_gbp_cannot_fail (PARSER_CONTEXT * parser, PT_NODE * node);
 static bool qo_gbp_is_image_equal (PT_NODE * node);
 static bool qo_gbp_is_same_domain (PT_NODE * a, PT_NODE * b);
 static bool qo_gbp_name_is_grouped (QO_GBP_ENV * env, PT_NODE * name);
@@ -5987,10 +5986,10 @@ qo_gbp_exact_digits (PARSER_CONTEXT * parser, PT_NODE * node, int *prec, int *sc
 }
 
 /*
- * qo_gbp_cannot_fail () - whether an aggregate argument evaluates without error on every row (qo_gbp_exact_digits ())
+ * qo_expr_cannot_fail () - whether an expression evaluates without error on every row (qo_gbp_exact_digits ())
  */
-static bool
-qo_gbp_cannot_fail (PARSER_CONTEXT * parser, PT_NODE * node)
+bool
+qo_expr_cannot_fail (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   int prec, scale;
 
@@ -6179,7 +6178,7 @@ qo_gbp_check_output_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
       /* an argument over several tables (SUM (a.x * b.y)) has no table to be grouped with; an argument that may raise
        * an error is evaluated by the derived table on rows the block drops (qo_gbp_exact_digits ()) */
-      if (arg_walk.bad || qo_gbp_popcount (arg_walk.mask) > 1 || !qo_gbp_cannot_fail (parser, agg_arg))
+      if (arg_walk.bad || qo_gbp_popcount (arg_walk.mask) > 1 || !qo_expr_cannot_fail (parser, agg_arg))
 	{
 	  walk->bad = true;
 	  *continue_walk = PT_STOP_WALK;
