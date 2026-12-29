@@ -69,9 +69,8 @@ namespace cubquery
     db_value **values;		/* value array */
     const tp_domain **compares;	/* the context's key_compares (NULL: the values compare): the keys mht compares
 				 * carry them */
-    unsigned int hash;		/* qdata_hash_agg_hkey (key), set for a key looked up in the table and carried by
-				 * the copies the table holds; the table and a group's spill (qexec_gby_spill_group ())
-				 * read it.  Other keys (rebuilt or loaded) leave it stale */
+    unsigned int hash;		/* qdata_hash_agg_hkey (key), set for a key looked up in the table and its copies there;
+				 * stale in rebuilt or loaded keys */
   };
 
   /* A key value of a fixed-width type (qdata_key_type_in_cell ()), as a group keeps it: an integer or a date and time
@@ -89,7 +88,7 @@ namespace cubquery
     int size;
     int unpacked_size;		/* the string's own size when str is its compressed form, else 0 */
     const char *str;		/* the size bytes of a string or a NUMERIC in the record, or NULL */
-    bool stored;		/* str is the stored form of the value: a compressed string, a NUMERIC with its header */
+    bool stored;		/* str is the value's stored form: a compressed string, a NUMERIC with its header */
     const char *disk;		/* the column of str in the record, its disk_size bytes */
     int disk_size;
     const tp_domain *domain;	/* of str */
@@ -119,9 +118,8 @@ namespace cubquery
     unsigned int gid1;		/* the group's number + 1, 0: empty */
   };
 
-  /* The groups of a hash GROUP BY, which the row path and the page batch look up alike: open addressing over slots,
-   * and a directory of the groups by number.  Numbers follow the groups' creation until a freed one is taken again.
-   * One thread makes, uses and frees a table. */
+  /* The groups of a hash GROUP BY: open addressing over slots, and a directory of the groups by number.  One thread
+   * makes, uses and frees a table. */
   struct agg_group_table
   {
     agg_group_slab *slab;	/* its groups' blocks, or NULL before the first one */
@@ -162,7 +160,7 @@ namespace cubquery
     INT64 group_count;		/* groups processed in hash table */
     INT64 tuple_count;		/* tuples processed in hash table (one table can take more than 2^31 rows) */
     INT64 evictions;		/* groups the table let go at its budget */
-    bool early_checked;		/* the table once took the part of its budget at which nearly unique keys are given up */
+    bool early_checked;		/* the check that gives nearly unique keys up at a part of the budget was made */
     bool batch_pending;		/* the page batch holds rows of groups it looked up: no group may be freed */
 
     /* partial list file stuff */
@@ -269,12 +267,8 @@ DB_VALUE_COMPARE_RESULT qdata_agg_hkey_compare (cubquery::aggregate_hash_key *ck
 int qdata_agg_hkey_eq (const void *key1, const void *key2);
 int qdata_load_agg_hvalue_in_agg_list (cubquery::aggregate_hash_value *value, cubxasl::aggregate_list_node *agg_list,
 				       bool copy_vals);
-/* A hash GROUP BY's groups as blocks of one size, carved from large chunks: a group's header, its key (a cell or a
- * DB_VALUE a column), the accumulators and values its aggregates need, and a first tuple up to inline_cap bytes -- one
- * allocation, given back to a free list when the table lets the group go (an eviction).  What an aggregate needs is settled once, when the
- * slab is made: one that shares another's accumulator has none (cells[]), COUNT and a SUM/AVG in a typed accumulator
- * have no value, and only the variance family has a second one.  The chunks live as long as the context that made them,
- * so the slab holds the table's peak group count until qexec_free_agg_hash_context (). */
+/* the groups of a hash GROUP BY as blocks of one size out of chunks: header, key, accumulators, values, and a first
+ * tuple up to inline_cap bytes */
 agg_group_slab *qdata_slab_create (cubthread::entry *thread_p, const cubquery::aggregate_hash_key *key,
 				   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap);
 void qdata_slab_destroy (cubthread::entry *thread_p, agg_group_slab *slab);

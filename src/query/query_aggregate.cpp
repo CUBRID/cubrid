@@ -3332,8 +3332,8 @@ qdata_free_agg_hvalue (cubthread::entry *thread_p, aggregate_hash_value *value)
 /* ---------------------------------------------------------------------------------------- */
 /* the groups' slab (query_aggregate.hpp) */
 
-/* Blocks of block_size bytes are bumped out of chunks on the thread's private heap, a freed block's first word links the
- * free list, and the chunks go back at destroy.  One thread makes, uses and destroys a slab. */
+/* Blocks of block_size bytes are bumped out of chunks on the thread's private heap, a freed block's first word links
+ * the free list.  One thread makes, uses and destroys a slab. */
 #define QDATA_SLAB_CHUNK (256 * 1024 - 64)	/* four of them fit a 1 MB extent of the heap */
 #define QDATA_SLAB_FIRST_CHUNK (4 * 1024 - 64)	/* later ones as large as all before, up to QDATA_SLAB_CHUNK */
 

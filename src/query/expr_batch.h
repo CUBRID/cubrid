@@ -235,18 +235,13 @@ extern int expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BAT
 /* row r's operand value, packed as expr_batch_agg_next_value () packs it; false when it is NULL */
 extern bool expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int r,
 				     DB_VALUE * out);
-/* COUNT(*), COUNT, SUM, AVG (function, a FUNC_CODE) over rows[*pos .. n), each into its own group's accumulators (accs[t][cell]), in
- * order.  *pos stops at a SUM/AVG row whose accumulator is not open in the vector's type (the caller seeds it as
- * the row path does and goes on from the next row), or reaches n.  grown[t]: the accumulator's DB_VALUE changed
- * size.  NO_ERROR, or the overflow the row path's add raises. */
+/* accumulates rows[*pos .. n) in order, each into its own group's accs[t][cell]; *pos stops early at a row whose
+ * SUM/AVG accumulator the caller has to open.  grown[t]: the accumulator's DB_VALUE changed size */
 extern int expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord,
 				   int function, const int *rows, cubxasl::aggregate_accumulator * const *accs,
 				   int cell, int n, int *pos, unsigned char *grown);
-/* The GROUP BY key of row r of the chunk, equal to the values the row path reads, and its hash
- * (qdata_hash_agg_hkey ()).  A string or a NUMERIC stays in the record; other values that are not in a cell are read.
- * With a compressed string or a NUMERIC (packed), the hash is of the bytes until expr_batch_key_unpack () reads it as
- * a value too.  A key that may hold memory of its own (expr_batch_keys_need_clear ()) is cleared after use.  NO_ERROR,
- * or the error a read raises, which leaves nothing to clear. */
+/* the GROUP BY key of a row and its hash; packed: the hash is of the stored bytes, until expr_batch_key_unpack () reads
+ * the values.  An error leaves nothing to clear (expr_batch_key_clear ()) */
 extern int expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r,
 				cubquery::agg_key_column * cols, unsigned int *hash, bool * packed);
 extern int expr_batch_key_unpack (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * cols, unsigned int *hash);

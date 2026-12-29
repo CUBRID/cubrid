@@ -18297,21 +18297,8 @@ qexec_batch_filter_eligible (const XASL_NODE * xasl)
  * raises, where it raises it.
  */
 /* ---------------------------------------------------------------------------------------- */
-/* the hash GROUP BY as a chunk's blocking node
- *
- * The node looks a chunk's rows up in the block's hash table by the values of their key columns, as the row path
- * does (qexec_hash_gby_agg_tuple ()), and accumulates the rows of the groups it finds from the chunk's vectors, in
- * row order within each group.  A row whose key the table does not have goes through the row path, which makes the
- * group; the rows found before it stay pending, so a new group does not cut the chunk.
- *
- * A pending row holds a pointer to its group, so no group is freed while a row is pending (batch_pending): the
- * row path leaves the budget and the selectivity check to the node, which accumulates the pending rows before
- * either frees a group.  The budget is checked before a new group is made, and the selectivity check runs at the
- * very tuple counts the row path runs it at.  Once the table stops taking rows (HS_REJECT_ALL) every row goes to the
- * row path, which sends it to the sort.
- *
- * A parallel worker's node works on the worker's own table, which is merged by the coordinator through the partial
- * lists. */
+/* the hash GROUP BY as a chunk's blocking node: rows of the table's groups are accumulated from the vectors, others go
+ * through the row path.  A pending row points at its group, so no group is freed while rows are pending. */
 
 #define QEXEC_GBY_PROBE_ROWS (2048)	/* lookups in a window the node judges whether it pays over */
 #define QEXEC_GBY_REFUSED_DIV (8)	/* a window whose rows the table refused (a set in the select list, a big tuple)
