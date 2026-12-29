@@ -305,6 +305,21 @@ TEST_F (FoldDriverRequests, DriverSessionKeepsItsTriggers)
   EXPECT_EQ (csql.status, 0) << "csql's own session: " << csql.output;
 }
 
+// A function that a statement calls writes the objects of a class with a trigger through the client half: what the
+// thread remembers of the classes it may write is no reason to refuse the end of the session.
+TEST_F (FoldDriverRequests, SessionEndsAfterAFunctionWroteObjects)
+{
+  const auto made = R ().csql ({"-c", "create table ow_a (a int); create table ow_b (a int); create table ow_c (a int); "
+				"create trigger ow_tg before insert on ow_b execute insert into ow_c values (1); "
+				"create or replace function ow_f (x int) return int as begin "
+				"insert into ow_b values (x); return x; end"}, "");
+  ASSERT_EQ (made.status, 0) << made.output;
+  const auto written = R ().csql ({"-c", "insert into ow_a values (ow_f (1))"}, "");
+  EXPECT_EQ (written.status, 0) << written.output;
+  const auto rows = R ().csql ({"-c", "select a.a + b.a + c.a from ow_a a, ow_b b, ow_c c"}, "");
+  EXPECT_NE (rows.output.find (" 3"), std::string::npos) << rows.output;
+}
+
 // The condition of a trigger is evaluated between two requests of the session: its SLEEP waits there, and a kill
 // ends it.
 TEST_F (FoldDriverRequests, KillEndsTheSleepOfATrigger)
