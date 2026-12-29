@@ -13716,7 +13716,6 @@ pt_set_attr_list_types (PARSER_CONTEXT * parser, PT_NODE * as_attr_list, PT_MISC
 {
   PT_NODE *elt_type, *select_list;
   int col_cnt = pt_length_of_list (as_attr_list), attr_cnt;
-  bool skip_hidden;
 
   switch (derived_table_type)
     {
@@ -13811,12 +13810,31 @@ pt_set_attr_list_types (PARSER_CONTEXT * parser, PT_NODE * as_attr_list, PT_MISC
 	  return;
 	}
 
-      /* select_list attributes must match derived columns in number. A view read as a derived table has no derived
-       * columns for the hidden columns its query got for ORDER BY: they are skipped when the statement is resolved
-       * again, e.g. to execute it with the values of its host variables bound (CBRD-29396) */
+      /* select_list attributes must match derived columns in number. Derived columns match the attributes by position,
+       * so hidden attributes after the last derived column, for ORDER BY or for the sort specs of analytic functions,
+       * need no derived columns: a view read as a derived table or a derived table whose unused columns were removed
+       * has none for them when the statement is resolved again, e.g. to execute it with the values of its host
+       * variables bound (CBRD-29396) */
       attr_cnt = pt_length_of_select_list (select_list, INCLUDE_HIDDEN_COLUMNS);
-      skip_hidden = (col_cnt != attr_cnt && col_cnt == pt_length_of_select_list (select_list, EXCLUDE_HIDDEN_COLUMNS));
-      if (col_cnt != attr_cnt && !skip_hidden)
+      if (col_cnt < attr_cnt)
+	{
+	  PT_NODE *att;
+	  int i;
+
+	  for (att = select_list, i = 0; att && i < col_cnt; att = att->next, i++)
+	    {
+	      ;
+	    }
+	  while (att && att->flag.is_hidden_column)
+	    {
+	      att = att->next;
+	    }
+	  if (att == NULL)
+	    {
+	      attr_cnt = col_cnt;
+	    }
+	}
+      if (col_cnt != attr_cnt)
 	{
 	  PT_ERRORmf3 (parser, parent_spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_ATT_CNT_NE_DERIVED_C,
 		       pt_short_print (parser, parent_spec), attr_cnt, col_cnt);
@@ -13826,12 +13844,8 @@ pt_set_attr_list_types (PARSER_CONTEXT * parser, PT_NODE * as_attr_list, PT_MISC
 	{
 	  PT_NODE *col, *att;
 	  /* derived columns assume the type of their matching attributes */
-	  for (col = as_attr_list, att = select_list; col && att; att = att->next)
+	  for (col = as_attr_list, att = select_list; col && att; col = col->next, att = att->next)
 	    {
-	      if (skip_hidden && att->flag.is_hidden_column)
-		{
-		  continue;
-		}
 	      col->type_enum = att->type_enum;
 	      if (att->data_type)
 		{
@@ -13842,7 +13856,6 @@ pt_set_attr_list_types (PARSER_CONTEXT * parser, PT_NODE * as_attr_list, PT_MISC
 		  parser_free_tree (parser, col->data_type);
 		  col->data_type = NULL;
 		}
-	      col = col->next;
 	    }
 	}
       break;
