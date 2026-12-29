@@ -5951,7 +5951,7 @@ compile_partition_expression (PARSER_CONTEXT * parser, PT_NODE * entity_name, PT
   spec = pt_entity (parser, entity_name, NULL, NULL);
   if (spec == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, sizeof (PT_NODE));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PT_NODE));
       return NULL;
     }
 
@@ -18816,7 +18816,7 @@ pt_node_to_partition_info (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * en
 	1 /* terminating null */ ;
       if (buf_size > DB_MAX_PARTITION_EXPR_LENGTH)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_EXPRESSION_TOO_LONG, DB_MAX_PARTITION_EXPR_LENGTH);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_EXPRESSION_TOO_LONG, 1, DB_MAX_PARTITION_EXPR_LENGTH);
 	  goto fail_return;
 	}
 
