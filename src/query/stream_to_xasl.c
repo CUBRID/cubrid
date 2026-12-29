@@ -424,8 +424,8 @@ end:
  *   xasl_unpack_info_ptr(in)   : pointer to where to return the pack info
  */
 int
-stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *xasl_stream, int xasl_stream_size,
-			     XASL_UNPACK_INFO ** xasl_unpack_info_ptr)
+stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, bool use_xasl_clone, char *xasl_stream,
+			     int xasl_stream_size, XASL_UNPACK_INFO ** xasl_unpack_info_ptr)
 {
   FUNC_PRED *p_xasl = NULL;
   char *p = NULL;
@@ -448,7 +448,7 @@ stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *x
       return stx_get_xasl_errcode (thread_p);
     }
   unpack_info_p = get_xasl_unpack_info_ptr (thread_p);
-  unpack_info_p->use_xasl_clone = false;
+  unpack_info_p->use_xasl_clone = use_xasl_clone;
   unpack_info_p->track_allocated_bufers = 1;
   unpack_info_p->index_stream = true;
 
@@ -7752,7 +7752,9 @@ stx_unpack_regu_variable_value (THREAD_ENTRY * thread_p, char *ptr, REGU_VARIABL
 
     case TYPE_DBVAL:
       ptr = stx_build_db_value (thread_p, ptr, &regu_var->value.dbval);
-      if (xasl_unpack_info_p->use_xasl_clone && !db_value_is_null (&regu_var->value.dbval))
+      /* with oracle_style_empty_string an empty string is NULL, but it can have a buffer to free */
+      if (xasl_unpack_info_p->use_xasl_clone
+	  && (!db_value_is_null (&regu_var->value.dbval) || regu_var->value.dbval.need_clear))
 	{
 	  REGU_VARIABLE_SET_FLAG (regu_var, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
 	}
