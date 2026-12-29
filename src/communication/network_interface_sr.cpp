@@ -5260,6 +5260,7 @@ sqst_log_stats_progress (THREAD_ENTRY *thread_p, unsigned int rid, char *request
   OID classoid;
   int phase, state, seq, total, class_ms, elapsed_ms, error;
   char *class_name = NULL;
+  bool old_check_interrupt;
   FILE *log_fp;
   int indent = 2;
   char *ptr;
@@ -5280,10 +5281,13 @@ sqst_log_stats_progress (THREAD_ENTRY *thread_p, unsigned int rid, char *request
       /* keep whatever the logging sets (e.g. the event log file cannot be reopened) away from the caller */
       er_stack_push ();
 
+      /* a cancel read here would be dropped with the error: leave it to the next request of the statement */
+      old_check_interrupt = logtb_set_check_interrupt (thread_p, false);
       if (heap_get_class_name (thread_p, &classoid, &class_name) != NO_ERROR)
 	{
 	  class_name = NULL;
 	}
+      (void) logtb_set_check_interrupt (thread_p, old_check_interrupt);
 
       log_fp = event_log_start (thread_p, "UPDATE_STATISTICS");
       if (log_fp != NULL)

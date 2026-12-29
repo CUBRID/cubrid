@@ -1182,7 +1182,30 @@ namespace
       bool m_demote_on_leave = false;
   };
 
+  /* file_get_num_user_pages () for a caller that goes on without it when it fails. A cancel read there would be dropped
+   * with the error: it is left to the page fixes of the scan. */
+  static int
+  get_num_user_pages_no_interrupt (THREAD_ENTRY *thread_p, const VFID *vfid, int *npages)
+  {
+    const bool old_check_interrupt = logtb_set_check_interrupt (thread_p, false);
+    const int error = file_get_num_user_pages (thread_p, vfid, npages);
+
+    (void) logtb_set_check_interrupt (thread_p, old_check_interrupt);
+    return error;
+  }
+
 #if defined (SERVER_MODE)
+
+  /* file_get_all_data_sectors () likewise */
+  static int
+  get_all_data_sectors_no_interrupt (THREAD_ENTRY *thread_p, const VFID *vfid, FILE_FTAB_COLLECTOR *collector)
+  {
+    const bool old_check_interrupt = logtb_set_check_interrupt (thread_p, false);
+    const int error = file_get_all_data_sectors (thread_p, vfid, collector);
+
+    (void) logtb_set_check_interrupt (thread_p, old_check_interrupt);
+    return error;
+  }
 
   /* Reserve workers from the global parallel pool and split the heap's data pages for a parallel
    * full scan. Returns the number of partitions to run (== reserved workers, capped to the sector
@@ -1206,7 +1229,7 @@ namespace
      * of page fixes and would cancel the sampling's I/O savings. The user page count is also
      * what the ftab walker actually enumerates, so the fraction matches the sampled universe. */
     int npages = 0;
-    if (file_get_num_user_pages (thread_p, &hfid->vfid, &npages) != NO_ERROR)
+    if (get_num_user_pages_no_interrupt (thread_p, &hfid->vfid, &npages) != NO_ERROR)
       {
 	er_clear ();
 	npages = 0;
@@ -1282,7 +1305,7 @@ namespace
 
     /* on failure file_get_all_data_sectors () frees what it allocated and leaves the collector empty */
     FILE_FTAB_COLLECTOR collector = FILE_FTAB_COLLECTOR_INITIALIZER;
-    if (file_get_all_data_sectors (thread_p, &hfid->vfid, &collector) != NO_ERROR)
+    if (get_all_data_sectors_no_interrupt (thread_p, &hfid->vfid, &collector) != NO_ERROR)
       {
 	wm->release_workers ();
 	er_clear ();
@@ -2546,7 +2569,7 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
       /* allocation metadata only -- see reserve_and_split (): heap_get_num_objects () would
        * walk every page of every target heap just to refresh best-space statistics */
       int np = 0;
-      if (file_get_num_user_pages (thread_p, &tgt.second.vfid, &np) == NO_ERROR && np > 0)
+      if (get_num_user_pages_no_interrupt (thread_p, &tgt.second.vfid, &np) == NO_ERROR && np > 0)
 	{
 	  /* minus each heap's header page, which the walker skips (see reserve_and_split) */
 	  serial_npages += np - 1;

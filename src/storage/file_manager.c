@@ -7687,12 +7687,12 @@ file_sector_map_pages (THREAD_ENTRY * thread_p, const void *data, int index, boo
       page = pgbuf_fix (thread_p, &vpid, OLD_PAGE, context->latch_mode, context->latch_cond);
       if (page == NULL)
 	{
-	  if (context->latch_cond == PGBUF_CONDITIONAL_LATCH)
+	  if (context->latch_cond == PGBUF_CONDITIONAL_LATCH && er_errid () != ER_INTERRUPTED)
 	    {
 	      /* exit gracefully */
 	      return NO_ERROR;
 	    }
-	  /* error */
+	  /* error; the page fix that finds a cancel takes it, so the caller has to end with it */
 	  ASSERT_ERROR_AND_SET (error_code);
 	  return error_code;
 	}
