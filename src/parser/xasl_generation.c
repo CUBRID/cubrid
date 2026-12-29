@@ -24045,6 +24045,7 @@ pt_mark_union_children_backward (XASL_NODE * xasl)
  * Note: the same walk as qexec_clear_pred_xasl (), which clears the subquery of an EXISTS or ANY term and the ones
  *       after it in its list
  */
+/* *INDENT-OFF* */
 static void
 pt_collect_connect_by_pred_xasl (PRED_EXPR * pred, std::unordered_set<XASL_NODE *> &cleared)
 {
@@ -24093,6 +24094,7 @@ pt_collect_connect_by_pred_xasl (PRED_EXPR * pred, std::unordered_set<XASL_NODE 
       break;
     }
 }
+/* *INDENT-ON* */
 
 /*
  * pt_set_union_takeover () - lets each UNION_PROC take over the list file of a subquery that nothing reads after it
@@ -24107,6 +24109,7 @@ pt_collect_connect_by_pred_xasl (PRED_EXPR * pred, std::unordered_set<XASL_NODE 
  *       the UNION copies their list files. Runs after check_parallel_subquery_possible (), which may make more
  *       subqueries zero correlation-level ones, and sets the flags over again for the whole tree.
  */
+/* *INDENT-OFF* */
 static void
 pt_set_union_takeover (XASL_NODE * xasl)
 {
@@ -24119,7 +24122,7 @@ pt_set_union_takeover (XASL_NODE * xasl)
       return;
     }
 
-  auto collect =[&] (XASL_NODE * node) -> bool
+  auto collect = [&] (XASL_NODE * node) -> bool
   {
     for (XASL_NODE * x = node->aptr_list; x != NULL; x = x->next)
       {
@@ -24141,7 +24144,7 @@ pt_set_union_takeover (XASL_NODE * xasl)
   };
   (void) cubxasl::iterate_xasl_tree<bool> (xasl, collect, false);
 
-  for (XASL_NODE * u:unions)
+  for (XASL_NODE *u : unions)
     {
       auto u_list = list_of.find (u);
       XASL_NODE *subq[2] = { u->proc.union_.left, u->proc.union_.right };
@@ -24179,6 +24182,7 @@ pt_set_union_takeover (XASL_NODE * xasl)
 	}
     }
 }
+/* *INDENT-ON* */
 
 /*
  * pt_to_union_proc () - converts a PT_NODE tree of a query
