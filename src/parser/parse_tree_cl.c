@@ -3508,6 +3508,16 @@ pt_print_and_list (PARSER_CONTEXT * parser, const PT_NODE * p)
 	  pt_print_buffer_append_varchar (parser, &print_buf, r1);
 	}
 
+      /* keeps the XASL cache entry apart from a query that evaluates the same terms in another order */
+      if (n->node_type == PT_EXPR && n->info.expr.pred_order > 0
+	  && (parser->custom_print & PT_PRINT_HOST_VAR_COUNT) != 0)
+	{
+	  char buf[32];
+
+	  snprintf (buf, sizeof (buf), " /* ord %d */", n->info.expr.pred_order);
+	  pt_print_buffer_append_nulstring (parser, &print_buf, buf);
+	}
+
       if (print_buf.size < 0	/* an append failed */
 	  || (0 < parser->max_print_len && parser->max_print_len < print_buf.length))
 	{
