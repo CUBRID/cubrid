@@ -97,6 +97,10 @@ namespace
     rows++;
     EXPECT_TRUE (ha::until (40, [to] { return C ().count (to, "t") == rows; })) << what << ": " << C ().count (to,
 	"t") << " of " << rows;
+    const std::string all = "select id, v from t order by id";
+    const auto sent = matching_lines (C ().sql (from, all).output, " +[0-9]+ +'.*' *");
+    EXPECT_EQ ((int) sent.size (), rows) << what;
+    EXPECT_TRUE (sent == matching_lines (C ().sql (to, all).output, " +[0-9]+ +'.*' *")) << what << ": the rows differ";
   }
 
   std::string applyinfo (int k, const std::vector<std::string> &options)
