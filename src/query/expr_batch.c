@@ -69,6 +69,7 @@
 #include "fetch.h"
 #include "heap_file.h"
 #include "memory_alloc.h"
+#include "memory_private_allocator.hpp"
 #include "memory_hash.h"
 #include "numeric_opfunc.h"
 #include "object_primitive.h"
@@ -1447,9 +1448,12 @@ eb_str_scratch_slots (const EB_COL * col)
       return true;
     }
   n_slots = (scratch->slots == NULL) ? scratch->n_rows : scratch->plan->cap;
+  /* the rows go one by one without them, but a statement that was refused memory must fail */
+  cubmem::no_refusal scope ((size_t) n_slots * (size_t) col->max_bytes);
   slots = (char *) eb_arena_try_alloc (scratch->plan, (size_t) n_slots * (size_t) col->max_bytes);
   if (slots == NULL)
     {
+      er_clear ();
       return false;
     }
   scratch->slots = slots;
