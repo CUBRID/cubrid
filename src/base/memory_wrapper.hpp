@@ -91,27 +91,29 @@ inline void *operator new[] (size_t size, std::align_val_t alignment, const char
   return cub_aligned_alloc ((size_t) alignment, size, file, line);
 }
 
-/* Only a new expression whose constructor throws calls these. A delete expression releases the blocks above with the
- * global operator delete, which is replaced in memory_wrapper.cpp together with the global operator new. */
-inline void operator delete (void *ptr, const char *file, const int line) noexcept
+/* called when the constructor of a new object throws */
+inline void operator delete (void *ptr, const char *, const int) noexcept
 {
-  cub_free (ptr);
+  ::operator delete (ptr);
 }
 
-inline void operator delete[] (void *ptr, const char *file, const int line) noexcept
+inline void operator delete[] (void *ptr, const char *, const int) noexcept
 {
-  cub_free (ptr);
+  ::operator delete[] (ptr);
 }
 
-inline void operator delete (void *ptr, std::align_val_t alignment, const char *file, const int line) noexcept
+inline void operator delete (void *ptr, std::align_val_t alignment, const char *, const int) noexcept
 {
-  cub_free (ptr);
+  ::operator delete (ptr, alignment);
 }
 
-inline void operator delete[] (void *ptr, std::align_val_t alignment, const char *file, const int line) noexcept
+inline void operator delete[] (void *ptr, std::align_val_t alignment, const char *, const int) noexcept
 {
-  cub_free (ptr);
+  ::operator delete[] (ptr, alignment);
 }
+
+/* The blocks above are released by the global operator delete, which is replaced in memory_wrapper.cpp
+ * together with the global operator new. */
 
 #define new new(__FILE__, __LINE__)
 #endif // SERVER_MODE && !CUB_ADDRESS_SANITIZER
