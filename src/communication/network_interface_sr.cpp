@@ -148,9 +148,10 @@ static int check_client_capabilities (THREAD_ENTRY *thread_p, int client_cap, in
 static void sbtree_find_unique_internal (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen);
 static int er_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time,
 			      UINT64 *diff_stats, char *queryinfo_string);
-static int trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats,
-				 char *queryinfo_string, int trace_level);
-static void event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats);
+static int trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, char *bind_data,
+				 int time, UINT64 *diff_stats, char *queryinfo_string, int trace_level);
+static void event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, char *bind_data,
+				    int time, UINT64 *diff_stats);
 static void event_log_extend_pages (THREAD_ENTRY *thread_p, EXECUTION_INFO *info);
 static void set_tdes_query_exec_info (int tran_index, char *sql_user_text);
 static bool net_check_request_remaining (const char *request, int reqlen, const char *ptr, INT64 size);
@@ -2557,7 +2558,8 @@ sqst_server_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   char *ptr;
   char *buffer;
   int buffer_length;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  int error = NO_ERROR;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
   ptr = or_unpack_oid (request, &classoid);
@@ -2567,10 +2569,13 @@ sqst_server_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   if (buffer == NULL && buffer_length < 0)
     {
       (void) return_error_to_client (thread_p, rid);
+      error = (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
       buffer_length = 0;
     }
 
-  (void) or_pack_int (reply, buffer_length);
+  /* no statistics and no error: the client has the latest ones */
+  ptr = or_pack_int (reply, buffer_length);
+  (void) or_pack_int (ptr, error);
 
   auto deleter = [buffer]() noexcept
   {
@@ -2609,6 +2614,8 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
   int *attr_unique = NULL;
   INT64 total_rows = 0;
   INT64 pages_seen = 0, pages_kept = 0;
+  CLASS_ATTR_NDV parts = CLASS_ATTR_NDV_INITIALIZER;
+  int part_values = 0;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -2699,7 +2706,7 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
 
   status = xhistogram_build_multi_by_fullscan_reservoir (thread_p, &class_oid, &hfid, attr_ids, attr_types,
 	   attr_unique, attr_cnt, max_buckets, sample_size, with_fullscan != 0, (UINT64) sample_seed, null_freqs,
-	   blobs, blob_lens, ndvs, &total_rows, &pages_seen, &pages_kept);
+	   blobs, blob_lens, ndvs, &total_rows, &pages_seen, &pages_kept, &parts);
   if (status != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -2708,10 +2715,13 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
 
   /* reply var-data (8-byte items first for natural alignment):
    *   total_rows (int64), pages_seen (int64), pages_kept (int64) -- realized scan coverage, so
-   *   the client trace can report whether sampling actually happened -- then attr_cnt NDV
-   *   (int64), attr_cnt null_frequency (double), attr_cnt blob_length (int), then the blobs
-   *   concatenated in column order. */
-  send_len = 3 * OR_INT64_SIZE + attr_cnt * OR_INT64_SIZE + attr_cnt * OR_DOUBLE_SIZE + attr_cnt * OR_INT_SIZE;
+   *   the client trace can report whether sampling actually happened -- part_cnt (int64), then
+   *   attr_cnt NDV (int64), STATS_PARTITION_NDV_SIZE (attr_cnt) values for each partition (int64),
+   *   attr_cnt null_frequency (double), part_cnt class OIDs, attr_cnt blob_length (int), then the
+   *   blobs concatenated in column order. */
+  part_values = parts.part_cnt * STATS_PARTITION_NDV_SIZE (attr_cnt);
+  send_len = (4 + attr_cnt + part_values) * OR_INT64_SIZE + attr_cnt * OR_DOUBLE_SIZE + parts.part_cnt * OR_OID_SIZE
+	     + attr_cnt * OR_INT_SIZE;
   for (i = 0; i < attr_cnt; i++)
     {
       if (blob_lens[i] > 0)
@@ -2726,13 +2736,22 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
       sp = or_pack_int64 (sp, total_rows);
       sp = or_pack_int64 (sp, pages_seen);
       sp = or_pack_int64 (sp, pages_kept);
+      sp = or_pack_int64 (sp, parts.part_cnt);
       for (i = 0; i < attr_cnt; i++)
 	{
 	  sp = or_pack_int64 (sp, ndvs[i]);
 	}
+      for (i = 0; i < part_values; i++)
+	{
+	  sp = or_pack_int64 (sp, parts.part_ndv[i]);
+	}
       for (i = 0; i < attr_cnt; i++)
 	{
 	  sp = or_pack_double (sp, null_freqs[i]);
+	}
+      for (i = 0; i < parts.part_cnt; i++)
+	{
+	  sp = or_pack_oid (sp, &parts.part_oids[i]);
 	}
       for (i = 0; i < attr_cnt; i++)
 	{
@@ -2758,6 +2777,7 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
     }
 
 cleanup:
+  stats_free_partition_ndv (&parts);
   if (blobs != NULL)
     {
       for (i = 0; i < attr_cnt; i++)
@@ -3247,6 +3267,13 @@ slog_supplement_statement (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       ptr = or_pack_string (ptr, stmt_text);
 
       data_len = ptr - start_ptr;
+
+      success = log_prior_reserve_record (thread_p, data_len);
+      if (success != NO_ERROR)
+	{
+	  free_and_init (supplemental_data);
+	  goto end;
+	}
 
       tdes = LOG_FIND_CURRENT_TDES (thread_p);
 
@@ -5048,6 +5075,7 @@ void
 sqst_update_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   int error, with_fullscan;
+  int part_cnt = 0;
   OID classoid;
   char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
@@ -5067,10 +5095,10 @@ sqst_update_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 
   if (class_attr_ndv.attr_cnt < 0
       || (INT64) OR_INT_SIZE + (INT64) sizeof (ATTR_NDV) * ((INT64) class_attr_ndv.attr_cnt + 1)
-      + OR_OID_SIZE + OR_INT_SIZE > (INT64) reqlen)
+      + OR_OID_SIZE + 2 * OR_INT_SIZE > (INT64) reqlen)
     {
       /* the body must fit in the received request: attr_cnt + 1 (id, ndv) entries followed by the
-       * class OID and the fullscan flag (the sender sizes the request with sizeof (ATTR_NDV) per
+       * class OID, the fullscan flag and the number of partitions (the sender sizes the request with sizeof (ATTR_NDV) per
        * entry, an upper bound of the wire cost). Also rejects a corrupt/hostile attr_cnt whose
        * entries could not possibly fit -- prevents unpacking past the request buffer and absurd
        * allocations below. */
@@ -5097,6 +5125,37 @@ sqst_update_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   class_attr_ndv.total_rows = class_attr_ndv.attr_ndv[class_attr_ndv.attr_cnt].ndv;
   ptr = or_unpack_oid (ptr, &classoid);
   ptr = or_unpack_int (ptr, &with_fullscan);
+  ptr = or_unpack_int (ptr, &part_cnt);
+
+  if (part_cnt != 0)
+    {
+      const INT64 value_cnt = (INT64) part_cnt * STATS_PARTITION_NDV_SIZE ((INT64) class_attr_ndv.attr_cnt);
+
+      if (part_cnt < 0
+	  || (INT64) (ptr - request) + (INT64) part_cnt * OR_OID_SIZE + (INT64) MAX_ALIGNMENT
+	  + value_cnt * OR_INT64_SIZE > (INT64) reqlen)
+	{
+	  /* the values of the partitions must fit in the received request too */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+	  error = ER_OBJ_INVALID_ARGUMENTS;
+	  (void) return_error_to_client (thread_p, rid);
+	  goto send;
+	}
+      error = stats_alloc_partition_ndv (&class_attr_ndv, part_cnt, class_attr_ndv.attr_cnt);
+      if (error != NO_ERROR)
+	{
+	  (void) return_error_to_client (thread_p, rid);
+	  goto send;
+	}
+      for (int i = 0; i < part_cnt; i++)
+	{
+	  ptr = or_unpack_oid (ptr, &class_attr_ndv.part_oids[i]);
+	}
+      for (INT64 i = 0; i < value_cnt; i++)
+	{
+	  ptr = or_unpack_int64 (ptr, &class_attr_ndv.part_ndv[i]);
+	}
+    }
 
   error =
 	  xstats_update_statistics (thread_p, &classoid, (with_fullscan ? STATS_WITH_FULLSCAN : STATS_WITH_SAMPLING),
@@ -5114,6 +5173,7 @@ send:
     {
       db_private_free_and_init (thread_p, class_attr_ndv.attr_ndv);
     }
+  stats_free_partition_ndv (&class_attr_ndv);
 }
 
 /*
@@ -5609,11 +5669,14 @@ sbtree_find_unique_internal (THREAD_ENTRY *thread_p, unsigned int rid, char *req
 
   ptr = request;
   ptr = or_unpack_value (ptr, &key);
-  ptr = or_unpack_oid (ptr, &class_oid);
-  ptr = or_unpack_btid (ptr, &btid);
-
   OID_SET_NULL (&oid);
-  success = xbtree_find_unique (thread_p, &btid, S_SELECT_WITH_LOCK, &key, &class_oid, &oid, false);
+  success = BTREE_ERROR_OCCURRED;
+  if (ptr != NULL)
+    {
+      ptr = or_unpack_oid (ptr, &class_oid);
+      ptr = or_unpack_btid (ptr, &btid);
+      success = xbtree_find_unique (thread_p, &btid, S_SELECT_WITH_LOCK, &key, &class_oid, &oid, false);
+    }
   if (success == BTREE_ERROR_OCCURRED)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -5699,6 +5762,12 @@ sbtree_find_multi_uniques (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   for (i = 0; i < count; i++)
     {
       ptr = or_unpack_db_value (ptr, &keys[i]);
+      if (ptr == NULL)
+	{
+	  count = i;		/* the keys to clear */
+	  error = ER_FAILED;
+	  goto cleanup;
+	}
     }
   result = xbtree_find_multi_uniques (thread_p, &class_oid, needs_pruning, btids, keys, count, op_type, &oids, &found);
   if (result == BTREE_ERROR_OCCURRED)
@@ -6191,10 +6260,17 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	    }
 	  return;
 	}
-      stream.buffer = (char *) malloc (stream.buffer_size);
-      memcpy (stream.buffer, buffer, stream.buffer_size);
-
+      stream.buffer = xcache_alloc_block (stream.buffer_size);
+      if (stream.buffer != NULL)
+	{
+	  memcpy (stream.buffer, buffer, stream.buffer_size);
+	}
       thread_p->release_packet (buffer);
+      if (stream.buffer == NULL)
+	{
+	  css_send_abort_to_client (thread_p->conn_entry, rid);
+	  return;
+	}
     }
 
   /* call the server routine of query prepare */
@@ -6212,7 +6288,8 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   error = xqmgr_prepare_query (thread_p, &context, &stream);
   if (stream.buffer)
     {
-      free_and_init (stream.buffer);
+      xcache_free_block (stream.buffer);
+      stream.buffer = NULL;
     }
   if (error != NO_ERROR)
     {
@@ -6456,7 +6533,7 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   char *queryinfo_string = NULL;
 
   NET_EXEC_LOG exec_log;
-  int error_code = NO_ERROR, all_error_code = NO_ERROR;
+  int error_code = NO_ERROR, all_error_code = NO_ERROR, log_error = NO_ERROR;
   bool tran_abort = false, has_xasl_entry = false;
 
   EXECUTION_INFO info = { NULL, NULL, NULL };
@@ -6552,11 +6629,6 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   list_id = xqmgr_execute_query (thread_p, &xasl_id, &query_id, dbval_cnt, data, &query_flag, &clt_cache_time,
 				 &srv_cache_time, query_timeout, &xasl_cache_entry_p);
 
-  if (data != NULL && data != aligned_data_buf)
-    {
-      thread_p->release_packet (data);
-    }
-
   if (xasl_cache_entry_p != NULL)
     {
       info = xasl_cache_entry_p->sql_info;
@@ -6629,6 +6701,15 @@ null_list:
 		}
 
 	      aligned_page_buf = (char *) malloc (page_size);
+	      if (aligned_page_buf == NULL)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) page_size);
+		  qmgr_free_old_page_and_init (thread_p, page_ptr, list_id->tfile_vfid);
+		  page_size = 0;
+		  QFILE_FREE_AND_INIT_LIST_ID (list_id);
+
+		  goto null_list;
+		}
 	      memcpy (aligned_page_buf, page_ptr, page_size);
 	      qmgr_free_old_page_and_init (thread_p, page_ptr, list_id->tfile_vfid);
 	      page_ptr = aligned_page_buf;
@@ -6672,11 +6753,17 @@ null_list:
    * the case will cause defects. */
   if (tran_abort == false)
     {
-      if (net_exec_log_end (thread_p, &exec_log, &info, &queryinfo_string, &queryinfo_string_length) != NO_ERROR)
-	{
-	  css_send_abort_to_client (thread_p->conn_entry, rid);
-	  goto exit;
-	}
+      log_error = net_exec_log_end (thread_p, &exec_log, &info, dbval_cnt, data, &queryinfo_string,
+				    &queryinfo_string_length);
+    }
+  if (data != NULL && data != aligned_data_buf)
+    {
+      thread_p->release_packet (data);
+    }
+  if (log_error != NO_ERROR)
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto exit;
     }
 
   if (xasl_cache_entry_p != NULL)
@@ -6754,21 +6841,25 @@ null_list:
   memset (ptr, 0, OR_ALIGNED_BUF_SIZE (a_reply) - (ptr - reply));
 #endif
 
-  deleter = [replydata, page_ptr, queryinfo_string]() noexcept
-  {
-    if (replydata)
+  if (replydata != NULL || page_ptr != NULL || queryinfo_string != NULL)
+    {
+      /* an error has nothing to free, and may come from a lack of memory: it must not allocate here */
+      deleter = [replydata, page_ptr, queryinfo_string]() noexcept
       {
-	free (replydata);
-      }
-    if (page_ptr)
-      {
-	free (page_ptr);
-      }
-    if (queryinfo_string)
-      {
-	free (queryinfo_string);
-      }
-  };
+	if (replydata)
+	  {
+	    free (replydata);
+	  }
+	if (page_ptr)
+	  {
+	    free (page_ptr);
+	  }
+	if (queryinfo_string)
+	  {
+	    free (queryinfo_string);
+	  }
+      };
+    }
   css_send_reply_and_3_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), replydata,
 				       replydata_size, page_ptr, page_size, queryinfo_string, queryinfo_string_length, std::move (deleter));
 
@@ -6874,11 +6965,12 @@ net_exec_log_error (THREAD_ENTRY *thread_p, const EXECUTION_INFO *info, int erro
  * net_exec_log_end () - Write the slow query trace, many ioreads and volume extension logs of the execution
  *			 net_exec_log_start () started
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
+ *   bind_data(in): the bind_count bind values as the client packed them
  *   queryinfo_string(out): the slow query text for the client, if one was logged; the caller frees it
  */
 int
-net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO *info, char **queryinfo_string,
-		  int *queryinfo_string_length)
+net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO *info, int bind_count, char *bind_data,
+		  char **queryinfo_string, int *queryinfo_string_length)
 {
   TSC_TICKS end_tick;
   TSCTIMEVAL tv_diff;
@@ -6922,14 +7014,14 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
 	{
 	  *queryinfo_string = (char *) malloc (QUERY_INFO_BUF_SIZE);
 	  *queryinfo_string_length =
-		  trace_log_slow_query (thread_p, info, response_time, diff_stats, *queryinfo_string,
+		  trace_log_slow_query (thread_p, info, bind_count, bind_data, response_time, diff_stats, *queryinfo_string,
 					exec_log->trace_level);
 	}
 
       if (exec_log->trace_ioreads > 0
 	  && diff_stats[pstat_Metadata[PSTAT_PB_NUM_IOREADS].start_offset] >= (UINT64) exec_log->trace_ioreads)
 	{
-	  event_log_many_ioreads (thread_p, info, response_time, diff_stats);
+	  event_log_many_ioreads (thread_p, info, bind_count, bind_data, response_time, diff_stats);
 	}
 
       perfmon_stop_watch (thread_p);
@@ -6966,8 +7058,8 @@ net_exec_log_free (NET_EXEC_LOG *exec_log)
  *   diff_stats(in):
  */
 static int
-trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats,
-		      char *queryinfo_string, int trace_level)
+trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, char *bind_data, int time,
+		      UINT64 *diff_stats, char *queryinfo_string, int trace_level)
 {
   FILE *log_fp;
   char stat_buf[STATDUMP_BUF_SIZE];
@@ -7020,7 +7112,7 @@ trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UI
 
   if (tdes->num_exec_queries <= MAX_NUM_EXEC_QUERY_HISTORY)
     {
-      trace_log_bind_values (thread_p, log_fp, tran_index, tdes->num_exec_queries - 1);
+      trace_log_bind_values (thread_p, log_fp, bind_count, bind_data);
     }
 
   fprintf (log_fp, "%*ctime: %dmsec\n", indent, ' ', time);
@@ -7054,7 +7146,8 @@ trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UI
  *   bind_vals(in):
  */
 static void
-event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats)
+event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, char *bind_data, int time,
+			UINT64 *diff_stats)
 {
   FILE *log_fp;
   int indent = 2;
@@ -7076,7 +7169,7 @@ event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, 
 
   if (tdes->num_exec_queries <= MAX_NUM_EXEC_QUERY_HISTORY)
     {
-      event_log_bind_values (thread_p, log_fp, tran_index, tdes->num_exec_queries - 1);
+      trace_log_bind_values (thread_p, log_fp, bind_count, bind_data);
     }
 
   fprintf (log_fp, "%*ctime: %d\n", indent, ' ', time);
@@ -7251,7 +7344,17 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 
 	  /* to free page_ptr early */
 	  aligned_page_buf = (char *) malloc (page_size);
-	  memcpy (aligned_page_buf, page_ptr, page_size);
+	  if (aligned_page_buf != NULL)
+	    {
+	      memcpy (aligned_page_buf, page_ptr, page_size);
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) page_size);
+	      (void) return_error_to_client (thread_p, rid);
+	      page_size = 0;
+	      listid_length = 0;
+	    }
 	  qmgr_free_old_page_and_init (thread_p, page_ptr, q_result->tfile_vfid);
 	}
       else
@@ -8284,6 +8387,9 @@ slocator_assign_oid_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   if (oidset == NULL)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* the client waits for a reply after the error */
+      or_pack_int (request, ER_FAILED);
+      css_send_data_to_client (thread_p->conn_entry, rid, request, reqlen);
       return;
     }
 
@@ -10256,8 +10362,7 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   ptr = or_unpack_oid_array (ptr, n_classes, &class_oids);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_unpack_int (ptr, &space_to_process);
@@ -10305,36 +10410,31 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   ptr = or_unpack_int_array (ptr, n_classes, &total_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &failed_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &modified_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &big_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &ids_repr);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      goto out_of_memory;
     }
 
   success =
@@ -10351,14 +10451,7 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   reply = (char *) db_private_alloc (thread_p, reply_size);
   if (reply == NULL)
     {
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      db_private_free_and_init (thread_p, class_oids);
-      db_private_free_and_init (thread_p, ids_repr);
-      db_private_free_and_init (thread_p, failed_objects);
-      db_private_free_and_init (thread_p, modified_objects);
-      db_private_free_and_init (thread_p, big_objects);
-      db_private_free_and_init (thread_p, total_objects);
-      return;
+      goto out_of_memory;
     }
 
   ptr = or_pack_int (reply, success);
@@ -10403,6 +10496,20 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   db_private_free_and_init (thread_p, total_objects);
 
   db_private_free_and_init (thread_p, reply);
+  return;
+
+out_of_memory:
+  /* the client waits for a reply after the error; it is shorter than the request */
+  (void) return_error_to_client (thread_p, rid);
+  or_pack_int (request, ER_OUT_OF_VIRTUAL_MEMORY);
+  css_send_data_to_client (thread_p->conn_entry, rid, request,
+			   OR_OID_SIZE * 2 + OR_INT_SIZE * (5 * n_classes + 1));
+  db_private_free_and_init (thread_p, class_oids);
+  db_private_free_and_init (thread_p, ids_repr);
+  db_private_free_and_init (thread_p, failed_objects);
+  db_private_free_and_init (thread_p, modified_objects);
+  db_private_free_and_init (thread_p, big_objects);
+  db_private_free_and_init (thread_p, total_objects);
 }
 
 /*
@@ -11558,6 +11665,12 @@ ssession_set_session_variables (THREAD_ENTRY *thread_p, unsigned int rid, char *
   for (i = 0; i < count; i++)
     {
       ptr = or_unpack_db_value (ptr, &values[i]);
+      if (ptr == NULL)
+	{
+	  count = i;		/* the values to clear */
+	  err = er_errid ();
+	  goto cleanup;
+	}
     }
 
   err = xsession_set_session_variables (thread_p, values, count);
@@ -11611,9 +11724,8 @@ ssession_get_session_variable (THREAD_ENTRY *thread_p, unsigned int rid, char *r
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
-  or_unpack_db_value (request, &name);
-
-  err = xsession_get_session_variable (thread_p, &name, &result);
+  err = or_unpack_db_value (request, &name) != NULL
+	? xsession_get_session_variable (thread_p, &name, &result) : er_errid ();
   if (err != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -11782,6 +11894,102 @@ sinternal_lob_issued (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   ptr = or_pack_int (reply, err);
   (void) or_pack_int (ptr, found ? 1 : 0);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
+ * sinternal_lob_read - Give the content of small internal LOB values, whole and with no stream.
+ *   Request : count (int), count locator text sizes (int), the texts one after the other
+ *   Reply   : data size (int), err (int); data: count value sizes (int, -1 for a value not given), the contents
+ */
+void
+sinternal_lob_read (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr = request;
+  std::vector<const char *> texts;
+  std::vector<int> text_sizes;
+  std::vector<int> sizes;
+  char *data = NULL;
+  int data_size = 0;
+  int count = 0;
+  INT64 text_total = 0;
+  int err = NO_ERROR;
+
+  if (reqlen >= OR_INT_SIZE)
+    {
+      ptr = or_unpack_int (ptr, &count);
+    }
+  if (count <= 0 || count > INTERNAL_LOB_READ_MAX_COUNT || reqlen < (count + 1) * OR_INT_SIZE)
+    {
+      err = ER_OBJ_INVALID_ARGUMENTS;
+    }
+  else
+    {
+      const char *text = request + (count + 1) * OR_INT_SIZE;
+
+      texts.resize (count);
+      text_sizes.resize (count);
+      sizes.assign (count, -1);
+      for (int i = 0; i < count && err == NO_ERROR; i++)
+	{
+	  ptr = or_unpack_int (ptr, &text_sizes[i]);
+	  texts[i] = text + text_total;
+	  text_total += text_sizes[i];
+	  if (text_sizes[i] <= 0 || text_total > (INT64) reqlen - (count + 1) * OR_INT_SIZE)
+	    {
+	      err = ER_OBJ_INVALID_ARGUMENTS;
+	    }
+	}
+    }
+  if (err != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+    }
+  else
+    {
+      const int sizes_size = count * OR_INT_SIZE;
+      const int contents_size = internal_lob_read_small_values_bytes (count, texts.data (), text_sizes.data ());
+
+      data = (char *) malloc ((size_t) sizes_size + contents_size);
+      if (data == NULL)
+	{
+	  err = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, (size_t) sizes_size + contents_size);
+	}
+      else
+	{
+	  err = internal_lob_read_small_values (thread_p, count, texts.data (), text_sizes.data (), data + sizes_size,
+						contents_size, sizes.data ());
+	}
+      if (err == NO_ERROR)
+	{
+	  ptr = data;
+	  data_size = sizes_size;
+	  for (int size : sizes)
+	    {
+	      ptr = or_pack_int (ptr, size);
+	      data_size += MAX (size, 0);
+	    }
+	}
+    }
+
+  if (err != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+  ptr = or_pack_int (reply, data_size);
+  (void) or_pack_int (ptr, err);
+
+  auto deleter = [data]() noexcept
+  {
+    if (data != NULL)
+      {
+	free (data);
+      }
+  };
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     data_size > 0 ? data : NULL, data_size, std::move (deleter));
 }
 
 /*
@@ -12010,6 +12218,12 @@ ssession_drop_session_variables (THREAD_ENTRY *thread_p, unsigned int rid, char 
   for (i = 0; i < count; i++)
     {
       ptr = or_unpack_db_value (ptr, &values[i]);
+      if (ptr == NULL)
+	{
+	  count = i;		/* the values to clear */
+	  err = er_errid ();
+	  goto cleanup;
+	}
     }
 
   err = xsession_drop_session_variables (thread_p, values, count);
@@ -12872,6 +13086,11 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   std::vector < DB_VALUE > args;
   int query_timeout = 0;
   unpacker.unpack_all (sig, args, query_timeout);
+  if (unpacker.has_error ())
+    {
+      /* the procedure must not run with an argument that could not be read */
+      error_code = er_errid ();
+    }
 
   std::vector < std::reference_wrapper < DB_VALUE >> ref_args (args.begin (), args.end ());
 
@@ -12892,7 +13111,10 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 	}
     }
 
-  error_code = executor.fetch_args_peek (ref_args);
+  if (error_code == NO_ERROR)
+    {
+      error_code = executor.fetch_args_peek (ref_args);
+    }
   if (error_code == NO_ERROR)
     {
       error_code = executor.execute (ret_value);
@@ -12932,7 +13154,7 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 
       if (error_code !=
 	  ER_SM_INVALID_METHOD_ENV	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
-	  && !is_interrupted)
+	  && error_code != ER_OUT_OF_VIRTUAL_MEMORY && !is_interrupted)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	}
@@ -13669,6 +13891,7 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   char *ptr;
   int error_code;
   int max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class;
+  int client_capabilities = 0;
   uint64_t *extraction_classoids = NULL;
   char **extraction_user = NULL;
 
@@ -13808,6 +14031,13 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	}
     }
 
+  /* A client library that puts Internal LOB values together from CDC_LOB_PIECE items says so last; an older one
+   * stops before, and gets each value whole in the DML item. */
+  if (reqlen - (int) (PTR_ALIGN (ptr, INT_ALIGNMENT) - request) >= OR_INT_SIZE)
+    {
+      ptr = or_unpack_int (ptr, &client_capabilities);
+    }
+
   cdc_log
   ("%s : max_log_item (%d), extraction_timeout (%d), all_in_cond (%d), num_extraction_user (%d), num_extraction_class (%d)",
    __func__, max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class);
@@ -13826,6 +14056,7 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
    * terminated abnormally (e.g. killed with Ctrl+C) and therefore could not request NET_SERVER_CDC_END_SESSION.
    * In that case always accept the new connection and forcibly shut down the previous connection (its socket)
    * so that a restarted client can reconnect. */
+  cdc_session_lock ();
   (void) log_extract_owner_claim (&cdc_Session_owner, thread_p, true, &prev_fd, &prev_client_id);
   session_claimed = true;
 
@@ -13867,13 +14098,15 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   error_code =
 	  cdc_set_configuration (max_log_item, extraction_timeout, all_in_cond, extraction_user, num_extraction_user,
-				 extraction_classoids, num_extraction_class);
+				 extraction_classoids, num_extraction_class,
+				 (client_capabilities & CDC_CLIENT_LOB_IN_PIECES) != 0);
   if (error_code != NO_ERROR)
     {
       goto error;
     }
 
   log_extract_owner_end_request (&cdc_Session_owner, thread_p);
+  cdc_session_unlock ();
 
   or_pack_int (reply, error_code);
 
@@ -13888,6 +14121,7 @@ error:
       /* The session was taken but could not be set up; leave it ownerless rather
        * than owned by a connection the client was just told failed. */
       (void) log_extract_owner_release (&cdc_Session_owner, thread_p);
+      cdc_session_unlock ();
     }
 
   if (extraction_user != NULL)
@@ -13951,6 +14185,13 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
   error_code = cdc_find_lsa (thread_p, &input_time, &start_lsa);
   if (error_code == NO_ERROR || error_code == ER_CDC_ADJUSTED_LSA)
     {
+      /* the search may take long: the session may have gone to another client meanwhile */
+      if (!cdc_session_lock_as_owner (thread_p))
+	{
+	  error_code = ER_AU_DBA_ONLY;
+	  goto error;
+	}
+
       // check producer is sleep, and if not
       // make producer sleep, and producer request consumer to be sleep
       // if request is set to consumer to be sleep, go into spinlock
@@ -13971,6 +14212,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
       cdc_reinitialize_queue (&start_lsa);
 
       cdc_wakeup_producer ();
+      cdc_session_unlock ();
 
       ptr = or_pack_int (reply, error_code);
       ptr = or_pack_log_lsa (ptr, &start_lsa);
@@ -14009,6 +14251,7 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   int error_code = NO_ERROR;
   int num_log_info;
   LOG_EXTRACT_LSA_MATCH lsa_match;
+  bool session_locked = false;
 
   int rc;
 
@@ -14033,6 +14276,15 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   or_unpack_log_lsa (request, &start_lsa);
 
   cdc_log ("%s : request from client contains start_lsa (%lld|%d)", __func__, LSA_AS_ARGS (&start_lsa));
+
+  /* From here to the end of the bundle, what the request finds in the session stays as it is: two requests that both set
+   * the session up would each delete the queue. cdc_make_loginfo () lets go of it while it waits for the producer. */
+  if (!cdc_session_lock_as_owner (thread_p))
+    {
+      error_code = ER_AU_DBA_ONLY;
+      goto error;
+    }
+  session_locked = true;
 
   if (LSA_ISNULL (&cdc_Gl.consumer.next_lsa))
     {
@@ -14075,9 +14327,40 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 	  goto error;
 	}
     }
+  else if (lsa_match == LOG_EXTRACT_LSA_PREVIOUS && cdc_Gl.consumer.lob_failed
+	   && cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
+    {
+      /* the last bundle told that a LOB value could not be read: produce it again rather than send it again */
+      error_code = cdc_make_loginfo (thread_p, &start_lsa);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      error_code = cdc_get_loginfo_metadata (&next_lsa, &total_length, &num_log_info);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
   else if (lsa_match == LOG_EXTRACT_LSA_PREVIOUS)
     {
       /* Send again; only the case, where cdc client re-request loginfo metadata requested last time due to a problem like shutdown, will be dealt. */
+      error_code = cdc_get_loginfo_metadata (&next_lsa, &total_length, &num_log_info);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
+  else if (cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
+    {
+      /* the client failed in the middle of a LOB value and asks for its extraction call again */
+      error_code = cdc_make_loginfo (thread_p, &start_lsa);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
       error_code = cdc_get_loginfo_metadata (&next_lsa, &total_length, &num_log_info);
       if (error_code != NO_ERROR)
 	{
@@ -14091,10 +14374,14 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 		     LSA_AS_ARGS (&start_lsa), LSA_AS_ARGS (&cdc_Gl.consumer.start_lsa),
 		     LSA_AS_ARGS (&cdc_Gl.consumer.next_lsa));
 
+      er_clear ();
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, 1, LSA_AS_ARGS (&start_lsa));
       error_code = ER_CDC_INVALID_LOG_LSA;
       goto error;
     }
+
+  cdc_session_unlock ();
+  session_locked = false;
 
   ptr = or_pack_int (reply, error_code);
 
@@ -14109,6 +14396,11 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   return;
 
 error:
+
+  if (session_locked)
+    {
+      cdc_session_unlock ();
+    }
 
   or_pack_int (reply, error_code);
 
@@ -14147,9 +14439,8 @@ scdc_end_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
 
   /* CBRD-27436: unguarded -- any client could end a session it never started,
    * force-disconnecting a legitimate consumer. Check ownership first. */
-  if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
+  if (!cdc_session_lock_as_owner (thread_p))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
       error_code = ER_AU_DBA_ONLY;
       or_pack_int (reply, error_code);
       (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
@@ -14161,6 +14452,7 @@ scdc_end_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   cdc_log ("%s : clean up for cdc thread has done.", __func__);
 
   (void) log_extract_owner_release (&cdc_Session_owner, thread_p);
+  cdc_session_unlock ();
 
   or_pack_int (reply, error_code);
   (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
@@ -14671,7 +14963,7 @@ css_send_error:
 
 
 void
-splcsql_transfer_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+splcsql_compile (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   int error = ER_FAILED;
   PLCSQL_COMPILE_REQUEST compile_request;

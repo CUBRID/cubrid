@@ -673,7 +673,8 @@ qfile_tuple_put_value (char *p, const QFILE_COL_LAYOUT * column_layout, const QF
       or_init (&buf, column_data, column_data_size);
       if (t->index_writeval (&buf, src->val) != NO_ERROR || CAST_BUFLEN (buf.ptr - buf.buffer) != column_data_size)
 	{
-	  assert_release (false);	/* written size must equal the computed size */
+	  /* written size must equal the computed size */
+	  assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 	  return ER_FAILED;
 	}
       return hdr + column_data_size;
@@ -685,7 +686,7 @@ qfile_tuple_put_value (char *p, const QFILE_COL_LAYOUT * column_layout, const QF
   or_init (&buf, column_data, column_data_size);
   if (t->data_writeval (&buf, src->val) != NO_ERROR || CAST_BUFLEN (buf.ptr - buf.buffer) != column_data_size)
     {
-      assert_release (false);
+      assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
     }
   return hdr + column_data_size;

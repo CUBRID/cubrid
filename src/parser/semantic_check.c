@@ -231,8 +231,10 @@ static void pt_check_create_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * node);
+static void pt_check_create_package (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node);
+static void pt_report_no_memory (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_method (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_truncate (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -5960,6 +5962,21 @@ pt_ddl_has_host_var (PARSER_CONTEXT * parser, PT_NODE * stmt)
 }
 
 /*
+ * pt_report_no_memory () - a lookup of a synonym or a class failed just now: a lack of memory is an error of the statement
+ *   return: none
+ *   parser(in): the parser context
+ *   node(in): the statement
+ */
+static void
+pt_report_no_memory (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PT_ERRORc (parser, node, er_msg ());
+    }
+}
+
+/*
  * pt_check_alter () -  semantic check an alter statement
  *   return:  none
  *   parser(in): the parser context used to derive the statement
@@ -6016,6 +6033,7 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter, bool has_host_var)
 	}
       else
 	{
+	  pt_report_no_memory (parser, alter);
 	  return;
 	}
     }
@@ -6524,6 +6542,7 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter, bool has_host_var)
 	      }
 	    else
 	      {
+		pt_report_no_memory (parser, alter);
 		break;
 	      }
 	  }
@@ -7494,7 +7513,7 @@ pvl_free_end:
 
 /*
  * partition_range_min_max () - find min/max value
- *   return:  0-process, 1-duplicate
+ *   return:  0-process, 1-duplicate, -1-out of memory
  *   dest(in/out): min or max value
  *   inval(in): input value
  *   min_max(in): RANGE_MIN, RANGE_MAX
@@ -7535,12 +7554,13 @@ partition_range_min_max (DB_VALUE ** dest, DB_VALUE * inval, int min_max)
 	  pr_free_ext_value (*dest);
 	}
       *dest = db_value_copy (inval);
-      return 0;
+      return (*dest != NULL) ? 0 : -1;
     }
 
   if (*dest == NULL)
     {
       *dest = db_value_copy (inval);
+      return (*dest != NULL) ? 0 : -1;
     }
   else
     {
@@ -7561,6 +7581,7 @@ partition_range_min_max (DB_VALUE ** dest, DB_VALUE * inval, int min_max)
 	{
 	  pr_free_ext_value (*dest);
 	  *dest = db_value_copy (inval);
+	  return (*dest != NULL) ? 0 : -1;
 	}
       else if (rst == DB_EQ)
 	{
@@ -7978,7 +7999,10 @@ pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bo
 	      /* MAX VALUE find for ADD PARTITION */
 	      if (cmd == PT_ADD_PARTITION)
 		{
-		  partition_range_min_max (&maxval, &maxele, RANGE_MAX);
+		  if (partition_range_min_max (&maxval, &maxele, RANGE_MAX) < 0)
+		    {
+		      goto out_of_mem_fail;
+		    }
 		}
 	    }
 
@@ -7993,8 +8017,11 @@ pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bo
 
 		  if (smclass->partition->partition_type == DB_PARTITION_RANGE && cmd == PT_REORG_PARTITION)
 		    {
-		      partition_range_min_max (&maxval, &maxele, RANGE_MAX);
-		      partition_range_min_max (&minval, &minele, RANGE_MIN);
+		      if (partition_range_min_max (&maxval, &maxele, RANGE_MAX) < 0
+			  || partition_range_min_max (&minval, &minele, RANGE_MIN) < 0)
+			{
+			  goto out_of_mem_fail;
+			}
 		    }
 
 		  if (smclass->partition->partition_type == DB_PARTITION_LIST && cmd == PT_REORG_PARTITION)
@@ -8173,10 +8200,16 @@ pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bo
 		  inlist_head = inlist_tail;
 		}
 
-	      partition_range_min_max (&partmax, parts_val, RANGE_MAX);
+	      if (partition_range_min_max (&partmax, parts_val, RANGE_MAX) < 0)
+		{
+		  goto out_of_mem_fail;
+		}
 	      if (!DB_IS_NULL (parts_val))
 		{		/* MAXVALUE */
-		  partition_range_min_max (&partmin, parts_val, RANGE_MIN);
+		  if (partition_range_min_max (&partmin, parts_val, RANGE_MIN) < 0)
+		    {
+		      goto out_of_mem_fail;
+		    }
 		}
 	    }
 	  else
@@ -8445,16 +8478,13 @@ check_end:
 
   return;
 
+  /* minele and maxele are not cleared: their strings belong to the partition values of the cached class */
 out_of_mem_fail:
   PT_ERRORm (parser, stmt, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-  goto out_of_mem;
+  goto check_end;
 
 invalid_partition_info_fail:
   PT_ERRORm (parser, stmt, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INVALID_PARTITION_INFO);
-
-out_of_mem:
-  pr_clear_value (&minele);
-  pr_clear_value (&maxele);
   goto check_end;
 }
 
@@ -9653,6 +9683,7 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else
 	{
+	  pt_report_no_memory (parser, node);
 	  return;
 	}
     }
@@ -9984,6 +10015,7 @@ pt_check_create_index (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else
 	{
+	  pt_report_no_memory (parser, node);
 	  return;
 	}
     }
@@ -10172,7 +10204,7 @@ pt_check_alter_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 
   if (ws_is_same_object (owner_obj, Au_user) == false && au_is_dba_group_member (Au_user) == false)
     {
-      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SYNONYM_NOT_OWNER, "ALTER SYNONYM");
+      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY, "ALTER SYNONYM");
       return;
     }
 
@@ -10185,6 +10217,10 @@ pt_check_alter_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
       if (er_errid () == ER_SYNONYM_NOT_EXIST)
 	{
 	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SYNONYM_NOT_EXIST, name);
+	}
+      else
+	{
+	  pt_report_no_memory (parser, node);
 	}
 
       return;
@@ -10257,7 +10293,7 @@ pt_check_create_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 
   if (ws_is_same_object (owner_obj, Au_user) == false && au_is_dba_group_member (Au_user) == false)
     {
-      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SYNONYM_NOT_OWNER, "CREATE SYNONYM");
+      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY, "CREATE SYNONYM");
       return;
     }
 
@@ -10282,6 +10318,7 @@ pt_check_create_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else
 	{
+	  pt_report_no_memory (parser, node);
 	  return;
 	}
 
@@ -10363,7 +10400,7 @@ pt_check_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 
   if (ws_is_same_object (owner_obj, Au_user) == false && au_is_dba_group_member (Au_user) == false)
     {
-      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SYNONYM_NOT_OWNER, "DROP SYNONYM");
+      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY, "DROP SYNONYM");
       return;
     }
 
@@ -10375,6 +10412,7 @@ pt_check_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 
       if (er_errid () != ER_SYNONYM_NOT_EXIST)
 	{
+	  pt_report_no_memory (parser, node);
 	  return;
 	}
 
@@ -10433,7 +10471,7 @@ pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 
   if (ws_is_same_object (old_owner_obj, Au_user) == false && au_is_dba_group_member (Au_user) == false)
     {
-      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SYNONYM_NOT_OWNER, "RENAME SYNONYM");
+      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY, "RENAME SYNONYM");
       return;
     }
 
@@ -10445,6 +10483,10 @@ pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
       if (er_errid () == ER_SYNONYM_NOT_EXIST)
 	{
 	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SYNONYM_NOT_EXIST, old_name);
+	}
+      else
+	{
+	  pt_report_no_memory (parser, node);
 	}
 
       return;
@@ -10500,6 +10542,7 @@ pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else
 	{
+	  pt_report_no_memory (parser, node);
 	  return;
 	}
 
@@ -10700,40 +10743,26 @@ pt_get_type_name (PT_TYPE_ENUM type_enum, PT_NODE * data_type)
 }
 
 /*
- * pt_check_default_value_param_for_stored_procedure () - do semantic checks for default value params' invalid form: Out parameter, an expression a DEFAULT may not hold, incoercible type, a type an argument cannot have
- *   return:  none
- *   parser(in): the parser context used to derive the statement
- *   node(in): a statement
+ * pt_evaluate_sp_param_default () - check the DEFAULT of a stored procedure parameter, checked by
+ *				     pt_check_data_default (), against the type of the parameter: an expression a DEFAULT
+ *				     may not hold, an incoercible type, a type an argument cannot have
+ *   return: error code
+ *   parser(in): the parser context
+ *   default_value_node(in): a PT_DATA_DEFAULT node, checked by pt_check_data_default ()
+ *   type_enum(in): the type of the parameter
+ *   data_type(in): the data type node of the parameter, or NULL
  */
 static int
-pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * param)
+pt_evaluate_sp_param_default (PARSER_CONTEXT * parser, PT_NODE * default_value_node, PT_TYPE_ENUM type_enum,
+			      PT_NODE * data_type)
 {
   int error = NO_ERROR;
-  PT_NODE *default_value_node = NULL;
   PT_NODE *default_value = NULL;
   PT_NODE *dummy = NULL;
   const char *default_value_print = NULL;
 
-  default_value_node = param->info.sp_param.default_value =
-    pt_check_data_default (parser, param->info.sp_param.default_value, PT_DEFAULT_OF_SP_PARAM);
-  if (pt_has_error (parser))
-    {
-      return ER_FAILED;
-    }
-
-  assert (default_value_node != NULL && default_value_node->info.data_default.shared == PT_DEFAULT);
-
   default_value = default_value_node->info.data_default.default_value;
   default_value_print = pt_short_print (parser, default_value);
-
-  if (param->info.sp_param.mode != PT_INPUT && param->info.sp_param.mode != PT_NOPUT)
-    {
-      PT_ERRORmf (parser,
-		  param,
-		  MSGCAT_SET_PARSER_SEMANTIC,
-		  MSGCAT_SEMANTIC_SP_OUT_DEFAULT_ARG_NOT_ALLOWED, pt_short_print (parser, param->info.sp_param.name));
-      return ER_FAILED;
-    }
 
   if (PT_IS_RESIDUAL_DEFAULT (default_value_node))
     {
@@ -10745,11 +10774,10 @@ pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_N
 	{
 	  expr_type = default_value->type_enum;
 	}
-      if (!pt_is_cast_valid (expr_type, param->type_enum))
+      if (!pt_is_cast_valid (expr_type, type_enum))
 	{
 	  PT_ERRORmf2 (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-		       default_value_node->info.data_default.expr_text,
-		       pt_get_type_name (param->type_enum, param->data_type));
+		       default_value_node->info.data_default.expr_text, pt_get_type_name (type_enum, data_type));
 	  return ER_FAILED;
 	}
 
@@ -10772,17 +10800,119 @@ pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_N
       return ER_FAILED;
     }
   dummy = parser_new_node (parser, PT_VALUE);
-  error = pt_coerce_value_for_default_value (parser, default_value, dummy, param->type_enum, param->data_type, false);
+  error = pt_coerce_value_for_default_value (parser, default_value, dummy, type_enum, data_type, false);
   parser_free_node (parser, dummy);
   if (error != NO_ERROR)
     {
       PT_ERRORmf2 (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC,
 		   (error ==
 		    ER_IT_DATA_OVERFLOW) ? MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO : MSGCAT_SEMANTIC_CANT_COERCE_TO,
-		   default_value_print, pt_get_type_name (param->type_enum, param->data_type));
+		   default_value_print, pt_get_type_name (type_enum, data_type));
     }
 
   return error;
+}
+
+/*
+ * pt_check_default_value_param_for_stored_procedure () - do semantic checks for default value params' invalid form: Out parameter, an expression a DEFAULT may not hold, incoercible type, a type an argument cannot have
+ *   return:  none
+ *   parser(in): the parser context used to derive the statement
+ *   node(in): a statement
+ */
+static int
+pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * param)
+{
+  PT_NODE *default_value_node = NULL;
+
+  default_value_node = param->info.sp_param.default_value =
+    pt_check_data_default (parser, param->info.sp_param.default_value, PT_DEFAULT_OF_SP_PARAM);
+  if (pt_has_error (parser))
+    {
+      return ER_FAILED;
+    }
+
+  assert (default_value_node != NULL && default_value_node->info.data_default.shared == PT_DEFAULT);
+
+  if (param->info.sp_param.mode != PT_INPUT && param->info.sp_param.mode != PT_NOPUT)
+    {
+      PT_ERRORmf (parser,
+		  param,
+		  MSGCAT_SET_PARSER_SEMANTIC,
+		  MSGCAT_SEMANTIC_SP_OUT_DEFAULT_ARG_NOT_ALLOWED, pt_short_print (parser, param->info.sp_param.name));
+      return ER_FAILED;
+    }
+
+  return pt_evaluate_sp_param_default (parser, default_value_node, param->type_enum, param->data_type);
+}
+
+/*
+ * pt_check_pkg_sp_param_default () - do the semantic checks of pt_check_default_value_param_for_stored_procedure ()
+ *				      on the DEFAULT of an IN parameter of a package routine
+ *   return: the checked PT_DATA_DEFAULT node, or NULL on an error
+ *   parser(in): the parser context
+ *   default_value_node(in): a PT_DATA_DEFAULT node
+ *   type_enum(in): the type of the parameter
+ */
+PT_NODE *
+pt_check_pkg_sp_param_default (PARSER_CONTEXT * parser, PT_NODE * default_value_node, PT_TYPE_ENUM type_enum)
+{
+  default_value_node = pt_check_data_default (parser, default_value_node, PT_DEFAULT_OF_SP_PARAM);
+  if (pt_has_error (parser))
+    {
+      return NULL;
+    }
+
+  assert (default_value_node != NULL && default_value_node->info.data_default.shared == PT_DEFAULT);
+
+  if (pt_evaluate_sp_param_default (parser, default_value_node, type_enum, NULL) != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  return default_value_node;
+}
+
+/*
+ * pt_check_create_package ()
+ *   return:  none
+ *   parser(in): the parser context used to derive the statement
+ *   node(in): a statement
+ */
+static void
+pt_check_create_package (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  DB_OBJECT *owner = NULL;
+  PT_NODE *name = node->info.pkg.name;
+  const char *owner_name;
+
+  /* a system class name is left unqualified (see pt_set_user_specified_name ()) */
+  if (sm_check_system_class_by_name (PT_NAME_ORIGINAL (name)))
+    {
+      PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SP_PKG_INVALID_NAME,
+		   MSGCAT_GET_GLOSSARY_MSG (MSGCAT_GLOSSARY_PACKAGE), PT_NAME_ORIGINAL (name));
+      return;
+    }
+
+  owner_name = pt_get_qualifier_name (parser, name);
+  assert (owner_name != NULL);
+
+  owner = db_find_user (owner_name);
+  if (owner == NULL)
+    {
+      ASSERT_ERROR ();
+
+      if (er_errid () == ER_AU_INVALID_USER)
+	{
+	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_USER_IS_NOT_IN_DB, owner_name);
+	}
+      return;
+    }
+
+  if (au_is_dba_group_member (Au_user) == false && ws_is_same_object (owner, Au_user) == false)
+    {
+      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY,
+		  node->info.pkg.for_body ? "CREATE PACKAGE BODY" : "CREATE PACKAGE");
+    }
 }
 
 /*
@@ -10805,7 +10935,18 @@ pt_check_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node)
 
   DB_OBJECT *owner = NULL;
   PT_NODE *name = node->info.sp.name;
-  const char *owner_name = pt_get_qualifier_name (parser, name);
+  const char *owner_name;
+
+  /* a system class name is left unqualified (see pt_set_user_specified_name ()) */
+  if (sm_check_system_class_by_name (PT_NAME_ORIGINAL (name)))
+    {
+      PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SP_PKG_INVALID_NAME,
+		   MSGCAT_GET_GLOSSARY_MSG (node->info.sp.type == PT_SP_FUNCTION ? MSGCAT_GLOSSARY_FUNCTION :
+					    MSGCAT_GLOSSARY_PROCEDURE), PT_NAME_ORIGINAL (name));
+      return;
+    }
+
+  owner_name = pt_get_qualifier_name (parser, name);
   if (owner_name)
     {
       owner = db_find_user (owner_name);
@@ -10821,7 +10962,7 @@ pt_check_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       else if (au_is_dba_group_member (Au_user) == false && ws_is_same_object (owner, Au_user) == false)
 	{
-	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SYNONYM_NOT_OWNER,
+	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY,
 		      "CREATE PROCEDURE/FUNCTION");
 	  return;
 	}
@@ -10960,6 +11101,7 @@ pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node)
 		    }
 		  else
 		    {
+		      pt_report_no_memory (parser, node);
 		      return;
 		    }
 
@@ -10969,6 +11111,11 @@ pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node)
 		      free_node = free_node->next;
 
 		      continue;
+		    }
+		  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      pt_report_no_memory (parser, node);	/* the class can exist */
+		      return;
 		    }
 		}
 
@@ -11089,6 +11236,7 @@ pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node)
 		    }
 		  else
 		    {
+		      pt_report_no_memory (parser, node);
 		      return;
 		    }
 		}
@@ -11191,15 +11339,17 @@ pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node)
   PT_FLAT_SPEC_INFO info;
 
   bool is_for_spec = true;
+  bool is_package = false;
   PT_NODE *auth_cmd_list = node->info.grant.auth_cmd_list;
   const AU_SYSTEM_OBJECT *sys_obj = au_find_system_object (PT_GET_SYSTEM_OBJECT (node));
 
   while (auth_cmd_list)
     {
       PT_PRIV_TYPE pt_auth = auth_cmd_list->info.auth_cmd.auth_cmd;
-      if (pt_auth == PT_EXECUTE_PROCEDURE_PRIV)
+      if (pt_auth == PT_EXECUTE_PROCEDURE_PRIV || pt_auth == PT_EXECUTE_PACKAGE_PRIV)
 	{
 	  is_for_spec = false;
+	  is_package = (pt_auth == PT_EXECUTE_PACKAGE_PRIV);
 	  break;
 	}
 
@@ -11237,17 +11387,38 @@ pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node)
       if (node->info.grant.grant_option == PT_GRANT_OPTION)
 	{
 	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_AU_GRANT_OPTION_NOT_ALLOWED,
+		      is_package ? MSGCAT_GET_GLOSSARY_MSG (MSGCAT_GLOSSARY_PACKAGE) :
 		      MSGCAT_GET_GLOSSARY_MSG (MSGCAT_GLOSSARY_PROCEDURE));
 	}
 
-      /* check spec_list (procedures/functions) exists */
+      /* check spec_list (procedures/functions or packages) exists */
       for (PT_NODE * procs = node->info.grant.spec_list; procs != NULL; procs = procs->next)
 	{
 	  // [TODO] Resovle user schema name, built-in package name
-	  const char *proc_name = procs->info.name.original;
-	  if (jsp_is_exist_stored_procedure (proc_name) == false)
+	  const char *obj_name = procs->info.name.original;
+	  bool exists;
+	  if (is_package)
 	    {
-	      PT_ERRORmf (parser, procs, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SP_NOT_EXIST, proc_name);
+	      exists = (jsp_is_existing_package (obj_name) != 0);
+	    }
+	  else
+	    {
+	      /* a package routine is granted only through its package */
+	      MOP sp_mop;
+	      int err = jsp_find_standalone_routine (obj_name, (node->node_type == PT_GRANT) ? "GRANT" : "REVOKE",
+						     &sp_mop);
+	      if (err != NO_ERROR && err != ER_SP_NOT_EXIST)
+		{
+		  PT_ERRORc (parser, procs, er_msg ());
+		  break;
+		}
+	      er_clear ();
+	      exists = (err == NO_ERROR);
+	    }
+	  if (!exists)
+	    {
+	      PT_ERRORmf (parser, procs, MSGCAT_SET_PARSER_SEMANTIC,
+			  is_package ? MSGCAT_SEMANTIC_PKG_NOT_EXIST : MSGCAT_SEMANTIC_SP_NOT_EXIST, obj_name);
 	      break;
 	    }
 	}
@@ -11299,7 +11470,7 @@ pt_check_method (PARSER_CONTEXT * parser, PT_NODE * node)
   target = node->info.method_call.on_call_target;
   if (target == NULL)
     {
-      if (jsp_is_exist_stored_procedure (node->info.method_call.method_name->info.name.original))
+      if (jsp_is_existing_stored_procedure (node->info.method_call.method_name->info.name.original))
 	{
 	  return;
 	}
@@ -11428,6 +11599,7 @@ pt_check_truncate (PARSER_CONTEXT * parser, PT_NODE * node)
 		}
 	      else
 		{
+		  pt_report_no_memory (parser, node);
 		  return;
 		}
 	    }
@@ -11616,7 +11788,7 @@ pt_check_one_server_owner (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * ow
   db_make_object (&owner_val, owner);
   if (au_is_server_authorized_user (&owner_val) == false)
     {
-      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SYNONYM_NOT_OWNER, statement);
+      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY, statement);
       return false;
     }
 
@@ -11724,6 +11896,7 @@ pt_check_update_stats (PARSER_CONTEXT * parser, PT_NODE * node)
 	    }
 	  else
 	    {
+	      pt_report_no_memory (parser, node);
 	      return;
 	    }
 	}
@@ -12562,6 +12735,11 @@ pt_check_json_table_node (PARSER_CONTEXT * parser, PT_NODE * node)
 	    }
 
 	  TP_DOMAIN *domain = pt_xasl_node_to_domain (parser, col);
+	  if (domain == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      return error_code;
+	    }
 	  TP_DOMAIN_STATUS status_cast =
 	    tp_value_cast (col_info.on_empty.m_default_value, col_info.on_empty.m_default_value, domain, false);
 	  if (status_cast != DOMAIN_COMPATIBLE)
@@ -12584,6 +12762,11 @@ pt_check_json_table_node (PARSER_CONTEXT * parser, PT_NODE * node)
 	    }
 
 	  TP_DOMAIN *domain = pt_xasl_node_to_domain (parser, col);
+	  if (domain == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      return error_code;
+	    }
 	  TP_DOMAIN_STATUS status_cast =
 	    tp_value_cast (col_info.on_error.m_default_value, col_info.on_error.m_default_value, domain, false);
 	  if (status_cast != DOMAIN_COMPATIBLE)
@@ -15311,7 +15494,6 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 	{
 	  /* the text of a static SQL is taken before type checking and view translation transform the tree */
 	  pt_collect_static_sql_edits (parser, node);
-	  pt_keep_static_sql_tree (parser, node);
 	}
 
       if (!pt_has_error (parser))
@@ -15651,6 +15833,10 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 
     case PT_CREATE_STORED_PROCEDURE:
       pt_check_create_stored_procedure (parser, node);
+      break;
+
+    case PT_CREATE_PACKAGE:
+      pt_check_create_package (parser, node);
       break;
 
     default:
