@@ -5931,11 +5931,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	  if (context->state == HS_REJECT_ALL)
 	    {
 	      context->key_sketch_partial = true;
-	      if (thread_is_on_trace (thread_p))
-		{
-		  xasl->groupby_stats.groupby_hash = context->state;
-		}
-	      return NO_ERROR;
+	      goto done;
 	    }
 	}
       if (context->slab == NULL)
@@ -6072,6 +6068,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 #endif
     }
 
+done:
   if (thread_is_on_trace (thread_p))
     {
       tsc_getticks (&end_tick);
