@@ -46,6 +46,9 @@
 #if defined (SERVER_MODE) && !defined (NDEBUG)
 #include "resource_tracker.hpp"
 #include "thread_manager.hpp"
+
+extern thread_local unsigned int db_on_server;	/* network_interface_sr.cpp */
+extern bool csc_bracket_is_active (void);	/* client_session_context.cpp */
 #endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -371,10 +374,17 @@ area_alloc_blockset (AREA * area)
  *
  * Note: Only what is made while the thread works on its own heap: what outlives a request (a plan clone, a cached
  *       partition or result) is made on heap 0, an arena or a query context. A domain is forgotten when it is cached.
+ *       The client half of a folded session is left out, as in db_private_alloc (): a class that a callback caches
+ *       belongs to the session's workspace and stays after the request that called back.
  */
 static void
 area_track (AREA * area, const void *ptr)
 {
+  if (!db_on_server && csc_bracket_is_active ())
+    {
+      return;
+    }
+
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
 
   if (thread_p == NULL || thread_p->private_heap_id == 0 || thread_p->private_heap_id != thread_p->own_heap_id)
