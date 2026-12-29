@@ -23102,6 +23102,10 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	    {
 	      goto analytic_exit_on_error;
 	    }
+
+	  /* the items of a_outptr_list_ex and a_scan_regu_list are paired by position below */
+	  assert (buildlist->a_outptr_list_ex->valptr_cnt == buildlist->a_val_list->val_cnt);
+
 	  /* CBRD-27583: the regu list reads the list the initial outlist writes, before the window list copies the
 	   * value list's domains; the functions over the operands it reads then type their own columns */
 	  pt_set_list_position_domains (buildlist->a_regu_list, buildlist->a_val_list, NULL,
