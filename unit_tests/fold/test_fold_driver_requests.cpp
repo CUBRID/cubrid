@@ -36,7 +36,7 @@ namespace
 
   enum
   {
-    END_TRAN = 1, PREPARE = 2, EXECUTE = 3, FETCH = 8, SCHEMA_INFO = 9, COLLECTION = 18, EXECUTE_BATCH = 20, CURSOR_UPDATE = 22,
+    END_TRAN = 1, PREPARE = 2, EXECUTE = 3, FETCH = 8, SCHEMA_INFO = 9, OID_PUT = 11, OID_CMD = 17, COLLECTION = 18, EXECUTE_BATCH = 20, CURSOR_UPDATE = 22,
     GET_GENERATED_KEYS = 34, LOBFILE_NEW = 35, LOBFILE_WRITE = 36, LOBFILE_READ = 37, PREPARE_AND_EXECUTE = 41
   };
 
@@ -210,6 +210,42 @@ TEST_F (FoldDriverRequests, RowOfAViewFollowsItsCheckOption)
   ASSERT_EQ (d.commit (), 0);
   const auto rows = R ().csql ({"-l", "-c", "select group_concat (cast (a as varchar) || b order by 1) as r from vr"}, "");
   EXPECT_NE (rows.output.find ("'20other,9new'"), std::string::npos) << rows.output;
+}
+
+// A request that ends with an error leaves no change in the transaction, as a statement: not the columns before the one
+// that failed, and not the row when an action after the change failed.
+TEST_F (FoldDriverRequests, AnErrorLeavesNoChange)
+{
+  const int INCLUDE_OID = 0x01, UPDATABLE = 0x02, OID_DROP = 1, TYPE_CHAR = 2;
+  const auto made = R ().csql ({"-c", "create table ev (a int primary key, b int) dont_reuse_oid; "
+				"insert into ev values (1, 10), (2, 20); create table evk (k int primary key); insert into evk values (1); "
+				"create trigger ev_u after update on ev if new.b = 7 execute insert into evk values (1); "
+				"create trigger ev_d after delete on ev execute insert into evk values (1)"}, "");
+  ASSERT_EQ (made.status, 0) << made.output;
+  driver d;
+  int h;
+  ASSERT_EQ (d.run ("select a, b from ev order by a", &h, INCLUDE_OID | UPDATABLE), 2);
+  ASSERT_EQ (d.request (FETCH, arg_int (h) + arg_int (1) + arg_int (1) + arg_byte (0) + arg_int (0)), 0);
+  ASSERT_GE (d.reply.size (), 20u);
+  const std::string oid = arg (d.reply.substr (12, 8));
+  const auto unchanged = [&d] (const std::string &what)
+  {
+    ASSERT_EQ (d.commit (), 0) << what;
+    const auto rows = R ().csql ({"-l", "-c", "select group_concat (a || ':' || b order by 1) as r from ev"}, "");
+    EXPECT_NE (rows.output.find ("'1:10,2:20'"), std::string::npos) << what << rows.output;
+  };
+  const auto column = [] (const std::string &name, const std::string &value)
+  {
+    return name + arg_byte (TYPE_CHAR) + arg_str (value);
+  };
+  EXPECT_LT (d.request (CURSOR_UPDATE, arg_int (h) + arg_int (1) + column (arg_int (2), "11") + column (arg_int (1), "2")), 0);
+  unchanged ("the second column of the cursor has a key that exists");
+  EXPECT_LT (d.request (CURSOR_UPDATE, arg_int (h) + arg_int (1) + column (arg_int (2), "7")), 0);
+  unchanged ("the action after the update of the cursor failed");
+  EXPECT_LT (d.request (OID_PUT, oid + column (arg_str ("b"), "7")), 0);
+  unchanged ("the action after the update by OID failed");
+  EXPECT_LT (d.request (OID_CMD, arg_byte (OID_DROP) + oid), 0);
+  unchanged ("the action after the drop by OID failed");
 }
 
 TEST_F (FoldDriverRequests, OnlyAnInsertHasGeneratedKeys)

@@ -1644,7 +1644,15 @@ fn_oid (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO *
 	  ERROR_INFO_SET (CAS_ER_OBJECT, CAS_ERROR_INDICATOR);
 	  goto fn_oid_error;
 	}
-      err_code = db_drop (obj);
+      err_code = ux_change_begin ();
+      if (err_code == NO_ERROR)
+	{
+	  err_code = db_drop (obj);
+	  if (err_code < 0)
+	    {
+	      ux_change_undo (err_code);
+	    }
+	}
     }
   else if (cmd == CCI_OID_IS_INSTANCE)
     {

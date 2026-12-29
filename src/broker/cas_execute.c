@@ -101,6 +101,8 @@
 #define strlen(s1)  ((int) strlen(s1))
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
 
+#define CHANGE_SAVEPOINT_NAME "cHANGEoFrEQUEST"
+
 #define QUERY_BUFFER_MAX                4096
 
 #define FK_INFO_SORT_BY_PKTABLE_NAME	1
@@ -4293,6 +4295,31 @@ cursor_error:
 }
 
 /*
+ * ux_change_begin () - before a request changes objects without a statement of the driver
+ *   return: error code
+ *
+ * Note: such a request leaves nothing when it ends with an error, as a statement: not its first columns, and not the
+ *	 row that a check option, a constraint or the action of a trigger refuses after it is written.
+ */
+int
+ux_change_begin (void)
+{
+  return tran_system_savepoint (CHANGE_SAVEPOINT_NAME);
+}
+
+/* the request ended with an error: take its changes back. the error of the request stays */
+void
+ux_change_undo (int error)
+{
+  if (error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      er_stack_push ();
+      (void) tran_abort_upto_system_savepoint (CHANGE_SAVEPOINT_NAME);
+      er_stack_pop ();
+    }
+}
+
+/*
  * update_view_row () - set columns of a row that is read through a view, in one statement
  *   return: error code
  *   obj(in): the row, an object of the view
@@ -4301,7 +4328,7 @@ cursor_error:
  *
  * Note: a statement evaluates the WITH CHECK OPTION of the view over the whole new row, which db_put () does not. The
  *	 right on the view is what an update of its rows needs, so the execution does not ask for one on its table.
- *	 The check option is evaluated after the row is written, so a refused row goes back to the savepoint.
+ *	 The check option is evaluated after the row is written: the caller takes a refused row back.
  */
 static int
 update_view_row (DB_OBJECT * obj, const std::vector < std::string > &names, const std::vector < DB_VALUE * >&values)
@@ -4310,7 +4337,6 @@ update_view_row (DB_OBJECT * obj, const std::vector < std::string > &names, cons
   std::vector < DB_VALUE > binds (values.size () + 1);
   DB_QUERY_RESULT *result = NULL;
   DB_SESSION *session;
-  const char *savepoint_name = "ViewRowUpdate";
   int error, stmt_id, save;
 
   error = db_check_authorization (db_get_class (obj), DB_AUTH_UPDATE);
@@ -4333,12 +4359,6 @@ update_view_row (DB_OBJECT * obj, const std::vector < std::string > &names, cons
       binds[i + 1].need_clear = false;
     }
 
-  error = tran_system_savepoint (savepoint_name);
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-
   AU_SAVE_AND_DISABLE (save);
   session = db_open_buffer (sql.c_str ());
   if (session == NULL)
@@ -4358,12 +4378,6 @@ update_view_row (DB_OBJECT * obj, const std::vector < std::string > &names, cons
     {
       db_query_end (result);
     }
-  if (error < 0 && error != ER_LK_UNILATERALLY_ABORTED)
-    {
-      er_stack_push ();
-      (void) tran_abort_upto_system_savepoint (savepoint_name);
-      er_stack_pop ();
-    }
 
   return error < 0 ? error : NO_ERROR;
 }
@@ -4381,7 +4395,7 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
   DB_OBJECT *obj_p = NULL;
   char desired_type;
   char *attr_name;
-  bool is_view_row;
+  bool is_view_row, changing = false;
   std::vector < std::string > view_names;
   std::vector < DB_VALUE * >view_values;
 
@@ -4421,6 +4435,14 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
     }
   obj_p = db_get_object (&oid_val);
   is_view_row = db_is_vclass (db_get_class (obj_p)) > 0;
+
+  err_code = ux_change_begin ();
+  if (err_code < 0)
+    {
+      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+      goto cursor_update_error;
+    }
+  changing = true;
 
   argc -= 2;
   argv += 2;
@@ -4512,6 +4534,10 @@ for (DB_VALUE * value:view_values)
 
   return 0;
 cursor_update_error:
+  if (changing)
+    {
+      ux_change_undo (err_info.err_number);
+    }
   NET_BUF_ERR_SET (net_buf);
   errors_in_transaction++;
   if (attr_val)
@@ -4794,6 +4820,7 @@ ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf)
   char attr_type;
   DB_VALUE *attr_val = NULL;
   DB_OTMPL *otmpl;
+  bool changing = false;
 
   net_arg_get_dbobject (&obj, argv[0]);
   err_code = ux_check_object (obj, net_buf);
@@ -4846,6 +4873,15 @@ ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf)
       FREE_MEM (attr_val);
     }
 
+  err_code = ux_change_begin ();
+  if (err_code < 0)
+    {
+      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+      dbt_abort_object (otmpl);
+      goto oid_put_error;
+    }
+  changing = true;
+
   obj = dbt_finish_object (otmpl);
   if (obj == NULL)
     {
@@ -4859,6 +4895,10 @@ ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf)
   return 0;
 
 oid_put_error:
+  if (changing)
+    {
+      ux_change_undo (err_info.err_number);
+    }
   NET_BUF_ERR_SET (net_buf);
   errors_in_transaction++;
   obj = NULL;
