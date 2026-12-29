@@ -5881,11 +5881,26 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
       assert (false);
     }
 
+#if !defined (NDEBUG)
+  bool was_prepared = LOG_ISTRAN_2PC_PREPARE (tdes);
+#endif /* !NDEBUG */
+
   tdes->state = TRAN_UNACTIVE_WILL_COMMIT;
   /* undo_nxlsa is no longer required here and must be reset, in case checkpoint takes a snapshot of this transaction
    * during TRAN_UNACTIVE_WILL_COMMIT phase.
    */
   LSA_SET_NULL (&tdes->undo_nxlsa);
+
+#if !defined (NDEBUG)
+  if (was_prepared)
+    {
+      /* past the 30 s a DBLink coordinator waits for the answer to its decision (DBLINK_DECISION_WAIT_MSEC): the
+       * branch is no longer prepared, and a crash now brings it back prepared */
+      int hold_seconds = 60;
+
+      (void) FI_TEST_ARG (thread_p, FI_TEST_DBLINK_2PC_COMMIT_PREPARED_HOLD, &hold_seconds, FI_INIT_STATE);
+    }
+#endif /* !NDEBUG */
 
   /* destroy all transaction's remaining temporary files */
   file_tempcache_drop_tran_temp_files (thread_p);

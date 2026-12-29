@@ -4007,9 +4007,9 @@ xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid
 	}
       if (state == TRAN_UNACTIVE_ABORTED || state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
 	{
-	  /* The branch ended, but rolled back instead (xtran_server_commit () aborts when a DBLink connection of the
-	   * branch failed). Keep what it did as the heuristic record, so that a commit of the coordinator for it is
-	   * still refused, and report the failure to killtran. */
+	  /* The branch ended, but rolled back instead. xtran_server_commit () no longer does that for a prepared branch
+	   * whose DBLink connection failed to end, but keep what the branch did as the heuristic record anyway, so that
+	   * a commit of the coordinator for it is still refused, and report the failure to killtran. */
 	  if (target_has_xid)
 	    {
 	      log_2pc_drop_heuristic (&target_xid, tdes->tran_index);
@@ -4044,14 +4044,65 @@ xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid
 }
 
 /*
+ * log_2pc_is_branch_ending - Does a transaction with the XID still go towards its end?
+ *
+ * return: true if a transaction other than the one of the caller has the XID and is not active
+ *
+ *   xid(in): XID of the branch
+ *
+ * Note: a branch leaves the list of prepared transactions (log_2pc_recovery_prepared ()) as soon as it starts to
+ *       commit or to roll back, long before its end is durable: the commit log record is waited for after the state
+ *       is TRAN_UNACTIVE_COMMITTED (log_change_tran_as_completed ()), and a rollback undoes the changes after the
+ *       state is TRAN_UNACTIVE_ABORTED (log_abort_local ()). A crash until then brings the branch back prepared.
+ *       The XID stays with the transaction until its end is complete: logtb_clear_tdes () clears it, together with
+ *       the state, once the transaction gets a new transaction id (log_complete ()). So a transaction that still
+ *       has the XID and is not active is a branch that has not ended yet: being prepared, prepared after the list
+ *       was taken, or committing or rolling back.
+ */
+static bool
+log_2pc_is_branch_ending (THREAD_ENTRY * thread_p, const XID * xid)
+{
+  LOG_TDES *tdes;
+  XID tdes_xid;
+  int my_tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  bool is_ending = false;
+  int i;
+
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+  /* gtrinfo of other transactions is read under its lock */
+  log_2pc_gtrinfo_lock ();
+  for (i = 0; i < log_Gl.trantable.num_total_indices && !is_ending; i++)
+    {
+      tdes = log_Gl.trantable.all_tdes[i];
+      if (tdes == NULL || tdes->tran_index == my_tran_index || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX
+	  || tdes->trid == NULL_TRANID || tdes->gtrid == LOG_2PC_NULL_GTRID || tdes->state == TRAN_ACTIVE)
+	{
+	  continue;
+	}
+
+      is_ending = (log_2pc_get_xid (tdes->gtrinfo.info_data, tdes->gtrinfo.info_length, &tdes_xid)
+		   && log_2pc_is_same_xid (&tdes_xid, xid));
+    }
+  log_2pc_gtrinfo_unlock ();
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return is_ending;
+}
+
+/*
  * xlog_2pc_check_heuristic - Check the decision of a coordinator for a branch that is no longer prepared here
  *
- * return: NO_ERROR, or ER_LOG_2PC_HEURISTIC_MISMATCH
+ * return: NO_ERROR, ER_LOG_2PC_DECISION_IN_FLIGHT or ER_LOG_2PC_HEURISTIC_MISMATCH
  *
  *   xid(in): XID of the branch
  *   commit(in): the decision of the coordinator
  *
- * Note: the CAS calls it when no prepared branch has the XID of a decision (fn_xa_end_tran ()). Without a heuristic
+ * Note: the CAS calls it when no prepared branch has the XID of a decision (fn_xa_end_tran ()). A branch that has
+ *       not ended yet (log_2pc_is_branch_ending ()) is not past its decision: it comes back prepared after a crash,
+ *       and the coordinator must keep the decision for it. It is refused with ER_LOG_2PC_DECISION_IN_FLIGHT, which
+ *       the coordinator sends again later. That happens when the coordinator gave up waiting for the answer of the
+ *       request that carries the decision (DBLINK_DECISION_WAIT_MSEC) and sends it again on a new connection.
+ *       Without a heuristic
  *       decision for it the branch is past its decision, and the decision is taken as delivered, as before. With a
  *       heuristic decision that agrees, the decision is delivered and the record is no longer needed. One that
  *       disagrees is refused and the record kept: the coordinator keeps the decision and tries it again, which
@@ -4067,6 +4118,21 @@ xlog_2pc_check_heuristic (THREAD_ENTRY * thread_p, const XID * xid, bool commit)
   char heuristic_decision = 0;
   INT64 now = (INT64) time (NULL) * 1000;
   int first_agreeing = -1, i;
+
+  if (log_2pc_is_branch_ending (thread_p, xid))
+    {
+      int gtrid = LOG_2PC_NULL_GTRID, bqual = LOG_2PC_NULL_GTRID;
+
+      /* the XID of a DBLink participant is its gtrid and bqual (dblink_2pc_send_decision_one_participant ()) */
+      if (xid->gtrid_length == (long) sizeof (int) && xid->bqual_length == (long) sizeof (int))
+	{
+	  memcpy (&gtrid, xid->data, sizeof (int));
+	  memcpy (&bqual, xid->data + sizeof (int), sizeof (int));
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_DECISION_IN_FLIGHT, 3, log_2pc_decision_name (decision),
+	      gtrid, bqual);
+      return ER_LOG_2PC_DECISION_IN_FLIGHT;
+    }
 
   pthread_mutex_lock (&log_2pc_Heuristic_mutex);
 

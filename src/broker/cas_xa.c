@@ -271,8 +271,10 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
   if (gtrid < 0)
     {
       /* No prepared branch has the XID: the branch is past its decision, and the decision counts as delivered.
-       * Unless the DBA ended the branch the other way with cubrid killtran: then it is refused, and the coordinator
-       * keeps it until the DBA reconciles the data and forgets one of the two. */
+       * Unless the branch has not ended yet, as when the coordinator gave up waiting for the answer to this decision
+       * and sends it again while the branch still commits: then it is refused, and the coordinator sends it again
+       * later. Or unless the DBA ended the branch the other way with cubrid killtran: then it is refused, and the
+       * coordinator keeps it until the DBA reconciles the data and forgets one of the two. */
       err_code = db_2pc_check_heuristic_decision ((void *) &xid, sizeof (XID), tran_type == CCI_TRAN_COMMIT);
       if (err_code < 0)
 	{

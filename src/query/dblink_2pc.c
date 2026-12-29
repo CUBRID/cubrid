@@ -409,7 +409,10 @@ dblink_2pc_send_decision_one_participant (int gtrid, DBLINK_CONN_INFO * particip
     }
 
   /* A participant whose server does not answer must not hold the daemon, which has other decisions to deliver. The
-   * decision is sent again later: to a branch that did end meanwhile it is an unknown transaction, handled below. */
+   * decision is sent again later: to a branch that did end meanwhile it is an unknown transaction, handled below.
+   * A branch that still commits or rolls back is no longer prepared either, but it comes back prepared if its server
+   * crashes before the end is durable: the participant refuses the decision for it with ER_LOG_2PC_DECISION_IN_FLIGHT
+   * (xlog_2pc_check_heuristic ()), so that it is kept and sent again. */
   (void) cci_set_answer_deadline (conn_handle, DBLINK_DECISION_WAIT_MSEC);
   err = cci_xa_end_tran (conn_handle, &xid, type, &err_buf);
   /* cci_disconnect resets the error buffer it is given, so give it its own: err_buf
