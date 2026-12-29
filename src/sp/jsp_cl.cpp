@@ -531,7 +531,7 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 	  PT_ERRORc (parser, node, er_msg ());
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
-      /* A missing procedure or EXECUTE privilege is reported when the statement runs. */
+      /* A missing procedure is reported when the statement runs. */
       er_clear ();
       return NO_ERROR;
     }
@@ -539,12 +539,12 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
   int save;
   AU_SAVE_AND_DISABLE (save);
 
-  if (jsp_check_execute_authorization (mop_p) != NO_ERROR)
-    {
-      er_clear ();
-      AU_RESTORE (save);
-      return NO_ERROR;
-    }
+  /* Read the dirty version, as the execution does. The statement's snapshot is built before
+   * the wait for the lock on the procedure row, so it may not see what the other transaction
+   * committed. An argument row it does not see is marked deleted in the workspace. The
+   * execution then fails on it. */
+  LC_FETCH_VERSION_TYPE read_fetch_instance_version = TM_TRAN_READ_FETCH_VERSION ();
+  db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
 
   /* If the catalog cannot be read, the check is skipped and the statement fails when it runs. */
   int error = NO_ERROR;
@@ -577,15 +577,7 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 	    }
 
 	  MOP param_mop = db_get_object (&param_val);
-
-	  /* Read the dirty version, as the execution does. The statement's snapshot is built before
-	   * the wait for the lock on the procedure row, so it may not see a new argument row. A row
-	   * it does not see is marked deleted in the workspace. The execution then fails on it. */
-	  LC_FETCH_VERSION_TYPE read_fetch_instance_version = TM_TRAN_READ_FETCH_VERSION ();
-	  db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
 	  bool read_ok = (param_mop != NULL && db_get (param_mop, SP_ARG_ATTR_MODE, &mode_val) == NO_ERROR);
-	  db_set_read_fetch_instance_version (read_fetch_instance_version);
-
 	  db_value_clear (&param_val);
 	  if (!read_ok)
 	    {
@@ -607,6 +599,15 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 	  else if (PT_IS_HOSTVAR (arg) || PT_IS_PARAMETER (arg))
 	    {
 	      continue;
+	    }
+
+	  /* The EXECUTE privilege only decides whether to show this error. It is not checked for
+	   * a valid call. Reading it locks the grants of the user until the transaction ends. */
+	  if (jsp_check_execute_authorization (mop_p) != NO_ERROR)
+	    {
+	      /* A missing EXECUTE privilege is reported when the statement runs. */
+	      er_clear ();
+	      break;
 	    }
 
 	  /* Show the unique name from the catalog, as jsp_check_out_param_in_query does. */
@@ -643,6 +644,7 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 	}
     }
 
+  db_set_read_fetch_instance_version (read_fetch_instance_version);
   AU_RESTORE (save);
   return error;
 }
@@ -931,6 +933,7 @@ jsp_get_call_params (PARSER_CONTEXT *parser, PT_NODE *node, DB_TYPE &return_type
   DB_SET *param_set;
   int save, num_args = 0, i;
   bool readable = false;
+  LC_FETCH_VERSION_TYPE read_fetch_instance_version;
   const char *name = jsp_pl_call_name (parser, node);
 
   params.clear ();
@@ -945,6 +948,11 @@ jsp_get_call_params (PARSER_CONTEXT *parser, PT_NODE *node, DB_TYPE &return_type
 
   AU_SAVE_AND_DISABLE (save);
   er_stack_push ();
+
+  /* Read the dirty version, for the same reason as jsp_check_out_args_of_call (). The EXECUTE
+   * privilege stays in the cache, and the execution uses it. */
+  read_fetch_instance_version = TM_TRAN_READ_FETCH_VERSION ();
+  db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
 
   mop_p = jsp_find_stored_procedure (name);
   if (mop_p == NULL || jsp_check_execute_authorization (mop_p) != NO_ERROR
@@ -1011,6 +1019,7 @@ jsp_get_call_params (PARSER_CONTEXT *parser, PT_NODE *node, DB_TYPE &return_type
 end:
   pr_clear_value (&elem);
   pr_clear_value (&args);
+  db_set_read_fetch_instance_version (read_fetch_instance_version);
   er_stack_pop ();
   AU_RESTORE (save);
 
