@@ -22,6 +22,10 @@
 #ifndef _COMPRESSOR_HPP_
 #define _COMPRESSOR_HPP_
 
+#if !defined (WINDOWS)
+/* LZ4_compress_fast_extState_fastReset (), which the static library has and the DLL of Windows does not export */
+#define LZ4_STATIC_LINKING_ONLY
+#endif
 #include "lz4.h"
 #include "error_manager.h"
 
@@ -91,17 +95,20 @@ namespace cubcompress
 	return 0;
       }
 
-    /* A block that is decoded alone, from a state that is not cleared: LZ4_resetStream_fast () drops the block
-     * compressed before and keeps the hash table, whose entries the next block cannot reach.
-     * LZ4_compress_fast_extState () clears the whole state on every call, and after a small input it leaves a table
-     * of a kind that makes LZ4_resetStream_fast () clear it once more. */
+#if defined (WINDOWS)
     LZ4_resetStream_fast (ctx);
 
-    compressed_size = LZ4_compress_fast_continue (ctx, src, dst, src_size, dst_capacity, accel);
+    compressed_size = LZ4_compress_fast_extState (ctx, src, dst, src_size, dst_capacity, accel);
+#else
+    /* LZ4_compress_fast_extState () clears the whole state (16 KB) on every call, which costs more than compressing
+     * a small block such as a log record. This one keeps the hash table while the entries of the earlier blocks
+     * cannot be taken for those of this block, and clears it otherwise. The compressed bytes are the same. */
+    compressed_size = LZ4_compress_fast_extState_fastReset (ctx, src, dst, src_size, dst_capacity, accel);
+#endif
     if (compressed_size <= 0)
       {
 	/* failed to compress */
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, "failed to compress with LZ4_compress_fast_continue");
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, "failed to compress with LZ4_compress_fast_extState");
       }
     return compressed_size;
   }
