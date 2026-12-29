@@ -1947,8 +1947,6 @@ mq_remove_select_list_for_inline_view (PARSER_CONTEXT * parser, PT_NODE * statem
   PT_NODE *tmp_query = NULL;
 
   assert (PT_IS_SELECT (statement));
-  /* static SQL does not remove the select list when compiled (see mq_is_removable_select_list ()) */
-  assert (!parser->flag.is_parsing_static_sql);
   if (derived_spec == NULL || !PT_SPEC_IS_DERIVED (derived_spec))
     {
       PT_INTERNAL_ERROR (parser, "remove select list");
@@ -3101,15 +3099,6 @@ static PUSHABLE_TYPE
 mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery)
 {
   CHECK_PUSHABLE_INFO cpi;
-
-  /* PL/CSQL static SQL: the tree is not executed but printed as the rewritten query, which is compiled again at run
-   * time and has its select list removed there. Removing it here only breaks the printed text: an aggregate removed
-   * from the select list of an aggregate query without GROUP BY (e.g. "select 1 from t" for "select 1, count(*) from
-   * t" returns a row per row of t), and the constant select list printed as the attribute list "spec (1)". */
-  if (parser->flag.is_parsing_static_sql)
-    {
-      return NON_PUSHABLE;
-    }
 
   /* NO_MERGE and QUERY_CACHE hint check */
   if (subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
@@ -7450,11 +7439,6 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
       /* check for dblink's function term */
       if (in_spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE)
 	{
-	  if (parser->flag.is_parsing_static_sql)
-	    {
-	      continue;
-	    }
-
 	  if (!mq_is_dblink_pushable_term (parser, term))
 	    {
 	      continue;
@@ -7759,19 +7743,6 @@ mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement,
   else
     {
       spec->info.spec.as_attr_list = parser_copy_tree_list (parser, new_query->info.query.q.select.list);
-      if (parser->flag.is_parsing_static_sql)
-	{
-	  /* as_attr_list entries are bare column-name declarations for the derived table's exposed
-	   * interface (printed as "spec (col1, col2)"); an "AS alias" is never valid there, but
-	   * select.list items copied above may carry one over from how the outer query referenced
-	   * this spec (e.g. "A.col1 AS out1") -- discard it so it can't leak into the printed spec.
-	   * scoped to static SQL: rewritten_query is the only printer that turns on PT_PRINT_ALIAS
-	   * for this kind of spec, so elsewhere this alias_print is already harmless. */
-	  for (col = spec->info.spec.as_attr_list; col != NULL; col = col->next)
-	    {
-	      col->alias_print = NULL;
-	    }
-	}
     }
   spec->info.spec.derived_table_type = PT_IS_SUBQUERY;
   spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_FROM_VCLASS);
@@ -8610,12 +8581,6 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
   bool is_removable_expr = true, has_analytic;
   int i, j, pos, num_attrs;
 
-  /* static SQL does not remove the select list when compiled (see mq_is_removable_select_list ()) */
-  if (parser->flag.is_parsing_static_sql)
-    {
-      return;
-    }
-
   info.cte = cte;
   info.specs = NULL;
   info.referenced_attrs = NULL;
@@ -9133,6 +9098,8 @@ mq_translate_select (PARSER_CONTEXT * parser, PT_NODE * select_statement)
       /* we can't process analytics and aggregates in the same statement; we must build a subquery for the aggregation
        * and keep the parent statement for the analytics */
       mq_rewrite_aggregate_as_derived (parser, select_statement);
+      /* LIMIT was left for the analytic functions of the parent statement */
+      pt_rewrite_select_limit (parser, select_statement);
       mq_reset_ids_in_statement (parser, select_statement);
 
       /* the USING INDEX clause moved to the derived table, where mq_translate_local () does not look for it */
@@ -12987,15 +12954,9 @@ mq_reset_spec_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int 
 
 	  if (select != NULL && select->node_type == PT_SELECT)
 	    {
-	      PT_NODE *assignments = node->info.insert.odku_assignments;
-
-	      spec = select->info.query.q.select.from;
-	      for (; spec; spec = spec->next)
+	      for (spec = select->info.query.q.select.from; spec; spec = spec->next)
 		{
-		  for (; assignments; assignments = assignments->next)
-		    {
-		      parser_walk_tree (parser, assignments, mq_reset_all_ids, spec, NULL, NULL);
-		    }
+		  parser_walk_tree (parser, node->info.insert.odku_assignments, mq_reset_all_ids, spec, NULL, NULL);
 		}
 	    }
 	}
@@ -16240,14 +16201,6 @@ mq_lambda_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *co
 #if 0
 		  result->info.name.original = node->info.name.original;
 #endif /* 0 */
-		  if (parser->flag.is_parsing_static_sql)
-		    {
-		      /* discard tree's own alias: result may end up nested inside another expr
-		       * (e.g. a function arg), where re-printing tree's alias breaks the SQL text.
-		       * scoped to static SQL: rewritten_query is the only printer affected by this,
-		       * elsewhere the substituted alias_print is already harmless. */
-		      result->alias_print = node->alias_print;
-		    }
 		}
 
 	      /* we may have just copied a whole query, if so, reset its id's */
@@ -20464,9 +20417,8 @@ mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
   MQ_SHARE_INFO info;
   PT_NODE *next;
 
-  if (statement == NULL || !PT_IS_QUERY (statement) || pt_has_error (parser) || parser->flag.is_parsing_static_sql)
+  if (statement == NULL || !PT_IS_QUERY (statement) || pt_has_error (parser))
     {
-      /* a static SQL of PL/CSQL is compiled again from its print, where it would read columns of other references */
       return;
     }
   if (PT_IS_SELECT (statement)

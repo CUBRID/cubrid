@@ -75,6 +75,17 @@ inline void *operator new[] (size_t size, const char *file, const int line) noex
   return cub_alloc (size, file, line);
 }
 
+/* called when the constructor of a new object throws */
+inline void operator delete (void *ptr, const char *, const int) noexcept
+{
+  ::operator delete (ptr);
+}
+
+inline void operator delete[] (void *ptr, const char *, const int) noexcept
+{
+  ::operator delete[] (ptr);
+}
+
 /* The blocks above are released by the global operator delete, which is replaced in memory_wrapper.cpp
  * together with the global operator new. */
 

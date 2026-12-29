@@ -59,6 +59,9 @@ struct binary_heap;
 #endif // SERVER_MODE || SA_MODE
 
 #define UNPACK_SCALE 3		// Assumed memory ratio when unpacking stream to XASL
+/* A buffer of the unpacking is not larger, stx_alloc_struct () takes the next when it is used up: a long stream mostly
+ * holds long constants, which unpack into few structures. Below the size of a block that may be refused. */
+#define UNPACK_BUFFER_MAX ((size_t) 1000 * 1024)
 
 struct xasl_node;
 typedef struct xasl_node XASL_NODE;
@@ -1047,7 +1050,8 @@ typedef enum
 								 * run: see qexec_spec_is_for_update (). */
   ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x1 << 8,	/* an index scan reads its heap rows in file order, through a bitmap
 						 * of the rows the index found (CBRD-28032) */
-  ACCESS_SPEC_FLAG_SHARED_VIEW_READER = 0x1 << 9	/* reads the result of its share group's producer (CBRD-27351) */
+  ACCESS_SPEC_FLAG_SHARED_VIEW_READER = 0x1 << 9,	/* reads the result of its share group's producer (CBRD-27351) */
+  ACCESS_SPEC_FLAG_ONE_KEY = 0x1 << 10	/* looks up one key of a unique index: a row at most, whatever the values */
 } ACCESS_SPEC_FLAG;
 
 #define ACCESS_SPEC_IS_FLAGED(spec, f)		((ACCESS_SPEC_FLAGS(spec) & (int) (f)) != 0)
