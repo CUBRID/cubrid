@@ -300,6 +300,7 @@ extern int orc_superclasses_from_record (RECDES * record, int *array_size, OID *
 extern OR_CLASSREP **or_get_all_representation (RECDES * record, bool do_indexes, int *count);
 
 extern int or_replace_rep_id (RECDES * record, int repid);
+extern int or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue);
 
 extern int or_mvcc_get_header (RECDES * record, MVCC_REC_HEADER * mvcc_rec_header);
 extern int or_mvcc_set_header (RECDES * record, MVCC_REC_HEADER * mvcc_rec_header);
