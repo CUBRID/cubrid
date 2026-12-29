@@ -63,6 +63,7 @@ extern "C"
   extern PT_HINT parser_hint_table[];
 
   extern int pt_nextchar (void);
+  extern void parser_yyinput_init_single_mode (void);
   extern char *pt_makename (const char *name);
   extern void pt_fix_left_parens (void);
 

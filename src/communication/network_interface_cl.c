@@ -6077,7 +6077,7 @@ stats_get_statistics_from_server (OID * classoid, unsigned int timestamp, int *l
   char *ptr;
   OR_ALIGNED_BUF (OR_OID_SIZE + OR_INT_SIZE) a_request;
   char *request;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply;
 
   assert (stats_buffer != NULL);
@@ -6094,19 +6094,25 @@ stats_get_statistics_from_server (OID * classoid, unsigned int timestamp, int *l
 			 OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &area, length_ptr);
   if (!req_error)
     {
-      or_unpack_int (reply, length_ptr);
+      ptr = or_unpack_int (reply, length_ptr);
+      or_unpack_int (ptr, &req_error);
       *stats_buffer = area;
     }
 
   return req_error;
 #else /* CS_MODE */
+  int error = NO_ERROR;
   THREAD_ENTRY *thread_p = enter_server ();
 
   *stats_buffer = xstats_get_statistics_from_server (thread_p, classoid, timestamp, length_ptr);
+  if (*stats_buffer == NULL && *length_ptr < 0)
+    {
+      error = (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+    }
 
   exit_server (*thread_p);
 
-  return NO_ERROR;
+  return error;
 #endif /* !CS_MODE */
 }
 
@@ -13057,7 +13063,7 @@ flashback_get_loginfo (int trid, char *user, OID * classlist, int num_class, LOG
 }
 
 int
-plcsql_transfer_file (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COMPILE_RESPONSE & compile_response)
+plcsql_compile (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COMPILE_RESPONSE & compile_response)
 {
   int req_error = NO_ERROR;
 #if defined(CS_MODE)
@@ -13072,7 +13078,7 @@ plcsql_transfer_file (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COM
 
   OR_ALIGNED_BUF (3 * OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  req_error = net_client_request_method_callback (NET_SERVER_PLCSQL_TRANSFER_FILE, eb.get_ptr (),
+  req_error = net_client_request_method_callback (NET_SERVER_PLCSQL_COMPILE, eb.get_ptr (),
 						  (int) packer.get_current_size (),
 						  reply, OR_ALIGNED_BUF_SIZE (a_reply), &data_reply, &data_reply_size);
   if (req_error != NO_ERROR)
