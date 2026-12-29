@@ -169,6 +169,10 @@ static PT_NODE *pt_lambda_node (PARSER_CONTEXT * parser, PT_NODE * tree_or_name,
 static PT_NODE *pt_lambda_node_pre (PARSER_CONTEXT * parser, PT_NODE * tree_or_name, void *void_arg,
 				    int *continue_walk);
 static PT_NODE *pt_find_id_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *continue_walk);
+static bool pt_copy_string_member (PARSER_CONTEXT * parser, const char **str);
+static bool pt_copy_varchar_member (PARSER_CONTEXT * parser, PARSER_VARCHAR ** str);
+static bool pt_is_db_value_on_literal (const PT_NODE * value);
+static bool pt_copy_members_of_other_parser (PARSER_CONTEXT * parser, PT_NODE * new_node);
 static PT_NODE *copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, int *continue_walk);
 static PT_NODE *copy_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * new_node, void *arg, int *continue_walk);
 static PT_NODE *free_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -994,6 +998,186 @@ pt_find_id_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *c
 }
 
 /*
+ * pt_copy_string_member () - replace a string of another parser with a copy that this parser owns
+ *   return: false if there is no memory
+ *   parser(in):
+ *   str(in/out): may be NULL
+ */
+static bool
+pt_copy_string_member (PARSER_CONTEXT * parser, const char **str)
+{
+  if (*str == NULL)
+    {
+      return true;
+    }
+
+  *str = pt_append_string (parser, NULL, *str);
+  return *str != NULL;
+}
+
+/*
+ * pt_copy_varchar_member () - replace a PARSER_VARCHAR of another parser with a copy that this parser owns
+ *   return: false if there is no memory
+ *   parser(in):
+ *   str(in/out): may be NULL
+ */
+static bool
+pt_copy_varchar_member (PARSER_CONTEXT * parser, PARSER_VARCHAR ** str)
+{
+  if (*str == NULL)
+    {
+      return true;
+    }
+
+  *str = pt_append_bytes (parser, NULL, (const char *) (*str)->bytes, (*str)->length);
+  return *str != NULL;
+}
+
+/*
+ * pt_is_db_value_on_literal () - does the db_value of a string constant point to the characters of its data_value
+ *   return:
+ *   value(in): PT_VALUE
+ */
+static bool
+pt_is_db_value_on_literal (const PT_NODE * value)
+{
+  const DB_VALUE *db_value = &value->info.value.db_value;
+
+  return (value->info.value.db_value_is_initialized && !value->info.value.db_value_is_in_workspace
+	  && !DB_IS_NULL (db_value) && TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (db_value))
+	  && value->info.value.data_value.str != NULL
+	  && db_value->data.ch.medium.buf == (const char *) value->info.value.data_value.str->bytes);
+}
+
+/*
+ * pt_copy_members_of_other_parser () - give a node copied from another parser its own copy of what the tree walk of
+ *                                      parser_copy_tree () does not copy
+ *   return: false if there is no memory
+ *   parser(in):
+ *   new_node(in/out): a bitwise copy of a node of another parser
+ *
+ * Note: The strings of a node are in the memory of its parser, and the other parser may be freed first: the parser of
+ *	 a view definition is freed at the end of each transaction (sm_transaction_boundary ()), while a prepared
+ *	 statement keeps the tree it copied from the view and compiles a plan from it again at a later execution.
+ *	 A pointer member added to a node must be copied here unless the walk copies it.
+ *	 sql_user_text is not copied: it points into the text given to the parser, which the parser does not own.
+ */
+static bool
+pt_copy_members_of_other_parser (PARSER_CONTEXT * parser, PT_NODE * new_node)
+{
+  PT_NODE *list;
+  PT_TYPE_ENUM value_type;
+  bool is_on_literal;
+
+  if (!pt_copy_string_member (parser, &new_node->alias_print)
+      || !pt_copy_varchar_member (parser, &new_node->expr_before_const_folding))
+    {
+      return false;
+    }
+
+  switch (new_node->node_type)
+    {
+    case PT_NAME:
+      return (pt_copy_string_member (parser, &new_node->info.name.original)
+	      && pt_copy_string_member (parser, &new_node->info.name.resolved));
+
+    case PT_VALUE:
+      if (!pt_copy_string_member (parser, &new_node->info.value.text))
+	{
+	  return false;
+	}
+      /* a constant folded from an expression takes the type of the expression, while data_value is of the type of the
+       * value (pt_fold_const_expr ()) */
+      value_type = new_node->type_enum;
+      if (new_node->info.value.db_value_is_initialized && !DB_IS_NULL (&new_node->info.value.db_value))
+	{
+	  value_type = pt_db_to_type_enum (DB_VALUE_DOMAIN_TYPE (&new_node->info.value.db_value));
+	}
+      switch (value_type)
+	{
+	case PT_TYPE_NUMERIC:
+	case PT_TYPE_CHAR:
+	case PT_TYPE_VARCHAR:
+	case PT_TYPE_BIT:
+	case PT_TYPE_VARBIT:
+	case PT_TYPE_DATE:
+	case PT_TYPE_TIME:
+	case PT_TYPE_TIMESTAMP:
+	case PT_TYPE_TIMESTAMPTZ:
+	case PT_TYPE_TIMESTAMPLTZ:
+	case PT_TYPE_DATETIME:
+	case PT_TYPE_DATETIMETZ:
+	case PT_TYPE_DATETIMELTZ:
+	case PT_TYPE_JSON:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
+	  is_on_literal = pt_is_db_value_on_literal (new_node);
+	  if (!pt_copy_varchar_member (parser, &new_node->info.value.data_value.str))
+	    {
+	      return false;
+	    }
+	  if (is_on_literal)
+	    {
+	      new_node->info.value.db_value.data.ch.medium.buf = (char *) new_node->info.value.data_value.str->bytes;
+	    }
+	  return true;
+	case PT_TYPE_ENUMERATION:
+	  return pt_copy_varchar_member (parser, &new_node->info.value.data_value.enumeration.str_val);
+	default:
+	  return true;
+	}
+
+    case PT_HOST_VAR:
+      return (pt_copy_string_member (parser, &new_node->info.host_var.str)
+	      && pt_copy_string_member (parser, &new_node->info.host_var.label));
+
+    case PT_DATA_TYPE:
+      return pt_copy_varchar_member (parser, &new_node->info.data_type.json_schema);
+
+    case PT_FUNCTION:
+      return pt_copy_string_member (parser, &new_node->info.function.generic_name);
+
+    case PT_METHOD_CALL:
+      if (!PT_IS_METHOD (new_node))
+	{
+	  /* the walk visits the name of a method only, not that of a stored procedure or function */
+	  list = new_node->info.method_call.method_name;
+	  new_node->info.method_call.method_name = parser_copy_tree (parser, list);
+	  if (list != NULL && new_node->info.method_call.method_name == NULL)
+	    {
+	      return false;
+	    }
+	}
+      return pt_copy_string_member (parser, (const char **) &new_node->info.method_call.auth_name);
+
+    case PT_JSON_TABLE_NODE:
+      return pt_copy_string_member (parser, (const char **) &new_node->info.json_table_node_info.path);
+
+    case PT_JSON_TABLE_COLUMN:
+      return pt_copy_string_member (parser, (const char **) &new_node->info.json_table_column_info.path);
+
+    case PT_DBLINK_TABLE:
+      return (pt_copy_varchar_member (parser, &new_node->info.dblink_table.rewritten)
+	      && pt_copy_string_member (parser, (const char **) &new_node->info.dblink_table.remote_table_name));
+
+    case PT_CTE:
+      /* the walk visits the two queries of a CTE only */
+      list = new_node->info.cte.name;
+      new_node->info.cte.name = parser_copy_tree (parser, list);
+      if (list != NULL && new_node->info.cte.name == NULL)
+	{
+	  return false;
+	}
+      list = new_node->info.cte.as_attr_list;
+      new_node->info.cte.as_attr_list = parser_copy_tree_list (parser, list);
+      return list == NULL || new_node->info.cte.as_attr_list != NULL;
+
+    default:
+      return true;
+    }
+}
+
+/*
  * copy_node_in_tree_pre () - copies exactly a node passed to it, and returns
  * 	a pointer to the copy. It is eligible for a walk "pre" function
  *   return:
@@ -1007,6 +1191,7 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
 {
   PT_NODE *new_node;
   PT_TREE_COPY_INFO *tree_copy_info = (PT_TREE_COPY_INFO *) arg;
+  bool is_from_other_parser;
 
   new_node = parser_new_node (parser, old_node->node_type);
   if (new_node == NULL)
@@ -1083,26 +1268,18 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
       XASL_ID_COPY (new_node->xasl_id, old_node->xasl_id);
     }
 
-  /* if node is copied from another parser context, deepcopy string contents */
-  if (old_node->parser_id != parser->id)
+  is_from_other_parser = (old_node->parser_id != parser->id);
+  if (is_from_other_parser && !pt_copy_members_of_other_parser (parser, new_node))
     {
-      if (new_node->node_type == PT_NAME)
-	{
-	  new_node->info.name.original = pt_append_string (parser, NULL, old_node->info.name.original);
-	  new_node->info.name.resolved = pt_append_string (parser, NULL, old_node->info.name.resolved);
-	}
-      else if (new_node->node_type == PT_VALUE)
-	{
-	  if (new_node->info.value.text)
-	    {
-	      new_node->info.value.text = pt_append_string (parser, NULL, old_node->info.value.text);
-	    }
-	}
+      PT_INTERNAL_ERROR (parser, "allocate new node");
+      return NULL;
     }
 
-  /* if we are operating in a context of db_values, copy it too */
-  if (new_node->node_type == PT_VALUE && new_node->info.value.db_value_is_in_workspace
-      && new_node->info.value.db_value_is_initialized)
+  /* if we are operating in a context of db_values, copy it too. The value of a string constant stays out of the
+   * workspace: it points to the characters that the copy has in the memory of its parser, and is freed with them */
+  if (new_node->node_type == PT_VALUE && new_node->info.value.db_value_is_initialized
+      && (new_node->info.value.db_value_is_in_workspace
+	  || (is_from_other_parser && !pt_is_db_value_on_literal (new_node))))
     {
       if (db_value_clone (&old_node->info.value.db_value, &new_node->info.value.db_value) < 0)
 	{
@@ -14681,6 +14858,7 @@ pt_apply_insert (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.insert.internal_stmts, arg);
   PT_APPLY_WALK (parser, p->info.insert.waitsecs_hint, arg);
   PT_APPLY_WALK (parser, p->info.insert.odku_assignments, arg);
+  PT_APPLY_WALK (parser, p->info.insert.odku_source_refs, arg);
   PT_APPLY_WALK (parser, p->info.insert.odku_non_null_attrs, arg);
   PT_APPLY_WALK (parser, p->info.insert.non_null_attrs, arg);
   PT_APPLY_WALK (parser, p->info.insert.default_values, arg);

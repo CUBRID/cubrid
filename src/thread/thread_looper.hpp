@@ -39,6 +39,7 @@ namespace cubthread
   // definitions
   typedef std::chrono::system_clock::duration delta_time;
   typedef std::function<void (bool &, delta_time &)> period_function;
+  typedef std::function<bool (void)> work_function;
 
   // for increasing period pattern
   const std::size_t MAX_LOOPER_PERIODS = 3;
@@ -91,7 +92,9 @@ namespace cubthread
       looper (const looper &other);
 
       // loop and wait based on value provided by setup_period_function
-      looper (const period_function &setup_period_function);
+      // has_work, when given, is asked again right before the sleep: a request made after setup_period_function decided to
+      // sleep is not lost (see waiter)
+      looper (const period_function &setup_period_function, const work_function &has_work = work_function ());
 
       // loop and wait for a fixed period of time
       looper (const delta_time &fixed_period);
@@ -149,6 +152,7 @@ namespace cubthread
       std::atomic<bool> m_was_woken_up;         // when true, waiter was woken up before timeout
 
       period_function m_setup_period;           // function used to refresh period on every run
+      work_function m_has_work;                 // when set and true, the sleep is skipped
 
       // a time point that represents the start of task execution
       // used by put_to_sleep function in order to sleep for difference between period interval and task execution time

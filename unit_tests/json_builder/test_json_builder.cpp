@@ -27,6 +27,12 @@
 #include <new>
 #include <string>
 
+/* the one function that json_builder.cpp takes from the engine; this test sets no error to clear */
+extern "C" void
+er_clear (void)
+{
+}
+
 /* the one function that db_rapidjson.hpp takes from the engine */
 void
 json_throw_no_memory (size_t)

@@ -1054,11 +1054,11 @@ static int qexec_oid_of_duplicate_key_update (THREAD_ENTRY * thread_p, HEAP_SCAN
 					      const HEAP_IDX_ELEMENTS_INFO * idx_info, int needs_pruning,
 					      PRUNING_CONTEXT * pcontext, OID * unique_oid, RECDES * unique_recdes,
 					      int op_type);
-static int qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, HFID * hfid, VAL_DESCR * vd,
-					       int op_type, HEAP_SCANCACHE * scan_cache,
-					       HEAP_CACHE_ATTRINFO * attr_info, HEAP_CACHE_ATTRINFO * index_attr_info,
-					       HEAP_IDX_ELEMENTS_INFO * idx_info, int pruning_type,
-					       PRUNING_CONTEXT * pcontext, int *force_count);
+static int qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, XASL_NODE * dptr_list,
+					       HFID * hfid, XASL_STATE * xasl_state, int op_type,
+					       HEAP_SCANCACHE * scan_cache, HEAP_CACHE_ATTRINFO * attr_info,
+					       HEAP_CACHE_ATTRINFO * index_attr_info, HEAP_IDX_ELEMENTS_INFO * idx_info,
+					       int pruning_type, PRUNING_CONTEXT * pcontext, int *force_count);
 static int qexec_execute_do_stmt (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 
 static int query_multi_range_opt_check_set_sort_col (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
@@ -3233,8 +3233,6 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 	  int i;
 	  UPDATE_ASSIGNMENT *assignment = NULL;
 
-	  pg_cnt += qexec_clear_pred (thread_p, xasl, xasl->proc.insert.odku->cons_pred, is_final, false);
-
 	  for (i = 0; i < xasl->proc.insert.odku->num_assigns; i++)
 	    {
 	      assignment = &(xasl->proc.insert.odku->assignments[i]);
@@ -3557,7 +3555,9 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
   qexec_final_close_dblink_specs (xasl);
 
   /* clear the body node */
-  /* not clear aptr nodes has px_executor; it will be cleared by other threads. */
+  /* An aptr with a px_executor that ran as a job is not cleared here: the thread of the job cleared it. Having a
+   * px_executor is not enough: when this block has none (e.g. a single aptr) the aptr ran inline on this thread, and
+   * what it allocated from the private heap of this thread must be freed here, not by the main thread later. */
   if (xasl->aptr_list)
     {
       for (XASL_NODE * aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
@@ -3567,7 +3567,7 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
 	      XASL_SET_FLAG (aptr, decache_clone_flag);
 	      pg_cnt += qexec_clear_xasl_for_parallel_aptr (thread_p, aptr, is_final);
 	    }
-	  else if (aptr->px_executor == NULL || aptr->type == HASHBUILD_PROC)
+	  else if (aptr->px_executor == NULL || !aptr->is_px_job)
 	    {
 	      XASL_SET_FLAG (aptr, decache_clone_flag);
 	      pg_cnt += qexec_clear_xasl_for_parallel_aptr (thread_p, aptr, is_final);
@@ -3913,8 +3913,6 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
 	{
 	  int i;
 	  UPDATE_ASSIGNMENT *assignment = NULL;
-
-	  pg_cnt += qexec_clear_pred (thread_p, xasl, xasl->proc.insert.odku->cons_pred, is_final, true);
 
 	  for (i = 0; i < xasl->proc.insert.odku->num_assigns; i++)
 	    {
@@ -23566,8 +23564,9 @@ error_exit:
  *   return: NO_ERROR or ER_code
  *   thread_p(in) :
  *   odku(in) : on duplicate key update clause info
+ *   dptr_list(in) : subqueries of the assignments that read the row of the source
  *   hfid(in) : class HFID
- *   vd(in) : values descriptor
+ *   xasl_state(in) : XASL state
  *   op_type(in): operation type
  *   scan_cache(in): scan cache
  *   attr_info(in): attribute cache info
@@ -23579,14 +23578,15 @@ error_exit:
  *                     always be 1 on success and 0 on error
  */
 static int
-qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, HFID * hfid, VAL_DESCR * vd, int op_type,
-				    HEAP_SCANCACHE * scan_cache, HEAP_CACHE_ATTRINFO * attr_info,
-				    HEAP_CACHE_ATTRINFO * index_attr_info, HEAP_IDX_ELEMENTS_INFO * idx_info,
-				    int pruning_type, PRUNING_CONTEXT * pcontext, int *force_count)
+qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, XASL_NODE * dptr_list, HFID * hfid,
+				    XASL_STATE * xasl_state, int op_type, HEAP_SCANCACHE * scan_cache,
+				    HEAP_CACHE_ATTRINFO * attr_info, HEAP_CACHE_ATTRINFO * index_attr_info,
+				    HEAP_IDX_ELEMENTS_INFO * idx_info, int pruning_type, PRUNING_CONTEXT * pcontext,
+				    int *force_count)
 {
-  int satisfies_constraints;
   int assign_idx;
   UPDATE_ASSIGNMENT *assign;
+  HEAP_ATTRVALUE *value = NULL;
   RECDES rec_descriptor = { 0, -1, REC_HOME, NULL };
   DB_VALUE *val = NULL;
   REPL_INFO_TYPE repl_info = REPL_INFO_TYPE_RBR_NORMAL;
@@ -23638,24 +23638,11 @@ qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, H
 
   need_clear = true;
 
-  /* evaluate constraint predicate */
-  satisfies_constraints = V_UNKNOWN;
-  if (odku->cons_pred != NULL)
+  /* evaluate dptr list */
+  if (qexec_execute_dptr_list (thread_p, dptr_list, xasl_state, false) != NO_ERROR)
     {
-      satisfies_constraints = eval_pred (thread_p, odku->cons_pred, vd, NULL);
-      if (satisfies_constraints == V_ERROR)
-	{
-	  ASSERT_ERROR_AND_SET (error);
-	  goto exit_on_error;
-	}
-
-      if (satisfies_constraints != V_TRUE)
-	{
-	  /* currently there are only NOT NULL constraints */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NULL_CONSTRAINT_VIOLATION, 0);
-	  error = ER_NULL_CONSTRAINT_VIOLATION;
-	  goto exit_on_error;
-	}
+      ASSERT_ERROR_AND_SET (error);
+      goto exit_on_error;
     }
 
   /* set values for object */
@@ -23676,7 +23663,7 @@ qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, H
       else
 	{
 	  assert_release (assign->regu_var != NULL);
-	  error = fetch_peek_dbval (thread_p, assign->regu_var, vd, NULL, NULL, NULL, &val);
+	  error = fetch_peek_dbval (thread_p, assign->regu_var, &xasl_state->vd, NULL, NULL, NULL, &val);
 	  if (error != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
@@ -23690,6 +23677,16 @@ qexec_execute_duplicate_key_update (THREAD_ENTRY * thread_p, ODKU_INFO * odku, H
 	      ASSERT_ERROR ();
 	      goto exit_on_error;
 	    }
+	}
+
+      /* check NOT NULL on the value just set, not on the old value of the row */
+      value = heap_attrvalue_locate (odku->attr_ids[assign_idx], attr_info);
+      if (value != NULL && value->last_attrepr != NULL && value->last_attrepr->is_notnull
+	  && DB_IS_NULL (&value->dbvalue))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NULL_CONSTRAINT_VIOLATION, 0);
+	  error = ER_NULL_CONSTRAINT_VIOLATION;
+	  goto exit_on_error;
 	}
     }
 
@@ -24810,6 +24807,27 @@ qexec_execute_remote_merge_source (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
 }
 
 /*
+ * qexec_set_insert_value () - put a value of a VALUES row in the value list that the constraint predicate reads
+ *   return: true on success, false on failure
+ *   dest(in/out): value of the list, which may hold the one of the row before
+ *   src(in): the value, which the caller keeps until the row is inserted
+ *
+ * Note: the record is made from src itself, so a string is not copied for the predicate: dest points to it.
+ */
+static bool
+qexec_set_insert_value (DB_VALUE * dest, const DB_VALUE * src)
+{
+  const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (src);
+
+  if (dest == src || !TP_IS_CHAR_BIT_TYPE (type))
+    {
+      return qdata_copy_db_value (dest, src);
+    }
+  (void) pr_clear_value (dest);
+  return pr_type_from_id (type)->setval (dest, src, false) == NO_ERROR;
+}
+
+/*
  * qexec_execute_insert () -
  *   return: NO_ERROR or ER_code
  *   xasl(in)   : XASL Tree block
@@ -24943,7 +24961,8 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
       /* initialize the pruning context here */
       pcontext = &context;
       partition_init_pruning_context (pcontext);
-      error = partition_load_pruning_context (thread_p, &insert->class_oid, insert->pruning_type, pcontext);
+      error =
+	partition_load_pruning_context_of_locked_class (thread_p, &insert->class_oid, insert->pruning_type, pcontext);
       if (error != NO_ERROR)
 	{
 	  GOTO_EXIT_ON_ERROR;
@@ -25226,9 +25245,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 		{
 		  force_count = 0;
 		  error =
-		    qexec_execute_duplicate_key_update (thread_p, insert->odku, &insert->class_hfid, &xasl_state->vd,
-							scan_cache_op_type, &scan_cache, &attr_info, &index_attr_info,
-							&idx_info, insert->pruning_type, pcontext, &force_count);
+		    qexec_execute_duplicate_key_update (thread_p, insert->odku, xasl->dptr_list, &insert->class_hfid,
+							xasl_state, scan_cache_op_type, &scan_cache, &attr_info,
+							&index_attr_info, &idx_info, insert->pruning_type, pcontext,
+							&force_count);
 		  if (error != NO_ERROR)
 		    {
 		      GOTO_EXIT_ON_ERROR;
@@ -25349,7 +25369,7 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
-	      if (!qdata_copy_db_value (vallist->val, valp))
+	      if (!qexec_set_insert_value (vallist->val, valp))
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
@@ -25440,9 +25460,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	  if (odku_assignments && insert->has_uniques)
 	    {
 	      error =
-		qexec_execute_duplicate_key_update (thread_p, insert->odku, &insert->class_hfid, &xasl_state->vd,
-						    scan_cache_op_type, &scan_cache, &attr_info, &index_attr_info,
-						    &idx_info, insert->pruning_type, pcontext, &force_count);
+		qexec_execute_duplicate_key_update (thread_p, insert->odku, xasl->dptr_list, &insert->class_hfid,
+						    xasl_state, scan_cache_op_type, &scan_cache, &attr_info,
+						    &index_attr_info, &idx_info, insert->pruning_type, pcontext,
+						    &force_count);
 	      if (error != NO_ERROR)
 		{
 		  GOTO_EXIT_ON_ERROR;
@@ -27977,6 +27998,65 @@ end:
 }
 
 /*
+ * qexec_mark_written_only_columns () - find the string columns of a scan that a block only writes to its list file
+ *   xasl(in/out): the block, before its scan is opened; REGU_VARIABLE_WRITTEN_ONLY is set or cleared
+ *
+ * Note: Such a column is written in the compressed form it is stored in, so its scan does not decompress it. Every
+ *	 reader of the value has to be known for that. The block taken here has one scan and an output list of plain
+ *	 columns and constants, and none of the parts that look at the values of a row before or beside the list file.
+ *	 A column that the scan's own terms read is not in cls_regu_list_rest.
+ */
+static void
+qexec_mark_written_only_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+  REGU_VARIABLE_LIST col, out;
+  bool plain;
+
+  if (xasl->type != BUILDLIST_PROC || spec == NULL || spec->type != TARGET_CLASS
+      || (spec->access != ACCESS_METHOD_SEQUENTIAL && spec->access != ACCESS_METHOD_INDEX))
+    {
+      return;
+    }
+
+  plain = (spec->next == NULL && xasl->merge_spec == NULL && !qexec_spec_is_for_update (thread_p, spec)
+	   && xasl->scan_ptr == NULL && xasl->dptr_list == NULL && xasl->bptr_list == NULL && xasl->fptr_list == NULL
+	   && xasl->connect_by_ptr == NULL && xasl->during_join_pred == NULL && xasl->after_join_pred == NULL
+	   && xasl->if_pred == NULL && xasl->instnum_pred == NULL && xasl->ordbynum_pred == NULL
+	   && xasl->orderby_limit == NULL && xasl->topn_items == NULL && xasl->after_iscan_list == NULL
+	   && xasl->ordby_post_outptr_list == NULL && xasl->option == Q_ALL && !xasl->is_single_tuple
+	   && xasl->selected_upd_list == NULL && xasl->scan_op_type == S_SELECT && xasl->upd_del_class_cnt == 0
+	   && !XASL_IS_FLAGED (xasl, XASL_LINK_TO_REGU_VARIABLE) && xasl->proc.buildlist.groupby_list == NULL
+	   && !xasl->proc.buildlist.g_hash_eligible && xasl->proc.buildlist.gby_skip_state == NULL
+	   && xasl->proc.buildlist.a_eval_list == NULL && xasl->outptr_list != NULL);
+
+  for (out = plain ? xasl->outptr_list->valptrp : NULL; out != NULL && plain; out = out->next)
+    {
+      plain = ((out->value.type == TYPE_CONSTANT || out->value.type == TYPE_DBVAL || out->value.type == TYPE_POS_VALUE)
+	       && out->value.xasl == NULL
+	       && !REGU_VARIABLE_IS_FLAGED (&out->value, REGU_VARIABLE_APPLY_COLLATION | REGU_VARIABLE_UPD_INS_LIST
+					    | REGU_VARIABLE_STRICT_TYPE_CAST));
+    }
+
+  for (col = spec->s.cls_node.cls_regu_list_rest; col != NULL; col = col->next)
+    {
+      REGU_VARIABLE_CLEAR_FLAG (&col->value, REGU_VARIABLE_WRITTEN_ONLY);
+      if (!plain || col->value.type != TYPE_ATTR_ID || col->value.vfetch_to == NULL)
+	{
+	  continue;
+	}
+      for (out = xasl->outptr_list->valptrp; out != NULL; out = out->next)
+	{
+	  if (out->value.type == TYPE_CONSTANT && out->value.value.dbvalptr == col->value.vfetch_to)
+	    {
+	      REGU_VARIABLE_SET_FLAG (&col->value, REGU_VARIABLE_WRITTEN_ONLY);
+	      break;
+	    }
+	}
+    }
+}
+
+/*
  * qexec_execute_mainblock_internal () -
  *   return: NO_ERROR, or ER_code
  *   xasl(in)   : XASL Tree pointer
@@ -28512,7 +28592,8 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		      if (xasl->px_executor && !XASL_IS_FLAGED (xptr2, XASL_NO_PARALLEL_SUBQUERY)
 			  && xptr2->type != HASHBUILD_PROC)
 			{
-			  if (!xasl->px_executor->add_job (thread_p, xptr2, xasl_state))
+			  xptr2->is_px_job = xasl->px_executor->add_job (thread_p, xptr2, xasl_state);
+			  if (!xptr2->is_px_job)
 			    {
 			      if (qexec_execute_mainblock (thread_p, xptr2, xasl_state, NULL) != NO_ERROR)
 				{
@@ -28619,6 +28700,8 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		}
 	    }
 	}
+
+      qexec_mark_written_only_columns (thread_p, xasl);
 
       /* start main block iterations */
       if (qexec_start_mainblock_iterations (thread_p, xasl, xasl_state) != NO_ERROR)
@@ -29455,6 +29538,14 @@ exit_on_error:
     {
       qmgr_set_query_error (thread_p, xasl_state->query_id);
     }
+#if !defined(WINDOWS)
+  if (xasl->px_executor != NULL)
+    {
+      /* run_jobs () did not wait for the jobs of this block. A clear of this block (one run inline is cleared with
+       * its aptrs) must not reach a subquery a worker still runs. */
+      xasl->px_executor->end_jobs_on_error (thread_p);
+    }
+#endif
 #endif
 
   if (selupd_transient_scope)
@@ -39651,13 +39742,18 @@ qexec_clear_func_pred (THREAD_ENTRY * thread_p, func_pred * fpr)
  * return : cleared count or error code
  * thread_p (in) :
  * expr (in) :
+ * dealloc_dbvalues (in) : clear the constants too, for an expression that is not used again
  */
 int
-qexec_clear_partition_expression (THREAD_ENTRY * thread_p, regu_variable_node * expr)
+qexec_clear_partition_expression (THREAD_ENTRY * thread_p, regu_variable_node * expr, bool dealloc_dbvalues)
 {
   XASL_NODE xasl_node;
 
   memset (&xasl_node, 0, sizeof (XASL_NODE));
+  if (dealloc_dbvalues)
+    {
+      XASL_SET_FLAG (&xasl_node, XASL_DECACHE_CLONE);
+    }
   qexec_clear_regu_var (thread_p, &xasl_node, expr, true, false);
 
   return NO_ERROR;
@@ -41285,8 +41381,8 @@ qexec_create_internal_classes (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INFO * quer
 	  /* set partition information here */
 	  class_->needs_pruning = query_class->needs_pruning;
 	  error =
-	    partition_load_pruning_context (thread_p, &query_class->class_oid[0], class_->needs_pruning,
-					    &class_->context);
+	    partition_load_pruning_context_of_locked_class (thread_p, &query_class->class_oid[0], class_->needs_pruning,
+							    &class_->context);
 	  if (error != NO_ERROR)
 	    {
 	      goto exit_on_error;
@@ -41923,7 +42019,9 @@ qexec_init_agg_hierarchy_helpers (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * sp
       goto error_return;
     }
 
-  error = partition_load_pruning_context (thread_p, &ACCESS_SPEC_CLS_OID (spec), spec->pruning_type, &context);
+  error =
+    partition_load_pruning_context_of_locked_class (thread_p, &ACCESS_SPEC_CLS_OID (spec), spec->pruning_type,
+						    &context);
   if (error != NO_ERROR)
     {
       goto error_return;
