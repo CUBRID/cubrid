@@ -621,6 +621,11 @@ hm_session_free (T_SRV_HANDLE * srv_handle)
       db_close_session ((DB_SESSION *) (srv_handle->session));
     }
   srv_handle->session = NULL;
+  if (srv_handle->kept_session)
+    {
+      db_close_session ((DB_SESSION *) (srv_handle->kept_session));
+    }
+  srv_handle->kept_session = NULL;
 }
 
 void

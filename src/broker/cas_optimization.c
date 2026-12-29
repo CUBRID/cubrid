@@ -44,6 +44,11 @@ set_optimization_level (int level)
 void
 reset_optimization_level_as_saved (void)
 {
+  if (saved_Optimization_level == -1)
+    {
+      /* nothing raised it since the last reset: the level is the one set by the user */
+      return;
+    }
   if (CHK_OPTIMIZATION_LEVEL_VALID (saved_Optimization_level))
     {
       prm_set_integer_value (PRM_ID_OPTIMIZATION_LEVEL, saved_Optimization_level);
