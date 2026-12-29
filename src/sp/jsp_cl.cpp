@@ -3845,6 +3845,8 @@ jsp_create_package (PARSER_CONTEXT *parser, PT_NODE *statement)
   CHECK_MODIFICATION_ERROR ();
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
 
+  jsp_bump_sp_ddl_version ();
+
   // get unique_name, owner_name, and owner
   {
     unique_name = PT_NODE_PKG_NAME (statement);
@@ -4090,6 +4092,8 @@ jsp_alter_package (PARSER_CONTEXT *parser, PT_NODE *statement)
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
   assert (statement->info.pkg.recompile || statement->info.pkg.owner || statement->info.pkg.comment);
 
+  jsp_bump_sp_ddl_version ();
+
   unique_name = PT_NODE_PKG_NAME (statement);
   sm_downcase_name (unique_name, downcased, DB_MAX_IDENTIFIER_LENGTH + 1);
   unique_name = downcased;
@@ -4273,6 +4277,8 @@ jsp_drop_package (PARSER_CONTEXT *parser, PT_NODE *statement)
 
   CHECK_MODIFICATION_ERROR ();
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
+
+  jsp_bump_sp_ddl_version ();
 
   // validate all packages before setting a savepoint
   for (PT_NODE *name_node = statement->info.pkg.name; name_node != NULL; name_node = name_node->next)
