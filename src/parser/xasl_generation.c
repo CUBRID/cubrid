@@ -37457,6 +37457,7 @@ pt_set_orderby_for_sort_limit_plan (PARSER_CONTEXT * parser, PT_NODE * statement
       sort->info.sort_spec.expr = name;
       sort->info.sort_spec.pos_descr.pos_no = pos;
       sort->info.sort_spec.asc_or_desc = sort_spec->info.sort_spec.asc_or_desc;
+      sort->info.sort_spec.nulls_first_or_last = sort_spec->info.sort_spec.nulls_first_or_last;
 
       CAST_POINTER_TO_NODE (name);
       sort->info.sort_spec.pos_descr.dom = pt_xasl_node_to_domain (parser, name);
