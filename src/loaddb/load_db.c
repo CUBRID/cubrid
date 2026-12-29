@@ -125,7 +125,7 @@ static int ldr_find_pk_owner (MOP parent_mop, MOP &owner_mop);
 static std::string ldr_make_alias (const char *base, SM_CLASS *child, SM_CLASS *parent);
 static int ldr_make_fk_check (SM_CLASS *child, SM_CLASS_CONSTRAINT *fk, ldr_fk_check &check);
 static int ldr_fetch_loaded_table (const load_args &args, const std::string &class_name, SM_CLASS *&class_);
-static int ldr_has_fk (const load_args &args, const std::string &class_name, bool &has_fk);
+static int ldr_has_fk (const load_args &args, const std::string &class_name, bool &has_fk, std::string &table_name);
 static int ldr_collect_fk_checks (const load_args &args, const std::string &class_name,
 				  std::vector<ldr_fk_check> &checks);
 static int ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated);
@@ -2560,11 +2560,13 @@ ldr_fetch_loaded_table (const load_args &args, const std::string &class_name, SM
  *    args(in):
  *    class_name(in): the name of the class
  *    has_fk(out): false on an error
+ *    table_name(out): the name of the table, or of the whole table of a partition. class_name on an error
  */
 static int
-ldr_has_fk (const load_args &args, const std::string &class_name, bool &has_fk)
+ldr_has_fk (const load_args &args, const std::string &class_name, bool &has_fk, std::string &table_name)
 {
   has_fk = false;
+  table_name = class_name;
 
   SM_CLASS *class_ = NULL;
   const int error = ldr_fetch_loaded_table (args, class_name, class_);
@@ -2572,6 +2574,7 @@ ldr_has_fk (const load_args &args, const std::string &class_name, bool &has_fk)
     {
       return error;
     }
+  table_name = sm_ch_name ((MOBJ) class_);
 
   for (SM_CLASS_CONSTRAINT *cons = class_->constraints; cons != NULL && !has_fk; cons = cons->next)
     {
@@ -2746,7 +2749,7 @@ ldr_run_fk_check (const ldr_fk_check &check, bool &is_violated)
  *    args(in):
  *    loaded_classes(in): the names of the classes, which may repeat
  *    is_violated(out): set when a foreign key is violated and its error is not ignored by the error control file
- *    unchecked_classes(out): on an error, the classes whose check did not finish
+ *    unchecked_classes(out): on an error, the tables whose check did not finish
  *
  * Note: on an error, the caller must abort the transaction once it has printed the error.
  *
@@ -2790,7 +2793,7 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
    * that load the parent of each other would wait forever. Otherwise keep them for the index file, so that no other
    * transaction changes the tables between the load and the indexes. A class that cannot be looked at now counts as one
    * to check: the check below looks at it again, and waits for its lock or returns the error. */
-  std::vector<std::string> fk_classes;	/* each once */
+  std::vector<std::string> fk_classes;	/* each once, an unknown one as the data file names it */
   for (std::size_t i = 0; i < loaded_classes.size (); i++)
     {
       if (std::find (loaded_classes.begin (), loaded_classes.begin () + i, loaded_classes[i])
@@ -2800,14 +2803,16 @@ ldr_check_foreign_keys (const load_args &args, const std::vector<std::string> &l
 	}
 
       bool has_fk = false;
-      const bool is_unknown = (ldr_has_fk (args, loaded_classes[i], has_fk) != NO_ERROR);
+      std::string table_name;
+      const bool is_unknown = (ldr_has_fk (args, loaded_classes[i], has_fk, table_name) != NO_ERROR);
       if (is_unknown)
 	{
 	  er_clear ();
 	}
-      if (has_fk || is_unknown)
+      if ((has_fk || is_unknown)
+	  && std::find (fk_classes.begin (), fk_classes.end (), table_name) == fk_classes.end ())
 	{
-	  fk_classes.push_back (loaded_classes[i]);
+	  fk_classes.push_back (table_name);
 	}
     }
   if (!fk_classes.empty ())
@@ -2923,7 +2928,8 @@ ldr_report_unchecked_foreign_keys (const load_args &args, const std::vector<std:
   bool is_unchecked = false;
   for (std::size_t i = 0; i < loaded_classes.size () && !is_unchecked; i++)
     {
-      const int error = ldr_has_fk (args, loaded_classes[i], is_unchecked);
+      std::string table_name;
+      const int error = ldr_has_fk (args, loaded_classes[i], is_unchecked, table_name);
       if (error != NO_ERROR)
 	{
 	  /* The load may have failed because the database has no such class. On another error, such as a lock that was
