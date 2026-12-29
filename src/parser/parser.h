@@ -175,6 +175,8 @@ extern "C"
 
   extern void pt_report_to_ersys (const PARSER_CONTEXT * parser, const PT_ERROR_TYPE error_type);
 
+  extern void pt_report_recursion_limit (PARSER_CONTEXT * parser, PT_NODE * node);
+  extern void parser_end_glr_error (const char *msg);
   extern void pt_record_error (PARSER_CONTEXT * parser, int stmt_no, int line_no, int col_no, const char *msg,
 			       const char *context);
 

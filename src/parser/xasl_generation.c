@@ -1730,6 +1730,12 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
       argp = &dummy;
     }
 
+  if (unlikely (!porting_stack_has_room ()))
+    {
+      pt_report_recursion_limit (parser, node);
+      return NULL;
+    }
+
   if (node)
     {
       save_node = node;
@@ -11793,6 +11799,12 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
   PT_NODE *data_type = NULL;
   PT_NODE *save_node = NULL, *save_next = NULL;
   REGU_VARIABLE *r1 = NULL, *r2 = NULL, *r3 = NULL;
+
+  if (unlikely (!porting_stack_has_room ()))
+    {
+      pt_report_recursion_limit (parser, node);
+      return NULL;
+    }
 
   if (node == NULL)
     {

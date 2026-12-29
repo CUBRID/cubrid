@@ -33,10 +33,7 @@
 #include "system_parameter.h"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
-
-#if !defined (WINDOWS)
-#include <pthread.h>
-#endif
+#include "porting.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -401,38 +398,13 @@ stx_free_visited_ptrs (THREAD_ENTRY *thread_p, bool is_tree_built)
 bool
 xasl_stream_check_stack (void)
 {
-#if !defined (WINDOWS)
-  const size_t reserve = 512 * ONE_K;
-  static thread_local char *limit = NULL;
-  char here;
-
-  if (limit == NULL)
+  if (porting_stack_has_room ())
     {
-      pthread_attr_t attr;
-      void *addr = NULL;
-      size_t size = 0, guard = 0;
-
-      if (pthread_getattr_np (pthread_self (), &attr) != 0)
-	{
-	  return true;
-	}
-      (void) pthread_attr_getstack (&attr, &addr, &size);
-      (void) pthread_attr_getguardsize (&attr, &guard);
-      (void) pthread_attr_destroy (&attr);
-      if (addr == NULL || size < 2 * reserve)
-	{
-	  return true;
-	}
-      limit = (char *) addr + guard + reserve;
+      return true;
     }
-  if (&here < limit)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MAX_RECURSION_SQL_DEPTH, 1,
-	      prm_get_integer_value (PRM_ID_MAX_RECURSION_SQL_DEPTH));
-      return false;
-    }
-#endif /* !WINDOWS */
-  return true;
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MAX_RECURSION_SQL_DEPTH, 1,
+	  prm_get_integer_value (PRM_ID_MAX_RECURSION_SQL_DEPTH));
+  return false;
 }
 
 /*

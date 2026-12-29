@@ -584,6 +584,7 @@ namespace cubconn
 	      /* nothing of this connection outlives a detach here: the session may be yielded while it waits */
 	      registry_auto_ready ();
 	    }
+	  porting_stack_give_back ();
 	  fn_ret = cas_process_request (fd, &net_buf, &req_info, wake_fd);
 	  registry_set_fn_status (token, FN_STATUS_PROBE_DONE);
 	  /* as the CAS main loop: only the connection's first request is answered as out of a transaction
@@ -693,7 +694,7 @@ namespace cubconn
       "filter_ignore_init", "filter_ignore_errors", "tranlist_Sort_column", "tranlist_Sort_desc",
       "util_Sv_flashback_summary", "chksum_result_Table_name", "chksum_schema_Table_name",
       "chksum_result_Table_name_delimited", "chksum_schema_Table_name_delimited", "sql_log2_file",
-      "xasl_stream_check_stack()::limit",
+      "porting_Stack_end", "porting_Stack_deepest",
       /* cleared at the end of each run; the map keeps its bucket array */
       "internal_lob_unload_ahead",
       "cas_log_query_plan_file(int)::plan_file_name", "qr_conn_db", "qr_conn_user", "qr_hash_db_user",

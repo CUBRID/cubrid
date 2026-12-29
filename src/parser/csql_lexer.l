@@ -1812,7 +1812,11 @@ csql_yyerror_explicit (int line, int column)
 void
 csql_yyerror (const char *s)
 {
-   csql_yyerror_internal(s, -1, -1); 
+  csql_yyerror_internal (s, -1, -1);
+  if (s != NULL)
+    {
+      parser_end_glr_error (s);
+    }
 }
 
 static void

@@ -1077,6 +1077,8 @@ extern "C"
 {
 #endif
   extern int parse_int (int *ret_p, const char *str_p, int base);
+  extern bool porting_stack_has_room (void);
+  extern void porting_stack_give_back (void);
 #ifdef __cplusplus
 }
 #endif

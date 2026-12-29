@@ -51,8 +51,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <sys/resource.h>
@@ -1660,6 +1662,8 @@ namespace cubconn
 	      driver_session_thread_reset (entry_p);
 	    }
 
+	  porting_stack_give_back ();	/* of the last request */
+
 	  std::shared_ptr<session_start> next;
 	  try
 	    {
@@ -1687,6 +1691,50 @@ namespace cubconn
       pool->threads--;
     }
 
+    /* The parser and the walks of a statement go as deep as the statement: a statement that fits the 8 MB of the main
+     * thread of a process fits here too, below the frames and the thread-local data of a session. The default of a
+     * thread follows the limit of the server's process, and is 2 MB when that has none. */
+    static constexpr std::size_t SESSION_STACK_SIZE = 16 * ONE_M;
+
+    using session_thread_args = std::pair<std::shared_ptr<session_pool>, std::shared_ptr<session_start>>;
+
+    static void *
+    session_thread_main (void *arg)
+    {
+      std::unique_ptr<session_thread_args> args (static_cast<session_thread_args *> (arg));
+
+      session_thread_run (std::move (args->first), std::move (args->second));
+      return NULL;
+    }
+
+    /* a detached thread that runs session_thread_run (); throws when none can be had */
+    static void
+    session_thread_create (const std::shared_ptr<session_pool> &pool, const std::shared_ptr<session_start> &start)
+    {
+      std::unique_ptr<session_thread_args> args (new session_thread_args (pool, start));
+      std::size_t size = 0;
+      pthread_attr_t attr;
+      pthread_t thread;
+      int err = pthread_attr_init (&attr);
+
+      if (err != 0)
+	{
+	  throw std::system_error (err, std::generic_category ());
+	}
+      (void) pthread_attr_setdetachstate (&attr, PTHREAD_CREATE_DETACHED);
+      if (pthread_attr_getstacksize (&attr, &size) == 0 && size < SESSION_STACK_SIZE)
+	{
+	  (void) pthread_attr_setstacksize (&attr, SESSION_STACK_SIZE);
+	}
+      err = pthread_create (&thread, &attr, session_thread_main, args.get ());
+      (void) pthread_attr_destroy (&attr);
+      if (err != 0)
+	{
+	  throw std::system_error (err, std::generic_category ());
+	}
+      (void) args.release ();	/* the thread's */
+    }
+
     /* the thread of a new session: an idle one of the pool, else a new one; throws when none can be had */
     static std::shared_ptr<session_start>
     session_thread_take (manager &m)
@@ -1704,7 +1752,7 @@ namespace cubconn
       try
 	{
 	  std::shared_ptr<session_start> start = std::make_shared<session_start> ();
-	  std::thread (session_thread_run, m.pool, start).detach ();
+	  session_thread_create (m.pool, start);
 	  return start;
 	}
       catch (...)

@@ -1472,6 +1472,13 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
 
   assert (node != NULL);
 
+  if (unlikely (!porting_stack_has_room ()))
+    {
+      pt_report_recursion_limit (parser, node);
+      walk->continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
 enter:
   /* PT_STOP_WALK ends the walk: a node after it is not entered. Any other mode set at an earlier node was for that
    * node only, so this one is entered in PT_CONTINUE_WALK (CBRD-28372: a PT_LIST_WALK set at a subquery used to skip
@@ -3041,6 +3048,11 @@ pt_print_bytes (PARSER_CONTEXT * parser, const PT_NODE * node)
 
   if (!node)
     {
+      return NULL;
+    }
+  if (unlikely (!porting_stack_has_room ()))
+    {
+      pt_report_recursion_limit (parser, (PT_NODE *) node);
       return NULL;
     }
 

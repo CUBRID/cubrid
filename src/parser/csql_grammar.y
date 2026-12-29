@@ -131,6 +131,7 @@ static void pt_fill_sensitivity_label_component_container (PARSER_CONTEXT * pars
 
 #include "config.h"
 
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -544,19 +545,13 @@ pt_set_guarded_nesting_depth (PARSER_CONTEXT * parser, PT_NODE * node, int depth
     }
 }
 
-/* a set operation lies one level below the next, and the tree walkers, the XASL
- * stream and the executor go down one frame per level; the executor refuses a
- * chain deeper than max_recursion_sql_depth, so refuse it here with the same
- * error (pt_report_to_ersys () reports it), before a walker runs out of the
- * thread's stack */
-static void
-pt_set_set_op_depth (PARSER_CONTEXT * parser, PT_NODE * node)
+/* The error of a statement that is too deep: that of the executor (pt_report_to_ersys () reports it). */
+void
+pt_report_recursion_limit (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   const int limit = prm_get_integer_value (PRM_ID_MAX_RECURSION_SQL_DEPTH);
 
-  node->nesting_depth = 1 + pt_nesting_depth_max3 (node->info.query.q.union_.arg1, node->info.query.q.union_.arg2,
-						   NULL);
-  if (node->nesting_depth > limit && !pt_has_error (parser))
+  if (!pt_has_error (parser))
     {
       PT_ERRORmf (parser, node, MSGCAT_SET_ERROR, -ER_MAX_RECURSION_SQL_DEPTH, limit);
       if (pt_has_error (parser))
@@ -565,6 +560,67 @@ pt_set_set_op_depth (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
     }
 }
+
+/* a set operation lies one level below the next, and the tree walkers, the XASL
+ * stream and the executor go down one frame per level; the executor refuses a
+ * chain deeper than max_recursion_sql_depth, so refuse it here with the same
+ * error (pt_report_to_ersys () reports it), before a walker runs out of the
+ * thread's stack */
+static void
+pt_set_set_op_depth (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  node->nesting_depth = 1 + pt_nesting_depth_max3 (node->info.query.q.union_.arg1, node->info.query.q.union_.arg2,
+						   NULL);
+  if (node->nesting_depth > prm_get_integer_value (PRM_ID_MAX_RECURSION_SQL_DEPTH))
+    {
+      pt_report_recursion_limit (parser, node);
+    }
+}
+
+/* The GLR parser resolves what it put off by recursion, level by level of the statement, and destroys it the same way.
+ * It asserts its state on each level of the first: YYASSERT looks at the stack there, and ends the parse as if memory
+ * had run out. The grammar has no %destructor and no error rule, so a parse that ends by an error has nothing to
+ * destroy: the stack of the parser is empty before each jump. Nothing leaks: the nodes are the parser context's and go
+ * with it, and the generated parser frees its own stack at its end. */
+struct parser_glr_exit
+{
+  jmp_buf *jump;
+  size_t *size;			/* the number of the parser's stacks */
+};
+static CSQL_PARSER_TLS struct parser_glr_exit parser_glr = { NULL, NULL };
+
+static void
+parser_leave_glr (int val)
+{
+  *parser_glr.size = 0;
+  longjmp (*parser_glr.jump, val);
+}
+
+static int
+parser_check_glr_stack (void)
+{
+  if (parser_glr.jump != NULL && !porting_stack_has_room ())
+    {
+      pt_report_recursion_limit (this_parser, NULL);
+      parser_leave_glr (2);
+    }
+  return 1;
+}
+
+/* csql_yyerror () has recorded msg */
+void
+parser_end_glr_error (const char *msg)
+{
+  if (strcmp (msg, "syntax error") == 0 && parser_glr.jump != NULL)
+    {
+      parser_leave_glr (1);
+    }
+}
+
+#define YYJMP_BUF jmp_buf
+#define YYSETJMP(Env) (parser_glr.jump = &(Env), parser_glr.size = &yystack.yytops.yysize, setjmp (Env))
+#define YYLONGJMP(Env, Val) (yystackp->yytops.yysize = 0, longjmp (Env, Val))
+#define YYASSERT(Condition) ((void) (((Condition) || (abort (), 0)) && parser_check_glr_stack ()))
 
 #define push_msg(a) _push_msg(a, __LINE__)
 
@@ -25144,7 +25200,9 @@ parser_main (PARSER_CONTEXT * parser)
 #if YYDEBUG
   parser_init_yydebug ();
 #endif
+  struct parser_glr_exit glr_saved = parser_glr;
   rv = yyparse ();
+  parser_glr = glr_saved;
 
   // parser_main can be reentered while executing statements loaded by loaddb -s.
   // During the loaddb -s, the yybuffer_pos must not be currupted.
@@ -25268,7 +25326,9 @@ parse_one_statement (int state)
   g_original_buffer_len = 0;
 
   pt_initialize_hint(this_parser, pt_hint_table ());
+  struct parser_glr_exit glr_saved = parser_glr;
   rv = yyparse ();
+  parser_glr = glr_saved;
   pt_cleanup_hint (this_parser, pt_hint_table ());
 
   if (parser_statement_OK)
