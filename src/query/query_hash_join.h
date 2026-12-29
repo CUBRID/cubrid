@@ -37,6 +37,7 @@ typedef struct val_descr VAL_DESCR;
 typedef struct val_list_node VAL_LIST;
 typedef struct xasl_node XASL_NODE;
 struct xasl_state;
+struct rtmem_query_ctx;
 
 #define HJOIN_MIN_NUM_PARTS		2
 #define HJOIN_DEFAULT_NUM_PARTS		16
@@ -71,12 +72,16 @@ hjoin_part_of_hash (UINT64 h64, int num_parts)
 /*
  * Blocked Bloom runtime filter (single 64-bit word, 2 bits per key: 1 cache-line load per probe).
  */
+struct rtmem_query_ctx;
+
 typedef struct hjoin_runtime_filter HJOIN_RUNTIME_FILTER;
 struct hjoin_runtime_filter
 {
   UINT64 *words;		/* [word_mask + 1] 64-bit blocks */
   UINT64 word_mask;		/* (num_words - 1), power-of-2 - 1 */
   UINT64 n_keys;		/* build rows inserted into the filter */
+  struct rtmem_query_ctx *qctx;	/* owning query-lifetime context for words + struct */
+  struct workmem_area *wm_area;	/* of the join: the words are a part of what it uses */
 };
 
 static inline void
@@ -205,6 +210,7 @@ struct hjoin_rtf_entry
 typedef struct hjoin_rtf_list HJOIN_RTF_LIST;
 struct hjoin_rtf_list
 {
+  struct rtmem_query_ctx *qctx;
   int count;
   HJOIN_RTF_ENTRY entries[HJOIN_RTF_MAX_PER_SCAN];
 };

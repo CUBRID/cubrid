@@ -34,13 +34,12 @@ namespace cubthread
 {
   // scheduling admission attached to a task submission. blocking continuation is work required to make progress
   // for an already admitted task that is synchronously waiting. worker pools may let it exceed normal soft limits,
-  // but it never bypasses a pool's global worker hard limit and therefore cannot guarantee progress once that limit
+  // but it never bypasses a pool's limit for all workers and therefore cannot guarantee progress once that limit
   // is exhausted.
   enum class task_admission : std::uint8_t
   {
     regular,
-    blocking_continuation,
-    lock_owner			// others wait for a lock of the task's transaction: does not queue for a slot
+    blocking_continuation
   };
 
   struct task_submission_options
@@ -92,6 +91,14 @@ namespace cubthread
       virtual void retire (void)
       {
 	delete this;
+      }
+
+      // whether another transaction waits, or waited, for a lock of the task's transaction, so that a worker pool runs
+      // the task ahead of the queued ones. a hint that can become true while the task is queued. it is asked under the
+      // pool's mutexes and must not block.
+      virtual bool is_lock_owner (void) const
+      {
+	return false;
       }
   };
 

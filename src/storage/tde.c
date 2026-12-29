@@ -628,7 +628,7 @@ tde_get_keyinfo (THREAD_ENTRY * thread_p, TDE_KEYINFO * keyinfo)
 
   if (scan != S_SUCCESS)
     {
-      assert (false);
+      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
     }
 

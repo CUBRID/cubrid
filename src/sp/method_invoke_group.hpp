@@ -80,7 +80,6 @@ namespace cubmethod
       void begin ();
       int prepare (std::vector<std::reference_wrapper<DB_VALUE>> &arg_base);
       int execute (std::vector<std::reference_wrapper<DB_VALUE>> &arg_base);
-      int reset (bool is_end_query);
       void end ();
 
       int get_num_methods ();
