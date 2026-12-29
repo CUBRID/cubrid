@@ -64,6 +64,7 @@ struct pt_class_locks
   int num_classes;
   int allocated_count;
   DB_FETCH_MODE lock_type;
+  const PT_NODE *insert_spec;	/* target of the INSERT the walk is in */
   char **classes;
   int *only_all;
   LOCK *locks;
@@ -77,6 +78,8 @@ struct pt_prelock_classes
   int num_classes;
   int allocated_count;
   MOP *classes;			/* parser memory */
+  DB_FETCH_MODE *modes;		/* parser memory; parallel to classes */
+  const PT_NODE *insert_spec;	/* target of the INSERT the walk is in */
   bool has_user_class;		/* a system class name is never looked up as a synonym */
   bool is_excluded;		/* the statement is left to the class prefetch */
 };
@@ -436,6 +439,8 @@ pt_add_prelock_class (PARSER_CONTEXT * parser, PT_PRELOCK_CLASSES * prelock, PT_
 {
   PT_NODE *name = spec->info.spec.entity_name;
   char realname[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  /* the lock that pt_find_lck_classes () asks for */
+  DB_FETCH_MODE mode = (spec == prelock->insert_spec) ? DB_FETCH_CLREAD_INSTWRITE : DB_FETCH_READ;
   MOP class_mop;
   int i;
 
@@ -459,6 +464,10 @@ pt_add_prelock_class (PARSER_CONTEXT * parser, PT_PRELOCK_CLASSES * prelock, PT_
     {
       if (prelock->classes[i] == class_mop)
 	{
+	  if (mode != DB_FETCH_READ)
+	    {
+	      prelock->modes[i] = mode;
+	    }
 	  return true;
 	}
     }
@@ -466,20 +475,24 @@ pt_add_prelock_class (PARSER_CONTEXT * parser, PT_PRELOCK_CLASSES * prelock, PT_
     {
       int new_count = MAX (8, prelock->allocated_count * 2);
       MOP *new_classes = (MOP *) parser_alloc (parser, new_count * sizeof (MOP));
+      DB_FETCH_MODE *new_modes = (DB_FETCH_MODE *) parser_alloc (parser, new_count * sizeof (DB_FETCH_MODE));
 
-      if (new_classes == NULL)
+      if (new_classes == NULL || new_modes == NULL)
 	{
 	  return false;
 	}
       if (prelock->num_classes > 0)
 	{
 	  memcpy (new_classes, prelock->classes, prelock->num_classes * sizeof (MOP));
+	  memcpy (new_modes, prelock->modes, prelock->num_classes * sizeof (DB_FETCH_MODE));
 	}
       prelock->classes = new_classes;
+      prelock->modes = new_modes;
       prelock->allocated_count = new_count;
     }
 
-  prelock->classes[prelock->num_classes++] = class_mop;
+  prelock->classes[prelock->num_classes] = class_mop;
+  prelock->modes[prelock->num_classes++] = mode;
   if (!sm_check_system_class_by_name (name->info.name.original))
     {
       prelock->has_user_class = true;
@@ -509,6 +522,11 @@ pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
     {
       prelock->is_excluded = !pt_add_prelock_class (parser, prelock, node);
     }
+  else if (node->node_type == PT_INSERT)
+    {
+      /* the walk visits the target before the other specs of the INSERT */
+      prelock->insert_spec = node->info.insert.spec;
+    }
 
   if (prelock->is_excluded)
     {
@@ -531,7 +549,7 @@ pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 void
 pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  PT_PRELOCK_CLASSES prelock = { 0, 0, NULL, false, false };
+  PT_PRELOCK_CLASSES prelock = { 0, 0, NULL, NULL, NULL, false, false };
   const char **names;
   LOCK *locks;
   int *need_subclasses;
@@ -563,7 +581,7 @@ pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement)
   for (i = 0; i < prelock.num_classes; i++)
     {
       names[i] = sm_ch_name ((MOBJ) prelock.classes[i]->object);
-      locks[i] = locator_fetch_mode_to_lock (DB_FETCH_READ, LC_CLASS, LC_FETCH_CURRENT_VERSION);
+      locks[i] = locator_fetch_mode_to_lock (prelock.modes[i], LC_CLASS, LC_FETCH_CURRENT_VERSION);
       need_subclasses[i] = 0;
       flags[i] = LC_PREF_FLAG_LOCK;
     }
@@ -629,6 +647,7 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
   LOCK lock_rr_tran = NULL_LOCK;
   LC_FIND_CLASSNAME find_result;
 
+  lcks.insert_spec = NULL;
   lcks.classes = NULL;
   lcks.only_all = NULL;
   lcks.locks = NULL;
@@ -1294,7 +1313,8 @@ pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spe
 
 /*
  * pt_find_lck_classes () - identifies classes and adds an unique entry in the
- *                          prefetch structure with the SCH-S lock mode
+ *                          prefetch structure with the SCH-S lock mode, or
+ *                          the IX lock mode for the target of an INSERT
  *   return:
  *   parser(in):
  *   node(in): the node to check, returns node unchanged
@@ -1306,7 +1326,13 @@ pt_find_lck_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *co
 {
   PT_CLASS_LOCKS *lcks = (PT_CLASS_LOCKS *) arg;
 
-  lcks->lock_type = DB_FETCH_READ;
+  /* the lock do_insert_checks () asks for at the end of the compilation: taken here, it costs no request of its own and
+   * is not converted from SCH-S while another session waits for the class */
+  if (node->node_type == PT_INSERT)
+    {
+      lcks->insert_spec = node->info.insert.spec;
+    }
+  lcks->lock_type = (node == lcks->insert_spec) ? DB_FETCH_CLREAD_INSTWRITE : DB_FETCH_READ;
 
   /* Temporary disable count optimization. To enable it just restore the condition and also remove deactivation in
    * qexec_evaluate_aggregates_optimize */
