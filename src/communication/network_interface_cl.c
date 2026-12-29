@@ -7646,6 +7646,7 @@ qfile_get_list_file_page (QUERY_ID query_id, VOLID volid, PAGEID pageid, char *b
 /*
  * unpack_bind_directory () - unpack the plan variants of a query from the reply to its prepare. The counterpart is
  *			      pack_bind_directory ()
+ *   return: the end of what was unpacked, or NULL when a number in it is outside the arrays of dir
  */
 static char *
 unpack_bind_directory (char *ptr, BIND_VARIANT_DIRECTORY * dir)
@@ -7659,14 +7660,21 @@ unpack_bind_directory (char *ptr, BIND_VARIANT_DIRECTORY * dir)
       ptr = or_unpack_int (ptr, &dir->state);
       ptr = or_unpack_int (ptr, &dir->plans);
       ptr = or_unpack_int (ptr, &dir->n_records);
-      assert (dir->n_records >= 0 && dir->n_records <= BIND_VARIANT_MAX_COMPILES);
+      if (dir->n_records < 0 || dir->n_records > BIND_VARIANT_MAX_COMPILES)
+	{
+	  return NULL;
+	}
       for (i = 0; i < dir->n_records; i++)
 	{
 	  BIND_VARIANT_RECORD *record = &dir->records[i];
 
 	  ptr = or_unpack_int (ptr, &record->variant);
 	  ptr = or_unpack_int (ptr, &record->fp.terms);
-	  assert (record->fp.terms >= 0 && record->fp.terms <= BIND_WATCH_MAX_TERMS);
+	  if (record->variant < 0 || record->variant >= BIND_VARIANT_MAX_COMPILES
+	      || record->fp.terms < 0 || record->fp.terms > BIND_WATCH_MAX_TERMS)
+	    {
+	      return NULL;
+	    }
 	  for (j = 0; j < record->fp.terms; j++)
 	    {
 	      OR_GET_DOUBLE (ptr, &record->fp.rows[j]);
@@ -7785,7 +7793,12 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
 		{
 		  ptr = unpack_bind_directory (ptr, stream->bind_dir);
 		}
-	      if (ptr < reply_buffer + reply_buffer_size)
+	      if (ptr == NULL)
+		{
+		  error = ER_NET_SERVER_DATA_RECEIVE;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+		}
+	      else if (ptr < reply_buffer + reply_buffer_size)
 		{
 		  /* Doesn't really matter what it's packed... We need to force recompile; see sqmgr_prepare_query */
 		  assert ((ptr + OR_INT_SIZE) == (reply_buffer + reply_buffer_size));
