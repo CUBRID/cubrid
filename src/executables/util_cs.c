@@ -6608,13 +6608,21 @@ util_sv_cleanfiledb (const char *name, const int *iv, const char *const *sv)
   // Execute with default settings (no command-line options provided)
   if (!is_dump_file_list && !is_clean_invalid_file && iv[2] == 0)
     {
-      (void) file_dump_file_list (util_Sv_out, true);
+      if (file_dump_file_list (util_Sv_out, true) != NO_ERROR)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  return EXIT_FAILURE;
+	}
       return EXIT_SUCCESS;
     }
 
   if (is_dump_file_list)
     {
-      (void) file_dump_file_list (util_Sv_out, false);
+      if (file_dump_file_list (util_Sv_out, false) != NO_ERROR)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  return EXIT_FAILURE;
+	}
     }
 
   if (is_clean_invalid_file)
