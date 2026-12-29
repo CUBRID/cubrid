@@ -15923,8 +15923,9 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 			  PT_ERRORc (parser, o1, er_msg ());
 			  return 0;
 			}
-		      if (db_string_concatenate (&tmp_val, arg2, result, &truncation) < 0
-			  || truncation != DATA_STATUS_OK)
+		      error = db_string_concatenate (&tmp_val, arg2, result, &truncation);
+		      pr_clear_value (&tmp_val);
+		      if (error < 0 || truncation != DATA_STATUS_OK)
 			{
 			  PT_ERRORc (parser, o1, er_msg ());
 			  return 0;
@@ -16196,7 +16197,9 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 		  return 0;
 		}
 
-	      if (db_string_position (arg1, &tmp_val, result) != NO_ERROR)
+	      error = db_string_position (arg1, &tmp_val, result);
+	      pr_clear_value (&tmp_val);
+	      if (error != NO_ERROR)
 		{
 		  PT_ERRORc (parser, o1, er_msg ());
 		  return 0;
@@ -19049,36 +19052,12 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
       }
 
     case PT_DATABASE:
-      db_make_null (result);
-      error = db_make_string (&tmp_val, db_get_database_name ());
-      if (error < 0)
-	{
-	  PT_ERRORc (parser, o1, er_msg ());
-	  return 0;
-	}
-
-      error = db_value_clone (&tmp_val, result);
-      if (error < 0)
-	{
-	  PT_ERRORc (parser, o1, er_msg ());
-	  return 0;
-	}
-      else
-	{
-	  return 1;
-	}
-
     case PT_VERSION:
       {
-	db_make_null (result);
-	error = db_make_string (&tmp_val, db_get_database_version ());
-	if (error < 0)
-	  {
-	    PT_ERRORc (parser, o1, er_msg ());
-	    return 0;
-	  }
+	char *name = (op == PT_DATABASE) ? db_get_database_name () : db_get_database_version ();
 
-	error = db_value_clone (&tmp_val, result);
+	error = db_make_string_copy (result, name);
+	db_string_free (name);
 	if (error < 0)
 	  {
 	    PT_ERRORc (parser, o1, er_msg ());
@@ -19390,21 +19369,10 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 
     case PT_USER:
       {
-	char *user = NULL;
+	char *user = db_get_user_and_host_name ();
 
-	user = db_get_user_and_host_name ();
-	db_make_null (result);
-
-	error = db_make_string (&tmp_val, user);
-	if (error < 0)
-	  {
-	    PT_ERRORc (parser, o1, er_msg ());
-	    db_private_free (NULL, user);
-	    return 0;
-	  }
-	tmp_val.need_clear = true;
-
-	error = pr_clone_value (&tmp_val, result);
+	error = db_make_string_copy (result, user);
+	db_private_free_and_init (NULL, user);
 	if (error < 0)
 	  {
 	    PT_ERRORc (parser, o1, er_msg ());

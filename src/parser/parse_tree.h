@@ -3802,8 +3802,8 @@ struct pt_with_clause_info
 /* pt_insert_value_info - Parse tree node info used to replace nodes in insert value list after being evaluated. */
 struct pt_insert_value_info
 {
-  PT_NODE *original_node;	/* original node before first evaluation. if this is NULL, it is considered that
-				 * evaluated value cannot change on different execution, and reevaluation is not needed */
+  PT_NODE *original_node;	/* original node before first evaluation. it is evaluated again on each execution, unless
+				 * it is a PT_VALUE */
   DB_VALUE value;		/* evaluated value */
   int is_evaluated;		/* true if value was already evaluated */
   int replace_names;		/* true if names in evaluated node need to be replaced */

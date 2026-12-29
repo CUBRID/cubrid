@@ -199,7 +199,6 @@ struct eval_insert_value
   PT_NODE *attr_list;		/* list of insert attribute names */
   PT_NODE *value_list;		/* list of insert values values */
   int crt_attr_index;		/* current attribute index */
-  bool reevaluate_needed;	/* currently evaluated insert value may need to be reevaluated with next execution */
   bool replace_names;		/* true if names may need to be replaced with each evaluation */
 };
 
@@ -23488,7 +23487,6 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
   eval.spec_id = insert_statement->info.insert.spec->info.spec.id;
   eval.attr_list = attr_list;
   eval.value_list = NULL;
-  eval.reevaluate_needed = false;
   eval.replace_names = false;
   eval.crt_attr_index = 0;
 
@@ -23570,16 +23568,14 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 
 	  /* this must be first evaluation */
 	  val->next = NULL;
-	  eval.reevaluate_needed = false;
 	  eval.replace_names = false;
 
 	  if (pt_own_default_tree (val) != NULL)
 	    {
 	      /* the DEFAULT of its own column, which names nothing: evaluated in place, from the value of the first row
-	       * giving it, and again on the next execution */
+	       * giving it */
 	      temp = do_own_default_value (own_defaults, eval.crt_attr_index, val);
 	      free_temp = false;
-	      eval.reevaluate_needed = true;
 	    }
 	  else if (!PT_IS_CONST (val))
 	    {
@@ -23600,10 +23596,6 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 	    {
 	      temp = val;
 	      free_temp = false;
-	      if (!PT_IS_VALUE_NODE (temp))
-		{
-		  eval.reevaluate_needed = true;
-		}
 	    }
 
 	  assert (temp != NULL);
@@ -23643,27 +23635,7 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 	      goto end_error;
 	    }
 	  result->info.insert_value.is_evaluated = true;
-	  if (eval.reevaluate_needed || PT_IS_VALUE_NODE (val))
-	    {
-	      /* save original node */
-	      result->info.insert_value.original_node = val;
-	    }
-	  else
-	    {
-	      /* save a PT_VALUE node instead of original node in order to avoid reevaluation */
-	      result->info.insert_value.original_node = pt_dbval_to_value (parser, &eval_value);
-	      if (result->info.insert_value.original_node == NULL)
-		{
-		  if (!pt_has_error (parser))
-		    {
-		      PT_ERRORmf (parser, val, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
-				  pt_short_print (parser, val));
-		    }
-		  parser_free_tree (parser, result);
-		  val->next = save_next;
-		  goto end_error;
-		}
-	    }
+	  result->info.insert_value.original_node = val;
 	  result->info.insert_value.replace_names = eval.replace_names;
 
 	  result->line_number = val->line_number;
@@ -23714,8 +23686,8 @@ end:
  * parser (in)		 : Parser context.
  * insert_statement (in) : Parse tree node for insert statement.
  *
- * Note: Only some nodes are reseted. If the evaluated value is never changing
- *	 the node remains "evaluated".
+ * Note: A value whose original node is a PT_VALUE stays "evaluated"; every other
+ *	 one is evaluated again.
  */
 static void
 do_clear_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
@@ -23877,7 +23849,6 @@ do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser, PT_NODE * node,
       *continue_walk = PT_LIST_WALK;
       if (node->info.name.spec_id != eval->spec_id)
 	{
-	  eval->reevaluate_needed = true;
 	  switch (node->info.name.meta_class)
 	    {
 	    case PT_META_CLASS:
@@ -23940,6 +23911,8 @@ do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser, PT_NODE * node,
 	  parser_free_tree (parser, node);
 	  return result;
 	}
+      eval->replace_names = true;
+
       /* look for node in attr list and stop when count reaches node_index */
       found = 0;
       val = eval->value_list;
@@ -23976,8 +23949,6 @@ do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser, PT_NODE * node,
 	  else
 	    {
 	      /* insert_value node */
-	      eval->reevaluate_needed = true;
-	      eval->replace_names = true;
 	      result = pt_dbval_to_value (parser, &val->info.insert_value.value);
 	    }
 	  if (result == NULL)
@@ -24036,13 +24007,7 @@ do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser, PT_NODE * node,
 
       /* stop advancing in the tree if node is not a name, expression or function */
 
-    case PT_VALUE:
-      *continue_walk = PT_LIST_WALK;
-      break;
-
     default:
-      /* reevaluation may be needed for each execution */
-      eval->reevaluate_needed = true;
       *continue_walk = PT_LIST_WALK;
       break;
     }

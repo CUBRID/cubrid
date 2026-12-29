@@ -1006,6 +1006,36 @@ pt_free_string_blocks (PARSER_CONTEXT * parser)
 
 
 /*
+ * parser_draw_rand_values () - draw the values that RAND () and DRAND () without a seed have on the client until the
+ *	next draw
+ *   return: none
+ *   parser(in/out):
+ *
+ * Note: every parser draws from one generator, the client's counterpart of qmgr_rand_buf, so that two parsers made in
+ *	 the same microsecond get different values. A statement keeps one value while it runs: draw between two
+ *	 executions, not during one.
+ */
+void
+parser_draw_rand_values (PARSER_CONTEXT * parser)
+{
+  static CUB_THREAD_LOCAL struct drand48_data rand_buf;
+  static CUB_THREAD_LOCAL bool is_seeded = false;
+
+  if (!is_seeded)
+    {
+      struct timeval t;
+
+      /* the address tells apart the processes and threads that come here in the same microsecond */
+      gettimeofday (&t, NULL);
+      srand48_r (((long) t.tv_sec * 1000000 + t.tv_usec) ^ (long) &rand_buf, &rand_buf);
+      is_seeded = true;
+    }
+
+  lrand48_r (&rand_buf, &parser->lrand);
+  drand48_r (&rand_buf, &parser->drand);
+}
+
+/*
  * parser_create_parser () - creates a parser context
  *      The pointer can be passed to top level
  *      parse functions and then freed by parser_free_parser.
@@ -1015,11 +1045,9 @@ PARSER_CONTEXT *
 parser_create_parser (void)
 {
   PARSER_CONTEXT *parser;
-  struct timeval t;
 #if defined(SERVER_MODE)
   int rv;
 #endif /* SERVER_MODE */
-  struct drand48_data rand_buf;
 
   parser = (PARSER_CONTEXT *) calloc (sizeof (PARSER_CONTEXT), 1);
   if (parser == NULL)
@@ -1068,11 +1096,7 @@ parser_create_parser (void)
 
   parser->execution_values.row_count = -1;
 
-  /* Generate random values for rand() and drand() */
-  gettimeofday (&t, NULL);
-  srand48_r (t.tv_usec, &rand_buf);
-  lrand48_r (&rand_buf, &parser->lrand);
-  drand48_r (&rand_buf, &parser->drand);
+  parser_draw_rand_values (parser);
   parser->rand_execution = parser->rand_executions = PT_RAND_OUTSIDE_EXECUTION;
   parser->uuidv7_last_ms = 0;
   parser->uuidv7_seq = 0;

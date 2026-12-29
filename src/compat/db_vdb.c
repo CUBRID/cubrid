@@ -4678,6 +4678,13 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
   int err = db_execute_and_keep_statement_local_internal (session, stmt_ndx, result);
 
   qmgr_hold_closed_queries (held);
+
+  /* For the next execution on this parser. Drawn after this one, not before the next, because a DDL evaluates a DEFAULT
+   * without parentheses while it compiles, and the execution that follows keeps that value. */
+  if (session != NULL && session->parser != NULL)
+    {
+      parser_draw_rand_values (session->parser);
+    }
   return err;
 }
 
