@@ -3446,7 +3446,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 	    {
 	      if (class_name != NULL)
 		{
-		  sprintf (spec_name, "table (%s)", class_name);
+		  snprintf (spec_name, sizeof (spec_name), "table (%s)", class_name);
 		}
 	      else
 		{
@@ -3460,7 +3460,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 		{
 		  if (class_name != NULL && index_name != NULL)
 		    {
-		      sprintf (spec_name, "index (%s.%s)", class_name, index_name);
+		      snprintf (spec_name, sizeof (spec_name), "index (%s.%s)", class_name, index_name);
 		    }
 		  else
 		    {
@@ -3525,7 +3525,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 		      {
 			if (class_name != NULL)
 			  {
-			    sprintf (spec_name, "table (%s)", class_name);
+			    snprintf (spec_name, sizeof (spec_name), "table (%s)", class_name);
 			  }
 			else
 			  {
@@ -3543,7 +3543,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 			  {
 			    if (class_name != NULL && index_name != NULL)
 			      {
-				sprintf (spec_name, "index (%s.%s)", class_name, index_name);
+				snprintf (spec_name, sizeof (spec_name), "index (%s.%s)", class_name, index_name);
 			      }
 
 			    else

@@ -494,7 +494,7 @@ static QO_PLAN_COMPARE_RESULT qo_group_by_skip_plans_cmp (QO_PLAN *, QO_PLAN *);
 static QO_PLAN_COMPARE_RESULT qo_multi_range_opt_plans_cmp (QO_PLAN *, QO_PLAN *);
 static void qo_plan_free (QO_PLAN *);
 static QO_PLAN *qo_plan_malloc (QO_ENV *);
-static const char *qo_term_string (QO_TERM *, char *buf);
+static const char *qo_term_string (QO_TERM *);
 static QO_PLAN *qo_worst_new (QO_ENV *);
 static QO_PLAN *qo_cp_new (QO_INFO *, QO_PLAN *, QO_PLAN *, BITSET *, BITSET *);
 static QO_PLAN *qo_follow_new (QO_INFO *, QO_PLAN *, QO_TERM *, BITSET *, BITSET *);
@@ -847,16 +847,18 @@ qo_plan_malloc (QO_ENV * env)
  *   term(in):
  */
 static const char *
-qo_term_string (QO_TERM * term, char *buf)
+qo_term_string (QO_TERM * term)
 {
-  char *p;
+  char *p = NULL;
   BITSET_ITERATOR bi;
   int i;
   QO_ENV *env;
   const char *separator;
   PT_NODE *conj, *saved_next = NULL;
+  PARSER_CONTEXT *parser;
 
   env = QO_TERM_ENV (term);
+  parser = QO_ENV_PARSER (env);
 
   conj = QO_TERM_PT_EXPR (term);
   if (conj)
@@ -868,34 +870,38 @@ qo_term_string (QO_TERM * term, char *buf)
   switch (QO_TERM_CLASS (term))
     {
     case QO_TC_DEP_LINK:
-      sprintf (buf, "table(");
-      p = buf + strlen (buf);
+      p = pt_append_string (parser, NULL, "table(");
       separator = "";
       for (i = bitset_iterate (&(QO_NODE_DEP_SET (QO_TERM_TAIL (term))), &bi); i != -1; i = bitset_next_member (&bi))
 	{
-	  sprintf (p, "%s%s", separator, QO_NODE_NAME (QO_ENV_NODE (env, i)));
-	  p = buf + strlen (buf);
+	  p = pt_append_string (parser, p, separator);
+	  p = pt_append_string (parser, p, QO_NODE_NAME (QO_ENV_NODE (env, i)));
 	  separator = ",";
 	}
-      sprintf (p, ") -> %s", QO_NODE_NAME (QO_TERM_TAIL (term)));
-      p = buf;
+      p = pt_append_string (parser, p, ") -> ");
+      p = pt_append_string (parser, p, QO_NODE_NAME (QO_TERM_TAIL (term)));
       break;
 
     case QO_TC_DEP_JOIN:
-      p = buf;
-      sprintf (p, "dep-join(%s,%s)", QO_NODE_NAME (QO_TERM_HEAD (term)), QO_NODE_NAME (QO_TERM_TAIL (term)));
+      p = pt_append_string (parser, NULL, "dep-join(");
+      p = pt_append_string (parser, p, QO_NODE_NAME (QO_TERM_HEAD (term)));
+      p = pt_append_string (parser, p, ",");
+      p = pt_append_string (parser, p, QO_NODE_NAME (QO_TERM_TAIL (term)));
+      p = pt_append_string (parser, p, ")");
       break;
 
     case QO_TC_DUMMY_JOIN:
-      p = buf;
-      sprintf (p, "dummy(%s,%s)", QO_NODE_NAME (QO_TERM_HEAD (term)), QO_NODE_NAME (QO_TERM_TAIL (term)));
+      p = pt_append_string (parser, NULL, "dummy(");
+      p = pt_append_string (parser, p, QO_NODE_NAME (QO_TERM_HEAD (term)));
+      p = pt_append_string (parser, p, ",");
+      p = pt_append_string (parser, p, QO_NODE_NAME (QO_TERM_TAIL (term)));
+      p = pt_append_string (parser, p, ")");
       break;
 
     default:
       assert_release (conj != NULL);
       if (conj)
 	{
-	  PARSER_CONTEXT *parser = QO_ENV_PARSER (QO_TERM_ENV (term));
 	  PT_PRINT_VALUE_FUNC saved_func = parser->print_db_value;
 	  unsigned int save_custom = parser->custom_print;
 
@@ -907,11 +913,6 @@ qo_term_string (QO_TERM * term, char *buf)
 	  parser->custom_print = save_custom;
 	  parser->print_db_value = saved_func;
 	}
-      else
-	{
-	  p = buf;
-	  buf[0] = '\0';
-	}
     }
 
   /* restore link */
@@ -920,7 +921,7 @@ qo_term_string (QO_TERM * term, char *buf)
       conj->next = saved_next;
     }
 
-  return p;
+  return (p != NULL) ? p : "";
 }
 
 #define QO_HAVING_HAS_AGGREGATE 0x01
@@ -4841,7 +4842,6 @@ qo_scan_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool parallel_scan)
   QO_NODE *node = plan->plan_un.scan.node;
   int i, n = 1;
   const char *name;
-  char buf[257] = { '\0', };
 
   if (parallel_scan)
     {
@@ -4885,7 +4885,7 @@ qo_scan_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool parallel_scan)
 
       for (i = bitset_iterate (&(plan->plan_un.scan.terms), &bi); i != -1; i = bitset_next_member (&bi))
 	{
-	  fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i), buf));
+	  fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i)));
 	  separator = " and ";
 	}
       if (bitset_cardinality (&(plan->plan_un.scan.kf_terms)) > 0)
@@ -4893,7 +4893,7 @@ qo_scan_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool parallel_scan)
 	  separator = ", [";
 	  for (i = bitset_iterate (&(plan->plan_un.scan.kf_terms), &bi); i != -1; i = bitset_next_member (&bi))
 	    {
-	      fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i), buf));
+	      fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i)));
 	      separator = " and ";
 	    }
 	  fprintf (f, "]");
@@ -6891,7 +6891,6 @@ qo_join_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool in_block)
       const char *separator;
       int i;
       BITSET_ITERATOR bi;
-      char buf[257] = { '\0', };
 
       env = (plan->info)->env;
       separator = "";
@@ -6907,7 +6906,7 @@ qo_join_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool in_block)
 	}
       for (i = bitset_iterate (&(plan->plan_un.join.join_terms), &bi); i != -1; i = bitset_next_member (&bi))
 	{
-	  fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i), buf));
+	  fprintf (f, "%s%s", separator, qo_term_string (QO_ENV_TERM (env, i)));
 	  separator = " and ";
 	}
       fprintf (f, ")");
@@ -9576,9 +9575,7 @@ qo_follow_fprint (QO_PLAN * plan, FILE * f, int howfar)
 static void
 qo_follow_info (QO_PLAN * plan, FILE * f, int howfar)
 {
-  char buf[257] = { '\0', };
-  fprintf (f, "\n%*c%s(%s)", (int) howfar, ' ', (plan->vtbl)->info_string,
-	   qo_term_string (plan->plan_un.follow.path, buf));
+  fprintf (f, "\n%*c%s(%s)", (int) howfar, ' ', (plan->vtbl)->info_string, qo_term_string (plan->plan_un.follow.path));
   qo_plan_lite_print (plan->plan_un.follow.head, f, howfar + INDENT_INCR);
 }
 
@@ -21872,7 +21869,6 @@ qo_plan_scan_print_json (QO_PLAN * plan)
   trace_json_t *scan, *range, *filter;
   const char *scan_string = "";
   const char *class_name;
-  char buf[257] = { '\0', };
   int i;
 
   scan = trace_json_object ();
@@ -21904,7 +21900,7 @@ qo_plan_scan_print_json (QO_PLAN * plan)
 
       for (i = bitset_iterate (&(plan->plan_un.scan.terms), &bi); i != -1; i = bitset_next_member (&bi))
 	{
-	  trace_json_array_append_new (range, trace_json_string (qo_term_string (QO_ENV_TERM (env, i), buf)));
+	  trace_json_array_append_new (range, trace_json_string (qo_term_string (QO_ENV_TERM (env, i))));
 	}
 
       trace_json_object_set_new (scan, "key range", range);
@@ -21914,7 +21910,7 @@ qo_plan_scan_print_json (QO_PLAN * plan)
 	  filter = trace_json_array ();
 	  for (i = bitset_iterate (&(plan->plan_un.scan.kf_terms), &bi); i != -1; i = bitset_next_member (&bi))
 	    {
-	      trace_json_array_append_new (filter, trace_json_string (qo_term_string (QO_ENV_TERM (env, i), buf)));
+	      trace_json_array_append_new (filter, trace_json_string (qo_term_string (QO_ENV_TERM (env, i))));
 	    }
 
 	  trace_json_object_set_new (scan, "key filter", filter);
@@ -22113,12 +22109,11 @@ static trace_json_t *
 qo_plan_follow_print_json (QO_PLAN * plan)
 {
   trace_json_t *head, *follow;
-  char buf[257] = { '\0', };
 
   head = qo_plan_print_json (plan->plan_un.follow.head);
 
   follow = trace_json_object ();
-  trace_json_object_set_new (follow, "edge", trace_json_string (qo_term_string (plan->plan_un.follow.path, buf)));
+  trace_json_object_set_new (follow, "edge", trace_json_string (qo_term_string (plan->plan_un.follow.path)));
   trace_json_object_set_new (follow, "head", head);
 
   return trace_json_pack ("{s:o}", "FOLLOW", follow);
@@ -22236,7 +22231,6 @@ qo_plan_scan_print_text (FILE * fp, QO_PLAN * plan, int indent)
   QO_ENV *env;
   bool natural_desc_index = false;
   const char *class_name;
-  char buf[257] = { '\0', };
   int i;
 
   indent += 2;
@@ -22268,7 +22262,7 @@ qo_plan_scan_print_text (FILE * fp, QO_PLAN * plan, int indent)
 
       for (i = bitset_iterate (&(plan->plan_un.scan.terms), &bi); i != -1; i = bitset_next_member (&bi))
 	{
-	  fprintf (fp, "key range: %s", qo_term_string (QO_ENV_TERM (env, i), buf));
+	  fprintf (fp, "key range: %s", qo_term_string (QO_ENV_TERM (env, i)));
 	  first = false;
 	}
 
@@ -22276,7 +22270,7 @@ qo_plan_scan_print_text (FILE * fp, QO_PLAN * plan, int indent)
 	{
 	  for (i = bitset_iterate (&(plan->plan_un.scan.kf_terms), &bi); i != -1; i = bitset_next_member (&bi))
 	    {
-	      fprintf (fp, "%skey filter: %s", first ? "" : ", ", qo_term_string (QO_ENV_TERM (env, i), buf));
+	      fprintf (fp, "%skey filter: %s", first ? "" : ", ", qo_term_string (QO_ENV_TERM (env, i)));
 	    }
 	  first = false;
 	}
@@ -22462,10 +22456,9 @@ qo_plan_join_print_text (FILE * fp, QO_PLAN * plan, int indent)
 static void
 qo_plan_follow_print_text (FILE * fp, QO_PLAN * plan, int indent)
 {
-  char buf[257] = { '\0', };
   indent += 2;
 
-  fprintf (fp, "%*cFOLLOW (edge: %s)\n", indent, ' ', qo_term_string (plan->plan_un.follow.path, buf));
+  fprintf (fp, "%*cFOLLOW (edge: %s)\n", indent, ' ', qo_term_string (plan->plan_un.follow.path));
 
   qo_plan_print_text (fp, plan->plan_un.follow.head, indent);
 }
