@@ -11426,7 +11426,6 @@ lock_has_xlock (THREAD_ENTRY * thread_p)
 #endif /* !SERVER_MODE */
 }
 
-#if defined(ENABLE_UNUSED_FUNCTION)
 /*
  * lock_has_lock_transaction - Does transaction have any lock on any resource ?
  *
@@ -11435,7 +11434,6 @@ lock_has_xlock (THREAD_ENTRY * thread_p)
  *   tran_index(in):
  *
  * Note:Find if given transaction has any kind of lock.
- *     Used by css_check_for_clients_down() to eliminate needless pinging.
  */
 bool
 lock_has_lock_transaction (int tran_index)
@@ -11463,7 +11461,6 @@ lock_has_lock_transaction (int tran_index)
   return lock_hold;
 #endif /* !SERVER_MODE */
 }
-#endif
 
 /*
  * lock_is_waiting_transaction -

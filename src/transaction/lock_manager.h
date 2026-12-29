@@ -306,9 +306,7 @@ extern bool lock_is_tran_waited_for (int tran_index);
 extern LOCK lock_get_object_lock (const OID * oid, const OID * class_oid);
 extern bool lock_has_xlock (THREAD_ENTRY * thread_p);
 extern bool lock_is_deadlock_victim (const THREAD_ENTRY * thread_p);
-#if defined (ENABLE_UNUSED_FUNCTION)
 extern bool lock_has_lock_transaction (int tran_index);
-#endif
 extern bool lock_is_waiting_transaction (int tran_index);
 extern LK_ENTRY *lock_get_class_lock (THREAD_ENTRY * thread_p, const OID * class_oid);
 extern void lock_notify_isolation_incons (THREAD_ENTRY * thread_p,

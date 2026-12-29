@@ -1432,6 +1432,35 @@ wire_close_output (wire_output * output)
     }
 }
 
+/* the server ended the session while no request was in flight, and said so: each later statement has this error */
+static bool wire_Session_ended = false;
+
+/* the error that the server sent for the end of an idle session, if there is one */
+static bool
+wire_take_session_end (void)
+{
+  char head[8], text[WIRE_ERR_MSG_MAX];
+  char *reply = NULL;
+  char c;
+  int length;
+
+  if (wire_Fd < 0 || recv (wire_Fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) != 1)
+    {
+      return wire_Session_ended;
+    }
+  if (wire_read_exact (wire_Fd, head, 8) == NO_ERROR && (length = (int) wire_get_be32 (head)) > 8
+      && length <= WIRE_REPLY_LIMIT && (reply = (char *) malloc ((size_t) length)) != NULL
+      && wire_read_exact (wire_Fd, reply, (size_t) length) == NO_ERROR && (int) wire_get_be32 (reply) < 0)
+    {
+      snprintf (text, sizeof (text), "%.*s", length - 8, reply + 8);
+      wire_set_error ((int) wire_get_be32 (reply + 4), text);
+      wire_Session_ended = true;
+    }
+  free (reply);
+  wire_close_fd ();
+  return wire_Session_ended;
+}
+
 /* the server closed the connection while no request was in flight */
 static bool
 wire_peer_closed (void)
@@ -1461,8 +1490,12 @@ wire_roundtrip (wire_body * b, bool replay)
   char head[8];
   int status = ER_FAILED;
 
-  wire_set_error (NO_ERROR, NULL);
   wire_Lost_before_send = false;
+  if (wire_take_session_end ())
+    {
+      return ER_FAILED;		/* the error of the first statement stays */
+    }
+  wire_set_error (NO_ERROR, NULL);
   if (wire_Fd < 0 || wire_peer_closed ())
     {
       /* a request after the connection was lost, or after the server closed it while idle

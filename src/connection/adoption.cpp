@@ -280,6 +280,9 @@ namespace cubconn
       /* per broker name, the types whose idle sessions end on an HA state change: the verdict the broker
        * acknowledged, or the verdict of now while it has no channel (registry_mutex; ADR 0096) */
       std::unordered_map<std::string, std::shared_ptr<std::atomic<std::uint32_t>>> ha_close;
+      /* the same for the sessions without a broker whose clients the server waits for on its way to standby
+       * (logtb_count_clients ()): not 0 while it is to-be-standby */
+      std::shared_ptr<std::atomic<std::uint32_t>> ha_close_direct = std::make_shared<std::atomic<std::uint32_t>> (0);
 
       /* The seat hints.  A handoff that finds no seat reads the generation under seat_mutex; a seat given back
        * grows the generation under it, after css_Conn_rules counted the seat free, and sends it to every broker.
@@ -372,6 +375,8 @@ namespace cubconn
     }
 
     static void ha_close_set (manager &m, const std::string &broker_name, std::uint32_t refused_types);
+    static void ha_close_idle (manager &m, const std::shared_ptr<std::atomic<std::uint32_t>> &verdict,
+			       std::uint32_t refused_types);
     static bool broker_has_live_channel (manager &m, const std::string &broker_name);
 
     /* the broker types this server refuses now (admission_type_bit) */
@@ -436,6 +441,7 @@ namespace cubconn
 	std::vector<std::string> names;
 	{
 	  std::lock_guard<std::mutex> registry_guard (m->registry_mutex);
+	  ha_close_idle (*m, m->ha_close_direct, css_ha_server_state () == HA_SERVER_STATE_TO_BE_STANDBY ? 1 : 0);
 	  for (const auto &pair : m->ha_close)
 	    {
 	      names.push_back (pair.first);
@@ -1177,9 +1183,30 @@ namespace cubconn
       return false;
     }
 
-    /* The HA idle close (ADR 0096): the broker's verdict stored, then its idle sessions of a refused type yield and
-     * are woken.  A session that goes idle later reads the verdict after its idle store (registry_auto_ready), so
-     * one side sees the other.  The yield is the CAS from idle: a busy session is never taken. */
+    /* The HA idle close (ADR 0096): the verdict stored, then the idle sessions of a refused type that go by it yield
+     * and are woken; the caller holds registry_mutex.  A session that goes idle later reads the verdict after its idle
+     * store (registry_auto_ready), so one side sees the other.  The yield is the CAS from idle: a busy session is
+     * never taken. */
+    static void
+    ha_close_idle (manager &m, const std::shared_ptr<std::atomic<std::uint32_t>> &verdict, std::uint32_t refused_types)
+    {
+      verdict->store (refused_types);
+      for (const auto &pair : m.registry)
+	{
+	  const std::shared_ptr<session_binding> &binding = pair.second.binding;
+	  if (refused_types == 0 || binding->ha_close != verdict || (refused_types & binding->type_bit) == 0)
+	    {
+	      continue;
+	    }
+	  execution_state expected = execution_state::idle;
+	  if (binding->state.compare_exchange_strong (expected, execution_state::yielded))
+	    {
+	      wake_session (binding);	/* registry -> binding is the lock order of registry_set_tran_index */
+	    }
+	}
+    }
+
+    /* the verdict of a broker */
     static void
     ha_close_set (manager &m, const std::string &broker_name, std::uint32_t refused_types)
     {
@@ -1191,20 +1218,7 @@ namespace cubconn
 	    {
 	      verdict = std::make_shared<std::atomic<std::uint32_t>> (0);
 	    }
-	  verdict->store (refused_types);
-	  for (const auto &pair : m.registry)
-	    {
-	      const std::shared_ptr<session_binding> &binding = pair.second.binding;
-	      if (refused_types == 0 || binding->ha_close != verdict || (refused_types & binding->type_bit) == 0)
-		{
-		  continue;
-		}
-	      execution_state expected = execution_state::idle;
-	      if (binding->state.compare_exchange_strong (expected, execution_state::yielded))
-		{
-		  wake_session (binding);	/* registry -> binding is the lock order of registry_set_tran_index */
-		}
-	    }
+	  ha_close_idle (m, verdict, refused_types);
 	}
       catch (const std::bad_alloc &)
 	{
@@ -2153,6 +2167,12 @@ namespace cubconn
       params.broker_name = "__direct__";
       params.server_name = m.db_name;
       binding->config = params.config;
+      binding->keep_auto = false;
+      if (BOOT_NORMAL_CLIENT_TYPE (client_type))
+	{
+	  binding->type_bit = 1;
+	  binding->ha_close = m.ha_close_direct;
+	}
       if (ch.remote)
 	{
 	  /* the first frame's time limit ends here: the session waits for its client as long as it takes */

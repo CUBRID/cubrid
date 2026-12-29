@@ -57,6 +57,7 @@
 #include "db.h"
 #include "db_client_type.hpp"
 #include "error_manager.h"
+#include "lock_manager.h"	// lock_has_lock_transaction
 #include "log_impl.h"		// logtb_find_state, TRAN_UNACTIVE_2PC_PREPARE
 #include "network_interface_cl.h"	// boot_unregister_client
 #include "server_support.h"	// css_ha_server_state
@@ -541,6 +542,21 @@ namespace cubconn
       return !yielded && !is_tran_2pc_prepared ();
     }
 
+    /* The session of a csql has no transaction status of its own: each request leaves it in a transaction. It is out of
+     * one while the transaction holds nothing: no log, no lock and no snapshot, as after a commit. */
+    static void
+    set_direct_tran_status (void)
+    {
+      THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+      const LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+      if (tdes != NULL && LSA_ISNULL (&tdes->head_lsa) && !tdes->mvccinfo.snapshot.valid
+	  && !lock_has_lock_transaction (thread_p->tran_index))
+	{
+	  as_info->con_status = CON_STATUS_OUT_TRAN;
+	}
+    }
+
     static bool
     connection_is_detachable (void)
     {
@@ -553,7 +569,7 @@ namespace cubconn
     /* reclaim: set when the loop ended for the session memory where a CAS process restarted itself */
     static void
     request_loop (int fd, int client_version, const char (&driver_header)[DRIVER_HEADER_SIZE], int wake_fd,
-		  std::uint32_t token, session_stat_row &stats, bool &reclaim)
+		  std::uint32_t token, bool direct, session_stat_row &stats, bool &reclaim)
     {
       T_NET_BUF net_buf;
 
@@ -579,6 +595,10 @@ namespace cubconn
 	{
 	  /* the SIGUSR1 (re)arming of the CAS loop is retired: cancel arrives
 	   * as a tran interrupt via the control channel (#117 D4) */
+	  if (wake_fd >= 0 && direct)
+	    {
+	      set_direct_tran_status ();
+	    }
 	  if (wake_fd >= 0 && connection_is_detachable ())
 	    {
 	      /* nothing of this connection outlives a detach here: the session may be yielded while it waits */
@@ -1258,9 +1278,10 @@ namespace cubconn
       logddl_set_broker_info (shm_as_index, broker_name);
       logddl_set_ip (client_ip_str);
 
-      if (!params.direct)
+      if (!params.direct || BOOT_NORMAL_CLIENT_TYPE (params.client_type))
 	{
-	  /* an AUTO session idles to yield and be resumed; an ON session for the HA idle close and a broker reset */
+	  /* an AUTO session idles to yield and be resumed; an ON session for the HA idle close and a broker reset, the
+	   * session of a csql for the HA idle close */
 	  wake_fd = eventfd (0, EFD_CLOEXEC | EFD_NONBLOCK);
 	  if (wake_fd < 0 || !registry_auto_enable (params.token, wake_fd))
 	    {
@@ -1583,13 +1604,20 @@ namespace cubconn
       publish_stats (stats);
 
       request_loop (params.client_fd, CAS_MAKE_PROTO_VER (params.driver_header), params.driver_header, wake_fd,
-		    params.token, stats, reclaim);
+		    params.token, params.direct, stats, reclaim);
 
 retire:
       publish_retire_stats (stats);
+      if (params.direct && registry_auto_is_ha_close ())
+	{
+	  /* the answer to the statement that csql sends next: that of a client whose connection was reset */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_NO_CONNECT, 0);
+	  send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, DBMS_ERROR_INDICATOR, ER_OBJ_NO_CONNECT, er_msg ());
+	  er_clear ();
+	}
       /* cas.c's end of a connection: a yield (CHANGE CLIENT, a broker reset) keeps the session for the client's
        * next connection and session_state_timeout runs from here; any other end rolls back and ends it */
-      yielded = registry_auto_finish ();
+      yielded = registry_auto_finish () && !params.direct;	/* a csql does not come back to its session */
       /* xa_end_tran ended a branch it attached to, and the connection's index went with it: the server refuses every
        * request of such a connection with ER_LOG_UNKNOWN_TRANINDEX (net_server_request), so its end sends none */
       tran_lost = conn != NULL && conn->get_lost_tran_index () != NULL_TRAN_INDEX;
