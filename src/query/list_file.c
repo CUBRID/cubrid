@@ -3485,6 +3485,42 @@ qfile_sort_nk_limit (SORTKEY_INFO * key_info_p, int nkeys)
     }
 }
 
+/*
+ * qfile_sort_nk_max_len () - the most bytes the normalized key of a record of the sort takes, or INT_MAX when it has
+ *   a key whose bytes have no fixed size (a string, NUMERIC)
+ */
+int
+qfile_sort_nk_max_len (const SORTKEY_INFO * key_info_p)
+{
+  int i, len = 0;
+
+  for (i = 0; i < key_info_p->nk_nkeys; i++)
+    {
+      /* the marker and the value */
+      switch (key_info_p->key[i].nk_kind)
+	{
+	case QFILE_SORT_NK_SHORT:
+	case QFILE_SORT_NK_ENUM:
+	  len += 1 + 2;
+	  break;
+	case QFILE_SORT_NK_INT:
+	case QFILE_SORT_NK_FLOAT:
+	case QFILE_SORT_NK_UINT32:
+	  len += 1 + 4;
+	  break;
+	case QFILE_SORT_NK_BIGINT:
+	case QFILE_SORT_NK_DOUBLE:
+	case QFILE_SORT_NK_MONETARY:
+	case QFILE_SORT_NK_DATETIME:
+	  len += 1 + 8;
+	  break;
+	default:
+	  return INT_MAX;
+	}
+    }
+  return len;
+}
+
 /* NUMERIC: the powers of ten one multiplication scales by, and 10^39 and 10^40 as 3 limbs (most significant first),
  * the bounds of a coefficient scaled to 40 digits */
 struct qfile_sort_nk_pow10

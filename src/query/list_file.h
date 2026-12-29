@@ -202,6 +202,7 @@ extern bool qfile_sort_rec_same_keys (const SORTKEY_INFO * key_info_p, const cha
 extern int qfile_sort_rec_cmp_from (SORTKEY_INFO * key_info_p, const char *rec0, const char *rec1, int start);
 extern SORTKEY_INFO *qfile_sort_nk_key_info (SORT_CMP_FUNC * cmp_fn, void *cmp_arg);
 extern void qfile_sort_nk_limit (SORTKEY_INFO * key_info_p, int nkeys);
+extern int qfile_sort_nk_max_len (const SORTKEY_INFO * key_info_p);
 extern int qfile_get_estimated_pages_for_sorting (QFILE_LIST_ID * listid, SORTKEY_INFO * info);
 extern SORTKEY_INFO *qfile_initialize_sort_key_info (SORTKEY_INFO * info, SORT_LIST * list,
 						     QFILE_TUPLE_VALUE_TYPE_LIST * types);
