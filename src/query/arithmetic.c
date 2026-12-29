@@ -5281,6 +5281,15 @@ db_sleep (DB_VALUE * result, DB_VALUE * value)
     struct timeval now;
     struct timespec deadline;
     int wait_result = NO_ERROR;
+    /* the client half of a session evaluates it between two requests (the condition of a trigger): the wait, and the
+     * kill that looks for the thread, need a running request */
+    const bool between_requests = thread_p->m_status == cubthread::entry::status::TS_FREE;
+
+    if (between_requests)
+      {
+	thread_p->m_status = cubthread::entry::status::TS_RUN;
+	thread_p->in_process_request = true;
+      }
 
     gettimeofday (&now, NULL);
     deadline.tv_sec = now.tv_sec + msec / 1000L;
@@ -5297,7 +5306,7 @@ db_sleep (DB_VALUE * result, DB_VALUE * value)
 	    thread_unlock_entry (thread_p);
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	    error = ER_INTERRUPTED;
-	    goto end;
+	    break;
 	  }
 
 	if (wait_result == ER_CSS_PTHREAD_COND_TIMEDOUT)
@@ -5307,6 +5316,16 @@ db_sleep (DB_VALUE * result, DB_VALUE * value)
 	  }
 
 	wait_result = thread_suspend_timeout_wakeup_and_unlock_entry (thread_p, &deadline, THREAD_SLEEP_FUNC_SUSPENDED);
+      }
+
+    if (between_requests)
+      {
+	thread_p->in_process_request = false;
+	thread_p->m_status = cubthread::entry::status::TS_FREE;
+      }
+    if (error != NO_ERROR)
+      {
+	goto end;
       }
 
     db_make_int (result, 0);
