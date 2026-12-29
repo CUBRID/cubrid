@@ -997,8 +997,12 @@ qo_having_column (QO_HAVING_ENV * henv, PT_NODE * agg)
   attr = pt_get_end_path_node (attr);
 
   node = lookup_node (attr, henv->env, &dummy);
-  if (node == NULL || (seg = lookup_seg (node, attr, henv->env)) == NULL || QO_SEG_PT_NODE (seg) == NULL
-      || QO_SEG_PT_NODE (seg)->info.name.histogram == NULL)
+  if (node == NULL || (seg = lookup_seg (node, attr, henv->env)) == NULL || QO_SEG_PT_NODE (seg) == NULL)
+    {
+      return NULL;
+    }
+  qo_seg_load_histogram (henv->env, seg);
+  if (QO_SEG_PT_NODE (seg)->info.name.histogram == NULL)
     {
       return NULL;
     }
@@ -1504,6 +1508,7 @@ qo_having_env_init (QO_HAVING_ENV * henv, QO_PLAN * plan, double group_size, dou
       henv->group_size = whole_group_size;
     }
 
+  qo_seg_load_histogram (henv->env, seg);
   if (QO_SEG_PT_NODE (seg)->info.name.histogram == NULL || !histogram_get_total_rows (QO_SEG_PT_NODE (seg), &rows)
       || rows <= 0.0)
     {

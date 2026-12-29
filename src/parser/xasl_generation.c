@@ -24802,7 +24802,7 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
   if (xasl != NULL && !pt_is_subquery (select_node) && histogram_bind_watch_candidate (parser, select_node))
     {
       /* target selection for the bind-value plan variants. No condition looks at the values
-       * (real-class specs, most-common values on the column, no unique key pinning the node), so
+       * (most-common values on the column, no unique key pinning the node, a choice of access path for one table), so
        * whatever values the plan was chosen under, every compile of the statement gives the same
        * answer and the flag travels with every variant of it. Only the statement's own header
        * is read, and its walk covers the subqueries, so a subquery is not judged on its own. */
@@ -30913,7 +30913,8 @@ pt_append_omitted_on_update_expr_assignments (PARSER_CONTEXT * parser, PT_NODE *
 	    }
 
 	  /* add attribute to default_expr_attrs list */
-	  new_lhs_of_assign = parser_new_node (parser, PT_NAME);
+	  /* copies: the tree of a prepared statement outlives the class, which a rollback takes out of the cache */
+	  new_lhs_of_assign = pt_name (parser, att->header.name);
 	  if (new_lhs_of_assign == NULL)
 	    {
 	      if (default_expr_attrs != NULL)
@@ -30923,8 +30924,7 @@ pt_append_omitted_on_update_expr_assignments (PARSER_CONTEXT * parser, PT_NODE *
 	      PT_INTERNAL_ERROR (parser, "allocate new node");
 	      return ER_FAILED;
 	    }
-	  new_lhs_of_assign->info.name.original = att->header.name;
-	  new_lhs_of_assign->info.name.resolved = cls->header.ch_name;
+	  new_lhs_of_assign->info.name.resolved = pt_append_string (parser, NULL, cls->header.ch_name);
 	  new_lhs_of_assign->info.name.spec_id = spec_id;
 
 	  PT_NODE *new_rhs_of_assign = pt_make_expression_default_expr (parser, NULL, att->on_update_default_expr);
