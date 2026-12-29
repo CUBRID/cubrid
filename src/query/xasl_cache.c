@@ -1293,8 +1293,7 @@ xcache_find_sha1 (THREAD_ENTRY * thread_p, const SHA1Hash * sha1, const XASL_CAC
       else
 	{
 	  bool recompile_needed;
-
-	  error_code = xcache_check_recompilation_threshold (thread_p, *xcache_entry, &recompile_needed);
+	  int error_code = xcache_check_recompilation_threshold (thread_p, *xcache_entry, &recompile_needed);
 	  if (error_code != NO_ERROR)
 	    {
 	      xcache_unfix (thread_p, *xcache_entry);

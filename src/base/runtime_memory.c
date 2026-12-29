@@ -442,7 +442,9 @@ alignas (64) static pthread_mutex_t g_side_l1_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Monotonic thread ID, heap ID, and fallback generation counters (0 is reserved) */
 static uint64_t g_next_tid = 1;
 static uint64_t g_next_heap_id = 1;
+#if !defined (CS_MODE)
 static uint64_t g_next_qctx_gen = 1;
+#endif /* !CS_MODE */
 static thread_local uint64_t tls_rtmem_tid = 0;
 
 /* ==========================================================================
@@ -4453,8 +4455,6 @@ rtmem_shard_return_empty_extent (rtmem_qctx_shard_t * shard, rtmem_extent_meta_t
 static void
 rtmem_shard_drain_remote (rtmem_qctx_shard_t * shard, bool release)
 {
-  rtmem_query_ctx_t *qctx = shard->qctx;
-
   rtmem_extent_meta_t *dlist =
     __atomic_exchange_n (&shard->remote_large_free, (rtmem_extent_meta_t *) NULL, __ATOMIC_ACQUIRE);
   while (dlist != NULL)
