@@ -7269,7 +7269,9 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
     }
 
   signaled = false;
-  for (i = 0; i < LOGTB_RETRY_SLAM_MAX_TIMES && error_code == NO_ERROR && !killed; i++)
+  /* css_shutdown_conn_by_tran_index () waits LOGTB_SLAM_WAIT_SECONDS for a connection of a worker to close and does not
+   * for a session of the server: the seconds are spent here */
+  for (i = 0; i < LOGTB_RETRY_SLAM_MAX_TIMES + LOGTB_SLAM_WAIT_SECONDS && error_code == NO_ERROR && !killed; i++)
     {
       LOG_TDES *tdes;
 
