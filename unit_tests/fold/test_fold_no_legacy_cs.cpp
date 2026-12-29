@@ -138,9 +138,15 @@ TEST (FoldNoLegacyCs, LegacyRequestProtocolIsRefused)
 			 + padded_packet (raw_client::net_header (2, 0, 2, (int) payload.size ()))
 			 + padded_packet (payload)));
 
-  // Server replies immediately with the error packet and release string (no hang); client closes.
+  // Server replies immediately with the error packet and release string (no hang), and ends the connection.
   char buf[4096];
   const ssize_t n = recv (fd, buf, sizeof (buf), 0);
+  ssize_t more = n;
+  while (more > 0)
+    {
+      more = recv (fd, buf, sizeof (buf), 0);
+    }
+  EXPECT_EQ (more, 0) << "server must close the refused connection (errno=" << errno << ")";
   const double elapsed = std::chrono::duration<double> (std::chrono::steady_clock::now () - t0).count ();
   close (fd);
 

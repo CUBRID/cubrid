@@ -1367,8 +1367,20 @@ namespace
       "the server's own stdout, for a thread that runs no csql's request and no tool's utility"
     },
     {
+      "func_type.cpp pt_eval_prop_self_check_funcs",
+      "a debug build's check of its table, run by the client libraries only (parser_create_parser)"
+    },
+    {
       "log_applier.c",
       "the HA applier, a daemon of the server that runs for no tool's request"
+    },
+    {
+      "type_checking.c pt_eval_prop_check_overload",
+      "a debug build's check of its table, run by the client libraries only (parser_create_parser)"
+    },
+    {
+      "type_checking.c pt_eval_prop_self_check_ops",
+      "a debug build's check of its table, run by the client libraries only (parser_create_parser)"
     },
     {
       "util_common.c util_make_ha_conf",
@@ -1377,6 +1389,10 @@ namespace
     {
       "util_common.c util_print_deprecated",
       "called by a tool's own option parsing (addvoldb), never in the server"
+    },
+    {
+      "util_common.c util_print_usage",
+      "called by cub_admin for a command line that it cannot parse, never in the server"
     },
     {
       "util_cs.c util_server_stderr",

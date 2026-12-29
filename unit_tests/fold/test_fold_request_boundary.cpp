@@ -292,8 +292,9 @@ TEST_F (FoldRequestBoundary, PrivateHeapIsClearedAtRequestEnd)
     }
   else
     {
+      // a cleared heap keeps up to 1 MiB of what it had for the next request (RTMEM_RETAIN_CAP)
       EXPECT_GT (after_first, 0);
-      EXPECT_LE (after_all, after_first);
+      EXPECT_LE (after_all, 1024 * 1024);
     }
 }
 

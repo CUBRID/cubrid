@@ -53,7 +53,7 @@ namespace fold_test
     const int CLIENT_TYPE_CSQL = 2;
     const unsigned char CAS_FC_CSQL_REQUEST = 55;
     const int CAS_CSQL_SUB_SESSION_CMD = 2;
-    const int CAS_CSQL_FLAG_SYSADM = 1 << 9;
+    const int CAS_CSQL_FLAG_SYSADM = 1 << 10;
     const unsigned char BROKER_SUPPORT_SESSION_CANCEL = 0x10;
 
     inline std::string le32 (uint32_t v)

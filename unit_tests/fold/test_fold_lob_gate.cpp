@@ -239,7 +239,8 @@ class FoldLobGateReadOnlyServer : public ::testing::Test
     }
 
     // On a read_only=yes server a LOB is read (an internal BLOB/CLOB, CBRD-26929, is read as any value), a new one
-    // is refused where the statement takes it (cci_bind_param uploads it), and the connection goes on.
+    // is refused where the statement takes it, and the connection goes on. A value of up to 64 KB is bound with the
+    // statement (CBRD-28456) and the statement is refused; a larger one is uploaded by cci_bind_param, which fails.
     void reads_and_refuses_writes (int broker)
     {
       const int files = lob_files ();
@@ -252,6 +253,11 @@ class FoldLobGateReadOnlyServer : public ::testing::Test
       EXPECT_EQ (d.sql ("SELECT COUNT(*) FROM lobt_s").value (), "3");
       d.rollback ();
       step = lob_write (d, "lobt_s", 7, 500);
+      EXPECT_EQ (step.at, "insert");
+      EXPECT_EQ (step.code, ER_DB_NO_MODIFICATIONS);
+      EXPECT_EQ (d.sql ("SELECT COUNT(*) FROM lobt_s").value (), "3");
+      d.rollback ();
+      step = lob_write (d, "lobt_s", 7, 100000);
       EXPECT_EQ (step.at, "insert");
       EXPECT_EQ (step.code, CCI_ER_DBMS);
       EXPECT_EQ (d.sql ("SELECT COUNT(*) FROM lobt_s").value (), "3");
