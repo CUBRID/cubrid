@@ -112,8 +112,9 @@ class csql_hangup_watch
   public:
     /* site: the unit tests' step site of a hangup, told apart for a log receiver's request */
     csql_hangup_watch (SOCKET fd, int tran_index, const char *site = "toolwire.hangup")
-      : m_wake (eventfd (0, EFD_CLOEXEC))
+      : m_wake (eventfd (0, EFD_CLOEXEC)), m_outer (current)
     {
+      current = this;
       if (m_wake < 0)
 	{
 	  return;		/* no watch: the statement runs as it would without it */
@@ -122,12 +123,13 @@ class csql_hangup_watch
       const int client_id = conn != NULL ? conn->client_id : -1;
       try
 	{
-	  m_thread = std::thread ([fd, tran_index, client_id, site, wake = m_wake] ()
+	  m_thread = std::thread ([this, fd, tran_index, client_id, site, wake = m_wake] ()
 	  {
 	    struct pollfd pfd[2] = { { fd, POLLRDHUP, 0 }, { wake, POLLIN, 0 } };
 
 	    if (poll (pfd, 2, -1) > 0 && (pfd[0].revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0)
 	      {
+		m_left.store (true);
 		interrupt (tran_index, client_id);
 	      }
 	  });
@@ -148,9 +150,16 @@ class csql_hangup_watch
 	{
 	  close (m_wake);
 	}
+      current = m_outer;
+    }
+
+    static bool client_left (void)
+    {
+      return current != nullptr && current->m_left.load ();
     }
 
   private:
+    static thread_local csql_hangup_watch *current;	/* of the request that the thread runs */
     /* what a connection worker does when its client closes (handle_connection_close): the interrupt, and the wake
      * of a thread of the transaction suspended in a wait (a log writer waiting for the next flush). It reaches engine
      * code that needs a thread entry and its error context: register this foreign thread the way the adoption control
@@ -177,7 +186,23 @@ class csql_hangup_watch
 
     int m_wake;
     std::thread m_thread;
+    csql_hangup_watch *m_outer;
+    std::atomic<bool> m_left { false };
 };
+
+thread_local csql_hangup_watch *csql_hangup_watch::current = nullptr;
+
+/*
+ * util_server_client_left () - whether the client of the request that this thread runs is gone, or the server stops
+ *
+ * Note: the interrupt of a request is taken by the first statement that sees it. A utility that goes on after
+ *       ER_INTERRUPTED (a query timeout) asks here whether it has a client to go on for.
+ */
+bool
+util_server_client_left (void)
+{
+  return csql_hangup_watch::client_left ();
+}
 
 static void
 csql_capture_error ()

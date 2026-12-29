@@ -82,7 +82,7 @@
 #define CHKSUM_TABLE_SCHEMA_REPID_COL	"representation_id"
 
 #define CHKSUM_STOP_ON_ERROR(err, arg) (((err) != NO_ERROR) && \
-      ((ER_IS_SERVER_DOWN_ERROR(err) == true) || \
+      ((ER_IS_SERVER_DOWN_ERROR(err) == true) || chksum_client_left () || \
       ((arg)->cont_on_err == false)))
 
 /* In the server the utility runs for a thin command tool on its session's thread: what the utility keeps is the
@@ -106,6 +106,29 @@ static thread_local FILE *chksum_Sv_log = NULL;
 #define CHKSUM_TLS
 #define CHKSUM_STDOUT stdout
 #endif
+
+/* whether the tool is gone that this run is for, or the server stops: the end of the process ended the run */
+static bool
+chksum_client_left (void)
+{
+#if defined (SERVER_MODE)
+  return util_server_client_left ();
+#else
+  return false;
+#endif
+}
+
+static void
+chksum_sleep (int msecs)
+{
+  while (msecs > 0 && !chksum_client_left ())
+    {
+      const int slice = MIN (msecs, 100);
+
+      SLEEP_MILISEC (0, slice);
+      msecs -= slice;
+    }
+}
 
 #define CHKSUM_PRINT_AND_LOG(fp, ...) \
   do {\
@@ -2103,7 +2126,7 @@ chksum_start (CHKSUM_ARG * chksum_arg)
 		{
 		  (void) db_abort_transaction ();
 
-		  if (error != ER_INTERRUPTED)
+		  if (error != ER_INTERRUPTED || chksum_client_left ())
 		    {
 		      break;
 		    }
@@ -2111,7 +2134,7 @@ chksum_start (CHKSUM_ARG * chksum_arg)
 		  error = NO_ERROR;
 		  force_refetch_class_info = true;
 
-		  SLEEP_MILISEC (0, chksum_arg->sleep_msecs);
+		  chksum_sleep (chksum_arg->sleep_msecs);
 		  continue;
 		}
 
@@ -2132,7 +2155,7 @@ chksum_start (CHKSUM_ARG * chksum_arg)
 	    {
 	      (void) db_abort_transaction ();
 
-	      if (error != ER_INTERRUPTED)
+	      if (error != ER_INTERRUPTED || chksum_client_left ())
 		{
 		  break;
 		}
@@ -2140,7 +2163,7 @@ chksum_start (CHKSUM_ARG * chksum_arg)
 	      error = NO_ERROR;
 	      force_refetch_class_info = true;
 
-	      SLEEP_MILISEC (0, chksum_arg->sleep_msecs);
+	      chksum_sleep (chksum_arg->sleep_msecs);
 	      continue;
 	    }
 
@@ -2150,7 +2173,7 @@ chksum_start (CHKSUM_ARG * chksum_arg)
 	    {
 	      (void) db_abort_transaction ();
 
-	      if (error != ER_INTERRUPTED)
+	      if (error != ER_INTERRUPTED || chksum_client_left ())
 		{
 		  break;
 		}
@@ -2158,7 +2181,7 @@ chksum_start (CHKSUM_ARG * chksum_arg)
 	      error = NO_ERROR;
 	      force_refetch_class_info = true;
 
-	      SLEEP_MILISEC (0, chksum_arg->sleep_msecs);
+	      chksum_sleep (chksum_arg->sleep_msecs);
 	      continue;
 	    }
 
@@ -2181,7 +2204,7 @@ chksum_start (CHKSUM_ARG * chksum_arg)
 	      chunk_id++;
 	    }
 
-	  SLEEP_MILISEC (0, chksum_arg->sleep_msecs);
+	  chksum_sleep (chksum_arg->sleep_msecs);
 	}
 
       parser_free_parser (parser);

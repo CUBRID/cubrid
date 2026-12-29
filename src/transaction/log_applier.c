@@ -970,11 +970,21 @@ la_run_delete (la_run * run)
   delete run;
 }
 
-/* every read of the flag takes the stop request of the applier's HA thread group in */
+/* a session runs applyinfo: its waits for a copy log end when its client leaves, as they ended with the process */
+static bool
+la_session_is_interrupted (void)
+{
+  bool continue_checking;
+
+  return css_ha_group_current () == NULL
+    && logtb_is_interrupted (thread_get_thread_entry_info (), false, &continue_checking);
+}
+
+/* every read of the flag takes the stop request of the applier's HA thread group in, or the interrupt of the session */
 static bool &
 la_need_shutdown_ref (void)
 {
-  if (!la_Run->need_shutdown && css_ha_group_stop_requested ())
+  if (!la_Run->need_shutdown && (css_ha_group_stop_requested () || la_session_is_interrupted ()))
     {
       la_Run->need_shutdown = true;
       la_Run->shutdown_by_signal = true;
@@ -2859,6 +2869,10 @@ la_log_io_read_with_max_retries (char *vname, int vdes, void *io_pgptr, LOG_PHY_
 	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_PB_BAD_PAGEID, 2, pageid, vname);
 	  /* TODO: wait until exist? */
 	  usleep (100 * 1000);
+	  if (la_applier_need_shutdown)
+	    {
+	      return ER_PB_BAD_PAGEID;
+	    }
 	  continue;
 	}
       else if (nbytes < 0)
@@ -5600,6 +5614,12 @@ la_find_log_pagesize (LA_ACT_LOG * act_log, const char *logpath, const char *dbn
 	  er_log_debug (ARG_FILE_LINE, "Active log file(%s) isn't prepared. waiting...", act_log->path);
 
 	  LA_SLEEP (0, 200 * 1000);
+	  if (la_applier_need_shutdown)
+	    {
+	      /* there is no header to go on with */
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	      return ER_INTERRUPTED;
+	    }
 
 	  if (la_is_active_log_replaced (act_log))
 	    {
