@@ -232,8 +232,10 @@ rtmem_heap_is_aborted_fast (UINTPTR heap_id, bool is_told)
 }
 
 /* Tunable buffer allocation backed by the caller thread's runtime segment pool (not counted as untunable). */
-extern void *rtmem_workbuf_alloc (size_t size);
-extern void rtmem_workbuf_free (void *ptr, size_t size);
+/* gap_from .. gap_to: the part of the buffer that its owner does not write yet, whole granules, not counted. It only shrinks. */
+extern void *rtmem_workbuf_alloc (size_t size, size_t gap_from, size_t gap_to);
+extern void rtmem_workbuf_shrink_gap (void *ptr, size_t gap_from, size_t gap_to, size_t taken_bytes);
+extern void rtmem_workbuf_free (void *ptr, size_t size, size_t gap_bytes);
 
 extern void rtmem_heap_bind_account (UINTPTR heap_id, rtmem_query_account_t * account);
 extern rtmem_query_account_t *rtmem_heap_get_account (UINTPTR heap_id);

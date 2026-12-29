@@ -4997,6 +4997,9 @@ qfile_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * recdes_p, void *
 	    }
 	}
 
+      /* no page is held here */
+      WORKMEM_PAY_GROWTH_DEBT (thread_p);
+
       /* Acquire the next page via shared sector scan (membuf CAS + atomic sector steal).
        * Overflow and empty pages are skipped inside get_next_page. */
       PAGE_PTR page_p = state->page_iter.get_next_page (thread_p, *state->sector_scan);

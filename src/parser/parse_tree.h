@@ -2809,6 +2809,10 @@ struct pt_insert_info
   PT_NODE *waitsecs_hint;	/* lock timeout in seconds */
   PT_HINT_ENUM hint;		/* hint flag */
   PT_NODE *odku_assignments;	/* ON DUPLICATE KEY UPDATE assignments */
+  PT_NODE *odku_source_refs;	/* INSERT ... SELECT: the columns of the source that odku_assignments read, as they were
+				 * before view translation. The source SELECT carries them as hidden columns, in this
+				 * order (mq_carry_odku_source_refs) */
+  int odku_source_pos;		/* position of the first of them in the select list of the source */
   bool do_replace;		/* REPLACE statement was given */
   PT_NODE *insert_mode;		/* insert execution mode */
   PT_NODE *non_null_attrs;	/* attributes with not null constraint */
@@ -3511,6 +3515,8 @@ struct pt_merge_info
 #define PT_MERGE_INFO_INSERT_ONLY 4
 /* name resolution filled in the INSERT column list the statement omits */
 #define PT_MERGE_INFO_INSERT_COLUMNS_FILLED 8
+/* the DELETE condition holds the assigned values already (mq_check_merge_derived_target ()) */
+#define PT_MERGE_INFO_DELETE_COND_ASSIGNED 16
   short flags;			/* statement specific flags */
 };
 
@@ -4274,6 +4280,9 @@ struct parser_node
 					 * is not reached by CCI/JDBC prepared statements. */
     unsigned limit_guess_unpeeked:1;	/* CBRD-28454: the plan carries LIMIT_GUESS_UNPEEKED: one of the reasons
 					 * for hv_pred_plan_unpeeked is a LIMIT priced by its guess */
+    unsigned limit_opt_unchecked:1;	/* the plan of the XASL cache was made for a LIMIT (MRO or SORT-LIMIT) and the
+					 * prepare took it without seeing the LIMIT of this session: the first
+					 * execution checks its value */
     unsigned plan_deferred:1;	/* CBRD-28656: the prepare found no plan in the XASL cache and made none: a
 				 * histogram prices one of the statement's host variable predicates, so the
 				 * plan the prepare would make is the one the first execution replaces. The

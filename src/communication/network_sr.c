@@ -483,6 +483,10 @@ net_server_init (void)
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sqst_update_statistics;
 
+  req_p = &net_Requests[NET_SERVER_QST_UPDATE_NEW_INDEX_STATISTICS];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = sqst_update_new_index_statistics;
+
   req_p = &net_Requests[NET_SERVER_QST_LOG_STATS_PROGRESS];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sqst_log_stats_progress;
