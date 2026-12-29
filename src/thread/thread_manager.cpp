@@ -46,12 +46,13 @@
 #include "resources.hpp"
 
 #include <cassert>
+#include <limits>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 namespace cubthread
 {
-  thread_local entry *tl_Entry_p = NULL;
+  THREAD_LOCAL_TRIVIAL entry *tl_Entry_p = NULL;
 
   manager::manager (void)
     : m_max_threads (0)
@@ -91,7 +92,9 @@ namespace cubthread
 
     m_available_entries_count = m_max_threads;
 
-    m_all_entries = new entry[m_max_threads];
+    // entry::index is an int. The cast tells GCC 14 that the array size cannot overflow (-Walloc-size-larger-than)
+    assert (m_max_threads < (std::size_t) std::numeric_limits<int>::max ());
+    m_all_entries = new entry[static_cast<unsigned int> (m_max_threads)];
     m_entry_dispatcher = new entry_dispatcher (m_all_entries, m_max_threads);
 #endif // not SA_MODE = SERVER_MODE
   }
@@ -280,6 +283,11 @@ namespace cubthread
   void
   manager::return_lock_free_transaction_entries (void)
   {
+    if (m_lf_tran_sys == NULL)
+      {
+	// the boot failed before the entries got their transactions (initialize_thread_entries ())
+	return;
+      }
     for (std::size_t index = 0; index < m_max_threads; index++)
       {
 	m_all_entries[index].return_lock_free_transaction_entries ();
@@ -388,7 +396,16 @@ namespace cubthread
     assert (Manager != NULL);
 
     Manager->set_max_thread_count_from_config ();
-    Manager->alloc_entries ();
+    try
+      {
+	Manager->alloc_entries ();
+      }
+    catch (const std::bad_alloc &)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		(size_t) get_max_thread_count () * sizeof (entry));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
 #endif // SERVER_MODE
 
     // note: even though SA_MODE does not really need to synchronize access on lock-free structures, it is better to
@@ -434,17 +451,6 @@ namespace cubthread
     // the main/system thread entry; lives outside manager::get_all_entries (). may be NULL before initialize ()
     // or after finalize (). in SA_MODE this is the only entry (get_all_entries () is empty).
     return Main_entry_p;
-  }
-
-  entry &
-  get_entry (void)
-  {
-    // shouldn't be called
-    // todo: add thread_p to error manager; or something
-    // er_print_callstack (ARG_FILE_LINE, "warning: manager::get_entry is called");
-    // todo
-    assert (tl_Entry_p != NULL);
-    return *tl_Entry_p;
   }
 
   void

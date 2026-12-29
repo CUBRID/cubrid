@@ -109,7 +109,6 @@ log_postpone_cache::add_redo_data (const log_prior_node &node)
       m_is_redo_data_buf_full = true;
       return;
     }
-
   try
     {
       if (FI_INSERTED (FI_TEST_LOG_MANAGER_POSTPONE_CACHE_ADD_BAD_ALLOC))
@@ -120,7 +119,7 @@ log_postpone_cache::add_redo_data (const log_prior_node &node)
     }
   catch (const std::bad_alloc &)
     {
-      // As when the data does not fit
+      // No memory for it. The postpones are read from the log.
       m_is_redo_data_buf_full = true;
       return;
     }
