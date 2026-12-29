@@ -1903,9 +1903,14 @@ db_keep_text_values (DB_SESSION * session, int count, const DB_VALUE * values)
     }
   for (int i = 0; i < count; i++)
     {
-      pr_clone_value (&values[i], &session->text_values[i]);
+      const int error = pr_clone_value (&values[i], &session->text_values[i]);
+      session->text_value_count = i + 1;
+      if (error != NO_ERROR)
+	{
+	  db_forget_text_values (session);
+	  return error;
+	}
     }
-  session->text_value_count = count;
   return NO_ERROR;
 }
 
@@ -1965,7 +1970,10 @@ db_forget_host_var_positions (DB_SESSION * session)
       if (i < session->text_value_count)
 	{
 	  pr_clear_value (&parser->host_variables[i]);
-	  pr_clone_value (&session->text_values[i], &parser->host_variables[i]);
+	  if (pr_clone_value (&session->text_values[i], &parser->host_variables[i]) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, NULL, er_msg ());
+	    }
 	}
     }
   if (parser->host_var_format_classes != NULL)
@@ -2150,6 +2158,13 @@ db_compile_statement_local_internal (DB_SESSION * session)
 	{
 	  return err;
 	}
+    }
+
+  pt_prelock_cached_classes (parser, statement);
+  if (pt_has_error (parser))
+    {
+      pt_report_to_ersys_with_statement (parser, PT_SYNTAX, statement);
+      return er_errid ();
     }
 
   /*
@@ -3554,6 +3569,11 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
       /* DML compiles with the values bound: a client-side trigger UPDATE evaluates them at compile */
       pt_set_host_variables (typed->parser, count, values);
       typed->parser->flag.set_host_var = 0;
+      if (pt_has_error (typed->parser) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the compilation would forget the error and read a value that was not copied */
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   typed->bind_domains_from = bind_domains_from;
   err = db_compile_statement_local (typed);
@@ -4260,6 +4280,24 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	  statement->flag.hv_pred_plan_unpeeked = 0;
 	}
 
+      if (statement->flag.limit_opt_unchecked && parser->flag.set_host_var)
+	{
+	  /* the prepare took a plan made for a LIMIT without seeing this session's; a plan made above for these
+	   * values has its own flags and passes */
+	  statement->flag.limit_opt_unchecked = 0;
+	  if (statement->xasl_id != NULL && PT_IS_QUERY (statement)
+	      && pt_recompile_for_limit_optimizations (parser, statement, statement->info.query.limit_opt_flags))
+	    {
+	      err = do_replan_statement_with_bind_peek (parser, statement);
+	      if (err != NO_ERROR)
+		{
+		  update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
+		  assert (result == NULL || *result == NULL);
+		  return err;
+		}
+	    }
+	}
+
       if (statement->flag.plan_deferred && statement->xasl_id == NULL)
 	{
 	  /* CBRD-28656: the prepare left the plan to this execution and the watch above did not make it: no value
@@ -4746,7 +4784,7 @@ values_list_to_values_array (PARSER_CONTEXT * parser, PT_NODE * values_list, DB_
 	      err = er_errid ();
 	      goto error_exit;
 	    }
-	  pr_clone_value (&val, &values.vals[i]);
+	  err = pr_clone_value (&val, &values.vals[i]);
 	  pr_clear_value (&val);
 	}
       else
@@ -4756,11 +4794,18 @@ values_list_to_values_array (PARSER_CONTEXT * parser, PT_NODE * values_list, DB_
 	  db_val = pt_value_to_db (parser, current_value);
 	  if (db_val == NULL)
 	    {
-	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+	      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+		}
 	      err = er_errid ();
 	      goto error_exit;
 	    }
-	  pr_clone_value (db_val, &values.vals[i]);
+	  err = pr_clone_value (db_val, &values.vals[i]);
+	}
+      if (err != NO_ERROR)
+	{
+	  goto error_exit;
 	}
     }
 
@@ -5780,8 +5825,9 @@ exit:
 /*
  * do_replan_statement_with_bind_peek () - regenerate plan selection and XASL from an
  *   already-compiled statement with the CURRENT bind values in place, so the optimizer's
- *   histogram probes price the predicates with the actual values. Only called when the
- *   statement has a host-variable predicate the histogram can use (see the call sites).
+ *   histogram probes price the predicates with the actual values. Called for a host-variable
+ *   predicate the histogram can use, and for a cached plan made for a LIMIT that the LIMIT of
+ *   this execution does not allow, with or without a histogram (see the call sites).
  *   The values only price the plan: the host variables keep their compiled domains.
  * return : error code
  * parser (in)    : parser holding the compiled statement and the bound values

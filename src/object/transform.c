@@ -708,7 +708,13 @@ set_auto_increment_serial_name (char *serial_name, const char *class_name, const
       assert ((class_only_length + AUTO_INCREMENT_SERIAL_NAME_EXTRA_LENGTH + attr_length) < (int) sizeof (name_buf));
 
       // original serial name is too long, we need to generate a unique name using md5 hash value of the original serial name
-      copy_length = sprintf (name_buf, "%s_ai_%s", dot + 1, attr_name);
+      copy_length = snprintf (name_buf, sizeof (name_buf), "%s_ai_%s", dot + 1, attr_name);
+      if (copy_length < 0 || copy_length >= (int) sizeof (name_buf))
+	{
+	  assert (false);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  return ER_GENERIC_ERROR;
+	}
       pos = crypt_md5_buffer_hex (name_buf, copy_length, md5_str + 1);
       if (pos != NO_ERROR)
 	{

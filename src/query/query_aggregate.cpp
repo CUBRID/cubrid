@@ -51,6 +51,7 @@
 #include "perf_monitor.h"
 #include "thread_manager.hpp"
 
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -221,12 +222,7 @@ qdata_process_distinct_or_sort (cubthread::entry *thread_p, const VAL_DESCR *vd,
   QFILE_LIST_ID *list_id_p;
   int ls_flag = QFILE_FLAG_DISTINCT;
 
-  /* since max(distinct a) == max(a), handle these without distinct processing */
-  if (agg_p->function == PT_MAX || agg_p->function == PT_MIN)
-    {
-      agg_p->option = Q_ALL;
-      return NO_ERROR;
-    }
+  assert (xasl_aggregate_uses_list (agg_p));
 
   type_list.type_cnt = 1;
   type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, sizeof (TP_DOMAIN *));
@@ -399,16 +395,17 @@ qdata_initialize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_
 	  /* the group's values in memory, the list opened only when they outgrow it (qdata_distinct_mem_add ()) */
 	  qdata_distinct_mem_clear (agg_p);
 	}
-      else if (agg_p->option == Q_DISTINCT || agg_p->sort_list != NULL)
+      else if (xasl_aggregate_uses_list (agg_p))
 	{
-	  /* NOTE: cume_dist and percent_rank do NOT need sorting */
-	  if (agg_p->function != PT_CUME_DIST && agg_p->function != PT_PERCENT_RANK)
+	  if (qdata_process_distinct_or_sort (thread_p, vd, agg_p, query_id) != NO_ERROR)
 	    {
-	      if (qdata_process_distinct_or_sort (thread_p, vd, agg_p, query_id) != NO_ERROR)
-		{
-		  return ER_FAILED;
-		}
+	      return ER_FAILED;
 	    }
+	}
+      else if (agg_p->function == PT_MAX || agg_p->function == PT_MIN)
+	{
+	  /* since max(distinct a) == max(a), handle these without distinct processing */
+	  agg_p->option = Q_ALL;
 	}
 
       if (agg_p->function == PT_CUME_DIST || agg_p->function == PT_PERCENT_RANK)
@@ -966,10 +963,10 @@ static inline bool
 qdata_agg_may_share_accumulator (const cubxasl::aggregate_list_node *agg_p, const VAL_DESCR *vd)
 {
   /* qdata_agg_is_plain_sum_avg () also guarantees operands != NULL.
-   * Keep agg_optimized as a runtime check: it can skip aggregate evaluation,
+   * Keep is_answered as a runtime check: it can skip aggregate evaluation,
    * leaving no accumulator for a sharer to copy. TYPE_INARITH compatibility
    * is checked by qdata_agg_share_args_equal (). */
-  return (qdata_agg_is_plain_sum_avg (agg_p) && !agg_p->flag.agg_optimized
+  return (qdata_agg_is_plain_sum_avg (agg_p) && !agg_p->is_answered
 	  && (agg_p->operands->value.type == TYPE_CONSTANT || agg_p->operands->value.type == TYPE_INARITH)
 	  && agg_p->accumulator_domain.value_dom != NULL);
 }
@@ -1286,9 +1283,9 @@ qdata_evaluate_aggregate_batch (cubthread::entry *thread_p, cubxasl::aggregate_l
       INT64 n_added = 0;
 
       /* skip_optimized: the serial loop leaves an aggregate the optimizer answered before the
-       * scan (agg_optimized) and an ended one alone; a parallel worker's loop accumulates them
+       * scan (is_answered) and an ended one alone; a parallel worker's loop accumulates them
        * like any other, and the coordinator takes the workers' sums */
-      if (accumulator->shared_from > 0 || (skip_optimized && (agg_p->flag.agg_optimized || agg_p->is_ended)))
+      if (accumulator->shared_from > 0 || (skip_optimized && (agg_p->is_answered || agg_p->is_ended)))
 	{
 	  continue;
 	}
@@ -1534,7 +1531,8 @@ qdata_agg_operand_prog_compile (cubthread::entry *thread_p, cubxasl::aggregate_l
     {
       n_aggs++;
     }
-  bases = (int *) malloc (sizeof (int) * n_aggs);
+  cubmem::no_refusal scope (sizeof (int) * n_aggs);	/* nothing to tell an error by */
+  bases = (int *) db_private_alloc (thread_p, sizeof (int) * n_aggs);
   if (bases == NULL)
     {
       return;
@@ -1550,7 +1548,7 @@ qdata_agg_operand_prog_compile (cubthread::entry *thread_p, cubxasl::aggregate_l
     {
       agg_p->operand_prog_base = bases[k];
     }
-  free_and_init (bases);
+  db_private_free_and_init (thread_p, bases);
   if (prog == NULL)
     {
       return;
@@ -1614,7 +1612,7 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
       /* determine accumulator */
       accumulator = (alt_acc_list != NULL ? &alt_acc_list[cell] : &agg_p->accumulator);
 
-      if (agg_p->flag.agg_optimized || agg_p->is_ended)
+      if (agg_p->is_answered || agg_p->is_ended)
 	{
 	  continue;
 	}
@@ -1743,7 +1741,6 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 	}
 
       TP_DOMAIN *agg_domain = agg_p->domain;
-      const DB_TYPE agg_operand_type = agg_p->opr_dbtype;
 
       /* fetch operands value. aggregate regulator variable should only contain constants */
       REGU_VARIABLE_LIST operand = NULL;
@@ -1798,6 +1795,7 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 		  if (qdata_copy_to_accumulator (&agg_p->accumulator_domain, &stack_values[0], accumulator->value,
 						 false) != NO_ERROR)
 		    {
+		      qdata_clear_value_array (stack_values, n_values);
 		      return ER_FAILED;
 		    }
 		  agg_p->is_ended = true;
@@ -1814,6 +1812,7 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 		  if (qdata_copy_to_accumulator (&agg_p->accumulator_domain, &stack_values[0], accumulator->value,
 						 false) != NO_ERROR)
 		    {
+		      qdata_clear_value_array (stack_values, n_values);
 		      return ER_FAILED;
 		    }
 		  agg_p->is_ended = true;
@@ -1842,7 +1841,13 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 	  if (agg_p->function == PT_JSON_ARRAYAGG)
 	    {
 	      // this creates a new JSON_DOC with the type DB_JSON_NULL
-	      db_make_json (db_value_p, db_json_allocate_doc (), true);
+	      JSON_DOC *null_doc = db_json_allocate_doc ();
+	      if (null_doc == NULL)
+		{
+		  qdata_clear_value_array (stack_values, n_values);
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      db_make_json (db_value_p, null_doc, true);
 	    }
 	  /*
 	   * for JSON_OBJECTAGG we need to include keep track of key-value pairs
@@ -1869,7 +1874,13 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 	{
 	  if (DB_IS_NULL (&stack_values[1]))
 	    {
-	      db_make_json (&stack_values[1], db_json_allocate_doc (), true);
+	      JSON_DOC *null_doc = db_json_allocate_doc ();
+	      if (null_doc == NULL)
+		{
+		  qdata_clear_value_array (stack_values, n_values);
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      db_make_json (&stack_values[1], null_doc, true);
 	    }
 	}
 
@@ -1878,7 +1889,7 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
        * which will be distinct-ified and counted/summed/averaged
        * in qdata_finalize_aggregate_list ()
        */
-      if (agg_p->option == Q_DISTINCT || agg_p->sort_list != NULL)
+      if (xasl_aggregate_uses_list (agg_p))
 	{
 	  /* convert domain to the median domains (number, date/time) to make 1,2,11 '1','2','11' result the same */
 	  if (QPROC_IS_INTERPOLATION_FUNC (agg_p))
@@ -1951,6 +1962,7 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 		{
 		  assert (er_errid () != NO_ERROR);
 
+		  qdata_clear_value_array (stack_values, n_values);
 		  return ER_FAILED;
 		}
 	    }
@@ -1973,72 +1985,6 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PERCENTILE_FUNC_INVALID_PERCENTILE_RANGE, 1,
 			      percentile->cur_group_percentile);
 		      return ER_FAILED;
-		    }
-		}
-
-	      if (agg_p->sort_list == NULL)
-		{
-		  TP_DOMAIN_STATUS status;
-
-		  /* host var or constant */
-		  switch (agg_operand_type)
-		    {
-		    case DB_TYPE_SHORT:
-		    case DB_TYPE_INTEGER:
-		    case DB_TYPE_BIGINT:
-		    case DB_TYPE_FLOAT:
-		    case DB_TYPE_DOUBLE:
-		    case DB_TYPE_MONETARY:
-		    case DB_TYPE_NUMERIC:
-		    case DB_TYPE_DATE:
-		    case DB_TYPE_DATETIME:
-		    case DB_TYPE_DATETIMELTZ:
-		    case DB_TYPE_DATETIMETZ:
-		    case DB_TYPE_TIMESTAMP:
-		    case DB_TYPE_TIMESTAMPLTZ:
-		    case DB_TYPE_TIMESTAMPTZ:
-		    case DB_TYPE_TIME:
-		      break;
-		    default:
-		      assert (agg_p->operands->value.type == TYPE_CONSTANT || agg_p->operands->value.type == TYPE_DBVAL
-			      || agg_p->operands->value.type == TYPE_POS_VALUE);
-
-		      /* XASL generation gave the function its type (DOUBLE for a string), which the value takes with the
-		       * converter the node planned for its argument's type, as a listed value does */
-		      assert (TP_DOMAIN_TYPE (agg_domain) == DB_TYPE_DOUBLE
-			      || TP_DOMAIN_TYPE (agg_domain) == DB_TYPE_DATETIME
-			      || TP_DOMAIN_TYPE (agg_domain) == DB_TYPE_TIME);
-		      const DOMAIN_OPERAND_COERCION *coercion = &agg_p->accumulator_domain.operand_coercion;
-		      DB_VALUE converted;
-		      db_make_null (&converted);
-		      status = coercion->conv[1] == NULL ? DOMAIN_INCOMPATIBLE
-			       : tp_value_convert (coercion->conv[1], coercion->operand_domain[1], db_value_p, &converted);
-		      if (status == DOMAIN_COMPATIBLE)
-			{
-			  pr_clear_value (db_value_p);
-			  *db_value_p = converted;
-			}
-		      else
-			{
-			  pr_clear_value (&converted);
-			}
-		      if (status != DOMAIN_COMPATIBLE)
-			{
-			  error = ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN;
-			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2,
-				  fcode_get_uppercase_name (agg_p->function), pr_type_name (TP_DOMAIN_TYPE (agg_domain)));
-
-			  qdata_clear_value_array (stack_values, n_values);
-			  return error;
-			}
-		    }
-
-		  pr_clear_value (agg_p->accumulator.value);
-		  error = pr_clone_value (db_value_p, agg_p->accumulator.value);
-		  if (error != NO_ERROR)
-		    {
-		      qdata_clear_value_array (stack_values, n_values);
-		      return error;
 		    }
 		}
 	    }
@@ -2122,7 +2068,7 @@ qdata_evaluate_aggregate_optimize (cubthread::entry *thread_p, cubxasl::aggregat
   long long oid_count = 0, null_count = 0, key_count = 0;
   int flag_btree_stat_needed = true;
 
-  if (!agg_p->flag.agg_optimized)
+  if (!agg_p->is_answered)
     {
       return ER_FAILED;
     }
@@ -2225,7 +2171,7 @@ qdata_evaluate_aggregate_hierarchy (cubthread::entry *thread_p, cubxasl::aggrega
 {
   int error = NO_ERROR, i, cmp = DB_EQ, cur_cnt = 0;
   DB_VALUE result;
-  if (!agg_p->flag.agg_optimized)
+  if (!agg_p->is_answered)
     {
       return ER_FAILED;
     }
@@ -2336,7 +2282,7 @@ qdata_evaluate_aggregate_hierarchy (cubthread::entry *thread_p, cubxasl::aggrega
     }
   else
     {
-      pr_clone_value (&result, agg_p->accumulator.value);
+      error = pr_clone_value (&result, agg_p->accumulator.value);
     }
 
 cleanup:
@@ -2536,10 +2482,9 @@ qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 	  qdata_distinct_mem_clear (agg_p);
 	}
       /* process list file for sum/avg/count distinct */
-      else if ((agg_p->option == Q_DISTINCT || agg_p->sort_list != NULL) && agg_p->function != PT_MAX
-	       && agg_p->function != PT_MIN)
+      else if (xasl_aggregate_uses_list (agg_p))
 	{
-	  if (agg_p->flag.agg_optimized == false)
+	  if (!agg_p->is_answered)
 	    {
 	      /* the keys sort the list's column in its compiled domain (pt_set_interpolation_list_domain,
 	       * pt_decide_aggregate_domains) */
@@ -2745,8 +2690,11 @@ qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 				{
 				  if (tmp_pr_type->setval (agg_p->accumulator.value, &dbval, true) != NO_ERROR)
 				    {
-				      assert (false);
-				      error = ER_FAILED;
+				      ASSERT_ERROR_AND_SET (error);
+				      (void) pr_clear_value (&dbval);
+				      qfile_close_scan (thread_p, &scan_id);
+				      qfile_close_list (thread_p, list_id_p);
+				      qfile_destroy_list (thread_p, list_id_p);
 				      goto exit;
 				    }
 				}
@@ -3129,6 +3077,10 @@ qdata_calculate_aggregate_cume_dist_percent_rank (cubthread::entry *thread_p, cu
 	  assert (TP_DOMAIN_TYPE (order_domain) != DB_TYPE_VARIABLE);
 	  cmp = order_domain->type->cmpval (val_node, info_p->const_array[i], 1, 0, NULL, order_domain->collation_id);
 
+	  if (cmp == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      goto exit_on_error;
+	    }
 	  assert (cmp != DB_UNK);
 	}
 
@@ -3380,14 +3332,19 @@ qdata_free_agg_hvalue (cubthread::entry *thread_p, aggregate_hash_value *value)
 /* ---------------------------------------------------------------------------------------- */
 /* the groups' slab (query_aggregate.hpp) */
 
-/* The blocks come from the engine's fixed-size record heap (db_create_fixed_heap (), fixed_alloc.c): a
- * FreelistHeap over a ZoneHeap -- block_size records bumped out of QDATA_SLAB_CHUNK-byte arenas, a freed
- * block's first word linking the free list (heaplayers freesllist.h), everything returned at destroy.  The heap
- * takes a SpinLock per alloc and free: once per group, not per row. */
-#define QDATA_SLAB_CHUNK (256 * 1024)
+/* Blocks of block_size bytes are bumped out of chunks on the thread's private heap, a freed block's first word links the
+ * free list, and the chunks go back at destroy.  One thread makes, uses and destroys a slab. */
+#define QDATA_SLAB_CHUNK (256 * 1024 - 64)	/* four of them fit a 1 MB extent of the heap */
 
 #define QDATA_SLAB_ALIGNMENT (16)	/* the heap's */
 #define QDATA_ALLOC_HEADER (16)	/* what the allocator keeps with a buffer */
+
+/* the head of a chunk; the blocks follow */
+struct agg_slab_chunk
+{
+  agg_slab_chunk *prev;
+};
+#define QDATA_SLAB_CHUNK_HEADER DB_ALIGN (sizeof (agg_slab_chunk), QDATA_SLAB_ALIGNMENT)
 
 /* where an aggregate's value is */
 #define QDATA_SLAB_NO_VALUE (-1)	/* in the accumulator: a SUM/AVG's typed sum, or nothing */
@@ -3419,7 +3376,8 @@ struct agg_group_slab
   size_t n_carved;		/* blocks ever taken from the chunks: a freed one is taken again first */
   size_t n_live;
   size_t off_accs, off_vals, off_tuple;	/* the key follows the header */
-  HL_HEAPID heap;		/* the blocks (db_fixed_alloc ()) */
+  agg_slab_chunk *chunks;	/* the newest first */
+  char *free_blocks;		/* freed blocks, linked by their first word */
   agg_slab_key *keys;
   short *cells;			/* by aggregate, its accumulator's place in a block, or -1 */
   agg_slab_func *funcs;
@@ -3724,14 +3682,8 @@ qdata_slab_create (cubthread::entry *thread_p, const aggregate_hash_key *key,
   slab->off_tuple = off;
   slab->block_size = DB_ALIGN (off + slab->inline_cap, QDATA_SLAB_ALIGNMENT);
   /* a small table's chunks are small: the part of the last one that no group has taken counts as used */
-  slab->chunk_blocks = MAX ((int) (MIN (budget / 32, (UINT64) QDATA_SLAB_CHUNK) / slab->block_size), 1);
-  slab->heap = db_create_fixed_heap ((int) slab->block_size, slab->chunk_blocks);
-  if (slab->heap == 0)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) QDATA_SLAB_CHUNK);
-      db_private_free_and_init (thread_p, slab);
-      return NULL;
-    }
+  slab->chunk_blocks = MAX ((int) ((MIN (budget / 32, (UINT64) QDATA_SLAB_CHUNK) - QDATA_SLAB_CHUNK_HEADER)
+				   / slab->block_size), 1);
   return slab;
 }
 
@@ -3754,29 +3706,51 @@ qdata_slab_destroy (cubthread::entry *thread_p, agg_group_slab *slab)
     {
       pr_clear_value (&slab->scratch[i]);
     }
-  db_destroy_fixed_heap (slab->heap);
+  for (agg_slab_chunk *chunk = slab->chunks, *prev; chunk != NULL; chunk = prev)
+    {
+      prev = chunk->prev;
+      db_private_free (thread_p, chunk);
+    }
   db_private_free_and_init (thread_p, slab);
 }
 
-static char *
-qdata_slab_block (agg_group_slab *slab)
+static inline size_t
+qdata_slab_chunk_size (const agg_group_slab *slab)
 {
-  char *p = (char *) db_fixed_alloc (slab->heap, slab->block_size);
+  return QDATA_SLAB_CHUNK_HEADER + slab->chunk_blocks * slab->block_size;
+}
 
-  if (p == NULL)
+/*
+ * qdata_slab_block () - take a block
+ *   return: the block, or NULL with the error set
+ *   thread_p(in): thread
+ *   slab(in): the slab
+ */
+static char *
+qdata_slab_block (cubthread::entry *thread_p, agg_group_slab *slab)
+{
+  char *p = slab->free_blocks;
+
+  if (p != NULL)
     {
-      /* the heap sets no error of its own */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, slab->block_size);
-      return NULL;
+      slab->free_blocks = * (char **) p;
+      slab->n_live++;
+      return p;
     }
-  if (slab->n_live == slab->n_carved)
+  if (slab->n_carved == (size_t) slab->n_chunks * slab->chunk_blocks)
     {
-      if (slab->n_carved == (size_t) slab->n_chunks * slab->chunk_blocks)
+      agg_slab_chunk *chunk = (agg_slab_chunk *) db_private_alloc (thread_p, qdata_slab_chunk_size (slab));
+
+      if (chunk == NULL)
 	{
-	  slab->n_chunks++;
+	  return NULL;
 	}
-      slab->n_carved++;
+      chunk->prev = slab->chunks;
+      slab->chunks = chunk;
+      slab->n_chunks++;
     }
+  p = (char *) slab->chunks + QDATA_SLAB_CHUNK_HEADER + slab->n_carved % slab->chunk_blocks * slab->block_size;
+  slab->n_carved++;
   slab->n_live++;
   return p;
 }
@@ -3790,7 +3764,8 @@ qdata_slab_block (agg_group_slab *slab)
 static void
 qdata_slab_block_free (agg_group_slab *slab, char *block)
 {
-  db_fixed_free (slab->heap, block);
+  * (char **) block = slab->free_blocks;
+  slab->free_blocks = block;
   slab->n_live--;
 }
 
@@ -3854,9 +3829,9 @@ int
 qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const aggregate_hash_key *key, int tuple_size,
 		      agg_group **out_group)
 {
-  agg_group *group = (agg_group *) qdata_slab_block (slab);
+  agg_group *group = (agg_group *) qdata_slab_block (thread_p, slab);
   cubxasl::aggregate_accumulator *accs;
-  DB_VALUE *kv, *vals;
+  DB_VALUE *vals;
   int i;
 
   assert (key->val_count == slab->n_keys);
@@ -3874,13 +3849,9 @@ qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const ag
 	  qdata_key_cell_set (slab->keys[i].cell_type, key->values[i], qdata_group_key_cell (slab, group, i));
 	  continue;
 	}
-      /* pr_clone_value () reports nothing: a copy that could not allocate (mr_setval_string () and the like) is left
-       * a NULL of the key's domain with ER_OUT_OF_VIRTUAL_MEMORY set, so that pair is the failure here -- the error
-       * alone is not (an earlier one may still be in the slot) */
-      kv = qdata_group_key_value (slab, group, i);
-      pr_clone_value (key->values[i], kv);
-      if (DB_IS_NULL (kv) && !DB_IS_NULL (key->values[i]) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+      if (pr_clone_value (key->values[i], qdata_group_key_value (slab, group, i)) != NO_ERROR)
 	{
+	  i++;
 	  goto no_memory;
 	}
     }
@@ -3956,7 +3927,7 @@ qdata_slab_free_group (cubthread::entry *thread_p, agg_group_slab *slab, agg_gro
 size_t
 qdata_slab_bytes (const agg_group_slab *slab)
 {
-  return (slab != NULL) ? (size_t) slab->n_chunks * slab->chunk_blocks * slab->block_size : 0;
+  return (slab != NULL) ? slab->n_chunks * (qdata_slab_chunk_size (slab) + QDATA_ALLOC_HEADER) : 0;
 }
 
 /*
@@ -4467,7 +4438,8 @@ qdata_group_table_probe (const agg_group_table *table, unsigned int h, const SAM
 agg_group *
 qdata_group_table_find (const agg_group_table *table, const aggregate_hash_key *key)
 {
-  assert (key->hash == qdata_hash_agg_hkey (key));
+  /* a key that finds no memory for its text has another hash; the statement ends with that error */
+  assert (key->hash == qdata_hash_agg_hkey (key) || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
   return qdata_group_table_probe (table, key->hash, [key] (const agg_group_slab *slab, agg_group *group)
   {
     for (int k = 0; k < slab->n_keys; k++)
@@ -4780,7 +4752,7 @@ qdata_group_table_growth (const agg_group_table *table)
 	}
       else if (slab->n_carved == (size_t) slab->n_chunks * slab->chunk_blocks)
 	{
-	  bytes += slab->chunk_blocks * slab->block_size;
+	  bytes += qdata_slab_chunk_size (slab) + QDATA_ALLOC_HEADER;
 	}
     }
   if (qdata_group_table_slots_full (table))
@@ -4986,13 +4958,59 @@ qdata_group_table_remove (cubthread::entry *thread_p, agg_group_table *table, ag
 }
 
 /*
+ * qdata_group_table_outgrown () - whether the slots take most of a budget that became smaller after they grew
+ *   return: true when they do
+ *   table(in): the table
+ *   budget(in): the bytes the table may take
+ */
+bool
+qdata_group_table_outgrown (const agg_group_table *table, UINT64 budget)
+{
+  return table->mask + 1 > QDATA_GROUP_TABLE_SLOTS && ((UINT64) table->mask + 1) * sizeof (agg_slot) > budget / 2;
+}
+
+/*
+ * qdata_group_table_shrink () - bring a table without groups back to the size it was made with
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
+ *   thread_p(in): thread
+ *   table(in): the table
+ */
+int
+qdata_group_table_shrink (cubthread::entry *thread_p, agg_group_table *table)
+{
+  agg_slot *slots = (agg_slot *) db_private_alloc (thread_p, sizeof (agg_slot) * QDATA_GROUP_TABLE_SLOTS);
+
+  assert (table->n_groups == 0);
+  if (slots == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  memset (slots, 0, sizeof (agg_slot) * QDATA_GROUP_TABLE_SLOTS);
+  db_private_free (thread_p, table->slots);
+  table->slots = slots;
+  table->mask = QDATA_GROUP_TABLE_SLOTS - 1;
+  if (table->packed != NULL)
+    {
+      db_private_free_and_init (thread_p, table->packed);
+    }
+  while (table->n_pieces > 0)
+    {
+      db_private_free (thread_p, table->dir[--table->n_pieces]);
+    }
+  table->n_dir = 0;
+  table->free_gid1 = 0;
+  table->hand = 0;
+  return NO_ERROR;
+}
+
+/*
  * qdata_load_agg_hvalue_in_agg_list () - load hash value in aggregate list
- *   return: void
+ *   return: NO_ERROR, or with copy_vals the error of a value that could not be copied
  *   value(in): aggregate hash value
  *   agg_list(in): aggregate list
  *   copy_vals(in): true for deep copy of DB_VALUES, false for shallow copy
  */
-void
+int
 qdata_load_agg_hvalue_in_agg_list (aggregate_hash_value *value, cubxasl::aggregate_list_node *agg_list,
 				   bool copy_vals)
 {
@@ -5001,13 +5019,13 @@ qdata_load_agg_hvalue_in_agg_list (aggregate_hash_value *value, cubxasl::aggrega
   if (value == NULL)
     {
       assert (false);
-      return;
+      return ER_FAILED;
     }
 
   if (value->func_count != 0 && agg_list == NULL)
     {
       assert (false);
-      return;
+      return ER_FAILED;
     }
 
   while (agg_list != NULL)
@@ -5032,8 +5050,15 @@ qdata_load_agg_hvalue_in_agg_list (aggregate_hash_value *value, cubxasl::aggrega
 	      agg_list->accumulator.curr_cnt = value->accumulators[i].curr_cnt;
 
 	      /* copy */
-	      (void) pr_clone_value (value->accumulators[i].value, agg_list->accumulator.value);
-	      (void) pr_clone_value (value->accumulators[i].value2, agg_list->accumulator.value2);
+	      int error = pr_clone_value (value->accumulators[i].value, agg_list->accumulator.value);
+	      if (error == NO_ERROR)
+		{
+		  error = pr_clone_value (value->accumulators[i].value2, agg_list->accumulator.value2);
+		}
+	      if (error != NO_ERROR)
+		{
+		  return error;
+		}
 	    }
 	  else
 	    {
@@ -5071,6 +5096,8 @@ qdata_load_agg_hvalue_in_agg_list (aggregate_hash_value *value, cubxasl::aggrega
     }
 
   assert (i == value->func_count);
+
+  return NO_ERROR;
 }
 
 /*
@@ -5463,14 +5490,12 @@ qdata_save_agg_htable_to_list (cubthread::entry *thread_p, agg_group_table *hash
 /*
  * qdata_aggregate_list_domain () - the domain an aggregate's DISTINCT or sorted list opens with
  *   return: a MEDIAN / PERCENTILE's list domain, which its key sorts (pt_set_interpolation_list_domain); the
- *	     argument's for any other aggregate, and for a MEDIAN / PERCENTILE over a constant or a host variable, which
- *	     has no sort list
+ *	     argument's for any other aggregate
  */
 tp_domain *
 qdata_aggregate_list_domain (const VAL_DESCR *vd, const cubxasl::aggregate_list_node *agg_p)
 {
-  return QPROC_IS_INTERPOLATION_FUNC (agg_p) && agg_p->sort_list != NULL ? agg_p->sort_list->pos_descr.dom
-	 : agg_p->operands->value.domain;
+  return QPROC_IS_INTERPOLATION_FUNC (agg_p) ? agg_p->sort_list->pos_descr.dom : agg_p->operands->value.domain;
 }
 
 /*

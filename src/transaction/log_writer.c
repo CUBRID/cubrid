@@ -1832,8 +1832,14 @@ logwr_reinit_copylog (void)
 
       if (strncmp (archive_log_prefix, dp->d_name, archive_log_prefix_len) == 0)
 	{
-	  sprintf (log_archive_path, "%s%s%s", logwr_Gl.log_path, FILEIO_PATH_SEPARATOR (logwr_Gl.log_path),
-		   dp->d_name);
+	  int path_len = snprintf (log_archive_path, sizeof (log_archive_path), "%s%s%s", logwr_Gl.log_path,
+				   FILEIO_PATH_SEPARATOR (logwr_Gl.log_path), dp->d_name);
+	  if (path_len < 0 || path_len >= (int) sizeof (log_archive_path))
+	    {
+	      /* do not remove a file by a truncated name */
+	      assert (false);
+	      continue;
+	    }
 	  fileio_unformat (NULL, log_archive_path);
 	}
     }

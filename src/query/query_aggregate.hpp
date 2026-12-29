@@ -29,7 +29,8 @@
 
 #include "external_sort.h"    // SORTKEY_INFO
 #include "query_list.h"
-#include "storage_common.h"   // AGGREGATE_HASH_STATE, SCAN_CODE
+#include "storage_common.h"
+#include "work_memory.h"   // AGGREGATE_HASH_STATE, SCAN_CODE
 #include "db_function.hpp"  // FUNC_CODE
 #include "heap_file.h"
 
@@ -184,6 +185,7 @@ namespace cubquery
     /* distinct keys the table saw (qdata_key_sketch_*): what hashing the leftovers would fold them to
      * (qexec_gby_hash_merge ()); a parallel scan's workers merge theirs into the leader's */
     struct agg_group_slab *slab;	/* the groups' blocks (qdata_slab_new_group ()), or NULL */
+    workmem_area_t wm_area;	/* tunable work memory reservation for hash GROUP BY */
     unsigned char key_sketch[QDATA_KEY_SKETCH_REGS];
     bool key_sketch_partial;	/* rows went by the table (it stopped taking them): the sketch missed some keys */
 
@@ -265,15 +267,14 @@ unsigned int qdata_hash_agg_hkey (const void *key);
 DB_VALUE_COMPARE_RESULT qdata_agg_hkey_compare (cubquery::aggregate_hash_key *ckey1,
     cubquery::aggregate_hash_key *ckey2, int *diff_pos);
 int qdata_agg_hkey_eq (const void *key1, const void *key2);
-void qdata_load_agg_hvalue_in_agg_list (cubquery::aggregate_hash_value *value, cubxasl::aggregate_list_node *agg_list,
-					bool copy_vals);
+int qdata_load_agg_hvalue_in_agg_list (cubquery::aggregate_hash_value *value, cubxasl::aggregate_list_node *agg_list,
+				       bool copy_vals);
 /* A hash GROUP BY's groups as blocks of one size, carved from large chunks: a group's header, its key (a cell or a
  * DB_VALUE a column), the accumulators and values its aggregates need, and a first tuple up to inline_cap bytes -- one
  * allocation, given back to a free list when the table lets the group go (an eviction).  What an aggregate needs is settled once, when the
  * slab is made: one that shares another's accumulator has none (cells[]), COUNT and a SUM/AVG in a typed accumulator
- * have no value, and only the variance family has a second one.  The chunks are on the process heap (malloc), not the
- * thread's private heap: they live as long as the context that made them, so the slab holds the table's peak group
- * count until qexec_free_agg_hash_context (). */
+ * have no value, and only the variance family has a second one.  The chunks live as long as the context that made them,
+ * so the slab holds the table's peak group count until qexec_free_agg_hash_context (). */
 agg_group_slab *qdata_slab_create (cubthread::entry *thread_p, const cubquery::aggregate_hash_key *key,
 				   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap,
 				   UINT64 budget);
@@ -304,6 +305,8 @@ void qdata_group_table_packed_put (cubquery::agg_group_table *table, unsigned in
 int qdata_group_table_put (cubthread::entry *thread_p, cubquery::agg_group_table *table, cubquery::agg_group *group);
 void qdata_group_table_remove (cubthread::entry *thread_p, cubquery::agg_group_table *table,
 			       cubquery::agg_group *group);
+bool qdata_group_table_outgrown (const cubquery::agg_group_table *table, UINT64 budget);
+int qdata_group_table_shrink (cubthread::entry *thread_p, cubquery::agg_group_table *table);
 void qdata_group_table_measure (cubquery::agg_group_table *table, cubquery::agg_group *group);
 UINT64 qdata_group_table_bytes (const cubquery::agg_group_table *table);
 UINT64 qdata_group_table_group_bytes (const cubquery::agg_group_table *table);

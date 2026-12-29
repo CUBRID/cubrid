@@ -81,7 +81,7 @@ static int smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAIN
 					   SM_FUNCTION_INFO * function_index, const char *comment,
 					   SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
 					   const DB_DATETIME * updated_time);
-static void smt_set_attribute_orig_default_value (SM_ATTRIBUTE * att, DB_VALUE * new_orig_value);
+static int smt_set_attribute_orig_default_value (SM_ATTRIBUTE * att, DB_VALUE * new_orig_value);
 static int smt_class_has_rows (MOP class_mop);
 static int smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constraint_name,
 					      SM_ATTRIBUTE_FLAG constraint);
@@ -1376,7 +1376,11 @@ smt_set_attribute_default (SM_TEMPLATE * template_, const char *name, int class_
 	}
       if (status != DOMAIN_COMPATIBLE)
 	{
-	  ERROR1 (error, ER_OBJ_DOMAIN_CONFLICT, att->header.name);
+	  error = er_errid ();
+	  if (error != ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      ERROR1 (error, ER_OBJ_DOMAIN_CONFLICT, att->header.name);
+	    }
 	}
       else
 	{
@@ -1390,9 +1394,9 @@ smt_set_attribute_default (SM_TEMPLATE * template_, const char *name, int class_
 	  else
 	    {
 	      pr_clear_value (&att->default_value.value);
-	      pr_clone_value (value, &att->default_value.value);
+	      error = pr_clone_value (value, &att->default_value.value);
 	      classobj_clear_default_expr (&att->default_value.default_expr);
-	      if (default_expr != NULL)
+	      if (error == NO_ERROR && default_expr != NULL)
 		{
 		  error = classobj_copy_default_expr (&att->default_value.default_expr, default_expr);
 		}
@@ -1419,7 +1423,7 @@ smt_set_attribute_default (SM_TEMPLATE * template_, const char *name, int class_
 
 		  if (has_rows > 0)
 		    {
-		      smt_set_attribute_orig_default_value (att, value);
+		      error = smt_set_attribute_orig_default_value (att, value);
 		    }
 		}
 	    }
@@ -1439,7 +1443,7 @@ end:
 /*
  * smt_set_attribute_orig_default_value() - Sets the original default value of the attribute.
  *					    No domain checking is performed.
- *   return: void
+ *   return: NO_ERROR, or the error of a copy that found no memory
  *   att(in/out): attribute
  *   new_orig_value(in): original value to set
  *
@@ -1454,14 +1458,14 @@ end:
  *	   attribute right before calling here.
  */
 
-static void
+static int
 smt_set_attribute_orig_default_value (SM_ATTRIBUTE * att, DB_VALUE * new_orig_value)
 {
   assert (att != NULL);
   assert (new_orig_value != NULL);
 
   pr_clear_value (&att->default_value.original_value);
-  pr_clone_value (new_orig_value, &att->default_value.original_value);
+  return pr_clone_value (new_orig_value, &att->default_value.original_value);
 }
 
 /*
@@ -1547,6 +1551,7 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
   DB_VALUE oldval, newval;
   DB_SEQ *seq = NULL;
   const char *prop_type;
+  int found;
 
   if (!SM_IS_ATTFLAG_UNIQUE_FAMILY_OR_FOREIGN_KEY (constraint))
     {
@@ -1558,7 +1563,12 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
 
   prop_type = SM_MAP_CONSTRAINT_ATTFLAG_TO_PROPERTY (constraint);
 
-  if (classobj_get_prop (template_->properties, prop_type, &oldval) > 0)
+  found = classobj_get_prop (template_->properties, prop_type, &oldval);
+  if (found < 0)
+    {
+      error = found;
+    }
+  else if (found > 0)
     {
       seq = db_get_set (&oldval);
 
@@ -1568,7 +1578,10 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
 	}
 
       db_make_sequence (&newval, seq);
-      classobj_put_prop (template_->properties, prop_type, &newval);
+      if (classobj_put_prop (template_->properties, prop_type, &newval) < 0)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	}
     }
   else
     {
@@ -1613,11 +1626,18 @@ smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type
   const char *constraint = classobj_map_constraint_to_property (type);
 
   db_make_null (&cnstr_val);
+  db_make_null (&current_datetime);
 
   /*
    *  Check if the constraint already exists. Skip it if we have an online index building done.
    */
-  if (classobj_find_prop_constraint (template_->properties, constraint, constraint_name, &cnstr_val))
+  int exists = classobj_find_prop_constraint (template_->properties, constraint, constraint_name, &cnstr_val);
+  if (exists < 0)
+    {
+      error = exists;
+      goto end;
+    }
+  if (exists)
     {
       ERROR1 (error, ER_SM_CONSTRAINT_EXISTS, constraint_name);
       goto end;
@@ -4838,7 +4858,11 @@ smt_change_attribute_w_dflt_w_order (DB_CTMPL * def, const char *name, const cha
   classobj_initialize_default_expr (&default_expr);
   if (new_default_value == NULL && !DB_HAS_DEFAULT_EXPR (new_default_expr))
     {
-      pr_clone_value (&(*found_att)->default_value.value, &default_value);
+      error = pr_clone_value (&(*found_att)->default_value.value, &default_value);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
 
       if (!DB_IS_NULL (&default_value))
 	{
@@ -4932,9 +4956,9 @@ smt_change_attribute_w_dflt_w_order (DB_CTMPL * def, const char *name, const cha
   error = db_value_coerce (orig_value, new_orig_value, (*found_att)->domain);
   if (error == NO_ERROR)
     {
-      smt_set_attribute_orig_default_value (*found_att, new_orig_value);
+      error = smt_set_attribute_orig_default_value (*found_att, new_orig_value);
     }
-  else
+  else if (error != ER_OUT_OF_VIRTUAL_MEMORY)
     {
       ERROR1 (error, ER_OBJ_DOMAIN_CONFLICT, (*found_att)->header.name);
     }
@@ -5021,14 +5045,18 @@ smt_change_class_shared_attribute_domain (SM_ATTRIBUTE * att, DB_DOMAIN * new_do
   if (cast_status == DOMAIN_COMPATIBLE)
     {
       pr_clear_value (&att->default_value.value);
-      pr_clone_value (new_value, &att->default_value.value);
+      error = pr_clone_value (new_value, &att->default_value.value);
 
       att->type = new_domain->type;
       att->domain = new_domain;
     }
   else
     {
-      ERROR1 (error, ER_OBJ_DOMAIN_CONFLICT, att->header.name);
+      error = er_errid ();
+      if (error != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  ERROR1 (error, ER_OBJ_DOMAIN_CONFLICT, att->header.name);
+	}
     }
 
   pr_free_ext_value (new_value);

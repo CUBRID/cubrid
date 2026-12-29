@@ -35,8 +35,10 @@ typedef enum
   HEAP_WRITTEN_ATTRVALUE,
   HEAP_UNINIT_ATTRVALUE,
   HEAP_WRITTEN_LOBFILE_ATTRVALUE,
-  HEAP_LAZY_ATTRVALUE		/* deferred: no dbvalue yet; read on demand from attr_info->lazy_recdes
+  HEAP_LAZY_ATTRVALUE,		/* deferred: no dbvalue yet; read on demand from attr_info->lazy_recdes
 				 * by heap_attrvalue_peek_lazy () */
+  HEAP_PACKED_ATTRVALUE		/* a string read in its compressed form only, for an attribute that is written_only:
+				 * dbvalue has no readable characters (pr_peek_compressed_string ()) */
 } HEAP_ATTRVALUE_STATE;
 
 typedef enum
@@ -86,6 +88,8 @@ struct heap_attrvalue
   int (*rd_readval) (DB_VALUE * out, const char *disk, int size, const OR_ATTRIBUTE * attrepr);
   int rd_disk_size;		/* fixed attributes: disk width; -1 when not applicable */
   bool rd_owns_memory;		/* the decoded value can hold a pointer that must be released */
+  bool written_only;		/* the value is only written again as it is, to a record or a list file: a compressed
+				 * string is not decompressed (HEAP_PACKED_ATTRVALUE) */
   bool lazy_always_eager;	/* lazy mode: read this attribute now instead of deferring (column of the
 				 * first-evaluated predicate term, touched on nearly every row) */
   char *oos_buf;		/* reusable buffer for resolved OOS raw bytes, owned by attr_info; decoded OOS
