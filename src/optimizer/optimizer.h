@@ -179,6 +179,7 @@ extern QO_NODE *lookup_node (PT_NODE * attr, QO_ENV * env, PT_NODE ** entity);
 extern QO_SEGMENT *lookup_seg (QO_NODE * head, PT_NODE * name, QO_ENV * env);
 
 extern void qo_expr_segs (QO_ENV * env, PT_NODE * pt_expr, BITSET * result);
+extern void qo_seg_load_histogram (QO_ENV * env, QO_SEGMENT * seg);
 
 extern void qo_get_optimization_param (void *, int, ...);
 extern bool qo_need_skip_execution (void);

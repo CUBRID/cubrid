@@ -7899,7 +7899,10 @@ pt_make_regu_constant (PARSER_CONTEXT * parser, DB_VALUE * db_value, const DB_TY
 	  db_value = regu->value.dbvalptr;
 	  regu->value.dbvalptr = NULL;
 	  regu->type = TYPE_DBVAL;
-	  db_value_clone (db_value, &regu->value.dbval);
+	  if (db_value_clone (db_value, &regu->value.dbval) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, node, er_msg ());
+	    }
 
 	  /* we need to register the dbvalue within the regu constant as an orphan that the parser should free later.
 	   * We can't free it until after the xasl has been packed. */
@@ -15356,11 +15359,11 @@ pt_to_list_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bool
 		      goto error;
 		    }
 		  elem = pt_dbval_to_value (parser, &db_value);
+		  pr_clear_value (&db_value);
 		  if (elem == NULL)
 		    {
 		      goto error;
 		    }
-		  pr_clear_value (&db_value);
 
 		  regu_var_list[j] = pt_to_regu_variable (parser, elem, UNBOX_AS_VALUE);
 		  if (regu_var_list[j] == NULL || !VALIDATE_REGU_KEY (regu_var_list[j]))
@@ -24801,7 +24804,7 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
   if (xasl != NULL && !pt_is_subquery (select_node) && histogram_bind_watch_candidate (parser, select_node))
     {
       /* target selection for the bind-value plan variants. No condition looks at the values
-       * (real-class specs, most-common values on the column, no unique key pinning the node), so
+       * (most-common values on the column, no unique key pinning the node, a choice of access path for one table), so
        * whatever values the plan was chosen under, every compile of the statement gives the same
        * answer and the flag travels with every variant of it. Only the statement's own header
        * is read, and its walk covers the subqueries, so a subquery is not judged on its own. */
@@ -28102,6 +28105,11 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
 	  error = tp_value_cast (val, odku->assignments[i].constant, domain, false);
 	  if (error != DOMAIN_COMPATIBLE)
 	    {
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  error = ER_OUT_OF_VIRTUAL_MEMORY;
+		  goto exit_on_error;
+		}
 	      error = ER_OBJ_DOMAIN_CONFLICT;
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, attr->header.name);
 	      goto exit_on_error;
@@ -29273,6 +29281,11 @@ pt_to_upd_del_query (PARSER_CONTEXT * parser, PT_NODE * select_names, PT_NODE * 
 		      return NULL;
 		    }
 		  nv = pt_dbval_to_value (parser, &nv_value);
+		  if (nv == NULL)
+		    {
+		      parser_free_tree (parser, statement);
+		      return NULL;
+		    }
 
 		  assert (nv->type_enum != PT_TYPE_NULL);
 		  assert (nv->type_enum != PT_TYPE_NONE);
@@ -31034,7 +31047,8 @@ pt_append_omitted_on_update_expr_assignments (PARSER_CONTEXT * parser, PT_NODE *
 	    }
 
 	  /* add attribute to default_expr_attrs list */
-	  new_lhs_of_assign = parser_new_node (parser, PT_NAME);
+	  /* copies: the tree of a prepared statement outlives the class, which a rollback takes out of the cache */
+	  new_lhs_of_assign = pt_name (parser, att->header.name);
 	  if (new_lhs_of_assign == NULL)
 	    {
 	      if (default_expr_attrs != NULL)
@@ -31044,8 +31058,7 @@ pt_append_omitted_on_update_expr_assignments (PARSER_CONTEXT * parser, PT_NODE *
 	      PT_INTERNAL_ERROR (parser, "allocate new node");
 	      return ER_FAILED;
 	    }
-	  new_lhs_of_assign->info.name.original = att->header.name;
-	  new_lhs_of_assign->info.name.resolved = cls->header.ch_name;
+	  new_lhs_of_assign->info.name.resolved = pt_append_string (parser, NULL, cls->header.ch_name);
 	  new_lhs_of_assign->info.name.spec_id = spec_id;
 
 	  PT_NODE *new_rhs_of_assign = pt_make_expression_default_expr (parser, NULL, att->on_update_default_expr);
@@ -37042,6 +37055,11 @@ pt_to_merge_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
       error = tp_value_coerce (val, update->assigns[a].constant, dom);
       if (error != DOMAIN_COMPATIBLE)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto cleanup;
+	    }
 	  error = ER_OBJ_DOMAIN_CONFLICT;
 	  er_set (ER_ERROR_SEVERITY, __FILE__, __LINE__, error, 1, att_name_node->info.name.original);
 	  goto cleanup;
@@ -38585,6 +38603,33 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	    {
 	      cnt += ret;
 	    }
+
+	  /* outer values that no predicate holds: the set or the JSON document that the scan reads, and a ROWNUM or
+	   * ORDERBY_NUM () bound that became the key limit of an index scan (pt_instnum_to_key_limit ()) */
+	  REGU_VARIABLE *scan_regus[2] = { NULL, NULL };
+
+	  if (spec->type == TARGET_SET)
+	    {
+	      scan_regus[0] = ACCESS_SPEC_SET_PTR (spec);
+	    }
+	  else if (spec->type == TARGET_JSON_TABLE)
+	    {
+	      scan_regus[0] = ACCESS_SPEC_JSON_TABLE_REGU_VAR (spec);
+	    }
+	  else if (spec->indexptr != NULL)
+	    {
+	      scan_regus[0] = spec->indexptr->key_info.key_limit_l;
+	      scan_regus[1] = spec->indexptr->key_info.key_limit_u;
+	    }
+	  for (i = 0; i < 2; i++)
+	    {
+	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) scan_regus[i], SQ_TYPE_REGU_VAR);
+	      if (ret == ER_FAILED)
+		{
+		  return ER_FAILED;
+		}
+	      cnt += ret;
+	    }
 	}
       if (xasl_src->scan_ptr)
 	{
@@ -38652,6 +38697,20 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	      cnt += ret;
 	    }
 	}
+      /* a ROWNUM or ORDERBY_NUM () condition can hold outer columns too. Those of a GROUPBY_NUM () condition are items
+       * of outptr_list, which the groups are made of */
+      ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->instnum_pred, SQ_TYPE_PRED);
+      if (ret == ER_FAILED)
+	{
+	  return ER_FAILED;
+	}
+      cnt += ret;
+      ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->ordbynum_pred, SQ_TYPE_PRED);
+      if (ret == ER_FAILED)
+	{
+	  return ER_FAILED;
+	}
+      cnt += ret;
       if (xasl_src->outptr_list)
 	{
 	  regu_var_list_p = xasl_src->outptr_list->valptrp;
