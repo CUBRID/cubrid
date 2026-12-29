@@ -87,6 +87,8 @@ static CUB_THREAD_LOCAL unsigned int tm_Tran_client_abort_count = 0;
 /* whether the last of them was because the server went down */
 static CUB_THREAD_LOCAL bool tm_Tran_client_abort_server_down = false;
 static CUB_THREAD_LOCAL int tm_Tran_schema_undo_epoch = 0;
+/* how many partial aborts (rollbacks to a savepoint, user or system) this client did */
+static CUB_THREAD_LOCAL unsigned int tm_Tran_partial_abort_count = 0;
 /* a statement failed after its changes were made, and they were not undone: the transaction must not commit.
  * The error it failed with, or NO_ERROR. */
 static CUB_THREAD_LOCAL int tm_Tran_rollback_required_by = NO_ERROR;
@@ -1569,6 +1571,8 @@ tran_internal_abort_upto_savepoint (const char *savepoint_name, SAVEPOINT_TYPE s
   /* the mark stays: the schema change may be older than the savepoint */
   tran_count_schema_undo ();
 
+  tm_Tran_partial_abort_count++;
+
   tr_check_partial_rollback_triggers ();
 
   /*
@@ -1745,6 +1749,16 @@ int
 tran_get_schema_undo_epoch (void)
 {
   return tm_Tran_schema_undo_epoch;
+}
+
+/*
+ * tran_get_partial_abort_count () - number of partial aborts in this client
+ *   return: unsigned int
+ */
+unsigned int
+tran_get_partial_abort_count (void)
+{
+  return tm_Tran_partial_abort_count;
 }
 
 /*

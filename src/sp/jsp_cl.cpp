@@ -128,7 +128,7 @@ static bool is_prepare_call[MAX_CALL_COUNT] = { false, };
 
 /* Counts the stored routine DDL of this client, committed or not.
  * A CALL compiled at another count may hold the old parameter modes. */
-static unsigned int sp_ddl_version = 0;
+static CUB_THREAD_LOCAL unsigned int sp_ddl_version = 0;
 
 static SP_TYPE_ENUM jsp_map_pt_misc_to_sp_type (PT_MISC_TYPE pt_enum);
 static SP_MODE_ENUM jsp_map_pt_misc_to_sp_mode (PT_MISC_TYPE pt_enum);
@@ -158,12 +158,15 @@ extern bool ssl_client;
 
 /*
  * jsp_sp_ddl_version
- *   return: the count of the stored routine DDL of this client
+ *   return: the count of the stored routine DDL of this client, plus its partial aborts
+ *
+ * Note: a partial abort can undo a stored routine DDL that a CALL was compiled after.
+ *       It is counted too, so the CALL is compiled again.
  */
 unsigned int
 jsp_sp_ddl_version (void)
 {
-  return sp_ddl_version;
+  return sp_ddl_version + tran_get_partial_abort_count ();
 }
 
 /*

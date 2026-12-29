@@ -82,6 +82,7 @@ extern int tran_check_client_abort_since (unsigned int count);
 extern void tran_set_schema_changed (void);
 extern bool tran_has_schema_changed (void);
 extern int tran_get_schema_undo_epoch (void);
+extern unsigned int tran_get_partial_abort_count (void);
 extern bool tran_has_updated (void);
 extern bool tran_is_active_and_has_updated (void);
 extern bool tran_is_2pc_prepared (void);
