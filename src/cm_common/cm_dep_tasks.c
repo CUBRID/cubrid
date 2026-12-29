@@ -341,12 +341,6 @@ static const struct
   "JSON", "json"}
 };
 
-/* the default expressions a column can have (db_default_expression_string): the API gave them no default value */
-static const char *cm_default_exprs[] = {
-  "SYS_DATE", "SYS_DATETIME", "SYS_TIMESTAMP", "UNIX_TIMESTAMP()", "USER()", "CURRENT_USER", "CURRENT_DATETIME",
-  "CURRENT_TIMESTAMP", "CURRENT_TIME", "CURRENT_DATE", "SYS_TIME", "SYS_GUID()", "UUID(4)", "UUID(7)"
-};
-
 #define CM_ARRAY_SIZE(a) ((int) (sizeof (a) / sizeof ((a)[0])))
 
 /* the unique name of a class from db_class columns, as CAS builds it (cas_execute.c CLASS_UNIQUE_NAME_EXPR) */
@@ -1009,19 +1003,6 @@ cm_full_type_name (const CM_DOMAIN * d, const CM_DOMAIN_LIST * elems, char *out,
     {
       cm_domain_name (d, out, size);
     }
-}
-
-static bool
-cm_is_default_expr (const char *s)
-{
-  for (int i = 0; i < CM_ARRAY_SIZE (cm_default_exprs); i++)
-    {
-      if (strcmp (s, cm_default_exprs[i]) == 0)
-	{
-	  return true;
-	}
-    }
-  return strncmp (s, "TO_CHAR(", 8) == 0;
 }
 
 /* one value of type (a view type name) from the catalog's string of it, as _op_get_value_string () printed it */
@@ -1945,15 +1926,18 @@ cm_not_null_name (const CM_CLASS * cls, const char *attr, char *out, size_t size
 
 /*
  * cm_db_default_is_expr () - whether the default of attribute a is a default expression. The catalog writes the
- *   expression's name, which a character column can also have as its literal default: SHOW CREATE TABLE tells them
- *   apart (DEFAULT SYS_DATE, DEFAULT 'SYS_DATE'), read once into *create_table when needed.
+ *   expression in parentheses (and cuts a long one), which a character column can also have as its literal default:
+ *   SHOW CREATE TABLE tells them apart (DEFAULT (SYS_DATE), DEFAULT '(SYS_DATE)'), read once into *create_table when
+ *   needed.
+ *   shortcut: a constant expression such as (1+1) also has a value, which is not shown; read the default typed
+ *   (DEFAULT ()) if a CM user needs it.
  */
 static bool
 cm_db_default_is_expr (int con, const CM_CLASS * cls, const CM_ATTR * a, char **create_table)
 {
   char sql[CM_SQL_MAX], q[CM_NAME_MAX * 4], def[CM_SQL_MAX / 2], err[ERROR_MSG_SIZE];
 
-  if (a->default_value == NULL || !cm_is_default_expr (a->default_value))
+  if (a->default_value == NULL || a->default_value[0] != '(')
     {
       return false;
     }
