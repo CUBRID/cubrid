@@ -72,6 +72,9 @@
 /* protocol violation bound for a single request body: above the largest value a driver binds
  * (DB_MAX_STRING_LENGTH), which a CAS took without a bound */
 #define CAS_DISPATCH_REQUEST_BODY_MAX (1024 * 1024 * 1024)
+/* zeros after a request: an argument shorter than its type, or a string without its end, is read into these and no
+ * further */
+#define CAS_REQUEST_BODY_PAD	32
 
 static void set_db_parameter (void);
 
@@ -760,7 +763,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
       return FN_CLOSE_CONN;
     }
 
-  read_msg = cas_request_body_acquire (*(client_msg_header.msg_body_size_ptr));
+  read_msg = cas_request_body_acquire (*(client_msg_header.msg_body_size_ptr) + CAS_REQUEST_BODY_PAD);
   if (read_msg == NULL)
     {
       net_write_error (sock_fd, req_info->client_version, req_info->driver_info, cas_msg_header.info_ptr, cas_info_size,
@@ -775,6 +778,8 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
       cas_log_write_and_end (0, true, "COMMUNICATION ERROR net_read_stream()");
       return FN_CLOSE_CONN;
     }
+
+  memset (read_msg + *(client_msg_header.msg_body_size_ptr), 0, CAS_REQUEST_BODY_PAD);
 
   argc = net_decode_str_into (read_msg, *(client_msg_header.msg_body_size_ptr), &func_code, &argv, argv_inline,
 			      CAS_REQUEST_ARGV_INLINE);

@@ -164,8 +164,8 @@ extern void net_arg_get_object (T_OBJECT * obj, void *arg);
 extern void net_arg_get_cache_time (void *ct, void *arg);
 extern void net_arg_get_dbobject (DB_OBJECT ** obj, void *arg);
 extern void net_arg_get_cci_object (int *pageid, short *slotid, short *volid, void *arg);
-extern void net_arg_get_lobfile_handle (T_LOB_HANDLE * lobfile, void *arg);
-extern void net_arg_get_lobfile_value (DB_VALUE * db_lobfile, void *arg);
+extern bool net_arg_get_lobfile_handle (T_LOB_HANDLE * lobfile, void *arg);
+extern bool net_arg_get_lobfile_value (DB_VALUE * db_lobfile, void *arg);
 
 extern void net_arg_put_int (void *arg, int *value);
 extern size_t net_error_append_shard_info (char *err_buf, const char *err_msg, int buf_size);

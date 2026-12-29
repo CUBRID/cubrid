@@ -270,7 +270,6 @@ bind_write_string (BIND_LINE * line, const BIND_HEADER * header, char type, void
   if (val_size > 0)
     {
       /* CAS protocol: string payload carries a trailing NUL that is counted in val_size. */
-      assert (str_val[val_size - 1] == '\0');
       intl_char_count ((const unsigned char *) str_val, val_size - 1, charset, &num_chars);
     }
   BIND_PRINT (line, header, "(%d)", num_chars);
@@ -481,8 +480,11 @@ bind_write_lob (BIND_LINE * line, const BIND_HEADER * header, char type, void *n
   DB_VALUE db_val;
   DB_ELO *db_elo;
 
-  net_arg_get_lobfile_value (&db_val, net_value);
-  db_elo = db_get_elo (&db_val);
+  if (!net_arg_get_lobfile_value (&db_val, net_value))
+    {
+      db_make_null (&db_val);
+    }
+  db_elo = DB_IS_NULL (&db_val) ? NULL : db_get_elo (&db_val);
   /* format the value apart from the header so the length limit applies to the value alone */
   BIND_PRINT_HEADER (line, header);
   if (db_elo)

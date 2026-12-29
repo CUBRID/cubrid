@@ -3313,6 +3313,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
   DB_OBJECT *ins_obj_p;
   T_OBJECT ins_oid;
   T_BROKER_VERSION client_version = req_info->client_version;
+  char no_statement[1] = { '\0' };
 
   net_buf_cp_int (net_buf, 0, NULL);	/* result code */
   net_buf_cp_int (net_buf, argc, &num_query_offset);	/* result msg. num_query */
@@ -3329,6 +3330,10 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       ws_free_deferred_objects ();
 
       net_arg_get_str (&sql_stmt, &sql_size, argv[query_index]);
+      if (sql_stmt == NULL)
+	{
+	  sql_stmt = no_statement;
+	}
       cas_log_write_nonl (0, false, "batch %d : ", query_index + 1);
       cas_log_compile_begin_write_query_string_nonl (sql_stmt, strlen (sql_stmt), NULL);
 
@@ -4315,17 +4320,19 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
   q_result = (T_QUERY_RESULT *) (srv_handle->cur_result);
   result = (DB_QUERY_RESULT *) q_result->result;
 
-  net_buf_cp_int (net_buf, 0, NULL);	/* result code */
-
   if (result == NULL || q_result->col_updatable == FALSE || q_result->col_update_info == NULL)
     {
+      net_buf_cp_int (net_buf, 0, NULL);	/* result code */
       return 0;
     }
 
-  if (db_query_seek_tuple (result, cursor_pos - 1, 1) != DB_CURSOR_SUCCESS)
+  if (cursor_pos < 1 || db_query_seek_tuple (result, cursor_pos - 1, 1) != DB_CURSOR_SUCCESS)
     {
-      return 0;
+      err_code = ERROR_INFO_SET (CAS_ER_INVALID_CURSOR_POS, CAS_ERROR_INDICATOR);
+      goto cursor_update_error;
     }
+
+  net_buf_cp_int (net_buf, 0, NULL);	/* result code */
 
   err_code = db_query_get_tuple_oid (result, &oid_val);
   if (err_code < 0)
@@ -4341,6 +4348,11 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
   for (; argc >= 3; argc -= 3, argv += 3)
     {
       net_arg_get_int (&col_idx, argv[0]);
+      if (col_idx < 1 || col_idx > q_result->num_column)
+	{
+	  err_code = ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+	  goto cursor_update_error;
+	}
 
       attr_name = q_result->col_update_info[col_idx - 1].attr_name;
       if (attr_name == NULL)
@@ -4587,6 +4599,23 @@ ux_col_seq_drop (DB_COLLECTION * col, int index, T_NET_BUF * net_buf)
   return 0;
 }
 
+/*
+ * ux_col_seq_check_index () - an element past the end of a sequence makes the ones between NULL: the number of these
+ *			       comes from the client, so it has a limit
+ */
+static int
+ux_col_seq_check_index (DB_COLLECTION * col, int index)
+{
+  const int max_null_elements = 65536;
+
+  if (index < 1 || index - 1 > db_col_size (col) + max_null_elements)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SET_INVALID_INDEX, 1, index);
+      return ER_SET_INVALID_INDEX;
+    }
+  return NO_ERROR;
+}
+
 int
 ux_col_seq_insert (DB_COLLECTION * col, int index, DB_VALUE * ele_val, T_NET_BUF * net_buf)
 {
@@ -4594,7 +4623,11 @@ ux_col_seq_insert (DB_COLLECTION * col, int index, DB_VALUE * ele_val, T_NET_BUF
 
   if (col != NULL)
     {
-      err_code = db_seq_insert (col, index - 1, ele_val);
+      err_code = ux_col_seq_check_index (col, index);
+      if (err_code == NO_ERROR)
+	{
+	  err_code = db_seq_insert (col, index - 1, ele_val);
+	}
       if (err_code < 0)
 	{
 	  errors_in_transaction++;
@@ -4614,7 +4647,11 @@ ux_col_seq_put (DB_COLLECTION * col, int index, DB_VALUE * ele_val, T_NET_BUF * 
 
   if (col != NULL)
     {
-      err_code = db_seq_put (col, index - 1, ele_val);
+      err_code = ux_col_seq_check_index (col, index);
+      if (err_code == NO_ERROR)
+	{
+	  err_code = db_seq_put (col, index - 1, ele_val);
+	}
       if (err_code < 0)
 	{
 	  errors_in_transaction++;
@@ -4938,7 +4975,7 @@ ux_get_attr_type_str (char *class_name, char *attr_name, T_NET_BUF * net_buf, T_
     }
 
   attribute = db_get_attribute (class_obj, attr_name);
-  if (attr_name == NULL)
+  if (attribute == NULL)
     {
       errors_in_transaction++;
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
@@ -5627,7 +5664,10 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	net_arg_get_str (&value, &val_size, net_value);
 
 	/* CAS protocol: string payload carries a trailing NUL that is counted in val_size. */
-	assert (val_size > 0 && value[val_size - 1] == '\0');
+	if (value == NULL)
+	  {
+	    return ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+	  }
 	val_size--;
 
 	if (intl_check_string (value, val_size, &invalid_pos, client_cs) != INTL_UTF8_VALID)
@@ -6071,7 +6111,10 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
       {
 	T_LOB_HANDLE cas_lobfile;
 
-	net_arg_get_lobfile_handle (&cas_lobfile, net_value);
+	if (!net_arg_get_lobfile_handle (&cas_lobfile, net_value))
+	  {
+	    return ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+	  }
 	caslobfile_to_dblobfile (&cas_lobfile, &db_val);
 	coercion_flag = FALSE;
       }
@@ -11836,24 +11879,22 @@ ux_get_generated_keys (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf)
   int err_code = CAS_NO_ERROR;
   DB_QUERY_RESULT *qres = NULL;
 
-  qres = (DB_QUERY_RESULT *) srv_handle->q_result->result;
-
-  if (qres == NULL)
+  /* only the result of an INSERT holds the objects whose keys these are; another's first column is any value */
+  if (srv_handle->q_result != NULL && srv_handle->q_result->stmt_type == CUBRID_STMT_INSERT)
     {
-      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
-      goto ux_get_generated_keys_error;
+      qres = (DB_QUERY_RESULT *) srv_handle->q_result->result;
     }
 
-  if (qres->type == T_SELECT)
+  if (qres != NULL && qres->type == T_SELECT)
     {
       return ux_get_generated_keys_server_insert (srv_handle, net_buf);
     }
-  if (qres->type == T_CALL)
+  if (qres != NULL && qres->type == T_CALL)
     {
       return ux_get_generated_keys_client_insert (srv_handle, net_buf);
     }
 
-ux_get_generated_keys_error:
+  err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_RESULT_SET, CAS_ERROR_INDICATOR);
   NET_BUF_ERR_SET (net_buf);
   return err_code;
 }
@@ -12030,7 +12071,7 @@ ux_get_generated_keys_client_insert (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_
       seq = db_get_set (qres->res.c.val_ptr);
       if (seq == NULL)
 	{
-	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_RESULT_SET, CAS_ERROR_INDICATOR);
 	  goto ux_get_generated_keys_error;
 	}
 
@@ -12044,7 +12085,7 @@ ux_get_generated_keys_client_insert (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_
     }
   else
     {
-      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_RESULT_SET, CAS_ERROR_INDICATOR);
       goto ux_get_generated_keys_error;
     }
 
@@ -12488,12 +12529,19 @@ ux_lobfile_read (DB_VALUE * lobfile_dbval, INT64 offset, int size, T_NET_BUF * n
 
   elo_debug = db_get_elo (lobfile_dbval);
 
-  if (size + NET_SIZE_INT > NET_BUF_FREE_SIZE (net_buf))
+  if (size < 0)
+    {
+      err_code = ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return err_code;
+    }
+  if (size > NET_BUF_FREE_SIZE (net_buf) - NET_SIZE_INT)
     {
       size = NET_BUF_FREE_SIZE (net_buf) - NET_SIZE_INT;
     }
 
-  err_code = db_elo_read (elo_debug, offset, data, size, &size_read);
+  size_read = 0;
+  err_code = size == 0 ? NO_ERROR : db_elo_read (elo_debug, offset, data, size, &size_read);
   if (err_code < 0)
     {
       errors_in_transaction++;

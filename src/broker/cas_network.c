@@ -464,7 +464,7 @@ net_decode_str_into (char *msg, int msg_size, char *func_code, void ***ret_argv,
       remain_size -= 4;
       cur_p += 4;
 
-      if (remain_size < i_val)
+      if (i_val < 0 || remain_size < i_val)
 	{
 	  if (argv != inline_argv)
 	    {

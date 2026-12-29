@@ -333,6 +333,12 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
     }
 
   net_arg_get_str (&sql_stmt, &sql_size, argv[0]);
+  if (sql_stmt == NULL)
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
 
   net_arg_get_char (flag, argv[1]);
   if (argc > 2)
@@ -1099,7 +1105,17 @@ fn_prepare_and_execute (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_b
   int srv_h_id;
   T_SRV_HANDLE *srv_handle;
 
-  net_arg_get_int (&prepare_argc_count, argv[0]);
+  /* the arguments of the prepare, after their number, and the six of an execute without a handle */
+  if (argc > 0)
+    {
+      net_arg_get_int (&prepare_argc_count, argv[0]);
+    }
+  if (argc < 1 || prepare_argc_count < 0 || prepare_argc_count > argc - 1 - 6)
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
 
   fn_prepare_internal (sock_fd, prepare_argc_count, argv + 1, net_buf, req_info, &srv_h_id);
   if (IS_ERROR_INFO_SET ())
@@ -1863,6 +1879,23 @@ fn_collection (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ
     }
 
   err_code = 0;
+  if (value_index > 0 || cmd == CCI_COL_SEQ_DROP)
+    {
+      /* the elements of an object's collection change under the object's write lock */
+      err_code = db_lock_write (obj);
+      if (err_code < 0)
+	{
+	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  if (ele_val)
+	    {
+	      db_value_clear (ele_val);
+	      FREE_MEM (ele_val);
+	    }
+	  db_value_clear (&val);
+	  goto fn_col_finale;
+	}
+      err_code = 0;
+    }
   switch (cmd)
     {
     case CCI_COL_GET:
@@ -1964,6 +1997,13 @@ fn_execute_batch (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
   int arg_index = 0;
   char auto_commit_mode;
   int query_timeout;
+
+  if (argc < (DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (req_info->client_version, PROTOCOL_V4) ? 2 : 1))
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
 
   net_arg_get_char (auto_commit_mode, argv[arg_index]);
 
@@ -2270,6 +2310,12 @@ fn_get_attr_type_str (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf
 
   net_arg_get_str (&class_name, &size, argv[0]);
   net_arg_get_str (&attr_name, &size, argv[1]);
+  if (class_name == NULL || attr_name == NULL)
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
 
   ux_get_attr_type_str (class_name, attr_name, net_buf, req_info);
 
@@ -2603,11 +2649,24 @@ fn_lobfile_write (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
       return FN_KEEP_CONN;
     }
 
-  net_arg_get_lobfile_value (&lobfile_dbval, argv[0]);
+  if (!net_arg_get_lobfile_value (&lobfile_dbval, argv[0]))
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
   net_arg_get_bigint (&offset, argv[1]);
   net_arg_get_str (&data_buf, &data_length, argv[2]);
 
   elo_debug = db_get_elo (&lobfile_dbval);
+  if (elo_debug == NULL || elo_debug->locator == NULL)
+    {
+      /* it names no file */
+      db_value_clear (&lobfile_dbval);
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
   cas_log_write (0, false, "lobfile_write lobfile_type=%d offset=%lld, length=%d", elo_debug->type, (long long) offset,
 		 data_length);
   gettimeofday (&lobfile_new_begin, NULL);
@@ -2645,11 +2704,24 @@ fn_lobfile_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_R
       return FN_KEEP_CONN;
     }
 
-  net_arg_get_lobfile_value (&lobfile_dbval, argv[0]);
+  if (!net_arg_get_lobfile_value (&lobfile_dbval, argv[0]))
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
   net_arg_get_bigint (&offset, argv[1]);
   net_arg_get_int (&data_length, argv[2]);
 
   elo_debug = db_get_elo (&lobfile_dbval);
+  if (elo_debug == NULL || elo_debug->locator == NULL)
+    {
+      /* it names no file */
+      db_value_clear (&lobfile_dbval);
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
   cas_log_write (0, false, "lobfile_read lobfile_type=%d offset=%lld, length=%d", elo_debug->type, (long long) offset,
 		 data_length);
   gettimeofday (&lobfile_new_begin, NULL);
