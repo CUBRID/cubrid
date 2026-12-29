@@ -7865,6 +7865,31 @@ start_include_collation (void *data, const char **attr)
   envvar_ldmldir_file (include_file_path, PATH_MAX, att_val);
   new_pd = xml_create_subparser (pd, include_file_path);
 
+  if (new_pd == NULL)
+    {
+      char err_msg[ERR_MSG_SIZE] = { 0 };
+
+      switch (pd->xml_error)
+	{
+	case XML_CUB_ERR_INCLUDE_LOOP:
+	  snprintf_dots_truncate (err_msg, sizeof (err_msg) - 1, "Inclusion loop found for file %s.",
+				  include_file_path);
+	  break;
+	case XML_CUB_ERR_PARSER_INIT_FAIL:
+	  snprintf_dots_truncate (err_msg, sizeof (err_msg) - 1, "Failed to initialize subparser for file path %s.",
+				  include_file_path);
+	  break;
+	case XML_CUB_OUT_OF_MEMORY:
+	  snprintf_dots_truncate (err_msg, sizeof (err_msg) - 1,
+				  "Memory exhausted when creating subparser for file %s.", include_file_path);
+	  break;
+	}
+      LOG_LOCALE_ERROR (err_msg, ER_LOC_GEN, true);
+      PRINT_DEBUG_START (data, attr, err_msg, -1);
+
+      return -1;
+    }
+
   ld = (LOCALE_DATA *) XML_USER_DATA (new_pd);
   assert (ld != NULL);
 
@@ -7873,31 +7898,6 @@ start_include_collation (void *data, const char **attr)
   prev_line_no = context->line_no;
   context->ldml_file = strdup (include_file_path);
   context->line_no = 0;
-
-  int ret;
-  if (new_pd == NULL)
-    {
-      char err_msg[ERR_MSG_SIZE] = { 0 };
-
-      switch (pd->xml_error)
-	{
-	case XML_CUB_ERR_INCLUDE_LOOP:
-	  ret = snprintf (err_msg, sizeof (err_msg) - 1, "Inclusion loop found for file %s.", include_file_path);
-	  break;
-	case XML_CUB_ERR_PARSER_INIT_FAIL:
-	  ret = snprintf (err_msg, sizeof (err_msg) - 1, "Failed to initialize subparser for file path %s.",
-			  include_file_path);
-	  break;
-	case XML_CUB_OUT_OF_MEMORY:
-	  ret = snprintf (err_msg, sizeof (err_msg) - 1, "Memory exhausted when creating subparser for file %s.",
-			  include_file_path);
-	  break;
-	}
-      LOG_LOCALE_ERROR (err_msg, ER_LOC_GEN, true);
-      PRINT_DEBUG_START (data, attr, err_msg, -1);
-
-      return -1;
-    }
 
   xml_parser_exec (new_pd);
 
