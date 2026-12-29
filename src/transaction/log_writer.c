@@ -709,6 +709,13 @@ logwr_set_hdr_and_flush_info (void)
   if (num_toflush > 0)
     {
       log_pgptr = (LOG_PAGE *) logwr_Gl.logpg_area;
+      if (((LOG_HEADER *) log_pgptr->area)->npages <= 0
+	  || ((LOG_HEADER *) log_pgptr->area)->db_logpagesize != LOG_PAGESIZE)
+	{
+	  /* the place of a page in the log is computed with them */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, (long long) LOGPB_HEADER_PAGE_ID);
+	  return ER_LOG_PAGE_CORRUPTED;
+	}
       memcpy ((void *) &logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
       logwr_Gl.loghdr_pgptr = log_pgptr;
 
