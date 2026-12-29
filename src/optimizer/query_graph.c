@@ -62,6 +62,7 @@
 #include "dbtype.h"
 #include "xasl.h"
 #include "px_scan_checker.hpp"
+#include "sp_context_rules.hpp"
 #include "client_session_context.hpp"
 #if defined (SERVER_MODE)
 /* what the client printed on its own stdout and stderr goes to the client half's streams */
@@ -355,6 +356,12 @@ bool
 qo_need_skip_execution (void)
 {
   int level;
+
+  if (sp_In_trigger_depth > 0)
+    {
+      /* the statement that fires a trigger has run already, so its conditions and actions run too */
+      return false;
+    }
 
   qo_get_optimization_param (&level, QO_PARAM_LEVEL);
 
