@@ -1254,7 +1254,8 @@ partition_list_has (PRUNING_CONTEXT * pinfo, const PRUNING_TERM * term, DB_SEQ *
     {
       DB_VALUE col;
 
-      if (db_set_get (values, j, &col) != NO_ERROR)
+      /* peeked at the partition's values: never cleared */
+      if (set_get_element_nocopy (values, j, &col) != NO_ERROR)
 	{
 	  return DB_UNK;
 	}
@@ -1263,7 +1264,6 @@ partition_list_has (PRUNING_CONTEXT * pinfo, const PRUNING_TERM * term, DB_SEQ *
 	  const DB_VALUE_COMPARE_RESULT compared = partition_compare_key (pinfo, term, &col, value);
 	  result = compared == DB_EQ ? DB_EQ : compared == DB_UNK ? DB_UNK : DB_NE;
 	}
-      pr_clear_value (&col);
     }
 
   return result;
@@ -1322,6 +1322,7 @@ partition_prune_list (PRUNING_CONTEXT * pinfo, const DB_VALUE * val, const PRUNI
 
 		if (db_set_get (val_collection, j, &col) != NO_ERROR)
 		  {
+		    pinfo->error_code = ER_FAILED;
 		    return MATCH_NOT_FOUND;
 		  }
 		has = partition_list_has (pinfo, term, part_collection, &col);
@@ -1426,6 +1427,12 @@ partition_prune_hash (PRUNING_CONTEXT * pinfo, const DB_VALUE * val_p, const PRU
 	  /* We cannot set an error here because this is not considered to be an error when scanning regular
 	   * tables. We can consider this predicate to be always false so status to MATCH_OK to simulate the case
 	   * when no appropriate partition was found. */
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      pinfo->error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	      status = MATCH_NOT_FOUND;
+	      break;
+	    }
 	  er_clear ();
 	  pr_clear_value (&val);
 	  key = &val;
@@ -1615,10 +1622,9 @@ partition_prune_range (PRUNING_CONTEXT * pinfo, const DB_VALUE * val, const PRUN
     {
       part = &pinfo->partitions[i + 1];
 
-      pr_clear_value (&min);
-      pr_clear_value (&max);
-
-      error = db_set_get (part->values, 0, &min);
+      /* peeked at the partition's values: never cleared */
+      error = set_get_element_nocopy (part->values, 0, &min);
+      min.need_clear = false;
       if (error != NO_ERROR)
 	{
 	  pinfo->error_code = error;
@@ -1626,7 +1632,8 @@ partition_prune_range (PRUNING_CONTEXT * pinfo, const DB_VALUE * val, const PRUN
 	  goto cleanup;
 	}
 
-      error = db_set_get (part->values, 1, &max);
+      error = set_get_element_nocopy (part->values, 1, &max);
+      max.need_clear = false;
       if (error != NO_ERROR)
 	{
 	  pinfo->error_code = error;
@@ -3069,7 +3076,7 @@ partition_get_value_from_key (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * key
   switch (key->type)
     {
     case TYPE_DBVAL:
-      pr_clone_value (&key->value.dbval, attr_key);
+      error = pr_clone_value (&key->value.dbval, attr_key);
 
       *is_present = true;
       break;
@@ -3547,6 +3554,11 @@ partition_prune_for_function (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * lef
 		      pinfo->error_code = ER_FAILED;
 		      goto cleanup;
 		    }
+		}
+	      else if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  pinfo->error_code = ER_FAILED;
+		  goto cleanup;
 		}
 	    }
 
@@ -6018,6 +6030,7 @@ partition_get_partition_oids (THREAD_ENTRY * thread_p, const OID * class_oid, OI
   classrepr = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &classrepr_cacheindex);
   if (classrepr == NULL)
     {
+      ASSERT_ERROR_AND_SET (error);
       goto cleanup;
     }
 

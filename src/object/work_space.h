@@ -44,6 +44,8 @@
  * VID_INFO
  *    typedefs for virtual objects.
  */
+struct sm_class;
+
 typedef struct vid_info VID_INFO;
 struct vid_info
 {				/* Virtual Object Info */
@@ -160,6 +162,7 @@ struct db_object
   unsigned decached:1;		/* set if mop is decached by calling ws_decache function */
   unsigned trigger_involved:1;	/* set if mop is involved in trigger, it is used only for cdc */
   unsigned serial_restart:1;	/* a _db_serial row its DDL restarts: its current_val and started stand */
+  unsigned int cached_request_no;	/* ws_begin_request () when object was cached */
 };
 
 
@@ -565,7 +568,10 @@ extern void ws_reset_authorization_cache (void);
 extern void ws_clear_hints (MOP obj, bool leave_pinned);
 extern void ws_clear_all_hints (bool retain_lock, bool committed);
 extern void ws_abort_mops (bool only_unpinned);
-extern void ws_set_defer_free (bool defer);
+extern void ws_free_deferred_instances (struct sm_class *class_);
+extern void ws_free_deferred_objects (void);
+extern unsigned int ws_begin_request (void);
+extern void ws_free_deferred_since (unsigned int request_no);
 extern void ws_decache_allxlockmops_but_norealclasses (void);
 
 /* Debugging functions */
