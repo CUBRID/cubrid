@@ -436,7 +436,7 @@ static bool tran_Reads_ended_results_only = false;
  *                           of ended transactions
  *   return                  :
  *   con_status_before (in)  : con_status before the request
- *   reads_result_only (in)  : the request reads a result, or does nothing in the transaction
+ *   reads_result_only (in)  : the request reads a result or its parameters, or does nothing in the transaction
  *
  * Note: Every request puts the CAS in a transaction, a fetch from a result that outlived its own transaction too.
  *       con_status alone cannot tell that transaction from one with work of the client: a large result takes many
@@ -454,6 +454,12 @@ ux_note_tran_request (int con_status_before, bool reads_result_only)
     {
       tran_Reads_ended_results_only = false;
     }
+}
+
+bool
+ux_tran_reads_ended_results_only (void)
+{
+  return tran_Reads_ended_results_only;
 }
 
 /*

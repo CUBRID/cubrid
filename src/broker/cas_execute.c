@@ -5005,7 +5005,7 @@ call_param_slots (T_SRV_HANDLE * srv_handle, int num_markers, std::vector < T_CA
 }
 
 int
-ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
+ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
   T_SRV_HANDLE *srv_handle;
   int err_code;
@@ -5108,6 +5108,12 @@ ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
       net_buf_cp_byte (net_buf, param_mode);
       net_buf_column_info_set (net_buf, cas_type, scale, precision, charset,
 			       is_call ? call_slots[i].name.c_str () : NULL);
+    }
+
+  /* the names may be asked for after the commit of the call, when no fetch follows to end the transaction this began */
+  if (srv_handle->auto_commit_mode == TRUE && ux_tran_reads_ended_results_only ())
+    {
+      ux_stream_result_set_commit (req_info);
     }
 
   return 0;

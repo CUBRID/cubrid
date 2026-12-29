@@ -59,6 +59,7 @@ extern void update_error_query_count (T_APPL_SERVER_INFO * as_info_p, const T_ER
 extern bool has_stmt_result_set (char stmt_type);
 
 extern void ux_note_tran_request (int con_status_before, bool reads_result_only);
+extern bool ux_tran_reads_ended_results_only (void);
 extern bool can_auto_commit_after_reading (const T_SRV_HANDLE * srv_handle);
 extern bool is_result_done_at_its_end (const T_SRV_HANDLE * srv_handle);
 extern bool check_auto_commit_after_getting_result (T_SRV_HANDLE * srv_handle);

@@ -2294,7 +2294,7 @@ fn_parameter_info (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T
 
   net_arg_get_int (&srv_h_id, argv[0]);
 
-  ux_get_parameter_info (srv_h_id, net_buf);
+  ux_get_parameter_info (srv_h_id, net_buf, req_info);
 
   return FN_KEEP_CONN;
 }
