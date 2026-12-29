@@ -120,6 +120,8 @@ namespace cubload
       char *m_qstr_buf_ptr;
       std::size_t m_qstr_buf_idx;
 
+      /* not initialized: these 16 MB per driver would all become resident, and a row uses as many of them as it has
+       * quoted strings */
       char m_qstr_buf_pool[QUOTED_STR_BUF_POOL_SIZE][MAX_QUOTED_STR_BUF_SIZE];
       std::size_t m_qstr_buf_pool_idx;
 
