@@ -158,13 +158,6 @@ typedef struct mq_subquery_count
   int correlated;		/* those with a correlation level */
 } MQ_SUBQUERY_COUNT;
 
-typedef struct mq_expand_derived_info
-{
-  PT_NODE *spec;		/* spec of a view read as a derived table */
-  PT_NODE *inner_specs;		/* the specs its query reads */
-  bool is_expandable;		/* false if a column cannot be expanded */
-} MQ_EXPAND_DERIVED_INFO;
-
 typedef struct mq_cte_ref_info
 {
   PT_NODE *cte;			/* CTE to look for */
@@ -420,10 +413,6 @@ static void mq_invert_insert_values (PARSER_CONTEXT * parser, PT_NODE * attr, PT
 static void mq_invert_insert_subquery (PARSER_CONTEXT * parser, PT_NODE ** attr, PT_NODE * subquery);
 static void mq_invert_insert_defaults (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int mq_invert_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
-static PT_NODE *mq_expand_derived_column (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name,
-					  bool * is_expandable);
-static int mq_invert_derived_assignments (PARSER_CONTEXT * parser, PT_NODE * statement);
-static bool mq_is_union_all_column_of_attributes (PT_NODE * query, int pos);
 static PT_NODE *mq_push_arg2 (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * dot_arg2);
 static PT_NODE *mq_lambda_node_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *continue_walk);
 static PT_NODE *mq_lambda_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
@@ -9236,11 +9225,6 @@ mq_translate_update (PARSER_CONTEXT * parser, PT_NODE * update_statement)
 
   if (update_statement)
     {
-      if (!pt_has_error (parser) && mq_invert_derived_assignments (parser, update_statement) != NO_ERROR)
-	{
-	  return NULL;
-	}
-
       /* mark specs on translated tree and add oids where necessary */
       pt_mark_spec_list_for_update (parser, update_statement);
 
@@ -9696,326 +9680,17 @@ mq_check_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
 }
 
 /*
- * mq_expose_inner_name () - get the column of a derived table that shows an attribute its query reads
- *   return: a new name node in the scope of the derived table, or NULL
- *   parser(in): parser context
- *   spec(in/out): spec of the derived table (a SELECT)
- *   name(in): name of the attribute, in the scope of the query of the derived table
- *
- * NOTE:
- *   If the derived table has no such column, one is added. It is put before the other columns, as the OID column is
- *   (pt_add_oid_to_select_list ()): the query may have hidden ORDER BY columns after the last one.
- *   The new name is qualified with the name of the derived table. The printed statement is the key of the XASL cache,
- *   and without it "set a.n = 1, b.n = 2" and "set b.n = 1, a.n = 2" would print the same for two views a and b.
- */
-static PT_NODE *
-mq_expose_inner_name (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name)
-{
-  PT_NODE *query = spec->info.spec.derived_table;
-  PT_NODE *col, *attr, *order, *result;
-  const char *attr_name;
-  int version = 0;
-
-  for (col = query->info.query.q.select.list, attr = spec->info.spec.as_attr_list; col != NULL && attr != NULL;
-       col = col->next, attr = attr->next)
-    {
-      if (col->node_type == PT_NAME && !col->flag.is_hidden_column && attr->node_type == PT_NAME
-	  && col->info.name.spec_id == name->info.name.spec_id
-	  && intl_identifier_casecmp (col->info.name.original, name->info.name.original) == 0)
-	{
-	  break;
-	}
-    }
-  if (col != NULL && attr != NULL)
-    {
-      goto end;
-    }
-
-  /* a name no other column has */
-  do
-    {
-      attr_name = mq_generate_name (parser, name->info.name.original, &version);
-      for (attr = spec->info.spec.as_attr_list; attr != NULL; attr = attr->next)
-	{
-	  if (attr->node_type == PT_NAME && intl_identifier_casecmp (attr->info.name.original, attr_name) == 0)
-	    {
-	      break;
-	    }
-	}
-    }
-  while (attr != NULL);
-
-  col = parser_copy_tree (parser, name);
-  attr = parser_copy_tree (parser, name);
-  if (col == NULL || attr == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "parser_copy_tree");
-      return NULL;
-    }
-
-  attr->info.name.original = attr_name;
-  attr->info.name.resolved = NULL;
-  attr->info.name.spec_id = spec->info.spec.id;
-
-  col->next = query->info.query.q.select.list;
-  query->info.query.q.select.list = col;
-  attr->next = spec->info.spec.as_attr_list;
-  spec->info.spec.as_attr_list = attr;
-
-  for (order = query->info.query.order_by; order != NULL; order = order->next)
-    {
-      assert (order->info.sort_spec.expr->node_type == PT_VALUE);
-      order->info.sort_spec.pos_descr.pos_no += 1;
-      order->info.sort_spec.expr->info.value.data_value.i += 1;
-      order->info.sort_spec.expr->info.value.db_value.data.i += 1;
-      order->info.sort_spec.expr->info.value.text = NULL;
-    }
-
-end:
-  result = parser_copy_tree (parser, attr);
-  if (result == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "parser_copy_tree");
-      return NULL;
-    }
-  if (spec->info.spec.range_var != NULL)
-    {
-      result->info.name.resolved = spec->info.spec.range_var->info.name.original;
-    }
-
-  return result;
-}
-
-/*
- * mq_expose_inner_name_node () - put the columns of a derived table in place of the attributes its query reads
- *   return: node, or what replaces it
- *   parser(in): parser context
- *   node(in): a node of a copied select list item of the derived table
- *   void_arg(in/out): MQ_EXPAND_DERIVED_INFO *
- *   continue_walk(in/out):
- */
-static PT_NODE *
-mq_expose_inner_name_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk)
-{
-  MQ_EXPAND_DERIVED_INFO *info = (MQ_EXPAND_DERIVED_INFO *) void_arg;
-  PT_NODE *inner_spec, *result, *save_next, *save_or_next;
-
-  if (node->node_type != PT_NAME || (inner_spec = pt_find_spec (parser, info->inner_specs, node)) == NULL)
-    {
-      return node;
-    }
-  if (node->info.name.spec_id != inner_spec->info.spec.id
-      || (node->info.name.meta_class != PT_NORMAL && node->info.name.meta_class != PT_SHARED))
-    {
-      /* an attribute of a path entity, or not an attribute */
-      info->is_expandable = false;
-      return node;
-    }
-
-  result = mq_expose_inner_name (parser, info->spec, node);
-  if (result == NULL)
-    {
-      info->is_expandable = false;
-      return node;
-    }
-
-  save_next = node->next;
-  save_or_next = node->or_next;
-  node->next = node->or_next = NULL;
-  parser_free_tree (parser, node);
-  result->next = save_next;
-  result->or_next = save_or_next;
-
-  return result;
-}
-
-/*
- * mq_is_union_all_column_of_attributes () - check whether a column of a UNION ALL query shows a plain column in each of
- *                                           its SELECTs
- *   return: true if so
- *   query(in): UNION ALL query, or one of its SELECTs
- *   pos(in): position of the column, from 0
- */
-static bool
-mq_is_union_all_column_of_attributes (PT_NODE * query, int pos)
-{
-  PT_NODE *col;
-
-  if (PT_IS_SELECT (query))
-    {
-      if (PT_IS_VALUE_QUERY (query))
-	{
-	  return false;
-	}
-      for (col = query->info.query.q.select.list; col != NULL && pos > 0; col = col->next, pos--)
-	{
-	  ;
-	}
-      return col != NULL && col->node_type == PT_NAME;
-    }
-
-  if (query->node_type == PT_UNION && query->info.query.all_distinct == PT_ALL)
-    {
-      return (mq_is_union_all_column_of_attributes (query->info.query.q.union_.arg1, pos)
-	      && mq_is_union_all_column_of_attributes (query->info.query.q.union_.arg2, pos));
-    }
-
-  return false;
-}
-
-/*
- * mq_expand_inner_column_node () - expand the columns of the specs below a derived table which are derived tables too
- *   return: node, or what replaces it
- *   parser(in): parser context
- *   node(in): a node of a copied select list item of the derived table
- *   void_arg(in/out): MQ_EXPAND_DERIVED_INFO *
- *   continue_walk(in/out):
- *
- * NOTE:
- *   A column of a UNION ALL view which shows a plain column in each SELECT is kept as it is, as a column the view shows
- *   as it is: the assignment to it is done through the UNION ALL view, as in "set amount = u.n" with
- *     create view v as select u.id, u.n as amount from s x, uv u where x.id = u.id limit 5;
- */
-static PT_NODE *
-mq_expand_inner_column_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk)
-{
-  MQ_EXPAND_DERIVED_INFO *info = (MQ_EXPAND_DERIVED_INFO *) void_arg;
-  PT_NODE *inner_spec, *query, *attr;
-  bool is_expandable;
-  int pos;
-
-  if (node->node_type == PT_NAME && (inner_spec = pt_find_spec (parser, info->inner_specs, node)) != NULL
-      && node->info.name.spec_id == inner_spec->info.spec.id)
-    {
-      query = inner_spec->info.spec.derived_table;
-      if (query != NULL && (inner_spec->info.spec.flag & PT_SPEC_FLAG_FROM_VCLASS) && PT_IS_UNION (query))
-	{
-	  for (attr = inner_spec->info.spec.as_attr_list, pos = 0; attr != NULL; attr = attr->next, pos++)
-	    {
-	      if (attr->node_type == PT_NAME
-		  && intl_identifier_casecmp (attr->info.name.original, node->info.name.original) == 0)
-		{
-		  break;
-		}
-	    }
-	  if (attr == NULL || !mq_is_union_all_column_of_attributes (query, pos))
-	    {
-	      info->is_expandable = false;
-	    }
-	  return node;
-	}
-
-      node = mq_expand_derived_column (parser, inner_spec, node, &is_expandable);
-      info->is_expandable = info->is_expandable && is_expandable;
-    }
-
-  return node;
-}
-
-/*
- * mq_expand_derived_column () - expand a column of a view read as a derived table into the expression it shows
- *   return: name, or the expression over columns of the derived table which show plain attributes. name is freed in
- *           this case, and the expression takes its place in the lists
- *   parser(in): parser context
- *   spec(in/out): spec of the derived table. Columns may be added to it
- *   name(in): name of a column of the derived table
- *   is_expandable(out): false if the column cannot be expanded (it reads ROWNUM, ORDERBY_NUM () or a subquery, or the
- *                       view does not show the rows its query reads, e.g. it groups them)
- *
- * NOTE:
- *   This is what the merge of the view does with the column (mq_lambda ()), but for a view which is not merged.
- */
-static PT_NODE *
-mq_expand_derived_column (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name, bool * is_expandable)
-{
-  PT_NODE *query = spec->info.spec.derived_table;
-  PT_NODE *col, *attr, *expr;
-  MQ_EXPAND_DERIVED_INFO info;
-  MQ_SUBQUERY_COUNT count;
-
-  *is_expandable = true;
-  if (query == NULL)
-    {
-      /* a class: the name is an attribute */
-      return name;
-    }
-
-  *is_expandable = false;
-  if (!(spec->info.spec.flag & PT_SPEC_FLAG_FROM_VCLASS) || !PT_IS_SELECT (query) || PT_IS_VALUE_QUERY (query)
-      || query->info.query.q.select.from == NULL
-      || query->info.query.q.select.group_by != NULL || query->info.query.q.select.connect_by != NULL
-      || pt_is_distinct (query) || pt_has_aggregate (parser, query))
-    {
-      return name;
-    }
-
-  for (col = query->info.query.q.select.list, attr = spec->info.spec.as_attr_list; col != NULL && attr != NULL;
-       col = col->next, attr = attr->next)
-    {
-      if (attr->node_type == PT_NAME
-	  && intl_identifier_casecmp (attr->info.name.original, name->info.name.original) == 0)
-	{
-	  break;
-	}
-    }
-  if (col == NULL || attr == NULL)
-    {
-      return name;
-    }
-
-  /* parser_copy_tree () does not copy the next columns */
-  expr = parser_copy_tree (parser, col);
-  if (expr == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "parser_copy_tree");
-      return name;
-    }
-
-  count.all = count.correlated = 0;
-  (void) parser_walk_tree (parser, expr, mq_count_subqueries, &count, NULL, NULL);
-  if (count.all > 0 || pt_has_inst_or_orderby_num (parser, expr))
-    {
-      parser_free_tree (parser, expr);
-      return name;
-    }
-
-  info.spec = spec;
-  info.inner_specs = query->info.query.q.select.from;
-  info.is_expandable = true;
-  expr = parser_walk_tree (parser, expr, NULL, NULL, mq_expand_inner_column_node, &info);
-  if (info.is_expandable)
-    {
-      expr = parser_walk_tree (parser, expr, NULL, NULL, mq_expose_inner_name_node, &info);
-    }
-  if (!info.is_expandable)
-    {
-      parser_free_tree (parser, expr);
-      return name;
-    }
-
-  expr->alias_print = NULL;
-  expr->flag.is_hidden_column = 0;
-  if (expr->node_type == PT_EXPR)
-    {
-      expr->info.expr.paren_type = 1;
-    }
-  expr->next = name->next;
-  expr->or_next = name->or_next;
-  name->next = name->or_next = NULL;
-  parser_free_tree (parser, name);
-
-  *is_expandable = true;
-  return expr;
-}
-
-/*
- * mq_is_derived_column_of_attribute () - check whether a column of a view read as a derived table is a plain column
- *   return: false if it is an expression, in the view or in a view below it
+ * mq_get_derived_column_attribute () - get the attribute a column of a view read as a derived table shows
+ *   return: the attribute, a name in the query of the view or of a view below it; NULL if the column is an expression
  *   spec(in): spec of the derived table
  *   name(in): name of a column of the derived table
+ *
+ * NOTE:
+ *   The column is followed down while the views show it as it is. A name of a spec whose query is not a SELECT
+ *   (a UNION ALL view) is returned as it is.
  */
-static bool
-mq_is_derived_column_of_attribute (PT_NODE * spec, PT_NODE * name)
+static PT_NODE *
+mq_get_derived_column_attribute (PT_NODE * spec, PT_NODE * name)
 {
   PT_NODE *query, *col, *attr;
 
@@ -10033,11 +9708,11 @@ mq_is_derived_column_of_attribute (PT_NODE * spec, PT_NODE * name)
       if (col == NULL || attr == NULL)
 	{
 	  /* not known here; pt_process_spec_for_update () reports it */
-	  return true;
+	  return name;
 	}
       if (col->node_type != PT_NAME)
 	{
-	  return false;
+	  return NULL;
 	}
 
       name = col;
@@ -10048,175 +9723,119 @@ mq_is_derived_column_of_attribute (PT_NODE * spec, PT_NODE * name)
 	}
     }
 
-  return true;
+  return name;
 }
 
 /*
- * mq_assign_derived_column_node () - put the assigned values in place of the columns they assign
- *   return: node, or a copy of the value
+ * mq_check_derived_assignments () - refuse an assignment to a computed column of a view read as a derived table
+ *   return: NO_ERROR, or ER_FAILED with the error in the parser
  *   parser(in): parser context
- *   node(in):
- *   void_arg(in): the assignments
- *   continue_walk(in/out):
+ *   statement(in): UPDATE or MERGE statement, its views translated
+ *   assignments(in): its assignments
+ *
+ * NOTE:
+ *   A view merged into the statement inverts an assignment to its computed column (mq_class_lambda ()). A view which
+ *   is not merged (LIMIT, ROWNUM, ...) is read as a derived table, and its computed column is not updatable, whether
+ *   it could be inverted or not. A column the view shows as it is can be assigned: pt_mark_spec_list_for_update ()
+ *   follows it down to its attribute.
  */
-static PT_NODE *
-mq_assign_derived_column_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk)
+static int
+mq_check_derived_assignments (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * assignments)
 {
   PT_ASSIGNMENTS_HELPER ea;
-  PT_NODE *value;
+  PT_NODE *spec;
 
-  if (node->node_type != PT_NAME)
-    {
-      return node;
-    }
-
-  pt_init_assignments_helper (parser, &ea, (PT_NODE *) void_arg);
+  pt_init_assignments_helper (parser, &ea, assignments);
   while (pt_get_next_assignment (&ea) != NULL)
     {
-      if (pt_name_equal (parser, ea.lhs, node))
+      if (ea.lhs->node_type != PT_NAME)
 	{
-	  value = parser_copy_tree (parser, ea.rhs);
-	  if (value == NULL)
-	    {
-	      PT_INTERNAL_ERROR (parser, "parser_copy_tree");
-	      return node;
-	    }
-	  if (value->node_type == PT_EXPR)
-	    {
-	      value->info.expr.paren_type = 1;
-	    }
-	  value->next = node->next;
-	  value->or_next = node->or_next;
-	  node->next = node->or_next = NULL;
-	  parser_free_tree (parser, node);
-	  return value;
+	  continue;
+	}
+
+      spec = pt_find_spec_in_statement (parser, statement, ea.lhs);
+      if (spec != NULL && PT_SPEC_IS_DERIVED (spec) && !(spec->info.spec.flag & PT_SPEC_FLAG_CONTAINS_OID)
+	  && mq_get_derived_column_attribute (spec, ea.lhs) == NULL)
+	{
+	  PT_ERRORmf (parser, ea.lhs, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_DERIVED_VCLASS_COLUMN_NOT_UPDATABLE,
+		      pt_short_print (parser, ea.lhs));
+	  return ER_FAILED;
 	}
     }
 
-  return node;
+  return NO_ERROR;
 }
 
 /*
- * mq_expand_delete_condition_node () - expand a column of the target in the DELETE condition of a MERGE, and put the
- *                                      assigned values in it
- *   return: node, or what replaces it
+ * mq_assign_derived_column_node () - put the assigned values in place of the columns of the target of a MERGE that
+ *                                    show the assigned attributes
+ *   return: node, or a copy of the value
  *   parser(in): parser context
  *   node(in):
  *   void_arg(in): MERGE statement
  *   continue_walk(in/out):
  */
 static PT_NODE *
-mq_expand_delete_condition_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk)
+mq_assign_derived_column_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk)
 {
   PT_NODE *statement = (PT_NODE *) void_arg;
   PT_NODE *spec = statement->info.merge.into;
-  PT_NODE *save_next, *save_or_next;
-  bool is_expandable;
+  PT_ASSIGNMENTS_HELPER ea;
+  PT_NODE *attr, *lhs_attr, *value;
 
-  if (node->node_type != PT_NAME || node->info.name.spec_id != spec->info.spec.id)
+  if (node->node_type != PT_NAME || node->info.name.spec_id != spec->info.spec.id
+      || (attr = mq_get_derived_column_attribute (spec, node)) == NULL)
     {
       return node;
     }
 
-  node = mq_expand_derived_column (parser, spec, node, &is_expandable);
+  pt_init_assignments_helper (parser, &ea, statement->info.merge.update.assignment);
+  while (pt_get_next_assignment (&ea) != NULL)
+    {
+      lhs_attr = mq_get_derived_column_attribute (spec, ea.lhs);
+      if (lhs_attr == NULL || lhs_attr->info.name.spec_id != attr->info.name.spec_id
+	  || intl_identifier_casecmp (lhs_attr->info.name.original, attr->info.name.original) != 0)
+	{
+	  continue;
+	}
 
-  /* the rest of the list has been visited */
-  save_next = node->next;
-  save_or_next = node->or_next;
-  node->next = node->or_next = NULL;
-  node =
-    parser_walk_tree (parser, node, NULL, NULL, mq_assign_derived_column_node, statement->info.merge.update.assignment);
-  node->next = save_next;
-  node->or_next = save_or_next;
+      value = parser_copy_tree (parser, ea.rhs);
+      if (value == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "parser_copy_tree");
+	  return node;
+	}
+      if (value->node_type == PT_EXPR)
+	{
+	  value->info.expr.paren_type = 1;
+	}
+      value->next = node->next;
+      value->or_next = node->or_next;
+      node->next = node->or_next = NULL;
+      parser_free_tree (parser, node);
+      return value;
+    }
 
   return node;
 }
 
 /*
- * mq_invert_derived_assignments () - turn the assignments of an UPDATE or a MERGE to columns of views read as derived
- *                                    tables into assignments to the attributes the views show
+ * mq_check_merge_derived_target () - check the UPDATE clause of a MERGE into a view read as a derived table
  *   return: NO_ERROR, or ER_FAILED with the error in the parser
  *   parser(in): parser context
- *   statement(in/out): UPDATE or MERGE statement, its views rewritten as derived tables and expanded
+ *   statement(in/out): MERGE statement, its target rewritten as a derived table
  *
  * NOTE:
- *   When a view is merged, mq_class_lambda () inverts the assignments to its columns. The same is done here for a view
- *   which is not merged:
- *     create view v (id, amount) as select id, n + 1 from t limit 1;
- *     update v set amount = 100 where id = 1;
- *   assigns 99 to n.
- *   This must run before pt_mark_spec_list_for_update (), which follows an assigned column down to its attribute.
- */
-static int
-mq_invert_derived_assignments (PARSER_CONTEXT * parser, PT_NODE * statement)
-{
-  PT_NODE *assignments, *assign, *spec, **lhs;
-  bool is_expandable, need_invert = false;
-
-  assert (statement->node_type == PT_UPDATE || statement->node_type == PT_MERGE);
-
-  assignments =
-    (statement->node_type == PT_MERGE) ? statement->info.merge.update.assignment : statement->info.update.assignment;
-
-  for (assign = assignments; assign != NULL; assign = assign->next)
-    {
-      lhs = &assign->info.expr.arg1;
-      if (PT_IS_N_COLUMN_UPDATE_EXPR (*lhs))
-	{
-	  lhs = &(*lhs)->info.expr.arg1;
-	}
-      for (; *lhs != NULL; lhs = &(*lhs)->next)
-	{
-	  if ((*lhs)->node_type != PT_NAME)
-	    {
-	      continue;
-	    }
-
-	  spec = pt_find_spec_in_statement (parser, statement, *lhs);
-	  if (spec == NULL || !PT_SPEC_IS_DERIVED (spec) || !PT_IS_SELECT (spec->info.spec.derived_table)
-	      || (spec->info.spec.flag & PT_SPEC_FLAG_CONTAINS_OID))
-	    {
-	      continue;
-	    }
-
-	  *lhs = mq_expand_derived_column (parser, spec, *lhs, &is_expandable);
-	  if (!is_expandable && !mq_is_derived_column_of_attribute (spec, *lhs))
-	    {
-	      /* e.g. a ROWNUM column */
-	      PT_ERRORmf (parser, assign, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VASG_TGT_UNINVERTBL,
-			  pt_short_print (parser, *lhs));
-	      return ER_FAILED;
-	    }
-	  need_invert = need_invert || (*lhs)->node_type != PT_NAME;
-	}
-    }
-
-  if (need_invert && mq_invert_assignments (parser, assignments) != NO_ERROR)
-    {
-      return ER_FAILED;
-    }
-
-  return pt_has_error (parser) ? ER_FAILED : NO_ERROR;
-}
-
-/*
- * mq_expand_merge_derived_target () - make the UPDATE clause of a MERGE into a view read as a derived table assign
- *                                     the attributes the view shows
- *   return: NO_ERROR, or ER_FAILED with the error in the parser
- *   parser(in): parser context
- *   statement(in/out): MERGE statement, its target rewritten as a derived table and expanded
- *
- * NOTE:
- *   When a view is merged, the DELETE condition reads the attributes too (mq_class_lambda ()). The same is done here
- *   for a view which is not merged:
- *     create view v (id, amount) as select id, n + 1 from t limit 1;
+ *   An assignment to a computed column of the view is refused (mq_check_derived_assignments ()). The DELETE condition
+ *   sees the values after the update, as in a view that is merged:
+ *     create view v (id, amount) as select id, n from t limit 1;
  *     merge into v using ... when matched then update set amount = 100 delete where amount = 100;
- *   assigns 99 to n, and the DELETE condition sees the new value.
  *   pt_mark_spec_list_for_update () names the assigned columns by their attributes afterwards, so the assigned values
- *   are put in the DELETE condition here and not in pt_to_merge_update_query ().
+ *   are put in the DELETE condition here and not in pt_to_merge_update_query (). A column that shows an assigned
+ *   attribute under another name gets the value too.
  */
 static int
-mq_expand_merge_derived_target (PARSER_CONTEXT * parser, PT_NODE * statement)
+mq_check_merge_derived_target (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   PT_NODE *spec = statement->info.merge.into;
 
@@ -10226,7 +9845,7 @@ mq_expand_merge_derived_target (PARSER_CONTEXT * parser, PT_NODE * statement)
       return NO_ERROR;
     }
 
-  if (mq_invert_derived_assignments (parser, statement) != NO_ERROR)
+  if (mq_check_derived_assignments (parser, statement, statement->info.merge.update.assignment) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -10235,7 +9854,7 @@ mq_expand_merge_derived_target (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       statement->info.merge.update.del_search_cond =
 	parser_walk_tree (parser, statement->info.merge.update.del_search_cond, NULL, NULL,
-			  mq_expand_delete_condition_node, statement);
+			  mq_assign_derived_column_node, statement);
       statement->info.merge.flags |= PT_MERGE_INFO_DELETE_COND_ASSIGNED;
     }
 
@@ -10299,7 +9918,7 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
     {
       if (merge_statement->info.merge.update.assignment)
 	{
-	  if (!pt_has_error (parser) && mq_expand_merge_derived_target (parser, merge_statement) != NO_ERROR)
+	  if (!pt_has_error (parser) && mq_check_merge_derived_target (parser, merge_statement) != NO_ERROR)
 	    {
 	      return NULL;
 	    }
