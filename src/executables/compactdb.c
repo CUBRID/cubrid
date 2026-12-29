@@ -246,7 +246,14 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	}
     }
 
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      /* rolled back: the references to deleted objects are back, and nothing may be reclaimed. Another error, as of an
+       * AFTER COMMIT trigger, can come after a commit. */
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      status = 1;
+      goto clean;
+    }
 
   if (failed_objects != 0)
     {
@@ -328,7 +335,12 @@ phase3:
     }
 
   catalog_reclaim_space (thread_p);
-  db_commit_transaction ();
+  if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      status = 1;
+      goto clean;
+    }
 
   /* As for pass 2: the files of dropped classes hold the objects that a row that was not rewritten can still
    * reference. Only the destruction by compactdb itself is deferred: a later CREATE TABLE can still reuse a
@@ -341,7 +353,11 @@ phase3:
 	  ASSERT_ERROR ();
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	}
-      db_commit_transaction ();
+      if (db_commit_transaction () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  status = 1;
+	}
     }
 
   /*

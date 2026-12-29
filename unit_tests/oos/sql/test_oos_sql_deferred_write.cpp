@@ -1903,6 +1903,72 @@ TEST_F (OosSqlDeferredWrite, UpdateMovementAllocatesOnlyAtDestination)
   EXPECT_EQ (matches, 1);
 }
 
+TEST_F (OosSqlDeferredWrite, UpdateOnDuplicateKeyWritesInternalLobInPartition)
+{
+  /* chunk records in the table's LOB file, -1 if it has no LOB file; each value here fits in one chunk */
+  auto lob_file_recs = [] (const char *table_name)
+  {
+    THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+    DB_OBJECT *cls = db_find_class (table_name);
+    HFID hfid;
+    VFID lob_vfid = VFID_INITIALIZER;
+    EXPECT_NE (cls, nullptr) << table_name;
+    EXPECT_EQ (heap_get_class_hfid (thread_p, db_identifier (cls), &hfid, nullptr), NO_ERROR) << table_name;
+    EXPECT_TRUE (heap_oos_find_vfid_by_type (thread_p, &hfid, FILE_INTERNAL_LOB, &lob_vfid, false)) << table_name;
+    if (VFID_ISNULL (&lob_vfid))
+      {
+	return -1;
+      }
+    OOS_STATS_INFO info;
+    EXPECT_EQ (oos_get_stats_by_vfid (thread_p, lob_vfid, &info), NO_ERROR) << table_name;
+    return info.num_recs;
+  };
+
+  /* the fixture does not know the promoted tables */
+  auto drop_promoted = [] () noexcept
+  {
+    (void) exec_sql ("DROP TABLE IF EXISTS t_oos_show_part__p__p0, t_oos_show_part__p__p1");
+    (void) db_commit_transaction ();
+  };
+  drop_promoted ();
+  scope_exit drop_at_exit ([&] () noexcept
+  {
+    drop_promoted ();
+  });
+
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_show_part (id INT PRIMARY KEY, n INT, c CLOB) "
+		       "PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN(10), "
+		       "PARTITION p1 VALUES LESS THAN MAXVALUE)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_show_part VALUES(1, 0, REPEAT('a', 40000)), (2, 0, REPEAT('b', 40000)), "
+		       "(3, 0, REPEAT('c', 40000))"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  /* the CLOB is not assigned, is assigned, and moves to p1 with its row */
+  ASSERT_EQ (exec_sql ("INSERT INTO t_oos_show_part VALUES(1, 0, NULL) ON DUPLICATE KEY UPDATE n = n + 1"), 2);
+  ASSERT_EQ (exec_sql ("INSERT INTO t_oos_show_part VALUES(2, 0, NULL) "
+		       "ON DUPLICATE KEY UPDATE c = REPEAT('d', 50000)"), 2);
+  EXPECT_EQ (lob_file_recs ("t_oos_show_part__p__p1"), -1);
+  ASSERT_EQ (exec_sql ("INSERT INTO t_oos_show_part VALUES(3, 0, NULL) ON DUPLICATE KEY UPDATE id = 13"), 2);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+  EXPECT_EQ (lob_file_recs ("t_oos_show_part"), -1);
+  /* only rows 1 and 2: the move leaves neither the old value nor its intermediate copy in p0 */
+  EXPECT_EQ (lob_file_recs ("t_oos_show_part__p__p0"), 2);
+  EXPECT_EQ (lob_file_recs ("t_oos_show_part__p__p1"), 1);
+
+  /* the promoted tables keep their values after the partitioned table is gone */
+  ASSERT_GE (exec_sql ("ALTER TABLE t_oos_show_part PROMOTE PARTITION p0, p1"), 0);
+  ASSERT_GE (exec_sql ("DROP TABLE t_oos_show_part"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+  int matches = 0;
+  EXPECT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_oos_show_part__p__p0 "
+			       "WHERE (id = 1 AND n = 1 AND CLOB_TO_CHAR(c) = REPEAT('a', 40000)) "
+			       "OR (id = 2 AND n = 0 AND CLOB_TO_CHAR(c) = REPEAT('d', 50000))", &matches), NO_ERROR);
+  EXPECT_EQ (matches, 2);
+  EXPECT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_oos_show_part__p__p1 "
+			       "WHERE id = 13 AND CLOB_TO_CHAR(c) = REPEAT('c', 40000)", &matches), NO_ERROR);
+  EXPECT_EQ (matches, 1);
+}
+
 TEST_F (OosSqlDeferredWrite, UpdateDomainsPreserveUnassignedValuesThroughMovementAndRollback)
 {
   for (const auto &entry : partition_domains)
