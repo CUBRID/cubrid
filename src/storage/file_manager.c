@@ -4144,16 +4144,6 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
       /* do not interrupt destroying temporary files. it will leak pages. */
       save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
     }
-  else
-    {
-      /* permanent files are first removed from tracker */
-      error_code = file_tracker_unregister (thread_p, vfid);
-      if (error_code != NO_ERROR)
-	{
-	  assert_release (false);
-	  goto exit;
-	}
-    }
 
   FILE_GET_HEADER_VPID (vfid, &vpid_fhead);
   page_fhead = pgbuf_fix (thread_p, &vpid_fhead, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
@@ -4184,7 +4174,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
   error_code = file_table_collect_all_vsids (thread_p, page_fhead, &vsid_collector);
   if (error_code != NO_ERROR)
     {
-      assert_release (false);
+      assert_release (error_code == ER_OUT_OF_VIRTUAL_MEMORY);
       goto exit;
     }
   volpurpose = FILE_IS_TEMPORARY (fhead) ? DB_TEMPORARY_DATA_PURPOSE : DB_PERMANENT_DATA_PURPOSE;
@@ -4195,7 +4185,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 
   if (!FILE_IS_TEMPORARY (fhead))
     {
-      /* bulk destroy: the removal is fully logged by the tracker unregister (above) and the sector unreserve (below),
+      /* bulk destroy: the removal is fully logged by the tracker unregister and the sector unreserve (both below),
        * so pages are not fixed and deallocated one by one; buffered pages are discarded instead.
        *
        * exception: the header and file table pages are read again from disk if recovery re-runs this postpone.
@@ -4268,6 +4258,14 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 	  goto exit;
 	}
       pgbuf_unfix_and_init (thread_p, page_fhead);
+
+      /* the first change: all memory is there. Without the latch on the header, which others take after the tracker */
+      error_code = file_tracker_unregister (thread_p, vfid);
+      if (error_code != NO_ERROR)
+	{
+	  assert_release (false);
+	  goto exit;
+	}
 
       pgbuf_discard_pages_of_sectors (thread_p, vsid_collector.vsids, vsid_collector.n_vsids);
 
@@ -4405,8 +4403,8 @@ file_rv_destroy (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   error_code = file_destroy (thread_p, vfid, false);
   if (error_code != NO_ERROR)
     {
-      /* Not acceptable. */
-      assert_release (false);
+      /* only a lack of memory: it is called again */
+      assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return error_code;
     }
 
@@ -7363,6 +7361,57 @@ file_get_type (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE * ftype_out
 
   *ftype_out = fhead->type;
   assert (*ftype_out != FILE_UNKNOWN_TYPE);
+
+  pgbuf_unfix (thread_p, page_fhead);
+
+  return NO_ERROR;
+}
+
+/*
+ * file_get_type_if_exists () - get file type, telling a file that is gone instead of reading its freed header
+ *
+ * return        : error code
+ * thread_p (in) : thread entry
+ * vfid (in)     : file identifier, which may name a file that was destroyed since
+ * ftype_out (out) : file type, when it exists
+ * exists (out)  : false when the file header page is no longer allocated to this file
+ *
+ * NOTE: A reader of old logs meets files that were dropped later. file_get_type () expects a live file: its page fix
+ *       does not allow a deallocated page.
+ */
+int
+file_get_type_if_exists (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE * ftype_out, bool * exists)
+{
+  VPID vpid_fhead;
+  PAGE_PTR page_fhead = NULL;
+  FILE_HEADER *fhead = NULL;
+  int error_code;
+
+  assert (vfid != NULL && !VFID_ISNULL (vfid));
+  assert (ftype_out != NULL && exists != NULL);
+
+  *exists = false;
+
+  FILE_GET_HEADER_VPID (vfid, &vpid_fhead);
+  error_code =
+    pgbuf_fix_if_not_deallocated (thread_p, &vpid_fhead, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH, &page_fhead);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+  if (page_fhead == NULL)
+    {
+      /* deallocated */
+      return NO_ERROR;
+    }
+
+  /* the page may have gone to another file since */
+  fhead = (FILE_HEADER *) page_fhead;
+  if (pgbuf_get_page_ptype (thread_p, page_fhead) == PAGE_FTAB && VFID_EQ (&fhead->self, vfid))
+    {
+      *ftype_out = fhead->type;
+      *exists = true;
+    }
 
   pgbuf_unfix (thread_p, page_fhead);
 
@@ -11689,10 +11738,12 @@ file_tracker_dump_all_capacities (THREAD_ENTRY * thread_p, FILE * fp)
   return NO_ERROR;
 }
 
-bool
-file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p)
+static int
+file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p, bool * is_valid)
 {
-  bool is_valid = true;
+  int error_code = NO_ERROR;
+
+  *is_valid = true;
 
   if (!OID_ISNULL (class_oid_p))
     {
@@ -11703,13 +11754,18 @@ file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p)
 
       if (heap_get_class_record (thread_p, class_oid_p, &recdes, &scan_cache, PEEK) != S_SUCCESS)
 	{
-	  is_valid = false;
+	  *is_valid = false;
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* the class can exist: its files must not be taken for files without a class */
+	      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
 
       heap_scancache_end (thread_p, &scan_cache);
     }
 
-  return is_valid;
+  return error_code;
 }
 
 /*
@@ -11797,7 +11853,15 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
 	      auto it = invalid_oids->find (*class_oid_p);
 	      if (it == invalid_oids->end ())
 		{
-		  if (file_is_valid_heap_file (thread_p, class_oid_p))
+		  bool is_valid;
+
+		  error_code = file_is_valid_heap_file (thread_p, class_oid_p, &is_valid);
+		  if (error_code != NO_ERROR)
+		    {
+		      pgbuf_unfix (thread_p, page_fhead);
+		      return error_code;
+		    }
+		  if (is_valid)
 		    {
 		      need_dump = false;
 
@@ -11974,7 +12038,15 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
 	  auto it = valid_oids->find (*class_oid_p);
 	  if (it == valid_oids->end ())
 	    {
-	      if (!file_is_valid_heap_file (thread_p, class_oid_p))
+	      bool is_valid;
+
+	      error_code = file_is_valid_heap_file (thread_p, class_oid_p, &is_valid);
+	      if (error_code != NO_ERROR)
+		{
+		  pgbuf_unfix (thread_p, page_fhead);
+		  return error_code;
+		}
+	      if (!is_valid)
 		{
 		  is_found = true;
 

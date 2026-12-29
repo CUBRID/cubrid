@@ -55,6 +55,8 @@
 #include "stream_to_xasl.h"
 #include "query_manager.h"
 #include "query_reevaluation.hpp"
+#include "runtime_memory.h"
+#include "work_memory.h"
 #include "scope_exit.hpp"
 #include "extendible_hash.h"
 #include "replication.h"
@@ -86,6 +88,7 @@
 #include "regu_var.hpp"
 #include "xasl.h"
 #include "xasl_aggregate.hpp"
+#include "xasl_unpack_info.hpp"
 #include "xasl_analytic.hpp"
 #include "xasl_predicate.hpp"
 #include "subquery_cache.h"
@@ -122,6 +125,31 @@
       goto exit_on_error; \
     } \
   while (0)
+
+/* whether the statement was refused memory, or told to stop for the limit (rtmem_heap_must_fail ()); sets the error */
+static inline bool
+qexec_must_fail (THREAD_ENTRY * thread_p)
+{
+  if (__builtin_expect (!rtmem_heap_must_fail (thread_p->private_heap_id), 1))
+    {
+      return false;
+    }
+  /* an error was dropped on the way here: find who did, the release build only ends the statement */
+  const rtmem_query_account_t *acc = rtmem_heap_get_account (thread_p->private_heap_id);
+  assert (er_errid () != NO_ERROR || !rtmem_account_must_fail (acc));
+  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      if (rtmem_account_must_fail (acc))
+	{
+	  rtmem_set_limit_error (ARG_FILE_LINE, rtmem_account_get_abort_bytes (acc));
+	}
+      else
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	}
+    }
+  return true;
+}
 
 /* Page buffer int keep free ratios: for the cases of
  * client/server - minimal page buffer pool
@@ -437,6 +465,7 @@ struct analytic_stream_buffer
   DB_VALUE *spill_dbvals;	/* the row values as spill_vals takes them */
   DB_VALUE **spill_dbval_ptrs;
   int spill_rows;
+  workmem_area_t wm_area;	/* tunable work memory reservation for streaming analytic buffer */
 };
 
 typedef struct analytic_state ANALYTIC_STATE;
@@ -809,7 +838,8 @@ static int qexec_execute_remote_merge_source (THREAD_ENTRY * thread_p, XASL_NODE
 static int qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, bool skip_aptr);
 static void qexec_set_internal_lob_pending_insert (XASL_NODE * xasl);
 static int qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PROC_NODE * insert,
-					     HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state);
+					     HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state,
+					     const INSERT_DEFAULT_SLOT * slots, int num_slots);
 static int qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_increment (THREAD_ENTRY * thread_p, OID * oid, OID * class_oid, HFID * class_hfid,
@@ -972,6 +1002,8 @@ static int qexec_process_partition_unique_stats (THREAD_ENTRY * thread_p, PRUNIN
 static int qexec_process_unique_stats (THREAD_ENTRY * thread_p, const OID * class_oid,
 				       UPDDEL_CLASS_INFO_INTERNAL * class_);
 static int qexec_start_class_spec_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
+static bool qexec_scans_only_partitions (const ACCESS_SPEC_TYPE * spec, SCAN_OPERATION_TYPE scan_op_type);
+static void qexec_copy_partition_scan_kind (SCAN_ID * s_id);
 static SCAN_CODE qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XASL_NODE * xasl);
 static SCAN_CODE qexec_open_row_partition (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static bool qexec_can_switch_index_partition (ACCESS_SPEC_TYPE * spec, XASL_NODE * xasl);
@@ -1902,6 +1934,10 @@ qexec_clear_arith_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ARITH_TYPE 
     }
 
   pr_clear_value (list->value);
+  if (list->kept.buf != NULL)
+    {
+      db_private_free_and_init (thread_p, list->kept.buf);
+    }
   pg_cnt += qexec_clear_regu_var (thread_p, xasl_p, list->leftptr, is_final, for_parallel_aptr);
   pg_cnt += qexec_clear_regu_var (thread_p, xasl_p, list->rightptr, is_final, for_parallel_aptr);
   pg_cnt += qexec_clear_regu_var (thread_p, xasl_p, list->thirdptr, is_final, for_parallel_aptr);
@@ -2710,6 +2746,8 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	case TARGET_REGUVAL_LIST:
 	  break;
 	case TARGET_DBLINK:
+	  pg_cnt +=
+	    qexec_clear_regu_list (thread_p, xasl_p, p->s.dblink_node.corr_key_regu_list, is_final, for_parallel_aptr);
 	  break;
 	case TARGET_HASH_PROBE:
 	  hjoin_probe_clear (thread_p, xasl_p);
@@ -3218,6 +3256,14 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 		}
 	    }
 	}
+      for (int i = 0; i < xasl->proc.insert.num_default_slots; i++)
+	{
+	  pg_cnt += qexec_clear_regu_var (thread_p, xasl, xasl->proc.insert.default_slots[i].expr, is_final, false);
+	  if (xasl->proc.insert.default_slots[i].value != NULL)
+	    {
+	      pr_clear_value (xasl->proc.insert.default_slots[i].value);
+	    }
+	}
       break;
 
     case CTE_PROC:
@@ -3421,6 +3467,39 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
   xasl->query_in_progress = query_save_state;
 
   return pg_cnt;
+}
+
+/*
+ * qexec_clear_worker_xasl () - clear the tree that a parallel worker unpacked for itself, not a cached clone, before its
+ *   unpack info is freed
+ *   return:
+ *   xasl_tree(in): the root of the tree
+ *   xasl(in): the block of it that the worker ran; NULL when it was not found
+ *
+ * Note: It takes two passes, the shape of qmgr_process_query () for a one-shot XASL. The tree was unpacked with
+ *	 use_xasl_clone off, so nothing in it carries CLEAR_AT_CLONE_DECACHE, and the clear routines read that mark in
+ *	 opposite directions: the pass without XASL_DECACHE_CLONE releases the values, the flagged one the compiled
+ *	 expression programs. The block goes first, because the clear of the tree may skip it by its status. The tree
+ *	 follows, because the unpacking also allocated what the blocks that the worker did not run hold (the signature
+ *	 of a stored function, a constant). The values of the tree go before the programs of the block: a flagged clear
+ *	 marks the blocks that it reaches, such as the one whose list the block scans, and they would keep their values.
+ */
+void
+qexec_clear_worker_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl_tree, xasl_node * xasl)
+{
+  if (xasl != NULL)
+    {
+      (void) qexec_clear_xasl (thread_p, xasl, true, false);
+    }
+  (void) qexec_clear_xasl (thread_p, xasl_tree, true, false);
+
+  if (xasl != NULL)
+    {
+      XASL_SET_FLAG (xasl, XASL_DECACHE_CLONE);
+      (void) qexec_clear_xasl (thread_p, xasl, true, false);
+    }
+  XASL_SET_FLAG (xasl_tree, XASL_DECACHE_CLONE);
+  (void) qexec_clear_xasl (thread_p, xasl_tree, true, false);
 }
 
 /*
@@ -3856,6 +3935,14 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
 		{
 		  pg_cnt += qexec_clear_regu_var (thread_p, xasl, &regu_list->value, is_final, true);
 		}
+	    }
+	}
+      for (int i = 0; i < xasl->proc.insert.num_default_slots; i++)
+	{
+	  pg_cnt += qexec_clear_regu_var (thread_p, xasl, xasl->proc.insert.default_slots[i].expr, is_final, true);
+	  if (xasl->proc.insert.default_slots[i].value != NULL)
+	    {
+	      pr_clear_value (xasl->proc.insert.default_slots[i].value);
 	    }
 	}
       break;
@@ -4298,6 +4385,7 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
     }
   new_xasl_state->qp_xasl_line = xasl_state_p->qp_xasl_line;
   new_xasl_state->query_id = xasl_state_p->query_id;
+  new_xasl_state->qctx = xasl_state_p->qctx;
   new_xasl_state->xasl = xasl_state_p->xasl;
   new_xasl_state->sub_cache_holders = xasl_state_p->sub_cache_holders;
   new_xasl_state->vd.xasl_state = new_xasl_state;
@@ -4306,6 +4394,7 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   new_xasl_state->vd.lrand = xasl_state_p->vd.lrand;
   new_xasl_state->vd.sys_datetime = xasl_state_p->vd.sys_datetime;
   new_xasl_state->vd.sys_epochtime = xasl_state_p->vd.sys_epochtime;
+  new_xasl_state->vd.evaluating_default = xasl_state_p->vd.evaluating_default;
   new_xasl_state->vd.sys_tz_offset_mins = xasl_state_p->vd.sys_tz_offset_mins;
   new_xasl_state->vd.sys_tz_offset_set = xasl_state_p->vd.sys_tz_offset_set;
   /* a copy runs on its own thread, which reads the class statistics again */
@@ -4323,7 +4412,16 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
 
   for (int i = 0; i < xasl_state_p->vd.dbval_cnt; i++)
     {
-      pr_clone_value (&xasl_state_p->vd.dbval_ptr[i], &values[i]);
+      if (pr_clone_value (&xasl_state_p->vd.dbval_ptr[i], &values[i]) != NO_ERROR)
+	{
+	  while (--i >= 0)
+	    {
+	      pr_clear_value (&values[i]);
+	    }
+	  db_private_free (thread_p, values);
+	  db_private_free (thread_p, new_xasl_state);
+	  return NULL;
+	}
     }
   new_xasl_state->vd.dbval_ptr = values;
   return new_xasl_state;
@@ -4578,17 +4676,20 @@ qexec_ordby_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *arg)
 		    {
 		      /* I think this way is very inefficient. */
 		      qfile_slot_reset (&tplrec);
-		      qfile_get_tuple (thread_p, page, page + key->s.original.offset, &tplrec, list_idp);
-		      data = tplrec.tpl;
-		      /* update orderby_num() in the tuple */
-		      qfile_slot_set_tuple_ptr (&tplslot, data, 0);
-		      for (i = 0; ordby_info && i < ordby_info->ordbynum_pos_cnt; i++)
+		      error = qfile_get_tuple (thread_p, page, page + key->s.original.offset, &tplrec, list_idp);
+		      if (error == NO_ERROR)
 			{
-			  (void) qfile_slot_overwrite_value (&tplslot, ordby_info->ordbynum_pos[i], &tp_Bigint_domain,
-							     ordby_info->ordbynum_val);
+			  data = tplrec.tpl;
+			  /* update orderby_num() in the tuple */
+			  qfile_slot_set_tuple_ptr (&tplslot, data, 0);
+			  for (i = 0; ordby_info && i < ordby_info->ordbynum_pos_cnt; i++)
+			    {
+			      (void) qfile_slot_overwrite_value (&tplslot, ordby_info->ordbynum_pos[i],
+								 &tp_Bigint_domain, ordby_info->ordbynum_val);
+			    }
+			  error = qfile_add_tuple_to_list_from (thread_p, info->output_file, data,
+								list_idp->type_list.hdr_size);
 			}
-		      error = qfile_add_tuple_to_list_from (thread_p, info->output_file, data,
-							    list_idp->type_list.hdr_size);
 		      db_private_free_and_init (thread_p, tplrec.tpl);
 		    }
 		  else
@@ -5562,7 +5663,8 @@ qexec_gby_spill_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xas
 static int
 qexec_gby_spill_n_parts (AGGREGATE_HASH_CONTEXT * ctx, double keys, double grown)
 {
-  UINT64 budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
+  UINT64 budget = ctx->wm_area.registered ? (UINT64) MAX (workmem_area_check_grant (&ctx->wm_area, 0), (size_t) 1)
+    : (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
   double target = (double) MAX (budget - budget / 4, (UINT64) 1);
   double group_bytes = (double) ctx->hash_size / MAX (mht_count (ctx->hash_table), 1);
   double need = keys * group_bytes * ((grown < QEXEC_GBY_SPILL_KEYS_GROWING) ? 2 : 4) / target;
@@ -5680,6 +5782,36 @@ qexec_hash_gby_mem_limit (void)
   static UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
 
   return mem_limit;
+}
+
+/*
+ * qexec_hash_gby_budget () - the bytes the table may take: what its work area was granted, or max_agg_hash_size
+ *   context(in): the table
+ */
+static inline UINT64
+qexec_hash_gby_budget (const AGGREGATE_HASH_CONTEXT * context)
+{
+  return context->wm_area.registered ? (UINT64) context->wm_area.grant_bytes : qexec_hash_gby_mem_limit ();
+}
+
+/*
+ * qexec_hash_gby_report_used () - tell the work area what the table holds, after it took a new group
+ *   context(in): the table
+ *
+ * The slab, which grows with the groups only and is not on the private heap. The hash table and what the values hold
+ * beside their group (a long key, a MAX of strings) are on that heap and are counted there; hash_size, the estimate the
+ * table is kept within its budget by, has the groups and what their values hold.
+ */
+static inline void
+qexec_hash_gby_report_used (AGGREGATE_HASH_CONTEXT * context)
+{
+  const MHT_TABLE *ht = context->hash_table;
+
+  /* the first group, which takes the first work buffer, and then one group of 256 */
+  if ((ht->nentries & 255) == 1)
+    {
+      (void) workmem_area_set_used (&context->wm_area, qdata_slab_bytes (context->slab));
+    }
 }
 
 /*
@@ -5824,11 +5956,18 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 					       new_value->first_tuple.size, &groupby_list->type_list);
 	}
       *output_tuple = false;
-      mht_put (context->hash_table, (void *) new_key, (void *) new_value);
+      if (mht_put (context->hash_table, (void *) new_key, (void *) new_value) == NULL)
+	{
+	  qdata_free_agg_hkey (thread_p, new_key);
+	  qdata_free_agg_hvalue (thread_p, new_value);
+	  ASSERT_ERROR_AND_SET (rc);
+	  return rc;
+	}
       context->tuple_count++;
       context->group_count++;
       context->hash_size += qdata_get_agg_hkey_size (new_key);
       context->hash_size += qdata_get_agg_hvalue_size (new_value, false);
+      qexec_hash_gby_report_used (context);
       if (!keep_first)
 	{
 	  /* no first row is kept: the group's first row is aggregated like the rest, and its entry counts it */
@@ -5896,7 +6035,13 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
 
       /* add to hash table */
-      mht_put (context->hash_table, (void *) new_key, (void *) new_value);
+      if (mht_put (context->hash_table, (void *) new_key, (void *) new_value) == NULL)
+	{
+	  qdata_free_agg_hkey (thread_p, new_key);
+	  qdata_free_agg_hvalue (thread_p, new_value);
+	  ASSERT_ERROR_AND_SET (rc);
+	  return rc;
+	}
 
       /* count new group and tuple; we're not aggregating the tuple just yet but the count is used for statistic
        * computations */
@@ -5906,6 +6051,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       /* compute hash table size */
       context->hash_size += qdata_get_agg_hkey_size (new_key);
       context->hash_size += qdata_get_agg_hvalue_size (new_value, false);
+      qexec_hash_gby_report_used (context);
 
       if (proc->g_first_tuple == XASL_G_FIRST_TUPLE_NONE)
 	{
@@ -6027,7 +6173,7 @@ static int
 qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context, QFILE_LIST_ID * groupby_list,
 			    bool keep_first)
 {
-  const UINT64 mem_limit = qexec_hash_gby_mem_limit ();
+  const UINT64 mem_limit = qexec_hash_gby_budget (context);
   AGGREGATE_HASH_KEY *key;
   AGGREGATE_HASH_VALUE *value;
   HENTRY_PTR hentry;
@@ -6584,7 +6730,10 @@ qexec_gby_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *arg)
 		      for (i = 1; i < info->g_dim_levels; i++)
 			{
 			  /* replace accumulators for restarted rollup groups */
-			  qdata_load_agg_hvalue_in_agg_list (hvalue, info->g_dim[i].d_agg_list, true);
+			  if (qdata_load_agg_hvalue_in_agg_list (hvalue, info->g_dim[i].d_agg_list, true) != NO_ERROR)
+			    {
+			      goto exit_on_error;
+			    }
 			}
 		    }
 		}
@@ -6651,7 +6800,10 @@ qexec_gby_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *arg)
 		      /* replace accumulators for restarted rollup groups */
 		      for (i = rollup_level; i < info->g_dim_levels; i++)
 			{
-			  qdata_load_agg_hvalue_in_agg_list (hvalue, info->g_dim[i].d_agg_list, true);
+			  if (qdata_load_agg_hvalue_in_agg_list (hvalue, info->g_dim[i].d_agg_list, true) != NO_ERROR)
+			    {
+			      goto exit_on_error;
+			    }
 			}
 
 		      /* compose accumulators for active rollup groups */
@@ -6896,10 +7048,10 @@ qexec_gby_merge_free_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** list)
  * what a value holds outside the arena -- a key or an accumulator that copied a string -- is cleared one by one.
  *
  * The arena is the engine's obstack heap (db_create_ostk_heap (), memory_alloc.c): QEXEC_GBY_ARENA_BLOCK-byte
- * chunks bumped through, MAX_ALIGNMENT-aligned, all returned at destroy.  Its public API has no rewind
- * (db_ostk_free () is compiled out), so a rewind destroys the heap and the next allocation makes a new one: one
- * free and one chunk malloc per partition where an arena of its own kept its first block (CBRD-27361 review). */
-#define QEXEC_GBY_ARENA_BLOCK (1024 * 1024)
+ * chunks bumped through, MAX_ALIGNMENT-aligned, all returned at destroy.  Its public API has no rewind, so a
+ * rewind destroys the heap and the next allocation makes a new one: one free and one chunk allocation per
+ * partition where an arena of its own kept its first block (CBRD-27361 review). */
+#define QEXEC_GBY_ARENA_BLOCK (256 * 1024)	/* a block over 1 MB would be mapped and unmapped at each partition */
 
 typedef struct qexec_gby_arena QEXEC_GBY_ARENA;
 struct qexec_gby_arena
@@ -6955,6 +7107,7 @@ struct qexec_gby_slot
 };
 
 #define QEXEC_GBY_MTABLE_SLOTS (256)	/* the slots a table starts with (and is back to after a rewind) */
+#define QEXEC_GBY_MTABLE_GIVE_BACK (1024 * 1024)	/* a larger table's memory goes to the OS at a rewind */
 
 typedef struct qexec_gby_mtable QEXEC_GBY_MTABLE;
 struct qexec_gby_mtable
@@ -7106,6 +7259,10 @@ qexec_gby_mtable_rewind (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
 	  er_clear ();
 	}
       memset (t->slots, 0, (t->mask + 1) * sizeof (QEXEC_GBY_SLOT));
+    }
+  if (t->bytes > QEXEC_GBY_MTABLE_GIVE_BACK)
+    {
+      rtmem_heap_give_back_free (thread_p->private_heap_id);
     }
   t->bytes = (t->mask + 1) * sizeof (QEXEC_GBY_SLOT);
 }
@@ -8121,6 +8278,9 @@ qexec_gby_px_reader_make (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QEXE
       return false;
     }
   *why = "out of memory";
+  /* false says that the groups are merged without workers */
+  cubmem::no_refusal scope ((size_t) (n_regu + n_hk + 2 * n_aggs) * MAX (sizeof (regu_variable_list_node),
+									 sizeof (AGGREGATE_TYPE)));
   wr->n_vals = n_regu + n_hk + 2 * n_aggs;
   wr->vals = (DB_VALUE *) db_private_alloc (thread_p, wr->n_vals * sizeof (DB_VALUE));
   wr->regu_nodes = (regu_variable_list_node *) db_private_alloc (thread_p, n_regu * sizeof (regu_variable_list_node));
@@ -8602,6 +8762,13 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
 	      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2]);
 	      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2 + 1]);
 	    }
+	  if (px->gbstate->xasl_state->qctx != NULL)
+	    {
+	      /* the memory pages of the pieces are in the query context, where the workers of the split made them */
+	      rtmem_qctx_attach (px->gbstate->xasl_state->qctx);
+	      rtmem_qctx_adopt_detached_shards (px->gbstate->xasl_state->qctx);
+	      rtmem_qctx_detach (px->gbstate->xasl_state->qctx);
+	    }
 	}
       if (out_rows != NULL)
 	{
@@ -8839,7 +9006,7 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
 	  mgr->release_workers ();
 	  db_private_free_and_init (thread_p, readers);
 	  qexec_gby_px_delete (thread_p, px);
-	  return NO_ERROR;
+	  return er_errid () == ER_OUT_OF_VIRTUAL_MEMORY ? ER_OUT_OF_VIRTUAL_MEMORY : NO_ERROR;
 	}
       /* a group the sort is to take keeps its first tuple apart from its accumulators, as the leader's own
        * (qexec_gby_reader_init ()); one a worker finishes has it in them */
@@ -8930,6 +9097,9 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
 	  // *INDENT-OFF*
 	  mgr->push_task (new parallel_query::callable_task (mgr, [px, wr, wi] (cubthread::entry & e)
 	    {
+	      /* on the account of the statement: its memory counts there, and a stop for the limit is seen */
+	      rtmem_worker_guard mem_guard (e.private_heap_id, rtmem_heap_get_account (px->leader->private_heap_id),
+					    nullptr, e.m_px_orig_thread_entry == NULL);
 	      qexec_gby_px_worker (&e, px, wr, wi);
 	    }));
 	  // *INDENT-ON*
@@ -9324,6 +9494,10 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
 
       if (!qexec_gby_px_reader_make (thread_p, gbstate, &probe, &why))
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	  if (thread_is_on_trace (thread_p))
 	    {
 	      /* the workers cannot read these lists, so the sort keeps them and the workers: the reason the case
@@ -9366,7 +9540,9 @@ fold:
    * time (the scan's tables each had it as well).  A sub-partition of the second split is folded up to
    * QEXEC_GBY_MERGE_SORT_FACTOR budgets before it goes to the sort, so one table may reach that many, and with
    * workers merging each may at once: QEXEC_GBY_MERGE_SORT_FACTOR x workers x the budget at the worst */
-  budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
+  budget = (ctx != NULL && ctx->wm_area.registered)
+    ? (UINT64) MAX (workmem_area_check_grant (&ctx->wm_area, SIZE_MAX), (size_t) 1)
+    : (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
   /* a group's memory: its first tuple, its key, its accumulators, the table's slots */
   bytes = (UINT64) (groups * (row_bytes + (double) qexec_gby_mtable_group_bytes (xasl->proc.buildlist.g_hkey_size,
 										 xasl->proc.buildlist.g_func_count)));
@@ -9700,7 +9876,7 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 				      buildlist->g_val_list, buildlist->g_outptr_list, buildlist->g_hk_sort_regu_list,
 				      buildlist->g_with_rollup != 0, buildlist->g_hash_eligible,
 				      buildlist->agg_hash_context, xasl, xasl_state, &list_id->type_list,
-				      tplrec) == NULL)
+				      tplrec) == NULL || gbstate.state != NO_ERROR)
     {
       GOTO_EXIT_ON_ERROR;
     }
@@ -9813,7 +9989,7 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 		  /* the entry holds every row of the group */
 		  qexec_gby_put_partial_group (thread_p, &gbstate, (AGGREGATE_HASH_KEY *) head->key, value,
 					       &gbstate.input_recs);
-		  if (gbstate.state == SORT_PUT_STOP)
+		  if (gbstate.state != NO_ERROR)
 		    {
 		      break;
 		    }
@@ -9833,6 +10009,11 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 
 	      /* finalize */
 	      qexec_gby_finalize_group_dim (thread_p, &gbstate, NULL);
+	      if (gbstate.state != NO_ERROR)
+		{
+		  /* the next group is not started in this state: its values would be loaded over the ones still held */
+		  break;
+		}
 
 	      /* next entry */
 	      head = head->act_next;
@@ -10033,6 +10214,10 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 					 gbstate.agg_hash_context->curr_part_value,
 					 gbstate.agg_hash_context->key_domains,
 					 gbstate.agg_hash_context->accumulator_domains);
+      if (gbstate.agg_hash_context->part_scan_code == S_ERROR)
+	{
+	  GOTO_EXIT_ON_ERROR;
+	}
     }
   else
     {
@@ -10193,7 +10378,7 @@ exit_on_error:
 
 /*
  * qexec_collection_has_null () -
- *   return: 1 iff collection has an element with a NULL in it
+ *   return: 1 iff collection has an element with a NULL in it, -1 when an element could not be read for memory
  *   colval(in) : DB_VALUE of a collection
  */
 static int
@@ -10209,7 +10394,7 @@ qexec_collection_has_null (DB_VALUE * colval)
     {
       if (db_set_get (col, i, &elem) < NO_ERROR)
 	{
-	  return 1;
+	  return er_errid () == ER_OUT_OF_VIRTUAL_MEMORY ? -1 : 1;
 	  /* flag an error as a NULL, DON'T clear elem with unknown state */
 	}
       if (DB_IS_NULL (&elem))
@@ -10217,10 +10402,10 @@ qexec_collection_has_null (DB_VALUE * colval)
 	  return 1;		/* found a NULL, can stop looking, clear unecessary */
 	}
 
-      if (pr_is_set_type (DB_VALUE_DOMAIN_TYPE (&elem)) && qexec_collection_has_null (&elem))
+      if (pr_is_set_type (DB_VALUE_DOMAIN_TYPE (&elem)))
 	{
 	  /* this is for nested set types, need to fall thru to clear */
-	  result = 1;
+	  result = qexec_collection_has_null (&elem);
 	}
 
       pr_clear_value (&elem);
@@ -10306,11 +10491,15 @@ qexec_cmp_tpl_vals_merge (THREAD_ENTRY * thread_p, QFILE_TUPLE_RECORD * left, in
        * tp_value_compare asks it */
       cmp = eval_compare_values_resolved (thread_p, &compares[i], vd, &left_dbval, &right_dbval, 0, NULL);
 
-      if (left_is_set && cmp == DB_UNK && qexec_collection_has_null (&left_dbval))
+      if (cmp == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  goto clear;		/* is error, not a NULL in a collection */
+	}
+      if (left_is_set && cmp == DB_UNK && qexec_collection_has_null (&left_dbval) > 0)
 	{
 	  cmp = DB_LT;
 	}
-      if (right_is_set && cmp == DB_UNK && qexec_collection_has_null (&right_dbval))
+      if (right_is_set && cmp == DB_UNK && qexec_collection_has_null (&right_dbval) > 0)
 	{
 	  cmp = DB_GT;
 	}
@@ -11044,7 +11233,7 @@ qexec_merge_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * outer_list_idp, QFILE
 
   /* form the typelist for the resultant list file */
   type_list.type_cnt = merge_infop->ls_pos_cnt;
-  type_list.domp = (TP_DOMAIN **) malloc (type_list.type_cnt * sizeof (TP_DOMAIN *));
+  type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, MAX (type_list.type_cnt, 1) * sizeof (TP_DOMAIN *));
   if (type_list.domp == NULL)
     {
       goto exit_on_error;
@@ -11101,7 +11290,7 @@ qexec_merge_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * outer_list_idp, QFILE
     }
 
 exit_on_end:
-  free_and_init (type_list.domp);
+  db_private_free_and_init (thread_p, type_list.domp);
   qexec_merge_side_clear (thread_p, &outer);
   qexec_merge_side_clear (thread_p, &inner);
 
@@ -11262,7 +11451,7 @@ qexec_merge_list_outer (THREAD_ENTRY * thread_p, SCAN_ID * outer_sid, SCAN_ID * 
 
   /* form the typelist for the resultant list file */
   type_list.type_cnt = merge_infop->ls_pos_cnt;
-  type_list.domp = (TP_DOMAIN **) malloc (type_list.type_cnt * sizeof (TP_DOMAIN *));
+  type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, MAX (type_list.type_cnt, 1) * sizeof (TP_DOMAIN *));
   if (type_list.domp == NULL)
     {
       GOTO_EXIT_ON_ERROR;
@@ -11786,6 +11975,10 @@ qexec_merge_list_outer (THREAD_ENTRY * thread_p, SCAN_ID * outer_sid, SCAN_ID * 
 		{
 		  goto exit_on_end;	/* inner(right) is exhausted */
 		}
+	      if (inner_scan == S_ERROR)
+		{
+		  goto exit_on_error;
+		}
 
 	      /* and position tuple values */
 	      QEXEC_MERGE_PVALS (inner);
@@ -11848,6 +12041,10 @@ exit_on_end:
       else
 	{			/* direction == S_BACKWARD */
 	  inner_scan = scan_jump_scan_pos (thread_p, inner_sid, &inner_scanpos);
+	  if (inner_scan == S_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
 	}
       while (inner_scan != S_END)
 	{
@@ -11859,7 +12056,7 @@ exit_on_end:
 	}
     }				/* if (all_rghts) */
 
-  free_and_init (type_list.domp);
+  db_private_free_and_init (thread_p, type_list.domp);
   scan_end_scan (thread_p, outer_sid);
   scan_end_scan (thread_p, inner_sid);
   outer_sid->s.llsid.tplrecp = NULL;
@@ -12130,6 +12327,22 @@ qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
 }
 
 /*
+ * qexec_scans_only_partitions () - does a scan read the partitions of its class, and not the class itself?
+ *   return: bool
+ *   spec(in): access spec, pruned
+ *   scan_op_type(in): scan operation type
+ *
+ * Note: a scan of an UPDATE or DELETE starts on the root class, whose heap can still hold rows that
+ *	 ALTER ... PARTITION BY moves into the partitions.
+ */
+static bool
+qexec_scans_only_partitions (const ACCESS_SPEC_TYPE * spec, SCAN_OPERATION_TYPE scan_op_type)
+{
+  return (scan_op_type == S_SELECT && spec->pruning_type == DB_PARTITIONED_CLASS && spec->pruned
+	  && spec->parts != NULL);
+}
+
+/*
  * qexec_open_scan () -
  *   return: NO_ERROR, or ER_code
  *   curr_spec(in)      : Access Specification Node
@@ -12316,6 +12529,16 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 	    break;
 
 	  case ACCESS_METHOD_INDEX:
+	    if (qexec_scans_only_partitions (curr_spec, scan_op_type))
+	      {
+		/* the root class's index holds no row: qexec_init_next_partition () below opens the first partition's */
+		assert (s_id == &curr_spec->s_id);
+		scan_init_closed_index_scan (s_id, mvcc_select_lock_needed, upddel_target_scan, force_select_lock,
+					     scan_op_type, fixed, grouped, curr_spec->single_fetch, curr_spec->s_dbval,
+					     val_list, vd, iscan_oid_order);
+		perfmon_inc_stat (thread_p, PSTAT_QM_NUM_ISCANS);
+		break;
+	      }
 	    /* a min/max only scan reads one end of the key range in a pass and turns around for the other end
 	     * (qexec_intprt_fnc ()). When no aggregate takes its value from the end the first pass reads (MAX alone
 	     * over an ascending index), that pass would read a key for nothing and the scan would descend the
@@ -12656,8 +12879,7 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 
   /* pruning can leave no partition (k = some {98, 99}): the scan then stays on the root class, which a select finds
    * empty, so an outer join still emits its NULL rows; qexec_init_next_partition would return S_END */
-  if (scan_op_type == S_SELECT && curr_spec->pruning_type == DB_PARTITIONED_CLASS && curr_spec->pruned
-      && curr_spec->parts != NULL)
+  if (qexec_scans_only_partitions (curr_spec, scan_op_type))
     {
       PARTITION_SPEC_TYPE *part;
 
@@ -13090,8 +13312,10 @@ qexec_next_scan_block_renew_memoize (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   if (sb_scan == S_SUCCESS && xasl->memoize_storage && xasl->spec_list != NULL && xasl->spec_list->parts != NULL
       && !XASL_IS_PER_OUTER_ROW (xasl))
     {
+      QUERY_ID query_id = xasl->memoize_storage->get_query_id ();
+
       clear_memoize_storage (thread_p, xasl);
-      if (new_memoize_storage (thread_p, xasl, false) != NO_ERROR)
+      if (new_memoize_storage (thread_p, xasl, query_id, false) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
@@ -13926,6 +14150,8 @@ struct qexec_nl_batch_row
 typedef struct qexec_nl_batch QEXEC_NL_BATCH;
 struct qexec_nl_batch
 {
+  HL_HEAPID heap_id;		/* the query context, which holds the batch, its arrays and the copies: a parallel
+				 * subquery may be run by a worker and cleared by the leader */
   bool on;			/* this inner scan batches; decided once, by its outer */
   bool pass;			/* ... but holds no row itself: its index scan is of a kind that is never read ahead.
 				 * Its batch only lets the batch of the scan after it stay open across its rows */
@@ -13951,7 +14177,7 @@ struct qexec_nl_batch
   int row_cap;
   int next_row;			/* the row to join next */
   QEXEC_NL_BATCH_ROW *rows;
-  DB_VALUE *vals;		/* n_rows * n_vals copies, allocated in the standard heap */
+  DB_VALUE *vals;		/* n_rows * n_vals copies, on heap_id */
   OID *oids;
   int n_oids;
   int oid_cap;			/* twice the inner scan's OID buffer: a row is taken while the first half has room */
@@ -14022,8 +14248,8 @@ static bool qexec_nl_batch_defer_error (QEXEC_NL_BATCH * batch);
 static void qexec_nl_batch_raise_error (QEXEC_NL_BATCH * batch);
 static SCAN_CODE qexec_nl_batch_error_ahead (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 					     QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc);
-static int qexec_nl_batch_copy_lists (THREAD_ENTRY * thread_p, VAL_LIST ** lists, int n_lists, DB_VALUE * vals,
-				      bool to_lists, INT64 * bytes);
+static int qexec_nl_batch_copy_lists (THREAD_ENTRY * thread_p, HL_HEAPID heap_id, VAL_LIST ** lists, int n_lists,
+				      DB_VALUE * vals, bool to_lists, INT64 * bytes);
 static QEXEC_SQ_BATCH *qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static SCAN_CODE qexec_execute_scan_batch (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 					   QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
@@ -14086,9 +14312,37 @@ qexec_nl_batch_follows_probes_only (XASL_NODE * outer, XASL_NODE * inner)
 }
 
 /*
+ * qexec_get_qctx_heap_id () - the heap of the query's context: what is on it may be freed by any thread of the query
+ *   return: heap id; 0, which is malloc, without a context
+ */
+static inline HL_HEAPID
+qexec_get_qctx_heap_id (const XASL_STATE * xasl_state)
+{
+  return rtmem_qctx_to_heap_id (xasl_state->qctx);
+}
+
+/*
+ * qexec_nl_batch_calloc () - rtmem_alloc () of zeroed memory
+ *
+ * Note: a caller that goes on without the memory clears the error.
+ */
+static void *
+qexec_nl_batch_calloc (HL_HEAPID heap_id, size_t size)
+{
+  void *ptr = rtmem_alloc (heap_id, size);
+
+  if (ptr != NULL)
+    {
+      memset (ptr, 0, size);
+    }
+  return ptr;
+}
+
+/*
  * qexec_nl_batch_arm () - decide once whether the inner scan of a join step batches its outer rows
  *   outer(in): the scan whose rows reach the inner
  *   inner(in/out): gets its batch, on or off
+ *   xasl_state(in): names the query context the batch goes to
  *   outer_is_root(in): the outer is the first scan of the block, run by qexec_intprt_fnc
  *
  * Note: an outer row is kept as the values of the outer's value list, so anything else the join reads per outer
@@ -14100,16 +14354,19 @@ qexec_nl_batch_follows_probes_only (XASL_NODE * outer, XASL_NODE * inner)
  *	 stops before that row does not report it. The first scan of a parallel worker is the exception.
  */
 static void
-qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inner, bool outer_is_root)
+qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inner, XASL_STATE * xasl_state,
+		    bool outer_is_root)
 {
   QEXEC_NL_BATCH *batch;
   ACCESS_SPEC_TYPE *spec = inner->spec_list;
 
-  batch = (QEXEC_NL_BATCH *) calloc (1, sizeof (QEXEC_NL_BATCH));
+  batch = (QEXEC_NL_BATCH *) qexec_nl_batch_calloc (qexec_get_qctx_heap_id (xasl_state), sizeof (QEXEC_NL_BATCH));
   if (batch == NULL)
     {
+      er_clear ();
       return;
     }
+  batch->heap_id = qexec_get_qctx_heap_id (xasl_state);
   batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
   inner->nl_batch = batch;
   batch->outer = outer;
@@ -14196,11 +14453,11 @@ qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inne
  *	 for the group by skip (qexec_nl_batch_arm ()).
  */
 void
-qexec_nl_batch_arm_worker (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+qexec_nl_batch_arm_worker (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
   if (xasl->scan_ptr != NULL && xasl->scan_ptr->nl_batch == NULL)
     {
-      qexec_nl_batch_arm (thread_p, xasl, xasl->scan_ptr, false);
+      qexec_nl_batch_arm (thread_p, xasl, xasl->scan_ptr, xasl_state, false);
       if (xasl->scan_ptr->nl_batch != NULL)
 	{
 	  xasl->scan_ptr->nl_batch->worker_outer = true;
@@ -14485,7 +14742,7 @@ qexec_nl_batch_defer_error (QEXEC_NL_BATCH * batch)
       return false;
     }
   length = OR_INT_SIZE * 3 + (int) strlen (er_msg ()) + 16;
-  batch->ahead_error = (char *) malloc (length);
+  batch->ahead_error = (char *) rtmem_alloc (batch->heap_id, length);
   if (batch->ahead_error == NULL)
     {
       return false;
@@ -14503,7 +14760,7 @@ static void
 qexec_nl_batch_raise_error (QEXEC_NL_BATCH * batch)
 {
   (void) er_set_area_error (batch->ahead_error);
-  free (batch->ahead_error);
+  (void) rtmem_free (batch->heap_id, batch->ahead_error);
   batch->ahead_error = NULL;
 }
 
@@ -14581,7 +14838,7 @@ qexec_nl_batch_drop_rows (THREAD_ENTRY * thread_p, QEXEC_NL_BATCH * batch)
 
   if (n > 0)
     {
-      HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
+      HL_HEAPID save_heapid = db_change_private_heap (thread_p, batch->heap_id);
 
       for (i = 0; i < n; i++)
 	{
@@ -14631,27 +14888,27 @@ qexec_nl_batch_free (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
     }
   if (batch->rows != NULL)
     {
-      free (batch->rows);
+      (void) rtmem_free (batch->heap_id, batch->rows);
     }
   if (batch->vals != NULL)
     {
-      free (batch->vals);
+      (void) rtmem_free (batch->heap_id, batch->vals);
     }
   if (batch->oids != NULL)
     {
-      free (batch->oids);
+      (void) rtmem_free (batch->heap_id, batch->oids);
     }
   if (batch->seen != NULL)
     {
-      free (batch->seen);
+      (void) rtmem_free (batch->heap_id, batch->seen);
     }
   if (batch->ahead_error != NULL)
     {
-      free (batch->ahead_error);
+      (void) rtmem_free (batch->heap_id, batch->ahead_error);
     }
   if (batch->saved != NULL)
     {
-      HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
+      HL_HEAPID save_heapid = db_change_private_heap (thread_p, batch->heap_id);
       int i;
 
       for (i = 0; i < batch->n_vals; i++)
@@ -14659,9 +14916,9 @@ qexec_nl_batch_free (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 	  pr_clear_value (&batch->saved[i]);
 	}
       (void) db_change_private_heap (thread_p, save_heapid);
-      free (batch->saved);
+      (void) rtmem_free (batch->heap_id, batch->saved);
     }
-  free (batch);
+  (void) rtmem_free (batch->heap_id, batch);
   xasl->nl_batch = NULL;
 }
 
@@ -14678,7 +14935,7 @@ qexec_nl_batch_clear_saved (THREAD_ENTRY * thread_p, QEXEC_NL_BATCH * batch)
     {
       return;
     }
-  save_heapid = db_change_private_heap (thread_p, 0);
+  save_heapid = db_change_private_heap (thread_p, batch->heap_id);
   for (i = 0; i < batch->n_vals; i++)
     {
       pr_clear_value (&batch->saved[i]);
@@ -14718,7 +14975,7 @@ qexec_nl_batch_reset (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
     }
   if (batch->ahead_error != NULL)
     {
-      free (batch->ahead_error);
+      (void) rtmem_free (batch->heap_id, batch->ahead_error);
       batch->ahead_error = NULL;
     }
   if (batch->sq != NULL)
@@ -14736,7 +14993,7 @@ qexec_nl_batch_reset (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 	}
       if (sq->b.ahead_error != NULL)
 	{
-	  free (sq->b.ahead_error);
+	  (void) rtmem_free (sq->b.heap_id, sq->b.ahead_error);
 	  sq->b.ahead_error = NULL;
 	}
       sq->b.saw_miss = false;
@@ -14841,12 +15098,13 @@ qexec_nl_batch_seen (QEXEC_NL_BATCH * batch, unsigned int hash)
   if (batch->seen_cnt * 2 >= batch->seen_cap)
     {
       int new_cap = MAX (256, batch->seen_cap * 2);
-      unsigned int *new_seen = (unsigned int *) calloc (new_cap, sizeof (unsigned int));
+      unsigned int *new_seen = (unsigned int *) qexec_nl_batch_calloc (batch->heap_id, new_cap * sizeof (unsigned int));
       int k;
 
       if (new_seen == NULL)
 	{
 	  /* not remembered: the index is read for the row */
+	  er_clear ();
 	  return false;
 	}
       for (k = 0; k < batch->seen_cap; k++)
@@ -14862,7 +15120,7 @@ qexec_nl_batch_seen (QEXEC_NL_BATCH * batch, unsigned int hash)
 	}
       if (batch->seen != NULL)
 	{
-	  free (batch->seen);
+	  (void) rtmem_free (batch->heap_id, batch->seen);
 	}
       batch->seen = new_seen;
       batch->seen_cap = new_cap;
@@ -14951,10 +15209,9 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
     {
       batch->oid_cap = 2 * s_id->s.isid.oid_list->capacity;
       batch->oid_alloc = MIN (QEXEC_NL_BATCH_FIRST_OIDS, batch->oid_cap);
-      batch->oids = (OID *) malloc (batch->oid_alloc * sizeof (OID));
+      batch->oids = (OID *) rtmem_alloc (batch->heap_id, batch->oid_alloc * sizeof (OID));
       if (batch->oids == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, batch->oid_alloc * sizeof (OID));
 	  return S_ERROR;
 	}
     }
@@ -14970,9 +15227,10 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
 		   && qexec_nl_batch_seen (batch, (unsigned int) xasl->memoize_storage->key_hash ())))))
     {
       collected = true;
-      collect_code = scan_index_nl_batch_collect (thread_p, s_id, &batch->oids, &batch->oid_alloc, batch->n_oids,
-						  batch->oid_cap, &n_oids, &complete, (batch->n_rows == 0),
-						  qexec_nl_batch_first_only (xasl));
+      collect_code =
+	scan_index_nl_batch_collect (thread_p, s_id, batch->heap_id, &batch->oids, &batch->oid_alloc, batch->n_oids,
+				     batch->oid_cap, &n_oids, &complete, (batch->n_rows == 0),
+				     qexec_nl_batch_first_only (xasl));
       if (collect_code == S_DOESNT_EXIST)
 	{
 	  assert (batch->n_rows == 0);
@@ -15025,11 +15283,10 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
 
   if (batch->span && batch->saved == NULL)
     {
-      batch->saved = (DB_VALUE *) calloc (MAX (batch->n_vals, 1), sizeof (DB_VALUE));
+      batch->saved =
+	(DB_VALUE *) qexec_nl_batch_calloc (batch->heap_id, (size_t) MAX (batch->n_vals, 1) * sizeof (DB_VALUE));
       if (batch->saved == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  (size_t) MAX (batch->n_vals, 1) * sizeof (DB_VALUE));
 	  return S_ERROR;
 	}
     }
@@ -15040,18 +15297,18 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
       QEXEC_NL_BATCH_ROW *new_rows;
       DB_VALUE *new_vals;
 
-      new_rows = (QEXEC_NL_BATCH_ROW *) realloc (batch->rows, new_cap * sizeof (QEXEC_NL_BATCH_ROW));
+      new_rows =
+	(QEXEC_NL_BATCH_ROW *) rtmem_realloc (batch->heap_id, batch->rows, new_cap * sizeof (QEXEC_NL_BATCH_ROW));
       if (new_rows == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_cap * sizeof (QEXEC_NL_BATCH_ROW));
 	  return S_ERROR;
 	}
       batch->rows = new_rows;
-      new_vals = (DB_VALUE *) realloc (batch->vals, (size_t) new_cap * MAX (batch->n_vals, 1) * sizeof (DB_VALUE));
+      new_vals =
+	(DB_VALUE *) rtmem_realloc (batch->heap_id, batch->vals,
+				    (size_t) new_cap * MAX (batch->n_vals, 1) * sizeof (DB_VALUE));
       if (new_vals == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  (size_t) new_cap * MAX (batch->n_vals, 1) * sizeof (DB_VALUE));
 	  return S_ERROR;
 	}
       batch->vals = new_vals;
@@ -15064,7 +15321,7 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
     {
       db_make_null (&val[i]);
     }
-  error = qexec_nl_batch_copy_lists (thread_p, batch->lists, batch->n_lists, val, false, &batch->bytes);
+  error = qexec_nl_batch_copy_lists (thread_p, batch->heap_id, batch->lists, batch->n_lists, val, false, &batch->bytes);
   row = &batch->rows[batch->n_rows++];
   if (batch->n_rows == 1)
     {
@@ -15140,7 +15397,7 @@ qexec_nl_batch_open_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BAT
   DB_VALUE *val = &batch->vals[batch->next_row * batch->n_vals];
   bool rewound = false;
 
-  if (qexec_nl_batch_copy_lists (thread_p, batch->lists, batch->n_lists, val, true, NULL) != NO_ERROR)
+  if (qexec_nl_batch_copy_lists (thread_p, batch->heap_id, batch->lists, batch->n_lists, val, true, NULL) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -15854,7 +16111,7 @@ qexec_execute_scan_outer_body (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	{
 	  if (inner->nl_batch == NULL)
 	    {
-	      qexec_nl_batch_arm (thread_p, xasl, inner, false);
+	      qexec_nl_batch_arm (thread_p, xasl, inner, xasl_state, false);
 	    }
 	  batch = inner->nl_batch;
 	}
@@ -15937,7 +16194,7 @@ qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
     }
   if (inner->nl_batch == NULL)
     {
-      qexec_nl_batch_arm (thread_p, xasl, inner, false);
+      qexec_nl_batch_arm (thread_p, xasl, inner, xasl_state, false);
     }
   below = inner->nl_batch;
   if (below == NULL || !below->on)
@@ -16000,7 +16257,7 @@ qexec_nl_batch_holds_across (const xasl_node * xasl)
  *	 qexec_nl_batch_flush_worker (), as a parallel worker does at its last row.
  */
 void
-qexec_nl_batch_arm_phase2 (THREAD_ENTRY * thread_p, xasl_node * root, xasl_node * stage)
+qexec_nl_batch_arm_phase2 (THREAD_ENTRY * thread_p, xasl_node * root, xasl_node * stage, XASL_STATE * xasl_state)
 {
   QEXEC_NL_BATCH *own;
   XASL_NODE *x;
@@ -16009,11 +16266,13 @@ qexec_nl_batch_arm_phase2 (THREAD_ENTRY * thread_p, xasl_node * root, xasl_node 
     {
       return;
     }
-  own = (QEXEC_NL_BATCH *) calloc (1, sizeof (QEXEC_NL_BATCH));
+  own = (QEXEC_NL_BATCH *) qexec_nl_batch_calloc (qexec_get_qctx_heap_id (xasl_state), sizeof (QEXEC_NL_BATCH));
   if (own == NULL)
     {
+      er_clear ();
       return;
     }
+  own->heap_id = qexec_get_qctx_heap_id (xasl_state);
   own->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
   stage->nl_batch = own;
   for (x = root; x != NULL && x != stage; x = x->scan_ptr)
@@ -16036,7 +16295,7 @@ qexec_nl_batch_arm_phase2 (THREAD_ENTRY * thread_p, xasl_node * root, xasl_node 
     }
   own->on = true;
   own->pass = true;
-  qexec_nl_batch_arm (thread_p, stage, stage->scan_ptr, false);
+  qexec_nl_batch_arm (thread_p, stage, stage->scan_ptr, xasl_state, false);
 }
 
 /*
@@ -16433,7 +16692,8 @@ qexec_execute_scan_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
       /* the batch is closed: the pages of the lookups that follow are named to the OS a window at a time, the first
        * one now */
       if (batch->span
-	  && qexec_nl_batch_copy_lists (thread_p, batch->lists, batch->n_lists, batch->saved, false, NULL) != NO_ERROR)
+	  && qexec_nl_batch_copy_lists (thread_p, batch->heap_id, batch->lists, batch->n_lists, batch->saved, false,
+					NULL) != NO_ERROR)
 	{
 	  qexec_nl_batch_clear_saved (thread_p, batch);
 	  return S_ERROR;
@@ -16464,8 +16724,8 @@ qexec_execute_scan_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 	      /* the scans above go on from the rows they were at when the batch closed */
 	      if (batch->span)
 		{
-		  if (qexec_nl_batch_copy_lists (thread_p, batch->lists, batch->n_lists, batch->saved, true,
-						 NULL) != NO_ERROR)
+		  if (qexec_nl_batch_copy_lists
+		      (thread_p, batch->heap_id, batch->lists, batch->n_lists, batch->saved, true, NULL) != NO_ERROR)
 		    {
 		      return S_ERROR;
 		    }
@@ -16566,11 +16826,13 @@ qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
       return NULL;
     }
 
-  sq = (QEXEC_SQ_BATCH *) calloc (1, sizeof (QEXEC_SQ_BATCH));
+  sq = (QEXEC_SQ_BATCH *) qexec_nl_batch_calloc (batch->heap_id, sizeof (QEXEC_SQ_BATCH));
   if (sq == NULL)
     {
+      er_clear ();
       return NULL;
     }
+  sq->b.heap_id = batch->heap_id;
   sq->sq_xasl = sq_xasl;
   sq->slice_cnt = -1;
   sq->b.row_target = QEXEC_NL_BATCH_FIRST_ROWS;
@@ -16579,7 +16841,7 @@ qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
       /* the batch of a hash probe step is not always there to lead to the scans before it */
       if (up->val_list == NULL || sq->b.n_lists == QEXEC_SQ_BATCH_MAX_LISTS || QEXEC_IS_HASH_PROBE_STEP (up))
 	{
-	  free (sq);
+	  (void) rtmem_free (sq->b.heap_id, sq);
 	  return NULL;
 	}
       sq->b.lists[sq->b.n_lists++] = up->val_list;
@@ -16613,7 +16875,7 @@ qexec_sq_batch_free (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
   qexec_nl_batch_drop_rows (thread_p, &sq->b);
   if (sq->b.saved != NULL)
     {
-      HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
+      HL_HEAPID save_heapid = db_change_private_heap (thread_p, sq->b.heap_id);
       int i;
 
       for (i = 0; i < sq->b.n_vals; i++)
@@ -16621,44 +16883,45 @@ qexec_sq_batch_free (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
 	  pr_clear_value (&sq->b.saved[i]);
 	}
       (void) db_change_private_heap (thread_p, save_heapid);
-      free (sq->b.saved);
+      (void) rtmem_free (sq->b.heap_id, sq->b.saved);
     }
   if (sq->b.rows != NULL)
     {
-      free (sq->b.rows);
+      (void) rtmem_free (sq->b.heap_id, sq->b.rows);
     }
   if (sq->b.vals != NULL)
     {
-      free (sq->b.vals);
+      (void) rtmem_free (sq->b.heap_id, sq->b.vals);
     }
   if (sq->b.oids != NULL)
     {
-      free (sq->b.oids);
+      (void) rtmem_free (sq->b.heap_id, sq->b.oids);
     }
   if (sq->b.seen != NULL)
     {
-      free (sq->b.seen);
+      (void) rtmem_free (sq->b.heap_id, sq->b.seen);
     }
   if (sq->b.ahead_error != NULL)
     {
-      free (sq->b.ahead_error);
+      (void) rtmem_free (sq->b.heap_id, sq->b.ahead_error);
     }
   if (sq->sq_xasl != NULL)
     {
       sq->sq_xasl->nl_sq_batch = NULL;
     }
-  free (sq);
+  (void) rtmem_free (sq->b.heap_id, sq);
 }
 
 /*
  * qexec_nl_batch_copy_lists () - the value lists into an array of copies, or the array back into the lists
  *   return: error code
+ *   heap_id(in): the heap of the copies
  *   vals(in/out): b.n_vals values
  *   to_lists(in): true: put the copies back
  */
 static int
-qexec_nl_batch_copy_lists (THREAD_ENTRY * thread_p, VAL_LIST ** lists, int n_lists, DB_VALUE * vals, bool to_lists,
-			   INT64 * bytes)
+qexec_nl_batch_copy_lists (THREAD_ENTRY * thread_p, HL_HEAPID heap_id, VAL_LIST ** lists, int n_lists, DB_VALUE * vals,
+			   bool to_lists, INT64 * bytes)
 {
   QPROC_DB_VALUE_LIST vl;
   HL_HEAPID save_heapid = 0;
@@ -16667,8 +16930,8 @@ qexec_nl_batch_copy_lists (THREAD_ENTRY * thread_p, VAL_LIST ** lists, int n_lis
 
   if (!to_lists)
     {
-      /* the copies outlive the rows of the scans: they are not in a private heap */
-      save_heapid = db_change_private_heap (thread_p, 0);
+      /* the copies outlive the rows of the scans, and another thread may free them (qexec_nl_batch.heap_id) */
+      save_heapid = db_change_private_heap (thread_p, heap_id);
     }
   for (i = 0; i < n_lists; i++)
     {
@@ -16778,17 +17041,17 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
     {
       b->oid_cap = 2 * s_id->s.isid.oid_list->capacity;
       b->oid_alloc = MIN (QEXEC_NL_BATCH_FIRST_OIDS, b->oid_cap);
-      b->oids = (OID *) malloc (b->oid_alloc * sizeof (OID));
+      b->oids = (OID *) rtmem_alloc (b->heap_id, b->oid_alloc * sizeof (OID));
       if (b->oids == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, b->oid_alloc * sizeof (OID));
 	  code = S_ERROR;
 	}
     }
   if (scan_ok && code == S_SUCCESS)
     {
-      code = scan_index_nl_batch_collect (thread_p, s_id, &b->oids, &b->oid_alloc, b->n_oids, b->oid_cap, &n_oids,
-					  &complete, (b->n_rows == 0), qexec_nl_batch_first_only (sq_xasl));
+      code =
+	scan_index_nl_batch_collect (thread_p, s_id, b->heap_id, &b->oids, &b->oid_alloc, b->n_oids, b->oid_cap,
+				     &n_oids, &complete, (b->n_rows == 0), qexec_nl_batch_first_only (sq_xasl));
       if (code == S_DOESNT_EXIST)
 	{
 	  assert (b->n_rows == 0);
@@ -16802,12 +17065,16 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
 	      if (n_oids > b->oid_alloc)
 		{
 		  int new_alloc = MIN (b->oid_cap, MAX (b->oid_alloc * 2, n_oids));
-		  OID *new_oids = (OID *) realloc (b->oids, new_alloc * sizeof (OID));
+		  OID *new_oids = (OID *) rtmem_realloc (b->heap_id, b->oids, new_alloc * sizeof (OID));
 
 		  if (new_oids != NULL)
 		    {
 		      b->oids = new_oids;
 		      b->oid_alloc = new_alloc;
+		    }
+		  else
+		    {
+		      er_clear ();	/* the row is read from the index again */
 		    }
 		}
 	      if (n_oids <= b->oid_alloc)
@@ -16867,11 +17134,9 @@ hold:
   b->idle = 0;
   if (b->saved == NULL)
     {
-      b->saved = (DB_VALUE *) calloc (MAX (b->n_vals, 1), sizeof (DB_VALUE));
+      b->saved = (DB_VALUE *) qexec_nl_batch_calloc (b->heap_id, (size_t) MAX (b->n_vals, 1) * sizeof (DB_VALUE));
       if (b->saved == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  (size_t) MAX (b->n_vals, 1) * sizeof (DB_VALUE));
 	  return S_ERROR;
 	}
     }
@@ -16881,18 +17146,16 @@ hold:
       QEXEC_NL_BATCH_ROW *new_rows;
       DB_VALUE *new_vals;
 
-      new_rows = (QEXEC_NL_BATCH_ROW *) realloc (b->rows, new_cap * sizeof (QEXEC_NL_BATCH_ROW));
+      new_rows = (QEXEC_NL_BATCH_ROW *) rtmem_realloc (b->heap_id, b->rows, new_cap * sizeof (QEXEC_NL_BATCH_ROW));
       if (new_rows == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_cap * sizeof (QEXEC_NL_BATCH_ROW));
 	  return S_ERROR;
 	}
       b->rows = new_rows;
-      new_vals = (DB_VALUE *) realloc (b->vals, (size_t) new_cap * MAX (b->n_vals, 1) * sizeof (DB_VALUE));
+      new_vals =
+	(DB_VALUE *) rtmem_realloc (b->heap_id, b->vals, (size_t) new_cap * MAX (b->n_vals, 1) * sizeof (DB_VALUE));
       if (new_vals == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  (size_t) new_cap * MAX (b->n_vals, 1) * sizeof (DB_VALUE));
 	  return S_ERROR;
 	}
       b->vals = new_vals;
@@ -16916,7 +17179,8 @@ hold:
   sq->group_held++;
   b->n_rows++;
   if (qexec_nl_batch_copy_lists
-      (thread_p, sq->b.lists, sq->b.n_lists, &b->vals[(b->n_rows - 1) * b->n_vals], false, &b->bytes) != NO_ERROR)
+      (thread_p, sq->b.heap_id, sq->b.lists, sq->b.n_lists, &b->vals[(b->n_rows - 1) * b->n_vals], false,
+       &b->bytes) != NO_ERROR)
     {
       return S_ERROR;
     }
@@ -16942,7 +17206,8 @@ qexec_sq_batch_close (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
 {
   QEXEC_NL_BATCH *b = &sq->b;
 
-  if (qexec_nl_batch_copy_lists (thread_p, sq->b.lists, sq->b.n_lists, sq->b.saved, false, NULL) != NO_ERROR)
+  if (qexec_nl_batch_copy_lists (thread_p, sq->b.heap_id, sq->b.lists, sq->b.n_lists, sq->b.saved, false, NULL) !=
+      NO_ERROR)
     {
       qexec_nl_batch_clear_saved (thread_p, b);
       return ER_FAILED;
@@ -16981,8 +17246,8 @@ qexec_sq_batch_open_row (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
     {
       qexec_nl_batch_read_ahead (thread_p, sq->sq_xasl, b, row->oid_start);
     }
-  if (qexec_nl_batch_copy_lists (thread_p, sq->b.lists, sq->b.n_lists, &b->vals[b->next_row * b->n_vals], true, NULL) !=
-      NO_ERROR)
+  if (qexec_nl_batch_copy_lists
+      (thread_p, sq->b.heap_id, sq->b.lists, sq->b.n_lists, &b->vals[b->next_row * b->n_vals], true, NULL) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -17002,7 +17267,7 @@ qexec_sq_batch_end (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
   QEXEC_NL_BATCH *b = &sq->b;
   int error;
 
-  error = qexec_nl_batch_copy_lists (thread_p, sq->b.lists, sq->b.n_lists, sq->b.saved, true, NULL);
+  error = qexec_nl_batch_copy_lists (thread_p, sq->b.heap_id, sq->b.lists, sq->b.n_lists, sq->b.saved, true, NULL);
   qexec_nl_batch_clear_saved (thread_p, b);
   if (b->hinted == 0 && !b->saw_miss && (b->checked > 1 || b->n_oids * 2 < b->n_rows))
     {
@@ -17163,7 +17428,7 @@ qexec_nl_batch_slice_ahead (XASL_NODE * inner, QEXEC_NL_BATCH * batch, int oid_s
  *	 the row loop of qexec_intprt_fnc () joins them: S_SUCCESS is returned once more, with no row read.
  */
 static SCAN_CODE
-qexec_next_root_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+qexec_next_root_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
   XASL_NODE *inner = xasl->scan_ptr;
   QEXEC_NL_BATCH *batch;
@@ -17175,7 +17440,7 @@ qexec_next_root_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
     }
   if (inner->nl_batch == NULL)
     {
-      qexec_nl_batch_arm (thread_p, xasl, inner, true);
+      qexec_nl_batch_arm (thread_p, xasl, inner, xasl_state, true);
     }
   batch = inner->nl_batch;
   if (batch == NULL || !batch->on)
@@ -17387,6 +17652,21 @@ qexec_prune_spec (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, VAL_DESCR * 
 }
 
 /*
+ * qexec_copy_partition_scan_kind () - copy to a partition's trace how the scan reads its index
+ *   return: void
+ *   s_id(in/out): scan with its partition_stats set
+ */
+static void
+qexec_copy_partition_scan_kind (SCAN_ID * s_id)
+{
+  s_id->partition_stats->covered_index = s_id->scan_stats.covered_index;
+  s_id->partition_stats->multi_range_opt = s_id->scan_stats.multi_range_opt;
+  s_id->partition_stats->index_skip_scan = s_id->scan_stats.index_skip_scan;
+  s_id->partition_stats->loose_index_scan = s_id->scan_stats.loose_index_scan;
+  s_id->partition_stats->noscan = s_id->scan_stats.noscan;
+}
+
+/*
  * qexec_init_next_partition () - move to the next partition in the list
  * return : S_END if there are no more partitions, S_SUCCESS on success,
  *	    S_ERROR on error
@@ -17491,12 +17771,7 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
       if (spec->curent != NULL)
 	{
 	  spec->s_id.partition_stats = &spec->curent->scan_stats;
-
-	  spec->s_id.partition_stats->covered_index = spec->s_id.scan_stats.covered_index;
-	  spec->s_id.partition_stats->multi_range_opt = spec->s_id.scan_stats.multi_range_opt;
-	  spec->s_id.partition_stats->index_skip_scan = spec->s_id.scan_stats.index_skip_scan;
-	  spec->s_id.partition_stats->loose_index_scan = spec->s_id.scan_stats.loose_index_scan;
-	  spec->s_id.partition_stats->noscan = spec->s_id.scan_stats.noscan;
+	  qexec_copy_partition_scan_kind (&spec->s_id);
 
 	  /* SCAN_STATS for DB_PARTITION_CLASS does not support AGL (Aggregate Lookup Optimization). */
 	  spec->s_id.partition_stats->agl = NULL;
@@ -17515,6 +17790,20 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
       if (IS_ANY_INDEX_ACCESS (spec->access))
 	{
 	  btid = spec->btid;
+	}
+
+      if (spec->access == ACCESS_METHOD_INDEX && spec->s_id.type == S_INDX_SCAN
+	  && qexec_scans_only_partitions (spec, spec->s_id.scan_op_type))
+	{
+	  /* the root class's index holds no row, and the next walk of the partitions opens the first one: leave the
+	   * scan closed. A scan switched from partition to partition is still open. */
+	  if (fast_switch)
+	    {
+	      scan_end_scan (thread_p, &spec->s_id);
+	      scan_close_scan (thread_p, &spec->s_id);
+	    }
+	  spec->indexptr->btid = btid;
+	  return S_END;
 	}
     }
   else
@@ -17779,6 +18068,11 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 		{
 		  return S_ERROR;
 		}
+	      if (thread_is_on_trace (thread_p) && spec->curent != NULL)
+		{
+		  /* the first partition's open is the first of the scan: only now are they known */
+		  qexec_copy_partition_scan_kind (&spec->s_id);
+		}
 	      spec->s_id.s.isid.bitmap_planned = (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN)
 						  && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN));
 	      spec->s_id.s.isid.bitmap_keep_page = keep_page;
@@ -17884,6 +18178,11 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 	}
     }
 
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      /* a check on the class that found no memory, as locator_class_has_online_index (), only gives its safe answer */
+      return S_ERROR;
+    }
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
   return S_SUCCESS;
 }
@@ -18213,9 +18512,10 @@ qexec_gby_keys_alloc (THREAD_ENTRY * thread_p, QEXEC_GBY_KEYS * keys, int len)
  *   return: true when it would (the first block is always taken)
  *   keys(in): the node's key blocks
  *   len(in): key bytes
+ *   budget(in): the table's budget
  */
 static bool
-qexec_gby_keys_full (const QEXEC_GBY_KEYS * keys, int len)
+qexec_gby_keys_full (const QEXEC_GBY_KEYS * keys, int len, UINT64 budget)
 {
   const int c = qexec_gby_key_class (len);
 
@@ -18223,7 +18523,7 @@ qexec_gby_keys_full (const QEXEC_GBY_KEYS * keys, int len)
     {
       return false;
     }
-  return (UINT64) (keys->n_blocks + 1) * QEXEC_GBY_KEY_BLOCK > qexec_hash_gby_mem_limit () / 2;
+  return (UINT64) (keys->n_blocks + 1) * QEXEC_GBY_KEY_BLOCK > budget / 2;
 }
 
 /*
@@ -18283,11 +18583,12 @@ qexec_gby_entry_value (const QEXEC_GBY_ENTRY * e)
 /*
  * qexec_gby_index_max_slots () - the most slots the index may take: half the table's budget
  *   return: a power of two
+ *   budget(in): the table's budget
  */
 static unsigned int
-qexec_gby_index_max_slots (void)
+qexec_gby_index_max_slots (UINT64 budget)
 {
-  const UINT64 cap = qexec_hash_gby_mem_limit () / 2 / sizeof (QEXEC_GBY_ENTRY);
+  const UINT64 cap = budget / 2 / sizeof (QEXEC_GBY_ENTRY);
   unsigned int n = 1;
 
   while ((UINT64) n * 2 <= cap && n < (1U << 30))
@@ -18412,7 +18713,9 @@ qexec_gby_index_grow (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
   QEXEC_GBY_ENTRY *index;
   unsigned int k, i;
 
-  assert (st->n_pend == 0 && n <= qexec_gby_index_max_slots ());
+  assert (st->n_pend == 0);
+  /* false says that the batch goes on without the index */
+  cubmem::no_refusal scope (sizeof (QEXEC_GBY_ENTRY) * n);
   index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * n);
   if (index == NULL)
     {
@@ -18462,6 +18765,7 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
   HENTRY_PTR hentry = ctx->hash_table->lru_tail;
   AGGREGATE_HASH_VALUE *value;
   QEXEC_GBY_ENTRY *e;
+  const UINT64 budget = qexec_hash_gby_budget (ctx);
   unsigned int i;
 
   assert (st->n_pend == 0 && len <= QEXEC_GBY_KEY_MAX);
@@ -18471,9 +18775,16 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
     }
   value = (AGGREGATE_HASH_VALUE *) hentry->data;
   assert (mht_get (ctx->hash_table, (void *) ctx->temp_key) == value);
+  if (st->index != NULL && st->mask + 1 > QEXEC_GBY_INDEX_MIN
+      && (UINT64) (st->mask + 1) * sizeof (QEXEC_GBY_ENTRY) > budget / 2)
+    {
+      /* the budget has shrunk below what the index took */
+      qexec_gby_index_clear (thread_p, st);
+      db_private_free_and_init (thread_p, st->index);
+    }
   if (st->index == NULL)
     {
-      const unsigned int n = MIN (QEXEC_GBY_INDEX_MIN, qexec_gby_index_max_slots ());
+      const unsigned int n = MIN (QEXEC_GBY_INDEX_MIN, qexec_gby_index_max_slots (budget));
 
       st->index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * n);
       if (st->index == NULL)
@@ -18496,7 +18807,7 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
     }
   if ((unsigned int) (st->n_entries + 1) * 2 > st->mask + 1)
     {
-      if ((st->mask + 1) * 2 > qexec_gby_index_max_slots ())
+      if ((st->mask + 1) * 2 > qexec_gby_index_max_slots (budget))
 	{
 	  qexec_gby_index_clear (thread_p, st);
 	}
@@ -18505,7 +18816,7 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
 	  return false;
 	}
     }
-  if (len > QEXEC_GBY_KEY_INLINE && qexec_gby_keys_full (&st->keys, len))
+  if (len > QEXEC_GBY_KEY_INLINE && qexec_gby_keys_full (&st->keys, len, budget))
     {
       qexec_gby_index_clear (thread_p, st);
     }
@@ -18914,7 +19225,8 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
   st->n_pend = 0;
   *done = stop;
 
-  if (ctx->hash_size > (int) qexec_hash_gby_mem_limit ())
+  (void) workmem_area_check_grant (&ctx->wm_area, (size_t) MAX (ctx->hash_size, 0));
+  if ((UINT64) MAX (ctx->hash_size, 0) > qexec_hash_gby_budget (ctx))
     {
       n_note = qexec_gby_index_note (st, ctx, note_he, note_slot);
       before = mht_count (ctx->hash_table);
@@ -19070,6 +19382,10 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
       if (len >= 0 && ctx->tuple_count == tuples_before + 1 && !qexec_gby_index_add (thread_p, st, ctx, key, len, h))
 	{
 	  /* the row went into the table (not to a top-N heap or a retried big tuple), but no memory for the index */
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	  er_clear ();
 	  st->off = true;
 	  qexec_gby_index_clear (thread_p, st);
@@ -19228,6 +19544,7 @@ qexec_batch_gby_map_create (THREAD_ENTRY * thread_p, XASL_NODE * xasl, val_descr
   size = sizeof (EXPR_BATCH_GBY_MAP) + sizeof (int) * n_aggs + sizeof (DB_VALUE *) * n_aggs
     + sizeof (TP_DOMAIN *) * n_aggs + sizeof (DB_VALUE *) * n_keys + sizeof (REGU_VARIABLE *) * outptr->valptr_cnt
     + sizeof (int) * outptr->valptr_cnt + 64;
+  cubmem::no_refusal scope (size);	/* NULL says that the rows go one by one */
   mem = (char *) db_private_alloc (thread_p, size);
   if (mem == NULL)
     {
@@ -19616,27 +19933,53 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	  int error = NO_ERROR;
 	  bool is_scan_needed = false;
 
+	  for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+	    {
+	      agg_ptr->is_answered = agg_ptr->flag.agg_optimized;
+	    }
+
 	  if (!buildvalue->is_always_false)
 	    {
 	      if (XASL_IS_FLAGED (xasl, XASL_HAS_CONNECT_BY))
 		{
 		  /* A hierarchical query aggregates the CONNECT BY expansion, not the class rows, so the
-		   * statistics/index based evaluation (which counts the class) does not apply. Clear the flag
+		   * statistics/index based evaluation (which counts the class) does not apply. Clear is_answered
 		   * so that the regular accumulation is not skipped either. */
 		  for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
 		    {
-		      agg_ptr->flag.agg_optimized = false;
+		      agg_ptr->is_answered = false;
 		    }
 		  is_scan_needed = true;
 		}
 	      else
 		{
+		  int err_before = er_errid_if_has_error ();
+
 		  error =
 		    qexec_evaluate_aggregates_optimize (thread_p, buildvalue->agg_list, xasl->spec_list,
 							&is_scan_needed);
+		  if ((err_before == NO_ERROR && er_errid_if_has_error () == ER_INTERRUPTED)
+		      || (error != NO_ERROR && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY))
+		    {
+		      /* the check that raised it took the request to cancel: reading the rows would not see it again. A
+		       * refused allocation is an error of the query too */
+		      return S_ERROR;
+		    }
 		  if (error != NO_ERROR)
 		    {
+		      /* it stopped before it took the value of any aggregate */
+		      for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+			{
+			  agg_ptr->is_answered = false;
+			}
 		      is_scan_needed = true;
+		    }
+		  if (is_scan_needed && err_before == NO_ERROR && er_errid_if_has_error () != NO_ERROR)
+		    {
+		      /* The rows answer what the statistics or an index did not (MAX gives up when it cannot latch the
+		       * previous leaf at once, ER_DESC_ISCAN_ABORTED): the error is not the query's, and opening the
+		       * next partition asserts that there is none. */
+		      er_clear ();
 		    }
 		}
 	    }
@@ -19649,6 +19992,17 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	  if (!is_scan_needed)
 	    {
 	      return S_SUCCESS;
+	    }
+
+	  /* COUNT (*) counts the rows when they are read, also if it was answered before another aggregate was given up:
+	   * parallel workers count them too, and the leader adds their counts to what it has. */
+	  for (agg_ptr = buildvalue->agg_list; agg_ptr; agg_ptr = agg_ptr->next)
+	    {
+	      if (agg_ptr->is_answered && agg_ptr->function == PT_COUNT_STAR)
+		{
+		  agg_ptr->is_answered = false;
+		  agg_ptr->accumulator.curr_cnt = 0;
+		}
 	    }
 
 	  agg_ptr = buildvalue->agg_list;
@@ -19699,7 +20053,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	{
 	  for (agg_ptr = xasl->proc.buildlist.g_agg_list; agg_ptr; agg_ptr = agg_ptr->next)
 	    {
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	    }
 	}
     }
@@ -19758,6 +20112,12 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 		  xasl->curr_spec->s_id.s.hsid.batch_why_not = why_not;
 		}
 	    }
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* the settling above reports nothing: what it cannot do is left to the row path */
+	      qexec_batch_gby_map_destroy (thread_p, gby_map);
+	      return S_ERROR;
+	    }
 	  opened = (agg_list != NULL && gby_map == NULL && xasl->type == BUILDLIST_PROC) ? 0
 	    : scan_batch_open (thread_p, &xasl->curr_spec->s_id, xasl->curr_spec, xasl, agg_list, &xasl_state->vd,
 			       gby_map, proj, hbuild_map_p);
@@ -19815,7 +20175,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	    }
 	}
 
-      while ((ls_scan = qexec_next_root_row (thread_p, xasl)) == S_SUCCESS)
+      while ((ls_scan = qexec_next_root_row (thread_p, xasl, xasl_state)) == S_SUCCESS)
 	{
 	  if (xasl->max_iterations != -1)
 	    {
@@ -20419,6 +20779,7 @@ qexec_setup_list_id (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   /* hand-built one-column list, backward capable since its tuples are fetched (scrolled) by the client */
   if (qfile_type_list_alloc (&list_id->type_list, 1, QFILE_TUPLE_HDR_SIZE_BACKWARD) != NO_ERROR)
     {
+      list_id->type_list.type_cnt = 0;	/* not counted: qfile_clear_list_id () must not count it back */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      sizeof (TP_DOMAIN *) + sizeof (QFILE_COL_LAYOUT));
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -20426,6 +20787,8 @@ qexec_setup_list_id (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   /* set up to return object domains in case we want to return the updated/inserted/deleted oid's */
   list_id->type_list.domp[0] = &tp_Object_domain;
   qfile_set_layout (&list_id->type_list);	/* compute layout after setting domp[0] */
+  assert (list_id->type_list.type_cnt == 1);
+  qfile_update_qlist_count (thread_p, list_id, 1);
 
   if (xasl->type == INSERT_PROC && XASL_IS_FLAGED (xasl, XASL_RETURN_GENERATED_KEYS))
     {
@@ -20436,9 +20799,6 @@ qexec_setup_list_id (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 	}
       VFID_COPY (&(list_id->temp_vfid), &(list_id->tfile_vfid->temp_vfid));
     }
-
-  assert (list_id->type_list.type_cnt == 1);
-  qfile_update_qlist_count (thread_p, list_id, 1);
 
   return NO_ERROR;
 }
@@ -21489,6 +21849,12 @@ scan_targets:
 	}
     }
 
+  /* no row of a statement that was refused memory stays: a NULL may stand for the value it could not copy */
+  if (qexec_must_fail (thread_p))
+    {
+      GOTO_EXIT_ON_ERROR;
+    }
+
   assert (settle.next == settle.rows.size ());
 
   /* Later writers wait on our MVCCID self-lock, so the row locks can end here, under a savepoint too: a rollback to
@@ -22233,6 +22599,12 @@ scan_targets:
 	{
 	  GOTO_EXIT_ON_ERROR;
 	}
+    }
+
+  /* as in qexec_execute_update () */
+  if (qexec_must_fail (thread_p))
+    {
+      GOTO_EXIT_ON_ERROR;
     }
 
   assert (settle.next == settle.rows.size ());
@@ -23696,7 +24068,7 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	}
       xasl->list_id->tuple_cnt += row_affected;
 
-      if (dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
+      if (qexec_must_fail (thread_p) || dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
 	{
 	  qexec_failure_line (__LINE__, xasl_state);
 	  goto exit_on_error;
@@ -23838,8 +24210,9 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 
   /* The statement succeeded: from here on its rows are the connection's uncommitted work, which a
    * later statement of this transaction must not discard silently.
-   * With DBLINK_AUTO_COMMIT on, the rows are committed here instead. */
-  if (dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
+   * With DBLINK_AUTO_COMMIT on, the rows are committed here instead. A statement that was refused memory may have sent
+   * a NULL for a value it could not copy. */
+  if (qexec_must_fail (thread_p) || dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
     {
       qexec_failure_line (__LINE__, xasl_state);
       goto exit_on_error;
@@ -23885,210 +24258,153 @@ exit_on_error:
 }
 
 /*
- * qexec_default_format_domain () - the result domain TO_CHAR takes from a default expression's format
- *
- * The format is the literal the schema keeps, made by db_make_string: a VARCHAR in the system codeset and collation.
- * Its type gives the domain whatever its content, as any literal's type does; no row value resolves it.
- */
-static TP_DOMAIN *
-qexec_default_format_domain (void)
-{
-  return tp_domain_resolve (DB_TYPE_VARCHAR, NULL, DB_MAX_VARCHAR_PRECISION, 0, NULL, LANG_SYS_COLLATION);
-}
-
-/*
- * qexec_generate_row_default_expr () - Generate a row-level default expression value
- *   return: NO_ERROR or ER_code
- *   attr(in): attribute metadata
- *   xasl_state(in): XASL state containing value descriptor
- *   uuid_state(in): UUID generation state
- *   out_val(out): generated value
- *   value_type(in): the type XASL generation decided the generator makes (INSERT_PROC_NODE default_types)
- *   conv(in): a value of that type into the attribute's domain, found at unpack
+ * qexec_default_expr_notnull_error () - report the NOT NULL violation of a column whose DEFAULT the row
+ *	supplied for itself, naming the column the way the client evaluation path (populate_defaults) names it.
+ *	The name is read from the class record; without it the violation is still reported, unnamed.
+ *   return: the error code set
+ *   thread_p(in): thread entry
+ *   class_oid(in): class being inserted into
+ *   attr_id(in): the attribute whose DEFAULT is NULL
  */
 static int
-qexec_generate_row_default_expr (OR_ATTRIBUTE * attr, XASL_STATE * xasl_state, UUID_STATE * uuid_state,
-				 DB_VALUE * out_val, DB_TYPE value_type, TP_VALUE_CONVERTER conv)
+qexec_default_expr_notnull_error (THREAD_ENTRY * thread_p, const OID * class_oid, int attr_id)
 {
-  DB_VALUE new_val;
-  DB_DEFAULT_EXPR_TYPE expr_type;
-  int error = NO_ERROR;
-  TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
+  HEAP_SCANCACHE scan;
+  RECDES class_record;
+  char *name = NULL;
+  int alloced_name = 0;
 
-  assert (attr != NULL);
-  assert (out_val != NULL);
-
-  expr_type = attr->current_default_value.default_expr.default_expr_type;
-  assert (DB_IS_DEFAULT_DETERMINE_BY_ROW (expr_type));
-
-  pr_clear_value (out_val);
-  db_make_null (&new_val);
-
-  switch (expr_type)
+  if (class_oid != NULL && !OID_ISNULL (class_oid))
     {
-    case DB_DEFAULT_SYSGUID:
-      error = db_uuidv4 (&new_val);
-      break;
-
-    case DB_DEFAULT_UUIDV4:
-      error = db_uuid_bin (UUID_V4, NULL, 0, &new_val);
-      break;
-
-    case DB_DEFAULT_UUIDV7:
-      if (DATETIME_IS_NULL (&xasl_state->vd.sys_datetime) || xasl_state->vd.sys_epochtime == 0)
+      heap_scancache_quick_start_root_hfid (thread_p, &scan);
+      if (heap_get_class_record (thread_p, class_oid, &class_record, &scan, PEEK) == S_SUCCESS
+	  && or_get_attrname (&class_record, attr_id, &name, &alloced_name) == NO_ERROR && name != NULL)
 	{
-	  qexec_failure_line (__LINE__, xasl_state);
-	  return ER_FAILED;
-	}
-      error =
-	db_uuid_bin (UUID_V7, uuid_state,
-		     ((uint64_t) xasl_state->vd.sys_epochtime * 1000ULL)
-		     + (uint64_t) (xasl_state->vd.sys_datetime.time % 1000), &new_val);
-      break;
-
-    default:
-      assert (false);
-      qexec_failure_line (__LINE__, xasl_state);
-      return ER_FAILED;
-    }
-
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-
-  if (attr->current_default_value.default_expr.default_expr_op == T_TO_CHAR)
-    {
-      DB_VALUE format_val, lang_val;
-      int has_user_format = 0;
-      int flag = 0;
-      const char *lang_str;
-      TP_DOMAIN *result_domain;
-
-      if (attr->current_default_value.default_expr.default_expr_format != NULL)
-	{
-	  db_make_string (&format_val, attr->current_default_value.default_expr.default_expr_format);
-	  has_user_format = 1;
-	}
-      else
-	{
-	  db_make_null (&format_val);
-	  has_user_format = 0;
-	}
-
-      lang_str = prm_get_string_value (PRM_ID_INTL_DATE_LANG);
-      lang_set_flag_from_lang (lang_str, has_user_format, 0, &flag);
-      db_make_int (&lang_val, flag);
-
-      if (!TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (attr->domain)))
-	{
-	  if (TP_IS_CHAR_TYPE (DB_VALUE_TYPE (&new_val)))
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_ATTRIBUTE_CANT_BE_NULL, 1, name);
+	  if (alloced_name == 1)
 	    {
-	      result_domain = NULL;
+	      db_private_free_and_init (thread_p, name);
 	    }
-	  else if (DB_IS_NULL (&format_val))
-	    {
-	      result_domain = tp_domain_resolve_default (DB_TYPE_STRING);
-	    }
-	  else
-	    {
-	      result_domain = qexec_default_format_domain ();
-	    }
+	  heap_scancache_end (thread_p, &scan);
+	  return ER_OBJ_ATTRIBUTE_CANT_BE_NULL;
 	}
-      else
-	{
-	  result_domain = attr->domain;
-	}
-
-      error = db_to_char (&new_val, &format_val, &lang_val, out_val, result_domain);
-
-      if (has_user_format)
-	{
-	  pr_clear_value (&format_val);
-	}
-      pr_clear_value (&new_val);
-    }
-  else
-    {
-      error = pr_clone_value (&new_val, out_val);
-      pr_clear_value (&new_val);
+      heap_scancache_end (thread_p, &scan);
     }
 
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-
-  /* CBRD-27583: the converter the unpack found for the type XASL generation decided the generator makes */
-  assert (DB_IS_NULL (out_val) || DB_VALUE_DOMAIN_TYPE (out_val) == value_type);
-  status = tp_value_cast_with_converter (out_val, out_val, attr->domain, false, value_type, conv);
-  if (status != DOMAIN_COMPATIBLE)
-    {
-      (void) tp_domain_status_er_set (status, ARG_FILE_LINE, out_val, attr->domain);
-      return ER_FAILED;
-    }
-
-  return NO_ERROR;
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NULL_CONSTRAINT_VIOLATION, 0);
+  return ER_NULL_CONSTRAINT_VIOLATION;
 }
 
 /*
- * qexec_evaluate_row_default_exprs () - Regenerate row-level default expressions (e.g., UUID)
+ * qexec_eval_default_expr () - evaluate a residual DEFAULT and cast it to the attribute domain.
+ *	STABLE state (e.g. sys_datetime) comes from xasl_state->vd, fixed for the whole statement, so every
+ *	row of one INSERT observes the same value.  A VOLATILE residual embeds a NOT_CONST leaf
+ *	(UUID/SYS_GUID/...), so re-fetching the SAME expression recomputes a fresh value per row: the
+ *	const-cache short-circuit in fetch_peek_arith fires only for REGU_VARIABLE_FETCH_ALL_CONST, which a
+ *	VOLATILE residual never reaches.
+ *
+ *	The result is COPIED into 'result' (fetch_copy_dbval); the caller clears
+ *	'result' before each row so the previously owned value is released first.
+ *   return: NO_ERROR or ER_code
+ *   thread_p(in): thread entry
+ *   expr(in): the DEFAULT expression, from a DEFAULT slot
+ *   xasl_state(in): XASL state containing value descriptor
+ *   class_oid(in): class being inserted into, to name the column of a NOT NULL violation
+ *   attr(in): attribute metadata (for the target domain)
+ *   result(out): evaluated value, cast to the attribute domain
+ */
+static int
+qexec_eval_default_expr (THREAD_ENTRY * thread_p, REGU_VARIABLE * expr, XASL_STATE * xasl_state,
+			 const OID * class_oid, OR_ATTRIBUTE * attr, DB_VALUE * result)
+{
+  TP_DOMAIN_STATUS dom_status = DOMAIN_COMPATIBLE;
+  int error = NO_ERROR;
+  bool save_evaluating_default = xasl_state->vd.evaluating_default;
+
+  xasl_state->vd.evaluating_default = true;
+  error = fetch_copy_dbval (thread_p, expr, &xasl_state->vd, NULL, NULL, NULL, result);
+  xasl_state->vd.evaluating_default = save_evaluating_default;
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  dom_status = tp_value_cast (result, result, attr->domain, false);
+  if (dom_status != DOMAIN_COMPATIBLE)
+    {
+      error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, result, attr->domain);
+    }
+
+  /* the DEFAULT this row evaluated for itself is NULL, which its NOT NULL column refuses: cons_pred does not
+   * cover the column (that predicate is built from the explicitly-listed ones only) */
+  if (error == NO_ERROR && attr->is_notnull && DB_IS_NULL (result))
+    {
+      error = qexec_default_expr_notnull_error (thread_p, class_oid, attr->id);
+    }
+
+  return error;
+}
+
+/*
+ * qexec_evaluate_row_default_exprs () - per-row pass over the DEFAULT slots an INSERT fills: re-evaluate
+ *	every VOLATILE residual DEFAULT for the row at hand
  *   return: NO_ERROR or ER_code
  *   thread_p(in): thread context
  *   insert(in): INSERT_PROC_NODE
  *   attr_info(in): attribute info
  *   xasl_state(in): XASL state containing value descriptor
+ *   slots(in): the DEFAULT slots, in att_id order (may be NULL when there are none)
+ *   num_slots(in): number of slots
  *
- * Note: This function regenerates DEFAULT values that must be unique per row,
- *       such as UUID(4), UUID(7), and SYS_GUID. These are identified by
- *       DB_IS_DEFAULT_DETERMINE_BY_ROW macro.
+ * Note: a constant or STABLE residual keeps the value computed once per statement in the fill loop of
+ *       qexec_execute_insert; a VOLATILE residual is re-evaluated from the same expression for every row.
  */
 static int
 qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PROC_NODE * insert,
-				  HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state)
+				  HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state,
+				  const INSERT_DEFAULT_SLOT * slots, int num_slots)
 {
-  int k;
-  int num_default_expr = insert->num_default_expr;
-  UINT64 last_ms = thread_p->uuidv7_last_ms;
-  UINT8 seq = thread_p->uuidv7_seq;
-  UUID_STATE uuid_state;
-
-  if (num_default_expr <= 0)
+  for (int i = 0; i < num_slots; i++)
     {
-      return NO_ERROR;
-    }
-
-  uuid_state.last_ms = &last_ms;
-  uuid_state.seq = &seq;
-
-  for (k = 0; k < num_default_expr; k++)
-    {
-      OR_ATTRIBUTE *attr = heap_locate_last_attrepr (insert->att_id[k], attr_info);
-      DB_DEFAULT_EXPR_TYPE expr_type;
+      const INSERT_DEFAULT_SLOT *slot = &slots[i];
+      int k = slot->att_index;
+      OR_ATTRIBUTE *attr;
       int error;
 
+      if (k >= insert->num_default_expr)
+	{
+	  /* the slots of the listed attributes, which the VALUES rows evaluate where they use them */
+	  break;
+	}
+      if (!PT_VOLATILITY_IS_VOLATILE_RESIDUAL (slot->volatility))
+	{
+	  continue;
+	}
+
+      attr = heap_locate_last_attrepr (insert->att_id[k], attr_info);
       if (attr == NULL)
 	{
 	  qexec_failure_line (__LINE__, xasl_state);
 	  return ER_FAILED;
 	}
 
-      expr_type = attr->current_default_value.default_expr.default_expr_type;
-      if (!DB_IS_DEFAULT_DETERMINE_BY_ROW (expr_type))
-	{
-	  continue;
-	}
-
-      error = qexec_generate_row_default_expr (attr, xasl_state, &uuid_state, insert->vals[k],
-					       (DB_TYPE) insert->default_types[k], insert->default_convs[k]);
+      /* VOLATILE residual: re-evaluate the expression so every row gets a distinct value */
+      pr_clear_value (insert->vals[k]);
+      error = qexec_eval_default_expr (thread_p, slot->expr, xasl_state, &insert->class_oid, attr, insert->vals[k]);
       if (error != NO_ERROR)
 	{
 	  return error;
 	}
+#if !defined(NDEBUG)
+      /* A VOLATILE residual must never settle to REGU_VARIABLE_FETCH_ALL_CONST:
+       * its NOT_CONST leaf (UUID/SYS_GUID/...) propagates up so fetch_peek_arith
+       * recomputes per row rather than returning a cached value.  If a function
+       * were classified VOLATILE on the client (PT_VOLATILITY) yet failed to
+       * self-mark NOT_CONST on the server, the reused expression would hand back
+       * row 1's value for every row -- this guard trips before that ships. */
+      assert (!REGU_VARIABLE_IS_FLAGED (slot->expr, REGU_VARIABLE_FETCH_ALL_CONST));
+#endif
     }
-
-  thread_p->uuidv7_last_ms = last_ms;
-  thread_p->uuidv7_seq = seq;
 
   return NO_ERROR;
 }
@@ -24530,6 +24846,11 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   int scan_cache_op_type = 0;
   int force_count = 0;
   int num_default_expr = 0;
+  bool has_volatile_default = false;	/* a VOLATILE residual DEFAULT is re-evaluated for every row */
+  const INSERT_DEFAULT_SLOT *slots = NULL;	/* the residual DEFAULTs the INSERT fills, in att_id order */
+  int num_slots = 0;
+  int first_listed_slot = 0;	/* the first slot of a listed attribute the VALUES fill with its own DEFAULT */
+  int next_slot = 0;
   LC_COPYAREA_OPERATION operation = LC_FLUSH_INSERT;
   PRUNING_CONTEXT context, *volatile pcontext = NULL;
   FUNC_PRED_UNPACK_INFO *func_indx_preds = NULL;
@@ -24538,12 +24859,7 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   ODKU_INFO *odku_assignments = insert->odku;
   DB_VALUE oid_val;
   int is_autoincrement_set = 0;
-  int month, day, year, hour, minute, second, millisecond;
-  DB_VALUE insert_val, format_val, lang_val;
-  char *lang_str = NULL;
-  int flag;
-  TP_DOMAIN *result_domain;
-  bool has_user_format;
+  DB_VALUE insert_val;
   char auto_incr_serial_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0', };
   int auto_incr_pos = -1;
   // *INDENT-OFF*
@@ -24677,13 +24993,16 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
       num_default_expr = 0;
     }
 
+  slots = insert->default_slots;
+  num_slots = insert->num_default_slots;
+
   db_make_null (&insert_val);
   for (k = 0; k < num_default_expr; k++)
     {
       OR_ATTRIBUTE *attr;
       DB_VALUE *new_val;
+      const INSERT_DEFAULT_SLOT *slot = NULL;
       int error = NO_ERROR;
-      TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
 
       attr = heap_locate_last_attrepr (insert->att_id[k], &attr_info);
       if (attr == NULL)
@@ -24698,238 +25017,67 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
       db_make_null (new_val);
       insert->vals[k] = new_val;
 
-      switch (attr->current_default_value.default_expr.default_expr_type)
+      /* a residual DEFAULT: the INSERT compiled it into the next DEFAULT slot */
+      if (next_slot < num_slots && slots[next_slot].att_index == k)
 	{
-	case DB_DEFAULT_SYSTIME:
-	  db_datetime_decode (&xasl_state->vd.sys_datetime, &month, &day, &year, &hour, &minute, &second, &millisecond);
-	  db_make_time (&insert_val, hour, minute, second);
-	  break;
+	  slot = &slots[next_slot++];
+	}
 
-	case DB_DEFAULT_CURRENTTIME:
-	  {
-	    DB_TIME cur_time, db_time;
-	    const char *t_source, *t_dest;
-	    int len_source, len_dest;
-
-	    t_source = tz_get_system_timezone ();
-	    t_dest = tz_get_session_local_timezone ();
-	    len_source = (int) strlen (t_source);
-	    len_dest = (int) strlen (t_dest);
-	    db_time = xasl_state->vd.sys_datetime.time / 1000;
-	    error = tz_conv_tz_time_w_zone_name (&db_time, t_source, len_source, t_dest, len_dest, &cur_time);
-	    db_value_put_encoded_time (&insert_val, &cur_time);
-	  }
-	  break;
-
-	case DB_DEFAULT_SYSDATE:
-	  db_datetime_decode (&xasl_state->vd.sys_datetime, &month, &day, &year, &hour, &minute, &second, &millisecond);
-	  db_make_date (&insert_val, month, day, year);
-	  break;
-
-	case DB_DEFAULT_CURRENTDATE:
-	  {
-	    TZ_REGION system_tz_region, session_tz_region;
-	    DB_DATETIME dest_dt;
-
-	    tz_get_system_tz_region (&system_tz_region);
-	    tz_get_session_tz_region (&session_tz_region);
-	    error =
-	      tz_conv_tz_datetime_w_region (&xasl_state->vd.sys_datetime, &system_tz_region, &session_tz_region,
-					    &dest_dt, NULL, NULL);
-	    db_value_put_encoded_date (&insert_val, &dest_dt.date);
-	  }
-	  break;
-
-	case DB_DEFAULT_SYSDATETIME:
-	  db_make_datetime (&insert_val, &xasl_state->vd.sys_datetime);
-	  break;
-
-	case DB_DEFAULT_SYSTIMESTAMP:
-	  db_make_datetime (&insert_val, &xasl_state->vd.sys_datetime);
-	  error = db_datetime_to_timestamp (&insert_val, &insert_val);
-	  break;
-
-	case DB_DEFAULT_CURRENTDATETIME:
-	  {
-	    TZ_REGION system_tz_region, session_tz_region;
-	    DB_DATETIME dest_dt;
-
-	    tz_get_system_tz_region (&system_tz_region);
-	    tz_get_session_tz_region (&session_tz_region);
-	    error =
-	      tz_conv_tz_datetime_w_region (&xasl_state->vd.sys_datetime, &system_tz_region, &session_tz_region,
-					    &dest_dt, NULL, NULL);
-	    db_make_datetime (&insert_val, &dest_dt);
-	  }
-	  break;
-
-	case DB_DEFAULT_CURRENTTIMESTAMP:
-	  {
-	    DB_DATE tmp_date;
-	    DB_TIME tmp_time;
-	    DB_TIMESTAMP tmp_timestamp;
-
-	    tmp_date = xasl_state->vd.sys_datetime.date;
-	    tmp_time = xasl_state->vd.sys_datetime.time / 1000;
-	    db_timestamp_encode_sys (&tmp_date, &tmp_time, &tmp_timestamp, NULL);
-	    db_make_timestamp (&insert_val, tmp_timestamp);
-	  }
-	  break;
-
-	case DB_DEFAULT_UNIX_TIMESTAMP:
-	  /* the epoch itself; the DATETIME clock would be read in the session time zone */
-	  db_make_int (&insert_val, (int) xasl_state->vd.sys_epochtime);
-	  break;
-
-	case DB_DEFAULT_USER:
-	  {
-	    int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-	    LOG_TDES *tdes = NULL;
-	    char *temp = NULL;
-
-	    tdes = LOG_FIND_TDES (tran_index);
-	    if (tdes)
-	      {
-		size_t len = tdes->client.db_user.length () + tdes->client.host_name.length () + 2;
-		temp = (char *) db_private_alloc (thread_p, len);
-		if (temp == NULL)
-		  {
-		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, len);
-		    GOTO_EXIT_ON_ERROR;
-		  }
-		else
-		  {
-		    strcpy (temp, tdes->client.get_db_user ());
-		    strcat (temp, "@");
-		    strcat (temp, tdes->client.get_host_name ());
-		  }
-	      }
-
-	    db_make_string (&insert_val, temp);
-	    insert_val.need_clear = true;
-	  }
-	  break;
-
-	case DB_DEFAULT_CURR_USER:
-	  {
-	    int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-	    LOG_TDES *tdes = NULL;
-	    char *temp = NULL;
-
-	    tdes = LOG_FIND_TDES (tran_index);
-	    if (tdes != NULL)
-	      {
-		temp = CONST_CAST (char *, tdes->client.get_db_user ());	// will not be modified
-	      }
-	    db_make_string (&insert_val, temp);
-	  }
-	  break;
-
-	case DB_DEFAULT_SYSGUID:
-	case DB_DEFAULT_UUIDV4:
-	case DB_DEFAULT_UUIDV7:
-	  /*
-	   * SYS_GUID(), UUID() in DEFAULT does not evaluate value per statement
-	   *   - use 'qexec_evaluate_row_default_exprs'
-	   * You can prepare things here
-	   */
-	  break;
-
-	case DB_DEFAULT_NONE:
-	  if (attr->current_default_value.val_length <= 0)
+      if (slot != NULL)
+	{
+	  /* A STABLE residual is evaluated now, once per statement; a VOLATILE one is left NULL and evaluated
+	   * per row, where an embedded UUID(7) would otherwise burn a sequence number here. */
+	  if (PT_VOLATILITY_IS_VOLATILE_RESIDUAL (slot->volatility))
 	    {
-	      /* leave default value as NULL */
-	      break;
+	      has_volatile_default = true;
 	    }
 	  else
 	    {
-	      error = qexec_get_attr_default (thread_p, attr, &insert_val);
+	      error = qexec_eval_default_expr (thread_p, slot->expr, xasl_state, &insert->class_oid, attr, new_val);
 	      if (error != NO_ERROR)
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
 	    }
-	  break;
-
-	default:
-	  assert (0);
-	  error = ER_FAILED;
-	  GOTO_EXIT_ON_ERROR;
-	  break;
-	}
-
-      if (attr->current_default_value.default_expr.default_expr_op == T_TO_CHAR)
-	{
-	  assert (attr->current_default_value.default_expr.default_expr_type != DB_DEFAULT_NONE);
-	  if (attr->current_default_value.default_expr.default_expr_format != NULL)
-	    {
-	      db_make_string (&format_val, attr->current_default_value.default_expr.default_expr_format);
-	      has_user_format = 1;
-	    }
-	  else
-	    {
-	      db_make_null (&format_val);
-	      has_user_format = 0;
-	    }
-
-	  lang_str = prm_get_string_value (PRM_ID_INTL_DATE_LANG);
-	  lang_set_flag_from_lang (lang_str, has_user_format, 0, &flag);
-	  db_make_int (&lang_val, flag);
-
-	  if (!TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (attr->domain)))
-	    {
-	      /* TO_CHAR returns a string value, we need to pass an expected domain of the result */
-	      if (TP_IS_CHAR_TYPE (DB_VALUE_TYPE (&insert_val)))
-		{
-		  result_domain = NULL;
-		}
-	      else if (DB_IS_NULL (&format_val))
-		{
-		  result_domain = tp_domain_resolve_default (DB_TYPE_STRING);
-		}
-	      else
-		{
-		  result_domain = qexec_default_format_domain ();
-		}
-	    }
-	  else
-	    {
-	      result_domain = attr->domain;
-	    }
-
-	  error = db_to_char (&insert_val, &format_val, &lang_val, insert->vals[k], result_domain);
-
-	  if (has_user_format)
-	    {
-	      pr_clear_value (&format_val);
-	    }
-	}
-      else
-	{
-	  pr_clone_value (&insert_val, insert->vals[k]);
-	}
-
-      pr_clear_value (&insert_val);
-
-      if (error != NO_ERROR)
-	{
-	  GOTO_EXIT_ON_ERROR;
-	}
-
-      if (attr->current_default_value.default_expr.default_expr_type == DB_DEFAULT_NONE)
-	{
-	  /* skip the value cast */
 	  continue;
 	}
-
-      /* CBRD-27583: the converter the unpack found for the type XASL generation decided the default is made
-       * in; a row default is still NULL here */
-      assert (DB_IS_NULL (insert->vals[k]) || DB_VALUE_DOMAIN_TYPE (insert->vals[k]) == insert->default_types[k]);
-      status = tp_value_cast_with_converter (insert->vals[k], insert->vals[k], attr->domain, false,
-					     (DB_TYPE) insert->default_types[k], insert->default_convs[k]);
-      if (status != DOMAIN_COMPATIBLE)
+      if (attr->current_default_value.val_length > 0)
 	{
-	  (void) tp_domain_status_er_set (status, ARG_FILE_LINE, insert->vals[k], attr->domain);
+	  /* a constant DEFAULT, already in the attribute domain; without a stored value it stays NULL */
+	  error = qexec_get_attr_default (thread_p, attr, &insert_val);
+	  if (error != NO_ERROR)
+	    {
+	      GOTO_EXIT_ON_ERROR;
+	    }
+	  error = pr_clone_value (&insert_val, new_val);
+	  pr_clear_value (&insert_val);
+	  if (error != NO_ERROR)
+	    {
+	      GOTO_EXIT_ON_ERROR;
+	    }
+	}
+    }
+
+  /* the listed attributes the VALUES fill with their own DEFAULT: a STABLE slot is evaluated now, once per
+   * statement; a VOLATILE one where a row uses it */
+  first_listed_slot = next_slot;
+  for (int s = first_listed_slot; s < num_slots; s++)
+    {
+      OR_ATTRIBUTE *attr;
+
+      if (PT_VOLATILITY_IS_VOLATILE_RESIDUAL (slots[s].volatility))
+	{
+	  continue;
+	}
+      attr = heap_locate_last_attrepr (insert->att_id[slots[s].att_index], &attr_info);
+      if (attr == NULL)
+	{
+	  GOTO_EXIT_ON_ERROR;
+	}
+      pr_clear_value (slots[s].value);
+      if (qexec_eval_default_expr (thread_p, slots[s].expr, xasl_state, &insert->class_oid, attr, slots[s].value)
+	  != NO_ERROR)
+	{
 	  GOTO_EXIT_ON_ERROR;
 	}
     }
@@ -24993,8 +25141,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 		  insert->vals[k] = vallist->val;
 		}
 
-	      /* Regenerate row-level default expressions (UUID, SYS_GUID) after explicit expressions are evaluated. */
-	      if (qexec_evaluate_row_default_exprs (thread_p, insert, &attr_info, xasl_state) != NO_ERROR)
+	      /* re-evaluate the VOLATILE residual DEFAULTs (UUID, SYS_GUID, ...) for this row */
+	      if (has_volatile_default
+		  && qexec_evaluate_row_default_exprs (thread_p, insert, &attr_info, xasl_state, slots,
+						       num_slots) != NO_ERROR)
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
@@ -25165,9 +25315,34 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 
       for (i = 0; i < insert->num_val_lists; i++)
 	{
+	  int listed_slot = first_listed_slot;
+
 	  for (regu_list = insert->valptr_lists[i]->valptrp, vallist = xasl->val_list->valp, k = num_default_expr;
 	       k < val_no; k++, regu_list = regu_list->next, vallist = vallist->next)
 	    {
+	      if (listed_slot < num_slots && slots[listed_slot].att_index == k)
+		{
+		  const INSERT_DEFAULT_SLOT *slot = &slots[listed_slot++];
+
+		  /* the row fills the attribute with its own DEFAULT: a VOLATILE one is evaluated for it here */
+		  if (PT_VOLATILITY_IS_VOLATILE_RESIDUAL (slot->volatility) && regu_list->value.type == TYPE_CONSTANT
+		      && regu_list->value.value.dbvalptr == slot->value)
+		    {
+		      OR_ATTRIBUTE *attr = heap_locate_last_attrepr (insert->att_id[k], &attr_info);
+
+		      if (attr == NULL)
+			{
+			  GOTO_EXIT_ON_ERROR;
+			}
+		      pr_clear_value (slot->value);
+		      if (qexec_eval_default_expr (thread_p, slot->expr, xasl_state, &insert->class_oid, attr,
+						   slot->value) != NO_ERROR)
+			{
+			  GOTO_EXIT_ON_ERROR;
+			}
+		    }
+		}
+
 	      regu_list->value.flags |= REGU_VARIABLE_STRICT_TYPE_CAST;
 	      if (fetch_peek_dbval (thread_p, &regu_list->value, &xasl_state->vd, &class_oid, NULL, NULL, &valp) !=
 		  NO_ERROR)
@@ -25181,8 +25356,10 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	      insert->vals[k] = valp;
 	    }
 
-	  /* Regenerate row-level default expressions (UUID, SYS_GUID) after explicit expressions are evaluated. */
-	  if (qexec_evaluate_row_default_exprs (thread_p, insert, &attr_info, xasl_state) != NO_ERROR)
+	  /* re-evaluate the VOLATILE residual DEFAULTs (UUID, SYS_GUID, ...) for this row */
+	  if (has_volatile_default
+	      && qexec_evaluate_row_default_exprs (thread_p, insert, &attr_info, xasl_state, slots,
+						   num_slots) != NO_ERROR)
 	    {
 	      GOTO_EXIT_ON_ERROR;
 	    }
@@ -25359,6 +25536,12 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	    }
         }
       // *INDENT-ON*
+    }
+
+  /* as in qexec_execute_update () */
+  if (qexec_must_fail (thread_p))
+    {
+      GOTO_EXIT_ON_ERROR;
     }
 
   if (func_indx_preds)
@@ -26460,6 +26643,14 @@ qexec_execute_selupd_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE
   assert (skipped_index == all_skipped.size ());
   assert (incr_info_index == all_incr_info.size ());
 
+  /* The increments stay when the statement fails later. One that was refused memory fails before they are kept, and one that
+   * keeps them is refused none for the row's functions that follow. */
+  rtmem_heap_set_no_abort (thread_p->private_heap_id);
+  if (qexec_must_fail (thread_p))
+    {
+      goto exit_on_error;
+    }
+
   if (scan_cache_inited == true)
     {
       (void) heap_scancache_end (thread_p, &scan_cache);
@@ -26668,8 +26859,7 @@ qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xas
 
 	    QFILE_SET_FLAG (ls_flag, QFILE_FLAG_ALL);
 	    QFILE_SET_FLAG (ls_flag, XASL_LIST_BACKWARD_FLAG (xasl));
-	    xasl->list_id = qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, ls_flag, xasl->list_id);
-	    if (xasl->list_id == NULL)
+	    if (qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, ls_flag, xasl->list_id) == NULL)
 	      {
 		if (type_list.domp)
 		  {
@@ -26730,10 +26920,8 @@ qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xas
 		QFILE_SET_FLAG (ls_flag, QFILE_FLAG_RESULT_FILE);
 	      }
 
-	    xasl->list_id =
-	      qfile_open_list (thread_p, &type_list, xasl->after_iscan_list, xasl_state->query_id, ls_flag,
-			       xasl->list_id);
-	    if (xasl->list_id == NULL)
+	    if (qfile_open_list (thread_p, &type_list, xasl->after_iscan_list, xasl_state->query_id, ls_flag,
+				 xasl->list_id) == NULL)
 	      {
 		if (type_list.domp)
 		  {
@@ -26772,8 +26960,7 @@ qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xas
 
 	    QFILE_SET_FLAG (ls_flag, QFILE_FLAG_ALL);
 	    QFILE_SET_FLAG (ls_flag, XASL_LIST_BACKWARD_FLAG (xasl));
-	    xasl->list_id = qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, ls_flag, xasl->list_id);
-	    if (xasl->list_id == NULL)
+	    if (qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, ls_flag, xasl->list_id) == NULL)
 	      {
 		if (type_list.domp)
 		  {
@@ -27842,6 +28029,10 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	{
 	  if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL))
 	    {
+	      if (qexec_must_fail (thread_p))
+		{
+		  goto exit_on_error;
+		}
 	      er_log_debug (ARG_FILE_LINE, "This statement has no record by 'limit 0' clause.\n");
 	      return NO_ERROR;
 	    }
@@ -28056,7 +28247,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
       if (xasl->type == BUILDLIST_PROC && xasl->proc.buildlist.push_list_id)
 	{
 	  if (qfile_copy_list_id (xasl->list_id, xasl->proc.buildlist.push_list_id, false, QFILE_PROHIBIT_DEPENDENT) !=
-	      NO_ERROR)
+	      NO_ERROR || qexec_must_fail (thread_p))
 	    {
 	      GOTO_EXIT_ON_ERROR;
 	    }
@@ -28184,6 +28375,10 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		  if (px_worker_manager_p == nullptr || make_parallel_query_executor_recursively
 		      (thread_p, xasl, px_worker_manager_p, n_workers_to_reserve, xasl_state) != true)
 		    {
+		      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+			{
+			  GOTO_EXIT_ON_ERROR;
+			}
 		      /* try single-threaded subquery execution */
 		      xasl->executed_parallelism = 0;
 		    }
@@ -28695,7 +28890,8 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 			{
 			  /* a SEMI / ANTI inner memoizes only whether the key matched (match-only): the
 			     executor turns a hit into first-match (semi) or drop / survive (anti) itself */
-			  if (new_memoize_storage (thread_p, xptr, XASL_IS_NL_SEMI_OR_ANTI (xptr)) != NO_ERROR)
+			  if (new_memoize_storage (thread_p, xptr, xasl_state->query_id, XASL_IS_NL_SEMI_OR_ANTI (xptr))
+			      != NO_ERROR)
 			    {
 			      qexec_clear_mainblock_iterations (thread_p, xasl);
 			      GOTO_EXIT_ON_ERROR;
@@ -29077,7 +29273,12 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
       else if (xasl->type == BUILDLIST_PROC	/* it is SELECT query */
 	       && xasl->proc.buildlist.groupby_list)	/* it has GROUP BY clause */
 	{
-	  if (qexec_groupby (thread_p, xasl, xasl_state, &tplrec) != NO_ERROR)
+	  const int groupby_error = qexec_groupby (thread_p, xasl, xasl_state, &tplrec);
+	  if (xasl->proc.buildlist.g_hash_eligible && xasl->proc.buildlist.agg_hash_context != NULL)
+	    {
+	      workmem_area_finish_growth (&xasl->proc.buildlist.agg_hash_context->wm_area);
+	    }
+	  if (groupby_error != NO_ERROR)
 	    {
 	      GOTO_EXIT_ON_ERROR;
 	    }
@@ -29189,6 +29390,12 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	}
     }
 
+
+  /* a block that was refused memory has no result: a NULL in it may stand for a value that could not be copied */
+  if (qexec_must_fail (thread_p))
+    {
+      GOTO_EXIT_ON_ERROR;
+    }
 
   /*
    * Cleanup and Exit processing
@@ -29353,13 +29560,13 @@ qexec_clear_a_eval_values (THREAD_ENTRY * thread_p, ANALYTIC_EVAL_TYPE * a_eval_
 	    {
 	      qfile_close_list (thread_p, a_func_list->group_list_id);
 	      qfile_destroy_list (thread_p, a_func_list->group_list_id);
-	      a_func_list->group_list_id = NULL;
+	      QFILE_FREE_AND_INIT_LIST_ID (a_func_list->group_list_id);
 	    }
 	  if (a_func_list->order_list_id != NULL)
 	    {
 	      qfile_close_list (thread_p, a_func_list->order_list_id);
 	      qfile_destroy_list (thread_p, a_func_list->order_list_id);
-	      a_func_list->order_list_id = NULL;
+	      QFILE_FREE_AND_INIT_LIST_ID (a_func_list->order_list_id);
 	    }
 	}
     }
@@ -29528,6 +29735,45 @@ qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
 }
 
 /*
+ * qexec_get_local_datetime () - the local date and time of a second, for SYSDATE and the like
+ *   return: NO_ERROR, or ER_code
+ *   sec(in): seconds since the epoch
+ *   datetime(out): its local date and time, with no milliseconds
+ *
+ * Note: Each query starts with this, whether it uses the time or not. localtime_r () parses the rule of the time zone
+ *	 and takes a lock of the process each time, so a thread keeps the last second it converted.
+ */
+static int
+qexec_get_local_datetime (time_t sec, DB_DATETIME * datetime)
+{
+  static thread_local time_t last_sec = -1;
+  static thread_local DB_DATETIME last_datetime;
+
+  if (sec != last_sec)
+    {
+      struct tm tm_val;
+      int error;
+
+      if (localtime_r (&sec, &tm_val) == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DATE_CONVERSION, 0);
+	  return ER_DATE_CONVERSION;
+	}
+      error = db_datetime_encode (&last_datetime, tm_val.tm_mon + 1, tm_val.tm_mday, tm_val.tm_year + 1900,
+				  tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, 0);
+      if (error != NO_ERROR)
+	{
+	  last_sec = -1;
+	  return error;
+	}
+      last_sec = sec;
+    }
+
+  *datetime = last_datetime;
+  return NO_ERROR;
+}
+
+/*
  * qexec_execute_query () -
  *   return: Query result list file identifier, or NULL
  *   xasl(in)   : XASL Tree pointer
@@ -29553,15 +29799,17 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 {
 #if !defined (NDEBUG)
   const unsigned int bind_checksum = qexec_bind_checksum (dbval_cnt, dbval_ptr);
+  const bool is_bind_hashed = (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY);	/* the hash of a JSON value needs memory */
 #endif
   int stat = NO_ERROR;
   QFILE_LIST_ID *list_id = NULL;
   XASL_STATE xasl_state;
   QFILE_LIST_CACHE_HOLDER *sub_cache_holders = NULL;
-  struct tm *c_time_struct, tm_val;
   int tran_index;
+  bool check_interrupt = logtb_get_check_interrupt (thread_p);
 
 #if defined(CUBRID_DEBUG)
+  struct tm tm_val;
   static int trace = -1;
   static FILE *fp = NULL;
 
@@ -29686,6 +29934,15 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 
   /* save the query_id into the XASL state struct */
   xasl_state.query_id = query_id;
+  xasl_state.qctx = qmgr_get_query_ctx (thread_p, query_id);
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  {
+    const char *sql = qmgr_get_query_sql_user_text (thread_p, query_id, LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+    thread_p->work.query_id = query_id;
+    strncpy_bufsize (thread_p->work.sql, (sql != NULL) ? sql : "");
+    std::replace (thread_p->work.sql, thread_p->work.sql + strlen (thread_p->work.sql), '\n', ' ');
+  }
+#endif
 
   /* initialize error line */
   xasl_state.qp_xasl_line = 0;
@@ -29695,28 +29952,18 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   time_t sec;
   int millisec;
   util_get_second_and_ms_since_epoch (&sec, &millisec);
-  c_time_struct = localtime_r (&sec, &tm_val);
 
   xasl_state.vd.sys_epochtime = (DB_TIMESTAMP) sec;
   xasl_state.vd.sys_tz_offset_mins = 0;
   xasl_state.vd.sys_tz_offset_set = false;
 
-  if (c_time_struct == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DATE_CONVERSION, 0);
-      qexec_failure_line (__LINE__, &xasl_state);
-      stat = ER_DATE_CONVERSION;
-      goto query_error;
-    }
-
-  stat = db_datetime_encode (&xasl_state.vd.sys_datetime, c_time_struct->tm_mon + 1, c_time_struct->tm_mday,
-			     c_time_struct->tm_year + 1900, c_time_struct->tm_hour, c_time_struct->tm_min,
-			     c_time_struct->tm_sec, millisec);
+  stat = qexec_get_local_datetime (sec, &xasl_state.vd.sys_datetime);
   if (stat != NO_ERROR)
     {
       qexec_failure_line (__LINE__, &xasl_state);
       goto query_error;
     }
+  xasl_state.vd.sys_datetime.time += millisec;
 
   rand_buf_p = qmgr_get_rand_buf (thread_p);
   lrand48_r (rand_buf_p, &xasl_state.vd.lrand);
@@ -29767,8 +30014,17 @@ query_error:
 	   * Most of the cleanup that's about to happen will get screwed up if the interrupt is still in effect
 	   * (e.g., someone will do a pb_fetch, which will quit early, and so they'll bail without actually
 	   *  finishing their cleanup), so disable it.
+	   * A statement of a function that runs while a parallel section of its caller is open leaves it set for the
+	   * threads of the section, and only this thread's checks are off.
 	   */
-	  xlogtb_set_interrupt (thread_p, false);
+	  if (lock_group_has_open_section (LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
+	    {
+	      check_interrupt = logtb_set_check_interrupt (thread_p, false);
+	    }
+	  else
+	    {
+	      xlogtb_set_interrupt (thread_p, false);
+	    }
 	  break;
 	}
 
@@ -29782,6 +30038,7 @@ query_error:
       list_id = qexec_get_xasl_list_id (xasl);
 
       (void) qexec_clear_xasl (thread_p, xasl, true, false);
+      (void) logtb_set_check_interrupt (thread_p, check_interrupt);
 
       /* caller will detect the error condition and free the listid */
       goto end;
@@ -29867,7 +30124,8 @@ end:
 #endif /* ENABLE_SYSTEMTAP */
 #if !defined (NDEBUG)
   /* CBRD-27583: the server does not change a bound value */
-  assert (qexec_bind_checksum (dbval_cnt, dbval_ptr) == bind_checksum);
+  assert (!is_bind_hashed || qexec_bind_checksum (dbval_cnt, dbval_ptr) == bind_checksum
+	  || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 #endif
   return list_id;
 }
@@ -30297,10 +30555,8 @@ qexec_execute_connect_by (THREAD_ENTRY * thread_p, XASL_NODE * xasl, bool fixed,
 	  /* close current list and start a new one */
 	  qfile_close_scan (thread_p, isidp->indx_cov.lsid);
 	  qfile_destroy_list (thread_p, isidp->indx_cov.list_id);
-	  isidp->indx_cov.list_id =
-	    qfile_open_list (thread_p, isidp->indx_cov.type_list, NULL, isidp->indx_cov.query_id, 0,
-			     isidp->indx_cov.list_id);
-	  if (isidp->indx_cov.list_id == NULL)
+	  if (qfile_open_list (thread_p, isidp->indx_cov.type_list, NULL, isidp->indx_cov.query_id, 0,
+			       isidp->indx_cov.list_id) == NULL)
 	    {
 	      GOTO_EXIT_ON_ERROR;
 	    }
@@ -33682,6 +33938,16 @@ qexec_iterate_connect_by_results (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		  qfile_close_scan (thread_p, &s_id);
 		  return NO_ERROR;
 		}
+
+	      /* Evaluate analytic functions for tuples that don't satisfy instnum_pred yet, as in qexec_intprt_fnc () */
+	      if (ev_res == V_FALSE && !(xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_CHECK)
+		  && XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT))
+		{
+		  if (qexec_analytic_eval_in_processing (thread_p, xasl, xasl_state) != NO_ERROR)
+		    {
+		      goto exit_on_error;
+		    }
+		}
 	    }
 	  qualified = (xasl->instnum_pred == NULL || ev_res == V_TRUE);
 
@@ -34305,6 +34571,7 @@ qexec_gby_init_group_dim (GROUPBY_STATE * gbstate)
   gbstate->g_dim = (GROUPBY_DIMENSION *) db_private_alloc (NULL, gbstate->g_dim_levels * sizeof (GROUPBY_DIMENSION));
   if (gbstate->g_dim == NULL)
     {
+      gbstate->g_dim_levels = 0;
       return ER_FAILED;
     }
   /* a dimension not built yet must read as empty to qexec_gby_clear_group_dim () */
@@ -34375,6 +34642,12 @@ qexec_gby_init_group_dim (GROUPBY_STATE * gbstate)
 	    }
 	  aggp = aggr;
 
+	  if ((agg->accumulator.value != NULL && aggr->accumulator.value == NULL)
+	      || (agg->accumulator.value2 != NULL && aggr->accumulator.value2 == NULL))
+	    {
+	      return ER_FAILED;
+	    }
+
 	  if (gbstate->with_rollup && agg->list_id != NULL)
 	    {
 	      aggr->list_id = (QFILE_LIST_ID *) malloc (sizeof (QFILE_LIST_ID));
@@ -34403,7 +34676,6 @@ qexec_gby_clear_group_dim (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate)
   AGGREGATE_TYPE *agg, *next_agg;
 
   assert (gbstate != NULL);
-  assert (gbstate->g_dim != NULL);
 
   if (gbstate && gbstate->g_dim)
     {
@@ -34427,6 +34699,12 @@ qexec_gby_clear_group_dim (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate)
 
 	      db_value_free (agg->accumulator.value);
 	      db_value_free (agg->accumulator.value2);
+	      if ((agg->function == PT_CUME_DIST || agg->function == PT_PERCENT_RANK)
+		  && agg->info.dist_percent.const_array != NULL)
+		{
+		  /* the end of a group frees it; an error may have come before */
+		  db_private_free_and_init (thread_p, agg->info.dist_percent.const_array);
+		}
 	      if (agg->list_id)
 		{
 		  /* close and destroy temporary list files */
@@ -36160,6 +36438,10 @@ qexec_execute_analytic (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
   analytic_state.cmp_fn = &qfile_compare_partial_sort_record;
 
   analytic_state.is_streaming = qexec_analytic_can_stream (thread_p, &analytic_state);
+  if (!analytic_state.is_streaming && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      GOTO_EXIT_ON_ERROR;
+    }
 
   SORT_LISTFILE_PX_ARG anl_px;
   anl_px.key_info = &analytic_state.key_info;
@@ -36184,6 +36466,11 @@ qexec_execute_analytic (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ARG_CAN_NOT_BE_CASTED_TO_DESIRED_DOMAIN, 2,
 		  fcode_get_uppercase_name (analytic_eval->head->function),
 		  pr_type_name (TP_DOMAIN_TYPE (analytic_eval->head->domain)));
+	}
+      else if (er_errid () == NO_ERROR)
+	{
+	  /* a comparison on a worker, whose error stays there when its sort ends */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
 	}
 
       GOTO_EXIT_ON_ERROR;
@@ -36227,6 +36514,12 @@ qexec_execute_analytic (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
 	}
 
       finalized = true;
+
+      if (analytic_state.is_last_run && xasl->instnum_val != NULL)
+	{
+	  /* initialize counter to zero to evaluate inst_num() again on the intermediate file */
+	  (void) db_make_bigint (xasl->instnum_val, 0);
+	}
 
       /* reiterate intermediate file and write output using function result files */
       if (qexec_analytic_update_group_result (thread_p, &analytic_state) != NO_ERROR)
@@ -36415,13 +36708,12 @@ qdata_setup_analytic_eval_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_
 
 	  a_func_list->group_list_id =
 	    qfile_open_list (thread_p, &group_type_list, NULL, xasl_state->query_id, QFILE_FLAG_BACKWARD, NULL);
+	  db_private_free_and_init (thread_p, group_type_list.domp);
 	  if (a_func_list->group_list_id == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) DB_PAGESIZE);
 	      return ER_FAILED;
 	    }
-
-	  db_private_free_and_init (thread_p, group_type_list.domp);
 
 	  /* initialize group value listfile */
 	  value_type_list.type_cnt = 2;
@@ -36435,12 +36727,11 @@ qdata_setup_analytic_eval_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_
 
 	  a_func_list->order_list_id =
 	    qfile_open_list (thread_p, &value_type_list, NULL, xasl_state->query_id, QFILE_FLAG_BACKWARD, NULL);
+	  db_private_free_and_init (thread_p, value_type_list.domp);
 	  if (a_func_list->order_list_id == NULL)
 	    {
 	      return ER_FAILED;
 	    }
-
-	  db_private_free_and_init (thread_p, value_type_list.domp);
 	}
     }
 
@@ -36542,6 +36833,10 @@ qexec_initialize_analytic_function_state (THREAD_ENTRY * thread_p, ANALYTIC_FUNC
 	qfile_open_list (thread_p, &group_type_list, NULL, xasl_state->query_id, QFILE_FLAG_BACKWARD, NULL);
 
       db_private_free_and_init (thread_p, group_type_list.domp);
+      if (func_state->group_list_id == NULL)
+	{
+	  return ER_FAILED;
+	}
 
       /* initialize group value listfile */
       value_type_list.type_cnt = 2;
@@ -36558,6 +36853,10 @@ qexec_initialize_analytic_function_state (THREAD_ENTRY * thread_p, ANALYTIC_FUNC
 	qfile_open_list (thread_p, &value_type_list, NULL, xasl_state->query_id, QFILE_FLAG_BACKWARD, NULL);
 
       db_private_free_and_init (thread_p, value_type_list.domp);
+      if (func_state->value_list_id == NULL)
+	{
+	  return ER_FAILED;
+	}
 
       func_state->group_list_id->tpl_descr.f_cnt = 2;
       if (qfile_tpl_descr_alloc_values (&func_state->group_list_id->tpl_descr, 2) != NO_ERROR)
@@ -36718,6 +37017,7 @@ qexec_initialize_analytic_state (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analy
 						  sizeof (ANALYTIC_FUNCTION_STATE) * analytic_state->func_count);
   if (analytic_state->func_state_list == NULL)
     {
+      analytic_state->func_count = 0;
       return NULL;
     }
 
@@ -36903,8 +37203,11 @@ qexec_analytic_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *a
 	  /* first input record, initialize everything */
 	  for (i = 0; i < analytic_state->func_count; i++)
 	    {
-	      qexec_analytic_start_group (thread_p, analytic_state->xasl_state, &analytic_state->func_state_list[i],
-					  recdes, true);
+	      if (qexec_analytic_start_group
+		  (thread_p, analytic_state->xasl_state, &analytic_state->func_state_list[i], recdes, true) != NO_ERROR)
+		{
+		  goto exit_on_error;
+		}
 	    }
 	}
       else
@@ -36980,7 +37283,11 @@ qexec_analytic_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *a
 		      group_ended = true;
 		    }
 		  pr_clear_value (func_state->func_p->value);
-		  qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, true);
+		  if (qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, true) !=
+		      NO_ERROR)
+		    {
+		      goto exit_on_error;
+		    }
 		}
 	      else if (analytic_state->is_streaming && QEXEC_ANALYTIC_IS_FINAL_AT_ROW (func_state->func_p))
 		{
@@ -36995,7 +37302,11 @@ qexec_analytic_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *a
 		  /* the rows wait for the partition; only the sort key group's start is counted (NTILE has none) */
 		  if (func_state->func_p->function != PT_NTILE)
 		    {
-		      qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, false);
+		      if (qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, false)
+			  != NO_ERROR)
+			{
+			  goto exit_on_error;
+			}
 		    }
 		}
 	      else if (func_state->func_p->function != PT_NTILE
@@ -37017,7 +37328,11 @@ qexec_analytic_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *a
 			}
 		      group_ended = true;
 		    }
-		  qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, false);
+		  if (qexec_analytic_start_group (thread_p, analytic_state->xasl_state, func_state, recdes, false) !=
+		      NO_ERROR)
+		    {
+		      goto exit_on_error;
+		    }
 		}
 	    }
 	}
@@ -37107,7 +37422,7 @@ qexec_analytic_eval_instnum_pred (THREAD_ENTRY * thread_p, ANALYTIC_STATE * anal
 	}
     }
 
-  if (stage != instnum_stage)
+  if (stage == ANALYTIC_INTERM_PROC && instnum_stage != ANALYTIC_INTERM_PROC)
     {
       /* we're not at the required stage */
       return NO_ERROR;
@@ -37124,6 +37439,12 @@ qexec_analytic_eval_instnum_pred (THREAD_ENTRY * thread_p, ANALYTIC_STATE * anal
   if (is_output_rec == V_ERROR)
     {
       return ER_FAILED;
+    }
+  else if (stage == ANALYTIC_INTERM_PROC && !analytic_state->is_skip_sort)
+    {
+      /* a record that does not pass inst_num() still counts in the function results, so the intermediate file keeps
+       * the records up to the scan stop and inst_num() is evaluated again at ANALYTIC_GROUP_PROC */
+      analytic_state->is_output_rec = !(analytic_state->xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_STOP);
     }
   else
     {
@@ -37193,8 +37514,8 @@ qexec_analytic_can_stream (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_st
 
   if (analytic_state->is_last_run && analytic_state->xasl->instnum_pred != NULL)
     {
-      /* an inst_num () predicate keeps a row out of the intermediate file only, so qexec_analytic_update_group_result ()
-       * gives the kept rows the values of the result files in turn; that pairing stays on the existing path */
+      /* qexec_analytic_update_group_result () gives the rows of the intermediate file the values of the result files
+       * in turn and drops the rows that fail inst_num () from the output; that pairing stays on the existing path */
       return false;
     }
 
@@ -37245,9 +37566,16 @@ qexec_analytic_can_stream (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_st
 
   analytic_state->stream_waits = (group_keys != -1);
 
-  /* the waiting rows are intermediate aggregation state, which hash GROUP BY bounds with max_agg_hash_size before it
-   * goes to list files as well */
-  analytic_state->stream.area_max = (int) MIN (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) INT_MAX);
+  if (analytic_state->stream_waits)
+    {
+      /* the waiting rows are intermediate aggregation state, which hash GROUP BY bounds with max_agg_hash_size before
+       * it goes to list files as well */
+      size_t op_max = (size_t) MIN (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) INT_MAX);
+      size_t floor_b = MIN (op_max, (size_t) DB_PAGESIZE);
+      workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+      size_t grant_b = workmem_area_acquire (&analytic_state->stream.wm_area, true, false, floor_b, op_max, acc);
+      analytic_state->stream.area_max = (int) MIN (grant_b, (size_t) INT_MAX);
+    }
 
   for (i = 0; i < analytic_state->func_count; i++)
     {
@@ -37260,6 +37588,7 @@ qexec_analytic_can_stream (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_st
   if (analytic_state->row_vals == NULL)
     {
       /* the existing path does not need it */
+      workmem_area_release (&analytic_state->stream.wm_area);
       analytic_state->stream_waits = false;
       return false;
     }
@@ -37352,6 +37681,11 @@ qexec_analytic_stream_add_row (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analyti
 	{
 	  new_size *= 2;
 	}
+      if (stream->wm_area.registered)
+	{
+	  size_t cur_grant = workmem_area_check_grant (&stream->wm_area, (size_t) new_size);
+	  stream->area_max = (int) MIN (cur_grant, (size_t) INT_MAX);
+	}
       if (new_size > stream->area_max && stream->area_used + rec_len <= stream->area_max)
 	{
 	  new_size = stream->area_max;
@@ -37367,6 +37701,10 @@ qexec_analytic_stream_add_row (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analyti
 	    }
 	  stream->area = area;
 	  stream->area_size = new_size;
+	  if (stream->wm_area.registered)
+	    {
+	      (void) workmem_area_set_used (&stream->wm_area, (size_t) new_size);
+	    }
 	}
       else
 	{
@@ -37676,6 +38014,7 @@ qexec_analytic_stream_clear (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_
     {
       db_private_free_and_init (thread_p, stream->area);
     }
+  workmem_area_release (&stream->wm_area);
   qexec_analytic_stream_drop_spill (thread_p, stream);
   if (stream->spill_dbvals != NULL)
     {
@@ -37729,7 +38068,10 @@ qexec_analytic_start_group (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state, AN
   else
     {
       /* starting a new partition; reinstate acumulator */
-      qdata_copy_db_value (func_state->func_p->value, &func_state->func_p->part_value);
+      if (!qdata_copy_db_value (func_state->func_p->value, &func_state->func_p->part_value))
+	{
+	  GOTO_EXIT_ON_ERROR;
+	}
       pr_clear_value (&func_state->func_p->part_value);
 
       /* reinitialize counters */
@@ -37866,8 +38208,8 @@ qexec_analytic_add_tuple (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_sta
     }
   else if (analytic_state->is_output_rec)
     {
-      /* check if output: records that did not pass the instnum() predicate evaluation are used for computing the
-       * function value, but are not included in the intermediate file */
+      /* check if output: records after the instnum() predicate stops the scan are used for computing the function
+       * value, but are not included in the intermediate file */
       if (qexec_insert_tuple_into_list (thread_p, list_id, analytic_state->a_outptr_list_interm, &xasl_state->vd,
 					analytic_state->output_tplrec) != NO_ERROR)
 	{
@@ -37894,6 +38236,12 @@ qexec_clear_analytic_function_state (THREAD_ENTRY * thread_p, ANALYTIC_FUNCTION_
 {
   assert (func_state != NULL);
 
+  if (func_state->func_p == NULL)
+    {
+      /* a function before this one failed to initialize */
+      return;
+    }
+
   /* clear db_values */
   pr_clear_value (func_state->func_p->value);
   pr_clear_value (&func_state->stream_value);
@@ -37913,10 +38261,8 @@ qexec_clear_analytic_function_state (THREAD_ENTRY * thread_p, ANALYTIC_FUNCTION_
   qfile_close_list (thread_p, func_state->value_list_id);
   qfile_destroy_list (thread_p, func_state->group_list_id);
   qfile_destroy_list (thread_p, func_state->value_list_id);
-  qfile_free_list_id (func_state->group_list_id);
-  qfile_free_list_id (func_state->value_list_id);
-  func_state->group_list_id = NULL;
-  func_state->value_list_id = NULL;
+  QFILE_FREE_AND_INIT_LIST_ID (func_state->group_list_id);
+  QFILE_FREE_AND_INIT_LIST_ID (func_state->value_list_id);
 }
 
 /*
@@ -38267,7 +38613,7 @@ qexec_analytic_evaluate_offset_function (THREAD_ENTRY * thread_p, ANALYTIC_FUNCT
 
       /* put default value and clean up */
       pr_clear_value (func_p->value);
-      pr_clone_value (&default_val, func_p->value);
+      error = pr_clone_value (&default_val, func_p->value);
       pr_clear_value (&default_val);
     }
 
@@ -39103,7 +39449,10 @@ qexec_analytic_eval_in_processing (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
 	    }
 	  pr_clear_value (&a_eval_list->current_values[key_idx]);
 	  /* the value fetch_val_list () fetched: an expression key (TYPE_INARITH) has no value pointer */
-	  pr_clone_value (tmp_regu_list->value.vfetch_to, &a_eval_list->current_values[key_idx]);
+	  if (pr_clone_value (tmp_regu_list->value.vfetch_to, &a_eval_list->current_values[key_idx]) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
 	  key_idx++;
 	}
 
@@ -39125,7 +39474,10 @@ qexec_analytic_eval_in_processing (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
 	      tmp_regu_list = tmp_regu_list->next;
 	    }
 	  pr_clear_value (&a_eval_list->temp_values[key_idx]);
-	  pr_clone_value (tmp_regu_list->value.vfetch_to, &a_eval_list->temp_values[key_idx]);
+	  if (pr_clone_value (tmp_regu_list->value.vfetch_to, &a_eval_list->temp_values[key_idx]) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
 	  key_idx++;
 	}
 
@@ -39202,7 +39554,10 @@ qexec_analytic_eval_in_processing (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
 		   && (!QPROC_IS_INTERPOLATION_FUNC (a_func_list) || a_func_list->option == Q_ALL))
 	    {
 	      /* finalize, but do not insert into group_value_list */
-	      qdata_copy_db_value (a_func_list->value, &a_func_list->part_value);
+	      if (!qdata_copy_db_value (a_func_list->value, &a_func_list->part_value))
+		{
+		  return ER_FAILED;
+		}
 	      pr_clear_value (&a_func_list->part_value);
 
 	      a_func_list->curr_sort_key_tuple_count = 0;
@@ -39217,7 +39572,10 @@ qexec_analytic_eval_in_processing (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
       for (int i = 0; i < key_idx; i++)
 	{
 	  pr_clear_value (&a_eval_list->current_values[i]);
-	  pr_clone_value (&a_eval_list->temp_values[i], &a_eval_list->current_values[i]);
+	  if (pr_clone_value (&a_eval_list->temp_values[i], &a_eval_list->current_values[i]) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
 	}
     }
 
@@ -39448,6 +39806,43 @@ qexec_set_class_locks (THREAD_ENTRY * thread_p, XASL_NODE * aptr_list, UPDDEL_CL
 }
 
 /*
+ * qexec_take_constants () - set aside the constants of an output list that an execution writes its results over
+ *   return: the constants for qexec_restore_constants (), NULL on error
+ *
+ * Note: The tree may be a cached clone: its constants must read the same in the next execution, and the results, which
+ *       are in the private heap of this thread, must not stay in it.
+ */
+static DB_VALUE *
+qexec_take_constants (THREAD_ENTRY * thread_p, DB_VALUE ** values, int n_values)
+{
+  DB_VALUE *saved = (DB_VALUE *) db_private_alloc (thread_p, MAX (n_values, 1) * sizeof (DB_VALUE));
+
+  if (saved != NULL)
+    {
+      for (int i = 0; i < n_values; i++)
+	{
+	  saved[i] = *values[i];
+	  db_make_null (values[i]);
+	}
+    }
+  return saved;
+}
+
+/*
+ * qexec_restore_constants () - drop the results and put the constants back
+ */
+static void
+qexec_restore_constants (THREAD_ENTRY * thread_p, DB_VALUE ** values, int n_values, DB_VALUE * saved)
+{
+  for (int i = 0; i < n_values; i++)
+    {
+      pr_clear_value (values[i]);
+      *values[i] = saved[i];
+    }
+  db_private_free (thread_p, saved);
+}
+
+/*
  * qexec_execute_build_indexes () - Execution function for BUILD SCHEMA proc
  *   return: NO_ERROR, or ER_code
  *   xasl(in): XASL tree
@@ -39466,6 +39861,7 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   char *attr_name = NULL, *string = NULL;
   OR_ATTRIBUTE *attrepr = NULL;
   DB_VALUE **out_values = NULL;
+  DB_VALUE *saved_values = NULL;	/* the constants the results are written over */
   REGU_VARIABLE_LIST regu_var_p;
   char **attr_names = NULL;
   int *attr_ids = NULL;
@@ -39486,19 +39882,10 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   int num_idx_att = 0;
   char *comment = NULL;
   int alloced_string = 0;
-  HL_HEAPID save_heapid = 0;
   CATALOG_ACCESS_INFO catalog_access_info = CATALOG_ACCESS_INFO_INITIALIZER;
 
   assert (xasl != NULL && xasl_state != NULL);
 
-  for (regu_var_p = xasl->outptr_list->valptrp, i = 0; regu_var_p; regu_var_p = regu_var_p->next, i++)
-    {
-      if (REGU_VARIABLE_IS_FLAGED (&regu_var_p->value, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE))
-	{
-	  save_heapid = db_change_private_heap (thread_p, 0);
-	  break;
-	}
-    }
   if (qexec_start_mainblock_iterations (thread_p, xasl, xasl_state) != NO_ERROR)
     {
       GOTO_EXIT_ON_ERROR;
@@ -39557,7 +39944,7 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 
   size_values = xasl->outptr_list->valptr_cnt;
   assert (size_values == 14);	/* The 14 is number of aliases[] in pt_make_query_show_index() */
-  out_values = (DB_VALUE **) malloc (size_values * sizeof (DB_VALUE *));
+  out_values = (DB_VALUE **) db_private_alloc (thread_p, MAX (size_values, 1) * sizeof (DB_VALUE *));
   if (out_values == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size_values * sizeof (DB_VALUE *));
@@ -39568,16 +39955,22 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   for (regu_var_p = xasl->outptr_list->valptrp, i = 0; regu_var_p; regu_var_p = regu_var_p->next, i++)
     {
       out_values[i] = &(regu_var_p->value.value.dbval);
-      pr_clear_value (out_values[i]);
+    }
+  saved_values = qexec_take_constants (thread_p, out_values, size_values);
+  if (saved_values == NULL)
+    {
+      db_private_free_and_init (thread_p, out_values);
+      GOTO_EXIT_ON_ERROR;
     }
 
-  attr_names = (char **) malloc (rep->n_attributes * sizeof (char *));
+  attr_names = (char **) db_private_alloc (thread_p, MAX (rep->n_attributes, 1) * sizeof (char *));
   if (attr_names == NULL)
     {
       GOTO_EXIT_ON_ERROR;
     }
+  memset (attr_names, 0, MAX (rep->n_attributes, 1) * sizeof (char *));
 
-  attr_ids = (int *) malloc (rep->n_attributes * sizeof (int));
+  attr_ids = (int *) db_private_alloc (thread_p, MAX (rep->n_attributes, 1) * sizeof (int));
   if (attr_ids == NULL)
     {
       GOTO_EXIT_ON_ERROR;
@@ -39585,7 +39978,6 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 
   for (i = 0; i < rep->n_attributes; i++)
     {
-      attr_names[i] = NULL;
       attr_ids[i] = -1;
     }
 
@@ -39607,7 +39999,7 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 	  continue;
 	}
 
-      attr_names[i] = strdup (attr_name);
+      attr_names[i] = db_private_strdup (thread_p, attr_name);
       attr_ids[i] = attrepr->id;
 
       if (string != NULL && alloced_string == 1)
@@ -39728,7 +40120,11 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 	      if (att_id == attr_ids[k])
 		{
 		  db_make_string (out_values[4], attr_names[k]);
-		  qexec_end_one_iteration (thread_p, xasl, xasl_state, &tplrec);
+		  error = qexec_end_one_iteration (thread_p, xasl, xasl_state, &tplrec);
+		  if (error != NO_ERROR)
+		    {
+		      GOTO_EXIT_ON_ERROR;
+		    }
 		  break;
 		}
 	    }
@@ -39788,7 +40184,11 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 
 	  /* Column_name */
 	  db_make_null (out_values[4]);
-	  qexec_end_one_iteration (thread_p, xasl, xasl_state, &tplrec);
+	  error = qexec_end_one_iteration (thread_p, xasl, xasl_state, &tplrec);
+	  if (error != NO_ERROR)
+	    {
+	      GOTO_EXIT_ON_ERROR;
+	    }
 	}
 
       if (comment != NULL)
@@ -39807,13 +40207,14 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
     {
       if (attr_names[i] != NULL)
 	{
-	  free_and_init (attr_names[i]);
+	  db_private_free_and_init (thread_p, attr_names[i]);
 	}
     }
 
-  free_and_init (out_values);
-  free_and_init (attr_ids);
-  free_and_init (attr_names);
+  qexec_restore_constants (thread_p, out_values, size_values, saved_values);
+  db_private_free_and_init (thread_p, out_values);
+  db_private_free_and_init (thread_p, attr_ids);
+  db_private_free_and_init (thread_p, attr_names);
 
   catalog_free_representation_and_init (disk_repr_p);
   heap_classrepr_free_and_init (rep, &idx_incache);
@@ -39846,28 +40247,18 @@ qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
       db_private_free_and_init (thread_p, tplrec.tpl);
     }
 
-  if (save_heapid != 0)
-    {
-      (void) db_change_private_heap (thread_p, save_heapid);
-      save_heapid = 0;
-    }
-
   return NO_ERROR;
 
 exit_on_error:
 
   if (out_values)
     {
-      for (i = 0; i < size_values; i++)
-	{
-	  pr_clear_value (out_values[i]);
-	}
-
-      free_and_init (out_values);
+      qexec_restore_constants (thread_p, out_values, size_values, saved_values);
+      db_private_free_and_init (thread_p, out_values);
     }
   if (attr_ids)
     {
-      free_and_init (attr_ids);
+      db_private_free_and_init (thread_p, attr_ids);
     }
   if (attr_names)
     {
@@ -39875,10 +40266,10 @@ exit_on_error:
 	{
 	  if (attr_names[i] != NULL)
 	    {
-	      free_and_init (attr_names[i]);
+	      db_private_free_and_init (thread_p, attr_names[i]);
 	    }
 	}
-      free_and_init (attr_names);
+      db_private_free_and_init (thread_p, attr_names);
     }
 
   if (disk_repr_p)
@@ -39910,12 +40301,6 @@ exit_on_error:
   if (tplrec.tpl)
     {
       db_private_free_and_init (thread_p, tplrec.tpl);
-    }
-
-  if (save_heapid != 0)
-    {
-      (void) db_change_private_heap (thread_p, save_heapid);
-      save_heapid = 0;
     }
 
   xasl->status = XASL_FAILURE;
@@ -40181,13 +40566,14 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
       if ((db_string_concatenate (penum_arg1, &braket, penum_result, &data_stat) != NO_ERROR)
 	  || (data_stat != DATA_STATUS_OK))
 	{
+	  pr_clear_value (penum_arg1);
 	  goto exit_on_error;
 	}
       pr_clear_value (penum_arg1);
-      pr_clone_value (penum_result, result);
+      int error = pr_clone_value (penum_result, result);
       pr_clear_value (penum_result);
 
-      return NO_ERROR;
+      return error;
     }
   else if (setdomain != NULL)
     {
@@ -40203,7 +40589,7 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
 	  count_names++;
 	}
 
-      ordered_names = (char **) malloc (count_names * sizeof (char *));
+      ordered_names = (char **) db_private_alloc (NULL, MAX (count_names, 1) * sizeof (char *));
       if (ordered_names == NULL)
 	{
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -40251,7 +40637,7 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
 	  if ((db_string_concatenate (pset_arg1, pset_arg2, pset_result, &data_stat) != NO_ERROR)
 	      || (data_stat != DATA_STATUS_OK))
 	    {
-	      free_and_init (ordered_names);
+	      db_private_free_and_init (NULL, ordered_names);
 	      pr_clear_value (pset_arg1);
 	      pr_clear_value (pset_arg2);
 	      goto exit_on_error;
@@ -40267,7 +40653,7 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
 	      if ((db_string_concatenate (pset_arg1, &comma, pset_result, &data_stat) != NO_ERROR)
 		  || (data_stat != DATA_STATUS_OK))
 		{
-		  free_and_init (ordered_names);
+		  db_private_free_and_init (NULL, ordered_names);
 		  pr_clear_value (pset_arg1);
 		  goto exit_on_error;
 		}
@@ -40275,10 +40661,10 @@ qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result)
 	    }
 	}
 
-      pr_clone_value (pset_result, result);
+      int error = pr_clone_value (pset_result, result);
       pr_clear_value (pset_result);
-      free_and_init (ordered_names);
-      return NO_ERROR;
+      db_private_free_and_init (NULL, ordered_names);
+      return error;
     }
   else if (precision >= 0)
     {
@@ -40436,10 +40822,10 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   OR_CLASSREP *rep = NULL;
   OR_INDEX *index = NULL;
   char *attr_name = NULL, *default_value_string = NULL;
-  const char *default_expr_type_string = NULL, *default_expr_format = NULL;
   char *attr_comment = NULL;
   OR_ATTRIBUTE *volatile attrepr = NULL;
   DB_VALUE **out_values = NULL;
+  DB_VALUE *saved_values = NULL;	/* the constants the results are written over */
   REGU_VARIABLE_LIST regu_var_p;
   HEAP_SCANCACHE scan;
   bool scancache_inited = false;
@@ -40457,20 +40843,10 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   bool full_columns = false;
   char *string = NULL;
   int alloced_string = 0;
-  HL_HEAPID save_heapid = 0;
 
   if (xasl == NULL || xasl_state == NULL)
     {
       return ER_FAILED;
-    }
-
-  for (regu_var_p = xasl->outptr_list->valptrp, i = 0; regu_var_p; regu_var_p = regu_var_p->next, i++)
-    {
-      if (REGU_VARIABLE_IS_FLAGED (&regu_var_p->value, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE))
-	{
-	  save_heapid = db_change_private_heap (thread_p, 0);
-	  break;
-	}
     }
 
   if (qexec_start_mainblock_iterations (thread_p, xasl, xasl_state) != NO_ERROR)
@@ -40496,7 +40872,7 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
     }
 
   size_values = xasl->outptr_list->valptr_cnt;
-  out_values = (DB_VALUE **) malloc (size_values * sizeof (DB_VALUE *));
+  out_values = (DB_VALUE **) db_private_alloc (thread_p, MAX (size_values, 1) * sizeof (DB_VALUE *));
   if (out_values == NULL)
     {
       GOTO_EXIT_ON_ERROR;
@@ -40505,7 +40881,12 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
   for (regu_var_p = xasl->outptr_list->valptrp, i = 0; regu_var_p; regu_var_p = regu_var_p->next, i++)
     {
       out_values[i] = &(regu_var_p->value.value.dbval);
-      pr_clear_value (out_values[i]);
+    }
+  saved_values = qexec_take_constants (thread_p, out_values, size_values);
+  if (saved_values == NULL)
+    {
+      db_private_free_and_init (thread_p, out_values);
+      GOTO_EXIT_ON_ERROR;
     }
 
   all_class_attr[0] = rep->attributes;
@@ -40551,7 +40932,11 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 	  idx_val++;
 
 	  /* attribute type */
-	  (void) qexec_schema_get_type_desc (attrepr->type, attrepr->domain, out_values[idx_val++]);
+	  error = qexec_schema_get_type_desc (attrepr->type, attrepr->domain, out_values[idx_val++]);
+	  if (error != NO_ERROR)
+	    {
+	      GOTO_EXIT_ON_ERROR;
+	    }
 
 	  /* collation */
 	  if (full_columns)
@@ -40632,54 +41017,19 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 
 	  /* default values */
 	  alloced_string = 0;
-	  if (attrepr->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE)
+	  if (DB_HAS_DEFAULT_EXPR (&attrepr->default_value.default_expr))
 	    {
-	      const char *default_expr_op_string = NULL;
+	      /* an expression DEFAULT is reported as its original text, like ;schema and the catalog views */
+	      size_t deflen = strlen (attrepr->default_value.default_expr.default_expr_text) + 1;
 
-	      default_expr_type_string =
-		db_default_expression_string (attrepr->default_value.default_expr.default_expr_type);
-	      if (!default_expr_type_string)
+	      default_value_string = (char *) db_private_alloc (thread_p, deflen);
+	      if (default_value_string == NULL)
 		{
-		  default_expr_type_string = "";
+		  GOTO_EXIT_ON_ERROR;
 		}
-
-	      if (attrepr->default_value.default_expr.default_expr_op == T_TO_CHAR)
-		{
-		  size_t len;
-
-		  default_expr_op_string = qdump_operator_type_string (T_TO_CHAR);
-		  default_expr_format = attrepr->default_value.default_expr.default_expr_format;
-
-		  len = ((default_expr_op_string ? strlen (default_expr_op_string) : 0)
-			 + 6 /* parenthesis, a comma, a blank and quotes */  + strlen (default_expr_type_string)
-			 + (default_expr_format ? strlen (default_expr_format) : 0)) + 1;
-
-		  default_value_string = (char *) db_private_alloc (thread_p, len);
-		  if (default_value_string == NULL)
-		    {
-		      GOTO_EXIT_ON_ERROR;
-		    }
-
-		  if (default_expr_format)
-		    {
-		      snprintf (default_value_string, len, "%s(%s, \'%s\')", default_expr_op_string,
-				default_expr_type_string, default_expr_format);
-		    }
-		  else
-		    {
-		      snprintf (default_value_string, len, "%s(%s)", default_expr_op_string, default_expr_type_string);
-		    }
-
-		  db_make_string (out_values[idx_val], default_value_string);
-		  out_values[idx_val]->need_clear = true;
-		}
-	      else
-		{
-		  if (default_expr_type_string)
-		    {
-		      db_make_string (out_values[idx_val], default_expr_type_string);
-		    }
-		}
+	      memcpy (default_value_string, attrepr->default_value.default_expr.default_expr_text, deflen);
+	      db_make_string (out_values[idx_val], default_value_string);
+	      out_values[idx_val]->need_clear = true;
 	      idx_val++;
 	    }
 	  else if (attrepr->current_default_value.value == NULL || attrepr->current_default_value.val_length <= 0)
@@ -40696,7 +41046,11 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 		}
 	      if (!DB_IS_NULL (out_values[idx_val]))
 		{
-		  valcnv_convert_value_to_string (out_values[idx_val]);
+		  error = valcnv_convert_value_to_string (out_values[idx_val]);
+		  if (error != NO_ERROR)
+		    {
+		      GOTO_EXIT_ON_ERROR;
+		    }
 		}
 	      idx_val++;
 	    }
@@ -40777,7 +41131,7 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 	      if (error != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
-		  return error;
+		  GOTO_EXIT_ON_ERROR;
 		}
 
 	      attr_comment = string;
@@ -40789,7 +41143,11 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
 	      idx_val++;
 	    }
 
-	  qexec_end_one_iteration (thread_p, xasl, xasl_state, &tplrec);
+	  error = qexec_end_one_iteration (thread_p, xasl, xasl_state, &tplrec);
+	  if (error != NO_ERROR)
+	    {
+	      GOTO_EXIT_ON_ERROR;
+	    }
 
 	  for (j = 1; j < size_values; j++)
 	    {
@@ -40799,7 +41157,8 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
       pr_clear_value (out_values[0]);
     }
 
-  free_and_init (out_values);
+  qexec_restore_constants (thread_p, out_values, size_values, saved_values);
+  db_private_free_and_init (thread_p, out_values);
 
   heap_classrepr_free_and_init (rep, &idx_incache);
   if (heap_scancache_end (thread_p, &scan) != NO_ERROR)
@@ -40818,24 +41177,14 @@ qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
       db_private_free_and_init (thread_p, tplrec.tpl);
     }
 
-  if (save_heapid != 0)
-    {
-      (void) db_change_private_heap (thread_p, save_heapid);
-      save_heapid = 0;
-    }
-
   return NO_ERROR;
 
 exit_on_error:
 
   if (out_values)
     {
-      for (i = 0; i < size_values; i++)
-	{
-	  pr_clear_value (out_values[i]);
-	}
-
-      free_and_init (out_values);
+      qexec_restore_constants (thread_p, out_values, size_values, saved_values);
+      db_private_free_and_init (thread_p, out_values);
     }
 
   if (rep)
@@ -40861,12 +41210,6 @@ exit_on_error:
   if (tplrec.tpl)
     {
       db_private_free_and_init (thread_p, tplrec.tpl);
-    }
-
-  if (save_heapid != 0)
-    {
-      (void) db_change_private_heap (thread_p, save_heapid);
-      save_heapid = 0;
     }
 
   xasl->status = XASL_FAILURE;
@@ -41539,7 +41882,7 @@ qexec_init_agg_hierarchy_helpers (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * sp
   agg_count = 0;
   while (agg)
     {
-      if (!agg->flag.agg_optimized)
+      if (!agg->is_answered)
 	{
 	  agg = agg->next;
 	  continue;
@@ -41590,7 +41933,7 @@ qexec_init_agg_hierarchy_helpers (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * sp
   i = 0;
   while (agg != NULL)
     {
-      if (!agg->flag.agg_optimized)
+      if (!agg->is_answered)
 	{
 	  agg = agg->next;
 	  continue;
@@ -41661,14 +42004,14 @@ qexec_evaluate_partition_aggregates (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE *
   i = 0;
   for (agg_ptr = agg_list; agg_ptr; agg_ptr = agg_ptr->next)
     {
-      if (!agg_ptr->flag.agg_optimized)
+      if (!agg_ptr->is_answered)
 	{
 	  continue;
 	}
 
       if (agg_ptr->function == PT_COUNT_STAR && *is_scan_needed)
 	{
-	  agg_ptr->flag.agg_optimized = false;
+	  agg_ptr->is_answered = false;
 	  i++;
 	  continue;
 	}
@@ -41678,9 +42021,14 @@ qexec_evaluate_partition_aggregates (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE *
 						  NULL);
       if (error != NO_ERROR)
 	{
-	  agg_ptr->flag.agg_optimized = false;
+	  agg_ptr->is_answered = false;
 	  *is_scan_needed = true;
-	  goto cleanup;
+	  if (er_errid () == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      goto cleanup;
+	    }
+	  /* only this aggregate needs the rows: go on, so that none after it keeps is_answered without a value */
+	  error = NO_ERROR;
 	}
       i++;
     }
@@ -41755,7 +42103,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 
   for (agg_ptr = agg_list; agg_ptr; agg_ptr = agg_ptr->next)
     {
-      if (!agg_ptr->flag.agg_optimized)
+      if (!agg_ptr->is_answered)
 	{
 	  /* scan is needed for this aggregate */
 	  *is_scan_needed = true;
@@ -41772,7 +42120,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 	    {
 	      /* COUNT(*) optimization uses global statistics that bypass MVCC visibility;
 	       * fall back to full scan under REPEATABLE_READ or SERIALIZABLE to prevent phantom reads. */
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      *is_scan_needed = true;
 	      continue;
 	    }
@@ -41797,7 +42145,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 								     true);
 	  if (class_cos == NULL)
 	    {
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      *is_scan_needed = true;
 	      QEXEC_COUNT_OPT_PX_UNLOCK (main_thread_p);
 	      continue;
@@ -41810,7 +42158,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 	      class_cos->count_state = COS_TO_LOAD;
 	      if (logtb_tran_find_btid_stats (thread_p, &agg_ptr->btid, true) == NULL)
 		{
-		  agg_ptr->flag.agg_optimized = false;
+		  agg_ptr->is_answered = false;
 		  *is_scan_needed = true;
 		  QEXEC_COUNT_OPT_PX_UNLOCK (main_thread_p);
 		  continue;
@@ -41846,7 +42194,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 
 	      if (class_cos->count_state != COS_LOADED)
 		{
-		  agg_ptr->flag.agg_optimized = false;
+		  agg_ptr->is_answered = false;
 		  *is_scan_needed = true;
 		  QEXEC_COUNT_OPT_PX_UNLOCK (main_thread_p);
 		  continue;
@@ -41914,18 +42262,22 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 
   for (agg_ptr = agg_list; agg_ptr; agg_ptr = agg_ptr->next)
     {
-      if (agg_ptr->flag.agg_optimized)
+      if (agg_ptr->is_answered)
 	{
 	  if (agg_ptr->function == PT_COUNT_STAR && *is_scan_needed)
 	    {
 	      /* If scan is needed, do not optimize PT_COUNT_STAR. */
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      continue;
 	    }
 	  if (qdata_evaluate_aggregate_optimize (thread_p, agg_ptr, &ACCESS_SPEC_HFID (spec), &super_oid) != NO_ERROR)
 	    {
-	      agg_ptr->flag.agg_optimized = false;
+	      agg_ptr->is_answered = false;
 	      *is_scan_needed = true;
+	      if (er_errid () == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  return er_errid ();
+		}
 	    }
 	}
     }
@@ -43237,11 +43589,19 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   /* create sort key (the real keys are set by qexec_initialize_groupby_state) */
   qfile_init_empty_sort_key_info (&proc->agg_hash_context->sort_key);
 
+  /* initialize scan; this way we can call qfile_close_scan on an unopened scan without repercussions */
+  proc->agg_hash_context->part_scan_id.status = S_CLOSED;
+
   /* create list files */
   proc->agg_hash_context->part_list_id =
     qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, open_list_flag, NULL);
   proc->agg_hash_context->sorted_part_list_id =
     qfile_open_list (thread_p, &type_list, NULL, xasl_state->query_id, 0, NULL);
+  db_private_free (thread_p, type_list.domp);
+  if (proc->agg_hash_context->part_list_id == NULL || proc->agg_hash_context->sorted_part_list_id == NULL)
+    {
+      goto exit_on_error;
+    }
 
   /* create tuple descriptor (f_valp / f_len) for partial list files */
   proc->agg_hash_context->part_list_id->tpl_descr.f_cnt = type_list.type_cnt;
@@ -43256,18 +43616,13 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
     {
       goto exit_on_error;
     }
-  /* initialize scan; this way we can call qfile_close_scan on an unopened scan without repercussions */
-  proc->agg_hash_context->part_scan_id.status = S_CLOSED;
-
-  /* free memory */
-  db_private_free (thread_p, type_list.domp);
 
   /*
    * create hash table
    */
   proc->agg_hash_context->hash_table =
-    mht_create ("Hash aggregate evaluation", HASH_AGGREGATE_DEFAULT_TABLE_SIZE, qdata_hash_agg_hkey_bucket,
-		qdata_agg_hkey_eq);
+    mht_create_private ("Hash aggregate evaluation", HASH_AGGREGATE_DEFAULT_TABLE_SIZE, qdata_hash_agg_hkey_bucket,
+			qdata_agg_hkey_eq);
   if (proc->agg_hash_context->hash_table == NULL)
     {
       goto exit_on_error;
@@ -43329,6 +43684,17 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   proc->agg_hash_context->state = HS_ACCEPT_ALL;
   memset (proc->agg_hash_context->key_sketch, 0, sizeof (proc->agg_hash_context->key_sketch));
   proc->agg_hash_context->key_sketch_partial = false;
+  memset (&proc->agg_hash_context->wm_area, 0, sizeof (proc->agg_hash_context->wm_area));
+  {
+    size_t op_max = (size_t) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 0);
+    if (op_max > 0)
+      {
+	size_t floor_b = MIN (op_max, (size_t) (256 * 1024));
+	workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+	/* Groups live in the slab's work buffers (tunable); the table is on the private heap and counted there. */
+	(void) workmem_area_acquire (&proc->agg_hash_context->wm_area, false, false, floor_b, op_max, acc);
+      }
+  }
 
   /* all ok */
   return NO_ERROR;
@@ -43397,6 +43763,7 @@ qexec_free_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * proc
 
       proc->agg_hash_context->hash_table = NULL;
     }
+  workmem_area_release (&proc->agg_hash_context->wm_area);
   /* every group is back in the slab now */
   qdata_slab_destroy (thread_p, proc->agg_hash_context->slab);
   proc->agg_hash_context->slab = NULL;
@@ -43592,6 +43959,10 @@ qexec_locate_agg_hentry_in_list (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstat
 					     context->curr_part_value, context->key_domains,
 					     context->accumulator_domains);
 	  gbstate->part_taken = false;
+	  if (context->part_scan_code == S_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
 	}
     }
 
@@ -43639,7 +44010,7 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
 
       if (host_var_count > 0)
 	{
-	  dbval_p = (DB_VALUE *) malloc (sizeof (DB_VALUE) * host_var_count);
+	  dbval_p = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE) * host_var_count);
 	  if (dbval_p == NULL)
 	    {
 	      xcache_unfix (thread_p, ent);
@@ -43678,7 +44049,7 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
 
       if (host_var_count > 0)
 	{
-	  free (dbval_p);
+	  db_private_free (thread_p, dbval_p);
 	}
 
       xcache_unfix (thread_p, ent);

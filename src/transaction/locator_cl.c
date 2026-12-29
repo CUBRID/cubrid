@@ -4100,7 +4100,8 @@ locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
       return;
     }
 
-  ws_dirty (mop);
+  /* the changes of the object are not counted as flushed, so it keeps the trigger bit of its changes */
+  ws_dirty_keep_trigger_involved (mop);
 }
 
 /*
@@ -5734,7 +5735,10 @@ locator_create_heap_if_needed (MOP class_mop, bool reuse_oid)
 	{
 	  return NULL;
 	}
-      au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_NONE);
+      if (au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_NONE) != NO_ERROR)
+	{
+	  return NULL;
+	}
 
       if (locator_lob_process_dir (class_, NULL, hfid) != NO_ERROR)
 	{
