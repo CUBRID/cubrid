@@ -1232,6 +1232,7 @@ sm_define_view_package_spec (void)
 	PKG_FLAGS_SYSTEM_GENERATED);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1261,6 +1262,7 @@ sm_define_view_package_code_spec (void)
 	CT_PACKAGE_CODE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }

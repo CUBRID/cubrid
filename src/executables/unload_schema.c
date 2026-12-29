@@ -1768,6 +1768,7 @@ emit_schema (extract_context & ctxt, print_output & output_ctx, EXTRACT_CLASS_TY
 {
   DB_OBJLIST *cl = NULL;
   int is_vclass = 0;
+  const char *class_type = NULL;
   const char *name = NULL;
   char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
   char class_name[DB_MAX_CLASS_LENGTH] = { '\0' };

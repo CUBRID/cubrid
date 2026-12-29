@@ -1560,7 +1560,6 @@ jsp_get_pkg_scode (const char *unique_name, DB_VALUE *value, bool for_body)
 {
   int err;
   MOP mop;
-  const char *ret;
   int save;
 
   err = NO_ERROR;
@@ -2091,7 +2090,7 @@ jsp_drop_pkg_member_sp (MOP pkg_mop)
   int err, args_cnt, proc_cnt;
   DB_VALUE args_cnt_val, proc_cnt_val, args_seq_val, procs_val, sp_elem, arg_elem;
   DB_SET *procs, *args_seq;
-  MOP sp_mop, sp_code_mop, sp_arg_mop;
+  MOP sp_mop, sp_arg_mop;
 
   err = db_get (pkg_mop, PKG_ATTR_PROCEDURE_COUNT, &proc_cnt_val);
   if (err != NO_ERROR)
@@ -3047,7 +3046,7 @@ sp_add_pkg_and_related (const char *unique_name, const char *owner_name, MOP own
   DB_OBJECT *classobj, *object;
   DB_OTMPL *obt;
   DB_VALUE value, current_datetime, v;
-  int save, err, size, i;
+  int save, err, i;
   const char *pkg_name, *class_name, *compile_id;
   DB_SET *seq;
   MOP mop, code_mop;
