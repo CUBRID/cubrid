@@ -354,6 +354,7 @@ static bool refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version, 
 static void ux_stream_give_up_after_error (void);
 static void ux_stream_log_open (int stream_kind);
 static bool call_value_survives_commit (const T_SRV_HANDLE * srv_handle, char stmt_type);
+static void set_holdable_of_execution (T_SRV_HANDLE * srv_handle);
 static bool call_returns_cursor (const T_PREPARE_CALL_INFO * call_info);
 static bool call_has_fetchable_output (const T_PREPARE_CALL_INFO * call_info);
 static int recompile_statement (T_SRV_HANDLE * srv_handle);
@@ -2286,6 +2287,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	}
     }
 
+  set_holdable_of_execution (srv_handle);
   db_session_set_holdable ((DB_SESSION *) srv_handle->session, srv_handle->is_holdable);
   srv_handle->is_from_current_transaction = true;
 
@@ -2622,6 +2624,8 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
       snprintf (savepoint, BROKER_PATH_MAX, "__MSS$%20lld__", savepoint_count++);
       is_savepoint = (db_savepoint_transaction (savepoint) == NO_ERROR) ? TRUE : FALSE;
     }
+
+  set_holdable_of_execution (srv_handle);
 
   while (1)
     {
@@ -13087,6 +13091,48 @@ static bool
 call_value_survives_commit (const T_SRV_HANDLE * srv_handle, char stmt_type)
 {
   return stmt_type == CUBRID_STMT_CALL && srv_handle->is_holdable;
+}
+
+/*
+ * set_holdable_of_execution () - decide is_holdable of a holdable_per_execute handle for the execution about to run
+ *   return              : none
+ *   srv_handle (in/out) : server handle
+ *
+ * Note: In auto-commit, a text whose only results are CALL values is made holdable, so it commits at the end of
+ *       execute (call_value_survives_commit ()) and its values can still be read. A text with any other result has to
+ *       wait for the client to read that one, and stays not holdable.
+ */
+static void
+set_holdable_of_execution (T_SRV_HANDLE * srv_handle)
+{
+  DB_SESSION *session = (DB_SESSION *) srv_handle->session;
+  bool has_call = false;
+
+  if (!srv_handle->holdable_per_execute)
+    {
+      return;
+    }
+
+  srv_handle->is_holdable = false;
+  if (srv_handle->auto_commit_mode != TRUE)
+    {
+      return;
+    }
+
+  for (int i = 0; i < db_statement_count (session); i++)
+    {
+      int stmt_type = db_get_statement_type (session, i + 1);
+
+      if (stmt_type == CUBRID_STMT_CALL)
+	{
+	  has_call = true;
+	}
+      else if (has_stmt_result_set (stmt_type))
+	{
+	  return;
+	}
+    }
+  srv_handle->is_holdable = has_call;
 }
 
 /*
