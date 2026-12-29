@@ -266,6 +266,7 @@ static const char *pt_class_name (const PT_NODE * type);
 static int pt_set_default_data_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM type, PT_NODE ** dtp);
 static bool pt_is_explicit_coerce_allowed_for_default_value (PARSER_CONTEXT * parser, PT_TYPE_ENUM data_type,
 							     PT_TYPE_ENUM desired_type);
+static void pt_cast_error (PARSER_CONTEXT * parser, PT_NODE * node, PT_TYPE_ENUM type);
 static int pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest,
 				     PT_TYPE_ENUM desired_type, PT_NODE * data_type, bool check_string_precision,
 				     bool implicit_coercion);
@@ -8594,6 +8595,78 @@ pt_mark_filter_terms (PT_NODE * cond)
 }
 
 /*
+ * pt_rewrite_select_limit () - rewrite LIMIT of a SELECT as a numbering expression and add it to the corresponding
+ *				predicate
+ *   return: void
+ *   parser(in):
+ *   node(in/out): SELECT
+ */
+void
+pt_rewrite_select_limit (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *limit, *t_node;
+  PT_NODE **expr_pred;
+
+  if (node->info.query.limit == NULL || !node->info.query.flag.rewrite_limit)
+    {
+      return;
+    }
+
+  if (node->info.query.order_by && !node->info.query.flag.order_siblings)	/* when order siblings by */
+    {
+      expr_pred = &node->info.query.orderby_for;
+      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_ORDERBY_NUM, false);
+    }
+  else if (node->info.query.q.select.group_by)
+    {
+      if (pt_has_analytic (parser, node))
+	{
+	  /* HAVING is applied before the analytic functions, so leave LIMIT until mq_translate_select () moves GROUP BY
+	   * into a derived table and calls this function again */
+	  return;
+	}
+
+      expr_pred = &node->info.query.q.select.having;
+      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_LAST_OPCODE, true);
+    }
+  else if (node->info.query.all_distinct == PT_DISTINCT)
+    {
+      /* When a distinct query has neither orderby nor groupby clause, limit must be orderby_num predicate. */
+      expr_pred = &node->info.query.orderby_for;
+      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_ORDERBY_NUM, false);
+    }
+  else
+    {
+      expr_pred = &node->info.query.q.select.where;
+      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_INST_NUM, false);
+    }
+
+  if (limit != NULL)
+    {
+      t_node = *expr_pred;
+      while (t_node != NULL && t_node->next != NULL)
+	{
+	  t_node = t_node->next;
+	}
+      if (t_node == NULL)
+	{
+	  t_node = *expr_pred = limit;
+	}
+      else
+	{
+	  t_node->info.expr.paren_type = 1;
+	  t_node->next = limit;
+	}
+
+      node->info.query.flag.rewrite_limit = 0;
+    }
+  else
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+    }
+}
+
+/*
  * pt_eval_type_pre () -
  *   return:
  *   parser(in):
@@ -8778,58 +8851,7 @@ pt_eval_type_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
       break;
 
     case PT_SELECT:
-      /* rewrite limit clause as numbering expression and add it to the corresponding predicate */
-      if (node->info.query.limit && node->info.query.flag.rewrite_limit)
-	{
-	  PT_NODE *limit, *t_node;
-	  PT_NODE **expr_pred;
-
-	  if (node->info.query.order_by && !node->info.query.flag.order_siblings)	/* when order siblings by */
-	    {
-	      expr_pred = &node->info.query.orderby_for;
-	      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_ORDERBY_NUM, false);
-	    }
-	  else if (node->info.query.q.select.group_by)
-	    {
-	      expr_pred = &node->info.query.q.select.having;
-	      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_LAST_OPCODE, true);
-	    }
-	  else if (node->info.query.all_distinct == PT_DISTINCT)
-	    {
-	      /* When a distinct query has neither orderby nor groupby clause, limit must be orderby_num predicate. */
-	      expr_pred = &node->info.query.orderby_for;
-	      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_ORDERBY_NUM, false);
-	    }
-	  else
-	    {
-	      expr_pred = &node->info.query.q.select.where;
-	      limit = pt_limit_to_numbering_expr (parser, node->info.query.limit, PT_INST_NUM, false);
-	    }
-
-	  if (limit != NULL)
-	    {
-	      t_node = *expr_pred;
-	      while (t_node != NULL && t_node->next != NULL)
-		{
-		  t_node = t_node->next;
-		}
-	      if (t_node == NULL)
-		{
-		  t_node = *expr_pred = limit;
-		}
-	      else
-		{
-		  t_node->info.expr.paren_type = 1;
-		  t_node->next = limit;
-		}
-
-	      node->info.query.flag.rewrite_limit = 0;
-	    }
-	  else
-	    {
-	      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-	    }
-	}
+      pt_rewrite_select_limit (parser, node);
       break;
 
     case PT_INSERT:
@@ -15073,6 +15095,26 @@ pt_evaluate_length_as_varchar (PARSER_CONTEXT * parser, PT_OP_TYPE op, DB_VALUE 
 }
 
 /*
+ * pt_cast_error () - report a value that could not be cast
+ *   return: none
+ *   parser(in): handle to the parser context
+ *   node(in): the node of the value
+ *   type(in): the type of the cast
+ */
+static void
+pt_cast_error (PARSER_CONTEXT * parser, PT_NODE * node, PT_TYPE_ENUM type)
+{
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PT_ERRORc (parser, node, er_msg ());
+      return;
+    }
+
+  PT_ERRORmf2 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
+	       pt_short_print (parser, node), pt_show_type_enum (type));
+}
+
+/*
  * pt_evaluate_db_value_expr () - apply op to db_value opds & place it in result
  *   return: 1 if evaluation succeeded, 0 otherwise
  *   parser(in): handle to the parser context
@@ -15542,8 +15584,18 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 
 	    arg1_domain = tp_domain_resolve_value (arg1, &tmp_arg1_domain);
 	    arg2_domain = tp_domain_resolve_value (arg2, &tmp_arg2_domain);
+	    if (arg1_domain == NULL || arg2_domain == NULL)
+	      {
+		PT_ERRORc (parser, (arg1_domain == NULL) ? o1 : o2, er_msg ());
+		return 0;
+	      }
 
 	    target_domain = tp_infer_common_domain (arg1_domain, arg2_domain);
+	    if (target_domain == NULL)
+	      {
+		PT_ERRORc (parser, o1, er_msg ());
+		return 0;
+	      }
 	  }
 	else
 	  {
@@ -15564,8 +15616,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	if (tp_value_cast (src, result, target_domain, false) != DOMAIN_COMPATIBLE)
 	  {
 	    rTyp = pt_db_to_type_enum (target_domain->type->id);
-	    PT_ERRORmf2 (parser, target_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			 pt_short_print (parser, target_node), pt_show_type_enum (rTyp));
+	    pt_cast_error (parser, target_node, rTyp);
 
 	    return 0;
 	  }
@@ -15587,9 +15638,19 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	    arg1_domain = tp_domain_resolve_value (arg1, &tmp_arg1_domain);
 	    arg2_domain = tp_domain_resolve_value (arg2, &tmp_arg2_domain);
 	    arg3_domain = tp_domain_resolve_value (arg3, &tmp_arg3_domain);
+	    if (arg1_domain == NULL || arg2_domain == NULL || arg3_domain == NULL)
+	      {
+		PT_ERRORc (parser, (arg1_domain == NULL) ? o1 : (arg2_domain == NULL) ? o2 : o3, er_msg ());
+		return 0;
+	      }
 
 	    tmp_domain = tp_infer_common_domain (arg1_domain, arg2_domain);
-	    target_domain = tp_infer_common_domain (tmp_domain, arg3_domain);
+	    target_domain = tmp_domain != NULL ? tp_infer_common_domain (tmp_domain, arg3_domain) : NULL;
+	    if (target_domain == NULL)
+	      {
+		PT_ERRORc (parser, o1, er_msg ());
+		return 0;
+	      }
 	  }
 	else
 	  {
@@ -15610,8 +15671,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	if (tp_value_cast (src, result, target_domain, false) != DOMAIN_COMPATIBLE)
 	  {
 	    rTyp = pt_db_to_type_enum (target_domain->type->id);
-	    PT_ERRORmf2 (parser, target_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			 pt_short_print (parser, target_node), pt_show_type_enum (rTyp));
+	    pt_cast_error (parser, target_node, rTyp);
 	    return 0;
 	  }
       }
@@ -18150,6 +18210,11 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	      }
 
 	    target_domain = tp_infer_common_domain (arg1_domain, arg2_domain);
+	    if (target_domain == NULL)
+	      {
+		PT_ERRORc (parser, o1, er_msg ());
+		return 0;
+	      }
 	    rTyp = pt_db_to_type_enum (TP_DOMAIN_TYPE (target_domain));
 	    implicit_coercion = false;
 	  }
@@ -18164,8 +18229,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 
 	if (tp_value_cast (result, result, target_domain, implicit_coercion) != DOMAIN_COMPATIBLE)
 	  {
-	    PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			 pt_short_print (parser, o2), pt_show_type_enum (rTyp));
+	    pt_cast_error (parser, o2, rTyp);
 	    return 0;
 	  }
       }
@@ -19821,8 +19885,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	{
 	  if (tp_value_coerce (arg1, result, domain) != DOMAIN_COMPATIBLE)
 	    {
-	      PT_ERRORmf2 (parser, o1, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			   pt_short_print (parser, o1), pt_show_type_enum (rTyp));
+	      pt_cast_error (parser, o1, rTyp);
 	      return 0;
 	    }
 	}
@@ -19830,8 +19893,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	{
 	  if (tp_value_coerce (arg2, result, domain) != DOMAIN_COMPATIBLE)
 	    {
-	      PT_ERRORmf2 (parser, o2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_CANT_COERCE_TO,
-			   pt_short_print (parser, o2), pt_show_type_enum (rTyp));
+	      pt_cast_error (parser, o2, rTyp);
 	      return 0;
 	    }
 	}
@@ -19844,7 +19906,11 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
       else
 	{
-	  pr_clone_value ((DB_VALUE *) arg1, result);
+	  if (pr_clone_value ((DB_VALUE *) arg1, result) != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, o1, er_msg ());
+	      return 0;
+	    }
 	}
       return 1;
 
@@ -21025,6 +21091,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (!DB_IS_NULL (arg1))
 	{
 	  opd1 = pt_dbval_to_value (parser, arg1);
+	  if (opd1 == NULL)
+	    {
+	      has_error = true;
+	      goto end;
+	    }
 	  result->info.expr.arg1 = (op == PT_LIKE_ESCAPE) ? opd1 : result->info.expr.arg1;
 	  host_var_opd1 = (op == PT_LIKE_ESCAPE) ? NULL : opd1;
 	}
@@ -21063,6 +21134,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (!DB_IS_NULL (arg2))
 	{
 	  opd2 = pt_dbval_to_value (parser, arg2);
+	  if (opd2 == NULL)
+	    {
+	      has_error = true;
+	      goto end;
+	    }
 	  result->info.expr.arg2 = (op == PT_LIKE) ? opd2 : result->info.expr.arg2;
 	  host_var_opd2 = (op == PT_LIKE) ? NULL : opd2;
 	}
@@ -21308,6 +21384,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (!DB_IS_NULL (arg3))
 	{
 	  opd3 = pt_dbval_to_value (parser, arg3);
+	  if (opd3 == NULL)
+	    {
+	      has_error = true;
+	      goto end;
+	    }
 	  host_var_opd3 = opd3;
 	}
     }
@@ -21579,6 +21660,12 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (pt_evaluate_db_value_expr (parser, expr, op, arg1, arg2, arg3, &dbval_res, domain, opd1, opd2, opd3,
 				     qualifier))
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* a comparison of JSON values that found no memory has no other way to say so: its result is no value */
+	      has_error = true;
+	      goto end;
+	    }
 	  if ((op == PT_LIKE_LOWER_BOUND || op == PT_LIKE_UPPER_BOUND) && !DB_IS_NULL (&dbval_res)
 	      && QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (&dbval_res)) && dbval_res.data.ch.info.is_max_string)
 	    {
@@ -22081,7 +22168,11 @@ pt_fold_const_function (PARSER_CONTEXT * parser, PT_NODE * func)
 
   if (pt_evaluate_function (parser, func, &dbval_res) == NO_ERROR)
     {
-      result = pt_dbval_to_value (parser, &dbval_res);
+      PT_NODE *value = pt_dbval_to_value (parser, &dbval_res);
+      if (value != NULL)
+	{
+	  result = value;
+	}
     }
 
   pr_clear_value (&dbval_res);
@@ -22943,6 +23034,10 @@ pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest
     {
       PT_ERRORmf2 (parser, src, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO,
 		   pt_short_print (parser, src), pt_show_type_enum (desired_type));
+    }
+  else if (err < 0 && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PT_ERRORc (parser, src, er_msg ());
     }
   else if (err < 0 && PT_IS_LOBFILE_TYPE (desired_type) && ER_IS_ES_ERROR (err) && er_errid () == err)
     {
@@ -27090,7 +27185,7 @@ pt_hv_consistent_data_type_with_domain (PARSER_CONTEXT * parser, PT_NODE * node)
   PT_NODE *p = NULL;
 
   assert (node != NULL);
-  assert (node->expected_domain != NULL);
+  assert (node->expected_domain != NULL || pt_has_error (parser));
 
   if (node->node_type != PT_HOST_VAR)
     {

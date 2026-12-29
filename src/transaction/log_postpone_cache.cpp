@@ -28,6 +28,7 @@
 #include "log_manager.h"
 
 #include <cstring>
+#include <new>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -105,9 +106,15 @@ log_postpone_cache::add_redo_data (const log_prior_node &node)
       m_is_redo_data_buf_full = true;
       return;
     }
-  else
+  try
     {
       m_redo_data_buf.extend_to (total_size);
+    }
+  catch (const std::bad_alloc &)
+    {
+      // No memory for it. The postpones are read from the log.
+      m_is_redo_data_buf_full = true;
+      return;
     }
 
   // Cache a new postpone log record entry

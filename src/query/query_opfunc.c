@@ -70,6 +70,11 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#undef qdata_copy_db_value
+#undef qdata_clone_db_value
+#endif /* SERVER_MODE && !NDEBUG */
+
 #define NOT_NULL_VALUE(a, b)	((a) ? (a) : (b))
 #define INITIAL_OID_STACK_SIZE  1
 
@@ -127,7 +132,8 @@ static int qdata_add_short_to_date (DB_VALUE * date_val_p, short s, DB_VALUE * r
 static int qdata_add_int_to_date (DB_VALUE * date_val_p, int i, DB_VALUE * result_p, TP_DOMAIN * domain_p);
 static int qdata_add_bigint_to_date (DB_VALUE * date_val_p, DB_BIGINT i, DB_VALUE * result_p, TP_DOMAIN * domain_p);
 
-static int qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p);
+static int qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p,
+				     QSTR_KEPT_BUFFER * kept);
 static int qdata_add_sequence_to_dbval (DB_VALUE * seq_val_p, DB_VALUE * dbval_p, DB_VALUE * result_p,
 					TP_DOMAIN * domain_p, DB_TYPE planned, TP_VALUE_CONVERTER result_conv);
 static int qdata_add_time_to_dbval (DB_VALUE * time_val_p, DB_VALUE * dbval_p, DB_VALUE * result_p);
@@ -356,6 +362,29 @@ qdata_copy_db_value (DB_VALUE * dest_p, const DB_VALUE * src_p)
     {
       return false;
     }
+}
+
+/*
+ * qdata_clone_db_value () - pr_clone_value () for the entry of a cache whose memory is freed as a whole
+ *   return: false when the value found no memory
+ *   src(in):
+ *   dest(out): need not be initialized
+ *   must_clear(in/out): set when dest has memory of its own, which pr_clear_value () must free
+ */
+bool
+qdata_clone_db_value (const DB_VALUE * src, DB_VALUE * dest, bool * must_clear)
+{
+  DB_TYPE type;
+
+  /* it reports no error: a value that found no memory comes out null */
+  pr_clone_value (src, dest);
+
+  type = DB_VALUE_DOMAIN_TYPE (dest);
+  if (dest->need_clear || TP_IS_SET_TYPE (type) || type == DB_TYPE_VOBJ)
+    {
+      *must_clear = true;
+    }
+  return !DB_IS_NULL (dest) || DB_IS_NULL (src);
 }
 
 /*
@@ -717,19 +746,15 @@ qdata_copy_values_to_tuple (THREAD_ENTRY * thread_p, DB_VALUE ** vals, int n, qf
       /* grow in page multiples so a stream of BIG tuples does not realloc every row */
       int tpl_size = CEIL_PTVDIV (size, DB_PAGESIZE) * DB_PAGESIZE;
 
-      if (tuple_record_p->size == 0)
+      char *tpl = (char *) ((tuple_record_p->size == 0) ? db_private_alloc (thread_p, tpl_size)
+			    : db_private_realloc (thread_p, tuple_record_p->tpl, tpl_size));
+      if (tpl == NULL)
 	{
-	  tuple_record_p->tpl = (char *) db_private_alloc (thread_p, tpl_size);
-	}
-      else
-	{
-	  tuple_record_p->tpl = (char *) db_private_realloc (thread_p, tuple_record_p->tpl, tpl_size);
-	}
-      if (tuple_record_p->tpl == NULL)
-	{
+	  /* the caller frees the old tuple */
 	  error = ER_FAILED;
 	  goto end;
 	}
+      tuple_record_p->tpl = tpl;
       tuple_record_p->size = tpl_size;
     }
 
@@ -1931,11 +1956,12 @@ qdata_add_bigint_to_date (DB_VALUE * date_val_p, DB_BIGINT bi, DB_VALUE * result
 }
 
 static int
-qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p)
+qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p, QSTR_KEPT_BUFFER * kept)
 {
   DB_DATA_STATUS data_stat;
 
-  if ((db_string_concatenate (dbval1_p, dbval2_p, result_p, &data_stat) != NO_ERROR) || (data_stat != DATA_STATUS_OK))
+  if ((db_string_concatenate (dbval1_p, dbval2_p, result_p, &data_stat, kept) != NO_ERROR)
+      || (data_stat != DATA_STATUS_OK))
     {
       return ER_FAILED;
     }
@@ -2303,6 +2329,11 @@ qdata_coerce_arith_operands (OPERATOR_TYPE opcode, const TP_VALUE_CONVERTER * co
       const TP_DOMAIN_STATUS status = tp_value_convert (conv[i], operand_domain[i], operand[i], &converted[i]);
       if (status != DOMAIN_COMPATIBLE)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      break;
+	    }
 	  if (!prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
 	    {
 	      error = qdata_operand_coercion_error (status, operand[i], operand_domain[i]);
@@ -4991,7 +5022,7 @@ qdata_arith_dbval (OPERATOR_TYPE opcode, const DOMAIN_ARITH * arith, DB_VALUE * 
       break;
 
     case DOMAIN_ARITH_STRING:
-      error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p);
+      error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p, NULL);
       break;
 
     case DOMAIN_ARITH_COLLECTION:
@@ -5170,11 +5201,11 @@ qdata_extract_dbval (const MISC_OPERAND extr_operand, DB_VALUE * dbval_p, DB_VAL
  *   res(in)    :
  *   domain(in) :
  *   arith(in)  : CBRD-27583: the node, whose converters of its operands into its domain (ARITH_TYPE.conv) give an
- *		  operand that is the value its type; NULL for none
+ *		  operand that is the value its type, and whose kept buffer takes the string; NULL for none
  */
 int
 qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p, tp_domain * domain_p,
-		    DB_TYPE planned, TP_VALUE_CONVERTER result_conv, const ARITH_TYPE * arith)
+		    DB_TYPE planned, TP_VALUE_CONVERTER result_conv, ARITH_TYPE * arith)
 {
   DB_TYPE type1, type2;
   int error = NO_ERROR;
@@ -5266,7 +5297,7 @@ qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_
     case DB_TYPE_VARBIT:
       if (dbval1_p != NULL && dbval2_p != NULL)
 	{
-	  error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p);
+	  error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p, arith != NULL ? &arith->kept : NULL);
 	}
       break;
 
@@ -6004,6 +6035,7 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
   setobj_put_domain (setobj_p, domain_p);
   if (qfile_open_list_scan (list_id_p, &scan_id) != NO_ERROR)
     {
+      set_free (collection_p);
       return ER_FAILED;
     }
 
@@ -6023,15 +6055,13 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
 	  pr_type_p = pr_type_from_id (type);
 	  if (pr_type_p == NULL)
 	    {
-	      qfile_close_scan (thread_p, &scan_id);
-	      return ER_FAILED;
+	      goto error;
 	    }
 
 	  if (qfile_slot_read_column_value (&tuple_record, i, list_id_p->type_list.domp[i], &dbval, true, &is_null) !=
 	      NO_ERROR)
 	    {
-	      qfile_close_scan (thread_p, &scan_id);
-	      return ER_FAILED;
+	      goto error;
 	    }
 
 	  /*
@@ -6052,18 +6082,26 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
 
 	  if (error != NO_ERROR)
 	    {
-	      set_free (collection_p);
-	      pr_clear_value (&dbval);
-	      qfile_close_scan (thread_p, &scan_id);
-	      return ER_FAILED;
+	      goto error;
 	    }
 	}
+    }
+
+  if (scan_code != S_END)
+    {
+      goto error;
     }
 
   qfile_close_scan (thread_p, &scan_id);
   set_make_collection (result_p, collection_p);
 
   return NO_ERROR;
+
+error:
+  pr_clear_value (&dbval);
+  set_free (collection_p);
+  qfile_close_scan (thread_p, &scan_id);
+  return ER_FAILED;
 }
 
 /*
@@ -6481,6 +6519,10 @@ qdata_evaluate_sys_connect_by_path (THREAD_ENTRY * thread_p, void *xasl_p, regu_
 	  for (i = 0, valp = xptr->val_list->valp; valp && i < xptr->val_list->val_cnt; i++, valp = valp->next)
 	    {
 	      save_values[i] = db_value_copy (valp->val);
+	      if (save_values[i] == NULL && valp->val != NULL)
+		{
+		  goto error;
+		}
 	    }
 	}
     }
@@ -6688,6 +6730,7 @@ qdata_evaluate_sys_connect_by_path (THREAD_ENTRY * thread_p, void *xasl_p, regu_
 error:
   qfile_close_scan (thread_p, &s_id);
 
+error2:
   if (save_values)
     {
       for (i = 0; i < xptr->val_list->val_cnt; i++)
@@ -6700,10 +6743,10 @@ error:
       db_private_free_and_init (thread_p, save_values);
     }
 
-error2:
   if (result_path)
     {
       db_private_free_and_init (thread_p, result_path);
+      db_make_null (result_p);	/* it may name the path */
       result_p->need_clear = false;
     }
 
@@ -7668,6 +7711,10 @@ qdata_convert_operands_to_value_and_call (THREAD_ENTRY * thread_p, FUNCTION_TYPE
     }
 
   args = (DB_VALUE **) db_private_alloc (thread_p, sizeof (DB_VALUE *) * no_args);
+  if (args == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   operand = function_p->operand;
   while (operand != NULL)

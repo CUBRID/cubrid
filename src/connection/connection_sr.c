@@ -1381,6 +1381,60 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
 }
 
 /*
+ * css_shutdown_conn_for_rtmem_limit() - shutdown the connection still bound to the killed session
+ *                                       (or to a sessionless tran_index fallback) under the active conn lock
+ */
+int
+css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index,
+				   int wait_time)
+{
+  CSS_CONN_ENTRY *conn = NULL;
+  int error = ER_FAILED;
+  int r;
+
+  if (session_id == DB_EMPTY_SESSION && fallback_tran_index <= 0)
+    {
+      return ER_FAILED;
+    }
+
+  if (css_Active_conn_anchor != NULL)
+    {
+      START_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+
+      for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
+	{
+	  bool matched = (session_id != DB_EMPTY_SESSION)
+	    ? (conn->session_id == session_id)
+	    : (conn->get_tran_index () == fallback_tran_index && conn->session_id == DB_EMPTY_SESSION);
+	  if (matched)
+	    {
+	      if (conn->status == CONN_OPEN)
+		{
+		  /* Interrupt before shutdown while holding the conn anchor lock so a reused tran_index is never hit. */
+		  int ti = conn->get_tran_index ();
+		  if (ti > 0 && ti != LOG_SYSTEM_TRAN_INDEX)
+		    {
+		      logtb_set_tran_index_interrupt (thread_p, ti, true);
+		    }
+		  conn->status = CONN_CLOSING;
+
+		  css_request_shutdown_conn (conn,
+					     static_cast < uint8_t >
+					     (cubconn::connection::ignore_level::DONT_IGNORE), false, wait_time);
+
+		  error = NO_ERROR;
+		}
+	      break;
+	    }
+	}
+
+      END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+    }
+
+  return error;
+}
+
+/*
  * css_get_request_id() - return the next valid request id
  *   return: request id
  *   conn(in): connection entry
