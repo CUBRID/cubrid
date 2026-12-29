@@ -1623,3 +1623,41 @@ scan_check_parallel_scan_possible (XASL_NODE *xasl)
 
   return NO_ERROR;
 }
+
+/* the block writes its rows as its one scan gives them: no join, CONNECT BY, ORDER BY, DISTINCT, GROUP BY or analytic
+ * function */
+static bool
+is_plain_scan_block (const XASL_NODE *xasl)
+{
+  return xasl->type == BUILDLIST_PROC && xasl->scan_ptr == nullptr && xasl->connect_by_ptr == nullptr
+	 && xasl->orderby_list == nullptr && xasl->option != Q_DISTINCT
+	 && xasl->proc.buildlist.groupby_list == nullptr && xasl->proc.buildlist.a_eval_list == nullptr;
+}
+
+/* Keeps the scan of a list serial where the block returns its rows as they are, so that they reach the client in the
+ * order of the list, unless the list surely has none. Call it only for the block whose rows go to the client. */
+extern void
+scan_keep_list_order_for_client (XASL_NODE *xasl)
+{
+  if (!is_plain_scan_block (xasl) || xasl->spec_list->type != TARGET_LIST)
+    {
+      return;
+    }
+
+  /* a merge join gives its rows in the order of the join key, not in the order of a view it reads */
+  const XASL_NODE *src = xasl->spec_list->s.list_node.xasl_node;
+  if (src->type == MERGELIST_PROC)
+    {
+      return;
+    }
+
+  /* rows of one heap that nothing sorts or numbers: an ORDER BY dropped for an index or a GROUP BY leaves that in the
+   * block */
+  if (is_plain_scan_block (src) && src->instnum_val == nullptr && src->spec_list->type == TARGET_CLASS
+      && src->spec_list->access == ACCESS_METHOD_SEQUENTIAL && src->spec_list->next == nullptr)
+    {
+      return;
+    }
+
+  ACCESS_SPEC_SET_FLAG (xasl->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+}

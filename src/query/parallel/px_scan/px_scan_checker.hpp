@@ -24,5 +24,6 @@
 #include "xasl.h"
 
 extern "C" int scan_check_parallel_scan_possible (XASL_NODE *xasl);
+extern "C" void scan_keep_list_order_for_client (XASL_NODE *xasl);
 
 #endif /*_PX_SCAN_CHECKER_HPP_ */
