@@ -2260,6 +2260,7 @@ $set 9 MSGCAT_SET_PARSER_RUNTIME
 81 '%1$s' is an 'auto_increment' object, which is not allowed to be altered as a serial.
 82 Invalid JSON: '%1$s'.
 83 Vclass %1$s is not updatable. Please check if any of its related classes are marked as REUSE_OID.
+84 Column %1$s cannot be updated: it is an expression of a view that is not merged into the statement (e.g. a view with LIMIT or ROWNUM).
 
 $set 11 MSGCAT_SET_AUTHORIZATION
 1 *** invalid cache ***

@@ -2912,8 +2912,9 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
       break;
 
     case PT_MERGE:
+      /* the conditions of a MERGE are not looked at: its target is never the only spec (see is_only_spec below) */
       statement_spec = mainquery->info.merge.into;
-      pred = mainquery->info.merge.insert.search_cond;
+      pred = NULL;
       select_list = NULL;
       break;
 
@@ -2963,9 +2964,12 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   /* determine if class_spec is the only spec in the statement */
   is_rownum_only = mq_is_rownum_only_predicate (parser, statement_spec, mainquery, order_by, subquery, class_);
   /* A predicate folded to TRUE, e.g. 'WHERE 1=1', is a no-op. Do not count it as a real predicate here, otherwise it
-   * blocks the merging of a view which would be merged without it. */
+   * blocks the merging of a view which would be merged without it.
+   * The target of a MERGE is alone in its spec list, but it is joined with the USING clause, whatever clauses the
+   * statement has. Merged, ROWNUM or LIMIT of the view would number the joined rows, not the rows of the view. */
   is_only_spec =
-    ((statement_spec->next == NULL && (pt_true_search_condition (parser, pred) || is_rownum_only)
+    ((mainquery->node_type != PT_MERGE && statement_spec->next == NULL
+      && (pt_true_search_condition (parser, pred) || is_rownum_only)
       && (subquery->info.query.order_by == NULL || order_by == NULL)) ? true : false);
 
   /* check if orderby_for set to PT_EXPR_INFO_ROWNUM_ONLY */
@@ -3758,26 +3762,30 @@ mq_change_name_spec_id (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg,
 }
 
 /*
- * mq_keep_check_option_of_derived_vclass () - keep the check option of a view which an UPDATE reads as a derived
- *                                             table
+ * mq_keep_check_option_of_derived_vclass () - keep the check option of a view which an UPDATE or a MERGE reads as
+ *                                             a derived table
  *   return: NO_ERROR or error code
  *   parser(in): parser context
- *   statement(in/out): UPDATE statement
+ *   statement(in/out): UPDATE or MERGE statement
  *   class_spec(in): spec of the view, rewritten as a derived table and already expanded
  *
  * NOTE:
  *   When the view is not merged, its check option stays in the query of the derived table (check_where), where
- *   nothing evaluates it. An UPDATE evaluates the conditions of info.update.check_where on each object it has
- *   updated through a spec (see init_update_data () and update_object_tuple ()), so the condition is added there
- *   for the derived spec, with its columns read as columns of that spec.
+ *   nothing evaluates it. An UPDATE evaluates the conditions of info.update.check_where, and a MERGE those of
+ *   info.merge.check_where, on each object it has updated through a spec (see init_update_data () and
+ *   update_object_tuple ()), so the condition is added there for the derived spec, with its columns read as columns
+ *   of that spec.
  */
 static int
 mq_keep_check_option_of_derived_vclass (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_spec)
 {
-  PT_NODE *derived_table, *inner_spec, *check_part, *cw;
+  PT_NODE *derived_table, *inner_spec, *check_part, *cw, **check_where;
   PT_RESOLVE_METHOD_NAME_INFO info;
 
-  assert (statement->node_type == PT_UPDATE);
+  assert (statement->node_type == PT_UPDATE || statement->node_type == PT_MERGE);
+
+  check_where =
+    (statement->node_type == PT_MERGE) ? &statement->info.merge.check_where : &statement->info.update.check_where;
 
   derived_table = class_spec->info.spec.derived_table;
   if (derived_table == NULL || !PT_IS_SELECT (derived_table) || derived_table->info.query.q.select.check_where == NULL)
@@ -3802,7 +3810,7 @@ mq_keep_check_option_of_derived_vclass (PARSER_CONTEXT * parser, PT_NODE * state
   info.new_id = class_spec->info.spec.id;
   check_part = parser_walk_tree (parser, check_part, mq_change_name_spec_id, &info, NULL, NULL);
 
-  for (cw = statement->info.update.check_where; cw != NULL; cw = cw->next)
+  for (cw = *check_where; cw != NULL; cw = cw->next)
     {
       if (cw->info.check_option.spec_id == class_spec->info.spec.id)
 	{
@@ -3818,7 +3826,7 @@ mq_keep_check_option_of_derived_vclass (PARSER_CONTEXT * parser, PT_NODE * state
 	  return ER_FAILED;
 	}
       cw->info.check_option.spec_id = class_spec->info.spec.id;
-      statement->info.update.check_where = parser_append_node (cw, statement->info.update.check_where);
+      *check_where = parser_append_node (cw, *check_where);
     }
 
   cw->info.check_option.expr = parser_append_node (check_part, cw->info.check_option.expr);
@@ -3991,7 +3999,7 @@ mq_substitute_subquery_in_statement (PARSER_CONTEXT * parser, PT_NODE * statemen
 	      goto exit_on_error;
 	    }
 
-	  if (tmp_result->node_type == PT_UPDATE
+	  if ((tmp_result->node_type == PT_UPDATE || tmp_result->node_type == PT_MERGE)
 	      && mq_keep_check_option_of_derived_vclass (parser, tmp_result, class_spec) != NO_ERROR)
 	    {
 	      goto exit_on_error;
@@ -9790,6 +9798,188 @@ mq_check_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
 }
 
 /*
+ * mq_get_derived_column_attribute () - get the attribute a column of a view read as a derived table shows
+ *   return: the attribute, a name in the query of the view or of a view below it; NULL if the column is an expression
+ *   spec(in): spec of the derived table
+ *   name(in): name of a column of the derived table
+ *
+ * NOTE:
+ *   The column is followed down while the views show it as it is. A name of a spec whose query is not a SELECT
+ *   (a UNION ALL view) is returned as it is.
+ */
+static PT_NODE *
+mq_get_derived_column_attribute (PT_NODE * spec, PT_NODE * name)
+{
+  PT_NODE *query, *col, *attr;
+
+  while (spec != NULL && (query = spec->info.spec.derived_table) != NULL && PT_IS_SELECT (query))
+    {
+      for (col = query->info.query.q.select.list, attr = spec->info.spec.as_attr_list; col != NULL && attr != NULL;
+	   col = col->next, attr = attr->next)
+	{
+	  if (attr->node_type == PT_NAME
+	      && intl_identifier_casecmp (attr->info.name.original, name->info.name.original) == 0)
+	    {
+	      break;
+	    }
+	}
+      if (col == NULL || attr == NULL)
+	{
+	  /* not known here; pt_process_spec_for_update () reports it */
+	  return name;
+	}
+      if (col->node_type != PT_NAME)
+	{
+	  return NULL;
+	}
+
+      name = col;
+      for (spec = query->info.query.q.select.from; spec != NULL && spec->info.spec.id != name->info.name.spec_id;
+	   spec = spec->next)
+	{
+	  ;
+	}
+    }
+
+  return name;
+}
+
+/*
+ * mq_check_derived_assignments () - refuse an assignment to a computed column of a view read as a derived table
+ *   return: NO_ERROR, or ER_FAILED with the error in the parser
+ *   parser(in): parser context
+ *   statement(in): UPDATE or MERGE statement, its views translated
+ *   assignments(in): its assignments
+ *
+ * NOTE:
+ *   A view merged into the statement inverts an assignment to its computed column (mq_class_lambda ()). A view which
+ *   is not merged (LIMIT, ROWNUM, ...) is read as a derived table, and its computed column is not updatable, whether
+ *   it could be inverted or not. A column the view shows as it is can be assigned: pt_mark_spec_list_for_update ()
+ *   follows it down to its attribute.
+ */
+static int
+mq_check_derived_assignments (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * assignments)
+{
+  PT_ASSIGNMENTS_HELPER ea;
+  PT_NODE *spec;
+
+  pt_init_assignments_helper (parser, &ea, assignments);
+  while (pt_get_next_assignment (&ea) != NULL)
+    {
+      if (ea.lhs->node_type != PT_NAME)
+	{
+	  continue;
+	}
+
+      spec = pt_find_spec_in_statement (parser, statement, ea.lhs);
+      if (spec != NULL && PT_SPEC_IS_DERIVED (spec) && !(spec->info.spec.flag & PT_SPEC_FLAG_CONTAINS_OID)
+	  && mq_get_derived_column_attribute (spec, ea.lhs) == NULL)
+	{
+	  PT_ERRORmf (parser, ea.lhs, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_DERIVED_VCLASS_COLUMN_NOT_UPDATABLE,
+		      pt_short_print (parser, ea.lhs));
+	  return ER_FAILED;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * mq_assign_derived_column_node () - put the assigned values in place of the columns of the target of a MERGE that
+ *                                    show the assigned attributes
+ *   return: node, or a copy of the value
+ *   parser(in): parser context
+ *   node(in):
+ *   void_arg(in): MERGE statement
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_assign_derived_column_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk)
+{
+  PT_NODE *statement = (PT_NODE *) void_arg;
+  PT_NODE *spec = statement->info.merge.into;
+  PT_ASSIGNMENTS_HELPER ea;
+  PT_NODE *attr, *lhs_attr, *value;
+
+  if (node->node_type != PT_NAME || node->info.name.spec_id != spec->info.spec.id
+      || (attr = mq_get_derived_column_attribute (spec, node)) == NULL)
+    {
+      return node;
+    }
+
+  pt_init_assignments_helper (parser, &ea, statement->info.merge.update.assignment);
+  while (pt_get_next_assignment (&ea) != NULL)
+    {
+      lhs_attr = mq_get_derived_column_attribute (spec, ea.lhs);
+      if (lhs_attr == NULL || lhs_attr->info.name.spec_id != attr->info.name.spec_id
+	  || intl_identifier_casecmp (lhs_attr->info.name.original, attr->info.name.original) != 0)
+	{
+	  continue;
+	}
+
+      value = parser_copy_tree (parser, ea.rhs);
+      if (value == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "parser_copy_tree");
+	  return node;
+	}
+      if (value->node_type == PT_EXPR)
+	{
+	  value->info.expr.paren_type = 1;
+	}
+      value->next = node->next;
+      value->or_next = node->or_next;
+      node->next = node->or_next = NULL;
+      parser_free_tree (parser, node);
+      return value;
+    }
+
+  return node;
+}
+
+/*
+ * mq_check_merge_derived_target () - check the UPDATE clause of a MERGE into a view read as a derived table
+ *   return: NO_ERROR, or ER_FAILED with the error in the parser
+ *   parser(in): parser context
+ *   statement(in/out): MERGE statement, its target rewritten as a derived table
+ *
+ * NOTE:
+ *   An assignment to a computed column of the view is refused (mq_check_derived_assignments ()). The DELETE condition
+ *   sees the values after the update, as in a view that is merged:
+ *     create view v (id, amount) as select id, n from t limit 1;
+ *     merge into v using ... when matched then update set amount = 100 delete where amount = 100;
+ *   pt_mark_spec_list_for_update () names the assigned columns by their attributes afterwards, so the assigned values
+ *   are put in the DELETE condition here and not in pt_to_merge_update_query (). A column that shows an assigned
+ *   attribute under another name gets the value too.
+ */
+static int
+mq_check_merge_derived_target (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *spec = statement->info.merge.into;
+
+  if (!PT_SPEC_IS_DERIVED (spec) || !PT_IS_SELECT (spec->info.spec.derived_table)
+      || (spec->info.spec.flag & PT_SPEC_FLAG_CONTAINS_OID))
+    {
+      return NO_ERROR;
+    }
+
+  if (mq_check_derived_assignments (parser, statement, statement->info.merge.update.assignment) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  if (statement->info.merge.update.has_delete)
+    {
+      statement->info.merge.update.del_search_cond =
+	parser_walk_tree (parser, statement->info.merge.update.del_search_cond, NULL, NULL,
+			  mq_assign_derived_column_node, statement);
+      statement->info.merge.flags |= PT_MERGE_INFO_DELETE_COND_ASSIGNED;
+    }
+
+  return pt_has_error (parser) ? ER_FAILED : NO_ERROR;
+}
+
+/*
  * mq_translate_merge() - leaf expansion or vclass/view expansion for merge
  *   return:
  *   parser(in):
@@ -9846,6 +10036,11 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
     {
       if (merge_statement->info.merge.update.assignment)
 	{
+	  if (!pt_has_error (parser) && mq_check_merge_derived_target (parser, merge_statement) != NO_ERROR)
+	    {
+	      return NULL;
+	    }
+
 	  /* mark specs again and add oids where necessary */
 	  pt_mark_spec_list_for_update (parser, merge_statement);
 	  if (merge_statement->info.merge.update.has_delete)
