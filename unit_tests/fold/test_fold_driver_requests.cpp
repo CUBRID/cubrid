@@ -189,6 +189,29 @@ TEST_F (FoldDriverRequests, CursorUpdateStaysInTheResult)
     }
 }
 
+// A row that is read through a view is updated as by an UPDATE of the view.
+TEST_F (FoldDriverRequests, RowOfAViewFollowsItsCheckOption)
+{
+  const int UPDATABLE = 0x02, ER_CHECK_OPTION = -495;
+  const auto made = R ().csql ({"-c", "create table vr (a int primary key, b varchar (20)) dont_reuse_oid; "
+				"insert into vr values (1, 'one'), (20, 'other'); "
+				"create view vr_low as select a, b from vr where a < 10 with check option"}, "");
+  ASSERT_EQ (made.status, 0) << made.output;
+  driver d;
+  int h;
+  ASSERT_EQ (d.run ("select a, b from vr_low", &h, UPDATABLE), 1);
+  const auto update = [&d, h] (const std::string &a)
+  {
+    return d.request (CURSOR_UPDATE, arg_int (h) + arg_int (1) + arg_int (1) + arg_byte (2) + arg_str (a)
+		      + arg_int (2) + arg_byte (2) + arg_str ("new"));
+  };
+  EXPECT_EQ (update ("9"), 0) << "the last value inside the view";
+  EXPECT_EQ (update ("10"), ER_CHECK_OPTION);
+  ASSERT_EQ (d.commit (), 0);
+  const auto rows = R ().csql ({"-l", "-c", "select group_concat (cast (a as varchar) || b order by 1) as r from vr"}, "");
+  EXPECT_NE (rows.output.find ("'20other,9new'"), std::string::npos) << rows.output;
+}
+
 TEST_F (FoldDriverRequests, OnlyAnInsertHasGeneratedKeys)
 {
   driver d;

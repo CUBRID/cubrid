@@ -146,6 +146,9 @@ fold_binary(test_fold_csql_session)
 fold_item(test_fold_csql_admin_write_on_standby test_fold_csql_session 60 "FoldCsqlSession.AdminWritesOnStandby")
 fold_item(test_fold_csql_sensitivity_label test_fold_csql_session 60 "FoldCsqlSession.SensitivityLabelGrade*")
 fold_item(test_fold_csql_schema_undo test_fold_csql_session 60 "FoldCsqlSession.PreparedStatementAcrossSchemaUndo")
+fold_item(test_fold_csql_long_names test_fold_csql_session 60 "FoldCsqlSession.NamesOfTheLargestLength")
+fold_item(test_fold_csql_info_dba test_fold_csql_session 60 "FoldCsqlSession.InfoOfOtherSessionsIsForTheDbaGroup")
+fold_item(test_fold_csql_deferred_trigger test_fold_csql_session 60 "FoldCsqlSession.DeferredTriggerRunsAtEachOptimizationLevel")
 
 # The thin csql (local socket and database@host through a broker): test_fold_thin_csql.cpp
 fold_binary(test_fold_thin_csql)

@@ -78,6 +78,70 @@ TEST (FoldCsqlSession, PreparedStatementAcrossSchemaUndo)
   EXPECT_EQ (r.output.find ("ERROR"), std::string::npos) << r.output;
 }
 
+// A name of the largest length works, and one more gives an error: an alias in the text of a plan, a partition, a
+// trigger on a column.
+TEST (FoldCsqlSession, NamesOfTheLargestLength)
+{
+  const auto &env = server_environment::instance ();
+  const std::string alias (254, 'x'), table (120, 't'), column (254, 'c');
+  const auto plan = env.csql ({}, ";plan simple\nselect count (*) from db_class [" + alias + "], db_class b where ["
+			      + alias + "].class_name = b.class_name and b.class_name = 'dual';\n");
+  EXPECT_EQ (plan.status, 0) << plan.output;
+  EXPECT_NE (plan.output.find (alias), std::string::npos) << plan.output;
+  EXPECT_EQ (matching_lines (plan.output, " *1 *").size (), 1u) << plan.output;
+
+  // "dba.", the table, "__p__" and the partition take 222 bytes together
+  const std::string partition (222 - 4 - table.size () - 5, 'p');
+  const auto create = [&table] (const std::string &name)
+  {
+    return "create table " + table + " (a int) partition by range (a) (partition " + name
+	   + " values less than (10), partition q values less than (20));";
+  };
+  const auto parts = env.csql ({"-c", create (partition) + " insert into " + table + " values (1), (11); alter table "
+				+ table + " reorganize partition " + partition + " into (partition r values less than (5), partition "
+				+ partition + " values less than (10)); alter table " + table + " drop partition " + partition
+				+ "; select count (*) from " + table + "; drop table " + table}, "");
+  EXPECT_EQ (parts.output.find ("ERROR"), std::string::npos) << parts.output;
+  const auto longer = env.csql ({"-c", create (partition + "p")}, "");
+  EXPECT_NE (longer.output.find ("must be less than 223"), std::string::npos) << longer.output;
+
+  const auto trigger = env.csql ({"-c", "create table lt (" + column + " int); create trigger lt_t before update on lt ("
+				  + column + ") execute print 'changed'"}, "");
+  EXPECT_EQ (trigger.status, 0) << trigger.output;
+  const auto shown = env.csql ({}, ";trigger lt_t\n");
+  EXPECT_NE (shown.output.find ("(" + column + ")"), std::string::npos) << shown.output;
+}
+
+// The locks, the plans and the transactions of every user are for the DBA group.
+TEST (FoldCsqlSession, InfoOfOtherSessionsIsForTheDbaGroup)
+{
+  const auto &env = server_environment::instance ();
+  for (const char *what :
+       {"lock", "plan", "trantable"
+       })
+    {
+      const auto refused = env.run ({"csql", "-u", "public", env.db}, std::string (";info ") + what + "\n");
+      EXPECT_NE (refused.output.find ("DBA"), std::string::npos) << what << ": " << refused.output;
+      const auto shown = env.csql ({}, std::string (";info ") + what + "\n");
+      EXPECT_EQ (shown.output.find ("ERROR"), std::string::npos) << what << ": " << shown.output;
+    }
+}
+
+// The conditions and actions of a trigger run also when the session only shows plans at the commit.
+TEST (FoldCsqlSession, DeferredTriggerRunsAtEachOptimizationLevel)
+{
+  const auto &env = server_environment::instance ();
+  const auto made = env.csql ({"-c", "create table dt (a int); create table dt_max (m int); insert into dt_max values (100); "
+			       "create trigger dt_check deferred insert on dt if (select m from dt_max) < obj.a "
+			       "execute invalidate transaction"}, "");
+  ASSERT_EQ (made.status, 0) << made.output;
+  const auto written = env.csql ({"--no-auto-commit"},
+				 "insert into dt values (999);\nset optimization level 2;\ncommit;\n");
+  EXPECT_NE (written.output.find ("dt_check"), std::string::npos) << written.output;
+  const auto rows = env.csql ({"-c", "select count (*) from dt"}, "");
+  EXPECT_EQ (matching_lines (rows.output, " *0 *").size (), 1u) << rows.output;
+}
+
 int
 main (int argc, char **argv)
 {
