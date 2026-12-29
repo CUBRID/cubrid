@@ -31,6 +31,7 @@
 #endif // SERVER_MODE
 
 #include <cstring>
+#include <new>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -201,7 +202,20 @@ namespace cuberr
       }
     clear_message_area ();
 
-    msg_area = new char[new_size];
+    char *new_area = NULL;
+    try
+      {
+	new_area = new char[new_size];
+      }
+    catch (const std::bad_alloc &)
+      {
+	// the operator new of the server returns NULL instead
+      }
+    if (new_area == NULL)
+      {
+	return;
+      }
+    msg_area = new_area;
     msg_area_size = new_size;
 
     ERMSG_LOG ("after_resize", *this);
@@ -210,6 +224,8 @@ namespace cuberr
   context::context (bool automatic_registration, bool logging)
     : m_base_level (m_logging)
     , m_stack ()
+    , m_spare_level (m_logging)
+    , m_spare_depth (0)
     , m_automatic_registration (automatic_registration)
     , m_logging (LOG_ME && logging)
     , m_destroyed (false)
@@ -236,7 +252,11 @@ namespace cuberr
   er_message &
   context::get_current_error_level (void)
   {
-    if (m_stack.empty ())
+    if (m_spare_depth > 0)
+      {
+	return m_spare_level;
+      }
+    else if (m_stack.empty ())
       {
 	return m_base_level;
       }
@@ -259,7 +279,7 @@ namespace cuberr
 #if defined (SERVER_MODE)
     // safe-guard that stacks are not "leaked"
     // ignore it for client (this is too late anyway)
-    assert (m_stack.empty ());
+    assert (!has_error_stack ());
 #endif // SERVER_MODE
 
     clear_all_levels ();
@@ -277,12 +297,31 @@ namespace cuberr
   void
   context::push_error_stack (void)
   {
-    m_stack.emplace (m_logging);
+    if (m_spare_depth == 0)
+      {
+	try
+	  {
+	    m_stack.emplace (m_logging);
+	    return;
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    // use the spare level
+	  }
+      }
+    m_spare_depth++;
+    m_spare_level.clear_error ();
   }
 
   void
   context::pop_error_stack (er_message &popped)
   {
+    if (m_spare_depth > 0)
+      {
+	popped.swap (m_spare_level);
+	m_spare_depth--;
+	return;
+      }
     if (m_stack.empty ())
       {
 	assert (false);
@@ -304,7 +343,7 @@ namespace cuberr
   bool
   context::has_error_stack (void)
   {
-    return !m_stack.empty ();
+    return m_spare_depth > 0 || !m_stack.empty ();
   }
 
   const bool &
@@ -326,6 +365,9 @@ namespace cuberr
   {
     // clear stack by swapping; I hope this works
     std::stack<er_message> ().swap (m_stack);
+    m_spare_level.clear_error ();
+    m_spare_level.clear_message_area ();
+    m_spare_depth = 0;
   }
 
   cuberr::context &

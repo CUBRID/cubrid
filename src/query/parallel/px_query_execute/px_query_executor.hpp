@@ -28,6 +28,7 @@
 #include "px_thread_safe_queue.hpp"
 #include "px_query_job.hpp"
 #include "px_interrupt.hpp"
+#include "runtime_memory.h"
 
 //forward definition
 struct xasl_state;
@@ -48,6 +49,7 @@ namespace parallel_query_execute
       ~query_executor();
       bool add_job (THREAD_ENTRY *thread_p, xasl_node *xasl, xasl_state *xasl_state);
       int run_jobs (THREAD_ENTRY *thread_p);
+      void end_jobs_on_error (THREAD_ENTRY *thread_p);
       /* the threads that could run this executor's jobs: its own alone when it ran after the root's workers stopped */
       inline int get_executed_parallelism() const
       {
@@ -64,6 +66,7 @@ namespace parallel_query_execute
     private:
       /* from parent */
       THREAD_ENTRY *m_root_thread_p;
+      rtmem_query_account_t *m_rtmem_account;
       worker_manager *m_worker_manager_p;
       queue *m_job_execution_queue;
       wake_event *m_wake_event_p;
