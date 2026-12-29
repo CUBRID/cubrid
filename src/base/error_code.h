@@ -26,7 +26,7 @@
  * files are updated with matching error strings. See message_catalog.c for
  * details.
  * ER_LAST_ERROR must also be updated.
- * In case of common,  
+ * In case of common,
  * cci repository source (src/cci/base_error_code.h) must be updated,
  * becuase CCI source and Engine source have been separated.
  */
@@ -1755,7 +1755,6 @@
 #define ER_AU_LOGIN_DISABLED                        -1369
 
 #define ER_AUTO_INCREMENT_SINGLE_COL_ONLY           -1370
-
 #define ER_SM_ATT_AT_LEAST_ONE_VISIBLE              -1371
 
 #define ER_METHOD_CALLBACK                          -1372
@@ -1814,7 +1813,7 @@
 
 #define ER_LDR_CORRUPTED_BINARY_RECORD              -1403
 
-#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404
+#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404	/* not used */
 
 #define ER_SP_TCL_DDL_IN_QUERY                      -1405
 #define ER_SP_TCL_DDL_IN_TRIGGER                    -1406
@@ -1842,7 +1841,7 @@
 #define ER_LOG_RESTORE_INCOMPLETE                   -1423
 #define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
 #define ER_VACUUM_OOS_RECLAIM_DEFERRED              -1425
-#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426
+#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426	/* not used */
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
 
@@ -1874,12 +1873,36 @@
 #define ER_LOG_2PC_DECISION_IN_FLIGHT               -1450
 #define ER_LOG_2PC_FORGOTTEN                        -1451
 #define ER_LOG_2PC_BRANCH_IN_USE                    -1452
+#define ER_LOG_2PC_FORGET_AMBIGUOUS                 -1453
+#define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1454
 
-#define ER_SESSION_MEMORY_HARD_LIMIT                -1453
-#define ER_SERVER_MEMORY_LIMIT                      -1454
-#define ER_CRASH_BLOCKED_STATEMENT                  -1455
+#define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1455
+#define ER_RUNTIME_MEMORY_LIMIT_NOT_FIT             -1456
 
-#define ER_LAST_ERROR                               -1456
+#define ER_PKG_ALREADY_EXIST                        -1457
+#define ER_PKG_BODY_ALREADY_EXIST                   -1458
+#define ER_PKG_NOT_EXIST                            -1459
+#define ER_PKG_BODY_NOT_EXIST                       -1460
+#define ER_PKG_COMPILE_ERROR                        -1461
+#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1462
+#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1463
+#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1464
+#define ER_PKG_DUPLICATE_NAME                       -1465
+
+#define ER_SP_NOT_EXIST_2                           -1466
+
+#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1467
+#define ER_SP_AMBIGUOUS_NAME                        -1468
+#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1469
+#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1470
+
+#define ER_SP_EXECUTE_AUTH_FAILURE                  -1471
+
+#define ER_SESSION_MEMORY_HARD_LIMIT                -1472
+#define ER_SERVER_MEMORY_LIMIT                      -1473
+#define ER_CRASH_BLOCKED_STATEMENT                  -1474
+
+#define ER_LAST_ERROR                               -1475
 
 /*
  * CAUTION!
@@ -1888,7 +1911,7 @@
  * files are updated with matching error strings. See message_catalog.c for
  * details.
  * ER_LAST_ERROR must also be updated.
- * In case of common,  
+ * In case of common,
  * cci repository source (src/cci/base_error_code.h) must be updated,
  * becuase CCI source and Engine source have been separated.
  */

@@ -125,6 +125,7 @@ static MOP obj_find_object_by_cons_and_key (MOP classop, SM_CLASS_CONSTRAINT * c
 
 static int find_attribute (SM_CLASS ** classp, SM_ATTRIBUTE ** attp, MOP op, const char *name, int for_write);
 static int find_shared_attribute (SM_CLASS ** classp, SM_ATTRIBUTE ** attp, MOP op, const char *name, int for_write);
+static MOP obj_create_internal (MOP classop, bool use_defaults);
 static int assign_null_value (MOP op, SM_ATTRIBUTE * att, char *mem);
 static int assign_set_value (MOP op, SM_ATTRIBUTE * att, char *mem, SETREF * setref);
 
@@ -755,7 +756,7 @@ obj_assign_value (MOP op, SM_ATTRIBUTE * att, char *mem, DB_VALUE * value)
 	      else
 		{
 		  pr_clear_value (&att->default_value.value);
-		  pr_clone_value (value, &att->default_value.value);
+		  error = pr_clone_value (value, &att->default_value.value);
 		}
 	    }
 	}
@@ -1986,6 +1987,34 @@ obj_alloc (SM_CLASS * class_, int bound_bit_status)
 MOP
 obj_create (MOP classop)
 {
+  return obj_create_internal (classop, true);
+}
+
+
+/*
+ * obj_create_without_defaults - Creates a new instance of a class whose
+ *				  unassigned attributes stay NULL.
+ *    return: new object
+ *    classop(in): class pointer
+ */
+
+MOP
+obj_create_without_defaults (MOP classop)
+{
+  return obj_create_internal (classop, false);
+}
+
+
+/*
+ * obj_create_internal -
+ *    return: new object
+ *    classop(in): class or instance pointer
+ *    use_defaults(in): populate unassigned attributes with their DEFAULT
+ */
+
+static MOP
+obj_create_internal (MOP classop, bool use_defaults)
+{
   OBJ_TEMPLATE *obj_template;
   MOP new_mop;
 
@@ -1994,6 +2023,8 @@ obj_create (MOP classop)
   obj_template = obt_def_object (classop, false);
   if (obj_template != NULL)
     {
+      obj_template->no_default_values = !use_defaults;
+
       /* remember to disable the NON NULL integrity constraint checking */
       if (obt_update_internal (obj_template, &new_mop, 0))
 	{
@@ -2139,6 +2170,32 @@ obj_free_memory (SM_CLASS * class_, MOBJ obj)
     }
 
   db_ws_free (obj);
+}
+
+/*
+ * obj_detach_memory - What obj_free_memory () does outside the memory of an instance, for one that is freed later: a
+ *                     handle of a set that was given out reads the object again
+ *    return: none
+ *    class(in): class structure
+ *    obj(in): instance memory
+ */
+void
+obj_detach_memory (SM_CLASS * class_, MOBJ obj)
+{
+  SM_ATTRIBUTE *att;
+  SETOBJ *set;
+
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (TP_IS_SET_TYPE (TP_DOMAIN_TYPE (att->domain)))
+	{
+	  set = *(SETOBJ **) (((char *) obj) + att->offset);
+	  if (set != NULL)
+	    {
+	      setobj_release_references (set);
+	    }
+	}
+    }
 }
 
 /*
@@ -2815,6 +2872,11 @@ check_args (SM_METHOD * method, ARGSTATE * state)
 		    case DOMAIN_OVERFLOW:
 		    case DOMAIN_INCOMPATIBLE:
 		    default:
+		      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+			{
+			  error = ER_OUT_OF_VIRTUAL_MEMORY;
+			  break;
+			}
 		      error = ER_OBJ_ARGUMENT_DOMAIN_CONFLICT;
 		      tp_domain_name (arg->domain, domain1, MAX_DOMAIN_NAME);
 		      tp_value_domain_name (state->values[i], domain2, MAX_DOMAIN_NAME);

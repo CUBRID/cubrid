@@ -92,6 +92,7 @@
 
 /* Creation and deletion */
 extern MOP obj_create (MOP classop);
+extern MOP obj_create_without_defaults (MOP classop);
 extern MOP obj_create_by_name (const char *name);
 extern MOP obj_copy (MOP op);
 extern int obj_delete (MOP op);
@@ -152,6 +153,7 @@ extern MOP obj_desc_find_unique (MOP op, SM_DESCRIPTOR * desc, DB_VALUE * value,
 
 /* called by Workspace */
 extern void obj_free_memory (SM_CLASS * class_, MOBJ obj);
+extern void obj_detach_memory (SM_CLASS * class_, MOBJ obj);
 
 /* attribute locator for set handler */
 extern int obj_locate_attribute (MOP op, int attid, int for_write, char **memp, SM_ATTRIBUTE ** attp);

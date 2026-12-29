@@ -40,6 +40,9 @@
 #include <cassert>
 #include <cstdio>
 #include <vector>
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_origin.hpp"
+#endif
 
 // forward definitions
 class string_buffer;
@@ -302,6 +305,13 @@ extern int pr_value_mem_size (const DB_VALUE * value);
 extern DB_VALUE *pr_make_value (void);
 extern DB_VALUE *pr_copy_value (DB_VALUE * var);
 extern int pr_clone_value (const DB_VALUE * src, DB_VALUE * dest);
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* a leak names the caller of these, not the place inside that took the memory */
+#define pr_copy_value(var) (RESTRACK_HERE ("copy of " #var), pr_copy_value (var))
+#define pr_make_value() (RESTRACK_HERE ("value container"), pr_make_value ())
+#define pr_clone_value(src, dest) (RESTRACK_HERE ("copy of " #src), pr_clone_value (src, dest))
+#endif /* SERVER_MODE && !NDEBUG */
+
 extern int pr_clear_value (DB_VALUE * var);
 extern void pr_clear_value_array (DB_VALUE * values, int count);
 /* *INDENT-OFF* */
@@ -335,6 +345,7 @@ extern int pr_midxkey_add_elements (DB_VALUE * keyval, DB_VALUE * dbvals, int nu
 
 extern int pr_index_writeval_disk_size (DB_VALUE * value);
 extern int pr_data_writeval_disk_size (DB_VALUE * value);
+extern bool pr_peek_compressed_string (char *disk, DB_VALUE * value, const struct tp_domain *domain);
 extern void pr_data_writeval (struct or_buf *buf, DB_VALUE * value);
 extern int pr_numeric_declared_size (const struct tp_domain *domain);
 extern int pr_numeric_writeval_sized (struct or_buf *buf, DB_VALUE * value, int disk_size);

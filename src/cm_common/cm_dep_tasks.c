@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <float.h>
 
 #include <sys/socket.h>
 #include <sys/un.h>

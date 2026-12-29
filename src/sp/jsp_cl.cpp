@@ -65,12 +65,23 @@
 #include "authenticate_access_auth.hpp"
 #include "pl_signature.hpp"
 #include "oid.h"
+#include "intl_support.h"
 #include "string_buffer.hpp"
 #include "db_value_printer.hpp"
 #include "execute_statement.h"
+#include "execute_schema.h"
+#include "base64.h"
 #include "sp_context_rules.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#define PT_NODE_PKG_COMMENT(node) \
+  (((node)->info.pkg.comment == NULL) ? "" : \
+   (char *) (node)->info.pkg.comment->info.value.data_value.str->bytes)
+
+#define PT_NODE_PKG_NAME(node) \
+  (((node)->info.pkg.name == NULL) ? "" : \
+   (node)->info.pkg.name->info.name.original)
 
 #define PT_NODE_SP_NAME(node) \
   (((node)->info.sp.name == NULL) ? "" : \
@@ -139,6 +150,7 @@ static SP_DIRECTIVE_ENUM jsp_map_pt_to_sp_authid (PT_MISC_TYPE pt_authid);
 static SP_DIRECTIVE_ENUM jsp_map_pt_to_sp_dtrm_type (PT_MISC_TYPE pt_dtrm_type, SP_DIRECTIVE_ENUM directive);
 
 static char *jsp_check_stored_procedure_name (const char *str);
+static char *jsp_user_specified_name (const char *str);
 static int jsp_check_overflow_args (PARSER_CONTEXT *parser, PT_NODE *node, int num_params, int num_args);
 static int jsp_check_out_param_in_query (PARSER_CONTEXT *parser, PT_NODE *node, int arg_mode);
 static int jsp_check_param_type_supported  (DB_TYPE type, int mode);
@@ -146,20 +158,101 @@ static int jsp_check_param_type_supported  (DB_TYPE type, int mode);
 static int jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement,
     bool is_system_generated);
 static int drop_stored_procedure (const char *name, SP_TYPE_ENUM expected_type, bool allow_system_generated);
-static int replace_stored_procedure (SP_INFO &sp_info);
+static int replace_stored_procedure (MOP *sp_mop_p, SP_INFO &sp_info);
 static int check_stored_procedure_modifiable (const char *name, SP_TYPE_ENUM expected_type, MOP *sp_mop_p,
     MOP *owner_p, bool allow_system_generated, bool is_replace);
 static int drop_stored_procedure_args (MOP sp_mop);
 static int drop_stored_procedure_code (MOP sp_mop);
 
-static int jsp_default_value_string (PARSER_CONTEXT *parser, PT_NODE *node, std::string &out);
-static int check_execute_authorization (const MOP sp_obj, const DB_AUTH au_type);
 static const char *jsp_pl_call_name (PARSER_CONTEXT *parser, PT_NODE *node);
+static void jsp_set_stored_pkg_compile_error (PARSER_CONTEXT *parser, const PLCSQL_COMPILE_RESPONSE &response,
+    const char *part);
 
 extern bool ssl_client;
 
+static MOP
+jsp_find_pkg (const char *unique_name)
+{
+  MOP mop = NULL;
+  DB_VALUE value;
+  int save;
+
+  if (!unique_name || unique_name[0] == '\0')
+    {
+      return NULL;
+    }
+
+  AU_SAVE_AND_DISABLE (save);
+
+  db_make_string (&value, unique_name);
+  mop = db_find_unique (db_find_class (CT_PACKAGE_NAME), PKG_ATTR_UNIQUE_NAME, &value);
+
+  if (er_errid () == ER_OBJ_OBJECT_NOT_FOUND)
+    {
+      er_clear ();
+      AU_RESTORE (save);
+      return NULL;
+    }
+
+  AU_RESTORE (save);
+
+  return mop;
+}
+
 /*
- * jsp_is_exist_stored_procedure
+ * jsp_is_system_generated_pkg - is the package a system generated one, such as the built-in dbms_output?
+ *   return: error code
+ *   pkg_mop(in): a _db_package object
+ *   is_system(out): the answer
+ */
+int
+jsp_is_system_generated_pkg (MOP pkg_mop, bool *is_system)
+{
+  DB_VALUE flags_val;
+  int save, err;
+
+  *is_system = false;
+
+  AU_SAVE_AND_DISABLE (save);
+  err = db_get (pkg_mop, PKG_ATTR_FLAGS, &flags_val);
+  AU_RESTORE (save);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  *is_system = (db_get_int (&flags_val) & PKG_FLAGS_SYSTEM_GENERATED) != 0;
+  return NO_ERROR;
+}
+
+/*
+ * jsp_is_system_generated_sp - is the routine a system generated one, such as a built-in dbms_output routine?
+ *   return: error code
+ *   sp_mop(in): a _db_stored_procedure object
+ *   is_system(out): the answer
+ */
+int
+jsp_is_system_generated_sp (MOP sp_mop, bool *is_system)
+{
+  DB_VALUE generated_val;
+  int save, err;
+
+  *is_system = false;
+
+  AU_SAVE_AND_DISABLE (save);
+  err = db_get (sp_mop, SP_ATTR_IS_SYSTEM_GENERATED, &generated_val);
+  AU_RESTORE (save);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  *is_system = !DB_IS_NULL (&generated_val) && db_get_int (&generated_val) == 1;
+  return NO_ERROR;
+}
+
+/*
+ * jsp_is_existing_stored_procedure
  *   return: name is exist then return true
  *                         else return false
  *   name(in): find java stored procedure name
@@ -168,24 +261,40 @@ extern bool ssl_client;
  */
 
 int
-jsp_is_exist_stored_procedure (const char *name)
+jsp_is_existing_stored_procedure (const char *name)
 {
-  MOP mop = NULL;
-
-  mop = jsp_find_stored_procedure (name, DB_AUTH_NONE);
-  if (mop == NULL)
+  MOP mop = jsp_find_stored_procedure (name);
+  if (mop == NULL && jsp_is_lookup_failure (er_errid ()))
     {
-      int error = er_errid ();
-
-      /* a lookup that failed does not tell the procedure is missing; leave the error to the caller */
-      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
-	  || error == ER_INTERRUPTED)
-	{
-	  return false;
-	}
+      return false;
     }
   er_clear ();
+  return mop != NULL;
+}
 
+/*
+ * jsp_is_lookup_failure - did a routine or package lookup fail, rather than find nothing?
+ *   return: true for a server down, lock timeout, page timeout or interrupt
+ *   error(in): the error the lookup left
+ *
+ * Note: such a lookup does not tell the object is missing, so its error is left to the caller (CBRD-27549).
+ */
+bool
+jsp_is_lookup_failure (int error)
+{
+  return ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
+	 || error == ER_INTERRUPTED;
+}
+
+int
+jsp_is_existing_package (const char *name)
+{
+  MOP mop = jsp_find_package (name);
+  if (mop == NULL && jsp_is_lookup_failure (er_errid ()))
+    {
+      return false;
+    }
+  er_clear ();
   return mop != NULL;
 }
 
@@ -193,13 +302,12 @@ jsp_is_exist_stored_procedure (const char *name)
  * jsp_find_stored_procedure
  *   return: MOP
  *   name(in): find java stored procedure name
- *   purpose(in): DB_AUTH_NONE or DB_AUTH_SELECT
  *
  * Note:
  */
 
 MOP
-jsp_find_stored_procedure (const char *name, DB_AUTH purpose)
+jsp_find_stored_procedure (const char *name)
 {
   MOP mop = NULL;
   DB_VALUE value;
@@ -215,27 +323,27 @@ jsp_find_stored_procedure (const char *name, DB_AUTH purpose)
 
   checked_name = jsp_check_stored_procedure_name (name);
   db_make_string (&value, checked_name);
-  mop = db_find_unique (db_find_class (SP_CLASS_NAME), SP_ATTR_UNIQUE_NAME, &value);
+  mop = db_find_unique (db_find_class (CT_STORED_PROC_NAME), SP_ATTR_UNIQUE_NAME, &value);
 
   if (er_errid () == ER_OBJ_OBJECT_NOT_FOUND)
     {
       er_clear ();
 
-      /* This is the case when the loaddb utility is executed with the --no-user-specified-name option as the dba user. */
-      if (db_client_type_is_loaddb_compat () /*latest compat client type */ )
+      /* This is the case when the loaddb utility is executed with the --no-user-specified-name option as the dba user.
+       * It looks for routines unloaded from versions under 11.4, which have no package routines
+       * (<user>.<package>.<routine>). */
+      const char *dot = strchr (checked_name, '.');
+      if (db_client_type_is_loaddb_compat () /*latest compat client type */
+	  && (dot == NULL || strchr (dot + 1, '.') == NULL))
 	{
 	  err = jsp_find_sp_of_another_owner (checked_name, &mop);
 	}
       else
 	{
 	  err = ER_SP_NOT_EXIST;
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, err, 1, checked_name);
+	  // checked_name is empty when name cannot be a routine name (e.g. its owner is too long)
+	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, err, 1, checked_name[0] != '\0' ? checked_name : name);
 	}
-    }
-
-  if (mop)
-    {
-      err = check_execute_authorization (mop, purpose);
     }
 
   if (err != NO_ERROR)
@@ -245,6 +353,37 @@ jsp_find_stored_procedure (const char *name, DB_AUTH purpose)
 
   free_and_init (checked_name);
   AU_RESTORE (save);
+
+  return mop;
+}
+
+/*
+ * jsp_find_package
+ *   return: MOP
+ *   name(in): package name (with or without owner prefix)
+ *
+ * Note: normalizes the name (owner prefix + downcase) like jsp_find_stored_procedure,
+ *       then looks up the package object in _db_package.
+ */
+MOP
+jsp_find_package (const char *name)
+{
+  if (!name)
+    {
+      return NULL;
+    }
+
+  char *checked_name = jsp_user_specified_name (name);
+  MOP mop = jsp_find_pkg (checked_name);
+  if (!mop)
+    {
+      if (er_errid() == NO_ERROR)
+	{
+	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_PKG_NOT_EXIST, 1, checked_name);
+	}
+    }
+
+  free_and_init (checked_name);
 
   return mop;
 }
@@ -272,7 +411,7 @@ jsp_find_stored_procedure_code (const char *name)
   AU_SAVE_AND_DISABLE (save);
 
   db_make_string (&value, name);
-  mop = db_find_unique (db_find_class (SP_CODE_CLASS_NAME), SP_CODE_ATTR_NAME, &value);
+  mop = db_find_unique (db_find_class (CT_STORED_PROC_CODE_NAME), SP_CODE_ATTR_NAME, &value);
 
   if (er_errid () == ER_OBJ_OBJECT_NOT_FOUND)
     {
@@ -317,7 +456,7 @@ jsp_find_sp_of_another_owner (const char *name, MOP *return_mop)
 	}
 
       db_make_string (&value, other_class_name);
-      *return_mop = db_find_unique (db_find_class (SP_CLASS_NAME), SP_ATTR_UNIQUE_NAME, &value);
+      *return_mop = db_find_unique (db_find_class (CT_STORED_PROC_NAME), SP_ATTR_UNIQUE_NAME, &value);
       if (er_errid () == ER_OBJ_OBJECT_NOT_FOUND)
 	{
 	  error = ER_SP_NOT_EXIST;
@@ -391,9 +530,15 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
       name = PT_NAME_ORIGINAL (method_name_node);
     }
 
-  MOP mop_p = jsp_find_stored_procedure (name, DB_AUTH_EXECUTE);
+  MOP mop_p = jsp_find_stored_procedure (name);
   if (mop_p == NULL)
     {
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the statement can find memory when it runs, and would run without the check */
+	  PT_ERRORc (parser, node, er_msg ());
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
       /* A missing procedure or EXECUTE privilege is reported when the statement runs. */
       er_clear ();
       return NO_ERROR;
@@ -401,6 +546,13 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 
   int save;
   AU_SAVE_AND_DISABLE (save);
+
+  if (jsp_check_execute_authorization (mop_p) != NO_ERROR)
+    {
+      er_clear ();
+      AU_RESTORE (save);
+      return NO_ERROR;
+    }
 
   /* If the catalog cannot be read, the check is skipped and the statement fails when it runs. */
   int error = NO_ERROR;
@@ -480,7 +632,15 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
   db_value_clear (&args_val);
   if (unreadable)
     {
-      er_clear ();
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  PT_ERRORc (parser, node, er_msg ());
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      else
+	{
+	  er_clear ();
+	}
     }
 
   AU_RESTORE (save);
@@ -488,13 +648,12 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 }
 
 /*
- * jsp_check_param_type_supported
- *
- * Note:
+ * jsp_is_param_type_supported () - whether a stored procedure takes a value of the type as an input argument
+ *   return: true or false
+ *   type(in): the type
  */
-
-static int
-jsp_check_param_type_supported (DB_TYPE type, int mode)
+bool
+jsp_is_param_type_supported (DB_TYPE type)
 {
   switch (type)
     {
@@ -515,9 +674,29 @@ jsp_check_param_type_supported (DB_TYPE type, int mode)
     case DB_TYPE_CHAR:
     case DB_TYPE_BIGINT:
     case DB_TYPE_DATETIME:
-      return NO_ERROR;
-      break;
+      return true;
 
+    default:
+      return false;
+    }
+}
+
+/*
+ * jsp_check_param_type_supported
+ *
+ * Note:
+ */
+
+static int
+jsp_check_param_type_supported (DB_TYPE type, int mode)
+{
+  if (jsp_is_param_type_supported (type))
+    {
+      return NO_ERROR;
+    }
+
+  switch (type)
+    {
     case DB_TYPE_RESULTSET:
       if (mode != SP_MODE_OUT)
 	{
@@ -605,7 +784,7 @@ jsp_get_return_type (const char *name)
 
   AU_SAVE_AND_DISABLE (save);
 
-  mop_p = jsp_find_stored_procedure (name, DB_AUTH_NONE);
+  mop_p = jsp_find_stored_procedure (name);
   if (mop_p == NULL)
     {
       AU_RESTORE (save);
@@ -644,7 +823,7 @@ jsp_get_sp_type (const char *name)
 
   AU_SAVE_AND_DISABLE (save);
 
-  mop_p = jsp_find_stored_procedure (name, DB_AUTH_NONE);
+  mop_p = jsp_find_stored_procedure (name);
   if (mop_p == NULL)
     {
       AU_RESTORE (save);
@@ -688,7 +867,7 @@ jsp_is_sp_parallel_eligible (const char *name)
   AU_SAVE_AND_DISABLE (save);
   er_stack_push ();
 
-  mop_p = jsp_find_stored_procedure (name, DB_AUTH_NONE);
+  mop_p = jsp_find_stored_procedure (name);
   if (mop_p != NULL && db_get (mop_p, SP_ATTR_DIRECTIVE, &directive_val) == NO_ERROR)
     {
       eligible = (db_get_int (&directive_val) & SP_DIRECTIVE_ENUM::SP_DIRECTIVE_PARALLEL_ENABLE) != 0;
@@ -731,7 +910,7 @@ jsp_is_sp_deterministic (PARSER_CONTEXT *parser, PT_NODE *node)
   AU_SAVE_AND_DISABLE (save);
   er_stack_push ();
 
-  mop_p = jsp_find_stored_procedure (name, DB_AUTH_NONE);
+  mop_p = jsp_find_stored_procedure (name);
   if (mop_p != NULL && db_get (mop_p, SP_ATTR_DIRECTIVE, &directive_val) == NO_ERROR)
     {
       deterministic = (db_get_int (&directive_val) & SP_DIRECTIVE_ENUM::SP_DIRECTIVE_DETERMINISTIC) != 0;
@@ -766,8 +945,9 @@ jsp_get_call_params (PARSER_CONTEXT *parser, PT_NODE *node, DB_TYPE &return_type
   AU_SAVE_AND_DISABLE (save);
   er_stack_push ();
 
-  mop_p = jsp_find_stored_procedure (name, DB_AUTH_EXECUTE);
-  if (mop_p == NULL || db_get (mop_p, SP_ATTR_RETURN_TYPE, &value) != NO_ERROR)
+  mop_p = jsp_find_stored_procedure (name);
+  if (mop_p == NULL || jsp_check_execute_authorization (mop_p) != NO_ERROR
+      || db_get (mop_p, SP_ATTR_RETURN_TYPE, &value) != NO_ERROR)
     {
       goto end;
     }
@@ -890,30 +1070,6 @@ jsp_get_owner (MOP mop_p)
 }
 
 char *
-jsp_get_name (MOP mop_p)
-{
-  int save;
-  DB_VALUE value;
-  char *res = NULL;
-
-  AU_SAVE_AND_DISABLE (save);
-
-  /* check type */
-  int err = db_get (mop_p, SP_ATTR_SP_NAME, &value);
-  if (err != NO_ERROR)
-    {
-      AU_RESTORE (save);
-      return NULL;
-    }
-
-  res = ws_copy_string (db_get_string (&value));
-  pr_clear_value (&value);
-
-  AU_RESTORE (save);
-  return res;
-}
-
-char *
 jsp_get_unique_name (MOP mop_p, char *buf, int buf_size)
 {
   int save;
@@ -933,7 +1089,7 @@ jsp_get_unique_name (MOP mop_p, char *buf, int buf_size)
   AU_SAVE_AND_DISABLE (save);
 
   /* check type */
-  err = db_get (mop_p, SP_ATTR_UNIQUE_NAME, &value);
+  err = db_get (mop_p, CT_COMMON_ATTR_UNIQUE_NAME, &value);
   if (err != NO_ERROR)
     {
       AU_RESTORE (save);
@@ -976,7 +1132,7 @@ jsp_get_owner_name (const char *name, char *buf, int buf_size)
 
   AU_SAVE_AND_DISABLE (save);
 
-  mop_p = jsp_find_stored_procedure (name, DB_AUTH_NONE);
+  mop_p = jsp_find_stored_procedure (name);
   if (mop_p == NULL)
     {
       AU_RESTORE (save);
@@ -1134,17 +1290,23 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
   /* call sp */
   std::vector <std::reference_wrapper <DB_VALUE>> args;
   cubpl::pl_signature sig;
-  bool flag_si_datetime = false;
+  bool reads_statement_clock = false;
   error = jsp_make_pl_signature (parser, statement, NULL, sig);
   if (error == NO_ERROR)
     {
-      PT_NODE *default_next_node_list = jsp_get_default_expr_node_list (parser, sig, &flag_si_datetime);
-      if (default_next_node_list != NULL && flag_si_datetime)
+      PT_NODE *default_next_node_list = jsp_get_default_expr_node_list (parser, sig, &reads_statement_clock);
+      if (default_next_node_list != NULL && reads_statement_clock)
 	{
+	  // the defaults stay in the statement: mark it as reading the clock, so that each later execution of a
+	  // prepared CALL fetches the clock as any statement does.  This execution has passed that point
+	  statement->flag.si_datetime = 1;
 	  error = db_ensure_server_info (parser, SI_SYS_DATETIME);
 	}
       statement->info.method_call.arg_list = parser_append_node (default_next_node_list,
 					     statement->info.method_call.arg_list);
+    }
+  if (error == NO_ERROR)
+    {
       error = jsp_evaluate_arguments (parser, statement, args);
       if (pt_has_error (parser))
 	{
@@ -1171,9 +1333,9 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	      DB_VALUE &arg = args[i];
 	      DB_VALUE &out_arg = out_args[j++];
 
+	      /* moved, not copied: a copy can find no memory */
 	      db_value_clear (&arg);
-	      db_value_clone (&out_arg, &arg);
-	      db_value_clear (&out_arg);
+	      arg = out_arg;
 	    }
 	}
     }
@@ -1184,16 +1346,28 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
     {
       /* Save the method result and its domain */
       statement->etc = (void *) db_value_copy (&ret_value);
+      if (statement->etc == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	}
       statement = pt_bind_type_from_dbval (parser, statement, &ret_value);
 
       PT_NODE *into = statement->info.method_call.to_return_var;
 
       const char *into_label;
-      if (into != NULL && into->node_type == PT_NAME && (into_label = into->info.name.original) != NULL)
+      if (error == NO_ERROR && into != NULL && into->node_type == PT_NAME
+	  && (into_label = into->info.name.original) != NULL)
 	{
 	  /* create another DB_VALUE of the new instance for the label_table */
 	  DB_VALUE *ins_value = db_value_copy (&ret_value);
-	  error = pt_associate_label_with_value_check_reference (into_label, ins_value);
+	  if (ins_value == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	    }
+	  else
+	    {
+	      error = pt_associate_label_with_value_check_reference (into_label, ins_value);
+	    }
 	}
     }
 
@@ -1209,6 +1383,8 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
  *
  * Note:
  */
+
+#define SAVEPOINT_DROP_STORED_PROC "DROPSTOREDPROC"
 
 int
 jsp_drop_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
@@ -1230,13 +1406,21 @@ jsp_drop_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
   name_list = statement->info.sp.name;
   type = PT_NODE_SP_TYPE (statement);
 
+  // one statement can name several routines: none of them may stay dropped when one fails
+  err = tran_system_savepoint (SAVEPOINT_DROP_STORED_PROC);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
   for (p = name_list, i = 0; p != NULL; p = p->next)
     {
       name = (char *) p->info.name.original;
       if (name == NULL || name[0] == '\0')
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_INVALID_NAME, 0);
-	  return er_errid ();
+	  err = er_errid ();
+	  break;
 	}
 
       err = drop_stored_procedure (name, jsp_map_pt_misc_to_sp_type (type), false);
@@ -1245,6 +1429,47 @@ jsp_drop_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	  break;
 	}
     }
+
+  if (err != NO_ERROR)
+    {
+      tran_abort_upto_system_savepoint (SAVEPOINT_DROP_STORED_PROC);
+    }
+
+  return err;
+}
+
+/*
+ * jsp_encode_residual_default - the forms the catalog keeps of a DEFAULT evaluated at each call
+ *   return: error code
+ *   parser(in): parser environment
+ *   default_value(in): a PT_DATA_DEFAULT node, PT_IS_RESIDUAL_DEFAULT ()
+ *   text(out): its text, shown as the DEFAULT
+ *   encoded(out): its Compact DEFAULT Tree in Base64, from which a call restores it
+ */
+static int
+jsp_encode_residual_default (PARSER_CONTEXT *parser, PT_NODE *default_value, std::string &text, std::string &encoded)
+{
+  DB_DEFAULT_EXPR default_expr;
+  unsigned char *buf = NULL;
+  int buf_len = 0;
+  int err;
+
+  assert (PT_IS_RESIDUAL_DEFAULT (default_value));
+
+  err = do_build_default_expr (parser, default_value, &default_expr);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  err = base64_encode ((const unsigned char *) default_expr.default_expr_tree_stream,
+		       default_expr.default_expr_tree_stream_size, &buf, &buf_len);
+  if (err == NO_ERROR)
+    {
+      encoded.assign ((const char *) buf, buf_len);
+      db_private_free_and_init (NULL, buf);
+      text = default_expr.default_expr_text;
+    }
+  do_free_default_expr_streams (&default_expr);
 
   return err;
 }
@@ -1263,84 +1488,2910 @@ jsp_default_value_string (PARSER_CONTEXT *parser, PT_NODE *node, bool &is_null, 
   int error = NO_ERROR;
   is_null = false;
 
-  DB_DEFAULT_EXPR default_expr;
-  pt_get_default_expression_from_data_default_node (parser, node, &default_expr);
-
   out.clear ();
-  if (default_expr.default_expr_type != DB_DEFAULT_NONE)
+  PT_NODE *default_value = node->info.data_default.default_value;
+  DB_VALUE *value = NULL;
+  // do not use initialized db value
+  if (default_value->info.value.db_value_is_initialized)
     {
-      if (default_expr.default_expr_op == T_TO_CHAR)
-	{
-	  out.append ("TO_CHAR(");
-	}
+      default_value->info.value.db_value_is_initialized = false;
+    }
 
-      const char *default_value_expr_type_string = db_default_expression_string (default_expr.default_expr_type);
-      if (default_value_expr_type_string != NULL)
+  value = pt_value_to_db (parser, default_value);
+
+  if (!DB_IS_NULL (value))
+    {
+      if (TP_IS_CHAR_TYPE (db_value_domain_type (value)))
 	{
-	  out.append (default_value_expr_type_string);
+	  if (db_get_string_size (value) > DB_MAX_DEFAULT_EXPR_LENGTH)
+	    {
+	      pt_reset_error (parser);
+	      PT_ERRORmf (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SP_PARAM_DEFAULT_STR_TOO_BIG,
+			  DB_MAX_DEFAULT_EXPR_LENGTH);
+	      return ER_SP_PARAM_DEFAULT_STR_TOO_BIG;
+	    }
+
+	  out.append (db_get_string (value));
 	}
       else
 	{
-	  out.append (parser_print_tree (parser, node));
-	}
-
-      if (default_expr.default_expr_op == T_TO_CHAR)
-	{
-	  if (default_expr.default_expr_format != NULL)
+	  DB_VALUE tmp_val;
+	  error = db_value_coerce (value, &tmp_val, db_type_to_db_domain (DB_TYPE_VARCHAR));
+	  if (error == NO_ERROR)
 	    {
-	      out.append (", \'");
-	      out.append (default_expr.default_expr_format);
-	      out.append ("\'");
+	      out.append (db_get_string (&tmp_val));
+	      db_value_clear (&tmp_val);
 	    }
-
-	  out.append (")");
 	}
     }
   else
     {
-      PT_NODE *default_value = node->info.data_default.default_value;
-      DB_VALUE *value = NULL;
-      // do not use initialized db value
-      if (default_value->info.value.db_value_is_initialized)
+      // empty out is considered NULL
+      is_null = true;
+    }
+
+  return error;
+}
+
+static MOP
+jsp_find_pkg_code (const char *unique_name)
+{
+  MOP mop;
+  DB_VALUE value;
+  int save;
+
+  if (!unique_name || !*unique_name)
+    {
+      return NULL;
+    }
+
+  AU_SAVE_AND_DISABLE (save);
+
+  db_make_string (&value, unique_name);
+  mop = db_find_unique (db_find_class (CT_PACKAGE_CODE_NAME), PKG_CODE_ATTR_PKG_UNIQUE_NAME, &value);
+  pr_clear_value (&value);
+  if (mop == NULL)
+    {
+      if (er_errid() == ER_OBJ_OBJECT_NOT_FOUND)
 	{
-	  default_value->info.value.db_value_is_initialized = false;
+	  er_clear();
+	}
+    }
+
+  AU_RESTORE (save);
+
+  return mop;
+}
+
+static int
+jsp_get_pkg_scode (const char *unique_name, DB_VALUE *value, bool for_body)
+{
+  int err;
+  MOP mop;
+  const char *ret;
+  int save;
+
+  err = NO_ERROR;
+
+  mop = jsp_find_pkg_code (unique_name);
+  if (mop == NULL)
+    {
+      if (er_errid() != NO_ERROR)
+	{
+	  return er_errid();
+	}
+      db_make_null (value);
+      return NO_ERROR;
+    }
+
+  AU_SAVE_AND_DISABLE (save);
+  err = db_get (mop, for_body ? PKG_CODE_ATTR_SCODE_BODY : PKG_CODE_ATTR_SCODE_SPEC, value);
+  AU_RESTORE (save);
+
+  return err;
+}
+
+static int
+jsp_get_pkg_scode_spec (const char *unique_name, DB_VALUE *value)
+{
+  return jsp_get_pkg_scode (unique_name, value, false);
+}
+
+static int
+jsp_get_pkg_scode_body (const char *unique_name, DB_VALUE *value)
+{
+  return jsp_get_pkg_scode (unique_name, value, true);
+}
+
+/* the columns of a _db_package_code row to write: a column whose member is NULL (false) is left as it is */
+struct pkg_code_columns
+{
+  MOP pkg_of = NULL;
+  const char *class_name = NULL;
+  const char *compile_id = NULL;
+  const char *scode_spec = NULL;	// also sets stype
+  const char *scode_body = NULL;
+  bool drop_scode_body = false;		// sets scode_body to NULL
+  const char *ocode = NULL;		// also sets otype
+};
+
+/*
+ * jsp_put_pkg_code - write the _db_package_code row of a package, and insert it if the package has none
+ *   return: error code
+ *   mop_out(out): the row, if not NULL
+ *   unique_name(in): unique name of the package
+ *   owner(in): owner of the package
+ *   cols(in): the other columns to write
+ *
+ * Note: A package has the row once its spec or its body is created: CREATE PACKAGE BODY before the spec inserts it
+ *       with the body only.
+ */
+static int
+jsp_put_pkg_code (MOP *mop_out, const char *unique_name, MOP owner, const pkg_code_columns &cols)
+{
+  DB_OTMPL *obt = NULL;
+  DB_OBJECT *object;
+  DB_VALUE value;
+  MOP mop;
+  bool is_new_record = false;
+  int save, err = NO_ERROR;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  mop = jsp_find_pkg_code (unique_name);
+  if (mop != NULL)
+    {
+      obt = dbt_edit_object (mop);
+    }
+  else if (er_errid () != NO_ERROR)
+    {
+      err = er_errid ();
+      goto end;
+    }
+  else
+    {
+      DB_OBJECT *classobj = db_find_class (CT_PACKAGE_CODE_NAME);
+      if (classobj == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (err);
+	  goto end;
+	}
+      obt = dbt_create_object_internal (classobj, false);
+      is_new_record = true;
+    }
+  if (obt == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto end;
+    }
+
+  db_make_string (&value, unique_name);
+  err = dbt_put_internal (obt, PKG_CODE_ATTR_PKG_UNIQUE_NAME, &value);
+  pr_clear_value (&value);
+
+  if (err == NO_ERROR)
+    {
+      db_make_object (&value, owner);
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_OWNER, &value);
+    }
+
+  // a row inserted by CREATE PACKAGE BODY before the spec has pkg_of NULL until the spec is created
+  if (err == NO_ERROR && cols.pkg_of != NULL)
+    {
+      db_make_object (&value, cols.pkg_of);
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_PKG_OF, &value);
+    }
+
+  // the generated Java class name
+  if (err == NO_ERROR && cols.class_name != NULL)
+    {
+      db_make_string (&value, cols.class_name);
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_NAME, &value);
+      pr_clear_value (&value);
+    }
+
+  if (err == NO_ERROR && cols.compile_id != NULL)
+    {
+      db_make_string (&value, cols.compile_id);
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_COMPILE_ID, &value);
+      pr_clear_value (&value);
+    }
+
+  if (err == NO_ERROR && cols.scode_spec != NULL)
+    {
+      db_make_int (&value, SPSC_PLCSQL);	// currently, PLCSQL only
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_STYPE, &value);
+      if (err == NO_ERROR)
+	{
+	  db_make_string (&value, cols.scode_spec);
+	  err = dbt_put_internal (obt, PKG_CODE_ATTR_SCODE_SPEC, &value);
+	  pr_clear_value (&value);
+	}
+    }
+
+  if (err == NO_ERROR && (cols.scode_body != NULL || cols.drop_scode_body))
+    {
+      assert (cols.scode_body == NULL || !cols.drop_scode_body);
+      if (cols.drop_scode_body)
+	{
+	  db_make_null (&value);
+	}
+      else
+	{
+	  db_make_string (&value, cols.scode_body);
+	}
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_SCODE_BODY, &value);
+      pr_clear_value (&value);
+    }
+
+  if (err == NO_ERROR && cols.ocode != NULL)
+    {
+      db_make_int (&value, SPOC_JAVA_JAR);	// currently, Java Jar only
+      err = dbt_put_internal (obt, PKG_CODE_ATTR_OTYPE, &value);
+      if (err == NO_ERROR)
+	{
+	  db_make_string (&value, cols.ocode);
+	  err = dbt_put_internal (obt, PKG_CODE_ATTR_OCODE, &value);
+	  pr_clear_value (&value);
+	}
+    }
+
+  if (err != NO_ERROR)
+    {
+      goto end;
+    }
+
+  object = dbt_finish_object (obt);
+  if (object == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto end;
+    }
+  obt = NULL;
+
+  err = locator_flush_instance (object);
+  if (err != NO_ERROR)
+    {
+      // an existing record was only edited: deleting it would throw away the package's code
+      if (is_new_record)
+	{
+	  obj_delete (object);
+	}
+      goto end;
+    }
+
+  if (mop_out != NULL)
+    {
+      *mop_out = object;
+    }
+
+end:
+  if (obt != NULL)
+    {
+      dbt_abort_object (obt);
+    }
+  AU_RESTORE (save);
+  return err;
+}
+
+/*
+ * jsp_set_pkg_updated_time - set updated_time of the _db_package row of a package to now
+ *   return: error code
+ *   unique_name(in): unique name of the package
+ *
+ * Note: Compiling the body with the spec changes the compile id in _db_package_code, which the package has to show.
+ */
+static int
+jsp_set_pkg_updated_time (const char *unique_name)
+{
+  int err;
+  int save;
+  MOP pkg_mop;
+  DB_OTMPL *obt;
+  DB_VALUE current_datetime;
+  DB_OBJECT *object;
+
+  err = NO_ERROR;
+  obt = NULL;
+
+  AU_SAVE_AND_DISABLE (save);    // side effect 0
+
+  pkg_mop = jsp_find_pkg (unique_name);
+  if (pkg_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup0;
+    }
+
+  obt = dbt_edit_object (pkg_mop);      // side effect 1
+  if (obt == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup0;
+    }
+
+  err = db_sys_datetime (&current_datetime);
+  if (err != NO_ERROR)
+    {
+      goto cleanup1;
+    }
+
+  err = dbt_put_internal (obt, PKG_ATTR_UPDATED_TIME, &current_datetime);
+  pr_clear_value (&current_datetime);
+  if (err != NO_ERROR)
+    {
+      goto cleanup1;
+    }
+
+  object = dbt_finish_object (obt);
+  if (!object)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup1;
+    }
+  obt = NULL;   // side effect 1 cleaned
+
+  err = locator_flush_instance (object);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  AU_RESTORE (save);
+  return NO_ERROR;
+
+cleanup1:
+  assert (obt);
+  dbt_abort_object (obt);
+
+cleanup0:
+  AU_RESTORE (save);
+  return err;
+}
+
+/*
+ * jsp_set_pkg_sp_sql_data_access - update sql_data_access of the routines of a package
+ *   return: error code
+ *   unique_name(in): unique name of the package
+ *   sps(in): routines in the response of a package spec compile
+ *
+ * Note: The routine rows are made when the spec is created. A spec compiled without its body gives
+ *       NO_SQL to every routine, so creating or dropping the body later has to update the rows.
+ *       A routine name is unique in a package, so the routines are matched by name.
+ */
+static int
+jsp_set_pkg_sp_sql_data_access (const char *unique_name, const std::vector<cubpl::pkg_sp> &sps)
+{
+  int err = NO_ERROR;
+  int save, proc_cnt;
+  MOP pkg_mop, sp_mop;
+  DB_VALUE proc_cnt_val, procs_val, sp_elem, name_val, value;
+  DB_SET *procs;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  pkg_mop = jsp_find_pkg (unique_name);
+  if (pkg_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto exit;
+    }
+
+  err = db_get (pkg_mop, PKG_ATTR_PROCEDURE_COUNT, &proc_cnt_val);
+  if (err != NO_ERROR)
+    {
+      goto exit;
+    }
+  proc_cnt = db_get_int (&proc_cnt_val);
+
+  err = db_get (pkg_mop, PKG_ATTR_PROCEDURES, &procs_val);
+  if (err != NO_ERROR)
+    {
+      goto exit;
+    }
+  procs = db_get_set (&procs_val);
+
+  for (int i = 0; i < proc_cnt; i++)
+    {
+      const cubpl::pkg_sp *found = NULL;
+
+      err = set_get_element (procs, i, &sp_elem);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      sp_mop = db_get_object (&sp_elem);
+
+      err = db_get (sp_mop, SP_ATTR_SP_NAME, &name_val);
+      if (err != NO_ERROR)
+	{
+	  pr_clear_value (&sp_elem);
+	  goto cleanup;
+	}
+      for (const cubpl::pkg_sp &sp : sps)
+	{
+	  if (intl_identifier_casecmp (sp.name.c_str (), db_get_string (&name_val)) == 0)
+	    {
+	      found = &sp;
+	      break;
+	    }
+	}
+      pr_clear_value (&name_val);
+
+      // the rows were made from the same spec that has just been compiled
+      assert (found != NULL);
+      if (found != NULL)
+	{
+	  db_make_int (&value, found->sql_data_access);
+	  err = obj_set (sp_mop, SP_ATTR_SQL_DATA_ACCESS, &value);
+	}
+      pr_clear_value (&sp_elem);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+    }
+
+cleanup:
+  pr_clear_value (&procs_val);
+
+exit:
+  AU_RESTORE (save);
+  return err;
+}
+
+static int
+jsp_drop_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, const char *owner_name, MOP owner_mop,
+		   bool if_exists)
+{
+  int err;
+  MOP pkg_code_mop;
+  DB_VALUE scode_body_value, scode_spec_value;
+  int save;
+
+  err = NO_ERROR;
+  pkg_code_mop = NULL;
+
+  AU_SAVE_AND_DISABLE (save);    // side effect 0
+
+  // check if scode_body has been set
+  {
+    bool has_scode_body;
+
+    pkg_code_mop = jsp_find_pkg_code (unique_name);
+    if (pkg_code_mop)
+      {
+	err = db_get (pkg_code_mop, PKG_CODE_ATTR_SCODE_BODY, &scode_body_value);
+	if (err != NO_ERROR)
+	  {
+	    goto cleanup0;
+	  }
+
+	if (DB_IS_NULL (&scode_body_value))
+	  {
+	    has_scode_body = false;
+	  }
+	else
+	  {
+	    has_scode_body = true;
+	    pr_clear_value (&scode_body_value);
+	  }
+      }
+    else
+      {
+	if (er_errid() != NO_ERROR)
+	  {
+	    err = er_errid();
+	    goto cleanup0;
+	  }
+	has_scode_body = false;
+      }
+
+    if (!has_scode_body)
+      {
+	if (if_exists)
+	  {
+	    // not er_set (): the error log would show an error for a statement that succeeds
+	    goto cleanup0;
+	  }
+	err = ER_PKG_BODY_NOT_EXIST;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
+	goto cleanup0;
+      }
+  }
+
+  assert (pkg_code_mop);
+
+  // check whether the spec code exists or not.
+  // if exists, then recompile the spec without the body
+  // if not exists, then drop the _db_package_code record
+  {
+    err = db_get (pkg_code_mop, PKG_CODE_ATTR_SCODE_SPEC, &scode_spec_value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup0;
+      }
+
+    if (DB_IS_NULL (&scode_spec_value))
+      {
+	// scode_spec is null. just drop the _db_package_code record.
+	// all the other records related to this pkg must have not been created.
+	// in other words, CREATE PACKAGE has not been executed
+
+	err = obj_delete (pkg_code_mop);
+	if (err != NO_ERROR)
+	  {
+	    goto cleanup0;
+	  }
+      }
+    else
+      {
+	// scode_spec has been set (CREATE PACKAGE has been executed.)
+	// recompile and get the ocode with only the spec
+
+	PLCSQL_COMPILE_REQUEST pkg_compile_request;
+	PLCSQL_COMPILE_RESPONSE pkg_compile_response;
+	pkg_code_columns cols;
+
+	// get a new ocode with just the scode_spec
+	{
+	  pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
+	  pkg_compile_request.code.assign (db_get_string (&scode_spec_value));
+	  pr_clear_value (&scode_spec_value);
+	  pkg_compile_request.owner.assign (owner_name);
+
+	  au_perform_push_user (owner_mop);
+	  err = plcsql_compile (pkg_compile_request, pkg_compile_response);
+	  au_perform_pop_user ();
+
+	  if (err != NO_ERROR || pkg_compile_response.err_code != NO_ERROR)
+	    {
+	      if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
+		{
+		  /* as in jsp_create_stored_procedure_internal () */
+		  err = ER_LK_UNILATERALLY_ABORTED;
+		  goto cleanup0;
+		}
+
+	      err = ER_PKG_COMPILE_ERROR;
+	      jsp_set_stored_pkg_compile_error (parser, pkg_compile_response, "spec");
+	      goto cleanup0;
+	    }
 	}
 
-      value = pt_value_to_db (parser, default_value);
+	err = jsp_set_pkg_sp_sql_data_access (unique_name, pkg_compile_response.sp);
+	if (err != NO_ERROR)
+	  {
+	    goto cleanup0;
+	  }
 
-      if (!DB_IS_NULL (value))
+	// the code row keeps the spec, and gets the compile id and the object code of the spec alone
+	cols.compile_id = pkg_compile_response.compile_id.data ();
+	cols.drop_scode_body = true;
+	cols.ocode = pkg_compile_response.compiled_code.data ();
+	err = jsp_put_pkg_code (NULL, unique_name, owner_mop, cols);
+	if (err != NO_ERROR)
+	  {
+	    goto cleanup0;
+	  }
+
+	err = jsp_set_pkg_updated_time (unique_name);
+	if (err != NO_ERROR)
+	  {
+	    goto cleanup0;
+	  }
+      }
+  }
+
+  AU_RESTORE (save); // side effect 0 cleaned
+  return NO_ERROR;
+
+cleanup0:
+  AU_RESTORE (save);
+
+  return err;
+}
+
+static int
+jsp_drop_pkg_member_sp (MOP pkg_mop)
+{
+
+  int err, args_cnt, proc_cnt;
+  DB_VALUE args_cnt_val, proc_cnt_val, args_seq_val, procs_val, sp_elem, arg_elem;
+  DB_SET *procs, *args_seq;
+  MOP sp_mop, sp_code_mop, sp_arg_mop;
+
+  err = db_get (pkg_mop, PKG_ATTR_PROCEDURE_COUNT, &proc_cnt_val);
+  if (err != NO_ERROR)
+    {
+      goto return_;
+    }
+  proc_cnt = db_get_int (&proc_cnt_val);
+
+  err = db_get (pkg_mop, PKG_ATTR_PROCEDURES, &procs_val);
+  if (err != NO_ERROR)
+    {
+      goto return_;
+    }
+  procs = db_get_set (&procs_val);  // side effect 0
+
+  db_make_null (&sp_elem);
+  for (int i = 0; i < proc_cnt; i++)
+    {
+      // find sp
+      err = set_get_element (procs, i, &sp_elem);       // side effect 1
+      if (err != NO_ERROR)
 	{
-	  if (TP_IS_CHAR_TYPE (db_value_domain_type (value)))
+	  goto cleanup1;
+	}
+      sp_mop = db_get_object (&sp_elem);
+
+      // NOTE: Package member procedures/functions do not have their records in _db_stored_procedure_code.
+      //       Information about code is stored in _db_package_code for package member procedures/functions
+
+      // drop from _db_stored_procedure_args
+      {
+	err = db_get (sp_mop, SP_ATTR_ARG_COUNT, &args_cnt_val);
+	if (err != NO_ERROR)
+	  {
+	    goto cleanup1;
+	  }
+	args_cnt = db_get_int (&args_cnt_val);
+
+	err = db_get (sp_mop, SP_ATTR_ARGS, &args_seq_val);
+	if (err != NO_ERROR)
+	  {
+	    goto cleanup1;
+	  }
+	args_seq = db_get_set (&args_seq_val);
+
+	for (int j = 0; j < args_cnt; j++)
+	  {
+	    err = set_get_element (args_seq, j, &arg_elem);
+	    if (err != NO_ERROR)
+	      {
+		pr_clear_value (&args_seq_val);
+		goto cleanup1;
+	      }
+
+	    sp_arg_mop = db_get_object (&arg_elem);
+	    err = obj_delete (sp_arg_mop);
+	    pr_clear_value (&arg_elem);
+	    if (err != NO_ERROR)
+	      {
+		pr_clear_value (&args_seq_val);
+		goto cleanup1;
+	      }
+	  }
+
+	pr_clear_value (&args_seq_val);
+      }
+
+      // drop from _db_stored_procedure
+      err = obj_delete (sp_mop);
+      pr_clear_value (&sp_elem);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup0;
+	}
+    }
+
+cleanup1:
+  pr_clear_value (&sp_elem);
+
+cleanup0:
+  pr_clear_value (&procs_val);
+
+return_:
+  return err;
+}
+
+static int
+jsp_drop_pkg_members (MOP pkg_mop, const char *cnt_attr, const char *members_attr)
+{
+
+  int err, cnt, i;
+  DB_VALUE cnt_val, seq_val, elem;
+  DB_SET *seq;
+  MOP mop;
+
+  err = db_get (pkg_mop, cnt_attr, &cnt_val);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  cnt = db_get_int (&cnt_val);
+
+  err = db_get (pkg_mop, members_attr, &seq_val);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  seq = db_get_set (&seq_val);
+
+  for (i = 0; i < cnt; i++)
+    {
+      err = set_get_element (seq, i, &elem);
+      if (err != NO_ERROR)
+	{
+	  pr_clear_value (&seq_val);
+	  return err;
+	}
+
+      mop = db_get_object (&elem);
+      err = obj_delete (mop);
+      pr_clear_value (&elem);
+      if (err != NO_ERROR)
+	{
+	  pr_clear_value (&seq_val);
+	  return err;
+	}
+    }
+
+  pr_clear_value (&seq_val);
+
+  return NO_ERROR;
+}
+
+// jsp_drop_pkg_contents - delete the rows of a package other than its _db_package row: the code row, the member
+//   routines with their arguments, and the variables, exceptions, cursors and record types.
+//   CREATE OR REPLACE PACKAGE uses it to overwrite the _db_package row in place: the grants on the package refer
+//   to the OID of that row, so they are kept as those of a routine are (CBRD-27720).
+static int
+jsp_drop_pkg_contents (const char *unique_name, MOP pkg_mop)
+{
+  MOP mop;
+  int err, save;
+
+  err = NO_ERROR;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  // drop the record in _db_package_code
+  mop = jsp_find_pkg_code (unique_name);
+  if (mop)
+    {
+      err = obj_delete (mop);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup0;
+	}
+    }
+  else
+    {
+      if (er_errid () != NO_ERROR)
+	{
+	  err = er_errid ();
+	  goto cleanup0;
+	}
+      // _db_package exists but _db_package_code doesn't, which is an unreachable state.
+      // Every package created through jsp_create_pkg_spec () has a code row,
+      // and packages that have none - the system generated one such as DBMS_OUTPUT - are refused above.
+      assert (false);
+      err = ER_GENERIC_ERROR;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+      goto cleanup0;
+    }
+
+  // drop the records in _db_stored_procedure
+  err = jsp_drop_pkg_member_sp (pkg_mop);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // drop the records in _db_package_var
+  err = jsp_drop_pkg_members (pkg_mop, PKG_ATTR_VARIABLE_COUNT, PKG_ATTR_VARIABLES);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // drop the records in _db_package_exception
+  err = jsp_drop_pkg_members (pkg_mop, PKG_ATTR_EXCEPTION_COUNT, PKG_ATTR_EXCEPTIONS);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // drop the records in _db_package_cursor
+  err = jsp_drop_pkg_members (pkg_mop, PKG_ATTR_CURSOR_COUNT, PKG_ATTR_CURSORS);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // drop the records in _db_package_record_type
+  err = jsp_drop_pkg_members (pkg_mop, PKG_ATTR_RECORD_TYPE_COUNT, PKG_ATTR_RECORD_TYPES);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  AU_RESTORE (save);
+  return NO_ERROR;
+
+cleanup0:
+  AU_RESTORE (save);
+
+  return err;
+}
+
+static int
+jsp_drop_pkg (const char *unique_name, MOP pkg_mop, MOP owner)
+{
+  int err, save;
+
+  err = NO_ERROR;
+
+  AU_SAVE_AND_DISABLE (save);    // side effect 0
+
+  // clear authorization settings of the dropped package
+  {
+    MOP save_user;
+
+    save_user = Au_user;
+    err = AU_SET_USER (owner);
+    if (err == NO_ERROR)
+      {
+	err = au_object_revoke_all_privileges (DB_OBJECT_PACKAGE, owner, unique_name);
+      }
+
+    // restore the user even when switching to the owner failed: au_set_user () can fail after
+    // having changed the current user
+    AU_SET_USER (save_user);
+
+    if (err != NO_ERROR)
+      {
+	goto cleanup0;
+      }
+
+    err = au_delete_auth_of_dropping_database_object (DB_OBJECT_PACKAGE, unique_name);
+    if (err != NO_ERROR)
+      {
+	goto cleanup0;
+      }
+  }
+
+  err = jsp_drop_pkg_contents (unique_name, pkg_mop);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // drop the record in _db_package
+  err = obj_delete (pkg_mop);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  AU_RESTORE (save);
+  return NO_ERROR;
+
+cleanup0:
+  AU_RESTORE (save);
+
+  return err;
+}
+
+/*
+ * pl_downcase_identifier - case-convert an identifier the way the server does
+ *   return: the case-converted name
+ *   name(in): identifier as the PL server sent it
+ *
+ * Note: Names of package items arrive verbatim, as they were written in the PL/CSQL source. The
+ *       server is what decides how an identifier is case-converted -- intl_identifier_lower ()
+ *       follows the identifier alphabet of the database locale, which is not plain ASCII for every
+ *       locale -- so the case conversion has to happen here rather than in the PL server, whose
+ *       JVM would otherwise have to reproduce those rules.
+ *
+ *       Unlike sm_downcase_name (), this sizes its own buffer, so an identifier of any length is
+ *       handled.
+ */
+static std::string
+pl_downcase_identifier (const std::string &name)
+{
+  if (name.empty ())
+    {
+      return name;
+    }
+
+  std::string lowered;
+  lowered.resize (intl_identifier_lower_string_size (name.c_str ()) + 1);
+  intl_identifier_lower (name.c_str (), &lowered[0]);
+  lowered.resize (strlen (lowered.c_str ()));
+
+  return lowered;
+}
+
+/*
+ * pl_downcase_leading_identifier - case-convert the identifier that leads a colon-separated entry
+ *   return: the entry with its leading name case-converted
+ *   entry(in): an entry of a cursor's parameters or a record type's fields, which is
+ *              'name:type...' (see the column comments in schema_system_catalog_install.cpp)
+ */
+static std::string
+pl_downcase_leading_identifier (const std::string &entry)
+{
+  size_t colon = entry.find (':');
+  if (colon == std::string::npos)
+    {
+      return pl_downcase_identifier (entry);
+    }
+
+  return pl_downcase_identifier (entry.substr (0, colon)) + entry.substr (colon);
+}
+
+// the DEFAULT of a parameter of a package routine as the catalog keeps it, as for a standalone routine
+struct pkg_sp_arg_default
+{
+  bool is_null;		// DEFAULT NULL
+  std::string value;	// the value, or the text of the DEFAULT evaluated at each call, when not is_null
+  std::string default_expr;	// Compact DEFAULT Tree in Base64; empty unless the DEFAULT is evaluated at each call
+};
+
+/*
+ * jsp_eval_pkg_sp_arg_defaults - check and evaluate the DEFAULTs of the parameters of the routines of a package
+ *   return: error code
+ *   pkg_compile_response(in): the routines, whose parameters have the DEFAULTs as written
+ *   arg_defaults(out): the DEFAULTs as the catalog keeps them, one for each parameter of the routines in order
+ *
+ * Note: A call through the server (a call in SQL, or a call that omits arguments in PL/CSQL) takes the DEFAULTs from
+ *       the catalog. So the DEFAULT of a package routine goes through the checks of the DEFAULT of a standalone
+ *       routine (see pt_check_default_value_param_for_stored_procedure ()) and is kept in the same form, before
+ *       any row of the package is written.
+ */
+static int
+jsp_eval_pkg_sp_arg_defaults (const PLCSQL_COMPILE_RESPONSE &pkg_compile_response,
+			      std::vector<pkg_sp_arg_default> &arg_defaults)
+{
+  PARSER_CONTEXT *parser;
+  int err = NO_ERROR;
+
+  arg_defaults.clear ();
+
+  parser = parser_create_parser ();
+  if (parser == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+
+  for (const cubpl::pkg_sp &sp: pkg_compile_response.sp)
+    {
+      for (const cubpl::pkg_sp_arg &a: sp.args)
+	{
+	  pkg_sp_arg_default d = { false, "", "" };
+
+	  if (!a.default_value.empty ())
 	    {
-	      if (db_get_string_size (value) > DB_MAX_DEFAULT_EXPR_LENGTH)
+	      // Parse the DEFAULT as an expression of a select list. In the parameter list of CREATE PROCEDURE, the
+	      // grammar of a standalone routine takes AS and END for the start and the end of the body, and cannot
+	      // parse CAST (... AS ...) or CASE ... END in a DEFAULT.
+	      std::string sql = "SELECT " + a.default_value + "\n";
+	      PT_NODE **statements = parser_parse_string (parser, sql.c_str ());
+	      PT_NODE *default_node = NULL;
+
+	      if (statements != NULL && !pt_has_error (parser) && statements[0] != NULL && statements[1] == NULL
+		  && statements[0]->node_type == PT_SELECT && statements[0]->info.query.q.select.from == NULL)
 		{
-		  pt_reset_error (parser);
-		  PT_ERRORmf (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SP_PARAM_DEFAULT_STR_TOO_BIG,
-			      DB_MAX_DEFAULT_EXPR_LENGTH);
-		  return ER_SP_PARAM_DEFAULT_STR_TOO_BIG;
+		  PT_NODE *expr = statements[0]->info.query.q.select.list;
+		  if (expr != NULL && expr->next == NULL && expr->alias_print == NULL)
+		    {
+		      statements[0]->info.query.q.select.list = NULL;
+		      default_node = pt_make_data_default_expr_node (parser, expr);
+		    }
 		}
 
-	      out.append (db_get_string (value));
-	    }
-	  else
-	    {
-	      DB_VALUE tmp_val;
-	      error = db_value_coerce (value, &tmp_val, db_type_to_db_domain (DB_TYPE_VARCHAR));
-	      if (error == NO_ERROR)
+	      bool is_expr = (default_node != NULL);
+
+	      if (default_node != NULL)
 		{
-		  out.append (db_get_string (&tmp_val));
-		  db_value_clear (&tmp_val);
+		  // the errors below are not to show the statement made above as their context
+		  parser->original_buffer = NULL;
+		  default_node = pt_check_pkg_sp_param_default (parser, default_node,
+				 pt_db_to_type_enum ((DB_TYPE) a.data_type));
 		}
+
+	      if (default_node == NULL || pt_has_error (parser)
+		  || (PT_IS_RESIDUAL_DEFAULT (default_node)
+		      ? jsp_encode_residual_default (parser, default_node, d.value, d.default_expr)
+		      : jsp_default_value_string (parser, default_node, d.is_null, d.value)) != NO_ERROR)
+		{
+		  std::string err_msg = "the DEFAULT of the parameter " + pl_downcase_identifier (a.name) + " of "
+					+ pl_downcase_identifier (sp.name) + ": ";
+
+		  if (!is_expr)
+		    {
+		      // The syntax error has the position in the statement made above, which the user did not write.
+		      // Show the DEFAULT instead.
+		      err_msg += "syntax error in '" + a.default_value + "'";
+		    }
+		  else
+		    {
+		      const char *msg = NULL;
+		      int stmt_no, line_no, col_no;
+
+		      if (pt_has_error (parser))
+			{
+			  (void) pt_get_next_error (pt_get_errors (parser), &stmt_no, &line_no, &col_no, &msg);
+			}
+		      err_msg += (msg ? msg : a.default_value);
+		    }
+		  err = ER_PKG_COMPILE_ERROR;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, err_msg.c_str ());
+		  goto end;
+		}
+	    }
+
+	  arg_defaults.push_back (d);
+	}
+    }
+
+end:
+  parser_free_parser (parser);
+  return err;
+}
+
+/*
+ * sp_add_pkg_sp - write the rows of a routine of a package to _db_stored_procedure and _db_stored_procedure_args
+ *   return: error code
+ *   arg_defaults(in): the DEFAULTs of the parameters of the routine, from jsp_eval_pkg_sp_arg_defaults ()
+ *
+ * Note: The rows are written by sp_add_stored_procedure () as the rows of a standalone routine are, so that both have
+ *       the same columns. A routine of a package has no row in _db_stored_procedure_code.
+ */
+static int
+sp_add_pkg_sp (MOP *mop_out, MOP pkg_mop, MOP owner, DB_VALUE &current_datetime,
+	       const char *pkg_unique_name, const char *class_name, const cubpl::pkg_sp &sp,
+	       const pkg_sp_arg_default *arg_defaults)
+{
+  SP_INFO info;
+  int err;
+
+  info.sp_name = pl_downcase_identifier (sp.name);
+  info.unique_name = std::string (pkg_unique_name) + "." + info.sp_name;
+  // shorter than an identifier, as required when the name is looked up (see identifier_fits () in
+  // method_callback.cpp), although the attribute could hold one more byte
+  if (info.unique_name.length () >= SP_ATTR_UNIQUE_NAME_LEN)
+    {
+      err = ER_PKG_PROC_UNIQ_NAME_TOO_LONG;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+      return err;
+    }
+
+  info.pkg_of = pkg_mop;
+  info.sp_type = (SP_TYPE_ENUM) sp.type;
+  info.return_type = (DB_TYPE) sp.return_type;
+  info.lang = SP_LANG_PLCSQL;
+  info.target_class = class_name;
+  info.target_method = sp.java_signature;
+  info.directive = (SP_DIRECTIVE_ENUM) sp.directive;
+  info.owner = owner;
+  info.sql_data_access = (SP_SQL_DATA_ACCESS_TYPE) sp.sql_data_access;
+  info.comment = sp.comment;
+  info.created_time = info.updated_time = *db_get_datetime (&current_datetime);
+
+  for (const cubpl::pkg_sp_arg &a: sp.args)
+    {
+      const pkg_sp_arg_default &arg_default = arg_defaults[info.args.size ()];
+      SP_ARG_INFO arg;
+
+      arg.index_of = (int) info.args.size ();
+      arg.arg_name = pl_downcase_identifier (a.name);
+      arg.data_type = (DB_TYPE) a.data_type;
+      arg.mode = (SP_MODE_ENUM) a.mode;
+      arg.is_optional = !a.default_value.empty ();
+      if (arg.is_optional && !arg_default.is_null)
+	{
+	  // the string is owned by arg_defaults
+	  db_make_string (&arg.default_value, arg_default.value.c_str ());
+	  arg.default_expr = arg_default.default_expr;
+	}
+      else
+	{
+	  db_make_null (&arg.default_value);
+	}
+      arg.comment = a.comment;
+      info.args.push_back (arg);
+    }
+
+  // jsp_create_package () and jsp_alter_package () have the savepoint
+  return sp_add_stored_procedure (mop_out, info, false);
+}
+
+static int
+sp_add_pkg_var (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_var &var)
+{
+  std::string var_name;
+
+  DB_OTMPL *obt;
+  DB_OBJECT *object, *classobj;
+  DB_VALUE value;
+  int err;
+
+  classobj = db_find_class (CT_PACKAGE_VAR_NAME);
+  if (classobj == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
+    }
+
+  obt = dbt_create_object_internal (classobj, false);
+  if (!obt)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
+    } // side effect 0
+
+  // attribute pkg_of
+  db_make_object (&value, pkg_mop);
+  err = dbt_put_internal (obt, PKG_VAR_ATTR_PKG_OF, &value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute name
+  var_name = pl_downcase_identifier (var.name);
+  db_make_string (&value, var_name.data());
+  err = dbt_put_internal (obt, PKG_VAR_ATTR_NAME, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute data_type
+  db_make_int (&value, var.data_type);
+  err = dbt_put_internal (obt, PKG_VAR_ATTR_DATA_TYPE, &value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute prec
+  db_make_int (&value, var.prec);
+  err = dbt_put_internal (obt, PKG_VAR_ATTR_PREC, &value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute scale
+  db_make_int (&value, var.scale);
+  err = dbt_put_internal (obt, PKG_VAR_ATTR_SCALE, &value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute flags
+  db_make_int (&value, var.flags);
+  err = dbt_put_internal (obt, PKG_VAR_ATTR_FLAGS, &value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute comment
+  if (var.comment.length() > 0)
+    {
+      db_make_string (&value, var.comment.data());
+      err = dbt_put_internal (obt, PKG_VAR_ATTR_COMMENT, &value);
+      pr_clear_value (&value);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup0;
+	}
+    }
+
+  // finish object
+  object = dbt_finish_object (obt);
+  if (!object)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup0;
+    }
+  obt = NULL;
+
+  // flush instance
+  err = locator_flush_instance (object);
+  if (err != NO_ERROR)
+    {
+      obj_delete (object);
+      goto error;
+    }
+
+  *mop_out = object;
+  return NO_ERROR;
+
+cleanup0:
+  assert (obt);
+  dbt_abort_object (obt);
+
+error:
+  return err;
+}
+
+static int
+sp_add_pkg_exception (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_exception &exception)
+{
+  std::string exception_name;
+
+  DB_OTMPL *obt;
+  DB_OBJECT *object, *classobj;
+  DB_VALUE value;
+  int err;
+
+  classobj = db_find_class (CT_PACKAGE_EXCEPTION_NAME);
+  if (classobj == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
+    }
+
+  obt = dbt_create_object_internal (classobj, false);
+  if (!obt)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
+    } // side effect 0
+
+  // attribute pkg_of
+  db_make_object (&value, pkg_mop);
+  err = dbt_put_internal (obt, PKG_EXCEPTION_ATTR_PKG_OF, &value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute name
+  exception_name = pl_downcase_identifier (exception.name);
+  db_make_string (&value, exception_name.data());
+  err = dbt_put_internal (obt, PKG_EXCEPTION_ATTR_NAME, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute comment
+  if (exception.comment.length() > 0)
+    {
+      db_make_string (&value, exception.comment.data());
+      err = dbt_put_internal (obt, PKG_EXCEPTION_ATTR_COMMENT, &value);
+      pr_clear_value (&value);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup0;
+	}
+    }
+
+  // finish object
+  object = dbt_finish_object (obt);
+  if (!object)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup0;
+    }
+  obt = NULL;
+
+  // flush instance
+  err = locator_flush_instance (object);
+  if (err != NO_ERROR)
+    {
+      obj_delete (object);
+      goto error;
+    }
+
+  *mop_out = object;
+  return NO_ERROR;
+
+cleanup0:
+  assert (obt);
+  dbt_abort_object (obt);
+
+error:
+  return err;
+}
+
+static int
+sp_add_pkg_cursor (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_cursor &cursor)
+{
+  std::string cursor_name;
+  std::string cursor_rec_type;
+
+  DB_OTMPL *obt;
+  DB_OBJECT *object, *classobj;
+  DB_VALUE value;
+  int err;
+
+  classobj = db_find_class (CT_PACKAGE_CURSOR_NAME);
+  if (classobj == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
+    }
+
+  obt = dbt_create_object_internal (classobj, false);
+  if (!obt)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
+    } // side effect 0
+
+  // attribute pkg_of
+  db_make_object (&value, pkg_mop);
+  err = dbt_put_internal (obt, PKG_CURSOR_ATTR_PKG_OF, &value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute name
+  cursor_name = pl_downcase_identifier (cursor.name);
+  db_make_string (&value, cursor_name.data());
+  err = dbt_put_internal (obt, PKG_CURSOR_ATTR_NAME, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute record_type
+  cursor_rec_type = pl_downcase_identifier (cursor.record_type);
+  db_make_string (&value, cursor_rec_type.data());
+  err = dbt_put_internal (obt, PKG_CURSOR_ATTR_RECORD_TYPE, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute parameters
+  {
+    DB_SET *seq;
+    int i;
+    DB_VALUE v;
+
+    seq = set_create_sequence (0);
+    if (!seq)
+      {
+	ASSERT_ERROR_AND_SET (err);
+	goto cleanup0;
+      }
+
+    i = 0;
+    for (const std::string &p: cursor.parameters)
+      {
+	std::string param = pl_downcase_leading_identifier (p);
+	db_make_string (&v, param.data());
+	err = set_put_element (seq, i, &v);
+	pr_clear_value (&v);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup0;
+	  }
+
+	i++;
+      }
+    db_make_sequence (&value, seq);
+    err = dbt_put_internal (obt, PKG_CURSOR_ATTR_PARAMETERS, &value);
+    pr_clear_value (&value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup0;
+      }
+  }
+
+  // attribute comment
+  if (cursor.comment.length() > 0)
+    {
+      db_make_string (&value, cursor.comment.data());
+      err = dbt_put_internal (obt, PKG_CURSOR_ATTR_COMMENT, &value);
+      pr_clear_value (&value);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup0;
+	}
+    }
+
+  // finish object
+  object = dbt_finish_object (obt);
+  if (!object)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup0;
+    }
+  obt = NULL;
+
+  // flush instance
+  err = locator_flush_instance (object);
+  if (err != NO_ERROR)
+    {
+      obj_delete (object);
+      goto error;
+    }
+
+  *mop_out = object;
+  return NO_ERROR;
+
+cleanup0:
+  assert (obt);
+  dbt_abort_object (obt);
+
+error:
+  return err;
+}
+
+static int
+sp_add_pkg_rec_type (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_rec_type &rec_type)
+{
+  std::string rec_type_name;
+
+  DB_OTMPL *obt;
+  DB_OBJECT *object, *classobj;
+  DB_VALUE value;
+  int err;
+
+  classobj = db_find_class (CT_PACKAGE_RECORD_TYPE_NAME);
+  if (classobj == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
+    }
+
+  obt = dbt_create_object_internal (classobj, false);
+  if (!obt)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
+    } // side effect 0
+
+  // attribute pkg_of
+  db_make_object (&value, pkg_mop);
+  err = dbt_put_internal (obt, PKG_RECORD_TYPE_ATTR_PKG_OF, &value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute name
+  rec_type_name = pl_downcase_identifier (rec_type.name);
+  db_make_string (&value, rec_type_name.data());
+  err = dbt_put_internal (obt, PKG_RECORD_TYPE_ATTR_NAME, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup0;
+    }
+
+  // attribute fields
+  {
+    DB_SET *seq;
+    int i;
+    DB_VALUE v;
+
+    seq = set_create_sequence (0);
+    if (!seq)
+      {
+	ASSERT_ERROR_AND_SET (err);
+	goto cleanup0;
+      }
+
+    i = 0;
+    for (const std::string &f: rec_type.fields)
+      {
+	std::string field = pl_downcase_leading_identifier (f);
+	db_make_string (&v, field.data());
+	err = set_put_element (seq, i, &v);
+	pr_clear_value (&v);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup0;
+	  }
+
+	i++;
+      }
+    db_make_sequence (&value, seq);
+    err = dbt_put_internal (obt, PKG_RECORD_TYPE_ATTR_FIELDS, &value);
+    pr_clear_value (&value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup0;
+      }
+  }
+
+  // attribute comment
+  if (rec_type.comment.length() > 0)
+    {
+      db_make_string (&value, rec_type.comment.data());
+      err = dbt_put_internal (obt, PKG_RECORD_TYPE_ATTR_COMMENT, &value);
+      pr_clear_value (&value);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup0;
+	}
+    }
+
+  // finish object
+  object = dbt_finish_object (obt);
+  if (!object)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup0;
+    }
+  obt = NULL;
+
+  // flush instance
+  err = locator_flush_instance (object);
+  if (err != NO_ERROR)
+    {
+      obj_delete (object);
+      goto error;
+    }
+
+  *mop_out = object;
+  return NO_ERROR;
+
+cleanup0:
+  assert (obt);
+  dbt_abort_object (obt);
+
+error:
+  return err;
+}
+
+static int
+sp_add_pkg_and_related (const char *unique_name, const char *owner_name, MOP owner,
+			const char *scode_spec, const char *scode_body, const char *comment,
+			const PLCSQL_COMPILE_RESPONSE &pkg_compile_response, MOP pkg_mop)
+{
+  DB_OBJECT *classobj, *object;
+  DB_OTMPL *obt;
+  DB_VALUE value, current_datetime, v;
+  int save, err, size, i;
+  const char *pkg_name, *class_name, *compile_id;
+  DB_SET *seq;
+  MOP mop, code_mop;
+  std::vector<pkg_sp_arg_default> arg_defaults;
+  size_t n_args;
+
+  err = NO_ERROR;
+  obt = NULL;
+  code_mop = NULL;
+  pkg_name = unique_name + strlen (owner_name) + 1;	// +1: dot in <user>.<package>
+  compile_id = pkg_compile_response.compile_id.data();
+  class_name = pkg_compile_response.class_name.data();
+
+  // before writing any row of the package
+  err = jsp_eval_pkg_sp_arg_defaults (pkg_compile_response, arg_defaults);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  err = db_sys_datetime (&current_datetime);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  AU_SAVE_AND_DISABLE (save);    // side effect 1
+
+  classobj = db_find_class (CT_PACKAGE_NAME);
+  if (classobj == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup1;
+    }
+
+  // pkg_mop is the package that CREATE OR REPLACE PACKAGE overwrites: the caller deleted the other rows of it
+  // with jsp_drop_pkg_contents ()
+  if (pkg_mop == NULL)
+    {
+      obt = dbt_create_object_internal (classobj, false);
+    }
+  else
+    {
+      obt = dbt_edit_object (pkg_mop);
+    }
+  if (!obt)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup1;
+    } // side effect 2
+
+  // attribute unique_name
+  db_make_string (&value, unique_name);
+  err = dbt_put_internal (obt, PKG_ATTR_UNIQUE_NAME, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup2;
+    }
+
+  // attribute pkg_name
+  db_make_string (&value, pkg_name);
+  err = dbt_put_internal (obt, PKG_ATTR_PKG_NAME, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup2;
+    }
+
+  // attribute flags
+  db_make_int (&value, 0);  // bit0 == 0: not a system generated package
+  err = dbt_put_internal (obt, PKG_ATTR_FLAGS, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup2;
+    }
+
+  // attribute owner
+  db_make_object (&value, owner);
+  err = dbt_put_internal (obt, PKG_ATTR_OWNER, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup2;
+    }
+
+  // attribute comment
+  if (comment && comment[0])
+    {
+      db_make_string (&value, comment);
+    }
+  else
+    {
+      db_make_null (&value);
+    }
+  err = dbt_put_internal (obt, PKG_ATTR_COMMENT, &value);
+  pr_clear_value (&value);
+  if (err != NO_ERROR)
+    {
+      goto cleanup2;
+    }
+
+  // attribute created_time: a replaced package keeps it
+  if (pkg_mop == NULL)
+    {
+      err = dbt_put_internal (obt, PKG_ATTR_CREATED_TIME, &current_datetime);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup2;
+	}
+    }
+
+  // attribute updated_time
+  err = dbt_put_internal (obt, PKG_ATTR_UPDATED_TIME, &current_datetime);
+  if (err != NO_ERROR)
+    {
+      goto cleanup2;
+    }
+
+  // Create the package object before the rows referring to it, so that they get their pkg_of at
+  // creation: pkg_of is part of the primary key (pkg_of, name) of the member tables.
+  object = dbt_finish_object (obt);
+  if (!object)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup2;
+    }
+  obt = NULL;
+
+  err = locator_flush_instance (object);
+  if (err != NO_ERROR)
+    {
+      if (pkg_mop == NULL)
+	{
+	  obj_delete (object);
+	}
+      goto cleanup1;
+    }
+
+  // the rest of the attributes refer to the rows created below
+  obt = dbt_edit_object (object);
+  if (!obt)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup1;
+    }
+
+  // insert or update into _db_package_code
+  {
+    pkg_code_columns cols;
+
+    cols.pkg_of = object;
+    cols.class_name = class_name;
+    cols.compile_id = compile_id;
+    cols.scode_spec = scode_spec;
+    if (scode_body && scode_body[0])
+      {
+	cols.scode_body = scode_body;
+      }
+    cols.ocode = pkg_compile_response.compiled_code.data ();
+    err = jsp_put_pkg_code (&code_mop, unique_name, owner, cols);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+
+    db_make_object (&v, code_mop);
+    err = dbt_put_internal (obt, PKG_ATTR_CODE, &v);
+    pr_clear_value (&v);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+  }
+
+  // insert into _db_stored_procedure and _db_stored_procedure_args (NOTE: but not into _db_stored_procedure_code)
+  {
+    seq = set_create_sequence (0);
+    if (!seq)
+      {
+	ASSERT_ERROR_AND_SET (err);
+	goto cleanup2;
+      }
+
+    i = 0;
+    n_args = 0;
+    for (const cubpl::pkg_sp &sp: pkg_compile_response.sp)
+      {
+	err = sp_add_pkg_sp (&mop, object, owner, current_datetime, unique_name, class_name, sp,
+			     arg_defaults.data () + n_args);
+	n_args += sp.args.size ();
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup2;
+	  }
+
+	db_make_object (&v, mop);
+	err = set_put_element (seq, i, &v);
+	pr_clear_value (&v);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup2;
+	  }
+
+	i++;
+      }
+    db_make_sequence (&value, seq);
+    err = dbt_put_internal (obt, PKG_ATTR_PROCEDURES, &value);
+    pr_clear_value (&value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+
+    db_make_int (&value, i);
+    err = dbt_put_internal (obt, PKG_ATTR_PROCEDURE_COUNT, &value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+  }
+
+  // insert into _db_package_var
+  {
+    seq = set_create_sequence (0);
+    if (!seq)
+      {
+	ASSERT_ERROR_AND_SET (err);
+	goto cleanup2;
+      }
+
+    i = 0;
+    for (const cubpl::pkg_var &var: pkg_compile_response.var)
+      {
+
+	err = sp_add_pkg_var (&mop, object, var);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup2;
+	  }
+
+	db_make_object (&v, mop);
+	err = set_put_element (seq, i, &v);
+	pr_clear_value (&v);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup2;
+	  }
+
+	i++;
+      }
+    db_make_sequence (&value, seq);
+    err = dbt_put_internal (obt, PKG_ATTR_VARIABLES, &value);
+    pr_clear_value (&value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+
+    db_make_int (&value, i);
+    err = dbt_put_internal (obt, PKG_ATTR_VARIABLE_COUNT, &value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+  }
+
+  // insert into _db_package_exception
+  {
+    seq = set_create_sequence (0);
+    if (!seq)
+      {
+	ASSERT_ERROR_AND_SET (err);
+	goto cleanup2;
+      }
+
+    i = 0;
+    for (const cubpl::pkg_exception &exc: pkg_compile_response.exception)
+      {
+
+	err = sp_add_pkg_exception (&mop, object, exc);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup2;
+	  }
+
+	db_make_object (&v, mop);
+	err = set_put_element (seq, i, &v);
+	pr_clear_value (&v);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup2;
+	  }
+
+	i++;
+      }
+    db_make_sequence (&value, seq);
+    err = dbt_put_internal (obt, PKG_ATTR_EXCEPTIONS, &value);
+    pr_clear_value (&value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+
+    db_make_int (&value, i);
+    err = dbt_put_internal (obt, PKG_ATTR_EXCEPTION_COUNT, &value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+  }
+
+  // insert into _db_package_cursor
+  {
+    seq = set_create_sequence (0);
+    if (!seq)
+      {
+	ASSERT_ERROR_AND_SET (err);
+	goto cleanup2;
+      }
+
+    i = 0;
+    for (const cubpl::pkg_cursor &cr: pkg_compile_response.cursor)
+      {
+
+	err = sp_add_pkg_cursor (&mop, object, cr);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup2;
+	  }
+
+	db_make_object (&v, mop);
+	err = set_put_element (seq, i, &v);
+	pr_clear_value (&v);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup2;
+	  }
+
+	i++;
+      }
+    db_make_sequence (&value, seq);
+    err = dbt_put_internal (obt, PKG_ATTR_CURSORS, &value);
+    pr_clear_value (&value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+
+    db_make_int (&value, i);
+    err = dbt_put_internal (obt, PKG_ATTR_CURSOR_COUNT, &value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+  }
+
+  // insert into _db_package_record_type
+  {
+    seq = set_create_sequence (0);
+    if (!seq)
+      {
+	ASSERT_ERROR_AND_SET (err);
+	goto cleanup2;
+      }
+
+    i = 0;
+    for (const cubpl::pkg_rec_type &rt: pkg_compile_response.rec_type)
+      {
+
+	err = sp_add_pkg_rec_type (&mop, object, rt);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup2;
+	  }
+
+	db_make_object (&v, mop);
+	err = set_put_element (seq, i, &v);
+	pr_clear_value (&v);
+	if (err != NO_ERROR)
+	  {
+	    set_free (seq);
+	    goto cleanup2;
+	  }
+
+	i++;
+      }
+    db_make_sequence (&value, seq);
+    err = dbt_put_internal (obt, PKG_ATTR_RECORD_TYPES, &value);
+    pr_clear_value (&value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+
+    db_make_int (&value, i);
+    err = dbt_put_internal (obt, PKG_ATTR_RECORD_TYPE_COUNT, &value);
+    if (err != NO_ERROR)
+      {
+	goto cleanup2;
+      }
+  }
+
+  // finish object
+  if (dbt_finish_object (obt) == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto cleanup2;
+    }
+  obt = NULL;
+
+  // flush instance
+  err = locator_flush_instance (object);
+  if (err != NO_ERROR)
+    {
+      goto cleanup1;
+    }
+
+cleanup2:
+  if (obt)
+    {
+      dbt_abort_object (obt);
+    }
+
+cleanup1:
+
+  AU_RESTORE (save);
+  pr_clear_value (&current_datetime);
+
+  return err;
+}
+
+/*
+ * jsp_rewrite_pkg_code - print a CREATE PACKAGE [BODY] statement to be saved as the source of the package
+ *   return: CREATE OR REPLACE PACKAGE [BODY] without the owner name and the comment, or NULL with an error set
+ *   parser(in): parser context
+ *   statement(in): a PT_CREATE_PACKAGE node
+ *
+ * Note: the same rewriting as for stored procedures (CBRD-26513, CBRD-26514), so that unloaddb can print it with
+ *       the owner and the comment of the catalog
+ */
+static const char *
+jsp_rewrite_pkg_code (PARSER_CONTEXT *parser, PT_NODE *statement)
+{
+  const char *rewritten_code;
+  int custom_print_saved = parser->custom_print;
+
+  // quote the names as unloaddb does: a name can be a PL/CSQL keyword that is not an SQL one, such as "raise"
+  parser->custom_print |= PT_PRINT_NO_SPECIFIED_USER_NAME | PT_PRINT_QUOTES;
+  parser->flag.is_unloading_plcsql_def = 1;
+  rewritten_code = parser_print_tree (parser, statement);
+  parser->flag.is_unloading_plcsql_def = 0;
+
+  parser->custom_print = custom_print_saved;
+
+  return rewritten_code;
+}
+
+/*
+ * jsp_set_stored_pkg_compile_error - set the error of compiling the stored spec or body of a package
+ *   parser(in/out): parser environment
+ *   response(in): the response of the compiler
+ *   part(in): "spec" or "body"
+ *
+ * Note: The position of the error is in the stored source, not in the statement, so it is written in the message
+ *       instead of being recorded as a position in the statement.
+ */
+static void
+jsp_set_stored_pkg_compile_error (PARSER_CONTEXT *parser, const PLCSQL_COMPILE_RESPONSE &response, const char *part)
+{
+  std::string msg;
+
+  if (response.err_line > 0)
+    {
+      msg = "in line " + std::to_string (response.err_line) + ", column " + std::to_string (response.err_column)
+	    + " of the " + part + " stored for the package: " + response.err_msg;
+    }
+  else
+    {
+      msg = std::string ("in the ") + part + " stored for the package: " + response.err_msg;
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PKG_COMPILE_ERROR, 1, msg.c_str ());
+  pt_record_error (parser, parser->statement_number, 0, 0, er_msg (), NULL);
+}
+
+/*
+ * jsp_compile_pkg_body - compile the body of a package with its spec, and keep what the body gives: the compile id,
+ *                        the SQL data access of the routines, the body source and the object code
+ *   return: error code
+ *   scode_spec(in): the spec source, or NULL if the package has no spec. Then the body is only checked for its
+ *                   syntax, and kept without object code.
+ *   scode_body(in): the body source to compile
+ *   scode_body_to_save(in): the body source to keep
+ *   is_stored_body(in): whether the body is the stored one, not the one in the statement
+ *
+ * Note: The SQL statements in the body are checked against the catalog. A call in them of a routine of the same
+ *       package (SELECT pk.f () ... in the body of pk) needs the rows of the package, so the body is compiled after
+ *       the rows are made from the spec.
+ */
+static int
+jsp_compile_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, MOP owner_mop, const char *owner_name,
+		      const char *scode_spec, const char *scode_body, const char *scode_body_to_save, bool is_stored_body)
+{
+  int err;
+  PLCSQL_COMPILE_REQUEST pkg_compile_request;
+  PLCSQL_COMPILE_RESPONSE pkg_compile_response;
+  pkg_code_columns cols;
+
+  if (scode_spec == NULL)
+    {
+      pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_BODY;
+    }
+  else
+    {
+      pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
+      pkg_compile_request.code.assign (scode_spec);
+    }
+  pkg_compile_request.body_code.assign (scode_body);
+  pkg_compile_request.owner.assign (owner_name);
+
+  au_perform_push_user (owner_mop);
+  err = plcsql_compile (pkg_compile_request, pkg_compile_response);
+  au_perform_pop_user ();
+
+  if (err != NO_ERROR || pkg_compile_response.err_code != NO_ERROR)
+    {
+      if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
+	{
+	  /* as in jsp_create_stored_procedure_internal () */
+	  return ER_LK_UNILATERALLY_ABORTED;
+	}
+
+      err = ER_PKG_COMPILE_ERROR;
+      if (is_stored_body)
+	{
+	  jsp_set_stored_pkg_compile_error (parser, pkg_compile_response, "body");
+	}
+      else
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
+	  pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
+			   er_msg (), NULL);
+	}
+      return err;
+    }
+
+  cols.scode_body = scode_body_to_save;
+  if (scode_spec == NULL)
+    {
+      // without the spec, the body has no object code
+      return jsp_put_pkg_code (NULL, unique_name, owner_mop, cols);
+    }
+
+  err = jsp_set_pkg_sp_sql_data_access (unique_name, pkg_compile_response.sp);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  cols.compile_id = pkg_compile_response.compile_id.data ();
+  cols.ocode = pkg_compile_response.compiled_code.data ();
+  err = jsp_put_pkg_code (NULL, unique_name, owner_mop, cols);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  return jsp_set_pkg_updated_time (unique_name);
+}
+
+static int
+jsp_create_pkg_body (PARSER_CONTEXT *parser, PT_NODE *statement, const char *unique_name, const char *owner_name,
+		     MOP owner_mop)
+{
+  int err;
+  DB_VALUE value;
+  const char *source;
+
+  // does it already exist?
+  err = jsp_get_pkg_scode_body (unique_name, &value);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  if (!DB_IS_NULL (&value))
+    {
+      pr_clear_value (&value);
+      if (statement->info.pkg.or_replace)
+	{
+	  // OK. it will be overwritten
+	}
+      else
+	{
+	  err = ER_PKG_BODY_ALREADY_EXIST;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
+	  return err;
+	}
+    }
+
+  // save the rewritten code, not the user code sent to the compiler
+  source = jsp_rewrite_pkg_code (parser, statement);
+  if (source == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+
+  err = jsp_get_pkg_scode_spec (unique_name, &value);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  // package spec has not been updated, and hence no spec-related updates in system tables
+  assert (statement->sql_user_text && statement->sql_user_text_len);
+  std::string body_code (statement->sql_user_text, statement->sql_user_text_len);
+  err = jsp_compile_pkg_body (parser, unique_name, owner_mop, owner_name,
+			      DB_IS_NULL (&value) ? NULL : db_get_string (&value), body_code.c_str (), source, false);
+  pr_clear_value (&value);
+
+  return err;
+}
+
+static int
+jsp_create_pkg_spec (PARSER_CONTEXT *parser, PT_NODE *statement, const char *unique_name, const char *owner_name,
+		     MOP owner_mop,
+		     const char *comment)
+{
+  int err;
+  PLCSQL_COMPILE_REQUEST pkg_compile_request;
+  PLCSQL_COMPILE_RESPONSE pkg_compile_response;
+  DB_VALUE scode_body_value;
+  MOP pkg_mop;
+
+  err = NO_ERROR;
+
+  // read and keep the body code, if any
+  err = jsp_get_pkg_scode_body (unique_name, &scode_body_value);
+  if (err != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  // does it already exist?
+  pkg_mop = jsp_find_pkg (unique_name);
+  if (pkg_mop)
+    {
+      if (statement->info.pkg.or_replace)
+	{
+	  // Delete everything of the existing package but its _db_package row, which sp_add_pkg_and_related ()
+	  // overwrites below. The grants on the package refer to the OID of that row, so they are kept (CBRD-27720).
+	  err = jsp_drop_pkg_contents (unique_name, pkg_mop);
+	  if (err != NO_ERROR)
+	    {
+	      pr_clear_value (&scode_body_value);
+	      goto error_exit;
 	    }
 	}
       else
 	{
-	  // empty out is considered NULL
-	  is_null = true;
+	  err = ER_PKG_ALREADY_EXIST;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
+	  pr_clear_value (&scode_body_value);
+	  goto error_exit;
 	}
     }
 
-  return error;
+  // send package compile request to PL server and receive the response
+
+  assert (statement->sql_user_text && statement->sql_user_text_len);
+  // The spec is compiled alone first, and the rows of the package are made from it. The body, if any, is compiled
+  // with the spec after that (see jsp_compile_pkg_body ()).
+  pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
+  pkg_compile_request.code.assign (statement->sql_user_text, statement->sql_user_text_len);
+  pkg_compile_request.owner.assign (owner_name);
+
+  au_perform_push_user (owner_mop);
+  err = plcsql_compile (pkg_compile_request, pkg_compile_response);
+  au_perform_pop_user ();
+
+  if (err == NO_ERROR && pkg_compile_response.err_code == NO_ERROR)
+    {
+      // save the rewritten spec code, not the user code sent to the compiler
+      const char *source = jsp_rewrite_pkg_code (parser, statement);
+      if (source == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (err);
+	  pr_clear_value (&scode_body_value);
+	  goto error_exit;
+	}
+      err = sp_add_pkg_and_related (unique_name, owner_name, owner_mop, source, "", comment, pkg_compile_response,
+				    pkg_mop);
+      if (err == NO_ERROR && !DB_IS_NULL (&scode_body_value))
+	{
+	  // the body code is the saved one
+	  err = jsp_compile_pkg_body (parser, unique_name, owner_mop, owner_name, pkg_compile_request.code.c_str (),
+				      db_get_string (&scode_body_value), db_get_string (&scode_body_value), true);
+	}
+      pr_clear_value (&scode_body_value);
+      if (err != NO_ERROR)
+	{
+	  goto error_exit;
+	}
+    }
+  else if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
+    {
+      /* as in jsp_create_stored_procedure_internal () */
+      err = ER_LK_UNILATERALLY_ABORTED;
+      goto error_exit;
+    }
+  else
+    {
+      pr_clear_value (&scode_body_value);
+      err = ER_PKG_COMPILE_ERROR;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
+      pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
+		       er_msg (), NULL);
+      goto error_exit;
+    }
+
+  return NO_ERROR;
+
+error_exit:
+  return err;
+}
+
+/*
+ * jsp_create_package
+ *   return: if failed return error code else execute jsp_add_stored_procedure
+ *           function
+ *   parser(in/out): parser environment
+ *   statement(in): a statement node
+ *
+ * Note:
+ */
+
+#define SAVEPOINT_CREATE_PACKAGE "CREATEPACKAGE"
+
+int
+jsp_create_package (PARSER_CONTEXT *parser, PT_NODE *statement)
+{
+  int err;
+  const char *unique_name;
+  char downcased[DB_MAX_IDENTIFIER_LENGTH + 1];
+  char owner_name[DB_MAX_USER_LENGTH];
+  MOP owner;
+
+  err = NO_ERROR;
+  owner_name[0] = '\0';
+
+  CHECK_MODIFICATION_ERROR ();
+  assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
+
+  // get unique_name, owner_name, and owner
+  {
+    unique_name = PT_NODE_PKG_NAME (statement);
+    sm_downcase_name (unique_name, downcased, DB_MAX_IDENTIFIER_LENGTH + 1);
+    unique_name = downcased;
+
+    if (sm_qualifier_name (unique_name, owner_name, DB_MAX_USER_LENGTH) == NULL)
+      {
+	ASSERT_ERROR ();
+	goto error_exit;
+      }
+    assert (owner_name[0]);     // package name has its owner name at this point of execution
+    owner = db_find_user (owner_name);
+    if (owner == NULL)
+      {
+	// for safeguard: it is already checked in pt_check_create_stored_procedure ()
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_USER_NAME, 1, owner_name);
+	goto error_exit;
+      }
+  }
+
+  // A system generated package, such as the built-in dbms_output, cannot be created or replaced,
+  // and neither can its body: the drop paths refuse it, so whatever got created could not be dropped.
+  {
+    MOP pkg_mop = jsp_find_pkg (unique_name);
+    bool is_system = false;
+
+    if (pkg_mop == NULL && er_errid () != NO_ERROR)
+      {
+	err = er_errid ();
+	goto error_exit;
+      }
+    if (pkg_mop != NULL)
+      {
+	err = jsp_is_system_generated_pkg (pkg_mop, &is_system);
+	if (err != NO_ERROR)
+	  {
+	    goto error_exit;
+	  }
+      }
+    if (is_system)
+      {
+	err = ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	goto error_exit;
+      }
+  }
+
+  err = tran_system_savepoint (SAVEPOINT_CREATE_PACKAGE);
+  if (err != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  if (statement->info.pkg.for_body)
+    {
+      err = jsp_create_pkg_body (parser, statement, unique_name, owner_name, owner);
+      if (err != NO_ERROR)
+	{
+	  goto rollback;
+	}
+    }
+  else
+    {
+      const char *comment = PT_NODE_PKG_COMMENT (statement);
+      err = jsp_create_pkg_spec (parser, statement, unique_name, owner_name, owner, comment);
+      if (err != NO_ERROR)
+	{
+	  goto rollback;
+	}
+    }
+
+  return NO_ERROR;
+
+rollback:
+  tran_abort_upto_system_savepoint (SAVEPOINT_CREATE_PACKAGE);
+
+error_exit:
+  return (err == NO_ERROR) ? er_errid () : err;
+}
+
+/*
+ * jsp_set_pkg_comment - set the comment of a package
+ *   return: error code
+ *   pkg_mop(in): the _db_package row
+ *   comment(in): the comment. An empty one is stored as NULL, as CREATE PACKAGE does
+ */
+static int
+jsp_set_pkg_comment (MOP pkg_mop, const char *comment)
+{
+  int err, save;
+  DB_VALUE value;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  if (comment && comment[0])
+    {
+      db_make_string (&value, comment);
+    }
+  else
+    {
+      db_make_null (&value);
+    }
+
+  err = obj_set (pkg_mop, PKG_ATTR_COMMENT, &value);
+  if (err == NO_ERROR)
+    {
+      err = db_put_obj_timestamps (pkg_mop, false);
+    }
+
+  AU_RESTORE (save);
+
+  return err;
+}
+
+/*
+ * jsp_rebuild_pkg - compile the stored source of a package again, and rebuild the rows of the package
+ *   return: error code
+ *   parser(in/out): parser environment, to record a compile error in
+ *   unique_name(in): the unique name of the package
+ *   pkg_mop(in): the _db_package row of the package
+ *   owner(in): the owner to compile the package for and to give it to. It is the current owner for ALTER PACKAGE ...
+ *              COMPILE, and the new owner for ALTER PACKAGE ... OWNER TO.
+ *   owner_name(in): the downcased name of the owner
+ *   new_unique_name(in): the unique name of the package under the owner. It is unique_name for the current owner.
+ *
+ * Note: it does what CREATE OR REPLACE PACKAGE does with the stored spec and body. The _db_package row is kept,
+ *       and so are the privileges granted on it (CBRD-27720) and its comment. The other rows of the package are
+ *       made again from the compile result. A compile error leaves them to the caller to roll back.
+ */
+static int
+jsp_rebuild_pkg (PARSER_CONTEXT *parser, const char *unique_name, MOP pkg_mop, MOP owner, const char *owner_name,
+		 const char *new_unique_name)
+{
+  int err, save;
+  DB_VALUE scode_spec_value, scode_body_value, comment_value;
+  PLCSQL_COMPILE_REQUEST pkg_compile_request;
+  PLCSQL_COMPILE_RESPONSE pkg_compile_response;
+  std::string comment;
+
+  db_make_null (&scode_spec_value);
+  db_make_null (&scode_body_value);
+  db_make_null (&comment_value);
+
+  AU_SAVE_AND_DISABLE (save);
+
+  // the stored source and comment
+  err = jsp_get_pkg_scode_spec (unique_name, &scode_spec_value);
+  if (err != NO_ERROR)
+    {
+      goto exit;
+    }
+  // every package that has a _db_package row, but a system generated one, has its spec source
+  assert (!DB_IS_NULL (&scode_spec_value));
+
+  err = jsp_get_pkg_scode_body (unique_name, &scode_body_value);
+  if (err != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  err = db_get (pkg_mop, PKG_ATTR_COMMENT, &comment_value);
+  if (err != NO_ERROR)
+    {
+      goto exit;
+    }
+  if (!DB_IS_NULL (&comment_value))
+    {
+      comment.assign (db_get_string (&comment_value));
+    }
+
+  // as jsp_create_pkg_spec () does, the spec is compiled alone first, and the body with it after the rows are made
+  pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
+  pkg_compile_request.code.assign (db_get_string (&scode_spec_value));
+  pkg_compile_request.owner.assign (owner_name);
+
+  // as jsp_create_pkg_spec () does, delete the rows of the package but its _db_package row before compiling it
+  err = jsp_drop_pkg_contents (unique_name, pkg_mop);
+  if (err != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  au_perform_push_user (owner);
+  err = plcsql_compile (pkg_compile_request, pkg_compile_response);
+  au_perform_pop_user ();
+
+  if (err != NO_ERROR || pkg_compile_response.err_code != NO_ERROR)
+    {
+      if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
+	{
+	  /* as in jsp_create_stored_procedure_internal () */
+	  err = ER_LK_UNILATERALLY_ABORTED;
+	  goto exit;
+	}
+      err = ER_PKG_COMPILE_ERROR;
+      jsp_set_stored_pkg_compile_error (parser, pkg_compile_response, "spec");
+      goto exit;
+    }
+
+  err = sp_add_pkg_and_related (new_unique_name, owner_name, owner, pkg_compile_request.code.data (), "",
+				comment.c_str (), pkg_compile_response, pkg_mop);
+  if (err == NO_ERROR && !DB_IS_NULL (&scode_body_value))
+    {
+      err = jsp_compile_pkg_body (parser, new_unique_name, owner, owner_name, pkg_compile_request.code.data (),
+				  db_get_string (&scode_body_value), db_get_string (&scode_body_value), true);
+    }
+
+exit:
+  AU_RESTORE (save);
+
+  pr_clear_value (&scode_spec_value);
+  pr_clear_value (&scode_body_value);
+  pr_clear_value (&comment_value);
+
+  return err;
+}
+
+/*
+ * jsp_alter_package - ALTER PACKAGE <package> { COMPILE | [OWNER TO <user>] [COMMENT '<comment>'] }
+ *   return: error code
+ *   parser(in/out): parser environment
+ *   statement(in): a statement node
+ */
+
+#define SAVEPOINT_ALTER_PACKAGE "ALTERPACKAGE"
+
+int
+jsp_alter_package (PARSER_CONTEXT *parser, PT_NODE *statement)
+{
+  int err = NO_ERROR;
+  const char *unique_name;
+  char downcased[DB_MAX_IDENTIFIER_LENGTH + 1];
+  char owner_name[DB_MAX_USER_LENGTH];
+  char new_owner_name[DB_MAX_USER_LENGTH];
+  char new_unique_name[DB_MAX_IDENTIFIER_LENGTH + 1];
+  char *name;
+  MOP owner_mop, pkg_mop, new_owner_mop = NULL;
+  bool is_system;
+  bool has_savepoint = false;
+
+  CHECK_MODIFICATION_ERROR ();
+  assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
+  assert (statement->info.pkg.recompile || statement->info.pkg.owner || statement->info.pkg.comment);
+
+  unique_name = PT_NODE_PKG_NAME (statement);
+  sm_downcase_name (unique_name, downcased, DB_MAX_IDENTIFIER_LENGTH + 1);
+  unique_name = downcased;
+
+  owner_name[0] = '\0';
+  if (sm_qualifier_name (unique_name, owner_name, DB_MAX_USER_LENGTH) == NULL)
+    {
+      // a system class name is left unqualified (see pt_set_user_specified_name ()),
+      // and no package can have it (see pt_check_create_package ())
+      assert (sm_check_system_class_by_name (unique_name));
+      err = ER_PKG_NOT_EXIST;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
+      goto exit;
+    }
+  assert (owner_name[0]);     // package name has its owner name at this point of execution
+
+  // a package body created without its spec has a _db_package_code row but no _db_package row
+  pkg_mop = jsp_find_pkg (unique_name);
+  if (pkg_mop == NULL)
+    {
+      err = er_errid ();
+      if (err == NO_ERROR)
+	{
+	  err = ER_PKG_NOT_EXIST;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
+	}
+      goto exit;
+    }
+
+  err = jsp_is_system_generated_pkg (pkg_mop, &is_system);
+  if (err != NO_ERROR)
+    {
+      goto exit;
+    }
+  if (is_system)
+    {
+      err = ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+      goto exit;
+    }
+
+  owner_mop = db_find_user (owner_name);
+  if (owner_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto exit;
+    }
+
+  // only a dba group member can change the owner, and only the owner or a dba group member can do the others
+  if (statement->info.pkg.owner != NULL)
+    {
+      if (!au_is_dba_group_member (Au_user))
+	{
+	  err = ER_AU_DBA_ONLY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, "ALTER PACKAGE ... OWNER TO");
+	  goto exit;
+	}
+
+      new_owner_mop = db_find_user (statement->info.pkg.owner->info.name.original);
+      if (new_owner_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (err);
+	  goto exit;
+	}
+    }
+  else if (!ws_is_same_object (owner_mop, Au_user) && !au_is_dba_group_member (Au_user))
+    {
+      err = ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, "alter");
+      goto exit;
+    }
+
+  err = tran_system_savepoint (SAVEPOINT_ALTER_PACKAGE);
+  if (err != NO_ERROR)
+    {
+      goto exit;
+    }
+  has_savepoint = true;
+
+  // changing the owner to the current one changes nothing
+  if (new_owner_mop != NULL && !ws_is_same_object (new_owner_mop, owner_mop))
+    {
+      // the unique name of the package under the new owner
+      name = au_get_user_name (new_owner_mop);
+      if (name == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (err);
+	  goto exit;
+	}
+      sm_downcase_name (name, new_owner_name, DB_MAX_USER_LENGTH);
+      db_ws_free_and_init (name);
+      snprintf (new_unique_name, sizeof (new_unique_name), "%s.%s", new_owner_name, sm_remove_qualifier_name (unique_name));
+
+      // the new owner must not have a package of the name, nor a package body created without its spec
+      if (jsp_find_pkg (new_unique_name) != NULL)
+	{
+	  err = ER_PKG_ALREADY_EXIST;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, new_unique_name);
+	  goto exit;
+	}
+      else if (er_errid () != NO_ERROR)
+	{
+	  err = er_errid ();
+	  goto exit;
+	}
+      if (jsp_find_pkg_code (new_unique_name) != NULL)
+	{
+	  err = ER_PKG_BODY_ALREADY_EXIST;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, new_unique_name);
+	  goto exit;
+	}
+      else if (er_errid () != NO_ERROR)
+	{
+	  err = er_errid ();
+	  goto exit;
+	}
+
+      // the privileges granted by the old owner become those granted by the new owner,
+      // and those granted to the new owner are revoked
+      err = au_object_owner_change_privileges (DB_OBJECT_PACKAGE, pkg_mop, owner_mop, new_owner_mop, unique_name);
+      if (err != NO_ERROR)
+	{
+	  goto exit;
+	}
+
+      // the unique name and the generated class name have the owner name, and the unqualified names in the
+      // package are now resolved for the new owner
+      err = jsp_rebuild_pkg (parser, unique_name, pkg_mop, new_owner_mop, new_owner_name, new_unique_name);
+      if (err != NO_ERROR)
+	{
+	  goto exit;
+	}
+    }
+
+  if (statement->info.pkg.recompile)
+    {
+      err = jsp_rebuild_pkg (parser, unique_name, pkg_mop, owner_mop, owner_name, unique_name);
+      if (err != NO_ERROR)
+	{
+	  goto exit;
+	}
+    }
+
+  if (statement->info.pkg.comment != NULL)
+    {
+      err = jsp_set_pkg_comment (pkg_mop, PT_NODE_PKG_COMMENT (statement));
+      if (err != NO_ERROR)
+	{
+	  goto exit;
+	}
+    }
+
+exit:
+  if (err != NO_ERROR && has_savepoint)
+    {
+      tran_abort_upto_system_savepoint (SAVEPOINT_ALTER_PACKAGE);
+    }
+
+  return err;
+}
+
+/*
+ * jsp_drop_package
+ *   return: if failed return error code else execute jsp_add_stored_procedure
+ *           function
+ *   parser(in/out): parser environment
+ *   statement(in): a statement node
+ *
+ * Note:
+ */
+
+#define SAVEPOINT_DROP_PACKAGE "DROPPACKAGE"
+
+int
+jsp_drop_package (PARSER_CONTEXT *parser, PT_NODE *statement)
+{
+  int err = NO_ERROR;
+  char downcased[DB_MAX_IDENTIFIER_LENGTH + 1];
+  char owner_name[DB_MAX_USER_LENGTH];
+  MOP owner_mop, pkg_mop;
+
+  CHECK_MODIFICATION_ERROR ();
+  assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
+
+  // validate all packages before setting a savepoint
+  for (PT_NODE *name_node = statement->info.pkg.name; name_node != NULL; name_node = name_node->next)
+    {
+      const char *unique_name = name_node->info.name.original;
+      sm_downcase_name (unique_name, downcased, DB_MAX_IDENTIFIER_LENGTH + 1);
+      unique_name = downcased;
+
+      // check for duplicate names in the list
+      for (PT_NODE *prev_node = statement->info.pkg.name; prev_node != name_node; prev_node = prev_node->next)
+	{
+	  if (intl_identifier_casecmp (unique_name, prev_node->info.name.original) == 0)
+	    {
+	      err = ER_PKG_DUPLICATE_NAME;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
+	      goto error_exit;
+	    }
+	}
+
+      owner_name[0] = '\0';
+
+      if (sm_qualifier_name (unique_name, owner_name, DB_MAX_USER_LENGTH) == NULL)
+	{
+	  // a system class name is left unqualified (see pt_set_user_specified_name ()),
+	  // and no package can have it (see pt_check_create_package ())
+	  assert (sm_check_system_class_by_name (unique_name));
+	  if (statement->info.pkg.if_exists)
+	    {
+	      continue;
+	    }
+	  err = statement->info.pkg.for_body ? ER_PKG_BODY_NOT_EXIST : ER_PKG_NOT_EXIST;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
+	  goto error_exit;
+	}
+      assert (owner_name[0]);     // package name has its owner name at this point of execution
+
+      owner_mop = db_find_user (owner_name);
+      if (owner_mop == NULL)
+	{
+	  // for safeguard: it is already checked in pt_check_create_stored_procedure ()
+	  err = ER_AU_INVALID_USER_NAME;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, owner_name);
+	  goto error_exit;
+	}
+
+      // only the owner or a dba group member can drop it
+      if (!ws_is_same_object (owner_mop, Au_user) && !au_is_dba_group_member (Au_user))
+	{
+	  err = ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, "drop");
+	  goto error_exit;
+	}
+
+      // check if it is system generated
+      pkg_mop = jsp_find_pkg (unique_name);
+      if (pkg_mop)
+	{
+	  bool is_system;
+
+	  err = jsp_is_system_generated_pkg (pkg_mop, &is_system);
+	  if (err != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+
+	  if (is_system)
+	    {
+	      err = ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	      goto error_exit;
+	    }
+	}
+      else
+	{
+	  if (!statement->info.pkg.for_body && !statement->info.pkg.if_exists)    // if it is dropping the spec
+	    {
+	      // a package with only its body is dropped with the body
+	      if (jsp_find_pkg_code (unique_name) == NULL)
+		{
+		  if (er_errid () != NO_ERROR)
+		    {
+		      err = er_errid ();
+		      goto error_exit;
+		    }
+		  err = ER_PKG_NOT_EXIST;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
+		  goto error_exit;
+		}
+	    }
+	}
+    }
+
+  err = tran_system_savepoint (SAVEPOINT_DROP_PACKAGE);
+  if (err != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  // drop all packages; rollback everything if any one fails
+  for (PT_NODE *name_node = statement->info.pkg.name; name_node != NULL; name_node = name_node->next)
+    {
+      const char *unique_name = name_node->info.name.original;
+      sm_downcase_name (unique_name, downcased, DB_MAX_IDENTIFIER_LENGTH + 1);
+      unique_name = downcased;
+
+      owner_name[0] = '\0';
+      if (sm_qualifier_name (unique_name, owner_name, DB_MAX_USER_LENGTH) == NULL)
+	{
+	  assert (statement->info.pkg.if_exists);   // a system class name: see the validation above
+	  continue;
+	}
+      owner_mop = db_find_user (owner_name);
+
+      if (statement->info.pkg.for_body)
+	{
+	  err = jsp_drop_pkg_body (parser, unique_name, owner_name, owner_mop, statement->info.pkg.if_exists);
+	}
+      else
+	{
+	  pkg_mop = jsp_find_pkg (unique_name);
+	  if (pkg_mop == NULL)
+	    {
+	      // a package with only its body, or with neither under IF EXISTS (see the validation above)
+	      err = jsp_drop_pkg_body (parser, unique_name, owner_name, owner_mop, statement->info.pkg.if_exists);
+	    }
+	  else
+	    {
+	      err = jsp_drop_pkg (unique_name, pkg_mop, owner_mop);
+	    }
+	}
+
+      if (err != NO_ERROR)
+	{
+	  goto rollback;
+	}
+    }
+
+  return NO_ERROR;
+
+rollback:
+  tran_abort_upto_system_savepoint (SAVEPOINT_DROP_PACKAGE);
+
+error_exit:
+  return err;
 }
 
 /*
@@ -1352,6 +4403,9 @@ jsp_default_value_string (PARSER_CONTEXT *parser, PT_NODE *node, bool &is_null, 
  *
  * Note:
  */
+
+#define SAVEPOINT_CREATE_STORED_PROC "CREATESTOREDPROC"
+#define SAVEPOINT_ALTER_STORED_PROC "ALTERSTOREDPROC"
 
 int
 jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
@@ -1459,6 +4513,7 @@ jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_nam
 
   assert (check_sql != NULL && owner != NULL && owner_name != NULL && n_names > 0);
 
+  compile_request.type = PLCSQL_COMPILE_TYPE_SP;
   compile_request.code.assign (check_sql);
   compile_request.owner.assign (owner_name);
   for (i = 0; i < n_names; i++)
@@ -1469,7 +4524,7 @@ jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_nam
 
   // checked with the rights of the owner, as a PL/CSQL procedure is compiled
   au_perform_push_user (owner);
-  err = plcsql_transfer_file (compile_request, compile_response);
+  err = plcsql_compile (compile_request, compile_response);
   au_perform_pop_user ();
 
   if (err != NO_ERROR || compile_response.err_code != NO_ERROR)
@@ -1504,20 +4559,16 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
   int err = NO_ERROR;
   bool has_savepoint = false;
 
-  PLCSQL_COMPILE_REQUEST compile_request;
-  PLCSQL_COMPILE_RESPONSE compile_response;
+  PLCSQL_COMPILE_REQUEST pl_sp_compile_request;
+  PLCSQL_COMPILE_RESPONSE pl_sp_compile_response;
 
   SP_INFO sp_info;
   char *temp;
   DB_VALUE current_datetime;
+  MOP sp_mop = NULL, code_mop = NULL;
 
   CHECK_MODIFICATION_ERROR ();
-
-  if (prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BLOCK_DDL_STMT, 0);
-      return ER_BLOCK_DDL_STMT;
-    }
+  assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));    // unreachable here if it is true
 
   sp_info.is_system_generated = is_system_generated;
 
@@ -1582,7 +4633,21 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
       // default value
       // coerciable is already checked in semantic_check
       PT_NODE *default_value = p->info.sp_param.default_value;
-      if (default_value)
+      if (PT_IS_RESIDUAL_DEFAULT (default_value))
+	{
+	  // evaluated at each call: shown by its text, restored from its Compact DEFAULT Tree
+	  std::string text;
+
+	  err = jsp_encode_residual_default (parser, default_value, text, arg_info.default_expr);
+	  if (err != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+
+	  db_make_string (&arg_info.default_value, ws_copy_string (text.c_str ()));
+	  arg_info.is_optional = true;
+	}
+      else if (default_value)
 	{
 	  bool is_null;
 	  std::string default_value_str;
@@ -1629,7 +4694,8 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
       goto error_exit;
     }
 
-  sp_info.owner = owner_name[0] == '\0' ? Au_user : db_find_user (owner_name);
+  assert (owner_name[0]);       // package name has its owner name at this point of execution
+  sp_info.owner = db_find_user (owner_name);
   if (sp_info.owner == NULL)
     {
       // for safeguard: it is already checked in pt_check_create_stored_procedure ()
@@ -1640,19 +4706,20 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
   if (sp_info.lang == SP_LANG_PLCSQL)
     {
       assert (statement->sql_user_text && statement->sql_user_text_len);
-      compile_request.code.assign (statement->sql_user_text, statement->sql_user_text_len);
-      compile_request.owner.assign ((owner_name[0] == '\0') ? au_get_current_user_name () : owner_name);
+      pl_sp_compile_request.type = PLCSQL_COMPILE_TYPE_SP;
+      pl_sp_compile_request.code.assign (statement->sql_user_text, statement->sql_user_text_len);
+      pl_sp_compile_request.owner.assign ((owner_name[0] == '\0') ? au_get_current_user_name () : owner_name);
       /* a system generated procedure compiled here is always the one of a block of a trigger */
-      compile_request.line_offset = is_system_generated ? JSP_TRIGGER_BLOCK_LINE_OFFSET : 0;
+      pl_sp_compile_request.line_offset = is_system_generated ? JSP_TRIGGER_BLOCK_LINE_OFFSET : 0;
 
       // TODO: Only the owner's rights is supported for PL/CSQL
       au_perform_push_user (sp_info.owner);
-      err = plcsql_transfer_file (compile_request, compile_response);
+      err = plcsql_compile (pl_sp_compile_request, pl_sp_compile_response);
       au_perform_pop_user ();
 
-      if (err == NO_ERROR && compile_response.err_code == NO_ERROR)
+      if (err == NO_ERROR && pl_sp_compile_response.err_code == NO_ERROR)
 	{
-	  decl = compile_response.java_signature.c_str ();
+	  decl = pl_sp_compile_response.java_signature.c_str ();
 	}
       else if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
 	{
@@ -1663,12 +4730,13 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
       else
 	{
 	  err = ER_SP_COMPILE_ERROR;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_COMPILE_ERROR, 1, compile_response.err_msg.c_str ());
-	  pt_record_error (parser, parser->statement_number, compile_response.err_line, compile_response.err_column, er_msg (),
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_COMPILE_ERROR, 1, pl_sp_compile_response.err_msg.c_str ());
+	  pt_record_error (parser, parser->statement_number, pl_sp_compile_response.err_line, pl_sp_compile_response.err_column,
+			   er_msg (),
 			   NULL);
 	  goto error_exit;
 	}
-      sp_info.sql_data_access = (SP_SQL_DATA_ACCESS_TYPE) compile_response.sql_data_access;
+      sp_info.sql_data_access = (SP_SQL_DATA_ACCESS_TYPE) pl_sp_compile_response.sql_data_access;
     }
   else				/* SP_LANG_JAVA */
     {
@@ -1690,19 +4758,22 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
     }
   sp_info.updated_time = *db_get_datetime (&current_datetime);
 
+  // Everything below changes the catalog, and a failure in the middle would leave a routine
+  // without its code behind, so the savepoint covers all of it and not just the drop of an
+  // existing routine.
+  err = tran_system_savepoint (SAVEPOINT_CREATE_STORED_PROC);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  has_savepoint = true;
+
   /* check already exists */
-  if (jsp_is_exist_stored_procedure (sp_info.unique_name.data ()))
+  if (jsp_is_existing_stored_procedure (sp_info.unique_name.data ()))
     {
       if (statement->info.sp.or_replace)
 	{
-	  err = tran_system_savepoint (SAVEPOINT_CREATE_STORED_PROC);
-	  if (err != NO_ERROR)
-	    {
-	      return err;
-	    }
-	  has_savepoint = true;
-
-	  err = replace_stored_procedure (sp_info);
+	  err = replace_stored_procedure (&sp_mop, sp_info);
 	}
       else
 	{
@@ -1713,7 +4784,7 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
   else
     {
       sp_info.created_time = *db_get_datetime (&current_datetime);
-      err = sp_add_stored_procedure (sp_info);
+      err = sp_add_stored_procedure (&sp_mop, sp_info);
     }
 
   if (err != NO_ERROR)
@@ -1721,7 +4792,7 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
       goto error_exit;
     }
 
-  if (!compile_request.code.empty ())
+  if (!pl_sp_compile_request.code.empty ())
     {
       assert (sp_info.lang == SP_LANG_PLCSQL);
       SP_CODE_INFO code_info;
@@ -1737,24 +4808,33 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
       {
 	int custom_print_saved = parser->custom_print;
 
-	parser->custom_print |= PT_PRINT_NO_SPECIFIED_USER_NAME;
+	// quote the names as unloaddb does: a name can be a PL/CSQL keyword that is not an SQL one, such as "raise"
+	parser->custom_print |= PT_PRINT_NO_SPECIFIED_USER_NAME | PT_PRINT_QUOTES;
 	parser->flag.is_unloading_plcsql_def = 1;
 	rewritten_code = parser_print_tree (parser, statement);
 	parser->flag.is_unloading_plcsql_def = 0;
 
 	parser->custom_print = custom_print_saved;
       }
+      if (rewritten_code == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (err);
+	  goto error_exit;
+	}
 
       code_info.name = sp_info.target_class;
+      code_info.compile_id = pl_sp_compile_response.compile_id;
       code_info.created_time = stm.str ();
       code_info.stype = SPSC_PLCSQL;
       code_info.scode.assign (rewritten_code, strlen (rewritten_code));
-      code_info.otype = compile_response.compiled_type;
-      code_info.ocode = compile_response.compiled_code;
+      code_info.otype = SPOC_JAVA_JAR;
+      code_info.ocode = pl_sp_compile_response.compiled_code;
       code_info.owner = sp_info.owner;
+      code_info.sp_of = sp_mop;
       code_info.is_system_generated = sp_info.is_system_generated ? 1 : 0;
 
-      err = sp_add_stored_procedure_code (code_info);
+      // sp_add_stored_procedure_code () links the two rows in both directions
+      err = sp_add_stored_procedure_code (&code_mop, code_info);
       if (err != NO_ERROR)
 	{
 	  goto error_exit;
@@ -1773,6 +4853,161 @@ error_exit:
 }
 
 /*
+ * jsp_find_package_routine_of_current_user - find the routine b of the package a of the current user for a name
+ *                                            <a>.<b>
+ *   return: error code. Finding no routine is not an error
+ *   name(in): the routine name as given
+ *   sp_mop_p(out): the routine found, or NULL. It is NULL unless name is <a>.<b>
+ */
+static int
+jsp_find_package_routine_of_current_user (const char *name, MOP *sp_mop_p)
+{
+  const char *dot = strchr (name, '.');
+  int err = NO_ERROR;
+
+  *sp_mop_p = NULL;
+
+  if (dot == NULL || strchr (dot + 1, '.') != NULL)
+    {
+      return NO_ERROR;
+    }
+
+  // A system class name cannot be a package name, and jsp_user_specified_name () would not prepend the current
+  // user name to it.
+  std::string pkg_name (name, dot - name);
+  if (sm_check_system_class_by_name (pkg_name))
+    {
+      return NO_ERROR;
+    }
+
+  char *user_pkg_name = jsp_user_specified_name (pkg_name.c_str ());
+
+  if (user_pkg_name != NULL && user_pkg_name[0] != '\0')
+    {
+      std::string pkg_routine_name = std::string (user_pkg_name) + dot;
+
+      *sp_mop_p = jsp_find_stored_procedure (pkg_routine_name.c_str ());
+      if (*sp_mop_p == NULL)
+	{
+	  if (er_errid () != ER_SP_NOT_EXIST)
+	    {
+	      ASSERT_ERROR_AND_SET (err);
+	    }
+	  else
+	    {
+	      er_clear ();
+	    }
+	}
+    }
+
+  free_and_init (user_pkg_name);
+  return err;
+}
+
+/*
+ * jsp_resolve_routine - find the routine that a name written by the user refers to
+ *   return: error code
+ *   name(in): the routine name as given: <routine>, <a>.<b>, or <user>.<package>.<routine>
+ *   sp_mop_p(out): the routine found
+ *
+ * Note: <a>.<b> is the routine b of the package a of the current user when there is one, as in Oracle.
+ *       Only otherwise it is the routine b of the user a. get_user_defined_routine_info () in
+ *       method_callback.cpp reads it in the same order. Whether the current user may execute the routine
+ *       found is checked by the caller.
+ *
+ *       If no routine is found, the error of looking the name up as <user>.<routine> is set.
+ */
+int
+jsp_resolve_routine (const char *name, MOP *sp_mop_p)
+{
+  int err;
+
+  *sp_mop_p = NULL;
+
+  // <package>.<routine> of the current user
+  err = jsp_find_package_routine_of_current_user (name, sp_mop_p);
+  if (err != NO_ERROR || *sp_mop_p != NULL)
+    {
+      return err;
+    }
+
+  // <routine>, <user>.<routine>, or <user>.<package>.<routine>
+  *sp_mop_p = jsp_find_stored_procedure (name);
+  if (*sp_mop_p == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * jsp_find_standalone_routine - find the routine that ALTER PROCEDURE/FUNCTION, change_sp_owner or
+ *                               GRANT/REVOKE ... ON PROCEDURE names
+ *   return: error code
+ *   name(in): the routine name as given: <routine>, <a>.<b>, or <user>.<package>.<routine>
+ *   op_name(in): the operation, for the error message
+ *   sp_mop_p(out): the routine found
+ *
+ * Note: unlike jsp_resolve_routine (), <a>.<b> is the routine b of the user a when there is one, because a
+ *       package routine cannot be altered or granted on its own. Only otherwise it is read as
+ *       <package>.<routine> of the current user, so that a package routine it names is reported as such.
+ */
+int
+jsp_find_standalone_routine (const char *name, const char *op_name, MOP *sp_mop_p)
+{
+  MOP sp_mop, pkg_mop = NULL;
+  int err;
+
+  *sp_mop_p = NULL;
+
+  // <routine>, <user>.<routine>, or <user>.<package>.<routine>
+  sp_mop = jsp_find_stored_procedure (name);
+  if (sp_mop == NULL)
+    {
+      if (er_errid () != ER_SP_NOT_EXIST)
+	{
+	  ASSERT_ERROR_AND_SET (err);
+	  return err;
+	}
+
+      // only then <package>.<routine> of the current user, to report that it cannot be the target
+      er_stack_push ();
+      err = jsp_find_package_routine_of_current_user (name, &sp_mop);
+      if (err != NO_ERROR)
+	{
+	  er_stack_pop_and_keep_error ();
+	  return err;
+	}
+      er_stack_pop ();		// back to the error of looking the name up as <user>.<routine>
+
+      if (sp_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (err);
+	  return err;
+	}
+      er_clear ();
+    }
+
+  // a package routine is found through <package>.<routine>, or through dbms_output.<routine>
+  err = jsp_get_package_of_member (sp_mop, &pkg_mop);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  if (pkg_mop != NULL)
+    {
+      err = ER_SP_PKG_ROUTINE_NOT_ALLOWED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 2, op_name, name);
+      return err;
+    }
+
+  *sp_mop_p = sp_mop;
+  return NO_ERROR;
+}
+
+/*
  * jsp_alter_stored_procedure
  *   return: if failed return error code else NO_ERROR
  *   parser(in/out): parser environment
@@ -1785,6 +5020,7 @@ int
 jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 {
   int err = NO_ERROR, sp_recompile, save, lang;
+  bool has_savepoint = false;
   PT_NODE *sp_name = NULL, *sp_owner = NULL, *sp_comment = NULL;
   const char *name_str = NULL, *owner_str = NULL, *comment_str = NULL, *target_cls = NULL;
   char downcase_owner_name[DB_MAX_USER_LENGTH];
@@ -1833,11 +5069,10 @@ jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
   AU_SAVE_AND_DISABLE (save);
 
   /* existence of sp */
-  sp_mop = jsp_find_stored_procedure (name_str, DB_AUTH_SELECT);
-  if (sp_mop == NULL)
+  err = jsp_find_standalone_routine (name_str, (type == PT_SP_FUNCTION) ? "ALTER FUNCTION" : "ALTER PROCEDURE",
+				     &sp_mop);
+  if (err != NO_ERROR)
     {
-      assert (er_errid () != NO_ERROR);
-      err = er_errid ();
       goto error;
     }
 
@@ -1870,6 +5105,32 @@ jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
       goto error;
     }
 
+  /* authentication: check before anything is changed */
+  owner_mop = jsp_get_owner (sp_mop);
+  if (owner_mop == NULL)
+    {
+      // jsp_get_owner () returns NULL only when reading the owner failed, which sets the error
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
+    }
+
+  if (!ws_is_same_object (owner_mop, Au_user) && !au_is_dba_group_member (Au_user))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_DDL_NOT_ALLOWED_PRIVILEGES, 1, "alter");
+      err = er_errid ();
+      goto error;
+    }
+
+  // An ALTER can carry several changes, and the owner change alone rewrites the routine's rows
+  // and its code. The savepoint keeps a failure in a later change from leaving an earlier one
+  // applied.
+  err = tran_system_savepoint (SAVEPOINT_ALTER_STORED_PROC);
+  if (err != NO_ERROR)
+    {
+      goto error;
+    }
+  has_savepoint = true;
+
   /* change the owner */
   if (sp_owner != NULL)
     {
@@ -1887,21 +5148,6 @@ jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	{
 	  goto error;
 	}
-    }
-
-  /* authentication */
-  owner_mop = jsp_get_owner (sp_mop);
-  if (owner_mop == NULL)
-    {
-      err = ER_FAILED;
-      goto error;
-    }
-
-  if (!ws_is_same_object (owner_mop, Au_user) && !au_is_dba_group_member (Au_user))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_DDL_NOT_ALLOWED_PRIVILEGES, 1, "alter");
-      err = er_errid ();
-      goto error;
     }
 
   /* pl/csql compile */
@@ -1951,13 +5197,27 @@ jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	}
     }
 
-  err = db_put_obj_timestamps (sp_mop, false);
-  if (err != NO_ERROR)
+  /* OWNER TO the current owner alone changes nothing (see au_change_sp_owner_with_transfer_privileges ()) */
+  if (sp_comment == NULL && new_owner_mop != NULL && ws_is_same_object (new_owner_mop, owner_mop))
     {
-      goto error;
+      // do not update timestamp
+      // nothing has happened in au_change_sp_owner_with_transfer_privileges()
+    }
+  else
+    {
+      err = db_put_obj_timestamps (sp_mop, false);
+      if (err != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
 error:
+
+  if (err != NO_ERROR && has_savepoint)
+    {
+      tran_abort_upto_system_savepoint (SAVEPOINT_ALTER_STORED_PROC);
+    }
 
   pr_clear_value (&user_val);
   pr_clear_value (&sp_type_val);
@@ -2037,8 +5297,50 @@ jsp_map_pt_to_sp_dtrm_type (PT_MISC_TYPE pt_dtrm_type, SP_DIRECTIVE_ENUM directi
 }
 
 /*
+ * jsp_user_specified_name - sm_user_specified_name () with its bounds checked, into a new string
+ *   return: the qualified name in lowercase, or an empty string if str cannot be one.
+ *           Never NULL unless the allocation fails; the caller frees it.
+ *   str(in) :
+ *
+ * Note: The parser bounds each identifier of str, but not their join, so a qualified name can be
+ *       longer than an identifier buffer holds. sm_downcase_name () and sm_user_specified_name ()
+ *       assert their bounds instead of checking them, which means a release build writes past the
+ *       buffer, so such a name has to be refused before it reaches them. Callers already treat an
+ *       empty name as invalid.
+ */
+
+static char *
+jsp_user_specified_name (const char *str)
+{
+  char buffer[SM_MAX_IDENTIFIER_LENGTH];
+  const char *dot = strchr (str, '.');
+
+  // The total bounds the write into buffer. A name without a qualifier needs no check of its own:
+  // sm_user_specified_name () refuses one too long to prepend the current user name to.
+  if (intl_identifier_lower_string_size (str) >= (int) sizeof (buffer))
+    {
+      return strdup ("");
+    }
+
+  if (dot != NULL)
+    {
+      // already qualified: <owner>.<name>, or <owner>.<package>.<routine> of a package routine.
+      // It only needs downcasing. sm_user_specified_name () would do the same, but it asserts that
+      // the part after the first dot fits what is left of an identifier after an owner, which
+      // <package>.<routine> may not.
+      sm_downcase_name (str, buffer, sizeof (buffer));
+    }
+  else
+    {
+      sm_user_specified_name (str, buffer, sizeof (buffer));
+    }
+
+  return strdup (buffer);
+}
+
+/*
  * jsp_check_stored_procedure_name -
- *   return: java stored procedure name
+ *   return: java stored procedure name, or an empty string if str cannot be one
  *   str(in) :
  *
  * Note: convert lowercase
@@ -2047,23 +5349,32 @@ jsp_map_pt_to_sp_dtrm_type (PT_MISC_TYPE pt_dtrm_type, SP_DIRECTIVE_ENUM directi
 static char *
 jsp_check_stored_procedure_name (const char *str)
 {
-  char buffer[SM_MAX_IDENTIFIER_LENGTH + 2];
-  char tmp[SM_MAX_IDENTIFIER_LENGTH + 2];
   char *name = NULL;
   static const int dbms_output_len = strlen ("dbms_output.");
 
-
   if (strncasecmp (str, "dbms_output.", dbms_output_len) == 0)
     {
-      sprintf (buffer, "public.dbms_output.%s",
-	       sm_downcase_name (str + dbms_output_len, tmp, SM_MAX_IDENTIFIER_LENGTH));
+      // the result is a three-part name, which is longer than a single identifier
+      static const char qualifier[] = "public.dbms_output.";
+      char buffer[sizeof (qualifier) - 1 + SM_MAX_IDENTIFIER_LENGTH];
+      char tmp[SM_MAX_IDENTIFIER_LENGTH];
+      const char *member = str + dbms_output_len;
+
+      if (intl_identifier_lower_string_size (member) < (int) sizeof (tmp)
+	  && sm_downcase_name (member, tmp, sizeof (tmp)) != NULL)
+	{
+	  snprintf (buffer, sizeof (buffer), "%s%s", qualifier, tmp);
+	  name = strdup (buffer);
+	}
+      else
+	{
+	  name = strdup ("");
+	}
     }
   else
     {
-      sm_user_specified_name (str, buffer, SM_MAX_IDENTIFIER_LENGTH);
+      name = jsp_user_specified_name (str);
     }
-
-  name = strdup (buffer);
 
   return name;
 }
@@ -2110,21 +5421,26 @@ drop_stored_procedure (const char *name, SP_TYPE_ENUM expected_type, bool allow_
   /* before deleting an object, all permissions are revoked. */
   if (jsp_get_unique_name (sp_mop, unique_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
     {
-      assert (er_errid () != NO_ERROR);
+      // the revocation below is keyed by this name, so it cannot go on without it
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
     }
 
   save_user = Au_user;
-  if (AU_SET_USER (owner) == NO_ERROR)
+  err = AU_SET_USER (owner);
+  if (err == NO_ERROR)
     {
       err = au_object_revoke_all_privileges (DB_OBJECT_PROCEDURE, owner, unique_name);
-      if (err != NO_ERROR)
-	{
-	  AU_SET_USER (save_user);
-	  goto error;
-	}
     }
 
+  // restore the user even when switching to the owner failed: au_set_user () can fail after
+  // having changed the current user
   AU_SET_USER (save_user);
+
+  if (err != NO_ERROR)
+    {
+      goto error;
+    }
 
   err = au_delete_auth_of_dropping_database_object (DB_OBJECT_PROCEDURE, name);
   if (err != NO_ERROR)
@@ -2143,6 +5459,7 @@ error:
 /*
  * replace_stored_procedure - replace an existing stored procedure with sp_info
  *   return: Error code
+ *   sp_mop_p(out): the replaced stored procedure
  *   sp_info(in): the new definition of the stored procedure
  *
  * Note: The _db_stored_procedure row is overwritten in place instead of being dropped and created again.
@@ -2150,7 +5467,7 @@ error:
  */
 
 static int
-replace_stored_procedure (SP_INFO &sp_info)
+replace_stored_procedure (MOP *sp_mop_p, SP_INFO &sp_info)
 {
   MOP sp_mop;
   int err;
@@ -2173,7 +5490,14 @@ replace_stored_procedure (SP_INFO &sp_info)
       return err;
     }
 
-  return sp_replace_stored_procedure (sp_mop, sp_info);
+  err = sp_replace_stored_procedure (sp_mop, sp_info);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  *sp_mop_p = sp_mop;
+  return NO_ERROR;
 }
 
 /*
@@ -2204,11 +5528,10 @@ check_stored_procedure_modifiable (const char *name, SP_TYPE_ENUM expected_type,
 
   db_make_null (&owner_val);
 
-  sp_mop = jsp_find_stored_procedure (name, DB_AUTH_SELECT);
+  sp_mop = jsp_find_stored_procedure (name);
   if (sp_mop == NULL)
     {
-      assert (er_errid () != NO_ERROR);
-      err = er_errid ();
+      ASSERT_ERROR_AND_SET (err);
       goto error;
     }
 
@@ -2251,7 +5574,6 @@ check_stored_procedure_modifiable (const char *name, SP_TYPE_ENUM expected_type,
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_INVALID_TYPE, 2, name,
 	      real_type == SP_TYPE_FUNCTION ? "FUNCTION" : "PROCEDURE");
-
       err = er_errid ();
       goto error;
     }
@@ -2309,7 +5631,12 @@ drop_stored_procedure_args (MOP sp_mop)
 
   for (i = 0; i < arg_cnt; i++)
     {
-      set_get_element (arg_set_p, i, &temp);
+      err = set_get_element (arg_set_p, i, &temp);
+      if (err != NO_ERROR)
+	{
+	  goto error;
+	}
+
       arg_mop = db_get_object (&temp);
       err = obj_delete (arg_mop);
       pr_clear_value (&temp);
@@ -2375,8 +5702,7 @@ drop_stored_procedure_code (MOP sp_mop)
       code_mop = jsp_find_stored_procedure_code (target_cls);
       if (code_mop == NULL)
 	{
-	  assert (er_errid () != NO_ERROR);
-	  err = er_errid ();
+	  ASSERT_ERROR_AND_SET (err);
 	  goto error;
 	}
 
@@ -2424,8 +5750,8 @@ alter_stored_procedure_code (PARSER_CONTEXT *parser, MOP sp_mop, const char *nam
   int scode_len, save, err;
   MOP code_mop;
   DB_VALUE scode_val, value;
-  PLCSQL_COMPILE_REQUEST compile_request;
-  PLCSQL_COMPILE_RESPONSE compile_response;
+  PLCSQL_COMPILE_REQUEST pl_sp_compile_request;
+  PLCSQL_COMPILE_RESPONSE pl_sp_compile_response;
   SP_INFO sp_info;
   SP_CODE_INFO code_info;
   DB_OBJECT *object_p;
@@ -2439,8 +5765,7 @@ alter_stored_procedure_code (PARSER_CONTEXT *parser, MOP sp_mop, const char *nam
   code_mop = jsp_find_stored_procedure_code (name);
   if (code_mop == NULL)
     {
-      assert (er_errid () != NO_ERROR);
-      err = er_errid ();
+      ASSERT_ERROR_AND_SET (err);
       goto error;
     }
 
@@ -2454,10 +5779,16 @@ alter_stored_procedure_code (PARSER_CONTEXT *parser, MOP sp_mop, const char *nam
   scode_len = db_get_string_size (&scode_val);
 
   sp_info.owner = db_find_user (owner_str);
+  if (sp_info.owner == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      goto error;
+    }
 
   assert (scode && scode_len);
-  compile_request.code.assign (scode, scode_len);
-  compile_request.owner.assign (owner_str);
+  pl_sp_compile_request.type = PLCSQL_COMPILE_TYPE_SP;
+  pl_sp_compile_request.code.assign (scode, scode_len);
+  pl_sp_compile_request.owner.assign (owner_str);
   pr_clear_value (&scode_val);
 
   /* the column is 1 for a procedure of a block of a trigger, and NULL for the others */
@@ -2468,49 +5799,43 @@ alter_stored_procedure_code (PARSER_CONTEXT *parser, MOP sp_mop, const char *nam
     }
   if (!DB_IS_NULL (&value) && db_get_int (&value) == 1)
     {
-      compile_request.line_offset = JSP_TRIGGER_BLOCK_LINE_OFFSET;
+      pl_sp_compile_request.line_offset = JSP_TRIGGER_BLOCK_LINE_OFFSET;
     }
   pr_clear_value (&value);
 
   // TODO: Only the owner's rights is supported for PL/CSQL
   au_perform_push_user (sp_info.owner);
-  err = plcsql_transfer_file (compile_request, compile_response);
+  err = plcsql_compile (pl_sp_compile_request, pl_sp_compile_response);
   au_perform_pop_user ();
 
-  if (err == NO_ERROR && compile_response.err_code == NO_ERROR)
+  if (err == NO_ERROR && pl_sp_compile_response.err_code == NO_ERROR)
     {
-      decl = compile_response.java_signature.c_str ();
+      decl = pl_sp_compile_response.java_signature.c_str ();
+    }
+  else if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
+    {
+      /* as in jsp_create_stored_procedure_internal () */
+      err = ER_LK_UNILATERALLY_ABORTED;
+      goto error;
     }
   else
     {
-      if (err == NO_ERROR && compile_response.err_code == NO_ERROR)
-	{
-	  decl = compile_response.java_signature.c_str ();
-	}
-      else if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
-	{
-	  /* as in jsp_create_stored_procedure_internal () */
-	  err = ER_LK_UNILATERALLY_ABORTED;
-	  goto error;
-	}
-      else
-	{
-	  err = ER_SP_COMPILE_ERROR;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_COMPILE_ERROR, 1, compile_response.err_msg.c_str ());
-	  pt_record_error (parser, parser->statement_number, compile_response.err_line, compile_response.err_column, er_msg (),
-			   NULL);
-	  goto error;
-	}
+      err = ER_SP_COMPILE_ERROR;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_COMPILE_ERROR, 1, pl_sp_compile_response.err_msg.c_str ());
+      pt_record_error (parser, parser->statement_number, pl_sp_compile_response.err_line, pl_sp_compile_response.err_column,
+		       er_msg (),
+		       NULL);
+      goto error;
     }
 
-  if (decl)
-    {
-      std::string target = decl;
-      sp_split_target_signature (target, sp_info.target_class, sp_info.target_method);
-    }
+  {
+    std::string target = decl;
+    sp_split_target_signature (target, sp_info.target_class, sp_info.target_method);
+  }
 
   code_info.name = sp_info.target_class;
-  code_info.ocode = compile_response.compiled_code;
+  code_info.compile_id = pl_sp_compile_response.compile_id;
+  code_info.ocode = pl_sp_compile_response.compiled_code;
 
   if (sp_recompile == 1)
     {
@@ -2533,8 +5858,7 @@ alter_stored_procedure_code (PARSER_CONTEXT *parser, MOP sp_mop, const char *nam
   obt_p = dbt_edit_object (sp_mop);
   if (obt_p == NULL)
     {
-      assert (er_errid () != NO_ERROR);
-      err = er_errid ();
+      ASSERT_ERROR_AND_SET (err);
       goto error;
     }
 
@@ -2557,22 +5881,27 @@ alter_stored_procedure_code (PARSER_CONTEXT *parser, MOP sp_mop, const char *nam
   object_p = dbt_finish_object (obt_p);
   if (!object_p)
     {
-      assert (er_errid () != NO_ERROR);
-      err = er_errid ();
+      ASSERT_ERROR_AND_SET (err);
       goto error;
     }
   obt_p = NULL;
 
+  // NOTE: object_p is the routine that was edited, not a newly created object, so it is left
+  //       alone when the flush fails
   err = locator_flush_instance (object_p);
   if (err != NO_ERROR)
     {
-      assert (er_errid () != NO_ERROR);
-      err = er_errid ();
-      obj_delete (object_p);
       goto error;
     }
 
 error:
+  // the template is still open when an error escapes between dbt_edit_object () and
+  // dbt_finish_object ()
+  if (obt_p)
+    {
+      dbt_abort_object (obt_p);
+    }
+
   AU_RESTORE (save);
 
   pr_clear_value (&scode_val);
@@ -2656,7 +5985,7 @@ pt_to_method_arglist (PARSER_CONTEXT *parser, PT_NODE *target, PT_NODE *node_lis
   int num_args = pt_length_of_list (node_list) + 1;
   PT_NODE *node;
 
-  arg_list = (int *) db_private_alloc (NULL, num_args);
+  arg_list = (int *) db_private_alloc (NULL, num_args * sizeof (int));
   if (!arg_list)
     {
       return NULL;
@@ -2730,7 +6059,7 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
       }
     else
       {
-	mop_p = jsp_find_stored_procedure (name, DB_AUTH_EXECUTE);
+	mop_p = jsp_find_stored_procedure (name);
 	if (mop_p == NULL)
 	  {
 	    error = er_errid ();
@@ -2740,6 +6069,19 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 
 	AU_SAVE_AND_DISABLE (save);
 	entry.oid = *WS_OID (mop_p);
+
+	// The SQL CALL path checks EXECUTE here, when the call statement is compiled. Like the
+	// other callers of this check, it runs with authorization disabled so that the owner and
+	// grant catalog reads succeed while the decision is still made against the current user.
+	if (jsp_check_execute_authorization (mop_p) != NO_ERROR)
+	  {
+	    error = er_errid ();
+	    if (error == NO_ERROR)
+	      {
+		error = ER_FAILED;
+	      }
+	    goto exit;
+	  }
 
 	for (int i = 0; i < NUM_SP_ATTR; i++)
 	  {
@@ -2791,7 +6133,10 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 	  }
 	else
 	  {
-	    sig.auth = db_private_strdup (NULL, au_get_current_user_name ());
+	    /* CBRD-27976: the name is a copy for the caller to free; the signature keeps its own */
+	    const char *current_user_name = au_get_current_user_name ();
+	    sig.auth = db_private_strdup (NULL, current_user_name);
+	    db_string_free ((char *) current_user_name);
 	  }
       }
 
@@ -2803,7 +6148,11 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 
 	sig.ext.method.class_name = (dt->info.data_type.virt_object) ? (char *) db_get_class_name (
 					    dt->info.data_type.virt_object) : (char *) dt->info.data_type.entity->info.name.original;
-	sig.arg.set_arg_size (pt_length_of_list (node->info.method_call.arg_list) + 1);
+	error = sig.arg.set_arg_size (pt_length_of_list (node->info.method_call.arg_list) + 1);
+	if (error != NO_ERROR)
+	  {
+	    goto exit;
+	  }
 	sig.ext.method.arg_pos = pt_to_method_arglist (parser, node->info.method_call.on_call_target,
 				 node->info.method_call.arg_list, subquery_as_attr_list);
       }
@@ -2811,18 +6160,60 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
       {
 	sig.ext.sp.target_class_name = db_private_strdup (NULL, db_get_string (&entry.vals[INDEX_SP_ATTR_TARGET_CLASS]));
 	sig.ext.sp.target_method_name = db_private_strdup (NULL, db_get_string (&entry.vals[INDEX_SP_ATTR_TARGET_METHOD]));
-	if (sig.ext.sp.target_class_name != NULL)
+
+	// The compile_id lives with the code, and so does the code row's identity: a standalone
+	// PL/CSQL routine has its own code row, a package member shares its package's one, and a
+	// Java SP has neither.
+	sig.ext.sp.code_oid = OID_INITIALIZER;
+	if (!DB_IS_NULL (&entry.vals[INDEX_SP_ATTR_CODE]))
 	  {
-	    MOP code_mop = jsp_find_stored_procedure_code (sig.ext.sp.target_class_name);
-	    if (code_mop)
+	    MOP code_mop = db_get_object (&entry.vals[INDEX_SP_ATTR_CODE]);
+	    DB_VALUE cid;
+
+	    sig.ext.sp.code_oid = *WS_OID (code_mop);
+	    error = db_get (code_mop, SP_CODE_ATTR_COMPILE_ID, &cid);
+	    if (error != NO_ERROR)
 	      {
-		sig.ext.sp.code_oid = *WS_OID (code_mop);
+		goto exit;
 	      }
-	    else
+	    sig.ext.sp.compile_id = db_private_strdup (NULL, db_get_string (&cid));
+	    pr_clear_value (&cid);
+	  }
+	else if (!DB_IS_NULL (&entry.vals[INDEX_SP_ATTR_PKG_OF]))
+	  {
+	    // a member of a built-in package (a Java SP) has no package code row, hence no compile_id
+	    MOP pkg_mop = db_get_object (&entry.vals[INDEX_SP_ATTR_PKG_OF]);
+	    DB_VALUE pkg_code, cid;
+
+	    error = db_get (pkg_mop, PKG_ATTR_CODE, &pkg_code);
+	    if (error != NO_ERROR)
 	      {
-		// Java SP
-		sig.ext.sp.code_oid = OID_INITIALIZER;
+		goto exit;
 	      }
+	    if (!DB_IS_NULL (&pkg_code))
+	      {
+		// the code of a package member called directly from SQL is read from this row
+		// (see sp_get_code_attr ())
+		sig.ext.sp.code_oid = *WS_OID (db_get_object (&pkg_code));
+		sig.ext.sp.is_pkg_code = true;
+		error = db_get (db_get_object (&pkg_code), PKG_CODE_ATTR_COMPILE_ID, &cid);
+		pr_clear_value (&pkg_code);
+		if (error != NO_ERROR)
+		  {
+		    goto exit;
+		  }
+		sig.ext.sp.compile_id = db_private_strdup (NULL, db_get_string (&cid));
+		pr_clear_value (&cid);
+	      }
+	  }
+
+	// the PL server runs a PL/CSQL routine by its compile_id; calling one without it would fail later
+	// and less clearly (or crash the server), so report the inconsistency here
+	if (sig.type == PL_TYPE_PLCSQL && sig.ext.sp.compile_id == NULL)
+	  {
+	    error = ER_UNEXPECTED;
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, "PL/CSQL routine without a compile_id.");
+	    goto exit;
 	  }
       }
   }
@@ -2844,7 +6235,11 @@ jsp_make_pl_args (PARSER_CONTEXT *parser, PT_NODE *node, int num_params, DB_SET 
   db_make_null (&temp);
 
   {
-    sig.arg.set_arg_size (num_params);
+    error = sig.arg.set_arg_size (num_params);
+    if (error != NO_ERROR)
+      {
+	goto exit_on_error;
+      }
 
     // check default arguments
     int num_args = pt_length_of_list (node->info.method_call.arg_list);
@@ -2934,6 +6329,25 @@ jsp_make_pl_args (PARSER_CONTEXT *parser, PT_NODE *node, int num_params, DB_SET 
 	  {
 	    sig.arg.arg_default_value[i] = db_private_strndup (NULL, default_value_str, default_value_size);
 	  }
+
+	const DB_VALUE &default_expr = entry.vals[INDEX_SP_ARG_ATTR_DEFAULT_EXPR];
+	if (default_value_size != PL_ARG_DEFAULT_NONE && !DB_IS_NULL (&default_expr))
+	  {
+	    // the default is an expression: default_value only shows its text
+	    unsigned char *decoded = NULL;
+	    int decoded_size = 0;
+
+	    if (base64_decode ((const unsigned char *) db_get_string (&default_expr), db_get_string_size (&default_expr),
+			       &decoded, &decoded_size) != NO_ERROR || decoded_size <= 0)
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_DEFAULT_EXPR_STREAM, 1,
+			db_get_string (&entry.vals[INDEX_SP_ARG_ATTR_ARG_NAME]));
+		error = ER_SM_INVALID_DEFAULT_EXPR_STREAM;
+		goto exit_on_error;
+	      }
+	    sig.arg.arg_default_expr[i] = (char *) decoded;
+	    sig.arg.arg_default_expr_size[i] = decoded_size;
+	  }
       }
   }
 
@@ -2941,24 +6355,63 @@ exit_on_error:
   return error;
 }
 
-static int
-check_execute_authorization (const MOP sp_obj, const DB_AUTH au_type)
+// If sp_obj is a package member, return its owning package through *pkg_mop_p; otherwise set it to
+// NULL. A member's pkg_of points at its package; it is NULL for a standalone routine.
+int
+jsp_get_package_of_member (const MOP sp_obj, MOP *pkg_mop_p)
 {
-  int error = NO_ERROR;
-  MOP owner_mop = NULL;
-  DB_VALUE owner;
+  int save, error;
+  DB_VALUE pkg_of_val;
 
-  if (au_type != DB_AUTH_EXECUTE)
+  assert (pkg_mop_p != NULL);
+  *pkg_mop_p = NULL;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  error = db_get (sp_obj, SP_ATTR_PKG_OF, &pkg_of_val);
+  if (error == NO_ERROR)
     {
-      return NO_ERROR;
+      if (!DB_IS_NULL (&pkg_of_val))
+	{
+	  *pkg_mop_p = db_get_object (&pkg_of_val);
+	}
+      pr_clear_value (&pkg_of_val);
     }
 
+  AU_RESTORE (save);
+  return error;
+}
+
+/*
+ * jsp_check_execute_authorization
+ *   return: NO_ERROR if the current user can execute sp_obj, ER_FAILED otherwise
+ *   sp_obj(in): stored procedure or package object
+ *
+ * Note: EXECUTE is the only authorization grantable on a stored procedure or a package.
+ */
+
+int
+jsp_check_execute_authorization (const MOP sp_obj)
+{
   if (au_is_dba_group_member (Au_user))
     {
       return NO_ERROR;
     }
 
-// check execute authorization (Au_user is granted by owner)
+  // EXECUTE on a package member is governed by the grant on its owning package, because a
+  // privilege cannot be granted on an individual member.
+  MOP pkg_mop = NULL;
+  int error = jsp_get_package_of_member (sp_obj, &pkg_mop);
+  if (pkg_mop != NULL)
+    {
+      return (au_check_package_authorization (pkg_mop) == NO_ERROR) ? NO_ERROR : ER_FAILED;
+    }
+  else if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  // check execute authorization (Au_user is granted by owner)
   if (au_check_procedure_authorization (sp_obj) == NO_ERROR)
     {
       return NO_ERROR;
@@ -2967,13 +6420,46 @@ check_execute_authorization (const MOP sp_obj, const DB_AUTH au_type)
   return ER_FAILED;
 }
 
+/*
+ * jsp_get_default_expr_node_list () - the arguments a call left out, from the defaults of their parameters
+ *   return: argument list, or NULL (with a parser error when it failed)
+ *   parser(in): parser context
+ *   sig(in): signature carrying the defaults (jsp_make_pl_signature)
+ *   reads_statement_clock(out): set when a default reads the statement clock; may be NULL
+ */
 PT_NODE *
-jsp_get_default_expr_node_list (PARSER_CONTEXT *parser, cubpl::pl_signature &sig, bool *flag_si_datetime)
+jsp_get_default_expr_node_list (PARSER_CONTEXT *parser, cubpl::pl_signature &sig, bool *reads_statement_clock)
 {
   PT_NODE *default_next_node_list = NULL;
-  PT_NODE *default_next_node = NULL;
+  PT_NODE *default_next_node;
   for (int i = 0; i < sig.arg.arg_size; i++)
     {
+      default_next_node = NULL;
+      if (sig.arg.arg_default_expr_size[i] > 0)
+	{
+	  // an expression, restored as it was type checked when the routine was created
+	  int si_requirement = PT_SI_NONE;
+
+	  default_next_node = pt_compact_default_tree_from_stream (parser, sig.arg.arg_default_expr[i],
+			      sig.arg.arg_default_expr_size[i]);
+	  if (default_next_node == NULL
+	      || pt_compact_default_tree_properties (sig.arg.arg_default_expr[i], sig.arg.arg_default_expr_size[i], NULL,
+		  &si_requirement) != NO_ERROR)
+	    {
+	      // nothing holds what is restored so far: give back its values
+	      parser_free_tree (parser, default_next_node);
+	      parser_free_tree (parser, default_next_node_list);
+	      PT_INTERNAL_ERROR (parser, "restore the DEFAULT expression of a parameter");
+	      return NULL;
+	    }
+	  if (reads_statement_clock != NULL && (si_requirement & PT_SI_SYS_DATETIME) != 0)
+	    {
+	      *reads_statement_clock = true;
+	    }
+	  default_next_node_list = parser_append_node (default_next_node, default_next_node_list);
+	  continue;
+	}
+
       if (sig.arg.arg_default_value_size[i] == PL_ARG_DEFAULT_NULL)
 	{
 	  default_next_node = pt_make_string_value (parser, NULL);
@@ -2984,28 +6470,7 @@ jsp_get_default_expr_node_list (PARSER_CONTEXT *parser, cubpl::pl_signature &sig
 	}
       else if (sig.arg.arg_default_value_size[i] > 0)
 	{
-	  DB_DEFAULT_EXPR default_expr;
-	  pt_get_default_expression_from_string (parser, sig.arg.arg_default_value[i], sig.arg.arg_default_value_size[i],
-						 &default_expr);
-	  if (flag_si_datetime && !*flag_si_datetime && (DB_IS_DEFAULT_DATETIME_EXPR (default_expr.default_expr_type)
-	      || DB_IS_DEFAULT_UUID_TIMEBASE_EXPR (default_expr.default_expr_type)))
-	    {
-	      *flag_si_datetime = true;
-	    }
-
-	  if (default_expr.default_expr_type != DB_DEFAULT_NONE)
-	    {
-	      default_next_node = pt_make_default_value_tree_from_default_expr (parser, &default_expr);
-	      if (default_next_node == NULL)
-		{
-		  PT_ERRORm (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-		  return NULL;
-		}
-	    }
-	  else
-	    {
-	      default_next_node = pt_make_string_value (parser, sig.arg.arg_default_value[i]);
-	    }
+	  default_next_node = pt_make_string_value (parser, sig.arg.arg_default_value[i]);
 	}
 
       if (default_next_node != NULL)
@@ -3013,11 +6478,18 @@ jsp_get_default_expr_node_list (PARSER_CONTEXT *parser, cubpl::pl_signature &sig
 	  default_next_node = pt_semantic_type (parser, default_next_node, NULL);
 	  if (default_next_node == NULL)
 	    {
+	      parser_free_tree (parser, default_next_node_list);
 	      return NULL;
 	    }
 
 	  default_next_node_list = parser_append_node (default_next_node, default_next_node_list);
 	}
+    }
+
+  // a statement compiled again finds them among its arguments
+  for (PT_NODE *arg = default_next_node_list; arg != NULL; arg = arg->next)
+    {
+      arg->flag.is_sp_default_arg = 1;
     }
 
   return default_next_node_list;

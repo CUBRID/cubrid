@@ -28,7 +28,9 @@ class print_output;
 #define INVALID_FILE_NO  (-1)
 
 
+#include <string>
 #include <thread>
+#include <vector>
 #define YIELD_THREAD()   std::this_thread::yield ()
 //#define YIELD_THREAD()   usleep (10)
 
@@ -135,6 +137,10 @@ extern int binary_fill_row_size (TEXT_OUTPUT * tout, TEXT_BUFFER_BLK * rec_blk, 
 extern int text_print_request_flush (TEXT_OUTPUT * tout, bool force);
 extern int internal_lob_unload_sidecar_open (const char *output_dirname, const char *output_prefix);
 extern void internal_lob_unload_sidecar_close (void);
+extern int internal_lob_unload_small_locator (DB_VALUE * value, const char **key, int *key_len);
+/* *INDENT-OFF* */
+extern void internal_lob_unload_read_ahead (const std::vector<std::string> & keys);
+/* *INDENT-ON* */
 
 /* as unloaddb.h: in the server what an unload keeps of this file is its run's structure */
 #if defined (SERVER_MODE)
@@ -156,6 +162,7 @@ struct unld_file_vars
   int g_sampling_records = -1;
   S_WAITING_INFO wi_write_file;
   FILE *internal_lob_unload_fp = NULL;	/* the run's LOB sidecar, written by its threads under the lock */
+  off_t internal_lob_unload_end = 0;	/* end of the last whole entry: a failed one is cut back to it */
   pthread_mutex_t internal_lob_unload_lock = PTHREAD_MUTEX_INITIALIZER;
 };
 // *INDENT-ON*
@@ -169,6 +176,7 @@ extern UNLD_RUN_TLS unld_file_vars *unld_File;
 #define g_sampling_records (unld_File->g_sampling_records)
 #define wi_write_file (unld_File->wi_write_file)
 #define internal_lob_unload_fp (unld_File->internal_lob_unload_fp)
+#define internal_lob_unload_end (unld_File->internal_lob_unload_end)
 #define internal_lob_unload_lock (unld_File->internal_lob_unload_lock)
 #elif !defined (UNLD_VAR)
 #define UNLD_VAR(decl) decl

@@ -28,14 +28,17 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include <cassert>
+#include <unordered_map>
 #include <unordered_set>
 #include <map>
+#include <vector>
 
 #include "dbtype_def.h"
 #include "error_manager.h"
 #include "query_list.h"
 #include "query_executor.h"
 #include "mem_block.hpp"
+#include "memory_alloc.h"
 #include "packer.hpp"
 
 #if defined (SERVER_MODE)
@@ -61,6 +64,25 @@ namespace cubpl
 
   class execution_stack
   {
+    public:
+      /* on the private heap: the frame that opened the stack closes it, on the same thread */
+      static void *operator new (std::size_t size) noexcept
+      {
+	return db_private_alloc (NULL, size);
+      }
+      static void *operator new (std::size_t size, const char *, int) noexcept
+      {
+	return db_private_alloc (NULL, size);
+      }
+      static void operator delete (void *ptr) noexcept
+      {
+	db_private_free (NULL, ptr);
+      }
+      static void operator delete (void *ptr, const char *, int) noexcept
+      {
+	db_private_free (NULL, ptr);
+      }
+
     protected:
       PL_STACK_ID m_id;
       TRANID m_tid;
@@ -74,6 +96,7 @@ namespace cubpl
       std::unordered_set <int> m_stack_handler_id;
       std::unordered_set <std::uint64_t> m_stack_cursor_id;
       std::map <std::uint64_t, int> m_stack_cursor_map;
+      std::unordered_map <int, std::vector<std::uint64_t>> m_handler_cursors; // <handler ID -> query IDs>
 
       /* error */
       std::string m_error_message;
@@ -102,6 +125,8 @@ namespace cubpl
       /* ends the statement whose CALL deadline or query deadline passed or whose session is interrupted,
        * before serving a request of the PL server */
       int check_interrupt ();
+      /* ends the call when a statement inside it was ended for the runtime memory limit, before the routine hears of it */
+      int check_memory_limit ();
 
       execution_stack &operator= (execution_stack &&other) = delete; // Not MoveAssignable
       execution_stack &operator= (const execution_stack &copy) = delete; // Not CopyAssignable
@@ -130,6 +155,7 @@ namespace cubpl
       void add_query_handler (int handler_id);
       void remove_query_handler (int handler_id);
       int reset_query_handlers ();
+      int release_query_handlers (const std::vector<int> &handler_ids);
 
       const std::unordered_set <int> *get_stack_query_handler () const;
       const std::unordered_set <std::uint64_t> *get_stack_cursor () const;
@@ -207,6 +233,12 @@ namespace cubpl
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_CANNOT_CONNECT_PL_SERVER, 1, "connection pool");
 	    return ER_SP_CANNOT_CONNECT_PL_SERVER; // Handle the case where connection is unavailable
+	  }
+
+	int error = check_memory_limit ();
+	if (error != NO_ERROR)
+	  {
+	    return error;
 	  }
 
 	return conn->send_buffer_args (m_java_header, std::forward<Args> (args)...);

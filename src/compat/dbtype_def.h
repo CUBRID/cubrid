@@ -154,6 +154,9 @@ extern "C"
     CUBRID_STMT_CREATE_SENSITIVITY_LABEL,
     CUBRID_STMT_ALTER_SENSITIVITY_LABEL,
     CUBRID_STMT_DROP_SENSITIVITY_LABEL,
+    CUBRID_STMT_CREATE_PACKAGE,
+    CUBRID_STMT_DROP_PACKAGE,
+    CUBRID_STMT_ALTER_PACKAGE,
 
     CUBRID_MAX_STMT_TYPE
   } CUBRID_STMT_TYPE;
@@ -517,6 +520,7 @@ extern "C"
     DB_OBJECT_SERVER = 3,	/* SERVER (db_server) */
     DB_OBJECT_SYNONYM = 4,	/* SYNONYM (_db_synonym) */
     DB_OBJECT_PROCEDURE = 5,	/* PROCEDURE, FUNCTION  (_db_stored_procedure) */
+    DB_OBJECT_PACKAGE = 6,	/* PACKAGE (_db_package) */
 
     /* system objects: each one stands for every object of its type, so object_of in _db_auth is NULL */
     DB_OBJECT_SENSITIVITY_LABEL = 100	/* SENSITIVITY LABEL */
@@ -744,14 +748,6 @@ extern "C"
 #define DB_UTIME_MIN       (DB_UTIME_ZERO + 1)
 #define DB_UTIME_MAX       DB_UINT32_MAX
 
-#define NULL_DEFAULT_EXPRESSION_OPERATOR (-1)
-
-#define DB_IS_DEFAULT_DATETIME_EXPR(v) ((v) == DB_DEFAULT_SYSDATE || \
-    (v) == DB_DEFAULT_CURRENTTIME || (v) == DB_DEFAULT_CURRENTDATE || \
-    (v) == DB_DEFAULT_SYSDATETIME || (v) == DB_DEFAULT_SYSTIMESTAMP || \
-    (v) == DB_DEFAULT_UNIX_TIMESTAMP || (v) == DB_DEFAULT_CURRENTDATETIME || \
-    (v) == DB_DEFAULT_CURRENTTIMESTAMP || (v) == DB_DEFAULT_SYSTIME)
-
   /* This defines the basic type identifier constants. These are used in the domain specifications of attributes and method
    * arguments and as value type tags in the DB_VALUE structures.
    */
@@ -815,7 +811,11 @@ extern "C"
     DB_TYPE_VARCHAR = DB_TYPE_STRING,	/* SQL CHAR(n) VARYING values */
     DB_TYPE_UTIME = DB_TYPE_TIMESTAMP,	/* SQL TIMESTAMP */
 
-    DB_TYPE_LAST = DB_TYPE_CFILE
+    DB_TYPE_LAST = DB_TYPE_CFILE,
+
+    DB_TYPE_PL_BOOLEAN = 101,
+    DB_TYPE_PL_SYS_REFCURSOR = 102,
+    DB_TYPE_PL_RECORD = 103
   } DB_TYPE;
 
   /* Domain information stored in DB_VALUE structures. */
@@ -1296,29 +1296,29 @@ extern "C"
     DB_DEFAULT_UUIDV7 = 15,
   } DB_DEFAULT_EXPR_TYPE;
 
-#define DB_IS_DEFAULT_UUID_EXPR(c) \
-  ( (c) == DB_DEFAULT_SYSGUID || (c) == DB_DEFAULT_UUIDV4 || (c) == DB_DEFAULT_UUIDV7  )
-
-#define DB_IS_DEFAULT_UUID_TIMEBASE_EXPR(c) \
-  ( (c) == DB_DEFAULT_UUIDV7  )
-
-#define DB_IS_DEFAULT_DETERMINE_BY_STATEMENT(c) \
-  ( DB_IS_DEFAULT_DATETIME_EXPR(c) || (c) == DB_DEFAULT_USER || (c) == DB_DEFAULT_CURR_USER \
-  || (c) == DB_DEFAULT_FORMATTED_SYSDATE )
-
-#define DB_IS_DEFAULT_DETERMINE_BY_ROW(c) \
-  ( DB_IS_DEFAULT_UUID_EXPR(c) )
-
-  /* An attribute having valid default expression, must have NULL default value. Currently, we allow simple expressions
-   * like SYS_DATE, CURRENT_TIME. Also we allow to_char expression.
+  /* The stored forms of a column DEFAULT expression: its original text (an Expression-Derived Literal keeps only
+   * this, next to its folded value) and, for a residual expression, the Compact DEFAULT Tree.  An INSERT compiles
+   * the tree into the DEFAULT slots of its XASL for the server, or evaluates it on the client.  The legacy
+   * pseudo-column enum (DB_DEFAULT_EXPR_TYPE) is not part of a column DEFAULT; it survives for ON UPDATE.
    */
   typedef struct db_default_expr DB_DEFAULT_EXPR;
   struct db_default_expr
   {
-    DB_DEFAULT_EXPR_TYPE default_expr_type;	/* default expression identifier */
-    int default_expr_op;	/* default expression operator */
-    const char *default_expr_format;	/* default expression format */
+    const char *default_expr_text;	/* original text of an expression DEFAULT (Expression-Derived Literal or
+					 * residual); NULL otherwise */
+    const char *default_expr_tree_stream;	/* Compact DEFAULT Tree of a residual DEFAULT expression, compiled
+						 * into an INSERT or evaluated locally; NULL otherwise */
+    int default_expr_tree_stream_size;	/* size in bytes of default_expr_tree_stream */
   };
+
+/* A residual (STABLE or VOLATILE) DEFAULT: the expression is stored as a Compact DEFAULT Tree and evaluated
+ * at execution time.  It is the only DEFAULT form with a tree stream.  (e) is a DB_DEFAULT_EXPR pointer. */
+#define DB_IS_RESIDUAL_DEFAULT_EXPR(e) \
+  ( (e)->default_expr_tree_stream != NULL && (e)->default_expr_tree_stream_size > 0 )
+
+/* An expression DEFAULT, Expression-Derived Literal or residual: its source text is stored and stands for the
+ * DEFAULT wherever it is shown.  (e) is a DB_DEFAULT_EXPR pointer. */
+#define DB_HAS_DEFAULT_EXPR(e) ((e)->default_expr_text != NULL)
 
   typedef DB_DATETIME DB_C_DATETIME;
   typedef DB_DATETIMETZ DB_C_DATETIMETZ;

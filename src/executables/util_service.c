@@ -2772,7 +2772,7 @@ is_manager_running (unsigned int sleep_time)
 static int
 process_manager (int command_type, bool process_window_service)
 {
-  int cub_manager, status = NO_ERROR;
+  int exit_status = NO_ERROR, status = NO_ERROR;
   char cub_manager_path[PATH_MAX];
   UTIL_MANAGER_SERVER_STATUS_E manager_status;
   struct stat stbuf;
@@ -2814,10 +2814,17 @@ process_manager (int command_type, bool process_window_service)
 	  else
 	    {
 	      const char *args[] = { UTIL_CUB_MANAGER_NAME, COMMAND_TYPE_START, NULL };
-	      cub_manager = proc_execute (UTIL_CUB_MANAGER_NAME, args, false, false, false, NULL);
+#if defined(WINDOWS)
+	      /* cub_manager start keeps running as the server on Windows; do not wait for it */
+	      (void) proc_execute (UTIL_CUB_MANAGER_NAME, args, false, false, false, NULL);
+#else
+	      /* cub_manager start exits with 0 when the server has started, or non-zero when it failed */
+	      exit_status = proc_execute (UTIL_CUB_MANAGER_NAME, args, true, false, false, NULL);
+#endif
 	    }
 
-	  status = (is_manager_running (1) == MANAGER_SERVER_RUNNING) ? NO_ERROR : ER_GENERIC_ERROR;
+	  status = (exit_status == NO_ERROR
+		    && is_manager_running (1) == MANAGER_SERVER_RUNNING) ? NO_ERROR : ER_GENERIC_ERROR;
 	  print_result (PRINT_MANAGER_NAME, status, command_type);
 	}
       else
@@ -3095,8 +3102,11 @@ process_pl (int command_type, int argc, const char **argv, bool show_usage, bool
     }
   else				/* cubrid pl command */
     {
-      buf = (char *) calloc (sizeof (char), buf_size);
-      strncpy (buf, argv[0], buf_size);
+      buf = (char *) calloc (buf_size, sizeof (char));
+      if (buf != NULL)
+	{
+	  strncpy_size (buf, argv[0], buf_size);
+	}
     }
 
   if (command_type != STATUS && buf == NULL)

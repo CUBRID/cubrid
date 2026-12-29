@@ -511,6 +511,7 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 		  {
 		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, supplement_length);
 		    error = ER_OUT_OF_VIRTUAL_MEMORY;
+		    free_and_init (supp_recdes.data);
 		    goto exit;
 		  }
 		else
@@ -1080,6 +1081,7 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, supplement_length);
 		  error = ER_OUT_OF_VIRTUAL_MEMORY;
+		  free_and_init (supp_recdes.data);
 		  goto error;
 		}
 	      else
@@ -1172,14 +1174,15 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 		   * INSERT record for reserve OID (REC_ASSIGN_ADDRESS) then UPDATE to some record.
 		   * And this is a sequence for INSERT a record with OID reservation.
 		   * undo record with REC_ASSIGN_ADDRESS type has no undo image to extract, so this will be treated as INSERT
-		   * CUBRID engine used to do INSERT a record like this way,
-		   * for instance CREATE a class or INSERT a record by trigger execution */
-
-		  assert (rec_type == LOG_SUPPLEMENT_TRIGGER_UPDATE);
+		   * A client inserts a new object this way when it assigns the object a permanent OID
+		   * before flushing it (at commit, for instance), whether or not a trigger is involved.
+		   * A trigger action whose insert runs on the client does the same.
+		   * Only rec_type tells whether a trigger made the change. */
 
 		  error =
-		    cdc_make_dml_loginfo (thread_p, trid, context->user, CDC_TRIGGER_INSERT, classoid, NULL,
-					  &redo_recdes, log_info_entry, true, &cur_log_rec_lsa);
+		    cdc_make_dml_loginfo (thread_p, trid, context->user,
+					  rec_type == LOG_SUPPLEMENT_UPDATE ? CDC_INSERT : CDC_TRIGGER_INSERT, classoid,
+					  NULL, &redo_recdes, log_info_entry, true, &cur_log_rec_lsa);
 		}
 	      else
 		{
@@ -1302,6 +1305,9 @@ error:
     {
       db_private_free_and_init (thread_p, log_info_entry);
     }
+
+  /* the entries made before the error; the caller packs none of them */
+  flashback_free_loginfo_queue (thread_p, context);
 
   if (error == ER_FLASHBACK_SCHEMA_CHANGED)
     {

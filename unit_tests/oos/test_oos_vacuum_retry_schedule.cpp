@@ -57,38 +57,39 @@ operator new (std::size_t size)
   return ptr;
 }
 
-/* The nothrow forms are replaced too, so that every operator delete frees memory from std::malloc (AddressSanitizer
- * checks it). The deletes are not inlined: inlined into std::map, GCC 11 and later report free () on memory from
- * operator new (-Werror=mismatched-new-delete in a release build). GCC 8 refuses noinline here (-Werror=attributes)
- * and has no such warning. */
-#if defined (__GNUC__) && __GNUC__ >= 11
-#define TEST_DELETE_NOT_INLINED __attribute__ ((noinline))
-#else
-#define TEST_DELETE_NOT_INLINED
-#endif
+/* The deletes free through this function, which is not inlined: with free () inlined into std::map, GCC reports it on
+ * memory from operator new (-Werror=mismatched-new-delete in a release build). The attribute is not on the deletes
+ * themselves, because GCC 8 rejects it there (-Werror=attributes). */
+__attribute__ ((noinline)) static void
+free_block (void *ptr) noexcept
+{
+  std::free (ptr);
+}
 
+/* The nothrow forms are replaced too, so that every operator delete frees memory from std::malloc (AddressSanitizer
+ * checks it). */
 void *
 operator new (std::size_t size, const std::nothrow_t &) noexcept
 {
   return std::malloc (size != 0 ? size : 1);
 }
 
-TEST_DELETE_NOT_INLINED void
+void
 operator delete (void *ptr) noexcept
 {
-  std::free (ptr);
+  free_block (ptr);
 }
 
-TEST_DELETE_NOT_INLINED void
+void
 operator delete (void *ptr, std::size_t) noexcept
 {
-  std::free (ptr);
+  free_block (ptr);
 }
 
 void
 operator delete (void *ptr, const std::nothrow_t &) noexcept
 {
-  std::free (ptr);
+  free_block (ptr);
 }
 
 namespace

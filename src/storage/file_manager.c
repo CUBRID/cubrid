@@ -4144,16 +4144,6 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
       /* do not interrupt destroying temporary files. it will leak pages. */
       save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
     }
-  else
-    {
-      /* permanent files are first removed from tracker */
-      error_code = file_tracker_unregister (thread_p, vfid);
-      if (error_code != NO_ERROR)
-	{
-	  assert_release (false);
-	  goto exit;
-	}
-    }
 
   FILE_GET_HEADER_VPID (vfid, &vpid_fhead);
   page_fhead = pgbuf_fix (thread_p, &vpid_fhead, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
@@ -4184,7 +4174,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
   error_code = file_table_collect_all_vsids (thread_p, page_fhead, &vsid_collector);
   if (error_code != NO_ERROR)
     {
-      assert_release (false);
+      assert_release (error_code == ER_OUT_OF_VIRTUAL_MEMORY);
       goto exit;
     }
   volpurpose = FILE_IS_TEMPORARY (fhead) ? DB_TEMPORARY_DATA_PURPOSE : DB_PERMANENT_DATA_PURPOSE;
@@ -4195,7 +4185,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 
   if (!FILE_IS_TEMPORARY (fhead))
     {
-      /* bulk destroy: the removal is fully logged by the tracker unregister (above) and the sector unreserve (below),
+      /* bulk destroy: the removal is fully logged by the tracker unregister and the sector unreserve (both below),
        * so pages are not fixed and deallocated one by one; buffered pages are discarded instead.
        *
        * exception: the header and file table pages are read again from disk if recovery re-runs this postpone.
@@ -4268,6 +4258,14 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 	  goto exit;
 	}
       pgbuf_unfix_and_init (thread_p, page_fhead);
+
+      /* the first change: all memory is there. Without the latch on the header, which others take after the tracker */
+      error_code = file_tracker_unregister (thread_p, vfid);
+      if (error_code != NO_ERROR)
+	{
+	  assert_release (false);
+	  goto exit;
+	}
 
       pgbuf_discard_pages_of_sectors (thread_p, vsid_collector.vsids, vsid_collector.n_vsids);
 
@@ -4405,8 +4403,8 @@ file_rv_destroy (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   error_code = file_destroy (thread_p, vfid, false);
   if (error_code != NO_ERROR)
     {
-      /* Not acceptable. */
-      assert_release (false);
+      /* only a lack of memory: it is called again */
+      assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return error_code;
     }
 
@@ -7363,6 +7361,57 @@ file_get_type (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE * ftype_out
 
   *ftype_out = fhead->type;
   assert (*ftype_out != FILE_UNKNOWN_TYPE);
+
+  pgbuf_unfix (thread_p, page_fhead);
+
+  return NO_ERROR;
+}
+
+/*
+ * file_get_type_if_exists () - get file type, telling a file that is gone instead of reading its freed header
+ *
+ * return        : error code
+ * thread_p (in) : thread entry
+ * vfid (in)     : file identifier, which may name a file that was destroyed since
+ * ftype_out (out) : file type, when it exists
+ * exists (out)  : false when the file header page is no longer allocated to this file
+ *
+ * NOTE: A reader of old logs meets files that were dropped later. file_get_type () expects a live file: its page fix
+ *       does not allow a deallocated page.
+ */
+int
+file_get_type_if_exists (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE * ftype_out, bool * exists)
+{
+  VPID vpid_fhead;
+  PAGE_PTR page_fhead = NULL;
+  FILE_HEADER *fhead = NULL;
+  int error_code;
+
+  assert (vfid != NULL && !VFID_ISNULL (vfid));
+  assert (ftype_out != NULL && exists != NULL);
+
+  *exists = false;
+
+  FILE_GET_HEADER_VPID (vfid, &vpid_fhead);
+  error_code =
+    pgbuf_fix_if_not_deallocated (thread_p, &vpid_fhead, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH, &page_fhead);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+  if (page_fhead == NULL)
+    {
+      /* deallocated */
+      return NO_ERROR;
+    }
+
+  /* the page may have gone to another file since */
+  fhead = (FILE_HEADER *) page_fhead;
+  if (pgbuf_get_page_ptype (thread_p, page_fhead) == PAGE_FTAB && VFID_EQ (&fhead->self, vfid))
+    {
+      *ftype_out = fhead->type;
+      *exists = true;
+    }
 
   pgbuf_unfix (thread_p, page_fhead);
 
@@ -11689,10 +11738,12 @@ file_tracker_dump_all_capacities (THREAD_ENTRY * thread_p, FILE * fp)
   return NO_ERROR;
 }
 
-bool
-file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p)
+static int
+file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p, bool * is_valid)
 {
-  bool is_valid = true;
+  int error_code = NO_ERROR;
+
+  *is_valid = true;
 
   if (!OID_ISNULL (class_oid_p))
     {
@@ -11703,13 +11754,18 @@ file_is_valid_heap_file (THREAD_ENTRY * thread_p, OID * class_oid_p)
 
       if (heap_get_class_record (thread_p, class_oid_p, &recdes, &scan_cache, PEEK) != S_SUCCESS)
 	{
-	  is_valid = false;
+	  *is_valid = false;
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* the class can exist: its files must not be taken for files without a class */
+	      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	}
 
       heap_scancache_end (thread_p, &scan_cache);
     }
 
-  return is_valid;
+  return error_code;
 }
 
 /*
@@ -11797,7 +11853,15 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
 	      auto it = invalid_oids->find (*class_oid_p);
 	      if (it == invalid_oids->end ())
 		{
-		  if (file_is_valid_heap_file (thread_p, class_oid_p))
+		  bool is_valid;
+
+		  error_code = file_is_valid_heap_file (thread_p, class_oid_p, &is_valid);
+		  if (error_code != NO_ERROR)
+		    {
+		      pgbuf_unfix (thread_p, page_fhead);
+		      return error_code;
+		    }
+		  if (is_valid)
 		    {
 		      need_dump = false;
 
@@ -11974,7 +12038,15 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
 	  auto it = valid_oids->find (*class_oid_p);
 	  if (it == valid_oids->end ())
 	    {
-	      if (!file_is_valid_heap_file (thread_p, class_oid_p))
+	      bool is_valid;
+
+	      error_code = file_is_valid_heap_file (thread_p, class_oid_p, &is_valid);
+	      if (error_code != NO_ERROR)
+		{
+		  pgbuf_unfix (thread_p, page_fhead);
+		  return error_code;
+		}
+	      if (!is_valid)
 		{
 		  is_found = true;
 
@@ -13043,75 +13115,126 @@ exit:
   return error_code;
 }
 
+/* what file_collect_data_sectors () collects from the two sector tables of a file */
+typedef struct file_data_sectors_context FILE_DATA_SECTORS_CONTEXT;
+struct file_data_sectors_context
+{
+  FILE_FTAB_COLLECTOR *data;	/* the sectors of the tables */
+  FILE_FTAB_COLLECTOR *ftab;	/* the sectors of the tables' own pages */
+  int *run_starts;		/* where the sectors of each table page start in data */
+  int n_runs;
+  bool is_full_table;		/* the table being read: the full one or the partial one */
+  bool nonempty_only;		/* leave out the sectors with no page allocated */
+};
+
 /*
- * file_extdata_collect_data_sectors_part () - collect FILE_PARTIAL_SECTOR from partial table
+ * file_extdata_collect_data_sectors () - FILE_EXTDATA_FUNC to collect the sectors of a page of the partial or full table
  *
  * return        : NO_ERROR
  * thread_p (in) : thread entry
- * item (in)     : item (FILE_PARTIAL_SECTOR)
- * index (in)    : index
- * stop (out)    : ignored
- * args (in/out) : FILE_FTAB_COLLECTOR *
+ * extdata (in)  : a component of the table
+ * stop (in)     : not used
+ * args (in/out) : FILE_DATA_SECTORS_CONTEXT *
  */
 static int
-file_extdata_collect_data_sectors_part (THREAD_ENTRY * thread_p, const void *item, int index_unused, bool * stop,
-					void *args)
+file_extdata_collect_data_sectors (THREAD_ENTRY * thread_p, const FILE_EXTENSIBLE_DATA * extdata, bool * stop,
+				   void *args)
 {
-  FILE_FTAB_COLLECTOR *collect = (FILE_FTAB_COLLECTOR *) args;
-  FILE_PARTIAL_SECTOR *partsect = (FILE_PARTIAL_SECTOR *) item;
+  FILE_DATA_SECTORS_CONTEXT *context = (FILE_DATA_SECTORS_CONTEXT *) args;
+  FILE_FTAB_COLLECTOR *data = context->data;
+  FILE_PARTIAL_SECTOR *sectors = data->partsect_ftab + data->nsects;
+  int n_items = file_extdata_item_count (extdata);
+  int i;
 
-  collect->partsect_ftab[collect->nsects++] = *partsect;
-  collect->npages += bit64_count_ones (partsect->page_bitmap);
+  context->run_starts[context->n_runs++] = data->nsects;
 
-  return NO_ERROR;
-}
-
-/*
- * file_extdata_collect_data_sectors_full () - collect VSID from full table and convert to FILE_PARTIAL_SECTOR
- *
- * return        : NO_ERROR
- * thread_p (in) : thread entry
- * item (in)     : item (VSID)
- * index (in)    : index
- * stop (out)    : ignored
- * args (in/out) : FILE_FTAB_COLLECTOR *
- */
-static int
-file_extdata_collect_data_sectors_full (THREAD_ENTRY * thread_p, const void *item, int index_unused, bool * stop,
-					void *args)
-{
-  FILE_FTAB_COLLECTOR *collect = (FILE_FTAB_COLLECTOR *) args;
-  VSID *vsid = (VSID *) item;
-
-  collect->partsect_ftab[collect->nsects].vsid = *vsid;
-  collect->partsect_ftab[collect->nsects].page_bitmap = FILE_FULL_PAGE_BITMAP;
-  collect->nsects++;
-  collect->npages += DISK_SECTOR_NPAGES;
-
-  return NO_ERROR;
-}
-
-/*
- * file_extdata_collect_nonempty_sectors_part () - collect FILE_PARTIAL_SECTOR that has a page allocated
- *
- * return        : NO_ERROR
- * thread_p (in) : thread entry
- * item (in)     : item (FILE_PARTIAL_SECTOR)
- * index (in)    : index
- * stop (out)    : ignored
- * args (in/out) : FILE_FTAB_COLLECTOR *
- */
-static int
-file_extdata_collect_nonempty_sectors_part (THREAD_ENTRY * thread_p, const void *item, int index_unused, bool * stop,
-					    void *args)
-{
-  FILE_PARTIAL_SECTOR *partsect = (FILE_PARTIAL_SECTOR *) item;
-
-  if (partsect->page_bitmap == FILE_EMPTY_PAGE_BITMAP)
+  if (context->is_full_table)
     {
-      return NO_ERROR;
+      const VSID *vsids = (const VSID *) file_extdata_start (extdata);
+
+      assert (extdata->size_of_item == sizeof (VSID));
+      for (i = 0; i < n_items; i++)
+	{
+	  sectors[i].vsid = vsids[i];
+	  sectors[i].page_bitmap = FILE_FULL_PAGE_BITMAP;
+	}
+      data->nsects += n_items;
+      data->npages += n_items * DISK_SECTOR_NPAGES;
     }
-  return file_extdata_collect_data_sectors_part (thread_p, item, index_unused, stop, args);
+  else
+    {
+      const FILE_PARTIAL_SECTOR *partsects = (const FILE_PARTIAL_SECTOR *) file_extdata_start (extdata);
+
+      assert (extdata->size_of_item == sizeof (FILE_PARTIAL_SECTOR));
+      for (i = 0; i < n_items; i++)
+	{
+	  if (context->nonempty_only && partsects[i].page_bitmap == FILE_EMPTY_PAGE_BITMAP)
+	    {
+	      continue;
+	    }
+	  data->partsect_ftab[data->nsects++] = partsects[i];
+	  data->npages += bit64_count_ones (partsects[i].page_bitmap);
+	}
+    }
+
+  return file_extdata_collect_ftab_pages (thread_p, extdata, stop, context->ftab);
+}
+
+/*
+ * file_remove_ftab_pages () - take the file table pages of a sector out of the collected sectors
+ *
+ * return		 : void
+ * collector (in/out)	 : the collected sectors
+ * data_sec (in/out)	 : a sector of collector
+ * ftab_sec (in)	 : the same sector, with the file table pages it holds
+ */
+static void
+file_remove_ftab_pages (FILE_FTAB_COLLECTOR * collector, FILE_PARTIAL_SECTOR * data_sec,
+			const FILE_PARTIAL_SECTOR * ftab_sec)
+{
+  assert (VSID_EQ (&data_sec->vsid, &ftab_sec->vsid));
+
+  collector->npages -= bit64_count_ones (data_sec->page_bitmap & ftab_sec->page_bitmap);
+  data_sec->page_bitmap &= ~ftab_sec->page_bitmap;
+}
+
+/*
+ * file_find_data_sector () - find a sector among those collected from the sector tables of a file
+ *
+ * return       : the sector, NULL if it is not found: the sectors of its table page are not in order
+ * context (in) : the collected sectors
+ * vsid (in)    : sector to find
+ *
+ * note: the sectors of a page of a permanent file's tables are in order. A temporary file adds sectors as it reserves
+ *	 them, in no order.
+ */
+static FILE_PARTIAL_SECTOR *
+file_find_data_sector (const FILE_DATA_SECTORS_CONTEXT * context, const VSID * vsid)
+{
+  FILE_PARTIAL_SECTOR *sectors = context->data->partsect_ftab;
+  int i;
+
+  for (i = 0; i < context->n_runs; i++)
+    {
+      int start = context->run_starts[i];
+      int end = (i + 1 < context->n_runs) ? context->run_starts[i + 1] : context->data->nsects;
+      FILE_PARTIAL_SECTOR *found;
+
+      if (start == end || disk_compare_vsids (vsid, &sectors[start].vsid) < 0
+	  || disk_compare_vsids (vsid, &sectors[end - 1].vsid) > 0)
+	{
+	  continue;
+	}
+      /* VSID is the first member of FILE_PARTIAL_SECTOR */
+      found = (FILE_PARTIAL_SECTOR *) bsearch (vsid, &sectors[start], end - start, sizeof (FILE_PARTIAL_SECTOR),
+					       disk_compare_vsids);
+      if (found != NULL)
+	{
+	  return found;
+	}
+    }
+
+  return NULL;
 }
 
 /*
@@ -13163,17 +13286,26 @@ file_table_pages_to_buffer (THREAD_ENTRY * thread_p, const VPID * vpid_first, in
  * thread_p (in) : thread entry
  * page_fhead (in/out) : file header page, read latched by the caller; the latch is released here (NULL on return)
  * nonempty_only (in) : leave out the sectors with no page allocated (a file table page counts as allocated)
- * collector_out(out): the sectors, file table pages removed from their bitmaps
+ * full_first (in) : list the sectors of the full table before those of the partial table
+ * collector_out(out): the sectors, file table pages removed from their bitmaps; npages counts the pages left
+ *
+ * note: a sector moves from the partial table to the full table when its last page is allocated, and back when one of
+ *	 its pages is deallocated.  So a file that only grew holds its older, lower sectors in the full table, and
+ *	 full_first lists such a file in VSID order: a reader of the list takes its pages in the order they were
+ *	 allocated.  The list is not in VSID order for every file: each table is ordered within one of its pages only
+ *	 (a file that took freed sectors again after its first full table page filled up), and a sector that lost a
+ *	 page is listed with the partial ones, after every full sector.
  */
 static int
-file_collect_data_sectors (THREAD_ENTRY * thread_p, PAGE_PTR * page_fhead, bool nonempty_only,
+file_collect_data_sectors (THREAD_ENTRY * thread_p, PAGE_PTR * page_fhead, bool nonempty_only, bool full_first,
 			   FILE_FTAB_COLLECTOR * collector_out)
 {
   VPID vpid_fhead;
   FILE_HEADER *fhead = NULL;
   FILE_EXTENSIBLE_DATA *extdata_ftab = NULL;
   FILE_FTAB_COLLECTOR ftab_collector;
-  int i;
+  FILE_DATA_SECTORS_CONTEXT context;
+  int i, pass;
   int error_code = NO_ERROR;
 
   pgbuf_get_vpid (*page_fhead, &vpid_fhead);
@@ -13205,6 +13337,21 @@ file_collect_data_sectors (THREAD_ENTRY * thread_p, PAGE_PTR * page_fhead, bool 
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
+  /* a component of each table is in the header page, the others in the other file table pages */
+  context.run_starts = (int *) db_private_alloc (thread_p, (fhead->n_page_ftab + 1) * sizeof (int));
+  if (context.run_starts == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (fhead->n_page_ftab + 1) * sizeof (int));
+      pgbuf_unfix_and_init (thread_p, *page_fhead);
+      db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
+      db_private_free_and_init (thread_p, collector_out->partsect_ftab);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  context.n_runs = 0;
+  context.data = collector_out;
+  context.ftab = &ftab_collector;
+  context.nonempty_only = nonempty_only;
+
   VSID_FROM_VPID (&ftab_collector.partsect_ftab[0].vsid, &vpid_fhead);
   ftab_collector.partsect_ftab[0].page_bitmap = FILE_EMPTY_PAGE_BITMAP;
   file_partsect_set_bit (&ftab_collector.partsect_ftab[0],
@@ -13212,31 +13359,32 @@ file_collect_data_sectors (THREAD_ENTRY * thread_p, PAGE_PTR * page_fhead, bool 
   ftab_collector.nsects = 1;
   ftab_collector.npages = 1;
 
-  FILE_HEADER_GET_PART_FTAB (fhead, extdata_ftab);
-  error_code =
-    file_extdata_apply_funcs (thread_p, extdata_ftab, file_extdata_collect_ftab_pages, &ftab_collector,
-			      nonempty_only ? file_extdata_collect_nonempty_sectors_part :
-			      file_extdata_collect_data_sectors_part, collector_out, false, NULL, NULL);
-
-  if (error_code != NO_ERROR)
+  /* the two tables, the full one first when asked; a temporary file has no full table */
+  for (pass = 0; pass < 2; pass++)
     {
-      ASSERT_ERROR ();
-      pgbuf_unfix_and_init (thread_p, *page_fhead);
-      db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
-      db_private_free_and_init (thread_p, collector_out->partsect_ftab);
-      return ER_FAILED;
-    }
+      const bool full_table = (pass == 0) == full_first;
 
-  if (!FILE_IS_TEMPORARY (fhead))
-    {
-      FILE_HEADER_GET_FULL_FTAB (fhead, extdata_ftab);
+      if (full_table)
+	{
+	  if (FILE_IS_TEMPORARY (fhead))
+	    {
+	      continue;
+	    }
+	  FILE_HEADER_GET_FULL_FTAB (fhead, extdata_ftab);
+	}
+      else
+	{
+	  FILE_HEADER_GET_PART_FTAB (fhead, extdata_ftab);
+	}
+      context.is_full_table = full_table;
       error_code =
-	file_extdata_apply_funcs (thread_p, extdata_ftab, file_extdata_collect_ftab_pages, &ftab_collector,
-				  file_extdata_collect_data_sectors_full, collector_out, false, NULL, NULL);
+	file_extdata_apply_funcs (thread_p, extdata_ftab, file_extdata_collect_data_sectors, &context, NULL, NULL,
+				  false, NULL, NULL);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
 	  pgbuf_unfix_and_init (thread_p, *page_fhead);
+	  db_private_free_and_init (thread_p, context.run_starts);
 	  db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
 	  db_private_free_and_init (thread_p, collector_out->partsect_ftab);
 	  return ER_FAILED;
@@ -13246,35 +13394,55 @@ file_collect_data_sectors (THREAD_ENTRY * thread_p, PAGE_PTR * page_fhead, bool 
   /* the header latch stops every allocation in this file; the table pages leave the list after it is released */
   pgbuf_unfix_and_init (thread_p, *page_fhead);
 
-  /* VSID is the first member of FILE_PARTIAL_SECTOR, and a sector holds one entry in each collector */
-  qsort (ftab_collector.partsect_ftab, ftab_collector.nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
-  for (i = 0; i < collector_out->nsects; i++)
+  /* a file has a table page for hundreds of sectors: look up the few sectors that hold one */
+  for (i = 0; i < ftab_collector.nsects; i++)
     {
-      FILE_PARTIAL_SECTOR *data_sec = &collector_out->partsect_ftab[i];
-      FILE_PARTIAL_SECTOR *ftab_sec =
-	(FILE_PARTIAL_SECTOR *) bsearch (&data_sec->vsid, ftab_collector.partsect_ftab, ftab_collector.nsects,
-					 sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
-      if (ftab_sec != NULL)
+      FILE_PARTIAL_SECTOR *data_sec = file_find_data_sector (&context, &ftab_collector.partsect_ftab[i].vsid);
+
+      if (data_sec == NULL)
 	{
-	  data_sec->page_bitmap &= ~ftab_sec->page_bitmap;
+	  break;
+	}
+      file_remove_ftab_pages (collector_out, data_sec, &ftab_collector.partsect_ftab[i]);
+    }
+
+  if (i < ftab_collector.nsects)
+    {
+      /* the sectors are not in order: look every one of them up among those that hold a table page. A sector done
+       * above has no such page left.
+       * VSID is the first member of FILE_PARTIAL_SECTOR, and a sector holds one entry in each collector */
+      qsort (ftab_collector.partsect_ftab, ftab_collector.nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+      for (i = 0; i < collector_out->nsects; i++)
+	{
+	  FILE_PARTIAL_SECTOR *data_sec = &collector_out->partsect_ftab[i];
+	  FILE_PARTIAL_SECTOR *ftab_sec =
+	    (FILE_PARTIAL_SECTOR *) bsearch (&data_sec->vsid, ftab_collector.partsect_ftab, ftab_collector.nsects,
+					     sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+	  if (ftab_sec != NULL)
+	    {
+	      file_remove_ftab_pages (collector_out, data_sec, ftab_sec);
+	    }
 	}
     }
 
+  db_private_free_and_init (thread_p, context.run_starts);
   db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
 
   return NO_ERROR;
 }
 
 /*
- * file_get_all_data_sectors () - collect all data sectors
+ * file_get_all_data_sectors_ordered () - collect all data sectors, the partial table's or the full table's first
  *
  * return        : NO_ERROR or error code
  * thread_p (in) : thread entry
- * hfid (in)     : heap file ID
+ * vfid (in)     : file identifier
+ * full_first (in) : see file_collect_data_sectors ()
  * collector_out(out): output collected table pages
  */
-int
-file_get_all_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_FTAB_COLLECTOR * collector_out)
+static int
+file_get_all_data_sectors_ordered (THREAD_ENTRY * thread_p, const VFID * vfid, bool full_first,
+				   FILE_FTAB_COLLECTOR * collector_out)
 {
   VPID vpid_fhead;
   PAGE_PTR page_fhead;
@@ -13329,7 +13497,37 @@ file_get_all_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_FTAB
 	}
     }
 
-  return file_collect_data_sectors (thread_p, &page_fhead, false, collector_out);
+  return file_collect_data_sectors (thread_p, &page_fhead, false, full_first, collector_out);
+}
+
+/*
+ * file_get_all_data_sectors () - collect all data sectors
+ *
+ * return        : NO_ERROR or error code
+ * thread_p (in) : thread entry
+ * hfid (in)     : heap file ID
+ * collector_out(out): output collected table pages
+ */
+int
+file_get_all_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_FTAB_COLLECTOR * collector_out)
+{
+  return file_get_all_data_sectors_ordered (thread_p, vfid, false, collector_out);
+}
+
+/*
+ * file_get_all_data_sectors_full_first () - file_get_all_data_sectors () that lists the full table's sectors before
+ *					      the partial table's
+ *
+ * return        : NO_ERROR or error code
+ * thread_p (in) : thread entry
+ * vfid (in)     : file identifier
+ * collector_out(out): the sectors; a heap that grew without giving sectors back is listed in VSID order
+ *		       (file_collect_data_sectors ())
+ */
+int
+file_get_all_data_sectors_full_first (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_FTAB_COLLECTOR * collector_out)
+{
+  return file_get_all_data_sectors_ordered (thread_p, vfid, true, collector_out);
 }
 
 /*
@@ -13394,7 +13592,7 @@ file_probe_heap_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID 
     {
       *n_sectors_out = fhead->n_sector_total - fhead->n_sector_empty;
       /* releases the header latch */
-      error_code = file_collect_data_sectors (thread_p, &page_fhead, true, collector_out);
+      error_code = file_collect_data_sectors (thread_p, &page_fhead, true, false, collector_out);
       *state = error_code == NO_ERROR ? FILE_HEAP_SECTORS_COLLECTED : FILE_HEAP_SECTORS_BUSY;
     }
   if (page_fhead != NULL)

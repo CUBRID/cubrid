@@ -69,6 +69,7 @@ extern "C"
 #endif
 
   extern int pt_nextchar (void);
+  extern void parser_yyinput_init_single_mode (void);
   extern char *pt_makename (const char *name);
   extern void pt_fix_left_parens (void);
 

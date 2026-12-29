@@ -66,6 +66,7 @@ struct unld_main_vars
   int g_request_pages = 30;
   int g_read_ahead_sectors = 0;
   int g_fetcher_count = 0;
+  bool g_thread_count_auto = false;
   int page_size = 4096;
   int cached_pages = 100;
   int64_t est_size = 0;
@@ -91,6 +92,7 @@ extern UNLD_RUN_TLS unld_main_vars *unld_Main;
 #define g_request_pages (unld_Main->g_request_pages)
 #define g_read_ahead_sectors (unld_Main->g_read_ahead_sectors)
 #define g_fetcher_count (unld_Main->g_fetcher_count)
+#define g_thread_count_auto (unld_Main->g_thread_count_auto)
 #define page_size (unld_Main->page_size)
 #define cached_pages (unld_Main->cached_pages)
 #define est_size (unld_Main->est_size)
@@ -121,6 +123,8 @@ UNLD_VAR (extern int g_read_ahead_sectors);
 /* the most fetchers of -t a class takes, and the upper bound of --fetcher-count */
 #define UNLOAD_MAX_FETCHERS (8)
 UNLD_VAR (extern int g_fetcher_count);
+/* -t was not given, so unloaddb set it from the CPUs */
+UNLD_VAR (extern bool g_thread_count_auto);
 UNLD_VAR (extern int g_data_format);
 UNLD_VAR (extern int page_size);
 UNLD_VAR (extern int cached_pages);

@@ -99,6 +99,7 @@ static int method_invoke_builtin (packing_unpacker &unpacker, DB_VALUE &result);
 static int method_invoke_builtin_internal (DB_VALUE &result, std::vector<DB_VALUE> &args, cubpl::pl_signature &sig);
 
 static int method_dispatch_internal (packing_unpacker &unpacker);
+static bool method_is_direct_call_callback (packing_unpacker &unpacker);
 
 /* FIXME: duplicated function implementation; The following three functions are ported from the client cursor (cursor.c) */
 static bool method_has_set_vobjs (DB_SET *set);
@@ -121,7 +122,7 @@ method_dispatch (packing_unpacker &unpacker)
 
   tran_begin_libcas_function ();
   int depth = tran_get_libcas_depth ();
-  if (depth > METHOD_MAX_RECURSION_DEPTH)
+  if (depth > METHOD_MAX_RECURSION_DEPTH && !method_is_direct_call_callback (unpacker))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_TOO_MANY_NESTED_CALL, 0);
       error = ER_SP_TOO_MANY_NESTED_CALL;
@@ -170,7 +171,7 @@ method_dispatch (packing_unpacker &unpacker)
 
   tran_begin_libcas_function ();
   int depth = tran_get_libcas_depth ();
-  if (depth > METHOD_MAX_RECURSION_DEPTH)
+  if (depth > METHOD_MAX_RECURSION_DEPTH && !method_is_direct_call_callback (unpacker))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_TOO_MANY_NESTED_CALL, 0);
       error = ER_SP_TOO_MANY_NESTED_CALL;
@@ -186,6 +187,10 @@ method_dispatch (packing_unpacker &unpacker)
       er_stmt_fail_begin (&stmt_fail_saved);
       error = method_dispatch_internal (unpacker);
       er_stmt_fail_end (&stmt_fail_saved);
+      if (csc->callback_request_no != 0)
+	{
+	  ws_free_deferred_since (csc->callback_request_no);
+	}
     }
 
   tran_end_libcas_function ();
@@ -228,6 +233,36 @@ method_runtime_args_session_final (void)
   runtime_args.clear ();
 }
 #endif
+
+/*
+ * method_is_direct_call_callback () - whether the request is one of those around a direct call
+ *   return: true for METHOD_CALLBACK_CHECK_EXECUTE_AUTH and METHOD_CALLBACK_GET_CODE_BY_NAME
+ *   unpacker(in): the request, which is not consumed
+ *
+ * Note: A PL/CSQL routine checks the EXECUTE authorization and gets the code of the routine it calls directly. So
+ *       these requests for a routine called from a query are one level deeper than that query. They only read the
+ *       catalog and run no routine, so they do not nest any further, and the server limits the nesting of routines
+ *       on its own (cubpl::session::create_and_push_stack ()). So they are let through the recursion depth check, or
+ *       the deepest routine allowed could not run, nor call another routine directly.
+ */
+static bool
+method_is_direct_call_callback (packing_unpacker &unpacker)
+{
+  packing_unpacker peeker (unpacker.get_curr_ptr (), (size_t) (unpacker.get_buffer_end () - unpacker.get_curr_ptr ()));
+  cubmethod::header header (peeker);
+  std::string auth;
+  int code;
+
+  if (header.command != METHOD_REQUEST_CALLBACK)
+    {
+      return false;
+    }
+
+  /* the rights the callback runs with come before its code */
+  peeker.unpack_string (auth);
+  peeker.unpack_int (code);
+  return (code == METHOD_CALLBACK_CHECK_EXECUTE_AUTH || code == METHOD_CALLBACK_GET_CODE_BY_NAME);
+}
 
 /*
  * method_dispatch_internal () - Dispatch method protocol from the server
@@ -331,7 +366,9 @@ method_invoke_builtin (packing_unpacker &unpacker, DB_VALUE &result)
     }
   else
     {
-      error = ER_GENERIC_ERROR;
+      /* method_prepare_arguments () found no memory for them, and its error was cleared before this request */
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (DB_VALUE));
     }
 
   return error;
@@ -352,6 +389,12 @@ method_prepare_arguments (packing_unpacker &unpacker)
   unpacker.unpack_all (id, arguments);
 
   method_erase_runtime_arguments (id);
+  if (unpacker.has_error ())
+    {
+      /* the server waits for no answer to this request: the call that follows it finds no arguments and fails */
+      pr_clear_value_vector (arguments);
+      return NO_ERROR;
+    }
   method_set_runtime_arguments (id, arguments);
 
   return NO_ERROR;
@@ -405,8 +448,8 @@ method_invoke_builtin_internal (DB_VALUE & result, std::vector<DB_VALUE> &args, 
   int error = NO_ERROR;
   int turn_on_auth = 1;
 
-  /* The first position # is for the object ID */
-  int num_args = sig.arg.arg_size + 1;
+  /* arg_size counts the object ID, at the first position, too (see jsp_make_pl_signature ()) */
+  int num_args = sig.arg.arg_size;
 
   // *INDENT-OFF*
   std::vector <DB_VALUE *> arg_val_p (num_args + 1, NULL);

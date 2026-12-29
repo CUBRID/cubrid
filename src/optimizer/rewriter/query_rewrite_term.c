@@ -3439,6 +3439,11 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		    }
 		  temp = pt_dbval_to_value (parser, &dbval_res);
 		  pr_clear_value (&dbval_res);
+		  if (temp == NULL)
+		    {
+		      *wherep = save_where_next;
+		      continue;	/* give up */
+		    }
 		}
 	      else
 		{		/* too big literal string */
@@ -4620,7 +4625,7 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
   find_attr = (pt_is_attr (start->info.expr.arg2) || pt_is_function_index_expression (start->info.expr.arg2));
 
   arg_prior_start = start->info.expr.arg1;	/* original value */
-  if (arg_prior_start->info.expr.op == PT_PRIOR)
+  if (pt_is_expr_node (arg_prior_start) && arg_prior_start->info.expr.op == PT_PRIOR)
     {
       arg_prior_start = arg_prior_start->info.expr.arg1;
     }
@@ -6172,6 +6177,11 @@ qo_compare_dbvalue_with_optype (DB_VALUE * val1, PT_OP_TYPE op1, DB_VALUE * val2
     }
 
   rc = tp_value_compare (val1, val2, 1, 1);
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      /* JSON values that found no memory compare as equal */
+      return CompResultError;
+    }
   if (rc == DB_EQ)
     {
       /* (val1, op1) == (val2, op2) */
@@ -6492,7 +6502,7 @@ qo_merge_range_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 	      if (s_lv)
 		{
 		  r_lv = pr_copy_value (s_lv);
-		  r_lv_copied = true;
+		  r_lv_copied = r_lv != NULL;
 		}
 	      else
 		{
@@ -6564,7 +6574,7 @@ qo_merge_range_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 	      if (s_uv)
 		{
 		  r_uv = pr_copy_value (s_uv);
-		  r_uv_copied = true;
+		  r_uv_copied = r_uv != NULL;
 		}
 	      else
 		{

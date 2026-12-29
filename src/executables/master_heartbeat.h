@@ -264,6 +264,7 @@ struct hb_cluster
   int num_ping_hosts;
   bool is_tcp_ping;		/* ping_hosts were loaded from ha_tcp_ping_hosts: ha_ping_hosts gave no host */
   int ping_timeout;		/* TCP ping only */
+  unsigned int config_version;	/* goes up when a reload replaces the node and ping host lists */
 
   HB_UI_NODE_ENTRY *ui_nodes;
   int num_ui_nodes;

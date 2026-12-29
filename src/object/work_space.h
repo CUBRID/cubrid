@@ -40,6 +40,8 @@
  * VID_INFO
  *    typedefs for virtual objects.
  */
+struct sm_class;
+
 typedef struct vid_info VID_INFO;
 struct vid_info
 {				/* Virtual Object Info */
@@ -159,6 +161,7 @@ struct db_object
   struct ws_context *owner_ws;	/* the session workspace this MOP belongs to (WS_ASSERT_OWNED) */
 #endif
   unsigned serial_restart:1;	/* a _db_serial row its DDL restarts: its current_val and started stand */
+  unsigned int cached_request_no;	/* ws_begin_request () when object was cached */
 };
 
 
@@ -267,6 +270,11 @@ struct ws_statistics
 
 #define WS_ISDIRTY(mop) (ws_is_dirty (mop))
 
+/*
+ * Only ws_dirty_internal () may take an object from clean to dirty for a flush: it also sets the CDC trigger bit of
+ * the object, which stays after the dirty flag is cleared and is right only if every clean-to-dirty change sets it
+ * again. ws_unhide_new_old_trigger_obj () turns the flag back on only for a vid proxy instance it hid.
+ */
 #define WS_SET_DIRTY(mop) \
   do \
     { \
@@ -485,11 +493,12 @@ struct ws_context
   MOP null_object = NULL;
   struct mht_table *classname_cache = NULL;
   unsigned int mvcc_snapshot_version = 0;
-  bool defer_free = false;
+  int defer_free = 0;		/* > 0 while the workspace is cleared for a rollback */
   struct ws_deferred_free *deferred_instances = NULL;
   struct ws_deferred_free *deferred_classes = NULL;
+  unsigned int request_no = 0;	/* number of the last request that can call back */
 
-  /* quick_fit.c: the session's lea heap behind db_ws_alloc */
+  /* quick_fit.c: the session's heap behind db_ws_alloc */
   HL_HEAPID heap_id = 0;
 
   /* oid.c: the next temporary OID page of this workspace */
@@ -549,6 +558,7 @@ extern void ws_free_temp_mop (MOP op);
 
 /* Dirty list maintenance */
 extern void ws_dirty (MOP op);
+extern void ws_dirty_keep_trigger_involved (MOP op);
 extern int ws_is_dirty (MOP mop);
 extern int ws_is_deleted (MOP mop);
 extern void ws_set_deleted (MOP mop);
@@ -610,8 +620,12 @@ extern int ws_map (MAPFUNC function, void *args);
 extern void ws_reset_authorization_cache (void);
 extern void ws_clear_hints (MOP obj, bool leave_pinned);
 extern void ws_clear_all_hints (bool retain_lock, bool committed);
+extern void ws_clear_uncached_deleted_marks (void);
 extern void ws_abort_mops (bool only_unpinned);
-extern void ws_set_defer_free (bool defer);
+extern void ws_free_deferred_instances (struct sm_class *class_);
+extern void ws_free_deferred_objects (void);
+extern unsigned int ws_begin_request (void);
+extern void ws_free_deferred_since (unsigned int request_no);
 extern void ws_decache_allxlockmops_but_norealclasses (void);
 
 /* Debugging functions */

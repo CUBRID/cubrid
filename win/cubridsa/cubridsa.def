@@ -114,6 +114,7 @@ EXPORTS
     sysprm_get_range
     timezone_compile_data
     utility_get_generic_message
+    util_print_usage
     util_make_ha_conf
     util_get_ha_mode_for_sa_utils
     util_is_localhost
@@ -601,6 +602,7 @@ EXPORTS
     db_query_execute_immediate
     db_query_first_tuple
     db_query_format_attr_name
+    db_query_format_attribute
     db_query_format_class_name
     db_query_format_col_type
     db_query_format_domain

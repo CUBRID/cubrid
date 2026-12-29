@@ -56,7 +56,8 @@ struct net_exec_log
 extern int net_exec_log_start (THREAD_ENTRY * thread_p, NET_EXEC_LOG * exec_log);
 extern void net_exec_log_error (THREAD_ENTRY * thread_p, const struct execution_info *info, int error_code);
 extern int net_exec_log_end (THREAD_ENTRY * thread_p, NET_EXEC_LOG * exec_log, struct execution_info *info,
-			     char **queryinfo_string, int *queryinfo_string_length);
+			     int bind_count, const DB_VALUE * binds, char **queryinfo_string,
+			     int *queryinfo_string_length);
 extern void net_exec_log_free (NET_EXEC_LOG * exec_log);
 
 extern TRAN_STATE abort_tran_on_error (THREAD_ENTRY * thread_p, TRAN_STATE tran_state, int *errid, bool aborted);

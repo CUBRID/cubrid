@@ -25,6 +25,8 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <errno.h>
 
 #if defined(WINDOWS)
 #include <winsock2.h>
@@ -35,6 +37,7 @@
 #endif
 
 #include "dbi.h"
+#include "cm_execute_sa.h"
 
 #define MSGFMT	"%s:%s\n"
 
@@ -42,6 +45,7 @@
 static void write_err_msg (char *errfile, char *msg);
 static void get_trigger_information (FILE * fp, DB_OBJECT * trigger_obj);
 static void replace_line_breaks (char *value);
+static STDERR_REDIRECT_RESULT redirect_stderr_to_null_device (void);
 
 int
 main (int argc, char *argv[])
@@ -51,6 +55,7 @@ main (int argc, char *argv[])
   DB_OBJLIST *trigger_list, *temp;
   DB_OBJECT *trigger_obj;
   int errcode;
+  char err_msg[1024];
 
   if (argc < 6)
     {
@@ -58,8 +63,11 @@ main (int argc, char *argv[])
     }
 
   putenv ((char *) "CUBRID_ERROR_LOG=NULL");
-  /* fd 2 stays open on /dev/null: closed, the next file or socket opened (output file, PL server) took it */
-  freopen ("/dev/null", "w", stderr);
+  /*
+   * Keep going even if the redirection fails, as close (2) did.
+   * Error messages are discarded in either case, and the trigger list is still worth returning.
+   */
+  (void) redirect_stderr_to_null_device ();
 
   dbname = argv[1];
   uid = argv[2];
@@ -71,14 +79,16 @@ main (int argc, char *argv[])
   if (db_restart (argv[0], 0, dbname) < 0)
     {
       write_err_msg (errfile, (char *) db_error_string (1));
-      return 0;
+      return 1;
     }
 
   fp = fopen (outfile, "w+");
   if (fp == NULL)
     {
+      snprintf (err_msg, sizeof (err_msg), "Cannot open the result file. (%s)", strerror (errno));
+      write_err_msg (errfile, err_msg);
       db_shutdown ();
-      return 0;
+      return 1;
     }
 
   errcode = db_find_all_triggers (&trigger_list);
@@ -90,7 +100,7 @@ main (int argc, char *argv[])
 	{
 	  fclose (fp);
 	}
-      return 0;
+      return 1;
     }
 
   fprintf (fp, MSGFMT, "open", "triggerlist");
@@ -137,7 +147,6 @@ get_trigger_information (FILE * fp, DB_OBJECT * triggerobj)
   DB_TRIGGER_ACTION action_type;
   DB_TRIGGER_STATUS status;
   double priority;
-  char pri_string[10];
 
   trigger_name = action = comment = NULL;
 
@@ -240,6 +249,7 @@ get_trigger_information (FILE * fp, DB_OBJECT * triggerobj)
   db_trigger_condition (triggerobj, &condition);
   if (condition != NULL)
     {
+      replace_line_breaks (condition);
       fprintf (fp, MSGFMT, "condition", condition);
       db_string_free ((char *) condition);
     }
@@ -277,8 +287,7 @@ get_trigger_information (FILE * fp, DB_OBJECT * triggerobj)
 
   /* priority */
   db_trigger_priority (triggerobj, &priority);
-  sprintf (pri_string, "%4.5f", priority);
-  fprintf (fp, MSGFMT, "priority", pri_string);
+  fprintf (fp, "%s:%4.5f\n", "priority", priority);
 
   /* comment */
   db_trigger_comment (triggerobj, &comment);
@@ -295,7 +304,7 @@ get_trigger_information (FILE * fp, DB_OBJECT * triggerobj)
  *   value(in/out): the value to write, or NULL
  *
  * nv_readfrom () reads one name:value pair per line.
- * A PL/CSQL block action or a comment can have many lines.
+ * A condition, a PL/CSQL block action or a comment can have many lines.
  */
 static void
 replace_line_breaks (char *value)
@@ -314,4 +323,26 @@ replace_line_breaks (char *value)
 	  *c = ' ';
 	}
     }
+}
+
+/*
+ * redirect_stderr_to_null_device () - discard error messages written to the standard error
+ *   return: STDERR_REDIRECT_SUCCESS if the standard error is opened on the null device,
+ *           STDERR_REDIRECT_FAILURE otherwise
+ *
+ * Note: Do not close the standard error with close (2) instead. The descriptor number 2
+ *       would be taken by the next socket or file opened (e.g. the socket to cub_pl or
+ *       the result file), and the error messages still written to the descriptor 2 would
+ *       go there: SIGPIPE when cub_pl has gone, or messages mixed into the result file.
+ *       Opening the null device on the descriptor keeps the number occupied.
+ */
+static STDERR_REDIRECT_RESULT
+redirect_stderr_to_null_device (void)
+{
+  if (freopen (NULL_DEVICE, "w", stderr) == NULL)
+    {
+      return STDERR_REDIRECT_FAILURE;
+    }
+
+  return STDERR_REDIRECT_SUCCESS;
 }

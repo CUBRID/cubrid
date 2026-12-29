@@ -30,6 +30,14 @@
 #include "config.h"
 #include "csql_parser_tls.h"
 
+// forward definitions
+// *INDENT-OFF*
+namespace cubpl
+{
+  struct pl_signature;
+}
+// *INDENT-ON*
+
 extern CSQL_PARSER_TLS int qp_Packing_er_code;
 
 /* Memory Buffer Related Routines */
@@ -37,6 +45,7 @@ extern char *pt_alloc_packing_buf (int size);
 extern void pt_final_packing_buf (void);
 extern void pt_enter_packing_buf (void);
 extern void pt_exit_packing_buf (void);
+extern int pt_add_packing_signature (cubpl::pl_signature * sig);
 
 extern void regu_set_error_with_zero_args (int err_type);
 

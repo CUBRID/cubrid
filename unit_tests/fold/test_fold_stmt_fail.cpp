@@ -21,7 +21,7 @@
 // the transaction commits what came before it. The next statement starts afresh. A thin tool runs no statement
 // that could be refused. What the server handles itself (the lock timeout a click counter ignores) fails nothing.
 //
-// fault_injection_ids=1100000 makes the client half set an interrupt and clear it right before each query it
+// fault_injection_ids=1300000 makes the client half set an interrupt and clear it right before each query it
 // asks the server to execute.
 
 #include "fold_test_cci.hpp"
@@ -30,7 +30,7 @@ using namespace fold_test;
 
 namespace
 {
-  const std::string FI_ON = "set system parameters 'fault_injection_ids=1100000'";
+  const std::string FI_ON = "set system parameters 'fault_injection_ids=1300000'";
   const std::string FI_OFF = "set system parameters 'fault_injection_ids=0'";
 
   root &R ()

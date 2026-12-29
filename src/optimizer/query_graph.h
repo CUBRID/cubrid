@@ -91,6 +91,11 @@ struct qo_attr_info
   /* cumulative stats for all attributes under this umbrella */
   QO_ATTR_CUM_STATS cum_stats;
   INT64 ndv;			/* Number of Distinct Values of column */
+
+  /* where qo_seg_load_histogram () takes the column's histogram from; NULL when there is none or it is loaded */
+  QO_CLASS_INFO_ENTRY *hist_class;
+  int hist_attr_id;
+  DB_VALUE *prev_histogram;	/* the copy an earlier optimization of this tree left on the segment's name */
 };
 
 struct qo_index_entry
@@ -369,6 +374,7 @@ struct qo_node
   PT_HINT_ENUM hint;		/* hint comment contained in given */
   bool sargable;		/* whether sargs are applicable to this node */
   bool sort_limit_candidate;	/* whether this node is a candidate for a SORT_LIMIT plan */
+  bool ordered_list;		/* a derived table whose list keeps an order (scan_is_ordered_list_source ()) */
   int snapshot_card;		/* rows of the table this node's constant sargs selected, read while
 				 * planning (qo_row_snapshot_apply ()); -1 when the pass did not apply (CBRD-27478) */
 };
@@ -404,6 +410,7 @@ struct qo_node
 #define QO_NODE_HINT(node)		(node)->hint
 #define QO_NODE_INFO_SMCLASS(node)	(node)->info[0].info->smclass
 #define QO_NODE_SORT_LIMIT_CANDIDATE(node)	(node)->sort_limit_candidate
+#define QO_NODE_ORDERED_LIST(node)	(node)->ordered_list
 
 #define QO_NODE_IS_CLASS_HIERARCHY(node)  \
   (QO_NODE_INFO(node) != NULL	\
@@ -515,6 +522,9 @@ struct qo_segment
   int idx;
   bool is_function_index;
   bool is_not_null;
+
+  /* pt_node was made for this segment (the oid name of build_graph_for_entity ()), and goes with it */
+  bool own_pt_node;
 };
 
 #define QO_SEG_ENV(seg)			(seg)->env
@@ -535,6 +545,7 @@ struct qo_segment
 #define QO_SEG_INDEX_TERMS(seg)         (seg)->index_terms
 #define QO_SEG_FUNC_INDEX(seg)		(seg)->is_function_index
 #define QO_SEG_IS_NOT_NULL(seg)		(seg)->is_not_null
+#define QO_SEG_OWN_PT_NODE(seg)		(seg)->own_pt_node
 #define OID_SEG_NAME                    "OID$"
 
 struct qo_eqclass
@@ -1046,6 +1057,10 @@ struct qo_env
   /* what the executor runs serially in this query block whatever the plan (qo_query_serial_level ()):
    * -1 not computed yet, else a QO_SERIAL_* value */
   int serial_level;
+
+  /* whether this query block reads the rows of a list in their order (qo_query_reads_list_in_order ()):
+   * -1 not computed yet, else 0 or 1 */
+  int reads_list_in_order;
 
   /*
    * Controls whether the plan is dumped.  There are situations like

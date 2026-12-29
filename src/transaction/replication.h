@@ -93,6 +93,7 @@ struct log_repl
   int length;
   LOG_REPL_FLUSH must_flush;
   bool tde_encrypted;		/* if it contains user data of tde-class */
+  bool is_in_chunk;		/* repl_data is in tdes->repl_chunks, not a block of its own */
 };
 #endif
 
@@ -140,6 +141,7 @@ extern void repl_start_flush_mark (THREAD_ENTRY * thread_p);
 extern void repl_end_flush_mark (THREAD_ENTRY * thread_p, bool need_undo);
 extern int repl_log_abort_after_lsa (LOG_TDES * tdes, LOG_LSA * start_lsa);
 extern int repl_get_record_count (THREAD_ENTRY * thread_p);
+extern void repl_clear_records (LOG_TDES * tdes);
 extern void repl_cancel_unfilled_update (THREAD_ENTRY * thread_p, int from);
 #if !defined (NDEBUG)
 extern void repl_assert_oos_items_follow_row (const LOG_TDES * tdes, int from, bool row_may_follow);

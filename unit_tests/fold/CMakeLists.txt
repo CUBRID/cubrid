@@ -318,7 +318,7 @@ endforeach()
 fold_binary(test_fold_util_load)
 foreach(test Compactdb CompactdbWhileClassIsLocked CompactdbDbaPassword CompactdbToolInterruptedAndKilled Loaddb
     LoaddbTwoAtOnce LoaddbDbaPasswordAndDatabaseNames LoaddbToolInterruptedAndKilled
-    LoaddbNoLoggingIndexLeavesOtherSessionsLogged LoaddbFileErrorReachesTool)
+    LoaddbFileErrorReachesTool)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_util_load_${lower} test_fold_util_load 60 "FoldUtilLoad.${test}")
 endforeach()

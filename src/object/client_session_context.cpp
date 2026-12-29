@@ -31,7 +31,7 @@
 #include "network_interface_cl.h"	// stream_from_final
 #include "storage_common.h"	// DB_PAGESIZE
 #include "utility.h"		// util_server_stdout
-#include "customheaps.h"	// hl_lea_heap_footprint
+#include "runtime_memory.h"
 
 #include <atomic>
 #include <cassert>
@@ -146,6 +146,7 @@ csc_activate (client_session_context *ctx)
     }
   ctx->bracket_mutex.lock ();
   tl_Csc_active = ctx;
+  rtmem_heap_take_over (ctx->ws.heap_id);
 }
 
 void
@@ -161,6 +162,7 @@ csc_deactivate (void)
     {
       csc_teardown (ctx);
     }
+  rtmem_heap_let_go (ctx->ws.heap_id);
   tl_Csc_active = NULL;
   ctx->bracket_mutex.unlock ();
   if (orphaned)
@@ -183,7 +185,7 @@ csc_memory_bytes (const client_session_context *ctx)
 {
   const HL_HEAPID heap_id = ctx->ws.heap_id;
 
-  return ((heap_id != 0 ? hl_lea_heap_footprint (heap_id) : 0) + ctx->parser_block_bytes
+  return (rtmem_heap_get_held_bytes (heap_id) + ctx->parser_block_bytes
 	  + (ctx->net_buf_alloc_size != nullptr ? (size_t) *ctx->net_buf_alloc_size : 0));
 }
 
@@ -356,7 +358,7 @@ csc_teardown (client_session_context *ctx)
       db_prepared_tree_free_all ();
 
       /* the MOP table, classname cache, resident classes and the session's
-       * lea heap; the process-shared areas stay */
+       * heap; the process-shared areas stay */
       ws_final ();
       /* after ws_final (): the workspace's classes point at these domains, and the domains at its MOPs */
       tp_free_sub_client_domains ();

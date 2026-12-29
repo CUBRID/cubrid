@@ -526,7 +526,8 @@ log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int g
       error = dblink_2pc_send_decision_one_participant (gtrid, &participants[i], decision, NULL, 0);
       if (error == NO_ERROR)
 	{
-	  int del_err = dblink_global_tran_delete_row (thread_p, gtrid, participants[i].conn_handle);
+	  int del_err = dblink_global_tran_delete_row (thread_p, &participants[i].global_tran_oid, gtrid,
+						       participants[i].conn_handle);
 	  if (del_err == NO_ERROR)
 	    {
 	      log_sysop_commit (thread_p);
@@ -544,9 +545,8 @@ log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int g
     }
 
 #ifdef SERVER_MODE
-  /* Wait once here rather than inside the loop above: the daemon delivers serially either way, so
-   * the total wait is the same, and letting every entry reach the queue first lets it work through
-   * them back to back.
+  /* Wait once here rather than inside the loop above: every entry reaches the queue first, so the
+   * decisions go out at the same time, each from a worker of its own (dblink_2pc_daemon.c).
    *
    * The spot is deliberate.  log_commit_local() has already released the local locks, and waiting
    * touches no data, so no MVCCID is acquired - which is what keeps the invariant checked in
@@ -653,7 +653,8 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	{
 	  error = dblink_global_tran_insert_row (thread_p, tdes->gtrid, participants[i].conn_handle,
 						 participants[i].conn_url, participants[i].user_name,
-						 participants[i].password, DBLINK_2PC_STATE_PREPARE);
+						 participants[i].password, DBLINK_2PC_STATE_PREPARE,
+						 &participants[i].global_tran_oid);
 	  if (error != NO_ERROR)
 	    {
 	      log_sysop_abort (thread_p);
@@ -703,7 +704,8 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	      log_sysop_start (thread_p);
 	      has_xa_unsupported = true;
 	    }
-	  error = dblink_global_tran_delete_row (thread_p, tdes->gtrid, participants[i].conn_handle);
+	  error = dblink_global_tran_delete_row (thread_p, &participants[i].global_tran_oid, tdes->gtrid,
+						 participants[i].conn_handle);
 	  if (error != NO_ERROR)
 	    {
 	      log_sysop_abort (thread_p);
@@ -723,7 +725,8 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	    {
 	      continue;
 	    }
-	  error = dblink_global_tran_update_state (thread_p, tdes->gtrid, participants[i].conn_handle, new_state);
+	  error = dblink_global_tran_update_state (thread_p, &participants[i].global_tran_oid, tdes->gtrid,
+						   participants[i].conn_handle, new_state);
 	  if (error != NO_ERROR)
 	    {
 	      *state = log_abort_local (thread_p, tdes, false);
@@ -1767,7 +1770,7 @@ log_2pc_log_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   redo_crumb.data = data;
   redo_crumb.length = length;
   node = prior_lsa_alloc_and_copy_crumbs (thread_p, LOG_REDO_DATA, RVSP_2PC_SAVED_SPACES, &addr, 0, NULL, 1,
-					  &redo_crumb);
+					  &redo_crumb, MVCCID_NULL, LOG_PRIOR_WAIT_OR_FAIL);
   if (node == NULL)
     {
       ASSERT_ERROR_AND_SET (error_code);
@@ -1962,7 +1965,8 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 
   node =
     prior_lsa_alloc_and_copy_data (thread_p, LOG_2PC_PREPARE, RV_NOT_DEFINED, NULL, tdes->gtrinfo.info_length,
-				   (char *) tdes->gtrinfo.info_data, size, (char *) acq_locks.locks);
+				   (char *) tdes->gtrinfo.info_data, size, (char *) acq_locks.locks,
+				   LOG_PRIOR_WAIT_OR_FAIL);
   if (node == NULL)
     {
       if (acq_locks.locks != NULL)
@@ -2006,6 +2010,9 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
   /* it holds its prepared slot until its decision */
   logpb_flush_pages (thread_p, &start_lsa);
+  /* The coordinator decides on this answer, so the prepare record must be on disk before it goes, whatever
+   * async_commit says: logpb_flush_pages () does not wait for the flush with async_commit. */
+  logpb_flush_log_for_wal (thread_p, &start_lsa);
 
   return tdes->state;
 }
@@ -3320,6 +3327,7 @@ log_2pc_dblink_collect_row (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg)
   participant = &participants[prepared->count++];
   memset (participant, 0, sizeof (DBLINK_CONN_INFO));
   participant->conn_handle = row_data->bqual;
+  participant->global_tran_oid = row_data->oid;
   snprintf (participant->conn_url, sizeof (participant->conn_url), "%s", row_data->conn_url);
   snprintf (participant->user_name, sizeof (participant->user_name), "%s", row_data->user_name);
   snprintf (participant->password, sizeof (participant->password), "%s", row_data->password);

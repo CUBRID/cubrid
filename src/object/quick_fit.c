@@ -26,10 +26,9 @@
 
 #include <assert.h>
 
-#include "customheaps.h"
 #include "memory_alloc.h"
 #include "quick_fit.h"
-#include "memory_alloc.h"
+#include "runtime_memory.h"
 #if defined(WINDOWS)
 #include "porting.h"
 #endif
@@ -77,17 +76,18 @@ db_set_use_utility_thread (bool use)
 
 
 /*
- * db_create_workspace_heap () - create a lea heap
+ * db_create_workspace_heap () - create the workspace heap
  *   return: memory heap identifier
- *   req_size(in): a paramter to get chunk size
- *   recs_per_chunk(in): a parameter to get chunk size
+ *
+ * Note: It lives until the client leaves the database. Only the thread that creates it uses it: the other threads of the
+ *       process use malloc (db_set_use_utility_thread ()).
  */
 HL_HEAPID
 db_create_workspace_heap (void)
 {
   if (ws_Heap_id == 0)
     {
-      ws_Heap_id = hl_register_lea_heap ();
+      ws_Heap_id = rtmem_heap_create_long_lived ();
 #if !defined (SERVER_MODE)
       ws_Heap_Owner_id = pthread_self ();
 #endif
@@ -96,16 +96,32 @@ db_create_workspace_heap (void)
 }
 
 /*
- * db_destroy_workspace_heap () - destroy a lea heap
+ * db_trim_workspace_heap () - give back what the statement that ended left free in the workspace heap
  *   return:
- *   heap_id(in): memory heap identifier to destroy
+ */
+void
+db_trim_workspace_heap (void)
+{
+#if defined (SERVER_MODE)
+  if (ws_Heap_id != 0)		/* the thread in the session's bracket is the only one that uses it */
+#else
+  if (ws_Heap_id != 0 && pthread_equal (pthread_self (), ws_Heap_Owner_id))
+#endif
+    {
+      rtmem_heap_trim_long_lived (ws_Heap_id);
+    }
+}
+
+/*
+ * db_destroy_workspace_heap () - destroy the workspace heap, with what is still allocated from it
+ *   return:
  */
 void
 db_destroy_workspace_heap (void)
 {
   if (ws_Heap_id != 0)
     {
-      hl_unregister_lea_heap (ws_Heap_id);
+      rtmem_heap_destroy (ws_Heap_id);
       ws_Heap_id = 0;
 #if !defined (SERVER_MODE)
       ws_Heap_Owner_id = (pthread_t) (-1);
@@ -119,11 +135,11 @@ db_destroy_workspace_heap (void)
 size_t
 db_workspace_heap_size (void)
 {
-  return ws_Heap_id != 0 ? hl_lea_heap_footprint (ws_Heap_id) : 0;
+  return ws_Heap_id != 0 ? rtmem_heap_get_held_bytes (ws_Heap_id) : 0;
 }
 
 /*
- * db_ws_alloc () - call allocation function for the lea heap
+ * db_ws_alloc () - call allocation function for the workspace heap
  *   return: allocated memory pointer
  *   size(in): size to allocate
  */
@@ -150,7 +166,7 @@ db_ws_alloc (size_t size)
       size_t req_sz;
 
       req_sz = private_request_size (size);
-      h = (PRIVATE_MALLOC_HEADER *) hl_lea_alloc (ws_Heap_id, req_sz);
+      h = (PRIVATE_MALLOC_HEADER *) rtmem_alloc (ws_Heap_id, req_sz);
 
       if (h != NULL)
 	{
@@ -171,14 +187,14 @@ db_ws_alloc (size_t size)
 
   if (ws_Heap_id && (size > 0))
     {
-      ptr = hl_lea_alloc (ws_Heap_id, size);
+      ptr = rtmem_alloc (ws_Heap_id, size);
     }
   return ptr;
 #endif
 }
 
 /*
- * db_ws_realloc () - call re-allocation function for the lea heap
+ * db_ws_realloc () - call re-allocation function for the workspace heap
  *   return: allocated memory pointer
  *   size(in): size to allocate
  */
@@ -218,14 +234,14 @@ db_ws_realloc (void *ptr, size_t size)
 	  size_t req_sz;
 
 	  req_sz = private_request_size (size);
-	  new_h = (PRIVATE_MALLOC_HEADER *) hl_lea_realloc (ws_Heap_id, h, req_sz);
+	  new_h = (PRIVATE_MALLOC_HEADER *) rtmem_realloc (ws_Heap_id, h, req_sz);
 	  if (new_h == NULL)
 	    {
 	      return NULL;
 	    }
 	  return private_hl2user_ptr (new_h);
 	}
-      else if (h->alloc_type == PRIVATE_ALLOC_TYPE_LEA)
+      else if (h->alloc_type == PRIVATE_ALLOC_TYPE_HEAP)
 	{
 	  return db_private_realloc (NULL, ptr, size);
 	}
@@ -247,14 +263,14 @@ db_ws_realloc (void *ptr, size_t size)
 
   if (ws_Heap_id && (size > 0))
     {
-      ptr = hl_lea_realloc (ws_Heap_id, ptr, size);
+      ptr = rtmem_realloc (ws_Heap_id, ptr, size);
     }
   return ptr;
 #endif
 }
 
 /*
- * db_ws_free () - call free function for the lea heap
+ * db_ws_free () - call free function for the workspace heap
  *   return:
  *   ptr(in): memory pointer to free
  */
@@ -287,9 +303,9 @@ db_ws_free (void *ptr)
 
       if (h->alloc_type == PRIVATE_ALLOC_TYPE_WS)
 	{
-	  hl_lea_free (ws_Heap_id, h);
+	  (void) rtmem_free (ws_Heap_id, h);
 	}
-      else if (h->alloc_type == PRIVATE_ALLOC_TYPE_LEA)
+      else if (h->alloc_type == PRIVATE_ALLOC_TYPE_HEAP)
 	{
 	  db_private_free (NULL, ptr);	/* not 'h' */
 	}
@@ -303,7 +319,7 @@ db_ws_free (void *ptr)
 
   if (ws_Heap_id && ptr)
     {
-      hl_lea_free (ws_Heap_id, ptr);
+      (void) rtmem_free (ws_Heap_id, ptr);
     }
 #endif
 }

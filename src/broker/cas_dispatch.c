@@ -53,6 +53,7 @@
 #include "cas_sql_log2.h"
 #include "error_manager.h"
 #include "transaction_cl.h"
+#include "work_space.h"
 #include "ddl_log.h"
 #include "cas.h"
 #include "cas_dispatch.h"
@@ -128,6 +129,7 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_stream_release,		/* CAS_FC_STREAM_RELEASE */
   fn_stream_upload_release,	/* CAS_FC_STREAM_UPLOAD_RELEASE */
   fn_stream_upload_hold,	/* CAS_FC_STREAM_UPLOAD_HOLD */
+  fn_internal_lob_read,		/* CAS_FC_INTERNAL_LOB_READ */
   fn_csql_request		/* CAS_FC_CSQL_REQUEST */
 };
 
@@ -185,6 +187,7 @@ static const char *server_func_name[] = {
   "fn_stream_release",
   "fn_stream_upload_release",
   "fn_stream_upload_hold",
+  "fn_internal_lob_read",
   "fn_csql_request"
 };
 
@@ -914,6 +917,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
     {
       er_stmt_fail_begin (&stmt_fail_saved);
     }
+  ws_free_deferred_objects ();
   ux_reset_executed ();
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
   if (stmt_fail_scope)
@@ -924,6 +928,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 	}
       er_stmt_fail_end (&stmt_fail_saved);
     }
+  ws_free_deferred_objects ();
   set_hang_check_time ();
 #if defined (SERVER_MODE)
   if (fn_ret == FN_KEEP_CONN)

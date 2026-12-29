@@ -136,9 +136,10 @@ static bool need_to_abort_tran (THREAD_ENTRY *thread_p, int *errid);
 static TRAN_STATE return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted);
 static int er_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time,
 			      UINT64 *diff_stats, char *queryinfo_string);
-static int trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats,
-				 char *queryinfo_string, int trace_level);
-static void event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats);
+static int trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, const DB_VALUE *binds,
+				 int time, UINT64 *diff_stats, char *queryinfo_string, int trace_level);
+static void event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count,
+				    const DB_VALUE *binds, int time, UINT64 *diff_stats);
 static void event_log_extend_pages (THREAD_ENTRY *thread_p, EXECUTION_INFO *info);
 static void set_tdes_query_exec_info (int tran_index, char *sql_user_text);
 static char *cdc_flashback_unpack_bounded_string (char *ptr, char *request, int reqlen, char **out_string);
@@ -385,6 +386,13 @@ xlog_supplement_statement (THREAD_ENTRY *thread_p, int ddl_type, int obj_type, c
 
       data_len = ptr - start_ptr;
 
+      int error = log_prior_reserve_record (thread_p, data_len);
+      if (error != NO_ERROR)
+	{
+	  free_and_init (supplemental_data);
+	  return error;
+	}
+
       tdes = LOG_FIND_CURRENT_TDES (thread_p);
 
       if (!tdes->has_supplemental_log)
@@ -534,8 +542,8 @@ net_exec_log_error (THREAD_ENTRY *thread_p, const EXECUTION_INFO *info, int erro
  *   queryinfo_string(out): the slow query text for the client, if one was logged; the caller frees it
  */
 int
-net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO *info, char **queryinfo_string,
-		  int *queryinfo_string_length)
+net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO *info, int bind_count,
+		  const DB_VALUE *binds, char **queryinfo_string, int *queryinfo_string_length)
 {
   TSC_TICKS end_tick;
   TSCTIMEVAL tv_diff;
@@ -579,14 +587,14 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
 	{
 	  *queryinfo_string = (char *) malloc (QUERY_INFO_BUF_SIZE);
 	  *queryinfo_string_length =
-		  trace_log_slow_query (thread_p, info, response_time, diff_stats, *queryinfo_string,
+		  trace_log_slow_query (thread_p, info, bind_count, binds, response_time, diff_stats, *queryinfo_string,
 					exec_log->trace_level);
 	}
 
       if (exec_log->trace_ioreads > 0
 	  && diff_stats[pstat_Metadata[PSTAT_PB_NUM_IOREADS].start_offset] >= (UINT64) exec_log->trace_ioreads)
 	{
-	  event_log_many_ioreads (thread_p, info, response_time, diff_stats);
+	  event_log_many_ioreads (thread_p, info, bind_count, binds, response_time, diff_stats);
 	}
 
       perfmon_stop_watch (thread_p);
@@ -623,8 +631,8 @@ net_exec_log_free (NET_EXEC_LOG *exec_log)
  *   diff_stats(in):
  */
 static int
-trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats,
-		      char *queryinfo_string, int trace_level)
+trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, const DB_VALUE *binds, int time,
+		      UINT64 *diff_stats, char *queryinfo_string, int trace_level)
 {
   FILE *log_fp;
   char stat_buf[STATDUMP_BUF_SIZE];
@@ -677,7 +685,7 @@ trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UI
 
   if (tdes->num_exec_queries <= MAX_NUM_EXEC_QUERY_HISTORY)
     {
-      trace_log_bind_values (thread_p, log_fp, tran_index, tdes->num_exec_queries - 1);
+      trace_log_bind_values (thread_p, log_fp, bind_count, binds);
     }
 
   fprintf (log_fp, "%*ctime: %dmsec\n", indent, ' ', time);
@@ -711,7 +719,8 @@ trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UI
  *   bind_vals(in):
  */
 static void
-event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats)
+event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int bind_count, const DB_VALUE *binds, int time,
+			UINT64 *diff_stats)
 {
   FILE *log_fp;
   int indent = 2;
@@ -733,7 +742,7 @@ event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, 
 
   if (tdes->num_exec_queries <= MAX_NUM_EXEC_QUERY_HISTORY)
     {
-      event_log_bind_values (thread_p, log_fp, tran_index, tdes->num_exec_queries - 1);
+      trace_log_bind_values (thread_p, log_fp, bind_count, binds);
     }
 
   fprintf (log_fp, "%*ctime: %d\n", indent, ' ', time);
@@ -894,8 +903,8 @@ sqmgr_execute_query_inprocess (THREAD_ENTRY *thread_p, const XASL_ID *xasl_id, Q
 	    }
 	  if (trace_slow_msec >= 0 && response_time >= trace_slow_msec)
 	    {
-	      *query_info_length = trace_log_slow_query (thread_p, &info, response_time, diff_stats,
-				   trace_text, trace_level);
+	      *query_info_length = trace_log_slow_query (thread_p, &info, dbval_count, dbvals, response_time,
+				   diff_stats, trace_text, trace_level);
 	      if (*query_info_length > 0)
 		{
 		  *query_info = trace_text;
@@ -905,7 +914,7 @@ sqmgr_execute_query_inprocess (THREAD_ENTRY *thread_p, const XASL_ID *xasl_id, Q
 	  if (trace_ioreads > 0
 	      && diff_stats[pstat_Metadata[PSTAT_PB_NUM_IOREADS].start_offset] >= (UINT64) trace_ioreads)
 	    {
-	      event_log_many_ioreads (thread_p, &info, response_time, diff_stats);
+	      event_log_many_ioreads (thread_p, &info, dbval_count, dbvals, response_time, diff_stats);
 	    }
 	}
 
@@ -1464,6 +1473,7 @@ xcdc_start_session (THREAD_ENTRY *thread_p, char *request, int reqlen, char *rep
   char *ptr;
   int error_code;
   int max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class;
+  int client_capabilities = 0;
   uint64_t *extraction_classoids = NULL;
   char **extraction_user = NULL;
 
@@ -1579,6 +1589,13 @@ xcdc_start_session (THREAD_ENTRY *thread_p, char *request, int reqlen, char *rep
 	}
     }
 
+  /* A client library that puts Internal LOB values together from CDC_LOB_PIECE items says so last; an older one
+   * stops before, and gets each value whole in the DML item. */
+  if (reqlen - (int) (PTR_ALIGN (ptr, INT_ALIGNMENT) - request) >= OR_INT_SIZE)
+    {
+      ptr = or_unpack_int (ptr, &client_capabilities);
+    }
+
   cdc_log
   ("%s : max_log_item (%d), extraction_timeout (%d), all_in_cond (%d), num_extraction_user (%d), num_extraction_class (%d)",
    __func__, max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class);
@@ -1587,6 +1604,7 @@ xcdc_start_session (THREAD_ENTRY *thread_p, char *request, int reqlen, char *rep
    * extraction filter the producer reads (cdc_is_filtered_user (), cdc_is_filtered_class ()). An earlier owner, even
    * this session's own earlier START or one whose client went away without END_SESSION, leaves a configuration and a
    * resume position that are replaced here. */
+  cdc_session_lock ();
   (void) log_extract_owner_claim (&cdc_Session_owner, thread_p, true, &prev_fd, &prev_client_id);
   session_claimed = true;
 
@@ -1605,13 +1623,15 @@ xcdc_start_session (THREAD_ENTRY *thread_p, char *request, int reqlen, char *rep
 
   error_code =
 	  cdc_set_configuration (max_log_item, extraction_timeout, all_in_cond, extraction_user, num_extraction_user,
-				 extraction_classoids, num_extraction_class);
+				 extraction_classoids, num_extraction_class,
+				 (client_capabilities & CDC_CLIENT_LOB_IN_PIECES) != 0);
   if (error_code != NO_ERROR)
     {
       goto error;
     }
 
   log_extract_owner_end_request (&cdc_Session_owner, thread_p);
+  cdc_session_unlock ();
 
   *reply_size_p = (int) (or_pack_int (reply, error_code) - reply);
   return error_code;
@@ -1622,6 +1642,7 @@ error:
     {
       /* taken but not set up: leave it ownerless rather than owned by a session told it failed */
       (void) log_extract_owner_release (&cdc_Session_owner, thread_p);
+      cdc_session_unlock ();
     }
 
   if (extraction_user != NULL)
@@ -1684,6 +1705,13 @@ xcdc_find_lsa (THREAD_ENTRY *thread_p, char *request, int reqlen, char *reply, i
       goto error;
     }
 
+  /* the search may take long: the session may have gone to another client meanwhile */
+  if (!cdc_session_lock_as_owner (thread_p))
+    {
+      error_code = ER_AU_DBA_ONLY;
+      goto error;
+    }
+
   if (cdc_Gl.producer.state != CDC_PRODUCER_STATE_WAIT)
     {
       cdc_pause_producer ();
@@ -1698,6 +1726,7 @@ xcdc_find_lsa (THREAD_ENTRY *thread_p, char *request, int reqlen, char *reply, i
   cdc_reinitialize_queue (&start_lsa);
 
   cdc_wakeup_producer ();
+  cdc_session_unlock ();
 
   ptr = or_pack_int (reply, error_code);
   ptr = or_pack_log_lsa (ptr, &start_lsa);
@@ -1734,6 +1763,7 @@ xcdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, char *request, int reqlen, ch
   int error_code = NO_ERROR;
   int num_log_info;
   LOG_EXTRACT_LSA_MATCH lsa_match;
+  bool session_locked = false;
 
   if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
     {
@@ -1752,6 +1782,15 @@ xcdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, char *request, int reqlen, ch
   or_unpack_log_lsa (request, &start_lsa);
 
   cdc_log ("%s : request from client contains start_lsa (%lld|%d)", __func__, LSA_AS_ARGS (&start_lsa));
+
+  /* From here to the end of the bundle, what the request finds in the session stays as it is: two requests that both set
+   * the session up would each delete the queue. cdc_make_loginfo () lets go of it while it waits for the producer. */
+  if (!cdc_session_lock_as_owner (thread_p))
+    {
+      error_code = ER_AU_DBA_ONLY;
+      goto error;
+    }
+  session_locked = true;
 
   if (LSA_ISNULL (&cdc_Gl.consumer.next_lsa))
     {
@@ -1793,9 +1832,40 @@ xcdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, char *request, int reqlen, ch
 	  goto error;
 	}
     }
+  else if (lsa_match == LOG_EXTRACT_LSA_PREVIOUS && cdc_Gl.consumer.lob_failed
+	   && cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
+    {
+      /* the last bundle told that a LOB value could not be read: produce it again rather than send it again */
+      error_code = cdc_make_loginfo (thread_p, &start_lsa);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      error_code = cdc_get_loginfo_metadata (&next_lsa, &total_length, &num_log_info);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
   else if (lsa_match == LOG_EXTRACT_LSA_PREVIOUS)
     {
       /* sent again: a client that lost the last reply asks for the same bundle */
+      error_code = cdc_get_loginfo_metadata (&next_lsa, &total_length, &num_log_info);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
+  else if (cdc_restart_call (thread_p, &start_lsa) == NO_ERROR)
+    {
+      /* the client failed in the middle of a LOB value and asks for its extraction call again */
+      error_code = cdc_make_loginfo (thread_p, &start_lsa);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
       error_code = cdc_get_loginfo_metadata (&next_lsa, &total_length, &num_log_info);
       if (error_code != NO_ERROR)
 	{
@@ -1809,10 +1879,14 @@ xcdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, char *request, int reqlen, ch
 		     LSA_AS_ARGS (&start_lsa), LSA_AS_ARGS (&cdc_Gl.consumer.start_lsa),
 		     LSA_AS_ARGS (&cdc_Gl.consumer.next_lsa));
 
+      er_clear ();
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, 1, LSA_AS_ARGS (&start_lsa));
       error_code = ER_CDC_INVALID_LOG_LSA;
       goto error;
     }
+
+  cdc_session_unlock ();
+  session_locked = false;
 
   ptr = or_pack_int (reply, error_code);
   ptr = or_pack_log_lsa (ptr, &next_lsa);
@@ -1826,6 +1900,11 @@ xcdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, char *request, int reqlen, ch
   return error_code;
 
 error:
+
+  if (session_locked)
+    {
+      cdc_session_unlock ();
+    }
 
   *reply_size_p = (int) (or_pack_int (reply, error_code) - reply);
   return error_code;
@@ -1861,9 +1940,8 @@ xcdc_end_session (THREAD_ENTRY *thread_p, char *reply, int *reply_size_p)
 {
   int error_code;
 
-  if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
+  if (!cdc_session_lock_as_owner (thread_p))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
       error_code = ER_AU_DBA_ONLY;
     }
   else
@@ -1873,6 +1951,7 @@ xcdc_end_session (THREAD_ENTRY *thread_p, char *reply, int *reply_size_p)
       cdc_log ("%s : clean up for cdc thread has done.", __func__);
 
       (void) log_extract_owner_release (&cdc_Session_owner, thread_p);
+      cdc_session_unlock ();
     }
 
   *reply_size_p = (int) (or_pack_int (reply, error_code) - reply);

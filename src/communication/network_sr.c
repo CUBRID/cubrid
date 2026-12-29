@@ -196,6 +196,10 @@ net_server_request_begin (THREAD_ENTRY * thread_p, int request)
       _er_log_debug (ARG_FILE_LINE, "net_server_request(): request %s\n", get_net_request_name (request));
     }
 
+#if !defined (NDEBUG)
+  thread_p->work = cubthread::entry::work_info ();
+  thread_p->work.request = request != -1 ? get_net_request_name (request) : NULL;
+#endif
   thread_p->push_resource_tracks ();
 }
 

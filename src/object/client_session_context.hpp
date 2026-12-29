@@ -88,8 +88,9 @@ class client_session_context
     int obj_method_call_level = 0;
     char *obj_method_error_msg = nullptr;
 
-    /* execute_schema.c: online-index thread count of the running DDL */
-    int ib_thread_count = 0;
+    /* execute_schema.c: the index build thread counts of the running DDL */
+    int ib_online_thread_count = 0;
+    int ib_offline_thread_count = 0;
 
     /* execute_statement.c: savepoint name counters */
     int insert_savepoint_number = 0;
@@ -137,7 +138,6 @@ class client_session_context
     /* object_domain.c: the cached domains that refer to a class MOP of this session's workspace; freed after it
      * (tp_free_sub_client_domains) */
     TP_DOMAIN *tp_domains[DB_TYPE_LAST + 1] = {};
-    TP_DOMAIN *tp_midxkey_domains[TP_NUM_MIDXKEY_DOMAIN_LIST] = {};
 
     /* network_interface_cl.c: client-half byte-stream state of this session */
     bool stream_is_open = false;
@@ -165,6 +165,11 @@ class client_session_context
     QUERY_ID deferred_end_queries[DEFERRED_END_QUERIES] = {};
     int deferred_end_query_count = 0;
     int end_query_tran_index = NULL_TRAN_INDEX;
+    /* the running statement holds them off its executes (qmgr_hold_closed_queries ()) */
+    bool deferred_end_queries_held = false;
+
+    /* network_interface_cl.c: ws_begin_request () of the innermost request that can call back (callback_request_scope) */
+    unsigned int callback_request_no = 0;
 
     /* the session memory (csc_memory_bytes) beside the workspace heap: the blocks of the parsers made in this
      * context (parse_tree.c) and the reply buffer of the session's connection while its request loop runs */

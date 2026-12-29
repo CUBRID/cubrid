@@ -54,7 +54,8 @@ namespace hist
 
   /*
    * bucketize_sample () - build equi-depth histogram buckets from distinct (value, count) pairs.
-   *   value_counts(in): distinct NON-MCV values with their observed counts (any order)
+   *   value_counts(in): distinct NON-MCV values with their observed counts (any order); the endpoints are
+   *                      moved out of it, so pass it with std::move () to avoid a copy
    *   max_buckets(in)  : target number of equi-depth buckets
    *   return           : buckets ordered by endpoint, with cumulative filled in
    */
@@ -121,7 +122,7 @@ namespace hist
 	  {
 	    flush_bucket ();
 	    cur = sample_bucket<V> {};
-	    cur.endpoint = value_counts[i].first;
+	    cur.endpoint = std::move (value_counts[i].first);
 	    cur.rows_in_bucket = value_counts[i].second;
 	    cur.approx_ndv = 1;
 	    cur.f1 = (value_counts[i].second == 1) ? 1 : 0;
@@ -130,7 +131,7 @@ namespace hist
 	  }
 	else
 	  {
-	    cur.endpoint = value_counts[i].first;	/* MAX(val) within bucket (ascending) */
+	    cur.endpoint = std::move (value_counts[i].first);	/* MAX(val) within bucket (ascending) */
 	    cur.rows_in_bucket += value_counts[i].second;
 	    cur.approx_ndv += 1;
 	    cur.f1 += (value_counts[i].second == 1) ? 1 : 0;

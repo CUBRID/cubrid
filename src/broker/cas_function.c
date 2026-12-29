@@ -996,6 +996,8 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 		 (ret_code < 0) ? "error:" : "", err_number_execute, get_tuple_count (srv_handle), elapsed_sec,
 		 elapsed_msec, (client_cache_reusable == TRUE) ? " (CC)" : "",
 		 (srv_handle->use_query_cache == true) ? " (QC)" : "", eid_string);
+  /* CBRD-27763: after the result line, so that the SQL log tools still pair the lines of the execution */
+  ux_log_unexecuted_statements (srv_handle, exec_func_name, ret_code);
 
   plan = db_get_execution_plan ();
 
@@ -2120,6 +2122,8 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
   cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false, "execute_array %s%d tuple %d time %d.%03d%s%s%s",
 		 (ret_code < 0) ? "error:" : "", err_info.err_number, get_tuple_count (srv_handle), elapsed_sec,
 		 elapsed_msec, "", (srv_handle->use_query_cache == true) ? " (QC)" : "", eid_string);
+  /* CBRD-27763: after the result line, as in fn_execute_internal () */
+  ux_log_unexecuted_statements (srv_handle, "execute_array", ret_code);
 
 
   query_timeout =
@@ -3000,6 +3004,29 @@ fn_stream_release (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T
   net_arg_get_char (auto_commit_mode, argv[1]);
 
   ux_stream_release ((INT64) handle, auto_commit_mode == TRUE, net_buf, req_info);
+
+  return FN_KEEP_CONN;
+}
+
+/* INTERNAL_LOB_READ: flags, then one or more locators; those past INTERNAL_LOB_READ_MAX_COUNT are not given */
+FN_RETURN
+fn_internal_lob_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  char flags = 0;
+  static const int widths[] = { NET_SIZE_BYTE };
+
+  if (argc < 2 || !stream_args_fit (1, argv, widths))
+    {
+      return stream_refuse_args (net_buf);
+    }
+
+  net_arg_get_char (flags, argv[0]);
+  if (stream_flags_refused (flags, CAS_STREAM_FLAG_AUTO_COMMIT, net_buf))
+    {
+      return FN_KEEP_CONN;
+    }
+
+  ux_internal_lob_read (argc - 1, argv + 1, (flags & CAS_STREAM_FLAG_AUTO_COMMIT) != 0, net_buf, req_info);
 
   return FN_KEEP_CONN;
 }

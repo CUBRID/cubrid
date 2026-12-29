@@ -132,12 +132,31 @@ test_log_applier_private(test_log_applier_allocation_fault
   )
 target_link_options(test_log_applier_allocation_fault PRIVATE "LINKER:--wrap=malloc" "LINKER:--wrap=realloc")
 
+# When the apply info row is stored and what a failed store leaves behind (la_apply_info_store, its thread, the store
+# the main loop makes without the thread). The test defines the calls that need a running server.
+test_log_applier_private(test_log_applier_apply_info
+  test_main.cpp
+  test_log_applier_apply_info.cpp
+  ${APPLIER_DIR}/log_applier_coordinator.cpp
+  ${APPLIER_DIR}/log_applier_inflight.cpp
+  ${APPLIER_DIR}/log_applier_gate.cpp
+  ${APPLIER_DIR}/log_applier_pending.cpp
+  ${APPLIER_DIR}/log_applier_task_queue.cpp
+  ${APPLIER_DIR}/log_applier_result_queue.cpp
+  ${APPLIER_DIR}/log_applier_wset_label.cpp
+  ${APPLIER_DIR}/log_applier_stat.cpp
+  ${APPLIER_DIR}/log_applier_stat_store.cpp
+  )
+target_link_libraries(test_log_applier_apply_info PRIVATE test_common)
+
 # Every test needs CUBRID set to an installed CUBRID when ctest runs: the server library reads its message catalogs
 # and locales from it. None of them needs a running server or a database.
 add_test(NAME test_log_applier COMMAND test_log_applier)
 add_test(NAME test_log_applier_marker COMMAND test_log_applier_marker)
 add_test(NAME test_log_applier_allocation_fault COMMAND test_log_applier_allocation_fault)
+add_test(NAME test_log_applier_apply_info COMMAND test_log_applier_apply_info)
 set_tests_properties(test_log_applier test_log_applier_marker test_log_applier_allocation_fault
+  test_log_applier_apply_info
   PROPERTIES TIMEOUT 300
   )
 

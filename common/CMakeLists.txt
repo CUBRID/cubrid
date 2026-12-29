@@ -31,7 +31,6 @@ set(COMMON_LIB_SOURCES
   ${BASE_DIR}/error_manager.c
   ${BASE_DIR}/fault_injection.c
   ${BASE_DIR}/filesys_temp.cpp
-  ${BASE_DIR}/fixed_alloc.c
   ${BASE_DIR}/cubrid_getopt_long.c
   ${BASE_DIR}/ini_parser.c
   ${BASE_DIR}/intl_support.c
@@ -60,8 +59,6 @@ set(COMMON_LIB_SOURCES
   ${CONNECTION_DIR}/heartbeat.c
   ${CONNECTION_DIR}/host_lookup.c
   ${EXECUTABLES_DIR}/util_common.c
-  ${HEAPLAYERS_DIR}/customheaps.cpp
-  ${HEAPLAYERS_DIR}/lea_heap.c
   ${STORAGE_DIR}/storage_common.c
   )
 if(UNIX)

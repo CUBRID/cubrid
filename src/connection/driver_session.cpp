@@ -688,6 +688,16 @@ namespace cubconn
       /* a parse stopped by an error inside a USING list leaves it one up: each later push is popped by its own
        * restore, and each statement sets parser_hostvar_check again */
       "parser_hvar_sp",
+      /* the thread's number as the owner of runtime memory */
+      "tls_rtmem_tid",
+      /* the second this thread converted last: the server has one time zone for local time */
+      "qexec_get_local_datetime(long, db_datetime*)::last_datetime",
+      "qexec_get_local_datetime(long, db_datetime*)::last_sec",
+      /* emptied by scan_check_parallel_scan_possible (); its buckets stay */
+      "parallel_scan::order_unobserved_set",
+      /* set by a statement's text before it reads them */
+      "g_trigger_condition_text_start", "is_parsing_package", "plcsql_local_block_state",
+      "plcsql_routine_param_paren_balance",
       /* a parse stopped by an error leaves them where it stopped: the start of every statement (the stmt rule and
        * parser_initialize_parser_context ()) sets each before the statement reads it */
       "parser_select_node_sp", "parser_oracle_sp", "parser_orderbynum_sp", "parser_groupbynum_sp",
