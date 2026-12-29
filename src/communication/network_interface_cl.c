@@ -6386,11 +6386,27 @@ SYSPRM_ERR
 sysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments)
 {
   RETURN_IF_STMT_FAIL_REFUSED (NET_SERVER_PRM_SET_PARAMETERS, PRM_ERR_COMM_ERR);
+  SYSPRM_ERR rc = PRM_ERR_NO_ERROR;
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_PRM_SET_PARAMETERS);
-  xsysprm_change_server_parameters (assignments);
+
+#if defined (SERVER_MODE)
+  bool need_dba = false;
+
+  /* the rules of the server, which the client half did not check (the limit of the memory against its target) */
+  rc = sysprm_check_server_assignments (assignments, &need_dba);
+  if (rc == PRM_ERR_NO_ERROR && need_dba && !logtb_am_i_dba_group_client (thread_p))
+    {
+      rc = PRM_ERR_NOT_FOR_CLIENT;
+    }
+#endif
+  if (rc == PRM_ERR_NO_ERROR)
+    {
+      xsysprm_change_server_parameters (assignments);
+    }
+
   exit_server (*thread_p);
 
-  return PRM_ERR_NO_ERROR;
+  return rc;
 }
 
 /*
