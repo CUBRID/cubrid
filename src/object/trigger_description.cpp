@@ -22,15 +22,20 @@
 
 #include "trigger_description.hpp"
 
+#include <cfloat>
+#include <cmath>
+
 #include "authenticate.h"
 #include "dbi.h"
 #include "dbtype_function.h"
+#include "message_catalog.h"
 #include "object_print.h"
 #include "object_printer.hpp"
 #include "object_print_util.hpp"
 #include "printer.hpp"
 #include "schema_manager.h"
 #include "trigger_manager.h"
+#include "utility.h"
 #include "work_space.h"
 
 /* safe string free */
@@ -39,7 +44,7 @@
 
 static int is_required_trigger (TR_TRIGGER *trigger, DB_OBJLIST *classes);
 static char *get_user_name (DB_OBJECT *user);
-static void dump_trigger_priority (print_output &output_ctx, double priority);
+static void dump_trigger_priority (print_output &output_ctx, const char *trigger_name, double priority);
 
 trigger_description::trigger_description ()
   : name (0)
@@ -300,7 +305,7 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 	  output_ctx ("[%s]\n", sm_remove_qualifier_name (trigger->name));
 	}
       output_ctx ("  STATUS %s\n", tr_status_as_string (trigger->status));
-      dump_trigger_priority (output_ctx, trigger->priority);
+      dump_trigger_priority (output_ctx, trigger->name, trigger->priority);
 
       time = TR_TIME_BEFORE;
       if (trigger->condition != NULL)
@@ -561,6 +566,7 @@ is_required_trigger (TR_TRIGGER *trigger, DB_OBJLIST *classes)
  *                           as the same priority.
  *    return: none
  *    output_ctx(in/out): output context
+ *    trigger_name(in): trigger name, for the warning
  *    priority(in): trigger priority
  *
  * Note: "%f" stays as long as it reads back as the same value and is a valid NUMERIC literal (at most
@@ -570,12 +576,23 @@ is_required_trigger (TR_TRIGGER *trigger, DB_OBJLIST *classes)
  *       loaddb reads the "%f" text as a NUMERIC literal and turns it into a double with
  *       numeric_coerce_num_to_real (), which rounds the exact decimal value once as strtod () does, so the
  *       strtod () check here stands for that conversion.
+ *       A database made before CBRD-29263 can hold an infinite priority, which no literal expresses: loaddb would
+ *       reject the whole trigger file at "inf". The largest double is written in its place, with a warning. The
+ *       trigger still comes before every trigger of a finite priority but one of that same value.
  */
 static void
-dump_trigger_priority (print_output &output_ctx, double priority)
+dump_trigger_priority (print_output &output_ctx, const char *trigger_name, double priority)
 {
   char buffer[64];
   int len;
+
+  if (std::isinf (priority))
+    {
+      priority = DBL_MAX;
+      fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB,
+				       UNLOADDB_MSG_TRIGGER_PRIORITY_INFINITE), trigger_name, priority);
+      fflush (stderr);
+    }
 
   /* a priority is not negative, so the "%f" text is its digits and one decimal point: len - 1 digits, and a text
    * that does not fit in the buffer has more digits than a NUMERIC literal can have */

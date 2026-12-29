@@ -342,7 +342,7 @@ static PT_NODE *mq_translate_select (PARSER_CONTEXT * parser, PT_NODE * select_s
 static void mq_check_update (PARSER_CONTEXT * parser, PT_NODE * update_statement);
 static void mq_check_delete (PARSER_CONTEXT * parser, PT_NODE * delete_stmt);
 static PT_NODE *mq_translate_update (PARSER_CONTEXT * parser, PT_NODE * update_statement);
-static PT_NODE *mq_resolve_insert_statement (PARSER_CONTEXT * parser, PT_NODE * insert_statement);
+static PT_NODE *mq_resolve_insert_statement (PARSER_CONTEXT * parser, PT_NODE * insert_statement, PT_NODE * old_spec);
 static PT_NODE *mq_translate_insert (PARSER_CONTEXT * parser, PT_NODE * insert_statement);
 static PT_NODE *mq_translate_delete (PARSER_CONTEXT * parser, PT_NODE * delete_statement);
 static void mq_check_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement);
@@ -387,7 +387,11 @@ static PT_NODE *mq_coerce_resolved (PARSER_CONTEXT * parser, PT_NODE * node, voi
 static PT_NODE *mq_set_all_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_reset_all_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_clear_all_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
-static PT_NODE *mq_clear_other_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
+static PT_NODE *mq_carry_odku_source_refs_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg,
+					       int *continue_walk);
+static void mq_carry_odku_source_refs (PARSER_CONTEXT * parser, PT_NODE * statement);
+static void mq_check_odku_source_refs (PARSER_CONTEXT * parser, PT_NODE * statement);
+static PT_NODE *mq_clear_spec_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_reset_spec_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_reset_spec_in_method_names (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg,
 					       int *continue_walk);
@@ -1948,8 +1952,6 @@ mq_remove_select_list_for_inline_view (PARSER_CONTEXT * parser, PT_NODE * statem
   PT_NODE *tmp_query = NULL;
 
   assert (PT_IS_SELECT (statement));
-  /* static SQL does not remove the select list when compiled (see mq_is_removable_select_list ()) */
-  assert (!parser->flag.is_parsing_static_sql);
   if (derived_spec == NULL || !PT_SPEC_IS_DERIVED (derived_spec))
     {
       PT_INTERNAL_ERROR (parser, "remove select list");
@@ -2226,6 +2228,164 @@ pt_check_odku_refs_view (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  values = values->next;
 	}
+    }
+}
+
+/*
+ * mq_carry_odku_source_refs_pre () - add a column of the source that an ON DUPLICATE KEY UPDATE assignment reads to the
+ *				      select list of the source, as a hidden column
+ *   return: node (unchanged)
+ *   parser(in): parser context
+ *   node(in): node of the assignments
+ *   void_arg(in/out): the INSERT ... SELECT statement
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_carry_odku_source_refs_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk)
+{
+  PT_NODE *insert = (PT_NODE *) void_arg;
+  PT_NODE *source = pt_get_subquery_of_insert_select (insert);
+  PT_NODE *name, *spec, *ref, *column;
+
+  if (node->node_type == PT_DATA_TYPE)
+    {
+      /* holds class names, not columns */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  /* a path expression (s.obj.attr) is carried whole: it belongs to the source its first name belongs to */
+  for (name = node; name != NULL && name->node_type == PT_DOT_; name = name->info.dot.arg1)
+    ;
+  if (name == NULL || name->node_type != PT_NAME || name->info.name.meta_class == PT_METHOD
+      || name->info.name.meta_class == PT_HINT_NAME || name->info.name.meta_class == PT_INDEX_NAME)
+    {
+      return node;
+    }
+
+  for (spec = source->info.query.q.select.from; spec != NULL; spec = spec->next)
+    {
+      if (spec->info.spec.id == name->info.name.spec_id)
+	{
+	  break;
+	}
+    }
+  if (spec == NULL)
+    {
+      return node;
+    }
+
+  *continue_walk = PT_LIST_WALK;
+
+  for (ref = insert->info.insert.odku_source_refs; ref != NULL; ref = ref->next)
+    {
+      if (pt_check_path_eq (parser, ref, node) == 0)
+	{
+	  return node;
+	}
+    }
+
+  PT_NODE *next = node->next;
+  node->next = NULL;
+  ref = parser_copy_tree (parser, node);
+  column = parser_copy_tree (parser, node);
+  node->next = next;
+  if (ref == NULL || column == NULL)
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  /* the assignments read the source as an outer scope, its select list does not */
+  (column->node_type == PT_DOT_ ? column->info.dot.arg2 : column)->info.name.correlation_level = 0;
+  column->flag.is_hidden_column = 1;
+
+  insert->info.insert.odku_source_refs = parser_append_node (ref, insert->info.insert.odku_source_refs);
+  source->info.query.q.select.list = parser_append_node (column, source->info.query.q.select.list);
+
+  return node;
+}
+
+/*
+ * mq_carry_odku_source_refs () - carry the columns of the source that the ON DUPLICATE KEY UPDATE assignments of an
+ *				  INSERT ... SELECT read in the select list of the source
+ *   return:
+ *   parser(in): parser context
+ *   statement(in/out): INSERT statement, before view translation
+ *
+ * Note: View translation may merge a view of the source, take away its columns that nothing selects, or wrap the source
+ *   in a derived table. A name in the assignments cannot follow that, but a select item does. So the columns are
+ *   selected before the translation, and the assignments read them by their position after it.
+ */
+static void
+mq_carry_odku_source_refs (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *source;
+
+  /* a statement that already has an error may have no query left in the place of its source */
+  if (statement->info.insert.odku_assignments == NULL || statement->info.insert.odku_source_refs != NULL
+      || pt_has_error (parser))
+    {
+      return;
+    }
+
+  source = pt_get_subquery_of_insert_select (statement);
+  if (source == NULL || !PT_IS_SELECT (source))
+    {
+      return;
+    }
+
+  statement->info.insert.odku_source_pos =
+    pt_length_of_select_list (source->info.query.q.select.list, INCLUDE_HIDDEN_COLUMNS);
+  (void) parser_walk_tree (parser, statement->info.insert.odku_assignments, mq_carry_odku_source_refs_pre, statement,
+			   NULL, NULL);
+}
+
+/*
+ * mq_check_odku_source_refs () - check that the columns mq_carry_odku_source_refs () added are where they were added
+ *   return:
+ *   parser(in): parser context
+ *   statement(in/out): INSERT statement, its source translated
+ *
+ * Note: The translation may put another node in place of a column, so the column is marked hidden again. It may also
+ *   append hidden sort keys after the columns.
+ */
+static void
+mq_check_odku_source_refs (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *ref = statement->info.insert.odku_source_refs;
+  PT_NODE *source, *item;
+  int pos;
+
+  /* a statement that already has an error may have no query left in the place of its source */
+  if (ref == NULL || pt_has_error (parser))
+    {
+      return;
+    }
+
+  source = pt_get_subquery_of_insert_select (statement);
+  item = (source != NULL && PT_IS_SELECT (source)) ? source->info.query.q.select.list : NULL;
+  for (pos = 0; item != NULL; item = item->next, pos++)
+    {
+      if (pos < statement->info.insert.odku_source_pos)
+	{
+	  continue;
+	}
+      if (ref != NULL)
+	{
+	  item->flag.is_hidden_column = 1;
+	  ref = ref->next;
+	}
+      else if (!item->flag.is_hidden_column)
+	{
+	  break;
+	}
+    }
+
+  if (ref != NULL || item != NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "the source lost the columns ON DUPLICATE KEY UPDATE reads");
     }
 }
 
@@ -3106,15 +3266,6 @@ static PUSHABLE_TYPE
 mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery)
 {
   CHECK_PUSHABLE_INFO cpi;
-
-  /* PL/CSQL static SQL: the tree is not executed but printed as the rewritten query, which is compiled again at run
-   * time and has its select list removed there. Removing it here only breaks the printed text: an aggregate removed
-   * from the select list of an aggregate query without GROUP BY (e.g. "select 1 from t" for "select 1, count(*) from
-   * t" returns a row per row of t), and the constant select list printed as the attribute list "spec (1)". */
-  if (parser->flag.is_parsing_static_sql)
-    {
-      return NON_PUSHABLE;
-    }
 
   /* NO_MERGE and QUERY_CACHE hint check */
   if (subquery->info.query.q.select.hint & (PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE))
@@ -7459,11 +7610,6 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
       /* check for dblink's function term */
       if (in_spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE)
 	{
-	  if (parser->flag.is_parsing_static_sql)
-	    {
-	      continue;
-	    }
-
 	  if (!mq_is_dblink_pushable_term (parser, term))
 	    {
 	      continue;
@@ -7768,19 +7914,6 @@ mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement,
   else
     {
       spec->info.spec.as_attr_list = parser_copy_tree_list (parser, new_query->info.query.q.select.list);
-      if (parser->flag.is_parsing_static_sql)
-	{
-	  /* as_attr_list entries are bare column-name declarations for the derived table's exposed
-	   * interface (printed as "spec (col1, col2)"); an "AS alias" is never valid there, but
-	   * select.list items copied above may carry one over from how the outer query referenced
-	   * this spec (e.g. "A.col1 AS out1") -- discard it so it can't leak into the printed spec.
-	   * scoped to static SQL: rewritten_query is the only printer that turns on PT_PRINT_ALIAS
-	   * for this kind of spec, so elsewhere this alias_print is already harmless. */
-	  for (col = spec->info.spec.as_attr_list; col != NULL; col = col->next)
-	    {
-	      col->alias_print = NULL;
-	    }
-	}
     }
   spec->info.spec.derived_table_type = PT_IS_SUBQUERY;
   spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_FROM_VCLASS);
@@ -8619,12 +8752,6 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
   bool is_removable_expr = true, has_analytic;
   int i, j, pos, num_attrs;
 
-  /* static SQL does not remove the select list when compiled (see mq_is_removable_select_list ()) */
-  if (parser->flag.is_parsing_static_sql)
-    {
-      return;
-    }
-
   info.cte = cte;
   info.specs = NULL;
   info.referenced_attrs = NULL;
@@ -9252,23 +9379,24 @@ mq_translate_update (PARSER_CONTEXT * parser, PT_NODE * update_statement)
  *   return: insert statement with resolved names.
  *   parser(in):
  *   insert_statement(in/out):
+ *   old_spec(in): the target spec that the current one replaced
  */
 static PT_NODE *
-mq_resolve_insert_statement (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
+mq_resolve_insert_statement (PARSER_CONTEXT * parser, PT_NODE * insert_statement, PT_NODE * old_spec)
 {
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   PT_NODE *odku = insert_statement->info.insert.odku_assignments;
   PT_NODE *from = insert_statement->info.insert.spec;
   PT_NODE *attr;
 
-  /* reset spec_id for names not referencing the insert statement */
+  /* reset spec_id for names referencing the replaced target */
   if (odku != NULL)
     {
-      odku = parser_walk_tree (parser, odku, mq_clear_other_ids, from, NULL, NULL);
+      odku = parser_walk_tree (parser, odku, mq_clear_spec_ids, &old_spec->info.spec.id, NULL, NULL);
     }
   for (attr = insert_statement->info.insert.attr_list; attr != NULL; attr = attr->next)
     {
-      attr = parser_walk_tree (parser, attr, mq_clear_other_ids, from, NULL, NULL);
+      attr = parser_walk_tree (parser, attr, mq_clear_spec_ids, &old_spec->info.spec.id, NULL, NULL);
     }
 
   /* do name resolving */
@@ -9386,6 +9514,12 @@ mq_translate_insert (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 
   insert_statement->next = NULL;
   from = insert_statement->info.insert.spec;
+
+  mq_check_odku_source_refs (parser, insert_statement);
+  if (pt_has_error (parser))
+    {
+      return NULL;
+    }
 
   insert_statement = mq_translate_tree (parser, insert_statement, from, NULL, what_for);
 
@@ -9521,9 +9655,11 @@ mq_translate_insert (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 	  /* try to retrieve info from derived table */
 	  if (from_spec->derived_table_type == PT_IS_SUBQUERY)
 	    {
+	      PT_NODE *old_spec = from;
+
 	      from = parser_copy_tree (parser, from_spec->derived_table->info.query.q.select.from);
 	      temp->info.insert.spec = from;
-	      temp = mq_resolve_insert_statement (parser, temp);
+	      temp = mq_resolve_insert_statement (parser, temp, old_spec);
 	      if (temp == NULL || pt_has_error (parser))
 		{
 		  return NULL;
@@ -9596,26 +9732,8 @@ mq_translate_insert (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 
   if (subquery != NULL && PT_IS_SELECT (subquery) && insert_statement->info.insert.odku_assignments != NULL)
     {
-      /* The odku_assignments might refer nodes from the SELECT statements. Even though name resolving was already
-       * performed on odku_assigments, we have to redo it here. If the SELECT target was a view, it has been rewritten
-       * by mq_translate_local and names which referenced it were not updated. */
-      SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
-      PT_NODE *odku = insert_statement->info.insert.odku_assignments;
-
-      from = insert_statement->info.insert.spec;
-      /* reset spec_id for names not referencing the insert statement */
-      odku = parser_walk_tree (parser, odku, mq_clear_other_ids, from, NULL, NULL);
-      if (odku == NULL)
-	{
-	  return NULL;
-	}
-      /* redo name resolving */
-      insert_statement = pt_resolve_names (parser, insert_statement, &sc_info);
-      if (insert_statement == NULL || pt_has_error (parser))
-	{
-	  return NULL;
-	}
-      /* need to recheck this in case something went wrong */
+      /* The names of the source in odku_assignments stay as they were resolved: their values are read by position
+       * (mq_carry_odku_source_refs). Recheck the assignments, as the target may have been translated. */
       insert_statement = pt_check_odku_assignments (parser, insert_statement);
       if (insert_statement == NULL || pt_has_error (parser))
 	{
@@ -12153,6 +12271,12 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
       /* checks if there is a view or inline view referenced in the odku clause. */
       pt_check_odku_refs_view (parser, statement);
 
+      mq_carry_odku_source_refs (parser, statement);
+      if (pt_has_error (parser))
+	{
+	  return statement;
+	}
+
       /* INSERT does not support rewrites so we must check that no rewrite is needed */
       spec = &statement->info.insert.spec;
       break;
@@ -12682,6 +12806,25 @@ pt_for_update_prepare_query (PARSER_CONTEXT * parser, PT_NODE * query)
 }
 
 /*
+ * mq_find_row_count () - parser_walk_tree pre function: look for ROW_COUNT ()
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(out): bool, set to true when found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_find_row_count (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_ROW_COUNT))
+    {
+      *(bool *) arg = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
  * mq_translate() - expands each query against a view or virtual class
  *   return:
  *   parser(in):
@@ -12747,6 +12890,19 @@ mq_translate (PARSER_CONTEXT * parser, PT_NODE * volatile node)
       return_node->flag.cannot_prepare = 1;
     }
   parser->flag.view_has_sp_call |= save_view_has_sp_call;
+
+  /* the grammar marks a statement written with ROW_COUNT () not to be plan-cached, as each execution makes a plan with
+   * the count of its own; the text does not show the one a view brings in, wherever in the statement the view is */
+  if (return_node != NULL && parser->flag.expanded_vclass && !return_node->flag.cannot_prepare)
+    {
+      bool has_row_count = false;
+
+      (void) parser_walk_tree (parser, (PT_NODE *) return_node, mq_find_row_count, &has_row_count, NULL, NULL);
+      if (has_row_count)
+	{
+	  return_node->flag.cannot_prepare = 1;
+	}
+    }
 
   /* CBRD-27583: the rewrites are done; every session translating the text gets the same derived positions. The
    * compiled statement's are assigned by the walk its class prefetch makes next (pt_class_pre_fetch) */
@@ -13057,28 +13213,18 @@ mq_clear_all_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *
 }
 
 /*
- * mq_clear_other_ids () - clear ids for all nodes except the ones referencing
- *			   the spec list specified in void_arg
+ * mq_clear_spec_ids () - clear ids of the names that reference a spec, the names in subqueries included
  * return : node
  * parser (in) : parser context
  * node (in)   : node to reset
- * void_arg (in) : spec list
+ * void_arg (in) : id of the spec
  * continue_walk (in) :
  */
 static PT_NODE *
-mq_clear_other_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk)
+mq_clear_spec_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk)
 {
-  if (node->node_type == PT_NAME)
+  if (node->node_type == PT_NAME && node->info.name.spec_id == *(UINTPTR *) void_arg)
     {
-      PT_NODE *filter_spec = (PT_NODE *) void_arg;
-      while (filter_spec != NULL)
-	{
-	  if (node->info.name.spec_id == filter_spec->info.spec.id)
-	    {
-	      return node;
-	    }
-	  filter_spec = filter_spec->next;
-	}
       node->info.name.spec_id = 0;
     }
   return node;
@@ -13160,15 +13306,11 @@ mq_reset_spec_ids (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int 
 
 	  if (select != NULL && select->node_type == PT_SELECT)
 	    {
-	      PT_NODE *assignments = node->info.insert.odku_assignments;
-
-	      spec = select->info.query.q.select.from;
-	      for (; spec; spec = spec->next)
+	      /* the assignments and the columns carried for them are matched by name and spec: reset both alike */
+	      for (spec = select->info.query.q.select.from; spec; spec = spec->next)
 		{
-		  for (; assignments; assignments = assignments->next)
-		    {
-		      parser_walk_tree (parser, assignments, mq_reset_all_ids, spec, NULL, NULL);
-		    }
+		  parser_walk_tree (parser, node->info.insert.odku_assignments, mq_reset_all_ids, spec, NULL, NULL);
+		  parser_walk_tree (parser, node->info.insert.odku_source_refs, mq_reset_all_ids, spec, NULL, NULL);
 		}
 	    }
 	}
@@ -16413,14 +16555,6 @@ mq_lambda_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *co
 #if 0
 		  result->info.name.original = node->info.name.original;
 #endif /* 0 */
-		  if (parser->flag.is_parsing_static_sql)
-		    {
-		      /* discard tree's own alias: result may end up nested inside another expr
-		       * (e.g. a function arg), where re-printing tree's alias breaks the SQL text.
-		       * scoped to static SQL: rewritten_query is the only printer affected by this,
-		       * elsewhere the substituted alias_print is already harmless. */
-		      result->alias_print = node->alias_print;
-		    }
 		}
 
 	      /* we may have just copied a whole query, if so, reset its id's */
@@ -20637,9 +20771,8 @@ mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
   MQ_SHARE_INFO info;
   PT_NODE *next;
 
-  if (statement == NULL || !PT_IS_QUERY (statement) || pt_has_error (parser) || parser->flag.is_parsing_static_sql)
+  if (statement == NULL || !PT_IS_QUERY (statement) || pt_has_error (parser))
     {
-      /* a static SQL of PL/CSQL is compiled again from its print, where it would read columns of other references */
       return;
     }
   if (PT_IS_SELECT (statement)
