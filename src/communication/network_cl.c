@@ -46,6 +46,7 @@
 #include "memory_alloc.h"
 #include "databases_file.h"
 #include "error_manager.h"
+#include "work_space.h"
 #include "system_parameter.h"
 #include "environment_variable.h"
 #include "boot_cl.h"
@@ -1301,6 +1302,7 @@ net_client_request_with_callback (int request, char *argbuf, int argsize, char *
   char *reply = NULL, *replydata, *ptr;
   QUERY_SERVER_REQUEST server_request;
   int server_request_num;
+  const unsigned int request_no = ws_begin_request ();
 
   error = NO_ERROR;
   *replydata_listid = NULL;
@@ -1544,6 +1546,7 @@ net_client_request_with_callback (int request, char *argbuf, int argsize, char *
 			    er_stmt_fail_begin (&stmt_fail_saved);
 			    error = method_dispatch (rc, methoddata, methoddata_size);
 			    er_stmt_fail_end (&stmt_fail_saved);
+			    ws_free_deferred_since (request_no);
 			    free_and_init (methoddata);
 			  }
 
@@ -1892,6 +1895,7 @@ net_client_request_method_callback (int request, char *argbuf, int argsize, char
   int server_request_num;
   char *reply = NULL, *ptr = NULL, *replydata = NULL;
   int size, replydata_size = 0;
+  const unsigned int request_no = ws_begin_request ();
 
   error = NO_ERROR;
   *replydata_ptr = NULL;
@@ -1972,6 +1976,7 @@ net_client_request_method_callback (int request, char *argbuf, int argsize, char
 			er_stmt_fail_begin (&stmt_fail_saved);
 			error = method_dispatch (rc, methoddata, methoddata_size);
 			er_stmt_fail_end (&stmt_fail_saved);
+			ws_free_deferred_since (request_no);
 			free_and_init (methoddata);
 		      }
 

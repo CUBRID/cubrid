@@ -429,7 +429,7 @@ catcls_replace_entry_oid (THREAD_ENTRY * thread_p, OID * entry_class_oid, OID * 
 static char *
 catcls_unpack_allocator (int size)
 {
-  return ((char *) malloc (size));
+  return ((char *) db_private_alloc (NULL, size));
 }
 
 /*
@@ -445,7 +445,7 @@ catcls_allocate_or_value (int size)
   size_t msize;
 
   msize = size * sizeof (OR_VALUE);
-  value_p = (OR_VALUE *) malloc (msize);
+  value_p = (OR_VALUE *) db_private_alloc (NULL, MAX (msize, 1));
   if (value_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, msize);
@@ -481,7 +481,7 @@ catcls_free_sub_value (OR_VALUE * values, int count)
 	  pr_clear_value (&values[i].value);
 	  catcls_free_sub_value (values[i].sub.value, values[i].sub.count);
 	}
-      free_and_init (values);
+      db_private_free_and_init (NULL, values);
     }
 }
 
@@ -497,7 +497,7 @@ catcls_free_or_value (OR_VALUE * value_p)
     {
       pr_clear_value (&value_p->value);
       catcls_free_sub_value (value_p->sub.value, value_p->sub.count);
-      free_and_init (value_p);
+      db_private_free_and_init (NULL, value_p);
     }
 }
 
@@ -844,7 +844,7 @@ catcls_convert_attr_id_to_name (THREAD_ENTRY * thread_p, OR_BUF * orbuf_p, OR_VA
   id_val_p = catcls_allocate_or_value (1);
   if (id_val_p == NULL)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
@@ -852,8 +852,8 @@ catcls_convert_attr_id_to_name (THREAD_ENTRY * thread_p, OR_BUF * orbuf_p, OR_VA
     catcls_get_subset (thread_p, buf_p, vars[ORC_ATTRIBUTES_INDEX].length, id_val_p, catcls_get_or_value_from_attrid);
   if (error != NO_ERROR)
     {
-      free_and_init (vars);
-      free_and_init (id_val_p);
+      db_private_free_and_init (NULL, vars);
+      catcls_free_or_value (id_val_p);
       return error;
     }
 
@@ -885,7 +885,7 @@ catcls_convert_attr_id_to_name (THREAD_ENTRY * thread_p, OR_BUF * orbuf_p, OR_VA
     }
 
   catcls_free_or_value (id_val_p);
-  free_and_init (vars);
+  db_private_free_and_init (NULL, vars);
 
   return NO_ERROR;
 }
@@ -1231,7 +1231,7 @@ catcls_get_or_value_from_class (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VALU
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return NO_ERROR;
@@ -1240,7 +1240,7 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   if (resolution_p)
@@ -1343,7 +1343,11 @@ catcls_get_or_value_from_attribute (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_
 
   /* default value */
   attr_val_p = &attrs[8].value;
-  or_get_value (buf_p, attr_val_p, NULL, vars[ORC_ATT_CURRENT_VALUE_INDEX].length, true);
+  error = or_get_value (buf_p, attr_val_p, NULL, vars[ORC_ATT_CURRENT_VALUE_INDEX].length, true);
+  if (error != NO_ERROR)
+    {
+      goto error;
+    }
 
   /* original value - advance only */
   or_advance (buf_p, vars[ORC_ATT_ORIGINAL_VALUE_INDEX].length);
@@ -1494,7 +1498,7 @@ catcls_get_or_value_from_attribute (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return NO_ERROR;
@@ -1503,7 +1507,7 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return error;
@@ -1562,7 +1566,7 @@ catcls_get_or_value_from_attrid (THREAD_ENTRY * thread_p, OR_BUF * buf, OR_VALUE
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return NO_ERROR;
@@ -1571,7 +1575,7 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return error;
@@ -1675,7 +1679,11 @@ catcls_get_or_value_from_domain (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VAL
 	}
       domain = tp_domain_cache (domain);
 
-      seq_type->data_readval (buf_p, &attrs[7].value, domain, -1, true, NULL, 0);
+      error = seq_type->data_readval (buf_p, &attrs[7].value, domain, -1, true, NULL, 0);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
   /* set_domain */
@@ -1706,7 +1714,7 @@ catcls_get_or_value_from_domain (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VAL
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return NO_ERROR;
@@ -1715,7 +1723,7 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return error;
@@ -1788,7 +1796,7 @@ catcls_get_or_value_from_method (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VAL
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return NO_ERROR;
@@ -1797,7 +1805,7 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return error;
@@ -1869,7 +1877,7 @@ catcls_get_or_value_from_method_signiture (THREAD_ENTRY * thread_p, OR_BUF * buf
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return NO_ERROR;
@@ -1878,7 +1886,7 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return error;
@@ -1935,7 +1943,7 @@ catcls_get_or_value_from_method_argument (THREAD_ENTRY * thread_p, OR_BUF * buf_
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return NO_ERROR;
@@ -1944,7 +1952,7 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return error;
@@ -2005,7 +2013,7 @@ catcls_get_or_value_from_method_file (THREAD_ENTRY * thread_p, OR_BUF * buf_p, O
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return NO_ERROR;
@@ -2014,7 +2022,7 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return error;
@@ -2080,7 +2088,7 @@ catcls_get_or_value_from_resolution (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return NO_ERROR;
@@ -2089,7 +2097,7 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return error;
@@ -2137,7 +2145,7 @@ catcls_get_or_value_from_query_spec (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return NO_ERROR;
@@ -2146,7 +2154,7 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return error;
@@ -2547,6 +2555,11 @@ catcls_get_or_value_from_indexes (DB_SEQ * seq_p, OR_VALUE * values, int is_uniq
 
 		    case SM_INDEX_FLAG_PREFIX:
 		      pvalue = db_value_copy (&avalue);
+		      if (pvalue == NULL)
+			{
+			  ASSERT_ERROR_AND_SET (error);
+			  goto error;
+			}
 		      prefix_seq = db_get_set (pvalue);
 		      break;
 
@@ -2829,12 +2842,16 @@ catcls_get_property_set (THREAD_ENTRY * thread_p, OR_BUF * buf_p, int expected_s
       db_value_put_null (&vals[i]);
     }
 
-  tp_Sequence.data_readval (buf_p, &prop_val, NULL, expected_size, true, NULL, 0);
+  error = tp_Sequence.data_readval (buf_p, &prop_val, NULL, expected_size, true, NULL, 0);
+  if (error != NO_ERROR)
+    {
+      goto error;
+    }
   prop_seq_p = db_get_set (&prop_val);
 
   for (i = 0; i < SM_PROPERTY_NUM_INDEX_FAMILY; i++)
     {
-      if (prop_seq_p != NULL && (classobj_get_prop (prop_seq_p, property_vars[i].name, &vals[i]) > 0))
+      if (prop_seq_p != NULL && (or_cl_get_prop_nocopy (prop_seq_p, property_vars[i].name, &vals[i]) > 0))
 	{
 
 	  if (DB_VALUE_TYPE (&vals[i]) == DB_TYPE_SEQUENCE)
@@ -2893,19 +2910,11 @@ catcls_get_property_set (THREAD_ENTRY * thread_p, OR_BUF * buf_p, int expected_s
     }
 
   pr_clear_value (&prop_val);
-  for (i = 0; i < SM_PROPERTY_NUM_INDEX_FAMILY; i++)
-    {
-      pr_clear_value (&vals[i]);
-    }
 
   return NO_ERROR;
 
 error:
   pr_clear_value (&prop_val);
-  for (i = 0; i < SM_PROPERTY_NUM_INDEX_FAMILY; i++)
-    {
-      pr_clear_value (&vals[i]);
-    }
 
   return error;
 }
@@ -3101,15 +3110,16 @@ catcls_expand_or_value_by_subset (THREAD_ENTRY * thread_p, OR_VALUE * value_p)
 	  if (!OID_EQ (&class_oid, &ct_Class.cc_classoid) && !OID_ISNULL (&class_oid))
 	    {
 	      subset_p = catcls_allocate_or_value (size);
-	      if (subset_p != NULL)
+	      if (subset_p == NULL)
 		{
-		  value_p->sub.value = subset_p;
-		  value_p->sub.count = size;
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      value_p->sub.value = subset_p;
+	      value_p->sub.count = size;
 
-		  for (i = 0; i < size; i++)
-		    {
-		      COPY_OID (&((subset_p[i]).id.classoid), &class_oid);
-		    }
+	      for (i = 0; i < size; i++)
+		{
+		  COPY_OID (&((subset_p[i]).id.classoid), &class_oid);
 		}
 	    }
 	}
@@ -3151,7 +3161,7 @@ catcls_put_or_value_into_buffer (OR_VALUE * value_p, int chn, OR_BUF * buf_p, OI
   n_attrs = n_fixed + n_variable;
 
   bound_size = OR_BOUND_BIT_BYTES (n_fixed);
-  bound_bits = (char *) malloc (bound_size);
+  bound_bits = (char *) db_private_alloc (NULL, MAX (bound_size, 1));
   if (bound_bits == NULL)
     {
       error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -3242,7 +3252,7 @@ catcls_put_or_value_into_buffer (OR_VALUE * value_p, int chn, OR_BUF * buf_p, OI
 
   if (bound_bits)
     {
-      free_and_init (bound_bits);
+      db_private_free_and_init (NULL, bound_bits);
     }
 
   return NO_ERROR;
@@ -3251,7 +3261,7 @@ error:
 
   if (bound_bits)
     {
-      free_and_init (bound_bits);
+      db_private_free_and_init (NULL, bound_bits);
     }
 
   return error;
@@ -3324,7 +3334,7 @@ catcls_get_or_value_from_buffer (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VAL
   if (bound_bits_flag)
     {
       size = OR_BOUND_BIT_BYTES (n_fixed);
-      bound_bits = (char *) malloc (size);
+      bound_bits = (char *) db_private_alloc (NULL, MAX (size, 1));
       if (bound_bits == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -3402,12 +3412,12 @@ catcls_get_or_value_from_buffer (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VAL
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   if (bound_bits)
     {
-      free_and_init (bound_bits);
+      db_private_free_and_init (NULL, bound_bits);
     }
 
   return NO_ERROR;
@@ -3416,12 +3426,12 @@ error:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   if (bound_bits)
     {
-      free_and_init (bound_bits);
+      db_private_free_and_init (NULL, bound_bits);
     }
 
   return error;
@@ -3540,6 +3550,8 @@ catcls_get_or_value_from_class_record (THREAD_ENTRY * thread_p, RECDES * record_
 {
   OR_VALUE *value_p = NULL;
   OR_BUF *buf_p, repr_buffer;
+  /* what is read is in the record already, and a value left out would be missing from the catalog */
+  cubmem::no_refusal scope (SIZE_MAX);
 
   value_p = catcls_allocate_or_value (1);
   if (value_p == NULL)
@@ -3576,6 +3588,8 @@ catcls_get_or_value_from_record (THREAD_ENTRY * thread_p, RECDES * record_p, OID
   OR_BUF *buf_p, repr_buffer;
   REPR_ID repr_id;
   DISK_REPR *repr_p = NULL;
+  /* what is read is in the record already, and a value left out would be missing from the catalog */
+  cubmem::no_refusal scope (SIZE_MAX);
 
   if (catalog_get_last_representation_id (thread_p, class_oid_p, &repr_id) != NO_ERROR)
     {
@@ -3905,7 +3919,7 @@ catcls_insert_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
   record.length = catcls_guess_record_length (value_p);
   record.area_size = record.length;
   record.type = REC_HOME;
-  record.data = (char *) malloc (record.length);
+  record.data = (char *) db_private_alloc (NULL, record.length);
 
   if (record.data == NULL)
     {
@@ -3944,7 +3958,7 @@ catcls_insert_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
       goto error;
     }
 
-  free_and_init (record.data);
+  db_private_free_and_init (NULL, record.data);
 
   return NO_ERROR;
 
@@ -3952,7 +3966,7 @@ error:
 
   if (record.data)
     {
-      free_and_init (record.data);
+      db_private_free_and_init (NULL, record.data);
     }
 
   return error;
@@ -4155,7 +4169,7 @@ catcls_update_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
       record.length = catcls_guess_record_length (value_p);
       record.area_size = record.length;
       record.type = REC_HOME;
-      record.data = (char *) malloc (record.length);
+      record.data = (char *) db_private_alloc (NULL, record.length);
 
       if (record.data == NULL)
 	{
@@ -4194,7 +4208,7 @@ catcls_update_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
 	  goto error;
 	}
 
-      free_and_init (record.data);
+      db_private_free_and_init (NULL, record.data);
     }
 
   catcls_free_or_value (old_value_p);
@@ -4205,7 +4219,7 @@ error:
 
   if (record.data)
     {
-      free_and_init (record.data);
+      db_private_free_and_init (NULL, record.data);
     }
 
   if (old_value_p)
@@ -4607,6 +4621,7 @@ catcls_get_server_compat_info (THREAD_ENTRY * thread_p, INTL_CODESET * charset_i
   HFID hfid;
   HEAP_CACHE_ATTRINFO attr_info;
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   RECDES recdes;
   const char *class_name = "db_root";
   int charset_att_id = -1, lang_att_id = -1;
@@ -4697,8 +4712,8 @@ catcls_get_server_compat_info (THREAD_ENTRY * thread_p, INTL_CODESET * charset_i
     }
   scan_cache_inited = true;
 
-  while (heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK, HEAP_RECDES_DONT_CONSUME_RAW_BYTES) ==
-	 S_SUCCESS)
+  while ((scan = heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       HEAP_ATTRVALUE *heap_value = NULL;
 
@@ -4776,6 +4791,10 @@ catcls_get_server_compat_info (THREAD_ENTRY * thread_p, INTL_CODESET * charset_i
 	      timezone_checksum[checksum_len] = '\0';
 	    }
 	}
+    }
+  if (scan == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
     }
 
 exit:
@@ -4970,7 +4989,7 @@ catcls_update_subset (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OR_VALUE * ol
 
   if (n_subset > 0)
     {
-      old_idx = (int *) malloc (n_subset * sizeof (int));
+      old_idx = (int *) db_private_alloc (NULL, n_subset * sizeof (int));
       if (old_idx == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -4980,7 +4999,7 @@ catcls_update_subset (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OR_VALUE * ol
     }
   if (n_old_subset > 0)
     {
-      old_keys = (int *) malloc (n_old_subset * sizeof (int));
+      old_keys = (int *) db_private_alloc (NULL, n_old_subset * sizeof (int));
       if (old_keys == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -5092,8 +5111,8 @@ catcls_update_subset (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OR_VALUE * ol
       *uflag = true;
     }
 
-  free_and_init (old_idx);
-  free_and_init (old_keys);
+  db_private_free_and_init (NULL, old_idx);
+  db_private_free_and_init (NULL, old_keys);
 
   if (DB_IS_NULL (&value_p->value))
     {
@@ -5106,8 +5125,8 @@ catcls_update_subset (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OR_VALUE * ol
   return NO_ERROR;
 
 error:
-  free_and_init (old_idx);
-  free_and_init (old_keys);
+  db_private_free_and_init (NULL, old_idx);
+  db_private_free_and_init (NULL, old_keys);
 
   if (oid_set_p && DB_IS_NULL (&value_p->value))
     {
@@ -5148,6 +5167,7 @@ catcls_get_db_collation (THREAD_ENTRY * thread_p, LANG_COLL_COMPAT ** db_collati
   HFID hfid;
   HEAP_CACHE_ATTRINFO attr_info;
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   RECDES recdes;
   const char *class_name = "_db_collation";
   int error = NO_ERROR;
@@ -5256,8 +5276,8 @@ catcls_get_db_collation (THREAD_ENTRY * thread_p, LANG_COLL_COMPAT ** db_collati
     }
 
   *coll_cnt = 0;
-  while (heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK, HEAP_RECDES_DONT_CONSUME_RAW_BYTES) ==
-	 S_SUCCESS)
+  while ((scan = heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       HEAP_ATTRVALUE *heap_value = NULL;
       LANG_COLL_COMPAT *curr_coll;
@@ -5334,6 +5354,10 @@ catcls_get_db_collation (THREAD_ENTRY * thread_p, LANG_COLL_COMPAT ** db_collati
 	    }
 	}
     }
+  if (scan == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
 
 exit:
   if (scan_cache_inited == true)
@@ -5368,6 +5392,7 @@ catcls_get_apply_info_log_record_time (THREAD_ENTRY * thread_p, time_t * log_rec
   HFID hfid;
   HEAP_CACHE_ATTRINFO attr_info;
   HEAP_SCANCACHE scan_cache;
+  SCAN_CODE scan;
   RECDES recdes;
   DB_DATETIME tmp_datetime;
   time_t tmp_log_record_time = 0;
@@ -5443,8 +5468,8 @@ catcls_get_apply_info_log_record_time (THREAD_ENTRY * thread_p, time_t * log_rec
     }
   scan_cache_inited = true;
 
-  while (heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK, HEAP_RECDES_DONT_CONSUME_RAW_BYTES) ==
-	 S_SUCCESS)
+  while ((scan = heap_next (thread_p, &hfid, NULL, &inst_oid, &recdes, &scan_cache, PEEK,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES)) == S_SUCCESS)
     {
       HEAP_ATTRVALUE *heap_value = NULL;
 
@@ -5476,6 +5501,10 @@ catcls_get_apply_info_log_record_time (THREAD_ENTRY * thread_p, time_t * log_rec
 	}
 
       num_record++;
+    }
+  if (scan == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
     }
 
 exit:
@@ -5600,7 +5629,7 @@ end:
 
   if (vars)
     {
-      free_and_init (vars);
+      db_private_free_and_init (NULL, vars);
     }
 
   return error;

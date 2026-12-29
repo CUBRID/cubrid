@@ -36,6 +36,49 @@ class ftab_set
     std::vector<FILE_PARTIAL_SECTOR> m_ftab_set;
     size_t m_iterator;
 
+    static size_t count_pages (const FILE_PARTIAL_SECTOR &sector)
+    {
+      /* most sectors of a file are full */
+      return sector.page_bitmap == FILE_FULL_PAGE_BITMAP ? DISK_SECTOR_NPAGES : bit64_count_ones (sector.page_bitmap);
+    }
+
+    static std::vector<ftab_set> split_sectors (const FILE_PARTIAL_SECTOR *sectors, size_t size, size_t total_pages,
+	int n_sets)
+    {
+      std::vector<ftab_set> sets;
+      if (n_sets <= 0)
+	{
+	  return sets;
+	}
+      sets.resize ((size_t) n_sets);
+
+      /* contiguous runs of sectors with about the same number of pages each: a sector that lost its pages (a file
+       * keeps its sectors after its pages are deallocated) is no work, so equal sector counts are not equal work */
+      size_t start_idx = 0;
+      size_t pages_done = 0;
+      for (size_t i = 0; i < (size_t) n_sets; i++)
+	{
+	  size_t end_idx = start_idx;
+	  if (i + 1 == (size_t) n_sets)
+	    {
+	      end_idx = size;
+	    }
+	  else
+	    {
+	      /* up to this set's share of the pages; a sector goes to the set its first page falls in */
+	      size_t pages_goal = total_pages * (i + 1) / (size_t) n_sets;
+	      while (end_idx < size && pages_done < pages_goal)
+		{
+		  pages_done += count_pages (sectors[end_idx]);
+		  end_idx++;
+		}
+	    }
+	  sets[i].m_ftab_set.assign (sectors + start_idx, sectors + end_idx);
+	  start_idx = end_idx;
+	}
+      return sets;
+    }
+
   public:
     ftab_set()
       :m_ftab_set(),
@@ -100,46 +143,19 @@ class ftab_set
 
     std::vector<ftab_set> split (int n_sets)
     {
-      std::vector<ftab_set> sets;
-      if (n_sets <= 0)
-	{
-	  return sets;
-	}
-
-      /* contiguous runs of sectors with about the same number of pages each: a sector that lost its pages (a file
-       * keeps its sectors after its pages are deallocated) is no work, so equal sector counts are not equal work */
-      size_t size = m_ftab_set.size();
       size_t total_pages = 0;
       for (const FILE_PARTIAL_SECTOR &sector : m_ftab_set)
 	{
-	  total_pages += (size_t) bit64_count_ones (sector.page_bitmap);
+	  total_pages += count_pages (sector);
 	}
+      return split_sectors (m_ftab_set.data (), m_ftab_set.size (), total_pages, n_sets);
+    }
 
-      size_t start_idx = 0;
-      size_t pages_done = 0;
-      for (size_t i = 0; i < (size_t) n_sets; i++)
-	{
-	  size_t end_idx = start_idx;
-	  if (i + 1 == (size_t) n_sets)
-	    {
-	      end_idx = size;
-	    }
-	  else
-	    {
-	      /* up to this set's share of the pages; a sector goes to the set its first page falls in */
-	      size_t pages_goal = total_pages * (i + 1) / (size_t) n_sets;
-	      while (end_idx < size && pages_done < pages_goal)
-		{
-		  pages_done += (size_t) bit64_count_ones (m_ftab_set[end_idx].page_bitmap);
-		  end_idx++;
-		}
-	    }
-	  ftab_set set;
-	  set.m_ftab_set = std::vector<FILE_PARTIAL_SECTOR> (m_ftab_set.begin () + start_idx, m_ftab_set.begin () + end_idx);
-	  sets.push_back (set);
-	  start_idx = end_idx;
-	}
-      return sets;
+    /* what convert () and split () give, with the sectors copied once and the pages the collector counted */
+    static std::vector<ftab_set> split (const FILE_FTAB_COLLECTOR *ftab_collector, int n_sets)
+    {
+      return split_sectors (ftab_collector->partsect_ftab, (size_t) ftab_collector->nsects,
+			    (size_t) ftab_collector->npages, n_sets);
     }
 
     FILE_PARTIAL_SECTOR get_next()
