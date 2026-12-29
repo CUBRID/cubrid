@@ -333,7 +333,6 @@ namespace test_lockfree
     g_item_alloc_count = 0;
     g_item_dealloc_count = 0;
 
-    size_t total_weight = claim_weight + retire_weight + retire_all_weight;
     string_buffer desc_str;
     desc_str ("run_test: threads = %zu, ops = %zu, ", thread_count, ops_per_thread);
     dump_all_percentage (desc_str, claim_weight, retire_weight, retire_all_weight);
@@ -361,9 +360,8 @@ namespace test_lockfree
 
       auto l_finish_func = [&] (my_node_container &job_list)
       {
-	size_t count;
 	std::unique_lock<std::mutex> ulock (l_finish_mutex);
-	count = ++l_finished_count;
+	++l_finished_count;
 	for (auto &it : job_list)
 	  {
 	    l_remaining_nodes.push_back (it);

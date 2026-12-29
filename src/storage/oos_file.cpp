@@ -2257,8 +2257,9 @@ oos_reclaim_lap_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &
     }
 
   int n_checked = 0;
-  int n_busy = 0;
-  int n_harvested = 0;
+  /* only the trace messages of debug builds read them */
+  [[maybe_unused]] int n_busy = 0;
+  [[maybe_unused]] int n_harvested = 0;
   int sector_index = 0;
   while (page_out == NULL)
     {

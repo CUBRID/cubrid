@@ -269,7 +269,6 @@ namespace test_lockfree
     core_count = core_count == 0 ? MAGIC_HARDWARE_CONCURRENCY : core_count;
     core_count = core_count > MAX_CORE_COUNT ? MAX_CORE_COUNT : core_count;
 
-    size_t one_thread_count = 1;
     size_t core_count_x2 = 2 * core_count;
 
     /* op counts */
@@ -281,6 +280,8 @@ namespace test_lockfree
     auto start_time = std::chrono::high_resolution_clock::now ();
 
 #if 0
+    size_t one_thread_count = 1;
+
     /* test for hangs */
     test_cqueue_no_hang (one_thread_count, core_count, one_mil_op_count, one_k_cqueue_size);
     test_cqueue_no_hang (one_thread_count, core_count_x2, one_mil_op_count, one_k_cqueue_size);

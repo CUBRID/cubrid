@@ -503,11 +503,6 @@ test_counter_timer_max (void)
   // allocate statistics
   statistic_value *statsp = my_monitor.allocate_statistics_buffer ();
 
-  auto reset_stats = [&]
-  {
-    std::memset (statsp, 0, my_monitor.get_statistics_count () * sizeof (statistic_value));
-  };
-
   my_stat.time_and_increment (time_rep (2000));
   my_stat.time_and_increment (time_rep (10000), 2);
 

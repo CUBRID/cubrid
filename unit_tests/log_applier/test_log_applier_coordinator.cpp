@@ -568,7 +568,6 @@ TEST_CASE ("drain propagates errors instead of reporting an unfinished stream dr
   LA_TASK second = test_task (2, test_lsa (25), test_null_lsa ());
   LA_TASK dependent = test_task (3, test_lsa (30), second.commit_lsa);
   LA_TASK queued;
-  LA_RESULT result;
 
   test_initialize_coordinator (&context, &restart_lsa);
   scope_exit cleanup
