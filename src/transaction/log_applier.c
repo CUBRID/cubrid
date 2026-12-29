@@ -811,6 +811,7 @@ struct la_run
   UINT64 last_stat_store_ns = 0;	/* la_apply_info_store */
   UINT64 last_marker_delete_ns = 0;
   LOG_PAGE *arv_hdr_page = NULL;	/* la_get_range_of_archive: the page an archive's header is read into */
+  LOG_PAGE *unlock_hdr_page = NULL;	/* la_unlock_dbname: the page the active log's header is read into */
   unsigned int cache_replace_last = 0;	/* la_cache_buffer_replace: the last buffer it looked at */
   int commit_check_ha_mode = -1;	/* la_check_time_commit: ha_mode of the files the run began with */
   int delay_hist_idx = 0;	/* la_get_adaptive_time_commit_interval */
@@ -825,6 +826,7 @@ struct la_run
   ~la_run ()
   {
     free (arv_hdr_page);
+    free (unlock_hdr_page);
   }
 };
 /* the run the calling thread works for (la_run_bind) */
@@ -13245,7 +13247,11 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER *
   int error = NO_ERROR;
   int result;
   UINT64 deadline_ns;
+#if defined (SERVER_MODE)
+  LOG_PAGE *&hdr_page = la_Run->unlock_hdr_page;
+#else
   static LOG_PAGE *hdr_page = NULL;
+#endif
 
   if (ended_stale != NULL)
     {
