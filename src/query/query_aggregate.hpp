@@ -297,11 +297,10 @@ cubquery::agg_group *qdata_group_table_find (const cubquery::agg_group_table *ta
 cubquery::agg_group *qdata_group_table_find_columns (const cubquery::agg_group_table *table,
     const cubquery::agg_key_column *cols, unsigned int hash);
 /* the look-up of a key with a stored column (agg_key_column) before it is read as a value */
-int qdata_group_table_packed_init (cubthread::entry *thread_p, cubquery::agg_group_table *table, UINT64 budget);
 cubquery::agg_group *qdata_group_table_packed_find (const cubquery::agg_group_table *table,
     const cubquery::agg_key_column *cols, unsigned int hash);
-void qdata_group_table_packed_put (cubquery::agg_group_table *table, unsigned int hash,
-				   const cubquery::agg_group *group);
+int qdata_group_table_packed_put (cubthread::entry *thread_p, cubquery::agg_group_table *table, UINT64 budget,
+				  unsigned int hash, const cubquery::agg_group *group);
 int qdata_group_table_put (cubthread::entry *thread_p, cubquery::agg_group_table *table, cubquery::agg_group *group);
 void qdata_group_table_remove (cubthread::entry *thread_p, cubquery::agg_group_table *table,
 			       cubquery::agg_group *group);

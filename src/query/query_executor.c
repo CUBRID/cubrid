@@ -18588,15 +18588,6 @@ qexec_batch_gby_find (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, EXP
   if (packed)
     {
       packed_hash = *hash;
-      if (table->packed == NULL)
-	{
-	  rc = qdata_group_table_packed_init (thread_p, table, qexec_hash_gby_budget (ctx));
-	  if (rc != NO_ERROR)
-	    {
-	      expr_batch_key_clear (plan, key);
-	      return rc;
-	    }
-	}
       *group = qdata_group_table_packed_find (table, key, packed_hash);
 #if defined (NDEBUG)
       if (*group != NULL)
@@ -18619,7 +18610,12 @@ qexec_batch_gby_find (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, EXP
       assert (packed_group == NULL || packed_group == *group);
       if (*group != NULL)
 	{
-	  qdata_group_table_packed_put (table, packed_hash, *group);
+	  rc = qdata_group_table_packed_put (thread_p, table, qexec_hash_gby_budget (ctx), packed_hash, *group);
+	  if (rc != NO_ERROR)
+	    {
+	      expr_batch_key_clear (plan, key);
+	      return rc;
+	    }
 	}
     }
   else

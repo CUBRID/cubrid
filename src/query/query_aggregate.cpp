@@ -4177,6 +4177,8 @@ qdata_agg_hkey_eq (const void *key1, const void *key2)
 #define QDATA_GROUP_TABLE_PIECES (8)	/* the directory's, at first; doubled */
 #define QDATA_PACKED_DIV (32)	/* the budget's part agg_group_table.packed may take */
 #define QDATA_PACKED_WAYS (8)	/* the slots a key may be in */
+#define QDATA_PACKED_SLOTS (64)	/* at first */
+#define QDATA_PACKED_PER_GROUP (4)	/* slots a group: enlarged when there are fewer */
 
 static inline UINTPTR *
 qdata_group_table_dir (const agg_group_table *table, unsigned int gid)
@@ -4539,36 +4541,6 @@ qdata_group_key_numeric_same (const DB_VALUE *mine, const agg_key_column *col)
 }
 
 /*
- * qdata_group_table_packed_init () - make the slots of the keys with a stored column, if the budget has the room
- *   return: NO_ERROR, or an error
- *   table(in): the table
- *   budget(in): the bytes the table may take
- */
-int
-qdata_group_table_packed_init (cubthread::entry *thread_p, agg_group_table *table, UINT64 budget)
-{
-  UINT64 n = QDATA_PACKED_WAYS;
-
-  assert (table->packed == NULL);
-  while (n * 2 * sizeof (agg_slot) <= budget / QDATA_PACKED_DIV && n < (1U << 31))
-    {
-      n *= 2;
-    }
-  if (qdata_group_table_bytes (table) + n * sizeof (agg_slot) > budget)
-    {
-      return NO_ERROR;
-    }
-  table->packed = (agg_slot *) db_private_alloc (thread_p, n * sizeof (agg_slot));
-  if (table->packed == NULL)
-    {
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-  memset (table->packed, 0, n * sizeof (agg_slot));
-  table->packed_mask = (unsigned int) (n - 1);
-  return NO_ERROR;
-}
-
-/*
  * qdata_group_table_packed_find () - look up a key with a stored column by its bytes in the record
  *   return: its group, or NULL when the key is to be looked up by its values
  *   table(in): the table
@@ -4656,37 +4628,110 @@ qdata_group_table_packed_find (const agg_group_table *table, const agg_key_colum
   return group;
 }
 
-/*
- * qdata_group_table_packed_put () - have qdata_group_table_packed_find () find a group
- *   return:
- *   table(in): the table
- *   hash(in): the hash of the bytes the group's key was looked up with
- *   group(in): the group
- */
-void
-qdata_group_table_packed_put (agg_group_table *table, unsigned int hash, const agg_group *group)
+static inline UINT64
+qdata_group_table_packed_bytes (const agg_group_table *table)
+{
+  return (table->packed == NULL) ? 0 : ((UINT64) table->packed_mask + 1) * sizeof (agg_slot);
+}
+
+static void
+qdata_group_table_packed_set (agg_group_table *table, const agg_slot &entry)
 {
   agg_slot *slot;
   int i;
 
-  if (table->packed == NULL)
-    {
-      return;
-    }
   for (i = 0; i < QDATA_PACKED_WAYS; i++)
     {
-      slot = &table->packed[ (hash + i) & table->packed_mask];
-      if (slot->gid1 == 0 || slot->hash == hash)
+      slot = &table->packed[ (entry.hash + i) & table->packed_mask];
+      if (slot->gid1 == 0 || slot->hash == entry.hash)
 	{
 	  break;
 	}
     }
   if (i == QDATA_PACKED_WAYS)
     {
-      slot = &table->packed[hash & table->packed_mask];
+      slot = &table->packed[entry.hash & table->packed_mask];
     }
-  slot->hash = hash;
-  slot->gid1 = group->gid + 1;
+  *slot = entry;
+}
+
+/*
+ * qdata_group_table_packed_grow () - make or enlarge the slots of the keys with a stored column for the groups there
+ *				      are, as far as the budget has the room
+ *   return: NO_ERROR, or an error
+ *   thread_p(in): thread
+ *   table(in): the table
+ *   budget(in): the bytes the table may take
+ */
+static int
+qdata_group_table_packed_grow (cubthread::entry *thread_p, agg_group_table *table, UINT64 budget)
+{
+  const UINT64 n_old = (table->packed == NULL) ? 0 : (UINT64) table->packed_mask + 1;
+  const UINT64 most = MIN (budget / QDATA_PACKED_DIV / sizeof (agg_slot), (UINT64) 1 << 31);
+  agg_slot *old = table->packed, *packed;
+  UINT64 n = QDATA_PACKED_SLOTS, k;
+
+  while (n < (UINT64) table->n_groups * QDATA_PACKED_PER_GROUP)
+    {
+      n *= 2;
+    }
+  while (n > most && n > QDATA_PACKED_WAYS)
+    {
+      n /= 2;
+    }
+  if (n <= n_old || qdata_group_table_bytes (table) + n * sizeof (agg_slot) > budget)
+    {
+      return NO_ERROR;
+    }
+  packed = (agg_slot *) db_private_alloc (thread_p, n * sizeof (agg_slot));
+  if (packed == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  memset (packed, 0, n * sizeof (agg_slot));
+  table->packed = packed;
+  table->packed_mask = (unsigned int) (n - 1);
+  if (old != NULL)
+    {
+      for (k = 0; k < n_old; k++)
+	{
+	  if (old[k].gid1 != 0)
+	    {
+	      qdata_group_table_packed_set (table, old[k]);
+	    }
+	}
+      db_private_free (thread_p, old);
+    }
+  return NO_ERROR;
+}
+
+/*
+ * qdata_group_table_packed_put () - have qdata_group_table_packed_find () find a group
+ *   return: NO_ERROR, or an error
+ *   thread_p(in): thread
+ *   table(in): the table
+ *   budget(in): the bytes the table may take
+ *   hash(in): the hash of the bytes the group's key was looked up with
+ *   group(in): the group
+ */
+int
+qdata_group_table_packed_put (cubthread::entry *thread_p, agg_group_table *table, UINT64 budget, unsigned int hash,
+			      const agg_group *group)
+{
+  if ((table->packed == NULL
+       || (UINT64) table->n_groups * QDATA_PACKED_PER_GROUP > (UINT64) table->packed_mask + 1)
+      && qdata_group_table_packed_bytes (table) * 2 <= budget / QDATA_PACKED_DIV
+      && qdata_group_table_packed_grow (thread_p, table, budget) != NO_ERROR)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  if (table->packed != NULL)
+    {
+      const agg_slot entry = { hash, group->gid + 1 };
+
+      qdata_group_table_packed_set (table, entry);
+    }
+  return NO_ERROR;
 }
 
 static inline bool
