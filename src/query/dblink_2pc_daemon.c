@@ -67,8 +67,10 @@
 /* The most decisions delivered for the first time at once, each by a thread of its own */
 #define DBLINK_2PC_WORKER_COUNT  32
 
-/* The most rows deleted by one transaction (dblink_2pc_daemon_delete_rows ()) */
-#define DBLINK_2PC_DELETE_BATCH  64
+/* The most rows deleted by one transaction (dblink_2pc_daemon_delete_rows ()). Its commit waits for the log, up to a
+ * second with the group commit when no other commit asks for a flush, as while the server stops: the batch must be
+ * large enough for the rows delivered in that time. One row lock each, well below lock_escalation. */
+#define DBLINK_2PC_DELETE_BATCH  1024
 
 /*
  * The threads, by what they do:
@@ -450,26 +452,25 @@ dblink_2pc_daemon_recovery_with_thread (THREAD_ENTRY * thread_p)
  * return: nothing
  *
  *   thread_p(in): the cleanup daemon thread
- *   delivered(in): the rows
- *   count(in): their number
+ *   delivered(in): the rows, a list
  *
  * Note: One transaction for all of them, as its commit waits for the log. When the batch fails, each row is deleted in a
  *       transaction of its own. A row left behind is replayed by the next restart, and a participant that has ended its
  *       branch takes the decision as delivered.
  */
 static void
-dblink_2pc_daemon_delete_rows (THREAD_ENTRY * thread_p, const DBLINK_2PC_DELIVERED * delivered, int count)
+dblink_2pc_daemon_delete_rows (THREAD_ENTRY * thread_p, const DBLINK_2PC_DELIVERED * delivered)
 {
+  const DBLINK_2PC_DELIVERED *from, *to, *row;
   int tran_index, error = NO_ERROR;
-  int i, from, to;
-  bool is_batch = (count > 1);
+  bool is_batch = (delivered != NULL && delivered->next != NULL);
 
   /* P5: Crash after (6) send decision, before (7) DELETE - recovery: daemon resends decision then DELETE */
   FI_TEST (thread_p, FI_TEST_DBLINK_2PC_CRASH_BETWEEN_6_7, 0);
 
-  for (from = 0; from < count; from = to)
+  for (from = delivered; from != NULL; from = to)
     {
-      to = is_batch ? count : from + 1;
+      to = is_batch ? NULL : from->next;
 
       /* Use a regular (worker) transaction so that delete runs with normal lock/MVCC semantics. */
       tran_index = logtb_assign_tran_index (thread_p, NULL_TRANID, TRAN_ACTIVE, NULL, NULL, TRAN_LOCK_INFINITE_WAIT,
@@ -479,10 +480,9 @@ dblink_2pc_daemon_delete_rows (THREAD_ENTRY * thread_p, const DBLINK_2PC_DELIVER
 	  return;
 	}
 
-      for (i = from, error = NO_ERROR; i < to && error == NO_ERROR; i++)
+      for (row = from, error = NO_ERROR; row != to && error == NO_ERROR; row = row->next)
 	{
-	  error = dblink_global_tran_delete_row (thread_p, &delivered[i].row_oid, delivered[i].gtrid,
-						 delivered[i].bqual);
+	  error = dblink_global_tran_delete_row (thread_p, &row->row_oid, row->gtrid, row->bqual);
 	}
 
       if (error == NO_ERROR)
@@ -514,20 +514,23 @@ dblink_2pc_daemon_delete_rows (THREAD_ENTRY * thread_p, const DBLINK_2PC_DELIVER
 static void
 dblink_2pc_daemon_delete_delivered (THREAD_ENTRY * thread_p)
 {
-  DBLINK_2PC_DELIVERED batch[DBLINK_2PC_DELETE_BATCH];
-  DBLINK_2PC_DELIVERED *delivered;
+  DBLINK_2PC_DELIVERED *batch, *last, *delivered;
   int count;
 
   do
     {
-      count = 0;
       pthread_mutex_lock (&dblink_2pc_Delivered_mutex);
-      while (count < DBLINK_2PC_DELETE_BATCH && dblink_2pc_Delivered_head != NULL)
+      /* the first DBLINK_2PC_DELETE_BATCH of the list */
+      batch = dblink_2pc_Delivered_head;
+      for (count = 0, last = NULL, delivered = batch; count < DBLINK_2PC_DELETE_BATCH && delivered != NULL;
+	   count++, delivered = delivered->next)
 	{
-	  delivered = dblink_2pc_Delivered_head;
-	  dblink_2pc_Delivered_head = delivered->next;
-	  batch[count++] = *delivered;
-	  free (delivered);
+	  last = delivered;
+	}
+      if (last != NULL)
+	{
+	  dblink_2pc_Delivered_head = last->next;
+	  last->next = NULL;
 	}
       if (dblink_2pc_Delivered_head == NULL)
 	{
@@ -542,7 +545,13 @@ dblink_2pc_daemon_delete_delivered (THREAD_ENTRY * thread_p)
 
       if (count > 0)
 	{
-	  dblink_2pc_daemon_delete_rows (thread_p, batch, count);
+	  dblink_2pc_daemon_delete_rows (thread_p, batch);
+	}
+      while (batch != NULL)
+	{
+	  delivered = batch;
+	  batch = delivered->next;
+	  free (delivered);
 	}
     }
   while (count > 0);
