@@ -483,6 +483,10 @@ net_server_init (void)
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sqst_update_statistics;
 
+  req_p = &net_Requests[NET_SERVER_QST_UPDATE_NEW_INDEX_STATISTICS];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = sqst_update_new_index_statistics;
+
   req_p = &net_Requests[NET_SERVER_QST_LOG_STATS_PROGRESS];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sqst_log_stats_progress;
@@ -857,8 +861,8 @@ net_server_init (void)
   req_p->processing_function = sflashback_get_loginfo;
 
   /* PL/CSQL */
-  req_p = &net_Requests[NET_SERVER_PLCSQL_TRANSFER_FILE];
-  req_p->processing_function = splcsql_transfer_file;
+  req_p = &net_Requests[NET_SERVER_PLCSQL_COMPILE];
+  req_p->processing_function = splcsql_compile;
 
   /* memmon */
   req_p = &net_Requests[NET_SERVER_MMON_GET_SERVER_INFO];
@@ -1093,6 +1097,10 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	  _er_log_debug (ARG_FILE_LINE, "net_server_request(): request %s\n", get_net_request_name (request));
 	}
 
+#if !defined (NDEBUG)
+      thread_p->work = cubthread::entry::work_info ();
+      thread_p->work.request = get_net_request_name (request);
+#endif
       thread_p->push_resource_tracks ();
 
       if (conn->invalidate_snapshot != 0)

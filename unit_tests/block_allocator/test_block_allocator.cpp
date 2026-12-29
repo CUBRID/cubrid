@@ -18,13 +18,14 @@
 /*
  * test_block_allocator.cpp - what a failed allocation leaves behind
  *
- * Every block allocator:
- * - throws cubmem::bad_block_alloc when it cannot allocate or extend a block
- * - leaves the block as it was: no size without memory, and memory, content and size kept when an extension fails
+ * No block has a size without memory. When a block allocator cannot allocate or extend a block:
+ * - the standard and C style ones throw cubmem::bad_block_alloc and leave the block as it was: memory, content and size
+ * - the private one does not throw. It frees the block, whose size 0 is the only sign of the failure
  *
  * private_allocator: throws, so that a container never writes to a NULL buffer.
  *
- * record_descriptor: the try_ functions return ER_OUT_OF_VIRTUAL_MEMORY with the error set, and the record is not changed.
+ * record_descriptor: with any block allocator, the try_ functions return ER_OUT_OF_VIRTUAL_MEMORY with the error set, and
+ * the record can be set again. Its content is kept only if the block is.
  */
 
 #include "catch2/catch.hpp"
@@ -60,13 +61,13 @@ er_set (int severity, const char *file_name, const int line_no, int err_id, int 
 
 #if !defined (NDEBUG)
 void *
-db_private_alloc_debug (THREAD_ENTRY *, size_t size, bool, const char *, int)
+db_private_alloc_debug (THREAD_ENTRY *, size_t size, bool, const char *, int, const char *, const char *)
 {
   return size > private_limit ? NULL : malloc (size);
 }
 
 void *
-db_private_realloc_debug (THREAD_ENTRY *, void *ptr, size_t size, bool, const char *, int)
+db_private_realloc_debug (THREAD_ENTRY *, void *ptr, size_t size, bool, const char *, int, const char *, const char *)
 {
   return size > private_limit ? NULL : realloc (ptr, size);
 }
@@ -137,10 +138,9 @@ namespace cubpacking
   void unpacker::unpack_buffer_with_length (char *, const std::size_t) {}
 }
 
-static const cubmem::block_allocator *const ALLOCATORS[] =
+static const cubmem::block_allocator *const THROWING_ALLOCATORS[] =
 {
-  &cubmem::PRIVATE_BLOCK_ALLOCATOR, &cubmem::CSTYLE_BLOCK_ALLOCATOR, &cubmem::STANDARD_BLOCK_ALLOCATOR,
-  &cubmem::EXPONENTIAL_STANDARD_BLOCK_ALLOCATOR
+  &cubmem::CSTYLE_BLOCK_ALLOCATOR, &cubmem::STANDARD_BLOCK_ALLOCATOR, &cubmem::EXPONENTIAL_STANDARD_BLOCK_ALLOCATOR
 };
 
 static recdes
@@ -161,7 +161,7 @@ content (const record_descriptor &rec)
 
 TEST_CASE ("a failed first allocation leaves the block empty")
 {
-  const cubmem::block_allocator *allocator = ALLOCATORS[GENERATE (0, 1, 2, 3)];
+  const cubmem::block_allocator *allocator = THROWING_ALLOCATORS[GENERATE (0, 1, 2)];
   cubmem::extensible_block block (*allocator);
 
   REQUIRE_THROWS_AS (block.extend_to (TOO_LARGE), cubmem::bad_block_alloc);
@@ -175,7 +175,7 @@ TEST_CASE ("a failed first allocation leaves the block empty")
 
 TEST_CASE ("a failed extension keeps the block")
 {
-  const cubmem::block_allocator *allocator = ALLOCATORS[GENERATE (0, 1, 2, 3)];
+  const cubmem::block_allocator *allocator = THROWING_ALLOCATORS[GENERATE (0, 1, 2)];
   cubmem::extensible_block block (*allocator);
 
   block.extend_to (8);
@@ -192,9 +192,30 @@ TEST_CASE ("a failed extension keeps the block")
   REQUIRE (std::strcmp (block.get_ptr (), "content") == 0);
 }
 
+TEST_CASE ("a private block has no memory and no size after a failure")
+{
+  cubmem::extensible_block block (cubmem::PRIVATE_BLOCK_ALLOCATOR);
+
+  REQUIRE_NOTHROW (block.extend_to (TOO_LARGE));
+  REQUIRE (block.get_read_ptr () == NULL);
+  REQUIRE (block.get_size () == 0);
+
+  block.extend_to (8);
+  REQUIRE (block.get_ptr () != NULL);
+  REQUIRE (block.get_size () >= 8);
+
+  REQUIRE_NOTHROW (block.extend_to (TOO_LARGE));
+  REQUIRE (block.get_read_ptr () == NULL);
+  REQUIRE (block.get_size () == 0);
+
+  block.extend_to (4096);
+  REQUIRE (block.get_ptr () != NULL);
+  REQUIRE (block.get_size () >= 4096);
+}
+
 TEST_CASE ("a stack block stays on the stack when its extension fails")
 {
-  cubmem::extensible_stack_block<16> block (cubmem::PRIVATE_BLOCK_ALLOCATOR);
+  cubmem::extensible_stack_block<16> block (cubmem::STANDARD_BLOCK_ALLOCATOR);
 
   std::memcpy (block.get_ptr (), "content", 8);
   const char *ptr = block.get_ptr ();
@@ -222,7 +243,8 @@ TEST_CASE ("a container with a private allocator keeps its elements when it cann
 
 TEST_CASE ("record_descriptor::try_resize_buffer")
 {
-  record_descriptor rec;
+  const bool is_private = GENERATE (true, false);
+  record_descriptor rec (is_private ? cubmem::PRIVATE_BLOCK_ALLOCATOR : cubmem::CSTYLE_BLOCK_ALLOCATOR);
 
   er_set_count = 0;
   REQUIRE (rec.try_resize_buffer (TOO_LARGE) == ER_OUT_OF_VIRTUAL_MEMORY);
@@ -233,8 +255,17 @@ TEST_CASE ("record_descriptor::try_resize_buffer")
   std::memcpy (rec.get_data_for_modify (), "content", 7);
   rec.set_record_length (7);
   REQUIRE (rec.try_resize_buffer (TOO_LARGE) == ER_OUT_OF_VIRTUAL_MEMORY);
-  REQUIRE (content (rec) == "content");
-  REQUIRE (rec.get_recdes ().area_size == 8);
+  REQUIRE (er_set_count == 2);
+  if (is_private)
+    {
+      /* the content is lost, but the descriptor is as good as new */
+      REQUIRE (rec.try_set_recdes (make_recdes ("content")) == NO_ERROR);
+    }
+  else
+    {
+      REQUIRE (content (rec) == "content");
+      REQUIRE (rec.get_recdes ().area_size == 8);
+    }
   REQUIRE (rec.try_resize_buffer (4096) == NO_ERROR);
   REQUIRE (content (rec) == "content");
 }
@@ -262,9 +293,9 @@ TEST_CASE ("record_descriptor::try_modify_data")
   REQUIRE (rec.try_set_recdes (make_recdes ("0123456789")) == NO_ERROR);
   private_limit = 50;
   REQUIRE (rec.try_modify_data (2, 3, longer.size (), longer.data ()) == ER_OUT_OF_VIRTUAL_MEMORY);
-  REQUIRE (content (rec) == "0123456789");
   private_limit = (size_t) 1 << 30;
 
+  REQUIRE (rec.try_set_recdes (make_recdes ("0123456789")) == NO_ERROR);
   REQUIRE (rec.try_modify_data (2, 3, longer.size (), longer.data ()) == NO_ERROR);
   REQUIRE (content (rec) == "01" + longer + "56789");
   REQUIRE (rec.try_modify_data (2, longer.size (), 1, "x") == NO_ERROR);

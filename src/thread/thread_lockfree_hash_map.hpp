@@ -61,6 +61,8 @@ namespace cubthread
 
       T *freelist_claim (cubthread::entry *thread_p);
       void freelist_retire (cubthread::entry *thread_p, T *&t);
+      // free what the thread erased as soon as no reader can see it, instead of at its next erase or claim
+      void reclaim (cubthread::entry *thread_p);
 
       void start_tran (cubthread::entry *thread_p);
       void end_tran (cubthread::entry *thread_p);
@@ -255,6 +257,16 @@ namespace cubthread
   lockfree_hashmap<Key, T>::freelist_retire (cubthread::entry *thread_p, T *&t)
   {
     lockfree_hashmap_forward_func (freelist_retire, thread_p, t);
+  }
+
+  template <class Key, class T>
+  void
+  lockfree_hashmap<Key, T>::reclaim (cubthread::entry *thread_p)
+  {
+    if (!is_old_type ())
+      {
+	m_new_hash.reclaim (thread_p->get_lf_tran_index ());
+      }
   }
 
   template <class Key, class T>

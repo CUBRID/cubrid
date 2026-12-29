@@ -101,7 +101,7 @@ record_descriptor::set_recdes (const recdes &rec)
   assert (m_data_source == data_source::INVALID);
 
   // first, because it may throw
-  m_own_data.extend_to ((std::size_t) rec.length);
+  extend_own_data ((std::size_t) rec.length);
 
   m_recdes.type = rec.type;
   if (rec.length != 0)
@@ -186,7 +186,7 @@ record_descriptor::resize_buffer (std::size_t required_size)
       return;
     }
 
-  m_own_data.extend_to (required_size);
+  extend_own_data (required_size);
 
   m_recdes.data = m_own_data.get_ptr ();
   m_recdes.area_size = (int) required_size;
@@ -205,6 +205,21 @@ record_descriptor::try_resize_buffer (std::size_t required_size)
     record_buffer_bad_alloc_fi (required_size);
     resize_buffer (required_size);
   });
+}
+
+void
+record_descriptor::extend_own_data (std::size_t required_size)
+{
+  m_own_data.extend_to (required_size);
+  if (m_own_data.get_size () < required_size)
+    {
+      // PRIVATE_BLOCK_ALLOCATOR does not throw; it frees the block that it cannot extend, and the content with it
+      m_recdes.data = NULL;
+      m_recdes.area_size = 0;
+      m_recdes.length = 0;
+      m_data_source = data_source::INVALID;
+      throw cubmem::bad_block_alloc (required_size);
+    }
 }
 
 void
