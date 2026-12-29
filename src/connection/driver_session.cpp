@@ -1338,7 +1338,8 @@ namespace cubconn
 	      /* a thin command tool: the transaction table names the utility, and one that ran as DBA without a
 	       * password is taken on the word of its OS user, the server's own (SO_PEERCRED) */
 	      program_name = info.url + std::strlen (UTIL_CONNECT_URL_PREFIX);
-	      if (params.driver_header[SRV_CON_MSG_IDX_RESERVED2] == UTIL_CONNECT_TRUST_OS_USER
+	      if (BOOT_PROOF_EXEMPT_CLIENT_TYPE (params.client_type)
+		  && params.driver_header[SRV_CON_MSG_IDX_RESERVED2] == UTIL_CONNECT_TRUST_OS_USER
 		  && info.db_passwd[0] == '\0' && params.peer_near)
 		{
 		  /* from another host: only from this host's address or an HA node's, as the admission by
