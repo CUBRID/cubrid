@@ -368,6 +368,7 @@ static int rem_class_from_index (OID * oid, BTID * index, HFID * heap);
 static int check_fk_validity (MOP classop, SM_CLASS * class_, SM_ATTRIBUTE ** key_attrs, const int *asc_desc,
 			      OID * pk_cls_oid, BTID * pk_btid, char *fk_name);
 static int update_foreign_key_ref (MOP ref_clsop, SM_FOREIGN_KEY_INFO * fk_info);
+static int register_self_fk_of_partitions (MOP ref_op, MOP root_op, MOP * partitions);
 static int allocate_unique_constraint (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con,
 				       DB_OBJLIST * subclasses, SM_TEMPLATE * template_);
 static int allocate_foreign_key (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con, DB_OBJLIST * subclasses);
@@ -11462,6 +11463,168 @@ allocate_unique_constraint (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT 
 }
 
 /*
+ * sm_register_partition_self_fk () - Make the primary key of a partitioned class and of each of its partitions list
+ *				      every foreign key of these classes which references the partitioned class
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   root_op(in): partitioned class
+ *
+ * Note: The server looks for the children of a deleted row only through the list of the class (partition) which has
+ *	 the row, while a child may be in any partition. allocate_foreign_key () does not register these foreign keys, so
+ *	 every statement which adds a partition or a foreign key must call this after all the classes are installed.
+ */
+int
+sm_register_partition_self_fk (MOP root_op)
+{
+  int error = NO_ERROR;
+  int partition_type = DB_NOT_PARTITIONED_CLASS;
+  int save;
+  MOP *partitions = NULL;
+  SM_CLASS *root_class;
+  SM_CLASS_CONSTRAINT *con;
+  int i;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  error = au_fetch_class_force (root_op, &root_class, AU_FETCH_READ);
+  if (error != NO_ERROR || root_class->partition == NULL)
+    {
+      goto end;
+    }
+
+  /* partitions inherit all their foreign keys */
+  for (con = root_class->constraints; con != NULL; con = con->next)
+    {
+      if (con->type == SM_CONSTRAINT_FOREIGN_KEY && OID_EQ (&con->fk_info->ref_class_oid, ws_oid (root_op)))
+	{
+	  break;
+	}
+    }
+  if (con == NULL)
+    {
+      goto end;
+    }
+
+  error = sm_partitioned_class_type (root_op, &partition_type, NULL, &partitions);
+  if (error != NO_ERROR || partition_type != DB_PARTITIONED_CLASS)
+    {
+      goto end;
+    }
+
+  error = register_self_fk_of_partitions (root_op, root_op, partitions);
+  for (i = 0; error == NO_ERROR && partitions[i] != NULL; i++)
+    {
+      error = register_self_fk_of_partitions (partitions[i], root_op, partitions);
+    }
+
+end:
+  if (partitions != NULL)
+    {
+      free_and_init (partitions);
+    }
+  AU_RESTORE (save);
+
+  return error;
+}
+
+/*
+ * register_self_fk_of_partitions () - Add the missing foreign keys to the list of one class
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   ref_op(in): class to update, the partitioned class or one of its partitions
+ *   root_op(in): partitioned class
+ *   partitions(in): partitions of root_op, NULL terminated
+ */
+static int
+register_self_fk_of_partitions (MOP ref_op, MOP root_op, MOP * partitions)
+{
+  SM_TEMPLATE *template_;
+  SM_CLASS *ref_class, *class_;
+  SM_CLASS_CONSTRAINT *pk, *con;
+  SM_FOREIGN_KEY_INFO *fk_ref, fk_info;
+  MOP op = root_op;
+  bool is_changed = false;
+  int error = NO_ERROR;
+  int i = 0;
+
+  template_ = smt_edit_class_mop (ref_op, AU_ALTER);
+  if (template_ == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  error = au_fetch_class_force (ref_op, &ref_class, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  pk = classobj_find_class_primary_key (ref_class);
+
+  for (; pk != NULL && op != NULL; op = partitions[i++])
+    {
+      error = au_fetch_class_force (op, &class_, AU_FETCH_READ);
+      if (error != NO_ERROR)
+	{
+	  goto error_exit;
+	}
+
+      for (con = class_->constraints; con != NULL; con = con->next)
+	{
+	  if (con->type != SM_CONSTRAINT_FOREIGN_KEY || !OID_EQ (&con->fk_info->ref_class_oid, ws_oid (root_op)))
+	    {
+	      continue;
+	    }
+
+	  fk_info = *con->fk_info;
+	  fk_info.self_oid = *ws_oid (op);
+	  fk_info.self_btid = con->index_btid;
+
+	  /* foreign keys which share an index differ only in the name */
+	  for (fk_ref = pk->fk_info; fk_ref != NULL; fk_ref = fk_ref->next)
+	    {
+	      if (OID_EQ (&fk_ref->self_oid, &fk_info.self_oid)
+		  && BTID_IS_EQUAL (&fk_ref->self_btid, &fk_info.self_btid)
+		  && SM_COMPARE_NAMES (fk_ref->name, fk_info.name) == 0)
+		{
+		  break;
+		}
+	    }
+	  if (fk_ref != NULL)
+	    {
+	      continue;
+	    }
+
+	  error = classobj_put_foreign_key_ref (&template_->properties, &fk_info);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+	  is_changed = true;
+	}
+    }
+
+  if (!is_changed)
+    {
+      smt_quit (template_);
+      return NO_ERROR;
+    }
+
+  /* it frees the template unless it fails */
+  error = sm_update_class (template_, NULL);
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  return NO_ERROR;
+
+error_exit:
+  smt_quit (template_);
+
+  return error;
+}
+
+/*
  * allocate_foreign_key() - Allocate index for foreign key
  *   return: NO_ERROR on success, non-zero for ERROR
  *   classop(in): class object
@@ -11515,6 +11678,13 @@ allocate_foreign_key (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con,
   con->fk_info->self_btid = con->index_btid;
 
   ref_clsop = ws_mop (&(con->fk_info->ref_class_oid), NULL);
+
+  if (class_->partition != NULL && class_->inheritance != NULL && class_->inheritance->op == ref_clsop)
+    {
+      /* The partitioned class and its partitions are being changed now; sm_register_partition_self_fk () registers the
+       * foreign key when all of them are installed. */
+      return NO_ERROR;
+    }
 
   if (classop == ref_clsop)
     {

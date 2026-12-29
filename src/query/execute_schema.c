@@ -1507,6 +1507,17 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
    * "add_col_not_null_no_default_behavior" to "cubrid". The parameter is true by default. */
   if (alter_code == PT_ADD_ATTR_MTHD)
     {
+      /* a foreign key added to a partitioned class may reference the class itself */
+      error = sm_register_partition_self_fk (vclass);
+      if (error != NO_ERROR)
+	{
+	  if (error != ER_LK_UNILATERALLY_ABORTED)
+	    {
+	      tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
+	    }
+	  return error;
+	}
+
       error = do_update_new_notnull_cols_without_default (parser, alter, vclass);
       if (error != NO_ERROR)
 	{
@@ -7517,6 +7528,10 @@ do_alter_partitioning_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITI
     case PT_REORG_PARTITION:
     case PT_ADD_HASHPARTITION:
       error = do_create_partition_constraints (parser, alter, pinfo);
+      if (error == NO_ERROR)
+	{
+	  error = sm_register_partition_self_fk (pinfo->root_op);
+	}
       break;
     default:
       break;
@@ -11842,6 +11857,10 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
       info.root_op = class_obj;
 
       error = do_create_partition (parser, node, &info);
+      if (error == NO_ERROR)
+	{
+	  error = sm_register_partition_self_fk (class_obj);
+	}
       if (error != NO_ERROR)
 	{
 	  if (error == ER_LK_UNILATERALLY_ABORTED)
