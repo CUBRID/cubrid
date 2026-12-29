@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -73,7 +72,7 @@ typedef void (*BIND_WRITE_FN) (BIND_LINE * line, const BIND_HEADER * header, cha
 			       INTL_CODESET charset);
 
 static void bind_line_flush (BIND_LINE * line);
-static void bind_line_printf (BIND_LINE * line, const char *fmt, ...);
+static void bind_line_printf (BIND_LINE * line, const char *fmt, ...) __attribute__ ((format (printf, 2, 3)));
 static void bind_line_append (BIND_LINE * line, const char *p, int n);
 static void bind_value_write (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value,
 			      INTL_CODESET charset);
@@ -105,6 +104,10 @@ static void bind_write_object (BIND_LINE * line, const BIND_HEADER * header, cha
 			       INTL_CODESET charset);
 static void bind_write_lob (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value,
 			    INTL_CODESET charset);
+static void bind_write_internal_lob (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value,
+				     INTL_CODESET charset);
+static void bind_write_internal_lob_upload (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value,
+					    INTL_CODESET charset);
 
 /* one entry per CCI_U_TYPE, in enum order. A type without a writer is logged as NULL. */
 /* *INDENT-OFF* */
@@ -142,8 +145,8 @@ static const struct
   {"RESULTSET", NULL},			/* CCI_U_TYPE_RESULTSET */
   {"BIGINT", bind_write_bigint},	/* CCI_U_TYPE_BIGINT */
   {"DATETIME", bind_write_datetime},	/* CCI_U_TYPE_DATETIME */
-  {"BLOB", bind_write_lob},		/* CCI_U_TYPE_BLOB */
-  {"CLOB", bind_write_lob},		/* CCI_U_TYPE_CLOB */
+  {"BLOB", bind_write_internal_lob},	/* CCI_U_TYPE_BLOB */
+  {"CLOB", bind_write_internal_lob},	/* CCI_U_TYPE_CLOB */
   {"ENUM", bind_write_string},		/* CCI_U_TYPE_ENUM */
   {"USHORT", bind_write_short},		/* CCI_U_TYPE_USHORT */
   {"UINT", bind_write_int},		/* CCI_U_TYPE_UINT */
@@ -154,6 +157,10 @@ static const struct
   {"DATETIMELTZ", NULL},		/* CCI_U_TYPE_DATETIMELTZ */
   {"TIMETZ", NULL},			/* CCI_U_TYPE_TIMETZ */
   {"JSON", bind_write_string},		/* CCI_U_TYPE_JSON */
+  {"BFILE", bind_write_lob},		/* CCI_U_TYPE_BFILE */
+  {"CFILE", bind_write_lob},		/* CCI_U_TYPE_CFILE */
+  {"BLOB_UPLOAD", bind_write_internal_lob_upload},	/* CCI_U_TYPE_INTERNAL_BLOB_UPLOAD */
+  {"CLOB_UPLOAD", bind_write_internal_lob_upload},	/* CCI_U_TYPE_INTERNAL_CLOB_UPLOAD */
 };
 /* *INDENT-ON* */
 
@@ -470,20 +477,39 @@ bind_write_lob (BIND_LINE * line, const BIND_HEADER * header, char type, void *n
   DB_VALUE db_val;
   DB_ELO *db_elo;
 
-  net_arg_get_lob_value (&db_val, net_value);
+  net_arg_get_lobfile_value (&db_val, net_value);
   db_elo = db_get_elo (&db_val);
   /* format the value apart from the header so the length limit applies to the value alone */
   BIND_PRINT_HEADER (line, header);
   if (db_elo)
     {
-      bind_line_printf (line, "%s|%lld|%s|%s|%d", (type == CCI_U_TYPE_BLOB) ? "BLOB" : "CLOB", db_elo->size,
-			db_elo->locator, db_elo->meta_data, db_elo->type);
+      bind_line_printf (line, "%s|%lld|%s|%s|%d", (type == CCI_U_TYPE_BFILE) ? "BFILE" : "CFILE",
+			(long long) db_elo->size, db_elo->locator, db_elo->meta_data, db_elo->type);
     }
   else
     {
       bind_line_printf (line, "%s", "invalid LOB");
     }
   db_value_clear (&db_val);
+}
+
+/* a BLOB/CLOB bound by its content: the SQL log keeps no LOB value (broker_log_converter replays it as NULL) */
+static void
+bind_write_internal_lob (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value, INTL_CODESET charset)
+{
+  char *str_val;
+  int val_size;
+
+  /* a NUL follows the content and is counted in val_size */
+  net_arg_get_str (&str_val, &val_size, net_value);
+  BIND_PRINT (line, header, "<LOB of %d bytes>", val_size - 1);
+}
+
+static void
+bind_write_internal_lob_upload (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value,
+				INTL_CODESET charset)
+{
+  BIND_PRINT (line, header, "%s", "<streamed LOB>");
 }
 
 void

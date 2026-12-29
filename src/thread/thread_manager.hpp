@@ -40,6 +40,7 @@
 
 // other module includes
 #include "count_registry.hpp"
+#include "porting_inline.hpp"
 #include "base_flag.hpp"
 
 #include <type_traits>
@@ -348,7 +349,18 @@ namespace cubthread
   entry *get_main_entry (void);
 
   // get current thread's entry
-  entry &get_entry (void);
+  extern THREAD_LOCAL_TRIVIAL entry *tl_Entry_p;
+
+  inline entry &
+  get_entry (void)
+  {
+    // shouldn't be called
+    // todo: add thread_p to error manager; or something
+    // er_print_callstack (ARG_FILE_LINE, "warning: manager::get_entry is called");
+    // todo
+    assert (tl_Entry_p != NULL);
+    return *tl_Entry_p;
+  }
   void set_thread_local_entry (entry &tl_entry);      // for unit test easy mock-ups
   void clear_thread_local_entry (void);               // for unit test easy mock-ups
 
@@ -632,57 +644,5 @@ thread_clear_all_holder_anchor (void)
   cubthread::get_entry ().m_holder_anchor = NULL;
   return cubthread::get_manager ()->clear_all_holder_anchor ();
 }
-
-#if defined (SERVER_MODE)
-inline cubthread::concurrency_slot_pool *
-thread_concurrency_slot_release (cubthread::entry *thread_p)
-{
-  cubthread::concurrency_slot_pool *holder = nullptr;
-
-  if (thread_p == NULL)
-    {
-      thread_p = thread_get_thread_entry_info ();
-    }
-
-  thread_p->lock ();
-  if (!thread_p->m_slot)
-    {
-      thread_p->unlock ();
-      return nullptr;
-    }
-
-  std::unique_ptr<cubthread::concurrency_slot> slot = std::move (thread_p->m_slot);
-  thread_p->m_slot = nullptr;
-  thread_p->unlock ();
-
-  holder = slot->get_holder_pool ();
-  assert (holder);
-
-  slot->return_to_pool (std::move (slot));
-  return holder;
-}
-
-inline void
-thread_concurrency_slot_acquire (cubthread::entry *thread_p, cubthread::concurrency_slot_pool *holder)
-{
-  if (thread_p == NULL)
-    {
-      thread_p = thread_get_thread_entry_info ();
-    }
-
-  if (holder)
-    {
-      thread_p->lock ();
-      cubthread::entry::status old_status = thread_p->m_status;
-      thread_p->m_status = cubthread::entry::status::TS_WAIT;
-
-      holder->acquire_slot (thread_p);
-
-      thread_p->m_status = old_status;
-      thread_p->stop_wait_clock ();
-      thread_p->unlock ();
-    }
-}
-#endif
 
 #endif  // _THREAD_MANAGER_HPP_

@@ -18,6 +18,9 @@
 
 #include "resource_tracker.hpp"
 #include "critical_section_tracker.hpp"
+#include "error_manager.h"
+
+#include <cstdio>
 
 using test_restrack = cubbase::resource_tracker<unsigned>;
 const std::size_t DEFAULT_MAX_ITEMS = 8;
@@ -28,25 +31,44 @@ const char *DEFAULT_RES_NAME = "res";
 #define DEFAULT_DISABLED_CT_ARGS DEFAULT_TRACK_NAME, false, DEFAULT_MAX_ITEMS, DEFAULT_RES_NAME, 1
 #define ARG_FILE_LINE __FILE__, __LINE__
 
-static void check_has_error (void)
+// failed checks; main () fails the run when it is not zero (assert alone is compiled out of release builds)
+static int Failed_checks = 0;
+
+static void
+check_error (bool expect_error, int line)
 {
-  assert (cubbase::restrack_pop_error ());
+  if (cubbase::restrack_pop_error () != expect_error)
+    {
+      ++Failed_checks;
+      std::printf ("FAILED: line %d expected %s\n", line, expect_error ? "a tracker error" : "no tracker error");
+    }
 }
 
-static void check_no_error (void)
-{
-  assert (!cubbase::restrack_pop_error ());
-}
+#define check_has_error() check_error (true, __LINE__)
+#define check_no_error() check_error (false, __LINE__)
 
 static void test_push_pop (void);
 static void test_leaks (void);
 static void test_amount (void);
 static void test_abort (void);
 static void test_csect (void);
+static void test_origin (void);
 
 int
 main (int, char **)
 {
+#if defined (NDEBUG)
+  // restrack_assert () does nothing in release builds, so the tracker reports no misuse to check
+  std::printf ("SKIPPED: resource tracker checks need a debug build\n");
+  return 77;  // SKIP_RETURN_CODE in CMakeLists.txt
+#endif // NDEBUG
+
+  // the tracker reports leaks and misuse through the error log
+  if (er_init ("./test_resource_tracker_log", ER_NEVER_EXIT) != NO_ERROR)
+    {
+      std::printf ("FAILED: er_init ()\n");
+      return 1;
+    }
   cubbase::restrack_set_suppress_assert (true);
 
   test_push_pop ();
@@ -54,6 +76,16 @@ main (int, char **)
   test_amount ();
   test_abort ();
   test_csect ();
+  test_origin ();
+
+  er_final (ER_ALL_FINAL);
+
+  if (Failed_checks != 0)
+    {
+      std::printf ("FAILED: %d check(s)\n", Failed_checks);
+      return 1;
+    }
+  return 0;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -393,4 +425,52 @@ test_csect (void)
     cst.stop ();
   }
   check_has_error ();
+}
+
+// where a resource was taken and what for
+void
+test_origin (void)
+{
+  const cubbase::resource_origin origin (ARG_FILE_LINE, __func__, "a purpose");
+
+  // a moved resource is the same resource under another name
+  {
+    test_restrack rt (DEFAULT_CT_ARGS);
+    rt.push_track ();
+    rt.increment (origin, 16, "kind", 0);
+    rt.move (0, 1, origin, 32);
+    rt.decrement (1);
+    rt.pop_track ();
+  }
+  check_no_error ();
+  // the old name is gone
+  {
+    test_restrack rt (DEFAULT_CT_ARGS);
+    rt.push_track ();
+    rt.increment (origin, 16, "kind", 0);
+    rt.move (0, 1, origin, 32);
+    rt.decrement (0);
+    rt.decrement (1);
+    rt.pop_track ();
+  }
+  check_has_error ();
+  // moving what is not tracked
+  {
+    test_restrack rt (DEFAULT_CT_ARGS);
+    rt.push_track ();
+    rt.move (0, 1, origin, 32);
+    rt.pop_track ();
+  }
+  check_has_error ();
+#if !defined (NDEBUG)
+  // the first caller counts while it lives
+  {
+    cubbase::restrack_caller outer (__FILE__, 1, __func__, "outer");
+    cubbase::restrack_caller inner (__FILE__, 2, __func__, "inner");
+    cubbase::restrack_set_error (cubbase::restrack_caller::get ().m_line != 1);
+  }
+  check_no_error ();
+  cubbase::restrack_set_error (cubbase::restrack_caller::get ().m_line != 0);
+  check_no_error ();
+#endif // !NDEBUG
 }

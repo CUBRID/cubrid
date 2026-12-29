@@ -1,0 +1,448 @@
+# Writes the pin table on the tc-pin branch: for each engine commit of develop and feature/**,
+# the testcase commits that test it, in <engine branch>/<VERSION>.tsv with the newest line on top.
+# Before it writes the line of an engine commit, it squashes the TC PR of that commit's engine PR (tc/pr-<N>)
+# in cubrid-testcases and cubrid-testcases-private-ex, so the line holds the TC change.
+# The squash body is the text between the squash-message marks in the TC PR's body, or else the JIRA link and the
+# commits' messages.
+# People do not merge such a TC PR: the TC develop rulesets require its commit status "tc-sync-bot: merge-guard",
+# which this workflow sets to "Do not merge by hand" on every TC PR from tc/pr-<N> and on any PR with the same commit,
+# and to "OK to merge." on the rest.
+name: TC Pin
+
+on:
+  push:
+    branches: [develop, 'feature/**']
+  # Off the hour, where scheduled runs queue longest.
+  schedule:
+    - cron: '2-59/5 * * * *'
+
+permissions: {}
+
+# A schedule run's ref is develop.
+concurrency:
+  group: tc-pin-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      ENGINE: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      CTX: 'tc-sync-bot: merge-guard'
+      HELPERS: |
+        BOT='^cubrid-tc-sync-bot(\[bot\])?$'
+        mark() {
+          GH_TOKEN=$TC_W gh api "repos/CUBRID/$1/statuses/$2" -f state="$3" -f context="$CTX" \
+            -f description="$4" -f target_url="$RUN_URL" --silent
+        }
+        # One text for both steps: the mark step writes the status again when its text differs.
+        hold() { echo "Do not merge by hand. The bot merges this PR after $ENGINE#$1 merges."; }
+        closer() {
+          GH_TOKEN=$TC_W gh api graphql -F owner=CUBRID -F name="$1" -F n="$2" -f query='
+            query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $n) {
+              timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) { nodes { ... on ClosedEvent { actor { login } } } } } } }' \
+            --jq '.data.repository.pullRequest.timelineItems.nodes[0].actor.login // ""'
+        }
+        # reopen <repo> <PR> <head branch> <head sha>: restores the head branch first when it is gone.
+        reopen() {
+          if ! GH_TOKEN=$TC_W gh api "repos/CUBRID/$1/git/ref/heads/$3" --silent 2> /dev/null; then
+            GH_TOKEN=$TC_W gh api "repos/CUBRID/$1/git/refs" -f ref="refs/heads/$3" -f sha="$4" --silent
+          fi
+          GH_TOKEN=$TC_W gh pr reopen "$2" --repo "CUBRID/$1" --comment "The bot reopened this PR: only the bot merges or closes a TC PR from \`$3\`.
+        The bot merges this PR after $ENGINE#${3#tc/pr-} merges, or closes it if it has no change. To drop a TC change, delete it from \`$3\`.
+        $RUN_URL"
+          echo "::notice::Reopened CUBRID/$1#$2"
+        }
+    steps:
+      - name: GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TC_APP_ID }}
+          private-key: ${{ secrets.TC_APP_PRIVATE_KEY }}
+          owner: CUBRID
+          repositories: cubrid-testcases,cubrid-testcases-private-ex,cubrid-testcases-private
+          permission-contents: read
+          permission-pull-requests: read
+
+      - name: GitHub App token for the TC PRs
+        id: app-token-tc-pr
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TC_APP_ID }}
+          private-key: ${{ secrets.TC_APP_PRIVATE_KEY }}
+          owner: CUBRID
+          repositories: cubrid-testcases,cubrid-testcases-private-ex
+          permission-contents: write
+          permission-pull-requests: write
+          permission-statuses: write
+
+      - name: Merge the TC PRs and write the pin table
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TC_TOKEN: ${{ steps.app-token.outputs.token }}
+          TC_W: ${{ steps.app-token-tc-pr.outputs.token }}
+          BRANCH: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          set -euo pipefail
+          eval "$HELPERS"
+          tcs=(cubrid-testcases cubrid-testcases-private-ex cubrid-testcases-private)
+          url() { echo "${GITHUB_SERVER_URL/#https:\/\//https://x-access-token:$1@}/$2.git"; }
+          heads() { git ls-remote --heads "$1" > "$RUNNER_TEMP/$2.heads"; }
+          has() { awk -v r="refs/heads/$2" '$2 == r {f = 1} END {exit !f}' "$RUNNER_TEMP/$1.heads"; }
+          tc_branch() { if has "$1" "$2"; then echo "$2"; else echo develop; fi; }
+          tc_tip() { awk -v r="refs/heads/$(tc_branch "$1" "$2")" '$2 == r {print $1}' "$RUNNER_TEMP/$1.heads"; }
+          top() { sed -n '2s/\t.*//p' "$1"; }
+          # set_top <file> <state> <tc> <tc> <tc>
+          set_top() {
+            awk -F '\t' -v OFS='\t' -v s="$2" -v a="$3" -v b="$4" -v c="$5" \
+              'NR == 2 {$5 = a; $6 = b; $7 = c; $8 = s} {print}' "$1" > "$1.new"
+            mv "$1.new" "$1"
+          }
+          eurl=$(url "$GH_TOKEN" "$ENGINE")
+          eng=$RUNNER_TEMP/engine pin=$RUNNER_TEMP/pin
+
+          # stopped <repo> <engine branch> <engine PR> <TC PR url> <TC base> <head sha> <conflict, base or error> [error]:
+          # tells the engine PR's author once per head and kind.
+          stopped() {
+            local key="<!-- tc-pin stopped $1 $6 $7 -->" bodies who why
+            bodies=$(gh api --paginate "repos/$ENGINE/issues/$3/comments" --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+            if grep -qF "$key" <<< "$bodies"; then return 0; fi
+            who=$(gh api "repos/$ENGINE/pulls/$3" --jq .user.login)
+            case $7 in
+              conflict)
+                why="it conflicts with \`$5\` of CUBRID/$1.
+
+          The pin table of \`$2\` stops before this PR's commit until the TC PR merges.
+          Merge \`$5\` of CUBRID/$1 into \`tc/pr-$3\`, resolve the conflict, and push: the bot tries again every 5 minutes.
+          To drop a TC change, delete it from \`tc/pr-$3\`." ;;
+              base)
+                why="it is onto \`$5\` of CUBRID/$1, but this PR is onto \`$2\`.
+
+          The pin table of \`$2\` stops before this PR's commit until the TC PR merges.
+          Create \`$2\` in CUBRID/$1 if it is missing, and change the TC PR's base to it: the bot tries again every 5 minutes.
+          To drop a TC change, delete it from \`tc/pr-$3\`." ;;
+              *)
+                why="${8%%$'\n'*}
+
+          The pin table of \`$2\` stops before this PR's commit until the TC PR merges.
+          This is not a conflict, and \`tc/pr-$3\` needs no change for it: the bot tries again every 5 minutes.
+          The failed TC Pin run shows the error to the CI maintainers." ;;
+            esac
+            gh pr comment "$3" --repo "$ENGINE" --body "$key
+          @$who The bot could not merge the TC PR $4 after this PR merged: $why
+          Do not merge or close the TC PR by hand.
+          $RUN_URL" || echo "::warning::Could not comment on $ENGINE#$3"
+          }
+
+          # land <engine branch> <engine PR> <engine commit>: merges the engine PR's TC PR in each TC repository, or closes
+          # it when it has no change. Sets stop when one cannot merge: the table of the branch then stops before this engine
+          # commit.
+          # Call it outside a condition, so that a failed read ends the run instead of reading as "no TC PR".
+          land() {
+            local b=$1 n=$2 x=$3 i r line pr state base sha draft files url err conflict by msgs key kind who body t
+            for i in "${!tcs[@]}"; do
+              r=${tcs[i]}
+              [ "$r" != cubrid-testcases-private ] || continue
+              line=$(GH_TOKEN=$TC_TOKEN gh pr list --repo "CUBRID/$r" --head "tc/pr-$n" --state all \
+                --json number,state,baseRefName,headRefOid,isDraft,changedFiles,url,isCrossRepository \
+                --jq '[.[] | select(.isCrossRepository | not)] | max_by(.number) // empty
+                      | [.number, .state, .baseRefName, .headRefOid, .isDraft, .changedFiles, .url] | @tsv')
+              [ -n "$line" ] || continue
+              IFS=$'\t' read -r pr state base sha draft files url <<< "$line"
+              if [ "$state" = CLOSED ] && [ "$files" != 0 ]; then
+                by=$(closer "$r" "$pr")
+                if [[ ! $by =~ $BOT ]]; then
+                  reopen "$r" "$pr" "tc/pr-$n" "$sha"
+                  state=OPEN
+                else
+                  echo "::warning::$url has a change, but the bot closed it, so the bot leaves it closed"
+                fi
+              fi
+              [ "$state" = OPEN ] || continue
+              # The Gate judged the base before the engine PR merged, but the base can change after that.
+              if [ "$base" != "$b" ] && [ "$files" != 0 ]; then
+                echo "::warning::$url is onto $base, not $b, so the bot does not merge it"
+                stop=1
+                stopped "$r" "$b" "$n" "$url" "$base" "$sha" base
+                continue
+              fi
+              if [ "$files" = 0 ]; then
+                GH_TOKEN=$TC_W gh pr close "$pr" --repo "CUBRID/$r" \
+                  --comment "$ENGINE#$n merged, and this PR has no change. The bot closes it." ||
+                  echo "::warning::Could not close $url"
+                GH_TOKEN=$TC_W gh api -X DELETE "repos/CUBRID/$r/git/refs/heads/tc/pr-$n" --silent ||
+                  echo "::warning::Could not delete tc/pr-$n of CUBRID/$r"
+                continue
+              fi
+              # The squash body: the text between the squash-message lines in the TC PR's body, without HTML comments and
+              # the white space around it, as TC Branch Sync puts a form there in a comment. A mark line may have spaces
+              # around the mark, as people add the marks by hand. Without text, or with a placeholder of the form left, the
+              # JIRA link of the engine PR's issue key (the form has it on top) unless the messages start with it, then the
+              # shape GitHub writes by default in the TC repositories (the commits' messages), without merge commits. The
+              # engine PR's author is added as co-author with the name and email of the engine commit, which GitHub
+              # squashes as the PR's author with the commit email the author chose.
+              # A body edited on the web has CRLF line ends.
+              t=$(gh api "repos/$ENGINE/pulls/$n" --jq '(.title | capture("^\\[(?<k>[A-Z]+-[0-9]+)\\]").k) // "", .user.type')
+              { read -r key; read -r kind || :; } <<< "$t"
+              who=
+              if [ "$kind" = User ]; then who=$(git -C "$eng" show -s --format='Co-authored-by: %an <%ae>' "$x"); fi
+              msgs=$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json body --jq '.body | gsub("\r"; "")
+                | [capture("(^|\n)[ \t]*<!-- squash-message -->[ \t]*\n(?<m>[\\s\\S]*?)\n[ \t]*<!-- /squash-message -->[ \t]*(\n|$)")][0].m
+                  // "" | gsub("<!--[\\s\\S]*?-->"; "") | gsub("^\\s+|\\s+$"; "")')
+              # The placeholders are text of the form in tc-branch-sync.yml: change them together.
+              if [[ $msgs == *'(What the engine change does'* || $msgs == *'`path`:'* || $msgs == *CBRD-XXXXX* ]]; then
+                echo "::notice::$url still has a placeholder of the squash-message form, so the bot ignores the text there"
+                msgs=
+              fi
+              if [[ ! $msgs =~ [^[:space:]] ]]; then
+                msgs=$(GH_TOKEN=$TC_TOKEN gh api --paginate "repos/CUBRID/$r/pulls/$pr/commits?per_page=100" \
+                  --jq '[.[] | select(.parents | length == 1) | .commit.message]
+                        | if length == 1 then .[0] else map("* " + .) | join("\n\n") end')
+                if [ -n "$key" ] && [[ ! $msgs =~ ^https?://jira\.cubrid\.org/browse/$key([^0-9]|$) ]]; then
+                  msgs=$(printf 'https://jira.cubrid.org/browse/%s\n\n%s' "$key" "$msgs")
+                fi
+              fi
+              body=$(printf '%s\n' "$msgs" "" "$who" | sed '/./,$!d')
+              conflict=''
+              if [ "$draft" = true ] && ! err=$(GH_TOKEN=$TC_W gh pr ready "$pr" --repo "CUBRID/$r" 2>&1); then
+                err=${err:-Could not mark it ready for review.}
+              else
+                err=''
+              fi
+              if [ -z "$err" ]; then
+                # A known conflict skips the merge, so "OK to merge." does not flash on it every run.
+                if [ "$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json mergeable --jq .mergeable)" = CONFLICTING ]; then
+                  conflict=1
+                else
+                  mark "$r" "$sha" success 'OK to merge.'
+                  # The ruleset may not see the new status at once, and GitHub may still be computing mergeability.
+                  for t in 1 2 0; do
+                    if err=$(GH_TOKEN=$TC_W gh pr merge "$pr" --repo "CUBRID/$r" --squash --match-head-commit "$sha" --body "$body" 2>&1) ||
+                       [ "$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json state --jq .state)" = MERGED ]; then
+                      err=
+                      break
+                    fi
+                    sleep $((t * 10))
+                  done
+                  if [ -n "$err" ] &&
+                     [ "$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json mergeable --jq .mergeable)" = CONFLICTING ]; then
+                    conflict=1
+                  fi
+                fi
+              fi
+              if [ -n "$err$conflict" ]; then
+                mark "$r" "$sha" failure "$(hold "$n")"
+                stop=1
+                if [ -n "$conflict" ]; then
+                  echo "::warning::Could not merge $url: it conflicts with $base"
+                  stopped "$r" "$b" "$n" "$url" "$base" "$sha" conflict
+                else
+                  # Not something the author can fix: the run fails so that it shows, and the next run tries again.
+                  echo "::error::Could not merge $url: ${err//$'\n'/ }"
+                  failed=1
+                  stopped "$r" "$b" "$n" "$url" "$base" "$sha" error "$err"
+                fi
+                continue
+              fi
+              landed[$r]=$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json mergeCommit --jq .mergeCommit.oid)
+              echo "::notice::Merged $url as ${landed[$r]}"
+              GH_TOKEN=$TC_W gh api -X DELETE "repos/CUBRID/$r/git/refs/heads/tc/pr-$n" --silent ||
+                echo "::warning::Could not delete tc/pr-$n of CUBRID/$r"
+              tips[i]=$(GH_TOKEN=$TC_TOKEN gh api "repos/CUBRID/$r/git/ref/heads/$base" --jq .object.sha)
+            done
+          }
+
+          pin_branch() {
+            local b=$1 x p v f pf pr prs at parents who age i sq stop tips=() was=() frozen=()
+            local -A landed=()
+            git -C "$eng" fetch -q --filter=tree:0 --no-tags origin "+refs/heads/$b:refs/heads/$b"
+            for i in "${!tcs[@]}"; do tips[i]=$(tc_tip "${tcs[i]}" "$b"); done
+            for f in "$pin/$b"/*.tsv; do [ -f "$f" ] && [ -n "$(top "$f")" ] && was+=("$(top "$f")"); done
+            git -C "$eng" rev-list --first-parent -n 1000 "$b" > "$RUNNER_TEMP/fp"
+            # Engine commits after the newest line.
+            if ! awk 'NR == FNR {t[$1]; next} $1 in t {f = 1; exit} {print} END {exit !f}' \
+                <(printf '%s\n' "${was[@]}") "$RUNNER_TEMP/fp" > "$RUNNER_TEMP/new"; then
+              [ ${#was[@]} -eq 0 ] || echo "::warning::$b: no table's newest line is on its history, so it starts again at its tip"
+              head -1 "$RUNNER_TEMP/fp" > "$RUNNER_TEMP/new"
+            fi
+            for x in $(tac "$RUNNER_TEMP/new"); do
+              p=$(git -C "$eng" rev-parse "$x^")
+              v=$(git -C "$eng" show "$x:VERSION")
+              f=$pin/$b/$v.tsv
+              # The schedule reads only the branches that have a table: without this file it would not come back to a commit
+              # that the table stops before.
+              mkdir -p "${f%/*}"
+              [ -f "$f" ] || printf 'engine\tpr\tbuild\tmerged\t%s\t%s\t%s\tstate\n' "${tcs[@]}" > "$f"
+              # Just after a merge, GitHub can answer without the PR. A "-" would then stay in the table and the TC PR would
+              # never merge, so a commit shaped like a squash (by GitHub, one parent) gets no line until its PR shows.
+              # On feature/** an edit on the web has that shape and no PR, so "-" is written after an hour there.
+              IFS='|' read -r at parents who <<< "$(git -C "$eng" show -s --format='%ct|%P|%cn' "$x")"
+              while :; do
+                prs=$(gh api "repos/$ENGINE/commits/$x/pulls" \
+                  --jq '[.[] | {number, state, merged_at, merge_commit_sha, base: .base.ref}]') || {
+                  echo "::error::$b: the table stops before $x: the lookup of its PR failed. The next run asks again."
+                  failed=1
+                  return 0
+                }
+                # A branch made from develop starts at a develop PR's commit: that PR's TC PR belongs to develop.
+                # The branch name reaches jq through the environment, because git allows a quote in it.
+                pr=$(B=$b X=$x jq -r '[.[] | select(.merge_commit_sha == env.X)]
+                  | if . == [] then "" else [.[] | select(.base == env.B) | .number][0] // "-" end' <<< "$prs")
+                if [ -n "$pr" ]; then break; fi
+                if [ "$who" != GitHub ] || [[ $parents == *' '* ]]; then pr=-; break; fi
+                age=$(($(date +%s) - at))
+                echo "$b: no PR for $x ${age}s after its commit. GitHub answered: $prs"
+                # The schedule run covers every branch, so it does not wait: that would hold up the others.
+                if [ -z "$BRANCH" ] || [ "$age" -ge 300 ]; then break; fi
+                sleep 30
+              done
+              if [ -z "$pr" ]; then
+                if [ "$b" = develop ] || [ "$age" -lt 3600 ]; then
+                  echo "::error::$b: the table stops before $x: GitHub does not show its PR yet. The next run asks again."
+                  failed=1
+                  return 0
+                fi
+                echo "::warning::$b: GitHub shows no PR for $x more than an hour after its commit, so its line says it has none"
+                pr=-
+              fi
+              stop=0
+              if [ "$pr" != - ]; then land "$b" "$pr" "$x"; fi
+              if [ "$stop" = 1 ]; then
+                echo "::warning::$b: the table stops before $x until the TC PRs of $ENGINE#$pr merge"
+                return 0
+              fi
+              for pf in "$pin/$b"/*.tsv; do
+                [ -f "$pf" ] && [ "$(top "$pf")" = "$p" ] || continue
+                # The line before X freezes just before X's merged TC squash commit, or at the TC tip without one.
+                for i in "${!tcs[@]}"; do
+                  sq=${landed[${tcs[i]}]:-}
+                  [ -n "$sq" ] || [ "$pr" = - ] || sq=$(GH_TOKEN=$TC_TOKEN gh pr list --repo "CUBRID/${tcs[i]}" --head "tc/pr-$pr" \
+                    --base "$(tc_branch "${tcs[i]}" "$b")" --state merged --json headRepositoryOwner,mergeCommit \
+                    --jq '[.[] | select(.headRepositoryOwner.login == "CUBRID")][0].mergeCommit.oid // empty')
+                  if [ -n "$sq" ]; then
+                    frozen[i]=$(GH_TOKEN=$TC_TOKEN gh api "repos/CUBRID/${tcs[i]}/commits/$sq" --jq '.parents[0].sha')
+                  else
+                    frozen[i]=${tips[i]}
+                  fi
+                done
+                set_top "$pf" final "${frozen[@]}"
+              done
+              landed=()
+              {
+                head -1 "$f"
+                printf '%s\t%s\t%s.%04d\t%s\t%s\t%s\t%s\tfollow\n' "$x" "$pr" "$v" \
+                  "$(git -C "$eng" rev-list --after 2019-12-12 --count "$x")" \
+                  "$(TZ=UTC git -C "$eng" show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ "$x")" "${tips[@]}"
+                tail -n +2 "$f"
+              } > "$f.new"
+              mv "$f.new" "$f"
+            done
+            x=$(git -C "$eng" rev-parse "$b")
+            for f in "$pin/$b"/*.tsv; do
+              if [ -f "$f" ] && [ "$(top "$f")" = "$x" ]; then set_top "$f" follow "${tips[@]}"; fi
+            done
+          }
+
+          git clone -q --bare --filter=tree:0 --no-tags --single-branch -b develop "$eurl" "$eng"
+          # Another run may push tc-pin first: then read everything again and redo, which finds what that run wrote.
+          for try in 1 2 3 4 5; do
+            failed=0
+            heads "$eurl" engine
+            for r in "${tcs[@]}"; do heads "$(url "$TC_TOKEN" "CUBRID/$r")" "$r"; done
+            rm -rf "$pin"
+            git init -q -b tc-pin "$pin"
+            if git -C "$pin" fetch -q "$eurl" tc-pin; then git -C "$pin" reset -q --hard FETCH_HEAD; fi
+            if [ -n "$BRANCH" ]; then
+              branches=$BRANCH
+            else
+              # The schedule keeps develop and every branch whose table a push started.
+              branches=$({ echo develop; find "$pin" -path "$pin/.git" -prune -o -name '*.tsv' -printf '%h\n' \
+                | sed "s|^$pin/||"; } | sort -u)
+            fi
+            for b in $branches; do
+              if has engine "$b"; then pin_branch "$b"; fi
+            done
+            git -C "$pin" add -A
+            if git -C "$pin" diff --cached --quiet; then exit "$failed"; fi
+            git -C "$pin" -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m "Pin from $RUN_URL"
+            if git -C "$pin" push -q "$eurl" HEAD:refs/heads/tc-pin; then exit "$failed"; fi
+            echo "::notice::tc-pin moved during this run, so it reads tc-pin again"
+          done
+          echo "::error::tc-pin refused the push $try times"
+          exit 1
+
+      # Develop runs only: a feature/** run must not mark a TC PR that a develop run is about to merge.
+      - name: Mark the TC PRs and reopen the ones a person closed
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.ref_name == 'develop') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TC_W: ${{ steps.app-token-tc-pr.outputs.token }}
+        run: |
+          set -euo pipefail
+          eval "$HELPERS"
+          engine_open=$(gh pr list --repo "$ENGINE" --state open --limit 1000 --json number --jq '.[].number')
+          # GitHub limits how many writes a client makes in an hour: the first run after this file lands has
+          # about 500 TC PRs to mark, so a run marks at most 100, the ones that allow a merge first, one a second.
+          : > "$RUNNER_TEMP/marks"
+          since=$(date -u -d '7 days ago' +%F)
+          for r in cubrid-testcases cubrid-testcases-private-ex; do
+            # Closed lately by a person while its engine PR is open. A TC PR of a merged engine PR is reopened when it lands.
+            GH_TOKEN=$TC_W gh pr list --repo "CUBRID/$r" --state closed --search "is:unmerged closed:>=$since" --limit 500 \
+              --json number,headRefName,headRefOid,isCrossRepository \
+              --jq '.[] | select(.isCrossRepository | not) | select(.headRefName | test("^tc/pr-[0-9]+$"))
+                    | [.number, .headRefName, .headRefOid] | @tsv' > "$RUNNER_TEMP/closed"
+            while IFS=$'\t' read -r pr head sha; do
+              grep -qx "${head#tc/pr-}" <<< "$engine_open" || continue
+              newest=$(GH_TOKEN=$TC_W gh pr list --repo "CUBRID/$r" --head "$head" --state all --json number,isCrossRepository \
+                         --jq '[.[] | select(.isCrossRepository | not) | .number] | max')
+              [ "$newest" = "$pr" ] || continue
+              by=$(closer "$r" "$pr")
+              [[ ! $by =~ $BOT ]] || continue
+              reopen "$r" "$pr" "$head" "$sha"
+            done < "$RUNNER_TEMP/closed"
+
+            GH_TOKEN=$TC_W gh api graphql --paginate -F owner=CUBRID -F name="$r" -F ctx="$CTX" -f query='
+              query($owner: String!, $name: String!, $ctx: String!, $endCursor: String) {
+                repository(owner: $owner, name: $name) {
+                  pullRequests(states: OPEN, baseRefName: "develop", first: 100, after: $endCursor) {
+                    nodes { headRefName headRefOid isCrossRepository
+                      commits(last: 1) { nodes { commit { status { context(name: $ctx) {
+                        state description creator { login } } } } } } }
+                    pageInfo { hasNextPage endCursor } } } }' \
+              --jq '.data.repository.pullRequests.nodes[]
+                    | (.commits.nodes[0].commit.status.context // {}) as $s
+                    | [.headRefName, .headRefOid, .isCrossRepository, ($s.state // "-"), ($s.description // "-"), ($s.creator.login // "-")]
+                    | @tsv' > "$RUNNER_TEMP/open"
+            # GitHub keeps one status per commit, so a commit that a tc/pr-* PR holds stays "Do not merge" on every PR.
+            declare -A held=()
+            while IFS=$'\t' read -r head sha cross _; do
+              if [ "$cross" = false ] && [[ $head == tc/pr-* ]]; then held[$sha]=${head#tc/pr-}; fi
+            done < "$RUNNER_TEMP/open"
+            while IFS=$'\t' read -r _ sha _ state text by; do
+              if [ -n "${held[$sha]:-}" ]; then
+                want=failure desc=$(hold "${held[$sha]}")
+              else
+                want=success desc='OK to merge.'
+              fi
+              if [ "$state" = "${want^^}" ] && [ "$text" = "$desc" ] && [[ $by =~ $BOT ]]; then continue; fi
+              printf '%s\t%s\t%s\t%s\n' "$want" "$r" "$sha" "$desc" >> "$RUNNER_TEMP/marks"
+            done < "$RUNNER_TEMP/open"
+          done
+          sort -u "$RUNNER_TEMP/marks" | sort -s -t $'\t' -k1,1r -o "$RUNNER_TEMP/marks"
+          head -n 100 "$RUNNER_TEMP/marks" > "$RUNNER_TEMP/marks.now"
+          echo "Marking $(wc -l < "$RUNNER_TEMP/marks.now") of $(wc -l < "$RUNNER_TEMP/marks") TC PRs" >> "$GITHUB_STEP_SUMMARY"
+          while IFS=$'\t' read -r want r sha desc; do
+            if ! mark "$r" "$sha" "$want" "$desc"; then
+              echo "::warning::Could not mark $sha of CUBRID/$r, so the next run marks the rest"
+              break
+            fi
+            sleep 1
+          done < "$RUNNER_TEMP/marks.now"

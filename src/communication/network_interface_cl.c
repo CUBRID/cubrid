@@ -27,9 +27,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <limits.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <unordered_set>
 
 #include "porting.h"
 #include "network.h"
@@ -49,6 +53,7 @@
 #include "transaction_sr.h"
 #include "pl_sr.h"
 #include "vacuum.h"
+#include "internal_lob_file.hpp"
 #include "serial.h"
 #endif /* defined (SA_MODE) */
 #include "oid.h"
@@ -96,9 +101,12 @@
 #include "sp_constants.hpp"
 #include "locator_cl.h"
 #include "execute_schema.h"
+#include "internal_lob_marker.h"
+#include "internal_lob_stream_kind.h"	/* STREAM_KIND_INTERNAL_LOB_DML */
 #include "authenticate.h"
 #include "stream_client.h"
 #include "stream_session.hpp"
+#include "xa_xid.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -114,6 +122,8 @@
 #define NET_DEFER_END_QUERIES_MAX 5
 static CUB_THREAD_LOCAL QUERY_ID net_Deferred_end_queries[NET_DEFER_END_QUERIES_MAX];
 static CUB_THREAD_LOCAL int net_Deferred_end_queries_count = 0;
+/* see qmgr_hold_closed_queries () */
+static CUB_THREAD_LOCAL bool net_Deferred_end_queries_held = false;
 #endif /* CS_MODE */
 
 /*
@@ -134,7 +144,6 @@ static THREAD_ENTRY *enter_server (void);
 static void exit_server_no_thread_entry (void);
 static void exit_server (const THREAD_ENTRY & thread_ref);
 #endif // SERVER_MODE
-static int is_top_level_class (MOBJ mobj);
 
 #if defined (SA_MODE)
 //
@@ -427,14 +436,15 @@ locator_get_class (OID * class_oid, int class_chn, const OID * oid, LOCK lock, i
 int
 locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_version_type, OID * class_oidp,
 		   int *nobjects, int *nfetched, OID * last_oidp, LC_COPYAREA ** fetch_copyarea,
-		   int request_pages, int nparallel_process, int nparallel_process_idx)
+		   int request_pages, int nparallel_process, int nparallel_process_idx, int read_ahead_sectors,
+		   bool keep_oos_locators)
 {
 #if defined(CS_MODE)
   int req_error;
   char *ptr;
   int return_value = ER_FAILED;
   int client_endian = (int) get_endian_type ();
-  OR_ALIGNED_BUF (OR_HFID_SIZE + (OR_INT_SIZE * 8) + (OR_OID_SIZE * 2)) a_request;
+  OR_ALIGNED_BUF (OR_HFID_SIZE + (OR_INT_SIZE * 10) + (OR_OID_SIZE * 2)) a_request;
   char *request;
   OR_ALIGNED_BUF (NET_COPY_AREA_SENDRECV_SIZE + (OR_INT_SIZE * 5) + OR_OID_SIZE) a_reply;
   char *reply;
@@ -452,6 +462,8 @@ locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_v
   ptr = or_pack_int (ptr, request_pages);
   ptr = or_pack_int (ptr, nparallel_process);
   ptr = or_pack_int (ptr, nparallel_process_idx);
+  ptr = or_pack_int (ptr, read_ahead_sectors);
+  ptr = or_pack_int (ptr, keep_oos_locators ? 1 : 0);
   ptr = or_pack_int (ptr, client_endian);
   *fetch_copyarea = NULL;
 
@@ -494,7 +506,7 @@ locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_v
 
   success =
     xlocator_fetch_all (thread_p, hfid, lock, fetch_version_type, class_oidp, nobjects, nfetched, last_oidp,
-			fetch_copyarea, request_pages);
+			fetch_copyarea, request_pages, nparallel_process >= 1, read_ahead_sectors, keep_oos_locators);
 
   if (nparallel_process > 1)
     {
@@ -800,7 +812,11 @@ locator_force (LC_COPYAREA * copy_area, int num_ignore_error_list, int *ignore_e
 
   THREAD_ENTRY *thread_p = enter_server ();
 
-  error_code = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);
+  error_code = xtran_refuse_in_prepared_tran (thread_p);
+  if (error_code == NO_ERROR)
+    {
+      error_code = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);
+    }
 
   exit_server (*thread_p);
 
@@ -1480,7 +1496,10 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
   int request_size;
   char *request, *packed;
   int packed_size;
-  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE) a_reply;
+  int auth_own_change;
+  INT64 auth_epoch;
+  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE + OR_INT_SIZE
+		  + OR_INT64_SIZE) a_reply;
   char *reply;
   int i;
 
@@ -1526,6 +1545,10 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
       ptr = reply + NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE;
       ptr = or_unpack_int (ptr, &xallfind);
       allfind = (LC_FIND_CLASSNAME) xallfind;
+      ptr = or_unpack_int (ptr, &auth_own_change);
+      ptr = or_unpack_int64 (ptr, &auth_epoch);
+      tm_Tran_auth_epoch = auth_epoch;
+      tm_Tran_auth_own_change = tm_Tran_auth_own_change || auth_own_change != 0;
 
       if (packed_size > 0 && packed != NULL)
 	{
@@ -1552,7 +1575,11 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
       free_and_init (request);
     }
 
-  tm_Tran_rep_read_lock = lock_rr_tran;
+  /* the server fails the whole hint when it cannot take the repeatable read lock */
+  if (lock_rr_tran != NULL_LOCK && allfind == LC_CLASSNAME_EXIST)
+    {
+      tm_Tran_rep_read_lock = lock_rr_tran;
+    }
 
   return allfind;
 #else /* CS_MODE */
@@ -1773,13 +1800,13 @@ heap_destroy (const HFID * hfid)
  * NOTE:
  */
 int
-heap_destroy_newly_created (const HFID * hfid, const OID * class_oid, const bool force)
+heap_destroy_newly_created (const HFID * hfid, const OID * class_oid)
 {
 #if defined(CS_MODE)
   int error = ER_NET_CLIENT_DATA_RECEIVE;
   int req_error;
   char *ptr;
-  OR_ALIGNED_BUF (OR_HFID_SIZE + OR_OID_SIZE + OR_INT_SIZE) a_request;
+  OR_ALIGNED_BUF (OR_HFID_SIZE + OR_OID_SIZE) a_request;
   char *request;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply;
@@ -1789,7 +1816,6 @@ heap_destroy_newly_created (const HFID * hfid, const OID * class_oid, const bool
 
   ptr = or_pack_hfid (request, hfid);
   ptr = or_pack_oid (ptr, class_oid);
-  ptr = or_pack_int (ptr, (int) force);
 
   req_error =
     net_client_request (NET_SERVER_HEAP_DESTROY_WHEN_NEW, request, OR_ALIGNED_BUF_SIZE (a_request),
@@ -1805,7 +1831,7 @@ heap_destroy_newly_created (const HFID * hfid, const OID * class_oid, const bool
 
   THREAD_ENTRY *thread_p = enter_server ();
 
-  success = xheap_destroy_newly_created (thread_p, hfid, class_oid, force);
+  success = xheap_destroy_newly_created (thread_p, hfid, class_oid);
 
   exit_server (*thread_p);
 
@@ -1916,6 +1942,35 @@ heap_has_instance (HFID * hfid, OID * class_oid, int has_visible_instance)
   return r;
 #endif /* !CS_MODE */
 }
+
+#if defined (SA_MODE)
+/*
+ * boot_compact_rewrite_instance - rewrite an instance in the last representation of its class, for the standalone
+ *				   compactdb
+ *
+ * return: NO_ERROR or error code
+ *
+ *   hfid(in): the heap of the class
+ *   class_oid(in): the class of the instance
+ *   oid(in): the instance
+ *
+ * NOTE: Entering the server makes the attribute layer read every object reference, also one in a collection, as an
+ *	 OID, so that the rewrite sets a reference to a deleted object to NULL.
+ */
+int
+boot_compact_rewrite_instance (const HFID * hfid, OID * class_oid, OID * oid)
+{
+  int error;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xboot_compact_rewrite_instance (thread_p, hfid, class_oid, oid);
+
+  exit_server (*thread_p);
+
+  return error;
+}
+#endif /* SA_MODE */
 
 /*
  * heap_reclaim_addresses -
@@ -3762,7 +3817,11 @@ tran_server_savepoint (const char *savept_name, LOG_LSA * savept_lsa)
 
   THREAD_ENTRY *thread_p = enter_server ();
 
-  success = xtran_server_savepoint (thread_p, savept_name, savept_lsa);
+  success = xtran_refuse_in_prepared_tran (thread_p);
+  if (success == NO_ERROR)
+    {
+      success = xtran_server_savepoint (thread_p, savept_name, savept_lsa);
+    }
 
   exit_server (*thread_p);
 
@@ -3817,7 +3876,10 @@ tran_server_partial_abort (const char *savept_name, LOG_LSA * savept_lsa)
 
   THREAD_ENTRY *thread_p = enter_server ();
 
-  tran_state = xtran_server_partial_abort (thread_p, savept_name, savept_lsa);
+  if (xtran_refuse_in_prepared_tran (thread_p) == NO_ERROR)
+    {
+      tran_state = xtran_server_partial_abort (thread_p, savept_name, savept_lsa);
+    }
 
   exit_server (*thread_p);
 
@@ -3997,6 +4059,9 @@ boot_register_client (BOOT_CLIENT_CREDENTIAL * client_credential, int client_loc
   int clisol_toint = (int) client_isolation;
   packer.set_buffer_and_pack_all (ext_blk, *client_credential, client_lock_wait, clisol_toint);
 
+  /* queries of an earlier connection; their ids may be given to queries of this one */
+  net_Deferred_end_queries_count = 0;
+
   req_error =
     net_client_request2 (NET_SERVER_BO_REGISTER_CLIENT, ext_blk.get_ptr (),
 			 (int) packer.get_current_size (), reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL,
@@ -4016,7 +4081,7 @@ boot_register_client (BOOT_CLIENT_CREDENTIAL * client_credential, int client_loc
 	  assert (server_credential != NULL);
 	  ptr = or_unpack_string (ptr, &server_credential->db_full_name);
 	  ptr = or_unpack_string (ptr, &server_credential->host_name);
-	  ptr = or_unpack_string (ptr, &server_credential->lob_path);
+	  ptr = or_unpack_string (ptr, &server_credential->lobfile_path);
 	  ptr = or_unpack_int (ptr, &server_credential->process_id);
 	  ptr = or_unpack_oid (ptr, &server_credential->root_class_oid);
 	  ptr = or_unpack_hfid (ptr, &server_credential->root_class_hfid);
@@ -4930,7 +4995,10 @@ csession_get_last_insert_id (DB_VALUE * value, bool update_last_insert_id)
       goto cleanup;
     }
 
-  or_unpack_value (data_reply, value);
+  if (or_unpack_value (data_reply, value) == NULL)
+    {
+      req_error = er_errid ();
+    }
 
 cleanup:
   if (data_reply != NULL)
@@ -4985,6 +5053,51 @@ csession_reset_cur_insert_id (void)
   exit_server (*thread_p);
 
   return result;
+#endif
+}
+
+/* the statement that bound the upload is closed: the server drops its staged payload now */
+int
+internal_lob_upload_release_from_server (INT64 token)
+{
+#if defined (CS_MODE)
+  OR_ALIGNED_BUF (OR_INT64_SIZE) a_request;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  int err = NO_ERROR;
+
+  if (token <= 0)
+    {
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  (void) or_pack_int64 (request, token);
+
+  err = net_client_request (NET_SERVER_INTERNAL_LOB_UPLOAD_RELEASE, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			    OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  (void) or_unpack_int (reply, &err);
+  return err;
+#else
+  int err = NO_ERROR;
+
+  if (token <= 0)
+    {
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  err = xinternal_lob_upload_release (thread_p, token);
+
+  exit_server (*thread_p);
+
+  return err;
 #endif
 }
 
@@ -5724,7 +5837,10 @@ csession_get_variable (DB_VALUE * name, DB_VALUE * value)
       goto cleanup;
     }
 
-  or_unpack_db_value (reply, value);
+  if (or_unpack_db_value (reply, value) == NULL)
+    {
+      err = er_errid ();
+    }
 
 cleanup:
   if (request != NULL)
@@ -5800,7 +5916,7 @@ boot_soft_rename (const char *old_db_name, const char *new_db_name, const char *
  *   newdb_name(in): Name of new database
  *   newdb_path(in): Directory where the new database will reside
  *   newlog_path(in): Directory where the log volumes of the new database will reside
- *   new_lob_path(in): Directory where the lob volumes of the new database will reside
+ *   new_lobfile_path(in): Directory where the lobfile volumes of the new database will reside
  *   newdb_server_host(in): Server host where the new database reside
  *   new_volext_path(in): A path is included if all volumes are placed in one place/directory. If NULL is given,
  *                        - If file "fileof_vols_and_wherepaths" is given, the path is found in this file.
@@ -5814,7 +5930,7 @@ boot_soft_rename (const char *old_db_name, const char *new_db_name, const char *
  */
 int
 boot_copy (const char *from_dbname, const char *new_db_name, const char *new_db_path, const char *new_log_path,
-	   const char *new_lob_path, const char *new_db_server_host,
+	   const char *new_lobfile_path, const char *new_db_server_host,
 	   const char *new_volext_path, const char *fileof_vols_and_copypaths, bool new_db_overwrite)
 {
 #if defined(CS_MODE)
@@ -5826,7 +5942,7 @@ boot_copy (const char *from_dbname, const char *new_db_name, const char *new_db_
   THREAD_ENTRY *thread_p = enter_server ();
 
   error_code =
-    xboot_copy (thread_p, from_dbname, new_db_name, new_db_path, new_log_path, new_lob_path, new_db_server_host,
+    xboot_copy (thread_p, from_dbname, new_db_name, new_db_path, new_log_path, new_lobfile_path, new_db_server_host,
 		new_volext_path, fileof_vols_and_copypaths, new_db_overwrite);
   assert (thread_p == NULL);
 
@@ -5960,7 +6076,7 @@ stats_get_statistics_from_server (OID * classoid, unsigned int timestamp, int *l
   char *ptr;
   OR_ALIGNED_BUF (OR_OID_SIZE + OR_INT_SIZE) a_request;
   char *request;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply;
 
   assert (stats_buffer != NULL);
@@ -5977,19 +6093,25 @@ stats_get_statistics_from_server (OID * classoid, unsigned int timestamp, int *l
 			 OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &area, length_ptr);
   if (!req_error)
     {
-      or_unpack_int (reply, length_ptr);
+      ptr = or_unpack_int (reply, length_ptr);
+      or_unpack_int (ptr, &req_error);
       *stats_buffer = area;
     }
 
   return req_error;
 #else /* CS_MODE */
+  int error = NO_ERROR;
   THREAD_ENTRY *thread_p = enter_server ();
 
   *stats_buffer = xstats_get_statistics_from_server (thread_p, classoid, timestamp, length_ptr);
+  if (*stats_buffer == NULL && *length_ptr < 0)
+    {
+      error = (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+    }
 
   exit_server (*thread_p);
 
-  return NO_ERROR;
+  return error;
 #endif /* !CS_MODE */
 }
 
@@ -6036,17 +6158,21 @@ histogram_build_by_reservoir_request (OID * class_oid, int attr_id, int attr_typ
  *   Sends all columns in one request; the server reads the heap once and returns one blob
  *   per column. Output arrays (sized attr_cnt) are filled by the caller's storage.
  *
- *   reply variable-data layout: total_rows / pages_seen / pages_kept (int64), attr_cnt NDV
- *   (int64), attr_cnt doubles (null_frequency), then attr_cnt ints (blob_length), then the
+ *   reply variable-data layout: total_rows / pages_seen / pages_kept / part_cnt (int64), attr_cnt
+ *   NDV (int64), STATS_PARTITION_NDV_SIZE (attr_cnt) values for each partition (int64), attr_cnt
+ *   doubles (null_frequency), part_cnt class OIDs, then attr_cnt ints (blob_length), then the
  *   blobs concatenated in column order. out_pages_seen / out_pages_kept (may be NULL) report
  *   the realized scan coverage: kept == seen means a full scan, kept < seen page sampling.
+ *   out_parts (may be NULL) receives the values of the partitions; the caller frees it with
+ *   stats_free_partition_ndv ().
  */
 int
 histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const int *attr_ids,
 					    const int *attr_types, const int *attr_unique, int max_buckets,
 					    int sample_size, int with_fullscan, UINT64 sample_seed,
 					    double *null_frequency, char **blob, int *blob_length, INT64 * out_ndv,
-					    INT64 * out_total_rows, INT64 * out_pages_seen, INT64 * out_pages_kept)
+					    INT64 * out_total_rows, INT64 * out_pages_seen, INT64 * out_pages_kept,
+					    CLASS_ATTR_NDV * out_parts)
 {
   int i;
 
@@ -6086,6 +6212,8 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) request_size);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  /* the whole buffer is sent, alignment gaps and slack included: do not send heap bytes with it */
+  memset (request, 0, (size_t) request_size);
 
   ptr = or_pack_oid (request, class_oid);
   ptr = or_pack_int (ptr, max_buckets);
@@ -6109,10 +6237,11 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
     {
       char *ap = area;
       INT64 tr = 0;
+      INT64 part_cnt = 0, value_cnt = 0;
       ptr = or_unpack_int (reply, &data_len);
       ptr = or_unpack_int (ptr, &status);
 
-      if (area_size < 3 * OR_INT64_SIZE + attr_cnt * (OR_INT64_SIZE + OR_DOUBLE_SIZE + OR_INT_SIZE))
+      if (area_size < 4 * OR_INT64_SIZE + attr_cnt * (OR_INT64_SIZE + OR_DOUBLE_SIZE + OR_INT_SIZE))
 	{
 	  /* truncated reply: unpacking the fixed part below would read past the buffer */
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
@@ -6135,17 +6264,54 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
 	    *out_pages_kept = pk;
 	  }
       }
+      ap = or_unpack_int64 (ap, &part_cnt);
+      value_cnt = part_cnt * STATS_PARTITION_NDV_SIZE ((INT64) attr_cnt);
+      if (part_cnt < 0
+	  || area_size < (4 + attr_cnt + value_cnt) * OR_INT64_SIZE + part_cnt * OR_OID_SIZE
+	  + attr_cnt * (OR_DOUBLE_SIZE + OR_INT_SIZE))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+	  free_and_init (area);
+	  return ER_NET_SERVER_DATA_RECEIVE;
+	}
+      if (part_cnt > 0 && out_parts != NULL)
+	{
+	  status = stats_alloc_partition_ndv (out_parts, (int) part_cnt, attr_cnt);
+	  if (status != NO_ERROR)
+	    {
+	      free_and_init (area);
+	      return status;
+	    }
+	}
       for (i = 0; i < attr_cnt; i++)
 	{
 	  INT64 nv = -1;
 	  ap = or_unpack_int64 (ap, &nv);
 	  out_ndv[i] = nv;
 	}
+      for (INT64 v = 0; v < value_cnt; v++)
+	{
+	  INT64 value = -1;
+	  ap = or_unpack_int64 (ap, &value);
+	  if (out_parts != NULL)
+	    {
+	      out_parts->part_ndv[v] = value;
+	    }
+	}
       for (i = 0; i < attr_cnt; i++)
 	{
 	  double nf = 0.0;
 	  ap = or_unpack_double (ap, &nf);
 	  null_frequency[i] = nf;
+	}
+      for (i = 0; i < (int) part_cnt; i++)
+	{
+	  OID part_oid;
+	  ap = or_unpack_oid (ap, &part_oid);
+	  if (out_parts != NULL)
+	    {
+	      out_parts->part_oids[i] = part_oid;
+	    }
 	}
       for (i = 0; i < attr_cnt; i++)
 	{
@@ -6213,7 +6379,7 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
 						  (const DB_TYPE *) attr_types, attr_unique, attr_cnt, max_buckets,
 						  sample_size, with_fullscan != 0, sample_seed, null_frequency,
 						  priv_blobs, blob_length, out_ndv, out_total_rows, out_pages_seen,
-						  out_pages_kept);
+						  out_pages_kept, out_parts);
   if (status == NO_ERROR)
     {
       for (i = 0; i < attr_cnt; i++)
@@ -6262,9 +6428,11 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
   /* provided_ndv (optional): per-column NDV already computed elsewhere (the histogram full scan).
    * When present the server reuses it and skips its own NDV scan; otherwise an empty placeholder
    * is sent and the server computes NDV itself. The wire format always carries attr_cnt+1 entries
-   * (a trailing sentinel), so populate that layout here. */
+   * (a trailing sentinel), so populate that layout here. What the scan counted in each partition of
+   * a partitioned class follows. */
   int provided_cnt = (provided_ndv != NULL && provided_ndv->attr_cnt > 0) ? provided_ndv->attr_cnt : 0;
   INT64 prov_rows = (provided_cnt > 0) ? provided_ndv->total_rows : 0;
+  int part_cnt = (provided_cnt > 0) ? provided_ndv->part_cnt : 0;
 #if defined(CS_MODE)
   int error = ER_NET_CLIENT_DATA_RECEIVE;
   int req_error;
@@ -6290,7 +6458,13 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
   class_attr_ndv.attr_ndv[provided_cnt].ndv = prov_rows;
   class_attr_ndv.total_rows = prov_rows;
 
-  request_size = OR_INT_SIZE + (sizeof (ATTR_NDV) * (class_attr_ndv.attr_cnt + 1)) + OR_INT_SIZE + OR_OID_SIZE;
+  request_size =
+    OR_INT_SIZE + (sizeof (ATTR_NDV) * (class_attr_ndv.attr_cnt + 1)) + OR_INT_SIZE + OR_OID_SIZE + OR_INT_SIZE;
+  if (part_cnt > 0)
+    {
+      request_size +=
+	part_cnt * OR_OID_SIZE + MAX_ALIGNMENT + part_cnt * STATS_PARTITION_NDV_SIZE (provided_cnt) * OR_INT64_SIZE;
+    }
   request = (char *) malloc (request_size);
   if (request == NULL)
     {
@@ -6298,6 +6472,8 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
       error = ER_OUT_OF_VIRTUAL_MEMORY;
       goto end;
     }
+  /* the whole buffer is sent, alignment gaps and slack included: do not send heap bytes with it */
+  memset (request, 0, (size_t) request_size);
 
   ptr = or_pack_int (request, class_attr_ndv.attr_cnt);
   for (int i = 0; i < class_attr_ndv.attr_cnt + 1; i++)
@@ -6307,6 +6483,15 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
     }
   ptr = or_pack_oid (ptr, WS_OID (classop));
   ptr = or_pack_int (ptr, with_fullscan);
+  ptr = or_pack_int (ptr, part_cnt);
+  for (int i = 0; i < part_cnt; i++)
+    {
+      ptr = or_pack_oid (ptr, &provided_ndv->part_oids[i]);
+    }
+  for (int i = 0; i < part_cnt * STATS_PARTITION_NDV_SIZE (provided_cnt); i++)
+    {
+      ptr = or_pack_int64 (ptr, provided_ndv->part_ndv[i]);
+    }
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -6349,6 +6534,13 @@ end:
   class_attr_ndv.attr_ndv[provided_cnt].id = -1;	/* trailing sentinel carries total_rows */
   class_attr_ndv.attr_ndv[provided_cnt].ndv = prov_rows;
   class_attr_ndv.total_rows = prov_rows;
+  if (part_cnt > 0)
+    {
+      /* only read there; they stay the caller's */
+      class_attr_ndv.part_cnt = part_cnt;
+      class_attr_ndv.part_oids = provided_ndv->part_oids;
+      class_attr_ndv.part_ndv = provided_ndv->part_ndv;
+    }
 
   thread_p = enter_server ();
   error = xstats_update_statistics (thread_p, WS_OID (classop), with_fullscan, &class_attr_ndv);
@@ -6364,17 +6556,141 @@ end:
 #endif /* !CS_MODE */
 }
 
-static int
-is_top_level_class (MOBJ mobj)
+/*
+ * stats_update_new_index_statistics - collect the statistics of the indexes that DDL made on a class
+ *
+ * return: NO_ERROR or error code
+ *
+ *   class_oid(in): the class, whose changed schema is flushed
+ */
+int
+stats_update_new_index_statistics (OID * class_oid)
 {
-  assert (mobj != NULL);
+#if defined(CS_MODE)
+  int error = ER_NET_CLIENT_DATA_RECEIVE;
+  int req_error;
+  OR_ALIGNED_BUF (OR_OID_SIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
 
-  SM_CLASS *class_ = (SM_CLASS *) mobj;
-  bool is_class = class_->class_type == SM_CLASS_CT;
-  bool is_root_partition_class = (class_->partition == NULL ||
-				  class_->partition->class_partition_type == DB_PARTITIONED_CLASS);
+  (void) or_pack_oid (request, class_oid);
 
-  return (is_class && is_root_partition_class);
+  req_error =
+    net_client_request (NET_SERVER_QST_UPDATE_NEW_INDEX_STATISTICS, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (!req_error)
+    {
+      or_unpack_errcode (reply, &error);
+    }
+
+  return error;
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+  int error = xstats_update_new_index_statistics (thread_p, class_oid);
+
+  exit_server (*thread_p);
+
+  return error;
+#endif /* !CS_MODE */
+}
+
+/*
+ * stats_get_top_level_classes () - the classes of UPDATE STATISTICS ON ALL CLASSES: every table, and not its partitions
+ *   return: list of the class MOPs, to free with locator_free_list_mops (), or NULL on error
+ *
+ * NOTE: _db_class is read under a snapshot, so a class that another transaction has dropped and not committed is still
+ *       in the list, and its turn waits for the end of that transaction. The heap of the root class has no versions: the
+ *       record of such a class is not there any more, and a DROP that is rolled back would leave the class with its old
+ *       statistics.
+ */
+static LIST_MOPS *
+stats_get_top_level_classes (void)
+{
+  const char *query = "SELECT [c].[class_of] FROM [" CT_CLASS_NAME "] [c] WHERE [c].[class_type] = 0 "
+    "AND ([c].[partition] IS NULL OR EXISTS (SELECT 1 FROM TABLE ([c].[partition]) AS [p] ([x]) "
+    "WHERE [p].[x].[pname] IS NULL))";
+  DB_QUERY_RESULT *result = NULL;
+  DB_QUERY_ERROR query_error;
+  DB_VALUE value;
+  LIST_MOPS *lmops = NULL;
+  int count, error, save;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  count = db_compile_and_execute_local (query, &result, &query_error);
+  if (count < 0)
+    {
+      goto end;
+    }
+
+  lmops = (LIST_MOPS *) malloc (sizeof (LIST_MOPS) + count * sizeof (MOP));
+  if (lmops == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LIST_MOPS) + count * sizeof (MOP));
+      goto end;
+    }
+  lmops->num = 0;
+
+  for (error = db_query_first_tuple (result); error == DB_CURSOR_SUCCESS && lmops->num < count;
+       error = db_query_next_tuple (result))
+    {
+      error = db_query_get_tuple_value (result, 0, &value);
+      if (error != NO_ERROR)
+	{
+	  break;
+	}
+      if (!DB_IS_NULL (&value))
+	{
+	  lmops->mops[lmops->num++] = db_get_object (&value);
+	}
+    }
+  if (error < 0)
+    {
+      locator_free_list_mops (lmops);
+      lmops = NULL;
+    }
+
+end:
+  if (result != NULL)
+    {
+      db_query_end (result);
+    }
+  AU_RESTORE (save);
+  return lmops;
+}
+
+/*
+ * stats_fetch_listed_class () - lock and fetch a class of stats_get_top_level_classes () at its turn
+ *   return: NO_ERROR or error code
+ *   classop(in):
+ *   is_dropped(out): the class was dropped after the list was taken: it has no statistics left to update, and the run
+ *                    goes on without it (CBRD-28234), the error cleared and returned for the progress. Any other
+ *                    failure (a lock timeout, for one) is the run's.
+ */
+static int
+stats_fetch_listed_class (MOP classop, bool * is_dropped)
+{
+  int error = NO_ERROR;
+
+  /* the MOP may not be known as a class yet: au_fetch_class_force () would fetch it as an instance first, under a lock
+   * that is stronger than a class needs */
+  if (locator_fetch_class (classop, DB_FETCH_READ) == NULL)
+    {
+      /* no error is set for a class that the workspace already knows as deleted */
+      error = er_errid ();
+      if (error == NO_ERROR)
+	{
+	  error = ER_FAILED;
+	}
+    }
+
+  *is_dropped = (error != NO_ERROR && WS_IS_DELETED (classop));
+  if (*is_dropped)
+    {
+      er_clear ();
+    }
+  return error;
 }
 
 /*
@@ -6453,7 +6769,7 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
   LIST_MOPS *lmops = NULL;
   int n_tables = 0, n_cols = 0;
 
-  lmops = locator_get_all_class_mops (DB_FETCH_READ, is_top_level_class);
+  lmops = stats_get_top_level_classes ();
   if (lmops == NULL)
     {
       return ER_FAILED;
@@ -6461,8 +6777,19 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
 
   for (int i = 0; i < lmops->num; i++)
     {
+      bool is_dropped;
+
       class_mop = lmops->mops[i];
-      if (locator_fetch_class (class_mop, DB_FETCH_READ) != NULL)
+      error = stats_fetch_listed_class (class_mop, &is_dropped);
+      if (is_dropped)
+	{
+	  error = NO_ERROR;
+	}
+      else if (error != NO_ERROR)
+	{
+	  break;
+	}
+      else
 	{
 	  INT64 class_start_msec = stats_progress_clock_msec ();
 
@@ -6519,11 +6846,10 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
   MOP class_mop = NULL;
   LIST_MOPS *lmops = NULL;
   PT_HISTOGRAM_INFO histogram_info;
-  DB_OBJECT *obj;
   int save;
   AU_SAVE_AND_DISABLE (save);
 
-  lmops = locator_get_all_class_mops (DB_FETCH_READ, is_top_level_class);
+  lmops = stats_get_top_level_classes ();
   if (lmops == NULL)
     {
       AU_RESTORE (save);
@@ -6553,21 +6879,17 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
       stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_STARTED, i + 1, lmops->num,
 				 class_start_msec, run_start_msec, NO_ERROR);
 
-      obj = db_find_class (sm_get_ch_name (class_mop));
-      if (obj == NULL)
+      bool is_dropped;
+
+      error = stats_fetch_listed_class (class_mop, &is_dropped);
+      if (error != NO_ERROR)
 	{
-	  assert (er_errid () != NO_ERROR);
-	  error = er_errid ();
 	  stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_FINISHED, i + 1,
 				     lmops->num, class_start_msec, run_start_msec, error);
-	  if (WS_IS_DELETED (class_mop))
+	  if (is_dropped)
 	    {
-	      /* another transaction dropped the class after the list was taken and before its turn: it has no
-	       * statistics left to update, so it is skipped as a NO HISTOGRAM class is, instead of failing the run
-	       * with the error of the lookup of its name (CBRD-28234). Any other failure stops the run as before. A
-	       * class of the skip list counts as excluded, or the warning below would call it not a top-level class. */
-	      er_clear ();
 	      error = NO_ERROR;
+	      /* a class of the skip list counts as excluded, or the warning below would call it not a top-level class */
 	      if (excluded)
 		{
 		  n_excluded++;
@@ -6582,7 +6904,7 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
       if (excluded)
 	{
 	  /* no histogram scan updates the statistics of this class */
-	  error = sm_update_statistics (obj, with_fullscan);
+	  error = sm_update_statistics (class_mop, with_fullscan);
 	}
       else
 	{
@@ -6594,14 +6916,15 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
 	  histogram_info.random_seed = random_seed;
 	  int hist_skipped = 0;
 
-	  error = update_or_drop_histogram_helper (NULL, obj, true /* quiet */ , &histogram_info, DO_HISTOGRAM_CREATE,
-						   &hist_skipped);
+	  error =
+	    update_or_drop_histogram_helper (NULL, class_mop, true /* quiet */ , &histogram_info, DO_HISTOGRAM_CREATE,
+					     &hist_skipped);
 	  n_hist_skipped += hist_skipped;
 	  if (error == ER_OBJ_INVALID_ARGUMENTS)
 	    {
 	      /* kept for parity with UPDATE STATISTICS ON <class>; the all-columns build does not return this today
 	       * (a class with no histogrammable column is handled inside the helper, which updates its statistics) */
-	      error = sm_update_statistics (obj, with_fullscan);
+	      error = sm_update_statistics (class_mop, with_fullscan);
 	    }
 	}
       stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_FINISHED, i + 1, lmops->num,
@@ -6620,7 +6943,7 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
 	}
 
       n_tables++;
-      for (DB_ATTRIBUTE * att = db_get_attributes_force (obj); att != NULL; att = db_attribute_next (att))
+      for (DB_ATTRIBUTE * att = db_get_attributes_force (class_mop); att != NULL; att = db_attribute_next (att))
 	{
 	  n_cols++;
 	}
@@ -6741,24 +7064,6 @@ btree_add_index (BTID * btid, TP_DOMAIN * key_type, OID * class_oid, int attr_id
 #endif /* !CS_MODE */
 }
 
-/* Whether the client requests the no-logging (no-redo) index build for subsequent
- * btree_load_index () calls. Set by loaddb when --no-logging-index is given; the request
- * flag is only an intent and the server makes the final decision by client type. */
-static bool btree_Load_no_logging_index = false;
-
-/*
- * btree_set_no_logging_index -
- *
- * return: nothing
- *
- *   no_logging_index(in): enable or disable the no-logging index build request
- */
-void
-btree_set_no_logging_index (bool no_logging_index)
-{
-  btree_Load_no_logging_index = no_logging_index;
-}
-
 /*
  * btree_load_index -
  *
@@ -6828,8 +7133,7 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
 		  + or_packed_string_length (fk_name, &fk_strlen)	/* fk_name */
 		  + index_info_size	/* filter predicate or function index stream size */
 		  + OR_INT_SIZE	/* Index status */
-		  + OR_INT_SIZE	/* Thread count */
-		  + OR_INT_SIZE /* no_logging_index */ );
+		  + OR_INT_SIZE /* Thread count */ );
 
   request = (char *) malloc (request_size);
   if (request == NULL)
@@ -6904,8 +7208,8 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
     }
 
   ptr = or_pack_int (ptr, index_status);	/* Index status. */
-  ptr = or_pack_int (ptr, ib_get_thread_count ());	// Thread count needed for parallel building
-  ptr = or_pack_int (ptr, btree_Load_no_logging_index ? 1 : 0);	/* no-logging index build requested */
+  // Thread count needed for parallel building
+  ptr = or_pack_int (ptr, ib_get_thread_count (index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS));
 
   req_error =
     net_client_request (NET_SERVER_BTREE_LOADINDEX, request, request_size, reply,
@@ -6979,7 +7283,7 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
 	xbtree_load_index (thread_p, btid, bt_name, key_type, class_oids, n_classes, n_attrs, attr_ids,
 			   attrs_prefix_length, hfids, unique_pk, not_null_flag, fk_refcls_oid, fk_refcls_pk_btid,
 			   fk_name, pred_stream, pred_stream_size, expr_stream, expr_stream_size, func_col_id,
-			   func_attr_index_start, false);
+			   func_attr_index_start, ib_get_thread_count (false));
     }
 
   if (btid == NULL)
@@ -7799,6 +8103,24 @@ qmgr_server_db_values (THREAD_ENTRY * thread_p, int dbval_cnt, const DB_VALUE * 
 }
 #endif /* !CS_MODE */
 
+#if defined(CS_MODE)
+/*
+ * qmgr_give_up_result () - the client found no memory for the list id of a result: free the page that came with it, end
+ *   the query and leave the id that the server gives to a failed one
+ */
+static void
+qmgr_give_up_result (char *page, QUERY_ID * query_idp)
+{
+  ASSERT_ERROR ();
+  free (page);
+  if (!tran_was_latest_query_ended ())
+    {
+      (void) qmgr_end_query (*query_idp);
+    }
+  *query_idp = 0;
+}
+#endif /* CS_MODE */
+
 /*
  * qmgr_execute_query - Send a SERVER_QM_EXECUTE request to the server
  *
@@ -7835,10 +8157,19 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   OR_ALIGNED_BUF (OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE
 		  + OR_PTR_SIZE * NET_DEFER_END_QUERIES_MAX + EXECUTE_QUERY_MAX_ARGUMENT_DATA_SIZE) a_request;
   OR_ALIGNED_BUF (OR_INT_SIZE * 7 + OR_PTR_ALIGNED_SIZE + OR_CACHE_TIME_SIZE) a_reply;
-  int i, request_len;
+  int i, request_len, n_end_queries;
   const DB_VALUE *dbval;
   CACHE_TIME local_srv_cache_time;
   int should_conn_reset, end_query_result, tran_state;
+
+  /* a locator among the host variables must be one this client was given, or name a table the user may read */
+  for (i = 0; i < dbval_cnt; i++)
+    {
+      if (internal_lob_locator_check_value (&dbvals[i]) != NO_ERROR)
+	{
+	  return NULL;
+	}
+    }
 
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
@@ -7889,17 +8220,25 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   OR_PACK_CACHE_TIME (ptr, clt_cache_time);
   ptr = or_pack_int (ptr, query_timeout);
 
-  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 4 + OR_CACHE_TIME_SIZE;
-  if (IS_QUERY_EXECUTE_WITH_COMMIT (flag))
+  /* the execute carries the closed queries, so that they need no request of their own. While a statement holds them,
+   * only an execute that commits does, as a closed holdable result must end at the commit. */
+  assert (net_Deferred_end_queries_count <= NET_DEFER_END_QUERIES_MAX);
+  n_end_queries = (net_Deferred_end_queries_held && !IS_QUERY_EXECUTE_WITH_COMMIT (flag))
+    ? 0 : net_Deferred_end_queries_count;
+  ptr = or_pack_int (ptr, n_end_queries);
+  for (i = 0; i < n_end_queries; i++)
     {
-      assert (net_Deferred_end_queries_count <= NET_DEFER_END_QUERIES_MAX);
-      ptr = or_pack_int (ptr, net_Deferred_end_queries_count);
-      for (i = 0; i < net_Deferred_end_queries_count; i++)
-	{
-	  ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
-	}
-
-      request_len += OR_INT_SIZE + OR_PTR_SIZE * net_Deferred_end_queries_count;
+      ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
+    }
+  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_PTR_SIZE * n_end_queries;
+  /* emptied before the request, because a stored procedure it calls closes queries of its own meanwhile.
+   * The queries stay for a request that will not run: one of a statement that has to fail is not sent
+   * (net_client_check_stmt_fail ()), and the server refuses one of a prepared transaction
+   * (net_server_request_is_refused_when_prepared ()). */
+  if (n_end_queries > 0 && !IS_QUERY_EXECUTE_WITH_COMMIT (flag) && !er_stmt_fail_blocks_request ()
+      && !tran_is_2pc_prepared ())
+    {
+      net_Deferred_end_queries_count = 0;
     }
 
   /* Add message in log in case of autocommit transactions. It helps to trace query execution. */
@@ -7981,13 +8320,16 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 
 	  tran_set_latest_query_status (end_query_result, tran_state, should_conn_reset);
 
-	  /* check if dblink transaction is aborted */
-	  if (tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
+	  /* the statement went through but its commit did not (a DBLink participant failed, or the server had no memory
+	   * for the commit records), and the transaction is rolled back: its result does not stand */
+	  if (tran_state == TRAN_UNACTIVE_ABORTED || tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
 	    {
 	      if (replydata_listid)
 		{
 		  free_and_init (replydata_listid);
 		}
+	      free (replydata_page);
+	      *query_idp = 0;
 
 	      return NULL;
 	    }
@@ -7997,14 +8339,14 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 	{
 	  /* unpack list file id of query result from the reply data */
 	  ptr = or_unpack_unbound_listid (replydata_listid, (void **) (&list_id));
-	  /* QFILE_LIST_ID shipped with last page */
-	  if (replydata_size_page)
+	  if (ptr == NULL)
 	    {
-	      list_id->last_pgptr = replydata_page;
+	      qmgr_give_up_result (replydata_page, query_idp);
 	    }
-	  else
+	  else if (replydata_size_page)
 	    {
-	      list_id->last_pgptr = NULL;
+	      /* QFILE_LIST_ID shipped with last page */
+	      list_id->last_pgptr = replydata_page;
 	    }
 	  free_and_init (replydata_listid);
 	}
@@ -8020,7 +8362,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 
   /* reallocate dbvals to use server allocation */
   DB_VALUE *server_db_values = qmgr_server_db_values (thread_p, dbval_cnt, dbvals, &error);
-  if (!error)
+  if (!error && xtran_refuse_in_prepared_tran (thread_p) == NO_ERROR)
     {
       /* call the server routine of query execute */
       save_query_request = sp_Sa_query_request;
@@ -8069,6 +8411,15 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
   char *reply;
   char *page_ptr;
   int page_size, dummy_plan_size;
+
+  /* a locator among the host variables must be one this client was given, or name a table the user may read */
+  for (i = 0; i < dbval_cnt; i++)
+    {
+      if (internal_lob_locator_check_value (&dbval_ptr[i]) != NO_ERROR)
+	{
+	  return NULL;
+	}
+    }
 
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
@@ -8121,8 +8472,11 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
       if (replydata != NULL && size)
 	{
 	  ptr = or_unpack_unbound_listid (replydata, (void **) (&regu_result));
-	  regu_result->last_pgptr = NULL;
-	  if (page_size)
+	  if (ptr == NULL)
+	    {
+	      qmgr_give_up_result (page_ptr, query_idp);
+	    }
+	  else if (page_size)
 	    {
 	      regu_result->last_pgptr = page_ptr;
 	    }
@@ -8146,7 +8500,7 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
 
   /* CBRD-27583: an object as its OID, as qmgr_execute_query sends it */
   DB_VALUE *server_db_values = qmgr_server_db_values (thread_p, dbval_cnt, dbval_ptr, &error);
-  if (!error)
+  if (!error && xtran_refuse_in_prepared_tran (thread_p) == NO_ERROR)
     {
       sp_Sa_query_request = true;
       regu_result =
@@ -8189,8 +8543,8 @@ qmgr_end_query (QUERY_ID query_id)
   net_Deferred_end_queries[net_Deferred_end_queries_count++] = query_id;
   if (net_Deferred_end_queries_count < NET_DEFER_END_QUERIES_MAX)
     {
-      /* Do not create a request for now. Defer it until NET_DEFER_END_QUERIES_MAX requests are collected or until
-       * commit/abort. */
+      /* Do not create a request for now. The next qmgr_execute_query () or commit takes the queries along. They need a
+       * request only when NET_DEFER_END_QUERIES_MAX of them are collected before that. */
       return NO_ERROR;
     }
   assert (net_Deferred_end_queries_count == NET_DEFER_END_QUERIES_MAX);
@@ -8230,6 +8584,36 @@ qmgr_end_query (QUERY_ID query_id)
 
   return success;
 #endif /* !CS_MODE */
+}
+
+/*
+ * qmgr_hold_closed_queries () - hold the closed queries off the execute requests that do not commit, or stop
+ *   hold(in): whether to hold them
+ *
+ * The query of a cached subquery keeps its cache entry in use, and a full cache may delete the entry once the query
+ * ends. The statement reads the entry after the subquery, maybe after other requests of its own (a MERGE that the
+ * client runs in parts), so its subqueries hold the closed queries until the statement has run.
+ */
+void
+qmgr_hold_closed_queries (bool hold)
+{
+#if defined (CS_MODE)
+  net_Deferred_end_queries_held = hold;
+#endif /* CS_MODE */
+}
+
+/*
+ * qmgr_closed_queries_held () - whether the closed queries are held (qmgr_hold_closed_queries ())
+ *   return: true while they are held
+ */
+bool
+qmgr_closed_queries_held (void)
+{
+#if defined (CS_MODE)
+  return net_Deferred_end_queries_held;
+#else /* CS_MODE */
+  return false;
+#endif /* CS_MODE */
 }
 
 /*
@@ -9458,6 +9842,390 @@ error:
 }
 
 /*
+ * logtb_unpack_time - unpack a msec time packed as two ints (xlog_2pc_get_pack_global_tran_info)
+ */
+static char *
+logtb_unpack_time (char *ptr, INT64 * msec)
+{
+  int high, low;
+
+  ptr = or_unpack_int (ptr, &high);
+  ptr = or_unpack_int (ptr, &low);
+  *msec = (((INT64) high) << 32) | (INT64) (unsigned int) low;
+
+  return ptr;
+}
+
+/*
+ * logtb_get_global_tran_info - get the distributed (2PC) transaction information of the server
+ *
+ * return: the information, or NULL on error; free it with logtb_free_global_tran_info
+ */
+GLOBAL_TRAN_INFO *
+logtb_get_global_tran_info (void)
+{
+  GLOBAL_TRAN_INFO *info = NULL;
+  char *buffer = NULL, *ptr;
+  int bufsize = 0, i, ival, error;
+
+#if defined(CS_MODE)
+  int req_error;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  req_error =
+    net_client_request2 (NET_SERVER_LOG_GETPACK_GLOBAL_TRAN, NULL, 0, reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0,
+			 &buffer, &bufsize);
+  if (req_error)
+    {
+      assert (er_errid () != NO_ERROR);
+      error = er_errid ();
+    }
+  else
+    {
+      /* first word is buffer size, second is error code */
+      ptr = or_unpack_int (reply, &ival);
+      ptr = or_unpack_int (ptr, &ival);
+      error = ival;
+    }
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xlog_2pc_get_pack_global_tran_info (thread_p, &buffer, &bufsize);
+
+  exit_server (*thread_p);
+#endif /* !CS_MODE */
+
+  if (error != NO_ERROR || buffer == NULL)
+    {
+      if (error == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
+      goto error;
+    }
+
+  info = (GLOBAL_TRAN_INFO *) calloc (1, sizeof (GLOBAL_TRAN_INFO));
+  if (info == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (GLOBAL_TRAN_INFO));
+      goto error;
+    }
+  info->buffer = buffer;
+  buffer = NULL;
+
+  ptr = logtb_unpack_time (info->buffer, &info->server_time);
+
+  ptr = or_unpack_int (ptr, &info->num_branches);
+  if (info->num_branches > 0)
+    {
+      info->branches = (GLOBAL_TRAN_BRANCH *) calloc (info->num_branches, sizeof (GLOBAL_TRAN_BRANCH));
+      if (info->branches == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_branches * sizeof (GLOBAL_TRAN_BRANCH));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_branches; i++)
+    {
+      GLOBAL_TRAN_BRANCH *branch = &info->branches[i];
+
+      ptr = or_unpack_int (ptr, &branch->tran_index);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->state = (TRAN_STATE) ival;
+      ptr = or_unpack_int (ptr, &branch->local_gtrid);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->loose_end = (ival != 0);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->restored = (ival != 0);
+      ptr = or_unpack_int (ptr, &branch->process_id);
+      ptr = or_unpack_int (ptr, &branch->format_id);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->heuristic_decision = (char) ival;
+      ptr = logtb_unpack_time (ptr, &branch->prepare_time);
+      ptr = or_unpack_string_nocopy (ptr, &branch->gtrid);
+      ptr = or_unpack_string_nocopy (ptr, &branch->bqual);
+      ptr = or_unpack_string_nocopy (ptr, &branch->db_user);
+      ptr = or_unpack_string_nocopy (ptr, &branch->host_name);
+      ptr = or_unpack_string_nocopy (ptr, &branch->program_name);
+    }
+
+  ptr = or_unpack_int (ptr, &info->num_coords);
+  if (info->num_coords > 0)
+    {
+      info->coords = (GLOBAL_TRAN_COORD *) calloc (info->num_coords, sizeof (GLOBAL_TRAN_COORD));
+      if (info->coords == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_coords * sizeof (GLOBAL_TRAN_COORD));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_coords; i++)
+    {
+      GLOBAL_TRAN_COORD *coord = &info->coords[i];
+
+      ptr = or_unpack_int (ptr, &coord->tran_index);
+      ptr = or_unpack_int (ptr, &ival);
+      coord->state = (TRAN_STATE) ival;
+      ptr = or_unpack_int (ptr, &coord->gtrid);
+      ptr = or_unpack_int (ptr, &coord->bqual);
+      ptr = or_unpack_string_nocopy (ptr, &coord->conn_url);
+      ptr = or_unpack_string_nocopy (ptr, &coord->user_name);
+    }
+
+  ptr = or_unpack_int (ptr, &info->num_pending);
+  if (info->num_pending > 0)
+    {
+      info->pending = (GLOBAL_TRAN_PENDING *) calloc (info->num_pending, sizeof (GLOBAL_TRAN_PENDING));
+      if (info->pending == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_pending * sizeof (GLOBAL_TRAN_PENDING));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_pending; i++)
+    {
+      GLOBAL_TRAN_PENDING *pending = &info->pending[i];
+
+      ptr = or_unpack_int (ptr, &pending->gtrid);
+      ptr = or_unpack_int (ptr, &pending->bqual);
+      ptr = or_unpack_int (ptr, &ival);
+      pending->decision = (char) ival;
+      ptr = or_unpack_int (ptr, &ival);
+      pending->in_flight = (ival != 0);
+      ptr = or_unpack_int (ptr, &pending->fail_count);
+      ptr = or_unpack_int (ptr, &pending->last_error);
+      ptr = logtb_unpack_time (ptr, &pending->queued_time);
+      ptr = logtb_unpack_time (ptr, &pending->last_try_time);
+      ptr = or_unpack_string_nocopy (ptr, &pending->conn_url);
+      ptr = or_unpack_string_nocopy (ptr, &pending->user_name);
+      ptr = or_unpack_string_nocopy (ptr, &pending->last_error_msg);
+    }
+
+  ptr = or_unpack_int (ptr, &info->num_heuristics);
+  if (info->num_heuristics > 0)
+    {
+      info->heuristics = (GLOBAL_TRAN_HEURISTIC *) calloc (info->num_heuristics, sizeof (GLOBAL_TRAN_HEURISTIC));
+      if (info->heuristics == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_heuristics * sizeof (GLOBAL_TRAN_HEURISTIC));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_heuristics; i++)
+    {
+      GLOBAL_TRAN_HEURISTIC *heuristic = &info->heuristics[i];
+
+      ptr = or_unpack_int (ptr, &heuristic->format_id);
+      ptr = or_unpack_int (ptr, &ival);
+      heuristic->decision = (char) ival;
+      ptr = or_unpack_int (ptr, &heuristic->tran_index);
+      ptr = or_unpack_int (ptr, &heuristic->conflict_count);
+      ptr = logtb_unpack_time (ptr, &heuristic->decided_time);
+      ptr = logtb_unpack_time (ptr, &heuristic->last_conflict_time);
+      ptr = or_unpack_string_nocopy (ptr, &heuristic->gtrid);
+      ptr = or_unpack_string_nocopy (ptr, &heuristic->bqual);
+    }
+
+  if (ptr == NULL || (int) (ptr - info->buffer) != bufsize)
+    {
+      /* unpacking didn't match size, garbage */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      goto error;
+    }
+
+  return info;
+
+error:
+  if (buffer != NULL)
+    {
+      free_and_init (buffer);
+    }
+  if (info != NULL)
+    {
+      logtb_free_global_tran_info (info);
+    }
+
+  return NULL;
+}
+
+/*
+ * logtb_free_global_tran_info - free what logtb_get_global_tran_info returned
+ */
+void
+logtb_free_global_tran_info (GLOBAL_TRAN_INFO * info)
+{
+  if (info == NULL)
+    {
+      return;
+    }
+
+  if (info->branches != NULL)
+    {
+      free_and_init (info->branches);
+    }
+  if (info->coords != NULL)
+    {
+      free_and_init (info->coords);
+    }
+  if (info->pending != NULL)
+    {
+      free_and_init (info->pending);
+    }
+  if (info->heuristics != NULL)
+    {
+      free_and_init (info->heuristics);
+    }
+  if (info->buffer != NULL)
+    {
+      free_and_init (info->buffer);
+    }
+  free_and_init (info);
+}
+
+/*
+ * log_2pc_pack_xid - pack an XID for NET_SERVER_LOG_2PC_RESOLVE and NET_SERVER_LOG_2PC_CHECK_HEURISTIC: formatID,
+ *                    gtrid_length and bqual_length as ints, then the XIDDATASIZE bytes of data (zeros without one)
+ */
+static char *
+log_2pc_pack_xid (char *ptr, const XID * xid)
+{
+  if (xid == NULL)
+    {
+      ptr = or_pack_int (ptr, -1);
+      ptr = or_pack_int (ptr, 0);
+      ptr = or_pack_int (ptr, 0);
+      memset (ptr, 0, XIDDATASIZE);
+      return ptr + XIDDATASIZE;
+    }
+
+  ptr = or_pack_int (ptr, (int) xid->formatID);
+  ptr = or_pack_int (ptr, (int) xid->gtrid_length);
+  ptr = or_pack_int (ptr, (int) xid->bqual_length);
+  memcpy (ptr, xid->data, XIDDATASIZE);
+  return ptr + XIDDATASIZE;
+}
+
+/*
+ * log_2pc_resolve - cubrid killtran on a distributed (2PC) transaction
+ *
+ * return: NO_ERROR or error code
+ *
+ *   op(in): LOG_2PC_RESOLVE_OP
+ *   tran_index(in): transaction index of a prepared branch, when xid is NULL (commit or rollback)
+ *   xid(in): XID of a prepared branch or of a heuristic decision, or NULL
+ *   gtrid(in), bqual(in): when xid is NULL, the undelivered decision of a coordinator (forget)
+ *   new_tran_index(out): the transaction index of the client afterwards; NULL_TRAN_INDEX when it does not change
+ */
+int
+log_2pc_resolve (int op, int tran_index, const XID * xid, int gtrid, int bqual, int *new_tran_index)
+{
+  int error = NO_ERROR;
+
+  *new_tran_index = NULL_TRAN_INDEX;
+
+#if defined(CS_MODE)
+  int req_error;
+  char *ptr;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 8 + XIDDATASIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  ptr = or_pack_int (request, op);
+  ptr = or_pack_int (ptr, tran_index);
+  ptr = or_pack_int (ptr, (xid != NULL) ? 1 : 0);
+  ptr = or_pack_int (ptr, gtrid);
+  ptr = or_pack_int (ptr, bqual);
+  ptr = log_2pc_pack_xid (ptr, xid);
+
+  req_error =
+    net_client_request (NET_SERVER_LOG_2PC_RESOLVE, request, (int) (ptr - request), reply,
+			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (req_error)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  ptr = or_unpack_int (reply, &error);
+  ptr = or_unpack_int (ptr, new_tran_index);
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  switch (op)
+    {
+    case LOG_2PC_RESOLVE_COMMIT_PREPARED:
+    case LOG_2PC_RESOLVE_ROLLBACK_PREPARED:
+      error = xlog_2pc_heuristic_end (thread_p, (xid != NULL) ? NULL_TRAN_INDEX : tran_index, xid, gtrid,
+				      op == LOG_2PC_RESOLVE_COMMIT_PREPARED, new_tran_index);
+      break;
+    case LOG_2PC_RESOLVE_FORGET:
+      error = xlog_2pc_forget (thread_p, xid, gtrid, bqual);
+      break;
+    default:
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      error = ER_OBJ_INVALID_ARGUMENTS;
+      break;
+    }
+
+  exit_server (*thread_p);
+#endif /* !CS_MODE */
+
+  return error;
+}
+
+/*
+ * log_2pc_check_heuristic - check the decision of a coordinator for a branch that is no longer prepared against the
+ *                           heuristic decision cubrid killtran made for it
+ *
+ * return: NO_ERROR, or ER_LOG_2PC_HEURISTIC_MISMATCH when the decisions disagree
+ *
+ *   xid(in): XID of the branch
+ *   commit(in): the decision of the coordinator
+ */
+int
+log_2pc_check_heuristic (const XID * xid, bool commit)
+{
+  int error = NO_ERROR;
+
+#if defined(CS_MODE)
+  int req_error;
+  char *ptr;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 4 + XIDDATASIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  ptr = or_pack_int (request, commit ? 1 : 0);
+  ptr = log_2pc_pack_xid (ptr, xid);
+
+  req_error =
+    net_client_request (NET_SERVER_LOG_2PC_CHECK_HEURISTIC, request, (int) (ptr - request), reply,
+			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (req_error)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  (void) or_unpack_int (reply, &error);
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xlog_2pc_check_heuristic (thread_p, xid, commit);
+
+  exit_server (*thread_p);
+#endif /* !CS_MODE */
+
+  return error;
+}
+
+/*
  * logtb_dump_trantable -
  *
  * return:
@@ -9619,6 +10387,94 @@ btree_get_index_key_type (BTID btid, TP_DOMAIN ** key_type_p)
 
   exit_server (*thread_p);
 
+  return error;
+#endif /* !CS_MODE */
+}
+
+/*
+ * btree_get_min_or_max_key () - the smallest or largest visible key of an index, its first column for a
+ *				  multi-column index
+ *   return: error code
+ *   btid(in): index
+ *   key(out): the key, NULL when the index holds no visible non-NULL key; the caller clears it
+ *   find_min_key(in): nonzero for the smallest key, zero for the largest
+ */
+int
+btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
+{
+#if defined(CS_MODE)
+  int error;
+  OR_ALIGNED_BUF (OR_BTID_ALIGNED_SIZE + OR_INT_SIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  char *reply_data = NULL;
+  int reply_data_size = 0;
+
+  db_make_null (key);
+
+  ptr = or_pack_btid (request, btid);
+  ptr = or_pack_int (ptr, find_min_key);
+
+  error = net_client_request2 (NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			       OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &reply_data, &reply_data_size);
+  if (error == NO_ERROR)
+    {
+      ptr = or_unpack_int (reply, &reply_data_size);
+      ptr = or_unpack_int (ptr, &error);
+      if (error == NO_ERROR && reply_data != NULL && reply_data_size > 0)
+	{
+	  DB_VALUE unpacked;
+
+	  /* an unpacked string may point into reply_data, which is freed below: keep a copy */
+	  db_make_null (&unpacked);
+	  error = or_unpack_value (reply_data, &unpacked) != NULL ? pr_clone_value (&unpacked, key) : er_errid ();
+	  pr_clear_value (&unpacked);
+	}
+    }
+  if (reply_data != NULL)
+    {
+      free_and_init (reply_data);
+    }
+  return error;
+#else /* CS_MODE */
+  int error;
+  THREAD_ENTRY *thread_p = enter_server ();
+  DB_VALUE server_key;
+  char *buffer = NULL;
+
+  /* The server makes the key in its own heap, and the caller clears it as a value of the client: a string key
+   * cleared that way did not come back from the workspace's free. Hand it over packed, as the client-server
+   * request does. */
+  db_make_null (key);
+  db_make_null (&server_key);
+  error = xbtree_get_min_or_max_key (thread_p, btid, &server_key, find_min_key);
+  if (error == NO_ERROR && !DB_IS_NULL (&server_key))
+    {
+      buffer = (char *) malloc (or_db_value_size (&server_key));
+      if (buffer == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) or_db_value_size (&server_key));
+	}
+      else
+	{
+	  (void) or_pack_value (buffer, &server_key);
+	}
+    }
+  pr_clear_value (&server_key);
+
+  exit_server (*thread_p);
+
+  if (buffer != NULL)
+    {
+      if (or_unpack_value (buffer, key) == NULL)
+	{
+	  error = er_errid ();
+	}
+      free (buffer);
+    }
   return error;
 #endif /* !CS_MODE */
 }
@@ -10284,7 +11140,7 @@ logwr_get_log_pages (LOGWR_CONTEXT * ctx_ptr)
 	}
     }
 
-  er_log_debug (ARG_FILE_LINE, "logwr_get_log_pages, fpageid(%lld), mode(%s)", first_pageid_torecv,
+  er_log_debug (ARG_FILE_LINE, "logwr_get_log_pages, fpageid(%lld), mode(%s)", (long long) first_pageid_torecv,
 		mode == LOGWR_MODE_SYNC ? "sync" : (mode == LOGWR_MODE_ASYNC ? "async" : "semisync"));
 
   save_mode = logwr_Gl.mode;
@@ -11015,6 +11871,91 @@ log_get_mvcc_snapshot (void)
 }
 
 /*
+ * log_export_mvcc_snapshot () - pin the snapshot of the transaction for the other connections of this client
+ *
+ * return : error code
+ * tran_index (out) : the transaction, for log_import_mvcc_snapshot ()
+ * trid (out) : its id
+ */
+int
+log_export_mvcc_snapshot (int *tran_index, int *trid)
+{
+#if defined(CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int err;
+
+  err = net_client_request (NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT, NULL, 0, reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL,
+			    0, NULL, 0);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  ptr = or_unpack_int (reply, &err);
+  ptr = or_unpack_int (ptr, tran_index);
+  (void) or_unpack_int (ptr, trid);
+
+  return err;
+#else /* !CS_MODE */
+  int err;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  err = xlogtb_export_mvcc_snapshot (thread_p, tran_index, trid);
+
+  exit_server (*thread_p);
+
+  return err;
+#endif /* CS_MODE */
+}
+
+/*
+ * log_import_mvcc_snapshot () - take over the snapshot another connection of this client exported
+ *
+ * return : error code
+ * tran_index (in) : from log_export_mvcc_snapshot ()
+ * trid (in) : likewise
+ */
+int
+log_import_mvcc_snapshot (int tran_index, int trid)
+{
+#if defined(CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_request;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int err;
+
+  ptr = or_pack_int (request, tran_index);
+  (void) or_pack_int (ptr, trid);
+
+  err = net_client_request (NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			    OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  (void) or_unpack_int (reply, &err);
+
+  return err;
+#else /* !CS_MODE */
+  int err;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  err = xlogtb_import_mvcc_snapshot (thread_p, tran_index, trid);
+
+  exit_server (*thread_p);
+
+  return err;
+#endif /* CS_MODE */
+}
+
+/*
  * locator_upgrade_instances_domain () - performs an upgrade of domain for
  *					 instances of a class
  * return : NO_ERROR if all OK, error status otherwise
@@ -11206,6 +12147,11 @@ tran_lock_rep_read (LOCK lock_rr_tran)
   char *request, *reply, *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
 
+  if (lock_rr_tran == NULL_LOCK)
+    {
+      return NO_ERROR;
+    }
+
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -11218,6 +12164,11 @@ tran_lock_rep_read (LOCK lock_rr_tran)
   if (!req_error)
     {
       ptr = or_unpack_int (reply, &req_error);
+      if (req_error != NO_ERROR && er_errid () == ER_LK_UNILATERALLY_ABORTED)
+	{
+	  /* the server has rolled back the deadlock victim */
+	  (void) tran_abort_only_client (false);
+	}
     }
 
   if (req_error == NO_ERROR)
@@ -11875,7 +12826,8 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 
   packing_packer packer;
   cubmem::extensible_block eb;
-  packer.set_buffer_and_pack_all (eb, sig, args);
+  int query_timeout = tran_get_query_timeout ();
+  packer.set_buffer_and_pack_all (eb, sig, args, query_timeout);
 
   {
     OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
@@ -11902,6 +12854,12 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 	if (data_reply_size > 0)
 	  {
 	    unpacker.unpack_all (result, out_args);
+	    if (unpacker.has_error ())
+	      {
+		pr_clear_value_vector (out_args);
+		free_and_init (data_reply);
+		return er_errid ();
+	      }
 	  }
       }
     else
@@ -11941,7 +12899,11 @@ error:
     DB_VALUE ret_value;
     db_make_null (&ret_value);
     cubpl::executor executor ((cubpl::pl_signature &) sig);
-    req_error = executor.fetch_args_peek (args);
+    req_error = xtran_refuse_in_prepared_tran (thread_p);
+    if (req_error == NO_ERROR)
+      {
+	req_error = executor.fetch_args_peek (args);
+      }
     if (req_error == NO_ERROR)
       {
 	req_error = executor.execute (ret_value);
@@ -11965,7 +12927,8 @@ error:
 	    err_msg.assign (er_msg ());
 	  }
 
-	if (req_error != ER_SM_INVALID_METHOD_ENV)	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	if (req_error != ER_SM_INVALID_METHOD_ENV	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	    && req_error != ER_OUT_OF_VIRTUAL_MEMORY)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	    req_error = ER_SP_EXECUTE_ERROR;
@@ -11986,6 +12949,11 @@ error:
     {
       db_make_null (&result);
       unpacker.unpack_all (result, out_args);
+      if (unpacker.has_error ())
+	{
+	  pr_clear_value_vector (out_args);
+	  req_error = er_errid ();
+	}
     }
   else
     {
@@ -12225,7 +13193,7 @@ flashback_get_loginfo (int trid, char *user, OID * classlist, int num_class, LOG
 }
 
 int
-plcsql_transfer_file (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COMPILE_RESPONSE & compile_response)
+plcsql_compile (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COMPILE_RESPONSE & compile_response)
 {
   int req_error = NO_ERROR;
 #if defined(CS_MODE)
@@ -12240,7 +13208,7 @@ plcsql_transfer_file (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COM
 
   OR_ALIGNED_BUF (3 * OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  req_error = net_client_request_method_callback (NET_SERVER_PLCSQL_TRANSFER_FILE, eb.get_ptr (),
+  req_error = net_client_request_method_callback (NET_SERVER_PLCSQL_COMPILE, eb.get_ptr (),
 						  (int) packer.get_current_size (),
 						  reply, OR_ALIGNED_BUF_SIZE (a_reply), &data_reply, &data_reply_size);
   if (req_error != NO_ERROR)
@@ -12465,18 +13433,17 @@ tdes_set_query_start_info (char *sql_user_text)
 }
 
 /*
- * tdes_reset_query_start_info () - reset the query start time if the statement is a DDL statement
+ * tdes_reset_query_start_info () - reset the query start time and sql text set by tdes_set_query_start_info (),
+ *                                  keeping the error of the caller
  *   return:  none
- *   node(in): node to check if the statement is DDL
  */
 void
-tdes_reset_query_start_info (PT_NODE * node)
+tdes_reset_query_start_info (void)
 {
 #if defined(CS_MODE)
-  if (pt_is_ddl_statement (node))
-    {
-      net_client_request (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
-    }
+  /* a connection that a kill closed during the DDL is left for the next request to find: ending it here as a server
+   * down turns the error of the statement into one that makes CCI reconnect and run the statement again */
+  net_client_request_best_effort (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0);
 #endif
 }
 
@@ -12618,6 +13585,7 @@ file_dump_file_list (FILE * outfp, bool invalid_only)
 
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
+  memset (reply, 0, OR_ALIGNED_BUF_SIZE (a_reply));
 
   (void) or_pack_int (request, (int) invalid_only);
 
@@ -12707,10 +13675,12 @@ stream_roll_back_given_up (bool reaches_transaction)
       return;
     }
 
-  /* the error that ended the upload is the one to report */
+  /* the error that ended the upload is the one to report. A rollback that finds the transaction already aborted
+   * by the server (killed) aborts it whole and clears the saved errors (tran_unilaterally_abort ()), so restore
+   * only what is still saved: the abort error is then the one to report. */
   er_stack_push ();
   (void) tran_abort_upto_system_savepoint (savepoint);
-  er_stack_pop ();
+  er_restore_last_error ();
 }
 
 static void
@@ -12964,6 +13934,765 @@ file_clean_invalid_file (int *heap, int *heap_ovf, int *btree, int *btree_ovf)
 
   return success;
 #endif /* !CS_MODE */
+}
+
+int
+internal_lob_dml_make_slot_value (DB_VALUE * value, DB_TYPE type, int slot)
+{
+  char marker_text[64];
+  int marker_len;
+
+  if (value == NULL || (type != DB_TYPE_BLOB && type != DB_TYPE_CLOB) || slot < 0)
+    {
+      return stream_session_set_error ("invalid LOB DML slot value");
+    }
+
+  marker_len = snprintf (marker_text, sizeof (marker_text), INTERNAL_LOB_DML_SLOT_PREFIX "%d", slot);
+  if (marker_len <= 0 || marker_len >= (int) sizeof (marker_text))
+    {
+      return stream_session_set_error ("LOB DML slot value is too large");
+    }
+
+  return db_make_internal_lob_marker_value (value, type, marker_text, marker_len,
+					    DB_VALUE_INTERNAL_LOB_MARKER_DML_SLOT);
+}
+
+int
+internal_lob_dml_from_init (const XASL_ID * xasl_id, int dbval_count, const DB_VALUE * dbvals,
+			    QUERY_FLAG query_flag, const CACHE_TIME * client_cache_time, int query_timeout,
+			    const internal_lob_dml_slot_config * slot_configs, int slot_count)
+{
+#if defined(CS_MODE)
+  size_t packed_dbvals_size = 0;
+  size_t config_size;
+  char *config = NULL;
+  char *packed_dbvals = NULL;
+  char *ptr;
+  char *packed_dbvals_size_ptr;
+  char *packed_dbvals_ptr;
+  int packed_dbvals_length;
+  int error;
+
+  if (xasl_id == NULL || XASL_ID_IS_NULL (xasl_id) || dbval_count < 0 || (dbval_count > 0 && dbvals == NULL)
+      || client_cache_time == NULL || query_timeout < 0 || slot_configs == NULL || slot_count <= 0
+      || slot_count > 1024 || IS_QUERY_EXECUTE_WITH_COMMIT (query_flag) || IS_TRAN_AUTO_COMMIT (query_flag))
+    {
+      return stream_session_set_error ("invalid LOB DML client configuration");
+    }
+
+  for (int i = 0; i < dbval_count; i++)
+    {
+      error = internal_lob_locator_check_value (&dbvals[i]);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  for (int i = 0; i < dbval_count; i++)
+    {
+      packed_dbvals_size += OR_VALUE_ALIGNED_SIZE ((DB_VALUE *) & dbvals[i]);
+      if (packed_dbvals_size > INT_MAX)
+	{
+	  return stream_session_set_error ("LOB DML parameter data is too large");
+	}
+    }
+
+  config_size = OR_INT_SIZE + OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE
+    + (size_t) slot_count *INTERNAL_LOB_DML_SLOT_CONFIG_SIZE + packed_dbvals_size;
+  if (config_size > INT_MAX)
+    {
+      return stream_session_set_error ("LOB DML configuration is too large");
+    }
+
+  config = (char *) malloc (config_size);
+  if (packed_dbvals_size > 0)
+    {
+      packed_dbvals = (char *) malloc (packed_dbvals_size);
+    }
+  if (config == NULL || (packed_dbvals_size > 0 && packed_dbvals == NULL))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, config_size);
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto exit;
+    }
+
+  ptr = or_pack_int (config, INTERNAL_LOB_DML_CONFIG_VERSION);
+  OR_PACK_XASL_ID (ptr, xasl_id);
+  ptr = or_pack_int (ptr, dbval_count);
+  packed_dbvals_size_ptr = ptr;
+  ptr = or_pack_int (ptr, 0);
+  ptr = or_pack_int (ptr, query_flag);
+  OR_PACK_CACHE_TIME (ptr, client_cache_time);
+  ptr = or_pack_int (ptr, query_timeout);
+  ptr = or_pack_int (ptr, slot_count);
+
+  for (int i = 0; i < slot_count; i++)
+    {
+      INT64 data_length = (INT64) slot_configs[i].data_length;
+      INT64 logical_length = (INT64) slot_configs[i].logical_length;
+
+      ptr = or_pack_int (ptr, (int) slot_configs[i].type);
+      OR_PUT_INT64 (ptr, &data_length);
+      ptr += OR_INT64_SIZE;
+      OR_PUT_INT64 (ptr, &logical_length);
+      ptr += OR_INT64_SIZE;
+      ptr = or_pack_int (ptr, slot_configs[i].flags);
+      ptr = or_pack_oid (ptr, &slot_configs[i].class_oid);
+    }
+
+  packed_dbvals_ptr = packed_dbvals;
+  for (int i = 0; i < dbval_count; i++)
+    {
+      packed_dbvals_ptr = or_pack_db_value (packed_dbvals_ptr, (DB_VALUE *) & dbvals[i]);
+    }
+  packed_dbvals_length = packed_dbvals_size > 0 ? CAST_BUFLEN (packed_dbvals_ptr - packed_dbvals) : 0;
+  OR_PUT_INT (packed_dbvals_size_ptr, packed_dbvals_length);
+  if (packed_dbvals_length > 0)
+    {
+      memcpy (ptr, packed_dbvals, (size_t) packed_dbvals_length);
+      ptr += packed_dbvals_length;
+    }
+
+  error = stream_from_init (STREAM_KIND_INTERNAL_LOB_DML, config, CAST_BUFLEN (ptr - config));
+
+exit:
+  free_and_init (packed_dbvals);
+  free_and_init (config);
+  return error;
+#else /* SA_MODE */
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DB_UNIMPLEMENTED, 1,
+	  "LOB DML stream is only used in client/server mode");
+  return ER_DB_UNIMPLEMENTED;
+#endif /* CS_MODE */
+}
+
+int
+internal_lob_dml_from_send_data (int slot, DB_BIGINT offset, const char *data, int data_len)
+{
+#if defined(CS_MODE)
+  const int frame_header_size = OR_INT_SIZE + OR_INT64_SIZE;
+  char *frame;
+  int error;
+  INT64 packed_offset = (INT64) offset;
+
+  if (slot < 0 || offset < 0 || data_len < 0 || (data_len > 0 && data == NULL)
+      || data_len > INT_MAX - frame_header_size)
+    {
+      return stream_session_set_error ("invalid LOB DML payload frame");
+    }
+
+  frame = (char *) malloc ((size_t) frame_header_size + data_len);
+  if (frame == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) frame_header_size + data_len);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  OR_PUT_INT (frame, slot);
+  OR_PUT_INT64 (frame + OR_INT_SIZE, &packed_offset);
+  if (data_len > 0)
+    {
+      memcpy (frame + frame_header_size, data, (size_t) data_len);
+    }
+  error = stream_from_send_data (frame, frame_header_size + data_len);
+  free_and_init (frame);
+  return error;
+#else /* SA_MODE */
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DB_UNIMPLEMENTED, 1,
+	  "LOB DML stream is only used in client/server mode");
+  return ER_DB_UNIMPLEMENTED;
+#endif /* CS_MODE */
+}
+
+/*
+ * internal_lob_dml_from_end () - stream_from_end () for STREAM_KIND_INTERNAL_LOB_DML, whose END runs the statement
+ *   return: error code
+ *   count(out): the statement's row count
+ *
+ * A stored procedure of the statement may call back here before the reply, so END is served as an execute is.
+ */
+int
+internal_lob_dml_from_end (INT64 * count)
+{
+#if defined(CS_MODE)
+  int rc = ER_FAILED;
+  char *replydata_listid = NULL, *replydata_page = NULL;
+  int replydata_listid_size = 0, replydata_page_size = 0;
+
+  OR_ALIGNED_BUF (2 * OR_INT_SIZE + OR_BIGINT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  *count = 0;
+
+  int req_error = net_client_request_with_callback (NET_SERVER_INTERNAL_LOB_DML_END, NULL, 0, reply,
+						    OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0, &replydata_listid,
+						    &replydata_listid_size, &replydata_page, &replydata_page_size,
+						    NULL, NULL);
+
+  /* as in stream_from_end (): the server drops the session on END whether or not it reported an error */
+  stream_Is_open = false;
+
+  if (!req_error)
+    {
+      char *ptr;
+      ptr = or_unpack_int (reply + OR_INT_SIZE, &rc);	/* past END_CALLBACK */
+      ptr = or_unpack_int64 (ptr, count);
+    }
+  rc = stream_request_error (req_error, rc);
+  if (rc != NO_ERROR)
+    {
+      stream_roll_back_given_up (!req_error && rc != ER_LK_UNILATERALLY_ABORTED);
+    }
+  stream_Savepoint = NULL;
+
+  return rc;
+#else /* SA_MODE */
+  *count = 0;
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DB_UNIMPLEMENTED, 1,
+	  "LOB DML stream is only used in client/server mode");
+  return ER_DB_UNIMPLEMENTED;
+#endif /* CS_MODE */
+}
+
+/*
+ * Locators the server sent this client, in query results or fetched objects. A locator names only the base table,
+ * so one this client was given (perhaps through a view) is usable as it is; any other must pass the SELECT
+ * privilege of its table, the check an OID read gets.
+ */
+#if defined (CS_MODE)
+static internal_lob_issued_locators internal_lob_Issued;
+
+/* NET_SERVER_INTERNAL_LOB_ISSUED: keep keys in the client's server session, or find one key there */
+static int
+internal_lob_issued_request (int op, const std::uint64_t * keys, int count, bool * found)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  int request_size = OR_INT_SIZE * 2 + count * OR_INT64_SIZE;
+  char *request;
+  char *ptr;
+  int reply_found = 0;
+  int err;
+
+  request = (char *) malloc ((size_t) request_size);
+  if (request == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) request_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  ptr = or_pack_int (request, op);
+  ptr = or_pack_int (ptr, count);
+  for (int i = 0; i < count; i++)
+    {
+      ptr = or_pack_int64 (ptr, (INT64) keys[i]);
+    }
+
+  err = net_client_request (NET_SERVER_INTERNAL_LOB_ISSUED, request, request_size, reply,
+			    OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  free_and_init (request);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  ptr = or_unpack_int (reply, &err);
+  (void) or_unpack_int (ptr, &reply_found);
+  if (found != NULL)
+    {
+      *found = (err == NO_ERROR && reply_found != 0);
+    }
+  return err;
+}
+#endif /* CS_MODE */
+
+/*
+ * internal_lob_locator_note_issued () - Remember a locator the server sent this client.
+ */
+void
+internal_lob_locator_note_issued (const char *locator, int size)
+{
+#if defined (CS_MODE)
+  INTERNAL_LOB_MARKER_LOCATOR_FIELDS fields;
+  int consumed = 0;
+
+  if (locator == NULL || !internal_lob_marker_parse_locator_fields (locator, size, &fields, &consumed))
+    {
+      return;
+    }
+
+  internal_lob_Issued.add (internal_lob_issued_locators::key (fields.volid, fields.pageid, fields.slotid,
+							      fields.stamp));
+#endif /* CS_MODE */
+}
+
+/*
+ * internal_lob_locator_forget_issued () - Forget them when the client session ends or a CAS takes the next client.
+ */
+void
+internal_lob_locator_forget_issued (void)
+{
+#if defined (CS_MODE)
+  internal_lob_Issued.clear ();
+#endif /* CS_MODE */
+}
+
+/*
+ * internal_lob_locator_hand_over_issued () - Move them to the client's server session, which a CAS that serves the
+ *   client next looks in; done when a CAS lets a client go and keeps its session.
+ */
+int
+internal_lob_locator_hand_over_issued (void)
+{
+#if defined (CS_MODE)
+  // *INDENT-OFF*
+  std::vector<std::uint64_t> keys;
+  // *INDENT-ON*
+
+  internal_lob_Issued.take (keys);
+  if (keys.empty ())
+    {
+      return NO_ERROR;
+    }
+  return internal_lob_issued_request (INTERNAL_LOB_ISSUED_KEEP, keys.data (), (int) keys.size (), NULL);
+#else /* CS_MODE */
+  return NO_ERROR;
+#endif /* CS_MODE */
+}
+
+/*
+ * internal_lob_locator_check_access () - May the current user read the value this locator names?
+ *   return: NO_ERROR, or ER_AU_SELECT_FAILURE (or the error that stopped the check)
+ */
+int
+internal_lob_locator_check_access (const char *locator, int size)
+{
+#if defined (CS_MODE)
+  INTERNAL_LOB_MARKER_LOCATOR_FIELDS fields;
+  int consumed = 0;
+  OID class_oid;
+  MOP class_mop;
+  SM_CLASS *class_ = NULL;
+  int is_class;
+  int au_save;
+  int error;
+
+  if (locator == NULL || !internal_lob_marker_parse_locator_fields (locator, size, &fields, &consumed))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_SELECT_FAILURE, 0);
+      return ER_AU_SELECT_FAILURE;
+    }
+
+  {
+    std::uint64_t key = internal_lob_issued_locators::key (fields.volid, fields.pageid, fields.slotid, fields.stamp);
+    bool found = false;
+
+    if (internal_lob_Issued.has (key))
+      {
+	return NO_ERROR;
+      }
+    /* given to this client by a CAS that served it before (internal_lob_locator_hand_over_issued) */
+    error = internal_lob_issued_request (INTERNAL_LOB_ISSUED_FIND, &key, 1, &found);
+    if (error != NO_ERROR)
+      {
+	return error;
+      }
+    if (found)
+      {
+	internal_lob_Issued.add (key);
+	return NO_ERROR;
+      }
+  }
+
+  /* not given to this client: its table must be readable, and must be a table (the locator text is the client's) */
+  if (fields.class_pageid < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_SELECT_FAILURE, 0);
+      return ER_AU_SELECT_FAILURE;
+    }
+  class_oid.volid = (short) fields.class_volid;
+  class_oid.pageid = fields.class_pageid;
+  class_oid.slotid = (short) fields.class_slotid;
+  class_mop = ws_mop (&class_oid, NULL);
+  is_class = (class_mop != NULL) ? locator_is_class (class_mop, DB_FETCH_READ) : 0;
+  if (is_class <= 0)
+    {
+      if (is_class < 0)
+	{
+	  return is_class;
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_SELECT_FAILURE, 0);
+      return ER_AU_SELECT_FAILURE;
+    }
+
+  /* the user's own privilege even where authorization is off (a template applies values with it off) */
+  AU_SAVE_AND_ENABLE (au_save);
+  error = au_fetch_class (class_mop, &class_, AU_FETCH_READ, AU_SELECT);
+  AU_RESTORE (au_save);
+  return error;
+#else /* CS_MODE */
+  return NO_ERROR;
+#endif /* CS_MODE */
+}
+
+/* The locator a value names: a column value (LOCATOR marker) or a top-level conversion result (STREAM marker). */
+static bool
+internal_lob_value_locator (const DB_VALUE * value, const char **locator, int *size)
+{
+  int marker = db_value_get_internal_lob_marker (value);
+
+  if ((marker != DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR && marker != DB_VALUE_INTERNAL_LOB_MARKER_STREAM)
+      || !db_get_internal_lob_marker_text (value, marker, NULL, locator, size))
+    {
+      return false;
+    }
+  if (marker == DB_VALUE_INTERNAL_LOB_MARKER_STREAM)
+    {
+      return internal_lob_marker_parse_scalar_stream (*locator, *size, NULL, NULL, locator, size);
+    }
+  return true;
+}
+
+/*
+ * internal_lob_locator_note_issued_value () - internal_lob_locator_note_issued () for a value read from the server.
+ */
+void
+internal_lob_locator_note_issued_value (const DB_VALUE * value)
+{
+  const char *locator;
+  int size;
+
+  if (internal_lob_value_locator (value, &locator, &size))
+    {
+      internal_lob_locator_note_issued (locator, size);
+    }
+}
+
+/*
+ * internal_lob_locator_check_value () - internal_lob_locator_check_access () for a value the client sends.
+ */
+int
+internal_lob_locator_check_value (const DB_VALUE * value)
+{
+  const char *locator;
+  int size;
+
+  if (!internal_lob_value_locator (value, &locator, &size))
+    {
+      return NO_ERROR;
+    }
+  return internal_lob_locator_check_access (locator, size);
+}
+
+/* The client half of STREAM_KIND_INTERNAL_LOB_READ. A driver may open it; the server takes the class lock, and the
+ * reader must have been given the locator or be allowed to read its table. */
+static int
+internal_lob_read_authorize (const char *config, int config_len)
+{
+  INTERNAL_LOB_MARKER_LOCATOR_FIELDS fields;
+  int locator_len = config_len - INTERNAL_LOB_READ_CONFIG_HEADER_SIZE;
+  int consumed = 0;
+
+  if (config == NULL || locator_len <= 0
+      || !internal_lob_marker_parse_locator_fields (config + INTERNAL_LOB_READ_CONFIG_HEADER_SIZE, locator_len,
+						    &fields, &consumed) || consumed != locator_len)
+    {
+      return stream_session_set_error ("invalid LOB read configuration");
+    }
+
+  return internal_lob_locator_check_access (config + INTERNAL_LOB_READ_CONFIG_HEADER_SIZE, locator_len);
+}
+
+/* The client half of STREAM_KIND_INTERNAL_LOB (upload). A driver may open it: the upload names no table, and the
+ * statement that later binds its token is checked like any other. */
+static int
+internal_lob_upload_authorize (const char *config, int config_len)
+{
+  return NO_ERROR;
+}
+
+// *INDENT-OFF*
+namespace
+{
+  struct internal_lob_read_client_registrar
+  {
+    internal_lob_read_client_registrar ()
+    {
+      stream_kind_client_desc desc = { true, internal_lob_read_authorize };
+      stream_kind_client_desc upload_desc = { true, internal_lob_upload_authorize };
+
+      if (stream_kind_client_register (STREAM_KIND_INTERNAL_LOB_READ, desc) != NO_ERROR
+	  || stream_kind_client_register (STREAM_KIND_INTERNAL_LOB, upload_desc) != NO_ERROR)
+	{
+	  assert (false);
+	}
+    }
+  };
+
+  internal_lob_read_client_registrar internal_lob_read_client_registrar_instance;
+}
+// *INDENT-ON*
+
+/*
+ * internal_lob_read_from_open () - Open a download of one stored internal LOB value
+ *   return: error code
+ *   locator(in), locator_len(in): the locator text, without a NUL
+ *   start_offset(in): bytes the server skips first
+ *   first_max, flags, handle, buf, nread, reply_flags: as stream_from_read_open ()
+ */
+int
+internal_lob_read_from_open (const char *locator, int locator_len, INT64 start_offset, int first_max, int flags,
+			     INT64 * handle, char *buf, int *nread, int *reply_flags)
+{
+  char *config;
+  int config_len;
+  int error;
+
+  *handle = 0;
+  *nread = 0;
+  *reply_flags = 0;
+
+  if (locator == NULL || locator_len <= 0 || locator_len > INT_MAX - INTERNAL_LOB_READ_CONFIG_HEADER_SIZE)
+    {
+      return stream_session_set_error ("invalid LOB read configuration");
+    }
+
+  config_len = INTERNAL_LOB_READ_CONFIG_HEADER_SIZE + locator_len;
+  config = (char *) malloc ((size_t) config_len);
+  if (config == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) config_len);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  OR_PUT_INT (config, INTERNAL_LOB_READ_CONFIG_VERSION);
+  OR_PUT_INT (config + OR_INT_SIZE, 0);
+  OR_PUT_INT64 (config + OR_INT_SIZE * 2, &start_offset);
+  memcpy (config + INTERNAL_LOB_READ_CONFIG_HEADER_SIZE, locator, (size_t) locator_len);
+
+#if defined (CS_MODE)
+  error = stream_from_read_open (STREAM_KIND_INTERNAL_LOB_READ, config, config_len, first_max, flags, handle, buf,
+				 nread, reply_flags);
+#else /* CS_MODE */
+  error = stream_kind_client_authorize (STREAM_KIND_INTERNAL_LOB_READ, config, config_len);
+  if (error == NO_ERROR)
+    {
+      /* SA runs the core in this process, on a table its transaction end purges (session_end_tran_streams) */
+      THREAD_ENTRY *thread_p = enter_server ();
+      stream_handle_table *handles = session_sa_stream_handles ();
+
+      error = (handles == NULL) ? ER_FAILED : stream_download_open (thread_p, *handles, STREAM_KIND_INTERNAL_LOB_READ,
+								    config, config_len,
+								    LOG_FIND_THREAD_TRAN_INDEX (thread_p),
+								    logtb_find_current_tranid (thread_p),
+								    session_stream_client_id (thread_p), first_max,
+								    flags, buf, nread, reply_flags, handle);
+      exit_server (*thread_p);
+    }
+#endif /* !CS_MODE */
+  free_and_init (config);
+  return error;
+}
+
+/*
+ * internal_lob_read_from_read () - stream_from_read () for a handle internal_lob_read_from_open () opened
+ *   SA has no stream transport (stream_from_read () refuses it), so it reads from its own table here.
+ */
+int
+internal_lob_read_from_read (INT64 handle, char *buf, int max, int flags, int *nread, int *reply_flags)
+{
+#if defined (CS_MODE)
+  return stream_from_read (handle, buf, max, flags, nread, reply_flags);
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p;
+  stream_handle_table *handles;
+  int rc;
+
+  *nread = 0;
+  *reply_flags = 0;
+
+  thread_p = enter_server ();
+  handles = session_sa_stream_handles ();
+  rc = (handles == NULL) ? ER_FAILED : stream_download_read (thread_p, *handles, handle,
+							     LOG_FIND_THREAD_TRAN_INDEX (thread_p),
+							     logtb_find_current_tranid (thread_p), max, flags, buf,
+							     nread, reply_flags);
+  exit_server (*thread_p);
+
+  return rc;
+#endif /* !CS_MODE */
+}
+
+/*
+ * internal_lob_read_from_release () - stream_from_release () for a handle internal_lob_read_from_open () opened
+ */
+int
+internal_lob_read_from_release (INT64 handle)
+{
+#if defined (CS_MODE)
+  return stream_from_release (handle);
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+  stream_handle_table *handles = session_sa_stream_handles ();
+
+  if (handles != NULL)
+    {
+      handles->release (thread_p, handle, LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+    }
+  exit_server (*thread_p);
+
+  return NO_ERROR;
+#endif /* !CS_MODE */
+}
+
+/*
+ * internal_lob_read_values () - Read small internal LOB values whole, in one request and with no stream
+ *   return: error code of the request
+ *   count(in): 1 to INTERNAL_LOB_READ_MAX_COUNT
+ *   locators(in), locator_lens(in): the locator texts, without a NUL
+ *   contents(out): the bytes of the values given, one after the other; the caller frees it (free_and_init)
+ *   sizes(out): the bytes of each value, or -1 for one not given: the user may not read it, it is gone, it has more
+ *               than INTERNAL_LOB_NO_STREAM_MAX bytes, its table is locked, or the reply was full.
+ *               internal_lob_read_from_open () reads that one, or reports why it cannot.
+ */
+int
+internal_lob_read_values (int count, const char *const *locators, const int *locator_lens, char **contents, int *sizes)
+{
+  // *INDENT-OFF*
+  std::vector<const char *> texts;
+  std::vector<int> text_sizes;
+  std::vector<int> asked;
+  std::vector<int> given;
+  // *INDENT-ON*
+  int asked_count;
+  int err = NO_ERROR;
+
+  *contents = NULL;
+  if (count <= 0 || count > INTERNAL_LOB_READ_MAX_COUNT)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  for (int i = 0; i < count; i++)
+    {
+      sizes[i] = -1;
+      err = internal_lob_locator_check_access (locators[i], locator_lens[i]);
+      if (err == NO_ERROR)
+	{
+	  texts.push_back (locators[i]);
+	  text_sizes.push_back (locator_lens[i]);
+	  asked.push_back (i);
+	}
+      else if (err == ER_LK_UNILATERALLY_ABORTED || ER_IS_SERVER_DOWN_ERROR (err))
+	{
+	  return err;
+	}
+      else
+	{
+	  er_clear ();
+	}
+    }
+  asked_count = (int) asked.size ();
+  if (asked_count == 0)
+    {
+      return NO_ERROR;
+    }
+  given.assign (asked_count, -1);
+
+#if defined (CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *request;
+  char *ptr;
+  char *data = NULL;
+  int data_size = 0;
+  int contents_size = 0;
+  int request_size = (asked_count + 1) * OR_INT_SIZE;
+  int req_error;
+
+  for (int i = 0; i < asked_count; i++)
+    {
+      request_size += text_sizes[i];
+    }
+  request = (char *) malloc ((size_t) request_size);
+  if (request == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) request_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  ptr = or_pack_int (request, asked_count);
+  for (int i = 0; i < asked_count; i++)
+    {
+      ptr = or_pack_int (ptr, text_sizes[i]);
+    }
+  for (int i = 0; i < asked_count; i++)
+    {
+      memcpy (ptr, texts[i], (size_t) text_sizes[i]);
+      ptr += text_sizes[i];
+    }
+
+  req_error = net_client_request2 (NET_SERVER_INTERNAL_LOB_READ, request, request_size, reply,
+				   OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &data, &data_size);
+  free_and_init (request);
+  err = ER_FAILED;
+  if (!req_error)
+    {
+      (void) or_unpack_int (reply + OR_INT_SIZE, &err);
+    }
+  err = stream_request_error (req_error, err);
+  if (err == NO_ERROR)
+    {
+      if (data != NULL && data_size >= asked_count * OR_INT_SIZE)
+	{
+	  ptr = data;
+	  for (int i = 0; i < asked_count; i++)
+	    {
+	      ptr = or_unpack_int (ptr, &given[i]);
+	      contents_size += MAX (given[i], 0);
+	    }
+	}
+      if (data == NULL || contents_size != data_size - asked_count * OR_INT_SIZE)
+	{
+	  err = ER_NET_DATA_TRUNCATED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	}
+    }
+  if (err != NO_ERROR)
+    {
+      if (data != NULL)
+	{
+	  free_and_init (data);
+	}
+      return err;
+    }
+  memmove (data, data + asked_count * OR_INT_SIZE, (size_t) contents_size);
+  *contents = data;
+#else /* CS_MODE */
+  int contents_size = internal_lob_read_small_values_bytes (asked_count, texts.data (), text_sizes.data ());
+  char *data = (char *) malloc (MAX (contents_size, 1));
+  THREAD_ENTRY *thread_p;
+
+  if (data == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) MAX (contents_size, 1));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  thread_p = enter_server ();
+  err = internal_lob_read_small_values (thread_p, asked_count, texts.data (), text_sizes.data (), data, contents_size,
+					given.data ());
+  exit_server (*thread_p);
+  if (err != NO_ERROR)
+    {
+      free_and_init (data);
+      return err;
+    }
+  *contents = data;
+#endif /* !CS_MODE */
+
+  for (int i = 0; i < asked_count; i++)
+    {
+      sizes[asked[i]] = given[i];
+    }
+  return NO_ERROR;
 }
 
 #if !defined(NDEBUG)

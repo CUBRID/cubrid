@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -130,13 +129,12 @@ namespace parallel_scan
     else if (specp->type == TARGET_CLASS)
       {
 	bool inner_cached_scan = false;
-	/* The innermost scan of the chain keeps its page unless a node of the chain starts another
+	/* The innermost heap scan of the chain keeps its page unless a node of the chain starts another
 	 * statement or waits for each row: the main thread's question, of the clone's nodes. A subquery
 	 * the leader ran before the scan is only read here: its value or list was given to the clone above.
-	 * An index lookup is not opened fixed, which would keep the heap page of its last row while it reads
-	 * the next key's leaf, and a parallel index scan fixes a leaf, then the row's heap page: with a writer
-	 * waiting for each page the two orders never end. It keeps the heap page only while it reads one OID
-	 * set, as in qexec_execute_mainblock_internal () (scan_next_index_scan ()) */
+	 * An index lookup keeps no page, as in qexec_execute_mainblock_internal (): it would read the next
+	 * key's leaf with the heap page of its last row held, and a parallel index scan fixes a leaf, then
+	 * the row's heap page. With a writer waiting for each page the two orders never end */
 	bool chain_waits = false;
 	for (xasl_node *cn = clone_root; cn != nullptr && !chain_waits; cn = cn->scan_ptr)
 	  {
@@ -219,8 +217,8 @@ namespace parallel_scan
 	      {
 		return err_code;
 	      }
-	    specp->s_id.s.isid.keep_heap_page = (xptr->scan_ptr == NULL && !chain_waits
-						 && !ACCESS_SPEC_IS_FLAGED (specp, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN));
+	    specp->s_id.s.isid.nl_miss_notify = qexec_nl_batch_note_miss;
+	    specp->s_id.s.isid.nl_miss_arg = xptr;
 	  }
 	  break;
 	  case ACCESS_METHOD_SEQUENTIAL_RECORD_INFO:
@@ -248,7 +246,7 @@ namespace parallel_scan
       }
 
     /* a SEMI / ANTI inner memoizes only whether the key matched (match-only), as the serial path does */
-    err_code = new_memoize_storage (thread_p, xptr, XASL_IS_NL_SEMI_OR_ANTI (xptr));
+    err_code = new_memoize_storage (thread_p, xptr, query_id, XASL_IS_NL_SEMI_OR_ANTI (xptr));
     if (err_code != NO_ERROR)
       {
 	return err_code;
@@ -331,7 +329,7 @@ namespace parallel_scan
   /* snapshot each executed uncorrelated subquery (precomp_owner_regu set, status == XASL_SUCCESS) in aptr lists of
    * head and any enclosing block linked via precomp_parent (compile-time link for split subplans such as
    * HASHBUILD_PROC or MERGELIST_PROC inputs); main thread, before workers; idempotent. */
-  void pre_execution_info::capture_precomp_vals (xasl_node *head)
+  int pre_execution_info::capture_precomp_vals (xasl_node *head)
   {
     for (xasl_node *blk = head; blk != NULL; blk = blk->precomp_parent)
       {
@@ -359,12 +357,17 @@ namespace parallel_scan
 		if (m_precomp_vals.find (subq->header.id) == m_precomp_vals.end ())
 		  {
 		    DB_VALUE v;
-		    pr_clone_value (subq->single_tuple->valp->val, &v);
+		    int error = pr_clone_value (subq->single_tuple->valp->val, &v);
+		    if (error != NO_ERROR)
+		      {
+			return error;
+		      }
 		    m_precomp_vals.emplace (subq->header.id, v);
 		  }
 	      }
 	  }
       }
+    return NO_ERROR;
   }
 
   int pre_execution_info::inject_precomp_into_clone (xasl_node *clone_block,
@@ -456,7 +459,11 @@ namespace parallel_scan
 		  {
 		    pr_clear_value (regu->value.dbvalptr);
 		  }
-		pr_clone_value (map_val, slot);
+		int error = pr_clone_value (map_val, slot);
+		if (error != NO_ERROR)
+		  {
+		    return error;
+		  }
 		regu->value.dbvalptr = slot;
 		REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
 		clone_subq->status = XASL_SUCCESS;
@@ -620,11 +627,15 @@ namespace parallel_scan
   void pre_execution_info::record_pre_execution_info (XASL_NODE_ID xasl_id, xasl_node *xptr)
   {
     std::lock_guard<std::mutex> lock (m_mutex);
-    scan_info &scan_info = m_scan_infos[xasl_id];
-    scan_info.status = xptr->curr_spec->s_id.status;
-    scan_info.qualified_block = xptr->curr_spec->s_id.qualified_block;
+    /* the leader captured the scans that it reads back; for another one a worker must not allocate */
+    auto it = m_scan_infos.find (xasl_id);
+    if (it != m_scan_infos.end ())
+      {
+	it->second.status = xptr->curr_spec->s_id.status;
+	it->second.qualified_block = xptr->curr_spec->s_id.qualified_block;
+      }
   }
-  void pre_execution_info::apply_pre_execution_info (xasl_node *xasl)
+  void pre_execution_info::apply_pre_execution_info (THREAD_ENTRY *thread_p, xasl_node *xasl)
   {
     xasl_node *xptr;
     ACCESS_SPEC_TYPE *specp;
@@ -633,6 +644,21 @@ namespace parallel_scan
       {
 	scan_info &scan_info = m_scan_infos[xptr->header.id];
 	specp = xptr->curr_spec? xptr->curr_spec : xptr->spec_list;
+	/* a scan below the driving one that the leader started holds its heap scan cache: end it here, since
+	 * scan_end_scan () does nothing for a scan marked ended below, and the cache and the record area it
+	 * reads into would be left past the end of the request (CBRD-28639). The driving scan itself is only
+	 * marked, so that scan_end_scan () keeps skipping manager::end () for it.
+	 * scan_end_scan () also turns a heap scan around for its next pass; keep the direction it had, since
+	 * scan_next_scan_block () reads a backward heap scan at S_AFTER as one with a block left, and
+	 * qexec_next_scan_block_iterations () would then run the parallel scan above it again, without end. */
+	if (xptr != xasl && specp->s_id.status == S_STARTED && specp->s_id.type != S_PARALLEL_HEAP_SCAN
+	    && specp->s_id.type != S_PARALLEL_LIST_SCAN && specp->s_id.type != S_PARALLEL_INDEX_SCAN)
+	  {
+	    SCAN_DIRECTION direction = specp->s_id.direction;
+
+	    scan_end_scan (thread_p, &specp->s_id);
+	    specp->s_id.direction = direction;
+	  }
 	specp->s_id.qualified_block = scan_info.qualified_block;
 	specp->s_id.status = S_ENDED;
 	specp->s_id.position = S_AFTER;

@@ -45,6 +45,7 @@ SQL text → csql_lexer.l → csql_grammar.y → PT_NODE
 - Memory: `parser_alloc (parser, size)` lives as long as the parser context. Never free it by hand.
 - Walk trees with `parser_walk_tree ()` (pre/post callbacks).
 - Compare identifiers case-insensitively with the existing helpers: `intl_identifier_casecmp ()`, `pt_name_equal ()`, or `pt_str_compare (..., CASE_INSENSITIVE)`. Some sites compare with `CASE_SENSITIVE` on purpose; keep them.
+- Compare printed expressions (`parser_print_tree ()` output, function index `expr_str`) with `pt_str_compare_print ()`: it ignores case outside string literals only.
 - `PT_NODE.info` is a union. Access only the member that matches `node_type`.
 
 ## Grammar Gotchas

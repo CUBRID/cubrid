@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -121,7 +120,8 @@ class lock_group
     void owner_sleeps (const LK_RES_KEY *wait_key, UINT64 held_row);
     void wakes (const THREAD_ENTRY *thread_p, bool interrupted);
     void wait_for_guest ();
-    void keep_interrupt ();
+    bool keep_interrupt ();
+    void clear_interrupt (THREAD_ENTRY *thread_p);
     int step_out (THREAD_ENTRY *thread_p);
     void step_back (THREAD_ENTRY *thread_p, int depth);
 

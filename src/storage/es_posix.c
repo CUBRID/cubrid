@@ -57,7 +57,8 @@ typedef int mode_t;
 /* es_posix_base_dir - */
 char es_base_dir[PATH_MAX] = { 0 };
 
-static void es_get_unique_name (char *dirname1, char *dirname2, const char *metaname, char *filename);
+static void es_get_unique_name (char *dirname1, char *dirname2, const char *dir_prefix, const char *metaname,
+				char *filename);
 static void es_rename_path (const char *src, char *tgt, char *metaname);
 
 static int es_abs_open (const char *abs_path, int flags);
@@ -72,10 +73,12 @@ static int es_os_rename_file_abs (const char *src, const char *dst);
  * return: none
  * dirname1(out): first level directory name which is generated
  * dirname2(out): second level directory name which is generated
+ * dir_prefix(in): prefix of the generated directory names (ES_POSIX_TEMP_DIR_PREFIX or ES_POSIX_DIR_PREFIX)
+ * metaname(in): meta name, the first part of the file name
  * filename(out): generated file name
  */
 static void
-es_get_unique_name (char *dirname1, char *dirname2, const char *metaname, char *filename)
+es_get_unique_name (char *dirname1, char *dirname2, const char *dir_prefix, const char *metaname, char *filename)
 {
   UINT64 unum;
   int hashval;
@@ -102,10 +105,10 @@ es_get_unique_name (char *dirname1, char *dirname2, const char *metaname, char *
   snprintf (filename, NAME_MAX, "%s.%020llu_%04d", metaname, (unsigned long long) unum, r % 10000);
 
   hashval = es_name_hash_func (ES_POSIX_HASH1, filename);
-  snprintf (dirname1, NAME_MAX, "ces_%03d", hashval);
+  snprintf (dirname1, NAME_MAX, "%s%03d", dir_prefix, hashval);
 
   hashval = es_name_hash_func (ES_POSIX_HASH2, filename);
-  snprintf (dirname2, NAME_MAX, "ces_%03d", hashval);
+  snprintf (dirname2, NAME_MAX, "%s%03d", dir_prefix, hashval);
 }
 
 /*
@@ -147,6 +150,56 @@ retry:
     }
   ret = mkdir (dirbuf, 0744);
 #endif
+
+  if (ret < 0 && errno != EEXIST)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", dirbuf);
+      return ER_ES_GENERAL;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * es_make_dirs_with_prefix - make a directory under the LOB directory of a table attribute
+ *
+ * return: error code, ER_ES_GENERAL, ER_ES_INVALID_PATH or NO_ERROR
+ * prefix(in): the LOB directory of a table attribute, relative to the LOB base path
+ * dirname(in): the directory to make under prefix
+ *
+ * Note: prefix is made when the attribute is created (xlob_create_dir ()), but an attribute of a database made
+ *       before the LOB directory names had separators has its directory under the old name only.
+ *       Then prefix is made here.
+ */
+static int
+es_make_dirs_with_prefix (const char *prefix, const char *dirname)
+{
+  char prefix_buf[PATH_MAX], dirbuf[PATH_MAX];
+  int n, ret;
+
+  n = snprintf (prefix_buf, PATH_MAX, "%s%c%s", es_base_dir, PATH_SEPARATOR, prefix);
+  if (n < 0 || n >= PATH_MAX)
+    {
+      assert (false);
+      return ER_ES_INVALID_PATH;
+    }
+  n = snprintf (dirbuf, PATH_MAX, "%s%c%s", prefix_buf, PATH_SEPARATOR, dirname);
+  if (n < 0 || n >= PATH_MAX)
+    {
+      assert (false);
+      return ER_ES_INVALID_PATH;
+    }
+
+  ret = mkdir (dirbuf, 0744);
+  if (ret < 0 && errno == ENOENT)
+    {
+      ret = mkdir (prefix_buf, 0744);
+      if (ret < 0 && errno != EEXIST)
+	{
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", prefix_buf);
+	  return ER_ES_GENERAL;
+	}
+      ret = mkdir (dirbuf, 0744);
+    }
 
   if (ret < 0 && errno != EEXIST)
     {
@@ -211,7 +264,7 @@ es_rename_path (const char *src, char *tgt, char *metaname)
  *
  * return: return code of file open
  * path(in): file path for open, relative or absolute
- *           if relative, (lob_base_path) + path will be opened
+ *           if relative, (lobfile_base_path) + path will be opened
  */
 
 static int
@@ -259,7 +312,7 @@ es_abs_open (const char *path, int flags, mode_t mode)
  *
  * return: return code, 0: already absolute path
  * path(in): file path for open, relative or absolute
- *           if relative, (lob_base_path) + path will be opened
+ *           if relative, (lobfile_base_path) + path will be opened
  */
 static int
 es_make_abs_path (char *dst, const char *src)
@@ -290,6 +343,10 @@ es_posix_init (const char *base_path)
   int ret;
   struct stat sbuf;
 
+  /* set base dir, even if it cannot be opened now: a LOB file made under it then fails with its path (CBRD-28899),
+   * not under the root directory with an empty base dir */
+  strlcpy (es_base_dir, base_path, PATH_MAX);
+
   ret = stat (base_path, &sbuf);
   if (ret != 0 || !S_ISDIR (sbuf.st_mode))
     {
@@ -298,8 +355,6 @@ es_posix_init (const char *base_path)
       return ER_ES_GENERAL;
     }
 
-  /* set base dir */
-  strlcpy (es_base_dir, base_path, PATH_MAX);
   return NO_ERROR;
 #else /* SA_MODE || SERVER_MODE */
   return NO_ERROR;
@@ -332,7 +387,8 @@ xes_posix_create_file (char *new_path)
   char dirname1[NAME_MAX], dirname2[NAME_MAX], filename[NAME_MAX];
 
 retry:
-  es_get_unique_name (dirname1, dirname2, "ces_temp", filename);
+  /* a new file goes to a dedicated transient dir that is swept at boot and shutdown */
+  es_get_unique_name (dirname1, dirname2, ES_POSIX_TEMP_DIR_PREFIX, ES_POSIX_TEMP_FILE_PREFIX, filename);
 #if defined (CUBRID_OWFS_POSIX_TWO_DEPTH_DIRECTORY)
   n = snprintf (new_path, PATH_MAX - 1, "%s%c%s%c%s%c%s", es_base_dir, PATH_SEPARATOR, dirname1, PATH_SEPARATOR,
 		dirname2, PATH_SEPARATOR, filename);
@@ -404,7 +460,8 @@ xes_posix_write_file (const char *path, const void *buf, size_t count, off_t off
       abs_path = path_buf;
     }
 
-  es_log ("xes_posix_write_file(%s, count %d offset %ld)\n", abs_path, count, offset);
+  es_log ("xes_posix_write_file(%s, count %llu offset %lld)\n", abs_path,
+	  (unsigned long long) count, (long long) offset);
 
   /*
    * TODO: This block of codes prevents partial update or writing at advanced
@@ -485,7 +542,7 @@ xes_posix_read_file (const char *path, void *buf, size_t count, off_t offset)
   ssize_t nbytes;
   size_t total = 0;
 
-  es_log ("xes_posix_read_file(%s, count %d offset %ld)\n", path, count, offset);
+  es_log ("xes_posix_read_file(%s, count %llu offset %lld)\n", path, (unsigned long long) count, (long long) offset);
 
 #if defined (WINDOWS)
   fd = es_abs_open (path, O_RDONLY | O_BINARY);
@@ -605,7 +662,7 @@ xes_posix_copy_file (const char *src_path, char *metaname, char *new_path)
 
 retry:
   /* create a target file */
-  es_get_unique_name (dirname1, dirname2, metaname, filename);
+  es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
 #if defined (CUBRID_OWFS_POSIX_TWO_DEPTH_DIRECTORY)
   n = snprintf (new_path, PATH_MAX - 1, "%s%c%s%c%s%c%s", es_base_dir, PATH_SEPARATOR, dirname1, PATH_SEPARATOR,
 		dirname2, PATH_SEPARATOR, filename);
@@ -704,7 +761,6 @@ xes_posix_copy_file_with_prefix (const char *src_path, char *metaname, const cha
   ssize_t ret;
   char dirname1[NAME_MAX], dirname2[NAME_MAX], filename[NAME_MAX];
   char buf[ES_POSIX_COPY_BUFSIZE];
-  char *p;
 
   /* Check the existence of the source file by trying to open it */
   rd_fd = es_abs_open (src_path, O_RDONLY | O_LARGEFILE);
@@ -716,7 +772,7 @@ xes_posix_copy_file_with_prefix (const char *src_path, char *metaname, const cha
 
 retry:
   /* create a target file */
-  es_get_unique_name (dirname1, dirname2, metaname, filename);
+  es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
 
   n = snprintf (new_path, PATH_MAX - 1, "%s%c%s%c%s", prefix, PATH_SEPARATOR, dirname1, PATH_SEPARATOR, filename);
   if (n < 0 || n >= PATH_MAX - 1)
@@ -733,18 +789,7 @@ retry:
     {
       if (errno == ENOENT)
 	{
-	  p = strrchr (new_path, PATH_SEPARATOR);
-	  if (p != NULL)
-	    {
-	      *p = '\0';	/* Temporarily truncate the path to extract the directory portion */
-	    }
-	  else
-	    {
-	      close (rd_fd);
-	      return ER_ES_GENERAL;
-	    }
-
-	  ret = es_make_dirs (new_path, dirname2);
+	  ret = es_make_dirs_with_prefix (prefix, dirname1);
 	  if (ret != NO_ERROR)
 	    {
 	      close (rd_fd);
@@ -753,7 +798,6 @@ retry:
 	      return ER_ES_GENERAL;
 	    }
 
-	  *p = PATH_SEPARATOR;
 	  wr_fd =
 	    es_abs_open (new_path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH | O_LARGEFILE);
 	}
@@ -807,6 +851,9 @@ retry:
  * src_path(in): file path to rename
  * metaname(in) : meta name combined with src_path
  * new_path(out): new file path
+ *
+ * Note: a renamed file belongs to a record, so it does not stay in ces_temp_NNN, which is removed when the server
+ *       starts and stops.
  */
 int
 xes_posix_rename_file (const char *src_path, const char *metaname, char *new_path)
@@ -815,11 +862,52 @@ xes_posix_rename_file (const char *src_path, const char *metaname, char *new_pat
 
   es_rename_path ((char *) src_path, new_path, (char *) metaname);
 
+  if (strncmp (new_path, ES_POSIX_TEMP_DIR_PREFIX, strlen (ES_POSIX_TEMP_DIR_PREFIX)) == 0)
+    {
+      const char *rest = new_path + strlen (ES_POSIX_TEMP_DIR_PREFIX);
+      char dirname[NAME_MAX];
+
+      /* ces_temp_NNN/<metaname>.<key> -> ces_NNN/<metaname>.<key> */
+      memmove (new_path + strlen (ES_POSIX_DIR_PREFIX), rest, strlen (rest) + 1);
+      snprintf (dirname, NAME_MAX, "%.*s", (int) (strchr (new_path, PATH_SEPARATOR) - new_path), new_path);
+      ret = es_make_dirs (dirname, NULL);
+      if (ret != NO_ERROR)
+	{
+	  return ret;
+	}
+    }
+
   es_log ("xes_posix_rename_file(%s, %s): %s\n", src_path, metaname, new_path);
 
   ret = es_os_rename_file_abs (src_path, new_path);
+  if (ret < 0)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", src_path);
+      return ER_ES_GENERAL;
+    }
 
-  return (ret < 0) ? ER_ES_GENERAL : NO_ERROR;
+  return NO_ERROR;
+}
+
+/*
+ * xes_posix_move_file - move an external file to the given path
+ *
+ * return: error code, ER_ES_GENERAL or NO_ERROR
+ * src_path(in): path of the file to move
+ * dest_path(in): path to move the file to; its directory must exist
+ */
+int
+xes_posix_move_file (const char *src_path, const char *dest_path)
+{
+  es_log ("xes_posix_move_file(%s): %s\n", src_path, dest_path);
+
+  if (es_os_rename_file_abs (src_path, dest_path) != NO_ERROR)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", src_path);
+      return ER_ES_GENERAL;
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -836,10 +924,9 @@ xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, con
 {
   ssize_t ret;
   char dirname1[NAME_MAX], dirname2[NAME_MAX], filename[NAME_MAX];
-  char *p;
 
   /* Create a target file */
-  es_get_unique_name (dirname1, dirname2, metaname, filename);
+  es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
 
   ret = snprintf (new_path, PATH_MAX, "%s%c%s%c%s", prefix, PATH_SEPARATOR, dirname1, PATH_SEPARATOR, filename);
   if (ret < 0 || ret >= PATH_MAX)
@@ -849,21 +936,8 @@ xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, con
     }
   es_log ("xes_posix_move_file_with_prefix(%s, %s): %s\n", src_path, metaname, new_path);
 
-  p = strrchr (new_path, PATH_SEPARATOR);
-  if (p != NULL)
-    {
-      *p = '\0';		/* Temporarily truncate the path to extract the directory portion */
-    }
-  else
-    {
-      return ER_ES_GENERAL;
-    }
-
   /* Try create directory */
-  ret = es_make_dirs (new_path, dirname2);
-
-  *p = PATH_SEPARATOR;
-
+  ret = es_make_dirs_with_prefix (prefix, dirname1);
   if (ret != NO_ERROR)
     {
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", new_path);
@@ -899,6 +973,46 @@ es_os_rename_file_abs (const char *src, const char *dst)
   return os_rename_file (abs_src_path, abs_dst_path);
 }
 
+
+/*
+ * es_make_lob_dir_name - make the name of the LOB directory of a table attribute
+ *
+ * return: error code
+ * buf(out): directory name
+ * size(in): size of buf
+ * hpgid, volid, fileid(in): HFID of the table (HFID_AS_ARGS)
+ * attrid(in): attribute id, or -1 to make the keyword that matches the directories of all attributes of the table
+ *
+ * Note: The fields are separated by '_' so that the names of different tables/attributes never prefix each other.
+ *       An attribute-level name never ends in '_', the table-level keyword always does; fileio_lob_remove_matching_dir
+ *       matches a keyword ending in '_' as a prefix and any other keyword exactly.
+ */
+int
+es_make_lob_dir_name (char *buf, size_t size, int hpgid, int volid, int fileid, int attrid)
+{
+  int n;
+
+  if (attrid == -1)
+    {
+      n = snprintf (buf, size, "%d_%d_%d_", hpgid, volid, fileid);
+    }
+  else
+    {
+      assert (attrid >= 0);
+      n = snprintf (buf, size, "%d_%d_%d_%d", hpgid, volid, fileid, attrid);
+    }
+
+  if (n < 0 || (size_t) n >= size)
+    {
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      return ER_ES_INVALID_PATH;
+    }
+
+  assert (attrid == -1 || buf[n - 1] != '_');
+
+  return NO_ERROR;
+}
 
 /*
  * xes_posix_get_file_size - get the size of the external file
@@ -945,7 +1059,7 @@ es_local_read_file (const char *path, void *buf, size_t count, off_t offset)
   ssize_t nbytes;
   size_t total = 0;
 
-  es_log ("es_local_read_file(%s, count %d offset %ld)\n", path, count, offset);
+  es_log ("es_local_read_file(%s, count %llu offset %lld)\n", path, (unsigned long long) count, (long long) offset);
 
 #if defined (WINDOWS)
   fd = open (path, O_RDONLY | O_BINARY);

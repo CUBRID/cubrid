@@ -62,10 +62,10 @@ jobs:
           else
             echo "is_revert=false" >> "${GITHUB_OUTPUT}"
             echo "original_pr_number=" >> "${GITHUB_OUTPUT}"
-            echo "::notice::Normal PR — will create TC branch and draft PR"
+            echo "::notice::Normal PR — will create TC branch and TC PR"
           fi
 
-  # Normal PR: create tc/pr-<N> branch from develop, create draft PR
+  # Normal PR: create tc/pr-<N> branch from develop, create TC PR
   sync-tc-branch:
     name: Create TC Branch (${{ matrix.tc-repo }})
     needs: detect-pr-type
@@ -89,6 +89,8 @@ jobs:
           private-key: ${{ secrets.TC_APP_PRIVATE_KEY }}
           repositories: ${{ matrix.tc-repo }}
           owner: ${{ env.OWNER }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Mask token
         env:
@@ -104,10 +106,38 @@ jobs:
           TC_REPO: ${{ matrix.tc-repo }}
           OWNER: ${{ env.OWNER }}
           ENGINE_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_ACTION: ${{ github.event.action }}
         shell: bash
         run: |
           set -euo pipefail
           BRANCH_NAME="tc/pr-${PR_NUMBER}"
+
+          # TC Branch Finalize deleted the branch when this PR closed, but its closed TC PR still holds the change.
+          if [ "${EVENT_ACTION}" = reopened ]; then
+            LAST=$(gh pr list --repo "${OWNER}/${TC_REPO}" --head "${BRANCH_NAME}" --state all \
+                     --json number,state,headRefOid,baseRefName,isCrossRepository \
+                     --jq '[.[] | select(.isCrossRepository | not)] | max_by(.number) // empty
+                           | select(.state == "CLOSED") | "\(.number) \(.headRefOid) \(.baseRefName)"')
+            if [ -n "${LAST}" ]; then
+              read -r TC_PR TC_SHA TC_PR_BASE <<< "${LAST}"
+              if ! REF_ERR=$(gh api "repos/${OWNER}/${TC_REPO}/git/ref/heads/${BRANCH_NAME}" --silent 2>&1); then
+                if [[ "${REF_ERR}" != *"HTTP 404"* ]]; then
+                  echo "::error::Failed to check branch '${BRANCH_NAME}' in ${TC_REPO}: ${REF_ERR}"
+                  exit 1
+                fi
+                gh api "repos/${OWNER}/${TC_REPO}/git/refs" --method POST \
+                  --field ref="refs/heads/${BRANCH_NAME}" --field sha="${TC_SHA}" --silent
+              fi
+              if gh pr reopen "${TC_PR}" --repo "${OWNER}/${TC_REPO}"; then
+                echo "::notice::Reopened TC PR #${TC_PR} on '${BRANCH_NAME}' at ${TC_SHA}"
+              else
+                # The engine base can be missing in the TC repo, so the new TC PR takes the closed one's base.
+                echo "::warning::Could not reopen TC PR #${TC_PR} in ${TC_REPO}. A new TC PR opens on '${BRANCH_NAME}' against '${TC_PR_BASE}' instead."
+                echo "tc_base_ref=${TC_PR_BASE}" >> "${GITHUB_OUTPUT}"
+                exit 0
+              fi
+            fi
+          fi
 
           if gh api "repos/${OWNER}/${TC_REPO}/git/refs/heads/${BRANCH_NAME}" > /dev/null 2>&1; then
             echo "::notice::Branch '${BRANCH_NAME}' already exists in ${TC_REPO}. Skipping branch creation."
@@ -147,8 +177,8 @@ jobs:
 
           echo "tc_base_ref=${TC_BASE_REF}" >> "${GITHUB_OUTPUT}"
 
-      - name: Create draft PR in TC repo
-        id: create-draft-pr
+      - name: Create TC PR in TC repo
+        id: create-tc-pr
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -165,27 +195,62 @@ jobs:
           EXISTING_PR=$(gh pr list --repo "${OWNER}/${TC_REPO}" --head "${BRANCH_NAME}" --state open --json url --jq '.[0].url' || echo "")
           
           if [ -n "${EXISTING_PR}" ]; then
-            echo "::notice::Draft PR already exists: ${EXISTING_PR}"
+            echo "::notice::TC PR already exists: ${EXISTING_PR}"
             exit 0
           fi
 
-          [ -n "${PR_HEADER}" ] && DRAFT_TITLE="${PR_HEADER} Draft: TC changes for PR ${ENGINE_REPO}#${PR_NUMBER}" || DRAFT_TITLE="Draft: TC changes for PR ${ENGINE_REPO}#${PR_NUMBER}"
+          [ -n "${PR_HEADER}" ] && TC_PR_TITLE="${PR_HEADER} TC changes for PR ${ENGINE_REPO}#${PR_NUMBER}" || TC_PR_TITLE="TC changes for PR ${ENGINE_REPO}#${PR_NUMBER}"
           
+          KEY=$(grep -oE '[A-Z]+-[0-9]+' <<< "${PR_HEADER}" || true)
+          JIRA_LINK="https://jira.cubrid.org/browse/${KEY:-CBRD-XXXXX}"
+          # Without an issue key, the body starts with the engine PR; only the form keeps the placeholder link.
+          TOP="Engine PR: ${ENGINE_REPO}#${PR_NUMBER}"
+          [ -z "${KEY}" ] || TOP="${JIRA_LINK}
+          ${TOP}"
+
+          # A draft until its author marks it ready for review; tc-pin.yml marks it ready before it merges it.
+          # tc-pin.yml takes "(What the engine change does", "`path`:" or "CBRD-XXXXX" in the form for a form not filled in.
           PR_URL=$(gh pr create \
             --repo "${OWNER}/${TC_REPO}" \
             --head "${BRANCH_NAME}" \
             --base "${TC_BASE_REF}" \
-            --title "${DRAFT_TITLE}" \
-            --body "This is a draft PR for testing TC changes.
+            --title "${TC_PR_TITLE}" \
+            --draft \
+            --body "${TOP}
 
-            Related Engine PR: ${ENGINE_REPO}#${PR_NUMBER}
-            TC Branch: ${BRANCH_NAME}
-            
-            This PR will be tested by CircleCI.
-            Please review and merge manually when ready." \
-            --draft)
+          <!--
+          The bot makes the text between the two squash-message lines below the body of the squash commit of this PR.
+          It leaves out comments such as this one. Without other text there, it uses the messages of the commits, after the JIRA
+          link when the engine PR's title has an issue key.
+          To write the body, take the form out of its comment and fill it in, before the engine PR merges. Delete what does not
+          apply: while a placeholder such as (What ...), \`path\` or CBRD-XXXXX is left, the bot ignores the text there.
+          The title of this PR is the title of the squash commit. Change it to say what the TC adds or changes, such as
+          [${KEY:-CBRD-XXXXX}] Add testcase for ... or [${KEY:-CBRD-XXXXX}] Revise testcase for ...
+          Put the rest, such as the builds you ran the TC on, below the squash-message lines.
+          -->
+          <!-- squash-message -->
+          <!--
+          ${JIRA_LINK}
+
+          TC changes for ${ENGINE_REPO}#${PR_NUMBER}. (What the engine change does, in one or two sentences.)
+
+          New cases:
+
+          - \`path\`: what it checks.
+
+          Changed cases:
+
+          - \`path\`: why it changes, and what changes.
+          -->
+          <!-- /squash-message -->
+
+          TC Branch: ${BRANCH_NAME}
+
+          Do not merge or close this PR. Only the bot does.
+          When ${ENGINE_REPO}#${PR_NUMBER} merges, the bot merges this PR. It closes this PR if it has no change.
+          To drop a TC change, delete it from ${BRANCH_NAME}.")
           
-          echo "::notice::Created draft PR: ${PR_URL}"
+          echo "::notice::Created TC PR: ${PR_URL}"
 
   # Comment TC info on engine PR (normal PR)
   comment-on-engine-pr:
@@ -203,7 +268,9 @@ jobs:
         with:
           app-id: ${{ secrets.TC_APP_ID }}
           private-key: ${{ secrets.TC_APP_PRIVATE_KEY }}
+          repositories: cubrid-testcases,cubrid-testcases-private-ex
           owner: ${{ env.OWNER }}
+          permission-pull-requests: read
 
       - name: Post or Update PR Comment
         env:
@@ -229,38 +296,38 @@ jobs:
               URL=$(echo "$PR_DATA" | jq -r '.url // empty')
 
               if [ -n "$BRANCH" ]; then
-                TC_TEXT_BLOCK+="- [${REPO} Draft PR](${URL}) (Branch: \`${BRANCH}\`)"$'\n'
+                TC_TEXT_BLOCK+="- [${REPO} TC PR](${URL}) (Branch: \`${BRANCH}\`)"$'\n'
               else
                 TC_TEXT_BLOCK+="- **${REPO}**: No TC Branch (Skipped or Failed)"$'\n'
               fi
             done
 
             COMMENT_BODY=$(cat <<EOF
-          ## 🧪 TC Test Environment Ready
-          
-          **CircleCI Testing:**
-          - CircleCI will automatically test using the branches below.
+          ## 🧪 TC Branches Ready
+
+          Push the TC changes for this PR to the branches below.
 
           **TC Repositories & Branches:**
           ${TC_TEXT_BLOCK}
-          **Next Steps:**
-          1. Wait for CircleCI tests to complete
-          2. If CircleCI tests failed, please check the test results and fix the issues.
-          3. When ready to merge this PR, please merge the TC PR first, then merge this PR.
+          **How it merges:**
+          1. \`/run <suite>\` tests this PR together with the TC branches.
+          2. Do not merge or close the TC PR. Merge only this PR.
+          3. When this PR merges, the bot merges the TC PR. It closes a TC PR that has no change.
+          4. To drop a TC change, delete it from the TC branch.
           EOF
             )
           else
             COMMENT_BODY=$(cat <<EOF
           ## ⚠️ TC Branch Sync Failed
           
-          Failed to create TC branches or draft PRs.
+          Failed to create TC branches or TC PRs.
           Please check the [workflow run](${RUN_URL}) for details.
           EOF
             )
           fi
 
           COMMENT_ID=$(GH_TOKEN="${GITHUB_TOKEN}" gh api "repos/${ENGINE_REPO}/issues/${PR_NUMBER}/comments" \
-            --jq '.[] | select(.user.login=="github-actions[bot]" and (.body | contains("TC Test Environment Ready") or contains("TC Branch Sync Failed"))) | .id' \
+            --jq '.[] | select(.user.login=="github-actions[bot]" and (.body | contains("TC Branches Ready") or contains("TC Test Environment Ready") or contains("TC Branch Sync Failed"))) | .id' \
             | tail -n 1)
 
           if [ -n "$COMMENT_ID" ]; then
@@ -293,6 +360,8 @@ jobs:
           private-key: ${{ secrets.TC_APP_PRIVATE_KEY }}
           repositories: ${{ matrix.tc-repo }}
           owner: ${{ env.OWNER }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Revert TC and Create Branch
         id: revert-tc-commit
@@ -311,6 +380,16 @@ jobs:
           set -euo pipefail
 
           [ -z "${ORIGINAL_PR_NUMBER}" ] && echo "::error::Missing original PR number" && exit 1
+
+          # The bot merges a TC PR only after its engine PR, so the TC PR of the reverted PR can still be open.
+          # Look for it before the merged one: if the bot merges it between the two reads, the second read sees it.
+          WAITING=$(gh pr list --repo "${OWNER}/${TC_REPO}" --head "tc/pr-${ORIGINAL_PR_NUMBER}" --state open \
+            --json url,changedFiles,isCrossRepository \
+            --jq '[.[] | select((.isCrossRepository | not) and .changedFiles > 0) | .url][0] // empty')
+          if [ -n "${WAITING}" ]; then
+            echo "::error::${WAITING} has not merged yet. Re-run the failed jobs of this run once the bot has merged or closed it."
+            exit 1
+          fi
 
           MERGE_COMMIT=$(gh pr list \
             --repo "${OWNER}/${TC_REPO}" \
@@ -391,7 +470,7 @@ jobs:
           Related Engine Revert PR: ${ENGINE_REPO}#${PR_NUMBER}
           TC Branch: \`${TARGET_BRANCH}\`
 
-          **Please merge this PR FIRST, then merge the engine revert PR.**"
+          **Do not merge this PR by hand. When ${ENGINE_REPO}#${PR_NUMBER} merges, the bot merges this PR.**"
           
           gh pr create --repo "${OWNER}/${TC_REPO}" --head "${TARGET_BRANCH}" --base "${TC_BASE_REF}" --title "${PR_TITLE}" --body "${PR_BODY}"
 
@@ -411,7 +490,9 @@ jobs:
         with:
           app-id: ${{ secrets.TC_APP_ID }}
           private-key: ${{ secrets.TC_APP_PRIVATE_KEY }}
+          repositories: cubrid-testcases,cubrid-testcases-private-ex
           owner: ${{ env.OWNER }}
+          permission-pull-requests: read
 
       - name: Post or Update PR Comment
         env:
@@ -447,14 +528,11 @@ jobs:
             COMMENT_BODY=$(cat <<EOF
           ## 🔄 TC Revert Environment Ready
 
-          **CircleCI Testing:**
-          - CircleCI will automatically test using the branches below.
-
           **TC Repositories & Branches:**
           ${TC_TEXT_BLOCK}
-          **Next Steps:**
-          1. Wait for CircleCI tests to complete
-          2. When ready to merge this revert PR, please merge the TC revert PR first, then merge this revert PR.
+          **How it merges:**
+          1. Do not merge the TC revert PR by hand. Merge only this revert PR.
+          2. When this revert PR merges, the bot merges the TC revert PR.
           EOF
             )
           else
@@ -462,17 +540,22 @@ jobs:
           ## ⚠️ TC Revert Failed
 
           Could not automatically revert TC changes from PR ${ENGINE_REPO}#${ORIGINAL_PR_NUMBER}.
-          This may be due to a merge conflict requiring manual resolution.
+          See [workflow run](${RUN_URL}) for why.
 
-          **Manual steps:**
-          1. fork the TC repo and clone it to your local machine
+          **If the run says the TC PR of ${ENGINE_REPO}#${ORIGINAL_PR_NUMBER} has not merged yet:**
+          the bot merges it within minutes after ${ENGINE_REPO}#${ORIGINAL_PR_NUMBER} merged. If it conflicts, the bot has told the author on that PR.
+          To drop that TC change instead, delete it from \`tc/pr-${ORIGINAL_PR_NUMBER}\`: the bot then closes the empty TC PR.
+          After that, re-run the failed jobs of that run. GitHub refuses a re-run after 30 days: then follow the manual steps below.
+          Do not merge this revert PR before that: the re-run creates its TC revert PR.
+
+          **Manual steps, when the revert conflicts or a re-run is refused:**
+          1. clone the TC repo itself, not a fork: the bot merges only a TC PR from \`tc/pr-${PR_NUMBER}\` of CUBRID
           2. find the merge commit for \`tc/pr-${ORIGINAL_PR_NUMBER}\` in the TC repo
-          3. checkout to develop branch
+          3. check out the TC branch named like this PR's base (develop when the TC repo has none)
           4. revert the merge commit using \`git revert --no-edit <merge-commit-hash>\`
           5. push the branch using \`git push origin tc/pr-${PR_NUMBER}\`
-          6. create a PR to develop 
-          
-          See [workflow run](${RUN_URL}) for details.
+          6. create a PR onto the branch of step 3
+             Do not merge it by hand. The bot merges it when this revert PR merges.
           EOF
             )
           fi

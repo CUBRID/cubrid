@@ -1,5 +1,4 @@
 #
-#  Copyright 2008 Search Solution Corporation
 #  Copyright 2016 CUBRID Corporation
 # 
 #   Licensed under the Apache License, Version 2.0 (the "License");
@@ -47,3 +46,6 @@ target_include_directories(test_log_prior_inflight PRIVATE
 target_link_libraries(test_log_prior_inflight LINK_PRIVATE
   test_common
   )
+
+add_test(NAME test_log_prior_inflight COMMAND test_log_prior_inflight)
+set_tests_properties(test_log_prior_inflight PROPERTIES TIMEOUT 300)

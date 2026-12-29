@@ -58,6 +58,7 @@
 #include "tde.h"
 #include "jsp_cl.h"
 #include "xasl.h"
+#include "release_string.h"
 
 #include <malloc.h>
 
@@ -168,14 +169,20 @@ static PT_NODE *pt_lambda_node (PARSER_CONTEXT * parser, PT_NODE * tree_or_name,
 static PT_NODE *pt_lambda_node_pre (PARSER_CONTEXT * parser, PT_NODE * tree_or_name, void *void_arg,
 				    int *continue_walk);
 static PT_NODE *pt_find_id_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *continue_walk);
+static bool pt_copy_string_member (PARSER_CONTEXT * parser, const char **str);
+static bool pt_copy_varchar_member (PARSER_CONTEXT * parser, PARSER_VARCHAR ** str);
+static bool pt_is_db_value_on_literal (const PT_NODE * value);
+static bool pt_copy_members_of_other_parser (PARSER_CONTEXT * parser, PT_NODE * new_node);
 static PT_NODE *copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, int *continue_walk);
 static PT_NODE *copy_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * new_node, void *arg, int *continue_walk);
 static PT_NODE *free_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *free_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *free_node_or_spec_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg);
 
 static const char *pt_show_event_type (PT_EVENT_TYPE p);
 static DB_CURRENCY pt_currency_to_db (const PT_CURRENCY t);
+static const char *pt_lower_name (const PARSER_CONTEXT * parser, const char *name, char *buf);
 static PARSER_VARCHAR *pt_append_quoted_string (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, const char *str,
 						size_t str_length);
 static PARSER_VARCHAR *pt_append_string_prefix (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf,
@@ -307,6 +314,9 @@ static PT_NODE *pt_apply_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * p, v
 static PT_NODE *pt_apply_create_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
 static PT_NODE *pt_apply_alter_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
 static PT_NODE *pt_apply_drop_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
+static PT_NODE *pt_apply_create_package (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
+static PT_NODE *pt_apply_drop_package (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
+static PT_NODE *pt_apply_alter_package (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
 static PT_NODE *pt_apply_sp_body (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
 
 static PARSER_APPLY_NODE_FUNC pt_apply_func_array[PT_NODE_NUMBER];
@@ -434,9 +444,9 @@ static PARSER_VARCHAR *pt_print_set_trigger (PARSER_CONTEXT * parser, PT_NODE * 
 static PARSER_VARCHAR *pt_print_set_xaction (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_showstmt (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_sort_spec (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_dblink_src (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_false_query (PARSER_CONTEXT * parser, PT_NODE * value, const PT_NODE * attr_list);
-static PT_NODE *pt_pad_attr_list_for_static_sql (PARSER_CONTEXT * parser, PT_NODE * attr_list, PT_NODE * select_list);
 static PARSER_VARCHAR *pt_print_sp_parameter (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_table_option (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_timeout (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -449,6 +459,8 @@ static bool pt_select_prints_paren (PT_NODE * p);
 static bool pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand);
 static bool pt_select_prints_limit_for_orderby_for (PARSER_CONTEXT * parser, PT_NODE * p);
+static bool pt_is_groupby_num_limit_term (PT_NODE * term);
+static PT_NODE *pt_select_groupby_num_limit_term (PARSER_CONTEXT * parser, PT_NODE * p, PT_NODE ** prev);
 static PARSER_VARCHAR *pt_print_update (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_update_stats (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -481,6 +493,9 @@ static PARSER_VARCHAR *pt_print_rename_synonym (PARSER_CONTEXT * parser, PT_NODE
 static PARSER_VARCHAR *pt_print_create_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_alter_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_drop_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_create_package (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_drop_package (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_alter_package (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_sp_body (PARSER_CONTEXT * parser, PT_NODE * p);
 
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -488,6 +503,7 @@ static PT_NODE *pt_apply_use (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
 static PARSER_VARCHAR *pt_print_use (PARSER_CONTEXT * parser, PT_NODE * p);
 #endif
 
+static PARSER_VARCHAR *parser_print_client_values (PARSER_CONTEXT * parser, PARSER_VARCHAR * string);
 static int parser_print_user (char *user_text, int len);
 
 static void pt_clean_tree_copy_info (PT_TREE_COPY_INFO * tree_copy_info);
@@ -982,6 +998,186 @@ pt_find_id_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *c
 }
 
 /*
+ * pt_copy_string_member () - replace a string of another parser with a copy that this parser owns
+ *   return: false if there is no memory
+ *   parser(in):
+ *   str(in/out): may be NULL
+ */
+static bool
+pt_copy_string_member (PARSER_CONTEXT * parser, const char **str)
+{
+  if (*str == NULL)
+    {
+      return true;
+    }
+
+  *str = pt_append_string (parser, NULL, *str);
+  return *str != NULL;
+}
+
+/*
+ * pt_copy_varchar_member () - replace a PARSER_VARCHAR of another parser with a copy that this parser owns
+ *   return: false if there is no memory
+ *   parser(in):
+ *   str(in/out): may be NULL
+ */
+static bool
+pt_copy_varchar_member (PARSER_CONTEXT * parser, PARSER_VARCHAR ** str)
+{
+  if (*str == NULL)
+    {
+      return true;
+    }
+
+  *str = pt_append_bytes (parser, NULL, (const char *) (*str)->bytes, (*str)->length);
+  return *str != NULL;
+}
+
+/*
+ * pt_is_db_value_on_literal () - does the db_value of a string constant point to the characters of its data_value
+ *   return:
+ *   value(in): PT_VALUE
+ */
+static bool
+pt_is_db_value_on_literal (const PT_NODE * value)
+{
+  const DB_VALUE *db_value = &value->info.value.db_value;
+
+  return (value->info.value.db_value_is_initialized && !value->info.value.db_value_is_in_workspace
+	  && !DB_IS_NULL (db_value) && TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (db_value))
+	  && value->info.value.data_value.str != NULL
+	  && db_value->data.ch.medium.buf == (const char *) value->info.value.data_value.str->bytes);
+}
+
+/*
+ * pt_copy_members_of_other_parser () - give a node copied from another parser its own copy of what the tree walk of
+ *                                      parser_copy_tree () does not copy
+ *   return: false if there is no memory
+ *   parser(in):
+ *   new_node(in/out): a bitwise copy of a node of another parser
+ *
+ * Note: The strings of a node are in the memory of its parser, and the other parser may be freed first: the parser of
+ *	 a view definition is freed at the end of each transaction (sm_transaction_boundary ()), while a prepared
+ *	 statement keeps the tree it copied from the view and compiles a plan from it again at a later execution.
+ *	 A pointer member added to a node must be copied here unless the walk copies it.
+ *	 sql_user_text is not copied: it points into the text given to the parser, which the parser does not own.
+ */
+static bool
+pt_copy_members_of_other_parser (PARSER_CONTEXT * parser, PT_NODE * new_node)
+{
+  PT_NODE *list;
+  PT_TYPE_ENUM value_type;
+  bool is_on_literal;
+
+  if (!pt_copy_string_member (parser, &new_node->alias_print)
+      || !pt_copy_varchar_member (parser, &new_node->expr_before_const_folding))
+    {
+      return false;
+    }
+
+  switch (new_node->node_type)
+    {
+    case PT_NAME:
+      return (pt_copy_string_member (parser, &new_node->info.name.original)
+	      && pt_copy_string_member (parser, &new_node->info.name.resolved));
+
+    case PT_VALUE:
+      if (!pt_copy_string_member (parser, &new_node->info.value.text))
+	{
+	  return false;
+	}
+      /* a constant folded from an expression takes the type of the expression, while data_value is of the type of the
+       * value (pt_fold_const_expr ()) */
+      value_type = new_node->type_enum;
+      if (new_node->info.value.db_value_is_initialized && !DB_IS_NULL (&new_node->info.value.db_value))
+	{
+	  value_type = pt_db_to_type_enum (DB_VALUE_DOMAIN_TYPE (&new_node->info.value.db_value));
+	}
+      switch (value_type)
+	{
+	case PT_TYPE_NUMERIC:
+	case PT_TYPE_CHAR:
+	case PT_TYPE_VARCHAR:
+	case PT_TYPE_BIT:
+	case PT_TYPE_VARBIT:
+	case PT_TYPE_DATE:
+	case PT_TYPE_TIME:
+	case PT_TYPE_TIMESTAMP:
+	case PT_TYPE_TIMESTAMPTZ:
+	case PT_TYPE_TIMESTAMPLTZ:
+	case PT_TYPE_DATETIME:
+	case PT_TYPE_DATETIMETZ:
+	case PT_TYPE_DATETIMELTZ:
+	case PT_TYPE_JSON:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
+	  is_on_literal = pt_is_db_value_on_literal (new_node);
+	  if (!pt_copy_varchar_member (parser, &new_node->info.value.data_value.str))
+	    {
+	      return false;
+	    }
+	  if (is_on_literal)
+	    {
+	      new_node->info.value.db_value.data.ch.medium.buf = (char *) new_node->info.value.data_value.str->bytes;
+	    }
+	  return true;
+	case PT_TYPE_ENUMERATION:
+	  return pt_copy_varchar_member (parser, &new_node->info.value.data_value.enumeration.str_val);
+	default:
+	  return true;
+	}
+
+    case PT_HOST_VAR:
+      return (pt_copy_string_member (parser, &new_node->info.host_var.str)
+	      && pt_copy_string_member (parser, &new_node->info.host_var.label));
+
+    case PT_DATA_TYPE:
+      return pt_copy_varchar_member (parser, &new_node->info.data_type.json_schema);
+
+    case PT_FUNCTION:
+      return pt_copy_string_member (parser, &new_node->info.function.generic_name);
+
+    case PT_METHOD_CALL:
+      if (!PT_IS_METHOD (new_node))
+	{
+	  /* the walk visits the name of a method only, not that of a stored procedure or function */
+	  list = new_node->info.method_call.method_name;
+	  new_node->info.method_call.method_name = parser_copy_tree (parser, list);
+	  if (list != NULL && new_node->info.method_call.method_name == NULL)
+	    {
+	      return false;
+	    }
+	}
+      return pt_copy_string_member (parser, (const char **) &new_node->info.method_call.auth_name);
+
+    case PT_JSON_TABLE_NODE:
+      return pt_copy_string_member (parser, (const char **) &new_node->info.json_table_node_info.path);
+
+    case PT_JSON_TABLE_COLUMN:
+      return pt_copy_string_member (parser, (const char **) &new_node->info.json_table_column_info.path);
+
+    case PT_DBLINK_TABLE:
+      return (pt_copy_varchar_member (parser, &new_node->info.dblink_table.rewritten)
+	      && pt_copy_string_member (parser, (const char **) &new_node->info.dblink_table.remote_table_name));
+
+    case PT_CTE:
+      /* the walk visits the two queries of a CTE only */
+      list = new_node->info.cte.name;
+      new_node->info.cte.name = parser_copy_tree (parser, list);
+      if (list != NULL && new_node->info.cte.name == NULL)
+	{
+	  return false;
+	}
+      list = new_node->info.cte.as_attr_list;
+      new_node->info.cte.as_attr_list = parser_copy_tree_list (parser, list);
+      return list == NULL || new_node->info.cte.as_attr_list != NULL;
+
+    default:
+      return true;
+    }
+}
+
+/*
  * copy_node_in_tree_pre () - copies exactly a node passed to it, and returns
  * 	a pointer to the copy. It is eligible for a walk "pre" function
  *   return:
@@ -995,6 +1191,7 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
 {
   PT_NODE *new_node;
   PT_TREE_COPY_INFO *tree_copy_info = (PT_TREE_COPY_INFO *) arg;
+  bool is_from_other_parser;
 
   new_node = parser_new_node (parser, old_node->node_type);
   if (new_node == NULL)
@@ -1071,26 +1268,18 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
       XASL_ID_COPY (new_node->xasl_id, old_node->xasl_id);
     }
 
-  /* if node is copied from another parser context, deepcopy string contents */
-  if (old_node->parser_id != parser->id)
+  is_from_other_parser = (old_node->parser_id != parser->id);
+  if (is_from_other_parser && !pt_copy_members_of_other_parser (parser, new_node))
     {
-      if (new_node->node_type == PT_NAME)
-	{
-	  new_node->info.name.original = pt_append_string (parser, NULL, old_node->info.name.original);
-	  new_node->info.name.resolved = pt_append_string (parser, NULL, old_node->info.name.resolved);
-	}
-      else if (new_node->node_type == PT_VALUE)
-	{
-	  if (new_node->info.value.text)
-	    {
-	      new_node->info.value.text = pt_append_string (parser, NULL, old_node->info.value.text);
-	    }
-	}
+      PT_INTERNAL_ERROR (parser, "allocate new node");
+      return NULL;
     }
 
-  /* if we are operating in a context of db_values, copy it too */
-  if (new_node->node_type == PT_VALUE && new_node->info.value.db_value_is_in_workspace
-      && new_node->info.value.db_value_is_initialized)
+  /* if we are operating in a context of db_values, copy it too. The value of a string constant stays out of the
+   * workspace: it points to the characters that the copy has in the memory of its parser, and is freed with them */
+  if (new_node->node_type == PT_VALUE && new_node->info.value.db_value_is_initialized
+      && (new_node->info.value.db_value_is_in_workspace
+	  || (is_from_other_parser && !pt_is_db_value_on_literal (new_node))))
     {
       if (db_value_clone (&old_node->info.value.db_value, &new_node->info.value.db_value) < 0)
 	{
@@ -1108,6 +1297,11 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
       PT_JSON_TABLE_COLUMN_INFO *new_col = &new_node->info.json_table_column_info;
       new_col->on_empty.m_default_value = db_value_copy (old_col->on_empty.m_default_value);
       new_col->on_error.m_default_value = db_value_copy (old_col->on_error.m_default_value);
+      if ((new_col->on_empty.m_default_value == NULL && old_col->on_empty.m_default_value != NULL)
+	  || (new_col->on_error.m_default_value == NULL && old_col->on_error.m_default_value != NULL))
+	{
+	  PT_ERRORc (parser, new_node, er_msg ());
+	}
     }
 
   new_node->parser_id = parser->id;
@@ -1828,6 +2022,33 @@ parser_free_tree (PARSER_CONTEXT * parser, PT_NODE * tree)
 }
 
 /*
+ * free_node_or_spec_in_tree_post () - frees a node, a PT_SPEC too, for a recursive walk
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in):
+ */
+static PT_NODE *
+free_node_or_spec_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  parser_free_node_or_spec (parser, node);
+  return NULL;
+}
+
+/*
+ * parser_free_tree_with_specs () - parser_free_tree () that returns the PT_SPEC nodes of the tree to the pool too
+ *   return:
+ *   parser(in):
+ *   tree(in): a tree whose specs no name outside it refers to (see parser_free_node_or_spec ())
+ */
+void
+parser_free_tree_with_specs (PARSER_CONTEXT * parser, PT_NODE * tree)
+{
+  (void) parser_walk_tree (parser, tree, free_node_in_tree_pre, NULL, free_node_or_spec_in_tree_post, NULL);
+}
+
+/*
  * parser_free_subtrees () - free subtrees
  *   return:
  *   parser(in):
@@ -2255,6 +2476,7 @@ parser_parse_file (PARSER_CONTEXT * parser, FILE * file)
       return 0;
     }
   parser->file = file;
+  parser->file_base = ftell (file);
   parser->next_byte = fgetin;
   if (lang_charset () == INTL_CODESET_KSC5601_EUC)
     {
@@ -2314,6 +2536,7 @@ pt_init_one_statement_parser (PARSER_CONTEXT * parser, FILE * file)
       return 0;
     }
   parser->file = file;
+  parser->file_base = ftell (file);
   parser->next_byte = fgetin;
   if (lang_charset () == INTL_CODESET_KSC5601_EUC)
     {
@@ -2600,6 +2823,7 @@ parser_init_node (PT_NODE * node, PT_NODE_TYPE node_type)
 
   memset (node, 0x00, sizeof (PT_NODE));
   node->buffer_pos = -1;
+  node->buffer_pos_start = -1;
   node->type_enum = PT_TYPE_NONE;
 
   node->parser_id = parser_id;
@@ -2636,6 +2860,7 @@ parser_reinit_node (PT_NODE * node)
 
       memset (node, 0x00, sizeof (PT_NODE));
       node->buffer_pos = -1;
+      node->buffer_pos_start = -1;
       node->type_enum = PT_TYPE_NONE;
 
       node->parser_id = parser_id;
@@ -2700,6 +2925,20 @@ pt_print_bytes (PARSER_CONTEXT * parser, const PT_NODE * node)
     }
 
   CAST_POINTER_TO_NODE (node);
+
+  if (node->flag.is_own_default && (parser->custom_print & PT_PRINT_USER) != 0)
+    {
+      PT_NODE *own_default = (PT_NODE *) node;
+
+      /* printed for the XASL cache key: the INSERT fills this value from the DEFAULT slot of its column, unlike the
+       * same expression written in its place, so the key marks it; it keeps the expression too, as a change of a
+       * view DEFAULT does not drop the XASL of the base class */
+      result = pt_append_nulstring (parser, NULL, "default:");
+      own_default->flag.is_own_default = 0;
+      result = pt_append_varchar (parser, result, pt_print_bytes (parser, own_default));
+      own_default->flag.is_own_default = 1;
+      return result;
+    }
 
   if (node->flag.is_cnf_start && !parser->flag.is_in_and_list)
     {
@@ -3207,6 +3446,7 @@ parser_print_tree (PARSER_CONTEXT * parser, const PT_NODE * node)
   char user_text_buffer[PT_QUERY_STRING_USER_TEXT];
 
   assert (parser->dblink_server_text == NULL);
+  parser->flag.print_client_values = 0;
   string = pt_print_bytes (parser, node);
   if (string)
     {
@@ -3224,6 +3464,14 @@ parser_print_tree (PARSER_CONTEXT * parser, const PT_NODE * node)
 	    {
 	      string = pt_append_nulstring (parser, string, user_text_buffer);
 	    }
+
+	  /* the client values the XASL compiles as constants: those of the operators printed above
+	   * (pt_print_expr), and those of the DEFAULTs an INSERT of the statement leaves out */
+	  if (parser->flag.print_client_values || pt_omitted_defaults_read_client (parser, (PT_NODE *) node))
+	    {
+	      string = parser_print_client_values (parser, string);
+	    }
+	  parser->flag.print_client_values = 0;
 	}
       if ((parser->custom_print & PT_PRINT_HOST_VAR_COUNT) != 0)
 	{
@@ -3289,6 +3537,29 @@ parser_print_user (char *user_text, int len)
     }
 
   return snprintf (p, len - 1, "user=%d|%d|%d", oid->volid, oid->pageid, oid->slotid);
+}
+
+/*
+ * parser_print_client_values () - append to the XASL cache key text the client values XASL generation compiles as
+ *	constants (pt_op_reads_client_value): the user and host USER () returns and the build VERSION () returns
+ *
+ * return	  : the text, extended
+ * parser (in)	  : parser context
+ * string (in)	  : the text
+ */
+static PARSER_VARCHAR *
+parser_print_client_values (PARSER_CONTEXT * parser, PARSER_VARCHAR * string)
+{
+  char *user_and_host = db_get_user_and_host_name ();
+
+  string = pt_append_nulstring (parser, string, ";client=");
+  if (user_and_host != NULL)
+    {
+      string = pt_append_nulstring (parser, string, user_and_host);
+      db_private_free_and_init (NULL, user_and_host);
+    }
+  string = pt_append_nulstring (parser, string, "|");
+  return pt_append_nulstring (parser, string, rel_build_number ());
 }
 
 /*
@@ -4504,6 +4775,24 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "uuid ";
     case PT_OID_OF_DUPLICATE_KEY:
       return "oid_of_duplicate_key ";
+    case PT_BIT_TO_BFILE:
+      return "bit_to_bfile";
+    case PT_CHAR_TO_BFILE:
+      return "char_to_bfile";
+    case PT_BFILE_TO_BIT:
+      return "bfile_to_bit";
+    case PT_CHAR_TO_CFILE:
+      return "char_to_cfile";
+    case PT_CFILE_TO_CHAR:
+      return "cfile_to_char";
+    case PT_BFILE_FROM_FILE:
+      return "bfile_from_file";
+    case PT_CFILE_FROM_FILE:
+      return "cfile_from_file";
+    case PT_BFILE_LENGTH:
+      return "bfile_length";
+    case PT_CFILE_LENGTH:
+      return "cfile_length";
     case PT_BIT_TO_BLOB:
       return "bit_to_blob";
     case PT_CHAR_TO_BLOB:
@@ -4522,6 +4811,14 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "blob_length";
     case PT_CLOB_LENGTH:
       return "clob_length";
+    case PT_BFILE_TO_BLOB:
+      return "bfile_to_blob";
+    case PT_BLOB_TO_BFILE:
+      return "blob_to_bfile";
+    case PT_CFILE_TO_CLOB:
+      return "cfile_to_clob";
+    case PT_CLOB_TO_CFILE:
+      return "clob_to_cfile";
     case PT_TYPEOF:
       return "typeof ";
     case PT_INDEX_CARDINALITY:
@@ -4624,6 +4921,8 @@ pt_show_priv (PT_PRIV_TYPE t)
       return "execute";
     case PT_EXECUTE_PROCEDURE_PRIV:
       return "execute on procedure";
+    case PT_EXECUTE_PACKAGE_PRIV:
+      return "execute on package";
     case PT_INDEX_PRIV:
       return "index";
     case PT_INSERT_PRIV:
@@ -4722,6 +5021,10 @@ pt_show_type_enum (PT_TYPE_ENUM t)
     case PT_TYPE_COMPOUND:
       return "unknown";
 
+    case PT_TYPE_BFILE:
+      return "bfile";
+    case PT_TYPE_CFILE:
+      return "cfile";
     case PT_TYPE_BLOB:
       return "blob";
     case PT_TYPE_CLOB:
@@ -5712,6 +6015,9 @@ pt_init_apply_f (void)
   pt_apply_func_array[PT_CREATE_SENSITIVITY_LABEL] = pt_apply_create_sensitivity_label;
   pt_apply_func_array[PT_ALTER_SENSITIVITY_LABEL] = pt_apply_alter_sensitivity_label;
   pt_apply_func_array[PT_DROP_SENSITIVITY_LABEL] = pt_apply_drop_sensitivity_label;
+  pt_apply_func_array[PT_CREATE_PACKAGE] = pt_apply_create_package;
+  pt_apply_func_array[PT_DROP_PACKAGE] = pt_apply_drop_package;
+  pt_apply_func_array[PT_ALTER_PACKAGE] = pt_apply_alter_package;
   pt_apply_func_array[PT_SP_BODY] = pt_apply_sp_body;
 
   pt_apply_f = pt_apply_func_array;
@@ -5850,6 +6156,9 @@ pt_init_init_f (void)
   pt_init_func_array[PT_CREATE_SENSITIVITY_LABEL] = pt_init_func_null_function;
   pt_init_func_array[PT_ALTER_SENSITIVITY_LABEL] = pt_init_func_null_function;
   pt_init_func_array[PT_DROP_SENSITIVITY_LABEL] = pt_init_func_null_function;
+  pt_init_func_array[PT_CREATE_PACKAGE] = pt_init_func_null_function;
+  pt_init_func_array[PT_DROP_PACKAGE] = pt_init_func_null_function;
+  pt_init_func_array[PT_ALTER_PACKAGE] = pt_init_func_null_function;
   pt_init_func_array[PT_SP_BODY] = pt_init_func_null_function;
 
   pt_init_f = pt_init_func_array;
@@ -5981,6 +6290,9 @@ pt_init_print_f (void)
   pt_print_func_array[PT_CREATE_SENSITIVITY_LABEL] = pt_print_create_sensitivity_label;
   pt_print_func_array[PT_ALTER_SENSITIVITY_LABEL] = pt_print_alter_sensitivity_label;
   pt_print_func_array[PT_DROP_SENSITIVITY_LABEL] = pt_print_drop_sensitivity_label;
+  pt_print_func_array[PT_CREATE_PACKAGE] = pt_print_create_package;
+  pt_print_func_array[PT_DROP_PACKAGE] = pt_print_drop_package;
+  pt_print_func_array[PT_ALTER_PACKAGE] = pt_print_alter_package;
   pt_print_func_array[PT_SP_BODY] = pt_print_sp_body;
 
   pt_print_f = pt_print_func_array;
@@ -6015,6 +6327,36 @@ pt_init_node (PT_NODE * node, PT_NODE_TYPE node_type)
 }
 
 /*
+ * pt_lower_name () - the lower case of a name: in buf when it fits there, otherwise in memory of the parser
+ *   return: the lower-case name, or name itself when no memory is left
+ *   parser(in):
+ *   name(in):
+ *   buf(out): a buffer of DB_MAX_IDENTIFIER_LENGTH bytes
+ *
+ * Note: DB_MAX_IDENTIFIER_LENGTH bounds only the identifiers that a user writes. A name that the parser makes,
+ *       such as the printed expression that names a column of a derived table, can be longer.
+ */
+static const char *
+pt_lower_name (const PARSER_CONTEXT * parser, const char *name, char *buf)
+{
+  char *lower = buf;
+  int size = intl_identifier_lower_string_size (name) + 1;
+
+  if (size > DB_MAX_IDENTIFIER_LENGTH)
+    {
+      lower = (char *) parser_alloc (parser, size);
+      if (lower == NULL)
+	{
+	  /* the text is still printed, with the name as it is */
+	  return name;
+	}
+    }
+
+  intl_identifier_lower (name, lower);
+  return lower;
+}
+
+/*
  * pt_append_name () - if the given string is not a keyword and has no
  *  non-alpha characters, append it. Otherwise, append it within double quotes
  *   return:
@@ -6032,9 +6374,8 @@ pt_append_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * string, const ch
       string = pt_append_nulstring (parser, string, "[");
       if (parser->custom_print & PT_PRINT_LOWER)
 	{
-	  char lcase_name[DB_MAX_IDENTIFIER_LENGTH];
-	  intl_identifier_lower (name, lcase_name);
-	  string = pt_append_nulstring (parser, string, lcase_name);
+	  char lcase_buf[DB_MAX_IDENTIFIER_LENGTH];
+	  string = pt_append_nulstring (parser, string, pt_lower_name (parser, name, lcase_buf));
 	}
       else
 	{
@@ -6122,6 +6463,38 @@ pt_append_quoted_string (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, co
   buf = pt_append_nulstring (parser, buf, "'");
 
   return buf;
+}
+
+/*
+ * pt_append_session_variable_name () - append a session variable name, in brackets when it does not lex as a plain name
+ *   return:
+ *   parser(in):
+ *   buf(out):
+ *   name(in):
+ */
+static PARSER_VARCHAR *
+pt_append_session_variable_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, const char *name)
+{
+  const unsigned char *c;
+  bool need_delimiter = (char_isdigit (name[0]) || pt_is_keyword (name));
+
+  /* non-ASCII bytes are left plain: they lex as a name and existing output prints them that way */
+  for (c = (const unsigned char *) name; *c != '\0' && !need_delimiter; c++)
+    {
+      need_delimiter = (*c < 0x80 && !char_isalnum (*c) && *c != '_' && *c != '#');
+    }
+
+  /* same rule as pt_append_name (): a column title (PT_SUPPRESS_QUOTES) prints the name bare */
+  if ((parser->custom_print & PT_PRINT_QUOTES) == 0
+      && (!need_delimiter || (parser->custom_print & (PT_SUPPRESS_QUOTES | PT_PRINT_SUPPRESS_FOR_DBLINK))))
+    {
+      return pt_append_nulstring (parser, buf, name);
+    }
+
+  /* an identifier never holds '[' or ']' (pt_check_identifier), so brackets always delimit it */
+  buf = pt_append_nulstring (parser, buf, "[");
+  buf = pt_append_nulstring (parser, buf, name);
+  return pt_append_nulstring (parser, buf, "]");
 }
 
 /*
@@ -7090,6 +7463,13 @@ pt_print_alter_index (PARSER_CONTEXT * parser, PT_NODE * p)
   if (p->info.index.code == PT_REBUILD_INDEX)
     {
       b = pt_append_nulstring (parser, b, "rebuild");
+      if (p->info.index.ib_threads > 0)
+	{
+	  char buf[32];
+
+	  snprintf (buf, sizeof (buf), " parallel %d", p->info.index.ib_threads);
+	  b = pt_append_nulstring (parser, b, buf);
+	}
     }
   else if (p->info.index.code == PT_COMPACT_INDEX)
     {
@@ -8097,6 +8477,13 @@ pt_print_create_index (PARSER_CONTEXT * parser, PT_NODE * p)
   if (p->info.index.index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
     {
       b = pt_append_nulstring (parser, b, " WITH ONLINE ");
+    }
+  else if (p->info.index.ib_threads > 0)
+    {
+      char buf[32];
+
+      snprintf (buf, sizeof (buf), " PARALLEL %d ", p->info.index.ib_threads);
+      b = pt_append_nulstring (parser, b, buf);
     }
 
   if (p->info.index.index_status == SM_INVISIBLE_INDEX)
@@ -9215,7 +9602,10 @@ pt_init_data_default (PT_NODE * p)
 {
   p->info.data_default.default_value = (PT_NODE *) 0;
   p->info.data_default.shared = (PT_MISC_TYPE) 0;
-  p->info.data_default.default_expr_type = DB_DEFAULT_NONE;
+  p->info.data_default.expr_text = NULL;
+  p->info.data_default.expr_volatility = PT_VOLATILITY_UNSET;
+  p->info.data_default.expr_type = PT_TYPE_NONE;
+  p->info.data_default.is_session_variable = false;
   return p;
 }
 
@@ -10164,6 +10554,126 @@ pt_init_spec (PT_NODE * p)
 }
 
 /*
+ * pt_print_dblink_src () - print a remote table a statement reads the way the statement names it
+ *   return: <table>@<server> <range variable>, with the table in "(select * from ...)" when it is written so,
+ *           or NULL when the spec is not such a table
+ *   parser(in):
+ *   p(in): spec
+ *
+ * Note: the table is rewritten into a derived table over a DBLINK table, in place in a query
+ *   (pt_rewrite_for_dblink ()) and under a derived query in a DML statement (pt_check_sub_query_spec ()).
+ *   That one prints with the remote columns of that compile once the names are resolved. The table
+ *   name is read from remote_table_name: the entity name node is gone after name resolution
+ *   (pt_remake_dblink_select_list ()), and both states have to print the same text. A DBLINK table
+ *   written as such has no remote_table_name.
+ */
+static PARSER_VARCHAR *
+pt_print_dblink_src (PARSER_CONTEXT * parser, PT_NODE * p)
+{
+  PARSER_VARCHAR *q = NULL, *owner;
+  PT_NODE *query, *inner, *table;
+  PT_DBLINK_INFO *dblink;
+  const char *name, *dot, *alias;
+  bool in_place = false;
+
+  if (p->info.spec.range_var == NULL || p->info.spec.range_var->info.name.original == NULL)
+    {
+      return NULL;
+    }
+  alias = p->info.spec.range_var->info.name.original;
+
+  if (p->info.spec.flag & PT_SPEC_FLAG_DBLINK_DML_SRC)
+    {
+      /* only the generated query, a bare "select *" from the remote table */
+      query = p->info.spec.derived_table;
+      if (p->info.spec.derived_table_type != PT_IS_SUBQUERY || query == NULL || query->node_type != PT_SELECT
+	  || query->info.query.q.select.where != NULL)
+	{
+	  return NULL;
+	}
+
+      inner = query->info.query.q.select.from;
+      if (inner == NULL || inner->next != NULL || !(inner->info.spec.flag & PT_SPEC_FLAG_DBLINK_DML_SRC)
+	  || inner->info.spec.derived_table_type != PT_DERIVED_DBLINK_TABLE)
+	{
+	  return NULL;
+	}
+      table = inner->info.spec.derived_table;
+    }
+  else if (p->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE && p->info.spec.remote_server_name == NULL)
+    {
+      /* a remote DML target keeps its server name and is not read here */
+      table = p->info.spec.derived_table;
+      in_place = true;
+    }
+  else
+    {
+      return NULL;
+    }
+
+  if (table == NULL || table->node_type != PT_DBLINK_TABLE)
+    {
+      return NULL;
+    }
+
+  dblink = &table->info.dblink_table;
+  name = dblink->remote_table_name;
+  if (!dblink->is_name || dblink->conn == NULL || name == NULL || name[0] == '\0')
+    {
+      return NULL;
+    }
+
+  /* Without an alias the table in place gets <owner>.<table> as its range variable. Written as an alias,
+   * that name would go into the remote query. */
+  if (in_place && strcmp (alias, name) == 0)
+    {
+      alias = NULL;
+    }
+
+  /* written as (select * from <table>@<server>), which keeps the remote invisible columns out of reach */
+  if (p->info.spec.flag & PT_SPEC_FLAG_DUMMY_REMOVED)
+    {
+      q = pt_append_nulstring (parser, q, "(select * from ");
+    }
+
+  /* remote_table_name is <owner>.<table> when the statement names the owner */
+  dot = strchr (name, '.');
+  if (dot != NULL && dot != name && dot[1] != '\0')
+    {
+      owner = pt_append_bytes (parser, NULL, name, (int) (dot - name));
+      if (owner == NULL)
+	{
+	  return NULL;
+	}
+      q = pt_append_name (parser, q, (const char *) owner->bytes);
+      q = pt_append_nulstring (parser, q, ".");
+      name = dot + 1;
+    }
+  q = pt_append_name (parser, q, name);
+
+  q = pt_append_nulstring (parser, q, "@");
+  if (dblink->owner_name != NULL)
+    {
+      q = pt_append_varchar (parser, q, pt_print_bytes (parser, dblink->owner_name));
+      q = pt_append_nulstring (parser, q, ".");
+    }
+  q = pt_append_varchar (parser, q, pt_print_bytes (parser, dblink->conn));
+
+  if (p->info.spec.flag & PT_SPEC_FLAG_DUMMY_REMOVED)
+    {
+      q = pt_append_nulstring (parser, q, ")");
+    }
+
+  if (alias != NULL)
+    {
+      q = pt_append_nulstring (parser, q, " ");
+      q = pt_append_name (parser, q, alias);
+    }
+
+  return q;
+}
+
+/*
  * pt_print_false_query () - print the query that a derived table or a CTE definition folded to a false where value
  *			     returns no row of
  *   return:
@@ -10345,6 +10855,13 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
     }
   else if (PT_SPEC_IS_DERIVED (p))
     {				/* should be a derived table */
+      if (parser->flag.print_dblink_src_as_written && (r1 = pt_print_dblink_src (parser, p)) != NULL)
+	{
+	  /* the range variable is printed with the table, and the generated derived table has no column list */
+	  q = pt_append_varchar (parser, q, r1);
+	  goto print_join_cond;
+	}
+
       if (p->info.spec.derived_table_type == PT_IS_SET_EXPR)
 	{
 	  q = pt_append_nulstring (parser, q, "table");
@@ -10485,22 +11002,9 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 
   if (p->info.spec.as_attr_list && !PT_SPEC_IS_CTE (p) && (p->info.spec.derived_table_type != PT_DERIVED_JSON_TABLE))
     {
-      PT_NODE *as_attr_list = p->info.spec.as_attr_list;
-      PT_NODE *derived_table = p->info.spec.derived_table;
-
-      /* the select list of a derived table can carry hidden columns (e.g. an order-by column added while a subquery
-       * with ORDER BY is merged into it) that the attribute list does not name */
-      if (p->info.spec.derived_table_type == PT_IS_SUBQUERY && derived_table != NULL
-	  && derived_table->node_type == PT_SELECT && derived_table->info.query.q.select.list != NULL
-	  && derived_table->info.query.q.select.list->node_type != PT_NODE_LIST)
-	{
-	  as_attr_list =
-	    pt_pad_attr_list_for_static_sql (parser, as_attr_list, derived_table->info.query.q.select.list);
-	}
-
       save_custom = parser->custom_print;
       parser->custom_print |= PT_SUPPRESS_RESOLVED;
-      r1 = pt_print_bytes_l (parser, as_attr_list);
+      r1 = pt_print_bytes_l (parser, p->info.spec.as_attr_list);
       q = pt_append_nulstring (parser, q, " (");
       q = pt_append_varchar (parser, q, r1);
       q = pt_append_nulstring (parser, q, ")");
@@ -10513,6 +11017,16 @@ print_join_cond:
       r1 = pt_print_and_list (parser, p->info.spec.on_cond);
       q = pt_append_nulstring (parser, q, " on ");
       q = pt_append_varchar (parser, q, r1);
+    }
+  else if (p->info.spec.using_cond == NULL && !p->info.spec.natural
+	   && (p->info.spec.join_type == PT_JOIN_LEFT_OUTER || p->info.spec.join_type == PT_JOIN_RIGHT_OUTER
+	       || p->info.spec.join_type == PT_JOIN_FULL_OUTER))
+    {
+      /* the grammar takes no outer join without ON, but type checking (pt_where_type ()) cuts an ON condition that
+       * folded to true, such as ON TRUE, or ON 1 = 1 in a derived table, which is folded before the outer query is
+       * typed. A view stores its query printed after type checking, so print the condition back as true (the form of
+       * a logical value without text), or the stored view definition does not parse again (CBRD-28642). */
+      q = pt_append_nulstring (parser, q, " on 1 <> 0");
     }
   if (p->info.spec.using_cond)
     {
@@ -10932,6 +11446,12 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
   assert_release (p != p->info.expr.arg2);
   assert_release (p != p->info.expr.arg3);
 
+  if ((parser->custom_print & PT_PRINT_USER) != 0 && pt_op_reads_client_value (p->info.expr.op))
+    {
+      /* printed for the XASL cache key: the XASL holds a value of this client (parser_print_tree) */
+      parser->flag.print_client_values = 1;
+    }
+
   if (p->info.expr.paren_type == 1)
     {
       q = pt_append_nulstring (parser, q, "(");
@@ -10941,7 +11461,8 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
     {
     case PT_FUNCTION_HOLDER:
       /* FUNCTION_HOLDER has a PT_FUNCTION on arg1 */
-      q = pt_print_function (parser, p->info.expr.arg1);
+      r1 = pt_print_function (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
       break;
     case PT_UNARY_MINUS:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
@@ -11659,7 +12180,7 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       r1 = pt_print_bytes (parser, p->info.expr.arg2);
       q = pt_append_varchar (parser, q, r1);
 
-      switch (p->info.expr.arg3->info.expr.qualifier)
+      switch ((PT_MISC_TYPE) p->info.expr.arg3->info.value.data_value.i)
 	{
 	case PT_MILLISECOND:
 	  q = pt_append_nulstring (parser, q, " MILLISECOND");
@@ -12130,17 +12651,10 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       break;
 
     case PT_DEFAULTF:
-      if (parser->flag.is_parsing_static_sql && !p->flag.for_default_func)
-	{
-	  q = pt_append_nulstring (parser, q, " default");
-	}
-      else
-	{
-	  r1 = pt_print_bytes (parser, p->info.expr.arg1);
-	  q = pt_append_nulstring (parser, q, " default(");
-	  q = pt_append_varchar (parser, q, r1);
-	  q = pt_append_nulstring (parser, q, ")");
-	}
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " default(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
       break;
 
     case PT_OID_OF_DUPLICATE_KEY:
@@ -12563,14 +13077,15 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 	  if (use_parentheses)
 	    {
 	      /* put arg1 in parantheses (if arg1 is an expression, COLLATE applies to last subexpression) */
-	      q = pt_append_nulstring (parser, NULL, "(");
+	      q = pt_append_nulstring (parser, q, "(");
 	      q = pt_append_varchar (parser, q, r1);
 	      q = pt_append_nulstring (parser, q, ")");
 	      q = pt_append_nulstring (parser, q, buf);
 	    }
 	  else
 	    {
-	      q = pt_append_nulstring (parser, r1, buf);
+	      q = pt_append_varchar (parser, q, r1);
+	      q = pt_append_nulstring (parser, q, buf);
 	    }
 	}
       else if (p->info.expr.cast_type != NULL
@@ -12885,6 +13400,81 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, ")");
       break;
 
+    case PT_BIT_TO_BFILE:
+      q = pt_append_nulstring (parser, q, " bit_to_bfile(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CHAR_TO_BFILE:
+      q = pt_append_nulstring (parser, q, " char_to_bfile(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_BFILE_TO_BIT:
+      q = pt_append_nulstring (parser, q, " bfile_to_bit(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      if (p->info.expr.arg2)
+	{
+	  r2 = pt_print_bytes (parser, p->info.expr.arg2);
+	  q = pt_append_nulstring (parser, q, ", ");
+	  q = pt_append_varchar (parser, q, r2);
+	}
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CHAR_TO_CFILE:
+      q = pt_append_nulstring (parser, q, " char_to_cfile(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CFILE_TO_CHAR:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " cfile_to_char(");
+      q = pt_append_varchar (parser, q, r1);
+      if (p->info.expr.arg2 != NULL && p->info.expr.arg2->node_type == PT_VALUE
+	  && p->info.expr.arg2->info.value.data_value.i != LANG_SYS_CODESET)
+	{
+	  q = pt_append_nulstring (parser, q, " using ");
+	  q = pt_append_nulstring (parser, q, lang_get_codeset_name (p->info.expr.arg2->info.value.data_value.i));
+	}
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_BFILE_FROM_FILE:
+      q = pt_append_nulstring (parser, q, " bfile_from_file(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CFILE_FROM_FILE:
+      q = pt_append_nulstring (parser, q, " cfile_from_file(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_BFILE_LENGTH:
+      q = pt_append_nulstring (parser, q, " bfile_length(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CFILE_LENGTH:
+      q = pt_append_nulstring (parser, q, " cfile_length(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
     case PT_BIT_TO_BLOB:
       q = pt_append_nulstring (parser, q, " bit_to_blob(");
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
@@ -12955,6 +13545,34 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 
     case PT_CLOB_LENGTH:
       q = pt_append_nulstring (parser, q, " clob_length(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_BFILE_TO_BLOB:
+      q = pt_append_nulstring (parser, q, " bfile_to_blob(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_BLOB_TO_BFILE:
+      q = pt_append_nulstring (parser, q, " blob_to_bfile(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CFILE_TO_CLOB:
+      q = pt_append_nulstring (parser, q, " cfile_to_clob(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CLOB_TO_CFILE:
+      q = pt_append_nulstring (parser, q, " clob_to_cfile(");
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
       q = pt_append_varchar (parser, q, r1);
       q = pt_append_nulstring (parser, q, ")");
@@ -13129,11 +13747,11 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       break;
     case PT_EVALUATE_VARIABLE:
       q = pt_append_nulstring (parser, q, "@");
-      q = pt_append_nulstring (parser, q, p->info.expr.arg1->info.value.text);
+      q = pt_append_session_variable_name (parser, q, p->info.expr.arg1->info.value.text);
       break;
     case PT_DEFINE_VARIABLE:
       q = pt_append_nulstring (parser, q, "@");
-      q = pt_append_nulstring (parser, q, p->info.expr.arg1->info.value.text);
+      q = pt_append_session_variable_name (parser, q, p->info.expr.arg1->info.value.text);
       q = pt_append_nulstring (parser, q, " := ");
       r2 = pt_print_bytes (parser, p->info.expr.arg2);
       q = pt_append_varchar (parser, q, r2);
@@ -13420,16 +14038,6 @@ pt_print_function (PARSER_CONTEXT * parser, PT_NODE * p)
   FUNC_CODE code;
   PARSER_VARCHAR *q = 0, *r1;
   PT_NODE *order_by = NULL;
-  unsigned int save_custom = parser->custom_print;
-
-  /* a function argument is never followed by "AS alias" in SQL syntax; an arg_list member's own
-   * alias_print may be set for unrelated bookkeeping (e.g. carried over from view/subquery
-   * merging), so it must not leak into the printed text here -- restored below, right before
-   * this call's own alias (if any) is appended. */
-  if (parser->flag.is_parsing_static_sql)
-    {
-      parser->custom_print &= ~PT_PRINT_ALIAS;
-    }
 
   code = p->info.function.function_type;
   if (code == PT_GENERIC)
@@ -13668,11 +14276,6 @@ pt_print_function (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_varchar (parser, q, r1);
 	}
       q = pt_append_nulstring (parser, q, ")");
-    }
-
-  if (parser->flag.is_parsing_static_sql)
-    {
-      parser->custom_print = save_custom;
     }
 
   if ((parser->custom_print & PT_PRINT_ALIAS) && p->alias_print != NULL)
@@ -14225,12 +14828,26 @@ pt_print_host_var (PARSER_CONTEXT * parser, PT_NODE * p)
 static PT_NODE *
 pt_apply_insert (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
 {
+  bool is_local_target = p->info.insert.spec && p->info.insert.spec->info.spec.remote_server_name == NULL;
+  bool walk_attr_list;
+
   PT_APPLY_WALK (parser, p->info.insert.spec, arg);
 
-  /* Walk the INSERT column list for a local target, and for a dblink target in the derived dblink table shape,
-   * which carries its columns. */
-  if (p->info.insert.spec && (p->info.insert.spec->info.spec.remote_server_name == NULL
-			      || PT_SPEC_IS_DERIVED (p->info.insert.spec)))
+  if (p->info.insert.spec)
+    {
+      /* Walk the INSERT column list for a local target, and for a dblink target in the derived dblink table shape,
+       * which carries its columns. */
+      walk_attr_list = (p->info.insert.spec->info.spec.remote_server_name == NULL
+			|| PT_SPEC_IS_DERIVED (p->info.insert.spec));
+    }
+  else
+    {
+      /* The walk frees the tree. The list of a dblink target is left: a copy of the statement made before the target
+       * took the derived shape, as of a trigger action at each firing, shares it with the original. */
+      walk_attr_list = is_local_target;
+    }
+
+  if (walk_attr_list)
     {
       PT_APPLY_WALK (parser, p->info.insert.attr_list, arg);
     }
@@ -14923,9 +15540,8 @@ pt_print_name (PARSER_CONTEXT * parser, PT_NODE * p)
       /* print the correlation name, which may be in one of two locations, before and after name resolution. */
       if (p->info.name.original && p->info.name.original[0])
 	{
-	  char lcase_name[DB_MAX_IDENTIFIER_LENGTH];
-	  intl_identifier_lower (p->info.name.original, lcase_name);
-	  q = pt_append_name (parser, q, lcase_name);
+	  char lcase_buf[DB_MAX_IDENTIFIER_LENGTH];
+	  q = pt_append_name (parser, q, pt_lower_name (parser, p->info.name.original, lcase_buf));
 	}
       else if (p->info.name.resolved)
 	{
@@ -15601,6 +16217,7 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
   bool is_first_list;
   unsigned int save_custom = 0;
   PT_NODE *from = NULL, *derived_table = NULL;
+  PT_NODE *limit_term = NULL, *limit_term_prev = NULL;
   PT_PRINT_BUFFER print_buf = PT_PRINT_BUFFER_INITIALIZER;
 
   from = p->info.query.q.select.from;
@@ -16266,11 +16883,37 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 	    }
 	}
 
+      /* the HAVING terms LIMIT was rewritten to are left out and LIMIT is printed in their place */
+      limit_term = pt_select_groupby_num_limit_term (parser, p, &limit_term_prev);
+      if (limit_term != NULL)
+	{
+	  if (limit_term_prev != NULL)
+	    {
+	      limit_term_prev->next = NULL;
+	    }
+	  else
+	    {
+	      p->info.query.q.select.having = NULL;
+	    }
+	}
+
       if (p->info.query.q.select.having)
 	{
 	  r1 = pt_print_and_list (parser, p->info.query.q.select.having);
 	  q = pt_append_nulstring (parser, q, " having ");
 	  q = pt_append_varchar (parser, q, r1);
+	}
+
+      if (limit_term != NULL)
+	{
+	  if (limit_term_prev != NULL)
+	    {
+	      limit_term_prev->next = limit_term;
+	    }
+	  else
+	    {
+	      p->info.query.q.select.having = limit_term;
+	    }
 	}
 
       q = pt_print_using_index_clause (parser, q, p->info.query.q.select.using_index);
@@ -16337,7 +16980,7 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 
       if (p->info.query.limit
 	  && (PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit)
-	      || pt_select_prints_limit_for_orderby_for (parser, p)))
+	      || pt_select_prints_limit_for_orderby_for (parser, p) || limit_term != NULL))
 	{
 	  r1 = pt_print_bytes_l (parser, p->info.query.limit);
 	  q = pt_append_nulstring (parser, q, " limit ");
@@ -17023,6 +17666,8 @@ pt_select_prints_paren (PT_NODE * p)
  * Note: A set operation is printed as "(arg1 op arg2)" followed by its ORDER BY, FOR and LIMIT clauses. As a
  *       subquery (e.g. of EXISTS or IN), those clauses would be taken as clauses of the enclosing query when the
  *       printed text (e.g. a view spec) is parsed again, so it is printed as "(arg1 op arg2 order by ...)".
+ *       A WITH clause is printed before "(arg1 op arg2)", and "in with ..." can not be parsed again, so a set
+ *       operation with a WITH clause is printed as "(with ... (arg1 op arg2))".
  *       The text that is only shown (a plan, a column name) is printed as before.
  */
 static bool
@@ -17033,7 +17678,7 @@ pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p)
       return false;
     }
 
-  return (p->info.query.order_by != NULL || p->info.query.orderby_for != NULL
+  return (p->info.query.with != NULL || p->info.query.order_by != NULL || p->info.query.orderby_for != NULL
 	  || (p->info.query.limit != NULL && PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit)));
 }
 
@@ -17045,12 +17690,16 @@ pt_set_op_prints_paren (PARSER_CONTEXT * parser, PT_NODE * p)
  *
  * Note: ORDER BY, FOR and LIMIT of an operand would be taken as clauses of the whole set operation when the printed
  *       text is parsed again, so wrap an operand that prints them but not its own parentheses (e.g. a DISTINCT
- *       SELECT with LIMIT).
+ *       SELECT with LIMIT). So is an operand with a WITH clause: as the left operand, its WITH clause would be taken
+ *       as the WITH clause of the whole set operation, and as the right operand, it can not be parsed again.
+ *       A SELECT with GROUP BY ... WITH ROLLUP prints LIMIT in place of its GROUPBY_NUM () terms (see
+ *       pt_select_groupby_num_limit_term ()), so it is wrapped too.
  */
 static PARSER_VARCHAR *
 pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand)
 {
   PARSER_VARCHAR *q = NULL, *r1;
+  PT_NODE *limit_term_prev = NULL;
   bool prints_paren;
 
   r1 = pt_print_bytes (parser, operand);
@@ -17070,8 +17719,11 @@ pt_print_set_operand (PARSER_CONTEXT * parser, PT_NODE * operand)
     }
 
   if (prints_paren
-      || (operand->info.query.order_by == NULL && operand->info.query.orderby_for == NULL
-	  && !(operand->info.query.limit != NULL && PT_PRINT_LIMIT (parser, operand->info.query.flag.rewrite_limit))))
+      || (operand->info.query.with == NULL && operand->info.query.order_by == NULL
+	  && operand->info.query.orderby_for == NULL
+	  && !(operand->info.query.limit != NULL && PT_PRINT_LIMIT (parser, operand->info.query.flag.rewrite_limit))
+	  && !(operand->node_type == PT_SELECT
+	       && pt_select_groupby_num_limit_term (parser, operand, &limit_term_prev) != NULL)))
     {
       return r1;
     }
@@ -17100,6 +17752,79 @@ pt_select_prints_limit_for_orderby_for (PARSER_CONTEXT * parser, PT_NODE * p)
   return (PT_PRINT_TO_PARSE_AGAIN (parser) && p->info.query.all_distinct == PT_DISTINCT
 	  && p->info.query.order_by == NULL && p->info.query.orderby_for != NULL && p->info.query.limit != NULL
 	  && !PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit));
+}
+
+/*
+ * pt_is_groupby_num_limit_term () - check whether a HAVING term was made from LIMIT (see pt_limit_to_numbering_expr ())
+ *   return:
+ *   term(in):
+ */
+static bool
+pt_is_groupby_num_limit_term (PT_NODE * term)
+{
+  if (term == NULL || term->node_type != PT_EXPR)
+    {
+      return false;
+    }
+
+  if (term->info.expr.op == PT_AND)
+    {
+      /* LIMIT m, n: GROUPBY_NUM () > m AND GROUPBY_NUM () <= m + n */
+      return (pt_is_groupby_num_limit_term (term->info.expr.arg1)
+	      && pt_is_groupby_num_limit_term (term->info.expr.arg2));
+    }
+
+  return PT_EXPR_INFO_IS_FLAGED (term, PT_EXPR_INFO_GROUPBYNUM_LIMIT);
+}
+
+/*
+ * pt_select_groupby_num_limit_term () - find the HAVING terms that LIMIT of a SELECT with GROUP BY ... WITH ROLLUP
+ *                                       was rewritten to, which are printed as LIMIT
+ *   return: the first of the terms, or NULL if HAVING is printed as it is
+ *   parser(in):
+ *   p(in): SELECT
+ *   prev(out): the HAVING term before them, or NULL if they are the first
+ *
+ * Note: LIMIT of a SELECT with GROUP BY and without ORDER BY is rewritten to GROUPBY_NUM () terms appended to HAVING
+ *       (see pt_eval_type_pre ()), but GROUPBY_NUM () is not accepted with WITH ROLLUP when the printed text (e.g. a
+ *       view spec) is parsed again. LIMIT is kept in the tree, so print it instead; it is rewritten to the same terms
+ *       again. The terms are the last ones of HAVING: one term, or two after the AND of LIMIT m, n is split into the
+ *       terms of the list (e.g. in a static SQL). The text that is only shown (a plan) keeps the terms, which are
+ *       what is executed.
+ */
+static PT_NODE *
+pt_select_groupby_num_limit_term (PARSER_CONTEXT * parser, PT_NODE * p, PT_NODE ** prev)
+{
+  PT_NODE *term, *first = NULL, *first_prev = NULL, *term_prev = NULL, *group_by = p->info.query.q.select.group_by;
+
+  *prev = NULL;
+
+  if (!PT_PRINT_TO_PARSE_AGAIN (parser) || group_by == NULL || !group_by->flag.with_rollup
+      || p->info.query.limit == NULL || PT_PRINT_LIMIT (parser, p->info.query.flag.rewrite_limit))
+    {
+      return NULL;
+    }
+
+  /* find the run of the terms made from LIMIT at the end of HAVING */
+  for (term = p->info.query.q.select.having; term != NULL; term_prev = term, term = term->next)
+    {
+      if (!pt_is_groupby_num_limit_term (term) || term->or_next != NULL)
+	{
+	  first = NULL;
+	}
+      else if (first == NULL)
+	{
+	  first = term;
+	  first_prev = term_prev;
+	}
+    }
+
+  if (first != NULL)
+    {
+      *prev = first_prev;
+    }
+
+  return first;
 }
 
 /* UPDATE */
@@ -17841,6 +18566,17 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
   int prt_coll_id = -1;
   INTL_CODESET prt_cs = INTL_CODESET_NONE;
 
+  /* the cache key prints the value: the text a DEFAULT () folds to stays the same when a view below changes it */
+  if (p->info.value.is_folded_default && p->info.value.text != NULL && (parser->custom_print & PT_PRINT_HOST_VAR_COUNT))
+    {
+      const char *text = p->info.value.text;
+
+      p->info.value.text = NULL;
+      q = pt_print_value (parser, p);
+      p->info.value.text = text;
+      return q;
+    }
+
   /* at first, check NULL value */
   if (p->info.value.db_value_is_initialized)
     {
@@ -18035,7 +18771,17 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  if (p->info.value.text && prt_cs == INTL_CODESET_NONE && prt_coll_id == -1)
 	    {
-	      if (parser->flag.dont_prt_long_string && (strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH))
+	      /* only a long string is left out of a key print: the text printed here is long and it is the
+	       * string itself. The text of a value folded from an expression (pt_fold_const_expr ()) is that
+	       * expression, and judging it by its length alone made the length of the printed expression
+	       * decide whether the statement is prepared (CBRD-28637): the same query took the cached or the
+	       * per-execution path by how its folded CASE printed. A literal's text is its quoted form, a few
+	       * characters longer than its string (a bit string's string is its digits), so a literal just under
+	       * the limit is now printed whole, and the key still holds all of it; a short text is printed
+	       * whatever the string it stands for. */
+	      r1 = p->info.value.data_value.str;
+	      if (parser->flag.dont_prt_long_string && strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH
+		  && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
 		{
 		  parser->flag.long_string_skipped = 1;
 		  break;
@@ -18111,7 +18857,17 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  if (p->info.value.text && prt_cs == INTL_CODESET_NONE && prt_coll_id == -1)
 	    {
-	      if (parser->flag.dont_prt_long_string && (strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH))
+	      /* only a long string is left out of a key print: the text printed here is long and it is the
+	       * string itself. The text of a value folded from an expression (pt_fold_const_expr ()) is that
+	       * expression, and judging it by its length alone made the length of the printed expression
+	       * decide whether the statement is prepared (CBRD-28637): the same query took the cached or the
+	       * per-execution path by how its folded CASE printed. A literal's text is its quoted form, a few
+	       * characters longer than its string (a bit string's string is its digits), so a literal just under
+	       * the limit is now printed whole, and the key still holds all of it; a short text is printed
+	       * whatever the string it stands for. */
+	      r1 = p->info.value.data_value.str;
+	      if (parser->flag.dont_prt_long_string && strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH
+		  && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
 		{
 		  parser->flag.long_string_skipped = 1;
 		  break;
@@ -18188,6 +18944,55 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
       break;
     case PT_TYPE_BLOB:
     case PT_TYPE_CLOB:
+      // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
+      if (!(parser->custom_print & PT_PRINT_SUPPRESS_FOR_DBLINK))
+	{
+	  if (p->info.value.text && prt_cs == INTL_CODESET_NONE && prt_coll_id == -1)
+	    {
+	      if (parser->flag.dont_prt_long_string && (strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH))
+		{
+		  parser->flag.long_string_skipped = 1;
+		  break;
+		}
+
+	      q = pt_append_nulstring (parser, q, p->info.value.text);
+
+	      break;
+	    }
+	}
+      r1 = p->info.value.data_value.str;
+      if (parser->flag.dont_prt_long_string)
+	{
+	  if (r1 && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
+	    {
+	      parser->flag.long_string_skipped = 1;
+	      break;
+	    }
+	}
+
+      q = pt_append_string_prefix (parser, q, p);
+      if (prt_cs != INTL_CODESET_NONE)
+	{
+	  q = pt_append_nulstring (parser, q, lang_charset_introducer (prt_cs));
+	}
+      if (r1)
+	{
+	  q = pt_append_quoted_string (parser, q, (const char *) r1->bytes, r1->length);
+	}
+      else
+	{
+	  q = pt_append_nulstring (parser, q, "''");
+	}
+
+      if (prt_coll_id != -1)
+	{
+	  q = pt_append_nulstring (parser, q, " collate ");
+	  q = pt_append_nulstring (parser, q, lang_get_collation_name (prt_coll_id));
+	}
+      break;
+
+    case PT_TYPE_BFILE:
+    case PT_TYPE_CFILE:
     case PT_TYPE_NULL:
     case PT_TYPE_NA:
     case PT_TYPE_STAR:		/* as in count (*) */
@@ -18218,9 +19023,21 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
       break;
     case PT_TYPE_JSON:
       assert (p->info.value.data_value.str != NULL);
-      q = pt_append_nulstring (parser, q, "json \'");
-      q = pt_append_nulstring (parser, q, (char *) p->info.value.data_value.str->bytes);
-      q = pt_append_nulstring (parser, q, "\'");
+      {
+	const char *json_text = (const char *) p->info.value.data_value.str->bytes;
+	const char *quote;
+
+	/* not pt_append_quoted_string (): the json literal grammar takes a single string piece, so it must not split */
+	q = pt_append_nulstring (parser, q, "json \'");
+	while ((quote = strchr (json_text, '\'')) != NULL)
+	  {
+	    q = pt_append_bytes (parser, q, json_text, (int) (quote - json_text) + 1);
+	    q = pt_append_nulstring (parser, q, "\'");
+	    json_text = quote + 1;
+	  }
+	q = pt_append_nulstring (parser, q, json_text);
+	q = pt_append_nulstring (parser, q, "\'");
+      }
       break;
     default:
       q = pt_append_nulstring (parser, q, "-- Unknown value type --");
@@ -18682,6 +19499,7 @@ pt_apply_merge (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.merge.update.del_search_cond, arg);
   PT_APPLY_WALK (parser, p->info.merge.check_where, arg);
   PT_APPLY_WALK (parser, p->info.merge.waitsecs_hint, arg);
+  PT_APPLY_WALK (parser, p->info.merge.remote_source_select, arg);
 
   return p;
 }
@@ -19045,99 +19863,22 @@ pt_print_with_clause (PARSER_CONTEXT * parser, PT_NODE * p)
 }
 
 /*
- * pt_name_list_has_name () - check whether a PT_NAME list already contains
- *                            an identifier (case-insensitive)
- *   return: true if found
- *   name_list(in): list of PT_NAME nodes
- *   name(in): identifier to look for
- */
-static bool
-pt_name_list_has_name (PT_NODE * name_list, const char *name)
-{
-  for (; name_list != NULL; name_list = name_list->next)
-    {
-      if (name_list->node_type == PT_NAME && name_list->info.name.original != NULL
-	  && !pt_str_compare (name_list->info.name.original, name, CASE_INSENSITIVE))
-	{
-	  return true;
-	}
-    }
-  return false;
-}
-
-/*
- * pt_pad_attr_list_for_static_sql () - pad the attribute list printed for a CTE or a derived table with generated
- *                                      names so that it covers every column of the select list, hidden ones too
- *   return: attr_list, or a padded copy of it
- *   parser(in):
- *   attr_list(in): the attribute list (PT_NAME list) to print
- *   select_list(in): the select list of the CTE or the derived table
- *
- * Note: rewritten_query (is_parsing_static_sql) is embedded verbatim in the compiled PL/CSQL class and re-parsed
- *       from scratch at runtime; that re-parse derives the exposed column count directly from how many items
- *       the attribute list prints. A rewrite/optimization applied after the attribute list was computed (e.g.
- *       adding a hidden order-by carry column while merging a ROWNUM-filtered outer query with an ORDER BY inner
- *       subquery) can grow the actual select list past the attribute list's length, so pad a local copy here
- *       instead of printing an attribute list/select list pair that a fresh parse would reject as mismatched.
- */
-static PT_NODE *
-pt_pad_attr_list_for_static_sql (PARSER_CONTEXT * parser, PT_NODE * attr_list, PT_NODE * select_list)
-{
-  PT_NODE *padded_list;
-  PT_NODE *extra = NULL;
-  int actual_cnt, declared_cnt;
-  int version;
-  int i;
-
-  if (!parser->flag.is_parsing_static_sql)
-    {
-      return attr_list;
-    }
-
-  actual_cnt = pt_length_of_select_list (select_list, INCLUDE_HIDDEN_COLUMNS);
-  declared_cnt = pt_length_of_list (attr_list);
-  if (actual_cnt <= declared_cnt)
-    {
-      return attr_list;
-    }
-
-  padded_list = parser_copy_tree_list (parser, attr_list);
-  version = declared_cnt;
-  for (i = declared_cnt; i < actual_cnt; i++)
-    {
-      const char *generated_name;
-
-      /* keep clear of any user-declared name so the list printed can't collide with it once this text is
-       * re-parsed (an "ambiguous reference" at semantic check, not a crash, but wrong) */
-      do
-	{
-	  generated_name = mq_generate_name (parser, "hidden_col", &version);
-	}
-      while (pt_name_list_has_name (attr_list, generated_name));
-
-      extra = parser_append_node (pt_name (parser, generated_name), extra);
-    }
-
-  return parser_append_node (extra, padded_list);
-}
-
-/*
  * pt_print_with_cte ()
  * return :
  * parser (in) :
  * p (in) :
+ *
+ * Note: The non-recursive part and the recursive part are printed in parentheses when they have their own ORDER BY or
+ *       LIMIT and the text is parsed again (see pt_print_set_operand ()); otherwise they would be taken as clauses of
+ *       the UNION of the two parts.
  */
 static PARSER_VARCHAR *
 pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *q = NULL, *r1;
   PT_NODE *as_attr_list = p->info.cte.as_attr_list;
-
-  if (parser->flag.is_parsing_static_sql)
-    {
-      as_attr_list = pt_pad_attr_list_for_static_sql (parser, as_attr_list,
-						      pt_get_select_list (parser, p->info.cte.non_recursive_part));
-    }
+  PT_NODE *non_recursive_part = p->info.cte.non_recursive_part;
+  PT_NODE *recursive_part = p->info.cte.recursive_part;
 
   /* name of cte */
   r1 = pt_print_bytes_l (parser, p->info.cte.name);
@@ -19155,17 +19896,21 @@ pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
   /* cte definition */
   q = pt_append_nulstring (parser, q, "(");
 
-  if (PT_IS_FALSE_WHERE_VALUE (p->info.cte.non_recursive_part))
+  if (PT_IS_FALSE_WHERE_VALUE (non_recursive_part))
     {
-      r1 = pt_print_false_query (parser, p->info.cte.non_recursive_part, as_attr_list);
+      r1 = pt_print_false_query (parser, non_recursive_part, as_attr_list);
+    }
+  else if (recursive_part != NULL)
+    {
+      r1 = pt_print_set_operand (parser, non_recursive_part);
     }
   else
     {
-      r1 = pt_print_bytes_l (parser, p->info.cte.non_recursive_part);
+      r1 = pt_print_bytes_l (parser, non_recursive_part);
     }
   q = pt_append_varchar (parser, q, r1);
 
-  if (p->info.cte.recursive_part)
+  if (recursive_part)
     {
       q = pt_append_nulstring (parser, q, " union ");
       if (p->info.cte.only_all == PT_ALL)
@@ -19173,7 +19918,7 @@ pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_nulstring (parser, q, "all ");
 	}
 
-      r1 = pt_print_bytes_l (parser, p->info.cte.recursive_part);
+      r1 = pt_print_set_operand (parser, recursive_part);
       q = pt_append_varchar (parser, q, r1);
     }
 
@@ -19608,7 +20353,7 @@ pt_is_const_expr_node (PT_NODE * node)
 	  return pt_is_const_expr_node (node->info.expr.arg1);
 	case PT_COERCIBILITY:
 	  /* coercibility is always folded to constant */
-	  assert (false);
+	  return true;
 	case PT_WIDTH_BUCKET:
 
 	  return (pt_is_const_expr_node (node->info.expr.arg1) && pt_is_const_expr_node (node->info.expr.arg2)
@@ -21586,6 +22331,31 @@ pt_apply_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   return p;
 }
 
+static PT_NODE *
+pt_apply_create_package (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
+{
+  PT_APPLY_WALK (parser, p->info.pkg.name, arg);
+  PT_APPLY_WALK (parser, p->info.pkg.block, arg);
+  PT_APPLY_WALK (parser, p->info.pkg.comment, arg);
+  return p;
+}
+
+static PT_NODE *
+pt_apply_drop_package (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
+{
+  PT_APPLY_WALK (parser, p->info.pkg.name, arg);
+  return p;
+}
+
+static PT_NODE *
+pt_apply_alter_package (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
+{
+  PT_APPLY_WALK (parser, p->info.pkg.name, arg);
+  PT_APPLY_WALK (parser, p->info.pkg.comment, arg);
+  PT_APPLY_WALK (parser, p->info.pkg.owner, arg);
+  return p;
+}
+
 static PARSER_VARCHAR *
 pt_print_alter_synonym (PARSER_CONTEXT * parser, PT_NODE * p)
 {
@@ -21755,6 +22525,131 @@ pt_print_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * p)
   q = pt_append_varchar (parser, q, r1);
 
   parser->custom_print = save_custom;
+
+  return q;
+}
+
+static PARSER_VARCHAR *
+pt_print_create_package (PARSER_CONTEXT * parser, PT_NODE * p)
+{
+  PARSER_VARCHAR *q = NULL, *r1;
+
+  if (parser->flag.is_unloading_plcsql_def)
+    {
+      q = pt_append_nulstring (parser, q, p->info.pkg.for_body ? "CREATE OR REPLACE PACKAGE BODY " :
+			       "CREATE OR REPLACE PACKAGE ");
+    }
+  else
+    {
+      q = pt_append_nulstring (parser, q, "create ");
+      if (p->info.pkg.or_replace)
+	{
+	  q = pt_append_nulstring (parser, q, "or replace ");
+	}
+      q = pt_append_nulstring (parser, q, "package ");
+      if (p->info.pkg.for_body)
+	{
+	  q = pt_append_nulstring (parser, q, "body ");
+	}
+    }
+
+  r1 = pt_print_bytes (parser, p->info.pkg.name);
+  q = pt_append_varchar (parser, q, r1);
+
+  if (p->info.pkg.auth_id == PT_AUTHID_OWNER)
+    {
+      q = pt_append_nulstring (parser, q, parser->flag.is_unloading_plcsql_def ? " AUTHID OWNER" : " authid owner");
+    }
+  else if (p->info.pkg.auth_id == PT_AUTHID_CALLER)
+    {
+      q = pt_append_nulstring (parser, q, parser->flag.is_unloading_plcsql_def ? " AUTHID CALLER" : " authid caller");
+    }
+
+  if (parser->flag.is_unloading_plcsql_def && p->info.pkg.block != NULL && p->info.pkg.block->info.sp_body.impl != NULL)
+    {
+      /*
+       * The block of a package keeps the white spaces after AS/IS and before the end of the statement.
+       * Print the block right after AS as it is, so that its lines keep their numbers in the statement of the user
+       * when CREATE and AS are on one line. Drop the white spaces at the end, so that the text does not grow
+       * with each print, which is saved and then unloaded and loaded again.
+       */
+      PARSER_VARCHAR *impl = p->info.pkg.block->info.sp_body.impl->info.value.data_value.str;
+      const char *start = (const char *) impl->bytes;
+      const char *end = start + impl->length;
+
+      while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n'))
+	{
+	  end--;
+	}
+
+      q = pt_append_nulstring (parser, q, " AS");
+      q = pt_append_bytes (parser, q, start, (int) (end - start));
+    }
+  else
+    {
+      r1 = pt_print_bytes (parser, p->info.pkg.block);
+      q = pt_append_varchar (parser, q, r1);
+    }
+
+  /* do not print the comment when unloading the PL/CSQL definition, as for stored procedures (CBRD-26513) */
+  if (p->info.pkg.comment && !parser->flag.is_unloading_plcsql_def)
+    {
+      r1 = pt_print_bytes (parser, p->info.pkg.comment);
+      q = pt_append_nulstring (parser, q, " comment ");
+      q = pt_append_varchar (parser, q, r1);
+    }
+
+  return q;
+}
+
+static PARSER_VARCHAR *
+pt_print_drop_package (PARSER_CONTEXT * parser, PT_NODE * p)
+{
+  PARSER_VARCHAR *q = NULL, *r1;
+
+  q = pt_append_nulstring (parser, q, "drop package ");
+  if (p->info.pkg.for_body)
+    {
+      q = pt_append_nulstring (parser, q, "body ");
+    }
+
+  r1 = pt_print_bytes_l (parser, p->info.pkg.name);
+  q = pt_append_varchar (parser, q, r1);
+
+  return q;
+}
+
+static PARSER_VARCHAR *
+pt_print_alter_package (PARSER_CONTEXT * parser, PT_NODE * p)
+{
+  PARSER_VARCHAR *q = NULL, *r1;
+
+  q = pt_append_nulstring (parser, q, "alter package ");
+  r1 = pt_print_bytes (parser, p->info.pkg.name);
+  q = pt_append_varchar (parser, q, r1);
+  if (p->info.pkg.recompile)
+    {
+      q = pt_append_nulstring (parser, q, " compile");
+    }
+  else
+    {
+      // altering owner or comment
+      assert (p->info.pkg.owner || p->info.pkg.comment);
+
+      if (p->info.pkg.owner)
+	{
+	  q = pt_append_nulstring (parser, q, " owner to ");
+	  r1 = pt_print_bytes (parser, p->info.pkg.owner);
+	  q = pt_append_varchar (parser, q, r1);
+	}
+
+      if (p->info.pkg.comment)
+	{
+	  q = pt_append_nulstring (parser, q, " comment ");
+	  r1 = pt_print_bytes (parser, p->info.pkg.comment);
+	  q = pt_append_varchar (parser, q, r1);
+	}
+    }
 
   return q;
 }

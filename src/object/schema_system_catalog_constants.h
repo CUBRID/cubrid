@@ -51,14 +51,23 @@
 #define CT_AUTHORIZATION_NAME      "_db_authorization"
 #define CT_CHARSET_NAME		   "_db_charset"
 #define CT_DUAL_NAME               "dual"
-#define CT_SERVER_NAME          "_db_server"
+#define CT_SERVER_NAME             "_db_server"
 #define CT_SYNONYM_NAME            "_db_synonym"
 #define CT_HISTOGRAM_NAME       "_db_histogram"
 #define CT_GLOBAL_TRAN_NAME     "_db_global_tran"
+#define CT_HA_APPLY_STAT_NAME      "_db_ha_apply_stat"
+#define CT_HA_APPLY_WORKER_STAT_NAME "_db_ha_apply_worker_stat"
+#define CT_HA_APPLIED_TX_MARKER_NAME "_db_ha_applied_tx_marker"
 #define CT_SENSITIVITY_LABEL_NAME            "_db_sensitivity_label"
 #define CT_SENSITIVITY_LABEL_GRADE_NAME      "_db_sensitivity_label_grade"
 #define CT_SENSITIVITY_LABEL_INFO_TYPE_NAME  "_db_sensitivity_label_info_type"
 #define CT_SENSITIVITY_LABEL_SOURCE_NAME     "_db_sensitivity_label_source"
+#define CT_PACKAGE_NAME                 "_db_package"
+#define CT_PACKAGE_CODE_NAME            "_db_package_code"
+#define CT_PACKAGE_VAR_NAME             "_db_package_var"
+#define CT_PACKAGE_EXCEPTION_NAME       "_db_package_exception"
+#define CT_PACKAGE_CURSOR_NAME          "_db_package_cursor"
+#define CT_PACKAGE_RECORD_TYPE_NAME     "_db_package_record_type"
 
 /* catalog vclasses */
 #define CTV_CLASS_NAME             "db_class"
@@ -83,13 +92,15 @@
 #define CTV_USER_NAME              "db_user"
 #define CTV_AUTHORIZATION_NAME     "db_authorization"
 #define CTV_CHARSET_NAME	   "db_charset"
-#define CTV_SERVER_NAME         "db_server"
+#define CTV_SERVER_NAME             "db_server"
 #define CTV_SYNONYM_NAME           "db_synonym"
 #define CTV_HISTOGRAM_NAME      "db_histogram"
 #define CTV_SENSITIVITY_LABEL_NAME            "db_sensitivity_label"
 #define CTV_SENSITIVITY_LABEL_GRADE_NAME      "db_sensitivity_label_grade"
 #define CTV_SENSITIVITY_LABEL_INFO_TYPE_NAME  "db_sensitivity_label_info_type"
 #define CTV_SENSITIVITY_LABEL_SOURCE_NAME     "db_sensitivity_label_source"
+#define CTV_PACKAGE_NAME           "db_package"
+#define CTV_PACKAGE_CODE_NAME      "db_package_code"
 
 #define CT_DBCOLL_COLL_ID_COLUMN	   "coll_id"
 #define CT_DBCOLL_COLL_NAME_COLUMN	   "coll_name"
@@ -105,7 +116,10 @@
 #define CT_DBCHARSET_DEFAULT_COLLATION	  "default_collation"
 #define CT_DBCHARSET_CHAR_SIZE		  "char_size"
 
-#define SP_ATTR_TARGET_METHOD_LEN       (4096)
+// common to many system tables and views
+#define CT_COMMON_ATTR_UNIQUE_NAME             "unique_name"
+#define CT_COMMON_ATTR_OWNER                   "owner"
+
 
 /*
  * !! CAUTION !!
@@ -124,7 +138,7 @@
  * and if the SELECT result exceeds this number, we assume that at least one
  * general object domain exists in a user class.
  *
- * The number of general object domains in system classes is currently 7 and
+ * The number of general object domains in system classes is currently 6 and
  * is hard-coded. Therefore, when a general object domain is added to or
  * removed from any system class, this value MUST be reviewed.
  *
@@ -139,6 +153,6 @@
  * See CBRD-23983 and CBRD-25697 for details.
  */
 
-#define CNT_CATCLS_OBJECTS              (7)	/* number of general object domains in system classes */
+#define CNT_CATCLS_OBJECTS              (6)	/* number of general object domains in system classes */
 
 #endif /* _SCHEMA_SYSTEM_CATALOG_CONSTANTS_H_ */

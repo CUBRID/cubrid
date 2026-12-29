@@ -66,8 +66,14 @@
 
 #include <chrono>
 #include <regex>
+#include <unordered_map>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#undef qdata_copy_db_value
+#undef qdata_clone_db_value
+#endif /* SERVER_MODE && !NDEBUG */
 
 #define NOT_NULL_VALUE(a, b)	((a) ? (a) : (b))
 #define INITIAL_OID_STACK_SIZE  1
@@ -76,6 +82,21 @@
 
 /* value pointer staging for the private-buffer tuple writers: stack for the usual column counts */
 #define QDATA_TUPLE_VALS_STACK 64
+
+/* the two CLS_INFO fields of a class; a time of 0 is a class with no value */
+struct qdata_class_stats
+{
+  unsigned int time_stamp;
+  int strategy;
+};
+
+/* what an execution read, by class (VAL_DESCR); a struct, so query_executor.h declares it without <unordered_map> */
+// *INDENT-OFF*
+struct qdata_class_stats_memo
+{
+  std::unordered_map<OID, qdata_class_stats> by_class;
+};
+// *INDENT-ON*
 
 static bool qdata_is_zero_value_date (DB_VALUE * dbval_p);
 
@@ -111,7 +132,8 @@ static int qdata_add_short_to_date (DB_VALUE * date_val_p, short s, DB_VALUE * r
 static int qdata_add_int_to_date (DB_VALUE * date_val_p, int i, DB_VALUE * result_p, TP_DOMAIN * domain_p);
 static int qdata_add_bigint_to_date (DB_VALUE * date_val_p, DB_BIGINT i, DB_VALUE * result_p, TP_DOMAIN * domain_p);
 
-static int qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p);
+static int qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p,
+				     QSTR_KEPT_BUFFER * kept);
 static int qdata_add_sequence_to_dbval (DB_VALUE * seq_val_p, DB_VALUE * dbval_p, DB_VALUE * result_p,
 					TP_DOMAIN * domain_p, DB_TYPE planned, TP_VALUE_CONVERTER result_conv);
 static int qdata_add_time_to_dbval (DB_VALUE * time_val_p, DB_VALUE * dbval_p, DB_VALUE * result_p);
@@ -225,6 +247,8 @@ static int qdata_convert_operands_to_value_and_call (THREAD_ENTRY * thread_p, FU
 													   DB_VALUE *
 													   const *,
 													   int const));
+static int qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid,
+				   qdata_class_stats * stats_p);
 
 static bool
 qdata_is_zero_value_date (DB_VALUE * dbval_p)
@@ -338,6 +362,29 @@ qdata_copy_db_value (DB_VALUE * dest_p, const DB_VALUE * src_p)
     {
       return false;
     }
+}
+
+/*
+ * qdata_clone_db_value () - pr_clone_value () for the entry of a cache whose memory is freed as a whole
+ *   return: false when the value found no memory
+ *   src(in):
+ *   dest(out): need not be initialized
+ *   must_clear(in/out): set when dest has memory of its own, which pr_clear_value () must free
+ */
+bool
+qdata_clone_db_value (const DB_VALUE * src, DB_VALUE * dest, bool * must_clear)
+{
+  DB_TYPE type;
+
+  /* it reports no error: a value that found no memory comes out null */
+  pr_clone_value (src, dest);
+
+  type = DB_VALUE_DOMAIN_TYPE (dest);
+  if (dest->need_clear || TP_IS_SET_TYPE (type) || type == DB_TYPE_VOBJ)
+    {
+      *must_clear = true;
+    }
+  return !DB_IS_NULL (dest) || DB_IS_NULL (src);
 }
 
 /*
@@ -699,19 +746,15 @@ qdata_copy_values_to_tuple (THREAD_ENTRY * thread_p, DB_VALUE ** vals, int n, qf
       /* grow in page multiples so a stream of BIG tuples does not realloc every row */
       int tpl_size = CEIL_PTVDIV (size, DB_PAGESIZE) * DB_PAGESIZE;
 
-      if (tuple_record_p->size == 0)
+      char *tpl = (char *) ((tuple_record_p->size == 0) ? db_private_alloc (thread_p, tpl_size)
+			    : db_private_realloc (thread_p, tuple_record_p->tpl, tpl_size));
+      if (tpl == NULL)
 	{
-	  tuple_record_p->tpl = (char *) db_private_alloc (thread_p, tpl_size);
-	}
-      else
-	{
-	  tuple_record_p->tpl = (char *) db_private_realloc (thread_p, tuple_record_p->tpl, tpl_size);
-	}
-      if (tuple_record_p->tpl == NULL)
-	{
+	  /* the caller frees the old tuple */
 	  error = ER_FAILED;
 	  goto end;
 	}
+      tuple_record_p->tpl = tpl;
       tuple_record_p->size = tpl_size;
     }
 
@@ -1913,11 +1956,12 @@ qdata_add_bigint_to_date (DB_VALUE * date_val_p, DB_BIGINT bi, DB_VALUE * result
 }
 
 static int
-qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p)
+qdata_add_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p, QSTR_KEPT_BUFFER * kept)
 {
   DB_DATA_STATUS data_stat;
 
-  if ((db_string_concatenate (dbval1_p, dbval2_p, result_p, &data_stat) != NO_ERROR) || (data_stat != DATA_STATUS_OK))
+  if ((db_string_concatenate (dbval1_p, dbval2_p, result_p, &data_stat, kept) != NO_ERROR)
+      || (data_stat != DATA_STATUS_OK))
     {
       return ER_FAILED;
     }
@@ -2190,7 +2234,12 @@ qdata_coerce_result_to_domain (DB_VALUE * result_p, TP_DOMAIN * domain_p, DB_TYP
   const TP_DOMAIN_STATUS dom_status = tp_value_coerce_with_converter (result_p, result_p, domain_p, planned, conv);
   if (dom_status != DOMAIN_COMPATIBLE)
     {
-      const int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, result_p, domain_p);
+      /* CBRD-28928: the coercion is in place and leaves result_p NULL when it fails; the error names the type the
+       * value had before it (tp_domain_status_er_set reads only the type of its source) */
+      DB_VALUE source;
+      db_make_null (&source);
+      db_value_domain_init (&source, planned, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
+      const int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &source, domain_p);
       assert_release (error != NO_ERROR);
       return error;
     }
@@ -2280,6 +2329,11 @@ qdata_coerce_arith_operands (OPERATOR_TYPE opcode, const TP_VALUE_CONVERTER * co
       const TP_DOMAIN_STATUS status = tp_value_convert (conv[i], operand_domain[i], operand[i], &converted[i]);
       if (status != DOMAIN_COMPATIBLE)
 	{
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      break;
+	    }
 	  if (!prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
 	    {
 	      error = qdata_operand_coercion_error (status, operand[i], operand_domain[i]);
@@ -4968,7 +5022,7 @@ qdata_arith_dbval (OPERATOR_TYPE opcode, const DOMAIN_ARITH * arith, DB_VALUE * 
       break;
 
     case DOMAIN_ARITH_STRING:
-      error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p);
+      error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p, NULL);
       break;
 
     case DOMAIN_ARITH_COLLECTION:
@@ -5147,11 +5201,11 @@ qdata_extract_dbval (const MISC_OPERAND extr_operand, DB_VALUE * dbval_p, DB_VAL
  *   res(in)    :
  *   domain(in) :
  *   arith(in)  : CBRD-27583: the node, whose converters of its operands into its domain (ARITH_TYPE.conv) give an
- *		  operand that is the value its type; NULL for none
+ *		  operand that is the value its type, and whose kept buffer takes the string; NULL for none
  */
 int
 qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p, tp_domain * domain_p,
-		    DB_TYPE planned, TP_VALUE_CONVERTER result_conv, const ARITH_TYPE * arith)
+		    DB_TYPE planned, TP_VALUE_CONVERTER result_conv, ARITH_TYPE * arith)
 {
   DB_TYPE type1, type2;
   int error = NO_ERROR;
@@ -5243,7 +5297,7 @@ qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_
     case DB_TYPE_VARBIT:
       if (dbval1_p != NULL && dbval2_p != NULL)
 	{
-	  error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p);
+	  error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p, arith != NULL ? &arith->kept : NULL);
 	}
       break;
 
@@ -5981,6 +6035,7 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
   setobj_put_domain (setobj_p, domain_p);
   if (qfile_open_list_scan (list_id_p, &scan_id) != NO_ERROR)
     {
+      set_free (collection_p);
       return ER_FAILED;
     }
 
@@ -6000,15 +6055,13 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
 	  pr_type_p = pr_type_from_id (type);
 	  if (pr_type_p == NULL)
 	    {
-	      qfile_close_scan (thread_p, &scan_id);
-	      return ER_FAILED;
+	      goto error;
 	    }
 
 	  if (qfile_slot_read_column_value (&tuple_record, i, list_id_p->type_list.domp[i], &dbval, true, &is_null) !=
 	      NO_ERROR)
 	    {
-	      qfile_close_scan (thread_p, &scan_id);
-	      return ER_FAILED;
+	      goto error;
 	    }
 
 	  /*
@@ -6029,18 +6082,26 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
 
 	  if (error != NO_ERROR)
 	    {
-	      set_free (collection_p);
-	      pr_clear_value (&dbval);
-	      qfile_close_scan (thread_p, &scan_id);
-	      return ER_FAILED;
+	      goto error;
 	    }
 	}
+    }
+
+  if (scan_code != S_END)
+    {
+      goto error;
     }
 
   qfile_close_scan (thread_p, &scan_id);
   set_make_collection (result_p, collection_p);
 
   return NO_ERROR;
+
+error:
+  pr_clear_value (&dbval);
+  set_free (collection_p);
+  qfile_close_scan (thread_p, &scan_id);
+  return ER_FAILED;
 }
 
 /*
@@ -6458,6 +6519,10 @@ qdata_evaluate_sys_connect_by_path (THREAD_ENTRY * thread_p, void *xasl_p, regu_
 	  for (i = 0, valp = xptr->val_list->valp; valp && i < xptr->val_list->val_cnt; i++, valp = valp->next)
 	    {
 	      save_values[i] = db_value_copy (valp->val);
+	      if (save_values[i] == NULL && valp->val != NULL)
+		{
+		  goto error;
+		}
 	    }
 	}
     }
@@ -6665,6 +6730,7 @@ qdata_evaluate_sys_connect_by_path (THREAD_ENTRY * thread_p, void *xasl_p, regu_
 error:
   qfile_close_scan (thread_p, &s_id);
 
+error2:
   if (save_values)
     {
       for (i = 0; i < xptr->val_list->val_cnt; i++)
@@ -6677,10 +6743,10 @@ error:
       db_private_free_and_init (thread_p, save_values);
     }
 
-error2:
   if (result_path)
     {
       db_private_free_and_init (thread_p, result_path);
+      db_make_null (result_p);	/* it may name the path */
       result_p->need_clear = false;
     }
 
@@ -7645,6 +7711,10 @@ qdata_convert_operands_to_value_and_call (THREAD_ENTRY * thread_p, FUNCTION_TYPE
     }
 
   args = (DB_VALUE **) db_private_alloc (thread_p, sizeof (DB_VALUE *) * no_args);
+  if (args == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   operand = function_p->operand;
   while (operand != NULL)
@@ -8048,9 +8118,72 @@ exit:
 }
 
 /*
+ * qdata_read_class_stats () - the statistics time and strategy of a class, as the first read in the execution gave
+ *			       them, also for a class with no value: a join asks for each output row, and a read takes
+ *			       two lock requests
+ */
+static int
+qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid, qdata_class_stats * stats_p)
+{
+  CLS_INFO *cls_info_p = NULL;
+  int error;
+
+  /* the two operators take only class_of of a _db_class scan (pt_check_class_stats_by_oid_arg ()), so a query
+   * evaluates them, never an index, a partition or a filter expression */
+  assert (vd != NULL);
+
+  if (vd->class_stats_memo != NULL)
+    {
+      const auto found = vd->class_stats_memo->by_class.find (*class_oid);
+      if (found != vd->class_stats_memo->by_class.end ())
+	{
+	  *stats_p = found->second;
+	  return NO_ERROR;
+	}
+    }
+
+  error = catalog_get_class_info_nowait (thread_p, class_oid, &cls_info_p);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  stats_p->time_stamp = cls_info_p != NULL ? cls_info_p->ci_time_stamp : 0;
+  stats_p->strategy = cls_info_p != NULL ? cls_info_p->ci_stats_strategy : CLS_STATS_UNKNOWN;
+  catalog_free_class_info_and_init (cls_info_p);
+
+  // *INDENT-OFF*
+  try
+    {
+      if (vd->class_stats_memo == NULL)
+	{
+	  /* the server's new returns NULL rather than throw (memory_wrapper.hpp) */
+	  vd->class_stats_memo = new qdata_class_stats_memo ();
+	}
+      if (vd->class_stats_memo != NULL)
+	{
+	  vd->class_stats_memo->by_class.emplace (*class_oid, *stats_p);
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* the next row of the class reads CLS_INFO again */
+    }
+  // *INDENT-ON*
+  return NO_ERROR;
+}
+
+void
+qdata_free_class_stats_memo (VAL_DESCR * vd)
+{
+  delete vd->class_stats_memo;
+  vd->class_stats_memo = NULL;
+}
+
+/*
  * qdata_get_class_stats_by_oid () - when and how the statistics of a class were last collected
  *   return: NO_ERROR, or error code
  *   thread_p(in)    : thread context
+ *   vd(in/out)      : the execution; it keeps what it read, by class (qdata_read_class_stats ())
  *   class_value(in) : the class object
  *   result_p(out)   : DATETIME for T_CLASS_LAST_ANALYZED_BY_OID, INTEGER for T_CLASS_STATS_STRATEGY_BY_OID
  *                     (0 sampling, 1 full scan); NULL when catalog_get_class_info_nowait () has no value or the
@@ -8058,10 +8191,11 @@ exit:
  *   op(in)          : which of the two to return
  */
 int
-qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VALUE * result_p, OPERATOR_TYPE op)
+qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, VAL_DESCR * vd, DB_VALUE * class_value, DB_VALUE * result_p,
+			      OPERATOR_TYPE op)
 {
   OID class_oid;
-  CLS_INFO *cls_info_p = NULL;
+  qdata_class_stats stats;
   DB_VALUE timestamp_val;
   int error;
 
@@ -8077,27 +8211,22 @@ qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, DB_VALUE * class_value, D
       return NO_ERROR;
     }
 
-  error = catalog_get_class_info_nowait (thread_p, &class_oid, &cls_info_p);
-  if (cls_info_p == NULL)
+  error = qdata_read_class_stats (thread_p, vd, &class_oid, &stats);
+  if (error != NO_ERROR || stats.time_stamp == 0)
     {
       return error;
     }
 
-  if (cls_info_p->ci_time_stamp != 0)
+  if (op == T_CLASS_LAST_ANALYZED_BY_OID)
     {
-      if (op == T_CLASS_LAST_ANALYZED_BY_OID)
-	{
-	  db_make_timestamp (&timestamp_val, cls_info_p->ci_time_stamp);
-	  error = db_timestamp_to_datetime (&timestamp_val, result_p);
-	}
-      else if (cls_info_p->ci_stats_strategy != CLS_STATS_UNKNOWN)
-	{
-	  assert (op == T_CLASS_STATS_STRATEGY_BY_OID);
-	  db_make_int (result_p, cls_info_p->ci_stats_strategy == CLS_STATS_FULLSCAN ? 1 : 0);
-	}
+      db_make_timestamp (&timestamp_val, stats.time_stamp);
+      error = db_timestamp_to_datetime (&timestamp_val, result_p);
     }
-
-  catalog_free_class_info_and_init (cls_info_p);
+  else if (stats.strategy != CLS_STATS_UNKNOWN)
+    {
+      assert (op == T_CLASS_STATS_STRATEGY_BY_OID);
+      db_make_int (result_p, stats.strategy == CLS_STATS_FULLSCAN ? 1 : 0);
+    }
   return error;
 }
 

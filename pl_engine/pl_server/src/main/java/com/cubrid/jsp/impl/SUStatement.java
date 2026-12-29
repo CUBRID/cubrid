@@ -31,6 +31,7 @@ import java.sql.Time;
 import java.sql.Timestamp;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 public class SUStatement {
@@ -288,7 +289,7 @@ public class SUStatement {
         colNameToIndex = new HashMap<String, Integer>(columnNumber);
         writtenColNameToIndex = new HashMap<String, Integer>(columnNumber);
         for (int i = 0; i < columnInfos.size(); i++) {
-            String name = columnInfos.get(i).colName.toLowerCase();
+            String name = columnInfos.get(i).colName.toLowerCase(Locale.ROOT);
             if (colNameToIndex.containsKey(name) == false) {
                 colNameToIndex.put(name, i);
             }
@@ -471,6 +472,17 @@ public class SUStatement {
 
         tuple = tuples[idx];
         if (tuple.getAttribute(index) == null) {
+            /* the server sends only the type of a LOB value (dbvalue_java::pack) */
+            if (columnInfos != null && index < columnInfos.size()) {
+                switch (columnInfos.get(index).type) {
+                    case DBType.DB_BLOB:
+                    case DBType.DB_CLOB:
+                    case DBType.DB_BFILE:
+                    case DBType.DB_CFILE:
+                        throw new SQLException(new UnsupportedOperationException());
+                }
+            }
+
             // it is error case... but for safe guard
             wasNull = true;
             return null;

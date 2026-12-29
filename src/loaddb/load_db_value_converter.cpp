@@ -67,6 +67,7 @@ namespace cubload
   int to_db_char (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_varchar (const char *str, const size_t str_size, const attribute *attr, db_value *val);
 
+  int to_db_clob (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_string (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_float (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_double (const char *str, const size_t str_size, const attribute *attr, db_value *val);
@@ -83,6 +84,8 @@ namespace cubload
   int to_db_monetary (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_varbit_from_bin_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_varbit_from_hex_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
+  int to_db_blob_from_bin_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
+  int to_db_blob_from_hex_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_elem_varbit_from_bin_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_elem_varbit_from_hex_str (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   int to_db_elo_ext (const char *str, const size_t str_size, const attribute *attr, db_value *val);
@@ -91,6 +94,8 @@ namespace cubload
   int to_elem_null (const char *str, const size_t str_size, const attribute *attr, db_value *val);
   template <data_type LDR>
   int to_db_fallback (const char *str, const size_t str_size, const attribute *attr, db_value *val);
+  template <conv_func NATURAL>
+  int to_db_cast_as_template (const char *str, const size_t str_size, const attribute *attr, db_value *val);
 
   using conv_setters = std::array<std::array<conv_func, NUM_LDR_TYPES>, NUM_DB_TYPES>;
   using elem_conv_setters = std::array<conv_func, NUM_LDR_TYPES>;
@@ -176,11 +181,15 @@ namespace cubload
     setters_[DB_TYPE_BIT][LDR_XSTR] = &to_db_varbit_from_hex_str;
     setters_[DB_TYPE_VARBIT][LDR_BSTR] = &to_db_varbit_from_bin_str;
     setters_[DB_TYPE_VARBIT][LDR_XSTR] = &to_db_varbit_from_hex_str;
+    setters_[DB_TYPE_BLOB][LDR_BSTR] = &to_db_blob_from_bin_str;
+    setters_[DB_TYPE_BLOB][LDR_XSTR] = &to_db_blob_from_hex_str;
 
-    setters_[DB_TYPE_BLOB][LDR_ELO_EXT] = &to_db_elo_ext;
-    setters_[DB_TYPE_BLOB][LDR_ELO_INT] = &to_db_elo_int;
-    setters_[DB_TYPE_CLOB][LDR_ELO_EXT] = &to_db_elo_ext;
-    setters_[DB_TYPE_CLOB][LDR_ELO_INT] = &to_db_elo_int;
+    setters_[DB_TYPE_CLOB][LDR_STR] = &to_db_clob;
+
+    setters_[DB_TYPE_BFILE][LDR_ELO_EXT] = &to_db_elo_ext;
+    setters_[DB_TYPE_BFILE][LDR_ELO_INT] = &to_db_elo_int;
+    setters_[DB_TYPE_CFILE][LDR_ELO_EXT] = &to_db_elo_ext;
+    setters_[DB_TYPE_CFILE][LDR_ELO_INT] = &to_db_elo_int;
 
     setters_[DB_TYPE_JSON][LDR_STR] = &to_db_json;
 
@@ -195,14 +204,23 @@ namespace cubload
      */
     setters_[DB_TYPE_MONETARY][LDR_MONETARY] = &to_db_monetary;
 
-    setters_[DB_TYPE_DATE][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_TIME][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_DATETIME][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_DATETIMETZ][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_DATETIMELTZ][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_TIMESTAMP][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_TIMESTAMPTZ][LDR_STR] = &to_db_string;
-    setters_[DB_TYPE_TIMESTAMPLTZ][LDR_STR] = &to_db_string;
+    /*
+     * A string into a date or time column, and an integer or a string into an
+     * enumeration, used to leave here uncast, so the store did the cast: the SA
+     * loader's object template, which says the parse error ('aaa' into a TIMESTAMP is
+     * -788) or a domain conflict (an index the enumeration does not have is -214), and
+     * the server's heap_attrinfo_set (), which says -181 for both. --error-control-file
+     * names codes, so one file could not skip the same row in both modes. The value is
+     * built as before and cast here, refused the way the object template refuses it.
+     */
+    setters_[DB_TYPE_DATE][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_TIME][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_DATETIME][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_DATETIMETZ][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_DATETIMELTZ][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_TIMESTAMP][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_TIMESTAMPTZ][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
+    setters_[DB_TYPE_TIMESTAMPLTZ][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
 
     setters_[DB_TYPE_DATE][LDR_DATE] = &to_db_date;
     setters_[DB_TYPE_TIME][LDR_TIME] = &to_db_time;
@@ -213,8 +231,8 @@ namespace cubload
     setters_[DB_TYPE_TIMESTAMPTZ][LDR_TIMESTAMPTZ] = &to_db_timestamptz;
     setters_[DB_TYPE_TIMESTAMPLTZ][LDR_TIMESTAMPLTZ] = &to_db_timestampltz;
 
-    setters_[DB_TYPE_ENUMERATION][LDR_INT] = &to_db_int;
-    setters_[DB_TYPE_ENUMERATION][LDR_STR] = &to_db_string;
+    setters_[DB_TYPE_ENUMERATION][LDR_INT] = &to_db_cast_as_template<&to_db_int>;
+    setters_[DB_TYPE_ENUMERATION][LDR_STR] = &to_db_cast_as_template<&to_db_string>;
 
     return setters_;
   }
@@ -341,7 +359,8 @@ namespace cubload
    *    The value is built with the literal's natural type and handed to tp_value_cast() against the attribute domain.
    *    The same cast SQL INSERT performs on the same literal.
    */
-  static int cast_to_attr_domain (db_value *natural, const attribute *attr, db_value *val);
+  static int cast_to_attr_domain (db_value *natural, const attribute *attr, db_value *val,
+				  bool keep_cast_error = false);
 
   static int
   fallback_convert (const data_type ldr_type, const char *str, const size_t str_size, const attribute *attr,
@@ -388,9 +407,13 @@ namespace cubload
    *    The second half of fallback_convert (), shared with the binary section reader
    *    (binary_to_db_value ()), so a value read from either form of the object file is refused
    *    with the same error code and an --error-control-file names it the same way.
+   *
+   *    keep_cast_error(in): a cast that failed with an error of its own keeps that error,
+   *    as the SA loader's object template (obt_check_assignment ()) keeps it, instead of
+   *    the engine's ER_TP_CANT_COERCE. See to_db_cast_as_template ().
    */
   static int
-  cast_to_attr_domain (db_value *natural, const attribute *attr, db_value *val)
+  cast_to_attr_domain (db_value *natural, const attribute *attr, db_value *val, bool keep_cast_error)
   {
     const tp_domain &domain = attr->get_domain ();
     int error_code;
@@ -400,6 +423,15 @@ namespace cubload
       {
 	db_value_clear (natural);
 	return error_code;
+      }
+
+    if (keep_cast_error)
+      {
+	/*
+	 * A cast publishes the error of a date and time conversion only when the conversion
+	 * recorded one, so a DOMAIN_ERROR without it would leave er_errid () to an earlier error.
+	 */
+	er_clear ();
       }
 
     bool implicit_coercion = !TP_IS_CHAR_TYPE (domain.type->id);
@@ -420,6 +452,11 @@ namespace cubload
 	     */
 	    error_code = ER_OBJ_DOMAIN_CONFLICT;
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, attr->get_name ());
+	  }
+	else if (status == DOMAIN_ERROR && keep_cast_error && er_errid () != NO_ERROR)
+	  {
+	    /* the cast said why itself - the parse of 'aaa' as a TIMESTAMP says ER_TIMESTAMP_CONVERSION */
+	    error_code = er_errid ();
 	  }
 	else
 	  {
@@ -449,6 +486,40 @@ namespace cubload
   to_db_fallback (const char *str, const size_t str_size, const attribute *attr, db_value *val)
   {
     return fallback_convert (LDR, str, str_size, attr, val);
+  }
+
+  /*
+   * to_db_cast_as_template - build the value as NATURAL does, then cast it the way the object template would
+   *    return: NO_ERROR or an error code
+   *    str(in), str_size(in): the token
+   *    attr(in): attribute being set
+   *    val(out): value in the attribute's domain
+   * Note:
+   *    For a pair whose value used to reach the store uncast (see init_setters ()). The SA
+   *    loader's object template then cast it and said the cast's own error, or
+   *    ER_OBJ_DOMAIN_CONFLICT for a value the domain cannot take; the server loader's
+   *    heap_attrinfo_set () said ER_TP_CANT_COERCE for both. Casting here with the object
+   *    template's rules leaves the SA loader's codes as they were and gives the server
+   *    loader the same ones. NATURAL is the function the pair held before, so the value
+   *    handed to the cast is the one the store used to get.
+   */
+  template <conv_func NATURAL>
+  int
+  to_db_cast_as_template (const char *str, const size_t str_size, const attribute *attr, db_value *val)
+  {
+    db_value natural;
+
+    db_make_null (&natural);
+    db_make_null (val);
+
+    int error_code = NATURAL (str, str_size, attr, &natural);
+    if (error_code != NO_ERROR)
+      {
+	db_value_clear (&natural);
+	return error_code;
+      }
+
+    return cast_to_attr_domain (&natural, attr, val, true);
   }
 
   /*
@@ -499,7 +570,7 @@ namespace cubload
 	return DB_TYPE_MONETARY;
       case LDR_ELO_EXT:
       case LDR_ELO_INT:
-	return DB_TYPE_BLOB;
+	return DB_TYPE_BFILE;
       case LDR_JSON:
 	return DB_TYPE_JSON;
       default:
@@ -554,21 +625,21 @@ namespace cubload
    *    then refuses it and reports what it refused, which is the message the loader has
    *    always printed for an element the collection cannot hold.
    */
-  void
+  int
   cast_elem_to_set_domain (const tp_domain *setdomain, db_value *val)
   {
     db_value cast_val;
 
     if (setdomain == NULL)
       {
-	return;
+	return NO_ERROR;
       }
 
     for (const tp_domain *d = setdomain; d != NULL; d = d->next)
       {
 	if (TP_DOMAIN_TYPE (d) == db_value_type (val))
 	  {
-	    return;
+	    return NO_ERROR;
 	  }
       }
 
@@ -578,17 +649,19 @@ namespace cubload
 			      setdomain->scale) != NO_ERROR)
       {
 	db_value_clear (&cast_val);
-	return;
+	return NO_ERROR;
       }
 
     if (tp_value_cast (val, &cast_val, const_cast<tp_domain *> (setdomain), false) != DOMAIN_COMPATIBLE)
       {
 	db_value_clear (&cast_val);
-	return;
+	/* any other failure is left to set_add_element () */
+	return er_errid () == ER_OUT_OF_VIRTUAL_MEMORY ? ER_OUT_OF_VIRTUAL_MEMORY : NO_ERROR;
       }
 
     db_value_clear (val);
     *val = cast_val;
+    return NO_ERROR;
   }
 
   int
@@ -878,6 +951,30 @@ namespace cubload
   }
 
   int
+  to_db_clob (const char *str, const size_t str_size, const attribute *attr, db_value *val)
+  {
+    /*
+     * Internal CLOB is stored inline like a character string, but it is not a
+     * fixed-precision type: the trailing-pad truncation that to_db_generic_char
+     * performs for CHAR/VARCHAR is meaningless here. A CLOB only has the single
+     * absolute LOB size limit (DB_MAX_LOB_PRECISION), so apply a plain bound check.
+     */
+    int char_count = 0;
+    const tp_domain &domain = attr->get_domain ();
+    INTL_CODESET codeset = (INTL_CODESET) domain.codeset;
+
+    intl_char_count ((unsigned char *) str, (int) str_size, codeset, &char_count);
+
+    if (char_count > domain.precision)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (DB_TYPE_CLOB));
+	return ER_IT_DATA_OVERFLOW;
+      }
+
+    return db_make_clob (val, domain.precision, str, (int) str_size);
+  }
+
+  int
   to_db_string (const char *str, const size_t str_size, const attribute *attr, db_value *val)
   {
     /*
@@ -899,14 +996,16 @@ namespace cubload
   int
   to_db_float (const char *str, const size_t str_size, const attribute *attr, db_value *val)
   {
-    double d;
+    float f;
     char *str_ptr;
 
     db_make_float (val, (float) 0.0);
-    d = strtod (str, &str_ptr);
+
+    /* a FLOAT is read by strtof (): rounding the double that strtod () reads to a float would round twice */
+    f = strtof (str, &str_ptr);
 
     /* The ascii representation should be ok, check for overflow */
-    if (str_ptr == str || OR_CHECK_FLOAT_OVERFLOW (d))
+    if (str_ptr == str || OR_CHECK_FLOAT_OVERFLOW (f))
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1,
 		overflow_type_name (attr, DB_TYPE_FLOAT));
@@ -914,7 +1013,7 @@ namespace cubload
       }
     else
       {
-	val->data.f = (float) d;
+	val->data.f = f;
       }
 
     return NO_ERROR;
@@ -1222,6 +1321,10 @@ namespace cubload
 	db_value_clear (val);
 	db_value_clear (&temp);
 
+	if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	  {
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
 	error_code = ER_OBJ_DOMAIN_CONFLICT;
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, attr->get_name ());
 
@@ -1262,6 +1365,110 @@ namespace cubload
   to_elem_varbit_from_hex_str (const char *str, const size_t str_size, const attribute *attr, db_value *val)
   {
     return make_varbit_value (str, str_size, true, attr, val);
+  }
+
+  /*
+   * Internal BLOB is stored inline like a bit string, but it must be built with
+   * the BLOB primitive (db_make_blob), not by borrowing the VARBIT conversion
+   * path. The on-disk layout being identical today is incidental; routing BLOB
+   * through VARBIT functions couples the two types and would break if the BLOB
+   * storage diverges later. The literal is parsed into a raw bit buffer here and
+   * handed directly to db_make_blob.
+   */
+  int
+  to_db_blob_from_bin_str (const char *str, const size_t str_size, const attribute *attr, db_value *val)
+  {
+    int error_code = NO_ERROR;
+    char *bstring = NULL;
+    std::size_t dest_size;
+
+    /* A literal is materialized in a DB_VALUE, whose bit length is an int bounded by the LOB precision. */
+    if (str_size > (std::size_t) DB_MAX_LOB_PRECISION)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (DB_TYPE_BLOB));
+	return ER_IT_DATA_OVERFLOW;
+      }
+
+    dest_size = (str_size + 7) / 8;
+
+    bstring = (char *) db_private_alloc (NULL, dest_size + 1);
+    if (bstring == NULL)
+      {
+	error_code = er_errid ();
+	assert (error_code != NO_ERROR);
+
+	return error_code;
+      }
+
+    if (qstr_bit_to_bin (bstring, (int) dest_size, const_cast<char *> (str), (int) str_size) != (int) str_size)
+      {
+	db_private_free_and_init (NULL, bstring);
+
+	error_code = ER_OBJ_DOMAIN_CONFLICT;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, attr->get_name ());
+
+	return error_code;
+      }
+
+    error_code = db_make_blob (val, DB_MAX_LOB_PRECISION, bstring, (int) str_size);
+    if (error_code != NO_ERROR)
+      {
+	db_private_free_and_init (NULL, bstring);
+	return error_code;
+      }
+
+    /* val takes ownership of bstring */
+    val->need_clear = true;
+
+    return error_code;
+  }
+
+  int
+  to_db_blob_from_hex_str (const char *str, const size_t str_size, const attribute *attr, db_value *val)
+  {
+    int error_code = NO_ERROR;
+    char *bstring = NULL;
+    std::size_t dest_size;
+
+    /* Four bits per hex digit: the bit length str_size * 4 must stay within the int LOB precision. */
+    if (str_size > (std::size_t) DB_MAX_LOB_PRECISION / 4)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (DB_TYPE_BLOB));
+	return ER_IT_DATA_OVERFLOW;
+      }
+
+    dest_size = (str_size + 1) / 2;
+
+    bstring = (char *) db_private_alloc (NULL, dest_size + 1);
+    if (bstring == NULL)
+      {
+	error_code = er_errid ();
+	assert (error_code != NO_ERROR);
+
+	return error_code;
+      }
+
+    if (qstr_hex_to_bin (bstring, (int) dest_size, const_cast<char *> (str), (int) str_size) != (int) str_size)
+      {
+	db_private_free_and_init (NULL, bstring);
+
+	error_code = ER_OBJ_DOMAIN_CONFLICT;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, attr->get_name ());
+
+	return error_code;
+      }
+
+    error_code = db_make_blob (val, DB_MAX_LOB_PRECISION, bstring, ((int) str_size) * 4);
+    if (error_code != NO_ERROR)
+      {
+	db_private_free_and_init (NULL, bstring);
+	return error_code;
+      }
+
+    /* val takes ownership of bstring */
+    val->need_clear = true;
+
+    return error_code;
   }
 
   int
@@ -1312,11 +1519,11 @@ namespace cubload
 
     if (str[0] == 'B')
       {
-	type = DB_TYPE_BLOB;
+	type = DB_TYPE_BFILE;
       }
     else
       {
-	type = DB_TYPE_CLOB;
+	type = DB_TYPE_CFILE;
       }
 
     /* size */
@@ -2058,8 +2265,8 @@ namespace cubload
       case DB_TYPE_JSON:
 	return to_db_json (col.data, col.size, attr, val);
 
-      case DB_TYPE_BLOB:
-      case DB_TYPE_CLOB:
+      case DB_TYPE_BFILE:
+      case DB_TYPE_CFILE:
       {
 	/* the text of ^E'...', which to_db_elo_ext () reads as a null terminated string */
 	std::string elo_text (col.data, col.size);
@@ -2169,8 +2376,10 @@ namespace cubload
 	int elem_error = binary_natural_value (elem, attr, binary_value_hint (collection_domain, elem.type), &elem_val);
 	if (elem_error == NO_ERROR)
 	  {
-	    cast_elem_to_set_domain (collection_domain->setdomain, &elem_val);
-
+	    elem_error = cast_elem_to_set_domain (collection_domain->setdomain, &elem_val);
+	  }
+	if (elem_error == NO_ERROR)
+	  {
 	    /* the element is cloned into the collection */
 	    elem_error = set_add_element (set, &elem_val);
 	  }

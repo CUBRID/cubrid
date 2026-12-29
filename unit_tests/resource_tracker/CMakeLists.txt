@@ -48,3 +48,6 @@ elseif(WIN32)
 else()
   message( SEND_ERROR "resource tracker unit testing is for unix/windows")
 endif ()
+
+add_test(NAME test_resource_tracker COMMAND test_resource_tracker)
+set_tests_properties(test_resource_tracker PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)

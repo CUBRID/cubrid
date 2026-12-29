@@ -81,6 +81,7 @@ namespace cubpl
     , m_last_conn_epoch (CONN_EPOCH_NEVER)
     , m_stack_idx {-1}
     , m_interrupt_id (NO_ERROR)
+    , m_call_deadline {0}
     , m_id (id)
   {
     m_exec_stack.reserve (METHOD_MAX_RECURSION_DEPTH + 1);
@@ -89,9 +90,15 @@ namespace cubpl
   session::~session ()
   {
     er_log_debug (ARG_FILE_LINE, "pl_session (delete): %d\n", m_id);
-    destroy_pl_context_jvm ();
 
     std::lock_guard<std::mutex> lock (m_mutex_connection);
+    if (!m_session_connections.empty ())
+      {
+	/* The PL server keeps the context of the session until SP_CODE_DESTROY, also when a failed call closed the
+	 * connection: send_buffer () connects again. */
+	cubmethod::header header (m_id, SP_CODE_DESTROY);
+	m_session_connections.front ()->send_buffer_args (header);
+      }
     m_session_connections.clear ();
     // TODO: delete other resources
   }
@@ -132,7 +139,7 @@ namespace cubpl
 	// stack alone is not idle - clearing then would erase an interrupt the workers still owe.
 	clear_interrupt ();
       }
-    else if (m_interrupt_id != NO_ERROR)
+    else if (is_interrupted ())
       {
 	// block creating a new stack
 	set_local_error_for_interrupt ();
@@ -197,7 +204,7 @@ namespace cubpl
 	 * in destroy_px_stack (), and the tdes interrupt still stops such a worker upstream. */
 	clear_interrupt ();
       }
-    else if (m_interrupt_id != NO_ERROR)
+    else if (is_interrupted ())
       {
 	/* The session is busy, so the interrupt targets the statement in flight: refuse, so a
 	 * cancelled query also stops the workers that have not started yet. */
@@ -427,6 +434,8 @@ namespace cubpl
   void
   session::set_interrupt (int reason, std::string msg)
   {
+    std::unique_lock<std::mutex> lock (m_mutex_interrupt);
+
     if (m_interrupt_id != NO_ERROR)
       {
 	// do not overwrite interrupt
@@ -463,6 +472,7 @@ namespace cubpl
 	er_log_debug (ARG_FILE_LINE, "pl_session (interrupted): %d\n", m_id);
       }
 #endif
+    lock.unlock ();
 
     destroy_pl_context_jvm ();
   }
@@ -470,30 +480,52 @@ namespace cubpl
   void
   session::set_local_error_for_interrupt ()
   {
-    cubmethod::handle_method_error (get_interrupt_id (), get_interrupt_msg ());
+    int id;
+    std::string msg;
+
+    {
+      std::lock_guard<std::mutex> lock (m_mutex_interrupt);
+
+      id = m_interrupt_id;
+      msg = m_interrupt_msg;
+    }
+    cubmethod::handle_method_error (id, msg);
   }
 
   bool
   session::is_interrupted ()
   {
-    return m_interrupt_id != NO_ERROR;
+    return get_interrupt_id () != NO_ERROR;
   }
 
   int
   session::get_interrupt_id ()
   {
+    std::lock_guard<std::mutex> lock (m_mutex_interrupt);
+
     return m_interrupt_id;
   }
 
   std::string
   session::get_interrupt_msg ()
   {
+    std::lock_guard<std::mutex> lock (m_mutex_interrupt);
+
     return m_interrupt_msg;
   }
 
   void
   session::clear_interrupt ()
   {
+    clear_interrupt_reason ();
+    m_call_deadline = 0;
+  }
+
+  void
+  session::clear_interrupt_reason ()
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_interrupt);
+
     m_interrupt_id = NO_ERROR;
     m_interrupt_msg.clear ();
   }
@@ -539,6 +571,25 @@ namespace cubpl
     std::lock_guard<std::mutex> lock (m_mutex_stack);
     // px executions live in m_stack_map only (see create_px_stack ())
     return !m_stack_map.empty ();
+  }
+
+  INT64
+  session::get_call_deadline ()
+  {
+    return m_call_deadline;
+  }
+
+  void
+  session::set_call_deadline (INT64 deadline)
+  {
+    m_call_deadline = deadline;
+  }
+
+  bool
+  session::is_call_deadline_passed ()
+  {
+    INT64 deadline = m_call_deadline;
+    return deadline > 0 && deadline < log_get_clock_msec ();
   }
 
   query_cursor *

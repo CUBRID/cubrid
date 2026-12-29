@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -38,7 +37,6 @@
 #include <condition_variable>
 #include <mutex>
 #include <type_traits>
-#include <deque>
 
 namespace cubstorage
 {
@@ -79,6 +77,7 @@ namespace cubstorage
       static constexpr std::size_t L2_FANOUT = 8;
       static constexpr std::size_t ENTRIES_PER_SHARD = L3_FANOUT * L2_FANOUT;
       static constexpr std::size_t DEFAULT_SHARD_COUNT = 8;
+      static constexpr std::size_t MAX_SHARD_COUNT = 28;	// the upper limit of bestspace_shard_count
 
       enum class tier : std::int8_t
       {
@@ -338,6 +337,10 @@ namespace cubstorage
 			  std::uint16_t unfill_space, bestspace_map *map, bool map_inline, VPID *map_pages,
 			  std::size_t map_num_pages);
       ~bestspace ();
+      // false: no memory for the first shard, the bestspace cannot be used
+      bool has_first_shard () const;
+      // the bytes of this object and its shards; the map counts itself
+      std::size_t get_memory_size () const;
 
       int find (cubthread::entry &thread_ref, OID *class_oid, HFID *hfid, std::uint16_t size, bool is_newrec,
 		PGBUF_WATCHER &page_watcher);
@@ -393,6 +396,8 @@ namespace cubstorage
       static std::uint8_t code_of_room (std::uint16_t room);
       // the free space a map code promises: the upper bound of its tier, at most a non-header page's capacity
       static std::uint16_t optimistic_freespace (std::uint8_t code);
+      // the least free space a page of a map code has: the lower bound of its tier
+      static std::uint16_t pessimistic_freespace (std::uint8_t code);
 
       bestspace_map *get_map ();
 
@@ -442,13 +447,24 @@ namespace cubstorage
 
       void set_estimates (int num_pages, std::uint64_t recs_num, std::uint64_t recs_sumlen);
       void get_estimates (int &num_pages, std::uint64_t &recs_num, std::uint64_t &recs_sumlen);
+      // the record estimates, and whether they differ from those last given to the heap header (the values it had at
+      // the load, then those of set_written_estimates ())
+      bool get_unwritten_estimates (std::uint64_t &recs_num, std::uint64_t &recs_sumlen);
+      void set_written_estimates (std::uint64_t recs_num, std::uint64_t recs_sumlen);
+      // no values count as written: the next get_unwritten_estimates () reports a change
+      void forget_written_estimates ();
       void get_stats (std::uint32_t &request, std::uint32_t &advanced_shard, std::uint32_t &fetch_L3, std::uint32_t &fetch_L2,
 		      std::uint32_t &fetch_L1, std::uint32_t &found, std::uint32_t &allocated);
 
       std::size_t get_num_shards ();
 
     private:
-      std::deque<shard> m_shards;
+      // The first shard is made with the bestspace, another when an insert first comes to it: only while the shards
+      // before it are allocating, or when m_distributed_insert picks it. A null place is an empty shard to everyone
+      // else. A place is set once, by add_shard (), to a constructed shard, and keeps it as long as the bestspace lives:
+      // a pointer read from it needs no pin of its own
+      const std::size_t m_num_shards;
+      std::atomic<shard *> m_shards[MAX_SHARD_COUNT];
       bestspace_map *m_map;	// owned: freed with this object
       std::atomic<bool> m_absorbed;
       std::atomic<bool> m_orphan_suspect;
@@ -487,8 +503,16 @@ namespace cubstorage
       std::atomic<int> m_num_pages;
       std::atomic<std::uint64_t> m_recs_num;
       std::atomic<std::uint64_t> m_recs_sumlen;
+      // the record estimates the heap header was last given (heap_bestspace_checkpoint ())
+      std::atomic<std::uint64_t> m_written_recs_num;
+      std::atomic<std::uint64_t> m_written_recs_sumlen;
 
       bool map_grow_page_slots ();	// under m_layout_mutex
+
+      shard *create_shard ();	// nullptr: out of memory (no error is set)
+      static void destroy_shard (shard *s);
+      shard *get_shard (std::size_t index) const;	// nullptr: not made yet
+      shard *add_shard (std::size_t index);	// the shard of the place, made if there is none; nullptr: out of memory
 
       int find_from_shards (cubthread::entry &thread_ref, OID *class_oid, HFID *hfid, std::size_t shard,
 			    std::uint16_t needed_size, std::uint16_t consume_size, std::size_t bias, bool is_newrec, PGBUF_WATCHER &page_watcher);
@@ -600,6 +624,9 @@ namespace cubstorage
       // how many bestspaces create () has published: a writer that missed a heap in the registry and then reads the
       // same count knows that none was published since (the pending table's check, heap_file.c)
       std::uint64_t create_count () const;
+      // bumped by every destroy () before it frees a bestspace or marks it dropped: a bestspace found while the count
+      // was g is not freed while the count still reads g
+      std::uint64_t destroy_count () const;
 
     private:
       registry_entry *m_head;

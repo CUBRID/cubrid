@@ -32,6 +32,7 @@
 #include <string.h>
 #include <errno.h>
 #include <math.h>
+#include <float.h>
 #include <sys/timeb.h>
 #include <assert.h>
 
@@ -50,6 +51,7 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "dbtype.h"
+#include "internal_lob_marker.h"
 #include "elo.h"
 #include "es_common.h"
 #include "db_elo.h"
@@ -59,6 +61,22 @@
 #if !defined (NDEBUG) && (defined (SERVER_MODE) || defined (SA_MODE))
 #include "domain_rules.h"
 #endif
+#if defined (SERVER_MODE) || defined (SA_MODE)
+#include "boot.h"
+#include "internal_lob_file.hpp"
+#include "session.h"
+#include "thread_manager.hpp"
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
+#if defined (SERVER_MODE)
+#include "connection_defs.h"
+#endif /* defined (SERVER_MODE) */
+#if defined (SA_MODE)
+#include "dbi.h"
+#endif /* defined (SA_MODE) */
+#if defined (CS_MODE)
+#include "network_interface_cl.h"
+#include "stream_session.hpp"
+#endif /* defined (CS_MODE) */
 
 #include <algorithm>
 #include <string>
@@ -173,7 +191,7 @@
 #define UINT64_MAX_HEX_DIGITS 16
 #define UINT64_MAX_BIN_DIGITS 64
 
-#define LOB_CHUNK_SIZE	(128 * 1024)
+#define LOBFILE_CHUNK_SIZE	(128 * 1024)
 #define DB_GET_UCHAR(dbval) (REINTERPRET_CAST (const unsigned char *, db_get_string ((dbval))))
 
 /*
@@ -210,6 +228,32 @@ typedef enum
   N_SPACE,
   N_TEXT
 } NUMBER_FORMAT;
+
+/* the integer digits a NUMERIC can have */
+#define TO_NUMBER_MAX_INTEGER_DIGITS (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE)
+/* the fraction digits a NUMERIC can have and the one the conversion rounds on */
+#define TO_NUMBER_MAX_FRACTION_DIGITS (DB_MAX_NUMERIC_SCALE + 1)
+/* the significant digits a NUMERIC can have and the one the conversion rounds on */
+#define TO_NUMBER_SIGNIFICANT_DIGITS (DB_MAX_NUMERIC_PRECISION + 1)
+#define TO_NUMBER_RESULT_SIZE (NUMERIC_MAX_STRING_SIZE + 2)
+/* an exponent this large makes any mantissa overflow or round to zero */
+#define TO_NUMBER_MAX_EXPONENT (1000000000)
+
+/* the number make_number reads from the source */
+typedef struct to_number_digits TO_NUMBER_DIGITS;
+struct to_number_digits
+{
+  bool is_negative;
+  bool has_digit;
+  bool has_point;
+  int integer_count;		/* integer digits after the leading zeros */
+  int fraction_count;		/* every fraction digit */
+  int leading_fraction_zeros;	/* fraction zeros before the first significant digit */
+  int significant_count;	/* digits from the first significant digit */
+  char integer_digits[TO_NUMBER_MAX_INTEGER_DIGITS];
+  char fraction_digits[TO_NUMBER_MAX_FRACTION_DIGITS];
+  char significant_digits[TO_NUMBER_SIGNIFICANT_DIGITS];
+};
 
 typedef enum
 {
@@ -303,7 +347,7 @@ static int qstr_append (unsigned char *s1, int s1_length, int s1_precision, DB_T
 static int qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_precision, DB_TYPE s1_type,
 			     const unsigned char *s2, int s2_length, int s2_size, int s2_precision, DB_TYPE s2_type,
 			     INTL_CODESET codeset, unsigned char **result, int *result_length, int *result_size,
-			     DB_DATA_STATUS * data_status);
+			     DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept);
 static int qstr_bit_concatenate (const unsigned char *s1, int s1_length, int s1_precision, DB_TYPE s1_type,
 				 const unsigned char *s2, int s2_length, int s2_precision, DB_TYPE s2_type,
 				 unsigned char **result, int *result_length, int *result_size, DB_TYPE * result_type,
@@ -326,21 +370,29 @@ static int qstr_bit_position (const unsigned char *sub_string, int sub_length, c
 			      int src_length, int *position);
 static int shift_left (unsigned char *bit_string, int bit_string_size);
 static int qstr_substring (const unsigned char *src, int src_length, int start, int length, INTL_CODESET codeset,
-			   unsigned char **r, int *r_length, int *r_size);
+			   unsigned char **r, int *r_length, int *r_size, QSTR_KEPT_BUFFER * kept);
 static int qstr_bit_substring (const unsigned char *src, int src_length, int start, int length, unsigned char **r,
 			       int *r_length);
 static void left_nshift (const unsigned char *bit_string, int bit_string_size, int shift_amount, unsigned char *r,
 			 int r_size);
 static int qstr_ffs (int v);
 static int hextoi (char hex_char);
-static int adjust_precision (char *data, int precision, int scale);
 static int date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_VALUE * date_lang,
 			 DB_VALUE * result_str, const TP_DOMAIN * domain);
 static int number_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_VALUE * number_lang,
 			   DB_VALUE * result_str, const TP_DOMAIN * domain);
-static int lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lob_type, int max_length);
-static int lob_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lob_value, DB_TYPE lob_type);
-static int lob_length (const DB_VALUE * src_value, DB_VALUE * result_value);
+static int lobfile_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lobfile_type,
+				int max_length);
+static int lobfile_to_lob (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lob_type);
+static int lobfile_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lobfile_value,
+			      DB_TYPE lobfile_type);
+static int lobfile_get_path_and_size (const DB_VALUE * src_value, char *path_buf, size_t path_buf_size,
+				      INT64 * file_size);
+static bool lobfile_fits_materialized_lob (DB_TYPE lob_type, INT64 file_size);
+static int lobfile_path_to_file_source (const DB_VALUE * src_value, DB_TYPE lob_type, DB_VALUE * result_value);
+static int lobfile_make_file_source_value (const char *path, INT64 file_size, DB_TYPE lob_type,
+					   DB_VALUE * result_value);
+static int lobfile_length (const DB_VALUE * src_value, DB_VALUE * result_value);
 
 static int make_number_to_char (const INTL_LANG lang, char *num_string, char *format_str, int *length,
 				DB_CURRENCY currency, char **result_str, INTL_CODESET codeset);
@@ -348,10 +400,19 @@ static int make_scientific_notation (char *src_string, int cipher);
 static int roundoff (const INTL_LANG lang, char *src_string, int flag, int *cipher, char *format);
 static int scientific_to_decimal_string (const INTL_LANG lang, char *src_string, char **scientific_str);
 static int to_number_next_state (const int previous_state, const int input_char, const INTL_LANG number_lang_id);
+static bool to_number_add_minus (TO_NUMBER_DIGITS * digits);
+static void to_number_add_digit (TO_NUMBER_DIGITS * digits, const char digit, const bool is_fraction);
+static bool to_number_put_char (char *buf, int *length, const char c);
+static bool to_number_put_zeros (char *buf, int *length, int count);
+static int to_number_write_plain (const TO_NUMBER_DIGITS * digits, int pad_scale, char *buf, int *length);
+static int to_number_write_scientific (const TO_NUMBER_DIGITS * digits, const int exponent, char *buf, int *length);
 static int make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *token_length, DB_VALUE * r,
-			const int precision, const int scale, const INTL_LANG number_lang_id);
+			const int scale, const bool is_scientific_format, const INTL_LANG number_lang_id);
 static int get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_position, char **next_fsp,
 			     INTL_CODESET codeset);
+static inline bool is_format_token (const char *format, const char *token);
+static inline void put_2_digits (char *buf, int n);
+static inline bool is_over_string_max_size (int size);
 static TIMESTAMP_FORMAT get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type,
 					 int *format_length, const char **next_pos);
 static int get_cur_year (void);
@@ -428,7 +489,9 @@ struct date_time_info
   TZ_ID tz_id;
   bool is_valid_tz;
 };
-static int get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat);
+static int get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat,
+			       bool with_tz);
+static bool has_tz_specifier (const DB_VALUE * format);
 static int put_date_time_info (DATE_TIME_INFO * dtzi, const DB_VALUE * format, INTL_LANG date_lang_id,
 			       const LANG_LOCALE_DATA * lld, bool dateformat, char **res_ptr);
 
@@ -1012,6 +1075,30 @@ db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string
 }
 #endif
 
+/* whether str is in the buffer an expression node keeps */
+static inline bool
+qstr_is_kept (const QSTR_KEPT_BUFFER * kept, const void *str)
+{
+  return kept != NULL && kept->buf != NULL && (const char *) str >= kept->buf
+    && (const char *) str < kept->buf + kept->max_size;
+}
+
+/* size bytes for a result: the kept buffer when they fit, which the first such result allocates, else a new block.
+ * NULL: the allocation failed and the error is set */
+static inline unsigned char *
+qstr_alloc_result (QSTR_KEPT_BUFFER * kept, size_t size)
+{
+  if (kept == NULL || size > (size_t) kept->max_size)
+    {
+      return (unsigned char *) db_private_alloc (NULL, size);
+    }
+  if (unlikely (kept->buf == NULL))
+    {
+      kept->buf = (char *) db_private_alloc (NULL, kept->max_size);
+    }
+  return (unsigned char *) kept->buf;
+}
+
 /*
  * db_string_concatenate () -
  *
@@ -1020,6 +1107,7 @@ db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string
  *          string2: Right string to concatenate.
  *           result: Result of concatenation of both strings.
  *      data_status: DB_DATA_STATUS which indicates if truncation occurred.
+ *             kept: buffer the result goes into when it fits; NULL: a new one, which the result owns.
  *
  * Returns: int
  *
@@ -1035,7 +1123,7 @@ db_string_unique_prefix (const DB_VALUE * db_string1, const DB_VALUE * db_string
 
 int
 db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VALUE * result,
-		       DB_DATA_STATUS * data_status)
+		       DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept)
 {
   QSTR_CATEGORY string1_code_set, string2_code_set;
   int error_status = NO_ERROR;
@@ -1084,11 +1172,11 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 	{
 	  if (DB_IS_NULL (string1) && QSTR_IS_ANY_CHAR_OR_BIT (string_type2))
 	    {
-	      pr_clone_value ((DB_VALUE *) string2, result);
+	      error_status = pr_clone_value ((DB_VALUE *) string2, result);
 	    }
 	  else if (DB_IS_NULL (string2) && QSTR_IS_ANY_CHAR_OR_BIT (string_type1))
 	    {
-	      pr_clone_value ((DB_VALUE *) string1, result);
+	      error_status = pr_clone_value ((DB_VALUE *) string1, result);
 	    }
 	  else
 	    {
@@ -1120,11 +1208,11 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 
       if (check_empty_string && DB_IS_NULL (string1) && QSTR_IS_ANY_CHAR_OR_BIT (string_type2))
 	{
-	  pr_clone_value ((DB_VALUE *) string2, result);
+	  error_status = pr_clone_value ((DB_VALUE *) string2, result);
 	}
       else if (check_empty_string && DB_IS_NULL (string2) && QSTR_IS_ANY_CHAR_OR_BIT (string_type1))
 	{
-	  pr_clone_value ((DB_VALUE *) string1, result);
+	  error_status = pr_clone_value ((DB_VALUE *) string1, result);
 	}
       else
 	{
@@ -1252,7 +1340,7 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 					   DB_GET_UCHAR (string2), (int) db_get_string_length ((DB_VALUE *) string2),
 					   (int) db_get_string_size (string2),
 					   (int) QSTR_VALUE_PRECISION (string2), DB_VALUE_DOMAIN_TYPE (string2),
-					   codeset, &r, &r_length, &r_size, data_status);
+					   codeset, &r, &r_length, &r_size, data_status, kept);
 
 	  pr_clear_value (&temp);
 
@@ -1279,7 +1367,7 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 				      common_coll);
 	      r[r_size] = 0;
 	      result->data.ch.medium.length = r_length;
-	      result->need_clear = true;
+	      result->need_clear = !qstr_is_kept (kept, r);
 	    }
 	}
     }
@@ -2096,6 +2184,7 @@ db_string_position (const DB_VALUE * sub_string, const DB_VALUE * src_string, DB
  *              start_pos: Character position to begin extraction from.
  *      extraction_length: Number of characters to extract (Optional).
  *             sub_string: Extracted subtring is returned here.
+ *                   kept: Buffer a character sub-string goes into when it fits, or NULL.
  *
  * Returns: int
  *
@@ -2111,7 +2200,7 @@ db_string_position (const DB_VALUE * sub_string, const DB_VALUE * src_string, DB
 
 int
 db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_string, const DB_VALUE * start_position,
-		     const DB_VALUE * extraction_length, DB_VALUE * sub_string)
+		     const DB_VALUE * extraction_length, DB_VALUE * sub_string, QSTR_KEPT_BUFFER * kept)
 {
   int error_status = NO_ERROR;
   int extraction_length_is_null = false;
@@ -2200,14 +2289,14 @@ db_string_substring (const MISC_OPERAND substr_operand, const DB_VALUE * src_str
 		}
 
 	      error_status = qstr_substring (string, string_len, start_offset, extract_nchars,
-					     db_get_string_codeset (src_string), &sub, &sub_length, &sub_size);
+					     db_get_string_codeset (src_string), &sub, &sub_length, &sub_size, kept);
 	      if (error_status == NO_ERROR && sub != NULL)
 		{
 		  qstr_make_typed_string (result_type, sub_string, DB_VALUE_PRECISION (src_string), (char *) sub,
 					  sub_size, db_get_string_codeset (src_string),
 					  db_get_string_collation (src_string));
 		  sub[sub_size] = 0;
-		  sub_string->need_clear = true;
+		  sub_string->need_clear = !qstr_is_kept (kept, sub);
 		}
 	    }
 	  else
@@ -2248,6 +2337,14 @@ db_string_escape_char (char c)
     }
 }
 
+/* Whether a function that failed answers NULL (return_null_on_function_errors); not when memory was refused, which must
+ * end the statement. */
+static bool
+qstr_is_null_on_error (void)
+{
+  return er_errid () != ER_OUT_OF_VIRTUAL_MEMORY && prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS);
+}
+
 int
 db_string_escape_str (const char *src_str, size_t src_size, char **res_string, size_t * dest_size)
 {
@@ -2257,6 +2354,7 @@ db_string_escape_str (const char *src_str, size_t src_size, char **res_string, s
   // *INDENT-OFF*
   std::vector<size_t> special_idx;
   // *INDENT-ON*
+  *res_string = NULL;
   for (size_t i = 0; i < src_size; ++i)
     {
       unsigned char uc = (unsigned char) src_str[i];
@@ -2759,7 +2857,7 @@ db_string_substring_index (DB_VALUE * src_string, DB_VALUE * delim_string, const
 	  /* return the entire source string */
 
 	  error_status = pr_clone_value ((DB_VALUE *) src_string, result);
-	  if (src_type == DB_TYPE_CHAR)
+	  if (error_status == NO_ERROR && src_type == DB_TYPE_CHAR)
 	    {
 	      /* convert CHARACTER(N) to CHARACTER VARYING(N), keeping any compressed image */
 	      qstr_retype_char_to_varchar (result, DB_VALUE_PRECISION (result), db_get_string_size (result), src_cs,
@@ -3004,7 +3102,7 @@ db_string_aes_encrypt (DB_VALUE const *src, DB_VALUE const *key, DB_VALUE * resu
 
 error:
   db_make_null (result);
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -3079,7 +3177,7 @@ db_string_aes_decrypt (DB_VALUE const *src, DB_VALUE const *key, DB_VALUE * resu
 
 error:
   db_make_null (result);
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -5846,7 +5944,11 @@ exit_copy:
     error_status = NO_ERROR;
 
     const DB_VALUE *src = args[0];
-    pr_clone_value ((DB_VALUE *) src, result);
+    error_status = pr_clone_value ((DB_VALUE *) src, result);
+    if (error_status != NO_ERROR)
+      {
+	goto exit;
+      }
     DB_TYPE src_type = DB_VALUE_DOMAIN_TYPE (src);
     if (src_type == DB_TYPE_CHAR)
       {
@@ -5861,7 +5963,7 @@ exit:
   if (error_status != NO_ERROR)
     {
       db_make_null (result);
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (qstr_is_null_on_error ())
 	{
 	  /* we must not return an error code */
 	  er_clear ();
@@ -6078,7 +6180,7 @@ exit:
   if (error_status != NO_ERROR)
     {
       db_make_null (result);
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (qstr_is_null_on_error ())
 	{
 	  /* we must not return an error code */
 	  er_clear ();
@@ -6955,14 +7057,15 @@ qstr_replace (const unsigned char *src_buf, int src_len, int src_size, INTL_CODE
 	  if (repl_pos_array_cnt >= repl_pos_array_size)
 	    {
 	      repl_pos_array_size += REPL_POS_ARRAY_EXTENT;
-	      repl_pos_array =
+	      int *new_array =
 		(int *) db_private_realloc (NULL, repl_pos_array, 2 * sizeof (int) * repl_pos_array_size);
-	      if (repl_pos_array == NULL)
+	      if (new_array == NULL)
 		{
 		  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 1, 2 * sizeof (int) * repl_pos_array_size);
 		  goto exit;
 		}
+	      repl_pos_array = new_array;
 	    }
 	  repl_pos_array[repl_pos_array_cnt * 2] = CAST_BUFLEN (src_ptr - src_buf);
 	  repl_pos_array[repl_pos_array_cnt * 2 + 1] = matched_size;
@@ -8528,7 +8631,8 @@ db_get_string_length (const DB_VALUE * value)
     {
       return value->data.ch.medium.length;
     }
-  if (value->domain.general_info.type != DB_TYPE_BIT && value->domain.general_info.type != DB_TYPE_VARBIT)
+  if (value->domain.general_info.type != DB_TYPE_BIT && value->domain.general_info.type != DB_TYPE_VARBIT
+      && value->domain.general_info.type != DB_TYPE_BLOB)
     {
       intl_char_count ((unsigned char *) str, size, codeset, &length);
     }
@@ -8582,6 +8686,14 @@ qstr_make_typed_string (const DB_TYPE db_type, DB_VALUE * value, const int preci
       error = db_make_varbit (value, precision, src, s_unit);
       break;
 
+    case DB_TYPE_CLOB:
+      error = db_make_clob (value, precision, src, s_unit);
+      break;
+
+    case DB_TYPE_BLOB:
+      error = db_make_blob (value, precision, src, s_unit);
+      break;
+
     default:
       assert (false);
       db_make_null (value);
@@ -8626,11 +8738,13 @@ qstr_get_category (const DB_VALUE * s)
 
     case DB_TYPE_VARCHAR:
     case DB_TYPE_CHAR:
+    case DB_TYPE_CLOB:
       code_set = QSTR_CHAR;
       break;
 
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
+    case DB_TYPE_BLOB:
       code_set = QSTR_BIT;
       break;
 
@@ -9118,7 +9232,7 @@ qstr_grow_string (DB_VALUE * src_string, DB_VALUE * result, int new_size)
   result_size = MAX (result_size, new_size);
   result_size = MAX (result_size, src_size);
 
-  if (result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+  if (is_over_string_max_size (result_size))
     {
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2, (size_t) result_size,
 	      (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES));
@@ -9370,6 +9484,7 @@ qstr_append (unsigned char *s1, int s1_length, int s1_precision, DB_TYPE s1_type
  *  result_length: (OUT) Character length of <result>.
  *    result_size: (OUT) Byte size of <result>.
  *    result_type: (OUT) Domain type of <result>
+ *           kept: (IN)  Buffer a variable-length <result> goes into when it fits, or NULL.
  *
  * Returns:
  *
@@ -9381,7 +9496,7 @@ static int
 qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_precision, DB_TYPE s1_type,
 		  const unsigned char *s2, int s2_length, int s2_size, int s2_precision, DB_TYPE s2_type,
 		  INTL_CODESET codeset, unsigned char **result, int *result_length, int *result_size,
-		  DB_DATA_STATUS * data_status)
+		  DB_DATA_STATUS * data_status, QSTR_KEPT_BUFFER * kept)
 {
   int copy_length, copy_size;
   int pad1_length, pad2_length;
@@ -9446,7 +9561,7 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_pr
 
       *result_size = s1_size + s2_size + missing_pad_size;
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
@@ -9506,13 +9621,14 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_pr
 
       *result_size = s1_size + s2_size + missing_pad_size;
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
 
       /* Allocate the result string */
-      *result = (unsigned char *) db_private_alloc (NULL, (size_t) (*result_size) + 1);
+      assert (!qstr_is_kept (kept, s1) && !qstr_is_kept (kept, s2));
+      *result = qstr_alloc_result (kept, (size_t) (*result_size) + 1);
       if (*result == NULL)
 	{
 	  goto mem_error;
@@ -9663,7 +9779,7 @@ qstr_bit_concatenate (const unsigned char *s1, int s1_length, int s1_precision, 
       *result_size = QSTR_NUM_BYTES (*result_length);
 
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
@@ -9729,7 +9845,7 @@ qstr_bit_concatenate (const unsigned char *s1, int s1_length, int s1_precision, 
 
       *result_size = QSTR_NUM_BYTES (*result_length);
 
-      if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+      if (is_over_string_max_size (*result_size))
 	{
 	  goto size_error;
 	}
@@ -10664,6 +10780,7 @@ shift_left (unsigned char *bit_string, int bit_string_size)
  *         start_position: Starting character position of sub-string.
  *      extraction_length: Length of sub-string.
  *             sub_string: Returned sub-string.
+ *                   kept: Buffer the sub-string goes into when it fits, or NULL.
  *
  * Returns: void
  *
@@ -10679,7 +10796,7 @@ shift_left (unsigned char *bit_string, int bit_string_size)
 
 static int
 qstr_substring (const unsigned char *src, int src_length, int start, int length, INTL_CODESET codeset,
-		unsigned char **r, int *r_length, int *r_size)
+		unsigned char **r, int *r_length, int *r_size, QSTR_KEPT_BUFFER * kept)
 {
   int error_status = NO_ERROR;
   const unsigned char *sub;
@@ -10726,7 +10843,8 @@ qstr_substring (const unsigned char *src, int src_length, int start, int length,
   sub = &(src[leading_bytes]);
   intl_char_size ((unsigned char *) sub, *r_length, codeset, r_size);
 
-  *r = (unsigned char *) db_private_alloc (NULL, (size_t) ((*r_size) + 1));
+  assert (!qstr_is_kept (kept, src));
+  *r = qstr_alloc_result (kept, (size_t) ((*r_size) + 1));
   if (*r == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -12326,7 +12444,7 @@ db_time_format (const DB_VALUE * time_value, const DB_VALUE * format, const DB_V
     }
 
   /* 1. Get time values */
-  error_status = get_date_time_info (&dtz_info, res_type, value_ptr, false);
+  error_status = get_date_time_info (&dtz_info, res_type, value_ptr, false, has_tz_specifier (format));
   if (error_status != NO_ERROR)
     {
       if (value_ptr == &new_time_value)
@@ -16414,156 +16532,252 @@ exit:
 
 
 /*
- * adjust_precision () - Change representation of 'data' as of
- *    'precision' and 'scale'.
- *                       When data has invalid format, just return
- * return : DOMAIN_INCOMPATIBLE, DOMAIN_OVERFLOW, NO_ERROR
+ * to_number_add_minus () - take a minus sign that make_number reads from the source
+ * return : false if the number already has one
+ */
+static bool
+to_number_add_minus (TO_NUMBER_DIGITS * digits)
+{
+  if (digits->is_negative)
+    {
+      return false;
+    }
+  digits->is_negative = true;
+  return true;
+}
+
+/*
+ * to_number_add_digit () - take a digit that make_number reads from the source
  *
- *  Note : This function is not localized in relation to fractional and digit
- *	   grouping symbols. It assumes the default symbols ('.' for fraction
- *	   symbol and ',' for digit grouping symbol)
+ *  Note : The integer part keeps no leading zero. The digits past the arrays are only counted. An integer part longer
+ *	   than the arrays overflows, and a fraction digit past them does not change the value the conversion rounds.
+ *	   The significant digits are kept for the scientific notation.
+ */
+static void
+to_number_add_digit (TO_NUMBER_DIGITS * digits, const char digit, const bool is_fraction)
+{
+  digits->has_digit = true;
+
+  if (is_fraction)
+    {
+      if (digits->fraction_count < TO_NUMBER_MAX_FRACTION_DIGITS)
+	{
+	  digits->fraction_digits[digits->fraction_count] = digit;
+	}
+      digits->fraction_count++;
+
+      if (digits->significant_count == 0 && digit == '0')
+	{
+	  digits->leading_fraction_zeros++;
+	  return;
+	}
+    }
+  else
+    {
+      if (digits->integer_count == 0 && digit == '0')
+	{
+	  return;
+	}
+      if (digits->integer_count < TO_NUMBER_MAX_INTEGER_DIGITS)
+	{
+	  digits->integer_digits[digits->integer_count] = digit;
+	}
+      digits->integer_count++;
+    }
+
+  if (digits->significant_count < TO_NUMBER_SIGNIFICANT_DIGITS)
+    {
+      digits->significant_digits[digits->significant_count] = digit;
+    }
+  digits->significant_count++;
+}
+
+/*
+ * to_number_put_char () - append a character to the string make_number gives to the conversion
+ * return : false if the buffer is full
+ */
+static bool
+to_number_put_char (char *buf, int *length, const char c)
+{
+  if (*length >= TO_NUMBER_RESULT_SIZE - 1)
+    {
+      assert (false);
+      return false;
+    }
+  buf[(*length)++] = c;
+  buf[*length] = '\0';
+  return true;
+}
+
+/*
+ * to_number_put_zeros () - append zeros to the string make_number gives to the conversion
+ * return : false if the buffer is full
+ */
+static bool
+to_number_put_zeros (char *buf, int *length, int count)
+{
+  for (; count > 0; count--)
+    {
+      if (!to_number_put_char (buf, length, '0'))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * to_number_write_plain () - write the digits as a decimal string
+ * return : NO_ERROR, ER_IT_DATA_OVERFLOW or ER_QSTR_MISMATCHING_ARGUMENTS
+ *   pad_scale(in) : fill the fraction with zeros up to this many digits
+ *
+ *  Note : A number with no digit does not match the format, as in the cast of a string to NUMERIC.
  */
 static int
-adjust_precision (char *data, int precision, int scale)
+to_number_write_plain (const TO_NUMBER_DIGITS * digits, int pad_scale, char *buf, int *length)
 {
-  char tmp_data[NUMERIC_MAX_STRING_SIZE];
-  int scale_counter = 0;
-  int i = 0;
-  int before_dec_point = 0;
-  int after_dec_point = 0;
-  int space_started = false;
-  int max_precision = (scale == 0) ? DB_MAX_NUMERIC_PRECISION : DB_MAX_FIXED_NUMERIC_PRECISION;
+  int i;
+  int fraction_kept = MIN (digits->fraction_count, TO_NUMBER_MAX_FRACTION_DIGITS);
 
-  if (data == NULL || precision < 0 ||
-      precision > (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE) ||
-      scale < DB_MIN_NUMERIC_SCALE || scale > DB_MAX_NUMERIC_SCALE)
+  if (!digits->has_digit)
     {
-      return DOMAIN_INCOMPATIBLE;
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+  if (digits->integer_count > TO_NUMBER_MAX_INTEGER_DIGITS)
+    {
+      return ER_IT_DATA_OVERFLOW;
     }
 
-  if (*data == '-')
+  if (digits->is_negative && !to_number_put_char (buf, length, '-'))
     {
-      tmp_data[0] = '-';
-      i++;
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
     }
-  else if (*data == '+')
+  if (digits->integer_count == 0 && !to_number_put_char (buf, length, '0'))
     {
-      i++;
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
     }
-
-  for (; i < max_precision && *(data + i) != '\0' && *(data + i) != '.'; i++)
+  for (i = 0; i < digits->integer_count; i++)
     {
-      if (char_isdigit (*(data + i)))
+      if (!to_number_put_char (buf, length, digits->integer_digits[i]))
 	{
-	  tmp_data[i] = *(data + i);
-	  before_dec_point++;
-	}
-      else if (char_isspace (*(data + i)))
-	{
-	  space_started = true;
-	  break;
-	}
-      else
-	{
-	  return DOMAIN_INCOMPATIBLE;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
     }
 
-  if (space_started != 0)
+  pad_scale = MIN (pad_scale, DB_MAX_NUMERIC_SCALE);
+  if (!digits->has_point && pad_scale == 0)
     {
-      int j = i;
-      while (char_isspace (*(data + j)))
+      return NO_ERROR;
+    }
+  if (!to_number_put_char (buf, length, '.'))
+    {
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+  for (i = 0; i < fraction_kept; i++)
+    {
+      if (!to_number_put_char (buf, length, digits->fraction_digits[i]))
 	{
-	  j++;
-	}
-
-      if (*(data + j) != '\0')
-	{
-	  return DOMAIN_INCOMPATIBLE;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
     }
-
-  if (*(data + i) == '.')
+  if (!to_number_put_zeros (buf, length, pad_scale - fraction_kept))
     {
-      tmp_data[i] = '.';
-      i++;
-      while (*(data + i) != '\0' && scale_counter < scale)
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * to_number_write_scientific () - write the mantissa times 10^exponent as a decimal string
+ * return : NO_ERROR, ER_IT_DATA_OVERFLOW or ER_QSTR_MISMATCHING_ARGUMENTS
+ *
+ *  Note : The string is the exact value up to the first TO_NUMBER_SIGNIFICANT_DIGITS significant digits, and a
+ *	   fraction of at most TO_NUMBER_MAX_FRACTION_DIGITS digits. The conversion rounds to fewer digits than either,
+ *	   so the value is the one of the whole expansion.
+ */
+static int
+to_number_write_scientific (const TO_NUMBER_DIGITS * digits, const int exponent, char *buf, int *length)
+{
+  int first_place;		/* the power of 10 of the first significant digit */
+  int scale = digits->fraction_count - exponent;
+  int kept = MIN (digits->significant_count, TO_NUMBER_SIGNIFICANT_DIGITS);
+  int fraction_written;
+  int i;
+
+  if (digits->significant_count == 0)
+    {
+      /* zero, with the fraction digits it has after the exponent */
+      if (!to_number_put_char (buf, length, '0') || !to_number_put_char (buf, length, '.')
+	  || !to_number_put_zeros (buf, length, MAX (0, MIN (scale, DB_MAX_NUMERIC_SCALE))))
 	{
-	  if (char_isdigit (*(data + i)))
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
+	}
+      return NO_ERROR;
+    }
+
+  first_place = (digits->integer_count > 0) ? digits->integer_count - 1 : -(digits->leading_fraction_zeros + 1);
+  first_place += exponent;
+
+  if (first_place >= TO_NUMBER_MAX_INTEGER_DIGITS)
+    {
+      return ER_IT_DATA_OVERFLOW;
+    }
+
+  if (first_place < -TO_NUMBER_MAX_FRACTION_DIGITS)
+    {
+      /* the first significant digit is below the digit the conversion rounds on, so the value is zero */
+      if (!to_number_put_char (buf, length, '0') || !to_number_put_char (buf, length, '.')
+	  || !to_number_put_zeros (buf, length, MIN (scale, DB_MAX_NUMERIC_SCALE)))
+	{
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
+	}
+      return NO_ERROR;
+    }
+
+  if (digits->is_negative && !to_number_put_char (buf, length, '-'))
+    {
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+
+  if (first_place >= 0)
+    {
+      /* the integer part, with zeros past the kept digits */
+      for (i = 0; i <= first_place; i++)
+	{
+	  if (!to_number_put_char (buf, length, (i < kept) ? digits->significant_digits[i] : '0'))
 	    {
-	      tmp_data[i] = *(data + i);
-	      after_dec_point++;
+	      return ER_QSTR_MISMATCHING_ARGUMENTS;
 	    }
-	  else if (char_isspace (*(data + i)))
-	    {
-	      space_started = true;
-	      break;
-	    }
-	  else
-	    {
-	      return DOMAIN_INCOMPATIBLE;
-	    }
-	  scale_counter++;
-	  i++;
 	}
-
-      if (space_started != 0)
+      if (kept <= first_place + 1)
 	{
-	  int j = i;
-	  while (char_isspace (*(data + j)))
-	    {
-	      j++;
-	    }
-
-	  if (*(data + j) != '\0')
-	    {
-	      return DOMAIN_INCOMPATIBLE;
-	    }
+	  return NO_ERROR;
 	}
-
-      while (scale_counter < scale)
+      if (!to_number_put_char (buf, length, '.'))
 	{
-	  tmp_data[i] = '0';
-	  scale_counter++;
-	  i++;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
-
-    }
-  else if (*(data + i) == '\0')
-    {
-      tmp_data[i] = '.';
-      i++;
-      while (scale_counter < scale)
-	{
-	  tmp_data[i] = '0';
-	  scale_counter++;
-	  i++;
-	}
-
+      fraction_written = 0;
+      i = first_place + 1;
     }
   else
     {
-      return DOMAIN_COMPATIBLE;
+      fraction_written = -first_place - 1;
+      if (!to_number_put_char (buf, length, '0') || !to_number_put_char (buf, length, '.')
+	  || !to_number_put_zeros (buf, length, fraction_written))
+	{
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
+	}
+      i = 0;
     }
 
-  if (after_dec_point == 0)
+  for (; i < kept && fraction_written < TO_NUMBER_MAX_FRACTION_DIGITS; i++, fraction_written++)
     {
-      if (before_dec_point > (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE))
+      if (!to_number_put_char (buf, length, digits->significant_digits[i]))
 	{
-	  return DOMAIN_OVERFLOW;
+	  return ER_QSTR_MISMATCHING_ARGUMENTS;
 	}
     }
-  else
-    {
-      if (before_dec_point + after_dec_point > DB_MAX_FIXED_NUMERIC_PRECISION ||
-	  after_dec_point > DB_DEFAULT_NUMERIC_SCALE_FOR_TO_NUMBER || before_dec_point > precision - scale)
-	{
-	  return DOMAIN_OVERFLOW;
-	}
-    }
-
-  tmp_data[i] = '\0';
-  strcpy (data, tmp_data);
   return NO_ERROR;
 }
 
@@ -16593,17 +16807,19 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
   int count_format = 0;
   int cur_format;
 
-  int precision = 0;		/* retain precision of format_str */
-  int scale = 0;
-  int loopvar, met_decptr = 0;
-  int use_default_precision = 0;
+  int integer_digit_count;	/* 9 and 0 of the number token before its fraction symbol */
+  int scale;			/* 9 and 0 of the number token after it */
+  bool is_scientific_format;
+  bool met_fraction_symbol;
+  char *token_end;
+  char *format_char;
+  char *end_before_spaces;
 
   char *first_cs_for_error, *first_format_str_for_error;
 
   char stack_buf_str[64], stack_buf_format[64];
   char *initial_buf_str = NULL, *initial_buf_format = NULL;
   bool do_free_buf_str = false, do_free_buf_format = false;
-  char digit_grouping_symbol;
   char fraction_symbol;
   bool has_user_format;
   bool dummy;
@@ -16645,7 +16861,6 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
 
   assert (DB_VALUE_TYPE (number_lang) == DB_TYPE_INTEGER);
   number_lang_id = lang_get_lang_id_from_flag (db_get_int (number_lang), &has_user_format, &dummy);
-  digit_grouping_symbol = lang_digit_grouping_symbol (number_lang_id);
   fraction_symbol = lang_digit_fractional_symbol (number_lang_id);
 
   error_status =
@@ -16712,8 +16927,13 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
 	}
     }
 
-  last_cs = (char *) intl_backskip_spaces (cs, last_cs - 1, db_get_string_codeset (src_str));
-  last_cs = last_cs + 1;
+  /* intl_backskip_spaces () can give the end itself for a source that ends with spaces. Keep the end inside the
+   * string, so that the skipping below does not take the terminating null for a space. */
+  end_before_spaces = (char *) intl_backskip_spaces (cs, last_cs - 1, db_get_string_codeset (src_str)) + 1;
+  if (end_before_spaces < last_cs)
+    {
+      last_cs = end_before_spaces;
+    }
 
   /* Skip space, tab, CR */
   while (cs < last_cs && strchr (WHITE_CHARS, *cs))
@@ -16726,59 +16946,6 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
     }
   first_cs_for_error = cs;
   first_format_str_for_error = format_str_ptr;
-
-  /* get precision and scale of format_str */
-  for (loopvar = 0; format_str_ptr + loopvar < last_format; loopvar++)
-    {
-      switch (*(format_str_ptr + loopvar))
-	{
-	case '9':
-	case '0':
-	  precision++;
-	  if (met_decptr > 0)
-	    {
-	      scale++;
-	    }
-	  break;
-
-	case 'c':
-	case 'C':
-	case 's':
-	case 'S':
-	  break;
-
-	default:
-	  if (*(format_str_ptr + loopvar) == digit_grouping_symbol)
-	    {
-	      break;
-	    }
-	  else if (*(format_str_ptr + loopvar) == fraction_symbol)
-	    {
-	      met_decptr++;
-	      break;
-	    }
-	  precision = 0;
-	  scale = 0;
-	  use_default_precision = 1;
-	}
-
-      if ((scale == 0 && precision > (DB_MAX_NUMERIC_PRECISION - DB_MIN_NUMERIC_SCALE)) ||
-	  (scale != 0 && precision + scale > DB_MAX_FIXED_NUMERIC_PRECISION))
-	{
-	  domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (TP_DOMAIN_TYPE (domain)));
-	  error_status = ER_IT_DATA_OVERFLOW;
-	  goto exit;
-	}
-
-      if (use_default_precision == 1)
-	{
-	  /* scientific notation */
-	  precision = DB_MAX_FIXED_NUMERIC_PRECISION;
-	  scale = DB_DEFAULT_NUMERIC_SCALE_FOR_TO_NUMBER;
-	  break;
-	}
-    }
 
   /* Skip space, tab, CR */
   while (cs < last_cs)
@@ -16795,9 +16962,42 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
 	      goto exit;
 	    }
 
+	  /* the digits of the number token, counted with the symbols of the number language */
+	  integer_digit_count = 0;
+	  scale = 0;
+	  met_fraction_symbol = false;
+	  token_end = format_str_ptr + token_length;
+	  for (format_char = format_str_ptr; format_char < token_end; format_char++)
+	    {
+	      if (*format_char == '9' || *format_char == '0')
+		{
+		  if (met_fraction_symbol)
+		    {
+		      scale++;
+		    }
+		  else
+		    {
+		      integer_digit_count++;
+		    }
+		}
+	      else if (*format_char == fraction_symbol)
+		{
+		  met_fraction_symbol = true;
+		}
+	    }
+	  is_scientific_format = (token_length >= 4 && strncasecmp (token_end - 4, "eeee", 4) == 0);
+
+	  if (integer_digit_count > TO_NUMBER_MAX_INTEGER_DIGITS)
+	    {
+	      domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, pr_type_name (TP_DOMAIN_TYPE (domain)));
+	      error_status = ER_IT_DATA_OVERFLOW;
+	      goto exit;
+	    }
+
 	  error_status =
 	    make_number (cs, last_cs, db_get_string_codeset (src_str), format_str_ptr, &token_length, result_num,
-			 precision, scale, number_lang_id);
+			 scale, is_scientific_format, number_lang_id);
 	  if (error_status == NO_ERROR)
 	    {
 	      count_format++;
@@ -16875,23 +17075,6 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
       goto format_mismatch;
     }
 
-  if (precision > DB_MAX_NUMERIC_PRECISION)
-    {
-      scale -= (precision - DB_MAX_NUMERIC_PRECISION);
-      precision = DB_MAX_NUMERIC_PRECISION;
-    }
-
-  if (result_num->domain.numeric_info.precision == DB_DEFAULT_NUMERIC_PRECISION)
-    {
-      result_num->data.num.header.precision = numeric_get_precision_digits (db_locate_numeric (result_num));
-      result_num->data.num.header.scale = scale;
-    }
-  else
-    {
-      result_num->domain.numeric_info.precision = precision;
-      result_num->domain.numeric_info.scale = scale;
-    }
-
   if (do_free_buf_str)
     {
       assert (initial_buf_str != NULL);
@@ -16906,7 +17089,7 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
   return error_status;
 
 format_mismatch:
-  while (strchr (WHITE_CHARS, *(last_cs - 1)))
+  while (last_cs > first_cs_for_error && strchr (WHITE_CHARS, *(last_cs - 1)))
     {
       last_cs--;
     }
@@ -17408,18 +17591,19 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 	      break;
 
 	    case DT_YYYY:
-	      sprintf (&result_buf[i], "%04d\n", year);
+	      put_2_digits (&result_buf[i], year / 100);
+	      put_2_digits (&result_buf[i + 2], year % 100);
 	      i += 4;
 	      break;
 
 	    case DT_YY:
 	      tmp_int = year - (year / 100) * 100;
-	      sprintf (&result_buf[i], "%02d\n", tmp_int);
+	      put_2_digits (&result_buf[i], tmp_int);
 	      i += 2;
 	      break;
 
 	    case DT_MM:
-	      sprintf (&result_buf[i], "%02d\n", month);
+	      put_2_digits (&result_buf[i], month);
 	      i += 2;
 	      break;
 
@@ -17476,7 +17660,7 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 	      break;
 
 	    case DT_DD:
-	      sprintf (&result_buf[i], "%02d\n", day);
+	      put_2_digits (&result_buf[i], day);
 	      i += 2;
 	      break;
 
@@ -17664,22 +17848,22 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 		{
 		  tmp_int = 12;
 		}
-	      sprintf (&result_buf[i], "%02d\n", tmp_int);
+	      put_2_digits (&result_buf[i], tmp_int);
 	      i += 2;
 	      break;
 
 	    case DT_HH24:
-	      sprintf (&result_buf[i], "%02d\n", hour);
+	      put_2_digits (&result_buf[i], hour);
 	      i += 2;
 	      break;
 
 	    case DT_MI:
-	      sprintf (&result_buf[i], "%02d\n", minute);
+	      put_2_digits (&result_buf[i], minute);
 	      i += 2;
 	      break;
 
 	    case DT_SS:
-	      sprintf (&result_buf[i], "%02d\n", second);
+	      put_2_digits (&result_buf[i], second);
 	      i += 2;
 	      break;
 
@@ -17736,7 +17920,7 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
 	      break;
 
 	    case DT_TZM:
-	      sprintf (&result_buf[i], "%02d\n", ((tzm < 0) ? -tzm : tzm));
+	      put_2_digits (&result_buf[i], ((tzm < 0) ? -tzm : tzm));
 	      result_size--;
 	      i += 2;
 	      break;
@@ -18137,17 +18321,17 @@ exit:
 }
 
 /*
- * lob_to_bit_char ()
+ * lobfile_to_bit_char ()
  */
 static int
-lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lob_type, int max_length)
+lobfile_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lobfile_type, int max_length)
 {
   int error_status = NO_ERROR;
   DB_ELO *elo;
   char *cs = NULL;		/* current source string pointer */
   INT64 size = 0LL;
 
-  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+  assert (lobfile_type == DB_TYPE_BFILE || lobfile_type == DB_TYPE_CFILE);
 
   elo = db_get_elo (src_value);
   if (elo)
@@ -18157,7 +18341,7 @@ lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lo
 	{
 	  if (er_errid () == ER_ES_GENERAL)
 	    {
-	      /* by the spec, some lob handling functions treats the read error as a NULL value */
+	      /* by the spec, some lobfile handling functions treats the read error as a NULL value */
 	      db_make_null (result_value);
 	      /* clear the error set before */
 	      er_clear ();
@@ -18170,7 +18354,7 @@ lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lo
 	{
 	  max_length = DB_MAX_STRING_LENGTH;
 	}
-      if (lob_type == DB_TYPE_BLOB)
+      if (lobfile_type == DB_TYPE_BFILE)
 	{
 	  /* convert max_length, which is a number of bits, to number of bytes to read */
 	  max_length = QSTR_NUM_BYTES (max_length);
@@ -18191,7 +18375,7 @@ lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lo
 	  error_status = db_elo_read (elo, 0, cs, max_length, NULL);
 	  if (error_status == ER_ES_GENERAL)
 	    {
-	      /* by the spec, some lob handling functions treats the read error as a NULL value */
+	      /* by the spec, some lobfile handling functions treats the read error as a NULL value */
 	      db_make_null (result_value);
 	      db_private_free_and_init (NULL, cs);
 
@@ -18207,7 +18391,7 @@ lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lo
 	}
       cs[max_length] = '\0';
 
-      if (lob_type == DB_TYPE_BLOB)
+      if (lobfile_type == DB_TYPE_BFILE)
 	{
 	  /* convert the converted max_length to number of bits */
 	  max_length *= 8;
@@ -18227,18 +18411,271 @@ lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lo
 }
 
 /*
- * lob_from_file () -
+ * lobfile_from_file () -
  */
 static int
-lob_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lob_value, DB_TYPE lob_type)
+lobfile_get_path_and_size (const DB_VALUE * src_value, char *path_buf, size_t path_buf_size, INT64 * file_size)
+{
+  DB_TYPE src_type;
+  DB_ELO temp_elo;
+  const char *src = NULL;
+  int path_buf_len = 0;
+  int src_size = 0;
+  INT64 size = 0LL;
+  const char *default_prefix = ES_LOCAL_PATH_PREFIX;
+
+  assert (src_value != NULL && path_buf != NULL && file_size != NULL);
+
+  if (path_buf_size == 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  path_buf[0] = '\0';
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (!QSTR_IS_CHAR (src_type))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_INVALID_DATA_TYPE, 0);
+      return ER_QSTR_INVALID_DATA_TYPE;
+    }
+
+  src = db_get_string (src_value);
+  if (src == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      return ER_ES_INVALID_PATH;
+    }
+
+  src_size = db_get_string_size (src_value);
+  src_size = (src_size < 0) ? strlen (src) : src_size;
+  if (src_size == 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_EMPTY_STRING, 0);
+      return ER_QSTR_EMPTY_STRING;
+    }
+
+  if (es_get_type (src) == ES_NONE)
+    {
+      /* Set default prefix, if no valid prefix was set. */
+      strcpy (path_buf, default_prefix);
+      path_buf_len = strlen (path_buf);
+    }
+
+  if ((size_t) path_buf_len >= path_buf_size || src_size > (int) (path_buf_size - (size_t) path_buf_len - 1))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src);
+      return ER_ES_INVALID_PATH;
+    }
+
+  strncat (path_buf, src, src_size);
+  path_buf[path_buf_len + src_size] = '\0';
+
+  elo_init_structure (&temp_elo);
+  temp_elo.type = ELO_FBO;
+  temp_elo.locator = path_buf;
+  size = db_elo_size (&temp_elo);
+  if (size < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src);
+      return ER_ES_INVALID_PATH;
+    }
+
+  *file_size = size;
+  return NO_ERROR;
+}
+
+static bool
+lobfile_fits_materialized_lob (DB_TYPE lob_type, INT64 file_size)
+{
+  INT64 data_length;
+
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  if (file_size < 0 || file_size > (INT64) INT_MAX)
+    {
+      return false;
+    }
+
+  if (lob_type == DB_TYPE_BLOB)
+    {
+      if (file_size > DB_BIGINT_MAX / 8)
+	{
+	  return false;
+	}
+      data_length = file_size * 8;
+    }
+  else
+    {
+      data_length = file_size;
+    }
+
+  return data_length <= DB_MAX_LOB_PRECISION;
+}
+
+static int
+lobfile_validate_streaming_size (INT64 file_size)
+{
+  if (file_size < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_BAD_LENGTH, 1, (int) file_size);
+      return ER_QSTR_BAD_LENGTH;
+    }
+
+  if (file_size > DB_MAX_INTERNAL_LOB_LENGTH)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB input", "source exceeds the 4 GiB LOB limit");
+      return ER_ES_GENERAL;
+    }
+
+  return NO_ERROR;
+}
+
+static int
+lobfile_make_file_source_value (const char *path, INT64 file_size, DB_TYPE lob_type, DB_VALUE * result_value)
+{
+  char stack_buf[PATH_MAX + 128];
+  int marker_len;
+  int error_status;
+  INT64 bit_length = -1LL;
+  char type_char;
+
+  assert (path != NULL && result_value != NULL);
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  /* Rejects negative sizes and anything over the 4 GiB internal LOB limit, so file_size * 8 cannot overflow below. */
+  error_status = lobfile_validate_streaming_size (file_size);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  if (lob_type == DB_TYPE_BLOB)
+    {
+      bit_length = file_size * 8;
+      type_char = 'B';
+    }
+  else
+    {
+      type_char = 'C';
+    }
+
+  marker_len = snprintf (stack_buf, sizeof (stack_buf), INTERNAL_LOB_FILE_SOURCE_FORMAT, type_char,
+			 (long long) file_size, (long long) bit_length, path);
+  if (marker_len <= 0 || marker_len >= (int) sizeof (stack_buf))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  return db_make_internal_lob_marker_value (result_value, lob_type, stack_buf, marker_len,
+					    DB_VALUE_INTERNAL_LOB_MARKER_FILE_SOURCE);
+}
+
+/*
+ * lobfile_path_to_file_source () - FILE_SOURCE marker of lob_type for the file path in src_value; NULL stays NULL
+ */
+static int
+lobfile_path_to_file_source (const DB_VALUE * src_value, DB_TYPE lob_type, DB_VALUE * result_value)
+{
+  int error_status = NO_ERROR;
+  char path_buf[PATH_MAX + 1];
+  INT64 file_size = 0LL;
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  error_status = lobfile_get_path_and_size (src_value, path_buf, sizeof (path_buf), &file_size);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  /* Name the file and let the insert read it into the chunk chain once, in every mode and at any size. Copying
+   * it to an ES temp file first, only to read that copy back, would handle the same bytes three times. */
+  return lobfile_make_file_source_value (path_buf, file_size, lob_type, result_value);
+}
+
+
+static int
+lobfile_set_too_large_error (INT64 data_length)
+{
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2,
+	  (int) ((data_length > INT_MAX) ? INT_MAX : data_length), (int) DB_MAX_LOB_PRECISION);
+  return ER_QPROC_STRING_SIZE_TOO_BIG;
+}
+
+static int
+lobfile_to_pending_lob (const DB_VALUE * lobfile_value, DB_TYPE lob_type, DB_VALUE * result_value)
+{
+  DB_ELO *elo;
+  INT64 size;
+  char stack_buf[PATH_MAX + 64];
+  char type_char;
+  int marker_len;
+  int error_status;
+
+  assert (lobfile_value != NULL && result_value != NULL);
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  if (DB_VALUE_DOMAIN_TYPE (lobfile_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  elo = db_get_elo (lobfile_value);
+  if (elo == NULL || elo->locator == NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  size = db_elo_size (elo);
+  if (size < 0)
+    {
+      if (er_errid () == ER_ES_GENERAL)
+	{
+	  db_make_null (result_value);
+	  er_clear ();
+	  return NO_ERROR;
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_BAD_LENGTH, 1, size);
+      return ER_QSTR_BAD_LENGTH;
+    }
+
+  error_status = lobfile_validate_streaming_size (size);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  type_char = (lob_type == DB_TYPE_CLOB) ? 'C' : 'B';
+  marker_len = snprintf (stack_buf, sizeof (stack_buf), INTERNAL_LOB_PENDING_FORMAT, type_char, (long long) size,
+			 elo->locator);
+  if (marker_len <= 0 || marker_len >= (int) sizeof (stack_buf))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  return db_make_internal_lob_marker_value (result_value, lob_type, stack_buf, marker_len,
+					    DB_VALUE_INTERNAL_LOB_MARKER_PENDING);
+}
+
+static int
+lobfile_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lobfile_value, DB_TYPE lobfile_type)
 {
   int error_status = NO_ERROR;
   DB_ELO temp_elo, *result_elo;
   INT64 size, chk_size;
   off_t pos;
-  char lob_chunk[LOB_CHUNK_SIZE + 1];
+  char lobfile_chunk[LOBFILE_CHUNK_SIZE + 1];
 
-  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+  assert (lobfile_type == DB_TYPE_BFILE || lobfile_type == DB_TYPE_CFILE);
 
   elo_init_structure (&temp_elo);
   temp_elo.type = ELO_FBO;
@@ -18251,23 +18688,23 @@ lob_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lob_valu
       return error_status;
     }
 
-  error_status = db_create_fbo (lob_value, lob_type);
+  error_status = db_create_fbo (lobfile_value, lobfile_type);
   if (error_status != NO_ERROR)
     {
       return error_status;
     }
-  result_elo = db_get_elo (lob_value);
+  result_elo = db_get_elo (lobfile_value);
 
   pos = 0;
   while (size > 0)
     {
-      chk_size = (size < LOB_CHUNK_SIZE) ? size : LOB_CHUNK_SIZE;
-      error_status = db_elo_read (&temp_elo, pos, lob_chunk, chk_size, &chk_size);
+      chk_size = (size < LOBFILE_CHUNK_SIZE) ? size : LOBFILE_CHUNK_SIZE;
+      error_status = db_elo_read (&temp_elo, pos, lobfile_chunk, chk_size, &chk_size);
       if (error_status < 0)
 	{
 	  return error_status;
 	}
-      error_status = db_elo_write (result_elo, pos, lob_chunk, chk_size, NULL);
+      error_status = db_elo_write (result_elo, pos, lobfile_chunk, chk_size, NULL);
       if (error_status < 0)
 	{
 	  return error_status;
@@ -18280,10 +18717,10 @@ lob_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lob_valu
 }
 
 /*
- * lob_length () -
+ * lobfile_length () -
  */
 static int
-lob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
+lobfile_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   int error_status = NO_ERROR;
   DB_ELO *elo;
@@ -18305,7 +18742,7 @@ lob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 	{
 	  if (er_errid () == ER_ES_GENERAL)
 	    {
-	      /* by the spec, some lob handling functions treats the read error as a NULL value */
+	      /* by the spec, some lobfile handling functions treats the read error as a NULL value */
 	      db_make_null (result_value);
 	      /* clear the error set before */
 	      er_clear ();
@@ -19400,26 +19837,29 @@ to_number_next_state (const int previous_state, const int input_char, const INTL
 }
 
 /*
- * to_number_next_state () -
- * Note: assume precision and scale are correct
- *	 This function is localized in relation to fractional and digit
- *	 grouping symbols.
+ * make_number () - read the number of a format token from the source and convert it
+ * return : NO_ERROR, ER_IT_DATA_OVERFLOW or ER_QSTR_MISMATCHING_ARGUMENTS
+ *   scale(in) : the fraction digits of the token, which a number that is not in scientific notation is filled to
+ *   is_scientific_format(in) : the token ends with eeee
+ *
+ *  Note : The value is the one a string to NUMERIC cast gives for the decimal string of the number.
+ *	   This function is localized in relation to fractional and digit grouping symbols.
  */
 static int
 make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *token_length, DB_VALUE * r,
-	     const int precision, const int scale, const INTL_LANG number_lang_id)
+	     const int scale, const bool is_scientific_format, const INTL_LANG number_lang_id)
 {
   int error_status = NO_ERROR;
   int state = 1;
   int i, j, k;
-  char result_str[NUMERIC_MAX_STRING_SIZE + 2];
-  char *res_ptr;
+  TO_NUMBER_DIGITS digits;
+  char result_str[TO_NUMBER_RESULT_SIZE];
+  int result_length = 0;
   const char fraction_symbol = lang_digit_fractional_symbol (number_lang_id);
   const char digit_grouping_symbol = lang_digit_grouping_symbol (number_lang_id);
 
+  memset (&digits, 0, sizeof (digits));
   result_str[0] = '\0';
-  result_str[NUMERIC_MAX_STRING_SIZE] = '\0';
-  result_str[NUMERIC_MAX_STRING_SIZE + 1] = '\0';
   *token_length = 0;
 
   while (state != 7 && src < last_src)
@@ -19431,7 +19871,10 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	case 2:
 	  if (*src == '-')
 	    {
-	      strncat (result_str, src, 1);
+	      if (!to_number_add_minus (&digits))
+		{
+		  return ER_QSTR_MISMATCHING_ARGUMENTS;
+		}
 	      src++;
 	      (*token_length)++;
 	      token++;
@@ -19470,7 +19913,10 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	case 5:
 	  if (*src == '-')
 	    {
-	      strncat (result_str, src, 1);
+	      if (!to_number_add_minus (&digits))
+		{
+		  return ER_QSTR_MISMATCHING_ARGUMENTS;
+		}
 	      src++;
 	      (*token_length)++;
 	    }
@@ -19519,7 +19965,7 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	    {
 	      if (*src != digit_grouping_symbol)
 		{
-		  strncat (result_str, src, 1);
+		  to_number_add_digit (&digits, *src, false);
 		}
 	      (*token_length)++;
 	      src++;
@@ -19531,14 +19977,18 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
 	  token++;
 	  if (*src == fraction_symbol)
 	    {
-	      strncat (result_str, src, 1);
+	      if (digits.has_point)
+		{
+		  return ER_QSTR_MISMATCHING_ARGUMENTS;
+		}
+	      digits.has_point = true;
 	      src++;
 	      (*token_length)++;
 	      while (src < last_src && char_isdigit (*src))
 		{
 		  if (*token == '0' || *token == '9')
 		    {
-		      strncat (result_str, src, 1);
+		      to_number_add_digit (&digits, *src, true);
 		      token++;
 		      src++;
 		      (*token_length)++;
@@ -19564,76 +20014,62 @@ make_number (char *src, char *last_src, INTL_CODESET codeset, char *token, int *
     }				/* while */
 
   /* For Scientific notation */
-  if (strlen (token) >= 4 && strncasecmp (token, "eeee", 4) == 0 && char_tolower (*src) == 'e'
+  if (src < last_src && strlen (token) >= 4 && strncasecmp (token, "eeee", 4) == 0 && char_tolower (*src) == 'e'
       && (*(src + 1) == '+' || *(src + 1) == '-'))
     {
-      strncat (result_str, src, 2);
+      bool is_negative_exponent = (*(src + 1) == '-');
+      int exponent = 0;
+      char *exponent_start;
+
       src += 2;
       (*token_length) += 2;
+      exponent_start = src;
 
+      /* the exponent saturates far past the digits a source can have, so the arithmetic below cannot overflow */
       while (src < last_src && char_isdigit (*src))
 	{
-	  strncat (result_str, src, 1);
+	  if (exponent > (TO_NUMBER_MAX_EXPONENT - (*src - '0')) / 10)
+	    {
+	      exponent = TO_NUMBER_MAX_EXPONENT;
+	    }
+	  else
+	    {
+	      exponent = exponent * 10 + (*src - '0');
+	    }
 	  src += 1;
 	  (*token_length) += 1;
 	}
 
-      if (scientific_to_decimal_string (number_lang_id, result_str, &res_ptr) != NO_ERROR)
+      /* the exponent has a digit, and the mantissa has a digit, one integer digit at most and a fraction symbol */
+      if (src == exponent_start || !digits.has_digit || digits.integer_count > 1 || !digits.has_point)
 	{
 	  return ER_QSTR_MISMATCHING_ARGUMENTS;
-	  /* This line needs to be modified to reflect appropriate error */
 	}
 
-      /*
-       * modify result_str to contain correct string value with respect to
-       * the given precision and scale.
-       */
-      strncpy (result_str, res_ptr, sizeof (result_str) - 1);
-      db_private_free_and_init (NULL, res_ptr);
-
-      if (number_lang_id != INTL_LANG_ENGLISH)
-	{
-	  convert_locale_number (result_str, strlen (result_str), number_lang_id, INTL_LANG_ENGLISH);
-	}
-
-      error_status = adjust_precision (result_str, precision, scale);
-      if (error_status == DOMAIN_OVERFLOW)
-	{
-	  return ER_IT_DATA_OVERFLOW;
-	}
-
-      if (error_status != NO_ERROR
-	  || numeric_coerce_string_to_num (result_str, strlen (result_str), codeset, r) != NO_ERROR)
-	{
-	  /* patch for to_number('-1.23e+03','9.99eeee') */
-	  return ER_QSTR_MISMATCHING_ARGUMENTS;
-	}
-      /* old comment db_make_numeric(r,num,precision,scale); */
+      error_status =
+	to_number_write_scientific (&digits, is_negative_exponent ? -exponent : exponent, result_str, &result_length);
     }
   else
     {
-      if (number_lang_id != INTL_LANG_ENGLISH)
-	{
-	  convert_locale_number (result_str, strlen (result_str), number_lang_id, INTL_LANG_ENGLISH);
-	}
-      /*
-       * modify result_str to contain correct string value with respect to
-       * the given precision and scale.
-       */
-      error_status = adjust_precision (result_str, precision, scale);
-      if (error_status == DOMAIN_OVERFLOW)
-	{
-	  return ER_IT_DATA_OVERFLOW;
-	}
-
-      if (error_status != NO_ERROR
-	  || numeric_coerce_string_to_num (result_str, strlen (result_str), codeset, r) != NO_ERROR)
-	{
-	  return ER_QSTR_MISMATCHING_ARGUMENTS;
-	}
+      error_status = to_number_write_plain (&digits, is_scientific_format ? 0 : scale, result_str, &result_length);
     }
 
-  return error_status;
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  error_status = numeric_coerce_string_to_num_status (result_str, result_length, codeset, r);
+  if (error_status == ER_IT_DATA_OVERFLOW)
+    {
+      return ER_IT_DATA_OVERFLOW;
+    }
+  if (error_status != NO_ERROR)
+    {
+      return ER_QSTR_MISMATCHING_ARGUMENTS;
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -19684,7 +20120,7 @@ get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_posit
 	}
 
       *next_fsp = &fsp[*length];
-      if (strlen (*next_fsp) >= 4 && !strncasecmp (*next_fsp, "eeee", 4))
+      if (is_format_token (*next_fsp, "eeee"))
 	{
 	  *length += 4;
 	  *next_fsp = &fsp[*length];
@@ -19738,7 +20174,7 @@ get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_posit
 	    }
 
 	  *next_fsp = &fsp[*length];
-	  if (strlen (*next_fsp) >= 4 && !strncasecmp (*next_fsp, "eeee", 4))
+	  if (is_format_token (*next_fsp, "eeee"))
 	    {
 	      *length += 4;
 	      *next_fsp = &fsp[*length];
@@ -19747,6 +20183,53 @@ get_number_token (const INTL_LANG lang, char *fsp, int *length, char *last_posit
 	}
       return N_INVALID;
     }
+}
+
+/*
+ * is_format_token () - whether a format begins with a token, in any case
+ *   return: true if it does
+ *   format(in): NUL terminated string
+ *   token(in): token in lower case
+ */
+static inline bool
+is_format_token (const char *format, const char *token)
+{
+  for (; *token != '\0'; format++, token++)
+    {
+      if (char_tolower (*format) != *token)
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * put_2_digits () - print a number from 0 to 99 as "%02d", without the NUL
+ *   buf(out): at least 2 bytes
+ *   n(in): number
+ */
+static inline void
+put_2_digits (char *buf, int n)
+{
+  assert (n >= 0 && n <= 99);
+
+  buf[0] = (char) ('0' + n / 10);
+  buf[1] = (char) ('0' + n % 10);
+}
+
+/*
+ * is_over_string_max_size () - whether a string size is over string_max_size_bytes
+ *   return: true if it is
+ *   size(in): size in bytes
+ *
+ * Note: The parameter belongs to the session, which costs more to find than most strings to make. It is never set below
+ *	 its lower limit, so a size up to that needs no look at it.
+ */
+static inline bool
+is_over_string_max_size (int size)
+{
+  return size > PRM_STRING_MAX_SIZE_BYTES_LOWER && size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES);
 }
 
 /*
@@ -19767,13 +20250,13 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "yyyy", 4) == 0)
+      if (is_format_token (sp, "yyyy"))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
 	  return DT_YYYY;
 	}
-      else if (strncasecmp (sp, "yy", 2) == 0)
+      else if (is_format_token (sp, "yy"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -19790,19 +20273,19 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "dd", 2) == 0)
+      if (is_format_token (sp, "dd"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_DD;
 	}
-      else if (strncasecmp (sp, "dy", 2) == 0)
+      else if (is_format_token (sp, "dy"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_DY;
 	}
-      else if (strncasecmp (sp, "day", 3) == 0)
+      else if (is_format_token (sp, "day"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
@@ -19821,7 +20304,7 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "cc", 2) == 0)
+      if (is_format_token (sp, "cc"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -19843,25 +20326,25 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
       return DT_Q;
 
     case 'm':
-      if (str_type != DB_TYPE_TIME && strncasecmp (sp, "mm", 2) == 0)
+      if (str_type != DB_TYPE_TIME && is_format_token (sp, "mm"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_MM;
 	}
-      else if (str_type != DB_TYPE_TIME && strncasecmp (sp, "month", 5) == 0)
+      else if (str_type != DB_TYPE_TIME && is_format_token (sp, "month"))
 	{
 	  *format_length += 5;
 	  *next_pos = sp + *format_length;
 	  return DT_MONTH;
 	}
-      else if (str_type != DB_TYPE_TIME && strncasecmp (sp, "mon", 3) == 0)
+      else if (str_type != DB_TYPE_TIME && is_format_token (sp, "mon"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_MON;
 	}
-      else if (str_type != DB_TYPE_DATE && strncasecmp (sp, "mi", 2) == 0)
+      else if (str_type != DB_TYPE_DATE && is_format_token (sp, "mi"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -19878,13 +20361,13 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "am", 2) == 0)
+      if (is_format_token (sp, "am"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_AM;
 	}
-      else if (strncasecmp (sp, "a.m.", 4) == 0)
+      else if (is_format_token (sp, "a.m."))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
@@ -19901,13 +20384,13 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "pm", 2) == 0)
+      if (is_format_token (sp, "pm"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_PM;
 	}
-      else if (strncasecmp (sp, "p.m.", 4) == 0)
+      else if (is_format_token (sp, "p.m."))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
@@ -19924,25 +20407,25 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "hh24", 4) == 0)
+      if (is_format_token (sp, "hh24"))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
 	  return DT_HH24;
 	}
-      else if (strncasecmp (sp, "hh12", 4) == 0)
+      else if (is_format_token (sp, "hh12"))
 	{
 	  *format_length += 4;
 	  *next_pos = sp + *format_length;
 	  return DT_HH12;
 	}
-      else if (strncasecmp (sp, "hh", 2) == 0)
+      else if (is_format_token (sp, "hh"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
 	  return DT_HH;
 	}
-      else if (strncasecmp (sp, "h", 1) == 0)
+      else if (is_format_token (sp, "h"))
 	{
 	  *format_length += 1;
 	  *next_pos = sp + *format_length;
@@ -19959,7 +20442,7 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "ss", 2) == 0)
+      if (is_format_token (sp, "ss"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -19972,7 +20455,7 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 
     case 'f':
       if ((str_type == DB_TYPE_DATETIME || str_type == DB_TYPE_DATETIMETZ || str_type == DB_TYPE_DATETIMELTZ)
-	  && strncasecmp (sp, "ff", 2) == 0)
+	  && is_format_token (sp, "ff"))
 	{
 	  *format_length += 2;
 	  *next_pos = sp + *format_length;
@@ -20020,25 +20503,25 @@ get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type, i
 	  return DT_INVALID;
 	}
 
-      if (strncasecmp (sp, "tzr", 3) == 0)
+      if (is_format_token (sp, "tzr"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_TZR;
 	}
-      else if (strncasecmp (sp, "tzd", 3) == 0)
+      else if (is_format_token (sp, "tzd"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_TZD;
 	}
-      else if (strncasecmp (sp, "tzh", 3) == 0)
+      else if (is_format_token (sp, "tzh"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
 	  return DT_TZH;
 	}
-      else if (strncasecmp (sp, "tzm", 3) == 0)
+      else if (is_format_token (sp, "tzm"))
 	{
 	  *format_length += 3;
 	  *next_pos = sp + *format_length;
@@ -20120,9 +20603,14 @@ db_format (const DB_VALUE * value, const DB_VALUE * decimals, const DB_VALUE * n
 {
   DB_TYPE arg1_type, arg2_type;
   int error = NO_ERROR;
-  int ndec = 0, i, j;
-  const char *integer_format_max = "99,999,999,999,999,999,999,999,999,999,999,999,999";
-  char format[128];
+  int ndec = 0, integer_digits, i, j;
+  /* 309 digits of the largest double, one more for the error of log10 () and the rounding to 16 digits,
+   * and one for a carry of the rounding */
+  const int max_integer_digits = DBL_MAX_10_EXP + 3;
+  /* a grouping symbol every 3 digits */
+  const int max_integer_part = max_integer_digits + (max_integer_digits - 1) / 3;
+  /* integer part, fraction symbol, 30 decimals and NUL */
+  char format[max_integer_part + 1 + 30 + 1];
   DB_VALUE format_val, formatted_val, numeric_val, trimmed_val;
   const DB_VALUE *num_dbval_p = NULL;
   char fraction_symbol;
@@ -20262,8 +20750,60 @@ db_format (const DB_VALUE * value, const DB_VALUE * decimals, const DB_VALUE * n
       return ER_FAILED;
     }
 
-  /* Make format string. */
-  i = snprintf (format, sizeof (format) - 1, "%s", integer_format_max);
+  switch (DB_VALUE_TYPE (num_dbval_p))
+    {
+    case DB_TYPE_NUMERIC:
+      {
+	int precision, scale, digits;
+
+	db_get_numeric_precision_and_scale (num_dbval_p, &precision, &scale, &digits, NULL);
+	integer_digits = MAX (digits - scale, 0);
+      }
+      break;
+
+    case DB_TYPE_FLOAT:
+      integer_digits = FLT_MAX_10_EXP + 1;
+      break;
+
+    case DB_TYPE_DOUBLE:
+      {
+	double magnitude = fabs (db_get_double (num_dbval_p));
+	double exponent;
+
+	if (magnitude < 1.0)
+	  {
+	    integer_digits = 1;
+	  }
+	else
+	  {
+	    /* NaN and infinity fail the comparison and take the largest exponent */
+	    exponent = log10 (magnitude);
+	    integer_digits = (exponent < DBL_MAX_10_EXP) ? (int) exponent : DBL_MAX_10_EXP;
+	    /* log10 () gives one less than the digits.
+	     * One more digit is for the error of log10 () and for the rounding to 16 digits of number_to_char () */
+	    integer_digits += 2;
+	  }
+      }
+      break;
+
+    default:
+      /* digits of the largest bigint */
+      integer_digits = 19;
+      break;
+    }
+
+  /* Make format string. The integer part has one more digit than the value for a carry of the rounding. */
+  integer_digits++;
+  assert (integer_digits <= max_integer_digits);
+  for (i = 0; integer_digits > 0; integer_digits--)
+    {
+      format[i++] = '9';
+      if (integer_digits > 1 && (integer_digits - 1) % 3 == 0)
+	{
+	  format[i++] = ',';
+	}
+    }
+  format[i] = '\0';
   if (number_lang_id != INTL_LANG_ENGLISH)
     {
       convert_locale_number (format, strlen (format), INTL_LANG_ENGLISH, number_lang_id);
@@ -22068,8 +22608,30 @@ db_check_datetime_format (const DB_VALUE * value_ptr)
 }
 
 
+/*
+ * has_tz_specifier () - whether a format of DATE_FORMAT () or TIME_FORMAT () may print the time zone (%TZR, %TZD, %TZH,
+ *			 %TZM)
+ *   return: false if it surely does not
+ *   format(in): character string
+ */
+static bool
+has_tz_specifier (const DB_VALUE * format)
+{
+  const char *p = db_get_string (format);
+  const char *end = p + db_get_string_size (format);
+
+  for (; p + 2 < end; p++)
+    {
+      if (p[0] == '%' && p[1] == 'T' && p[2] == 'Z')
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
 static int
-get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat)
+get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * value_ptr, bool dateformat, bool with_tz)
 {
   int error_status = NO_ERROR;
   DB_TIME db_time;
@@ -22084,10 +22646,14 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
     case DB_TYPE_TIMESTAMP:
       {
 	DB_TIMESTAMP *ts_p = db_get_timestamp (value_ptr);
-	error_status = tz_create_session_tzid_for_timestamp (ts_p, &dtzi->tz_id);
-	if (error_status != NO_ERROR)
+	if (with_tz)
 	  {
-	    return error_status;
+	    error_status = tz_create_session_tzid_for_timestamp (ts_p, &dtzi->tz_id);
+	    if (error_status != NO_ERROR)
+	      {
+		return error_status;
+	      }
+	    dtzi->is_valid_tz = true;
 	  }
 
 	(void) db_timestamp_decode_ses (ts_p, date_ptr, &db_time);
@@ -22096,7 +22662,6 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 	  {
 	    db_date_decode (date_ptr, &dtzi->month, &dtzi->day, &dtzi->year);
 	  }
-	dtzi->is_valid_tz = true;
       }
       break;
 
@@ -22150,13 +22715,16 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
     case DB_TYPE_DATETIME:
       {
 	DB_DATETIME *dt_p = db_get_datetime (value_ptr);
-	error_status = tz_create_session_tzid_for_datetime (dt_p, true, &dtzi->tz_id);
-	if (error_status != NO_ERROR)
+	if (with_tz)
 	  {
-	    return error_status;
+	    error_status = tz_create_session_tzid_for_datetime (dt_p, true, &dtzi->tz_id);
+	    if (error_status != NO_ERROR)
+	      {
+		return error_status;
+	      }
+	    dtzi->is_valid_tz = true;
 	  }
 	db_datetime_decode (dt_p, &dtzi->month, &dtzi->day, &dtzi->year, &dtzi->h, &dtzi->mi, &dtzi->s, &dtzi->ms);
-	dtzi->is_valid_tz = true;
       }
       break;
 
@@ -22261,12 +22829,15 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 
 	  db_time_decode (db_get_time (&tm), &dtzi->h, &dtzi->mi, &dtzi->s);
 
-	  error_status = tz_create_session_tzid_for_time (db_get_time (&tm), true, &dtzi->tz_id);
-	  if (error_status != NO_ERROR)
+	  if (with_tz)
 	    {
-	      return error_status;
+	      error_status = tz_create_session_tzid_for_time (db_get_time (&tm), true, &dtzi->tz_id);
+	      if (error_status != NO_ERROR)
+		{
+		  return error_status;
+		}
+	      dtzi->is_valid_tz = true;
 	    }
-	  dtzi->is_valid_tz = true;
 	}
       }
       break;
@@ -22284,14 +22855,17 @@ get_date_time_info (DATE_TIME_INFO * dtzi, DB_TYPE res_type, const DB_VALUE * va
 	{
 	  DB_TIME *t_p = db_get_time (value_ptr);
 
-	  error_status = tz_create_session_tzid_for_time (t_p, true, &dtzi->tz_id);
-	  if (error_status != NO_ERROR)
+	  if (with_tz)
 	    {
-	      return error_status;
+	      error_status = tz_create_session_tzid_for_time (t_p, true, &dtzi->tz_id);
+	      if (error_status != NO_ERROR)
+		{
+		  return error_status;
+		}
+	      dtzi->is_valid_tz = true;
 	    }
 
 	  db_time_decode (t_p, &dtzi->h, &dtzi->mi, &dtzi->s);
-	  dtzi->is_valid_tz = true;
 	  break;
 	}
       else
@@ -22835,7 +23409,7 @@ db_date_format (const DB_VALUE * date_value, const DB_VALUE * format, const DB_V
   res_type = DB_VALUE_DOMAIN_TYPE (date_value);
 
   /* 1. Get date values */
-  error_status = get_date_time_info (&dtz_info, res_type, date_value, true);
+  error_status = get_date_time_info (&dtz_info, res_type, date_value, true, has_tz_specifier (format));
   if (error_status != NO_ERROR)
     {
       return error_status;
@@ -24416,7 +24990,7 @@ db_from_unixtime (const DB_VALUE * src_value, const DB_VALUE * format, const DB_
 
 error:
   db_make_null (result);
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -24737,13 +25311,13 @@ parse_time_string (const char *timestr, int timestr_size, int *sign, int *h, int
 }
 
 /*
- * db_bit_to_blob - convert bit string value to blob value
+ * db_bit_to_bfile - convert bit string value to bfile value
  *   return: NO_ERROR or error code
  *   src_value(in): bit string value
- *   result_value(out): blob value
+ *   result_value(out): bfile value
  */
 int
-db_bit_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_bit_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -24759,9 +25333,9 @@ db_bit_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
       db_make_null (result_value);
       return NO_ERROR;
     }
-  else if (QSTR_IS_BIT (src_type))
+  else if (QSTR_IS_BIT (src_type) || src_type == DB_TYPE_BLOB)
     {
-      error_status = db_create_fbo (result_value, DB_TYPE_BLOB);
+      error_status = db_create_fbo (result_value, DB_TYPE_BFILE);
       if (error_status == NO_ERROR)
 	{
 	  elo = db_get_elo (result_value);
@@ -24782,13 +25356,13 @@ db_bit_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
 }
 
 /*
- * db_char_to_blob - convert char string value to blob value
+ * db_char_to_bfile - convert char string value to bfile value
  *   return: NO_ERROR or error code
  *   src_value(in): char string value
- *   result_value(out): blob value
+ *   result_value(out): bfile value
  */
 int
-db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_char_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -24805,9 +25379,9 @@ db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
       return NO_ERROR;
     }
 
-  if (QSTR_IS_ANY_CHAR (src_type))
+  if (QSTR_IS_ANY_CHAR (src_type) || src_type == DB_TYPE_CLOB)
     {
-      error_status = db_create_fbo (result_value, DB_TYPE_BLOB);
+      error_status = db_create_fbo (result_value, DB_TYPE_BFILE);
       if (error_status == NO_ERROR)
 	{
 	  elo = db_get_elo (result_value);
@@ -24829,14 +25403,14 @@ db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
 }
 
 /*
- * db_blob_to_bit - convert blob value to bit string value
+ * db_bfile_to_bit - convert bfile value to bit string value
  *   return: NO_ERROR or error code
- *   src_value(in): blob value
+ *   src_value(in): bfile value
  *   length_value(in): the length to convert
  *   result_value(out): bit string value
  */
 int
-db_blob_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VALUE * result_value)
+db_bfile_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VALUE * result_value)
 {
   int error_status = NO_ERROR;
   DB_TYPE src_type, length_type;
@@ -24861,9 +25435,9 @@ db_blob_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VA
       return NO_ERROR;
     }
 
-  if (src_type == DB_TYPE_BLOB && length_type == DB_TYPE_INTEGER)
+  if (src_type == DB_TYPE_BFILE && length_type == DB_TYPE_INTEGER)
     {
-      error_status = lob_to_bit_char (src_value, result_value, DB_TYPE_BLOB, max_length);
+      error_status = lobfile_to_bit_char (src_value, result_value, DB_TYPE_BFILE, max_length);
     }
   else
     {
@@ -24875,13 +25449,13 @@ db_blob_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VA
 }
 
 /*
- * db_blob_from_file - construct blob value from the file (char string literal)
+ * db_bfile_from_file - construct bfile value from the file (char string literal)
  *   return: NO_ERROR or error code
  *   src_value(in): char string literal (file path)
- *   result_value(out): blob value
+ *   result_value(out): bfile value
  */
 int
-db_blob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_bfile_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -24922,7 +25496,7 @@ db_blob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
       strncat (path_buf, db_get_string (src_value), MIN (src_size, PATH_MAX - path_buf_len));
       path_buf[path_buf_len + MIN (src_size, PATH_MAX - path_buf_len)] = '\0';
 
-      error_status = lob_from_file (path_buf, src_value, result_value, DB_TYPE_BLOB);
+      error_status = lobfile_from_file (path_buf, src_value, result_value, DB_TYPE_BFILE);
     }
   else
     {
@@ -24934,13 +25508,13 @@ db_blob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
 }
 
 /*
- * db_blob_length - get the length of blob value
+ * db_bfile_length - get the length of bfile value
  *   return: NO_ERROR or error code
- *   src_value(in): blob value
+ *   src_value(in): bfile value
  *   result_value(out): bigint value
  */
 int
-db_blob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_bfile_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -24954,9 +25528,9 @@ db_blob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
       return NO_ERROR;
     }
 
-  if (src_type == DB_TYPE_BLOB)
+  if (src_type == DB_TYPE_BFILE)
     {
-      error_status = lob_length (src_value, result_value);
+      error_status = lobfile_length (src_value, result_value);
     }
   else
     {
@@ -24968,13 +25542,13 @@ db_blob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 }
 
 /*
- * db_char_to_clob - convert char string value to clob value
+ * db_char_to_cfile - convert char string value to cfile value
  *   return: NO_ERROR or error code
  *   src_value(in): char string value
- *   result_value(out): clob value
+ *   result_value(out): cfile value
  */
 int
-db_char_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_char_to_cfile (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -24991,9 +25565,9 @@ db_char_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value)
       return NO_ERROR;
     }
 
-  if (QSTR_IS_ANY_CHAR (src_type))
+  if (QSTR_IS_ANY_CHAR (src_type) || src_type == DB_TYPE_CLOB)
     {
-      error_status = db_create_fbo (result_value, DB_TYPE_CLOB);
+      error_status = db_create_fbo (result_value, DB_TYPE_CFILE);
       if (error_status == NO_ERROR)
 	{
 	  elo = db_get_elo (result_value);
@@ -25015,14 +25589,14 @@ db_char_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value)
 }
 
 /*
- * db_clob_to_char - convert clob value to char string value
+ * db_cfile_to_char - convert cfile value to char string value
  *   return: NO_ERROR or error code
- *   src_value(in): clob value
+ *   src_value(in): cfile value
  *   codeset_value(in): the codeset of output string
  *   result_value(out): char string value
  */
 int
-db_clob_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value)
+db_cfile_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value)
 {
   int error_status = NO_ERROR;
   DB_TYPE src_type;
@@ -25053,9 +25627,9 @@ db_clob_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_
       return NO_ERROR;
     }
 
-  if (src_type == DB_TYPE_CLOB)
+  if (src_type == DB_TYPE_CFILE)
     {
-      error_status = lob_to_bit_char (src_value, result_value, DB_TYPE_CLOB, max_length);
+      error_status = lobfile_to_bit_char (src_value, result_value, DB_TYPE_CFILE, max_length);
 
       if (result_value != NULL && DB_VALUE_DOMAIN_TYPE (result_value) == DB_TYPE_VARCHAR)
 	{
@@ -25072,13 +25646,13 @@ db_clob_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_
 }
 
 /*
- * db_clob_from_file - construct clob value from the file (char string literal)
+ * db_cfile_from_file - construct cfile value from the file (char string literal)
  *   return: NO_ERROR or error code
  *   src_value(in): char string literal (file path)
- *   result_value(out): clob value
+ *   result_value(out): cfile value
  */
 int
-db_clob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_cfile_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -25119,7 +25693,7 @@ db_clob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
       strncat (path_buf, db_get_string (src_value), MIN (src_size, PATH_MAX - path_buf_len));
       path_buf[path_buf_len + MIN (src_size, PATH_MAX - path_buf_len)] = '\0';
 
-      error_status = lob_from_file (path_buf, src_value, result_value, DB_TYPE_CLOB);
+      error_status = lobfile_from_file (path_buf, src_value, result_value, DB_TYPE_CFILE);
     }
   else
     {
@@ -25128,6 +25702,1118 @@ db_clob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
     }
 
   return error_status;
+}
+
+/*
+ * db_cfile_length - get the length of cfile value
+ *   return: NO_ERROR or error code
+ *   src_value(in): cfile value
+ *   result_value(out): bigint value
+ */
+int
+db_cfile_length (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  DB_TYPE src_type;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  if (src_type == DB_TYPE_CFILE)
+    {
+      error_status = lobfile_length (src_value, result_value);
+    }
+  else
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+    }
+
+  return error_status;
+}
+
+/*
+ * db_bit_to_blob - convert bit string value to blob value
+ *   return: NO_ERROR or error code
+ *   src_value(in): bit string value
+ *   result_value(out): blob value
+ */
+int
+db_bit_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  DB_CONST_C_BIT bit_data = NULL;
+  void *buf = NULL;
+  DB_TYPE src_type = DB_TYPE_NULL;
+  int length = 0;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      goto success;
+    }
+
+  if (!QSTR_IS_BIT (src_type))
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      goto error;
+    }
+
+  bit_data = db_get_bit (src_value, &length);
+
+  if ((length >= 0) && (bit_data != NULL))
+    {
+      /* db_get_bit returns the length in BITS; convert to bytes for allocation / memcpy.
+       * Allocate 1 byte when length is 0 (empty string) so buf can hold an empty value. */
+      int byte_len = QSTR_NUM_BYTES (length);
+      buf = db_private_alloc (NULL, byte_len ? byte_len : 1);
+      if (buf == NULL)
+	{
+	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto error;
+	}
+
+      memcpy (buf, bit_data, byte_len);
+    }
+
+  error_status = db_make_blob (result_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) buf, length);
+  if (error_status != NO_ERROR)
+    {
+      goto error;
+    }
+
+  result_value->need_clear = true;
+
+success:
+  return error_status;
+
+error:
+  if (buf != NULL)
+    {
+      db_private_free_and_init (NULL, buf);
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+
+  return error_status;
+}
+
+
+/*
+ * db_char_to_blob - convert char string value to blob value
+ *   return: NO_ERROR or error code
+ *   src_value(in): char string value
+ *   result_value(out): blob value
+ */
+int
+db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  DB_CONST_C_CHAR char_data = NULL;
+  void *buf = NULL;
+  DB_TYPE src_type = DB_TYPE_NULL;
+  int length = 0;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      goto success;
+    }
+
+  if (QSTR_IS_ANY_CHAR (src_type))
+    {
+      // TODO: This part should be revised when the TOAST structure is introduced in the future.
+      char_data = db_get_string (src_value);
+      length = db_get_string_size (src_value);
+
+      if ((length >= 0) && (char_data != NULL))
+	{
+	  /* Allocate 1 byte when length is 0 (empty string case) so that buf can hold an empty string (''). */
+	  buf = db_private_alloc (NULL, length ? length : 1);
+	  if (buf == NULL)
+	    {
+	      error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto error;
+	    }
+
+	  memcpy (buf, char_data, length);
+	}
+
+      /* db_make_blob's last argument is a BIT length (int); guard the * 8 against int overflow. */
+      if (length > INT_MAX / 8)
+	{
+	  error_status = ER_QSTR_BAD_LENGTH;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 1, length);
+	  goto error;
+	}
+      error_status = db_make_blob (result_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_CHAR) buf, length * 8);
+      if (error_status != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      result_value->need_clear = true;
+    }
+  else
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      goto error;
+    }
+
+success:
+  return error_status;
+
+error:
+  if (buf != NULL)
+    {
+      db_private_free_and_init (NULL, buf);
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+
+  return error_status;
+}
+
+#if defined (SERVER_MODE) || defined (SA_MODE)
+/* csql and CAS read a stream marker's content themselves; a stored procedure's query feeds the procedure instead */
+static bool
+internal_lob_scalar_stream_client_reads (void)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  int client_type;
+
+  if (session_is_pl_session_running (thread_p))
+    {
+      return false;
+    }
+#if defined (SERVER_MODE)
+  if (thread_p == NULL || thread_p->conn_entry == NULL)
+    {
+      return false;
+    }
+  client_type = thread_p->conn_entry->client_type;
+#else /* defined (SERVER_MODE) */
+  client_type = db_get_client_type ();
+#endif /* defined (SERVER_MODE) */
+
+  return BOOT_CSQL_CLIENT_TYPE (client_type) || BOOT_BROKER_CLIENT_TYPE (client_type);
+}
+
+static int
+internal_lob_make_scalar_stream_marker (const INTERNAL_LOB_LOCATOR & locator, char lob_type, DB_VALUE * result_value)
+{
+  char locator_buf[128];
+  char stack_buf[160];
+  int locator_len;
+  int marker_len;
+
+  assert (result_value != NULL);
+  assert (lob_type == 'B' || lob_type == 'C');
+
+  locator_len = internal_lob_format_locator (locator, locator_buf, sizeof (locator_buf));
+  if (locator_len <= 0 || locator_len >= (int) sizeof (locator_buf))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  marker_len = snprintf (stack_buf, sizeof (stack_buf), INTERNAL_LOB_SCALAR_STREAM_PREFIX "%c:%s", lob_type,
+			 locator_buf);
+  if (marker_len <= 0 || marker_len >= (int) sizeof (stack_buf))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  return db_make_internal_lob_marker_value (result_value, lob_type == 'C' ? DB_TYPE_VARCHAR : DB_TYPE_VARBIT,
+					    stack_buf, marker_len, DB_VALUE_INTERNAL_LOB_MARKER_STREAM);
+}
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
+
+/* an uploaded, streamed or file-sourced value has no content here: only a LOB column can take it */
+static int
+internal_lob_reject_transport_value (const DB_VALUE * value)
+{
+  if (!internal_lob_marker_is_unresolved_transport (db_value_get_internal_lob_marker (value)))
+    {
+      return NO_ERROR;
+    }
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_SESSION_ERROR, 1,
+	  "a LOB value streamed for a column cannot be used in an expression");
+  return ER_STREAM_SESSION_ERROR;
+}
+
+/*
+ * internal_lob_value_locator () - Is this a stored Internal LOB?  Its locator text and logical length (bits for a
+ *   BLOB, bytes for a CLOB), read with the grammar of internal_lob_db_value_is_locator () in every mode
+ */
+static bool
+internal_lob_value_locator (const DB_VALUE * value, const char **locator, int *locator_len, DB_BIGINT * length)
+{
+  INTERNAL_LOB_MARKER_LOCATOR_FIELDS fields;
+  const char *data = NULL;
+  int size = 0;
+  int consumed = 0;
+
+  if (!db_get_internal_lob_marker_text (value, DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR, NULL, &data, &size)
+      || !internal_lob_marker_parse_locator_fields (data, size, &fields, &consumed) || consumed != size)
+    {
+      return false;
+    }
+
+  if (locator != NULL)
+    {
+      *locator = data;
+    }
+  if (locator_len != NULL)
+    {
+      *locator_len = size;
+    }
+  *length = fields.length;
+  return true;
+}
+
+#if defined (SERVER_MODE) || defined (SA_MODE)
+static int
+internal_lob_materialize_if_locator (const DB_VALUE * src_value, DB_TYPE lob_type, DB_VALUE * materialized_value,
+				     bool * is_locator)
+{
+  INTERNAL_LOB_LOCATOR locator;
+
+  assert (src_value != NULL && materialized_value != NULL && is_locator != NULL);
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  *is_locator = false;
+  db_make_null (materialized_value);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) != lob_type)
+    {
+      return NO_ERROR;
+    }
+
+  if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+    {
+      return ER_STREAM_SESSION_ERROR;
+    }
+  if (!internal_lob_db_value_is_locator (src_value, &locator))
+    {
+      return NO_ERROR;
+    }
+
+  *is_locator = true;
+  return internal_lob_read_db_value (thread_get_thread_entry_info (), locator, lob_type, materialized_value, NULL);
+}
+
+/* Bytes copied per step into an external file: the copy never holds more of the value than this. */
+#define INTERNAL_LOB_EXTERNAL_COPY_CHUNK (1024 * 1024)
+
+/*
+ * internal_lob_copy_to_external () - BLOB_TO_BFILE / CLOB_TO_CFILE of a stored Internal LOB: copy its chain into a
+ *   new external file a chunk at a time, so the copy is bounded neither by a DB_VALUE length nor by server memory.
+ *   is_locator(out): false when src_value is not a stored Internal LOB; the caller converts it itself
+ */
+static int
+internal_lob_copy_to_external (const DB_VALUE * src_value, DB_TYPE lob_type, DB_TYPE file_type,
+			       DB_VALUE * result_value, bool * is_locator)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  INTERNAL_LOB_LOCATOR locator;
+  INTERNAL_LOB_READER reader;
+  char *chunk = NULL;
+  DB_BIGINT offset = 0;
+  int error;
+
+  *is_locator = false;
+  if (DB_VALUE_DOMAIN_TYPE (src_value) != lob_type)
+    {
+      return NO_ERROR;
+    }
+  if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+    {
+      return ER_STREAM_SESSION_ERROR;
+    }
+  if (!internal_lob_db_value_is_locator (src_value, &locator))
+    {
+      return NO_ERROR;
+    }
+  *is_locator = true;
+
+  error = internal_lob_read_open (thread_p, locator, reader);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  error = db_create_fbo (result_value, file_type);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  chunk = (char *) db_private_alloc (thread_p, INTERNAL_LOB_EXTERNAL_COPY_CHUNK);
+  if (chunk == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) INTERNAL_LOB_EXTERNAL_COPY_CHUNK);
+    }
+  while (error == NO_ERROR && offset < reader.total_bytes)
+    {
+      DB_BIGINT written = 0;
+      int nread = 0;
+
+      error = internal_lob_read_pull (thread_p, reader, oos_buffer (chunk, INTERNAL_LOB_EXTERNAL_COPY_CHUNK), nread);
+      if (error == NO_ERROR && nread <= 0)
+	{
+	  error = ER_GENERIC_ERROR;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	}
+      if (error == NO_ERROR)
+	{
+	  error = db_elo_write (db_get_elo (result_value), (off_t) offset, chunk, (size_t) nread, &written);
+	  if (error == NO_ERROR && written != nread)
+	    {
+	      error = ER_ES_GENERAL;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, "LOB", "short write to the external file");
+	    }
+	  offset += nread;
+	}
+    }
+  if (chunk != NULL)
+    {
+      db_private_free_and_init (thread_p, chunk);
+    }
+  if (error != NO_ERROR)
+    {
+      (void) db_elo_delete (db_get_elo (result_value));
+      pr_clear_value (result_value);
+    }
+  return error;
+}
+#else /* CS_MODE */
+/*
+ * internal_lob_download () - Read a stored Internal LOB from the server a piece at a time: into buf when it is not
+ *   NULL, else through one piece-sized buffer into the external file elo
+ */
+static int
+internal_lob_download (const char *locator, int locator_len, DB_BIGINT total_bytes, char *buf, DB_ELO * elo)
+{
+  char *piece = NULL;
+  DB_BIGINT offset = 0;
+  INT64 handle = 0;
+  int error = NO_ERROR;
+
+  if (buf == NULL && total_bytes > 0)
+    {
+      piece = (char *) db_private_alloc (NULL, STREAM_READ_MAX_CHUNK);
+      if (piece == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) STREAM_READ_MAX_CHUNK);
+	}
+    }
+  while (error == NO_ERROR && offset < total_bytes)
+    {
+      char *dest = (buf != NULL) ? buf + offset : piece;
+      int want = (int) ((total_bytes - offset < STREAM_READ_MAX_CHUNK) ? total_bytes - offset : STREAM_READ_MAX_CHUNK);
+      int nread = 0;
+      int reply_flags = 0;
+      DB_BIGINT written = 0;
+
+      /* the open brings the first piece; the server releases the handle at eof */
+      if (offset == 0)
+	{
+	  error = internal_lob_read_from_open (locator, locator_len, 0, want, STREAM_FLAG_RELEASE_AT_EOF, &handle, dest,
+					       &nread, &reply_flags);
+	}
+      else
+	{
+	  error = stream_from_read (handle, dest, want, STREAM_FLAG_RELEASE_AT_EOF, &nread, &reply_flags);
+	}
+      if (reply_flags & STREAM_FLAG_RELEASED)
+	{
+	  handle = 0;
+	}
+      if (error == NO_ERROR
+	  && (nread <= 0 || nread > want || ((reply_flags & STREAM_FLAG_EOF) && offset + nread < total_bytes)))
+	{
+	  /* shorter than its locator says */
+	  error = ER_GENERIC_ERROR;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	}
+      if (error == NO_ERROR && buf == NULL)
+	{
+	  error = db_elo_write (elo, (off_t) offset, piece, (size_t) nread, &written);
+	  if (error == NO_ERROR && written != nread)
+	    {
+	      error = ER_ES_GENERAL;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, "LOB", "short write to the external file");
+	    }
+	}
+      offset += nread;
+    }
+  /* still open unless the server released it at eof */
+  if (handle != 0)
+    {
+      (void) stream_from_release (handle);
+    }
+  if (piece != NULL)
+    {
+      db_private_free_and_init (NULL, piece);
+    }
+  return error;
+}
+
+/* The CS client holds a stored Internal LOB as its locator: read the content from the server. */
+static int
+internal_lob_materialize_if_locator (const DB_VALUE * src_value, DB_TYPE lob_type, DB_VALUE * materialized_value,
+				     bool * is_locator)
+{
+  const char *locator = NULL;
+  int locator_len = 0;
+  DB_BIGINT length = 0;
+  DB_BIGINT bytes = 0;
+  char *buf = NULL;
+  int error;
+
+  assert (src_value != NULL && materialized_value != NULL && is_locator != NULL);
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  *is_locator = false;
+  db_make_null (materialized_value);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) != lob_type)
+    {
+      return NO_ERROR;
+    }
+  if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+    {
+      return ER_STREAM_SESSION_ERROR;
+    }
+  if (!internal_lob_value_locator (src_value, &locator, &locator_len, &length))
+    {
+      return NO_ERROR;
+    }
+  *is_locator = true;
+
+  /* a DB_VALUE keeps the length in an int, as in internal_lob_read_db_value () */
+  if (length > INT_MAX
+      || !internal_lob_marker_split_length (lob_type == DB_TYPE_BLOB ? 'B' : 'C', length, &bytes, NULL))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  buf = (char *) db_private_alloc (NULL, (size_t) (bytes > 0 ? bytes : 1));
+  if (buf == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (bytes > 0 ? bytes : 1));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  error = internal_lob_download (locator, locator_len, bytes, buf, NULL);
+  if (error == NO_ERROR)
+    {
+      error = (lob_type == DB_TYPE_CLOB) ? db_make_clob (materialized_value, DB_MAX_LOB_PRECISION, buf, (int) bytes)
+	: db_make_blob (materialized_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) buf, (int) length);
+    }
+  if (error != NO_ERROR)
+    {
+      db_private_free_and_init (NULL, buf);
+      return error;
+    }
+
+  materialized_value->need_clear = true;
+  return NO_ERROR;
+}
+
+/* BLOB_TO_BFILE / CLOB_TO_CFILE of a stored Internal LOB on a CS client: copy it a piece at a time from the server. */
+static int
+internal_lob_copy_to_external (const DB_VALUE * src_value, DB_TYPE lob_type, DB_TYPE file_type,
+			       DB_VALUE * result_value, bool * is_locator)
+{
+  const char *locator = NULL;
+  int locator_len = 0;
+  DB_BIGINT length = 0;
+  DB_BIGINT bytes = 0;
+  int error;
+
+  *is_locator = false;
+  if (DB_VALUE_DOMAIN_TYPE (src_value) != lob_type)
+    {
+      return NO_ERROR;
+    }
+  if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+    {
+      return ER_STREAM_SESSION_ERROR;
+    }
+  if (!internal_lob_value_locator (src_value, &locator, &locator_len, &length))
+    {
+      return NO_ERROR;
+    }
+  *is_locator = true;
+
+  if (!internal_lob_marker_split_length (lob_type == DB_TYPE_BLOB ? 'B' : 'C', length, &bytes, NULL))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+  error = db_create_fbo (result_value, file_type);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  error = internal_lob_download (locator, locator_len, bytes, NULL, db_get_elo (result_value));
+  if (error != NO_ERROR)
+    {
+      (void) db_elo_delete (db_get_elo (result_value));
+      pr_clear_value (result_value);
+    }
+  return error;
+}
+#endif /* CS_MODE */
+
+#if defined (SERVER_MODE) || defined (SA_MODE)
+/*
+ * db_internal_lob_to_scalar_stream - CLOB_TO_CHAR ()/BLOB_TO_BIT () whose result goes straight to a client that
+ *   reads the content itself: a stream marker instead of the materialized value
+ *   return: NO_ERROR or error code
+ *   codeset_value(in): CLOB_TO_CHAR's codeset; NULL for a BLOB
+ *   is_streamed(out): false when nothing was made; the caller converts the value itself, as it does a value of at most
+ *                     INTERNAL_LOB_NO_STREAM_MAX bytes
+ */
+int
+db_internal_lob_to_scalar_stream (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value,
+				  bool * is_streamed)
+{
+  INTERNAL_LOB_LOCATOR locator;
+  DB_TYPE src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  DB_BIGINT max_length;
+  int error;
+
+  *is_streamed = false;
+  if ((src_type != DB_TYPE_CLOB && src_type != DB_TYPE_BLOB) || !internal_lob_db_value_is_locator (src_value, &locator))
+    {
+      return NO_ERROR;
+    }
+  /* a locator's length is in bits for a BLOB */
+  max_length = (src_type == DB_TYPE_BLOB) ? (DB_BIGINT) INTERNAL_LOB_NO_STREAM_MAX *8 : INTERNAL_LOB_NO_STREAM_MAX;
+  if (locator.length <= max_length || !internal_lob_scalar_stream_client_reads ())
+    {
+      return NO_ERROR;
+    }
+
+  error = internal_lob_make_scalar_stream_marker (locator, src_type == DB_TYPE_CLOB ? 'C' : 'B', result_value);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (src_type == DB_TYPE_CLOB && codeset_value != NULL)
+    {
+      db_string_put_cs_and_collation (result_value, db_get_int (codeset_value),
+				      LANG_GET_BINARY_COLLATION (db_get_int (codeset_value)));
+    }
+
+  *is_streamed = true;
+  return NO_ERROR;
+}
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
+
+/*
+ * db_blob_to_bit - convert blob value to bit string value
+ *   return: NO_ERROR or error code
+ *   src_value(in): blob value
+ *   length_value(in): the length to convert
+ *   result_value(out): bit string value
+ */
+int
+db_blob_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VALUE * result_value)
+{
+  DB_CONST_C_BIT blob_data = NULL;
+  void *buf = NULL;
+  DB_TYPE src_type = DB_TYPE_NULL;
+  DB_TYPE length_type = DB_TYPE_NULL;
+  int length = 0;
+  int max_length = 0;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (length_value == NULL || DB_VALUE_TYPE (length_value) == DB_TYPE_NULL)
+    {
+      length_type = DB_TYPE_INTEGER;
+      max_length = -1;
+    }
+  else
+    {
+      length_type = DB_VALUE_DOMAIN_TYPE (length_value);
+      max_length = db_get_int (length_value);
+    }
+
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      goto success;
+    }
+
+  if (src_type != DB_TYPE_BLOB || length_type != DB_TYPE_INTEGER)
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      goto error;
+    }
+
+  {
+    DB_VALUE materialized;
+    DB_BIGINT bit_length = 0;
+    bool is_locator = false;
+
+    /* The optional length argument only sets the result precision; the whole payload is still materialized, so the
+     * size gate applies with or without it. */
+    if (internal_lob_value_locator (src_value, NULL, NULL, &bit_length))
+      {
+	/* blob_to_bit () returns VARBIT; only a top-level output streams (db_internal_lob_to_scalar_stream) */
+	if (bit_length > DB_MAX_VARBIT_PRECISION)
+	  {
+	    return lobfile_set_too_large_error (bit_length);
+	  }
+      }
+
+    error_status = internal_lob_materialize_if_locator (src_value, DB_TYPE_BLOB, &materialized, &is_locator);
+    if (error_status != NO_ERROR)
+      {
+	return error_status;
+      }
+    if (is_locator)
+      {
+	error_status = db_blob_to_bit (&materialized, length_value, result_value);
+	pr_clear_value (&materialized);
+	return error_status;
+      }
+  }
+
+  // TODO: This part should be revised when the TOAST structure is introduced in the future.
+  blob_data = db_get_bit (src_value, &length);
+
+  if ((length >= 0) && (blob_data != NULL))
+    {
+      /* db_get_bit returns the length in BITS; convert to bytes for allocation / memcpy. */
+      int byte_len = QSTR_NUM_BYTES (length);
+      buf = db_private_alloc (NULL, byte_len ? byte_len : 1);
+      if (buf == NULL)
+	{
+	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto error;
+	}
+
+      memcpy (buf, blob_data, byte_len);
+    }
+
+  error_status = db_make_varbit (result_value, max_length, (DB_CONST_C_BIT) buf, length);
+  if (error_status != NO_ERROR)
+    {
+      goto error;
+    }
+
+  result_value->need_clear = true;
+
+success:
+  return error_status;
+
+error:
+  if (buf != NULL)
+    {
+      db_private_free_and_init (NULL, buf);
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+
+  return error_status;
+}
+
+/*
+ * db_blob_from_file - construct blob value from the file (char string literal)
+ *   return: NO_ERROR or error code
+ *   src_value(in): char string literal (file path)
+ *   result_value(out): blob value
+ */
+int
+db_blob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  int error_status = NO_ERROR;
+  DB_VALUE bfile_value;
+  DB_ELO *temp_elo = NULL;
+  char path_buf[PATH_MAX + 1];
+  INT64 file_size = 0LL;
+  // TODO: This part should be revised when the TOAST structure is introduced in the future.
+  db_make_null (&bfile_value);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  error_status = lobfile_get_path_and_size (src_value, path_buf, sizeof (path_buf), &file_size);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+  if (!lobfile_fits_materialized_lob (DB_TYPE_BLOB, file_size))
+    {
+      return lobfile_set_too_large_error (file_size * 8);
+    }
+
+  error_status = db_bfile_from_file (src_value, &bfile_value);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  error_status = db_bfile_to_bit (&bfile_value, NULL, result_value);
+
+  /* The temporary BFILE was created on the ES backing store solely to
+   * read the file bytes; remove it before returning to avoid orphaning
+   * the ES file on every BLOB_FROM_FILE invocation.
+   * Pass force_delete = false so that, on transaction-managed stores
+   * (ES_POSIX / ES_OWFS), elo_delete () also drops the LOB_TRANSIENT_CREATED
+   * locator entry that elo_create () registered; force_delete = true would
+   * unlink the file but leave that locator table entry dangling.
+   * elo_delete () does not free the DB_ELO's locator buffer, so
+   * pr_clear_value () is still required (disjoint resources, no double-free). */
+  temp_elo = db_get_elo (&bfile_value);
+  if (temp_elo != NULL)
+    {
+      (void) elo_delete (temp_elo, false);
+    }
+  pr_clear_value (&bfile_value);
+
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  result_value->domain.general_info.type = DB_TYPE_BLOB;
+
+  return error_status;
+}
+
+int
+db_blob_from_file_pending (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  return lobfile_path_to_file_source (src_value, DB_TYPE_BLOB, result_value);
+}
+
+/*
+ * db_blob_length - get the length of blob value
+ *   return: NO_ERROR or error code
+ *   src_value(in): blob value
+ *   result_value(out): bigint value
+ */
+int
+db_blob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  DB_TYPE src_type;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  if (src_type == DB_TYPE_BLOB)
+    {
+      DB_BIGINT bit_length = 0;
+
+      if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+	{
+	  return ER_STREAM_SESSION_ERROR;
+	}
+      if (internal_lob_value_locator (src_value, NULL, NULL, &bit_length))
+	{
+	  /* The locator carries the BLOB's bit length; BLOB_LENGTH is documented in bytes. */
+	  db_make_bigint (result_value, (bit_length + 7) / 8);
+	  return NO_ERROR;
+	}
+
+      // TODO: This part should be revised when the TOAST structure is introduced in the future.
+      /* db_get_string_length () reports BLOB content in bits (INTL_CODESET_RAW_BITS);
+       * BLOB_LENGTH is documented in bytes. */
+      db_make_bigint (result_value, ((DB_BIGINT) db_get_string_length (src_value) + 7) / 8);
+    }
+  else
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+    }
+
+  return error_status;
+}
+
+/*
+ * db_char_to_clob - convert char string value to clob value
+ *   return: NO_ERROR or error code
+ *   src_value(in): char string value
+ *   result_value(out): clob value
+ */
+int
+db_char_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  DB_CONST_C_CHAR char_data = NULL;
+  void *buf = NULL;
+  DB_TYPE src_type = DB_TYPE_NULL;
+  int length = 0;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      goto success;
+    }
+
+  if (!QSTR_IS_ANY_CHAR (src_type))
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      goto error;
+    }
+
+  char_data = db_get_string (src_value);
+  length = db_get_string_size (src_value);
+
+  if ((length >= 0) && (char_data != NULL))
+    {
+      /* Allocate 1 byte when length is 0 (empty string case) so that buf can hold an empty string (''). */
+      buf = db_private_alloc (NULL, length ? length : 1);
+      if (buf == NULL)
+	{
+	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto error;
+	}
+
+      memcpy (buf, char_data, length);
+    }
+
+  error_status = db_make_clob (result_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_CHAR) buf, length);
+  if (error_status != NO_ERROR)
+    {
+      goto error;
+    }
+
+  result_value->need_clear = true;
+
+success:
+  return error_status;
+
+error:
+  if (buf != NULL)
+    {
+      db_private_free_and_init (NULL, buf);
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+
+  return error_status;
+}
+
+/*
+ * db_clob_to_char - convert clob value to char string value
+ *   return: NO_ERROR or error code
+ *   src_value(in): clob value
+ *   codeset_value(in): the codeset of output string
+ *   result_value(out): char string value
+ */
+int
+db_clob_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value)
+{
+  DB_TYPE src_type = DB_TYPE_NULL;
+  DB_CONST_C_CHAR clob_data = NULL;
+  void *buf = NULL;
+  int codeset = LANG_SYS_CODESET;
+  int length = 0;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  if (codeset_value != NULL)
+    {
+      assert (DB_VALUE_DOMAIN_TYPE (codeset_value) == DB_TYPE_INTEGER);
+
+      codeset = db_get_int (codeset_value);
+      if (codeset != INTL_CODESET_UTF8 && codeset != INTL_CODESET_ISO88591 && codeset != INTL_CODESET_KSC5601_EUC)
+	{
+	  error_status = ER_OBJ_INVALID_ARGUMENTS;
+	  goto error;
+	}
+    }
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      goto success;
+    }
+
+  if (src_type == DB_TYPE_CLOB)
+    {
+      {
+	DB_VALUE materialized;
+	DB_BIGINT locator_length = 0;
+	bool is_locator = false;
+
+	/* clob_to_char () returns VARCHAR; only a top-level output streams (db_internal_lob_to_scalar_stream) */
+	if (internal_lob_value_locator (src_value, NULL, NULL, &locator_length)
+	    && locator_length > DB_MAX_VARCHAR_PRECISION)
+	  {
+	    return lobfile_set_too_large_error (locator_length);
+	  }
+
+	error_status = internal_lob_materialize_if_locator (src_value, DB_TYPE_CLOB, &materialized, &is_locator);
+	if (error_status != NO_ERROR)
+	  {
+	    return error_status;
+	  }
+	if (is_locator)
+	  {
+	    error_status = db_clob_to_char (&materialized, codeset_value, result_value);
+	    pr_clear_value (&materialized);
+	    return error_status;
+	  }
+      }
+
+      clob_data = db_get_string (src_value);
+      length = db_get_string_size (src_value);
+
+
+      if ((length >= 0) && (clob_data != NULL))
+	{
+	  /* Allocate 1 byte when length is 0 (empty string case) so that buf can hold an empty string (''). */
+	  buf = db_private_alloc (NULL, length ? length : 1);
+	  if (buf == NULL)
+	    {
+	      error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto error;
+	    }
+
+	  memcpy (buf, clob_data, length);
+	}
+
+      error_status =
+	db_make_varchar (result_value, DB_MAX_VARCHAR_PRECISION, (DB_CONST_C_CHAR) buf, length, codeset,
+			 LANG_GET_BINARY_COLLATION (codeset));
+      if (error_status != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      result_value->need_clear = true;
+    }
+  else
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      goto error;
+    }
+
+success:
+  return error_status;
+
+error:
+  if (buf != NULL)
+    {
+      db_private_free_and_init (NULL, buf);
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+
+  return error_status;
+}
+
+/*
+ * db_clob_from_lob - construct clob value from the lob (char string literal)
+ *   return: NO_ERROR or error code
+ *   src_value(in): char string literal (lob path)
+ *   result_value(out): clob value
+ */
+int
+db_clob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  int error_status = NO_ERROR;
+  DB_VALUE cfile_value;
+  DB_ELO *temp_elo = NULL;
+  char path_buf[PATH_MAX + 1];
+  INT64 file_size = 0LL;
+  // TODO: This part should be revised when the TOAST structure is introduced in the future.
+  db_make_null (&cfile_value);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  error_status = lobfile_get_path_and_size (src_value, path_buf, sizeof (path_buf), &file_size);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+  if (!lobfile_fits_materialized_lob (DB_TYPE_CLOB, file_size))
+    {
+      return lobfile_set_too_large_error (file_size);
+    }
+
+  error_status = db_cfile_from_file (src_value, &cfile_value);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  error_status = db_cfile_to_char (&cfile_value, NULL, result_value);
+
+  /* The temporary CFILE was created on the ES backing store solely to
+   * read the file bytes; remove it before returning to avoid orphaning
+   * the ES file on every CLOB_FROM_FILE invocation.
+   * Pass force_delete = false so that, on transaction-managed stores
+   * (ES_POSIX / ES_OWFS), elo_delete () also drops the LOB_TRANSIENT_CREATED
+   * locator entry that elo_create () registered; force_delete = true would
+   * unlink the file but leave that locator table entry dangling.
+   * elo_delete () does not free the DB_ELO's locator buffer, so
+   * pr_clear_value () is still required (disjoint resources, no double-free). */
+  temp_elo = db_get_elo (&cfile_value);
+  if (temp_elo != NULL)
+    {
+      (void) elo_delete (temp_elo, false);
+    }
+  pr_clear_value (&cfile_value);
+
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  result_value->domain.general_info.type = DB_TYPE_CLOB;
+
+  return error_status;
+}
+
+int
+db_clob_from_file_pending (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  return lobfile_path_to_file_source (src_value, DB_TYPE_CLOB, result_value);
 }
 
 /*
@@ -25153,7 +26839,21 @@ db_clob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 
   if (src_type == DB_TYPE_CLOB)
     {
-      error_status = lob_length (src_value, result_value);
+      DB_BIGINT locator_length = 0;
+
+      if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+	{
+	  return ER_STREAM_SESSION_ERROR;
+	}
+      if (internal_lob_value_locator (src_value, NULL, NULL, &locator_length))
+	{
+	  db_make_bigint (result_value, locator_length);
+	  return NO_ERROR;
+	}
+
+      /* Report bytes, matching the locator branch above and the external LOB behaviour (db_elo_size ()).
+       * db_get_string_length () counts characters, which disagrees under a multi-byte codeset. */
+      db_make_bigint (result_value, db_get_string_size (src_value));
     }
   else
     {
@@ -25163,6 +26863,248 @@ db_clob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 
   return error_status;
 }
+
+/*
+ * lobfile_to_lob () - read the full external LOB (BFILE / CFILE) content and
+ *   build an internal LOB (BLOB / CLOB) value.
+ *   return: NO_ERROR or error code
+ *   src_value(in): external LOB (BFILE / CFILE) value
+ *   result_value(out): internal LOB (BLOB / CLOB) value
+ *   lob_type(in): DB_TYPE_BLOB or DB_TYPE_CLOB
+ *
+ *   Unlike lobfile_to_bit_char (), which caps the read at DB_MAX_STRING_LENGTH
+ *   for STRING / BIT conversion (and, for BFILE, divides that bit cap by 8),
+ *   this reads the whole external file up to DB_MAX_LOB_LENGTH and raises an
+ *   explicit error when the source exceeds that limit. This avoids the silent
+ *   truncation that a string-capped path would introduce on large LOBs, and
+ *   builds the result through db_make_blob () / db_make_clob () so the value
+ *   carries proper LOB precision / metadata instead of a retagged
+ *   VARBIT / VARCHAR shape.
+ */
+static int
+lobfile_to_lob (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lob_type)
+{
+  int error_status = NO_ERROR;
+  DB_ELO *elo;
+  char *buf = NULL;
+  INT64 size = 0LL;
+  INT64 data_length = 0LL;
+
+  assert (src_value != NULL && result_value != NULL);
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  elo = db_get_elo (src_value);
+  if (elo == NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  size = db_elo_size (elo);
+  if (size < 0)
+    {
+      if (er_errid () == ER_ES_GENERAL)
+	{
+	  /* by the spec, some lobfile handling functions treat a read error as a NULL value */
+	  db_make_null (result_value);
+	  er_clear ();
+	  return NO_ERROR;
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_BAD_LENGTH, 1, size);
+      return ER_QSTR_BAD_LENGTH;
+    }
+
+  /* A BLOB carries its length in bits, a CLOB in bytes/chars; both are capped
+   * at DB_MAX_LOB_PRECISION in that unit. Reject input that would exceed the
+   * cap with an explicit error instead of silently truncating it. */
+  data_length = (lob_type == DB_TYPE_BLOB) ? (size * 8) : size;
+  if (data_length > DB_MAX_LOB_PRECISION)
+    {
+      /* data_length may exceed INT_MAX for very large inputs; clamp the
+       * reported value so the %d message stays meaningful instead of wrapping
+       * to a negative number. The comparison above is done in INT64, so the
+       * truncation decision itself is unaffected. */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2,
+	      (int) ((data_length > INT_MAX) ? INT_MAX : data_length), (int) DB_MAX_LOB_PRECISION);
+      return ER_QPROC_STRING_SIZE_TOO_BIG;
+    }
+
+  /* Allocate 1 byte for the empty-file case so buf stays non-NULL. */
+  buf = (char *) db_private_alloc (NULL, size ? (size_t) size : 1);
+  if (buf == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  if (size > 0)
+    {
+      DB_BIGINT read_bytes = 0;
+
+      error_status = db_elo_read (elo, 0, buf, (size_t) size, &read_bytes);
+      if (error_status == ER_ES_GENERAL)
+	{
+	  /* by the spec, some lobfile handling functions treat a read error as a NULL value */
+	  db_make_null (result_value);
+	  db_private_free_and_init (NULL, buf);
+	  er_clear ();
+	  return NO_ERROR;
+	}
+      else if (error_status < 0)
+	{
+	  db_private_free_and_init (NULL, buf);
+	  return error_status;
+	}
+      else if (read_bytes != size)
+	{
+	  /* A short read (fewer bytes than db_elo_size () reported) means the
+	   * external file changed underneath us or the backing store is
+	   * inconsistent. Fail instead of materializing the uninitialized tail
+	   * of buf into the LOB. */
+	  db_private_free_and_init (NULL, buf);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB",
+		  "unexpected end of file while reading external storage");
+	  return ER_ES_GENERAL;
+	}
+    }
+
+  if (lob_type == DB_TYPE_BLOB)
+    {
+      /* data_length is the bit length, matching db_blob_to_bit () readback. */
+      error_status = db_make_blob (result_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) buf, (int) data_length);
+    }
+  else
+    {
+      error_status = db_make_clob (result_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_CHAR) buf, (int) data_length);
+    }
+
+  if (error_status != NO_ERROR)
+    {
+      db_private_free_and_init (NULL, buf);
+      return error_status;
+    }
+
+  result_value->need_clear = true;
+  return NO_ERROR;
+}
+
+/*
+ * db_bfile_to_blob - convert external BFILE value to internal BLOB value
+ *   return: NO_ERROR or error code
+ *   src_value(in): bfile value
+ *   result_value(out): blob value
+ *
+ *   Reads the full BFILE-backed external storage and stores it inline as a
+ *   BLOB via db_make_blob (). Reading the whole file (capped at
+ *   DB_MAX_LOB_LENGTH, error beyond) avoids the silent truncation that the
+ *   string-capped db_bfile_to_bit () path would impose on large BFILEs.
+ */
+int
+db_bfile_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  assert (src_value != NULL && result_value != NULL);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  return lobfile_to_lob (src_value, result_value, DB_TYPE_BLOB);
+}
+
+int
+db_bfile_to_blob_pending (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  return lobfile_to_pending_lob (src_value, DB_TYPE_BLOB, result_value);
+}
+
+/*
+ * db_blob_to_bfile - convert internal BLOB value to external BFILE value
+ *   return: NO_ERROR or error code
+ *   src_value(in): blob value
+ *   result_value(out): bfile value
+ *
+ *   A stored BLOB is copied chunk by chunk into a new external file; an in-memory one goes to db_bit_to_bfile ().
+ */
+int
+db_blob_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  {
+    bool is_locator = false;
+
+    error_status = internal_lob_copy_to_external (src_value, DB_TYPE_BLOB, DB_TYPE_BFILE, result_value, &is_locator);
+    if (error_status != NO_ERROR || is_locator)
+      {
+	return error_status;
+      }
+  }
+
+  return db_bit_to_bfile (src_value, result_value);
+}
+
+/*
+ * db_cfile_to_clob - convert external CFILE value to internal CLOB value
+ *   return: NO_ERROR or error code
+ *   src_value(in): cfile value
+ *   result_value(out): clob value
+ *
+ *   Reads the full CFILE-backed external storage and stores it inline as a
+ *   CLOB via db_make_clob (). Reading the whole file (capped at
+ *   DB_MAX_LOB_PRECISION, error beyond) avoids the silent truncation that the
+ *   string-capped db_cfile_to_char () path would impose on large CFILEs.
+ */
+int
+db_cfile_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  assert (src_value != NULL && result_value != NULL);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  return lobfile_to_lob (src_value, result_value, DB_TYPE_CLOB);
+}
+
+int
+db_cfile_to_clob_pending (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  return lobfile_to_pending_lob (src_value, DB_TYPE_CLOB, result_value);
+}
+
+/*
+ * db_clob_to_cfile - convert internal CLOB value to external CFILE value
+ *   return: NO_ERROR or error code
+ *   src_value(in): clob value
+ *   result_value(out): cfile value
+ *
+ *   A stored CLOB is copied chunk by chunk into a new external file; an in-memory one goes to db_char_to_cfile ().
+ */
+int
+db_clob_to_cfile (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  {
+    bool is_locator = false;
+
+    error_status = internal_lob_copy_to_external (src_value, DB_TYPE_CLOB, DB_TYPE_CFILE, result_value, &is_locator);
+    if (error_status != NO_ERROR || is_locator)
+      {
+	return error_status;
+      }
+  }
+
+  return db_char_to_cfile (src_value, result_value);
+}
+
 
 /*
  * db_get_datetime_from_dbvalue () - splits a generic DB_VALUE to
@@ -25906,6 +27848,12 @@ db_get_like_optimization_bounds (const DB_VALUE * const pattern, DB_VALUE * boun
 	       * byte wraps to U+0000 (intl_utf8_to_cp () returns 0xffffffff), and the bound below the pattern made
 	       * LIKE find no row.  No upper bound then, as for a pattern with no fixed prefix */
 	      intl_char_size ((unsigned char *) crt_char_p, 1, codeset, &char_size);
+	      /* the lead byte's length can run past a pattern that ends inside the character: check only the bytes
+	       * the pattern has, which are then too few and invalid (CBRD-28749) */
+	      if (char_size > CAST_BUFLEN (original + original_size - crt_char_p))
+		{
+		  char_size = CAST_BUFLEN (original + original_size - crt_char_p);
+		}
 	      if (codeset == INTL_CODESET_UTF8)
 		{
 		  validity = intl_check_utf8 ((unsigned char *) crt_char_p, char_size, NULL);
@@ -26862,7 +28810,7 @@ error:
     {
       db_make_null (result);
     }
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -27555,7 +29503,7 @@ error:
     {
       db_make_null (result);
     }
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       if (er_errid () != NO_ERROR)
 	{
@@ -27904,7 +29852,7 @@ error:
     }
   db_make_null (result_numbered_ip);
 
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       er_clear ();
       return NO_ERROR;
@@ -28372,7 +30320,7 @@ db_string_to_base64 (DB_VALUE const *src, DB_VALUE * result)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
     }
 
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       db_make_null (result);
       er_clear ();		/* forget previous error */
@@ -28489,7 +30437,7 @@ db_string_from_base64 (DB_VALUE const *src, DB_VALUE * result)
 
 error_handling:
 
-  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+  if (qstr_is_null_on_error ())
     {
       db_make_null (result);
       er_clear ();		/* forget previous error */

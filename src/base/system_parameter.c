@@ -53,6 +53,9 @@
 #include "error_manager.h"
 #include "storage_common.h"
 #include "system_parameter.h"
+#if !defined (CS_MODE)
+#include "work_memory.h"
+#endif /* !CS_MODE */
 #include "util_func.h"
 #include "log_comm.h"
 #include "memory_alloc.h"
@@ -91,6 +94,7 @@
 #if defined (SERVER_MODE)
 #include "thread_worker_pool.hpp"	// for cubthread::system_core_count
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
+#include "concurrency_slot.hpp"	// for cubthread::tune_request_parameters
 #endif // SERVER_MODE
 #include "string_regex.hpp"
 #if !defined (SERVER_MODE)
@@ -849,6 +853,12 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_STATISTICS_SAMPLE_PAGES "statistics_sample_pages"
 
 #define PRM_NAME_PLAN_CACHE_BIND_SENSITIVITY "plan_cache_bind_sensitivity"
+#define PRM_NAME_HA_WRITESET_MAX_KEYS "ha_writeset_max_keys"
+#define PRM_NAME_HA_WRITESET_TRACE_LEVEL "ha_writeset_trace_level"
+#define PRM_NAME_HA_APPLY_WORKER_COUNT "ha_apply_worker_count"
+#define PRM_NAME_RUNTIME_MEMORY_TARGET "runtime_memory_target"
+#define PRM_NAME_RUNTIME_MEMORY_LIMIT "runtime_memory_limit"
+#define PRM_NAME_WORK_MEMORY_POLICY "work_memory_policy"
 
 #define PRM_NAME_COST_SEQ_PAGE "cost_seq_page"
 #define PRM_NAME_COST_RANDOM_PAGE "cost_random_page"
@@ -866,10 +876,15 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_INDEX_BUILD_PARALLEL_LEAF "index_build_parallel_leaf"
 /* eager receive: the transaction thread waits on its socket for the next request */
 #define PRM_NAME_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS "eager_receive_window_in_msecs"
+#define PRM_NAME_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL "plan_cache_bind_stats_check_interval"
 
 #define PRM_NAME_ENABLE_ACCOUNT_POLICY "enable_account_policy"
 #define PRM_NAME_OOS_TRIGGER_THRESHOLD "oos_trigger_threshold"
 #define PRM_NAME_HA_ENABLE_REPLICATION_OPTION "ha_enable_replication_option"
+
+#define PRM_NAME_MAX_PREPARED_TRANSACTIONS "max_prepared_transactions"
+#define PRM_NAME_LOG_COMMIT_BATCHING "log_commit_batching"
+#define PRM_NAME_LOG_COMMIT_BATCHING_MAX_WAIT_USECS "log_commit_batching_max_wait_in_usecs"
 
 // #endregion
 
@@ -2121,7 +2136,7 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.bi = 1024 * 1024}},
    {false, {.bi = 1024 * 1024}},
    {false, {.bi = 32 * 1024 * 1024}},
-   {false, {.bi = 64}},
+   {false, {.bi = PRM_STRING_MAX_SIZE_BYTES_LOWER}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -3120,8 +3135,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.i = 0}},
-   {false, {.i = 0}},
+   {false, {.i = 60}},
+   {false, {.i = 60}},
    NULL_SYSPRM_PARAM_VALUE, {false, {.i = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -5293,8 +5308,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_SERVER | PRM_HIDDEN),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.i = 2048}},
-   {false, {.i = 2048}},
+   {false, {.i = 256}},
+   {false, {.i = 256}},
    {false, {.i = INT_MAX}},
    {false, {.i = 0}},
    (char *) NULL,
@@ -5316,13 +5331,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_FOR_SESSION),
    PRM_KEYWORD,
    PRM_CLEAR_DYNAMIC_FLAG,
-#if !defined(NDEBUG)
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
    {false, {.i = INDEX_SORT_METHOD_AUTO}},
-#else
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-   {false, {.i = INDEX_SORT_METHOD_COMPARE}},
-#endif
    {false, {.i = INDEX_SORT_METHOD_COMPARE}}, {false, {.i = INDEX_SORT_METHOD_AUTO}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -5393,13 +5403,13 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    {false, {.i = 1}},
    {false, {.i = 1}},
    NULL_SYSPRM_PARAM_VALUE,
-   {false, {.i = 1}},
 #endif
+   /* lower limit 1, not the core count: prm_tune_parameters () raises a value below the core count to it */
+   {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -5412,13 +5422,13 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = (int) cubthread::system_core_count () * PRM_REQUEST_CONCURRENCY_PER_CORE}},
    {false, {.i = (int) cubthread::system_core_count () * PRM_REQUEST_CONCURRENCY_PER_CORE}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    {false, {.i = 1}},
    {false, {.i = 1}},
    NULL_SYSPRM_PARAM_VALUE,
-   {false, {.i = 1}},
 #endif
+   /* lower limit 1, not the core count: prm_tune_parameters () raises a value below the core count to it */
+   {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -5430,13 +5440,13 @@ SYSPRM_PARAM prm_Def[] = {
 #if defined (SERVER_MODE)
    {false, {.i = prm_default_max_connection_worker ()}},
    {false, {.i = prm_default_max_connection_worker ()}},
-   {false, {.i = (int) cubthread::system_core_count ()}},
 #else
    /* TODO: unused - the connection pool is server-only; to be removed */
    {false, {.i = 2}},
    {false, {.i = 2}},
-   NULL_SYSPRM_PARAM_VALUE,
 #endif
+   /* no upper limit: prm_tune_parameters () lowers a value above the core count to the core count */
+   NULL_SYSPRM_PARAM_VALUE,
    {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -5671,9 +5681,14 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
+  /* PRM_FOR_QRY_STRING: a session that turns this on plans a statement again by its bound values and compiles the
+   * cache entry again with that plan (do_replan_statement_with_bind_peek ()).  Without the parameter in the XASL
+   * cache key that entry was the one the sessions with the default setting share, and they went on with a plan made
+   * for another session's values (CBRD-28659).  Only a value other than the default is appended to the key, so the
+   * sessions that turn it on share their entries among themselves, as the statements with a BIND_SENSITIVE hint do. */
   {PRM_ID_PLAN_CACHE_BIND_SENSITIVITY,
    PRM_NAME_PLAN_CACHE_BIND_SENSITIVITY,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -5916,6 +5931,129 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
+  {PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+   PRM_NAME_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 60}},
+   {false, {.i = 60}},
+   {false, {.i = 86400}},
+   {false, {.i = 0}},		/* 0: check at every fingerprint */
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* The transaction table keeps this many indices for 2PC branches that are prepared and wait for their decision,
+   * on top of the max_clients connections. 0 takes 20 percent of max_clients (at least 1); see NUM_PREPARED_TRANS. */
+  {PRM_ID_MAX_PREPARED_TRANSACTIONS,
+   PRM_NAME_MAX_PREPARED_TRANSACTIONS,
+   (PRM_FOR_SERVER),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = CSS_MAX_CLIENT_COUNT}},
+   {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* commit batching window of the log flush daemon; read every cycle, so a change applies from the next one */
+  {PRM_ID_LOG_COMMIT_BATCHING,
+   PRM_NAME_LOG_COMMIT_BATCHING,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   PRM_BOOLEAN,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.b = true}},
+   {false, {.b = true}},
+   NULL_SYSPRM_PARAM_VALUE,
+   NULL_SYSPRM_PARAM_VALUE,
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
+   PRM_NAME_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 1000}},
+   {false, {.i = 1000}},
+   {false, {.i = 10000}},
+   {false, {.i = 50}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* one value for two limits: the writeset keys of one transaction (past it, the transaction is applied in commit
+   * order) and the keys the master writeset history holds (wset_config_get_key_limit). The coupling is intended: a
+   * transaction never publishes more keys than the history can hold. A transaction near the limit can empty the
+   * history when it publishes, and then every transaction after it waits for it on the slave. A larger value also
+   * lets the history grow larger in memory. Separating the history capacity is left for the history redesign after
+   * the develop merge. */
+  {PRM_ID_HA_WRITESET_MAX_KEYS,
+   PRM_NAME_HA_WRITESET_MAX_KEYS,
+   (PRM_FOR_SERVER | PRM_FOR_HA),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 1000000}},
+   {false, {.i = 1000000}},
+   {false, {.i = 10000000}}, {false, {.i = 1}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_HA_WRITESET_TRACE_LEVEL,
+   PRM_NAME_HA_WRITESET_TRACE_LEVEL,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_FOR_HA | PRM_HIDDEN),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = 3}}, {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_HA_APPLY_WORKER_COUNT,
+   PRM_NAME_HA_APPLY_WORKER_COUNT,
+   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
+   {false, {.i = HB_DEFAULT_APPLY_WORKER_COUNT}},
+   {false, {.i = HB_MAX_APPLY_WORKER_COUNT}}, {false, {.i = 1}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_RUNTIME_MEMORY_TARGET,
+   PRM_NAME_RUNTIME_MEMORY_TARGET,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 0}},
+   {false, {.bi = 0}},
+   {false, {.bi = (UINT64) INT64_MAX}}, {false, {.bi = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_RUNTIME_MEMORY_LIMIT,
+   PRM_NAME_RUNTIME_MEMORY_LIMIT,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = PRM_RUNTIME_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = PRM_RUNTIME_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = (UINT64) INT64_MAX}}, {false, {.bi = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_WORK_MEMORY_POLICY,
+   PRM_NAME_WORK_MEMORY_POLICY,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER),
+   PRM_KEYWORD,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = 1}}, {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
 };
 
 /* The PL server (cub_pl) is a separate Java process that hard-codes the ordinals of the
@@ -6146,6 +6284,11 @@ static const KEYVAL tde_algorithm_words[] = {
   /* {"none", TDE_ALGORITHM_NONE}, */
   {"aes", TDE_ALGORITHM_AES},
   {"aria", TDE_ALGORITHM_ARIA}
+};
+
+static const KEYVAL work_memory_policy_words[] = {
+  {"auto", 0},
+  {"manual", 1}
 };
 
 /* *INDENT-OFF* */
@@ -6833,6 +6976,15 @@ sysprm_load_and_init_internal (const char *db_name, const char *conf_file, bool 
    * Perform system parameter check and tuning.
    */
   prm_check_environment ();
+  {
+    UINT64 rt_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
+    UINT64 rt_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
+    if (rt_limit != 0ULL && rt_limit != PRM_RUNTIME_MEMORY_LIMIT_AUTO && rt_target > 0ULL && rt_limit < rt_target)
+      {
+	prm_report_bad_entry (PRM_NAME_RUNTIME_MEMORY_LIMIT, 0, PRM_ERR_BAD_RANGE, file_path_ptr);
+	return ER_FAILED;
+      }
+  }
   prm_tune_parameters ();
 #if defined(_ENABLE_SYSTEM_PARAMS_CHECK_)
   if (prm_check_parameters () != NO_ERROR)
@@ -7978,6 +8130,39 @@ prm_check_environment (void)
     }
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
+static SYSPRM_ERR
+sysprm_validate_runtime_memory_parameters (const SYSPRM_ASSIGN_VALUE * assignment_list)
+{
+  const SYSPRM_ASSIGN_VALUE *assignment = NULL;
+  UINT64 eff_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
+  UINT64 eff_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
+  bool touched = false;
+
+  for (assignment = assignment_list; assignment != NULL; assignment = assignment->next)
+    {
+      if (assignment->prm_id == PRM_ID_RUNTIME_MEMORY_TARGET)
+	{
+	  eff_target = assignment->value.bi;
+	  touched = true;
+	}
+      else if (assignment->prm_id == PRM_ID_RUNTIME_MEMORY_LIMIT)
+	{
+	  eff_limit = assignment->value.bi;
+	  touched = true;
+	}
+    }
+
+  if (touched && eff_limit != 0ULL && eff_limit != PRM_RUNTIME_MEMORY_LIMIT_AUTO && eff_target > 0ULL
+      && eff_limit < eff_target)
+    {
+      return PRM_ERR_BAD_RANGE;
+    }
+
+  return PRM_ERR_NO_ERROR;
+}
+#endif /* SERVER_MODE || SA_MODE */
+
 #if !defined (SERVER_MODE)
 /*
  * sysprm_validate_escape_char_parameters () - validate escape char setting
@@ -8155,6 +8340,13 @@ sysprm_validate_change_parameters (const char *data, bool check, SYSPRM_ASSIGN_V
     {
       err = sysprm_validate_escape_char_parameters (assignments);
     }
+
+#if defined (SA_MODE)
+  if (err == PRM_ERR_NO_ERROR)
+    {
+      err = sysprm_validate_runtime_memory_parameters (assignments);
+    }
+#endif /* SA_MODE */
 
   if (err == PRM_ERR_NO_ERROR)
     {
@@ -8385,6 +8577,9 @@ prm_get_keyval (const SYSPRM_PARAM * prm, int value, const char *name)
     case PRM_ID_REGEXP_ENGINE:
       return prm_keyword (value, name, regexp_engine_words, DIM (regexp_engine_words));
 
+    case PRM_ID_WORK_MEMORY_POLICY:
+      return prm_keyword (value, name, work_memory_policy_words, DIM (work_memory_policy_words));
+
     default:
       assert (false);
       break;
@@ -8526,8 +8721,15 @@ prm_print (const SYSPRM_PARAM * prm, char *buf, size_t len, PRM_PRINT_MODE print
 
       if (PRM_HAS_SIZE_UNIT (prm))
 	{
-	  (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
-	  n = snprintf (buf, len, "%s", left_side);
+	  if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	    {
+	      n = snprintf (buf, len, "%s%s", left_side, PRM_VALUE_DEFAULT);
+	    }
+	  else
+	    {
+	      (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
+	      n = snprintf (buf, len, "%s", left_side);
+	    }
 	}
       else
 	{
@@ -8577,7 +8779,10 @@ prm_print (const SYSPRM_PARAM * prm, char *buf, size_t len, PRM_PRINT_MODE print
 	}
       else
 	{
-	  n = snprintf (buf, len, "%s%f", left_side, val);
+	  /* by id, the text is a key (the XASL cache's of a query string, sysprm_print_parameters_for_qry_string ()):
+	   * %f keeps 6 decimals, so two costs apart by less than 1e-6 shared one key and its plan; 9 significant digits
+	   * give a float back exactly (CBRD-28746) */
+	  n = snprintf (buf, len, (print_mode == PRM_PRINT_ID) ? "%s%.9g" : "%s%f", left_side, val);
 	}
     }
   else if (PRM_IS_STRING (prm))
@@ -8747,8 +8952,15 @@ sysprm_print_sysprm_value (PARAM_ID prm_id, SYSPRM_VALUE value, char *buf, size_
 
       if (PRM_HAS_SIZE_UNIT (prm))
 	{
-	  (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
-	  n = snprintf (buf, len, "%s", left_side);
+	  if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	    {
+	      n = snprintf (buf, len, "%s%s", left_side, PRM_VALUE_DEFAULT);
+	    }
+	  else
+	    {
+	      (void) util_byte_to_size_string (left_side + left_side_len, PRM_DEFAULT_BUFFER_SIZE - left_side_len, val);
+	      n = snprintf (buf, len, "%s", left_side);
+	    }
 	}
       else
 	{
@@ -8798,7 +9010,10 @@ sysprm_print_sysprm_value (PARAM_ID prm_id, SYSPRM_VALUE value, char *buf, size_
 	}
       else
 	{
-	  n = snprintf (buf, len, "%s%f", left_side, val);
+	  /* by id, the text is a key (the XASL cache's of a query string, sysprm_print_parameters_for_qry_string ()):
+	   * %f keeps 6 decimals, so two costs apart by less than 1e-6 shared one key and its plan; 9 significant digits
+	   * give a float back exactly (CBRD-28746) */
+	  n = snprintf (buf, len, (print_mode == PRM_PRINT_ID) ? "%s%.9g" : "%s%f", left_side, val);
 	}
     }
   else if (PRM_IS_STRING (prm))
@@ -9435,6 +9650,14 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET && val != 0ULL && val < PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES)
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val != 0ULL && val < PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES)
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
     }
   else
     {
@@ -9499,8 +9722,21 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
     }
   else if (PRM_IS_BIGINT (prm))
     {
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value->bi == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	{
+	  return PRM_ERR_NO_ERROR;
+	}
       if ((prm->upper_limit.is_null == false && PRM_GET_BIGINT (prm->upper_limit) < value->bi)
 	  || (prm->lower_limit.is_null == false && PRM_GET_BIGINT (prm->lower_limit) > value->bi))
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET && value->bi != 0ULL
+	  && value->bi < PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES)
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value->bi != 0ULL && value->bi < PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
@@ -9533,6 +9769,7 @@ sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool *
 {
   const SYSPRM_PARAM *prm = NULL;
   SYSPRM_ERR rc = PRM_ERR_NO_ERROR;
+  const SYSPRM_ASSIGN_VALUE *first_assign = assignments;
 
   assert (need_dba != NULL);
   *need_dba = false;
@@ -9573,7 +9810,7 @@ sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool *
 	}
     }
 
-  return PRM_ERR_NO_ERROR;
+  return sysprm_validate_runtime_memory_parameters (first_assign);
 }
 #endif /* SERVER_MODE */
 
@@ -9826,7 +10063,6 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	/* convert string to UINT64 */
 	int result;
 	UINT64 val;
-	char *end_p;
 
 	if (set_default)
 	  {
@@ -9843,7 +10079,8 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	  }
 	else
 	  {
-	    result = str_to_uint64 (&val, &end_p, value, 10);
+	    /* a minus sign ("-1" would be UINT64 max) and characters after the number (".5", "abc") are refused */
+	    result = parse_ubigint (&val, value, 10);
 	    if (result != 0)
 	      {
 		return PRM_ERR_BAD_VALUE;
@@ -10305,9 +10542,9 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
       /* update the session parameter of the sub-client of this thread, not prm_Def shared with the other clients */
       (void) sysprm_set_session_parameter_value (PRM_SUB_CLIENT_SESSION_PARAM (prm->id), value);
 
-      /* Set the cached parsed session timezone region of this thread */
+      /* Set the cached parsed session timezone region of the sub-client of this thread */
       if (prm->id == PRM_ID_TIMEZONE
-	  && tz_str_to_region (value.str, strlen (value.str), tz_get_client_tz_region_session ()) != NO_ERROR)
+	  && tz_str_to_region (value.str, strlen (value.str), tz_get_sub_client_tz_region_session ()) != NO_ERROR)
 	{
 	  return PRM_ERR_BAD_PARAM;
 	}
@@ -10352,10 +10589,26 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
 
   if (set_flag)
     {
-      PRM_SET_BIT (PRM_SET, prm->dynamic_flag);
-      /* Indicate that the default value was not used */
-      PRM_CLEAR_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
+      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value.bi == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	{
+	  PRM_CLEAR_BIT (PRM_SET, prm->dynamic_flag);
+	  PRM_SET_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
+	}
+      else
+	{
+	  PRM_SET_BIT (PRM_SET, prm->dynamic_flag);
+	  /* Indicate that the default value was not used */
+	  PRM_CLEAR_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
+	}
     }
+
+#if !defined (CS_MODE)
+  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
+      || prm->id == PRM_ID_WORK_MEMORY_POLICY)
+    {
+      workmem_refresh_config ();
+    }
+#endif /* !CS_MODE */
 
   return PRM_ERR_NO_ERROR;
 }
@@ -10570,6 +10823,14 @@ prm_set_default_internal (SYSPRM_PARAM * prm)
     {
       PRM_CLEAR_BIT (PRM_DIFFERENT, prm->dynamic_flag);
     }
+
+#if !defined (CS_MODE)
+  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
+      || prm->id == PRM_ID_WORK_MEMORY_POLICY)
+    {
+      workmem_refresh_config ();
+    }
+#endif /* !CS_MODE */
 
   return true;
 }
@@ -10929,12 +11190,16 @@ prm_tune_parameters (void)
   SYSPRM_PARAM *call_stack_dump_activation_prm;
   SYSPRM_PARAM *test_mode_prm;
   SYSPRM_PARAM *tz_leap_second_support_prm;
+#if defined (WINDOWS)
+  SYSPRM_PARAM *log_commit_batching_prm;
+#endif /* WINDOWS */
 #if defined (SERVER_MODE)
   SYSPRM_PARAM *max_request_worker_prm;
   SYSPRM_PARAM *max_request_concurrency_prm;
   SYSPRM_PARAM *max_parallel_workers_prm;
   SYSPRM_PARAM *parallelism_prm;
   SYSPRM_PARAM *max_connection_workers_prm;
+  size_t request_concurrency, request_worker;
   int system_cpu_count;
   int client_limit;
   int max_value;
@@ -11003,16 +11268,24 @@ prm_tune_parameters (void)
 	  sprintf (newval, "%d", std::max (system_cpu_count, max_value));
 	  (void) prm_set (max_request_concurrency_prm, newval, false);
 	}
-      /* max_request_worker is an absolute lazy hard cap. keep its default at CSS_MAX_CLIENT_COUNT. the worker pool */
-      /* approaches it with bounded pool-wide growth and reserves a small portion for blocking continuations. */
-      if (PRM_GET_INT (max_request_worker_prm->value) < PRM_GET_INT (max_request_concurrency_prm->value))
+      /* the request worker pool gives each core a share of max_request_concurrency, and a core needs at least one */
+      /* slot. apply the rule of the concurrency slot daemon at run time: raise both values to the core count, and */
+      /* keep max_request_worker at least max_request_concurrency. max_request_worker is an absolute lazy hard cap. */
+      /* keep its default at CSS_MAX_CLIENT_COUNT. the worker pool approaches it with bounded pool-wide growth and */
+      /* reserves small portions for blocking continuations and for lock owners. */
+      request_concurrency = (size_t) PRM_GET_INT (max_request_concurrency_prm->value);
+      request_worker = (size_t) PRM_GET_INT (max_request_worker_prm->value);
+      cubthread::tune_request_parameters ((size_t) system_cpu_count, CSS_MAX_CLIENT_COUNT, request_concurrency,
+					  request_worker);
+      if (request_concurrency != (size_t) PRM_GET_INT (max_request_concurrency_prm->value))
 	{
-	  sprintf (newval, "%d", PRM_GET_INT (max_request_concurrency_prm->value));
-	  if (prm_set (max_request_worker_prm, newval, false) != PRM_ERR_NO_ERROR)
-	    {
-	      sprintf (newval, "%d", system_cpu_count);
-	      (void) prm_set (max_request_worker_prm, newval, false);
-	    }
+	  sprintf (newval, "%d", (int) request_concurrency);
+	  (void) prm_set (max_request_concurrency_prm, newval, false);
+	}
+      if (request_worker != (size_t) PRM_GET_INT (max_request_worker_prm->value))
+	{
+	  sprintf (newval, "%d", (int) request_worker);
+	  (void) prm_set (max_request_worker_prm, newval, false);
 	}
 
       /* connection worker */
@@ -11207,6 +11480,15 @@ prm_tune_parameters (void)
       tz_leap_second_support_prm->static_flag |= PRM_FOR_QRY_STRING;
     }
 
+#if defined (WINDOWS)
+  /* the commit batching window is not built on Windows (log_commit_batch.hpp) */
+  log_commit_batching_prm = GET_PRM (PRM_ID_LOG_COMMIT_BATCHING);
+  if (PRM_DEFAULT_VAL_USED (log_commit_batching_prm))
+    {
+      (void) prm_set (log_commit_batching_prm, "no", false);
+    }
+#endif /* WINDOWS */
+
   return;
 }
 #else /* SA_MODE || SERVER_MODE */
@@ -11326,6 +11608,13 @@ int
 prm_get_master_port_id (void)
 {
   return prm_get_integer_value (PRM_ID_TCP_PORT_ID);
+}
+
+bool
+prm_is_default_val_used (PARAM_ID prm_id)
+{
+  assert (prm_id <= PRM_LAST_ID);
+  return PRM_DEFAULT_VAL_USED (GET_PRM (prm_id)) != 0;
 }
 
 bool
@@ -12190,11 +12479,11 @@ sysprm_set_sub_client_session_parameters (const SESSION_PARAM * session_params)
   sysprm_free_sub_client_session_parameters ();
   sysprm_Sub_client_session_params = params;
 
-  /* Set the cached parsed session timezone region of this thread */
+  /* Set the cached parsed session timezone region of the sub-client of this thread */
   timezone = prm_get_string_value (PRM_ID_TIMEZONE);
   if (timezone != NULL)
     {
-      (void) tz_str_to_region (timezone, strlen (timezone), tz_get_client_tz_region_session ());
+      (void) tz_str_to_region (timezone, strlen (timezone), tz_get_sub_client_tz_region_session ());
     }
 
   return NO_ERROR;
@@ -12209,6 +12498,7 @@ void
 sysprm_free_sub_client_session_parameters (void)
 {
   sysprm_free_session_parameters (&sysprm_Sub_client_session_params);
+  tz_reset_sub_client_tz_region_session ();
 }
 #endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 
@@ -13175,6 +13465,51 @@ sysprm_print_assign_values (SYSPRM_ASSIGN_VALUE * prm_values, char *buffer, int 
 }
 
 #if !defined (SERVER_MODE)
+/*
+ * sysprm_is_in_qry_string () - is the parameter, with the value it has now, a part of the query string?
+ *
+ * return : true when the string names the parameter with its current value
+ * prm_id (in) : a parameter flagged PRM_FOR_QRY_STRING
+ * qry_string (in) : a query string made with sysprm_print_parameters_for_qry_string () (an XASL cache key text)
+ *
+ * NOTE: A statement keeps the key text it was prepared with.  A parameter changed in the session since then is not in
+ *	 that text, and a caller that acts on the parameter for such a statement would act on a cache entry of
+ *	 the sessions that never changed it (CBRD-28659).
+ */
+bool
+sysprm_is_in_qry_string (PARAM_ID prm_id, const char *qry_string)
+{
+  char buf[LINE_MAX];
+  const char *params, *found;
+  int n;
+
+  if (qry_string == NULL || !PRM_IS_FOR_QRY_STRING (GET_PRM (prm_id)))
+    {
+      return false;
+    }
+  /* the parameters follow the last '?' of the text, each as "<id>=<value>;" */
+  params = strrchr (qry_string, '?');
+  if (params == NULL)
+    {
+      return false;
+    }
+  n = prm_print (GET_PRM (prm_id), buf, LINE_MAX - 2, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
+  if (n <= 0)
+    {
+      return false;
+    }
+  buf[n] = ';';
+  buf[n + 1] = '\0';
+  for (found = strstr (params, buf); found != NULL; found = strstr (found + 1, buf))
+    {
+      if (found[-1] == '?' || found[-1] == ';')
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
 /*
  * sysprm_print_parameters_for_qry_string () - print parameters for query
  *					       string

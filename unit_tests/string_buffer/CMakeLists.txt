@@ -16,3 +16,6 @@ set(SRC
 
 add_executable(test_string_buffer ${SRC})
 #install(TARGETS StrBuf_test DESTINATION "${CMAKE_CURRENT_SOURCE_DIR}/inst/")
+
+add_test(NAME test_string_buffer COMMAND test_string_buffer)
+set_tests_properties(test_string_buffer PROPERTIES TIMEOUT 60)

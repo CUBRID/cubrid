@@ -95,6 +95,7 @@
 
 /* Creation and deletion */
 extern MOP obj_create (MOP classop);
+extern MOP obj_create_without_defaults (MOP classop);
 extern MOP obj_create_by_name (const char *name);
 extern MOP obj_copy (MOP op);
 extern int obj_delete (MOP op);
@@ -155,6 +156,7 @@ extern MOP obj_desc_find_unique (MOP op, SM_DESCRIPTOR * desc, DB_VALUE * value,
 
 /* called by Workspace */
 extern void obj_free_memory (SM_CLASS * class_, MOBJ obj);
+extern void obj_detach_memory (SM_CLASS * class_, MOBJ obj);
 
 /* attribute locator for set handler */
 extern int obj_locate_attribute (MOP op, int attid, int for_write, char **memp, SM_ATTRIBUTE ** attp);
@@ -169,6 +171,8 @@ extern MOP obj_find_primary_key (MOP op, const DB_VALUE ** values, int size, AU_
 
 extern MOP obj_find_multi_attr_catalog (MOP op, int size, const char *attr_names[], const DB_VALUE * values[]);
 extern MOP obj_find_multi_attr_for_update (MOP op, int size, const char *attr_names[], const DB_VALUE * values[]);
+extern int obj_count_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VALUE * values[], int n_keys,
+				   int *n_found);
 extern MOP obj_find_multi_attr (MOP op, int size, const char *attr_names[], const DB_VALUE * values[],
 				AU_FETCHMODE fetchmode);
 extern MOP obj_find_multi_desc (MOP op, int size, const SM_DESCRIPTOR * desc[], const DB_VALUE * values[],

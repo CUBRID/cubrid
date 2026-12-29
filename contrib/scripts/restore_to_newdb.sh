@@ -277,7 +277,7 @@ function copy_and_modify_databases_txt() {
 function modify_databases_txt() {
     local file_path="$newdb_path/databases.txt"
     local temp_file=$(mktemp)
-    local lob_base_path="${newdb_path}/lob"
+    local lob_base_path="${newdb_path}/lobfile"
     local asis_dbname=$asis_dbname
 
     while IFS= read -r line; do

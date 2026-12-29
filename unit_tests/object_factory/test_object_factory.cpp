@@ -17,6 +17,8 @@
  */
 
 #include "test_object_factory.hpp"
+#include "test_debug.hpp"
+
 #include <cassert>
 #include <iostream>
 
@@ -43,7 +45,7 @@ namespace test_object_factory
     if (dynamic_cast <lion *> (a1) == NULL)
       {
 	res = -1;
-	assert (false);
+	test_common::custom_assert (false);
       }
     std::cout << " a1 height : " << a1->get_height () << std::endl;
 
@@ -51,7 +53,7 @@ namespace test_object_factory
     if (dynamic_cast <beetle *> (a2) == NULL)
       {
 	res = -1;
-	assert (false);
+	test_common::custom_assert (false);
       }
     std::cout << " a2 height : " << a2->get_height () << std::endl;
 
@@ -59,7 +61,7 @@ namespace test_object_factory
     if (dynamic_cast <hawk *> (a3) == NULL)
       {
 	res = -1;
-	assert (false);
+	test_common::custom_assert (false);
       }
     std::cout << " a3 height : " << a3->get_height () << std::endl;
 

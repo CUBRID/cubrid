@@ -54,6 +54,9 @@
 #include "system_parameter.h"
 #include "object_representation.h"
 #include "host_lookup.h"
+#if !defined (WINDOWS)
+#include "tcp.h"
+#endif /* !WINDOWS */
 
 #if defined (CS_MODE)
 #include "network_interface_cl.h"
@@ -232,19 +235,20 @@ pl_get_socket_file_path (const char *db_name)
 
   if (need_init)
     {
-      const size_t DIR_PATH_MAX = 128;	/* Guaranteed not to exceed 108 characters, see envvar_check_environment() */
-      char dir_path[DIR_PATH_MAX] = { 0 };
+      /* the path may be longer than a unix domain socket allows. see css_check_unix_socket_path () */
+      size_t dir_len;
       const char *cubrid_tmp = envvar_get ("TMP");
       if (cubrid_tmp == NULL || cubrid_tmp[0] == '\0')
 	{
-	  envvar_vardir_file (dir_path, DIR_PATH_MAX, "CUBRID_SOCK/");
+	  envvar_vardir_file (path, PATH_MAX, "CUBRID_SOCK/");
 	}
       else
 	{
-	  snprintf (dir_path, DIR_PATH_MAX, "%s/", cubrid_tmp);
+	  snprintf (path, PATH_MAX, "%s/", cubrid_tmp);
 	}
 
-      snprintf (path, PATH_MAX, "%s%s%s%s", dir_path, "sp_", db_name, ".sock");
+      dir_len = strlen (path);
+      snprintf (path + dir_len, PATH_MAX - dir_len, "sp_%s.sock", db_name);
       need_init = false;
     }
 
@@ -257,22 +261,31 @@ pl_connect_server_uds (const char *db_name, SOCKET & out)
 {
   struct sockaddr_un sock_addr;
   SOCKET sockfd = INVALID_SOCKET;
+  const char *path = pl_get_socket_file_path (db_name);
+
+  out = INVALID_SOCKET;
+
+  int error = css_check_unix_socket_path (path);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   sockfd = socket (AF_UNIX, SOCK_STREAM, 0);
   if (IS_INVALID_SOCKET (sockfd))
     {
-      out = INVALID_SOCKET;
+      return ER_SP_CANNOT_CONNECT_PL_SERVER;
     }
 
   int slen = sizeof (sock_addr);
   memset (&sock_addr, 0, slen);
   sock_addr.sun_family = AF_UNIX;
-  snprintf (sock_addr.sun_path, sizeof (sock_addr.sun_path), "%s", pl_get_socket_file_path (db_name));
+  snprintf (sock_addr.sun_path, sizeof (sock_addr.sun_path), "%s", path);
 
   int success = connect (sockfd, (struct sockaddr *) &sock_addr, slen);
   if (success < 0)
     {
-      out = INVALID_SOCKET;
+      pl_disconnect_server (sockfd);
       return ER_SP_CANNOT_CONNECT_PL_SERVER;
     }
 
@@ -327,6 +340,7 @@ pl_connect_server_tcp (int server_port, SOCKET & out)
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_TCP_HOST_NAME_ERROR, 2, server_host,
 			       HOSTS_FILE);
 	  out = INVALID_SOCKET;
+	  return ER_SP_CANNOT_CONNECT_PL_SERVER;
 	}
       memcpy ((void *) &tcp_srv_addr.sin_addr, (void *) hp->h_addr, hp->h_length);
     }
@@ -348,6 +362,7 @@ pl_connect_server_tcp (int server_port, SOCKET & out)
   success = connect (sockfd, saddr, slen);
   if (success < 0)
     {
+      pl_disconnect_server (sockfd);
       out = INVALID_SOCKET;
       return ER_SP_CANNOT_CONNECT_PL_SERVER;
     }

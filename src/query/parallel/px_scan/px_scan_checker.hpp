@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -24,6 +23,7 @@
 #define _PX_SCAN_CHECKER_HPP_
 #include "xasl.h"
 
-extern "C" int scan_check_parallel_scan_possible (XASL_NODE *xasl);
+extern "C" int scan_check_parallel_scan_possible (XASL_NODE *xasl, bool is_statement);
+extern "C" bool scan_is_ordered_list_source (XASL_NODE *xasl);
 
 #endif /*_PX_SCAN_CHECKER_HPP_ */

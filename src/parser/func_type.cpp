@@ -27,6 +27,7 @@
 #include "parse_tree.h"
 #include "parser.h"
 #include "parser_message.h"
+#include "eval_prop_def.h"
 
 #include <algorithm>
 
@@ -193,8 +194,8 @@ func_all_signatures sig_of_lead_lag =
 
 func_all_signatures sig_of_elt =
 {
-  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_DISCRETE_NUMBER}, {PT_TYPE_VARCHAR}}, //get_current_result() expects args to be VCHAR, not just equivalent
-  {PT_TYPE_NULL, {PT_GENERIC_TYPE_DISCRETE_NUMBER}, {}},
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_DISCRETE_NUMBER}, {PT_TYPE_VARCHAR}, {PT_VOLATILITY_IMMUTABLE, PT_SI_NONE, PT_DEFAULT_ALLOWED}}, //get_current_result() expects args to be VCHAR, not just equivalent
+  {PT_TYPE_NULL, {PT_GENERIC_TYPE_DISCRETE_NUMBER}, {}, {PT_VOLATILITY_IMMUTABLE, PT_SI_NONE, PT_DEFAULT_ALLOWED}},
 };
 
 func_all_signatures sig_of_insert_substring =
@@ -357,10 +358,11 @@ func_all_signatures sig_of_regexp_like =
 func_all_signatures sig_of_regexp_replace =
 {
 // all signatures: src, pattern, replacement [,position [,occurrence [, match_type]]] -> STRING
-  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING}, {}},
-  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_TYPE_INTEGER}, {}},
-  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_TYPE_INTEGER, PT_TYPE_INTEGER}, {}},
-  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_TYPE_INTEGER, PT_TYPE_INTEGER, PT_GENERIC_TYPE_STRING}, {}},
+// STABLE: the match follows the collation of its arguments
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING}, {}, {PT_VOLATILITY_STABLE, PT_SI_NONE, PT_DEFAULT_ALLOWED}},
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_TYPE_INTEGER}, {}, {PT_VOLATILITY_STABLE, PT_SI_NONE, PT_DEFAULT_ALLOWED}},
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_TYPE_INTEGER, PT_TYPE_INTEGER}, {}, {PT_VOLATILITY_STABLE, PT_SI_NONE, PT_DEFAULT_ALLOWED}},
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_TYPE_INTEGER, PT_TYPE_INTEGER, PT_GENERIC_TYPE_STRING}, {}, {PT_VOLATILITY_STABLE, PT_SI_NONE, PT_DEFAULT_ALLOWED}},
 };
 
 func_all_signatures sig_of_regexp_substr =
@@ -515,6 +517,111 @@ get_signatures (FUNC_CODE ft)
       assert (false);
       return nullptr;
     }
+}
+
+/*
+ * func_shared_prop () - an evaluation property all the signatures of a function share
+ *   return: the value, or the unset value (0) if the signatures differ or the function has none
+ *   fcode(in): function code
+ *   field(in): the property
+ */
+template <typename T>
+static T
+func_shared_prop (FUNC_CODE fcode, T PT_EVAL_PROP::*field)
+{
+  func_all_signatures *sigs = get_signatures (fcode);
+
+  if (sigs == NULL || sigs->empty ())
+    {
+      return T {};
+    }
+  for (const func_signature &sig : *sigs)
+    {
+      if (sig.prop.*field != (*sigs)[0].prop.*field)
+	{
+	  return T {};
+	}
+    }
+  return (*sigs)[0].prop.*field;
+}
+
+/*
+ * pt_get_func_volatility () - volatility declared for a function
+ *   return: the volatility all the signatures of the function share, PT_VOLATILITY_UNSET if they differ or the
+ *	     function is unclassified
+ *   fcode(in): function code
+ *
+ * For a function typed outside signature matching, whose node cannot take the volatility of a matched signature.
+ */
+PT_VOLATILITY
+pt_get_func_volatility (FUNC_CODE fcode)
+{
+  return func_shared_prop (fcode, &PT_EVAL_PROP::volatility);
+}
+
+/*
+ * pt_get_func_allow_default () - whether a function may appear in a column DEFAULT
+ *   return: the allow_default all the signatures of the function share, UNSET if they differ or the function has
+ *	     no signature
+ *   fcode(in): function code
+ */
+PT_ALLOW_DEFAULT
+pt_get_func_allow_default (FUNC_CODE fcode)
+{
+  return func_shared_prop (fcode, &PT_EVAL_PROP::allow_default);
+}
+
+/*
+ * pt_eval_prop_func_allow_default () - the allow_default of a function, for the completeness gate
+ *   return: PT_ALLOW_DEFAULT
+ *   fcode(in): a FUNC_CODE
+ */
+extern "C" int
+pt_eval_prop_func_allow_default (int fcode)
+{
+  return (int) pt_get_func_allow_default ((FUNC_CODE) fcode);
+}
+
+/*
+ * pt_eval_prop_self_check_funcs () - completeness gate over the functions
+ *   return: number of violations (0: the classification is consistent)
+ *
+ * The rules of pt_eval_prop_self_check_ops for every function with signatures, and one more: a function allowed
+ * in a DEFAULT is one the client can evaluate (pt_is_expr_wrapped_fcode), or admission would accept a DEFAULT the
+ * client path cannot run.
+ */
+extern "C" int
+pt_eval_prop_self_check_funcs (void)
+{
+  int violations = 0;
+
+  for (int code = PT_MIN; code < PT_LAST_FUNC_CODE; code++)
+    {
+      FUNC_CODE fcode = (FUNC_CODE) code;
+      const func_all_signatures *sigs = get_signatures (fcode);
+
+      if (sigs == nullptr || sigs->empty ())
+	{
+	  continue;
+	}
+
+      const PT_ALLOW_DEFAULT allow = (*sigs)[0].prop.allow_default;
+      int i = 0;
+
+      for (const func_signature &sig : *sigs)
+	{
+	  violations += pt_eval_prop_check_overload (&sig.prop, allow, "function", code, "signature", i++);
+	}
+
+      if (allow == PT_DEFAULT_ALLOWED && !pt_is_expr_wrapped_fcode (fcode))
+	{
+	  violations++;
+	  fprintf (stderr, "eval-prop gate: function %d is allowed in a DEFAULT but the client cannot evaluate it\n",
+		   code);
+	}
+    }
+
+  return violations;
 }
 
 void
@@ -706,6 +813,7 @@ namespace func_type
 	return false;
 
       case PT_GENERIC_TYPE_LOB:
+      case PT_GENERIC_TYPE_LOBFILE:
 	// todo -
 	return false;
 
@@ -800,7 +908,11 @@ namespace func_type
 	    return m_node;
 	  }
 	const func_signature *func_sig = get_signature (*func_sigs);
-	if (func_sig == NULL || !apply_signature (*func_sig))
+	if (func_sig != NULL && !check_lob_args ())
+	  {
+	    m_node->type_enum = PT_TYPE_NA;
+	  }
+	else if (func_sig == NULL || !apply_signature (*func_sig))
 	  {
 	    m_node->type_enum = PT_TYPE_NA;
 	    // reserve previous error
@@ -813,6 +925,9 @@ namespace func_type
 	else
 	  {
 	    set_return_type (*func_sig);
+	    // the node behaves as the signature matched for its argument types
+	    m_node->info.function.expr_volatility = func_sig->prop.volatility;
+	    m_node->info.function.expr_si_requirement = func_sig->prop.si_requirement;
 	  }
       }
     else
@@ -833,8 +948,77 @@ namespace func_type
       case F_CLASS_OF: //move it to the beginning of pt_eval_function_type() ... not without complicating the code
 	m_node->type_enum = (arg_list) ? arg_list->type_enum : PT_TYPE_NONE;
 	return false; //no need to continue with generic code
+      case PT_GROUP_CONCAT:
+      {
+	PT_NODE *arg1 = m_node->info.function.arg_list;
+	PT_NODE *arg2 = arg1 != NULL ? arg1->next : NULL;
+	if (arg1 != NULL && arg2 != NULL
+	    && (PT_IS_LOB_FAMILY_TYPE (arg1->type_enum) || PT_IS_LOB_FAMILY_TYPE (arg2->type_enum)))
+	  {
+	    pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON,
+			  fcode_get_lowercase_name (PT_GROUP_CONCAT), pt_show_type_enum (arg1->type_enum),
+			  pt_show_type_enum (arg2->type_enum));
+	    m_node->type_enum = PT_TYPE_VARCHAR;
+	    return false;
+	  }
+	break;
+      }
+      case PT_COUNT:
+	/* COUNT (DISTINCT) on a CLOB/BLOB is refused as SELECT DISTINCT is; a BFILE/CFILE is counted as before */
+	if (m_node->info.function.all_or_distinct == PT_DISTINCT && arg_list != NULL
+	    && PT_IS_LOB_TYPE (arg_list->type_enum))
+	  {
+	    pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_1, "DISTINCT",
+			  pt_show_type_enum (arg_list->type_enum));
+	    m_node->type_enum = PT_TYPE_BIGINT;
+	    return false;
+	  }
+	break;
+      case F_SET:
+      case F_MULTISET:
+      case F_SEQUENCE:
+      case F_TABLE_SET:
+      case F_TABLE_MULTISET:
+      case F_TABLE_SEQUENCE:
+	/* a BFILE/CFILE cannot be a collection element; a CLOB/BLOB can, as develop's LOB could */
+	for (PT_NODE *arg = arg_list; arg != NULL; arg = arg->next)
+	  {
+	    if (PT_IS_LOBFILE_TYPE (arg->type_enum))
+	      {
+		pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_FUNC_NOT_DEFINED_ON,
+			      fcode_get_lowercase_name (m_node->info.function.function_type),
+			      pt_show_type_enum (arg->type_enum));
+		m_node->type_enum = PT_TYPE_NONE;
+		return false;
+	      }
+	  }
+	break;
       default:
 	;
+      }
+    return true;
+  }
+
+  /* a BFILE/CFILE converts only explicitly: refuse an argument the signature would cast. A CLOB/BLOB takes the CAST,
+   * as develop's LOB did */
+  bool
+  Node::check_lob_args ()
+  {
+    size_t arg_pos = 0;
+    for (parser_node *arg = m_node->info.function.arg_list; arg != NULL; arg = arg->next, ++arg_pos)
+      {
+	if (arg_pos >= m_best_signature.m_args_resolve.size ())
+	  {
+	    break;
+	  }
+	PT_TYPE_ENUM to_type = m_best_signature.m_args_resolve[arg_pos].m_type;
+	if (PT_IS_LOBFILE_TYPE (arg->type_enum) && to_type != arg->type_enum && !PT_IS_LOB_FAMILY_TYPE (to_type))
+	  {
+	    pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_FUNC_NOT_DEFINED_ON,
+			  fcode_get_lowercase_name (m_node->info.function.function_type),
+			  pt_show_type_enum (arg->type_enum));
+	    return false;
+	  }
       }
     return true;
   }
@@ -1594,6 +1778,13 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
 	  break;
 	}
 
+      if (PT_IS_LOB_FAMILY_TYPE (arg_type) || PT_IS_LOB_FAMILY_TYPE (sep_type))
+	{
+	  PT_ERRORmf3 (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON,
+		       fcode_get_lowercase_name (fcode), pt_show_type_enum (arg_type), pt_show_type_enum (sep_type));
+	  break;
+	}
+
       if ((arg_type == PT_TYPE_BIT || arg_type == PT_TYPE_VARBIT) && sep_type != PT_TYPE_BIT
 	  && sep_type != PT_TYPE_VARBIT && sep_type != PT_TYPE_NONE)
 	{
@@ -1683,8 +1874,8 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
 	    }
 	}
 
-      /* look for unsupported argument types in the list */
-      for (int i = 0; i < DIM (has_arg_type); i++)
+      /* look for unsupported argument types in the list; stop once bad_types is full */
+      for (int i = 0; i < DIM (has_arg_type) && num_bad < DIM (bad_types); i++)
 	{
 	  if (has_arg_type[i] == false)
 	    {
@@ -1738,11 +1929,6 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
 	      if (k == num_bad)
 		{
 		  bad_types[num_bad++] = (PT_TYPE_ENUM) (PT_TYPE_MIN + i);
-
-		  if (num_bad == DIM (bad_types))
-		    {
-		      break;
-		    }
 		}
 	    }
 	    } // switch()
@@ -2224,6 +2410,12 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
 	default:
 	  /* otherwise, f(x) has same type as x */
 	  node->type_enum = arg_type;
+	  /* CBRD-27976: a node made with its data type, as the CLASS_OF column of the SELECT that UPDATE and DELETE
+	   * build at each compilation (pt_spec_to_oid_attr ()), gets that of x instead */
+	  if (node->data_type != NULL)
+	    {
+	      parser_free_tree (parser, node->data_type);
+	    }
 	  node->data_type = parser_copy_tree_list (parser, arg_list->data_type);
 	  break;
 	}
@@ -2783,6 +2975,13 @@ pt_get_equivalent_type (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM arg_type)
 
     case PT_GENERIC_TYPE_PRIMITIVE:
       if (PT_IS_PRIMITIVE_TYPE (arg_type))
+	{
+	  return arg_type;
+	}
+      break;
+
+    case PT_GENERIC_TYPE_LOBFILE:
+      if (PT_IS_LOBFILE_TYPE (arg_type))
 	{
 	  return arg_type;
 	}

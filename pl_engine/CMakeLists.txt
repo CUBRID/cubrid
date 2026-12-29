@@ -80,11 +80,11 @@ endif(UNIX)
 add_custom_target(pl_unittest)
 if(UNIX)
 add_custom_command(TARGET pl_unittest
-  COMMAND ${GRADLE_EXECUTABLE} cleanTest test -p ${PL_ENGINE_SOURCE_DIR} -DbuildDir=${PL_ENGINE_BUILD_DIR} ${LOCAL_JDBC_PATH_COMMAND}
+  COMMAND ${GRADLE_EXECUTABLE} cleanTest test -p ${PL_ENGINE_SOURCE_DIR} -PbuildDir=${PL_ENGINE_BUILD_DIR} ${LOCAL_JDBC_PATH_COMMAND}
 )
 else(UNIX)
 add_custom_command(TARGET pl_unittest
-  COMMAND cmd.exe /C "set JAVA_HOME=${JAVA_HOME} && ${GRADLE_EXECUTABLE} cleanTest test -p ${PL_ENGINE_SOURCE_DIR} -DbuildDir=${PL_ENGINE_BUILD_DIR} ${LOCAL_JDBC_PATH_COMMAND}"
+  COMMAND cmd.exe /C "set JAVA_HOME=${JAVA_HOME} && ${GRADLE_EXECUTABLE} cleanTest test -p ${PL_ENGINE_SOURCE_DIR} -PbuildDir=${PL_ENGINE_BUILD_DIR} ${LOCAL_JDBC_PATH_COMMAND}"
 )
 endif(UNIX)
 add_dependencies(pl_unittest pl_build)

@@ -33,6 +33,8 @@
 
 #include "lock_free.h"
 
+#include <atomic>
+#include <chrono>
 #include <iostream>
 #include <sstream>
 
@@ -44,10 +46,14 @@ namespace test_thread
     return 1;
   });
 
+  static std::atomic<int> Dummy_exec_count { 0 };
+
   class dummy_exec : public cubthread::entry_task
   {
       void execute (cubthread::entry &context)
       {
+	++Dummy_exec_count;
+
 	std::stringstream ss;
 	ss << "entry_p: " << &context << std::endl;
 	test_common::sync_cout (ss.str ());
@@ -60,46 +66,77 @@ namespace test_thread
       }
   };
 
-  void
-  prepare (std::size_t max_threads)
+  // thread_create_worker_pool () and entry_task use the global manager, so set up the global one as the server boot
+  // does (boot_sr.c); REGISTER_DAEMON / REGISTER_WORKERPOOL above make room for this test's daemon and pool
+  int
+  prepare (void)
   {
-    lf_initialize_transaction_systems ((int) max_threads);
+    cubthread::entry *main_entry = NULL;
+
+    cubthread::initialize (main_entry);
+    return cubthread::initialize_thread_entries ();
   }
 
+  // same order as the server shutdown (boot_server_all_finalize, then cubthread::finalize)
   void
   end (void)
   {
+    cubthread::return_lock_free_transaction_entries ();
     lf_destroy_transaction_systems ();
+    cubthread::finalize ();
   }
 
-  void
-  run (std::size_t max_threads)
+  int
+  run (void)
   {
-    cubthread::manager thread_mgr;
+    cubthread::manager *thread_mgr = cubthread::get_manager ();
 
-    thread_mgr.init_entries (max_threads);
+    auto *dummy_pool = thread_create_worker_pool (1, 1, nullptr, thread_mgr->get_entry_manager ());
+    if (dummy_pool == nullptr)
+      {
+	std::cout << "  test_manager failed: thread_create_worker_pool () returned NULL" << std::endl;
+	return 1;
+      }
+    thread_mgr->destroy_worker_pool (dummy_pool);
 
-    auto *dummy_pool = thread_create_worker_pool (1, 1, nullptr, thread_mgr.get_entry_manager ());
-    thread_mgr.destroy_worker_pool (dummy_pool);
+    auto *daemon = thread_mgr->create_daemon (cubthread::looper (), new dummy_exec ());
+    if (daemon == nullptr)
+      {
+	std::cout << "  test_manager failed: create_daemon () returned NULL" << std::endl;
+	return 1;
+      }
 
-    auto *daemon = thread_mgr.create_daemon (cubthread::looper (), new dummy_exec ());
-    // give daemon a chance to loop
-    std::this_thread::sleep_for (std::chrono::duration<std::size_t> (1));
-    thread_mgr.destroy_daemon (daemon);
+    // wait for the daemon to execute its task; a loaded host can take a while to schedule it
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (30);
+    while (Dummy_exec_count.load () == 0 && std::chrono::steady_clock::now () < deadline)
+      {
+	std::this_thread::sleep_for (std::chrono::milliseconds (10));
+      }
+
+    thread_mgr->destroy_daemon (daemon);
+
+    if (Dummy_exec_count.load () == 0)
+      {
+	std::cout << "  test_manager failed: the daemon never executed its task" << std::endl;
+	return 1;
+      }
 
     std::cout << "  test_manager successful" << std::endl;
+    return 0;
   }
 
   int
   test_manager (void)
   {
-    const std::size_t MAX_THREADS = 16;
-
-    prepare (MAX_THREADS);
-    run (MAX_THREADS);
+    int error_code = prepare ();
+    if (error_code != NO_ERROR)
+      {
+	std::cout << "  test_manager failed: initialize_thread_entries () = " << error_code << std::endl;
+	return error_code;
+      }
+    error_code = run ();
     end ();
 
-    return 0;
+    return error_code;
   }
-
 } // namespace test_thread

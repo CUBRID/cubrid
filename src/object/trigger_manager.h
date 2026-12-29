@@ -345,6 +345,10 @@ extern void tr_abort (TR_STATE * state);
 
 extern int tr_has_user_trigger (bool * has_user_trigger);
 extern int tr_check_commit_triggers (DB_TRIGGER_TIME time);
+extern int tr_check_prepare_triggers (void);
+extern void tr_set_commit_triggers_prepared (void);
+extern bool tr_commit_triggers_have_run (void);
+extern void tr_forget_commit_triggers_ran (void);
 extern void tr_check_rollback_triggers (DB_TRIGGER_TIME time);
 extern void tr_check_partial_rollback_triggers (void);
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -385,6 +389,7 @@ extern TR_SCHEMA_CACHE *tr_copy_schema_cache (TR_SCHEMA_CACHE * cache, MOP filte
 extern int tr_merge_schema_cache (TR_SCHEMA_CACHE * destination, TR_SCHEMA_CACHE * source);
 extern int tr_empty_schema_cache (TR_SCHEMA_CACHE * cache);
 extern void tr_free_schema_cache (TR_SCHEMA_CACHE * cache);
+extern void tr_unlink_schema_cache (TR_SCHEMA_CACHE * cache);
 
 extern int tr_get_cache_objects (TR_SCHEMA_CACHE * cache, DB_OBJLIST ** list);
 extern int tr_validate_schema_cache (TR_SCHEMA_CACHE * cache, MOP class_mop);

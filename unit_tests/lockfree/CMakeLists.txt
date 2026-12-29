@@ -64,3 +64,11 @@ elseif(WIN32)
 else()
   message( SEND_ERROR "Lockfree unit testing is for unix/windows")
 endif ()
+
+# One test per functional mode of test_main.cpp; "all" also runs the hashmap performance test, and "hashmap
+# functional" is the long form of "hashmap short". The performance and adversarial modes stay manual.
+add_test(NAME test_lockfree_cqueue COMMAND test_lockfree cqueue)
+add_test(NAME test_lockfree_freelist COMMAND test_lockfree freelist)
+add_test(NAME test_lockfree_hashmap COMMAND test_lockfree hashmap short)
+set_tests_properties(test_lockfree_freelist PROPERTIES TIMEOUT 60)
+set_tests_properties(test_lockfree_cqueue test_lockfree_hashmap PROPERTIES TIMEOUT 300)

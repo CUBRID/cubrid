@@ -4363,7 +4363,7 @@ db_datetime_to_string (char *buf, int bufsize, DB_DATETIME * datetime)
 {
   int mon, day, year;
   int hour, minute, second, millisecond;
-  const char *ampm;
+  bool pm;
   int cnt = 0;
 
   if (buf == NULL || bufsize <= QSTR_DATETIME_LENGTH)
@@ -4372,14 +4372,40 @@ db_datetime_to_string (char *buf, int bufsize, DB_DATETIME * datetime)
     }
 
   db_datetime_decode (datetime, &mon, &day, &year, &hour, &minute, &second, &millisecond);
-  ampm = (hour >= 12) ? "PM" : "AM";
+  pm = (hour >= 12);
   hour = (hour % 12 == 0) ? 12 : (hour % 12);
 
-  cnt =
-    snprintf (buf, bufsize, "%02d:%02d:%02d.%03d %s %02d/%02d/%04d", hour, minute, second, millisecond, ampm, mon, day,
-	      year);
+  /* fill the digits by hand: snprintf () costs about 20 times as much, which a text unload of many DATETIME values
+   * pays for every value */
+  buf[cnt++] = hour / 10 + '0';
+  buf[cnt++] = hour % 10 + '0';
+  buf[cnt++] = ':';
+  buf[cnt++] = minute / 10 + '0';
+  buf[cnt++] = minute % 10 + '0';
+  buf[cnt++] = ':';
+  buf[cnt++] = second / 10 + '0';
+  buf[cnt++] = second % 10 + '0';
+  buf[cnt++] = '.';
+  buf[cnt++] = millisecond / 100 + '0';
+  buf[cnt++] = (millisecond / 10) % 10 + '0';
+  buf[cnt++] = millisecond % 10 + '0';
+  buf[cnt++] = ' ';
+  buf[cnt++] = pm ? 'P' : 'A';
+  buf[cnt++] = 'M';
+  buf[cnt++] = ' ';
+  buf[cnt++] = mon / 10 + '0';
+  buf[cnt++] = mon % 10 + '0';
+  buf[cnt++] = '/';
+  buf[cnt++] = day / 10 + '0';
+  buf[cnt++] = day % 10 + '0';
+  buf[cnt++] = '/';
+  buf[cnt++] = year / 1000 + '0';
+  buf[cnt++] = (year / 100) % 10 + '0';
+  buf[cnt++] = (year / 10) % 10 + '0';
+  buf[cnt++] = year % 10 + '0';
+  buf[cnt] = '\0';
 
-  return (cnt < 0 || cnt >= bufsize) ? 0 : cnt;
+  return cnt;
 }
 
 /*

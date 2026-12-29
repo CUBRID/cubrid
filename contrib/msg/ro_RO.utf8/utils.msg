@@ -327,14 +327,14 @@ opţiuni valide:\n\
       --server-name=HOST          numele HOST al serverului; implicit: numele de gazdă actual\n\
   -F, --file-path=CALE            CALE către directorul cu volumele bazei de date; implicit: directorul curent\n\
   -L, --log-path=CALE             CALE către directorul cu volumele de log; implicit: la fel ca file-path\n\
-  -B, --lob-base-path=CALE        CALE către directorul de bază al datelor LOB externe; implicit: <file-path>/lob\n\
+  -B, --lobfile-base-path=CALE    CALE către directorul de bază al datelor LOB externe; implicit: <file-path>/lobfile\n\
   -E, --extended-volume-path=CALE CALE către directorul volumelor extinse; implicit: aceeasi cale ca pentru\n\
                                   volumele bazei de date, sau calea dată în control-file\n\
   -i, --control-file=FISIER       copierea volumelor în mai multe locaţii specificate în fişierul\n\
                                   de control (control-file); implicit: absent\n\
   -r, --replace                   înlocuieşte o bază de date; implicit: nu se înlocuieşte\n\
   -d, --delete-source             şterge o bază de date sursă; implicit: nu se şterge\n\
-      --copy-lob-path             copiază, din baza de date sursă, calea către suportul de stocare extern pentru\n\
+      --copy-lobfile-path         copiază, din baza de date sursă, calea către suportul de stocare extern pentru\n\
                                   datele LOB. Nu poate fi utilizat cu opţiunea -B; implicit: nu se copiază\n
 
 
@@ -365,8 +365,8 @@ opţiuni valide:\n\
       --comment=COMENTARIU               COMENTARIU pentru baza de date; implicit: nul\n\
   -F, --file-path=CALE                   CALEA către directorul cu volumele bazei de date; implicit: directorul curent\n\
   -L, --log-path=CALE                    CALEA către directorul cu volumele de log; implicit: la fel ca file-path\n\
-  -B, --lob-base-path=CALE               CALEA către directorul de bază pentru datele LOB externe;\n\
-                                         implicit: <file-path>/lob\n\
+  -B, --lobfile-base-path=CALE           CALEA către directorul de bază pentru datele LOB externe;\n\
+                                         implicit: <file-path>/lobfile\n\
       --server-name=HOST                 numele de HOST al serverului; implicit: numele curent de host\n\
   -r, --replace                          înlocuieşte o bază de date existentă; implicit: nu se înlocuieşte\n\
       --more-volume-file=FISIER          un FIŞIER ce conţine specificaţii pentru crearea de volume\n\

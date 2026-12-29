@@ -24,8 +24,10 @@
 
 #include "error_manager.h"
 #include "log_impl.h"
+#include "log_prior_inflight.hpp"
 #include "perf_monitor.h"	/* pstat_Metadata, PSTAT_...*/
 #include "porting.h"
+#include "runtime_memory.h"
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
 
@@ -66,6 +68,8 @@ namespace cubthread
     // clear error messages
     context.get_error_context ().deregister_thread_local ();
 
+    assert (!context.m_pending_record_scratch.in_use);
+
     context.end_resource_tracks ();
 
     // todo: here we should do more operations to clear thread entry before being reused
@@ -76,6 +80,10 @@ namespace cubthread
     context.private_lru_index = -1;
     context.m_is_private_lru_enabled = false;
 #if defined (SERVER_MODE)
+    rtmem_heap_bind_account (context.private_heap_id, NULL);
+    rtmem_heap_trim_idle (context.private_heap_id);
+    log_prior_chunk_close (context.log_chunk);
+    log_prior_release_reserve (&context, false);
     context.m_status = entry::status::TS_FREE;
     context.resume_status = THREAD_RESUME_NONE;
     context.m_px_orig_thread_entry = NULL;
@@ -90,6 +98,7 @@ namespace cubthread
   entry_manager::recycle_context (entry &context)
   {
     er_clear ();    // clear errors
+    assert (!context.m_pending_record_scratch.in_use);
     context.end_resource_tracks ();
     std::memset (&context.event_stats, 0, sizeof (context.event_stats));  // clear even stats
     context.tran_index = NULL_TRAN_INDEX;    // clear transaction ID
@@ -98,6 +107,8 @@ namespace cubthread
     context.wait_msecs_override = LK_WAIT_NOT_OVERRIDDEN;
     context.private_lru_index = -1;
 #if defined (SERVER_MODE)
+    rtmem_heap_clear (context.private_heap_id);
+    rtmem_heap_bind_account (context.private_heap_id, NULL);
     context.resume_status = THREAD_RESUME_NONE;
     context.shutdown = false;
     context.m_px_orig_thread_entry = NULL;
@@ -112,6 +123,16 @@ namespace cubthread
     context._unload_cnt_parallel_process = NO_UNLOAD_PARALLEL_PROCESSIING;
 
     on_recycle (context);
+  }
+
+  void
+  entry_manager::trim_idle_context (entry &context)
+  {
+#if defined (SERVER_MODE)
+    rtmem_heap_trim_idle (context.private_heap_id);
+    log_prior_chunk_close (context.log_chunk);
+    log_prior_release_reserve (&context, false);
+#endif // SERVER_MODE
   }
 
   void

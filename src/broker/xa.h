@@ -28,23 +28,7 @@
 
 #ident "$Id$"
 
-/*
- * Transaction branch identification: XID and NULLXID:
- */
-#define XIDDATASIZE    128	/* size in bytes */
-#define MAXGTRIDSIZE	64	/* maximum size in bytes of gtrid */
-#define MAXBQUALSIZE	64	/* maximum size in bytes of bqual */
-typedef struct xid_t XID;
-struct xid_t
-{
-  long formatID;		/* format identifier */
-  long gtrid_length;		/* value not to exceed 64 */
-  long bqual_length;		/* value not to exceed 64 */
-  char data[XIDDATASIZE];
-};
-/*
- * A value of -1 in formatID means that the XID is null.
- */
+#include "xa_xid.h"
 
 /*
  * Declarations of functions by which RMs call TMs:

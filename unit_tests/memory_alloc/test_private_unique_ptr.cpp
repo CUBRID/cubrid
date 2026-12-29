@@ -17,6 +17,7 @@
  */
 
 /* own header */
+#include "test_debug.hpp"
 #include "test_private_unique_ptr.hpp"
 
 #include "test_memory_alloc_helper.hpp"
@@ -57,8 +58,8 @@ namespace test_memalloc
     char *a_after_swap = pa.get();
     char *b_after_swap = pb.get();
 
-    assert (strcmp (a_after_swap, "2") == 0);
-    assert (strcmp (b_after_swap, "1") == 0);
+    test_common::custom_assert (strcmp (a_after_swap, "2") == 0);
+    test_common::custom_assert (strcmp (b_after_swap, "1") == 0);
   }
 
   template<typename T>
@@ -95,10 +96,10 @@ namespace test_memalloc
     T *ptr_release = priv_uniq_ptr.release();
 
     // these 2 pointers should be the same
-    assert (ptr == ptr_release);
+    test_common::custom_assert (ptr == ptr_release);
 
     // after the release, the priv_uniq_ptr should not hold any reference
-    assert (priv_uniq_ptr.get() == nullptr);
+    test_common::custom_assert (priv_uniq_ptr.get() == nullptr);
 
     // priv_uniq_ptr doesn't do the deallocation any more
     // so we need to call it explicitly

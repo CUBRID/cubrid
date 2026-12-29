@@ -506,7 +506,7 @@ sm_define_view_index_key_spec (void)
 std::string
 sm_define_view_auth_spec (void)
 {
-  char stmt [4096];
+  char stmt [8192];
   char system_object_when_clauses [256];
 
   int n = au_make_system_object_when_clauses (system_object_when_clauses, sizeof (system_object_when_clauses));
@@ -553,6 +553,24 @@ sm_define_view_auth_spec (void)
         "SELECT "
 	  "[a].[grantor].[name] AS [grantor_name], "
 	  "[a].[grantee].[name] AS [grantee_name], "
+          "'PACKAGE' AS [object_type], "
+          "[p].[pkg_name] AS [object_name], "
+          "[p].[owner].[name] AS [owner_name], "
+          "[a].[auth_type] AS [auth_type], "
+          "CASE [a].[is_grantable] WHEN 0 THEN 'NO' ELSE 'YES' END AS [is_grantable], "
+          "[a].[created_time] AS [created_time], "
+          "[a].[updated_time] AS [updated_time] "
+        "FROM "
+          /* CT_CLASSAUTH_NAME, CT_PACKAGE_NAME */
+	  "[%s] AS [a], [%s] AS [p] "
+	"WHERE "
+          "[a].[object_of] = [p] "
+          "AND [a].[object_type] = 6 "
+          "AND " AUTH_CHECK_USER ("[p].[owner].[name], [a].[grantee].[name], [a].[grantor].[name]") " "
+   "UNION ALL "
+        "SELECT "
+	  "[a].[grantor].[name] AS [grantor_name], "
+	  "[a].[grantee].[name] AS [grantee_name], "
           /* au_make_system_object_when_clauses () */
           "CASE [a].[object_type] %s END AS [object_type], "
           "NULL AS [object_name], "
@@ -573,6 +591,9 @@ sm_define_view_auth_spec (void)
 
         CT_CLASSAUTH_NAME,
         CT_STORED_PROC_NAME,
+
+        CT_CLASSAUTH_NAME,
+        CT_PACKAGE_NAME,
 
         system_object_when_clauses,
         CT_CLASSAUTH_NAME
@@ -665,7 +686,7 @@ sm_define_view_stored_procedure_spec (void)
   int n = snprintf (stmt, sizeof(stmt),
 	"SELECT "
 	  "[sp].[sp_name] AS [sp_name], "
-          "[sp].[pkg_name] AS [pkg_name], "
+          "[sp].[pkg_of].[pkg_name] AS [pkg_name], "
 	  "CASE [sp].[sp_type] WHEN 1 THEN 'PROCEDURE' ELSE 'FUNCTION' END AS [sp_type], "
 	  "CASE [sp].[return_type] "
 	    "WHEN 0 THEN 'void' "
@@ -685,7 +706,7 @@ sm_define_view_stored_procedure_spec (void)
 	    "END AS [target], "
 	  "[sp].[owner].[name] AS [owner], "
           "CASE "
-	    "WHEN " AUTH_CHECK_USER ("[sp].[owner].[name]") " THEN [sp_code].[scode] "
+	    "WHEN " AUTH_CHECK_USER ("[sp].[owner].[name]") " THEN [sp].[code].[scode] "
 	    "ELSE NULL "
 	    "END AS [code], "
         "CASE [sp].[sql_data_access] "
@@ -701,15 +722,12 @@ sm_define_view_stored_procedure_spec (void)
 	"FROM "
 	  /* CT_STORED_PROC_NAME */
 	  "[%s] AS [sp] "
-	  /* CT_STORED_PROC_CODE_NAME */
-          "LEFT OUTER JOIN [%s] AS [sp_code] ON [sp].[target_class] = [sp_code].[name] "
         "WHERE "
           "[sp].[is_system_generated] = 0 "
-          "AND " AUTH_CHECK_PRIVILEGE ("[sp].[owner].[name]", "[sp]", "EXECUTE"),
+          "AND " AUTH_CHECK_STORED_PROC ("[sp].[owner].[name]", "[sp]", "[sp].[pkg_of]"),
 	CT_DATATYPE_NAME,
 	SP_DIRECTIVE_PARALLEL_ENABLE,
-	CT_STORED_PROC_NAME,
-        CT_STORED_PROC_CODE_NAME);
+	CT_STORED_PROC_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
 
@@ -719,14 +737,14 @@ sm_define_view_stored_procedure_spec (void)
 std::string
 sm_define_view_stored_procedure_args_spec (void)
 {
-  char stmt [2048];
+  char stmt [4096];
 
   // *INDENT-OFF*
   int n = snprintf (stmt, sizeof(stmt),
 	"SELECT "
 	  "[sp].[sp_of].[sp_name] AS [sp_name], "
 	  "[sp].[sp_of].[owner].[name] AS [sp_owner_name], "
-          "CAST ([sp].[sp_of].[pkg_name] AS VARCHAR(255)) AS [pkg_name], " /* string -> varchar(255) */
+          "[sp].[sp_of].[pkg_of].[pkg_name] AS [pkg_name], "
 	  "[sp].[index_of] AS [index_of], "
 	  "[sp].[arg_name] AS [arg_name], "
 	  "CASE [sp].[data_type] "
@@ -743,7 +761,7 @@ sm_define_view_stored_procedure_args_spec (void)
 	  "[%s] AS [sp] "
         "WHERE "
           "[sp].[is_system_generated] = 0 "
-          "AND " AUTH_CHECK_PRIVILEGE ("[sp].[sp_of].[owner].[name]", "[sp].[sp_of]", "EXECUTE") " "
+          "AND " AUTH_CHECK_STORED_PROC ("[sp].[sp_of].[owner].[name]", "[sp].[sp_of]", "[sp].[sp_of].[pkg_of]") " "
 	"ORDER BY " /* Is it possible to remove ORDER BY? */
 	  "[sp].[sp_of].[sp_name], "
 	  "[sp].[index_of]",
@@ -1062,9 +1080,9 @@ sm_define_view_sensitivity_label_spec (void)
   // *INDENT-OFF*
   int n = snprintf (stmt, sizeof(stmt),
 	"SELECT "
-	  "[c].[owner].[name] AS [owner_name], "
-	  "[c].[class_name] AS [class_name], "
-	  "[a].[attr_name] AS [attr_name], "
+	  "[l].[attr_of].[class_of].[owner].[name] AS [owner_name], "
+	  "[l].[attr_of].[class_of].[class_name] AS [class_name], "
+	  "[l].[attr_of].[attr_name] AS [attr_name], "
 	  "[l].[grade].[name] AS [grade], "
 	  "[l].[grade].[grade_level] AS [grade_level], "
 	  "[l].[info_type].[name] AS [info_type], "
@@ -1074,23 +1092,12 @@ sm_define_view_sensitivity_label_spec (void)
 	  "[l].[updated_time] AS [updated_time] "
 	"FROM "
 	  /* CT_SENSITIVITY_LABEL_NAME */
-	  "[%s] AS [l], "
-	  /* CT_CLASS_NAME */
-	  "[%s] AS [c], "
-	  /* CT_ATTRIBUTE_NAME */
-	  "[%s] AS [a] "
+	  "[%s] AS [l] "
 	"WHERE "
-	  "[l].[class_of] = [c].[class_of] "
-	  "AND [a].[class_of] = [c] "
-	  "AND [a].[attr_id] = [l].[attr_id] "
-	  "AND ("
-	    AUTH_CHECK_PRIVILEGE ("[c].[owner].[name]", "[c].[class_of]", "SELECT") " "
-	    /* DB_OBJECT_SENSITIVITY_LABEL */
-	    "OR " AUTH_CHECK_SYSTEM_OBJECT_PRIVILEGE ("%d", "SELECT")
-	  ")",
+	  AUTH_CHECK_PRIVILEGE ("[l].[attr_of].[class_of].[owner].[name]", "[l].[attr_of].[class_of].[class_of]", "SELECT") " "
+	  /* DB_OBJECT_SENSITIVITY_LABEL */
+	  "OR " AUTH_CHECK_SYSTEM_OBJECT_PRIVILEGE ("%d", "SELECT"),
 	CT_SENSITIVITY_LABEL_NAME,
-	CT_CLASS_NAME,
-	CT_ATTRIBUTE_NAME,
 	DB_OBJECT_SENSITIVITY_LABEL);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
@@ -1159,6 +1166,68 @@ sm_define_view_sensitivity_label_source_spec (void)
 	  /* CT_SENSITIVITY_LABEL_SOURCE_NAME */
 	  "[%s] AS [s]",
 	CT_SENSITIVITY_LABEL_SOURCE_NAME);
+  // *INDENT-ON*
+  assert (n > 0 && n < (int) sizeof (stmt));
+
+  return stmt;
+}
+
+std::string
+sm_define_view_package_spec (void)
+{
+  char stmt [4096];
+
+  // *INDENT-OFF*
+  int n = snprintf (stmt, sizeof(stmt),
+	"SELECT "
+	  "[p].[pkg_name] AS [pkg_name], "
+	  "[p].[owner].[name] AS [owner], "
+	  "[p].[procedure_count] AS [procedure_count], "
+	  "[p].[variable_count] AS [variable_count], "
+	  "[p].[exception_count] AS [exception_count], "
+	  "[p].[cursor_count] AS [cursor_count], "
+	  "[p].[record_type_count] AS [record_type_count], "
+	  "[p].[comment] AS [comment], "
+	  "[p].[created_time] AS [created_time], "
+	  "[p].[updated_time] AS [updated_time] "
+	"FROM "
+	  /* CT_PACKAGE_NAME */
+	  "[%s] AS [p] "
+	"WHERE "
+	  /* PKG_FLAGS_SYSTEM_GENERATED */
+	  "([p].[flags] & %d) = 0 "
+	  "AND " AUTH_CHECK_PRIVILEGE ("[p].[owner].[name]", "[p]", "EXECUTE"),
+	CT_PACKAGE_NAME,
+	PKG_FLAGS_SYSTEM_GENERATED);
+  // *INDENT-ON*
+  assert (n > 0 && n < (int) sizeof (stmt));
+
+  return stmt;
+}
+
+std::string
+sm_define_view_package_code_spec (void)
+{
+  char stmt [4096];
+
+  // *INDENT-OFF*
+  int n = snprintf (stmt, sizeof(stmt),
+	"SELECT "
+	  /* [c].[pkg_of] is NULL for a body created before its spec */
+	  "SUBSTRING_INDEX ([c].[pkg_unique_name], '.', -1) AS [pkg_name], "
+	  "[c].[owner].[name] AS [owner], "
+	  "[c].[scode_spec] AS [spec_code], "
+	  /* the spec is the interface for the users with EXECUTE, the body is only for the owner */
+	  "CASE "
+	    "WHEN " AUTH_CHECK_USER ("[c].[owner].[name]") " THEN [c].[scode_body] "
+	    "ELSE NULL "
+	    "END AS [body_code] "
+	"FROM "
+	  /* CT_PACKAGE_CODE_NAME */
+	  "[%s] AS [c] "
+	"WHERE "
+	  AUTH_CHECK_PRIVILEGE ("[c].[owner].[name]", "[c].[pkg_of]", "EXECUTE"),
+	CT_PACKAGE_CODE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
 

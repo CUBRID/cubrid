@@ -1,22 +1,43 @@
 # Replaces the unmaintained github.com/jitterbit/get-changed-files action.
 name: 'Get changed files'
-description: 'List added/modified files in the pull request via the GitHub compare API'
+description: 'For the pull_request event only: list the files the pull request adds, modifies or renames, as found in the checked-out merge commit'
 outputs:
   added_modified:
-    description: 'Space-separated list of added/modified file paths'
+    description: 'Space-separated list of file paths that exist in the checked-out merge commit (removed files are excluded)'
     value: ${{ steps.diff.outputs.added_modified }}
 runs:
   using: 'composite'
   steps:
     - id: diff
       shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
       run: |
-        base='${{ github.event.pull_request.base.sha }}'
-        head='${{ github.event.pull_request.head.sha }}'
-        # gh prints the error body to stdout on failure; guard so it can't become the file list.
-        files=$(gh api "repos/${{ github.repository }}/compare/${base}...${head}" \
-          --jq '[.files[] | select(.status == "added" or .status == "modified") | .filename] | join(" ")') || files=""
+        # On pull_request, actions/checkout checks out github.sha, the PR merge commit, whose
+        # first parent is the base branch tip. Diffing against that parent gives exactly the
+        # files of the checked-out tree, so the list cannot drift from the commit being checked
+        # (unlike the PR files API, which returns the PR's current files), and it has no file
+        # count limit (unlike the compare API, which returns at most 300 files).
+        # On other events (push, pull_request_target, ...) github.sha is not such a merge commit
+        # and the diff would list only part of the change, so the list is left empty instead.
+        sha='${{ github.sha }}'
+        files=""
+        # --diff-filter=d drops removed files. A renamed file shows up under its new path, and is
+        # checked like any other file: a rename may change the content or the extension
+        # (e.g. .c -> .cpp switches the style checker), so it must not bypass the checks.
+        #
+        # The default checkout is shallow (depth 1), so fetch the merge commit's parents unless
+        # they are already present. Never fetch into a full-history checkout: --depth there would
+        # make it shallow.
+        if [ "$(git rev-parse --is-shallow-repository)" = "true" ] \
+           && ! git cat-file -e "${sha}^2" 2>/dev/null \
+           && ! git fetch --no-tags --no-recurse-submodules --depth=2 origin "$sha"; then
+          echo "::warning::Could not fetch the parents of ${sha}; the file checks are skipped."
+        elif ! git cat-file -e "${sha}^2" 2>/dev/null; then
+          echo "::warning::${sha} is not a pull request merge commit (this action supports the pull_request event only); the file checks are skipped."
+        elif files=$(git -c core.quotePath=false diff --name-only --diff-filter=d "${sha}^1" "$sha"); then
+          files=$(printf '%s' "$files" | tr '\n' ' ')
+        else
+          echo "::warning::Could not list the changed files of ${sha}; the file checks are skipped."
+          files=""
+        fi
         echo "changed files: $files"
         echo "added_modified=$files" >> "$GITHUB_OUTPUT"

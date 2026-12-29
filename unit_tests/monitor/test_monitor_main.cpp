@@ -24,6 +24,7 @@
 #include <thread>
 #include <iostream>
 
+#include <atomic>
 #include <cassert>
 #include <cstring>
 
@@ -33,6 +34,12 @@ static void test_transaction (void);
 static void test_registration (void);
 static void test_collect (void);
 static void test_boot_mockup (void);
+
+// failed checks; main () fails the run when it is not zero (assert alone is compiled out of release builds)
+static std::atomic<int> Failed_checks { 0 };
+
+#define test_check(cond) \
+  do { if (!(cond)) { ++Failed_checks; std::cout << "FAILED: line " << __LINE__ << ": " #cond << std::endl; } } while (0)
 
 int
 main (int, char **)
@@ -44,7 +51,13 @@ main (int, char **)
   test_collect ();
   test_boot_mockup ();
 
+  if (Failed_checks != 0)
+    {
+      std::cout << "FAILED: " << Failed_checks << " check(s)" << std::endl;
+      return 1;
+    }
   std::cout << "test successful" << std::endl;
+  return 0;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -65,6 +78,7 @@ execute_multi_thread (std::size_t thread_count, Func &&func, Args &&... args)
     {
       thread_array[it].join ();
     }
+  delete [] thread_array;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -74,7 +88,7 @@ execute_multi_thread (std::size_t thread_count, Func &&func, Args &&... args)
 static void
 test_single_statistics_no_concurrency_amount (void)
 {
-#define check(value) do { statistic_value read; statcol.fetch (&read); assert (read == value); } while (0)
+#define check(value) do { statistic_value read; statcol.fetch (&read); test_check (read == value); } while (0)
   using namespace cubmonitor;
 
   // test accumulator
@@ -133,7 +147,7 @@ test_single_statistics_no_concurrency_double (void)
 #define check(value) do { statistic_value read; statcol.fetch (&read); \
                           floating_rep real; std::memcpy (&real, &read, sizeof (floating_rep)); \
                           floating_rep val = value; \
-                          assert (real >= val - 0.01 && real <= val + 0.01); } while (0)
+                          test_check (real >= val - 0.01 && real <= val + 0.01); } while (0)
   using namespace cubmonitor;
 
   // test accumulator
@@ -189,7 +203,7 @@ test_single_statistics_no_concurrency_double (void)
 static void
 test_single_statistics_no_concurrency_time (void)
 {
-#define check(value) do { statistic_value read; statcol.fetch (&read); assert (read == value); } while (0)
+#define check(value) do { statistic_value read; statcol.fetch (&read); test_check (read == value); } while (0)
   using namespace cubmonitor;
 
   // test accumulator
@@ -283,7 +297,7 @@ test_multithread_accumulation (void)
   amount_rep expected = THREAD_COUNT * 999 * 500;
   statistic_value fetched;
   statcol.fetch (&fetched);
-  assert (expected == fetched);
+  test_check (expected == fetched);
 
   std::cout << "test_multithread_accumulation passed" << std::endl;
 }
@@ -312,8 +326,8 @@ void
 test_transaction (void)
 {
 #define check_with_vals(global, tran) \
-  do { fetched = 0; acc.fetch (&fetched); assert (fetched == (global)); \
-       fetched = 0; acc.fetch (&fetched, FETCH_TRANSACTION_SHEET); assert (fetched == (tran)); } while (0)
+  do { fetched = 0; acc.fetch (&fetched); test_check (fetched == (global)); \
+       fetched = 0; acc.fetch (&fetched, FETCH_TRANSACTION_SHEET); test_check (fetched == (tran)); } while (0)
 #define check() check_with_vals (global_expected_value, sheet_expected_value)
 
   using namespace cubmonitor;
@@ -405,7 +419,7 @@ test_registration (void)
   my_monitor.register_statistics (tran_acc, names);
 
   // allocate a value buffer
-  assert (my_monitor.get_statistics_count () == 2);
+  test_check (my_monitor.get_statistics_count () == 2);
   statistic_value *statsp = my_monitor.allocate_statistics_buffer ();
 
   // lambda to reset local statistics before fetching again
@@ -431,12 +445,12 @@ test_registration (void)
   tran_acc.collect (2);
 
   my_monitor.fetch_global_statistics (statsp);
-  assert (statsp[0] == 1);
-  assert (statsp[1] == 2);
+  test_check (statsp[0] == 1);
+  test_check (statsp[1] == 2);
   reset_stats ();
   my_monitor.fetch_transaction_statistics (statsp);
-  assert (statsp[0] == 0);
-  assert (statsp[1] == 0);
+  test_check (statsp[0] == 0);
+  test_check (statsp[1] == 0);
 
   // start watcher
   transaction_sheet_manager::start_watch ();
@@ -445,12 +459,12 @@ test_registration (void)
   tran_acc.collect (3);
   reset_stats ();
   my_monitor.fetch_global_statistics (statsp);
-  assert (statsp[0] == 2);
-  assert (statsp[1] == 5);
+  test_check (statsp[0] == 2);
+  test_check (statsp[1] == 5);
   reset_stats ();
   my_monitor.fetch_transaction_statistics (statsp);
-  assert (statsp[0] == 0);
-  assert (statsp[1] == 3);
+  test_check (statsp[0] == 0);
+  test_check (statsp[1] == 3);
 
   // end watcher
   transaction_sheet_manager::end_watch ();
@@ -460,12 +474,12 @@ test_registration (void)
 
   reset_stats ();
   my_monitor.fetch_global_statistics (statsp);
-  assert (statsp[0] == 3);
-  assert (statsp[1] == 9);
+  test_check (statsp[0] == 3);
+  test_check (statsp[1] == 9);
   reset_stats ();
   my_monitor.fetch_transaction_statistics (statsp);
-  assert (statsp[0] == 0);
-  assert (statsp[1] == 0);
+  test_check (statsp[0] == 0);
+  test_check (statsp[1] == 0);
 
   delete [] statsp;
   cubthread::clear_thread_local_entry ();
@@ -499,10 +513,10 @@ test_counter_timer_max (void)
 
   // get statistics
   my_monitor.fetch_global_statistics (statsp);
-  assert (statsp[0] == 3);    // count
-  assert (statsp[1] == 12);   // total 12 microseconds
-  assert (statsp[2] == 5);    // max 5 microseconds
-  assert (statsp[3] == 4);    // average of 4 microseconds
+  test_check (statsp[0] == 3);    // count
+  test_check (statsp[1] == 12);   // total 12 microseconds
+  test_check (statsp[2] == 5);    // max 5 microseconds
+  test_check (statsp[3] == 4);    // average of 4 microseconds
 }
 
 void
@@ -664,8 +678,8 @@ test_boot_mockup (void)
   ostream_memsize (std::cout, global_monitor.get_registrations_memsize ());
   std::cout << std::endl;
 
-  delete amnt_acc_stats;
-  delete time_acc_stats;
-  delete peek_values;
-  delete ctm_stats;
+  delete [] amnt_acc_stats;
+  delete [] time_acc_stats;
+  delete [] peek_values;
+  delete [] ctm_stats;
 }
