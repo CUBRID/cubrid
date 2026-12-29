@@ -437,6 +437,11 @@ fileio_compensate_flush (THREAD_ENTRY * thread_p, int fd, int npage)
       thread_p = thread_get_thread_entry_info ();
     }
 
+  if (fileio_Thread_keeps_own_volumes)
+    {
+      return;			/* a copy log is no part of the flush of the database */
+    }
+
   rv = fileio_flush_control_get_token (thread_p, npage);
   if (rv != NO_ERROR)
     {
@@ -2307,7 +2312,15 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
   (void) fileio_initialize_res (thread_p, io_page_p, (PGLENGTH) page_size);
 
 #if !defined (CS_MODE)
-  if (is_sweep_clean && dwb_is_created ())
+#if defined (SERVER_MODE)
+  /* A copy log is written as the copylogdb process wrote it: without DWB, and its formatted pages have no number, which
+   * the next start tells a page that is only formatted by (fileio_is_formatted_page ()). */
+  const bool uses_dwb = dwb_is_created () && !fileio_Thread_keeps_own_volumes;
+#else /* !SERVER_MODE */
+  const bool uses_dwb = dwb_is_created ();
+#endif /* !SERVER_MODE */
+
+  if (is_sweep_clean && uses_dwb)
     {
       bool all_sync;
 
