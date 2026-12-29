@@ -15542,7 +15542,8 @@ wrapup:
  *   joined_nodes(in):
  *   rows(in): rows of the join of joined_nodes
  *
- * Note: the pages are those of the inner index scan in qo_nljoin_cost ().
+ * Note: the pages are those of the inner index scan in qo_nljoin_cost (), except that an index that covers the node is
+ *	 charged the heap pages too.
  */
 static double
 planner_index_probe_cost (QO_PLANNER * planner, QO_NODE * node, BITSET * joined_nodes, double rows)
