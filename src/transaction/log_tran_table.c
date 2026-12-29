@@ -164,6 +164,7 @@ static void logtb_free_tran_mvcc_info (LOG_TDES * tdes);
 static void logtb_assign_subtransaction_mvccid (THREAD_ENTRY * thread_p, MVCC_INFO * curr_mvcc_info, MVCCID mvcc_subid);
 
 static int logtb_check_kill_tran_auth (THREAD_ENTRY * thread_p, int tran_id, bool * has_authorization);
+static bool logtb_is_listed_tran (const LOG_TDES * tdes);
 static void logtb_find_thread_entry_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper, int tran_index,
 					     bool except_me, REFPTR (THREAD_ENTRY, found_ptr));
 
@@ -2521,6 +2522,23 @@ logtb_get_client_ids (int tran_index, CLIENTIDS * client_info)
 }
 
 /*
+ * logtb_is_listed_tran - whether the list of client transactions has a transaction index
+ *   return: false if the index is not assigned, or no client is behind it
+ *   tdes(in): transaction descriptor of the index, NULL if it has none
+ *
+ * Note: the caller is in the critical section of the transaction table.
+ *	 The server borrows an index without client credentials for its own work, such as the check of the password at a
+ *	 login. The type of such a client is unknown. A prepared transaction whose client has gone has another type, so it
+ *	 stays in the list.
+ */
+static bool
+logtb_is_listed_tran (const LOG_TDES * tdes)
+{
+  return (tdes != NULL && tdes->trid != NULL_TRANID && tdes->tran_index != LOG_SYSTEM_TRAN_INDEX
+	  && tdes->client.client_type != DB_CLIENT_TYPE_UNKNOWN);
+}
+
+/*
  * xlogtb_get_pack_tran_table - return transaction info stored on transaction table
  *
  * return: NO_ERROR if all OK, ER status otherwise
@@ -2579,9 +2597,8 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
   for (i = 0; i < num_total_indices; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes == NULL || tdes->trid == NULL_TRANID || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX)
+      if (!logtb_is_listed_tran (tdes))
 	{
-	  /* The index is not assigned or is system transaction (no-client) */
 	  continue;
 	}
 
@@ -2688,9 +2705,8 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
   for (i = 0; i < num_total_indices; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes == NULL || tdes->trid == NULL_TRANID || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX)
+      if (!logtb_is_listed_tran (tdes))
 	{
-	  /* The index is not assigned or is system transaction (no-client) */
 	  continue;
 	}
 
@@ -3397,7 +3413,12 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
     }
   else if (interrupt == true)
     {
-      if (clear)
+      if (clear && lock_group_keep_interrupt (tdes->tran_index))
+	{
+	  /* the other threads of the parallel section have to find it too: it is cleared as the section closes */
+	  *continue_checking = true;
+	}
+      else if (clear)
 	{
 	  tdes->interrupt = false;
 #if !defined (HAVE_ATOMIC_BUILTINS)
@@ -5215,7 +5236,8 @@ logtb_get_auth_epoch (void)
 
 /*
  * logtb_mark_auth_modified () - remember that the transaction changed a catalog that privileges are computed from:
- *				 users, groups, grants, or a procedure's owner (a class's owner comes with the class)
+ *				 users, groups, grants, or a procedure's or package's owner (a class's owner comes with the
+ *				 class)
  */
 void
 logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid)
@@ -5223,7 +5245,8 @@ logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid)
   if (oid_check_cached_class_oid (OID_CACHE_USER_CLASS_ID, class_oid)
       || oid_check_cached_class_oid (OID_CACHE_AUTH_CLASS_ID, class_oid)
       || oid_check_cached_class_oid (OID_CACHE_CLASSAUTH_CLASS_ID, class_oid)
-      || oid_check_cached_class_oid (OID_CACHE_STORED_PROC_CLASS_ID, class_oid))
+      || oid_check_cached_class_oid (OID_CACHE_STORED_PROC_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_PACKAGE_CLASS_ID, class_oid))
     {
       LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
       if (tdes != NULL)

@@ -191,6 +191,7 @@ static bool pt_resolve_method_type (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_make_method_call (PARSER_CONTEXT * parser, PT_NODE * node, PT_BIND_NAMES_ARG * bind_arg);
 static PT_NODE *pt_resolve_method (PARSER_CONTEXT * parser, PT_NODE * node, PT_BIND_NAMES_ARG * bind_arg);
 static PT_NODE *pt_resolve_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node, PT_BIND_NAMES_ARG * bind_arg);
+static const char *pt_routine_name_for_lookup (PARSER_CONTEXT * parser, const char *name, MOP sp_mop);
 
 static PT_NODE *pt_find_entity_in_scopes (PARSER_CONTEXT * parser, SCOPES * scopes, UINTPTR spec_id);
 static PT_NODE *pt_find_outer_entity_in_scopes (PARSER_CONTEXT * parser, SCOPES * scopes, UINTPTR spec_id,
@@ -2301,6 +2302,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
   void *save_etc = NULL;
   PT_NODE *method_name_node = NULL;
   const char *method_name;
+  MOP sp_mop = NULL;
 
   if (!node || !parser || pt_has_error (parser))
     {
@@ -2445,7 +2447,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	      && node->info.query.q.select.list->type_enum == PT_TYPE_STAR)
 	    {
 	      PT_NODE *next = node->info.query.q.select.list->next;
-	      int star_pos = node->info.query.q.select.list->buffer_pos;
+	      int star_start = node->info.query.q.select.list->buffer_pos_start;
+	      int star_end = node->info.query.q.select.list->buffer_pos;
 
 	      /* To consider 'select *, xxx ...', release "*" node only. */
 	      node->info.query.q.select.list->next = NULL;
@@ -2465,8 +2468,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		    }
 		  if (spec != NULL)
 		    {
-		      pt_record_static_sql_star (parser, PT_SS_STAR_ALL, star_pos, node->info.query.q.select.list,
-						 true);
+		      pt_record_static_sql_star (parser, PT_SS_STAR_ALL, star_start, star_end, -1, -1,
+						 node->info.query.q.select.list, true);
 		    }
 		}
 
@@ -2566,8 +2569,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 			      star_attrs = pt_resolve_star (parser, node->info.query.q.select.from, attr);
 			      if (parser->flag.is_parsing_static_sql)
 				{
-				  pt_record_static_sql_star (parser, PT_SS_STAR_QUALIFIED, attr->buffer_pos, star_attrs,
-							     false);
+				  /* "*" recorded by the grammar, and the qualifier before it */
+				  const PT_STATIC_SQL_RANGE *star =
+				    pt_find_static_sql_range (parser, PT_SS_RANGE_STAR, attr);
+
+				  pt_record_static_sql_star (parser, PT_SS_STAR_QUALIFIED, star ? star->start : -1,
+							     star ? star->end : -1, attr->buffer_pos_start,
+							     attr->buffer_pos, star_attrs, false);
 				}
 			    }
 			  else
@@ -3437,9 +3445,11 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 
 	  if (parser->flag.is_parsing_static_sql && node->info.insert.spec->info.spec.entity_name != NULL)
 	    {
-	      pt_record_static_sql_star (parser, PT_SS_INSERT_COLUMNS,
-					 node->info.insert.spec->info.spec.entity_name->buffer_pos,
-					 node->info.insert.attr_list, false);
+	      /* the empty column list recorded by the grammar */
+	      const PT_STATIC_SQL_RANGE *columns = pt_find_static_sql_range (parser, PT_SS_RANGE_INSERT_COLUMNS, node);
+
+	      pt_record_static_sql_star (parser, PT_SS_INSERT_COLUMNS, columns ? columns->start : -1,
+					 columns ? columns->end : -1, -1, -1, node->info.insert.attr_list, false);
 	    }
 	}
 
@@ -3580,8 +3590,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		  node->info.merge.flags |= PT_MERGE_INFO_INSERT_COLUMNS_FILLED;
 		  if (parser->flag.is_parsing_static_sql)
 		    {
-		      pt_record_static_sql_star (parser, PT_SS_MERGE_INSERT_COLUMNS, -1,
-						 node->info.merge.insert.attr_list, false);
+		      /* the empty column list recorded by the grammar */
+		      const PT_STATIC_SQL_RANGE *columns =
+			pt_find_static_sql_range (parser, PT_SS_RANGE_MERGE_INSERT_COLUMNS, node);
+
+		      pt_record_static_sql_star (parser, PT_SS_MERGE_INSERT_COLUMNS, columns ? columns->start : -1,
+						 columns ? columns->end : -1, -1, -1, node->info.merge.insert.attr_list,
+						 false);
 		    }
 		}
 	      /* resolve DEFAULT clauses */
@@ -3704,8 +3719,27 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	{
 	  method_name = PT_NAME_ORIGINAL (method_name_node);
 	}
-      if (!node->info.method_call.on_call_target && jsp_is_exist_stored_procedure (method_name))
+
+      sp_mop = NULL;
+      if (!node->info.method_call.on_call_target)
 	{
+	  (void) jsp_resolve_routine (method_name, &sp_mop);
+	  if (!jsp_is_lookup_failure (er_errid ()))
+	    {
+	      er_clear ();
+	    }
+	}
+
+      if (sp_mop != NULL)
+	{
+	  const char *lookup_name = pt_routine_name_for_lookup (parser, method_name, sp_mop);
+	  if (lookup_name != method_name)
+	    {
+	      method_name = lookup_name;
+	      method_name_node->info.name.original = method_name;
+	      method_name_node->info.name.resolved = NULL;
+	    }
+
 	  method_name_node->info.name.spec_id = (UINTPTR) method_name_node;
 	  node->info.method_call.method_type = (PT_MISC_TYPE) jsp_get_sp_type (method_name);
 	  method_name_node->info.name.meta_class = PT_METHOD;
@@ -3843,19 +3877,21 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
     case PT_DOT_:
       {
 	PT_NODE *temp;
-	bool is_user_schema_routine;
+	bool is_one_dot_routine, is_two_dot_routine;
 
 	/* pt_bind_name_or_path_in_scope () frees node when it binds a qualified column such as ta.ca, and returns NULL if
-	 * a later outer join check fails, so decide whether node is a user schema routine call before the call */
-	is_user_schema_routine = (node->info.dot.arg1 != NULL && node->info.dot.arg2 != NULL
-				  && PT_CHECK_USER_SCHEMA_PROCEDURE_OR_FUNCTION (node));
+	 * a later outer join check fails, so decide whether node is a routine call before the call */
+	is_one_dot_routine = (node->info.dot.arg1 != NULL && node->info.dot.arg2 != NULL
+			      && PT_IS_ONE_DOT_GENERIC_FUNCTION (node));
+	is_two_dot_routine = (node->info.dot.arg1 != NULL && node->info.dot.arg2 != NULL
+			      && PT_IS_TWO_DOT_GENERIC_FUNCTION (node));
 
 	temp = pt_bind_name_or_path_in_scope (parser, bind_arg, node);
 	if (temp)
 	  {
 	    node = temp;
 	  }
-	else if (is_user_schema_routine)
+	else if (is_one_dot_routine)
 	  {
 	    /*
 	     * when (dot.arg1->node_type == PT_NAME) && (dot.arg2->node_type == PT_FUNCTION),
@@ -3864,24 +3900,116 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	    pt_reset_error (parser);
 
 	    /*
-	     * jsp_is_exist_stored_procedure() could not be checked in pt_set_user_specified_name(), so it was checked in pt_bind_names().
-	     * Created a temporary node in name.original to join user_schema(dot.arg1) and sp_name(dot.arg2).
+	     * the stored procedure reading could not be checked in pt_set_user_specified_name(), so it is checked in pt_bind_names().
+	     * Created a temporary node in name.original to join the qualifier (dot.arg1) and sp_name(dot.arg2).
+	     * The qualifier is a user name, or the name of a package of the current user (see jsp_resolve_routine ()).
 	     */
 	    char downcase_owner_name[DB_MAX_USER_LENGTH];
 	    downcase_owner_name[0] = '\0';
 	    char *generic_name = NULL;
+	    const char *owner_name = node->info.dot.arg1->info.name.original;
+	    const char *routine_name = node->info.dot.arg2->info.function.generic_name;
 
-	    sm_downcase_name (node->info.dot.arg1->info.name.original, downcase_owner_name, DB_MAX_USER_LENGTH);
-	    generic_name = pt_append_string (parser, downcase_owner_name, ".");
-	    generic_name = pt_append_string (parser, generic_name, node->info.dot.arg2->info.function.generic_name);
-	    node->info.dot.arg2->info.function.generic_name = generic_name;
-	    node->info.dot.arg1->info.name.original = generic_name;
-
-	    if (jsp_is_exist_stored_procedure (node->info.dot.arg2->info.function.generic_name))
+	    /*
+	     * The parser bounds an identifier by DB_MAX_IDENTIFIER_LENGTH, which is far more than
+	     * this buffer holds. sm_downcase_name () asserts that its input fits instead of checking
+	     * it, so a qualifier too long to be a user name must not reach it: a debug build aborts
+	     * and a release build writes past the buffer. Such a qualifier can still be a package name,
+	     * and it is kept as written: jsp_resolve_routine () bounds and downcases the name.
+	     */
+	    bool owner_fits = (intl_identifier_lower_string_size (owner_name) < DB_MAX_USER_LENGTH);
+	    if (owner_fits)
 	      {
+		sm_downcase_name (owner_name, downcase_owner_name, DB_MAX_USER_LENGTH);
+		generic_name = pt_append_string (parser, downcase_owner_name, ".");
+	      }
+	    else
+	      {
+		/* Not downcased here. The name is only looked up: jsp_resolve_routine () downcases it, or refuses it
+		 * if it is too long. It is not left in the node either: the qualifier is kept as written, so that
+		 * the error of binding it reports it as written, and a routine found is named by its unique name
+		 * (see pt_routine_name_for_lookup ()). */
+		generic_name = pt_append_string (parser, owner_name, ".");
+	      }
+	    generic_name = pt_append_string (parser, generic_name, routine_name);
+
+	    sp_mop = NULL;
+	    (void) jsp_resolve_routine (generic_name, &sp_mop);
+	    if (!jsp_is_lookup_failure (er_errid ()))
+	      {
+		er_clear ();
+	      }
+
+	    if (owner_fits)
+	      {
+		node->info.dot.arg2->info.function.generic_name = generic_name;
+		node->info.dot.arg1->info.name.original = generic_name;
+	      }
+
+	    if (sp_mop != NULL)
+	      {
+		node->info.dot.arg2->info.function.generic_name =
+		  pt_routine_name_for_lookup (parser, generic_name, sp_mop);
+
 		node1 = pt_resolve_stored_procedure (parser, node->info.dot.arg2, bind_arg);
 		if (node1 == NULL)
 		  {
+		    /* the statement in the error message is printed from this node: put back the names as written */
+		    node->info.dot.arg1->info.name.original = owner_name;
+		    node->info.dot.arg2->info.function.generic_name = routine_name;
+		    *continue_walk = PT_STOP_WALK;
+		    return node;
+		  }
+		PT_NODE_COPY_NUMBER_OUTERLINK (node1, node);
+
+		PT_NODE_INIT_OUTERLINK (node);
+		parser_free_tree (parser, node);
+		node = node1;	/* return the new node */
+		/* don't revisit leaves */
+		*continue_walk = PT_LIST_WALK;
+	      }
+	  }
+	else if (is_two_dot_routine)
+	  {
+	    /* <user>.<package>.<routine> (...), parsed as ((<user>.<package>).<routine> (...)) */
+	    PT_NODE *qualifier = node->info.dot.arg1;
+	    const char *routine_name = node->info.dot.arg2->info.function.generic_name;
+	    char *generic_name = pt_append_string (parser, qualifier->info.dot.arg1->info.name.original, ".");
+
+	    generic_name = pt_append_string (parser, generic_name, qualifier->info.dot.arg2->info.name.original);
+	    generic_name = pt_append_string (parser, generic_name, ".");
+	    generic_name = pt_append_string (parser, generic_name, routine_name);
+
+	    sp_mop = NULL;
+	    (void) jsp_resolve_routine (generic_name, &sp_mop);
+	    if (!jsp_is_lookup_failure (er_errid ()))
+	      {
+		er_clear ();
+	      }
+
+	    if (sp_mop == NULL)
+	      {
+		/* not a routine: report the error of binding the path. Keep the node, from which the statement in the
+		 * error message is printed. */
+		if (pt_has_error (parser))
+		  {
+		    *continue_walk = PT_STOP_WALK;
+		    return node;
+		  }
+	      }
+	    else
+	      {
+		/* pt_bind_name_or_path_in_scope () failed to bind the path */
+		pt_reset_error (parser);
+
+		node->info.dot.arg2->info.function.generic_name =
+		  pt_routine_name_for_lookup (parser, generic_name, sp_mop);
+
+		node1 = pt_resolve_stored_procedure (parser, node->info.dot.arg2, bind_arg);
+		if (node1 == NULL)
+		  {
+		    /* the statement in the error message is printed from this node: put back the name as written */
+		    node->info.dot.arg2->info.function.generic_name = routine_name;
 		    *continue_walk = PT_STOP_WALK;
 		    return node;
 		  }
@@ -3928,7 +4056,6 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
     case PT_FUNCTION:
       if (node->info.function.function_type == PT_GENERIC)
 	{
-	  MOP sp_mop = NULL;
 	  char sp_unique_name[SM_MAX_IDENTIFIER_LENGTH + 1];
 	  node->info.function.function_type = pt_find_function_type (node->info.function.generic_name);
 
@@ -3950,7 +4077,22 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	       * nodes PT_FUNCTION.  If so, pt_make_stored_procedure() and pt_make_method_call() will
 	       * translate it into a method_call.
 	       */
-	      sp_mop = jsp_find_stored_procedure (node->info.function.generic_name, DB_AUTH_NONE);
+	      sp_mop = NULL;
+	      if (strchr (node->info.function.generic_name, '.'))
+		{
+		  /*
+		   * One name with a dot is a unique name, as a resolved routine is printed: [<user>.<routine>] or
+		   * [<user>.<package>.<routine>], in the definitions of views and triggers for example. It names that
+		   * routine, so <a>.<b> is not read as <package>.<routine> of the current user here. A name written
+		   * as <a>.<b> is a PT_DOT_, which has been looked up by jsp_resolve_routine () before it gets here.
+		   */
+		  sp_mop = jsp_find_stored_procedure (node->info.function.generic_name);
+		}
+	      else
+		{
+		  (void) jsp_resolve_routine (node->info.function.generic_name, &sp_mop);
+		}
+
 	      if (sp_mop != NULL)
 		{
 		  sp_unique_name[0] = '\0';
@@ -12424,6 +12566,37 @@ pt_resolve_method (PARSER_CONTEXT * parser, PT_NODE * node, PT_BIND_NAMES_ARG * 
 }				/* pt_resolve_method */
 
 /*
+ * pt_routine_name_for_lookup () - the name by which the later steps look up a routine found by name
+ *   return: name if it finds the routine by itself, otherwise the unique name of the routine
+ *   parser(in):
+ *   name(in): the name as written
+ *   sp_mop(in): the routine found by jsp_resolve_routine ()
+ *
+ * Note: the later steps (e.g. jsp_get_return_type (), jsp_make_pl_signature ()) read <a>.<b> only as
+ *       <user>.<routine>. A routine found as <package>.<routine> must be named by its unique name then.
+ *       Otherwise the name is kept as written, which is how the statement is printed.
+ */
+static const char *
+pt_routine_name_for_lookup (PARSER_CONTEXT * parser, const char *name, MOP sp_mop)
+{
+  char unique_name[SM_MAX_IDENTIFIER_LENGTH + 1];
+
+  if (jsp_find_stored_procedure (name) == sp_mop)
+    {
+      return name;
+    }
+  if (!jsp_is_lookup_failure (er_errid ()))
+    {
+      er_clear ();
+    }
+
+  unique_name[0] = '\0';
+  jsp_get_unique_name (sp_mop, unique_name, sizeof (unique_name));
+
+  return (unique_name[0] != '\0') ? pt_append_string (parser, NULL, unique_name) : name;
+}
+
+/*
  * pt_resolve_stored_procedure () - creates and resolves the PT_METHOD_CALL node for java sp
  *   return:
  *   parser(in):
@@ -14092,7 +14265,7 @@ pt_print_pl_host_expr (PARSER_CONTEXT * parser, PT_NODE * node)
  *   label(in): its label
  *
  * Note: only a copy that the parser made of the name has the same place; a different name there is not expected,
- *	 and gets its own host variable (the text edits then overlap, and the statement is printed from the tree)
+ *	 and gets its own host variable (the text edits then overlap, and making the text fails)
  */
 static int
 pt_find_static_sql_host_var (const PARSER_CONTEXT * parser, const PT_NODE * name_node, const char *label)
@@ -14157,12 +14330,11 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
   parser->host_variables = larger_host_variables;
   parser->host_var_expected_domains = larger_host_var_expected_domains;
 
-  /* keep the end and the label of the replaced name or path expression in the source text
+  /* keep the place and the label of the replaced name or path expression in the source text
    * for the text edits of the static SQL (see pt_collect_static_sql_edits ()) and for the copies of the name
-   * (see pt_find_static_sql_host_var ()).
-   * without them the text could still be printed from the tree, but the copies would get their own index and lose
-   * their bind positions, so it is an error as for the host variables */
-  if (pt_record_static_sql_host_var (parser, parser->host_var_count, name_node->buffer_pos, label) != NO_ERROR)
+   * (see pt_find_static_sql_host_var ()) */
+  if (pt_record_static_sql_host_var (parser, parser->host_var_count, pt_static_sql_name_start (name_node),
+				     name_node->buffer_pos, label) != NO_ERROR)
     {
       PT_ERRORm (parser, name_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
       return -1;
@@ -14177,11 +14349,12 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
 }
 
 /*
- * pt_record_static_sql_host_var () - keep the end and the label in the text of the PL/CSQL variable that a host
+ * pt_record_static_sql_host_var () - keep the place and the label in the text of the PL/CSQL variable that a host
  *				       variable of a static SQL replaces
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
  *   parser(in):
  *   index(in): index of the host variable
+ *   start(in): start of the name or the path expression in the original text, -1 if unknown
  *   end(in): end of the name or the path expression in the original text, -1 if unknown
  *   label(in): the name or the path expression, NULL if unknown
  *
@@ -14190,7 +14363,7 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
  *	 host variables written in the text ("?"), so that the entries cover host_var_count
  */
 int
-pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, const char *label)
+pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int start, int end, const char *label)
 {
   if (index >= parser->static_sql_host_var_count)
     {
@@ -14202,6 +14375,7 @@ pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, cons
 	}
       for (int i = parser->static_sql_host_var_count; i <= index; i++)
 	{
+	  larger[i].start = -1;
 	  larger[i].end = -1;
 	  larger[i].label = NULL;
 	}
@@ -14211,6 +14385,9 @@ pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, cons
 
   if (end >= 0 || label != NULL)
     {
+      /* a name made by the parser without its place in the text (see parser_new_node ()) */
+      assert (label == NULL || (start >= 0 && start < end));
+      parser->static_sql_host_vars[index].start = start;
       parser->static_sql_host_vars[index].end = end;
       parser->static_sql_host_vars[index].label = label;
     }

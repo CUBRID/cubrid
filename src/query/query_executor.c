@@ -24810,6 +24810,27 @@ qexec_execute_remote_merge_source (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
 }
 
 /*
+ * qexec_set_insert_value () - put a value of a VALUES row in the value list that the constraint predicate reads
+ *   return: true on success, false on failure
+ *   dest(in/out): value of the list, which may hold the one of the row before
+ *   src(in): the value, which the caller keeps until the row is inserted
+ *
+ * Note: the record is made from src itself, so a string is not copied for the predicate: dest points to it.
+ */
+static bool
+qexec_set_insert_value (DB_VALUE * dest, const DB_VALUE * src)
+{
+  const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (src);
+
+  if (dest == src || !TP_IS_CHAR_BIT_TYPE (type))
+    {
+      return qdata_copy_db_value (dest, src);
+    }
+  (void) pr_clear_value (dest);
+  return pr_type_from_id (type)->setval (dest, src, false) == NO_ERROR;
+}
+
+/*
  * qexec_execute_insert () -
  *   return: NO_ERROR or ER_code
  *   xasl(in)   : XASL Tree block
@@ -25349,7 +25370,7 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
-	      if (!qdata_copy_db_value (vallist->val, valp))
+	      if (!qexec_set_insert_value (vallist->val, valp))
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
@@ -29806,6 +29827,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   XASL_STATE xasl_state;
   QFILE_LIST_CACHE_HOLDER *sub_cache_holders = NULL;
   int tran_index;
+  bool check_interrupt = logtb_get_check_interrupt (thread_p);
 
 #if defined(CUBRID_DEBUG)
   struct tm tm_val;
@@ -30013,8 +30035,17 @@ query_error:
 	   * Most of the cleanup that's about to happen will get screwed up if the interrupt is still in effect
 	   * (e.g., someone will do a pb_fetch, which will quit early, and so they'll bail without actually
 	   *  finishing their cleanup), so disable it.
+	   * A statement of a function that runs while a parallel section of its caller is open leaves it set for the
+	   * threads of the section, and only this thread's checks are off.
 	   */
-	  xlogtb_set_interrupt (thread_p, false);
+	  if (lock_group_has_open_section (LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
+	    {
+	      check_interrupt = logtb_set_check_interrupt (thread_p, false);
+	    }
+	  else
+	    {
+	      xlogtb_set_interrupt (thread_p, false);
+	    }
 	  break;
 	}
 
@@ -30028,6 +30059,7 @@ query_error:
       list_id = qexec_get_xasl_list_id (xasl);
 
       (void) qexec_clear_xasl (thread_p, xasl, true, false);
+      (void) logtb_set_check_interrupt (thread_p, check_interrupt);
 
       /* caller will detect the error condition and free the listid */
       goto end;
@@ -36504,6 +36536,12 @@ qexec_execute_analytic (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
 
       finalized = true;
 
+      if (analytic_state.is_last_run && xasl->instnum_val != NULL)
+	{
+	  /* initialize counter to zero to evaluate inst_num() again on the intermediate file */
+	  (void) db_make_bigint (xasl->instnum_val, 0);
+	}
+
       /* reiterate intermediate file and write output using function result files */
       if (qexec_analytic_update_group_result (thread_p, &analytic_state) != NO_ERROR)
 	{
@@ -37405,7 +37443,7 @@ qexec_analytic_eval_instnum_pred (THREAD_ENTRY * thread_p, ANALYTIC_STATE * anal
 	}
     }
 
-  if (stage != instnum_stage)
+  if (stage == ANALYTIC_INTERM_PROC && instnum_stage != ANALYTIC_INTERM_PROC)
     {
       /* we're not at the required stage */
       return NO_ERROR;
@@ -37422,6 +37460,12 @@ qexec_analytic_eval_instnum_pred (THREAD_ENTRY * thread_p, ANALYTIC_STATE * anal
   if (is_output_rec == V_ERROR)
     {
       return ER_FAILED;
+    }
+  else if (stage == ANALYTIC_INTERM_PROC && !analytic_state->is_skip_sort)
+    {
+      /* a record that does not pass inst_num() still counts in the function results, so the intermediate file keeps
+       * the records up to the scan stop and inst_num() is evaluated again at ANALYTIC_GROUP_PROC */
+      analytic_state->is_output_rec = !(analytic_state->xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_STOP);
     }
   else
     {
@@ -37491,8 +37535,8 @@ qexec_analytic_can_stream (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_st
 
   if (analytic_state->is_last_run && analytic_state->xasl->instnum_pred != NULL)
     {
-      /* an inst_num () predicate keeps a row out of the intermediate file only, so qexec_analytic_update_group_result ()
-       * gives the kept rows the values of the result files in turn; that pairing stays on the existing path */
+      /* qexec_analytic_update_group_result () gives the rows of the intermediate file the values of the result files
+       * in turn and drops the rows that fail inst_num () from the output; that pairing stays on the existing path */
       return false;
     }
 
@@ -38185,8 +38229,8 @@ qexec_analytic_add_tuple (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_sta
     }
   else if (analytic_state->is_output_rec)
     {
-      /* check if output: records that did not pass the instnum() predicate evaluation are used for computing the
-       * function value, but are not included in the intermediate file */
+      /* check if output: records after the instnum() predicate stops the scan are used for computing the function
+       * value, but are not included in the intermediate file */
       if (qexec_insert_tuple_into_list (thread_p, list_id, analytic_state->a_outptr_list_interm, &xasl_state->vd,
 					analytic_state->output_tplrec) != NO_ERROR)
 	{
