@@ -94,6 +94,7 @@ typedef struct find_id_info
     bool found;
     bool others_found;
     bool correlated_found;
+    bool outer_query_found;	/* a correlated name other than a trigger correlation name */
     bool pushable;
   } out;
 } FIND_ID_INFO;
@@ -5458,6 +5459,10 @@ pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 	    {
 	      /* is correlated other spec */
 	      infop->out.correlated_found = true;
+	      if (!PT_NAME_INFO_IS_FLAGED (node, PT_NAME_INFO_TRIGGER_CORR))
+		{
+		  infop->out.outer_query_found = true;
+		}
 	    }
 	}
       break;
@@ -5514,6 +5519,7 @@ pt_check_pushable_term (PARSER_CONTEXT * parser, PT_NODE * term, FIND_ID_INFO * 
   infop->out.found = false;
   infop->out.others_found = false;
   infop->out.correlated_found = false;
+  infop->out.outer_query_found = false;
   infop->out.pushable = true;	/* guess as true */
 
   parser_walk_leaves (parser, term, pt_find_only_name_id, infop, NULL, NULL);
@@ -7507,7 +7513,7 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	  push_term_list = parser_append_node (new_term, push_term_list);
 
 	  push_cnt++;
-	  if (infop->out.correlated_found)
+	  if (infop->out.outer_query_found)
 	    {
 	      push_correlated_cnt++;
 	    }

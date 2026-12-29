@@ -86,6 +86,8 @@ struct scopes
   unsigned short correlation_level;
   /* how far up the stack was a name found? */
   short location;		/* for outer join */
+  bool is_trigger;		/* specs are the correlation names of a trigger (PT_SCOPE) */
+  bool reads_trigger;		/* a name found in a trigger scope was read in this scope or below it */
 };
 
 typedef struct pt_bind_names_arg PT_BIND_NAMES_ARG;
@@ -949,6 +951,7 @@ pt_bind_name_or_path_in_scope (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind
   PT_NODE *temp, *entity;
   short scope_location;
   bool error_saved = false;
+  bool is_trigger_name;
 
   /* skip hint argument name, index name */
   if (in_node->node_type == PT_NAME
@@ -1027,13 +1030,32 @@ pt_bind_name_or_path_in_scope (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind
 	}
 
       /* all is well, name is resolved */
+      is_trigger_name = (scopes != NULL && scope->is_trigger);
+      if (is_trigger_name)
+	{
+	  for (temp = node; temp->node_type == PT_DOT_; temp = temp->info.dot.arg1)
+	    {
+	      ;
+	    }
+	  if (temp->node_type == PT_NAME)
+	    {
+	      PT_NAME_INFO_SET_FLAG (temp, PT_NAME_INFO_TRIGGER_CORR);
+	    }
+	}
+
       /* check correlation level of scope */
       scope = scopes;
       while (level > 0 && scope)
 	{
+	  if (is_trigger_name)
+	    {
+	      /* the row of the trigger is fixed before the action runs (pt_exec_trigger_stmt ()): the name does not make
+	       * this query depend on a query around it */
+	      scope->reads_trigger = true;
+	    }
 	  /* it was correlated. Choose the closest correlation scope. That is the same as choosing the smallest
 	   * non-zero number. */
-	  if (!scope->correlation_level || scope->correlation_level > (unsigned short) level)
+	  else if (!scope->correlation_level || scope->correlation_level > (unsigned short) level)
 	    {
 	      scope->correlation_level = level;
 	    }
@@ -2314,6 +2336,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
   scopestack.specs = NULL;
   scopestack.correlation_level = 0;
   scopestack.location = 0;
+  scopestack.is_trigger = false;
+  scopestack.reads_trigger = false;
 
   /* prepend local scope to scopestack and then bind names */
   switch (node->node_type)
@@ -2655,6 +2679,10 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
       else if (scopestack.correlation_level && (scopestack.correlation_level < node->info.query.correlation_level))
 	{
 	  node->info.query.correlation_level = scopestack.correlation_level;
+	}
+      if (scopestack.reads_trigger)
+	{
+	  node->info.query.flag.reads_trigger_corr = 1;
 	}
 
       /* capture type enum and data_type from first column in select list */
@@ -3477,9 +3505,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 
       if (save != NULL)
 	{
-	  SCOPES extended_scope;
+	  SCOPES extended_scope = { };
 	  PT_NODE *value_list = node->info.insert.value_clauses->info.node_list.list;
-	  extended_scope.next = NULL;
 
 	  /* restore ON DUPLICATE KEY UPDATE node */
 	  node->info.insert.odku_assignments = save;
@@ -4122,6 +4149,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 
     case PT_SCOPE:
       scopestack.specs = node->info.scope.from;
+      scopestack.is_trigger = true;
       bind_arg->scopes = &scopestack;
       pt_bind_scope (parser, bind_arg);
       parser_walk_leaves (parser, node, pt_bind_names, bind_arg, pt_bind_names_post, bind_arg);
@@ -9986,6 +10014,8 @@ pt_quick_resolve_names (PARSER_CONTEXT * parser, PT_NODE ** spec_p, PT_NODE ** n
   scopestack.specs = spec;
   scopestack.correlation_level = 0;
   scopestack.location = 0;
+  scopestack.is_trigger = false;
+  scopestack.reads_trigger = false;
 
   bind_arg.scopes = &scopestack;
   spec_frame.next = bind_arg.spec_frames;

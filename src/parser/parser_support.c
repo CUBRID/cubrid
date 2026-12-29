@@ -1047,8 +1047,6 @@ pt_find_aggregate_functions_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *
     }
   else if (tree->node_type == PT_SELECT)
     {
-      PT_NODE *spec;
-
       /* we must evaluate nexts before pushing SELECT on stack */
       if (tree->next)
 	{
@@ -1080,8 +1078,7 @@ pt_find_aggregate_functions_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *
 	}
 
       /* don't get confused by uncorrelated, set-derived subqueries. */
-      if (tree->info.query.correlation_level == 0 && (spec = tree->info.query.q.select.from)
-	  && spec->info.spec.derived_table && spec->info.spec.derived_table_type == PT_IS_SET_EXPR)
+      if (PT_IS_UNCORRELATED_SET_DERIVED (tree))
 	{
 	  /* no need to dive into the uncorrelated, set-derived subqueries */
 	  *continue_walk = PT_STOP_WALK;

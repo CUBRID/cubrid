@@ -11794,7 +11794,7 @@ static PT_NODE *
 pt_check_single_valued_node (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   PT_AGG_CHECK_INFO *info = (PT_AGG_CHECK_INFO *) arg;
-  PT_NODE *spec, *arg2, *group, *expr;
+  PT_NODE *arg2, *group, *expr;
   char *node_str;
 
   *continue_walk = PT_CONTINUE_WALK;
@@ -11816,8 +11816,7 @@ pt_check_single_valued_node (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 	}
 
       /* don't get confused by uncorrelated, set-derived subqueries. */
-      if (node->info.query.correlation_level == 0 && (spec = node->info.query.q.select.from)
-	  && spec->info.spec.derived_table && spec->info.spec.derived_table_type == PT_IS_SET_EXPR)
+      if (PT_IS_UNCORRELATED_SET_DERIVED (node))
 	{
 	  /* no need to dive into the uncorrelated subquery */
 	  *continue_walk = PT_STOP_WALK;
