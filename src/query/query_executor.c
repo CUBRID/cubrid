@@ -27548,13 +27548,11 @@ qexec_end_mainblock_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_
 	  QFILE_SET_FLAG (ls_flag, QFILE_FLAG_ALL);
 	}
       QFILE_SET_FLAG (ls_flag, XASL_LIST_BACKWARD_FLAG (xasl));
-      if (xasl->proc.union_.flags & UNION_PROC_LEFT_TAKEOVER)
+      /* a UNION ALL that runs once takes over a subquery list file; one that runs again copies it, because a subquery
+       * may not run again before it does (CBRD-29114) */
+      if (XASL_IS_FLAGED (xasl, XASL_ZERO_CORR_LEVEL))
 	{
-	  QFILE_SET_FLAG (ls_flag, QFILE_FLAG_LHS_TAKEOVER);
-	}
-      if (xasl->proc.union_.flags & UNION_PROC_RIGHT_TAKEOVER)
-	{
-	  QFILE_SET_FLAG (ls_flag, QFILE_FLAG_RHS_TAKEOVER);
+	  QFILE_SET_FLAG (ls_flag, QFILE_FLAG_TAKEOVER);
 	}
 
       /* For UNION_PROC, DIFFERENCE_PROC, and INTERSECTION_PROC, if they do not have 'order by'(xasl->orderby_list),
@@ -31886,7 +31884,7 @@ qexec_execute_cte (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_
 	       * non-recursive part's is destroyed right below */
 	      t_list_id =
 		qfile_combine_two_list (thread_p, xasl->list_id, non_recursive_part->list_id,
-					ls_flag | QFILE_FLAG_LHS_TAKEOVER | QFILE_FLAG_RHS_TAKEOVER);
+					ls_flag | QFILE_FLAG_TAKEOVER);
 	      if (t_list_id == NULL)
 		{
 		  GOTO_EXIT_ON_ERROR;

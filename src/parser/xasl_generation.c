@@ -71,14 +71,9 @@
 #include "virtual_object.h"
 #include "xasl_aggregate.hpp"
 #include "xasl_analytic.hpp"
-#include "xasl_iteration.hpp"
 #include "xasl_predicate.hpp"
 #include "xasl_regu_alloc.hpp"
 #include "xasl_to_stream.h"
-
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 #if defined(WINDOWS)
 #include "wintcp.h"
@@ -24187,154 +24182,6 @@ pt_mark_union_children_backward (XASL_NODE * xasl)
 }
 
 /*
- * pt_collect_connect_by_pred_xasl () - collects the subqueries that a CONNECT BY clears at each of its rows
- *   return: none
- *   pred(in): after_connect_by_pred of a CONNECTBY_PROC
- *   cleared(in/out): the subqueries
- *
- * Note: the same walk as qexec_clear_pred_xasl (), which clears the subquery of an EXISTS or ANY term and the ones
- *       after it in its list
- */
-/* *INDENT-OFF* */
-static void
-pt_collect_connect_by_pred_xasl (PRED_EXPR * pred, std::unordered_set<XASL_NODE *> &cleared)
-{
-  PRED_EXPR *pr;
-  XASL_NODE *subq = NULL;
-
-  if (pred == NULL)
-    {
-      return;
-    }
-
-  switch (pred->type)
-    {
-    case T_PRED:
-      pt_collect_connect_by_pred_xasl (pred->pe.m_pred.lhs, cleared);
-      for (pr = pred->pe.m_pred.rhs; pr && pr->type == T_PRED; pr = pr->pe.m_pred.rhs)
-	{
-	  pt_collect_connect_by_pred_xasl (pr->pe.m_pred.lhs, cleared);
-	}
-      pt_collect_connect_by_pred_xasl (pr, cleared);
-      break;
-    case T_EVAL_TERM:
-      if (pred->pe.m_eval_term.et_type == T_COMP_EVAL_TERM)
-	{
-	  COMP_EVAL_TERM *et_comp = &pred->pe.m_eval_term.et.et_comp;
-	  if (et_comp->rel_op == R_EXISTS && et_comp->lhs->type == TYPE_LIST_ID)
-	    {
-	      subq = et_comp->lhs->xasl;
-	    }
-	}
-      else if (pred->pe.m_eval_term.et_type == T_ALSM_EVAL_TERM)
-	{
-	  ALSM_EVAL_TERM *et_alsm = &pred->pe.m_eval_term.et.et_alsm;
-	  if (et_alsm->elemset->type == TYPE_LIST_ID)
-	    {
-	      subq = et_alsm->elemset->xasl;
-	    }
-	}
-      for (; subq != NULL; subq = subq->next)
-	{
-	  cleared.insert (subq);
-	}
-      break;
-    case T_NOT_TERM:
-      pt_collect_connect_by_pred_xasl (pred->pe.m_not_term, cleared);
-      break;
-    }
-}
-/* *INDENT-ON* */
-
-/*
- * pt_set_union_takeover () - lets each UNION_PROC take over the list file of a subquery that nothing reads after it
- *   return: none
- *   xasl(in/out): the whole XASL tree
- *
- * Note: qfile_union_list () serves UNION ALL by taking over the first non-empty subquery list file and leaving it
- *       empty. That is right only when the subquery runs again before the UNION does: when the UNION runs once
- *       (it is a zero correlation-level subquery), when the subquery is in the UNION's own aptr_list, or when both
- *       are in the same list and are cleared together (CBRD-29114). A zero correlation-level subquery is kept for
- *       the rest of the query, and a CONNECT BY clears and runs again the subqueries of its predicate alone, so
- *       the UNION copies their list files. Runs after check_parallel_subquery_possible (), which may make more
- *       subqueries zero correlation-level ones, and sets the flags over again for the whole tree.
- */
-/* *INDENT-OFF* */
-static void
-pt_set_union_takeover (XASL_NODE * xasl)
-{
-  std::unordered_map<XASL_NODE *, XASL_NODE **> list_of;
-  std::unordered_set<XASL_NODE *> cleared_by_connect_by;
-  std::vector<XASL_NODE *> unions;
-
-  if (xasl == NULL)
-    {
-      return;
-    }
-
-  auto collect = [&] (XASL_NODE * node) -> bool
-  {
-    for (XASL_NODE * x = node->aptr_list; x != NULL; x = x->next)
-      {
-	list_of[x] = &node->aptr_list;
-      }
-    for (XASL_NODE * x = node->dptr_list; x != NULL; x = x->next)
-      {
-	list_of[x] = &node->dptr_list;
-      }
-    if (node->type == CONNECTBY_PROC)
-      {
-	pt_collect_connect_by_pred_xasl (node->proc.connect_by.after_connect_by_pred, cleared_by_connect_by);
-      }
-    if (node->type == UNION_PROC)
-      {
-	unions.push_back (node);
-      }
-    return false;
-  };
-  (void) cubxasl::iterate_xasl_tree<bool> (xasl, collect, false);
-
-  for (XASL_NODE *u : unions)
-    {
-      auto u_list = list_of.find (u);
-      XASL_NODE *subq[2] = { u->proc.union_.left, u->proc.union_.right };
-      const int takeover_flag[2] = { UNION_PROC_LEFT_TAKEOVER, UNION_PROC_RIGHT_TAKEOVER };
-
-      u->proc.union_.flags = 0;
-      for (int i = 0; i < 2; i++)
-	{
-	  bool takeover = false;
-
-	  if (subq[i] == NULL)
-	    {
-	      continue;
-	    }
-
-	  if (XASL_IS_FLAGED (u, XASL_ZERO_CORR_LEVEL))
-	    {
-	      takeover = true;
-	    }
-	  else if (!XASL_IS_FLAGED (subq[i], XASL_ZERO_CORR_LEVEL))
-	    {
-	      auto s_list = list_of.find (subq[i]);
-	      if (s_list != list_of.end ())
-		{
-		  takeover = (s_list->second == &u->aptr_list
-			      || (u_list != list_of.end () && s_list->second == u_list->second
-				  && cleared_by_connect_by.count (u) == 0));
-		}
-	    }
-
-	  if (takeover)
-	    {
-	      u->proc.union_.flags |= takeover_flag[i];
-	    }
-	}
-    }
-}
-/* *INDENT-ON* */
-
-/*
  * pt_to_union_proc () - converts a PT_NODE tree of a query
  * 	                 union/intersection/difference to an XASL tree
  *   return: XASL_NODE, NULL indicates error
@@ -24369,7 +24216,6 @@ pt_to_union_proc (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE type)
     {
       xasl->proc.union_.left = left;
       xasl->proc.union_.right = right;
-      xasl->proc.union_.flags = 0;
 
       /* assume parse tree correct, and PT_DISTINCT only other possibility */
       xasl->option = (node->info.query.all_distinct == PT_ALL) ? Q_ALL : Q_DISTINCT;
@@ -26158,7 +26004,6 @@ pt_make_aptr_parent_node (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE typ
 
   scan_check_parallel_scan_possible (xasl, true);
   check_parallel_subquery_possible (xasl);
-  pt_set_union_takeover (xasl);
 
   if (pt_has_error (parser))
     {
@@ -32038,7 +31883,6 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 
   scan_check_parallel_scan_possible (xasl, true);
   check_parallel_subquery_possible (xasl);
-  pt_set_union_takeover (xasl);
 
   /* fill in XASL cache related information */
   if (xasl)

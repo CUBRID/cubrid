@@ -635,8 +635,8 @@ enum
 				 * carry the 8-byte [len][prev_len] header (type_list.hdr_size) */
   QFILE_FLAG_DEFER_FILE = 0x2000,	/* the temporary file is made with the first tuple (qfile_make_deferred_file ()):
 					 * tfile_vfid is NULL until then */
-  QFILE_FLAG_LHS_TAKEOVER = 0x4000,	/* UNION ALL may take over the first list file instead of copying it */
-  QFILE_FLAG_RHS_TAKEOVER = 0x8000	/* UNION ALL may take over the second list file instead of copying it */
+  QFILE_FLAG_TAKEOVER = 0x4000	/* UNION ALL may take over the first non-empty list file instead of copying it:
+				 * qfile_combine_two_list () only, which clears it before it opens a list */
 };
 
 /* hdr_size is the only truth about backward capability */

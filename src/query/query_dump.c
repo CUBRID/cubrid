@@ -3171,7 +3171,6 @@ qdump_print_xasl (xasl_node * xasl_p)
     case INTERSECTION_PROC:
       fprintf (foutput, "left xasl:%p\n", xasl_p->proc.union_.left);
       fprintf (foutput, "right xasl:%p\n", xasl_p->proc.union_.right);
-      fprintf (foutput, "takeover flags:%d\n", xasl_p->proc.union_.flags);
       break;
 
     case MERGELIST_PROC:

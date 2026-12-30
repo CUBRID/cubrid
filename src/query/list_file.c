@@ -274,7 +274,7 @@ static int qfile_copy_tuple (THREAD_ENTRY * thread_p, QFILE_LIST_ID * to_list_id
 static void qfile_close_and_free_list_file (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id);
 
 static QFILE_LIST_ID *qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1, QFILE_LIST_ID * list_id2,
-					int flag);
+					int flag, bool takeover);
 
 static SORT_STATUS qfile_get_next_sort_item (THREAD_ENTRY * thread_p, RECDES * recdes, void *arg);
 static int qfile_put_next_sort_item (THREAD_ENTRY * thread_p, const RECDES * recdes, void *arg);
@@ -2499,6 +2499,10 @@ qfile_combine_two_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * lhs_file_p, QFI
   int (*act_right_func) (THREAD_ENTRY * thread_p, QFILE_LIST_ID *, QFILE_TUPLE, int);
   int (*act_both_func) (THREAD_ENTRY * thread_p, QFILE_LIST_ID *, QFILE_TUPLE, int, QFILE_TUPLE, int);
   int lhs_hdr, rhs_hdr = 0;
+  bool takeover = QFILE_IS_FLAG_SET (flag, QFILE_FLAG_TAKEOVER);
+
+  /* the lists opened below are not taken over */
+  flag &= ~QFILE_FLAG_TAKEOVER;
 
   advance_func = NULL;
   act_left_func = NULL;
@@ -2514,7 +2518,7 @@ qfile_combine_two_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * lhs_file_p, QFI
 	  && (!QFILE_IS_FLAG_SET (flag, QFILE_FLAG_BACKWARD)
 	      || (QFILE_LIST_IS_BACKWARD (lhs_file_p) && QFILE_LIST_IS_BACKWARD (rhs_file_p))))
 	{
-	  return qfile_union_list (thread_p, lhs_file_p, rhs_file_p, flag);
+	  return qfile_union_list (thread_p, lhs_file_p, rhs_file_p, flag, takeover);
 	}
     }
 
@@ -3172,36 +3176,33 @@ qfile_close_and_free_list_file (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id
  *   list_id1(in): First list file identifier
  * 	 list_id2(in): Second list file identifier
  * 	 flag(in):
+ *   takeover(in): the first non-empty list file may become the result (QFILE_FLAG_TAKEOVER)
  *
  * Note: This routine takes the union of two list files by getting the
  *              tuples of the both list files and generates a new list file.
- *              The first non-empty list file becomes the result when the flag lets this routine take it over
- *              (QFILE_FLAG_LHS_TAKEOVER, QFILE_FLAG_RHS_TAKEOVER), and is then left empty; otherwise its tuples are
- *              copied, because it is read again after this union (CBRD-29114).
+ *              The first non-empty list file becomes the result when takeover is true, and is then left empty;
+ *              otherwise its tuples are copied, because it may be read again after this union (CBRD-29114).
  */
 static QFILE_LIST_ID *
-qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1_p, QFILE_LIST_ID * list_id2_p, int flag)
+qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1_p, QFILE_LIST_ID * list_id2_p, int flag,
+		  bool takeover)
 {
   QFILE_LIST_ID *result_list_id_p, *base, *tail;
-  bool takeover;
 
   if (list_id1_p->tuple_cnt == 0)
     {
       base = list_id2_p;
       tail = NULL;
-      takeover = QFILE_IS_FLAG_SET (flag, QFILE_FLAG_RHS_TAKEOVER);
     }
   else if (list_id2_p->tuple_cnt == 0)
     {
       base = list_id1_p;
       tail = NULL;
-      takeover = QFILE_IS_FLAG_SET (flag, QFILE_FLAG_LHS_TAKEOVER);
     }
   else
     {
       base = list_id1_p;
       tail = list_id2_p;
-      takeover = QFILE_IS_FLAG_SET (flag, QFILE_FLAG_LHS_TAKEOVER);
     }
 
   if (takeover)
