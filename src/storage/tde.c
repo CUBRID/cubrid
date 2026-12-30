@@ -1251,7 +1251,7 @@ namespace
     if (pool != NULL)
       {
 	pool->~tde_cipher_ctx_pool ();
-	cub_sys_free (pool, "tde cipher ctx pool");
+	shmem_free (pool);
       }
   }
 
@@ -1277,15 +1277,14 @@ namespace
     tde_cipher_ctx_pool *pool = static_cast<tde_cipher_ctx_pool *> (pthread_getspecific (tde_Cipher_ctx_key));
     if (pool == NULL && create)
       {
-	pool = static_cast<tde_cipher_ctx_pool *> (cub_sys_calloc (1, sizeof (tde_cipher_ctx_pool),
-								    "tde cipher ctx pool"));
+	pool = static_cast<tde_cipher_ctx_pool *> (shmem_calloc (SHMEM_ID_LOG_MGR, 1, sizeof (tde_cipher_ctx_pool)));
 	if (pool == NULL)
 	  {
 	    return NULL;
 	  }
 	if (pthread_setspecific (tde_Cipher_ctx_key, pool) != 0)
 	  {
-	    cub_sys_free (pool, "tde cipher ctx pool");
+	    shmem_free (pool);
 	    return NULL;
 	  }
       }
