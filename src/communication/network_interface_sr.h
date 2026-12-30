@@ -55,7 +55,7 @@ struct net_exec_log
 extern int net_exec_log_start (THREAD_ENTRY * thread_p, NET_EXEC_LOG * exec_log);
 extern void net_exec_log_error (THREAD_ENTRY * thread_p, const struct execution_info *info, int error_code);
 extern int net_exec_log_end (THREAD_ENTRY * thread_p, NET_EXEC_LOG * exec_log, struct execution_info *info,
-			     char **queryinfo_string, int *queryinfo_string_length);
+			     int bind_count, char *bind_data, char **queryinfo_string, int *queryinfo_string_length);
 extern void net_exec_log_free (NET_EXEC_LOG * exec_log);
 
 extern TRAN_STATE return_error_to_client (THREAD_ENTRY * thread_p, unsigned int rid);
@@ -140,6 +140,7 @@ extern void sboot_find_last_temp (THREAD_ENTRY * thread_p, unsigned int rid, cha
 extern void sboot_change_ha_mode (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sboot_notify_ha_log_applier_state (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sqst_update_statistics (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
+extern void sqst_update_new_index_statistics (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sqst_log_stats_progress (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sbtree_add_index (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sbtree_load_index (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
@@ -311,7 +312,7 @@ extern void sflashback_get_summary (THREAD_ENTRY * thread_p, unsigned int rid, c
 extern void sflashback_get_loginfo (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 
 /* PL */
-extern void splcsql_transfer_file (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
+extern void splcsql_compile (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void spl_call (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 
 /* memmon */

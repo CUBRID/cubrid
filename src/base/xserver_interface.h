@@ -212,6 +212,7 @@ extern int xstats_get_histograms (THREAD_ENTRY * thread_p, OID * class_oid, BTID
 				  const ATTR_ID * attr_ids, char **buffer, int *length);
 extern int xstats_update_statistics (THREAD_ENTRY * thread_p, OID * classoid, bool with_fullscan,
 				     CLASS_ATTR_NDV * class_attr_ndv);
+extern int xstats_update_new_index_statistics (THREAD_ENTRY * thread_p, OID * class_id_p);
 
 extern DKNPAGES xdisk_get_total_numpages (THREAD_ENTRY * thread_p, VOLID volid);
 extern DKNPAGES xdisk_get_free_numpages (THREAD_ENTRY * thread_p, VOLID volid);

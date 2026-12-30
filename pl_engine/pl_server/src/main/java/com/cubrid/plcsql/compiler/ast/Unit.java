@@ -30,87 +30,44 @@
 
 package com.cubrid.plcsql.compiler.ast;
 
-import com.cubrid.plcsql.compiler.visitor.AstVisitor;
 import java.sql.*;
+import java.util.Locale;
 import org.antlr.v4.runtime.ParserRuleContext;
 
-public class Unit extends AstNode {
-
-    @Override
-    public <R> R accept(AstVisitor<R> visitor) {
-        return visitor.visitUnit(this);
-    }
+public abstract class Unit extends AstNode {
 
     public final boolean connectionRequired;
-    public final DeclRoutine routine;
     public final String owner;
-    public final String compileSeqNo;
 
-    public Unit(
-            ParserRuleContext ctx,
-            boolean connectionRequired,
-            DeclRoutine routine,
-            String owner,
-            String compileSeqNo) {
+    public Unit(ParserRuleContext ctx, boolean connectionRequired, String owner) {
         super(ctx);
 
-        assert routine.scope.level == 1;
-
         this.connectionRequired = connectionRequired;
-        this.routine = routine;
         this.owner = owner;
-        this.compileSeqNo = compileSeqNo;
     }
 
-    public String getJavaSignature() {
+    public abstract String getClassName();
 
-        String ret;
-        if (routine.paramList == null) {
-            ret = String.format("%s.%s()", getClassName(), routine.name);
-        } else {
-            boolean first = true;
-            StringBuffer sbuf = new StringBuffer();
-            for (DeclParam dp : routine.paramList.nodes) {
-                if (first) {
-                    first = false;
-                } else {
-                    sbuf.append(", ");
-                }
-
-                sbuf.append(dp.toJavaSignature());
-            }
-
-            ret = String.format("%s.%s(%s)", getClassName(), routine.name, sbuf.toString());
-        }
-
-        if (routine.isProcedure()) {
-            return ret;
-        } else {
-            return (ret + " return " + routine.retTypeSpec.type.fullJavaType);
-        }
+    // Injective, length-prefixed encoding of (owner, name) into a Java class name:
+    //   <kind>_<ownerLen>_<owner>_<name>
+    protected static String encodeClassName(String kind, String owner, String name) {
+        return String.format("%s_%d_%s_%s", kind, owner.length(), owner, name);
     }
 
-    public String getClassName() {
-
-        if (className == null) {
-            String kindStr = routine.isProcedure() ? "Proc" : "Func";
-            className =
-                    String.format(
-                            "%s_%d_%s_%s_%s_%d",
-                            kindStr,
-                            owner.length(),
-                            owner,
-                            routine.name,
-                            compileSeqNo,
-                            System.currentTimeMillis());
+    // The inverse of encodeClassName (): the <owner>.<name> of the unit of a generated class, in
+    // lowercase as the server prints it, to show to users instead of the class name.
+    //   com.cubrid.plcsql.generated.Pckg_3_DBA_PZ$Inner -> dba.pz
+    public static String decodeClassName(String className) {
+        String s = className.substring(className.lastIndexOf('.') + 1);
+        int dollar = s.indexOf('$');
+        if (dollar >= 0) {
+            s = s.substring(0, dollar);
         }
-
-        return className;
+        s = s.substring(s.indexOf('_') + 1); // 3_DBA_PZ
+        int sep = s.indexOf('_');
+        int len = Integer.parseInt(s.substring(0, sep));
+        String owner = s.substring(sep + 1, sep + 1 + len);
+        String name = s.substring(sep + 2 + len);
+        return (owner + "." + name).toLowerCase(Locale.ROOT);
     }
-
-    // ------------------------------------------
-    // Private
-    // ------------------------------------------
-
-    private String className;
 }

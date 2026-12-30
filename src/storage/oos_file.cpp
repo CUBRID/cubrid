@@ -3232,6 +3232,34 @@ oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer
 
 
 
+/* pgbuf_fix_if_not_deallocated during the analysis and redo phases of restart recovery, where
+ * log_recovery_finish_all_postpone reruns the reclaims of committed intents. In these phases
+ * pgbuf_fix_if_not_deallocated reports every failed fix as a deallocated page, with the error of the fix still set.
+ * A page that cannot be read from its volume is not deallocated: its chunks are still on it. Its ER_IO_READ is
+ * returned, so the reclaim reports the chain it leaves (oos_reclaim_skip_if_permanent) instead of skipping it
+ * as gone without a word, or deleting the chunks before the unreadable one and leaving the rest unlinked
+ * (CBRD-29065). Any other failed fix stays a deallocated page, and its error is dropped. */
+static int
+oos_fix_page_if_not_deallocated_in_redo (THREAD_ENTRY *thread_p, const VPID &vpid, PGBUF_LATCH_MODE latch_mode,
+    PAGE_PTR &page_out)
+{
+  /* Read the error of this fix alone: an error an earlier step left set must not make a deallocated page look
+   * unreadable. */
+  er_stack_push ();
+  int error = pgbuf_fix_if_not_deallocated (thread_p, &vpid, latch_mode, PGBUF_UNCONDITIONAL_LATCH, &page_out);
+  if (error == NO_ERROR && page_out == NULL && er_errid () == ER_IO_READ)
+    {
+      error = ER_IO_READ;
+    }
+  if (error != NO_ERROR)
+    {
+      er_stack_pop_and_keep_error ();
+      return error;
+    }
+  er_stack_pop ();
+  return NO_ERROR;
+}
+
 /* Fixes the page an OOS OID names, for a read, a delete or a probe, and decides under the latch
  * whether that page can still hold the chunk the OID was issued for (CBRD-26950). An OOS OID is a
  * physical address, so since it was issued the page may have been deallocated, or it may have begun
@@ -3241,7 +3269,8 @@ oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer
  * target as stale; the page type is checked BEFORE any slotted-page interpretation because the bytes
  * of a retyped page are not a slotted-page header. Only a live OOS page is returned latched; the
  * caller then inspects the slot and, for a chain head, the stamp. Operational failures (I/O,
- * interrupt) are propagated with their error set.
+ * interrupt) are propagated with their error set, also during restart recovery
+ * (oos_fix_page_if_not_deallocated_in_redo).
  * The deallocation-tolerant fix first proves the page's sector is still reserved, which is what
  * keeps the debug page-validation level from failing the fetch of a page whose sector was released;
  * after restart recovery disk_manager satisfies that check from an in-memory sector-allocation
@@ -3252,7 +3281,15 @@ oos_fix_page_if_oos (THREAD_ENTRY *thread_p, const OID &oid, PGBUF_LATCH_MODE la
   VPID vpid = {oid.pageid, oid.volid};
 
   page_out = NULL;
-  int error = pgbuf_fix_if_not_deallocated (thread_p, &vpid, latch_mode, PGBUF_UNCONDITIONAL_LATCH, &page_out);
+  int error;
+  if (log_is_in_crash_recovery_and_not_yet_completes_redo ())
+    {
+      error = oos_fix_page_if_not_deallocated_in_redo (thread_p, vpid, latch_mode, page_out);
+    }
+  else
+    {
+      error = pgbuf_fix_if_not_deallocated (thread_p, &vpid, latch_mode, PGBUF_UNCONDITIONAL_LATCH, &page_out);
+    }
   if (error != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -4472,9 +4509,9 @@ oos_read_chunk_header_on_fixed_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, 
   if (code != S_SUCCESS)
     {
       /* The slot is occupied (oos_is_slot_empty), so its record is unreadable only on a corrupted page. Report a
-       * corrupted chain, which the committed reclaim reports and skips (oos_reclaim_skip_if_permanent). Any other
-       * error would stop the server (oos_reclaim_fail_stop), and restart recovery would rerun the reclaim and stop
-       * at the same slot again. */
+       * corrupted chain, which the committed reclaim reports and skips (oos_reclaim_skip_if_permanent). An error
+       * that is not in that class would stop the server (oos_reclaim_fail_stop), and the rerun of the reclaim
+       * would stop at the same slot again. */
       oos_error ("spage_get_record failed on an occupied slot at volid=%d, pageid=%d, slotid=%d",
 		 OID_AS_ARGS (&chunk_oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
@@ -5058,10 +5095,11 @@ oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
  *       RVOOS_NOTIFY_VACUUM consumer. An error leaves the linked prefix that a rerun finishes; the
  *       postpone callers stop the server rather than report the reclaim as done (fail-stop), so
  *       restart recovery reruns their durable postpone. The notification consumer leaves a wait that
- *       timed out to a later run of its log block instead (CBRD-28377). A malformed chain is the exception: a rerun
- *       fails the same way, so the callers leave it (oos_reclaim_skip_if_permanent). A malformed reference or link
- *       is rejected by the read-only walk before anything is modified; a slot that only the delete pass finds
- *       unreadable (a corrupted page) stops the delete after the chunks behind it were deleted.
+ *       timed out to a later run of its log block instead (CBRD-28377). A malformed chain, or one with a page that
+ *       cannot be read, is the exception: a rerun fails the same way, so the callers leave it
+ *       (oos_reclaim_skip_if_permanent). A malformed reference or link is rejected by the read-only walk before
+ *       anything is modified; a slot that only the delete pass finds unreadable (a corrupted page) stops the delete
+ *       after the chunks behind it were deleted.
  *
  *       Every page the delete empties enters the file's emptied-page set, which the next growth checks.
  */
@@ -5361,15 +5399,16 @@ oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const
 				     cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()), flags);
 }
 
-/* Stops the server when a reclaim that the caller already committed cannot finish. The run-postpone
- * record that would mark the reclaim done is not written, so restart recovery reruns the durable
- * postpone and the reclaimer finishes the linked prefix it left (fail-stop policy, 2026-11-05).
- * Reporting the reclaim as done would leak the chunks for good. */
+/* Stops the server when a reclaim that the caller already committed cannot finish. Nothing marks the
+ * reclaim done: the run-postpone record of a postpone is not written, so restart recovery reruns the
+ * durable postpone, and the log block of a vacuum notification is not marked done, so vacuum processes
+ * it again after the restart. The rerun finishes the linked prefix the reclaimer left (fail-stop policy,
+ * 2026-11-05). Reporting the reclaim as done would leak the chunks for good. */
 static void
 oos_reclaim_fail_stop (THREAD_ENTRY *thread_p, int error, const VFID &oos_vfid, const oos_chain_ref &ref)
 {
   oos_error ("OOS reclaim of committed intent failed (error %d) for file %d|%d chain oid={vol=%d,page=%d,slot=%d}"
-	     " stamp %lld|%d; stopping so restart recovery reruns it", error, VFID_AS_ARGS (&oos_vfid),
+	     " stamp %lld|%d; stopping so a rerun after the restart finishes it", error, VFID_AS_ARGS (&oos_vfid),
 	     OID_AS_ARGS (&ref.head_oid), LSA_AS_ARGS (&ref.identity_stamp));
 #if defined(CUBRID_UNIT_TEST_ENABLED)
   if (oos_Test_reclaim_fail_stop_hook != NULL)
@@ -5398,14 +5437,30 @@ oos_reclaim_fail_stop (THREAD_ENTRY *thread_p, int error, const VFID &oos_vfid, 
   logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "oos_reclaim: committed reclaim failed with error %d", error);
 }
 
-/* Returns true, after reporting the chain, for an error that a rerun of the same reclaim hits again: a malformed
- * chain or intent, rejected before anything is modified, or a corrupted chunk, which can also stop a delete after
- * the chunks behind it were deleted. Stopping the server cannot finish such a reclaim, because
- * restart recovery reruns the same postpone and stops again, so the database never opens. The chain is left in
- * place as a space leak. Any other error may clear on a rerun and stays a fail-stop. */
+/* Returns true, after reporting the chain, for an error that a rerun of the same reclaim usually hits again:
+ *   - a malformed chain or intent, rejected before anything is modified, or a corrupted chunk, which can also stop a
+ *     delete after the chunks behind it were deleted;
+ *   - a page of the chain that cannot be read from its volume (ER_IO_READ). The device and the kernel retry a read
+ *     before they fail it, so a rerun usually fails the same way. A read error that would clear on a rerun, such as
+ *     one from a network file system, also leaves its chain (OOS-ADR-0013, CBRD-29065). The ER_IO_READ report before
+ *     this one names the page.
+ * Stopping the server cannot finish such a reclaim: restart recovery reruns the same postpone, or vacuum the same
+ * log block, and stops again at the same page, so the database never opens or never stays up. The chain is left in
+ * place as a space leak. Any other error may clear on a rerun and stays a fail-stop. A heap header that cannot be
+ * read is not handled here: the postpone leaves every chain of its intent (oos_rv_reclaim_on_postpone), and vacuum's
+ * notification consumer runs the log block again later (oos_reclaim_notified_chains, CBRD-27933). */
 static bool
 oos_reclaim_skip_if_permanent (int error, const VFID &oos_vfid, const oos_chain_ref &ref)
 {
+  if (error == ER_IO_READ)
+    {
+      oos_error ("OOS reclaim of committed intent skipped a chain with an unreadable page (error %d) in file %d|%d"
+		 " chain oid={vol=%d,page=%d,slot=%d} stamp %lld|%d; the chain is left in place as a space leak, except"
+		 " chunks after the unreadable one that were already deleted", error, VFID_AS_ARGS (&oos_vfid),
+		 OID_AS_ARGS (&ref.head_oid), LSA_AS_ARGS (&ref.identity_stamp));
+      er_clear ();
+      return true;
+    }
   if (error != ER_HEAP_OOS_CORRUPTED_RECORD && error != ER_HEAP_OOS_INVALID_ARGUMENT)
     {
       return false;
@@ -5450,10 +5505,11 @@ oos_reclaim_defer_notification (int error, const oos_reclaim_intent_header &head
 }
 
 /* Fills in the OOS file of a reclaim intent that names only its heap file (oos_log_heap_reclaim_intent), from the
- * heap header; with OOS_RECLAIM_INTERNAL_LOB, the heap's internal LOB file. Returns the error of a failed header read, which may clear on a rerun, or
- * ER_HEAP_OOS_CORRUPTED_RECORD when the intent names no file or the heap has no OOS file, which a rerun hits
- * again. Each failure names the heap, because the skip or fail-stop report that follows names only the OOS file,
- * which is still unknown. The arguments are spelled out for cppcheck, as in oos_rv_dump_reclaim_intent. */
+ * heap header; with OOS_RECLAIM_INTERNAL_LOB, the heap's internal LOB file. Returns the error of a failed header
+ * read, which may clear on a rerun unless it is ER_IO_READ, or ER_HEAP_OOS_CORRUPTED_RECORD when the intent names
+ * no file or the heap has no OOS file, which a rerun hits again. Each failure names the heap, because the skip or
+ * fail-stop report that follows names only the OOS file, which is still unknown. The arguments are spelled out for
+ * cppcheck, as in oos_rv_dump_reclaim_intent. */
 static int
 oos_resolve_intent_vfid (THREAD_ENTRY *thread_p, oos_reclaim_intent_header &header)
 {
@@ -5641,10 +5697,11 @@ class oos_reclaim_batch_context
  * converges on rerun, so a rerun of a finished or partly finished reclaim is safe. An intent that names
  * only the heap file (oos_log_heap_reclaim_intent) finds the OOS file in the heap header first; with logging
  * on, this thread holds no heap page here, so the wait for the header closes no latch cycle (CBRD-28012). A
- * malformed chain is left and reported, and the others are reclaimed (oos_reclaim_skip_if_permanent); so is
- * an intent whose heap has no OOS file. Any other error does not return: it stops the server before the
- * postpone is marked done (oos_reclaim_fail_stop). That includes a wait that timed out: unlike vacuum's
- * notification consumer, a postpone has no later run to leave it to (CBRD-28377).
+ * malformed chain, or one with a page that cannot be read, is left and reported, and the others are reclaimed
+ * (oos_reclaim_skip_if_permanent); so is an intent whose heap has no OOS file, or whose heap header cannot be read.
+ * Any other error does not return: it stops the server before the postpone is marked done (oos_reclaim_fail_stop).
+ * That includes a wait that timed out: unlike vacuum's notification consumer, a postpone has no later run to leave
+ * it to (CBRD-28377).
  */
 int
 oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
@@ -5694,7 +5751,21 @@ oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
 	    {
 	      first_ref = refs.front ();
 	    }
-	  if (oos_reclaim_skip_if_permanent (error, header.oos_vfid, first_ref))
+	  if (error == ER_IO_READ)
+	    {
+	      /* The header names the OOS file of every chain of the intent, so all of them are left. A rerun usually
+	       * fails the same way (oos_reclaim_skip_if_permanent). */
+	      oos_error ("OOS reclaim of committed intent skipped the chains of an intent whose heap header cannot be"
+			 " read (error %d): heap %d|%d|%d, %d chains, first chain oid={vol=%d,page=%d,slot=%d} stamp"
+			 " %lld|%d; the chains are left in place as a space leak", error,
+			 (int) header.heap_hfid.vfid.volid, (int) header.heap_hfid.vfid.fileid,
+			 (int) header.heap_hfid.hpgid, header.n_refs, OID_AS_ARGS (&first_ref.head_oid),
+			 LSA_AS_ARGS (&first_ref.identity_stamp));
+	      er_clear ();
+	      /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
+	      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+	    }
+	  else if (oos_reclaim_skip_if_permanent (error, header.oos_vfid, first_ref))
 	    {
 	      /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
 	      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
@@ -5882,9 +5953,10 @@ oos_rv_update_drop_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
  *	     turns into a later run of the block, as vacuum does for a heap record (CBRD-27933); or, when
  *	     defer_transient is set, ER_VACUUM_OOS_RECLAIM_DEFERRED for a wait that timed out or a failed
  *	     allocation in the reclaim (oos_reclaim_error_is_transient), which the caller also turns into a later
- *	     run of the block (CBRD-28377). A malformed notification or chain, and a heap without an OOS file, are
- *	     reported and skipped, because a rerun fails the same way (oos_reclaim_skip_if_permanent). Any other
- *	     reclaim failure stops the server (fail-stop), so the block is processed again after restart
+ *	     run of the block (CBRD-28377). A malformed notification or chain, a chain with a page that cannot be
+ *	     read, and a heap without an OOS file, are reported and skipped, because a rerun fails the same way
+ *	     (oos_reclaim_skip_if_permanent). Any other reclaim failure stops the server (fail-stop), so the block
+ *	     is processed again after restart
  *   thread_p(in): vacuum worker
  *   notify_data(in): undo data of the record
  *   notify_length(in): its length
