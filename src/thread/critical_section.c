@@ -647,7 +647,7 @@ csect_enter_critical_section (THREAD_ENTRY * thread_p, SYNC_CRITICAL_SECTION * c
 
   if (MONITOR_WAITING_THREAD (tv_diff))
     {
-      if (csect->cs_index > 0)
+      if (csect->cs_index >= 0)
 	{
 	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_MNT_WAITING_THREAD, 3, csect_name (csect),
 		  prm_get_integer_value (PRM_ID_MNT_WAITING_THREAD), TO_MSEC (tv_diff));
@@ -867,7 +867,7 @@ csect_enter_critical_section_as_reader (THREAD_ENTRY * thread_p, SYNC_CRITICAL_S
 
   if (MONITOR_WAITING_THREAD (tv_diff))
     {
-      if (csect->cs_index > 0)
+      if (csect->cs_index >= 0)
 	{
 	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_MNT_WAITING_THREAD, 3, csect_name (csect),
 		  prm_get_integer_value (PRM_ID_MNT_WAITING_THREAD), TO_MSEC (tv_diff));
@@ -1127,7 +1127,7 @@ csect_demote_critical_section (THREAD_ENTRY * thread_p, SYNC_CRITICAL_SECTION * 
 
   if (MONITOR_WAITING_THREAD (tv_diff))
     {
-      if (csect->cs_index > 0)
+      if (csect->cs_index >= 0)
 	{
 	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_MNT_WAITING_THREAD, 3, csect_name (csect),
 		  prm_get_integer_value (PRM_ID_MNT_WAITING_THREAD), TO_MSEC (tv_diff));
@@ -1335,7 +1335,7 @@ csect_promote_critical_section (THREAD_ENTRY * thread_p, SYNC_CRITICAL_SECTION *
 
   if (MONITOR_WAITING_THREAD (tv_diff))
     {
-      if (csect->cs_index > 0)
+      if (csect->cs_index >= 0)
 	{
 	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_MNT_WAITING_THREAD, 3, csect_name (csect),
 		  prm_get_integer_value (PRM_ID_MNT_WAITING_THREAD), TO_MSEC (tv_diff));
