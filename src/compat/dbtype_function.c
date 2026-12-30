@@ -20,7 +20,7 @@
 
 #define API_ACTIVE_CHECKS
 
-#include "db.h"			// must be before dbtype_function.h for bool definition
+#include "db.h"
 #include "dbtype_function.h"
 
 #include "db_set.h"
@@ -33,10 +33,13 @@
 #include "set_object.h"
 #include "system_parameter.h"
 
-// hidden functions (suppress -Wmissing-prototypes and -Wimplicit-function-declaration)
-int db_make_db_char (DB_VALUE * value, const INTL_CODESET codeset, const int collation_id, const char *str,
-		     const int size);
-DB_TYPE setobj_type (struct setobj *set);
+/* hidden functions: dbtype_function.h does not declare them. They have C names as the other functions do. */
+extern "C"
+{
+  int db_make_db_char (DB_VALUE * value, const INTL_CODESET codeset, const int collation_id, const char *str,
+		       const int size);
+  DB_TYPE setobj_type (struct setobj *set);
+}
 
 #include "numeric_opfunc.h"
 #include "dbtype_function.i"

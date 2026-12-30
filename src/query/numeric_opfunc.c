@@ -42,9 +42,7 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 
-#if defined (__cplusplus)
 #include <cmath>
-#endif
 
 #include "dbtype.h"
 
@@ -7197,7 +7195,8 @@ numeric_coerce_value_to_num (const DB_VALUE *src, DB_VALUE *dest, DB_DATA_STATUS
     }
   else
     {
-      static_assert (SRC != SRC, "missing numeric source conversion");
+      /* always false here: DB_TYPE_NUMERIC is handled above */
+      static_assert (SRC == DB_TYPE_NUMERIC, "missing numeric source conversion");
     }
 
 
@@ -7722,14 +7721,23 @@ numeric_db_value_print (const DB_VALUE * val, char *buf)
   /* Remove the extra padded zeroes and add the decimal point */
   nbuf = 0;
   temp_size = (int) strnlen (temp, sizeof (temp));
-  for (i = 0; i < temp_size; i++)
-    {
-      /* Add the negative sign */
-      if (temp[i] == '-')
-	{
-	  buf[nbuf++] = '-';
-	}
+  i = 0;
 
+  /* Add the negative sign */
+  if (temp[0] == '-')
+    {
+      buf[nbuf++] = '-';
+      i++;
+    }
+
+  /* Skip the padded zeroes above the last digit of the integer part: most of temp for a usual number */
+  while (i < temp_size - 1 && i < temp_size - scale - 1 && temp[i] == '0')
+    {
+      i++;
+    }
+
+  for (; i < temp_size; i++)
+    {
       /* Add decimal point */
       if (i == temp_size - scale)
 	{

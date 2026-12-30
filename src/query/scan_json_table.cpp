@@ -129,7 +129,7 @@ namespace cubscan
 
       if (m_process_doc == NULL)
 	{
-	  assert (false);
+	  assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 	  return ER_FAILED;
 	}
 
@@ -381,6 +381,13 @@ namespace cubscan
 	}
       else
 	{
+	  if (node.m_is_iterable_node && node.m_iterator == NULL)
+	    {
+	      // init_iterators () found no memory
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+
 	  // start cursor based on input document
 	  cursor_arg.start_json_iterator ();
 	}

@@ -67,7 +67,6 @@
 #if defined (SERVER_MODE) && !defined (WINDOWS)
 #include <pthread.h>
 #endif /* SERVER_MODE && !WINDOWS */
-#include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -309,13 +308,8 @@ static unsigned int er_Eid = 0;
 static FILE *er_Event_pipe = NULL;
 #if !defined(WINDOWS)
 static int er_Event_pid = -1;
-#endif
+#endif /* not WINDOWS */
 static bool er_Event_started = false;
-
-static FILE *er_event_open (const char *command);
-static void er_event_close (bool wait_child);
-static jmp_buf er_Event_jmp_buf;
-static SIGNAL_HANDLER_FUNCTION saved_Sig_handler;
 
 /* Other supporting global variables */
 static bool er_Logfile_opened = false;
@@ -384,10 +378,15 @@ static void er_stmt_fail_save_on_push (void);
 static void er_stmt_fail_restore_on_pop (bool keep_error);
 #endif /* !SERVER_MODE */
 
-static void er_event_sigpipe_handler (int sig);
-static void er_event (void);
+#if !defined(WINDOWS)
+static bool er_event_block_sigpipe (sigset_t * saved_mask);
+static void er_event_unblock_sigpipe (const sigset_t * saved_mask, bool was_pending);
+#endif /* not WINDOWS */
+static bool er_event_send (FILE * pipe, const char *fmt, ...) __attribute__ ((format (printf, 2, 3)));
+static void er_event_close (FILE * pipe);
+static void er_event_end_broken_pipe (FILE * pipe);
+static FILE *er_event (void);
 static int er_event_init (void);
-static void er_event_final (void);
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
 static void er_set_access_log_filename (void);
@@ -399,9 +398,9 @@ static FILE *er_file_backup (FILE * fp, const char *path);
 
 static bool er_call_stack_dump_needed (int severity, int err_id);
 static void er_log_call_stack (const char *entry_name, FILE * log_fh, long log_pos);
-static void er_notify_event_on_error (int err_id);
+static FILE *er_notify_event_on_error (int err_id);
 static int er_set_internal (int severity, const char *file_name, const int line_no, int err_id, int num_args,
-			    bool include_os_error, FILE * fp, va_list * ap_ptr);
+			    const char *reason, FILE * fp, va_list * ap_ptr);
 static void er_log (int err_id);
 static void er_stop_on_error (void);
 
@@ -446,107 +445,157 @@ er_get_msglog_filename (void)
   return er_Msglog_filename;
 }
 
+#if !defined(WINDOWS)
 /*
- * er_event_sigpipe_handler
+ * er_event_block_sigpipe - block SIGPIPE in this thread
+ *   return: true if the signal was already pending
+ *   saved_mask(out): signal mask of the thread before this call
+ *
+ * Note: a write to the event handler raises SIGPIPE in the thread that writes, if the handler has ended. The signal
+ *	 is blocked and then taken back, so that the handler of the signal in this process does not run.
+ */
+static bool
+er_event_block_sigpipe (sigset_t * saved_mask)
+{
+  sigset_t sigpipe_mask, pending_mask;
+
+  sigemptyset (&sigpipe_mask);
+  sigaddset (&sigpipe_mask, SIGPIPE);
+  (void) pthread_sigmask (SIG_BLOCK, &sigpipe_mask, saved_mask);
+
+  sigemptyset (&pending_mask);
+  (void) sigpending (&pending_mask);
+
+  return sigismember (&pending_mask, SIGPIPE) == 1;
+}
+
+/*
+ * er_event_unblock_sigpipe - take back a SIGPIPE raised since er_event_block_sigpipe (), and restore the signal mask
+ *   return: none
+ *   saved_mask(in): signal mask to restore
+ *   was_pending(in): result of er_event_block_sigpipe (); a signal that was pending before it stays
  */
 static void
-er_event_sigpipe_handler (int sig)
+er_event_unblock_sigpipe (const sigset_t * saved_mask, bool was_pending)
 {
-  _longjmp (er_Event_jmp_buf, 1);
+  if (!was_pending)
+    {
+      sigset_t sigpipe_mask;
+      const struct timespec no_wait = { 0, 0 };
+
+      sigemptyset (&sigpipe_mask);
+      sigaddset (&sigpipe_mask, SIGPIPE);
+      while (sigtimedwait (&sigpipe_mask, NULL, &no_wait) == -1 && errno == EINTR)
+	{
+	  ;
+	}
+    }
+  (void) pthread_sigmask (SIG_SETMASK, saved_mask, NULL);
+}
+#endif /* not WINDOWS */
+
+/*
+ * er_event_send - write a message to the event handler
+ *   return: false if the pipe is broken, which means that the event handler has ended
+ *   pipe(in): pipe to the event handler
+ *   fmt(in): format of the message
+ */
+static bool
+er_event_send (FILE * pipe, const char *fmt, ...)
+{
+  va_list ap;
+  bool is_broken = false;
+#if !defined(WINDOWS)
+  sigset_t saved_mask;
+  bool was_pending = er_event_block_sigpipe (&saved_mask);
+#endif /* not WINDOWS */
+
+  va_start (ap, fmt);
+  if (vfprintf (pipe, fmt, ap) < 0 || fflush (pipe) != 0)
+    {
+      is_broken = (errno == EPIPE);
+    }
+  va_end (ap);
+
+#if !defined(WINDOWS)
+  er_event_unblock_sigpipe (&saved_mask, was_pending);
+#endif /* not WINDOWS */
+
+  return !is_broken;
+}
+
+/*
+ * er_event_close - close the pipe to the event handler, and wait until the handler ends
+ *   return: none
+ *   pipe(in): pipe to the event handler
+ */
+static void
+er_event_close (FILE * pipe)
+{
+#if !defined(WINDOWS)
+  /* the close writes again what a broken pipe did not take */
+  sigset_t saved_mask;
+  bool was_pending = er_event_block_sigpipe (&saved_mask);
+  int event_pid = er_Event_pid;
+
+  er_Event_pid = -1;
+  (void) process_close_write_pipe (pipe, event_pid);
+  er_event_unblock_sigpipe (&saved_mask, was_pending);
+#else /* WINDOWS */
+  (void) pclose (pipe);
+#endif /* WINDOWS */
+}
+
+/*
+ * er_event_end_broken_pipe - report that the event handler has ended, and close the pipe to it
+ *   return: none
+ *   pipe(in): pipe that er_event_send () found broken; er_Event_pipe does not refer to it any more
+ *
+ * Note: this function sets an error, so the caller must not hold er_Log_file_mutex. The current error stays the same.
+ */
+static void
+er_event_end_broken_pipe (FILE * pipe)
+{
+  if (er_Hasalready_initiated)
+    {
+      er_stack_push ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_EV_BROKEN_PIPE, 1, prm_get_string_value (PRM_ID_EVENT_HANDLER));
+      er_stack_pop ();
+    }
+  er_event_close (pipe);
 }
 
 /*
  * er_event - Notify a error event to the handler
- *   return: none
+ *   return: NULL, or the pipe if the event handler has ended. The caller passes it to er_event_end_broken_pipe ().
+ *
+ * Note: the caller holds er_Log_file_mutex, so this function cannot report the broken pipe.
  */
-static void
+static FILE *
 er_event (void)
 {
   int err_id, severity, nlevels, line_no;
   const char *file_name, *msg;
-  /* read once: er_event_close () of another thread sets it to NULL */
-  FILE *const event_pipe = er_Event_pipe;
+  FILE *broken_pipe;
 
-  if (event_pipe == NULL || er_Event_started == false)
+  if (er_Event_pipe == NULL || er_Event_started == false)
     {
-      return;
+      return NULL;
     }
 
   /* Get the most detailed error message available */
   er_all (&err_id, &severity, &nlevels, &line_no, &file_name, &msg);
 
-#if !defined(WINDOWS)
-  saved_Sig_handler = os_set_signal_handler (SIGPIPE, er_event_sigpipe_handler);
-#endif /* not WINDOWS */
-  if (_setjmp (er_Event_jmp_buf) == 0)
+  if (er_event_send (er_Event_pipe, "%d %s %s\n", err_id, ER_SEVERITY_STRING (severity), msg))
     {
-      fprintf (event_pipe, "%d %s %s\n", err_id, ER_SEVERITY_STRING (severity), msg);
-      fflush (event_pipe);
+      return NULL;
     }
-  else
-    {
-      er_Event_started = false;
-      if (er_Hasalready_initiated)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_EV_BROKEN_PIPE, 1, prm_get_string_value (PRM_ID_EVENT_HANDLER));
-	}
-      if (er_Event_pipe != NULL)
-	{
-	  er_event_close (false);
-	}
-    }
-#if !defined(WINDOWS)
-  os_set_signal_handler (SIGPIPE, saved_Sig_handler);
-#endif /* not WINDOWS */
-}
 
-/*
- * er_event_open () - start the event handler
- *   return: stream to the standard input of the handler, or NULL
- *   command(in): event handler command
- *
- * Note: the handler lives as long as this process. It must not keep the descriptors of whoever started this process,
- *       or a pipe to that caller never sees EOF (CBRD-27443); in a background process its output goes to the
- *       console log of the process.
- */
-static FILE *
-er_event_open (const char *command)
-{
-#if defined(WINDOWS)
-  return popen (command, "w");
-#else /* WINDOWS */
-  return process_open_write_pipe (command, process_get_console_name (), &er_Event_pid);
-#endif /* WINDOWS */
-}
-
-/*
- * er_event_close () - close the pipe to the event handler
- *   wait_child(in): wait for the handler to exit (as pclose); otherwise only close the stream (Windows only: on
- *                   Linux the handler is always waited for, as fclose of a popen stream did, so it leaves no zombie)
- */
-static void
-er_event_close (bool wait_child)
-{
-#if defined(WINDOWS)
-  if (wait_child)
-    {
-      pclose (er_Event_pipe);
-    }
-  else
-    {
-      fclose (er_Event_pipe);
-    }
+  broken_pipe = er_Event_pipe;
   er_Event_pipe = NULL;
-#else /* WINDOWS */
-  FILE *event_pipe = er_Event_pipe;
-  int event_pid = er_Event_pid;
+  er_Event_started = false;
 
-  (void) wait_child;
-  /* first, so that no other thread writes to the closed stream while this one waits for the handler */
-  er_Event_pipe = NULL;
-  er_Event_pid = -1;
-  (void) process_close_write_pipe (event_pipe, event_pid);
-#endif /* WINDOWS */
+  return broken_pipe;
 }
 
 /*
@@ -555,114 +604,87 @@ er_event_close (bool wait_child)
 static int
 er_event_init (void)
 {
-  volatile int error = NO_ERROR;
   const char *msg;
 
-#if !defined(WINDOWS)
-  saved_Sig_handler = os_set_signal_handler (SIGPIPE, er_event_sigpipe_handler);
-#endif /* not WINDOWS */
-  if (_setjmp (er_Event_jmp_buf) == 0)
-    {
-      er_Event_started = false;
-      if (er_Event_pipe != NULL)
-	{
-	  if (er_Hasalready_initiated)
-	    {
-	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_EV_STOPPED, 0);
-	    }
-	  msg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_EV_STOPPED);
-	  fprintf (er_Event_pipe, "%d %s %s", ER_EV_STOPPED, ER_SEVERITY_STRING (ER_NOTIFICATION_SEVERITY),
-		   (msg ? msg : "?"));
+  er_event_final ();
 
-	  fflush (er_Event_pipe);
-	  er_event_close (true);
-	}
-
-      er_Event_pipe = er_event_open (prm_get_string_value (PRM_ID_EVENT_HANDLER));
-      if (er_Event_pipe != NULL)
-	{
-	  if (er_Hasalready_initiated)
-	    {
-	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_EV_STARTED, 0);
-	    }
-	  msg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_EV_STARTED);
-	  fprintf (er_Event_pipe, "%d %s %s", ER_EV_STARTED, ER_SEVERITY_STRING (ER_NOTIFICATION_SEVERITY),
-		   (msg ? msg : "?"));
-
-	  fflush (er_Event_pipe);
-	  er_Event_started = true;
-	}
-      else
-	{
-	  if (er_Hasalready_initiated)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_EV_CONNECT_HANDLER, 1,
-		      prm_get_string_value (PRM_ID_EVENT_HANDLER));
-	    }
-	  error = ER_EV_CONNECT_HANDLER;
-	}
-    }
-  else
+#if defined(WINDOWS)
+  er_Event_pipe = popen (prm_get_string_value (PRM_ID_EVENT_HANDLER), "w");
+#else /* WINDOWS */
+  /* the handler must not keep the descriptors of whoever started this process, or a pipe to that caller never sees EOF
+   * (CBRD-27443). In a background process its output goes to the console log of the process. The pipe is closed on exec:
+   * the handler ends when the pipe is closed, so a program started later, such as cub_pl, must not keep it open. */
+  er_Event_pipe =
+    process_open_write_pipe (prm_get_string_value (PRM_ID_EVENT_HANDLER), process_get_console_name (), &er_Event_pid);
+#endif /* WINDOWS */
+  if (er_Event_pipe == NULL)
     {
       if (er_Hasalready_initiated)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_EV_BROKEN_PIPE, 1, prm_get_string_value (PRM_ID_EVENT_HANDLER));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_EV_CONNECT_HANDLER, 1,
+		  prm_get_string_value (PRM_ID_EVENT_HANDLER));
 	}
-      if (er_Event_pipe != NULL)
-	{
-	  er_event_close (false);
-	}
-      error = ER_EV_BROKEN_PIPE;
+      return ER_EV_CONNECT_HANDLER;
     }
-#if !defined(WINDOWS)
-  os_set_signal_handler (SIGPIPE, saved_Sig_handler);
-#endif /* not WINDOWS */
 
-  return error;
+  if (er_Hasalready_initiated)
+    {
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_EV_STARTED, 0);
+    }
+  msg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_EV_STARTED);
+  if (!er_event_send (er_Event_pipe, "%d %s %s", ER_EV_STARTED, ER_SEVERITY_STRING (ER_NOTIFICATION_SEVERITY),
+		      (msg ? msg : "?")))
+    {
+      FILE *broken_pipe = er_Event_pipe;
+
+      er_Event_pipe = NULL;
+      er_event_end_broken_pipe (broken_pipe);
+      return ER_EV_BROKEN_PIPE;
+    }
+  er_Event_started = true;
+
+  return NO_ERROR;
 }
 
 /*
- * er_event_final
+ * er_event_final - tell the event handler that the process stops, and close the pipe to it
+ *   return: none
+ *
+ * Note: it sets an error, which needs the error context of the thread. er_final () calls this function too, but the
+ *	 server destroys its thread entries before that, so it calls this function first.
  */
-static void
+void
 er_event_final (void)
 {
   const char *msg;
+  FILE *pipe;
 
-#if !defined(WINDOWS)
-  saved_Sig_handler = os_set_signal_handler (SIGPIPE, er_event_sigpipe_handler);
-#endif /* not WINDOWS */
-  if (_setjmp (er_Event_jmp_buf) == 0)
+  // *INDENT-OFF*
+  std::unique_lock<std::mutex> log_file_lock (er_Log_file_mutex); // er_event () uses the pipe under the mutex
+  // *INDENT-ON*
+  pipe = er_Event_pipe;
+  er_Event_pipe = NULL;
+  er_Event_started = false;
+  log_file_lock.unlock ();
+
+  if (pipe == NULL)
     {
-      er_Event_started = false;
-      if (er_Event_pipe != NULL)
-	{
-	  if (er_Hasalready_initiated)
-	    {
-	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_EV_STOPPED, 0);
-	    }
-	  msg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_EV_STOPPED);
-	  fprintf (er_Event_pipe, "%d %s %s", ER_EV_STOPPED, ER_SEVERITY_STRING (ER_NOTIFICATION_SEVERITY),
-		   (msg ? msg : "?"));
+      return;
+    }
 
-	  fflush (er_Event_pipe);
-	  er_event_close (true);
-	}
+  if (er_Hasalready_initiated)
+    {
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_EV_STOPPED, 0);
+    }
+  msg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_EV_STOPPED);
+  if (er_event_send (pipe, "%d %s %s", ER_EV_STOPPED, ER_SEVERITY_STRING (ER_NOTIFICATION_SEVERITY), (msg ? msg : "?")))
+    {
+      er_event_close (pipe);
     }
   else
     {
-      if (er_Hasalready_initiated)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_EV_BROKEN_PIPE, 1, prm_get_string_value (PRM_ID_EVENT_HANDLER));
-	}
-      if (er_Event_pipe != NULL)
-	{
-	  er_event_close (false);
-	}
+      er_event_end_broken_pipe (pipe);
     }
-#if !defined(WINDOWS)
-  os_set_signal_handler (SIGPIPE, saved_Sig_handler);
-#endif /* not WINDOWS */
 }
 
 /*
@@ -1273,14 +1295,15 @@ er_final (ER_FINAL_CODE do_global_final)
 
   if (do_global_final == ER_ALL_FINAL)
     {
+      /* it can set an error, which needs the context */
+      er_event_final ();
+
 #if !defined (SERVER_MODE)
       // destroy singleton context
       er_Singleton_context_p->deregister_thread_local ();
       delete er_Singleton_context_p;
       er_Singleton_context_p = NULL;
 #endif // not SERVER_MODE
-
-      er_event_final ();
 
       // *INDENT-OFF*
       // protect log file mutex
@@ -1367,7 +1390,7 @@ er_set (int severity, const char *file_name, const int line_no, int err_id, int 
   va_list ap;
 
   va_start (ap, num_args);
-  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, false, NULL, &ap);
+  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, NULL, NULL, &ap);
   va_end (ap);
 }
 
@@ -1395,7 +1418,7 @@ er_set_with_file (int severity, const char *file_name, const int line_no, int er
   va_list ap;
 
   va_start (ap, num_args);
-  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, false, fp, &ap);
+  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, NULL, fp, &ap);
   va_end (ap);
 }
 
@@ -1423,25 +1446,50 @@ er_set_with_oserror (int severity, const char *file_name, const int line_no, int
 {
   va_list ap;
 
+  /* before anything resets errno */
+  char reason[256] = "";
+  if (errno != 0)
+    {
+      snprintf (reason, sizeof (reason), "... %s", strerror (errno));
+    }
+
   va_start (ap, num_args);
-  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, true, NULL, &ap);
+  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, reason, NULL, &ap);
+  va_end (ap);
+}
+
+/*
+ * er_set_with_reason () - set an error whose message goes on with a reason, as er_set_with_oserror () adds that of the OS
+ *   reason(in): appended as it is. It is not from the message catalog: names and numbers, such as the parameter whose value
+ *		 was exceeded
+ */
+void
+er_set_with_reason (int severity, const char *file_name, const int line_no, int err_id, const char *reason,
+		    int num_args, ...)
+{
+  va_list ap;
+
+  va_start (ap, num_args);
+  (void) er_set_internal (severity, file_name, line_no, err_id, num_args, reason, NULL, &ap);
   va_end (ap);
 }
 
 /*
  * er_notify_event_on_error - notify event
- *   return: none
+ *   return: NULL, or the pipe to the event handler if the handler has ended (see er_event ())
  *   err_id(in):
  */
-static void
+static FILE *
 er_notify_event_on_error (int err_id)
 {
   assert (err_id != NO_ERROR);
 
   if (sysprm_find_err_in_integer_list (PRM_ID_EVENT_ACTIVATION, err_id))
     {
-      er_event ();
+      return er_event ();
     }
+
+  return NULL;
 }
 
 /*
@@ -1553,10 +1601,8 @@ er_log_call_stack (const char *entry_name, FILE * log_fh, long log_pos)
  */
 static int
 er_set_internal (int severity, const char *file_name, const int line_no, int err_id, int num_args,
-		 bool include_os_error, FILE * fp, va_list * ap_ptr)
+		 const char *reason, FILE * fp, va_list * ap_ptr)
 {
-  va_list ap;
-  const char *os_error;
   std::size_t new_size;
   ER_FMT *er_fmt = NULL;
   int ret_val = NO_ERROR;
@@ -1589,14 +1635,6 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
   // *INDENT-OFF*
   context &tl_context = context::get_thread_local_context ();
   // *INDENT-ON*
-
-  /*
-   * Get the UNIX error message if needed. We need to get this as soon
-   * as possible to avoid resetting the error.
-   */
-  os_error = (include_os_error && errno != 0) ? strerror (errno) : NULL;
-
-  memcpy (&ap, ap_ptr, sizeof (ap));
 
   // *INDENT-OFF*
   // should force error stacking? yes if:
@@ -1641,14 +1679,20 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
 
   new_size = er_estimate_size (er_fmt, ap_ptr);
 
-  /* Do we need to copy the OS error message? */
-  if (os_error)
+  if (reason != NULL)
     {
-      new_size += 4 + strlen (os_error);
+      new_size += strlen (reason);
     }
 
   /* Do any necessary allocation for the buffer. */
   crt_error.reserve_message_area (new_size + 1);
+  if (crt_error.msg_area_size < new_size + 1)
+    {
+      /* as in er_vsprintf () */
+      snprintf (crt_error.msg_area, crt_error.msg_area_size, "%s", er_fmt->fmt);
+      ret_val = ER_FAILED;
+      goto end;
+    }
 
   /* And now format the silly thing. */
   if (er_vsprintf (&crt_error, er_fmt, ap_ptr) == ER_FAILED)
@@ -1656,10 +1700,10 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
       ret_val = ER_FAILED;
       goto end;
     }
-  if (os_error != NULL)
+  if (reason != NULL)
     {
       size_t len = strlen (crt_error.msg_area);
-      snprintf (crt_error.msg_area + len, crt_error.msg_area_size - len, "... %s", os_error);
+      snprintf (crt_error.msg_area + len, crt_error.msg_area_size - len, "%s", reason);
     }
 
   /* Call the logging function if any */
@@ -1670,6 +1714,7 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
       bool dump_call_stack = er_call_stack_dump_needed (severity, err_id);
       char entry_name[32];
       FILE *log_fh;
+      FILE *broken_event_pipe;
       long log_pos = -1;
 
       // *INDENT-OFF*
@@ -1679,7 +1724,7 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
       (*er_Fnlog[severity]) (err_id);
 
       /* event handler */
-      er_notify_event_on_error (err_id);
+      broken_event_pipe = er_notify_event_on_error (err_id);
 
       if (fp != NULL)
 	{
@@ -1713,6 +1758,12 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
 	{
 	  fprintf (stderr, "%s\n", crt_error.msg_area);
 	}
+
+      if (broken_event_pipe != NULL)
+	{
+	  /* it sets an error, which needs the mutex */
+	  er_event_end_broken_pipe (broken_event_pipe);
+	}
     }
 
   /*
@@ -1729,6 +1780,11 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
     }
 
 end:
+  if (ret_val != NO_ERROR && severity == ER_NOTIFICATION_SEVERITY)
+    {
+      /* a notification that could not be written is no error of its caller */
+      crt_error.clear_error ();
+    }
 
 #if !defined (SERVER_MODE)
   /* mark even if the message could not be formatted; the message area may then hold a previous message */
@@ -1741,6 +1797,24 @@ end:
     }
 
   return ret_val;
+}
+
+/*
+ * er_exit_on_fatal_error - End the process after a fatal error
+ *   return: none
+ *
+ * Note: The other threads of a server still run, and they use the global objects. exit () would run the destructors of
+ *       these objects, so a server ends without exit handlers and destructors. There is nothing left to flush: stderr
+ *       has no buffer and the log files are flushed after each message.
+ */
+void
+er_exit_on_fatal_error (void)
+{
+#if defined (SERVER_MODE)
+  _exit (EXIT_FAILURE);
+#else /* SERVER_MODE */
+  exit (EXIT_FAILURE);
+#endif /* !SERVER_MODE */
 }
 
 /*
@@ -1767,7 +1841,7 @@ er_stop_on_error (void)
 
   if (exit_requested)
     {
-      exit (EXIT_FAILURE);
+      er_exit_on_fatal_error ();
     }
 }
 
@@ -1933,7 +2007,12 @@ er_log (int err_id)
 #endif /* !SERVER_MODE */
 
   /* If file is not exist, it will recreate *log_fh file. */
+#if defined (WINDOWS)
+  /* log_file_name can be NULL when *log_fh is stderr, and access (NULL) terminates the process on Windows. */
+  if (*log_fh != stderr && *log_fh != stdout && (access (log_file_name, F_OK) == -1))
+#else /* WINDOWS */
   if ((access (log_file_name, F_OK) == -1) && *log_fh != stderr && *log_fh != stdout)
+#endif /* !WINDOWS */
     {
       (void) fclose (*log_fh);
       *log_fh = er_file_open (log_file_name);
@@ -1979,8 +2058,10 @@ er_log (int err_id)
 	case ER_EXIT_DONT_ASK:
 	  (void) fprintf (er_Msglog_fh, "%s", er_Cached_msg[ER_ER_EXIT]);
 	  (void) fflush (er_Msglog_fh);
+#if !defined (SERVER_MODE)
 	  er_final (ER_ALL_FINAL);
-	  exit (EXIT_FAILURE);
+#endif /* !SERVER_MODE */
+	  er_exit_on_fatal_error ();
 	  break;
 
 	case ER_NEVER_EXIT:
@@ -2378,7 +2459,7 @@ er_set_area_error (char *server_area)
   length = strlen (ptr) + 1;
 
   crt_error.reserve_message_area (length);
-  memcpy (crt_error.msg_area, ptr, length);
+  snprintf (crt_error.msg_area, crt_error.msg_area_size, "%s", ptr);
 
   /* Call the logging function if any */
   if (severity <= prm_get_integer_value (PRM_ID_ER_LOG_LEVEL)
@@ -2439,7 +2520,7 @@ er_set_without_log (int err_id, int severity, const char *msg)
 
   length = strlen (msg) + 1;
   crt_error.reserve_message_area (length);
-  memcpy (crt_error.msg_area, msg, length);
+  snprintf (crt_error.msg_area, crt_error.msg_area_size, "%s", msg);
 }
 
 /*
@@ -2950,7 +3031,7 @@ er_stmt_fail_raise (void)
   /* keep where the error was first set, for the error log and call stack dumps */
   crt_error.set_error (err_id, er_Stmt_fail_mark.severity, er_Stmt_fail_mark.file_name, er_Stmt_fail_mark.line_no);
   crt_error.reserve_message_area (length);
-  memcpy (crt_error.msg_area, msg, length);
+  snprintf (crt_error.msg_area, crt_error.msg_area_size, "%s", msg);
 
   return err_id;
 }
@@ -3363,7 +3444,7 @@ er_estimate_size (ER_FMT * fmt, va_list * ap)
       return strlen (er_Cached_msg[ER_ER_SUBSTITUTE_MSG]);
     }
 
-  memcpy (&args, ap, sizeof (args));
+  va_copy (args, *ap);
 
   len = fmt->fmt_length;
 
@@ -3428,6 +3509,7 @@ er_estimate_size (ER_FMT * fmt, va_list * ap)
       width = (size_t) fmt->spec[i].width;
       len += MAX (width, n);
     }
+  va_end (args);
 
   return len;
 }
@@ -3750,8 +3832,6 @@ er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap)
       return ER_FAILED;
     }
 
-  memcpy (&args, ap, sizeof (args));
-
   /*
    * Make room for the args that we are about to print.  These have to
    * be snatched from the va_list in the proper order and stored in an
@@ -3767,9 +3847,11 @@ er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap)
       er_entry_p->clear_args ();
 
       size = fmt->nspecs * sizeof (er_va_arg);
-      er_entry_p->args = (er_va_arg *) ER_MALLOC (size);
+      er_entry_p->args = (er_va_arg *) malloc (size);
       if (er_entry_p->args == NULL)
 	{
+	  /* no memory: the error keeps its code, with the text of its format */
+	  snprintf (er_entry_p->msg_area, er_entry_p->msg_area_size, "%s", fmt->fmt);
 	  return ER_FAILED;
 	}
       er_entry_p->nargs = fmt->nspecs;
@@ -3780,6 +3862,7 @@ er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap)
    * did earlier in er_study_fmt() tells us what the base type of each
    * va_list item is, and we use that info here.
    */
+  va_copy (args, *ap);
   for (i = 0; i < fmt->nspecs; i++)
     {
       switch (fmt->spec[i].code)
@@ -3823,9 +3906,11 @@ er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap)
 	   * we're here, it's likely that memory has been corrupted.
 	   */
 	  er_emergency (__FILE__, __LINE__, er_Cached_msg[ER_LOG_UNKNOWN_CODE], fmt->spec[i].code);
+	  va_end (args);
 	  return ER_FAILED;
 	}
     }
+  va_end (args);
 
   /*
    * Now do the printing.  Use sprintf to do the actual formatting,

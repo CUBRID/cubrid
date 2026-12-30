@@ -143,9 +143,9 @@ TEST_F (OosSqlOwnership, UnassignedUpdatePreservesValueAndAbortRestoresCommitted
   EXPECT_EQ (before.full_length, committed.full_length);
   printf ("unassigned UPDATE before=%d|%d|%d stamp=%lld|%d after=%d|%d|%d stamp=%lld|%d\n",
 	  before.chain.head_oid.volid, before.chain.head_oid.pageid, before.chain.head_oid.slotid,
-	  (long long) before.chain.identity_stamp.pageid, before.chain.identity_stamp.offset,
+	  (long long) before.chain.identity_stamp.pageid, (int) before.chain.identity_stamp.offset,
 	  committed.chain.head_oid.volid, committed.chain.head_oid.pageid, committed.chain.head_oid.slotid,
-	  (long long) committed.chain.identity_stamp.pageid, committed.chain.identity_stamp.offset);
+	  (long long) committed.chain.identity_stamp.pageid, (int) committed.chain.identity_stamp.offset);
   expect_model (2);
   ASSERT_GE (exec_sql ("UPDATE t_oos_ownership SET payload=REPEAT(X'D4', 54007), id=3 WHERE id=2"), 0);
   ASSERT_EQ (db_abort_transaction (), NO_ERROR);

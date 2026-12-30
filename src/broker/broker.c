@@ -1800,7 +1800,7 @@ connect_srv (char *br_name, int as_index)
 #endif
   SOCKET srv_sock_fd;
   int one = 1;
-  char retry_count = 0;
+  int cas_pid;
 
 #if !defined(WINDOWS)
   ut_get_as_port_name (port_name, br_name, as_index, BROKER_PATH_MAX);
@@ -1809,8 +1809,6 @@ connect_srv (char *br_name, int as_index)
       return INVALID_SOCKET;
     }
 #endif /* !WINDOWS */
-
-retry:
 
 #if defined(WINDOWS)
   srv_sock_fd = socket (AF_INET, SOCK_STREAM, 0);
@@ -1834,20 +1832,20 @@ retry:
   sock_addr_len = strlen (sock_addr.sun_path) + sizeof (sock_addr.sun_family) + 1;
 #endif
 
+  cas_pid = shm_appl->as_info[as_index].pid;
   if (connect (srv_sock_fd, (struct sockaddr *) &sock_addr, sock_addr_len) < 0)
     {
-      if (retry_count < 1)
+      /* Do not start a CAS here: cas_monitor_worker () may be restarting the same CAS, and of two starts the later
+       * one removes the socket file of the earlier CAS and records its own pid, leaving the earlier CAS running
+       * unknown to the broker. Mark it RESTART for the monitor only if the pid is unchanged; otherwise the CAS
+       * exited and marked itself, or it is being replaced or dropped. find_idle_cas () skips a RESTART CAS. */
+      pthread_mutex_lock (&broker_shm_mutex);
+      if (shm_appl->as_info[as_index].pid == cas_pid)
 	{
-	  int new_pid;
-
-	  ut_kill_as_process (shm_appl->as_info[as_index].pid, shm_br->br_info[br_index].name, as_index, br_shard_flag);
-
-	  new_pid = run_appl_server (&(shm_appl->as_info[as_index]), br_index, as_index);
-	  shm_appl->as_info[as_index].pid = new_pid;
-	  retry_count++;
-	  CLOSE_SOCKET (srv_sock_fd);
-	  goto retry;
+	  shm_appl->as_info[as_index].uts_status = UTS_STATUS_RESTART;
 	}
+      pthread_mutex_unlock (&broker_shm_mutex);
+
       CLOSE_SOCKET (srv_sock_fd);
       return INVALID_SOCKET;
     }
@@ -1947,6 +1945,14 @@ cas_monitor_worker (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index, 
        * kill (0, 0) would check the broker's process group instead, and kill (-1, 0) every process it can signal */
       if (as_info_p->pid <= 0 || kill (as_info_p->pid, 0) < 0)
 	{
+	  if (br_shard_flag == OFF)
+	    {
+	      /* while BUSY, find_idle_cas () may hand the CAS out again, and the IDLE below would then overwrite the
+	       * BUSY of the client being served; find_idle_cas () does not hand out a CAS marked RESTART */
+	      pthread_mutex_lock (&broker_shm_mutex);
+	      as_info_p->uts_status = UTS_STATUS_RESTART;
+	      pthread_mutex_unlock (&broker_shm_mutex);
+	    }
 	  restart_appl_server (as_info_p, br_index, as_index);
 	  as_info_p->uts_status = UTS_STATUS_IDLE;
 	}

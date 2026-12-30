@@ -445,6 +445,8 @@ extern "C"
   extern PT_NODE *pt_remove_from_list (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * list);
   extern int pt_check_path_eq (PARSER_CONTEXT * parser, const PT_NODE * p, const PT_NODE * q);
   extern int pt_check_class_eq (PARSER_CONTEXT * parser, PT_NODE * p, PT_NODE * q);
+  extern PT_NODE *pt_check_pkg_sp_param_default (PARSER_CONTEXT * parser, PT_NODE * default_value_node,
+						 PT_TYPE_ENUM type_enum);
 
   extern DB_QUERY_TYPE *pt_get_titles (PARSER_CONTEXT * parser, PT_NODE * query);
   extern DB_QUERY_TYPE *pt_fillin_type_size (PARSER_CONTEXT * parser, PT_NODE * query, DB_QUERY_TYPE * list,
@@ -477,6 +479,7 @@ extern "C"
   extern PT_NODE *pt_make_string_value (PARSER_CONTEXT * parser, const char *value_string);
 
   extern PT_NODE *pt_make_integer_value (PARSER_CONTEXT * parser, const int value_int);
+  extern int pt_get_row_count (void);
 
   extern PT_NODE *pt_and (PARSER_CONTEXT * parser_ptr, const PT_NODE * expression1, const PT_NODE * expression2);
   extern PT_NODE *pt_union (PARSER_CONTEXT * parser_ptr, PT_NODE * expression1, PT_NODE * expression2);
@@ -626,10 +629,17 @@ extern "C"
   extern char *pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char *buffer,
 					   int buffer_base, int start, int end, bool resolved);
   extern bool pt_trigger_text_is_update_object (const char *text);
-  extern void pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement);
-  extern int pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, const char *label);
-  extern void pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind, int pos,
-					 PT_NODE * columns, bool qualify);
+  extern int pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int start, int end, const char *label);
+  extern void pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind, int start, int end,
+					 int qualifier_start, int qualifier_end, PT_NODE * columns, bool qualify);
+  extern void pt_record_static_sql_range (PARSER_CONTEXT * parser, PT_STATIC_SQL_RANGE_KIND kind, const PT_NODE * node,
+					  int start, int end, int ref_end);
+  extern const PT_STATIC_SQL_RANGE *pt_find_static_sql_range (const PARSER_CONTEXT * parser,
+							      PT_STATIC_SQL_RANGE_KIND kind, const PT_NODE * node);
+  extern int pt_static_sql_name_start (const PT_NODE * name);
+  extern int pt_static_sql_name_ranges (PARSER_CONTEXT * parser, PT_NODE * tree, int **ranges);
+  extern void pt_record_static_sql_order_by_names (PARSER_CONTEXT * parser, const int *ranges, int count,
+						   PT_NODE * col);
   extern bool pt_has_inst_or_orderby_num_in_where (PARSER_CONTEXT * parser, PT_NODE * node);
   extern void pt_set_correlation_level (PARSER_CONTEXT * parser, PT_NODE * subquery, int level);
   extern void pt_set_pred_order (PARSER_CONTEXT * parser, PT_NODE * pre_pred, int pre_order);
@@ -676,6 +686,7 @@ extern "C"
 
   extern PT_NODE *pt_limit_to_numbering_expr (PARSER_CONTEXT * parser, PT_NODE * limit, PT_OP_TYPE num_op,
 					      bool is_gby_num);
+  extern void pt_rewrite_select_limit (PARSER_CONTEXT * parser, PT_NODE * node);
   extern void pt_cast_limit_string_operands (PARSER_CONTEXT * parser, PT_NODE * limit);
   extern bool pt_cast_limit_rewritten_sum (PARSER_CONTEXT * parser, PT_NODE * sum);
   extern PT_NODE *pt_rewrite_to_auto_param (PARSER_CONTEXT * parser, PT_NODE * value);
@@ -780,8 +791,6 @@ extern "C"
   extern PT_NODE *pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int coll_id,
 					    const INTL_CODESET codeset, bool force_mode, bool use_collate_modifier,
 					    PT_TYPE_ENUM wrap_type_for_maybe, PT_TYPE_ENUM wrap_type_collection);
-  extern PT_NODE *pt_make_tuple_value_reference (PARSER_CONTEXT * parser, PT_NODE * name, PT_NODE * select_list,
-						 CURSOR_ID * cursor_p);
   extern PT_NODE *pt_make_query_show_collation (PARSER_CONTEXT * parser, int like_where_syntax,
 						PT_NODE * like_or_where_expr);
 
@@ -802,6 +811,7 @@ extern "C"
   extern void pt_free_statement_xasl_id (PT_NODE * statement);
   extern int pt_check_enum_data_type (PARSER_CONTEXT * parser, PT_NODE * dt);
   extern bool pt_recompile_for_limit_optimizations (PARSER_CONTEXT * parser, PT_NODE * statement, int xasl_flag);
+  extern bool pt_is_limit_unseen (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern bool pt_recompile_for_like_optimizations (PARSER_CONTEXT * parser, PT_NODE * statement, int xasl_flag);
   extern PT_NODE *pt_make_query_show_trace (PARSER_CONTEXT * parser);
 

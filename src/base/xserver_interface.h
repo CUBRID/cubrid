@@ -210,6 +210,7 @@ extern char *xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * c
 						int *length);
 extern int xstats_update_statistics (THREAD_ENTRY * thread_p, OID * classoid, bool with_fullscan,
 				     CLASS_ATTR_NDV * class_attr_ndv);
+extern int xstats_update_new_index_statistics (THREAD_ENTRY * thread_p, OID * class_id_p);
 
 extern DKNPAGES xdisk_get_total_numpages (THREAD_ENTRY * thread_p, VOLID volid);
 extern DKNPAGES xdisk_get_free_numpages (THREAD_ENTRY * thread_p, VOLID volid);
@@ -278,6 +279,7 @@ extern int xboot_compact_start (THREAD_ENTRY * thread_p);
 extern int xboot_compact_stop (THREAD_ENTRY * thread_p);
 
 extern int xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int att_id, bool check_only);
+extern int xlocator_relocate_lobs (THREAD_ENTRY * thread_p, OID * class_oid);
 
 extern int xsession_create_new (THREAD_ENTRY * thread_p, SESSION_ID * id, char *secret);
 extern int xsession_check_session (THREAD_ENTRY * thread_p, const SESSION_ID id, const char *secret);

@@ -65,6 +65,7 @@ static int es_abs_open (const char *abs_path, int flags);
 static int es_abs_open (const char *abs_path, int flags, mode_t mode);
 static int es_make_abs_path (char *abs_path, const char *src_path);
 static int es_os_rename_file_abs (const char *src, const char *dst);
+static int es_os_move_file_noreplace_abs (const char *src, const char *dst);
 
 
 /*
@@ -890,6 +891,27 @@ xes_posix_rename_file (const char *src_path, const char *metaname, char *new_pat
 }
 
 /*
+ * xes_posix_move_file - move an external file to the given path
+ *
+ * return: error code, ER_ES_GENERAL or NO_ERROR
+ * src_path(in): path of the file to move
+ * dest_path(in): path to move the file to; its directory must exist
+ */
+int
+xes_posix_move_file (const char *src_path, const char *dest_path)
+{
+  es_log ("xes_posix_move_file(%s): %s\n", src_path, dest_path);
+
+  if (es_os_rename_file_abs (src_path, dest_path) != NO_ERROR)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", src_path);
+      return ER_ES_GENERAL;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * xes_posix_move_file_with_prefix - Moves a LOB file from the source path to a destination directory defined by the prefix.
  *
  * return: error code
@@ -904,6 +926,7 @@ xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, con
   ssize_t ret;
   char dirname1[NAME_MAX], dirname2[NAME_MAX], filename[NAME_MAX];
 
+retry:
   /* Create a target file */
   es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
 
@@ -923,14 +946,69 @@ xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, con
       return ER_ES_GENERAL;
     }
 
-  ret = es_os_rename_file_abs (src_path, new_path);
+  /* the name is not unique among concurrent movers into the same directory (es_get_unique_name ()); do not replace
+   * the file of another mover, make another name as xes_posix_copy_file_with_prefix () does */
+  ret = es_os_move_file_noreplace_abs (src_path, new_path);
   if (ret != NO_ERROR)
     {
+      if (errno == EEXIST)
+	{
+	  goto retry;
+	}
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", src_path);
       return ER_ES_GENERAL;
     }
 
   return NO_ERROR;
+}
+
+/*
+ * es_os_move_file_noreplace_abs - Moves SRC to DST unless DST exists
+ *
+ * return: 0, or -1 with errno (EEXIST if DST exists)
+ *
+ * Note: A hard link fails if DST exists, where rename () would replace it. A file system without hard links gets
+ *       rename ().
+ */
+static int
+es_os_move_file_noreplace_abs (const char *src, const char *dst)
+{
+#if defined (WINDOWS)
+  return es_os_rename_file_abs (src, dst);
+#else /* WINDOWS */
+  const char *abs_dst_path = dst, *abs_src_path = src;
+  char dst_buf[PATH_MAX], src_buf[PATH_MAX];
+  int save_errno;
+
+  if (es_make_abs_path (src_buf, src) > 0)
+    {
+      abs_src_path = src_buf;
+    }
+
+  if (es_make_abs_path (dst_buf, dst) > 0)
+    {
+      abs_dst_path = dst_buf;
+    }
+
+  if (link (abs_src_path, abs_dst_path) != 0)
+    {
+      if (errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS || errno == EMLINK)
+	{
+	  return os_rename_file (abs_src_path, abs_dst_path);
+	}
+      return -1;
+    }
+
+  if (unlink (abs_src_path) != 0)
+    {
+      save_errno = errno;
+      (void) unlink (abs_dst_path);
+      errno = save_errno;
+      return -1;
+    }
+
+  return 0;
+#endif /* !WINDOWS */
 }
 
 static int
