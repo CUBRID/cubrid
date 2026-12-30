@@ -1006,7 +1006,7 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
    * send its next request before this one is cleaned up: under the token the heap changes hands only after that. */
   if (!net_server_request_runs_alongside (request))
     {
-      bool allow_nested = false;
+      bool allow_nested = conn->has_outstanding_method_callback ();
       int slot = conn->try_claim_workmem_slot (workmem_self_tid (), allow_nested);
       if (slot >= 0)
 	{
