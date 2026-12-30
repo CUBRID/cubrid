@@ -1020,7 +1020,16 @@ end:
   pr_clear_value (&elem);
   pr_clear_value (&args);
   db_set_read_fetch_instance_version (read_fetch_instance_version);
-  er_stack_pop ();
+  if (!readable && er_stmt_fail_get () != NO_ERROR)
+    {
+      /* The request must fail with this error, such as a lock timeout. If the error is lost,
+       * the caller reports the default mode and type of each marker as a success. */
+      er_stack_pop_and_keep_error ();
+    }
+  else
+    {
+      er_stack_pop ();
+    }
   AU_RESTORE (save);
 
   if (!readable)
