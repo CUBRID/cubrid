@@ -243,6 +243,9 @@ static bool log_No_logging = false;
 
 /* the checkpoint at the end of restart recovery did not complete: log_run_deferred_restart_checkpoint () runs it */
 static bool log_Restart_chkpt_deferred = false;
+/* media recovery ended but kept is_restore_incomplete, because a restart would redo the log again at the logged paths
+ * and not where restoredb -u moved the volumes: the deferred checkpoint or the shutdown clears the mark */
+static bool log_Restore_mark_until_chkpt = false;
 
 #define LOG_TDES_LAST_SYSOP(tdes) (&(tdes)->topops.stack[(tdes)->topops.last])
 #define LOG_TDES_LAST_SYSOP_PARENT_LSA(tdes) (&LOG_TDES_LAST_SYSOP(tdes)->lastparent_lsa)
@@ -1226,6 +1229,14 @@ log_run_deferred_restart_checkpoint (THREAD_ENTRY * thread_p)
 
   if (done)
     {
+      if (log_Restore_mark_until_chkpt)
+	{
+	  LOG_CS_ENTER (thread_p);
+	  log_Restore_mark_until_chkpt = false;
+	  log_Gl.hdr.is_restore_incomplete = 0;
+	  logpb_flush_header (thread_p);
+	  LOG_CS_EXIT (thread_p);
+	}
       snprintf (text, sizeof (text),
 		"the checkpoint deferred at the end of restart recovery completed during the boot in %lld ms",
 		(long long) msec);
@@ -1272,6 +1283,7 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
 
   /* an SA mode process can restart a database more than once */
   log_Restart_chkpt_deferred = false;
+  log_Restore_mark_until_chkpt = false;
 
 #if !defined (NDEBUG)
   /* Make sure that the recovery function array is synchronized.. */
@@ -1615,6 +1627,7 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
 #endif /* SERVER_MODE */
 
       log_Restart_chkpt_deferred = !log_recovery (thread_p, ismedia_crash, stopat);
+      log_Restore_mark_until_chkpt = (log_Gl.hdr.is_restore_incomplete != 0);
     }
   else
     {
@@ -1992,6 +2005,7 @@ log_final (THREAD_ENTRY * thread_p)
   LOG_TDES *tdes;		/* Transaction descriptor */
   int save_tran_index;
   bool anyloose_ends = false;
+  bool is_redo_point_moved;
   int error_code = NO_ERROR;
 
 #if defined(SERVER_MODE)
@@ -2097,11 +2111,18 @@ log_final (THREAD_ENTRY * thread_p)
       log_Gl.hdr.is_shutdown = true;
       log_Gl.hdr.chkpt_lsa = log_Gl.hdr.append_lsa;
       LSA_COPY (&log_Gl.hdr.smallest_lsa_at_last_chkpt, &log_Gl.hdr.chkpt_lsa);
+      is_redo_point_moved = true;
     }
   else
     {
-      (void) logpb_checkpoint (thread_p);
+      is_redo_point_moved = (logpb_checkpoint (thread_p) != NULL_PAGEID);
     }
+
+  if (is_redo_point_moved && log_Restore_mark_until_chkpt)
+    {
+      log_Gl.hdr.is_restore_incomplete = 0;
+    }
+  log_Restore_mark_until_chkpt = false;
 
   logpb_flush_header (thread_p);
 
@@ -6080,9 +6101,19 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 TRAN_STATE
 log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
 {
+  const bool was_prepared = LOG_ISTRAN_2PC_PREPARE (tdes);
+
   qmgr_clear_trans_wakeup (thread_p, tdes->tran_index, false, true);
 
   tdes->state = TRAN_UNACTIVE_ABORTED;
+
+  if (was_prepared)
+    {
+      /* lets a test run a checkpoint while a prepared branch is aborted but has not undone anything yet. the test
+       * cbrd_28422 fits a checkpoint and a kill into these 30 seconds */
+      int hold_seconds = 30;
+      (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD, &hold_seconds, FI_INIT_STATE);
+    }
 
   /* destroy transaction's temporary files */
   file_tempcache_drop_tran_temp_files (thread_p);
@@ -6223,6 +6254,7 @@ log_commit (THREAD_ENTRY * thread_p, int tran_index, bool retain_lock)
       /*
        * This is a local transaction or is a participant of a distributed transaction
        */
+      bool was_prepared = LOG_ISTRAN_2PC_PREPARE (tdes);
 #if defined (CCI_XA)
       /* a prepared transaction may have prepared DBLink participants of its own */
       LOG_2PC_DBLINK_PREPARED dblink_prepared;
@@ -6230,6 +6262,13 @@ log_commit (THREAD_ENTRY * thread_p, int tran_index, bool retain_lock)
       log_2pc_dblink_collect_prepared (thread_p, tdes, &dblink_prepared);
 #endif
       state = log_commit_local (thread_p, tdes, retain_lock, true);
+      if (was_prepared && state == TRAN_UNACTIVE_COMMITTED)
+	{
+	  /* The coordinator forgets the branch once this commit is answered. A commit record still in the log
+	   * buffer (async_commit) is lost by a crash, and the restart brings the branch back prepared, holding its
+	   * locks, with nobody left to decide it. */
+	  logpb_flush_log_for_wal (thread_p, &tdes->tail_lsa);
+	}
 #if defined (CCI_XA)
       log_2pc_dblink_end_prepared (thread_p, tdes, &dblink_prepared, state);
 #endif
@@ -6345,6 +6384,7 @@ log_abort (THREAD_ENTRY * thread_p, int tran_index)
        * This is a local transaction or is a participant of a distributed transaction.
        * Perform the server rollback first.
        */
+      bool was_prepared = LOG_ISTRAN_2PC_PREPARE (tdes);
 #if defined (CCI_XA)
       /* a prepared transaction may have prepared DBLink participants of its own */
       LOG_2PC_DBLINK_PREPARED dblink_prepared;
@@ -6353,6 +6393,14 @@ log_abort (THREAD_ENTRY * thread_p, int tran_index)
 #endif
       state = log_abort_local (thread_p, tdes, true);
       state = log_complete (thread_p, tdes, LOG_ABORT, LOG_NEED_NEWTRID, LOG_NEED_TO_WRITE_EOT_LOG);
+      if (was_prepared && state == TRAN_UNACTIVE_ABORTED)
+	{
+	  /* An abort is not flushed: the restart rolls back a transaction that has no end record anyway. Not one
+	   * that is prepared: its prepare record is on disk, so the restart brings it back prepared, holding its
+	   * locks, while whoever decided the rollback (ATTACH + ROLLBACK, the coordinator's XA rollback, killtran)
+	   * has been told it is done and does not decide it again. */
+	  logpb_force_flush_pages (thread_p);
+	}
 #if defined (CCI_XA)
       /* after the abort record: the participants roll back only once the abort is durable */
       log_2pc_dblink_end_prepared (thread_p, tdes, &dblink_prepared, state);
@@ -11848,6 +11896,20 @@ log_check_ha_delay_info_daemon_init ()
 
 #if defined(SERVER_MODE)
 /*
+ * log_is_flush_requested () - whether the log flush daemon has a request it has not served
+ *
+ * return: true when the daemon must not sleep
+ *
+ * The daemon asks right before it sleeps: a commit that comes after log_get_log_group_commit_interval () found no request
+ * would wait for the next timed wake, one second later.
+ */
+static bool
+log_is_flush_requested ()
+{
+  return log_Flush_has_been_requested;
+}
+
+/*
  * log_flush_daemon_init () - initialize log flush daemon
  */
 REGISTER_DAEMON (log_flush);
@@ -11857,7 +11919,7 @@ log_flush_daemon_init ()
 {
   assert (log_Flush_daemon == NULL);
 
-  cubthread::looper looper = cubthread::looper (log_get_log_group_commit_interval);
+  cubthread::looper looper = cubthread::looper (log_get_log_group_commit_interval, log_is_flush_requested);
   cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (log_flush_execute);
 
   log_Flush_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "log-flush");
@@ -19820,6 +19882,19 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
       cdc_session_unlock ();
       sleep (1);
       cdc_session_lock ();
+
+#if defined (SERVER_MODE)
+      /* A CDC task has no transaction, so closing its connection cannot interrupt it. The connection is not freed
+       * until this task ends (except during server shutdown, when it may already be closed), so stop waiting as soon
+       * as the connection is no longer open. The reply is best effort: a closing connection still sends, so a client
+       * that is alive (e.g. on takeover or slam) may receive the error. */
+      if (thread_p->conn_entry != NULL && thread_p->conn_entry->status != CONN_OPEN)
+	{
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	  return ER_INTERRUPTED;
+	}
+#endif /* SERVER_MODE */
+
       if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");

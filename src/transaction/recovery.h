@@ -220,8 +220,10 @@ typedef enum
    * FILE_INTERNAL_LOB as the replica-side destination. Append-only on-disk value. */
   RVREPL_INTERNAL_LOB_INSERT = 151,
 
-  RVES_DELETE_POSTPONE = 152,	/* logical postpone: notify vacuum of a committed file once the deleter commits */
-  RVES_NOTIFY_VACUUM_COMMITTED = 153,	/* RVES_NOTIFY_VACUUM appended by the postpone, under the deleter's MVCCID */
+  RVHF_UNDO_CREATE_AUX_FILES = 152,	/* logical undo: destroy auxiliary files created in the same txn as the heap */
+
+  RVES_DELETE_POSTPONE = 153,	/* logical postpone: notify vacuum of a committed file once the deleter commits */
+  RVES_NOTIFY_VACUUM_COMMITTED = 154,	/* RVES_NOTIFY_VACUUM appended by the postpone, under the deleter's MVCCID */
 
   RV_LAST_LOGID = RVES_NOTIFY_VACUUM_COMMITTED,
 
@@ -333,6 +335,7 @@ extern void rv_check_rvfuns (void);
    || (idx) == RVOOS_UPDATE_DROP_POSTPONE \
    || (idx) == RVES_DELETE_POSTPONE \
    || (idx) == RVHF_MARK_DELETED \
+   || (idx) == RVHF_UNDO_CREATE_AUX_FILES \
    || (idx) == RVFL_TRACKER_HEAP_REUSE \
    || (idx) == RVFL_TRACKER_UNREGISTER)
 

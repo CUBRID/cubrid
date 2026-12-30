@@ -81,6 +81,10 @@
 #include "object_accessor.h"
 #include "boot_cl.h"
 
+#if !defined(WINDOWS)
+#include <nlist.h>
+#endif /* !WINDOWS */
+
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
@@ -229,10 +233,6 @@ static const char *method_file_extension = ".o";
 #else /* WINDOWS */
 #error "Unknown machine type."
 #endif /* WINDOWS */
-
-#if !defined(WINDOWS)
-#include <nlist.h>
-#endif /* !WINDOWS */
 
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 const char TEXT_CONSTRAINT_PREFIX[] = "#text_";
@@ -2249,10 +2249,6 @@ sm_user_specified_name (const char *name, char *buf, int buf_size)
   /* If the name is already a user-specified name or a system class name, do not recreate it. */
   if (dot != NULL)
     {
-      /* There must be only one dot(.) because dot(.) cannot be used in identifier names
-       * even if the exception rule is used. */
-      assert (strchr (dot + 1, '.') == NULL);
-
       assert (STATIC_CAST (int, dot - name) < SM_MAX_USER_LENGTH);
       assert (strlen (dot + 1) < SM_MAX_IDENTIFIER_LENGTH - SM_MAX_USER_LENGTH);
 
@@ -2429,9 +2425,9 @@ sm_qualifier_name (const char *name, char *buf, int buf_size)
       return NULL;
     }
 
-  /* There must be only one dot(.) because dot(.) cannot be used in identifier names
-   * even if the exception rule is used. */
-  assert (strchr (dot + 1, '.') == NULL);
+  /* There can be one more dot(.) only for a package routine (user_name.package_name.routine_name)
+   * because dot(.) cannot be used in identifier names even if the exception rule is used. */
+  assert (strchr (dot + 1, '.') == NULL || strchr (strchr (dot + 1, '.') + 1, '.') == NULL);
 
   qualifier_name_len = STATIC_CAST (int, dot - name);
 
@@ -2467,9 +2463,10 @@ sm_remove_qualifier_name (const char *name)
 
   dot = strchr (name, '.');
 
-  /* There must be only one dot(.) because dot(.) cannot be used in identifier names
-   * even if the exception rule is used. */
-  assert (dot == NULL || strchr (dot + 1, '.') == NULL);
+  /* There can be one more dot(.) only for a package routine (user_name.package_name.routine_name)
+   * because dot(.) cannot be used in identifier names even if the exception rule is used.
+   * Then package_name.routine_name is returned. */
+  assert (dot == NULL || strchr (dot + 1, '.') == NULL || strchr (strchr (dot + 1, '.') + 1, '.') == NULL);
 
   return dot ? (dot + 1) : name;
 }
@@ -4342,6 +4339,36 @@ sm_update_statistics (MOP classop, bool with_fullscan, struct class_attr_ndv *pr
 }
 
 /*
+ * sm_may_have_new_index () - may an index of the class have no statistics, while the class has them?
+ *   return: true when the server is to be asked for the statistics of the new indexes
+ *   stats(in): statistics of the class, as the server sends them
+ *
+ * NOTE: the server sends 1 page and no key for an index that is not in the last statistics of the class. An empty index
+ *       looks the same here; the server tells the two apart.
+ */
+static bool
+sm_may_have_new_index (const CLASS_STATS * stats)
+{
+  int i, j;
+
+  if (stats == NULL || stats->time_stamp == 0)
+    {
+      return false;
+    }
+  for (i = 0; i < stats->n_attrs; i++)
+    {
+      for (j = 0; j < stats->attr_stats[i].n_btstats; j++)
+	{
+	  if (stats->attr_stats[i].bt_stats[j].keys == 0 && stats->attr_stats[i].bt_stats[j].pages <= 1)
+	    {
+	      return true;
+	    }
+	}
+    }
+  return false;
+}
+
+/*
  * sm_update_statistics_without_gathering_stats () - fetch the statistics and
  *    						     cache them with the class.
  *   return: NO_ERROR on success, non-zero for ERROR
@@ -4351,6 +4378,8 @@ sm_update_statistics (MOP classop, bool with_fullscan, struct class_attr_ndv *pr
  * NOTE: We will delay updating statistics until a transaction is committed
  *       when it is requested during other processing, such as
  *       "alter table ...." or "create index ...".
+ *       Only an index that the processing made gets statistics here: without them the optimizer takes it for an index
+ *       of 1 page, however big it is.
  */
 int
 sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
@@ -4404,6 +4433,16 @@ sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
 	      /* get the new ones, should do this at the same time as the update operation to avoid two server
 	       * calls */
 	      error = stats_get_statistics (WS_OID (classop), 0, &class_->stats);
+	      if (error == NO_ERROR && sm_may_have_new_index (class_->stats))
+		{
+		  error = stats_update_new_index_statistics (WS_OID (classop));
+		  if (error == NO_ERROR)
+		    {
+		      stats_free_statistics (class_->stats);
+		      class_->stats = NULL;
+		      error = stats_get_statistics (WS_OID (classop), 0, &class_->stats);
+		    }
+		}
 	    }
 	}
     }
@@ -4508,7 +4547,10 @@ sm_update_all_catalog_statistics (bool with_fullscan)
     CT_AUTHORIZATION_NAME, CT_CHARSET_NAME, CT_DUAL_NAME,
     CT_SERVER_NAME, CT_SYNONYM_NAME, CT_HISTOGRAM_NAME,
     CT_SENSITIVITY_LABEL_NAME, CT_SENSITIVITY_LABEL_GRADE_NAME, CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,
-    CT_SENSITIVITY_LABEL_SOURCE_NAME, NULL
+    CT_SENSITIVITY_LABEL_SOURCE_NAME, CT_PACKAGE_NAME,
+    CT_PACKAGE_CODE_NAME, CT_PACKAGE_VAR_NAME, CT_PACKAGE_EXCEPTION_NAME,
+    CT_PACKAGE_CURSOR_NAME, CT_PACKAGE_RECORD_TYPE_NAME,
+    NULL
   };
 
   for (i = 0; classes[i] != NULL && error == NO_ERROR; i++)
@@ -10805,7 +10847,7 @@ collect_hier_class_info (MOP classop, DB_OBJLIST * subclasses, const char *const
  *   class(in): class structure
  *   subclasses(in): List of subclasses
  *   con(in): SM_CLASS_CONSTRAINT
- *          con->index(out): The BTID of the returned index. 
+ *          con->index(out): The BTID of the returned index.
  */
 
 static int

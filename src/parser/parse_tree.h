@@ -573,11 +573,21 @@ struct trace_json_t;
         || (n->node_type == PT_MERGE && n->info.merge.into != NULL \
 	    && n->info.merge.into->info.spec.remote_server_name))
 
-#define PT_CHECK_USER_SCHEMA_PROCEDURE_OR_FUNCTION(n) \
+/* <user>.<routine> (...) or <package>.<routine> (...) */
+#define PT_IS_ONE_DOT_GENERIC_FUNCTION(n) \
 	((n->info.dot.arg1->node_type == PT_NAME) \
 	&& (n->info.dot.arg2->node_type == PT_FUNCTION) \
 	&& (n->info.dot.arg2->info.function.function_type == PT_GENERIC) \
         && (strchr (n->info.dot.arg2->info.function.generic_name, '.') == NULL))
+
+/* <user>.<package>.<routine> (...) */
+#define PT_IS_TWO_DOT_GENERIC_FUNCTION(n) \
+	((n->info.dot.arg1->node_type == PT_DOT_) \
+	&& (n->info.dot.arg1->info.dot.arg1->node_type == PT_NAME) \
+	&& (n->info.dot.arg1->info.dot.arg2->node_type == PT_NAME) \
+	&& (n->info.dot.arg2->node_type == PT_FUNCTION) \
+	&& (n->info.dot.arg2->info.function.function_type == PT_GENERIC) \
+	&& (strchr (n->info.dot.arg2->info.function.generic_name, '.') == NULL))
 
 #if !defined (SERVER_MODE)
 /* the following defines support host variable binding for internal statements.
@@ -1171,6 +1181,9 @@ enum pt_node_type
   PT_CREATE_SENSITIVITY_LABEL = CUBRID_STMT_CREATE_SENSITIVITY_LABEL,
   PT_ALTER_SENSITIVITY_LABEL = CUBRID_STMT_ALTER_SENSITIVITY_LABEL,
   PT_DROP_SENSITIVITY_LABEL = CUBRID_STMT_DROP_SENSITIVITY_LABEL,
+  PT_CREATE_PACKAGE = CUBRID_STMT_CREATE_PACKAGE,
+  PT_DROP_PACKAGE = CUBRID_STMT_DROP_PACKAGE,
+  PT_ALTER_PACKAGE = CUBRID_STMT_ALTER_PACKAGE,
 
   PT_DIFFERENCE = CUBRID_MAX_STMT_TYPE,	/* these enumerations must be distinct from statements */
   PT_INTERSECTION,		/* difference intersection and union are reported as CUBRID_STMT_SELECT. */
@@ -1323,7 +1336,8 @@ typedef enum
   PT_REFERENCES_PRIV,		/* for ANSI compatibility */
   PT_SELECT_PRIV,
   PT_UPDATE_PRIV,
-  PT_EXECUTE_PROCEDURE_PRIV
+  PT_EXECUTE_PROCEDURE_PRIV,
+  PT_EXECUTE_PACKAGE_PRIV
 } PT_PRIV_TYPE;
 
 
@@ -1398,6 +1412,9 @@ typedef UINT64 PT_HINT_ENUM;
 								 * even with row_snapshot_max_rows=0 (CBRD-27478) */
 #define  PT_HINT_NO_ROW_SNAPSHOT		(1ULL << 49)	/* do not read them (CBRD-27478) */
 #define  PT_HINT_NO_PUSH_GROUP_BY		(1ULL << 50)	/* do not group tables before the join (CBRD-28183) */
+#define  PT_HINT_INDEX_SS_ASC			(1ULL << 51)	/* enable index skip scan, ascending */
+#define  PT_HINT_INDEX_SS_DESC			(1ULL << 52)	/* enable index skip scan, descending */
+#define  PT_HINT_INDEX_SS_ANY			(PT_HINT_INDEX_SS | PT_HINT_INDEX_SS_ASC | PT_HINT_INDEX_SS_DESC)
 
 /* Codes for error messages */
 typedef enum
@@ -1944,6 +1961,7 @@ typedef struct pt_json_table_column_info PT_JSON_TABLE_COLUMN_INFO;
 typedef struct pt_synonym_info PT_SYNONYM_INFO;
 
 typedef struct pt_sensitivity_label_info PT_SENSITIVITY_LABEL_INFO;
+typedef struct pt_package_info PT_PACKAGE_INFO;
 
 typedef PT_NODE *(*PT_NODE_WALK_FUNCTION) (PARSER_CONTEXT * p, PT_NODE * tree, void *arg, int *continue_walk);
 
@@ -2410,6 +2428,9 @@ struct pt_delete_info
   PT_NODE *use_merge_hint;	/* USE_MERGE hint's arguments (PT_NAME list) */
   PT_NODE *no_use_hash_hint;	/* NO_USE_HASH hint's arguments (PT_NAME list) */
   PT_NODE *use_hash_hint;	/* USE_HASH hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_hint;	/* INDEX_SS hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_asc_hint;	/* INDEX_SS_ASC hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_desc_hint;	/* INDEX_SS_DESC hint's arguments (PT_NAME list) */
   PT_NODE *limit;		/* PT_VALUE limit clause parameter */
   PT_NODE *del_stmt_list;	/* list of DELETE statements after split */
   BIND_WATCH_STATE *bind_watch;	/* bind-value watch state (see pt_query_info.bind_watch) */
@@ -2794,6 +2815,10 @@ struct pt_insert_info
   PT_NODE *waitsecs_hint;	/* lock timeout in seconds */
   PT_HINT_ENUM hint;		/* hint flag */
   PT_NODE *odku_assignments;	/* ON DUPLICATE KEY UPDATE assignments */
+  PT_NODE *odku_source_refs;	/* INSERT ... SELECT: the columns of the source that odku_assignments read, as they were
+				 * before view translation. The source SELECT carries them as hidden columns, in this
+				 * order (mq_carry_odku_source_refs) */
+  int odku_source_pos;		/* position of the first of them in the select list of the source */
   bool do_replace;		/* REPLACE statement was given */
   PT_NODE *insert_mode;		/* insert execution mode */
   PT_NODE *non_null_attrs;	/* attributes with not null constraint */
@@ -3176,6 +3201,8 @@ struct pt_select_info
   PT_NODE *use_nl;		/* PT_NAME (list) */
   PT_NODE *use_idx;		/* PT_NAME (list) */
   PT_NODE *index_ss;		/* PT_NAME (list) */
+  PT_NODE *index_ss_asc;	/* PT_NAME (list) */
+  PT_NODE *index_ss_desc;	/* PT_NAME (list) */
   PT_NODE *index_ls;		/* PT_NAME (list) */
   PT_NODE *use_merge;		/* PT_NAME (list) */
   PT_NODE *no_use_hash;		/* PT_NAME (list) */
@@ -3401,6 +3428,9 @@ struct pt_update_info
   PT_NODE *use_merge_hint;	/* USE_MERGE hint's arguments (PT_NAME list) */
   PT_NODE *no_use_hash_hint;	/* NO_USE_HASH hint's arguments (PT_NAME list) */
   PT_NODE *use_hash_hint;	/* USE_HASH hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_hint;	/* INDEX_SS hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_asc_hint;	/* INDEX_SS_ASC hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_desc_hint;	/* INDEX_SS_DESC hint's arguments (PT_NAME list) */
   PT_NODE *limit;		/* PT_VALUE limit clause parameter */
   PT_NODE *order_by;		/* PT_EXPR (list) */
   PT_NODE *orderby_for;		/* PT_EXPR */
@@ -3496,6 +3526,8 @@ struct pt_merge_info
 #define PT_MERGE_INFO_INSERT_ONLY 4
 /* name resolution filled in the INSERT column list the statement omits */
 #define PT_MERGE_INFO_INSERT_COLUMNS_FILLED 8
+/* the DELETE condition holds the assigned values already (mq_check_merge_derived_target ()) */
+#define PT_MERGE_INFO_DELETE_COND_ASSIGNED 16
   short flags;			/* statement specific flags */
 };
 
@@ -3978,6 +4010,20 @@ struct pt_sensitivity_label_info
   unsigned or_replace:1;	/* OR REPLACE clause for CREATE SENSITIVITY LABEL ON COLUMN */
 };
 
+struct pt_package_info
+{
+  /* C: CREATE, D: DROP, A: ALTER */
+  PT_NODE *name;		/* C D A */
+  PT_NODE *block;		/* C, pl/csql code block beginning with AS/IS */
+  PT_NODE *comment;		/* C A */
+  PT_NODE *owner;		/* A, for ALTER PACKAGE name OWNER TO new_owner */
+  PT_MISC_TYPE auth_id;		/* C, PT_AUTHID_OWNER, PT_AUTHID_CALLER, or PT_MISC_DUMMY if not given */
+  unsigned or_replace:1;	/* C, OR REPLACE clause */
+  unsigned if_exists:1;		/* D, IF EXISTS clause */
+  unsigned for_body:1;		/* C D, 1 package body, 0 package spec */
+  unsigned recompile:1;		/* A, for ALTER PACKAGE name COMPILE */
+};
+
 /* Info field of the basic NODE
   If 'xyz' is the name of the field, then the structure type should be
   struct PT_XYZ_INFO xyz;
@@ -4091,6 +4137,7 @@ union pt_statement_info
   PT_KILLSTMT_INFO killstmt;
   PT_WITH_CLAUSE_INFO with_clause;
   PT_SP_BODY_INFO sp_body;
+  PT_PACKAGE_INFO pkg;
 };
 
 /*
@@ -4110,6 +4157,7 @@ struct pt_agg_rewrite_info
   PT_NODE *new_from;		/* new spec */
   PT_NODE *derived_select;	/* initial select (that is being derived) */
   int depth;
+  bool keep_alias;		/* the outer select list keeps the column aliases */
 };
 
 struct pt_agg_find_info
@@ -4244,6 +4292,9 @@ struct parser_node
 					 * is not reached by CCI/JDBC prepared statements. */
     unsigned limit_guess_unpeeked:1;	/* CBRD-28454: the plan carries LIMIT_GUESS_UNPEEKED: one of the reasons
 					 * for hv_pred_plan_unpeeked is a LIMIT priced by its guess */
+    unsigned limit_opt_unchecked:1;	/* the plan of the XASL cache was made for a LIMIT (MRO or SORT-LIMIT) and the
+					 * prepare took it without seeing the LIMIT of this session: the first
+					 * execution checks its value */
     unsigned plan_deferred:1;	/* CBRD-28656: the prepare found no plan in the XASL cache and made none: a
 				 * histogram prices one of the statement's host variable predicates, so the
 				 * plan the prepare would make is the one the first execution replaces. The
@@ -4708,7 +4759,8 @@ enum cdc_ddl_object_type
   CDC_FUNCTION,
   CDC_PROCEDURE,
   CDC_TRIGGER,
-  CDC_USER
+  CDC_USER,
+  CDC_PACKAGE
 };
 typedef enum cdc_ddl_object_type CDC_DDL_OBJECT_TYPE;
 

@@ -24,7 +24,7 @@
 
 #include "config.h"
 
-#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -1306,25 +1306,33 @@ boot_mount (THREAD_ENTRY * thread_p, VOLID volid, const char *vlabel, void *igno
   return NO_ERROR;
 }
 
-#if !defined(WINDOWS)
-static jmp_buf boot_Init_server_jmpbuf;
-#endif
-
-static bool boot_Init_server_is_canceled = false;
+static volatile sig_atomic_t boot_Init_server_is_canceled = 0;
 
 /*
- * boot_ctrl_c_in_init_server () -
+ * boot_ctrl_c_in_init_server () - signal handler which cancels the creation of the volumes of a new database
  *
- * return:
+ * return: none
+ *
+ *   ignore_signo(in):
+ *
+ * Note: The signal can come at any point, also with a mutex locked, so the handler only sets a flag. The code that
+ *       creates the volumes checks the flag where it can stop.
  */
 static void
 boot_ctrl_c_in_init_server (int ignore_signo)
 {
-#if !defined(WINDOWS)
-  _longjmp (boot_Init_server_jmpbuf, 1);
-#else
-  boot_Init_server_is_canceled = true;
-#endif
+  boot_Init_server_is_canceled = 1;
+}
+
+/*
+ * boot_is_init_server_canceled () - was the creation of the volumes of a new database canceled?
+ *
+ * return: true if it was canceled
+ */
+bool
+boot_is_init_server_canceled (void)
+{
+  return boot_Init_server_is_canceled != 0;
 }
 
 /*
@@ -1396,11 +1404,11 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 			 OID * rootclass_oid, HFID * rootclass_hfid, int client_lock_wait,
 			 TRAN_ISOLATION client_isolation)
 {
-  volatile int tran_index = NULL_TRAN_INDEX;
+  int tran_index = NULL_TRAN_INDEX;
   const char *log_prefix = NULL;
   DB_INFO *db = NULL;
   DB_INFO *dir = NULL;
-  volatile int dbtxt_vdes = NULL_VOLDES;
+  int dbtxt_vdes = NULL_VOLDES;
   char db_pathbuf[PATH_MAX];
   char vol_real_path[PATH_MAX];
   char log_pathbuf[PATH_MAX];
@@ -1412,7 +1420,7 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
   char format[BOOT_FORMAT_MAX_LENGTH];
 #endif
   int error_code;
-  void (*volatile old_ctrl_c_handler) (int sig_no) = SIG_ERR;
+  void (*old_ctrl_c_handler) (int sig_no) = SIG_ERR;
   struct stat stat_buf;
   bool is_exist_volume;
   const char *db_path, *log_path, *lobfile_path;
@@ -1792,96 +1800,89 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
       goto exit_on_error;
     }
 
+  boot_Init_server_is_canceled = 0;
   old_ctrl_c_handler = os_set_signal_handler (SIGINT, boot_ctrl_c_in_init_server);
 
-#if !defined(WINDOWS)
-  boot_Init_server_is_canceled = (_setjmp (boot_Init_server_jmpbuf) != 0);
-#endif
+  tran_index =
+    boot_create_all_volumes (thread_p, client_credential, db_path_info->db_comments, db_npages, file_addmore_vols,
+			     log_pathbuf, (const char *) log_prefix, log_npages, client_lock_wait, client_isolation);
 
-  if (!boot_Init_server_is_canceled)
+  if (tran_index != NULL_TRAN_INDEX)
     {
-      tran_index =
-	boot_create_all_volumes (thread_p, client_credential, db_path_info->db_comments, db_npages, file_addmore_vols,
-				 log_pathbuf, (const char *) log_prefix, log_npages, client_lock_wait,
-				 client_isolation);
-
-      if (tran_index != NULL_TRAN_INDEX && !boot_Init_server_is_canceled)
-	{
 #if !defined(WINDOWS) || !defined(DONT_USE_MANDATORY_LOCK_IN_WINDOWS)
-	  dbtxt_vdes = fileio_mount (thread_p, dbtxt_label, dbtxt_label, LOG_DBTXT_VOLID, 2, true);
-	  if (dbtxt_vdes == NULL_VOLDES)
-	    {
-	      goto exit_on_error;
-	    }
+      dbtxt_vdes = fileio_mount (thread_p, dbtxt_label, dbtxt_label, LOG_DBTXT_VOLID, 2, true);
+      if (dbtxt_vdes == NULL_VOLDES)
+	{
+	  goto exit_on_error;
+	}
 #endif /* !WINDOWS || !DONT_USE_MANDATORY_LOCK_IN_WINDOWS */
 
-	  if (dbtxt_vdes != NULL_VOLDES)
-	    {
-	      if (cfg_read_directory_ex (dbtxt_vdes, &dir, true) != NO_ERROR)
-		{
-		  goto exit_on_error;
-		}
-	    }
-	  else
-	    {
-	      if (cfg_read_directory (&dir, true) != NO_ERROR)
-		{
-		  goto exit_on_error;
-		}
-	    }
-
-	  db = cfg_find_db_list (dir, client_credential->get_db_name ());
-
-	  /* Now create the entry in the database table */
-	  if (db == NULL)
-	    {
-	      db =
-		cfg_add_db (&dir, client_credential->get_db_name (), db_pathbuf, log_pathbuf, lobfile_pathbuf,
-			    db_path_info->db_host);
-	    }
-	  else
-	    {
-	      cfg_update_db (db, db_pathbuf, log_pathbuf, lobfile_pathbuf, db_path_info->db_host);
-	    }
-
-	  if (db == NULL || db->name == NULL || db->pathname == NULL || db->logpath == NULL || db->lobfilepath == NULL
-	      || db->hosts == NULL)
+      if (dbtxt_vdes != NULL_VOLDES)
+	{
+	  if (cfg_read_directory_ex (dbtxt_vdes, &dir, true) != NO_ERROR)
 	    {
 	      goto exit_on_error;
 	    }
+	}
+      else
+	{
+	  if (cfg_read_directory (&dir, true) != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+	}
+
+      db = cfg_find_db_list (dir, client_credential->get_db_name ());
+
+      /* Now create the entry in the database table */
+      if (db == NULL)
+	{
+	  db =
+	    cfg_add_db (&dir, client_credential->get_db_name (), db_pathbuf, log_pathbuf, lobfile_pathbuf,
+			db_path_info->db_host);
+	}
+      else
+	{
+	  cfg_update_db (db, db_pathbuf, log_pathbuf, lobfile_pathbuf, db_path_info->db_host);
+	}
+
+      if (db == NULL || db->name == NULL || db->pathname == NULL || db->logpath == NULL || db->lobfilepath == NULL
+	  || db->hosts == NULL)
+	{
+	  goto exit_on_error;
+	}
 
 #if defined(WINDOWS) && !defined(DONT_USE_MANDATORY_LOCK_IN_WINDOWS)
-	  /* Under Windows/NT, it appears that locking a file prevents a subsequent open for write by the same process.
-	   * The cfg_write_directory will never succeed as long as the file is "mounted" by fileio_mount().  To allow
-	   * the cubrid.db file to be updated, dismount before calling cfg_.  Note that this leaves an extremely small
-	   * windows where another process could steal our lock. */
-	  if (dbtxt_vdes != NULL_VOLDES)
-	    {
-	      fileio_dismount (thread_p, dbtxt_vdes);
-	      dbtxt_vdes = NULL_VOLDES;
-	    }
+      /* Under Windows/NT, it appears that locking a file prevents a subsequent open for write by the same process.
+       * The cfg_write_directory will never succeed as long as the file is "mounted" by fileio_mount().  To allow
+       * the cubrid.db file to be updated, dismount before calling cfg_.  Note that this leaves an extremely small
+       * windows where another process could steal our lock. */
+      if (dbtxt_vdes != NULL_VOLDES)
+	{
+	  fileio_dismount (thread_p, dbtxt_vdes);
+	  dbtxt_vdes = NULL_VOLDES;
+	}
 #endif /* WINDOWS && !DONT_USE_MANDATORY_LOCK_IN_WINDOWS */
 
-	  if (dbtxt_vdes != NULL_VOLDES)
-	    {
-	      cfg_write_directory_ex (dbtxt_vdes, dir);
-	    }
-	  else
-	    {
-	      cfg_write_directory (dir);
-	    }
-	  cfg_free_directory (dir);
-	  dir = NULL;
+      if (dbtxt_vdes != NULL_VOLDES)
+	{
+	  cfg_write_directory_ex (dbtxt_vdes, dir);
+	}
+      else
+	{
+	  cfg_write_directory (dir);
+	}
+      cfg_free_directory (dir);
+      dir = NULL;
 
-	  if (dbtxt_vdes != NULL_VOLDES)
-	    {
-	      fileio_dismount (thread_p, dbtxt_vdes);
-	      dbtxt_vdes = NULL_VOLDES;
-	    }
+      if (dbtxt_vdes != NULL_VOLDES)
+	{
+	  fileio_dismount (thread_p, dbtxt_vdes);
+	  dbtxt_vdes = NULL_VOLDES;
 	}
     }
 
-  if (tran_index == NULL_TRAN_INDEX || boot_Init_server_is_canceled)
+  if (tran_index == NULL_TRAN_INDEX)
     {
       (void) boot_remove_all_volumes (thread_p, boot_Db_full_name, log_pathbuf, (const char *) log_prefix, true, true);
       if (boot_Init_server_is_canceled)
@@ -3382,6 +3383,37 @@ boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * c
 }
 #endif /* SERVER_MODE */
 
+#if defined(SERVER_MODE)
+/*
+ * boot_recheck_ha_state_after_release () - recheck HA to-be-standby transition
+ *   after a normal client's transaction index has been released
+ *   return: void
+ *   thread_p(in): worker thread entry
+ *   preserve_error(in): preserve caller error stack around state change logging
+ */
+static void
+boot_recheck_ha_state_after_release (THREAD_ENTRY * thread_p, bool preserve_error)
+{
+  int save_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  if (preserve_error)
+    {
+      er_stack_push ();
+    }
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, LOG_SYSTEM_TRAN_INDEX);
+  if (css_check_ha_server_state_for_client (thread_p, CSS_HA_STATE_CHECK_UNREGISTER_CLIENT) != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE,
+		    "boot_recheck_ha_state_after_release: css_check_ha_server_state_for_client() error\n");
+    }
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_index);
+  if (preserve_error)
+    {
+      er_stack_pop ();
+    }
+}
+#endif /* SERVER_MODE */
+
 /*
  * xboot_register_client () - register a client
  *
@@ -3510,8 +3542,15 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
   if (thread_p->conn_entry->status != CONN_OPEN)
     {
       /* the connection is going down. stop it */
-      logtb_release_tran_index (thread_p, tran_index);
-      tran_index = NULL_TRAN_INDEX;
+      if (tran_index != NULL_TRAN_INDEX)
+	{
+	  logtb_release_tran_index (thread_p, tran_index);
+	  if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
+	    {
+	      boot_recheck_ha_state_after_release (thread_p, true);
+	    }
+	  tran_index = NULL_TRAN_INDEX;
+	}
     }
   else if (tran_index != NULL_TRAN_INDEX && !thread_p->conn_entry->claim_tran_index (tran_index))
     {
@@ -3519,6 +3558,10 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
        * registration on this connection, run at the same time, passed the check
        * above too and got its index in first: give this one back */
       logtb_release_tran_index (thread_p, tran_index);
+      if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
+	{
+	  boot_recheck_ha_state_after_release (thread_p, true);
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       *tran_state = TRAN_UNACTIVE_UNKNOWN;
       tran_index = NULL_TRAN_INDEX;
@@ -3555,9 +3598,10 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
       /* Check the server's state for HA action for this client */
       if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
 	{
-	  if (css_check_ha_server_state_for_client (thread_p, 1) != NO_ERROR)
+	  if (css_check_ha_server_state_for_client (thread_p, CSS_HA_STATE_CHECK_REGISTER_CLIENT) != NO_ERROR)
 	    {
 	      logtb_release_tran_index (thread_p, tran_index);
+	      boot_recheck_ha_state_after_release (thread_p, true);
 	      er_log_debug (ARG_FILE_LINE, "xboot_register_client: css_check_ha_server_state_for_client() error\n");
 	      *tran_state = TRAN_UNACTIVE_UNKNOWN;
 	      client_credential->db_user = db_user_save;
@@ -3605,6 +3649,7 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 #if defined(SERVER_MODE)
   int client_id;
   CSS_CONN_ENTRY *conn;
+  bool is_normal_client = false;
 #endif /* SERVER_MODE */
 
   if (BO_IS_SERVER_RESTARTED () && tran_index != NULL_TRAN_INDEX)
@@ -3632,14 +3677,8 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 	{
 	  css_notify_ha_log_applier_state (thread_p, HA_LOG_APPLIER_STATE_UNREGISTERED);
 	}
-      /* Check the server's state for HA action for this client */
-      if (BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type))
-	{
-	  if (css_check_ha_server_state_for_client (thread_p, 2) != NO_ERROR)
-	    {
-	      er_log_debug (ARG_FILE_LINE, "xboot_unregister_client: css_check_ha_server_state_for_client() error\n");
-	    }
-	}
+      /* Check the server's state for HA action for this client after releasing tran_index */
+      is_normal_client = BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type);
 #else
       if (tdes == NULL)
 	{
@@ -3686,6 +3725,13 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 
       /* Release the transaction index */
       logtb_release_tran_index (thread_p, tran_index);
+
+#if defined(SERVER_MODE)
+      if (is_normal_client)
+	{
+	  boot_recheck_ha_state_after_release (thread_p, false);
+	}
+#endif /* SERVER_MODE */
 
       LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_index);
     }
@@ -5209,7 +5255,7 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
 
   /* Create the active log and initialize the log and recovery manager */
   error_code = log_create (thread_p, boot_Db_full_name, log_path, log_prefix, log_npages);
-  if (error_code != NO_ERROR || boot_Init_server_is_canceled)
+  if (error_code != NO_ERROR || boot_is_init_server_canceled ())
     {
       goto error;
     }
@@ -5447,6 +5493,12 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
   (void) fileio_synchronize_all (thread_p);
 
   (void) logpb_checkpoint (thread_p);
+
+  /* The last place to cancel. The volumes are complete after it. */
+  if (boot_is_init_server_canceled ())
+    {
+      goto error;
+    }
   boot_server_status (BOOT_SERVER_UP);
 
   return tran_index;

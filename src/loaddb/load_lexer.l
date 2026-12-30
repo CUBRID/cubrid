@@ -35,6 +35,8 @@
 #include <cstring>
 
 #include "lz4.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #undef YY_DECL
 #define YY_DECL \
