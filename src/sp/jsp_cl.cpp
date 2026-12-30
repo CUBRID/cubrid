@@ -198,10 +198,12 @@ jsp_find_pkg (const char *unique_name)
 /*
  * jsp_sp_ddl_version
  *   return: the count of the stored routine DDL of this client, plus its local schema version
- *           and its partial aborts
+ *           and its schema undo epoch
  *
- * Note: a partial abort can undo a stored routine DDL that a CALL was compiled after.
- *       It is counted too, so the CALL is compiled again.
+ * Note: a rollback, a partial one included, can undo a stored routine DDL that a CALL was compiled
+ *       after. A stored routine DDL marks the transaction as a class change does.
+ *       So the schema undo epoch counts that rollback, and the CALL is compiled again.
+ *       A rollback in a transaction without such a change does not count.
  *       The local schema version moves on a class DDL, a GRANT, a REVOKE and a user change.
  *       A CALL compiled before them is compiled again once as well.
  *       A stored routine DDL does not move it: the object templates of a running statement
@@ -210,7 +212,7 @@ jsp_find_pkg (const char *unique_name)
 unsigned int
 jsp_sp_ddl_version (void)
 {
-  return sp_ddl_version + sm_local_schema_version () + tran_get_partial_abort_count ();
+  return sp_ddl_version + sm_local_schema_version () + (unsigned int) tran_get_schema_undo_epoch ();
 }
 
 /*
@@ -223,6 +225,8 @@ void
 jsp_bump_sp_ddl_version (void)
 {
   sp_ddl_version++;
+  /* a rollback of this transaction moves the schema undo epoch then */
+  tran_set_schema_changed ();
 }
 
 /*
