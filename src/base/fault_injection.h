@@ -109,6 +109,8 @@ typedef enum
   FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD = 500002,	/* hold a checkpoint after its start LSA is fixed */
   FI_TEST_LOG_2PC_PREPARE_HOLD = 500003,	/* hold an XA prepare between its LOG_2PC_PREPARE append and flush */
   FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD = 500004,	/* hold a rollback of a prepared XA branch before its undo */
+  FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID = 500006,	/* (FI_INSERTED only) copylogdb starts every archive with the
+							 * current page id of its background archive file NULL */
   FI_TEST_LOG_MANAGER_SYSOP_POSTPONE_HOLD = 500010,	/* hold a system operation right before its LOG_SYSOP_END */
   FI_TEST_LOG_MANAGER_COMMIT_POSTPONE_HOLD = 500011,	/* hold a commit right after LOG_COMMIT_WITH_POSTPONE */
 
