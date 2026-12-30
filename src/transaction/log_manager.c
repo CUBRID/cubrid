@@ -19392,7 +19392,8 @@ cdc_reinitialize_queue (LOG_LSA * start_lsa)
   CDC_LOGINFO_ENTRY *consume = NULL;
 
   /* With LOB pieces, the queue is never kept in part: the pieces of a DML item carry its next_lsa, so cutting at
-   * start_lsa could keep them without the item, and the producer may be in the middle of a value. */
+   * start_lsa could keep them without the item, and the producer may be in the middle of a value. Nor with a held item:
+   * it comes before the queue, so taking items out of the queue only would leave a gap after it. */
   if (cdc_Gl.producer.produced_queue_size == 0 && !cdc_Gl.producer.lob_in_pieces)
     {
       cdc_log ("cdc_reinitialize_queue : don't need to be reinitialized");
@@ -19971,7 +19972,7 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	      temp_log_infos = (char *) realloc (log_infos, total_length + consume->length + MAX_ALIGNMENT);
 	      if (temp_log_infos == NULL)
 		{
-		  /* the next request starts with it */
+		  /* The next request starts with it. This one sends what it has so far, or fails if it has nothing. */
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 			  (size_t) (total_length + consume->length + MAX_ALIGNMENT));
 		  cdc_Gl.consumer.held_entry = consume;
