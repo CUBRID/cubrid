@@ -2890,6 +2890,41 @@ session_end_pl_cursor_scans_before_abort (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * session_leave_client_end_to_pl_cursor () - the client asks to end a query: whether a PL cursor reads it and ends it
+ *					      instead
+ * return : true when the query must not be ended for the client
+ * thread_p (in) : active thread
+ * query_id (in) : the query the client ends
+ *
+ * Note: see cubpl::session::leave_client_end_to_cursor ().
+ */
+bool
+session_leave_client_end_to_pl_cursor (THREAD_ENTRY * thread_p, QUERY_ID query_id)
+{
+#if defined (SERVER_MODE)
+  SESSION_STATE *state_p = NULL;
+
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  /* checked here, as session_get_session_state () sets an error for a thread with no session */
+  if (thread_p == NULL || thread_p->conn_entry == NULL || thread_p->conn_entry->session_p == NULL
+      || thread_p->conn_entry->get_tran_index () != thread_p->tran_index)
+    {
+      return false;
+    }
+
+  state_p = thread_p->conn_entry->session_p;
+  if (state_p->pl_session_p != NULL)
+    {
+      return state_p->pl_session_p->leave_client_end_to_cursor (query_id);
+    }
+#endif /* SERVER_MODE */
+  return false;
+}
+
+/*
  * session_remove_query_entry_info () - remove a query entry from the holdable queries list
  * return : error code or NO_ERROR
  * thread_p (in) : active thread

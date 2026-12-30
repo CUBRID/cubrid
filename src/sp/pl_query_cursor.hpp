@@ -50,6 +50,8 @@ namespace cubpl
       void leave_query_to_client ();
       void close_scan ();
       void end_scan_before_abort (cubthread::entry *thread_p, int tran_index);
+      void end_scan_of_ended_query ();
+      bool is_query_ended () const;
 
       bool is_opened () const;
 
@@ -95,7 +97,7 @@ namespace cubpl
       bool m_is_oid_included;		/* Cursor has first hidden oid col. */
       bool m_is_opened;
       bool m_ends_query_unopened;	/* close () ends the query of a cursor not opened too */
-      bool m_query_ended_by_abort;	/* an abort ended the query: nothing is left to read or to end */
+      bool m_query_ended;		/* an abort or the client ended the query: nothing is left to read or to end */
       cubthread::entry *m_scan_thread;	/* the thread that opened the scan */
 
       int m_fetch_count; /* # of rows to fetch */

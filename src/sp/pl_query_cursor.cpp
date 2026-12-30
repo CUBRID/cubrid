@@ -39,7 +39,7 @@ namespace cubpl
     , m_is_oid_included (oid_included)
     , m_is_opened (false)
     , m_ends_query_unopened (false)
-    , m_query_ended_by_abort (false)
+    , m_query_ended (false)
     , m_scan_thread (nullptr)
     , m_fetch_count (1000) // FIXME: change the fixed value, 1000
     , m_query_entry_no (0)
@@ -77,9 +77,9 @@ namespace cubpl
   int
   query_cursor::open ()
   {
-    if (m_query_ended_by_abort)
+    if (m_query_ended)
       {
-	/* the result went with the transaction */
+	/* the result went with the transaction, or the client ended it */
 	return ER_FAILED;
       }
     if (m_is_opened == false)
@@ -96,9 +96,9 @@ namespace cubpl
   void
   query_cursor::close ()
   {
-    if (m_query_ended_by_abort)
+    if (m_query_ended)
       {
-	/* the abort closed the scan and ended the query */
+	/* the scan was closed, and an abort or the client ended the query */
 	clear ();
 	m_is_opened = false;
 	m_ends_query_unopened = false;
@@ -305,15 +305,35 @@ namespace cubpl
   void
   query_cursor::end_scan_before_abort (cubthread::entry *thread_p, int tran_index)
   {
-    if (m_query_ended_by_abort || !qmgr_is_query_ended_with_tran (thread_p, m_query_id, tran_index))
+    if (m_query_ended || !qmgr_is_query_ended_with_tran (thread_p, m_query_id, tran_index))
       {
 	return;
       }
 
+    end_scan_of_ended_query ();
+  }
+
+  /*
+   * end_scan_of_ended_query () - someone else is about to end the query of this cursor and free its list: close the
+   *				  scan while the list is still there, and forget the query. The cursor reads nothing
+   *				  more (callback_fetch () reports it closed) and does not end the query again.
+   */
+  void
+  query_cursor::end_scan_of_ended_query ()
+  {
     close_scan ();
     m_query_entry = nullptr;
     m_ends_query_unopened = false;
-    m_query_ended_by_abort = true;
+    m_query_ended = true;
+  }
+
+  /*
+   * is_query_ended () - whether an abort or the client ended the query of this cursor
+   */
+  bool
+  query_cursor::is_query_ended () const
+  {
+    return m_query_ended;
   }
 
   cubthread::entry *

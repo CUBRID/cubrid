@@ -762,9 +762,14 @@ exit:
 	return error;
       }
 
-    if (cursor->get_is_opened () == false)
+    if (cursor->get_is_opened () == false && cursor->open () != NO_ERROR && cursor->is_query_ended ())
       {
-	cursor->open ();
+	/* an abort or the client ended the query, e.g. EXECUTE IMMEDIATE 'ROLLBACK' after a FETCH */
+	cubmem::block b = pack_data_block (METHOD_RESPONSE_ERROR, ER_SP_INVALID_CURSOR,
+					   std::string ("cursor closed"), ARG_FILE_LINE);
+	error = m_stack->send_data_to_java (b);
+	b.freemem ();
+	return error;
       }
 
     cursor->set_fetch_count (fetch_count);
