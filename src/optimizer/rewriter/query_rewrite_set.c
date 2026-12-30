@@ -26,6 +26,7 @@
 #include <assert.h>
 
 #include "query_rewrite.h"
+#include "xasl_generation.h"
 
 
 /*
@@ -37,7 +38,8 @@
  *   continue_walk(in):
  *
  * Note: qo_push_rownum_bound_to_derived () copies the ROWNUM bound of a query into its ordered derived table in the
- *       same way.
+ *       same way. An aggregate query without GROUP BY is left as it is: the copy would become inst_num () <= n on the
+ *       rows before they are aggregated, and the query gives at most one row anyway.
  */
 PT_NODE *
 qo_push_limit_to_union (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * limit)
@@ -47,7 +49,8 @@ qo_push_limit_to_union (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * limit
   switch (node->node_type)
     {
     case PT_SELECT:
-      if (!pt_has_inst_or_orderby_num_in_where (parser, node) && node->info.query.limit == NULL)
+      if (!pt_has_inst_or_orderby_num_in_where (parser, node) && node->info.query.limit == NULL
+	  && !pt_is_single_tuple (parser, node))
 	{
 	  /* case of limit 10,10 */
 	  if (limit->next)
