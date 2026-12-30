@@ -1170,6 +1170,17 @@ first_reply_error (LC_COPYAREA *reply)
   return message != NULL ? std::string (message) : std::string ();
 }
 
+/* Apply a force area as a standby server does: the server of these tests is active, and an active server refuses
+ * replicated rows before it reads them (CBRD-28302). */
+static int
+repl_force_on_standby (LC_COPYAREA *area, LC_COPYAREA **reply)
+{
+  (void) css_change_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY, true, 0, true);
+  const int error = xlocator_repl_force (thread_p, area, reply);
+  (void) css_change_ha_server_state (thread_p, HA_SERVER_STATE_ACTIVE, true, 0, true);
+  return error;
+}
+
 /* The force-area contract keeps OOS items with their following heap row. A truncated
  * group must fail atomically, including when an OOS publication itself fails. */
 TEST (OosServerTest, ReplicaIncompleteOosGroupRollsBackAndUnwinds)
@@ -1228,7 +1239,7 @@ TEST (OosServerTest, ReplicaIncompleteOosGroupRollsBackAndUnwinds)
 	{
 	  oos_test_throw_bad_alloc_on_next_oid_publication ();
 	}
-      const int error = xlocator_repl_force (thread_p, area, &reply);
+      const int error = repl_force_on_standby (area, &reply);
       EXPECT_NE (error, NO_ERROR);
       /* the payload must reach the OOS apply, not stop at its parsing */
       EXPECT_EQ (std::string (er_msg ()).find ("Invalid RK metadata"), std::string::npos) << er_msg ();
@@ -1286,7 +1297,7 @@ TEST (OosServerTest, ReplicaRowFailureRollsBackItsAppliedOosItem)
   fill_oos_group_area (area, class_oid, oos_recdes, heap_recdes, row_metadata);
   memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
 
-  const int error = xlocator_repl_force (thread_p, area, &reply);
+  const int error = repl_force_on_standby (area, &reply);
   EXPECT_NE (error, NO_ERROR);
   EXPECT_NE (error, ER_LC_PARTIALLY_FAILED_TO_FLUSH);
   EXPECT_NE (std::string (er_msg ()).find ("OOS OID count does not match"), std::string::npos) << er_msg ();
@@ -1345,7 +1356,7 @@ expect_oos_group_row_refused (size_t flipped_byte, const char *reason)
   fill_oos_group_area (area, class_oid, oos_recdes, heap_recdes, row_metadata);
   memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
 
-  const int error = xlocator_repl_force (thread_p, area, &reply);
+  const int error = repl_force_on_standby (area, &reply);
   EXPECT_EQ (error, ER_LC_PARTIALLY_FAILED_TO_FLUSH);
   EXPECT_EQ (LC_MANYOBJS_PTR_IN_COPYAREA (reply)->num_objs, 1);
   EXPECT_NE (first_reply_error (reply).find (reason), std::string::npos)
@@ -1422,14 +1433,14 @@ TEST (OosServerTest, ReplicaRowInOtherLayoutDiscardsItsLobChain)
   log_sysop_start (thread_p);
   many->num_objs = 1;
   memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
-  ASSERT_EQ (xlocator_repl_force (thread_p, area, &reply), NO_ERROR) << er_msg ();
+  ASSERT_EQ (repl_force_on_standby (area, &reply), NO_ERROR) << er_msg ();
   ASSERT_EQ (tdes->oos_repl_lob_chains.size (), 1u);
   ASSERT_EQ (tdes->oos_repl_lob_chains[0].last_chunk_index, 0);
   const OID chunk_oid = tdes->oos_repl_lob_chains[0].last_chunk_oid;
 
   *lob_obj = *LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (lob_obj);
   memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
-  EXPECT_EQ (xlocator_repl_force (thread_p, area, &reply), ER_LC_PARTIALLY_FAILED_TO_FLUSH);
+  EXPECT_EQ (repl_force_on_standby (area, &reply), ER_LC_PARTIALLY_FAILED_TO_FLUSH);
   EXPECT_NE (first_reply_error (reply).find ("Column layout mismatch"), std::string::npos)
       << first_reply_error (reply);
   EXPECT_TRUE (tdes->oos_repl_lob_chains.empty ());
@@ -1913,7 +1924,7 @@ TEST (OosServerTest, ReplicaReusedOosMarkerWithoutItsRowFailsTheForce)
   marker->length = end - area->mem;
   memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
 
-  const int error = xlocator_repl_force (thread_p, area, &reply);
+  const int error = repl_force_on_standby (area, &reply);
   EXPECT_NE (error, NO_ERROR);
   EXPECT_NE (error, ER_LC_PARTIALLY_FAILED_TO_FLUSH);
   EXPECT_EQ (get_current_tdes ()->topops.last, original_depth);
