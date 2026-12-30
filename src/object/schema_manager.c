@@ -2249,10 +2249,6 @@ sm_user_specified_name (const char *name, char *buf, int buf_size)
   /* If the name is already a user-specified name or a system class name, do not recreate it. */
   if (dot != NULL)
     {
-      /* There must be only one dot(.) because dot(.) cannot be used in identifier names
-       * even if the exception rule is used. */
-      assert (strchr (dot + 1, '.') == NULL);
-
       assert (STATIC_CAST (int, dot - name) < SM_MAX_USER_LENGTH);
       assert (strlen (dot + 1) < SM_MAX_IDENTIFIER_LENGTH - SM_MAX_USER_LENGTH);
 
@@ -2429,9 +2425,9 @@ sm_qualifier_name (const char *name, char *buf, int buf_size)
       return NULL;
     }
 
-  /* There must be only one dot(.) because dot(.) cannot be used in identifier names
-   * even if the exception rule is used. */
-  assert (strchr (dot + 1, '.') == NULL);
+  /* There can be one more dot(.) only for a package routine (user_name.package_name.routine_name)
+   * because dot(.) cannot be used in identifier names even if the exception rule is used. */
+  assert (strchr (dot + 1, '.') == NULL || strchr (strchr (dot + 1, '.') + 1, '.') == NULL);
 
   qualifier_name_len = STATIC_CAST (int, dot - name);
 
@@ -2467,9 +2463,10 @@ sm_remove_qualifier_name (const char *name)
 
   dot = strchr (name, '.');
 
-  /* There must be only one dot(.) because dot(.) cannot be used in identifier names
-   * even if the exception rule is used. */
-  assert (dot == NULL || strchr (dot + 1, '.') == NULL);
+  /* There can be one more dot(.) only for a package routine (user_name.package_name.routine_name)
+   * because dot(.) cannot be used in identifier names even if the exception rule is used.
+   * Then package_name.routine_name is returned. */
+  assert (dot == NULL || strchr (dot + 1, '.') == NULL || strchr (strchr (dot + 1, '.') + 1, '.') == NULL);
 
   return dot ? (dot + 1) : name;
 }
@@ -4246,14 +4243,10 @@ sm_get_statistics_force (MOP classop)
 	      stats_free_histogram_and_init (class_->histogram);
 	      class_->histogram = NULL;
 	    }
-	  int err = stats_get_statistics (WS_OID (classop), 0, &stats);
-	  if (err == NO_ERROR)
+	  /* the abort of a deadlock victim frees class_ */
+	  if (stats_get_statistics_or_error (WS_OID (classop), 0, &stats) == NO_ERROR)
 	    {
 	      class_->stats = stats;
-	    }
-	  else
-	    {
-	      class_->stats = stats = NULL;
 	    }
 	}
     }
@@ -4346,6 +4339,36 @@ sm_update_statistics (MOP classop, bool with_fullscan, struct class_attr_ndv *pr
 }
 
 /*
+ * sm_may_have_new_index () - may an index of the class have no statistics, while the class has them?
+ *   return: true when the server is to be asked for the statistics of the new indexes
+ *   stats(in): statistics of the class, as the server sends them
+ *
+ * NOTE: the server sends 1 page and no key for an index that is not in the last statistics of the class. An empty index
+ *       looks the same here; the server tells the two apart.
+ */
+static bool
+sm_may_have_new_index (const CLASS_STATS * stats)
+{
+  int i, j;
+
+  if (stats == NULL || stats->time_stamp == 0)
+    {
+      return false;
+    }
+  for (i = 0; i < stats->n_attrs; i++)
+    {
+      for (j = 0; j < stats->attr_stats[i].n_btstats; j++)
+	{
+	  if (stats->attr_stats[i].bt_stats[j].keys == 0 && stats->attr_stats[i].bt_stats[j].pages <= 1)
+	    {
+	      return true;
+	    }
+	}
+    }
+  return false;
+}
+
+/*
  * sm_update_statistics_without_gathering_stats () - fetch the statistics and
  *    						     cache them with the class.
  *   return: NO_ERROR on success, non-zero for ERROR
@@ -4355,6 +4378,8 @@ sm_update_statistics (MOP classop, bool with_fullscan, struct class_attr_ndv *pr
  * NOTE: We will delay updating statistics until a transaction is committed
  *       when it is requested during other processing, such as
  *       "alter table ...." or "create index ...".
+ *       Only an index that the processing made gets statistics here: without them the optimizer takes it for an index
+ *       of 1 page, however big it is.
  */
 int
 sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
@@ -4408,6 +4433,16 @@ sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
 	      /* get the new ones, should do this at the same time as the update operation to avoid two server
 	       * calls */
 	      error = stats_get_statistics (WS_OID (classop), 0, &class_->stats);
+	      if (error == NO_ERROR && sm_may_have_new_index (class_->stats))
+		{
+		  error = stats_update_new_index_statistics (WS_OID (classop));
+		  if (error == NO_ERROR)
+		    {
+		      stats_free_statistics (class_->stats);
+		      class_->stats = NULL;
+		      error = stats_get_statistics (WS_OID (classop), 0, &class_->stats);
+		    }
+		}
 	    }
 	}
     }
@@ -4512,7 +4547,10 @@ sm_update_all_catalog_statistics (bool with_fullscan)
     CT_AUTHORIZATION_NAME, CT_CHARSET_NAME, CT_DUAL_NAME,
     CT_SERVER_NAME, CT_SYNONYM_NAME, CT_HISTOGRAM_NAME,
     CT_SENSITIVITY_LABEL_NAME, CT_SENSITIVITY_LABEL_GRADE_NAME, CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,
-    CT_SENSITIVITY_LABEL_SOURCE_NAME, NULL
+    CT_SENSITIVITY_LABEL_SOURCE_NAME, CT_PACKAGE_NAME,
+    CT_PACKAGE_CODE_NAME, CT_PACKAGE_VAR_NAME, CT_PACKAGE_EXCEPTION_NAME,
+    CT_PACKAGE_CURSOR_NAME, CT_PACKAGE_RECORD_TYPE_NAME,
+    NULL
   };
 
   for (i = 0; classes[i] != NULL && error == NO_ERROR; i++)
@@ -10809,7 +10847,7 @@ collect_hier_class_info (MOP classop, DB_OBJLIST * subclasses, const char *const
  *   class(in): class structure
  *   subclasses(in): List of subclasses
  *   con(in): SM_CLASS_CONSTRAINT
- *          con->index(out): The BTID of the returned index. 
+ *          con->index(out): The BTID of the returned index.
  */
 
 static int
@@ -11806,7 +11844,9 @@ drop_foreign_key_ref (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * flat
 
 end:
 
-  if (class_->constraints != NULL && class_->constraints->extra_status == SM_FLAG_TO_BE_REINTIALIZED)
+  /* the update of the referenced class rolls back to its savepoint when it fails, and that frees class_ */
+  if (classop->object == (MOBJ) class_ && class_->constraints != NULL
+      && class_->constraints->extra_status == SM_FLAG_TO_BE_REINTIALIZED)
     {
       /* Since the constraints have never been reallocated during the above process, just recover the normal status of
        * the constraint. */
@@ -13203,7 +13243,9 @@ update_subclasses (DB_OBJLIST * subclasses)
 	    }
 	  else
 	    {
-	      error = install_new_representation (sub->op, class_, class_->new_);
+	      SM_TEMPLATE *flat = class_->new_;
+
+	      error = install_new_representation (sub->op, class_, flat);
 	      if (error == NO_ERROR)
 		{
 		  /*
@@ -13225,8 +13267,12 @@ update_subclasses (DB_OBJLIST * subclasses)
 		      error = sm_update_statistics_without_gathering_stats (sub->op, STATS_WITH_SAMPLING);
 		    }
 
-		  classobj_free_template (class_->new_);
-		  class_->new_ = NULL;
+		  classobj_free_template (flat);
+		  /* a failure above can have rolled back to a savepoint, and that frees class_ */
+		  if (sub->op->object == (MOBJ) class_)
+		    {
+		      class_->new_ = NULL;
+		    }
 
 		  if (error != NO_ERROR)
 		    {
@@ -13737,8 +13783,8 @@ error_return:
 
   classobj_free_template (flat);
 
-  /* don't touch this class if we aborted ! */
-  if (class_ != NULL && error != ER_LK_UNILATERALLY_ABORTED && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED)
+  /* don't touch this class if an abort freed it, ours or the rollback of a nested update_class () to its savepoint */
+  if (template_->op->object == (MOBJ) class_)
     {
       class_->new_ = NULL;
     }
@@ -14451,15 +14497,19 @@ sm_drop_index (MOP classop, const char *constraint_name)
       return error;
     }
 
-  if (is_partition == 1)
+  if (is_partition != DB_PARTITION_CLASS)
     {
+      /* a partition is under the savepoint of its partitioned class: a second one of the same name would hide it */
       error = tran_system_savepoint (UNIQUE_PARTITION_SAVEPOINT_INDEX);
       if (error != NO_ERROR)
 	{
 	  goto fail_end;
 	}
-
       savepoint_index = 1;
+    }
+
+  if (is_partition == DB_PARTITIONED_CLASS)
+    {
       for (i = 0; sub_partitions[i]; i++)
 	{
 	  if (sm_exist_index (sub_partitions[i], constraint_name, NULL) != NO_ERROR)
@@ -14501,9 +14551,10 @@ sm_drop_index (MOP classop, const char *constraint_name)
        *  then we back propagate the changes to the class property list.
        *  We do this backwards because it's easier, go figure.
        */
-      if (deallocate_index (class_->constraints, &found->index_btid))
+      error = deallocate_index (class_->constraints, &found->index_btid);
+      if (error != NO_ERROR)
 	{
-	  goto severe_error;
+	  goto fail_end;
 	}
 
       BTID_SET_NULL (&found->index_btid);
@@ -14512,36 +14563,26 @@ sm_drop_index (MOP classop, const char *constraint_name)
 
       error = classobj_populate_class_properties (&class_->properties, class_->constraints, ctype);
 
-      if (classobj_cache_class_constraints (class_) != NO_ERROR)
+      if (error != NO_ERROR || classobj_cache_class_constraints (class_) != NO_ERROR
+	  || !classobj_cache_constraints (class_))
 	{
-	  goto severe_error;
-	}
-
-      if (!classobj_cache_constraints (class_))
-	{
-	  goto severe_error;
+	  ASSERT_ERROR_AND_SET (error);
+	  goto fail_end;
 	}
 
       /* Make sure the class is now marked dirty and flushed so that the catalog is updated.  Also update statistics so
        * that the optimizer will know that the index no longer exists. */
-      if (locator_update_class (classop) == NULL)
+      if (locator_update_class (classop) == NULL || locator_flush_class (classop) != NO_ERROR)
 	{
-	  goto severe_error;
+	  ASSERT_ERROR_AND_SET (error);
+	  goto fail_end;
 	}
 
-      if (locator_flush_class (classop) != NO_ERROR)
-	{
-	  goto severe_error;
-	}
-
-      if (sm_update_statistics_without_gathering_stats (classop, STATS_WITH_SAMPLING) != NO_ERROR)
-	{
-	  goto severe_error;
-	}
+      error = sm_update_statistics_without_gathering_stats (classop, STATS_WITH_SAMPLING);
     }
 
 fail_end:
-  if (savepoint_index && error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+  if (savepoint_index && error != NO_ERROR && !ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
     {
       (void) tran_abort_upto_system_savepoint (UNIQUE_PARTITION_SAVEPOINT_INDEX);
     }
@@ -14549,16 +14590,6 @@ fail_end:
     {
       free_and_init (sub_partitions);
     }
-
-  return error;
-
-severe_error:
-  /* Something happened at a bad time, the database is in an inconsistent state.  Must abort the transaction. Save the
-   * error that caused the problem. We should try to disable error overwriting when we abort so the caller can find out
-   * what happened. */
-  assert (er_errid () != NO_ERROR);
-  error = er_errid ();
-  (void) tran_unilaterally_abort ();
 
   return error;
 }
@@ -15198,6 +15229,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
   MOP newmop = NULL;
   bool needs_hierarchy_lock;
   bool set_savepoint = false;
+  const char *savepoint_name = SM_ADD_CONSTRAINT_SAVEPOINT_NAME;
   int partition_type;
   MOP *sub_partitions = NULL;
 
@@ -15345,6 +15377,8 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 		  smt_quit (def);
 		  goto error_exit;
 		}
+	      /* the savepoints of the partitions have the name of ours and hide it: use the one taken before them */
+	      savepoint_name = UNIQUE_PARTITION_SAVEPOINT_INDEX;
 	    }
 	}
 
@@ -15451,7 +15485,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 error_exit:
   if (set_savepoint && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED && error != ER_LK_UNILATERALLY_ABORTED)
     {
-      (void) tran_abort_upto_system_savepoint (SM_ADD_CONSTRAINT_SAVEPOINT_NAME);
+      (void) tran_abort_upto_system_savepoint (savepoint_name);
     }
 
   return error;
