@@ -135,25 +135,25 @@ namespace cubconn::connection
 	  message (message &&) noexcept = default;
 	  message &operator= (message &&) noexcept = default;
 
-	  message_type type;
+	  message_type type = message_type::START;
 
 	  /* NEW_CLIENT */
-	  css_conn_entry *conn;
+	  css_conn_entry *conn = nullptr;
 
 	  /* RETURN_TO_POOL */
 	  std::vector<context *> resource;
 
 	  /* HANDOFF_REPLY */
-	  bool transferred;
-	  int from;
-	  int to;
-	  uint64_t id;
+	  bool transferred = false;
+	  int from = -1;
+	  int to = -1;
+	  uint64_t id = 0;
 
 	  /* STATISTICS */
 	  struct
 	  {
-	    uint64_t cpu_time_ns;
-	    uint64_t time_ns;
+	    uint64_t cpu_time_ns = 0;
+	    uint64_t time_ns = 0;
 	    std::pair<std::size_t, statistics::metrics<statistics::worker>> worker;
 	    std::vector<std::pair<uint64_t, statistics::metrics<statistics::context>>> contexts;
 	  } statistics;
