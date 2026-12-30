@@ -5771,7 +5771,7 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 
   if (log_get_io_page_size (thread_p, boot_Db_full_name, log_path, log_prefix) == -1)
     {
-      if (recreate_log != 0)
+      if (recreate_log != 0 && er_errid () != ER_IO_MOUNT_LOCKED)
 	{
 	  /*
 	   * User must indicate the database pagesize through its own environment
@@ -5780,6 +5780,8 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 	}
       else
 	{
+	  /* A log that another process has locked is in use, not lost: do not recreate it, or the work that a running
+	   * server writes to it is lost. */
 	  error_code = ER_FAILED;
 	  goto error_exit;
 	}
