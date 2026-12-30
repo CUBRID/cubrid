@@ -300,6 +300,7 @@ extern "C"
   extern bool er_is_initialized (void);
   extern void er_set_print_property (int print_console);
   extern void er_final (ER_FINAL_CODE do_global_final);
+  extern void er_event_final (void);
   extern void er_clear (void);
   extern void er_set (int severity, const char *file_name, const int line_no, int err_id, int num_args, ...);
   extern void er_set_with_file (int severity, const char *file_name, const int line_no, int err_id, FILE * fp,
