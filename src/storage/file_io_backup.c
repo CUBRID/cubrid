@@ -260,8 +260,12 @@ static FILEIO_BACKUP_INFO_QUEUE fileio_Backup_vol_info_data[2] =
 static int io_Bkuptrace_debug = -1;
 #endif /* CUBRID_DEBUG */
 
-static int fileio_create_backup_volume (THREAD_ENTRY * thread_p, const char *db_fullname, const char *vlabel,
-					VOLID volid, bool dolock, bool dosync, int atleast_pages);
+static int fileio_create_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session,
+					const char *db_fullname, const char *vlabel, VOLID volid, bool dolock,
+					bool dosync, int atleast_pages);
+#if defined(SERVER_MODE)
+static bool fileio_is_backup_job_failed (FILEIO_BACKUP_SESSION * session);
+#endif /* SERVER_MODE */
 
 static int fileio_flush_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session);
 static ssize_t fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session, int pageid,
@@ -321,6 +325,7 @@ static void fileio_page_bitmap_dump (FILE * out_fp, const FILEIO_RESTORE_PAGE_BI
 /*
  * fileio_create_backup_volume () - CREATE A BACKUP VOLUME (INSURE ENOUGH SPACE EXISTS)
  *   return: volume descriptor identifier on success, NULL_VOLDES on failure
+ *   session(in): The backup session
  *   db_fullname(in): Name of the database where the volume belongs
  *   vlabel(in): Volume label
  *   volid(in): Volume identifier
@@ -336,8 +341,9 @@ static void fileio_page_bitmap_dump (FILE * out_fp, const FILEIO_RESTORE_PAGE_BI
  *       Note: Space checking does not apply to devices, only files.
  */
 static int
-fileio_create_backup_volume (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *vol_label_p, VOLID vol_id,
-			     bool is_do_lock, bool is_do_sync, int atleast_npages)
+fileio_create_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, const char *db_full_name_p,
+			     const char *vol_label_p, VOLID vol_id, bool is_do_lock, bool is_do_sync,
+			     int atleast_npages)
 {
   struct stat stbuf;
   int num_free;
@@ -369,6 +375,13 @@ fileio_create_backup_volume (THREAD_ENTRY * thread_p, const char *db_full_name_p
 		    {
 		      return NULL_VOLDES;
 		    }
+#if defined(SERVER_MODE)
+		  if (fileio_is_backup_job_failed (session_p))
+		    {
+		      /* a worker may have taken the interrupt, which clears it */
+		      return NULL_VOLDES;
+		    }
+#endif /* SERVER_MODE */
 		  continue;
 		}
 	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_FORMAT_FAIL, 3, vol_label_p, -1, -1LL);
@@ -1017,7 +1030,8 @@ fileio_start_backup (THREAD_ENTRY * thread_p, const char *db_full_name_p, INT64 
   /* Complete the session array initialization and create/open the backup destination device. */
   LSA_COPY (&session_p->dbfile.lsa, backup_start_lsa_p);
   session_p->bkup.vdes =
-    fileio_create_backup_volume (thread_p, db_full_name_p, session_p->bkup.vlabel, LOG_DBCOPY_VOLID, false, false,
+    fileio_create_backup_volume (thread_p, session_p, db_full_name_p, session_p->bkup.vlabel, LOG_DBCOPY_VOLID, false,
+				 false,
 				 (session_p->dbfile.level == FILEIO_BACKUP_FULL_LEVEL)
 				 ? FILEIO_BACKUP_MINIMUM_NUM_PAGES_FULL_LEVEL : FILEIO_BACKUP_MINIMUM_NUM_PAGES);
   if (session_p->bkup.vdes == NULL_VOLDES)
@@ -1692,6 +1706,26 @@ exit_on_error:
 }
 
 #if defined(SERVER_MODE)
+/*
+ * fileio_is_backup_job_failed () - Has a thread of the backup failed in the volume that is backed up?
+ *   return: true if so
+ *   session_p(in):
+ *
+ * Note: The backup request thread asks this while it waits for a new backup volume, where it does not see errid.
+ */
+static bool
+fileio_is_backup_job_failed (FILEIO_BACKUP_SESSION * session_p)
+{
+  FILEIO_THREAD_INFO *thread_info_p = &session_p->read_thread_info;
+  bool is_failed;
+
+  pthread_mutex_lock (&thread_info_p->mtx);
+  is_failed = (thread_info_p->errid != NO_ERROR);
+  pthread_mutex_unlock (&thread_info_p->mtx);
+
+  return is_failed;
+}
+
 /*
  * fileio_read_next_backup_page () - Read the next page to back up and put it at the queue tail
  *   return: NO_ERROR, or an error code
@@ -4775,12 +4809,19 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
       session_p->bkup.vlabel = session_p->bkup.name;
       /* Create the new volume and go on with our lives */
       session_p->bkup.vdes =
-	fileio_create_backup_volume (thread_p, session_p->bkup.bkuphdr->db_fullname, session_p->bkup.vlabel,
+	fileio_create_backup_volume (thread_p, session_p, session_p->bkup.bkuphdr->db_fullname, session_p->bkup.vlabel,
 				     LOG_DBCOPY_VOLID, false, false,
 				     ((session_p->dbfile.level == FILEIO_BACKUP_FULL_LEVEL)
 				      ? FILEIO_BACKUP_MINIMUM_NUM_PAGES_FULL_LEVEL : FILEIO_BACKUP_MINIMUM_NUM_PAGES));
       if (session_p->bkup.vdes < 0)
 	{
+#if defined(SERVER_MODE)
+	  if (fileio_is_backup_job_failed (session_p))
+	    {
+	      /* the backup cannot go on, so do not ask for another volume */
+	      return ER_FAILED;
+	    }
+#endif /* SERVER_MODE */
 
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, session_p->bkup.vlabel);
 	  if (asprintf (&message_area_p, "%s\n", er_msg ()) >= 0)
