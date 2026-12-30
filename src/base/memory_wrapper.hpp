@@ -23,6 +23,7 @@
 #ifndef _MEMORY_WRAPPER_HPP_
 #define _MEMORY_WRAPPER_HPP_
 
+#include <new>
 #include <utility>
 
 template <typename T, typename... Args>
@@ -37,10 +38,11 @@ inline T *placement_new (T *ptr, Args &&... args)
 
 /* ***IMPORTANT!!***
  * memory_wrapper.hpp has a restriction that it must locate at the end of including section
- * because the user-defined new for overloaded format can make build error in glibc
- * when glibc header use "placement new" or another overloaded format of new.
- * So memory_wrapper.hpp cannot be included in header file, but memory_cwrapper.h can be included.
- * You can include memory_cwrapper.h in a header file when the header file use allocation function.
+ * because its macros (new, malloc, calloc, realloc, strdup and free) also change these names in every
+ * header that is included after them.
+ * So memory_wrapper.hpp cannot be included in header file, but memory_cwrapper.h can be included:
+ * it defines only the cub_* functions that the macros call.
+ * The macros do not work in a header file, so define a function that allocates or frees in a source file.
  *                        HEADER FILE(.h/.hpp)    |   SOURCE FILE(.c/.cpp)    |   INCLUDE LOCATION
  * memory_cwrapper.h          CAN INCLUDE         |     CAN INCLUDE           |       ANYWHERE
  * memory_wrapper.hpp         CANNOT INCLUDE      |     CAN INCLUDE           |   END OF INCLUDE
@@ -61,10 +63,15 @@ inline T *placement_new (T *ptr, Args &&... args)
  * (while the malloc/free family is still tracked)
  */
 #if defined(SERVER_MODE) && !defined(CUB_ADDRESS_SANITIZER)
-// TODO: The usage of operator new encompasses various additional methods beyond basic usage.
-// However, as CUBRID does not currently utilize such additional methods, they are not overloaded.
-// It has been decided that overloading will be undertaken should any issues arise from
-// the discovery of the utilization of these additional methods.
+/*
+ * The macro below turns each new expression into a placement form, so the compiler looks only for functions that also
+ * take the file and the line. It gives no warning when it does not find the one it needs:
+ *
+ *   - new of a type with a larger alignment than malloc () gives (alignas (64), for example) takes the function with
+ *     std::align_val_t. Without it the object silently gets the alignment of malloc ().
+ *   - when a constructor throws, the block is freed with the operator delete that has the same additional parameters.
+ *     Without it the block leaks.
+ */
 inline void *operator new (size_t size, const char *file, const int line) noexcept
 {
   return cub_alloc (size, file, line);
@@ -73,6 +80,16 @@ inline void *operator new (size_t size, const char *file, const int line) noexce
 inline void *operator new[] (size_t size, const char *file, const int line) noexcept
 {
   return cub_alloc (size, file, line);
+}
+
+inline void *operator new (size_t size, std::align_val_t alignment, const char *file, const int line) noexcept
+{
+  return cub_aligned_alloc ((size_t) alignment, size, file, line);
+}
+
+inline void *operator new[] (size_t size, std::align_val_t alignment, const char *file, const int line) noexcept
+{
+  return cub_aligned_alloc ((size_t) alignment, size, file, line);
 }
 
 /* called when the constructor of a new object throws */
@@ -86,11 +103,29 @@ inline void operator delete[] (void *ptr, const char *, const int) noexcept
   ::operator delete[] (ptr);
 }
 
+inline void operator delete (void *ptr, std::align_val_t alignment, const char *, const int) noexcept
+{
+  ::operator delete (ptr, alignment);
+}
+
+inline void operator delete[] (void *ptr, std::align_val_t alignment, const char *, const int) noexcept
+{
+  ::operator delete[] (ptr, alignment);
+}
+
 /* The blocks above are released by the global operator delete, which is replaced in memory_wrapper.cpp
  * together with the global operator new. */
 
 #define new new(__FILE__, __LINE__)
 #endif // SERVER_MODE && !CUB_ADDRESS_SANITIZER
+
+#if defined(SERVER_MODE)
+#define malloc(sz) cub_alloc(sz, __FILE__, __LINE__)
+#define calloc(num, sz) cub_calloc(num, sz, __FILE__, __LINE__)
+#define realloc(ptr, sz) cub_realloc(ptr, sz, __FILE__, __LINE__)
+#define strdup(str) cub_strdup(str, __FILE__, __LINE__)
+#define free(ptr) cub_free(ptr)
+#endif // SERVER_MODE
 #endif // !WINDOWS
 
 #endif // _MEMORY_WRAPPER_HPP_

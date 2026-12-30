@@ -41,6 +41,7 @@ option (UNIT_TEST_RESOURCE_TRACKER "Unit testing: resource tracker")
 option (UNIT_TEST_MONITOR "Unit testing: monitor")
 option (UNIT_TEST_LOADDB "Unit testing: loaddb module")
 option (UNIT_TEST_MEMORY_MONITOR "Unit testing: memory monitor")
+option (UNIT_TEST_MEMORY_WRAPPER "Unit testing: new and delete of the server")
 option (UNIT_TEST_DOUBLE_WRITE_BUFFER "Unit testing: double write buffer")
 option (UNIT_TEST_OOS "Unit testing: oos")
 option (UNIT_TEST_JSON_BUILDER "Unit testing: JSON tree building for plan output")
@@ -58,6 +59,7 @@ option (UNIT_TEST_WORKER_POOL_ELASTIC "Unit testing: elastic worker pool capacit
 option (UNIT_TEST_SYSTEM_PARAMETER "Unit testing: server check of a system parameter change request")
 option (UNIT_TEST_SYSTEM_CATALOG "Unit testing: catalog file records")
 option (UNIT_TEST_HISTOGRAM "Unit testing: histogram blob and join selectivity")
+option (UNIT_TEST_UTILITY_MAP "Unit testing: functions that cub_admin loads by name")
 
 message("  unit_tests/...")
 
@@ -189,6 +191,11 @@ if (UNIT_TESTS OR UNIT_TEST_BTREE_SORT_MERGE)
   add_subdirectory(btree_sort_merge)
 endif(UNIT_TESTS OR UNIT_TEST_BTREE_SORT_MERGE)
 
+if (UNIT_TESTS OR UNIT_TEST_MEMORY_WRAPPER)
+  message("    memory_wrapper")
+  add_subdirectory(memory_wrapper)
+endif(UNIT_TESTS OR UNIT_TEST_MEMORY_WRAPPER)
+
 if (UNIT_TESTS OR UNIT_TEST_CONNECTION)
   message("    connection")
   add_subdirectory(connection)
@@ -212,6 +219,11 @@ if (UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
   message("    histogram")
   add_subdirectory(histogram)
 endif(UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
+
+if (UNIT_TESTS OR UNIT_TEST_UTILITY_MAP)
+  message("    utility_map")
+  add_subdirectory(utility_map)
+endif(UNIT_TESTS OR UNIT_TEST_UTILITY_MAP)
 
 #[[
 TODO compilation fails
