@@ -4451,7 +4451,8 @@ qo_get_xasl_index_info (QO_ENV * env, QO_PLAN * plan)
   return index_infop;
 
 error:
-  /* malloc error */
+  /* the key range terms are in no other predicate of the scan: without this error it would run without them */
+  PT_INTERNAL_ERROR (QO_ENV_PARSER (env), "index plan generation - index terms");
   qo_free_xasl_index_info (env, index_infop);
   return NULL;
 }

@@ -16593,6 +16593,9 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
   t = bitset_iterate (&(index_entryp->seg_equal_terms[nsegs - 1]), &iter);
   for (; t != -1; t = bitset_next_member (&iter))
     {
+      /* a multiple column term may be a range term of the preceding columns too */
+      bool in_prefix = BITSET_MEMBER (range_terms, t);
+
       bitset_add (&range_terms, t);
       /* add multi_col_range_segs */
       if (QO_TERM_IS_FLAGED (QO_ENV_TERM (infop->env, t), QO_TERM_MULTI_COLL_PRED))
@@ -16612,14 +16615,22 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
       qo_generate_limit_drive_scan (infop, nodep, ni_entryp, &range_terms);
 
       /* is it safe to ignore the result of qo_check_plan_on_info()? */
-      bitset_remove (&range_terms, t);
+      if (!in_prefix)
+	{
+	  bitset_remove (&range_terms, t);
+	}
       if (QO_TERM_IS_FLAGED (QO_ENV_TERM (infop->env, t), QO_TERM_MULTI_COLL_PRED))
 	{
 	  bitset_remove (&(index_entryp->multi_col_range_segs), index_entryp->seg_idxs[nsegs - 1]);
 	}
     }
 
-  bitset_assign (&seg_other_terms, &(index_entryp->seg_other_terms[nsegs - 1]));
+  /* no range on the last column if a multiple column term of the preceding columns gives the values of that column too:
+   * its keys are single values already, and the range is their filter */
+  if (!bitset_intersects (&range_terms, &(index_entryp->seg_equal_terms[nsegs - 1])))
+    {
+      bitset_assign (&seg_other_terms, &(index_entryp->seg_other_terms[nsegs - 1]));
+    }
   for (t = bitset_iterate (&seg_other_terms, &iter); t != -1; t = bitset_next_member (&iter))
     {
       bitset_add (&range_terms, t);
