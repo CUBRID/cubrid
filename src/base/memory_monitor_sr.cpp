@@ -626,6 +626,11 @@ mmon_read_rss_bytes ()
 static uint64_t
 mmon_read_glibc_bytes (bool &wrapped)
 {
+#if defined (__GLIBC__) && defined (__GLIBC_PREREQ) && __GLIBC_PREREQ (2, 33)
+  struct mallinfo2 m = mallinfo2 ();
+  wrapped = false;
+  return (uint64_t) m.uordblks + (uint64_t) m.hblkhd;
+#else
   struct mi2_t
   {
     size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost;
@@ -641,6 +646,7 @@ mmon_read_glibc_bytes (bool &wrapped)
   struct mallinfo m = mallinfo ();
   wrapped = (m.uordblks < 0 || m.hblkhd < 0);
   return (uint64_t) (uint32_t) m.uordblks + (uint64_t) (uint32_t) m.hblkhd;
+#endif
 }
 
 static void

@@ -3100,7 +3100,7 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
   PGBUF_HOLDER_STAT perf_stat;
   int stat_success = 0;
   int rv = NO_ERROR;
-  int fix_count;
+  int fix_count = 0;
 #endif /* SERVER_MODE */
 
 #if !defined (NDEBUG)

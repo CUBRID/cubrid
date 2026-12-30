@@ -3412,21 +3412,21 @@ finish:
       {
 	__atomic_store_n (&conn->is_dba_admin, (rc == NO_ERROR && is_dba_or_local_admin), __ATOMIC_RELEASE);
 	__atomic_store_n (&conn->emergency_admission_checked, true, __ATOMIC_RELEASE);
-      }
-    if (on_emergency)
-      {
-	if (rc == NO_ERROR && is_dba_or_local_admin)
+	if (on_emergency)
 	  {
-	    css_confirm_emergency_dba_slot (conn);
-	  }
-	else
-	  {
-	    size_t req_bytes = __atomic_load_n (&conn->emergency_alloc_bytes, __ATOMIC_ACQUIRE);
-	    css_release_emergency_dba_slot (conn);
-	    if (rc == NO_ERROR)
+	    if (rc == NO_ERROR && is_dba_or_local_admin)
 	      {
-		shmem_set_limit_error (ARG_FILE_LINE, (req_bytes > 0U) ? req_bytes : sizeof (CSS_CONN_ENTRY));
-		return ER_OUT_OF_VIRTUAL_MEMORY;
+		css_confirm_emergency_dba_slot (conn);
+	      }
+	    else
+	      {
+		size_t req_bytes = __atomic_load_n (&conn->emergency_alloc_bytes, __ATOMIC_ACQUIRE);
+		css_release_emergency_dba_slot (conn);
+		if (rc == NO_ERROR)
+		  {
+		    shmem_set_limit_error (ARG_FILE_LINE, (req_bytes > 0U) ? req_bytes : sizeof (CSS_CONN_ENTRY));
+		    return ER_OUT_OF_VIRTUAL_MEMORY;
+		  }
 	      }
 	  }
       }
