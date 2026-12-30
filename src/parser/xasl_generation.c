@@ -8367,7 +8367,7 @@ pt_read_retyped_strings (REGU_VARIABLE * regu, const PT_NODE * node)
 }
 
 /* CBRD-27583: the name a session variable read or assignment carries in its first argument */
-static const char *
+const char *
 pt_session_variable_name (PARSER_CONTEXT * parser, PT_NODE * expr)
 {
   DB_VALUE *name = expr->info.expr.arg1 != NULL ? pt_value_to_db (parser, expr->info.expr.arg1) : NULL;
