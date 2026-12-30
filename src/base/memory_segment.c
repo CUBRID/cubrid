@@ -37,6 +37,7 @@
 #include <string.h>
 #include <time.h>
 #if !defined (WINDOWS)
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -94,6 +95,8 @@ extern UINTPTR private_heap_id;
 #define MEMSEG_MAX_ALLOC_SIZE      ((size_t) 1U << 47)	/* the address space; its granules fit in 32 bits */
 
 #define MEMSEG_DECOMMIT_MIN_GRAN   4U	/* 256 KiB minimum OS decommit batch */
+#define MEMSEG_DECOMMIT_BINS       12U	/* [512K, 1M), [1M, 2M), ..., [512M, 1G), [1G, +inf) */
+#define MEMSEG_POOL_SCAN_MAX       32U	/* cap resident empty-segment scan to keep pop O(1) */
 #define WORKMEM_RETAIN_CAP          ((size_t) 1U * 1024U * 1024U)	/* 1 MiB of free memory stays in a heap */
 #define WORKMEM_QCTX_FIRST_STEP     (MEMSEG_MIN_SEG_BYTES / 2)	/* the second segment of a query context is as small as the first */
 #define WORKMEM_RELEASE_SKIP_BYTES  ((size_t) 128U * 1024U)	/* skip OS release of <= 128 KiB */
@@ -226,6 +229,10 @@ struct alignas (64) workmem_heap
   uint64_t owner_tid;		/* 0 when unclaimed/idle, self_tid when active (debug assertion only) */
 #endif
   memseg_segment_t *segments_head;
+  uint32_t decommitted_nonempty_mask;
+  uint32_t decommitted_seg_cnt;
+  size_t decommitted_va_bytes;
+  memseg_segment_t *decommitted_bins[MEMSEG_DECOMMIT_BINS];
   memseg_extent_meta_t *extents_head;
   memseg_extent_meta_t *large_head;
   memseg_extent_meta_t *workbufs_head;
@@ -458,6 +465,12 @@ static memseg_extent_meta_t **g_side_l1[MEMSEG_L1_SIZE];
 /* *INDENT-OFF* */
 alignas (64) static pthread_mutex_t g_side_l1_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* *INDENT-ON* */
+
+/* Process-wide totals of decommitted segments parked in per-thread pools (relaxed, padded). */
+static memseg_padded_u64_t g_workmem_decommit_va_bytes;
+static memseg_padded_u64_t g_workmem_decommit_seg_cnt;
+static uint64_t g_workmem_decommit_max_segs = 0ULL;	/* vm.max_map_count / 4, read once */
+static uint64_t g_workmem_decommit_phys_bytes = 0ULL;	/* physical RAM bytes, read once */
 
 /* Monotonic thread ID, heap ID, and fallback generation counters (0 is reserved) */
 static uint64_t g_next_tid = 1;
@@ -3568,64 +3581,317 @@ memseg_meta_free (workmem_heap_t * cache_heap, memseg_extent_meta_t * meta)
   memseg_boot_free (meta);
 }
 
+static inline void
+memseg_seg_unlink (memseg_segment_t * seg, memseg_segment_t ** list_head)
+{
+  if (seg->prev != NULL)
+    {
+      seg->prev->next = seg->next;
+    }
+  else
+    {
+      *list_head = seg->next;
+    }
+  if (seg->next != NULL)
+    {
+      seg->next->prev = seg->prev;
+    }
+  seg->prev = NULL;
+  seg->next = NULL;
+}
+
+static inline uint32_t
+memseg_decommit_bin_for (size_t seg_bytes)
+{
+  if (seg_bytes <= MEMSEG_MIN_SEG_BYTES)
+    {
+      return 0U;
+    }
+  unsigned int msb = 63U - (unsigned int) __builtin_clzll ((unsigned long long) seg_bytes);
+  uint32_t bin = (msb >= 19U) ? (msb - 19U) : 0U;	/* 512 KiB = 1 << 19 */
+  return (bin < MEMSEG_DECOMMIT_BINS) ? bin : (MEMSEG_DECOMMIT_BINS - 1U);
+}
+
+static uint64_t
+workmem_decommit_max_segs (void)
+{
+  uint64_t max_segs = __atomic_load_n (&g_workmem_decommit_max_segs, __ATOMIC_RELAXED);
+  if (__builtin_expect (max_segs != 0ULL, 1))
+    {
+      return max_segs;
+    }
+  uint64_t map_count = 65530ULL;
+#if !defined (WINDOWS)
+  int fd = open ("/proc/sys/vm/max_map_count", O_RDONLY);
+  if (fd >= 0)
+    {
+      char buf[32];
+      ssize_t n = read (fd, buf, sizeof (buf) - 1U);
+      close (fd);
+      if (n > 0)
+	{
+	  uint64_t v = 0ULL;
+	  bool saw_digit = false;
+	  for (ssize_t i = 0; i < n; i++)
+	    {
+	      if (buf[i] >= '0' && buf[i] <= '9')
+		{
+		  saw_digit = true;
+		  if (v <= (UINT64_MAX - 9ULL) / 10ULL)
+		    {
+		      v = v * 10ULL + (uint64_t) (buf[i] - '0');
+		    }
+		}
+	      else if (saw_digit)
+		{
+		  break;
+		}
+	    }
+	  if (saw_digit && v >= 4ULL)
+	    {
+	      map_count = v;
+	    }
+	}
+    }
+#endif
+  max_segs = map_count / 4ULL;
+  if (max_segs == 0ULL)
+    {
+      max_segs = 1ULL;
+    }
+  __atomic_store_n (&g_workmem_decommit_max_segs, max_segs, __ATOMIC_RELAXED);
+  return max_segs;
+}
+
+static uint64_t
+workmem_decommit_max_va_bytes (void)
+{
+  size_t limit = workmem_limit_fast ();
+  if (limit > 0U)
+    {
+      return (uint64_t) limit;
+    }
+  uint64_t phys = __atomic_load_n (&g_workmem_decommit_phys_bytes, __ATOMIC_RELAXED);
+  if (__builtin_expect (phys != 0ULL, 1))
+    {
+      return phys;
+    }
+#if !defined (WINDOWS)
+  long pages = sysconf (_SC_PHYS_PAGES);
+  long psize = sysconf (_SC_PAGE_SIZE);
+  if (pages > 0 && psize > 0)
+    {
+      phys = (uint64_t) pages * (uint64_t) psize;
+    }
+#endif
+  if (phys == 0ULL)
+    {
+      phys = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    }
+  __atomic_store_n (&g_workmem_decommit_phys_bytes, phys, __ATOMIC_RELAXED);
+  return phys;
+}
+
+static MEMSEG_NOINLINE void
+workmem_heap_park_decommitted (workmem_heap_t * heap, memseg_segment_t * seg, memseg_segment_t ** src_head)
+{
+  assert (seg->used_granules == 0 && seg->free_resident_granules == 0);
+  memseg_seg_unlink (seg, src_head);
+  workmem_heap_t *pool = NULL;
+#if !defined (CS_MODE)
+  pool = workmem_current_thread_heap ();
+#endif
+  if (pool == NULL)
+    {
+      pool = heap;
+    }
+  uint64_t max_segs = workmem_decommit_max_segs ();
+  uint64_t max_va = workmem_decommit_max_va_bytes ();
+  uint64_t cur_segs = __atomic_load_n (&g_workmem_decommit_seg_cnt.v, __ATOMIC_RELAXED);
+  uint64_t cur_va = __atomic_load_n (&g_workmem_decommit_va_bytes.v, __ATOMIC_RELAXED);
+  if (pool == NULL || cur_segs >= max_segs || (uint64_t) seg->size > max_va
+      || cur_va > max_va - (uint64_t) seg->size)
+    {
+      memseg_side_table_clear_range (seg->base, seg->size);
+      memseg_os_munmap (seg->raw_base, seg->raw_size);
+      memseg_boot_free (seg);
+      return;
+    }
+  uint32_t b = memseg_decommit_bin_for (seg->size);
+  seg->next = pool->decommitted_bins[b];
+  if (pool->decommitted_bins[b] != NULL)
+    {
+      pool->decommitted_bins[b]->prev = seg;
+    }
+  pool->decommitted_bins[b] = seg;
+  pool->decommitted_nonempty_mask |= (1U << b);
+  pool->decommitted_seg_cnt++;
+  pool->decommitted_va_bytes += seg->size;
+  __atomic_fetch_add (&g_workmem_decommit_seg_cnt.v, 1ULL, __ATOMIC_RELAXED);
+  __atomic_fetch_add (&g_workmem_decommit_va_bytes.v, (uint64_t) seg->size, __ATOMIC_RELAXED);
+}
+
+static memseg_segment_t *
+memseg_seg_pop_decommitted_from_heap (workmem_heap_t * cache_heap, size_t min_bytes, memseg_segment_t ** list_head)
+{
+  if (cache_heap == NULL || cache_heap->decommitted_nonempty_mask == 0U)
+    {
+      return NULL;
+    }
+  size_t need = MAX (min_bytes, MEMSEG_MIN_SEG_BYTES);
+  uint32_t b = memseg_decommit_bin_for (need);
+  uint32_t pick_b = b;
+  memseg_segment_t *chosen = NULL;
+  bool exact_floor = (b < MEMSEG_DECOMMIT_BINS - 1U) && (need == (MEMSEG_MIN_SEG_BYTES << b));
+  if (!exact_floor && (cache_heap->decommitted_nonempty_mask & (1U << b)) != 0U)
+    {
+      int scanned = 0;
+      for (memseg_segment_t * seg = cache_heap->decommitted_bins[b]; seg != NULL && scanned < 4;
+	   seg = seg->next, scanned++)
+	{
+	  if (seg->size >= need)
+	    {
+	      chosen = seg;
+	      break;
+	    }
+	}
+      if (chosen == NULL)
+	{
+	  b++;
+	  if (b >= MEMSEG_DECOMMIT_BINS)
+	    {
+	      return NULL;
+	    }
+	}
+    }
+  if (chosen == NULL)
+    {
+      uint32_t avail = cache_heap->decommitted_nonempty_mask & (~0U << b);
+      if (avail == 0U)
+	{
+	  return NULL;
+	}
+      pick_b = (uint32_t) __builtin_ctz (avail);
+      if (pick_b == MEMSEG_DECOMMIT_BINS - 1U)
+	{
+	  int scanned = 0;
+	  for (memseg_segment_t * seg = cache_heap->decommitted_bins[pick_b]; seg != NULL && scanned < 4;
+	       seg = seg->next, scanned++)
+	    {
+	      if (seg->size >= need)
+		{
+		  chosen = seg;
+		  break;
+		}
+	    }
+	}
+      else
+	{
+	  chosen = cache_heap->decommitted_bins[pick_b];
+	}
+      if (chosen == NULL)
+	{
+	  return NULL;
+	}
+    }
+  assert (chosen->used_granules == 0 && chosen->free_resident_granules == 0);
+  memseg_seg_unlink (chosen, &cache_heap->decommitted_bins[pick_b]);
+  if (cache_heap->decommitted_bins[pick_b] == NULL)
+    {
+      cache_heap->decommitted_nonempty_mask &= ~(1U << pick_b);
+    }
+  assert (cache_heap->decommitted_seg_cnt > 0U && cache_heap->decommitted_va_bytes >= chosen->size);
+  cache_heap->decommitted_seg_cnt--;
+  cache_heap->decommitted_va_bytes -= chosen->size;
+  __atomic_fetch_sub (&g_workmem_decommit_seg_cnt.v, 1ULL, __ATOMIC_RELAXED);
+  __atomic_fetch_sub (&g_workmem_decommit_va_bytes.v, (uint64_t) chosen->size, __ATOMIC_RELAXED);
+  chosen->next = *list_head;
+  if (*list_head != NULL)
+    {
+      (*list_head)->prev = chosen;
+    }
+  *list_head = chosen;
+  return chosen;
+}
+
+static void
+workmem_heap_destroy_all_decommitted (workmem_heap_t * heap)
+{
+  uint64_t freed_segs = (uint64_t) heap->decommitted_seg_cnt;
+  uint64_t freed_va = (uint64_t) heap->decommitted_va_bytes;
+  uint32_t mask = heap->decommitted_nonempty_mask;
+  while (mask != 0U)
+    {
+      uint32_t b = (uint32_t) __builtin_ctz (mask);
+      mask &= mask - 1U;
+      memseg_segment_t *seg = heap->decommitted_bins[b];
+      while (seg != NULL)
+	{
+	  memseg_segment_t *next = seg->next;
+	  memseg_side_table_clear_range (seg->base, seg->size);
+	  memseg_os_munmap (seg->raw_base, seg->raw_size);
+	  memseg_boot_free (seg);
+	  seg = next;
+	}
+      heap->decommitted_bins[b] = NULL;
+    }
+  heap->decommitted_nonempty_mask = 0U;
+  heap->decommitted_seg_cnt = 0U;
+  heap->decommitted_va_bytes = 0U;
+  if (freed_segs > 0ULL)
+    {
+      __atomic_fetch_sub (&g_workmem_decommit_seg_cnt.v, freed_segs, __ATOMIC_RELAXED);
+    }
+  if (freed_va > 0ULL)
+    {
+      __atomic_fetch_sub (&g_workmem_decommit_va_bytes.v, freed_va, __ATOMIC_RELAXED);
+    }
+}
+
 static memseg_segment_t *
 memseg_seg_pop_from_heap (workmem_heap_t * cache_heap, size_t min_bytes, memseg_segment_t ** list_head,
 			  size_t * freeable_bytes_p)
 {
-  if (cache_heap->segments_head == NULL || workmem_under_pressure_fast ()
-      || cache_heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ())
+  if (cache_heap->segments_head != NULL && !workmem_under_pressure_fast ()
+      && cache_heap->seen_reclaim_epoch == memseg_get_reclaim_epoch ())
     {
-      return NULL;
-    }
-  size_t ideal_sz = MAX (min_bytes, MEMSEG_MIN_SEG_BYTES);
-  memseg_segment_t *best = NULL;
-  for (memseg_segment_t * seg = cache_heap->segments_head; seg != NULL; seg = seg->next)
-    {
-      if (seg->used_granules != 0 || seg->size < min_bytes)
+      size_t ideal_sz = MAX (min_bytes, MEMSEG_MIN_SEG_BYTES);
+      memseg_segment_t *best = NULL;
+      uint32_t scanned = 0U;
+      for (memseg_segment_t * seg = cache_heap->segments_head; seg != NULL && scanned < MEMSEG_POOL_SCAN_MAX;
+	   seg = seg->next, scanned++)
 	{
-	  continue;
-	}
-      if (best == NULL || seg->size < best->size
-	  || (seg->size == best->size && seg->free_resident_granules > best->free_resident_granules))
-	{
-	  best = seg;
-	  if (seg->size == ideal_sz && seg->free_resident_granules == seg->total_granules)
+	  if (seg->used_granules != 0 || seg->free_resident_granules == 0 || seg->size < min_bytes)
 	    {
-	      break;
+	      continue;
+	    }
+	  if (best == NULL || seg->size < best->size
+	      || (seg->size == best->size && seg->free_resident_granules > best->free_resident_granules))
+	    {
+	      best = seg;
+	      if (seg->size == ideal_sz && seg->free_resident_granules == seg->total_granules)
+		{
+		  break;
+		}
 	    }
 	}
+      if (best != NULL)
+	{
+	  memseg_seg_unlink (best, &cache_heap->segments_head);
+	  size_t rbytes = (size_t) best->free_resident_granules << MEMSEG_GRANULE_SHIFT;
+	  assert (cache_heap->freeable_bytes >= rbytes);
+	  cache_heap->freeable_bytes -= rbytes;
+	  *freeable_bytes_p += rbytes;
+	  best->next = *list_head;
+	  if (*list_head != NULL)
+	    {
+	      (*list_head)->prev = best;
+	    }
+	  *list_head = best;
+	  return best;
+	}
     }
-  if (best == NULL)
-    {
-      return NULL;
-    }
-  if (best->prev != NULL)
-    {
-      best->prev->next = best->next;
-    }
-  else
-    {
-      cache_heap->segments_head = best->next;
-    }
-  if (best->next != NULL)
-    {
-      best->next->prev = best->prev;
-    }
-  if (best->free_resident_granules > 0)
-    {
-      size_t rbytes = (size_t) best->free_resident_granules << MEMSEG_GRANULE_SHIFT;
-      assert (cache_heap->freeable_bytes >= rbytes);
-      cache_heap->freeable_bytes -= rbytes;
-      *freeable_bytes_p += rbytes;
-    }
-  best->prev = NULL;
-  best->next = *list_head;
-  if (*list_head != NULL)
-    {
-      (*list_head)->prev = best;
-    }
-  *list_head = best;
-  return best;
+  return memseg_seg_pop_decommitted_from_heap (cache_heap, min_bytes, list_head);
 }
 
 static memseg_segment_t *
@@ -3744,26 +4010,39 @@ memseg_seg_decommit_runs (memseg_segment_t * seg, size_t * freeable_bytes_p, siz
 /*
  * memseg_trim_segments () - give free memory back to the OS until the owner keeps about cap (force_all: keep nothing)
  *
- * An unused segment goes as a whole, unless that takes more than MEMSEG_DECOMMIT_MIN_GRAN granules too much: then it
- * stays and its end is given back. One without memory costs only its address range, and goes too.
+ * During requests allow_munmap is false: wholly free segments are decommitted with MADV_DONTNEED and parked in
+ * decommit_pool (avoiding mmap_lock write contention). Thread exit and idle cleanup pass allow_munmap = true.
  */
 static void
-memseg_trim_segments (memseg_segment_t ** seg_head, size_t * freeable_bytes_p, size_t cap, bool force_all, size_t stripe)
+memseg_trim_segments (memseg_segment_t ** seg_head, size_t * freeable_bytes_p, size_t cap, bool force_all, size_t stripe,
+		      workmem_heap_t * decommit_pool, bool allow_munmap)
 {
   memseg_segment_t *seg = *seg_head;
   while (seg != NULL && (force_all || *freeable_bytes_p > cap))
     {
       memseg_segment_t *next = seg->next;
-      if (seg->used_granules == 0
-	  && (force_all || cap == 0 || seg != *seg_head || seg->next != NULL)
-	  && (force_all || ((size_t) seg->free_resident_granules << MEMSEG_GRANULE_SHIFT)
-	      <= *freeable_bytes_p - cap + ((size_t) MEMSEG_DECOMMIT_MIN_GRAN << MEMSEG_GRANULE_SHIFT)))
+      bool whole_empty = (seg->used_granules == 0)
+	&& (force_all || cap == 0 || seg != *seg_head || seg->next != NULL)
+	&& (force_all || ((size_t) seg->free_resident_granules << MEMSEG_GRANULE_SHIFT)
+	    <= *freeable_bytes_p - cap + ((size_t) MEMSEG_DECOMMIT_MIN_GRAN << MEMSEG_GRANULE_SHIFT));
+      if (whole_empty && allow_munmap)
 	{
 	  memseg_seg_destroy (seg, seg_head, freeable_bytes_p, stripe);
 	}
       else
 	{
-	  memseg_seg_decommit_runs (seg, freeable_bytes_p, cap, force_all, stripe);
+	  memseg_seg_decommit_runs (seg, freeable_bytes_p, cap, force_all || whole_empty, stripe);
+	  if (seg->used_granules == 0 && seg->free_resident_granules == 0)
+	    {
+	      if (allow_munmap)
+		{
+		  memseg_seg_destroy (seg, seg_head, freeable_bytes_p, stripe);
+		}
+	      else if (decommit_pool != NULL)
+		{
+		  workmem_heap_park_decommitted (decommit_pool, seg, seg_head);
+		}
+	    }
 	}
       seg = next;
     }
@@ -3782,28 +4061,28 @@ workmem_heap_splice_empty_segments (workmem_heap_t * cur_heap, memseg_segment_t 
       memseg_segment_t *next = seg->next;
       if (seg->used_granules == 0)
 	{
-	  if (release || seg->free_resident_granules == 0)
+	  if (cur_heap == NULL)
 	    {
 	      memseg_seg_destroy (seg, src_head, src_freeable_p, stripe);
+	    }
+	  else if (release)
+	    {
+	      if (seg->free_resident_granules > 0)
+		{
+		  memseg_seg_decommit_runs (seg, src_freeable_p, 0, true, stripe);
+		}
+	      workmem_heap_park_decommitted (cur_heap, seg, src_head);
+	    }
+	  else if (seg->free_resident_granules == 0)
+	    {
+	      workmem_heap_park_decommitted (cur_heap, seg, src_head);
 	    }
 	  else
 	    {
 	      size_t rbytes = (size_t) seg->free_resident_granules << MEMSEG_GRANULE_SHIFT;
 	      assert (*src_freeable_p >= rbytes);
 	      *src_freeable_p -= rbytes;
-	      if (seg->prev != NULL)
-		{
-		  seg->prev->next = seg->next;
-		}
-	      else
-		{
-		  *src_head = seg->next;
-		}
-	      if (seg->next != NULL)
-		{
-		  seg->next->prev = seg->prev;
-		}
-	      seg->prev = NULL;
+	      memseg_seg_unlink (seg, src_head);
 	      seg->next = cur_heap->segments_head;
 	      if (cur_heap->segments_head != NULL)
 		{
@@ -3821,15 +4100,16 @@ workmem_heap_splice_empty_segments (workmem_heap_t * cur_heap, memseg_segment_t 
  * memseg_trim_after_free () - give back what an owner has free over cap; near the limit all, when it is over 1 MiB
  */
 static inline void
-memseg_trim_after_free (memseg_segment_t ** seg_head, size_t * freeable_bytes_p, size_t cap, size_t stripe)
+memseg_trim_after_free (memseg_segment_t ** seg_head, size_t * freeable_bytes_p, size_t cap, size_t stripe,
+			workmem_heap_t * decommit_pool)
 {
   if (*freeable_bytes_p > WORKMEM_GIVE_BACK_BYTES && workmem_is_near_limit (0))
     {
-      memseg_trim_segments (seg_head, freeable_bytes_p, 0, true, stripe);
+      memseg_trim_segments (seg_head, freeable_bytes_p, 0, true, stripe, decommit_pool, false);
     }
   else if (*freeable_bytes_p > cap)
     {
-      memseg_trim_segments (seg_head, freeable_bytes_p, cap, false, stripe);
+      memseg_trim_segments (seg_head, freeable_bytes_p, cap, false, stripe, decommit_pool, false);
     }
 }
 
@@ -3875,9 +4155,16 @@ memseg_carve_extent (size_t ext_bytes, memseg_segment_t ** seg_head, size_t * ne
 
   if (chosen_seg == NULL)
     {
-      if (cache_heap != NULL && seg_head != &cache_heap->segments_head)
+      if (cache_heap != NULL)
 	{
-	  chosen_seg = memseg_seg_pop_from_heap (cache_heap, ext_bytes, seg_head, freeable_bytes_p);
+	  if (seg_head != &cache_heap->segments_head)
+	    {
+	      chosen_seg = memseg_seg_pop_from_heap (cache_heap, ext_bytes, seg_head, freeable_bytes_p);
+	    }
+	  else
+	    {
+	      chosen_seg = memseg_seg_pop_decommitted_from_heap (cache_heap, ext_bytes, seg_head);
+	    }
 	}
       if (chosen_seg == NULL)
 	{
@@ -3978,7 +4265,8 @@ static void
 memseg_return_extent (memseg_extent_meta_t * meta, memseg_extent_meta_t ** ext_head,
 		     memseg_segment_t ** seg_head, size_t * freeable_bytes_p,
 		     size_t * untunable_bytes_p, workmem_query_account_t * account,
-		     size_t retain_cap, bool force_os_release, workmem_heap_t * cache_heap)
+		     size_t retain_cap, bool force_os_release, workmem_heap_t * cache_heap,
+		     bool allow_munmap)
 {
   if (meta->prev != NULL)
     {
@@ -4027,13 +4315,21 @@ memseg_return_extent (memseg_extent_meta_t * meta, memseg_extent_meta_t ** ext_h
   if (pressure)
     {
       memset (&seg->granule_state[off], MEMSEG_GRAN_DECOMMITTED, cnt);
-      if (seg->used_granules == 0)
+      if (seg->used_granules == 0 && (allow_munmap || cache_heap == NULL))
 	{
 	  memseg_seg_destroy (seg, seg_head, freeable_bytes_p, stripe);
 	}
       else
 	{
 	  memseg_os_decommit ((char *) seg->base + ((size_t) off << MEMSEG_GRANULE_SHIFT), ext_bytes);
+	  if (seg->used_granules == 0)
+	    {
+	      if (seg->free_resident_granules > 0)
+		{
+		  memseg_seg_decommit_runs (seg, freeable_bytes_p, 0, true, stripe);
+		}
+	      workmem_heap_park_decommitted (cache_heap, seg, seg_head);
+	    }
 	}
       if (untunable_bytes_p != NULL)
 	{
@@ -4054,7 +4350,7 @@ memseg_return_extent (memseg_extent_meta_t * meta, memseg_extent_meta_t ** ext_h
   if (*freeable_bytes_p > retain_cap
       || (*freeable_bytes_p > WORKMEM_GIVE_BACK_BYTES && workmem_is_near_limit (0)))
     {
-      memseg_trim_after_free (seg_head, freeable_bytes_p, retain_cap, stripe);
+      memseg_trim_after_free (seg_head, freeable_bytes_p, retain_cap, stripe, cache_heap);
     }
 }
 
@@ -4108,7 +4404,7 @@ memseg_collect_empty_extents (memseg_extent_meta_t ** ext_head, memseg_freelist_
 	  memseg_fl_remove (first);
 	}
       memseg_return_extent (meta, ext_head, seg_head, freeable_bytes_p, untunable_bytes_p, account, SIZE_MAX, false,
-			   cache_heap);
+			   cache_heap, false);
     }
 }
 
@@ -4162,11 +4458,13 @@ workmem_give_back_before_growth (workmem_heap_t * heap, workmem_qctx_shard_t * s
     }
   if (shard != NULL)
     {
-      memseg_trim_segments (&shard->segments_head, &shard->freeable_bytes, WORKMEM_GIVE_BACK_BYTES, false, stripe);
+      memseg_trim_segments (&shard->segments_head, &shard->freeable_bytes, WORKMEM_GIVE_BACK_BYTES, false, stripe,
+			    heap, false);
     }
   if (heap != NULL)
     {
-      memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, WORKMEM_GIVE_BACK_BYTES, false, stripe);
+      memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, WORKMEM_GIVE_BACK_BYTES, false, stripe,
+			    heap, false);
     }
 }
 
@@ -4216,7 +4514,8 @@ memseg_alloc_large (workmem_heap_t * heap, workmem_qctx_shard_t * shard, size_t 
   if (__builtin_expect (workmem_must_refuse (account), 0))
     {
       /* to the OS at once: the granules were not touched, and the server is over its limit */
-      memseg_return_extent (meta, large_head, seg_head, freeable_bytes_p, untunable_bytes_p, account, 0, true, heap);
+      memseg_return_extent (meta, large_head, seg_head, freeable_bytes_p, untunable_bytes_p, account, 0, true, heap,
+			    false);
       workmem_set_limit_error (ARG_FILE_LINE, size);
       return NULL;
     }
@@ -4278,16 +4577,23 @@ memseg_free_large (memseg_extent_meta_t * meta, workmem_heap_t * heap, bool rele
       memset (meta->base, MEMSEG_POISON_BYTE, meta->size);
     }
 #endif
+  workmem_heap_t *pool_heap = heap;
+#if !defined (CS_MODE)
+  if (pool_heap == NULL)
+    {
+      pool_heap = workmem_current_thread_heap ();
+    }
+#endif
   memseg_return_extent (meta, (shard != NULL) ? &shard->large_head : &heap->large_head, seg_head, freeable_bytes_p,
 		       (shard != NULL) ? &shard->mapped_bytes : &heap->untunable_bytes, account, SIZE_MAX, release,
-		       heap);
+		       pool_heap, false);
   if (release)
     {
-      memseg_trim_segments (seg_head, freeable_bytes_p, 0, true, workmem_heap_stripe (heap));
+      memseg_trim_segments (seg_head, freeable_bytes_p, 0, true, workmem_heap_stripe (pool_heap), pool_heap, false);
     }
   else
     {
-      memseg_trim_after_free (seg_head, freeable_bytes_p, cap, workmem_heap_stripe (heap));
+      memseg_trim_after_free (seg_head, freeable_bytes_p, cap, workmem_heap_stripe (pool_heap), pool_heap);
     }
 }
 
@@ -4306,11 +4612,13 @@ workmem_heap_check_reclaim (workmem_heap_t * heap)
       workmem_qctx_shard_t *shard = heap->last_shard;
       if (shard != NULL && shard->freeable_bytes > 0 && shard->owner_tid == heap->heap_tid)
 	{
-	  memseg_trim_segments (&shard->segments_head, &shard->freeable_bytes, 0, true, (size_t) heap->stripe);
+	  memseg_trim_segments (&shard->segments_head, &shard->freeable_bytes, 0, true, (size_t) heap->stripe, heap,
+				false);
 	}
       if (heap->freeable_bytes > 0)
 	{
-	  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, 0, true, (size_t) heap->stripe);
+	  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, 0, true, (size_t) heap->stripe, heap,
+				false);
 	}
     }
 }
@@ -4401,7 +4709,7 @@ workmem_heap_trim_long_lived (UINTPTR heap_id)
       /* a heap has an owner from its first allocation on */
       assert (heap->owner_tid == memseg_self_tid ());
       memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, heap->retain_bytes, false,
-			   workmem_heap_stripe (heap));
+			   workmem_heap_stripe (heap), heap, false);
     }
 }
 #endif /* !SERVER_MODE */
@@ -4453,11 +4761,12 @@ workmem_heap_release_excess (workmem_heap_t * heap, bool is_timer)
     {
       if (is_timer)
 	{
-	  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, 0, true, stripe);
+	  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, 0, true, stripe, heap, false);
 	}
       else if (freeable > WORKMEM_GIVE_BACK_BYTES)
 	{
-	  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, WORKMEM_GIVE_BACK_BYTES, false, stripe);
+	  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, WORKMEM_GIVE_BACK_BYTES, false, stripe,
+				heap, false);
 	}
       heap->release_base_bytes = (heap->freeable_bytes > WORKMEM_RETAIN_CAP)
 	? (heap->freeable_bytes - WORKMEM_RETAIN_CAP) : 0;
@@ -4484,7 +4793,7 @@ workmem_heap_release_excess (workmem_heap_t * heap, bool is_timer)
     }
 
   size_t cap = (to_release >= freeable) ? 0 : (freeable - to_release);
-  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, cap, cap == 0, stripe);
+  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, cap, cap == 0, stripe, heap, false);
   if (!is_timer)
     {
       heap->release_base_bytes = (heap->freeable_bytes > WORKMEM_RETAIN_CAP)
@@ -4493,7 +4802,7 @@ workmem_heap_release_excess (workmem_heap_t * heap, bool is_timer)
 }
 
 static MEMSEG_NOINLINE_COLD void
-workmem_heap_clear_internal (workmem_heap_t * heap, bool force_os_release, bool keep_warm_extent)
+workmem_heap_clear_internal (workmem_heap_t * heap, bool force_decommit, bool allow_munmap, bool keep_warm_extent)
 {
   if (heap->live_chunks > 0)
     {
@@ -4510,8 +4819,8 @@ workmem_heap_clear_internal (workmem_heap_t * heap, bool force_os_release, bool 
   while (heap->large_head != NULL)
     {
       memseg_return_extent (heap->large_head, &heap->large_head, &heap->segments_head, &heap->freeable_bytes,
-			   &heap->untunable_bytes, heap->account, SIZE_MAX, force_os_release,
-			   force_os_release ? NULL : heap);
+			   &heap->untunable_bytes, heap->account, SIZE_MAX, force_decommit,
+			   allow_munmap ? NULL : heap, allow_munmap);
     }
 
   MEMSEG_FL_VERIFY (&heap->fl);
@@ -4546,8 +4855,8 @@ workmem_heap_clear_internal (workmem_heap_t * heap, bool force_os_release, bool 
 		}
 	      returned_any = true;
 	      memseg_return_extent (m, &heap->extents_head, &heap->segments_head, &heap->freeable_bytes,
-				   &heap->untunable_bytes, heap->account, SIZE_MAX, force_os_release,
-				   force_os_release ? NULL : heap);
+				   &heap->untunable_bytes, heap->account, SIZE_MAX, force_decommit,
+				   allow_munmap ? NULL : heap, allow_munmap);
 	    }
 	  if (kept != NULL && !returned_any && heap->live_chunks == 0 && heap->fl.nonempty_mask == 0
 	      && heap->fl.dv == (memseg_chunk_hdr_t *) kept->base)
@@ -4598,9 +4907,10 @@ workmem_heap_clear_internal (workmem_heap_t * heap, bool force_os_release, bool 
   heap->next_seg_bytes = MEMSEG_MIN_SEG_BYTES;
   heap->seen_reclaim_epoch = memseg_get_reclaim_epoch ();
 
-  if (force_os_release)
+  if (force_decommit)
     {
-      memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, 0, true, (size_t) heap->stripe);
+      memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, 0, true, (size_t) heap->stripe,
+			    allow_munmap ? NULL : heap, allow_munmap);
       heap->release_base_bytes = 0;
     }
   else
@@ -4613,6 +4923,10 @@ workmem_heap_clear_internal (workmem_heap_t * heap, bool force_os_release, bool 
 	{
 	  workmem_heap_release_excess (heap, false);
 	}
+    }
+  if (allow_munmap)
+    {
+      workmem_heap_destroy_all_decommitted (heap);
     }
   heap->last_qctx = NULL;
   heap->last_qctx_gen = 0;
@@ -4682,11 +4996,11 @@ workmem_heap_clear (UINTPTR heap_id)
 	    }
 	  return;
 	}
-      workmem_heap_clear_internal (heap, false, true);
+      workmem_heap_clear_internal (heap, false, false, true);
       return;
     }
   workmem_heap_drop_spare_caches (heap);
-  workmem_heap_clear_internal (heap, true, false);
+  workmem_heap_clear_internal (heap, true, false, false);
   workmem_check_pressure_fast ();
 }
 
@@ -4702,11 +5016,13 @@ workmem_heap_trim_idle (UINTPTR heap_id)
   heap->last_qctx = NULL;
   heap->last_qctx_gen = 0;
   heap->last_shard = NULL;
+  /* Unmap segments parked during earlier activity (idle for the full 30 s) before parking newly emptied ones. */
+  workmem_heap_destroy_all_decommitted (heap);
   bool pressure = workmem_under_pressure_fast () || (heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ());
   if (pressure)
     {
       workmem_heap_drop_spare_caches (heap);
-      workmem_heap_clear_internal (heap, true, false);
+      workmem_heap_clear_internal (heap, true, false, false);
       return;
     }
   workmem_heap_release_excess (heap, true);
@@ -4729,8 +5045,10 @@ workmem_heap_release_all (UINTPTR heap_id)
   heap->last_qctx = NULL;
   heap->last_qctx_gen = 0;
   heap->last_shard = NULL;
-  workmem_heap_clear_internal (heap, true, false);
+  workmem_heap_clear_internal (heap, true, true, false);
   assert (heap->segments_head == NULL);
+  assert (heap->decommitted_seg_cnt == 0U && heap->decommitted_va_bytes == 0U
+	  && heap->decommitted_nonempty_mask == 0U);
   assert (heap->untunable_bytes == 0);
   assert (heap->freeable_bytes == 0);
 }
@@ -4749,7 +5067,8 @@ workmem_heap_give_back_free (UINTPTR heap_id)
     }
   workmem_heap_t *heap = (workmem_heap_t *) heap_id;
   workmem_heap_collect_empty_extents (heap);
-  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, WORKMEM_RETAIN_CAP, false, workmem_heap_stripe (heap));
+  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, WORKMEM_RETAIN_CAP, false,
+			workmem_heap_stripe (heap), heap, false);
 }
 
 void
@@ -4763,12 +5082,14 @@ workmem_heap_destroy (UINTPTR heap_id)
   while (heap->workbufs_head != NULL)
     {
       memseg_return_extent (heap->workbufs_head, &heap->workbufs_head, &heap->segments_head, &heap->freeable_bytes,
-			   NULL, NULL, 0, true, NULL);
+			   NULL, NULL, 0, true, NULL, true);
     }
-  workmem_heap_clear_internal (heap, true, false);
+  workmem_heap_clear_internal (heap, true, true, false);
   workmem_heap_bind_account (heap_id, NULL);
   workmem_heap_drop_spare_caches (heap);
   assert (heap->segments_head == NULL);
+  assert (heap->decommitted_seg_cnt == 0U && heap->decommitted_va_bytes == 0U
+	  && heap->decommitted_nonempty_mask == 0U);
   assert (heap->untunable_bytes == 0);
   assert (heap->freeable_bytes == 0);
   memseg_boot_free (heap);
@@ -4935,7 +5256,7 @@ shmem_shard_return_empty_extent (workmem_qctx_shard_t * shard, memseg_extent_met
       shard->empty_extent = NULL;
     }
   memseg_return_extent (meta, &shard->extents_head, &shard->segments_head, &shard->freeable_bytes, &shard->mapped_bytes,
-		       shard->qctx->account, WORKMEM_RETAIN_CAP, true, NULL);
+		       shard->qctx->account, WORKMEM_RETAIN_CAP, true, workmem_current_thread_heap (), false);
 }
 
 /*
@@ -5192,14 +5513,14 @@ workmem_qctx_destroy_internal (workmem_query_ctx_t * qctx, workmem_heap_t * cur_
       while (shard->large_head != NULL)
 	{
 	  memseg_return_extent (shard->large_head, &shard->large_head, &shard->segments_head, &shard->freeable_bytes,
-			       &shard->mapped_bytes, qctx->account, SIZE_MAX, force_os, cur_heap);
+			       &shard->mapped_bytes, qctx->account, SIZE_MAX, force_os, cur_heap, cur_heap == NULL);
 	}
       shard->empty_extent = NULL;
       while (shard->extents_head != NULL)
 	{
 	  memseg_return_extent (shard->extents_head, &shard->extents_head, &shard->segments_head,
 			       &shard->freeable_bytes, &shard->mapped_bytes, qctx->account, SIZE_MAX, force_os,
-			       cur_heap);
+			       cur_heap, cur_heap == NULL);
 	}
       workmem_heap_splice_empty_segments (cur_heap, &shard->segments_head, &shard->freeable_bytes, force_os);
       assert (shard->segments_head == NULL);
@@ -5233,7 +5554,7 @@ workmem_qctx_destroy_internal (workmem_query_ctx_t * qctx, workmem_heap_t * cur_
   if (cur_heap != NULL && cur_heap->freeable_bytes > WORKMEM_GIVE_BACK_BYTES && workmem_is_near_limit (0))
     {
       memseg_trim_segments (&cur_heap->segments_head, &cur_heap->freeable_bytes, WORKMEM_GIVE_BACK_BYTES, false,
-			    workmem_heap_stripe (cur_heap));
+			    workmem_heap_stripe (cur_heap), cur_heap, false);
     }
 
   if (leaked_chunks > 0)
@@ -5437,13 +5758,14 @@ workmem_qctx_detach (workmem_query_ctx_t * qctx)
 		    {
 		      /* it may wait for the end of the query now */
 		      memseg_trim_after_free (&cur->segments_head, &cur->freeable_bytes, WORKMEM_RETAIN_CAP,
-					     workmem_heap_stripe (cur_heap));
+					     workmem_heap_stripe (cur_heap), cur_heap);
 		    }
 		  if (cur_heap != NULL && cur_heap->freeable_bytes > WORKMEM_GIVE_BACK_BYTES
 		      && workmem_is_near_limit (0))
 		    {
 		      memseg_trim_segments (&cur_heap->segments_head, &cur_heap->freeable_bytes,
-					    WORKMEM_GIVE_BACK_BYTES, false, workmem_heap_stripe (cur_heap));
+					    WORKMEM_GIVE_BACK_BYTES, false, workmem_heap_stripe (cur_heap), cur_heap,
+					    false);
 		    }
 		  __atomic_store_n (&cur->owner_tid, 0ULL, __ATOMIC_RELEASE);
 		}
@@ -9426,7 +9748,7 @@ workmem_workbuf_free (void *ptr, size_t size, size_t gap_bytes)
       assert (heap != NULL && meta->owner_tid == memseg_self_tid ());
       bool pressure = workmem_under_pressure_fast () || (heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ());
       memseg_return_extent (meta, &heap->workbufs_head, &heap->segments_head, &heap->freeable_bytes,
-			   NULL, NULL, SIZE_MAX, pressure, heap);
+			   NULL, NULL, SIZE_MAX, pressure, heap, false);
       return;
     }
 
@@ -9673,7 +9995,7 @@ static MEMSEG_NOINLINE_COLD void
 workmem_free_tl_empty_pressure_slow (workmem_heap_t * heap, memseg_extent_meta_t * meta)
 {
   memseg_return_extent (meta, &heap->extents_head, &heap->segments_head, &heap->freeable_bytes,
-		       &heap->untunable_bytes, heap->account, WORKMEM_RETAIN_CAP, true, NULL);
+		       &heap->untunable_bytes, heap->account, WORKMEM_RETAIN_CAP, true, heap, false);
   workmem_heap_sync_first_ext (heap);
   if (workmem_heap_is_long_lived (heap))
     {
@@ -9715,7 +10037,7 @@ workmem_heap_empty_extent (workmem_heap_t * heap, memseg_extent_meta_t * meta)
 	  if (kept != NULL && kept != meta && memseg_extent_is_empty (kept))
 	    {
 	      memseg_return_extent (meta, &heap->extents_head, &heap->segments_head, &heap->freeable_bytes,
-				   &heap->untunable_bytes, heap->account, SIZE_MAX, false, heap);
+				   &heap->untunable_bytes, heap->account, SIZE_MAX, false, heap, false);
 	      workmem_heap_sync_first_ext (heap);
 	      return;
 	    }
