@@ -2151,6 +2151,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
   T_BROKER_VERSION client_version = req_info->client_version;
   bool reset_level = false;
   bool compiled_with_values = false;
+  bool values_bound = false;
 
   char stmt_type;
 
@@ -2220,11 +2221,14 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	{
 	  goto execute_error;
 	}
+      /* the plan only was compiled with the values: binding them again would compile the statement once more for
+       * their bind types (db_push_values ()), without the values, and write that plan instead */
+      values_bound = (flag & CCI_EXEC_ONLY_QUERY_PLAN) && num_bind > 0;
     }
 
   /* a query replace fallback compiles the original without the values below, as a PREPARE does, because the handle
    * keeps that compilation and a compilation made with the values would keep them */
-  if (num_bind > 0 && (srv_handle->is_prepared == TRUE || !srv_handle->replace_fallback))
+  if (num_bind > 0 && !values_bound && (srv_handle->is_prepared == TRUE || !srv_handle->replace_fallback))
     {
       err_code = set_host_variables (session, num_bind, value_list);
       if (err_code != NO_ERROR)
