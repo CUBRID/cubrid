@@ -301,6 +301,7 @@ extern "C"
 
   extern PT_NODE *pt_cnf (PARSER_CONTEXT * parser, PT_NODE * node);
   extern PT_NODE *pt_cnf_where (PARSER_CONTEXT * parser, PT_NODE * node);
+  extern PT_NODE *pt_cnf_connect_by_where (PARSER_CONTEXT * parser, PT_NODE * node);
 
   extern PT_NODE *pt_sort_in_desc_order (PT_NODE * vlist);
 
@@ -618,6 +619,7 @@ extern "C"
   extern bool pt_has_order_sensitive_agg (PARSER_CONTEXT * parser, PT_NODE * node);
   extern bool pt_has_inst_or_orderby_num (PARSER_CONTEXT * parser, PT_NODE * node);
   extern bool pt_has_inst_num (PARSER_CONTEXT * parser, PT_NODE * node);
+  extern bool pt_term_has_inst_num (PARSER_CONTEXT * parser, PT_NODE * term);
   extern bool pt_has_expr_of_inst_in_sel_list (PARSER_CONTEXT * parser, PT_NODE * select_list);
   extern bool pt_has_inst_in_where_and_select_list (PARSER_CONTEXT * parser, PT_NODE * node);
   extern bool pt_has_having_with_predicate (PARSER_CONTEXT * parser, PT_NODE * node);

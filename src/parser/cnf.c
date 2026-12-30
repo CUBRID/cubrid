@@ -77,7 +77,9 @@ static PT_NODE *pt_cnf_column_pre (PARSER_CONTEXT * parser, PT_NODE * node, void
 static bool pt_cnf_over_one_column (PARSER_CONTEXT * parser, PT_NODE * node, bool * outer_mark);
 static int pt_cnf_count_operands (const PT_NODE * node, PT_OP_TYPE op);
 static bool pt_cnf_exceeds_extract_limits (const PT_NODE * node);
-static PT_NODE *pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors);
+static bool pt_cnf_has_and (const PT_NODE * node);
+static PT_NODE *pt_cnf_or_to_right_linear (PT_NODE * node);
+static PT_NODE *pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors, bool keep_number_terms);
 static PT_NODE *pt_find_name_id_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *pt_find_name_id_post (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static void pt_tag_term_with_id (PARSER_CONTEXT * parser, PT_NODE * term, UINTPTR id, UINTPTR join_spec,
@@ -1229,6 +1231,58 @@ pt_cnf_exceeds_extract_limits (const PT_NODE * node)
 }
 
 /*
+ * pt_cnf_has_and () - does an AND-OR tree hold a conjunction?
+ *   return: true if it does
+ *   node(in): an AND-OR tree (pt_and_or_form ())
+ */
+static bool
+pt_cnf_has_and (const PT_NODE * node)
+{
+  if (node != NULL && node->next != NULL)
+    {
+      /* an operand that is a CNF list */
+      return true;
+    }
+  if (node == NULL || node->node_type != PT_EXPR || (node->info.expr.op != PT_AND && node->info.expr.op != PT_OR))
+    {
+      return false;
+    }
+
+  return node->info.expr.op == PT_AND || pt_cnf_has_and (node->info.expr.arg1) || pt_cnf_has_and (node->info.expr.arg2);
+}
+
+/*
+ * pt_cnf_or_to_right_linear () - ((a or b) or c) or d ==> a or (b or (c or d))
+ *   return: the new root
+ *   node(in/out): an OR tree
+ *
+ * Note: the operands keep their order. eval_pred () and the packing of a predicate go along the right operands in a loop and
+ *	 into the left ones by recursion, which ends with an error at max_recursion_sql_depth.
+ */
+static PT_NODE *
+pt_cnf_or_to_right_linear (PT_NODE * node)
+{
+  PT_NODE **link = &node, *left;
+
+  while (PT_IS_EXPR_NODE_WITH_OPERATOR (*link, PT_OR))
+    {
+      left = (*link)->info.expr.arg1;
+      if (PT_IS_EXPR_NODE_WITH_OPERATOR (left, PT_OR))
+	{
+	  (*link)->info.expr.arg1 = left->info.expr.arg2;
+	  left->info.expr.arg2 = *link;
+	  *link = left;
+	}
+      else
+	{
+	  link = &(*link)->info.expr.arg2;
+	}
+    }
+
+  return node;
+}
+
+/*
  * pt_cnf () - convert a predicate to a CNF list, distributing every disjunction
  *   return:
  *   parser(in):
@@ -1237,7 +1291,7 @@ pt_cnf_exceeds_extract_limits (const PT_NODE * node)
 PT_NODE *
 pt_cnf (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-  return pt_cnf_internal (parser, node, false);
+  return pt_cnf_internal (parser, node, false, true);
 }
 
 /*
@@ -1254,7 +1308,21 @@ pt_cnf (PARSER_CONTEXT * parser, PT_NODE * node)
 PT_NODE *
 pt_cnf_where (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-  return pt_cnf_internal (parser, node, true);
+  return pt_cnf_internal (parser, node, true, true);
+}
+
+/*
+ * pt_cnf_connect_by_where () - pt_cnf_where () for the WHERE of a hierarchical query
+ *   return:
+ *   parser(in):
+ *   node(in/out):
+ *
+ * Note: a disjunction with a row number is converted as any other, as it always was here.
+ */
+PT_NODE *
+pt_cnf_connect_by_where (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  return pt_cnf_internal (parser, node, true, false);
 }
 
 /*
@@ -1263,9 +1331,10 @@ pt_cnf_where (PARSER_CONTEXT * parser, PT_NODE * node)
  *   parser(in):
  *   node(in/out):
  *   keep_or_factors(in): keep a disjunction of conjunctions whole (pt_cnf_where ())
+ *   keep_number_terms(in): keep it whole in any case when it has ROWNUM or INST_NUM ()
  */
 static PT_NODE *
-pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors)
+pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors, bool keep_number_terms)
 {
   PT_NODE *list, *cnf, *next, *last;
   CNF_MODE mode;
@@ -1307,8 +1376,36 @@ pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors)
 	}
       else
 	{
+	  bool keep_whole = false;
+
 	  /* transform the tree to AND-OR form which does not have NOT expression */
 	  node = pt_and_or_form (parser, node);
+
+	  if (keep_number_terms && PT_IS_EXPR_NODE (node) && pt_has_inst_num (parser, node))
+	    {
+	      if (node->info.expr.op == PT_AND)
+		{
+		  /* convert each operand on its own, so that the ones without a number are converted as usual; an operand
+		   * may be a CNF list already, as in the statement a MERGE is made into */
+		  PT_NODE *and_node = node;
+
+		  node = parser_append_node (and_node->info.expr.arg2, and_node->info.expr.arg1);
+		  node = parser_append_node (next, node);
+		  and_node->info.expr.arg1 = and_node->info.expr.arg2 = NULL;
+		  parser_free_tree (parser, and_node);
+		  next = node;
+		  continue;
+		}
+
+	      /* The part of a disjunction that has no number, distributed or taken out as a common factor, would drop
+	       * rows before they are numbered, and only when the disjunction is small enough: keep it as one term. */
+	      keep_whole = pt_cnf_has_and (node);
+	      if (keep_whole)
+		{
+		  node = pt_cnf_or_to_right_linear (node);
+		  node->info.expr.paren_type = 1;
+		}
+	    }
 
 	  /* if the number of result nodes of CNF list to be made is too big, do CNF transformation in OR-tree prune
 	   * mode */
@@ -1326,7 +1423,8 @@ pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors)
 	    }
 
 	  /* transform the tree to CNF list */
-	  cnf = parser_walk_tree (parser, node, pt_transform_cnf_pre, &mode, pt_transform_cnf_post, &mode);
+	  cnf = (keep_whole
+		 ? node : parser_walk_tree (parser, node, pt_transform_cnf_pre, &mode, pt_transform_cnf_post, &mode));
 	  /* and then link it to the CNF list */
 	  if (last)
 	    {

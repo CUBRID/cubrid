@@ -5982,8 +5982,9 @@ mq_numbering_term_skips_rows (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE *
       return false;
     }
 
-  if (!PT_IS_EXPR_NODE (term))
+  if (!PT_IS_EXPR_NODE (term) || term->or_next != NULL)
     {
+      /* a disjunction as rownum <= 3 or a = 5 keeps later rows by its other predicates */
       return true;
     }
 
