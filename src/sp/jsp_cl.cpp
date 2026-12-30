@@ -197,15 +197,20 @@ jsp_find_pkg (const char *unique_name)
 
 /*
  * jsp_sp_ddl_version
- *   return: the count of the stored routine DDL of this client, plus its partial aborts
+ *   return: the count of the stored routine DDL of this client, plus its local schema version
+ *           and its partial aborts
  *
  * Note: a partial abort can undo a stored routine DDL that a CALL was compiled after.
  *       It is counted too, so the CALL is compiled again.
+ *       The local schema version moves on a class DDL, a GRANT, a REVOKE and a user change.
+ *       A CALL compiled before them is compiled again once as well.
+ *       A stored routine DDL does not move it: the object templates of a running statement
+ *       would be refused then, e.g. a REPLACE whose DELETE trigger changes a routine owner.
  */
 unsigned int
 jsp_sp_ddl_version (void)
 {
-  return sp_ddl_version + tran_get_partial_abort_count ();
+  return sp_ddl_version + sm_local_schema_version () + tran_get_partial_abort_count ();
 }
 
 /*

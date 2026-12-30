@@ -455,8 +455,8 @@ send:
 	     && h->is_in_only_bind () == in_only_bind;
     });
 
-    /* compiled again: an EXECUTE statement, a CALL compiled before a stored routine DDL,
-     * or a handler left unprepared by a failed recompile.
+    /* compiled again: an EXECUTE statement, a CALL compiled before a change that
+     * jsp_sp_ddl_version () counts, or a handler left unprepared by a failed recompile.
      * An error cleared while compiling fails the prepare, as for a new handler. */
     if (handler != nullptr
 	&& (!handler->is_prepared () || handler->is_execute_prepare () || handler->is_call_before_sp_ddl ())
@@ -553,7 +553,8 @@ send:
     else
       {
 	/* A held handler is executed again without a prepare, e.g. EXECUTE IMMEDIATE in a loop.
-	 * A CALL compiled before a stored routine DDL is compiled again here as well. */
+	 * A CALL compiled before a change that jsp_sp_ddl_version () counts is compiled again
+	 * here as well. */
 	bool retried = !handler->is_prepared () || handler->is_call_before_sp_ddl ();
 	int error = retried ? handler->prepare_retry () : NO_ERROR;
 	if (error == NO_ERROR)

@@ -179,7 +179,8 @@ namespace cubmethod
   }
 
   /* A CALL checks the modes of its arguments when it is compiled.
-   * After a stored routine DDL the modes may differ, so the compilation is not reused as it is. */
+   * After a stored routine DDL the modes may differ, so the compilation is not reused as it is.
+   * The other changes jsp_sp_ddl_version () counts also compile it again, once. */
   bool
   query_handler::is_call_before_sp_ddl () const
   {
