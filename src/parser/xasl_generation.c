@@ -10638,7 +10638,7 @@ pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl)
  *
  * Note: The server locks the classes of the list before it runs the plan, and drops the plan when one of them changes. A
  *	 class in both lists merges its lock the way pt_spec_to_xasl_class_oid_list () does when two specs reach the same
- *	 class; the first tcard stands unless it is XASL_CLASS_NO_TCARD (e.g. one part removed the class by the FK join
+ *	 class; the first tcard stands unless it is XASL_CLASS_NO_TCARD (e.g. one part removed the class by the join
  *	 elimination) and the other scanned the class.
  */
 static int
