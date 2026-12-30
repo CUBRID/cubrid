@@ -175,6 +175,9 @@ struct bind_watch_state
    * chooses again from the query's base entry (db_bind_variant_restart) */
   bool id_known[BIND_VARIANT_MAX_COMPILES];
   XASL_ID variant_id[BIND_VARIANT_MAX_COMPILES];
+  /* the LIMIT marks of that plan's XASL header (limit_opt_flags of the statement), which the statement takes again
+   * when it moves to the variant without a prepare: the LIMIT check of an execution reads them */
+  int variant_limit_flags[BIND_VARIANT_MAX_COMPILES];
   /* the hash-text key of each variant of the generation, built once: a statement that moves
    * between variants on every execution would otherwise add a key to the parser arena each time */
   const char *variant_key[BIND_VARIANT_MAX_COMPILES];

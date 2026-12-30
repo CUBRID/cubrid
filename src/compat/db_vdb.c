@@ -495,6 +495,7 @@ db_bind_variant_remember (PT_NODE * statement)
     }
   XASL_ID_COPY (&ws->variant_id[ws->cur_variant], statement->xasl_id);
   ws->id_known[ws->cur_variant] = true;
+  ws->variant_limit_flags[ws->cur_variant] = PT_IS_QUERY (statement) ? statement->info.query.limit_opt_flags : 0;
 }
 
 /*
@@ -534,6 +535,13 @@ db_bind_variant_switch (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
 	  free_and_init (statement->xasl_id);
 	  statement->xasl_id = xasl_id;
 	  ws->cur_variant = variant;
+	  /* the LIMIT marks are of the plan the statement had: a prepare would have set them to this plan's, and its
+	   * lookup would have checked the LIMIT values of this execution against them */
+	  if (PT_IS_QUERY (statement))
+	    {
+	      statement->info.query.limit_opt_flags = ws->variant_limit_flags[variant];
+	    }
+	  statement->flag.limit_opt_unchecked = 0;
 	  return NO_ERROR;
 	}
     }

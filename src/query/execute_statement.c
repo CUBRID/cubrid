@@ -10481,6 +10481,8 @@ do_keep_bind_directory (PARSER_CONTEXT * parser, PT_NODE * statement, const XASL
 	{
 	  XASL_ID_COPY (&ws->variant_id[variant], &dir->variant_id[i]);
 	  ws->id_known[variant] = true;
+	  /* the server gives the XASL_ID of a plan without LIMIT marks only (xcache_remember_variant_id ()) */
+	  ws->variant_limit_flags[variant] = 0;
 	}
     }
   ws->dir_from_prepare = true;

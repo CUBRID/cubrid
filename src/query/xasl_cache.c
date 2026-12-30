@@ -3760,7 +3760,7 @@ xcache_remember_variant_id (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_e
   XASL_ID lookup_key;
   CACHE_TIME generation;
   XASL_NODE_HEADER header;
-  int variant;
+  int variant, attempt;
 
   XASL_ID_SET_NULL (&lookup_key);
   if (!xcache_entry_get_variant_query (xcache_entry, &lookup_key.sha1, &generation, &variant)
@@ -3769,36 +3769,57 @@ xcache_remember_variant_id (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_e
       return;
     }
 
-  /* not xcache_find_sha1 (): this is no use of the base plan, for the statistics or the recompile threshold */
-  base = xcache_Hashmap.find (thread_p, lookup_key);
-  if (base == NULL)
+  for (attempt = 0;; attempt++)
     {
-      return;
-    }
-  xcache_Hashmap.end_tran (thread_p);
-
-  if (CACHE_TIME_EQ (&base->xasl_id.time_stored, &generation))
-    {
-      pthread_mutex_lock (&base->cache_clones_mutex);
-      /* An entry deleted by now can have been cached again already, and that one's XASL_ID must stay. If it is deleted
-       * after this check, the entry that takes its place comes here later. */
-      if (base->bind_dir != NULL && (xcache_entry->xasl_id.cache_flag & XCACHE_ENTRY_MARK_DELETED) == 0)
+      /* not xcache_find_sha1 (): this is no use of the base plan, for the statistics or the recompile threshold */
+      base = xcache_Hashmap.find (thread_p, lookup_key);
+      if (base == NULL)
 	{
-	  qfile_load_xasl_node_header (thread_p, xcache_entry->stream.buffer, &header);
-	  if (header.xasl_flag & (XASL_LIMIT_OPT_FLAGS | LIKE_RECOMPILE_CANDIDATE))
-	    {
-	      /* a client that looks this plan up checks its LIMIT and LIKE values against the header, and compiles
-	       * when the plan does not suit them. One that had the XASL_ID from its prepare would skip that, so it
-	       * is not told the XASL_ID and looks the plan up. */
-	      XASL_ID_SET_NULL (&base->bind_dir->variant_id[variant]);
-	    }
-	  else
-	    {
-	      XASL_ID_COPY (&base->bind_dir->variant_id[variant], &xcache_entry->xasl_id);
-	    }
+	  return;
 	}
+      xcache_Hashmap.end_tran (thread_p);
+
+      if (!CACHE_TIME_EQ (&base->xasl_id.time_stored, &generation))
+	{
+	  xcache_unfix (thread_p, base);
+	  return;
+	}
+
+      pthread_mutex_lock (&base->cache_clones_mutex);
+      if (attempt >= XCACHE_BIND_VARIANT_HANDOVER_TRIES
+	  || (!base->bind_dir_pending
+	      && !(base->xasl_id.cache_flag & (XCACHE_ENTRY_TO_BE_RECOMPILED | XCACHE_ENTRY_WAS_RECOMPILED))))
+	{
+	  break;
+	}
+      /* the base entry is being recompiled: the directory is on its way from the old entry to the new one
+       * (xcache_insert ()), and neither has it now. Without the wait the directory would keep the XASL_ID of the
+       * plan this one replaces, which fails the first execution of every session that gets it with its prepare. */
       pthread_mutex_unlock (&base->cache_clones_mutex);
+      xcache_unfix (thread_p, base);
+#if defined (SERVER_MODE)
+      thread_sleep (1);
+#endif /* SERVER_MODE */
     }
+
+  /* An entry deleted by now can have been cached again already, and that one's XASL_ID must stay. If it is deleted
+   * after this check, the entry that takes its place comes here later. */
+  if (base->bind_dir != NULL && (xcache_entry->xasl_id.cache_flag & XCACHE_ENTRY_MARK_DELETED) == 0)
+    {
+      qfile_load_xasl_node_header (thread_p, xcache_entry->stream.buffer, &header);
+      if (header.xasl_flag & (XASL_LIMIT_OPT_FLAGS | LIKE_RECOMPILE_CANDIDATE))
+	{
+	  /* a client that looks this plan up checks its LIMIT and LIKE values against the header, and compiles
+	   * when the plan does not suit them. One that had the XASL_ID from its prepare would skip that, so it
+	   * is not told the XASL_ID and looks the plan up. */
+	  XASL_ID_SET_NULL (&base->bind_dir->variant_id[variant]);
+	}
+      else
+	{
+	  XASL_ID_COPY (&base->bind_dir->variant_id[variant], &xcache_entry->xasl_id);
+	}
+    }
+  pthread_mutex_unlock (&base->cache_clones_mutex);
   xcache_unfix (thread_p, base);
 }
 
