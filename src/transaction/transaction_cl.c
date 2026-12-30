@@ -1710,7 +1710,7 @@ tran_reset_libcas_function (void)
  *   return: void
  *
  * Note: a stored routine DDL marks it too.
- *       A CALL compiled before a rollback of that DDL is then compiled again.
+ *       A CALL compiled after that DDL is compiled again once a rollback undoes it.
  */
 void
 tran_set_schema_changed (void)
