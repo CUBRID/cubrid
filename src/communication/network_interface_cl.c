@@ -11181,7 +11181,7 @@ logwr_get_log_pages (LOGWR_CONTEXT * ctx_ptr)
 	    }
 	  /* Write the server is dead at the log header */
 	  logwr_Gl.hdr.ha_server_state = HA_SERVER_STATE_DEAD;
-	  logwr_flush_header_page ();
+	  logwr_flush_header_page (true);
 	  ctx_ptr->shutdown = true;
 	}
       else if (error == ER_HA_LW_FAILED_GET_LOG_PAGE)
@@ -12002,6 +12002,54 @@ locator_upgrade_instances_domain (OID * class_oid, int attribute_id, bool check_
   THREAD_ENTRY *thread_p = enter_server ();
 
   error = xlocator_upgrade_instances_domain (thread_p, class_oid, attribute_id, check_only);
+
+  exit_server (*thread_p);
+  return error;
+#endif /* !CS_MODE */
+}
+
+/*
+ * locator_relocate_lobs () - put the LOBs of every row of a class that are in the column directories of another class
+ *			      into those of the class
+ * return : NO_ERROR if all OK, error status otherwise
+ * class_oid(in) : class whose rows are rewritten
+ *
+ * Note: Used on PROMOTE PARTITION (CBRD-27892)
+ */
+int
+locator_relocate_lobs (OID * class_oid)
+{
+#if defined(CS_MODE)
+  int error = ER_FAILED, req_error;
+  OR_ALIGNED_BUF (OR_OID_SIZE) a_request;
+  char *request, *reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+
+  request = OR_ALIGNED_BUF_START (a_request);
+  reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (class_oid == NULL || OID_ISNULL (class_oid))
+    {
+      return ER_QPROC_INVALID_PARAMETER;
+    }
+
+  (void) or_pack_oid (request, class_oid);
+
+  req_error =
+    net_client_request (NET_SERVER_LC_RELOCATE_LOBS, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (!req_error)
+    {
+      (void) or_unpack_int (reply, &error);
+    }
+
+  return error;
+#else /* CS_MODE */
+  int error = NO_ERROR;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xlocator_relocate_lobs (thread_p, class_oid);
 
   exit_server (*thread_p);
   return error;
@@ -13585,6 +13633,7 @@ file_dump_file_list (FILE * outfp, bool invalid_only)
 
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
+  memset (reply, 0, OR_ALIGNED_BUF_SIZE (a_reply));
 
   (void) or_pack_int (request, (int) invalid_only);
 

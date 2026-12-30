@@ -1412,6 +1412,9 @@ typedef UINT64 PT_HINT_ENUM;
 								 * even with row_snapshot_max_rows=0 (CBRD-27478) */
 #define  PT_HINT_NO_ROW_SNAPSHOT		(1ULL << 49)	/* do not read them (CBRD-27478) */
 #define  PT_HINT_NO_PUSH_GROUP_BY		(1ULL << 50)	/* do not group tables before the join (CBRD-28183) */
+#define  PT_HINT_INDEX_SS_ASC			(1ULL << 51)	/* enable index skip scan, ascending */
+#define  PT_HINT_INDEX_SS_DESC			(1ULL << 52)	/* enable index skip scan, descending */
+#define  PT_HINT_INDEX_SS_ANY			(PT_HINT_INDEX_SS | PT_HINT_INDEX_SS_ASC | PT_HINT_INDEX_SS_DESC)
 
 /* Codes for error messages */
 typedef enum
@@ -2425,6 +2428,9 @@ struct pt_delete_info
   PT_NODE *use_merge_hint;	/* USE_MERGE hint's arguments (PT_NAME list) */
   PT_NODE *no_use_hash_hint;	/* NO_USE_HASH hint's arguments (PT_NAME list) */
   PT_NODE *use_hash_hint;	/* USE_HASH hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_hint;	/* INDEX_SS hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_asc_hint;	/* INDEX_SS_ASC hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_desc_hint;	/* INDEX_SS_DESC hint's arguments (PT_NAME list) */
   PT_NODE *limit;		/* PT_VALUE limit clause parameter */
   PT_NODE *del_stmt_list;	/* list of DELETE statements after split */
   BIND_WATCH_STATE *bind_watch;	/* bind-value watch state (see pt_query_info.bind_watch) */
@@ -2809,6 +2815,10 @@ struct pt_insert_info
   PT_NODE *waitsecs_hint;	/* lock timeout in seconds */
   PT_HINT_ENUM hint;		/* hint flag */
   PT_NODE *odku_assignments;	/* ON DUPLICATE KEY UPDATE assignments */
+  PT_NODE *odku_source_refs;	/* INSERT ... SELECT: the columns of the source that odku_assignments read, as they were
+				 * before view translation. The source SELECT carries them as hidden columns, in this
+				 * order (mq_carry_odku_source_refs) */
+  int odku_source_pos;		/* position of the first of them in the select list of the source */
   bool do_replace;		/* REPLACE statement was given */
   PT_NODE *insert_mode;		/* insert execution mode */
   PT_NODE *non_null_attrs;	/* attributes with not null constraint */
@@ -3191,6 +3201,8 @@ struct pt_select_info
   PT_NODE *use_nl;		/* PT_NAME (list) */
   PT_NODE *use_idx;		/* PT_NAME (list) */
   PT_NODE *index_ss;		/* PT_NAME (list) */
+  PT_NODE *index_ss_asc;	/* PT_NAME (list) */
+  PT_NODE *index_ss_desc;	/* PT_NAME (list) */
   PT_NODE *index_ls;		/* PT_NAME (list) */
   PT_NODE *use_merge;		/* PT_NAME (list) */
   PT_NODE *no_use_hash;		/* PT_NAME (list) */
@@ -3416,6 +3428,9 @@ struct pt_update_info
   PT_NODE *use_merge_hint;	/* USE_MERGE hint's arguments (PT_NAME list) */
   PT_NODE *no_use_hash_hint;	/* NO_USE_HASH hint's arguments (PT_NAME list) */
   PT_NODE *use_hash_hint;	/* USE_HASH hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_hint;	/* INDEX_SS hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_asc_hint;	/* INDEX_SS_ASC hint's arguments (PT_NAME list) */
+  PT_NODE *index_ss_desc_hint;	/* INDEX_SS_DESC hint's arguments (PT_NAME list) */
   PT_NODE *limit;		/* PT_VALUE limit clause parameter */
   PT_NODE *order_by;		/* PT_EXPR (list) */
   PT_NODE *orderby_for;		/* PT_EXPR */
@@ -3511,6 +3526,8 @@ struct pt_merge_info
 #define PT_MERGE_INFO_INSERT_ONLY 4
 /* name resolution filled in the INSERT column list the statement omits */
 #define PT_MERGE_INFO_INSERT_COLUMNS_FILLED 8
+/* the DELETE condition holds the assigned values already (mq_check_merge_derived_target ()) */
+#define PT_MERGE_INFO_DELETE_COND_ASSIGNED 16
   short flags;			/* statement specific flags */
 };
 
