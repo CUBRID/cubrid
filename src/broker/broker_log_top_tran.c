@@ -191,6 +191,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
   char cur_date[DATE_STR_LEN + 1];
   char start_date[DATE_STR_LEN + 1];
   char *msg_p;
+  bool is_end_reached = false;
 
   start_date[0] = '\0';
 
@@ -213,6 +214,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 	{
 	  if (ftell (fp) > end_offset)
 	    {
+	      is_end_reached = true;
 	      break;
 	    }
 	}
@@ -237,6 +239,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 
       if (strncmp (linebuf + 23, "END OF LOG", 10) == 0)
 	{
+	  is_end_reached = true;
 	  break;
 	}
 
@@ -286,7 +289,8 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
   t_string_free (str_buf);
   t_string_free (linebuf_tstr);
 
-  return LT_NO_ERROR;
+  /* a line that cannot be read also ends the loop: see log_top () in broker_log_top.c */
+  return (is_end_reached || feof (fp)) ? LT_NO_ERROR : LT_OTHER_ERROR;
 
 error:
   t_string_free (str_buf);

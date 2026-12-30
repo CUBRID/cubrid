@@ -589,6 +589,8 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
   char read_flag = 1;
   char cur_date[DATE_STR_LEN + 1];
   char start_date[DATE_STR_LEN + 1];
+  bool is_end_reached = false;
+
   start_date[0] = '\0';
 
   for (i = 0; i < MAX_SRV_HANDLE; i++)
@@ -623,6 +625,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 	{
 	  if (ftell (fp) > end_offset)
 	    {
+	      is_end_reached = true;
 	      break;
 	    }
 	}
@@ -652,6 +655,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 
       if (strncmp (linebuf + 23, "END OF LOG", 10) == 0)
 	{
+	  is_end_reached = true;
 	  break;
 	}
 
@@ -686,7 +690,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 	   */
 	  qi_idx = log_execute (query_info_buf, linebuf, &query_p);
 	  if (qi_idx < 0 || query_p == NULL)
-	    goto log_top_err;
+	    break;
 
 	  t_string_clear (sql_buf);
 	  t_string_clear (cas_log_buf);
@@ -810,7 +814,10 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
   t_string_free (cas_log_buf);
   t_string_free (sql_buf);
   t_string_free (linebuf_tstr);
-  return LT_NO_ERROR;
+
+  /* The loop also ends at a line that cannot be read, so the file was read to its end only if nothing is left in it. The
+   * last line of a log that is being written may be cut off, but nothing is left after it. */
+  return (is_end_reached || feof (fp)) ? LT_NO_ERROR : LT_OTHER_ERROR;
 
 log_top_err:
   t_string_free (cas_log_buf);
