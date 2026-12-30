@@ -3172,6 +3172,13 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
 	  return NON_PUSHABLE;
 	}
 
+      /* A block with an analytic function numbers its rows after the last sort of the functions, which read the rows
+       * that a condition on the number drops too: the subquery would no longer number and drop its rows first. */
+      if (PT_IS_SELECT (mainquery) && pt_has_analytic (parser, mainquery))
+	{
+	  return NON_PUSHABLE;
+	}
+
       /* The subquery drops leading rows by its own numbering ('LIMIT n, m' without ORDER BY becomes such terms of its
        * WHERE). A numbering of the main query would become the same counter, counted before those rows are dropped. */
       if (PT_IS_SELECT (mainquery)
