@@ -426,8 +426,9 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 	  col_info.groupby = node->info.query.q.select.group_by;
 
 	  /* an assignment (@v := ...) runs once a group in HAVING but once a row in WHERE, and a term that reads a
-	   * variable that HAVING or the select list assigns has to see the assignments of the groups before. A term that
-	   * reads any other variable can still move, and with it the index range that it makes */
+	   * variable that HAVING or the select list assigns has to see the assignments of the groups before. The select
+	   * list also has the ORDER BY expressions, which pt_check_order_by () adds as hidden columns. A term that reads
+	   * any other variable can still move, and with it the index range that it makes */
 	  if (parser->flag.has_session_variable)
 	    {
 	      (void) parser_walk_tree (parser, node->info.query.q.select.list, qo_collect_assignments, &vars, NULL,
