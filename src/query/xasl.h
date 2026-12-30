@@ -1538,6 +1538,7 @@ struct xasl_node
   bool is_single_tuple;		/* single tuple subquery? */
   bool iscan_oid_order;
   DB_BIGINT instnum_lower_bound;	/* instnum_pred is false up to this INST_NUM () (qexec_init_instnum_val) */
+  DB_BIGINT instnum_upper_bound;	/* and false after this one, DB_BIGINT_MAX if unknown (qexec_init_instnum_val) */
 
   SCAN_OPERATION_TYPE scan_op_type;	/* scan type */
   int upd_del_class_cnt;	/* number of classes affected by update or delete (used only in case of UPDATE or
