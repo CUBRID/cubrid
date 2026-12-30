@@ -7876,7 +7876,7 @@ qexec_gby_merge_free_parts (THREAD_ENTRY * thread_p, int n, QFILE_LIST_ID *** ro
  * A sub-partition whose table reaches QEXEC_GBY_MERGE_SORT_FACTOR budgets is not folded: its rows and partial
  * entries go to to_sort_rows / to_sort_partials as they are, and the sort takes them with whatever else the merge
  * leaves it.  A partition holds the keys of a share of the hash, so the first table folded tells how much the lists
- * fold: when min_fold is set and that table took fewer entries a group, the merge stops (fold_little). */
+ * fold: when check_fold is set and that table took too few entries a group, the merge stops (fold_little). */
 typedef struct qexec_gby_merge_job QEXEC_GBY_MERGE_JOB;
 struct qexec_gby_merge_job
 {
@@ -7896,11 +7896,12 @@ struct qexec_gby_merge_job
   QFILE_LIST_ID *to_sort_partials;
   bool collapse;		/* the groups go to the sort collapsed (qexec_gby_merge_leaf_collapse ()), a worker's
 				 * too: a first tuple and the accumulators of the rest */
-  double min_fold;		/* the entries a group the first table must fold for the merge to go on (0: none) */
-  bool fold_by_key;		/* min_fold is lowered for wide keys (qexec_gby_key_min_fold ()) */
+  bool check_fold;		/* the first table decides whether the merge goes on (qexec_gby_merge_leaf ()) */
+  int fold_workers;		/* the workers that share the merge (0: serial) */
+  double row_bytes;		/* their list's bytes a row, for check_fold */
   bool stop;			/* no more partitions: the leaf asks for none (the group count limit was reached), or
 				 * fold_little */
-  bool fold_little;		/* the first table folded fewer than min_fold entries a group: the merge is given up */
+  bool fold_little;		/* the first table folded too few entries a group: the merge is given up */
   bool split_again;		/* a partition was split a second time */
   int sorted_parts;		/* the sub-partitions left to the sort */
 };
@@ -7968,27 +7969,55 @@ qexec_gby_key_min_fold (const QEXEC_GBY_MTABLE * t)
 	  bytes += pr_data_writeval_disk_size (t->slots[i].key->values[k]);
 	}
     }
-  return MAX (600.0 * t->count / MAX (bytes, 1), 1.5);
+  return MIN (MAX (600.0 * t->count / MAX (bytes, 1), 1.5), QEXEC_GBY_MERGE_MIN_FOLD);
+}
+
+/* the entries per group below which n workers give up a merge that the sort follows.  Giving up saves the merge, which
+ * the workers share, but the sort's final merge, which is the leader's alone, then takes every entry rather than one a
+ * group: it pays off while fold * (entry - merge / n) < group.  entry = row_bytes + 300, merge = 620 and group = 740 are
+ * no costs by themselves: they are fitted to which of the two had the shorter path, by instructions, with one aggregate,
+ * keys of 4 to 400 bytes and 2 to 16 workers.  row_bytes is a list row's, whose strings are compressed: the bytes that
+ * saves the folded table are added, with 200 for each such string, as the leader decompresses it into a buffer of its own
+ * for every entry it merges.  Both sizes come with a value read from a list: nothing is compressed or decompressed here */
+static double
+qexec_gby_px_min_fold (const QEXEC_GBY_MTABLE * t, double row_bytes, int n)
+{
+  double extra = 0, entry;
+
+  for (unsigned int i = 0; i <= t->mask; i++)
+    {
+      for (int k = 0; t->slots[i].key != NULL && k < t->n_keys + t->n_funcs; k++)
+	{
+	  DB_VALUE *v =
+	    (k < t->n_keys) ? t->slots[i].key->values[k] : t->slots[i].value->accumulators[k - t->n_keys].value;
+
+	  if (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (v)) && db_get_compressed_size (v) > 0)
+	    {
+	      extra += db_get_string_size (v) - db_get_compressed_size (v) + 200;
+	    }
+	}
+    }
+  entry = row_bytes + extra / MAX (t->count, 1) + 300 - 620.0 / n;
+  return MIN (740 / entry, QEXEC_GBY_MERGE_MIN_FOLD);
 }
 
 /* a folded table, of n_read entries, out by job->leaf (); the first one dropped instead when it folded too little
- * (job->min_fold) */
+ * (job->check_fold) */
 static int
 qexec_gby_merge_leaf (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, INT64 n_read)
 {
-  if (job->min_fold > 0)
+  if (job->check_fold)
     {
-      if (job->fold_by_key)
-	{
-	  job->min_fold = MIN (job->min_fold, qexec_gby_key_min_fold (job->table));
-	}
-      if ((double) n_read < job->min_fold * job->table->count)
+      double min_fold = (job->fold_workers > 0) ? qexec_gby_px_min_fold (job->table, job->row_bytes, job->fold_workers)
+	: qexec_gby_key_min_fold (job->table);
+
+      job->check_fold = false;
+      if ((double) n_read < min_fold * job->table->count)
 	{
 	  qexec_gby_mtable_rewind (thread_p, job->table);
 	  job->fold_little = job->stop = true;
 	  return NO_ERROR;
 	}
-      job->min_fold = 0;
     }
   return job->leaf (thread_p, job, job->table);
 }
@@ -8337,7 +8366,7 @@ struct qexec_gby_px
   QFILE_LIST_ID **sort_partials;
   UINT64 budget;				/* what a worker's table may grow to (qexec_gby_merge_job) */
   double per_entry;
-  double min_fold;				/* for the worker that takes partition 0 (qexec_gby_merge_job) */
+  bool check_fold;				/* for the worker that takes partition 0 (qexec_gby_merge_job) */
   std::atomic<bool> fold_little;		/* it folded too little: every worker stops at its next table */
   std::atomic<bool> split_again;		/* a worker split a partition a second time */
   std::atomic<int> sorted_parts;		/* the sub-partitions the workers left to the sort */
@@ -8642,7 +8671,9 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
 	    }
 	  if (p == 0)
 	    {
-	      job.min_fold = px->min_fold;
+	      job.check_fold = px->check_fold;
+	      job.fold_workers = px->n_workers;
+	      job.row_bytes = (double) px->rows_in->page_cnt * DB_PAGESIZE / MAX (px->rows_in->tuple_cnt, 1);
 	    }
 	  rc = qexec_gby_merge_partition (thread_p, &job, piece_rows, piece_partials, px->n_workers);
 	  if (job.fold_little)
@@ -8837,19 +8868,6 @@ qexec_gby_px_finish (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIS
   return rc;
 }
 
-/* the entries per group below which n workers give up a merge that the sort follows.  Giving up saves the merge, which
- * the workers share, but the sort's final merge, which is the leader's alone, then takes every entry rather than one a
- * group: it pays off while fold * (entry - merge / n) < group.  entry = row_bytes + 300, merge = 620 and group = 740 are
- * no costs by themselves: they are fitted to which of the two had the shorter path, by instructions, with one aggregate,
- * keys of 4 to 400 bytes and 2 to 16 workers */
-static double
-qexec_gby_px_min_fold (double row_bytes, int n)
-{
-  double entry = row_bytes + 300 - 620.0 / n;
-
-  return (entry * QEXEC_GBY_MERGE_MIN_FOLD > 740) ? 740 / entry : QEXEC_GBY_MERGE_MIN_FOLD;
-}
-
 /* the leader's lists split and merged by up to n_workers workers (two rounds of tasks); *workers: how many ran
  * (0: none could be reserved, or the GROUP BY reads in a form a worker does not copy -- nothing was done).
  * job: the leader's -- its budget and estimate are the workers' too, and what the workers left to the sort is
@@ -8926,10 +8944,7 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   px->failed.store (false);
   px->budget = job->budget;
   px->per_entry = job->per_entry;
-  if (job->min_fold > 0)
-    {
-      px->min_fold = qexec_gby_px_min_fold ((double) list_id->page_cnt * DB_PAGESIZE / MAX (list_id->tuple_cnt, 1), n);
-    }
+  px->check_fold = job->check_fold;
   px->fold_little.store (false);
   px->split_again.store (false);
   px->sorted_parts.store (0);
@@ -9491,8 +9506,7 @@ fold:
 	  /* the sort follows the merge here, so lists that fold little would pay for both, and a sampled estimate
 	   * falls far short on a list whose keys come back a few rows apart: the first table folded decides whether
 	   * the merge goes on.  A spill's partitions are the merge's already, and its estimate saw every row */
-	  job.min_fold = QEXEC_GBY_MERGE_MIN_FOLD;
-	  job.fold_by_key = true;
+	  job.check_fold = true;
 	}
       /* the collapsed groups go to the sort's lists from the first partition on */
       rc = qexec_gby_merge_job_sort_lists (thread_p, &job);
