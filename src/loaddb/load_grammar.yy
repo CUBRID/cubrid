@@ -256,6 +256,10 @@ one_line :
   instance_line
   {
     m_driver.get_object_loader ().finish_line ();
+    if (m_driver.is_stopped ())
+      {
+        YYABORT;
+      }
     m_driver.get_semantic_helper ().reset_after_line ();
   }
   |
@@ -300,6 +304,10 @@ binary_row :
     m_driver.get_object_loader ().start_line (-1);
     m_driver.get_object_loader ().process_binary_line ($1);
     m_driver.get_object_loader ().finish_line ();
+    if (m_driver.is_stopped ())
+      {
+        YYABORT;
+      }
     m_driver.get_semantic_helper ().reset_after_line ();
   }
   ;
@@ -344,6 +352,10 @@ class_command :
 
     load_delete (m_driver.get_heap_id (), $5);
     $5 = NULL;
+    if (m_driver.is_stopped ())
+      {
+        YYABORT;
+      }
   }
   |
   CMD_CLASS IDENTIFIER class_command_spec
@@ -352,6 +364,10 @@ class_command :
 
     load_delete (m_driver.get_heap_id (), $3);
     $3 = NULL;
+    if (m_driver.is_stopped ())
+      {
+        YYABORT;
+      }
   }
   ;
 

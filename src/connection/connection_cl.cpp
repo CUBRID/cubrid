@@ -30,6 +30,7 @@
 #include <io.h>
 #endif
 #include <filesystem>
+#include <new>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -209,6 +210,7 @@ connection_cl::css_make_conn (SOCKET fd)
   conn = (CSS_CONN_ENTRY *) malloc (sizeof (CSS_CONN_ENTRY));
   if (conn != NULL)
     {
+      new (conn) CSS_CONN_ENTRY ();
       css_initialize_conn (conn, fd);
       CS_LOCK ();
       conn->next = css_Conn_anchor;
@@ -263,6 +265,7 @@ connection_cl::css_dealloc_conn (CSS_CONN_ENTRY *conn)
 
   if (p)
     {
+      conn->~css_conn_entry ();
       free_and_init (conn);
     }
 }

@@ -284,7 +284,7 @@ spage_save_head_alloc (void)
   entry_p = (SPAGE_SAVE_HEAD *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (SPAGE_SAVE_HEAD));
   if (entry_p != NULL)
     {
-      pthread_mutex_init (&entry_p->mutex, NULL);
+      placement_new (entry_p);
     }
 
   return (void *) entry_p;
@@ -298,6 +298,9 @@ spage_save_head_alloc (void)
 static int
 spage_save_head_free (void *entry_p)
 {
+  // *INDENT-OFF*
+  ((SPAGE_SAVE_HEAD *) entry_p)->~spage_save_head ();
+  // *INDENT-ON*
   shmem_free (entry_p);
   return NO_ERROR;
 }

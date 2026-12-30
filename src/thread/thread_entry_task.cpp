@@ -29,6 +29,7 @@
 #include "perf_monitor.h"	/* pstat_Metadata, PSTAT_...*/
 #include "porting.h"
 #include "memory_segment.h"
+#include "tde.h"
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
 
@@ -65,6 +66,8 @@ namespace cubthread
   entry_manager::retire_context (entry &context)
   {
     on_retire (context);
+
+    tde_free_thread_cipher_ctx ();
 
     // clear error messages
     context.get_error_context ().deregister_thread_local ();

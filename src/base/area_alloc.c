@@ -326,9 +326,13 @@ area_alloc_block (AREA * area)
       return NULL;
     }
 
+  placement_new (new_block);
   if (!new_block->bitmap.init (LF_BITMAP_LIST_OF_CHUNKS, (int) area->alloc_count, LF_AREA_BITMAP_USAGE_RATIO,
 			       (std::uintptr_t) area->parent_heap_id))
     {
+      // *INDENT-OFF*
+      new_block->~area_block ();
+      // *INDENT-ON*
       db_heap_free (area->parent_heap_id, new_block);
       if (area->failure_function != NULL)
 	{
@@ -493,7 +497,9 @@ area_alloc (AREA * area)
 
   if (area_insert_block (area, block) != NO_ERROR)
     {
-      block->bitmap.destroy ();
+      // *INDENT-OFF*
+      block->~area_block ();
+      // *INDENT-ON*
       db_heap_free (area->parent_heap_id, block);
 
       pthread_mutex_unlock (&area->area_mutex);
@@ -674,7 +680,9 @@ area_flush (AREA * area)
 	{
 	  block = blockset->items[i];
 
-	  block->bitmap.destroy ();
+	  // *INDENT-OFF*
+	  block->~area_block ();
+	  // *INDENT-ON*
 	  db_heap_free (area->parent_heap_id, block);
 	  blockset->items[i] = NULL;
 	}

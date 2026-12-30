@@ -342,18 +342,12 @@ log_zip_alloc_on (UINTPTR heap_id, LOG_ZIP_SIZE_T size)
 
       return NULL;
     }
-  log_zip->data_length = 0;
-  log_zip->buf_size = 0;
-  log_zip->log_data = nullptr;
+  placement_new (log_zip);
   log_zip->heap_id = owner_heap;
 
   if (!log_zip_realloc_if_needed (*log_zip, size))
     {
-#if defined (SERVER_MODE)
-      memseg_free (owner_heap, log_zip);
-#else
-      shmem_free_and_init (log_zip);
-#endif
+      log_zip_free (log_zip);
       return nullptr;
     }
 
@@ -403,12 +397,18 @@ log_zip_free (LOG_ZIP * log_zip)
 #if defined (SERVER_MODE)
   const UINTPTR heap_id = (log_zip->heap_id != 0) ? log_zip->heap_id : shmem_heap_id (SHMEM_ID_LOG_MGR);
   log_zip_free_data (*log_zip);
+  // *INDENT-OFF*
+  log_zip->~log_zip ();
+  // *INDENT-ON*
 #if !defined (NDEBUG)
   assert (workmem_thread_heap_owned_by_self (heap_id));
 #endif
   memseg_free (heap_id, log_zip);
 #else
   log_zip_free_data (*log_zip);
+  // *INDENT-OFF*
+  log_zip->~log_zip ();
+  // *INDENT-ON*
   shmem_free_and_init (log_zip);
 #endif
 }

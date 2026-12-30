@@ -1311,9 +1311,7 @@ dwb_slots_hash_entry_alloc (void)
       return NULL;
     }
 
-  pthread_mutex_init (&slots_hash_entry->mutex, NULL);
-
-  return (void *) slots_hash_entry;
+  return placement_new (slots_hash_entry);
 }
 
 /*
@@ -1331,7 +1329,7 @@ dwb_slots_hash_entry_free (void *entry)
       return ER_FAILED;
     }
 
-  pthread_mutex_destroy (&slots_hash_entry->mutex);
+  slots_hash_entry->~dwb_slots_hash_entry ();
   shmem_free (entry);
 
   return NO_ERROR;

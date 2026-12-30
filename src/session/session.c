@@ -324,11 +324,9 @@ session_state_alloc (void)
   state = (SESSION_STATE *) shmem_alloc (SHMEM_ID_SESSION_TABLE, sizeof (SESSION_STATE));
   if (state != NULL)
     {
-      pthread_mutex_init (&state->mutex, NULL);
-      /* for the entry's whole life, as the mutex: the lock-free freelist may uninit an entry more than once */
-      pthread_mutex_init (&state->stream_mutex, NULL);
-      pthread_cond_init (&state->stream_cond, NULL);
-      state->stream_handles_p = NULL;
+      /* the mutexes, the condition and stream_handles_p live as long as the entry: the lock-free freelist may uninit
+       * an entry more than once */
+      placement_new (state);
     }
   return (void *) state;
 }
@@ -343,10 +341,9 @@ session_state_free (void *st)
 {
   if (st != NULL)
     {
-      pthread_mutex_destroy (&((SESSION_STATE *) st)->mutex);
-      pthread_mutex_destroy (&((SESSION_STATE *) st)->stream_mutex);
-      pthread_cond_destroy (&((SESSION_STATE *) st)->stream_cond);
-      assert (((SESSION_STATE *) st)->stream_handles_p == NULL);
+      // *INDENT-OFF*
+      ((SESSION_STATE *) st)->~session_state ();
+      // *INDENT-ON*
       shmem_free (st);
       return NO_ERROR;
     }
