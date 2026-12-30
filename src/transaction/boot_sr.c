@@ -24,7 +24,7 @@
 
 #include "config.h"
 
-#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -42,9 +42,6 @@
 #include <unistd.h>
 #endif /* WINDOWS */
 #include <assert.h>
-#if defined (SERVER_MODE) && defined (__GLIBC__)
-#include <malloc.h>
-#endif /* SERVER_MODE && __GLIBC__ */
 
 #include "boot_sr.h"
 
@@ -88,6 +85,7 @@
 #include "log_manager.h"
 #include "catalog_class.h"
 #include "system_metadata_version.h"
+#include "work_memory.h"
 #include "es_posix.h"
 
 #if defined(SERVER_MODE)
@@ -317,7 +315,7 @@ boot_get_db_parm (THREAD_ENTRY * thread_p, BOOT_DB_PARM * dbparm, OID * dbparm_o
 
   if (scan != S_SUCCESS)
     {
-      assert (false);
+      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
     }
 
@@ -1308,25 +1306,33 @@ boot_mount (THREAD_ENTRY * thread_p, VOLID volid, const char *vlabel, void *igno
   return NO_ERROR;
 }
 
-#if !defined(WINDOWS)
-static jmp_buf boot_Init_server_jmpbuf;
-#endif
-
-static bool boot_Init_server_is_canceled = false;
+static volatile sig_atomic_t boot_Init_server_is_canceled = 0;
 
 /*
- * boot_ctrl_c_in_init_server () -
+ * boot_ctrl_c_in_init_server () - signal handler which cancels the creation of the volumes of a new database
  *
- * return:
+ * return: none
+ *
+ *   ignore_signo(in):
+ *
+ * Note: The signal can come at any point, also with a mutex locked, so the handler only sets a flag. The code that
+ *       creates the volumes checks the flag where it can stop.
  */
 static void
 boot_ctrl_c_in_init_server (int ignore_signo)
 {
-#if !defined(WINDOWS)
-  _longjmp (boot_Init_server_jmpbuf, 1);
-#else
-  boot_Init_server_is_canceled = true;
-#endif
+  boot_Init_server_is_canceled = 1;
+}
+
+/*
+ * boot_is_init_server_canceled () - was the creation of the volumes of a new database canceled?
+ *
+ * return: true if it was canceled
+ */
+bool
+boot_is_init_server_canceled (void)
+{
+  return boot_Init_server_is_canceled != 0;
 }
 
 /*
@@ -1398,11 +1404,11 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 			 OID * rootclass_oid, HFID * rootclass_hfid, int client_lock_wait,
 			 TRAN_ISOLATION client_isolation)
 {
-  volatile int tran_index = NULL_TRAN_INDEX;
+  int tran_index = NULL_TRAN_INDEX;
   const char *log_prefix = NULL;
   DB_INFO *db = NULL;
   DB_INFO *dir = NULL;
-  volatile int dbtxt_vdes = NULL_VOLDES;
+  int dbtxt_vdes = NULL_VOLDES;
   char db_pathbuf[PATH_MAX];
   char vol_real_path[PATH_MAX];
   char log_pathbuf[PATH_MAX];
@@ -1414,7 +1420,7 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
   char format[BOOT_FORMAT_MAX_LENGTH];
 #endif
   int error_code;
-  void (*volatile old_ctrl_c_handler) (int sig_no) = SIG_ERR;
+  void (*old_ctrl_c_handler) (int sig_no) = SIG_ERR;
   struct stat stat_buf;
   bool is_exist_volume;
   const char *db_path, *log_path, *lobfile_path;
@@ -1794,96 +1800,89 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
       goto exit_on_error;
     }
 
+  boot_Init_server_is_canceled = 0;
   old_ctrl_c_handler = os_set_signal_handler (SIGINT, boot_ctrl_c_in_init_server);
 
-#if !defined(WINDOWS)
-  boot_Init_server_is_canceled = (_setjmp (boot_Init_server_jmpbuf) != 0);
-#endif
+  tran_index =
+    boot_create_all_volumes (thread_p, client_credential, db_path_info->db_comments, db_npages, file_addmore_vols,
+			     log_pathbuf, (const char *) log_prefix, log_npages, client_lock_wait, client_isolation);
 
-  if (!boot_Init_server_is_canceled)
+  if (tran_index != NULL_TRAN_INDEX)
     {
-      tran_index =
-	boot_create_all_volumes (thread_p, client_credential, db_path_info->db_comments, db_npages, file_addmore_vols,
-				 log_pathbuf, (const char *) log_prefix, log_npages, client_lock_wait,
-				 client_isolation);
-
-      if (tran_index != NULL_TRAN_INDEX && !boot_Init_server_is_canceled)
-	{
 #if !defined(WINDOWS) || !defined(DONT_USE_MANDATORY_LOCK_IN_WINDOWS)
-	  dbtxt_vdes = fileio_mount (thread_p, dbtxt_label, dbtxt_label, LOG_DBTXT_VOLID, 2, true);
-	  if (dbtxt_vdes == NULL_VOLDES)
-	    {
-	      goto exit_on_error;
-	    }
+      dbtxt_vdes = fileio_mount (thread_p, dbtxt_label, dbtxt_label, LOG_DBTXT_VOLID, 2, true);
+      if (dbtxt_vdes == NULL_VOLDES)
+	{
+	  goto exit_on_error;
+	}
 #endif /* !WINDOWS || !DONT_USE_MANDATORY_LOCK_IN_WINDOWS */
 
-	  if (dbtxt_vdes != NULL_VOLDES)
-	    {
-	      if (cfg_read_directory_ex (dbtxt_vdes, &dir, true) != NO_ERROR)
-		{
-		  goto exit_on_error;
-		}
-	    }
-	  else
-	    {
-	      if (cfg_read_directory (&dir, true) != NO_ERROR)
-		{
-		  goto exit_on_error;
-		}
-	    }
-
-	  db = cfg_find_db_list (dir, client_credential->get_db_name ());
-
-	  /* Now create the entry in the database table */
-	  if (db == NULL)
-	    {
-	      db =
-		cfg_add_db (&dir, client_credential->get_db_name (), db_pathbuf, log_pathbuf, lobfile_pathbuf,
-			    db_path_info->db_host);
-	    }
-	  else
-	    {
-	      cfg_update_db (db, db_pathbuf, log_pathbuf, lobfile_pathbuf, db_path_info->db_host);
-	    }
-
-	  if (db == NULL || db->name == NULL || db->pathname == NULL || db->logpath == NULL || db->lobfilepath == NULL
-	      || db->hosts == NULL)
+      if (dbtxt_vdes != NULL_VOLDES)
+	{
+	  if (cfg_read_directory_ex (dbtxt_vdes, &dir, true) != NO_ERROR)
 	    {
 	      goto exit_on_error;
 	    }
+	}
+      else
+	{
+	  if (cfg_read_directory (&dir, true) != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+	}
+
+      db = cfg_find_db_list (dir, client_credential->get_db_name ());
+
+      /* Now create the entry in the database table */
+      if (db == NULL)
+	{
+	  db =
+	    cfg_add_db (&dir, client_credential->get_db_name (), db_pathbuf, log_pathbuf, lobfile_pathbuf,
+			db_path_info->db_host);
+	}
+      else
+	{
+	  cfg_update_db (db, db_pathbuf, log_pathbuf, lobfile_pathbuf, db_path_info->db_host);
+	}
+
+      if (db == NULL || db->name == NULL || db->pathname == NULL || db->logpath == NULL || db->lobfilepath == NULL
+	  || db->hosts == NULL)
+	{
+	  goto exit_on_error;
+	}
 
 #if defined(WINDOWS) && !defined(DONT_USE_MANDATORY_LOCK_IN_WINDOWS)
-	  /* Under Windows/NT, it appears that locking a file prevents a subsequent open for write by the same process.
-	   * The cfg_write_directory will never succeed as long as the file is "mounted" by fileio_mount().  To allow
-	   * the cubrid.db file to be updated, dismount before calling cfg_.  Note that this leaves an extremely small
-	   * windows where another process could steal our lock. */
-	  if (dbtxt_vdes != NULL_VOLDES)
-	    {
-	      fileio_dismount (thread_p, dbtxt_vdes);
-	      dbtxt_vdes = NULL_VOLDES;
-	    }
+      /* Under Windows/NT, it appears that locking a file prevents a subsequent open for write by the same process.
+       * The cfg_write_directory will never succeed as long as the file is "mounted" by fileio_mount().  To allow
+       * the cubrid.db file to be updated, dismount before calling cfg_.  Note that this leaves an extremely small
+       * windows where another process could steal our lock. */
+      if (dbtxt_vdes != NULL_VOLDES)
+	{
+	  fileio_dismount (thread_p, dbtxt_vdes);
+	  dbtxt_vdes = NULL_VOLDES;
+	}
 #endif /* WINDOWS && !DONT_USE_MANDATORY_LOCK_IN_WINDOWS */
 
-	  if (dbtxt_vdes != NULL_VOLDES)
-	    {
-	      cfg_write_directory_ex (dbtxt_vdes, dir);
-	    }
-	  else
-	    {
-	      cfg_write_directory (dir);
-	    }
-	  cfg_free_directory (dir);
-	  dir = NULL;
+      if (dbtxt_vdes != NULL_VOLDES)
+	{
+	  cfg_write_directory_ex (dbtxt_vdes, dir);
+	}
+      else
+	{
+	  cfg_write_directory (dir);
+	}
+      cfg_free_directory (dir);
+      dir = NULL;
 
-	  if (dbtxt_vdes != NULL_VOLDES)
-	    {
-	      fileio_dismount (thread_p, dbtxt_vdes);
-	      dbtxt_vdes = NULL_VOLDES;
-	    }
+      if (dbtxt_vdes != NULL_VOLDES)
+	{
+	  fileio_dismount (thread_p, dbtxt_vdes);
+	  dbtxt_vdes = NULL_VOLDES;
 	}
     }
 
-  if (tran_index == NULL_TRAN_INDEX || boot_Init_server_is_canceled)
+  if (tran_index == NULL_TRAN_INDEX)
     {
       (void) boot_remove_all_volumes (thread_p, boot_Db_full_name, log_pathbuf, (const char *) log_prefix, true, true);
       if (boot_Init_server_is_canceled)
@@ -1991,234 +1990,6 @@ boot_make_session_server_key (void)
 }
 
 /*
- * CBRD-28844: glibc malloc keeps the pages a freed chunk leaves in its arenas and gives back only the top of an
- * arena (MALLOC_TRIM_THRESHOLD_), so a server whose threads allocate and free a lot holds an ever larger resident
- * size it does not use: one malloc_trim (0) gave 1004MB of 1590MB back on a test server. The memory-trim daemon
- * hands those pages back periodically, and malloc_arena_max bounds the arenas they are spread over.
- */
-// *INDENT-OFF*
-#if defined (SERVER_MODE)
-static cubthread::daemon *boot_Memory_trim_daemon = NULL;
-
-/*
- * malloc_trim_interval_in_secs can be changed while the server runs, so the daemon runs even when it is 0, reads it
- * on every round, and waits at most this long at once: a change, from 0 or to a shorter interval too, is taken within
- * it.
- */
-#define BOOT_MEMORY_TRIM_MAX_WAIT_SECS 60
-
-/*
- * a due round trims only when the resident size has grown by this much since the last trim. malloc_trim (0) of glibc
- * 2.28 madvises every free chunk of 4KB or more with the arena mutex held, the ones it gave back before too: with 16
- * threads and about 192MB of free chunks every trim took 90 to 112 ms and the workers' p99.9 grew 2.4 times, also when
- * it gave nothing back. Reading the resident size costs a few microseconds and takes no arena lock.
- */
-#define BOOT_MEMORY_TRIM_MIN_RSS_GROWTH (64 * 1024 * 1024)
-
-/*
- * after this many skipped due rounds a round trims whatever the resident size says (10 minutes at the default
- * interval). A trim while a load still holds its memory takes the peak as the base: the pages the load frees after it
- * stay in the arenas, so the resident size does not grow, nor drop, and without this bound they would never be given
- * back until the size grows again. A trim that finds nothing to give back still costs what the comment above
- * says, but only once in BOOT_MEMORY_TRIM_MAX_SKIPS + 1 due rounds instead of every round.
- */
-#define BOOT_MEMORY_TRIM_MAX_SKIPS 10
-
-/*
- * only the daemon thread uses these:
- *   when the interval last ran out (or the daemon started), when the current round started, the resident size right
- *   after the last trim (the lowest one seen since, -1 when unknown), and how many due rounds skipped the trim since.
- */
-static std::chrono::steady_clock::time_point boot_Memory_trim_last_time;
-static std::chrono::steady_clock::time_point boot_Memory_trim_round_start;
-static INT64 boot_Memory_trim_base_rss = -1;
-static int boot_Memory_trim_skip_count = 0;
-
-/*
- * boot_get_memory_trim_interval () - the period function of the memory-trim daemon: wait until the interval since
- *                                    the last due round is over, but at most BOOT_MEMORY_TRIM_MAX_WAIT_SECS
- */
-static void
-boot_get_memory_trim_interval (bool &is_timed_wait, cubthread::delta_time &period)
-{
-  const std::chrono::seconds max_wait (BOOT_MEMORY_TRIM_MAX_WAIT_SECS);
-  int interval_sec = prm_get_integer_value (PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS);
-
-  assert (interval_sec >= 0);
-
-  is_timed_wait = true;
-  period = max_wait;
-
-  if (interval_sec > 0)
-    {
-      /* the looper counts the wait from the start of the round */
-      std::chrono::steady_clock::duration until_due =
-	boot_Memory_trim_last_time + std::chrono::seconds (interval_sec) - boot_Memory_trim_round_start;
-
-      if (until_due <= std::chrono::steady_clock::duration::zero ())
-	{
-	  period = cubthread::delta_time::zero ();
-	}
-      else if (until_due < max_wait)
-	{
-	  period = std::chrono::duration_cast<cubthread::delta_time> (until_due);
-	}
-    }
-}
-
-/*
- * boot_memory_trim_get_rss () - the resident size of the server in bytes, from /proc/self/statm (-1 when unknown)
- */
-static INT64
-boot_memory_trim_get_rss (void)
-{
-#if defined (__linux__)
-  char buf[128];
-  long long size_pages = 0, resident_pages = 0;
-  long page_size = sysconf (_SC_PAGESIZE);
-  ssize_t nread;
-  int fd;
-
-  fd = open ("/proc/self/statm", O_RDONLY);
-  if (fd < 0)
-    {
-      return -1;
-    }
-  nread = read (fd, buf, sizeof (buf) - 1);
-  close (fd);
-  if (nread <= 0 || page_size <= 0)
-    {
-      return -1;
-    }
-  buf[nread] = '\0';
-
-  if (sscanf (buf, "%lld %lld", &size_pages, &resident_pages) != 2)
-    {
-      return -1;
-    }
-  return (INT64) resident_pages * page_size;
-#else /* __linux__ */
-  return -1;
-#endif /* __linux__ */
-}
-
-static void
-boot_memory_trim_execute (void)
-{
-  int interval_sec = prm_get_integer_value (PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS);
-  INT64 rss_before, rss_after;
-
-  boot_Memory_trim_round_start = std::chrono::steady_clock::now ();
-  if (interval_sec <= 0
-      || boot_Memory_trim_round_start - boot_Memory_trim_last_time < std::chrono::seconds (interval_sec))
-    {
-      /* turned off, or the interval since the last due round is not over yet */
-      return;
-    }
-  boot_Memory_trim_last_time = boot_Memory_trim_round_start;
-
-  rss_before = boot_memory_trim_get_rss ();
-  if (rss_before >= 0 && boot_Memory_trim_base_rss >= 0
-      && rss_before - boot_Memory_trim_base_rss < BOOT_MEMORY_TRIM_MIN_RSS_GROWTH
-      && boot_Memory_trim_skip_count < BOOT_MEMORY_TRIM_MAX_SKIPS)
-    {
-      /* too little to give back to pay for a trim; measure the growth from the lowest size seen */
-      if (rss_before < boot_Memory_trim_base_rss)
-	{
-	  boot_Memory_trim_base_rss = rss_before;
-	}
-      boot_Memory_trim_skip_count++;
-      return;
-    }
-
-#if defined (__GLIBC__)
-  (void) malloc_trim (0);
-#endif /* __GLIBC__ */
-  rss_after = boot_memory_trim_get_rss ();
-
-  er_log_debug (ARG_FILE_LINE, "memory-trim: malloc_trim (0) took %lld usecs, resident %lld KB -> %lld KB "
-		"(interval %d secs, %d due rounds skipped since the last trim)\n",
-		(long long) std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now ()
-		    - boot_Memory_trim_round_start).count (), (long long) (rss_before >= 0 ? rss_before / 1024 : -1),
-		(long long) (rss_after >= 0 ? rss_after / 1024 : -1), interval_sec, boot_Memory_trim_skip_count);
-
-  /* unknown (-1) makes the next due round trim again */
-  boot_Memory_trim_base_rss = rss_after;
-  boot_Memory_trim_skip_count = 0;
-}
-#endif /* SERVER_MODE */
-// *INDENT-ON*
-
-/*
- * boot_tune_memory_allocator () - CBRD-28844: bound the malloc arenas by malloc_arena_max
- *
- * Note: called once the parameters are loaded. glibc makes an arena when threads contend for one, so the bound
- *   holds for every arena made from here on; the ones made before stay, but only while there are few of them yet.
- *   glibc fixes its arena limit the first time it needs a new arena with more than M_ARENA_TEST (8 on 64-bit)
- *   arenas and no M_ARENA_MAX set, and ignores a later M_ARENA_MAX: with glibc 2.28 the bound held when set with up
- *   to 9 arenas, but with 10 or more the arenas grew to the default limit (8 per core). So keep this call before the
- *   worker pools (request, vacuum, recovery redo) are made, whose threads make the arenas.
- */
-static void
-boot_tune_memory_allocator (void)
-{
-#if defined (SERVER_MODE) && defined (__GLIBC__)
-  int arena_max = prm_get_integer_value (PRM_ID_MALLOC_ARENA_MAX);
-
-  if (arena_max > 0)
-    {
-      (void) mallopt (M_ARENA_MAX, arena_max);
-    }
-#endif /* SERVER_MODE && __GLIBC__ */
-}
-
-/*
- * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, which every
- *                                   malloc_trim_interval_in_secs (the first time one interval after the start) trims
- *                                   when the resident size has grown by BOOT_MEMORY_TRIM_MIN_RSS_GROWTH since the
- *                                   last trim, or after BOOT_MEMORY_TRIM_MAX_SKIPS skipped due rounds
- *
- * Note: started even when the interval is 0, so that it can be turned on without a restart.
- */
-// *INDENT-OFF*
-static void
-boot_memory_trim_daemon_init (void)
-{
-#if defined (SERVER_MODE) && defined (__GLIBC__)
-  assert (boot_Memory_trim_daemon == NULL);
-
-  boot_Memory_trim_last_time = std::chrono::steady_clock::now ();
-  boot_Memory_trim_round_start = boot_Memory_trim_last_time;
-
-  boot_Memory_trim_base_rss = -1;
-  boot_Memory_trim_skip_count = 0;
-
-  /* the task uses no thread entry, so the daemon takes none */
-  cubthread::looper looper = cubthread::looper (boot_get_memory_trim_interval);
-  boot_Memory_trim_daemon =
-    cubthread::get_manager ()->create_daemon_without_entry (looper,
-							    new cubthread::callable_task<void> (boot_memory_trim_execute),
-							    "memory-trim");
-#endif /* SERVER_MODE && __GLIBC__ */
-}
-// *INDENT-ON*
-
-/*
- * boot_memory_trim_daemon_destroy () - CBRD-28844: stop the memory-trim daemon
- */
-static void
-boot_memory_trim_daemon_destroy (void)
-{
-#if defined (SERVER_MODE)
-  if (boot_Memory_trim_daemon != NULL)
-    {
-      cubthread::get_manager ()->destroy_daemon_without_entry (boot_Memory_trim_daemon);
-      boot_Memory_trim_daemon = NULL;
-    }
-#endif /* SERVER_MODE */
-}
-
-/*
  * boot_restart_server () - restart server
  *
  * return : NO_ERROR if all OK, ER_ status otherwise
@@ -2296,8 +2067,6 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       error_code = ER_BO_CANT_LOAD_SYSPRM;
       goto error;
     }
-
-  boot_tune_memory_allocator ();
 
   common_ha_mode = HA_GET_MODE ();
 #endif /* SERVER_MODE */
@@ -2748,7 +2517,6 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   /* the bestspace maintenance daemon: its rounds start once the server is up (SERVER_MODE only) */
   heap_bestspace_daemon_init ();
-  boot_memory_trim_daemon_init ();
 
   log_run_deferred_restart_checkpoint (thread_p);
 
@@ -2777,6 +2545,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
+  workmem_initialize ();
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
       error_code = ER_FAILED;
@@ -3096,7 +2865,6 @@ error:
   log_stop_checkpoint_daemon ();
   /* its system worker must be retired before log_final () */
   heap_bestspace_daemon_destroy ();
-  boot_memory_trim_daemon_destroy ();
 #if defined (SA_MODE)
   if (vacuum_is_booted ())
     {
@@ -3432,7 +3200,6 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   log_stop_checkpoint_daemon ();
   /* before the maps are written below, so they stay unchanged, and before log_final () */
   heap_bestspace_daemon_destroy ();
-  boot_memory_trim_daemon_destroy ();
 
   /* before removing temp vols */
   (void) logtb_reflect_global_unique_stats_to_btree (thread_p);
@@ -3602,6 +3369,37 @@ boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * c
 }
 #endif /* SERVER_MODE */
 
+#if defined(SERVER_MODE)
+/*
+ * boot_recheck_ha_state_after_release () - recheck HA to-be-standby transition
+ *   after a normal client's transaction index has been released
+ *   return: void
+ *   thread_p(in): worker thread entry
+ *   preserve_error(in): preserve caller error stack around state change logging
+ */
+static void
+boot_recheck_ha_state_after_release (THREAD_ENTRY * thread_p, bool preserve_error)
+{
+  int save_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  if (preserve_error)
+    {
+      er_stack_push ();
+    }
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, LOG_SYSTEM_TRAN_INDEX);
+  if (css_check_ha_server_state_for_client (thread_p, CSS_HA_STATE_CHECK_UNREGISTER_CLIENT) != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE,
+		    "boot_recheck_ha_state_after_release: css_check_ha_server_state_for_client() error\n");
+    }
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_index);
+  if (preserve_error)
+    {
+      er_stack_pop ();
+    }
+}
+#endif /* SERVER_MODE */
+
 /*
  * xboot_register_client () - register a client
  *
@@ -3730,8 +3528,15 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
   if (thread_p->conn_entry->status != CONN_OPEN)
     {
       /* the connection is going down. stop it */
-      logtb_release_tran_index (thread_p, tran_index);
-      tran_index = NULL_TRAN_INDEX;
+      if (tran_index != NULL_TRAN_INDEX)
+	{
+	  logtb_release_tran_index (thread_p, tran_index);
+	  if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
+	    {
+	      boot_recheck_ha_state_after_release (thread_p, true);
+	    }
+	  tran_index = NULL_TRAN_INDEX;
+	}
     }
   else if (tran_index != NULL_TRAN_INDEX && !thread_p->conn_entry->claim_tran_index (tran_index))
     {
@@ -3739,6 +3544,10 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
        * registration on this connection, run at the same time, passed the check
        * above too and got its index in first: give this one back */
       logtb_release_tran_index (thread_p, tran_index);
+      if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
+	{
+	  boot_recheck_ha_state_after_release (thread_p, true);
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       *tran_state = TRAN_UNACTIVE_UNKNOWN;
       tran_index = NULL_TRAN_INDEX;
@@ -3775,9 +3584,10 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
       /* Check the server's state for HA action for this client */
       if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
 	{
-	  if (css_check_ha_server_state_for_client (thread_p, 1) != NO_ERROR)
+	  if (css_check_ha_server_state_for_client (thread_p, CSS_HA_STATE_CHECK_REGISTER_CLIENT) != NO_ERROR)
 	    {
 	      logtb_release_tran_index (thread_p, tran_index);
+	      boot_recheck_ha_state_after_release (thread_p, true);
 	      er_log_debug (ARG_FILE_LINE, "xboot_register_client: css_check_ha_server_state_for_client() error\n");
 	      *tran_state = TRAN_UNACTIVE_UNKNOWN;
 	      client_credential->db_user = db_user_save;
@@ -3825,6 +3635,7 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 #if defined(SERVER_MODE)
   int client_id;
   CSS_CONN_ENTRY *conn;
+  bool is_normal_client = false;
 #endif /* SERVER_MODE */
 
   if (BO_IS_SERVER_RESTARTED () && tran_index != NULL_TRAN_INDEX)
@@ -3852,14 +3663,8 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 	{
 	  css_notify_ha_log_applier_state (thread_p, HA_LOG_APPLIER_STATE_UNREGISTERED);
 	}
-      /* Check the server's state for HA action for this client */
-      if (BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type))
-	{
-	  if (css_check_ha_server_state_for_client (thread_p, 2) != NO_ERROR)
-	    {
-	      er_log_debug (ARG_FILE_LINE, "xboot_unregister_client: css_check_ha_server_state_for_client() error\n");
-	    }
-	}
+      /* Check the server's state for HA action for this client after releasing tran_index */
+      is_normal_client = BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type);
 #else
       if (tdes == NULL)
 	{
@@ -3906,6 +3711,13 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 
       /* Release the transaction index */
       logtb_release_tran_index (thread_p, tran_index);
+
+#if defined(SERVER_MODE)
+      if (is_normal_client)
+	{
+	  boot_recheck_ha_state_after_release (thread_p, false);
+	}
+#endif /* SERVER_MODE */
 
       LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_index);
     }
@@ -4368,6 +4180,7 @@ boot_server_all_finalize (THREAD_ENTRY * thread_p, ER_FINAL_CODE is_er_final,
   spage_finalize (thread_p);
   catalog_finalize ();
   qmgr_finalize (thread_p);
+  workmem_finalize ();
   (void) heap_manager_finalize ();
   fileio_dismount_all (thread_p);
   disk_manager_final ();
@@ -5428,7 +5241,7 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
 
   /* Create the active log and initialize the log and recovery manager */
   error_code = log_create (thread_p, boot_Db_full_name, log_path, log_prefix, log_npages);
-  if (error_code != NO_ERROR || boot_Init_server_is_canceled)
+  if (error_code != NO_ERROR || boot_is_init_server_canceled ())
     {
       goto error;
     }
@@ -5643,6 +5456,7 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
       goto error;
     }
 
+  workmem_initialize ();
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
       goto error;
@@ -5665,6 +5479,12 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
   (void) fileio_synchronize_all (thread_p);
 
   (void) logpb_checkpoint (thread_p);
+
+  /* The last place to cancel. The volumes are complete after it. */
+  if (boot_is_init_server_canceled ())
+    {
+      goto error;
+    }
   boot_server_status (BOOT_SERVER_UP);
 
   return tran_index;
@@ -6217,7 +6037,10 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 
   boot_server_status (BOOT_SERVER_UP);
 
-  (void) xtran_server_commit (thread_p, false);
+  if (xtran_server_commit (thread_p, false) != TRAN_UNACTIVE_COMMITTED)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+    }
   (void) xboot_shutdown_server (thread_p, ER_ALL_FINAL);
 
   return error_code;

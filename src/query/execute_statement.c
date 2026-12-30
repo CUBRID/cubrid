@@ -240,6 +240,7 @@ static void init_compile_context (PARSER_CONTEXT * parser);
 
 static int do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd, bool to_client,
 			       const PT_NODE * write_stmt);
+static void do_discard_select_result (PARSER_CONTEXT * parser, PT_NODE * statement);
 static const PT_NODE *do_get_select_write_spec (const PT_NODE * write_stmt, bool * write_cascades);
 static int do_prepare_and_execute_query_with_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement,
 							XASL_STREAM * stream, QFILE_LIST_ID ** list_id,
@@ -3887,6 +3888,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	case PT_DROP_SERVER:
 	case PT_RENAME_SERVER:
 	case PT_ALTER_SERVER:
+	case PT_CREATE_PACKAGE:
+	case PT_DROP_PACKAGE:
+	case PT_ALTER_PACKAGE:
 
 	case PT_ALTER_SYNONYM:
 	case PT_CREATE_SYNONYM:
@@ -4159,6 +4163,18 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  error = do_alter_server (parser, statement);
 	  break;
 
+	case PT_CREATE_PACKAGE:
+	  error = jsp_create_package (parser, statement);
+	  break;
+
+	case PT_DROP_PACKAGE:
+	  error = jsp_drop_package (parser, statement);
+	  break;
+
+	case PT_ALTER_PACKAGE:
+	  error = jsp_alter_package (parser, statement);
+	  break;
+
 	case PT_VACUUM:
 	  error = do_vacuum (parser, statement);
 	  break;
@@ -4268,7 +4284,8 @@ end:
 
   if (error == ER_FAILED)
     {
-      assert (er_errid () != NO_ERROR);
+      /* an error that only the parser holds is reported by the caller */
+      assert (er_errid () != NO_ERROR || pt_has_error (parser));
       error = er_errid ();
       if (error == NO_ERROR)
 	{
@@ -4820,6 +4837,10 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     case PT_CREATE_SENSITIVITY_LABEL:
     case PT_ALTER_SENSITIVITY_LABEL:
     case PT_DROP_SENSITIVITY_LABEL:
+
+    case PT_CREATE_PACKAGE:
+    case PT_DROP_PACKAGE:
+    case PT_ALTER_PACKAGE:
       /* Need to get dirty version when fetch the instance. That's because we are in an update command. */
       db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
       break;
@@ -5057,6 +5078,15 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     case PT_DROP_SENSITIVITY_LABEL:
       err = do_drop_sensitivity_label (parser, statement);
+      break;
+    case PT_CREATE_PACKAGE:
+      err = jsp_create_package (parser, statement);
+      break;
+    case PT_DROP_PACKAGE:
+      err = jsp_drop_package (parser, statement);
+      break;
+    case PT_ALTER_PACKAGE:
+      err = jsp_alter_package (parser, statement);
       break;
 
     default:
@@ -5739,11 +5769,8 @@ make_cst_item_value (DB_OBJECT * obj, const char *str, DB_VALUE * db_val)
     }
   if (attr_statsp && cst_item.bt_idx > 0 && cst_item.bt_idx <= attr_statsp->n_btstats)
     {
-      for (i = 0; i < cst_item.bt_idx; i++)
-	{
-	  ;
-	}
-      bt_statsp = &attr_statsp->bt_stats[i];
+      /* "#keys(col:n)" counts the indexes from 1 */
+      bt_statsp = &attr_statsp->bt_stats[cst_item.bt_idx - 1];
     }
 
   switch (cst_item.item)
@@ -9028,6 +9055,31 @@ unlink_list (PT_NODE * list)
 }
 
 /*
+ * do_translate_client_select () - translate the SELECT that an UPDATE, DELETE or MERGE run by the client makes at its
+ *   execution
+ *   return: the translated SELECT, or NULL on error
+ *   parser(in): Parser context
+ *   select(in): the SELECT
+ *
+ * Note: its host variables take the types that the compilation of the statement gave them. Type checking reads those
+ *   only while the values do not count as set, as in a prepare (do_prepare_statement ()).
+ */
+static PT_NODE *
+do_translate_client_select (PARSER_CONTEXT * parser, PT_NODE * select)
+{
+  const unsigned int save_set_host_var = parser->flag.set_host_var;
+
+  if (parser->host_var_compiled_domains != NULL)
+    {
+      parser->flag.set_host_var = 0;
+    }
+  select = mq_translate (parser, select);
+  parser->flag.set_host_var = save_set_host_var;
+
+  return select;
+}
+
+/*
  * get_select_list_to_update -
  *   return: List file if success, otherwise NULL
  *   parser(in): Parser context
@@ -9068,7 +9120,7 @@ get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * co
 
       /* If we are updating a proxy, the select is not yet fully translated. If we are updating anything else, this is
        * a no-op. */
-      statement = mq_translate (parser, statement);
+      statement = do_translate_client_select (parser, statement);
 
       if (statement)
 	{
@@ -9343,6 +9395,30 @@ update_object_tuple (PARSER_CONTEXT * parser, CLIENT_UPDATE_INFO * assigns, int 
 }
 
 /*
+ * do_append_client_on_update_assignments () - append the omitted ON UPDATE assignments of an UPDATE whose assignments
+ *   the client evaluates, and have the statement clock they read
+ *   return: Error code
+ *   parser(in): Parser context
+ *   statement(in/out): the UPDATE statement
+ */
+static int
+do_append_client_on_update_assignments (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  int error;
+
+  error =
+    pt_append_omitted_on_update_expr_assignments (parser, statement->info.update.assignment,
+						  statement->info.update.spec);
+  if (error == NO_ERROR && !statement->flag.si_datetime)
+    {
+      /* a trigger that fires itself finds the clock of the firing around it here */
+      error = db_ensure_server_info (parser, SI_SYS_DATETIME);
+    }
+
+  return error;
+}
+
+/*
  * update_object_by_oid - Updates attributes of object by oid
  *   return: 1 if success, otherwise returns error code
  *   parser(in): Parser context
@@ -9410,6 +9486,15 @@ update_object_by_oid (PARSER_CONTEXT * parser, PT_NODE * statement, UPDATE_TYPE 
       PT_ASSIGNMENTS_HELPER ea;
       PT_NODE *rhs = NULL, *lhs = NULL;
       bool was_dirty = WS_ISDIRTY (oid);
+
+      if (update_type == UPDATE_OBJECT)
+	{
+	  error = do_append_client_on_update_assignments (parser, statement);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
 
       /* Before we start evaluating assignments, we need to first lock the object. Assignments may depend on current
        * object values which cannot be modified by others. */
@@ -10714,6 +10799,14 @@ update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_
 
 	  if (error == NO_ERROR)
 	    {
+	      error =
+		pt_append_omitted_on_update_expr_assignments (parser, statement->info.update.assignment,
+							      statement->info.update.spec);
+	      if (error != NO_ERROR)
+		{
+		  goto exit_on_error;
+		}
+
 	      error =
 		pt_get_assignment_lists (parser, &select_names, &select_values, &const_names, &const_values, &no_vals,
 					 &no_consts, statement->info.update.assignment, &links);
@@ -12245,7 +12338,7 @@ select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE 
 	}
       /* If we are updating a proxy, the select is not yet fully translated. if we are updating anything else, this is
        * a no-op. */
-      statement = mq_translate (parser, statement);
+      statement = do_translate_client_select (parser, statement);
 
       if (statement)
 	{
@@ -13558,15 +13651,25 @@ do_evaluate (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   statement->etc = (void *) db_value_copy (&expr_value);
+  if (statement->etc == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
   into_var = statement->info.evaluate.into_var;
 
-  if (into_var && into_var->node_type == PT_NAME && (into_label = into_var->info.name.original) != NULL)
+  if (error == NO_ERROR && into_var && into_var->node_type == PT_NAME
+      && (into_label = into_var->info.name.original) != NULL)
     {
       /* create another DB_VALUE of the new instance for the label_table */
       into_val = db_value_copy (&expr_value);
 
       /* enter {label, ins_val} pair into the label_table */
       error = pt_associate_label_with_value_check_reference (into_label, into_val);
+      if (error != NO_ERROR)
+	{
+	  db_value_free ((DB_VALUE *) statement->etc);
+	  statement->etc = NULL;
+	}
     }
 
   pr_clear_value (&expr_value);
@@ -13630,7 +13733,7 @@ static int do_find_unique_constraint_violations (DB_OTMPL * tmpl, bool for_updat
 static int do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tpl, PT_NODE * update_stmt);
 static int do_replace_into (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * spec, PT_NODE * class_specs);
 static int is_replace_or_odku_allowed (DB_OBJECT * obj, int *allowed);
-static PT_NODE *pt_append_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *pt_replace_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *do_check_insert_server_allowed (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *do_find_insert_id_reader (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *do_set_insert_server_not_allowed (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg,
@@ -13919,7 +14022,7 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       if (contextp->xasl)
 	{
-	  assert (contextp->xasl->dptr_list == NULL);
+	  assert (contextp->xasl->dptr_list == NULL || statement->info.insert.odku_assignments != NULL);
 
 	  if (error == NO_ERROR)
 	    {
@@ -14719,6 +14822,7 @@ do_create_odku_stmt (PARSER_CONTEXT * parser, PT_NODE * insert)
   update->info.update.assignment = insert->info.insert.odku_assignments;
   update->info.update.spec = insert->info.insert.spec;
   update->flag.has_sp_call = insert->flag.has_sp_call;
+  update->flag.si_datetime = insert->flag.si_datetime;
 
   if (insert->info.insert.where != NULL)
     {
@@ -15193,6 +15297,17 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 	}
     }
 
+  if (update != NULL && statement->info.insert.server_allowed != SERVER_INSERT_IS_ALLOWED)
+    {
+      /* not before do_insert_checks (): it would send every such statement to the client.  The assignments stay in the
+       * INSERT, whose list the UPDATE uses: the next execution finds them there, and a changed class compiles it again. */
+      error = do_append_client_on_update_assignments (parser, update);
+      if (error != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+    }
+
   if (statement->info.insert.server_allowed == SERVER_INSERT_IS_ALLOWED)
     {
       if (error != NO_ERROR)
@@ -15370,6 +15485,16 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 	      attr = attr->next;
 	      vc = vc->next;
 	      i++;
+	    }
+
+	  /* the semantic check made each row as long as the attribute list; a shorter or longer list here would store the
+	   * values in the wrong columns */
+	  if (attr != NULL || vc != NULL)
+	    {
+	      PT_ERRORmf2 (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_ATT_CNT_VAL_CNT_NE, degree,
+			   pt_length_of_list (value_list->info.node_list.list));
+	      error = ER_PT_EXECUTE;
+	      goto cleanup;
 	    }
 
 	  error = do_evaluate_row_default_expr_for_otemplate (parser, *otemplate, &cdt_eval);
@@ -15736,7 +15861,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
-      /* count elements in the select list before we modify it for ON DUPLICATE KEY UPDATE statements */
+      /* the columns ON DUPLICATE KEY UPDATE reads are hidden: they are not values of the new row */
       degree = pt_length_of_select_list (pt_get_select_list (parser, qry), EXCLUDE_HIDDEN_COLUMNS);
       if (degree <= 0)
 	{
@@ -15745,15 +15870,14 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	}
       if (qry->etc == NULL)
 	{
-	  if (statement->info.insert.odku_assignments != NULL)
+	  if (statement->node_type == PT_INSERT && statement->info.insert.odku_source_refs != NULL)
 	    {
-	      /* Add nodes referenced in odku_assignments to the select list because we need those values when
-	       * evaluating values for update. */
+	      /* the values of the source that odku_assignments read are known when the cursor is on a row */
 	      odku_arg.insert_stmt = statement;
 	      odku_arg.cursor_p = &cursor_id;
 
 	      statement->info.insert.odku_assignments =
-		parser_walk_tree (parser, statement->info.insert.odku_assignments, pt_append_odku_references,
+		parser_walk_tree (parser, statement->info.insert.odku_assignments, pt_replace_odku_references,
 				  (void *) (&odku_arg), NULL, NULL);
 	      if (statement->info.insert.odku_assignments == NULL || pt_has_error (parser))
 		{
@@ -16949,15 +17073,24 @@ call_method (PARSER_CONTEXT * parser, PT_NODE * statement)
 	   * Save the method result.
 	   */
 	  statement->etc = (void *) db_value_copy (&ret_val);
+	  if (statement->etc == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	    }
 
-	  if ((into = statement->info.method_call.to_return_var) != NULL && into->node_type == PT_NAME
-	      && (into_label = into->info.name.original) != NULL)
+	  if (error == NO_ERROR && (into = statement->info.method_call.to_return_var) != NULL
+	      && into->node_type == PT_NAME && (into_label = into->info.name.original) != NULL)
 	    {
 	      /* create another DB_VALUE of the new instance for the label_table */
 	      ins_val = db_value_copy (&ret_val);
 
 	      /* enter {label, ins_val} pair into the label_table */
 	      error = pt_associate_label_with_value_check_reference (into_label, ins_val);
+	      if (error != NO_ERROR)
+		{
+		  db_value_free ((DB_VALUE *) statement->etc);
+		  statement->etc = NULL;
+		}
 	    }
 	}
     }
@@ -17069,6 +17202,19 @@ do_get_select_write_spec (const PT_NODE * write_stmt, bool * write_cascades)
       assert (false);
       return NULL;
     }
+}
+
+/*
+ * do_discard_select_result () - release the result of a query that ran, when the statement fails after it
+ *   return: none
+ *   parser(in/out): Parser context
+ *   statement(in/out): the statement, its etc is the list of the result
+ */
+static void
+do_discard_select_result (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  cursor_free_self_list_id (statement->etc);
+  pt_end_query (parser, NULL_QUERY_ID);
 }
 
 /*
@@ -17231,12 +17377,18 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 		    {
 		      for (i = 0, v = vals; i < into_cnt && into; i++, v++, into = into->next)
 			{
-			  if (into->node_type == PT_NAME && (into_label = into->info.name.original) != NULL)
+			  /* another error of a label is replaced by the result of the next one */
+			  if (error != ER_OUT_OF_VIRTUAL_MEMORY && into->node_type == PT_NAME
+			      && (into_label = into->info.name.original) != NULL)
 			    {
 			      error = pt_associate_label_with_value_check_reference (into_label, db_value_copy (v));
 			    }
 			  db_value_clear (v);
 			}
+		    }
+		  else if (pt_has_error (parser) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      error = ER_OUT_OF_VIRTUAL_MEMORY;
 		    }
 		  else if (into->node_type == PT_NAME)
 		    {
@@ -17244,6 +17396,10 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 				  into->info.name.original);
 		    }
 		  free_and_init (vals);
+		  if (error < NO_ERROR)
+		    {
+		      do_discard_select_result (parser, statement);
+		    }
 		}
 	    }
 	  else
@@ -17564,6 +17720,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* the plan about to be looked up or compiled says again whether the statement is a target */
   statement->flag.bind_watch_candidate = 0;
   statement->info.query.limit_opt_flags = 0;
+  statement->flag.limit_opt_unchecked = 0;
   statement->flag.plan_deferred = 0;
   /* look up server's XASL cache for this query string and get XASL file id (XASL_ID) returned if found */
   contextp->recompile_xasl = statement->flag.recompile;
@@ -17598,10 +17755,19 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  /* TODO: we can treat the different cases of MRO by hacking query string. */
 	  if (pt_recompile_for_limit_optimizations (parser, statement, stream.xasl_header->xasl_flag))
 	    {
-	      contextp->recompile_xasl = true;
-	      if (stream.xasl_id != NULL)
+	      if (pt_is_limit_unseen (parser, statement))
 		{
-		  free_and_init (stream.xasl_id);
+		  /* no value is not a value the plan does not suit. A plan made here would have no LIMIT either and
+		   * replace the one the other sessions use, until the first execution replaced it again. */
+		  statement->flag.limit_opt_unchecked = 1;
+		}
+	      else
+		{
+		  contextp->recompile_xasl = true;
+		  if (stream.xasl_id != NULL)
+		    {
+		      free_and_init (stream.xasl_id);
+		    }
 		}
 	    }
 	  /* the marks below describe the cached plan, and only while it is kept: a LIKE or LIMIT recompile above
@@ -17896,11 +18062,11 @@ do_subquery_positions (const PARSER_CONTEXT * parser, PARSER_CONTEXT * context, 
 int
 do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
-  int err = NO_ERROR;
+  int err = NO_ERROR, clone_err = NO_ERROR;
   PARSER_CONTEXT context;
   int i, sub_idx, var_count;
   PT_NODE *hv, *save_next = NULL;
-  PT_NODE **host_var_p, *prev;
+  PT_NODE **host_var_p = NULL, *prev;
   PT_MISC_TYPE save_flag;
 #if !defined (NDEBUG)
   /* the heads of parser's lists that context appends to, to check below that parser's own lists stay as they were */
@@ -17963,7 +18129,11 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  /* CBRD-27583: a user position the subquery reads only by its derived positions, whose plan domain takes the
 	   * user's value (pt_decide_position_collation) */
 	  stmt->sub_host_var_index[stmt->sub_host_var_count] = i;
-	  db_value_clone (&parser->host_variables[i], &context.host_variables[stmt->sub_host_var_count]);
+	  if (db_value_clone (&parser->host_variables[i], &context.host_variables[stmt->sub_host_var_count]) !=
+	      NO_ERROR)
+	    {
+	      clone_err = er_errid ();
+	    }
 	  stmt->sub_host_var_count++;
 	}
       if (host_var_p[i])
@@ -17975,7 +18145,10 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 		{
 		  sub_idx = stmt->sub_host_var_count;
 		  stmt->sub_host_var_index[sub_idx] = i;
-		  db_value_clone (&parser->host_variables[i], &context.host_variables[sub_idx]);
+		  if (db_value_clone (&parser->host_variables[i], &context.host_variables[sub_idx]) != NO_ERROR)
+		    {
+		      clone_err = er_errid ();
+		    }
 		  stmt->sub_host_var_count++;
 		  break;
 		}
@@ -17993,7 +18166,12 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	}
     }
 
+  /* always: it puts arrays of context's own, freed below, in the place of parser's */
   err = do_subquery_positions (parser, &context, stmt);
+  if (clone_err != NO_ERROR)
+    {
+      err = clone_err;
+    }
 
   /* save the flag for main query's prepare */
   save_flag = stmt->info.query.is_subquery;
@@ -18111,13 +18289,19 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
 
 	  for (i = 0; i < info[q].host_var_count; i++)
 	    {
-	      pr_clone_value (&parser->host_variables[info[q].host_var_index[i]], &host_variables[i]);
+	      if (pr_clone_value (&parser->host_variables[info[q].host_var_index[i]], &host_variables[i]) != NO_ERROR)
+		{
+		  err = er_errid ();
+		}
 	    }
 	}
 
-      err =
-	execute_query (&info[q].xasl_id, &query_id, info[q].host_var_count, host_variables,
-		       &list_id, RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION, NULL, NULL);
+      if (err == NO_ERROR)
+	{
+	  err =
+	    execute_query (&info[q].xasl_id, &query_id, info[q].host_var_count, host_variables,
+			   &list_id, RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION, NULL, NULL);
+	}
 
       if (host_variables)
 	{
@@ -18167,10 +18351,10 @@ int
 do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 {
   QUERY_ID query_id = NULL_QUERY_ID;
-  QFILE_LIST_ID *list_id;
+  QFILE_LIST_ID *list_id = NULL;
   DB_VALUE *host_variables = NULL;
   CACHE_TIME clt_cache_time;
-  int err, i, flag = RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION;
+  int err = NO_ERROR, i, flag = RESULT_CACHE_REQUIRED | SUBQUERY_CACHE_PRE_EXECUTION;
 
   CACHE_TIME_RESET (&clt_cache_time);
 
@@ -18186,13 +18370,19 @@ do_execute_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
       for (i = 0; i < stmt->sub_host_var_count; i++)
 	{
-	  pr_clone_value (&parser->host_variables[stmt->sub_host_var_index[i]], &host_variables[i]);
+	  if (pr_clone_value (&parser->host_variables[stmt->sub_host_var_index[i]], &host_variables[i]) != NO_ERROR)
+	    {
+	      err = er_errid ();
+	    }
 	}
     }
 
-  err =
-    execute_query (stmt->xasl_id, &query_id, stmt->sub_host_var_count, host_variables, &list_id, flag,
-		   &clt_cache_time, &stmt->cache_time);
+  if (err == NO_ERROR)
+    {
+      err =
+	execute_query (stmt->xasl_id, &query_id, stmt->sub_host_var_count, host_variables, &list_id, flag,
+		       &clt_cache_time, &stmt->cache_time);
+    }
 
   if (host_variables)
     {
@@ -18247,6 +18437,7 @@ do_execute_session_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_VALUE *vals, *v;
   CACHE_TIME clt_cache_time;
   CURSOR_ID cursor_id;
+  int cursor_status;
   bool query_trace = false;
 
   assert (parser->query_id == NULL_QUERY_ID);
@@ -18362,17 +18553,29 @@ do_execute_session_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       return err;
     }
   cursor_id.query_id = parser->query_id;
-  if (cursor_next_tuple (&cursor_id) != DB_CURSOR_SUCCESS
-      || cursor_get_tuple_value_list (&cursor_id, into_cnt, vals) != NO_ERROR)
+  cursor_status = cursor_next_tuple (&cursor_id);
+  if (cursor_status != DB_CURSOR_SUCCESS || cursor_get_tuple_value_list (&cursor_id, into_cnt, vals) != NO_ERROR)
     {
+      if (cursor_status == DB_CURSOR_SUCCESS && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* there is a tuple, but a value of it found no memory */
+	  err = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      cursor_close (&cursor_id);
       free_and_init (vals);
+      if (err < NO_ERROR)
+	{
+	  do_discard_select_result (parser, statement);
+	}
       return err;
     }
   cursor_close (&cursor_id);
 
   for (i = 0, v = vals; i < into_cnt && into; i++, v++, into = into->next)
     {
-      if (into->node_type == PT_NAME && (into_label = into->info.name.original) != NULL)
+      /* another error of a label is replaced by the result of the next one */
+      if (err != ER_OUT_OF_VIRTUAL_MEMORY && into->node_type == PT_NAME
+	  && (into_label = into->info.name.original) != NULL)
 	{
 	  err = pt_associate_label_with_value_check_reference (into_label, db_value_copy (v));
 	}
@@ -18380,6 +18583,10 @@ do_execute_session_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   free_and_init (vals);
+  if (err < NO_ERROR)
+    {
+      do_discard_select_result (parser, statement);
+    }
 
   return err;
 }
@@ -18552,12 +18759,18 @@ do_execute_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  for (i = 0, v = vals; i < into_cnt && into; i++, v++, into = into->next)
 	    {
-	      if (into->node_type == PT_NAME && (into_label = into->info.name.original) != NULL)
+	      /* another error of a label is replaced by the result of the next one */
+	      if (err != ER_OUT_OF_VIRTUAL_MEMORY && into->node_type == PT_NAME
+		  && (into_label = into->info.name.original) != NULL)
 		{
 		  err = pt_associate_label_with_value_check_reference (into_label, db_value_copy (v));
 		}
 	      db_value_clear (v);
 	    }
+	}
+      else if (pt_has_error (parser) && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  err = ER_OUT_OF_VIRTUAL_MEMORY;
 	}
       else if (into->node_type == PT_NAME)
 	{
@@ -18565,6 +18778,10 @@ do_execute_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 		      into->info.name.original);
 	}
       free_and_init (vals);
+      if (err < NO_ERROR)
+	{
+	  do_discard_select_result (parser, statement);
+	}
     }
 
   return err;
@@ -19248,6 +19465,22 @@ do_supplemental_statement (PARSER_CONTEXT * parser, PT_NODE * statement,
       objtype = CDC_TABLE;
 
       break;
+
+    case PT_CREATE_PACKAGE:
+      ddl_type = CDC_CREATE;
+      objtype = CDC_PACKAGE;
+      break;
+
+    case PT_DROP_PACKAGE:
+      ddl_type = CDC_DROP;
+      objtype = CDC_PACKAGE;
+      break;
+
+    case PT_ALTER_PACKAGE:
+      ddl_type = CDC_ALTER;
+      objtype = CDC_PACKAGE;
+      break;
+
     default:
       return NO_ERROR;
     }
@@ -19593,6 +19826,16 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     case PT_UPDATE:
       repl_stmt.statement_type = CUBRID_STMT_UPDATE;
+      break;
+
+    case PT_CREATE_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_CREATE_PACKAGE;
+      break;
+    case PT_DROP_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_DROP_PACKAGE;
+      break;
+    case PT_ALTER_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_ALTER_PACKAGE;
       break;
 
     case PT_DROP_VARIABLE:	/* DROP VARIABLE statements are not replicated intentionally. */
@@ -20565,6 +20808,14 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  no_vals = 0;
 	  no_consts = 0;
 
+	  err =
+	    pt_append_omitted_on_update_expr_assignments (parser, statement->info.merge.update.assignment,
+							  statement->info.merge.into);
+	  if (err != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+
 	  /* make a copy of assignment list to be able to iterate later */
 	  copy_assigns = parser_copy_tree_list (parser, statement->info.merge.update.assignment);
 
@@ -20591,7 +20842,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  pt_restore_assignment_links (statement->info.merge.update.assignment, links, -1);
 
 	  AU_SAVE_AND_ENABLE (au_save);
-	  upd_select_stmt = mq_translate (parser, upd_select_stmt);
+	  upd_select_stmt = do_translate_client_select (parser, upd_select_stmt);
 	  AU_RESTORE (au_save);
 	  if (upd_select_stmt == NULL)
 	    {
@@ -20654,7 +20905,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  ins_select_stmt = pt_to_merge_insert_query (parser, values_list->info.node_list.list, &statement->info.merge);
 	  AU_SAVE_AND_ENABLE (au_save);
-	  ins_select_stmt = mq_translate (parser, ins_select_stmt);
+	  ins_select_stmt = do_translate_client_select (parser, ins_select_stmt);
 	  AU_RESTORE (au_save);
 
 	  if (ins_select_stmt == NULL)
@@ -20699,7 +20950,8 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  if (ins_select_stmt->etc == NULL)
 	    {
-	      assert (er_errid () != NO_ERROR);
+	      /* a plan-only MERGE makes no list */
+	      assert (er_errid () != NO_ERROR || qo_need_skip_execution ());
 	      err = er_errid ();
 	      if (err == NO_ERROR)
 		{
@@ -21293,6 +21545,14 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  no_vals = 0;
 	  no_consts = 0;
 
+	  err =
+	    pt_append_omitted_on_update_expr_assignments (parser, statement->info.merge.update.assignment,
+							  statement->info.merge.into);
+	  if (err != NO_ERROR)
+	    {
+	      goto cleanup;
+	    }
+
 	  /* make a copy of assignment list to be able to iterate later */
 	  copy_assigns = parser_copy_tree_list (parser, statement->info.merge.update.assignment);
 
@@ -21616,7 +21876,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  ins_select_stmt = pt_to_merge_insert_query (parser, values_list->info.node_list.list, &statement->info.merge);
 	  AU_SAVE_AND_ENABLE (au_save);
-	  ins_select_stmt = mq_translate (parser, ins_select_stmt);
+	  ins_select_stmt = do_translate_client_select (parser, ins_select_stmt);
 	  AU_RESTORE (au_save);
 
 	  if (ins_select_stmt == NULL)
@@ -23217,112 +23477,55 @@ end:
 }
 
 /*
- * pt_append_odku_references () - append references to SELECT specs from
- *				  on duplicate key assignments to the SELECT
- *				  list
- * return :
+ * pt_replace_odku_references () - replace the columns of the source that the on duplicate key assignments of an
+ *				   INSERT ... SELECT read with references to the cursor of the source
+ * return : node or the PT_TUPLE_VALUE that replaces it
  * parser (in) :
- * node (in) :
- * arg (in) :
+ * node (in) : node of the assignments
+ * arg (in) : ODKU_TUPLE_VALUE_ARG
  * continue_walk (in) :
  *
- * Note: This function rewrites the update assignments of an
- *  INSERT...SELECT... ON DUPLICATE KEY UPDATE statement so that they can be
- *  evaluated as constants. In order for this to be done, all right hand
- *  references to attributes from the SELECT specs are added to the
- *  SELECT list and replaced in assignments with PT_TUPLE_VALUE nodes. We can
- *  only handle PT_NAME and PT_DOT_ (PT_NAME.PT_NAME) nodes here. We should
- *  not encounter complex path expressions here but we will not throw an error
- *  if we do. Complex path expression will either be foldable or we will throw
- *  an error when we try to evaluate them.
+ * Note: This function rewrites the update assignments so that they can be evaluated as constants. The source already
+ *  selects the columns (mq_carry_odku_source_refs). They are PT_NAME or PT_DOT_ nodes.
  */
 static PT_NODE *
-pt_append_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+pt_replace_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  ODKU_TUPLE_VALUE_ARG *odku_arg;
-  PT_NODE *insert_spec = NULL;
-  PT_NODE *select = NULL, *select_list = NULL, *select_spec = NULL, *spec = NULL;
-  PT_NODE *name_node = NULL;
+  ODKU_TUPLE_VALUE_ARG *odku_arg = (ODKU_TUPLE_VALUE_ARG *) arg;
+  PT_NODE *ref, *next, *tuple_value;
+  int index;
 
   *continue_walk = PT_CONTINUE_WALK;
 
-  if (node == NULL || arg == NULL)
+  if (node->node_type != PT_NAME && node->node_type != PT_DOT_)
     {
-      *continue_walk = PT_STOP_WALK;
       return node;
     }
 
-  odku_arg = (ODKU_TUPLE_VALUE_ARG *) arg;
-
-  if (odku_arg->insert_stmt->node_type != PT_INSERT)
+  index = odku_arg->insert_stmt->info.insert.odku_source_pos;
+  for (ref = odku_arg->insert_stmt->info.insert.odku_source_refs; ref != NULL; ref = ref->next, index++)
     {
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-      *continue_walk = PT_STOP_WALK;
-      return NULL;
-    }
-
-  if (odku_arg->insert_stmt->info.insert.value_clauses->node_type != PT_NODE_LIST)
-    {
-      *continue_walk = PT_STOP_WALK;
-      return node;
-    }
-
-  insert_spec = odku_arg->insert_stmt->info.insert.spec;
-
-  select = odku_arg->insert_stmt->info.insert.value_clauses->info.node_list.list;
-  if (!PT_IS_SELECT (select))
-    {
-      *continue_walk = PT_STOP_WALK;
-      return node;
-    }
-
-  select_list = pt_get_select_list (parser, select);
-  if (select_list == NULL)
-    {
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-      return NULL;
-    }
-
-  if (node->node_type == PT_NAME)
-    {
-      name_node = node;
-    }
-  else if (node->node_type == PT_DOT_)
-    {
-      if (node->info.dot.arg1 == NULL || node->info.dot.arg1->node_type != PT_NAME)
+      if (pt_check_path_eq (parser, ref, node) == 0)
 	{
-	  return node;
-	}
+	  next = node->next;
+	  node->next = NULL;
+	  tuple_value = pt_tuple_value (parser, node, odku_arg->cursor_p, index);
+	  if (tuple_value == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "allocate new node");
+	      *continue_walk = PT_STOP_WALK;
+	      node->next = next;
+	      return node;
+	    }
+	  tuple_value->next = next;
 
-      /* do not visit leaves */
-      *continue_walk = PT_LIST_WALK;
-      name_node = node->info.dot.arg1;
-    }
-  else
-    {
-      return node;
-    }
-
-  if (name_node->info.name.spec_id == insert_spec->info.spec.id)
-    {
-      /* node belongs to the insert class, nothing to be done here */
-      return node;
-    }
-
-  select_spec = select->info.query.q.select.from;
-  for (spec = select_spec; spec != NULL; spec = spec->next)
-    {
-      if (name_node->info.name.spec_id == spec->info.spec.id)
-	{
+	  /* do not visit leaves */
 	  *continue_walk = PT_LIST_WALK;
-	  return pt_make_tuple_value_reference (parser, node, select_list, odku_arg->cursor_p);
+	  return tuple_value;
 	}
     }
 
-  /* There might be names which do not belong to either the select specs or the insert specs: ON DUPLICATE UPDATE set
-   * column = (SELECT ...) */
+  /* a column of the insert class, or a name of a subquery: ON DUPLICATE UPDATE set column = (SELECT ...) */
   return node;
 }
 
@@ -23417,6 +23620,10 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 
 	  if (PT_IS_INSERT_VALUE_NODE (val))
 	    {
+	      /* the node stays in the list; when the first evaluation failed halfway, the nodes after it are not replaced
+	       * yet and must be linked behind it */
+	      prev = val;
+
 	      /* this is not the first evaluation */
 	      if (val->info.insert_value.is_evaluated)
 		{
@@ -24579,6 +24786,11 @@ do_find_stored_procedure_by_query (const char *name, char *buf, int buf_size)
       buf[0] = '\0';
 
       ERROR_SET_WARNING_1ARG (error, ER_SP_NOT_EXIST, name);
+    }
+  else
+    {
+      /* db_query_next_tuple () returns DB_CURSOR_END, which is not NO_ERROR, on this success path */
+      error = NO_ERROR;
     }
 
 end:
@@ -25971,7 +26183,7 @@ server_find (PT_NODE * node_server, PT_NODE * node_owner)
   DB_VALUE values[2];
   int au_save;
   int rec_cnt = 0;
-  int saved_opt_level;
+  int saved_opt_level, saved_row_count;
 
   PARSER_CONTEXT *parser = parser_create_parser ();
   if (parser == NULL)
@@ -25992,8 +26204,12 @@ server_find (PT_NODE * node_server, PT_NODE * node_owner)
   saved_opt_level = prm_get_integer_value (PRM_ID_OPTIMIZATION_LEVEL);
   prm_set_integer_value (PRM_ID_OPTIMIZATION_LEVEL, 1);
 
+  /* the statement being compiled may read ROW_COUNT (), which the internal query must not change */
+  saved_row_count = db_get_row_count_cache ();
+
   error = db_compile_and_execute_local (query, &query_result, &query_error);
 
+  db_update_row_count_cache (saved_row_count);
   prm_set_integer_value (PRM_ID_OPTIMIZATION_LEVEL, saved_opt_level);
 
   if (error < 0)

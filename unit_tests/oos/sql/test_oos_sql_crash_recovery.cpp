@@ -77,6 +77,8 @@
 #include "object_representation.h"
 #include "object_representation_sr.h"
 #include "oos_file.hpp"
+#include "page_buffer.h"
+#include "slotted_page.h"
 #include "test_oos_error_log.hpp"
 #include "test_oos_persisted_identity.hpp"
 #include "test_oos_sql_common.hpp"
@@ -662,13 +664,11 @@ namespace
     (void) setenv ("PATH", (dir + ":" + (path != NULL ? path : "")).c_str (), 1);
   }
 
-  /* Runs body in a child process that boots the database with the reclaimer armed to fail after
-   * n_chunk_deletes chunk deletes, and returns how the child ended: the exit code, or 128 + the signal.
-   * A failed reclaim of a committed intent stops the process (fail-stop): abort () in a debug build,
-   * exit (EXIT_FAILURE) in a release build. */
-  template <typename Body>
+  /* Runs body in a child process that calls arm and then boots the database, and returns how the child ended: the
+   * exit code, or 128 + the signal. */
+  template <typename Arm, typename Body>
   int
-  run_child_with_failing_reclaim (const char *program, int n_chunk_deletes, Body body)
+  run_booted_child (const char *program, Arm arm, Body body)
   {
     fflush (NULL);
     const pid_t pid = fork ();
@@ -677,7 +677,7 @@ namespace
 	struct rlimit no_core = { 0, 0 };
 	(void) setrlimit (RLIMIT_CORE, &no_core);
 	skip_call_stack_symbolization ();
-	oos_test_fail_reclaim_after_chunk_deletes (n_chunk_deletes);
+	arm ();
 	if (boot (program) != NO_ERROR)
 	  {
 	    _exit (11);
@@ -699,6 +699,68 @@ namespace
 	return 128 + WTERMSIG (status);
       }
     return WIFEXITED (status) ? WEXITSTATUS (status) : -1;
+  }
+
+  /* run_booted_child with the reclaimer armed to fail after n_chunk_deletes chunk deletes. A failed reclaim of a
+   * committed intent stops the process (fail-stop): abort () in a debug build, exit (EXIT_FAILURE) in a release
+   * build. */
+  template <typename Body>
+  int
+  run_child_with_failing_reclaim (const char *program, int n_chunk_deletes, Body body)
+  {
+    return run_booted_child (program, [n_chunk_deletes] ()
+    {
+      oos_test_fail_reclaim_after_chunk_deletes (n_chunk_deletes);
+    }, body);
+  }
+
+  /* The chunks of the chain a stored reference names, head first; empty when one cannot be read. */
+  std::vector<OID>
+  chain_chunks (const test_oos_persisted_identity::reference &ref)
+  {
+    THREAD_ENTRY *thread = thread_get_thread_entry_info ();
+    std::vector<OID> chunks;
+    OID oid = OID_INITIALIZER;
+    oid.volid = (short) ref.volume;
+    oid.pageid = ref.page;
+    oid.slotid = (short) ref.slot;
+    while (!OID_ISNULL (&oid) && chunks.size () < 16)
+      {
+	VPID vpid = {oid.pageid, oid.volid};
+	PAGE_PTR page = pgbuf_fix (thread, &vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+	if (page == NULL)
+	  {
+	    er_clear ();
+	    return {};
+	  }
+	RECDES record;
+	OOS_RECORD_HEADER header;
+	const bool found = spage_get_record (thread, page, oid.slotid, &record, PEEK) == S_SUCCESS
+			   && record.length >= OOS_RECORD_HEADER_SIZE;
+	if (found)
+	  {
+	    std::memcpy (&header, record.data, OOS_RECORD_HEADER_SIZE);
+	  }
+	pgbuf_unfix_and_init (thread, page);
+	if (!found)
+	  {
+	    return {};
+	  }
+	chunks.push_back (oid);
+	oid = header.next_chunk_oid;
+      }
+    return chunks;
+  }
+
+  int
+  count_occurrences (const std::string &text, const std::string &needle)
+  {
+    int count = 0;
+    for (std::size_t at = text.find (needle); at != std::string::npos; at = text.find (needle, at + needle.size ()))
+      {
+	count++;
+      }
+    return count;
   }
 
   void
@@ -880,6 +942,98 @@ TEST_F (OosCrashRecoveryTest, FailedCommitReclaimStopsAndRestartRecoveryFinishes
   ASSERT_EQ (fetch_single_int (("SELECT COUNT(*) FROM " + std::string (table)).c_str (), &rows), NO_ERROR);
   EXPECT_EQ (rows, 0) << "the DELETE committed before its reclaim failed";
   EXPECT_EQ (oos_live_records (table), 0) << "restart recovery left chunks of the committed reclaim";
+}
+
+/* CBRD-29065: restart recovery reruns the reclaim postpones in its redo phase, where a page fix that fails reads as a
+ * deallocated page. A chunk page that cannot be read from its volume made the rerun skip its chain without a report,
+ * or delete the chunks before that page and leave the rest unlinked. It now reports the chain and leaves all of it,
+ * reclaims the other chains, and the database opens: stopping instead would stop every restart at the same page.
+ *
+ * 1. Load; take the head page of row 1's vc1 chain and the page of the last chunk of row 2's vc1 chain.
+ * 2. A child deletes every row and commits; the reclaim fails before its first chunk delete and stops it.
+ * 3. A second child boots with those two pages unreadable; recovery reruns the postpones and the boot succeeds.
+ * 4. This process boots: no row, and exactly the chains with a chunk on an unreadable page are left, each reported. */
+TEST_F (OosCrashRecoveryTest, RestartRecoveryLeavesAndReportsAChainWithAnUnreadablePage)
+{
+  const char *table = "oos_unreadable_reclaim";
+
+  boot_and_record ("unreadable_preparer");
+  exec_sql (("DROP TABLE IF EXISTS " + std::string (table)).c_str ());
+  db_commit_transaction ();
+  ASSERT_EQ (load_rows (table), NO_ERROR);
+  const int loaded_records = oos_live_records (table);
+  snapshot rows {};
+  capture_stored_rows (table, rows);
+  std::vector<std::vector<OID>> chains;
+  for (const auto &row : rows)
+    {
+      for (const auto &ref : row.refs)
+	{
+	  chains.push_back (chain_chunks (ref));
+	  ASSERT_FALSE (chains.back ().empty ()) << "row " << row.id;
+	}
+    }
+  /* chains[0] is row 1's vc1, chains[2] row 2's vc1. */
+  ASSERT_GE (chains[2].size (), 2U) << "vc1 must span several chunks";
+  std::vector<VPID> unreadable = { {chains[0].front ().pageid, chains[0].front ().volid},
+    {chains[2].back ().pageid, chains[2].back ().volid}
+  };
+  int left_chains = 0, left_records = 0;
+  for (const std::vector<OID> &chain : chains)
+    {
+      const bool touches = std::any_of (chain.begin (), chain.end (), [&unreadable] (const OID &chunk)
+      {
+	return std::any_of (unreadable.begin (), unreadable.end (), [&chunk] (const VPID &vpid)
+	{
+	  return vpid.pageid == chunk.pageid && vpid.volid == chunk.volid;
+	});
+      });
+      left_chains += touches ? 1 : 0;
+      left_records += touches ? (int) chain.size () : 0;
+    }
+  ASSERT_LT (left_records, loaded_records) << "every chain has a chunk on an unreadable page";
+  shutdown ();
+  forget_database_error_logs ();
+
+  const int committing = run_child_with_failing_reclaim ("unreadable_committer", 0, [table] ()
+  {
+    if (exec_sql (("DELETE FROM " + std::string (table)).c_str ()) < 0)
+      {
+	_exit (12);
+      }
+    (void) db_commit_transaction ();
+    _exit (13);
+  });
+  ASSERT_NE (committing, 0);
+  ASSERT_NE (committing, 11) << "the committer could not boot";
+  ASSERT_NE (committing, 12) << "the DELETE failed before its commit";
+  ASSERT_NE (committing, 13) << "the failed reclaim was reported done instead of stopping the process";
+
+  const int recovering = run_booted_child ("unreadable_recoverer", [&unreadable] ()
+  {
+    for (const VPID &vpid : unreadable)
+      {
+	pgbuf_test_fail_reads_of_page (&vpid);
+      }
+  }, [] ()
+  {
+    _exit (db_shutdown () == NO_ERROR ? 0 : 22);
+  });
+  ASSERT_EQ (recovering, 0) << "restart recovery did not open the database with an unreadable page (11: boot failed,"
+			    " 22: shutdown failed, above 128: the process stopped)";
+
+  const std::string logged = database_error_log_text ();
+  EXPECT_TRUE (test_oos_error_log::text_mentions_error (logged, ER_LOG_RECOVERY_STARTED));
+  EXPECT_TRUE (test_oos_error_log::text_mentions_error (logged, ER_IO_READ));
+  EXPECT_EQ (count_occurrences (logged, "skipped a chain with an unreadable page"), left_chains)
+      << "each chain left must be reported once";
+
+  boot_and_record ("unreadable_reader");
+  int count = -1;
+  ASSERT_EQ (fetch_single_int (("SELECT COUNT(*) FROM " + std::string (table)).c_str (), &count), NO_ERROR);
+  EXPECT_EQ (count, 0) << "the DELETE committed before its reclaim failed";
+  EXPECT_EQ (oos_live_records (table), left_records)
+      << "the rerun must leave whole the chains with an unreadable page, and reclaim the others";
 }
 
 int
