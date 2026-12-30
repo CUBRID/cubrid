@@ -102,6 +102,7 @@ set(SERVER_MODE_TESTS
   test_pgbuf_conditional_latch_server
   test_pgbuf_ordered_refix_server
   test_pgbuf_oldest_unflush_lsa_server
+  test_pgbuf_big_private_queue_server
   test_vacuum_block_handoff_server
 )
 
@@ -547,6 +548,21 @@ add_test(NAME test_pgbuf_ordered_refix_server COMMAND test_pgbuf_ordered_refix_s
 set_tests_properties(
   test_pgbuf_conditional_latch_server test_pgbuf_ordered_refix_server
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# Big private victim queue tests (CBRD-27267), including NULL-queue stats initialization with num_private_chains=0.
+add_test(NAME test_pgbuf_big_private_queue_server COMMAND test_pgbuf_big_private_queue_server
+  --gtest_filter=-*NullPrivateQueues*)
+add_test(NAME test_pgbuf_big_private_queue_null_queues_server COMMAND test_pgbuf_big_private_queue_server
+  --gtest_filter=*NullPrivateQueues*)
+set_tests_properties(
+  test_pgbuf_big_private_queue_server
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+set_tests_properties(
+  test_pgbuf_big_private_queue_null_queues_server
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_NUM_PRIVATE_CHAINS=0"
 )
 
 # No log block is lost when the vacuum master is late, or when there is no memory to keep the block (CBRD-28863). One

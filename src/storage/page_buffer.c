@@ -1139,7 +1139,10 @@ PGBUF_THREAD_HAS_PRIVATE_LRU (THREAD_ENTRY * thread_p)
   ((list)->count_lru3 > (list)->count_vict_cand \
    && (PGBUF_IS_SHARED_LRU_INDEX ((list)->index) || pgbuf_lru_get_private_victim_flush_target (list) > 0))
 
-#define PBGUF_BIG_PRIVATE_MIN_SIZE 100
+#define PGBUF_BIG_PRIVATE_MIN_SIZE 100
+#define PGBUF_LRU_LIST_IS_BIG_PRIVATE(list) \
+  (PGBUF_LRU_LIST_COUNT (list) > PGBUF_BIG_PRIVATE_MIN_SIZE \
+   && PGBUF_LRU_LIST_COUNT (list) > 2 * (list)->quota && (list)->count_vict_cand > 1)
 
 /* LRU flags */
 #define PGBUF_LRU_VICTIM_LFCQ_FLAG ((int) 0x80000000)
@@ -1431,6 +1434,7 @@ static void pgbuf_bcbmon_check_mutex_leaks (void);
 #endif /* SERVER_MODE */
 
 STATIC_INLINE bool pgbuf_lfcq_add_lru_with_victims (PGBUF_LRU_LIST * lru_list) __attribute__ ((ALWAYS_INLINE));
+static void pgbuf_lfcq_promote_big_private_lrus (void);
 static PGBUF_BCB *pgbuf_lfcq_get_victim_from_private_lru (THREAD_ENTRY * thread_p, bool restricted);
 static PGBUF_BCB *pgbuf_lfcq_get_victim_from_shared_lru (THREAD_ENTRY * thread_p, bool multi_threaded);
 
@@ -16044,6 +16048,8 @@ pgbuf_adjust_quotas (THREAD_ENTRY * thread_p)
 	}
     }
 
+  pgbuf_lfcq_promote_big_private_lrus ();
+
   /* set shared target size */
   avg_shared_lru_size = (pgbuf_Pool.num_buffers - all_private_quota) / pgbuf_Pool.num_LRU_list;
   avg_shared_lru_size = MAX (avg_shared_lru_size, PGBUF_MIN_SHARED_LIST_ADJUST_SIZE);
@@ -16335,6 +16341,8 @@ pgbuf_peek_stats (UINT64 * fixed_cnt, UINT64 * dirty_cnt, UINT64 * lru1_cnt, UIN
   *avoid_victim_cnt = 0;
   *private_cnt = 0;
   *victim_candidates = 0;
+  *lfcq_big_prv_num = 0;
+  *lfcq_prv_num = 0;
 
   for (i = 0; i < pgbuf_Pool.num_buffers; i++)
     {
@@ -18251,7 +18259,15 @@ pgbuf_lfcq_add_lru_with_victims (PGBUF_LRU_LIST * lru_list)
       if (PGBUF_IS_PRIVATE_LRU_INDEX (lru_list->index))
 	{
 	  /* private list */
-	  if (pgbuf_Pool.private_lrus_with_victims->produce (lru_list->index))
+	  if (PGBUF_LRU_LIST_IS_BIG_PRIVATE (lru_list))
+	    {
+	      assert (pgbuf_Pool.big_private_lrus_with_victims != NULL);
+	      if (pgbuf_Pool.big_private_lrus_with_victims->produce (lru_list->index))
+		{
+		  return true;
+		}
+	    }
+	  else if (pgbuf_Pool.private_lrus_with_victims->produce (lru_list->index))
 	    {
 	      return true;
 	    }
@@ -18270,6 +18286,61 @@ pgbuf_lfcq_add_lru_with_victims (PGBUF_LRU_LIST * lru_list)
 
   /* not added */
   return false;
+}
+
+/*
+ * pgbuf_lfcq_promote_big_private_lrus () - reclassify currently queued ordinary private LRU lists after quota
+ *					    adjustment so lists that now qualify as big move to the big private queue.
+ *
+ * return : void
+ */
+static void
+pgbuf_lfcq_promote_big_private_lrus (void)
+{
+  int lru_idx;
+  int max_scan;
+  int nscanned;
+  PGBUF_LRU_LIST *lru_list;
+
+  if (pgbuf_Pool.private_lrus_with_victims == NULL || pgbuf_Pool.big_private_lrus_with_victims == NULL)
+    {
+      return;
+    }
+
+  max_scan = (int) pgbuf_Pool.private_lrus_with_victims->size ();
+  if (max_scan > PGBUF_PRIVATE_LRU_COUNT)
+    {
+      max_scan = PGBUF_PRIVATE_LRU_COUNT;
+    }
+
+  for (nscanned = 0; nscanned < max_scan; nscanned++)
+    {
+      if (!pgbuf_Pool.private_lrus_with_victims->consume (lru_idx))
+	{
+	  break;
+	}
+      assert (PGBUF_IS_PRIVATE_LRU_INDEX (lru_idx));
+
+      lru_list = PGBUF_GET_LRU_LIST (lru_idx);
+      if (PGBUF_LRU_LIST_IS_BIG_PRIVATE (lru_list))
+	{
+	  if (pgbuf_Pool.big_private_lrus_with_victims->produce (lru_idx))
+	    {
+	      continue;
+	    }
+	}
+
+      if (lru_list->count_vict_cand > 0 && PGBUF_LRU_LIST_IS_OVER_QUOTA (lru_list))
+	{
+	  if (pgbuf_Pool.private_lrus_with_victims->produce (lru_idx))
+	    {
+	      continue;
+	    }
+	}
+
+      assert ((lru_list->flags & PGBUF_LRU_VICTIM_LFCQ_FLAG) != 0);
+      lru_list->flags &= ~PGBUF_LRU_VICTIM_LFCQ_FLAG;
+    }
 }
 
 /*
@@ -18319,8 +18390,7 @@ pgbuf_lfcq_get_victim_from_private_lru (THREAD_ENTRY * thread_p, bool restricted
   assert (PGBUF_IS_PRIVATE_LRU_INDEX (lru_idx));
 
   lru_list = PGBUF_GET_LRU_LIST (lru_idx);
-  if (PGBUF_LRU_LIST_COUNT (lru_list) > PBGUF_BIG_PRIVATE_MIN_SIZE
-      && PGBUF_LRU_LIST_COUNT (lru_list) > 2 * lru_list->quota && lru_list->count_vict_cand > 1)
+  if (PGBUF_LRU_LIST_IS_BIG_PRIVATE (lru_list))
     {
       /* add big private lists back immediately */
       if (pgbuf_Pool.big_private_lrus_with_victims->produce (lru_idx))
@@ -19445,6 +19515,332 @@ bridge_pgbuf_get_oldest_unflush_lsa (PAGE_PTR pgptr)
   LSA_COPY (&lsa, &bufptr->oldest_unflush_lsa);
   PGBUF_BCB_UNLOCK (bufptr);
   return lsa;
+}
+
+/*
+ * bridge_pgbuf_private_queues_are_null () - check whether private victim LFCQs are unallocated
+ *
+ * return : true when both private queues are NULL
+ */
+bool
+bridge_pgbuf_private_queues_are_null (void)
+{
+  return pgbuf_Pool.private_lrus_with_victims == NULL && pgbuf_Pool.big_private_lrus_with_victims == NULL;
+}
+
+/*
+ * bridge_pgbuf_get_private_lru_count () - return configured number of private LRU lists
+ *
+ * return : number of private LRU lists
+ */
+int
+bridge_pgbuf_get_private_lru_count (void)
+{
+  return PGBUF_PRIVATE_LRU_COUNT;
+}
+
+/*
+ * bridge_pgbuf_lru_index_from_private () - map a private LRU id to its pool LRU index
+ *
+ * return          : pool LRU index
+ * private_id (in) : private LRU id
+ */
+int
+bridge_pgbuf_lru_index_from_private (int private_id)
+{
+  return PGBUF_LRU_INDEX_FROM_PRIVATE (private_id);
+}
+
+/*
+ * bridge_pgbuf_find_idle_private_id () - find an unused, empty private LRU id below max_private_id
+ *
+ * return              : private LRU id or -1 if none found
+ * max_private_id (in) : exclusive upper bound private LRU id
+ */
+int
+bridge_pgbuf_find_idle_private_id (int max_private_id)
+{
+  int private_id;
+
+  if (!PGBUF_PAGE_QUOTA_IS_ENABLED)
+    {
+      return -1;
+    }
+
+  if (max_private_id > PGBUF_PRIVATE_LRU_COUNT)
+    {
+      max_private_id = PGBUF_PRIVATE_LRU_COUNT;
+    }
+
+  for (private_id = max_private_id - 1; private_id >= 0; private_id--)
+    {
+      int lru_idx = PGBUF_LRU_INDEX_FROM_PRIVATE (private_id);
+      PGBUF_LRU_LIST *lru_list = PGBUF_GET_LRU_LIST (lru_idx);
+
+      if (pgbuf_Pool.quota.private_lru_session_cnt[private_id] == 0 && PGBUF_LRU_LIST_COUNT (lru_list) == 0)
+	{
+	  return private_id;
+	}
+    }
+
+  return -1;
+}
+
+/*
+ * bridge_pgbuf_set_thread_private_lru () - bind a private LRU id to thread_p for testing
+ *
+ * return          : previous private_lru_index
+ * thread_p (in)   : thread entry
+ * private_id (in) : private LRU id or -1 to disable
+ */
+int
+bridge_pgbuf_set_thread_private_lru (THREAD_ENTRY * thread_p, int private_id)
+{
+  int prev = thread_p->private_lru_index;
+
+  thread_p->private_lru_index = private_id;
+  pgbuf_thread_variables_init (thread_p);
+  return prev;
+}
+
+/*
+ * bridge_pgbuf_set_quota_adjusting () - block or unblock background pgbuf_adjust_quotas ()
+ *
+ * return         : void
+ * adjusting (in) : true to block background quota adjustment, false to release
+ */
+void
+bridge_pgbuf_set_quota_adjusting (bool adjusting)
+{
+  if (adjusting)
+    {
+      while (!ATOMIC_CAS_32 (&pgbuf_Pool.quota.is_adjusting, 0, 1))
+	{
+	  thread_sleep (1);
+	}
+    }
+  else
+    {
+      (void) ATOMIC_TAS_32 (&pgbuf_Pool.quota.is_adjusting, 0);
+    }
+}
+
+/*
+ * bridge_pgbuf_drain_private_victim_queues () - empty both private victim queues and clear LFCQ flags
+ *
+ * return : void
+ */
+void
+bridge_pgbuf_drain_private_victim_queues (void)
+{
+  int lru_idx;
+  PGBUF_LRU_LIST *lru_list;
+
+  if (pgbuf_Pool.big_private_lrus_with_victims != NULL)
+    {
+      while (pgbuf_Pool.big_private_lrus_with_victims->consume (lru_idx))
+	{
+	  lru_list = PGBUF_GET_LRU_LIST (lru_idx);
+	  lru_list->flags &= ~PGBUF_LRU_VICTIM_LFCQ_FLAG;
+	}
+    }
+
+  if (pgbuf_Pool.private_lrus_with_victims != NULL)
+    {
+      while (pgbuf_Pool.private_lrus_with_victims->consume (lru_idx))
+	{
+	  lru_list = PGBUF_GET_LRU_LIST (lru_idx);
+	  lru_list->flags &= ~PGBUF_LRU_VICTIM_LFCQ_FLAG;
+	}
+    }
+}
+
+/*
+ * bridge_pgbuf_get_private_queue_sizes () - read current sizes of big and ordinary private victim queues
+ *
+ * return           : void
+ * big_size_out(out): size of big_private_lrus_with_victims
+ * prv_size_out(out): size of private_lrus_with_victims
+ */
+void
+bridge_pgbuf_get_private_queue_sizes (int *big_size_out, int *prv_size_out)
+{
+  *big_size_out =
+    pgbuf_Pool.big_private_lrus_with_victims != NULL ? (int) pgbuf_Pool.big_private_lrus_with_victims->size () : 0;
+  *prv_size_out =
+    pgbuf_Pool.private_lrus_with_victims != NULL ? (int) pgbuf_Pool.private_lrus_with_victims->size () : 0;
+}
+
+/*
+ * bridge_pgbuf_get_lru_info () - read LRU list counts, quota, and LFCQ flag
+ *
+ * return              : void
+ * lru_idx (in)        : LRU list index
+ * total_count_out(out): total BCB count in list
+ * vict_cand_out (out) : victim candidate count
+ * quota_out (out)     : list quota
+ * in_lfcq_out (out)   : true if PGBUF_LRU_VICTIM_LFCQ_FLAG is set
+ */
+void
+bridge_pgbuf_get_lru_info (int lru_idx, int *total_count_out, int *vict_cand_out, int *quota_out, bool * in_lfcq_out)
+{
+  PGBUF_LRU_LIST *lru_list = PGBUF_GET_LRU_LIST (lru_idx);
+
+  pthread_mutex_lock (&lru_list->mutex);
+  *total_count_out = PGBUF_LRU_LIST_COUNT (lru_list);
+  *vict_cand_out = lru_list->count_vict_cand;
+  *quota_out = lru_list->quota;
+  *in_lfcq_out = (lru_list->flags & PGBUF_LRU_VICTIM_LFCQ_FLAG) != 0;
+  pthread_mutex_unlock (&lru_list->mutex);
+}
+
+/*
+ * bridge_pgbuf_configure_private_lru_quota () - set quota and zone thresholds and adjust zones
+ *
+ * return              : void
+ * thread_p (in)       : thread entry
+ * lru_idx (in)        : LRU list index
+ * quota (in)          : target quota
+ * threshold_lru1 (in) : zone 1 threshold
+ * threshold_lru2 (in) : zone 2 threshold
+ */
+void
+bridge_pgbuf_configure_private_lru_quota (THREAD_ENTRY * thread_p, int lru_idx, int quota, int threshold_lru1,
+					  int threshold_lru2)
+{
+  PGBUF_LRU_LIST *lru_list = PGBUF_GET_LRU_LIST (lru_idx);
+
+  pthread_mutex_lock (&lru_list->mutex);
+  lru_list->quota = quota;
+  lru_list->threshold_lru1 = threshold_lru1;
+  lru_list->threshold_lru2 = threshold_lru2;
+  pgbuf_lru_adjust_zones (thread_p, lru_list, false);
+  pthread_mutex_unlock (&lru_list->mutex);
+}
+
+/*
+ * bridge_pgbuf_trim_private_lru () - move excess victim candidates from a private LRU to shared LRU 0
+ *
+ * return           : void
+ * thread_p (in)    : thread entry
+ * lru_idx (in)     : private LRU list index
+ * target_count(in) : desired total list count
+ */
+void
+bridge_pgbuf_trim_private_lru (THREAD_ENTRY * thread_p, int lru_idx, int target_count)
+{
+  PGBUF_LRU_LIST *lru_list = PGBUF_GET_LRU_LIST (lru_idx);
+
+  while (PGBUF_LRU_LIST_COUNT (lru_list) > target_count)
+    {
+      PGBUF_BCB *victim = pgbuf_get_victim_from_lru_list (thread_p, lru_idx);
+      if (victim == NULL)
+	{
+	  break;
+	}
+      pgbuf_lru_add_new_bcb_to_top (thread_p, victim, 0);
+      PGBUF_BCB_UNLOCK (victim);
+    }
+}
+
+/*
+ * bridge_pgbuf_lfcq_add_lru_with_victims () - test wrapper for pgbuf_lfcq_add_lru_with_victims ()
+ *
+ * return       : true if added, false if already flagged or failed
+ * lru_idx (in) : LRU list index
+ */
+bool
+bridge_pgbuf_lfcq_add_lru_with_victims (int lru_idx)
+{
+  return pgbuf_lfcq_add_lru_with_victims (PGBUF_GET_LRU_LIST (lru_idx));
+}
+
+/*
+ * bridge_pgbuf_lfcq_force_enqueue_ordinary_private () - enqueue a private list into ordinary queue for VS-19 testing
+ *
+ * return       : true if enqueued
+ * lru_idx (in) : private LRU list index
+ */
+bool
+bridge_pgbuf_lfcq_force_enqueue_ordinary_private (int lru_idx)
+{
+  PGBUF_LRU_LIST *lru_list = PGBUF_GET_LRU_LIST (lru_idx);
+  int old_flags = lru_list->flags;
+
+  assert (PGBUF_IS_PRIVATE_LRU_INDEX (lru_idx));
+  if (pgbuf_Pool.private_lrus_with_victims == NULL || (old_flags & PGBUF_LRU_VICTIM_LFCQ_FLAG) != 0)
+    {
+      return false;
+    }
+
+  if (ATOMIC_CAS_32 (&lru_list->flags, old_flags, old_flags | PGBUF_LRU_VICTIM_LFCQ_FLAG))
+    {
+      if (pgbuf_Pool.private_lrus_with_victims->produce (lru_idx))
+	{
+	  return true;
+	}
+      lru_list->flags &= ~PGBUF_LRU_VICTIM_LFCQ_FLAG;
+    }
+  return false;
+}
+
+/*
+ * bridge_pgbuf_lfcq_promote_big_private_lrus () - test wrapper for pgbuf_lfcq_promote_big_private_lrus ()
+ *
+ * return : void
+ */
+void
+bridge_pgbuf_lfcq_promote_big_private_lrus (void)
+{
+  pgbuf_lfcq_promote_big_private_lrus ();
+}
+
+/*
+ * bridge_pgbuf_lfcq_get_victim_from_private_lru () - consume one private victim and return it safely to shared LRU 0
+ *
+ * return          : true if a victim was returned, false otherwise
+ * thread_p (in)   : thread entry
+ * restricted (in) : restricted flag
+ */
+bool
+bridge_pgbuf_lfcq_get_victim_from_private_lru (THREAD_ENTRY * thread_p, bool restricted)
+{
+  PGBUF_BCB *victim = pgbuf_lfcq_get_victim_from_private_lru (thread_p, restricted);
+
+  if (victim == NULL)
+    {
+      return false;
+    }
+
+  pgbuf_lru_add_new_bcb_to_top (thread_p, victim, 0);
+  PGBUF_BCB_UNLOCK (victim);
+  return true;
+}
+
+/*
+ * bridge_pgbuf_collect_lru3_vpids () - collect VPIDs currently in LRU3 zone of lru_idx
+ *
+ * return          : void
+ * lru_idx (in)    : LRU list index
+ * vpids_out (out) : output VPID array
+ * max_vpids (in)  : capacity of vpids_out
+ * count_out (out) : number of collected VPIDs
+ */
+void
+bridge_pgbuf_collect_lru3_vpids (int lru_idx, VPID * vpids_out, int max_vpids, int *count_out)
+{
+  PGBUF_LRU_LIST *lru_list = PGBUF_GET_LRU_LIST (lru_idx);
+  PGBUF_BCB *bcb;
+  int count = 0;
+
+  pthread_mutex_lock (&lru_list->mutex);
+  for (bcb = lru_list->bottom;
+       bcb != NULL && PGBUF_IS_BCB_IN_LRU_VICTIM_ZONE (bcb) && count < max_vpids; bcb = bcb->prev_BCB)
+    {
+      vpids_out[count++] = bcb->vpid;
+    }
+  pthread_mutex_unlock (&lru_list->mutex);
+  *count_out = count;
 }
 #endif /* CUBRID_UNIT_TEST_ENABLED && SERVER_MODE */
 
