@@ -7142,7 +7142,9 @@ struct qexec_gby_mtable
   QEXEC_GBY_ARENA arena;
   int n_keys;
   int n_funcs;
-  UINT64 bytes;			/* the table's memory: the slots, and what the groups carved from the arena */
+  UINT64 bytes;			/* the table's memory: the slots, what the groups carved from the arena, own_bytes */
+  UINT64 own_bytes;		/* what the keys and the accumulators hold outside the arena */
+  bool accs_own;		/* the accumulators may hold memory of their own: a string's MIN, ... */
   workmem_area_t area;		/* the table's own: one thread makes, fills and frees it */
   UINT64 budget;		/* max_agg_hash_size */
   UINT64 limit;			/* what the fold may bring bytes to: at most the budget and the grant, until the
@@ -7191,13 +7193,51 @@ qexec_gby_mtable_hash_of (unsigned int h)
 static void
 qexec_gby_mtable_report (QEXEC_GBY_MTABLE * t)
 {
-  const size_t held = ((size_t) t->mask + 1) * sizeof (QEXEC_GBY_SLOT) + db_get_ostk_heap_size (t->arena.heap);
+  const size_t held = ((size_t) t->mask + 1) * sizeof (QEXEC_GBY_SLOT) + db_get_ostk_heap_size (t->arena.heap)
+    + (size_t) t->own_bytes;
   UINT64 grant;
 
   (void) workmem_area_set_used (&t->area, held);
   grant = (UINT64) workmem_area_check_grant (&t->area, held + QEXEC_GBY_MTABLE_REPORT);
   t->limit = MIN (t->limit, grant);
   t->next_report = t->bytes + QEXEC_GBY_MTABLE_REPORT;
+}
+
+/*
+ * qexec_gby_mtable_count_own () - count memory a group holds outside the arena
+ *   return:
+ *   t(in/out): the table
+ *   bytes(in): how much more, or less
+ */
+static void
+qexec_gby_mtable_count_own (QEXEC_GBY_MTABLE * t, INT64 bytes)
+{
+  t->own_bytes += bytes;
+  t->bytes += bytes;
+  if (t->bytes >= t->next_report)
+    {
+      qexec_gby_mtable_report (t);
+    }
+}
+
+/*
+ * qexec_gby_mtable_accs_own_bytes () - what a group's accumulators hold outside the arena
+ *   return: bytes; 0 without a look when no accumulator of the table holds any
+ *   t(in): the table
+ *   value(in): the group
+ */
+static INT64
+qexec_gby_mtable_accs_own_bytes (const QEXEC_GBY_MTABLE * t, const AGGREGATE_HASH_VALUE * value)
+{
+  INT64 bytes = 0;
+  int i;
+
+  for (i = 0; t->accs_own && i < value->func_count; i++)
+    {
+      bytes += qdata_value_own_bytes (value->accumulators[i].value);
+      bytes += qdata_value_own_bytes (value->accumulators[i].value2);
+    }
+  return bytes;
 }
 
 /*
@@ -7283,10 +7323,14 @@ qexec_gby_mtable_over (QEXEC_GBY_MTABLE * t, INT64 n_read)
  * qexec_gby_mtable_init () - make an empty table with a work area of its own
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
  *   t(out): the table
+ *   ctx(in): the GROUP BY's accumulator domains
  */
 static int
-qexec_gby_mtable_init (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t, int n_keys, int n_funcs)
+qexec_gby_mtable_init (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t, int n_keys, int n_funcs,
+		       const AGGREGATE_HASH_CONTEXT * ctx)
 {
+  int i;
+
   memset (t, 0, sizeof (*t));
   t->slots = (QEXEC_GBY_SLOT *) db_private_alloc (thread_p, QEXEC_GBY_MTABLE_SLOTS * sizeof (QEXEC_GBY_SLOT));
   if (t->slots == NULL)
@@ -7298,6 +7342,13 @@ qexec_gby_mtable_init (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t, int n_keys
   t->n_keys = n_keys;
   t->n_funcs = n_funcs;
   t->bytes = QEXEC_GBY_MTABLE_SLOTS * sizeof (QEXEC_GBY_SLOT);
+  for (i = 0; i < n_funcs; i++)
+    {
+      const AGGREGATE_ACCUMULATOR_DOMAIN *domain = ctx->accumulator_domains[i];
+
+      t->accs_own |= !(TP_IS_NUMERIC_TYPE (TP_DOMAIN_TYPE (domain->value_dom))
+		       || TP_IS_DATE_OR_TIME_TYPE (TP_DOMAIN_TYPE (domain->value_dom)));
+    }
   t->budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
   qexec_gby_mtable_acquire (thread_p, t);
   qexec_gby_mtable_begin (thread_p, t, 0, false);
@@ -7400,6 +7451,7 @@ qexec_gby_mtable_rewind (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
       rtmem_heap_give_back_free (thread_p->private_heap_id);
     }
   t->bytes = (t->mask + 1) * sizeof (QEXEC_GBY_SLOT);
+  t->own_bytes = 0;
   (void) workmem_area_set_used (&t->area, (size_t) t->bytes);
 }
 
@@ -7473,6 +7525,7 @@ qexec_gby_mtable_add (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_
   AGGREGATE_HASH_VALUE *value;
   DB_VALUE *vals;
   AGGREGATE_TYPE *agg;
+  INT64 own_bytes = 0;
   int k;
 
   if (p == NULL)
@@ -7557,12 +7610,14 @@ qexec_gby_mtable_add (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_
 		}
 	      return ER_FAILED;
 	    }
+	  own_bytes += qdata_value_own_bytes (&vals[k]);
 	}
       else
 	{
 	  vals[k] = *src->values[k];
 	}
     }
+  qexec_gby_mtable_count_own (t, own_bytes);
   *added = value;
   s->hash = h;
   s->key = key;
@@ -7706,6 +7761,7 @@ qexec_gby_merge_rows (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_
       QEXEC_GBY_SLOT *s;
       AGGREGATE_HASH_VALUE *value;
       unsigned int h;
+      INT64 own_bytes;
 
       /* the row's values, as the sort's qexec_gby_agg_tuple () reads them: the key reads them too */
       rc = fetch_val_list (thread_p, rd->regu, vd, NULL, NULL, &tpl, PEEK);
@@ -7749,10 +7805,15 @@ qexec_gby_merge_rows (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_
 	  value->tuple_count++;
 	}
       /* the row into the group's accumulators */
+      own_bytes = qexec_gby_mtable_accs_own_bytes (t, value);
       if (qdata_evaluate_aggregate_list (thread_p, rd->aggs, vd, value->accumulators, false) != NO_ERROR)
 	{
 	  rc = ER_FAILED;
 	  break;
+	}
+      if (t->accs_own)
+	{
+	  qexec_gby_mtable_count_own (t, qexec_gby_mtable_accs_own_bytes (t, value) - own_bytes);
 	}
     }
   if (sc == S_ERROR && rc == NO_ERROR)
@@ -7791,6 +7852,7 @@ qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_
       AGGREGATE_HASH_VALUE *value;
       AGGREGATE_TYPE *agg;
       unsigned int h;
+      INT64 own_bytes;
       int i;
 
       if (qdata_load_agg_hentry_from_tuple (thread_p, tpl.tpl, partials->type_list.hdr_size, rd->temp_part_key,
@@ -7836,6 +7898,7 @@ qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_
 	{
 	  value = s->value;
 	}
+      own_bytes = qexec_gby_mtable_accs_own_bytes (t, value);
       for (agg = rd->agg_template, i = 0; agg != NULL; agg = agg->next, i++)
 	{
 	  rc = qdata_aggregate_accumulator_to_accumulator (thread_p, &value->accumulators[i],
@@ -7849,6 +7912,10 @@ qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_
       if (rc != NO_ERROR)
 	{
 	  break;
+	}
+      if (t->accs_own)
+	{
+	  qexec_gby_mtable_count_own (t, qexec_gby_mtable_accs_own_bytes (t, value) - own_bytes);
 	}
       value->tuple_count += rd->temp_part_value->tuple_count;
     }
@@ -8849,7 +8916,8 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
       piece_rows = (QFILE_LIST_ID **) db_private_alloc (thread_p, px->n_workers * sizeof (QFILE_LIST_ID *));
       piece_partials = (QFILE_LIST_ID **) db_private_alloc (thread_p, px->n_workers * sizeof (QFILE_LIST_ID *));
       if (temp_dbvals == NULL || piece_rows == NULL || piece_partials == NULL
-	  || qexec_gby_mtable_init (thread_p, &table, proc->g_hkey_size, proc->g_func_count) != NO_ERROR)
+	  || qexec_gby_mtable_init (thread_p, &table, proc->g_hkey_size, proc->g_func_count,
+				    proc->agg_hash_context) != NO_ERROR)
 	{
 	  rc = ER_FAILED;
 	}
@@ -9665,8 +9733,8 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
     }
 
 fold:
-  if (qexec_gby_mtable_init (thread_p, &table, xasl->proc.buildlist.g_hkey_size, xasl->proc.buildlist.g_func_count)
-      != NO_ERROR)
+  if (qexec_gby_mtable_init (thread_p, &table, xasl->proc.buildlist.g_hkey_size, xasl->proc.buildlist.g_func_count,
+			     ctx) != NO_ERROR)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
@@ -9675,7 +9743,12 @@ fold:
    * QEXEC_GBY_MERGE_SORT_FACTOR budgets, if the grant allows, before it goes to the sort: with workers merging,
    * QEXEC_GBY_MERGE_SORT_FACTOR x workers x the budget at the worst */
   budget = table.limit;
-  /* a group's memory: its first tuple, its key, its accumulators, the table's slots */
+  /* a group's memory: its first tuple, its key, its accumulators, the table's slots; and the tuple's strings once more
+   * when an accumulator (MIN, MAX, ...) may keep one */
+  if (table.accs_own)
+    {
+      row_bytes *= 2;
+    }
   bytes = (UINT64) (groups * (row_bytes + (double) qexec_gby_mtable_group_bytes (xasl->proc.buildlist.g_hkey_size,
 										 xasl->proc.buildlist.g_func_count)));
   n_parts = (spill != NULL) ? spill->n_parts : qexec_gby_merge_n_parts ((double) bytes, budget);

@@ -3962,7 +3962,7 @@ qdata_slab_free_group (cubthread::entry *thread_p, agg_group_slab *slab, agg_gro
  *   return: bytes; of a JSON or a collection, not all of them (its type does not tell its size)
  *   value(in): the value
  */
-static int
+int
 qdata_value_own_bytes (const DB_VALUE *value)
 {
   int size = 0;

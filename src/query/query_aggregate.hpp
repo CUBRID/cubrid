@@ -304,6 +304,7 @@ UINT64 qdata_group_table_held (const cubquery::agg_group_table *table);
 UINT64 qdata_group_table_bytes (const cubquery::agg_group_table *table);
 UINT64 qdata_group_table_group_bytes (const cubquery::agg_group_table *table);
 UINT64 qdata_group_table_growth (const cubquery::agg_group_table *table, UINT64 budget);
+int qdata_value_own_bytes (const DB_VALUE *value);
 
 /*
  * qdata_key_type_in_cell () - whether a group keeps the key values of a type in a cell (agg_key_cell)
