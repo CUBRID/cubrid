@@ -2401,11 +2401,17 @@ db_compile_statement_local_internal (DB_SESSION * session)
 	}
     }
 
+  pt_record_compiled_objects (parser, statement);
+  if (pt_has_error (parser))
+    {
+      pt_report_to_ersys_with_statement (parser, PT_SEMANTIC, statement);
+      return er_errid ();
+    }
+
   /* so now, the statement is compiled */
   statement->stmt_start_line = stmt_start_line;
   statement->sql_user_text = sql_user_text;
   statement->sql_user_text_len = sql_user_text_len;
-  pt_set_statement_of_synonyms (parser, statement);
   session->statements[stmt_ndx] = statement;
   session->stage[stmt_ndx] = StatementCompiledStage;
 

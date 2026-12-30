@@ -3062,6 +3062,11 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 
   if (n < 0)
     {
+      if (srv_handle->is_pooled && (n == ER_QPROC_INVALID_XASLNODE || n == ER_HEAP_UNKNOWN_OBJECT))
+	{
+	  err_code = ERROR_INFO_SET_FORCE (CAS_ER_STMT_POOLING, CAS_ERROR_INDICATOR);
+	  goto execute_error;
+	}
       err_code = ERROR_INFO_SET (n, DBMS_ERROR_INDICATOR);
       goto execute_error;
     }

@@ -107,7 +107,7 @@ static PT_NODE *pt_set_trigger_obj_pre (PARSER_CONTEXT * parser, PT_NODE * node,
 static PT_NODE *pt_set_trigger_obj_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
-static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached);
+static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int chn, bool refetch_decached);
 static PT_NODE *pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 						   int *continue_walk);
 static DB_CLASS_MODIFICATION_STATUS pt_check_modified_classes (PT_NODE * classes, bool refetch_decached);
@@ -821,8 +821,6 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
   lcks.classes = NULL;
   lcks.only_all = NULL;
 
-  (void) parser_walk_tree (parser, statement, pt_set_class_chn, NULL, NULL, NULL);
-
 cleanup:
   if (lcks.classes)
     {
@@ -1032,15 +1030,18 @@ pt_forget_synonyms (PARSER_CONTEXT * parser, const PT_NODE * statement)
 }
 
 /*
- * pt_set_statement_of_synonyms () - give the synonyms recorded since the last call to the statement compiled
- *   return: none
+ * pt_record_compiled_objects () - record the CHN of each class of a compiled statement, and give the statement the
+ *                                 synonyms recorded since the last call, so that a later change of them is detected
+ *   return: none; a failure is an error of the parser
  *   parser(in/out):
- *   statement(in): the compiled statement
+ *   statement(in/out): the compiled statement
  */
 void
-pt_set_statement_of_synonyms (PARSER_CONTEXT * parser, PT_NODE * statement)
+pt_record_compiled_objects (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   PT_NODE *synonym;
+
+  (void) parser_walk_tree (parser, statement, pt_set_class_chn, NULL, NULL, NULL);
 
   /* the node may have been that of a statement freed since */
   pt_forget_synonyms (parser, statement);
@@ -1159,12 +1160,10 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
 	  return DB_CLASS_ERROR;
 	}
 
-      if (class_->info.name.db_object_chn == NULL_CHN)
-	{
-	  class_->info.name.db_object_chn = locator_get_cache_coherency_number (clsmop);
-	  class_->info.name.chn_schema_undo_epoch = tran_get_schema_undo_epoch ();
-	}
-      else if (class_->info.name.db_object_chn != locator_get_cache_coherency_number (clsmop))
+      /* a class whose CHN was not recorded may have changed since the compile */
+      assert (class_->info.name.db_object_chn != NULL_CHN);
+      if (class_->info.name.db_object_chn == NULL_CHN
+	  || class_->info.name.db_object_chn != locator_get_cache_coherency_number (clsmop))
 	{
 	  return DB_CLASS_MODIFIED;
 	}
@@ -1172,7 +1171,7 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
       if (class_->info.name.virt_object != NULL)
 	{
 	  status =
-	    pt_check_class_chn (class_->info.name.virt_object, &class_->info.name.virt_object_chn, refetch_decached);
+	    pt_check_class_chn (class_->info.name.virt_object, class_->info.name.virt_object_chn, refetch_decached);
 	  if (status != DB_CLASS_NOT_MODIFIED)
 	    {
 	      return status;
@@ -1258,15 +1257,14 @@ pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void
  * pt_check_class_chn () - check whether a class or a view has changed since its CHN was recorded
  *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
  *   clsmop(in):
- *   chn(in/out): the recorded CHN; recorded here if it is NULL_CHN
+ *   chn(in): the recorded CHN
  *   refetch_decached(in): true = fetch a decached class again and compare its CHN, false = take it as modified
  */
 static DB_CLASS_MODIFICATION_STATUS
-pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached)
+pt_check_class_chn (MOP clsmop, int chn, bool refetch_decached)
 {
   SM_CLASS *sm_class = NULL;
   int error = NO_ERROR;
-  int current_chn;
 
   if (clsmop->decached && !refetch_decached)
     {
@@ -1281,13 +1279,9 @@ pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached)
       return (error == ER_HEAP_UNKNOWN_OBJECT) ? DB_CLASS_MODIFIED : DB_CLASS_ERROR;
     }
 
-  current_chn = locator_get_cache_coherency_number (clsmop);
-  if (*chn == NULL_CHN)
-    {
-      *chn = current_chn;
-    }
-
-  return (*chn == current_chn) ? DB_CLASS_NOT_MODIFIED : DB_CLASS_MODIFIED;
+  assert (chn != NULL_CHN);
+  return (chn != NULL_CHN && chn == locator_get_cache_coherency_number (clsmop)) ? DB_CLASS_NOT_MODIFIED
+    : DB_CLASS_MODIFIED;
 }
 
 /*
@@ -2021,12 +2015,9 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
 	}
     }
 
-  /* record each class's CHN and each synonym's target as of compile, so that pt_has_modified_class () can detect a later
-   * change */
-  (void) parser_walk_tree (parser, statement, pt_set_class_chn, NULL, NULL, NULL);
   if (statement != NULL)
     {
-      pt_set_statement_of_synonyms (parser, statement);
+      pt_record_compiled_objects (parser, statement);
     }
 
   return statement;
