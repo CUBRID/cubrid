@@ -229,9 +229,13 @@ namespace cubload
 	BOOT_CLIENT_CREDENTIAL worker_credential;
 	worker_credential.set_ids (session_tdes->client);
 
-	logtb_assign_tran_index (&thread_ref, NULL_TRANID, TRAN_ACTIVE, &worker_credential, NULL, TRAN_LOCK_INFINITE_WAIT,
-				 TRAN_DEFAULT_ISOLATION_LEVEL ());
-	int tran_index = thread_ref.tran_index;
+	int tran_index = logtb_assign_tran_index (&thread_ref, NULL_TRANID, TRAN_ACTIVE, &worker_credential, NULL,
+			 TRAN_LOCK_INFINITE_WAIT, TRAN_DEFAULT_ISOLATION_LEVEL ());
+	if (tran_index == NULL_TRAN_INDEX)
+	  {
+	    fail_without_transaction (thread_ref);
+	    return;
+	  }
 	m_session.register_tran_start (tran_index);
 
 	int error_code = NO_ERROR;
@@ -341,6 +345,29 @@ namespace cubload
 	assert (!m_was_session_notified);
 	m_session.notify_batch_done (m_batch_id);
 	m_was_session_notified = true;
+      }
+
+      /*
+       * fail_without_transaction () - No transaction index is free for the batch: fail the session without running it.
+       *
+       * The assignment left the thread on the system transaction, which must not load, commit or abort anything.
+       * The session fails only at the turn of this batch, so that the batches before it are committed and counted in
+       * the statistics that go to the client with the error. Do not wait for a free index here: the batches after
+       * this one keep theirs until this one is done.
+       */
+      void fail_without_transaction (cubthread::entry &thread_ref)
+      {
+	thread_ref.tran_index = NULL_TRAN_INDEX;
+	thread_ref.m_loaddb_driver->clear ();
+
+	if (m_session.wait_for_previous_batch (m_batch_id))
+	  {
+	    report_failure ("Transaction start");
+	    m_session.fail ();
+	  }
+	// else the session failed on another batch, which reported its own error
+
+	notify_done ();
       }
 
       void notify_done_and_tran_end (int tran_index)
@@ -511,7 +538,7 @@ namespace cubload
 	return NO_ERROR;
       }
 
-      /* the payload phase failed on this thread: the client only sees the session statistics */
+      /* a step other than the parsing of the rows failed: the client only sees the session statistics */
       void report_failure (const char *what)
       {
 	const char *reason = er_msg ();

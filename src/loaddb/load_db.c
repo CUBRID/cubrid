@@ -93,7 +93,7 @@ static void register_signal_handlers ();
 /* *INDENT-OFF* */
 static int load_has_authorization (const std::string & class_name, DB_AUTH au_type);
 /* *INDENT-ON* */
-static int load_object_file (load_args * args, int *exit_status);
+static int load_object_file (load_args * args, int *exit_status, cubload::stats & last_stat);
 static void print_er_msg ();
 
 static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (std::string & file_name, int &num_files, int &error_code);
@@ -1694,18 +1694,18 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
   int client_type = db_get_client_type ();
   int load_client_type = client_type;
 
-  error_code = load_object_file (args, exit_status);
+  /* *INDENT-OFF* */
+  cubload::stats last_stat;
+  load_status status;
+  /* *INDENT-ON* */
+
+  error_code = load_object_file (args, exit_status, last_stat);
   if (error_code != NO_ERROR)
     {
       loaddb_interrupt ();
       print_er_msg ();
       *exit_status = 3;
     }
-
-  /* *INDENT-OFF* */
-  cubload::stats last_stat;
-  load_status status;
-  /* *INDENT-ON* */
 
   do
     {
@@ -1739,6 +1739,12 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
       /* *INDENT-ON* */
     }
   while (!(status.is_load_completed () || status.is_load_failed ()) && *exit_status != 3);
+
+  if (status.is_load_failed ())
+    {
+      // print_stats () leaves the exit status alone on a syntax check, but a failed session did not check all the rows
+      *exit_status = 3;
+    }
 
   if (load_interrupted)
     {
@@ -1885,7 +1891,7 @@ load_has_authorization (const std::string & class_name, DB_AUTH au_type)
 }
 
 static int
-load_object_file (load_args * args, int *exit_status)
+load_object_file (load_args * args, int *exit_status, cubload::stats & last_stat)
 {
   if (!args->table_name.empty ())
     {
@@ -1914,6 +1920,11 @@ load_object_file (load_args * args, int *exit_status)
 	use_temp_batch = true; // don't upload batch again while retrying
 
 	print_stats (status.get_load_stats (), *args, exit_status);
+	if (!status.get_load_stats ().empty ())
+	  {
+	    // the server sends each statistics once: if the load fails now, no later ones may come
+	    last_stat = status.get_load_stats ().back ();
+	  }
       }
     while (!is_batch_accepted);
 
