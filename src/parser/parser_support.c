@@ -1041,6 +1041,13 @@ pt_find_aggregate_functions_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *
 	      else if (select_stack->next == NULL)
 		{
 		  info->base_count++;
+
+		  if (tree->info.function.all_or_distinct == PT_ALL && tree->info.function.function_type != PT_MIN
+		      && tree->info.function.function_type != PT_MAX)
+		    {
+		      /* SUM (1) needs each row, as COUNT (*) does */
+		      info->disable_loose_scan = true;
+		    }
 		}
 	    }
 	}
@@ -1516,18 +1523,21 @@ pt_is_ddl_node_type (PT_NODE_TYPE node_type)
     case PT_ALTER_STORED_PROCEDURE:
     case PT_ALTER_TRIGGER:
     case PT_ALTER_USER:
+    case PT_ALTER_PACKAGE:
     case PT_CREATE_ENTITY:
     case PT_CREATE_INDEX:
     case PT_CREATE_SERIAL:
     case PT_CREATE_STORED_PROCEDURE:
     case PT_CREATE_TRIGGER:
     case PT_CREATE_USER:
+    case PT_CREATE_PACKAGE:
     case PT_DROP:
     case PT_DROP_INDEX:
     case PT_DROP_SERIAL:
     case PT_DROP_STORED_PROCEDURE:
     case PT_DROP_TRIGGER:
     case PT_DROP_USER:
+    case PT_DROP_PACKAGE:
     case PT_GRANT:
     case PT_RENAME:
     case PT_REVOKE:
@@ -9336,7 +9346,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                 "CONCAT ('GRANT ', "
                 "GROUP_CONCAT([auth_type] ORDER BY 1 SEPARATOR ', '), "
                 "' ON ',"
-                "IF ([object_type]=5, 'PROCEDURE ', ''), "
+                "CASE [object_type] WHEN 5 THEN 'PROCEDURE ' WHEN 6 THEN 'PACKAGE ' ELSE '' END, "
                 "[unique_name], "
                 "' TO ',"
                 "[grantee_name],"
@@ -9397,6 +9407,33 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                                 ") "
                         ") "
         "UNION ALL "
+                "SELECT "
+                        "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
+                        "CAST ([a].[grantee].[name] AS VARCHAR(255)) AS [grantee_name], " /* string -> varchar(255) */
+                        "[a].[object_type] AS [object_type], "
+                        "[p].[unique_name] AS [unique_name], "
+                        "[a].[auth_type] AS [auth_type], "
+                        "[a].[is_grantable] AS [is_grantable] "
+                "FROM "
+                        "[_db_auth] AS [a], [_db_package] AS [p] "
+                "WHERE "
+                        "[a].[object_of] = [p] "
+                        "AND [a].[object_type] = 6 "
+                        "AND MOD ([p].[flags], 2) = 0 " /* PKG_FLAGS_SYSTEM_GENERATED */
+                        "AND ( "
+                        "[a].[grantee].[name] = '%1$s' "
+                        "OR "
+                        "SET {[a].[grantee].[name]} SUBSETEQ ("
+                                "SELECT "
+                                        "SUM (SET {[t].[g].[name]}) "
+                                "FROM "
+                                        /* AU_USER_CLASS_NAME */
+                                        "[_db_user] AS [u], TABLE ([u].[groups]) AS [t] ([g]) "
+                                "WHERE "
+                                        "[u].[name] = '%1$s'"
+                                ") "
+                        ") "
+        "UNION ALL "
                 /* unique_name holds the name of the system object, so the outer query prints "ON <name>" */
                 "SELECT "
                         "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
@@ -9430,7 +9467,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
         "ORDER BY 1;";
   // *INDENT-ON*
 
-  const int buffer_size = 4096;	// length of query (2131) + identifier (255) * 6 + WHEN clauses (256) < 4096
+  const int buffer_size = 8192;	// length of query (2795) + identifier (255) * 8 + WHEN clauses (256) < 8192
   char buffer[buffer_size];
   memset (buffer, 0, buffer_size);
   char system_object_when_clauses[256];
@@ -9703,6 +9740,19 @@ pt_split_delete_stmt (PARSER_CONTEXT * parser, PT_NODE * delete_stmt)
 	  if (last_new_del_stmt != NULL)
 	    {
 	      last_new_del_stmt->info.delete_.hint = delete_stmt->info.delete_.hint;
+	      /* the table lists stay behind: an index skip scan hint that names tables must not reach the others */
+	      if (delete_stmt->info.delete_.index_ss_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS;
+		}
+	      if (delete_stmt->info.delete_.index_ss_asc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_ASC;
+		}
+	      if (delete_stmt->info.delete_.index_ss_desc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_DESC;
+		}
 	      last_new_del_stmt->flag.recompile = delete_stmt->flag.recompile;
 	      if ((last_new_del_stmt->info.delete_.hint & PT_HINT_LK_TIMEOUT)
 		  && delete_stmt->info.delete_.waitsecs_hint != NULL)
@@ -10706,61 +10756,6 @@ pt_check_grammar_charset_collation (PARSER_CONTEXT * parser, PT_NODE * charset_n
     }
 
   return NO_ERROR;
-}
-
-/*
- * pt_make_tuple_value_reference () - create a PT_TUPLE_VALUE node for a
- *				      SELECT list of a SELECT statement
- * return : new node or NULL
- * parser (in)	    : parser context
- * name (in)	    : name node
- * select_list (in) : select list of a query
- * cursor_p (in)    : cursor for the query
- */
-PT_NODE *
-pt_make_tuple_value_reference (PARSER_CONTEXT * parser, PT_NODE * name, PT_NODE * select_list, CURSOR_ID * cursor_p)
-{
-  int index = 0;
-  PT_NODE *node = NULL, *new_col = NULL, *last_node = NULL, *next = NULL;
-
-  assert_release (select_list != NULL);
-
-  for (node = select_list, index = 0; node != NULL; node = node->next, index++)
-    {
-      if (pt_check_path_eq (parser, node, name) == 0)
-	{
-	  /* found it, just make a tuple_value reference to it */
-	  next = name->next;
-	  name->next = NULL;
-	  name = pt_tuple_value (parser, name, cursor_p, index);
-	  name->next = next;
-	  return name;
-	}
-      last_node = node;
-    }
-
-  next = name->next;
-  name->next = NULL;
-
-  /* add it to the end of the select_list */
-  new_col = parser_copy_tree (parser, name);
-  if (new_col == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "allocate new node");
-      return NULL;
-    }
-  last_node->next = new_col;
-
-  /* change name to tuple value */
-  name = pt_tuple_value (parser, name, cursor_p, index);
-  if (name == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "allocate new node");
-      return NULL;
-    }
-  name->next = next;
-
-  return name;
 }
 
 /*
@@ -12090,6 +12085,35 @@ pt_recompile_for_limit_optimizations (PARSER_CONTEXT * parser, PT_NODE * stateme
     }
 
   return false;
+}
+
+/*
+ * pt_is_limit_unseen () - whether the LIMIT or ORDERBY_NUM () bound of a query is a host variable whose value this
+ *			   compilation does not have, as at the prepare of a driver
+ * return : true/false
+ * parser (in) : parser context
+ * statement (in) : statement
+ */
+bool
+pt_is_limit_unseen (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  DB_VALUE limit_val;
+  bool unseen;
+
+  if (parser->flag.set_host_var || parser->host_var_count == 0)
+    {
+      return false;
+    }
+
+  /* a host variable without a value reads as NULL (pt_get_query_limit_from_limit ()); so does LIMIT NULL, for which
+   * the check of the first execution gives the answer the prepare would */
+  if (pt_get_query_limit_value (parser, statement, &limit_val, true) != NO_ERROR)
+    {
+      return false;
+    }
+  unseen = DB_IS_NULL (&limit_val);
+  pr_clear_value (&limit_val);
+  return unseen;
 }
 
 /*
@@ -17960,7 +17984,7 @@ pt_trigger_text_qualify_function (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO 
     {
       return;
     }
-  if (!jsp_is_exist_stored_procedure (name))
+  if (!jsp_is_existing_stored_procedure (name))
     {
       /* a lookup that failed leaves its error and does not tell the function is not a stored one */
       if (er_errid () != NO_ERROR)
@@ -18231,7 +18255,7 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       name = node->info.method_call.method_name;
       if (info->resolved && name != NULL && name->node_type == PT_NAME && name->info.name.original != NULL
 	  && strchr (name->info.name.original, '.') == NULL
-	  && (jsp_is_exist_stored_procedure (name->info.name.original) || er_errid () != NO_ERROR))
+	  && (jsp_is_existing_stored_procedure (name->info.name.original) || er_errid () != NO_ERROR))
 	{
 	  info->list.failed = true;
 	}
