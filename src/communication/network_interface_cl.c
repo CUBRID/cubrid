@@ -144,7 +144,6 @@ static THREAD_ENTRY *enter_server (void);
 static void exit_server_no_thread_entry (void);
 static void exit_server (const THREAD_ENTRY & thread_ref);
 #endif // SERVER_MODE
-static int is_top_level_class (MOBJ mobj);
 
 #if defined (SA_MODE)
 //
@@ -4996,7 +4995,10 @@ csession_get_last_insert_id (DB_VALUE * value, bool update_last_insert_id)
       goto cleanup;
     }
 
-  or_unpack_value (data_reply, value);
+  if (or_unpack_value (data_reply, value) == NULL)
+    {
+      req_error = er_errid ();
+    }
 
 cleanup:
   if (data_reply != NULL)
@@ -5835,7 +5837,10 @@ csession_get_variable (DB_VALUE * name, DB_VALUE * value)
       goto cleanup;
     }
 
-  or_unpack_db_value (reply, value);
+  if (or_unpack_db_value (reply, value) == NULL)
+    {
+      err = er_errid ();
+    }
 
 cleanup:
   if (request != NULL)
@@ -6071,7 +6076,7 @@ stats_get_statistics_from_server (OID * classoid, unsigned int timestamp, int *l
   char *ptr;
   OR_ALIGNED_BUF (OR_OID_SIZE + OR_INT_SIZE) a_request;
   char *request;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply;
 
   assert (stats_buffer != NULL);
@@ -6088,19 +6093,25 @@ stats_get_statistics_from_server (OID * classoid, unsigned int timestamp, int *l
 			 OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &area, length_ptr);
   if (!req_error)
     {
-      or_unpack_int (reply, length_ptr);
+      ptr = or_unpack_int (reply, length_ptr);
+      or_unpack_int (ptr, &req_error);
       *stats_buffer = area;
     }
 
   return req_error;
 #else /* CS_MODE */
+  int error = NO_ERROR;
   THREAD_ENTRY *thread_p = enter_server ();
 
   *stats_buffer = xstats_get_statistics_from_server (thread_p, classoid, timestamp, length_ptr);
+  if (*stats_buffer == NULL && *length_ptr < 0)
+    {
+      error = (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+    }
 
   exit_server (*thread_p);
 
-  return NO_ERROR;
+  return error;
 #endif /* !CS_MODE */
 }
 
@@ -6147,17 +6158,21 @@ histogram_build_by_reservoir_request (OID * class_oid, int attr_id, int attr_typ
  *   Sends all columns in one request; the server reads the heap once and returns one blob
  *   per column. Output arrays (sized attr_cnt) are filled by the caller's storage.
  *
- *   reply variable-data layout: total_rows / pages_seen / pages_kept (int64), attr_cnt NDV
- *   (int64), attr_cnt doubles (null_frequency), then attr_cnt ints (blob_length), then the
+ *   reply variable-data layout: total_rows / pages_seen / pages_kept / part_cnt (int64), attr_cnt
+ *   NDV (int64), STATS_PARTITION_NDV_SIZE (attr_cnt) values for each partition (int64), attr_cnt
+ *   doubles (null_frequency), part_cnt class OIDs, then attr_cnt ints (blob_length), then the
  *   blobs concatenated in column order. out_pages_seen / out_pages_kept (may be NULL) report
  *   the realized scan coverage: kept == seen means a full scan, kept < seen page sampling.
+ *   out_parts (may be NULL) receives the values of the partitions; the caller frees it with
+ *   stats_free_partition_ndv ().
  */
 int
 histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const int *attr_ids,
 					    const int *attr_types, const int *attr_unique, int max_buckets,
 					    int sample_size, int with_fullscan, UINT64 sample_seed,
 					    double *null_frequency, char **blob, int *blob_length, INT64 * out_ndv,
-					    INT64 * out_total_rows, INT64 * out_pages_seen, INT64 * out_pages_kept)
+					    INT64 * out_total_rows, INT64 * out_pages_seen, INT64 * out_pages_kept,
+					    CLASS_ATTR_NDV * out_parts)
 {
   int i;
 
@@ -6222,10 +6237,11 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
     {
       char *ap = area;
       INT64 tr = 0;
+      INT64 part_cnt = 0, value_cnt = 0;
       ptr = or_unpack_int (reply, &data_len);
       ptr = or_unpack_int (ptr, &status);
 
-      if (area_size < 3 * OR_INT64_SIZE + attr_cnt * (OR_INT64_SIZE + OR_DOUBLE_SIZE + OR_INT_SIZE))
+      if (area_size < 4 * OR_INT64_SIZE + attr_cnt * (OR_INT64_SIZE + OR_DOUBLE_SIZE + OR_INT_SIZE))
 	{
 	  /* truncated reply: unpacking the fixed part below would read past the buffer */
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
@@ -6248,17 +6264,54 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
 	    *out_pages_kept = pk;
 	  }
       }
+      ap = or_unpack_int64 (ap, &part_cnt);
+      value_cnt = part_cnt * STATS_PARTITION_NDV_SIZE ((INT64) attr_cnt);
+      if (part_cnt < 0
+	  || area_size < (4 + attr_cnt + value_cnt) * OR_INT64_SIZE + part_cnt * OR_OID_SIZE
+	  + attr_cnt * (OR_DOUBLE_SIZE + OR_INT_SIZE))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+	  free_and_init (area);
+	  return ER_NET_SERVER_DATA_RECEIVE;
+	}
+      if (part_cnt > 0 && out_parts != NULL)
+	{
+	  status = stats_alloc_partition_ndv (out_parts, (int) part_cnt, attr_cnt);
+	  if (status != NO_ERROR)
+	    {
+	      free_and_init (area);
+	      return status;
+	    }
+	}
       for (i = 0; i < attr_cnt; i++)
 	{
 	  INT64 nv = -1;
 	  ap = or_unpack_int64 (ap, &nv);
 	  out_ndv[i] = nv;
 	}
+      for (INT64 v = 0; v < value_cnt; v++)
+	{
+	  INT64 value = -1;
+	  ap = or_unpack_int64 (ap, &value);
+	  if (out_parts != NULL)
+	    {
+	      out_parts->part_ndv[v] = value;
+	    }
+	}
       for (i = 0; i < attr_cnt; i++)
 	{
 	  double nf = 0.0;
 	  ap = or_unpack_double (ap, &nf);
 	  null_frequency[i] = nf;
+	}
+      for (i = 0; i < (int) part_cnt; i++)
+	{
+	  OID part_oid;
+	  ap = or_unpack_oid (ap, &part_oid);
+	  if (out_parts != NULL)
+	    {
+	      out_parts->part_oids[i] = part_oid;
+	    }
 	}
       for (i = 0; i < attr_cnt; i++)
 	{
@@ -6326,7 +6379,7 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
 						  (const DB_TYPE *) attr_types, attr_unique, attr_cnt, max_buckets,
 						  sample_size, with_fullscan != 0, sample_seed, null_frequency,
 						  priv_blobs, blob_length, out_ndv, out_total_rows, out_pages_seen,
-						  out_pages_kept);
+						  out_pages_kept, out_parts);
   if (status == NO_ERROR)
     {
       for (i = 0; i < attr_cnt; i++)
@@ -6375,9 +6428,11 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
   /* provided_ndv (optional): per-column NDV already computed elsewhere (the histogram full scan).
    * When present the server reuses it and skips its own NDV scan; otherwise an empty placeholder
    * is sent and the server computes NDV itself. The wire format always carries attr_cnt+1 entries
-   * (a trailing sentinel), so populate that layout here. */
+   * (a trailing sentinel), so populate that layout here. What the scan counted in each partition of
+   * a partitioned class follows. */
   int provided_cnt = (provided_ndv != NULL && provided_ndv->attr_cnt > 0) ? provided_ndv->attr_cnt : 0;
   INT64 prov_rows = (provided_cnt > 0) ? provided_ndv->total_rows : 0;
+  int part_cnt = (provided_cnt > 0) ? provided_ndv->part_cnt : 0;
 #if defined(CS_MODE)
   int error = ER_NET_CLIENT_DATA_RECEIVE;
   int req_error;
@@ -6403,7 +6458,13 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
   class_attr_ndv.attr_ndv[provided_cnt].ndv = prov_rows;
   class_attr_ndv.total_rows = prov_rows;
 
-  request_size = OR_INT_SIZE + (sizeof (ATTR_NDV) * (class_attr_ndv.attr_cnt + 1)) + OR_INT_SIZE + OR_OID_SIZE;
+  request_size =
+    OR_INT_SIZE + (sizeof (ATTR_NDV) * (class_attr_ndv.attr_cnt + 1)) + OR_INT_SIZE + OR_OID_SIZE + OR_INT_SIZE;
+  if (part_cnt > 0)
+    {
+      request_size +=
+	part_cnt * OR_OID_SIZE + MAX_ALIGNMENT + part_cnt * STATS_PARTITION_NDV_SIZE (provided_cnt) * OR_INT64_SIZE;
+    }
   request = (char *) malloc (request_size);
   if (request == NULL)
     {
@@ -6422,6 +6483,15 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
     }
   ptr = or_pack_oid (ptr, WS_OID (classop));
   ptr = or_pack_int (ptr, with_fullscan);
+  ptr = or_pack_int (ptr, part_cnt);
+  for (int i = 0; i < part_cnt; i++)
+    {
+      ptr = or_pack_oid (ptr, &provided_ndv->part_oids[i]);
+    }
+  for (int i = 0; i < part_cnt * STATS_PARTITION_NDV_SIZE (provided_cnt); i++)
+    {
+      ptr = or_pack_int64 (ptr, provided_ndv->part_ndv[i]);
+    }
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -6464,6 +6534,13 @@ end:
   class_attr_ndv.attr_ndv[provided_cnt].id = -1;	/* trailing sentinel carries total_rows */
   class_attr_ndv.attr_ndv[provided_cnt].ndv = prov_rows;
   class_attr_ndv.total_rows = prov_rows;
+  if (part_cnt > 0)
+    {
+      /* only read there; they stay the caller's */
+      class_attr_ndv.part_cnt = part_cnt;
+      class_attr_ndv.part_oids = provided_ndv->part_oids;
+      class_attr_ndv.part_ndv = provided_ndv->part_ndv;
+    }
 
   thread_p = enter_server ();
   error = xstats_update_statistics (thread_p, WS_OID (classop), with_fullscan, &class_attr_ndv);
@@ -6479,17 +6556,141 @@ end:
 #endif /* !CS_MODE */
 }
 
-static int
-is_top_level_class (MOBJ mobj)
+/*
+ * stats_update_new_index_statistics - collect the statistics of the indexes that DDL made on a class
+ *
+ * return: NO_ERROR or error code
+ *
+ *   class_oid(in): the class, whose changed schema is flushed
+ */
+int
+stats_update_new_index_statistics (OID * class_oid)
 {
-  assert (mobj != NULL);
+#if defined(CS_MODE)
+  int error = ER_NET_CLIENT_DATA_RECEIVE;
+  int req_error;
+  OR_ALIGNED_BUF (OR_OID_SIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
 
-  SM_CLASS *class_ = (SM_CLASS *) mobj;
-  bool is_class = class_->class_type == SM_CLASS_CT;
-  bool is_root_partition_class = (class_->partition == NULL ||
-				  class_->partition->class_partition_type == DB_PARTITIONED_CLASS);
+  (void) or_pack_oid (request, class_oid);
 
-  return (is_class && is_root_partition_class);
+  req_error =
+    net_client_request (NET_SERVER_QST_UPDATE_NEW_INDEX_STATISTICS, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (!req_error)
+    {
+      or_unpack_errcode (reply, &error);
+    }
+
+  return error;
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+  int error = xstats_update_new_index_statistics (thread_p, class_oid);
+
+  exit_server (*thread_p);
+
+  return error;
+#endif /* !CS_MODE */
+}
+
+/*
+ * stats_get_top_level_classes () - the classes of UPDATE STATISTICS ON ALL CLASSES: every table, and not its partitions
+ *   return: list of the class MOPs, to free with locator_free_list_mops (), or NULL on error
+ *
+ * NOTE: _db_class is read under a snapshot, so a class that another transaction has dropped and not committed is still
+ *       in the list, and its turn waits for the end of that transaction. The heap of the root class has no versions: the
+ *       record of such a class is not there any more, and a DROP that is rolled back would leave the class with its old
+ *       statistics.
+ */
+static LIST_MOPS *
+stats_get_top_level_classes (void)
+{
+  const char *query = "SELECT [c].[class_of] FROM [" CT_CLASS_NAME "] [c] WHERE [c].[class_type] = 0 "
+    "AND ([c].[partition] IS NULL OR EXISTS (SELECT 1 FROM TABLE ([c].[partition]) AS [p] ([x]) "
+    "WHERE [p].[x].[pname] IS NULL))";
+  DB_QUERY_RESULT *result = NULL;
+  DB_QUERY_ERROR query_error;
+  DB_VALUE value;
+  LIST_MOPS *lmops = NULL;
+  int count, error, save;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  count = db_compile_and_execute_local (query, &result, &query_error);
+  if (count < 0)
+    {
+      goto end;
+    }
+
+  lmops = (LIST_MOPS *) malloc (sizeof (LIST_MOPS) + count * sizeof (MOP));
+  if (lmops == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LIST_MOPS) + count * sizeof (MOP));
+      goto end;
+    }
+  lmops->num = 0;
+
+  for (error = db_query_first_tuple (result); error == DB_CURSOR_SUCCESS && lmops->num < count;
+       error = db_query_next_tuple (result))
+    {
+      error = db_query_get_tuple_value (result, 0, &value);
+      if (error != NO_ERROR)
+	{
+	  break;
+	}
+      if (!DB_IS_NULL (&value))
+	{
+	  lmops->mops[lmops->num++] = db_get_object (&value);
+	}
+    }
+  if (error < 0)
+    {
+      locator_free_list_mops (lmops);
+      lmops = NULL;
+    }
+
+end:
+  if (result != NULL)
+    {
+      db_query_end (result);
+    }
+  AU_RESTORE (save);
+  return lmops;
+}
+
+/*
+ * stats_fetch_listed_class () - lock and fetch a class of stats_get_top_level_classes () at its turn
+ *   return: NO_ERROR or error code
+ *   classop(in):
+ *   is_dropped(out): the class was dropped after the list was taken: it has no statistics left to update, and the run
+ *                    goes on without it (CBRD-28234), the error cleared and returned for the progress. Any other
+ *                    failure (a lock timeout, for one) is the run's.
+ */
+static int
+stats_fetch_listed_class (MOP classop, bool * is_dropped)
+{
+  int error = NO_ERROR;
+
+  /* the MOP may not be known as a class yet: au_fetch_class_force () would fetch it as an instance first, under a lock
+   * that is stronger than a class needs */
+  if (locator_fetch_class (classop, DB_FETCH_READ) == NULL)
+    {
+      /* no error is set for a class that the workspace already knows as deleted */
+      error = er_errid ();
+      if (error == NO_ERROR)
+	{
+	  error = ER_FAILED;
+	}
+    }
+
+  *is_dropped = (error != NO_ERROR && WS_IS_DELETED (classop));
+  if (*is_dropped)
+    {
+      er_clear ();
+    }
+  return error;
 }
 
 /*
@@ -6568,7 +6769,7 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
   LIST_MOPS *lmops = NULL;
   int n_tables = 0, n_cols = 0;
 
-  lmops = locator_get_all_class_mops (DB_FETCH_READ, is_top_level_class);
+  lmops = stats_get_top_level_classes ();
   if (lmops == NULL)
     {
       return ER_FAILED;
@@ -6576,8 +6777,19 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
 
   for (int i = 0; i < lmops->num; i++)
     {
+      bool is_dropped;
+
       class_mop = lmops->mops[i];
-      if (locator_fetch_class (class_mop, DB_FETCH_READ) != NULL)
+      error = stats_fetch_listed_class (class_mop, &is_dropped);
+      if (is_dropped)
+	{
+	  error = NO_ERROR;
+	}
+      else if (error != NO_ERROR)
+	{
+	  break;
+	}
+      else
 	{
 	  INT64 class_start_msec = stats_progress_clock_msec ();
 
@@ -6634,11 +6846,10 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
   MOP class_mop = NULL;
   LIST_MOPS *lmops = NULL;
   PT_HISTOGRAM_INFO histogram_info;
-  DB_OBJECT *obj;
   int save;
   AU_SAVE_AND_DISABLE (save);
 
-  lmops = locator_get_all_class_mops (DB_FETCH_READ, is_top_level_class);
+  lmops = stats_get_top_level_classes ();
   if (lmops == NULL)
     {
       AU_RESTORE (save);
@@ -6668,21 +6879,17 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
       stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_STARTED, i + 1, lmops->num,
 				 class_start_msec, run_start_msec, NO_ERROR);
 
-      obj = db_find_class (sm_get_ch_name (class_mop));
-      if (obj == NULL)
+      bool is_dropped;
+
+      error = stats_fetch_listed_class (class_mop, &is_dropped);
+      if (error != NO_ERROR)
 	{
-	  assert (er_errid () != NO_ERROR);
-	  error = er_errid ();
 	  stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_FINISHED, i + 1,
 				     lmops->num, class_start_msec, run_start_msec, error);
-	  if (WS_IS_DELETED (class_mop))
+	  if (is_dropped)
 	    {
-	      /* another transaction dropped the class after the list was taken and before its turn: it has no
-	       * statistics left to update, so it is skipped as a NO HISTOGRAM class is, instead of failing the run
-	       * with the error of the lookup of its name (CBRD-28234). Any other failure stops the run as before. A
-	       * class of the skip list counts as excluded, or the warning below would call it not a top-level class. */
-	      er_clear ();
 	      error = NO_ERROR;
+	      /* a class of the skip list counts as excluded, or the warning below would call it not a top-level class */
 	      if (excluded)
 		{
 		  n_excluded++;
@@ -6697,7 +6904,7 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
       if (excluded)
 	{
 	  /* no histogram scan updates the statistics of this class */
-	  error = sm_update_statistics (obj, with_fullscan);
+	  error = sm_update_statistics (class_mop, with_fullscan);
 	}
       else
 	{
@@ -6709,14 +6916,15 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
 	  histogram_info.random_seed = random_seed;
 	  int hist_skipped = 0;
 
-	  error = update_or_drop_histogram_helper (NULL, obj, true /* quiet */ , &histogram_info, DO_HISTOGRAM_CREATE,
-						   &hist_skipped);
+	  error =
+	    update_or_drop_histogram_helper (NULL, class_mop, true /* quiet */ , &histogram_info, DO_HISTOGRAM_CREATE,
+					     &hist_skipped);
 	  n_hist_skipped += hist_skipped;
 	  if (error == ER_OBJ_INVALID_ARGUMENTS)
 	    {
 	      /* kept for parity with UPDATE STATISTICS ON <class>; the all-columns build does not return this today
 	       * (a class with no histogrammable column is handled inside the helper, which updates its statistics) */
-	      error = sm_update_statistics (obj, with_fullscan);
+	      error = sm_update_statistics (class_mop, with_fullscan);
 	    }
 	}
       stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_FINISHED, i + 1, lmops->num,
@@ -6735,7 +6943,7 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
 	}
 
       n_tables++;
-      for (DB_ATTRIBUTE * att = db_get_attributes_force (obj); att != NULL; att = db_attribute_next (att))
+      for (DB_ATTRIBUTE * att = db_get_attributes_force (class_mop); att != NULL; att = db_attribute_next (att))
 	{
 	  n_cols++;
 	}
@@ -6856,24 +7064,6 @@ btree_add_index (BTID * btid, TP_DOMAIN * key_type, OID * class_oid, int attr_id
 #endif /* !CS_MODE */
 }
 
-/* Whether the client requests the no-logging (no-redo) index build for subsequent
- * btree_load_index () calls. Set by loaddb when --no-logging-index is given; the request
- * flag is only an intent and the server makes the final decision by client type. */
-static bool btree_Load_no_logging_index = false;
-
-/*
- * btree_set_no_logging_index -
- *
- * return: nothing
- *
- *   no_logging_index(in): enable or disable the no-logging index build request
- */
-void
-btree_set_no_logging_index (bool no_logging_index)
-{
-  btree_Load_no_logging_index = no_logging_index;
-}
-
 /*
  * btree_load_index -
  *
@@ -6943,8 +7133,7 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
 		  + or_packed_string_length (fk_name, &fk_strlen)	/* fk_name */
 		  + index_info_size	/* filter predicate or function index stream size */
 		  + OR_INT_SIZE	/* Index status */
-		  + OR_INT_SIZE	/* Thread count */
-		  + OR_INT_SIZE /* no_logging_index */ );
+		  + OR_INT_SIZE /* Thread count */ );
 
   request = (char *) malloc (request_size);
   if (request == NULL)
@@ -7019,8 +7208,8 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
     }
 
   ptr = or_pack_int (ptr, index_status);	/* Index status. */
-  ptr = or_pack_int (ptr, ib_get_thread_count ());	// Thread count needed for parallel building
-  ptr = or_pack_int (ptr, btree_Load_no_logging_index ? 1 : 0);	/* no-logging index build requested */
+  // Thread count needed for parallel building
+  ptr = or_pack_int (ptr, ib_get_thread_count (index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS));
 
   req_error =
     net_client_request (NET_SERVER_BTREE_LOADINDEX, request, request_size, reply,
@@ -7094,7 +7283,7 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
 	xbtree_load_index (thread_p, btid, bt_name, key_type, class_oids, n_classes, n_attrs, attr_ids,
 			   attrs_prefix_length, hfids, unique_pk, not_null_flag, fk_refcls_oid, fk_refcls_pk_btid,
 			   fk_name, pred_stream, pred_stream_size, expr_stream, expr_stream_size, func_col_id,
-			   func_attr_index_start, false);
+			   func_attr_index_start, ib_get_thread_count (false));
     }
 
   if (btid == NULL)
@@ -7914,6 +8103,24 @@ qmgr_server_db_values (THREAD_ENTRY * thread_p, int dbval_cnt, const DB_VALUE * 
 }
 #endif /* !CS_MODE */
 
+#if defined(CS_MODE)
+/*
+ * qmgr_give_up_result () - the client found no memory for the list id of a result: free the page that came with it, end
+ *   the query and leave the id that the server gives to a failed one
+ */
+static void
+qmgr_give_up_result (char *page, QUERY_ID * query_idp)
+{
+  ASSERT_ERROR ();
+  free (page);
+  if (!tran_was_latest_query_ended ())
+    {
+      (void) qmgr_end_query (*query_idp);
+    }
+  *query_idp = 0;
+}
+#endif /* CS_MODE */
+
 /*
  * qmgr_execute_query - Send a SERVER_QM_EXECUTE request to the server
  *
@@ -8113,13 +8320,16 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 
 	  tran_set_latest_query_status (end_query_result, tran_state, should_conn_reset);
 
-	  /* check if dblink transaction is aborted */
-	  if (tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
+	  /* the statement went through but its commit did not (a DBLink participant failed, or the server had no memory
+	   * for the commit records), and the transaction is rolled back: its result does not stand */
+	  if (tran_state == TRAN_UNACTIVE_ABORTED || tran_state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
 	    {
 	      if (replydata_listid)
 		{
 		  free_and_init (replydata_listid);
 		}
+	      free (replydata_page);
+	      *query_idp = 0;
 
 	      return NULL;
 	    }
@@ -8129,14 +8339,14 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 	{
 	  /* unpack list file id of query result from the reply data */
 	  ptr = or_unpack_unbound_listid (replydata_listid, (void **) (&list_id));
-	  /* QFILE_LIST_ID shipped with last page */
-	  if (replydata_size_page)
+	  if (ptr == NULL)
 	    {
-	      list_id->last_pgptr = replydata_page;
+	      qmgr_give_up_result (replydata_page, query_idp);
 	    }
-	  else
+	  else if (replydata_size_page)
 	    {
-	      list_id->last_pgptr = NULL;
+	      /* QFILE_LIST_ID shipped with last page */
+	      list_id->last_pgptr = replydata_page;
 	    }
 	  free_and_init (replydata_listid);
 	}
@@ -8262,8 +8472,11 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
       if (replydata != NULL && size)
 	{
 	  ptr = or_unpack_unbound_listid (replydata, (void **) (&regu_result));
-	  regu_result->last_pgptr = NULL;
-	  if (page_size)
+	  if (ptr == NULL)
+	    {
+	      qmgr_give_up_result (page_ptr, query_idp);
+	    }
+	  else if (page_size)
 	    {
 	      regu_result->last_pgptr = page_ptr;
 	    }
@@ -10216,8 +10429,7 @@ btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
 
 	  /* an unpacked string may point into reply_data, which is freed below: keep a copy */
 	  db_make_null (&unpacked);
-	  (void) or_unpack_value (reply_data, &unpacked);
-	  error = pr_clone_value (&unpacked, key);
+	  error = or_unpack_value (reply_data, &unpacked) != NULL ? pr_clone_value (&unpacked, key) : er_errid ();
 	  pr_clear_value (&unpacked);
 	}
     }
@@ -10257,7 +10469,10 @@ btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
 
   if (buffer != NULL)
     {
-      (void) or_unpack_value (buffer, key);
+      if (or_unpack_value (buffer, key) == NULL)
+	{
+	  error = er_errid ();
+	}
       free (buffer);
     }
   return error;
@@ -10966,7 +11181,7 @@ logwr_get_log_pages (LOGWR_CONTEXT * ctx_ptr)
 	    }
 	  /* Write the server is dead at the log header */
 	  logwr_Gl.hdr.ha_server_state = HA_SERVER_STATE_DEAD;
-	  logwr_flush_header_page ();
+	  logwr_flush_header_page (true);
 	  ctx_ptr->shutdown = true;
 	}
       else if (error == ER_HA_LW_FAILED_GET_LOG_PAGE)
@@ -11787,6 +12002,54 @@ locator_upgrade_instances_domain (OID * class_oid, int attribute_id, bool check_
   THREAD_ENTRY *thread_p = enter_server ();
 
   error = xlocator_upgrade_instances_domain (thread_p, class_oid, attribute_id, check_only);
+
+  exit_server (*thread_p);
+  return error;
+#endif /* !CS_MODE */
+}
+
+/*
+ * locator_relocate_lobs () - put the LOBs of every row of a class that are in the column directories of another class
+ *			      into those of the class
+ * return : NO_ERROR if all OK, error status otherwise
+ * class_oid(in) : class whose rows are rewritten
+ *
+ * Note: Used on PROMOTE PARTITION (CBRD-27892)
+ */
+int
+locator_relocate_lobs (OID * class_oid)
+{
+#if defined(CS_MODE)
+  int error = ER_FAILED, req_error;
+  OR_ALIGNED_BUF (OR_OID_SIZE) a_request;
+  char *request, *reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+
+  request = OR_ALIGNED_BUF_START (a_request);
+  reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (class_oid == NULL || OID_ISNULL (class_oid))
+    {
+      return ER_QPROC_INVALID_PARAMETER;
+    }
+
+  (void) or_pack_oid (request, class_oid);
+
+  req_error =
+    net_client_request (NET_SERVER_LC_RELOCATE_LOBS, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (!req_error)
+    {
+      (void) or_unpack_int (reply, &error);
+    }
+
+  return error;
+#else /* CS_MODE */
+  int error = NO_ERROR;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xlocator_relocate_lobs (thread_p, class_oid);
 
   exit_server (*thread_p);
   return error;
@@ -12639,6 +12902,12 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 	if (data_reply_size > 0)
 	  {
 	    unpacker.unpack_all (result, out_args);
+	    if (unpacker.has_error ())
+	      {
+		pr_clear_value_vector (out_args);
+		free_and_init (data_reply);
+		return er_errid ();
+	      }
 	  }
       }
     else
@@ -12706,7 +12975,8 @@ error:
 	    err_msg.assign (er_msg ());
 	  }
 
-	if (req_error != ER_SM_INVALID_METHOD_ENV)	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	if (req_error != ER_SM_INVALID_METHOD_ENV	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	    && req_error != ER_OUT_OF_VIRTUAL_MEMORY)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	    req_error = ER_SP_EXECUTE_ERROR;
@@ -12727,6 +12997,11 @@ error:
     {
       db_make_null (&result);
       unpacker.unpack_all (result, out_args);
+      if (unpacker.has_error ())
+	{
+	  pr_clear_value_vector (out_args);
+	  req_error = er_errid ();
+	}
     }
   else
     {
@@ -12966,7 +13241,7 @@ flashback_get_loginfo (int trid, char *user, OID * classlist, int num_class, LOG
 }
 
 int
-plcsql_transfer_file (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COMPILE_RESPONSE & compile_response)
+plcsql_compile (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COMPILE_RESPONSE & compile_response)
 {
   int req_error = NO_ERROR;
 #if defined(CS_MODE)
@@ -12981,7 +13256,7 @@ plcsql_transfer_file (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COM
 
   OR_ALIGNED_BUF (3 * OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  req_error = net_client_request_method_callback (NET_SERVER_PLCSQL_TRANSFER_FILE, eb.get_ptr (),
+  req_error = net_client_request_method_callback (NET_SERVER_PLCSQL_COMPILE, eb.get_ptr (),
 						  (int) packer.get_current_size (),
 						  reply, OR_ALIGNED_BUF_SIZE (a_reply), &data_reply, &data_reply_size);
   if (req_error != NO_ERROR)
@@ -13358,6 +13633,7 @@ file_dump_file_list (FILE * outfp, bool invalid_only)
 
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
+  memset (reply, 0, OR_ALIGNED_BUF_SIZE (a_reply));
 
   (void) or_pack_int (request, (int) invalid_only);
 
@@ -14313,6 +14589,158 @@ internal_lob_read_from_release (INT64 handle)
 
   return NO_ERROR;
 #endif /* !CS_MODE */
+}
+
+/*
+ * internal_lob_read_values () - Read small internal LOB values whole, in one request and with no stream
+ *   return: error code of the request
+ *   count(in): 1 to INTERNAL_LOB_READ_MAX_COUNT
+ *   locators(in), locator_lens(in): the locator texts, without a NUL
+ *   contents(out): the bytes of the values given, one after the other; the caller frees it (free_and_init)
+ *   sizes(out): the bytes of each value, or -1 for one not given: the user may not read it, it is gone, it has more
+ *               than INTERNAL_LOB_NO_STREAM_MAX bytes, its table is locked, or the reply was full.
+ *               internal_lob_read_from_open () reads that one, or reports why it cannot.
+ */
+int
+internal_lob_read_values (int count, const char *const *locators, const int *locator_lens, char **contents, int *sizes)
+{
+  // *INDENT-OFF*
+  std::vector<const char *> texts;
+  std::vector<int> text_sizes;
+  std::vector<int> asked;
+  std::vector<int> given;
+  // *INDENT-ON*
+  int asked_count;
+  int err = NO_ERROR;
+
+  *contents = NULL;
+  if (count <= 0 || count > INTERNAL_LOB_READ_MAX_COUNT)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  for (int i = 0; i < count; i++)
+    {
+      sizes[i] = -1;
+      err = internal_lob_locator_check_access (locators[i], locator_lens[i]);
+      if (err == NO_ERROR)
+	{
+	  texts.push_back (locators[i]);
+	  text_sizes.push_back (locator_lens[i]);
+	  asked.push_back (i);
+	}
+      else if (err == ER_LK_UNILATERALLY_ABORTED || ER_IS_SERVER_DOWN_ERROR (err))
+	{
+	  return err;
+	}
+      else
+	{
+	  er_clear ();
+	}
+    }
+  asked_count = (int) asked.size ();
+  if (asked_count == 0)
+    {
+      return NO_ERROR;
+    }
+  given.assign (asked_count, -1);
+
+#if defined (CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *request;
+  char *ptr;
+  char *data = NULL;
+  int data_size = 0;
+  int contents_size = 0;
+  int request_size = (asked_count + 1) * OR_INT_SIZE;
+  int req_error;
+
+  for (int i = 0; i < asked_count; i++)
+    {
+      request_size += text_sizes[i];
+    }
+  request = (char *) malloc ((size_t) request_size);
+  if (request == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) request_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  ptr = or_pack_int (request, asked_count);
+  for (int i = 0; i < asked_count; i++)
+    {
+      ptr = or_pack_int (ptr, text_sizes[i]);
+    }
+  for (int i = 0; i < asked_count; i++)
+    {
+      memcpy (ptr, texts[i], (size_t) text_sizes[i]);
+      ptr += text_sizes[i];
+    }
+
+  req_error = net_client_request2 (NET_SERVER_INTERNAL_LOB_READ, request, request_size, reply,
+				   OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &data, &data_size);
+  free_and_init (request);
+  err = ER_FAILED;
+  if (!req_error)
+    {
+      (void) or_unpack_int (reply + OR_INT_SIZE, &err);
+    }
+  err = stream_request_error (req_error, err);
+  if (err == NO_ERROR)
+    {
+      if (data != NULL && data_size >= asked_count * OR_INT_SIZE)
+	{
+	  ptr = data;
+	  for (int i = 0; i < asked_count; i++)
+	    {
+	      ptr = or_unpack_int (ptr, &given[i]);
+	      contents_size += MAX (given[i], 0);
+	    }
+	}
+      if (data == NULL || contents_size != data_size - asked_count * OR_INT_SIZE)
+	{
+	  err = ER_NET_DATA_TRUNCATED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	}
+    }
+  if (err != NO_ERROR)
+    {
+      if (data != NULL)
+	{
+	  free_and_init (data);
+	}
+      return err;
+    }
+  memmove (data, data + asked_count * OR_INT_SIZE, (size_t) contents_size);
+  *contents = data;
+#else /* CS_MODE */
+  int contents_size = internal_lob_read_small_values_bytes (asked_count, texts.data (), text_sizes.data ());
+  char *data = (char *) malloc (MAX (contents_size, 1));
+  THREAD_ENTRY *thread_p;
+
+  if (data == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) MAX (contents_size, 1));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  thread_p = enter_server ();
+  err = internal_lob_read_small_values (thread_p, asked_count, texts.data (), text_sizes.data (), data, contents_size,
+					given.data ());
+  exit_server (*thread_p);
+  if (err != NO_ERROR)
+    {
+      free_and_init (data);
+      return err;
+    }
+  *contents = data;
+#endif /* !CS_MODE */
+
+  for (int i = 0; i < asked_count; i++)
+    {
+      sizes[asked[i]] = given[i];
+    }
+  return NO_ERROR;
 }
 
 #if !defined(NDEBUG)

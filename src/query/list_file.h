@@ -233,6 +233,9 @@ QFILE_LIST_CACHE_ENTRY *qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, 
 void qfile_end_use_of_list_cache_holders (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_HOLDER ** holders);
 QFILE_LIST_CACHE_ENTRY *qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * params,
 						       const QFILE_LIST_ID * list_id, XASL_CACHE_ENTRY * xasl);
+bool qfile_record_list_cache_changes (THREAD_ENTRY * thread_p, MVCCID mvccid, const OID * class_oids, int n_class_oids);
+bool qfile_is_list_cache_store_refused (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
+					const DB_VALUE_ARRAY * params);
 int qcache_get_new_ht_no (THREAD_ENTRY * thread_p);
 void qcache_free_ht_no (THREAD_ENTRY * thread_p, int ht_no);
 
@@ -261,6 +264,7 @@ extern QFILE_LIST_ID *qfile_combine_two_list (THREAD_ENTRY * thread_p, QFILE_LIS
 					      QFILE_LIST_ID * rhs_file, int flag);
 extern int qfile_append_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * base_list_id, QFILE_LIST_ID * append_list_id);
 extern int qfile_connect_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * base_list_id, QFILE_LIST_ID * append_list_id);
+extern int qfile_make_deferred_file (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, int flag);
 extern int qfile_truncate_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id);
 extern int qfile_copy_tuple_descr_to_tuple (THREAD_ENTRY * thread_p, const QFILE_TUPLE_VALUE_TYPE_LIST * type_list,
 					    QFILE_TUPLE_DESCRIPTOR * tpl_descr, QFILE_TUPLE_RECORD * tplrec);

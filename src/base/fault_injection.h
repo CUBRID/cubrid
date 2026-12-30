@@ -65,11 +65,19 @@ typedef enum
   FI_TEST_DISK_MANAGER_VOLUME_ADD = 100000,
   FI_TEST_DISK_MANAGER_VOLUME_EXPAND = 100001,
   FI_TEST_DISK_MANAGER_VOLHEADER_HOLD = 100002,	/* keep the volume header latched, to make contention observable */
+  FI_TEST_DISK_MANAGER_VOLUME_ADD_EXIT_BEFORE_COMMIT = 100006,	/* exit after boot_Db_parm counts a new permanent volume,
+								 * before the addition commits */
 
   /* FILE IO (100100 ~ 100199) */
   FI_TEST_FILE_IO_FORMAT = 100100,
   FI_TEST_FILE_IO_WRITE_PARTS1 = 100101,
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
+  FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL = 100103,	/* fail the allocation of the last backup read task */
+  FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL = 100104,	/* fail the backup of the keys file after its header */
+
+  /* PAGE BUFFER (100200 ~ 100299) */
+  FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
+						 * it took the page's oldest unflushed LSA and before it writes */
 
   /* FILE MANAGER */
   FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER = 200000,	/* unused */
@@ -80,14 +88,12 @@ typedef enum
   FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD = 200004,	/* hold a deallocation that wrote a new partial table
 								 * page over the merged table page it had deallocated,
 								 * its log flushed */
+  FI_TEST_FILE_MANAGER_TRACKER_ITEM_BAD_ALLOC = 200005,	/* throw std::bad_alloc where a file tracker walk adds an
+							 * item to its sets, the tracker pages latched */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
   FI_TEST_BTREE_MANAGER_PAGE_DEALLOC_FAIL = 300001,
-  FI_TEST_BTREE_LOAD_NO_LOGGING_HOLD = 300002,	/* hold a registered no-logging index build before it writes pages */
-  FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD = 300003,	/* leave a page of a no-logging index build dirty, and
-								 * hold the write of it that a checkpoint starts before
-								 * the gate of the build */
   FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL = 300004,	/* fail the first key insert of each online index load task */
   FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD = 300005,	/* (FI_INSERTED only) hold an online index build before it
 							 * promotes its class lock, until another transaction writes
@@ -101,6 +107,10 @@ typedef enum
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP = 500001,
   FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD = 500002,	/* hold a checkpoint after its start LSA is fixed */
+  FI_TEST_LOG_2PC_PREPARE_HOLD = 500003,	/* hold an XA prepare between its LOG_2PC_PREPARE append and flush */
+  FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD = 500004,	/* hold a rollback of a prepared XA branch before its undo */
+  FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID = 500006,	/* (FI_INSERTED only) copylogdb starts every archive with the
+							 * current page id of its background archive file NULL */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */
@@ -126,10 +136,10 @@ typedef enum
   /* VACUUM */
   FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT = 800000,	/* vacuum's wait for a busy heap header fails at once as a latch
 							 * timeout; arg is the header VPID */
-  FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK = 800001,	/* (FI_INSERTED only) vacuum_boot fails the boot before the
-							 * master has run. If the log header caches a block, it first
-							 * appends empty records until the block goes to the block
-							 * buffer */
+  FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK = 800001,	/* (FI_INSERTED only) vacuum_boot fails the boot of a server
+							 * or a stand-alone process before vacuum has run. If the log
+							 * header caches a block, it first appends empty records
+							 * until the block goes to the block buffer */
   FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL = 800002,	/* vacuum fails to log the OOS reclaim intent of a removed row as
 							 * out of memory, once per thread entry */
 
@@ -148,6 +158,17 @@ typedef enum
 							 * the code is listed and for every caller: vacuum's
 							 * notification consumer defers its block, and a reclaim
 							 * postpone stops the server */
+
+  /* PAGE BUFFER */
+  FI_TEST_PAGE_BUFFER_SIMPLE_FIX_TRYLOCK_FAIL = 1100000,	/* (FI_INSERTED, SERVER_MODE) every pgbuf_simple_fix ()
+								 * that finds the page treats it as if the BCB mutex
+								 * trylock of the search failed, while the code is
+								 * listed */
+
+  /* MASTER */
+  FI_TEST_MASTER_MONITOR_UNREGISTER_JOB_HOLD = 1200000,	/* (FI_INSERTED only) the server monitor thread of cub_master
+							 * holds an UNREGISTER_SERVER job until the main thread stops
+							 * the monitor thread */
 
   /* etc .... */
 

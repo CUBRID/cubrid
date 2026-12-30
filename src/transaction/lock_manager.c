@@ -700,6 +700,7 @@ static int lock_initialize_tran_lock_table (void);
 static int lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index);
 static int lock_initialize_object_lock_structures (void);
 static int lock_initialize_deadlock_detection (void);
+static void lock_move_tran_lock_slot (LK_TRAN_LOCK * dest, LK_TRAN_LOCK * src, int tran_index);
 static int lock_expand_tran_lock_slots (int total_indices);
 static int lock_expand_twfg_node (int total_indices);
 static int lock_remove_resource (THREAD_ENTRY * thread_p, LK_RES * res_ptr);
@@ -718,6 +719,11 @@ static bool lock_force_timeout_expired_wait_transactions (void *thrd_entry);
 static bool lock_is_local_deadlock_detection_interval_up (void);
 static void lock_detect_local_deadlock (THREAD_ENTRY * thread_p);
 static LK_ENTRY *lock_add_non2pl_lock (THREAD_ENTRY * thread_p, LK_RES * res_ptr, int tran_index, LOCK lock);
+static void lock_link_holder_after (LK_RES * res_ptr, LK_ENTRY * prev, LK_ENTRY * entry_ptr);
+static void lock_unlink_holder (LK_RES * res_ptr, LK_ENTRY * entry_ptr);
+static bool lock_is_linked_holder (const LK_RES * res_ptr, const LK_ENTRY * entry_ptr);
+static bool lock_is_weak_mode (LOCK mode);
+static LOCK lock_fold_holder_modes (const LK_RES * res_ptr, LOCK stop_mode);
 static void lock_position_holder_entry (LK_RES * res_ptr, LK_ENTRY * entry_ptr);
 static const char *lock_res_desc_format (int msgnum);
 static bool lock_describe_resource (THREAD_ENTRY * thread_p, const LK_RES * res_ptr, const LK_WAIT_TARGET * target,
@@ -1055,7 +1061,7 @@ lock_alloc_resource (void)
   LK_RES *res_ptr = (LK_RES *) malloc (sizeof (LK_RES));
   if (res_ptr != NULL)
     {
-      pthread_mutex_init (&(res_ptr->res_mutex), NULL);
+      placement_new (res_ptr);
     }
   return res_ptr;
 }
@@ -1066,7 +1072,7 @@ lock_dealloc_resource (void *res)
   LK_RES *res_ptr = (LK_RES *) res;
   if (res_ptr != NULL)
     {
-      pthread_mutex_destroy (&res_ptr->res_mutex);
+      res_ptr->~lk_res ();
       free (res_ptr);
       return NO_ERROR;
     }
@@ -1225,6 +1231,7 @@ lock_initialize_entry (LK_ENTRY * entry_ptr)
   entry_ptr->next = NULL;
   entry_ptr->tran_next = NULL;
   entry_ptr->tran_prev = NULL;
+  entry_ptr->holder_prev = NULL;
   entry_ptr->class_entry = NULL;
   entry_ptr->ngranules = 0;
   entry_ptr->transient_count = 0;
@@ -1248,6 +1255,7 @@ lock_initialize_entry_as_granted (LK_ENTRY * entry_ptr, int tran_index, LK_RES *
   entry_ptr->next = NULL;
   entry_ptr->tran_next = NULL;
   entry_ptr->tran_prev = NULL;
+  entry_ptr->holder_prev = NULL;
   entry_ptr->class_entry = NULL;
   entry_ptr->ngranules = 0;
   entry_ptr->transient_count = 0;
@@ -1272,6 +1280,7 @@ lock_initialize_entry_as_blocked (LK_ENTRY * entry_ptr, THREAD_ENTRY * thread_p,
   entry_ptr->next = NULL;
   entry_ptr->tran_next = NULL;
   entry_ptr->tran_prev = NULL;
+  entry_ptr->holder_prev = NULL;
   entry_ptr->class_entry = NULL;
   entry_ptr->ngranules = 0;
   entry_ptr->transient_count = 0;
@@ -1295,6 +1304,7 @@ lock_initialize_entry_as_non2pl (LK_ENTRY * entry_ptr, int tran_index, LK_RES * 
   entry_ptr->next = NULL;
   entry_ptr->tran_next = NULL;
   entry_ptr->tran_prev = NULL;
+  entry_ptr->holder_prev = NULL;
   entry_ptr->class_entry = NULL;
   entry_ptr->ngranules = 0;
   entry_ptr->transient_count = 0;
@@ -1477,23 +1487,48 @@ lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
 
 #if defined(SERVER_MODE)
 /*
- * lock_expand_tran_lock_slots - Grow the transaction lock hold table in place
+ * lock_move_tran_lock_slot - Move the transaction lock hold entry of one transaction index to a grown table
+ *
+ * return: nothing
+ *
+ *   dest(out): its slot in the grown table, not initialized yet
+ *   src(in/out): its slot in the old table, only to be freed afterwards
+ *   tran_index(in): its transaction index
+ *
+ * Note: The plain members move, with the entry pool and the lists they own. A mutex and a lock_group cannot be moved,
+ *     so dest gets new ones. Nothing is lost: nobody holds or waits for a mutex, and no parallel section is open.
+ */
+static void
+lock_move_tran_lock_slot (LK_TRAN_LOCK * dest, LK_TRAN_LOCK * src, int tran_index)
+{
+  static_assert (offsetof (LK_TRAN_LOCK, group) + sizeof (src->group) == sizeof (LK_TRAN_LOCK),
+		 "group must stay the last member: the members before it are copied as bytes");
+
+  assert (!src->group.is_gated ());
+
+  memcpy ((void *) dest, src, offsetof (LK_TRAN_LOCK, group));
+  pthread_mutex_init (&dest->hold_mutex, NULL);
+  pthread_mutex_init (&dest->non2pl_mutex, NULL);
+  placement_new (&dest->group, tran_index);
+
+  pthread_mutex_destroy (&src->hold_mutex);
+  pthread_mutex_destroy (&src->non2pl_mutex);
+  (&src->group)->~lock_group ();
+}
+
+/*
+ * lock_expand_tran_lock_slots - Grow the transaction lock hold table
  *
  * return: error code
  *
  *   total_indices(in): new number of transaction indices
  *
- * Note: Growing in place moves the existing slots. Two things make that safe, and
+ * Note: Growing moves the existing slots. Two things make that safe, and
  *     both are properties of recovery: the expanding thread is the lock manager's
  *     only user, so no mutex in this table is held and none is waited on, and
  *     LK_ENTRY names its owner by tran_index rather than by a pointer into the
  *     table, so the hold lists lock_reacquire_crash_locks() has already rebuilt
  *     for the in-doubt 2PC branches still reach their slot.
- *
- *     Moving an initialized mutex is not portable - the Windows pthread_mutex_t
- *     carries a pointer to itself. qmgr_allocate_tran_entries() reallocs its own
- *     mutex-bearing table on this same notification path, so that limit belongs to
- *     the path rather than to this call.
  *
  *     The loop resumes from tran_lock_table_initialized_count and a slot is
  *     counted only once complete, so a call after a partial failure does not lay
@@ -1506,13 +1541,19 @@ lock_expand_tran_lock_slots (int total_indices)
   int i;			/* loop variable */
   int error_code;
 
-  new_table = (LK_TRAN_LOCK *) realloc (lk_Gl.tran_lock_table, SIZEOF_LK_TRAN_LOCK * total_indices);
+  new_table = (LK_TRAN_LOCK *) malloc (SIZEOF_LK_TRAN_LOCK * total_indices);
   if (new_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      (size_t) (SIZEOF_LK_TRAN_LOCK * total_indices));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+
+  for (i = 0; i < lk_Gl.init_state.tran_lock_table_initialized_count; i++)
+    {
+      lock_move_tran_lock_slot (&new_table[i], &lk_Gl.tran_lock_table[i], i);
+    }
+  free_and_init (lk_Gl.tran_lock_table);
   lk_Gl.tran_lock_table = new_table;
 
   for (i = lk_Gl.init_state.tran_lock_table_initialized_count; i < total_indices; i++)
@@ -2332,6 +2373,123 @@ lock_add_non2pl_lock (THREAD_ENTRY * thread_p, LK_RES * res_ptr, int tran_index,
 
 #if defined(SERVER_MODE)
 /*
+ * lock_link_holder_after - Put an entry into the holder list of its resource
+ *
+ *   res_ptr(in/out): lock resource; the caller holds its mutex
+ *   prev(in): the holder to put the entry after, NULL for the head of the list
+ *   entry_ptr(in/out): an entry that is on no list
+ */
+static void
+lock_link_holder_after (LK_RES * res_ptr, LK_ENTRY * prev, LK_ENTRY * entry_ptr)
+{
+  LK_ENTRY *next = (prev == NULL) ? res_ptr->holder : prev->next;
+
+  entry_ptr->holder_prev = prev;
+  entry_ptr->next = next;
+  if (next != NULL)
+    {
+      next->holder_prev = entry_ptr;
+    }
+  if (prev == NULL)
+    {
+      res_ptr->holder = entry_ptr;
+    }
+  else
+    {
+      prev->next = entry_ptr;
+    }
+}
+
+/*
+ * lock_unlink_holder - Take an entry out of the holder list of its resource
+ *
+ *   res_ptr(in/out): lock resource; the caller holds its mutex
+ *   entry_ptr(in/out): a holder of the resource
+ */
+static void
+lock_unlink_holder (LK_RES * res_ptr, LK_ENTRY * entry_ptr)
+{
+  assert (lock_is_linked_holder (res_ptr, entry_ptr));
+
+  if (entry_ptr->holder_prev == NULL)
+    {
+      res_ptr->holder = entry_ptr->next;
+    }
+  else
+    {
+      entry_ptr->holder_prev->next = entry_ptr->next;
+    }
+  if (entry_ptr->next != NULL)
+    {
+      entry_ptr->next->holder_prev = entry_ptr->holder_prev;
+    }
+  entry_ptr->holder_prev = NULL;
+  entry_ptr->next = NULL;
+}
+
+/*
+ * lock_is_linked_holder - Is the entry on the holder list of the resource?
+ *
+ * return: true if the list leads to the entry
+ *
+ *   res_ptr(in): lock resource; the caller holds its mutex
+ *   entry_ptr(in): lock entry
+ *
+ * Note: a waiter, and an entry that has left the list, has no holder_prev and is not the head.
+ */
+static bool
+lock_is_linked_holder (const LK_RES * res_ptr, const LK_ENTRY * entry_ptr)
+{
+  if (entry_ptr->holder_prev != NULL)
+    {
+      return entry_ptr->holder_prev->next == entry_ptr;
+    }
+  return res_ptr->holder == entry_ptr;
+}
+
+/*
+ * lock_is_weak_mode - Is it a mode that a query or a DML takes on a class?
+ *
+ * Note: SCH_S, IS and IX are compatible with one another, and joining any of them gives the strongest one, in any
+ *       order. A total mode is weak only if every mode in it is. With BU among the modes the order of lock_conv ()
+ *       matters, but the total is not weak then.
+ */
+static bool
+lock_is_weak_mode (LOCK mode)
+{
+  return mode == SCH_S_LOCK || mode == IS_LOCK || mode == IX_LOCK;
+}
+
+/*
+ * lock_fold_holder_modes - Total mode of the holders, their blocked modes included
+ *
+ * return: total mode
+ *
+ *   res_ptr(in): lock resource; the caller holds its mutex
+ *   stop_mode(in): a mode the total cannot exceed: the walk ends when it gets there. NULL_LOCK to walk the whole list
+ */
+static LOCK
+lock_fold_holder_modes (const LK_RES * res_ptr, LOCK stop_mode)
+{
+  LOCK mode = NULL_LOCK;
+
+  for (const LK_ENTRY * i = res_ptr->holder; i != NULL; i = i->next)
+    {
+      assert (i->granted_mode >= NULL_LOCK && mode >= NULL_LOCK);
+      mode = lock_conv (i->granted_mode, mode);
+
+      assert (i->blocked_mode >= NULL_LOCK && mode >= NULL_LOCK);
+      mode = lock_conv (i->blocked_mode, mode);
+
+      if (stop_mode != NULL_LOCK && mode == stop_mode)
+	{
+	  break;
+	}
+    }
+  return mode;
+}
+
+/*
  * lock_position_holder_entry - Position given lock entry in the lock
  *                                holder list of given lock resource
  *
@@ -2429,16 +2587,7 @@ lock_position_holder_entry (LK_RES * res_ptr, LK_ENTRY * entry_ptr)
     }
 
   /* insert the given lock entry into the found position */
-  if (prev == NULL)
-    {
-      entry_ptr->next = res_ptr->holder;
-      res_ptr->holder = entry_ptr;
-    }
-  else
-    {
-      entry_ptr->next = prev->next;
-      prev->next = entry_ptr;
-    }
+  lock_link_holder_after (res_ptr, prev, entry_ptr);
 }
 #endif /* SERVER_MODE */
 
@@ -3469,7 +3618,7 @@ lock_wakeup_deadlock_victim_aborted (int tran_index)
  * return:
  *
  *   res_ptr(in): This function grants blocked holders whose blocked lock mode is
- *     compatible with all the granted lock mode of non-blocked holders.
+ *     compatible with the granted lock mode of every other holder.
  */
 static void
 lock_grant_blocked_holder (THREAD_ENTRY * thread_p, LK_RES * res_ptr)
@@ -3485,12 +3634,16 @@ lock_grant_blocked_holder (THREAD_ENTRY * thread_p, LK_RES * res_ptr)
   holder = res_ptr->holder;
   while (holder != NULL && holder->blocked_mode != NULL_LOCK)
     {
-      /* there are some blocked holders */
+      /* there are some blocked holders. One before this entry was passed over below: its wait has ended without a grant,
+       * but it still has its granted mode. */
       mode = NULL_LOCK;
-      for (h = holder->next; h != NULL; h = h->next)
+      for (h = res_ptr->holder; h != NULL; h = h->next)
 	{
-	  assert (h->granted_mode >= NULL_LOCK && mode >= NULL_LOCK);
-	  mode = lock_conv (h->granted_mode, mode);
+	  if (h != holder)
+	    {
+	      assert (h->granted_mode >= NULL_LOCK && mode >= NULL_LOCK);
+	      mode = lock_conv (h->granted_mode, mode);
+	    }
 	}
 
       assert (holder->blocked_mode >= NULL_LOCK);
@@ -3521,18 +3674,8 @@ lock_grant_blocked_holder (THREAD_ENTRY * thread_p, LK_RES * res_ptr)
 	    }
 	  if (prev != holder)
 	    {			/* reposition it */
-	      /* remove it */
-	      if (prev_holder == NULL)
-		{
-		  res_ptr->holder = holder->next;
-		}
-	      else
-		{
-		  prev_holder->next = holder->next;
-		}
-	      /* insert it */
-	      holder->next = prev->next;
-	      prev->next = holder;
+	      lock_unlink_holder (res_ptr, holder);
+	      lock_link_holder_after (res_ptr, prev, holder);
 	    }
 
 	  /* change granted_mode and blocked_mode */
@@ -4591,7 +4734,7 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
   LK_RES *res_ptr;
   LK_ENTRY *entry_ptr = NULL;
   LK_ENTRY *wait_entry_ptr = NULL;
-  LK_ENTRY *prev, *curr, *i;
+  LK_ENTRY *prev, *i;
   bool lock_conversion = false;
   THREAD_ENTRY *thrd_entry;
   LOCK_COMPATIBILITY compat1, compat2;
@@ -4791,7 +4934,20 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	  /* the lockable object existed in the hash chain So, check whether I am a holder of the object. */
 
 	  /* find the lock entry of current transaction */
-	  entry_ptr = lock_find_my_holder_entry (res_ptr, tran_index);
+	  if ((search_key.type == LOCK_RESOURCE_CLASS || search_key.type == LOCK_RESOURCE_ROOT_CLASS)
+	      && tran_index > LOG_SYSTEM_TRAN_INDEX && !lk_Gl.tran_lock_table[tran_index].group.is_gated ())
+	    {
+	      /* lock_find_class_entry () has not found it, and the hold list of a transaction has all its class locks.
+	       * Only this thread adds to that list here, as one request at a time runs a transaction (logtb_exec_begin ()).
+	       * Not so for the system transaction, whose threads do not take turns, and in a parallel section, where an
+	       * entry can be granted to another thread after the look. */
+	      entry_ptr = NULL;
+	      assert (lock_find_my_holder_entry (res_ptr, tran_index) == NULL);
+	    }
+	  else
+	    {
+	      entry_ptr = lock_find_my_holder_entry (res_ptr, tran_index);
+	    }
 
 	  if (entry_ptr == NULL)
 	    {
@@ -5008,18 +5164,27 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	    }
 
 	  /* check the compatibility with other holders' granted mode */
-	  group_mode = NULL_LOCK;
-	  for (i = res_ptr->holder; i != NULL; i = i->next)
+	  if (lock_is_weak_mode (new_mode) && lock_is_weak_mode (res_ptr->total_holders_mode))
 	    {
-	      if (i != entry_ptr)
-		{
-		  assert (i->granted_mode >= NULL_LOCK && group_mode >= NULL_LOCK);
-		  group_mode = lock_conv (i->granted_mode, group_mode);
-		}
+	      /* no holder has a mode that conflicts with a weak one */
+	      compat1 = LOCK_COMPAT_YES;
+	      assert (lock_is_weak_mode (lock_fold_holder_modes (res_ptr, NULL_LOCK)));
 	    }
+	  else
+	    {
+	      group_mode = NULL_LOCK;
+	      for (i = res_ptr->holder; i != NULL; i = i->next)
+		{
+		  if (i != entry_ptr)
+		    {
+		      assert (i->granted_mode >= NULL_LOCK && group_mode >= NULL_LOCK);
+		      group_mode = lock_conv (i->granted_mode, group_mode);
+		    }
+		}
 
-	  assert (new_mode >= NULL_LOCK && group_mode >= NULL_LOCK);
-	  compat1 = lock_compat (new_mode, group_mode);
+	      assert (new_mode >= NULL_LOCK && group_mode >= NULL_LOCK);
+	      compat1 = lock_compat (new_mode, group_mode);
+	    }
 	  if (compat1 == LOCK_COMPAT_YES)
 	    {
 	      entry_ptr->granted_mode = new_mode;
@@ -5114,21 +5279,7 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	  assert (res_ptr->total_holders_mode != NA_LOCK);
 
 	  /* remove the lock entry from the holder list */
-	  prev = NULL;
-	  curr = res_ptr->holder;
-	  while ((curr != NULL) && (curr != entry_ptr))
-	    {
-	      prev = curr;
-	      curr = curr->next;
-	    }
-	  if (prev == NULL)
-	    {
-	      res_ptr->holder = entry_ptr->next;
-	    }
-	  else
-	    {
-	      prev->next = entry_ptr->next;
-	    }
+	  lock_unlink_holder (res_ptr, entry_ptr);
 
 	  /* position the lock entry in the holder list according to UPR */
 	  lock_position_holder_entry (res_ptr, entry_ptr);
@@ -5347,6 +5498,8 @@ lock_internal_unlock_entry (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, bool 
   LK_ENTRY *prev, *curr;
   LK_ENTRY *from_whom;
   LOCK mode;
+  LOCK left_mode;		/* the mode of a leaving holder in the total; NA_LOCK if it stays */
+  bool is_holder;
   int rv;
 
 #if defined(LK_DUMP)
@@ -5380,27 +5533,20 @@ lock_internal_unlock_entry (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, bool 
   res_ptr = entry_ptr->res_head;
   rv = pthread_mutex_lock (&res_ptr->res_mutex);
 
-  /* check if the transaction is in the holder list */
-  prev = NULL;
-  curr = res_ptr->holder;
-  while (curr != NULL)
-    {
-      if (curr->tran_index == tran_index)
-	{
-	  break;
-	}
-      prev = curr;
-      curr = curr->next;
-    }
+  /* check if the entry is in the holder list */
+  is_holder = lock_is_linked_holder (res_ptr, entry_ptr);
+  /* a waiter taken out here may leave another entry of the transaction among the holders: a deadlock victim lets the
+   * other requests of its transaction finish first (lock_suspend_internal ()) */
+  assert (!is_holder || lock_find_my_holder_entry (res_ptr, tran_index) == entry_ptr);
 
-  if (curr == NULL)
+  if (!is_holder)
     {
       /* the transaction is not in the holder list, check the waiter. */
       prev = NULL;
       curr = res_ptr->waiter;
       while (curr != NULL)
 	{
-	  if (curr->tran_index == tran_index)
+	  if (curr == entry_ptr)
 	    {
 	      break;
 	    }
@@ -5458,49 +5604,49 @@ lock_internal_unlock_entry (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, bool 
   /* The transaction is in the holder list. Consult the holder list. */
 
   /* remove the entry from the holder list */
-  if (prev == NULL)
-    {
-      res_ptr->holder = curr->next;
-    }
-  else
-    {
-      prev->next = curr->next;
-    }
+  lock_unlink_holder (res_ptr, entry_ptr);
+  left_mode = lock_conv (entry_ptr->blocked_mode, entry_ptr->granted_mode);
 
-  if (release_flag == false && curr->count > 0)
+  if (release_flag == false && entry_ptr->count > 0)
     {
       /* The current transaction was a blocked holder. lock timeout is called or it is selected as a deadlock victim */
-      curr->blocked_mode = NULL_LOCK;
+      entry_ptr->blocked_mode = NULL_LOCK;
+      left_mode = NA_LOCK;
       lock_position_holder_entry (res_ptr, entry_ptr);
     }
   else
     {
       /* remove the lock entry from the transaction lock hold list */
-      (void) lock_delete_from_tran_hold_list (curr, tran_index);
+      (void) lock_delete_from_tran_hold_list (entry_ptr, tran_index);
 
       /* to manage granules */
-      lock_decrement_class_granules (curr->class_entry);
+      lock_decrement_class_granules (entry_ptr->class_entry);
 
       /* If it's not the end of transaction, it's a non2pl lock */
       if (release_flag == false && move_to_non2pl == true)
 	{
-	  (void) lock_add_non2pl_lock (thread_p, res_ptr, tran_index, curr->granted_mode);
+	  (void) lock_add_non2pl_lock (thread_p, res_ptr, tran_index, entry_ptr->granted_mode);
 	}
       /* free the lock entry */
-      lock_free_entry (tran_index, t_entry, &lk_Gl.obj_free_entry_list, curr);
+      lock_free_entry (tran_index, t_entry, &lk_Gl.obj_free_entry_list, entry_ptr);
     }
 
   /* change total_holders_mode */
-  mode = NULL_LOCK;
-  for (i = res_ptr->holder; i != NULL; i = i->next)
+  if (res_ptr->holder == NULL)
     {
-      assert (i->granted_mode >= NULL_LOCK && mode >= NULL_LOCK);
-      mode = lock_conv (i->granted_mode, mode);
-
-      assert (i->blocked_mode >= NULL_LOCK && mode >= NULL_LOCK);
-      mode = lock_conv (i->blocked_mode, mode);
+      res_ptr->total_holders_mode = NULL_LOCK;
     }
-  res_ptr->total_holders_mode = mode;
+  else if (!lock_is_weak_mode (res_ptr->total_holders_mode))
+    {
+      res_ptr->total_holders_mode = lock_fold_holder_modes (res_ptr, NULL_LOCK);
+    }
+  else if (left_mode == NA_LOCK || left_mode == res_ptr->total_holders_mode)
+    {
+      /* the first holder left usually has the same mode */
+      res_ptr->total_holders_mode = lock_fold_holder_modes (res_ptr, res_ptr->total_holders_mode);
+    }
+  /* else: a weaker holder has left, and the one that makes the total is still here */
+  assert (res_ptr->total_holders_mode == lock_fold_holder_modes (res_ptr, NULL_LOCK));
 
   if (res_ptr->holder == NULL && res_ptr->waiter == NULL)
     {
@@ -5580,8 +5726,7 @@ static int
 lock_internal_demote_class_lock (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, LOCK to_be_lock, LOCK * ex_lock)
 {
   LK_RES *res_ptr;		/* lock resource entry pointer */
-  LK_ENTRY *holder, *h;		/* lock entry pointer */
-  LOCK total_mode;
+  LK_ENTRY *holder;		/* lock entry pointer */
   int rv;
 
   /* The caller is not holding any mutex */
@@ -5633,16 +5778,7 @@ lock_internal_demote_class_lock (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, 
   holder->granted_mode = to_be_lock;
 
   /* change total_holders_mode */
-  total_mode = NULL_LOCK;
-  for (h = res_ptr->holder; h != NULL; h = h->next)
-    {
-      assert (h->granted_mode >= NULL_LOCK && total_mode >= NULL_LOCK);
-      total_mode = lock_conv (h->granted_mode, total_mode);
-
-      assert (h->blocked_mode >= NULL_LOCK && total_mode >= NULL_LOCK);
-      total_mode = lock_conv (h->blocked_mode, total_mode);
-    }
-  res_ptr->total_holders_mode = total_mode;
+  res_ptr->total_holders_mode = lock_fold_holder_modes (res_ptr, NULL_LOCK);
 
   /* grant the blocked holders and blocked waiters */
   lock_grant_blocked_holder (thread_p, res_ptr);
@@ -7207,8 +7343,8 @@ lock_initialize (void)
  *     logtb_expand_trantable() grows the transaction table past it during
  *     recovery; without this the lock manager reads past tran_lock_table.
  *
- *     Growing means realloc, and LK_TRAN_LOCK embeds pthread_mutex_t, so the
- *     mutexes move. That is safe only because the expanding thread is the sole
+ *     Growing moves the slots of tran_lock_table and gives them new mutexes.
+ *     That is safe only because the expanding thread is the sole
  *     user of the lock manager during recovery - client workers and most daemons
  *     do not exist yet, and the two that do self-gate while the server boots.
  *     The assert below pins the phase this rests on. lock_expand_tran_lock_slots()
@@ -9053,20 +9189,8 @@ static void
 lock_remove_row_holder (THREAD_ENTRY * thread_p, LK_RES * res_ptr, LK_ENTRY * mine, int tran_index, bool transient)
 {
   LK_TRAN_LOCK *tran_lock = &lk_Gl.tran_lock_table[tran_index];
-  LK_ENTRY *e, *prev;
 
-  for (prev = NULL, e = res_ptr->holder; e != mine; prev = e, e = e->next)
-    {
-      ;
-    }
-  if (prev == NULL)
-    {
-      res_ptr->holder = mine->next;
-    }
-  else
-    {
-      prev->next = mine->next;
-    }
+  lock_unlink_holder (res_ptr, mine);
   if (transient)
     {
       mine->transient_count = 0;

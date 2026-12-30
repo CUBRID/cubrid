@@ -1078,7 +1078,9 @@ trigger_to_object (TR_TRIGGER * trigger)
       goto error;
     }
 
-  db_make_float (&value, (float) trigger->priority);
+  /* the priority attribute is a double, as tr_set_priority () stores it; a float would turn a large value
+   * (e.g. one written by unloaddb after ALTER TRIGGER ... PRIORITY 1e300) into infinity */
+  db_make_double (&value, trigger->priority);
   if (dbt_put_internal (obt_p, TR_ATT_PRIORITY, &value) != NO_ERROR)
     {
       goto error;
@@ -2205,7 +2207,7 @@ reload_moved_block_trigger (TR_TRIGGER * trigger, bool * moved)
   AU_SAVE_AND_DISABLE (save);
 
   /* an error raised inside the block may say the same, while the procedure itself is still there */
-  if (jsp_find_stored_procedure (trigger->block_sp_name, DB_AUTH_NONE) == NULL)
+  if (jsp_find_stored_procedure (trigger->block_sp_name) == NULL)
     {
       /* the new structure is made before the old one is freed, so a new action never takes the old address */
       old_action = trigger->action;
@@ -2653,7 +2655,6 @@ tr_empty_schema_cache (TR_SCHEMA_CACHE * cache)
 void
 tr_free_schema_cache (TR_SCHEMA_CACHE * cache)
 {
-  TR_SCHEMA_CACHE *c, *prev;
   int i;
 
   if (cache == NULL)
@@ -2674,13 +2675,27 @@ tr_free_schema_cache (TR_SCHEMA_CACHE * cache)
       ml_free (cache->objects);
     }
 
-  /* unlink it from the global list */
+  tr_unlink_schema_cache (cache);
+
+  db_ws_free (cache);
+}
+
+/*
+ * tr_unlink_schema_cache() - take a schema cache out of the global list, so that a change of a trigger does not reach it
+ *    return: none
+ *    cache(in): cache structure, which lives on; nothing is done when it is not on the list
+ */
+void
+tr_unlink_schema_cache (TR_SCHEMA_CACHE * cache)
+{
+  TR_SCHEMA_CACHE *c, *prev;
+
   for (c = tr_Schema_caches, prev = NULL; c != NULL && c != cache; c = c->next)
     {
       prev = c;
     }
 
-  if (c == cache)
+  if (c != NULL)
     {
       if (prev != NULL)
 	{
@@ -2690,9 +2705,8 @@ tr_free_schema_cache (TR_SCHEMA_CACHE * cache)
 	{
 	  tr_Schema_caches = c->next;
 	}
+      c->next = NULL;
     }
-
-  db_ws_free (cache);
 }
 
 /*
@@ -5289,10 +5303,6 @@ tr_execute_activities (TR_STATE * state, DB_TRIGGER_TIME tr_time, DB_OBJECT * cu
   int status;
   bool rejected;
 
-  bool is_trigger_involved = false;
-
-  CDC_TRIGGER_INVOLVED_BACKUP (is_trigger_involved);
-
   for (t = state->triggers, next = NULL; t != NULL && error == NO_ERROR; t = next)
     {
       next = t->next;
@@ -5318,8 +5328,6 @@ tr_execute_activities (TR_STATE * state, DB_TRIGGER_TIME tr_time, DB_OBJECT * cu
 
       /* else the trigger isn't ready yet, leave it on the list */
     }
-
-  CDC_TRIGGER_INVOLVED_RESTORE (is_trigger_involved);
 
   return error;
 }
@@ -7275,7 +7283,7 @@ tr_change_block_procedure_owner (DB_OBJECT * trigger_object, DB_OBJECT * owner)
     }
   old_sp_name = db_get_string (&old_sp_value);
 
-  sp_mop = jsp_find_stored_procedure (old_sp_name, DB_AUTH_NONE);
+  sp_mop = jsp_find_stored_procedure (old_sp_name);
   if (sp_mop == NULL)
     {
       ASSERT_ERROR_AND_SET (error);

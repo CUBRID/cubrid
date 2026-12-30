@@ -48,6 +48,7 @@
 #include "class_object.h"
 #include "schema_manager.h"
 #include "object_accessor.h"
+#include "elo.h"
 #include "view_transform.h"
 #include "authenticate.h"
 #include "locator_cl.h"
@@ -137,7 +138,7 @@ static OBJ_TEMPASSIGN *obt_make_assignment (OBJ_TEMPLATE * template_ptr, SM_ATTR
 static void obt_free_assignment (OBJ_TEMPASSIGN * assign);
 static void obt_free_template (OBJ_TEMPLATE * template_ptr);
 static int populate_auto_increment (OBJ_TEMPLATE * template_ptr);
-static int populate_defaults (OBJ_TEMPLATE * template_ptr);
+static int populate_defaults (OBJ_TEMPLATE * template_ptr, int check_non_null);
 static int obt_assign_obt (OBJ_TEMPLATE * template_ptr, SM_ATTRIBUTE * att, int base_assignment, OBJ_TEMPLATE * value);
 static MOP create_template_object (OBJ_TEMPLATE * template_ptr);
 static int access_object (OBJ_TEMPLATE * template_ptr, MOP * object, MOBJ * objptr);
@@ -355,9 +356,11 @@ check_att_domain (SM_ATTRIBUTE * att, DB_VALUE * proposed_value)
 	case DOMAIN_INCOMPATIBLE:
 	default:
 	  /* checking an object domain fetches classes (sm_check_object_domain); a fetch that failed because the
-	   * transaction ended, the lock wait timed out or the request was interrupted is not a domain conflict */
-	  if (ER_IS_SERVER_DOWN_ERROR (er_errid ()) || ER_IS_LOCK_TIMEOUT_ERROR (er_errid ())
-	      || er_errid () == ER_LK_PAGE_TIMEOUT || er_errid () == ER_INTERRUPTED)
+	   * transaction ended, the lock wait timed out or the request was interrupted is not a domain conflict, and
+	   * neither is a value that found no memory */
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY || ER_IS_SERVER_DOWN_ERROR (er_errid ())
+	      || ER_IS_LOCK_TIMEOUT_ERROR (er_errid ()) || er_errid () == ER_LK_PAGE_TIMEOUT
+	      || er_errid () == ER_INTERRUPTED)
 	    {
 	      break;
 	    }
@@ -1281,6 +1284,8 @@ auto_increment_error:
  *                      for a class.
  *      returns: error code
  *      template(in): template to fill out
+ *      check_non_null(in): whether a NOT NULL column its residual DEFAULT leaves without a value is refused here;
+ *			    off for an object the caller fills afterwards (obj_create)
  *
  * Note :
  *    This is necessary for INSERT templates.  The assignments are marked
@@ -1294,7 +1299,7 @@ auto_increment_error:
  */
 
 static int
-populate_defaults (OBJ_TEMPLATE * template_ptr)
+populate_defaults (OBJ_TEMPLATE * template_ptr, int check_non_null)
 {
   SM_ATTRIBUTE *att, *base_att, *default_att;
   SM_ATTRIBUTE *casts[MQ_MAX_DEFAULT_CASTS];
@@ -1331,7 +1336,7 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 		{
 		  default_att = att;
 		  n_casts = 0;
-		  if (DB_IS_NULL (&att->default_value.value))
+		  if (!SM_DEFAULT_SUPPLIES_VALUE (&att->default_value))
 		    {
 		      /*
 		       * the attribute takes the default of the attribute it selects:
@@ -1468,30 +1473,38 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 	   * to be coerced
 	   */
 
+	  exists = template_ptr->assignments[att->order];
+	  if (exists != NULL)
+	    {
+	      continue;
+	    }
+
 	  if (DB_VALUE_TYPE (&att->default_value.value) != DB_TYPE_NULL)
 	    {
-
-	      exists = template_ptr->assignments[att->order];
-
-	      if (exists == NULL)
+	      a = obt_make_assignment (template_ptr, att);
+	      if (a == NULL)
 		{
-		  a = obt_make_assignment (template_ptr, att);
-		  if (a == NULL)
-		    {
-		      goto memory_error;
-		    }
-		  a->is_default = 1;
-		  a->variable = pr_make_ext_value ();
-		  if (a->variable == NULL)
-		    {
-		      goto memory_error;
-		    }
-		  /* would be nice if we could avoid copying here */
-		  if (pr_clone_value (&att->default_value.value, a->variable))
-		    {
-		      goto memory_error;
-		    }
+		  goto memory_error;
 		}
+	      a->is_default = 1;
+	      a->variable = pr_make_ext_value ();
+	      if (a->variable == NULL)
+		{
+		  goto memory_error;
+		}
+	      /* would be nice if we could avoid copying here */
+	      if (pr_clone_value (&att->default_value.value, a->variable))
+		{
+		  goto memory_error;
+		}
+	    }
+	  else if (check_non_null && (att->flags & SM_ATTFLAG_NON_NULL)
+		   && DB_IS_RESIDUAL_DEFAULT_EXPR (&att->default_value.default_expr))
+	    {
+	      int error = NO_ERROR;
+
+	      ERROR1 (error, ER_OBJ_ATTRIBUTE_CANT_BE_NULL, att->header.name);
+	      return error;
 	    }
 	}
     }
@@ -2295,8 +2308,7 @@ obt_check_missing_assignments (OBJ_TEMPLATE * template_ptr)
       for (att = class_->ordered_attributes; att != NULL && error == NO_ERROR; att = att->order_link)
 	{
 
-	  if (((att->flags & SM_ATTFLAG_NON_NULL) && DB_IS_NULL (&att->default_value.value)
-	       && att->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE)
+	  if (((att->flags & SM_ATTFLAG_NON_NULL) && !SM_DEFAULT_SUPPLIES_VALUE (&att->default_value))
 	      || (att->flags & SM_ATTFLAG_VID))
 	    {
 	      ass = template_ptr->assignments[att->order];
@@ -2370,7 +2382,7 @@ obt_final_check (OBJ_TEMPLATE * template_ptr, int check_non_null, int *has_uniqu
 	      return er_errid ();
 	    }
 
-	  if (populate_defaults (template_ptr))
+	  if (populate_defaults (template_ptr, check_non_null))
 	    {
 	      assert (er_errid () != NO_ERROR);
 	      return er_errid ();
@@ -2611,17 +2623,19 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 	  else
 	    {
 	      bool was_dirty = WS_ISDIRTY (OBT_BASE_OBJECT (template_ptr));
-	      bool cleaned = false;
+	      bool refetch = false;
 
 	      /* lock the object first, then evaluate the triggers */
 	      if (!(error = access_object (template_ptr, &object, &mobj)))
 		{
-		  /* the row is not changed yet: a flush in a BEFORE trigger need not write it */
-		  if (!was_dirty && template_ptr->base_object == NULL && !object->is_vid
-		      && !template_ptr->is_class_update)
+		  if (template_ptr->base_object == NULL && !object->is_vid && !template_ptr->is_class_update)
 		    {
-		      ws_clean (object);
-		      cleaned = true;
+		      if (!was_dirty)
+			{
+			  /* the row is not changed yet: a flush in a BEFORE trigger need not write it */
+			  ws_clean (object);
+			}
+		      refetch = true;
 		    }
 		  if ((error = tr_before_object (trstate, object, temp)))
 		    {
@@ -2630,8 +2644,13 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		}
 
 	      /* in some cases, the object has been decached in before trigger. we need fetch it again. */
-	      /* a cleaned row is fetched again too, to mark it dirty before it changes */
-	      if (error == NO_ERROR && (object->decached || (cleaned && !WS_IS_DELETED (object))))
+	      /* a row updated through its own table is fetched again too, to mark it dirty before it changes: it was
+	       * cleaned above, or a trigger flushed it and read it again, possibly into the same memory */
+	      /* a trigger that flushed and decached the row, then read it again, leaves decached reset by ws_mop ()
+	       * but mobj freed: the memory pointer of the object tells it (a class update has no mobj) */
+	      if (error == NO_ERROR
+		  && (object->decached || (mobj != NULL && object->object != mobj)
+		      || (refetch && !WS_IS_DELETED (object))))
 		{
 		  error = au_fetch_instance_force (object, &mobj, AU_FETCH_UPDATE, LC_FETCH_MVCC_VERSION);
 		  object->pruning_type = template_ptr->pruning_type;
@@ -2704,6 +2723,7 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 	    {
 	      DB_VALUE old;
 	      DB_TYPE value_type;
+	      bool is_same_lob = false;	/* the assigned value is the old value of this column */
 
 	      db_value_domain_init (&old, a->att->type->id, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
 	      error = obj_get_value (object, a->att, mem, NULL, &old);
@@ -2716,6 +2736,10 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		  elo = db_get_elo (&old);
 		  if (elo)
 		    {
+		      DB_ELO *new_elo = db_value_is_null (a->variable) ? NULL : db_get_elo (a->variable);
+
+		      is_same_lob = (new_elo != NULL && new_elo->locator != NULL && elo->locator != NULL
+				     && strcmp (new_elo->locator, elo->locator) == 0);
 		      error = db_elo_delete (elo);
 		    }
 		  db_value_clear (&old);
@@ -2733,7 +2757,7 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 		  assert (sm_ch_name ((MOBJ) class_) != NULL);
 		  save_meta_data = elo_p->meta_data;
 		  elo_p->meta_data = (char *) sm_ch_name ((MOBJ) class_);
-		  error = db_elo_copy (db_get_elo (a->variable), &dest_elo);
+		  error = elo_copy (elo_p, &dest_elo, is_same_lob);
 		  elo_p->meta_data = save_meta_data;
 
 		  error = (error >= 0 ? NO_ERROR : error);
@@ -3197,7 +3221,7 @@ obt_populate_known_arguments (OBJ_TEMPLATE * template_ptr)
       return NO_ERROR;
     }
 
-  if (populate_defaults (template_ptr) != NO_ERROR)
+  if (populate_defaults (template_ptr, 1) != NO_ERROR)
     {
       assert (er_errid () != NO_ERROR);
       return er_errid ();

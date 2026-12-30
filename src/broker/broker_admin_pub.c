@@ -1765,16 +1765,12 @@ admin_getid_cmd (int master_shm_id, int argc, const char **argv)
   /* SHARD KEY CONFIG */
   if (full_info_flag == true)
     {
-      buf_len = 0;
-      buf_len += sprintf (buf + buf_len, " MODULAR : %d, ", shm_proxy_p->shard_key_modular);
-      buf_len +=
-	sprintf (buf + buf_len, "LIBRARY_NAME : %s, ",
-		 (shm_proxy_p->shard_key_library_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_library_name);
-      buf_len +=
-	sprintf (buf + buf_len, "FUNCTION_NAME : %s ",
-		 (shm_proxy_p->shard_key_function_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_function_name);
-      buf_len += sprintf (buf + buf_len, "\n");
-      printf ("%s", buf);
+      /* print directly: each name can be longer than buf */
+      printf (" MODULAR : %d, ", shm_proxy_p->shard_key_modular);
+      printf ("LIBRARY_NAME : %s, ",
+	      (shm_proxy_p->shard_key_library_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_library_name);
+      printf ("FUNCTION_NAME : %s \n",
+	      (shm_proxy_p->shard_key_function_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_function_name);
     }
 
   /* RANGE STATISTICS */
@@ -2321,6 +2317,20 @@ admin_conf_change (int master_shm_id, const char *br_name, const char *conf_name
 	}
       br_info_p->statement_pooling = val;
       shm_as_p->statement_pooling = val;
+    }
+  else if (strcasecmp (conf_name, "MULTI_STATEMENT_UNEXECUTED") == 0)
+    {
+      int val;
+
+      val = conf_get_value_multi_stmt_unexecuted (conf_value);
+      if (val < 0)
+	{
+	  sprintf (admin_err_msg, "invalid value : %s", conf_value);
+	  goto set_conf_error;
+	}
+      /* a CAS reads it at each execution, so its connection need not be reset */
+      br_info_p->multi_stmt_unexecuted = (char) val;
+      shm_as_p->multi_stmt_unexecuted = (char) val;
     }
   else if (strcasecmp (conf_name, "JDBC_CACHE") == 0)
     {

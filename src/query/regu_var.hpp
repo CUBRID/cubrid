@@ -196,6 +196,8 @@ struct arith_list_node
 
   /* NOTE: The following member is only used on server internally. */
   struct drand48_data *rand_seed;	/* seed to be used to generate pseudo-random sequence */
+  QSTR_KEPT_BUFFER kept = {};	/* where a T_CONCAT, T_STRCAT or T_SUBSTRING puts its value; its size is set at unpack
+				 * (stx_arith_kept_size), and what clears value frees it (qexec_clear_arith_list) */
 };
 
 typedef struct function_node FUNCTION_TYPE;
@@ -243,6 +245,8 @@ const int REGU_VARIABLE_INTERNAL_LOB_STREAM = 0x40000;	/* top-level output: CLOB
 							 * client a stream marker; INSERT ... SELECT output:
 							 * BFILE_TO_BLOB/CFILE_TO_CLOB hand the insert a pending
 							 * marker; set per execution */
+const int REGU_VARIABLE_WRITTEN_ONLY = 0x80000;	/* a column of a scan that the block only writes to its list file
+							 * (qexec_mark_written_only_columns ()); set per execution */
 
 /* CBRD-27583: REGU_VARIABLE.conv_mode - the converter (a DOMAIN_CONVERT_MODE, the ENUM name converter or the CHAR
  * prefix converter) and what a failed conversion gives */
@@ -530,4 +534,5 @@ arith_result_type (const arith_list_node *arith)
     }
   return DB_TYPE_NULL;
 }
+
 #endif /* _REGU_VAR_HPP_ */

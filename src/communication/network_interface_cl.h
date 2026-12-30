@@ -328,8 +328,10 @@ extern int histogram_build_multi_by_reservoir_request (OID * class_oid, int attr
 						       int sample_size, int with_fullscan, UINT64 sample_seed,
 						       double *null_frequency, char **blob, int *blob_length,
 						       INT64 * out_ndv, INT64 * out_total_rows,
-						       INT64 * out_pages_seen = NULL, INT64 * out_pages_kept = NULL);
+						       INT64 * out_pages_seen = NULL, INT64 * out_pages_kept = NULL,
+						       CLASS_ATTR_NDV * out_parts = NULL);
 extern int stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provided_ndv = NULL);
+extern int stats_update_new_index_statistics (OID * class_oid);
 extern int stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_start_msec);
 extern int update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip_mops, int n_skip,
 					     INT64 run_start_msec);
@@ -338,7 +340,6 @@ extern void stats_log_update_progress (MOP classop, int phase, int state, int se
 				       INT64 run_start_msec, int error);
 
 extern int btree_add_index (BTID * btid, TP_DOMAIN * key_type, OID * class_oid, int attr_id, int unique_pk);
-extern void btree_set_no_logging_index (bool no_logging_index);
 extern int btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * class_oids, int n_classes,
 			     int n_attrs, int *attr_ids, int *attrs_prefix_length, HFID * hfids, int unique_pk,
 			     int not_null_flag, OID * fk_refcls_oid, BTID * fk_refcls_pk_btid, const char *fk_name,
@@ -439,6 +440,7 @@ extern int es_posix_rename_file (const char *src_path, const char *metaname, cha
 extern off_t es_posix_get_file_size (const char *path);
 
 extern int locator_upgrade_instances_domain (OID * class_oid, int attribute_id, bool check_only);
+extern int locator_relocate_lobs (OID * class_oid);
 extern int boot_get_server_locales (LANG_COLL_COMPAT ** server_collations, LANG_LOCALE_COMPAT ** server_locales,
 				    int *server_coll_cnt, int *server_locales_cnt);
 extern int boot_get_server_timezone_checksum (char *timezone_checksum);
@@ -503,8 +505,8 @@ extern int flashback_get_loginfo (int trid, char *user, OID * classlist, int num
 				  int *invalid_class_idx);
 
 /* PL/CSQL */
-EXPORT_IMPORT extern int plcsql_transfer_file (const PLCSQL_COMPILE_REQUEST & compile_request,
-					       PLCSQL_COMPILE_RESPONSE & compile_response);
+EXPORT_IMPORT extern int plcsql_compile (const PLCSQL_COMPILE_REQUEST & compile_request,
+					 PLCSQL_COMPILE_RESPONSE & compile_response);
 EXPORT_IMPORT extern int pl_call (const cubpl::pl_signature & sig,
 				  const std::vector < std::reference_wrapper < DB_VALUE >> &args,
 				  std::vector < DB_VALUE > &out_args, DB_VALUE & result);
@@ -534,6 +536,9 @@ extern int internal_lob_read_from_open (const char *locator, int locator_len, IN
 					int flags, INT64 * handle, char *buf, int *nread, int *reply_flags);
 extern int internal_lob_read_from_read (INT64 handle, char *buf, int max, int flags, int *nread, int *reply_flags);
 extern int internal_lob_read_from_release (INT64 handle);
+/* small internal LOB values read whole, many in one request and with no stream */
+extern int internal_lob_read_values (int count, const char *const *locators, const int *locator_lens, char **contents,
+				     int *sizes);
 
 /* who may use an internal LOB locator: one the server sent this client, or one whose table the user may read */
 extern void internal_lob_locator_note_issued (const char *locator, int size);

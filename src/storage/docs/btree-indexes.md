@@ -101,7 +101,7 @@ helper struct, current system operation, or prepared undo/redo buffers.
   above. `external_sort.c` owns the general sorter.
 - Bulk load paths have different latch/logging assumptions from row-by-row insert paths. Do not mix helpers casually.
 - In server mode, do not hold the build system operation's topop mutex while waiting for parallel sort workers; workers
-  need it for their own system operations. Logged and parallel no-redo builds finish their system operations differently.
+  need it for their own system operations. Serial and shard-put builds finish their system operations differently.
   Check `xbtree_load_index()` in [btree_load.c](../btree_load.c) before moving system-operation boundaries.
 
 ## Gotchas

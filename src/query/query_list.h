@@ -631,8 +631,10 @@ enum
   QFILE_FLAG_DISTINCT = 0x0200,
   QFILE_FLAG_USE_KEY_BUFFER = 0x0400,
   QFILE_FLAG_NO_MEMBUF = 0x0800,
-  QFILE_FLAG_BACKWARD = 0x1000	/* list may be scanned backward (qfile_scan_prev / cursor_prev_tuple): its tuples
+  QFILE_FLAG_BACKWARD = 0x1000,	/* list may be scanned backward (qfile_scan_prev / cursor_prev_tuple): its tuples
 				 * carry the 8-byte [len][prev_len] header (type_list.hdr_size) */
+  QFILE_FLAG_DEFER_FILE = 0x2000	/* the temporary file is made with the first tuple (qfile_make_deferred_file ()):
+					 * tfile_vfid is NULL until then */
 };
 
 /* hdr_size is the only truth about backward capability */
@@ -786,8 +788,11 @@ enum
   LIMIT_GUESS_UNPEEKED = 0x1 << 21,	/* CBRD-28454: with HV_PRED_PLAN_UNPEEKED, the plan was charged by a LIMIT
 					 * the compilation saw no value of; the first execution replans under
 					 * the actual values even when no histogram prices them */
-  INTERNAL_LOB_STREAM_TO_CLIENT = 0x1 << 22	/* the rows go straight to the client: a LOB conversion in the
+  INTERNAL_LOB_STREAM_TO_CLIENT = 0x1 << 22,	/* the rows go straight to the client: a LOB conversion in the
 						 * output list may come as a stream marker the client reads */
+  SUBQUERY_CACHE_PRE_EXECUTION = 0x1 << 23	/* CBRD-29020: the client runs a cached subquery before its statement
+						 * only to store the result: the server does not run it when it
+						 * would not store the result, the statement runs it then */
 };
 
 /* the plan choices a LIMIT value decides (pt_recompile_for_limit_optimizations) */
