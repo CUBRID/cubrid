@@ -2638,8 +2638,16 @@ sqst_get_histograms (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       for (n_unpacked = 0; n_unpacked < n_keys; n_unpacked++)
 	{
 	  ptr = or_unpack_db_value (ptr, &keys[n_unpacked]);
+	  if (ptr == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      break;
+	    }
 	}
-      error = xstats_get_histograms (thread_p, &class_oid, &btid, keys, n_keys, attr_ids, &buffer, &length);
+      if (error == NO_ERROR)
+	{
+	  error = xstats_get_histograms (thread_p, &class_oid, &btid, keys, n_keys, attr_ids, &buffer, &length);
+	}
     }
   if (error != NO_ERROR)
     {

@@ -6507,7 +6507,7 @@ stats_get_histograms_from_server (OID * class_oid, BTID * btid, DB_VALUE * keys,
   if (error == NO_ERROR)
     {
       ptr = area;
-      for (i = 0; i < n_keys && ptr < area + area_size; i++)
+      for (i = 0; error == NO_ERROR && i < n_keys && ptr < area + area_size; i++)
 	{
 	  int has_row = 0;
 
@@ -6520,6 +6520,11 @@ stats_get_histograms_from_server (OID * class_oid, BTID * btid, DB_VALUE * keys,
 	  for (k = 0; k < STATS_HISTOGRAM_N_VALUES; k++)
 	    {
 	      ptr = or_unpack_value (ptr, &values[i * STATS_HISTOGRAM_N_VALUES + k]);
+	      if (ptr == NULL)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  break;
+		}
 	    }
 	}
       *n_read = i;
