@@ -9569,9 +9569,6 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 	  thread_p->pgbuf_io_read_cnt++;
 	}
 
-      /* Record number of reads in statistics */
-      perfmon_inc_stat_for_trace (thread_p, PSTAT_PB_NUM_IOREADS);
-
 #if defined(ENABLE_SYSTEMTAP)
       query_id = qmgr_get_current_query_id (thread_p);
       if (query_id != NULL_QUERY_ID)
@@ -9641,6 +9638,9 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 	      return NULL;
 	    }
 	}
+
+      /* Record completed page-buffer miss loads (excluding failed reads/decrypts; DWB hits count as buffer misses). */
+      perfmon_inc_stat_for_trace (thread_p, PSTAT_PB_NUM_IOREADS);
 
 #if defined(ENABLE_SYSTEMTAP)
       if (monitored == true)
@@ -12219,11 +12219,14 @@ copy_unflushed_lsa:
 	  pgbuf_fi_hold_page_flush (thread_p, bufptr, iopage, &oldest_unflush_lsa);
 	}
 #endif /* !NDEBUG */
-      perfmon_inc_stat (thread_p, PSTAT_PB_NUM_IOWRITES);
       if (fileio_write (thread_p, fileio_get_volume_descriptor (bufptr->vpid.volid), iopage, bufptr->vpid.pageid,
 			IO_PAGESIZE, write_mode) == NULL)
 	{
 	  error = ER_FAILED;
+	}
+      else
+	{
+	  perfmon_inc_stat (thread_p, PSTAT_PB_NUM_IOWRITES);
 	}
     }
 
@@ -12271,10 +12274,8 @@ copy_unflushed_lsa:
 #endif
     }
 
-  if (perfmon_is_perf_tracking_and_active (PERFMON_ACTIVATION_FLAG_PB_VICTIMIZATION))
-    {
-      perfmon_inc_stat (thread_p, PSTAT_PB_FLUSH_PAGE_FLUSHED);
-    }
+  /* Always count logical page flushes when stats are watched so DWB and non-DWB flushes match. */
+  perfmon_inc_stat (thread_p, PSTAT_PB_FLUSH_PAGE_FLUSHED);
 
   return NO_ERROR;
 
@@ -19218,13 +19219,14 @@ pgbuf_scan_bcb_table ()
 	  show_status_snapshot->clean_pages++;
 	}
 
+      /* Free_pages (PGBUF_INVALID_ZONE) remain counted in clean_pages so clean_pages + dirty_pages == num_buffers. */
       if ((flags & PGBUF_INVALID_ZONE) != 0)
 	{
 	  show_status_snapshot->free_pages++;
 	  continue;
 	}
 
-      if ((PGBUF_GET_ZONE (flags) == PGBUF_LRU_3_ZONE) && (flags & PGBUF_BCB_DIRTY_FLAG) != 0)
+      if ((PGBUF_GET_ZONE (flags) == PGBUF_LRU_3_ZONE) && (flags & PGBUF_BCB_INVALID_VICTIM_CANDIDATE_MASK) == 0)
 	{
 	  show_status_snapshot->victim_candidate_pages++;
 	}
@@ -19359,7 +19361,8 @@ pgbuf_start_scan (THREAD_ENTRY * thread_p, int type, DB_VALUE ** arg_values, int
   db_make_null (&vals[idx]);
   idx++;
 
-  /* Num_pages_written: deprecated, always NULL. see Num_data_page_iowrites of cubrid statdump. */
+  /* Num_pages_written: deprecated, always NULL. see Num_data_page_writes (logical flushes) and
+   * Num_data_page_iowrites (physical volume/DWB page writes) of cubrid statdump. */
   db_make_null (&vals[idx]);
   idx++;
 
@@ -19403,7 +19406,7 @@ exit_on_error:
   return error;
 }
 
-#if defined (CUBRID_UNIT_TEST_ENABLED) && defined (SERVER_MODE)
+#if defined (CUBRID_UNIT_TEST_ENABLED)
 /*
  * bridge_pgbuf_flush_unlatched_page () - flush a page as the page flush thread does: without a latch on it
  *
@@ -19428,6 +19431,55 @@ bridge_pgbuf_flush_unlatched_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
   return error;
 }
 
+/*
+ * bridge_pgbuf_scan_victim_candidate_pages () - return Victim_candidate_pages from pgbuf_scan_bcb_table ()
+ *
+ * return : victim_candidate_pages count from snapshot scan
+ */
+int
+bridge_pgbuf_scan_victim_candidate_pages (void)
+{
+  int victim_candidate_pages;
+
+#if defined (SERVER_MODE)
+  (void) pthread_mutex_lock (&pgbuf_Pool.show_status_mutex);
+#endif
+  pgbuf_scan_bcb_table ();
+  victim_candidate_pages = pgbuf_Pool.show_status_snapshot.victim_candidate_pages;
+#if defined (SERVER_MODE)
+  pthread_mutex_unlock (&pgbuf_Pool.show_status_mutex);
+#endif
+  return victim_candidate_pages;
+}
+
+/*
+ * bridge_pgbuf_test_toggle_lru3_victim_flags () - update victim-invalidation flags on an unfixed LRU3 page
+ *
+ * return           : true if the page was unfixed in LRU3 and flags were updated; false otherwise
+ * thread_p (in)    : thread entry
+ * pgptr (in)       : page that is known to stay in the buffer
+ * set_flags (in)   : BCB flags to set
+ * clear_flags (in) : BCB flags to clear
+ */
+bool
+bridge_pgbuf_test_toggle_lru3_victim_flags (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, int set_flags, int clear_flags)
+{
+  PGBUF_BCB *bufptr;
+  bool updated = false;
+
+  CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
+  PGBUF_BCB_LOCK (bufptr);
+  if (get_fcnt (&bufptr->atomic_latch) == 0 && PGBUF_GET_ZONE (bufptr->flags) == PGBUF_LRU_3_ZONE)
+    {
+      pgbuf_bcb_update_flags (thread_p, bufptr, set_flags, clear_flags);
+      updated = true;
+    }
+  PGBUF_BCB_UNLOCK (bufptr);
+  return updated;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
+
+#if defined (CUBRID_UNIT_TEST_ENABLED) && defined (SERVER_MODE)
 /*
  * bridge_pgbuf_get_oldest_unflush_lsa () - get the LSA of the oldest change of a page that is not on disk
  *
